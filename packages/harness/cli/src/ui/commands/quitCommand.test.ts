@@ -36,7 +36,7 @@ describe('quitCommand', () => {
     if (!quitCommand.action) throw new Error('Action is not defined');
     const result = quitCommand.action(mockContext, 'quit');
 
-    expect(formatDuration).toHaveBeenCalledWith(3600000); // 1 hour in ms
+    expect(formatDuration).toHaveBeenCalledWith(3600000); // 1 hour in ms（１時間をミリ秒で表した値。）
     expect(result).toEqual({
       type: 'quit',
       messages: [

@@ -30,7 +30,7 @@ import static com.alibaba.qwen.code.managedagent.persistence.PublicationVerifica
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/** Exercises actual writer/Broker/publication stores over the fresh schema. */
+/** Exercises actual writer/Broker/publication stores over the fresh schema. （新しいスキーマで本物の書き込み、Broker、公開の各ストアを検証する。） */
 public class ManagedSchemaPublicationStoreTest {
     protected DataSource dataSource() {
         var source = new JdbcDataSource();

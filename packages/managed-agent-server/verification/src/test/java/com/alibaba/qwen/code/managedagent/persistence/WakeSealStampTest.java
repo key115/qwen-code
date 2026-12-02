@@ -27,7 +27,9 @@ import java.util.UUID;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/** The seal-time wake stamp (docs/design/2026-11-19-managed-control-plane-wake-seal-stamp.md §3.1). */
+/** The seal-time wake stamp (docs/design/2026-11-19-managed-control-plane-wake-seal-stamp.md §3.1).
+ * 封印時の起床の印（docs/design/2026-11-19-managed-control-plane-wake-seal-stamp.md §3.1）。
+ */
 class WakeSealStampTest {
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final String TOKEN = "a".repeat(32);
@@ -79,6 +81,7 @@ class WakeSealStampTest {
         assertThat(((Number) head.get("is_wake_pending")).intValue()).isEqualTo(1);
         assertThat(head.get("wake_retry_at")).isEqualTo(due);
         // Not yet due: the backstop neither selects nor claims it.
+        // 期限前なので、予備の復旧処理は選択も操作権取得も行わない。
         assertThat(wakeStore().findPending("workspace", 8)).isEmpty();
     }
 
@@ -95,6 +98,8 @@ class WakeSealStampTest {
     void theBackstopScanSelectsAStampedChildSession() {
         // A child Session is a PUBLIC Session with a parent run: the scan
         // covers it, and WakeRecovery checks the parent run before loading.
+        // 子セッションは親の実行を持つ PUBLIC セッションなので走査の対象となる。WakeRecovery は読み込み
+        // 前に親の実行を確認する。
         jdbc.update("UPDATE ma_session SET parent_session_id = 'parent', root_session_id = 'parent',"
                 + " parent_child_run_id = 'run' WHERE session_id = ?", session);
         seal(new WakeStamp(1, true, 0));
@@ -134,6 +139,9 @@ class WakeSealStampTest {
         // The acquisition leaves the head unscanned: a user Turn's park is
         // still recovered through its ma_turn row, but a wake-owned park has
         // none, so it must mark the head itself (#18149 Stage 2).
+        // 操作権の取得後、先頭レコードは未走査となる。ユーザーターンの保留は ma_turn 行から復旧できる
+        // が、起床処理が所有する保留にはその行がないため、自身で先頭に印を付ける必要がある（#18149
+        // ステージ2）。
         assertThat(head.get("is_wake_scan_pending")).isEqualTo(0);
     }
 
@@ -155,6 +163,8 @@ class WakeSealStampTest {
 
     // S4 (#18149): a wake-started Turn has no Turn row, so its park claims
     // the wake at the park's own due time and the wake scan resumes it.
+    // S4（#18149）。起床によって開始したターンにターン行はない。保留自身の期限に起床の操作権を取得し、
+    // 起床の走査が再開する。
     @Test
     void aWakeOwnedParkCertificateClaimsItsWake() {
         long due = System.currentTimeMillis() + 3_600_000L;
@@ -188,6 +198,7 @@ class WakeSealStampTest {
     }
 
     // The certificate feeds the park guard's prompt match and ma_turn.retry_after.
+    // 証明は、保留の保護条件が使うプロンプトの照合と ma_turn.retry_after に値を渡す。
     @Test
     void aParkCertificateNeedsAPromptAndNonNegativeCounters() {
         for (ParkedTurn parked : List.of(new ParkedTurn("", 1234, 7L),
@@ -215,6 +226,9 @@ class WakeSealStampTest {
     // A staged wake the Broker wrote after the Harness produced its park
     // certificate is server-discovered work, not a client contradiction:
     // the seal takes the staged-wake path, which makes the park due now.
+    // Harness が保留の証明を作った後に Broker がステージングした起床は、サーバーが検出した作業であり、
+    // クライアントとの矛盾ではない。封印はステージング済み起床の分岐を通り、保留の期限を現在時刻に
+    // する。
     @Test
     void aStagedWakeSealsAParkedCertificateThroughTheWakePendingPath() {
         jdbc.update("INSERT INTO ma_runtime_stage (execution_call_id_hash, execution_call_id, delivery_seq,"
@@ -263,6 +277,7 @@ class WakeSealStampTest {
         assertThat((Long) head.get("wake_retry_at"))
                 .isBetween(before, System.currentTimeMillis() + JdbcWakeRecoveryStore.RETRY_MS);
         // The seal of a load that refuses sends no stamp and inherits none.
+        // 拒否された読み込みを封印するときは印を送らず、以前の印も継承しない。
         seal(null);
         assertThat(head().get("wake_seal_revision")).isNull();
     }
@@ -277,6 +292,8 @@ class WakeSealStampTest {
 
     // Phase 3b §4.8: the background certificate rides the same stamp, under
     // the same writer fence and revision check, and any acquisition clears it.
+    // フェーズ3b §4.8。バックグラウンドの証明は同じ印に載り、同じ書き込みフェンスとリビジョン検査を
+    // 受ける。操作権を取得するたびに消去する。
     @Test
     void aBackgroundCertifiedSealRecordsTheCertificateAtItsRevision() {
         seal(new WakeStamp(1, false, 0, true));
@@ -305,6 +322,7 @@ class WakeSealStampTest {
         acquire();
         assertThat(head().get("wake_seal_background")).isEqualTo(0);
         // The seal of a load that refuses sends no stamp and inherits none.
+        // 拒否された読み込みを封印するときは印を送らず、以前の印も継承しない。
         seal(null);
         assertThat(head().get("wake_seal_background")).isEqualTo(0);
     }
@@ -321,6 +339,7 @@ class WakeSealStampTest {
 
     private Map<String, Object> head() {
         // Read each column at its Java type: an unsigned BIGINT need not come back as a Long.
+        // 各列を対応する Java 型で読む。符号なし BIGINT が必ず Long で返るとは限らない。
         return jdbc.queryForObject("SELECT state, wake_seal_revision, wake_head_revision, is_wake_pending,"
                         + " is_wake_scan_pending, wake_retry_at, wake_seal_background,"
                         + " wake_seal_parked_prompt_id, wake_seal_parked_until, wake_seal_parked_approval_revision,"

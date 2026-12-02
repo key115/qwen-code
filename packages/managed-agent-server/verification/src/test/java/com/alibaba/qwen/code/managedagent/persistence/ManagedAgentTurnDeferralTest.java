@@ -22,6 +22,9 @@ class ManagedAgentTurnDeferralTest {
     // availability-gated sweep can re-offer the Turn, hold it back until
     // retry_after, and still spend the pre-admission budget so a permanent
     // outage terminates instead of holding the Turn ACCEPTED forever.
+    // deferTurnRetry は障害中の保留を記録する。リースを解放して可用性を確認する走査が再提示できるよう
+    // にし、retry_after までは保留する。受付前の回数も消費し、永続障害でターンが永久に ACCEPTED
+    // とならず終了するようにする。
     @Test
     void deferTurnRetryHoldsTheTurnUntilItsBackoffElapses() {
         JdbcDataSource source = new JdbcDataSource();

@@ -34,6 +34,7 @@ import type { ManifestFile, ManifestJSON } from '../updateTypes.js';
 // ---------------------------------------------------------------------------
 // Mocks
 // ---------------------------------------------------------------------------
+// モック
 
 vi.mock('@qwen-code/core', () => ({
   BRAND_FIXED_CLI_BIN: 'qwen',
@@ -48,6 +49,7 @@ vi.mock('@qwen-code/core', () => ({
 // ---------------------------------------------------------------------------
 // Test data
 // ---------------------------------------------------------------------------
+// テストデータ
 
 const VALID_MANIFEST: ManifestJSON = {
   latest: '0.3.0',
@@ -701,10 +703,14 @@ describe('pickFile', () => {
 // ---------------------------------------------------------------------------
 // build-config.json drift prevention
 // ---------------------------------------------------------------------------
+// build-config.json との不一致を防ぐ。
 
 // These files live at the repo root, which a copy of the CLI package without
 // the build scripts lacks; skip the drift checks there instead of failing.
 // Walk up from __tests__ → update → installation → src → cli → packages → root
+// これらのファイルはリポジトリのルートにある。ビルドスクリプトを含まない
+// CLI パッケージのコピーにはないため、その場合は不一致の確認を省く。
+// __tests__ → update → installation → src → cli → packages → ルートの順に親をたどる。
 const repoRoot = resolve(__dirname, '../../../../../../');
 const installScriptPath = resolve(repoRoot, 'scripts/install.sh');
 const buildConfigPath = resolve(repoRoot, 'scripts/build-config.json');
@@ -731,6 +737,8 @@ describe('build-config.json sync', () => {
       const config = JSON.parse(readFileSync(buildConfigPath, 'utf-8'));
       // needsNodeSEA uses WINDOWS_BUN_MIN_BUILD internally — verify via boundary:
       // build 17762 (legacyMaxBuild) → needs SEA; build 17763 (bunMinBuild) → does not.
+      // needsNodeSEA が内部で使う WINDOWS_BUN_MIN_BUILD の境界を確認する。
+      // ビルド 17762（legacyMaxBuild）では SEA が必要で、17763（bunMinBuild）では不要。
       expect(config.windows.bunMinBuild).toBe(17763);
       expect(config.windows.legacyMaxBuild).toBe(17762);
       expect(needsNodeSEA('win32', config.windows.legacyMaxBuild)).toBe(true);
@@ -918,6 +926,8 @@ describe('annotateNetworkError', () => {
 
   // Localized OS text and OpenSSL's numeric form carry none of the English
   // keywords, so the errno code has to trigger the proxy hint too.
+  // 翻訳された OS のメッセージにも OpenSSL の数値表現にも英語のキーワードが
+  // 含まれないので、errno コードでもプロキシに関するヒントを表示する必要がある。
   it('flags a certificate errno code when the message has no keywords', () => {
     const annotated = annotateNetworkError(
       Object.assign(new Error('ssl handshake aborted'), {
@@ -1071,6 +1081,7 @@ describe('ErrDownloadStalled', () => {
 // ---------------------------------------------------------------------------
 // downloadFile retry behavior
 // ---------------------------------------------------------------------------
+// downloadFile の再試行の動作
 
 describe('downloadFile retry', () => {
   const originalFetch = globalThis.fetch;
@@ -1125,6 +1136,7 @@ describe('downloadFile retry', () => {
     ).rejects.toThrow('404');
 
     // Should have been called only once (no retries for 4xx)
+    // 4xx は再試行しないので、呼び出しは 1 回だけ。
     expect(mockFn).toHaveBeenCalledTimes(1);
   });
 
@@ -1140,6 +1152,7 @@ describe('downloadFile retry', () => {
     await downloadFile('https://cdn.example.com/file.tar.gz', destPath);
 
     // Should have retried once
+    // 1 回再試行する想定。
     expect(mockFn).toHaveBeenCalledTimes(2);
   });
 });

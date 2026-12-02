@@ -26,6 +26,9 @@ type TerminalEventInit = {
  * Mirrors the browser's Event API: target, currentTarget, eventPhase,
  * stopPropagation(), preventDefault(), timeStamp.
  */
+// DOM 方式で伝播する全端末イベントの基底クラス。
+// 既存の ClickEvent、InputEvent、TerminalFocusEvent が共通の祖先を持ち、後で移行できるよう Event を拡張する。
+// target、currentTarget、eventPhase、stopPropagation()、preventDefault()、timeStamp はブラウザーの Event API に倣う。
 export class TerminalEvent extends Event {
   readonly type: string;
   readonly timeStamp: number;
@@ -78,6 +81,7 @@ export class TerminalEvent extends Event {
   }
 
   // -- Internal setters used by the Dispatcher
+  // Dispatcher が使う内部用の設定メソッド。
 
   /** @internal */
   _setTarget(target: EventTarget): void {
@@ -108,6 +112,8 @@ export class TerminalEvent extends Event {
    * Hook for subclasses to do per-node setup before each handler fires.
    * Default is a no-op.
    */
+  // 各ハンドラーの発火前に、派生クラスがノードごとの準備を行えるフック。
+  // 既定では何もしない。
   _prepareForTarget(_target: EventTarget): void {}
 }
 

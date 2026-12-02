@@ -19,6 +19,8 @@ import { usePromptStash } from '../hooks/usePromptStash.js';
  * Must be rendered inside a `UIStateContext.Provider`: the prompt stash reads
  * `isInputActive` and `conversationKey` from UI state.
  */
+// UIStateContext.Provider の内側で描画する必要がある。
+// プロンプトを退避する処理が UI 状態から isInputActive と conversationKey を読み取るため。
 interface InputStateProviderProps {
   children: React.ReactNode;
   userMessages: string[];

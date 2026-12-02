@@ -31,7 +31,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
-/** Durable Session-root protection; elapsed time never closes a physical PUT. */
+/** Durable Session-root protection; elapsed time never closes a physical PUT.
+ * 永続的なセッションルートの保護。いくら時間が経過しても、それだけで実際の PUT が終了した
+ * ことにはならない。
+ */
 public final class ToolPublicationRetentionStore implements ToolPublicationRetention {
     private static final ObjectMapper JSON = new ObjectMapper();
     static final long READ_BUDGET_MILLIS = 120_000;
@@ -53,7 +56,7 @@ public final class ToolPublicationRetentionStore implements ToolPublicationReten
                 (row, index) -> row.getLong(1) * 1000 + row.getLong(2) / 1000);
     }
 
-    /** The instant the last live read lease expires, or 0 without one. */
+    /** The instant the last live read lease expires, or 0 without one. （最後の有効な読み取りリースが失効する時刻。該当リースがなければ 0。） */
     static long earliestReadLeaseExpiry(JdbcTemplate jdbc, String tenant, String session) {
         Long expiry = jdbc.queryForObject(
                 "SELECT MIN(expires_at) FROM ma_read_lease WHERE tenant_id = ? AND session_id = ?"
@@ -64,6 +67,7 @@ public final class ToolPublicationRetentionStore implements ToolPublicationReten
 
     static void lockTenant(JdbcTemplate jdbc, String tenant) {
         // A zero statement timeout is unlimited, the historical shape.
+        // 従来どおり、ステートメントのタイムアウトが 0 なら無制限とする。
         lockTenant(jdbc, tenant, 0);
     }
 
@@ -71,6 +75,9 @@ public final class ToolPublicationRetentionStore implements ToolPublicationReten
      * Bounded variant for hot paths: each acquisition statement gives up
      * after {@code timeoutSeconds} rather than out-waiting the caller
      * (#13800).
+     *
+     * 頻繁に通る経路向けの時間制限付き版。各ロック取得ステートメントは timeoutSeconds が経過したら
+     * 打ち切り、呼び出し側の期限を超えて待たない（#13800）。
      */
     static void lockTenant(JdbcTemplate jdbc, String tenant, int timeoutSeconds) {
         jdbc.execute((ConnectionCallback<Void>) connection -> {
@@ -102,6 +109,9 @@ public final class ToolPublicationRetentionStore implements ToolPublicationReten
     /**
      * Per-Session root row only; takes no tenant-wide guard (#13800).
      * Always returns {@code false} (CSI guards have been removed).
+     *
+     * セッション単位のルート行だけを対象にし、テナント全体のロックは取らない（#13800）。
+     * CSI のガードは削除済みのため、常に false を返す。
      */
     static boolean lockSessionRoot(JdbcTemplate jdbc, String tenant, String session) {
         lockSessionRoot(jdbc, tenant, session, 0);
@@ -149,6 +159,9 @@ public final class ToolPublicationRetentionStore implements ToolPublicationReten
         // Bound the root and head waits as well: holding the tenant guard
         // behind one Session's writer must not convoy unrelated Sessions
         // until the database's default lock timeout (#14393 A.2).
+        // ルートとヘッドの待ち時間にも制限を設ける。テナントのロックを保持したまま一つのセッションの
+        // 書き込み元を待つ処理が、データベースの既定のロックタイムアウトまで無関係なセッションを一斉に待
+        // たせないようにする（#14393 A.2）。
         return JdbcManagedSessionStore.lockBoundedResult(() -> {
             int timeoutSeconds = JdbcManagedSessionStore.GUARD_ACQUIRE_TIMEOUT_SECONDS;
             if (tenantGuard) {
@@ -248,6 +261,10 @@ public final class ToolPublicationRetentionStore implements ToolPublicationReten
      * The Session's root and head without the tenant publication guard, for a
      * lane that never takes the guard after them: root, head, then its own
      * rows is the order collection takes below the guard.
+     *
+     * セッションのルートとヘッドを、テナントの公開ロックなしで取得する。これは以後も公開ロックを取ら
+     * ない経路向けである。ルート、ヘッド、自身の行の順は、回収処理が公開ロックを取った後の順序と同じ
+     * である。
      */
     static Map<String, Object> lockSessionHeadWithoutGuard(JdbcTemplate jdbc, String tenant, String session) {
         return lockSessionHead(jdbc, tenant, session, false);
@@ -300,6 +317,8 @@ public final class ToolPublicationRetentionStore implements ToolPublicationReten
                     String publication = (String) row.get("publication_id");
                     // Quarantine is Session-local: root, head and publication suffice,
                     // including when a reader already holds the root in this transaction.
+                    // 隔離はセッション内に限られるため、ルート、ヘッド、公開行で足りる。このトランザクションで
+                    // 読み取り側がすでにルートを保持している場合も同じである。
                     lockRetainedPublication(scope, publication, false);
                     jdbc.update(
                             "UPDATE ma_output_capture SET gmt_modified = " + ManagedSchemaTime.SQL_NOW + ", is_quarantined = TRUE WHERE scope_ref = ?"
@@ -393,6 +412,12 @@ public final class ToolPublicationRetentionStore implements ToolPublicationReten
      * guard; a caller that already holds the root and head (a publication
      * writer) relocks them re-entrantly, and never takes the guard after its
      * root (design 2026-11-04-managed-publication-tenant-guards).
+     *
+     * セッションのルートとヘッドだけを保持して読み取りリースを取得する。退役と回収も同じルートと
+     * ヘッドの保持中にリースを確認するため、テナントの公開ロックなしで新しいリースと互いに排他
+     * できる。公開の書き込み元など、すでにルートとヘッドを持つ呼び出し元はそれらを再入可能な形で
+     * 取り直す。ルートの後に公開ロックを取ることはない（設計
+     * 2026-11-04-managed-publication-tenant-guards）。
      */
     public ReadLease read(String tenant, String session) {
         return transactions.execute(
@@ -618,6 +643,8 @@ public final class ToolPublicationRetentionStore implements ToolPublicationReten
         if (attempt.reconcile()) {
             // This operation exclusively owns one non-retried physical create. Its complete
             // immutable object proves that create committed, even if its SQL receipt was lost.
+            // この操作だけが、再試行しない 1 回の実体作成を所有する。SQL の受領記録を失っていても、
+            // 完全で不変のオブジェクトがあれば作成のコミットを証明できる。
             try (var original = objects.open(objectKey)) {
                 byte[] observed = original.readNBytes(bytes.length + 1);
                 if (observed.length != bytes.length || !bodyDigest.equals(ToolPublicationContract.sha256(observed))) {

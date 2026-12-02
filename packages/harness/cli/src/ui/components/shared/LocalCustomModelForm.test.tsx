@@ -68,22 +68,22 @@ describe('LocalCustomModelForm', () => {
       };
       await result.waitUntilReady();
       expect(result.lastFrame()).toContain('Edit custom model');
-      await press(DOWN + DOWN + ENTER); // API Key
+      await press(DOWN + DOWN + ENTER); // API Key（API キーの項目。）
       expect(result.lastFrame()).toContain('Leave blank to keep');
       await press(ENTER);
-      await press(ENTER); // Capabilities
-      await press(DOWN + DOWN + ENTER); // Image input
-      await press(DOWN + ENTER); // Thinking
+      await press(ENTER); // Capabilities（対応機能の項目。）
+      await press(DOWN + DOWN + ENTER); // Image input（画像入力。）
+      await press(DOWN + ENTER); // Thinking（思考。）
       expect(result.lastFrame()).not.toContain('Supported modes');
       expect(result.lastFrame()).not.toContain('Required betas');
       await expect(result).toMatchSvgSnapshot();
-      await press(ENTER); // Levels
-      await press(ENTER); // low
-      await press(DOWN + DOWN + ENTER); // high
-      await press(DOWN + DOWN + DOWN + ENTER); // Done
-      await press(DOWN + ENTER); // Back to capabilities
-      await press(DOWN + DOWN + DOWN + DOWN + ENTER); // Back to form
-      await press(DOWN + DOWN + DOWN + DOWN + ENTER); // Review
+      await press(ENTER); // Levels（強度の段階。）
+      await press(ENTER); // low（低い強度。）
+      await press(DOWN + DOWN + ENTER); // high（高い強度。）
+      await press(DOWN + DOWN + DOWN + ENTER); // Done（完了。）
+      await press(DOWN + ENTER); // Back to capabilities（対応機能に戻る。）
+      await press(DOWN + DOWN + DOWN + DOWN + ENTER); // Back to form（フォームに戻る。）
+      await press(DOWN + DOWN + DOWN + DOWN + ENTER); // Review （レビュー）
       expect(result.lastFrame()).toContain('Review custom model');
       expect(result.lastFrame()).toContain('low / high');
       expect(result.lastFrame()).not.toContain('API Key');
@@ -162,12 +162,12 @@ describe('LocalCustomModelForm', () => {
     expect(result.lastFrame()).not.toContain('Enabled betas');
     await expect(result).toMatchSvgSnapshot();
     await press(ENTER);
-    await press(ENTER); // Add adaptive alongside enabled
-    await press(DOWN.repeat(2) + ENTER); // No budget required
-    await press(DOWN.repeat(2) + ENTER); // Done modes
-    await press(DOWN.repeat(2) + ENTER); // Done thinking
-    await press(DOWN.repeat(4) + ENTER); // Done capabilities
-    await press(DOWN.repeat(4) + ENTER); // Review
+    await press(ENTER); // Add adaptive alongside enabled（enabled に加えて adaptive も選ぶ。）
+    await press(DOWN.repeat(2) + ENTER); // No budget required（予算の指定は不要。）
+    await press(DOWN.repeat(2) + ENTER); // Done modes（モードの設定を終える。）
+    await press(DOWN.repeat(2) + ENTER); // Done thinking（思考の設定を終える。）
+    await press(DOWN.repeat(4) + ENTER); // Done capabilities（対応機能の設定を終える。）
+    await press(DOWN.repeat(4) + ENTER); // Review （レビュー）
     expect(result.lastFrame()).toContain('Review custom model');
     expect(result.lastFrame()).not.toContain('API Key');
     expect(result.lastFrame()).not.toContain('betas');
@@ -213,18 +213,18 @@ describe('LocalCustomModelForm', () => {
       await result.waitUntilReady();
     };
     await result.waitUntilReady();
-    await press(DOWN + ENTER); // Name
+    await press(DOWN + ENTER); // Name（名前。）
     await press(ESC);
     expect(result.lastFrame()).toContain('❯ Name');
     await press(ENTER);
     expect(result.lastFrame()).toContain('Leave blank to use the model ID.');
     await press(ESC);
-    await press(DOWN.repeat(2) + ENTER); // Capabilities
-    await press(DOWN + ENTER); // Max output
+    await press(DOWN.repeat(2) + ENTER); // Capabilities（対応機能の項目。）
+    await press(DOWN + ENTER); // Max output（最大出力量。）
     await press(ESC);
     expect(result.lastFrame()).toContain('❯ Max output');
-    await press(DOWN.repeat(2) + ENTER); // Thinking
-    await press(ENTER); // Levels
+    await press(DOWN.repeat(2) + ENTER); // Thinking（思考。）
+    await press(ENTER); // Levels（強度の段階。）
     await press(DOWN.repeat(2));
     await press(ESC);
     expect(result.lastFrame()).toContain('❯ Effort levels');
@@ -287,6 +287,7 @@ describe('LocalCustomModelForm', () => {
         return dialog(visible);
       }
       // Register the parent's Escape handler before mounting the nested form.
+      // 入れ子のフォームをマウントする前に、親の Escape ハンドラーを登録する。
       const result = await renderWithProviders(
         hasParent ? <ParentDialog /> : dialog(true),
       );
@@ -315,7 +316,7 @@ describe('LocalCustomModelForm', () => {
       await press(ENTER);
       await press(DOWN + ENTER);
       await press(ENTER);
-      await press(ENTER); // Confirm the default context budget.
+      await press(ENTER); // Confirm the default context budget.（既定のコンテキスト予算を確定する。）
       await waitFor(() => expect(signal).toBeDefined());
       if (cancel === 'persist') {
         expect(result.lastFrame()).toContain('Saving...');
@@ -339,7 +340,7 @@ describe('LocalCustomModelForm', () => {
       }
       expect(result.lastFrame()).toContain('Checking connection...');
       expect(result.lastFrame()).toContain('Esc cancel check');
-      await press(ENTER); // A second save must not start another check.
+      await press(ENTER); // A second save must not start another check.（2 回目の保存で別のチェックを開始してはならない。）
       expect(createLocalProviderFromTui).toHaveBeenCalledTimes(1);
       if (cancel === 'unmount') {
         await act(async () => result.unmount());
@@ -365,7 +366,7 @@ describe('LocalCustomModelForm', () => {
             return { modelKey: 'custom/model', applied: true };
           },
         );
-        await press(ENTER); // Review again, with every field preserved.
+        await press(ENTER); // Review again, with every field preserved.（再び確認画面に戻っても、すべてのフィールドが保持されている。）
         await press(ENTER);
         await press(ENTER);
         await waitFor(() =>
@@ -410,9 +411,9 @@ describe('LocalCustomModelForm', () => {
     await press(ENTER);
     await press('glm-5.3');
     await press(ENTER);
-    await press(DOWN + DOWN + DOWN + ENTER); // Review
+    await press(DOWN + DOWN + DOWN + ENTER); // Review （レビュー）
     await press(ENTER);
-    await press(ENTER); // Confirm the default context budget.
+    await press(ENTER); // Confirm the default context budget.（既定のコンテキスト予算を確定する。）
     await waitFor(() =>
       expect(result.lastFrame()).toContain('Connection check failed'),
     );

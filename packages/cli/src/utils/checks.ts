@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-/* Fail to compile on unexpected values. */
+/* Fail to compile on unexpected values. （想定外の値がある場合はコンパイルエラーにする。） */
 export function assumeExhaustive(_value: never): void {}
 
 /**
@@ -18,6 +18,10 @@ export function assumeExhaustive(_value: never): void {}
  *   default:
  *     checkExhaustive(enumValue);
  * }
+ *
+ * 日本語
+ * 想定外の値を受けると例外を投げる。
+ * switch 文でよく使う。
  */
 export function checkExhaustive(
   value: never,

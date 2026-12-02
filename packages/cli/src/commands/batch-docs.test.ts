@@ -159,6 +159,7 @@ describe('assembleRequests', () => {
       bodyOf({ ...plan, maxOutputTokens: 8192, enableThinking: false }),
     ).toMatchObject({ max_tokens: 8192, enable_thinking: false });
     // Nothing configured: nothing injected, the provider default applies.
+    // 設定がなければ何も追加せず、プロバイダーの既定値を使う。
     expect(bodyOf(plan, freezeRequest(undefined))).not.toHaveProperty(
       'enable_thinking',
     );
@@ -182,6 +183,7 @@ describe('assembleRequests', () => {
 describe('freezeRequest', () => {
   it('disables thinking in the wire shape realtime uses for the model', () => {
     // Tiered Qwen reads reasoning_effort; other Qwen models the switch.
+    // 段階的な設定を持つ Qwen モデルは reasoning_effort を、他の Qwen モデルは有効・無効の切り替えを参照する。
     expect(freezeRequest({ reasoning: false }, 'qwen3.8-max').params).toEqual({
       reasoning_effort: 'none',
     });
@@ -189,6 +191,7 @@ describe('freezeRequest', () => {
       enable_thinking: false,
     });
     // Other families have their own knobs: send nothing and say so.
+    // 他のモデル系列には固有の設定があるため何も送らず、そのことを伝える。
     const gpt = freezeRequest({ reasoning: false }, 'gpt-5.4');
     expect(gpt.params).toEqual({});
     expect(gpt.notes.join()).toMatch(/not reproduced for gpt-5.4/);
@@ -240,6 +243,7 @@ describe('freezeRequest', () => {
 
   it('resolves the thinking switch with the realtime precedence', () => {
     // extra_body is merged last on the realtime wire, so it wins.
+    // リアルタイム経路では extra_body を最後に統合するので、その値が優先される。
     expect(
       freezeRequest({
         samplingParams: { enable_thinking: false },
@@ -263,6 +267,8 @@ describe('freezeRequest', () => {
     // realtime applies `reasoning: false` only after merging extra_body — so
     // there the switch ends up off. Freezing the preset verbatim instead
     // bills thinking tokens the user turned off.
+    // ModelStudio のプリセットには extra_body.enable_thinking: true があるが、リアルタイム経路では extra_body の統合後に reasoning: false を適用するので思考は無効になる。
+    // プリセットをそのまま固定すると利用者が無効にした思考トークンが課金されてしまう。
     const preset = {
       extra_body: { enable_thinking: true },
       reasoning: false as const,
@@ -333,6 +339,8 @@ describe('classifyResult', () => {
   it('delivers the completion verbatim, including meaningful whitespace', () => {
     // An indented Markdown code block loses its indent under trim(), and the
     // trailing newline is part of the generated file.
+    // trim() を適用するとインデント付き Markdown コードブロックの字下げが消える。
+    // 末尾の改行も生成するファイルの一部。
     const doc = '# Intro\n\n    indented code line\n';
     const verdict = classifyResult({
       custom_id: 'a#1',
@@ -445,6 +453,7 @@ describe('deliverResult', () => {
     fs.writeFileSync(target, 'written meanwhile');
     const realExists = fs.existsSync;
     // The target shows up between the existence check and the write.
+    // 存在確認から書き込みまでの間に保存先のファイルが作られる。
     const exists = vi
       .spyOn(fs, 'existsSync')
       .mockImplementation((p) => p !== target && realExists(p));
@@ -469,6 +478,8 @@ describe('deliverResult', () => {
     // A write that fails after O_CREAT (disk full mid-write) leaves a
     // truncated file; delivered as-is it would wedge the target as a
     // phantom "different content" conflict on every later collect.
+    // O_CREAT で作成した後にディスクが満杯になるなどして書き込みが失敗すると、ファイルが不完全なまま残る。
+    // これを配信済みとみなすと、以降の回収で毎回「内容が異なる」という見かけ上の競合が起き、先へ進めなくなる。
     const write = vi
       .spyOn(fs, 'writeFileSync')
       .mockImplementation((file, data, options) => {
@@ -567,6 +578,7 @@ describe('deliverResult', () => {
   it('holds without creating directories outside a symlinked parent', () => {
     // `linked/new/` does not exist yet: containment must be proven at the
     // nearest existing ancestor before mkdir creates anything outside.
+    // linked/new/ はまだ存在しないので、mkdir の前に一番近い既存の祖先ディレクトリがプロジェクト内にあることを確認する。
     const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'batch-outside-'));
     try {
       fs.symlinkSync(outside, path.join(root, 'linked'));

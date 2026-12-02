@@ -43,11 +43,19 @@ public class TenantContextFilter extends OncePerRequestFilter {
         String path = PublicSurface.pathWithinApplication(request);
         // The terminal upgrade carries its identity in the single-use ticket,
         // not the tenant header a browser WebSocket cannot set.
+        //
+        // 日本語
+        // ブラウザーの WebSocket ではテナントヘッダーを設定できない。
+        // 端末のアップグレードでは使い捨てチケットが識別情報を伝える。
         if (PublicSurface.terminalUpgrade(request)) {
             return true;
         }
         // The client-files MCP leg carries no tenant context: the binding is
         // resolved by Session and the relay credential is the only admission.
+        //
+        // 日本語
+        // クライアントファイルの MCP 側の経路にはテナントコンテキストを持たせない。
+        // Session から紐付けを解決し、中継認証情報だけで受け付けを判定する。
         if (path.startsWith(MANAGED_CLIENT_FILES_PREFIX)) {
             return true;
         }

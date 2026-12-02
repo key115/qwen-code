@@ -13,6 +13,7 @@ import { type SessionStats } from '../contexts/SessionContext.js';
 import { ToolCallDecision } from '@qwen-code/core';
 
 // Mock the context to provide controlled data for testing
+// テストで扱うデータを指定できるよう、コンテキストをモックに置き換える。
 vi.mock('../contexts/SessionContext.js', async (importOriginal) => {
   const actual = await importOriginal<typeof SessionContext>();
   return {

@@ -25,6 +25,7 @@ import {
 } from '@qwen-code/core';
 
 // Mock Core Scheduler
+// コアのスケジューラーをモックに差し替えます。
 vi.mock('@qwen-code/core', async (importOriginal) => {
   const actual =
     await importOriginal<typeof import('@qwen-code/core')>();
@@ -150,6 +151,7 @@ describe('useToolScheduler', () => {
     const [toolCalls] = result.current;
     expect(toolCalls).toHaveLength(1);
     // Expect Core Object structure, not Display Object
+    // 表示用オブジェクトの形式ではなく、コアのオブジェクト形式を期待します。
     expect(toolCalls[0]).toMatchObject({
       request: { callId: 'call-1', name: 'test_tool' },
       status: CoreToolCallStatus.Executing,
@@ -201,6 +203,7 @@ describe('useToolScheduler', () => {
     expect(result.current[0][0].responseSubmittedToAssistant).toBe(true);
 
     // Verify flag is preserved across updates
+    // 更新後もフラグが保持されることを確認します。
     act(() => {
       mockToolCallSnapshots.publishToolCallSnapshot({
         toolCalls: [mockToolCall],
@@ -544,7 +547,7 @@ describe('useToolScheduler', () => {
     const callSub = {
       ...callRoot,
       request: { ...callRoot.request, callId: 'call-sub' },
-      status: CoreToolCallStatus.AwaitingApproval as const, // Must be awaiting approval to be tracked
+      status: CoreToolCallStatus.AwaitingApproval as const, // Must be awaiting approval to be tracked（追跡対象になるには、承認待ちである必要があります。）
       toolCallScopeId: 'subagent-1',
       correlationId: 'corr-sub',
       confirmationDetails: { type: 'info', title: 'Confirm', prompt: 'Yes?' },
@@ -699,6 +702,7 @@ describe('useToolScheduler', () => {
     expect(result.current[0][0].status).toBe(CoreToolCallStatus.Executing);
 
     // Background tool should not be shown
+    // バックグラウンドのツールは表示されないはずです。
     const backgroundTool = {
       status: CoreToolCallStatus.Executing as const,
       request: {
@@ -721,6 +725,7 @@ describe('useToolScheduler', () => {
 
     // The subagent list should now be empty because the previously approved tool
     // is gone from the current list, and the new tool doesn't need approval.
+    // 先に承認済みだったツールが現在のリストに存在せず、新しいツールには承認が不要なので、サブエージェント一覧は空のはずです。
     expect(result.current[0]).toHaveLength(0);
   });
 

@@ -20,6 +20,7 @@ export type { ModifiedScope } from './featureToggleUtils.js';
 /**
  * Metadata representing the result of a skill settings operation.
  */
+// スキルの設定操作の結果を示すメタデータ。
 export interface SkillActionResult
   extends Omit<FeatureActionResult, 'featureName'> {
   skillName: string;
@@ -57,6 +58,8 @@ const skillStrategy: FeatureToggleStrategy = {
  * Enables a skill by removing it from the disabled list.
  * When a scope is provided, only that scope is written to.
  */
+// 無効化リストから取り除いて、スキルを有効にする。
+// スコープの指定があれば、そのスコープだけに書き込む。
 export function enableSkill(
   settings: CommandSettings,
   skillName: string,
@@ -77,6 +80,7 @@ export function enableSkill(
 /**
  * Disables a skill by adding it to the disabled list in the specified scope.
  */
+// 指定したスコープの無効化リストに追加して、スキルを無効にする。
 export function disableSkill(
   settings: CommandSettings,
   skillName: string,

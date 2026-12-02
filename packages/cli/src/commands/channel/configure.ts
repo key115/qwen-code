@@ -16,6 +16,8 @@ import {
  * The login helpers report progress as events so the daemon can serve them to
  * a browser; the terminal rendering lives here.
  */
+// ログイン用のヘルパーは進捗をイベントで伝え、デーモンからブラウザーへ配信できるようにする。
+// 端末への表示はここで行う。
 function printQrCode(qr: WeixinQrCode): void {
   if (qr.qrcodeUrl) {
     writeStderrLine(`QR code URL: ${qr.qrcodeUrl}`);
@@ -59,6 +61,7 @@ export const configureWeixinCommand: CommandModule<
     }
 
     // Default action: login
+    // 既定の操作はログイン。
     const existing = loadAccount();
     if (existing) {
       writeStdoutLine(

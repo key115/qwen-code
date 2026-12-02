@@ -54,10 +54,13 @@ class SharedExternalDispatchTest {
         assertNotNull(executions.claimValidatedDispatch(first.getExecutionCallId(), "owner-a", lease, read));
         assertNotNull(executions.claimValidatedDispatch(second.getExecutionCallId(), "owner-b", lease, read));
         // A new write admission stays fenced while a read is in flight.
+        // 読み取りが進行中の間、新しい書き込み要求の受付はフェンスされたままである。
         assertNull(executions.claimValidatedDispatch(write.getExecutionCallId(), "owner-w", lease, writePayload));
         // Taking over a lapsed claim is lifecycle maintenance, not a new
         // admission: the payload-less claim path must not be judged as a
         // writer and refused while a read runs on the same binding.
+        // 失効した操作権の引き継ぎは、受付済み実行のライフサイクル保守である。ペイロードなしの操作権取得
+        // を書き込み元とみなし、同じバインディングで読み取りが動いているという理由で拒否してはならない。
         try (var connection = source.getConnection();
                 var statement = connection.prepareStatement("UPDATE ma_tool_execution SET dispatch_lease_until = 1"
                         + " WHERE execution_call_id = ?")) {
@@ -105,9 +108,11 @@ class SharedExternalDispatchTest {
         }
         var lease = Duration.ofMinutes(1);
         // The writer holds the shared slot; both read disjuncts must fence.
+        // 書き込み元が共有枠を持っているため、どちらの読み取り条件でもフェンスされる必要がある。
         assertNotNull(executions.claimValidatedDispatch(writer.getExecutionCallId(), "owner-w", lease, writePayload));
         assertNull(executions.claimValidatedDispatch(reader.getExecutionCallId(), "owner-r", lease, read));
         // Once the writer settles, a read claims again.
+        // 書き込みが確定すれば読み取りは再び操作権を取得できる。
         try (var connection = source.getConnection();
                 var statement = connection.prepareStatement("UPDATE ma_tool_execution SET execution_state = 'SETTLED'"
                         + " WHERE execution_call_id = ?")) {

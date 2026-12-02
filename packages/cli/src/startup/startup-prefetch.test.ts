@@ -169,6 +169,9 @@ describe('startupPrefetch', () => {
   });
 
   // The update check waits UPDATE_CHECK_DELAY_MS before it starts.
+  //
+  // 日本語
+  // 更新の確認は UPDATE_CHECK_DELAY_MS だけ待ってから始まる。
   async function settle() {
     await vi.advanceTimersByTimeAsync(UPDATE_CHECK_DELAY_MS);
     await vi.dynamicImportSettled();
@@ -759,8 +762,15 @@ describe('startupPrefetch', () => {
   it('starts batch auto-collect for interactive sessions by default', async () => {
     // Update check off: when it and auto-collect import the mocked update
     // emitter in the same tick, vitest hands one of them the real module.
+    //
+    // 日本語
+    // 更新確認が無効な場合の検査。更新確認と自動収集が同じ tick でモックの更新通知モジュールを
+    // インポートすると、Vitest は一方に実物のモジュールを渡す。
     const settings = makeSettings(false);
     // The working directory, not the project root, scopes the collector.
+    //
+    // 日本語
+    // 収集対象の範囲は作業ディレクトリで決まる。プロジェクトのルートとは限らない。
     startPostRenderPrefetches(
       makeConfig({ getWorkingDir: () => '/repo/sub' } as Partial<Config>),
       settings,
@@ -780,11 +790,17 @@ describe('startupPrefetch', () => {
       ).resolveEndpoint(),
     ).toMatchObject({ baseUrl: 'http://b' });
     // The session's own loaded settings, not a re-read from disk.
+    //
+    // 日本語
+    // 現在のセッションが読み込んだ設定を使う。ディスクから読み直さない。
     expect(mockResolveEndpoint).toHaveBeenCalledWith(
       process.env,
       expect.objectContaining({ settings: settings.merged }),
     );
     // Notices go through the update-notice channel, deferred while streaming.
+    //
+    // 日本語
+    // 更新通知は専用の経路で送り、ストリーミング中は表示を待つ。
     options.notify('Batch task t: 2 result(s) delivered.');
     expect(mockUpdateEventEmit).toHaveBeenCalledWith('update-info', {
       message: 'Batch task t: 2 result(s) delivered.',

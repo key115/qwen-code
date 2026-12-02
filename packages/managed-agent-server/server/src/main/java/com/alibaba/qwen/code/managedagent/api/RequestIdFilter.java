@@ -21,6 +21,9 @@ public class RequestIdFilter extends OncePerRequestFilter {
     private static final String MDC_KEY = "requestId";
     private static final String ATTRIBUTE = RequestIdFilter.class.getName();
     // Header-safe and log-safe: visible ASCII only, up to the contract's 128.
+    //
+    // 日本語
+    // ヘッダーとログで安全に使用できるよう、契約の上限 128 文字までの可視 ASCII 文字に限る。
     private static final Pattern SAFE = Pattern.compile("[\\x21-\\x7E]{1,128}");
 
     @Override
@@ -40,6 +43,10 @@ public class RequestIdFilter extends OncePerRequestFilter {
 
     // The contract allows any string up to 128 characters, so an id that is
     // unsafe to echo is ignored rather than rejected.
+    //
+    // 日本語
+    // 契約は 128 文字までの任意の文字列を許すため、
+    // 応答にそのまま返せない ID はリクエストを拒否せず無視する。
     public static void useClientId(HttpServletRequest request,
             HttpServletResponse response, String requestId) {
         if (requestId != null && SAFE.matcher(requestId).matches()) {

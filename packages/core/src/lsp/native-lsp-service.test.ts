@@ -157,7 +157,7 @@ const inTempDirWithFakeTimers = (
   fn: (dir: string) => Promise<void>,
 ) => inTempDir(prefix, fn, true);
 
-/** Runs pending fake timers, then settles the already-started operation. */
+/** Runs pending fake timers, then settles the already-started operation. （保留中の偽タイマーを実行し、開始済みの操作の結果を確定させます。） */
 async function settle<T>(promise: Promise<T>): Promise<T> {
   await vi.runAllTimersAsync();
   return promise;
@@ -218,7 +218,7 @@ const makeHandle = (
   connection,
 });
 
-/** Server manager for query tests; `isTypescriptServer` is omitted unless given. */
+/** Server manager for query tests; `isTypescriptServer` is omitted unless given. （照会テスト用のサーバーマネージャーです。指定がない場合は isTypescriptServer を省きます。） */
 const managerFor = (
   key: string,
   handle: unknown,
@@ -232,7 +232,7 @@ const managerFor = (
     : { isTypescriptServer: () => isTypescriptServer }),
 });
 
-/** A service rooted at `dir` with its own workspace, emitter and discovery. */
+/** A service rooted at `dir` with its own workspace, emitter and discovery. （dir をルートとし、独自のワークスペース、イベントエミッター、探索処理を持つサービスです。） */
 function workspaceService(dir: string, serverManager: unknown) {
   const workspace = new MockWorkspaceContext();
   workspace.rootPath = dir;
@@ -268,7 +268,7 @@ function expectDidOpen(
   );
 }
 
-/** Connection logging `send:<method>` / `request:<method>` into `events`. */
+/** Connection logging `send:<method>` / `request:<method>` into `events`. （events に send:<method> や request:<method> を記録する接続です。） */
 const loggingConnection = (
   events: string[],
   answer: (method: string) => unknown = () => null,
@@ -316,7 +316,7 @@ describe('NativeLspService', () => {
       options,
     );
 
-  /** Service rooted at `dir` whose server manager is `{ reconcileServerConfigs, ...extra }`. */
+  /** Service rooted at `dir` whose server manager is `{ reconcileServerConfigs, ...extra }`. （dir をルートとし、サーバーマネージャーに { reconcileServerConfigs, ...extra } を使うサービスです。） */
   function reconcilingService(
     dir: string,
     reconcileServerConfigs: unknown,
@@ -327,7 +327,7 @@ describe('NativeLspService', () => {
     return service;
   }
 
-  /** One ready TypeScript server plus a TS file on disk, for replay tests. */
+  /** One ready TypeScript server plus a TS file on disk, for replay tests. （再送テスト向けに、準備済みの TypeScript サーバー1つと、ディスク上の TS ファイルを用意します。） */
   function setupTsReplay(
     dir: string,
     file = 'main.ts',
@@ -492,6 +492,9 @@ describe('NativeLspService', () => {
         );
       expect(new Set(openedUris)).toEqual(new Set([uri, secondUri]));
       // The reload snapshot consumed the durable set.
+      //
+      // 日本語
+      // 再読み込みスナップショットが保持済みの集合を消費しました。
       expect(internals.replayUris.has(TS)).toBe(false);
       expect(vi.getTimerCount()).toBe(0);
     }));
@@ -988,6 +991,9 @@ describe('NativeLspService', () => {
       );
 
       // didOpen fires before the definition request, 200ms apart.
+      //
+      // 日本語
+      // didOpen が定義要求より先に発生し、間隔は200ミリ秒です。
       expect(timeline.length).toBe(2);
       expect(timeline[0]!.event).toBe('didOpen');
       expect(timeline[1]!.event).toBe('definition');
@@ -1009,16 +1015,22 @@ describe('NativeLspService', () => {
         makeHandle(connection),
       );
 
-      await hover(lspService, uri); // opens the document
+      await hover(lspService, uri); // opens the document（ドキュメントを開きます。）
       expect(didOpenCount).toBe(1);
 
       // Second hover should neither re-open nor delay.
+      //
+      // 日本語
+      // 2回目の hover ではドキュメントを開き直さず、待ち時間も入りません。
       const startTime = Date.now();
       await hover(lspService, uri);
       const elapsed = Date.now() - startTime;
 
       expect(didOpenCount).toBe(1);
       // Well under 200ms with fake timers.
+      //
+      // 日本語
+      // 偽タイマーでは200ミリ秒を大きく下回ります。
       expect(elapsed).toBeLessThan(200);
     }));
 
@@ -1040,6 +1052,9 @@ describe('NativeLspService', () => {
         ),
       });
       // Warmup delegates its open through the service-owned synchronization.
+      //
+      // 日本語
+      // ウォームアップは、ドキュメントを開く処理をサービスの同期機能に委ねます。
       internalsOf(lspService).serverManager = managerFor(
         'typescript',
         makeHandle(connection, 'typescript', ['typescript'], TS, ['--stdio']),
@@ -1050,12 +1065,18 @@ describe('NativeLspService', () => {
       );
 
       // First request opens queryUri via ensureDocumentSynchronized; warmup opens warmupUri.
+      //
+      // 日本語
+      // 最初の要求は ensureDocumentSynchronized 経由で queryUri を開き、ウォームアップは warmupUri を開きます。
       await hover(lspService, queryUri);
 
       expect(didOpenUris).toContain(queryUri);
       const countAfterFirst = didOpenUris.length;
 
       // warmupUri was tracked by the first call's warmup, so it is not reopened.
+      //
+      // 日本語
+      // 最初の呼び出しのウォームアップで warmupUri を追跡済みなので、開き直しません。
       await hover(lspService, warmupUri);
 
       expect(didOpenUris.length).toBe(countAfterFirst);
@@ -1070,6 +1091,9 @@ describe('NativeLspService', () => {
           if (method !== 'textDocument/documentSymbol') return null;
           requestCount += 1;
           // First call returns empty (server still indexing), second returns data
+          //
+          // 日本語
+          // サーバーがまだインデックスを作成中のため最初は空になり、2回目の呼び出しでデータが返ります。
           if (requestCount === 1) return [];
           return [
             {
@@ -1095,6 +1119,9 @@ describe('NativeLspService', () => {
       const results = await settle(service.documentSymbols(uri));
 
       // Should have retried: 2 requests total
+      //
+      // 日本語
+      // 再試行が発生し、要求は合計2回のはずです。
       expect(requestCount).toBe(2);
       expect(results.length).toBe(1);
       expect(results[0]?.name).toBe('Main');
@@ -1120,6 +1147,9 @@ describe('NativeLspService', () => {
       await settle(lspService.documentSymbols(uri));
 
       // Should NOT have retried: only 1 request
+      //
+      // 日本語
+      // 再試行は発生せず、要求は1回だけのはずです。
       expect(requestCount).toBe(1);
     }));
 
@@ -1144,10 +1174,16 @@ describe('NativeLspService', () => {
       );
 
       // First call opens the document (retry is allowed on this call)
+      //
+      // 日本語
+      // 最初の呼び出しでドキュメントを開きます。この呼び出しでは再試行できます。
       await hover(service, uri);
       requestCount = 0;
 
       // Document already open: no retry even though the result is empty.
+      //
+      // 日本語
+      // ドキュメントは開いているので、結果が空でも再試行しません。
       await settle(service.documentSymbols(uri));
 
       expect(requestCount).toBe(1);
@@ -1156,6 +1192,11 @@ describe('NativeLspService', () => {
   // PR #4333 review fold-in: covers applyTextEdits' two error branches (the
   // only-ENOENT read guard and the W_OK access check), reached through a
   // typed cast so the private method need not be public just for tests.
+  //
+  // 日本語
+  // PR #4333 のレビューを反映し、applyTextEdits の2つのエラー経路を検証します。
+  // 読み込み時に ENOENT だけを許容する判定と、W_OK によるアクセス確認です。
+  // 型アサーションを使って呼び出すため、テストのためにプライベートメソッドを公開する必要はありません。
   describe('applyTextEdits — error branches', () => {
     let tmpDir: string;
     const noChmod = !arePermissionBitsEnforced();
@@ -1169,7 +1210,7 @@ describe('NativeLspService', () => {
         { range: zeroRange(), newText },
       ]);
 
-    /** Writes a file with `mode`, edits it, restores 0o644; returns the error code and final text. */
+    /** Writes a file with `mode`, edits it, restores 0o644; returns the error code and final text. （mode を指定してファイルを作成して編集し、権限を 0o644 に戻します。エラーコードと最後のテキストを返します。） */
     async function editProtected(
       name: string,
       content: string,
@@ -1192,6 +1233,9 @@ describe('NativeLspService', () => {
     beforeEach(() => {
       tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lsp-edits-error-'));
       // Override the workspace mock so any path inside tmpDir is in-scope.
+      //
+      // 日本語
+      // ワークスペースのモックを上書きし、tmpDir 内のすべてのパスを対象にします。
       (
         mockWorkspace as unknown as {
           isPathWithinWorkspace: (p: string) => boolean;
@@ -1202,15 +1246,18 @@ describe('NativeLspService', () => {
     afterEach(() => {
       try {
         // Restore perms before rm so cleanup can traverse 0o000 / 0o444 files.
+        //
+        // 日本語
+        // 後片付けで 0o000 や 0o444 のファイルも処理できるよう、rm の前に権限を戻します。
         for (const f of fs.readdirSync(tmpDir)) {
           try {
             fs.chmodSync(path.join(tmpDir, f), 0o644);
           } catch {
-            /* ignore */
+            /* ignore （例外を無視します。） */
           }
         }
       } catch {
-        /* ignore */
+        /* ignore （例外を無視します。） */
       }
       fs.rmSync(tmpDir, { recursive: true, force: true });
     });
@@ -1227,6 +1274,10 @@ describe('NativeLspService', () => {
         expect(code).toBe('EACCES');
         // Unchanged: a read failure must not take the pre-fix "treat as
         // empty, overwrite with edits" path.
+        //
+        // 日本語
+        // 読み取りの失敗が起きても、内容はそのままです。
+        // 修正前のように空データとして処理して編集内容で上書きしないことを確認します。
         expect(text).toBe('original content');
       },
     );
@@ -1242,6 +1293,9 @@ describe('NativeLspService', () => {
         );
         expect(code).toMatch(/^E(ACCES|PERM)$/);
         // Unchanged: the atomic rename did NOT bypass perms.
+        //
+        // 日本語
+        // 内容は変化しません。アトミックな名前変更でアクセス権限が無視されることはありません。
         expect(text).toBe('do not modify me');
       },
     );

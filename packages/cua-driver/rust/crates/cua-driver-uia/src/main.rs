@@ -16,6 +16,17 @@
 //
 // The restart marker is private to this authenticated worker hop; no public
 // client route is exposed.
+// cua-driver-uia は Windows の uiAccess 権限で動くツールワーカー。
+//
+// 親 PID ごとに分けた名前付きパイプで、qwen-cua-driver のデーモンパイプ
+// （\\.\pipe\qwen-cua-driver）と同じ形式の改行区切り JSON 要求を受ける。
+// ここはデーモン内部の権限境界である。公開 CLI／MCP のクライアントはデーモンの
+// 正規の認可経路を使う必要があり、ワーカーを直接呼び出すことはできない。
+//
+// プロトコルは要求・応答ともに 1 行 1 JSON オブジェクト。
+//
+// 再起動マーカーは、この認証済みワーカー接続の内部だけ
+// で使う。公開クライアント向けの経路は設けない。
 
 #[cfg(not(target_os = "windows"))]
 fn main() {
@@ -334,6 +345,8 @@ async fn async_main(authorized_parent_pid: u32) -> anyhow::Result<()> {
         .ok_or_else(|| anyhow::anyhow!("build current-user UIAccess pipe security descriptor"))?;
     // Hold the descriptor for the worker lifetime. Windows reclaims it at
     // process exit; every pipe instance receives the same current-user ACL.
+    // ワーカーの存続中は記述子を保持する。プロセス終了時に Windows が回収する。
+    // すべてのパイプインスタンスには、現在の利用者に対する同じ ACL を適用する。
     let security_attributes = &pipe_security.0 as *const _ as *mut std::ffi::c_void;
 
     loop {
@@ -421,6 +434,9 @@ async fn async_main(authorized_parent_pid: u32) -> anyhow::Result<()> {
                     // A provider-blocked COM thread cannot be cancelled safely.
                     // Keep the process alive until the parent has parsed this
                     // response; the authenticated parent then retires this PID.
+                    // プロバイダー内で停止した COM スレッドは安全にキャンセルできない。
+                    // 親がこの応答を解析するまでプロセスを生かし、その後、
+                    // 認証済みの親がこの PID のプロセスを終了させる。
                     break;
                 }
             }
@@ -480,6 +496,11 @@ async fn handle_request(
             // authorization and action coordination; this private hop invokes
             // only the platform implementation while retaining session evidence
             // for revision lineage and element-token isolation.
+            // 名前付きパイプは要求を解析する前に、親の PID と SID が
+            // 正確に一致することを認証する。親がすでに正規の認可と
+            // 操作の調整を終えているため、この非公開接続では
+            // プラットフォーム実装だけを呼ぶ。リビジョンの系譜と
+            // 要素トークンの分離に必要なセッション情報は保持する。
             let result = reg
                 .invoke_from_authenticated_uiaccess_parent(&tool_name, args)
                 .await;
@@ -504,17 +525,26 @@ async fn handle_request(
                 // Private authenticated worker hop only. The parent restores
                 // this exact record and performs the canonical public action
                 // projection once; it is never exposed through MCP/SDK.
+                // 認証済みの非公開ワーカー接続だけで使う。親が元の
+                // 実行記録を正確に復元し、一度だけ標準の公開用形式に
+                // 変換する。内部記録自体は MCP／SDK には公開しない。
                 result_obj["_uiaccessActionRecord"] = action_record.debug_json();
             }
             // A tool-level refusal is a successfully delivered ToolResult, not
             // a worker transport failure. Keep its structured error code and
             // lifecycle evidence intact for the parent SDK.
+            // ツールの拒否は、ToolResult が正常に届いたことを示す。
+            // ワーカーとの通信の失敗とは区別し、構造化エラーコードと
+            // ライフサイクルの記録をそのまま親 SDK に渡す。
             PipeResponse::ok(result_obj)
         }
         "shutdown" => {
             // Worker shutdown is unsupported in the prototype — restarting requires
             // ShellExecute which the main daemon doesn't have a clean path to. Treat
             // as a no-op for now; the supervising launcher can taskkill the process.
+            // この試作版はワーカーのシャットダウンに対応しない。再起動に必要な ShellExecute を
+            // メインデーモンから正規に呼ぶ経路がないため、現時点では何もせずに戻る。
+            // 必要なら監督元のランチャーが taskkill でプロセスを終了できる。
             PipeResponse::ok(
                 serde_json::json!({"shutdown": false, "reason": "uia worker ignores shutdown"}),
             )

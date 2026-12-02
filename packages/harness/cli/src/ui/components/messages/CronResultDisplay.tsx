@@ -11,8 +11,10 @@ import type { CronResult } from '@qwen-code/core';
 import { theme } from '../../semantic-colors.js';
 
 /** Max prompt length in full-width display (create result). */
+// 作成結果を全幅表示する際のプロンプトの最大長。
 const PROMPT_MAX_FULL = 80;
 /** Max prompt length in compact list display. */
+// 一覧を簡易表示する際のプロンプトの最大長。
 const PROMPT_MAX_LIST = 60;
 
 interface CronResultDisplayProps {
@@ -82,6 +84,8 @@ function CronDeleteDisplay({
  * Display a list of scheduled cron jobs with human-readable schedules.
  * Shows "No scheduled jobs" when the list is empty.
  */
+// 登録済みの cron ジョブを、人が読みやすいスケジュールで一覧表示する。
+// 空の場合は「No scheduled jobs」を表示する。
 function CronListDisplay({
   result,
 }: {
@@ -135,6 +139,8 @@ function CronListDisplay({
  * Dispatches to specialized display components based on result type.
  * Returns null for unknown result types.
  */
+// 作成、削除、列挙の cron 操作結果を種類ごとの表示コンポーネントに渡して描画する。
+// 未知の結果型なら null を返す。
 export const CronResultDisplay: React.FC<CronResultDisplayProps> = ({
   result,
 }) => {

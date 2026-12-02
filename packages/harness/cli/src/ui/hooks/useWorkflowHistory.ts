@@ -62,6 +62,7 @@ export function mergeWorkflowHistoryTasks(
   }
   for (const task of liveTasks) {
     // The live task owns runtime controls and the freshest progress.
+    // 実行中のタスクが実行時の操作を担当し、最新の進捗を保持する。
     tasksByRunId.set(task.workflowRunId, task);
   }
 

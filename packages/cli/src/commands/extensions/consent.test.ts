@@ -382,6 +382,7 @@ describe('requestConsentOrFail', () => {
         expect.stringContaining('gcp:audit'),
       );
       // A new workflow has no earlier script to have changed from.
+      // 新しく追加したワークフローには、変更前のスクリプトが存在しない。
       expect(mockRequestConsent).not.toHaveBeenCalledWith(
         expect.stringContaining('changed since the installed version'),
       );
@@ -389,6 +390,8 @@ describe('requestConsentOrFail', () => {
 
     // The consent text lists names and descriptions, so a code-only update
     // produces identical text; the digest comparison is what asks again.
+    // 同意画面に載るのは名前と説明なので、コードだけを変更しても表示文は同じ。
+    // ダイジェストを比較して改めて同意を求める。
     it('should request consent naming the scripts whose code changed', async () => {
       mockRequestConsent.mockResolvedValueOnce(true);
 

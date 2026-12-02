@@ -29,6 +29,7 @@ interface CommandsListProps {
 }
 
 /** Human-readable labels for each CommandKind. */
+// CommandKind ごとの分かりやすい表示名。
 const KIND_LABEL_KEYS: Record<CommandKind, UiMessageKey> = {
   [CommandKind.BUILT_IN]: 'commands.kind.builtIn',
   [CommandKind.DYNAMIC]: 'commands.kind.dynamic',
@@ -42,6 +43,8 @@ const KIND_LABEL_KEYS: Record<CommandKind, UiMessageKey> = {
 /**
  * Ordered list of command kinds for display (first = top tab).
  */
+// コマンドの種類をタブの表示順に並べた一覧。
+// 先頭の種類を最初のタブにする。
 const ORDERED_KINDS: CommandKind[] = [
   CommandKind.BUILT_IN,
   CommandKind.DYNAMIC,
@@ -66,6 +69,9 @@ const MAX_ITEMS_TO_SHOW = 10;
  * Uses BaseTabDialog + SettingsListPanel for consistent UI patterns.
  * ESC closes the view.
  */
+// 登録されたスラッシュコマンドを種類別のタブで一覧表示するダイアログ。
+// 各コマンドは読み取り専用で、名前の直下に説明を表示する。
+// BaseTabDialog と SettingsListPanel で他の画面と操作をそろえ、Esc で閉じる。
 export const CommandsList: React.FC<CommandsListProps> = ({ onClose }) => {
   const { slashCommands } = useUIState();
   const i18n = useI18nService();
@@ -73,12 +79,14 @@ export const CommandsList: React.FC<CommandsListProps> = ({ onClose }) => {
   const { locale } = i18n;
   const builtinCommandDescriptionKeys = useCommandDescriptionKeys();
   // Filter out hidden commands
+  // 非表示のコマンドを除く。
   const visibleCommands = useMemo(
     () => (slashCommands ?? []).filter((cmd) => !cmd.hidden),
     [slashCommands],
   );
 
   // Count commands per kind and determine initial active tab
+  // 種類ごとのコマンド数を数え、最初に表示するタブを決める。
   const { kindCounts, initialTab } = useMemo(() => {
     const counts = new Map<CommandKind, number>();
     for (const kind of ORDERED_KINDS) {
@@ -89,6 +97,7 @@ export const CommandsList: React.FC<CommandsListProps> = ({ onClose }) => {
     }
 
     // Pick the first non-empty tab in display order
+    // 表示順で最初に項目があるタブを選ぶ。
     let first: CommandKind = CommandKind.BUILT_IN;
     for (const kind of ORDERED_KINDS) {
       if ((counts.get(kind) ?? 0) > 0) {
@@ -102,6 +111,7 @@ export const CommandsList: React.FC<CommandsListProps> = ({ onClose }) => {
   const [activeTab, setActiveTab] = useState<CommandKind>(initialTab);
 
   // Build tabs (only show tabs that have commands)
+  // コマンドがある種類だけタブを作る。
   const tabs: TabItem[] = useMemo(
     () =>
       ORDERED_KINDS.filter((kind) => (kindCounts.get(kind) ?? 0) > 0).map(
@@ -114,6 +124,7 @@ export const CommandsList: React.FC<CommandsListProps> = ({ onClose }) => {
   );
 
   // Filter and sort commands for active tab
+  // 選択中のタブに該当するコマンドを絞り込み、並べ替える。
   const filteredCommands = useMemo(
     () =>
       visibleCommands
@@ -123,6 +134,7 @@ export const CommandsList: React.FC<CommandsListProps> = ({ onClose }) => {
   );
 
   // Max commands across all tabs for stable layout height
+  // タブを切り替えても表示の高さを保てるよう、1つのタブにあるコマンド数の最大値を求める。
   const maxCommandsAcrossTabs = useMemo(() => {
     let max = 0;
     for (const count of kindCounts.values()) {
@@ -132,6 +144,7 @@ export const CommandsList: React.FC<CommandsListProps> = ({ onClose }) => {
   }, [kindCounts]);
 
   // Convert slash commands to SettingsDialogItem[]
+  // スラッシュコマンドを SettingsDialogItem の配列に変換する。
   const listItems: SettingsDialogItem[] = useMemo(
     () =>
       filteredCommands.map((cmd) => {
@@ -166,6 +179,7 @@ export const CommandsList: React.FC<CommandsListProps> = ({ onClose }) => {
   const handleClose = onClose ?? (() => {});
 
   // No-op handlers for read-only mode
+  // 読み取り専用の一覧で使う、何もしないハンドラー。
   const noopToggle = (_key: string, _item: SettingsDialogItem) => {};
   const noopEdit = (
     _key: string,

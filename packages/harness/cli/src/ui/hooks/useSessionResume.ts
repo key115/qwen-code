@@ -46,14 +46,18 @@ interface UseSessionResumeParams {
   resumedSessionData?: SessionResumeData;
   worktreeStartupRequest?: WorktreeStartupRequest;
   /** One-time startup actions (resume, worktree) wait while this is true. */
+  // true の間は、セッション再開やワークツリーの処理など起動時に一度だけ行う操作を待機させる。
   isStartupHeld: boolean;
   replaceMessages?: ReplaceMessagesFn;
   /** Recount the installed history with the restored model and prompt context. */
+  // 読み込んだ履歴を、復元したモデルとプロンプトのコンテキストで数え直す。
   refreshContextTokenCount: () => Promise<void>;
   /**
    * Receives the resumed session's stored custom title (undefined when it has
    * none) once the runtime has switched to that session.
    */
+  // ランタイムが再開先に切り替わったところで、そのセッションに保存されていたカスタムタイトルを受け取る。
+  // なければ undefined。
   onResumedCustomTitle?: (title: string | undefined, sessionId: string) => void;
   onProjectResume?: ProjectResumeHandler;
   initialResumeOptions?: SessionResumeOptions;
@@ -73,6 +77,9 @@ export interface SessionResumeOptions {
    * runtime switch. Only set for mid-session resume; the initial startup
    * resume has no live outgoing session to end.
    */
+  // ランタイムを切り替える直前に、それまでのセッションの SessionEnd(resume) を発火させる。
+  // 実行途中の再開にだけ設定する。
+  // 起動時に再開する場合は終了させる既存のセッションがない。
   endOutgoingSession?: boolean;
   initialSessionTitle?: string;
 }
@@ -86,6 +93,7 @@ function logSessionResumeWarning(
     runLogger.warn(event, error, ...details);
   } catch {
     // Session outcome must not depend on diagnostic logging availability.
+    // 診断ログを出せるかどうかが、セッションの結果に影響してはならない。
   }
 }
 
@@ -148,6 +156,8 @@ function summarizeHistoryTypes(items: readonly HistoryItemWithoutId[]): string {
  * Provides a callback to load history for resume and automatically
  * handles command-line resume on mount.
  */
+// セッションの再開を扱うフック。
+// 再開用の履歴を読み込むコールバックを提供し、マウント時にはコマンドラインで指定された再開を自動処理する。
 export function useSessionResume({
   config,
   historyManager,
@@ -184,6 +194,7 @@ export function useSessionResume({
   const resumeInFlightRef = useRef(false);
   // Held in a ref so an inline callback from the caller does not recreate
   // loadHistoryForResume on every render.
+  // 呼び出し元が行内でコールバックを作っても、描画ごとに loadHistoryForResume を作り直さないよう参照に保持する。
   const onResumedCustomTitleRef = useRef(onResumedCustomTitle);
   useEffect(() => {
     onResumedCustomTitleRef.current = onResumedCustomTitle;
@@ -250,6 +261,7 @@ export function useSessionResume({
   );
 
   // Use refs to avoid dependency chain that causes infinite loop
+  // 無限ループを招く依存関係の連鎖を防ぐため、参照を使う。
   const historyManagerRef = useRef(historyManager);
   const requestTranscriptReplacementRef = useRef(requestTranscriptReplacement);
 
@@ -320,6 +332,8 @@ export function useSessionResume({
           // The outgoing session is about to be replaced. Fire SessionEnd
           // while it is still the active session, mirroring ACP's
           // replaceSession teardown ordering.
+          // 現在のセッションを置き換える直前、そのセッションがまだ有効なうちに SessionEnd を発火させる。
+          // ACP の replaceSession の終了処理と同じ順序。
           try {
             await config
               .getHookSystem()
@@ -446,11 +460,15 @@ export function useSessionResume({
         ).catch(() => [] as ResumedSubagentTrace[]);
 
         // Load the resumed state into the UI and runtime message chain.
+        // 再開する状態を UI とランタイムのメッセージ列に読み込む。
         setQuittingMessages(null);
         // Bulk-load in one state update: a long resumed session can carry
         // 1000+ history items, and per-item addItem() calls would schedule
         // that many state updates (each copying the growing history array),
         // driving the CPU spike users see while a big session resumes.
+        // 一度の状態更新でまとめて読み込む。
+        // 長いセッションでは履歴が 1,000 件を超える場合があり、個別に addItem() を呼ぶと同じ回数の状態更新が予約される。
+        // 毎回、伸びていく履歴配列をコピーするため、大きなセッションを再開したときの CPU 使用率の急上昇につながる。
         historyManagerRef.current.loadHistoryItems(
           mergeResumedHistory(uiHistory, resumedSubagentHistory),
         );
@@ -462,10 +480,13 @@ export function useSessionResume({
         );
         // Resume replaces the active session identity. Clear the old native
         // transcript so scrollback cannot mix rows from two different sessions.
+        // 再開によって有効なセッションの識別子が変わる。
+        // スクロール履歴に二つのセッションの行が混在しないよう、古い端末の記録を消す。
         requestTranscriptReplacementRef.current();
 
         // Copy the plan file from the resumed session into the current session
         // so the model has access to the previously approved plan without re-reading.
+        // 再開したセッションの計画ファイルを現在のセッションにコピーし、モデルが読み直さずに以前承認された計画を参照できるようにする。
         const plansDir = config.storage.getPlansDir();
         const currentSessionId = config.getSessionId();
         await config.planStateManager
@@ -477,6 +498,7 @@ export function useSessionResume({
           )
           .catch(() => {
             // Non-fatal — plan copy failure should not block session resume.
+            // 計画をコピーできなくても致命的なエラーにせず、セッションの再開を続ける。
           });
 
         const currentWorktreeSettings = config.getWorktreeSettings();
@@ -549,6 +571,8 @@ export function useSessionResume({
 
   // Handle interactive resume from the command line (-r/--resume without -p/--prompt-interactive).
   // Only once startup is no longer held and the client is initialized, though.
+  // -p/--prompt-interactive を伴わない -r/--resume による対話的な再開を扱う。
+  // 起動の待機が解除され、クライアントが初期化されてから実行する。
   const hasLoadedResumedSession = useRef(false);
   useEffect(() => {
     if (

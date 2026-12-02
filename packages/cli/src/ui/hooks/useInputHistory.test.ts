@@ -55,6 +55,9 @@ describe('useInputHistory', () => {
 
       expect(mockOnSubmit).toHaveBeenCalledWith('submit value');
       // Check if history is reset (e.g., by trying to navigate down)
+      //
+      // 日本語
+      // 下方向への移動を試すなどして、履歴の選択状態がリセットされたことを確認します。
       act(() => {
         result.current.navigateDown();
       });
@@ -191,7 +194,7 @@ describe('useInputHistory', () => {
       const initialProps = {
         userMessages,
         onSubmit: mockOnSubmit,
-        isActive: true, // Start active to allow setup navigation
+        isActive: true, // Start active to allow setup navigation（テストの準備として履歴を移動できるよう、有効な状態で始めます。）
         currentQuery: 'current',
         onChange: mockOnChange,
       };
@@ -203,12 +206,18 @@ describe('useInputHistory', () => {
       );
 
       // First navigate up to have something in history
+      //
+      // 日本語
+      // まず上方向に移動して履歴を選択します。
       act(() => {
         result.current.navigateUp();
       });
       mockOnChange.mockClear(); // Clear calls from setup
 
       // Set isActive to false for the actual test
+      //
+      // 日本語
+      // 本テストでは isActive を false に設定します。
       rerender({ ...initialProps, isActive: false });
 
       act(() => {

@@ -25,6 +25,11 @@ import java.util.regex.Pattern;
  * WebShell adapter) requires SIGNED mode on any non-loopback address; the
  * internal surface (/internal/**) requires a configured writer binding key
  * before it may leave the loopback interface.
+ *
+ * 日本語
+ * Broker の認証モードを解決し、安全でない待ち受けアドレスとの組み合わせは起動時に拒否する。
+ * 公開経路（/v1/agents/** と WebShell アダプター）は、ループバック以外のアドレスでは SIGNED モードを
+ * 必須とする。内部経路（/internal/**）は、書き手の紐付け用の鍵を設定した場合だけループバック以外で待ち受けられる。
  */
 @Component
 public class BrokerSecurity {
@@ -59,6 +64,10 @@ public class BrokerSecurity {
                 && !"/".equals(contextPath)) {
             // The auth and routing filters match path prefixes, which a
             // context path would silently bypass.
+            //
+            // 日本語
+            // 認証フィルターとルーティングフィルターはパスの接頭辞で判定するため、
+            // その判定が適用されなくなるコンテキストパスは受け付けない。
             throw new IllegalStateException(
                     "server.servlet.context-path is not supported by the"
                             + " Managed Agent Broker; mount the service at"
@@ -69,6 +78,10 @@ public class BrokerSecurity {
                 && !"/".equals(servletPath)) {
             // Same bypass as a context path: the filters must see the same
             // paths the dispatcher routes.
+            //
+            // 日本語
+            // コンテキストパスの場合と同様、フィルターが見るパスと
+            // ディスパッチャーのルーティング先を一致させる必要がある。
             throw new IllegalStateException(
                     "spring.mvc.servlet.path is not supported by the"
                             + " Managed Agent Broker; mount the service at"
@@ -135,6 +148,10 @@ public class BrokerSecurity {
                 ? Duration.ofMinutes(5) : auth.getAllowedDrift();
         // Sub-second windows truncate to zero at the SignatureAuthFilter
         // comparison and reject every request; refuse them here instead.
+        //
+        // 日本語
+        // 1 秒未満の時間枠は SignatureAuthFilter で比較するときに
+        // 0 に切り捨てられ、すべてのリクエストが拒否されるため、ここで構成エラーにする。
         if (this.allowedDrift.getSeconds() < 1) {
             throw new IllegalStateException(
                     "qwen.managed-agent.auth.allowed-drift must be at least"
@@ -149,6 +166,12 @@ public class BrokerSecurity {
         // different addresses would let the public address serve /internal/**.
         // An unset server.port means the Spring Boot default 8080; 0 stays
         // exempt (the random port cannot be compared at startup).
+        //
+        // 日本語
+        // ルーティングフィルターはローカルポートで経路を分類する。アドレスが異なっても
+        // 同じポート番号を許すと公開側に /internal/** が出るため拒否する。
+        // server.port の未設定時は Spring Boot の既定値 8080 を使う。
+        // 0 はランダムポートで起動時に比較できないため、引き続き対象外とする。
         int publicPort = server.getPort() != null ? server.getPort()
                 : DEFAULT_PUBLIC_PORT;
         if (internal.getPort() > 0 && publicPort > 0
@@ -168,6 +191,11 @@ public class BrokerSecurity {
         // The trusted channel adapter surface authenticates by the tenant
         // header alone, so its only protection is an isolated internal
         // listener; enabling it on the shared listener is refused here.
+        //
+        // 日本語
+        // 信頼済みチャネルアダプター向け経路はテナントヘッダーだけを
+        // 認証に使うため、分離した内部リスナーでの提供が前提となる。
+        // 共用リスナーでの有効化はここで拒否する。
         if (properties.getChannels().isEnabled() && internal.getPort() <= 0) {
             throw new IllegalStateException(
                     "qwen.managed-agent.channels.enabled requires an isolated"
@@ -178,6 +206,10 @@ public class BrokerSecurity {
         }
         // The two keys protect different domains; reusing one key hands a
         // signing-key holder the journal write credential.
+        //
+        // 日本語
+        // 2 つの鍵は保護対象が異なる。署名用の鍵をジャーナル書き込み用の
+        // 認証にも使わないよう、鍵の再利用を拒否する。
         if (mode == Mode.SIGNED && bindingKeyBytes != null
                 && MessageDigest.isEqual(signingKey, bindingKeyBytes)) {
             throw new IllegalStateException(
@@ -228,6 +260,11 @@ public class BrokerSecurity {
     // The attach payload sends harnesses to session-store.base-url; with a
     // dedicated internal listener a loopback URL naming another port 404s
     // every store call.
+    //
+    // 日本語
+    // 接続時のペイロードは Harness を session-store.base-url に向ける。
+    // 内部専用リスナーを使う場合、別のポートを指すループバック
+    // URL ではすべてのストア呼び出しが 404 になる。
     private void checkStoreBaseUrlPort(String baseUrl, int internalPort) {
         if (StringUtils.isBlank(baseUrl)) {
             return;
@@ -257,6 +294,10 @@ public class BrokerSecurity {
 
     // The advertised store URL must satisfy the same literal-only loopback
     // rule the TypeScript client enforces, or every harness refuses it.
+    //
+    // 日本語
+    // 通知するストア URL は TypeScript クライアントと同じ、表記自体がループバックを
+    // 示すという条件を満たす必要がある。条件が異なるとすべての Harness が接続を拒否する。
     private void checkStoreBaseUrlTransport(
             ManagedAgentProperties.SessionStore store) {
         if (!store.isEnabled()) {
@@ -284,6 +325,9 @@ public class BrokerSecurity {
     }
 
     // The broker→harness attach leg carries the issued writer credential.
+    //
+    // 日本語
+    // Broker から Harness への接続時に、発行済みの書き手の認証情報を渡す。
     static void checkHarnessTransport(ManagedAgentProperties properties,
             List<String> skippedGuards) {
         if (!properties.getHarness().isEnabled()) {
@@ -329,6 +373,11 @@ public class BrokerSecurity {
     // The publication surface is handed to remote runtimes; the consumer
     // (the runtime-side endpoint()) requires an absolute URL with no path
     // prefix and a literal loopback host for plaintext http.
+    //
+    // 日本語
+    // 公開用エンドポイントの URL はリモートの Runtime に渡す。
+    // 利用側となる Runtime の endpoint() は、パス接頭辞のない絶対
+    // URL を要求し、平文の http ではホスト表記自体がループバックであることも要求する。
     private static final Set<String> PUBLICATION_LOOPBACK_HOSTS =
             Set.of("127.0.0.1", "localhost", "[::1]");
 
@@ -380,6 +429,11 @@ public class BrokerSecurity {
     // URI.getHost() is null for spellings the WHATWG parser accepts
     // (127.1); fall back to the authority so both sides classify them the
     // same.
+    //
+    // 日本語
+    // WHATWG パーサーが受け付ける表記（127.1 など）でも
+    // URI.getHost() が null を返す場合は
+    // authority を使い、両側の分類を一致させる。
     private static String hostOf(URI uri) {
         String host = uri.getHost();
         if (host != null) {
@@ -405,6 +459,12 @@ public class BrokerSecurity {
     // localhost, *.localhost, dotted 127.0.0.0/8 forms, [::1]. A bare "127"
     // is excluded — WHATWG URL parsing maps it to 0.0.0.127, which the
     // client rejects. The resolver is never consulted here.
+    //
+    // 日本語
+    // クライアントがループバックと認める表記は localhost、*.localhost、
+    // ドット区切りで 127.0.0.0/8 に入るアドレス、[::1]。
+    // 単独の「127」は WHATWG の URL 解析で 0.0.0.127 と
+    // なりクライアントが拒否するため、対象外である。ここで名前解決は行わない。
     private static boolean isLiteralLoopbackHost(String host) {
         if (StringUtils.isBlank(host)) {
             return false;
@@ -424,7 +484,7 @@ public class BrokerSecurity {
         return mode;
     }
 
-    /** The configured mode as startup reads it: trimmed, lower case, auto when unset. */
+    /** The configured mode as startup reads it: trimmed, lower case, auto when unset. （起動時に使う設定モード。前後の空白を除き、小文字に変換する。未設定時は auto。） */
     public static String configuredMode(ManagedAgentProperties.Auth auth) {
         return auth.getMode() == null
                 ? "auto" : auth.getMode().trim().toLowerCase(Locale.ROOT);
@@ -455,6 +515,9 @@ public class BrokerSecurity {
             value = value.substring(1, value.length() - 1);
         }
         // Literal shortcuts keep the common cases off the resolver.
+        //
+        // 日本語
+        // 一般的なリテラル表記はその場で判定して名前解決を省く。
         if (LOOPBACK_IPV4.matcher(value).matches() || "::1".equals(value)
                 || "0:0:0:0:0:0:0:1".equals(value)
                 || "localhost".equalsIgnoreCase(value)) {

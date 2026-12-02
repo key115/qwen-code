@@ -2,6 +2,11 @@
 //!
 //! Language bindings deliberately expose this object rather than reimplementing
 //! process, endpoint, readiness, authorization, and cleanup logic per runtime.
+//!
+//! ホストに埋め込んだ Cua Driver デーモンのライフサイクルを Rust で管理する。
+//!
+//! 各言語のバインディングでプロセス、接続先、準備状態、認可、
+//! 後始末を実装し直さず、このオブジェクトを公開して共通の処理を使う。
 
 use cua_driver_contract::{
     CAPABILITY_VERSION, CONTRACT_VERSION, MCP_PROTOCOL_VERSION, TOOLS_LIST_SCHEMA_VERSION,
@@ -48,6 +53,8 @@ pub struct EmbeddedDriverHostOptions {
     #[uniffi(default = false)]
     pub approve_capability_manifest: bool,
     /// Deprecated aliases retained for compatibility.
+    ///
+    /// 互換性のために残している非推奨の別名。
     pub session_policy_path: Option<String>,
     pub approve_session_policy: bool,
     pub dangerously_bypass_approvals: bool,
@@ -205,6 +212,7 @@ impl Drop for StopTransitionGuard {
         let _ = running.child.start_kill();
         cleanup_owned_endpoint(&running.connection.socket_path, &running.endpoint_identity);
         // Drop the kill-on-drop child before waking a concurrent starter.
+        // 並行して起動を待つ処理に通知する前に、破棄時に終了される子プロセスを解放する。
         drop(running);
 
         let mut inner = self.host.inner.lock().unwrap();
@@ -583,6 +591,7 @@ impl EmbeddedCuaDriverHost {
         };
         if let Some(mut liveness) = transition_guard.running_mut().liveness.take() {
             // Closing the write side is the primary graceful shutdown signal.
+            // 書き込み側を閉じることが正常終了を求める主な合図となる。
             let _ = liveness.shutdown().await;
             drop(liveness);
         }
@@ -667,6 +676,9 @@ impl EmbeddedCuaDriverHost {
             // Arguments carry the complete embedded routing contract. Keeping
             // this empty avoids leaking daemon-only authorization state into
             // the generic MCP proxy process.
+            // 埋め込み時のルーティングに必要な情報はすべて引数で
+            // 渡す。ここを空に保つことで、デーモン専用の
+            // 認可状態が汎用 MCP プロキシプロセスに渡るのを防ぐ。
             environment: Vec::new(),
         }
     }

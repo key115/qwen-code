@@ -16,7 +16,7 @@ import static com.alibaba.qwen.code.runtimebroker.WorkspaceCsiRuntimeIdentity.di
 import static com.alibaba.qwen.code.runtimebroker.WorkspaceCsiRuntimeIdentity.map;
 import static com.alibaba.qwen.code.runtimebroker.WorkspaceCsiRuntimeIdentity.text;
 
-/** Normal platform cleanup inside an exclusive Managed namespace; never an exceptional fence. */
+/** Normal platform cleanup inside an exclusive Managed namespace; never an exceptional fence. （Managed 専用の名前空間内で行う通常のプラットフォームの後片付け。例外時の隔離処理としては使わない。） */
 public final class ResidentWorkspaceReclamation {
     private record Node(Map<String, Object> value, String bootId, String resourceVersion, Instant heartbeat) { }
     private record Lease(String uid, String resourceVersion, Instant renewed) { }
@@ -70,6 +70,7 @@ public final class ResidentWorkspaceReclamation {
         Instant deletion = instant(metadata, "deletionTimestamp");
         Instant finished = instant(terminated, "finishedAt");
         // The API deletion timestamp is a grace deadline, not the start of termination.
+        // API の削除タイムスタンプは猶予期間が終わる期限を表す。終了処理の開始時刻ではない。
         require(!finished.isAfter(now));
         var node = node(placement, api, now, true);
         var lease = lease(placement, api, now);

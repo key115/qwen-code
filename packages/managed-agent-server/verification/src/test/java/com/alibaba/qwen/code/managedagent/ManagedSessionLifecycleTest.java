@@ -63,6 +63,10 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
  * Harness, failed attempts and a lost worker, never completes before its
  * Harness close and Runtime drain, and replays only for the same Session,
  * kind, actor and key.
+ *
+ * クローズ、アーカイブ、削除の永続性を検証する。Harness が利用不能でも、試行が失敗しても、
+ * ワーカーを失っても操作は残る。Harness のクローズと Runtime のドレインが済む前に完了することは
+ * なく、同じセッション、種別、実行主体、キーの場合に限り再生される。
  */
 @SpringBootTest(properties = {
         "spring.datasource.url=jdbc:h2:mem:managed-session-lifecycle;"
@@ -84,6 +88,7 @@ class ManagedSessionLifecycleTest {
     private static final String TENANT = TenantContextFilter.HEADER;
     private static final String WEB_SHELL = "/api/agent/web-shell/v1";
     // The boot of a Harness that does not hold the Session.
+    // 対象セッションを保持していない Harness の起動。
     private static final String OTHER_BOOT =
             "22222222-2222-4222-8222-222222222222";
 
@@ -137,6 +142,7 @@ class ManagedSessionLifecycleTest {
         assertThat(closed.get("admission_stage").asText())
                 .isEqualTo("harness_confirmed");
         // Every failed attempt tried to close; the last one closed.
+        // 失敗した試行はすべてクローズを試み、最後の試行でクローズに成功した。
         assertThat(harness.closeCount(sessionId))
                 .isEqualTo(attempts(closeId) + 1);
         assertThat(harness.hasSession(sessionId)).isFalse();
@@ -160,6 +166,7 @@ class ManagedSessionLifecycleTest {
                     .asText()).isEqualTo("running");
             assertThat(sessionStatus(tenant, sessionId)).isEqualTo("closing");
             // The Harness is up, so only the sealed Session rejects input.
+            // Harness は稼働中なので、入力を拒否する原因はセッションが封印されていることだけである。
             mvc.perform(post("/v1/agents/sessions/{id}/events", sessionId)
                             .header(TENANT, tenant)
                             .header("Idempotency-Key", "sealed")
@@ -178,6 +185,8 @@ class ManagedSessionLifecycleTest {
         awaitCompleted(tenant, sessionId, closeId);
         // The first attempt fails to close; every later attempt closes
         // again, which the Harness accepts, and only the last one drains.
+        // 最初の試行はクローズに失敗する。以降は毎回再びクローズして Harness が受理するが、ドレインまで
+        // 行うのは最後の試行だけである。
         assertThat(harness.closeCount(sessionId))
                 .isEqualTo(attempts(closeId) + 1);
         assertThat(runtime.drained()).containsOnlyOnce(sessionId);
@@ -188,6 +197,7 @@ class ManagedSessionLifecycleTest {
         String tenant = tenant();
         String unconfigured = emptySession(tenant);
         // Without a Harness there is nothing to ask.
+        // Harness がない場合は問い合わせ先がない。
         harness.setAvailable(false);
         try {
             String closeId = admit(post("/v1/agents/sessions/{id}/close",
@@ -203,6 +213,8 @@ class ManagedSessionLifecycleTest {
 
         // A Harness is asked anyway, but it did not hold the Session, so its
         // answer confirms nothing.
+        // Harness には問い合わせるが、対象セッションを保持していなかったため、その応答では何も確認でき
+        // ない。
         String configured = emptySession(tenant);
         String closeId = admit(post("/v1/agents/sessions/{id}/close",
                 configured), tenant, "close").get("id").asText();
@@ -218,6 +230,8 @@ class ManagedSessionLifecycleTest {
         // Another server's Harness holds the Session's journal writer, and
         // this server's Harness answers as one that does not hold the
         // Session.
+        // セッションのジャーナル書き込み元を保持するのは別サーバーの Harness である。このサーバーの
+        // Harness は、セッションを保持していないものとして応答する。
         String token = "other-harness-writer-token-000000000000";
         long generation = sessionStore.acquireWriter(tenant, sessionId, token,
                 new AcquireWriterRequest("workspace", "other-harness",
@@ -253,6 +267,8 @@ class ManagedSessionLifecycleTest {
         String sessionId = attachedSession(tenant);
         // The Harness that held the Session stopped without sealing its
         // journal writer, and its replacement does not hold the Session.
+        // セッションを保持していた Harness はジャーナルの書き込み元を封印せず停止し、その後継も
+        // セッションを保持していない。
         sessionStore.acquireWriter(tenant, sessionId,
                 "stopped-harness-writer-token-0000000000",
                 new AcquireWriterRequest("workspace", "stopped-harness",
@@ -305,6 +321,8 @@ class ManagedSessionLifecycleTest {
                 transactionManager);
         // Admit and claim in one transaction, so no live worker sees the
         // operation before the lost worker holds it.
+        // 受付と処理権取得を同じトランザクションで行い、停止するワーカーが処理権を取るまでは稼働中の
+        // ワーカーから操作が見えないようにする。
         OperationRecord lost = transaction.execute(ignored -> {
             String operationId = store.beginOperation(tenant, sessionId,
                     OperationKind.CLOSE, "", "close", "digest")
@@ -418,6 +436,8 @@ class ManagedSessionLifecycleTest {
         String sessionId = attachedSession(tenant);
         // Rename is a synchronous local mutation: it leaves no pending
         // delivery behind, so the Session still closes right after it.
+        // 名前変更は同期的なローカル更新で、保留中の配送を残さない。このため、その直後もセッションを
+        // クローズできる。
         lifecycle(patch("/v1/agents/sessions/{id}", sessionId)
                 .contentType(MediaType.APPLICATION_JSON)
                 .content("{\"title\":\"renamed\"}"), tenant, "rename")
@@ -438,6 +458,8 @@ class ManagedSessionLifecycleTest {
         // The SQL row is the display authority, so an unavailable Harness no
         // longer refuses admission: the rename still answers 200 with the
         // confirmed title, and only the best-effort notification is skipped.
+        // 表示名の正本は SQL 行なので、Harness の利用不能を理由に受付を拒否しない。名前変更は確認済みの
+        // タイトルと 200 を返し、可能な範囲で送る通知だけを省略する。
         harness.setAvailable(false);
         try {
             lifecycle(patch("/v1/agents/sessions/{id}", sessionId)
@@ -532,6 +554,8 @@ class ManagedSessionLifecycleTest {
                 java.util.Map.of("sessionId", sessionId, "title", "B"));
         // K1 and its same-key retry both enter the Harness; one fails and
         // retires K1, which frees the Session for a fresh key.
+        // K1 と同じキーによる再試行がともに Harness に入る。一方の失敗で K1 を退役させると、新しいキーで
+        // セッションを操作できる。
         store.beginSessionMutation(tenant, "RENAME_SESSION", "k1", first,
                 sessionId, SessionMutationKind.RENAME);
         store.beginSessionMutation(tenant, "RENAME_SESSION", "k1", first,
@@ -550,6 +574,8 @@ class ManagedSessionLifecycleTest {
 
         // The sibling still inside the Harness finishes K1 last: it must
         // not revert the newer committed title.
+        // Harness 内に残ったもう一方が最後に K1 を終えても、それより新しくコミットされたタイトルを元に戻
+        // してはならない。
         assertThatThrownBy(() -> store.completeSessionMutation(tenant,
                 "RENAME_SESSION", "k1", sessionId, SessionMutationKind.RENAME,
                 "A", bootId))
@@ -568,6 +594,7 @@ class ManagedSessionLifecycleTest {
 
         // A same-key request sent after K2 is the newest request, so it
         // still re-drives K1 and wins.
+        // K2 の後に同じキーで送る要求は時系列上最新のため、K1 を再実行し、その結果が優先される。
         lifecycle(patch("/v1/agents/sessions/{id}", sessionId)
                 .contentType(MediaType.APPLICATION_JSON)
                 .content("{\"title\":\"A\"}"), tenant, "k1")
@@ -680,6 +707,8 @@ class ManagedSessionLifecycleTest {
         try {
             // The journal notification is best-effort: its failure is logged
             // and swallowed, and the confirmed SQL title still answers.
+            // ジャーナルへの通知は可能な範囲で行う。失敗はログに記録して呼び出し元には伝播させず、
+            // 応答には SQL で確認済みのタイトルを返す。
             assertThat(subject.renameSession(tenant, null, "key", sessionId, "renamed")
                     .body().metadata().get("title")).isEqualTo("renamed");
         } finally {
@@ -705,6 +734,10 @@ class ManagedSessionLifecycleTest {
      * mutation command and no open operation row is enough to refuse the next
      * lifecycle change. Built through the store because an answered rename
      * failure now retires its own row, so no route leaves one behind.
+     *
+     * requireNoOpenOperation のコマンド側の条件を検証する。未完了の操作行がなくても、PENDING
+     * の更新コマンドが 1 つあれば次のライフサイクル変更は拒否される。現在の名前変更は失敗を返す際に
+     * 自身の行を退役させ、どのルートもそのような行を残さないので、ストア経由で用意する。
      */
     @Test
     void aPendingCommandRowAloneBlocksTheNextLifecycleChange() throws Exception {
@@ -718,6 +751,7 @@ class ManagedSessionLifecycleTest {
                 sessionId)).isEqualTo(1);
         // Without this the refusals below could be read as the operation
         // conjunct firing instead of the command one.
+        // この確認がなければ、以下の拒否がコマンド条件ではなく操作条件によるものとも解釈できる。
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM"
                 + " ma_operation WHERE tenant_id = ? AND session_id"
                 + " = ? AND state IN ('PENDING', 'RUNNING')", Integer.class,
@@ -741,6 +775,8 @@ class ManagedSessionLifecycleTest {
         String deleted = attachedSession(tenant);
         // The fixture Harness streams one Turn per Session, so the Session
         // that stays takes its first Turn after the delete.
+        // テスト用 Harness はセッションごとに 1 ターンをストリーム配信するため、残すセッションの最初の
+        // ターンは削除後に実行する。
         String kept = emptySession(tenant);
         String deleteId = admit(delete("/v1/agents/sessions/{id}", deleted),
                 tenant, "delete").get("id").asText();
@@ -857,6 +893,7 @@ class ManagedSessionLifecycleTest {
     }
 
     // A Session whose completed Turn attached it to the Harness.
+    // 完了済みのターンによって Harness に接続されたセッション。
     private String attachedSession(String tenant) throws Exception {
         String sessionId = objectMapper.readTree(mvc.perform(post(
                         "/v1/agents/sessions").header(TENANT, tenant)

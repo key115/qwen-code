@@ -10,7 +10,7 @@ import org.springframework.stereotype.Repository;
 import java.util.List;
 import java.util.Optional;
 
-/** The PR-watch binding rows beside the channel indexes (V1 baseline). */
+/** The PR-watch binding rows beside the channel indexes (V1 baseline). （チャネル索引に併設する PR 監視バインディング行（V1 ベースライン）。） */
 @Repository
 public class JdbcPrWatchBindingStore implements PrWatchBindingStore {
     private static final RowMapper<PrWatchBinding> BINDING = (row, index) ->

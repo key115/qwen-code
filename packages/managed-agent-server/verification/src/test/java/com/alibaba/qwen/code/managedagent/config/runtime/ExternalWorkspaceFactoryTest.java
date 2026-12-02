@@ -18,6 +18,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 /**
  * The provisioner factory must select the new kind, fail closed without its
  * durable registry, and leave every other kind exactly as it was (#15512 step 3a).
+ *
+ * プロビジョナーのファクトリーが新しい種別を選び、必要な永続レジストリがなければ起動を拒否し、
+ * ほかのすべての種別で従来の動作を保つことを確認する（#15512 の段階 3a）。
  */
 class ExternalWorkspaceFactoryTest {
     private static final RuntimeProviderDependencies EMPTY = new RuntimeProviderDependencies() {

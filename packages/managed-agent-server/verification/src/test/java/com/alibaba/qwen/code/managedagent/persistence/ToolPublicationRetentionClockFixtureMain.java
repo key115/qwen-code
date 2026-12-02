@@ -14,7 +14,7 @@ import java.util.UUID;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/** Exercises the shared database clock from a JVM with its own timezone. */
+/** Exercises the shared database clock from a JVM with its own timezone. （独自のタイムゾーンを持つ JVM から共有データベースの時計を検証する。） */
 public final class ToolPublicationRetentionClockFixtureMain {
     private ToolPublicationRetentionClockFixtureMain() {
     }

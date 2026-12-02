@@ -28,6 +28,8 @@ vi.mock('../../hooks/useAnimatedScrollbar.js', () => ({
 
 // Scrollable registers its Shift+↑/↓ handlers on the Dialog context, which the
 // harness does not activate on its own (it activates Global and Chat).
+// Scrollable は Shift+↑/↓ のハンドラーを Dialog コンテキストに登録する。
+// テスト基盤が自ら有効にするのは Global と Chat であり、Dialog は有効にしない。
 const InDialog: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   useRegisterKeyboardContext('Dialog', true);
   return <>{children}</>;
@@ -89,6 +91,8 @@ describe('<Scrollable />', () => {
 
     // A column parent stretches the viewport to a width; the harness root
     // is a row, where a scroll box with no width of its own collapses to 0.
+    // 縦方向に並べる親を使うと、表示領域に幅が割り当てられる。
+    // テスト基盤のルートは横並びなので、スクロール欄自身に幅がないと 0 まで縮んでしまう。
     const { lastFrame, waitUntilReady, settleLayout, unmount } =
       await renderWithProviders(
         <Box flexDirection="column" width={40}>
@@ -201,9 +205,12 @@ describe('<Scrollable />', () => {
     }
 
     // Initial state (starts at top by default)
+    // 初期状態。
+    // 既定では先頭から始まる。
     expect(capturedEntry.getScrollState().scrollTop).toBe(0);
 
     // Initial state with scrollToBottom={true}
+    // scrollToBottom={true} を指定した初期状態。
     unmount();
     const { unmount: unmount2, settleLayout: settleLayout2 } =
       await renderWithProviders(
@@ -226,11 +233,13 @@ describe('<Scrollable />', () => {
     });
 
     // Call scrollBy multiple times (upwards) in the same tick
+    // 同じティック内で、上向きの scrollBy を複数回呼ぶ。
     await act(async () => {
       capturedEntry?.scrollBy(-1);
       capturedEntry?.scrollBy(-1);
     });
     // Should have moved up by 2 (5 -> 3)
+    // 5 から 3 まで 2 つ上に移動したこと。
     await waitFor(() => {
       expect(capturedEntry?.getScrollState().scrollTop).toBe(3);
     });
@@ -278,7 +287,7 @@ describe('<Scrollable />', () => {
       {
         name: 'does not scroll when content fits (allows event to bubble)',
         initialScrollTop: 0,
-        scrollHeight: 5, // Same as innerHeight (5)
+        scrollHeight: 5, // Same as innerHeight (5)（innerHeight と同じ 5。）
         keySequence: '\u001B[1;2B', // Shift+Down
         expectedScrollTop: 0,
       },
@@ -312,8 +321,10 @@ describe('<Scrollable />', () => {
         await settleLayout();
 
         // Ensure initial state using existing scrollBy method
+        // 既存の scrollBy メソッドで初期状態を整える。
         await act(async () => {
           // Reset to top first, then scroll to desired start position
+          // まず先頭に戻し、そこから開始したい位置までスクロールする。
           capturedEntry!.scrollBy(-100);
           if (initialScrollTop > 0) {
             capturedEntry!.scrollBy(initialScrollTop);

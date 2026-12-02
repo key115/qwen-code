@@ -21,7 +21,9 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 
-/** A submitted compression is reconciled from its native record, never blindly sent again. */
+/** A submitted compression is reconciled from its native record, never blindly sent again.
+ * 提出済みの圧縮要求はネイティブ記録から照合し、結果を確認せずに再送しない。
+ */
 @Component
 public class ContextCompressionCoordinator {
     private static final Logger LOG = LoggerFactory.getLogger(ContextCompressionCoordinator.class);
@@ -96,6 +98,8 @@ public class ContextCompressionCoordinator {
             }
             if (!submitted && evidence == null) {
                 // A released Session awaiting its claim retries; the claim fallback bounds that wait.
+                // 解放済みの Session が処理権の取得を待っていれば再試行する。待機の上限は処理権取得の代替
+                // 経路が定める。
                 if (error instanceof ManagedAgentException refusal
                         && !"harness_placement_released".equals(refusal.getCode())) {
                     store.settleContextCompression(operation, owner, "failed", null, refusal.getCode());

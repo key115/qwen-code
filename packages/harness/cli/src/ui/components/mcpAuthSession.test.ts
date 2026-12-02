@@ -312,6 +312,8 @@ describe('managed MCP TUI auth session', () => {
         expect(coreMocks.lifecycleListeners.size).toBe(0);
         // Disable/reload/remove can clear the UI, but cannot stop this provider.
         // A second invocation must not attempt to bind its callback port again.
+        // 無効化、再読み込み、削除で画面の状態を消しても、このプロバイダーの処理は停止しない。
+        // 2回目の呼び出しがコールバック用の同じポートを再度確保しようとしないことを確かめる。
         clearMcpAuthSession(serverName);
         await startMcpAuth(serverName, directConfig, config);
         expect(authenticate).toHaveBeenCalledOnce();
@@ -322,6 +324,7 @@ describe('managed MCP TUI auth session', () => {
         expect(manager.restartServer).not.toHaveBeenCalled();
         expect(config.refreshMcpContext).not.toHaveBeenCalled();
         // Only the old task's finally releases the lock, on success or timeout.
+        // 成功またはタイムアウト後、元のタスクの finally だけがロックを解放する。
         await startMcpAuth(serverName, directConfig, config);
         expect(authenticate).toHaveBeenCalledTimes(2);
         expect(getMcpAuthSession(serverName).state).toBe('success');

@@ -1,6 +1,10 @@
 //! Immutable UIA/MSAA snapshots owned by element-token bindings. The latest
 //! target directory contains weak references, so invalidation releases native
 //! pointers when the final in-flight action drops its bound snapshot.
+//!
+//! 要素トークンのバインディングが所有する、不変の UIA または MSAA スナップショット。
+//! 対象ごとの最新スナップショットの一覧には弱参照を格納する。無効化後、実行中の最後の
+//! 操作がバインド済みスナップショットを手放した時点で、ネイティブポインターを解放できる。
 
 use super::UiaNode;
 use cua_driver_core::element_cache::ElementCacheCore;
@@ -10,6 +14,8 @@ use windows::core::Interface;
 use windows::Win32::UI::Accessibility::{IAccessible, IUIAutomationElement};
 
 /// An extra COM reference for an action that can outlive its snapshot view.
+///
+/// スナップショットのビューよりも長く続く操作のために、COM の参照を一つ余分に保持する。
 pub struct RetainedElement {
     ptr: usize,
     kind: SnapshotKind,
@@ -17,6 +23,8 @@ pub struct RetainedElement {
 
 impl RetainedElement {
     /// The raw COM vtable pointer, valid for as long as this guard is held.
+    ///
+    /// このガードを保持している間だけ有効な、生の COM vtable ポインター。
     pub fn as_ptr(&self) -> usize {
         self.ptr
     }
@@ -25,6 +33,10 @@ impl RetainedElement {
     /// path), not an MSAA `IAccessible`. `ScrollItemPattern::ScrollIntoView`
     /// only applies to UIA elements, so the scroll-into-view recovery gates on
     /// this before casting the pointer as a UIA interface.
+    ///
+    /// 保持しているポインターが MSAA の `IAccessible` ではなく、UIA 経路の `IUIAutomationElement` なら
+    /// 真。`ScrollItemPattern::ScrollIntoView` は UIA 要素にのみ適用できるため、スクロールで
+    /// 表示領域に戻す処理は、UIA インターフェースにキャストする前にこの値を確認する。
     pub fn is_uia(&self) -> bool {
         matches!(self.kind, SnapshotKind::Uia)
     }
@@ -34,6 +46,10 @@ impl RetainedElement {
 // `Send`; it's moved into / created inside `spawn_blocking` closures exactly
 // like the bare `usize` it replaces. COM refcounting (`AddRef`/`Release`) is
 // `InterlockedIncrement`-based and thread-safe, so the guard is safe to carry.
+// `ptr` は `usize` で、`kind` は単純な `Copy` 列挙型なので、この型はすでに `Send` である。
+// 置き換え前の素の `usize` と同様に、`spawn_blocking` のクロージャーに移すか、その内部で
+// 作成する。COM の参照カウント（`AddRef` と `Release`）は `InterlockedIncrement` に
+// 基づきスレッドセーフなので、ガードを安全にスレッド間で受け渡せる。
 
 impl Drop for RetainedElement {
     fn drop(&mut self) {
@@ -42,6 +58,8 @@ impl Drop for RetainedElement {
         }
         // Balance the AddRef taken in `get_element_retained`, releasing via the
         // same kind-appropriate vtable that `CachedSnapshot::drop` uses.
+        // `get_element_retained` で行った AddRef と対応する Release を、
+        // `CachedSnapshot::drop` と同じ、種類に合った vtable から呼ぶ。
         unsafe {
             match self.kind {
                 SnapshotKind::Uia => {
@@ -67,31 +85,54 @@ pub struct CacheKey {
 /// Which COM interface the cached pointers reference. Determines the
 /// `from_raw` cast `Drop` performs and the dispatch path the click tool
 /// takes when an element is invoked.
+///
+/// キャッシュしたポインターの参照先となる COM インターフェースの種類。`Drop` が
+/// 行う `from_raw` のキャストと、クリックツールが要素のアクションを実行するときの経路を決める。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SnapshotKind {
     /// `element_ptr` values are `IUIAutomationElement` pointers; click
     /// tool tries Invoke/Toggle/SelectionItem/ExpandCollapse patterns.
+    ///
+    /// `element_ptr` の値は `IUIAutomationElement` のポインター。クリックツールは
+    /// Invoke、Toggle、SelectionItem、ExpandCollapse の各パターンを試す。
     Uia,
     /// `element_ptr` values are `IAccessible` pointers (MSAA fallback for
     /// SAL/VCL classes); click tool dispatches via `accDoDefaultAction`
     /// for invoke, right-edge SendInput for expand.
+    ///
+    /// `element_ptr` の値は `IAccessible` のポインターで、SAL や VCL クラスで
+    /// の MSAA 代替経路に使う。クリックツールは既定のアクションを
+    /// `accDoDefaultAction` で実行し、展開時は右端への SendInput を使う。
     Msaa,
 }
 
 pub struct CachedSnapshot {
     pub kind: SnapshotKind,
     /// element_index → raw COM pointer (retained).
+    ///
+    /// element_index と保持済みの生の COM ポインターの対応。
     pub elements: Vec<usize>,
     /// element_index → screen-coordinate center (captured at walk time).
+    ///
+    /// element_index と、ツリー走査時に記録した要素の中心の画面座標との対応。
     pub centers: Vec<(i32, i32)>,
     /// element_index → screen-coordinate rect (l, t, r, b). `None` when
     /// the element didn't report a meaningful bounding box.
+    ///
+    /// element_index と、画面座標における矩形（左、上、右、
+    /// 下）の対応。要素が有効な境界を報告しなかった場合は `None`。
     pub rects: Vec<Option<(i32, i32, i32, i32)>>,
     /// element_index → MSAA role code (`Some` for MSAA-walked entries,
     /// `None` for UIA-walked entries). The click tool reads this to gate
     /// right-edge dispatch on `ROLE_SYSTEM_BUTTONDROPDOWN` etc.
+    ///
+    /// element_index と MSAA のロールコードの対応。MSAA で走査したエントリは `Some`、
+    /// UIA で走査したエントリは `None`。クリックツールはこの値を読み、
+    /// `ROLE_SYSTEM_BUTTONDROPDOWN` などの要素にだけ右端への入力を送る。
     pub msaa_roles: Vec<Option<i32>>,
     /// element_index → semantic actions advertised by the captured provider.
+    ///
+    /// element_index と、取得時にプロバイダーが対応を表明した意味上のアクションの対応。
     pub actions: Vec<Vec<String>>,
 }
 
@@ -131,6 +172,9 @@ impl ElementCache {
 
     /// Update the snapshot for (pid, hwnd) with the actionable elements
     /// from a UIA walk. Mirrors `update_msaa` for the MSAA path.
+    ///
+    /// UIA の走査で得た操作可能な要素を使い、(pid, hwnd) の
+    /// スナップショットを更新する。MSAA 経路の `update_msaa` に対応する。
     pub fn update(&self, pid: u32, hwnd: u64, nodes: &[UiaNode]) -> u32 {
         self.update_for_session(pid, hwnd, nodes, SnapshotKind::Uia, None)
     }
@@ -138,6 +182,9 @@ impl ElementCache {
     /// Same as `update` but tags the snapshot as MSAA so Drop releases the
     /// pointers as `IAccessible` and the click tool routes through the
     /// MSAA dispatch path.
+    ///
+    /// `update` と同じ処理で、スナップショットの種類を MSAA に設定する。これにより Drop は
+    /// `IAccessible` としてポインターを解放し、クリックツールも MSAA の配送経路を使う。
     pub fn update_msaa(&self, pid: u32, hwnd: u64, nodes: &[UiaNode]) -> u32 {
         self.update_for_session(pid, hwnd, nodes, SnapshotKind::Msaa, None)
     }
@@ -238,6 +285,9 @@ impl BoundElementCache {
     }
 
     /// Retain from the bound snapshot, including its original interface kind.
+    ///
+    /// バインド済みスナップショットから、元の
+    /// インターフェースの種類を保ったまま参照を保持する。
     pub fn get_element_retained(
         &self,
         pid: u32,
@@ -248,6 +298,7 @@ impl BoundElementCache {
             let ptr = s.elements.get(element_index).copied()?;
             if ptr != 0 {
                 // The immutable binding owns the original COM reference.
+                // 元の COM 参照の所有者は、不変のバインディングである。
                 unsafe {
                     match s.kind {
                         SnapshotKind::Uia => {
@@ -256,6 +307,9 @@ impl BoundElementCache {
                             let dup = iface.clone(); // AddRef → +1
                             std::mem::forget(iface); // don't Release cache's ref
                             std::mem::forget(dup); // guard owns the +1
+                                                   // clone による AddRef で参照カウントを1増やす。
+                                                   // iface の破棄によってキャッシュ側の参照を解放しないようにする。
+                                                   // 追加した1参照はガードが所有する。
                         }
                         SnapshotKind::Msaa => {
                             let iface: IAccessible = IAccessible::from_raw(ptr as *mut _);
@@ -285,6 +339,9 @@ impl BoundElementCache {
 
     /// Focus a cached UIA element without activating its top-level window.
     /// The caller owns the no-activation guard for background delivery.
+    ///
+    /// トップレベルウィンドウをアクティブにせず、キャッシュ済みの UIA 要素にフォーカスを
+    /// 移す。バックグラウンド配送でのアクティブ化を防ぐガードは呼び出し元が所有する。
     pub fn focus_element(&self, pid: u32, hwnd: u64, element_index: usize) -> anyhow::Result<()> {
         let retained = self
             .get_element_retained(pid, hwnd, element_index)
@@ -297,6 +354,7 @@ impl BoundElementCache {
             unsafe { IUIAutomationElement::from_raw(ptr as *mut _) };
         let result = unsafe { element.SetFocus() };
         // `retained` owns the AddRef; `from_raw` borrows that same pointer.
+        // `retained` が AddRef した分を所有し、`from_raw` は同じポインターを借用する。
         std::mem::forget(element);
         result.map_err(|e| anyhow::anyhow!("UIA SetFocus failed: {e}"))
     }
@@ -323,6 +381,9 @@ impl BoundElementCache {
     /// Cached screen rect for the element. Used by the click tool to
     /// compute the right-edge dispatch point for `action:"expand"` on
     /// MSAA BUTTONDROPDOWN.
+    ///
+    /// キャッシュ済みの要素の画面上の矩形。クリックツールは MSAA の
+    /// BUTTONDROPDOWN に対する `action:"expand"` の送信先を右端に決めるために使う。
     pub fn get_element_rect(
         &self,
         pid: u32,
@@ -338,6 +399,9 @@ impl BoundElementCache {
     /// Kind + MSAA role for the element. `(Msaa, Some(0x38))` identifies a
     /// MSAA BUTTONDROPDOWN; click tool routes `action:"expand"` to
     /// right-edge SendInput for these.
+    ///
+    /// 要素の種類と MSAA ロール。`(Msaa, Some(0x38))` は MSAA の BUTTONDROPDOWN を示す。
+    /// クリックツールはこうした要素の `action:"expand"` を右端への SendInput に振り分ける。
     pub fn get_element_kind_and_role(
         &self,
         pid: u32,

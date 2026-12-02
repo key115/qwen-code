@@ -22,6 +22,8 @@ import { usePromptStash } from './usePromptStash.js';
  * Minimal buffer stand-in: the stash only needs text, a snapshot round trip and
  * a clear, so a fake keeps these tests off the ink render path.
  */
+// 最小限のバッファー代替です。
+// 退避処理に必要なのはテキストとスナップショットの保存・復元、消去だけなので、偽物を使って Ink の描画を介さずにテストできます。
 function createFakeBuffer(initialText = ''): TextBuffer {
   let text = initialText;
   const fake = {
@@ -132,6 +134,8 @@ describe('usePromptStash()', () => {
     });
     await act(async () => {
       // Stand in for a submit: the composer is cleared, then the restore armed.
+      // 送信を再現します。
+      // 入力欄を空にしてから、復元を有効にします。
       buffer.setText('');
       result.current.markRestorePending();
     });
@@ -164,6 +168,8 @@ describe('usePromptStash()', () => {
 
     // A submit with no stash must not leave a pending flag behind: the next
     // stash would otherwise be popped back the instant it is created.
+    // 退避内容がない送信では保留フラグを残さないことを確認します。
+    // 残っていると次に退避した内容が即座に復元されます。
     await act(async () => {
       result.current.markRestorePending();
     });
@@ -194,6 +200,7 @@ describe('usePromptStash()', () => {
     expect(buffer.text).toBe('first draft');
 
     // The restore consumed the flag, so this stash must stay stashed.
+    // 復元によりフラグは消費済みなので、この内容は退避したままにします。
     await act(async () => {
       result.current.toggleStash();
     });

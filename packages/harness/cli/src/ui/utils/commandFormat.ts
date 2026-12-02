@@ -17,6 +17,10 @@
  *     XML-escaped so the model cannot be confused by tags emitted by external
  *     processes.
  */
+// スラッシュコマンドの呼び出しと結果を、モデル用の会話記録の XML タグに整形する。
+// これで会話履歴内のコマンドのメタデータと出力を区別できる。
+// コマンド名、引数、bash 入力などユーザー自身が書いたものはそのまま入れる。
+// 外部プロセスの出力したタグをモデルが取り違えないよう、bash の標準出力・標準エラーやローカルコマンドの出力を XML エスケープする。
 
 import {
   buildSlashCommandMetadata,
@@ -35,6 +39,8 @@ import { buildSlashCommandMetadataFromRawInvocation } from '../../utils/slashCom
  * formatCommandInput('vim', '')
  * // "<command-message>vim</command-message>\n<command-name>/vim</command-name>"
  */
+// スラッシュコマンドの呼び出しをモデル用の会話記録に整形する。
+// commandName は vim など先頭の / を除いた名前、args はコマンド名の後の引数文字列で、空でもよい。
 export function formatCommandInput(commandName: string, args: string): string {
   return buildSlashCommandMetadata(commandName, args || undefined);
 }
@@ -45,6 +51,8 @@ export function formatCommandInput(commandName: string, args: string): string {
  *
  * Returns `null` if the input does not look like a slash command.
  */
+// スラッシュコマンドの元の入力を解析し、モデル用の会話記録に整形した文字列を返す。
+// 入力がスラッシュコマンドの形でなければ null を返す。
 export function formatRawCommandInput(rawInvocation: string): string | null {
   return buildSlashCommandMetadataFromRawInvocation(rawInvocation);
 }
@@ -59,6 +67,7 @@ export function formatRawCommandInput(rawInvocation: string): string | null {
  * formatCommandOutput('Entered Vim mode. Run /vim again to exit.')
  * // "<local-command-stdout>Entered Vim mode. Run /vim again to exit.</local-command-stdout>"
  */
+// コマンドが返した人向けのテキスト output を local-command-stdout タグで囲み、モデル用の会話記録にする。
 export function formatCommandOutput(output: string): string {
   return `<${LOCAL_COMMAND_STDOUT_TAG}>${escapeXml(output)}</${LOCAL_COMMAND_STDOUT_TAG}>`;
 }
@@ -67,13 +76,16 @@ export function formatCommandOutput(output: string): string {
 // Shell mode (bash) formatting — used to inject shell command output into the
 // LLM conversation history so the model can reference it in subsequent turns.
 // ---------------------------------------------------------------------------
+// シェルモード（bash）の出力をモデル用の会話履歴に挿入し、以降のターンで参照できるようにするための整形。
 
 /** Wraps the user's shell command in an XML tag for the LLM transcript. */
+// ユーザーが入力したシェルコマンドを、モデル用の会話記録の XML タグで囲む。
 export function formatBashInput(command: string): string {
   return `<bash-input>${command}</bash-input>`;
 }
 
 /** Wraps shell command stdout/stderr in XML tags for the LLM transcript. */
+// シェルコマンドの標準出力と標準エラーを、モデル用の会話記録の XML タグで囲む。
 export function formatBashOutput(stdout: string, stderr: string): string {
   return `<bash-stdout>${escapeXml(stdout)}</bash-stdout><bash-stderr>${escapeXml(stderr)}</bash-stderr>`;
 }

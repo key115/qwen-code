@@ -75,6 +75,7 @@ final class HostedLifecycleRelay implements AutoCloseable {
             }
         } catch (IOException disconnected) {
             // Killed owners and deliberately discarded ACKs close their sockets.
+            // 所有者の強制終了や意図的な ACK の破棄によってソケットが閉じる。
         } catch (Exception | AssertionError error) {
             failure.compareAndSet(null, error);
             byte[] bytes = "fixture relay failed".getBytes(java.nio.charset.StandardCharsets.UTF_8);

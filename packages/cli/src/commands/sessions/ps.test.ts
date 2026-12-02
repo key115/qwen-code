@@ -20,6 +20,10 @@ vi.mock('@qwen-code/qwen-code-core', () => ({
   // is the interactive UI, an unknown one is shown as written — is pinned
   // where it lives, in the registry's own suite; here it only has to be
   // something to lay out in a column.
+  // このテストは高速に実行できるようパッケージ全体を差し替えている。
+  // 純粋関数1つのために実際の一括エクスポートを読み込むのを避け、必要な振る舞いをここに記す。
+  // 種類を省略したら対話 UI、未知の種類なら元の表記のままという意味は、レジストリ自身のテストで確認する。
+  // ここでは表の列に配置できる値が用意できればよい。
   describeSessionKind: (kind: string | undefined) =>
     kind === undefined || kind.length === 0 ? 'tui' : kind,
 }));
@@ -123,6 +127,8 @@ describe('qwen sessions ps', () => {
   it('puts every column at its declared offset', async () => {
     // `toContain` cannot tell a laid-out table from four values joined by
     // one space, and it cannot see the age at all. Pin the whole row.
+    // toContain ではきちんと整列した表と4つの値を空白1個ずつでつないだ文字列を区別できず、経過時間の検証もできない。
+    // そのため行全体を比較する。
     vi.useFakeTimers();
     try {
       vi.setSystemTime(new Date('2026-01-01T00:00:00Z'));
@@ -163,6 +169,8 @@ describe('qwen sessions ps', () => {
     // A newer build can write a kind up to sixteen characters, which is
     // wider than this column: without the truncation the PID, AGE and
     // DIRECTORY cells of that one row would all slide right.
+    // 新しいビルドはこの列より長い最大16文字の種類名を書き込める。
+    // 切り詰めないと、その行だけ PID、AGE、DIRECTORY が右へずれる。
     listLiveSessions.mockResolvedValue([record({ kind: 'abcdefghijklmnop' })]);
     await run({ json: false });
     expect(stringWidth(stdout[1].slice(0, NAME_COL + KIND_COL))).toBe(
@@ -219,6 +227,8 @@ describe('qwen sessions ps', () => {
     // mock implementation rides out on the rejection that
     // `readManagedSessions` deliberately catches, so it is swallowed
     // along with the error and the case passes with the guard deleted.
+    // 2つの代替実装は呼び出しを記録するだけにし、検証は後からテスト本体で行う。
+    // 代替実装の中でアサーションを行うと、失敗が readManagedSessions の意図的に捕捉する拒否と一緒に処理され、保護処理を取り除いてもテストが通ってしまう。
     const rec = record();
     const order: string[] = [];
     ignoreBrokenPipe.mockImplementation(() => {
@@ -252,11 +262,16 @@ describe('qwen sessions ps', () => {
     // JSON Lines is line-delimited by definition: a pretty-printed record
     // still round-trips through JSON.parse but breaks every consumer that
     // reads it a line at a time, and drops no field on the way.
+    // JSON Lines は1行ごとにレコードを区切る形式。
+    // インデント付き JSON も JSON.parse なら復元できるが、1行ずつ読む側では壊れる。
+    // 出力時にフィールドが落ちないことも確かめる。
     const rec = record();
     // Snapshotted before the run: the mock hands the handler the object
     // itself, so computing the expectation afterwards would observe the
     // very object the handler (mutatingly) emitted and could never catch
     // an in-place field deletion.
+    // 期待値のスナップショットは実行前に取る。
+    // 代替実装がオブジェクト自体をハンドラーに渡すので、後で期待値を作るとハンドラーが出力時に変更したものを参照し、元のオブジェクトからのフィールド削除を検出できない。
     const expected = JSON.stringify(rec);
     listLiveSessions.mockResolvedValue([rec]);
     await run({ json: true });
@@ -281,6 +296,8 @@ describe('qwen sessions ps', () => {
     // This is the surface an aggregator reads to tell a user's own
     // terminals from sessions something else is driving, so the field has
     // to survive the projection the token strip does.
+    // 複数のセッションを集計する側はこの項目を見て、利用者の端末と別のプログラムが操作しているセッションを区別する。
+    // トークンを除いて出力する際も、このフィールドは残す必要がある。
     listLiveSessions.mockResolvedValue([record({ kind: 'external' })]);
     await run({ json: true });
     expect(JSON.parse(stdout[0]).kind).toBe('external');
@@ -318,6 +335,8 @@ describe('qwen sessions ps', () => {
     // render sites; the one-line table cell drops it on top — a literal
     // TAB in a cwd (legal in POSIX filenames) would otherwise expand to
     // the next tab stop and misalign every column after AGE.
+    // 複数行表示用の sanitizeTerminalText は TAB を意図的に残すので、表の1行分のセルではさらに取り除く。
+    // POSIX のファイル名で許されるタブが cwd に含まれると、次のタブ位置まで広がって AGE より後の列がずれる。
     expect(row).not.toContain('\t');
   });
 
@@ -336,6 +355,9 @@ describe('qwen sessions ps', () => {
     // Bidi overrides that the table path strips must round-trip here —
     // sanitizing them would rewrite the recorded path for every tooling
     // consumer and diverge from the sibling `sessions list --json`.
+    // ドキュメントにあるとおり JSON はデータの出力。
+    // 表では除く双方向テキストの上書き指示も、JSON では元のまま往復できるようにする。
+    // ここで整形すると他のツールが受け取る記録済みパスを書き換え、sessions list --json とも食い違う。
     listLiveSessions.mockResolvedValue([record({ cwd: '/w/\u202Ereorder' })]);
     await run({ json: true });
 
@@ -352,6 +374,8 @@ describe('qwen sessions ps', () => {
   it('truncates the name two cells short of its column, leaving a gutter', async () => {
     // The gutter is what keeps a maximally long name from touching the PID
     // beside it; truncating to the full column width would remove it.
+    // 名前が最大長でも隣の PID に接しないよう余白を残す。
+    // 列幅いっぱいまで使うとこの余白がなくなる。
     listLiveSessions.mockResolvedValue([record({ name: 'x'.repeat(80) })]);
     await run({ json: false });
 
@@ -379,6 +403,8 @@ describe('qwen sessions ps', () => {
 
     // Padding is measured in terminal cells, not code units: a 2-cell CJK
     // character must not push the PID column one cell right per character.
+    // 余白はコード単位ではなく端末の表示セルで測る。
+    // 2セルを使う CJK 文字があるたびに PID 列が1セルずれるのを防ぐ。
     const row = stdout[1];
     expect(stringWidth(row.slice(0, row.indexOf('4242')))).toBe(
       NAME_COL + KIND_COL,

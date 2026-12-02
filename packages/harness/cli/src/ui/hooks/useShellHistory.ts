@@ -30,6 +30,7 @@ async function getHistoryFilePath(
 }
 
 // Handle multiline commands
+// 複数行のコマンドを扱う。
 async function readHistoryFile(filePath: string): Promise<string[]> {
   try {
     const text = await fs.readFile(filePath, 'utf-8');
@@ -43,6 +44,7 @@ async function readHistoryFile(filePath: string): Promise<string[]> {
       const m = cur.match(/(\\+)$/);
       if (m && m[1].length % 2) {
         // odd number of trailing '\'
+        // 末尾に連続するバックスラッシュの数が奇数。
         cur = cur.slice(0, -1) + ' ' + line;
       } else {
         if (cur) result.push(cur);
@@ -84,7 +86,7 @@ export function useShellHistory(
       const filePath = await getHistoryFilePath(projectRoot, storage);
       setHistoryFilePath(filePath);
       const loadedHistory = await readHistoryFile(filePath);
-      setHistory(loadedHistory.reverse()); // Newest first
+      setHistory(loadedHistory.reverse()); // Newest first（新しい順。）
     }
     // eslint-disable-next-line @typescript-eslint/no-floating-promises
     loadHistory();
@@ -100,6 +102,7 @@ export function useShellHistory(
         .filter(Boolean);
       setHistory(newHistory);
       // Write to file in reverse order (oldest first)
+      // 順序を逆にして古い項目からファイルに書く。
       // eslint-disable-next-line @typescript-eslint/no-floating-promises
       writeHistoryFile(historyFilePath, [...newHistory].reverse());
       setHistoryIndex(-1);

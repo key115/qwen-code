@@ -177,6 +177,13 @@ export function getAgentViewSupervisorSocketPath(
   // name is predictable: on a shared multi-user tmpdir a pre-existing directory
   // is reused with its current owner and mode. Callers that need a hardened
   // path should pass a private 0700 runtimeDir (e.g. XDG_RUNTIME_DIR).
+  //
+  // 日本語
+  // 代替手段として、実行時ディレクトリの下にある UID ごとのディレクトリを使う。
+  // prepareSocketPath は、ディレクトリがなければモード 0700 で作成し、ソケットは 0600 にする。
+  // ただしディレクトリ名は予測できるため、複数ユーザーの共有一時ディレクトリに
+  // 既存のディレクトリがあると、所有者とモードを変えずに再利用する。安全性を高めたい呼び出し元は、
+  // 0700 の専用 runtimeDir（例として XDG_RUNTIME_DIR）を渡す。
   const uid = process.getuid?.();
   const fallbackDir =
     uid === undefined ? `qwen-agent-view-${digest}` : `qwen-agent-view-${uid}`;
@@ -245,6 +252,11 @@ class AgentViewSupervisorProcessHandler
         // prompt/answer controls hold accepted user input and survive a
         // worker replacement; superseded stop/redraw controls must not
         // reach the replacement worker.
+        //
+        // 日本語
+        // prompt と answer の制御メッセージには受理済みのユーザー入力が入り、
+        // ワーカーを交換しても保持する。交換前の stop と redraw の制御メッセージは
+        // 後継ワーカーに渡さない。
         const kept = (this.pendingWorkerControls.get(sessionId) ?? []).filter(
           (event) => event.type === 'prompt' || event.type === 'answer',
         );
@@ -302,6 +314,9 @@ class AgentViewSupervisorProcessHandler
           changed = true;
         } catch {
           // Keep the durable removing intent for an explicit retry.
+          //
+          // 日本語
+          // 明示的に再試行できるよう、永続化した削除中の状態を維持する。
         }
         continue;
       }
@@ -319,6 +334,11 @@ class AgentViewSupervisorProcessHandler
         // Per-session healing is best-effort: one unreadable session
         // directory must not reject the whole listing — fall back to the
         // cached snapshot and continue.
+        //
+        // 日本語
+        // セッションごとの修復は可能な範囲で行う。読み取れないディレクトリが 1 つあっても
+        // 一覧全体の取得を失敗させず、
+        // キャッシュ済みのスナップショットで補って続行する。
         state = snapshot.state;
         activity = snapshot.activity;
       }
@@ -466,6 +486,11 @@ class AgentViewSupervisorProcessHandler
         // Persist the pids right after spawn, before any store I/O: a crash
         // before the ready wait must not leave an unsignalable orphan host
         // holding the deterministic session socket (mirrors adopt()).
+        //
+        // 日本語
+        // 起動したら、ストアへのほかの入出力より先に PID を保存する。
+        // 準備完了を待つ前にクラッシュしても、シグナルを送れない孤立ホストに
+        // セッション固有のソケットが占有されないようにする。adopt() と同じ扱い。
         await writeAgentViewWorker(
           result.sessionId,
           {
@@ -506,6 +531,10 @@ class AgentViewSupervisorProcessHandler
       } catch {
         // The worker is already running and ready; a roster publication
         // failure must not fail the dispatch or orphan the live worker.
+        //
+        // 日本語
+        // ワーカーはすでに稼働し、準備もできている。
+        // 一覧の更新に失敗しても起動要求を失敗扱いにしたり、稼働中のワーカーを孤立させたりしない。
       }
       this.notifyChanged();
       return result;
@@ -521,6 +550,16 @@ class AgentViewSupervisorProcessHandler
             // already in flight and must not be hard-killed — it also owns
             // the verdict (its stopped+alive write; an 'exited' verdict here
             // would falsely declare a still-draining worker gone).
+            //
+            // 日本語
+            // 準備完了待ちの間に意図的に停止した場合、起動失敗として扱わない。
+            // 並行した停止処理がホストも保存済みの PID も見つけられなかった場合、
+            // 停止の制御メッセージはキューに追加されていない。
+            // 起動直後のホストには正常停止の指示が届かないので、
+            // ここで終了させる。停止の制御メッセージが保留中なら、
+            // 正常停止がすでに進行しているので強制終了しない。
+            // 停止結果の記録（stopped と alive の書き込み）も正常停止の処理に任せる。
+            // ここで 'exited' と記録すると、終了前の処理を続けているワーカーを終了済みと誤認する。
             if (!this.hasPendingWorkerStopControl(result.sessionId)) {
               if (host) {
                 await this.workers.retireSessionHost(result.sessionId, host);
@@ -609,6 +648,10 @@ class AgentViewSupervisorProcessHandler
             sessionId: adoption.sessionId,
             // --resume needs the spelling the native session store knows;
             // sessionId is the canonical (directory-safe) form.
+            //
+            // 日本語
+            // --resume には、ネイティブのセッションストアが認識する元の表記が必要。
+            // sessionId はディレクトリ名に使えるよう正規化されている。
             resumeSessionId: adoption.resumeSessionId,
             argv: buildResumeWorkerArgv(
               adoption.resumeSessionId,
@@ -699,6 +742,11 @@ class AgentViewSupervisorProcessHandler
         // Persist the pids immediately: a crash anywhere between spawn
         // and the ready wait must not leave an unsignalable orphan host
         // (every later adopt of this session would hit EADDRINUSE).
+        //
+        // 日本語
+        // PID はすぐに保存する。起動から準備完了待ちまでの途中でクラッシュしても、
+        // シグナルを送れない孤立ホストを残さないため。
+        // ホストが残ると、このセッションで adopt を試みるたびに EADDRINUSE になる。
         await writeAgentViewWorker(
           adoption.sessionId,
           {
@@ -741,6 +789,10 @@ class AgentViewSupervisorProcessHandler
           if (isStoppedError(error)) {
             // A pending stop control owns the verdict; otherwise retire the
             // host a racing stop missed.
+            //
+            // 日本語
+            // 保留中の停止制御があれば、結果の確定はその処理に任せる。
+            // なければ、並行した停止処理が見つけられなかったホストを終了させる。
             if (!this.hasPendingWorkerStopControl(adoption.sessionId)) {
               if (host) {
                 await this.workers.retireSessionHost(adoption.sessionId, host);
@@ -851,6 +903,10 @@ class AgentViewSupervisorProcessHandler
       } else {
         // The ready was dropped (dead-worker guard or in-queue re-validation):
         // fail the waiter fast instead of hanging until the ready timeout.
+        //
+        // 日本語
+        // 準備完了イベントが破棄された。ワーカーの終了判定か、キュー内の再検証で除外された。
+        // 準備完了のタイムアウトまで待たず、待機側にすぐ失敗を返す。
         this.workers.rejectPendingWorkerReady(
           event.sessionId,
           new AgentViewSessionStoppedError(event.sessionId, 'worker'),
@@ -1311,6 +1367,11 @@ class AgentViewSupervisorProcessHandler
       // The dispatch-time roster publication is best-effort (it must not
       // fail a live dispatch); heal the missing entry lazily so pin/rename
       // do not wedge forever after a transient roster write failure.
+      //
+      // 日本語
+      // 起動時の一覧への登録は、失敗しても稼働中のセッションの起動を妨げない。
+      // 一時的な一覧の書き込み失敗でピン留めや名前変更が
+      // できなくなったままにならないよう、項目の欠落は必要になった時点で修復する。
       await this.republishMissingRosterEntry(sessionId);
       entry = await updateAgentViewRosterEntry(sessionId, update, store);
     }
@@ -1460,6 +1521,10 @@ class AgentViewSupervisorProcessHandler
           this.workers.withHostSetupLock(snapshot.sessionId, async () => {
             // Re-check inside the lock: a concurrent dispatch or respawn
             // may have changed the session between the snapshot and now.
+            //
+            // 日本語
+            // ロックの内側で再確認する。スナップショットの取得後に
+            // 並行した起動や再起動がセッションを変更している可能性がある。
             if (
               this.workers.get(snapshot.sessionId) !== host ||
               this.hasLiveAttach(snapshot.sessionId) ||
@@ -1473,6 +1538,13 @@ class AgentViewSupervisorProcessHandler
             // must not silently void the user's keep-alive opt-out. An
             // unreadable or corrupt roster fails closed (skip this
             // candidate).
+            //
+            // 日本語
+            // ロックの内側でピン留めを再確認する。スナップショットの rosterEntry は
+            // 読み取りの失敗を許容する結合で得られるため、一時的に一覧を読めなくても
+            // ユーザーがセッションを稼働させ続ける指定を暗黙に無効化してはいけない。
+            // 一覧を読めないか内容が壊れている場合は安全のため続行せず、
+            // この休止候補をスキップする。
             let roster;
             try {
               roster = await readAgentViewRosterStrict(this.store);
@@ -1503,6 +1575,10 @@ class AgentViewSupervisorProcessHandler
               );
               // A pin committed after the pre-hibernating roster check above
               // must not be ignored either; an unreadable roster fails closed.
+              //
+              // 日本語
+              // 上の休止開始前チェックの後に確定したピン留めも適用する。
+              // 一覧を読み取れない場合は、安全のため休止しない。
               let pinnedLate = true;
               try {
                 pinnedLate = (
@@ -1514,6 +1590,9 @@ class AgentViewSupervisorProcessHandler
                 );
               } catch {
                 // pinnedLate stays true.
+                //
+                // 日本語
+                // pinnedLate は true のまま。
               }
               if (
                 !latestState ||
@@ -1528,6 +1607,11 @@ class AgentViewSupervisorProcessHandler
                 // Re-run the idle-window freshness check against the re-read
                 // record: activity a worker reported since the pre-lock
                 // snapshot makes hibernating now cost the user a respawn.
+                //
+                // 日本語
+                // 読み直したレコードで、アイドル時間の条件を再確認する。
+                // ロック取得前のスナップショット以降にワーカーからアクティビティの報告があれば、
+                // ここで休止するとユーザーはワーカーを再起動することになる。
                 (latestActivity?.lastActivityAt !== undefined &&
                   nowMs - Date.parse(latestActivity.lastActivityAt) <
                     policy.idleMs)
@@ -1536,6 +1620,11 @@ class AgentViewSupervisorProcessHandler
                   // Flip back inside the queued mutation: a concurrent stop
                   // verdict enqueued between the re-read above and this
                   // rollback must not be re-asserted away by a stale snapshot.
+                  //
+                  // 日本語
+                  // キューに入れた更新の中で状態を戻す。上で読み直してから
+                  // このロールバックまでの間に停止結果がキューに入った場合、
+                  // 古いスナップショットをそのまま書き戻すと停止結果を消してしまう。
                   await patchAgentViewSessionStateIf(
                     snapshot.sessionId,
                     (existing) =>
@@ -1595,6 +1684,10 @@ class AgentViewSupervisorProcessHandler
     const states = await listAgentViewSessionStates(this.store);
     // An adoption in flight launches a detached host and waits for ready; do
     // not auto-exit underneath it.
+    //
+    // 日本語
+    // 進行中の adopt は切り離したホストを起動し、準備完了を待っている。
+    // その途中でデーモンを自動終了しない。
     if (
       states.some(
         (state) =>
@@ -1673,11 +1766,20 @@ class AgentViewSupervisorProcessHandler
         // Identity-guarded like the map deletion: a superseded bridge's
         // teardown must not flip the persisted state to detached under a
         // live attach.
+        //
+        // 日本語
+        // マップから削除する場合と同様に、同じブリッジかどうかを確認する。
+        // 交代前のブリッジを片付けるときに、その後の接続が生きていれば
+        // 永続化した状態を切断済みに戻してはいけない。
         try {
           await writeAttachState(sessionId, 'detached', this.store);
         } catch {
           // Best-effort: a store error during detach must not mask
           // the original error from the try block.
+          //
+          // 日本語
+          // 切断は可能な範囲で行う。ストアのエラーが発生しても、
+          // try ブロックで起きた元のエラーを覆い隠さない。
         }
         if (bridged || !propagatingError) {
           socket.end();
@@ -1685,6 +1787,10 @@ class AgentViewSupervisorProcessHandler
       }
       // Pre-bridge failure: leave the socket open so the RPC layer can
       // deliver the structured error envelope instead of a bare EOF.
+      //
+      // 日本語
+      // ブリッジの確立前に失敗したら、ソケットは開いたままにする。
+      // RPC 層から、単なる EOF ではなく構造化されたエラー応答を送れるようにする。
     }
   }
 
@@ -1744,6 +1850,10 @@ class AgentViewSupervisorProcessHandler
     }
     // Heal a dead-but-non-terminal session (e.g. persisted 'working' after a
     // daemon restart) so its orphaned pending-prompt marker can be cleared.
+    //
+    // 日本語
+    // ワーカーが終了していてもセッションが終端状態でない場合（デーモン再起動後も
+    // 'working' が残る場合など）は状態を修復し、残留したプロンプトのマーカーを消せるようにする。
     state = await this.workers.refreshMissingWorkerState(state);
 
     const storedActivity = await readAgentViewActivity(sessionId, this.store);
@@ -1922,6 +2032,12 @@ class AgentViewSupervisorProcessHandler
     // this write fails the RPC rejects with no side effects, and a retry
     // still passes the pending-answer checks. Queued answers are
     // intentionally ephemeral — the in-memory control is their only record.
+    //
+    // 日本語
+    // メモリ内の制御メッセージを追加する前にアクティビティレコードを更新する。
+    // 書き込みに失敗した場合、RPC は副作用を残さず失敗し、
+    // 再試行時も回答待ちのチェックを通過する。待機中の回答は意図的に永続化せず、
+    // メモリ内の制御メッセージだけに記録する。
     await writeAgentViewActivity(
       sessionId,
       {
@@ -1975,6 +2091,13 @@ class AgentViewSupervisorProcessHandler
     // Keep the original updatedAt: clearing a stale attach flag is a
     // reconciliation, not a lifecycle change — bumping it would reset the
     // clock isStaleStartingState uses to recover a stuck starting session.
+    //
+    // 日本語
+    // キューに入れた更新で、ここが担当するフィールドだけを書き換える。
+    // 古いスナップショットを丸ごと書き戻すと、並行して確定した終了結果が消えてしまう。
+    // 元の updatedAt を保持する。古い接続フラグのクリアは記録の整合を取る処理で、
+    // ライフサイクルの変更ではない。時刻を更新してしまうと、
+    // isStaleStartingState が起動途中で止まったセッションを復旧するための起点が変わってしまう。
     await patchAgentViewSessionState(
       state.sessionId,
       { attachState: 'detached' },
@@ -2338,6 +2461,10 @@ class WorkerRegistry {
       } catch {
         // The reconnected worker is already alive; do not kill it just because
         // pid bookkeeping could not be refreshed.
+        //
+        // 日本語
+        // 再接続したワーカーはすでに稼働中なので、
+        // PID の記録を更新できなかっただけで強制終了しない。
       }
       return true;
     } catch {
@@ -2405,6 +2532,10 @@ class WorkerRegistry {
     }
     // Rotate the worker sideband token on respawn so the replaced worker's
     // predecessor token can no longer authenticate worker-side calls.
+    //
+    // 日本語
+    // 再起動時にワーカーのサイドバンドトークンを更新する。
+    // これで交代前のワーカーのトークンでは、ワーカー側の呼び出しを認証できなくなる。
     const token = randomUUID();
     const resumeLaunch = await writeResumeWorkerLaunch(
       launch,
@@ -2413,6 +2544,10 @@ class WorkerRegistry {
     );
     // The replacement worker must not inherit stop/redraw controls queued
     // for its predecessor; prompt/answer controls are preserved.
+    //
+    // 日本語
+    // 旧ワーカー向けの stop と redraw の制御メッセージを後継ワーカーに渡さない。
+    // prompt と answer の制御メッセージは保持する。
     this.preserveQueuedInputControls(sessionId);
     await patchAgentViewActivityIf(
       sessionId,
@@ -2430,12 +2565,23 @@ class WorkerRegistry {
         // fallback timer matches the registered host, and a stale match
         // mid-respawn would record an 'exited' verdict for the replacement
         // (the revive path releases its entry the same way).
+        //
+        // 日本語
+        // 起動前にレジストリから旧ホストを外す。正常停止の補助タイマーは
+        // 登録中のホストと照合するため、再起動の途中で旧登録と一致してしまうと、
+        // 後継ワーカーに対して 'exited' と記録してしまう。
+        // 復帰処理でも同様に、レジストリから旧ホストを外す。
         this.ptyHosts.delete(sessionId);
       }
     } else {
       // No in-memory host: a persisted worker process may still be running
       // after a supervisor restart. Without an authenticated handle its
       // identity cannot be trusted, so fail closed unless every pid is gone.
+      //
+      // 日本語
+      // メモリにホストがなくても、監視プロセスの再起動後に
+      // 保存済みのワーカープロセスがまだ動いている可能性がある。認証済みハンドルがなく
+      // 同一性を確認できないため、すべての PID の終了を確認できるまで安全のため処理を打ち切る。
       await this.ensureNoStoredWorkerProcess(sessionId);
     }
     let host: AgentViewPtyHostHandle | undefined;
@@ -2445,6 +2591,13 @@ class WorkerRegistry {
       // rotated tokenDigest and passes the dead-worker guard (processState
       // 'starting'); writing them after launch lets a fast ready die at
       // the ready timeout.
+      //
+      // 日本語
+      // 起動前に再起動の状態を永続化する。
+      // 後継ワーカーがすぐに出したイベントも、更新後の
+      // tokenDigest で認証され、processState が 'starting' なので終了判定を通過できる。
+      // 起動後に書き込むと、先に届いた準備完了イベントが破棄され、
+      // 準備完了待ちがタイムアウトすることがある。
       const latestState =
         (await readAgentViewSessionState(sessionId, this.store)) ?? state;
       let preLaunchPatchApplied = false;
@@ -2453,6 +2606,10 @@ class WorkerRegistry {
         (existing) => {
           // Re-validate inside the queue: a concurrent stop verdict enqueued
           // after the pre-launch read must not be overwritten by 'starting'.
+          //
+          // 日本語
+          // キューの中で再検証する。並行した停止結果がキューに入っていれば、
+          // 起動直前の読み取りより後に届いたその結果を 'starting' で上書きしない。
           if (
             existing.sessionState === 'stopped' &&
             (latestState.sessionState !== 'stopped' ||
@@ -2464,6 +2621,11 @@ class WorkerRegistry {
           // A stopped session's 'alive' marker is a straggler this respawn
           // just signalled; the replacement starts fresh instead of
           // inheriting the stale alive verdict.
+          //
+          // 日本語
+          // 停止済みセッションの 'alive' マーカーは、再起動処理がシグナルを送った
+          // 旧ワーカーのもの。後継ワーカーには
+          // 古い稼働判定を引き継がず、新しい状態から始める。
           const keepAlive =
             existing.processState === 'alive' &&
             existing.sessionState !== 'stopped';
@@ -2547,17 +2709,33 @@ class WorkerRegistry {
         // and dropping the registry entry here would strand the queued
         // control with no host to deliver it to, and an 'exited' verdict
         // would contradict the still-running host.
+        //
+        // 日本語
+        // 並行した正常停止処理がすでにこの終了を担当し、停止の制御メッセージをキューに追加し、
+        // 補助処理も予約済み。ここでホストを強制終了して
+        // 登録を削除すると、キューに残っている制御メッセージの
+        // 行き先がなくなる。'exited' と記録しても、
+        // 稼働中のホストの実態と一致しない。
         throw error;
       }
       if (host) {
         // SIGTERM alone can leave a draining host holding the session
         // socket lock, failing the next relaunch with EADDRINUSE: retire
         // it fully (SIGKILL escalation + exit wait) before rethrowing.
+        //
+        // 日本語
+        // SIGTERM だけでは、終了前の処理中のホストがセッションソケットのロックを
+        // 保持し続け、次の起動が EADDRINUSE で失敗することがある。
+        // 元のエラーを投げ直す前に、SIGKILL への切り替えと終了待ちを含めて確実に終了させる。
         await this.retirePredecessorHost(sessionId, host);
       }
       if (host && this.ptyHosts.get(sessionId) === host) {
         // Only drop the registry entry — preserveQueuedInputControls already
         // saved the pending prompt/answer controls for the next respawn.
+        //
+        // 日本語
+        // 削除するのはレジストリの項目だけ。preserveQueuedInputControls が、
+        // 次の再起動に備えて保留中の prompt と answer の制御メッセージを保存している。
         this.ptyHosts.delete(sessionId);
       }
       if (isStoppedError(error)) {
@@ -2597,6 +2775,11 @@ class WorkerRegistry {
     // SIGTERM alone leaves a draining worker holding the per-session socket
     // lock, failing the replacement launch with EADDRINUSE: shut down with
     // SIGKILL escalation and wait for the actual exit before relaunching.
+    //
+    // 日本語
+    // SIGTERM だけでは、終了前の処理中のワーカーがセッションごとのソケットロックを
+    // 保持したままになり、後継ワーカーの起動が EADDRINUSE で失敗する。
+    // 必要なら SIGKILL に切り替え、実際に終了したことを確認してから起動し直す。
     const exit = await terminatePtyHost(sessionId, host);
     if (exit.kind === 'unreachable') {
       throw new Error(
@@ -2664,6 +2847,10 @@ class WorkerRegistry {
     if (staleStarting) {
       // A reconnect failure is not proof of death. Stored pids are only
       // liveness probes; an unverified live process blocks this verdict.
+      //
+      // 日本語
+      // 再接続に失敗しても、終了したとは断定できない。保存済みの PID は稼働確認にだけ使い、
+      // 正体を確認できない稼働中のプロセスがあれば、終了とは判定しない。
       await this.ensureNoStoredWorkerProcess(sessionId);
       const failedAt = new Date().toISOString();
       let failedApplied = false;
@@ -2672,6 +2859,10 @@ class WorkerRegistry {
         (existing) => {
           // Re-validate inside the queue: a concurrent stop (or completed)
           // verdict that landed first must not be rewritten as a failure.
+          //
+          // 日本語
+          // キューの中で再検証する。並行した停止（または完了）の結果が先に届いていれば、
+          // その結果を失敗に書き換えてはいけない。
           if (
             existing.sessionState === 'stopped' ||
             existing.sessionState === 'completed'
@@ -2752,6 +2943,12 @@ class WorkerRegistry {
       // registered (e.g. draining inside the graceful-stop window); the
       // surviving process itself is handled below, so only the attach check
       // applies to the stopped/failed states this method revives.
+      //
+      // 日本語
+      // ホストがまだ登録されていても、生きている接続があれば再起動を止める。
+      // たとえば正常停止の猶予期間中に終了前の処理を続けているホストが該当する。
+      // 残存プロセスそのものは下で処理するため、このメソッドが復帰させる
+      // 停止または失敗の状態に対しては、ここでは接続だけを確認する。
       if (
         refreshedState.attachState !== 'detached' ||
         this.hasLiveAttach(sessionId)
@@ -2767,6 +2964,12 @@ class WorkerRegistry {
           // controls and the persisted marker belong to accepted user input
           // the replacement worker must still deliver. respawnSessionLocked
           // filters out superseded stop/redraw controls before launching.
+          //
+          // 日本語
+          // 復帰時はレジストリの項目だけを解放する。キュー内の prompt と answer の制御メッセージと
+          // 永続化したマーカーは受理済みの入力であり、
+          // 後継ワーカーでも届ける必要がある。respawnSessionLocked は
+          // 旧ワーカー向けの stop と redraw の制御メッセージを除外してから起動する。
           this.ptyHosts.delete(sessionId);
         }
       } else {
@@ -2800,6 +3003,11 @@ class WorkerRegistry {
         // Serialize the exit verdict with respawn: a superseded host killed
         // during respawnSessionLocked must not clobber the replacement's
         // freshly written state once the registry has swapped.
+        //
+        // 日本語
+        // 終了結果の記録と再起動を直列化する。respawnSessionLocked の途中で
+        // 交代前のホストを強制終了しても、レジストリの入れ替え後に
+        // 後継ホストの新しい状態が上書きされないようにする。
         return this.withHostSetupLock(sessionId, async () => {
           if (this.ptyHosts.get(sessionId) !== host) {
             return;
@@ -2813,6 +3021,12 @@ class WorkerRegistry {
             // remove the registry entry first. Keep the queued prompt/answer
             // controls and the persisted queue marker so a later respawn can
             // still deliver accepted user input.
+            //
+            // 日本語
+            // ここに到達した場合、ホストは自ら終了した。計画的に終了する場合は
+            // 先にレジストリから項目を取り除く。キュー内の prompt と answer の制御メッセージと
+            // 永続化したキューのマーカーを維持し、
+            // 後の再起動で受理済みのユーザー入力を届けられるようにする。
             this.clearStopFallback(sessionId, host);
             this.ptyHosts.delete(sessionId);
             this.preserveQueuedInputControls(sessionId);
@@ -2870,6 +3084,10 @@ class WorkerRegistry {
   ): Promise<AgentViewSessionStateFile> {
     // A supplied reconnect callback is used only by callers already holding
     // the host-setup lock; lockless stopped-state healing must revalidate.
+    //
+    // 日本語
+    // 渡された再接続コールバックを使うのは、ホストのセットアップロックを取得済みの
+    // 呼び出し元だけ。ロックなしで停止状態を修復する場合は再検証が必要。
     if (
       !reconnect &&
       state.sessionState === 'stopped' &&
@@ -3014,6 +3232,10 @@ class WorkerRegistry {
       };
       // Decide inside the queued mutation so a concurrent stop verdict
       // that lands mid-heal is not overwritten.
+      //
+      // 日本語
+      // キューに入れた更新の中で判定し、
+      // 修復の途中で届いた並行停止の結果を上書きしないようにする。
       let applied = false;
       await patchAgentViewSessionStateIf(
         state.sessionId,
@@ -3078,6 +3300,10 @@ class WorkerRegistry {
     const now = new Date().toISOString();
     // Decide the heal inside the queued mutation so a concurrent terminal
     // verdict (stop/complete) that lands mid-heal is not overwritten.
+    //
+    // 日本語
+    // 修復するかどうかをキューに入れた更新の中で判定し、修復中に届いた
+    // 終端結果（停止または完了）を上書きしないようにする。
     let appliedPatch: Partial<AgentViewSessionStateFile> | undefined;
     await patchAgentViewSessionStateIf(
       state.sessionId,
@@ -3085,6 +3311,11 @@ class WorkerRegistry {
         // Freshness guard: a record updated after the caller's snapshot
         // means an authenticated worker event landed mid-heal, so the
         // worker is not stale and the heal must not overwrite it.
+        //
+        // 日本語
+        // 呼び出し元がスナップショットを取得した後にレコードが更新されていれば、
+        // 修復中に認証済みのワーカーイベントが届いている。
+        // そのワーカーは古くなっていないため、修復処理で状態を上書きしてはいけない。
         if (existing.updatedAt !== state.updatedAt) {
           return undefined;
         }
@@ -3211,6 +3442,12 @@ async function ensureSessionStillLaunchable(
     // readAgentViewSessionState fail-softs and returns undefined) from a
     // genuine deletion: if the state file still exists, the read failure is
     // transient and the just-launched host must not be killed.
+    //
+    // 日本語
+    // 状態を一時的に読み取れない場合（EMFILE、EIO、EACCES などで
+    // readAgentViewSessionState が例外にせず undefined を返す場合）と、
+    // 実際に削除された場合を区別する。状態ファイルが残っていれば一時的な読み取り失敗なので、
+    // 起動したばかりのホストを強制終了してはいけない。
     const paths = getAgentViewSessionPaths(sessionId, store);
     try {
       await fs.promises.access(paths.statePath);
@@ -3282,6 +3519,10 @@ async function markSessionHibernating(
     (existing) => {
       // Re-validate inside the queue: a concurrent kill verdict enqueued
       // after the read above must not be re-asserted as hibernating.
+      //
+      // 日本語
+      // キューの中で再検証する。並行した強制終了の結果がキューに入っていれば、
+      // 上の読み取りより後に届いたその結果を休止処理中に書き換えてはいけない。
       if (
         existing.ownership !== 'managed' ||
         existing.sessionState === 'stopped' ||
@@ -3318,6 +3559,10 @@ async function markSessionHibernated(
     (existing) => {
       // Re-validate inside the queue: a concurrent kill verdict enqueued
       // after the read above must not be re-asserted as hibernated.
+      //
+      // 日本語
+      // キューの中で再検証する。並行した強制終了の結果がキューに入っていれば、
+      // 上の読み取りより後に届いたその結果を休止済みに書き換えてはいけない。
       if (
         existing.ownership !== 'managed' ||
         existing.sessionState === 'stopped' ||
@@ -3405,6 +3650,10 @@ async function writeAttachState(
 ): Promise<void> {
   // Patch only the owned fields: re-asserting a whole stale snapshot here
   // would erase a concurrent exit verdict from updateExitedSession.
+  //
+  // 日本語
+  // この処理が担当するフィールドだけを更新する。古いスナップショットを丸ごと書き戻すと、
+  // 並行して実行された updateExitedSession の終了結果が消えてしまう。
   await patchAgentViewSessionState(
     sessionId,
     { attachState, updatedAt: new Date().toISOString() },
@@ -3489,6 +3738,11 @@ function getRespawnBlockReason(
     // A stopped session's 'alive' marker is a straggler inside the stop
     // fallback's grace window; respawn retires its authenticated host before
     // launching the replacement.
+    //
+    // 日本語
+    // 停止済みセッションの 'alive' は、停止の補助処理の猶予期間中に残った記録。
+    // 再起動処理では、認証済みのホストを終了させてから
+    // 後継ホストを起動する。
     if (!(state.sessionState === 'stopped' && state.processState === 'alive')) {
       return `its process is ${state.processState}`;
     }
@@ -3557,6 +3811,11 @@ async function markStoppedSession(
   // Always write, even when the values are unchanged: the bumped updatedAt
   // is what lets a concurrent respawn observe a repeated stop through
   // ensureSessionStillLaunchable's stoppedAfterLaunch check.
+  //
+  // 日本語
+  // 値が変わらなくても必ず書き込む。updatedAt を進めることで、
+  // 並行した再起動が、停止操作が繰り返されたことを
+  // ensureSessionStillLaunchable の stoppedAfterLaunch チェックで検知できる。
   await patchAgentViewSessionStateIf(
     sessionId,
     (existing) =>
@@ -3581,6 +3840,10 @@ async function updateExitedSession(
     (existing) => {
       // Re-validate inside the queue: a concurrent stop verdict enqueued
       // after the read above must keep its terminal sessionState.
+      //
+      // 日本語
+      // キューの中で再検証する。並行した停止結果がキューに入っていれば、
+      // 上の読み取りより後なら、終端の sessionState を維持する。
       if (
         existing.ownership !== 'managed' ||
         existing.processState === 'hibernated'
@@ -3605,6 +3868,10 @@ async function updateExitedSession(
   if (applied) {
     // The exit verdict is authoritative: drop the persisted pids so later
     // liveness probes and signaling paths cannot target a reused pid.
+    //
+    // 日本語
+    // 終了判定が確定したら、保存した PID を削除する。
+    // 後の稼働確認やシグナル送信が、同じ PID を再利用した別プロセスに向かうのを防ぐ。
     await clearAgentViewWorkerPids(sessionId, options);
   }
 }
@@ -3622,6 +3889,10 @@ async function markFailedSession(
     (existing) => {
       // Re-validate inside the queued mutation: a concurrent stop verdict
       // enqueued after the read above must keep its terminal sessionState.
+      //
+      // 日本語
+      // キューに入れた更新の中で再検証する。並行した停止結果が
+      // 上の読み取りの後でキューに入っていれば、その終端の sessionState を維持する。
       if (
         existing.ownership !== 'managed' ||
         existing.sessionState === 'stopped' ||
@@ -3647,6 +3918,12 @@ async function markFailedSession(
 // transient read failure (concurrent rewrite/rename). Only a missing file
 // proves absence; fail closed on the present-but-unread case instead of
 // reporting "not found", which would misroute the caller's verdict.
+//
+// 日本語
+// ストアから値が返らない場合は、ファイルが存在しない場合と、
+// 並行した書き換えや名前変更で一時的に読めない場合がある。
+// 不在を確認できるのはファイルがない場合だけ。存在しても読めない場合は安全のため中止する。
+// ここで「見つからない」と報告すると、呼び出し元が判定を誤る。
 async function readOrThrowIfAbsent<T>(
   filePath: string,
   read: () => Promise<T | undefined>,
@@ -3729,6 +4006,11 @@ async function applyWorkerEvent(
     // A ghost 'adopting' record left by a supervisor that died mid-adopt:
     // with no registered host and no pending ready wait, no live adoption
     // owns it, so its events must not advance it (toward 'managed').
+    //
+    // 日本語
+    // adopt の途中に監視プロセスが終了すると、'adopting' レコードだけが残ることがある。
+    // 登録されたホストも準備完了待ちもなければ、このレコードを担当する adopt は進行していない。
+    // そのイベントによって 'managed' に向けて状態を進めてはいけない。
     return false;
   }
   if (
@@ -3739,12 +4021,23 @@ async function applyWorkerEvent(
       // not flip the record back to 'alive' once the sweep has committed
       // to hibernating (hibernation does not rotate the worker token, so
       // the event still authenticates).
+      //
+      // 日本語
+      // ここは休止処理を取り消せなくなる境界。巡回処理が休止開始を確定したら、
+      // 遅れて届いたイベントでレコードを 'alive' に戻してはいけない。
+      // 休止処理はワーカーのトークンを更新しないため、
+      // そのイベント自体の認証は引き続き成功する。
       state.processState === 'hibernating') &&
     (event.type === 'ready' || event.type === 'state')
   ) {
     // A buffered/in-flight event from a dead worker must not clobber the
     // exit verdict. A legitimate replacement worker's ready arrives only
     // after respawn writes processState 'starting'.
+    //
+    // 日本語
+    // 終了したワーカーからバッファーに残ったイベントや伝送中だったイベントが届いても、
+    // 終了判定を上書きしてはいけない。正当な後継ワーカーから準備完了が届くのは、
+    // 再起動処理が processState を 'starting' にした後だけ。
     return false;
   }
 
@@ -3766,6 +4059,10 @@ async function applyWorkerEvent(
     (existing) => {
       // Re-validate inside the queued mutation: an exit verdict enqueued
       // after the guard read above must not be clobbered by this patch.
+      //
+      // 日本語
+      // キューに入れた更新の中で再検証する。上の確認用読み取りの後にキューに入った
+      // 終了結果を、この更新で上書きしてはいけない。
       if (
         (existing.ownership !== 'managed' &&
           existing.ownership !== 'adopting') ||
@@ -3784,6 +4081,11 @@ async function applyWorkerEvent(
         // The event authenticated against a registered host while the
         // record still says 'adopting' (e.g. refresh reconnected the
         // adoption's surviving host): finish the interrupted adoption.
+        //
+        // 日本語
+        // レコードがまだ 'adopting' でも、登録済みホストでイベントの認証が成功した。
+        // たとえば更新処理が、adopt の途中から生き残っていたホストへ再接続した場合。
+        // 中断されていた adopt を完了させる。
         ...(existing.ownership === 'adopting' && hostRegistered
           ? { ownership: 'managed' }
           : {}),
@@ -3861,6 +4163,12 @@ async function applyWorkerEvent(
     // marker inside it: a concurrent kill/send may have replaced the
     // marker after the activity read above, and erasing a fresh marker
     // would drop the double-submit guard for the newly queued prompt.
+    //
+    // 日本語
+    // マーカーをキューから外す処理も、キューに入れた更新を通し、その中でマーカーを再検証する。
+    // 並行した強制終了や送信により、上でアクティビティを読み取った後に
+    // マーカーが置き換わっている可能性がある。新しいマーカーを消すと
+    // 新たにキューに入ったプロンプトを二重送信から守れなくなる。
     const baselineMarker = existingActivity?.lastQueuedPromptAt;
     await patchAgentViewActivityIf(
       event.sessionId,
@@ -3922,6 +4230,11 @@ function shouldClearPendingPrompt(
   // A prompt/answer control still queued for the worker means the persisted
   // marker is the only durable record of an accepted prompt; a replacement
   // worker's ready must not erase it until the control is consumed.
+  //
+  // 日本語
+  // ワーカーのキューに prompt または answer の制御メッセージが残っている場合、
+  // 保存済みのマーカーが、受理済みプロンプトを永続化した唯一の記録になる。
+  // 後継ワーカーの準備完了イベントで消してよいのは、制御メッセージが取り出された後。
   if (hasPendingInputControl) {
     return false;
   }
@@ -3934,6 +4247,10 @@ function shouldClearPendingPrompt(
   }
   // A queued-prompt marker newer than this event belongs to a prompt the
   // worker has not seen yet; a stale buffered event must not erase it.
+  //
+  // 日本語
+  // このイベントより新しいプロンプトのマーカーは、ワーカーがまだ受け取っていない
+  // プロンプトのもの。バッファーに残っていた古いイベントで消してはいけない。
   const queuedAt = activity?.lastQueuedPromptAt;
   if (!promptCorrelated && queuedAt && event.at && event.at <= queuedAt) {
     return false;
@@ -3970,6 +4287,12 @@ function shouldAdvanceActivityTime({
   // deliberately suppressed; advancing lastActivityAt here would poison the
   // wall-clock evidence shouldClearStalePendingPrompt trusts to declare the
   // queued-prompt marker drained.
+  //
+  // 日本語
+  // 入力の制御メッセージがキューに残っている間は、意図的にマーカーを外さない。
+  // ここで lastActivityAt を進めると、shouldClearStalePendingPrompt が
+  // キュー内のプロンプトのマーカーを処理済みと判断するための
+  // 実時間の根拠が崩れてしまう。
   if (hasPendingInputControl && hasPendingPrompt(existingActivity)) {
     return false;
   }
@@ -4021,6 +4344,9 @@ function inferInputKind(
     return undefined;
   }
   // Presentation compares waitingFor case-insensitively; infer must agree.
+  //
+  // 日本語
+  // 表示側では waitingFor の大文字と小文字を区別しないため、推定側も同じように比較する。
   return waitingFor?.toLowerCase() === 'response' ? 'soft' : 'blocking';
 }
 
@@ -4036,6 +4362,10 @@ async function clearStalePendingPromptIfNeeded(
   if (hasLiveInputControl) {
     // This daemon still holds the undelivered input control, so the
     // persisted marker is provably not stale.
+    //
+    // 日本語
+    // このデーモンが未配信の入力制御メッセージを保持しているので、
+    // 永続化したマーカーは有効と判断できる。
     return activity;
   }
   if (activity.queuedPromptId) {
@@ -4048,6 +4378,12 @@ async function clearStalePendingPromptIfNeeded(
   // persisted record: a concurrent send may have written a fresh marker
   // after the read above, and an unqueued full write landing last would
   // erase it and drop the double-submit guard for the new prompt.
+  //
+  // 日本語
+  // キューに入れた更新の中で、最新の保存済みレコードを再検証して判定する。
+  // 上の読み取り後に、並行した送信が新しいマーカーを書いた可能性がある。
+  // キューを通さない全体更新が後から書き込まれると、そのマーカーが消え、
+  // 新しいプロンプトの二重送信を防げなくなる。
   const baselineMarker = activity.lastQueuedPromptAt;
   let result: AgentViewActivityFile | undefined;
   await patchAgentViewActivityIf(
@@ -4087,6 +4423,11 @@ async function clearPersistedPromptQueue(
   // Re-validate inside the queued mutation: a concurrent send may have
   // replaced the marker after the read above, and erasing a fresh marker
   // would drop the double-submit guard for the newly queued prompt.
+  //
+  // 日本語
+  // キューに入れた更新の中で再検証する。上の読み取り後に並行した送信が
+  // マーカーを置き換えた可能性があり、新しいマーカーを消すと
+  // 新たにキューに入ったプロンプトを二重送信から守れなくなる。
   const baselineMarker = activity.lastQueuedPromptAt;
   return patchAgentViewActivityIf(
     sessionId,
@@ -4168,6 +4509,13 @@ function parseAdoptParams(params: Record<string, unknown> | undefined): {
   // store lowercases directory names, so a raw mixed-case id here would
   // fork every lookup keyed on it. The raw spelling is kept separately:
   // the native session store is case-sensitive, so --resume must use it.
+  //
+  // 日本語
+  // RPC の境界で ID を正規化する。レジストリ、制御キュー、
+  // ワーカーの環境変数、ストアで解決した ID では同じ文字列を使う必要がある。
+  // ストアはディレクトリ名を小文字にするため、ここで大文字混じりの ID を使うと、
+  // その ID をキーとする検索で別々に扱われる。元の表記は別に保持する。
+  // ネイティブのセッションストアは大文字と小文字を区別するため、--resume には元の表記を渡す。
   const rawSessionId = requireSessionId(params);
   if (rawSessionId.startsWith('-')) {
     throw new Error('Agent View sessionId must not start with "-".');
@@ -4252,6 +4600,11 @@ function parseWorkerEvent(
     // Normalize case at ingest: the dequeue gates and the presentation
     // layer compare waitingFor case-insensitively, so every consumer must
     // see the same casing.
+    //
+    // 日本語
+    // 受信時に大文字と小文字を正規化する。キューから外す条件と表示層は、
+    // waitingFor の大文字と小文字を区別せずに比較するため、
+    // すべての利用側が同じ表記を受け取るようにする。
     const waitingFor = waitingForRaw?.toLowerCase();
     const inputKind = inputKindValue(params['inputKind']);
     const lastResult = stringParam(params, 'lastResult');
@@ -4302,6 +4655,10 @@ function buildResumeWorkerArgv(
 ): string[] {
   // Attached form: the id stays one token even if it starts with '-', so
   // the argument parser can never drop or reinterpret it as a flag.
+  //
+  // 日本語
+  // フラグに値を連結すると、ID が '-' で始まっても 1 つのトークンのままになる。
+  // 引数パーサーが ID を落としたり、フラグとして解釈したりすることを防げる。
   return buildCurrentQwenCliArgv([
     `--resume=${sessionId}`,
     ...(approvalMode ? [`--approval-mode=${approvalMode}`] : []),
@@ -4317,6 +4674,10 @@ function refreshResumeWorkerLaunch(
     entrypoint: getCurrentQwenCliEntrypoint(),
     // --resume must keep the original spelling: the native session store
     // is case-sensitive and the canonical id may rewrite it.
+    //
+    // 日本語
+    // --resume では元の表記を保つ。ネイティブのセッションストアは大文字と小文字を区別し、
+    // 正規化した ID では元の表記と異なる場合がある。
     argv: buildResumeWorkerArgv(
       launch.resumeSessionId ?? launch.sessionId,
       launch.approvalMode,
@@ -4350,6 +4711,9 @@ function getResumeWorkerSandboxEnv(
     }
   } catch {
     // Plain command names are not JSON.
+    //
+    // 日本語
+    // コマンド名をそのまま書いた値は JSON ではない。
   }
   return { QWEN_SANDBOX: sandbox };
 }
@@ -4371,6 +4735,10 @@ function isResumeWorkerLaunch(launch: AgentViewLaunchFile): boolean {
   }
   // Legacy launches used the split form; keep accepting it so stored
   // records still get refreshed to the attached form.
+  //
+  // 日本語
+  // 以前の起動記録ではフラグと値を別の引数にしていた。その形式も引き続き受け付け、
+  // 保存済みの記録を連結形式に更新できるようにする。
   const resumeIndex = launch.argv.indexOf('--resume');
   return resumeIndex >= 0 && launch.argv[resumeIndex + 1] === expected;
 }
@@ -4441,6 +4809,11 @@ async function resolveManagedSessionId(
   // The exact session directory exists but its state is unreadable right
   // now: refuse instead of falling through to prefix matching, which
   // could route a stop/kill at a different session.
+  //
+  // 日本語
+  // 完全一致するセッションディレクトリは存在するが、今は状態を読み取れない。
+  // 前方一致に切り替えると、停止や強制終了が別のセッションに向く可能性があるので、
+  // ここでは処理を拒否する。
   const exactDirExists = await fs.promises
     .access(getAgentViewSessionPaths(requestedSessionId, options).sessionDir)
     .then(() => true)
@@ -4455,6 +4828,11 @@ async function resolveManagedSessionId(
   // Enumerate the session directories directly: listAgentViewSessionStates
   // fail-softs unreadable entries, which would shrink the candidate set and
   // could route this operation at the wrong session.
+  //
+  // 日本語
+  // セッションディレクトリを直接列挙する。listAgentViewSessionStates は
+  // 読み取れない項目を飛ばすため、候補が減り、
+  // 誤ったセッションに操作を送る可能性がある。
   let candidates: string[];
   try {
     candidates = await fs.promises.readdir(

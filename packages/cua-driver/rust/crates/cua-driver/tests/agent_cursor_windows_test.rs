@@ -1,4 +1,7 @@
 //! Windows agent-cursor rendering and desktop-side-effect contract.
+//!
+//! Windows でのエージェントカーソルの描画と、
+//! デスクトップへの副作用に関する契約を検証する。
 
 #![cfg(target_os = "windows")]
 
@@ -135,6 +138,9 @@ fn agent_cursor_overlay_obeys_untargeted_and_targeted_z_order() {
         // Capture the target while it is still foreground. Electron may prune
         // parts of its UIA tree once another full-size window covers it, but
         // the snapshot remains a stable handle for the later background click.
+        // 対象がまだ前面にあるうちにスナップショットを取得する。別の大きなウィンドウが
+        // 対象全体を覆うと、Electron は UIA ツリーの一部を省くことがある。取得済みの
+        // スナップショットは、後でバックグラウンドクリックの対象を指定する際にも使える。
         let target_state = wait_for_window_text(&mut driver, target, "btn-increment");
         let button_index = ax::element_index_by_id(target_state.tree_text(), "btn-increment")
             .unwrap_or_else(|| {
@@ -149,6 +155,9 @@ fn agent_cursor_overlay_obeys_untargeted_and_targeted_z_order() {
         // independent ordinary foreground window stays above both. This
         // guards the pre-existing PinAbove semantics while exercising the new
         // no-target branch in the same hosted desktop.
+        // 対象を指定したカーソルは対象ウィンドウのすぐ上にとどまり、独立した通常の
+        // 前面ウィンドウがその両方よりも上にある。同じホスト上のデスクトップで、
+        // 従来の PinAbove の動作と、対象を指定しない新たな分岐を併せて検証する。
         let (_foreground_profile, foreground) = launch_normal_window(&mut driver, "foreground");
         bring_to_front(&mut driver, foreground);
         assert!(

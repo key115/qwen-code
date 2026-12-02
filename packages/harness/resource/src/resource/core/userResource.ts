@@ -56,6 +56,7 @@ export interface UserResourceOptions extends UserResourcePathOptions {
 }
 
 /** Composes user domains for the lifetime of the process-owned service. */
+// プロセスが管理するサービスの生存期間に合わせて、各ユーザー領域をまとめる。
 export class UserResource {
   private readonly paths: ReturnType<typeof createUserResourcePaths>;
   private readonly agentSkillsDir: string;
@@ -105,6 +106,7 @@ export class UserResource {
   }
 
   /** Re-reads every loaded Skill/Command set and publishes new snapshots. */
+  // 読み込み済みのスキルとコマンドをすべて読み直し、新しいスナップショットを公開する。
   private async reloadSkillViews(
     options: { notify?: boolean } = {},
   ): Promise<void> {
@@ -112,6 +114,7 @@ export class UserResource {
   }
 
   /** Add the compatibility directory once when a session first needs it. */
+  // いずれかのセッションが初めて必要とした時に、互換ディレクトリを 1 度だけ追加する。
   private enableCompatibilitySkills(): Promise<void> {
     const entry = this.getOrCreateSkillEntry();
     if (this.loadFromAgentsDirectory) return entry.ready;
@@ -120,6 +123,7 @@ export class UserResource {
       await entry.ready;
       entry.directories.agentSkillsDir = this.agentSkillsDir;
       // An earlier watcher read may have started before this source was added.
+      // この読み込み元を追加する前に、監視からの読み込みが始まっていた可能性がある。
       await entry.loading?.catch(() => undefined);
       await entry.bridge.setTargets(this.createSkillWatchTargets(entry.directories));
       await entry.resource.reload({ notify: false });
@@ -233,6 +237,8 @@ export class UserResource {
       this.startSkillWatcher(entry);
       // Refresh the stable view without waiting for session listeners: a new
       // Config may still be waiting for its initial resource projection.
+      // セッションのリスナーを待たずに、既存のビューを更新する。
+      // 新たな Config がリソースの初回反映を待っていることがあるため。
       await entry.resource.reload({ notify: false });
     })();
     entry.recovering = recovery;
@@ -327,6 +333,7 @@ export class UserResource {
   }
 
   /** Compare resolved paths without folding filesystem case or symlinks. */
+  // 解決済みのパスは、大文字小文字やシンボリックリンクの別名を同一視せずに比較する。
   hasSamePaths(options: UserResourceOptions): boolean {
     const paths = createUserResourcePaths(options);
     return (
@@ -361,6 +368,7 @@ export class UserResource {
     return this.getOrCreateSkillEntry().view;
   }
   /** Select compatibility candidates for this session without duplicating I/O. */
+  // I/O を重複させずに、このセッション向けの互換候補を選ぶ。
   getSkills(options: { loadFromAgentsDirectory: boolean }): UserSkillsView {
     const raw = this.skills;
     const entry = this.skillEntry!;

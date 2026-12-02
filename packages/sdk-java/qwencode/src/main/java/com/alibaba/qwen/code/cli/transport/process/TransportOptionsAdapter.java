@@ -16,25 +16,42 @@ import java.util.concurrent.TimeUnit;
 
 /**
  * Adapter that converts TransportOptions to command-line arguments for the CLI process.
+ *
+ * 日本語
+ * TransportOptions を CLI プロセスのコマンドライン引数に変換するアダプター。
  */
 class TransportOptionsAdapter {
     /**
      * The adapted transport options.
+     *
+     * 日本語
+     * CLI に渡せる形式にした通信オプション。
      */
     TransportOptions transportOptions;
     /**
      * Default timeout for turns.
+     *
+     * 日本語
+     * ターンの既定のタイムアウト。
      */
     private static final Timeout DEFAULT_TURN_TIMEOUT = new Timeout(1000 * 60 * 30L, TimeUnit.MILLISECONDS);
     /**
      * Default timeout for messages.
+     *
+     * 日本語
+     * メッセージの既定のタイムアウト。
      */
     private static final Timeout DEFAULT_MESSAGE_TIMEOUT = new Timeout(1000 * 60 * 3L, TimeUnit.MILLISECONDS);
 
     /**
      * Constructs a new adapter with the specified options.
      *
+     *
+     * 日本語
+     * 指定のオプションでアダプターを作成する。
      * @param userTransportOptions The user's transport options
+     *
+     * 利用者が指定した通信オプション
      */
     TransportOptionsAdapter(TransportOptions userTransportOptions) {
         transportOptions = addDefaultTransportOptions(userTransportOptions);
@@ -43,7 +60,12 @@ class TransportOptionsAdapter {
     /**
      * Gets the processed transport options.
      *
+     *
+     * 日本語
+     * 処理済みの通信オプションを取得する。
      * @return The processed transport options
+     *
+     * 処理済みの通信オプション
      */
     TransportOptions getHandledTransportOptions() {
         return transportOptions;
@@ -52,7 +74,12 @@ class TransportOptionsAdapter {
     /**
      * Gets the current working directory.
      *
+     *
+     * 日本語
+     * 現在の作業ディレクトリを取得する。
      * @return The current working directory
+     *
+     * 現在の作業ディレクトリ
      */
     String getCwd() {
         return transportOptions.getCwd();
@@ -61,7 +88,12 @@ class TransportOptionsAdapter {
     /**
      * Builds command-line arguments from the transport options.
      *
+     *
+     * 日本語
+     * 通信オプションからコマンドライン引数を組み立てる。
      * @return An array of command-line arguments
+     *
+     * コマンドライン引数の配列
      */
     String[] buildCommandArgs() {
         List<String> args = new ArrayList<>(
@@ -121,8 +153,15 @@ class TransportOptionsAdapter {
     /**
      * Adds default values to the user's transport options.
      *
+     *
+     * 日本語
+     * 利用者が指定した通信オプションに既定値を補う。
      * @param userTransportOptions The user's transport options
+     *
+     * 利用者が指定した通信オプション
      * @return The options with defaults added
+     *
+     * 既定値を補ったオプション
      */
     private TransportOptions addDefaultTransportOptions(TransportOptions userTransportOptions) {
         TransportOptions transportOptions = Optional.ofNullable(userTransportOptions)

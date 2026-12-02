@@ -11,7 +11,7 @@ import java.time.Instant;
 
 import static com.alibaba.qwen.code.runtimebroker.persistence.JdbcRepositorySupport.statement;
 
-/** Same-connection authority for the sole original application retirement. */
+/** Same-connection authority for the sole original application retirement. （元のアプリケーションを廃止する唯一の処理について、同じ接続上で権限を確認する。） */
 public final class JdbcCsiApplicationRetirement {
     public enum Stage { SETTLING, FROZEN, CUT, DRAINED }
 

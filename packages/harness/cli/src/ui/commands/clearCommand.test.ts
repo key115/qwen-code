@@ -17,6 +17,8 @@ import {
 } from '@qwen-code/core';
 
 // Shared mock GoalManager — referenced by the vi.mock factory and reset per test.
+// vi.mock のファクトリーから参照する共通の GoalManager モック。
+// テストごとにリセットする。
 const mockGoalManagerState = {
   isGoalActive: false,
   deactivate: vi.fn(),
@@ -25,12 +27,15 @@ const mockGoalManagerState = {
 
 // Shared shell cwd mocks — /clear must reset the Bash tool's persistent cwd
 // back to the original launch directory.
+// シェルの作業ディレクトリの共通モック。
+// /clear で Bash ツールの作業ディレクトリを起動時の場所に戻す必要がある。
 const shellCwdMocks = {
   setCwdAndNotify: vi.fn(),
   getOriginalCwd: vi.fn(() => '/original/launch-root'),
 };
 
 // Mock the core service
+// コアのサービスをモックにする。
 vi.mock('@qwen-code/core', async () => {
   const actual = await vi.importActual('@qwen-code/core');
   return {
@@ -113,6 +118,8 @@ describe('clearCommand', () => {
             resetOutputStyleForNewSession: vi.fn().mockResolvedValue(undefined),
             // resetConversationSession passes the current model to the
             // SessionStart hook.
+            // resetConversationSession は現在のモデルを
+            // SessionStart フックに渡す。
             getModel: vi.fn().mockReturnValue('test-model'),
             resetPermissionSession: vi.fn(),
             getHookSystem: vi.fn().mockReturnValue({
@@ -150,6 +157,7 @@ describe('clearCommand', () => {
     expect(mockContext.ui.setDebugMessage).toHaveBeenCalledTimes(1);
 
     // setMessages should have been called to clear the history
+    // 履歴の消去に setMessages が呼ばれたことを確認する。
     expect(mockSetMessages).toHaveBeenCalledTimes(1);
     const updater = mockSetMessages.mock.calls[0][0];
     expect(updater([{ role: 'user', content: [] }])).toEqual([]);
@@ -174,6 +182,7 @@ describe('clearCommand', () => {
     ).toHaveBeenCalledWith(SessionStartSource.Clear, 'test-model');
 
     // Check the order of operations.
+    // 処理の実行順序を確認する。
     const setDebugMessageOrder = (mockContext.ui.setDebugMessage as Mock).mock
       .invocationCallOrder[0];
     const setMessagesOrder = mockSetMessages.mock.invocationCallOrder[0];
@@ -240,6 +249,8 @@ describe('clearCommand', () => {
   // Regression: /clear must wipe goal state so the new session does not show
   // a stale `goal on` badge.
   // skip: 现存失败
+  // /clear で目標の状態を消し、新しいセッションに古い「goal on」バッジが出ないことを検証する回帰テスト。
+  // 既存の失敗があるためスキップする。
   it.skip('should deactivate and clear an active goal so it does not leak into the new session', async () => {
     if (!clearCommand.action) {
       throw new Error('clearCommand must have an action.');
@@ -270,8 +281,12 @@ describe('clearCommand', () => {
     await clearCommand.action(mockContext, '');
 
     // deactivate is gated on isGoalActive — must NOT run when no goal exists.
+    // deactivate を呼ぶ条件は isGoalActive。
+    // 目標がない場合は実行しない。
     expect(mockGoalManagerState.deactivate).not.toHaveBeenCalled();
     // clearGoal is unconditional (cheap no-op when no goal) — must still run.
+    // clearGoal は常に呼ぶ。
+    // 目標がない場合は何もせずに終わる。
     expect(mockGoalManagerState.clearGoal).toHaveBeenCalledTimes(1);
     expect(mockGoalManagerState.clearGoal).toHaveBeenCalledWith({
       reason: 'user',
@@ -283,6 +298,8 @@ describe('clearCommand', () => {
   // Regression: the topic title/intent is session-scoped state. A /clear
   // session must not inherit the previous session's topic, otherwise
   // session-identity consumers keep reporting the old session's title.
+  // トピックのタイトルと意図はセッションごとの状態。
+  // /clear 後に前のトピックが残り、セッション情報の利用側が古いタイトルを報告する不具合を防ぐ。
   it('should reset and republish the session identity so the previous title does not leak', async () => {
     if (!clearCommand.action) {
       throw new Error('clearCommand must have an action.');
@@ -303,6 +320,8 @@ describe('clearCommand', () => {
   // Regression: the Bash tool's persistent cwd is module-level state in core's
   // Shell.ts. A `cd` in the previous session must not leak into the fresh
   // session created by /clear — it has to match a full CLI restart.
+  // Bash ツールの作業ディレクトリはコアの Shell.ts がモジュール単位で保持している。
+  // /clear で始めたセッションに以前の cd の結果が残らず、CLI を再起動した場合と同じになることを確認する。
   it('should reset the shell persistent cwd back to the original launch directory', async () => {
     if (!clearCommand.action) {
       throw new Error('clearCommand must have an action.');

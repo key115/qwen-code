@@ -32,6 +32,7 @@ function hasSubagentHistory(
  * For background-style tools, prefer the live TUI resultDisplay over the
  * persisted toolUseResult so launch templates render correctly.
  */
+// バックグラウンド型のツールでは、起動時のテンプレートが正しく描画されるよう、保存済みの toolUseResult よりも TUI の現在の resultDisplay を優先する。
 function resolvePreferredDisplayResult(call: ToolCall): unknown | undefined {
   if (
     'response' in call &&
@@ -50,6 +51,8 @@ function resolvePreferredDisplayResult(call: ToolCall): unknown | undefined {
  * display. This is a pure projection layer and does not track interaction
  * state.
  */
+// UI 表示用に ToolCall オブジェクトを HistoryItemToolGroup オブジェクトに変換する。
+// この層はデータの変換だけを行い、操作の状態は追跡しない。
 export function mapToDisplay(
   toolOrTools: ToolCall[] | ToolCall,
   options: {
@@ -104,6 +107,8 @@ export function mapToDisplay(
       case CoreToolCallStatus.AwaitingApproval:
         correlationId = call.correlationId;
         // Pass through details. Context handles dispatch (callback vs bus).
+        // 詳細をそのまま渡す。
+        // コールバックとバスのどちらに振り分けるかはコンテキストが扱う。
         confirmationDetails = call.confirmationDetails;
         break;
       case CoreToolCallStatus.Executing:

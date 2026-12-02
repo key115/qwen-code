@@ -13,6 +13,7 @@ export interface ShellElapsedTime {
 }
 
 /** Derive live shell elapsed time from a stable start timestamp. */
+// 変化しない開始タイムスタンプから、実行中のシェルの経過時間を求める。
 export function useShellElapsedTime(
   startedAt: number | undefined,
   active: boolean,

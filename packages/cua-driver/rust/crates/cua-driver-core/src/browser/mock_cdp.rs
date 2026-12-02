@@ -7,6 +7,14 @@
 //! behavior for `Target.setAutoAttach` announcing existing targets —
 //! tests of the event demux and the OOPIF attach flow are fully
 //! deterministic (no sleeps, no polling).
+//!
+//! テスト用の、同一プロセス内で決まった動作をする模擬 CDP エンドポイント。
+//!
+//! 小規模な WebSocket サーバーをループバックポートで動かし、受信したコマンドを
+//! 呼び出し元指定のハンドラーに渡す。ハンドラーは応答前に送るイベントと応答自体を返す。
+//! 通信上もイベントが応答フレームに先行するのは、既存ターゲットを `Target.setAutoAttach` で
+//! 通知する Chromium と同じである。そのため、イベントの振り分けと OOPIF への
+//! 接続の流れを、スリープやポーリングなしで決まった順序でテストできる。
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -17,6 +25,8 @@ use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message;
 
 /// One decoded incoming CDP command.
+///
+/// デコード済みの受信 CDP コマンド1件。
 pub(crate) struct MockCall {
     pub method: String,
     pub params: Value,
@@ -24,6 +34,8 @@ pub(crate) struct MockCall {
 }
 
 /// An event frame the mock emits before a reply.
+///
+/// 模擬エンドポイントが応答の前に送出するイベントフレーム。
 pub(crate) struct MockEvent {
     pub method: String,
     pub params: Value,
@@ -31,6 +43,8 @@ pub(crate) struct MockEvent {
 }
 
 /// The scripted reaction to one command.
+///
+/// 一つのコマンドに対してあらかじめ決めた応答動作。
 pub(crate) struct MockReply {
     pub events: Vec<MockEvent>,
     pub result: Result<Value, (i64, String)>,
@@ -52,6 +66,8 @@ impl MockReply {
     }
 
     /// The exact shape Chromium uses for an unimplemented method.
+    ///
+    /// 未実装のメソッドに対して Chromium が使うエラーの形式を正確に再現する。
     pub fn method_not_found(method: &str) -> Self {
         Self::err(-32601, &format!("'{method}' wasn't found"))
     }
@@ -65,6 +81,8 @@ impl MockReply {
 pub(crate) type MockHandler = Arc<dyn Fn(&MockCall) -> MockReply + Send + Sync>;
 
 /// A running mock endpoint. Dropping it aborts the accept loop.
+///
+/// 稼働中の模擬エンドポイント。破棄すると接続受け付けのループを中断する。
 pub(crate) struct MockCdpServer {
     addr: SocketAddr,
     accept_task: tokio::task::JoinHandle<()>,

@@ -9,6 +9,13 @@
 // until something stops it, or with `idle` has nothing left to do. With
 // `late`, it reports first and starts watching its supervisor a second later.
 // With `graceful`, it shuts down on SIGTERM and reports that it did.
+//
+// 日本語
+// このファイルは 2 回実行する。最初はこのファイルを再起動する監視プロセスとして、
+// 次に監視される子プロセスとして。子は自身の PID と終了コードを報告し、
+// 停止されるまで処理を続ける。`idle` では実行する処理が残っていない。
+// `late` では先に報告し、1 秒後に監視プロセスの状態の確認を始める。
+// `graceful` では SIGTERM を受けて終了処理を行い、そのことを報告する。
 import {
   exitWhenSupervisorExits,
   relaunchAppInChildProcess,

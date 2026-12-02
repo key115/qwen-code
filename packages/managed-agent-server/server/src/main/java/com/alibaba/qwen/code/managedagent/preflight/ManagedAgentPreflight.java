@@ -102,12 +102,23 @@ import java.util.stream.Collectors;
  * unit's working directory. It checks the inputs that otherwise fail during
  * startup or on the first Turn, and never opens the web server, a scheduler
  * or a worker.
+ *
+ * 日本語
+ * 参照ディストリビューションのデプロイを対象とする読み取り専用の事前チェック。
+ *
+ * <p>{@link ServerEnvironment} と同じ方法で環境を準備し、
+ * サーバーが読む設定をバインドする。Spring Boot の既定の場所にあるファイルも対象で、
+ * 作業ディレクトリを基準に読むため、サーバーのサービスユニットと同じディレクトリで実行する。起動時や最初の
+ * Turn で失敗する可能性がある入力を調べる。Web サーバー、スケジューラー、ワーカーは起動しない。
  */
 public final class ManagedAgentPreflight {
     static final String ONLINE_ARG = "--online";
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final String WORKER_ARG = "managed-runtime-worker";
     // The kernel appends this to /proc/<pid>/cwd once the directory is removed.
+    //
+    // 日本語
+    // ディレクトリが削除された後にカーネルが /proc/<pid>/cwd の末尾に加える文字列。
     private static final String DELETED_SUFFIX = " (deleted)";
     private static final String SHELL_MCP_FEATURE = "workspace-shell-mcp/1";
     private static final Pattern QWEN_CODE_VERSION = Pattern.compile("[0-9A-Za-z.+-]{1,64}");
@@ -120,28 +131,57 @@ public final class ManagedAgentPreflight {
     // A property whose last word is one of these holds a secret, in the
     // configuration reference's terms; credential-key-id and the paths to
     // files that hold one end otherwise.
+    //
+    // 日本語
+    // 設定リファレンスの判定に従い、末尾の単語がこれらのいずれかで
+    // あるプロパティは機密情報を持つとみなす。credential-key-id や、
+    // 機密情報を収めたファイルへのパスを示すプロパティは末尾が異なる。
     private static final List<String> SECRET_SUFFIXES =
             List.of("password", "token", "key", "keys", "secret");
     // An XML comment, which cannot nest or hold "--".
+    //
+    // 日本語
+    // 入れ子にできず、「--」を含められない XML コメント。
     private static final Pattern XML_COMMENT = Pattern.compile("<!--(.*?)-->", Pattern.DOTALL);
     // The markers and white space that start a comment, as "# " or "#!".
+    //
+    // 日本語
+    // 「# 」や「#!」など、コメントの始まりを表す記号と空白。
     private static final Pattern COMMENT_START = Pattern.compile("^[#!\\s]+");
     // A comment marker .properties reads though it is escaped, with a
     // backslash or as a Unicode escape.
+    //
+    // 日本語
+    // バックスラッシュや Unicode エスケープで表した場合にも
+    // .properties がコメントの開始として扱う記号。
     private static final Pattern ESCAPED_MARKER = Pattern.compile("^\\\\(?:[#!]|u00(?:23|21))");
     // White space at the start of a line, which .properties skips.
+    //
+    // 日本語
+    // .properties が読み飛ばす行頭の空白。
     private static final Pattern INDENT = Pattern.compile("^\\s+");
     // A setting as YAML and .properties both write one: an optional list
     // marker, a key, quoted or not, then ':' or '=' and the value.
+    //
+    // 日本語
+    // YAML と .properties に共通する設定の書き方。任意のリスト記号、
+    // 引用符付きまたは引用符なしのキー、続いて ':' または '=' と値が並ぶ。
     private static final Pattern WRITTEN_SETTING = Pattern.compile(
             "(?:-\\s+)?[\"']?([^\\s:=\"'#!]+)[\"']?\\s*[:=](.*)");
     // An entry of an XML properties file, which a comment may hold unclosed.
+    //
+    // 日本語
+    // XML プロパティファイルのエントリ。コメント内では閉じられていない場合もある。
     private static final Pattern XML_ENTRY = Pattern.compile(
             "<entry\\s+key\\s*=\\s*[\"']([^\"']*)[\"']\\s*>([^<]*)");
     private static final String XML_PROPERTIES = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
             + "<!DOCTYPE properties SYSTEM \"http://java.sun.com/dtd/properties.dtd\">";
     // A parameter of a value, such as a JDBC URL's ?password=, and the
     // password of a URL's user information, as in https://user:secret@host.
+    //
+    // 日本語
+    // JDBC URL の ?password= など、値に含まれるパラメーターと、
+    // https://user:secret@host. のような URL のユーザー情報に含まれるパスワード。
     private static final Pattern VALUE_PARAMETER = Pattern.compile("[?&;]([^=?&;#\\s]+)=");
     private static final Pattern URL_PASSWORD = Pattern.compile("//[^/?#@\\s:]*:[^/?#@\\s]++@");
 
@@ -150,6 +190,9 @@ public final class ManagedAgentPreflight {
 
     /**
      * Runs the checks and returns a process exit code: 0 unless a check fails.
+     *
+     * 日本語
+     * 検査を実行し、プロセスの終了コードを返す。どの検査も失敗しなければ 0。
      */
     public static int run(String[] args) {
         List<Check> checks = checks(args);
@@ -161,6 +204,11 @@ public final class ManagedAgentPreflight {
     // --online, --online=true like the server's other --key=value arguments,
     // or --online=false to check offline; any other value fails, and the
     // remaining rows still run offline.
+    //
+    // 日本語
+    // オンライン検査は --online またはほかのサーバー引数と同じ --key=value
+    // 形式の --online=true、オフライン検査は --online=false で
+    // 指定する。それ以外の値はエラーとし、残りの検査項目はオフラインで続ける。
     static boolean online(String[] args, List<Check> checks) {
         boolean online = false;
         for (String arg : args) {
@@ -190,10 +238,16 @@ public final class ManagedAgentPreflight {
     /**
      * The checks against {@code base}, prepared as the server prepares its
      * environment; a test may replace its process variables.
+     *
+     * 日本語
+     * サーバーと同じ方法で環境を準備した {@code base} を使って検査する。テストではプロセスの環境変数を置き換えられる。
      */
     static List<Check> checks(String[] args, ConfigurableEnvironment base) {
         List<Check> checks = new ArrayList<>();
         // While the server runs it holds its ports and its Runtime workers.
+        //
+        // 日本語
+        // サーバーが動作中は、そのサーバーがポートと Runtime ワーカーを保持している。
         boolean online = online(args, checks);
         Prepared prepared = prepare(args, base, checks);
         ConfigurableEnvironment environment = prepared.environment();
@@ -236,6 +290,10 @@ public final class ManagedAgentPreflight {
      * A row that reads the environment, which fails as Spring would where a
      * setting does not resolve, such as a placeholder with no value and no
      * default, rather than stop the check before it prints a row.
+     *
+     * 日本語
+     * 環境を読む検査項目。値も既定値もないプレースホルダーなど、設定を解決できず Spring が
+     * 失敗する場合は、この項目を失敗として表示する。結果を出力する前に検査全体を止めない。
      */
     private static Check row(String name, Supplier<Check> check) {
         try {
@@ -252,6 +310,11 @@ public final class ManagedAgentPreflight {
      * file holds, those of them Spring also reads as configuration files and
      * the directories this process cannot look in for more, or why Spring
      * would refuse to start.
+     *
+     * 日本語
+     * 検査に使う環境と、ファイルシステムから取り込んだ設定ファイルの情報。各設定ツリーの値ファイルが
+     * 持つプロパティ、Spring が設定ファイルとしても読むファイル、このプロセスでは追加ファイルを
+     * 探せないディレクトリを含む。Spring が起動を拒否する場合はその理由を保持する。
      */
     record Prepared(ConfigurableEnvironment environment, List<Path> files,
             Map<Path, String> values, Map<Path, Set<Format>> configurations,
@@ -272,6 +335,12 @@ public final class ManagedAgentPreflight {
      * arguments, the process environment and the packaged defaults. Where
      * Spring prepared it but the files it read cannot be told apart, as for
      * a location value this check cannot resolve, why is kept instead.
+     *
+     * 日本語
+     * サーバーと同じ方法で準備した環境。指定した場所が存在しない、ファイルを読めないなどの理由で Spring が
+     * 起動を拒否する場合は、その失敗を設定の検査項目に渡し、サービスユーザーの検査でアカウントを特定した後に名前を示す。
+     * ほかの検査項目は引数、プロセスの環境変数、同梱の既定値を使う。Spring が環境を準備できても、
+     * この検査が設定先を解決できないなどの理由で読み込まれたファイルを特定できない場合は、その理由を保持する。
      */
     static Prepared prepare(String[] args, ConfigurableEnvironment base,
             List<Check> checks) {
@@ -282,6 +351,10 @@ public final class ManagedAgentPreflight {
             ServerEnvironment.Failure failure = ServerEnvironment.failure(error, base);
             // Spring adds the files' sources once it has read them all, so
             // base holds what the arguments and the process environment set.
+            //
+            // 日本語
+            // Spring がファイルのプロパティソースを追加するのはすべてのファイルの読み込み後である。
+            // そのため base には引数とプロセス環境による設定が入っている。
             loadDefaults(base, checks);
             return new Prepared(base, List.of(), Map.of(), Map.of(), List.of(), failure);
         }
@@ -293,6 +366,10 @@ public final class ManagedAgentPreflight {
         } catch (RuntimeException unlisted) {
             // The server would start; only this check's account of its files
             // failed, so it keeps the files the property sources name.
+            //
+            // 日本語
+            // サーバーは起動できるが、この検査でファイルの内訳を特定できなかった。
+            // プロパティソースに名前があるファイルを保持する。
             return new Prepared(environment, ServerEnvironment.sourceFiles(environment),
                     ServerEnvironment.valueFiles(environment),
                     ServerEnvironment.sourceConfigurations(environment), List.of(), null,
@@ -304,6 +381,10 @@ public final class ManagedAgentPreflight {
      * The config rows: why the server would not start with its
      * configuration, or one row for each file it reads and for each
      * directory it may read one in that this process cannot look in.
+     *
+     * 日本語
+     * 設定の検査結果。設定が原因でサーバーが起動できない場合はその理由を示す。起動できる場合は、読み込む各ファイルと、
+     * ファイルを探す可能性があるもののこのプロセスが参照できない各ディレクトリについて 1 行ずつ出力する。
      */
     static List<Check> configChecks(Prepared prepared, ServiceAccount account,
             String runner) {
@@ -331,6 +412,9 @@ public final class ManagedAgentPreflight {
         }
         List<Check> checks = new ArrayList<>();
         // A directory it cannot look in is no sign that the server reads no file.
+        //
+        // 日本語
+        // ディレクトリを参照できないという理由だけで、サーバーがその中のファイルを読んでいないとは判断できない。
         if (!prepared.files().isEmpty() || hidden.isEmpty()) {
             checks.addAll(configFileChecks(prepared.files(), account, runner,
                     prepared.values(), prepared.configurations()));
@@ -345,6 +429,10 @@ public final class ManagedAgentPreflight {
      * server reads; or null where the service account cannot either, as
      * Spring then reads nothing there, and without one, as this process then
      * stands in for it.
+     *
+     * 日本語
+     * サーバーが設定ファイルを探すディレクトリをこのプロセスが参照できず、読み取る内容を検査できない場合の結果。サービスアカウントも参照で
+     * きなければ Spring はそこから何も読まないため null。そのアカウントの指定がなくこのプロセスが代行する場合も null を返す。
      */
     static Check hiddenCheck(ServerEnvironment.Hidden hidden, ServiceAccount account,
             String runner) {
@@ -359,9 +447,16 @@ public final class ManagedAgentPreflight {
             }
         } catch (AccessDeniedException | UnsupportedOperationException error) {
             // This process cannot look along the path; the account may.
+            //
+            // 日本語
+            // このプロセスの権限ではパスをたどれないが、サービスアカウントであればたどれる可能性がある。
         } catch (IOException error) {
             // A loop of symbolic links the kernel refuses the account too, or
             // gone: Spring reads nothing there.
+            //
+            // 日本語
+            // サービスアカウントでもカーネルが拒否するシンボリックリンクの循環か、
+            // すでに存在しないパス。Spring はその場所から何も読み込まない。
             return null;
         }
         return new Check("config", Status.FAIL,
@@ -372,18 +467,25 @@ public final class ManagedAgentPreflight {
     }
 
     // The account the check sees the server's files as.
+    //
+    // 日本語
+    // サーバーのファイルをどのアカウントの権限で検査するか。
     private static String runAs(ServiceAccount account) {
         return "run --check as " + account.name()
                 + (account.superuser() ? "" : " or as root");
     }
 
-    /** The account this process runs as, which the rows name. */
+    /** The account this process runs as, which the rows name. （結果の各行に示す、このプロセスの実行アカウント。） */
     static String runner() {
         return System.getProperty("user.name", "");
     }
 
     // A file the service account may read but this process cannot, which
     // then cannot check what the server reads.
+    //
+    // 日本語
+    // サービスアカウントなら読める可能性があるが、このプロセスには
+    // 読めないファイル。そのためサーバーが読む内容を検査できない。
     private static Check notReadableByRunner(String row, String path, String runner,
             ServiceAccount account) {
         return new Check(row, Status.FAIL,
@@ -396,6 +498,11 @@ public final class ManagedAgentPreflight {
      * read is named with the account that must read it: the service account,
      * when that cannot read it either, and otherwise this process, which
      * then cannot check what the server reads.
+     *
+     * 日本語
+     * Spring が設定を受け付けなかった場合の結果。このプロセスでファイルを読めない場合、
+     * 読み取りが必要なアカウントと一緒にファイル名を示す。サービスアカウントも読めない場合はその
+     * アカウントを示し、そうでなければサーバーが読む内容を検査できないこのプロセスのアカウントを示す。
      */
     static Check configFailureCheck(ServerEnvironment.Failure failure,
             ServiceAccount account, String runner) {
@@ -409,9 +516,15 @@ public final class ManagedAgentPreflight {
             serverReads = account.canRead(file);
         } catch (AccessDeniedException | UnsupportedOperationException error) {
             // This process cannot look along the path; the account may.
+            //
+            // 日本語
+            // このプロセスの権限ではパスをたどれないが、サービスアカウントであればたどれる可能性がある。
             serverReads = true;
         } catch (IOException error) {
             // A loop of symbolic links the kernel refuses the account too.
+            //
+            // 日本語
+            // サービスアカウントであってもカーネルに拒否されるシンボリックリンクの循環。
             serverReads = false;
         }
         return serverReads
@@ -421,7 +534,7 @@ public final class ManagedAgentPreflight {
                         unreadableFix(account.name(), path));
     }
 
-    /** Adds the packaged defaults, below what the environment holds. */
+    /** Adds the packaged defaults, below what the environment holds. （環境に含まれている設定より低い優先順位で、同梱の既定値を追加する。） */
     static void loadDefaults(ConfigurableEnvironment environment,
             List<Check> checks) {
         addYaml(new YamlPropertySourceLoader(), environment,
@@ -480,7 +593,7 @@ public final class ManagedAgentPreflight {
                         "install JDK 21 or later");
     }
 
-    /** The account file rows check access for, or null for this process. */
+    /** The account file rows check access for, or null for this process. （ファイルの検査でアクセス権を判定する対象アカウント。このプロセスを対象とする場合は null。） */
     record AccessCheck(Check check, ServiceAccount account) {
     }
 
@@ -520,14 +633,25 @@ public final class ManagedAgentPreflight {
 
     // Whether the service account can read a file, as far as this process
     // can tell.
+    //
+    // 日本語
+    // このプロセスから判断できる範囲で、
+    // サービスアカウントがファイルを読めるかを調べる。
     private enum Access {
         READABLE, UNREADABLE,
         // This process cannot look along the path, so cannot tell.
+        //
+        // 日本語
+        // このプロセスの権限ではパスをたどれず、判定できない。
         UNKNOWN
     }
 
     // The server reads these files as its service account, which may not be
     // the account running preflight.
+    //
+    // 日本語
+    // サーバーはサービスアカウントとしてこれらのファイルを読む。
+    // そのアカウントと事前チェックを実行するアカウントは異なる場合がある。
     private static Access access(Path file, ServiceAccount account) {
         if (account == null) {
             return Files.isReadable(file) ? Access.READABLE : Access.UNREADABLE;
@@ -540,6 +664,9 @@ public final class ManagedAgentPreflight {
             return Access.UNKNOWN;
         } catch (IOException error) {
             // Missing, or a loop of symbolic links the kernel would refuse too.
+            //
+            // 日本語
+            // 存在しないか、カーネルが拒否するシンボリックリンクの循環。
             return Access.UNREADABLE;
         }
     }
@@ -548,6 +675,10 @@ public final class ManagedAgentPreflight {
      * One row for each configuration file the server reads, which Spring
      * found at a location named or at one of its defaults, such as
      * ./config/application.yml in the working directory.
+     *
+     * 日本語
+     * サーバーが読む設定ファイルごとに 1 行を返す。対象は Spring が指定された場所または既定の
+     * 場所（作業ディレクトリの ./config/application.yml など）で見つけたファイル。
      */
     static List<Check> configFileChecks(List<Path> files,
             ServiceAccount account) {
@@ -563,6 +694,10 @@ public final class ManagedAgentPreflight {
      * config tree value file holds, and the files Spring reads as
      * configuration files, which a value file may be, each with the formats
      * Spring reads it in.
+     *
+     * 日本語
+     * 上記に加えて、このプロセスの実行アカウント、各設定ツリーの値ファイルが持つプロパティ、Spring が
+     * 設定ファイルとして読むファイル、およびそれぞれを読み取る形式を扱う。値ファイルが設定ファイルを兼ねる場合もある。
      */
     static List<Check> configFileChecks(List<Path> files, ServiceAccount account,
             String runner, Map<Path, String> values, Map<Path, Set<Format>> configurations) {
@@ -594,6 +729,12 @@ public final class ManagedAgentPreflight {
      * both, as application.yml is under a config tree imported over config/;
      * and the format is the one a location names, as
      * file:app.yml[.properties] names .properties.
+     *
+     * 日本語
+     * 上記に加えて、このプロセスの実行アカウント、そのプロパティの値を持つ設定ツリーの値ファイル（該当なしなら null）、
+     * Spring がそのファイルを設定ファイルとして読む各形式（読まなければ形式なし）を扱う。config/ を設定ツリーと
+     * してインポートするときの application.yml のように、同じパスが両方を兼ねる場合がある。形式は場所の
+     * 指定に従い、たとえば file:app.yml[.properties] は .properties を指定する。
      */
     static Check configFileCheck(Path file, ServiceAccount account, String runner,
             String property, Set<Format> formats) {
@@ -613,6 +754,9 @@ public final class ManagedAgentPreflight {
         boolean secrets;
         if (property != null && secretProperty(property)) {
             // The property's name tells; its value need not be read.
+            //
+            // 日本語
+            // プロパティ名から判定できるので、値を読む必要はない。
             secrets = true;
         } else {
             try {
@@ -621,6 +765,10 @@ public final class ManagedAgentPreflight {
             } catch (AccessDeniedException denied) {
                 // The account can read it, by its modes, but this process
                 // cannot, so it cannot tell what the file holds.
+                //
+                // 日本語
+                // モードビット上はサービスアカウントが読めても、
+                // このプロセスには読み取れず、内容を調べられない。
                 return account == null
                         ? new Check("config", Status.WARN,
                                 path + ": cannot inspect permissions", null)
@@ -644,6 +792,14 @@ public final class ManagedAgentPreflight {
      * loader: what Spring does not bind is still in the file. A config tree
      * value file Spring reads as no configuration file holds a value alone,
      * whatever its name.
+     *
+     * 日本語
+     * secretProperty と同じ規則を使い、Spring が該当する各形式で読むファイルが機密情報を
+     * 含むかを判定する。値のどこかに機密情報が含まれる場合（JDBC URL の ?password= や
+     * URL のユーザー情報など）、宣言したキーが機密情報を示すか宣言値が機密情報を含む場合、コメントを有効にすると
+     * 該当する場合を調べる。対象にはプロファイルで無効な文書も含む。ヒントが別のローダーを指定していても、
+     * ファイル名に従う形式でも検査する。Spring がバインドしない内容もファイルには残るためである。設定ツリーの
+     * 値ファイルを Spring が設定ファイルとして読まない場合は、名前にかかわらず全体を 1 つの値として扱う。
      */
     private static boolean holdsSecret(byte[] bytes, Set<Format> formats, String name) {
         if (formats.isEmpty()) {
@@ -663,7 +819,7 @@ public final class ManagedAgentPreflight {
         return false;
     }
 
-    /** As above, in one format. */
+    /** As above, in one format. （上と同じ判定を 1 つの形式について行う。） */
     private static boolean holdsSecret(byte[] bytes, Format format) {
         String content = text(bytes, format);
         if (valueSecret(content) || (format == Format.YAML ? yamlSecret(content, false)
@@ -682,16 +838,23 @@ public final class ManagedAgentPreflight {
      * Whether text, read as Spring reads a file in this format, declares a
      * key that names a secret or a value that holds one, in any document:
      * .properties or XML, as YAML is by yamlSecret.
+     *
+     * 日本語
+     * Spring と同じ形式でテキストを読んだとき、いずれかの文書に機密情報を示すキーまたは機密情報を含む値が
+     * 宣言されているかを調べる。対象は .properties と XML で、YAML は yamlSecret が扱う。
      */
     private static boolean declaresSecret(Format format, byte[] bytes) {
         return declaresSecret(format, bytes, (key, value) -> true);
     }
 
-    /** As above, of the keys this admits with their values. */
+    /** As above, of the keys this admits with their values. （ここで受け付けるキーおよび対応する値について、上と同じ判定を行う。） */
     private static boolean declaresSecret(Format format, byte[] bytes,
             BiPredicate<String, String> admitted) {
         PropertySourceLoader loader = new PropertiesPropertySourceLoader();
         // That loader reads a resource whose name ends in .xml as XML.
+        //
+        // 日本語
+        // このローダーは名前が .xml で終わるリソースを XML として読む。
         Resource resource = new ByteArrayResource(bytes) {
             @Override
             public String getFilename() {
@@ -712,6 +875,9 @@ public final class ManagedAgentPreflight {
             }
         } catch (IOException | RuntimeException error) {
             // What does not parse declares no key; its comments still tell.
+            //
+            // 日本語
+            // 解析できない内容はキーの宣言にならないが、コメントは引き続き判定に使う。
         }
         return false;
     }
@@ -726,6 +892,15 @@ public final class ManagedAgentPreflight {
      * white space ends but for one with a dot in it and a one-word value,
      * as "# spring.datasource.password hunter2" has and
      * "# Password rotation is yearly" has not.
+     *
+     * 日本語
+     * コメントを有効にしたとき機密情報を設定するかを、ファイルの形式に合わせて調べる。XML ではコメント全体が
+     * 文書である必要はないので、エントリごとに読む。YAML と .properties はキーと値の行と
+     * して読む（YAML の「# spring.datasource.password=x」など）。
+     * 通常の説明文は設定として数えない。YAML では「Database password:」のように空白を
+     * 含むキーを除く。.properties は空白を区切りとするが、空白で終わるキーは、ドットが含まれて値が
+     * 1 語の場合だけ対象とする。「# spring.datasource.password
+     * hunter2」は対象となり、「# Password rotation is yearly」は対象外である。
      */
     private static boolean commentSecret(Format format, String comment) {
         if (format == Format.XML) {
@@ -756,6 +931,10 @@ public final class ManagedAgentPreflight {
      * Whether YAML names a secret, by its keys and values, in any document;
      * in prose, but a key with white space in it. It is read as Spring's
      * loader reads it, its nodes composed and walked rather than built.
+     *
+     * 日本語
+     * YAML のいずれかの文書のキーまたは値が機密情報を示すかを判定する。説明文では空白を含むキーを除く。
+     * Spring のローダーと同じ解釈を使い、オブジェクトを構築せず、構成されたノードをたどる。
      */
     private static boolean yamlSecret(String text, boolean prose) {
         try {
@@ -766,6 +945,9 @@ public final class ManagedAgentPreflight {
             }
         } catch (RuntimeException unreadable) {
             // YAML that does not parse declares nothing.
+            //
+            // 日本語
+            // 解析できない YAML には宣言がないものとして扱う。
         }
         return false;
     }
@@ -781,6 +963,14 @@ public final class ManagedAgentPreflight {
      * key named a secret; so neither a chain of aliases nor one that holds
      * itself, nor many keys or values sharing one, costs more than its nodes
      * a few times.
+     *
+     * 日本語
+     * エイリアスが共有する文書のノードを 1 回走査する。マップ中のキーは出現するすべての箇所で判定する。
+     * Spring が値としてバインドする集合のメンバーやペアのキー、マージ元マップにある追加キーも含めるため、
+     * Spring がバインドする名前をすべて含む範囲になる。再帰の代わりにスタックを使って各ノードを
+     * 1 回訪問する。どのノードから機密名に到達できるかは文書単位で一度求める。何もバインドしないノードの
+     * 判定結果は再利用し、機密名のキーに対応する値がバインドされると分かった時点で走査を終える。
+     * エイリアスの連鎖、自己参照、多数のキーや値による共有があっても、処理量をノード数の数倍に抑えられる。
      */
     private static final class YamlWalk {
         private final boolean prose;
@@ -825,6 +1015,10 @@ public final class ManagedAgentPreflight {
          * Whether a key names a secret: a string, or anything in a collection
          * Spring writes into the property's name; in prose, not one with
          * white space in it. A merge key names nothing, being no string.
+         *
+         * 日本語
+         * キーが機密情報を示すかを調べる。文字列と、Spring がプロパティ名の一部にするコレクション要素が対象。
+         * 説明文では空白を含むものを除く。マージキーは文字列ではないので名前を持たない。
          */
         private boolean names(Node key) {
             if (key instanceof ScalarNode scalar) {
@@ -839,6 +1033,9 @@ public final class ManagedAgentPreflight {
         /**
          * The document's nodes a secret's name can be reached from: the
          * names, then each node that holds one, as a parent of one found.
+         *
+         * 日本語
+         * 機密名に到達できる文書ノードを集める。まず名前自身を特定し、それを含む各ノードを、すでに見つかったノードの親としてたどる。
          */
         private Set<Node> naming() {
             Map<Node, List<Node>> parents = new IdentityHashMap<>();
@@ -890,6 +1087,10 @@ public final class ManagedAgentPreflight {
          * Whether a value binds a property, as Spring flattens it: a scalar,
          * an empty list, a set or pairs do; a map or list does where something
          * in it does, so {} and [{}] bind nothing, nor does a merge of nothing.
+         *
+         * 日本語
+         * Spring が平坦化するとき、値がプロパティとしてバインドされるかを判定する。スカラー、空リスト、集合、ペアは対象となる。
+         * マップやリストは要素にバインド対象があれば対象となる。したがって {} と [{}] および空のマージは何もバインドしない。
          */
         private boolean binds(Node value) {
             Set<Node> visited = identities();
@@ -903,6 +1104,9 @@ public final class ManagedAgentPreflight {
                 if (node instanceof MappingNode mapping && !Tag.SET.equals(mapping.getTag())) {
                     for (NodeTuple tuple : mapping.getValue()) {
                         // A merge adds the entries of what it names, not a value of its own.
+                        //
+                        // 日本語
+                        // マージは参照先のエントリを追加するもので、マージ自体の値を追加しない。
                         if (Tag.MERGE.equals(tuple.getKeyNode().getTag())
                                 && tuple.getValueNode() instanceof SequenceNode sources) {
                             sources.getValue().forEach(pending::push);
@@ -935,6 +1139,13 @@ public final class ManagedAgentPreflight {
      * continues onto;
      * and the line after one that ends in a backslash, which Spring may read
      * into it; in XML, what lies between <!-- and -->.
+     *
+     * 日本語
+     * テキストから各形式の規則でコメントを取り出し、開始・終了記号を外す。YAML は行頭または空白直後の
+     * # から行末まで。引用文字列やブロックスカラー内にも現れ得るが、判定するテキストが増えるだけである。
+     * .properties は # または !（Spring が記号として読むエスケープ表記を含む）で
+     * 始まる行が対象。ただし前行から値が継続する場合は除き、行末がバックスラッシュのコメントでは Spring が
+     * 続きとして読む可能性がある次の行も含める。XML は <!-- と --> の間を対象とする。
      */
     private static List<String> comments(String text, Format format) {
         List<String> comments = new ArrayList<>();
@@ -969,6 +1180,9 @@ public final class ManagedAgentPreflight {
             String start = INDENT.matcher(line).replaceFirst("");
             start = ESCAPED_MARKER.matcher(start).replaceFirst("#");
             // An odd run of backslashes at the end escapes the line break.
+            //
+            // 日本語
+            // 行末にバックスラッシュが奇数個並ぶ場合、改行はエスケープされる。
             int backslashes = 0;
             while (backslashes < line.length()
                     && line.charAt(line.length() - 1 - backslashes) == '\\') {
@@ -983,6 +1197,10 @@ public final class ManagedAgentPreflight {
             }
             // A backslash alone where a key would start escapes the break
             // before any value, so the next line starts afresh.
+            //
+            // 日本語
+            // キーの先頭に当たる位置にバックスラッシュだけがあると、
+            // 値が始まる前に改行がエスケープされ、次の行は新しい行として始まる。
             continued = odd && (continued || !start.equals("\\"));
         }
         return comments;
@@ -991,6 +1209,9 @@ public final class ManagedAgentPreflight {
     /**
      * Whether a value holds a secret: a parameter named as a secret
      * property, or the password of a URL's user information.
+     *
+     * 日本語
+     * 値が機密情報を含むかを判定する。機密プロパティと同名のパラメーター、または URL のユーザー情報のパスワードを調べる。
      */
     private static boolean valueSecret(String value) {
         if (URL_PASSWORD.matcher(value).find()) {
@@ -1010,12 +1231,22 @@ public final class ManagedAgentPreflight {
      * marks them: a password, token or key, or one of a map of keys, such as
      * previous-credential-keys.<id>. A path to a file that holds one, such as
      * key-store-file, and credential-key-id hold none.
+     *
+     * 日本語
+     * 設定リファレンスと同じ基準で機密情報を持つプロパティを判定する。パスワード、トークン、鍵、
+     * および previous-credential-keys.<id> のような鍵マップの要素を対象とする。
+     * key-store-file のように機密情報を置くファイルへのパスを示すものや credential-key-id 自体は機密情報を含まない。
      */
     static boolean secretProperty(String property) {
         for (String element : property.split("[./\\[\\]]+")) {
             // Spring matches names ignoring case, dashes and underscores, so
             // credential-key, credentialKey, credential_key and credentialkey
             // are one name, and each ends in key.
+            //
+            // 日本語
+            // Spring は名前の大文字と小文字、ハイフン、アンダースコアを区別しない。
+            // そのため credential-key、credentialKey、credential_key、
+            // credentialkey は同じ名前であり、いずれも末尾が key になる。
             String lower = element.toLowerCase(Locale.ROOT);
             if (SECRET_SUFFIXES.stream().anyMatch(lower::endsWith)) {
                 return true;
@@ -1031,6 +1262,15 @@ public final class ManagedAgentPreflight {
     // A .properties file an editor marked, Spring reads as ISO-8859-1
     // anyway: a UTF-8 mark into its first key, UTF-16 throughout. Its
     // comments are found as the editor wrote them.
+    //
+    // 日本語
+    // Spring の規則でファイルをデコードする。YAML は SnakeYAML 自身の
+    // リーダーで UTF-8 またはバイト順マークが指定する形式で、.properties は
+    // ISO-8859-1 で、XML は宣言に従って読む。XML のコメント記号は UTF-16
+    // 以外では ASCII である。YAML としてデコードできないバイトは Spring も読み込まず、
+    // 起動に失敗する。エディターが .properties にマークを付けても Spring は
+    // ISO-8859-1 で読むため、UTF-8 のマークは最初のキーの一部として、
+    // UTF-16 はファイル全体がそのまま読まれる。コメントはエディターが書いた形式でも探す。
     private static String text(byte[] bytes, Format format) {
         if (format == Format.YAML) {
             StringWriter text = new StringWriter();
@@ -1062,6 +1302,10 @@ public final class ManagedAgentPreflight {
 
     // One policy for every file that holds a secret: WARN, not FAIL, when
     // anyone but its owner can read it, so the operator sees the chmod.
+    //
+    // 日本語
+    // 機密情報を含むファイルには同じ規則を適用する。所有者以外にも読み取り権限があれば
+    // FAIL ではなく WARN を出し、運用者に chmod で権限を見直せるよう知らせる。
     private static Check sharedSecretFileCheck(String row, Path file,
             String path) {
         try {
@@ -1132,6 +1376,9 @@ public final class ManagedAgentPreflight {
     }
 
     // Reads the values after the startup validation applied its defaults.
+    //
+    // 日本語
+    // 起動時の検証で既定値を適用した後の値を読む。
     static Check sessionStoreCheck(ManagedAgentProperties properties) {
         ManagedAgentProperties.SessionStore store =
                 properties.getSessionStore();
@@ -1187,6 +1434,9 @@ public final class ManagedAgentPreflight {
                     file + ": cannot inspect permissions", null);
         }
         // The server reads the file as its service account at startup.
+        //
+        // 日本語
+        // サーバーは起動時に自身のサービスアカウントとしてファイルを読み取る。
         if (access(path, account) == Access.UNREADABLE) {
             return account == null
                     ? new Check("credentials", Status.FAIL,
@@ -1200,6 +1450,11 @@ public final class ManagedAgentPreflight {
         // The startup validation reads it as this process, so say why that
         // fails where the account may read it: this process cannot read it,
         // or cannot even look along its path to tell.
+        //
+        // 日本語
+        // 起動時の検証はこのプロセスの権限で読む。サービスアカウントで
+        // 読める可能性があっても検証できなかったときは、このプロセスに
+        // 読み取り権限がないのか、パスをたどれず判断できないのかを示す。
         if (account != null && !Files.isReadable(path)) {
             return notReadableByRunner("credentials", file, runner, account);
         }
@@ -1209,6 +1464,10 @@ public final class ManagedAgentPreflight {
     /**
      * Probes the Harness, then negotiates with it as the first Session does,
      * and compares its Qwen Code version with the distribution's manifest.
+     *
+     * 日本語
+     * Harness の疎通を調べた後、最初の Session と同じ方法でネゴシエーションし、
+     * その Qwen Code のバージョンをディストリビューションのマニフェストと比較する。
      */
     static Check harnessCheck(ManagedAgentProperties properties,
             String expectedQwenCodeVersion) {
@@ -1219,6 +1478,10 @@ public final class ManagedAgentPreflight {
         String file = harness.getCredentialsFile();
         // Probing with whatever startup left bound would test credentials
         // it just refused.
+        //
+        // 日本語
+        // 起動時の検証が拒否した認証情報でもバインドされた値が残ることがある。
+        // その値で疎通を試みれば、拒否済みの認証情報を検査してしまう。
         if (StringUtils.isNotBlank(file)
                 && !properties.harnessCredentialsApplied()) {
             return new Check("harness", Status.SKIP,
@@ -1235,6 +1498,10 @@ public final class ManagedAgentPreflight {
         }
         // The shipped templates' placeholder works as a token, but anyone
         // can read it in the distribution.
+        //
+        // 日本語
+        // 同梱テンプレートのプレースホルダーもトークンとして動作し得るが、
+        // ディストリビューションを読める人なら誰でも値を知ることができる。
         if (harness.getToken().startsWith("replace-")) {
             return new Check("harness", Status.FAIL,
                     "token is still the shipped template placeholder",
@@ -1263,6 +1530,11 @@ public final class ManagedAgentPreflight {
         // A URL the probe cannot use fails on its setting alone: the parser's
         // own message quotes the value, credentials included. The server parses
         // this property untrimmed, so a padded value has to fail here too.
+        //
+        // 日本語
+        // 疎通確認に使えない URL は設定名だけを示して失敗とする。
+        // パーサーのエラー文には認証情報を含む元の値が引用され得る。サーバーはこの
+        // プロパティの前後の空白を除去せずに解析するため、空白で囲まれた値はここでも拒否する。
         URI origin = harnessOrigin(baseUrl);
         if (origin == null) {
             return unusableHarnessUrl();
@@ -1317,11 +1589,17 @@ public final class ManagedAgentPreflight {
         String retry = "check that the Harness is reachable, then run --check again";
         HarnessCapabilities capabilities;
         // The same client and rules the first Session uses.
+        //
+        // 日本語
+        // 最初の Session が使うものと同じクライアントと規則。
         try (HarnessNegotiation negotiation = new HarnessNegotiation(origin, harness.getToken(),
                 harness.getCapabilityDigest(), Duration.ofMillis(TIMEOUT_MILLIS))) {
             capabilities = negotiation.capabilities();
         } catch (HarnessCapabilityFailure mismatch) {
             // Without the credentials file, each process has its own variable.
+            //
+            // 日本語
+            // 認証情報のファイルを使わない場合は、各プロセスが独立した環境変数を持つ。
             return new Check("harness", Status.FAIL,
                     url + " advertises another capability digest",
                     environmentDigest
@@ -1337,6 +1615,9 @@ public final class ManagedAgentPreflight {
         } catch (HarnessHttpFailure refused) {
             int status = refused.getStatusCode();
             // The status alone: the response body is the Harness's text.
+            //
+            // 日本語
+            // 応答本文は Harness が供給したテキストなので、ステータスだけを示す。
             return status == 401 || status == 403
                     ? new Check("harness", Status.FAIL,
                             url + " rejected the configured token on the"
@@ -1377,6 +1658,9 @@ public final class ManagedAgentPreflight {
             fixes.add(install);
         }
         // The connector refuses a Shell Session that pins MCP servers without it.
+        //
+        // 日本語
+        // Shell Session が MCP サーバーを固定する場合、これがなければコネクターは拒否する。
         if (harness.isWorkspaceShellEnabled()
                 && !capabilities.getFeatures().contains(SHELL_MCP_FEATURE)) {
             warnings.add("it does not offer " + SHELL_MCP_FEATURE
@@ -1393,6 +1677,10 @@ public final class ManagedAgentPreflight {
 
     // Each Workspace profile the deployment may admit needs its lifecycle, by
     // the rule the connector applies (WorkspaceToolProfiles.lifecycleProtocol).
+    //
+    // 日本語
+    // デプロイ先が受け入れる可能性のある Workspace プロファイルには、コネクターの
+    // 規則（WorkspaceToolProfiles.lifecycleProtocol）が要求するライフサイクルがそれぞれ必要になる。
     private static Check lifecycleCheck(String url, ManagedAgentProperties properties,
             HarnessCapabilities capabilities, String install) {
         ManagedAgentProperties.Harness harness = properties.getHarness();
@@ -1405,6 +1693,9 @@ public final class ManagedAgentPreflight {
             profiles.add(WorkspaceToolProfiles.SHELL);
         }
         // The Harness takes its list whole, so name every profile to keep.
+        //
+        // 日本語
+        // Harness は一覧全体をひとまとめに受け取るので、維持するすべてのプロファイルを列挙する。
         Set<String> v2Profiles = new LinkedHashSet<>();
         for (String advertised : capabilities.getLifecycleV2Profiles()) {
             if (WorkspaceToolProfiles.lifecycleProtocol(advertised) == 2) {
@@ -1435,6 +1726,9 @@ public final class ManagedAgentPreflight {
     }
 
     // A Harness string reaches a root-run report, so only a version's shape.
+    //
+    // 日本語
+    // Harness が渡す文字列は root 権限で作成するレポートに載るため、バージョン番号の形式に合うものだけを使う。
     private static String qwenCodeVersion(String body) {
         try {
             JsonNode version = JSON.readTree(body)
@@ -1450,6 +1744,9 @@ public final class ManagedAgentPreflight {
     /**
      * The Qwen Code version the reference distribution was built for, from the
      * manifest.json the database row also reads.
+     *
+     * 日本語
+     * 参照ディストリビューションの対象となる Qwen Code のバージョン。データベースの検査項目でも読む manifest.json から取得する。
      */
     static String distributionQwenCodeVersion() {
         Path manifest = manifestPath();
@@ -1469,6 +1766,11 @@ public final class ManagedAgentPreflight {
     // KillMode=process leaves Runtime workers running after the server stops,
     // and a following start races them for the state directory and Workspace.
     // Workers run with the state directory as their working directory.
+    //
+    // 日本語
+    // KillMode=process ではサーバー停止後も Runtime
+    // ワーカーが残る。続く起動で状態ディレクトリや Workspace の
+    // 使用が競合し得る。ワーカーの作業ディレクトリは状態ディレクトリである。
     static Check workersCheck(ManagedAgentProperties properties,
             Supplier<List<ProcessHandle>> processes, boolean online) {
         ManagedAgentProperties.RuntimeBroker broker = properties.getRuntimeBroker();
@@ -1495,6 +1797,9 @@ public final class ManagedAgentPreflight {
                     "run --check as root or as the service account");
         }
         // A durable Broker adopts the workers that outlive a restart.
+        //
+        // 日本語
+        // 永続的な Broker は再起動をまたいで生き残ったワーカーを引き継ぐ。
         boolean durable = broker.isDurableLocalProcess();
         if (online && durable) {
             return new Check("workers", Status.SKIP,
@@ -1511,6 +1816,9 @@ public final class ManagedAgentPreflight {
                 uninspected++;
             } else if (match == WorkerMatch.MATCH
                     // The running server's own workers are its children.
+                    //
+                    // 日本語
+                    // 稼働中のサーバー自身のワーカーは、そのサーバーの子プロセスである。
                     && (!online || isOrphan(process))) {
                 alive.add(process.pid());
             }
@@ -1539,6 +1847,9 @@ public final class ManagedAgentPreflight {
                             .collect(Collectors.joining(", "))
                     + ")";
             // The list is not complete when a matching process was not read.
+            //
+            // 日本語
+            // 条件に一致するプロセスを読み取れなかった場合、この一覧は完全ではない。
             if (uninspected > 0) {
                 detail += "; " + uninspected + " more matching process(es) could"
                         + " not be inspected, so leftover workers were not ruled"
@@ -1549,6 +1860,10 @@ public final class ManagedAgentPreflight {
         }
         // Another account's workers look exactly like this: argv readable,
         // /proc/<pid>/exe and cwd not.
+        //
+        // 日本語
+        // 別アカウントのワーカーでも同じ状態になる。argv は読めても
+        // /proc/<pid>/exe と cwd は読めない。
         if (uninspected > 0) {
             return new Check("workers", Status.WARN, uninspected
                     + " process(s) matching the Runtime worker command line could"
@@ -1596,6 +1911,13 @@ public final class ManagedAgentPreflight {
     // marker follows the entry's absolute path. The Broker spawns whatever
     // node-executable names, so a renamed build counts too; an earlier run's
     // worker may still be a `node*` binary.
+    //
+    // 日本語
+    // ワーカーは `node <entry> managed-runtime-worker` を
+    // 実行する。コマンドは実行ファイルの実体のパスで、引数には argv[0] が
+    // 含まれないため、エントリの絶対パスの後ろにマーカーが来る。Broker は
+    // node-executable が示すものを起動するため、名前を変更したビルドも
+    // 対象にする。以前の実行が残したワーカーは `node*` のバイナリのこともある。
     static boolean isWorkerCommand(String command, String[] arguments,
             String nodeExecutable) {
         return isWorkerArguments(arguments)
@@ -1605,6 +1927,10 @@ public final class ManagedAgentPreflight {
 
     // The configured path may be a symlink while /proc/<pid>/exe names the
     // target, so compare the files rather than how their paths are spelled.
+    //
+    // 日本語
+    // 設定のパスがシンボリックリンクでも /proc/<pid>/exe は
+    // リンク先を示す場合がある。パスの表記ではなく、指しているファイルを比較する。
     private static boolean samePath(String command, String configured) {
         if (configured == null || configured.isBlank()) {
             return false;
@@ -1624,6 +1950,9 @@ public final class ManagedAgentPreflight {
     }
 
     // KillMode=process reparents a stopped server's workers to init.
+    //
+    // 日本語
+    // KillMode=process では、サーバーの停止後にそのワーカーの親プロセスが init に変わる。
     private static boolean isOrphan(ProcessHandle process) {
         return process.parent().map(parent -> !parent.info().command()
                 .map(command -> isServerCommand(
@@ -1632,6 +1961,9 @@ public final class ManagedAgentPreflight {
     }
 
     // A replaced JDK binary keeps its inode, and the kernel marks the link.
+    //
+    // 日本語
+    // JDK のバイナリを置き換えても使用中の inode は残り、カーネルはそのリンクに印を付ける。
     static boolean isServerCommand(String fileName) {
         String name = fileName.endsWith(DELETED_SUFFIX)
                 ? fileName.substring(0, fileName.length()
@@ -1644,6 +1976,12 @@ public final class ManagedAgentPreflight {
     // listens there instead of trying to bind them.
     // A port outside the TCP range would throw out of the row, aborting the
     // whole report instead of failing this one check.
+    //
+    // 日本語
+    // --online の場合、ポートは稼働中のサーバーが使用している。
+    // バインドを試みる代わりに、そこで待ち受けていることを確認する。
+    // TCP の範囲外のポートで例外を項目の外まで伝えると、
+    // その項目の失敗を表示できずレポート全体が中断する。
     private static Check portRangeCheck(String name, int port) {
         return new Check(name + "-port", Status.FAIL,
                 port + " is not a TCP port",
@@ -1811,6 +2149,9 @@ public final class ManagedAgentPreflight {
         }
         String file = properties.getHarness().getCredentialsFile();
         // Startup reads the file only while the Harness is enabled.
+        //
+        // 日本語
+        // 起動時にこのファイルを読むのは Harness を有効にした場合だけである。
         boolean readsFile = properties.getHarness().isEnabled()
                 && StringUtils.isNotBlank(file);
         if (StringUtils.isBlank(broker.getToken())) {
@@ -1819,6 +2160,9 @@ public final class ManagedAgentPreflight {
                 fix = "set QWEN_MANAGED_AGENT_RUNTIME_BROKER_TOKEN";
             } else if (properties.harnessCredentialsApplied()) {
                 // The Harness takes both from the file, or neither.
+                //
+                // 日本語
+                // Harness は両方の値をファイルから読むか、どちらも読まない。
                 fix = "set QWEN_MANAGED_RUNTIME_BROKER_URL and"
                         + " QWEN_MANAGED_RUNTIME_BROKER_TOKEN in " + file;
             } else {
@@ -1871,6 +2215,11 @@ public final class ManagedAgentPreflight {
     // The Harness takes its Broker URL from its own environment file. Read it
     // the way the Harness does, then compare it with the resolved Managed Agent
     // internal origin that serves both the Broker and the Session Store.
+    //
+    // 日本語
+    // Harness は自分の環境ファイルから Broker URL を取得する。
+    // Harness と同じ方法で読んだ URL を、Broker と Session
+    // Store の両方を提供する Managed Agent の解決済み内部オリジンと照合する。
     static Check harnessBrokerUrlCheck(String url,
             String managedAgentOrigin, String file) {
         if (StringUtils.isBlank(url)) {
@@ -1899,6 +2248,10 @@ public final class ManagedAgentPreflight {
         if (read.verdict() == HarnessBrokerUrl.Verdict.UNCLASSIFIED) {
             // Only FAIL sets the exit code, so a spelling preflight cannot
             // read never blocks a start.
+            //
+            // 日本語
+            // 終了コードを変えるのは FAIL だけである。
+            // 事前チェックが解釈できない表記だけで起動が妨げられることはない。
             return new Check("broker-url", Status.WARN, "preflight cannot read "
                     + url + " the way the Hosted Harness does",
                     "check that the Hosted Harness starts and reaches "
@@ -1983,6 +2336,11 @@ public final class ManagedAgentPreflight {
         // Keeps the JDK's SO_REUSEADDR, as Tomcat does: a port the stopped
         // server left in TIME_WAIT is free to it, while a live listener still
         // refuses the bind.
+        //
+        // 日本語
+        // Tomcat と同じく JDK の SO_REUSEADDR を維持する。
+        // 停止したサーバーが TIME_WAIT に残したポートは再利用でき、
+        // 稼働中のリスナーがあれば引き続きバインドは拒否される。
         try (ServerSocket socket = new ServerSocket()) {
             socket.bind(endpoint);
             return new Check(name + "-port", Status.PASS,
@@ -2029,6 +2387,10 @@ public final class ManagedAgentPreflight {
      * Reports durable counts that are useful for capacity triage. These are
      * logical SQL records, not physical process or memory measurements. The
      * report deliberately does not infer idle work or reclaim anything.
+     *
+     * 日本語
+     * 容量不足の切り分けに使える永続レコードの件数を示す。SQL の論理レコード数であり、
+     * 物理プロセス数やメモリの計測値ではない。アイドルな作業の推定や資源の回収は行わない。
      */
     static Check capacityCheck(ConfigurableEnvironment environment) {
         try (Connection connection = databaseConnection(environment)) {
@@ -2139,6 +2501,13 @@ public final class ManagedAgentPreflight {
     // this release's version is held to the same validation the server runs
     // at startup: until the first formal release, a release may change its
     // baseline in place.
+    //
+    // 日本語
+    // アップグレード後の最初の起動が移行を進めるまでは、
+    // 古いスキーマが見える。提供できないのはサーバーより新しいスキーマである。
+    // このリリースと同じバージョンのスキーマは、
+    // 起動時と同じ検証を通す。最初の正式リリースまでは、
+    // リリースごとに既存のベースラインがその場で更新され得るためである。
     static Check schemaCheck(String schema, String expected,
             SchemaValidation validation) {
         if (expected != null && schema != null && !expected.equals(schema)) {
@@ -2182,7 +2551,7 @@ public final class ManagedAgentPreflight {
                 null);
     }
 
-    /** The database row for a reachable database: its schema, held to the server's validation. */
+    /** The database row for a reachable database: its schema, held to the server's validation. （到達可能なデータベースに対する検査項目。サーバーの検証規則でスキーマを確認する。） */
     static Check schemaCheck(Connection connection, String expected) {
         return schemaCheck(schemaVersion(connection), expected,
                 () -> ManagedSchema.validate(connection));
@@ -2264,6 +2633,9 @@ public final class ManagedAgentPreflight {
 
     private static void print(List<Check> checks) {
         // Relative locations, Spring Boot's defaults among them, are read here.
+        //
+        // 日本語
+        // Spring Boot の既定の場所を含め、相対パスの場所はここを基準に読む。
         System.out.println("Managed Agent preflight in " + Path.of("").toAbsolutePath());
         System.out.printf("%-6s %-14s %s%n", "STATUS", "CHECK", "DETAIL");
         for (Check check : checks) {
@@ -2315,6 +2687,14 @@ public final class ManagedAgentPreflight {
      * but each member's connector checks it by the same rule, and the pool's
      * refresh drops a member whose connector refuses it, so such a pool
      * accepts no Session.
+     *
+     * 日本語
+     * アップグレードコマンドでの Harness のベース URL の判定。Harness 無効時は「skip」とする。
+     * {@link #harnessCheck} が値を読む前に戻り、サーバーが参照しないためである。
+     * それ以外は {@link #harnessOrigin} が受け付けるかを調べる。単独構成のコネクターは、
+     * この項目が別の理由で先にスキップまたは失敗しても、その他の URL では起動を拒否する。
+     * プール構成ではこの項目は値を読む前にスキップするが、各メンバーのコネクターは同じ規則を使い、
+     * 更新時に拒否されたメンバーはプールから外れる。そのようなメンバーだけでは Session を受理できない。
      */
     static String harnessUrlVerdict(ManagedAgentProperties.Harness harness) {
         if (!harness.isEnabled()) {
@@ -2328,6 +2708,12 @@ public final class ManagedAgentPreflight {
     // credentials. Null unless it is an HTTP origin without user information,
     // a query or a fragment; the getUserInfo check is what keeps credentials
     // out, since every URL that carries them is rejected here.
+    //
+    // 日本語
+    // URL の内容はレポートに含めず、入力ミスでも認証情報を
+    // 表示しないようにする。ユーザー情報、クエリ、フラグメントが
+    // ない HTTP オリジン以外は null とする。
+    // 資格情報を含む URL は getUserInfo の検査で必ず拒否する。
     static URI harnessOrigin(String base) {
         try {
             URI origin = URI.create(base);
@@ -2351,6 +2737,9 @@ public final class ManagedAgentPreflight {
     }
 
     // Text another process controls, kept to one bounded line.
+    //
+    // 日本語
+    // ほかのプロセスが制御するテキストを、長さを制限した 1 行に収める。
     static String printable(String text) {
         String line = text.codePoints()
                 .map(c -> Character.isISOControl(c) ? '?' : c)

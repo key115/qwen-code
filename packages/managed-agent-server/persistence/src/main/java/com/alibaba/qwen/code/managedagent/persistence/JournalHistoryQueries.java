@@ -261,7 +261,10 @@ final class JournalHistoryQueries {
         return through;
     }
 
-    /** Proves only an untouched initial journal; it never opens or fences a writer. */
+    /** Proves only an untouched initial journal; it never opens or fences a writer.
+     * 初期状態のジャーナルが変更されていないことだけを確認する。書き込み側の開始や書き込み制限は行
+     * わない。
+     */
     boolean hasPristineInitialJournal(String tenantId, String sessionId, String workspaceId) {
         try {
             JournalStoreRows.HeadRow head = storeRows.requireHead(tenantId, sessionId);

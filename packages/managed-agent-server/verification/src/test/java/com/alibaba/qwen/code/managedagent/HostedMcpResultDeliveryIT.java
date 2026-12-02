@@ -55,6 +55,11 @@ import static org.awaitility.Awaitility.await;
 // fixture counts physical
 // effects; the Broker-proxy wire counts controls.
 // Real packaged Harness, durable worker, real stdio MCP server on MySQL.
+// FG12f（#14054、#14447）。Hosted MCP 経路での結果とカタログの配送。確定結果は Runtime を再度呼ばず
+// コミット済みレコードから再生する。過大な結果は出力上限で確定し、保持を残さない。
+// 呼び出し中のカタログ変更通知でその呼び出しを再送しない。結果不明の後に決定的な応答が遅れて届い
+// たら、再呼び出しをせずに受領記録から確定する。実際の副作用数はフィクスチャー、制御要求数は Broker
+// プロキシで数える。MySQL に対し同梱 Harness、永続ワーカー、実際の stdio MCP サーバーを使う。
 class HostedMcpResultDeliveryIT {
     private static final String PROFILE = "hosted-workspace-mcp/1";
     private static final String TOKEN = "extension-process-fixture-token";
@@ -189,6 +194,8 @@ class HostedMcpResultDeliveryIT {
         // The next operation reads through the session's refreshed catalog, so
         // its committed revision proves the notification was processed rather
         // than merely ignored.
+        // 次の操作は Session の更新済みカタログを読む。そのコミット済みリビジョンから、通知が無視されず
+        // に処理されたと分かる。
         JsonNode follower = privateRequest("POST", "/session/" + session.id()
                 + "/mcp/operations", Map.of("operationId", uuid(),
                         "serverId", "fixture", "request", Map.of("kind",
@@ -775,6 +782,7 @@ class HostedMcpResultDeliveryIT {
             } catch (Exception ignored) {
                 // Best-effort teardown: a worker that refuses to stop must
                 // not mask the case's own failure.
+                // 停止できないワーカーによってケース本来の失敗を隠さないよう、後片付けは可能な範囲で行う。
             }
             try {
                 for (JsonNode event : fixtureEvents("mcp.start")) {
@@ -789,11 +797,13 @@ class HostedMcpResultDeliveryIT {
                                     handle.onExit().get(10, TimeUnit.SECONDS);
                                 } catch (Exception ignored) {
                                     // Best-effort teardown.
+                                    // 後片付けは可能な範囲で行う。
                                 }
                             });
                 }
             } catch (Exception ignored) {
                 // Best-effort teardown for the stdio fixture.
+                // stdio フィクスチャーの後片付けは可能な範囲で行う。
             }
             saveEvidence();
         }
@@ -816,6 +826,7 @@ class HostedMcpResultDeliveryIT {
             }
         } catch (Exception ignored) {
             // Evidence collection must not hide the case's own failure.
+            // 証跡の収集でケース本来の失敗を隠してはいけない。
         }
     }
 

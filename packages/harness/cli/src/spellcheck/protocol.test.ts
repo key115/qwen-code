@@ -63,6 +63,7 @@ describe('encodeCheckLine', () => {
   it('escapes the line so words cannot be read as commands', () => {
     expect(encodeCheckLine(['helo', 'wrold'])).toBe('^helo wrold\n');
     // Without the `^` this would add "add" to the checker's dictionary.
+    // `^` がないと「"add"」がチェッカーの辞書に登録されてしまう。
     expect(encodeCheckLine(['*add'])).toBe('^*add\n');
   });
 });
@@ -109,6 +110,7 @@ describe('isValidDictionaryName', () => {
     expect(isValidDictionaryName('en_GB')).toBe(true);
     expect(isValidDictionaryName('de-1996')).toBe(true);
     // hunspell -d takes a comma-separated list.
+    // hunspell -d はコンマ区切りの一覧を受け取る。
     expect(isValidDictionaryName('en_US,de_DE')).toBe(true);
   });
 

@@ -119,6 +119,7 @@ public final class HostedProcessCrashFixtureMain {
         var application = new SpringApplicationBuilder(ManagedAgentServerApplication.class);
         if (settlement) {
             // The resident sidecar owns execution; suppress only the optional local prewarm.
+            // 実行を所有するのは常駐サイドカーである。任意のローカル側の事前ウォームアップだけを抑止する。
             application.initializers(context -> ((GenericApplicationContext) context).registerBean(
                     "fixtureNoPrewarm", RuntimeWarmer.class, () -> new RuntimeWarmer() {
                         @Override

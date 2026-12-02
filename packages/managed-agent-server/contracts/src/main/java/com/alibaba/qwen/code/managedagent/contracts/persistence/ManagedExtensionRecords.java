@@ -26,6 +26,12 @@ import java.util.stream.Stream;
  * shared schema and fixtures in packages/core pin the contract, and the
  * TypeScript module there replays the same cases. The Session store reads
  * them as they commit (H0c, see ManagedExtensionProjection).
+ *
+ * 日本語
+ * コントロールプレーンが読み取る managed-extension-record/1 の契約（#12827 の
+ * H0b）。Stage H の各機能がレコードを共有する。packages/core の共有スキーマと
+ * フィクスチャで契約を固定し、その TypeScript モジュールでも同じケースを検証する。Session
+ * ストアは各レコードの確定時に読み取る（H0c。ManagedExtensionProjection を参照）。
  */
 public final class ManagedExtensionRecords {
     public static final List<String> DOMAINS = List.of("config_install",
@@ -40,7 +46,7 @@ public final class ManagedExtensionRecords {
             "team_plan", "session_message", "session_command",
             "session_metadata", "file_history", "session_source",
             "hosted_harness_release");
-    /** The event kinds of managed-session/1, as the authority writes them. */
+    /** The event kinds of managed-session/1, as the authority writes them. （正式な書き込み元が記録する managed-session/1 のイベント種別。） */
     public static final List<String> EVENT_KINDS = List.of("input.accepted",
             "wake.requested", "activation.changed", "model.attempt",
             "message.committed", "tool.intent", "action.changed",
@@ -58,6 +64,11 @@ public final class ManagedExtensionRecords {
      * views, 32 prepared pins and 16 base pins - stays inside the 64 KiB inline
      * bound. The bundle carries the retained array once, from
      * independentMcpSelections.
+     *
+     * 日本語
+     * ID・リビジョン・ダイジェストがすべて最大長で、パッケージビュー 32 件、準備済みの固定参照 32 件、
+     * 基底の固定参照 16 件を含む場合も、実効バンドルがインライン上限 64 KiB に収まる最大件数は 96 件（有効 32
+     * 件と削除記録 64 件）。保持対象の配列は independentMcpSelections から一度だけバンドルに含める。
      */
     public static final int MAX_MCP_SELECTION_ENTRIES = 96;
     public static final int MAX_MONITOR_EVENTS = 10_000;
@@ -76,7 +87,7 @@ public final class ManagedExtensionRecords {
     public static final List<String> DELIVERY_STATES = List.of("planned",
             "sending", "partial", "delivered", "accepting", "accepted",
             "consumed", "unknown", "rejected", "cancelled");
-    /** The single steps each state line allows, by line and state. */
+    /** The single steps each state line allows, by line and state. （状態列と現在の状態に応じて許容される 1 段階の遷移。） */
     public static final Map<String, Map<String, List<String>>> TRANSITIONS =
             Map.of("run", Map.of(
                     "reserved", List.of("admitted", "failed", "cancelled"),
@@ -129,7 +140,7 @@ public final class ManagedExtensionRecords {
     public static final List<String> QUOTA_REASONS = List.of("count_limit",
             "rate_limit", "depth_limit", "byte_limit", "budget_exhausted",
             "duration_limit");
-    /** Why a Monitor ended, by the state its run ended in. */
+    /** Why a Monitor ended, by the state its run ended in. （Monitor の run の終了状態ごとに許される終了理由。） */
     public static final Map<String, List<String>> MONITOR_STOP_REASONS =
             Map.of("settled", List.of("exited", "max_events", "idle_timeout"),
                     "failed", List.of("start_failed", "watch_failed",
@@ -152,12 +163,17 @@ public final class ManagedExtensionRecords {
     // Prefix semantics matching TypeScript's `/^[A-Za-z]/.test` — the
     // matcher runs lookingAt, never matches, so Java line terminators
     // cannot slip a drive spec past the shared contract.
+    //
+    // 日本語
+    // TypeScript の `/^[A-Za-z]/.test` と同じ前方一致。
+    // 正規表現では matches ではなく lookingAt を使い、
+    // Java の行区切り文字があってもドライブ指定の判定が共有契約と一致するようにする。
     private static final Pattern DRIVE_SPEC = Pattern.compile("[A-Za-z]:");
-    /** Run states after which no observation, output or run change may land. */
+    /** Run states after which no observation, output or run change may land. （以後、観測、出力、run の変更を受け付けない run 状態。） */
     public static final List<String> TERMINAL = List.of("settled", "failed",
             "cancelled");
 
-    /** The terminal run states, as every binding and mirror rule names them. */
+    /** The terminal run states, as every binding and mirror rule names them. （すべての紐付け規則とミラー規則で使う run の終端状態。） */
     public static boolean isTerminalRunState(String state) {
         return TERMINAL.contains(state);
     }
@@ -184,6 +200,10 @@ public final class ManagedExtensionRecords {
             "ownerScopeId", "commandRef");
     // The closed keys of both child Session kinds: a workflow child rides
     // the child agent's lifecycle field for field.
+    //
+    // 日本語
+    // 子 Session の両方の種類に許すキーの全一覧。workflow の子は、
+    // フィールドごとに子エージェントと同じライフサイクルをたどる。
     private static final Set<String> CHILD_AGENT_KEYS = Set.of("kind",
             "childRunId", "ownerScopeId", "rootSessionId", "depth",
             "completion", "inputRef", "workspaceMode", "workingDirectory",
@@ -194,6 +214,12 @@ public final class ManagedExtensionRecords {
     // `resultVersion` is not here on purpose: the parser forces it to 1,
     // so no two revisions can ever differ on it, and a fixed-key entry
     // for it could never refuse.
+    //
+    // 日本語
+    // 子 Session の run のどのリビジョンでも
+    // 変更できないフィールド。`resultVersion` は
+    // パーサーが 1 に固定し、リビジョン間で異なることがないため、
+    // 固定キーに含めても拒否できる入力は増えない。
     private static final List<String> CHILD_AGENT_FIXED = List.of("kind",
             "childRunId", "ownerScopeId", "rootSessionId", "depth",
             "completion", "inputRef", "workspaceMode", "workingDirectory",
@@ -202,6 +228,12 @@ public final class ManagedExtensionRecords {
     // The dispatch and every rule that holds for both kinds name them
     // through this set rather than as "not a Shell", so a kind added to the
     // contract joins no child Session rule until it is listed here.
+    //
+    // 日本語
+    // 専用の子 Session で実行する子 run の種類（H4a、
+    // H4c）。ディスパッチと両方の種類に共通する規則は、
+    // この集合で対象を特定する。契約に種類を追加しても、
+    // ここに列挙するまで子 Session の規則は適用されない。
     private static final Set<String> CHILD_SESSION_KINDS = Set.of(
             "child_agent", "workflow");
     private static final List<String> CHILD_WORKSPACE_MODES = List.of(
@@ -224,7 +256,7 @@ public final class ManagedExtensionRecords {
             "definitionRevision", "definitionDigest", "promptRef",
             "sessionMode", "targetSessionId", "overlap", "catchUp",
             "catchUpLimit", "enabled", "gate", "run");
-    /** The longest gate command a definition may carry, in UTF-8 bytes. */
+    /** The longest gate command a definition may carry, in UTF-8 bytes. （定義に含められるゲートコマンドの最大長（UTF-8 バイト数）。） */
     public static final int SCHEDULE_GATE_MAX_BYTES = 2048;
     private static final List<String> SCHEDULE_FIXED = List.of("kind",
             "scheduleId", "ownerScopeId");
@@ -240,23 +272,23 @@ public final class ManagedExtensionRecords {
     private ManagedExtensionRecords() {
     }
 
-    /** Why a background Shell ended, by the state its run ended in. */
+    /** Why a background Shell ended, by the state its run ended in. （バックグラウンド Shell の run の終了状態ごとに許される終了理由。） */
     public static final Map<String, List<String>> CHILD_STOP_REASONS =
             Map.of("settled", List.of("exited"), "failed",
                     List.of("start_failed", "process_failed",
                             "quota_exceeded"),
                     "cancelled", List.of("stop_requested"));
-    /** The overlap policies a Schedule picks exactly one of (H6 decision 4). */
+    /** The overlap policies a Schedule picks exactly one of (H6 decision 4). （Schedule が必ず 1 つ選ぶ重複時のポリシー（H6 の決定 4）。） */
     public static final List<String> SCHEDULE_OVERLAP_POLICIES = List.of(
             "skip", "queue_one", "allow");
-    /** The catch-up policies; unbounded catch-up has no name here. */
+    /** The catch-up policies; unbounded catch-up has no name here. （実行漏れを追いかけるためのポリシー。無制限に追いかける設定は定義しない。） */
     public static final List<String> SCHEDULE_CATCH_UP_POLICIES = List.of(
             "none", "latest", "bounded");
-    /** The two target modes, frozen into each run's intent (H6 decision 6). */
+    /** The two target modes, frozen into each run's intent (H6 decision 6). （各 run の intent に固定する 2 種類のターゲットモード（H6 の決定 6）。） */
     public static final List<String> SCHEDULE_SESSION_MODES = List.of(
             "persistent", "per_run");
 
-    /** Why a child agent ended, by the state its run ended in. */
+    /** Why a child agent ended, by the state its run ended in. （子エージェントの run の終了状態ごとに許される終了理由。） */
     public static final Map<String, List<String>> CHILD_AGENT_STOP_REASONS =
             Map.of("settled", List.of("completed"), "failed",
                     List.of("creation_failed", "child_failed",
@@ -273,14 +305,14 @@ public final class ManagedExtensionRecords {
             "[A-Za-z][A-Za-z0-9_+\\-]{0,63}(/[A-Za-z0-9_+\\-]{1,64}){0,2}");
     private static final Pattern SLOT = Pattern.compile(
             "[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z");
-    /** The value bounds each cron field's digit atoms live in, by index. */
+    /** The value bounds each cron field's digit atoms live in, by index. （cron の各フィールドに記述できる数値の範囲を、フィールドの位置ごとに示す。） */
     private static final List<int[]> CRON_BOUNDS = List.of(
             new int[]{0, 59}, new int[]{0, 23}, new int[]{1, 31},
             new int[]{1, 12}, new int[]{0, 7});
     private static final List<String> CRON_NAMES = List.of("minute",
             "hour", "day-of-month", "month", "day-of-week");
 
-    /** A record that breaks the contract. */
+    /** A record that breaks the contract. （契約に違反するレコード。） */
     public static final class InvalidRecordException
             extends IllegalArgumentException {
         private static final long serialVersionUID = 1L;
@@ -290,7 +322,7 @@ public final class ManagedExtensionRecords {
         }
     }
 
-    /** Whether one step of {@code line} may go from {@code from} to {@code to}. */
+    /** Whether one step of {@code line} may go from {@code from} to {@code to}. （{@code line} で {@code from} から {@code to} に 1 段階で遷移できるかを判定する。） */
     public static boolean isTransitionAllowed(String line, String from,
             String to) {
         if (line == null || from == null || to == null) {
@@ -319,6 +351,9 @@ public final class ManagedExtensionRecords {
         JsonNode recordRef = scope.get("recordRef");
         durableRef(recordRef, "grant.resourceScope.recordRef");
         // The same pairing domain.committed requires of its recordRef.
+        //
+        // 日本語
+        // domain.committed の recordRef にも求められる組み合わせ。
         require(("managed-" + domain).equals(recordRef.get("kind")
                 .textValue()) && recordRef.get("schemaVersion").asLong() == 1,
                 "grant.resourceScope.recordRef must reference managed-"
@@ -346,6 +381,10 @@ public final class ManagedExtensionRecords {
      * per-operation gate: a renewal of the same revision that only extends
      * the lease, or a later revision of the same operation that does not go
      * back to an older Workspace generation.
+     *
+     * 日本語
+     * Runtime の操作別ゲートで {@code next} を {@code previous} の代わりに受け付けられるかを判定する。
+     * 同じリビジョンでリースを延長するだけの更新か、同一操作の新しいリビジョンで Workspace の世代が前に戻らない場合が該当する。
      */
     public static boolean isOperationGrantSuccessor(JsonNode previous,
             JsonNode next) {
@@ -379,7 +418,7 @@ public final class ManagedExtensionRecords {
         digest(pin.get("definitionDigest"), "definition.definitionDigest");
     }
 
-    /** Whether two pins agree: a definition revision never names two digests. */
+    /** Whether two pins agree: a definition revision never names two digests. （2 つの固定参照が一致するかを判定する。1 つの定義リビジョンが複数のダイジェストを指すことはない。） */
     public static boolean isDefinitionPinConsistent(JsonNode first,
             JsonNode second) {
         if (!accepts(() -> requireDefinitionPin(first))
@@ -397,6 +436,10 @@ public final class ManagedExtensionRecords {
      * Checks the run block every Stage H record embeds: the three state
      * lines, the reason, the pinned definition, the stable identities and the
      * Runtime binding, together with the rules that tie them together.
+     *
+     * 日本語
+     * 各 Stage H レコードに埋め込む run ブロックを検査する。3 つの状態列、理由、
+     * 固定した定義、安定した ID、Runtime との紐付けと、それらの相互関係の規則を確認する。
      */
     public static void requireRun(JsonNode run) {
         closed(run, RUN_KEYS, "run");
@@ -448,6 +491,11 @@ public final class ManagedExtensionRecords {
         // The one failure that needs no proof: the run stopped inside its
         // turn, so `failed` names the turn and `outcome_unknown` names what
         // could not be known, and the pair stays visible (F3).
+        //
+        // 日本語
+        // 実行結果の裏付けが不要な唯一の失敗。ターンの途中で run が止まった場合、
+        // `failed` はターン自体の失敗、`outcome_unknown` は
+        // 判定できなかった結果を表し、両方を表示する（F3）。
         require(!("outcome_unknown".equals(execution)
                         || "corrupt".equals(execution))
                 || "recovery_blocked".equals(state)
@@ -506,6 +554,13 @@ public final class ManagedExtensionRecords {
      * unknown execution is attached again under a later generation, and a
      * run that ended changes only its delivery, with the delivery ID a first
      * Channel delivery brings.
+     *
+     * 日本語
+     * {@code next} が同じ run の {@code previous} に続けるかを判定する。
+     * 各状態列は同じ状態を維持するか、許された 1 段階だけ進む。実行は intent、
+     * 配送は planned から始まる。ID と固定した定義は一度設定すると変わらず、ディスパッチまでに
+     * 定義と Runtime の紐付けを記録する。紐付けの変更は不明な実行を新しい世代で再接続するときだけ許す。
+     * 終了済みの run で変更できるのは配送だけで、Channel の初回配送とともに配送 ID が入る。
      */
     public static boolean isRunSuccessor(JsonNode previous, JsonNode next) {
         if (!accepts(() -> requireRun(previous))
@@ -529,6 +584,10 @@ public final class ManagedExtensionRecords {
         String executionAfter = text(next, "execution");
         // A run is pinned to its definition and bound to its Runtime by the
         // time it dispatches, never later.
+        //
+        // 日本語
+        // run の定義の固定と Runtime への紐付けは、
+        // 遅くともディスパッチ時に完了している必要がある。
         boolean dispatched = executionBefore != null
                 && !"intent".equals(executionBefore);
         if (dispatched && previous.get("definition").isNull()
@@ -572,6 +631,11 @@ public final class ManagedExtensionRecords {
      * with no execution beyond an intent and no delivery beyond a plan, so
      * the first revision of a record never skips a step the later ones take
      * one at a time.
+     *
+     * 日本語
+     * {@code run} が run の最初のリビジョンになれるかを判定する。初期状態は
+     * reserved または admitted で、実行は intent、配送は計画より先に進んで
+     * いてはならない。最初のレコードから、以後のリビジョンで 1 段階ずつ進む手順を飛ばせないようにする。
      */
     public static boolean isRunStart(JsonNode run) {
         if (!accepts(() -> requireRun(run))) {
@@ -586,13 +650,17 @@ public final class ManagedExtensionRecords {
                         || "planned".equals(text(delivery, "state")));
     }
 
-    /** Checks the body of a managed-monitor_run domain record. */
+    /** Checks the body of a managed-monitor_run domain record. （managed-monitor_run ドメインのレコード本体を検査する。） */
     public static void requireMonitorRun(JsonNode monitor) {
         closed(monitor, MONITOR_KEYS, "monitorRun");
         JsonNode run = monitor.get("run");
         requireRun(run);
         // A Monitor is started by one tool call and delivers through its
         // notification watermark, not through a dispatch or a delivery.
+        //
+        // 日本語
+        // Monitor は 1 回のツール呼び出しで開始する。
+        // 配信の進捗はディスパッチや配送レコードを介さず、通知済み位置で示す。
         require(!run.get("executionCallId").isNull()
                 && run.get("effectId").isNull()
                 && run.get("dispatchId").isNull()
@@ -685,6 +753,11 @@ public final class ManagedExtensionRecords {
      * observation and notification watermarks never go back, a new Runtime
      * generation brings a new start receipt and nothing else does, and once
      * it ended only the notification watermark may still advance.
+     *
+     * 日本語
+     * {@code next} が同じ Monitor の {@code previous} に続けるかを判定する。
+     * 定義は固定で、run は前進し、観測済み位置と通知済み位置は後戻りしない。開始の受領記録を切り替えるのは
+     * Runtime が新しい世代に移るときだけで、その際は新しい記録が必要。終了後も更新できるのは通知済み位置だけ。
      */
     public static boolean isMonitorRunSuccessor(JsonNode previous,
             JsonNode next) {
@@ -701,6 +774,10 @@ public final class ManagedExtensionRecords {
         long observedAfter = next.get("observationSequence").asLong();
         // Only an attached watch observes, so a lost or ended one adds
         // nothing.
+        //
+        // 日本語
+        // 観測を追加できるのは監視が接続中の場合だけ。
+        // 接続を失った監視や終了した監視では追加できない。
         boolean attached = "running_attached".equals(text(previous.get("run"),
                 "execution")) || "running_attached".equals(text(next.get("run"),
                         "execution"));
@@ -735,6 +812,10 @@ public final class ManagedExtensionRecords {
      * run opens, and it has written no output, which needs a watch. It
      * cannot have observed anything either, since an observation needs a
      * start receipt.
+     *
+     * 日本語
+     * {@code monitor} が Monitor の最初のリビジョンになれるかを判定する。run は開始可能で、
+     * 監視が必要な出力はまだ書かれていない。観測にも開始の受領記録が必要なため、観測結果もまだ存在しない。
      */
     public static boolean isMonitorRunStart(JsonNode monitor) {
         return accepts(() -> requireMonitorRun(monitor))
@@ -748,6 +829,12 @@ public final class ManagedExtensionRecords {
      * Session kinds {@code "child_agent"} (H4a) and {@code "workflow"}
      * (H4c), each a closed shape (see managed-child-run-record.ts for the
      * same rules).
+     *
+     * 日本語
+     * managed-child_run のスキーマバージョン 1 のレコード本体を、その {@code kind} で
+     * 検査する。{@code "shell"}（H3）、または子 Session の
+     * {@code "child_agent"}（H4a）と {@code "workflow"}（H4c）のいずれかで、
+     * 各種類に許すフィールドは定まっている。managed-child-run-record.ts にも同じ規則がある。
      */
     public static void requireChildRun(JsonNode child) {
         JsonNode kind = child == null ? null : child.get("kind");
@@ -770,6 +857,11 @@ public final class ManagedExtensionRecords {
      * {@link #requireChildRun} accepts. Every rule that holds for both child
      * Session kinds asks this rather than "not a Shell" (see
      * isChildSessionRun in managed-child-run-record.ts).
+     *
+     * 日本語
+     * {@link #requireChildRun} が受理した本体 {@code child} を専用の子 Session が
+     * 実行するかを判定する。子 Session の両方の種類に共通する規則は、Shell 以外かどうかで一括せず、
+     * この判定を使う（managed-child-run-record.ts の isChildSessionRun を参照）。
      */
     public static boolean isChildSessionRun(JsonNode child) {
         return CHILD_SESSION_KINDS.contains(child.get("kind").textValue());
@@ -779,6 +871,9 @@ public final class ManagedExtensionRecords {
      * The task kind one child run projects, by its own kind. Each kind is
      * named, so an unlisted kind is refused rather than projected as a
      * child agent by default.
+     *
+     * 日本語
+     * 子 run の種類から投影先のタスク種別を求める。各種別を明示し、一覧にない種別は拒否する。
      */
     public static String childRunTaskKind(JsonNode child) {
         String kind = child.get("kind").textValue();
@@ -791,7 +886,7 @@ public final class ManagedExtensionRecords {
         };
     }
 
-    /** The identity that keys a child run's revision chain, by its kind. */
+    /** The identity that keys a child run's revision chain, by its kind. （種別に応じて子 run のリビジョン列のキーに使う ID を返す。） */
     public static String childRunRecordId(JsonNode child) {
         return "shell".equals(child.get("kind").textValue())
                 ? child.get("shellId").textValue()
@@ -802,6 +897,10 @@ public final class ManagedExtensionRecords {
      * Checks the body of a managed-child_run schema version 1 record
      * ({@code kind: "shell"}): one background Shell per record (H3 of
      * #12827).
+     *
+     * 日本語
+     * managed-child_run スキーマバージョン 1 のレコード本体（{@code kind: "shell"}）を
+     * 検査する。1 レコードにつきバックグラウンド Shell が 1 つ（#12827 の H3）。
      */
     private static void requireChildShell(JsonNode child) {
         closed(child, CHILD_KEYS, "childRun");
@@ -810,6 +909,11 @@ public final class ManagedExtensionRecords {
         // A background Shell is started by one tool call and is observed
         // through its task projection and output Artifact; it has no
         // delivery line.
+        //
+        // 日本語
+        // バックグラウンド Shell は 1 回の
+        // ツール呼び出しで開始する。状態はタスクの投影と出力
+        // Artifact で観測でき、配送の状態列は持たない。
         require(!run.get("executionCallId").isNull()
                 && run.get("effectId").isNull()
                 && run.get("dispatchId").isNull()
@@ -849,6 +953,10 @@ public final class ManagedExtensionRecords {
         }
         // Output needs a started process: nothing writes the manifest
         // before one.
+        //
+        // 日本語
+        // 出力には開始済みのプロセスが必要。
+        // 開始前にはマニフェストを書き込む主体が存在しない。
         require(output.isNull() || !startReceipt.isNull(),
                 "childRun.outputRef needs a start receipt");
         String stopReason = nullableOneOf(child.get("stopReason"),
@@ -861,6 +969,10 @@ public final class ManagedExtensionRecords {
         String reason = text(run, "reason");
         // These five run in the TypeScript helpers' place and order, so a
         // doubly broken body reports the same clause in both languages.
+        //
+        // 日本語
+        // この 5 件は TypeScript のヘルパーと同じ箇所、
+        // 同じ順番で実行する。複数の不備がある本体でも両言語で同じ違反を報告する。
         require((stopReason == null) != TERMINAL.contains(state),
                 "childRun.stopReason is set exactly when the run ends");
         require(stopReason == null
@@ -890,6 +1002,13 @@ public final class ManagedExtensionRecords {
         // receipt, a pre-start failure lands on not_started_proven, and an
         // honored stop or a later failure settles the execution that the
         // receipt proves started.
+        //
+        // 日本語
+        // 終端に達した run はすべて実行の終了状態を示す。
+        // 自然終了の裏付けは、受領記録に対応する実行の確定を
+        // 観測した場合に限る。開始前の失敗は not_started_proven となり、
+        // 停止要求に従った終了や開始後の失敗では、
+        // 受領記録で開始が確認できる実行を確定する。
         require(!"settled".equals(state) || "settled".equals(execution),
                 "childRun settled needs its settled execution");
         require(!"cancelled".equals(state) || "settled".equals(execution),
@@ -913,6 +1032,10 @@ public final class ManagedExtensionRecords {
                         + "execution");
         // Exit evidence is proven exactly when a Shell exits: any other
         // end carries no exit status.
+        //
+        // 日本語
+        // 終了ステータスの根拠が得られるのは Shell が実際に
+        // 終了した場合だけ。他の終了理由では終了ステータスを持たない。
         require("exited".equals(stopReason)
                 ? !exitCode.isNull() || !exitSignal.isNull()
                 : exitCode.isNull() && exitSignal.isNull(),
@@ -927,6 +1050,12 @@ public final class ManagedExtensionRecords {
      * shape (H4 of #12827; the checks run in the same order as the
      * TypeScript validator so both report the same clause of a doubly
      * broken body).
+     *
+     * 日本語
+     * managed-child_run スキーマバージョン 1 のうち、子 Session の
+     * レコード本体（{@code kind: "child_agent"} または {@code "workflow"}）を
+     * 検査する。共通の形式で 1 レコードにつき子 Session が 1 つ（#12827 の H4）。
+     * TypeScript のバリデーターと同じ順に検査し、複数の不備がある本体でも同じ違反を報告する。
      */
     private static void requireChildSession(JsonNode child) {
         closed(child, CHILD_AGENT_KEYS, "childRun");
@@ -935,6 +1064,11 @@ public final class ManagedExtensionRecords {
         // A child Session run is started by one tool call; its result
         // travels the session delivery line its relay scans, never an
         // effect identity or an external delivery.
+        //
+        // 日本語
+        // 子 Session の run は 1 回のツール呼び出しで
+        // 開始する。結果は中継処理が走査する Session の
+        // 配送経路を通り、効果の ID や外部配送は使わない。
         require(!run.get("executionCallId").isNull()
                 && run.get("effectId").isNull()
                 && run.get("deliveryId").isNull(),
@@ -947,12 +1081,22 @@ public final class ManagedExtensionRecords {
         // A workflow run exists to run one workflow revision, so the
         // launch itself names it: the pin is required from the opening
         // revision on, never merely by the dispatch.
+        //
+        // 日本語
+        // workflow の run は特定の 1 リビジョンを実行するため、
+        // 起動時にそのリビジョンを指定する。固定参照はディスパッチ時点で
+        // 初めて設定するのでは遅く、最初のリビジョンから必要。
         require(!"workflow".equals(child.get("kind").textValue())
                 || !run.get("definition").isNull(),
                 "Workflow run must pin its workflow definition from launch");
         // The launched definition is pinned no later than the dispatch
         // that admits the creation; the shared successor rule makes it
         // unaddable after that dispatch, so an absence is unrepairable.
+        //
+        // 日本語
+        // 起動した定義は遅くとも作成を受理するディスパッチまでに
+        // 固定する。共通の遷移規則でディスパッチ後は固定参照を
+        // 追加できないため、その時点での欠落は修復できない。
         String executionState = text(run, "execution");
         require(executionState == null || "intent".equals(executionState)
                 || !run.get("definition").isNull(),
@@ -978,6 +1122,12 @@ public final class ManagedExtensionRecords {
         // creation, and the mint alone never dispatches: a never-started
         // proof may name the Session it minted (the mint is exactly what
         // survives the create→attach window), everything earlier may not.
+        //
+        // 日本語
+        // 子 Session が存在するのは、コントロールプレーンが作成を受理してから。
+        // ID を発行しただけではディスパッチされない。未開始の証明には、その時点までに
+        // ID を発行した Session を記載できる。作成から接続までの間に残るのが、
+        // この発行記録である。それ以前の状態には Session を記載できない。
         require(session.isNull() || execution != null
                 && (!CHILD_UNSTARTED_EXECUTIONS.contains(execution)
                         || "not_started_proven".equals(execution)),
@@ -992,6 +1142,13 @@ public final class ManagedExtensionRecords {
         // definition pin. The never-started proof is the one terminal
         // with no dispatch to host from: minted, never dispatched, so
         // never bound.
+        //
+        // 日本語
+        // 子が動く Session のホストは、ディスパッチ時に設定する
+        // Runtime の紐付けで決まる。定義の固定参照と同様に、
+        // ディスパッチ後は追加できない。未開始の証明だけは、
+        // 終端状態でもホストを決めるディスパッチがない。Session
+        // ID を発行しただけでディスパッチされていないため、紐付けもない。
         require(session.isNull() || !run.get("runtime").isNull()
                 || "not_started_proven".equals(execution),
                 "Child run childSessionId needs the Runtime binding that"
@@ -1003,6 +1160,15 @@ public final class ManagedExtensionRecords {
         // dispatch: without the binding it claimed, the re-attach and the
         // original-result paths are both unreachable, so the unknown could
         // never be recovered as H0b frames it.
+        //
+        // 日本語
+        // 未開始を確認できたディスパッチ（not_started_proven）には
+        // 紐付けがなくてもよい。ディスパッチそのものには
+        // 紐付けが必要で、共通の遷移規則で後から追加できず、
+        // 欠けていれば接続まで進めない。復旧可能な
+        // unknown にも同じ条件が当てはまる。
+        // ディスパッチで確保した紐付けがないと再接続と元の結果の
+        // 回収の両方が不可能になり、H0b で想定する復旧ができない。
         require((!"dispatch_started".equals(execution)
                         && !"outcome_unknown".equals(execution))
                 || !run.get("runtime").isNull(),
@@ -1029,6 +1195,11 @@ public final class ManagedExtensionRecords {
         // The result and its receipt appear only together, in the revision
         // that settles the run: a half-result can never be committed early,
         // and a settled run carries both.
+        //
+        // 日本語
+        // 結果とその受領記録は、run を確定するリビジョンで
+        // 必ず同時に現れる。片方だけを先に確定することはできず、
+        // 確定済みの run は両方を持つ。
         require(resultRef.isNull() == terminalReceipt.isNull(),
                 "Child run resultRef and terminalReceiptRef change only"
                         + " together");
@@ -1070,6 +1241,13 @@ public final class ManagedExtensionRecords {
         // lands on not_started_proven, and an honored stop or a later
         // failure settles the execution that the child Session's existence
         // proves started.
+        //
+        // 日本語
+        // 終端に達した run はすべて実行の終了状態を示す。
+        // 完了は子自身の実行の確定を表し、作成前の失敗は
+        // not_started_proven になる。
+        // 停止要求に従った終了や開始後の失敗では、
+        // 子 Session の存在で開始を確認できる実行を確定する。
         require(!"settled".equals(state) || "settled".equals(execution),
                 "Child run settled needs its settled execution");
         require(!"cancelled".equals(state) || "settled".equals(execution)
@@ -1089,12 +1267,16 @@ public final class ManagedExtensionRecords {
                 "Child run child_failed needs its settled execution");
         // The identities last, as the TypeScript validator reads them, so a
         // doubly broken body reports the same clause in both languages.
+        //
+        // 日本語
+        // ID の検査は TypeScript のバリデーターと同様に最後に行う。
+        // 複数の不備がある本体でも両言語で同じ違反を報告する。
         id(child.get("childRunId"), "childRunId");
         id(child.get("ownerScopeId"), "ownerScopeId");
         id(child.get("rootSessionId"), "rootSessionId");
     }
 
-    /** A normalized relative directory: `.` or NFC text without `.`/`..` segments. */
+    /** A normalized relative directory: `.` or NFC text without `.`/`..` segments. （正規化済みの相対ディレクトリ。`.` または、`.` と `..` のパス要素を含まない NFC テキスト。） */
     private static void requireWorkingDirectory(JsonNode directory) {
         String message = "Child run workingDirectory must be a normalized"
                 + " relative directory";
@@ -1102,6 +1284,10 @@ public final class ManagedExtensionRecords {
         String value = directory.textValue();
         // A drive spec (`C:/x`, drive-relative `C:x`) resolves absolute
         // on Windows — the platform the backslash clause defends.
+        //
+        // 日本語
+        // バックスラッシュを検査する対象の Windows では、
+        // ドライブ指定（`C:/x` またはドライブ相対の `C:x`）が絶対パスに解決される。
         require(".".equals(value)
                 || !value.startsWith("/") && !value.endsWith("/")
                         && !value.contains("\\")
@@ -1125,6 +1311,10 @@ public final class ManagedExtensionRecords {
      * stop request and no output; a child Session run (either kind) opens
      * with the delivery planned, no Session created, no result and no stop
      * request.
+     *
+     * 日本語
+     * {@code child} がリビジョン列を開始できるかを判定する。Shell の run は停止要求も出力もない状態から始まる。
+     * 子 Session の run はどちらの種類も、配送が計画済みで Session は未作成、結果も停止要求もない状態から始まる。
      */
     public static boolean isChildRunStart(JsonNode child) {
         if (!accepts(() -> requireChildRun(child))
@@ -1153,6 +1343,12 @@ public final class ManagedExtensionRecords {
      * grow but is never removed, and once the run is terminal the total
      * freeze enforces everything, including that exit evidence can never
      * have been set beforehand.
+     *
+     * 日本語
+     * {@code next} が同じバックグラウンド Shell の {@code previous} に続けるかを判定する。
+     * ID は固定で、run は前進する。開始の受領記録は一度だけ設定する。新しい世代で再接続する際にも、
+     * 元のプロセスの開始を裏付ける記録を保持し、異なる記録は再実行を意味するため拒否する。停止要求は設定後に取り消せず、
+     * 出力は増やせるが取り除けない。run が終端に達するとすべてが固定され、終了の証拠がそれ以前に設定されることもない。
      */
     public static boolean isChildRunSuccessor(JsonNode previous,
             JsonNode next) {
@@ -1191,6 +1387,11 @@ public final class ManagedExtensionRecords {
         // Once the run is terminal the record changes only its delivery
         // line: the run's own freeze confines movement to the delivery, and
         // nothing outside the run may change at all.
+        //
+        // 日本語
+        // run が終端に達した後、レコードで変更できるのは
+        // 配送の状態列だけ。run 自体の更新規則で変更を配送に限定し、
+        // run の外側のフィールドは一切変更できない。
         if (TERMINAL.contains(text(previous.get("run"), "state"))) {
             return same(without(previous, "run"), without(next, "run"))
                     && isRunSuccessor(previous.get("run"), next.get("run"));
@@ -1218,6 +1419,13 @@ public final class ManagedExtensionRecords {
      * execution, no Runtime — and every revision is settled with the
      * delivery a session delivery at {@code accepted} or {@code consumed}
      * (decision 9 of docs/design/2026-10-06-managed-child-agent-runtime.md).
+     *
+     * 日本語
+     * managed-child_acceptance スキーマバージョン 1 のレコード本体を
+     * 検査する（#12827 の H4）。親が 1 件の子 run の最終結果を受け取った記録で、物理的な ID、
+     * 実行、Runtime は持たない。すべてのリビジョンで run は確定済みで、Session 配送の
+     * 状態は {@code accepted} または
+     * {@code consumed}（docs/design/2026-10-06-managed-child-agent-runtime.md の決定 9）。
      */
     public static void requireChildAcceptance(JsonNode acceptance) {
         closed(acceptance, ACCEPTANCE_KEYS, "Child acceptance");
@@ -1263,6 +1471,10 @@ public final class ManagedExtensionRecords {
     /**
      * Whether {@code acceptance} may open an acceptance chain: a settled
      * run whose delivery is accepted — never already consumed.
+     *
+     * 日本語
+     * {@code acceptance} が受領のリビジョン列を開始できるかを判定する。
+     * run が確定済みで配送が accepted であることが条件。すでに consumed なら開始できない。
      */
     public static boolean isChildAcceptanceStart(JsonNode acceptance) {
         return accepts(() -> requireChildAcceptance(acceptance))
@@ -1275,6 +1487,10 @@ public final class ManagedExtensionRecords {
      * content and receipt never change, and the delivery may only advance
      * from {@code accepted} to {@code consumed} — an acceptance consumed
      * once can never be restated.
+     *
+     * 日本語
+     * {@code next} が {@code previous} に続けるかを判定する。ID、内容、受領記録は変わらず、
+     * 配送は {@code accepted} から {@code consumed} へ一度だけ進める。消費済みの受領を再度記録することはできない。
      */
     public static boolean isChildAcceptanceSuccessor(JsonNode previous,
             JsonNode next) {
@@ -1302,6 +1518,13 @@ public final class ManagedExtensionRecords {
     // the field's bounds, steps are positive and a range never wraps — the
     // same lexical checks both validators run, so no tz database is
     // consulted here.
+    //
+    // 日本語
+    // cron の 1 フィールドはカンマで区切った要素の列。
+    // 各要素に `*`、`*/n`、数値、範囲 `a-b` を指定でき、
+    // ステップ `/n` を付けられる。値は各フィールドの範囲内、
+    // ステップは正の数とし、範囲の折り返しは許さない。両方のバリデーターが
+    // 同じ字句規則を検査するため、タイムゾーンデータベースは参照しない。
     private static void cronField(String field, String name, int min,
             int max) {
         for (String atom : field.split(",", -1)) {
@@ -1344,6 +1567,9 @@ public final class ManagedExtensionRecords {
     /**
      * A purely logical lifecycle: no execution, delivery or physical
      * identity — the shape a Schedule definition's run keeps.
+     *
+     * 日本語
+     * Schedule 定義の run に適用する論理上のライフサイクル。実行、配送、物理的な ID を持たない。
      */
     private static JsonNode logicalRun(JsonNode run, String label) {
         requireRun(run);
@@ -1370,6 +1596,10 @@ public final class ManagedExtensionRecords {
      * Checks the body of a managed-schedule schema version 1 record: a
      * Schedule definition, the append-only revision chain the scanner's
      * occurrences pin (H6 decision 1).
+     *
+     * 日本語
+     * managed-schedule スキーマバージョン 1 のレコード本体を検査する。Schedule の
+     * 定義は追記専用のリビジョン列で、スキャナーが各実行予定に対応するリビジョンを固定する（H6 の決定 1）。
      */
     public static void requireScheduleRecord(JsonNode schedule) {
         closed(schedule, SCHEDULE_KEYS, "schedule");
@@ -1416,6 +1646,9 @@ public final class ManagedExtensionRecords {
                 "schedule.enabled must be boolean");
         // The gate: bounded text under its own cap, or null for a definition
         // that fires every slot (docs/design/2026-10-22-managed-automation-gate.md).
+        //
+        // 日本語
+        // ゲートには専用の長さ上限内のテキストを指定する。毎回の実行枠で発火する定義の場合は
         JsonNode gate = schedule.get("gate");
         if (!gate.isNull()) {
             boundedText(gate, "schedule.gate", SCHEDULE_GATE_MAX_BYTES);
@@ -1425,6 +1658,9 @@ public final class ManagedExtensionRecords {
     /**
      * Whether {@code schedule} may be the first revision of a Schedule:
      * its purely logical run opens.
+     *
+     * 日本語
+     * {@code schedule} が Schedule の最初のリビジョンになれるかを、論理上の run が開始できるかで判定する。
      */
     public static boolean isScheduleStart(JsonNode schedule) {
         return accepts(() -> requireScheduleRecord(schedule))
@@ -1437,6 +1673,11 @@ public final class ManagedExtensionRecords {
      * definition revision advances by exactly one with each new record
      * revision — append-only, as the AgentDefinition contract is — and
      * once the run is terminal the definition is frozen for good.
+     *
+     * 日本語
+     * {@code next} が同じ Schedule の {@code previous} に続けるかを判定する。
+     * ID は固定で run は前進し、レコードにリビジョンを追加するたびに定義リビジョンがちょうど 1 増える。
+     * AgentDefinition 契約と同じく追記専用で、run が終端に達した後は定義を永久に固定する。
      */
     public static boolean isScheduleSuccessor(JsonNode previous,
             JsonNode next) {
@@ -1490,6 +1731,10 @@ public final class ManagedExtensionRecords {
      * Checks the body of a managed-automation_run schema version 1 record:
      * one occurrence, claimed under one durable dispatch (H6 decisions 2
      * and 6).
+     *
+     * 日本語
+     * managed-automation_run スキーマバージョン 1 のレコード本体を検査する。
+     * 1 回分の実行予定の処理権を、永続化した 1 つのディスパッチが取得する（H6 の決定 2 と 6）。
      */
     public static void requireAutomationRunRecord(JsonNode automation) {
         closed(automation, AUTOMATION_RUN_KEYS, "automationRun");
@@ -1502,6 +1747,12 @@ public final class ManagedExtensionRecords {
         // is no tool call of this Session, the run names its effect only
         // when the dispatch has one, and it never carries its own
         // definition pin — the definition it fired with freezes on the body.
+        //
+        // 日本語
+        // 1 回分の実行予定の処理権を、永続化した 1 つのディスパッチが取得する。
+        // スキャナーはこの Session のツール呼び出しではない。
+        // run が効果の ID を示すのはディスパッチがそれを持つ場合だけ。
+        // run 自身に定義の固定参照を持たせず、発火時に使った定義をレコード本体に固定する。
         require(run.get("executionCallId").isNull()
                 && !run.get("dispatchId").isNull()
                 && run.get("definition").isNull(),
@@ -1510,6 +1761,11 @@ public final class ManagedExtensionRecords {
         // The delivery of a settled run reconciles on Channel rules, but
         // the run's model work is never retried for it (decision 7): a
         // delivery line beyond its plan exists only after the run ended.
+        //
+        // 日本語
+        // 確定済み run の配送は Channel の規則で状態を照合する。
+        // そのために run のモデル処理を再実行することはなく（決定 7）、
+        // 配送の状態が計画済みより先に進むのは run の終了後だけ。
         JsonNode delivery = run.get("delivery");
         require(delivery.isNull()
                 || "planned".equals(delivery.get("state").textValue())
@@ -1530,13 +1786,17 @@ public final class ManagedExtensionRecords {
         occurrenceKey(automation.get("occurrenceKey"));
         // The probe output that admitted the run, read by its dispatch; null
         // for a run of a definition without a gate.
+        //
+        // 日本語
+        // run の受理条件を満たしたプローブの出力。
+        // ディスパッチ時に読み取る。ゲートのない定義の run では null。
         JsonNode gateOutputRef = automation.get("gateOutputRef");
         if (!gateOutputRef.isNull()) {
             durableRef(gateOutputRef, "automationRun.gateOutputRef");
         }
     }
 
-    /** Whether {@code automation} may open an AutomationRun: its run opens. */
+    /** Whether {@code automation} may open an AutomationRun: its run opens. （{@code automation} が AutomationRun の最初のリビジョンになれるかを、run が開始できるかで判定する。） */
     public static boolean isAutomationRunStart(JsonNode automation) {
         return accepts(() -> requireAutomationRunRecord(automation))
                 && isRunStart(automation.get("run"));
@@ -1547,6 +1807,10 @@ public final class ManagedExtensionRecords {
      * of one AutomationRun: the occurrence identity, the pinned definition
      * revision and the frozen target never change, so only its run moves,
      * under the shared block's rules.
+     *
+     * 日本語
+     * {@code next} が同じ AutomationRun の {@code previous} に続けるかを判定する。
+     * 実行予定の ID、固定済み定義リビジョン、確定済みのターゲットは変わらず、共通ブロックの規則に従って run だけが変化する。
      */
     public static boolean isAutomationRunSuccessor(JsonNode previous,
             JsonNode next) {
@@ -1576,6 +1840,11 @@ public final class ManagedExtensionRecords {
      * both read decimal spellings canonically, like JSON.stringify does.
      * Package-wide: the sibling record classes share it rather than
      * comparing doubles, which splits -0.0 from 0.0.
+     *
+     * 日本語
+     * 数値の等しさは値で判定する。Java で 4 を long として構築したレコードも、同じ JSON を
+     * 解析したレコードと一致する。小数表記は双方で JSON.stringify と同じ正準形として扱う。
+     * 同じパッケージのレコードクラスもこの比較を共用し、double の比較で -0.0 と 0.0 が別扱いになることを避ける。
      */
     public static boolean same(JsonNode left, JsonNode right) {
         return left.equals(SAME_VALUE, right);
@@ -1600,7 +1869,7 @@ public final class ManagedExtensionRecords {
         }
     }
 
-    /** A lazily-built refusal message, for the per-event-line hot path. */
+    /** A lazily-built refusal message, for the per-event-line hot path. （イベント 1 行ごとに通る処理のため、拒否メッセージを必要な時点で組み立てる。） */
     private static void require(boolean condition, Supplier<String> message) {
         if (!condition) {
             throw new InvalidRecordException(message.get() + ".");
@@ -1649,6 +1918,11 @@ public final class ManagedExtensionRecords {
         // PAD SPACE collations fold trailing spaces, so two distinct ids would
         // compare equal; the boundary refuses them rather than relying on the
         // column to preserve exactness.
+        //
+        // 日本語
+        // PAD SPACE 照合順序では末尾の空白を区別せず、
+        // 別の ID が等しいと判定されうる。ID の厳密な区別を
+        // 列に任せず、入力時点で末尾に空白がある値を拒否する。
         require(!value.endsWith(" "),
                 () -> label + " must not end with a space");
         return value;
@@ -1657,6 +1931,10 @@ public final class ManagedExtensionRecords {
     /**
      * An id bounded by its column's VARCHAR width. MySQL counts code points
      * and H2 counts UTF-16 units, so the UTF-16 length bounds both.
+     *
+     * 日本語
+     * 保存先 VARCHAR 列の幅に収まる ID。MySQL はコードポイント数、
+     * H2 は UTF-16 コード単位数を数えるため、UTF-16 の長さを制限すれば両方に収まる。
      */
     public static String id(JsonNode node, String label, int maxChars) {
         String value = id(node, label);
@@ -1672,12 +1950,18 @@ public final class ManagedExtensionRecords {
      * unpaired surrogate is charged the three bytes of the U+FFFD both
      * encoders write for it — Java's default encoder folds it to one
      * byte on its own, so it is counted explicitly.
+     *
+     * 日本語
+     * 長さ制限付きの自由記述フィールド。packages/core の boundedString と同様に、
+     * 空でなく、UTF-8 で MAX_TEXT_BYTES バイト以下で、制御文字を含まない文字列を
+     * 受け付ける（ANSI エスケープにも制御文字がある）。対にならないサロゲートは両エンコーダーが出力する U+FFFD
+     * 相当の 3 バイトとして数える。Java の既定エンコーダーだけでは 1 バイトになるため明示的に数える。
      */
     public static String boundedText(JsonNode node, String label) {
         return boundedText(node, label, MAX_TEXT_BYTES);
     }
 
-    /** {@link #boundedText(JsonNode, String)} under a caller's byte cap. */
+    /** {@link #boundedText(JsonNode, String)} under a caller's byte cap. （{@link #boundedText(JsonNode, String)} を、呼び出し元が指定するバイト数の上限で検査する。） */
     public static String boundedText(JsonNode node, String label, int maxBytes) {
         require(node != null && node.isTextual() && !node.textValue()
                 .isEmpty(), label + " must be a non-empty string");
@@ -1701,6 +1985,10 @@ public final class ManagedExtensionRecords {
         }
         // The byte budget is checked before the control rule, the order
         // boundedString applies, so an input breaking both reports one clause.
+        //
+        // 日本語
+        // boundedString と同じく、制御文字より先にバイト数の
+        // 上限を検査する。両方に違反する入力でも同じ違反を報告する。
         require(value.getBytes(StandardCharsets.UTF_8).length
                 + 2L * loneSurrogates <= maxBytes,
                 label + " exceeds " + maxBytes + " UTF-8 bytes");
@@ -1718,6 +2006,13 @@ public final class ManagedExtensionRecords {
      * pre-checks run before any BigInteger materialization, so an
      * exponent-form string cannot tax the reader in either direction
      * (1e+N needs the giant integer; 1e-N expands 10^N before dividing).
+     *
+     * 日本語
+     * ミリ秒のタイムスタンプを許容範囲内で柔軟に読み取る。確定時の抽出と認可ジャーナルの走査で共用する。
+     * 整数の数値または整数値を表す数値文字列で、整数部が最大 19 桁、小数部が最大 19 桁の場合に受理する。
+     * 端数、範囲外、その他の形式は未指定扱いなので、表現可能かどうかについて走査と先頭行の列で判定が分かれない。
+     * BigInteger を実体化する前に整数部と小数部の桁数を調べるため、指数表記でも読み取り時の
+     * 処理量が膨らまない（1e+N は巨大な整数を必要とし、1e-N は除算前に 10^N を展開する）。
      */
     public static Long millisLenient(JsonNode node) {
         if (node == null || node.isNull()) {
@@ -1734,6 +2029,14 @@ public final class ManagedExtensionRecords {
                 // 19 decimal places is likewise absent: toBigIntegerExact on
                 // 1e-N expands 10^N before dividing, and a representable
                 // long never needs more places.
+                //
+                // 日本語
+                // long の整数部は最大 19 桁であり、それ以上の値を実体化しない。
+                // 極端な指数では precision - scale 自体が
+                // int の範囲を超えるため、まず long に拡張する。
+                // 小数部が 19 桁を超える場合も未指定扱い。
+                // toBigIntegerExact は 1e-N を扱う際に除算前に
+                // 10^N を展開し、long で表現できる値にはそれだけの桁数は不要。
                 if ((long) value.precision() - value.scale() > 19
                         || value.scale() > 19) {
                     return null;
@@ -1750,6 +2053,10 @@ public final class ManagedExtensionRecords {
      * A JSON number equal to an integer in range. As in JSON Schema and in
      * JavaScript, 1.0 counts as 1; a number past the double range, which
      * Jackson reads as an infinity, counts as none.
+     *
+     * 日本語
+     * 指定範囲内の整数と等しい JSON 数値。JSON Schema や JavaScript と同様に
+     * 1.0 は 1 と認める。double の範囲を超えて Jackson が無限大と解釈する数値は該当しない。
      */
     public static long count(JsonNode node, long min, long max,
             String label) {
@@ -1809,7 +2116,7 @@ public final class ManagedExtensionRecords {
         return Stream.concat(first.stream(), second.stream()).toList();
     }
 
-    /** A checked field's text, or null when it holds JSON null. */
+    /** A checked field's text, or null when it holds JSON null. （検証済みフィールドのテキストを返す。JSON null の場合は null。） */
     private static String text(JsonNode record, String field) {
         return record.get(field).textValue();
     }

@@ -36,6 +36,9 @@ export interface UseModelViewStateReturn {
  *   writable so the remote session controller can mirror the controller's
  *   active model.
  */
+// 対応する CoreEvent のリスナーとともに、モデル選択と推論の強度を管理する。
+// currentModel は CoreEvent.ModelChanged に同期する。
+// また、リモートセッションのコントローラーが、接続先のコントローラーで有効なモデルを反映できるよう、書き込みも許可する。
 export function useModelViewState(config: Config): UseModelViewStateReturn {
   const [currentModel, setCurrentModel] = useState(config.getModel());
   const listed = useModel(config);

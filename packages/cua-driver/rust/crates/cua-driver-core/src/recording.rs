@@ -8,6 +8,15 @@
 //! Schema mirrors the Swift/Windows reference `action.json`:
 //!   { tool, arguments, result_summary, result_error, timestamp,
 //!     t_ms_from_session_start, t_start_ms_from_session_start }
+//!
+//! 操作履歴の記録セッション。
+//!
+//! 記録が有効なら、読み取り専用ツールと記録ツール以外の呼び出しごとに、
+//! 設定済み出力ディレクトリに `turn-NNNNN/action.json` を書き込む。
+//! 対象があるターンでは操作前後の状態と画像も個別に保存する。従来の
+//! `app_state.json` と `screenshot.png` は操作後のデータを指す別名として残す。
+//!
+//! スキーマは Swift／Windows の参照実装の `action.json` と同じ。
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -26,6 +35,11 @@ use crate::video::{self, VideoBackend, VideoMetadata};
 // Registered once at startup by each platform crate. Takes (window_id, pid)
 // and returns raw PNG bytes, or None if capture fails. The callback is called
 // synchronously from write_turn (a blocking context).
+// ── プラットフォーム別のスクリーンショット用コールバック ──
+//
+// 各プラットフォームのクレートが起動時に一度だけ登録する。
+// (window_id, pid) を取り、PNG の生バイト列を、取得失敗時は None を
+// 返す。ブロッキング処理の write_turn から同期的に呼び出す。
 
 pub struct ScreenshotCapture {
     pub png: Option<Vec<u8>>,
@@ -53,6 +67,9 @@ static SCREENSHOT_FN: OnceLock<ScreenshotFnBox> = OnceLock::new();
 
 /// Register the platform-specific screenshot callback. Call once at startup
 /// before any tool invocations. Subsequent calls are silently ignored.
+///
+/// プラットフォーム固有のスクリーンショット用コールバックを登録する。
+/// ツール呼び出し前の起動時に一度実行する。2 回目以降は何もせずに戻る。
 pub fn set_screenshot_fn(
     f: impl Fn(Option<u64>, Option<i64>) -> Option<Vec<u8>> + Send + Sync + 'static,
 ) {
@@ -65,6 +82,9 @@ pub fn set_screenshot_fn(
 
 /// Register a screenshot callback that preserves a stable unavailable-capture
 /// classification for the turn evidence manifest.
+///
+/// キャプチャできない理由の区分を固定して、ターンの証拠マニフェストに
+/// 記録できるスクリーンショット用コールバックを登録する。
 pub fn set_classified_screenshot_fn(
     f: impl Fn(Option<u64>, Option<i64>) -> ScreenshotCapture + Send + Sync + 'static,
 ) {
@@ -75,6 +95,11 @@ pub fn set_classified_screenshot_fn(
 /// callback was registered or when the platform capture failed. Used
 /// by the PiP push hook (and by anything else that wants to share the
 /// per-turn screenshot pipeline without duplicating the platform glue).
+///
+/// 登録済みのスクリーンショット用コールバックを呼ぶ。未登録か、
+/// プラットフォーム側で取得に失敗したら `None` を返す。
+/// PiP へのプッシュ通知など、OS 固有の接続処理を複製せずに
+/// ターンごとのスクリーンショット経路を共用したい箇所が使う。
 pub fn screenshot_for(window_id: Option<u64>, pid: Option<i64>) -> Option<Vec<u8>> {
     SCREENSHOT_FN
         .get()
@@ -86,11 +111,18 @@ pub fn screenshot_for(window_id: Option<u64>, pid: Option<i64>) -> Option<Vec<u8
 // Takes (png_bytes, cx, cy) and returns modified PNG bytes with a red crosshair
 // at (cx, cy), or None if drawing fails. Used to produce click.png alongside
 // before.png when a click-family tool is recorded, producing click.png.
+// ── プラットフォーム別のクリック位置マーカー用コールバック ──
+//
+// (png_bytes, cx, cy) を受け取り、(cx, cy) に赤い照準を描いた PNG バイト列を
+// 返す。描画に失敗したら None。クリック系ツールの操作を記録する
+// とき、before.png とともに click.png を書き出すために使う。
 
 type ClickMarkerFnBox = Box<dyn Fn(&[u8], f64, f64) -> Option<Vec<u8>> + Send + Sync>;
 static CLICK_MARKER_FN: OnceLock<ClickMarkerFnBox> = OnceLock::new();
 
 /// Register the platform-specific click-marker callback. Call once at startup.
+///
+/// クリック位置マーカー用のプラットフォーム固有コールバックを、起動時に一度だけ登録する。
 pub fn set_click_marker_fn(f: impl Fn(&[u8], f64, f64) -> Option<Vec<u8>> + Send + Sync + 'static) {
     let _ = CLICK_MARKER_FN.set(Box::new(f));
 }
@@ -99,11 +131,17 @@ pub fn set_click_marker_fn(f: impl Fn(&[u8], f64, f64) -> Option<Vec<u8>> + Send
 //
 // Takes (window_id, pid) and returns JSON bytes for the phase's application
 // state. The post-action bytes are also kept as legacy `app_state.json`.
+// ── プラットフォーム別の AX スナップショット用コールバック ──
+//
+// (window_id, pid) を受け取り、この段階でのアプリの状態を JSON のバイト列で
+// 返す。操作後のバイト列は従来の `app_state.json` としても保存する。
 
 type AxSnapshotFnBox = Box<dyn Fn(Option<u64>, Option<i64>) -> Option<Vec<u8>> + Send + Sync>;
 static AX_SNAPSHOT_FN: OnceLock<AxSnapshotFnBox> = OnceLock::new();
 
 /// Register the platform-specific AX/UIA snapshot callback. Call once at startup.
+///
+/// プラットフォーム固有の AX／UIA スナップショット用コールバックを、起動時に一度だけ登録する。
 pub fn set_ax_snapshot_fn(
     f: impl Fn(Option<u64>, Option<i64>) -> Option<Vec<u8>> + Send + Sync + 'static,
 ) {
@@ -112,6 +150,9 @@ pub fn set_ax_snapshot_fn(
 
 /// Cooperative native walk budget; the callback backstop also bounds providers
 /// that do not return control to their walker.
+///
+/// ネイティブの走査処理が自発的に守る上限。走査処理に制御を
+/// 返さないプロバイダーには、コールバック側でも最終的な上限を設ける。
 pub const RECORDING_AX_WALK_BUDGET: Duration = Duration::from_secs(1);
 const AX_CAPTURE_BACKSTOP: Duration = Duration::from_secs(2);
 const MAX_AX_CAPTURE_WORKERS: usize = 4;
@@ -179,6 +220,12 @@ fn capture_ax_state(
 // pixels (the same coordinate space as the existing `(cx, cy)` arg to
 // `CLICK_MARKER_FN`). Used so click.png is also written on element-indexed
 // clicks, not just pixel-addressed ones.
+// ── プラットフォーム別の要素領域用コールバック ──
+//
+// element_index が指す要素の中心を、ウィンドウ内スクリーンショットの
+// ピクセル座標に変換する。`CLICK_MARKER_FN` の既存の引数 `(cx, cy)` と
+// 同じ座標系である。ピクセル指定だけでなく、要素のインデックスを
+// 指定したクリックでも click.png を書き出すために使う。
 
 type ElementBoundsFnBox = Box<
     dyn Fn(u64, i64, u32, &crate::element_token::SnapshotBinding) -> Option<(f64, f64)>
@@ -188,6 +235,8 @@ type ElementBoundsFnBox = Box<
 static ELEMENT_BOUNDS_FN: OnceLock<ElementBoundsFnBox> = OnceLock::new();
 
 /// Register the platform-specific element-bounds resolver. Args: (window_id, pid, element_index, snapshot_binding).
+///
+/// プラットフォーム固有の要素領域の解決処理を登録する。引数は (window_id, pid, element_index, snapshot_binding)。
 pub fn set_element_bounds_fn(
     f: impl Fn(u64, i64, u32, &crate::element_token::SnapshotBinding) -> Option<(f64, f64)>
         + Send
@@ -208,6 +257,10 @@ struct TurnCapture {
 /// A reserved recording turn captured immediately before tool dispatch.
 /// `ToolRegistry` passes this token back after dispatch so both phases share
 /// one stable `turn-NNNNN` directory even when calls complete out of order.
+///
+/// ツールに処理を渡す直前に予約・取得する記録ターン。`ToolRegistry` が
+/// 処理後にこのトークンを返すので、複数の呼び出しが順不同に
+/// 終わっても、操作前後で同じ `turn-NNNNN` ディレクトリを使える。
 pub struct PendingTurn {
     generation: u64,
     owner: Option<String>,
@@ -230,6 +283,8 @@ pub struct RecordingCaller<'a> {
 }
 
 /// Persistent recording session state owned by one tool registry.
+///
+/// 一つのツールレジストリが所有する、記録セッションの継続的な状態。
 pub struct RecordingSession {
     inner: Mutex<RecordingInner>,
 }
@@ -248,33 +303,66 @@ struct RecordingInner {
     /// unconditional `stop_owner(None)` can tear it down. Supersedes the
     /// #1775 generation token: a session id is a stable owner identity rather
     /// than a monotonic counter, and it doubles as the config-override key.
+    ///
+    /// 現在の記録を所有するセッション。`start()` が成功するたび、
+    /// デーモンが注入した `_session_id` を設定する。デーモン全体の
+    /// 記録器は一つなので、A の後に B が記録を開始すると B が
+    /// 所有者になる。A が切断されても B の記録を止めてはならない。
+    /// プロキシ終了時の `session_end` フックは自分のセッション
+    /// ID を `stop_owner()` に渡し、所有者が変わっていれば何も
+    /// しない。`None` は匿名での開始（CLI の単発実行または
+    /// 従来の `configure()`）を表し、所有者はいない。これを終了できるの
+    /// は無条件の `stop_owner(None)` だけである。以前の方式との違いは
+    /// #1775 の世代トークンを置き換えた点にある。セッション ID は単調増加するカウンターではなく、
+    /// 所有者の安定した識別子であり、設定を上書きするキーも兼ねる。
     owner: Option<String>,
     output_dir: Option<PathBuf>,
     next_turn: u32,
     session_start_ms: u64,
     /// Monotonic clock anchor for the cursor sampler so its `t_ms`
     /// matches the action-timeline anchor in `action.json`.
+    ///
+    /// カーソルサンプラーの単調時計の起点。サンプルの `t_ms` が
+    /// `action.json` の操作タイムラインと同じ起点を使うようにする。
     session_monotonic_start: Option<Instant>,
     last_error: Option<String>,
     /// Live video backend when capture is active. Recreated per
     /// session. The concrete type is platform-determined (SCKit on
     /// macOS, ffmpeg subprocess elsewhere).
+    ///
+    /// キャプチャ中に稼働する映像バックエンド。
+    /// セッションごとに作り直し、macOS は SCKit、
+    /// 他の OS は ffmpeg の子プロセスを使う。
     video: Option<Box<dyn VideoBackend>>,
     /// Recorded after `stop()` until the next start — exposed in
     /// `current_state()` so callers can read the finalized video info
     /// after stopping.
+    ///
+    /// `stop()` の後、次の開始まで保持する
+    /// 確定済みの映像情報。停止後も呼び出し元が
+    /// 取得できるよう `current_state()` で公開する。
     last_video: Option<VideoMetadata>,
     /// Cursor sampler thread. Runs alongside video so the renderer has
     /// per-frame cursor positions for smooth pan-between-clicks
     /// behavior. Stopped on `stop()` along with video.
+    ///
+    /// カーソルサンプラーのスレッド。映像と並行して動き、フレームごと
+    /// のカーソル位置をレンダラーに提供して、クリック間を滑らかに
+    /// パンできるようにする。`stop()` で映像と一緒に停止する。
     cursor: Option<CursorSampler>,
     /// Sample count from the last finalized cursor sampler; exposed in
     /// `session.json` after stop so the renderer can confirm the
     /// sampler ran.
+    ///
+    /// 直近に停止・確定したカーソルサンプラーが
+    /// 書いたサンプル数。レンダラーがサンプラーの動作を
+    /// 確認できるよう、停止後に `session.json` で公開する。
     last_cursor_samples: usize,
 }
 
 /// Snapshot of the current recording state (cheap to clone).
+///
+/// 現在の記録状態のスナップショット。低コストで複製できる。
 #[derive(Debug, Clone)]
 pub struct RecordingState {
     pub enabled: bool,
@@ -282,9 +370,14 @@ pub struct RecordingState {
     pub next_turn: u32,
     pub last_error: Option<String>,
     /// Whether a video subprocess is currently running.
+    ///
+    /// 映像の子プロセスが現在稼働中かどうか。
     pub video_active: bool,
     /// Path to the most recently finalized video file, if any. Populated
     /// after a stop; cleared on next start.
+    ///
+    /// 最後に確定した映像ファイルのパス。停止後に値を入れ、
+    /// 次の開始時にクリアする。ファイルがなければ値を持たない。
     pub last_video_path: Option<String>,
     /// Session id that owns the current (or most recent) recording, stamped on
     /// `start()` from the daemon-injected `_session_id`. `None` for an
@@ -292,6 +385,13 @@ pub struct RecordingState {
     /// callers can see who owns the live recording; the proxy-exit teardown
     /// drives ownership via `session_end` (it already knows its own id) rather
     /// than reading this back.
+    ///
+    /// 現在または直近の記録を所有するセッション ID。
+    /// `start()` でデーモンが注入した `_session_id` を
+    /// 設定する。匿名で開始した記録（CLI 単発実行／従来の
+    /// 互換処理）では `None`。現在の所有者の参照用に公開する
+    /// が、プロキシ終了時の後始末にはこの値を読み戻さず、
+    /// すでに自身の ID を知っている `session_end` を使う。
     pub owner: Option<String>,
 }
 
@@ -332,6 +432,24 @@ impl RecordingSession {
     /// `_session_id`). `None` marks an anonymous start (CLI one-shot / legacy
     /// `configure()` shim) owned by nobody. See `stop_owner()` for how this
     /// gates teardown.
+    ///
+    /// `output_dir` で操作の記録を開始し、希望に応じて映像も
+    /// 取得する。`stop()` と対になる操作で、開始後の状態を返す。
+    ///
+    /// `record_video=true` なら ffmpeg を起動し、セッションが
+    /// 続く間 `<output_dir>/recording.mp4` に書き込む。現在、
+    /// MCP の `start_recording` ツールでは `record_video` の既定値は *false* で、
+    /// 明示的に要求したときだけ録画する（`recording_tools.rs` 参照）。
+    /// 従来の CLI の `recording start` から `configure()` を
+    /// 経由する場合は常に録画する。ffmpeg が PATH になくても、
+    /// ターンごとの action.json と操作前後の証拠の取得は映像に
+    /// 依存しないので記録の開始は成功する。構造化された状態に ffmpeg の
+    /// エラーを含め、呼び出し元が知らせられるようにする。
+    ///
+    /// `owner` には記録の所有者となるセッション（デーモンが
+    /// 注入した `_session_id`）を設定する。`None` は所有者の
+    /// いない匿名の開始（CLI 単発実行／従来の `configure()`）を表す。
+    /// 所有者によって停止を制御する方法は `stop_owner()` を参照。
     pub fn start(
         &self,
         output_dir: &str,
@@ -349,6 +467,16 @@ impl RecordingSession {
         // here, or we win the lock first and the reaper's later stop_owner(owner)
         // reaps what we started. Anonymous starts (owner = None: CLI one-shot /
         // legacy shim) are never gated.
+        // 終了したセッションが書き込み時に復活するのを防ぐ。
+        // ロック内で is_session_ended を調べ、下の enabled/owner の
+        // 更新と一体にする。ディスパッチを通過してからプロキシが
+        // 終了した場合、遅れて到達する start_recording が
+        // 終了済みセッションの ffmpeg や SCStream を残してはならない。
+        // 終了処理は `stop_owner` より先に `fire_session_end` を
+        // 呼び、ENDED_SESSIONS に印を付ける。印が先ならここで戻り、
+        // こちらが先にロックを取ったなら後続の stop_owner(owner) が
+        // 開始した記録を回収する。匿名の開始（owner = None、
+        // CLI 単発実行または従来の互換処理）は制限しない。
         if let Some(o) = owner {
             if crate::session::is_session_ended(o) {
                 anyhow::bail!(
@@ -358,6 +486,8 @@ impl RecordingSession {
         }
         // If a previous session is still open, gracefully tear it down
         // first so the caller doesn't accidentally leak an ffmpeg process.
+        // 以前のセッションがまだ開いていれば先に正常終了させ、
+        // 意図せず ffmpeg プロセスを残さないようにする。
         if let Some(rec) = inner.video.take() {
             let _ = rec.stop();
         }
@@ -371,6 +501,9 @@ impl RecordingSession {
         // Single monotonic anchor shared by video, cursor sampler, and
         // per-turn `t_ms_from_session_start` math in `record()` — so all
         // three timelines line up at the millisecond.
+        // 映像、カーソルサンプラー、`record()` 内のターンごと
+        // の `t_ms_from_session_start` の計算には、同じ単調時計の起点を
+        // 使う。三つのタイムラインをミリ秒単位で一致させるためである。
         let monotonic_start = Instant::now();
 
         let mut video_present = false;
@@ -397,6 +530,12 @@ impl RecordingSession {
         // off (record_video=false), the sampler is still useful for
         // post-hoc analysis, so we run it anyway — the cost is one
         // background thread + a small jsonl file.
+        // 映像を録るときは常にカーソルサンプラーも動かす。
+        // 30 Hz で GetCursorPos / CGEventGetLocation を調べる負荷は
+        // 小さく、クリック間の滑らかなパンに必要な位置が
+        // 得られる。映像が無効（record_video=false）でも
+        // 事後分析に使えるのでサンプラーは動かす。必要なのは
+        // バックグラウンドスレッド一つと小さな jsonl ファイルだけである。
         let cursor_path = dir.join("cursor.jsonl");
         match CursorSampler::start(cursor_path, monotonic_start) {
             Ok(s) => {
@@ -411,6 +550,9 @@ impl RecordingSession {
         // Write initial session.json — final video metadata is rewritten on
         // stop. We mark `present` based on whether ffmpeg actually started,
         // not just whether the caller asked for video.
+        // 初期の session.json を書く。停止時に最終的な映像メタデータで
+        // 書き直す。`present` は呼び出し元が希望した
+        // かどうかでなく、実際に ffmpeg が起動したかで決める。
         let started_at_ms = now_ms();
         let session_payload = serde_json::json!({
             "schema_version": 1,
@@ -425,6 +567,11 @@ impl RecordingSession {
         // failure above). `owner` clobbers any previous owner, which is correct:
         // the daemon-global recorder is a singleton, so the latest start() owns
         // it. The previous owner's disconnect then no-ops in stop_owner().
+        // 成功した開始処理ごとに所有者を記録する。上で `create_dir_all` に
+        // 失敗すると start() は `?` で早期に戻るので、ここに達する
+        // のは成功時だけである。記録器はデーモン全体で一つなので、
+        // 最新の start() の `owner` で前の所有者を上書きする。
+        // 旧所有者が切断されても stop_owner() は何もしない。
         inner.owner = owner.map(str::to_owned);
         inner.generation = inner.generation.wrapping_add(1);
         inner.enabled = true;
@@ -456,6 +603,25 @@ impl RecordingSession {
     ///
     /// The guard lives inside the lock so it is race-free against a concurrent
     /// `start()`. Supersedes the #1775 generation-token `stop()`.
+    ///
+    /// 記録を停止する。すでに停止していれば何も
+    /// しないので冪等である。映像の子プロセスが
+    /// 動いていれば正常終了させ、確定した
+    /// メタデータを `session.json` にまとめる。
+    ///
+    /// `requester` は、セッション終了時（`session_end` または
+    /// プロキシ終了時）に所有者を確かめるための引数。次の規則で扱う。
+    ///   - `None` は無条件の停止。手動の `stop_recording`、
+    /// 従来の `configure()`、CLI 単発実行、最後の備えであるアイドル TTL は
+    /// すべて `None` を渡し、現在の手動停止の挙動を維持する。
+    ///   - `Some(sid)` で `sid` が実行中の記録を所有していれば、停止して所有者をクリアする。
+    ///   - `Some(sid)` で `sid` が所有者ではない場合は何もせず、
+    /// 現在の所有者の記録を続ける。後から別の `start()` が
+    /// 記録を置き換えた場合や、切断するセッション自身が
+    /// 一度も記録を開始していない場合が該当する。
+    ///
+    /// 所有者はロック内で確認するため、同時に走る `start()` と
+    /// 競合しない。#1775 の世代トークンを使う `stop()` を置き換える。
     pub fn stop_owner(&self, requester: Option<&str>) -> anyhow::Result<()> {
         let mut inner = self.inner.lock().unwrap();
         if !inner.enabled {
@@ -466,6 +632,10 @@ impl RecordingSession {
             // recording. An anonymously-owned recording (owner == None) is
             // never torn down by a session-scoped stop — only an unconditional
             // `stop_owner(None)` reaches it.
+            // 所有者指定の停止は、要求元が実行中の記録を所有する
+            // ときだけ作用する。匿名の記録（owner == None）は
+            // セッション単位の停止では終了できず、
+            // 無条件の `stop_owner(None)` だけが停止できる。
             if inner.owner.as_deref() != Some(req) {
                 return Ok(());
             }
@@ -500,6 +670,9 @@ impl RecordingSession {
         // Rewrite session.json with final video metadata + cursor count
         // so the renderer (and any external analysis) sees what actually
         // landed.
+        // session.json に最終的な映像メタデータと
+        // カーソルサンプル数を書き直し、レンダラーや外部の
+        // 分析処理に実際に保存された内容を伝える。
         if let Some(dir) = dir {
             let video_block = if let Some(ref m) = video_meta {
                 video_session_payload(true, None, Some(m))
@@ -525,6 +698,12 @@ impl RecordingSession {
     /// rename window. Forces `record_video` on for this legacy CLI path — the
     /// MCP `start_recording` tool now defaults video OFF (see
     /// `recording_tools.rs`), but the CLI `recording start` keeps video on.
+    ///
+    /// 名称の移行期間中も既存の CLI サブコマンドやテストをコンパイルできるよう、
+    /// 従来の切り替え API を `start()` と `stop()` の薄い互換層として
+    /// 残す。この CLI 経路では `record_video` を強制的に有効にする。
+    /// MCP の `start_recording` は映像が既定で無効（`recording_tools.rs`
+    /// 参照）だが、CLI の `recording start` は引き続き有効である。
     pub fn configure(&self, enabled: bool, output_dir: Option<&str>) -> anyhow::Result<()> {
         if !enabled {
             return self.stop_owner(None);
@@ -532,10 +711,13 @@ impl RecordingSession {
         let dir = output_dir
             .ok_or_else(|| anyhow::anyhow!("output_dir is required when enabling recording"))?;
         // Legacy CLI path: anonymous owner (no MCP session id available here).
+        // 従来の CLI 経路。この時点で MCP セッション ID は得られないため匿名の開始となる。
         self.start(dir, true, None)
     }
 
     /// Return a snapshot of the current state (non-blocking).
+    ///
+    /// 現在の状態のスナップショットを、ブロックせずに返す。
     pub fn current_state(&self) -> RecordingState {
         let inner = self.inner.lock().unwrap();
         RecordingState {
@@ -557,6 +739,9 @@ impl RecordingSession {
 
     /// Reserve a turn and capture its target immediately before tool dispatch.
     /// No-op when recording is disabled.
+    ///
+    /// ターンを予約し、ツールに処理を渡す直前に対象の
+    /// 状態を取得する。記録が無効なら何もしない。
     pub fn begin_turn(
         &self,
         tool_name: &str,
@@ -571,6 +756,11 @@ impl RecordingSession {
     /// capture. Used for consent-bearing operations where the target may be an
     /// authenticated browser profile: action metadata and the structured result
     /// remain auditable without persisting page or dialog contents.
+    ///
+    /// 画像とアクセシビリティ情報を取得せずに、ターンだけを
+    /// 予約する。認証済みのブラウザープロファイルなどを対象にし、
+    /// 同意を伴う操作で使う。ページやダイアログの内容を
+    /// 保存せず、操作のメタデータと構造化結果を監査できる。
     pub fn begin_private_turn(
         &self,
         tool_name: &str,
@@ -615,6 +805,11 @@ impl RecordingSession {
         // in action.json's `arguments`. The injection point is the daemon
         // `call` branch (serve.rs); recording is the single chokepoint where
         // those internal keys must not leak into the persisted trajectory.
+        // デーモンが追加した `_session_id` など、先頭が `_` の
+        // 内部予約キーは記録前に除去し、action.json の
+        // `arguments` に UUID を残さない。デーモンがこの値を注入する
+        // のは serve.rs の `call` 分岐であり、永続化する操作履歴から
+        // 内部キーを除く箇所は、この記録処理に集約している。
         let args = strip_internal_keys(args).into_owned();
         use crate::tool_args::ArgsExt;
         let mut window_id = args.opt_u64("window_id");
@@ -685,6 +880,8 @@ impl RecordingSession {
     }
 
     /// Finalize a previously reserved turn after tool dispatch.
+    ///
+    /// ツールへのディスパッチが終わった後、予約済みのターンを確定する。
     pub fn finish_turn(&self, pending: PendingTurn, result_text: &str) {
         self.finish_turn_with_action(pending, result_text, None);
     }
@@ -692,6 +889,10 @@ impl RecordingSession {
     /// Finalize a turn while retaining the daemon's rich, non-wire action
     /// truth in the recording artifact. Existing trajectory readers can ignore
     /// the additive `action_truth` key.
+    ///
+    /// ターンを確定し、通信形式には含まれないデーモン内部の
+    /// 詳しい実行記録も成果物に保存する。既存の
+    /// 読み取り処理は追加キー `action_truth` を無視できる。
     pub fn finish_turn_with_action(
         &self,
         pending: PendingTurn,
@@ -706,6 +907,12 @@ impl RecordingSession {
     /// has no click point to annotate; retaining this bit lets the evidence
     /// manifest distinguish that honest non-action from a missing marker on a
     /// dispatched click.
+    ///
+    /// ターンを確定し、ディスパッチがエラーを返したかも
+    /// 記録する。クリック系ツールが対象を特定する前に
+    /// 拒否された場合、記号を描けるクリック位置はない。
+    /// このフラグがあれば、未実行と、実行済みクリックの
+    /// 記号が欠けた場合とを証拠マニフェストで区別できる。
     pub fn finish_turn_with_outcome(
         &self,
         pending: PendingTurn,
@@ -741,6 +948,10 @@ impl RecordingSession {
     /// Compatibility helper for callers that only report completed calls.
     /// New dispatch paths should use `begin_turn` and `finish_turn` so the
     /// before phase is captured before the action changes application state.
+    ///
+    /// 完了した呼び出しだけを報告する従来の利用側向けの互換処理。
+    /// 新しいディスパッチ経路では、アクションがアプリの状態を変える前に
+    /// 操作前の状態を取得できるよう、`begin_turn` と `finish_turn` を使う。
     pub fn record(
         &self,
         tool_name: &str,
@@ -763,6 +974,7 @@ impl Default for RecordingSession {
 }
 
 // ── helpers ───────────────────────────────────────────────────────────────────
+// ── 補助処理 ──
 
 fn capture_turn(window_id: Option<u64>, pid: Option<i64>) -> TurnCapture {
     let screenshot = SCREENSHOT_FN
@@ -875,6 +1087,11 @@ fn write_evidence_manifest(
 /// `_session_id`) from a tool-call args object so they never persist into a
 /// recorded `action.json`. Returns the value unchanged when it isn't an object
 /// or carries no internal keys (cheap clone-free fast path).
+///
+/// ツール引数のオブジェクトから、先頭が `_` の内部予約キー
+/// （デーモンが追加した `_session_id` など）を取り除き、
+/// 記録先の `action.json` に残さない。オブジェクト以外の
+/// 値や予約キーを含まない値は、複製せずそのまま返す。
 fn strip_internal_keys(args: &Value) -> std::borrow::Cow<'_, Value> {
     match args.as_object() {
         Some(map) if map.keys().any(|k| k.starts_with('_')) => {
@@ -920,6 +1137,10 @@ fn write_turn(
     // dispatch (for example, a minimized Windows element). Retaining the
     // resolved point in action.json is useful diagnostic context, but a
     // crosshair would falsely imply that a click was delivered.
+    // 対象を特定できても、入力を送る直前に拒否する場合が
+    // ある（Windows の最小化された要素など）。特定済みの
+    // 座標は診断に役立つので action.json に残すが、
+    // 照準まで描くとクリックが届いたという誤った記録になる。
     let refused_before_dispatch = click_family && result_is_error && action_refused;
     let click_expected =
         click_family && !refused_before_target_resolution && !refused_before_dispatch;
@@ -943,6 +1164,7 @@ fn write_turn(
     write_phase_artifacts(&turn_dir, "after", &after)?;
 
     // Preserve the original post-action names for existing trajectory readers.
+    // 既存の操作履歴の読み取り処理に合わせ、操作後のファイルには元の名前も残す。
     if let Some(state) = &after.state {
         std::fs::write(turn_dir.join("app_state.json"), state)?;
     }
@@ -953,6 +1175,9 @@ fn write_turn(
     // A click marker describes where the action was aimed, so ground it on
     // the pre-action image. This also keeps modal-dismiss evidence available
     // after the modal HWND has closed.
+    // クリックマーカーは操作を向けた位置を示すため、
+    // 操作前の画像に重ねる。これなら、モーダルの HWND が
+    // 閉じた後にも、モーダルを閉じた操作の証拠が残る。
     let mut click_captured = false;
     if click_expected {
         if let (Some((cx, cy)), Some(screenshot), Some(marker)) = (
@@ -993,6 +1218,8 @@ fn write_json_atomic(path: &Path, value: &Value) -> anyhow::Result<()> {
 }
 
 /// Current wall-clock time as milliseconds since Unix epoch.
+///
+/// 現在の実時間を Unix エポックからのミリ秒で返す。
 pub fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1019,6 +1246,11 @@ fn iso8601_utc_from_unix_ms(ms: u64) -> String {
 ///   - not requested or ffmpeg missing: `{ present: false, error?: "..." }`
 ///   - in-flight session before stop: `{ present: true, path: "recording.mp4" }`
 ///   - finalized session after stop: full metadata
+///
+/// `session.json` の `video` フィールドを、次の 3 形式のいずれかで構築する。
+///   - 要求がない場合、または ffmpeg がない場合は `{ present: false, error?: "..." }`。
+///   - まだ停止していないセッションは `{ present: true, path: "recording.mp4" }`。
+///   - 停止して確定したセッションはメタデータをすべて含める。
 fn video_session_payload(
     present: bool,
     error: Option<&str>,
@@ -1187,6 +1419,9 @@ mod tests {
             // Other recording tests share this process-global hook and may run
             // concurrently. Give them stable bytes without advancing this
             // test's before/after phase counter.
+            // 他の記録テストもプロセス全体でこのフックを共有し、
+            // 同時に実行されることがある。それらには固定のバイト列を
+            // 返し、このテストの操作前／後のカウンターは進めない。
             Some(b"after".to_vec())
         });
         set_ax_snapshot_fn(|_, _| {

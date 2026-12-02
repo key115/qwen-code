@@ -131,6 +131,8 @@ describe('HttpManagedChannelControlPlane', () => {
     });
     // The settled delivery view is the only gate for prune-on-delivered; the
     // producer must surface it, not discard it (R2-2). Returning {} reds this.
+    // 配信完了後に状態を削除するかは、確定した配信情報だけで判断する。
+    // 生成側はその情報を捨てずに返す必要があり、{} を返すとこのテストは失敗する（R2-2）。
     expect(settled).toMatchObject({ state: 'delivered' });
     expect(calls[3]!.url).toMatch(/\/deliveries\/d-1:receipt$/);
     expect(JSON.parse(calls[3]!.init.body as string)).toEqual({
@@ -200,6 +202,9 @@ describe('HttpManagedChannelControlPlane', () => {
     // The adapter prunes every watch the answer omits, so coercing a bad body
     // to `[]` would wipe each persisted baseline, fired ring and pending
     // queue. Every shape below must throw out of the client.
+    // アダプターは回答に含まれない監視対象をすべて削除する。
+    // 壊れた本文を [] と解釈すると、保存済みの基準状態、発火履歴のリング、保留キューを消してしまう。
+    // 以下の不正な形式ではすべてクライアントから例外が出る必要がある。
     for (const body of [
       { bindings: null },
       { bindings: 'Owner/Repo#7' },
@@ -262,10 +267,14 @@ describe('HttpManagedChannelControlPlane', () => {
       new HttpManagedChannelControlPlane({ ...base, ...over }).destinationKey;
     const original = key({});
     // Stable for the same registration (trailing slash normalized).
+    // 同じ登録ならキーも同じ。
+    // URL 末尾のスラッシュは正規化する。
     expect(key({ baseUrl: 'http://127.0.0.1:4181' })).toBe(original);
     // Every ownership field changes the key, so a pending ledger follows its
     // registered owner/workspace/cwd rather than replaying into a new
     // registration of the same tenant/channel.
+    // 所有を表す各フィールドがキーに反映される。
+    // 保留中の台帳は登録した所有者、ワークスペース、cwd にひも付き、同じテナント・チャネルの新しい登録へ誤って再送しない。
     expect(key({ actorId: 'other' })).not.toBe(original);
     expect(key({ workspaceId: 'ws-2' })).not.toBe(original);
     expect(key({ cwdRelative: 'sub' })).not.toBe(original);

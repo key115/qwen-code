@@ -80,6 +80,10 @@ describe('coding plan provider', () => {
   it('declares no built-in web search backend', () => {
     // Whether the Coding Plan endpoints serve the Responses API search tools
     // has not been verified; declaring it would turn the tool on implicitly.
+    //
+    // 日本語
+    // Coding Plan のエンドポイントが Responses API の検索ツールを提供するか確認できていません。
+    // ここで宣言すると、暗黙にツールが有効になります。
     expect(codingPlanProvider.webSearch).toBeUndefined();
   });
 });

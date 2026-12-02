@@ -7,6 +7,8 @@
 // `qwen autofix-pr rerun`: re-run the failed jobs of a run the fix agent
 // judged an infrastructure failure. Each check gets one re-run per head; the
 // next failure of that check on the same head is treated as real.
+// qwen autofix-pr rerun は修正エージェントがインフラ障害と判断した実行の失敗ジョブをやり直す。
+// 各チェックにつき同じ先端では再実行は1回だけで、その後同じ先端で失敗すれば実際の失敗として扱う。
 
 import type { CommandModule } from 'yargs';
 import { writeStdoutLine } from '../../utils/stdioHelpers.js';
@@ -45,6 +47,8 @@ export interface RerunOutcome {
   action?: 'resync';
   /** The run is still going: GitHub re-runs a run only once it ended. The
    * gate reports its failures once more then. */
+  // 実行全体がまだ進行中。
+  // GitHub 側で再実行できるのは完了後だけなので、完了時に gate が失敗をもう一度報告する。
   deferred?: true;
   reason?: string;
 }
@@ -92,6 +96,9 @@ function rerunLocked(
   // rerun`: a commit status or another app may link any URL. `checkEvents`
   // gives a run id to such a job only, read against the PR's own URL — the
   // repository's current name, whatever name the watch was prepared under.
+  // gh run rerun でやり直せるのはこのリポジトリの Actions のジョブだけ。
+  // コミットステータスや他のアプリには任意の URL が入ることがある。
+  // checkEvents は PR 自身の URL と照合し、この条件を満たすジョブだけに実行 ID を割り当てるため、監視準備時の名前が古くてもリポジトリの現在名で判断できる。
   const failed = checkEvents(pr, rerunFloors(state)).failed.filter(
     ({ event, actions }) => actions && event.runId === runId,
   );
@@ -102,17 +109,25 @@ function rerunLocked(
   }
   // `--failed` re-runs every failed job of the run, one a later run of its
   // check took the place of on the PR included: each spends its re-run.
+  // --failed は実行の失敗ジョブをすべてやり直す。
+  // PR で後発の実行に置き換わったチェックも対象で、それぞれの再実行枠を使う。
   const jobs = failedJobsOfRun(pr, runId);
   const checks = [...new Set(jobs.map(({ check }) => check))];
   // Keyed by the check's identity, not its name: two workflows may each
   // have a failed job of the same name, and each has its own re-run.
+  // 再実行枠は名前だけでなくチェックの識別子で管理する。
+  // 別々のワークフローが同名の失敗ジョブを持っていても、それぞれに枠がある。
   const rerunKeys = jobs.map(({ identity }) => `${identity}@${pr.headRefOid}`);
   // Spent and held re-runs alike: a later run of a check answers either.
+  // 使用済みと確保中のどちらの再実行枠も、後発のチェック実行がその結果に当たる。
   const already = rerunFrom(rerunFloors(state));
   // A run deferred while it was going holds its checks' re-runs apart from
   // the spent ones, under its own id: only it may spend them, and only for
   // the floor it held — a later run of a check (one a review started
   // before it ended, say) answers for it, as a re-run's would.
+  // 進行中のため延期された実行は、各チェックの枠を自身の実行 ID で確保し、使用済みの枠と分けて保持する。
+  // その実行だけが、確保時に基準としたチェックまでの枠を消費できる。
+  // 完了前にレビューが起動したチェックなど後発の実行は、再実行と同じくその結果に当たる。
   const held = new Set(state.heldChecks ?? []);
   const holds = jobs.map(
     ({ floor }, index) => `${runId}:${rerunKeys[index]}@${floor}`,
@@ -124,11 +139,15 @@ function rerunLocked(
     .map(({ check }) => check);
   // The holds of other runs: this one's are spent by a re-run, or given
   // back by a refusal.
+  // 他の実行が確保している枠。
+  // この実行の枠は再実行時に消費し、拒否された場合は戻す。
   const othersHolds = (entries: string[]) =>
     entries.filter((entry) => !entry.startsWith(`${runId}:`));
   // Each with the check run the re-run's runs come after, the run's holds
   // included: a check it held that no longer fails in the run (a job
   // re-run on its own since) had its re-run all the same.
+  // 再実行するジョブの基準となるチェック実行を、その実行が確保中の分も含めてそれぞれに対応付ける。
+  // 個別に再実行されたため現在は失敗していないチェックも、確保した再実行には該当する。
   const reran = [
     ...new Set([
       ...(state.rerunChecks ?? []),
@@ -167,6 +186,9 @@ function rerunLocked(
   // lost is not asked for twice: at most once, never twice. The failures
   // are marked handled only once GitHub took it, so a re-run GitHub refused
   // leaves them for a human instead of hiding them.
+  // GitHub に要求する前に再実行枠を使ったと記録する。
+  // 応答が届かなくても二重に再実行せず、最大1回とするため。
+  // 失敗を対応済みにするのは GitHub が受理した後だけで、拒否された場合は隠さず人が対応できる状態にする。
   writeState(paths.statePath, {
     ...state,
     rerunChecks: reran,
@@ -176,6 +198,8 @@ function rerunLocked(
   try {
     // `--failed` re-runs every failed job of the run, so every failed
     // check of it spends its re-run. Not retried, for the same reason.
+    // --failed は実行の失敗ジョブをすべてやり直すため、失敗している各チェックの再実行枠をひとつずつ消費する。
+    // 同じ理由でこの要求自体は再試行しない。
     ghWithInput(
       '',
       'run',
@@ -191,8 +215,12 @@ function rerunLocked(
     // budget is given back; anything else may have reached GitHub.
     // gh words a 403 as "run <id> cannot be rerun; <reason>" (a token
     // without `actions: write`, a run too old), other 4xx as "HTTP 4xx".
+    // 権限不足や実行が古すぎるなど 4xx の拒否なら再実行されておらず、枠を戻す。
+    // それ以外は要求が GitHub に届いた可能性がある。
+    // gh は actions: write のないトークンや古すぎる実行の 403 を run <id> cannot be rerun; <reason>、その他の 4xx を HTTP 4xx と表す。
     const refused = /\bHTTP 4\d\d\b|\bcannot be rerun\b/.test(message);
     // One a deferral held is given back as well.
+    // 延期のために確保していた枠も戻す。
     if (refused) {
       writeState(paths.statePath, {
         ...state,

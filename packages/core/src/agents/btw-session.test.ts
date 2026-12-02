@@ -33,7 +33,7 @@ function deferred<T>() {
   return { promise, resolve, reject };
 }
 
-/** A runner whose calls stay pending until the test settles them. */
+/** A runner whose calls stay pending until the test settles them. （テストが結果を確定するまで、呼び出しが完了しない実行関数です。） */
 function controlledRunner() {
   const calls: Array<{
     params: BtwRunParams;

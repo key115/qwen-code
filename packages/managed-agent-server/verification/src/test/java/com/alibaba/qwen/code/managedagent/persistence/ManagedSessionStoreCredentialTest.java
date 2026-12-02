@@ -22,6 +22,10 @@ import static org.mockito.Mockito.when;
  * The tool-publication surface funnels every writer-credential check through
  * {@code JdbcManagedSessionStore.lockPublicationWriter}; with a bound policy a
  * self-minted token is refused before any state lookup.
+ *
+ * ツール公開における書き込み認証情報の検査はすべて
+ * JdbcManagedSessionStore.lockPublicationWriter を通る。ポリシーがバインドされている場合、
+ * 自己発行のトークンは状態を検索する前に拒否する。
  */
 class ManagedSessionStoreCredentialTest {
     private static final String KEY = "0123456789abcdef0123456789abcdef";
@@ -106,6 +110,8 @@ class ManagedSessionStoreCredentialTest {
 
         // Any outcome other than the credential refusal means the issued
         // credential passed the gate; the session itself does not exist.
+        // 認証情報の拒否以外の結果なら、発行済みの認証情報は検査を通ったことになる。セッション自体は存在
+        // しない。
         try {
             store.lockPublicationWriter("tenant", "workspace", "session",
                     "writer", 1,

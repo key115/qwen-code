@@ -54,6 +54,9 @@ public final class WorkspaceRuntimeTransport implements RuntimeTransport {
     // holds their installation, so their full release must reach it even
     // though the holder is already gone. In memory only — a Broker restart
     // drops the debt and leaves it to the worker's own lifetime.
+    // マウントを早期に返却した READY の Session（#13800）。ワーカーにはまだインストール済みの状態が
+    // 残るので、保有者が消失済みでも完全解放をワーカーに届ける必要がある。この責務はメモリにのみ保持
+    // し、Broker の再起動で失われた後はワーカー自身の存続期間に委ねる。
     private final Set<String> detachOwed = ConcurrentHashMap.newKeySet();
 
     public WorkspaceRuntimeTransport(WorkspacePhysicalTransport delegate, WorkspaceRuntimeResolver resolver,
@@ -170,6 +173,7 @@ public final class WorkspaceRuntimeTransport implements RuntimeTransport {
             });
         }
         // Reject a missing directory before a new claim can strand storage ownership.
+        // 新しい処理権を取得してストレージの所有権だけが取り残される前に、ディレクトリの欠落を拒否する。
         if (RuntimeProviderKinds.LOCAL_PROCESS.equals(context.runtime().getRequest().getProvisionerKind())) {
             WorkspaceRuntimeResolver.requireDirectory(session.getScope().getCanonicalCwd(), context.binding().getCwdRelative());
         } else if (RuntimeProviderKinds.SSH_PROCESS.equals(context.runtime().getRequest().getProvisionerKind()) && resolver != null) {
@@ -181,6 +185,9 @@ public final class WorkspaceRuntimeTransport implements RuntimeTransport {
                 // Hosted tool turn recognizes instead of the ssh_runtime_*
                 // verdict an unrecognized code would park into Session
                 // recovery. The original verdict stays as the cause.
+                // まだ何も取得していないので、検査の拒否は確定的である。Hosted のツール Turn が識別できる
+                // workspace_unavailable の契約で返す。未認識の ssh_runtime_* コードのままでは Session
+                // 復旧で保留される。元の判定は原因として残す。
                 throw WorkspaceExecutionStore.unavailable(error);
             }
         } else {
@@ -188,6 +195,7 @@ public final class WorkspaceRuntimeTransport implements RuntimeTransport {
         }
         ownership.claim(context.binding(), context.session());
         // Failure retains ownership: a missing response cannot prove the worker did nothing.
+        // 失敗時は所有権を維持する。応答がないだけでは、ワーカーが何もしなかったとは証明できない。
         try {
             return delegate.installContext(context.runtime(), context.session(),
                     UUID.nameUUIDFromBytes(session.getRuntimeSessionId().getBytes(StandardCharsets.UTF_8))
@@ -229,6 +237,7 @@ public final class WorkspaceRuntimeTransport implements RuntimeTransport {
                 }
             } catch (RuntimeException error) {
                 // These checks precede HTTP dispatch, so no tool could have started.
+                // これらの検査は HTTP での送信前に行うため、まだどのツールも開始していない。
                 String code = error instanceof RuntimeBrokerException refusal
                         ? refusal.getCode() : "workspace_unavailable";
                 Map<String, Object> result = new LinkedHashMap<>(Map.of("executionStatus", "not_started",
@@ -267,6 +276,8 @@ public final class WorkspaceRuntimeTransport implements RuntimeTransport {
         Context context = requireOwnedContext(lease, session);
         // The external worker holds no control-plane credential; the Broker is
         // that publication's producer, so a grant is never installed there.
+        // 外部ワーカーは制御プレーンの資格情報を保持しない。この公開処理の生成元は Broker なので、
+        // ワーカーに権限を設定しない。
         if (external(context)) {
             throw WorkspaceExecutionStore.unavailable();
         }
@@ -449,6 +460,9 @@ public final class WorkspaceRuntimeTransport implements RuntimeTransport {
             // publication lives in the control plane and the Broker is its
             // producer. The ownership proof still runs; only the local-capture
             // requirement belongs to the other lane.
+            // 外部ワーカーは制御プレーンの資格情報を持たない。この経路の公開処理は制御プレーン内にあり、
+            // Broker が生成元となる。所有権の証明は引き続き行い、ローカルでのキャプチャを必須とする条件
+            // だけが別経路に属する。
             assertHeld(context);
         } else {
             requireLocalCapture(context);
@@ -529,6 +543,7 @@ public final class WorkspaceRuntimeTransport implements RuntimeTransport {
             if (external(selected)) {
                 requireExternalControl(operation, session);
                 // Snapshot settles capture debt on the original holder even after public admission is disabled.
+                // 公開の受け入れを無効にした後も、Snapshot は元の保有者に残ったキャプチャの責務を確定する。
                 Context original = "snapshot".equals(operation.get("action")) ? selected : context(lease, session, true);
                 if ("snapshot".equals(operation.get("action"))) {
                     if (!isHeld(original)) {
@@ -612,6 +627,8 @@ public final class WorkspaceRuntimeTransport implements RuntimeTransport {
         String detach = detachKey(context);
         // RELEASING fences later claims; an absent holder needs no physical
         // release unless a mount handback left the worker's detach owed.
+        // RELEASING は後続の取得を防ぐ。保有者がいなければ、早期マウント返却でワーカーの切り離しが未完了
+        // である場合を除き、実体の解放は不要である。
         if (context.session().getState() == RuntimeSessionRecord.State.RELEASING
                 && !context.runtime().isDrainRequested()
                 && !external(context)
@@ -645,6 +662,10 @@ public final class WorkspaceRuntimeTransport implements RuntimeTransport {
             // proves the stop. Refusing that combination strands the provider
             // worker holding the storage forever, because every retry repeats
             // the same refusal. Admit a receipt-backed LOST as drain-proven.
+            // ライフサイクルの権限を持たずに実行する排出処理は、DRAINING を強制できない。処理権は LOST
+            // のままで、停止を証明するのはコミット済み受領記録だけである。この組み合わせを拒否すると、
+            // 再試行しても同じ拒否になり、ストレージを保持したプロバイダーワーカーが永久に解放されない。
+            // そのため受領記録のある LOST を排出済みと認める。
             boolean drainProven = binding.getState() == RuntimeBindingRecord.State.DRAINING
                     || (binding.getState() == RuntimeBindingRecord.State.LOST
                             && binding.getDrainReceipt() != null
@@ -658,6 +679,7 @@ public final class WorkspaceRuntimeTransport implements RuntimeTransport {
         }
         if (binding != null && binding.getState() == RuntimeBindingRecord.State.LOST) {
             // The LOST family owns this holder; its evidence gate is stricter.
+            // この保有者は LOST の処理系統が担当し、より厳しい証拠の条件を適用する。
             return CompletableFuture.completedFuture(true);
         }
         boolean proven = binding != null
@@ -667,6 +689,7 @@ public final class WorkspaceRuntimeTransport implements RuntimeTransport {
                 && binding.getDrainReceipt().matches(binding);
         if (!proven) {
             // Held without proof is a refusal; nothing held is already settled.
+            // 保持中で証拠がなければ拒否する。何も保持していなければ確定済みである。
             return CompletableFuture.completedFuture(
                     !isHeld(context));
         }
@@ -689,6 +712,12 @@ public final class WorkspaceRuntimeTransport implements RuntimeTransport {
         // release has not landed yet (a cleanup release that failed at the
         // worker), so it owes the same detach; one with no holder never
         // installed anything and keeps the shortcut.
+        // 解放するのは実行用マウントだけである。Session 行は READY のままとし、復旧担当が同じ識別子を
+        // 引き継げるようにする。ワーカーは再試行で再利用するインストール済みの状態を保持するため、
+        // 切り離しは後続の完全解放時に行う。保有者を消す前にこの責務を記録し、後から保有者不在の省略経路
+        // で見落とさないようにする。RELEASING でなおマウントを保持する Session は、ワーカーでの後処理の
+        // 失敗などで実体の解放がまだ反映されていないため、同じ切り離しを要する。
+        // 保有者がなく何もインストールしていないものには従来の省略経路を残す。
         Context context = context(lease, session, false);
         if (context.session().getState() == RuntimeSessionRecord.State.READY
                 || isHeld(context)) {
@@ -829,6 +858,8 @@ public final class WorkspaceRuntimeTransport implements RuntimeTransport {
         if (WorkspaceExecutionProfile.isExternalWorkspaceRequest(runtime.getRequest())) {
             // Repository identity excludes transient lifecycle authority; preserve only the caller's
             // already matched scope so SQL can revalidate its live lifecycle claim.
+            // リポジトリの識別情報には一時的なライフサイクル権限を含めない。呼び出し元ですでに一致を確認
+            // した範囲だけを保持し、現在のライフサイクル処理権を SQL が再検証できるようにする。
             record = new RuntimeSessionRecord(session, record.getBindingId(), record.getRuntimeGeneration(),
                     record.getState(), record.getVersion(), record.getLastActiveAt());
         }

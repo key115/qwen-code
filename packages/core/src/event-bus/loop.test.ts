@@ -30,6 +30,10 @@ import type { RuntimeContentGeneratorView } from '../agents/runtime/agent-contex
 
 // The finalizer is a shared dependency of both loop paths; stubbing it here
 // keeps the two paths identical while avoiding its telemetry/config surface.
+//
+// 日本語
+// 最終処理は両方のループ経路で共有されます。
+// ここでスタブにすることで、両経路の処理を揃えつつテレメトリーや設定への依存を避けます。
 vi.mock('../tools/tool-response-finalizer.js', async (importOriginal) => {
   const actual = await importOriginal<Record<string, unknown>>();
   return {
@@ -227,6 +231,9 @@ describe('runAgentLoop event-bus parity', () => {
     expect(bus.log).toEqual(procedural.log);
     expect(bus.log).toContain('tool:c1:executed');
     // onRoundEnd of round 0 precedes the tool result, as in the procedural loop.
+    //
+    // 日本語
+    // 手続き型ループと同じように、ラウンド0の onRoundEnd はツール結果に先立って発火します。
     expect(bus.log.indexOf('end:0')).toBeLessThan(
       bus.log.indexOf('tool:c1:executed'),
     );
@@ -652,6 +659,9 @@ describe('runAgentLoop event-bus parity', () => {
     const bus = await run(true);
     expect(bus).toEqual(procedural);
     // The aborted batch keeps its results, unrecorded until the caller records them.
+    //
+    // 日本語
+    // 中断したバッチも結果を保持し、呼び出し元が保存するまでは記録しません。
     expect(bus.reason).toBe('cancelled');
     expect(bus.responses?.map(({ callId }) => callId)).toEqual(['c1', 'c2']);
     expect(bus.recordedBefore).toEqual([]);
@@ -756,6 +766,9 @@ describe('runAgentLoop event-bus parity', () => {
         useEventBus: true,
       });
       // The declared sequence for a no-tool round; deleting the dispatch turns this red.
+      //
+      // 日本語
+      // ツールを実行しないラウンドの規定の順序です。イベント送信の処理を削除するとテストが失敗します。
       expect(spy.mock.calls.map((call) => call[0].type)).toEqual([
         'loop.started',
         'llm.request',
@@ -815,7 +828,7 @@ describe('runAgentLoop on the event bus when its signal aborts', () => {
     value: call('c1'),
   } as ServerLlmStreamEvent;
 
-  /** An executor whose batch settles only when `settle` is called. */
+  /** An executor whose batch settles only when `settle` is called. （settle の呼び出しでだけバッチの結果が確定する実行器です。） */
   function heldExecutor() {
     let settle!: () => void;
     let start!: () => void;
@@ -894,6 +907,9 @@ describe('runAgentLoop on the event bus when its signal aborts', () => {
       await held.started;
       abort.abort();
       // The cancellation reaches Conversation before the batch settles.
+      //
+      // 日本語
+      // バッチの結果が確定する前に、キャンセルが Conversation に届きます。
       await vi.advanceTimersByTimeAsync(0);
       expect(vi.getTimerCount()).toBe(1);
       held.settle();
@@ -1052,6 +1068,9 @@ describe('runAgentLoop on the event bus when its signal aborts', () => {
       await vi.advanceTimersByTimeAsync(1);
       await running;
       // The round's turn, and no results: the batch never settled.
+      //
+      // 日本語
+      // ラウンドのターンはありますが、バッチが確定しなかったので結果はありません。
       expect(settled).toEqual({ reason: 'cancelled', rounds: 1, turn: {} });
       const heard = [...log];
       held.settle();
@@ -1077,6 +1096,9 @@ describe('runAgentLoop on the event bus when its signal aborts', () => {
               yield content;
               await new Promise<void>((resolve) => (release = resolve));
               // A stream that keeps going for as long as it is read.
+              //
+              // 日本語
+              // 読み取り続ける限り、イベントを生成し続けるストリームです。
               for (let i = 0; i < 50; i++) {
                 progress.pulled++;
                 yield content;
@@ -1106,6 +1128,9 @@ describe('runAgentLoop on the event bus when its signal aborts', () => {
         await vi.advanceTimersByTimeAsync(0);
         expect(log).toEqual(heard);
         // The first event after the close stops the round.
+        //
+        // 日本語
+        // 終了後の最初のイベントでラウンドが停止します。
         expect(progress.pulled).toBe(1);
         expect(progress.closed).toBe(true);
       } finally {

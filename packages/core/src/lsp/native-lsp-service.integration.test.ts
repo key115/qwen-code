@@ -13,13 +13,13 @@ import type { IdeContextStore } from '../ide/ideContext.js';
 import type { WorkspaceContext } from '../utils/workspaceContext.js';
 import type { LspDiagnostic, LspLocation } from './types.js';
 
-/** An LSP range from line `sl`, character `sc` to line `el`, character `ec`. */
+/** An LSP range from line `sl`, character `sc` to line `el`, character `ec`. （開始が行 sl の文字 sc、終了が行 el の文字 ec の LSP 範囲です。） */
 const range = (sl: number, sc: number, el: number, ec: number) => ({
   start: { line: sl, character: sc },
   end: { line: el, character: ec },
 });
 
-/** LSP server responses, shaped as a real server would send them. */
+/** LSP server responses, shaped as a real server would send them. （実際のサーバーと同じ構造の LSP 応答です。） */
 const MOCK_LSP_RESPONSES = {
   'textDocument/definition': [
     { uri: 'file:///test/workspace/src/types.ts', range: range(10, 0, 10, 20) },
@@ -39,13 +39,13 @@ const MOCK_LSP_RESPONSES = {
   'textDocument/documentSymbol': [
     {
       name: 'TestClass',
-      kind: 5, // Class
+      kind: 5, // Class（クラスです。）
       range: range(0, 0, 20, 1),
       selectionRange: range(0, 6, 0, 15),
       children: [
         {
           name: 'constructor',
-          kind: 9, // Constructor
+          kind: 9, // Constructor（コンストラクターです。）
           range: range(2, 2, 4, 3),
           selectionRange: range(2, 2, 2, 13),
         },
@@ -55,7 +55,7 @@ const MOCK_LSP_RESPONSES = {
   'workspace/symbol': [
     {
       name: 'TestClass',
-      kind: 5, // Class
+      kind: 5, // Class（クラスです。）
       location: {
         uri: 'file:///test/workspace/src/test.ts',
         range: range(0, 0, 20, 1),
@@ -63,7 +63,7 @@ const MOCK_LSP_RESPONSES = {
     },
     {
       name: 'testFunction',
-      kind: 12, // Function
+      kind: 12, // Function（関数です。）
       location: {
         uri: 'file:///test/workspace/src/utils.ts',
         range: range(5, 0, 10, 1),
@@ -74,7 +74,7 @@ const MOCK_LSP_RESPONSES = {
   'textDocument/prepareCallHierarchy': [
     {
       name: 'testFunction',
-      kind: 12, // Function
+      kind: 12, // Function（関数です。）
       detail: '(param: string) => void',
       uri: 'file:///test/workspace/src/utils.ts',
       range: range(5, 0, 10, 1),
@@ -110,18 +110,18 @@ const MOCK_LSP_RESPONSES = {
     items: [
       {
         range: range(5, 0, 5, 10),
-        severity: 1, // Error
+        severity: 1, // Error（エラーです。）
         code: 'TS2304',
         source: 'typescript',
         message: "Cannot find name 'undeclaredVar'.",
       },
       {
         range: range(10, 0, 10, 15),
-        severity: 2, // Warning
+        severity: 2, // Warning（警告です。）
         code: 'TS6133',
         source: 'typescript',
         message: "'unusedVar' is declared but its value is never read.",
-        tags: [1], // Unnecessary
+        tags: [1], // Unnecessary（不要なコードです。）
       },
     ],
   },
@@ -284,7 +284,7 @@ describe('NativeLspService Integration Tests', () => {
   let mockIdeStore: MockIdeContextStore;
   let eventEmitter: EventEmitter;
 
-  /** A service over this test's mocks. */
+  /** A service over this test's mocks. （このテストのモックを使うサービスです。） */
   const createService = (
     options?: ConstructorParameters<typeof NativeLspService>[5],
     workspace: MockWorkspaceContext = mockWorkspace,
@@ -348,6 +348,10 @@ describe('NativeLspService Integration Tests', () => {
 
       // Should have detected TypeScript based on mock file discovery
       // The exact server name depends on built-in presets
+      //
+      // 日本語
+      // モックのファイル探索から TypeScript を検出しているはずです。
+      // 正確なサーバー名は組み込みプリセットによって決まります。
       expect(status.size).toBeGreaterThanOrEqual(0);
     });
   });
@@ -355,6 +359,10 @@ describe('NativeLspService Integration Tests', () => {
   describe('LSP Operations - Mock Responses', () => {
     // Note: These tests verify the structure of expected responses
     // In a real integration test, you would mock the connection or use a real server
+    //
+    // 日本語
+    // ここでは、期待する応答の構造を検証します。
+    // 本格的な統合テストでは接続をモックにするか、実際のサーバーを使います。
 
     it('should format definition response correctly', () => {
       const response = MOCK_LSP_RESPONSES['textDocument/definition'];
@@ -385,7 +393,7 @@ describe('NativeLspService Integration Tests', () => {
       const response = MOCK_LSP_RESPONSES['textDocument/documentSymbol'];
       expect(response).toHaveLength(1);
       expect(response[0].name).toBe('TestClass');
-      expect(response[0].kind).toBe(5); // Class
+      expect(response[0].kind).toBe(5); // Class（クラスです。）
       expect(response[0].children).toHaveLength(1);
     });
 
@@ -423,10 +431,10 @@ describe('NativeLspService Integration Tests', () => {
     it('should format diagnostics correctly', () => {
       const response = MOCK_LSP_RESPONSES['textDocument/diagnostic'];
       expect(response.items).toHaveLength(2);
-      expect(response.items[0].severity).toBe(1); // Error
+      expect(response.items[0].severity).toBe(1); // Error（エラーです。）
       expect(response.items[0].code).toBe('TS2304');
-      expect(response.items[1].severity).toBe(2); // Warning
-      expect(response.items[1].tags).toContain(1); // Unnecessary
+      expect(response.items[1].severity).toBe(2); // Warning（警告です。）
+      expect(response.items[1].tags).toContain(1); // Unnecessary（不要なコードです。）
     });
 
     it('should format workspace diagnostics correctly', () => {
@@ -559,6 +567,9 @@ describe('NativeLspService Integration Tests', () => {
       const status = strictService.getStatus();
 
       // No servers should be discovered in untrusted workspace
+      //
+      // 日本語
+      // 信頼されていないワークスペースでは、サーバーが検出されないはずです。
       expect(status.size).toBe(0);
     });
 
@@ -567,6 +578,9 @@ describe('NativeLspService Integration Tests', () => {
 
       await lspService.discoverAndPrepare();
       // Service should be ready to accept operations (even if no real server)
+      //
+      // 日本語
+      // 実際のサーバーがなくても、サービスは操作を受け付けられる状態になっているはずです。
       expect(lspService).toBeDefined();
     });
   });

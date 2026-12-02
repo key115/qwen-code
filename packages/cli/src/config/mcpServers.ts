@@ -23,6 +23,18 @@ import { writeStderrLine } from '../utils/stdioHelpers.js';
  * can override a *user*-level server while still yielding to a workspace or
  * enterprise-enforced (`system`) one. Loading `.mcp.json` is a pure read and
  * never connects.
+ *
+ * 日本語
+ * すべての出所を低い優先度から順に適用して、実効 MCP サーバーマップを作る。
+ * 名前が衝突したら後から適用した項目を使う。
+ *   1. ユーザーまたは既定の設定（`scope` は未設定）
+ *   2. プロジェクトの `.mcp.json`（`scope: 'project'`）。Claude と同様にユーザーより優先
+ *   3. ワークスペースまたはシステムの設定（`scope: 'workspace' | 'system'`）
+ *   4. `--mcp-config` で渡したサーバー（`scope` は未設定）
+ * `mergedSettingsServers` は `settings.merged.mcpServers`。各項目には `mergeSettings` が
+ * 優先した出所のスコープをすでに付けている（issue #4615）。このマップをスコープで分けると、
+ * 登録済みの `.mcp.json` はユーザーレベルのサーバーを上書きしつつ、ワークスペースや
+ * 企業が強制する `system` 設定には従う。`.mcp.json` は読み取るだけでサーバーには接続しない。
  */
 export function assembleMcpServers(
   mergedSettingsServers: Record<string, MCPServerConfig> | undefined,
@@ -34,6 +46,10 @@ export function assembleMcpServers(
   for (const [name, config] of Object.entries(mergedSettingsServers ?? {})) {
     // workspace/system settings outrank a `.mcp.json` server; user/default
     // settings sit below it.
+    //
+    // 日本語
+    // `.mcp.json` のサーバーよりワークスペースとシステムの設定が上位で、
+    // ユーザーと既定の設定は下位。
     if (config.scope === 'workspace' || config.scope === 'system') {
       aboveProject[name] = config;
     } else {

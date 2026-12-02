@@ -1,6 +1,6 @@
 package com.alibaba.qwen.code.daemon;
 
-/** Identity returned by {@code POST /session}. */
+/** Identity returned by {@code POST /session}. （{@code POST /session} が返す識別情報。） */
 public final class DaemonSession {
     private final String sessionId;
     private final String workspaceCwd;

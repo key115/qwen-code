@@ -41,6 +41,9 @@ export const VSCODE_SHIFT_ENTER_SEQUENCE = '\\\r\n';
  * itself, so the keybinding sends the sequence the key parser already reads
  * as Ctrl+Enter: a newline when idle, send-now while the model responds.
  */
+// Ctrl+Enter を表す CSI u の符号化。
+// VS Code の端末自体は修飾キーを通知できないため、キー割り当てから、キー入力の解析処理が既に Ctrl+Enter と認識するシーケンスを送る。
+// アイドル時は改行、モデルの応答中は即時送信になる。
 export const VSCODE_CTRL_ENTER_SEQUENCE = '\u001b[13;5u';
 
 const ALTERNATE_ENTER_SEQUENCE = '\u001b\r';
@@ -205,6 +208,9 @@ const VSCODE_TARGET_BINDINGS: readonly Keybinding[] = [
  * Ctrl+Enter used to send the backslash-newline trick, which kept the key
  * from ever reaching the app as Ctrl+Enter.
  */
+// このコマンドの旧版が登録し、今回の再実行でその場で更新するキー割り当て。
+// 現行の割り当てと共通のキーで引く。
+// 従来の Ctrl+Enter はバックスラッシュと改行の組み合わせを送っていたため、アプリが Ctrl+Enter として受け取ることはなかった。
 const VSCODE_SUPERSEDED_BINDINGS: readonly Keybinding[] = [
   {
     key: 'ctrl+enter',
@@ -990,6 +996,8 @@ async function configureVSCodeStyle(
 
   // Replace in place first: it keeps the array length, so the append
   // offset below stays valid.
+  // 先に同じ位置で置き換える。
+  // 配列の長さを変えず、この後の追記位置を有効に保つため。
   let nextContent = inspection.content;
   const formattingOptions = getFormattingOptions(inspection.content);
   for (const { index, binding } of replacements) {

@@ -32,6 +32,11 @@ import { getNestedProperty } from './settingsUtils.js';
  * The raw (unresolved) entries behind `settings.merged.modelProviders[id]`:
  * the first scope in merge precedence that defines the bucket, index-aligned
  * with the merged bucket so placeholder recovery can pair entries by position.
+ *
+ * 日本語
+ * `settings.merged.modelProviders[id]` の元の項目（変数展開前）。
+ * マージ優先順位で最初にこの項目群を定義するスコープから取り、マージ済みの位置とそろえる。
+ * プレースホルダーの復元時に同じ位置の項目を対応付けるため。
  */
 export function findRawModelProviderEntries(
   settings: LoadedSettings,
@@ -53,6 +58,10 @@ export function findRawModelProviderEntries(
  * Raw entries for every merged bucket — the form the writer restores before
  * persisting, so a review screen can show a saved `${VAR}` as written instead
  * of the resolved secret.
+ *
+ * 日本語
+ * マージ済みの各項目群に対応する変数展開前の値。永続化前に書き込み側が復元する形式。
+ * レビュー画面では、解決済みの秘密情報に代えて、保存した `${VAR}` の表記をそのまま表示できる。
  */
 export function getRawModelProviders(
   settings: LoadedSettings,
@@ -88,6 +97,13 @@ export function createLoadedSettingsAdapter(
       // than Set.has) are what CodeQL's prototype-pollution sanitiser
       // recognises — keep this list in sync with the matching guard in
       // `packages/vscode-ide-companion/src/services/settingsWriter.ts`.
+      //
+      // 日本語
+      // 二重の防御として、LoadedSettings.setValue に処理を渡す前にプロトタイプチェーンのセグメントを拒否する。
+      // その関数は setNestedPropertySafe を通るが、この判定を
+      // 自身では適用しない。また、CodeQL のプロトタイプ汚染の解析は
+      // Set.has などより、その場でのリテラルとの === 比較をサニタイズと認識する。
+      // この一覧を、対応する判定とそろえる。
       for (const part of key.split('.')) {
         if (
           part === '__proto__' ||
@@ -186,10 +202,16 @@ export function createLoadedSettingsAdapter(
 
     persist(): void {
       // LoadedSettings.setValue already persists on each write.
+      //
+      // 日本語
+      // LoadedSettings.setValue は書き込むたびに永続化する。
     },
 
     backup(): void {
       // Recovery copies are diagnostic; keep the transaction snapshot separate.
+      //
+      // 日本語
+      // 復旧用コピーは診断に使う。トランザクションのスナップショットとは分けて保持する。
       const contents = fs.existsSync(settingsFile.path)
         ? fs.readFileSync(settingsFile.path, 'utf8')
         : null;

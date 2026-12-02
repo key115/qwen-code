@@ -16,6 +16,10 @@
  * Racing, rechecks and teardown all live in `createAskHandler`. What is left here
  * is the queue itself and the three things a user can do to a prompt.
  */
+// TUI における権限確認の窓口には2つの役割がある。
+// 権限モジュールが呼ぶ askHandler は確認結果が確定するまで待つ。
+// React が参照するストアは、useSyncExternalStore が変更を検出できるよう、変更のたびに新しい配列参照を返す。
+// 結果の競合、再チェック、後片付けは createAskHandler に任せ、ここではキューとユーザーが要求に対して取れる3通りの対応を扱う。
 
 import type { PermissionMode } from '@qwen-code/core';
 import {
@@ -37,6 +41,7 @@ import {
 import { randomUUID } from 'node:crypto';
 
 /** Listener callback for queue changes. */
+// キューの変更通知を受けるコールバック。
 export type QueueChangeListener = () => void;
 
 /**
@@ -44,6 +49,8 @@ export type QueueChangeListener = () => void;
  * allow" option is labelled for the tool, so remembering it must not silently
  * grant the whole server.
  */
+// MCP の確認要求にはツール単位のルールとサーバー全体のワイルドカードが含まれる。
+// TUI の常時許可の選択肢はツールを対象に表記しているので、記憶する際にサーバー全体を暗黙に許可してはいけない。
 function suggestionsToRemember(prompt: AskPrompt): PermissionUpdate[] {
   const inputToolName = prompt.input['toolName'];
   const target = prompt.toolName.startsWith('mcp__')
@@ -93,6 +100,9 @@ function suggestionsToRemember(prompt: AskPrompt): PermissionUpdate[] {
  * only thing the UI may render. Rendering the raw tool input would show a
  * model-authored answer as though it were the user's own.
  */
+// 画面に出す確認要求と3通りの終わり方。
+// input はチェック側が用意した表示用の入力で、用意されている場合は UI が描いてよいのはその値だけ。
+// 生のツール入力を描くと、モデルが書いた回答がユーザー自身のもののように見えてしまう。
 export interface QueuedPermissionPrompt extends AskPrompt {
   /**
    * A render payload built elsewhere, when the queue cannot build one itself.
@@ -104,6 +114,11 @@ export interface QueuedPermissionPrompt extends AskPrompt {
    * details the other side supplied are the ones to show. Absent for prompts
    * the local module raised — the renderer builds those from its own registry.
    */
+  // キュー側で作れない場合に、別の場所で構築した表示用データ。
+  // リモートコントローラーがワーカーに代わって出す要求では通信経由で受け取る。
+  // ワーカー専用の MCP サーバーやホスト固有のツールはローカルのレジストリーにない場合があるため、手元で詳細を組み立て直すと表示が誤るか失敗する。
+  // 相手側が渡した詳細を表示する。
+  // ローカルのモジュールが出した要求にはこのデータがなく、レンダラーが自分のレジストリーから作る。
   readonly confirmationDetails?: SerializableConfirmationDetails;
 
   /**
@@ -119,6 +134,12 @@ export interface QueuedPermissionPrompt extends AskPrompt {
    * check against it before the approval stands, so amending on approval is not a
    * way around the rules that produced the prompt.
    */
+  // ユーザーが許可した場合、scope は常時許可を選んだ際の有効範囲を示す。
+  // ストアは scope と要求の提案一覧を渡し、ホストが末尾に追加されたモード変更も含めて全提案に範囲を適用する。
+  // 設定ファイルとモジュール内のルールの両方に書く責任はホストにあるため、ストアは選択を報告するだけ。
+  // input は承認者が実行を希望する最終的な入力。
+  // AskUserQuestion ではダイアログで得た回答がこの変更に当たる。
+  // 承認確定前にモジュールがこの入力でツールのチェックをやり直し、承認時の編集にも元のルールを適用する。
   approve(options?: {
     scope?: 'session' | 'persist';
     input?: Record<string, unknown>;
@@ -129,14 +150,19 @@ export interface QueuedPermissionPrompt extends AskPrompt {
    * message, and it reaches the model as the denial message; absent, the
    * refusal is bare.
    */
+  // ユーザーが拒否した場合、reason は拒否時に入力した理由で、拒否メッセージとしてモデルに届く。
+  // 指定がなければ理由を付けずに拒否する。
   reject(reason?: string): void;
 
   /** Nobody answered — escape, or the turn was interrupted. Not a refusal. */
+  // Esc やターンの中断で誰も回答しなかった状態。
+  // 拒否とは区別する。
   abort(): void;
 }
 
 export interface PermissionQueueStore {
   /** The handler to install on the permission module. */
+  // 権限モジュールに設定するハンドラー。
   readonly askHandler: HostAskHandler;
 
   /**
@@ -145,6 +171,9 @@ export interface PermissionQueueStore {
    * cannot be re-judged locally; everything raised locally goes through
    * `askHandler`.
    */
+  // リモートワーカーなど別の場所で判定した確認要求を表示し、それを取り除くための関数を返す。
+  // 中継した要求には対応付け用の ID があり、ローカルで再判定はできない。
+  // ローカル由来の要求はすべて askHandler を通る。
   presentProxied(
     prompt: AskPrompt,
     settlements: {
@@ -156,12 +185,16 @@ export interface PermissionQueueStore {
   ): () => void;
 
   /** Current queue. Stable reference until something changes. */
+  // 現在のキュー。
+  // 内容が変わるまでは同じ参照を保つ。
   getSnapshot(): readonly QueuedPermissionPrompt[];
 
   /** One prompt, by tool-use id. */
+  // ツール使用 ID に対応する1件の確認要求。
   getById(toolUseId: string): QueuedPermissionPrompt | undefined;
 
   /** Subscribe to queue changes. Returns an unsubscribe function. */
+  // キューの変更通知を購読し、購読解除用の関数を返す。
   subscribe(listener: QueueChangeListener): () => void;
 
   readonly size: number;
@@ -179,6 +212,11 @@ export interface PermissionQueueStoreOptions {
    * same place that updates the module's rules, or the two drift. Left out,
    * "always allow" behaves as a one-off approval.
    */
+  // ユーザーが選択の記憶を求めたとき、確認結果が確定する直前に呼ぶ。
+  // 許可の範囲と提案一覧を受け取り、その範囲に該当するすべての提案を記憶する。
+  // パスのルールだけではなく、書き込みツールでは末尾のモード変更、MCP では2番目のサーバーワイルドカードも含まれる。
+  // 設定とモジュールのルールがずれないよう、永続化は両方を更新する側に任せ、ストア自身は書かない。
+  // 省略した場合は、常時許可の選択も1回限りの承認になる。
   onRemember?: (
     scope: 'session' | 'persist',
     suggestions: PermissionUpdate[] | undefined,
@@ -190,18 +228,24 @@ export interface PermissionQueueStoreOptions {
    * from the live Config so automation can allow or deny — and write rule changes
    * — without a human ever seeing the prompt.
    */
+  // ダイアログを表示する前に PermissionRequest フックが回答できるようにする。
+  // 既定ではこのフックはなく、常にダイアログを表示する。
+  // TUI は実行中の Config からこれを設定し、画面に要求を出さずに自動処理が許可、拒否、ルール変更の保存を行えるようにする。
   hookBridge?: PermissionRequestHookBridge;
 
   /**
    * Runs when a prompt is actually shown; notifies the
    * `Notification/permission_prompt` event.
    */
+  // 確認要求を実際に表示したときに呼び、Notification/permission_prompt イベントを通知する。
   onPromptShown?: (prompt: AskPrompt) => void;
 
   /**
    * The permission mode right now, live. A recheck's deny settles a dialog
    * only in modes that never prompt; anywhere else the dialog stands.
    */
+  // 現時点の権限モード。
+  // 再チェックで拒否されたとき、確認を一切出さないモードでのみダイアログを確定し、それ以外では表示を保つ。
   getCurrentMode?: () => PermissionMode | undefined;
 
   /**
@@ -209,6 +253,8 @@ export interface PermissionQueueStoreOptions {
    * the execution gate to read. Absent (tests, hosts with no config) nothing is
    * recorded and the prompt still works.
    */
+  // 確認結果をどの判定が決めたかを記録し、実行ゲートに渡すためのセッションのストア。
+  // テストや設定のないホストなど、ストアがない場合には記録せず、確認自体は機能する。
   askFacts?: AskFactsStore;
 }
 
@@ -226,12 +272,17 @@ export function createPermissionQueueStore(
    * here (their teardown runs instead), which is correct: that decision is
    * `toolCheck`, not `ask`, and consumes nothing.
    */
+  // ユーザーが回答した時点で、ツール使用 ID ごとの確認結果を ask の副経路に記録する。
+  // settle がチェックを解決する前に書き、ゲートが読めるようにする。
+  // 再チェックで先に決まった場合はこの処理に入らず後片付けを行う。
+  // この場合は ask ではなく toolCheck による判定なので、消費する値はない。
   function recordSettlement(toolUseId: string): void {
     options.askFacts?.record(toolUseId, { winnerParty: 'prompt' });
   }
 
   function notify(): void {
     // New array reference, or React sees nothing.
+    // React に変更を検出させるため、新しい配列参照を使う。
     snapshot = [...items];
     for (const listener of listeners) {
       listener();
@@ -255,6 +306,7 @@ export function createPermissionQueueStore(
       approve(options_) {
         // A prompt that must not be remembered (a catastrophic-removal finding)
         // is approved once whatever scope the dialog reported.
+        // 重大な削除が検出された場合など、記憶してはならない要求は、ダイアログで選ばれた範囲にかかわらず1回限りで承認する。
         if (options_?.scope && prompt.persistable !== false) {
           options.onRemember?.(
             options_.scope,
@@ -285,6 +337,8 @@ export function createPermissionQueueStore(
       // Teardown runs however the judgement ended, including when a recheck
       // settled it — which is the case that has to take a prompt off screen that
       // the user never answered.
+      // 結果の決まり方にかかわらず後片付けを実行する。
+      // 再チェックが先に結果を決めた場合には、ユーザーが回答しなかった要求を画面から取り除く。
       return () => removeById(prompt.toolUseId);
     },
 
@@ -300,6 +354,9 @@ export function createPermissionQueueStore(
       // while the user is looking at it. Suggestions follow the fresh check
       // wholesale: one that no longer offers them must not leave stale
       // "always allow" options the new check no longer stands behind.
+      // キュー内の位置がユーザーの目の前で動かないよう、その場で差し替える。
+      // コールバックはこの判定を確定する関数を参照しているため、そのまま保つ。
+      // 提案は新しいチェックの結果で丸ごと更新し、すでに提示しなくなった常時許可の選択肢を残さない。
       items[index] = {
         ...items[index],
         reason: prompt.reason,
@@ -315,6 +372,8 @@ export function createPermissionQueueStore(
   // A PermissionRequest hook, when wired, races the dialog: the prompt shows
   // immediately and whichever settles first wins. With no bridge the presenter
   // is used as-is.
+  // PermissionRequest フックを設定している場合は、ダイアログをすぐに出し、フックとダイアログのうち先に確定した方を採用する。
+  // 橋渡しがなければ、そのまま表示側を使う。
   const askHandler = createAskHandler(
     options.hookBridge
       ? withPermissionRequestHook(presenter, options.hookBridge)
@@ -336,6 +395,8 @@ export function createPermissionQueueStore(
         approve(options_) {
           // A remembered choice travels to the worker inside the outcome, so
           // there is nothing to write locally — the rules live over there.
+          // 記憶する選択は結果に含めてワーカーへ返す。
+          // ルールを持つのはワーカー側なので、ローカルに書き込むものはない。
           settlements.approve(options_?.input, options_?.scope);
         },
         reject: settlements.reject,
@@ -376,6 +437,10 @@ export function createPermissionQueueStore(
  * `repeated_tool_call` details — and the answer maps back onto the guard's
  * three outcomes.
  */
+// 実行継続を確認する仕組みの TUI 側。
+// 繰り返しを防ぐガードが尋ねる「続けるか」はルールの判定ではなく、担当するチェッカーがないため、権限チェックを起こさずここを呼ぶ。
+// 通常の権限要求と同じキューとダイアログを使い、repeated_tool_call の詳細で本文、選択肢、フォーカス処理を決める。
+// 回答をガードの3つの結果に対応させる。
 export function createContinuationPresenter(
   store: PermissionQueueStore,
 ): ConfirmContinuation {
@@ -436,6 +501,7 @@ export function createContinuationPresenter(
       );
 
       // The turn going away must take the prompt with it.
+      // ターンが終わったら、その確認要求も取り除く。
       const onAbort = () => {
         if (settled) {
           return;

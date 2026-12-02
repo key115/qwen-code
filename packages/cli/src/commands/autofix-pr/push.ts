@@ -8,6 +8,10 @@
 // a fast-forward of the head the watch knows goes out, with a lease on that
 // head, so a push from anyone else in the meantime turns into `resync`
 // instead of being overwritten. Pre-push hooks run; nothing is forced.
+// qwen autofix-pr push は作業ツリーのコミットを PR のブランチへ送る。
+// 監視が把握している先端からの早送りだけを許可し、リースでその先端が変わっていないことを確かめる。
+// 他の人が先にプッシュしていれば上書きせず resync を返す。
+// pre-push フックを実行し、強制更新は行わない。
 
 import type { CommandModule } from 'yargs';
 import { execFileSync } from 'node:child_process';
@@ -48,6 +52,8 @@ import { AutofixPrRefusal } from './refusal.js';
  * Nine minutes ends the push inside the shell tool's longest timeout (ten),
  * so the helper still records what happened.
  */
+// pre-push フックはテスト一式を実行する場合があり、git の既定の2分では短い。
+// 9分に制限すればシェルツールの最大10分以内にプッシュが終わり、ヘルパーが結果を記録する時間も残る。
 const PUSH_TIMEOUT_MS = 9 * 60_000;
 
 interface LivePr {
@@ -65,6 +71,9 @@ interface LivePr {
  * way `prepare` found them — are still the ones the state file names. The
  * state file alone must not redirect a push, nor a fetch into the worktree.
  */
+// GitHub に PR を問い合わせ、開いている場合は先端ブランチとプッシュ先がなお状態ファイルと一致するかを確認する。
+// プッシュ先は prepare と同じくクローンのリモートから調べる。
+// 状態ファイルだけでプッシュ先や作業ツリーのフェッチ元を変更させない。
 export function liveDestination(
   state: AutofixPrState,
   prNumber: number,
@@ -110,6 +119,8 @@ export function liveDestination(
  * The state with the base branch GitHub names now: a PR can be retargeted
  * while a watch runs, and the round's brief merges the recorded base.
  */
+// GitHub が現在示すベースブランチを反映した状態。
+// 監視中でも PR のベースが変更される場合があり、各周期の依頼では記録上のベースをマージする。
 export function withLiveBase(
   state: AutofixPrState,
   live: LivePr,
@@ -129,6 +140,7 @@ export function withLiveBase(
 export interface PushOutcome {
   pushed: boolean;
   /** What the skill does next when nothing was pushed. */
+  // プッシュしていない場合にスキルが次に行うこと。
   action?: 'resync' | 'stop';
   sha?: string;
   pushes?: number;
@@ -140,6 +152,8 @@ export interface PushOutcome {
  * One porcelain line of `git push --porcelain` per ref: `<flag>\t<from>:<to>\t<summary>`.
  * A lease that no longer holds is reported as `[rejected] (stale info)`.
  */
+// git push --porcelain は参照ごとに、フラグ、元と先、要約をタブ区切りで1行返す。
+// リースの前提が崩れたときは [rejected] (stale info) となる。
 export function leaseRejected(porcelain: string): boolean {
   return porcelain
     .split('\n')
@@ -147,6 +161,7 @@ export function leaseRejected(porcelain: string): boolean {
 }
 
 /** Whether the branch on the remote is no longer `known` (or is gone). */
+// リモートのブランチが known から動いたか、削除されたかを判定する。
 export function remoteHeadMoved(
   worktreePath: string,
   target: string,
@@ -161,6 +176,8 @@ export function remoteHeadMoved(
  * The branch's commit on the remote: `null` when the branch is gone,
  * `undefined` when the remote could not be asked.
  */
+// リモートにあるブランチのコミット。
+// ブランチがなければ null、リモートに問い合わせられなければ undefined。
 function remoteHead(
   worktreePath: string,
   target: string,
@@ -186,12 +203,16 @@ function pushRef(
         '--porcelain',
         // Only the one ref: `push.followTags` would send the annotated tags
         // the commit reaches, `push.recurseSubmodules` submodule branches.
+        // 送信するのはこの参照1つだけ。
+        // push.followTags が有効なら到達可能な注釈付きタグ、push.recurseSubmodules が有効ならサブモジュールのブランチも送ってしまう。
         '--no-follow-tags',
         '--recurse-submodules=no',
         target,
         // The commit that was checked, not `HEAD`: the worktree may move
         // while GitHub is asked, and the lease alone would let a commit
         // that does not build on the known head through.
+        // GitHub へ問い合わせる間に作業ツリーが移動することがあるので、HEAD でなく検証済みのコミットを送る。
+        // リースだけでは、既知の先端の上にない別のコミットを通すおそれがある。
         `${sha}:refs/heads/${headRef}`,
         `--force-with-lease=refs/heads/${headRef}:${expected}`,
       ],
@@ -199,6 +220,7 @@ function pushRef(
         encoding: 'utf8',
         timeout: PUSH_TIMEOUT_MS,
         // A hook that runs a test suite prints more than the 1 MiB default.
+        // テスト一式を実行するフックの出力は、既定の1 MiB を超えることがある。
         maxBuffer: 256 * 1024 * 1024,
         stdio: ['ignore', 'pipe', 'pipe'],
         env: networkGitEnv(),
@@ -247,12 +269,17 @@ function pushLocked(
   assertNoFixInFlight(paths, prNumber);
   // An in-place watch works in the checkout the state names, not the
   // worktree path the PR number alone derives.
+  // in-place の監視が使うのは状態に記録されたチェックアウト。
+  // PR 番号だけから導いた作業ツリーパスは使わない。
   paths = statePaths(root, state);
   // Require the caller to pass the `roundId` from the snapshot that supplied
   // this round's work, and verify it still matches the active snapshot on disk
   // before any network call or `git push` (which may pause in a pre-push hook).
   // If omitted or already replaced by a newer snapshot, withhold `lastPush` so
   // neither round can mis-authorize review thread resolution.
+  // この周期の作業を取得したスナップショットの roundId を呼び出し側に渡させる。
+  // ネットワークアクセスや pre-push フックで一時停止しうる git push の前に、ディスク上の有効なスナップショットとまだ一致するか調べる。
+  // 省略された場合や新しいスナップショットに置き換わった場合は lastPush を記録せず、どちらの周期も誤った根拠でレビュースレッドを解決できないようにする。
   const diskSnapshotRoundId = readSnapshotRoundId(paths, prNumber);
   const authorizedSnapshotRoundId =
     snapshotRound !== undefined &&
@@ -271,6 +298,7 @@ function pushLocked(
   );
   // An in-place checkout holds the watch's own files under .qwen/tmp:
   // they are not the user's work.
+  // in-place のチェックアウトでは、.qwen/tmp の監視自身のファイルを利用者の作業に数えない。
   const dirty =
     state.inPlace === true
       ? (checkoutHoldsWork(worktree) ?? true)
@@ -315,6 +343,7 @@ function pushLocked(
   const slug = `${state.owner}/${state.repo}`;
   // Asked at push time, not trusted from `prepare`: the default branch can
   // be renamed while a watch runs.
+  // 監視中に既定ブランチの名前が変わることがあるため、prepare 時の値を信用せずプッシュ時に問い合わせる。
   if (!live.isCrossRepository) {
     const defaultBranch = gh(
       'repo',
@@ -335,6 +364,8 @@ function pushLocked(
   // A commit the remote holds already was not pushed by this watch — the
   // worktree was moved onto someone else's push — so it is adopted through
   // `sync`, never recorded as a push (git would answer it "up to date").
+  // リモートにすでにあるコミットはこの監視がプッシュしたものではなく、作業ツリーが他の人のプッシュ先へ移動した状態。
+  // git は up to date と答えるので、プッシュとして記録せず sync で取り込む。
   if (remoteHead(worktree, state.pushTarget, state.headRefName) === head) {
     return {
       pushed: false,
@@ -351,12 +382,15 @@ function pushLocked(
   );
   // A push whose answer was lost (the connection dropped after the remote
   // took it) is a push: the remote already holds the commit.
+  // プッシュがリモートに受理された後で接続が切れ応答を失っても、先方にコミットがあればプッシュは成立している。
   const landed =
     !result.ok &&
     remoteHead(worktree, state.pushTarget, state.headRefName) === head;
   if (!result.ok && !landed) {
     // The porcelain summary is one witness; asking the remote is the other,
     // and does not depend on the language git prints in.
+    // porcelain の要約に加え、リモートへの問い合わせも確認の根拠になる。
+    // 後者は git の表示言語に依存しない。
     if (
       leaseRejected(result.stdout) ||
       remoteHeadMoved(worktree, state.pushTarget, state.headRefName, known)

@@ -243,6 +243,9 @@ export class TaskTrayStore {
           // Re-read the task set before retrying. If every visible task is
           // still completed, updateCleanupSchedule() installs a fresh
           // five-second timer; if the task set changed, cleanup stays off.
+          // 再試行前にタスク集合を読み直す。
+          // 表示中のタスクが依然としてすべて完了済みなら、updateCleanupSchedule() が新しい 5 秒のタイマーを設定する。
+          // タスク集合が変わったら消去は行わない。
           this.requestRefresh();
         });
     }, COMPLETED_TASK_CLEANUP_DELAY_MS);

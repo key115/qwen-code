@@ -20,6 +20,10 @@ export const EXTENSION_CONTEXT_FILE_CAP = 50_000;
 /**
  * Parses an `ext:<name>` reference string. Returns the extension name
  * portion if the input starts with the extension prefix, or `null` otherwise.
+ *
+ * 日本語
+ * `ext:<name>` 形式の参照文字列を解析する。
+ * 入力が拡張機能の接頭辞で始まれば名前部分を返し、それ以外は `null` を返す。
  */
 export function parseExtensionRef(pathName: string): { name: string } | null {
   if (!pathName.startsWith(EXTENSION_REF_PREFIX)) return null;
@@ -82,6 +86,11 @@ export function buildExtensionContextText(extension: Extension): string {
     // The hint must name the command that exists: registration qualifies
     // extension skills, so advertising the authored spelling sends the model
     // to a slash command that was never created.
+    //
+    // 日本語
+    // ヒントには実際に存在するコマンド名を使う。拡張機能のスキルは
+    // 登録時に拡張機能名を含む名前になるため、定義時の表記を案内すると
+    // モデルが生成されなかったスラッシュコマンドを呼び出そうとする。
     const skillNames = extension.skills
       .map(
         (s) =>

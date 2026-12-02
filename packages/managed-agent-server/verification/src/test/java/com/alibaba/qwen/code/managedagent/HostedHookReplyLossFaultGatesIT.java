@@ -73,6 +73,11 @@ import static org.junit.jupiter.api.Assertions.assertAll;
 // register the pinned catalog once instead of appending a second record. The
 // HTTP endpoint consumes the request and drops its reply, so the receipt stays
 // unknown and the endpoint is never called again.
+// FG13a（#14054、#14449）。管理対象 Hook の応答消失を確認する。ワーカーによる操作の受け入れ後に
+// ディスパッチ応答が失われても、再試行は所有者の状態から同じ操作を解決し、実際の呼び出しも結果の適用
+// も一度だけにする。カタログの応答は登録のコミット前に失われるため、再試行は固定済みカタログを一度
+// だけ登録し、二つ目のレコードを追記しない。HTTP エンドポイントがリクエストを消費して応答を失う場合
+// は、受領記録は結果不明のままとし、エンドポイントを再度呼び出さない。
 @EnabledOnOs(OS.LINUX)
 class HostedHookReplyLossFaultGatesIT {
     private static final String PROFILE = "hosted-workspace-files/1";
@@ -119,6 +124,8 @@ class HostedHookReplyLossFaultGatesIT {
         waitFor(() -> assertThat(events("hook.call")).hasSize(1));
         // The dispatch reply is gone, but the retry resolves the same
         // operation through the owner's status: one physical call, one allow.
+        // ディスパッチの応答は失われたが、再試行は所有者の状態から同じ操作を解決する。
+        // 実際の呼び出しは一度、許可も一度である。
         waitFor(() -> {
             JsonNode execution = hookExecution(session);
             assertThat(execution.at("/run/state").asText()).isEqualTo("settled");
@@ -130,6 +137,8 @@ class HostedHookReplyLossFaultGatesIT {
         waitFor(() -> assertThat(modelRequests.toString()).contains(PROOF));
         // The completion request must carry exactly one result for the call
         // the fixture emitted; a duplicate delivery would otherwise pass.
+        // 完了リクエストに、フィクスチャーが生成した呼び出しの結果をちょうど一つ含むことを確認する。
+        // 件数を確認しないと重複配送でも通ってしまう。
         long results = 0;
         for (JsonNode message : modelRequests.getLast().path("messages")) {
             if ("tool".equals(message.path("role").asText())
@@ -154,11 +163,14 @@ class HostedHookReplyLossFaultGatesIT {
                         byte[] buffer = new byte[8192];
                         while (input.read(buffer) >= 0) {
                             // Drain the request; the client waits for a reply.
+                            // リクエストを最後まで読む。クライアントは応答を待っている。
                         }
                     } catch (SocketTimeoutException complete) {
                         // The request is complete once the client stops writing.
+                        // クライアントが書き込みを終えた時点で、リクエストはすべて届いている。
                     }
                     // Closing without a response drops the reply.
+                    // 応答を送らずに接続を閉じて、応答の消失を再現する。
                 } catch (IOException closed) {
                     return;
                 }
@@ -333,6 +345,7 @@ class HostedHookReplyLossFaultGatesIT {
         waitFor(() -> assertThat(events("hook.call")).hasSize(1));
         // The dropped poll answer cannot prove the end, so the gate records
         // the honest unknown instead of guessing.
+        // ポーリング応答の消失から終了したことは証明できないため、ゲートは推測せず結果不明を記録する。
         waitFor(() -> {
             JsonNode execution = hookExecution(session);
             assertThat(execution.at("/run/state").asText()).isEqualTo("recovery_blocked");
@@ -341,6 +354,8 @@ class HostedHookReplyLossFaultGatesIT {
         assertThat(events("hook.call")).hasSize(1);
         // A later poll of the same owner resolves the receipt the worker
         // still holds, without a second physical call.
+        // 後で同じ所有者にポーリングすると、実処理を二度呼ばずにワーカーがまだ保持する受領記録を解決
+        // できる。
         String executionId = hookExecution(session).path("hookExecutionId").asText();
         HarnessSessionRef attach = attachment(spring.getBean(HarnessConnector.class), session);
         assertThat(attach).as("Session attachment").isNotNull();
@@ -353,6 +368,8 @@ class HostedHookReplyLossFaultGatesIT {
         assertThat(hookResult(session).path("outcome").asText()).isEqualTo("success");
         // The allow lands when the one-second hold ends, after the first
         // unknown observation, so it is asserted only past the settlement.
+        // 許可が届くのは 1 秒の保留が終わり、最初の結果不明を観測した後である。許可を確認するのは確定後
+        // とする。
         waitFor(() -> assertThat(events("hook.allow")).hasSize(1));
         assertThat(events("hook.call")).hasSize(1);
         assertThat(Files.readString(temporary.resolve("proxy.log"))).contains("PROXY dropped hook-status-reply");
@@ -367,6 +384,8 @@ class HostedHookReplyLossFaultGatesIT {
         // The reply is lost before the registration commits, so the first
         // admission fails and the coordinator retries the same Turn. The
         // retry must register the pinned catalog once, at its own revision.
+        // 登録をコミットする前に応答が失われたため、初回の受け入れが失敗し、コーディネーターは同じ Turn
+        // を再試行する。再試行は固定済みカタログを、そのカタログ自身のリビジョンで一度だけ登録する。
         proxy.arm(HostedSessionRelayForwardingProxy.Rule.drop(
                 (method, path, body) -> path.contains("/control")
                         && body.contains("\"kind\":\"hook-catalog\""),
@@ -384,6 +403,8 @@ class HostedHookReplyLossFaultGatesIT {
         assertThat(hookResult(session).path("outcome").asText()).isEqualTo("success");
         // The retry reuses the deterministic registration id, so a lost
         // reply leaves one settled record at the pin from the definition.
+        // 再試行は決定的に求まる同じ登録 ID を使う。応答消失後も、定義が固定した版について確定する
+        // レコードは一つである。
         List<JsonNode> registrations = HostedGateTestSupport.extensionRecords(
                 jdbc, tenant, session, "hook_registration");
         assertThat(registrations).as("hook registration records").hasSize(1);
@@ -396,6 +417,8 @@ class HostedHookReplyLossFaultGatesIT {
         // The lost reply failed the first admission: the Turn carries the
         // retry the coordinator scheduled, so a silently tolerated loss
         // would leave this at zero.
+        // 応答消失によって最初の受け入れは失敗したため、Turn にはコーディネーターが予定した再試行が記録
+        // される。消失を黙って許容しただけならこの値は 0 のままである。
         assertThat(jdbc.queryForObject("SELECT retry_count FROM ma_turn"
                 + " WHERE tenant_id = ? AND session_id = ? AND turn_id = ?",
                 Integer.class, tenant, session, turn))
@@ -425,16 +448,20 @@ class HostedHookReplyLossFaultGatesIT {
         submit(session, "FG13_HTTP_LOSS");
         // The endpoint receives the POST once and drops the reply, so the
         // worker's receipt stays unknown and the tool is never dispatched.
+        // エンドポイントは POST を一度受けて応答を送らないため、ワーカーの受領記録は結果不明のまま
+        // となり、ツールはディスパッチされない。
         waitFor(() -> {
             JsonNode execution = hookExecution(session);
             assertThat(execution.at("/run/state").asText()).isEqualTo("recovery_blocked");
             assertThat(execution.at("/run/execution").asText()).isEqualTo("outcome_unknown");
         });
         // Give a late retry the chance to land before proving none did.
+        // 再試行がなかったことを示す前に、遅れた再試行が届き得る時間を確保する。
         await().pollDelay(Duration.ofSeconds(3)).atMost(Duration.ofSeconds(5))
                 .until(() -> true);
         assertThat(hookRequests.get()).as("HTTP hook requests").isEqualTo(1);
         // The unknown receipt blocks the turn: the tool never reads the file.
+        // 結果不明の受領記録がターンをブロックするため、ツールはファイルを読まない。
         assertThat(modelRequests.toString()).doesNotContain(PROOF);
         assertThat(modelFailure.get()).isNull();
     }
@@ -446,6 +473,8 @@ class HostedHookReplyLossFaultGatesIT {
         // The reply is lost once the worker has already settled the deny:
         // only a settled reply carrying the deny decision may consume the
         // drop, so the running receipt cannot stand in for the decision.
+        // ワーカーが拒否を確定した後に応答が失われる。破棄するのは拒否判定を持つ確定済みの応答だけとし、
+        // 実行中の受領記録が判定の代わりになることを防ぐ。
         proxy.arm(HostedSessionRelayForwardingProxy.Rule.dropResponse(
                 (method, path, body) -> path.contains("/control")
                         && body.contains("\"kind\":\"hook-status\""),
@@ -457,6 +486,7 @@ class HostedHookReplyLossFaultGatesIT {
         submit(session, "FG13_DENY_LOSS");
         waitFor(() -> assertThat(events("hook.call")).hasSize(1));
         // The dropped settled reply leaves the honest unknown first.
+        // 確定済みの応答が失われた直後は、まず結果不明になる。
         waitFor(() -> {
             JsonNode execution = hookExecution(session);
             assertThat(execution.at("/run/state").asText()).isEqualTo("recovery_blocked");
@@ -465,6 +495,7 @@ class HostedHookReplyLossFaultGatesIT {
         assertThat(events("hook.deny")).hasSize(1);
         assertThat(events("hook.allow")).isEmpty();
         // A later read of the same operation returns the same decision.
+        // 後で同じ操作を読み直すと同じ判定が返る。
         String executionId = hookExecution(session).path("hookExecutionId").asText();
         HarnessSessionRef attach = attachment(spring.getBean(HarnessConnector.class), session);
         assertThat(attach).as("Session attachment").isNotNull();
@@ -493,6 +524,8 @@ class HostedHookReplyLossFaultGatesIT {
         // The failure is settled before the reply is dropped. The wrapped
         // decision is the harness's, so the rule matches the worker's raw
         // settled failure rather than the reason text it has not added yet.
+        // 応答が失われる前に失敗は確定している。判定を包むのは Harness なので、規則はまだ追加されてい
+        // ない理由文ではなく、ワーカーが返した加工前の確定済み失敗に一致させる。
         proxy.arm(HostedSessionRelayForwardingProxy.Rule.dropResponse(
                 (method, path, body) -> path.contains("/control")
                         && body.contains("\"kind\":\"hook-status\""),
@@ -504,6 +537,7 @@ class HostedHookReplyLossFaultGatesIT {
         submit(session, "FG13_FAILCLOSED_LOSS");
         waitFor(() -> assertThat(events("hook.call")).hasSize(1));
         // The dropped settled reply leaves the honest unknown first.
+        // 確定済みの応答が失われた直後は、まず結果不明になる。
         waitFor(() -> {
             JsonNode execution = hookExecution(session);
             assertThat(execution.at("/run/state").asText()).isEqualTo("recovery_blocked");
@@ -512,6 +546,7 @@ class HostedHookReplyLossFaultGatesIT {
         assertThat(events("hook.fail")).hasSize(1);
         assertThat(events("hook.allow")).isEmpty();
         // A later read of the same operation settles the wrapped failure.
+        // 後で同じ操作を読み直すと、ラップされた失敗が確定する。
         String executionId = hookExecution(session).path("hookExecutionId").asText();
         HarnessSessionRef attach = attachment(spring.getBean(HarnessConnector.class), session);
         assertThat(attach).as("Session attachment").isNotNull();
@@ -544,6 +579,8 @@ class HostedHookReplyLossFaultGatesIT {
         submit(session, "FG13_STORE_INTENT");
         // The injection fires inside the real commit transaction; the rejected
         // intent never reaches the worker and leaves no record behind.
+        // 障害は実際のコミットトランザクション内で発生する。拒否された意図はワーカーに届かず、レコードも
+        // 残らない。
         waitFor(() -> assertThat(StoreFaultGate.INSTANCE.attempts()).isGreaterThanOrEqualTo(1));
         await().pollDelay(Duration.ofSeconds(2)).atMost(Duration.ofSeconds(3))
                 .until(() -> true);
@@ -563,6 +600,8 @@ class HostedHookReplyLossFaultGatesIT {
         submit(session, "FG13_STORE_DISPATCH");
         // The dispatch commit is refused before the worker is reached, so the
         // command never runs and the intent stays retryable.
+        // ワーカーに到達する前にディスパッチのコミットが拒否されるため、コマンドは実行されず、
+        // 意図は再試行できる状態に残る。
         waitFor(() -> assertThat(StoreFaultGate.INSTANCE.attempts()).isGreaterThanOrEqualTo(1));
         await().pollDelay(Duration.ofSeconds(2)).atMost(Duration.ofSeconds(3))
                 .until(() -> true);
@@ -586,9 +625,14 @@ class HostedHookReplyLossFaultGatesIT {
         // Turn recovery-blocked rather than failed, so quiescence is the
         // end-of-attempt barrier: the read below then has to recover from
         // the receipt rather than watch the original attempt land late.
+        // ワーカーはすでに Hook を実行している。追記の再試行回数を使い切った Turn は失敗ではなく復旧
+        // ブロックになるため、処理が静止した時点をその試行の終了とする。続く読み取りは遅れて反映された
+        // 最初の試行を見ているのではなく、受領記録から復旧する必要がある。
         waitFor(() -> assertThat(StoreFaultGate.INSTANCE.attempts()).isGreaterThanOrEqualTo(1));
         // submit() returns 202 before the connector's background attach, so
         // the lookup waits for the dispatch that the fired fault proves ran.
+        // submit() はコネクターがバックグラウンドで接続する前に 202 を返す。このため照会は、設定した障害
+        // の発生によって実行が証明されるディスパッチを待つ。
         HarnessSessionRef attach = attachment(spring.getBean(HarnessConnector.class), session);
         assertThat(attach).as("Session attachment").isNotNull();
         waitFor(() -> {
@@ -605,6 +649,8 @@ class HostedHookReplyLossFaultGatesIT {
         StoreFaultGate.INSTANCE.clear();
         // A later read takes the receipt the worker still holds and commits
         // the result without a second physical call.
+        // 後の読み取りは、実処理を再び呼び出すことなく、ワーカーが保持している受領記録を使って結果を
+        // コミットする。
         waitFor(() -> {
             var status = hookStatus(session, executionId, attach);
             assertThat(status.statusCode()).as("hook status: %s", status.body()).isEqualTo(200);
@@ -631,6 +677,7 @@ class HostedHookReplyLossFaultGatesIT {
         waitFor(() -> assertThat(StoreFaultGate.INSTANCE.attempts())
                 .isGreaterThanOrEqualTo(1));
         // The commit landed; only its acknowledgement was lost.
+        // コミットは成立しており、失われたのは受領確認だけである。
         waitFor(() -> assertThat(hookExecution(session).at("/run/state")
                 .asText()).isEqualTo("settled"));
         assertThat(events("hook.call")).as("physical calls").hasSize(1);
@@ -641,6 +688,7 @@ class HostedHookReplyLossFaultGatesIT {
                 .path("hookExecutionId").asText();
         StoreFaultGate.INSTANCE.clear();
         // A later read returns the settled record without a second call.
+        // 後で読み直すと二度目の呼び出しなしに確定済みレコードが返る。
         waitFor(() -> {
             var status = hookStatus(session, executionId, attach);
             assertThat(status.statusCode())
@@ -674,6 +722,10 @@ class HostedHookReplyLossFaultGatesIT {
         // fault therefore fires exactly once; a rollback would make the retry
         // commit the dispatch again and fire it a second time. The Hook then
         // proceeds from that durable dispatch and settles.
+        // ストアクライアントが拒否されたコミットを再試行するとき、ストアはレコード処理をやり直さず
+        // コミット済みコマンドを再生する。そのため障害は一度だけ発生する。ロールバックされていたなら再
+        // 試行で再度ディスパッチをコミットして障害も二度発生する。Hook は永続済みのディスパッチから続行
+        // して確定する。
         waitFor(() -> {
             JsonNode execution = hookExecution(session);
             assertThat(execution.at("/run/state").asText())
@@ -712,6 +764,10 @@ class HostedHookReplyLossFaultGatesIT {
         // turn proceeds and reuses the durable registration. The single fault
         // is what proves the retry replayed rather than re-applied; a second
         // apply would fire it again.
+        // ストアクライアントは拒否されたコミットを同じ本体で再試行し、サーバーはストア処理の再実行では
+        // なくコミット済みコマンドを再生する。このため消失は受け入れ側に伝わらず、ターンは永続済みの登録
+        // を再利用して続行する。障害が一度だけという事実が再適用でなく再生の証拠になる。
+        // 再適用なら障害がもう一度発生する。
         waitFor(() -> assertThat(events("hook.call")).hasSize(1));
         waitFor(() -> {
             JsonNode execution = hookExecution(session);
@@ -764,9 +820,13 @@ class HostedHookReplyLossFaultGatesIT {
         // The child settled; only the PreToolUse marker's own commit is
         // refused. Quiescence is the end-of-attempt barrier, after which the
         // marker is rebuilt from the saved receipts.
+        // 子は確定済みで、拒否されるのは PreToolUse マーカー自身のコミットだけである。処理が静止した時点
+        // で試行が終わり、その後は保存された受領記録からマーカーを再構成する。
         waitFor(() -> assertThat(StoreFaultGate.INSTANCE.attempts()).isGreaterThanOrEqualTo(1));
         // submit() returns 202 before the connector's background attach, so
         // the lookup waits for the dispatch that the fired fault proves ran.
+        // submit() はコネクターがバックグラウンドで接続する前に 202 を返す。このため照会は、設定した障害
+        // の発生によって実行が証明されるディスパッチを待つ。
         HarnessSessionRef attach = attachment(spring.getBean(HarnessConnector.class), session);
         assertThat(attach).as("Session attachment").isNotNull();
         waitFor(() -> {
@@ -788,6 +848,10 @@ class HostedHookReplyLossFaultGatesIT {
         // replayable, so only a settled child proves which commit was hit.
         // hookExecution() pins hasSize(1) and the PreToolUse event, so a
         // second child cannot satisfy this on the wrong record.
+        // この確認がないと、子自身のコミットを拒否した場合にもテストが通る。どちらもマーカーは未確定で
+        // 受領記録を再生できるため、拒否したコミットを区別できるのは確定済みの子だけである。
+        // hookExecution() は hasSize(1) と PreToolUse イベントを確認するので、別のレコード上の二番目の子
+        // で誤って成立することもない。
         assertThat(hookExecution(session).path("resultRef").isNull()).as("child settled before the marker").isFalse();
         String occurrenceId = marker.path("hookExecutionId").asText();
         StoreFaultGate.INSTANCE.clear();
@@ -1037,6 +1101,8 @@ class HostedHookReplyLossFaultGatesIT {
     // Test-only: replaces the record store bean with the faulting wrapper.
     // The store's own constructor wiring is unchanged, so every commit still
     // runs in the real transaction.
+    // テスト専用に、レコードストアの Bean を障害を起こすラッパーで置き換える。ストアのコンストラクター
+    // への依存注入は従来どおりなので、すべてのコミットは実際のトランザクション内で実行される。
     @Configuration(proxyBeanMethods = false)
     static class StoreFaultConfiguration {
         @Bean

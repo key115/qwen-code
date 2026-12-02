@@ -53,6 +53,11 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
  * as projected-shaped rows whose bytes were never published — the retired
  * state retention produces. Listing, ordering, visibility, admission, and
  * cursor behavior are asserted through the mounted WebShell route.
+ *
+ * 実際に投影された行を通してワークスペースの成果物ページを検証する。フィクスチャの session-1
+ * の成果物は利用可能なままにし、ほかのセッションにはバイト列を公開していない投影形式の行を用意
+ * する。これは保持処理による退役後の状態である。マウント済み WebShell のルートを通し、一覧、
+ * 順序、可視性、受付、カーソルの動作を確認する。
  */
 class ManagedWorkspaceArtifactApiIntegrationTest {
     private static final ObjectMapper JSON = new ObjectMapper();
@@ -134,6 +139,8 @@ class ManagedWorkspaceArtifactApiIntegrationTest {
                 .andReturn().getResponse();
         // The filter pre-sets no-store and the controller's noStore() replaces
         // it (setHeader semantics on both sides): exactly one value.
+        // フィルターが先に no-store を設定し、コントローラーの noStore() が置き換える。どちらも
+        // setHeader と同じ動作なので、値はちょうど 1 つになる。
         assertThat(response.getHeaders("Cache-Control")).containsExactly("no-store");
         return JSON.readTree(response.getContentAsString());
     }
@@ -162,6 +169,10 @@ class ManagedWorkspaceArtifactApiIntegrationTest {
      * cloning the fixture's real operation and artifact rows and rewriting
      * their identities. The clone has no publication receipt, so the reader
      * reports it unavailable — the state retention leaves behind.
+     *
+     * フィクスチャの実在する操作行と成果物行を複製して識別情報を書き換え、投影形式の標準出力成果物
+     * 1 件を持つセッションを作る。この複製には公開の受領記録がないため、読み取り元は利用不能と報告
+     * する。保持処理後に残る状態に対応する。
      */
     private String seedArtifactSession(String sessionId, String workspaceId, String status,
             boolean ownerOnly, String ownerActor, String sessionKind, String operationWorkspaceId)
@@ -295,6 +306,7 @@ class ManagedWorkspaceArtifactApiIntegrationTest {
         String late = seedArtifactSession("session-late", WORKSPACE, "ACTIVE", false, null, "PUBLIC", WORKSPACE);
 
         // An id upper bound does not freeze visibility or availability.
+        // ID に上限を設けても、可視性や可用性が固定されるわけではない。
         fixture.jdbc().update("UPDATE ma_operation SET state = 'READY' WHERE operation_id = ?",
                 "result-session-pending");
         fixture.jdbc().update("UPDATE ma_session SET owner_only = 0 WHERE tenant_id = ? AND session_id = ?",
@@ -376,6 +388,8 @@ class ManagedWorkspaceArtifactApiIntegrationTest {
                 .andExpect(jsonPath("$.error.code").value("workspace_not_found"));
         // Admission outranks input validation: an invalid limit or cursor
         // never reaches the validator for a refused actor.
+        // 受付判定は入力検証より先に行う。拒否される主体の要求では、不正な上限値やカーソルがバリデーター
+        // に到達しない。
         mvc.perform(query("stranger", body(null, 0)))
                 .andExpect(status().isNotFound())
                 .andExpect(jsonPath("$.error.code").value("workspace_not_found"));
@@ -396,6 +410,7 @@ class ManagedWorkspaceArtifactApiIntegrationTest {
         String foreign = seedArtifactSession("tenant-2", "session-foreign", WORKSPACE, "ACTIVE",
                 false, null, "PUBLIC", WORKSPACE, "READY");
         // Positive control: the row is visible inside its own tenant.
+        // 正常な対照例として、同じテナントからはこの行が見えることを確認する。
         var own = JSON.readTree(mvc.perform(query("tenant-2", "reader", body(null, null)))
                 .andExpect(status().isOk()).andReturn().getResponse().getContentAsString());
         assertThat(ids(own)).containsExactly(foreign);
@@ -457,6 +472,11 @@ class ManagedWorkspaceArtifactApiIntegrationTest {
         // guard (the sibling field stays in range so dropping either guard
         // would answer 200 with an empty page, not trip a range disjunct);
         // a negative before with a valid watermark reaches before < 0.
+        // ガードを個別に確認する。v=2 の 6 フィールドのカーソルはバージョン検査まで到達する。
+        // 上の余分なフィールドを持つケースは先にサイズ検査で拒否される。watermark と before をそれぞれ
+        // 単独で数値以外にすると、他方は範囲内なので、それぞれの canConvertToLong に到達する。
+        // そのガードがなくなれば範囲検査にかからず、空ページを 200 で返してしまう。有効な watermark
+        // に対して負の before を与えた場合は、before が 0 未満かどうかの検査まで進む。
         invalid.add(Base64.getUrlEncoder().withoutPadding().encodeToString(
                 JSON.createObjectNode().put("v", 2).put("tenant", TENANT).put("actor", "reader")
                         .put("workspace", WORKSPACE).put("watermark", 10).put("before", 5)
@@ -485,6 +505,8 @@ class ManagedWorkspaceArtifactApiIntegrationTest {
         // The bare body is rejected by the workspace constraint before
         // cursor parsing; a null cursor with a valid workspace is the first
         // page, not an error.
+        // 本文だけではカーソル解析前にワークスペース制約で拒否する。一方、有効なワークスペースと null
+        // のカーソルは最初のページを意味し、エラーにはならない。
         mvc.perform(query("reader", "{\"cursor\":null}"))
                 .andExpect(status().isBadRequest());
         mvc.perform(query("reader", "{\"workspaceId\":\"" + WORKSPACE + "\",\"cursor\":null}"))
@@ -509,6 +531,8 @@ class ManagedWorkspaceArtifactApiIntegrationTest {
         // Admission admits both requests; only the second request's
         // re-check (triggered by its unavailable row) refuses. doReturn,
         // not when: stubbing a spy via when() would itself invoke canRead.
+        // 両方の要求が受付を通り、2 番目の要求だけが利用不能な行により再確認されて拒否される。スパイに
+        // when() を使うとスタブの設定自体が canRead を呼ぶため、doReturn を使う。
         doReturn(true, true, false).when(registry).canRead(TENANT, "reader", WORKSPACE);
         var sessions = new ManagedAgentService(fixture.sessions(), new RequestDigests(),
                 mock(HarnessCoordinator.class), mock(HarnessConnector.class), registry,
@@ -518,10 +542,13 @@ class ManagedWorkspaceArtifactApiIntegrationTest {
         // Available rows only: the single admission check admits the page,
         // and no re-check fires — an unconditional re-check would consume a
         // second stub value here and fail this count.
+        // 利用可能な行しかない場合、受付時の 1 回の検査でページを許可し、再確認は実行しない。
+        // 無条件に再確認すればスタブの 2 番目の値を消費し、この回数の検査が失敗する。
         guarded.perform(query("reader", body(null, null))).andExpect(status().isOk());
         verify(registry, times(1)).canRead(TENANT, "reader", WORKSPACE);
         seedArtifactSession("session-2", WORKSPACE, "ACTIVE", false, null, "PUBLIC", WORKSPACE);
         // An unavailable row triggers the re-check, which now refuses.
+        // 利用不能な行が再確認の契機となり、今度は拒否される。
         guarded.perform(query("reader", body(null, null)))
                 .andExpect(status().isNotFound())
                 .andExpect(jsonPath("$.error.code").value("workspace_not_found"));
@@ -594,6 +621,10 @@ class ManagedWorkspaceArtifactApiIntegrationTest {
         // database and returns each column once per database. A decoy schema
         // carrying the same index name reproduces that condition on any host;
         // the read must scope to this test's own catalog and schema.
+        // CI の全構成テストでは 1 台の MySQL サーバーが複数のデータベースを提供する。
+        // スコープを指定しない getIndexInfo(null, null, ...) は各データベースの ma_operation に一致し、
+        // 列情報がデータベースごとに重複する。同名のインデックスがある別スキーマを用意して、どのホスト
+        // でもこの状態を検証する。読み取り範囲はこのテスト自身のカタログとスキーマに絞る必要がある。
         var decoy = "decoy_" + java.util.UUID.randomUUID().toString().replace("-", "");
         boolean mysql;
         try (var connection = fixture.jdbc().getDataSource().getConnection()) {

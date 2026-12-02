@@ -18,7 +18,7 @@ describe('useLoadingIndicator', () => {
   });
 
   afterEach(() => {
-    vi.useRealTimers(); // Restore real timers after each test
+    vi.useRealTimers(); // Restore real timers after each test（各テストの終了後に実際のタイマーへ戻します。）
     act(() => vi.runOnlyPendingTimers);
     vi.restoreAllMocks();
   });
@@ -65,9 +65,12 @@ describe('useLoadingIndicator', () => {
     expect(result.current.currentLoadingPhrase).toBe(
       'Waiting for user confirmation...',
     );
-    expect(result.current.elapsedTime).toBe(60); // Elapsed time should be retained
+    expect(result.current.elapsedTime).toBe(60); // Elapsed time should be retained（経過時間が保持されるはずです。）
 
     // Timer should not advance further
+    //
+    // 日本語
+    // タイマーはそれ以上進まないはずです。
     await act(async () => {
       await vi.advanceTimersByTimeAsync(2000);
     });

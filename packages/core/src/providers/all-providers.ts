@@ -26,6 +26,9 @@ import { modelscopeProvider } from './presets/modelscope.js';
 import { customProvider } from './presets/custom-provider.js';
 
 // Re-export all providers
+//
+// 日本語
+// 全プロバイダーを再エクスポートします。
 export {
   qwencloudTokenPlanProvider,
   qwencloudStandardProvider,
@@ -51,11 +54,19 @@ export {
 // ---------------------------------------------------------------------------
 // Provider Registry
 // ---------------------------------------------------------------------------
+//
+// 日本語
+// プロバイダーのレジストリ
 
-/** All known providers, in display order. */
+/** All known providers, in display order. （既知のプロバイダーを表示順に並べます。） */
 // Adding a provider that reads credentials from a new env key? Also add that
 // key to the no-AK gate's cleared-env list in .github/workflows/ci.yml and to
 // scripts/tests/no-ak-integration-ci.test.js, or the gate can leak runner creds.
+//
+// 日本語
+// 新しい環境変数から認証情報を読むプロバイダーを追加するときは、
+// .github/workflows/ci.yml の API キーを使わない判定で消去する環境変数の一覧と、
+// scripts/tests/no-ak-integration-ci.test.js にそのキーを追加します。追加しないと CI 実行環境の認証情報が漏れるおそれがあります。
 export const ALL_PROVIDERS: readonly ProviderConfig[] = [
   qwencloudTokenPlanProvider,
   qwencloudStandardProvider,
@@ -74,7 +85,7 @@ export const ALL_PROVIDERS: readonly ProviderConfig[] = [
   customProvider,
 ];
 
-/** Providers grouped by uiGroup. */
+/** Providers grouped by uiGroup. （プロバイダーを uiGroup ごとにまとめます。） */
 export const QWENCLOUD_PROVIDERS = ALL_PROVIDERS.filter(
   (p) => p.uiGroup === 'qwencloud',
 );
@@ -89,7 +100,7 @@ export function findProviderById(id: string): ProviderConfig | undefined {
   return ALL_PROVIDERS.find((p) => p.id === id);
 }
 
-/** Find a provider by model credentials (baseUrl + envKey). */
+/** Find a provider by model credentials (baseUrl + envKey). （モデルの認証情報（baseUrl と envKey）に対応するプロバイダーを探します。） */
 export function findProviderByCredentials(
   baseUrl: string | undefined,
   envKey: string | undefined,
@@ -99,7 +110,7 @@ export function findProviderByCredentials(
   );
 }
 
-/** All known provider base URLs (for preconnect, validation, etc.). */
+/** All known provider base URLs (for preconnect, validation, etc.). （既知のプロバイダーのすべてのベース URL です。事前接続や検証などに使います。） */
 export function getAllProviderBaseUrls(): string[] {
   return ALL_PROVIDERS.flatMap((p) => {
     if (typeof p.baseUrl === 'string') return [p.baseUrl];

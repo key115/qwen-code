@@ -131,6 +131,7 @@ class HostedConcurrentTurnBurstMySqlIT {
     @AfterEach
     void endOwedWork() {
         // A round that settled matches nothing.
+        // すでに確定したラウンドに一致する対象はない。
         for (String tenant : tenants) {
             jdbc.update("UPDATE ma_turn SET status = 'FAILED'"
                     + " WHERE tenant_id = ? AND status NOT IN"
@@ -467,6 +468,8 @@ class HostedConcurrentTurnBurstMySqlIT {
     // A Hosted Harness that behaves like the report's instantly-answered
     // model: every Turn streams DELTAS_PER_TURN text chunks and a
     // turn_complete with no delay.
+    // 報告で応答が即座に返ったモデルと同じ動作をする Hosted Harness。各 Turn は待ち時間なしで
+    // DELTAS_PER_TURN 個のテキストチャンクと turn_complete をストリーミングする。
     static final class BurstHarness implements HarnessConnector {
         static final String BOOT_ID = UUID.randomUUID().toString();
         private final Map<String, String> promptIds =

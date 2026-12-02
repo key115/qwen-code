@@ -7,6 +7,8 @@
 // `qwen autofix-pr status`: what each watch of this clone recorded, read from
 // its files alone — no lock and no GitHub call — so `/autofix-pr status` and
 // `/autofix-pr resume` see every watch, whichever session owns it.
+// qwen autofix-pr status は各監視が記録した状態を、ロックも GitHub への問い合わせも使わずクローン内のファイルだけから読む。
+// /autofix-pr status と /autofix-pr resume は所有セッションを問わずすべての監視を確認できる。
 
 import { existsSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
@@ -49,43 +51,68 @@ export interface WatchStatus {
   pushes: number;
   maxPushes: number;
   /** The session that owns the watch; '' when prepared outside one. */
+  // 監視を所有するセッション。
+  // セッション外で準備された場合は空文字列。
   session: string;
   /** When `prepare` made the watch, or null for one from before it said. */
+  // prepare が監視を作った時刻。
+  // この時刻の記録に対応する前に作ったものは null。
   preparedAt: string | null;
   thisSession: boolean;
   /** The last run of the watch's own gate (one with its session) that read
    * the PR, or null before the first. */
+  // この監視のセッションで動く gate が最後に PR を読んだ時刻。
+  // 初回の前は null。
   lastCheck: string | null;
   /** `lastCheck` is within two of the watch's intervals: a gate, of this
    * session or another, is likely still running. */
+  // lastCheck が監視間隔の2回分以内なら、このセッションまたは別のセッションの gate がまだ動いている可能性が高い。
   checkedRecently: boolean;
   /** The last round's prepared snapshot, or null before the first. */
+  // 直近の周期で準備したスナップショット。
+  // 初回の前は null。
   lastRound: string | null;
   /** The PR was merged or closed when the gate last read it, and the watch
    * was not cleaned up. As of `lastCheck`: the PR may have been reopened. */
+  // gate が最後に PR を読んだ時点でマージ済みかクローズ済みだが、監視は後片付けされていないことを示す。
+  // lastCheck 時点の情報なので、その後再開している可能性がある。
   stopped: 'merged' | 'closed' | null;
   /** The scheduled task `schedule` recorded; null for `--once`. */
+  // schedule が記録した定期タスク。
+  // --once の場合は null。
   watch: AutofixPrWatchOptions | null;
   /** A `cleanup` that kept the worktree ended the watch: when and why. */
+  // 作業ツリーを残して cleanup が監視を終了した日時と理由。
   ended: { at: string; reason: string } | null;
   needsHuman: NeedsHumanItem[];
   worktreePath: string;
   worktreeExists: boolean;
   /** `prepare --in-place`: the watch fixes in the user's own checkout
    * (`worktreePath`), so `worktreeWork` is what that checkout holds. */
+  // prepare --in-place では利用者自身のチェックアウト worktreePath で修正する。
+  // worktreeWork はそのチェックアウトにある作業を示す。
   inPlace: boolean;
   /** Every git directory a command in the worktree reads — its own and
    * each checked-out submodule's — is one the clone keeps, outside the
    * worktree; read from the files (Section 6.12 of the design). */
+  // 作業ツリー内のコマンドが参照するすべての Git ディレクトリ（作業ツリー自身とチェックアウト済みの各サブモジュール）が、そのツリーの外でクローン自身の管理下にあるかをファイルから確認する。
+  // 設計の第6.12節を参照。
   gitTrusted: boolean;
   /** What the worktree (or its branch) holds that the PR does not, as
    * `cleanup` judges it without asking the remote, or null. A round that
    * starts on it discards it. */
+  // 作業ツリーまたはそのブランチにあり、PR にない作業。
+  // リモートには問い合わせず cleanup と同じ基準で判定し、なければ null。
+  // ここから周期を開始するとその作業は破棄される。
   worktreeWork: string | null;
   /** The attempt of a fix agent run in the background, or null: while
    * `fresh` it has not ended — its agent works in the worktree, or has
    * ended (finished or stopped) and the round may still claim it — and the
    * round's helpers refuse; otherwise its session left it behind (Section 6.14). */
+  // バックグラウンドの修正エージェントの試行。
+  // なければ null。
+  // fresh の間は、エージェントが作業中か、完了・停止後に周期がまだ結果を引き取れる状態なので、周期のヘルパーは拒否する。
+  // それ以外ならセッションが残していった試行（第6.14節）。
   fix: {
     attempt: string | null;
     startedAt: string | null;
@@ -95,13 +122,16 @@ export interface WatchStatus {
 
 export interface StatusOutcome {
   /** When this was read, for comparing `lastCheck` with. */
+  // lastCheck と比較する、今回の読み取り時刻。
   now: string;
   watches: WatchStatus[];
   /** State files that could not be read, with the reason. */
+  // 読み取れなかった状態ファイルと、その理由。
   unreadable?: Array<{ pr: number; error: string }>;
 }
 
 // The name `autofixPrPaths` gives it: no leading zero.
+// autofixPrPaths が付ける名前には先頭のゼロがない。
 const STATE_FILE_RE = /^autofix-pr-([1-9]\d*)-state\.json$/;
 
 /** The gate cursor of this watch, or null. The cursor outlives a watch
@@ -109,6 +139,10 @@ const STATE_FILE_RE = /^autofix-pr-([1-9]\d*)-state\.json$/;
  * number, or what the gate saw before this watch was prepared — a PR
  * closed then, and reopened since; one that cannot be read says nothing
  * about the watch. */
+// この監視の gate カーソル。
+// なければ null。
+// cleanup が残すため監視より長く存続し、別のリポジトリにある同じ番号の PR のものや、今回の監視の準備前（当時は閉じていて後で再び開いたなど）の情報の場合がある。
+// 読めなければ監視状態の判断に使えない。
 function cursorOf(
   path: string,
   state: { host: string; owner: string; repo: string; preparedAt?: string },
@@ -157,21 +191,32 @@ function modifiedAt(path: string): string | null {
 export function runStatus(args: {
   pr?: number;
   /** false skips `worktreeWork` (null), a git scan of the worktree. */
+  // false なら git で作業ツリーを走査する worktreeWork を省略し、null にする。
   work?: boolean;
   /** false runs no git command at all: `worktreeWork` is null and
    * `gitTrusted` false, unchecked. The daemon's listing runs on its own
    * thread, where a git command that hangs would hold every request. */
+  // false なら git コマンドを一切実行しない。
+  // worktreeWork は null、gitTrusted は未確認の false。
+  // デーモンの一覧は自身のスレッドで実行するため、git が止まると全要求が止まる。
   git?: boolean;
   /** Scan only this worktree's `.qwen/tmp`, not the whole clone. By default
    * every worktree of the clone is scanned, so a watch is found whichever of
    * them holds it. */
+  // クローン全体ではなく、この作業ツリーの .qwen/tmp だけを走査する。
+  // 既定ではクローンの全作業ツリーを調べ、どこにあっても監視を見つけられる。
   root?: string;
   /** Scan exactly these worktrees' `.qwen/tmp`, running no git command to
    * find them: the daemon enumerates the clone's worktrees itself, on its
    * own short timeout, and passes them here. Takes precedence over `root`. */
+  // 指定した作業ツリーの .qwen/tmp だけを走査し、列挙のための git コマンドは呼ばない。
+  // デーモン自身が短い制限時間で作業ツリーを列挙し、ここに渡す。
+  // root より優先される。
   roots?: string[];
   /** Whose watches are `thisSession`: by default, the session this runs in
    * (`QWEN_CODE_SESSION_ID`); null for none. */
+  // どの監視を thisSession とするかを指定する。
+  // 既定は実行中のセッション（QWEN_CODE_SESSION_ID）で、null は該当なし。
   session?: string | null;
 }): StatusOutcome {
   if (args.pr !== undefined) assertPositiveInteger(args.pr, 'PR number');
@@ -181,11 +226,16 @@ export function runStatus(args: {
   // Only genuine, non-nested worktrees of this clone are read: a watch
   // worktree's own `.qwen/tmp` or a foreign repository at a stale entry must
   // not forge a watch.
+  // このクローン自身に属し、他の監視の下に入れ子になっていない作業ツリーだけを読む。
+  // 監視用作業ツリー内の .qwen/tmp や、古い記録のパスにある別のリポジトリを正当な監視として扱わない。
   const scanRoots = vouchedScanRoots(roots);
   const primary = scanRoots[0];
   // The worktree whose `.qwen/tmp` holds each PR's state. Git forbids one
   // branch in two worktrees, so a PR's watch lives in at most one; a stale
   // state file left in another loses to the one with a live worktree.
+  // PR ごとの状態を .qwen/tmp に格納している作業ツリー。
+  // git は同じブランチを2つの作業ツリーで同時に使えないので、1つの PR の監視は最大1か所にある。
+  // 別の場所に残った古い状態より、実在する作業ツリーの側を選ぶ。
   const rootByPr = new Map<number, string>();
   for (const root of scanRoots) {
     const tmp = join(root, '.qwen', 'tmp');
@@ -203,6 +253,9 @@ export function runStatus(args: {
       // regular file or inaccessible (ENOTDIR/EACCES); that root holds no
       // readable watch, and one bad sibling must not abort the listing of
       // every other worktree's watches (a 500 for the whole clone via daemon).
+      // 主ルートの読み取り失敗は空の一覧と区別し、診断として報告する。
+      // 別の作業ツリーの .qwen/tmp が通常ファイルかアクセス不能（ENOTDIR/EACCES）なら、そのルートに読める監視がないとして扱う。
+      // 1件の問題で他の全作業ツリーの一覧まで失敗し、デーモンからクローン全体に 500 を返さないようにする。
       if (root === primary) throw err;
       continue;
     }
@@ -235,6 +288,7 @@ export function runStatus(args: {
       const state = readState(paths.statePath);
       if (!state) continue;
       // Every helper finds a watch by its file's number.
+      // どのヘルパーも、ファイルの番号から監視を特定する。
       if (state.prNumber !== pr) {
         throw new Error(
           `${paths.statePath} is the state of PR #${state.prNumber}`,
@@ -264,6 +318,7 @@ export function runStatus(args: {
           lastCheck !== null &&
           now - Date.parse(lastCheck) < 2 * every * 60_000,
         // A claimed attempt took its round's snapshot.
+        // 引き取り済みの試行は、その周期のスナップショットを取得した。
         lastRound: latest(
           modifiedAt(paths.snapshotPath),
           modifiedAt(fixSnapshotPath(paths, pr)),
@@ -275,6 +330,8 @@ export function runStatus(args: {
         // The recorded path goes stale when the clone moves; this one does
         // not — except an in-place watch's, which is the user's checkout
         // the state names, not a path the PR number derives.
+        // クローンの場所が変わると記録のパスは古くなるが、ここで求めるパスは引き続き使える。
+        // ただし in-place の場合は PR 番号から導かず、状態が指す利用者自身のチェックアウトを使う。
         worktreePath: watchPaths.worktreePath,
         worktreeExists: existsSync(watchPaths.worktreePath),
         inPlace: state.inPlace === true,
@@ -282,6 +339,9 @@ export function runStatus(args: {
         // to a discovered worktree whose `.git` a round's code could rewrite.
         // Only asked when git checks run — the daemon's `git: false` listing
         // runs no git.
+        // 信頼の基準は監視に記録された元のクローン。
+        // 発見した作業ツリーの .git が周期内のコードで変更され得るため、そちらを基準にしない。
+        // Git の検証を行う場合だけ参照し、デーモンの git: false の一覧では git を実行しない。
         gitTrusted:
           args.git !== false &&
           existsSync(watchPaths.worktreePath) &&
@@ -309,6 +369,7 @@ export function runStatus(args: {
       (outcome.unreadable ??= []).push({
         pr,
         // Whatever went wrong, it names the file and the way out.
+        // 何が失敗しても、対象のファイルと復旧方法を示す。
         error: message.includes('cleanup')
           ? message
           : `${paths.statePath}: ${message}; \`qwen autofix-pr cleanup ${pr} --force\` discards it.`,

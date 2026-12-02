@@ -7,5 +7,6 @@ import static com.alibaba.acp.sdk.protocol.agent.response.AuthenticateResponse.A
 public class AuthenticateResponse extends Response<AuthenticateResponseResult> {
     public static class AuthenticateResponseResult {
         // Empty result class as per schema
+        // スキーマでフィールドが定義されていない結果を表すクラス。
     }
 }

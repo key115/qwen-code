@@ -23,6 +23,9 @@ import {
 
 const TIMEOUT_ENV = 'QWEN_CODE_API_TIMEOUT_MS';
 // Every original input spells out cli/settings/env; they default to {} here.
+//
+// 日本語
+// 元の入力はすべて cli、settings、env を明示しています。ここではそれらの既定値を {} にします。
 const resolve = (input: Partial<ModelConfigSourcesInput> = {}) =>
   resolveModelConfig({
     authType: AuthType.USE_OPENAI,
@@ -37,6 +40,10 @@ const oauthTimeout = (value: string) =>
   oauth({ env: { QWEN_CODE_API_TIMEOUT_MS: value } });
 // OpenAI keyed by OPENAI_API_KEY with QWEN_CODE_API_TIMEOUT_MS=`value`, over
 // settings.generationConfig.timeout when `settingsTimeout` is given.
+//
+// 日本語
+// OPENAI_API_KEY を使う OpenAI の設定で、QWEN_CODE_API_TIMEOUT_MS に `value` を指定します。
+// `settingsTimeout` が指定されていれば、環境変数の値は settings.generationConfig.timeout より優先されます。
 const withEnvTimeout = (value: string, settingsTimeout?: number) =>
   resolve({
     settings: {
@@ -48,6 +55,9 @@ const withEnvTimeout = (value: string, settingsTimeout?: number) =>
     env: { OPENAI_API_KEY: 'key', QWEN_CODE_API_TIMEOUT_MS: value },
   });
 // OpenAI modelProvider whose key comes from env MY_KEY.
+//
+// 日本語
+// 環境変数 MY_KEY からキーを取得する OpenAI の modelProvider です。
 const provider = (generationConfig: ModelGenerationConfig) => ({
   id: 'model',
   name: 'Model',
@@ -62,6 +72,9 @@ const oauthProvider = (generationConfig: ModelGenerationConfig) => ({
   generationConfig,
 });
 // Model supplied only via OPENAI_MODEL (no modelProviders entry).
+//
+// 日本語
+// モデルは OPENAI_MODEL だけで指定し、modelProviders には項目がありません。
 const envOnly = (
   model: string,
   generationConfig?: Partial<ContentGeneratorConfig>,
@@ -75,6 +88,9 @@ const envOnly = (
     },
   });
 // Asserts each value on result.config and that every one came from `kind`.
+//
+// 日本語
+// result.config の各値と、それぞれの出所が `kind` であることを検証します。
 const expectFrom = (
   result: ModelConfigResolutionResult,
   kind: string,
@@ -86,6 +102,9 @@ const expectFrom = (
   }
 };
 // Asserts the timeout, plus its source kind / envKey when given.
+//
+// 日本語
+// タイムアウトと、指定されていれば出所の kind や envKey を検証します。
 const expectTimeout = (
   result: ModelConfigResolutionResult,
   timeout: number | undefined,
@@ -146,6 +165,9 @@ describe('modelConfigResolver', () => {
 
       it('uses default model when nothing provided', () => {
         // need key to be valid
+        //
+        // 日本語
+        // キーが有効である必要があります。
         const result = resolve({ env: { OPENAI_API_KEY: 'some-key' } });
 
         expectFrom(result, 'default', { model: MAINLINE_CODER_MODEL });
@@ -364,6 +386,9 @@ describe('modelConfigResolver', () => {
       });
 
       // [title, env value, settings timeout, expected timeout, kind, envKey]
+      //
+      // 日本語
+      // 各行はタイトル、環境変数の値、設定のタイムアウト、期待するタイムアウト、kind、envKey の順です。
       it.each<[string, string, number | undefined, number, string, string?]>([
         [
           'QWEN_CODE_API_TIMEOUT_MS env var overrides settings timeout',
@@ -374,6 +399,9 @@ describe('modelConfigResolver', () => {
           TIMEOUT_ENV,
         ],
         // Should fall back to settings value
+        //
+        // 日本語
+        // 設定ファイルの値にフォールバックする必要があります。
         [
           'ignores invalid QWEN_CODE_API_TIMEOUT_MS values',
           'invalid',
@@ -382,6 +410,9 @@ describe('modelConfigResolver', () => {
           'settings',
         ],
         // 0 is a valid disable sentinel; env overrides settings.
+        //
+        // 日本語
+        // 0 はタイムアウト無効を表す有効な値で、環境変数は設定ファイルより優先されます。
         [
           'accepts zero QWEN_CODE_API_TIMEOUT_MS and overrides settings (disables timeout downstream)',
           '0',
@@ -424,6 +455,9 @@ describe('modelConfigResolver', () => {
         });
 
         // modelProvider > env: modelProvider timeout should win
+        //
+        // 日本語
+        // modelProvider の指定は環境変数より優先されるため、そのタイムアウトを使います。
         expectTimeout(result, 60000, 'modelProviders');
       });
 
@@ -444,6 +478,10 @@ describe('modelConfigResolver', () => {
 
         // timeout is undefined here; DEFAULT_TIMEOUT (120000) is applied in
         // the provider's buildClient() when timeout is not set.
+        //
+        // 日本語
+        // ここで timeout は undefined です。指定されていない場合は、プロバイダーの
+        // buildClient() が DEFAULT_TIMEOUT（120000）を適用します。
         expect(result.config.timeout).toBeUndefined();
       });
 
@@ -463,10 +501,17 @@ describe('modelConfigResolver', () => {
       it('env var actually changes resolved timeout value', () => {
         // Integration-style test: proves the env var flows through to the
         // resolved config (the env value, not the settings value).
+        //
+        // 日本語
+        // 結合テストに近い形で、環境変数の値が解決済みの設定に届くことを確認します。
+        // その値は設定ファイルの値より優先されます。
         const result = withEnvTimeout('900000', 30000);
 
         expectTimeout(result, 900000, 'env', TIMEOUT_ENV);
         // Prove it would be used by the client (default.ts:48 reads config.timeout)
+        //
+        // 日本語
+        // クライアントが使う値であることも確認します。default.ts の48行目が config.timeout を読み取ります。
         const clientTimeout = result.config.timeout;
         expect(clientTimeout).toBe(900000);
       });
@@ -536,6 +581,9 @@ describe('modelConfigResolver', () => {
         model: 'claude-3',
         apiKey: 'key',
         // missing baseUrl
+        //
+        // 日本語
+        // baseUrl の指定なし
       });
 
       expect(result.valid).toBe(false);
@@ -548,6 +596,9 @@ describe('modelConfigResolver', () => {
           authType: AuthType.USE_OPENAI,
           model: 'my-model',
           // missing apiKey
+          //
+          // 日本語
+          // apiKey の指定なし
         },
         true, // isStrictModelProvider
       );
@@ -562,6 +613,10 @@ describe('modelConfigResolver', () => {
     it('[Regression] OAuth path must apply QWEN_CODE_API_TIMEOUT_MS (was broken before fix #3629)', () => {
       // Guards against the original bug where resolveQwenOAuthConfig()
       // returned before applying the env override.
+      //
+      // 日本語
+      // resolveQwenOAuthConfig() が環境変数の上書きを適用する前に
+      // 戻っていた元の不具合を、テストで防ぎます。
       const result = oauthTimeout('45000');
 
       expect(result.sources['timeout']).toBeDefined();
@@ -589,6 +644,9 @@ describe('modelConfigResolver', () => {
 
     it('[Regression] refactor must not alter precedence: env > settings', () => {
       // env must override settings
+      //
+      // 日本語
+      // 環境変数が設定ファイルの値を上書きする必要があります。
       expectTimeout(withEnvTimeout('900000', 30000), 900000, 'env');
     });
   });
@@ -640,6 +698,14 @@ describe('modelConfigResolver', () => {
     // option is readable in the provider but unsettable by a user. These go
     // through resolveModelConfig rather than injecting the getter, which is
     // the path that was broken.
+    //
+    // 日本語
+    // DashScope プロバイダーは、解決済みの ContentGeneratorConfig から
+    // enableRequestMetadata を読み取ります。そのフィールドが
+    // MODEL_GENERATION_CONFIG_FIELDS になければ、解決処理は通知せずに除外します。
+    // その場合、プロバイダーはオプションを読めても、ユーザーは設定できません。
+    // 不具合があった経路を確認するため、ゲッターを差し替えず
+    // resolveModelConfig を通します。
     const viaDashScope = (
       model: string,
       generationConfig?: Partial<ContentGeneratorConfig>,
@@ -701,6 +767,17 @@ describe('modelConfigResolver', () => {
       // modelRegistry.ts) and the modelsConfig path
       // (applyResolvedModelDefaults) both call defaultModalities() when
       // generationConfig.modalities is undefined.
+      //
+      // 日本語
+      // #4219 を再現します。モデルを OPENAI_MODEL だけで渡した場合、
+      // modelProviders の項目がありません。resolveGenerationConfig() は
+      // MODEL_GENERATION_CONFIG_FIELDS を走査しても defaultModalities() を呼ばなかったため、
+      // config.modalities が undefined のままで、モデルが画像に対応しているにもかかわらず、
+      // 画像の添付を "Unsupported <modality>" として除外していました。
+      // modelRegistry の経路（modelRegistry.ts の resolveModelConfig）と
+      // modelsConfig の経路（applyResolvedModelDefaults）は、
+      // generationConfig.modalities が undefined の場合に
+      // どちらも defaultModalities() を呼びます。
       const result = envOnly('qwen3.6-35b-a3b');
 
       expect(result.config.model).toBe('qwen3.6-35b-a3b');
@@ -709,6 +786,12 @@ describe('modelConfigResolver', () => {
       // video: true }; the env-var-only path must auto-detect it just as the
       // modelProviders path does (modelsConfig.ts applyResolvedModelDefaults()
       // lines 791-797).
+      //
+      // 日本語
+      // modalityDefaults.ts は qwen3.6-35b のパターンを { image: true, video: true } に対応付けます。
+      // 環境変数だけの経路も、
+      // modelProviders の経路と同様に、その値を自動検出する必要があります。
+      // modelsConfig.ts の applyResolvedModelDefaults() の791〜797行目を参照してください。
       expect(result.config.modalities).toBeDefined();
       expect(result.config.modalities?.image).toBe(true);
       expect(result.config.modalities?.video).toBe(true);
@@ -720,6 +803,12 @@ describe('modelConfigResolver', () => {
       // unknown model patterns, never undefined, so env-var-only setups never
       // re-expose `modalities === undefined` for downstream consumers to
       // misinterpret as "unresolved" (issue #4219).
+      //
+      // 日本語
+      // defaultModalities() が未知のモデルのパターンに {}（テキスト専用）を返し、
+      // undefined を返さないことを検証します。環境変数だけの設定でも
+      // `modalities === undefined` が後続処理へ渡り、
+      // 「未解決」と誤解されることはありません（#4219）。
       const result = envOnly('some-unknown-model-xyz');
 
       expect(result.config.modalities).toEqual({});
@@ -734,6 +823,15 @@ describe('modelConfigResolver', () => {
       // because the OAuth coder-model now supports vision (see warning text at
       // modelConfigResolver.ts ~L330). This pins that down so a future edit to
       // MODALITY_PATTERNS doesn't silently regress OAuth.
+      //
+      // 日本語
+      // resolveGenerationConfig は Qwen OAuth の経路でも使います。
+      // その経路は解決済みの OAuth モデル（既定は DEFAULT_QWEN_MODEL の
+      // 'coder-model'）を modelId として渡すため、モダリティーのフォールバックがここでも働きます。
+      // modalityDefaults.ts は /^coder-model$/ を { image: true, video: true } に対応付けます。
+      // OAuth の coder-model は画像入力に対応したためです。
+      // modelConfigResolver.ts の330行目前後の警告を参照してください。対応を検証し、今後
+      // MODALITY_PATTERNS を編集しても OAuth の画像対応が気付かれず失われないようにします。
       const result = oauth();
 
       expect(result.config.model).toBe(DEFAULT_QWEN_MODEL);
@@ -745,6 +843,11 @@ describe('modelConfigResolver', () => {
       // Locks the `=== undefined` guard: explicitly configured modalities must
       // not be clobbered by defaultModalities(), even for a model whose name
       // would otherwise auto-resolve to multimodal ({ image: true, video: true }).
+      //
+      // 日本語
+      // `=== undefined` の条件を検証します。モダリティーを明示した場合は、
+      // モデル名から { image: true, video: true } のマルチモーダル対応を自動解決できても、
+      // defaultModalities() で上書きしてはいけません。
       const result = envOnly('qwen3.6-35b-a3b', {
         modalities: { image: false, pdf: false, video: false, audio: false },
       });
@@ -772,6 +875,15 @@ describe('modelConfigResolver', () => {
       // the env-only configuration path'). gpt-4o resolves to 131,072 ≠
       // DEFAULT_TOKEN_LIMIT (200,000), so this assertion fails if the fallback
       // applies the generic default instead of the model-specific limit.
+      //
+      // 日本語
+      // このスイートではカタログを無効にしています（packages/core/test-setup.ts）。
+      // したがって、131,072は正規表現の表の値です。この環境変数のみの経路を
+      // カタログ有効で検証する対応ケースは model-catalog.test.ts にあり、
+      // 本番で使う128,000を検証します。テスト名は 'uses the bundled gpt-4o limit on
+      // the env-only configuration path' です。gpt-4o の131,072は
+      // DEFAULT_TOKEN_LIMIT の200,000と異なるため、
+      // モデル固有の上限を使わず共通の既定値を適用すると、ここで失敗します。
       const result = envOnly('gpt-4o');
 
       expect(result.config.model).toBe('gpt-4o');
@@ -783,6 +895,11 @@ describe('modelConfigResolver', () => {
       // Unknown models must not be stamped with an explicit window and an
       // 'auto-detected' source — downstream `?? DEFAULT_TOKEN_LIMIT`
       // consumers apply the generic default instead.
+      //
+      // 日本語
+      // 未知のモデルに明示的なウィンドウと「自動検出」の出所を設定してはいけません。
+      // 後段の `?? DEFAULT_TOKEN_LIMIT` を使う処理が、
+      // 共通の既定値を適用します。
       const result = envOnly('totally-unknown-model-xyz');
 
       expect(result.config.model).toBe('totally-unknown-model-xyz');

@@ -10,6 +10,7 @@ import { AboutBox, AboutRow } from './AboutBox.js';
 import { describe, it, expect, vi } from 'vitest';
 
 // Mock GIT_COMMIT_INFO
+// GIT_COMMIT_INFO をテスト用の値に差し替える。
 vi.mock('../../generated/git-commit.js', () => ({
   GIT_COMMIT_INFO: 'mock-commit-hash',
 }));

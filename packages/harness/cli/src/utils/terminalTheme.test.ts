@@ -19,6 +19,8 @@ import { terminalCapabilityManager } from '../ui/utils/terminalCapabilityManager
  * when the user pinned a theme AND the background is unambiguously the other
  * type.
  */
+// 端末の背景色に追従する機能のうち、起動時の動作を扱う。
+// 最初のフレームからテーマが合い、不一致の警告はユーザーがテーマを固定し、かつ背景が明らかに反対の明暗の場合だけに出す。
 describe('setupTerminalAndTheme', () => {
   let config: Config;
   let feedback: ReturnType<typeof vi.fn>;
@@ -38,6 +40,8 @@ describe('setupTerminalAndTheme', () => {
     config = makeFakeConfig({ targetDir: os.tmpdir() });
     // The background is only read on the interactive TTY path, so both have to
     // be true; detectCapabilities is stubbed so no real probe is written.
+    // 背景色を読み取るのは対話モードかつ TTY の場合だけなので、両条件を有効にする。
+    // 実際の照会を書き込まないよう detectCapabilities をスタブにする。
     vi.spyOn(config, 'isInteractive').mockReturnValue(true);
     originalIsTTY = process.stdin.isTTY;
     Object.defineProperty(process.stdin, 'isTTY', {
@@ -98,6 +102,7 @@ describe('setupTerminalAndTheme', () => {
   it('never warns in auto mode', async () => {
     // A background that would be "wrong" for whatever we happened to pick is
     // impossible in auto mode, but assert it explicitly: auto must be silent.
+    // 自動モードでは選んだテーマに合わない背景はあり得ないが、明示的に、警告を出さないことを検証する。
     await setup({ ui: { theme: 'auto' } }, '#c0c0c0');
     expect(feedback).not.toHaveBeenCalled();
   });
@@ -115,6 +120,8 @@ describe('setupTerminalAndTheme', () => {
   it('does not warn for a pinned theme inside the ambiguous band', async () => {
     // #c0c0c0 is luminance 134.4. The old code called this "light" and warned
     // forever while auto-switching never acted on it.
+    // #c0c0c0 の輝度は 134.4。
+    // 以前のコードはこれを「明るい」と判定し、自動切り替えの対象にはならないのに警告を出し続けていた。
     await setup({ ui: { theme: 'Default' } }, '#c0c0c0');
 
     expect(themeManager.getThemeName()).toBe('Default');

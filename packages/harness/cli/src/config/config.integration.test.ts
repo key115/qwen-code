@@ -26,6 +26,7 @@ import { setupServer } from 'msw/node';
 export const server = setupServer();
 
 // TODO(richieforeman): Consider moving this to test setup globally.
+// TODO(richieforeman): 共通のテスト初期化に移すことを検討する。
 beforeAll(() => {
   server.listen({});
 });
@@ -41,11 +42,15 @@ afterAll(() => {
 // Parsing a matched command runs it, and for the root command that means the
 // whole startup tail. These tests only exercise argv parsing, so the root
 // command's body is stubbed out.
+// コマンドの解析は一致したコマンドの実行まで行う。ルートでは残りの
+// 起動処理がすべて走るため、引数の解析だけを調べるこのテストではルートコマンドの
+// 本体をスタブにする。
 vi.mock('../startup/rootCommandHandler.js', () => ({
   handleRootCommand: vi.fn(),
 }));
 
 // Mock file discovery service and tool registry
+// ファイル探索サービスとツールのレジストリをモックに置き換える。
 vi.mock('@qwen-code/core', async () => {
   const actual = await vi.importActual('@qwen-code/core');
   return {
@@ -209,6 +214,7 @@ describe('Configuration Integration Tests', () => {
 
     beforeEach(async () => {
       // Import the command tree builder for integration testing
+      // 結合テストで使うコマンドツリー生成関数を読み込む。
       ({ createCommand } = await import('../commands/index.js'));
       ({ handleRootCommand } = await import(
         '../startup/rootCommandHandler.js'
@@ -216,6 +222,7 @@ describe('Configuration Integration Tests', () => {
     });
 
     /** Runs process.argv through the real command tree, the way main() does. */
+    // main() と同じく、実際のコマンドツリーで process.argv を解析する。
     async function runCommandTree(): Promise<void> {
       const program = await createCommand();
       await program.parseAsync(process.argv);
@@ -226,6 +233,9 @@ describe('Configuration Integration Tests', () => {
      * rather than returning it, so the stubbed root command is where the argv
      * is read back from.
      */
+    // コマンドツリーは解析済み argv を戻り値にせず、一致したコマンドの
+    // アクションに渡す。そのため、テストではスタブにしたルートコマンドから
+    // argv を取得する。
     async function parseArgsForRootCommand() {
       vi.mocked(handleRootCommand).mockClear();
       await runCommandTree();

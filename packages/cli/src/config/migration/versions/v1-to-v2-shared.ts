@@ -10,6 +10,11 @@
  * Used by:
  * - v1->v2 migration execution
  * - warnings for residual legacy keys in latest-version settings files
+ *
+ * 日本語
+ * V1 から V2 への構造の対応表。
+ * - v1->v2 の移行を実行するときに使う。
+ * - 最新版の設定ファイルに旧形式のキーが残っている場合の警告にも使う。
  */
 export const V1_TO_V2_MIGRATION_MAP: Record<string, string> = {
   accessibility: 'ui.accessibility',
@@ -76,6 +81,10 @@ export const V1_TO_V2_MIGRATION_MAP: Record<string, string> = {
 /**
  * Top-level keys that are V2/V3 containers.
  * If one of these keys already has object value, treat it as latest-format data.
+ *
+ * 日本語
+ * V2 と V3 のトップレベルにあるコンテナーのキー。
+ * これらのキーの値がすでにオブジェクトなら、新形式のデータとして扱う。
  */
 export const V2_CONTAINER_KEYS = new Set([
   'ui',
@@ -94,6 +103,9 @@ export const V2_CONTAINER_KEYS = new Set([
 
 /**
  * Legacy disable* keys that remain in disable* form for V2.
+ *
+ * 日本語
+ * V2 でも disable* の形式のまま残る旧キー。
  */
 export const V1_TO_V2_PRESERVE_DISABLE_MAP: Record<string, string> = {
   disableAutoUpdate: 'general.disableAutoUpdate',
@@ -110,9 +122,15 @@ export const CONSOLIDATED_DISABLE_KEYS = new Set([
 
 /**
  * Keys that indicate V1-like top-level structure when holding primitive values.
+ *
+ * 日本語
+ * プリミティブ値を持つとき、V1 のようなトップレベル構造を示すキー。
  */
 export const V1_INDICATOR_KEYS = [
   // From V1_TO_V2_MIGRATION_MAP - keys that map to different paths in V2
+  //
+  // 日本語
+  // V1_TO_V2_MIGRATION_MAP から取得した、V2 では別のパスに移るキー。
   'theme',
   'model',
   'autoAccept',
@@ -170,6 +188,9 @@ export const V1_INDICATOR_KEYS = [
   'enableOpenAILogging',
   'tavilyApiKey',
   // From V1_TO_V2_PRESERVE_DISABLE_MAP - disable* keys that get nested in V2
+  //
+  // 日本語
+  // V1_TO_V2_PRESERVE_DISABLE_MAP から取得した、V2 では入れ子になる disable* キー。
   'disableAutoUpdate',
   'disableUpdateNag',
   'disableLoadingPhrases',

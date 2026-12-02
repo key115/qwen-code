@@ -16,6 +16,9 @@ import { terminalCapabilityManager } from './terminalCapabilityManager.js';
  * Lives outside constants/shortcuts.ts because keyBindings.ts imports that
  * module; importing the key tables back from there would create a cycle.
  */
+// 待機メッセージの一覧の下に表示する「<key> to send now」のヒントラベル。
+// 非表示にする場合は空文字列。
+// keyBindings.ts が constants/shortcuts.ts をインポートするため、ここで使うキーの表を同モジュールから逆にインポートして循環依存を作らないよう、外に置いている。
 export function getSendNowShortcut(
   config: KeyBindingConfig,
   canDistinguishModifiedEnter: boolean = terminalCapabilityManager.canDistinguishModifiedEnter(),
@@ -27,6 +30,9 @@ export function getSendNowShortcut(
   // modifier (Kitty protocol or modifyOtherKeys). Elsewhere it arrives as a
   // bare Enter, so advertising it would promise a key that cannot fire.
   // Any other key the user bound works everywhere and is always shown.
+  // 修飾キーを伴う Enter がアプリにそのまま届くのは、端末が Kitty プロトコルまたは modifyOtherKeys で修飾キーを符号化する場合だけ。
+  // それ以外では通常の Enter として届くため、実行できない操作を案内しない。
+  // ユーザーが割り当てた他のキーはどこでも使えるため常に表示する。
   const isModifiedEnter =
     binding.name === 'enter' &&
     (binding.ctrl || binding.shift || binding.alt || binding.cmd);

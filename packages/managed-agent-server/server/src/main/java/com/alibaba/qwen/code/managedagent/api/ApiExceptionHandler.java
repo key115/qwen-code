@@ -74,6 +74,9 @@ public class ApiExceptionHandler {
     }
 
     // The client accepts no representation of the envelope.
+    //
+    // 日本語
+    // クライアントが受け付ける形式に応答エンベロープを表現できるものがない。
     @ExceptionHandler(HttpMediaTypeNotAcceptableException.class)
     public ResponseEntity<Void> notAcceptable() {
         return ResponseEntity.status(HttpStatus.NOT_ACCEPTABLE).build();
@@ -92,6 +95,13 @@ public class ApiExceptionHandler {
     // catch-all turning them into 500 internal_error. Spring raises the 405
     // exception from handler mapping, before any handler method writes, so
     // no committed-response guard is needed here.
+    //
+    // 日本語
+    // クライアント側がメソッドやメディアタイプを誤った場合、汎用ハンドラーで
+    // 500 internal_error に変換しない。405 は
+    // Allow ヘッダーを返し、415 はメディアタイプの問題を示す。
+    // Spring はハンドラーのマッピング時、メソッドが書き込みを始める前に
+    // 405 の例外を送出するため、ここでは応答のコミット済みチェックは不要。
     @ExceptionHandler(HttpRequestMethodNotSupportedException.class)
     public ResponseEntity<Map<String, Object>> methodNotSupported(
             HttpRequestMethodNotSupportedException error,
@@ -124,6 +134,10 @@ public class ApiExceptionHandler {
 
     // Parameter-binding failures are not body failures; name the parameter
     // so the client fixes the right thing.
+    //
+    // 日本語
+    // パラメーターのバインド失敗は本文の問題とは区別する。
+    // クライアントが該当箇所を直せるよう、パラメーター名を返す。
     @ExceptionHandler({ServletRequestBindingException.class,
             MethodArgumentTypeMismatchException.class})
     public ResponseEntity<Map<String, Object>> invalidParameter(
@@ -167,6 +181,22 @@ public class ApiExceptionHandler {
     // would start a forged log line. Body checks run before the writer
     // credential is checked, so the line's size is bounded whatever the
     // request holds.
+    //
+    // 日本語
+    // 公開経路の 400 は呼び出し側の入力ミスなのでログに残さない。
+    // 内部ルートを呼び出すのは Harness、Runtime ワーカー、
+    // チャネルアダプターなどのコントロールプレーンのコンポーネントであり、
+    // 汎用応答では拒否したチェックを特定できない（#14361）。
+    // そこで内部経路では 1 行を記録する。チェックは特定しても
+    // リクエストの内容は引用しない。例外メッセージには
+    // Jackson の解析エラー、拒否された値、
+    // 転送されたチャネルメッセージなど本文の内容が含まれ得るため、
+    // 例外の型、不正なフィールドの名前・制約・件数、
+    // バインドできなかったパラメーター名、例外を送出したアプリケーションの
+    // フレームだけを残す。ルートの分類にはルーターと同じ判定を使う。
+    // パスはデコード時の改行（%0A）が別のログ行に見えないよう生の
+    // 値を記録する。本文のチェックは書き手の認証情報の検証より先に
+    // 行うため、リクエストの内容によらずログ行の長さを制限する。
     private static void logInternalRefusal(HttpServletRequest request,
             Exception error) {
         if (!PublicSurface.internal(request)) {
@@ -178,6 +208,10 @@ public class ApiExceptionHandler {
         } else if (error instanceof IllegalArgumentException) {
             // The frames run from the helper that threw (often a shared
             // require) up through the check that called it.
+            //
+            // 日本語
+            // フレームは例外を送出したヘルパー（共通の require で
+            // あることが多い）から、それを呼び出したチェックまでを含む。
             detail = " at " + applicationFrames(error);
         } else {
             // A body that did not parse, or a header or parameter that did
@@ -185,6 +219,13 @@ public class ApiExceptionHandler {
             // application frames on its stack are filters, not a check. A
             // binding failure names the parameter the controller declares,
             // never the value the client sent.
+            //
+            // 日本語
+            // 本文の解析やヘッダー・パラメーターのバインドに失敗するのは
+            // Spring 内部であり、どの失敗かは例外型から分かる。
+            // この場合、スタック上のアプリケーションのフレームはフィルターであり、
+            // 検証箇所ではない。バインド失敗時はコントローラーの宣言上の
+            // パラメーター名を示し、クライアントが送った値は含めない。
             String parameter = boundParameter(error);
             detail = parameter == null ? "" : " for " + parameter;
         }
@@ -197,6 +238,12 @@ public class ApiExceptionHandler {
     // the client chooses. Repeats then collapse into one entry with its
     // count, the most frequent first, so a list of thousands of bad elements
     // logs as one entry that single failures elsewhere cannot crowd out.
+    //
+    // 日本語
+    // フィールドパスは構造を残し、クライアントが指定するリストの添字と
+    // マップのキーを取り除く。同じパスの失敗を 1 件にまとめて発生回数を添え、
+    // 多い順に記録する。リストに不正な要素が数千個あってもログは 1
+    // 件にまとまり、別の箇所の単発エラーが多くてもその件数が埋もれない。
     private static String constraints(BindingResult result) {
         Map<String, Long> counts = result.getAllErrors().stream()
                 .collect(Collectors.groupingBy(error -> error instanceof FieldError field
@@ -282,10 +329,16 @@ public class ApiExceptionHandler {
             HttpStatus status, String code, String message,
             Map<String, Object> details) {
         // An SSE stream that already started cannot switch to an envelope.
+        //
+        // 日本語
+        // 送信を始めた SSE ストリームは、途中で応答エンベロープに切り替えられない。
         if (response.isCommitted()) {
             return null;
         }
         // Preset so that an SSE-only Accept header still gets the envelope.
+        //
+        // 日本語
+        // SSE だけを指定する Accept ヘッダーでもエンベロープを返せるよう、あらかじめ設定する。
         return ResponseEntity.status(status)
                 .contentType(MediaType.APPLICATION_JSON)
                 .body(envelope(request, code, message, details));

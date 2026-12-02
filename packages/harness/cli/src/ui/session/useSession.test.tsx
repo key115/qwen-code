@@ -171,6 +171,7 @@ describe('semantic session UI', () => {
         expect(rendered.result.current.isModelTurnActive).toBe(false);
         expect(rendered.result.current.thought).toBe(thought);
         // A guard reads the handle even before the next observation/render.
+        // 次の観測・描画の前でも、条件判定はハンドルを参照する。
         Object.assign(h.state.activity!, { isResponding: false });
         expect(rendered.result.current.getIsResponding()).toBe(false);
         Object.assign(h.state, {

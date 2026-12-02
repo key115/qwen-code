@@ -32,6 +32,37 @@
 //! scroll calls in the UWP foreground-steal bypass for parity with the Invoke
 //! path (XAML hosts can self-foreground on UIA-driven layout changes); the
 //! bypass is a no-op for classic Win32 hosts.
+//!
+//! 座標指定の操作に先立ち、画面外にある要素を
+//! バックグラウンドで表示範囲までスクロールする。
+//!
+//! 要素キャッシュは走査時に操作可能な各要素の中心を画面座標で記録する。1024×768 など高さの
+//! 小さい画面では、背の高いウィンドウの再配置で一部のコントロールが表示範囲からはみ出し、
+//! 記録した中心もウィンドウ外になる。その座標を直接タップすると、タスクバーや別の
+//! ウィンドウなど、実際にそのピクセルを占めるものに届く。要素を指定するクリック、
+//! ダブルクリック、右クリックでは `input::point_in_window_bounds` がこれをエラーとして
+//! 検出する。このモジュールにより、その前にコントロール自体に表示範囲へ移るよう依頼できる。
+//!
+//! 以下の2つの方法を順番に試す。
+//!
+//! 1. `IUIAutomationScrollItemPattern::ScrollIntoView` で要素自身に、所属する
+//! スクロールコンテナ内で表示範囲へ移るよう依頼する。コントロール自身が表示方法を
+//! 知っているため、これが最も直接的な手段。`ScrollItemPattern` を実装する
+//! のは、リストやツリーの項目、Web／XAML の仮想化行など項目コントロール内の
+//! 要素だけ。一般的な `ScrollViewer` 内の通常のコントロールには効果がない。
+//!
+//! 2. 祖先の `IUIAutomationScrollPattern` を使う方法。`ScrollViewer` 内に
+//! ある一般的な WPF／Win32 コントロール（テスト用アプリのメインスクロール領域に
+//! ある `Button` など）が公開するのは `InvokePattern` だけで、`ScrollItemPattern` は
+//! 実装していない。WPF のテストでは、表示範囲外の Increment ボタンが
+//! `Unsupported Pattern` を返し、最初の方法では動かせなかった。祖先の `ScrollViewer` に
+//! は `ScrollPattern` があるので、縦スクロールできる最初の祖先までたどり、対象の
+//! 現在の矩形が表示域に戻るまでコンテナを `Scroll` で動かしてから中心を取り直す。
+//!
+//! どちらも入力キューではなく UI Automation のアクセシビリティ経由で届くため、
+//! 操作自体はウィンドウを前面に出したりアクティブにしたりしない。ただし XAML ホストは
+//! UIA によるレイアウト変更で自ら最前面になる場合がある。Invoke 経路と同様、UWP でその
+//! 前面化を抑える処理内でスクロールする。従来の Win32 ホストではこの処理は何もしない。
 
 use std::thread::sleep;
 use std::time::Duration;
@@ -51,6 +82,11 @@ use windows::Win32::UI::Accessibility::{
 ///
 /// `None` means the property could not be read. Callers fail open in that case
 /// so a transient UIA query never blocks an otherwise valid coordinate action.
+///
+/// 参照保持中の要素ポインターに対し、UIA が現在返す IsOffscreen の値を取得する。
+///
+/// `None` は属性を読み取れなかったことを示す。一時的な UIA の問い合わせ失敗だけ
+/// で本来有効な座標操作を妨げないよう、この場合は呼び出し元が操作を許可する。
 pub unsafe fn element_is_offscreen(element_ptr: usize) -> Option<bool> {
     if element_ptr == 0 {
         return None;
@@ -78,6 +114,21 @@ pub unsafe fn element_is_offscreen(element_ptr: usize) -> Option<bool> {
 /// hold it alive through a `RetainedElement` guard (its COM `AddRef`) for the
 /// duration of this call. We borrow the pointer without consuming the cache's
 /// refcount (the constructed handle is `forget`-ten before return).
+///
+/// `element_ptr` が指す UIA 要素に表示範囲へスクロールするよう依頼し、現在の画面上の中心を
+/// 返す。要素が移動したあとはキャッシュの中心が古くなるので、最新の境界矩形から求める。
+///
+/// まず `ScrollItemPattern::ScrollIntoView` を試す。未対応、
+/// またはコンテナが要求を無視して要素が画面外に残っていれば、
+/// 最も近い縦スクロール可能な祖先を `ScrollPattern` で移動する。
+///
+/// どちらの方法でも対象をホストウィンドウの内側に移せなかった場合
+/// は `None` を返す。呼び出し元は既存の画面外エラー処理に進む。
+///
+/// `element_ptr` は有効な `IUIAutomationElement` の仮想関数テーブルへの
+/// ポインターでなければならない。呼び出し中は、呼び出し元が `RetainedElement` の
+/// ガード（COM の `AddRef`）で保持する。この処理はポインターを借用するだけで、
+/// 生成したハンドルを復帰前に `forget` してキャッシュの参照を消費しない。
 pub unsafe fn scroll_into_view_and_recenter(
     host_hwnd: u64,
     element_ptr: usize,
@@ -91,6 +142,11 @@ pub unsafe fn scroll_into_view_and_recenter(
     // `CO_E_NOTINITIALIZED`. Fire-and-forget + idempotent (the crate convention,
     // see `uia::mod` / `tools::page`): a redundant init just returns S_FALSE /
     // RPC_E_CHANGED_MODE, which the `let _ =` swallows.
+    // 最初の UIA 呼び出しの前に、このスレッド上で COM を初期化する。最初の
+    // 方法 `scroll_item_into_view` は UIA に直接アクセスするため、ワーカースレッド
+    // で `CoInitializeEx` をまだ実行していないと `CO_E_NOTINITIALIZED` で失敗する。
+    // `uia::mod` および `tools::page` と同じクレート内の慣例に従う。重複して
+    // 初期化した場合の S_FALSE または RPC_E_CHANGED_MODE は `let _ =` で無視できる。
     let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
 
     let elem: IUIAutomationElement = IUIAutomationElement::from_raw(element_ptr as *mut _);
@@ -99,6 +155,9 @@ pub unsafe fn scroll_into_view_and_recenter(
     // - otherwise the coordinate tap would still miss. This mirrors the caller's
     // own bounds check so an ineffective ScrollIntoView falls through to the
     // ancestor ScrollPattern fallback instead of returning a bogus center.
+    // 再計算した中心は、実際にホストウィンドウの内側に入った場合にだけ採用する。
+    // 外側の点では依然としてクリック先を外してしまう。呼び出し元と同じ境界チェックを行い、
+    // ScrollIntoView が効かなかった場合は誤った中心を返さず、祖先の ScrollPattern を試す。
     let actionable = |c: (i32, i32)| -> Option<(i32, i32)> {
         let visible = elem
             .CurrentIsOffscreen()
@@ -116,6 +175,8 @@ pub unsafe fn scroll_into_view_and_recenter(
         .or_else(|| scroll_ancestors_into_view(host_hwnd, &elem).and_then(actionable));
 
     // Don't Release the cache's ref - the RetainedElement guard owns it.
+    // キャッシュの参照は RetainedElement のガードが
+    // 所有しているため、ここでは Release しない。
     std::mem::forget(elem);
     result
 }
@@ -126,6 +187,13 @@ pub unsafe fn scroll_into_view_and_recenter(
 /// top-level host HWND ignores `WM_VSCROLL`. Keeping this on the UIA channel
 /// makes indexed background scrolls reach that container without activating
 /// the host window.
+///
+/// キャッシュされた UIA スクロールコンテナを指定方向にスクロールする。
+///
+/// WebView2／Tauri のコンテンツでは、トップレベルのホスト HWND が
+/// `WM_VSCROLL` を処理しなくても、`ScrollPattern` を公開している場合
+/// がある。UIA 経由で処理すれば、ホストウィンドウをアクティブにせず、
+/// インデックスで指定したバックグラウンドのコンテナまでスクロールが届く。
 pub unsafe fn scroll_element(
     element_ptr: usize,
     direction: &str,
@@ -163,11 +231,15 @@ pub unsafe fn scroll_element(
 }
 
 /// Strategy 1: `ScrollItemPattern::ScrollIntoView` on the element itself.
+///
+/// 最初の方法。要素自体の `ScrollItemPattern::ScrollIntoView` を呼び出す。
 unsafe fn scroll_item_into_view(host_hwnd: u64, elem: &IUIAutomationElement) -> Option<(i32, i32)> {
     let pattern = elem.GetCurrentPattern(UIA_ScrollItemPatternId).ok()?;
     let scroll_item = pattern.cast::<IUIAutomationScrollItemPattern>().ok()?;
     // Drive the scroll inside the UWP foreground-steal bypass (no-op for
     // non-XAML hosts) so a XAML host can't self-raise on the layout change.
+    // UWP ホストがレイアウトの変更で自ら前面に出ないよう、その前面化を
+    // 抑える処理の中でスクロールする。XAML 以外のホストでは変わらない。
     crate::uia::fg_bypass::run_with_uwp_bypass(host_hwnd as isize, || scroll_item.ScrollIntoView())
         .ok()?;
     let rect = elem.CurrentBoundingRectangle().ok()?;
@@ -177,12 +249,17 @@ unsafe fn scroll_item_into_view(host_hwnd: u64, elem: &IUIAutomationElement) -> 
 /// Strategy 2: walk every vertically-scrollable ancestor and use
 /// `ScrollPattern::Scroll` until the target's live rect re-enters a visible
 /// viewport.
+///
+/// 次の方法。縦スクロール可能な祖先をすべてたどり、対象の現在の
+/// 矩形が表示域に入るまで `ScrollPattern::Scroll` を使う。
 unsafe fn scroll_ancestors_into_view(
     host_hwnd: u64,
     elem: &IUIAutomationElement,
 ) -> Option<(i32, i32)> {
     // COM is already initialized by `scroll_into_view_and_recenter` (this fn's
     // only caller), so no redundant `CoInitializeEx` here.
+    // 唯一の呼び出し元 `scroll_into_view_and_recenter` がすでに COM を
+    // 初期化しているので、ここで `CoInitializeEx` を重ねて呼ぶ必要はない。
     let automation: IUIAutomation =
         CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
     let walker = automation.ControlViewWalker().ok()?;
@@ -191,6 +268,9 @@ unsafe fn scroll_ancestors_into_view(
     // a ListItem may already be visible inside its ListBox while that entire
     // ListBox is clipped by an outer page ScrollViewer. Trying only the nearest
     // pattern leaves the element hidden even though another ancestor can reveal it.
+    // 縦スクロール可能な祖先をすべて集める。コントロールの入れ子は多く、ListItem 自体は
+    // ListBox 内で見えていても、ListBox 全体が外側のページの ScrollViewer で切れていることが
+    // ある。最も近い祖先だけを試すと、さらに外側で表示できる要素が隠れたままになる。
     let mut containers: Vec<(IUIAutomationElement, IUIAutomationScrollPattern)> = Vec::new();
     let mut cur = walker.GetParentElement(elem).ok()?;
     for _ in 0..16 {
@@ -216,6 +296,8 @@ unsafe fn scroll_ancestors_into_view(
         // Iteratively scroll this container until the target's center sits inside
         // its viewport. If UIA still marks the target off-screen, continue with
         // the next outer scrollable ancestor.
+        // 対象の中心がこのコンテナの表示域内に入るまで、繰り返しスクロールする。
+        // その後も UIA が画面外と判定する場合は、次の外側のスクロール可能な祖先を試す。
         let mut last_dir = 0i32;
         for _ in 0..60 {
             let tr = elem.CurrentBoundingRectangle().ok()?;

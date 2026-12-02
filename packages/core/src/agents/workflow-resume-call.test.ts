@@ -42,6 +42,10 @@ describe('workflow resume call', () => {
 
   // A name-only session refuses `scriptPath`, so the call the model is handed
   // has to name the workflow — and a run with no name has no call to hand it.
+  //
+  // 日本語
+  // 名前だけを許可するセッションは scriptPath を拒否するので、モデルに渡す呼び出しは
+  // ワークフロー名を指定します。名前がない実行には、案内できる呼び出しもありません。
   it('names the workflow in a name-only session, and offers nothing without a name', () => {
     const target = {
       runId: 'wf_0123',
@@ -58,6 +62,10 @@ describe('workflow resume call', () => {
     ).toBeNull();
     // Outside the lock the name is not used, even when the run has one: a
     // grant written for the path keeps matching the resume.
+    //
+    // 日本語
+    // パスの利用制限がない場合は、名前があってもパスを使います。
+    // こうすることで、パスに対して記録した許可が再開にも引き続き一致します。
     expect(buildResumeCall(target)).toBe(
       'Workflow({ scriptPath: "/proj/.qwen/workflows/audit.js", resumeFromRunId: "wf_0123", args: {"scope":"src"} })',
     );

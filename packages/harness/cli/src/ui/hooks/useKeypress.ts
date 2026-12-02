@@ -24,6 +24,9 @@ export type { Key };
  * @param options - Options to control the hook's behavior.
  * @param options.isActive - Whether the hook should be actively listening for input.
  */
+// 標準入力からのキー入力を監視するフック。
+// onKeypress は各キー入力で呼ぶコールバック。
+// options で動作を指定し、options.isActive で入力を監視するかどうかを決める。
 export function useKeypress(
   onKeypress: KeypressHandler,
   { isActive }: { isActive: boolean },

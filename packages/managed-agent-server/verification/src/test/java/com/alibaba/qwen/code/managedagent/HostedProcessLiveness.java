@@ -12,6 +12,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 // #15049: waits poll rather than go through onExit(), whose future completes
 // on the common ForkJoinPool — in the fork every Hosted*IT class shares, a
 // busy pool can time it out for a process that is already gone.
+// Hosted の統合テストと検査で共有する、ゾンビプロセスを考慮した生存判定（#15049）。
+// 待機にはポーリングを使う。onExit() の Future は共通の ForkJoinPool で完了するため、全 Hosted*IT
+// クラスが共有するフォークでプールが繁忙だと、プロセスが消えていてもタイムアウトし得る。
 final class HostedProcessLiveness {
     private static final Path PROC = Path.of("/proc");
 
@@ -31,12 +34,18 @@ final class HostedProcessLiveness {
     // exit_group()), and a container runner's PID 1 may never reap it.
     // Without procfs, liveness is all there is to go on. A stat read that
     // fails while the process lives surfaces rather than reading as stopped.
+    // ゾンビは停止済みとして扱う。スレッドグループ全体が終了すればファイル記述子は保持されず、Node
+    // Runtime の生成側は exit_group() で終了する。コンテナ内の PID 1 が回収しない場合もある。procfs
+    // がなければ通常の生存判定だけに従う。プロセスが生存しているのに stat の読み取りが失敗した場合は
+    // エラーを伝える。
     static boolean running(ProcessHandle process) {
         return running(process, PROC);
     }
 
     // The procfs root is a parameter so the unit test can drive the
     // no-procfs and unreadable-stat branches on any host.
+    // procfs のルートを引数にして、どのホストでも procfs がない場合と stat が読めない場合の分岐を
+    // 単体テストできるようにする。
     static boolean running(ProcessHandle process, Path proc) {
         if (!process.isAlive()) {
             return false;
@@ -58,6 +67,8 @@ final class HostedProcessLiveness {
         } catch (IOException error) {
             // A reaped process fails the read (ENOENT, or ESRCH from an already-dead
             // entry); re-check liveness so unrelated I/O failures still propagate.
+            // 回収済みプロセスの読み取りは ENOENT またはすでに終了したエントリーに対する ESRCH
+            // で失敗する。生存を再確認し、無関係な入出力エラーはそのまま伝える。
             if (!process.isAlive()) {
                 return false;
             }
@@ -75,6 +86,7 @@ final class HostedProcessLiveness {
             }
         } catch (IOException unavailable) {
             // Reaped since the last poll, or no procfs; the rest still names it.
+            // 前回のポーリング後に回収されたか、procfs がない。残りの処理では引き続き対象を識別する。
         }
         return process.pid() + " (parent " + process.parent().map(parent -> Long.toString(parent.pid())).orElse("?")
                 + ", state " + state + "): " + process.info().commandLine().orElse("?");

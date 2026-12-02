@@ -1,6 +1,6 @@
 package com.alibaba.qwen.code.daemon;
 
-/** A non-idempotent request may have reached the daemon, so it was not retried. */
+/** A non-idempotent request may have reached the daemon, so it was not retried. （冪等でない要求がデーモンに到達した可能性があるため、再試行しなかった。） */
 public class MutationOutcomeUnknownException extends DaemonException {
     private final String operation;
 

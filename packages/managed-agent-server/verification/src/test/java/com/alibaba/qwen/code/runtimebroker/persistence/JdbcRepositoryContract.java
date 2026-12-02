@@ -52,6 +52,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 /**
  * Contract for the JDBC repositories. It is public so that
  * managed-agent-server can also run it against its Flyway schema.
+ *
+ * JDBC リポジトリの契約。managed-agent-server からもその Flyway スキーマに対して実行できるよう
+ * 公開している。
  */
 public final class JdbcRepositoryContract {
     private static final Instant START = Instant.parse(
@@ -65,6 +68,9 @@ public final class JdbcRepositoryContract {
     /**
      * Runs the contract. {@code prefix} namespaces every row it writes, so a
      * shared database needs a prefix that no earlier run used.
+     *
+     * 契約を検証する。書き込む全行の名前空間に prefix を使うので、データベースを共有する場合は以前の
+     * 実行で未使用の接頭辞が必要である。
      */
     public static void verify(DataSource dataSource, String prefix)
             throws Exception {
@@ -94,7 +100,7 @@ public final class JdbcRepositoryContract {
                 prefix + "-capture");
     }
 
-    /** Writes the pre-recovery schema directly, without using new repositories. */
+    /** Writes the pre-recovery schema directly, without using new repositories. （新しいリポジトリを使わず、回復導入前のスキーマを直接書き込む。） */
     public static RuntimeProvisionRequest writeLegacyRows(DataSource source, String prefix) throws SQLException {
         RuntimeScope scope = scope(prefix + "-tenant");
         RuntimeProvisionRequest request = new RuntimeProvisionRequest(scope, prefix + "-harness", "legacy");
@@ -180,6 +186,8 @@ public final class JdbcRepositoryContract {
 
     // Every claim and renewal must persist a whole-second deadline that is
     // at least the configured duration after the precise database clock.
+    // すべての操作権の取得と更新で、秒単位の期限を永続化する。その期限はデータベースの精密な現在時刻
+    // から少なくとも設定済みの期間だけ先でなければならない。
     private static void verifyLeaseDeadlines(DataSource dataSource,
             String prefix) throws Exception {
         Duration lease = Duration.ofMinutes(30);
@@ -552,6 +560,10 @@ public final class JdbcRepositoryContract {
      * time also pins the cursor rule: a page whose rows are all settled
      * non-hold rows must advance, or the scan stops before the other
      * family.
+     *
+     * Broker 再起動後に保持行を再発見する永続ストアの走査は、両方の保持種別を対象にする（#13889
+     * レビュー R1-47）。1 行ずつのページ送りで、確定済みの非保持行しかないページでもカーソルを進める
+     * 規則を確認する。進めなければ、もう一方の種別に届く前に走査が終わる。
      */
     private static void verifyBackgroundProcesses(DataSource dataSource,
             String prefix) {
@@ -572,6 +584,8 @@ public final class JdbcRepositoryContract {
         // A PREPARED non-hold row survives the SQL state window but not the
         // family filter, so a page can be fully filtered at the row level
         // (#13930 R1-47 verification).
+        // PREPARED の非保持行は SQL の状態条件を通るが、種別の絞り込みで除外される。このため行単位の検査
+        // で 1 ページの全行が除外されうる（#13930 R1-47 検証）。
         fixture.prepare("filler-4");
         java.util.Set<String> found = new java.util.LinkedHashSet<>();
         String after = null;
@@ -813,6 +827,7 @@ public final class JdbcRepositoryContract {
         typedReference.put("weight", -1363683.0538119469d);
         // Numbers nested in a map or a list come back as other subtypes too,
         // and a null list item must survive the round trip.
+        // Map やリスト内の数値も別のサブタイプとして戻る。リスト内の null 要素は往復後も残る必要がある。
         typedReference.put("nested", Map.of("attempt", 1L));
         typedReference.put("list", Arrays.asList(1L, null, "x"));
         for (Number nonFinite : List.of(Double.NaN,
@@ -871,6 +886,8 @@ public final class JdbcRepositoryContract {
         // Key sets, nulls, and list lengths count as well: an extra or a
         // renamed null-valued key, a value in place of null, or a longer
         // list makes a different request.
+        // キー集合、null、リスト長も要求の同一性に含める。値が null のキーの追加や改名、null から別の値
+        // への変更、リストの延長は別の要求となる。
         Map<String, Object> extraKey = new LinkedHashMap<>(typedReference);
         extraKey.put("extra", null);
         Map<String, Object> renamedKey = new LinkedHashMap<>(typedReference);
@@ -940,6 +957,8 @@ public final class JdbcRepositoryContract {
                 takeoverCreated.getExecutionCallId());
         // A snapshot carrying the same (expired) lease as the stored row
         // passes sameDispatch, so only the live-lease fence rejects it.
+        // 保存行と同じ失効済みリースを持つスナップショットは sameDispatch を通るので、拒否するのはリース
+        // の有効性の検査だけである。
         ToolExecutionRecord expiredSnapshot = firstClaim.withDispatch(
                 prefix + "-dispatcher-a",
                 Instant.parse("2000-01-01T00:00:00Z"),
@@ -1042,6 +1061,7 @@ public final class JdbcRepositoryContract {
                 reportedClaim.getState());
         // Only claimDispatch moves a claim; a compareAndSet replacement must
         // repeat it.
+        // 操作権を移すのは claimDispatch だけである。compareAndSet による置換では同じ操作権を維持する。
         assertThrows(IllegalArgumentException.class,
                 () -> first.compareAndSet(reportedClaim, handedOver,
                         prefix + "-dispatcher-a",
@@ -1060,6 +1080,7 @@ public final class JdbcRepositoryContract {
                 prefix + "-dispatcher-a",
                 reportedClaim.getDispatchGeneration());
         // The claim is still live, yet only resolveUnknown settles UNKNOWN.
+        // 操作権はまだ有効だが、UNKNOWN を確定できるのは resolveUnknown だけである。
         assertNull(first.compareAndSet(reportedUnknown,
                 reportedUnknown.withResult(result("success"), 0, START),
                 prefix + "-dispatcher-a",
@@ -1069,6 +1090,8 @@ public final class JdbcRepositoryContract {
                         reported.getExecutionCallId()).getState());
         // A cancel records the intent without settling UNKNOWN, and its
         // version bump invalidates a recovery snapshot taken before it.
+        // キャンセルは UNKNOWN を確定せず意図だけを記録する。バージョンが上がるため、それ以前に取得した
+        // 回復用スナップショットは無効になる。
         ToolExecutionRecord reportedCancel = first.requestCancel(
                 reported.getExecutionCallId(), reportedUnknown.getVersion());
         assertEquals(ToolExecutionRecord.State.UNKNOWN,
@@ -1130,6 +1153,8 @@ public final class JdbcRepositoryContract {
         // Forge a session-identity near-match: the full-id comparison must
         // still exclude a row whose stored session differs from the queried
         // one, even by a trailing space.
+        // セッションの識別情報がほぼ一致するケースを用意する。保存済みのセッションと検索時の指定が末尾の
+        // 空白1文字でも異なれば、ID 全体の比較によりその行を除外する必要がある。
         tamper(dataSource, "runtime_session_id", "execution_call_id",
                 sticky.getExecutionCallId(),
                 prefix + "-collision-runtime-session ");
@@ -1164,6 +1189,8 @@ public final class JdbcRepositoryContract {
 
         // The same owner id re-claims after its lease lapsed; a writer still
         // holding generation 1 is refused even after re-reading the row.
+        // 同じ所有者 ID がリース失効後に操作権を取り直す。世代 1 を持ったままの書き込み元は、
+        // 行を読み直しても拒否される。
         String zombie = first.findOrCreate(execution(
                 prefix + "-zombie-execution", prefix + "-zombie-idempotency",
                 prefix + "-zombie-digest")).getExecutionCallId();
@@ -1183,6 +1210,7 @@ public final class JdbcRepositoryContract {
                 owner, generationOne.getDispatchGeneration()));
 
         // A settled result is final, also for the owner that wrote it.
+        // 確定した結果は書き込んだ所有者自身にとっても最終結果である。
         ToolExecutionRecord settled = second.compareAndSet(generationTwo,
                 generationTwo.withResult(result("success"), 0, START), owner,
                 2);
@@ -1198,6 +1226,8 @@ public final class JdbcRepositoryContract {
 
         // An owner that parks its own call in UNKNOWN keeps the claim, yet
         // only resolveUnknown at the current version leaves that state.
+        // 所有者が自分の呼び出しを UNKNOWN で保留しても操作権は維持する。ただしその状態から抜けるには、
+        // 現在のバージョンで resolveUnknown を実行する必要がある。
         String parked = first.findOrCreate(execution(
                 prefix + "-parked-execution", prefix + "-parked-idempotency",
                 prefix + "-parked-digest")).getExecutionCallId();
@@ -1213,6 +1243,8 @@ public final class JdbcRepositoryContract {
         // Unlike the reported execution in verifyExecution, this UNKNOWN
         // record carries a cancellation request; its owner still cannot
         // settle it.
+        // verifyExecution で報告された実行と異なり、この UNKNOWN 記録にはキャンセル要求が含まれる。
+        // それでも所有者が結果を確定することはできない。
         assertNull(first.compareAndSet(unknown,
                 unknown.withResult(result("success"), 0, START), owner, 1));
         assertNull(first.renewDispatch(parked, owner, 1,
@@ -1225,6 +1257,8 @@ public final class JdbcRepositoryContract {
 
         // Only a fresh PREPARED candidate is inserted, and an executionCallId
         // that belongs to another request is refused loudly.
+        // 新規の PREPARED 候補だけを挿入する。別の要求に属する executionCallId は明示的なエラーで拒否
+        // する。
         assertThrows(IllegalArgumentException.class,
                 () -> first.findOrCreate(execution(zombie,
                         prefix + "-reused-idempotency",
@@ -1271,6 +1305,8 @@ public final class JdbcRepositoryContract {
 
         // A snapshot at the stored version, owner, and generation must also
         // match the stored identity, reference, and lease.
+        // 保存済みのバージョン、所有者、世代と一致するスナップショットでも、さらに識別情報、参照、
+        // リースの一致が必要である。
         ToolExecutionRecord otherDigest = execution(id, key,
                 prefix + "-other-digest").withDispatch(owner,
                         claim.getDispatchLeaseUntil(), generation,
@@ -1315,6 +1351,8 @@ public final class JdbcRepositoryContract {
 
         // A replacement keeps the snapshot's identity, claim, and version,
         // and its result sequence never moves backwards.
+        // 置換後もスナップショットの識別情報、操作権、バージョンを保ち、結果のシーケンスを後戻りさせ
+        // ない。
         ToolExecutionRecord executing = claim.withState(
                 ToolExecutionRecord.State.EXECUTING, false);
         assertThrows(IllegalArgumentException.class,
@@ -1343,6 +1381,9 @@ public final class JdbcRepositoryContract {
         // PAD SPACE. A folded SQL match must trip the Java identity guard;
         // an exact database miss returns null. Neither path returns the
         // tampered row.
+        // H2 は末尾空白を区別するが、MySQL の utf8mb4_bin は PAD SPACE である。SQL で同じとみなされた別
+        // の表記は Java の識別情報検査で拒否し、データベースで完全に不一致なら null を返す。
+        // どちらの経路も改変された行は返さない。
         boolean padSpace;
         try (Connection connection = dataSource.getConnection()) {
             padSpace = !"H2".equals(connection.getMetaData().getDatabaseProductName());

@@ -166,14 +166,23 @@ describe('localizeToolDisplayName', () => {
     await setLanguageAsync('zh');
 
     // The namespaced `toolDisplayName.*` key translates the badge...
+    //
+    // 日本語
+    // 名前空間付きの `toolDisplayName.*` キーでバッジの表示名を翻訳する。
     expect(localizeToolDisplayName('Shell')).toBe('运行命令');
     expect(localizeToolDisplayName('TodoList')).toBe('任务清单');
     // Proper tool names / acronyms are intentionally kept in English.
+    //
+    // 日本語
+    // ツールの固有名や略語は英語表記を使う。
     expect(localizeToolDisplayName('Agent')).toBe('Agent');
     expect(localizeToolDisplayName('Grep')).toBe('Grep');
     expect(localizeToolDisplayName('Glob')).toBe('Glob');
     expect(localizeToolDisplayName('Lsp')).toBe('LSP');
     // ...while a same-spelled standalone UI string keeps its own value.
+    //
+    // 日本語
+    // 一般 UI に同じ綴りのラベルがあっても、そちらには独立した値を使う。
     expect(t('Shell')).toBe('Shell');
   });
 
@@ -186,6 +195,9 @@ describe('localizeToolDisplayName', () => {
     expect(localizeToolDisplayName('TodoList')).toBe('TodoList');
     expect(localizeToolDisplayName('Shell')).toBe('Shell');
     // An unknown tool name passes through unchanged.
+    //
+    // 日本語
+    // 未登録のツール名は受け取った値をそのまま返す。
     expect(localizeToolDisplayName('MysteryTool')).toBe('MysteryTool');
   });
 
@@ -202,6 +214,11 @@ describe('localizeToolDisplayName', () => {
   // Both translating locales, not just zh: `t()` has no cross-locale
   // fallback, so a tool added to zh.js alone renders its raw English badge
   // in a zh-TW session, next to fully-translated siblings.
+  //
+  // 日本語
+  // 両方の翻訳ロケールを確認する。`t()` は別のロケールにはフォールバックしない。
+  // zh.js だけに追加したツールは、zh-TW のセッションでバッジが英語のままになり、
+  // 翻訳済みのほかのバッジとともに表示される。
   it.each(['zh', 'zh-TW'] as const)(
     'has a %s translation for every core tool display name',
     async (locale) => {
@@ -232,6 +249,13 @@ describe('localizeToolDisplayName', () => {
     // must resolve to a different (translated) zh string. check-i18n can't catch
     // this because the keys are built dynamically, never as
     // `t('toolDisplayName.X')` string literals.
+    //
+    // 日本語
+    // 新しいツールに `toolDisplayName.*` の定義がないまま追加されることを防ぐ。
+    // 下に列挙した英語表記の固有名を除き、英語の表示名ごとに
+    // 内容の異なる中国語の訳文を取得できる必要がある。check-i18n では検出できない。
+    // キーを動的に組み立てており、
+    // `t('toolDisplayName.X')` の文字列リテラルとしては記述されていないためである。
     const KEEP_ENGLISH = new Set(['Agent', 'Grep', 'Glob']);
     const untranslated = Object.values(ToolDisplayNames).filter(
       (name) =>
@@ -253,6 +277,11 @@ describe('setLanguageAsync', () => {
     // A frame landing inside the load window must still see the language its
     // strings are written in, or it reseeds the screen-reader dedupe state
     // against the old dictionary and replays the conversation on the swap.
+    //
+    // 日本語
+    // 読み込み中にフレームが届いても、本文に使っている言語を判定できる必要がある。
+    // 判定を誤ると古い辞書で読み上げの重複排除状態が初期化される。
+    // その状態で辞書が入れ替わると、会話全体がもう一度読み上げられる。
     expect(getCurrentLanguage()).toBe('en');
     await pending;
     expect(getCurrentLanguage()).toBe('zh');

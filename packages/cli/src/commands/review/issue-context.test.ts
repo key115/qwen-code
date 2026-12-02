@@ -42,6 +42,8 @@ vi.mock('node:fs', async (importOriginal) => {
     // assertWritableOutPath must not consult AMBIENT filesystem state through
     // the partial mock: a stray directory at the shared /tmp path would fail
     // the suite for a reason invisible in the repo.
+    // 部分モックを通じて assertWritableOutPath が実際のファイルシステムを参照しないようにする。
+    // 共有の /tmp の該当パスにたまたまディレクトリがあるだけで、リポジトリからは分からない理由でテストが失敗してしまう。
     existsSync: () => false,
     statSync: () => {
       throw new Error('statSync: path does not exist (mocked)');
@@ -66,6 +68,7 @@ const ARGS = {
 };
 
 /** Same-repo extra requests, in the subcommand's RequestedIssue shape. */
+// 同じリポジトリについて追加で取得する Issue を、このサブコマンドの RequestedIssue 形式で指定する。
 function ex(...numbers: number[]) {
   return numbers.map((number) => ({ number, ownerRepo: 'QwenLM/qwen-code' }));
 }
@@ -134,6 +137,8 @@ describe('runIssueContext', () => {
     );
     // The write TARGET, not just the content: a redirected write that still
     // reported the right body used to ship green (#9194).
+    // 本文だけでなく書き込み先も確認する。
+    // 正しい本文を報告していれば、別の場所に書いていても以前はテストを通っていた（#9194）。
     expect(writeFileSyncMock.mock.calls[0][0]).toBe(
       resolve('/tmp/issue-context.md'),
     );
@@ -143,6 +148,7 @@ describe('runIssueContext', () => {
     expect(written).toContain('**maintainer** (2026-08-01):');
     expect(written).toContain('confirmed');
     // The placeholder never accompanies a rendered thread.
+    // スレッドを表示した場合はプレースホルダーを併記しない。
     expect(written).not.toContain('_(no comments)_');
     expect(result.closingIssues).toEqual([
       { number: 9078, ownerRepo: 'QwenLM/qwen-code', title: 'the bug' },
@@ -184,6 +190,8 @@ describe('runIssueContext', () => {
     expect(written).toContain('No closing issues are linked');
     // No extras were requested — the extras section must be ABSENT, not
     // empty (its header asserts "requested explicitly").
+    // 追加の取得指定がない場合は、追加分のセクション自体を省く。
+    // 空でも見出しに「明示的に指定」と出てしまうため。
     expect(written).not.toContain('Additionally fetched issues');
     expect(result.closingIssues).toEqual([]);
   });
@@ -275,6 +283,7 @@ describe('runIssueContext', () => {
     runIssueContext({ ...ARGS, extraIssues: ex(555, 9078) });
 
     // 9078 is already in the same-repo closing set — only 555 is fetched.
+    // 9078 はすでに同じリポジトリのクローズ対象にあるため、追加で取得するのは 555 だけ。
     expect(ghMock).toHaveBeenCalledTimes(3);
     expect(ghMock).toHaveBeenNthCalledWith(
       3,
@@ -290,6 +299,8 @@ describe('runIssueContext', () => {
     // Pin the FULL header wording, not a prefix: the 'NOT in the closing
     // set' clause is the claim a reader acts on, and only the negative
     // (discovery-failed) case used to be asserted (#9194).
+    // 見出しの冒頭だけでなく文言全体を確認する。
+    // 読者が判断に使うのは「NOT in the closing set」の部分だが、以前は検出に失敗した否定側のケースしか確かめていなかった（#9194）。
     expect(written).toContain(
       'Additionally fetched issues (referenced by the PR context, NOT in the closing set)',
     );
@@ -312,6 +323,8 @@ describe('runIssueContext', () => {
 
     // The extra targets the PR repo's own #42 — a different issue from the
     // acme/other#42 closing ref, so both fetches must happen.
+    // 追加指定は PR のリポジトリ自身の #42。
+    // クローズ対象として参照された acme/other#42 とは別の Issue なので両方を取得する。
     expect(ghMock).toHaveBeenNthCalledWith(
       3,
       'issue',
@@ -332,6 +345,7 @@ describe('runIssueContext', () => {
     mockIssue('five');
     runIssueContext({ ...ARGS, extraIssues: ex(5, 5) });
     // one closing-issues call + exactly one issue fetch
+    // クローズ対象の照会一回と、Issue の取得ちょうど一回。
     expect(ghMock).toHaveBeenCalledTimes(2);
   });
 
@@ -367,11 +381,12 @@ describe('runIssueContext', () => {
     ]);
     mockIssue('the closing one');
     // Same issue as the closing ref, requested repo-qualified — fetched once.
+    // クローズ参照と同じ Issue をリポジトリ名付きで指定しても、取得は一度だけ。
     runIssueContext({
       ...ARGS,
       extraIssues: [{ number: 42, ownerRepo: 'ACME/Widgets' }],
     });
-    expect(ghMock).toHaveBeenCalledTimes(2); // discovery + one fetch
+    expect(ghMock).toHaveBeenCalledTimes(2); // discovery + one fetch（検出一回と取得一回。）
     const written = writeFileSyncMock.mock.calls[0][1] as string;
     expect(written).not.toContain('Additionally fetched issues');
   });
@@ -420,6 +435,8 @@ describe('runIssueContext', () => {
     });
     // Discovery failure degrades into the evidence file (with the upgrade
     // hint), it does not abort the command — extras remain fetchable.
+    // クローズ対象の検出に失敗しても、更新のヒントを含めて根拠ファイルに記録し、コマンドを中止しない。
+    // 追加指定した Issue は引き続き取得できる。
     const result = runIssueContext(ARGS);
     expect(result.discoveryError).toMatch(/gh >= 2\.72\.0/);
     const written = writeFileSyncMock.mock.calls[0][1] as string;
@@ -452,18 +469,24 @@ describe('runIssueContext', () => {
     // lowercase coordinate (the real handler path: `ownerRepo: or ?? repo`)
     // against the closing ref's canonical casing — this is what exercises
     // the toLowerCase() fold in the dedup key.
+    // 手入力の --repo と追加対象のリポジトリ情報は小文字で、実際のハンドラー経路は `ownerRepo: or ?? repo`。
+    // これをクローズ参照の正式な大小文字表記と比較し、重複判定のキーで toLowerCase() が効くことを確かめる。
     runIssueContext({
       ...ARGS,
       repo: 'qwenlm/qwen-code',
       extraIssues: [{ number: 9078, ownerRepo: 'qwenlm/qwen-code' }],
     });
     // one discovery call + one issue fetch — no duplicate section
+    // 検出一回と Issue の取得一回。
+    // 重複したセクションはない。
     expect(ghMock).toHaveBeenCalledTimes(2);
   });
 
   it('falls back to the PR repo for a closing ref with no repository payload', () => {
     // GraphQL's Issue.repository is NON_NULL, so this is a defensive branch —
     // pinned so a later "simplification" to a throw or a hardcode goes red.
+    // GraphQL の Issue.repository は NON_NULL なので、防御的な分岐。
+    // 将来、例外や固定値で「簡略化」してもテストが通らないよう確認する。
     mockClosing([{ number: 77 }]);
     mockIssue('orphan ref');
     runIssueContext(ARGS);
@@ -504,10 +527,14 @@ describe('issueContextCommand handler', () => {
     // ensureAuthenticated spawns the first real gh process (`gh auth
     // status`), so the ordering must hold against it too, not just the
     // data call.
+    // ensureAuthenticated が最初の実際の gh プロセス（`gh auth status`）を起動する。
+    // データの取得だけでなく、その起動に対しても呼び出し順を確認する。
     expect(hostOrder).toBeLessThan(Math.min(authOrder, ghOrder));
     // The other half of the invariant (#9194): the data fetch must not
     // precede authentication — a gh call that beats `gh auth status` races
     // the very credential it depends on.
+    // 条件のもう一方（#9194）は、認証より先にデータを取得しないこと。
+    // `gh auth status` を追い越して gh を呼ぶと、自身が必要とする認証の確認と競合する。
     expect(authOrder).toBeLessThan(ghOrder);
   });
 
@@ -523,12 +550,16 @@ describe('issueContextCommand handler', () => {
     expect(ghMock).not.toHaveBeenCalled();
     // The usage error must preempt the auth gate — `gh auth login` can
     // never repair the invocation.
+    // 引数の誤りは認証確認より先に報告する。
+    // `gh auth login` を実行しても引数の誤りは解消しない。
     expect(ensureAuthenticatedMock).not.toHaveBeenCalled();
   });
 
   it('a repeated --out is a usage error before anything is fetched', () => {
     // yargs hands a repeated flag over as an array; joined with String() it
     // became the single path "a,b" and the output was written there.
+    // yargs は重複指定したフラグを配列で渡す。
+    // 以前は String() で一つのパス「a,b」に連結し、そこに出力を書き込んでいた。
     (issueContextCommand.handler as (a: unknown) => void)({
       _: [],
       $0: 'qwen',
@@ -590,6 +621,8 @@ describe('issueContextCommand handler', () => {
     // The handler regex is the only parser of this grammar; pin it end to
     // end so a capture-group/# mutation can't hand runIssueContext a wrong
     // (number, ownerRepo) pair with the suite green.
+    // この形式を解析するのはハンドラーの正規表現だけ。
+    // キャプチャグループや # の扱いを誤って runIssueContext に別の（番号、ownerRepo）の組を渡す変更を見逃さないよう、入力から呼び出しまで検証する。
     mockClosing([]);
     mockIssue('referenced elsewhere');
     (issueContextCommand.handler as (a: unknown) => void)({
@@ -618,6 +651,8 @@ describe('issueContextCommand handler', () => {
     // isOwnerRepo clause is the only rejection. `--issue` is model-sourced
     // (Agent 0 builds the qualified form), so pin the refusal: a usage error
     // must stay exit 2, never degrade into an 'unfetchable' section.
+    // 正規表現の構文だけでは `..` やハイフンで始まる所有者名も通るため、拒否するのは isOwnerRepo の検査だけ。
+    // 修飾形式の --issue は Agent 0 が組み立てるので、引数の誤りとして終了コード 2 で拒否し、「取得不能」のセクションとして処理を続けないことを確かめる。
     (issueContextCommand.handler as (a: unknown) => void)({
       _: [],
       $0: 'qwen',
@@ -642,6 +677,7 @@ describe('issueContextCommand handler', () => {
     expect(process.exitCode).toBe(2);
     // Reset so the second assertion verifies the guard assigns the code,
     // not that it rides the first invocation's residue.
+    // 二度目の検証で、前の呼び出しが残した終了コードではなく、検査自身が設定した値を確認できるようリセットする。
     process.exitCode = undefined;
     (issueContextCommand.handler as (a: unknown) => void)({
       _: [],
@@ -660,6 +696,8 @@ describe('issueContextCommand handler', () => {
     // The non-positive cases above exercise `<= 0`; the `Number.isInteger`
     // half used to be untested, so a guard that only checked positivity
     // would ship green and let `1.5` reach the gh call.
+    // 上の正でない値のケースが確かめるのは `<= 0` の部分。
+    // `Number.isInteger` が未検証では、正かどうかだけを調べる変更がテストを通り、`1.5` が gh に渡ってしまう。
     (issueContextCommand.handler as (a: unknown) => void)({
       _: [],
       $0: 'qwen',

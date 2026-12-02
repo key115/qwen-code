@@ -231,6 +231,7 @@ class ProcessTransport:
                 tree_killed = False
                 if sys.platform == "win32":
                     # Kill the shim and its CLI before the parent PID disappears.
+                    # 親 PID が消える前に、起動用の中継プロセスと配下の CLI を終了する。
                     taskkill = Path(os.environ.get("SystemRoot", r"C:\Windows"))
                     taskkill = taskkill / "System32" / "taskkill.exe"
                     try:

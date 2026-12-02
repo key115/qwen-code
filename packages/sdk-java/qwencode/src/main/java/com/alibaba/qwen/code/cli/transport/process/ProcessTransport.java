@@ -26,6 +26,9 @@ import java.util.function.Function;
 /**
  * Implementation of the Transport interface that communicates with the Qwen CLI via a process.
  *
+ *
+ * 日本語
+ * サブプロセスを介して Qwen CLI と通信する Transport インターフェースの実装。
  * @author skyfire
  * @version $Id: 0.0.1
  */
@@ -46,7 +49,12 @@ public class ProcessTransport implements Transport {
     /**
      * Constructs a new ProcessTransport with default options.
      *
+     *
+     * 日本語
+     * 既定のオプションで ProcessTransport を作成する。
      * @throws java.io.IOException if starting the process fails
+     *
+     * プロセスを起動できない場合
      */
     public ProcessTransport() throws IOException {
         this(new TransportOptions());
@@ -55,8 +63,15 @@ public class ProcessTransport implements Transport {
     /**
      * Constructs a new ProcessTransport with the specified options.
      *
+     *
+     * 日本語
+     * 指定のオプションで ProcessTransport を作成する。
      * @param transportOptions The transport options to use
+     *
+     * 使用するトランスポートのオプション
      * @throws java.io.IOException if starting the process fails
+     *
+     * プロセスを起動できない場合
      */
     public ProcessTransport(TransportOptions transportOptions) throws IOException {
         this(transportOptions, (line) -> log.error("process error: {}", line));
@@ -65,9 +80,18 @@ public class ProcessTransport implements Transport {
     /**
      * Constructs a new ProcessTransport with the specified options and error handler.
      *
+     *
+     * 日本語
+     * 通信オプションとエラーハンドラーを指定して ProcessTransport を作成する。
      * @param transportOptions The transport options to use
+     *
+     * 使用するトランスポートのオプション
      * @param errorHandler The error handler to use
+     *
+     * 使用するエラーハンドラー
      * @throws java.io.IOException if starting the process fails
+     *
+     * プロセスを起動できない場合
      */
     public ProcessTransport(TransportOptions transportOptions, Consumer<String> errorHandler) throws IOException {
         this.transportOptions = transportOptions;

@@ -42,7 +42,7 @@ describe('hookSettings', () => {
       forScope: (scope: SettingScope) => {
         if (scope === SettingScope.User) return mockUser;
         if (scope === SettingScope.Project) return mockWorkspace;
-        return mockUser; // Default/Fallback
+        return mockUser; // Default/Fallback （既定値・代替値）
       },
       setValue: (
         scope: SettingScope,
@@ -144,6 +144,7 @@ describe('hookSettings', () => {
         SettingScope.User,
         'hooks',
         // Event key is deleted when no definitions remain
+        // 定義がなくなった場合はイベントのキーを削除する。
         {},
       );
     });
@@ -224,6 +225,7 @@ describe('hookSettings', () => {
 
       expect(result.status).toBe('success');
       // The definition with matcher 'write_file' should be removed (was its only hook)
+      // 条件 'write_file' の定義は、唯一のフックがなくなるため削除される。
       expect(mockSetValue).toHaveBeenCalledWith(
         SettingScope.Project,
         'hooks',
@@ -272,6 +274,7 @@ describe('hookSettings', () => {
       });
 
       // No hooks property
+      // hooks プロパティがない場合。
       const result = removeHook(mockSettings, hookEntry);
 
       expect(result.status).toBe('not-found');

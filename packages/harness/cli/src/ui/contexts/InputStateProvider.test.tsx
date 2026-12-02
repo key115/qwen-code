@@ -16,6 +16,7 @@ import { UIStateContext, type UIState } from './UIStateContext.js';
 import { waitFor } from '../../test-utils/async.js';
 
 // InputStateProvider reads isInputActive/conversationKey for the prompt stash.
+// InputStateProvider は、プロンプトの退避のために isInputActive と conversationKey を読み取る。
 const stashUiState = {
   isInputActive: true,
   conversationKey: 0,

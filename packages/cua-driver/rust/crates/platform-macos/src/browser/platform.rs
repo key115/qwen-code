@@ -1,4 +1,6 @@
 //! macOS identity and endpoint evidence for the first-class browser tools.
+//!
+//! ブラウザー専用ツールが macOS 上で識別情報とエンドポイントの根拠を取得するための実装。
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -44,6 +46,10 @@ impl BrowserCursorTracker {
     /// visibility changes needed for this action. An active tab owns the sole
     /// visible browser cursor in its native window. An inactive tab hides only
     /// its own cursor and never disturbs the cursor for the selected tab.
+    ///
+    /// セッションとタブの対応付けを記録し、今回の操作で必要なオーバーレイの表示変更だけを返す。
+    /// ネイティブウィンドウ内で唯一表示されるブラウザーカーソルはアクティブタブのものである。
+    /// 非アクティブタブは自身のカーソルだけを隠し、選択中のタブのカーソルに影響を与えない。
     fn update(
         &mut self,
         session: &str,
@@ -640,6 +646,10 @@ impl BrowserPlatform for MacOsBrowserPlatform {
         // Chromium can own unrelated loopback services. The setup path below
         // correlates a listener with the exact checkbox transition and the
         // pooled WebSocket claim proves the protocol before attachment.
+        // 承認の前に DevTools を識別するには、リスナーが存在するという情報だけでは
+        // 足りない。Chromium は無関係なループバックサービスも所有できる。後続の
+        // セットアップでは、リスナーと特定のチェックボックスの状態遷移を対応付け、
+        // 接続プールの WebSocket を確保する過程でプロトコルを確認してから接続する。
         Ok(None)
     }
 

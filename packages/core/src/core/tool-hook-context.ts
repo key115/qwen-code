@@ -30,6 +30,9 @@ function safePrefix(text: string, length: number): string {
  * Joins already-sanitized hook `additionalContext` segments (in the order
  * given) and bounds the result to `maxChars` characters, including the
  * truncation notice. Returns undefined when there is nothing to deliver.
+ *
+ * 日本語
+ * 整形済みのフックの additionalContext を渡された順に連結します。切り詰めた旨の表示も含め、maxChars 文字以内に収めます。届ける内容がなければ undefined を返します。
  */
 export function boundToolHookContext(
   segments: ReadonlyArray<string | undefined>,
@@ -52,6 +55,9 @@ export function boundToolHookContext(
  * part whose id matches; falls back to the only functionResponse when none
  * carries a matching id. Returns the input unchanged when no unambiguous
  * target exists.
+ *
+ * 日本語
+ * 入力を書き換えず、callId に属する functionResponse のテキストへフックのコンテキストを追記します。他の要素（メディア、入れ子の要素、隣接するテキスト）と functionResponse の ID と名前は維持します。ID が一致する要素を優先し、一致がなく functionResponse が一つならそれを使います。対象を一意に決められなければ入力をそのまま返します。
  */
 export function appendToolHookContextToParts(
   parts: Part[],
@@ -78,6 +84,9 @@ export function appendToolHookContextToParts(
  * (or its string `error`), without mutating the part. A structured output is
  * serialized first; a response with neither gets `output` set to `text`.
  * Parts without a functionResponse are returned unchanged.
+ *
+ * 日本語
+ * 要素自体を書き換えず、functionResponse の output または文字列の error に、空行を挟んで text を追記します。構造化された出力は先にシリアライズし、両方のフィールドがなければ output に text を設定します。functionResponse がない要素はそのまま返します。
  */
 export function appendTextToFunctionResponse(part: Part, text: string): Part {
   const functionResponse = part.functionResponse;

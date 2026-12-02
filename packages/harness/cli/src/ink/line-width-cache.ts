@@ -13,6 +13,8 @@ import { stringWidth } from './stringWidth.js';
 // During streaming, text grows but completed lines are immutable.
 // Caching stringWidth per-line avoids re-measuring hundreds of
 // unchanged lines on every token (~50x reduction in stringWidth calls).
+// ストリーミングでテキストは伸びても確定済みの行は変化しない。
+// stringWidth の結果を行ごとに記憶すると、各トークンで何百行も再計測せずに済み、呼び出し回数が約 50 分の 1 になる。
 const cache = new Map<string, number>();
 
 const MAX_CACHE_SIZE = 4096;
@@ -25,6 +27,8 @@ export function lineWidth(line: string): number {
 
   // Evict when cache grows too large (e.g. after many different responses).
   // Simple full-clear is fine — the cache repopulates in one frame.
+  // 多数の異なる応答などでキャッシュが大きくなりすぎたら消去する。
+  // 1 フレームで再び埋まるため、単純な全消去でよい。
   if (cache.size >= MAX_CACHE_SIZE) {
     cache.clear();
   }

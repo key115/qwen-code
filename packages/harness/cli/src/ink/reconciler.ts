@@ -42,9 +42,13 @@ import { version as reactVersion } from 'react';
 // accidentally breaking other third-party code.
 // See https://github.com/vadimdemedes/ink/issues/384
 // See https://github.com/vadimdemedes/ink/issues/648
+// 他のサードパーティーのコードに思わぬ影響を与えないよう、開発ツールへの接続は条件付きで行う。
+// 原文の Ink の issue 384、648 を参照。
 if (process.env['DEV'] === 'true') {
   // Intentionally no warning when the package is missing.
   // DEV may be set for other reasons; devtools is opt-in via installing the package.
+  // パッケージがない場合は意図的に警告しない。
+  // DEV は他の目的でも設定され得るため、開発ツールはパッケージをインストールした場合だけ有効にする。
   let isDevtoolsInstalled = false;
   try {
     import.meta.resolve('react-devtools-core');
@@ -100,6 +104,7 @@ const cleanupYogaNode = (node: DOMElement | TextNode): void => {
     yogaNode.unsetMeasureFunc();
     // Clear all references BEFORE freeing to prevent other code from
     // accessing freed WASM memory during concurrent operations
+    // 並行処理中に他のコードから解放済みの WASM メモリにアクセスされないよう、解放前にすべての参照を消す。
     clearYogaNodeReferences(node);
     yogaNode.freeRecursive();
   }
@@ -128,6 +133,10 @@ function setEventHandler(node: DOMElement, key: string, value: unknown): void {
  * `node.attributes` — comparing against `node.scrollTop` itself would re-assert
  * a stale React value on every commit and undo the renderer's adjustments.
  */
+// scrollTop は React のプロパティを DOM のフィールドに伝えるためのもの。
+// 描画側も node.scrollTop を読んで範囲内への補正、末尾追従、ホイール移動量の反映を行うので、プロパティ値が変わったときだけ書き込む。
+// 前回のプロパティ値は node.attributes に覚えておく。
+// node.scrollTop と直接比較すると各コミットで古い React の値に戻り、描画側の補正が消えてしまう。
 function applyScrollTop(node: DOMElement, value: unknown): void {
   if (node.attributes['scrollTop'] === value) return;
   node.attributes['scrollTop'] = value as DOMNodeAttribute;
@@ -174,6 +183,7 @@ function applyProp(node: DOMElement, key: string, value: unknown): void {
 export const dispatcher = new Dispatcher();
 
 // --- COMMIT INSTRUMENTATION (temp debugging) ---
+// 一時的なデバッグ用にコミットの情報を計測する。
 // eslint-disable-next-line custom-rules/no-process-env-top-level -- debug instrumentation, read-once is fine
 const COMMIT_LOG = process.env['QODEER_COMMIT_LOG'];
 let _commits = 0;
@@ -183,15 +193,21 @@ let _maxGapMs = 0;
 let _createCount = 0;
 let _prepareAt = 0;
 // --- END ---
+// コミットの計測はここまで。
 
 // --- SCROLL PROFILING (bench/scroll-e2e.sh reads via getLastYogaMs) ---
 // Set by onComputeLayout wrapper in ink.tsx; read by onRender for phases.
+// スクロールの計測。
+// ink.tsx の onComputeLayout のラッパーが設定し、onRender が段階別の時間を読む。
+// bench/scroll-e2e.sh は getLastYogaMs を通じて参照する。
 let _lastYogaMs = 0;
 let _lastCommitMs = 0;
 let _commitStart = 0;
 export function recordYogaMs(ms: number): void {
   // Accumulated, not overwritten: a frame can lay out several times while its
   // after-layout callbacks converge, and onFrame should report the whole cost.
+  // 上書きせずに合計する。
+  // レイアウト後のコールバックが安定するまで、1 フレーム内でレイアウトを複数回計算することがあるため、onFrame では全体の所要時間を報告する。
   _lastYogaMs += ms;
 }
 export function getLastYogaMs(): number {
@@ -209,6 +225,7 @@ export function resetProfileCounters(): void {
   _commitStart = 0;
 }
 // --- END ---
+// スクロールの計測はここまで。
 
 const reconciler = createReconciler<
   ElementNames,
@@ -221,7 +238,7 @@ const reconciler = createReconciler<
   unknown,
   DOMElement,
   HostContext,
-  null, // UpdatePayload - not used in React 19
+  null, // UpdatePayload - not used in React 19（UpdatePayload は React 19 では使わない。）
   NodeJS.Timeout,
   -1,
   null
@@ -413,9 +430,12 @@ const reconciler = createReconciler<
       // During unmount the container may already be detached from the root,
       // so walking up to find the FocusManager can fail.  Focus cleanup is
       // best-effort — the entire tree is being torn down anyway.
+      // アンマウント時にはコンテナがすでにルートから離れ、親をたどっても FocusManager を見つけられないことがある。
+      // ツリー全体を破棄している途中なので、フォーカスの後片付けは可能な範囲で行う。
     }
   },
   // React 19 commitUpdate receives old and new props directly instead of an updatePayload
+  // React 19 の commitUpdate は、updatePayload の代わりに新旧のプロパティを直接受け取る。
   commitUpdate(
     node: DOMElement,
     _type: ElementNames,
@@ -470,6 +490,7 @@ const reconciler = createReconciler<
     }
   },
   // React 19 required methods
+  // React 19 が要求するメソッド。
   maySuspendCommit(): boolean {
     return false;
   },
@@ -508,6 +529,8 @@ const reconciler = createReconciler<
 
 // Wire the reconciler's discreteUpdates into the dispatcher.
 // This breaks the import cycle: dispatcher.ts doesn't import reconciler.ts.
+// リコンサイラーの discreteUpdates をディスパッチャーに接続する。
+// dispatcher.ts が reconciler.ts をインポートせずに済み、循環依存を断てる。
 dispatcher.discreteUpdates = reconciler.discreteUpdates.bind(reconciler);
 
 export default reconciler;

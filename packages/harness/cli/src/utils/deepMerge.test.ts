@@ -59,6 +59,7 @@ describe('customDeepMerge', () => {
       path.join('.') === 'a' ? MergeStrategy.SHALLOW_MERGE : undefined;
     const result = customDeepMerge(getMergeStrategy, target, source);
     // This is still a deep merge, but the properties of the object are merged.
+    // 深いマージであり、オブジェクトのプロパティもマージする。
     expect(result).toEqual({ a: { x: 1, y: 2, z: 2 } });
   });
 
@@ -178,6 +179,7 @@ describe('customDeepMerge', () => {
 
   it('should use additionalProperties merge strategy for dynamic properties', () => {
     // Simulates how hooks work: hooks.disabled uses UNION, but hooks.PreToolUse (dynamic) uses CONCAT
+    // フックのマージを再現する。hooks.disabled は UNION、動的な hooks.PreToolUse は CONCAT を使う。
     const target = {
       hooks: {
         PreToolUse: [{ command: 'user-hook-1' }, { command: 'user-hook-2' }],
@@ -192,11 +194,14 @@ describe('customDeepMerge', () => {
     };
 
     // Mock the getMergeStrategyForPath behavior for hooks
+    // フック用に getMergeStrategyForPath の動作をモックにする。
     const getMergeStrategy = (path: string[]) => {
       const p = path.join('.');
       // hooks.disabled uses UNION strategy (explicitly defined in schema)
+      // hooks.disabled はスキーマで明示した UNION を使う。
       if (p === 'hooks.disabled') return MergeStrategy.UNION;
       // hooks.PreToolUse uses CONCAT strategy (via additionalProperties)
+      // hooks.PreToolUse は additionalProperties に従い CONCAT を使う。
       if (p === 'hooks.PreToolUse') return MergeStrategy.CONCAT;
       return undefined;
     };
@@ -204,6 +209,7 @@ describe('customDeepMerge', () => {
     const result = customDeepMerge(getMergeStrategy, target, source);
 
     // PreToolUse should concatenate
+    // PreToolUse は配列を連結する。
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     expect((result as any)['hooks']['PreToolUse']).toEqual([
       { command: 'user-hook-1' },
@@ -211,6 +217,7 @@ describe('customDeepMerge', () => {
       { command: 'workspace-hook-1' },
     ]);
     // disabled should union (deduplicate)
+    // disabled は和集合を取り、重複を除く。
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     expect((result as any)['hooks']['disabled']).toEqual(['hook-a', 'hook-b']);
   });

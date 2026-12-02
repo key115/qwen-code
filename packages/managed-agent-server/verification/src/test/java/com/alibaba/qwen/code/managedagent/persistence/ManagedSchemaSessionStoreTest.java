@@ -165,6 +165,9 @@ public class ManagedSchemaSessionStoreTest {
         // Writing the resource-backed body must not re-stamp the item: its modification
         // time belongs to the derived event timeline, so re-materializing an old session
         // cannot make every item look freshly changed.
+        // リソースに保持される本文を書いても、項目の更新時刻を付け直してはならない。
+        // 更新時刻は元のイベントから導いた時系列に属するため、古いセッションを再具体化しても全項目を新規
+        // 変更に見せない。
         assertThat(
                         jdbc.queryForObject(
                                 "SELECT gmt_modified FROM ma_message WHERE tenant_id = ?",
@@ -325,6 +328,8 @@ public class ManagedSchemaSessionStoreTest {
     }
 
     // A snapshot can predate the rename that won the tenant-scoped receipt key.
+    // スナップショットは、テナント単位の受領記録キーを先に取得した名前変更より前に作成されている場合が
+    // ある。
     @Test
     void aRacingSessionReusingARenameKeyAnswersConflictFromTheReceiptKey() {
         String other =
@@ -349,6 +354,7 @@ public class ManagedSchemaSessionStoreTest {
                                 tx.executeWithoutResult(
                                         status -> {
                                             // Pin this transaction's snapshot before the winner commits.
+                                            // 先行側のコミット前に、このトランザクションのスナップショットを固定する。
                                             jdbc.queryForObject(
                                                             "SELECT COUNT(*) FROM ma_request_receipt"
                                                                     + " WHERE namespace = 'SESSION_COMMAND'",
@@ -362,6 +368,7 @@ public class ManagedSchemaSessionStoreTest {
                         error -> assertThat(error.getCode()).isEqualTo("idempotency_conflict"));
         assertThat(store.requireSession(tenant, session).title()).isEqualTo("title");
         // The synchronous settlement writes no delivery row at all.
+        // 同期的な確定では配送行を一切書かない。
         assertThat(jdbc.queryForObject(
                         "SELECT COUNT(*) FROM ma_operation WHERE operation_kind = 'RENAME' AND tenant_id = ?",
                         Long.class,
@@ -392,6 +399,7 @@ public class ManagedSchemaSessionStoreTest {
                     .isEqualTo(1);
         }
         // Both titles settle synchronously; no delivery row is ever created.
+        // 両方のタイトルが同期的に確定し、配送行は作成されない。
         assertThat(store.requireSession(tenant, session).title()).isEqualTo("first");
         assertThat(store.requireSession(tenant, other).title()).isEqualTo("second");
         assertThat(jdbc.queryForObject(
@@ -405,6 +413,9 @@ public class ManagedSchemaSessionStoreTest {
         // Synchronous settlement writes no delivery row, so the tenant placement guard was the
         // only lock a first rename held across Sessions. Holding one rename's transaction open
         // must not hold back another Session's first rename, in the same tenant or another.
+        // 同期的な確定は配送行を書かないので、最初の名前変更がセッションをまたいで保持していたロックは
+        // テナントの配置ガードだけだった。ある名前変更のトランザクションを開いたままにしても、
+        // 同一テナントでも別テナントでも、別セッションの最初の名前変更を待たせてはならない。
         String otherTenant = sameTenant ? tenant : UUID.randomUUID().toString();
         String other = tx.execute(status -> store.insertSessionCommand(
                 otherTenant, "actor", "CREATE_SESSION", "create-other", "other-digest",
@@ -419,6 +430,8 @@ public class ManagedSchemaSessionStoreTest {
                 try {
                     // The hold must outlast the second rename's bound below, or a restored
                     // guard self-releases before that bound expires and the case passes.
+                    // ロックは下で使う2つ目の名前変更の制限時間より長く保持する。短いと旧ガードが復活していて
+                    // も、自ら先に解放されてテストが通ってしまう。
                     release.await(30, java.util.concurrent.TimeUnit.SECONDS);
                 } catch (InterruptedException interrupted) {
                     Thread.currentThread().interrupt();
@@ -427,7 +440,7 @@ public class ManagedSchemaSessionStoreTest {
             }));
             try {
                 if (!held.await(10, java.util.concurrent.TimeUnit.SECONDS)) {
-                    first.get(1, java.util.concurrent.TimeUnit.SECONDS); // rethrows the settlement's cause
+                    first.get(1, java.util.concurrent.TimeUnit.SECONDS); // rethrows the settlement's cause（確定処理の原因となった例外を投げ直す。）
                     throw new AssertionError("first rename did not reach the held point");
                 }
                 var second = threads.submit(() -> tx.execute(status -> store.settleRenameSync(

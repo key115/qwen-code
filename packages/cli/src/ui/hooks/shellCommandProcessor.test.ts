@@ -478,6 +478,9 @@ describe('useShellCommandProcessor', () => {
       });
 
       // The state update is functional, so we test it by executing it.
+      //
+      // 日本語
+      // 状態更新には関数が渡されるので、実際に呼び出して検証します。
       const updaterFn1 = setPendingHistoryItemMock.mock.lastCall?.[0];
       if (!updaterFn1) {
         throw new Error('setPendingHistoryItem was not called');
@@ -712,6 +715,9 @@ describe('useShellCommandProcessor', () => {
   describe('ActiveShellPtyId management', () => {
     beforeEach(() => {
       // The real service returns a promise that resolves with the pid and result promise
+      //
+      // 日本語
+      // 実際のサービスが返す Promise は、PID と結果を表す Promise を含む値で解決します。
       mockShellExecutionService.mockImplementation((_cmd, _cwd, callback) => {
         mockShellOutputCallback = callback;
         return Promise.resolve({
@@ -749,14 +755,23 @@ describe('useShellCommandProcessor', () => {
 
       await vi.waitFor(() => {
         // Wait for the second call which is the functional update
+        //
+        // 日本語
+        // 更新関数が渡される2回目の呼び出しを待ちます。
         expect(setPendingHistoryItemMock).toHaveBeenCalledTimes(2);
       });
 
       // The state update is functional, so we test it by executing it.
+      //
+      // 日本語
+      // 状態更新には関数が渡されるので、実際に呼び出して検証します。
       const updaterFn = setPendingHistoryItemMock.mock.lastCall?.[0];
       expect(typeof updaterFn).toBe('function');
 
       // The initial state is the first call to setPendingHistoryItem
+      //
+      // 日本語
+      // setPendingHistoryItem の初回呼び出しが初期状態です。
       const initialState = setPendingHistoryItemMock.mock.calls[0][0];
       const stateAfterPid = updaterFn(initialState);
 
@@ -850,11 +865,17 @@ describe('useShellCommandProcessor', () => {
       const execPromise = onExecMock.mock.calls[0][0];
 
       // The hook's state should not have changed to a PID
+      //
+      // 日本語
+      // フックの状態は PID に切り替わっていないはずです。
       expect(result.current.activeShellPtyId).toBeNull();
 
       await act(async () => await execPromise); // Let the promise resolve
 
       // And it should still be null after everything is done
+      //
+      // 日本語
+      // すべての処理が終わった後も null のままです。
       expect(result.current.activeShellPtyId).toBeNull();
     });
 

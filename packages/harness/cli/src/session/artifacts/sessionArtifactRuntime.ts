@@ -152,6 +152,7 @@ export class SessionArtifactRuntime {
   }
 
   /** Recovery sleeps never occupy the refresh queue or block SDK/Bridge readiness. */
+  // 復元の待ち時間中は更新キューを占有せず、SDK/Bridge が利用可能になるのを妨げない。
   recoverHostSnapshot(): Promise<void> {
     if (!this.hostRefresh) return Promise.resolve();
     if (this.hostRecovery) return this.hostRecovery.promise;
@@ -166,6 +167,7 @@ export class SessionArtifactRuntime {
         )
           return;
         // A normal turn refresh can satisfy recovery while its timer is pending.
+        // 復元タイマーが作動する前に、通常のターン更新で復元を完了できる。
         if (attempt > 0 && this.lastRefreshSucceeded) return;
         const result = await this.queueHostRefresh();
         if (
@@ -363,6 +365,8 @@ export class SessionArtifactRuntime {
       );
       // Preserve existing observation delivery for current-turn candidates. This
       // is the last Host directory, never a CLI fallback or fresh authorization.
+      // 現在のターンの候補については、従来どおり観測結果を届ける。ここで使うのは Host の
+      // 最後のディレクトリであり、CLI の代替ディレクトリや新たに認可したものではない。
       const retained = this.publishableSnapshot();
       if (retained !== null) this.publish(retained, true, observation);
       return { snapshot: null, retryable };

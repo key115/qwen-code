@@ -92,6 +92,9 @@ describe('gitProvider', () => {
     // On Windows, space escape is not done. But since UNIX_SHELL_SPECIAL_CHARS is mostly tested,
     // we can use a matcher that checks if escaping was applied (it differs per platform but that's handled by escapeShellPath).
     // Let's match the value against either unescaped (win) or escaped (unix).
+    // Windows では空白をエスケープしません。
+    // UNIX_SHELL_SPECIAL_CHARS はおおむね検証済みなので、ここではエスケープが適用されるかを確認するマッチャーを使います。
+    // プラットフォームによる差は escapeShellPath が処理するため、Windows の未エスケープ値と Unix のエスケープ済みの値のどちらかに一致すれば通します。
     const isWin = process.platform === 'win32';
     expect(result.suggestions[0].value).toBe(
       isWin ? 'branch(with)special' : 'branch\\(with\\)special',

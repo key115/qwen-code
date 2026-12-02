@@ -302,6 +302,8 @@ describe('<MaxSizedBox />', () => {
     });
     await waitUntilReady();
     // No indicator shown — Yoga clips visually but no "hidden" message
+    // 印は表示されない。
+    // Yoga が表示上は切り取るが、「hidden」メッセージは出ない。
     expect(lastFrame()).not.toContain('hidden');
     expect(lastFrame()).toMatchSnapshot();
     unmount();
@@ -339,6 +341,7 @@ describe('<MaxSizedBox />', () => {
     const lastLine = lines[lines.length - 1];
 
     // The last line should only contain the hidden indicator, no leaked content
+    // 最終行には非表示であることを示す印だけがあり、本文がはみ出していないこと。
     expect(lastLine).toMatch(
       /^\.\.\. last \d+ lines? hidden \(Ctrl\+O to show\) \.\.\.$/,
     );

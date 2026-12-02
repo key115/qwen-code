@@ -13,6 +13,7 @@ import { waitFor } from '../../test-utils/async.js';
 import { MainContent } from './MainContent.js';
 
 // The welcome header's async account/model loading is unrelated to scrolling.
+// ようこそヘッダーのアカウント情報・モデル情報の非同期取得は、スクロールの挙動に関係しない。
 vi.mock('./AppHeader.js', () => ({ AppHeader: () => null }));
 
 describe('alternate screen conversation scrolling', () => {

@@ -27,9 +27,9 @@ interface Subscription {
 }
 
 export interface SubscribeOptions {
-  /** Delivery serialization identity; defaults to `source`. */
+  /** Delivery serialization identity; defaults to `source`. （配信を直列化するための識別値です。既定では source を使います。） */
   name?: string;
-  /** Only receive events of this run. */
+  /** Only receive events of this run. （この実行のイベントだけを受け取ります。） */
   runId?: string;
 }
 
@@ -47,6 +47,12 @@ export type PublishInput<T extends LoopBusEventType> = Omit<
  *
  * Ported from the v1.0.0-preview `QueryEventBus` (587e3429cabf), with the
  * routing key renamed from queryId to runId to match main's agent loop.
+ *
+ * 日本語
+ * 配信だけを担当します。runId で経路を決め、実行状態には触れません。
+ * 同じ購読先と実行に属するイベントは発行順に1件ずつ配信されます。異なる実行同士は互いを待ちません。
+ * リスナーが例外を投げるか Promise を拒否した場合は handler.failed で通知します。
+ * v1.0.0-preview の QueryEventBus（587e3429cabf）から移植しました。main のエージェントループに合わせて、経路を決めるキーを queryId から runId に変更しています。
  */
 export class LoopEventBus {
   private readonly subscriptions = new Set<Subscription>();
@@ -88,7 +94,7 @@ export class LoopEventBus {
     }
   }
 
-  /** Report a failure of work a listener started but did not await. */
+  /** Report a failure of work a listener started but did not await. （リスナーが開始した処理を待たずに戻った場合に、その処理の失敗を報告します。） */
   reportFailure(source: HandlerName, event: AnyBusEvent, error: unknown): void {
     if (event.type === 'handler.failed') {
       debugLogger.warn(

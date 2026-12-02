@@ -31,7 +31,7 @@ import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-/** Real maintenance CLI, real worker and SQL; only the model is deterministic. */
+/** Real maintenance CLI, real worker and SQL; only the model is deterministic. （実際の保守 CLI、ワーカー、SQL を使い、モデルだけは決定的な応答を返す。） */
 final class HostedOperatorRecoveryProbe implements AutoCloseable {
     static final String RECOVERY_KEY_ID = "operator-recovery-v2";
     static final String RECOVERY_KEY = Base64.getEncoder().encodeToString(

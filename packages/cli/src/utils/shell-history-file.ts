@@ -15,6 +15,10 @@ export const SHELL_HISTORY_MAX_ENTRIES = MAX_INPUT_HISTORY_ENTRIES;
 const STALE_LOCK_MS = 10_000;
 // Outlast the stale window so an orphaned lock can be reclaimed before the
 // append gives up, rather than losing the new command to the retry budget.
+//
+// 日本語
+// 追記の再試行期限を、ロックが古いと判定されるまでの時間より長くする。
+// 期限までに残留したロックを回収できるようにし、新しいコマンドが失われるのを防ぐ。
 const LOCK_RETRIES = Object.freeze({
   retries: 120,
   factor: 1.25,
@@ -33,6 +37,9 @@ function parseJsonHistory(text: string): string[] | undefined {
     }
   } catch {
     // Fall through to the legacy line-based format.
+    //
+    // 日本語
+    // 従来の行単位形式に切り替える。
   }
   return undefined;
 }
@@ -41,6 +48,10 @@ function parseJsonHistory(text: string): string[] | undefined {
  * Reads shell history oldest-to-newest, matching the TUI's JSON and legacy
  * line-based formats. Malformed JSON is treated as a legacy history document,
  * never as permission to drop it.
+ *
+ * 日本語
+ * シェル履歴を古い順に読み取る。TUI の JSON 形式と従来の行単位形式に対応する。
+ * JSON として解析できない内容は従来形式の履歴として扱い、捨てない。
  */
 export function parseShellHistoryText(text: string): string[] {
   const json = parseJsonHistory(text);
@@ -79,6 +90,11 @@ export async function readShellHistoryFile(
  * Serializes TUI and daemon shell-history updates across processes. Both
  * producers reread inside the stale-reclaiming lock and write oldest-to-newest.
  * Contention yields to the event loop rather than spin-waiting on its thread.
+ *
+ * 日本語
+ * TUI とデーモンによるシェル履歴の更新をプロセス間で直列化する。
+ * どちらも古いロックを回収できる仕組みでロックし、その内側で履歴を読み直して古い順に書き込む。
+ * 競合した場合はスレッドで空回りせず、イベントループに制御を戻す。
  */
 export async function appendShellHistoryFile(
   filePath: string,
@@ -101,6 +117,10 @@ export async function appendShellHistoryFile(
     );
     // Keep the compromise check and final atomic replacement in the same
     // event-loop turn so the lock cannot be lost during an awaited commit.
+    //
+    // 日本語
+    // ロックに異常がないことの確認と、最後の不可分な置き換えを同じイベントループの反復で行う。
+    // 確定処理を await している間に、ロックを失わないようにするため。
     if (compromised) throw compromised;
     next.push(command);
     bounded = next.slice(-SHELL_HISTORY_MAX_ENTRIES);

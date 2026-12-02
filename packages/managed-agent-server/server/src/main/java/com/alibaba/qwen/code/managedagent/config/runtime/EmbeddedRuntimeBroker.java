@@ -151,6 +151,12 @@ public class EmbeddedRuntimeBroker implements RuntimeWarmer,
             // only sub-second values; a stale milliseconds-style override
             // passes. Fail before the provisioner exists rather than
             // degrade every v3 execution.
+            //
+            // 日本語
+            // 接尾辞なしの値は秒としてバインドされるので、
+            // この下限が拒否するのは 1 秒未満だけで、
+            // 従来のミリ秒表記の上書き値は通過する。すべての v3 実行の
+            // 動作を損ねる前に、プロビジョナーの生成前に検証で失敗させる。
             throw new IllegalStateException(
                     "Runtime Broker v3 result window must be at least "
                             + RuntimeBrokerService.MIN_V3_RESULT_WINDOW);
@@ -178,6 +184,10 @@ public class EmbeddedRuntimeBroker implements RuntimeWarmer,
         if (this.workspaces != null) {
             // Let the capability hint require the same recorded terminal digest
             // the relay's admission checks, so it never advertises a refused terminal.
+            //
+            // 日本語
+            // 端末機能のヒントにも、中継側の受け付けと同じ記録済み端末ダイジェストを要求し、
+            // 実際には拒否される端末を利用可能として通知しない。
             this.workspaces.setBindingRepository(bindingRepository);
         }
         WorkspaceRuntimeResolver workspaces = this.workspaces;
@@ -249,6 +259,11 @@ public class EmbeddedRuntimeBroker implements RuntimeWarmer,
         // The external foreground-Shell lane (#15512 slice C) needs both halves:
         // the worker's own read routes and the control-plane producer store. With
         // either missing the lane stays unavailable and dispatch refuses.
+        //
+        // 日本語
+        // 外部フォアグラウンド Shell 経路（#15512 段階 C）には、
+        // ワーカー自身の読み取りルートとコントロールプレーンのプロデューサー用ストアの両方が
+        // 必要である。どちらかが欠ければ経路は利用不可のままで、ディスパッチを拒否する。
         this.externalShellProducer = publicationData == null || externalRegistrations == null
                 || !RuntimeProviderKinds.EXTERNAL_WORKSPACE.equals(broker.getProvisioner())
                         ? null
@@ -271,6 +286,10 @@ public class EmbeddedRuntimeBroker implements RuntimeWarmer,
                                 : ssh.connections().publicationEndpoint(ssh.node(storage.nodeId())).toString();
                         // Only the external lane needs the horizon: its worker
                         // keeps the capture locally and never sees this grant.
+                        //
+                        // 日本語
+                        // 有効期限の上限を必要とするのは外部経路だけである。
+                        // そのワーカーは収録データをローカルに保持し、この許可情報を受け取らない。
                         long expiresAt = runtime != null
                                 && com.alibaba.qwen.code.runtimebroker.WorkspaceExecutionProfile
                                         .isExternalShellRequest(runtime.getRequest())
@@ -320,6 +339,11 @@ public class EmbeddedRuntimeBroker implements RuntimeWarmer,
         // Log the resolved window: a suffix-less config value binds as
         // seconds, so a stale milliseconds-style "1800000" meant as 30
         // minutes shows up here as PT500H.
+        //
+        // 日本語
+        // 解決後の時間枠をログに残す。接尾辞のない設定値は秒としてバインドされるため、
+        // 従来のミリ秒表記で 30 分を意図して "1800000" と
+        // 指定すると、ここに PT500H と表示される。
         LOG.info("Embedded Runtime Broker ready (v3 result window {})",
                 v3ResultWindow);
     }
@@ -342,6 +366,11 @@ public class EmbeddedRuntimeBroker implements RuntimeWarmer,
      * Marks an unbound Harness Session closed for later warm calls without
      * tearing down the worker. Workspace-bound close uses the durable fence
      * and harness-level drain through requestWorkspaceClose and closeWorkspace.
+     *
+     * 日本語
+     * ワーカーを停止せず、未紐付けの Harness Session を以後のウォームアップに対してクローズ済みにする。
+     * Workspace に紐付いたクローズでは、requestWorkspaceClose と
+     * closeWorkspace を通して永続フェンスと Harness 単位のドレインを使う。
      */
     @Override
     public CompletionStage<Void> drain(String sessionId) {
@@ -497,6 +526,11 @@ public class EmbeddedRuntimeBroker implements RuntimeWarmer,
      * and the close cascade's binding probe at registration time. The
      * closing lifecycle stays with this Broker alone — the wiring uses
      * {@code destroyMethod = ""} so Spring never closes it twice.
+     *
+     * 日本語
+     * この Broker が所有する Runtime Broker Service。子の結果の中継と、
+     * クローズの連鎖処理で登録時に行う紐付け確認のために公開する。閉じる責任はこの Broker だけが持つ。
+     * {@code destroyMethod = ""} を指定し、Spring が二重に閉じないようにする。
      */
     public RuntimeBrokerService service() {
         return service;
@@ -505,6 +539,10 @@ public class EmbeddedRuntimeBroker implements RuntimeWarmer,
     /** The resolver this Broker already built, or null when there is no
      * workspace execution store. Exposed so the capability hint can share the
      * very same placement authority instead of a provider lookup that finds no
+     *
+     * 日本語
+     * この Broker が構築済みのリゾルバー。ワークスペース実行ストアがなければ null。機能のヒントも
+     * 同じ配置判断を共有できるように公開し、Bean のないプロバイダーへの照会が必要にならないようにする。
      * bean. */
     public WorkspaceRuntimeResolver workspaceRuntimeResolver() {
         return workspaces;
@@ -547,7 +585,7 @@ public class EmbeddedRuntimeBroker implements RuntimeWarmer,
         return new RuntimeProviderRegistry().create(properties, transport, dependencies);
     }
 
-    /** The workspace ID this Broker resolves, which the Session Store shares. */
+    /** The workspace ID this Broker resolves, which the Session Store shares. （この Broker が解決し、Session Store と共有するワークスペース ID。） */
     public static String workspaceId(ManagedAgentProperties.RuntimeBroker broker) {
         return resolveWorkspaceId(broker, resolveWorkspaceCwd(broker));
     }

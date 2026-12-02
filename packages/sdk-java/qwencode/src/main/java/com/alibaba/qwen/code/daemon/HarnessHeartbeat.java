@@ -1,6 +1,6 @@
 package com.alibaba.qwen.code.daemon;
 
-/** Server timestamp returned by a Hosted Harness heartbeat. */
+/** Server timestamp returned by a Hosted Harness heartbeat. （Hosted Harness のハートビートが返すサーバー時刻。） */
 public final class HarnessHeartbeat {
     private final String harnessSessionId;
     private final String harnessClientId;

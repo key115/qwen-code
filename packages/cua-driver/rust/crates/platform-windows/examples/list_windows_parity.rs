@@ -1,4 +1,6 @@
 //! Parity check for `list_windows`.
+//!
+//! `list_windows` の動作を参照実装と照合する。
 
 use std::io::{Read, Write};
 use std::time::{Duration, Instant};
@@ -63,6 +65,10 @@ fn main() {
     // scoped to the caller's window station which has no on-screen
     // windows, so an empty array here is correct behavior — not a
     // regression. Skip the "non-empty" assertion in that case.
+    // ウィンドウを列挙するには、接続された対話デスクトップが必要。サービスや SSH 経由で
+    // 起動したプロセスなどのセッション 0 では、`EnumWindows` は呼び出し元の
+    // ウィンドウステーション内だけを対象にし、そこには画面上のウィンドウがない。
+    // この場合、空配列が返るのが正しいため、「空でない」という検証を飛ばす。
     let in_session_0 = matches!(platform_windows::diagnostics::current_session_id(), Some(0),);
     if in_session_0 {
         println!(
@@ -89,6 +95,7 @@ fn main() {
             );
         }
         // bounds shape
+        // bounds の構造を確認する。
         for k in &["x", "y", "width", "height"] {
             assert!(
                 w.pointer(&format!("/bounds/{k}")).is_some(),
@@ -97,6 +104,8 @@ fn main() {
         }
         // Swift omits these on Windows (SPI unavailable); explicitly assert
         // they are NOT present.
+        // Windows では SPI が使えず、Swift 版はこれらのフィールドを
+        // 省く。実際に存在しないことを明示的に確認する。
         assert!(
             w.get("on_current_space").is_none(),
             "on_current_space should be omitted on Windows"
@@ -115,6 +124,7 @@ fn main() {
     );
 
     // Pid-filter warning path.
+    // PID で絞った場合の警告の経路。
     let resp2 = req(
         &mut pipe,
         r#"{"method":"call","name":"list_windows","args":{"pid":4294967295}}"#,

@@ -124,6 +124,10 @@ describe('ChatRecordingService - artifact summary sidecar', () => {
   it('preserves an existing sidecar across legacy events without a count', async () => {
     // An older daemon (or a run of count-less events) continuing a session
     // must not erase the count the list already shows.
+    //
+    // 日本語
+    // 古いデーモンがセッションを続ける場合や、件数を含まないイベントが続く場合も、
+    // 一覧ですでに表示している件数を消してはいけません。
     writeSessionArtifactSummarySidecar(sidecarPath, 4);
     await service.recordSessionArtifactEvent(eventPayload());
     expect(readSessionArtifactSummarySidecar(sidecarPath)?.artifactCount).toBe(
@@ -156,6 +160,13 @@ describe('ChatRecordingService - artifact summary sidecar', () => {
     // never land under ANY order, so an absence check would be vacuous
     // (the order-discriminating fixtures below keep the sidecar path
     // writable).
+    //
+    // 日本語
+    // chats ディレクトリへの書き込みを妨げ、失敗を返す追記処理が拒否されるようにします。
+    // ここでは補助ファイルを検証しません。ディレクトリに書けなければ、
+    // どちらの順で書き込んでも補助ファイルが作られず、ファイルの不在で順序を確認できないためです。
+    // 順序を判別する下のフィクスチャーでは、
+    // 補助ファイルのパスには書き込めるようにします。
     rmSync(chatsDir, { recursive: true, force: true });
     writeFileSync(chatsDir, 'not a directory');
     await expect(
@@ -168,6 +179,12 @@ describe('ChatRecordingService - artifact summary sidecar', () => {
     // while the sidecar path stays writable. A sidecar written BEFORE the
     // append would land here, so the absence assertion pins the order
     // (the blocked-dir fixture above cannot distinguish order).
+    //
+    // 日本語
+    // ジャーナルのパスにディレクトリを置き、追記を失敗させます。
+    // 補助ファイルのパスには書き込めるので、補助ファイルを追記より先に書く実装なら
+    // ファイルが作成されます。その不在を検証すれば、処理順を確認できます。
+    // 上のようにディレクトリ全体へ書けないケースでは、順序を判別できません。
     mkdirSync(path.join(chatsDir, `${SESSION_ID}.jsonl`));
     await expect(
       service.recordSessionArtifactEvent(eventPayload(3)),
@@ -177,6 +194,9 @@ describe('ChatRecordingService - artifact summary sidecar', () => {
 
   it('does not write the snapshot sidecar ahead of a failing journal append', async () => {
     // Mirror of the event-path order witness for the snapshot write.
+    //
+    // 日本語
+    // イベント書き込み側と同じ方法で、スナップショット書き込みの順序を確認します。
     mkdirSync(path.join(chatsDir, `${SESSION_ID}.jsonl`));
     await expect(
       service.recordSessionArtifactSnapshot(

@@ -5,6 +5,7 @@
  */
 
 /** Reading and checking the `mcpServers` of the user settings file. */
+// ユーザー設定ファイルの `mcpServers` を読み取り、検証する。
 
 import { createHash } from 'node:crypto';
 import { isRecord, resolveMcpTransportType } from '@qwen-code/core';
@@ -13,6 +14,7 @@ import { skipInvalidMcpServerConfigs } from '../../../config/settingsCompatibili
 import { DaemonMcpError } from './errors.js';
 
 /** Throws when the user settings file could not be read. */
+// ユーザー設定ファイルを読み取れなければ例外を投げる。
 export function requireReadable(settings: LoadedSettings): LoadedSettings {
   if (settings.isUserSettingsLoadRejected()) {
     throw new DaemonMcpError(
@@ -24,6 +26,7 @@ export function requireReadable(settings: LoadedSettings): LoadedSettings {
 }
 
 /** `mcpServers` as written in the user settings file (variables unexpanded). */
+// ユーザー設定ファイルに書かれたままの `mcpServers`。変数は展開しない。
 export function rawUserMcpServers(
   settings: LoadedSettings,
 ): Record<string, unknown> {
@@ -34,6 +37,7 @@ export function rawUserMcpServers(
 }
 
 /** sha256 of the canonical `mcpServers` JSON: insensitive to key order. */
+// 正規化した `mcpServers` の JSON の sha256。キーの順序に依存しない。
 export function mcpConfigVersion(mcpServers: unknown): string {
   return createHash('sha256')
     .update(canonicalJson(mcpServers ?? {}))
@@ -57,6 +61,8 @@ export function canonicalJson(value: unknown): string {
  * Why an entry cannot be saved or loaded, one line per problem; empty when it
  * can. The settings loader's rules, plus a transport settings can hold.
  */
+// 項目を保存または読み込めない理由を、問題１つにつき１行で示す。問題がなければ空。
+// 設定ローダーの規則に加えて、設定に保存できる通信方式かを調べる。
 export function configIssues(configKey: string, config: unknown): string[] {
   if (!isRecord(config)) return ['config must be an object.'];
   const probe = { mcpServers: { [configKey]: structuredClone(config) } };

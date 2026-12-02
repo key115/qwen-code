@@ -22,6 +22,22 @@
 //! (e.g., to trigger live-search debounce handlers).
 //! Unicode character synthesis emits LF/CR as Return and coalesces CRLF. Atomic AX
 //! insertion retains literal text semantics.
+//!
+//! Swift の参照実装 TypeTextTool.swift に合わせた type_text ツール。
+//!
+//! AXSelectedText 属性への書き込みにより、現在のカーソル位置に一度の呼び出しでテキスト全体を挿入する。
+//! NSTextField、NSTextView、Safari の WKWebView 内の入力欄など、
+//! 標準の Cocoa テキストビューではこの方法を優先する。
+//! CGEvent で1キーずつ入力を生成するより大幅に速い。
+//!
+//! kAXSelectedText を実装しない Chromium や Electron の入力欄では、
+//! CGEvent で1文字ずつキー入力を送る方法に切り替える。
+//! 呼び出し側でアプリの種類を判定する必要はない。
+//!
+//! ライブ検索のデバウンス処理を動かしたい場合など、文字ごとの
+//! 入力間隔を明示的に制御する必要があれば type_text_chars を使う。
+//! Unicode 文字からキー入力を生成する場合は LF と CR を Return として送り、CRLF はひとまとめにする。
+//! AX による一括挿入では元のテキストをそのまま扱う。
 
 use async_trait::async_trait;
 use cua_driver_contract::TypeTextInput;
@@ -210,9 +226,12 @@ impl Tool for TypeTextTool {
         };
         // Strip trailing agent-protocol closing tags — see
         // cua_driver_core::text_sanitize docs for rationale.
+        // 末尾にあるエージェントプロトコルの閉じタグを取り除く。
+        // 理由は cua_driver_core::text_sanitize の説明を参照。
         let text = cua_driver_core::text_sanitize::strip_trailing_agent_protocol_tags(&text_raw)
             .into_owned();
         // Surface 6: element_token / element_index precedence resolution.
+        // Surface 6 での element_token と element_index の優先順位を解決する。
         let element_token_arg = args.opt_str("element_token");
         let window_id_arg = args.opt_u64("window_id").map(|v| v as u32);
         let element_index_arg = args.opt_u64("element_index").map(|v| v as usize);
@@ -249,6 +268,8 @@ impl Tool for TypeTextTool {
 
         // Validate element_index requires window_id (still applies for
         // the legacy integer path; token path already resolved window_id).
+        // element_index を指定した場合は window_id があることを確認する。
+        // この要件は従来の整数の添字に引き続き適用し、トークンで指定した場合はすでに window_id を解決している。
         if element_index.is_some() && window_id.is_none() {
             return ToolResult::error("window_id is required when element_index is used.");
         }
@@ -256,6 +277,8 @@ impl Tool for TypeTextTool {
         // Argument-shape errors are reported before any gating or retained
         // lookups: a malformed call must fail the same way regardless of
         // background-target state.
+        // 引数の形式に関するエラーは、操作可否の判定や、参照を保持するための検索より前に報告する。
+        // バックグラウンドの対象がどのような状態でも、不正な形式の呼び出しは同じ理由で失敗しなければならない。
         let px = args.get("x").and_then(|v| v.as_f64());
         let py = args.get("y").and_then(|v| v.as_f64());
         if px.is_some() && py.is_some() && element_index.is_some() {
@@ -311,6 +334,8 @@ impl Tool for TypeTextTool {
         if let (Some(cx), Some(cy)) = (px, py) {
             // The px form has no exact element for a semantic-only write; when
             // the keyboard rung is refused, refuse before the focus click too.
+            // ピクセル指定では、AX による書き込みだけを行う場合に必要な、明確に特定された要素がない。
+            // キーボード操作が許可されなければ、フォーカスを与えるためのクリックも行う前に拒否する。
             if let BackgroundKeyboardPolicy::SemanticOnly(ref refusal) = keyboard_policy {
                 let wid = window_id.expect("gate ran only with window_id");
                 return super::background_refusal_result(pid, wid, refusal);
@@ -422,6 +447,9 @@ impl Tool for TypeTextTool {
 
         // Unwrap the delivery envelope: a structured refusal means no
         // actuator ran and the caller gets the exact reason.
+        // 操作の配送結果を取り出す。
+        // 構造化した拒否応答が返った場合、入力を送る処理は
+        // 実行されておらず、呼び出し側には拒否した正確な理由が伝わる。
         let result = match result {
             Ok(Ok(TypeTextDelivery::Refused(refusal))) => {
                 let wid = window_id.expect("background refusals require a window target");
@@ -455,6 +483,16 @@ impl Tool for TypeTextTool {
                 // chrome (address bar, toolbar) stays trusted. Probe ONLY when a
                 // path with AXValue-only verification would otherwise confirm, so
                 // native types and already-unverified deliveries pay nothing.
+                // 対象の種類に応じて反映を確認する。
+                // Chromium、WebKit、Electron が表示するウェブコンテンツでは、
+                // AXValue をレンダラーとは独立した証拠にはできない。
+                // AX による書き込みやキー入力の生成後、レンダラーや DOM に
+                // 編集が反映されていなくても AXValue だけが変わることがある。
+                // Slack の検索や Chrome で開いた X で起きた誤確認がこれに当たる。
+                // AXWebArea を祖先に持つかを要素単位で判定すれば、ブラウザーと Electron に同じ基準を
+                // 使いつつ、アドレスバーやツールバーなどブラウザー自身のネイティブ UI は信頼できる。
+                // AXValue だけを根拠に成功と判定しそうな場合に限って調べるので、ネイティブの
+                // テキスト入力や、すでに未確認と判断した操作には余計な処理が生じない。
                 let target_is_web_content = verified
                     && path_has_untrusted_web_readback(path)
                     && target_in_web_area(pid, element_ptr, window_id);
@@ -469,6 +507,10 @@ impl Tool for TypeTextTool {
                 // CGEvent rung the app may have dropped). Don't dress that as a
                 // confirmed insert — tell the agent to look, and point at the
                 // right next rung.
+                // verified が false の場合、ドライバーは文字列の反映を確認できていない。
+                // Electron の AX が書いた値をそのまま返した場合、Catalyst で AXValue を
+                // 読めない場合、アプリが CGEvent を処理しなかった可能性がある場合などが該当する。
+                // 挿入を確認したとは報告せず、エージェントに状態を観察するよう伝え、次に使うべき方法を示す。
                 let (mark, note) = if verified {
                     ("✅ Inserted", String::new())
                 } else if untrusted_web_readback {
@@ -509,6 +551,10 @@ impl Tool for TypeTextTool {
                     // positive read-back is "confirmed"; an unreadable/unchanged
                     // AXValue, a dropped CGEvent rung, or an Electron AX echo we
                     // refuse to trust is "unverifiable".
+                    // effect は verified による読み戻しの3状態に対応する。
+                    // 信頼できる読み戻しで反映を確認できれば confirmed。
+                    // AXValue を読めない、値が変わらない、CGEvent が無視された、または
+                    // Electron の AX が値をそのまま返しただけで信用できない場合は unverifiable。
                     let mut s = serde_json::json!({
                         "path": path,
                         "characters": char_count,
@@ -525,6 +571,10 @@ impl Tool for TypeTextTool {
                         // an embedded web view (Electron, no CDP) → the element px
                         // action. It's a renderer/DOM-focus problem, never a
                         // foreground one.
+                        // ウェブコンテンツの AXValue を読み戻した場合。
+                        // 実際のブラウザータブなら、CDP 経由で DOM を操作する page ツールが確実な方法になる。
+                        // Electron のように CDP を使えない埋め込みウェブビューなら、要素をピクセルで指定する操作を使う。
+                        // 問題はレンダラーや DOM のフォーカスであり、アプリが前面にあるかどうかには左右されない。
                         let escalation =
                             match web_readback_next_rung(electron_web_content, used_pixel_focus) {
                                 Some("px") => Some((
@@ -574,9 +624,13 @@ impl Tool for TypeTextTool {
 }
 
 // ── Blocking implementation ───────────────────────────────────────────────────
+// ブロッキング処理の実装。
 
 /// Which delivery path was taken. Surfaced as `structuredContent.path`
 /// on success.
+///
+/// 実際に使った配送経路。
+/// 成功時には structuredContent.path に載せる。
 const PATH_AX: &str = "ax";
 const PATH_KEY_EVENTS: &str = "key_events";
 const PATH_KEY_EVENTS_FG: &str = "key_events_fg";
@@ -589,6 +643,13 @@ const PATH_KEY_EVENTS_FG: &str = "key_events_fg";
 // queueing, response serialization, and transport.
 // Atomic AX writes are deliberately excluded: their cost does not scale per
 // character and a single write remains the preferred route for large text.
+// デーモンとの通信には、要求あたり120秒の期限がある。
+// 文字からのキー入力生成は同期処理で、1文字につき最低でもキーを押した後の
+// 8ミリ秒に加え、指定された遅延またはキーを離した後の8ミリ秒がかかる。
+// 予定されている待ち時間の合計と読み戻しの見積もりは100秒以内に収め、残る20秒をイベントの
+// 生成・送信、配送、フォーカスの補助、待ち行列、応答のシリアライズと通信に確保する。
+// 一度で行う AX 書き込みは1文字ごとにコストが増えず、
+// 長いテキストで優先する方法なので、この制限には含めない。
 const SYNTHESIS_BUDGET_MS: u64 = 100_000;
 const KEY_DOWN_GAP_MS: u64 = 8;
 
@@ -785,6 +846,11 @@ enum BackgroundKeyboardPolicy {
 /// Delivery envelope for `type_text_blocking`: either an actuator ran
 /// (`Typed`), or the exact-target decision refused before any event was
 /// posted (`Refused`) and the caller must return the structured refusal.
+///
+/// type_text_blocking の配送結果を表す。
+/// Typed は入力処理を実行したことを示す。
+/// Refused はイベントを送る前に正確な対象を確認する段階で拒否した
+/// ことを示し、呼び出し側はその構造化された拒否応答を返す必要がある。
 enum TypeTextDelivery {
     Typed(TypeTextOutcome),
     Refused(BackgroundRefusal),
@@ -803,6 +869,15 @@ enum TypeTextDelivery {
 ///   ancestry is proven and semantic AX executes → `SemanticOnly`;
 /// - otherwise the structured refusal result is returned and no input of any
 ///   kind (including a px focus click) may be sent.
+///
+/// ウィンドウを指定してバックグラウンドで type_text を呼ぶ場合の、キーボード入力の方針を決める。
+///
+/// 指定対象について最新の情報を一度集め、次のようにコアの純粋な判定処理に渡す。
+/// - InsertText を実行できる場合は Allowed。
+///   ひと通りの入力経路を使用できる。
+/// - InsertText は拒否されても、呼び出し元が要素を明示し、その親子関係から
+///   対象を確認でき、AX による意味的な操作を実行できる場合は SemanticOnly。
+/// - それ以外は構造化した拒否応答を返し、フォーカスを与えるピクセルクリックを含めて一切入力しない。
 async fn background_keyboard_policy(
     pid: i32,
     window_id: u32,
@@ -845,6 +920,9 @@ struct TypeTextOutcome {
     path: &'static str,
     verified: bool,
     /// Present only for a verified complete insertion, never an inferred prefix.
+    ///
+    /// 完全な挿入を確認した場合だけ値を入れる。
+    /// 先頭部分だけが入力されたと推測して埋めることはない。
     delivered_chars: Option<usize>,
 }
 
@@ -876,6 +954,19 @@ fn foreground_settle_ms(pid: i32, frontmost_pid: Option<i32>) -> u64 {
 /// Apps that normalize input (smart quotes, autocomplete) may fail the
 /// substring/length test even though something landed — we report `false`
 /// (unverified) rather than erroring, so the agent can still confirm.
+///
+/// キー入力で送ったテキストが実際に反映されたか、値を読み戻して確認する。
+///
+/// before と after は、対象フィールドの AXValue をキー入力の前後に読み取った値。
+/// 入力されたテキストの反映を確実に確認できるかどうかを返す。
+/// - 操作後の値 after を読めず None の場合は、検証不能として false を返す。
+///   Catalyst の場合などが該当し、エージェントがスクリーンショットで確かめる必要がある。
+/// - after に入力テキスト全体が含まれていれば true。
+/// - 入力テキストが空なら、そのまま true。
+///
+/// スマート引用符や自動補完など、アプリが入力を正規化する場合は、
+/// 実際に何かが入力されても部分文字列や長さの検査に通らないことがある。
+/// エージェントが改めて確認できるよう、エラーではなく未確認を表す false を返す。
 #[cfg(test)]
 fn verify_typed(before: Option<&str>, after: Option<&str>, text: &str) -> bool {
     matches!(typed_progress(before, after, text), TypedProgress::Complete)
@@ -883,6 +974,9 @@ fn verify_typed(before: Option<&str>, after: Option<&str>, text: &str) -> bool {
 
 /// Confirm only a complete insertion that explains the before/after change.
 /// A length delta alone cannot locate a retry suffix when text was selected.
+///
+/// 入力前後の変化を完全に説明できる挿入だけを確認済みとする。
+/// テキストが選択されていた場合は、長さの差だけから未入力部分の開始位置を決められない。
 fn typed_progress(before: Option<&str>, after: Option<&str>, text: &str) -> TypedProgress {
     if text.is_empty() {
         return TypedProgress::Complete;
@@ -906,6 +1000,10 @@ fn typed_progress(before: Option<&str>, after: Option<&str>, text: &str) -> Type
 /// Read the focused/target field's `AXValue`, for before/after read-back.
 /// Re-fetches the focused element each call when no explicit element is given
 /// (cheap, and focus is stable across our own keystrokes).
+///
+/// フォーカス中のフィールドまたは指定されたフィールドから AXValue を読み、操作前後の照合に使う。
+/// 要素の明示指定がなければ毎回フォーカス中の要素を取得し直す。
+/// この取得は軽く、こちらからキーを送る間はフォーカスが安定している。
 fn read_axvalue(pid: i32, element_ptr_and_idx: Option<(usize, Option<usize>)>) -> Option<String> {
     if let Some((ptr, _)) = element_ptr_and_idx {
         unsafe { copy_string_attr(ptr as AXUIElementRef, "AXValue") }
@@ -926,6 +1024,14 @@ fn read_axvalue(pid: i32, element_ptr_and_idx: Option<(usize, Option<usize>)>) -
 /// focused field must never supply before/after evidence for the requested
 /// target — an unprovable focus reads as `None` (unverifiable), never as
 /// sibling data. Without a window the legacy pid-global read applies.
+///
+/// read_axvalue の読み取り先を特定のウィンドウに限ったもの。
+/// 要素が明示されず window_id が分かっている場合、フォーカス中の要素から
+/// 親をたどり、指定ウィンドウに属することを証明できたときにだけ使う。
+/// 同一プロセスの別ウィンドウでフォーカスされているフィールドを、
+/// 要求対象の入力前後の証拠にしてはならない。
+/// 所属を確かめられない場合は別のウィンドウのデータを使わず、検証不能を表す None とする。
+/// ウィンドウ指定がなければ従来どおり PID 全体を対象に読む。
 fn read_axvalue_bound(
     pid: i32,
     element_ptr_and_idx: Option<(usize, Option<usize>)>,
@@ -953,6 +1059,14 @@ fn read_axvalue_bound(
 /// browser's OWN native chrome (address bar, toolbar) has no `AXWebArea`
 /// ancestor, so it stays trusted. Walks a bounded ancestor chain; each
 /// `AXParent` copy is released, and it stops at the window/app boundary.
+///
+/// 指定した、またはフォーカス中の AX 要素が AXWebArea を
+/// 祖先に持ち、ウェブコンテンツの部分木にある場合は true。
+/// Chrome、Safari、Slack、VS Code、X の投稿欄など、Chromium、WebKit、Electron が描画する領域が該当する。
+/// レンダラーや DOM に届かなくても AX で書き込んだ値を AXValue が
+/// そのまま返すことがあるため、そこでの読み戻しは独立した確認にならない。
+/// ブラウザー本体のアドレスバーやツールバーには AXWebArea の祖先がなく、そちらは引き続き信頼できる。
+/// 親をたどる長さに上限を設け、取得した各 AXParent を解放し、ウィンドウまたはアプリの境界で止める。
 pub(super) fn target_in_web_area(
     pid: i32,
     element_ptr_and_idx: Option<(usize, Option<usize>)>,
@@ -969,6 +1083,12 @@ pub(super) fn target_in_web_area(
         // sibling state must never vouch for the target. When window-bound
         // reacquisition fails, fail closed: report web content (untrusted
         // read-back) rather than trusting an unproven surface.
+        // 開始点には、指定した要素を借用して使うか、取得したフォーカス中の要素を所有して使う。
+        // 前者は解放せず、後者は使い終えたら解放する。
+        // ウィンドウを指定した要求では、そのウィンドウ自身のフォーカス中の要素に限って判定する。
+        // PID のフォーカス中の要素は同じプロセスの別ウィンドウに属する可能性があり、対象の代わりにはならない。
+        // 指定ウィンドウで要素を再取得できなければ、根拠のない値を
+        // 信用せず、読み戻しを信頼できないウェブコンテンツとして扱う。
         let (start, start_owned) = match element_ptr_and_idx {
             Some((ptr, _)) => (ptr as AXUIElementRef, false),
             None => match window_id {
@@ -993,6 +1113,7 @@ pub(super) fn target_in_web_area(
                     break;
                 }
                 // No web area lives above the window/app root — stop.
+                // ウィンドウまたはアプリのルートより上にウェブ領域はないので、ここで親の走査を止める。
                 Some("AXWindow") | Some("AXApplication") | None => break,
                 _ => {}
             }
@@ -1080,6 +1201,11 @@ fn cgevent_type_verified(
     // particular, Chromium can acknowledge the posting process while a long
     // tail remains queued. Poll until a complete insertion is observable;
     // partial-looking changes do not establish a safe retry offset.
+    // CGEvent の送信とレンダラーの処理は非同期。
+    // 特に Chromium では、多くのイベントがまだキューに
+    // 残っていても、送信元プロセスに受付を通知することがある。
+    // 文字列全体の挿入を観測できるまでポーリングする。
+    // 一部が入ったように見えても、安全に再試行を始める位置は決められない。
     let deadline = std::time::Instant::now() + DELIVERY_DRAIN_TIMEOUT;
     Ok(await_typed_delivery(before, text, deadline, || {
         read_axvalue_bound(pid, element_ptr_and_idx, window_id)
@@ -1096,6 +1222,11 @@ fn await_typed_delivery(
     // value would invent a partial count and recommend replaying prior input.
     // This verifier is used only after keystrokes; atomic AX insertion keeps
     // its separate literal-text read-back.
+    // Return によってフィールドを送信したり別のセルに移動したりする場合がある。
+    // 一つのフィールドの値だけを比較すると、実際には確かめられない挿入
+    // 済み文字数を報告し、送信済みの入力を再送するよう勧めてしまう。
+    // この検証はキー入力の後だけで使う。
+    // AX による一括挿入では別途、テキストをそのまま読み戻して確認する。
     if text.contains(['\n', '\r']) {
         return (false, None);
     }
@@ -1130,6 +1261,10 @@ fn app_text_allows_ax(text: &str, synthesize_only: bool) -> bool {
 /// Returns `(detail, path, verified)`. `verified` is `true` only when a
 /// read-back positively confirmed the text; `false` means the agent must
 /// confirm the result from a fresh observation before deciding what to do next.
+///
+/// 詳細、配送経路、確認済みかどうかの組を返す。
+/// verified が true なのは、読み戻しでテキストの反映を確認できたときだけ。
+/// false なら次の操作を決める前に、エージェントが改めて観測して結果を確かめる必要がある。
 fn type_app_text(
     pid: i32,
     window: u32,
@@ -1252,6 +1387,10 @@ fn type_text_blocking(
     // An unreadable value is not evidence that the field is empty — and for a
     // window-addressed request it must come from the exact target window,
     // never a same-process sibling.
+    // どの経路も使う前に取得したフィールドの値は、読み戻しの照合だけに使う。
+    // 値が読めないことは、フィールドが空である証拠ではない。
+    // ウィンドウを指定した要求では、値はそのウィンドウから読む必要が
+    // あり、同じプロセスの別ウィンドウから読んではならない。
     let before = read_axvalue_bound(pid, element_ptr_and_idx, window_id);
 
     // --- Foreground rung: explicit agent request (skip AX/background ladder). ---
@@ -1358,6 +1497,9 @@ fn type_text_blocking(
         // A terminal insert has no semantic AX rung: when the exact-target
         // decision restricted this request to semantic-only, there is nothing
         // safe to run — refuse before posting anything.
+        // 端末への文字挿入には意味的な AX 操作の経路がない。
+        // 対象を確認した結果、この要求がその経路だけに制限された場合
+        // は安全に実行できる操作がないので、何も送らずに拒否する。
         if let BackgroundKeyboardPolicy::SemanticOnly(refusal) = keyboard_policy {
             return Ok(TypeTextDelivery::Refused(refusal));
         }
@@ -1395,6 +1537,10 @@ fn type_text_blocking(
     // Without an explicit element, a window-addressed request may only write
     // to the focused element when it provably belongs to the exact target
     // window — a sibling window's focused field is not the requested target.
+    // バックグラウンド処理の第1段階は、対象またはフォーカス中の要素の AX SelectedText を書き込むこと。
+    // 要素を明示せずウィンドウを指定した場合は、フォーカス中の
+    // 要素が確実にそのウィンドウに属するときだけ書き込める。
+    // 別のウィンドウのフォーカス中のフィールドは要求の対象ではない。
     let ax_target: Option<(AXUIElementRef, bool, Option<usize>)> = match element_ptr_and_idx {
         Some((ptr, idx)) => Some((ptr as AXUIElementRef, /*owns=*/ false, idx)),
         None => match window_id {
@@ -1412,6 +1558,8 @@ fn type_text_blocking(
         let err = unsafe { set_string_attr(element, "AXSelectedText", text) };
         // Even an unchanged value can mean selection was replaced by identical
         // text. A successful AX write must not be replayed through CGEvent.
+        // 値が変わらなくても、選択範囲を同じテキストで置き換えた可能性がある。
+        // 成功した AX 書き込みを CGEvent で再送してはならない。
         let after = unsafe { copy_string_attr(element, "AXValue") };
         let ax_progress = if err == kAXErrorSuccess {
             Some(typed_progress(before.as_deref(), after.as_deref(), text))
@@ -1458,6 +1606,9 @@ fn type_text_blocking(
     // The semantic AX rung did not land and this request is restricted to it:
     // the process-scoped CGEvent rung could reach a sibling window, so return
     // the structured refusal instead of escalating.
+    // この要求で許された意味的な AX 操作が反映されなかった。
+    // プロセス単位の CGEvent 経路では別のウィンドウに入力が届く可能性が
+    // あるため、そちらに切り替えず、構造化した拒否結果を返す。
     if let BackgroundKeyboardPolicy::SemanticOnly(refusal) = keyboard_policy {
         return Ok(TypeTextDelivery::Refused(refusal));
     }
@@ -1566,6 +1717,11 @@ mod tests {
     /// A semantic-only policy must refuse the terminal short-circuit before
     /// any CGEvent is posted: terminals have no semantic AX rung, so nothing
     /// safe remains and the carried refusal comes back unchanged.
+    ///
+    /// 意味的な操作だけを許す方針では、端末向けの専用経路に
+    /// 入る前に拒否し、CGEvent を一つも送ってはならない。
+    /// 端末には意味的な AX 操作の経路がなく、安全に実行できる操作が
+    /// 残らないので、保持していた拒否結果をそのまま返す。
     #[test]
     fn semantic_only_policy_refuses_terminal_cgevent_rung() {
         let refusal = BackgroundRefusal {
@@ -1665,6 +1821,7 @@ mod tests {
     #[test]
     fn verify_typed_unreadable_after_is_unverified() {
         // Catalyst: can't read AXValue back → cannot confirm → false.
+        // Catalyst で AXValue を読み戻せない場合は反映を確認できないので false。
         assert!(!verify_typed(None, None, "hi"));
         assert!(!verify_typed(Some(""), None, "hi"));
     }
@@ -1761,6 +1918,7 @@ mod tests {
     #[test]
     fn verify_typed_unchanged_is_unverified() {
         // Readable but the field didn't change and doesn't contain the text.
+        // 値は読めたが、フィールドに変化がなく、入力したテキストも含まれない場合。
         assert!(!verify_typed(Some("ab"), Some("ab"), "hi"));
     }
 
@@ -1773,6 +1931,8 @@ mod tests {
     fn path_constants_are_stable_tokens() {
         // These string constants are part of the structured-response
         // contract; freezing them here makes the contract a unit test.
+        // これらの文字列定数は構造化応答の仕様の一部。
+        // ここで値を固定し、仕様を単体テストで確認できるようにする。
         assert_eq!(PATH_AX, "ax");
         assert_eq!(PATH_KEY_EVENTS, "key_events");
         assert_eq!(PATH_KEY_EVENTS_FG, "key_events_fg");

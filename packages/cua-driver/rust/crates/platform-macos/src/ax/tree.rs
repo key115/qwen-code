@@ -10,6 +10,18 @@
 //! - Non-actionable leaf nodes with a value are rendered as `AXRole = "value"`.
 //! - AXStaticText with no title/value is omitted.
 //! - Tree is walked depth-first; element_index is assigned in DFS order.
+//!
+//! AX ツリーを走査して、treeMarkdown 文字列と要素キャッシュを生成する。
+//!
+//! packages/cua-driver と表示形式を厳密に揃える。上の1行目が
+//! インデックス付き要素、2行目がインデックスなしのテキスト要素の例。
+//!
+//! qwen-cua-driver 参照実装の規則に従う。
+//! アクション名が1つ以上ある要素、または書き込み可能な AXValue を
+//! 公開する要素にインデックスを割り当て、操作対象として指定可能にする。
+//! 操作できない末端ノードに値があれば `AXRole = "value"` の形式で表示する。
+//! タイトルも値もない AXStaticText は省く。
+//! 深さ優先でツリーを走査し、訪問した順に element_index を割り当てる。
 
 use super::bindings::*;
 use super::window_scope::{decide_window_scope, TopLevelCandidate, WindowScope};
@@ -25,6 +37,14 @@ use std::time::{Duration, Instant};
 /// Callers can override per-call via `walk_tree`'s `max_depth` parameter to
 /// trade fidelity for context-window budget on AX-heavy apps (Electron,
 /// Obsidian, large web apps — issue #22865).
+///
+/// AX ツリーをたどる深さの既定上限。メニューや複雑な Web ビューは
+/// 深く入れ子になるが、Swift 参照実装と同じ上限25なら、通常の
+/// アプリの操作部分を網羅しつつ異常に深いツリーでの負荷を抑えられる。
+///
+/// Electron、Obsidian、大規模な Web アプリなど AX 要素が多いアプリでは、
+/// `walk_tree` の引数 `max_depth` で呼び出しごとに上限を調整し、
+/// 情報の詳細さとコンテキスト量を加減できる（issue #22865）。
 pub const DEFAULT_MAX_DEPTH: usize = 25;
 
 /// Default maximum total nodes visited during a single AX walk. Chromium-family
@@ -35,12 +55,23 @@ pub const DEFAULT_MAX_DEPTH: usize = 25;
 ///
 /// Callers can override per-call via `walk_tree`'s `max_elements` parameter
 /// (issue #22865).
+///
+/// 1回の AX 走査で訪問するノード総数の既定上限。Chromium 系アプリ（Arc、
+/// VS Code、Chrome）は数千個のノードを公開することがある。2,000個なら
+/// 一般的なアプリの操作部分を網羅しつつ、走査量を制限できる。上限に達したら
+/// 打ち切り、部分ツリーに警告行を添えて返す。Swift 参照実装と同じ挙動。
+///
+/// `walk_tree` の `max_elements` 引数で、呼び出しごとに上限を変更できる（issue #22865）。
 pub const DEFAULT_MAX_ELEMENTS: usize = 2_000;
 
 /// Bound each native AX request. Tokio cannot cancel a blocked
 /// `AXUIElementCopyAttributeValue` after `spawn_blocking` starts, so the native
 /// messaging timeout is what keeps an unresponsive app from retaining a worker
 /// indefinitely.
+///
+/// ネイティブの AX リクエストごとに制限時間を設ける。`spawn_blocking` の開始後に
+/// `AXUIElementCopyAttributeValue` がブロックすると Tokio からは取り消せない。無応答のアプリが
+/// いつまでもワーカーを占有しないよう、AX のメッセージ送信自体にタイムアウトを設定する。
 const AX_MESSAGING_TIMEOUT_SECONDS: f32 = 2.0;
 
 #[derive(Default)]
@@ -140,18 +171,30 @@ impl Hash for AXIdentity {
 }
 
 /// A single node in the AX tree.
+///
+/// AX ツリーに含まれる1つのノード。
 #[derive(Debug, Clone, Default)]
 pub struct AXNode {
     /// 0-based index (Some = actionable, None = non-actionable display-only node)
+    ///
+    /// 0始まりのインデックス。Some は操作可能、None は操作できない表示専用のノードを表す。
     pub element_index: Option<usize>,
     pub role: String,
     /// AXTitle — shown as `"title"` in the tree line.
+    ///
+    /// AXTitle。ツリーの各行では `"title"` の形式で表示する。
     pub title: Option<String>,
     /// AXValue — shown as `= "value"` in the tree line.
+    ///
+    /// AXValue。ツリーの各行では `= "value"` の形式で表示する。
     pub value: Option<String>,
     /// AXDescription — shown as `(description)` in the tree line.
     /// Kept separate from `title` so `_find_calc_button("2")` can find
     /// Calculator buttons where AXTitle="" but AXDescription="2".
+    ///
+    /// AXDescription。ツリーの各行では `(description)` の形式で表示する。
+    /// `title` とは別に保持し、電卓のように AXTitle が空でも AXDescription が
+    /// 「2」のボタンを `_find_calc_button("2")` で探せるようにする。
     pub description: Option<String>,
     pub identifier: Option<String>,
     pub rich_text: Option<super::app_text::RichText>,
@@ -162,36 +205,64 @@ pub struct AXNode {
     pub help: Option<String>,
     pub actions: Vec<String>,
     /// The raw AXUIElementRef pointer value, for caching.
+    ///
+    /// キャッシュに格納する AXUIElementRef の生ポインター値。
     pub element_ptr: usize,
     pub identity: Option<AXIdentity>,
     /// Depth in the rendered markdown tree (matches the indent level used in
     /// `tree_markdown`). Layout containers AXScrollArea/AXGroup collapse so
     /// children share the parent's depth.
+    ///
+    /// 表示する Markdown ツリーの深さ。`tree_markdown` のインデントに対応する。
+    /// レイアウト用の AXScrollArea と AXGroup は省略するため、その子は親と同じ深さになる。
     pub depth: usize,
     /// `element_index` of the nearest actionable ancestor, if any. Walks the
     /// rendered tree (so it skips collapsed layout containers).
+    ///
+    /// 最も近い操作可能な祖先の `element_index`。該当する祖先がある場合だけ格納する。
+    /// 表示ツリーを基準にたどるため、省略されたレイアウト用コンテナは飛ばす。
     pub parent_element_index: Option<usize>,
     /// Screen-coordinate bounding rect `[x, y, width, height]` captured at
     /// walk time. `None` when AX didn't report a usable position+size.
+    ///
+    /// 走査時に取得した画面座標系の境界矩形 `[x, y, width, height]`。
+    /// AX が利用可能な位置とサイズを返さなければ `None`。
     pub frame: Option<[f64; 4]>,
     /// AXValue coerced to a string for ALL CF types (CFNumber → "8",
     /// CFBoolean → "1"/"0", CFString as-is). Kept separate from `value`
     /// (string-only) so tree_markdown and the has_content gate — both of
     /// which read `value` — stay byte-identical; only the structured
     /// `elements` array consumes this.
+    ///
+    /// すべての CF 型について AXValue を文字列化する。CFNumber なら「8」、
+    /// CFBoolean は「1」「0」、CFString はそのまま。従来の文字列専用 `value` と
+    /// 分けて保持し、`value` を読む tree_markdown と has_content 判定の出力を
+    /// バイト単位で維持する。この値を使うのは構造化された `elements` 配列だけ。
     pub value_state: Option<String>,
     /// AXValueDescription — human-readable value form (e.g. "8 dB").
+    ///
+    /// AXValueDescription。たとえば「8 dB」のように、人が読みやすい形で表した値。
     pub value_description: Option<String>,
     /// AXMinValue / AXMaxValue for range controls (sliders, steppers).
+    ///
+    /// スライダーやステッパーなど、値の範囲があるコントロールの AXMinValue と AXMaxValue。
     pub min_value: Option<f64>,
     pub max_value: Option<f64>,
     /// AXEnabled. `None` when the app doesn't report the attribute.
+    ///
+    /// AXEnabled。アプリがこの属性を返さなければ `None`。
     pub enabled: Option<bool>,
     /// AXSelected. `None` when the app doesn't report the attribute.
+    ///
+    /// AXSelected。アプリがこの属性を返さなければ `None`。
     pub selected: Option<bool>,
     /// True when this node is an AX web-document root or descends from one.
     /// This trust marker is independent of actionable ancestry because
     /// AXWebArea is commonly non-actionable and therefore has no element index.
+    ///
+    /// このノードが AX の Web 文書ルートまたはその子孫なら true。
+    /// AXWebArea は操作可能でなくインデックスを持たないことが多いため、
+    /// 信頼性を示すこの印は、操作可能な祖先があるかどうかとは別に扱う。
     pub in_web_content: bool,
     pub focused: Option<bool>,
     pub focusable_or_selectable: bool,
@@ -240,11 +311,19 @@ pub struct TreeWalkResult {
     pub nodes: Vec<AXNode>,
     pub complete: bool,
     /// All attempted AX reads succeeded, even if traversal reached a budget.
+    ///
+    /// 走査が上限に達したかどうかにかかわらず、
+    /// 実行した AX の読み取りがすべて成功したことを表す。
     pub read_complete: bool,
     /// Bounded trace naming why `complete` is false (attribute + AX error),
     /// drained from the walk's thread-local recorder. Empty on complete walks.
+    ///
+    /// `complete` が false になった理由（属性と AX エラー）を、走査のスレッドローカルな記録から
+    /// 取り出した、長さに上限のあるトレース。読み取りがすべて成功した場合は空。
     pub incomplete_notes: Vec<String>,
     /// True when the walk was cut short by a node, depth or time budget.
+    ///
+    /// ノード数、深さ、時間の上限により、走査を途中で打ち切った場合に true。
     pub truncated: bool,
     /// Whether the requested `window_id` actually resolved to an AX surface,
     /// and if not, why. `None` when no `window_id` was requested.
@@ -254,6 +333,14 @@ pub struct TreeWalkResult {
     /// were handed belonged to a different surface. Any variant other than
     /// [`WindowScope::Matched`] comes with an EMPTY walk, so `nodes` never
     /// describes a window other than the requested one.
+    ///
+    /// 要求された `window_id` に対応する AX 表現を特定できたか、できなければ
+    /// その理由を示す。`window_id` が要求されていないときは `None`。
+    ///
+    /// issue #2237。これがないと、対象を解決できなかった ID と
+    /// 正常なスナップショットの区別が付かず、渡されたツリーが別の UI のものだと
+    /// 呼び出し元が判断できなかった。[`WindowScope::Matched`] 以外の状態では
+    /// 必ず走査結果を空にし、`nodes` に別のウィンドウの要素が入るのを防ぐ。
     pub window_scope: Option<WindowScope>,
 }
 
@@ -271,6 +358,18 @@ pub struct TreeWalkResult {
 ///
 /// # Safety
 /// Calls macOS AX API. Must be called on a thread that has a CF run loop.
+///
+/// `pid` の AX ツリーを走査する。特定のウィンドウだけに絞ることもできる。
+///
+/// `window_id` が Some の場合、CGWindowID が一致する AXWindow と、メニューバーなど
+/// ウィンドウ以外の子だけをたどる。None の場合はトップレベルの子をすべてたどる。
+///
+/// バックグラウンドのアプリを扱うため、アプリケーションルートで `AXChildren`
+/// と `AXWindows` を統合する。macOS が `AXChildren` にウィンドウを載せるのはその
+/// アプリが最前面にあるときだけだが、`AXWindows` はフォーカス状態にかかわらず一覧を
+/// 返す。この統合がなければ Safari などを背面にしたとき、ツリーが空になる。
+///
+/// macOS の AX API を呼び出すため、CF のランループを持つスレッドで実行すること。
 pub fn walk_tree(pid: i32, window_id: Option<u32>, query: Option<&str>) -> TreeWalkResult {
     walk_tree_bounded(
         pid,
@@ -289,6 +388,14 @@ pub fn walk_tree(pid: i32, window_id: Option<u32>, query: Option<&str>) -> TreeW
 ///
 /// Issue #22865: caps protect against Electron / Obsidian / large web apps
 /// that produce 10k+ element trees and blow context windows.
+///
+/// 呼び出し側が指定した上限で AX ツリーを走査する。既定値でよければ
+/// [`walk_tree`] を参照。`max_elements` で訪問数の上限に達した時点で深さ優先の
+/// 走査を打ち切り、`max_depth` で Markdown のインデントが指定の深さを
+/// 超えるノードを除く。Markdown と `nodes` ベクターは同じ範囲に切り詰める。
+///
+/// issue #22865。Electron、Obsidian、大規模な Web アプリでは要素数が1万を
+/// 超えることがある。走査に上限を設けてコンテキストウィンドウの超過を防ぐ。
 pub fn walk_tree_bounded(
     pid: i32,
     window_id: Option<u32>,
@@ -380,9 +487,12 @@ fn walk_tree_with_deadline(
     let mut lines: Vec<(usize, String)> = Vec::new(); // (depth, line)
     let mut index_counter = 0usize;
     // Shared visited-node counter passed into walk_element to enforce the cap.
+    // 訪問したノードの総数を walk_element の各呼び出しで共有し、上限を適用する。
     let mut visited_count = 0usize;
     // Set to true only when walk_element actually stops early due to the cap —
     // avoids a false-positive when the tree naturally ends on exactly the cap.
+    // walk_element が上限により途中で止まった場合だけ true にする。
+    // ツリーがちょうど上限と同じ件数で自然に終わった場合の誤判定を避ける。
     let mut truncated = false;
     let mut complete: bool;
     let mut web_area_seen = false;
@@ -402,6 +512,7 @@ fn walk_tree_with_deadline(
                 truncated: false,
                 // No application AX element at all, so a requested window
                 // certainly did not resolve.
+                // アプリケーションの AX 要素自体がないので、指定されたウィンドウも解決できていない。
                 window_scope: window_id.map(|_| WindowScope::AxUnresolved { ax_window_count: 0 }),
             };
         }
@@ -414,6 +525,11 @@ fn walk_tree_with_deadline(
         // then let an explicit AX observation wait within its shared readiness
         // deadline. Recording and action/fact readers never wait for a WebArea.
         // The materialized tree remains subject to the existing traversal caps.
+        // Chromium・Electron 系のアプリ（Arc、VS Code、Electron ベースのアプリ）は、
+        // 支援技術のクライアントから要求されるまで Web コンテンツの AX ツリーを構築しない。
+        // そのままでは初回走査時に空のツリーかタイトルバーだけが返る（#1616）。属性で有効にした
+        // あと、明示的な AX 観測の場合に限り、共通の準備期限まで待つ。記録処理、アクション、
+        // 状態確認の読み取りでは WebArea を待たない。現れたツリーにも既存の走査上限を適用する。
         let readiness =
             super::enablement::ensure_chromium_ax_enabled(pid, app_elem, readiness_deadline);
         set_messaging_timeout(app_elem, deadline);
@@ -427,6 +543,9 @@ fn walk_tree_with_deadline(
             // Union AXChildren + AXWindows — the only way to see background windows.
             // AXChildren omits windows when the app isn't frontmost (AppKit limitation).
             // AXWindows returns the window list regardless of activation state.
+            // バックグラウンドのウィンドウも得られるよう AXChildren と AXWindows を
+            // 統合する。AppKit の制約上、アプリが最前面でなければ AXChildren はウィンドウを
+            // 省く。AXWindows はアプリがアクティブかどうかにかかわらず一覧を返す。
             let from_children = copy_children_with_status(app_elem);
             let from_windows = copy_ax_windows_with_status(app_elem);
             complete &= from_children.complete && from_windows.complete;
@@ -437,6 +556,10 @@ fn walk_tree_with_deadline(
                 // the same native window. CFEqual compares their AX identity;
                 // pointer equality alone duplicates the whole subtree and can turn
                 // one exact dialog action into a false ambiguity.
+                // 同じネイティブウィンドウに対し、AXChildren と AXWindows が異なるプロキシの
+                // ポインターを返す場合がある。AX の要素としての同一性を CFEqual で
+                // 比較する。ポインター値だけで比べると部分ツリー全体が重複し、
+                // 一意に決まるはずのダイアログの操作対象が複数あるように見えてしまう。
                 if !top_level
                     .iter()
                     .any(|&e| CFEqual(e as CFTypeRef, w as CFTypeRef) != 0)
@@ -444,6 +567,7 @@ fn walk_tree_with_deadline(
                     top_level.push(w);
                 } else {
                     // Already present — release the extra retain from copy_ax_windows.
+                    // すでに含まれているので、copy_ax_windows が追加で保持した参照を解放する。
                     CFRelease(w as CFTypeRef);
                 }
             }
@@ -453,6 +577,10 @@ fn walk_tree_with_deadline(
             // nothing claims the requested id, `decide_window_scope` reports why
             // and walks nothing; it must never fall back to "everything that isn't
             // a window", which is how issue #2237 returned menu bars as panels.
+            // 対象ウィンドウが実際に特定できた場合に限り、そのウィンドウと、
+            // メニューバーなどウィンドウ以外の子を残す。要求された ID がどこにも属さない場合
+            // は `decide_window_scope` が理由を示し、何も走査しない。「ウィンドウ以外をすべて返す」
+            // という処理では、issue #2237 のようにパネルの代わりにメニューバーを返してしまう。
             let walk_these: Vec<AXUIElementRef> = if let Some(wid) = window_id {
                 let describe = |child, complete: &mut bool, proven_window_id: Option<u32>| {
                     set_messaging_timeout(child, deadline);
@@ -471,6 +599,8 @@ fn walk_tree_with_deadline(
                     *complete &= identifier_read.complete;
                     // Match AX window element → CGWindowID via private SPI.
                     // Only windows carry one, so skip the round-trip elsewhere.
+                    // 非公開 SPI を使って AX のウィンドウ要素と CGWindowID を対応付ける。
+                    // ID を持つのはウィンドウだけなので、それ以外では問い合わせを省く。
                     let ax_window_id = if matches!(role.as_str(), "AXWindow" | "AXSheet") {
                         proven_window_id.or_else(|| ax_get_window_id(child))
                     } else {
@@ -493,6 +623,8 @@ fn walk_tree_with_deadline(
                 if matches!(decision.scope, WindowScope::AxUnresolved { .. }) {
                     // AppKit can omit every window from both arrays while these
                     // references still resolve to the requested window.
+                    // AppKit では両方の配列から全ウィンドウが省かれていても、
+                    // これらの参照から要求されたウィンドウに到達できることがある。
                     for attribute in ["AXFocusedWindow", "AXMainWindow"] {
                         let selection = copy_element_attr_with_status(app_elem, attribute);
                         complete &= selection.complete;
@@ -623,6 +755,7 @@ fn walk_tree_with_deadline(
         }
 
         // Walk each top-level child at depth 0.
+        // トップレベルの各子を深さ 0 から走査する。
         let mut visited_identities = HashSet::new();
         for child in walk_these {
             walk_element(
@@ -656,6 +789,8 @@ fn walk_tree_with_deadline(
         }
 
         // Release all top-level elements (copy_children / copy_ax_windows both retain).
+        // copy_children と copy_ax_windows はどちらも参照を
+        // 保持するため、トップレベルの要素をすべて解放する。
         for child in top_level {
             CFRelease(child as CFTypeRef);
         }
@@ -804,6 +939,8 @@ unsafe fn walk_element_contents(
     }
     // Enforce total-node cap — mirrors Swift's maxElements guard.
     // Set the truncated flag only when we actually stop early.
+    // Swift の maxElements 判定に合わせて総ノード数を制限する。
+    // 打ち切りフラグは実際に途中終了した場合だけ設定する。
     if *visited_count >= max_elements {
         super::bindings::note_incomplete("walk", "max_elements truncated");
         *truncated = true;
@@ -813,6 +950,8 @@ unsafe fn walk_element_contents(
 
     // Messaging timeouts are per AX object, not inherited from the application
     // element, so every descendant must be bounded before any attribute read.
+    // AX メッセージのタイムアウトはオブジェクト単位で、アプリケーション要素から
+    // 子孫に継承されない。そのため、各子孫でも属性を読む前にタイムアウトを設定する。
     set_messaging_timeout(element, deadline);
 
     let role_read = copy_string_attr_with_status(element, "AXRole");
@@ -832,10 +971,14 @@ unsafe fn walk_element_contents(
     let in_web_content = in_web_content || is_web_content_role(&role);
 
     // Skip pure layout containers that have no interesting content.
+    // 表示する内容がなく、配置だけに使うコンテナを省く。
     if mode == WalkMode::Legacy && (role == "AXScrollArea" || role == "AXGroup") {
         // Still recurse — children may be interesting. Layout containers
         // collapse, so children inherit the parent's depth AND the same
         // parent_index (no actionable node was emitted here).
+        // 子に表示すべき内容があるかもしれないので、再帰は続ける。
+        // レイアウト専用コンテナは表示行を作らず、ここでは操作可能なノードも
+        // 追加しない。子は親の深さと parent_index の両方を引き継ぐ。
         let children = copy_children_with_status(element);
         *complete &= children.complete;
         for child in children.elements {
@@ -868,6 +1011,10 @@ unsafe fn walk_element_contents(
     // This is critical for Calculator where AXTitle="" but AXDescription="2"
     // (digit buttons). Merging them would produce "2" (quoted) instead of (2)
     // (parens), breaking _find_calc_button which searches for "(2)".
+    // Swift 参照実装と表示形式を揃えるため、AXTitle と AXDescription を別々に保持する。
+    // タイトルには引用符、説明には丸括弧を付ける。電卓の数字ボタンは AXTitle が
+    // 空で AXDescription が「2」。これらを統合すると、期待される丸括弧付きの (2) の代わりに
+    // 引用符付きの「2」が表示され、(2) を探す _find_calc_button で見つからなくなる。
     let title_read = copy_string_attr_with_status(element, "AXTitle");
     *complete &= title_read.complete;
     let title_relation = (mode != WalkMode::Legacy)
@@ -880,6 +1027,8 @@ unsafe fn walk_element_contents(
     let title_ui_element = title_relation.map(|(identity, _)| identity);
     // Read AXValue once with enough type information to preserve the existing
     // string-only markdown while also exposing numeric/boolean control state.
+    // AXValue は型情報を保って1回だけ読み取る。これにより、従来の文字列専用
+    // Markdown を維持しつつ、数値や真偽値のコントロール状態を公開できる。
     let copied_value_read = copy_stringish_attr_with_status(element, "AXValue");
     *complete &= copied_value_read.complete;
     let copied_value = copied_value_read.value;
@@ -887,6 +1036,7 @@ unsafe fn walk_element_contents(
         .as_ref()
         .and_then(|copied| copied.string_value.clone());
     // AXPlaceholderValue as fallback for empty text fields.
+    // 空のテキストフィールドには AXPlaceholderValue を代替値として使う。
     let value = if value
         .as_deref()
         .is_some_and(|value| mode != WalkMode::Legacy || !value.trim().is_empty())
@@ -926,6 +1076,10 @@ unsafe fn walk_element_contents(
     // field but unable to call set_value on it. Probe writability only for the
     // small family of value controls so arbitrary display nodes do not pay an
     // extra AX round trip.
+    // ネイティブのコントロールには、AX のアクション名がなくても AXValue を書き込めるもの
+    // がある。典型例は Finder の名前変更時に一時表示される入力欄。element_index がないと
+    // 表示されても set_value で指定できない。表示ノードすべてへの追加の AX 問い合わせを
+    // 避けるため、書き込み可否を調べるのは値を持つ一部のコントロールに限る。
     let value_settable = if (!has_actionable_action && role_supports_value_addressing(&role))
         || (mode != WalkMode::Legacy
             && native_actions
@@ -963,6 +1117,9 @@ unsafe fn walk_element_contents(
     // those controls disabled. Never assign such a row a live element index:
     // the same native state also causes dispatch to refuse it, and exposing an
     // index for it invites agents to retain an unusable menu target.
+    // 閉じたサブメニューが子孫を AXChildren に残しながら、コントロールを無効と
+    // 報告することがある。操作自体も同じ状態を見て拒否するので、この行には有効な要素
+    // インデックスを与えない。使えないメニュー項目を操作対象として保持させないため。
     let enabled = if mode != WalkMode::Legacy || !actions.is_empty() || value_settable {
         let enabled = copy_bool_attr_with_status(element, "AXEnabled");
         *complete &= enabled.complete;
@@ -1043,6 +1200,7 @@ unsafe fn walk_element_contents(
     *complete &= frame_read.complete;
     let frame = frame_read.value;
     // App projection also needs state on descriptive, disabled display nodes.
+    // アプリの投影表示では、説明用の無効な表示ノードの状態も必要となる。
     let control_state =
         read_control_state_if_actionable(is_actionable || mode != WalkMode::Legacy, || {
             let value_description = copy_string_attr_with_status(element, "AXValueDescription");
@@ -1081,6 +1239,8 @@ unsafe fn walk_element_contents(
         *counter += 1;
         // Retain so the element stays alive in the cache after `copy_children`
         // releases the per-child ref at the end of the caller's loop.
+        // 呼び出し元のループ末尾で `copy_children` が各子の参照を解放しても、
+        // キャッシュの要素が有効であるよう、ここで参照を追加保持する。
         CFRetain(element as CFTypeRef);
         AXNode {
             element_index: Some(idx),
@@ -1174,6 +1334,8 @@ unsafe fn walk_element_contents(
     // Track this node as the parent for its descendants only when it was
     // assigned an element_index (mirrors what the markdown shows: only
     // indexed rows are addressable in click(element_index=N)).
+    // このノードを子孫の親として記録するのは、element_index が割り当てられた場合だけ。
+    // Markdown 表示と同じく、click(element_index=N) に指定できるのはインデックス付きの行に限る。
     let next_parent = node.element_index.or(parent_index);
 
     let line = format_node_line(&node);
@@ -1322,6 +1484,7 @@ fn format_node_line_with_index(node: &AXNode, rendered_index: Option<usize>) -> 
     let mut parts = String::new();
 
     // Common prefix (with or without index).
+    // インデックスの有無にかかわらず共通となる行頭部分。
     if let Some(idx) = rendered_index {
         parts.push_str(&format!("- [{}] {}", idx, node.role));
     } else {
@@ -1329,20 +1492,25 @@ fn format_node_line_with_index(node: &AXNode, rendered_index: Option<usize>) -> 
     }
 
     // AXTitle → "title"
+    // AXTitle は引用符で囲んで表示する。
     if let Some(t) = &node.title {
         parts.push_str(&format!(" \"{}\"", t));
     }
     // AXValue → = "value"
+    // AXValue は等号に続けて、引用符で囲んで表示する。
     if let Some(v) = &node.value {
         parts.push_str(&format!(" = \"{}\"", v));
     }
     // AXDescription → (description) — critical for Calculator digit buttons
     // where AXTitle="" but AXDescription="2".
+    // AXDescription は丸括弧で囲む。電卓の数字ボタンでは AXTitle は
+    // 空で数字「2」が AXDescription に入るので、この形式が必要。
     if let Some(d) = &node.description {
         parts.push_str(&format!(" ({})", d));
     }
 
     // Bracketed metadata block (identifier, help, actions).
+    // 識別子、ヘルプ、アクションを角括弧内にまとめる。
     if node.element_index.is_some() {
         let mut attrs: Vec<String> = Vec::new();
         if let Some(id) = &node.identifier {
@@ -1383,6 +1551,8 @@ fn render_lines(lines: &[(usize, String)]) -> String {
 }
 
 /// Filter the tree markdown to lines matching `query` plus their ancestor chain.
+///
+/// ツリーの Markdown を `query` に一致する行とその祖先の行に絞る。
 fn filter_tree(markdown: &str, query: &str) -> String {
     let needle = query.to_lowercase();
     let lines: Vec<&str> = markdown.lines().collect();

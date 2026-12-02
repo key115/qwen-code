@@ -15,6 +15,7 @@ import {
 } from '@qwen-code/core';
 
 // Mock activateInlineSkill and executeForkedSkillDirect
+// activateInlineSkill と executeForkedSkillDirect をモックにする。
 vi.mock('@qwen-code/core', async (importOriginal) => {
   const actual =
     await importOriginal<typeof import('@qwen-code/core')>();
@@ -200,6 +201,7 @@ describe('SkillCommandLoader', () => {
     });
 
     // Verify the info message was shown in TUI
+    // TUI に通知メッセージを表示したことを確認する。
     expect(mockContext.ui.addItem).toHaveBeenCalledWith(
       { type: 'info', text: 'Skill **inline-skill** activated.' },
       expect.any(Number),
@@ -231,6 +233,7 @@ describe('SkillCommandLoader', () => {
     });
 
     // No info item shown on error
+    // エラー時は情報項目を表示しない。
     expect(mockContext.ui.addItem).not.toHaveBeenCalled();
   });
 
@@ -251,6 +254,7 @@ describe('SkillCommandLoader', () => {
 
     await commands[0].action!(mockContext, '');
     // Fork skills are now executed directly, not via tool action
+    // 別セッションのスキルは現在、ツールアクションを経由せず直接実行する。
     expect(mockExecuteForked).toHaveBeenCalled();
   });
 
@@ -342,12 +346,14 @@ describe('SkillCommandLoader', () => {
     const commands = await loader.loadCommands(new AbortController().signal);
 
     // UI surface: CommandKind.PLUGIN (driven by `kind`).
+    // UI での種別は `kind` に基づく CommandKind.PLUGIN。
     expect(commands[0]).toMatchObject({
       name: 'demo:cmd',
       kind: CommandKind.PLUGIN,
     });
 
     // Execution surface: fork-context routes through executeForkedSkillDirect.
+    // 実行時は別セッションのコンテキストを executeForkedSkillDirect に渡す。
     const actionResult = await commands[0].action!(mockContext, 'arg1');
     expect(actionResult).toEqual({
       type: 'local_command_result',

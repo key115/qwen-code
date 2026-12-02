@@ -19,6 +19,10 @@ import { useKeypress, type Key } from '../hooks/useKeypress.js';
  * stdin returned by renderWithProviders, which is the path InputPrompt.test.tsx
  * uses. Fold these back in once that harness is repaired.
  */
+// 実際の入力経路で Alt+Enter が届くことを検証する。
+// KeypressContext.test.tsx のテスト基盤はプロバイダーにつながっていない MockStdin に書き込むため、そのテストは購読側に入力が届かない。
+// ここでは別ファイルを用い、InputPrompt.test.tsx と同じく renderWithProviders が返す標準入力にバイト列を渡す。
+// 元のテスト基盤を修正したらそちらにまとめる。
 
 const KeyCollector = ({ keys }: { keys: Key[] }) => {
   useKeypress(
@@ -59,6 +63,8 @@ describe('KeypressContext – Alt+Enter over the legacy ESC prefix', () => {
       // Must not be insertable: an insertable key whose sequence ends in CR is
       // fed to the coalesced-submit path, which used to send the ESC as a
       // message.
+      // 挿入可能なキーにしてはいけない。
+      // シーケンスの末尾が CR の挿入可能なキーは、まとめて届いた入力を送信する処理に渡され、以前は ESC がメッセージとして送信されていた。
       insertable: false,
       sequence: '\x1b\r',
     });
@@ -79,6 +85,7 @@ describe('KeypressContext – Alt+Enter over the legacy ESC prefix', () => {
   it('leaves Option+Tab inert rather than naming it alt+tab', async () => {
     // A named alt+tab would reach handlers that match on `key.name === 'tab'`
     // alone, e.g. ghost-text acceptance and the ModelDialog persist toggle.
+    // Alt+Tab に名前を付けると、薄い補完候補の受け入れや ModelDialog の永続化の切り替えなど、key.name === 'tab' だけで判定するハンドラーに届いてしまう。
     const keys = await collectKeys('\x1b\t');
 
     expect(keys).toHaveLength(1);
@@ -88,6 +95,8 @@ describe('KeypressContext – Alt+Enter over the legacy ESC prefix', () => {
   it('emits a plain shift+enter when a backslash precedes Option+Enter', async () => {
     // bufferBackslashEnter rewrites the following Enter; if it inherited alt,
     // the result would match no binding and both keys would be swallowed.
+    // bufferBackslashEnter は直後の Enter を書き換える。
+    // alt を引き継ぐと、どのキー割り当てにも一致せず両方のキーが消費されてしまう。
     const keys = await collectKeys('\\\x1b\r');
 
     expect(keys).toHaveLength(1);

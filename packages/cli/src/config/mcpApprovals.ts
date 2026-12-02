@@ -26,6 +26,11 @@ export const MCP_APPROVALS_FILENAME = 'mcpApprovals.json';
  * bound to `hash` — the canonical hash of the exact config the user reviewed. If
  * `.mcp.json` is later edited, the live hash no longer matches and the server is
  * treated as `pending` again (see issue #4615).
+ *
+ * 日本語
+ * プロジェクトに属する 1 つの MCP サーバーについて、ユーザーが保存した判断。
+ * `hash` はユーザーが確認した設定そのものの正規化済みハッシュ。後から `.mcp.json` を編集すると
+ * 現在のハッシュが一致しなくなり、サーバーは再び `pending` として扱われる（issue #4615）。
  */
 export type McpApprovalStatus = 'approved' | 'rejected';
 
@@ -34,7 +39,7 @@ export interface McpApprovalRecord {
   status: McpApprovalStatus;
 }
 
-/** `{ [projectRoot]: { [serverName]: record } }` — user-local, per project. */
+/** `{ [projectRoot]: { [serverName]: record } }` — user-local, per project. （`{ [projectRoot]: { [serverName]: record } }` 形式。ユーザーごとのローカルに、プロジェクト単位で保存する。） */
 export type McpApprovalsConfig = Record<
   string,
   Record<string, McpApprovalRecord>
@@ -53,6 +58,10 @@ export function getMcpApprovalsPath(): string {
   }
   // Resolve lazily on every call (mirrors getTrustedFoldersPath): a top-level
   // const would be stale after home-env overrides are applied.
+  //
+  // 日本語
+  // 呼び出しのたびにパスを解決する。getTrustedFoldersPath と同様。
+  // トップレベルの定数にすると、ホームの環境変数による上書き後も古い値のままになる。
   return path.join(Storage.getGlobalQwenDir(), MCP_APPROVALS_FILENAME);
 }
 
@@ -67,6 +76,12 @@ function isApprovalRecordMap(
  * These are the only stored keys whose case is folded at load time: folding
  * every key would corrupt foreign POSIX paths (e.g. a `~/.qwen` synced from a
  * Linux machine), whose case is significant on the filesystem they belong to.
+ *
+ * 日本語
+ * win32 の絶対パス。ドライブ文字（`D:\...`）または UNC（`\\server\share`）の形式。
+ * 読み込み時に大文字と小文字を正規化するのはこれらのキーだけ。すべてのキーで正規化すると、
+ * Linux マシンから同期した `~/.qwen` などにある別環境の POSIX パスを壊す。
+ * そのファイルシステムでは大文字と小文字の違いに意味があるため。
  */
 function isWin32AbsolutePath(p: string): boolean {
   return /^[A-Za-z]:[\\/]/.test(p) || /^\\\\/.test(p);
@@ -79,6 +94,13 @@ function isWin32AbsolutePath(p: string): boolean {
  * conservative outcome: a rejection always wins over an approval, never the
  * reverse, so a stale approval cannot silently re-enable a server the user
  * later rejected.
+ *
+ * 日本語
+ * 大文字と小文字を正規化した結果が同じになった、2 つのプロジェクトレコードをマージする。
+ * 保存済みの判断にタイムスタンプはなく、ファイル内の順序も新旧を表さない。
+ * 古いビルドでは表記の異なるキーを末尾に追加したため。競合時は安全側に倒し、
+ * 承認より拒否を優先する。古い承認によって、ユーザーが後から拒否したサーバーが
+ * 通知なしに再有効化されるのを防ぐ。
  */
 function mergeApprovalRecords(
   existing: Record<string, McpApprovalRecord>,
@@ -88,6 +110,12 @@ function mergeApprovalRecords(
   // keeps its decision as an own property: on a normal object the assignment
   // `merged['__proto__'] = record` goes through the Object.prototype setter,
   // the record becomes the map's prototype and JSON.stringify omits it.
+  //
+  // 日本語
+  // プロトタイプが null のオブジェクトを対象にすると、文字どおり `__proto__` という名前の
+  // サーバーへの判断が独自プロパティとして残る。通常のオブジェクトでは、
+  // `merged['__proto__'] = record` は Object.prototype のセッターを通り、
+  // レコードがマップのプロトタイプになって JSON.stringify で省かれる。
   const merged: Record<string, McpApprovalRecord> = Object.assign(
     Object.create(null),
     existing,
@@ -97,6 +125,12 @@ function mergeApprovalRecords(
     // format drift). Reading `record.status` would throw and condemn the
     // whole approvals file — every project degrades to pending and the next
     // save rewrites from a near-empty config — so skip non-record values.
+    //
+    // 日本語
+    // 保存済みレコードの値が `null` の場合がある。同期の破損、手編集、形式のずれなどが原因。
+    // `record.status` を読むと例外で承認ファイル全体が無効になる。
+    // 全プロジェクトが承認待ちになり、次回保存時にもほぼ空の設定から書き直される。
+    // これを避けるため、レコードではない値をスキップする。
     if (!isApprovalRecordMap(record)) {
       continue;
     }
@@ -116,6 +150,12 @@ function mergeApprovalRecords(
  * drive letter recorded by the CLI). Fold stored keys to match at load time so
  * those decisions aren't orphaned; duplicates that differ only in case merge
  * into one entry and are rewritten in normalized form on the next save.
+ *
+ * 日本語
+ * 古いビルドで保存した承認では、{@link normalizeProjectRoot} が現在生成するキーとパスの表記が
+ * 異なる場合がある。たとえば CLI が大文字のドライブ文字を記録した場合。読み込み時に既存のキーも正規化し、
+ * 過去の判断が見つかるようにする。大文字と小文字だけが異なる項目は 1 件に統合し、
+ * 次の保存時に正規化した形式で書き直す。
  */
 function normalizeStoredProjectKeys(
   config: McpApprovalsConfig,
@@ -128,6 +168,11 @@ function normalizeStoredProjectKeys(
     // Stored keys are already absolute and separator-normalized; fold case
     // only — re-resolving here could rewrite foreign keys into unrelated
     // local ones, and folding non-win32 keys would corrupt POSIX paths.
+    //
+    // 日本語
+    // 保存済みのキーはすでに絶対パスで、区切り文字も正規化済み。
+    // ここで行うのは大文字と小文字の正規化だけ。パスを解決し直すと、別の環境のキーを
+    // 無関係なローカルパスに変えるおそれがあり、win32 以外のキーの正規化は POSIX パスを壊す。
     const projectKey = isWin32AbsolutePath(key) ? key.toLowerCase() : key;
     const existing = normalized[projectKey];
     normalized[projectKey] =
@@ -151,6 +196,11 @@ export class LoadedMcpApprovals {
    * stored decision OR when the stored decision was bound to a different config
    * hash (i.e. `.mcp.json` changed since approval). This is the hash-binding
    * that makes a config edit require re-approval.
+   *
+   * 日本語
+   * プロジェクトサーバーの現在の承認状態。判断が保存されていないか、保存した判断が別の設定ハッシュに
+   * 結び付く場合（承認後に `.mcp.json` が変わった場合）は `pending` を返す。
+   * ハッシュに結び付けることで、設定が変われば改めて承認が必要になる。
    */
   getState(
     projectRoot: string,
@@ -168,7 +218,7 @@ export class LoadedMcpApprovals {
     return record.status;
   }
 
-  /** Persist an approve/reject decision bound to the current config hash. */
+  /** Persist an approve/reject decision bound to the current config hash. （現在の設定ハッシュに結び付けて承認または拒否の判断を永続化する。） */
   async setState(
     projectRoot: string,
     serverName: string,
@@ -195,7 +245,7 @@ export class LoadedMcpApprovals {
 
 let loadedMcpApprovals: LoadedMcpApprovals | undefined;
 
-/** FOR TESTING ONLY. Resets the in-memory cache. */
+/** FOR TESTING ONLY. Resets the in-memory cache. （テスト専用。メモリ内キャッシュをリセットする。） */
 export function resetMcpApprovalsForTesting(): void {
   loadedMcpApprovals = undefined;
 }
@@ -247,6 +297,13 @@ export function loadMcpApprovals(): LoadedMcpApprovals {
  * {@link isGatedMcpScope}); user/system/extension servers are ignored. The
  * returned list is what the discovery layer skips
  * (`Config.isMcpServerPendingApproval`). See issue #4615.
+ *
+ * 日本語
+ * `projectRoot` で承認が必要な `mcpServers` のうち、未承認（保留または拒否）のサーバー名。
+ * 承認対象はリポジトリに登録または共有できるスコープだけで、プロジェクトの `.mcp.json` と
+ * ワークスペースの `.qwen/settings.json` が該当する（{@link isGatedMcpScope} を参照）。
+ * ユーザー、システム、拡張機能のサーバーは対象外。この一覧は探索層がスキップする対象
+ * （`Config.isMcpServerPendingApproval`）として使う。issue #4615 を参照。
  */
 export function getPendingGatedMcpServers(
   mcpServers: Record<string, MCPServerConfig>,
@@ -277,6 +334,16 @@ export function getPendingGatedMcpServers(
  * prompt is what lets a config edit re-surface a previously *rejected* server
  * (its hash no longer matches → `pending`) without nagging about a settled
  * rejection. See issue #4615.
+ *
+ * 日本語
+ * `mcpServers` の承認対象のうち、状態が厳密に `pending` のサーバー名。
+ * 初回の判断を待つ場合、または設定が変わり、以前の判断が結び付くハッシュが変わって
+ * 再判断を待つ場合が該当する。対話の承認ダイアログで確認するのはこの一覧。
+ * {@link getPendingGatedMcpServers} は `!== 'approved'` を調べ、`rejected` も含む。
+ * 探索処理では引き続き拒否済みをスキップするが、ダイアログで再確認はしない。
+ * この厳密な条件を使うことで、拒否が変わっていないときに繰り返し確認せず、
+ * 設定の変更で以前に*拒否*されたサーバーのハッシュが変わり `pending` に戻ったときだけ確認できる。
+ * issue #4615 を参照。
  */
 export function getPromptableMcpServers(
   mcpServers: Record<string, MCPServerConfig>,

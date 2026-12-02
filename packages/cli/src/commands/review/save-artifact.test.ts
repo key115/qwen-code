@@ -28,6 +28,8 @@ import { saveArtifactCommand, saveReviewArtifact } from './save-artifact.js';
 // On a case-sensitive filesystem the alias below never exists, so that test
 // can only run where the filesystem folds case. Probe once, at load time, so
 // the skip is visible in CI output instead of reading as a pass.
+// 大文字と小文字を区別するファイルシステムでは下の別名は存在し得ず、このテストは区別しない環境でだけ実行できる。
+// 読み込み時に1回検出し、CI では成功ではなくスキップとして見えるようにする。
 const caseInsensitiveFs = (() => {
   const dir = mkdtempSync(join(tmpdir(), 'review-artifact-case-probe-'));
   try {
@@ -68,16 +70,24 @@ const verdict = {
   remediation: ['Run verification again.'],
   // Non-empty on purpose, like `remediation`: a verdict composed before the
   // field existed reads as `[]`, so the fixture value proves passthrough.
+  // remediation と同様、意図的に空にしない。
+  // フィールド導入前の判定は空配列として読むので、値をそのまま引き継いだことをフィクスチャで区別する。
   waivedFixes: ['reverse audit: the rebuild FIX is withheld — the wall.'],
   // Non-zero on purpose: the copy test then proves passthrough, not just
   // the validator's absent-means-zero default.
+  // 意図的にゼロ以外にする。
+  // コピーのテストで未指定時の既定値ゼロが出ただけではなく、値が引き継がれたことを確認する。
   deferredCount: 2,
   // Non-empty for the same reason — absent defaults to [].
+  // 同じ理由で空にしない。
+  // 未指定時の既定値は空配列。
   floorEnforced: [1],
   // Non-zero on purpose too, but for the OPPOSITE reason to its siblings:
   // this field's absence is preserved, not defaulted, so the fixture value
   // proves passthrough against a validator that would otherwise omit the
   // field entirely.
+  // ここもゼロ以外を使うが、理由は他のフィールドと逆。
+  // 未指定なら値を補わずフィールド自体を省くため、フィクスチャの値が実際に引き継がれたことを検証できる。
   postedInline: 3,
   // Also non-default on purpose — and on the DEFAULTING side, with
   // `deferredCount` and `floorEnforced`: an absent `bodyTrim` reads as an
@@ -85,10 +95,15 @@ const verdict = {
   // said as "the same reason", which would now resolve against the
   // preserved-absence block above it and teach the opposite of what
   // `save-artifact.ts` does.
+  // 意図的に既定以外の値を選ぶ。
+  // こちらは deferredCount や floorEnforced と同じく既定値を補う側で、bodyTrim がなければ未短縮として読み、必ず出力する。
+  // 直前のフィールドは欠落を保持するので、単に「同じ理由」と書いて save-artifact.ts の動作を逆に伝えないよう明記する。
   bodyTrim: { sections: 2, deferralList: true, fold: true, truncated: true },
   lowSignal: { agents: 4, srcDiffLines: 120 },
   // Populated on purpose, like `deferredCount` above: the copy test then
   // proves passthrough rather than only the validator's absent-means-null.
+  // 上の deferredCount と同様、意図的に値を入れる。
+  // 欠落時の null だけでなく、実際にコピーされたことを確かめる。
   approachSignal: {
     round: 6,
     src0: 228,
@@ -116,6 +131,8 @@ function fixture() {
   // The workspace root is explicit here because the test process's cwd is the
   // package directory, not the temp root — the same explicit-root path the
   // skill's own Step 8 invocation takes.
+  // テストプロセスのカレントディレクトリは一時ルートでなくパッケージディレクトリなので、ワークスペースのルートを指定する。
+  // スキルの手順8も同様に明示する。
   return { findings, composed, report, out, workspaceRoot: root };
 }
 
@@ -123,6 +140,8 @@ beforeEach(() => {
   // realpath, because the cwd-default test below chdirs into the root and
   // compares against process.cwd(), which returns the physical path — on
   // macOS the temp dir is reached through a /var → /private/var symlink.
+  // 下の既定値テストはルートに移動して物理パスを返す process.cwd() と比較するため、realpath で解決する。
+  // macOS の一時ディレクトリは /var から /private/var へのリンクを経由する。
   root = realpathSync(mkdtempSync(join(tmpdir(), 'review-artifact-')));
 });
 
@@ -317,6 +336,8 @@ describe('saveReviewArtifact', () => {
       // The absent-means-zero default must not swallow a PRESENT malformed
       // value: a mutant deleting the refuse arm saved `deferredCount: -1`
       // into the durable artifact with the suite fully green.
+      // 欠落をゼロとして扱う処理で、存在する不正な値まで受理してはならない。
+      // 拒否分岐を削除すると、全テストが通ったまま deferredCount: -1 が永続記録に保存されていた。
       const paths = fixture();
       writeJson(paths.composed, { ...verdict, deferredCount: bad });
 
@@ -340,6 +361,7 @@ describe('saveReviewArtifact', () => {
     (_label, bad) => {
       // Same discipline as deferredCount: the absence default must not
       // swallow a PRESENT malformed value into the durable artifact.
+      // deferredCount と同様、欠落時の既定値で、存在する不正な値が永続記録に紛れ込まないようにする。
       const paths = fixture();
       writeJson(paths.composed, { ...verdict, floorEnforced: bad });
 
@@ -374,6 +396,8 @@ describe('saveReviewArtifact', () => {
       // deferralList, fold, truncated in that order, and without it this
       // case threw on the fold clause — leaving the truncated clause it
       // exists to pin with zero deciding coverage.
+      // fold は存在する正当な値にする。
+      // バリデーターは sections、deferralList、fold、truncated の順に調べるため、そうしなければ fold で例外になり、本来テストすべき truncated の分岐が判定に一切寄与しない。
       { sections: 1, deferralList: false, fold: false, truncated: 1 },
     ],
     [
@@ -385,6 +409,8 @@ describe('saveReviewArtifact', () => {
     // Same reasoning as deferredCount above: the absent-means-default arm
     // exists for pre-budget composed files, and it must not become a
     // laundering path for a present record that says nothing true.
+    // 上の deferredCount と同様、既定値を補う分岐は容量制限導入前の生成ファイルのためにある。
+    // 現在のレコードにある不正な情報をそのまま通す経路にはしない。
     const paths = fixture();
     writeJson(paths.composed, { ...verdict, bodyTrim: bad });
 
@@ -402,6 +428,9 @@ describe('saveReviewArtifact', () => {
       // history to be kind to: every build that writes `bodyTrim` writes
       // all four fields, so a missing one is a malformed record — and the
       // validator is strict about all four, not only `fold`.
+      // 下のオブジェクト単位の既定値は容量制限導入前の CLI が作ったファイルのためにある。
+      // bodyTrim を書き出すすべてのビルドは4フィールドをそろえるため、存在するレコード内の欠落は古さでなく形式不正。
+      // fold だけでなく全4項目を厳密に調べる。
       const paths = fixture();
       const bodyTrim = { ...(verdict.bodyTrim as Record<string, unknown>) };
       delete bodyTrim[key];
@@ -424,6 +453,8 @@ describe('saveReviewArtifact', () => {
       // The sibling discipline: the absent-means-zero arm exists for
       // pre-telemetry composed files and must not launder a present value
       // that says nothing true into the durable artifact.
+      // 関連フィールドと同じ規則。
+      // 欠落をゼロにするのは計測導入前のファイルを扱うためで、存在する不正な値を永続記録に通してはならない。
       const paths = fixture();
       writeJson(paths.composed, { ...verdict, postedInline: bad });
 
@@ -437,6 +468,8 @@ describe('saveReviewArtifact', () => {
   it('reads an absent waivedFixes as none withheld, and refuses a present one of the wrong shape', () => {
     // A verdict composed before the field existed named nothing withheld;
     // a present field is the composer's list and must be strings.
+    // フィールド導入前の判定は保留内容を挙げていない。
+    // フィールドがある場合は生成側による一覧で、要素は文字列でなければならない。
     const bad = fixture();
     writeJson(bad.composed, { ...verdict, waivedFixes: 'not a list' });
     expect(() =>
@@ -459,6 +492,10 @@ describe('saveReviewArtifact', () => {
     // so a written zero would invent a count — and would be
     // indistinguishable from a genuinely converged round. `lowSignal` in
     // the same function already persists null rather than a default.
+    // ここのフィールドでは唯一、欠落に既定値を補わない。
+    // 導入前のラウンドが何も保留・強制・短縮しなかったという他の既定値は正しいが、投稿の計測導入前にもコメントは投稿されていた。
+    // ゼロを保存すると件数を捏造し、実際に投稿ゼロで収束した場合と区別できない。
+    // 同じ関数の lowSignal も既定値を作らず null を保存する。
     const paths = fixture();
     const { postedInline: _absent, ...preTelemetry } = verdict;
     for (const composed of [preTelemetry, { ...verdict, postedInline: null }]) {
@@ -473,6 +510,8 @@ describe('saveReviewArtifact', () => {
   it('persists a recorded zero — a converged round is an observation', () => {
     // The other half of the same distinction: absence is unknown, zero is a
     // measurement, and the artifact must carry the difference.
+    // 同じ区別のもう片側。
+    // 欠落は不明、ゼロは測定値であり、保存した記録にも違いを残す。
     const paths = fixture();
     writeJson(paths.composed, { ...verdict, postedInline: 0 });
     saveReviewArtifact({ ...paths, target: 'local', effort: 'medium' });
@@ -487,6 +526,8 @@ describe('saveReviewArtifact', () => {
     // the overflow ladder sheds it LAST, so a round that lost it from the
     // body lost every other rank too, and the artifact may be the only
     // durable copy.
+    // 両方とも生成結果に新しく加わったもので、許可リストに載らないと失われる。
+    // 特に段落は容量超過時に最後に落とすので、本文から消えたラウンドでは他の順位の内容も消え、保存した記録が唯一の永続コピーかもしれない。
     const paths = fixture();
     writeJson(paths.composed, {
       ...verdict,
@@ -503,6 +544,8 @@ describe('saveReviewArtifact', () => {
   it('carries the matched recommendation codes into the artifact', () => {
     // The machine-readable half. Dropped by the allow-list, a caller reading
     // the durable record sees the prose and not the codes it would key on.
+    // 観測の機械可読な部分。
+    // 許可リストから漏れると永続記録には文章だけが残り、呼び出し元が判断に使うコードが消える。
     const paths = fixture();
     writeJson(paths.composed, {
       ...verdict,
@@ -520,6 +563,7 @@ describe('saveReviewArtifact', () => {
     rmSync(paths.out, { force: true });
 
     // A present value of the wrong shape is refused like every sibling.
+    // 他のフィールドと同様、存在する値の形が不正なら拒否する。
     writeJson(paths.composed, { ...verdict, recommendations: 'nope' });
     expect(() =>
       saveReviewArtifact({ ...paths, target: 'local', effort: 'medium' }),
@@ -528,6 +572,8 @@ describe('saveReviewArtifact', () => {
     // ...and the code is checked against the closed set, not cast into it: a
     // set a caller wires actions to is a contract, and a cast writes
     // whatever string it was handed under a type that says otherwise.
+    // コードは型キャストで済ませず、決められた集合に属するか確認する。
+    // 呼び出し元が動作を結び付ける集合は契約であり、キャストだけでは任意の文字列が契約の型を名乗って保存される。
     writeJson(paths.composed, {
       ...verdict,
       recommendations: [{ code: 'make-coffee', basis: 'x' }],
@@ -540,6 +586,7 @@ describe('saveReviewArtifact', () => {
   it('carries the mechanism-health note into the artifact', () => {
     // The first clause the overflow ladder sheds, so the artifact may be its
     // only durable copy on the rounds it fires.
+    // 容量超過時に最初に削る節なので、該当ラウンドでは保存した成果物だけが永続コピーになるかもしれない。
     const paths = fixture();
     writeJson(paths.composed, {
       ...verdict,
@@ -552,6 +599,7 @@ describe('saveReviewArtifact', () => {
     rmSync(paths.out, { force: true });
 
     // A present value of the wrong shape is refused, like every sibling.
+    // 他のフィールドと同様、存在する値の形が不正なら拒否する。
     writeJson(paths.composed, { ...verdict, health: { en: 'x' } });
     expect(() =>
       saveReviewArtifact({ ...paths, target: 'local', effort: 'medium' }),
@@ -565,6 +613,9 @@ describe('saveReviewArtifact', () => {
     // it — and a maintainer reading `.qwen/reviews` to make the
     // `land-with-residual-risk` call would otherwise find a "did not fit"
     // breadcrumb and none of the facts behind it.
+    // 上の段落と同じ理由で保持する。
+    // 順位2は未レビューの開示より前に落とすので、注意書きが必要になる長いラウンドほど本文からそれが消えやすい。
+    // 永続記録がなければ、land-with-residual-risk を判断するため .qwen/reviews を読む保守者には「収まらなかった」という印だけが残り、根拠の事実が見えなくなる。
     const paths = fixture();
     writeJson(paths.composed, {
       ...verdict,
@@ -586,6 +637,8 @@ describe('saveReviewArtifact', () => {
       prevFresh: 3,
       // Absent in the composed JSON reads as "not disclosed", never as a
       // refusal — an artifact written before the caveat existed still saves.
+      // 生成 JSON に値がない場合は「開示なし」と読み、保存を拒否しない。
+      // 注意書きの導入前の成果物も引き続き保存できる。
       prevTruncated: false,
     });
   });
@@ -596,6 +649,9 @@ describe('saveReviewArtifact', () => {
     // processes, and a consumer reading `criticals` off a hand-edited
     // artifact must not read a string. Absence stays absence — a round that
     // did not fire the signal is not a malformed round.
+    // この境界の他のフィールドと同様、そのまま引き継がず形を検証する。
+    // 2プロセス間の JSON はディスク上にあり、手で編集した成果物から criticals を読むときも文字列を渡してはいけない。
+    // シグナルが発生しなかったラウンドは正常なので、欠落は欠落のままにする。
     const paths = fixture();
     saveReviewArtifact({ ...paths, target: 'local', effort: 'medium' });
     expect(
@@ -641,6 +697,7 @@ describe('saveReviewArtifact', () => {
   it('PRESERVES an absent postedFresh and refuses a present one of the wrong shape', () => {
     // Same distinction as its sibling: a round that recorded no fresh count
     // is not a round that produced none.
+    // 関連フィールドと同様、新規件数を記録しなかったラウンドと、新規件数がゼロだったラウンドを区別する。
     const paths = fixture();
     saveReviewArtifact({ ...paths, target: 'local', effort: 'medium' });
     expect(
@@ -658,6 +715,9 @@ describe('saveReviewArtifact', () => {
     // The field's own distinction, pinned: an artifact written before the
     // thread lifecycle shipped carries no rulings, and defaulting absence
     // to `[]` would stamp a claim the older round never made.
+    // このフィールド固有の区別を確認する。
+    // スレッドのライフサイクル導入前の成果物には判定の記録がない。
+    // それを空配列で補えば、古いラウンドが実際には行っていない申告を加えてしまう。
     const paths = fixture();
     const { fixedFindings: _absent, ...preLifecycle } = verdict as Record<
       string,
@@ -679,6 +739,8 @@ describe('saveReviewArtifact', () => {
     // One acceptance table for the state JSON and the artifact read-back:
     // a corrupt artifact must fail loudly here, not feed `submit` rulings
     // the compose boundary would have refused.
+    // 状態の JSON と成果物の再読込で同じ受理条件を使う。
+    // 破損した成果物はここで明確に失敗させ、生成時に拒否する判定を submit に渡さない。
     const paths = fixture();
     writeJson(paths.composed, {
       ...verdict,
@@ -704,6 +766,8 @@ describe('saveReviewArtifact', () => {
     // Null rides the same absence semantics as the sibling deferredCount
     // pair — an undefined-only check would refuse a composed file that
     // wrote null, breaking the backward compatibility this field promises.
+    // null は関連する deferredCount の組と同じく欠落扱い。
+    // undefined だけを判定すると、明示的な null を書いた生成ファイルを拒否し、約束された後方互換性を失う。
     const paths = fixture();
     const { floorEnforced: _absent, ...preEnforcement } = verdict;
     for (const composed of [
@@ -743,6 +807,7 @@ describe('saveReviewArtifact', () => {
   it('reads an absent or null deferredCount as zero — a pre-posture composed file must still save', () => {
     // Null rides the same absence semantics compose-review's own toCount
     // boundary gives this field's siblings.
+    // null は、compose-review 自身の toCount が関連フィールドに適用するのと同じ欠落時の扱いに従う。
     const paths = fixture();
     const { deferredCount: _absent, ...prePosture } = verdict;
     for (const composed of [prePosture, { ...verdict, deferredCount: null }]) {
@@ -790,6 +855,7 @@ describe('saveReviewArtifact', () => {
     (_label, bad) => {
       // Same discipline as deferredCount: the absent-means-null default
       // must not swallow a PRESENT malformed value into the durable artifact.
+      // deferredCount と同様、欠落時に null を補う規則で、存在する不正な値まで永続記録に通さない。
       const paths = fixture();
       writeJson(paths.composed, {
         ...verdict,
@@ -817,6 +883,8 @@ describe('saveReviewArtifact', () => {
     // Null rides the same absence semantics as the sibling deferredCount:
     // a presence-required read would refuse every composed file written
     // before this field existed.
+    // null の扱いは関連フィールド deferredCount と同じ。
+    // 必須として読むと導入前の生成ファイルをすべて拒否してしまう。
     const paths = fixture();
     const { approachSignal: _absent, ...preSignal } = verdict;
     for (const composed of [preSignal, { ...verdict, approachSignal: null }]) {
@@ -992,6 +1060,9 @@ describe('saveReviewArtifact', () => {
     // The form the skill's Step 8 block uses. --workspace-root points at the
     // temp root while cwd stays the package directory, so the two roots
     // differ and the resolution direction is observable.
+    // スキルの手順8が使う形式。
+    // --workspace-root は一時ルートを指し、カレントディレクトリはパッケージに残す。
+    // 両者を異なる場所にして、どちらを基準に解決したかを確認する。
     fixture();
 
     const saved = saveReviewArtifact({
@@ -1007,6 +1078,8 @@ describe('saveReviewArtifact', () => {
     expect(saved.path).toBe(join(root, '.qwen/reviews/review.json'));
     // Canonical root-relative locator. record_artifact now prefers the
     // absolute `path` as input and stores this form itself.
+    // 正規化したワークスペースルートからの相対位置。
+    // 現在の record_artifact は絶対パスの path を入力として優先し、この形式にして自分で保存する。
     expect(saved.workspacePath).toBe('.qwen/reviews/review.json');
     expect(JSON.parse(readFileSync(saved.path, 'utf8'))).toMatchObject({
       schemaVersion: 1,
@@ -1024,6 +1097,11 @@ describe('saveReviewArtifact', () => {
     // The artifact root that pointed at qwen-home). Re-introducing
     // `explicit ?? env ?? cwd` fails this test: resolution lands on the
     // decoy, not on cwd.
+    // workspaceRoot を省略する埋め込み側では cwd を使う必要がある。
+    // 環境変数は、廃止した優先順位なら選ばれたはずの別の場所を指している。
+    // この値は実行基盤のセッション保存先でありメインチェックアウトを指さず、実測した CI レビュー6件すべてがつまずいた。
+    // 設計資料の qwen-home を指した成果物ルートの項参照。
+    // 明示値、環境変数、cwd の順を復活させると別の場所を選ぶので、このテストが失敗する。
     const decoy = mkdtempSync(join(tmpdir(), 'review-artifact-decoy-'));
     const savedCwd = process.cwd();
     const previous = process.env['QWEN_CODE_PROJECT_DIR'];
@@ -1066,6 +1144,10 @@ describe('the CLI option contract', () => {
   // and asserts on a write only reachable when the root actually arrived
   // from the flag: cwd stays the package directory, where none of the
   // fixture inputs exist.
+  // 上のテストは手作りの引数を使い、test-plan で起きた yargs のキャメルケース変換のすれ違いを検出できない。
+  // --workspace-root はこのコマンド唯一の複数語のフラグで、パス範囲の検査の基準にもなる。
+  // パースしたオブジェクトを直接 saveReviewArtifact に渡し、フラグ由来のルートが届かなければ実行できない書き込みを検証する。
+  // cwd はフィクスチャ入力が一切ないパッケージディレクトリのまま。
   it('parses --workspace-root into the field saveReviewArtifact actually reads', () => {
     fixture();
 

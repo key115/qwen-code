@@ -59,6 +59,8 @@ describe('peerSuggestionRows', () => {
     const peers = [peer('reviewer', '/tmp/socks/1.sock')];
     const [row] = peerSuggestionRows(peers, 'rev', NOW);
     // The sigil is display-only — `value` replaces the text after the `@`.
+    // 記号は表示のためだけに使います。
+    // `value` は `@` の後のテキストを置き換えます。
     expect(row.label).toBe('@reviewer');
     expect(row.value).toBe('reviewer');
   });
@@ -73,6 +75,8 @@ describe('peerSuggestionRows', () => {
   it('[AC3] still matches after the completion inserted the escapes', () => {
     // The accept-then-edit path: the scanner keeps an escaped space inside the
     // token, so the pattern arrives with backslashes in it.
+    // 候補を受け入れてから編集する経路です。
+    // スキャナーはエスケープされた空白をトークン内に保持するため、パターンはバックスラッシュ付きで届きます。
     const peers = [peer('Fix login bug', '/tmp/socks/1.sock')];
     expect(peerSuggestionRows(peers, 'fix\\ log', NOW)).toHaveLength(1);
   });
@@ -118,10 +122,13 @@ describe('peerSuggestionRows', () => {
 
     // Found by typing the title, but it inserts the handle — the one form that
     // is both safe to render and resolvable.
+    // タイトルを入力して見つけますが、挿入するのはハンドルです。
+    // 安全に表示でき、参照先も解決できる形式はハンドルだけです。
     expect(row.value).toBe(`-${awkward.handle}`);
     expect(row.label).toBe(`@-${awkward.handle}`);
     // The title survives only as a display fact, so the user can tell which
     // session the row is.
+    // タイトルは、どのセッションの行かユーザーが分かるように、表示用の情報としてだけ保持します。
     expect(row.description).toContain('fix <Button> render');
   });
 

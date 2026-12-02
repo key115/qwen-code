@@ -1,6 +1,10 @@
 //! WKWebView detection: checks whether a process embeds WebKit.
+//!
+//! WKWebView の検出。プロセスに WebKit が組み込まれているかを確認する。
 
 /// Returns true if the process at `pid` is a WKWebView-based app (but not Electron).
+///
+/// `pid` のプロセスが Electron ではなく WKWebView に基づくアプリなら真を返す。
 pub fn is_wk_web_view_app(pid: i32) -> bool {
     let apps = crate::apps::list_running_apps();
     let app = apps.iter().find(|a| a.pid == pid);
@@ -9,17 +13,20 @@ pub fn is_wk_web_view_app(pid: i32) -> bool {
 
     if let Some(ref bp) = bundle_path {
         // If it has Electron Framework it's Electron, not WKWebView.
+        // Electron Framework があれば、そのアプリは WKWebView ではなく Electron を使っている。
         let electron_fw = format!("{bp}/Contents/Frameworks/Electron Framework.framework");
         if std::path::Path::new(&electron_fw).exists() {
             return false;
         }
 
         // Check for Tauri in bundle path (lowercased).
+        // バンドルのパスを小文字にして Tauri が含まれるか調べる。
         if bp.to_lowercase().contains("tauri") {
             return true;
         }
 
         // Check for WebKit.framework in bundle.
+        // バンドルに WebKit.framework が含まれるかを確認する。
         let webkit_fw = format!("{bp}/Contents/Frameworks/WebKit.framework");
         if std::path::Path::new(&webkit_fw).exists() {
             return true;
@@ -27,6 +34,8 @@ pub fn is_wk_web_view_app(pid: i32) -> bool {
     }
 
     // Fallback: check otool -L on the executable for WebKit linkage.
+    // それでも判定できなければ、実行ファイルに対する
+    // otool -L の出力から WebKit へのリンクを確認する。
     if let Ok(exe) = get_exe_path(pid) {
         if let Ok(out) = std::process::Command::new("otool")
             .args(["-L", &exe])

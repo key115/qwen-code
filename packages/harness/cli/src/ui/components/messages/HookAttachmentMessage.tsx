@@ -17,6 +17,8 @@ import type { HistoryItemCustomContent } from '../../types.js';
  * Whether a hook event is a Stop-like event (Stop or SubagentStop).
  * Used to gate rendering (stop events go to summary) and accumulation.
  */
+// Stop または SubagentStop に該当するイベントかを判定する。
+// 該当する場合は通常の表示を避けて要約に回し、集計の条件にも使う。
 export function isStopHookEvent(hookEvent: string): boolean {
   return (
     hookEvent === HookEventName.Stop ||
@@ -38,6 +40,8 @@ function udoFormat(stderr: string, stdout: string): string {
  * Returns null when the attachment should not be rendered (Stop events
  * routed to the summary, hook_success, hook_cancelled).
  */
+// HookAttachment を履歴の custom_content 項目に変換する。
+// 要約に回す Stop イベント、成功、取り消しなど、個別に表示しない場合は null を返す。
 export function buildHookAttachmentHistoryItem(
   att: HookAttachment,
 ): HistoryItemCustomContent | null {
@@ -142,6 +146,8 @@ function HookAttachmentMessage({ att }: { att: HookAttachment }) {
  * `xP` component which is invoked per text block. Falsy entries (e.g. empty
  * body line) are skipped so the connector count tracks visible lines.
  */
+// 1行以上のテキストの各行に薄い接続記号を添える。
+// CC がテキストブロックごとに呼ぶ xP と同じ表示にし、空の本文行などは除いて、見える行の数と接続記号の数を合わせる。
 function wrap(
   lines: React.ReactNode | Array<React.ReactNode | null | false>,
 ): React.ReactElement {

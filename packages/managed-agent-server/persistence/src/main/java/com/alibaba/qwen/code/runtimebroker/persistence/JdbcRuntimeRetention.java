@@ -17,7 +17,7 @@ import java.util.List;
 
 import static com.alibaba.qwen.code.runtimebroker.persistence.JdbcRepositorySupport.statement;
 
-/** Bounded cleanup of unreferenced retired Runtime generations. */
+/** Bounded cleanup of unreferenced retired Runtime generations. （参照のない退役済み Runtime 世代を、件数に上限を設けて回収する。） */
 public final class JdbcRuntimeRetention implements RuntimeRetention {
     public interface ReferenceGuard {
         boolean bindingReferenced(Connection connection, RuntimeBindingRecord binding) throws SQLException;
@@ -87,6 +87,9 @@ public final class JdbcRuntimeRetention implements RuntimeRetention {
             // Mapping throws RuntimeBrokerException, ClassCastException and
             // DateTimeParseException as well as IllegalStateException. Skip the
             // row so one corrupt history record cannot stall the keyset.
+            // マッピングでは IllegalStateException に加えて RuntimeBrokerException、ClassCastException、
+            // DateTimeParseException も発生する。破損した履歴 1 行でキーを使ったページ走査が滞らないよう、
+            // その行をスキップする。
             return skipped(afterBinding);
         }
         Instant now = JdbcRepositorySupport.databaseNowPrecise(connection);

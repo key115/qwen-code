@@ -83,6 +83,10 @@ final class JournalWriterLifecycle {
         // rows when it reaches the Session root, the read lease protects the
         // resources it copies, and root and head serialize the writer checks
         // (design 2026-11-05-managed-snapshot-writer-tenant-guards).
+        // テナントガードは取得しない。構築トランザクションが Session ルートに到達した時点で保持している
+        // のはこのスナップショット自身の行だけである。コピー対象のリソースは読み取りリースで保護し、
+        // 書き込み側の検査はルートとヘッドで直列化する（設計
+        // 2026-11-05-managed-snapshot-writer-tenant-guards）。
         lockPublicationWriter(tenant, request.workspaceId(), session, request.writerId(), request.writerGeneration(),
                 token, false, false);
         fencing.requireOrdinaryAdmission(tenant, session);
@@ -107,6 +111,9 @@ final class JournalWriterLifecycle {
         // A lane that took the Session root instead of placement must not take
         // placement after it: binding and lifecycle owners lock this root
         // behind placement (design 2026-11-04-managed-publication-placement).
+        // 配置行の代わりに Session ルートを取った経路では、その後に配置行を取ってはいけない。
+        // バインディングとライフサイクルの所有者は、配置行の後にこのルートをロックする（設計
+        // 2026-11-04-managed-publication-placement）。
         if (placement) {
             fencing.lockPlacementBounded(tenant);
         }
@@ -116,6 +123,10 @@ final class JournalWriterLifecycle {
         // ordinary traffic. The ordinary apply lane skips the CAS row: it
         // never takes it after the root, so it cannot close a cycle with
         // retention, and the root serializes their writes.
+        // 公開用の書き込み経路ではテナントの CAS 行、Session ルート、ヘッド行の順に取る。
+        // これは保存対象を読む経路と同じ順序であり、#13800 で通常処理を切り離す前とも同じである。
+        // 通常の適用経路は CAS 行を取らない。ルートの後にも取らないため保存処理と循環待ちを作らず、
+        // 双方の書き込みはルートで直列化される。
         if (publicationGuard) {
             JournalFencing.lockBounded(() -> ToolPublicationRetentionStore.lockTenant(jdbc, tenant,
                     JournalFencing.GUARD_ACQUIRE_TIMEOUT_SECONDS));
@@ -125,6 +136,8 @@ final class JournalWriterLifecycle {
         if (!placement) {
             // Physical maintenance is offline; ordinary publication must not
             // wait for unrelated membership updates.
+            // 物理ストレージの保守はオフラインで行う。通常の公開を、無関係な所属情報の更新で待たせてはいけ
+            // ない。
             fencing.requireSessionStorageOpenForRead(tenant, workspace, session);
         } else {
             fencing.requireSessionStorageOpen(tenant, workspace, session);
@@ -144,6 +157,8 @@ final class JournalWriterLifecycle {
             AcquireWriterRequest request, RuntimeLifecycleAuthority authority) {
         WriterGrant grant = acquire(tenantId, sessionId, writerToken, request, authority);
         // A null grant commits and retries, so only a granted writer consumes the claim.
+        // 許可が null の場合もいったんコミットして再試行するため、取得要求を消費するのは許可を得た
+        // 書き込み側だけである。
         if (grant != null) {
             JdbcHarnessPlacementStore.consumeClaim(jdbc, tenantId, sessionId);
         }
@@ -171,6 +186,15 @@ final class JournalWriterLifecycle {
         // transaction's first consistent read, so its REPEATABLE READ
         // snapshot only sees a retirement committed underneath the CAS wait
         // if it is pinned after that wait (#13800 R2).
+        // 進行中の削除・廃止と取得は引き続き直列化する。Session にヘッド行がない間、順序を決められるのは
+        // テナントの CAS 行だけなので、この行を使い続ける。二つのロックはいずれもコード全体で共通の
+        // 「配置、公開」の順とし、待ち時間に上限を設ける。行が保持されていれば、無言で待ち続けたり 1213
+        // を返したりせず、原因を示す名前付きエラーにする（#13800）。開始処理がドレイン行を挿入するのは
+        // 配置行をロックした後なので、下のドレイン受け入れ判定より先に配置行を取得する。
+        // 逆順ではドレインのギャップロックと、ライフサイクルが保持する配置行との間でデッドロックする
+        // （#13800）。requireSessionOpen はこのトランザクションで最初の一貫性読み取りなので、CAS
+        // ガードを取得した後に実行する。そうして初めて、CAS 待機中にコミットされた廃止が REPEATABLE
+        // READ のスナップショットに反映される（#13800 R2）。
         JournalFencing.lockBounded(() -> JdbcWorkspaceLifecycleStore.lockPlacement(jdbc, tenantId,
                 JournalFencing.GUARD_ACQUIRE_TIMEOUT_SECONDS));
         JournalFencing.lockBounded(() -> ToolPublicationRetentionStore.lockTenant(jdbc,
@@ -182,6 +206,8 @@ final class JournalWriterLifecycle {
         bindControlSessionStorage(tenantId, request.workspaceId(), sessionId);
         // Materialize the key before any locking read: missing-key RR locks can
         // deadlock independent tenants when both first writers insert a head.
+        // ロック読み取りより先にキーの行を作成する。REPEATABLE READ で存在しないキーをロックすると、
+        // 互いに独立したテナントで最初の書き込み側が同時にヘッドを挿入する際にもデッドロックし得る。
         jdbc.update("INSERT IGNORE INTO ma_session_head (tenant_id, harness_session_id, session_id, head_kind, phase, gmt_create, gmt_modified) VALUES (?, ?, ?, 'HARNESS', 'OPEN', " + ManagedSchemaTime.SQL_NOW + ", " + ManagedSchemaTime.SQL_NOW + ")",
                 tenantId, sessionId, sessionId);
         if (authority != null) {
@@ -237,6 +263,7 @@ final class JournalWriterLifecycle {
                     null, 0, false);
         } catch (DuplicateKeyException ignored) {
             // A prior acquire created the row; lock and inspect it below.
+            // 先行する取得処理が行を作成済みである。後続処理でその行をロックし、状態を調べる。
         }
         JournalStoreRows.HeadRow head = storeRows.requireHeadForUpdate(tenantId, sessionId);
         storeRows.requireHeadScope(head, tenantId, request.workspaceId(), sessionId);
@@ -283,6 +310,10 @@ final class JournalWriterLifecycle {
         // cap pulls a stamped future due time back to the backstop's claim
         // pace, so a crash after accepting an immediate input is recovered as
         // today; it never lowers a delay a claim just set.
+        // 新しい書き込み側はコミットできるため、封印時のウェイクスタンプをすべて無効にする。
+        // 上限によって、スタンプに記録された将来の期日を予備の取得処理が巡回する間隔まで早める。
+        // 即時入力を受け付けた直後に異常終了しても従来どおり復旧でき、取得処理が設定したばかりの遅延は
+        // 短縮しない。
         jdbc.update(
                 "UPDATE ma_session_head SET state = 'ACTIVE', writer_generation = ?, writer_id = ?, writer_lease_until = ?, lease_token_hash = ?, gmt_modified = ?, wake_seal_revision = NULL, wake_seal_background = 0, wake_seal_parked_prompt_id = NULL, wake_seal_parked_until = NULL, wake_seal_parked_approval_revision = NULL, wake_seal_parked_owner = NULL, wake_retry_at = LEAST(wake_retry_at, ?) WHERE tenant_id = ? AND harness_session_id = ?",
                 generation,
@@ -318,6 +349,8 @@ final class JournalWriterLifecycle {
         boolean cleanup = authority != null && JdbcWorkspaceLifecycleStore.resourceClaim(jdbc, tenantId, sessionId, authority);
         // A resident cleanup writer may outlive its lease while the coordinator
         // is down; its token and generation must still own the locked head.
+        // コーディネーターの停止中に、常駐のクリーンアップ用書き込み側がリース期限を過ぎて動作し続ける
+        // ことがある。それでもロックしたヘッドの所有者は、そのトークンと世代に一致しなければならない。
         fencing.requireWriter(head, request.writerId(), request.writerGeneration(),
                 writerToken, now, !cleanup);
         Timestamp leaseUntil = laterOf(head.writerLeaseUntil(),
@@ -420,6 +453,8 @@ final class JournalWriterLifecycle {
         // The stamp certifies the writer's wake projection of exactly this
         // committed prefix; nothing can commit until the next acquisition
         // clears it.
+        // スタンプは、書き込み側がここまでのコミット済み範囲そのものに基づいてウェイク状態を算出したこと
+        // を証明する。次回の取得でスタンプが消去されるまで、追加のコミットはできない。
         if (wake.revision() != head.journalRevision()) {
             throw JournalStoreRows.conflict("managed_session_wake_stamp_stale",
                     "The wake stamp does not match the committed journal revision.");
@@ -432,6 +467,10 @@ final class JournalWriterLifecycle {
             // and only the wake claim's due time brings it back. A background
             // hold proves its runs separately, and staged work seals through
             // the staged-wake path below, which makes the park due now.
+            // コーディネーターに Turn 行があれば、その行自身の再試行時刻に再送するので、一時停止時に
+            // ウェイクを取得することはない。ウェイクから始まった Turn には行がなく、取得したウェイクの期日
+            // だけが再開の契機になる。バックグラウンドの保留は対象の実行を別途確認する。ステージング済みの
+            // 作業は下の専用ウェイク経路で封印し、一時停止中の処理を直ちに再開できる期日にする。
             boolean wakeOwned = "wake".equals(parked.owner());
             if ((parked.owner() != null && !wakeOwned) || wake.pending() != wakeOwned) {
                 throw JournalStoreRows.invalid(
@@ -537,6 +576,7 @@ final class JournalWriterLifecycle {
         receipt.set("commitProof", JournalStoreRows.JSON.valueToTree(request.commitProof()));
         receipt.put("state", "RELEASED");
         // Normalize integer nodes to the representation read back from the stored JSON.
+        // 整数ノードを、保存済み JSON から読み戻したときと同じ表現にそろえる。
         receipt = (ObjectNode) ManagedExtensionRecordStore.parse(receipt.toString());
         var saved = jdbc.query("SELECT record_resource_id FROM ma_session_record WHERE tenant_id = ? AND session_id = ?"
                 + " AND domain = ? AND record_id = ? AND record_kind = 'DOMAIN'",
@@ -629,6 +669,8 @@ final class JournalWriterLifecycle {
         // The 128-character column width is enforced one layer up by
         // @Size(max = 128) on BlockRecoveryRequest — byte-counting here
         // would reject non-ASCII codes that legitimately fit VARCHAR(128).
+        // 列幅 128 文字の制約は、一つ上の層で BlockRecoveryRequest の @Size(max = 128) が適用する。
+        // ここでバイト数を数えると、VARCHAR(128) に正しく収まる非 ASCII のコードまで拒否してしまう。
         JournalStoreRows.validateText(request.recoveryDetailCode(), "recoveryDetailCode",
                 JournalStoreRows.MAX_TEXT_BYTES);
         fencing.requirePlacement(tenantId, request.workspaceId(), sessionId, writerToken, request.writerId(), false);
@@ -678,6 +720,8 @@ final class JournalWriterLifecycle {
         if (sealed && "SEALED".equals(head.state())) {
             // The clean-sealed release arm's proof: the sealed incarnation
             // itself is the fence, and only a wake-stamped seal qualifies.
+            // 正常に封印済みの状態を根拠に解放する分岐での確認。書き込みを制限するのは封印されたその世代
+            // 自体で、ウェイクスタンプを持つ封印だけが対象になる。
             if (writerGeneration != head.writerGeneration()
                     || !writerId.equals(head.writerId())
                     || !JournalFencing.secureEquals(JournalFencing.tokenHash(writerToken),
@@ -696,6 +740,10 @@ final class JournalWriterLifecycle {
      * Whether a writer still holds the Session's journal under a lease that has not expired by
      * database time. A Harness renews that lease while it holds the Session and seals the writer
      * when it closes the Session.
+     *
+     * データベース時刻で有効なリースのもとで、書き込み側がまだ Session のジャーナルを保持しているか
+     * どうか。Harness は Session を保持している間リースを更新し、Session を閉じる際に書き込み側を
+     * 封印する。
      */
     boolean hasLiveWriter(String tenantId, String sessionId) {
         List<Timestamp> leases =

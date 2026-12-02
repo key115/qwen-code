@@ -122,6 +122,8 @@ class TenantContextFilterTest {
         // The upgrade carries its identity in the single-use ticket, not the
         // tenant header a browser WebSocket cannot set, so it must pass the
         // filter without one.
+        // アップグレード時の識別情報は使い切りチケットに含まれる。ブラウザーの WebSocket が設定できない
+        // テナントヘッダーを要求せず、フィルターを通過させる。
         MockHttpServletRequest upgrade = new MockHttpServletRequest("GET",
                 "/api/agent/web-shell/v1/sessions/s1/terminal");
         MockFilterChain passed = new MockFilterChain();
@@ -132,6 +134,8 @@ class TenantContextFilterTest {
 
         // A plain non-upgrade method on the upgrade path keeps the header
         // filter: the exemption is the GET upgrade shape, not the path alone.
+        // アップグレード用のパスでも通常のリクエストにはヘッダーフィルターを適用する。
+        // 例外の条件はパスだけではなく GET のアップグレード要求という形式である。
         MockHttpServletRequest plainPost = new MockHttpServletRequest("POST",
                 "/api/agent/web-shell/v1/sessions/s1/terminal");
         MockFilterChain postBlocked = new MockFilterChain();
@@ -142,6 +146,7 @@ class TenantContextFilterTest {
         assertThat(postBlocked.getRequest()).isNull();
 
         // The ticket-minting POST stays on the authenticated surface.
+        // チケットを発行する POST は引き続き認証対象である。
         MockHttpServletRequest mint = new MockHttpServletRequest("POST",
                 "/api/agent/web-shell/v1/sessions/terminal-ticket");
         MockFilterChain blocked = new MockFilterChain();

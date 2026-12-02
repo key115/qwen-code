@@ -6,6 +6,12 @@
 //!
 //! Run:
 //!   cargo test -p cua-driver --test installed_app_launch_macos_test -- --ignored --nocapture --test-threads=1
+//!
+//! macOS の実際のアプリで起動とフォーカスを確認する。
+//!
+//! macOS 標準アプリがフォーカスを奪うかを確認していた従来の Python テストを、
+//! 同じ動作を検証する Rust テストに移植した。標準の macOS テストでは、
+//! ログイン済みで TCC の許可を受けたデスクトップセッションで実行する。
 
 #![cfg(target_os = "macos")]
 

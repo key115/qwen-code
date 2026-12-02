@@ -95,6 +95,13 @@ export async function readAgentViewRosterForWrite(
   // write back an emptied roster and silently drop every other session's
   // pin. ENOENT still reads as an empty roster so first-dispatch creation
   // works.
+  //
+  // 日本語
+  // ピン留めは一覧にしか記録されていない。ファイルが存在しても壊れている場合は、
+  // readAgentViewRosterStrict と同様に安全のため処理を打ち切る。
+  // 続行すると空の一覧を書き戻し、ほかのセッションのピン留めがすべて失われる。
+  // ENOENT は引き続き空の一覧として扱う。
+  // 初回の起動時に一覧を新規作成できるようにするため。
   return readAgentViewRosterStrict(options);
 }
 
@@ -103,6 +110,11 @@ export async function readAgentViewRosterForWrite(
  * hard error instead of an empty roster: callers making safety decisions
  * (e.g. the hibernation pin check) must fail closed when the file exists
  * but its pins cannot be read.
+ *
+ * 日本語
+ * readAgentViewRosterForWrite と似ているが、内容が壊れているかオブジェクトでない場合は、
+ * 空の一覧として扱わずエラーにする。休止前のピン留めチェックなど、安全の判断をする呼び出し元は、
+ * ファイルがあるのにピン留めを読み取れない場合、処理を中止する必要がある。
  */
 export async function readAgentViewRosterStrict(
   options: StoreOptions = {},
@@ -131,6 +143,11 @@ export async function readAgentViewRosterStrict(
   // Failing open here would void the hibernation pin check: a missing
   // sessions array or a dropped (structurally incomplete) entry reads as
   // "no pins", hibernating a session its owner explicitly kept alive.
+  //
+  // 日本語
+  // ここでエラーを無視すると、休止前のピン留めチェックが機能しなくなる。
+  // sessions 配列がなかったり、構造の不完全な項目を除外したりすると、
+  // ピン留めなしと解釈され、ユーザーが明示的に稼働を希望したセッションが休止してしまう。
   if (!Array.isArray(parsed['sessions'])) {
     throw new Error(
       `Agent View roster at ${rosterPath} has no sessions array.`,
@@ -140,6 +157,12 @@ export async function readAgentViewRosterStrict(
   // silently coerced away by normalizeRosterEntry: the hibernation pin
   // checks test truthiness, so failing open here would void the very
   // keep-alive opt-out this reader exists to protect.
+  //
+  // 日本語
+  // 設定されていても型が不正なピン留め（文字列の "true" など）を、
+  // normalizeRosterEntry で黙って取り除いてはいけない。休止前のピン留めチェックは
+  // 真とみなされる値かを調べるため、ここで読み取りの不備を許容すると、
+  // この読み取り処理が守るべきユーザーの休止除外設定が無効になる。
   for (const entry of parsed['sessions']) {
     if (
       isRecord(entry) &&
@@ -260,6 +283,11 @@ export async function writeAgentViewSessionState(
   // Serialize with the per-session queue: an unqueued full-snapshot write
   // landing after a queued verdict patch would re-assert stale fields over
   // it.
+  //
+  // 日本語
+  // セッションごとのキューと処理を直列化する。キューの外からスナップショット全体を
+  // キュー内の結果更新より後に書くと、古いフィールドで
+  // 更新結果を上書きしてしまう。
   return mutateAgentViewState(state.sessionId, options, async () => {
     const paths = getAgentViewSessionPaths(state.sessionId, options);
     const existing = await readJsonRecordForWrite(paths.statePath);
@@ -275,6 +303,10 @@ export async function writeAgentViewSessionState(
 /**
  * Merges only the given fields into the persisted session state, so the
  * writer never re-asserts fields it does not own from a stale read.
+ *
+ * 日本語
+ * 渡されたフィールドだけを保存済みのセッション状態にマージする。
+ * 古い読み取り結果から、書き込み側が担当していないフィールドを書き戻さない。
  */
 export async function patchAgentViewSessionState(
   sessionId: string,
@@ -442,6 +474,11 @@ export async function writeAgentViewActivity(
  * Applies a patch decided inside the per-session activity mutation queue,
  * so the decision sees the latest persisted record (e.g. a queued-prompt
  * marker a concurrent send just wrote) instead of a stale read.
+ *
+ * 日本語
+ * セッションごとのアクティビティ更新キュー内で決めた変更を適用する。
+ * 判定には古い読み取り結果ではなく、並行送信が直前に書き込んだプロンプトのマーカーなどを
+ * 含む最新の保存済みレコードを使う。
  */
 export async function patchAgentViewActivityIf(
   sessionId: string,
@@ -476,6 +513,11 @@ export async function patchAgentViewActivityIf(
  * Drops the persisted pids once a terminal exit verdict is authoritative:
  * stale pids may be reused by unrelated processes, and leaving them makes
  * later liveness probes and signaling paths target the wrong process.
+ *
+ * 日本語
+ * 終端の終了判定が確定したら、保存済みの PID を削除する。
+ * 古い PID は無関係のプロセスに再利用されることがあるため、
+ * 残しておくと後の稼働確認やシグナル送信が別のプロセスに向かう。
  */
 export async function clearAgentViewWorkerPids(
   sessionId: string,
@@ -516,6 +558,10 @@ export async function writeAgentViewWorker(
   const paths = getAgentViewSessionPaths(sessionId, options);
   // Serialize with the per-path queue: unlocked heartbeat writes would
   // otherwise merge over a concurrent pid write and drop it.
+  //
+  // 日本語
+  // パスごとのキューと書き込みを直列化する。キューの外でハートビートを書き込むと、
+  // 並行して書き込まれた PID をマージ時に消してしまう可能性がある。
   await withMutationQueue(workerMutationQueues, paths.workerPath, async () => {
     const existing = await readJsonRecordForWrite(paths.workerPath);
     await writeJsonFile(paths.workerPath, {
@@ -579,6 +625,11 @@ async function readJsonRecord(
     // Fail soft on any read or parse error: one corrupt or odd entry under
     // jobs/ must not poison a full listing, which the supervisor would
     // misread as "unreachable" and then answer with a duplicate spawn.
+    //
+    // 日本語
+    // 読み取りや解析に失敗した項目はスキップする。jobs/ に壊れた項目や想定外の項目が
+    // 1 つあっても一覧全体の取得を失敗させない。
+    // 監視プロセスが接続不能と判断し、重複して起動するおそれがあるため。
     return undefined;
   }
 }
@@ -593,6 +644,11 @@ async function readJsonRecordForWrite(
     // A missing file means there is nothing to merge. Any other read failure
     // (EMFILE, EIO) must surface: treating it as empty would silently drop
     // fields a previous or newer writer populated.
+    //
+    // 日本語
+    // ファイルがなければマージする内容はない。ほかの読み取りエラー
+    // （EMFILE、EIO など）は呼び出し元に返す。空として扱うと、
+    // 以前またはより最近の書き込みで設定されたフィールドを黙って消してしまう。
     if (isNodeError(error) && error.code === 'ENOENT') {
       return undefined;
     }
@@ -603,6 +659,9 @@ async function readJsonRecordForWrite(
     return isRecord(parsed) ? parsed : undefined;
   } catch {
     // Corrupt contents have no fields worth preserving; overwriting recovers.
+    //
+    // 日本語
+    // 壊れた内容には保持すべきフィールドがないため、上書きして復旧する。
     return undefined;
   }
 }
@@ -700,6 +759,12 @@ async function writeJsonFile(
   // refuse to write through a pre-placed symlink at the store path, like the
   // other credential writers (the MCP and Qwen token stores and extension git
   // credentials).
+  //
+  // 日本語
+  // noFollow を使う。このファイルには監視プロセスとワーカーの認証トークンが入るため、
+  // ストアのパスにあらかじめ置かれたシンボリックリンクをたどって書き込まない。
+  // MCP や Qwen のトークンストア、拡張機能の Git 認証情報など、
+  // ほかの認証情報の書き込み処理と同じ扱いにする。
   await atomicWriteFile(filePath, `${JSON.stringify(value, null, 2)}\n`, {
     mode: 0o600,
     forceMode: true,
@@ -754,6 +819,11 @@ function normalizeSessionState(
   // The directory name (already sanitized) is the source of truth; trusting
   // the file's sessionId would let one directory impersonate another and mix
   // per-session files across directories.
+  //
+  // 日本語
+  // 正規化済みのディレクトリ名を正とする。ファイル内の sessionId を信頼すると、
+  // 別のディレクトリを装うことができ、
+  // セッションごとのファイルがディレクトリ間で混ざってしまう。
   const sessionId = expectedSessionId || stringValue(raw['sessionId']);
   const projectCwd = stringValue(raw['projectCwd']);
   const originalCwd = stringValue(raw['originalCwd']);
@@ -799,6 +869,10 @@ function normalizeLaunch(
   if (!raw) return undefined;
   // Mirror normalizeSessionState: the sanitized directory name is the source
   // of truth, so a tampered launch.json cannot impersonate another session.
+  //
+  // 日本語
+  // normalizeSessionState と同じく、正規化済みのディレクトリ名を正とする。
+  // これにより、改ざんされた launch.json で別のセッションを装うことを防ぐ。
   const sessionId = expectedSessionId || stringValue(raw['sessionId']);
   const entrypoint = stringValue(raw['entrypoint']);
   const projectCwd = stringValue(raw['projectCwd']);

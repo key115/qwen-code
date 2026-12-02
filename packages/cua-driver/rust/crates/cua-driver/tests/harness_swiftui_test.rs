@@ -13,6 +13,21 @@
 //!
 //! Run locally (after `packages/cua-driver/tests/fixtures/build/macos.sh`):
 //!   cargo test --test harness_swiftui_test -- --ignored --nocapture
+//!
+//! Swift 製アプリ CuaTestHarness.SwiftUI を対象とした統合テスト。
+//!
+//! macOS で `harness_winui3_test.rs` に相当するテスト。
+//! SwiftUI は Windows の WinUI3 と同様に宣言的 UI をホストし、保持型の
+//! アクセシビリティ情報を、旧来の AppKit とは別のバックエンドから公開する。
+//!
+//! テストシナリオ（scenarios.json の `swiftui` セクションを参照）。
+//! - counter は SwiftUI の Button で State<Int> が増えることを確認する。
+//! - text_body は HARNESS_TEXT_MARKER_v1 を含む Text を使う。
+//! - text_input は入力内容を別の Text に表示する TextField を使う。
+//! - popover は .popover() を使う。WinUI3 の CommandBarFlyout に対応する SwiftUI の機能。
+//!
+//! ローカルでは `packages/cua-driver/tests/fixtures/build/macos.sh`
+//! によるビルド後、上記の Cargo コマンドで実行する。
 
 #![cfg(target_os = "macos")]
 
@@ -158,6 +173,10 @@ fn harness_swiftui_smoke() {
             // accessibilityIdentifier into the AX tree's identifier slot (same
             // quirk as AppKit's NSTextField label mode + WPF's TextBlock). Assert
             // on text content for labels, AX-id only for actionable controls.
+            // SwiftUI の Text は AXStaticText の末端要素として現れ、
+            // accessibilityIdentifier が AX ツリーの識別子に反映されない。AppKit の
+            // ラベル用 NSTextField や WPF の TextBlock と同じ特性。ラベルはテキストの
+            // 内容を検証し、AX の ID を検証するのは操作可能なコントロールだけにする。
             for aid in [
                 "btn-increment",
                 "btn-reset",
@@ -327,6 +346,10 @@ fn harness_swiftui_set_value_background() {
 /// Popover activation: click the trigger and verify fixture-owned state changes.
 /// Transient-window AX discovery is observed separately so it cannot hide a
 /// correctly delivered action.
+///
+/// ポップオーバーを開くボタンをクリックし、フィクスチャー自身の状態が
+/// 変わることを確認する。一時ウィンドウを AX から見つけられるかは
+/// 別途観測し、操作が正しく届いたかを独立して判断できるようにする。
 #[test]
 #[ignore]
 fn harness_swiftui_popover_foreground() {
@@ -337,6 +360,7 @@ fn harness_swiftui_popover_foreground() {
             "required SwiftUI AX tree is empty"
         );
         // Verify popover body is NOT yet in the tree.
+        // ポップオーバー本体がまだツリーに含まれていないことを確認する。
         let pre_text = snap_pre.tree_text().to_owned();
         assert!(
             !pre_text.contains("POPOVER_MARKER_v1"),
@@ -369,6 +393,8 @@ fn harness_swiftui_popover_foreground() {
 
         // First prove the button action reached SwiftUI's state independently
         // of whether AX can enumerate the transient panel.
+        // AX で一時パネルを列挙できるかとは独立に、
+        // まずボタン操作が SwiftUI の状態に反映されたことを確かめる。
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
         let mut state_open = false;
         let mut found_marker = false;

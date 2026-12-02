@@ -26,6 +26,9 @@ import static org.mockito.Mockito.when;
  * Decision 13 of the isolation slice (#13753 I1): an isolated child names
  * its run's child Workspace directory, which joins the request digest, and
  * a run without one refuses before anything is admitted.
+ *
+ * 分離対応の決定13（#13753 I1）。分離した子は、その実行用の子 Workspace ディレクトリを指定する。
+ * ディレクトリは要求のダイジェストに含まれ、指定がない実行は何も受け付ける前に拒否する。
  */
 class ManagedAgentServiceChildWorkspaceTest {
     private static final String TENANT = "tenant";

@@ -12,6 +12,20 @@
 //! This is the codified form of the manual macOS↔Windows diff that surfaced the
 //! drift in the first place. It is NOT `#[ignore]`d — `tools/list` needs no GUI,
 //! permissions, or display, so it runs in normal CI.
+//!
+//! 各 OS のツールが共通の取り決めを守っているか確認するテスト。
+//!
+//! 有効なバックエンドを起動して `tools/list` を要求し、各ツールの `inputSchema` を
+//! [`cua_driver_core::tool_schema::shared_schema_violations`] に渡す。
+//! 登録済みの全ツールにレビュー済みのリスク分類があることも確認する。CI で
+//! 有効なプラットフォームのクレートに対してコンパイル・実行するため、同じテストが macOS、
+//! Linux、Windows をそれぞれ検証する。OS ごとに手書きしたスキーマが共通定義から
+//! ずれたり（古い `capture_mode` 列挙値、形の異なる `session` パラメーター、
+//! 一致しない `required` の集合など）、未分類のツールが登録されたりすれば失敗する。
+//!
+//! 最初に差異が見つかった macOS と Windows の手作業による比較を、
+//! 自動化したもの。`#[ignore]` の対象にはしない。`tools/list` は GUI も
+//! 権限もディスプレイも必要とせず、通常の CI で実行できる。
 
 use cua_driver_contract::{
     compatibility::schema_subset_violations, is_action_result_tool, manifest, ActionResult,
@@ -26,10 +40,12 @@ use serde_json::{json, Value};
 fn registered_tool_contracts_match_on_active_backend() {
     let Some(mut driver) = RawDriver::spawn() else {
         // Binary not built — testkit already printed a skip note.
+        // バイナリがビルドされていない。テストキットがすでにスキップの案内を表示した。
         return;
     };
 
     // Drive the handshake ourselves (RawDriver does not auto-initialize).
+    // RawDriver は自動で初期化しないので、ここでハンドシェイクを行う。
     driver.send(&json!({
         "jsonrpc": "2.0", "id": 1, "method": "initialize",
         "params": {
@@ -60,6 +76,7 @@ fn registered_tool_contracts_match_on_active_backend() {
         }
 
         // MCP standard key is `inputSchema`; accept the snake_case fallback too.
+        // MCP の標準のキーは `inputSchema`。互換性のためにスネークケース形式も受け付ける。
         let schema = tool
             .get("inputSchema")
             .or_else(|| tool.get("input_schema"))
@@ -94,6 +111,9 @@ fn registered_tool_contracts_match_on_active_backend() {
             // envelope, because MCP holds every `structuredContent` — refusals
             // included — to the advertised schema. The success variant must
             // still be the shared ActionResult schema, byte for byte.
+            // 実際のツールは、拒否時の形式とともに成功時の形式も公開する。MCP が拒否を
+            // 含むすべての `structuredContent` に公開スキーマへの適合を求めるため。成功時の
+            // 形式は、共有の ActionResult スキーマとバイト単位で一致しなければならない。
             let expected =
                 cua_driver_contract::advertised_output_schema(ActionResult::output_schema());
             let actual = tool.get("outputSchema");
@@ -119,6 +139,7 @@ fn registered_tool_contracts_match_on_active_backend() {
 fn portable_desktop_contracts_are_accepted_by_active_backend() {
     let Some(mut driver) = RawDriver::spawn() else {
         // Binary not built — testkit already printed a skip note.
+        // バイナリがビルドされていない。テストキットがすでにスキップの案内を表示した。
         return;
     };
 
@@ -288,6 +309,7 @@ fn canonical_cursor_contracts_match_active_backend() {
 fn health_report_is_callable_through_authorized_mcp_surface() {
     let Some(mut driver) = RawDriver::spawn() else {
         // Binary not built — testkit already printed a skip note.
+        // バイナリがビルドされていない。テストキットがすでにスキップの案内を表示した。
         return;
     };
 

@@ -159,6 +159,7 @@ describe('VimModeContext', () => {
 
     // Signature literal returns to its initial '|||' but the prior override
     // must NOT come back to life.
+    // シグネチャーの文字列は初期値の「|||」に戻るが、以前の上書き設定が再び有効になってはいけない。
     expect(result.current.vimEnabled).toBe(false);
 
     unmount();

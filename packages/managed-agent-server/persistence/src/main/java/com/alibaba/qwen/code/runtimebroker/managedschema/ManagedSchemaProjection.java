@@ -1,6 +1,9 @@
 package com.alibaba.qwen.code.runtimebroker.managedschema;
 
-/** Explicit columns for Managed SQL readers; independent of live database metadata. */
+/** Explicit columns for Managed SQL readers; independent of live database metadata.
+ * Managed の SQL 読み取り処理向けに列を明示する。稼働中のデータベースのメタデータには依存
+ * しない。
+ */
 public enum ManagedSchemaProjection {
     SIDE_QUERY(
             "query_id, tenant_id, session_id, actor_id, actor_scope_ref, "

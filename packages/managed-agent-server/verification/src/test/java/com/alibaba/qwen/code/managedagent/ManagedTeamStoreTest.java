@@ -38,6 +38,12 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * active team, and a task's owner and dependencies, a message's parties and
  * target and a plan's member come from that team. The authority suite
  * managed-session-authority.team.test.ts pins the same rules.
+ *
+ * H4e-a のストア側の規則（docs/design/2026-10-10-managed-agent-teams.md）。全チームレコードは
+ * リーダーのセッションのジャーナルに結び付く。各メンバーは稼働中の子セッション実行として 1
+ * チームに加わり、新しいチームレコードはアクティブなチームだけで作成する。タスクの所有者と依存
+ * 先、メッセージの当事者と宛先、計画のメンバーはすべてそのチームに属する。正本側の
+ * managed-session-authority.team.test.ts も同じ規則を検証する。
  */
 @SpringBootTest(properties = {
         "spring.datasource.url=jdbc:h2:mem:managed-extension-records;"
@@ -124,6 +130,7 @@ class ManagedTeamStoreTest {
                         each.get("decision").textValue())
                         .isEqualTo("approved"));
         // No team record is a task: the two members' child runs alone show.
+        // チームレコード自体はどれもタスクとして表示されず、2 人のメンバーの子の実行だけが表示される。
         assertThat(records.listTasks(TENANT, lead, null, null, 10).tasks())
                 .hasSize(2);
     }
@@ -150,6 +157,7 @@ class ManagedTeamStoreTest {
                 () -> commit(journal, "team_state",
                         team(lead, "active", ALICE)));
         // A run that only launched is live: it may join before it attaches.
+        // 起動したばかりの実行も稼働中であり、接続前にチームに加わることができる。
         child(journal, lead, "run-2", 1);
         commit(journal, "team_state", team(lead, "active", BOB));
         ObjectNode other = team(lead, "active");
@@ -231,6 +239,7 @@ class ManagedTeamStoreTest {
                 "Team task dependencies must not form a cycle",
                 () -> commit(journal, "team_task", cycle));
         // A second path to the same blocker is no cycle.
+        // 同じ依存先に至る経路がもう 1 本あっても、それだけでは循環にならない。
         commit(journal, "team_task", task("task-3", 3, "task-2", "task-1"));
     }
 
@@ -251,6 +260,8 @@ class ManagedTeamStoreTest {
                 "alice", "planned", null));
         // A successor that readdresses the message to a stranger is refused
         // as the conflict it is, before anything looks its recipient up.
+        // 後続リビジョンがメッセージの宛先を無関係の相手に変えた場合、受信者の検索に進む前に競合として
+        // 拒否する。
         assertRefused("a successor readdressed to a stranger", lead, ROUTE,
                 () -> commit(journal, "team_message", message("message-1",
                         "leader", "carol", "accepting", "session-run-1")));
@@ -357,6 +368,9 @@ class ManagedTeamStoreTest {
     }
 
     /** Commits the first {@code count} revisions of child run {@code run},
+     *
+     * 子の実行 run の最初の count 件のリビジョンをコミットする。この実行の接続先は session- に run
+     * を続けた名前となる。
      * which attaches to {@code session-<run>}. */
     private void child(ExtensionRecordJournal journal, String lead,
             String run, int count) {
@@ -389,7 +403,7 @@ class ManagedTeamStoreTest {
         }
     }
 
-    /** A team with alice (run-1) and bob (run-2), both attached. */
+    /** A team with alice (run-1) and bob (run-2), both attached. （alice（run-1）と bob（run-2）が両方とも接続済みのチーム。） */
     private ExtensionRecordJournal staffed(String lead) {
         return staffed(lead, journal(lead));
     }
@@ -417,6 +431,8 @@ class ManagedTeamStoreTest {
     }
 
     /** A refused commit is a 409 naming its rule, and leaves no revision
+     *
+     * コミットを拒否したら、拒否した規則を示す 409 を返し、リビジョンを残さない。
      * behind. */
     private void assertRefused(String label, String sessionId,
             String message, ThrowingCallable commit) {

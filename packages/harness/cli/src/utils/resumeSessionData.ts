@@ -148,6 +148,7 @@ export async function buildResumedSessionData(
     })
     .catch(() => {
       // Non-fatal — missing plan state must not block branch creation.
+      // 致命的なエラーではない。計画状態がなくてもブランチを作成できるようにする。
     });
 
   return {

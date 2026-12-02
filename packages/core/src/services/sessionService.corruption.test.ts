@@ -13,6 +13,10 @@
  * `jsonl.parseLineTolerant` to exercise the `}{`-glued recovery path
  * introduced for #3606. The unit-test file (sessionService.test.ts) mocks
  * jsonl-utils wholesale, so corruption shapes can't be exercised there.
+ *
+ * 日本語
+ * SessionService の破損復旧の経路を検証する統合テストです。
+ * モジュール単位の vi.mock を使わないよう、独立したファイルに置きます。countSessionMessagesFromPath と readLastRecordUuid は fs.createReadStream や fs.readSync で実際のディスク上のバイトを調べます。#3606 で追加した、JSON オブジェクトが行末の改行なしでつながった場合の復旧には、実際の jsonl.parseLineTolerant が必要です。sessionService.test.ts は jsonl-utils 全体をモックにするため、破損した入力をこの方法で検証できません。
  */
 
 import fs from 'node:fs';
@@ -71,7 +75,7 @@ function recordFor(
 const R1 = JSON.stringify(recordFor('u1', 'user', null));
 const R2 = JSON.stringify(recordFor('u2', 'assistant', 'u1'));
 
-/** One JSONL line: a user record for `uuid` with `fields` overriding its keys. */
+/** One JSONL line: a user record for `uuid` with `fields` overriding its keys. （JSONL の一行です。uuid に対応するユーザーレコードを作り、fields にあるキーを上書きします。） */
 const recordLine = (fields: Record<string, unknown>, uuid = 'u1') =>
   `${JSON.stringify({ ...recordFor(uuid, 'user', null), ...fields })}\n`;
 const owned = (sessionId: string, cwd: string, uuid = 'u1') =>
@@ -173,6 +177,9 @@ describe('SessionService.countSessionMessagesFromPath (corruption recovery)', ()
   // Private: the cast tests the unit directly, skipping the public
   // `countSessionMessages(sessionId)` SESSION_FILE_PATTERN and
   // project-scoping checks, which these tests are not about.
+  //
+  // 日本語
+  // 非公開の集計処理を直接テストし、破損した記録を扱う単体の動作を確認します。
   type Privates = {
     countSessionMessagesFromPath: (filePath: string) => Promise<number>;
   };
@@ -185,6 +192,10 @@ describe('SessionService.countSessionMessagesFromPath (corruption recovery)', ()
   it('counts both records of a `}{`-glued physical line', async () => {
     // The exact #3606 shape: the writer was interrupted between
     // `JSON.stringify` and the trailing `\n`.
+    //
+    // 日本語
+    // #3606 と同じ破損形式です。ライターは JSON.stringify の後、
+    // 末尾の改行を書き込む前に中断されました。
     const r3 = JSON.stringify(recordFor('u3', 'user', 'u2'));
     const file = writeJsonl('glued.jsonl', `${R1}${R2}\n${r3}\n`);
 
@@ -195,6 +206,11 @@ describe('SessionService.countSessionMessagesFromPath (corruption recovery)', ()
     // Regression guard: without the object filter after the
     // parseLineTolerant refactor, `null.type` throws to the outer catch and
     // zeroes the whole count (old `JSON.parse + catch { continue }` skipped it).
+    //
+    // 日本語
+    // parseLineTolerant へのリファクタリング後も、オブジェクト以外を除く必要があります。
+    // この検査がなければ null.type の例外を外側の catch が受け、
+    // 全体の件数を 0 にします。以前の JSON.parse と catch { continue } では、この行だけを飛ばしていました。
     const file = writeJsonl('scalar-line.jsonl', `${R1}\nnull\n${R2}\n`);
 
     expect(await svc.countSessionMessagesFromPath(file)).toBe(2);
@@ -202,6 +218,9 @@ describe('SessionService.countSessionMessagesFromPath (corruption recovery)', ()
 
   it('deduplicates uuids across recovered fragments', async () => {
     // A uuid re-emitted during recovery still counts as one message.
+    //
+    // 日本語
+    // 復旧時に同じ uuid が再度書き出されても、一件のメッセージとして数えます。
     const file = writeJsonl('dup.jsonl', `${R1}${R1}\n`);
 
     expect(await svc.countSessionMessagesFromPath(file)).toBe(1);
@@ -228,6 +247,9 @@ describe('SessionService.readLastRecordUuid (corruption recovery)', () => {
   // balanced `{"uuid":"fake-from-payload"}`. The filler is ~80k zeros
   // (~160 KB) with no quote characters, so the parser's inString state stays
   // aligned when entering mid-fragment and the trojan is reachable.
+  //
+  // 日本語
+  // 末尾の読み取り範囲 TAIL_READ_SIZE（64 KiB）より大きいレコードで、内部の値をレコードの識別子として取り違えないことを確認します。
   const giantLine = (uuid: string) =>
     `{"uuid":"${uuid}","filler":[${new Array(80000).fill(0).join(',')}],` +
     `"trojan":{"uuid":"fake-from-payload"}}`;
@@ -236,6 +258,11 @@ describe('SessionService.readLastRecordUuid (corruption recovery)', () => {
     // renameSession passes this uuid as the synthetic title record's
     // parentUuid; dropping the glued tail (old behaviour) points it at an
     // earlier record and reconstructHistory truncates the chain on resume.
+    //
+    // 日本語
+    // renameSession は、合成したタイトルレコードの parentUuid にこの UUID を渡します。
+    // 以前は改行なしでつながった末尾を捨て、先行するレコードを親にしたため、
+    // 再開時に reconstructHistory が履歴の連鎖を途中で切っていました。
     const file = writeJsonl('glued-tail.jsonl', `${R1}${R2}\n`);
 
     expect(svc.readLastRecordUuid(file)).toBe('u2');
@@ -262,10 +289,19 @@ describe('SessionService.readLastRecordUuid (corruption recovery)', () => {
     // inner uuid object and surfaces "fake" as the last top-level uuid;
     // renameSession would anchor custom_title.parentUuid at payload data and
     // reconstructHistory would truncate the chain on resume.
+    //
+    // 日本語
+    // 末尾のバッファーはレコードの途中から始まります。境界の検査で、途中のデータを完全なレコードとして扱わないようにします。
+    // タイトルの親には実際のレコードの UUID を使い、ペイロード内部の値にひも付けないようにします。
+    // 実際のレコード以外を親にすると、再開時の reconstructHistory が履歴の連鎖を途中で切ってしまいます。
     const file = writeJsonl('big-tail.jsonl', `${giantLine('real-last')}\n`);
 
     // "real-last" lies before the tail window and cannot be recovered; the
     // critical assertion is the absence of the false positive.
+    //
+    // 日本語
+    // "real-last" は末尾の読み取り範囲より前にあり、復元できません。
+    // このテストでは、誤った候補が返らないことを確認します。
     expect(svc.readLastRecordUuid(file)).not.toBe('fake-from-payload');
   });
 
@@ -274,6 +310,12 @@ describe('SessionService.readLastRecordUuid (corruption recovery)', () => {
     // in the window were skipped and `null` returned: the partial first
     // segment is discarded, the complete record after the in-window `\n` is
     // recovered.
+    //
+    // 日本語
+    // 上のテストと対になる正常系です。上だけでは、範囲内の全行を飛ばして
+    // null を返しても通ります。このテストでは最初の途中までの区間を除き、
+    // 範囲内の改行に続く完全なレコードを
+    // 復元することを確認します。
     const finalRecord = JSON.stringify(recordFor('actual-last', 'user', null));
     const file = writeJsonl(
       'big-tail-then-final.jsonl',
@@ -290,11 +332,23 @@ describe('SessionService.readLastRecordUuid (corruption recovery)', () => {
     // drops the only readable uuid and renameSession writes
     // `custom_title.parentUuid` as `null`, truncating history on resume. The
     // fix peeks the byte before `readStart` to tell the two apart.
+    //
+    // 日本語
+    // ファイルは prev の行と final の行で構成し、末尾の改行を含む final の行をちょうど TAIL_READ_SIZE バイトにします。
+    // readStart - 1 が区切りの改行を指すので、分割後の先頭区間は
+    // 途中のレコードではなく完全なレコードです。無条件に lines.shift() を呼ぶと、
+    // 唯一読める UUID を捨て、renameSession が
+    // custom_title.parentUuid を null で書いて、再開時に履歴を途中で切ります。
+    // readStart の直前の一バイトを確認して、先頭区間が途中かどうかを判定します。
     const TAIL_READ_SIZE = 64 * 1024;
     const baseFinal = recordFor('boundary-final', 'user', null);
     const baseFinalLen = Buffer.byteLength(JSON.stringify(baseFinal), 'utf8');
     // Pad with `,"filler":"x...x"`, whose fixed overhead (everything but the
     // x-run) is 12 bytes; the final `- 1` leaves room for the newline.
+    //
+    // 日本語
+    // filler フィールドに x を繰り返して長さを調整します。x の繰り返しを除いた固定部分は
+    // 12 バイトで、最後の - 1 は改行一文字の分です。
     const fillerLen = TAIL_READ_SIZE - 1 - baseFinalLen - 12;
     expect(fillerLen).toBeGreaterThan(0);
     const finalRecord = JSON.stringify({
@@ -329,12 +383,16 @@ describe('SessionService lifecycle maintenance', () => {
   };
   type Harness = { service: SessionService; sessionId: string };
 
-  /** The transcript slot an action reads from (delete uses the active one). */
+  /** The transcript slot an action reads from (delete uses the active one). （操作が読み取る会話記録の保存先です。削除ではアクティブ側を使います。） */
   const sourceState = (action: Action): State =>
     action === 'unarchive' ? 'archived' : 'active';
 
   // Seeds one transcript in `state`; `seed` may be built from the
   // harness's own session id and cwd.
+  //
+  // 日本語
+  // state で指定した保存先に会話記録を一件用意します。
+  // seed はハーネス自身のセッション ID と作業ディレクトリから組み立てられます。
   function createHarness(
     seed: string | ((sessionId: string, cwd: string) => string),
     state: State,
@@ -371,7 +429,7 @@ describe('SessionService lifecycle maintenance', () => {
   }
 
   const foreignDir = () => fs.mkdtempSync(path.join(tmpRoot, 'foreign-'));
-  /** A seed whose record claims the session but a fresh foreign cwd. */
+  /** A seed whose record claims the session but a fresh foreign cwd. （記録の作業ディレクトリが、このセッションのものと一致しない初期データです。） */
   const foreign =
     (extra: Record<string, unknown> = {}) =>
     (sessionId: string) =>
@@ -379,6 +437,10 @@ describe('SessionService lifecycle maintenance', () => {
 
   // Makes the next resolveMaintainableSessionSnapshot call run `around` the
   // real one, to race the filesystem against classification.
+  //
+  // 日本語
+  // 次の resolveMaintainableSessionSnapshot は、around で実際の処理を包んで呼び出します。
+  // ファイルシステムの変更と分類処理が重なる状況を再現するためです。
   function interceptSnapshotOnce(
     service: SessionService,
     around: (resolve: () => Promise<unknown>) => Promise<unknown>,
@@ -392,7 +454,7 @@ describe('SessionService lifecycle maintenance', () => {
     ).mockImplementationOnce((id) => around(() => resolveSnapshot(id)));
   }
 
-  /** An assertStorageUnchanged hook that swaps `file` for a replacement. */
+  /** An assertStorageUnchanged hook that swaps `file` for a replacement. （検証の途中でファイルが置き換わる場合を再現するテスト用フックです。） */
   const replaceWith = (file: string) => async () => {
     fs.renameSync(file, `${file}.original`);
     fs.writeFileSync(file, 'replacement');
@@ -400,6 +462,10 @@ describe('SessionService lifecycle maintenance', () => {
 
   // delete rejects; archive/unarchive resolve with the failure in errors[0].
   // A string expects that message, a class that instance, an object a match.
+  //
+  // 日本語
+  // delete は拒否し、archive と unarchive は errors[0] に失敗を入れて解決します。
+  // 文字列なら文言、クラスならインスタンス、オブジェクトなら内容の一致を検証します。
   async function expectFails(
     { service, sessionId }: Harness,
     action: Action,
@@ -426,6 +492,10 @@ describe('SessionService lifecycle maintenance', () => {
 
   // delete resolves `moved`; archive/unarchive list the session under
   // `<action>d` when moved, else under notFound.
+  //
+  // 日本語
+  // delete は moved で解決します。archive と unarchive は、移動したセッションを
+  // <action>d の一覧、移動しなかったものを notFound に入れます。
   async function expectOutcome(
     { service, sessionId }: Harness,
     action: Action,
@@ -444,6 +514,9 @@ describe('SessionService lifecycle maintenance', () => {
   }
 
   // Seeds an owned readable copy in `readable` and a torn copy in the other.
+  //
+  // 日本語
+  // readable で指定した側に、所有権が一致して読み取れるコピーを置き、もう一方には書きかけのコピーを置きます。
   function seedConflict(readable: State) {
     const damaged: State = readable === 'active' ? 'archived' : 'active';
     const h = createHarness('', 'active');
@@ -694,6 +767,9 @@ describe('SessionService lifecycle maintenance', () => {
   );
 
   // JSON.stringify drops an `undefined` cwd, which leaves the key missing.
+  //
+  // 日本語
+  // JSON.stringify は undefined の cwd を省くため、そのキーがなくなります。
   it.each([
     ['missing cwd', undefined],
     ['non-string cwd', 42],
@@ -713,6 +789,9 @@ describe('SessionService lifecycle maintenance', () => {
   });
 
   // JSON.stringify drops an `undefined` sessionId, which leaves the key missing.
+  //
+  // 日本語
+  // JSON.stringify は undefined の sessionId を省くため、そのキーがなくなります。
   it.each([
     ['missing session id', undefined],
     ['non-string session id', 42],
@@ -797,6 +876,9 @@ describe('SessionService lifecycle maintenance', () => {
   });
 
   // Seeds a transcript plus prompt ledger in the action's source slot.
+  //
+  // 日本語
+  // 操作の読み取り元に会話記録とプロンプトの台帳を用意します。
   function ledgerHarness(action: 'archive' | 'unarchive') {
     const h = createHarness('transcript', sourceState(action));
     const ledger = (p: string) => p.replace(/\.jsonl$/, '.ledger.jsonl');
@@ -1004,6 +1086,11 @@ describe('SessionService.reconstructHistory (history-gap detection)', () => {
   // reconstructHistory is private; cast to reach it directly, matching the
   // pattern above. Integration point under test: the sessionService delegate
   // to buildOrderedUuidChain + aggregateRecords, plus the returned gaps.
+  //
+  // 日本語
+  // 非公開の reconstructHistory を型キャストで直接呼びます。上のテストと同じ方法です。
+  // ここで検証するのは、SessionService が
+  // buildOrderedUuidChain と aggregateRecords に処理を委ね、履歴の欠落箇所も返すことです。
   type Privates = {
     reconstructHistory: (
       records: ChatRecord[],
@@ -1019,6 +1106,11 @@ describe('SessionService.reconstructHistory (history-gap detection)', () => {
   // Two disconnected islands, the 965867 shape: island A (older) is a clean
   // root chain; island B (newer) begins with a record whose parentUuid points
   // at a record that is not in the file at all.
+  //
+  // 日本語
+  // 965867 と同じ、つながっていない二つの連鎖です。古い A はルートから正常につながります。
+  // 新しい B の最初のレコードは、parentUuid が
+  // ファイルのどこにもないレコードを指します。
   const twoIslands: ChatRecord[] = [
     recordFor('a1', 'user', null),
     recordFor('a2', 'assistant', 'a1'),
@@ -1031,11 +1123,17 @@ describe('SessionService.reconstructHistory (history-gap detection)', () => {
       detectGaps: true,
     });
     // Only the reachable tail island — the earlier island is not stitched back.
+    //
+    // 日本語
+    // 末尾からたどれる連鎖だけを残し、古い連鎖をつなぎ直しません。
     expect(messages.map((m) => m.uuid)).toEqual(['b1', 'b2']);
     expect(gaps).toEqual([
       { childUuid: 'b1', missingParentUuid: 'missing-parent-uuid' },
     ]);
     // The gap child's parentUuid is left as-is (not rewritten to a guess).
+    //
+    // 日本語
+    // 親が見つからない子レコードの parentUuid はそのまま保持し、推測した値で書き換えません。
     const child = messages.find((m) => m.uuid === 'b1');
     expect(child?.parentUuid).toBe('missing-parent-uuid');
   });

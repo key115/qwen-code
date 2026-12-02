@@ -3,6 +3,12 @@
 //! This is deliberately not a second public interface. Both imported SDK
 //! objects and the daemon host construct the same runtime here; transport
 //! adapters are downstream consumers of `CuaDriver`.
+//!
+//! 公開 SDK 境界の内側でプラットフォームランタイムを組み立てる非公開実装。
+//!
+//! ここは第 2 の公開インターフェイスではない。SDK を
+//! 読み込んだオブジェクトとデーモンホストはどちらもここで
+//! 同じランタイムを作り、通信アダプターが `CuaDriver` の利用側になる。
 
 use crate::{DriverActivityEvent, DriverActivityKind, DriverActivityObserver};
 use cua_driver_core::{
@@ -74,6 +80,9 @@ pub(crate) struct RuntimeOptions {
     pub cursor: CursorConfig,
     /// Whether the importing/embedding host owns macOS permission UX. Such a
     /// runtime may inspect TCC state but must never raise Cua-owned prompts.
+    ///
+    /// SDK の読み込み元や埋め込み先のホストが、macOS の権限に関する UI を管理するかどうか。その
+    /// 場合、ランタイムは TCC の状態を照会できるが、Cua 自身の許可プロンプトを出してはならない。
     pub host_owns_permission_ux: bool,
     pub host_bundle_id: Option<String>,
     pub compatibility_mode: bool,
@@ -84,6 +93,9 @@ pub(crate) struct RuntimeOptions {
     pub compatibility_authorization: Option<(PermissionMode, Option<Arc<SessionManifest>>)>,
     /// Constructor-only authorization host. This object is never reachable from
     /// public tool arguments or transport metadata.
+    ///
+    /// コンストラクターでだけ指定できる認可ホスト。公開ツールの
+    /// 引数や通信メタデータからはこのオブジェクトにアクセスできない。
     pub authorization_host: Option<Arc<dyn cua_driver_core::consent::ProtectedConsentProvider>>,
     pub activity_observer: Option<Arc<dyn DriverActivityObserver>>,
 }
@@ -189,6 +201,10 @@ pub(crate) struct DriverRuntime {
     /// Calls hold a read guard; shutdown takes the write guard after closing
     /// admission. Therefore shutdown is idempotent and does not return while a
     /// previously admitted operation is still executing.
+    ///
+    /// 各呼び出しは読み取りガードを保持し、シャットダウンは新規受付を
+    /// 閉じた後に書き込みガードを取得する。このため何度シャットダウンを
+    /// 呼んでも同じ結果となり、すでに受け付けた操作の実行中に戻ることはない。
     lifecycle: Arc<tokio::sync::RwLock<()>>,
     activity_observer: Option<Arc<dyn DriverActivityObserver>>,
 }
@@ -417,6 +433,8 @@ impl DriverRuntime {
         if let Some(session) = ending_session {
             // `end_session` is a lifecycle boundary: do not report completion
             // until any recording owned by the session has finalized.
+            // `end_session` はライフサイクルの区切りである。セッションが
+            // 所有する記録処理がすべて完了するまで、終了を報告しない。
             let recording = self.registry.recording.clone();
             let _ = tokio::task::spawn_blocking(move || recording.stop_owner(Some(&session))).await;
         }
@@ -513,6 +531,9 @@ impl Drop for DriverRuntime {
         // Explicit `shutdown()` drains work and finalizes recordings. Drop is
         // runtime-scoped and non-blocking so a retained binding cannot affect
         // another generation.
+        // 明示的な `shutdown()` は実行中の作業の完了を待ち、記録処理を
+        // 終了する。Drop はこのランタイムに限ってブロックせずに処理し、
+        // 残っているバインディングが別の世代に影響するのを防ぐ。
         let recording = self.registry.recording.clone();
         std::thread::spawn(move || {
             let _ = recording.stop_owner(None);
@@ -590,6 +611,13 @@ fn spawn_lifecycle_maintenance(runtime: &Arc<DriverRuntime>) {
 /// available when the host has no interactive desktop (for example Windows
 /// Session 0). Finite CLI inspection commands use it to preserve their
 /// desktop-free compatibility contract without weakening runtime admission.
+///
+/// ランタイムの所有権を取得せず、SDK の正規のツール一覧を構築する。
+///
+/// メタデータ専用のこの経路からは操作を送出できないので、対話的なデスクトップを
+/// 持たないホスト（Windows のセッション 0 など）でも利用できる。結果を
+/// 返して終了する CLI の情報照会コマンドはこの経路を使い、ランタイムの
+/// 受付条件を緩めずに、デスクトップなしで動くという既存の契約を保つ。
 pub(crate) fn tool_inventory(options: RuntimeOptions) -> Value {
     build_registry(&options).tools_list()
 }

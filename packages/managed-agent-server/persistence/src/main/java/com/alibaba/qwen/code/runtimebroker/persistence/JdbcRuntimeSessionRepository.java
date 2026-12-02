@@ -24,7 +24,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 
-/** JDBC logical Runtime Session repository. */
+/** JDBC logical Runtime Session repository. （JDBC を使う論理 Runtime セッションのリポジトリ。） */
 public final class JdbcRuntimeSessionRepository
         implements RuntimeSessionRepository {
     static final String SESSION_COLUMNS = String.join(", ",

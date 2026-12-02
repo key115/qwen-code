@@ -21,6 +21,10 @@
  * and a shared set would run one root's React updates while a different root
  * was laying out.
  */
+// 最新の Yoga レイアウトを必要とするが、計算を強制してはいけないコールバックを登録する。
+// 以前は resetAfterCommit 内で計算していたため useLayoutEffect から最新の高さを読めた。
+// フレーム時の計算に移行した後は、各フレームの calculateLayout 直後に登録済みの処理を実行して状態変更を反映し、ツリーが変われば再計算する。
+// 複数の Ink ルートを作るテストで別ルートのレイアウト中に React 更新を実行しないよう、登録先はルート別に持つ。
 
 export interface AfterLayoutRegistry {
   /**
@@ -31,16 +35,24 @@ export interface AfterLayoutRegistry {
    * Returns an unregister function; callers must invoke it on unmount, or the
    * callback will later set state on a dead fiber and read a freed yoga node.
    */
+  // コールバックを登録し、優先度の値が低いものから実行する。
+  // 親の計測を子のプロパティに使うことが多いため親を先にし、逆順で再計算が余分に発生するのを避ける。
+  // 戻り値の解除関数はアンマウント時に必ず呼ぶ。
+  // 残ったコールバックが破棄済みの React ファイバーに状態を設定し、解放済みの Yoga ノードを読んでしまうため。
   register(callback: () => void, priority: number): () => void;
   /**
    * Mark a callback as needing to run at the next layout. Callbacks are gated
    * on this so a registered component is only measured when it actually
    * committed, matching the per-commit `useLayoutEffect` they replaced.
    */
+  // 次のレイアウトでコールバックを実行する印を付ける。
+  // この印を条件にして、登録されたコンポーネントが実際にコミットされた場合だけ計測し、以前のコミットごとの useLayoutEffect に合わせる。
   markPending(callback: () => void): void;
   /** True when at least one registered callback is waiting to run. */
+  // 登録済みのコールバックが一つ以上実行待ちなら true。
   hasPending(): boolean;
   /** Run and clear every pending callback, lowest priority first. */
+  // 保留中のコールバックを優先度の値が小さい順にすべて実行して消去する。
   runPending(): void;
 }
 

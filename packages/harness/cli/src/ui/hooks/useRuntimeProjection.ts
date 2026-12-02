@@ -231,9 +231,13 @@ export function useRuntimeProjection(
     useStateAndRef<boolean>(false);
   const [lastTurnEnd, setLastTurnEnd] = useState<TurnEnd>(null);
   // Outcome of the in-flight turn; committed to lastTurnEnd by finishTurn().
+  // 進行中のターンの結果。
+  // finishTurn() が lastTurnEnd に確定する。
   const pendingTurnEndRef = useRef<TurnEnd>(null);
   // Whether the model took part in the in-flight turn. A turn it never
   // joined (local slash command) ends as null rather than 'completed'.
+  // 進行中のターンにモデルが参加したか。
+  // ローカルのスラッシュコマンドなど、参加していないターンは completed ではなく null で終える。
   const modelJoinedTurnRef = useRef(false);
   const [thought, thoughtRef, setThought] =
     useStateAndRef<ThoughtSummary | null>(null);
@@ -248,6 +252,8 @@ export function useRuntimeProjection(
   // parse the full thought rather than individual fragments. Only mutated
   // when the delta batcher applies (and at the lifecycle resets below), so
   // buffered-but-unapplied thinking never leaks into a text transition.
+  // thinking_delta ごとの生の思考テキストを蓄積し、断片ではなく思考全体を解析できるようにする。
+  // 差分の一括処理を適用するときと後述のライフサイクルのリセット時にだけ変更し、まだ適用していない内容がテキストへの切り替えに混ざるのを防ぐ。
   const accumulatedThinkingRef = useRef<string>('');
   const textProjectionStateRef = useRef(createAssistantTextProjectionState());
   const streamedToolUsesRef = useRef(new Map<string, ModelToolUseBlock>());
@@ -255,6 +261,8 @@ export function useRuntimeProjection(
   // Ref flag: when true, the projected streaming state always returns Idle.
   // This breaks the race condition where post-cancel scheduler events
   // re-populate toolCallsMap before React processes the batch clear.
+  // true なら、表示用のストリーミング状態が常に Idle を返す ref のフラグ。
+  // 取り消し後に React が一括クリアを処理する前に、スケジューラーのイベントが toolCallsMap を再び埋める競合を防ぐ。
   const turnCancelledRef = useRef(false);
 
   const handleToolComplete = useCallback(async () => {}, []);
@@ -271,6 +279,7 @@ export function useRuntimeProjection(
 
   // When the turn is cancelled, force Idle state regardless of lingering
   // tool-call events that may arrive after cancellation.
+  // ターンを取り消した後にツール呼び出しのイベントが遅れて届いても、強制的に Idle にする。
   const streamingState = useMemo(
     () =>
       turnCancelledRef.current
@@ -347,6 +356,8 @@ export function useRuntimeProjection(
 
     // Keep this below the early return: flushing on every liveOutput tick
     // would defeat the batching.
+    // 早期 return の後に置く。
+    // liveOutput の更新ごとにフラッシュすると、一括処理の効果が失われる。
     streamBatcherRef.current?.flush();
     const currentPending = pendingHistoryItemRef.current;
     if (currentPending) {
@@ -598,12 +609,14 @@ export function useRuntimeProjection(
     (kind: StreamDeltaKind, text: string) => {
       if (kind === 'text') {
         // Flush any pending thinking item before switching to text
+        // テキストに切り替える前に、保留中の思考項目を確定する。
         const prev = pendingHistoryItemRef.current;
         if (prev && prev.type === 'thinking') {
           addItem(prev);
           setPendingHistoryItem(null);
         }
         // Reset accumulated thinking for the next thinking block
+        // 次の思考ブロックに備えて、蓄積していた思考テキストをリセットする。
         accumulatedThinkingRef.current = '';
         setPendingHistoryItem((prev) => {
           if (!prev || prev.type !== 'gemini') {
@@ -616,16 +629,19 @@ export function useRuntimeProjection(
         }
       } else {
         // Accumulate raw thinking text across deltas
+        // 複数の差分にまたがる生の思考テキストを蓄積する。
         accumulatedThinkingRef.current += text;
         const parsed = parseThought(accumulatedThinkingRef.current);
         if (parsed) {
           setThought(parsed);
           // Update the pending thinking history item with the full accumulated text
+          // ここまでに蓄積した全文で、履歴の保留中の思考項目を更新する。
           setPendingHistoryItem((prev) => {
             if (prev && prev.type === 'thinking') {
               return makeThinkingItem(parsed);
             }
             // Flush non-thinking pending item if present
+            // 保留中に思考以外の項目があれば確定する。
             if (prev) {
               addItem(prev);
             }
@@ -652,11 +668,15 @@ export function useRuntimeProjection(
   // commit and every commit runs a full yoga layout, so a backlogged stream
   // pays one layout per overdue delta. Half the paint interval so the apply
   // cadence cannot phase-alias against ink's own frame throttle.
+  // 差分ごとの状態更新をまとめる。
+  // 各差分イベントで React がコミットし、そのたびに Yoga がレイアウト全体を計算するので、入力が滞ると遅れた差分の数だけレイアウト計算が必要になる。
+  // 適用周期が Ink 自身の描画間引きと重なって偏らないよう、描画間隔の半分を使う。
   const streamBatcherRef = useRef<StreamDeltaBatcher | null>(null);
   if (streamBatcherRef.current === null) {
     streamBatcherRef.current = createStreamDeltaBatcher({
       windowMs: FRAME_INTERVAL_MS / 2,
       // Late-bound so fake timers installed after mount still govern it.
+      // マウント後に設定したテスト用タイマーも反映できるよう、使用時にタイマーを参照する。
       now: () => Date.now(),
       onApply: (kind, text) => applyStreamDeltasRef.current(kind, text),
     });
@@ -670,6 +690,8 @@ export function useRuntimeProjection(
       // A late provider event after cancelTurn must not resurrect the
       // pending item (the batcher timer would widen that race past
       // teardown otherwise).
+      // cancelTurn 後に遅れて届くプロバイダーのイベントで、保留項目を復活させてはいけない。
+      // 一括処理のタイマーがあるため、そうしないと後片付けの後まで競合が及ぶ。
       if (turnCancelledRef.current) return;
       if (event.type !== 'content_block_delta') return;
 
@@ -687,6 +709,7 @@ export function useRuntimeProjection(
   const handleAssistantBlock = useCallback(
     (message: ModelMessage, _index: number) => {
       // Cancellation already committed the pending output before its notice.
+      // 取り消し通知の前に、保留していた出力はすでに確定している。
       if (turnCancelledRef.current) return;
       streamBatcher.flush();
       const block = message.blocks[0];
@@ -706,6 +729,8 @@ export function useRuntimeProjection(
       }
       // Thinking blocks are handled by handleStreamEvent during streaming;
       // no action needed here to avoid duplicate thinking history items.
+      // 思考ブロックはストリーミング中に handleStreamEvent が処理する。
+      // 履歴への重複登録を避けるため、ここでは何もしない。
     },
     [addItem, setPendingHistoryItem, pendingHistoryItemRef, streamBatcher],
   );
@@ -797,6 +822,7 @@ export function useRuntimeProjection(
   const handleAssistantMessage = useCallback(
     (message: Parameters<RuntimeProjectionController['handleAssistantMessage']>[0]) => {
       // The loop still emits partial assistant messages while draining an abort.
+      // 中止の処理が完了するまで、ループからはアシスタントのメッセージの断片が届く。
       if (turnCancelledRef.current) return;
       streamBatcher.flush();
       let fullText = '';
@@ -844,6 +870,7 @@ export function useRuntimeProjection(
       startTurn: ({ modelTurnActive = false } = {}) => {
         // Pending state is reset below, so buffered deltas from a dead
         // stream are dropped rather than applied.
+        // 下で保留状態をリセットするので、終了したストリームに残る差分は適用せず捨てる。
         streamBatcher.discard();
         turnCancelledRef.current = false;
         accumulatedThinkingRef.current = '';
@@ -867,6 +894,8 @@ export function useRuntimeProjection(
         // Keep model participation active for the entire agentic turn. A
         // provider request ends before its tools execute, but the model-owned
         // turn continues until finishTurn() or cancelTurn().
+        // モデルが参加している状態は、エージェントが処理するターン全体にわたって保持する。
+        // プロバイダーへの要求はツールの実行前に終了するが、モデルのターン自体は finishTurn() または cancelTurn() まで続く。
         setIsModelTurnActive(true);
         const prev = pendingHistoryItemRef.current;
         const isPrevEmpty = prev?.type === 'gemini' && !prev.text;
@@ -876,6 +905,7 @@ export function useRuntimeProjection(
         // Reset accumulated thinking so a new model call doesn't
         // stack onto thinking text from the previous call in the
         // same turn (e.g. after compaction or tool-use iterations).
+        // 同じターンでも、圧縮後やツール利用の繰り返しなどで次のモデル呼び出しが始まったら、前の呼び出しの思考テキストに追加しないよう蓄積内容をリセットする。
         accumulatedThinkingRef.current = '';
         resetAssistantTextProjection(textProjectionStateRef.current);
         setThought(null);
@@ -883,6 +913,7 @@ export function useRuntimeProjection(
         // Reset the throttle clock so the new request's first delta takes
         // the leading edge even when requests are < one window apart
         // (fast tool loops).
+        // 速いツール呼び出しの繰り返しで前回から1周期もたっていなくても、新しい要求の最初の差分をすぐ適用できるよう、間引き用タイマーの基準時刻をリセットする。
         streamBatcher.discard();
       },
       handleStreamEvent,
@@ -902,6 +933,8 @@ export function useRuntimeProjection(
         // The orchestrator always runs flushPendingToHistory before
         // finishTurn, so anything still buffered here is intentionally
         // dropped instead of resurrecting a pending item post-turn.
+        // オーケストレーターは finishTurn の前に必ず flushPendingToHistory を呼ぶ。
+        // ここにまだ残る内容は意図して捨て、ターン後に保留項目を復活させない。
         streamBatcher.discard();
         if (!turnCancelledRef.current) {
           setLastTurnEnd(

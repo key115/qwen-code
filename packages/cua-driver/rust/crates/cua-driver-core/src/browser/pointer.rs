@@ -5,6 +5,13 @@
 //! tab, then revalidates the native window, endpoint, tab, and (for refs) frame
 //! identity before dispatch. It never activates a target or brings a page to
 //! the foreground.
+//!
+//! ブラウザーで使えるポインター操作の拡張。
+//!
+//! 従来のブラウザーのクリックツールと同様に、対象を厳密に確認できなければ
+//! 操作を拒否する。実際の CDP タブ単位で各変更を直列化し、送信前に
+//! ネイティブウィンドウ、エンドポイント、タブ、参照を使う場合はフレームの識別情報も
+//! 再検証する。対象をアクティブにしたり、ページを最前面に出したりはしない。
 
 use std::sync::Arc;
 use std::time::Duration;

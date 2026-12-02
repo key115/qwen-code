@@ -14,6 +14,8 @@ import {
  * Get a display name for a hook entry.
  * Delegates to the core getHookDisplayText utility.
  */
+// フック項目の表示名を取得する。
+// コアの getHookDisplayText ユーティリティを使う。
 export function getHookDisplayName(entry: HookRegistryEntry): string {
   return getHookDisplayText(entry.config);
 }
@@ -21,6 +23,7 @@ export function getHookDisplayName(entry: HookRegistryEntry): string {
 /**
  * Extract the `if` condition from a hook config (not all types have it).
  */
+// フック設定から `if` 条件を取り出す。持たない種類もある。
 export function getHookIfCondition(
   config: HookRegistryEntry['config'],
 ): string | undefined {

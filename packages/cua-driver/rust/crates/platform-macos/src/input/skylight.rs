@@ -15,6 +15,8 @@
 //! All symbols are resolved once at first use via `dlopen` + `dlsym`.
 //! If anything fails to resolve the functions return `false` and callers
 //! fall back to the public `CGEvent::post_to_pid`.
+//!
+//! SkyLight の SPI ブリッジ。Swift の `SkyLightEventPost` を Rust に移植したもの。
 
 use libc::pid_t;
 use std::ffi::{c_void, CStr};
@@ -22,6 +24,7 @@ use std::os::raw::{c_char, c_int, c_uint};
 use std::sync::OnceLock;
 
 // ── Function-pointer typedefs ──────────────────────────────────────────────
+// ── 関数ポインターの型定義 ──
 
 /// `void SLEventPostToPid(pid_t, CGEventRef)`
 type PostToPidFn = unsafe extern "C" fn(pid_t, *mut c_void);
@@ -33,6 +36,9 @@ type SetAuthMsgFn = unsafe extern "C" fn(*mut c_void, *mut c_void);
 ///
 /// NOTE: CGPoint on 64-bit ARM/x86 is two f64 values packed consecutively.
 /// We pass them as two separate f64 arguments which has identical ABI.
+///
+/// 注記。64ビットの ARM と x86 における CGPoint は、2個の f64 を連続して格納する。
+/// この実装では ABI が同じになるよう、二つの独立した f64 引数として渡す。
 type SetWindowLocFn = unsafe extern "C" fn(*mut c_void, f64, f64);
 
 /// `void SLEventSetIntegerValueField(CGEventRef, uint32_t field, int64_t value)`
@@ -92,8 +98,12 @@ type FactoryMsgSendFn = unsafe extern "C" fn(
 ) -> *mut c_void;
 
 // ── Symbol resolution ──────────────────────────────────────────────────────
+// ── シンボルの解決 ──
 
 /// Load SkyLight once so all dlsym lookups via RTLD_DEFAULT find it.
+///
+/// SkyLight を一度読み込み、以降の dlsym が
+/// RTLD_DEFAULT 経由でシンボルを見つけられるようにする。
 fn ensure_skylight_loaded() {
     static LOADED: OnceLock<()> = OnceLock::new();
     LOADED.get_or_init(|| {
@@ -109,6 +119,9 @@ fn ensure_skylight_loaded() {
 
 /// Look up a symbol by name via RTLD_DEFAULT (after loading SkyLight).
 /// Returns `None` when the symbol doesn't resolve.
+///
+/// SkyLight を読み込んだ後、RTLD_DEFAULT を使い、名前に
+/// 対応するシンボルを調べる。見つからなければ `None` を返す。
 fn find_sym(name: &[u8]) -> Option<*mut c_void> {
     ensure_skylight_loaded();
     let ptr = unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr() as *const c_char) };
@@ -121,11 +134,15 @@ fn find_sym(name: &[u8]) -> Option<*mut c_void> {
 
 /// Reinterpret a raw symbol pointer as a function pointer of type `T`.
 /// Safety: caller guarantees T matches the symbol's actual signature.
+///
+/// 生のシンボルポインターを `T` 型の関数ポインターとして解釈し直す。
+/// T とシンボルの実際のシグネチャーが一致することを呼び出し元が保証する。
 unsafe fn as_fn<T: Copy>(ptr: *mut c_void) -> T {
     std::mem::transmute_copy::<*mut c_void, T>(&ptr)
 }
 
 // ── Lazily-resolved handles ────────────────────────────────────────────────
+// ── 必要になってから解決するハンドル ──
 
 fn post_to_pid_fn() -> Option<PostToPidFn> {
     static SYM: OnceLock<Option<PostToPidFn>> = OnceLock::new();
@@ -241,6 +258,8 @@ pub fn is_focus_without_raise_available() -> bool {
 // ── ObjC runtime helpers ───────────────────────────────────────────────────
 
 /// Look up an ObjC class by C-string name via `objc_getClass`.
+///
+/// `objc_getClass` を使い、C 文字列の名前から Objective-C のクラスを取得する。
 fn objc_class(name: &CStr) -> *mut c_void {
     type GetClassFn = unsafe extern "C" fn(*const c_char) -> *mut c_void;
     static SYM: OnceLock<Option<GetClassFn>> = OnceLock::new();
@@ -252,6 +271,9 @@ fn objc_class(name: &CStr) -> *mut c_void {
 }
 
 /// Register / look up an ObjC selector by C-string name via `sel_registerName`.
+///
+/// `sel_registerName` を使い、C 文字列の
+/// 名前から Objective-C のセレクターを登録または取得する。
 fn sel_register(name: &CStr) -> *mut c_void {
     type SelRegFn = unsafe extern "C" fn(*const c_char) -> *mut c_void;
     static SYM: OnceLock<Option<SelRegFn>> = OnceLock::new();
@@ -264,6 +286,10 @@ fn sel_register(name: &CStr) -> *mut c_void {
 
 /// Check an optional class factory before calling `objc_msgSend`.
 /// `class_respondsToSelector` checks instances, so it misses `+` factory methods.
+///
+/// `objc_msgSend` を呼ぶ前に、任意提供のクラスのファクトリーメソッドが
+/// 存在するか確認する。`class_respondsToSelector` が調べるのは
+/// インスタンスなので、`+` のファクトリーメソッドは検出できない。
 fn class_responds_to_selector(cls: *mut c_void, sel: *mut c_void) -> bool {
     if cls.is_null() || sel.is_null() {
         return false;
@@ -297,6 +323,7 @@ unsafe fn extract_event_record(event_ptr: *mut c_void) -> *mut c_void {
 }
 
 // ── Public entry points ────────────────────────────────────────────────────
+// ── 公開エントリーポイント ──
 
 /// Post `event_ptr` (raw `CGEventRef`) to `pid` via `SLEventPostToPid`.
 ///
@@ -544,6 +571,10 @@ pub fn get_process_psn_for_window(window_id: u32, pid: libc::pid_t, out_psn: &mu
 /// Return whether WindowServer currently considers the exact window's process
 /// frontmost. Unlike `NSWorkspace.frontmostApplication`, this query does not
 /// depend on the caller's AppKit run loop processing an activation update.
+///
+/// 指定したウィンドウのプロセスを WindowServer が現時点で最前面と認識して
+/// いるかを返す。`NSWorkspace.frontmostApplication` と異なり、呼び出し元
+/// の AppKit のランループがアクティブ化の通知を処理するまで待つ必要がない。
 pub fn front_process_matches(target_pid: libc::pid_t, target_wid: u32) -> Option<bool> {
     let get_front = get_front_process_fn()?;
     let mut front_psn = [0u8; 8];
@@ -787,10 +818,17 @@ pub fn with_foreground_assist(
 /// activation to become observable. Chosen to cover a Catalyst app's activation
 /// plus key-window install; past this the caller proceeds anyway so a stubborn
 /// target degrades to the old behavior instead of hanging.
+///
+/// [`with_foreground_assist`] が、要求したアクティブ化を観測できるまで待つ時間の上限。
+/// Catalyst アプリのアクティブ化とキーウィンドウの設定に足りる時間を取る。上限を
+/// 過ぎたら処理を進めるため、応答しにくい対象でも待ち続けることなく従来の動作に戻る。
 const ACTIVATION_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(400);
 
 /// Poll interval for [`await_window_focused`]. Short enough that a fast native
 /// app pays roughly one tick, long enough not to spin on the WindowServer.
+///
+/// [`await_window_focused`] のポーリング間隔。応答の速いネイティブアプリではおよそ1回分の
+/// 待ち時間ですみ、WindowServer に対してビジーループを起こさない程度の長さにする。
 const ACTIVATION_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(10);
 
 /// Block until `target_wid` is the application's focused AX window, or the
@@ -1061,6 +1099,7 @@ pub(crate) fn hw_capture_window(window_id: u32) -> Option<core_graphics::image::
         return None;
     }
     // The returned array owns the image; keep an independent retain.
+    // 返された配列が画像を所有しているので、画像の参照を別に保持する。
     unsafe {
         CFRetain(image);
         Some(core_graphics::image::CGImage::from_ptr(image as *mut _))
@@ -1105,11 +1144,16 @@ fn get_process_pid_fn() -> Option<GetProcessPidFn> {
 /// The pid of the process WindowServer gives key focus to: normally the
 /// frontmost app, or a non-activating panel (Spotlight-like launchers) or a
 /// menu that took it.
+///
+/// WindowServer がキーフォーカスを与えているプロセスの PID。
+/// 通常は最前面アプリだが、Spotlight 風のランチャーなどの、アプリを
+/// アクティブにしないパネルや、フォーカスを取ったメニューの場合もある。
 pub fn key_focus_pid() -> Option<pid_t> {
     let get = get_key_focus_process_fn()?;
     let to_pid = get_process_pid_fn()?;
     let mut psn = [0u8; 8];
     // Room for whatever the second out-parameter holds (a connection id).
+    // 2番目の出力引数（接続 ID）を格納する領域。
     let mut second = [0u64; 2];
     let err = unsafe {
         get(
@@ -1131,6 +1175,10 @@ pub fn key_focus_pid() -> Option<pid_t> {
 /// `NSWorkspace.frontmostApplication`, this does not wait for the caller's
 /// AppKit run loop to process an activation notice, so it sees a background
 /// app's self-activation at once.
+///
+/// WindowServer が現時点で最前面としているプロセスの PID。`NSWorkspace.frontmostApplication` と
+/// 異なり、呼び出し元の AppKit のランループがアクティブ化の通知を処理するの
+/// を待たないため、バックグラウンドアプリの自己アクティブ化を直ちに捉える。
 pub fn front_process_pid() -> Option<pid_t> {
     let get_front = get_front_process_fn()?;
     let to_pid = get_process_pid_fn()?;

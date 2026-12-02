@@ -25,6 +25,11 @@ import static com.alibaba.qwen.code.runtimebroker.service.RuntimeBrokerSupport.u
  * reclaim, the bounded drain passes and the recovery-claim renewal. Split
  * out of RuntimeBindingProvisioning verbatim; the claim fencing, pass budget
  * and refusal codes are the ones provisioning ran inline.
+ *
+ * プロビジョニングのうち、失われたバインディングの回復を担う。回収の同時実行を一つに制限し、
+ * 回数を制限したドレインの走査と回復用の操作権の更新を行う。RuntimeBindingProvisioning
+ * からそのまま切り出したもので、操作権のフェンシング、走査回数の上限、拒否コードは元のインライン
+ * 処理と同じである。
  */
 final class RuntimeProvisionLostRecovery {
     private final RuntimeBindingProvisioning provisioning;
@@ -55,11 +60,16 @@ final class RuntimeProvisionLostRecovery {
     // A reclaim drains at most this many bounded 100-row passes per call;
     // a larger generation answers runtime_broker_runtime_lost and the next
     // reclaim resumes where this one stopped.
+    // 1 回の回収呼び出しで実行するのは、1 回最大 100 行の走査をここで定めた回数までとする。
+    // それより大きな世代には runtime_broker_runtime_lost を返し、次の回収が今回の中断地点から再開
+    // する。
     private static final int MAX_RECOVERY_PASSES = 16;
 
     void requireRecoveryAdmission(RuntimeBindingRecord claimed) {
         // Tool admission and recovery share the binding CAS. Fence new Tools,
         // then check for an execution admitted before the fence took effect.
+        // ツールの受付と回復は同じバインディングの CAS を使う。新しいツールをフェンスしてから、
+        // フェンスが有効になる前に受け付けた実行がないか確認する。
         RuntimeBindingRecord fenced = bindingRepository.compareAndSet(claimed,
                 claimed.withState(RuntimeBindingRecord.State.RECOVERY_BLOCKED,
                         claimed.getLease(), clock.instant()));
@@ -80,6 +90,12 @@ final class RuntimeProvisionLostRecovery {
      * row version, so the latest row is always re-read before the CAS; a lost
      * CAS means another writer took the row over and the caller answers from
      * that state.
+     *
+     * 観測で結論が出なかった場合、今回の回復試行が自ら設定したフェンスを取り消す。フェンス前に
+     * READY だった操作権だけを復元する。RECOVERY_BLOCKED だったものは別の主体や判定によってすでに
+     * ブロックされていたので、そのフェンスを維持する。段階の間で操作権を更新すると行バージョンが
+     * 変わるため、CAS 前には必ず最新行を再読する。CAS に失敗すれば別の書き込み元が行を引き継いだこと
+     * を意味し、呼び出し側はその状態から応答する。
      */
     RuntimeBindingRecord restoreFence(RuntimeBindingRecord claimed) {
         String bindingId = claimed.getBindingId();
@@ -104,6 +120,10 @@ final class RuntimeProvisionLostRecovery {
      * is single-flighted with reconciliation on the same binding key; the
      * reconciliation loop calls the inner body directly because it already
      * holds that key.
+     *
+     * 失われた実行はジャーナル消失の証拠で終了できるが、セッションと配置先の解放には書き込み元の停止
+     * の証拠も必要である。同じバインディングキーの回収と照合は同時に一つだけを実行する。
+     * 照合ループはすでにキーを保持しているため、内部処理を直接呼び出す。
      */
     CompletionStage<BindingContext> reclaimLostBinding(
             RuntimeBindingRecord record, RuntimeProvisionRequest request) {
@@ -160,6 +180,9 @@ final class RuntimeProvisionLostRecovery {
                         // reconcile loop's last renewal tick), so stretch it
                         // before the provisioner call; a lapsed claim fails
                         // the renew below instead.
+                        // 操作権の有効時間は一部経過している場合がある（たとえば照合ループの最後の定期更新で延長
+                        // された場合）。プロビジョナーを呼ぶ前に期間を延長する。すでに失効していれば、下の更新が
+                        // 失敗する。
                         renewRecoveryClaim(claimed);
                         return provisioner.reconcile(recovered.getRequest(),
                                 recovered.getProvisionSeed(), recovered.getResourceHandle(), recovered.getLease());
@@ -168,6 +191,9 @@ final class RuntimeProvisionLostRecovery {
                 // Renew, never just re-read: the provisioner call above may
                 // have run for most of the lease, and the guarded writes below
                 // need the post-renewal snapshot to CAS deterministically.
+                // 単に読み直すのではなく更新する。上のプロビジョナー呼び出しがリース期間の大半を使った可能性
+                // があり、下の保護された書き込みで確実に CAS を行うには更新後のスナップショットが必要で
+                // ある。
                 RuntimeBindingRecord latest = renewRecoveryClaim(claimed);
                 if (observed != null && observed.getOutcome() == RuntimeObservation.Outcome.NOT_FOUND
                         && observed.getLossEvidence() != null) {
@@ -188,6 +214,8 @@ final class RuntimeProvisionLostRecovery {
                 // Renew between the transaction above and the destructive
                 // step, and hand the provisioner the renewed record: its
                 // version is what the stores match the cleanup against.
+                // 上のトランザクションとリソースを削除する段階の間で操作権を更新し、その記録をプロビジョナー
+                // に渡す。ストアは後始末の対象をこのバージョンと照合する。
                 RuntimeBindingRecord refreshed = renewRecoveryClaim(claimed);
                 return provisioning.renewingStep(claimed,
                         () -> provisioner.recoverResources(refreshed))
@@ -204,6 +232,11 @@ final class RuntimeProvisionLostRecovery {
      * generation as still-LOST; the loop renews the claim between passes and
      * stops when nothing active remains or a pass could no longer make
      * progress, leaving the rest to the reclaim's next phase.
+     *
+     * LOST の世代のドレインが完了するまで、上限付きの回復走査を行う。各走査は 1 トランザクションで
+     * 最大 100 件の実行を放棄し、最大 100 件のセッションを解放するため、大きな世代は 1 回だけでは
+     * LOST のまま残る。ループは走査の合間に操作権を更新し、アクティブなものがなくなるか、1
+     * 回の走査で進捗がなくなれば停止する。残りは回収の次の段階に委ねる。
      */
     RuntimeBindingRecord recoverLostDrained(
             RuntimeBindingRecord claimed, boolean finish) {
@@ -211,6 +244,9 @@ final class RuntimeProvisionLostRecovery {
         // the budget bounds the whole loop so a caller never waits out an
         // arbitrarily large drain — the next reclaim resumes where this one
         // stopped.
+        // 開始時の値を測っておくと、最初の走査から進捗の停滞を検出できる。ループ全体に上限を設け、
+        // 呼び出し側が任意の規模のドレインを待ち続けないようにする。次の回収は今回の中断地点から再開
+        // する。
         long sessionsBefore = sessionRepository.countActiveByBinding(
                 claimed.getBindingId(), claimed.getGeneration());
         RuntimeBindingRecord latest = claimed;
@@ -232,6 +268,7 @@ final class RuntimeProvisionLostRecovery {
             if (next.getLossEvidence() == null) {
                 // Without loss evidence a pass changes nothing at all; the
                 // reclaim's observation phase gathers it next.
+                // 消失の証拠がなければ、この走査は何も変更しない。続く回収の観測段階が証拠を収集する。
                 return next;
             }
             long activeSessions = sessionRepository.countActiveByBinding(
@@ -244,6 +281,9 @@ final class RuntimeProvisionLostRecovery {
             // Abandoning executions is progress on its own; sessions only
             // drain once no active executions remain, so a stalled session
             // count ends the loop only when executions are already gone.
+            // 実行を放棄すること自体が進捗である。セッションのドレインが進むのはアクティブな実行がなくな
+            // ってからなので、セッション数に変化がなくても、ループを終了するのは実行がすでになくなった場合
+            // だけである。
             if (!executionsActive && activeSessions >= sessionsBefore) {
                 return next;
             }
@@ -257,6 +297,10 @@ final class RuntimeProvisionLostRecovery {
      * which the following guarded write must use as its expected snapshot.
      * Throws the fencing error when the claim genuinely expired or changed
      * hands.
+     *
+     * 呼び出し側自身の回復用操作権を更新し、新しい記録を返す。次の保護された書き込みではこれを期待値
+     * のスナップショットとして使う。操作権が本当に失効したか所有者が変わっていれば、
+     * フェンシングエラーを送出する。
      */
     RuntimeBindingRecord renewRecoveryClaim(RuntimeBindingRecord claimed) {
         RuntimeBindingRecord renewed = bindingRepository.renewOperation(

@@ -20,7 +20,9 @@ import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Optional;
 
-/** Reconciles coalesced Turn cancels from that prompt's durable terminal event. */
+/** Reconciles coalesced Turn cancels from that prompt's durable terminal event.
+ * プロンプトの永続的な終端イベントから、まとめられたターンのキャンセル要求を照合する。
+ */
 @Component
 public class CancelEvidence implements AcceptanceEvidence {
     private final JdbcTemplate jdbc;
@@ -51,6 +53,9 @@ public class CancelEvidence implements AcceptanceEvidence {
         // The Turn id is VARCHAR while the operation target it mirrors stays
         // VARBINARY. The target is converted to text so the lookup keeps the
         // full Turn key; a binary probe would scan every Turn of the Session.
+        // ターン ID は VARCHAR だが、同じ値を表す操作のターゲットは VARBINARY のままである。
+        // ターゲットをテキストに変換してターンキー全体を使った検索を保つ。バイナリ値のまま照会すると
+        // セッションの全ターンを走査することになる。
         List<Target> targets = jdbc.query("SELECT t.turn_id, t.prompt_id, o.target_id"
                         + " FROM ma_operation o LEFT JOIN ma_turn t ON t.tenant_id = o.tenant_id"
                         + " AND t.session_id = o.session_id AND t.turn_id = "
@@ -83,6 +88,8 @@ public class CancelEvidence implements AcceptanceEvidence {
         while (through > 0) {
             // Read one bounded transaction at a time. A Turn result's command id is
             // recorder:<uuid>, so it cannot be looked up by the prompt's command hash.
+            // 上限付きのトランザクションで一つずつ読み取る。ターン結果のコマンド ID は recorder:<uuid>
+            // なので、プロンプトのコマンドハッシュからは検索できない。
             List<Journal> rows = jdbc.query("SELECT journal_revision, record_encoding,"
                             + " CASE WHEN OCTET_LENGTH(record_bytes) <= ? THEN record_bytes END AS record_bytes,"
                             + " byte_length, record_digest, record_bytes IS NULL AS is_packed"
@@ -135,6 +142,8 @@ public class CancelEvidence implements AcceptanceEvidence {
         }
         // requestCancel aborts before its journal append. Even a closed journal
         // without that append cannot prove the abort never took effect.
+        // requestCancel はジャーナルへの追記より先に中止処理を行う。すでに閉じたジャーナルにその追記が
+        // なくても、中止が一度も効かなかったことは証明できない。
         return Optional.of(AcceptanceVerdict.unknown());
     }
 

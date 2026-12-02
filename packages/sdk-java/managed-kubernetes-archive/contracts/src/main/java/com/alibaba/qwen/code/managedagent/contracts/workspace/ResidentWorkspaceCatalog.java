@@ -31,6 +31,10 @@ public class ResidentWorkspaceCatalog {
      * Whether a selection could resolve to a configured Resident Workspace, decided from
      * configuration alone before any row is read: true for the tenant's default Workspace
      * (workspaceId null) whenever the tenant configures one.
+     *
+     * 指定された選択条件が、設定済みの常駐ワークスペースを指し得るかを判定する。
+     * 行を一切読み取らず、設定だけで決まる。テナントが既定のワークスペースを設定して
+     * いる場合、workspaceId が null ならそのワークスペースを指し得るため true を返す。
      */
     public boolean mayContain(String tenantId, String workspaceId) {
         return configured.stream().anyMatch(value -> value.registration().tenantId().equals(tenantId)

@@ -66,6 +66,9 @@ class BindingExecutionInventoryTest {
         // #13986 review: a Harness id that differs only in case is a
         // different owner; the canonical schema's binary identity is
         // byte-exact, so the alias must not reach the restart inventory.
+        // #13986 レビュー。大文字・小文字だけが異なる Harness ID も別の所有者である。正本のスキーマでは
+        // バイナリ識別情報がバイト単位で一致する必要があり、大文字・小文字だけが異なる ID を再起動時の
+        // 一覧に含めてはならない。
         DataSource source = dataSource();
         var harnessWriter = new JdbcToolExecutionRepository(source);
         harnessWriter.findOrCreate(holdRow("hold-foreign", "Harness-Case"));
@@ -82,6 +85,9 @@ class BindingExecutionInventoryTest {
         // off the hold rows. A plain row whose stored result payload cannot
         // be decoded makes the full ledger mapper throw, so the read can
         // only succeed if non-hold history is never materialized.
+        // #13986 レビュー R1-7。再起動時のドレイン対象一覧が保持行から読むのは 2 項目だけである。
+        // 結果ペイロードをデコードできない通常行を完全な台帳マッパーに渡すと例外になるため、この照会が
+        // 成功するのは、保持行以外の履歴を丸ごと復元していない場合だけである。
         DataSource source = dataSource();
         var writer = new JdbcToolExecutionRepository(source);
         writer.findOrCreate(holdRow("hold-exact", "harness-case"));
@@ -125,6 +131,8 @@ class BindingExecutionInventoryTest {
         var reader = new JdbcToolExecutionRepository(source);
         // A lookup identity that cannot be encoded as raw UTF-8 is refused
         // at the identity boundary; the stored inventory stays readable.
+        // 生の UTF-8 としてエンコードできない検索用識別情報は、識別情報の受け渡し時点で拒否する。
+        // 保存済みの一覧は引き続き読み取れる。
         assertThrows(IllegalArgumentException.class,
                 () -> reader.findByBinding("bind\ud800ng", GENERATION, null, 100));
         assertEquals(List.of("record"),
@@ -140,6 +148,8 @@ class BindingExecutionInventoryTest {
         // Raw identities are exact UTF-8: the form that aliased under the
         // hash is refused at the identity boundary, and the ledger keeps
         // exactly the original row.
+        // 生の識別情報は UTF-8 の完全一致を要求する。ハッシュでは同じキーになっていた表現を識別情報の
+        // 受け渡し時点で拒否し、台帳には元の行だけを残す。
         assertThrows(IllegalArgumentException.class,
                 () -> repository.findOrCreate(prepared("\ud800", BINDING, GENERATION, "session")));
         assertEquals(List.of("?"), executionIds(repository.findByBinding(BINDING, GENERATION, null, 100)));

@@ -46,6 +46,10 @@ import static org.mockito.Mockito.when;
  * terminal, and refuses the browser connection when the hold cannot be
  * admitted — a close racing the attach can never release the Runtime out
  * from under a terminal that is about to exist.
+ *
+ * リレーはワーカー端末を開く前に端末の永続的な保持を確保し、確保できなければブラウザーとの接続を
+ * 拒否する。接続処理とクローズが競合しても、作成直前の端末が必要とする Runtime を解放してはいけ
+ * ない。
  */
 class TerminalRelayHandlerTest {
     private static RuntimeBindingRecord binding() {
@@ -91,6 +95,9 @@ class TerminalRelayHandlerTest {
         // The hold must be admitted BEFORE the worker upgrade opens: a close
         // racing the attach must never release the Runtime under a terminal
         // that is about to exist. InOrder is what catches a reorder.
+        // ワーカーのアップグレードを開くより先に保持を確保する。接続とクローズが並行しても、作成直前の
+        // 端末が必要とする Runtime を解放しないようにするためである。順序の入れ替わりを検出するのは
+        // InOrder である。
         org.mockito.InOrder order = org.mockito.Mockito.inOrder(broker, client);
         order.verify(broker).admitTerminalHold("session-a", "term-1");
         order.verify(client).newWebSocketBuilder();
@@ -107,6 +114,7 @@ class TerminalRelayHandlerTest {
         TerminalRelayHandler handler = new TerminalRelayHandler(broker, client);
         WebSocketSession session = session();
         // The browser closes while admission is still in flight.
+        // 受け入れ処理の完了前にブラウザーが閉じる。
         when(session.isOpen()).thenReturn(false);
 
         handler.afterConnectionEstablished(session);
@@ -115,6 +123,7 @@ class TerminalRelayHandlerTest {
 
         // The hold this attempt created must be discharged, and no worker
         // terminal may be opened for a client that no longer exists.
+        // この試行が作成した保持は解放し、すでにいなくなったクライアントのためにワーカー端末を開かない。
         verify(broker).abandonTerminalHold(eq("session-a"), eq("term-1"),
                 eq("terminal-attach:term-1:process"));
         verify(client, never()).newWebSocketBuilder();
@@ -140,6 +149,9 @@ class TerminalRelayHandlerTest {
         // The worker upgrade must carry the binding's bearer and lease identity
         // and name this terminal and Session, or the worker refuses the attach
         // (or wires a superseded lease epoch's PTY).
+        // ワーカーのアップグレードには、バインディングの Bearer トークンとリースの識別情報を付け、
+        // この端末と Session を特定する。これらが正しくないとワーカーが接続を拒否するか、古いリースの
+        // エポックに属する PTY を接続してしまう。
         verify(builder).header("Authorization", "Bearer token");
         verify(builder).header("X-Qwen-Managed-Lease-Id", "lease-1");
         verify(builder).header("X-Qwen-Managed-Lease-Epoch", "7");
@@ -177,6 +189,9 @@ class TerminalRelayHandlerTest {
         // Worker loss is terminal: the relay maps it to the non-retryable
         // terminal-lost code (4003, in the Web Shell NON_RETRYABLE_CLOSE_CODES)
         // so the panel renders the lost notice instead of reconnecting forever.
+        // ワーカーの喪失は終端状態である。リレーは再試行不可の端末喪失コード 4003（Web Shell の
+        // NON_RETRYABLE_CLOSE_CODES に含まれる）へ変換する。これでパネルは再接続を繰り返さず、端末の喪失
+        // を表示する。
         verify(session).close(new CloseStatus(4003));
     }
 
@@ -193,6 +208,8 @@ class TerminalRelayHandlerTest {
                         new IllegalStateException("transient reconnect failure")));
         // A reconnect reuses a live PTY's hold (created=false): the failed
         // attempt must not discharge the hold that still protects that PTY.
+        // 再接続では稼働中の PTY の保持を再利用する（created=false）。再接続の失敗で、その PTY
+        // を保護し続けている保持を解放してはいけない。
         when(broker.admitTerminalHold("session-a", "term-1"))
                 .thenReturn(CompletableFuture.completedFuture(
                         new TerminalHoldAdmission(hold("terminal-attach:term-1:process"), false)));
@@ -222,6 +239,9 @@ class TerminalRelayHandlerTest {
         // connects: the relay must record the established PTY so a failed
         // concurrent attach spares the hold. A reuse that never connects must
         // NOT mark it, or a double failed attach wedges the hold (D9-1).
+        // 再接続が保持を再利用し（created=false）、ワーカー端末との接続が成功したら、リレーは PTY
+        // の確立を記録する。同時に別の接続が失敗しても保持を残すためである。実際には一度も接続できなかっ
+        // た再利用には印を付けない。そうしないと、二つとも失敗した場合に保持を解除できない（D9-1）。
         when(broker.admitTerminalHold("session-a", "term-1"))
                 .thenReturn(CompletableFuture.completedFuture(
                         new TerminalHoldAdmission(hold("terminal-attach:term-1:process"), false)));
@@ -238,6 +258,7 @@ class TerminalRelayHandlerTest {
 
     private static ToolExecutionRecord hold(String executionCallId) {
         // A real record: getExecutionCallId is final and cannot be stubbed.
+        // 実際のレコードを使う。getExecutionCallId は final でスタブに置き換えられない。
         return new ToolExecutionRecord(executionCallId, "idem-1", "binding-1", 1,
                 "session-a", "terminal-term-1", "turn-1", "tool-1", "digest-1",
                 Map.of("sessionId", "terminal-term-1", "promptId", "turn-1",
@@ -270,6 +291,9 @@ class TerminalRelayHandlerTest {
         // admit validates synchronously (requireOpen / requirePathSafe); a
         // throw here must not escape the container callback after the 101,
         // which would leave the browser leg an abrupt 1006 with no close.
+        // admit は requireOpen と requirePathSafe を同期的に検証する。ここで発生した例外を 101
+        // の後でコンテナのコールバックの外に漏らしてはいけない。そうするとブラウザー側にはクローズ処理の
+        // ない異常切断 1006 が見える。
         when(broker.admitTerminalHold("session-a", "term-1"))
                 .thenThrow(new IllegalStateException("runtime unavailable"));
         TerminalRelayHandler handler = new TerminalRelayHandler(broker, client);
@@ -288,6 +312,9 @@ class TerminalRelayHandlerTest {
         // One worker message delivered across two JDK callbacks, split inside a
         // multibyte character: the browser must receive a single complete
         // message, not two halves its per-message UTF-8 decoder would corrupt.
+        // ワーカーの 1 メッセージが、マルチバイト文字の途中で分割されて二つの JDK コールバックで届く場合
+        // を確認する。ブラウザーには一つの完全なメッセージを届け、メッセージごとに働く UTF-8 デコーダー
+        // が分割部分を壊さないようにする。
         byte[] full = "终端€".getBytes(StandardCharsets.UTF_8);
         byte[] first = Arrays.copyOfRange(full, 0, 4);
         byte[] second = Arrays.copyOfRange(full, 4, full.length);
@@ -301,6 +328,9 @@ class TerminalRelayHandlerTest {
         // The listener must re-grant demand after every callback (onOpen plus
         // the two fragments); a dropped request(1) would silence the terminal
         // after the first frame while every other assertion stays green.
+        // リスナーは各コールバック（onOpen と二つのフラグメント）の後に受信要求を再発行する必要がある。
+        // request(1) が一回抜けると最初のフレーム以降に端末が何も受信できなくなるが、他のアサーションは
+        // それを検出しない。
         verify(worker, org.mockito.Mockito.times(3)).request(1);
     }
 
@@ -314,6 +344,8 @@ class TerminalRelayHandlerTest {
         // pending is rejected. Read the previous future's completion state
         // rather than a flag cleared in a callback, so the check does not race
         // the relay's chained dependent.
+        // JDK クライアントと同様、前の送信が未完了の間は二度目の送信を拒否する。コールバックで解除する
+        // フラグではなく、前の Future 自体の完了状態を確認し、リレーが連結した後続処理との競合を避ける。
         when(worker.sendBinary(any(ByteBuffer.class), eq(true))).thenAnswer(invocation -> {
             CompletableFuture<WebSocket> previous = lastSend.get();
             if (previous != null && !previous.isDone()) {
@@ -337,6 +369,8 @@ class TerminalRelayHandlerTest {
 
         // The second frame queues behind the pending first send instead of
         // hitting "Send pending" and closing the browser.
+        // 二番目のフレームは、未完了の最初の送信の後ろに並ぶ。Send pending で失敗してブラウザーを閉じ
+        // ない。
         assertThat(sends).hasSize(1);
         sends.get(0).complete(worker);
         assertThat(sends).hasSize(2);
@@ -371,6 +405,8 @@ class TerminalRelayHandlerTest {
         Attached attached = attach(worker);
         // A fatal worker failure closes 4001; the browser must see 4001 so the
         // panel's non-retryable policy stops reconnecting (not a rewritten 1000).
+        // ワーカーの致命的な失敗では 4001 で閉じる。ブラウザーにもそのまま 4001 を届け、パネルが再試行
+        // 不可と判断して再接続を止められるようにする。1000 に置き換えない。
         attached.relay.onClose(worker, 4001, "fatal");
         verify(attached.browser).close(argThat(status -> status.getCode() == 4001));
     }
@@ -381,6 +417,9 @@ class TerminalRelayHandlerTest {
         // Close frame; forwarding them verbatim would make the panel reconnect
         // forever into a replacement worker's empty PTY. Each must map to the
         // relay-owned terminal-lost code (4003, in NON_RETRYABLE_CLOSE_CODES).
+        // ワーカーが Close フレームなしで停止すると JDK クライアントは予約済みコードを報告する。
+        // それをそのまま転送すると、パネルが後継ワーカーの空の PTY へ繰り返し再接続してしまう。
+        // いずれもリレーが定めた端末喪失コード 4003（NON_RETRYABLE_CLOSE_CODES に含まれる）に変換する。
         for (int reserved : new int[] {1005, 1006, 1015}) {
             WebSocket worker = mock(WebSocket.class);
             Attached attached = attach(worker);
@@ -388,6 +427,7 @@ class TerminalRelayHandlerTest {
             verify(attached.browser).close(argThat(status -> status.getCode() == 4003));
         }
         // A transport error is likewise terminal, not a retryable SERVER_ERROR.
+        // 転送エラーも終端状態であり、再試行可能な SERVER_ERROR として扱わない。
         WebSocket worker = mock(WebSocket.class);
         Attached attached = attach(worker);
         attached.relay.onError(worker, new IllegalStateException("worker gone"));
@@ -400,6 +440,9 @@ class TerminalRelayHandlerTest {
         // is gone. The browser must see the terminal-lost code, not a retryable
         // SERVER_ERROR that would reconnect into a replacement worker's empty
         // PTY (the post-attach half of the worker-loss surface).
+        // すでに接続済みのワーカーへの送信失敗は、ワーカーの喪失を示す。ブラウザーには端末喪失コードを
+        // 返す。再試行可能な SERVER_ERROR を返すと後継ワーカーの空の PTY に再接続してしまう。
+        // これはワーカー喪失のうち接続後のケースである。
         WebSocket worker = mock(WebSocket.class);
         when(worker.sendBinary(any(ByteBuffer.class), eq(true)))
                 .thenReturn(CompletableFuture.failedFuture(
@@ -438,6 +481,8 @@ class TerminalRelayHandlerTest {
         WebSocketSession browser = session();
         // The admission's browser-gone check calls isOpen() first and must not
         // block; only the onOpen liveness probe (the second call) parks.
+        // 受け入れ処理のブラウザー切断確認が最初に呼ぶ isOpen() はブロックしない。待機させるのは、
+        // 二回目に呼ぶ onOpen の生存確認だけである。
         java.util.concurrent.atomic.AtomicInteger openCalls =
                 new java.util.concurrent.atomic.AtomicInteger();
         when(browser.isOpen()).thenAnswer(invocation -> {
@@ -493,6 +538,7 @@ class TerminalRelayHandlerTest {
                 .thenAnswer(invocation -> {
                     relayRef.set(invocation.getArgument(1));
                     // The worker upgrade is still in flight: onOpen has not run.
+                    // ワーカーのアップグレードは未完了で、onOpen はまだ実行されていない。
                     return CompletableFuture.completedFuture(worker);
                 });
         WebSocketSession browser = session();
@@ -502,6 +548,7 @@ class TerminalRelayHandlerTest {
         byte[] frame = "early-resize".getBytes(StandardCharsets.UTF_8);
         handler.handleBinaryMessage(browser, new BinaryMessage(frame));
         // Queued, not dropped and not yet sent.
+        // フレームはキューにあり、破棄も送信もされていない。
         verify(worker, never()).sendBinary(any(ByteBuffer.class), eq(true));
 
         relayRef.get().onOpen(worker);
@@ -518,6 +565,9 @@ class TerminalRelayHandlerTest {
         // The container may reuse the incoming ByteBuffer once the handler
         // callback returns; a pre-attach send runs later, so the relay must
         // snapshot the bytes at acceptance, not read the buffer at send time.
+        // ハンドラーのコールバックが戻ると、コンテナは受信した ByteBuffer を再利用できる。
+        // 接続前に受け付けた送信は後で実行されるため、リレーは送信時にバッファを読むのではなく、
+        // 受け付けた時点のバイト列を保存する。
         RuntimeBrokerOperations broker = mock(RuntimeBrokerOperations.class);
         when(broker.admitTerminalHold("session-a", "term-1"))
                 .thenReturn(CompletableFuture.completedFuture(
@@ -545,6 +595,8 @@ class TerminalRelayHandlerTest {
         handler.handleBinaryMessage(browser, new BinaryMessage(frame));
         // The container reuses the buffer for the next frame before the worker
         // attaches; the queued send must still deliver the original bytes.
+        // ワーカーが接続する前にコンテナが次のフレームのためにバッファを再利用しても、キューに入れた送信
+        // は元のバイト列を届ける。
         Arrays.fill(frame, (byte) 'X');
         relayRef.get().onOpen(worker);
         ArgumentCaptor<ByteBuffer> captor = ArgumentCaptor.forClass(ByteBuffer.class);
@@ -597,6 +649,9 @@ class TerminalRelayHandlerTest {
         // upgrade was in flight. The abort path must deliver that accepted
         // frame to the live worker before closing it, or the PTY and its
         // durable hold leak.
+        // ワーカーのアップグレード中にブラウザーが解放フレームを送信し、その直後に閉じる。中断処理は、
+        // 受け入れ済みのフレームを稼働中のワーカーへ届けてから閉じる必要がある。そうしないと PTY
+        // とその永続的な保持が残る。
         RuntimeBrokerOperations broker = mock(RuntimeBrokerOperations.class);
         when(broker.admitTerminalHold("session-a", "term-1"))
                 .thenReturn(CompletableFuture.completedFuture(
@@ -623,6 +678,7 @@ class TerminalRelayHandlerTest {
         String release = "\u0000{\"type\":\"release\"}";
         handler.handleTextMessage(browser, new org.springframework.web.socket.TextMessage(release));
         // The browser closes before the worker attaches.
+        // ワーカーが接続する前にブラウザーが閉じる。
         handler.afterConnectionClosed(browser, CloseStatus.NORMAL);
         relayRef.get().onOpen(worker);
 
@@ -655,6 +711,8 @@ class TerminalRelayHandlerTest {
                 "iso", "static", null);
         // java.net.URI preserves the scheme's case, so a case-sensitive equals
         // would pick ws for an HTTPS endpoint; the relay must map it to wss.
+        // java.net.URI はスキームの大文字小文字を保持する。大文字小文字を区別する equals だと HTTPS に
+        // ws を選んでしまうため、リレーは wss に対応付ける必要がある。
         RuntimeLease lease = new RuntimeLease("runtime-1",
                 URI.create("HTTPS://secure.example:443"), "token", "lease-1", 7);
         RuntimeBindingRecord httpsBinding = new RuntimeBindingRecord("binding-1",
@@ -676,6 +734,9 @@ class TerminalRelayHandlerTest {
     }
 
     /** A relay attached to a mock worker, exposing the JDK listener the relay
+     *
+     * 模擬ワーカーに接続したリレー。リレーが登録する JDK リスナーを公開し、フラグメント処理と
+     * バックプレッシャーを直接検証できるようにする。
      * registers so fragment and backpressure behavior can be driven directly. */
     private static final class Attached {
         private final TerminalRelayHandler handler;

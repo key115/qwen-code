@@ -147,6 +147,9 @@ public class JdbcManagedSessionStore
      * The Session's creator actor, for the internal writer-binding routes that
      * have no user principal: the automation mutations act as the creator.
      * Empty when the Session has no creator key.
+     *
+     * ユーザープリンシパルを持たない内部の書き込みバインディング経路用に、Session の作成者の操作主体
+     * を取得する。自動処理の変更は作成者として実行する。作成者キーがなければ空。
      */
     public String creatorActor(String tenantId, String sessionId) {
         return storeRows.creatorActor(tenantId, sessionId);
@@ -185,6 +188,9 @@ public class JdbcManagedSessionStore
     /**
      * As above; {@code placement} and {@code publicationGuard} false skip those tenant guards, for a lane
      * that did not take them before the Session root (ordinary publication lanes).
+     *
+     * 上と同じ動作。Session ルートの前にテナントのガードを取得しなかった通常の公開処理経路などでは、
+     * placement と publicationGuard を false にしてそれぞれのガードを省く。
      */
     PublicationWriter lockPublicationWriter(String tenant, String workspace, String session, String writer,
             long generation, String token, boolean placement, boolean publicationGuard) {

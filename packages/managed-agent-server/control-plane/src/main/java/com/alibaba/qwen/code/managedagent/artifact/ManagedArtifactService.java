@@ -309,6 +309,9 @@ public class ManagedArtifactService {
                 // per revalidation window instead of on every chunk. MIN_VALUE,
                 // not 0: nanoTime may be negative, and the first guard call must
                 // always re-verify.
+                // アクセス権はストリーミング開始前に確認している。チャンクごとに検査せず、再検証期間ごとに
+                // 最大1回確認する。nanoTime は負になり得るため、初回のガードで必ず再検証するよう初期値には
+                // 0 ではなく MIN_VALUE を使う。
                 long[] nextAccessCheck = {Long.MIN_VALUE};
                 Runnable guard = () -> {
                     long now = System.nanoTime();
@@ -375,6 +378,8 @@ public class ManagedArtifactService {
         response.setContentLengthLong(selection.length());
         if (!selection.partial()) {
             // End committed download failures without waiting for the keep-alive timeout.
+            // レスポンスの送信開始後にダウンロードが失敗したら、keep-alive のタイムアウトを待たずに終了
+            // する。
             response.setHeader("Connection", "close");
         }
         response.setHeader("ETag", etag);
@@ -402,6 +407,7 @@ public class ManagedArtifactService {
         }
         String value = range.trim();
         // HttpRange also accepts signs and whitespace inside the range.
+        // HttpRange 自体は範囲指定内の符号や空白も受け入れる。
         var matcher = RANGE.matcher(value);
         if (!matcher.matches() || matcher.group(1).isEmpty() && matcher.group(2).isEmpty()) {
             throw badRequest("invalid_range", "Invalid byte range.");

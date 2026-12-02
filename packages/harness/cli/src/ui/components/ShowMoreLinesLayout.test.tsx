@@ -48,11 +48,14 @@ describe('ShowMoreLines layout and padding', () => {
     const { lastFrame, unmount } = await render(<TestComponent />);
 
     // lastFrame() strips some formatting but keeps layout
+    // lastFrame() が一部の書式を取り除いても、画面上の配置は保持される。
     const output = lastFrame({ allowEmpty: true });
 
     // With paddingX=1, there should be a space before the text
     // With marginBottom=1, there should be an empty line between the text and "Bottom"
     // Since "Top" is just above it without margin, it should be on the previous line
+    // paddingX が1なら本文の前に空白が入り、marginBottom が1なら本文と「Bottom」の間に空行が入る。
+    // 「Top」との間には余白がないので、本文の直前の行に表示される。
     const lines = output.split('\n');
 
     expect(lines).toEqual([
@@ -68,7 +71,7 @@ describe('ShowMoreLines layout and padding', () => {
 
   // skip: 现存失败
   it.skip('renders in Standard mode as well', async () => {
-    mockUseAlternateBuffer.mockReturnValue(false); // Standard mode
+    mockUseAlternateBuffer.mockReturnValue(false); // Standard mode（通常表示）
 
     const TestComponent = () => (
       <Box flexDirection="column">

@@ -21,6 +21,7 @@ import {
 export interface HookRemoveResult {
   status: 'success' | 'not-found' | 'error';
   /** Error message if status is 'error'. */
+  // 状態が 'error' の場合のエラーメッセージ。
   error?: string;
 }
 
@@ -28,6 +29,8 @@ export interface HookRemoveResult {
  * Maps a ConfigSource to the LoadableSettingScope that owns its hook definitions.
  * Returns undefined for sources that cannot be user-edited (Plugins, Flag).
  */
+// ConfigSource を、そのフック定義を管理する LoadableSettingScope に対応付ける。
+// ユーザーが編集できない取得元（Plugins、Flag）には undefined を返す。
 function getScopeForSource(
   source: ConfigSource,
 ): LoadableSettingScope | undefined {
@@ -50,6 +53,9 @@ function getScopeForSource(
  * via `getHookKey()`, removes it, and cleans up empty parent structures.
  * 仅提交目标事件的变更，不重新合并同事件的并发编辑。
  */
+// フック定義を、それを管理する設定ファイルから削除する。
+// `getHookKey()` で照合して `hooks.<eventName>[].hooks[]`
+// 内の HookConfig を探して削除し、空になった親構造を取り除く。
 export function removeHook(
   settings: LoadedSettings,
   hookEntry: HookRegistryEntry,

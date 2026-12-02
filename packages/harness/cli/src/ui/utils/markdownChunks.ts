@@ -33,6 +33,15 @@
  *     in lines rather than characters so ANSI-dense content does not shatter
  *     into hundreds of tiny nodes.
  */
+// 書式付きの Markdown トークンをブロック単位のチャンクに分け、応答の断片が届くたびに文書全体を計測し直さずに済むようにする。
+// 従来はコードと表以外を一つの巨大な ANSI 文字列として一つの Text に渡し、内容の変更で setTextNodeValue がノードを変更扱いにするたび、全体の幅計測と折り返しが発生していた。
+// 計測では isWide、stringWidth、wrap-ansi が主な負荷だった。
+// キャッシュするのは formatToken の結果だけ。
+// 字句解析器が確定済みの先頭部分には同じトークンを使うため、WeakMap で識別できる。
+// チャンク文字列は毎回組み立てる。
+// 書記素ごとの幅計測より単純なコピーの方が軽く、表やコードフェンスの確定前は位置に基づくキャッシュも正しくない。
+// 分割点は行ごとの折り返しを保つ改行、かつ複数行にまたがる chalk の装飾を分断しない要素境界に限る。
+// また各チャンクを最低 MARKDOWN_CHUNK_MIN_LINES 行とし、ANSI コードが多くても小さなノードが大量にできないよう文字数ではなく行数で測る。
 
 import chalk from 'chalk';
 import type { Token, Tokens } from 'marked';
@@ -44,6 +53,9 @@ import { themeManager } from '../themes/theme-manager.js';
  * streaming tail to re-measure; this constant is the rollback lever if node
  * count ever regresses long-history scenarios.
  */
+// 確定済みチャンクの最小行数。
+// 大きくすると Yoga ノードは減るが、受信中に再計測する末尾は大きくなる。
+// 長い履歴でノード数が問題になったら、この定数で調整を戻せる。
 export const MARKDOWN_CHUNK_MIN_LINES = 16;
 
 interface FormattedPart {
@@ -80,6 +92,8 @@ function countLines(text: string): number {
  * are no longer current. `getSemanticColors()` returns a per-theme cached
  * object, so identity is a sound change signal.
  */
+// 書式を決めた配色が現在の配色と異なれば、整形結果のキャッシュをすべて捨てる。
+// getSemanticColors() はテーマ別にキャッシュしたオブジェクトを返すため、参照が変われば配色が変わったと判断できる。
 function ensureCacheFresh(cache: MarkdownChunkCache): void {
   const themeToken: unknown = themeManager.getSemanticColors();
   const chalkLevel = chalk.level;
@@ -116,6 +130,10 @@ function cachedPart(
  * rendered line, not per inner token, so splitting it would not be
  * byte-identical.
  */
+// 最上位トークン一つに対応する整形済みの部分列。
+// marked では一覧全体が一つのトークンで、アシスタントの長い一覧を途中で分割できなくなるため、項目ごとに分ける。
+// formatToken の一覧の分岐と同じ呼び方にして、連結結果が一括整形とバイト単位で一致するようにする。
+// 一方、引用の縦線は内部トークンではなく表示行ごとに付けるため、blockquote は分けない。
 function appendPartsForToken(
   token: Token,
   cache: MarkdownChunkCache,
@@ -146,6 +164,9 @@ function appendPartsForToken(
  * removes exactly one newline, and the column layout that stacks the chunks
  * puts that line break back.
  */
+// コードでも表でもない連続したトークン用に Text の内容を作る。
+// 一つの折り返す Text に、parts.join('') の先頭と末尾の改行を取り除いて描く場合と行ごとに一致する。
+// 分割のたびに改行をちょうど一つ取り除き、チャンクを縦に重ねるレイアウトで同じ改行が戻るため。
 export function buildMarkdownChunks(
   tokens: Token[],
   cache: MarkdownChunkCache,
@@ -168,6 +189,8 @@ export function buildMarkdownChunks(
 
   // Same trim as the original single-<Text> path: leading and trailing blank
   // lines never contributed rows.
+  // 従来の単一 Text と同じく先頭と末尾の空行を除く。
+  // これらは表示行の数に含まれていなかった。
   let start = 0;
   while (start < text.length && text.charCodeAt(start) === 10) start++;
   let end = text.length;
@@ -180,6 +203,7 @@ export function buildMarkdownChunks(
   for (const bound of bounds) {
     if (bound.offset <= chunkStart || bound.offset >= end) continue;
     // Cut only on a line break, so wrapping stays line-local.
+    // 折り返しが行の内側で完結するよう、改行位置でのみ切る。
     if (text.charCodeAt(bound.offset - 1) !== 10) continue;
     if (bound.lines - chunkStartLines < MARKDOWN_CHUNK_MIN_LINES) continue;
     chunks.push(text.slice(chunkStart, bound.offset - 1));
@@ -189,6 +213,8 @@ export function buildMarkdownChunks(
   // Cuts require offset < end, so the tail is always non-empty; the guard is
   // defensive only. An empty <Text> measures as zero rows, which would break
   // the row-for-row equivalence above.
+  // 分割位置は終端より前に限定するため、末尾部分は常に空でない。
+  // この判定は念のためで、空の Text は高さ 0 行になり、前述の行単位の一致が崩れる。
   if (chunkStart < end) chunks.push(text.slice(chunkStart, end));
   return chunks;
 }

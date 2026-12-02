@@ -17,6 +17,8 @@ const DEFAULT_DAEMON_URL = 'http://127.0.0.1:4170';
 // Structural subset of the SDK's DaemonChannelReloadResult. Kept local (like
 // daemon-worker.ts's DaemonSdkLike) so this command doesn't take a static
 // type dependency on the SDK subpath.
+// SDK の DaemonChannelReloadResult から必要な構造だけを抜き出した型。
+// daemon-worker.ts の DaemonSdkLike と同じく手元に定義し、このコマンドが SDK のサブパスの型に静的に依存しないようにする。
 interface ChannelReloadResultLike {
   reloaded: boolean;
   worker: {
@@ -53,6 +55,7 @@ interface ReloadArgs {
 function resolveDaemonUrl(flag: string | undefined): string {
   // `||` (not `??`) so an empty flag or empty env var falls through to the
   // default rather than producing an unusable empty base URL.
+  // 空のフラグや環境変数から無効な空のベース URL を作らず既定値を使うため、?? ではなく || を使う。
   return flag || process.env[QWEN_DAEMON_URL_ENV] || DEFAULT_DAEMON_URL;
 }
 

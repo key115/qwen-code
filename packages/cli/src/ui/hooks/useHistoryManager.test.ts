@@ -97,6 +97,9 @@ describe('useHistoryManager', () => {
       }),
     );
     // Basic check that ID incorporates timestamp
+    //
+    // 日本語
+    // ID にタイムスタンプが含まれることを確認します。
     expect(result.current.history[0].id).toBeGreaterThanOrEqual(timestamp);
   });
 
@@ -252,6 +255,9 @@ describe('useHistoryManager', () => {
     expect(result.current.history[0].id).toEqual(id1);
     expect(result.current.history[1].id).toEqual(id2);
     // IDs should be sequential based on the counter
+    //
+    // 日本語
+    // カウンターに従って連番の ID が割り当てられるはずです。
     expect(id2).toBeGreaterThan(id1);
   });
 
@@ -399,7 +405,7 @@ describe('useHistoryManager', () => {
     };
     const itemData3: HistoryItemWithoutId = {
       type: 'user', // Replaced HistoryItemType.User
-      text: 'Message 1', // Duplicate text, but not consecutive
+      text: 'Message 1', // Duplicate text, but not consecutive（間に別の項目を挟んで同じテキストを追加します。）
     };
 
     act(() => {

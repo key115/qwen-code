@@ -6,6 +6,13 @@
 //! semantics while doing as little work as possible between receipt and
 //! native dispatch. This module provides that lower-level contract without
 //! changing the existing one-shot tools.
+//!
+//! 1つの macOS ウィンドウを対象に、状態を維持しつつ遅延を抑えて入力を届ける。
+//!
+//! 自動化ツールでは検証、フォーカスの制御、人が読める結果を優先し、その分の
+//! 遅延を許容する。対話的なリモート操作で求められるのは、入力機器のイベント順序と
+//! 意味を維持しつつ、受信からネイティブ配送までの処理を最小限にすること。この
+//! モジュールは既存の単発ツールを変えずに、そのための低レベルの経路を提供する。
 
 use std::{
     sync::{
@@ -32,11 +39,16 @@ const SCROLL_PHASE_FIELD: u32 = 99;
 const SCROLL_MOMENTUM_PHASE_FIELD: u32 = 123;
 
 /// Controls whether events remain PID-routed or use the foreground HID queue.
+///
+/// イベントを PID 宛てのまま送るか、フォアグラウンド HID キューを使うかを選ぶ。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InteractiveDeliveryMode {
     Background,
     /// Keep the target frontmost for the lifetime of the input session and
     /// deliver through the same global HID queue as physical input.
+    ///
+    /// 入力セッション中、対象を最前面に維持し、
+    /// 物理入力と同じグローバル HID キューから配送する。
     PersistentForeground,
 }
 
@@ -47,6 +59,9 @@ pub struct InteractiveInputConfig {
     pub delivery_mode: InteractiveDeliveryMode,
     /// Number of batches waiting for the native worker. A full queue returns
     /// backpressure to the caller instead of silently dropping input.
+    ///
+    /// ネイティブのワーカーを待つバッチ数。キューが満杯なら
+    /// 入力を黙って捨てず、呼び出し元に処理しきれない状態を返す。
     pub queue_capacity: usize,
 }
 
@@ -93,6 +108,9 @@ pub enum PointerPhase {
 
 /// Native macOS scroll gesture phase. Keeping phase and momentum distinct is
 /// important for inertial scrolling and overscroll behavior.
+///
+/// macOS ネイティブのスクロールジェスチャーのフェーズ。慣性スクロールや端を
+/// 越えたときの挙動のため、ジェスチャー本体のフェーズと慣性のフェーズを区別する。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GesturePhase {
     None,
@@ -107,6 +125,9 @@ pub enum GesturePhase {
 pub enum InteractiveInputEvent {
     /// Commit already-composed Unicode text. This is intentionally distinct
     /// from physical key events so IME/dead-key composition is not replayed.
+    ///
+    /// すでに変換・確定された Unicode テキストを入力する。IME やデッドキーの
+    /// 合成が二重に実行されないよう、物理キーイベントとは区別する。
     TextCommit { text: String },
     Key {
         key: String,
@@ -171,6 +192,13 @@ struct WorkItem {
 /// The worker owns and reuses one `CGEventSource`, pointer-button state, click
 /// grouping, and fractional scroll residuals. Native CoreGraphics objects
 /// never cross threads.
+///
+/// 1つのネイティブ入力ワーカーを呼び出すため、
+/// 継続的に利用できるスレッドセーフなハンドル。
+///
+/// ワーカーが1つの `CGEventSource`、ポインターボタンの状態、
+/// 連続クリックのまとまり、スクロール量の端数を所有し、再利用する。
+/// ネイティブの CoreGraphics オブジェクトはスレッドをまたがない。
 pub struct InteractiveInputSession {
     sender: Option<SyncSender<WorkItem>>,
     worker: Mutex<Option<JoinHandle<()>>>,
@@ -206,6 +234,9 @@ impl InteractiveInputSession {
     /// Deliver one ordered batch and wait only until CoreGraphics has accepted
     /// every event. This is a native-dispatch acknowledgement, not application
     /// state verification.
+    ///
+    /// 順序を保った1バッチを配送し、CoreGraphics が全イベントを受理するまで待つ。
+    /// これはネイティブ配送の受理通知であり、アプリの状態変化を検証する処理は含まない。
     pub fn dispatch(&self, batch: InteractiveInputBatch) -> Result<InteractiveInputReceipt> {
         validate_batch(&batch)?;
         let (reply, receipt) = mpsc::channel();
@@ -223,6 +254,8 @@ impl Drop for InteractiveInputSession {
     fn drop(&mut self) {
         // Disconnecting the final sender lets the worker drain accepted input
         // before exiting. No accepted key-up or pointer-up is discarded.
+        // 最後の送信側が切断された後、ワーカーは受け付けた入力を処理し切ってから
+        // 終了する。受理済みのキーやポインターボタンの解放イベントが失われることはない。
         self.sender.take();
         if let Ok(mut worker) = self.worker.lock() {
             if let Some(worker) = worker.take() {
@@ -397,6 +430,7 @@ impl NativeInputState {
                 crate::apps::activate_pid(self.config.pid);
             }
             // Paid once when opening the session, never on the event hot path.
+            // ここでのコストはセッション開始時の1回だけで、イベントごとには発生しない。
             thread::sleep(std::time::Duration::from_millis(40));
         }
         Ok(())
@@ -537,6 +571,8 @@ impl NativeInputState {
 
         // Preserve zero-delta phase transitions. AppKit uses the ended/cancelled
         // event to stop momentum and rubber-banding even when its delta is zero.
+        // 移動量がゼロでもフェーズの移行を保持する。AppKit では ended または cancelled の
+        // イベントが、移動量がゼロでも慣性や画面端での弾性スクロールを止める。
         if integral_x == 0
             && integral_y == 0
             && phase == GesturePhase::None
@@ -593,6 +629,8 @@ impl NativeInputState {
         // Window enumeration is substantially more expensive than event
         // creation. A short cache preserves resize responsiveness without
         // putting a WindowServer round trip on every pointer sample.
+        // ウィンドウ一覧の取得はイベント生成より大幅に負荷が高い。短時間のキャッシュを使い、
+        // リサイズへの追随を保ちながら、ポインターの各測定で WindowServer に問い合わせるのを避ける。
         if self.last_bounds_refresh.elapsed() >= Duration::from_millis(100) {
             self.bounds = target_window_bounds(&self.config)?;
             self.last_bounds_refresh = Instant::now();

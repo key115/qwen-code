@@ -15,6 +15,8 @@ export interface QueuedMessageDisplayProps {
    * Formatted send-now key (e.g. "Ctrl+Enter"). When set, a hint line under
    * the list tells the user they can interrupt and send the queue right away.
    */
+  // Ctrl+Enter のように表示用に整えた即時送信キー。
+  // 指定されていれば一覧の下にヒントを置き、現在の処理に割り込んでキューをすぐ送信できることを知らせる。
   sendNowHint?: string;
 }
 

@@ -236,6 +236,9 @@ export interface SDKPartialAssistantMessage {
 
 /**
  * TODO: Align with `ToolCallConfirmationDetails`
+ *
+ * 日本語
+ * TODO: `ToolCallConfirmationDetails` と定義をそろえる。
  */
 export interface PermissionSuggestion {
   type: 'allow' | 'deny' | 'modify';
@@ -302,24 +305,41 @@ export interface MCPServerConfig {
  *
  * SDK MCP servers run in the SDK process and are connected via in-memory transport.
  * Tool calls are routed through the control plane between SDK and CLI.
+ *
+ * 日本語
+ * SDK に組み込む MCP サーバーの設定。
+ * サーバーは SDK プロセス内で稼働し、メモリ内のトランスポートで接続する。
+ * ツール呼び出しは SDK と CLI の間の制御経路を通る。
  */
 export interface SDKMcpServerConfig {
   /**
    * Type identifier for SDK MCP servers
+   *
+   * 日本語
+   * SDK 内の MCP サーバーを識別する種別。
    */
   type: 'sdk';
   /**
    * Server name for identification and routing
+   *
+   * 日本語
+   * サーバーの識別と要求の振り分けに使う名前。
    */
   name: string;
   /**
    * The MCP Server instance created by createSdkMcpServer()
+   *
+   * 日本語
+   * createSdkMcpServer() で作成した MCP サーバーのインスタンス。
    */
   instance: McpServer;
 }
 
 /**
  * Wire format for SDK MCP servers sent to the CLI
+ *
+ * 日本語
+ * SDK 内の MCP サーバーを CLI に通知する際のデータ形式。
  */
 export type WireSDKMcpServerConfig = Omit<SDKMcpServerConfig, 'instance'>;
 
@@ -330,10 +350,17 @@ export interface CLIControlInitializeRequest {
    * SDK MCP servers config
    * These are MCP servers running in the SDK process, connected via control plane.
    * External MCP servers are configured separately in settings, not via initialization.
+   *
+   * 日本語
+   * SDK 内の MCP サーバーの設定。サーバーは SDK プロセス内で動作し、制御経路を通じて接続する。
+   * 外部の MCP サーバーは別途設定ファイルで指定する。
    */
   sdkMcpServers?: Record<string, WireSDKMcpServerConfig>;
   /**
    * External MCP servers that should be managed by the CLI.
+   *
+   * 日本語
+   * CLI が管理する外部 MCP サーバー。
    */
   mcpServers?: Record<string, MCPServerConfig>;
   agents?: SubagentConfig[];
@@ -433,6 +460,9 @@ export type ControlMessage =
 
 /**
  * Union of all SDK message types
+ *
+ * 日本語
+ * SDK のすべてのメッセージ型をまとめた共用体。
  */
 export type SDKMessage =
   | SDKUserMessage
@@ -576,9 +606,16 @@ export interface SubagentConfig {
  * - packages/cli/src/services/control/controllers/permissionController.ts
  * - packages/cli/src/services/control/controllers/mcpController.ts
  * - packages/cli/src/services/control/controllers/hookController.ts
+ *
+ * 日本語
+ * 制御要求の種類。
+ * CLI が受け付ける制御要求のサブタイプを定義する。以下のコントローラーと定義をそろえる。
  */
 export enum ControlRequestType {
   // SystemController requests
+  //
+  // 日本語
+  // SystemController が扱う要求
   INITIALIZE = 'initialize',
   INTERRUPT = 'interrupt',
   SET_MODEL = 'set_model',
@@ -586,13 +623,22 @@ export enum ControlRequestType {
   GET_CONTEXT_USAGE = 'get_context_usage',
 
   // PermissionController requests
+  //
+  // 日本語
+  // PermissionController が扱う要求
   CAN_USE_TOOL = 'can_use_tool',
   SET_PERMISSION_MODE = 'set_permission_mode',
 
   // MCPController requests
+  //
+  // 日本語
+  // MCPController が扱う要求
   MCP_MESSAGE = 'mcp_message',
   MCP_SERVER_STATUS = 'mcp_server_status',
 
   // HookController requests
+  //
+  // 日本語
+  // HookController が扱う要求
   HOOK_CALLBACK = 'hook_callback',
 }

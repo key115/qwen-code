@@ -17,6 +17,11 @@ import org.springframework.web.context.request.async.DeferredResult;
  * routing filter keeps them on the internal listener, and the Harness bearer token
  * is their admission. Served wherever the pool is, since a pull-held Session's holder
  * keeps polling for its requests after work pull is turned off.
+ *
+ * 日本語
+ * Hosted Harness が作業をポーリングし、リクエストに応答するための内部経路。ルーティングフィルターで
+ * 内部リスナーに限定し、Harness のベアラートークンを受け付け条件とする。作業のプルを無効にした後も、
+ * プルで引き受けた Session の所有者はそのリクエストをポーリングし続けるため、プールがある場所ではこの経路を提供する。
  */
 @RestController
 @ConditionalOnProperty(prefix = "qwen.managed-agent.harness.pool", name = "enabled", havingValue = "true")

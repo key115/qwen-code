@@ -169,6 +169,9 @@ describe('startupProfiler', () => {
         vi.mocked(fs.writeFileSync).mock.calls[0]![1] as string,
       );
       // Filename should contain the same timestamp as the report (with colons/dots replaced)
+      //
+      // 日本語
+      // ファイル名にはレポートと同じタイムスタンプが入る。コロンとドットだけを置き換える。
       const expectedTs = writtenContent.timestamp.replace(/[:.]/g, '-');
       expect(writtenPath).toContain(expectedTs);
     });
@@ -255,6 +258,10 @@ describe('startupProfiler', () => {
       finalizeStartupProfile('s1');
       // Post-finalize emissions (e.g. setTools refresh during a long
       // interactive session) must NOT accumulate.
+      //
+      // 日本語
+      // 確定後に発行されたイベントは蓄積してはいけない。
+      // 長時間の対話セッションでの setTools の更新などが該当する。
       recordStartupEvent('after_finalize');
       profileCheckpoint('after_finalize_cp');
 
@@ -296,6 +303,9 @@ describe('startupProfiler', () => {
       expect(written.interactiveMode).toBe(true);
       expect(written.outerProcess).toBe(false);
       // Every derived phase should appear when its checkpoint/event was recorded.
+      //
+      // 日本語
+      // 対応するチェックポイントやイベントが記録された派生フェーズは、すべてレポートに現れる。
       const dp = written.derivedPhases;
       expect(dp).toHaveProperty('module_load');
       expect(dp).toHaveProperty('settings_time');
@@ -310,6 +320,10 @@ describe('startupProfiler', () => {
       expect(dp).toHaveProperty('gemini_tools_lag');
       // gemini_tools_lag is the gap between mcp_first_tool_registered and
       // gemini_tools_updated; should be non-negative.
+      //
+      // 日本語
+      // gemini_tools_lag は mcp_first_tool_registered から gemini_tools_updated
+      // までの時間差なので、0 以上になるはず。
       expect(dp.gemini_tools_lag).toBeGreaterThanOrEqual(0);
     });
 
@@ -317,11 +331,17 @@ describe('startupProfiler', () => {
       initStartupProfiler();
       profileCheckpoint('main_entry');
       // Force well past the cap.
+      //
+      // 日本語
+      // 上限を十分に超えるまでイベントを発行する。
       for (let i = 0; i < 2000; i++) {
         recordStartupEvent(`evt:${i}`);
       }
       const report = getStartupReport()!;
       // Cap is 1024; report should reflect both the cap and the truncated flag.
+      //
+      // 日本語
+      // 上限は 1024。レポートには上限と切り詰めフラグの両方が反映される。
       expect(report.events.length).toBeLessThanOrEqual(1024);
       expect(report.events.length).toBeGreaterThan(1000);
       expect(report.eventsTruncated).toBe(true);
@@ -374,6 +394,9 @@ describe('startupProfiler', () => {
       const writtenPath = vi.mocked(fs.writeFileSync).mock
         .calls[0]![0] as string;
       // outer-prefixed filename keeps it distinct from sandbox-child reports.
+      //
+      // 日本語
+      // ファイル名に outer- を付け、サンドボックスの子プロセスのレポートと区別する。
       expect(writtenPath).toMatch(/[\\/]outer-/);
     });
 

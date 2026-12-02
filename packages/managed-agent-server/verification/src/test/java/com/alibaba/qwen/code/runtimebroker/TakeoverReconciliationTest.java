@@ -448,6 +448,8 @@ class TakeoverReconciliationTest {
                         if (method.getName().equals("reclaimMount")) {
                             // A held mount stays as it is; only one a
                             // recovery-block handback freed is claimed again.
+                            // 保持中のマウントはそのままとし、回復ブロック時の返却で解放されたものだけを再び取得
+                            // する。
                             return CompletableFuture.completedFuture(null);
                         }
                         unexpectedTransportCalls.add(method.getName());

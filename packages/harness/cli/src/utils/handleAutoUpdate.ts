@@ -29,6 +29,7 @@ export function setUpdateHandler(
       setUpdateInfo({ ...info, status: 'updating' });
     } else {
       // No auto-update — store info but don't show updating spinner
+      // 自動更新はないので、情報は保存しても更新中のスピナーは出さない。
       setUpdateInfo({ ...info });
     }
   };

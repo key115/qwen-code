@@ -28,6 +28,9 @@ export async function getPackageJson(): Promise<PackageJson | undefined> {
   const result = await readPackageUp({ cwd: __dirname });
   if (!result) {
     // TODO: Maybe bubble this up as an error.
+    //
+    // 日本語
+    // TODO: エラーとして呼び出し元に伝えることを検討する。
     return;
   }
 

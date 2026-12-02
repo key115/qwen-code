@@ -47,6 +47,8 @@ export async function createLocalProviderFromTui(
     }
   }
   // Cancellation is supported until persistence starts; saved settings cannot be undone here.
+  // 永続化を始めるまでは取り消せる。
+  // 保存済みの設定はここでは元に戻せない。
   options?.signal?.throwIfAborted();
   options?.onPersist?.();
   await manager.create(input);

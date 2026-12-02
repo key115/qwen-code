@@ -489,6 +489,10 @@ function registerWithManagementValidation(
     // defineProperty shadows getter-only accessors that would reject an
     // assignment. The copy only carries own enumerable state, so ES #private
     // fields and non-enumerable own properties do not survive it.
+    // 問題があれば管理機能だけを無効にし、チャネル自体の実行は続ける。
+    // 元のプロトタイプを継承したコピーを使えば、クラス型プラグインなどのメソッドを維持できる。
+    // getter だけで代入できないアクセサーは defineProperty で上書きする。
+    // コピーするのは列挙可能な自身の状態だけなので、ES の #private フィールドや列挙不可の自身のプロパティは引き継がれない。
     process.stderr.write(
       `[channel-registry] Invalid management metadata in "${label}" channel: ${error instanceof Error ? error.message : String(error)}\n`,
     );

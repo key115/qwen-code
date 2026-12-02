@@ -16,6 +16,13 @@
  * - Filtering of MCP servers by approval status
  * - Persistence of approval decisions to User scope settings
  */
+// プロジェクト単位の MCP サーバーの承認を管理する。
+// プロジェクト単位の読み込み元（Project の settings.json、Local の
+// settings.local.json、.mcp.json）に由来する MCP
+// サーバーは、接続前に利用者の明示的な承認を必要とする。このモジュールは以下を担当する。
+// - 承認状態（承認・拒否・保留）の判定
+// - 承認状態に応じた MCP サーバーの絞り込み
+// - User スコープの設定への承認結果の保存
 
 import type { MCPServerConfig } from '@qwen-code/core';
 import type { LoadedSettings } from '../settings.js';
@@ -33,6 +40,10 @@ export type ProjectMcpServerStatus = 'approved' | 'rejected' | 'pending';
  * 1. It appears in Project or Local scope but NOT in User scope, OR
  * 2. It comes from .mcp.json
  */
+// どのサーバー名がプロジェクト単位で、承認の対象となるかを判定する。
+// 次のいずれかに該当するサーバーをプロジェクト単位として扱う。
+// 1. Project または Local スコープにあり、User スコープにはない。
+// 2. .mcp.json から読み込んだサーバーである。
 export function getProjectMcpServerNames(
   loaded: LoadedSettings,
   mcpJsonServers?: Record<string, MCPServerConfig>,
@@ -48,6 +59,7 @@ export function getProjectMcpServerNames(
   );
 
   // Project scope servers not in User scope
+  // Project スコープにはあり、User スコープにはないサーバー。
   for (const name of Object.keys(projectServers)) {
     if (!userServerNamesNormalized.has(normalizeServerId(name))) {
       projectNames.add(normalizeServerId(name));
@@ -55,6 +67,7 @@ export function getProjectMcpServerNames(
   }
 
   // Local scope servers not in User scope
+  // Local スコープにはあり、User スコープにはないサーバー。
   for (const name of Object.keys(localServers)) {
     if (!userServerNamesNormalized.has(normalizeServerId(name))) {
       projectNames.add(normalizeServerId(name));
@@ -62,6 +75,7 @@ export function getProjectMcpServerNames(
   }
 
   // All .mcp.json servers
+  // .mcp.json のすべてのサーバー。
   if (mcpJsonServers) {
     for (const name of Object.keys(mcpJsonServers)) {
       projectNames.add(normalizeServerId(name));
@@ -74,6 +88,7 @@ export function getProjectMcpServerNames(
 /**
  * Determine the approval status of a single project-level MCP server.
  */
+// プロジェクト単位の MCP サーバー 1 件の承認状態を判定する。
 export function getProjectMcpServerStatus(
   serverName: string,
   mcpSettings: MergedSettings['mcp'],
@@ -81,6 +96,7 @@ export function getProjectMcpServerStatus(
   const normalizedName = normalizeServerId(serverName);
 
   // Check rejected list first
+  // まず拒否リストを確認する。
   if (
     mcpSettings?.disabledProjectMcpServers?.some(
       (name) => normalizeServerId(name) === normalizedName,
@@ -90,6 +106,7 @@ export function getProjectMcpServerStatus(
   }
 
   // Check approved list or enable-all flag
+  // 承認リストと一括有効化フラグを確認する。
   if (
     mcpSettings?.enableAllProjectMcpServers ||
     mcpSettings?.enabledProjectMcpServers?.some(
@@ -108,6 +125,9 @@ export function getProjectMcpServerStatus(
  *
  * In non-interactive mode, all non-rejected project servers are auto-approved.
  */
+// 承認状態に応じて MCP サーバーを絞り込む。`projectServerNames` に
+// 名前があるサーバーだけが承認の対象で、他のサーバーはそのまま通す。
+// 非対話モードでは、明示的に拒否されたものを除き、プロジェクトのサーバーをすべて自動承認する。
 export function filterMcpServersByApproval(
   mcpServers: Record<string, MCPServerConfig>,
   projectServerNames: Set<string>,
@@ -123,6 +143,7 @@ export function filterMcpServersByApproval(
   for (const [name, config] of Object.entries(mcpServers)) {
     if (!projectServerNames.has(normalizeServerId(name))) {
       // Not a project server — always approved (user-level)
+      // プロジェクトに由来しないユーザー単位のサーバーは常に承認する。
       approved[name] = config;
       continue;
     }
@@ -133,8 +154,10 @@ export function filterMcpServersByApproval(
       approved[name] = config;
     } else if (status === 'rejected') {
       // Rejected servers are excluded from both maps
+      // 拒否済みのサーバーは両方の対応表から除外する。
     } else {
       // Pending
+      // 承認待ち
       if (isNonInteractive) {
         approved[name] = config;
       } else {
@@ -151,6 +174,9 @@ export function filterMcpServersByApproval(
  * Adds to enabledProjectMcpServers and removes from disabledProjectMcpServers
  * in User scope.
  */
+// プロジェクトの特定の MCP サーバーを承認する。
+// User スコープの enabledProjectMcpServers に追加し、disabledProjectMcpServers
+// から取り除く。
 export function approveProjectMcpServer(
   serverName: string,
   loaded: CommandSettings,
@@ -186,6 +212,9 @@ export function approveProjectMcpServer(
  * Adds to disabledProjectMcpServers and removes from enabledProjectMcpServers
  * in User scope.
  */
+// プロジェクトの特定の MCP サーバーを拒否する。
+// User スコープの disabledProjectMcpServers に追加し、enabledProjectMcpServers
+// から取り除く。
 export function rejectProjectMcpServer(
   serverName: string,
   loaded: CommandSettings,
@@ -227,6 +256,8 @@ function stringArray(value: unknown): string[] {
  * Approve all project MCP servers (current and future).
  * Sets enableAllProjectMcpServers to true in User scope.
  */
+// 現在と今後のすべてのプロジェクト MCP サーバーを承認する。
+// User スコープの enableAllProjectMcpServers を true にする。
 export function approveAllProjectMcpServers(
   loaded: CommandSettings,
 ): boolean {
@@ -243,6 +274,10 @@ export function approveAllProjectMcpServers(
  * enableAllProjectMcpServers in User scope so that the user will be
  * re-prompted on next startup.
  */
+// プロジェクト単位の MCP サーバーについて、承認と拒否の選択をすべてリセットする。
+// User スコープの enabledProjectMcpServers、
+// disabledProjectMcpServers、enableAllProjectMcpServers を消去し、
+// 次の起動時に利用者に再度確認する。
 export function resetProjectMcpChoices(
   loaded: CommandSettings,
 ): boolean {

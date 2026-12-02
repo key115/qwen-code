@@ -7,6 +7,14 @@
 //! combo is a menu item's key equivalent, `hotkey` acts on that menu item
 //! through accessibility instead, or refuses when macOS keeps the item
 //! disabled in the background.
+//!
+//! 指定されたキーの組み合わせに対応するメニュー項目を探す。
+//!
+//! バックグラウンドのキーイベントはウィンドウのビューには届くが、アプリの
+//! メニューショートカットとしては処理されない（`input::keyboard::hotkey_no_auth` 参照）。
+//! TextEdit に背景から `cmd+s` を送ると「Pressed」と返るのに保存されない事例が報告された。
+//! キーの組み合わせがメニュー項目のショートカットであれば、`hotkey` はアクセシビリティ経由で
+//! その項目を操作する。macOS が背面で項目を無効にしている場合は操作を拒否する。
 
 use core_foundation::base::{CFRelease, CFTypeRef};
 
@@ -16,6 +24,8 @@ use crate::ax::bindings::{
 };
 
 /// `kAXMenuItemModifier*` bits of `AXMenuItemCmdModifiers`.
+///
+/// `AXMenuItemCmdModifiers` で各修飾キーを表す `kAXMenuItemModifier*` のビット。
 const MOD_SHIFT: i64 = 1 << 0;
 const MOD_OPTION: i64 = 1 << 1;
 const MOD_CONTROL: i64 = 1 << 2;
@@ -23,15 +33,22 @@ const MOD_NO_COMMAND: i64 = 1 << 3;
 
 /// Upper bound on menu items read per lookup, so a huge dynamic menu cannot
 /// stall the call.
+///
+/// 大きな動的メニューがあっても呼び出しが止まらないよう、
+/// 1回の検索で読むメニュー項目数に上限を設ける。
 const MAX_ITEMS: usize = 2000;
 
 /// A hotkey as a menu key equivalent compares it.
+///
+/// メニューショートカットとの照合に使うホットキーの表現。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Combo {
     shift: bool,
     option: bool,
     control: bool,
     /// The uppercase character of the base key.
+    ///
+    /// 修飾キーを除く基本キーの大文字。
     character: String,
 }
 
@@ -39,6 +56,9 @@ impl Combo {
     /// A combo with Command and one printable base key; `None` for anything
     /// else (no Command, a named key such as `return`), which keeps today's
     /// key-event route.
+    ///
+    /// Command と1つの印字可能な基本キーの組み合わせ。それ以外（Command を含まないもの
+    /// や `return` のように名前で指定するキー）は `None` とし、従来のキーイベント経路を維持する。
     pub(super) fn parse(modifiers: &[String], key: &str) -> Option<Self> {
         let mut cmd = false;
         let mut combo = Combo {
@@ -69,6 +89,9 @@ impl Combo {
 
     /// Whether a menu item with this `AXMenuItemCmdChar` and
     /// `AXMenuItemCmdModifiers` fires on this combo.
+    ///
+    /// この `AXMenuItemCmdChar` と `AXMenuItemCmdModifiers` を
+    /// 持つメニュー項目が、指定されたキーの組み合わせで実行されるかどうか。
     fn matches(&self, cmd_char: &str, modifiers: i64) -> bool {
         modifiers & MOD_NO_COMMAND == 0
             && cmd_char.to_uppercase() == self.character
@@ -79,9 +102,13 @@ impl Combo {
 }
 
 /// A menu item found for a combo.
+///
+/// 指定したキーの組み合わせに対応するメニュー項目。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct MenuMatch {
     /// Titles from the menu bar item down to the item.
+    ///
+    /// メニューバーの項目から該当する項目までのタイトルの並び。
     pub path: Vec<String>,
     pub enabled: bool,
     combo: Combo,
@@ -90,6 +117,10 @@ pub(super) struct MenuMatch {
 /// Find the item in `pid`'s menu bar whose key equivalent is `combo`. An
 /// enabled match wins over a disabled one with the same equivalent. The
 /// Apple menu is skipped: its commands belong to the system.
+///
+/// `pid` のメニューバーから、ショートカットが `combo` の項目を探す。
+/// 同じ組み合わせの有効な項目と無効な項目があれば、有効な方を優先する。
+/// Apple メニューのコマンドはシステムに属するので探索対象から除く。
 pub(super) fn find(pid: i32, combo: &Combo) -> Option<MenuMatch> {
     unsafe {
         let app = AXUIElementCreateApplication(pid);
@@ -119,6 +150,9 @@ pub(super) fn find(pid: i32, combo: &Combo) -> Option<MenuMatch> {
 
 /// The items under a menu bar item or submenu item (through the untitled
 /// `AXMenu` container AppKit puts between them).
+///
+/// メニューバー項目またはサブメニュー項目の下位にある項目を返す。
+/// AppKit がその間に挟むタイトルのない `AXMenu` コンテナを経由する。
 unsafe fn semantic_items(parent: AXUIElementRef) -> Vec<AXUIElementRef> {
     let mut out = Vec::new();
     for child in copy_children(parent) {

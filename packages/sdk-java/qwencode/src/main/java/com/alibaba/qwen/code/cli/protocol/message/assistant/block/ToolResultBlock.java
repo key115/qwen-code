@@ -7,6 +7,9 @@ import com.alibaba.qwen.code.cli.protocol.data.AssistantContent.ToolResultAssist
 /**
  * Represents a tool result content block.
  *
+ *
+ * 日本語
+ * ツールの実行結果を格納するコンテンツブロックを表す。
  * @author skyfire
  * @version $Id: 0.0.1
  */
@@ -14,18 +17,27 @@ import com.alibaba.qwen.code.cli.protocol.data.AssistantContent.ToolResultAssist
 public class ToolResultBlock extends ContentBlock<String> implements ToolResultAssistantContent {
     /**
      * The tool use ID.
+     *
+     * 日本語
+     * ツール呼び出し ID。
      */
     @JSONField(name = "tool_use_id")
     private String toolUseId;
 
     /**
      * The result content.
+     *
+     * 日本語
+     * 実行結果の内容。
      */
     @JSONField(name = "content")
     private String content;
 
     /**
      * Whether the result is an error.
+     *
+     * 日本語
+     * 実行結果がエラーかどうか。
      */
     @JSONField(name = "is_error")
     private Boolean isError;
@@ -33,7 +45,12 @@ public class ToolResultBlock extends ContentBlock<String> implements ToolResultA
     /**
      * Gets the tool use ID.
      *
+     *
+     * 日本語
+     * ツール呼び出し IDを取得する。
      * @return The tool use ID
+     *
+     * ツール呼び出し ID
      */
     public String getToolUseId() {
         return toolUseId;
@@ -42,7 +59,12 @@ public class ToolResultBlock extends ContentBlock<String> implements ToolResultA
     /**
      * Sets the tool use ID.
      *
+     *
+     * 日本語
+     * ツール呼び出し IDを設定する。
      * @param toolUseId The tool use ID
+     *
+     * ツール呼び出し ID
      */
     public void setToolUseId(String toolUseId) {
         this.toolUseId = toolUseId;
@@ -51,7 +73,12 @@ public class ToolResultBlock extends ContentBlock<String> implements ToolResultA
     /**
      * Gets the result content.
      *
+     *
+     * 日本語
+     * 実行結果の内容を取得する。
      * @return The result content
+     *
+     * 実行結果の内容
      */
     public String getContent() {
         return content;
@@ -60,7 +87,12 @@ public class ToolResultBlock extends ContentBlock<String> implements ToolResultA
     /**
      * Sets the result content.
      *
+     *
+     * 日本語
+     * 実行結果の内容を設定する。
      * @param content The result content
+     *
+     * 実行結果の内容
      */
     public void setContent(String content) {
         this.content = content;
@@ -69,7 +101,12 @@ public class ToolResultBlock extends ContentBlock<String> implements ToolResultA
     /**
      * Gets whether the result is an error.
      *
+     *
+     * 日本語
+     * 実行結果がエラーかどうかを取得する。
      * @return Whether the result is an error
+     *
+     * 実行結果がエラーかどうか
      */
     public Boolean getIsError() {
         return isError;
@@ -78,7 +115,12 @@ public class ToolResultBlock extends ContentBlock<String> implements ToolResultA
     /**
      * Sets whether the result is an error.
      *
+     *
+     * 日本語
+     * 実行結果がエラーかどうかを設定する。
      * @param isError Whether the result is an error
+     *
+     * 実行結果がエラーかどうか
      */
     public void setIsError(Boolean isError) {
         this.isError = isError;

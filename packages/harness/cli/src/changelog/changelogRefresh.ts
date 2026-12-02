@@ -15,6 +15,9 @@ import { fetchChangelogForLocale, getChangelogUrl } from './changelogFetch.js';
  * the UI renders in (and again whenever that changes), and refresh it after
  * each successful CLI update. Returns a function that stops following.
  */
+// TUI の表示言語で変更履歴を取得し、
+// 言語が変わるたびに取得し直す。CLI が更新に成功した
+// ときにも更新する。購読を終了する関数を返す。
 export function startChangelogRefresh(
   getUrl: typeof getChangelogUrl = getChangelogUrl,
 ): () => void {

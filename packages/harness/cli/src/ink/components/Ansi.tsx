@@ -18,6 +18,9 @@
  * powers the terminal screen buffer) to produce semantic actions, then maps
  * each styled text span to an Ink <Text> element with the appropriate props.
  */
+// Ansi は ANSI エスケープシーケンスを解析し、装飾付きの Ink の Text ノードに変換する。
+// ユーザー指定のステータス行スクリプトなどが返す整形済みの ANSI 文字列で、色、太字、淡色、斜体などを Ink 内に表示したい場合に使う。
+// 内部では端末の画面バッファーと同じ termio パーサーで操作に変換し、各書式区間を対応するプロパティの Text 要素にする。
 
 import React, { memo } from 'react';
 import Text from './Text.js';
@@ -30,10 +33,12 @@ import type {
 } from '../termio/types.js';
 
 // ─── Types ───────────────────────────────────────────────────────────────────
+// ─── 型 ───────────────────────────────────────────────────────────────────
 
 type AnsiProps = {
   children: string;
   /** When true, force all text to be rendered with dim styling. */
+  // true のときは、すべてのテキストを強制的に淡色で描画する。
   dimColor?: boolean;
 };
 
@@ -54,6 +59,7 @@ type Span = {
 };
 
 // ─── Named-color mapping (termio → Ink Color) ───────────────────────────────
+// termio の色名と Ink の色の対応。
 
 const NAMED_COLOR_MAP: Record<NamedColor, Color> = {
   black: 'ansi:black',
@@ -75,6 +81,7 @@ const NAMED_COLOR_MAP: Record<NamedColor, Color> = {
 };
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
+// ─── 補助関数 ─────────────────────────────────────────────────────────────────
 
 function colorToString(color: TermioColor): Color | undefined {
   switch (color.type) {
@@ -133,6 +140,7 @@ function hasAnyProps(props: SpanProps): boolean {
 /**
  * Parse an ANSI string into spans using the termio parser.
  */
+// termio パーサーで ANSI 文字列を書式区間に分ける。
 function parseToSpans(input: string): Span[] {
   const parser = new Parser();
   const actions = parser.feed(input);
@@ -146,6 +154,7 @@ function parseToSpans(input: string): Span[] {
       const props = textStyleToSpanProps(action.style);
 
       // Try to merge with previous span if props match
+      // プロパティが同じなら直前の区間との結合を試す。
       const lastSpan = spans[spans.length - 1];
       if (lastSpan && propsEqual(lastSpan.props, props)) {
         lastSpan.text += text;
@@ -155,12 +164,15 @@ function parseToSpans(input: string): Span[] {
     }
     // Ignore cursor, erase, scroll, mode, link and other actions — we only
     // care about styled text output.
+    // 対象は書式付きのテキスト出力だけなので、カーソル、消去、スクロール、モード、リンクなどの操作は無視する。
   }
 
   return spans;
 }
 
 // ─── StyledText (handles bold/dim mutual exclusivity) ────────────────────────
+// StyledText。
+// 太字と淡色の排他を扱う。
 
 function StyledText({
   bold,
@@ -186,11 +198,14 @@ function StyledText({
 }
 
 // ─── <Ansi> component ────────────────────────────────────────────────────────
+// Ansi コンポーネント。
 
 /**
  * Parses ANSI escape codes in `children` and renders them as styled Ink <Text>
  * nodes.  Memoized to prevent unnecessary re-renders.
  */
+// children に含まれる ANSI エスケープコードを解析して装飾付きの Ink の Text ノードを描く。
+// 不要な再描画を避けるためメモ化する。
 export const Ansi = memo(function Ansi({
   children,
   dimColor,
@@ -214,6 +229,7 @@ export const Ansi = memo(function Ansi({
   }
 
   // Fast path: single unstyled span — just render plain text.
+  // 装飾のない区間が一つだけなら、プレーンテキストを直接表示する。
   if (spans.length === 1 && !hasAnyProps(spans[0]!.props)) {
     return dimColor ? (
       <Text dim>{spans[0]!.text}</Text>

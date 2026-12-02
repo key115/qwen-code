@@ -44,6 +44,11 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
  * (agent_id, revision, digest), compiles its approval mode and tool profile
  * into the Session's columns, refuses content that cannot take effect, and
  * replays without re-resolving. The built-in qwen-code path is unchanged.
+ *
+ * D8b、D8c-1 のセッション受付。保存した AgentDefinition のリビジョンで agent_id、revision、
+ * digest を固定し、承認モードとツールプロファイルをセッションの列に反映する。適用できない内容は
+ * 拒否し、再実行時は定義を再解決しない。組み込みの qwen-code を使う経路の動作は従来どおりで
+ * ある。
  */
 @SpringBootTest(properties = {
         "spring.datasource.url=jdbc:h2:mem:managed-agent-definition-admission;"
@@ -374,6 +379,8 @@ class ManagedAgentDefinitionAdmissionTest {
                 String.class, tenant, sessionId)).isEqualTo(digest);
         // A second revision supersedes nothing already pinned. The update
         // keeps the bound-compatible shape and flips the approval mode.
+        // 2 番目のリビジョンは、すでに固定したものに影響しない。更新は既存の関連付けと互換性のある形を保
+        // ち、承認モードを切り替える。
         define(tenant, "update", agentId, """
                 {"model":{},"instructions":"",
                  "tools":[{"type":"hosted_profile",
@@ -416,6 +423,8 @@ class ManagedAgentDefinitionAdmissionTest {
                 .andReturn().getResponse().getContentAsString();
         // The replay returns the original Session, pinned revision included;
         // background snapshot progress is not part of the receipt.
+        // 再実行では、固定したリビジョンを含め最初のセッションを返す。バックグラウンドで進む
+        // スナップショットの状態は受領記録に含まれない。
         JsonNode replayedJson = mapper.readTree(replayed);
         assertThat(replayedJson.get("id")).isEqualTo(firstJson.get("id"));
         assertThat(replayedJson.get("agent_digest"))
@@ -439,6 +448,7 @@ class ManagedAgentDefinitionAdmissionTest {
                 .andExpect(status().isNotFound())
                 .andExpect(jsonPath("$.error.code").value("agent_not_found"));
         // Another tenant cannot resolve the same definition.
+        // 他のテナントから同じ定義を解決することはできない。
         String other = tenant();
         register(other, "ws-a", "storage-a");
         grant(other, "ws-a", "actor", true);
@@ -511,6 +521,7 @@ class ManagedAgentDefinitionAdmissionTest {
                         .value("agent_definition_unsupported"))
                 .andExpect(jsonPath("$.error.field").value("tools"));
         // The same definition is admitted without a Workspace.
+        // ワークスペースなしでも同じ定義を受け付ける。
         mvc.perform(post("/v1/agents/sessions")
                         .header(TenantContextFilter.HEADER, tenant)
                         .header("Idempotency-Key", "model-only")
@@ -557,6 +568,7 @@ class ManagedAgentDefinitionAdmissionTest {
         assertThat(service.getWebShellSession(tenant, "actor", sessionId)
                 .capabilities().workspaceTurns()).isTrue();
         // The dispatch is refused only by the unavailable Harness.
+        // ディスパッチが拒否される理由は Harness を利用できないことだけである。
         assertThatThrownBy(() -> service.submitTurn(tenant, "actor", "later",
                 sessionId, List.of(new InputBlock("text", "go"))))
                 .isInstanceOfSatisfying(ManagedAgentException.class, error ->

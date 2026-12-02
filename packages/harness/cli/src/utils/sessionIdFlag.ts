@@ -58,6 +58,7 @@ export function getSessionIdUsageError(
   }
 
   // sessionId is guaranteed defined after usesLocalTranscriptSessionId
+  // usesLocalTranscriptSessionId の後では sessionId は必ず定義されている。
   const sessionId = argv.sessionId!;
 
   if ((argv.continue || argv.resume !== undefined) && !argv.forkSession) {
@@ -80,6 +81,7 @@ export async function getSessionIdAvailabilityError(
   }
 
   // sessionId is guaranteed defined after usesLocalTranscriptSessionId
+  // usesLocalTranscriptSessionId の後では sessionId は必ず定義されている。
   const sessionId = argv.sessionId!;
   const transcriptPath = getSessionTranscriptPath(projectRoot, sessionId);
   try {

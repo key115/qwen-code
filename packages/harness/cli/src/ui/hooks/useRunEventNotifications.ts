@@ -149,6 +149,7 @@ export function useRunEventNotifications({
     }
 
     // Terminal notification — gated by enableNotifications
+    // 端末への通知は enableNotifications が有効な場合に限る。
     if (notificationsEnabled) {
       void notifyViaTerminal(
         true,
@@ -160,6 +161,7 @@ export function useRunEventNotifications({
     }
 
     // Notification hook — always fire, not gated by enableNotifications
+    // 通知フックは enableNotifications の値にかかわらず毎回実行する。
     void config
       ?.getHookSystem()
       ?.fireNotificationEvent(

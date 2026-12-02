@@ -12,6 +12,9 @@ function realPath(value: string): string {
   // Match the filesystem-touch guard: vouched local device/WSL paths are
   // local, while UNC, unvouched device namespaces, NT objects and autofs
   // host paths must never trigger a network probe during a trust check.
+  // ファイルシステムに触れる前の判定とそろえる。ローカルと確認できたデバイス／WSL パス
+  // だけをローカルとして扱い、UNC、未確認のデバイス名前空間、NT オブジェクト、
+  // autofs のホストパスに対しては、信頼判定中にネットワークの問い合わせを行わない。
   const localMount =
     /^[\\/]{2}[?.][\\/][A-Za-z]:(?:[\\/].*)?$/.test(value) ||
     /^[\\/]{2}[?.][\\/]volume\{[^}]*\}(?:[\\/]|$)/i.test(value) ||
@@ -57,6 +60,7 @@ export function isProjectTrusted(
 }
 
 /** Directory identity for the HOME guard, including symlinks and platform casing. */
+// HOME を除外する判定に使うディレクトリの識別情報。シンボリックリンクとプラットフォームごとの大文字小文字の扱いも考慮する。
 export function isSameSettingsDirectory(left: string, right: string): boolean {
   const normalize = (value: string) => {
     const result = resolve(realPath(value)).replace(/\\/g, '/');

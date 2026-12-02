@@ -19,6 +19,11 @@ import {
  * `runModelRound`. The host's `onModelEvent` fires inside that call, in stream
  * order, exactly as in the procedural loop. Writes only the round's model
  * slot, then reports `llm.settled`.
+ *
+ * 日本語
+ * llm.request ごとに、既存の runModelRound を呼び出してモデルのラウンドを1回実行します。
+ * ホストの onModelEvent は手続き型ループと同様に、この呼び出し内でストリームの順序どおりに発火します。
+ * ラウンドのモデル用の状態だけを書き込み、llm.settled を通知します。
  */
 export class LlmHandler {
   constructor(
@@ -58,6 +63,9 @@ export class LlmHandler {
       isFinished,
     );
     // A late round (the run already moved on or finished) writes nothing.
+    //
+    // 日本語
+    // すでに次へ進んだか終了した実行には、遅れて完了したラウンドの状態を書き込みません。
     if (isFinished() || state.round !== round) return;
     state.model = { turn, calls, stop };
     publishFor(this.bus, state, 'llm.settled', { round }, round);

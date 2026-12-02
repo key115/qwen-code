@@ -168,6 +168,7 @@ function isRunProtected(runId: string, protectedRunIds: Set<string>): boolean {
   }
 
   // DiagnosticLogger appends "-p<PID>" to both run and segment names.
+  // DiagnosticLogger は実行名とセグメント名の両方に "-p<PID>" を付ける。
   const match = runId.match(/-p(\d+)$/);
   const pid = match ? Number(match[1]) : undefined;
   if (pid === undefined || !Number.isInteger(pid) || pid <= 0 || pid > 0x7fffffff) {
@@ -179,12 +180,15 @@ function isRunProtected(runId: string, protectedRunIds: Set<string>): boolean {
   } catch (error) {
     // Only ESRCH confirms exit. Permission/inspection failures must not
     // cause deletion of logs that may still have an active writer.
+    // 終了を確認できるのは ESRCH の場合だけ。権限不足や状態を
+    // 調べられないことを理由に、まだ書き込み中かもしれないログを削除しない。
     if (isNodeError(error) && error.code === 'ESRCH') {
       return false;
     }
   }
 
   // PID reuse can retain an old run longer; prefer that to deleting live logs.
+  // PID の再利用によって古い実行のログが長く残る場合があるが、動作中のログを削除するより安全。
   protectedRunIds.add(runId);
   return true;
 }

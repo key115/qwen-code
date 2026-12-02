@@ -55,6 +55,11 @@ import java.util.regex.Pattern;
  * response is replayed by Idempotency-Key. Reads answer from the
  * ledger alone. See docs/design/2026-10-07-managed-automation-runtime.md,
  * decisions 11 and 12.
+ *
+ * H6b の制御プレーンの自動処理サービス。公開 API の変更要求を対象 Session の Hosted Harness
+ * に中継する。定義のリビジョンとその SQL 投影、または手動実行をコミットする権限は Harness
+ * にある。応答は Idempotency-Key を使って再生する。読み取りには台帳だけで応答する。
+ * docs/design/2026-10-07-managed-automation-runtime.md の決定事項11、12を参照。
  */
 @Service
 public class ManagedAutomationService {
@@ -74,7 +79,7 @@ public class ManagedAutomationService {
     private final ManagedAgentSettings.Automation settings;
     private final boolean sessionStoreEnabled;
     private final Supplier<Long> clock;
-    /** The lease this instance holds a definition under for a manual run. */
+    /** The lease this instance holds a definition under for a manual run. （手動実行のためにこのインスタンスが定義に対して保持するリース。） */
     private final String owner = "automation-api-" + UUID.randomUUID();
 
     @Autowired
@@ -111,6 +116,7 @@ public class ManagedAutomationService {
     }
 
     // --- mutations ---
+    // 変更操作
 
     public Result<PublicAutomation> create(String tenantId, String actorId,
             String idempotencyKey, AutomationDefinitionRequest request) {
@@ -139,6 +145,10 @@ public class ManagedAutomationService {
         // against the durable mirror first: the key having landed on
         // another Session is a conflict, never a relay that would mint a
         // second definition the mirror then shadows.
+        // 定義 ID はキーから導出する。同じキーで作成済みの定義を再試行しても件数は増えず、同じ操作を再
+        // 実行するので、自身が消費した容量が自身の復旧を拒むことはない。識別子の範囲はテナント、
+        // ジャーナルの範囲は Session である。行を失った場合はまず永続ミラーを確認し、同じキーが別の
+        // Session に確定済みなら競合とする。2つ目の定義を中継で作成してミラーの裏に隠れる事態を避ける。
         String scheduleId = scheduleIdFor(tenantId, idempotencyKey);
         Optional<ScheduleRow> landed = ledger.findSchedule(tenantId,
                 scheduleId);
@@ -159,6 +169,9 @@ public class ManagedAutomationService {
         // from here on, so a lost answer or a concurrent request under
         // the same key meets this binding instead of committing twice. A
         // claim already held by the identical request is its own redrive.
+        // 副作用が生じる前に識別子の処理権を確保する。ここから行は永続化済みなので、応答を失った場合も
+        // 同じキーの同時要求も既存の結び付けを参照し、二重コミットしない。同一要求がすでに処理権を保持し
+        // ている場合は自身の再試行である。
         boolean claimed = ledger.claimCommand(session.sessionId(), new CommandRow(tenantId,
                 idempotencyKey, actorId, requestDigest, scheduleId, ""),
                 clock.get());
@@ -209,6 +222,8 @@ public class ManagedAutomationService {
         requireEnabled();
         // Claim before the relay, as create does: the row binds this
         // request before its side effect, and only this digest settles it.
+        // 作成時と同様に、中継前に処理権を確保する。副作用の前に行をこの要求に結び付け、同じダイジェスト
+        // の要求だけが結果を確定できる。
         boolean claimed = ledger.claimCommand(session.sessionId(), new CommandRow(tenantId,
                 idempotencyKey, actorId, requestDigest, automationId, ""),
                 clock.get());
@@ -253,6 +268,10 @@ public class ManagedAutomationService {
             // be relayed to again, so the local retire stands as the
             // fallback — otherwise nothing could ever retire it and
             // every due slot would write a skipped occurrence forever.
+            // 設計の決定事項9。Session に到達できる間は Harness が終端リビジョンをコミットする。Session
+            // が閉鎖またはアーカイブされ ACTIVE でなくなった定義には再び中継できないため、ローカルでの廃止
+            // を代替経路とする。これがなければ定義を廃止できず、以後の全実行枠にスキップを延々と記録する
+            // ことになる。
             if (!"session_not_active".equals(error.getCode())) {
                 throw error;
             }
@@ -261,6 +280,8 @@ public class ManagedAutomationService {
         requireEnabled();
         // The same pre-relay claim create uses: a late or re-driven
         // request meets the binding, and only the owner settles it.
+        // 作成と同じく中継前に処理権を確保する。遅れて到着した要求や再試行はこの結び付けを参照し、
+        // 所有者だけが確定できる。
         boolean claimed = ledger.claimCommand(row.sessionId(), new CommandRow(tenantId,
                 idempotencyKey, actorId, requestDigest, automationId, ""),
                 clock.get());
@@ -274,6 +295,7 @@ public class ManagedAutomationService {
         }
         if (!AutomationLedgerStore.STATE_LIVE.equals(row.state())) {
             // Retiring a retired definition is its own replay.
+            // 廃止済みの定義に対する廃止要求は、同じ操作の再生に当たる。
             PublicAutomation already = publicAutomation(row);
             remember(tenantId, actorId, idempotencyKey, requestDigest,
                     automationId, already);
@@ -283,6 +305,8 @@ public class ManagedAutomationService {
             // The local retire: the same terminal mirror, so no due slot
             // of this definition is decided again; a reconcile that
             // reaches the Session later finishes the journal side.
+            // ローカルでの廃止でもミラーを同じ終端状態に移し、この定義の枠を再び判定しないようにする。
+            // 後で Session に到達できた際の照合でジャーナル側も完了する。
             ledger.retire(tenantId, automationId, clock.get());
             PublicAutomation retired = publicAutomation(ledger
                     .findSchedule(tenantId, automationId).orElseThrow());
@@ -310,6 +334,12 @@ public class ManagedAutomationService {
      * bound Session's creator. Unlike the public retire this is ungated
      * (design decision 2): an operator can retire what the gate stopped. The
      * not-ACTIVE local fallback and the claim/replay discipline are inherited.
+     *
+     * 内部の書き込み主体のバインディングを使う経路向けに、Session 単位で定義を廃止する。
+     * 認可対象はその Session だけなので、別の Session の定義は副作用が生じる前に 404 とし、
+     * 操作主体には対象 Session の作成者を使う。公開の廃止経路と異なりゲートを適用せず（決定事項2）、
+     * ゲートが停止した対象も運用者が廃止できる。非 ACTIVE 時のローカル代替経路と、処理権取得・再生の
+     * 規則は共通である。
      */
     public Result<PublicAutomation> retireSession(String tenantId,
             String sessionId, String actorId, String automationId,
@@ -322,6 +352,8 @@ public class ManagedAutomationService {
         // Verify the definition belongs to the bound Session before answering
         // a replay (design decision 2): a foreign Session must not receive the
         // committed record even when it presents the same idempotency key.
+        // 再生に応答する前に、定義がバインディングで指定された Session に属することを確認する（決定事項
+        // 2）。同じ冪等性キーを提示しても、別の Session にはコミット済みの記録を返さない。
         ScheduleRow row = ledger.findSchedule(tenantId, automationId)
                 .orElseThrow(() -> new ManagedAgentException(404,
                         "automation_not_found",
@@ -386,6 +418,9 @@ public class ManagedAutomationService {
      * A manual run: the Idempotency-Key is the occurrence, so a retry meets
      * the same run; the overlap policy applies as it does to a scheduled
      * occurrence, and the ledger row is durable before the Harness fires.
+     *
+     * 手動実行のオカレンスは Idempotency-Key で識別するので、再試行でも同じ実行を参照する。
+     * 定期実行と同じ重複ポリシーを適用し、Harness が起動する前に台帳の行を永続化する。
      */
     public Result<PublicAutomationRun> run(String tenantId, String actorId,
             String automationId, String idempotencyKey) {
@@ -400,6 +435,8 @@ public class ManagedAutomationService {
         // The decision and the fire run under the definition's lease, as
         // the scanner's do: the overlap count and the occurrence row are
         // taken by one holder at a time.
+        // スキャナーと同じく、定義のリースを保持して判定と起動を行う。重複実行の集計とオカレンス行を
+        // 一度に扱える所有者は1つだけである。
         long fence = claimForManualRun(tenantId, automationId);
         boolean replayed;
         try {
@@ -438,6 +475,9 @@ public class ManagedAutomationService {
                     // is spent, a retry inside the window must not spend
                     // another one or move the scanner's schedule; the
                     // scanner owns the next fire when the delay lapses.
+                    // 失敗後に同じキーで初めて再試行するときは処理を再実行し、応答消失から復旧できるように
+                    // する。その試行を使い切った後は、待機期間内に再要求されてもさらに試行を消費したり
+                    // スキャナーの実行予定をずらしたりしない。待機期間後の次の起動はスキャナーが担う。
                     throw deferred(occurrence);
                 }
                 try {
@@ -445,12 +485,16 @@ public class ManagedAutomationService {
                 } catch (RuntimeException error) {
                     // The claim is durable and re-driven by the scanner
                     // with backoff; the same key answers it once known.
+                    // 処理権は永続化され、スキャナーがバックオフして再試行する。結果が確定すれば同じキーで取得
+                    // できる。
                     scanner.defer(held, occurrence, owner, fence, error,
                             clock.get());
                     throw unobtained(error);
                 }
                 // A definitive route refusal settles the decision as
                 // skipped under the claim: the first attempt is told so.
+                // 経路から確定的な拒否が返ったら、処理権の下でスキップと確定し、初回の呼び出しにもその結果を
+                // 伝える。
                 var settled = ledger.findOccurrence(tenantId, automationId,
                         occurrenceKey).orElse(occurrence);
                 if (AutomationLedgerStore.OUTCOME_SKIPPED.equals(settled.outcome())) {
@@ -468,6 +512,7 @@ public class ManagedAutomationService {
     }
 
     // --- reads ---
+    // 読み取り
 
     public PublicAutomation get(String tenantId, String actorId,
             String automationId) {
@@ -505,6 +550,11 @@ public class ManagedAutomationService {
      * definitions (filtered before the page limit), not the creator's
      * Workspace-wide reach. Ungated, like the public list. The page size is
      * chosen by the caller to cover the per-Session capacity in one page.
+     *
+     * 内部の書き込み主体のバインディング用に Session 単位で一覧を返す。許可対象はこの Session
+     * のため、作成者がアクセスできる Workspace 全体ではなく、この Session の定義に絞ってからページ
+     * 件数を適用する。公開一覧と同じくゲートは適用しない。呼び出し元は Session あたりの上限を1ページ
+     * で収められる件数を選ぶ。
      */
     public PublicList<PublicAutomation> listSession(String tenantId,
             String sessionId, String cursor, int limit) {
@@ -552,6 +602,7 @@ public class ManagedAutomationService {
     }
 
     // --- the Harness relay ---
+    // Harness への中継
 
     private Map<String, Object> define(SessionRecord session, String actorId,
             String scheduleId, Map<String, Object> definition,
@@ -574,6 +625,11 @@ public class ManagedAutomationService {
      * verdicts all evaluate mutable state shared across the key's
      * attempts, so a refused early attempt can never dissolve the
      * binding its successful sibling owns.
+     *
+     * 同じキーの別の試行で変化する状態に依存せず、要求だけで決まる拒否。モードのゲートは定義の
+     * sessionMode とデプロイで許可されるモードから他の処理の前に決まり、毎回同じ結果になるので該当
+     * する。容量、存在、バインディング、リビジョン、終端状態は各試行が共有する可変状態である。
+     * 先行試行が拒否されても、同じキーで成功した別の試行が保持する結び付けを解除してはならない。
      */
     private static final Set<String> PRE_COMMIT_REFUSALS = Set.of(
             "automation_mode_disabled", "automation_gate_unsupported",
@@ -586,6 +642,11 @@ public class ManagedAutomationService {
      * of burning the key on the caller's request. Every other answer
      * keeps the binding: releasing on an unproven one would orphan
      * exactly the definition the claim protects.
+     *
+     * 処理権を確保した変更要求を中継する。PRE_COMMIT_REFUSALS は、コミットに至る前の業務検証で判定
+     * できる拒否を集めたもの。この場合だけ処理権を返し、呼び出し元の要求にキーを使い切らない。
+     * それ以外の応答では結び付けを維持する。結果を証明できないまま解除すると、まさにその処理権で保護
+     * している定義が孤立する。
      */
     private Map<String, Object> relayClaimed(String tenantId,
             String idempotencyKey, String requestDigest, String actorId,
@@ -601,7 +662,7 @@ public class ManagedAutomationService {
         }
     }
 
-    /** The operation answer's replay mark, carried through to the caller. */
+    /** The operation answer's replay mark, carried through to the caller. （操作の応答に付いた再生済みの印を、呼び出し元まで伝える。） */
     private static boolean replayed(Map<String, Object> answer) {
         return Boolean.TRUE.equals(answer.get("replayed"));
     }
@@ -615,7 +676,7 @@ public class ManagedAutomationService {
         }
     }
 
-    /** The answer to an operation whose outcome the Harness did not settle. */
+    /** The answer to an operation whose outcome the Harness did not settle. （Harness が結果を確定しなかった操作に対する応答。） */
     private static RuntimeException unobtained(RuntimeException error) {
         if (error instanceof HarnessHttpFailure refusal) {
             return translate(refusal);
@@ -636,6 +697,9 @@ public class ManagedAutomationService {
     /**
      * Takes the definition's lease for one manual run, waiting out a
      * scanner tick that holds it; a lease that stays held answers busy.
+     *
+     * 1回の手動実行のために定義のリースを取得する。スキャナーが保持していればその周期が終わるのを
+     * 待ち、それでも取得できなければビジーと応答する。
      */
     private long claimForManualRun(String tenantId, String automationId) {
         for (int attempt = 0; attempt < 40; attempt++) {
@@ -656,7 +720,9 @@ public class ManagedAutomationService {
                 "The automation is being scanned; retry.");
     }
 
-    /** A Harness answer is visible only after its authoritative projection committed. */
+    /** A Harness answer is visible only after its authoritative projection committed.
+     * Harness の応答を公開するのは、正となる投影をコミットした後だけである。
+     */
     private PublicAutomation committedDefinition(SessionRecord session,
             Map<String, Object> answer) {
         JsonNode schedule = mapper.valueToTree(answer.get("schedule"));
@@ -679,6 +745,9 @@ public class ManagedAutomationService {
             // newer truth, but the remembered result is the operation's
             // own committed one, or a later replay answers with another
             // request's revision.
+            // ミラーがすでに追跡しているリビジョンより前にコミットされた操作の応答を再生する。
+            // 台帳行は新しい状態を維持するが、保存する応答には操作自身のコミット結果を使う。
+            // さもないと後の再生で別の要求のリビジョンを返してしまう。
             return new PublicAutomation(
                     schedule.required("scheduleId").asText(),
                     "agent.automation", session.sessionId(),
@@ -702,6 +771,7 @@ public class ManagedAutomationService {
     }
 
     // --- helpers ---
+    // 補助処理
 
     private Map<String, Object> definition(AutomationDefinitionRequest request,
             boolean create) {
@@ -722,6 +792,8 @@ public class ManagedAutomationService {
         // An explicit null clears a committed gate; a command is checked here
         // for the shape the mirror column and the record contract bound, and
         // by the Harness for the scheduled-task gate's rule on backgrounding.
+        // 明示的な null はコミット済みゲートを解除する。コマンドはここでミラーの列と記録契約が定める形式
+        // を検証し、スケジュールタスクのゲートが定めるバックグラウンド実行の規則は Harness が検証する。
         if (request.gate() != null) {
             if (request.gate().isNull()) {
                 definition.put("gate", null);
@@ -772,6 +844,9 @@ public class ManagedAutomationService {
             // contract share (cron VARCHAR(400), OpenAPI maxLength 400):
             // a valid-but-longer cron would commit a definition this
             // control plane can never mirror, list, fire or retire.
+            // ミラーの列と公開契約で同じ上限を定める（cron は VARCHAR(400)、OpenAPI の maxLength は
+            // 400）。文法上有効でもそれを超える cron を許せば、制御プレーンがミラーに反映できず、
+            // 列挙・起動・廃止もできない定義をコミットしてしまう。
             if (request.cron().getBytes(StandardCharsets.UTF_8).length
                     > 400) {
                 throw new ManagedAgentException(400,
@@ -811,6 +886,8 @@ public class ManagedAutomationService {
         // The hosted Session store is where the committed records the
         // scanner reads and the overlap count joins on live; without it a
         // fired run would never be seen to end.
+        // スキャナーが読み、重複件数の集計で結合するコミット済みの記録は、ホストされた Session
+        // ストアにある。これがなければ起動した実行の終了を観測できない。
         if (!settings.isEnabled() || !sessionStoreEnabled) {
             throw new ManagedAgentException(409,
                     "automation_unavailable",
@@ -845,6 +922,10 @@ public class ManagedAutomationService {
      * created, active, and in a Workspace the caller may create in — the
      * rule later Turns and cwd changes apply. Invisibility first: a caller
      * without read access learns only 404.
+     *
+     * 対象は Workspace に結び付いた、呼び出し元が作成したアクティブな Session で、その呼び出し元が
+     * 対象 Workspace で作成権限を持つ必要がある。後続の Turn や cwd の変更と同じ規則である。
+     * 最初に可視性を確認し、読み取り権限がなければ 404 だけを返す。
      */
     private SessionRecord requireCreatorSession(String tenantId,
             String actorId, String sessionId) {
@@ -862,6 +943,8 @@ public class ManagedAutomationService {
         ManagedWorkspaceRegistry.requireSessionVisibility(session, actorId, workspaces);
         // The owner family's refusal, as lifecycle and cwd answer a
         // non-creator (SurfaceRegistry rule class OWNER).
+        // 作成者以外の呼び出し元には、ライフサイクル操作や cwd と同じ所有者用の拒否を返す
+        // （SurfaceRegistry の規則区分 OWNER）。
         if (!workspaces.createdSession(tenantId, actorId, sessionId)) {
             throw new ManagedAgentException(403,
                     "session_operation_forbidden",
@@ -912,6 +995,7 @@ public class ManagedAutomationService {
         if (command.get().resultJson().isEmpty()) {
             // Claimed before any side effect but not yet answered: the
             // same request lets its operation re-drive instead.
+            // 副作用の前に処理権を確保したが、応答はまだない。同一の要求なら元の操作を再試行する。
             return Optional.empty();
         }
         try {
@@ -944,6 +1028,9 @@ public class ManagedAutomationService {
      * The id a create mints: a derivation of the tenant and the
      * Idempotency-Key, so a retry after a crash between the Harness answer
      * and the command row meets the definition it already created.
+     *
+     * 作成時に発行する ID はテナントと Idempotency-Key から導出する。Harness の応答後、コマンド行の
+     * 記録前に異常終了しても、再試行時には作成済みの定義を参照できる。
      */
     public static String scheduleIdFor(String tenantId, String idempotencyKey) {
         return "asch_" + AutomationLedgerStore.sha256(tenantId + '\0'
@@ -955,6 +1042,9 @@ public class ManagedAutomationService {
      * the definition id, so the same request re-sends it across a lost
      * answer and the Harness answers the original committed revision
      * instead of committing the content again over a newer one.
+     *
+     * 中継する操作の ID も定義 ID と同じ識別情報から導出する。応答消失後も同じ要求は同じ操作を再送
+     * し、Harness は新しいリビジョンを上書きする再コミットをせず、元のコミット済みリビジョンを返す。
      */
     public static String operationIdFor(String tenantId,
             String idempotencyKey) {
@@ -988,6 +1078,10 @@ public class ManagedAutomationService {
         // Session) answers the retryable 503 every other unobtained
         // outcome takes: the same request under the same key succeeds
         // once it lapses, so a 409 would tell the caller to stop.
+        // 前任者の停止で残った書き込みリース、一時的に使用中または利用不能の Workspace、終了処理中の
+        // Session など、時間とともに解消する Harness の競合は、結果を取得できなかった他の場合と同じ再
+        // 試行可能な 503 にする。解消すれば同じ要求・同じキーで成功するので、409 を返すと呼び出し元に
+        // 中止を促してしまう。
         int status = switch (error.getStatusCode()) {
             case 404 -> 404;
             case 409 -> HarnessConflictCodes.isTransient(code)

@@ -14,6 +14,8 @@ import { theme } from '../semantic-colors.js';
  * Renders the auto-update progress indicator (updating / success / failed) in
  * the single-line status display shared with the context-summary marquee.
  */
+// 自動更新の進行中、成功、失敗を示す表示。
+// コンテキストの要約を流す表示と同じ1行のステータス領域を使う。
 export const UpdateStatusBar = () => {
   const { updateInfo } = useUIState();
   const status = updateInfo?.status;

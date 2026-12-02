@@ -15,7 +15,7 @@ import {
   type RunStateStore,
 } from './state.js';
 
-/** How long a cancelled run may take to settle before it ends anyway. */
+/** How long a cancelled run may take to settle before it ends anyway. （キャンセルされた実行の終了を待つ上限時間です。時間を過ぎると実行を終了します。） */
 export const CANCEL_SETTLEMENT_CAP_MS = 10_000;
 
 /**
@@ -25,6 +25,11 @@ export const CANCEL_SETTLEMENT_CAP_MS = 10_000;
  * the host observes the same callback order as the procedural loop. The
  * model-round and tool-batch work itself stays in the unchanged
  * `runModelRound`/`runToolBatch`.
+ *
+ * 日本語
+ * ループの継続判断と、境界で発火するコールバックは Conversation だけが担当します。
+ * 次の処理を始める要求を発行する前に、自身の直列の配信チェーンで onRoundStart と onRoundEnd を呼び出します。
+ * そのためホストが観測するコールバックの順序は手続き型ループと一致します。モデルのラウンドとツールのバッチは、従来どおり runModelRound と runToolBatch で処理します。
  */
 export class ConversationHandler {
   constructor(
@@ -39,6 +44,9 @@ export class ConversationHandler {
       (event) => this.handle(event),
     );
     // An awaited round-end hook must not delay the cancellation deadline.
+    //
+    // 日本語
+    // ラウンド終了フックの完了を待っても、キャンセルの期限は延ばさないようにします。
     const offCancellation = this.bus.subscribe(
       'conversation',
       ['loop.cancelled'],
@@ -72,6 +80,10 @@ export class ConversationHandler {
       case 'loop.cancelled': {
         // The handlers stop at the cancelled signal; a run they have not
         // settled within the cap ends here, and its late work is dropped.
+        //
+        // 日本語
+        // ハンドラーはキャンセルのシグナルを受けて停止します。
+        // 上限時間内に結果が確定しなかった実行はここで終了し、遅れて返った結果は破棄します。
         state.settleTimer ??= setTimeout(() => {
           const finish = () =>
             this.finish(state, {

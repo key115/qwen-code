@@ -133,6 +133,9 @@ export class SkillActivationRegistry {
     if (this.compiled.length === 0) return [];
 
     // Resolve symlinks and check both original and realpath-resolved paths
+    //
+    // 日本語
+    // シンボリックリンクを解決し、元のパスと realpath で解決したパスの両方を確認する。
     const relativePaths = await resolveSymlinkAwareRelativePaths(
       filePath,
       this.projectRoot,

@@ -266,6 +266,7 @@ it('explicit reload bypasses a rejecting watcher hook and updates the same sessi
     expect(onChange).not.toHaveBeenCalled();
     expect(changed).toHaveBeenCalledOnce();
     // Subsequent automatic edits still require approval.
+    // それ以降の自動編集にも引き続き承認が必要。
     writeFileSync(filePath, JSON.stringify({ context: { fileName: 'blocked-again.md' } }));
     await vi.waitFor(() => expect(acceptChange).toHaveBeenCalled(), { timeout: 8000 });
     expect(settings.merged.context.fileName).toBe('blocked.md');

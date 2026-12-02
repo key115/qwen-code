@@ -12,6 +12,10 @@ export function getCurrentQwenCliEntrypoint(): string {
   if (!entry) return 'qwen';
   // Absolute-ize so the persisted argv and the PTY spawn resolve the same
   // binary regardless of the supervisor daemon's cwd.
+  //
+  // 日本語
+  // 実行ファイルを絶対パスにして、保存した argv と PTY の起動処理が、
+  // 監視デーモンの作業ディレクトリにかかわらず同じ実行ファイルを参照するようにする。
   return path.isAbsolute(entry) ? entry : path.resolve(entry);
 }
 

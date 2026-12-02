@@ -168,6 +168,10 @@ export async function executeSandboxRelay(
   };
   // Keep this admission invariant even for read-only profiles so a later profile
   // change cannot turn a trusted installation/state directory into a workspace.
+  //
+  // 日本語
+  // 読み取り専用のプロファイルでも、この許可条件を維持します。
+  // その後のプロファイル変更で、信頼されたインストール用や状態保存用のディレクトリがワークスペースにならないようにするためです。
   checkWritable(workspace);
   const maskedPaths = (policy.maskedPaths ?? []).map((value) => {
     if (!path.isAbsolute(value))
@@ -265,6 +269,10 @@ export async function executeSandboxRelay(
         let status: SandboxStatus = { state: 'unconfirmed' };
         // The relay creates the receipt file (O_EXCL) before spawning the backend,
         // so its existence attests the relay got as far as the spawn call.
+        //
+        // 日本語
+        // リレーはバックエンドを起動する前に、O_EXCL で実行結果の記録ファイルを作ります。
+        // ファイルが存在すれば、リレーが起動の呼び出しまで進んだことを示します。
         let receiptExisted = false;
         let receiptParsed = false;
         if (info.aborted || isSignalTermination(info.signal))
@@ -274,6 +282,10 @@ export async function executeSandboxRelay(
             const text = await readFile(statusPath, 'utf8');
             // The file existing at all attests the relay got past its
             // O_EXCL create — i.e. as far as the backend spawn call.
+            //
+            // 日本語
+            // ファイルの存在自体が、リレーで O_EXCL による
+            // 作成を完了し、バックエンドの起動を呼び出すところまで進んだ証拠です。
             receiptExisted = true;
             const record = JSON.parse(text) as Record<string, unknown>;
             receiptParsed = true;
@@ -293,6 +305,11 @@ export async function executeSandboxRelay(
               // Preserve the attestation exactly as written: an absent or
               // non-boolean field means "unknown", never "did not run"
               // (PR #12067 review, round 2).
+              //
+              // 日本語
+              // 記録の値をそのまま保持します。フィールドがないかブール値でない場合は
+              // 「不明」であり、「実行していない」とは判断しません
+              // （PR #12067 の第2回レビュー）。
               const attested = record['payloadExitObserved'];
               status = {
                 state: 'unconfirmed',
@@ -302,7 +319,7 @@ export async function executeSandboxRelay(
               };
             }
           } catch {
-            /* Missing/partial receipt never proves that the payload did not run. */
+            /* Missing/partial receipt never proves that the payload did not run. （記録がなかったり不完全だったりするだけでは、実行対象が未実行とは証明できません。） */
           }
         }
         // Retain the dirs unless the payload provably did not run. Two
@@ -316,6 +333,19 @@ export async function executeSandboxRelay(
         // review: the coarse key leaked a dir pair per pre-exec failure,
         // while collapsing "unknown" into "did not run" inverts the
         // fail-safe for a retry-deciding caller).
+        //
+        // 日本語
+        // 未実行と証明できる場合を除き、ディレクトリを保持します。
+        // 片付けられる1つ目の条件は、実行対象の終了記録がないことを記録が明示する場合です。
+        // 起動の失敗、またはバックエンドや実行対象のバイナリがなく、
+        // 実行対象が exec を通過できなかったことを示すデータなどです。
+        // 2つ目はファイル自体がない場合です。リレーが O_EXCL での
+        // 作成より前に終了し、バックエンドを起動していないと判断できます。
+        // 終了したことを確認済みの記録、読み取れない記録、確認が取れない状態など、
+        // それ以外ではディレクトリを保持します。PR #12067 のレビューでは、
+        // 以前の大まかな判定で exec 前の失敗1件ごとにディレクトリが2つ残り、
+        // 一方で「不明」を「実行していない」と扱うと、再試行を判断する呼び出し元にとって
+        // 安全側の処理が逆になることが確認されました。
         const attestedNoExec =
           receiptExisted &&
           receiptParsed &&
@@ -369,6 +399,12 @@ export async function executeSandboxRelay(
                 // status-derived one: an unconfirmed run caused by a relay
                 // spawn failure should surface the spawn error, not the
                 // catch-all "could not be confirmed" (PR #12067 review).
+                //
+                // 日本語
+                // 通信や起動の具体的なエラーを、状態から推測する一般的なエラーより優先します。
+                // リレーの起動失敗で実行を確認できなかった場合は、
+                // 一律の「確認できなかった」ではなく、起動のエラーを
+                // 伝えます（PR #12067 のレビュー）。
                 const error = info.error ?? sandboxStatusError(status);
                 options.postPromote?.onSettle?.({ ...info, error });
               })
@@ -376,6 +412,11 @@ export async function executeSandboxRelay(
                 // The caller's postPromote.onSettle throws here, one await
                 // past the service's own try/catch guard — log instead of
                 // discarding (PR #12067 review).
+                //
+                // 日本語
+                // 呼び出し元の postPromote.onSettle はここで例外を送出します。
+                // サービス自身の try/catch より1つ後の await なので、
+                // 破棄せずログに記録します（PR #12067 のレビュー）。
                 debugLogger.warn(
                   `post-promote settle chain failed: ${settleError instanceof Error ? settleError.message : String(settleError)}`,
                 );

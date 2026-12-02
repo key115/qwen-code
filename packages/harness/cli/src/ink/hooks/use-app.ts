@@ -14,5 +14,6 @@ import AppContext from '../components/AppContext.js';
 /**
  * `useApp` is a React hook, which exposes a method to manually exit the app (unmount).
  */
+// useApp は、アプリを明示的に終了してアンマウントするメソッドを提供する React フック。
 const useApp = () => useContext(AppContext);
 export default useApp;

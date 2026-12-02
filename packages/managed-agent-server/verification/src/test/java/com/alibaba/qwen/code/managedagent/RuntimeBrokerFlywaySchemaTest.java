@@ -28,6 +28,9 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /**
  * The embedded Broker writes through the runtime-broker repositories into the same canonical schema
  * through both initialization paths.
+ *
+ * 組み込み Broker はどちらの初期化経路でも runtime-broker のリポジトリを通し、同じ正規スキーマに
+ * 書き込む。
  */
 class RuntimeBrokerFlywaySchemaTest {
     @Test
@@ -187,7 +190,7 @@ class RuntimeBrokerFlywaySchemaTest {
         return List.copyOf(columns.values());
     }
 
-    /** H2 generates the names of constraint indexes; compare keys only. */
+    /** H2 generates the names of constraint indexes; compare keys only. （H2 が制約インデックスの名前を生成するため、比較対象はキーだけとする。） */
     private static List<String> indexes(DatabaseMetaData metadata, String schema, String table)
             throws SQLException {
         Map<String, Map<Short, String>> columns = new TreeMap<>();

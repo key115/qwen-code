@@ -52,10 +52,15 @@ DEFAULT_INPUT_PORT = 53
 DEFAULT_MODEL_PORT = 54
 DEFAULT_DEP_PORT = 55
 # Linux AF_VSOCK uses 32-bit unsigned ports (excluding 0 and VMADDR_PORT_ANY 0xffffffff).
+# Linux の AF_VSOCK は 32 ビットの符号なしポート番号を使う。0 と VMADDR_PORT_ANY
+# （0xffffffff）は除く。
 MAX_VSOCK_PORT = 0xFFFFFFFE
 # Fits inside verify-pr-vm-collector's 45s default accept window with 15s
 # headroom for boot/fetch/materialize/upload. Callers needing longer workloads
 # set `qwen.workload_timeout=<N>` so runHardwareRound scales acceptDeadlineMs.
+# verify-pr-vm-collector の既定の接続受付時間 45 秒に収め、起動、取得、展開、アップロード
+# に 15 秒の余裕を残す。より長いワークロードでは qwen.workload_timeout=<N> を指定し、
+# runHardwareRound が acceptDeadlineMs を調整できるようにする。
 DEFAULT_WORKLOAD_TIMEOUT = 30
 SHARED_FS_TYPES = frozenset({"virtiofs", "9p", "vboxsf", "vmhgfs", "fuse.sshfs"})
 OID_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -63,6 +68,9 @@ HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 SKILL_DIGEST_RE = re.compile(r"^[0-9a-f]{12}$")
 # Always bypass HTTP_PROXY/HTTPS_PROXY/ALL_PROXY for loopback model-bridge calls
 # so host proxy env vars can neither break health checks nor leak round tokens.
+# ループバックのモデルブリッジを呼ぶ際は常に HTTP_PROXY、HTTPS_PROXY、ALL_PROXY
+# を経由しない。ホストのプロキシ環境変数によってヘルスチェックが壊れたり、ラウンドの
+# トークンが漏れたりするのを防ぐ。
 _DIRECT_HTTP_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
@@ -604,6 +612,7 @@ def run_guest_round(args):
     artifacts_dir.mkdir(mode=0o700, exist_ok=True)
 
     # 1. Fetch manifest + bundle via vsock input port (53)
+    # 手順 1。vsock の入力ポート 53 からマニフェストとバンドルを取得する。
     fetch_ns = argparse.Namespace(
         cid=args.cid,
         port=args.input_port,
@@ -619,9 +628,11 @@ def run_guest_round(args):
     bundle_path = inputs_dir / "round.bundle"
 
     # 2. Mix host-supplied entropy into /dev/urandom
+    # 手順 2。ホストから渡されたエントロピーを /dev/urandom に混ぜる。
     entropy_status = inject_entropy(entropy_hex, urandom_path=args.urandom_path)
 
     # 3. Inspect guest isolation invariants
+    # 手順 3。ゲストの分離に関する不変条件を確認する。
     isolation = inspect_guest_isolation(
         sys_net_dir=args.sys_net_dir,
         proc_mounts=args.proc_mounts,
@@ -637,6 +648,10 @@ def run_guest_round(args):
     # directory via os.path.join(os.getcwd(), ...) — avoiding both symlink
     # dereferencing (preserving $0) and lexical normpath collapsing of `..`
     # across directory symlinks — while keeping bare-command PATH lookup intact.
+    # パス区切りを含む相対パスだけを os.path.join(os.getcwd(), ...) で起動ディレクトリに
+    # 結び付ける。シンボリックリンクを解決せず $0 を保ち、ディレクトリのリンクをまたぐ ..
+    # を normpath で字面だけから縮約することも防ぐ。パスの付かないコマンド名は従来どおり
+    # PATH から検索する。
     if (
         workload_path is not None
         and not os.path.isabs(workload_path)
@@ -659,6 +674,8 @@ def run_guest_round(args):
     round_error = None
     # Never default upload_dir to artifacts_dir: a workload's directory only
     # becomes upload-eligible after the workload completes with exit code 0.
+    # upload_dir の既定値に artifacts_dir を使ってはならない。ワークロードのディレクトリを
+    # アップロードできるようになるのは、ワークロードが終了コード 0 で完了した後だけである。
     upload_dir = None
     upload_payload = None
 
@@ -668,6 +685,8 @@ def run_guest_round(args):
 
     try:
         # Fail-closed gate for workload rounds before materialization or execution
+        # ワークロードを実行するラウンドでは、ワークスペースの展開や実行の前に検査し、
+        # 条件を確認できなければ先に進めない。
         if workload_path is not None:
             breaches = []
             if not entropy_status["written"]:
@@ -688,6 +707,8 @@ def run_guest_round(args):
                 raise RuntimeError(f"guest isolation breach ({'; '.join(breaches)})")
 
         # 4. Materialize git workspace (or verify bundle header when --skip-materialize is requested)
+        # 手順 4。Git ワークスペースを展開する。--skip-materialize が指定された場合は、
+        # 代わりにバンドルのヘッダーを検証する。
         if args.skip_materialize:
             materialized = verify_bundle_header(
                 bundle_path,
@@ -703,6 +724,7 @@ def run_guest_round(args):
             )
 
         # 5. Start loopback model-bridge when manifest.modelProxy is present
+        # 手順 5。マニフェストに modelProxy があればループバックのモデルブリッジを起動する。
         proxy = manifest.get("modelProxy")
         if proxy is not None:
             raw_port = proxy.get("port")
@@ -731,6 +753,8 @@ def run_guest_round(args):
             bridge_url = f"http://{b_host}:{b_port}{base_path}"
 
         # 5b. Start loopback dependency-gateway bridge when manifest.depGateway is present
+        # 手順 5b。マニフェストに depGateway があればループバックの依存関係ゲートウェイの
+        # ブリッジを起動する。
         dep_gw = manifest.get("depGateway")
         if dep_gw is not None:
             raw_dep_port = dep_gw.get("port")
@@ -758,6 +782,7 @@ def run_guest_round(args):
             dep_bridge_url = f"http://{d_host}:{d_port}/t/{dep_gw['token']}"
 
         # 6. Run workload or built-in self-test
+        # 手順 6。ワークロードまたは組み込みの自己テストを実行する。
         if workload_path:
             write_runtime_log(
                 artifacts_dir,
@@ -826,6 +851,8 @@ def run_guest_round(args):
                 workload_env["QWEN_VERIFY_DEP_NONCE"] = dep_gw["nonce"]
             # Run workload in its own session so a timeout kills the entire
             # process group instead of leaving orphaned children writing to artifacts_dir.
+            # ワークロードは独立したセッションで実行する。タイムアウト時にプロセスグループ全体を
+            # 終了させ、親を失った子プロセスが artifacts_dir に書き続けるのを防ぐ。
             workload_cmd = (
                 [sys.executable, workload_path]
                 if str(workload_path).endswith(".py")
@@ -860,6 +887,9 @@ def run_guest_round(args):
                 raise RuntimeError(f"workload exited with rc={workload_rc}")
             # Reap any remaining background children in the workload session
             # before uploading artifacts_dir so nothing can mutate files mid-upload.
+            # artifacts_dir をアップロードする前に、ワークロードのセッションに残った
+            # バックグラウンドの子プロセスをすべて回収し、アップロード中にファイルが変わらない
+            # ようにする。
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
             except OSError:
@@ -884,6 +914,8 @@ def run_guest_round(args):
                     model_probe_status = exc.code
             # Self-test verifies plumbing only and never runs a PR workload, so
             # it streams an in-memory inconclusive report (workload-completed=false).
+            # 自己テストは接続経路の動作だけを確認し、PR のワークロードは実行しない。そのため、
+            # メモリー上の判定不能レポート（workload-completed=false）をストリーム送信する。
             upload_payload = build_self_test_payloads(
                 manifest=manifest,
                 isolation=isolation,
@@ -900,6 +932,9 @@ def run_guest_round(args):
         # Build demoted inconclusive artifacts in memory so neither a stale
         # workload verdict, an ENOSPC disk, nor a detached setsid poller can
         # cause merge-ready to be uploaded.
+        # 判定を「判定不能」に下げた成果物をメモリー上に作る。古いワークロード判定、
+        # ディスク容量不足（ENOSPC）、setsid で切り離されたポーラーのいずれが起きても、
+        # マージ可能という結果をアップロードしないためである。
         if upload_payload is None:
             upload_payload = build_self_test_payloads(
                 manifest=manifest,
@@ -920,6 +955,10 @@ def run_guest_round(args):
         # 7. Upload only harness-approved artifacts (in-memory demoted/self-test
         # bytes or a completed rc==0 workload directory). If building demoted
         # artifacts failed, upload nothing rather than leaking stale files.
+        # 手順 7。Harness が認めた成果物だけをアップロードする。対象はメモリー内の判定を下げた
+        # 結果や自己テストのデータ、または終了コード 0 で完了したワークロードのディレクトリで
+        # ある。判定を下げた成果物の作成に失敗したら、古いファイルを送るのを防ぐため何も
+        # アップロードしない。
         if upload_payload is not None or upload_dir is not None:
             upload_ns = argparse.Namespace(
                 cid=args.cid,

@@ -81,6 +81,9 @@ const permit: GoalTurnPermit = {
   turnId: 'turn-1',
 };
 // Send options carrying `permit` as the turn's exact Goal permit.
+//
+// 日本語
+// このターンのゴールに発行された permit をそのまま渡す送信オプションです。
 const exactPermit = {
   goalPermit: permit,
   goalTurnKey: `goal-runtime:${permit.turnId}`,
@@ -103,6 +106,9 @@ async function collectOutcome(stream: AsyncGenerator<unknown>) {
 }
 
 // A Goal record; the defaults describe the Goal `permit` was issued for.
+//
+// 日本語
+// ゴールのレコードです。既定の値は permit が発行されたゴールを表します。
 const goalRecord = (overrides: Partial<GoalRecord> = {}): GoalRecord => ({
   goalId: permit.goalId,
   revision: permit.revision,
@@ -125,6 +131,10 @@ const proposal = (objective: string, turnKey: string): PendingGoalProposal => ({
 
 // take(expectedTurnKey) only hands over a proposal parked for that turn,
 // unless `matchTurnKey` is off.
+//
+// 日本語
+// take(expectedTurnKey) は、そのターン用に保留された提案だけを返します。
+// matchTurnKey が無効な場合はターンを照合しません。
 function pendingGoalProposalStore(
   initial?: PendingGoalProposal,
   matchTurnKey = true,
@@ -328,6 +338,10 @@ function setupGoalClient() {
 
 // Sends `request` on a fresh caller signal unless one is given. Tests drain
 // or collect the stream: consuming it runs the client's true-Stop path.
+//
+// 日本語
+// シグナルが指定されていなければ、呼び出し側の新しいシグナルで request を送ります。
+// テストではストリームを読み切るか収集します。消費することでクライアントの実際の Stop 経路が実行されます。
 function send(
   client: LlmClient,
   request: string | Part[],
@@ -354,6 +368,9 @@ const userQuery = (
 ) =>
   send(client, text, promptId, { type: SendMessageType.UserQuery, ...extra });
 // A Goal turn under the exact `permit`.
+//
+// 日本語
+// 指定の permit で実行するゴールのターンです。
 const goalTurn = (
   client: LlmClient,
   text: string,
@@ -385,6 +402,9 @@ const backgroundNotification = (client: LlmClient, promptId = 'notification') =>
   });
 
 // Hands the client `take` as its proposal slot, with usage statistics off.
+//
+// 日本語
+// 使用量統計を無効にし、提案を受け取る処理としてクライアントに take を渡します。
 const useProposals = (
   config: Config,
   take: unknown,
@@ -400,11 +420,17 @@ const withoutGoal = (runtime: GoalRuntime) =>
     .mocked(runtime.getSnapshot)
     .mockReturnValue({ v: 2, activity: 'idle', goal: null });
 // `create` answers with a snapshot that still has no Goal: settlement fails.
+//
+// 日本語
+// create はゴールのないままのスナップショットを返し、処理は失敗します。
 const createLeavesNoGoal = (runtime: GoalRuntime) =>
   vi.mocked(runtime.dispatch).mockResolvedValueOnce({
     snapshot: { v: 2, activity: 'idle', goal: null },
   });
 // A user query whose model turn parks a proposal for its own turn key.
+//
+// 日本語
+// モデルのターンが、自身のターンキーに対する提案を保留するユーザーの問い合わせです。
 function proposingQuery(
   client: LlmClient,
   slot: { set: (proposal: PendingGoalProposal) => void },
@@ -418,6 +444,9 @@ function proposingQuery(
   return userQuery(client, 'set a goal for this', turnKey);
 }
 // Settles the parked proposal at the end of `turnKey`'s turn.
+//
+// 日本語
+// turnKey のターンが終わったとき、保留された提案を確定します。
 const settle = (
   client: LlmClient,
   turnKey: string,
@@ -447,6 +476,9 @@ const expectPaused = (runtime: GoalRuntime, reason: string) =>
     reason,
   });
 // A concurrent, reasonless pause of the Goal `permit` belongs to.
+//
+// 日本語
+// permit が属するゴールを、別の並行処理で理由を指定せず一時停止します。
 const pauseGoal = (runtime: GoalRuntime) =>
   runtime.dispatch({
     action: 'pause',
@@ -455,6 +487,9 @@ const pauseGoal = (runtime: GoalRuntime) =>
   });
 
 // Enables hooks for `events` only, answered by `messageBus`.
+//
+// 日本語
+// events のフックだけを有効にし、messageBus が応答します。
 function enableHooks(config: Config, messageBus: unknown, ...events: string[]) {
   vi.mocked(config.getDisableAllHooks).mockReturnValue(false);
   vi.mocked(config.getMessageBus).mockReturnValue(
@@ -465,6 +500,9 @@ function enableHooks(config: Config, messageBus: unknown, ...events: string[]) {
   );
 }
 // A message bus on which every hook blocks with `reason`.
+//
+// 日本語
+// すべてのフックに対して reason を付けてブロックを返すメッセージバスです。
 const blockingBus = (reason: string, stopHookCount?: number) => ({
   request: vi.fn(async () => ({
     output: { decision: 'block', reason },
@@ -477,6 +515,9 @@ const throwingBus = (message: string) => ({
   }),
 });
 // Every Stop hook blocks with `reason` (stopHookCount 1), capped at `cap`.
+//
+// 日本語
+// すべての Stop フックが reason を付けてブロックします。stopHookCount は1で、cap を上限とします。
 function blockStopHook(config: Config, reason: string, cap?: number) {
   const messageBus = blockingBus(reason, 1);
   enableHooks(config, messageBus, 'Stop');
@@ -506,7 +547,7 @@ describe('LlmClient Goal admission', () => {
     withoutGoal(runtime);
     const takePendingGoalProposal = vi
       .fn()
-      .mockReturnValueOnce(undefined) // the new-query discard
+      .mockReturnValueOnce(undefined) // the new-query discard（新しい問い合わせを受け付けたときの破棄です。）
       .mockReturnValueOnce(proposal('ship it', 'real-user-key'));
     useProposals(config, takePendingGoalProposal);
 
@@ -792,6 +833,9 @@ describe('LlmClient Goal admission', () => {
     await drain(userQuery(client, 'set a goal for this', 'host-failed-key'));
 
     // The host settles it when its turn ends and reports that it did not start.
+    //
+    // 日本語
+    // ホストはそのターンの終了時に処理を確定し、ゴールが始まらなかったことを報告します。
     expect(store.get()).toEqual(proposal('host proposal', 'host-failed-key'));
     expect(runtime.dispatch).not.toHaveBeenCalled();
   });
@@ -800,6 +844,10 @@ describe('LlmClient Goal admission', () => {
     const { client, config, runtime } = setupGoalClient();
     // No Goal at the boundary, as in production: the only thing standing
     // between the approval and `create` is the post-loader abort guard.
+    //
+    // 日本語
+    // 実際の動作と同じように、ターンの境界ではゴールがありません。
+    // 承認を受けてから create を呼び出すまでに実行するのは、ローダー後の中断確認だけです。
     withoutGoal(runtime);
     const controller = new AbortController();
     const slot = keylessSlot(proposal('ship it', 'settle-key'));
@@ -817,6 +865,10 @@ describe('LlmClient Goal admission', () => {
 
     // Dropped means taken and not applied: the slot is empty afterwards, so
     // a later boundary cannot revive the cancelled approval.
+    //
+    // 日本語
+    // 破棄とは、提案を受け取った上で適用しないことです。処理後は保存場所が空なので、
+    // 後続ターンの境界で、取り消した承認が復活することはありません。
     expect(slot.take).toHaveBeenCalledTimes(1);
     expect(slot.get()).toBeUndefined();
     expect(runtime.dispatch).not.toHaveBeenCalled();
@@ -1029,6 +1081,10 @@ describe('LlmClient Goal admission', () => {
   it('discards a proposal still parked when the next user query starts', async () => {
     // The proposing turn was cancelled before its boundary; the approval must
     // not start a loop from under the user's next message.
+    //
+    // 日本語
+    // 提案を出したターンは境界の前にキャンセルされました。
+    // ユーザーの次のメッセージを処理しているときに、この承認からループを起動しないことを確認します。
     const { client, config, runtime } = setupGoalClient();
     withoutGoal(runtime);
     const takePendingGoalProposal = vi
@@ -1211,6 +1267,9 @@ describe('LlmClient Goal admission', () => {
     ).rejects.toThrow('hook exploded');
 
     // The hook threw; the caller never aborted.
+    //
+    // 日本語
+    // フックが例外を投げました。呼び出し側は中断していません。
     expectPaused(
       runtime,
       goalPauseReasonForFailure('the turn was interrupted'),
@@ -1295,6 +1354,10 @@ describe('LlmClient Goal admission', () => {
       permit,
       // The send path stamps every delivered notification turn entry, which
       // is what lets recovery tell it apart from a cold pre-send record.
+      //
+      // 日本語
+      // 送信処理は配信した通知のターン記録に印を付けます。
+      // 復旧時に、送信前に作っただけの記録と区別できます。
       true,
       false,
     );
@@ -1346,6 +1409,10 @@ describe('LlmClient Goal admission', () => {
     expect(error).toBe(setupError);
     // Model setup threw; the caller never aborted, so this is a failure
     // rather than a user interrupt.
+    //
+    // 日本語
+    // モデルの準備が例外を投げました。呼び出し側は中断していないので、
+    // ユーザーによる中断ではなく、ターンの失敗です。
     expectPaused(
       runtime,
       goalPauseReasonForFailure('the turn was interrupted'),
@@ -1376,6 +1443,10 @@ describe('LlmClient Goal admission', () => {
     expect(getInterruptedGoalPauseReason).toHaveBeenCalledOnce();
     // The host needs the error to tell a turn that died from one that merely
     // stopped; without it every failure reads as a clean stop.
+    //
+    // 日本語
+    // ホストは、ターンが失敗したのか単に止まったのかを判断するためにエラーを必要とします。
+    // エラーがなければ、失敗もすべて正常な停止に見えます。
     expect(getInterruptedGoalPauseReason).toHaveBeenCalledWith({
       failure: 'model setup exploded',
     });
@@ -1467,6 +1538,11 @@ describe('LlmClient Goal admission', () => {
     // Goal turn 1: the hook-forced continuation ends with a tool call that is
     // never returned. Goal turn 2 then runs under the same prompt id, which
     // is how consecutive goal continuations are submitted.
+    //
+    // 日本語
+    // ゴールのターン1で、フックが要求した継続はツール呼び出しで終わり、その呼び出しは返りません。
+    // その後、ターン2を同じプロンプト ID で実行します。
+    // 連続するゴールの継続処理はこの形式で送られます。
     turnMocks.pendingToolCalls.push(
       [],
       [{ name: 'read_file' }],
@@ -1568,6 +1644,11 @@ describe('LlmClient Goal admission', () => {
     // The cap is the reason the Goal stopped, and this dispatch is the one
     // that reaches the record -- a later reasoned pause on a paused Goal
     // throws.
+    //
+    // 日本語
+    // 上限に達したことがゴールの停止理由です。このディスパッチでその理由を記録します。
+    // すでに一時停止したゴールに、後で別の理由を指定して一時停止すると、
+    // 例外になります。
     expectPaused(runtime, GOAL_PAUSE_REASON_STOP_HOOK_CAP);
     expect(runtime.getSnapshot()).toMatchObject({
       goal: { status: 'paused' },
@@ -1692,6 +1773,14 @@ describe('LlmClient Goal admission', () => {
     // the same refusal every other message type gets -- and, because the
     // turn was admitted, the interrupted-exit path pauses the Goal instead
     // of leaving it running with a permit nobody will finish.
+    //
+    // 日本語
+    // ゴールの継続は毎回、独自に MAX_TURNS から始まる新しい最上位の送信です。
+    // そのため、1ターンに許可した再帰の上限を超えてゴールを続ける必要はありません。
+    // 使い切った予算を渡した呼び出し側には、
+    // 他のメッセージ型と同じ拒否を返します。ターン自体は受け入れ済みなので、
+    // 中断による終了の経路でゴールを一時停止します。
+    // 誰も完了させない permit を持ったまま実行中にしないためです。
     const { client, runtime } = setupGoalClient();
     turnMocks.run.mockImplementation(async function* () {});
 
@@ -1708,6 +1797,11 @@ describe('LlmClient Goal admission', () => {
     // A spent recursion budget is not a user interrupt: the caller signal is
     // never aborted here, so this pause has to read as a turn that could not
     // finish.
+    //
+    // 日本語
+    // 再帰の予算の消費は、ユーザーによる中断とは別です。このケースで呼び出し側のシグナルは中断されません。
+    // 一時停止の理由には、
+    // ターンを完了できなかったことを示す必要があります。
     expect(runtime.dispatch).toHaveBeenCalledWith(
       expect.objectContaining({
         action: 'pause',
@@ -1724,6 +1818,11 @@ describe('LlmClient Goal admission', () => {
     // Second half of the session-cap exclusion: runtime Goal turns skip the
     // count increment (pinned by the 75-turn test above) and must also be
     // admitted to steer input once the user's own turns hit the cap.
+    //
+    // 日本語
+    // セッションの上限から除外する挙動の後半です。ランタイムのゴールターンはカウントを増やしません。
+    // 上の75ターンのテストで検証しています。
+    // ユーザー自身のターンが上限に達しても、ゴールのターンには追加の指示を受け入れます。
     const { client } = setupGoalClient();
     client['sessionTurnCount'] = 1;
     const getSteerInput = vi.fn().mockResolvedValue(undefined);

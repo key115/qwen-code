@@ -37,6 +37,7 @@ class HostedOperatorRecoveryProbeTest {
             Files.writeString(expected.resolve("escaped.pid"), Long.toString(unverified.pid()));
 
             // Bypass Spring setup; close() and all process operations run for real.
+            // Spring のセットアップを省き、close() とすべてのプロセス操作は実際に実行する。
             var probe = mock(HostedOperatorRecoveryProbe.class, CALLS_REAL_METHODS);
             ReflectionTestUtils.setField(probe, "sessions", List.of(
                     Map.of("sessionId", "cwd-mismatch", "directory", expected.toString())));

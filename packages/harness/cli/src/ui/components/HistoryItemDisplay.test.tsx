@@ -25,6 +25,7 @@ import { createMockSettings } from '../../test-utils/settings.js';
 import { makeFakeConfig } from '@qwen-code/core';
 
 // Mock child components
+// 子コンポーネントをテスト用の実装に置き換える。
 vi.mock('./messages/ToolGroupMessage.js', () => ({
   hasRenderableToolGroup: vi.fn(
     (item: { tools: unknown[]; borderBottom?: boolean }) =>
@@ -287,8 +288,10 @@ describe('<HistoryItemDisplay />', () => {
     );
 
     // The ANSI codes should be escaped for display.
+    // 表示用の ANSI 制御コードがエスケープされていること。
     expect(lastFrame()).toContain('Hello, \\u001b[31mred\\u001b[0m world!');
     // The raw ANSI codes should not be present.
+    // 生の ANSI 制御コードが残っていないこと。
     expect(lastFrame()).not.toContain('Hello, \u001b[31mred\u001b[0m world!');
     unmount();
   });

@@ -32,7 +32,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verifyNoInteractions;
 
-/** Historical decoder fixtures are not proof of a newly acknowledged worker or trusted Pod. */
+/** Historical decoder fixtures are not proof of a newly acknowledged worker or trusted Pod. （履歴のデコーダー用テストデータであり、ワーカーが新たに確認応答を得たことや、Pod を信頼できることの証拠にはならない。） */
 public class WorkspaceCsiWorkerAckStoreTest {
     public static final ObjectMapper JSON = new ObjectMapper();
     public static final long OBSERVED = 1_791_012_345_678_901L;
@@ -280,6 +280,8 @@ public class WorkspaceCsiWorkerAckStoreTest {
         document.set("original", original);
         document.set("confirmation", response);
         // Only historical read fixtures: no binding, execution, retirement or successful acknowledge is manufactured.
+        // 過去の状態を読み取るためだけのテストデータ。バインディングや実行、
+        // 廃止処理、成功した確認応答を人為的に作ることはない。
         jdbc.update("INSERT INTO ma_output_capture (scope_key, tenant_key, tenant_id, workspace_id, session_id, publication_id,"
                         + " execution_key, capture_id, binding_json, binding_digest, token_hash, state, capture_bytes, producer_bytes, admission_bytes)"
                         + " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ADMITTED', 1, 1, 1)",

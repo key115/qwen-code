@@ -1,4 +1,7 @@
 //! ElectronJS: detect Electron apps and evaluate JS via CDP inspector.
+//!
+//! ElectronJS は Electron アプリを検出し、
+//! CDP インスペクターを通じて JavaScript を評価する。
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -9,13 +12,17 @@ pub struct ElectronJs;
 
 impl ElectronJs {
     /// Returns true if the process at `pid` is an Electron app.
+    ///
+    /// `pid` のプロセスが Electron アプリであれば真を返す。
     pub fn is_electron(pid: i32) -> bool {
         // Look up the bundle path from list_running_apps.
+        // list_running_apps からバンドルのパスを調べる。
         let apps = crate::apps::list_running_apps();
         let app = apps.iter().find(|a| a.pid == pid);
 
         if let Some(app) = app {
             // Try to infer bundle path from app name.
+            // アプリ名からバンドルのパスを推定してみる。
             let bundle_path = find_bundle_path_for_app(&app.name);
             if let Some(bp) = bundle_path {
                 let electron_fw = format!("{bp}/Contents/Frameworks/Electron Framework.framework");
@@ -27,11 +34,16 @@ impl ElectronJs {
 
         // Fallback: check executable via lsof or ps.
         // Check if the executable itself links Electron.
+        // それでも分からなければ、lsof または ps で実行ファイルを調べ、
+        // そのファイル自体が Electron にリンクしているか確認する。
         if let Ok(exe) = get_exe_path(pid) {
             // Check parent dir for Electron Framework.
+            // 親ディレクトリに Electron Framework があるか確認する。
             let exe_path = std::path::Path::new(&exe);
             if let Some(parent) = exe_path.parent() {
                 // e.g. /Applications/Slack.app/Contents/MacOS/Slack → look for Frameworks sibling
+                // たとえば Slack のアプリバンドル内では、実行ファイルを
+                // 含む MacOS ディレクトリと同じ階層の Frameworks を探す。
                 if let Some(macos_dir) = parent.parent() {
                     let electron_fw = macos_dir.join("Frameworks/Electron Framework.framework");
                     if electron_fw.exists() {
@@ -45,9 +57,13 @@ impl ElectronJs {
     }
 
     /// Evaluate JavaScript in the Electron app at `pid` via CDP.
+    ///
+    /// CDP を使い、`pid` の Electron アプリで JavaScript を評価する。
     pub async fn execute(javascript: &str, pid: i32) -> anyhow::Result<String> {
         // Only inspect listeners owned by the requested process. Probing common
         // CDP ports globally can execute JavaScript in an unrelated browser.
+        // 指定したプロセスが所有するリスナーだけを調べる。よく使われる CDP ポートを
+        // システム全体で探すと、無関係なブラウザーで JavaScript を実行してしまうおそれがある。
         let existing_ports = listening_ports(pid).await;
         for &port in &existing_ports {
             if CdpClient::is_available(port).await {
@@ -90,6 +106,8 @@ impl ElectronJs {
 }
 
 /// Get the executable path of a process using `ps`.
+///
+/// `ps` でプロセスの実行ファイルのパスを取得する。
 fn get_exe_path(pid: i32) -> anyhow::Result<String> {
     let out = std::process::Command::new("ps")
         .args(["-p", &pid.to_string(), "-o", "comm="])
@@ -102,6 +120,8 @@ fn get_exe_path(pid: i32) -> anyhow::Result<String> {
 }
 
 /// Find the .app bundle path for an app by name (searches common locations).
+///
+/// 名前でアプリの .app バンドルのパスを探す。一般的な場所を検索する。
 fn find_bundle_path_for_app(name: &str) -> Option<String> {
     let dirs = [
         "/Applications",

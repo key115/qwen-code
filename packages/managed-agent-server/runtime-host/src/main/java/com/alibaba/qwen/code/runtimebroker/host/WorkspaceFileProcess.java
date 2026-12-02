@@ -16,7 +16,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
-/** Bounded Workspace file exchanges using the configured local CLI. */
+/** Bounded Workspace file exchanges using the configured local CLI. （設定済みのローカル CLI を使って、制限のある Workspace ファイルのやり取りを行う。） */
 public final class WorkspaceFileProcess implements LocalWorkspaceFiles {
     public static final int MAX_UPLOAD_BYTES = 8 * 1024 * 1024;
     public static final int MAX_UPLOAD_REQUEST_BYTES = 12 * 1024 * 1024;

@@ -72,6 +72,9 @@ async function applyModelSelection(
   // them when the caller explicitly supplied a value (e.g. `/model X high` or a
   // dialog with effort controls); passing undefined must NOT wipe the restored
   // effort/context-window.
+  // setModel は切り替え先モデルの個別設定を復元する。
+  // /model X high や強度を指定できるダイアログなど、呼び出し側が明示した値だけで上書きする。
+  // undefined を渡したときは復元済みの推論強度とコンテキストウィンドウを維持する。
   const patch: ModelConfig = {
     ...(reasoningEffort !== undefined
       ? { reasoning: { effort: reasoningEffort } }
@@ -134,6 +137,7 @@ async function getLocalModels(config: Config): Promise<LocalModel[]> {
 }
 
 /** Completion covers every selectable model, including account providers. */
+// アカウントのプロバイダーを含め、選択可能なすべてのモデルを補完の対象にする。
 async function getCompletionModels(
   config: Config,
 ): Promise<Array<Pick<LocalModel, 'key' | 'display_name'>>> {
@@ -215,6 +219,9 @@ export const modelCommand: SlashCommand = {
       // Default to persisting the selection so the choice survives restarts.
       // `--session-only` opts out (apply for this process only).
       // `--persist` is kept as a no-op flag for backward compatibility.
+      // 既定では選択を保存して再起動後も使う。
+      // --session-only を指定すれば、このプロセスだけに適用する。
+      // --persist は互換性のために受け付け、追加の処理は行わない。
       const sessionOnly = parts.includes('--session-only');
       const persist = !sessionOnly;
 
@@ -245,6 +252,8 @@ export const modelCommand: SlashCommand = {
       // Prefer the complete positional input so display names with spaces work.
       // If its final word is a valid effort, interpret that word as the optional
       // effort argument and resolve the preceding words as the model identity.
+      // 空白を含む表示名も扱えるよう、位置引数の全体を使う。
+      // 最後の単語が有効な推論強度なら、その単語を強度の任意引数とし、それ以前の部分からモデルを特定する。
       let entry = findLocalModel(models, suppliedName);
       let parsedEffort: ReasoningEffortLevel | undefined;
       if (!entry && positionalParts.length > 1) {
@@ -337,11 +346,14 @@ export const modelCommand: SlashCommand = {
       };
       // Naming a model switches to it directly using default settings. Use
       // /effort or /context-window afterwards to adjust options.
+      // モデルを指定すると既定の設定で直接切り替える。
+      // 必要なら、その後で /effort や /context-window を使って調整できる。
       await applyLocalModel(parsedEffort, undefined);
       return;
     }
 
     // No args: open the model selector dialog.
+    // 引数がなければモデル選択ダイアログを開く。
     const currentModel = gcConfig?.getModel();
 
     if (!gcConfig) {
@@ -384,6 +396,8 @@ export const modelCommand: SlashCommand = {
         // Lets each row open on what the user last chose for that model
         // rather than the model's default. The picker never sees Config or
         // the raw preference shape.
+        // 各行では、そのモデルの既定値ではなく、ユーザーが前回選んだ値を初期表示する。
+        // 選択画面は Config や元の設定構造に直接依存しない。
         readModelPreference: (modelId: string) => {
           const listed = listedModels.find((model) => model.key === modelId);
           try {
@@ -393,6 +407,7 @@ export const modelCommand: SlashCommand = {
             };
           } catch (error) {
             // Deleting a provider can leave its row visible until the list refreshes.
+            // プロバイダーを削除しても、一覧が更新されるまでは対応する行が表示されることがある。
             runLogger.debug('[ui] Model preference unavailable', error);
             return {};
           }
@@ -420,10 +435,12 @@ export const modelCommand: SlashCommand = {
           }
           // Enter persists the choice so it survives restarts; `s` applies it
           // to this session only.
+          // Enter は再起動後も使えるよう選択を保存し、s は現在のセッションだけに適用する。
           const persist = options?.persist ?? true;
           const selectionRevision = revision + 1;
           modelChangeRevisions.set(gcConfig, selectionRevision);
           // Other rows the user tuned in the picker, written before the switch.
+          // 選択画面で調整した他のモデルの設定は、モデルの切り替え前に書き込む。
           try {
             const alsoUpdated: string[] = [];
             for (const [otherModelId, patch] of Object.entries(
@@ -493,6 +510,7 @@ export const modelCommand: SlashCommand = {
             addModelCommandResult(
               context,
               // The scope tag goes last so it covers every model the line names.
+              // スコープの表示は行末に置き、その行に挙げたすべてのモデルが対象だと分かるようにする。
               `Model set to ${getDisplayString(
                 listedModels.find((model) => model.key === modelId),
                 modelId,

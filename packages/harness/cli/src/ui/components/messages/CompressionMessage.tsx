@@ -23,6 +23,7 @@ export interface CompressionDisplayProps {
  * Compression messages appear when the /compress command is run, and show a loading spinner
  * while compression is in progress, followed by a completion or error message.
  */
+// /compress を実行すると、圧縮中はスピナーを表示し、終了後に完了またはエラーのメッセージを表示する。
 export function CompressionMessage({
   compression,
 }: CompressionDisplayProps): React.JSX.Element {
@@ -36,6 +37,9 @@ export function CompressionMessage({
   // auto-compact path, compressionStatus is null (the boundary item is added
   // by applyPostCompact's onCompactionPersisted callback after the JSONL
   // write succeeds, and carries only token counts).
+  // compressionStatus が COMPRESSED なら圧縮は成功。
+  // 自動圧縮の場合は null でも成功を表す。
+  // 境界項目は JSONL の書き込み成功後に applyPostCompact の onCompactionPersisted が追加し、トークン数だけを記録するため。
   const isSuccessfulFinish =
     !isPending &&
     (compressionStatus === CompressionStatus.COMPRESSED ||
@@ -53,11 +57,13 @@ export function CompressionMessage({
     switch (compressionStatus) {
       case CompressionStatus.COMPRESSION_FAILED_INFLATED_TOKEN_COUNT:
         // For smaller histories (< 50k tokens), compression overhead likely exceeds benefits
+        // 履歴が5万トークン未満なら、圧縮にかかる負担が得られる効果を上回る可能性がある。
         if (originalTokens < 50000) {
           return 'Compression was not beneficial for this history size.';
         }
         // For larger histories where compression should work but didn't,
         // this suggests an issue with the compression process itself
+        // 圧縮の効果が見込めるほど大きい履歴でも減らなければ、圧縮処理に問題がある可能性を示す。
         return 'Chat history compression did not reduce size. This may indicate issues with the compression prompt.';
       case CompressionStatus.COMPRESSION_FAILED_TOKEN_COUNT_ERROR:
         return 'Could not compress chat history due to a token counting error.';

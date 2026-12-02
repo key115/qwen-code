@@ -81,15 +81,37 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * abandoned as an unproven outcome, so a send that never returns cannot
  * hold the claim, and the Session's operation slot, past the budget
  * either.
+ *
+ * #12827 の H4f。受理したタスク取消をタスクの管理元に配送し、操作ごとの結果を記録する。
+ * すべての判定ではまず最新のコミット済みタスク記録を読む。これは管理元の永続的な表明で、
+ * コミットしたトランザクション内でミラーに反映される。通信応答だけでは判定しない。
+ * 停止要求のコミットがあれば、誰が記録したかにかかわらず受領記録付きで完了する（要求は統合さ
+ * れる）。停止要求なしで終了した実行は task_already_settled で失敗とする。終端の実行で変化し得る
+ * のは配送行だけで、後から停止要求が成立することはない。要求なしで稼働中なら Hosted Harness
+ * の子操作経路で親ジャーナルに停止要求をコミットし、再読込する。稼働中のバックグラウンド Shell
+ * や Monitor の監視は Runtime Broker 経由で停止する。ワーカーは停止印付きの終了処理が記録を確定
+ * させてから応答する。正となるのは記録自身の停止であり、Shell なら要求リビジョン、要求を持た
+ * ない Monitor なら stop_requested の確定である。planned のチャネル配送は Hosted Harness
+ * のチャネル操作経路で取り消す。要求を示すのは cancelRequested フラグで、まだ planned なら取消と
+ * 確定し、すでにアダプターが取得していればフラグを記録したまま送信を続ける。Automation の実行は
+ * Hosted Harness で Turn 単位の停止を要求し、その取消済み終端記録を証拠とする。
+ * 受付応答だけで確定せず、実行の確定を待って受領記録を出す。結果不明の配送はバックオフして
+ * ATTEMPT_BUDGET 回の処理権取得まで再試行する。以後は受理不明の recovery_blocked で保留し、
+ * 再送しない。OperationReconciler だけがこのクラスの AcceptanceEvidence、すなわちタスク記録を使
+ * って確定する。その後に別の取消や閉鎖の連鎖で停止要求が入れば完了、要求がないまま終了すれば失敗
+ * である。保留中の取消でライフサイクルは止めない。予算は再試行の完了回数でなく取得回数を数える。
+ * 進行中の配送はリースを更新し、実行の遅い試行の途中で処理権が奪われることはない。deadlineFor
+ * の期限に達してなお実行中なら結果不明として待機を打ち切り、戻らない送信が予算を越えて処理権と
+ * Session の操作枠を占有することも防ぐ。
  */
 @Component
 public class TaskCancelCoordinator implements AcceptanceEvidence {
     private static final Logger LOG = LoggerFactory.getLogger(
             TaskCancelCoordinator.class);
     private static final int SCAN_LIMIT = 50;
-    /** Claims before an unproven outcome parks (one claim per attempt). */
+    /** Claims before an unproven outcome parks (one claim per attempt). （結果不明の操作を保留するまでの処理権取得回数。1試行につき1回取得する。） */
     static final int ATTEMPT_BUDGET = 16;
-    /** How long a cancel parks before its task's record is read again. */
+    /** How long a cancel parks before its task's record is read again. （保留中の取消についてタスク記録を読み直すまでの時間。） */
     static final Duration PARKED_RECHECK = OperationReconciler.RECHECK;
     /**
      * How long one attempt's send may run before the delivery stops
@@ -97,11 +119,15 @@ public class TaskCancelCoordinator implements AcceptanceEvidence {
      * Harness timeouts (the attachment's load, perhaps behind another
      * caller's, and the child operation request, 30 s each). A longer
      * Harness request timeout raises it; see {@link #deadlineFor}.
+     *
+     * 1試行の送信を配送側が待つ時間の下限。Harness の既定タイムアウトでは、他の呼び出し元の後ろで
+     * 待つこともある接続の読み込みと子操作要求が各30秒なので、正常な試行より十分長くする。Harness
+     * の要求タイムアウトが長ければこの下限も上げる。deadlineFor を参照。
      */
     static final Duration ATTEMPT_DEADLINE = Duration.ofMinutes(5);
     static final String ALREADY_SETTLED = "task_already_settled";
     static final String UNCONFIRMED = "task_cancel_unconfirmed";
-    /** The kinds whose physical owner is a background process. */
+    /** The kinds whose physical owner is a background process. （バックグラウンドプロセスが実体を所有するタスク種別。） */
     private static final Set<String> BACKGROUND_TASK_KINDS = Set.of(
             "background_shell", "monitor");
 
@@ -136,6 +162,10 @@ public class TaskCancelCoordinator implements AcceptanceEvidence {
      * Never below {@link #ATTEMPT_DEADLINE}, nor below four Harness
      * requests: an attempt may renegotiate the client, wait behind another
      * caller's attachment load, make its own, and send the child operation.
+     *
+     * 待機期限は ATTEMPT_DEADLINE 以上かつ Harness 要求4回分以上にする。1試行でクライアントの再
+     * ネゴシエーション、他の呼び出し元の接続読込待ち、自身の読み込み、子操作の送信が必要になり得る
+     * ためである。
      */
     static Duration deadlineFor(Duration requestTimeout) {
         if (requestTimeout == null) {
@@ -188,12 +218,13 @@ public class TaskCancelCoordinator implements AcceptanceEvidence {
         return OperationKind.TASK_CANCEL.name();
     }
 
-    /** A parked cancel resolves only from the record; it is never re-sent. */
+    /** A parked cancel resolves only from the record; it is never re-sent. （保留中の取消はタスク記録だけから結果を確定し、再送しない。） */
     @Override
     public Optional<AcceptanceVerdict> read(ParkedOperation parked) {
         OperationRecord operation = store.findOperation(parked.tenantId(),
                 parked.sessionId(), parked.operationId()).orElse(null);
         // A guard, not an input: the verdict comes from the task's record.
+        // これは判定用の入力でなくガードである。結論はタスク記録から得る。
         if (operation == null
                 || !"RECOVERY_BLOCKED".equals(operation.state())) {
             return Optional.empty();
@@ -208,7 +239,7 @@ public class TaskCancelCoordinator implements AcceptanceEvidence {
                         verdict.outcome().failureCode()));
     }
 
-    /** What the task's committed record proves about a cancellation. */
+    /** What the task's committed record proves about a cancellation. （タスクのコミット済み記録から取消について証明できること。） */
     private record Verdict(TaskCancelOutcome outcome, TaskTarget target) {
         boolean live() {
             return outcome == null;
@@ -235,6 +266,9 @@ public class TaskCancelCoordinator implements AcceptanceEvidence {
         // child_run (child_agent, workflow, background_shell) the record
         // invariant "childRun stop_requested needs its stop request"
         // (ManagedExtensionRecords) makes it imply stopRequested.
+        // stopReason による条件で新たに拾うのは Monitor の確定だけである。child_run（child_agent、
+        // workflow、background_shell）では ManagedExtensionRecords の不変条件により、childRun の
+        // stop_requested には停止要求が必要なので stopRequested が成立する。
         if (target.body().path("stopRequested").asBoolean(false)
                 || target.body().path("cancelRequested").asBoolean(false)
                 || "stop_requested".equals(
@@ -260,6 +294,7 @@ public class TaskCancelCoordinator implements AcceptanceEvidence {
         long period = LeaseRenewalRunner.renewalPeriodMillis(
                 dispatch.getLeaseDuration());
         // A lost lease fails the guarded settlement writes below.
+        // リースを失えば、以下のガード付き確定書き込みは失敗する。
         var renewal = runner.startFixedDelay(
                 period,
                 () -> store.renewLifecycleOperation(tenantId, sessionId,
@@ -282,6 +317,8 @@ public class TaskCancelCoordinator implements AcceptanceEvidence {
                     && claimed.claimGeneration() > ATTEMPT_BUDGET) {
                 // Only claims that outlived their lease get here: never
                 // send past the budget, park on the evidence at hand.
+                // ここに到達するのはリース期間を超えた処理だけである。予算を超えて送信せず、現時点の証拠に基
+                // づいて保留する。
                 retryOrPark(claimed, "the claim budget is spent");
                 return;
             }
@@ -292,6 +329,7 @@ public class TaskCancelCoordinator implements AcceptanceEvidence {
         } catch (RuntimeException error) {
             // A refusal or an unknown transport outcome proves nothing on
             // its own: the record says whether the request landed.
+            // 拒否や結果不明の通信だけでは何も確定できない。要求が反映されたかを示すのは記録である。
             try {
                 verdict = verdict(claimed);
             } catch (RuntimeException unreadable) {
@@ -306,6 +344,9 @@ public class TaskCancelCoordinator implements AcceptanceEvidence {
                     // it again) cannot stop the process on any retry: park
                     // now rather than hold the Session's operation slot,
                     // and with it the close, for the whole budget.
+                    // Runtime Session のコンテキストを持たない Broker では、何回再試行してもプロセスを停止でき
+                    // ない。たとえば新しく起動したプロセスで、Turn または閉鎖処理が再取得する前が該当する。
+                    // 予算が尽きるまで Session の操作枠と閉鎖を待たせず、ここで保留する。
                     park(claimed, failure);
                 } else {
                     retryOrPark(claimed, failure);
@@ -334,6 +375,13 @@ public class TaskCancelCoordinator implements AcceptanceEvidence {
      * executor the waiting delivery holds a thread of, so that executor
      * must stay unbounded (virtual-thread-per-task): on a bounded pool a
      * delivery could wait on its own send queued behind it.
+     *
+     * 送信は専用スレッドで実行する。半開きの Harness ストリームの読み取りを待ってクライアントの
+     * close が動けなくなった事例のように、送信が戻らなくても結果不明のままとし、処理権の全期間を拘束
+     * しない。待機を打ち切っても送信が後で反映される可能性があり、応答消失時と同様に記録で判定し、
+     * 送信側は終了結果をログに残す。送信とそれを待つ配送は同じ実行器を使う。有界のプールでは配送の
+     * 後ろに自身の送信が並んで待ち合わせになり得るため、タスクごとの仮想スレッドを使う無制限の実行器
+     * を保つ。
      */
     private void sendWithinDeadline(OperationRecord operation,
             TaskTarget target) {
@@ -398,6 +446,10 @@ public class TaskCancelCoordinator implements AcceptanceEvidence {
      * background process's stop through the Broker, or a delivery's cancel
      * onto its route Session's journal, or a stop of one Automation wake
      * Turn; all replay-safe.
+     *
+     * 子 Session の実行の停止要求を親ジャーナルに記録する、Broker でバックグラウンドプロセスを停止
+     * する、配送の取消を経路 Session のジャーナルに記録する、または Automation のウェイク Turn
+     * を1つ停止する。いずれも再生してよい。
      */
     private void send(OperationRecord operation, TaskTarget target) {
         if ("automation_run".equals(target.kind())) {
@@ -429,6 +481,8 @@ public class TaskCancelCoordinator implements AcceptanceEvidence {
             // get(), not join(): the attempt deadline abandons a send with
             // an interrupt, which join() ignores, so a Broker stage that
             // never settles would hold this thread.
+            // join() は割り込みを無視するため get() を使う。試行の期限で送信待ちを割り込みにより打ち切って
+            // も、join() では完了しない Broker の処理がこのスレッドを拘束し続ける。
             try {
                 stopping.get();
             } catch (InterruptedException error) {

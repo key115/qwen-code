@@ -47,13 +47,25 @@ import java.util.function.Supplier;
  * backoff and, past the bound, recorded unknown — never guessed; a scanner
  * whose lease another claim has taken cannot move the ledger. See
  * docs/design/2026-10-07-managed-automation-runtime.md, decisions 5–8.
+ *
+ * H6b の自動処理スキャナーは候補を見つけて処理権を取得する。モデルを直接動かすことはない。
+ * 各周期でアトミックにコミットされた定義を読み、有効な定義ごとにリースとフェンスの下で処理権を
+ * 取る。処理済みの時刻以降の実行枠をホストのタイムゾーンデータベースから算出し、重複時と取りこぼ
+ * し時のポリシーに基づき、各枠に実行・スキップ・実行漏れのいずれかを記録する。処理権を行に永続化
+ * してから、1回分の実行を冪等な Harness 操作として起動する。上限のあるプールで行を処理するため、
+ * ゲート判定を伴う起動が遅くても同じ周期の他の定義の行は進められる。各行の処理権はタスク開始時に
+ * 取得し、リース期間もその時点から数える（#15418）。ただし周期の終了時には各行の完了を待つので、
+ * 遅い行が1つあればそのノードが扱う全定義の次の周期は遅れる（#15667）。応答を失った処理は後続の
+ * 周期で上限付きバックオフにより再試行し、上限に達したら結果を推測せず不明と記録する。
+ * 別の処理がリースを獲得した後は元のスキャナーが台帳を進めることはできない。
+ * docs/design/2026-10-07-managed-automation-runtime.md の決定事項5～8を参照。
  */
 @Service
 public class AutomationScanner {
     private static final Logger LOG = LoggerFactory
             .getLogger(AutomationScanner.class);
     private static final int SCAN_LIMIT = 100;
-    /** Re-drives of one claim before its answer is recorded unknown. */
+    /** Re-drives of one claim before its answer is recorded unknown. （結果を不明と記録するまでに、同一の処理を再試行できる回数。） */
     static final int MAX_FIRE_ATTEMPTS = 64;
     public static final String TRIGGER_SCHEDULED = "scheduled";
     public static final String TRIGGER_MANUAL = "manual";
@@ -64,12 +76,17 @@ public class AutomationScanner {
     public static final String REASON_REVISION_STALE = "revision_stale";
     public static final String REASON_DEFINITION_RETIRED = "definition_retired";
     public static final String REASON_ANSWER_UNOBTAINABLE = "answer_unobtainable";
-    /** The gate probe withheld the fire (docs/design/2026-10-22-managed-automation-gate.md). */
+    /** The gate probe withheld the fire (docs/design/2026-10-22-managed-automation-gate.md).
+     * ゲートのプローブ判定により起動を見送った。docs/design/2026-10-22-managed-automation-gate.md
+     * を参照。
+     */
     public static final String REASON_GATE_QUIET = "gate_quiet";
     public static final String REASON_GATE_FAILED = "gate_failed";
     public static final String REASON_GATE_BLOCKED = "gate_blocked";
     public static final String REASON_GATE_UNKNOWN = "gate_unknown";
-    /** The fire route's refusal codes a retry can never change (R3-11). */
+    /** The fire route's refusal codes a retry can never change (R3-11).
+     * 起動経路が返す拒否コードのうち、再試行しても結果が変わらないもの（R3-11）。
+     */
     private static final Set<String> DEFINITIVE_REFUSALS = Set.of(
             "invalid_automation_operation", "automation_mode_disabled",
             "automation_count_limit", "automation_operation_conflict");
@@ -122,7 +139,7 @@ public class AutomationScanner {
         }
     }
 
-    /** One tick at {@code now}; answers how many occurrences fired. */
+    /** One tick at {@code now}; answers how many occurrences fired. （時刻 now で1周期分を処理し、起動した件数を返す。） */
     public int tick(long now) {
         // Rows go to a bounded pool, one task per candidate: a gated fire
         // can hold the Harness relay for tens of seconds and a serial tick
@@ -132,18 +149,29 @@ public class AutomationScanner {
         // queued task never holds an expiring lease, and two tasks racing
         // one row meet the same atomic claim guard two nodes do. The tick
         // joins before returning, so fixedDelay still never overlaps ticks.
+        // 候補ごとに1タスクを割り当て、上限のあるプールで行を処理する。ゲート判定付きの起動は Harness
+        // への中継を数十秒占有し得るため、逐次処理では1つの遅い定義がノード上の全定義を遅らせていた
+        // （#15418）。各行の処理権の取得と、その時点から有効なリースの確保は自身のタスク内で行う。
+        // 待機中にリースが期限切れになることはなく、同じ行を争う2つのタスクにも、2台のノードが競合する
+        // ときと同じアトミックな取得条件が適用される。すべてのタスクの完了を待って戻るため、fixedDelay
+        // の各周期は重ならない。
         Map<FutureTask<Integer>, ScheduleRow> pending = new LinkedHashMap<>();
         Set<String> submitted = new HashSet<>();
         for (ScheduleRow row : store.findArmed(now, SCAN_LIMIT)) {
             pending.put(new FutureTask<>(() -> claimed(row, now, true)), row);
             // The same NUL separator the store's composite keys use: no
             // tenant or schedule id character set has to keep this safe.
+            // ストアの複合キーと同じ NUL 区切りを使う。テナント ID やスケジュール ID の文字集合に制約を置
+            // かずに区別できる。
             submitted.add(row.tenantId() + '\0' + row.scheduleId());
         }
         // Claims whose answer was lost belong to live definitions whether
         // or not they are still armed: a disabled definition's manual run
         // is re-driven here. An armed row holding one fires its re-drive in
         // the same task, so it appears in this loop once.
+        // 応答を失った処理は、現在有効かどうかにかかわらず、存続中の定義に属する。無効化済みの定義の手動
+        // 実行もここで再試行する。有効な行に未確定の処理があるときは同じタスクで再試行し、このループでは
+        // 1回だけ扱う。
         for (ScheduleRow row : store.findFiringSchedules(now, SCAN_LIMIT)) {
             if (submitted.add(row.tenantId() + '\0' + row.scheduleId())) {
                 pending.put(new FutureTask<>(() -> claimed(row, now, false)), row);
@@ -163,6 +191,8 @@ public class AutomationScanner {
                 // Context close interrupted the join: any acquired claims
                 // remain durable. Stop joining instead of parking the
                 // shutdown behind the relay's timeouts.
+                // コンテキスト終了で完了待ちが中断された。取得済みの処理権は永続化されているため、
+                // 中継のタイムアウトまで終了を引き延ばさずに待機を打ち切る。
                 Thread.currentThread().interrupt();
                 if (failure == null) {
                     failure = error;
@@ -172,6 +202,8 @@ public class AutomationScanner {
                 // Join every task before reporting one failure: the rows
                 // are independent, and a tick must never return with work
                 // still owed to the caller's lease accounting.
+                // 各行は独立している。1件の失敗を報告する前に全タスクの完了を待ち、呼び出し元でリースの計上
+                // 対象になる作業を残したまま周期を終了しない。
                 if (failure == null) {
                     failure = error.getCause();
                 } else {
@@ -182,6 +214,8 @@ public class AutomationScanner {
                     // The sample is the only record of an additional
                     // failure, so a message-less one must still name
                     // itself instead of rendering "failure=null".
+                    // 追加の失敗はこのサンプルにしか残らない。例外メッセージがなくても「failure=null」と表示せ
+                    // ず、失敗の種類を示す。
                     Throwable cause = error.getCause();
                     String detail = cause.getMessage() != null
                             ? cause.getMessage()
@@ -216,6 +250,9 @@ public class AutomationScanner {
         // a long tick — up to the pool's depth times the fire's hold —
         // must never hand out an already-expired lease another node can
         // take the moment it is written.
+        // リース期間は周期の開始時でなく処理権を取った時点から数える。1周期はプールの待ち行列の深さと1回
+        // の起動の占有時間の積だけ長くなり得る。発行した時点ですでに期限切れで、書き込むなり別のノードが
+        // 取得できるリースは渡さない。
         long claimNow = clock.get();
         long fence = store.claim(row.tenantId(), row.scheduleId(), owner,
                 claimNow + settings.getLease().toMillis(), claimNow);
@@ -226,6 +263,8 @@ public class AutomationScanner {
             // The row as it stands under the lease, not the pre-claim
             // snapshot: a definition disabled or retired meanwhile derives
             // no slots.
+            // 取得前のスナップショットではなく、リース下での現在の行を使う。その間に無効化または廃止された
+            // 定義については実行枠を生成しない。
             ScheduleRow fresh = store.findSchedule(row.tenantId(),
                     row.scheduleId()).orElse(row);
             int fired = redrive(fresh, fence, now);
@@ -246,6 +285,9 @@ public class AutomationScanner {
     }
 
     /** Claims whose answer was lost: the same operation, re-driven, each
+     *
+     * 応答を失った各処理では同一の操作を再試行する。1行の拒否が他の行や実行枠を妨げないよう、
+     * 個別に処理する。
      * on its own so one refusing row never blocks the others or the slots. */
     private int redrive(ScheduleRow row, long fence, long now) {
         int fired = 0;
@@ -308,6 +350,8 @@ public class AutomationScanner {
         }
         // Every minute up to now is covered: the next tick starts here, and
         // a later revision never re-arms a covered slot.
+        // 現在までの各分を処理済みとする。次の周期はこの位置から始まり、後で定義が改訂されても処理済みの
+        // 枠が再び実行対象になることはない。
         long covered = Math.floorDiv(now, 60_000L) * 60_000L;
         if (covered > from) {
             store.advanceWatermark(row.tenantId(), row.scheduleId(), owner,
@@ -316,7 +360,7 @@ public class AutomationScanner {
         return fired;
     }
 
-    /** The late slots the catch-up policy fires: none, the newest, or N. */
+    /** The late slots the catch-up policy fires: none, the newest, or N. （遅れた枠のうち補完ポリシーで起動する分。なし、最新の1枠、または N 枠。） */
     private Set<Long> catchUpSlots(ScheduleRow row, List<Long> slots,
             long now) {
         List<Long> late = new ArrayList<>();
@@ -343,6 +387,10 @@ public class AutomationScanner {
      * One due slot: an existing decision stands; a target that is not
      * active skips; the overlap policy admits against the active count; an
      * admitted occurrence is recorded firing before the Harness is asked.
+     *
+     * 期限を迎えた1枠を処理する。既存の判定は維持し、対象が非アクティブならスキップする。
+     * 重複ポリシーに従い実行中の件数を基に受け入れを決め、許可した実行は Harness へ依頼する前に起動
+     * 処理中と記録する。
      */
     private boolean decide(ScheduleRow row, long fence, long slot,
             String trigger, long now) {
@@ -363,6 +411,11 @@ public class AutomationScanner {
             // stands; a crashed one settles and frees the slot chain and
             // the lease; a definition the Harness reports retired refresh-
             // retires here instead of standing forever.
+            // Harness が停止したまま残った実行は、起動や Turn が Session を読み込むまで、この拒否状態と
+            // ウェイク用 Turn が Workspace に保持するリースを解放しない。重複ポリシーが skip ならその機会
+            // は来ない。まず Harness に妨げとなっている実行を照合させる。実行中なら状態は変わらず拒否を
+            // 維持し、異常終了なら確定して後続枠とリースを解放する。Harness が廃止済みと報告した定義もここ
+            // で反映して廃止し、拒否が続くのを防ぐ。
             ReconcileOutcome outcome = reconcileBlockingRuns(row);
             if (outcome.definitionEnded()) {
                 record(row, fence, key, slot, trigger,
@@ -378,6 +431,10 @@ public class AutomationScanner {
                 // active, subtracting only what STILL appears blocking:
                 // resolving what the answer proved terminal while the
                 // mirror already drops it must not subtract twice.
+                // ミラーの訂正は、応答を返したコミットが直前に適用したイベントストリームで届く。
+                // ホストのストアではコミット時に同期的に記録を適用し、ミラーが遅れるのは単体テストの代替実装
+                // の挙動である。実行中の件数を数え直し、その時点でも妨げとなっているものだけを差し引く。
+                // 終了が確認された実行をミラーがすでに除外していれば、二重に差し引かない。
                 int fanOut = Math.max(2, settings.getConcurrency() + 1);
                 int after = store.countActive(row.tenantId(),
                         row.scheduleId());
@@ -418,6 +475,9 @@ public class AutomationScanner {
      * What one decision learned by reconciling: the occurrence keys whose
      * runs the pass provably unblocked, and whether the definition — or its
      * Session, as the Store confirms — is gone for good.
+     *
+     * 1回の判定で照合により判明した内容。実行を妨げなくなったことが確認できたオカレンスのキーと、
+     * 定義自体、あるいはストアが確認するその Session が恒久的に失われたかどうか。
      */
     private record ReconcileOutcome(Set<String> resolved,
             boolean definitionEnded) {
@@ -432,6 +492,12 @@ public class AutomationScanner {
      * keeps the refusal and the next due slot retries; a retired
      * definition or Session ends here, the way a fired answer's refusal
      * refresh-terminates its mirror.
+     *
+     * 件数に基づく拒否の原因となった実行を Harness と照合する。それぞれの Session を読み込んで
+     * ウェイク処理の異常終了の分類と後処理を実行し、該当するウェイク用 Turn の実行が確定したか、
+     * 保留状態が解けてリースが戻ったかを返す。稼働中の実行には手を加えない。応答が得られなければ拒否
+     * を維持して次の枠で再試行する。定義や Session が廃止済みなら、起動に対する拒否応答を受けて
+     * ミラーへ終了を反映するときと同様に、ここで終了する。
      */
     private ReconcileOutcome reconcileBlockingRuns(ScheduleRow row) {
         Set<String> resolved = new HashSet<>();
@@ -452,6 +518,9 @@ public class AutomationScanner {
                 // may have settled a different, older pending input
                 // while this run is still live, and the journal
                 // vocabulary's `settled` is the mirror's `completed`.
+                // 判定は要求したオカレンスの実行記録を根拠とし、経路が返す repaired フラグには依存しない。
+                // その実行が続いていても、経路側では別の古い保留入力を確定させた可能性がある。ジャーナルの
+                // settled はミラー上の completed に相当する。
                 String state = run instanceof Map<?, ?> summary
                         ? String.valueOf(summary.get("state"))
                         : null;
@@ -467,6 +536,8 @@ public class AutomationScanner {
                     // The chain — or its Session — is gone for good:
                     // refresh the mirror like a fired answer does instead
                     // of recording skipped-overlap for every future slot.
+                    // この一連の実行、またはその Session は恒久的に失われた。以後の枠をすべて重複による
+                    // スキップと記録せず、起動応答の場合と同じようにミラーを更新する。
                     store.retire(row.tenantId(), row.scheduleId(),
                             clock.get());
                     return new ReconcileOutcome(resolved, true);
@@ -474,6 +545,8 @@ public class AutomationScanner {
                 // An unanswered reconcile tries nothing further this
                 // decision: the refusal it stood behind is the accurate
                 // record, and the next due slot re-drives the repair.
+                // 照合の応答がなければ今回の判定で先には進まない。元の拒否をそのまま正確な記録として残し、
+                // 次の枠で修復を再試行する。
                 LOG.warn("automation reconcile failed tenant={} schedule={}"
                         + " occurrence={} failure={}", row.tenantId(),
                         row.scheduleId(), blocking.occurrence()
@@ -488,7 +561,7 @@ public class AutomationScanner {
         return new ReconcileOutcome(resolved, false);
     }
 
-    /** Why a due occurrence may not fire now, or null when it may. */
+    /** Why a due occurrence may not fire now, or null when it may. （到来した枠で今すぐ起動できない理由。起動可能なら null。） */
     public String admissionRefusal(ScheduleRow row) {
         if (!"ACTIVE".equals(store.sessionStatus(row.tenantId(),
                 row.sessionId()))) {
@@ -499,6 +572,9 @@ public class AutomationScanner {
         // the moment the Session idles: under any overlap policy a new fire
         // would overtake the Turn, and a recurring definition could starve
         // it indefinitely. The waiting Turn goes first.
+        // Session を待つ公開 Turn はディスパッチャーがバックオフして再試行する。一方、ウェイク処理は
+        // Session が空くとすぐに待機中の自動処理入力を開始する。どの重複ポリシーでも新たな起動が先を
+        // 越し、定期実行なら Turn が永遠に待たされ得るため、待機中の Turn を優先する。
         if (store.hasOpenTurn(row.tenantId(), row.sessionId())) {
             return REASON_OVERLAP;
         }
@@ -515,6 +591,12 @@ public class AutomationScanner {
      * definitions end with it. One still ACTIVE takes a transient refusal's
      * path — the fire's bounded backoff, the reconcile's standing refusal —
      * and its mirror stays live.
+     *
+     * hosted_session_not_found という拒否が Session の終了を意味するかを判定する。この応答で分かるの
+     * は、その Harness が Session を保持していないことだけである。処理を完了して Session を手放した
+     * プールメンバーも同じ応答を返すため（#15795）、ストアで判定する。ACTIVE を離れた Session
+     * はそこへ戻らず、受け入れ判定でも全枠がスキップされるので定義も終了する。まだ ACTIVE なら一時的
+     * な拒否として扱い、起動側は上限付きバックオフ、照合側は拒否を維持する。ミラーは存続させる。
      */
     private boolean sessionEnded(ScheduleRow row, String code) {
         return "hosted_session_not_found".equals(code)
@@ -522,7 +604,7 @@ public class AutomationScanner {
                         row.sessionId()));
     }
 
-    /** The count-based arm of the admission, priced against {@code active}. */
+    /** The count-based arm of the admission, priced against {@code active}. （受け入れ判定のうち、実行中の件数 active に基づく部分。） */
     private String countRefusal(ScheduleRow row, int active) {
         return switch (row.overlap()) {
             case "queue_one" -> active < 2 ? null : REASON_OVERLAP;
@@ -546,6 +628,11 @@ public class AutomationScanner {
      * re-pinned to the live revision before a second try, else skipped; a
      * definition that ended skips and retires the mirror. Anything else
      * propagates to the caller's backoff.
+     *
+     * 起動処理中のオカレンスを Harness 経由で1件起動し、呼び出し元のリース（owner、fence）の下で行の
+     * 結果を確定する。正常応答なら起動済みとする。途中で定義に変更があれば一度だけ再読込し、
+     * 現在のリビジョンに行を結び直して再試行し、それでも合わなければスキップする。定義が終了していれ
+     * ばスキップしてミラーを廃止する。他の失敗は呼び出し元へ伝え、バックオフに従う。
      */
     public boolean fire(ScheduleRow row, OccurrenceRow occurrence,
             String owner, long fence, long now) {
@@ -571,6 +658,8 @@ public class AutomationScanner {
             if ("automation_revision_stale".equals(code)) {
                 // A definition changed after this scanner read it: reload
                 // the committed projection and re-pin the claim once.
+                // スキャナーが読んだ後で定義が変わった。コミット済みの投影を読み直し、処理権の対象リビジョン
+                // を一度だけ設定し直す。
                 Optional<ScheduleRow> moved = Optional.empty();
                 if (mayRepin) {
                     moved = store.findSchedule(row.tenantId(),
@@ -613,6 +702,9 @@ public class AutomationScanner {
                 // one like hosted_session_blocked most of all — defers and
                 // re-drives under the bounded backoff, visible at
                 // MAX_FIRE_ATTEMPTS rather than skipped forever.
+                // 枠を永久に確定させるのは、この経路が返す確定的な自動処理の拒否だけである。他の 4xx、特に
+                // hosted_session_blocked など一時的な Session 状態による拒否は保留して上限付きバックオフで再
+                // 試行する。永続的なスキップにはせず、MAX_FIRE_ATTEMPTS に達した時点で表面化させる。
                 store.settleOccurrence(row.tenantId(), row.scheduleId(),
                         occurrence.occurrenceKey(),
                         AutomationLedgerStore.OUTCOME_SKIPPED, code, owner,
@@ -626,6 +718,9 @@ public class AutomationScanner {
         // its own reason, with the detail. The definition's gate status
         // moves once the occurrence is settled, so a settle that fails and is
         // re-driven does not count its replayed answer twice.
+        // ゲート付き定義の応答はプローブの判定を伝える。配送した場合だけ実行の処理権を取得しており、
+        // 他の結果はそれぞれの理由と詳細を添えて枠をスキップと確定する。定義のゲート状態はオカレンスの
+        // 確定後に更新する。確定に失敗して再試行しても、再生された応答を二重計上しない。
         if (answer != null && answer.get("gate") instanceof Map<?, ?> gate) {
             String outcome = String.valueOf(gate.get("outcome"));
             String detail = gate.get("detail") instanceof String text
@@ -667,6 +762,10 @@ public class AutomationScanner {
      * A fire whose answer could not be obtained: the claim stays firing
      * and is re-driven with backoff; past the bound it is recorded unknown
      * — visible, never re-driven, never counted as a run that ended.
+     *
+     * 起動の応答を取得できなかった場合、処理権を起動処理中に保ち、バックオフして再試行する。
+     * 上限を越えたら不明と記録して結果を見える形で残す。以後は再試行せず、終了した実行の件数にも含め
+     * ない。
      */
     void defer(ScheduleRow row, OccurrenceRow occurrence, String owner,
             long fence, RuntimeException error, long now) {

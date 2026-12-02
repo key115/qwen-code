@@ -1,4 +1,6 @@
 //! Parity check for `zoom` error wording.
+//!
+//! `zoom` のエラー文言を参照実装と照合する。
 
 use std::io::{Read, Write};
 use std::time::{Duration, Instant};
@@ -67,6 +69,7 @@ fn main() {
         .unwrap();
 
     // 1. Invalid region (x2 ≤ x1).
+    // 1. x2 ≤ x1 を満たす無効な領域。
     let r1 = req(
         &mut pipe,
         &format!(
@@ -81,6 +84,7 @@ fn main() {
     println!("Invalid-region err OK");
 
     // 2. Region too wide.
+    // 2. 幅が大きすぎる領域。
     let r2 = req(
         &mut pipe,
         &format!(
@@ -95,6 +99,7 @@ fn main() {
     println!("Too-wide err OK");
 
     // 3. Real zoom — small region.
+    // 3. 小さな領域を実際に拡大する。
     let r3 = req(
         &mut pipe,
         &format!(

@@ -22,10 +22,35 @@
 //! - **macOS**: existing legacy-cleanup steps (LaunchAgent plist + update
 //!   script), plus a hint to run `qwen-cua-driver diagnose` for a full
 //!   TCC / cdhash / install layout dump.
+//!
+//! `qwen-cua-driver doctor` は環境とインストール状態を診断する。
+//!
+//! doctor サブコマンドはプラットフォームに応じて複数の診断を行い、
+//! 構造化したレポートを出力する。既定はプレーンテキストで、`--json` を
+//! 指定すると JSON になる。各診断は `[ok]`、`[warn]`、`[err]` のいずれかを
+//! 付けて1行ずつ表示するので、詳細を残しながら grep で検索しやすい。
+//!
+//! すべての診断が `[ok]` または `[warn]` なら終了コードは `0`。一つ以上の診断が `[err]` で
+//! 失敗したときだけ非ゼロになる。たとえば、バイナリが自身のインストール先を読めない場合が
+//! 該当する。Windows で対話型デスクトップ以外から起動した場合のような警告では失敗にしない。
+//! CI で `doctor` を実行してレポートを得る場合など、これが意図した状態のこともある。
+//!
+//! 診断項目の分類。
+//!
+//! 全プラットフォーム共通で、バージョン、アーキテクチャ、
+//! インストール構成、ホームディレクトリ、テレメトリの状態を確認する。
+//! Windows では、対話型デスクトップセッションの検出（セッション 0 なら警告）、
+//! UI Automation の COM の利用可否、列挙したトップレベルウィンドウの数を確認する。
+//! Linux では `DISPLAY` の有無、X11 への接続可否、
+//! AT-SPI バスが利用できるかどうかの手がかりを確認する。
+//! macOS では従来のクリーンアップ（LaunchAgent の plist と更新スクリプト）を行い、TCC、
+//! cdhash、インストール構成の詳細をすべて表示する `qwen-cua-driver diagnose` を案内する。
 
 use std::path::PathBuf;
 
 /// Probe outcome.
+///
+/// 診断の判定。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
     Ok,
@@ -44,15 +69,24 @@ impl Status {
 }
 
 /// One probe result.
+///
+/// 一つの診断結果。
 #[derive(Debug, Clone)]
 pub struct Probe {
     /// Short stable label (e.g. `"binary"`, `"home dir"`).
+    ///
+    /// `"binary"` や `"home dir"` など、短く安定したラベル。
     pub label: String,
     pub status: Status,
     /// One-line summary printed next to the tag.
+    ///
+    /// 判定のタグの横に表示する、1行の要約。
     pub message: String,
     /// Optional multi-line detail (continuation lines indented under the
     /// summary in text mode, separate JSON field in `--json` mode).
+    ///
+    /// 任意の複数行の詳細。テキスト表示では要約の下にインデントし、
+    /// `--json` モードでは JSON の別フィールドに入れる。
     pub detail: Option<String>,
 }
 
@@ -88,6 +122,8 @@ impl Probe {
 }
 
 /// Aggregated probe results for one `doctor` run.
+///
+/// `doctor` の1回の実行で得られた診断結果をまとめたもの。
 #[derive(Debug, Clone, Default)]
 pub struct Report {
     pub probes: Vec<Probe>,
@@ -100,12 +136,18 @@ impl Report {
 
     /// True iff at least one probe is `Status::Err`. Drives the process
     /// exit code — warnings never fail the run.
+    ///
+    /// 一つ以上の診断が `Status::Err` の場合に限り真となる。
+    /// これでプロセスの終了コードを決める。警告だけで失敗にはしない。
     pub fn has_errors(&self) -> bool {
         self.probes.iter().any(|p| p.status == Status::Err)
     }
 
     /// Plain-text rendering. Each probe is one summary line; multi-line
     /// `detail` blocks are indented underneath.
+    ///
+    /// プレーンテキスト形式で表示する。各診断の要約は
+    /// 1行で、複数行の `detail` はその下にインデントする。
     pub fn to_text(&self) -> String {
         let mut out = String::new();
         for probe in &self.probes {
@@ -157,9 +199,13 @@ impl Report {
 }
 
 // ── Cross-platform probes ─────────────────────────────────────────────────
+// 全プラットフォーム共通の診断。
 
 /// Probe: version + target triple — the same string `qwen-cua-driver --version`
 /// returns, plus the build-time target so the user can sanity-check arch.
+///
+/// バージョンとターゲットトリプルを確認する。`qwen-cua-driver --version` の出力と
+/// 同じ文字列にビルド時のターゲットを添え、利用者がアーキテクチャを確認できるようにする。
 fn probe_version() -> Probe {
     let version = env!("CARGO_PKG_VERSION");
     let target = build_target_triple();
@@ -169,6 +215,9 @@ fn probe_version() -> Probe {
 /// Build-time target triple. We don't have a `built` crate dependency, so
 /// we synthesise `<arch>-<os>` which is enough to disambiguate the host
 /// without adding a new transitive dep.
+///
+/// ビルド時のターゲットトリプル。`built` クレートには依存していないため、`<arch>-<os>`
+/// という形式を組み立てる。推移的な依存を増やさずホストを区別するにはこれで十分である。
 fn build_target_triple() -> String {
     format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS)
 }
@@ -176,6 +225,10 @@ fn build_target_triple() -> String {
 /// Probe: where the binary lives on disk. Resolves symlinks (e.g. the
 /// `~/.local/bin/qwen-cua-driver -> packages/current/cua-driver` chain) so the
 /// user sees the actual versioned release dir.
+///
+/// ディスク上のバイナリの場所を確認する。
+/// `~/.local/bin/qwen-cua-driver -> packages/current/cua-driver` のようなシンボリックリンクを
+/// たどり、実際に使っているバージョン別のリリースディレクトリを表示する。
 fn probe_install_layout() -> Probe {
     let exe = std::env::current_exe();
     match exe {
@@ -198,6 +251,11 @@ fn probe_install_layout() -> Probe {
 /// release dirs so the user can sanity-check
 /// `CUA_DRIVER_RS_KEEP_VERSIONS` is doing the right thing. Renamed from
 /// `.cua-driver-rs/` in v0.2.16 to match the install-path rename (PR #1644).
+///
+/// パッケージのホームディレクトリ（`~/.cua-driver`）を調べる。キャッシュされた
+/// リリースディレクトリを数え、利用者が `CUA_DRIVER_RS_KEEP_VERSIONS` の
+/// 効果を確かめられるようにする。インストール先の改名に合わせ、
+/// v0.2.16 で `.cua-driver-rs/` から改名した（PR #1644）。
 fn probe_home_dir() -> Probe {
     let home = match home_dir() {
         Some(h) => h,
@@ -217,6 +275,9 @@ fn probe_home_dir() -> Probe {
     // Only count subdirectories — bare files inside `releases/` (stray
     // download artifacts, lock files, .DS_Store) are not actual cached
     // versions and shouldn't inflate the "release dir(s) cached" metric.
+    // 数えるのはサブディレクトリだけ。`releases/` 直下に残ったダウンロードの
+    // 残骸、ロックファイル、.DS_Store などのファイルはキャッシュ済み
+    // バージョンではないため、「release dir(s) cached」の件数に含めない。
     let release_count = std::fs::read_dir(&releases)
         .map(|entries| {
             entries
@@ -236,6 +297,9 @@ fn probe_home_dir() -> Probe {
 }
 
 /// Probe the same effective persisted/environment state as `telemetry status`.
+///
+/// `telemetry status` と同じ方法で、永続化された
+/// 設定と環境変数を反映した実効状態を調べる。
 fn probe_telemetry() -> Probe {
     let status = crate::telemetry::status();
     if status.enabled {
@@ -257,6 +321,8 @@ fn probe_telemetry() -> Probe {
 }
 
 /// `$HOME` on Unix, `%USERPROFILE%` on Windows.
+///
+/// Unix では `$HOME`、Windows では `%USERPROFILE%`。
 fn home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
@@ -264,8 +330,11 @@ fn home_dir() -> Option<PathBuf> {
 }
 
 // ── Platform-specific probe entry-points ──────────────────────────────────
+// プラットフォーム別診断のエントリーポイント。
 
 /// Append every platform-specific probe to the report.
+///
+/// プラットフォーム固有の診断結果をすべてレポートに追加する。
 #[cfg(target_os = "windows")]
 fn append_platform_probes(report: &mut Report) {
     use platform_windows::diagnostics as diag;
@@ -275,6 +344,10 @@ fn append_platform_probes(report: &mut Report) {
     // attached WindowStation+Desktop, which silently breaks every
     // window-driving tool. Surface the misconfiguration directly so users
     // don't waste hours debugging tools that are working as designed.
+    // 対話型デスクトップの有無を確認する、Windows で特に重要な診断。SSH や大半のサービスから
+    // 起動したプロセスは、WindowStation と Desktop が割り当てられていないセッション 0 で動く。
+    // その場合、すべてのウィンドウ操作ツールが明確なエラーもなく動作しなくなる。設定の問題を
+    // 直接知らせ、設計どおりに動いているツールの調査に利用者が何時間も費やすのを避ける。
     let desktop = diag::desktop_state();
     let in_session_0 = match desktop.session_id {
         Some(0) => {
@@ -340,6 +413,7 @@ fn append_platform_probes(report: &mut Report) {
     };
 
     // COM / UI Automation availability.
+    // COM と UI Automation が利用できるか確認する。
     match diag::ui_automation_available() {
         Ok(()) => report.push(Probe::ok(
             "UI Automation",
@@ -354,6 +428,8 @@ fn append_platform_probes(report: &mut Report) {
     // EnumWindows count — cross-check the session probe. When Session 0
     // is in play, this almost always reports zero visible windows, which
     // reinforces the warning above instead of looking like a separate bug.
+    // EnumWindows の件数でセッションの診断結果を照合する。セッション 0 では通常、表示中の
+    // ウィンドウが0件となる。別の不具合に見せず、先の警告を裏付ける結果として示す。
     let visible = platform_windows::win32::list_windows(None).len();
     let probe = Probe::ok(
         "EnumWindows visible",
@@ -376,6 +452,13 @@ fn append_platform_probes(report: &mut Report) {
 ///
 /// Kept separate from `append_platform_probes` so it's straightforward to
 /// unit-test the timeout path without invoking the full doctor run.
+///
+/// AT-SPI アクセシビリティバスに対し `gdbus introspect` を実行し、`timeout` 以内に
+/// 成功したかを報告する。起動失敗、タイムアウト、非ゼロ終了はいずれも `false` にまとめる。
+/// 呼び出し元が必要とするのは障害の種類ではなく、バスに到達できるかどうかである。
+///
+/// doctor 全体を実行せず、タイムアウト時の経路を
+/// 単体テストできるよう、`append_platform_probes` から分けている。
 #[cfg(target_os = "linux")]
 fn probe_at_spi_bus_via_gdbus(timeout: std::time::Duration) -> bool {
     use std::process::{Command, Stdio};
@@ -401,6 +484,8 @@ fn probe_at_spi_bus_via_gdbus(timeout: std::time::Duration) -> bool {
         Ok(None) | Err(_) => {
             // Timed out or failed — kill the stuck child so we don't leave a
             // gdbus process hanging around after `doctor` exits.
+            // タイムアウトまたは失敗時には、`doctor` の終了後も gdbus プロセスが
+            // 残らないよう、応答しない子プロセスを終了させる。
             let _ = child.kill();
             let _ = child.wait();
             false
@@ -447,6 +532,9 @@ fn append_platform_probes(report: &mut Report) {
     // unreachable display or a healthy display with no top-level windows
     // open — `list_windows` doesn't distinguish the two — so the warning
     // hedges instead of asserting a connection failure.
+    // X11 のウィンドウ列挙を確認する。結果が空でも、ディスプレイに接続できない場合
+    // と、正常だが開いたトップレベルウィンドウがない場合の両方があり、
+    // `list_windows` は区別しない。したがって警告文では接続失敗と断定しない。
     match platform_linux::x11::list_windows(None) {
         v if v.is_empty() => report.push(Probe::warn(
             "X11 connection",
@@ -466,6 +554,8 @@ fn append_platform_probes(report: &mut Report) {
     // the AT_SPI_BUS env var which the at-spi daemon advertises when
     // running, and fall back to checking gdbus's view of the
     // org.a11y.Bus name.
+    // AT-SPI バスを確認する。D-Bus には直接リンクせず、まず稼働中の at-spi デーモンが公開する
+    // 環境変数 AT_SPI_BUS を確認し、なければ gdbus で org.a11y.Bus という名前を確認する。
     let at_spi_env = std::env::var("AT_SPI_BUS").ok().filter(|v| !v.is_empty());
     match at_spi_env {
         Some(addr) => report.push(Probe::ok(
@@ -478,6 +568,9 @@ fn append_platform_probes(report: &mut Report) {
             // gdbus introspect to complete (single round-trip on the
             // session bus) and short enough that a stuck bus surfaces
             // as a warning instead of looking like the binary froze.
+            // セッションバスのデーモンが応答しないまま `doctor` を無期限に止めないよう、待機時間に
+            // 上限を設ける。3秒あれば、正常ならセッションバスを1往復する gdbus introspect が
+            // 完了する。バスが停止している場合にも、バイナリのフリーズに見える前に警告を出せる。
             let bus_ok = probe_at_spi_bus_via_gdbus(std::time::Duration::from_secs(3));
             if bus_ok {
                 report.push(Probe::ok(
@@ -501,6 +594,8 @@ fn append_platform_probes(report: &mut Report) {
     // The legacy cleanup behavior — preserved as opportunistic probes so
     // existing users on stale installs still get the cleanup, but the
     // output is now structured.
+    // 従来のクリーンアップは、古いインストール環境でも引き続き実施できるよう、
+    // 機会があれば行う診断として残している。結果は構造化して出力する。
     let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
     let legacy_plist =
         format!("{home}/Library/LaunchAgents/com.qwencode.qwen_cua_driver_updater.plist");
@@ -559,8 +654,11 @@ fn append_platform_probes(report: &mut Report) {
 }
 
 // ── Public entry point ────────────────────────────────────────────────────
+// 公開のエントリーポイント。
 
 /// Run every probe and return the aggregated report.
+///
+/// すべての診断を実行し、まとめたレポートを返す。
 pub fn run() -> Report {
     let mut report = Report::default();
     report.push(probe_version());
@@ -607,6 +705,7 @@ mod tests {
         r.push(Probe::warn("b", "bravo"));
         let json = r.to_json();
         // Warnings do not fail the run — exit-code-driving flag stays true.
+        // 警告だけでは診断を失敗にしない。終了コードを決めるフラグは真のまま。
         assert_eq!(json["ok"], serde_json::Value::Bool(true));
     }
 
@@ -637,6 +736,8 @@ mod tests {
     fn cross_platform_probes_always_emit_something() {
         // Smoke test: run the cross-platform probes and confirm they all
         // produced a probe (no silent dropouts).
+        // 全プラットフォーム共通の診断を実行するスモークテスト。
+        // 結果を出さずに抜けたものがないことを確認する。
         let v = probe_version();
         assert_eq!(v.label, "binary");
         let i = probe_install_layout();
@@ -651,6 +752,7 @@ mod tests {
     fn run_emits_at_least_cross_platform_probes() {
         let report = run();
         // 4 cross-platform + at least 1 platform-specific.
+        // 全プラットフォーム共通の診断4件に加え、プラットフォーム固有の診断が1件以上ある。
         assert!(report.probes.len() >= 5, "got {}", report.probes.len());
     }
 }

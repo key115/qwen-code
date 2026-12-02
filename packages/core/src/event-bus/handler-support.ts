@@ -8,7 +8,7 @@ import { createBusEvent, type LoopEventBus } from './bus.js';
 import type { LoopBusEventMap, LoopBusEventType } from './events.js';
 import type { RunState } from './state.js';
 
-/** Publish a round-scoped event attributed to a run. */
+/** Publish a round-scoped event attributed to a run. （ラウンド単位のイベントを、実行に紐づけて発行します。） */
 export function publishFor<T extends LoopBusEventType>(
   bus: LoopEventBus,
   state: RunState,

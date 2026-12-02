@@ -6,12 +6,24 @@
 
 export enum MergeStrategy {
   // Replace the old value with the new value. This is the default.
+  //
+  // 日本語
+  // 古い値を新しい値で置き換える。これが既定の動作。
   REPLACE = 'replace',
   // Concatenate arrays.
+  //
+  // 日本語
+  // 配列を連結する。
   CONCAT = 'concat',
   // Merge arrays, ensuring unique values.
+  //
+  // 日本語
+  // 配列をマージし、同じ値は 1 つにまとめる。
   UNION = 'union',
   // Shallow merge objects.
+  //
+  // 日本語
+  // オブジェクトを浅くマージする。
   SHALLOW_MERGE = 'shallow_merge',
 }
 

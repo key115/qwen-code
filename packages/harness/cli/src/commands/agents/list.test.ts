@@ -96,6 +96,8 @@ describe('agents list setting sources', () => {
       const call = mocks.loadCliConfig.mock.calls.at(-1);
       // The trust record lives in the user layer; it must not be filtered away,
       // or the project agents are dropped as untrusted.
+      // 信頼状態はユーザー層に記録される。ここでその層を除外すると、プロジェクトの
+      // エージェントが未信頼とみなされ一覧から消える。
       expect(call?.[0]?.merged?.permissions?.trustDirectories).toEqual([
         projectDir,
       ]);

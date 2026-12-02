@@ -54,6 +54,12 @@ import static org.mockito.Mockito.when;
  * it settles, so only the durable envelope may answer there. These cases pin the
  * difference, because reading the worker's settled answer as "not yet durable"
  * leaves an ordinary successful call polling until its window expires.
+ *
+ * 外部フォアグラウンド Shell 経路（#15512、区分 C）のワーカーはコントロールプレーンに何も公開
+ * しない。Broker がチャネルを開いて自らデータを移送した後に初めて確定する。他の v3
+ * 配置ではワーカー自身が公開を完了してから確定するので、永続化したエンベロープだけが応答の根拠に
+ * なる。この違いを検証する。外部ワーカーの確定済みの応答を「まだ永続化されていない」と解釈
+ * すると、通常の成功でも期限までポーリングし続けてしまう。
  */
 class ExternalShellDispatchLaneTest {
     @Test
@@ -66,6 +72,8 @@ class ExternalShellDispatchLaneTest {
         // The worker's envelope names its own local manifest; the settled record
         // must carry the control plane's rebuilt one, which is what the Harness
         // compares against `/finished` verbatim.
+        // ワーカーが返すエンベロープは自身のローカルマニフェストを指す。確定する記録が含めるべきなのは、
+        // Harness が /finished とそのまま比較する、コントロールプレーンで再構築した方である。
         assertNotNull(fixture.settled.get());
         assertEquals(fixture.publishedEnvelope(), fixture.settled.get());
         assertEquals("control-plane-manifest",
@@ -80,6 +88,8 @@ class ExternalShellDispatchLaneTest {
         // The execute call answers before the process ends, exactly as a
         // foreground command longer than the transport's own request timeout
         // does; the status poll is then the only way its outcome arrives.
+        // フォアグラウンドコマンドが通信層自身の要求タイムアウトを超えて続く場合と同様に、execute
+        // はプロセスの終了前に応答する。その後は状態ポーリングだけが結果を届ける。
         fixture.answer.complete(Map.of("state", "executing"));
         fixture.statusAnswers.add(CompletableFuture.completedFuture(Map.of(
                 "state", "settled", "result", fixture.workerEnvelope())));
@@ -103,6 +113,9 @@ class ExternalShellDispatchLaneTest {
         // `finish` admits only a complete capture, so no retry could publish
         // these bytes. Settling would let the close reach a stop the worker can
         // never prove, so the record stays recoverable instead.
+        // finish は完全なキャプチャしか受け付けないため、このバイト列は再試行しても公開できない。
+        // ここで確定するとクローズはワーカーが証明できない停止まで進んでしまうので、記録を回復可能な状態
+        // に保つ。
         assertNull(fixture.settled.get());
         assertEquals("execution", fixture.unknown.get());
         assertTrue(fixture.events.stream().noneMatch("drain"::equals));
@@ -131,6 +144,8 @@ class ExternalShellDispatchLaneTest {
         // The drain finished but its settle did not land. Publishing over a
         // FINISHED lane would refuse, so the durable envelope is already the
         // outcome.
+        // ドレインは完了したが確定の書き込みが反映されていない。FINISHED の経路への再公開は拒否される
+        // ので、永続化済みのエンベロープがすでに結果を表している。
         fixture.finished = true;
         fixture.dispatch();
 
@@ -160,6 +175,8 @@ class ExternalShellDispatchLaneTest {
         // The worker prepares against a channel that already exists, so a
         // refused begin must stop the Shell rather than run a command whose
         // output has nowhere to go.
+        // ワーカーは既存チャネルに対して準備するため、begin が拒否されたら Shell を止める。
+        // 出力先のないコマンドを走らせてはならない。
         assertNull(fixture.settled.get());
         assertEquals("execution", fixture.unknown.get());
         assertEquals(List.of("begin"), fixture.events);
@@ -172,6 +189,8 @@ class ExternalShellDispatchLaneTest {
         // A takeover re-granted the claim between the Shell's answer and the
         // move. The new owner is the one that has to move these bytes; writing
         // over its claim would publish a result it does not own.
+        // Shell の応答から移送までの間に所有権が交代し、操作権が再付与された。このデータを移送すべきなの
+        // は新しい所有者で、以前の側がその操作権を上書きすれば所有していない結果を公開してしまう。
         var taken = mock(ToolExecutionRecord.class);
         when(taken.getExecutionCallId()).thenReturn("execution");
         when(taken.getDispatchOwner()).thenReturn("broker");
@@ -192,6 +211,9 @@ class ExternalShellDispatchLaneTest {
         // A foreground command longer than one dispatch lease: the tick renews
         // the claim, and the channel's own horizon has to move with it or the
         // capture closes mid-command and the drain can never finish.
+        // 一つのディスパッチリース期間より長く動くフォアグラウンドコマンド。定期更新が操作権を更新する
+        // ときはチャネル自身の期限も進めなければならない。進めないとコマンドの途中でキャプチャが閉じ、
+        // ドレインが完了できない。
         var renewed = new CountDownLatch(1);
         fixture.onRenew = renewed::countDown;
         fixture.holdExecute = true;
@@ -219,6 +241,10 @@ class ExternalShellDispatchLaneTest {
      * the publication verifier are the real collaborators' contract, stubbed at
      * their boundary: what is under test is the Broker's sequencing of begin,
      * execute, move and settle, not the store's own SQL.
+     *
+     * 操作権を取得した 1 件のディスパッチを外部 Shell 経路で実行する。生成側と公開の検証処理は、
+     * 実際の協調先の契約に沿ったスタブを境界に置く。検証対象は begin、execute、移送、確定の Broker
+     * 側の順序であり、ストア内部の SQL は対象外である。
      */
     private static final class Fixture {
         private static final Duration LEASE = Duration.ofSeconds(60);
@@ -269,6 +295,8 @@ class ExternalShellDispatchLaneTest {
             var sessions = mock(RuntimeSessionRepository.class);
             // The external placement names its registered storage as the
             // workspace id; a mismatch there is not this lane at all.
+            // 外部配置は登録済みのストレージを Workspace ID として指定する。そこが一致しなければ、
+            // この経路自体に該当しない。
             var scope = new RuntimeScope("tenant", "storage", "1", "/workspace",
                     WorkspaceExecutionProfile.EXTERNAL_SHELL_CAPABILITY_DIGEST, "session");
             when(binding.getRequest()).thenReturn(new RuntimeProvisionRequest(
@@ -287,6 +315,8 @@ class ExternalShellDispatchLaneTest {
                 when(record.getRuntimeGeneration()).thenReturn(1L);
                 // The claim's own owner and generation are what fence the
                 // move; identity is not what these cases vary.
+                // 移送をフェンスするのは操作権自身の所有者と世代である。これらのケースでは識別情報は変え
+                // ない。
                 when(record.sameIdentity(any())).thenReturn(true);
                 when(record.sameAuthorization(any())).thenReturn(true);
             }
@@ -315,6 +345,8 @@ class ExternalShellDispatchLaneTest {
             });
             // Every scheduled poll runs inline, so a case never waits on a real
             // backoff to observe the next status answer.
+            // すべてのポーリングをその場で実行し、次の状態応答の観測に実時間の再試行待ちを必要としないよう
+            // にする。
             when(scheduler.schedule(any(Runnable.class), anyLong(), eq(TimeUnit.MILLISECONDS)))
                     .thenAnswer(call -> {
                         call.<Runnable>getArgument(0).run();
@@ -323,6 +355,8 @@ class ExternalShellDispatchLaneTest {
             var renewalScheduler = mock(ScheduledExecutorService.class);
             // The tick is driven by hand: a case decides when a lease has
             // elapsed instead of waiting a third of one.
+            // 定期更新は手動で実行する。リース期間の 3 分の 1 を実時間で待たず、期限の経過をテストケース側
+            // で決める。
             when(renewalScheduler.scheduleWithFixedDelay(any(Runnable.class), anyLong(), anyLong(),
                     eq(TimeUnit.MILLISECONDS))).thenAnswer(call -> {
                         tick = call.getArgument(0);
@@ -345,13 +379,15 @@ class ExternalShellDispatchLaneTest {
                     scheduler, renewalScheduler, new AtomicBoolean());
         }
 
-        /** The worker's own settled envelope: its manifest ref is worker-local. */
+        /** The worker's own settled envelope: its manifest ref is worker-local.
+         * ワーカー自身が確定したエンベロープ。マニフェスト参照はワーカーのローカルを指す。
+         */
         private Map<String, Object> workerEnvelope() {
             return Map.of("executionStatus", "success", "responseParts", List.of(),
                     "capture", Map.of("captureStatus", "complete", "manifest", "worker-manifest"));
         }
 
-        /** The control plane's rebuilt envelope, which the drain finished with. */
+        /** The control plane's rebuilt envelope, which the drain finished with. （ドレインの完了時に使った、コントロールプレーンが再構築したエンベロープ。） */
         private Map<String, Object> publishedEnvelope() {
             return Map.of("executionStatus", "success", "responseParts", List.of(),
                     "capture", Map.of("captureStatus", "complete",
@@ -419,6 +455,8 @@ class ExternalShellDispatchLaneTest {
             dispatcher.beginDispatch(context, prepared, PAYLOAD, grant, null, null);
             // beginDispatch owns its stage and returns void, so the lane's own
             // terminal write is the only completion signal a caller has.
+            // beginDispatch は自身の非同期ステージを所有して void を返すため、呼び出し側に見える完了通知は
+            // 経路自身が行う終端の書き込みだけである。
             long deadline = System.nanoTime() + Duration.ofSeconds(10).toNanos();
             while (settled.get() == null && unknown.get() == null) {
                 if (System.nanoTime() > deadline) {

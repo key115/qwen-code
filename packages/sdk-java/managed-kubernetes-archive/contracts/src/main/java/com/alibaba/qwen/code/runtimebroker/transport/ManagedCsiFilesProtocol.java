@@ -24,7 +24,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
-/** Closed private file identity; construction grants no native file admission. */
+/** Closed private file identity; construction grants no native file admission. （非公開ファイルを識別するための閉じた形式。これを構築してもネイティブのファイル操作は許可されない。） */
 public final class ManagedCsiFilesProtocol {
     public static final String PROTOCOL = "managed-csi/2";
     public static final String PREFIX = "/internal/managed-runtime/csi/v2";

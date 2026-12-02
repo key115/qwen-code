@@ -4,7 +4,7 @@ import org.junit.jupiter.api.AfterEach;
 
 import javax.sql.DataSource;
 
-/** Runs the complete acknowledgement fault contract on one fresh MySQL database per case. */
+/** Runs the complete acknowledgement fault contract on one fresh MySQL database per case. （ケースごとに新しい MySQL データベースを 1 個用意し、確認応答が障害時の取り決めをすべて満たすかを検証する。） */
 class ToolPublicationAcknowledgementMySqlIT extends ToolPublicationAcknowledgementTest {
     private IsolatedManagedSchemaMySqlTestDatabase database;
 

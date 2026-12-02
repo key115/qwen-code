@@ -64,6 +64,8 @@ class WorkspaceLifecycleStoreTest {
         // D3: this witnesses the v1 single-phase hook settlement mechanics
         // (null-authority extension commits stay admissible), so it rides
         // external-files on protocol 1.
+        // D3。v1 の単一段階のフック確定（権限主体が null の拡張コミットも受け付ける）を検証するため、
+        // プロトコル1の external-files を使う。
         fixture.externalFiles();
         var executionStore = com.alibaba.qwen.code.managedagent.VerificationFixtures.configure(new JdbcWorkspaceExecutionStore(fixture.jdbc,
                 new DataSourceTransactionManager(fixture.jdbc.getDataSource())));
@@ -249,6 +251,10 @@ class WorkspaceLifecycleStoreTest {
      * storage, and its owner was copied from the parent by the launch. The external-files profile
      * does not admit child Sessions: {@code insertChildSession} refuses at creation, so the
      * parent fails fast instead of minting a child that can never be admitted.
+     *
+     * コンテンツのみの拡張の子も同じ Workspace・世代・ストレージにある実際のセッションで、起動時に親
+     * から所有者をコピーする。external-files のプロファイルは子セッションを受け付けないため、
+     * insertChildSession が作成時に拒否する。永久に受付できない子を作らず親を速やかに失敗させる。
      */
     @Test
     void externalFilesParentCannotAdmitAChildSession() {
@@ -289,6 +295,8 @@ class WorkspaceLifecycleStoreTest {
         assertThat(fixture.store.requireSession("tenant", fixture.session).status()).isEqualTo("CLOSED");
         // D3: files admits on v2; the CLOSED-session DELETE still reclassifies
         // to protocol 0 under the session lock.
+        // D3。files は v2 で受け付けるが、CLOSED セッションの DELETE はセッションロックの下で引き続き
+        // プロトコル0に分類し直す。
         var admission = fixture.transactions.execute(ignored -> fixture.store.beginWorkspaceLifecycle("tenant", fixture.session,
                 OperationKind.DELETE, "owner", "a".repeat(64), "stale-active-delete", "digest", true, 2));
         assertThat(admission.operation().lifecycleProtocolVersion()).isZero();
@@ -304,6 +312,8 @@ class WorkspaceLifecycleStoreTest {
         // D3: the settlement mode commits without authority during a v1
         // lifecycle and must still reach record validation (400), so the
         // witness rides external-files on protocol 1.
+        // D3。v1 ライフサイクルの確定モードは権限主体なしでコミットし、それでも記録の検証（400）まで到達
+        // する必要がある。検証にはプロトコル1の external-files を使う。
         fixture.externalFiles();
         var journal = com.alibaba.qwen.code.managedagent.VerificationFixtures.managedSessionStore(fixture.jdbc);
         var writer = fixture.transactions.execute(ignored -> journal.acquireWriter("tenant", fixture.session,
@@ -355,6 +365,7 @@ class WorkspaceLifecycleStoreTest {
         fixture.transactions.execute(ignored -> journal.commit("tenant", fixture.session, "w".repeat(32), commit));
         var operation = fixture.admit(kind);
         // D3: the files Session closes on v2, so the receipt carries protocol 2.
+        // D3。files セッションは v2 で閉じるため、受領記録のプロトコルは2である。
         var receipt = fixture.json.createObjectNode().put("protocolVersion", 2).put("operationId", operation.operationId())
                 .put("kind", kind.name().toLowerCase(java.util.Locale.ROOT));
         receipt.putObject("sessionKey").put("tenantId", "tenant").put("workspaceId", "workspace").put("sessionId", fixture.session);
@@ -362,6 +373,7 @@ class WorkspaceLifecycleStoreTest {
         var effects = receipt.putArray("effects");
         for (String event : kind == OperationKind.CLOSE ? List.of("SessionEnd") : List.of("SessionEnd", "SessionDelete")) {
             // These bytes are JSON.stringify([event, operationId]) on the Harness wire.
+            // Harness の通信上では、これらのバイト列は JSON.stringify([event, operationId]) に相当する。
             String id = "hook-plan-" + HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(
                     ("[\"" + event + "\",\"" + operation.operationId() + "\"]").getBytes(StandardCharsets.UTF_8)));
             var plan = fixture.json.createObjectNode();
@@ -391,6 +403,8 @@ class WorkspaceLifecycleStoreTest {
         if (recover) {
             // recoverEffects synthesizes the receipt from the journal and
             // marks it as its own build (review round 14, R14-2).
+            // recoverEffects はジャーナルから受領記録を生成し、自身が作成したことを示す印を付ける
+            // （レビュー第14回、R14-2）。
             receipt.put("storeSynthesized", true);
             JsonNode recovered = fixture.transactions.execute(ignored -> fixture.lifecycle.recoverEffects(operation));
             assertThat(recovered).isNotNull();
@@ -417,6 +431,10 @@ class WorkspaceLifecycleStoreTest {
     // hook executions stay in the failed operation's namespace: completion
     // verifies the carried receipt against those records and finishes
     // (review round 13, R13-1).
+    // 効果を保存してから最終失敗した終了操作は、終わった操作を指したままのフェンスを DRAINING
+    // で保留する。再開時にはそのフェンスをバインドし直し、検証済みの受領記録を引き継ぐ。
+    // フック実行は失敗した操作の名前空間に残るので、その記録と引き継いだ受領記録を完了処理で照合して
+    // 終了する（レビュー第13回、R13-1）。
     @Test
     void aResumedCloseVerifiesTheCarriedReceiptAgainstTheFailedOperationsHooks() throws Exception {
         var fixture = fixture();
@@ -438,6 +456,7 @@ class WorkspaceLifecycleStoreTest {
         var first = fixture.admit(OperationKind.CLOSE);
         // The SessionEnd hook execution was recorded under the first
         // operation's occurrence namespace.
+        // SessionEnd のフック実行は、初回の操作に属する発生ごとの名前空間に記録されている。
         String occurrence = "hook-plan-" + HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(
                 ("[\"SessionEnd\",\"" + first.operationId() + "\"]").getBytes(StandardCharsets.UTF_8)));
         var plan = fixture.json.createObjectNode();
@@ -465,6 +484,8 @@ class WorkspaceLifecycleStoreTest {
         // The first close persists its effects — the fence moves to
         // DRAINING — and only then fails terminally; the writer is sealed
         // first so the resumed completion's writer check can pass.
+        // 最初の終了操作は効果を保存してフェンスを DRAINING へ移した後に最終失敗する。先に書き込み主体を
+        // 封印し、再開後の完了処理で書き込み主体の検査を通せるようにする。
         JsonNode effects = fixture.transactions.execute(ignored -> fixture.lifecycle.recoverEffects(first));
         assertThat(effects.path("effects").size()).isOne();
         assertThat(fixture.jdbc.queryForObject("SELECT phase FROM ma_session_head", String.class)).isEqualTo("DRAINING");
@@ -483,6 +504,8 @@ class WorkspaceLifecycleStoreTest {
                 secondId, "worker", Duration.ofSeconds(30)).orElseThrow());
         // The DRAINING fence rebound to the resumed close, and the carried
         // receipt still names the failed operation that ran the hooks.
+        // DRAINING のフェンスは再開した終了に結び直され、引き継いだ受領記録は引き続き、実際にフックを
+        // 実行して失敗した操作を指す。
         assertThat(fixture.jdbc.queryForObject("SELECT operation_id FROM ma_session_head", String.class))
                 .isEqualTo(secondId);
         assertThat(fixture.jdbc.queryForObject("SELECT phase FROM ma_session_head", String.class)).isEqualTo("DRAINING");
@@ -500,6 +523,8 @@ class WorkspaceLifecycleStoreTest {
         // D3: the detach-only writer mechanics (lease cleared after effects,
         // expired/sealed writer cleanup) are v1 single-phase behavior, so the
         // witness rides external-files on protocol 1.
+        // D3。切断専用の書き込み処理（効果保存後のリース解除、失効・封印済み書き込み主体の後片付け）は
+        // v1 の単一段階の挙動なので、プロトコル1の external-files で検証する。
         fixture.externalFiles();
         var journal = com.alibaba.qwen.code.managedagent.VerificationFixtures.managedSessionStore(fixture.jdbc);
         var writer = fixture.transactions.execute(ignored -> journal.acquireWriter("tenant", fixture.session,
@@ -590,6 +615,8 @@ class WorkspaceLifecycleStoreTest {
         // D3: a v2 claim names the fence (workspace_lifecycle_claim_fenced)
         // before the legacy admission-closed message; the legacy-close
         // exception still cannot admit ordinary work.
+        // D3。v2 の操作権がある場合、従来の受付終了メッセージより先に workspace_lifecycle_claim_fenced
+        // でフェンスを示す。従来の終了用の例外でも通常の作業は受け付けない。
         assertThatThrownBy(() -> fixture.transactions.executeWithoutResult(ignored -> journal.authorizeOrdinary("tenant", fixture.session,
                 "w".repeat(32), legacy))).isInstanceOfSatisfying(ManagedAgentException.class,
                         error -> assertThat(error.getCode()).isEqualTo("workspace_lifecycle_claim_fenced"));
@@ -707,6 +734,8 @@ class WorkspaceLifecycleStoreTest {
         // D3: the stop-proof witness needs the v1 neverInitialized receipt
         // (v2 refuses it while a binding row exists), so it rides
         // external-files on protocol 1.
+        // D3。停止証明の検証には v1 の neverInitialized 受領記録が必要である。v2 ではバインディング行が
+        // ある間これを拒否するため、プロトコル1の external-files を使う。
         fixture.externalFiles();
         var binding = fixture.bindings.findOrCreate(new RuntimeProvisionRequest(fixture.scope(), fixture.session));
         fixture.jdbc.update("UPDATE ma_runtime_binding SET binding_state = 'RELEASED' WHERE binding_id = ?", binding.getBindingId());
@@ -781,6 +810,9 @@ class WorkspaceLifecycleStoreTest {
         // an injected PR-event turn is real work, so close and delete must
         // wait for its settlement instead of handing back or deleting the
         // mount under a running turn.
+        // pr_event は意図的に非ブロックの入力元から除外している。挿入された PR イベントのターンも実際の
+        // 作業なので、終了と削除はその確定を待つ。実行中のターンが使うマウントを先に返却・削除してはなら
+        // ない。
         assertThatThrownBy(() -> fixture.transactions.executeWithoutResult(ignored -> fixture.store.beginWorkspaceLifecycle(
                 "tenant", fixture.session, OperationKind.CLOSE, "owner", "a".repeat(64), "close-pr-event", "digest", true, 2)))
                 .isInstanceOfSatisfying(ManagedAgentException.class, error -> assertThat(error.getCode()).isEqualTo("turn_active"));
@@ -807,6 +839,8 @@ class WorkspaceLifecycleStoreTest {
                 .commit("tenant", fixture.session, "extension-writer-token-0123456789", accepted));
         // channel stays a fire-and-forget source: its unsettled input must
         // not block the lifecycle.
+        // channel は送った後で完了を待たない入力元のままで、未確定の入力がライフサイクルを止めてはなら
+        // ない。
         var admission = fixture.transactions.execute(ignored -> fixture.store.beginWorkspaceLifecycle(
                 "tenant", fixture.session, OperationKind.CLOSE, "owner", "a".repeat(64), "close-channel", "digest", true, 2));
         assertThat(admission).isNotNull();
@@ -842,6 +876,8 @@ class WorkspaceLifecycleStoreTest {
                     // D3: the v1 monitor-blocking witness rides external-files
                     // (ordinary files is v2 now, where monitor is non-blocking).
                     // The turn was already admitted on files before the switch.
+                    // D3。監視が終了を止める v1 の挙動は external-files で検証する。現在の通常の files は v2
+                    // で、監視は終了を止めない。切り替え前にターンは files で受付済みである。
                     fixture.jdbc.update("UPDATE ma_session SET tool_profile = ?", WorkspaceToolProfiles.EXTERNAL_FILES);
                 }
                 String prompt = cut.contains("other-settled") || monitor ? "other-prompt"
@@ -993,7 +1029,7 @@ class WorkspaceLifecycleStoreTest {
                     Base64.getEncoder().encodeToString(recordBytes), DigestUtils.sha256Hex(recordBytes), resources);
         }
 
-        /** The settlement revision chained after an unsettled promptCommit. */
+        /** The settlement revision chained after an unsettled promptCommit. （未確定の promptCommit の後ろに確定リビジョンをつないだ。） */
         ManagedSessionStoreModels.CommitTransactionRequest turnSettledCommit(String turn) {
             ObjectNode terminal = json.createObjectNode().put("v", 1).put("sequence", 2)
                     .put("eventId", "late-settled").put("kind", "turn.settled").put("occurredAt", 1_000);
@@ -1024,6 +1060,7 @@ class WorkspaceLifecycleStoreTest {
 
         OperationRecord admit(OperationKind kind) {
             // D3: the fixture's files Session closes on lifecycle v2 now.
+            // D3。このフィクスチャの files セッションは現在ライフサイクル v2 で終了する。
             return admit(kind, 2);
         }
 
@@ -1035,6 +1072,8 @@ class WorkspaceLifecycleStoreTest {
 
         // D3: ordinary files moved to v2; the v1 single-phase witnesses ride
         // external-files, whose Runtime still closes on protocol 1.
+        // D3。通常の files は v2 に移行した。Runtime が引き続きプロトコル1で閉じる external-files
+        // を使い、v1 の単一段階の挙動を検証する。
         void externalFiles() {
             jdbc.update("UPDATE ma_session SET tool_profile = ?", WorkspaceToolProfiles.EXTERNAL_FILES);
         }

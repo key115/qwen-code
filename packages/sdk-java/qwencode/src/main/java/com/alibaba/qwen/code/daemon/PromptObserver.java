@@ -2,7 +2,7 @@ package com.alibaba.qwen.code.daemon;
 
 import java.util.Map;
 
-/** Sequential callbacks for events correlated with one admitted prompt. */
+/** Sequential callbacks for events correlated with one admitted prompt. （受け付けられた 1 つのプロンプトに対応するイベントを、順番に通知するコールバック。） */
 public interface PromptObserver {
     PromptObserver NOOP = new PromptObserver() {
     };

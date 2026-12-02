@@ -21,7 +21,10 @@ import java.util.concurrent.TimeUnit;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/** Real SQL gates plus controlled storage/process faults; OSS is a separate required gate. */
+/** Real SQL gates plus controlled storage/process faults; OSS is a separate required gate.
+ * 実際の SQL の検証と、制御されたストレージ・プロセス障害を組み合わせる。OSS については別途
+ * 必須の検証がある。
+ */
 @Timeout(value = 240)
 public class O4MySqlGate extends ToolPublicationCollectorTest {
     protected O4MySqlDatabase database;
@@ -259,7 +262,9 @@ public class O4MySqlGate extends ToolPublicationCollectorTest {
         }
     }
 
-    /** Already-admitted catalog fixture, not an end-to-end O2 Shell execution. */
+    /** Already-admitted catalog fixture, not an end-to-end O2 Shell execution.
+     * 受付済みカタログのフィクスチャであり、O2 Shell を最初から最後まで実行するものではない。
+     */
     protected void collectCapacity(ToolPublicationObjectStore objects, long total, String prefix) throws Exception {
         byte[] segment = new byte[1024 * 1024];
         String digest = java.util.HexFormat.of().formatHex(

@@ -66,6 +66,7 @@ class ManagedNativeJournalSnapshotsTest {
         var first = snapshots.publish(TENANT, SESSION, TOKEN, request("first"));
         var tied = snapshots.publish(TENANT, SESSION, TOKEN, request("tie"));
         // Same-revision snapshots tie-break on the canonical owner reference.
+        // 同じリビジョンのスナップショットの優先順位は、正規の所有者参照で決める。
         String expected = java.util.List.of(first, tied).stream()
                 .min(java.util.Comparator.comparing(value ->
                         com.alibaba.qwen.code.runtimebroker.schema.ManagedIdentityRefs.ref(
@@ -88,6 +89,8 @@ class ManagedNativeJournalSnapshotsTest {
     void publishesWhileBothTenantGuardsAreHeld() throws Exception {
         // The snapshot writer takes neither tenant guard: root and head order it
         // (design 2026-11-05-managed-snapshot-writer-tenant-guards).
+        // スナップショットの書き込み元は 2 つのテナントガードをどちらも取得しない。順序はルートと先頭で
+        // 決まる（設計 2026-11-05-managed-snapshot-writer-tenant-guards）。
         commitMonitor();
         var held = new java.util.concurrent.CountDownLatch(1);
         var release = new java.util.concurrent.CountDownLatch(1);
@@ -347,7 +350,9 @@ class ManagedNativeJournalSnapshotsTest {
         commitMonitor("snapshot-monitor", monitorRevision(0));
     }
 
-    /** Commits {@code count} monitor runs, each under its own command, one journal page each. */
+    /** Commits {@code count} monitor runs, each under its own command, one journal page each.
+     * count 件の monitor 実行を、それぞれ別のコマンドで、ジャーナル 1 ページずつコミットする。
+     */
     protected void commitMonitors(int count) {
         JsonNode revision = monitorRevision(0);
         for (int index = 0; index < count; index++) {
@@ -386,16 +391,21 @@ class ManagedNativeJournalSnapshotsTest {
         boolean injected;
         Runnable afterPage;
         int pagesBeforePause;
-        /** Runs once, after the first claim that upserts the manifest row. */
+        /** Runs once, after the first claim that upserts the manifest row. （マニフェスト行を upsert した最初の処理権取得後に 1 回実行する。） */
         volatile Runnable afterClaim;
-        /** Runs after each claim's locking read while the count lasts. */
+        /** Runs after each claim's locking read while the count lasts. （指定回数が残っている間、各処理権取得のロック付き読み取り後に実行する。） */
         volatile Runnable afterClaimLock;
         final java.util.concurrent.atomic.AtomicInteger claimLocksToHook = new java.util.concurrent.atomic.AtomicInteger();
-        /** The claim's locking reads that returned, which also shows that the hook above recognises them. */
+        /** The claim's locking reads that returned, which also shows that the hook above recognises them.
+         * 完了した、処理権取得時のロック付き読み取り。上のフックがそれを識別できていることも示す。
+         */
         final java.util.concurrent.atomic.AtomicInteger claimReads = new java.util.concurrent.atomic.AtomicInteger();
-        /** Manifest claim upserts attempted, including those that failed. */
+        /** Manifest claim upserts attempted, including those that failed. （失敗分も含む、マニフェストの処理権取得で試みた upsert 回数。） */
         final java.util.concurrent.atomic.AtomicInteger claimUpserts = new java.util.concurrent.atomic.AtomicInteger();
-        /** Manifest claim upserts that failed on a lock, the deadlock victims among them. */
+        /** Manifest claim upserts that failed on a lock, the deadlock victims among them.
+         * マニフェストの処理権取得でロックのため失敗した upsert 回数。デッドロックで中止されたものも
+         * 含む。
+         */
         final java.util.concurrent.atomic.AtomicInteger claimDeadlocks = new java.util.concurrent.atomic.AtomicInteger();
 
         FaultJdbc(DataSource source) {

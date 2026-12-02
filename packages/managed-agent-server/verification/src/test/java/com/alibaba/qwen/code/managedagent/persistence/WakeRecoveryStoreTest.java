@@ -63,6 +63,7 @@ public class WakeRecoveryStoreTest {
             append("input.accepted", "turn-" + source, source);
         }
         // Cross the journal page boundary; neither an attempt nor a different Turn settles this input.
+        // ジャーナルのページ境界をまたぐ。実行の試行だけでも別のターンでも、この入力は確定しない。
         append("input.accepted", "foreground", "user");
         append("turn.settled", "foreground", null);
         append("model.attempt", "turn-monitor", null);
@@ -80,6 +81,7 @@ public class WakeRecoveryStoreTest {
         assertThat(store.findPending("workspace", 8)).isEmpty();
 
         // A legacy writer advances the journal without maintaining the hint: the stamp exposes it.
+        // 旧書き込み側がヒントを維持せずジャーナルを進めた場合、その印から不整合が分かる。
         append("input.accepted", "later", "monitor");
         assertThat(store.hasPendingInput(candidate())).contains(true);
     }
@@ -368,6 +370,7 @@ public class WakeRecoveryStoreTest {
     void backlogBeyondCacheCapacityKeepsProgressAndReclaimsIneligibleHolders() {
         var transactions = new TransactionTemplate(new DataSourceTransactionManager(jdbc.getDataSource()));
         // This large fixture needs one connection, not thousands of short-lived connections.
+        // この大きなフィクスチャには、短命な接続を何千回も作るのではなく、1本の接続を使う。
         transactions.executeWithoutResult(ignored -> {
             append("input.accepted", "pending", "monitor");
             for (int index = 0; index < 32; index++) {
@@ -469,8 +472,11 @@ public class WakeRecoveryStoreTest {
         // The only unsettled wake input is a not-yet-due wakeup: the proof
         // certifies nothing (empty keeps the durable hint) rather than clearing
         // it, so recovery must not attach yet but must not drop the wakeup.
+        // 未確定の起床入力は期限前の起床1件だけである。証明はヒントを消さず結果なしとする（空なら永続
+        // ヒントを維持する）。そのため復旧はまだ接続してはならないが、起床を捨ててもならない。
         assertThat(store.hasPendingInput(candidate())).isEmpty();
         // Once the fire time passes, the same journal attaches the Harness.
+        // 実行予定時刻を過ぎると、同じジャーナルをもとに Harness に接続する。
         store.setNowMillis(() -> 3_000_000L);
         assertThat(store.hasPendingInput(candidate())).contains(true);
     }
@@ -506,6 +512,9 @@ public class WakeRecoveryStoreTest {
         // A fire-time sentinel wakeup (the autonomous/loop.md sentinel prompt the
         // Harness expands) is a loop input carrying notBefore; the Java replay
         // proof must treat it exactly like the Harness's deferral, not attach early.
+        // 実行予定時刻を持つセンチネル起床（Harness が展開する autonomous/loop.md
+        // のセンチネルプロンプト）は notBefore を持つループ入力である。Java の再生による証明でも
+        // Harness と同様に延期し、早く接続しない。
         store.setNowMillis(() -> 1_000_000L);
         ObjectNode sentinel = event("input.accepted", "loop:wakeup-sentinel", "loop");
         ((ObjectNode) sentinel.get("payload")).put("notBefore", 5_000_000L);
@@ -526,6 +535,10 @@ public class WakeRecoveryStoreTest {
         // hint set, only the hinted pass can return the row — the unhinted
         // fallback filters is_wake_pending = FALSE — so the assertions below
         // exercise the path a real armed Session is discovered through.
+        // 本番では起床入力と同じコミットでヒントを有効にする。JournalCommit がリビジョンとともに
+        // is_wake_pending を書く。印のない行の代替検索には is_wake_pending = FALSE の条件があるので、
+        // ヒントを設定した行を返せるのはヒント用の走査だけである。以下では本番で起床を予約したセッション
+        // を実際に見つける経路を検証する。
         jdbc.update("UPDATE ma_session_head SET is_wake_pending = TRUE");
         var deferred = candidate();
         var answer = store.hasPendingInput(deferred);
@@ -533,9 +546,13 @@ public class WakeRecoveryStoreTest {
         // WakeRecovery.scan records only a present answer; an empty proof keeps
         // the durable hint. Clearing it here (the old false answer) would make
         // findPending drop the Session and the armed wakeup would never fire.
+        // WakeRecovery.scan は結果があるときだけ記録し、証明が空なら永続ヒントを維持する。ここで以前の
+        // false 応答のようにヒントを消すと、findPending がセッションを対象から外し、予約した起床が二度と
+        // 動かない。
         answer.ifPresent(pending -> store.recordPending(deferred, pending));
         assertThat(store.findPending("workspace", 8)).isNotEmpty();
         // Once due, the same journal is discovered and recorded pending.
+        // 予定時刻に達すると同じジャーナルが検出され、保留中として記録される。
         store.setNowMillis(() -> 3_000_000L);
         var due = candidate();
         assertThat(store.hasPendingInput(due)).contains(true);
@@ -552,6 +569,8 @@ public class WakeRecoveryStoreTest {
         jdbc.update("UPDATE ma_session_head SET is_wake_pending = TRUE");
         // Push the journal well past the 32-revision per-call proof bound so
         // the deferred input and the head land in different proof pages.
+        // ジャーナルを1回の呼び出しで証明できる32リビジョンの上限より十分先まで進め、延期した入力と先頭
+        // 行を別々の証明ページに置く。
         for (int i = 0; i < 200; i++) {
             append("turn.settled", "settled-" + i, null);
         }
@@ -559,16 +578,20 @@ public class WakeRecoveryStoreTest {
         store = new JdbcWakeRecoveryStore(reads);
         store.setNowMillis(() -> 1_000_000L);
         // The first scan pages past the deferred input and certifies nothing.
+        // 初回の走査は延期した入力を越えてページを読み進めるが、まだ何も証明しない。
         assertThat(store.hasPendingInput(candidate())).isEmpty();
         assertThat(reads.revisions).hasSize(32);
         // The next scan resumes at the page boundary instead of restarting:
         // a deferred proof refuses the answer, not the progress. Throwing the
         // partial proof away would restart every scan at revision 0 and stop
         // in the same window forever.
+        // 次の走査は最初からでなくページ境界から再開する。延期中の証明では結論を出せないが、そこまでの
+        // 進捗は維持する。途中結果を捨てると毎回リビジョン0から始めて同じ範囲で止まり続ける。
         assertThat(store.hasPendingInput(candidate())).isEmpty();
         assertThat(reads.revisions).hasSize(64);
         assertThat(reads.revisions.get(32)).isEqualTo(32L);
         // Drain to the head; the deferred-only journal keeps the hint (empty).
+        // 先頭まで読み切る。延期中の入力だけのジャーナルは結果なしとなり、ヒントを維持する。
         var answer = store.hasPendingInput(candidate());
         for (int i = 0; i < 5 && answer.isEmpty(); i++) {
             answer = store.hasPendingInput(candidate());
@@ -578,11 +601,15 @@ public class WakeRecoveryStoreTest {
         assertThat(readsAtHead).isEqualTo(201);
         // The head-reached deferred proof is cached: the next scan re-reads
         // nothing and still keeps the hint.
+        // 先頭に到達した延期中の証明はキャッシュする。次の走査は何も読み直さず、引き続きヒントを維持
+        // する。
         assertThat(store.hasPendingInput(candidate())).isEmpty();
         assertThat(reads.revisions).hasSize(readsAtHead);
         // Once due, the cached deferred proof expires and a fresh proof span
         // counts the input; it attaches at that span's head. A proof that kept
         // skipping the input as deferred would never answer true.
+        // 予定時刻に達するとキャッシュした延期中の証明が失効し、新しい証明範囲が入力を数える。
+        // その範囲の先頭で接続する。いつまでも延期として飛ばすと true を返せない。
         store.setNowMillis(() -> 3_000_000L);
         var due = store.hasPendingInput(candidate());
         for (int i = 0; i < 9 && due.isEmpty(); i++) {
@@ -603,11 +630,14 @@ public class WakeRecoveryStoreTest {
         }
         // A crashed turn's monitor input lands at the head, past the 32-page
         // window the first call can read.
+        // 停止したターンの監視入力は先頭に入り、初回の呼び出しが読める32ページの範囲より先にある。
         append("input.accepted", "monitor-turn", "monitor");
         assertThat(store.hasPendingInput(candidate())).isEmpty();
         // The resumed proof reaches the monitor input and attaches. A proof
         // that restarted at zero every scan would never read past revision 32
         // and would strand the crashed turn for the whole deferral window.
+        // 再開した証明が監視入力に達し、接続する。毎回ゼロから始めるとリビジョン32を越えて読めず、
+        // 延期期間中ずっと停止したターンを取り残してしまう。
         assertThat(store.hasPendingInput(candidate())).contains(true);
     }
 
@@ -622,6 +652,8 @@ public class WakeRecoveryStoreTest {
         // The wakeup is cancelled (its turn settles) while still unfired: the
         // deferred latch must clear so the hint can be retired instead of
         // staying armed until the fire time.
+        // 起床が一度も発動しないうちにキャンセルされた（そのターンが確定した）。予定時刻まで予約状態を
+        // 残すことなくヒントを廃止できるよう、延期の印を消す必要がある。
         append("turn.settled", "loop-future", null);
         var settled = candidate();
         assertThat(store.hasPendingInput(settled)).contains(false);
@@ -643,11 +675,14 @@ public class WakeRecoveryStoreTest {
         var pending = candidate();
         // The due monitor input makes the proof complete even though a deferred
         // wakeup sits beside it: recovery attaches now.
+        // 期限に達した監視入力があれば、隣に延期中の起床があっても証明は完了し、復旧は直ちに接続する。
         assertThat(store.hasPendingInput(pending)).contains(true);
         int readsAfterFirst = reads.revisions.size();
         // The complete proof is memoized, so the next scan answers true without
         // re-reading the journal. An early return before the put would skip the
         // cache and re-prove from revision zero on every scan.
+        // 完了した証明を記憶し、次の走査ではジャーナルを読み直さず true を返す。キャッシュに格納する前
+        // に return すると、走査のたびにリビジョン0から証明をやり直すことになる。
         assertThat(store.hasPendingInput(pending)).contains(true);
         assertThat(reads.revisions).hasSize(readsAfterFirst);
     }

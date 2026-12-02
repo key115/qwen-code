@@ -30,6 +30,7 @@ interface CapturedSettingsDialogProps {
 let settingsDialogProps: CapturedSettingsDialogProps | undefined;
 
 // Mock child components
+// 子コンポーネントをテスト用の実装に置き換える。
 vi.mock('./FolderTrustDialog.js', () => ({
   FolderTrustDialog: () => <Text>FolderTrustDialog</Text>,
 }));
@@ -209,6 +210,8 @@ describe('DialogManager', () => {
    * a message arriving mid-answer replaced the prompt, whose `onComplete` then
    * hung until the peer request timed out five minutes later.
    */
+  // 受信したピアのメッセージだけはユーザーが自分で開いていないため、ここでの表示順は最後にする。
+  // 以前は確認画面より優先され、回答中の画面が差し替わると、ピアの要求が5分後にタイムアウトするまで元の onComplete を呼べなかった。
   describe('[RA7] a held peer message', () => {
     const peerRequest = {
       id: 'held-1',

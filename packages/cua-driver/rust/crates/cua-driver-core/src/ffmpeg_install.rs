@@ -7,10 +7,22 @@
 //! reports the exact install command, and — only on explicit confirmation —
 //! runs it. We never link ffmpeg; this installs the same user-provided
 //! binary the subprocess backend already looks for via `find_ffmpeg`.
+//!
+//! `install_ffmpeg` ツール向けに、利用可能な方法で ffmpeg をインストールする。
+//!
+//! Linux／Windows の映像バックエンドは ffmpeg の*実行ファイル*を
+//! 起動する（macOS は ScreenCaptureKit で直接録るので不要）。
+//! ffmpeg がなければ `start_recording(record_video: true)` で mp4 を
+//! 生成できない。ここでは OS のパッケージマネージャーを検出し、
+//! 正確なインストールコマンドを提示し、明示的な確認後に限って実行する。
+//! ffmpeg はリンクしない。子プロセスのバックエンドが `find_ffmpeg` で
+//! 探すものと同じ、利用者が用意する実行ファイルをインストールする。
 
 use std::process::Command;
 
 /// A resolved install action: a human-readable manager name + the argv to run.
+///
+/// 特定済みのインストール操作。人が読めるパッケージマネージャーの名前と、実行するコマンドの引数列からなる。
 pub struct InstallPlan {
     pub manager: String,
     pub argv: Vec<String>,
@@ -23,6 +35,8 @@ impl InstallPlan {
 }
 
 /// Is `name` an executable on PATH?
+///
+/// `name` に対応する実行ファイルが PATH にあるか調べる。
 fn cmd_exists(name: &str) -> bool {
     #[cfg(target_os = "windows")]
     let probe = Command::new("where").arg(name).output();
@@ -37,6 +51,7 @@ fn cmd_exists(name: &str) -> bool {
 #[cfg(target_os = "linux")]
 fn is_root() -> bool {
     // Avoid a libc dependency: ask `id -u`.
+    // libc への依存を避けるため、`id -u` で確認する。
     Command::new("id")
         .arg("-u")
         .output()
@@ -49,10 +64,15 @@ fn is_root() -> bool {
 /// Detect how to install ffmpeg on this platform, or `None` if no supported
 /// package manager is available (caller should then tell the user to install
 /// ffmpeg manually).
+///
+/// この OS で ffmpeg をインストールする方法を検出する。
+/// 対応するパッケージマネージャーがなければ `None` を返す。
+/// その場合は呼び出し元が手動インストールを利用者に案内する。
 pub fn install_plan() -> Option<InstallPlan> {
     #[cfg(target_os = "linux")]
     {
         // (manager binary, install argv) — first match on PATH wins.
+        // パッケージマネージャーのバイナリとインストール引数の組。PATH で最初に見つかったものを使う。
         let candidates: &[(&str, &[&str])] = &[
             ("apt-get", &["apt-get", "install", "-y", "ffmpeg"]),
             ("dnf", &["dnf", "install", "-y", "ffmpeg"]),
@@ -73,6 +93,9 @@ pub fn install_plan() -> Option<InstallPlan> {
             // System package managers need root. If we're not root and sudo
             // is available, run it non-interactively — a password-required
             // sudo fails fast rather than hanging the (TTY-less) daemon.
+            // システムのパッケージマネージャーには root 権限が必要。
+            // root でなく sudo が使える場合は非対話で実行する。パスワードが
+            // 必要なら TTY のないデーモンを待機させず、すぐに失敗させる。
             if !is_root() && cmd_exists("sudo") {
                 full.push("sudo".into());
                 full.push("-n".into());
@@ -132,6 +155,8 @@ pub fn install_plan() -> Option<InstallPlan> {
 }
 
 /// Run an install plan. Returns `(command_succeeded, combined_output_tail)`.
+///
+/// インストール計画を実行し、`(command_succeeded, combined_output_tail)` を返す。
 pub fn run_install(plan: &InstallPlan) -> anyhow::Result<(bool, String)> {
     let out = Command::new(&plan.argv[0])
         .args(&plan.argv[1..])

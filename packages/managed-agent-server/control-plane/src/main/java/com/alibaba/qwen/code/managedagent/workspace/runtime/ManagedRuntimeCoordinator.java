@@ -144,6 +144,10 @@ public final class ManagedRuntimeCoordinator implements RuntimeWarmer {
                 // memory. Only the admission resolve fences: release and the
                 // unknown-outcome reconcile run after a close and must still
                 // resolve the scope to settle the binding.
+                // 永続的な行で、閉鎖中・閉鎖済み・アーカイブ済み・削除済みの Session への新規受け入れを
+                // 防ぐ。プロセス内の廃止集合と異なり、再起動をまたいで有効で、メモリに蓄積しない。
+                // この制約を適用するのは受け入れ時の解決だけである。解放と結果不明時の照合は閉鎖後に動き、
+                // バインディングを確定するために対象範囲を引き続き解決できなければならない。
                 if (admission && LIFECYCLE_FENCED.contains(session.status())) {
                     return CompletableFuture.failedFuture(
                             new RuntimeBrokerException(409,
@@ -269,6 +273,8 @@ public final class ManagedRuntimeCoordinator implements RuntimeWarmer {
         // drain() runs while the row still reads CLOSING/DELETING; the
         // admission resolve fences every lifecycle status durably, so only
         // a vanished row needs the in-process entry.
+        // drain() の実行中は行がまだ CLOSING／DELETING を示す。受け入れ時の解決では全ライフサイクル状態
+        // を永続的に照合するため、プロセス内の項目が必要なのは行が消えた場合だけである。
         if (store.findSessionById(sessionId).isEmpty()) {
             retired.add(sessionId);
         }

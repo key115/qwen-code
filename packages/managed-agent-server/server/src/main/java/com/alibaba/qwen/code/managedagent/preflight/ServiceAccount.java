@@ -26,13 +26,26 @@ import java.util.stream.Collectors;
  * owners and modes instead, unless the account is root too. ACLs are not
  * consulted. Where this process cannot look along a path, the check throws
  * AccessDeniedException, as it cannot tell what the account may do there.
+ *
+ * 日本語
+ * サーバーの実行アカウント。事前チェックは全ファイルを読める root で実行されることが多いため、
+ * サービスも root の場合を除き、ファイルの所有者とモードビットからサービスアカウントの
+ * アクセス可否を判定する。ACL は参照しない。このプロセスの権限でパスをたどれない場合、
+ * サービスアカウントに何が可能かも判定できないため AccessDeniedException を送出する。
  */
 final class ServiceAccount {
     private static final long LOOKUP_TIMEOUT_SECONDS = 5;
     // Linux's limit on symbolic links followed in one path lookup.
+    //
+    // 日本語
+    // Linux が 1 回のパス解決でたどれるシンボリックリンクの上限。
     static final int MAX_SYMBOLIC_LINKS = 40;
     // The uid the kernel lets read any file and enter any directory, whatever
     // their modes, by whatever name.
+    //
+    // 日本語
+    // アカウント名やモードビットにかかわらず、
+    // カーネルが全ファイルの読み取りと全ディレクトリへの進入を許す UID。
     private static final long SUPERUSER = 0;
 
     private final String name;
@@ -48,10 +61,17 @@ final class ServiceAccount {
     /**
      * Looks the account's uid and groups up with `id`, or returns empty when
      * no such user exists. Throws when `id` cannot run.
+     *
+     * 日本語
+     * `id` でアカウントの UID とグループを調べる。ユーザーが存在しない場合は空を返す。`id` 自体を実行できない場合は例外を送出する。
      */
     static Optional<ServiceAccount> lookup(String name) throws IOException {
         // One process, so a test can stand in for it: the uid, then the
         // groups, each on a line, and nothing where the user is missing.
+        //
+        // 日本語
+        // テストで差し替えられるよう 1 プロセスで実行する。UID とグループを
+        // この順で 1 行ずつ出力し、ユーザーが存在しなければ何も出さない。
         return lookup(List.of("sh", "-c", "id -u -- \"$1\" && id -Gn -- \"$1\"", "sh", name),
                 name);
     }
@@ -61,6 +81,9 @@ final class ServiceAccount {
                 .redirectError(ProcessBuilder.Redirect.DISCARD)
                 .start();
         // The output is two short lines, so the pipe holds it until the wait ends.
+        //
+        // 日本語
+        // 出力は短い 2 行なので、待機が終わるまでパイプに収まる。
         try {
             if (!process.waitFor(LOOKUP_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
                 process.destroyForcibly();
@@ -79,6 +102,12 @@ final class ServiceAccount {
         // Only a missing user prints nothing, as `id -u` fails first; a
         // nameless group prints its number, which is also how the file
         // attributes name it. The shell exits 127 where it finds no `id`.
+        //
+        // 日本語
+        // `id` はユーザーが存在しない場合も、名前のないグループがある場合も終了コード
+        // 1 を返す。何も出力しないのは、先に `id -u` が失敗するユーザー不在の
+        // 場合だけである。名前のないグループは数値で出力され、ファイル属性でも同じ値で
+        // 表される。`id` が見つからない場合、シェルは 127 で終了する。
         if (output.isEmpty()) {
             if (process.exitValue() != 1) {
                 throw new IOException("id did not run: exit status " + process.exitValue());
@@ -107,7 +136,7 @@ final class ServiceAccount {
         return groups;
     }
 
-    /** Whether the account is root, by its uid. */
+    /** Whether the account is root, by its uid. （UID に基づき、そのアカウントが root かどうかを判定する。） */
     boolean superuser() {
         return uid == SUPERUSER;
     }
@@ -116,6 +145,10 @@ final class ServiceAccount {
      * Whether the account can read the file. It must enter every directory
      * the kernel looks a name up in while it resolves the path: those on the
      * way to a symbolic link as well as those on the link's target.
+     *
+     * 日本語
+     * アカウントがファイルを読めるかを判定する。カーネルがパスの解決中に名前を調べる各ディレクトリに
+     * 進入できる必要がある。途中のシンボリックリンクまでの経路と、リンク先の経路の両方を確認する。
      */
     boolean canRead(Path file) throws IOException {
         return can(file, true);
@@ -124,6 +157,9 @@ final class ServiceAccount {
     /**
      * Whether the account can enter the directory, to look a name up in it,
      * as it must to read a file there.
+     *
+     * 日本語
+     * そのアカウントがディレクトリに入り、中の名前を照会できるかどうか。ディレクトリ内のファイルを読むにはこの権限が必要である。
      */
     boolean canEnter(Path directory) throws IOException {
         return can(directory, false);
@@ -136,6 +172,13 @@ final class ServiceAccount {
             // AccessDeniedException says so: the kernel answers a missing
             // file behind a directory it may not enter with that too, and
             // so may a file system that denies root as well.
+            //
+            // 日本語
+            // ファイルが存在すれば root はアクセスできるが、存在しなければ
+            // root でもアクセスできない。このプロセスの権限で照会できなければどちらかを
+            // 区別できず、AccessDeniedException でそれを示す。
+            // 進入できないディレクトリ内のファイルは、存在しなくてもカーネルが同じ応答を返す。
+            // root を拒否するファイルシステムでもその応答になり得る。
             Files.readAttributes(file, BasicFileAttributes.class);
             return true;
         }
@@ -154,6 +197,9 @@ final class ServiceAccount {
             }
             if (name.toString().equals("..")) {
                 // The current directory is already resolved, so this is its real parent.
+                //
+                // 日本語
+                // 現在のディレクトリはすでに解決済みなので、これは実際の親ディレクトリである。
                 current = current.getParent() == null ? current : current.getParent();
                 continue;
             }
@@ -181,6 +227,11 @@ final class ServiceAccount {
     // As the kernel does for an account other than root, which can() lets
     // through first: the owner bits apply to the owner alone, then the group
     // bits to any member, then the others bits.
+    //
+    // 日本語
+    // root は先に can() が許可する。それ以外はカーネルと同じく、
+    // 所有者なら所有者ビットだけ、該当グループのメンバーならグループビット、
+    // それ以外ならその他のビットを適用する。
     private boolean allows(PosixFileAttributes attributes, boolean read) {
         Set<PosixFilePermission> permissions = attributes.permissions();
         if (attributes.owner().getName().equals(name)) {

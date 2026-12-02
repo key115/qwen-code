@@ -89,6 +89,8 @@ describe('managed-dingtalk command workspace resolution', () => {
     // Keep the resolved config cwd distinct from the raw --cwd: the adapter's
     // state directory follows the resolved one, while the proxy reads the raw
     // argument, so a swap of the two is observable (R1-5).
+    // 解決済み設定の cwd と --cwd の生の値を分ける。
+    // アダプターの状態ディレクトリは解決後の値を、プロキシは生の引数を使うので、入れ替えた場合にテストで分かる（R1-5）。
     vi.mocked(parseConfiguredChannels).mockResolvedValueOnce([
       {
         name: 'ding',
@@ -137,6 +139,8 @@ describe('managed-dingtalk command workspace resolution', () => {
     // The raw config is whitespace-padded; the parsed settings are trimmed.
     // The deps must receive the PARSED credential, not the raw config, so a
     // command that forwarded the raw values would red this (deferred round-2).
+    // 生の設定値の前後には空白があり、解析後には取り除かれる。
+    // 依存先には解析済みの認証情報を渡す必要があるため、生の値を渡すとこのテストは失敗する（第2回で保留した項目）。
     vi.mocked(parseConfiguredChannels).mockResolvedValueOnce([
       {
         name: 'ding',

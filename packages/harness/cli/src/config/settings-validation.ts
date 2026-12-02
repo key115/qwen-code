@@ -63,6 +63,7 @@ type UnknownKeysMode = 'passthrough' | 'strip';
 type ReferenceSchemas = Map<string, z.ZodTypeAny>;
 
 // Helper to build Zod schema from the JSON-schema-like definitions
+// JSON Schema に似た定義から Zod スキーマを作る補助関数。
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function buildZodSchemaFromJsonSchema(
   // oxlint-disable-next-line typescript/no-explicit-any
@@ -72,6 +73,8 @@ function buildZodSchemaFromJsonSchema(
 ): z.ZodTypeAny {
   // Lazy so a nested ref resolves regardless of declaration order in
   // this validator's registry, which is still being populated.
+  // 検証器のレジストリはまだ構築中なので、遅延解決にする。
+  // これにより、宣言順にかかわらず入れ子の参照を解決できる。
   if (typeof def.ref === 'string') {
     const ref: string = def.ref;
     return z.lazy(() => {
@@ -130,6 +133,7 @@ function buildZodSchemaFromJsonSchema(
           def.required.includes(key)
         ) {
           // keep it required
+          // 必須のままにする。
         } else {
           propSchema = propSchema.optional();
         }
@@ -164,6 +168,7 @@ function buildZodSchemaFromJsonSchema(
 /**
  * Builds a Zod enum schema from options array
  */
+// 選択肢の配列から Zod の列挙スキーマを作る。
 function buildEnumSchema(
   options: ReadonlyArray<{ value: string | number | boolean; label: string }>,
 ): z.ZodTypeAny {
@@ -197,6 +202,7 @@ function buildEnumSchema(
 /**
  * Builds a Zod object shape from properties record
  */
+// プロパティの対応表から Zod オブジェクトの構造を作る。
 function buildObjectShapeFromProperties(
   properties: Record<string, SettingDefinition>,
   refs: ReferenceSchemas,
@@ -211,6 +217,7 @@ function buildObjectShapeFromProperties(
 /**
  * Builds a Zod schema for primitive types (string, number, boolean)
  */
+// プリミティブ型（string、number、boolean）に対応する Zod スキーマを作る。
 function buildPrimitiveSchema(
   type: 'string' | 'number' | 'boolean',
   constraints?: NumberConstraints,
@@ -233,6 +240,7 @@ function buildReferenceSchemas(
   const refs: ReferenceSchemas = new Map();
   for (const [name, def] of Object.entries(references.definitions)) {
     // Only declared fields should reach the runtime MCP client.
+    // 実行時の MCP クライアントに渡すのは、宣言されているフィールドだけ。
     let schema = buildZodSchemaFromJsonSchema(
       def,
       refs,
@@ -264,6 +272,7 @@ function buildReferenceSchemas(
 /**
  * Recursively builds a Zod schema from a SettingDefinition
  */
+// SettingDefinition から再帰的に Zod スキーマを作る。
 function buildZodSchemaFromDefinition(
   definition: SettingDefinition,
   refs: ReferenceSchemas,
@@ -271,6 +280,7 @@ function buildZodSchemaFromDefinition(
   let baseSchema: z.ZodTypeAny;
 
   // Handle refs using registry
+  // レジストリで参照を解決する。
   const reference = definition.ref && refs.get(definition.ref);
   if (reference) return reference.optional();
 
@@ -326,12 +336,14 @@ function buildZodSchemaFromDefinition(
   }
 
   // Make all fields optional since settings are partial
+  // 設定は部分指定できるので、すべてのフィールドを省略可能にする。
   return baseSchema.optional();
 }
 
 /**
  * Builds a Zod schema from a SettingCollectionDefinition
  */
+// SettingCollectionDefinition から Zod スキーマを作る。
 function buildZodSchemaFromCollection(
   collection: SettingCollectionDefinition,
   refs: ReferenceSchemas,
@@ -389,6 +401,7 @@ function buildZodSchemaFromCollection(
 /**
  * Builds the complete Zod schema for Settings from SETTINGS_SCHEMA
  */
+// SETTINGS_SCHEMA から Settings 全体の Zod スキーマを作る。
 function buildSettingsZodSchema(
   schema: SettingsSchema,
   references: SettingsSchemaReferences,
@@ -409,6 +422,7 @@ const validationSchemas = new WeakMap<
 >();
 
 /** Cache validators independently for each service schema. */
+// サービスのスキーマごとに検証器を別々にキャッシュする。
 export function getSettingsZodSchema(
   schema: SettingsSchema = getSettingsSchema(),
   references: SettingsSchemaReferences = SETTINGS_SCHEMA_REFERENCES,
@@ -429,6 +443,7 @@ export function getSettingsZodSchema(
 /**
  * Validates settings data against the Zod schema
  */
+// Zod スキーマに照らして設定データを検証する。
 export function validateSettings(
   data: unknown,
   schema: SettingsSchema = getSettingsSchema(),
@@ -442,6 +457,7 @@ export function validateSettings(
 }
 
 /** Names the JSON type of a settings value, as shown in validation errors. */
+// 検証エラーで表示する設定値の JSON 型名。
 function describeReceivedType(value: unknown): string {
   if (value === null) return 'null';
   if (Array.isArray(value)) return 'array';
@@ -462,6 +478,8 @@ function getIssueInput(data: unknown, path: readonly PropertyKey[]): unknown {
  * Format a Zod error into a helpful error message. `data` is the validated
  * input; it supplies the received type of `invalid_type` issues.
  */
+// Zod エラーを対処しやすいメッセージに整形する。`data` は検証対象の入力で、
+// `invalid_type` が受け取った実際の型を調べるために使う。
 export function formatValidationError(
   error: z.ZodError,
   filePath: string,

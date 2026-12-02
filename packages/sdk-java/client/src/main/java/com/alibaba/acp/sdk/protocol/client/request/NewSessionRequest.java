@@ -25,6 +25,7 @@ public class NewSessionRequest extends Request<NewSessionRequestParams> {
         private List<McpServer> mcpServers = new ArrayList<>();
 
         // Getters and setters
+        // ゲッターとセッター
         public String getCwd() {
             return cwd;
         }
@@ -42,5 +43,6 @@ public class NewSessionRequest extends Request<NewSessionRequestParams> {
         }
 
         // Inner class for McpServer
+        // MCP サーバーの設定には共通の McpServer 型を使う。
     }
 }

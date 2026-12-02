@@ -15,16 +15,31 @@ describe('safeTarget — the length cap', () => {
     // before it wrote the plan — every round, for that target and no other.
     // The class is new to the repo-relative target: a basename never got
     // near the ceiling.
+    //
+    // 日本語
+    // ここで使う各パス要素は NAME_MAX を十分に下回る。長いのは単一名に変換した結果だけ。
+    // 上限がなかったときは、tmpFile が接頭辞などを付けるとファイル名が 268 文字になり、
+    // writeFileSync が例外を投げ、取り込み処理は計画を書き出す前に終了した。
+    // この対象に限って、毎ラウンドそうなっていた。
+    // この問題はリポジトリ相対パスを対象にしたことで生じた。
+    // ベース名だけでは上限に近づくことはなかった。
     const deep = `${'d'.repeat(230)}/x.ts`;
     const stem = safeTarget(deep);
     expect(stem.length).toBe(64);
     // The wrapped filename clears NAME_MAX with room to spare.
+    //
+    // 日本語
+    // 接頭辞などを付けたファイル名も NAME_MAX に余裕を持って収まる。
     expect(`qwen-review-${stem}-cache-candidate.json`.length).toBeLessThan(255);
   });
 
   it('keeps two deep paths with a shared head apart', () => {
     // Ordinary in a monorepo, and a bare cut would give them one cache, one
     // set of artifacts, and each other's anchor.
+    //
+    // 日本語
+    // モノレポでは珍しくない。単に切り詰めると、両者でキャッシュと
+    // 成果物を共有し、互いのアンカーを使ってしまう。
     const head = 'a'.repeat(200);
     expect(safeTarget(`${head}/one.ts`)).not.toBe(safeTarget(`${head}/two.ts`));
   });
@@ -32,6 +47,10 @@ describe('safeTarget — the length cap', () => {
   it('is deterministic, and leaves a short target byte-identical', () => {
     // The naming is a two-sided contract — the parent polls for a name the
     // child writes — so the cap must not move any slug that was not broken.
+    //
+    // 日本語
+    // 命名は、子が書いた名前を親がポーリングする両側の取り決め。
+    // 上限による変更は、従来問題がなかったスラッグに影響してはいけない。
     expect(safeTarget('src/foo.ts')).toBe('src_foo.ts');
     const deep = `${'d'.repeat(230)}/x.ts`;
     expect(safeTarget(deep)).toBe(safeTarget(deep));
@@ -40,6 +59,10 @@ describe('safeTarget — the length cap', () => {
   it('leaves capped stems mutually prefix-free, for the cleanup sweep', () => {
     // `cleanup` filters `startsWith(tmpPrefix(target))`. Every capped stem is
     // exactly 64 characters, so none can be a strict prefix of another.
+    //
+    // 日本語
+    // `cleanup` は `startsWith(tmpPrefix(target))` で絞り込む。上限を適用したステムは
+    // すべて 64 文字ちょうどなので、別のステムの厳密な接頭辞にはならない。
     const a = safeTarget('x'.repeat(300));
     const b = safeTarget('y'.repeat(300));
     expect(a.length).toBe(b.length);
@@ -55,6 +78,15 @@ describe('safeTarget — the length cap', () => {
     // `~`, which sits OUTSIDE the token alphabet (the flatten maps a literal
     // `~` in the input to `_`), so no uncapped stem can spell a capped
     // stem's head-plus-joiner.
+    //
+    // 日本語
+    // R17-6 の入口 2。上限適用時の区切りに `-` を使うと、55 文字ちょうどの
+    // 未短縮のステムが、同じ先頭部分を持つ短縮済みの全ステムを掃除するための
+    // 厳密な接頭辞になる。`qwen-review-<head55>-` に短縮済みの組がすべて一致し、
+    // 掃除処理がラウンドの途中で使用中の成果物を削除していた。
+    // 区切りは、通常のトークンに使わない `~` にする。入力の
+    // `~` は変換時に `_` になるため、未短縮のステムで
+    // 短縮済みの先頭部分と区切りを再現することはできない。
     const head = 'h'.repeat(55);
     const capped = safeTarget(`${head}${'x'.repeat(300)}`);
     expect(capped.length).toBe(64);
@@ -65,6 +97,11 @@ describe('safeTarget — the length cap', () => {
     // A literal `~` in the INPUT cannot forge the joiner — unless it spells
     // the full capped shape, which the idempotence check below accepts on
     // purpose.
+    //
+    // 日本語
+    // 入力のリテラル `~` では区切りを偽装できない。ただし短縮済みの
+    // 形式と全体が完全に一致する場合は、下の冪等性チェックが
+    // 意図的に受け入れる。
     expect(safeTarget(`${head}~nothexy!`)).toBe(`${head}_nothexy_`);
   });
 
@@ -75,11 +112,22 @@ describe('safeTarget — the length cap', () => {
     // wrote `<head>_<digest>-stop.json`, the parent polled `<head>~<digest>`
     // and every deep-path round exited 1 "Review did not complete": the
     // exact never-matching-poll regression this PR exists to kill.
+    //
+    // 日本語
+    // R18-1。 `tmpFile` と `tmpPrefix` は、すでに導出済みのトークンにも safeTarget を再適用する。
+    // 2 回目の変換で短縮済みの `~` が `_` に変わる一方で、
+    // run.ts の参照先には 1 回だけ変換したトークンがそのまま入っていた。
+    // 子は `<head>_<digest>-stop.json` を書き、親は `<head>~<digest>` を監視し続けた。
+    // 深いパスを対象とする全ラウンドが、終了コード 1 と "Review did not complete" で終わった。
+    // この PR は、それらが一致することのない回帰を修正する。
     const deep = `${'d'.repeat(230)}/x.ts`;
     const once = safeTarget(deep);
     expect(once).toContain('~');
     expect(safeTarget(once)).toBe(once);
     // Short tokens were always idempotent; the cap must not change that.
+    //
+    // 日本語
+    // 短いトークンも以前から冪等であり、上限を導入してもこの動作を変えない。
     expect(safeTarget(safeTarget('src/foo.ts'))).toBe(safeTarget('src/foo.ts'));
   });
 });
@@ -94,6 +142,10 @@ describe('safeTarget', () => {
   it('keeps dashes — artifact naming is a two-sided contract', () => {
     // Review producers hardcode the dash spelling (bundled-skill templates,
     // composed names, prev-ledger); the lift must not rename any slug.
+    //
+    // 日本語
+    // レビューの出力側（同梱スキルのテンプレート、組み立てた名前、prev-ledger）は
+    // ハイフン区切りの形式を固定で使っている。処理の移動に伴ってスラッグを変更してはいけない。
     expect(safeTarget('pr-6771')).toBe('pr-6771');
     expect(safeTarget('foo-bar')).toBe('foo-bar');
   });
@@ -115,6 +167,10 @@ describe('safeTarget', () => {
     expect(safeTarget('...foo')).toBe('foo');
     // Dashes are NOT leading-stripped — matching the pre-lift implementation
     // exactly is the lift's contract.
+    //
+    // 日本語
+    // 先頭のハイフンは削除しない。処理を移す前の実装と
+    // 完全に一致させる必要がある。
     expect(safeTarget('-foo')).toBe('-foo');
   });
 

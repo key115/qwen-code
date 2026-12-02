@@ -28,6 +28,11 @@ const EXTENSION_FILES = new Set([
 // Keep these sets in sync with extension directory conventions. New runtime
 // directories must be classified here as either content-auto-refreshable or
 // package-stale.
+//
+// 日本語
+// これらの集合を拡張機能のディレクトリ規約とそろえる。
+// 新しい実行時ディレクトリを追加する場合は、ここで内容を自動更新できるものか、
+// パッケージの再読み込みが必要なものかを分類する。
 const AUTO_REFRESH_DIRS = new Set([
   'commands',
   'skills',
@@ -392,6 +397,13 @@ export class ExtensionFileWatcher {
     // baseline is undefined; the store then writes generation:0 and the next
     // poll sees undefined→0. That transition is baseline establishment, not
     // a real extension change (see #7029).
+    //
+    // 日本語
+    // 最初に取得した世代は比較の基準として使い、変更を通知しない。
+    // 新規インストールでは state.json がまだ存在しないため、
+    // 基準は undefined。その後ストアが generation:0 を書き、次のポーリングでは
+    // undefined → 0 の変化が見える。これは比較の基準を作っただけで、
+    // 拡張機能が変わったわけではない（#7029 を参照）。
     if (previous === undefined) {
       this.observedStoreGeneration = generation;
       return;

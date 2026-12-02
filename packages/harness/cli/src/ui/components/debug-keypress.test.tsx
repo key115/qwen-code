@@ -27,6 +27,7 @@ function TestKeyListener({
   }, [stdin]);
 
   // Try subscribing directly
+  // イベントを直接購読してみる。
   useEffect(() => {
     const handler = (key: any) => {
       onKey(`direct:${key.name ?? key.sequence ?? '?'}`);
@@ -52,6 +53,7 @@ describe('useKeypress debug', () => {
     await waitUntilReady();
 
     // Log what info we got
+    // 取得できた情報をログに記録する。
     console.log(
       'Info calls:',
       onInfo.mock.calls.map((c) => c[0]),
@@ -62,6 +64,7 @@ describe('useKeypress debug', () => {
     });
 
     // Wait a bit
+    // 少し待つ。
     await new Promise((r) => setTimeout(r, 100));
     await waitUntilReady();
 

@@ -74,6 +74,8 @@ class ManagedRuntimeRetentionGuardMySqlIT {
     void backgroundOwnersRemainDistinctUnderPermissiveCollation() throws Exception {
         // The contract then applies the same collation at the declared width,
         // required by ma_session_record's composite key byte limit.
+        // 次に契約側で、宣言済みの幅を保って同じ照合順序を適用する。ma_session_record の複合キーのバイト
+        // 数上限を満たすにはこの幅が必要である。
         assertThatThrownBy(() -> contract.configureSessionRecordIdentity(VARCHAR_512_PERMISSIVE))
                 .hasStackTraceContaining("Specified key was too long; max key length is 3072 bytes");
         contract.backgroundOwnersRemainDistinctUnderPermissiveCollation();

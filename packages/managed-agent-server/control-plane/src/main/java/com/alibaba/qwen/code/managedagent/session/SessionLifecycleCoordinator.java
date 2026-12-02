@@ -84,6 +84,24 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * failure instead of wedging the Session behind the admission
  * barriers forever, and a refusal that exhausts it leaves the
  * Session unchanged and executable.
+ *
+ * 受付済みの終了・削除・作業ディレクトリ変更を届ける。アクティブなセッションで受け付けた操作は
+ * Hosted Harness 上でセッションを閉じ、どの Harness もセッションのジャーナル書き込み権を持た
+ * なくなるまで待つ。終了または削除では続いてランタイムのバインディングを排出して完了する。
+ * 試行に失敗すればディスパッチのバックオフで再試行し、予算を使い切れば失敗コードを保持して終端と
+ * し、セッションは保留状態のままにする。進展し得た試行だけを予算に算入する。三つの待機条件は対象
+ * 外である。再試行可能な失敗で書き込み主体が生存中なら、その終了後にクローズできるため待ち、
+ * 予算超過後は session_close_writer_live 付きの recovery_blocked として公開する。再起動した
+ * Harness の世代を Java がまだ更新していない場合も、レプリカが最新世代を取得すれば終了できるので
+ * 待ち、超過後は hosted_harness_generation_mismatch 付きの recovery_blocked とする。
+ * デーモンが以前のプロンプトを確定中なら、残っている後片付けは
+ * hosted_lifecycle_recovery_required、ターン、MCP 呼び出し、フックの終了待ちは
+ * hosted_turn_active であり、超過後はそれぞれの拒否コードを付けた recovery_blocked とする。
+ * 作業ディレクトリの変更は Harness もワーカーも介さず、読み取り専用のマウント検査とリビジョンの
+ * CAS による 1 回のコミットで確定する。構造上の拒否や前提の変化は再試行せず終端の失敗とし、
+ * 一時的な検査の失敗は同じバックオフで CWD_CHANGE_ATTEMPT_BUDGET 回まで再試行する。
+ * 長引けば明示的な型の失敗で確定し、受付が永久に塞がれないようにする。拒否で上限に達した場合も
+ * セッションは変わらず実行できる。
  */
 @Component
 public class SessionLifecycleCoordinator {
@@ -96,6 +114,11 @@ public class SessionLifecycleCoordinator {
     // caller, and only database surgery could free a Session the scan kept
     // re-arming. Greater than one by contract — the first retry's success
     // is the documented transient case.
+    // 作業ディレクトリの検査が一時的に拒否された場合、待機時間に上限のあるディスパッチのバックオフで、
+    // ここに定めた回数だけ再試行する。廃止済みの NFS/FUSE エクスポートや参照先の変わったマウントなど、
+    // 予算を超えて続く障害は呼び出し元から見て恒久的である。走査が再試行を設定し続ければ、データベース
+    // を直接修復しない限りそのセッションを解放できない。初回の再試行で成功するケースが仕様にあるため、
+    // この値は 1 より大きい必要がある。
     private static final int CWD_CHANGE_ATTEMPT_BUDGET = 8;
     // A settle that reached the Harness — the answered close, or the durable
     // effects receipt — is never recorded as one that did not, so the steps
@@ -106,6 +129,11 @@ public class SessionLifecycleCoordinator {
     // session_close_completion_unsettled, which says exactly what stayed
     // unsettled, instead of wedging the Session behind the open-operation
     // barrier forever (review round 9, R9-4).
+    // クローズ応答または永続化済みの効果の受領記録によって Harness に届いたと分かる確定処理を、
+    // 未到達とは記録しない。残る完了の書き込みやワークスペース終了を、確定処理自体が未到達の終端経路に
+    // 含めない。ただし無限には待てないため、操作予算のより大きな所定倍数を超えた障害は、呼び出し元から
+    // 見て恒久的として扱う。未確定なのが完了部分であることを示す session_close_completion_unsettled
+    // で操作を終了し、開いた操作がセッションを永遠に塞がないようにする（レビュー第 9 回 R9-4）。
     private static final int SETTLED_COMPLETION_BUDGET_FACTOR = 4;
     // The daemon refuses a lifecycle phase while it is still busy with the
     // previous prompt, closing its resident Session, or out of cold-open
@@ -113,6 +141,10 @@ public class SessionLifecycleCoordinator {
     // anything the caller changes, so none is a permanent hook refusal or
     // spends the close's retry budget; past the budget the wait is
     // published as recovery_blocked with its own code.
+    // 直前のプロンプトを処理中、常駐セッションを終了中、またはコールドオープン用の受付枠に空きがない
+    // 間、デーモンはライフサイクル段階への移行を拒否する。どれもデーモン自身の処理で解消されるため、
+    // 恒久的なフック拒否として扱わず、終了処理の再試行予算も使わない。予算を超えたら固有コード付きの
+    // recovery_blocked として待機を公開する。
     private static final Set<String> SELF_CLEARING_DAEMON_REFUSALS =
             Set.of("hosted_lifecycle_recovery_required", "hosted_turn_active",
                     "hosted_session_closing", "hosted_session_open_busy");
@@ -164,6 +196,11 @@ public class SessionLifecycleCoordinator {
     // client-files binding when the harness detaches or the Session closes.
     // Setter-injected (like setWorkspaceLifecycleStore) so tests can install a
     // fake; unset means the teardown is a no-op rather than a swallowed NPE.
+    // 依存関係を遅延取得する。中継サービスは ManagedAgentService に依存するため、
+    // ここでコンストラクターに渡すと循環し得る。Harness の切断またはセッションの終了時に、
+    // クライアントファイルのバインディングを閉じるために使う。setWorkspaceLifecycleStore
+    // と同様のセッター注入なのでテストでは代役を設定できる。未設定時の後片付けは何もせず、NPE
+    // を握りつぶす動作ではない。
     private ObjectProvider<ClientFilesRelayService> clientFilesRelay;
     private final ExecutorService executor;
     private final Clock clock;
@@ -184,6 +221,9 @@ public class SessionLifecycleCoordinator {
     // or the Session closes; close the control-plane binding so the panel stops
     // reporting a registration the model can no longer use. Best-effort: a
     // relay failure must not wedge the lifecycle.
+    // Harness を切断するかセッションを終了すると Harness ローカルのクライアントファイルのカタログは
+    // 消える。制御プレーン側のバインディングも閉じ、モデルが使えない登録をパネルが表示し続けないように
+    // する。可能な限り処理するが、中継の失敗でライフサイクルを止めない。
     private void closeClientFilesBinding(OperationRecord operation) {
         if (clientFilesRelay == null) {
             return;
@@ -194,6 +234,8 @@ public class SessionLifecycleCoordinator {
         } catch (RuntimeException failure) {
             // Best-effort: a relay failure must not wedge the lifecycle, but it
             // must be diagnosable — the binding then lingers until binding-ttl.
+            // 中継に失敗してもライフサイクルは止めない。ただし、その場合バインディングは binding-ttl
+            // が切れるまで残るため、原因を診断できるようにする。
             LOG.warn("Client files binding teardown failed tenant={} session={}",
                     operation.tenantId(), operation.sessionId(), failure);
         }
@@ -285,6 +327,8 @@ public class SessionLifecycleCoordinator {
             // The coordinator is shutting down; the claim's lease lets the
             // recovery scan re-drive this operation after restart, once a
             // scan tick has room under its page limit.
+            // コーディネーターを停止中。この処理権のリースがあるため、再起動後に復旧走査の 1 回分のページ
+            // 上限に余裕ができれば、この操作を再開できる。
             LOG.warn("Managed Session operation abandoned at shutdown;"
                             + " the lease re-drives it when a recovery scan"
                             + " tick has room under its page limit"
@@ -297,6 +341,9 @@ public class SessionLifecycleCoordinator {
         // settle() reports its irreversible Harness-facing step out of band:
         // a settle that asked the Harness to stop but threw later must not
         // be recorded as one that never happened (review round 7, R7-2).
+        // settle() は Harness に対する不可逆な段階を、通常の戻り値とは別経路で通知する。Harness
+        // に停止を要求してから例外になった試行を、確定処理が一度も起きなかったとは記録しない（レビュー
+        // 第 7 回 R7-2）。
         var harnessSettled =
                 new AtomicBoolean(false);
         try {
@@ -327,6 +374,9 @@ public class SessionLifecycleCoordinator {
             // session while skipping the drain and record a clean row),
             // and the mismatch is permanent, so its attempts consume the
             // budget and the terminal record keeps the mismatch code.
+            // 機能のダイジェスト不一致もこの経路に来る。未確認のまま完了とすれば、排出を飛ばしてセッション
+            // の状態を変え、問題のない行を記録してしまうため、何も完了にはできない。不一致は恒久的なので
+            // 試行を予算に算入し、終端の記録に不一致コードを残す。
             long delay = HarnessCoordinator.retryDelay(retryInitialDelay,
                     retryMaxDelay, claimed.attemptCount());
             Throwable cause = error;
@@ -336,6 +386,8 @@ public class SessionLifecycleCoordinator {
             // A blocked close waits on a fact only an operator or the
             // original worker can change; it keeps its failure code through
             // every attempt and through the terminal record.
+            // ブロックされたクローズは、運用者か元のワーカーしか変更できない事実を待っている。
+            // すべての試行と終端の記録で固有の失敗コードを維持する。
             String blocked = null;
             String daemonWaitCode = null;
             String failureCode = "session_lifecycle_delivery_failed";
@@ -370,6 +422,9 @@ public class SessionLifecycleCoordinator {
                     // reconciles under this operation's authority or an
                     // operator takes over, and the generic hooks code
                     // would name a debt the Session does not have.
+                    // 行き詰まった後片付けにも固有のコードを残す。この操作の権限でクローズを照合するか、
+                    // 運用者が引き継ぐ必要がある。一般的なフックのコードでは、セッションが負っていない処理を
+                    // 示してしまう。
                     blocked = cause instanceof HarnessHttpFailure httpError
                             && httpError.getErrorCode() != null
                             && (httpError.getErrorCode().startsWith("workspace_lifecycle") || httpError.getErrorCode().startsWith("workspace_close")
@@ -412,6 +467,18 @@ public class SessionLifecycleCoordinator {
             // are not its semantics — its rethrown probe refusal takes the
             // plain reschedule below, bounded by CWD_CHANGE_ATTEMPT_BUDGET
             // inside settleCwdChange.
+            // 三つの確定結果は、再試行や運用者によってなお変わり得る条件を待つため、予算を消費せず、
+            // 予算で打ち切らない。第一は、失敗が再試行可能でジャーナル書き込み主体が生存している場合で
+            // ある。書き込みが止まれば終了できる。Harness に停止を依頼する前の恒久的な拒否まで含めると、
+            // 自身の書き込みリースを永久に待つことになる。第二は、再起動した Harness に対する Java
+            // 側の情報が古いことによる世代エラー。コネクターがこれを受けて新世代を採用する（G3）ため、
+            // 次の試行で再交渉して終了できる。毎回の試行の間に再起動し続ける場合だけ待機が続く。
+            // 第三は、デーモンが以前のプロンプトを確定する間の復旧中・処理中による拒否で、デーモン自身の
+            // 作業で解消される。いずれも予算免除の基準で再スケジュールし、予算を超えたらそれぞれのコード
+            // 付きで recovery_blocked として公開する。上限のない待機は、そうしなければ通常の再試行待ちと
+            // 区別できない。作業ディレクトリの変更は settle() を通らない。生存中の書き込み主体や古い起動
+            // 世代といったクローズ固有の待機、予算超過時の終端経路は適用せず、再送出した検査の拒否を以下で
+            // 通常どおり再スケジュールし、settleCwdChange 内の CWD_CHANGE_ATTEMPT_BUDGET で制限する。
             boolean cwdChange = claimed.kind() == OperationKind.CWD_CHANGE;
             // The writer is consulted on the fact, not behind the failure's
             // retryability: a permanent refusal thrown before the Harness
@@ -419,6 +486,10 @@ public class SessionLifecycleCoordinator {
             // below must not release the Runtime binding under it even
             // though such a refusal is never a writer wait (review round 7,
             // R7-3). Only the exemption accounting keeps the conjunction.
+            // 書き込み主体の有無は再試行可能かどうかとは独立に、事実として照会する。Harness に停止を依頼
+            // する前の恒久的な拒否では書き込み主体が生存している。その拒否自体は書き込み待ちではないが、
+            // 以下の終端経路でその足元のランタイムバインディングを解放してはならない（レビュー第 7 回
+            // R7-3）。両条件を同時に要求するのは予算免除の計算だけである。
             boolean writerLive = !cwdChange && writerStillLive(claimed);
             boolean exemptWait = writerLive && retryable(cause);
             boolean staleBoot =
@@ -434,6 +505,12 @@ public class SessionLifecycleCoordinator {
             // stayed unsettled, instead of certifying the opposite or
             // retrying forever behind the open-operation barrier (review
             // round 7, R7-2; round 9, R9-4).
+            // ブロックされたかを問わず、進展し得た確定結果すべてに予算を適用する。実際には成立しなかった
+            // 完了を認定せず、終端には原因を記録する。クローズへの応答や効果の永続的な受領記録があり、
+            // Harness に確定処理が届いた事実は覆さない。残る段階には到達済みの場合の大きな予算を使い、
+            // それでも超えたときは何が未確定かを示す session_close_completion_unsettled を残す。
+            // 逆の結果を認定したり、開いた操作に塞がれたまま永久に再試行したりしない（レビュー第 7 回
+            // R7-2、第 9 回 R9-4）。
             boolean settleReachedHarness = harnessSettled.get();
             long adjustedAttempts =
                     claimed.attemptCount() - claimed.budgetExemptAttempt();
@@ -454,6 +531,10 @@ public class SessionLifecycleCoordinator {
                     // recovery scan, readable as recovery_blocked with the
                     // refusal's own code; once the writer stops the terminal
                     // arm fires for real.
+                    // ジャーナル書き込み主体が生存する間は終端にせず、何も解放しない。終端行が残ると、
+                    // 必要な解放をしないまま再処理されなくなるためである（レビュー第 9 回 R7-3）。
+                    // 予算免除の待機として公開し、拒否コード付きの recovery_blocked として読み取れるようにし
+                    // て、復旧走査で再処理する。書き込み主体が止まった後で終端経路が実際に動く。
                     LOG.warn("Managed Session operation waits on a live"
                                     + " journal writer tenant={} session={}"
                                     + " operation={} code={}",
@@ -478,11 +559,18 @@ public class SessionLifecycleCoordinator {
                 // already closed Session makes zero calls, as settle() does.
                 // A live journal writer never reaches here: the published
                 // wait above already returned (review round 9, R7-3).
+                // 操作が終端になったセッションを再び準備できる状態で残さないよう、settle() と同じ分岐
+                // に従って可能な限りランタイムバインディングを解放する。このレプリカで確認できないバインド
+                // 済みセッションは何も解放しない。元のワーカーの停止を確認せずワークスペースを閉じること
+                // こそ、ブロックのコードが拒否する挙動である。すでに閉じたセッションの削除は settle()
+                // と同様に呼び出し 0 回となる。書き込み主体が生存する場合は上の待機公開で戻っており、
+                // ここに来ない（レビュー第 9 回 R7-3）。
                 try {
                     var session = store.requireSession(tenantId, sessionId);
                     boolean bound = session.workspace() != null;
                     if (bound && closedSessionDeletion(claimed)) {
                         // The completed CLOSE is the cleanup authority.
+                        // 完了済みの CLOSE が後片付けの権限の根拠となる。
                     } else if (bound) {
                         if (RuntimeWarmer.supportsClose(runtimeWarmer, session.workspace())) {
                             if (!operationIsLifecycle(claimed)) {
@@ -498,6 +586,11 @@ public class SessionLifecycleCoordinator {
                             // it, and failOperation's terminal write below
                             // clears the dead operation's claim on the mirror
                             // without minting that authorization (R5-5).
+                            // v1 の操作では v0 の排出経路を使わない。requestHarnessDrain はライフサイクルストアの
+                            // 処理権を確認せず、フェンス行を DRAINING に変えるためである。以下のクローズは確定経路
+                            // ですでに DRAINING へ移った場合にだけ進む。まだ LIFECYCLE_ONLY なら拒否され、以下の
+                            // failOperation による終端の書き込みは、新しい許可を発行せずにミラー上の終了済み操作の
+                            // 処理権を消去する（R5-5）。
                             runtimeWarmer.closeWorkspace(tenantId, sessionId)
                                     .toCompletableFuture().join();
                         }
@@ -528,6 +621,9 @@ public class SessionLifecycleCoordinator {
                     // recovery scan re-drives every blocked lifecycle shape;
                     // every other shape goes back to PENDING, which is
                     // always re-driven.
+                    // 終端の記録自体が失敗した。失効したリース上に操作を取り残さず、再スケジュールする。
+                    // ブロックを示すコードなら BLOCKED として再スケジュールし、復旧走査がそのすべての
+                    // ライフサイクル形式を再処理する。それ以外は、必ず再処理される PENDING に戻す。
                     LOG.warn("Managed Session operation terminal record"
                                     + " failed; rescheduling tenant={}"
                                     + " session={} operation={} failure={}",
@@ -564,6 +660,11 @@ public class SessionLifecycleCoordinator {
                 // once this replica adopts the new generation, so the code
                 // names the wait that actually bounds the close (review
                 // R1-30).
+                // 予算を超えたら書き込み待ちを公開する。通常の再試行待ちと区別できるよう、行は固有コード付き
+                // の recovery_blocked になり、復旧走査で引き続き再処理する。待機自体には上限を設けない。
+                // 世代エラーと重なれば世代エラーを優先する。同時に見えている生存中の書き込み主体は以前の起動
+                // 世代の未失効リースであり、このレプリカが新しい世代を採用すればクローズはそのリースを待た
+                // ない。コードには実際にクローズを制約する待機の種類を示す（レビュー R1-30）。
                 store.blockLifecycleOperation(tenantId, sessionId,
                         operationId, owner, claimed.claimGeneration(),
                         "session_close_writer_live",
@@ -577,6 +678,10 @@ public class SessionLifecycleCoordinator {
                 // past the budget it is published the same way rather than
                 // reading as a healthy pending retry. The recovery scan
                 // still re-drives it, so the wait itself stays unbounded.
+                // 古い世代情報による待機が予算を超えるのは、Harness が試行のたびに再起動し続ける場合だけで
+                // ある。世代エラーのたびにコネクターが現在の世代を採用するため、1 回の再起動で必要なのは 1
+                // 試行である。予算超過後は通常の再試行待ちに見えないよう同じ方法で公開する。
+                // 復旧走査が再処理するので、待機自体に上限はない。
                 store.blockLifecycleOperation(tenantId, sessionId,
                         operationId, owner, claimed.claimGeneration(),
                         "hosted_harness_generation_mismatch",
@@ -587,6 +692,8 @@ public class SessionLifecycleCoordinator {
                 // reads recovery_blocked with the refusal's own code and
                 // the recovery scan still re-drives it, so the close resumes
                 // once the daemon has settled the work it owed.
+                // デーモン側の待機も同様に、拒否固有のコード付きの recovery_blocked として行に公開する。
+                // 復旧走査が引き続き再処理し、デーモンが残りの作業を確定すればクローズを再開できる。
                 store.blockLifecycleOperation(tenantId, sessionId,
                         operationId, owner, claimed.claimGeneration(),
                         daemonWaitCode,
@@ -622,6 +729,13 @@ public class SessionLifecycleCoordinator {
     // a closed Session runs inside completeOperation; each is raised under
     // exactly the predicate hasLiveWriter reads, and writerLive stays gated
     // on a fresh writerStillLive(claimed) check regardless.
+    // 恒久的な拒否は書き込み停止で変わらないため、書き込み待ちの条件にしない。対象は再試行できない
+    // ブローカーの競合と、デーモン自身の交渉上の拒否である。機能ダイジェストの不一致とプロトコルエラー
+    // は、運用者がバージョンをそろえるまで毎回発生し、どちらも Harness に停止を要求する前に送出さ
+    // れる。書き込み待ちに該当するコードは二つだけ。workspace_lifecycle_writer_active は settle()
+    // 自身の検査、managed_session_writer_active は閉じたセッションの削除で completeOperation
+    // 内から行う保持データの廃止処理を示す。どちらも hasLiveWriter が読む条件と同一の条件で発生する。
+    // いずれにせよ writerLive は、改めて行う writerStillLive(claimed) の検査を必要とする。
     private static boolean retryable(Throwable cause) {
         if (cause instanceof ManagedAgentException apiError
                 && (apiError.getStatus() >= 400 && apiError.getStatus() < 500)) {
@@ -643,6 +757,11 @@ public class SessionLifecycleCoordinator {
     // terminates it. The gate keys on the writer itself, not on the status
     // the operation was admitted on. A check that itself fails is treated as
     // live rather than recorded as a failure.
+    // ジャーナル書き込み主体が生存していれば、ACTIVE セッション上の settle() での検査も、
+    // 閉じたセッションの削除時に completeOperation 内で行う保持データの廃止もブロックされる。
+    // どちらも書き込み停止後に成功し得るので予算では打ち切らない。判定に使うのは書き込み主体自身で
+    // あり、操作を受け付けた時点のステータスではない。検査自体に失敗した場合も失敗を記録せず、
+    // 生存中として扱う。
     private boolean writerStillLive(OperationRecord operation) {
         try {
             return sessionStore.hasLiveWriter(operation.tenantId(),
@@ -661,6 +780,9 @@ public class SessionLifecycleCoordinator {
     // Runtime calls: the completed CLOSE is the cleanup authority, so the
     // settlement stays independent of revoked mounts. Both settle() and the
     // terminal arm honour this shape.
+    // すでに閉じた、またはアーカイブ済みのバインド済みセッションを削除する際、ランタイム呼び出しは 0
+    // 回である。完了済みの CLOSE が後片付けの根拠となるため、取り消されたマウントに依存せずに確定
+    // できる。settle() と終端経路の双方がこの条件を守る。
     private boolean closedSessionDeletion(OperationRecord operation) {
         return operation.kind() == OperationKind.DELETE
                 && ("CLOSED".equals(operation.sessionStatusBefore())
@@ -674,6 +796,9 @@ public class SessionLifecycleCoordinator {
     // The SDK wraps a daemon refusal in MutationOutcomeUnknownException once
     // the non-idempotent request may have been delivered, so the wire code
     // is read from the cause chain rather than the thrown type alone.
+    // SDK は、冪等でない要求が届いた可能性のある段階でのデーモンの拒否を
+    // MutationOutcomeUnknownException で包む。そのため通信上のコードは、送出された例外の型だけでなく
+    // 原因例外の連鎖から読み取る。
     private static String daemonRefusalCode(Throwable failure) {
         for (Throwable cause = failure; cause != null;
                 cause = cause.getCause()) {
@@ -687,6 +812,9 @@ public class SessionLifecycleCoordinator {
     // A cwd change settles without Harness or worker involvement: the probe
     // is read-only, and the commit transaction re-checks every fact it
     // depends on, so a reclaim can rerun this branch idempotently.
+    // 作業ディレクトリ変更の確定に Harness やワーカーは関与しない。検査は読み取り専用で、
+    // コミットトランザクションで依存する事実をすべて再検査するため、処理権を再取得してもこの経路を冪等
+    // に再実行できる。
     private void settleCwdChange(OperationRecord operation) {
         String tenantId = operation.tenantId();
         String sessionId = operation.sessionId();
@@ -704,6 +832,9 @@ public class SessionLifecycleCoordinator {
             // (capped in delay, bounded in count) instead of writing a
             // permanent failure — until the budget runs out, at which point
             // the typed terminal failure is exactly its verdict.
+            // 一時的な検査失敗は、終端の拒否が意味する確定的な判定ではない。恒久的な失敗を書き込まず、
+            // 待機時間にも試行回数にも上限がある配信側の再試行に委ねる。予算を使い切った時点で初めて、
+            // 型で区別した終端の失敗がこの判定に合致する。
             if (error.isRetryable()) {
                 if (operation.attemptCount() + 1
                         >= CWD_CHANGE_ATTEMPT_BUDGET) {
@@ -756,6 +887,8 @@ public class SessionLifecycleCoordinator {
     // Returns whether the Harness that held the Session acknowledged closing
     // it. A Harness that never held it, or that replaced the one that did,
     // answers too, but its answer confirms nothing about the Session.
+    // セッションを保持していた Harness がその終了に応答したかどうかを返す。保持したことのない Harness
+    // や保持者の後継 Harness も応答するが、その応答から対象セッションの状態を確認することはできない。
     private boolean settle(OperationRecord operation,
             AtomicBoolean harnessSettled) {
         if (operation.lifecycleProtocolVersion() < 0 || operation.lifecycleProtocolVersion() > 2) {
@@ -791,6 +924,10 @@ public class SessionLifecycleCoordinator {
                     // happened" (review round 11, R7-2). A pre-send
                     // HarnessProtocolFailure (e.g. the protocol-1 refusal)
                     // never carries the marker and stays unlatched.
+                    // Harness は確定処理に応答したが Java が受領記録を処理できなかった場合でも、到達済みの印を
+                    // セットする。同じ試行で後から失敗しても、確定の要求が届かなかったことにはならない
+                    // （レビュー第 11 回 R7-2）。プロトコル 1 の拒否など送信前の HarnessProtocolFailure
+                    // にはこの印がなく、到達済みにはならない。
                     harnessSettled.set(true);
                     throw answered;
                 }
@@ -798,6 +935,9 @@ public class SessionLifecycleCoordinator {
                 // receipt write below refuses, the settle did reach the
                 // Harness and a later failure of this attempt is not "the
                 // settle never happened" (review round 9, R7-2).
+                // Harness に停止を要求して応答を得た。以下の受領記録の書き込みが拒否されても、確定処理は
+                // Harness に届いている。同じ試行で後から失敗しても、その要求が届かなかったことにはならない
+                // （レビュー第 9 回 R7-2）。
                 harnessSettled.set(true);
                 lifecycle.saveEffects(operation, effects);
             } else {
@@ -809,6 +949,11 @@ public class SessionLifecycleCoordinator {
                 // one is the store's own journal-derived build for a booted
                 // Session whose settle likewise never reached the Harness
                 // (review round 14, R14-2).
+                // 以前の試行で保存した Harness からの受領記録は、確定処理が届いた永続的な証拠となる。
+                // neverInitialized の受領記録は、Harness が起動しなかったセッションのためにストア自身が
+                // 作成・永続化したもので、Harness との通信は 0 回である（レビュー第 11 回 R11-2）。
+                // storeSynthesized は、起動済みだが同じく確定の要求が Harness に届かなかったセッション
+                // について、ストア自身がジャーナルから生成した記録である（レビュー第 14 回 R14-2）。
                 harnessSettled.set(!effects.path("neverInitialized").asBoolean(false)
                         && !effects.path("storeSynthesized").asBoolean(false));
             }
@@ -865,6 +1010,9 @@ public class SessionLifecycleCoordinator {
             // Only tear the binding down once the detach is actually proceeding:
             // a live writer means the Session was not detached, and closing the
             // registration here would destroy a live client-files binding.
+            // バインディングを解体するのは切断が実際に進む段階に限る。書き込み主体の生存はセッションがまだ
+            // 切断されていないことを示し、ここで登録を閉じれば有効なクライアントファイルのバインディングを
+            // 破棄してしまう。
             closeClientFilesBinding(operation);
             runtimeWarmer.closeWorkspace(operation.tenantId(), operation.sessionId()).toCompletableFuture().join();
             return true;
@@ -885,6 +1033,9 @@ public class SessionLifecycleCoordinator {
                 // server's Harness replied (confirming nothing about the
                 // Session), the close was delivered — a later failure of
                 // this attempt is not "the settle never happened".
+                // Harness に要求して応答を得た。別サーバーの Harness が返した応答でセッションについて何も
+                // 確認できない場合でも、クローズ要求自体は届いた。この試行の後続の失敗は、確定の要求が届か
+                // なかったことを意味しない。
                 harnessSettled.set(true);
                 harnessConfirmed = holder != null && holder.equals(answered);
             } else if (holder != null && !bound) {
@@ -894,6 +1045,8 @@ public class SessionLifecycleCoordinator {
             // Only the Harness that holds the Session releases its writer;
             // another server's Harness answers without holding it, and a
             // restarted one leaves the old lease to expire.
+            // セッションを保持する Harness だけがその書き込み権を解放する。別サーバーの Harness
+            // は保持していなくても応答し、再起動した Harness は古いリースの自然失効を待つ。
             if (sessionStore.hasLiveWriter(operation.tenantId(),
                     operation.sessionId())) {
                 throw new IllegalStateException(
@@ -903,6 +1056,9 @@ public class SessionLifecycleCoordinator {
             // server's) does not prove the Session closed; only tear the binding
             // down once the live-writer gate confirms the close is proceeding,
             // so a refused close cannot destroy a live client-files registration.
+            // 単にクローズに応答した Harness は別サーバーのものかもしれず、それだけではセッションの終了は
+            // 証明できない。生存中の書き込み主体を調べる判定で終了処理の進行を確認してからバインディングを
+            // 解体する。拒否されたクローズによって有効なクライアントファイル登録を破棄しないためである。
             closeClientFilesBinding(operation);
         }
         if (bound) {
@@ -913,7 +1069,7 @@ public class SessionLifecycleCoordinator {
         return harnessConfirmed;
     }
 
-    /** A child run body's dispatch facts, as the record proves them. */
+    /** A child run body's dispatch facts, as the record proves them. （子実行の記録本体によって裏付けられたディスパッチの事実。） */
     private record ScopeEvidence(String childSessionId, String dispatchId,
             String runtimeBindingId, String runtimeGeneration) {
     }
@@ -928,6 +1084,11 @@ public class SessionLifecycleCoordinator {
      * parent's close never waits for the discard to run; a refusal meaning
      * the row already settled (merged, discarded, a merge already running)
      * owes nothing. False only when the request itself is owed.
+     *
+     * #13753 I2。worktree を持つ子のワークスペースは子とともに破棄される。破棄要求は永続化され、
+     * 子セッションの終了後に実行されるため、親のクローズは破棄の実行を待たない。マージ済み、
+     * 破棄済み、マージ進行中など行がすでに処理済みであることを示す拒否なら残る作業はない。
+     * 要求自体がまだ必要なときに限り false を返す。
      */
     private boolean discardChildWorkspace(String tenantId, String sessionId,
             String childRunId) {
@@ -980,6 +1141,16 @@ public class SessionLifecycleCoordinator {
      * Harness cannot reach has no settled evidence to record, so the whole
      * close operation re-arms through the dispatch retry with its debt
      * owed, instead of settling on suspicion.
+     *
+     * H4b の終了の連鎖（参照設計 §12）。新規作業の受付を閉じた後、Harness が終了する前に、
+     * 終了対象セッションの終端前の各子実行に停止要求を永続化し、子自身のライフサイクルでセッションを
+     * 閉じ、終端リビジョンをコミットする。各子のクローズも自分の子に同じ手順を行うため再帰的になる。
+     * 記録本体に子セッション ID が反映されていなければ、中継台帳、次いでコミット済みの系譜行を調べ、
+     * 作成済みで未接続の子も見つける。その子のディスパッチと接続は確認済みの証拠から再生し、
+     * 正しい遷移の連鎖を必要とする確定リビジョンを記録する。物理的な終了は親のジャーナルを待たず、
+     * 停止要求や終端リビジョンの記録が進まなくても到達可能な子を閉じる。実証できない終了をキャンセル
+     * 済みに書き換えることはない。Harness が子に届かなければ確定の証拠もないため、推測で終えず、
+     * 未完了の作業を残して終了操作全体を再ディスパッチの対象にする。
      */
 
     private void cascadeChildScopes(OperationRecord operation) {
@@ -1019,6 +1190,9 @@ public class SessionLifecycleCoordinator {
                 // committed (the create→attach window): the relay ledger
                 // names the child Session, so an unstarted verdict rests
                 // on evidence, never on the body's gap.
+                // 作成から接続までの間には、子は存在しても接続リビジョンは未コミットの場合がある。
+                // 中継台帳には子セッションが記録されるため、未開始という判定は本体の記録の欠落だけでなく証拠
+                // に基づく。
                 ChildResultRelayStore.RelayRow ledger = childScopes.find(
                         tenantId, sessionId, scope.childRunId());
                 if (ledger != null && ledger.childSessionId() != null) {
@@ -1030,6 +1204,8 @@ public class SessionLifecycleCoordinator {
                     // child's own lineage row before the relay records its
                     // answer, so a window where both the body and the
                     // ledger lack the id still identifies the child.
+                    // 未開始を否定する最も強い証拠は子自身の系譜行である。作成時、中継が応答を記録する前にこの
+                    // 行に刻まれるため、本体と台帳の両方に ID がない期間でも子を特定できる。
                     childSessionId = childScopes.findLineageChild(tenantId,
                             sessionId, scope.childRunId());
                 }
@@ -1054,6 +1230,15 @@ public class SessionLifecycleCoordinator {
                 // MutationOutcomeUnknownException): a journal-side
                 // failure owes its revision, but must never skip the
                 // child's own physical close behind it.
+                // 開始済みの判定はリースで覚えている状態に頼らず、証拠に結び付ける。作成キーは試行 ID
+                // であり、開始を証明しない。READY のバインディングがなくても、RELEASED や LOST の行は過去の
+                // ディスパッチを裏付ける。子セッション自身のディスパッチ済みターンも単独で証拠になる。
+                // G3 の条件は送信済みの印または Harness の epoch であり、受付に至らなかったターンは受付前の
+                // 失敗で何も証明しない。記録本体のコミット済みディスパッチ、任意の状態のバインディング行、
+                // そのターンのいずれかが開始の証拠になる。三つともなければ未開始の組み合わせで記録する。
+                // SDK の拒否と送達結果不明の例外は通常の RuntimeException（HarnessHttpFailure、
+                // MutationOutcomeUnknownException）である。ジャーナル側で失敗してもリビジョンは未記録のまま
+                // 必要であり、それを理由に子自身の物理的な終了を飛ばさない。
                 RuntimeBindingRecord binding = findBinding(tenantId,
                         childSessionId);
                 ChildResultRelayStore.TurnLine childTurn = childScopes
@@ -1066,6 +1251,9 @@ public class SessionLifecycleCoordinator {
                     // that the creation never attached. The run settles
                     // `started: false` on its evidence, not on a leaded
                     // row re-armed forever on behalf of proof it lacks.
+                    // 再生すべきものも、実際に動いたものもない。作成から接続までのこの状況で根拠のある判定は、
+                    // 作成されたが一度も接続されなかったというものだけである。存在しない証拠を求めて処理権付き
+                    // の行を際限なく再試行させず、証拠に従って started: false で実行を確定する。
                     provablyUnstarted = true;
                 } else {
                     try {
@@ -1127,6 +1315,15 @@ public class SessionLifecycleCoordinator {
                     // Turn as child_failed; and a queued message route
                     // stops before the Turn cancel, whose own load can
                     // start the child's wake pump on those inputs.
+                    // #13875。上で書き込んだ停止要求は意図を記録するだけで、子の作業そのものは終わらない。
+                    // 以前は稼働中のターンが子のクローズを拒否し、ターンが自然終了するまで（最大で Harness
+                    // のターン期限まで）親のクローズを再試行し続けた。中継の停止経路と同じキー付きキャンセルで
+                    // 生存中のターンを止め、改めて処理する。ターンの稼働中は子のクローズが引き続き拒否される
+                    // が、確定後の次の試行で受け付けられる。キャンセルの再生は何も変更せず、自然終了したターン
+                    // には届かないため結果も保たれる。停止順序は二つの条件で守る。停止要求を永続化してから停止
+                    // し、親を ACTIVE として読み取った中継がキャンセル済みターンを child_failed と解釈しない
+                    // ようにする。また、ターンのキャンセルに伴うロードが待機中の入力に対して子の再開処理を
+                    // 始めることがあるため、先にキュー済みのメッセージ経路を停止する。
                     ChildResultRelayStore.TurnLine childTurn =
                             stopRequestCommitted ? childScopes.latestTurn(
                                     tenantId, childSessionId) : null;
@@ -1155,6 +1352,8 @@ public class SessionLifecycleCoordinator {
                                     // closing, or out of cold-open slots
                                     // takes no stop yet: the retry asks
                                     // again, as on the relay's arm.
+                                    // 復旧待ち、終了中、またはコールドオープン枠の不足で待っている子は、まだ停止を
+                                    // 受け付けない。中継側の経路と同様に再試行で再度要求する。
                                     if (!"hosted_turn_recovery_required"
                                             .equals(error.getErrorCode())
                                             && !"hosted_session_closing"
@@ -1172,6 +1371,8 @@ public class SessionLifecycleCoordinator {
                             }
                             // A CANCELLING Turn owns its outcome: never
                             // re-driven, only looked at again next pass.
+                            // CANCELLING のターンは自身の結果を自ら確定する。再実行せず、次の試行で再確認するだけ
+                            // である。
                             if (!"CANCELLING".equals(childTurn.status())) {
                                 sessions.cancelChildTurn(tenantId, sessionId,
                                         childSessionId, scope.childRunId(),
@@ -1198,6 +1399,11 @@ public class SessionLifecycleCoordinator {
                     // `workspace_close_identity_unverified` way instead,
                     // and the re-arm walks this branch again only after
                     // the capability returns.
+                    // ワークスペースのセッションを閉じられないホストは、中継と同様にここでは何も返さない。
+                    // 受付は workspace_unavailable で拒否され、配信の再試行で分類不能な例外が一つでも出ると、
+                    // 親の操作が型付きの判定の外で無限に動き続けるためである。以下の確定処理は既存の
+                    // workspace_close_identity_unverified 経路を使い、必要な機能が再び利用可能になった場合に
+                    // だけ再試行がこの分岐に戻る。
                     if (!childCloses.closeSupported()) {
                         LOG.info("Managed Session close cascade skips the"
                                         + " child close admission on a"
@@ -1214,6 +1420,10 @@ public class SessionLifecycleCoordinator {
                     // every outcome here is owed work, never a settled
                     // one, so the close re-arms instead of committing a
                     // close_scope proof for a close that never ran.
+                    // 子は子自身のセッションライフサイクルで閉じる。受付は子実行のキーに対して冪等で、
+                    // 稼働中のターンがある場合やランタイムの経路がない場合は拒否される。どの結果でもクローズは
+                    // まだ必要なので、実行されていない終了について close_scope の証明をコミットせず、
+                    // 終了を再試行する。
                     try {
                         OperationAdmission admitted = childCloses
                                 .admitChildClose(tenantId, sessionId,
@@ -1244,6 +1454,8 @@ public class SessionLifecycleCoordinator {
             if (discardOwed) {
                 // The settled run would leave the live scopes the re-armed
                 // close walks, and its discard with them (#13753 I2).
+                // 実行を先に確定すると、再試行されたクローズが調べる活動中のスコープから外れ、その破棄処理も
+                // 一緒に取り残される（#13753 I2）。
                 continue;
             }
             Map<String, Object> closeScope = new LinkedHashMap<>();
@@ -1255,6 +1467,8 @@ public class SessionLifecycleCoordinator {
                 // The settleCancelled parse accepts only a chain whose
                 // attach committed: the debt above keeps the close owed
                 // instead of committing a revision no parser reads.
+                // settleCancelled の解析は接続のコミットまで完了した連鎖だけを受け付ける。上記の未完了作業を
+                // 残してクローズを再試行し、どのパーサーにも読めないリビジョンのコミットを避ける。
                 continue;
             }
             closeScope.put("started", childSessionId != null && recordReady);
@@ -1262,6 +1476,8 @@ public class SessionLifecycleCoordinator {
                 // A minted, never-started child dies named: the settling
                 // revision carries its Session so the lineage's own close
                 // story is never lost with the body's gap.
+                // 作成済みだが未開始の子は識別情報を残して終了する。確定リビジョンにそのセッションを含める
+                // ため、記録本体に欠落があっても系譜上の終了の経緯は失われない。
                 closeScope.put("childSessionId", childSessionId);
             }
             try {
@@ -1294,6 +1510,12 @@ public class SessionLifecycleCoordinator {
      * so the settling revision commits over valid record transitions.
      * Every operation is idempotent: a patched attempt replays its
      * receipt instead of widening evidence.
+     *
+     * 子実行のディスパッチと接続の連鎖を、子自身のコミット済みの事実、またはかつて使った物理
+     * バインディング行から再構成し、有効な遷移の上に確定リビジョンをコミットする。
+     * バインディングはどの状態でもよい。廃止済みの行にもディスパッチ時の識別情報が残り、ここでは稼働
+     * 可能であることを求めない。すべての操作は冪等であり、修復済みの試行では証拠を増やさず受領記録を
+     * 再生する。
      */
     private void repairChildRecord(OperationRecord parent, String childRunId,
             ScopeEvidence body, String childSessionId, String creationKey,
@@ -1334,6 +1556,12 @@ public class SessionLifecycleCoordinator {
      * the LIFECYCLE_ONLY fence recognizes its own pre-effects cleanup
      * instead of mistaking it for foreign ordinary work. Ordinary parents
      * keep the ordinary admission exactly as before. Package-visible so
+     *
+     * ライフサイクルプロトコルを使う親は子の更新を記録するジャーナルを所有する。
+     * 操作自身の処理権（operationId、claimGeneration、ライフサイクルの種類）を各子操作に付けること
+     * で、LIFECYCLE_ONLY フェンスが実処理前の自分の後片付けを外部の通常作業と取り違えない。
+     * 通常の親の受付は従来どおりである。タグ付けの契約をテストから直接確認できるよう、同じパッケージ
+     * から見えるようにする。
      * tests pin the tagging contract directly. */
     void runLifecycleChildOperation(OperationRecord parent,
             Map<String, Object> childBody) {
@@ -1355,6 +1583,11 @@ public class SessionLifecycleCoordinator {
      * ANY state — or null when no Runtime Broker is wired (legacy
      * deployment shapes) or no row ever stood. A retired row still
      * proves the dispatch it once was; warmth is a separate question
+     *
+     * 子のディスパッチの識別情報を裏付ける最新のバインディング行を、状態を問わず返す。
+     * 旧構成などでランタイムブローカーが接続されていない場合、または一度も行が存在しなかった場合は
+     * null。廃止後の行も以前のディスパッチの証拠になり、現在使える状態かどうかは中継側が READY
+     * だけを対象に別途判定する。
      * the relay answers READY-only. */
     private RuntimeBindingRecord findBinding(String tenantId,
             String sessionId) {

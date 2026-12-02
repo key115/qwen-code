@@ -22,6 +22,11 @@ pub(crate) fn delivery_is_unconfirmed(error: &anyhow::Error) -> bool {
 /// A server round-trip does not let a busy client translate queued keycodes.
 /// Keep temporary mappings until that same X client services a later ping.
 /// This acknowledges its event queue, not the application's resulting text.
+///
+/// サーバーと1往復通信しただけでは、ビジーだったクライアントがキュー内の
+/// キーコードを変換し終えたとはいえない。同じ X クライアントが後続の ping を
+/// 処理するまで一時的なマッピングを保持する。これで確認できるのは
+/// イベントキューが処理されたことで、アプリにどのテキストが入ったかではない。
 pub(super) struct KeymapBarrier<'a> {
     conn: &'a RustConnection,
     window: u32,

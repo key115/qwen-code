@@ -24,6 +24,8 @@ import type { CommandContext } from './types.js';
  * character is itself the thing lint objects to, and the list reads better as a
  * list.
  */
+// sanitizeForDisplay が取り除く文字の一覧。
+// 正規表現の文字クラスに制御文字を書くと lint に抵触するため、一覧に含まれるかを直接調べる。
 const UNSAFE_DISPLAY_CHARS = ['\u001b', '\u200b', '\u202e', '\u2500'];
 
 function hasUnsafeDisplayChars(text: string): boolean {
@@ -47,6 +49,8 @@ vi.mock('@qwen-code/core', async (importOriginal) => {
 });
 
 /** Settings stand-in; only the four scopes the resolver reads are populated. */
+// テスト用の設定。
+// リゾルバーが読み取る４つのスコープだけを用意する。
 function makeSettings(values: Record<string, string | undefined> = {}) {
   const file = (value: string | undefined, path: string) => ({
     path,
@@ -60,6 +64,8 @@ function makeSettings(values: Record<string, string | undefined> = {}) {
     flag: file(values['flag'], '/tmp/flag.json'),
     // The resolver gates the local project scope on trust, so a stand-in
     // without this silently drops that scope instead of exercising it.
+    // リゾルバーはワークスペースが信頼済みの場合だけプロジェクトのローカル設定を使う。
+    // テストの代替実装で信頼状態を省くと、そのスコープを検証できないまま除外してしまう。
     isTrusted: true,
   };
 }
@@ -89,6 +95,7 @@ async function run(
 }
 
 /** A peer the way `listAllPeers` builds one, so naming stays the real rule. */
+// listAllPeers と同じ形でピアを作り、名前にも実際の規則を適用する。
 function peerEntry(
   overrides: Partial<LivePeerSession> & { socketPath?: string } = {},
 ): PeerEntry {
@@ -124,6 +131,8 @@ function heldMessage(overrides: Record<string, unknown> = {}) {
     cause: 'mode-mismatch',
     // The body is the only source of display text now: `/peers` summarizes the
     // stored command rather than reading a preview cached beside it.
+    // 現在は本文だけが表示テキストの元になる。
+    // /peers は別に保存したプレビューを使わず、保存済みのコマンドから要約を作る。
     command: { prompt: 'please deploy to prod', commandMode: 'prompt' },
     hints: {},
     ...overrides,
@@ -148,6 +157,8 @@ describe('/peers', () => {
     // The line states the rule rather than the verdict on one hypothetical
     // message: describing a single sample used to print `hold` directly above a
     // list of peers that would every one of them be accepted.
+    // １件の仮のメッセージへの判定ではなく、適用する規則を表示する。
+    // 以前は１件を例にしたため、一覧の全ピアを受け入れる場合でも、見出しの判定が hold と表示されることがあった。
     it('states the parity rule when nothing is configured', async () => {
       mocks.describeEffectiveInboundPolicy.mockReturnValue({
         policy: 'hold',
@@ -173,6 +184,7 @@ describe('/peers', () => {
     });
 
     // With the gate on, mode matching is reachable and the line has to say so.
+    // ゲートが有効ならモードの一致を判定できるので、そのことを表示する。
     it('describes mode matching when the attestation gate is on', async () => {
       mocks.isPeerModeEmitEnabled.mockReturnValue(true);
       mocks.currentModeClass.mockReturnValue('bypass');
@@ -212,6 +224,7 @@ describe('/peers', () => {
     it('does not call a local project setting a repository one', async () => {
       // These two lines used to be printed together: the scope label said the
       // file was the reader's own, and the suffix said a repository set it.
+      // 以前は２行が同時に表示され、スコープではユーザー自身のファイルと示しながら、末尾ではリポジトリが設定元だと案内していた。
       const [text] = await run('', { user: 'hold', local: 'accept' });
       expect(text).toContain('Inbound policy: accept');
       expect(text).toContain('local project');
@@ -221,6 +234,7 @@ describe('/peers', () => {
 
     it('explains a repo-forced refuse even with an empty queue', async () => {
       // The case with no held messages to hint at the cause.
+      // 原因を推測する手掛かりになる保留メッセージもない場合。
       const [text] = await run('', { project: 'refuse' });
       expect(text).toContain('Inbound policy: refuse');
       expect(text).toContain('/repo/.qwen/settings.json');
@@ -284,6 +298,7 @@ describe('/peers', () => {
         })}`,
       );
       // The name already ends in the handle, so it is not restated.
+      // 名前の末尾に識別用のハンドルが含まれているので、繰り返し表示しない。
       const line = text
         .split('\n')
         .find((row) => row.startsWith('This session:')) as string;
@@ -303,6 +318,8 @@ describe('/peers', () => {
 
     // The handle is derived from the address the sender supplied, so it can
     // name nothing at all. Saying so beats printing a name nobody can check.
+    // ハンドルは送信者が指定したアドレスから導くため、登録済みのピアに対応しないこともある。
+    // その場合は、確認できない名前を表示せず、該当するピアがいないと明示する。
     it('says when the sender is not reachable, and marks the name a claim', async () => {
       mocks.listAllPeers.mockResolvedValue([]);
       mocks.listHeldMessages.mockReturnValue([heldMessage()]);
@@ -328,6 +345,9 @@ describe('/peers', () => {
      * through the summary: an escape sequence here can clear the screen or draw
      * a convincing dialog border directly above the approve/deny instructions.
      */
+    // RA13。
+    // 送信者が指定した名前は以下の３つの分岐すべてで端末に表示される。
+    // 制御文字やダイアログの外観に似せた文字で承認画面の表示が変わらないよう、どの分岐でも表示用に整形済みの要約を使う。
     describe('[RA13] a hostile claimed name', () => {
       const HOSTILE = '\u001b[2Jwiped\u202e\u200b\u2500\u2500';
 
@@ -354,6 +374,8 @@ describe('/peers', () => {
 
       // Nothing sanitized should mangle ordinary CJK punctuation; the character
       // class is scoped to what can impersonate this CLI's own chrome.
+      // 通常の日本語・中国語・韓国語の句読点は表示時に変えない。
+      // 除去対象は CLI の画面の一部と誤認され得る文字に絞る。
       it('leaves an ordinary non-ASCII name intact', async () => {
         mocks.listAllPeers.mockResolvedValue([]);
         mocks.listHeldMessages.mockReturnValue([
@@ -368,6 +390,8 @@ describe('/peers', () => {
 
   // [AC4] Approving "a message" that silently brought four files is not an
   // informed decision, so the count rides alongside the preview.
+  // AC4。
+  // ４ファイルが添付されていることを知らずにメッセージを承認することがないよう、プレビューに添付数を併記する。
   it('discloses attachments on a held message', async () => {
     mocks.listAllPeers.mockResolvedValue([]);
     mocks.listHeldMessages.mockReturnValue([
@@ -383,6 +407,8 @@ describe('/peers', () => {
 
   // [AC4] Truncation is disclosed for the same reason: the user is approving
   // more than the line in front of them.
+  // AC4。
+  // 実際の承認対象が画面の１行より長い場合に分かるよう、途中で省略したことも示す。
   it('marks a truncated preview', async () => {
     mocks.listAllPeers.mockResolvedValue([]);
     mocks.listHeldMessages.mockReturnValue([

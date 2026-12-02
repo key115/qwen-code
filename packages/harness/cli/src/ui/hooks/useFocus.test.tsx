@@ -13,6 +13,7 @@ import { useStdin, useStdout } from 'ink';
 import { act } from 'react';
 
 // Mock the ink hooks
+// Ink のフックをモックに差し替えます。
 vi.mock('ink', async (importOriginal) => {
   const original = await importOriginal<typeof import('ink')>();
   return {
@@ -77,14 +78,17 @@ describe('useFocus', () => {
     const { result } = await renderFocusHook();
 
     // Initial state is focused
+    // 初期状態ではフォーカスがあります。
     expect(result.current.isFocused).toBe(true);
 
     // Simulate focus-out event
+    // フォーカスを失うイベントを再現します。
     act(() => {
       stdin.emit('data', '\x1b[O');
     });
 
     // State should now be unfocused
+    // フォーカスのない状態に切り替わっているはずです。
     expect(result.current.isFocused).toBe(false);
   });
 
@@ -93,17 +97,20 @@ describe('useFocus', () => {
     const { result } = await renderFocusHook();
 
     // Simulate focus-out to set initial state to false
+    // フォーカスを失うイベントで、最初の状態を false にします。
     act(() => {
       stdin.emit('data', '\x1b[O');
     });
     expect(result.current.isFocused).toBe(false);
 
     // Simulate focus-in event
+    // フォーカスを得るイベントを再現します。
     act(() => {
       stdin.emit('data', '\x1b[I');
     });
 
     // State should now be focused
+    // フォーカスのある状態に切り替わっているはずです。
     expect(result.current.isFocused).toBe(true);
   });
 
@@ -112,14 +119,18 @@ describe('useFocus', () => {
     const { unmount } = await renderFocusHook();
 
     // At this point we should have listeners from both KeypressProvider and useFocus
+    // この時点で KeypressProvider と useFocus の両方にリスナーが登録されているはずです。
     const listenerCountAfterMount = stdin.listenerCount('data');
     expect(listenerCountAfterMount).toBeGreaterThanOrEqual(1);
 
     unmount();
 
     // Assert that the cleanup function was called
+    // クリーンアップ関数が呼び出されたことを確認します。
     expect(stdout.write).toHaveBeenCalledWith('\x1b[?1004l');
     // Ensure useFocus listener was removed (but KeypressProvider listeners may remain)
+    // useFocus のリスナーが解除されたことを確認します。
+    // KeypressProvider のリスナーは残る場合があります。
     expect(stdin.listenerCount('data')).toBeLessThan(listenerCountAfterMount);
   });
 
@@ -153,12 +164,14 @@ describe('useFocus', () => {
     const { result } = await renderFocusHook();
 
     // Simulate focus-out event
+    // フォーカスを失うイベントを再現します。
     act(() => {
       stdin.emit('data', '\x1b[O');
     });
     expect(result.current.isFocused).toBe(false);
 
     // Simulate a keypress
+    // キー入力を再現します。
     act(() => {
       stdin.emit('data', 'a');
     });

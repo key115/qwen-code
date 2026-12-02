@@ -13,6 +13,7 @@ import { useUIState } from '../contexts/UIStateContext.js';
 import { appEvents, AppEvent } from '../../utils/events.js';
 
 // Mock dependencies
+// 依存先をモックに置き換える。
 vi.mock('../contexts/UIStateContext.js');
 vi.mock('ink', async (importOriginal) => {
   const original = await importOriginal<typeof import('ink')>();
@@ -40,6 +41,7 @@ describe('useFlickerDetector', () => {
   beforeEach(() => {
     mockRef = { current: { yogaNode: {} } as DOMElement };
     // Default UI state
+    // 既定の UI 状態です。
     mockUseUIState.mockReturnValue({ constrainHeight: true });
   });
 
@@ -68,6 +70,7 @@ describe('useFlickerDetector', () => {
 
   it('should NOT emit a flicker event when height is greater than terminal height but height is NOT constrained', async () => {
     // Override default UI state for this test
+    // このテスト用に既定の UI 状態を上書きします。
     mockUseUIState.mockReturnValue({ constrainHeight: false });
     mockMeasureElement.mockReturnValue({ width: 80, height: 30 });
     await renderHook(() => useFlickerDetector(mockRef, 25));
@@ -84,6 +87,7 @@ describe('useFlickerDetector', () => {
 
   it('should re-evaluate on re-render', async () => {
     // Start with a valid height
+    // 有効な高さで開始します。
     mockMeasureElement.mockReturnValue({ width: 80, height: 20 });
     const { rerender } = await renderHook(() =>
       useFlickerDetector(mockRef, 25),
@@ -91,6 +95,7 @@ describe('useFlickerDetector', () => {
     expect(mockAppEventsEmit).not.toHaveBeenCalled();
 
     // Now, simulate a re-render where the height is too great
+    // 上限を超える高さで再描画される状況を再現します。
     mockMeasureElement.mockReturnValue({ width: 80, height: 30 });
     rerender();
 

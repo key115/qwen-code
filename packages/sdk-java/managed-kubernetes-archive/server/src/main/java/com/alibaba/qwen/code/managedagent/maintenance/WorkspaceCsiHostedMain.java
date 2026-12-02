@@ -30,7 +30,7 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
-/** Private text producer for a previously committed original CSI Session. */
+/** Private text producer for a previously committed original CSI Session. （すでにコミットされた元の CSI セッションに対する、非公開のテキスト生成処理。） */
 final class WorkspaceCsiHostedMain {
     private WorkspaceCsiHostedMain() {
     }

@@ -37,6 +37,11 @@ const MANIFEST_PATH = '.qwen/review-context.json';
  * pathological scan still ends. Exceeded, the provider throws (fail closed),
  * like every other manifest error.
  */
+// relatedPaths を一度展開する全走査ルートで訪問する項目数の上限。
+// 依存やビルド成果物（SKIPPED_DIRECTORIES）の配下に入らず、ソースに関わる項目だけを数える。
+// 導入済みのこのリポジトリの packages/ 全体が収まるよう調整した。
+// 妥当な範囲のマニフェストは通り、過度に広い走査にも終わりがある。
+// 超過時はマニフェストの他のエラーと同様に例外を出し、そのまま進めない。
 export const MAX_GLOB_CANDIDATES = 16384;
 /**
  * Matching-work ceiling for one stage. The visited-entry cap bounds a
@@ -53,6 +58,11 @@ export const MAX_GLOB_CANDIDATES = 16384;
  * schema-max adversarial evaluation exhausts it within the first few dozen
  * candidates.
  */
+// 一つの段階における照合作業量の上限。
+// 訪問数で制限できるのは候補の個数だけで、各候補に対するメモ化済みの ** の照合は要素の長さについて二次の負荷を生じ得る。
+// ファイル名255バイト、パターン512文字というスキーマ上限内でも両方の長さが入力側で決まるため、要素数だけを数えても長い照合を抑えられない。
+// そこで展開・規則選択の双方で、照合ごとにパターン長とパス長の積を予算から差し引き、止まり続ける前に拒否する。
+// 導入済みの packages/ 各項目と現実的な少数の glob を照合する文書上の通常例には十分な余裕を取り、上限に近い過大な入力は最初の数十候補のうちに予算を使い切るよう調整した。
 export const MAX_MATCH_WORK = 1024 * 1024 * 1024;
 const MAX_RULES = 128;
 const MANIFEST_PREFIX = 'repository context manifest ';
@@ -64,6 +74,10 @@ const MANIFEST_PREFIX = 'repository context manifest ';
 // (a `build/` directory holds real scripts here) stay out of this set.
 // Membership is compared case-insensitively at every enforcement site, or a
 // case-varied pattern walks into a skipped tree on every platform.
+// 依存・ビルド成果物のツリーはソースの各サブツリーより桁違いに大きく、レビュー対象にならない。
+// 降りてしまうと依存を導入したどのチェックアウトでも訪問上限を超える。
+// 一方、このリポジトリで実際のスクリプトを置く build/ のように、追跡対象のソースが入り得る名前は除外集合に入れない。
+// すべての検査箇所で大小文字を区別せず、綴りの大小文字違いで除外ツリーに入らないようにする。
 const SKIPPED_DIRECTORIES = new Set([
   '.git',
   '.next',
@@ -131,6 +145,9 @@ function validateManifestString(
  * cosmetics. The provider merges and sorts before the wire format's strict
  * sorted-and-unique validator ever sees the result (see sortedUnique below).
  */
+// マニフェストの配列は人が書くので、一意であることだけを要求する。
+// 手作業でソートされていないことを理由にレビュー全体が失敗するのを避ける。
+// 提供側が統合とソートを済ませ、ソート済み・一意を厳密に求める転送形式の検証器へ渡す（下の sortedUnique を参照）。
 function validateManifestStringArray(
   value: unknown,
   field: string,
@@ -167,6 +184,8 @@ function validateGlob(pattern: string, field: string): void {
   // The never-descend invariant below is enforced for entries discovered
   // during recursion; a pattern rooted inside a skipped tree would bypass
   // it through the scan roots, so such patterns are rejected here too.
+  // 再帰中に見つけた項目では、除外ツリーに降りない条件が働く。
+  // 除外先の内部を走査ルートとするパターンも同じ条件を満たすよう、この段階で拒否する。
   if (
     segments.some((segment) => SKIPPED_DIRECTORIES.has(segment.toLowerCase()))
   ) {
@@ -188,6 +207,9 @@ function validateGlobArray(
     // expansion cannot begin with a repository-wide wildcard. A completely
     // static entry can never start with one, so it may sit at the top level
     // and resolves to itself when it exists as a regular file.
+    // ワイルドカードを使う glob では、リポジトリ全体を最初から走査しないよう、先頭をワイルドカードのないディレクトリ要素にする。
+    // 完全に固定のパスにはその問題がないので、最上位に置ける。
+    // そこに通常ファイルがあればそのファイル自身に解決する。
     if (requireDirectoryPrefix && /[*?]/.test(pattern.split('/')[0])) {
       throw new Error(
         `repository context manifest ${field} requires a directory prefix`,
@@ -304,6 +326,8 @@ function parseManifest(content: string): Manifest {
   // Bound the rule-matching work fail-closed: the filter tests every changed
   // path against every `paths` pattern, so the total — not just each rule's
   // array — is what a bulk-change PR multiplies against.
+  // 照合作業量の上限超過では受理を見送る。
+  // 各変更パスをすべての paths パターンと比べるので、大量の変更を含むPRで負荷を決めるのは個々の配列でなく全規則のパターン数の合計である。
   const totalPathPatterns = rules.reduce(
     (sum, rule) => sum + rule.paths.length,
     0,
@@ -468,6 +492,8 @@ function expandRelatedPaths(
       });
       // Bound the listing before sorting it, or an oversized directory pays
       // the full read plus an O(n log n) sort before the cap can trip.
+      // ソートする前に一覧の大きさを制限する。
+      // さもないと過大なディレクトリを全部読み、O(n log n) のソートまでしてから上限超過を発見する。
       if (candidates + entries.length > MAX_GLOB_CANDIDATES) {
         throw new Error(
           'repository context manifest relatedPaths scan exceeds limit',
@@ -485,6 +511,9 @@ function expandRelatedPaths(
       // the way the identity reader does — silently skipping it would
       // degrade the scan into a complete-looking result with a hole in it.
       // Only a racing deletion still reads as "absent".
+      // 既存だが読めないサブツリーは識別ファイルと同様にレビューを失敗させる。
+      // 黙って飛ばすと抜けがあっても完全そうな結果になる。
+      // 読み取りと競合して削除された場合だけ「存在しない」と扱う。
       const code = (error as NodeJS.ErrnoException | null)?.code;
       if (code !== 'ENOENT' && code !== 'ENOTDIR') throw error;
       return;
@@ -509,6 +538,9 @@ function expandRelatedPaths(
       // shape gates run before matching: an over-long path can never reach
       // the wire format, so it can never match, and the cheap checks keep
       // the memoised matcher away from disk garbage.
+      // ディスク上の名前にはバックスラッシュや制御文字など POSIX で許され転送形式で拒むバイトもある。
+      // 特殊な名前一つで全レビューを失敗させず changedPaths と同様に飛ばす。
+      // 形の条件を照合前に検査すれば、どのみち転送できない長すぎるパスは除外され、安価な検査でメモ化を使う照合を無効な入力に対し実行せずに済む。
       if (
         !entry.isFile() ||
         changedPaths.has(path) ||
@@ -544,6 +576,10 @@ function sortedUnique(values: Iterable<string>): string[] {
  * an operator diagnosing a fail-closed step must be able to tell whether to
  * trim the manifest's glob list or narrow the globs' reach.
  */
+// 個別の規則がそれぞれ上限内でも、一致した規則を統合すると転送形式の上限を超え得る。
+// ここで制限すれば後段のスキーマの形の誤りでなくマニフェストの誤りとして示せる。
+// subject は同じ relatedPaths という項目の、統合したパターン数と展開後のファイル数の上限を区別する。
+// 利用者は glob の個数を減らすべきか、範囲を狭くすべきか見分けられる。
 function cappedSortedUnique(values: string[], subject: string): string[] {
   const merged = sortedUnique(values);
   if (merged.length > MAX_ARRAY_ITEMS) {
@@ -561,6 +597,8 @@ export const manifestRepositoryContextProvider: RepositoryContextProvider = {
     // charges the same budget the expansion does, with the same length-based
     // billing — a matching burst must fail closed in this stage too instead
     // of stalling the step.
+    // 大量の差分に含まれる変更パス数には上限がないため、規則の選択側も展開側と同じ長さ基準の予算を使う。
+    // 照合が集中しても処理が止まらず、この段階でも上限を超えれば拒否できるようにする。
     let filterWork = 0;
     const matched = manifest.rules.filter((rule) =>
       input.changedPaths.some((path) =>

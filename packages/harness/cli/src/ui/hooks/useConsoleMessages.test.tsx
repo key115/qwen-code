@@ -33,6 +33,7 @@ vi.mock('@qwen-code/core', async (importOriginal) => {
         handlers.delete(event);
       }),
       // Helper for testing to trigger the handlers
+      // テストからハンドラーを起動する補助関数です。
       _trigger: (event: string, payload: unknown) => {
         handlers.get(event)?.(payload);
       },
@@ -54,6 +55,7 @@ describe('useConsoleMessages', () => {
         unmount();
       } catch {
         // Ignore unmount errors
+        // アンマウント時のエラーを無視します。
       }
     }
     unmounts = [];
@@ -164,6 +166,7 @@ describe('useErrorCount', () => {
         unmount();
       } catch {
         // Ignore unmount errors
+        // アンマウント時のエラーを無視します。
       }
     }
     unmounts = [];

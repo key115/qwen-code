@@ -22,6 +22,9 @@ interface NewArgs {
 // `resolveBundleDir` is a no-op — but using the same helper as the other
 // asset-anchor sites means this code stays correct if esbuild later hoists
 // this module into a shared chunk.
+// 同梱の拡張機能の例は、ディスク上の cli.js と同じ階層にあるディレクトリ（prepare-package.js が配置する dist/examples/）を基準に探す。
+// 今はこのモジュールが cli.js に入るので resolveBundleDir が chunks/ を除く処理に出番はない。
+// 他のアセットと同じヘルパーを使えば、esbuild が将来このモジュールを共有チャンクへ移しても正しい場所を指す。
 const EXAMPLES_PATH = join(resolveBundleDir(import.meta.url), 'examples');
 
 async function pathExists(path: string) {
@@ -90,6 +93,9 @@ async function getBoilerplateChoices(): Promise<{
   // template-less `new <path>` form keeps working — but warn on unexpected
   // errors (EACCES, EMFILE, ...) so a broken install doesn't silently
   // masquerade as a template-less one.
+  // アセットを同梱しなかったビルドなどでは、例のディレクトリが存在しないことがある。
+  // このときはテンプレートなしとして new <path> を使えるようにする。
+  // EACCES や EMFILE などの想定外のエラーでは警告し、壊れたインストールを単なるテンプレートなしと取り違えないようにする。
   try {
     const entries = await readdir(EXAMPLES_PATH, { withFileTypes: true });
     return {
@@ -124,6 +130,8 @@ export const newCommand: CommandModule = {
         type: 'string',
         // An empty choices list would reject every value with a blank
         // "Choices:" hint; yargs treats undefined as "no constraint".
+        // choices が空の配列だと、どの値も空欄の「Choices:」とともに拒否される。
+        // undefined なら yargs は選択肢を制限しない。
         choices: choices.length > 0 ? choices : undefined,
       })
       .check((argv) => {
@@ -132,6 +140,9 @@ export const newCommand: CommandModule = {
         // destination directory before failing on a raw ENOENT (or escaping
         // EXAMPLES_PATH via a ".."-laden value). When templates exist, the
         // `choices` constraint above already validates membership.
+        // テンプレートがないときは位置引数に制約がない。
+        // 事前に検証しないと任意の値がコピー処理まで届き、コピー先を作った後で ENOENT になったり、パス指定によって EXAMPLES_PATH の外を参照したりする。
+        // テンプレートがあれば先の choices が一覧との一致を検証する。
         if (argv['template'] && choices.length === 0) {
           throw new Error(
             readFailed

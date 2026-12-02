@@ -43,7 +43,7 @@ function makeConfig(overrides: Partial<ProviderConfig> = {}): ProviderConfig {
   };
 }
 
-/** makeConfig for a custom-style provider: no fixed models, no name prefix. */
+/** makeConfig for a custom-style provider: no fixed models, no name prefix. （固定モデルや名前の接頭辞を持たない、カスタム形式のプロバイダー用の makeConfig です。） */
 const customLike = (overrides: Partial<ProviderConfig> = {}) =>
   makeConfig({ models: undefined, modelNamePrefix: '', ...overrides });
 const TEST_URL = 'https://api.test.com/v1';
@@ -67,7 +67,7 @@ const customInputs = (
 });
 const modelsOf = <M>(plan: { modelProviders?: Array<{ models: M[] }> }) =>
   plan.modelProviders![0]!.models;
-/** buildInstallPlan (dist) and return the models of its provider patch. */
+/** buildInstallPlan (dist) and return the models of its provider patch. （dist の buildInstallPlan を呼び、プロバイダーに適用するパッチのモデルを返します。） */
 const installModels = (config: ProviderConfig, inputs: ProviderSetupInputs) =>
   modelsOf(buildInstallPlan(config, inputs));
 const abUrls = () => [
@@ -125,6 +125,10 @@ describe('buildInstallPlan', () => {
     const envKey = generateCustomEnvKey(AuthType.USE_OPENAI, baseUrl);
     // Listed first on purpose: position must not make it the conversation
     // model.
+    //
+    // 日本語
+    // 意図的に先頭に置きます。位置だけで
+    // 会話に使うモデルとして選んではいけません。
     const existing = [
       { id: 'omni-realtime', baseUrl, envKey, realtimeOnly: true },
       { id: 'chat', baseUrl, envKey },
@@ -231,7 +235,7 @@ describe('buildInstallPlan', () => {
         timeout: 12345,
       };
       const before = structuredClone(existing);
-      /** Reinstall over `existing` with these advanced controls submitted. */
+      /** Reinstall over `existing` with these advanced controls submitted. （指定した詳細設定で `existing` の上に再インストールします。） */
       const reinstall = (
         advancedConfig: NonNullable<ProviderSetupInputs['advancedConfig']>,
       ) =>
@@ -349,6 +353,17 @@ describe('buildInstallPlan', () => {
     // explicit `chat-completions` on a preset whose own protocol already is
     // USE_OPENAI: the stamp alone makes the hash irreproducible by
     // buildProviderTemplate.
+    //
+    // 日本語
+    // `wireApi` を付けたモデル一覧からハッシュ化したバージョンは、
+    // 差分確認で再生成するテンプレートと一致しません。テンプレートには `wireApi` がなく、
+    // 既定の経路の generationConfig の形を使います。そのため、毎回の起動で
+    // 「更新」を提案し、ユーザーが承認すると全モデルが重複します。
+    // このインストールはバージョンを記録せず、以前の既定経路のインストールで付けた記録も取り除きます。
+    // アダプターは `undefined` を未設定として扱います。元のプロトコルが
+    // USE_OPENAI のプリセットで `chat-completions` を明示した場合も同様です。
+    // 記録を付けただけで、buildProviderTemplate から
+    // 同じハッシュを再生成できなくなります。
     expect(planWith('responses').providerState).toEqual(RETIRED_VERSION);
     expect(planWith('chat-completions').providerState).toEqual(RETIRED_VERSION);
     expect(
@@ -651,7 +666,7 @@ describe('getDefaultModelIds', () => {
 
 describe('findExistingProviderModels', () => {
   const config = makeConfig({ modelNamePrefix: '', envKey: 'TEST_API_KEY' });
-  /** A saved model under the provider's own env key. */
+  /** A saved model under the provider's own env key. （プロバイダー独自の環境変数キーで保存したモデルです。） */
   const owned = (id: string, extra: Partial<ProviderModelConfig> = {}) => ({
     id,
     envKey: 'TEST_API_KEY',
@@ -711,6 +726,11 @@ describe('findExistingProviderModels', () => {
     // A wire switch preserves the old route's entry and prepends the new one,
     // so the canonical bucket holds both; the answer must come from the most
     // recently installed entry, not a hard-coded chat-first preference.
+    //
+    // 日本語
+    // 通信形式を切り替えると、古い経路の項目を維持したまま新しい項目を先頭に加えます。
+    // 正規のグループには両方が含まれるため、Chat を固定で優先せず、
+    // 最後にインストールした項目から答えを得る必要があります。
     const baseUrl = 'https://proxy.example/v1';
     const responses = owned('same', { baseUrl, wireApi: 'responses' });
     const chat = owned('same', { baseUrl });
@@ -844,6 +864,14 @@ describe('providerMatchesCredentials', () => {
     // aliases below) so the behaviour is exercised before dist/ is rebuilt;
     // the 'providerMatchesCredentials with function envKey' suite below
     // covers protocol iteration.
+    //
+    // 日本語
+    // 以前は文字列でない envKey に対して toBe(false) を検証しました。
+    // 現在のマッチャーは関数型の envKey を解決し、カスタムプロバイダーを
+    // /doctor と AppHeader から参照できるようにします。下の dist を経由しない別名で
+    // 相対ソースからインポートし、dist/ の再ビルド前に挙動を検証します。
+    // 下の 'providerMatchesCredentials with function envKey' のテスト群は
+    // プロトコルの走査を確認します。
     const config = makeConfig({ envKey: () => 'DYNAMIC' });
     expect(providerMatchesCredentialsSrc(config, TEST_URL, 'DYNAMIC')).toBe(
       true,
@@ -916,6 +944,9 @@ describe('findProviderByCredentials', () => {
 
   it('matches a multi-baseUrl preset against any of its registered URLs', () => {
     // coding-plan ships both China and Singapore endpoints under the same env key.
+    //
+    // 日本語
+    // coding-plan は同じ環境変数キーで、中国とシンガポールの両方のエンドポイントを提供します。
     for (const url of [
       'https://coding.dashscope.aliyuncs.com/v1',
       'https://coding-intl.dashscope.aliyuncs.com/v1',
@@ -946,6 +977,9 @@ describe('getAllProviderBaseUrls', () => {
   it('expands BaseUrlOption[] presets into each option URL', () => {
     const urls = getAllProviderBaseUrlsSrc();
     // coding-plan has China + Singapore options
+    //
+    // 日本語
+    // coding-plan には中国とシンガポールの選択肢があります。
     expect(urls).toContain('https://coding.dashscope.aliyuncs.com/v1');
     expect(urls).toContain('https://coding-intl.dashscope.aliyuncs.com/v1');
     expect(urls).toContain(TOKEN_PLAN_CHINA_BASE_URL);
@@ -956,6 +990,11 @@ describe('getAllProviderBaseUrls', () => {
 // The package-name imports above resolve to dist/, which lags the source on a
 // branch that hasn't been built yet. Re-import via the relative source path so
 // these new edge-case tests exercise the in-tree implementation.
+//
+// 日本語
+// 上のパッケージ名でのインポートは dist/ に解決されます。
+// まだビルドしていないブランチではソースより古いため、相対ソースから再インポートし、
+// 入力の境界を扱う追加テストがリポジトリ内の実装を通るようにします。
 import {
   findProviderByCredentials as findProviderByCredentialsSrc,
   getAllProviderBaseUrls as getAllProviderBaseUrlsSrc,
@@ -971,8 +1010,14 @@ describe('resolveBaseUrl edge cases', () => {
   it('does not crash on an empty baseUrl array — falls back to selected or ""', () => {
     const config = makeConfig({ baseUrl: [] });
     // Without selectedBaseUrl, return '' instead of throwing on [0].url
+    //
+    // 日本語
+    // selectedBaseUrl がなければ、[0].url で例外を出さず '' を返します。
     expect(resolveBaseUrlSrc(config)).toBe('');
     // With selectedBaseUrl, return that instead
+    //
+    // 日本語
+    // selectedBaseUrl があれば、その値を返します。
     expect(resolveBaseUrlSrc(config, 'https://api.user.com/v1')).toBe(
       'https://api.user.com/v1',
     );
@@ -1000,8 +1045,13 @@ describe('providerMatchesCredentials with function envKey (custom provider)', ()
   // Custom provider derives envKey from (protocol, baseUrl) via a function.
   // Treating non-string envKey as "no match" made custom providers invisible
   // to findProviderByCredentials → /doctor and system-info diagnostics.
+  //
+  // 日本語
+  // カスタムプロバイダーは関数で (protocol, baseUrl) から envKey を求めます。
+  // 文字列以外の envKey を不一致と扱うと、findProviderByCredentials が
+  // カスタムプロバイダーを検出できず、/doctor と system-info の診断に表示されませんでした。
   const url = 'https://api.example.com/v1';
-  /** A custom-like config with a user-picked baseUrl and derived envKey. */
+  /** A custom-like config with a user-picked baseUrl and derived envKey. （ユーザーが選んだ baseUrl と、そこから求めた envKey を持つカスタム形式の設定です。） */
   const derivedConfig = (
     envKey: ProviderConfig['envKey'],
     extra: Partial<ProviderConfig> = {},
@@ -1037,6 +1087,13 @@ describe('providerMatchesCredentials with function envKey (custom provider)', ()
     // config.protocol (default USE_OPENAI). The matcher must try every
     // protocolOption so such a provider is matched back from the on-disk
     // envKey.
+    //
+    // 日本語
+    // buildInstallPlan は、既定の USE_OPENAI を持つ config.protocol ではなく、
+    // 入力の inputs.protocol から保存する環境変数キーを求めます。
+    // カスタムプロバイダーでは USE_ANTHROPIC や USE_GEMINI もあり得ます。
+    // ディスクに保存した envKey からこのプロバイダーを見つけられるように、
+    // マッチャーはすべての protocolOption を試す必要があります。
     const derivedFor = (protocol: AuthType, baseUrl: string) =>
       `QWEN_CUSTOM_${protocol.toUpperCase()}_${baseUrl.length}`;
     const config = derivedConfig(derivedFor, {
@@ -1047,6 +1104,9 @@ describe('providerMatchesCredentials with function envKey (custom provider)', ()
       ],
     });
     // User picked Anthropic at install time; the Gemini path also matches.
+    //
+    // 日本語
+    // ユーザーがインストール時に Anthropic を選びました。Gemini の経路も一致します。
     for (const protocol of [AuthType.USE_ANTHROPIC, AuthType.USE_GEMINI]) {
       expect(
         providerMatchesCredentialsSrc(config, url, derivedFor(protocol, url)),
@@ -1071,6 +1131,9 @@ describe('customHeaders in ProviderConfig', () => {
       'X-Title': 'Qwen Code',
     });
     // existing fields preserved
+    //
+    // 日本語
+    // 既存のフィールドを維持します。
     expect(gc?.extra_body).toEqual({ enable_thinking: true });
     expect(gc?.contextWindowSize).toBe(8192);
   });

@@ -36,7 +36,9 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
-/** Explicit offline establishment of a stable identity for an unchanged legacy root. */
+/** Explicit offline establishment of a stable identity for an unchanged legacy root.
+ * 変更されていない旧形式のルートについて、明示的なオフライン処理で安定した識別情報を確立する。
+ */
 public final class WorkspaceIdentityReattestationStore {
     public static final String TYPE = "same-path-identity-reattest/1";
     private static final String PHASE = "IDENTITY_REATTESTATION";
@@ -112,6 +114,8 @@ public final class WorkspaceIdentityReattestationStore {
                 // Worktrees created between the upgrade and the reboot already carry
                 // stable anchors on the legacy owner: verify them against the attested
                 // volume and carry their records forward unchanged.
+                // アップグレードから再起動までの間に作ったワークツリーには、旧形式の所有者に対する安定した
+                // アンカーがすでにある。実体を確認したボリュームと照合し、記録を変更せずに引き継ぐ。
                 requireStableAnchors(plan, savedIdentity, current.device());
                 worktrees.verify(plan, savedIdentity);
                 newPlan = checkout.path("plan_json").asText();

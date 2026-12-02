@@ -6,10 +6,20 @@
 //! Comments cite the Swift source line numbers where the algorithm
 //! differs from a textbook implementation, so future maintainers can
 //! cross-check.
+//!
+//! Swift の `Recording/Zoom/`（ズームの計算、操作の時間区間、
+//! ズーム区間）を Rust のみで移植した。OS 固有の依存関係はなく、
+//! `f64` の演算と `Vec` だけを使うのでプラットフォームを問わない。
+//!
+//! 参照実装は `packages/cua-driver/swift/Sources/CuaDriverCore/Recording/Zoom/`。
+//! 標準的なアルゴリズムと異なる箇所は、
+//! 後から照合できるようコメントに Swift の
+//! ソース行を記載している。
 
 use serde::{Deserialize, Serialize};
 
 // ── math primitives (ZoomMath.swift) ─────────────────────────────────────────
+// ── 数学の基本処理（ZoomMath.swift） ──
 
 #[inline]
 pub fn clamp01(v: f64) -> f64 {
@@ -35,10 +45,14 @@ fn sample_bezier_1d_derivative(a1: f64, a2: f64, t: f64) -> f64 {
 
 /// CSS-style cubic-bezier timing function. Given progress along the x-axis,
 /// return the y-value. Newton-Raphson + binary-search hybrid (Foley/van Dam §11).
+///
+/// CSS 形式の 3 次ベジェ曲線で時間の進行を表す関数。x 軸上の進行度を与えて y 値を
+/// 求める。ニュートン・ラフソン法と二分探索を組み合わせる（Foley/van Dam §11）。
 pub fn cubic_bezier(x1: f64, y1: f64, x2: f64, y2: f64, t: f64) -> f64 {
     let target_x = clamp01(t);
     let mut s = target_x;
     // Newton-Raphson: up to 8 iterations
+    // ニュートン・ラフソン法は最大 8 回反復する。
     for _ in 0..8 {
         let residual = sample_bezier_1d(x1, x2, s) - target_x;
         let slope = sample_bezier_1d_derivative(x1, x2, s);
@@ -51,6 +65,7 @@ pub fn cubic_bezier(x1: f64, y1: f64, x2: f64, y2: f64, t: f64) -> f64 {
         s -= residual / slope;
     }
     // Binary-search cleanup
+    // 最後に二分探索で解を絞る。
     s = clamp01(s);
     let mut lower = 0.0;
     let mut upper = 1.0;
@@ -76,19 +91,27 @@ pub mod defaults {
     pub const ZOOM_IN_WINDOW_MS: f64 = 1522.575;
     pub const CHAINED_ZOOM_PAN_GAP_MS: f64 = 1500.0;
     /// Pre-click lead-in (zoom starts this many ms before the click).
+    ///
+    /// クリック前の先行時間。クリックのこのミリ秒数前からズームする。
     pub const PRE_CLICK_LEAD_IN_MS: f64 = 600.0;
     /// Post-click hold (zoom-out starts this many ms after the click).
+    ///
+    /// クリック後の保持時間。クリックからこのミリ秒数後にズームアウトを開始する。
     pub const POST_CLICK_HOLD_MS: f64 = 1500.0;
     /// Default zoom scale (2× magnification centered on focus).
+    ///
+    /// 既定のズーム倍率。注目位置を中心に 2 倍に拡大する。
     pub const DEFAULT_SCALE: f64 = 2.0;
 
     // ActionSpan defaults (ActionSpan.swift)
+    // ActionSpan の既定値（ActionSpan.swift）。
     pub const ACTION_PAD_MS: f64 = 500.0;
     pub const ACTION_FAST_SPEED: f64 = 8.0;
     pub const ACTION_MERGE_GAP_MS: f64 = 5000.0;
 }
 
 // ── data types ───────────────────────────────────────────────────────────────
+// ── データ型 ──
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ClickEvent {
@@ -126,6 +149,9 @@ pub struct ZoomRegion {
 impl ZoomRegion {
     /// Returns the effective zoom-in / zoom-out durations after shrinking
     /// to fit within the region's total length, if necessary.
+    ///
+    /// 必要に応じて区間の全長に収まるよう短縮した後の、
+    /// 実際のズームイン・ズームアウトの所要時間を返す。
     pub fn effective_durations(&self) -> (f64, f64) {
         let duration = (self.end_ms - self.start_ms).max(0.0);
         let mut zi = self.zoom_in_duration_ms;
@@ -158,6 +184,7 @@ pub struct ActionSpan {
 }
 
 // ── ZoomRegion generation ────────────────────────────────────────────────────
+// ── ZoomRegion の生成 ──
 
 pub fn generate_zoom_regions(clicks: &[ClickEvent], default_scale: f64) -> Vec<ZoomRegion> {
     let mut sorted: Vec<&ClickEvent> = clicks.iter().collect();
@@ -178,6 +205,7 @@ pub fn generate_zoom_regions(clicks: &[ClickEvent], default_scale: f64) -> Vec<Z
         };
 
         // Merge with the previous region if the gap is small enough.
+        // 前の区間との間隔が十分に短ければ、一つにまとめる。
         let should_merge = out
             .last()
             .map(|last| seed_start - last.end_ms < defaults::CHAINED_ZOOM_PAN_GAP_MS)
@@ -217,12 +245,17 @@ pub fn generate_zoom_regions(clicks: &[ClickEvent], default_scale: f64) -> Vec<Z
 /// Sampling the zoom curve at playback time `t_ms`. Returns
 /// `(scale, focus_x, focus_y)`. When `t` is outside all regions returns
 /// `(1.0, cursor_x, cursor_y)` (resting state — follow cursor at no zoom).
+///
+/// 再生時刻 `t_ms` におけるズーム曲線をサンプリングし、`(scale, focus_x, focus_y)` を
+/// 返す。`t` がどの区間にも入らなければ `(1.0, cursor_x, cursor_y)` を
+/// 返す。これはズームせずカーソルに追従する静止時の状態である。
 pub fn sample_curve(
     t_ms: f64,
     regions: &[ZoomRegion],
     cursor_samples: &[CursorSample],
 ) -> (f64, f64, f64) {
     // Default resting state: 1× zoom following the cursor.
+    // 既定の静止状態。等倍でカーソルに追従する。
     let resting = || -> (f64, f64, f64) {
         if let Some(pos) = position_at(t_ms, cursor_samples) {
             (1.0, pos.0, pos.1)
@@ -244,6 +277,7 @@ pub fn sample_curve(
     let out_start = region.end_ms - zoom_out;
 
     // Phase progress with cubic-bezier(0.16, 1, 0.3, 1) easing.
+    // cubic-bezier(0.16, 1, 0.3, 1) のイージングで段階の進行度を求める。
     let phase_progress = if t_ms < in_end {
         let span = zoom_in.max(1e-6);
         cubic_bezier(
@@ -283,6 +317,7 @@ fn resolve_focus(t_ms: f64, region: &ZoomRegion) -> (f64, f64) {
     }
 
     // Walk adjacent pairs.
+    // 隣接する組を順に調べる。
     for i in 0..waypoints.len().saturating_sub(1) {
         let a = &waypoints[i];
         let b = &waypoints[i + 1];
@@ -292,6 +327,7 @@ fn resolve_focus(t_ms: f64, region: &ZoomRegion) -> (f64, f64) {
         let span = (b.t_ms - a.t_ms).max(1e-6);
         let local_t = clamp01((t_ms - a.t_ms) / span);
         // easeConnectedPan: cubic-bezier(0.1, 0, 0.2, 1)
+        // easeConnectedPan では cubic-bezier(0.1, 0, 0.2, 1) を使う。
         let eased = cubic_bezier(0.1, 0.0, 0.2, 1.0, local_t);
         return (lerp(a.x, b.x, eased), lerp(a.y, b.y, eased));
     }
@@ -302,6 +338,9 @@ fn resolve_focus(t_ms: f64, region: &ZoomRegion) -> (f64, f64) {
 
 /// Binary-search-then-lerp cursor position lookup at `t_ms`. Returns `None`
 /// only for an empty slice; out-of-range times clamp to the endpoints.
+///
+/// `t_ms` のカーソル位置を二分探索と線形補間で求める。スライスが
+/// 空の場合だけ `None` を返す。範囲外の時刻は近い方の端点に丸める。
 pub fn position_at(t_ms: f64, samples: &[CursorSample]) -> Option<(f64, f64)> {
     let first = samples.first()?;
     let last = samples.last()?;
@@ -337,6 +376,9 @@ pub fn position_at(t_ms: f64, samples: &[CursorSample]) -> Option<(f64, f64)> {
 
 /// Pad raw action spans by ±`ACTION_PAD_MS` and merge overlapping spans.
 /// Merged spans accumulate per-action focus waypoints for smooth pan.
+///
+/// 元の操作区間を前後に `ACTION_PAD_MS` ずつ広げ、重なる区間は統合する。
+/// 統合後も操作ごとの注目位置を経由点として保持し、滑らかにパンできるようにする。
 pub fn generate_action_spans(raw: &[ActionSpan]) -> Vec<ActionSpan> {
     let mut padded: Vec<ActionSpan> = raw
         .iter()
@@ -414,6 +456,9 @@ fn focus_for_span(span: &ActionSpan) -> Option<(f64, f64)> {
 
 /// Piecewise-linear PTS remap: spans play at 1× speed, gaps at
 /// `ACTION_FAST_SPEED`×. Monotonically increasing.
+///
+/// PTS を区分線形で変換し、操作区間は等速、間の区間は
+/// `ACTION_FAST_SPEED` 倍速で再生する。変換後の時刻は単調増加する。
 pub fn map_pts(input_ms: f64, spans: &[ActionSpan]) -> f64 {
     let mut out_ms = 0.0;
     let mut prev_end = 0.0;
@@ -442,6 +487,7 @@ pub fn map_pts(input_ms: f64, spans: &[ActionSpan]) -> f64 {
 }
 
 // ── tests ────────────────────────────────────────────────────────────────────
+// ── テスト ──
 
 #[cfg(test)]
 mod tests {
@@ -457,6 +503,8 @@ mod tests {
     fn cubic_bezier_strong_ease_out_passes_half_early() {
         // (0.16, 1, 0.3, 1) is aggressive ease-out — at t=0.28 the curve
         // should already be past 0.6 (Swift comment: "~80% in first 28%").
+        // (0.16, 1, 0.3, 1) は開始直後の変化が大きいイーズアウトであり、t=0.28 では
+        // すでに 0.6 を超えるはずである（Swift のコメントは「~80% in first 28%」）。
         let y = cubic_bezier(0.16, 1.0, 0.3, 1.0, 0.28);
         assert!(y > 0.6, "y at t=0.28 was {y}");
     }
@@ -533,6 +581,7 @@ mod tests {
             2.0,
         );
         // At the click moment, should be near peak zoom.
+        // クリックした時刻では、ズームは最大倍率に近いはずである。
         let (scale, fx, fy) = sample_curve(5000.0, &regions, &[]);
         assert!(
             scale > 1.5,
@@ -553,6 +602,7 @@ mod tests {
             2.0,
         );
         // Far before any zoom region.
+        // どのズーム区間よりも十分に早い時刻。
         let (scale, _, _) = sample_curve(0.0, &regions, &[]);
         assert!((scale - 1.0).abs() < 1e-6);
     }
@@ -574,6 +624,7 @@ mod tests {
         assert_eq!(position_at(-100.0, &samples), Some((0.0, 0.0)));
         assert_eq!(position_at(2000.0, &samples), Some((100.0, 100.0)));
         // Lerp at midpoint
+        // 中間点で線形補間する。
         let mid = position_at(500.0, &samples).unwrap();
         assert!((mid.0 - 50.0).abs() < 1e-6);
         assert!((mid.1 - 50.0).abs() < 1e-6);
@@ -589,19 +640,25 @@ mod tests {
             focus_waypoints: None,
         }];
         // Before span: fast-forward
+        // 操作区間の前は早送り。
         let before = map_pts(500.0, &spans);
         // At span start
+        // 操作区間の始点。
         let at_start = map_pts(1000.0, &spans);
         // At span end
+        // 操作区間の終点。
         let at_end = map_pts(2000.0, &spans);
         // After span
+        // 操作区間の後。
         let after = map_pts(2500.0, &spans);
         assert!(before < at_start, "pts must be monotonic");
         assert!(at_start < at_end);
         assert!(at_end < after);
         // Inside span advances 1× (500ms → 500ms)
+        // 操作区間内は等速で進む（500 ms → 500 ms）。
         assert!((at_end - at_start - 1000.0).abs() < 1e-3);
         // Outside span advances at fast_speed (500ms → 62.5ms at 8×)
+        // 操作区間外は fast_speed で進む（8 倍速では 500 ms → 62.5 ms）。
         assert!((before * defaults::ACTION_FAST_SPEED - 500.0).abs() < 1e-3);
     }
 }

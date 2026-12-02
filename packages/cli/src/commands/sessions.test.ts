@@ -8,6 +8,8 @@ import { describe, it, expect, vi } from 'vitest';
 
 // Subcommand modules are stubbed so this file tests wiring only — loading
 // the real ones would pull the whole core barrel in behind them.
+// このファイルはサブコマンドの登録だけを検証する。
+// 実際のモジュールを読み込むと core の一括エクスポート全体が読み込まれるので、テスト用の実装に差し替える。
 vi.mock('./sessions/list.js', () => ({
   listCommand: {
     command: 'list',
@@ -50,10 +52,13 @@ describe('sessions command', () => {
     const builtYargs = await builder(yargsInstance);
     // getOptions() exists at runtime but is not in @types/yargs.
     // mcp.test.ts uses the same pattern and is excluded from typecheck.
+    // getOptions() は実行時には存在するが @types/yargs に定義されていない。
+    // mcp.test.ts も同じ方法を使い、型検査の対象外になっている。
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const options = (builtYargs as any).getOptions();
 
     // Should have exactly 1 option (help flag)
+    // オプションはヘルプ用の1つだけ。
     expect(Object.keys(options.key).length).toBe(1);
     expect(options.key).toHaveProperty('help');
   });

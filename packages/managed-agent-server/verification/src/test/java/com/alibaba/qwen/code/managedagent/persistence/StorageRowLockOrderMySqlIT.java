@@ -78,6 +78,7 @@ class StorageRowLockOrderMySqlIT {
         if (threads != null) {
             threads.shutdownNow();
             // A transaction still open would hold the schema's metadata lock.
+            // 開いたままのトランザクションがあれば、スキーマのメタデータロックを保持したままになる。
             threads.awaitTermination(30, TimeUnit.SECONDS);
         }
         if (database != null) {
@@ -98,6 +99,7 @@ class StorageRowLockOrderMySqlIT {
         assertThat(admissionJdbc.paused).as("admission read the storage row").isNotNull();
         admissionJdbc.paused.get(30, TimeUnit.SECONDS);
         // Admission held the alias record first, so the locker queued on it.
+        // 受付が先に別名レコードを保持したため、ロック取得側はそのレコードで待機した。
         assertThat(admissionJdbc.queuedOn).containsExactly("uk_ma_storage_business_key");
     }
 
@@ -117,6 +119,7 @@ class StorageRowLockOrderMySqlIT {
         assertThat(recoveryJdbc.paused).as("recovery scanned the physical storage").isNotNull();
         recoveryJdbc.paused.get(30, TimeUnit.SECONDS);
         // Admission asks for the alias record first, which recovery holds.
+        // 受付は復旧側が保持する別名レコードを最初に要求する。
         assertThat(recoveryJdbc.queuedOn).containsExactly("uk_ma_storage_business_key");
     }
 
@@ -163,6 +166,8 @@ class StorageRowLockOrderMySqlIT {
 
         // A table scan would lock the other storages' rows, in id order; the
         // alias locks must come from the alias index, in (tenant_id, storage_id) order.
+        // テーブル走査ではほかのストレージ行まで ID 順にロックしてしまう。別名のロックは別名索引から
+        // (tenant_id, storage_id) 順で取得する必要がある。
         assertThat(scan.sql).as("recovery scanned the physical storage").isNotNull();
         var plan = ExecutedQueryPlan.explain(jdbc, scan.sql, scan.arguments);
         assertThat(plan.tableScan()).as(plan.text()).isFalse();
@@ -172,6 +177,7 @@ class StorageRowLockOrderMySqlIT {
         assertThat(aliasPlan.tableScan()).as(aliasPlan.text()).isFalse();
         assertThat(aliasPlan.usesIndex("uk_ma_storage_business_key")).as(aliasPlan.text()).isTrue();
         // A range read, not a scan of the whole alias index.
+        // 別名索引全体の走査ではなく範囲読み取りを行う。
         assertThat(aliasPlan.text()).containsAnyOf("range scan", "\"range\"");
     }
 
@@ -188,6 +194,8 @@ class StorageRowLockOrderMySqlIT {
 
         // A covering read of a list as long as the table scans the whole alias
         // index instead, locking every gap of it.
+        // テーブルと同じ件数のリストをカバリング索引で読むと、別名索引全体が走査対象となり、
+        // すべてのギャップがロックされる。
         assertThat(aliases.sql).as("recovery locked the aliases").isNotNull();
         var plan = ExecutedQueryPlan.explain(jdbc, aliases.sql, aliases.arguments);
         assertThat(plan.usesIndex("uk_ma_storage_business_key")).as(plan.text()).isTrue();
@@ -203,6 +211,8 @@ class StorageRowLockOrderMySqlIT {
         transactions.executeWithoutResult(status -> {
             // The recovery's REPEATABLE READ snapshot starts here; the alias
             // is committed after it, from another connection.
+            // 復旧の REPEATABLE READ スナップショットをここで開始する。別名はその後、別の接続からコミット
+            // される。
             jdbc.queryForObject("SELECT COUNT(*) FROM ma_storage", Integer.class);
             insertLocal(committed, later, PHYSICAL);
             assertThat(LocalStorageOwners.lockCovered(jdbc, TENANT, STORAGE)).isEqualTo(PHYSICAL);
@@ -218,6 +228,7 @@ class StorageRowLockOrderMySqlIT {
     void physicalRecoveryOnASingleConnectionKeepsItsCallersTransaction() {
         registerLocal();
         // The offline recovery entry runs on one connection, as here.
+        // オフライン復旧の入口は、ここと同じように1本の接続で動く。
         var single = new SingleConnectionDataSource(database.url(), System.getProperty("mysql.user"),
                 System.getProperty("mysql.password", ""), true);
         try {
@@ -240,6 +251,8 @@ class StorageRowLockOrderMySqlIT {
         // owner() locked the row through uk_ma_storage_business_key; clearing
         // the fence through any other index would lock the row through a
         // second index inside the same transaction.
+        // owner() は uk_ma_storage_business_key 経由で行をロック済みである。別の索引を通してフェンスを
+        // 消すと、同一トランザクション内で2つ目の索引経由でも同じ行をロックすることになる。
         String tenant = "lock-order-migration-tenant";
         String storage = "lock-order-migration-storage";
         temp = temp.toRealPath();
@@ -305,7 +318,7 @@ class StorageRowLockOrderMySqlIT {
         }
     }
 
-    /** Records the first query or update containing {@code marker}. */
+    /** Records the first query or update containing {@code marker}. （marker を含む最初のクエリまたは更新を記録する。） */
     private static final class CapturingJdbc extends ManagedSchemaJdbcTemplate {
         private final String marker;
         private volatile String sql;
@@ -352,6 +365,9 @@ class StorageRowLockOrderMySqlIT {
      * Right after the first query containing {@code marker}, through any of
      * the overridden entry points, starts {@code other} on another thread and
      * waits until it queues on a lock.
+     *
+     * オーバーライドしたどの入口でも、marker を含む初回のクエリ直後に別スレッドで other を起動し、
+     * ロック待ちに入るまで待つ。
      */
     private final class PausingJdbc extends ManagedSchemaJdbcTemplate {
         private final String marker;

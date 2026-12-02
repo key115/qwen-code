@@ -20,6 +20,12 @@ import { statfsSync } from 'node:fs';
  * Like the deadline, a floor violation is skip-and-disclose, never a finding:
  * an environment that cannot fit the command is not a defect in the diff.
  */
+// ツールチェーンの事前確認に使う空きディスク容量の下限（バイト）。
+// 実際のレビューでは約2.7G の空きでこのモノレポの `npm ci` が33秒後に `ENOSPC` になり、その後もディスクが満杯のままで、予定していたすべてのエージェントが失敗した。
+// インストール後の node_modules は約1.4G あり、npm は展開中に同じファイルシステムにキャッシュや一時ファイルも置くので、インストールには少なくとも3 GiB の空きを見込む。
+// ビルドが書くのは主に `dist/` と tsbuildinfo で必要量が小さく、コンパイルでディスクが埋まらない程度の低い下限にする。
+// 締め切り超過と同じく、下限を満たさなければスキップして報告する。
+// 実行環境の容量不足を差分の欠陥として指摘しない。
 export const INSTALL_MIN_FREE_BYTES = 3 * 1024 ** 3;
 export const BUILD_MIN_FREE_BYTES = 1024 ** 3;
 
@@ -29,6 +35,9 @@ export const BUILD_MIN_FREE_BYTES = 1024 ** 3;
  * disk lets the run proceed: the preflight exists to prevent failures, not to
  * invent them.
  */
+// `dir` を置くファイルシステムの空きバイト数。
+// 測定できない場合は null（`statfsSync` がないプラットフォームもある）。
+// 事前確認は失敗を防ぐためのものなので、測れないだけなら続行する。
 export function freeDiskBytes(dir: string): number | null {
   try {
     const s = statfsSync(dir);

@@ -125,6 +125,8 @@ class BrokerSecurityTest {
                 .hasMessageContaining("allow-insecure-http");
         // A bare "127" is not loopback either: WHATWG URL parsing maps it
         // to 0.0.0.127, which the client refuses.
+        // "127" 単独もループバックではない。WHATWG の URL 解析では 0.0.0.127 に変換され、クライアントは
+        // これを拒否する。
         properties.getSessionStore().setBaseUrl("http://127:4183");
         assertThatThrownBy(() -> security(properties, "127.0.0.1"))
                 .isInstanceOf(IllegalStateException.class)
@@ -168,6 +170,8 @@ class BrokerSecurityTest {
         // The consumer resolves /internal/... against the base, so a path
         // prefix or a loopback spelling outside its literal set is refused
         // even with TLS.
+        // 利用側はベース URL を基準に /internal/... を解決する。そのため、TLS でもパス接頭辞を含む URL
+        // や、許可したリテラル集合にないループバック表記を拒否する。
         for (String bad : new String[] {
                 "https://publication.internal:4184/broker/",
                 "http://127.0.0.2:4184"}) {
@@ -299,6 +303,8 @@ class BrokerSecurityTest {
                 .doesNotThrowAnyException();
         // A blank address (unset template variable) binds loopback, exactly
         // as the connector resolves it.
+        // アドレスが空白（テンプレート変数が未設定）なら、コネクターの解決規則どおりループバックに
+        // バインドする。
         dedicated.getInternalServer().setAddress("");
         assertThatCode(() -> security(dedicated, "127.0.0.1"))
                 .doesNotThrowAnyException();
@@ -328,6 +334,7 @@ class BrokerSecurityTest {
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("internal-server.port");
         // An unset server.port is the Spring Boot default 8080.
+        // server.port が未設定なら Spring Boot の既定値 8080 を使う。
         server.setPort(null);
         assertThatThrownBy(() -> new BrokerSecurity(properties, server, new WebMvcProperties()))
                 .isInstanceOf(IllegalStateException.class)
@@ -379,6 +386,8 @@ class BrokerSecurityTest {
                 .doesNotThrowAnyException();
         // Abbreviated loopback spellings the client accepts (URI.getHost is
         // null for them, so the authority fallback must classify them).
+        // クライアントが受け付けるループバックの短縮表記。これらに対して URI.getHost は null
+        // を返すため、authority を使う代替処理で分類する必要がある。
         properties.getAuth().setAllowInsecureBind(false);
         properties.getHarness().setBaseUrl("http://127.1:4170");
         assertThatCode(() -> security(properties, "127.0.0.1"))
@@ -423,6 +432,8 @@ class BrokerSecurityTest {
         // Only resolver-independent negatives: a hostname lookup answers
         // whatever the runner's resolver says (a catch-all resolver maps
         // anything to loopback, which is then genuinely loopback).
+        // リゾルバーに依存しない否定例だけを扱う。ホスト名の解決結果はランナーのリゾルバー次第であり、
+        // すべてをループバックに解決する環境なら、その結果は実際にループバックである。
         for (String remote : new String[] {"0.0.0.0", "10.0.0.8",
                 "192.168.1.1", "", " "}) {
             assertThat(BrokerSecurity.isLoopback(remote)).isFalse();

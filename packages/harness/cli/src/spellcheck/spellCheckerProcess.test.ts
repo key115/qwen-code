@@ -17,6 +17,7 @@ const HUNSPELL_BANNER =
   '@(#) International Ispell Version 3.2.06 (but really Hunspell 1.7.2)\n';
 
 /** A stand-in for the checker, driven by the test rather than by a dictionary. */
+// 辞書を使わず、テストから応答を操作できる模擬チェッカー。
 class FakeChecker extends EventEmitter {
   readonly stdin = Object.assign(new EventEmitter(), {
     write: vi.fn(),
@@ -40,6 +41,7 @@ class FakeChecker extends EventEmitter {
   signalCode: string | null = null;
 
   /** What the checker was asked to check, one entry per request line. */
+  // チェッカーが受け取った検査対象。リクエスト１行につき１項目。
   get requests(): string[] {
     return this.stdin.write.mock.calls
       .map(([line]) => String(line))
@@ -57,6 +59,7 @@ interface Harness {
   spawnFn: ReturnType<typeof vi.fn>;
   children: FakeChecker[];
   /** The most recently spawned fake. */
+  // 直近に起動した模擬チェッカー。
   child: () => FakeChecker;
 }
 
@@ -91,6 +94,7 @@ function createHarness(
 }
 
 /** Let the async PATH lookup inside `request()` settle. */
+// `request()` 内の非同期の PATH 検索が完了するのを待つ。
 async function settle(): Promise<void> {
   await Promise.resolve();
   await Promise.resolve();
@@ -192,6 +196,7 @@ describe('SpellCheckerProcess', () => {
       const verdicts = harness.checker.getVerdicts();
       expect(verdicts('helo')).toBe(true);
       // Terse mode says nothing about correct words, so silence is the verdict.
+      // 簡潔モードでは正しい単語について何も報告しないため、報告がないこと自体が判定になる。
       expect(verdicts('world')).toBe(false);
       expect(verdicts('unseen')).toBeUndefined();
     });
@@ -224,6 +229,7 @@ describe('SpellCheckerProcess', () => {
       harness.child().say(HUNSPELL_BANNER);
 
       // 16 for hunspell, the rest once the first batch is answered.
+      // hunspell には最初に 16 語を送り、そのバッチの応答後に残りを送る。
       expect(harness.child().requests[0]!.split(' ')).toHaveLength(16);
       harness.child().say('\n');
       expect(harness.child().requests[1]!.split(' ')).toHaveLength(4);
@@ -301,6 +307,7 @@ describe('SpellCheckerProcess', () => {
       await settle();
       harness.child().say(ASPELL_BANNER);
       // Only the first of the two words is answered for.
+      // ２語のうち最初の単語だけに応答する。
       harness.child().say('& helo 3 0: hello\n');
 
       await vi.advanceTimersByTimeAsync(15_000);
@@ -309,6 +316,8 @@ describe('SpellCheckerProcess', () => {
       expect(verdicts('helo')).toBe(true);
       // Unanswered, and taken as correct rather than left pending: the input
       // keeps up at the cost of missing one underline.
+      // 応答のなかった単語は保留のままにせず、正しいとみなす。
+      // 下線を１つ見逃しても、入力の応答性を保つ。
       expect(verdicts('wrold')).toBe(false);
     });
 
@@ -316,6 +325,7 @@ describe('SpellCheckerProcess', () => {
       const harness = await ready();
 
       // Three unanswered batches, each reconnecting immediately.
+      // ３バッチ連続で応答がなく、毎回すぐに再接続する。
       for (let strike = 1; strike <= 2; strike++) {
         await vi.advanceTimersByTimeAsync(15_000);
         expect(harness.spawnFn).toHaveBeenCalledTimes(strike + 1);
@@ -325,6 +335,7 @@ describe('SpellCheckerProcess', () => {
 
       await vi.advanceTimersByTimeAsync(15_000);
       // The third strike ends it, and no restart delay revives it.
+      // ３回目で打ち切り、再起動の待ち時間が過ぎても再開しない。
       await vi.advanceTimersByTimeAsync(5_000);
       expect(harness.spawnFn).toHaveBeenCalledTimes(3);
 
@@ -337,6 +348,9 @@ describe('SpellCheckerProcess', () => {
       // The banner timeout belongs to the child that was starting, not to the
       // one that replaces it. Left armed it would kill a healthy checker, and
       // with the restart budget already spent that ends spell checking.
+      // バナーのタイムアウトは起動中だった子プロセスに属し、後継には
+      // 引き継がない。解除しなければ正常なチェッカーまで終了させ、
+      // 再起動の回数を使い切っている場合はスペルチェックが途絶える。
       const harness = createHarness();
       harness.checker.request(['helo']);
       await settle();
@@ -349,6 +363,7 @@ describe('SpellCheckerProcess', () => {
       const replacement = harness.child();
       replacement.say(ASPELL_BANNER);
       // Past the dead child's 3s banner deadline.
+      // 終了した子プロセスがバナーを返す期限の 3 秒を過ぎた。
       await vi.advanceTimersByTimeAsync(5_000);
 
       expect(replacement.kill).not.toHaveBeenCalled();
@@ -366,6 +381,9 @@ describe('SpellCheckerProcess', () => {
       // The words the dead checker never answered for go straight back out.
       // With the old batch left in flight this would have sent nothing, and
       // the stale timeout would have recorded "helo" as correctly spelled.
+      // 終了したチェッカーが応答しなかった単語を、すぐに送り直す。
+      // 古いバッチが処理中のままだとここでは何も送られず、
+      // 古いタイムアウトが "helo" を正しい綴りとして記録してしまう。
       const replacement = harness.child();
       replacement.say(ASPELL_BANNER);
       expect(replacement.requests).toEqual(['helo']);
@@ -379,6 +397,7 @@ describe('SpellCheckerProcess', () => {
       harness.child().emit('exit', 1, null);
 
       // A keystroke lands inside the one-second restart window.
+      // 再起動を待つ１秒間にキーが押される。
       await vi.advanceTimersByTimeAsync(500);
       harness.checker.request(['wrold']);
       await settle();
@@ -388,6 +407,7 @@ describe('SpellCheckerProcess', () => {
       expect(harness.spawnFn).toHaveBeenCalledTimes(2);
 
       // The word typed during the wait is not lost.
+      // 待機中に入力された単語も失われない。
       harness.child().say(ASPELL_BANNER);
       expect(harness.child().requests[0]).toContain('wrold');
     });

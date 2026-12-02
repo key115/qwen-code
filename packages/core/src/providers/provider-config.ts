@@ -24,6 +24,9 @@ import type {
 // ---------------------------------------------------------------------------
 // Build model configs from a ProviderConfig + user inputs
 // ---------------------------------------------------------------------------
+//
+// 日本語
+// ProviderConfig とユーザーの入力から、モデル設定を組み立てます。
 
 function resolveEnvKey(
   config: ProviderConfig,
@@ -81,6 +84,10 @@ function buildGenerationConfig(
   if (spec.enableThinking) {
     // Kept in step with buildAdvancedGenerationConfig below, which carries the
     // rationale for why the Responses wire cannot use extra_body.
+    //
+    // 日本語
+    // 下の buildAdvancedGenerationConfig と揃えます。
+    // Responses の通信形式で extra_body を使えない理由は、そちらに記載されています。
     if (protocol === AuthType.USE_OPENAI_RESPONSES) {
       parts.reasoning = { effort: 'medium' };
     } else {
@@ -116,6 +123,14 @@ function buildAdvancedGenerationConfig(
     // it forwards extra_body verbatim, so enable_thinking would ship as an
     // undefined top-level field with no reasoning actually requested. Route
     // this protocol through the unified reasoning-effort ladder instead.
+    //
+    // 日本語
+    // `extra_body.enable_thinking` は、DashScope と Qwen 固有の通信上の設定です。
+    // 他の通信形式はこれを変換するか（baseUrl が DashScope に見える OpenAI Chat）、
+    // 通知せず除去します。Responses の通信形式ではどちらも行わず、
+    // extra_body をそのまま転送するため、enable_thinking は未定義のトップレベルフィールドとして
+    // 送られ、実際には推論が求められません。
+    // このプロトコルでは、共通の推論レベルの設定を使います。
     if (protocol === AuthType.USE_OPENAI_RESPONSES) {
       cfg.reasoning = { effort: 'medium' };
     } else {
@@ -193,12 +208,18 @@ function buildModelConfigs(
   let models: ProviderModelConfig[];
 
   // Fixed ModelSpec[] (not editable) — use specs directly
+  //
+  // 日本語
+  // 編集できない固定の ModelSpec[] です。定義をそのまま使います。
   if (config.models && !config.modelsEditable) {
     models = config.models.map((spec) =>
       specToModelConfig(spec, prefix, inputs.baseUrl, envKey, protocol),
     );
   } else if (config.models && config.modelsEditable) {
     // Editable ModelSpec[] — look up per-model metadata for known IDs
+    //
+    // 日本語
+    // 編集できる ModelSpec[] です。既知の ID についてモデルごとのメタデータを取得します。
     const specMap = new Map(config.models.map((s) => [s.id.toLowerCase(), s]));
     models = inputs.modelIds.map((id) => {
       const spec = specMap.get(id.toLowerCase());
@@ -225,6 +246,9 @@ function buildModelConfigs(
     });
   } else {
     // No predefined models (custom provider) — use advancedConfig
+    //
+    // 日本語
+    // カスタムプロバイダーには事前定義のモデルがないため、advancedConfig を使います。
     const advCfg = inputs.advancedConfig;
     const displayName = (id: string) => (prefix ? `[${prefix}] ${id}` : id);
     models = inputs.modelIds.map((id) => {
@@ -250,10 +274,16 @@ function buildModelConfigs(
 // ---------------------------------------------------------------------------
 // Version tracking — auto-derived for providers with static model lists
 // ---------------------------------------------------------------------------
+//
+// 日本語
+// バージョンの追跡。静的なモデル一覧があるプロバイダーについて自動で求めます。
 
 /**
  * Returns the provider's metadata key (same as `config.id`).
  * Only defined for providers with a static `models` list.
+ *
+ * 日本語
+ * プロバイダーのメタデータのキーを返します。`config.id` と同じです。静的な `models` の一覧を持つプロバイダーでのみ定義されます。
  */
 export function resolveMetadataKey(config: ProviderConfig): string | undefined {
   if (!config.models) return undefined;
@@ -262,6 +292,13 @@ export function resolveMetadataKey(config: ProviderConfig): string | undefined {
   // `providerMetadata.foo.bar = ...` vs `providerMetadata['foo.bar'] = ...`).
   // Reject early so the bug is loud at registration time rather than
   // silently corrupting the settings tree at install time.
+  //
+  // 日本語
+  // setValue はドット区切りのパスをたどるため、'.' を含むプロバイダー ID は
+  // 複数の入れ子のオブジェクトに分かれます。
+  // 上の例では 'foo.bar' というキーではなく、foo の下の bar として扱われます。
+  // インストール時に設定ツリーを気付かれず壊す前に、
+  // 登録時に明示的なエラーで拒否します。
   if (config.id.includes('.')) {
     throw new Error(
       `Provider id must not contain '.' (would corrupt providerMetadata.${config.id} dotted writes): ${config.id}`,
@@ -273,6 +310,9 @@ export function resolveMetadataKey(config: ProviderConfig): string | undefined {
 /**
  * Namespace prefix used for all provider metadata in settings.
  * e.g. `providerMetadata.coding-plan.version`
+ *
+ * 日本語
+ * 設定内のすべてのプロバイダーメタデータに使う名前空間の接頭辞です。`providerMetadata.coding-plan.version` などに使います。
  */
 export const PROVIDER_METADATA_NS = 'providerMetadata';
 
@@ -300,6 +340,9 @@ function resolveProviderState(
  * install would outlive the route switch and prompt a spurious "update" whose
  * accept path rebuilds the models unstamped. The `undefined` value deletes
  * the persisted field (settings adapters treat `undefined` as unset).
+ *
+ * 日本語
+ * プロバイダーのモデル一覧に記録したバージョンを削除します。明示的な `wireApi` を含むインストール結果は差分確認時のテンプレートの再生成で再現できません。以前の既定経路のインストールで付いたバージョンが残ると、経路の切り替え後も不要な「更新」が提案され、その承認時に `wireApi` の印を付けずにモデルを作り直します。設定アダプターは `undefined` を未設定として扱うため、その値で保存済みのフィールドを消去します。
  */
 function retireProviderState(
   config: ProviderConfig,
@@ -313,6 +356,9 @@ function retireProviderState(
 // ---------------------------------------------------------------------------
 // Build ProviderInstallPlan from config + inputs
 // ---------------------------------------------------------------------------
+//
+// 日本語
+// 設定と入力値から ProviderInstallPlan を組み立てます。
 
 export function buildInstallPlan(
   config: ProviderConfig,
@@ -487,6 +533,10 @@ export function buildInstallPlan(
         ...(existing?.voiceOnly ? { voiceOnly: true } : {}),
         // Hand-written Live Voice routes must survive a provider reconnect
         // as realtime routes, not resurface as chat models.
+        //
+        // 日本語
+        // 手動で記述した Live Voice の接続先は、プロバイダーに再接続しても
+        // Realtime の接続先のままとし、チャットモデルとして再表示してはいけません。
         ...(existing?.realtimeOnly ? { realtimeOnly: true } : {}),
         ...(existing.envKey ? { envKey: existing.envKey } : {}),
       };
@@ -574,6 +624,13 @@ export function buildInstallPlan(
     // any stamped install — on either wire — records nothing. Skipping alone
     // would let a version from an earlier default-route install survive, so
     // the retire shape deletes it instead.
+    //
+    // 日本語
+    // 差分の確認（findAllPendingUpdates）は、プロバイダー自身のプロトコルのテンプレートから参照用の
+    // バージョンを作ります。そのテンプレートは `wireApi` を付けません。
+    // したがって、どちらの通信形式でも `wireApi` を付けたインストールではバージョンを記録しません。
+    // 記録しないだけでは、以前の既定経路のインストールで付いたバージョンが残るため、
+    // この削除用の形式で取り除きます。
     providerState:
       models.every((model) => model.wireApi === undefined) &&
       protocol === config.protocol
@@ -585,6 +642,9 @@ export function buildInstallPlan(
 // ---------------------------------------------------------------------------
 // Utility: version hash from model list
 // ---------------------------------------------------------------------------
+//
+// 日本語
+// モデル一覧からバージョンのハッシュを得る補助処理
 
 export function computeModelListVersion(models: ProviderModelConfig[]): string {
   return createHash('sha256').update(JSON.stringify(models)).digest('hex');
@@ -595,6 +655,9 @@ export function computeModelListVersion(models: ProviderModelConfig[]): string {
  * doesn't supply one for a custom provider. Kept in core so the CLI flow
  * (useProviderSetupFlow) and the VS Code flow (AuthMessageHandler) agree on
  * the same value — if Anthropic ships a new endpoint we only update it here.
+ *
+ * 日本語
+ * プロトコルごとの既定のベース URL です。カスタムプロバイダーでユーザーが指定しない場合の仮の表示やフォールバックに使います。CLI の useProviderSetupFlow と VS Code の AuthMessageHandler が同じ値を参照するよう、コアで定義します。Anthropic に新しいエンドポイントが加わった場合も、ここだけを更新します。
  */
 const DEFAULT_BASE_URLS: Partial<Record<AuthType, string>> = {
   [AuthType.USE_OPENAI]: 'https://api.openai.com/v1',
@@ -603,7 +666,7 @@ const DEFAULT_BASE_URLS: Partial<Record<AuthType, string>> = {
   [AuthType.USE_GEMINI]: 'https://generativelanguage.googleapis.com',
 };
 
-/** Resolve the placeholder/default base URL for a chosen protocol. */
+/** Resolve the placeholder/default base URL for a chosen protocol. （選択したプロトコルに対応する、仮の表示または既定値として使うベース URL を解決します。） */
 export function getDefaultBaseUrlForProtocol(
   protocol: AuthType | undefined,
 ): string {
@@ -614,6 +677,9 @@ export function getDefaultBaseUrlForProtocol(
 // ---------------------------------------------------------------------------
 // Resolve base URL from config + user selection
 // ---------------------------------------------------------------------------
+//
+// 日本語
+// 設定とユーザーの選択からベース URL を解決します。
 
 export function resolveBaseUrl(
   config: ProviderConfig,
@@ -633,6 +699,11 @@ export function resolveBaseUrl(
     // Defensive: an empty baseUrl array would crash `config.baseUrl[0].url`
     // and bring down the install flow. Fall back to the caller-supplied
     // value (or empty string) instead.
+    //
+    // 日本語
+    // baseUrl の配列が空だと `config.baseUrl[0].url` でエラーが発生し、
+    // インストールを続けられません。呼び出し元が渡した値、
+    // または空文字列にフォールバックします。
     return config.baseUrl[0]?.url ?? selectedBaseUrl ?? '';
   }
   return selectedBaseUrl ?? '';
@@ -650,6 +721,9 @@ function normalizeBaseUrlForMatching(baseUrl: string | undefined): string {
 // ---------------------------------------------------------------------------
 // Resolve model IDs from config
 // ---------------------------------------------------------------------------
+//
+// 日本語
+// 設定からモデル ID を解決します。
 
 export function getDefaultModelIds(config: ProviderConfig): string[] {
   return config.models?.map((s) => s.id) ?? [];
@@ -663,7 +737,7 @@ function isProviderModelConfig(value: unknown): value is ProviderModelConfig {
   );
 }
 
-/** A canonical setup view; never mutate or persist the source configuration. */
+/** A canonical setup view; never mutate or persist the source configuration. （設定画面向けの正規化した情報です。元の設定は変更も保存もしません。） */
 export function getModelsForProviderProtocol(
   modelProviders: Record<string, unknown> | undefined,
   protocol: AuthType,
@@ -708,6 +782,9 @@ export function getModelsForProviderProtocol(
  * provider's own preference order) that owns stored models, or `undefined`
  * when none are saved. Used to pre-fill the auth wizard / connect form with
  * existing model IDs instead of resetting to the provider's built-in defaults.
+ *
+ * 日本語
+ * 設定の `modelProviders` マップから、ユーザーが `config` に対して保存したモデル項目を探します。保存済みのモデルを持つ最初のプロトコルを、そのプロバイダー自身の優先順で返します。該当がなければ `undefined` です。認証ウィザードや接続フォームで組み込みの既定値に戻さず、既存のモデル ID を初期表示するために使います。
  */
 export function findExistingProviderModels(
   config: ProviderConfig,
@@ -757,6 +834,9 @@ export function findExistingProviderModels(
 // ---------------------------------------------------------------------------
 // Check if a step should be shown in the UI
 // ---------------------------------------------------------------------------
+//
+// 日本語
+// 手順を UI に表示するか確認します。
 
 export function shouldShowStep(
   config: ProviderConfig,
@@ -797,6 +877,9 @@ export function shouldShowStep(
 // ---------------------------------------------------------------------------
 // Match a provider by model credentials (baseUrl + envKey)
 // ---------------------------------------------------------------------------
+//
+// 日本語
+// モデルの認証情報（baseUrl と envKey）でプロバイダーを照合します。
 
 export function providerMatchesCredentials(
   config: ProviderConfig,
@@ -807,6 +890,12 @@ export function providerMatchesCredentials(
   // provider carries a function that derives the key from (protocol, baseUrl).
   // Treating "non-string" as no-match made custom providers invisible to
   // findProviderByCredentials → /doctor and system-info diagnostics.
+  //
+  // 日本語
+  // 最初に envKey を解決します。プリセットは文字列リテラルを持ち、
+  // カスタムプロバイダーは (protocol, baseUrl) からキーを求める関数を持ちます。
+  // 文字列以外を不一致とすると、findProviderByCredentials がカスタムプロバイダーを検出できず、
+  // /doctor と system-info の診断に表示されませんでした。
   let configEnvKey: string | undefined;
   if (typeof config.envKey === 'string') {
     configEnvKey = config.envKey;
@@ -816,6 +905,13 @@ export function providerMatchesCredentials(
     // the config's default `config.protocol`. So when we don't know which
     // protocol the user originally chose, try every option the provider
     // offers and match if any of them derives `envKey`.
+    //
+    // 日本語
+    // buildInstallPlan は `inputs.protocol` から保存する環境変数キーを求めます。
+    // カスタムプロバイダーでは USE_ANTHROPIC や USE_GEMINI もあり得ます。
+    // 既定の `config.protocol` は使わないので、ユーザーがもともと選んだプロトコルが分からない場合は、
+    // プロバイダーのすべての選択肢を試し、
+    // いずれかが `envKey` を生成すれば一致と判断します。
     const protocols = config.protocolOptions?.length
       ? config.protocolOptions
       : [config.protocol];
@@ -837,6 +933,14 @@ export function providerMatchesCredentials(
         // only the host (a custom baseUrl can embed credentials like
         // https://user:sk-secret@host) and the error message, not the raw
         // error object / full URL.
+        //
+        // 日本語
+        // ここでの例外は、単なる不一致ではなくプロバイダーの envKey 関数の実装エラーです。
+        // カスタムプロバイダーが /doctor や system-info から気付かれず消えた場合に
+        // 原因を追跡できるよう、ログを記録します。
+        // カスタム baseUrl には例のように認証情報が含まれ得るため、
+        // ホストとエラーメッセージだけを記録します。
+        // エラーオブジェクト全体や完全な URL は記録しません。
         let safeHost: string;
         try {
           safeHost = new URL(baseUrl).hostname;
@@ -846,6 +950,11 @@ export function providerMatchesCredentials(
         // Log only the error's class name, not its message: a user-defined
         // envKey fn could throw `new Error(\`bad config: ${apiKey}\`)` and the
         // message would leak the key into extension-host logs.
+        //
+        // 日本語
+        // エラーはメッセージではなく、クラス名だけを記録します。
+        // ユーザー定義の envKey 関数が、例のように API キーを含む例外を送出することがあり、
+        // メッセージを記録すると拡張機能ホストのログにキーが漏れるためです。
         // eslint-disable-next-line no-console -- diagnostic for a misconfigured provider
         console.warn(
           `[providerMatchesCredentials] envKey(${proto}, ${safeHost}) threw (${
@@ -867,6 +976,11 @@ export function providerMatchesCredentials(
   // Custom providers leave baseUrl `undefined` because every user picks
   // their own — accept any non-empty baseUrl whose derived envKey already
   // matched above.
+  //
+  // 日本語
+  // カスタムプロバイダーではユーザーごとに選択するため、baseUrl は `undefined` です。
+  // 空でない baseUrl から得られた envKey が
+  // 上ですでに一致していれば、その baseUrl を受け入れます。
   if (config.baseUrl === undefined && configEnvKey !== undefined) {
     return Boolean(baseUrl);
   }
@@ -876,6 +990,9 @@ export function providerMatchesCredentials(
 // ---------------------------------------------------------------------------
 // Build template models for a provider (for version tracking / auto-update)
 // ---------------------------------------------------------------------------
+//
+// 日本語
+// プロバイダーのモデルのテンプレートを作ります。バージョン追跡と自動更新に使います。
 
 export function buildProviderTemplate(
   config: ProviderConfig,

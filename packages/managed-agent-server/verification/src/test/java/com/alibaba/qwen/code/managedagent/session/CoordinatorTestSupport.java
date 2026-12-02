@@ -7,12 +7,12 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 
-/** Shared test doubles for the coordinator tests. */
+/** Shared test doubles for the coordinator tests. （コーディネーターのテストで共用するテストダブル。） */
 final class CoordinatorTestSupport {
     private CoordinatorTestSupport() {
     }
 
-    /** An ExecutorService mock that runs every task synchronously. */
+    /** An ExecutorService mock that runs every task synchronously. （すべてのタスクを同期的に実行する ExecutorService のモック。） */
     static ExecutorService directExecutor() {
         ExecutorService executor = mock(ExecutorService.class);
         Future<?> future = mock(Future.class);

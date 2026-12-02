@@ -1,4 +1,6 @@
 //! Real Linux tool implementations (compiled only on Linux).
+//!
+//! Linux でのみコンパイルする、Linux 用ツールの実装。
 
 use async_trait::async_trait;
 use cua_driver_contract::{
@@ -158,6 +160,7 @@ fn register_native_tool(registry: &mut ToolRegistry, tool: Box<dyn Tool>) {
 }
 
 // ── DriverConfig + ResizeRegistry + ZoomRegistry ─────────────────────────────
+// ドライバーの設定、リサイズ比とズーム情報のレジストリ。
 
 #[derive(Clone)]
 pub struct DriverConfig {
@@ -179,6 +182,12 @@ impl Default for DriverConfig {
 /// construction (i.e. on every fresh `cua-driver call` process) so that a
 /// prior `set_config capture_mode=vision` survives across stateless one-shot
 /// invocations — matching the macOS daemon's startup load. See #2008.
+///
+/// `~/.cua-driver/config.json` から `DriverConfig` を読み込み、キーがなかったり値の
+/// 形式が正しくなかったりすれば既定値を使う。`ToolState` を生成するとき
+/// （新しい `cua-driver call` プロセスの起動ごと）に1回呼び出す。これにより、
+/// macOS デーモンが起動時に設定を読むのと同じく、以前の `set_config capture_mode=vision` が
+/// 状態を共有しない単発呼び出しの間でも引き継がれる。#2008 を参照。
 pub fn load_driver_config() -> DriverConfig {
     let mut cfg = DriverConfig::default();
     if let Some(v) =
@@ -219,11 +228,17 @@ impl ResizeRegistry {
 /// Per-process zoom context — stores padded crop origin and resize scale from
 /// the most recent `zoom` call so `click(from_zoom=true)` can translate
 /// zoom-image pixel coordinates back to full-window coordinates.
+///
+/// プロセスごとのズーム情報。直近の `zoom` で用いた余白付きの
+/// 切り抜き原点とリサイズ倍率を保存し、`click(from_zoom=true)` で
+/// ズーム画像のピクセル座標を元のウィンドウ座標に戻せるようにする。
 #[derive(Clone, Copy, Debug)]
 pub struct ZoomContext {
     pub origin_x: f64,
     pub origin_y: f64,
     /// Inverse resize scale: `cw / out_w` (1.0 = no downscale).
+    ///
+    /// リサイズ倍率の逆数 `cw / out_w`。1.0 なら縮小なし。
     pub scale_inv: f64,
 }
 
@@ -334,6 +349,7 @@ impl ToolState {
 }
 
 // ── list_apps ────────────────────────────────────────────────────────────────
+// アプリの一覧取得。
 
 pub struct ListAppsTool;
 static LIST_APPS_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
@@ -409,6 +425,7 @@ impl Tool for ListAppsTool {
             lines.push(format!("- {name} (pid {pid})"));
         }
         // Unified `apps` array + legacy `processes` alias for older callers.
+        // 共通の `apps` 配列に加え、従来の呼び出し元向けに別名 `processes` を返す。
         let structured = json!({
             "apps": apps,
             "processes": apps.iter().filter(|a| a["running"].as_bool().unwrap_or(false))
@@ -433,6 +450,12 @@ fn app_records(
     // `code` and a `code-insiders` both shelling `code`), so the
     // bucket is `Vec<usize>` — we pick a winner per running process
     // via `disambiguate_installed_match` instead of overwriting.
+    // 実行ファイルのベース名から、実行中のプロセスをインストール済みアプリに対応付ける。
+    // たとえば Exec=firefox %u とコマンドライン /usr/bin/firefox はどちらも「firefox」に
+    // なる。多くのディストリビューションでは複数の .desktop エントリが同一名を共有する
+    // （複数の `firefox` プロファイルや、`code` と `code-insiders` の両方が `code` を
+    // 実行する場合など）。そのため候補は `Vec<usize>` に格納し、後の値で上書きする
+    // 代わりに `disambiguate_installed_match` で実行中の各プロセスに合うものを選ぶ。
     let mut by_exe: std::collections::HashMap<String, Vec<usize>> =
         std::collections::HashMap::new();
     for (i, app) in installed.iter().enumerate() {
@@ -528,6 +551,14 @@ fn app_records(
 ///   2. most recently modified launcher (`last_used` desc, RFC3339 string
 ///      ordering is lexicographic-safe for our format)
 ///   3. first candidate (deterministic by source order)
+///
+/// 複数の `.desktop` 由来のアプリが実行中のプロセスと同じベース名を
+/// 持つ場合に、どれが最もよく一致するかを次の優先順で選ぶ。
+/// 1. プロセスのコマンドラインのトークンに起動用フルパスが完全一致するもの。
+/// たとえば `/usr/bin/firefox` が `/snap/firefox/current/firefox` より優先される。
+/// 2. 最終更新が最も新しいランチャー（`last_used` の降順。
+/// この形式の RFC3339 なら文字列順序が時刻順序と一致する）。
+/// 3. 最初の候補。取得元の順序で決まるため結果は一定。
 fn disambiguate_installed_match(
     candidates: &[usize],
     installed: &[crate::installed_apps::InstalledApp],
@@ -541,6 +572,7 @@ fn disambiguate_installed_match(
     }
 
     // Look for an exact path match against the cmdline's first token.
+    // コマンドライン先頭のトークンにパスが完全一致する候補を探す。
     let proc_path = proc_key_source.split_whitespace().next().unwrap_or("");
     if !proc_path.is_empty() {
         if let Some(&idx) = candidates
@@ -552,6 +584,7 @@ fn disambiguate_installed_match(
     }
 
     // Fall back to the candidate with the most recent `last_used`.
+    // 一致するパスがなければ `last_used` が最も新しい候補を選ぶ。
     candidates
         .iter()
         .copied()
@@ -568,15 +601,22 @@ fn disambiguate_installed_match(
 /// Return the lowercase basename of an executable token, stripping any
 /// leading shell-wrapper words and quoting. `env FOO=1 /usr/bin/firefox %U`
 /// → `firefox`. `firefox %u` → `firefox`.
+///
+/// 実行ファイルを表すトークンから、先頭にあるシェルラッパーの単語や引用符を
+/// 取り除き、小文字のベース名を返す。`env FOO=1 /usr/bin/firefox %U`
+/// なら `firefox`、`firefox %u` でも `firefox` になる。
 fn exec_basename(s: &str) -> String {
     // Take the first whitespace-separated token that looks like a binary,
     // skipping `env`-style prefixes and `K=V` assignments.
+    // `env` のような接頭辞と `K=V` の代入を飛ばし、空白で
+    // 区切られた最初の実行ファイルらしいトークンを選ぶ。
     for tok in s.split_whitespace() {
         if tok == "env" {
             continue;
         }
         if tok.contains('=') && !tok.starts_with('/') && !tok.starts_with('-') {
             // `FOO=bar` env-var assignment — skip.
+            // `FOO=bar` は環境変数の代入なので飛ばす。
             continue;
         }
         let cleaned = tok.trim_matches(|c| c == '"' || c == '\'');
@@ -604,6 +644,7 @@ fn desktop_discovery_error(error: impl std::fmt::Display) -> ToolResult {
 }
 
 // ── list_windows ─────────────────────────────────────────────────────────────
+// ウィンドウの一覧取得。
 
 pub struct ListWindowsTool;
 static LIST_WINDOWS_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
@@ -682,6 +723,13 @@ impl Tool for ListWindowsTool {
 /// existing Linux callers don't break. Fully additive; no field removed,
 /// no schema_version bump.
 ///
+///
+/// Linux ウィンドウ1件分の構造化 `list_windows` レコードを作る。
+///
+/// macOS と Windows のバックエンドに揃えたプラットフォーム共通形式で返す（#2017）。座標と
+/// 寸法は `bounds: {x,y,width,height}` の下に置き、`app_name` と `is_on_screen` を併記する。
+/// Linux の既存の呼び出し元との互換性のため、平坦な `x/y/width/height` フィールドも
+/// 同じレコードの別名として維持する。既存フィールドの削除や schema_version の変更はない。
 fn window_record_json(w: &crate::x11::WindowInfo) -> Value {
     json!({
         "window_id": w.xid,
@@ -689,10 +737,12 @@ fn window_record_json(w: &crate::x11::WindowInfo) -> Value {
         "app_name": w.app_name,
         "title": w.title,
         // Canonical cross-platform geometry (macOS/Windows parity).
+        // macOS・Windows と共通の標準的な座標・寸法の形式。
         "bounds": { "x": w.x, "y": w.y, "width": w.width, "height": w.height },
         "is_on_screen": w.is_on_screen,
         "z_index": w.z_index,
         // Legacy alias: flat fields kept inline for pre-existing callers.
+        // 従来の呼び出し元向けの別名として、平坦なフィールドも残す。
         "x": w.x, "y": w.y,
         "width": w.width, "height": w.height,
     })
@@ -719,6 +769,7 @@ mod list_windows_tests {
         let rec = window_record_json(&w);
 
         // Canonical cross-platform shape: nested `bounds` object.
+        // プラットフォーム共通の標準形式では境界を `bounds` オブジェクトにまとめる。
         let bounds = rec
             .get("bounds")
             .expect("record must carry a `bounds` object");
@@ -728,12 +779,14 @@ mod list_windows_tests {
         assert_eq!(bounds["height"], json!(400));
 
         // Legacy alias: flat fields must still be present.
+        // 従来の別名である平坦なフィールドも引き続き存在すること。
         assert_eq!(rec["x"], json!(10));
         assert_eq!(rec["y"], json!(20));
         assert_eq!(rec["width"], json!(300));
         assert_eq!(rec["height"], json!(400));
 
         // Cross-platform companions.
+        // 他プラットフォームと共通の関連フィールド。
         assert_eq!(rec["app_name"], json!("example-app"));
         assert_eq!(rec["is_on_screen"], json!(true));
         assert_eq!(rec["z_index"], json!(3));
@@ -769,6 +822,7 @@ mod list_windows_tests {
 }
 
 // ── get_window_state ─────────────────────────────────────────────────────────
+// ウィンドウ状態の取得。
 
 pub struct GetWindowStateTool {
     state: Arc<ToolState>,
@@ -861,6 +915,12 @@ impl Tool for GetWindowStateTool {
         // time: an element ax action (element_index) or element px action (x,y).
         // We don't even read the arg; it stays in the schema only so old callers
         // don't trip additionalProperties:false.
+        // `capture_mode` は廃止予定で、値を読み取らない。現在の get_window_state は
+        // 常に AT-SPI ツリーとスクリーンショットの両方を返し、エージェントが両方を
+        // 根拠に照合できるようにする。ツリーの情報は実際の画面と食い違う場合が
+        // あるので、確認用の画像を常に用意する。AX による要素操作（element_index）か、
+        // ピクセルによる要素操作（x,y）かは操作時に決める。この引数は古い呼び出し元が
+        // additionalProperties:false で拒否されないよう、スキーマにだけ残す。
         let app_context = args.bool_or("app_context", false);
         let query = args.opt_str("query");
         let observation_revision_request =
@@ -899,9 +959,14 @@ impl Tool for GetWindowStateTool {
         // pair is the default; `include_screenshot:false` skips the grab and returns
         // tree only (the cheap re-index path before an element ax action). A
         // screenshot_out_file still forces a capture (to disk), regardless.
+        // include_screenshot の既定値は true。既定ではツリーと画像を返す。`include_screenshot:false` で
+        // 画像の取得を省けば、AX 操作の前に低コストでインデックスだけを取り直せる。
+        // screenshot_out_file があれば、この設定に関係なく画像を取得してディスクへ書く。
         let include_screenshot = args.get("include_screenshot").and_then(|v| v.as_bool());
         // screenshot_out_file: when set, write the PNG to disk and surface the
         // path instead of embedding base64 in the response. `~` expands.
+        // screenshot_out_file が指定されていれば、応答に base64 を埋め込まず PNG を
+        // ディスクに書き、そのパスを返す。`~` はホームディレクトリに展開する。
         let screenshot_out_file = args.opt_str("screenshot_out_file").map(|s| {
             if let Some(rest) = s.strip_prefix("~/") {
                 let home = std::env::var("HOME").unwrap_or_default();
@@ -912,6 +977,7 @@ impl Tool for GetWindowStateTool {
         });
         // Optional caps — when omitted, the AT-SPI walker uses its built-in
         // defaults (#22865).
+        // 任意の上限を省略した場合は、AT-SPI の走査に組み込まれた既定値を使用する（#22865）。
         let max_elements = args
             .get("max_elements")
             .and_then(|v| v.as_u64())
@@ -934,6 +1000,10 @@ impl Tool for GetWindowStateTool {
         // cross-checks the (sometimes-lying) tree against the frame — only the
         // explicit `include_screenshot:false` opt-out (with no screenshot_out_file)
         // skips the grab to return tree only.
+        // AT-SPI のツリーは常に走査し、既定ではスクリーンショットも取得する。
+        // エージェントがツリーと画像に基づいて、時に不正確なツリーを画面と
+        // 照合できるようにする。`include_screenshot:false` が明示され、
+        // かつ screenshot_out_file がない場合だけ、画像の取得を省いてツリーのみを返す。
         let should_capture = include_screenshot != Some(false) || screenshot_out_file.is_some();
         let observation_only = args
             .get("_observation_only")
@@ -987,6 +1057,8 @@ impl Tool for GetWindowStateTool {
                     );
                     // Compact model observations only. Internal browser setup/consent
                     // matching needs the original label boundaries from the native tree.
+                    // モデル向けの観測だけを簡略化する。内部でブラウザーの設定や同意 UI を
+                    // 照合する処理には、ネイティブツリーの元のラベルの区切りが必要。
                     if revision_request_for_capture.is_some() {
                         tree.nodes = crate::atspi::projection::compact(tree.nodes);
                     }
@@ -997,6 +1069,9 @@ impl Tool for GetWindowStateTool {
                 // Bounds and element indices come from the same captured AT-SPI
                 // traversal. Joining two live walks by ordinal mis-associated
                 // Chromium controls when its lazy subtree changed between walks.
+                // 境界と要素インデックスは同じ AT-SPI 走査から取得する。別々に取得した
+                // 2回の走査を行の順番で突き合わせた場合には、Chromium の遅延生成の
+                // 部分ツリーが途中で変わり、コントロールとの対応がずれることがあった。
                 let bounds = tree_result
                     .as_ref()
                     .map(|tree| tree.bounds.clone())
@@ -1027,6 +1102,10 @@ impl Tool for GetWindowStateTool {
                 // of embedding base64; otherwise embed base64. Skipped only when
                 // include_screenshot:false and no disk path was requested.
                 // Tuple: (Option<b64>, Option<file_path>, w, h, Option<original_w>).
+                // 既定では、ツリーと照合するためのスクリーンショットを取得して一緒に返す。
+                // screenshot_out_file があればディスクに書いてパスを返し、それ以外は base64 を
+                // 埋め込む。include_screenshot:false で保存先パスもない場合だけ省く。
+                // タプルの順序は、任意の base64、任意のパス、幅、高さ、任意の元の幅。
                 let screenshot = if should_capture {
                     match crate::capture::screenshot_window_bytes(xid) {
                         Ok(raw) => {
@@ -1148,6 +1227,10 @@ impl Tool for GetWindowStateTool {
                     // reported usable bounds; omitted otherwise (some
                     // toolkits leave bounds unset on hidden / virtual
                     // elements).
+                    // 構造化された `elements` 配列には操作可能なノードごとに1項目を作る。形式は
+                    // `{element_index, element_token, role, label, depth, parent_index?, frame?: {x,y,w,h}}`。
+                    // AT-SPI の Component.GetExtents(Screen) が使える境界を返した場合だけ frame を含める。
+                    // 非表示／仮想要素で境界を設定しないツールキットもあるため、それ以外は省く。
                     use std::collections::HashMap;
                     let bounds_by_idx: HashMap<usize, (i32, i32, u32, u32)> = bounds
                         .into_iter()
@@ -1161,6 +1244,8 @@ impl Tool for GetWindowStateTool {
                             // `label` mirrors what a human reading the markdown row
                             // would call this element: name first, then value,
                             // then description.
+                            // `label` は人が Markdown の行を読んでその要素を
+                            // どう呼ぶかに合わせ、名前、値、説明の順に選ぶ。
                             let label = n
                                 .name
                                 .clone()
@@ -1204,6 +1289,9 @@ impl Tool for GetWindowStateTool {
                             // the text from a caller reading the structured side,
                             // leaving it only in tree_markdown. See the macOS
                             // get_window_state builder for the rationale.
+                            // 名前、値、説明を順に選ぶ `label` とは別に、要素の値を公開する。名前を
+                            // 持つ入力済みの欄では、これがないと構造化応答からテキストを読めず、tree_markdown に
+                            // しか残らないため。理由は macOS の get_window_state ビルダーを参照。
                             if let Some(value) = n.value.clone() {
                                 entry["value"] = json!(value);
                             }
@@ -1243,6 +1331,7 @@ impl Tool for GetWindowStateTool {
                         structured["capture_incomplete_details"] = json!(tr.incomplete_notes);
                     }
                     // Surface 6: snapshot id mirror for debug correlation.
+                    // Surface 6。デバッグ時の対応付け用に、スナップショット ID をこちらにも載せる。
                     if let Some(snapshot_id) = snapshot_id {
                         structured["snapshot_id"] =
                             json!(cua_driver_core::element_token::token_for(snapshot_id, 0)
@@ -1262,6 +1351,11 @@ impl Tool for GetWindowStateTool {
                     // daemon isn't on the desktop session bus so the registry is
                     // empty), or it's a non-AX surface (canvas/WebGL). Mark it
                     // degraded so callers don't read `elements: []` as authoritative.
+                    // macOS・Windows と同じく、AT-SPI で操作可能な要素が0件でも「このウィンドウに
+                    // コントロールはない」とは断定しない。ツールキットのアクセシビリティが無効、デーモンが
+                    // デスクトップのセッションバスに接続しておらずレジストリが空など、ブリッジの準備が
+                    // できていない場合や、Canvas／WebGL など AX を使わない画面である場合の方がずっと多い。
+                    // `elements: []` が確定情報と受け取られないよう、制限付きの観測として印を付ける。
                     if !source_trusted {
                         structured["degraded"] = json!(true);
                         structured["degraded_reason"] = json!(source_degraded_reason
@@ -1302,6 +1396,8 @@ impl Tool for GetWindowStateTool {
                     }
                     // ax mode + screenshot_out_file writes the PNG to disk and
                     // returns b64=None — never embed the image bytes in that case.
+                    // ax モードで screenshot_out_file が指定されていれば、PNG をディスクに
+                    // 書いて b64=None を返す。この場合に画像のバイト列を埋め込まないこと。
                     if let Some(b64) = b64_opt {
                         content.push(cua_driver_core::protocol::Content::image_png(b64));
                     }
@@ -1311,6 +1407,8 @@ impl Tool for GetWindowStateTool {
                     // Surface 7: mirror the MCP image part's `mimeType` onto
                     // the structured payload so consumers don't have to sniff
                     // magic bytes off the base64 to know the format.
+                    // Surface 7。MCP 画像パートの `mimeType` を構造化ペイロードにも載せ、
+                    // base64 の先頭バイトを調べなくても形式を識別できるようにする。
                     structured["screenshot_mime_type"] = json!("image/png");
                     if let Some(fp) = file_path {
                         structured["screenshot_file_path"] = json!(fp);
@@ -1363,6 +1461,7 @@ impl Tool for GetWindowStateTool {
 }
 
 // ── launch_app ───────────────────────────────────────────────────────────────
+// アプリの起動。
 
 pub struct LaunchAppTool;
 static LAUNCH_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
@@ -1375,6 +1474,9 @@ fn contains_remote_debugging_flag(value: &str) -> bool {
 /// Spawn a launcher command line (an executable plus arguments, e.g. an XDG
 /// `Exec=` value with field codes stripped) in the background and return the
 /// child pid.
+///
+/// 実行ファイルと引数からなるランチャーのコマンドライン（XDG の `Exec=` から
+/// フィールドコードを除いた値など）をバックグラウンドで起動し、子プロセスの PID を返す。
 fn spawn_launch_command(cmd: &str, additional_arguments: &[String]) -> std::io::Result<u32> {
     let mut parts = cmd.split_whitespace();
     let prog = parts.next().unwrap_or(cmd);
@@ -1386,6 +1488,9 @@ fn spawn_launch_command(cmd: &str, additional_arguments: &[String]) -> std::io::
         // Enable accessibility for this child without toggling GNOME's global
         // ScreenReaderEnabled setting (which can launch Orca). Native
         // toolkits ignore these when they do not need them.
+        // GNOME 全体の ScreenReaderEnabled 設定を変更せず、この子プロセスだけ
+        // でアクセシビリティを有効にする。グローバル設定を有効にすると Orca が
+        // 起動する場合がある。不要なツールキットはこれらの指定を無視する。
         .env("ACCESSIBILITY_ENABLED", "1")
         .env("NO_AT_BRIDGE", "0");
     if chromium_family_program(prog)
@@ -1415,6 +1520,19 @@ fn spawn_launch_command(cmd: &str, additional_arguments: &[String]) -> std::io::
 /// and any `Command::status()`/`output()` elsewhere in the daemon. The
 /// thread blocks in `wait` until the app exits, so it costs nothing while
 /// the app runs and never delays the launch itself.
+///
+/// 起動した子プロセスの終了ステータスをバックグラウンドで回収する。
+///
+/// `std::process::Child` は破棄しても子プロセスの終了状態を回収しない。
+/// ドライバー自身は起動したアプリの終了を待たないため、以前は終了した各アプリが
+/// デーモンの存続中ずっとゾンビとして残り、PID を占有していた。「この PID が
+/// 存在するか」という生存確認でも、終了済みのアプリが実行中と判定されていた。
+///
+/// `SIGCHLD` をプロセス全体で `SIG_IGN` に設定せず、子プロセスごとに
+/// 1スレッドで終了を回収する。グローバル設定を変えると、下の `xdg-open` の
+/// 確認やデーモン内の他の `Command::status()`／`output()` など、終了ステータスが
+/// 必要な呼び出しが壊れるため。スレッドはアプリが終了するまで `wait` で
+/// ブロックするため、実行中に処理負荷をかけず、起動そのものも遅らせない。
 fn reap_in_background(mut child: std::process::Child) {
     let pid = child.id();
     let reaper = std::thread::Builder::new()
@@ -1433,6 +1551,10 @@ fn reap_in_background(mut child: std::process::Child) {
 /// Match a launch_app `name` that failed direct exec against installed XDG
 /// .desktop applications: exact display name, desktop-file id, or `Exec=`
 /// basename first, then a display-name substring when it is unambiguous.
+///
+/// 直接実行に失敗した launch_app の `name` を、インストール済みの XDG .desktop
+/// アプリから検索する。表示名、desktop-file ID、`Exec=` のベース名との完全一致を
+/// 先に試し、次に表示名の部分一致を、候補が一意に決まる場合だけ採用する。
 fn match_installed_app<'a>(
     apps: &'a [crate::installed_apps::InstalledApp],
     query: &str,
@@ -1463,12 +1585,19 @@ fn match_installed_app<'a>(
 /// its whole lifetime, so a child still running after the grace period counts
 /// as success; a quick non-zero exit (2 = file not found, 3 = no handler
 /// tool, 4 = action failed) is the only reliable failure signal.
+///
+/// 起動直後の `xdg-open` を短時間監視し、即座の失敗を検出する。xdg-open は汎用の
+/// 代替処理でアプリ本体を `exec` し、そのままアプリの終了まで存続することがある。
+/// 猶予期間後も走っている子は成功として扱う。すぐにゼロ以外で終了した場合
+/// （2 はファイルなし、3 は処理ツールなし、4 は操作失敗）だけが確実な失敗の印。
 fn xdg_open_failure(mut child: std::process::Child) -> Option<String> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
     loop {
         // A branch that observes an exit status has already reaped the child;
         // one that gives up on it still owes that, so hand it to the reaper
         // instead of dropping it and leaving a zombie behind.
+        // 終了ステータスを取得した分岐では子プロセスを回収済み。監視を切り上げた場合
+        // にも回収義務は残るので、単に破棄してゾンビを残すことなく、回収担当に渡す。
         match child.try_wait() {
             Ok(Some(status)) if status.success() => return None,
             Ok(Some(status)) => return Some(format!("xdg-open failed ({status})")),
@@ -1519,6 +1648,10 @@ mod launch_app_tests {
     /// Process state letter from `/proc/<pid>/stat`, or `None` once the entry
     /// is gone. `comm` may itself contain spaces and parentheses, so the state
     /// is read after the final `)` rather than by splitting from the left.
+    ///
+    /// `/proc/<pid>/stat` にあるプロセス状態の1文字。エントリが
+    /// なくなれば `None`。`comm` 自体に空白や括弧が含まれることが
+    /// あるので、左から分割せず、最後の `)` の直後から状態を読む。
     fn proc_state(pid: u32) -> Option<char> {
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
         let after_comm = stat.rsplit_once(')')?.1;
@@ -1535,12 +1668,18 @@ mod launch_app_tests {
         // `/bin/sh` rather than a richer coreutils binary: it is the one
         // executable POSIX and the Nix build sandbox both guarantee, and the
         // sandbox has no `/bin/true`.
+        // 起動したアプリが終了したらプロセステーブルに残ってはならない。ドライバー自身は
+        // その終了を待たないので、明示的に回収しないと、デーモンの存続中 PID が占有され、
+        // 生存確認でも実行中と誤判定されていた。`/bin/sh` を使うのは、POSIX と Nix の
+        // ビルドサンドボックスの両方に存在することが保証されるため。後者には `/bin/true` がない。
         let pid = spawn_launch_command("/bin/sh -c exit", &[]).expect("/bin/sh should spawn");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             match proc_state(pid) {
                 None => break,                    // reaped, entry gone
                 Some(state) if state != 'Z' => {} // still running or exiting
+                // None は終了ステータスを回収済みで、エントリがなくなった状態。
+                // Z 以外の状態は、まだ実行中または終了処理中。
                 Some(_) => {
                     assert!(
                         std::time::Instant::now() < deadline,
@@ -1592,6 +1731,8 @@ mod launch_app_tests {
         let apps = fixture();
         // "file manager" is a substring of two entries — refuse to guess.
         // ("File Manager" itself still resolves via the exact-name rung.)
+        // 「file manager」は2件の名前に部分一致するため推測で選ばない。
+        // 「File Manager」そのものは完全一致する表示名で解決できる。
         assert!(match_installed_app(&apps, "file man").is_none());
         assert_eq!(
             match_installed_app(&apps, "file manager")
@@ -1656,6 +1797,7 @@ impl Tool for LaunchAppTool {
         let result = tokio::task::spawn_blocking(
             move || -> anyhow::Result<(String, Option<u32>, String)> {
                 // Open URLs via xdg-open.
+                // URL は xdg-open で開く。
                 if !urls.is_empty() {
                     let mut children = Vec::new();
                     for url in &urls {
@@ -1687,6 +1829,8 @@ impl Tool for LaunchAppTool {
                 // launch_path > name. Both go through the same direct-exec path
                 // (so XDG `Exec=` commands round-trip), but launch_path is the
                 // canonical form preferred by list_apps callers.
+                // launch_path を name より優先する。どちらも XDG の `Exec=` コマンドをそのまま使える
+                // 直接実行の経路を通るが、list_apps 利用側には launch_path を標準形式として推奨する。
                 let command = launch_path_opt.as_deref().or(name_opt.as_deref());
                 if let Some(cmd) = command {
                     match spawn_launch_command(cmd, &additional_arguments) {
@@ -1701,6 +1845,8 @@ impl Tool for LaunchAppTool {
                             // Not an executable on PATH. Resolve the name against
                             // installed XDG .desktop applications — the same
                             // source list_apps reads — and run the match's Exec=.
+                            // PATH 上の実行ファイルではなかった。list_apps と同じ XDG .desktop
+                            // アプリ一覧から名前を解決し、一致した項目の Exec= を実行する。
                             let installed = crate::installed_apps::list_installed_apps();
                             if let Some(app) = match_installed_app(&installed, cmd) {
                                 let pid =
@@ -1728,6 +1874,8 @@ impl Tool for LaunchAppTool {
                             // plausibly open, and surface its fast non-zero
                             // exit instead of reporting a launch that never
                             // happened.
+                            // xdg-open が扱うのは URL やファイルパスで、アプリ名は対象外。実際に開けそうな値だけを
+                            // 渡し、すぐにゼロ以外で終了したら、起動していないのに成功と報告せず、そのエラーを返す。
                             if !cmd.contains("://") && !std::path::Path::new(cmd).exists() {
                                 anyhow::bail!(
                                     "'{cmd}' is not an executable on PATH and matches no \
@@ -1741,6 +1889,8 @@ impl Tool for LaunchAppTool {
                             }
                             // xdg-open may spawn a helper and exit, so do not
                             // claim its pid is the app pid.
+                            // xdg-open 自体はヘルパーを生成して終了する場合があるので、
+                            // その PID をアプリ本体の PID として報告しない。
                             return Ok((
                                 format!("Opened '{cmd}' via xdg-open."),
                                 None,
@@ -1807,6 +1957,7 @@ fn chromium_family_program(program: &str) -> bool {
 }
 
 // ── shared helpers ────────────────────────────────────────────────────────────
+// 共通の補助関数。
 
 fn resolve_element_local_coords_exact(
     pid: u32,
@@ -1993,6 +2144,14 @@ fn type_text_structured(path: &str, characters: usize, verified: bool) -> Value 
 /// truth. Mirrors the macOS `type_text` `ax_echo_surface` branch: report
 /// effect:"unverifiable" + escalation:{recommended:"px"} (a renderer-focus
 /// problem — pixel-focus the field, not foreground-activate it).
+///
+/// Electron／Chromium で AX 経由の読み戻しが書き込んだ値をそのまま返す場合の
+/// 構造化ペイロード。Chromium を組み込んだアプリでは、AT-SPI の `insertText` が
+/// 成功してもアクセシビリティブリッジが値を受け取って返しただけで、レンダラーに
+/// 変更が届かないことがある。したがって path=="ax" の「確認」は実際の入力の
+/// 証明にはならない。macOS の `type_text` の `ax_echo_surface` 分岐と同じく、
+/// effect:"unverifiable" と escalation:{recommended:"px"} を返す。必要なのはレンダラーの
+/// フォーカスのため、アプリを最前面にするのでなく、対象欄をピクセル指定でフォーカスする。
 fn type_text_structured_electron(text_len: usize) -> Value {
     json!({
         "path": "ax",
@@ -2014,6 +2173,11 @@ fn type_text_structured_electron(text_len: usize) -> Value {
 /// so native widgets remain `unverifiable`. Chromium embedders additionally
 /// recommend the pixel rung because their accessibility bridge can acknowledge
 /// a write the renderer never observes.
+///
+/// AT-SPI の挿入が成功した場合の `ToolResult` を作る。EditableText の真偽値は配送の受理を
+/// 示し、新しい値を読み戻した結果ではないため、ネイティブウィジェットでも `unverifiable` の
+/// ままとする。Chromium を組み込んだアプリでは、レンダラーが受け取っていない書き込みを
+/// アクセシビリティブリッジが受理できるので、追加でピクセル操作を推奨する。
 fn type_text_ax_result(pid: u32, text_len: usize, route: &str) -> ToolResult {
     if is_chromium_embedder(pid) {
         return ToolResult::text(format!(
@@ -2042,6 +2206,18 @@ fn type_text_ax_result(pid: u32, text_len: usize, route: &str) -> ToolResult {
 /// Native GTK/Qt apps never spawn such helpers, so this is conservative (very
 /// low false-positive). The single-process fallback also matches the embedder's
 /// own argv. Reads `/proc`; cheap and only invoked on the rare AT-SPI confirm.
+///
+/// `pid` が Chrome／Chromium ブラウザーや Electron／CEF アプリなど Chromium を
+/// 組み込んだプロセスなら true。これらの画面では AT-SPI の `EditableText.insertText` が
+/// ブリッジで成功しても、Chromium のレンダラーに届かないことがある。AT-SPI の「ax」経路の
+/// 成功だけでは、挿入を確認できたと判断してはならない（[`type_text_ax_result`] を参照）。
+///
+/// macOS の `ElectronJs::is_electron` は同梱の Electron Framework を調べる。バンドルの
+/// ない Linux でこれに相当するのは Chromium のマルチプロセス構成による判定である。Chromium を
+/// 組み込むプロセスは、引数に `--type=renderer`、`--type=zygote`、`--type=gpu-process` などを
+/// 持つサンドボックス化されたヘルパーを起動する。通常の GTK／Qt アプリはこれらを
+/// 起動しないので、誤検出はごく少ない。単一プロセスの場合の代替判定ではアプリ自身の
+/// 引数も調べる。`/proc` の読み取りは軽く、AT-SPI の確認が返ったまれな場合にだけ行う。
 fn is_chromium_embedder(pid: u32) -> bool {
     fn argv_is_chromium_helper(p: u32) -> bool {
         match fs::read(format!("/proc/{p}/cmdline")) {
@@ -2050,12 +2226,16 @@ fn is_chromium_embedder(pid: u32) -> bool {
         }
     }
     // Single-process / the embedder itself carrying a Chromium switch.
+    // 単一プロセスの場合、または Chromium を
+    // 組み込んだアプリ自体が Chromium のオプションを持つ場合。
     if argv_is_chromium_helper(pid) {
         return true;
     }
     // Build PPid → children across /proc, then BFS the descendants of `pid`
     // looking for a Chromium helper. Same /proc-walk shape as
     // `terminal_descendant_ttys`.
+    // /proc の PPid から親→子の対応を作り、`pid` の子孫を幅優先で走査して Chromium の
+    // ヘルパーを探す。/proc のたどり方は `terminal_descendant_ttys` と同じ。
     let mut children: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
     let entries = match fs::read_dir("/proc") {
         Ok(e) => e,
@@ -2217,6 +2397,10 @@ fn unavailable_gtk_pointer_background(
 /// unfocused toplevel. Returning success here would be a silent loss, so all
 /// input tools expose the same typed refusal and leave foreground activation
 /// as the explicit escalation.
+///
+/// Chromium の X11 レンダラーは、他のウィンドウに隠れてフォーカスされていないトップレベル宛ての
+/// 合成入力を破棄する。ここで成功とすると入力が失われたことが伝わらない。すべての
+/// 入力ツールで同じ型付きの拒否応答を使い、前面にするかどうかは利用側が明示的に選ぶ。
 fn unavailable_chromium_background(
     pid: u32,
     delivery: crate::input::delivery::DeliveryMode,
@@ -2316,6 +2500,10 @@ fn background_key(
 /// Screen-absolute center of a window (top-left from translate_coordinates plus
 /// half its geometry). Used to position the no-focus-steal scroll over the
 /// window's content. Blocking — call inside spawn_blocking.
+///
+/// ウィンドウ中心の画面絶対座標。translate_coordinates が返す左上の
+/// 座標に幅・高さの半分を足す。フォーカスを移さず、ウィンドウの内容の上に
+/// スクロールを配置するのに使う。同期処理なので spawn_blocking の中から呼ぶ。
 fn window_screen_center(xid: u64) -> anyhow::Result<(i32, i32)> {
     use x11rb::connection::Connection;
     use x11rb::protocol::xproto::ConnectionExt as _;
@@ -2634,6 +2822,8 @@ fn is_terminal_process(pid: u32) -> bool {
     // Canonical list lives in `crate::terminal::TERMINAL_PROCESS_NAMES`
     // — keeps the additive contract centralised. Adding a new terminal
     // here means appending one string in `crate::terminal`.
+    // 正式な端末一覧を `crate::terminal::TERMINAL_PROCESS_NAMES` にまとめ、端末を
+    // 追加する際は `crate::terminal` 内のリストに文字列を1つ加えるだけにする。
     match process_name(pid).as_deref() {
         Some(name) => crate::terminal::is_terminal_process_name(name),
         None => false,
@@ -2728,6 +2918,7 @@ fn inject_terminal_input(pid: u32, xid: u64, text: &str) -> anyhow::Result<bool>
 }
 
 // ── click ─────────────────────────────────────────────────────────────────────
+// クリック。
 
 pub struct ClickTool {
     state: Arc<ToolState>,
@@ -2759,6 +2950,9 @@ impl Tool for ClickTool {
                 // window/element clicks, omitted for windowless scope="desktop"),
                 // so it is NOT pinned in `required` — matches the click→[] canon
                 // in cua_driver_core::tool_schema.
+                // `pid` は条件付き必須で、実行時に検証する。ウィンドウ／要素のクリックでは必要だが、
+                // scope="desktop" でウィンドウを指定しない場合は省略する。スキーマの `required` に
+                // 固定しないことで、cua_driver_core::tool_schema が規定する click→[] と揃える。
                 "type":"object","required":[],"properties":{
                 "app_context": {"type":"boolean","description":"Use app-bound input with runtime-managed targeting."},
                     "session": cua_driver_core::tool_schema::session_schema(),
@@ -2791,6 +2985,10 @@ impl Tool for ClickTool {
         // desktop-scope click (the Linux peer of the Windows WindowFromPoint /
         // macOS global-HID path). The core registry has already enforced the
         // session policy; this branch validates the explicit action form.
+        // ウィンドウを指定しないデスクトップ対象の経路。pid と window_id がともになければ、
+        // x,y は画面全体の絶対ピクセル座標となる。Windows の WindowFromPoint や macOS の
+        // グローバル HID に相当する Linux のフォアグラウンド操作。セッションのポリシーは
+        // コアのレジストリが適用済みで、この分岐は明示された操作形式を検証する。
         let has_pid = args.get("pid").map(|v| !v.is_null()).unwrap_or(false);
         let has_window_id = args.get("window_id").map(|v| !v.is_null()).unwrap_or(false);
         let has_xy = args.get("x").map(|v| v.is_number()).unwrap_or(false)
@@ -2823,6 +3021,9 @@ impl Tool for ClickTool {
             // / Windows desktop paths already do this). Without it the overlay
             // sits idle elsewhere while only the real pointer warps, so a viewer
             // sees the cursor "click somewhere else."
+            // まずエージェントカーソルのオーバーレイをクリック位置まで移動する。macOS と Windows の
+            // デスクトップ経路に合わせる。この処理がないと、実ポインターだけが移動して
+            // オーバーレイは元の位置に残り、見ている人には違う場所をクリックしたように映る。
             overlay_glide_to_for(&cursor_id, sx as f64, sy as f64).await;
             let r = tokio::task::spawn_blocking(move || {
                 let modifier_refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
@@ -2838,6 +3039,8 @@ impl Tool for ClickTool {
             return match r {
                 // Screen-absolute click — never driver-verifiable (no
                 // read-back); the caller confirms via screenshot.
+                // 画面絶対座標でのクリックは読み戻しがないため、ドライバー側では
+                // 検証できない。呼び出し元がスクリーンショットで確認する。
                 Ok(Ok(())) => ToolResult::text(format!(
                     "✅ Sent screen-absolute click at ({sx},{sy}) (desktop scope)."
                 ))
@@ -2857,6 +3060,8 @@ impl Tool for ClickTool {
         let count = args.u64_or("count", 1) as usize;
         // Surface 5: reject unknown buttons so a typo can't silently fall through
         // to a left-click. Empty string keeps back-compat with old clients.
+        // Surface 5。ボタン名の入力ミスが黙って左クリックに変わらないよう、未知の
+        // 名前は拒否する。古いクライアントとの互換性のため空文字列は維持する。
         let button_str_raw = args.str_or("button", "left").to_lowercase();
         if !matches!(button_str_raw.as_str(), "" | "left" | "right" | "middle") {
             return ToolResult::error(format!(
@@ -2873,6 +3078,9 @@ impl Tool for ClickTool {
         // Surface 6: element_token / element_index precedence resolution.
         // We resolve before the legacy `opt_u64("element_index")` branch
         // so a token-only call (no integer arg) still takes the element path.
+        // Surface 6。element_token と element_index の優先順位を解決する。
+        // 従来の `opt_u64("element_index")` による分岐より先に処理し、
+        // 整数を渡さずトークンだけを指定した呼び出しも要素操作の経路に入れる。
         let element_token_arg = args.opt_str("element_token");
         let revision_identity_required = element_token_arg
             .as_deref()
@@ -2932,6 +3140,10 @@ impl Tool for ClickTool {
             // matching the coordinate path below and the macOS/Windows backends.
             // Previously perform_action ran inside this spawn_blocking, so the
             // app updated before the cursor visibly arrived.
+            // 要素の画面上の中心と所属するウィンドウを先に解決し、クリックが起きる前に
+            // エージェントカーソルが対象まで移動するようにする。下の座標指定経路や macOS・
+            // Windows の処理と揃える。以前はこの spawn_blocking 内で perform_action も
+            // 実行していたため、カーソルが到達する前に画面が更新されていた。
             let (xid, sx, sy) = tokio::task::spawn_blocking(move || -> (u64, f64, f64) {
                 let (cx, cy) = element_screen_center_exact(pid, idx, xid_hint, identity_for_center)
                     .unwrap_or((0.0, 0.0));
@@ -2961,6 +3173,8 @@ impl Tool for ClickTool {
 
             // Chromium can execute a genuine AT-SPI action without focus. Try
             // that route before applying its background synthetic-input gate.
+            // Chromium はフォーカスがなくても本来の AT-SPI アクションを実行できる。
+            // 合成入力のバックグラウンド制限を適用する前に、その経路を試す。
             let needs_pointer_focus = xid_hint
                 .and_then(|xid| element_cache.get_element_role(pid, xid, idx))
                 .is_some_and(|role| {
@@ -3018,6 +3232,8 @@ impl Tool for ClickTool {
             }
             // The AX route was unavailable. Fall back to a target-addressed
             // X11 event for toolkits that accept it.
+            // AX の経路を利用できなかったので、宛先指定の X11 イベントを
+            // 受け付けるツールキットではその経路を試す。
             let result = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
                 let (xid2, lx, ly) =
                     resolve_element_local_coords_exact(pid, idx, xid_hint, exact_identity.clone())?;
@@ -3028,6 +3244,10 @@ impl Tool for ClickTool {
                 // selectable rows) expose bounds but no AT-SPI Action and
                 // ignore a targeted XSendEvent; limiting XTest to modified
                 // clicks made those rows addressable but not selectable.
+                // X11 でフォアグラウンドを明示的に要求した場合は、通常のクリックでも実際の XTest 経路が
+                // 必要。一部のネイティブウィジェット（特に GTK の選択可能な行）は境界を
+                // 公開していても AT-SPI Action を持たず、宛先指定の XSendEvent を無視する。
+                // XTest を修飾キー付きクリックに限ると、こうした行を指定できても選択できない。
 
                 if delivery.is_foreground() {
                     crate::input::with_x11_foreground(xid2, 80, || {
@@ -3063,6 +3283,10 @@ impl Tool for ClickTool {
                 // the richer signal: a passive/role-mismatched AT-SPI actuation is
                 // a likely no-op (→ cross to vision/pixel), otherwise the dispatch
                 // was fine but unconfirmable.
+                // 要素をクリックしても読み戻しはないため、ドライバー側は verified:false とし、
+                // 呼び出し元がスクリーンショットで確認する。`effect` に、より詳しい状態を示す。
+                // 受動的な要素やロールに合わない AT-SPI 操作なら効果がなかった可能性が高く、
+                // ピクセル方式での確認対象となる。それ以外は配送できたが結果は検証できない。
                 Ok(Ok(())) => {
                     let structured = json!({
                         "path": "x11_pixel",
@@ -3082,6 +3306,7 @@ impl Tool for ClickTool {
         }
 
         // Coordinate-based path.
+        // 座標を指定する経路。
         let xid = match args.opt_u64("window_id") {
             Some(v) => v,
             None => return ToolResult::error("Provide either element_index or window_id + x/y."),
@@ -3131,6 +3356,9 @@ impl Tool for ClickTool {
         // delivery_mode: background (default) = no-focus-steal injection;
         // foreground = activate the target window (EWMH) first, then inject,
         // then restore prior active. Mirrors macOS/Windows.
+        // delivery_mode が既定の background ならフォーカスを奪わずに入力を送る。
+        // foreground では EWMH で対象ウィンドウをアクティブにしてから入力し、
+        // それまでのアクティブウィンドウを復元する。macOS・Windows と同じ。
         let result = tokio::task::spawn_blocking(move || -> anyhow::Result<&'static str> {
             let inject = |fg: bool| -> anyhow::Result<&'static str> {
                 if !fg && button == 1 && count == 1 && modifiers_for_task.is_empty() {
@@ -3219,6 +3447,8 @@ impl Tool for ClickTool {
             // A pixel/coordinate click is never driver-verifiable (no read-back) —
             // verified:false, effect:"unverifiable"; the caller confirms via
             // screenshot. path reports the rung taken.
+            // ピクセル座標によるクリックは読み戻せず、常に verified:false、effect:"unverifiable" と
+            // する。呼び出し元がスクリーンショットで確認する。path は採用した経路を示す。
             Ok(Ok(path)) => ToolResult::text(format!(
                 "✅ Clicked at ({x:.1}, {y:.1}) × {count} (delivery_mode={mode_label})."
             ))
@@ -3230,6 +3460,7 @@ impl Tool for ClickTool {
 }
 
 // ── px-focus helper (keyboard family) ───────────────────────────────────────
+// キーボード系操作のピクセル指定フォーカス用ヘルパー。
 
 /// px-focus for the keyboard family (type_text / press_key / hotkey): pixel-click
 /// at (x,y) to establish real renderer focus before a keystroke — the *element px
@@ -3241,6 +3472,15 @@ impl Tool for ClickTool {
 /// `window_id` is `u64` (the X11 XID / window id), and there is no `_session_id`
 /// field — the Linux ClickTool resolves the agent cursor from `session` /
 /// `cursor_id` only (`resolve_cursor_key`).
+///
+/// type_text、press_key、hotkey で使うピクセル指定の要素操作。キーを送る前に (x,y) を
+/// クリックし、レンダラーの実際のフォーカスを合わせる。ClickTool と同じ座標変換
+/// と delivery_mode を再利用するので、ピクセル指定のクリックと同じ点に届く。
+/// 成功は `Ok(())`。`Err(ToolResult)` の場合は呼び出し元もそこで処理を終える。
+///
+/// macOS の `tools::focus_by_pixel` に対応する。Linux では `pid` は `u32`、`window_id` は
+/// `u64`（X11 の XID／ウィンドウ ID）。`_session_id` フィールドはなく、ClickTool は
+/// `session` と `cursor_id` からだけエージェントカーソルを解決する（`resolve_cursor_key`）。
 async fn focus_by_pixel(
     state: &Arc<ToolState>,
     pid: u32,
@@ -3275,11 +3515,13 @@ async fn focus_by_pixel(
         )));
     }
     // Brief settle so the renderer registers focus before the keystrokes.
+    // レンダラーがフォーカスを認識してからキー入力を受けるよう、短い待ち時間を入れる。
     tokio::time::sleep(std::time::Duration::from_millis(120)).await;
     Ok(())
 }
 
 // ── type_text ─────────────────────────────────────────────────────────────────
+// テキスト入力。
 
 pub struct TypeTextTool {
     state: Arc<ToolState>,
@@ -3343,11 +3585,16 @@ impl Tool for TypeTextTool {
         };
         // Strip trailing agent-protocol closing tags — see
         // cua_driver_core::text_sanitize docs for rationale.
+        // 末尾に残ったエージェントプロトコルの閉じタグを取り除く。
+        // 理由は cua_driver_core::text_sanitize の説明を参照。
         let text = cua_driver_core::text_sanitize::strip_trailing_agent_protocol_tags(&text_raw)
             .into_owned();
         // Surface 6: resolve element_token / element_index for the
         // optional pre-typing focus glide below. The token also carries
         // the window_id when supplied so the caller can omit window_id.
+        // Surface 6。入力前に必要に応じて要素へフォーカスを移すため、
+        // element_token または element_index を解決する。トークンに
+        // は window_id も含まれるので、渡された場合は window_id 引数を省ける。
         let element_token_arg = args.opt_str("element_token");
         let revision_identity_required = element_token_arg
             .as_deref()
@@ -3375,6 +3622,7 @@ impl Tool for TypeTextTool {
         let xid_opt = args.opt_u64("window_id").or(resolved_window_id);
 
         // Resolve XID: use window_id if given, else first window for pid.
+        // XID の解決には指定された window_id を使い、なければ PID の最初のウィンドウを使う。
         let xid = match xid_opt {
             Some(x) => x,
             None => {
@@ -3454,6 +3702,10 @@ impl Tool for TypeTextTool {
         // can't, then fall through to the focused-element type path below (it
         // escalates AT-SPI → key events and lands once focused). Reuses ClickTool's
         // exact coordinate translation + delivery_mode.
+        // ピクセル指定の形式。element_index やトークンの代わりに x,y を渡し、欄をクリックし
+        // て AT-SPI では移せないレンダラーの実フォーカスを得る。そのあとはフォーカス中の
+        // 要素に入力する下の経路に進む。そこでは AT-SPI、キーイベントの順で試すので、
+        // フォーカスを得ていれば入力が届く。座標変換と delivery_mode は ClickTool と共用する。
         if let (Some(cx), Some(cy)) = (px, py) {
             if let Some(refusal) = unavailable_webkit_keyboard_background(pid, delivery) {
                 return refusal;
@@ -3475,6 +3727,8 @@ impl Tool for TypeTextTool {
             }
             // resolved_elem_idx stays None → the type path below writes to the now-
             // focused element via the background key / AT-SPI rung.
+            // resolved_elem_idx は None のままにし、下の入力処理がバックグラウンドの
+            // キーまたは AT-SPI 経由で、フォーカス済みの要素に書き込むようにする。
         }
 
         if resolved_elem_idx.is_some() {
@@ -3557,6 +3811,10 @@ impl Tool for TypeTextTool {
         // and WebKitGTK can acknowledge an accessibility write without
         // producing the renderer input event, so web embedders use real XTest
         // key events. Native toolkits keep their verifiable AT-SPI path below.
+        // foreground は呼び出し元がアクティブ化を明示的に許可したことを示す。
+        // Chromium や WebKitGTK ではアクセシビリティの書き込みを受け付けてもレンダラーの
+        // 入力イベントが発生しないため、Web を組み込んだアプリには XTest の実キーイベントを
+        // 使う。ネイティブツールキットには下の検証可能な AT-SPI 経路を維持する。
         if delivery.is_foreground()
             && (args.bool_or("app_context", false)
                 || resolved_elem_idx.is_some()
@@ -3646,6 +3904,7 @@ impl Tool for TypeTextTool {
         }
 
         // Try AT-SPI EditableText first (focus-free, works for Qt6/GTK4).
+        // まず AT-SPI EditableText を試す。フォーカスの移動が不要で、Qt6 や GTK4 でも動作する。
         let text_clone = text.clone();
         let app_bound = args.bool_or("app_context", false);
         let atspi_result = tokio::task::spawn_blocking(move || {
@@ -3662,6 +3921,9 @@ impl Tool for TypeTextTool {
                 // AT-SPI succeeded — focus-free typing worked (Qt6, GTK4, etc.)!
                 // Electron/Chromium can echo this write without the renderer
                 // observing it, so the confirm is suppressed there (mirrors macOS).
+                // AT-SPI に成功し、Qt6 や GTK4 などでフォーカスを移さず入力できた。
+                // Electron／Chromium ではレンダラーに届いていなくても同じ値が
+                // 返り得るため、macOS と同じく、この場合は入力確認済みと報告しない。
                 return type_text_ax_result(pid, text_len, "via AT-SPI");
             }
             Ok(Err(error)) if crate::atspi::native::input_was_dispatched(&error) => {
@@ -3691,6 +3953,7 @@ impl Tool for TypeTextTool {
             std::thread::sleep(std::time::Duration::from_millis(100));
 
             // Try AT-SPI again now that widgets should be exposed
+            // ウィジェットが公開されているはずなので、AT-SPI をもう一度試す。
             let result = if app_bound {
                 crate::atspi::native::type_into_focused_window(pid, xid, &text_clone2)
             } else {
@@ -3698,6 +3961,7 @@ impl Tool for TypeTextTool {
             };
 
             // Restore state with FocusOut
+            // FocusOut で状態を戻す。
             let restore = crate::input::send_focus_out(xid);
 
             Ok::<_, anyhow::Error>((result, restore))
@@ -3719,12 +3983,15 @@ impl Tool for TypeTextTool {
             Err(error) => return ToolResult::error(format!("AT-SPI typing task failed: {error}")),
             _ => {
                 // AT-SPI still didn't work. Fall back to X11 XSendEvent.
+                // AT-SPI がまだ機能しない場合は、X11 の XSendEvent を使う。
             }
         }
 
         if app_bound {
             // The legacy fallbacks search every editable or Tk interpreter.
             // App input must stay in its selected window; foreground XTest is the next rung.
+            // 従来の代替処理は編集可能な要素や Tk インタープリターをすべて検索する。アプリへの入力は
+            // 選択済みのウィンドウに限定する必要があるので、次に試すのはフォアグラウンドの XTest。
             return background_keyboard_refusal();
         }
 
@@ -3776,6 +4043,9 @@ impl Tool for TypeTextTool {
             // AT-SPI's boolean acknowledges the EditableText call; it is not a
             // fresh value readback. Keep the result unverifiable and apply the
             // stricter Chromium escalation where appropriate.
+            // AT-SPI の真偽値は EditableText 呼び出しの受理を示すだけで、
+            // 現在の値を読み戻した結果ではない。操作結果は検証不能のままと
+            // し、必要に応じて Chromium 用のより厳しい代替経路を提示する。
             Ok(Ok("ax")) => type_text_ax_result(
                 pid,
                 text_len,
@@ -3793,6 +4063,7 @@ impl Tool for TypeTextTool {
 }
 
 // ── press_key ─────────────────────────────────────────────────────────────────
+// キーを押す操作。
 
 pub struct PressKeyTool {
     state: Arc<ToolState>,
@@ -3862,6 +4133,10 @@ impl Tool for PressKeyTool {
         // window and exact child. Foreground delivery establishes child focus
         // inside the verified top-level activation transaction; background
         // XSendEvent retains the historical direct-window path.
+        // Surface 6。要素のトークン／インデックスから、所属するウィンドウと
+        // 正確な子要素の両方を解決する。フォアグラウンド配送では、トップレベルの
+        // アクティブ化を確認した一連の処理の中で子にフォーカスを合わせる。
+        // バックグラウンドの XSendEvent は、ウィンドウを直接指定する従来の経路を使う。
         let element_token_arg = args.opt_str("element_token");
         let revision_identity_required = element_token_arg
             .as_deref()
@@ -3929,6 +4204,10 @@ impl Tool for PressKeyTool {
         // Reuses click's translation + delivery_mode; after it, deliver via the plain
         // background path (the focus-click already handled fronting when fg). Pass x,y
         // (no element_index) for Chromium/Electron surfaces the AX path can't focus.
+        // ピクセル指定の形式では、最初にクリックでフォーカスを合わせ、選択した要素へキーを送る。
+        // クリックの座標変換と delivery_mode を再利用し、そのあとは通常のバックグラウンド経路で
+        // 配送する。フォアグラウンドの場合、前面化はフォーカス用のクリックが行う。AX で
+        // フォーカスできない Chromium／Electron の画面では、element_index の代わりに x,y を渡す。
         let delivery = crate::input::delivery::DeliveryMode::from_args(&args);
         if let Some(refusal) = mpx_keyboard_refusal(&args, delivery) {
             return refusal;
@@ -3982,6 +4261,9 @@ impl Tool for PressKeyTool {
         // Foreground delivery is one atomic activate-and-XTest transaction.
         // A preceding PX click establishes internal widget focus, but that
         // click restores the prior top-level before returning.
+        // フォアグラウンド配送は、アクティブ化と XTest を1つの不可分な処理として
+        // 行う。先にピクセル指定でクリックすればウィジェット内のフォーカスは
+        // 設定されるが、そのクリックは戻る前に元のトップレベルウィンドウを復元する。
         let deliver_fg = delivery.is_foreground();
         let identity_for_focus = exact_identity.clone();
         let session_for_key = resolve_cursor_key(&args);
@@ -4039,6 +4321,7 @@ impl Tool for PressKeyTool {
 }
 
 // ── hotkey ────────────────────────────────────────────────────────────────────
+// ホットキー。
 
 fn is_modifier(k: &str) -> bool {
     matches!(
@@ -4158,6 +4441,7 @@ impl Tool for HotkeyTool {
         };
 
         // Resolve XID: use window_id if given, else first window for pid.
+        // XID の解決には指定された window_id を使い、なければ PID の最初のウィンドウを使う。
         let xid = match xid_opt {
             Some(x) => x,
             None => {
@@ -4192,6 +4476,7 @@ impl Tool for HotkeyTool {
         };
 
         // Parse keys array (preferred) or fall back to legacy key+modifiers.
+        // 推奨形式の keys 配列を読み取り、なければ従来の key と modifiers を使う。
         let (key, mods) = if let Some(arr) = args.get("keys").and_then(|v| v.as_array()) {
             let keys: Vec<String> = arr
                 .iter()
@@ -4262,6 +4547,10 @@ impl Tool for HotkeyTool {
         // (e.g. Ctrl+V into a Chromium input). Reuses click's translation +
         // delivery_mode; after it, deliver the combo via the plain background path
         // (the focus-click already fronted when fg).
+        // ピクセル指定の形式ではクリックでフォーカスを合わせ、選択した欄にキーの
+        // 組み合わせを送る（Chromium の入力欄への Ctrl+V など）。クリックの
+        // 座標変換と delivery_mode を再利用し、以後は通常のバックグラウンド経路で
+        // 送る。フォアグラウンドの場合、対象の前面化は先のクリックで済んでいる。
         let px_target = {
             if let (Some(cx), Some(cy)) = (px, py) {
                 let from_zoom = args.bool_or("from_zoom", false);
@@ -4318,6 +4607,7 @@ impl Tool for HotkeyTool {
 }
 
 // ── set_value ─────────────────────────────────────────────────────────────────
+// 要素の値の設定。
 
 pub struct SetValueTool {
     _state: Arc<ToolState>,
@@ -4356,6 +4646,7 @@ impl Tool for SetValueTool {
             Err(e) => return e,
         };
         // Surface 6: element_token / element_index precedence resolution.
+        // Surface 6。element_token と element_index の優先順位を解決する。
         let element_token_arg = args.opt_str("element_token");
         let revision_identity_required = element_token_arg
             .as_deref()
@@ -4399,6 +4690,9 @@ impl Tool for SetValueTool {
         // value write gets the same visual feedback as a click — the viewer can
         // see *where* the agent is acting. No-op when the element bounds can't
         // be resolved or the overlay is disabled.
+        // 値を書き込む前に対象要素の位置でエージェントカーソルを
+        // 点滅させ、クリックと同じように操作位置が見えるようにする。
+        // 要素の境界が不明な場合やオーバーレイが無効な場合は何もしない。
         let identity_for_center = exact_identity.clone();
         if let Ok(Ok((sx, sy))) = tokio::task::spawn_blocking(move || {
             element_screen_center_exact(pid, idx, Some(xid), identity_for_center)
@@ -4548,6 +4842,7 @@ impl Tool for PerformSecondaryActionTool {
 }
 
 // ── scroll ────────────────────────────────────────────────────────────────────
+// スクロール。
 
 pub struct ScrollTool {
     _state: Arc<ToolState>,
@@ -4565,6 +4860,8 @@ impl Tool for ScrollTool {
                 // `pid` is conditionally required (validated in code), so only
                 // `direction` is pinned — matches the scroll→["direction"] canon
                 // in cua_driver_core::tool_schema.
+                // `pid` は条件付き必須で実行時に検証する。スキーマで必須にするのは `direction` だけ
+                // で、cua_driver_core::tool_schema の scroll→["direction"] の定義と揃える。
                 "type":"object","required":["direction"],"properties":{
                     "session": cua_driver_core::tool_schema::session_schema(),
                     "cursor_id":{"type":"string","description":"Optional multi-cursor instance id. Default: 'default'."},
@@ -4633,6 +4930,10 @@ impl Tool for ScrollTool {
         // element (X11 scroll buttons go to the window root), but the
         // token still needs to be accepted + validated so a stale
         // token surfaces an error instead of silently no-op'ing.
+        // Surface 6。element_token または element_index を解決する。現在の Linux の
+        // スクロール実装は実際には要素に事前フォーカスしない（X11 のスクロール用ボタンは
+        // ウィンドウルートに届く）。ただし古いトークンが何の効果もないまま通るの
+        // を防ぐため、トークン自体は受け付けて検証し、無効ならエラーを返す。
         let element_token_arg = args.opt_str("element_token");
         let revision_identity_required = element_token_arg
             .as_deref()
@@ -4657,6 +4958,7 @@ impl Tool for ScrollTool {
         };
 
         // Resolve XID: use window_id if given, else first window for pid.
+        // XID の解決には指定された window_id を使い、なければ PID の最初のウィンドウを使う。
         let xid = match xid_opt {
             Some(x) => x,
             None => {
@@ -4775,6 +5077,9 @@ impl Tool for ScrollTool {
         // fallback used (0, 0) in the window, which can report success while
         // Chromium/GTK routes the wheel to the toplevel instead of the
         // requested scroll region.
+        // 要素指定のスクロールは対象要素の上に届く必要がある。以前の代替処理は
+        // ウィンドウ内の (0,0) を使っており、成功を報告しながら Chromium／GTK が
+        // ホイールを指定領域でなくトップレベルに配送することがあった。
         let element_point = match &resolved {
             cua_driver_core::element_token::ResolvedElement::Element { element_index, .. } => {
                 let idx = *element_index;
@@ -4808,6 +5113,8 @@ impl Tool for ScrollTool {
 
         // X11 scroll buttons: 4=up, 5=down, 6=left, 7=right
         // Note: "page" scroll is still per-click on X11; send more ticks for page.
+        // X11 のスクロール用ボタンは 4 が上、5 が下、6 が左、7 が右。
+        // 「page」も X11 では1クリックずつのスクロールなので、送る刻み数を増やす。
         let button: u8 = match direction.as_str() {
             "up" => 4,
             "left" => 6,
@@ -4825,6 +5132,8 @@ impl Tool for ScrollTool {
         let result = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
             // foreground: activate the window, then scroll, then restore — for
             // surfaces that only route wheel events to the active window.
+            // フォアグラウンドではウィンドウをアクティブ化してからスクロールし、その後に元の
+            // 状態を復元する。アクティブウィンドウだけにホイールイベントが届く画面に対応する。
             let x11_scroll = || -> anyhow::Result<()> {
                 // X11: synthetic Button4-7 XSendEvents are dropped by XInput2
                 // toolkits (GTK never scrolls). On a real Xorg host, drive a real
@@ -4843,6 +5152,7 @@ impl Tool for ScrollTool {
                         let ticks = match button {
                             4 | 7 => amount as i32,
                             _ => -(amount as i32), // 5 (down) and 6 (left)
+                                                   // 5 は下、6 は左。
                         };
                         match crate::input::send_virtual_pointer_scroll(
                             &cursor_id_for_task,
@@ -4913,8 +5223,13 @@ impl Tool for ScrollTool {
 // the canonical screenshot path (it always returns a screenshot now); the
 // underlying capture machinery (XGetImage / `import` shell-out / etc.)
 // stays reachable through GetWindowStateTool.
+// `ScreenshotTool` と `ScreenshotCompatTool` は PR #1692 で削除された。
+// platform-windows/src/tools/impl_.rs の対応する注記を参照。スクリーンショットの
+// 標準経路は `get_window_state` で、現在は常に画像も返す。XGetImage や外部の
+// `import` の起動などの取得処理は GetWindowStateTool 経由で引き続き使える。
 
 // ── double_click ──────────────────────────────────────────────────────────────
+// ダブルクリック。
 
 pub struct DoubleClickTool {
     state: Arc<ToolState>,
@@ -4963,6 +5278,7 @@ impl Tool for DoubleClickTool {
             return refusal;
         }
         // Surface 6: element_token / element_index precedence.
+        // Surface 6。element_token と element_index の優先順位。
         let element_token_arg = args.opt_str("element_token");
         let revision_identity_required = element_token_arg
             .as_deref()
@@ -5147,6 +5463,7 @@ impl Tool for DoubleClickTool {
 }
 
 // ── right_click ───────────────────────────────────────────────────────────────
+// 右クリック。
 
 pub struct RightClickTool {
     state: Arc<ToolState>,
@@ -5196,6 +5513,7 @@ impl Tool for RightClickTool {
             return refusal;
         }
         // Surface 6: element_token / element_index precedence.
+        // Surface 6。element_token と element_index の優先順位。
         let element_token_arg = args.opt_str("element_token");
         let revision_identity_required = element_token_arg
             .as_deref()
@@ -5379,6 +5697,7 @@ impl Tool for RightClickTool {
 }
 
 // ── drag ─────────────────────────────────────────────────────────────────────
+// ドラッグ。
 
 pub struct DragTool {
     state: Arc<ToolState>,
@@ -5766,6 +6085,7 @@ impl Tool for DragTool {
 }
 
 // ── mouse_button_down / mouse_drag / mouse_button_up ────────────────────────
+// マウスボタンの押下・ドラッグ・解放。
 
 pub struct MouseButtonDownTool {
     state: Arc<ToolState>,
@@ -6290,6 +6610,8 @@ impl Tool for ParallelMouseDragTool {
             // Build the window-local waypoint path from one of: an explicit
             // `path` of [x,y] points, a function `fn` (y = f(x) sampled over
             // [x_from, x_to]), or a straight from→to segment.
+            // ウィンドウ内の経由点を、[x,y] の点を並べた `path`、区間 [x_from, x_to] で y = f(x) を
+            // サンプリングする関数 `fn`、または始点から終点への直線のいずれかから組み立てる。
             let is_fn = item.get("fn").and_then(|v| v.as_str()).is_some();
             let local: Vec<(f64, f64)> = if let Some(pts) =
                 item.get("path").and_then(|v| v.as_array())
@@ -6344,6 +6666,7 @@ impl Tool for ParallelMouseDragTool {
                 .unwrap_or(if is_fn { 1500 } else { 500 });
 
             // One translate gives the window origin; the path is a pure offset.
+            // 1回の座標変換でウィンドウの原点が得られる。経路にはそのオフセットを加えるだけでよい。
             let origin =
                 match tokio::task::spawn_blocking(move || window_local_to_screen(xid, 0.0, 0.0))
                     .await
@@ -6364,6 +6687,8 @@ impl Tool for ParallelMouseDragTool {
 
             // Default sub-step count scaled to path length (smooth glide),
             // overridable via `steps`.
+            // 滑らかに移動するよう、既定の補間ステップ数は
+            // 経路長に応じて決める。`steps` で変更できる。
             let total_len: f64 = path
                 .windows(2)
                 .map(|w| {
@@ -6474,6 +6799,7 @@ impl Tool for ParallelMouseDragTool {
 }
 
 // ── get_screen_size ───────────────────────────────────────────────────────────
+// 画面サイズの取得。
 
 pub struct GetScreenSizeTool;
 static GSS_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
@@ -6507,6 +6833,7 @@ impl Tool for GetScreenSizeTool {
         .await;
         match result {
             // Matches Swift text format 1:1.
+            // Swift のテキスト形式と完全に揃える。
             Ok(Ok((w, h, scale))) => {
                 ToolResult::text(format!("✅ Main display: {w}x{h} points @ {scale}x"))
                     .with_structured(json!({ "width": w, "height": h, "scale_factor": scale }))
@@ -6519,6 +6846,9 @@ impl Tool for GetScreenSizeTool {
 
 /// Read the true X11 root-window size in pixels: (width, height).
 /// Shared by `get_screen_size` and `get_desktop_state`.
+///
+/// X11 ルートウィンドウの実寸をピクセル単位の（幅、高さ）で読む。
+/// `get_screen_size` と `get_desktop_state` の両方から使う。
 fn x11_screen_size() -> anyhow::Result<(u32, u32)> {
     use x11rb::connection::Connection;
     use x11rb::rust_connection::RustConnection;
@@ -6536,6 +6866,11 @@ fn x11_screen_size() -> anyhow::Result<(u32, u32)> {
     // after the missing key collapses to None. Fail loudly with an
     // actionable, typed error instead (never emit a 0/null where the
     // client expects a usable int). See issue #2005.
+    // WSLg またはヘッドレスの XWayland では、X サーバーには接続できても、実際の出力が接続される
+    // までルート画面の寸法が 0 ピクセルと報告されることがある。ここで {width:0,height:0} を
+    // 返すとクライアントには成功と伝わり、スケーリング時にゼロ除算したり、欠落した
+    // キーが None となったまま `int(...)` に渡されたりする。使用可能な整数を期待する
+    // 利用側に 0 や null を渡さず、対処方法の分かる型付きエラーを返す（issue #2005）。
     if w == 0 || h == 0 {
         anyhow::bail!(
             "X11 connected but reports a 0x0 root screen — no usable \
@@ -6547,6 +6882,7 @@ fn x11_screen_size() -> anyhow::Result<(u32, u32)> {
 }
 
 // ── get_desktop_state ─────────────────────────────────────────────────────────
+// デスクトップ状態の取得。
 
 pub struct GetDesktopStateTool;
 static GDS_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
@@ -6577,10 +6913,13 @@ impl Tool for GetDesktopStateTool {
         let result = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
             // Vision-only: capture the FULL DISPLAY at native size. No downscale
             // so screen-absolute pixels land exactly.
+            // 画像専用の処理。画面の絶対ピクセル座標を正確に指定できるよう、
+            // ディスプレイ全体をネイティブ寸法で縮小せずにキャプチャする。
             let png = crate::capture::screenshot_display_bytes()?;
             let (shot_w, shot_h) = crate::capture::png_dimensions_pub(&png)?;
             let (screen_w, screen_h) = x11_screen_size()?;
             // Optional: write PNG to disk instead of returning base64.
+            // 必要なら base64 で返さず、PNG をディスクに書く。
             let written = if let Some(path) = out_file.as_deref() {
                 std::fs::write(path, &png)?;
                 Some(path.to_string())
@@ -6637,6 +6976,7 @@ impl Tool for GetDesktopStateTool {
 }
 
 // ── get_cursor_position ───────────────────────────────────────────────────────
+// カーソル座標の取得。
 
 pub struct GetCursorPositionTool;
 static GCP_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
@@ -6677,6 +7017,7 @@ impl Tool for GetCursorPositionTool {
         .await;
         match result {
             // Text format matches Swift `GetCursorPositionTool` 1:1.
+            // テキスト形式は Swift の `GetCursorPositionTool` と完全に揃える。
             Ok(Ok((x, y))) => ToolResult::text(format!("✅ Cursor at ({x}, {y})"))
                 .with_structured(json!({ "x": x, "y": y, "source": "x11" })),
             Ok(Err(e)) => ToolResult::error(e.to_string()),
@@ -6686,6 +7027,7 @@ impl Tool for GetCursorPositionTool {
 }
 
 // ── move_cursor ───────────────────────────────────────────────────────────────
+// カーソルの移動。
 
 pub struct MoveCursorTool {
     state: Arc<ToolState>,
@@ -6741,6 +7083,10 @@ impl Tool for MoveCursorTool {
         // overlay arrow settles to the natural macOS-style pose.
         // Use the acknowledged animation path so a first-ever move seeds and
         // displays the session cursor just as reliably as a coordinate click.
+        // 移動終了時は左上（45°）を向ける。Swift の `AgentCursor.animateAndWait(endAngleDegrees: 45)` と
+        // 同じ向きで、オーバーレイの矢印が自然な macOS 風の姿勢で落ち着く。
+        // 完了通知があるアニメーション経路を使い、セッションで初めての移動でも
+        // 座標クリックと同様にカーソルを初期化して表示できるようにする。
         crate::overlay::animate_cursor_to_for(cursor_id.clone(), x, y).await;
         ToolResult::text(format!(
             "Agent cursor '{cursor_id}' moved to ({x:.1}, {y:.1})."
@@ -6749,6 +7095,7 @@ impl Tool for MoveCursorTool {
 }
 
 // ── set_agent_cursor_enabled ──────────────────────────────────────────────────
+// エージェントカーソルの有効化／無効化。
 
 pub struct SetAgentCursorEnabledV2Tool {
     state: Arc<ToolState>,
@@ -6977,6 +7324,7 @@ fn canonical_cursor_def(name: &str) -> ToolDef {
 }
 
 // ── check_permissions ─────────────────────────────────────────────────────────
+// 権限の確認。
 
 pub struct CheckPermissionsTool;
 static PERMS_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
@@ -6996,6 +7344,7 @@ impl Tool for CheckPermissionsTool {
     }
     async fn invoke(&self, _args: Value) -> ToolResult {
         // Check X11 connectivity (required for window enumeration and input injection).
+        // ウィンドウの列挙と入力の送信に必要な X11 接続を確認する。
         let x11_ok = tokio::task::spawn_blocking(|| {
             x11rb::rust_connection::RustConnection::connect(None).is_ok()
         })
@@ -7006,6 +7355,9 @@ impl Tool for CheckPermissionsTool {
         // org.a11y.Bus actually answer on it?" — the previous env-var-or-
         // /run/user heuristic false-passed exactly the headless/container case
         // (/run/user exists, but no a11y bus → empty trees). Probe for real.
+        // AT-SPI は、セッションバスがあるだけでなく、その上で org.a11y.Bus が実際に応答するかを
+        // 確認する。従来の環境変数や /run/user を見る判定では、ヘッドレス／コンテナ環境で /run/user は
+        // 存在してもアクセシビリティバスがなく、ツリーが空になる場合にも成功していた。
         let dbus_address = std::env::var("DBUS_SESSION_BUS_ADDRESS").ok();
         let atspi_ok = tokio::task::spawn_blocking(crate::health_report::probe_a11y_bus)
             .await
@@ -7044,6 +7396,7 @@ impl Tool for CheckPermissionsTool {
 }
 
 // ── get_config ────────────────────────────────────────────────────────────────
+// 設定の取得。
 
 pub struct GetConfigTool {
     state: Arc<ToolState>,
@@ -7079,6 +7432,7 @@ impl Tool for GetConfigTool {
 }
 
 // ── set_config ────────────────────────────────────────────────────────────────
+// 設定の変更。
 
 pub struct SetConfigTool {
     state: Arc<ToolState>,
@@ -7127,6 +7481,9 @@ impl Tool for SetConfigTool {
         // Linux previously read only the legacy per-field keys below, so a
         // `{"key":"max_image_dimension","value":800}` write was silently
         // dropped (issue #1923). Dispatch on `key` to the same fields.
+        // Swift／macOS と Windows の利用側が送る {key, value} 形式。以前の Linux は下の
+        // 個別フィールドによる旧形式しか読まず、`{"key":"max_image_dimension","value":800}` の
+        // ような書き込みを黙って捨てていた（issue #1923）。`key` に応じて同じフィールドに振り分ける。
         if let (Some(key), Some(val)) =
             (args.get("key").and_then(|v| v.as_str()), args.get("value"))
         {
@@ -7180,6 +7537,7 @@ impl Tool for SetConfigTool {
             }
         }
         // Configuration field.
+        // 設定フィールド。
         if let Some(mode) = args.opt_str("capture_mode") {
             if let Err(e) =
                 pip_preview::write_config_key("capture_mode", Value::String(mode.clone()))
@@ -7235,6 +7593,7 @@ impl Tool for SetConfigTool {
 }
 
 // ── get_accessibility_tree ────────────────────────────────────────────────────
+// アクセシビリティツリーの取得。
 
 pub struct GetAccessibilityTreeTool;
 
@@ -7311,6 +7670,7 @@ impl Tool for GetAccessibilityTreeTool {
 }
 
 // ── zoom ──────────────────────────────────────────────────────────────────────
+// ズーム。
 
 pub struct ZoomTool {
     state: Arc<ToolState>,
@@ -7398,6 +7758,8 @@ impl Tool for ZoomTool {
                     is_error: None,
                     // Surface 7: `mime_type` mirrors the MCP image part's `mimeType`
                     // onto the structured payload (additive — `format` stays).
+                    // Surface 7。`mime_type` は MCP 画像パートの `mimeType` を
+                    // 構造化ペイロードにも載せるもの。追加フィールドなので `format` も維持する。
                     structured_content: Some(json!({
                         "width": w, "height": h, "format": "jpeg",
                         "mime_type": "image/jpeg"
@@ -7412,6 +7774,7 @@ impl Tool for ZoomTool {
 }
 
 // ── type_text_chars ───────────────────────────────────────────────────────────
+// 文字単位のテキスト入力。
 
 pub struct TypeTextCharsTool;
 static TYPE_CHARS_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
@@ -7447,6 +7810,8 @@ impl Tool for TypeTextCharsTool {
         };
         // Same trailing-protocol-tag scrub as TypeTextTool — see
         // cua_driver_core::text_sanitize for rationale.
+        // TypeTextTool と同じ方法で末尾のプロトコルタグを取り除く。
+        // 理由は cua_driver_core::text_sanitize の説明を参照。
         let text = cua_driver_core::text_sanitize::strip_trailing_agent_protocol_tags(&text_raw)
             .into_owned();
         let delay_ms = args.u64_or("delay_ms", 30);
@@ -7484,6 +7849,7 @@ impl Tool for TypeTextCharsTool {
 }
 
 // ── kill_app ──────────────────────────────────────────────────────────────────
+// アプリの強制終了。
 
 pub struct KillAppTool;
 static KILL_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
@@ -7559,6 +7925,7 @@ impl Tool for KillAppTool {
             }
         };
         // SAFETY: libc::kill is a thin syscall wrapper, no thread-safety concerns.
+        // libc::kill はシステムコールの薄いラッパーで、スレッドセーフの問題はない。
         let rc = unsafe { libc::kill(pid_i, libc::SIGKILL) };
         if rc == 0 {
             let exited = tokio::task::spawn_blocking(move || {
@@ -7599,6 +7966,7 @@ fn kill_app_stale_process_refusal(message: String) -> ToolResult {
 }
 
 // ── invoke_menu (Linux) ──────────────────────────────────────────────────────
+// Linux でのメニュー項目の実行。
 
 pub struct InvokeMenuTool;
 
@@ -7722,6 +8090,7 @@ impl Tool for InvokeMenuTool {
 }
 
 // ── set_window_frame (Linux) ─────────────────────────────────────────────────
+// Linux でのウィンドウ位置・寸法の設定。
 
 pub struct SetWindowFrameTool;
 
@@ -7857,6 +8226,7 @@ impl Tool for SetWindowFrameTool {
 }
 
 // ── bring_to_front (Linux) ───────────────────────────────────────────────────
+// Linux でのウィンドウの前面化。
 
 pub struct BringToFrontTool;
 
@@ -7896,6 +8266,7 @@ impl Tool for BringToFrontTool {
         let pid = args.u64_or("pid", 0) as u32;
 
         // X11: resolve the target xid (window_id, else first window for pid).
+        // X11 では対象の XID に window_id を使い、省略時は PID から得た最初のウィンドウを使う。
         let xid = match args.opt_u64("window_id") {
             Some(x) => x,
             None => {
@@ -7932,6 +8303,7 @@ impl Tool for BringToFrontTool {
 }
 
 // ── registry ─────────────────────────────────────────────────────────────────
+// ツールのレジストリ。
 
 pub fn build_registry(compat: bool) -> ToolRegistry {
     build_registry_with_provider(compat, None)
@@ -8181,6 +8553,9 @@ pub fn build_registry_with_provider(
     // `screenshot` removed - see the matching comment in
     // platform-windows/src/tools/impl_.rs::build_registry. Canonical
     // screenshot path is `get_window_state` (it always returns a screenshot now).
+    // `screenshot` は削除済み。platform-windows/src/tools/impl_.rs の
+    // build_registry にある対応するコメントを参照。現在スクリーンショットを
+    // 取得する標準の経路は `get_window_state` で、常に画像も返す。
     let _ = compat;
     register_native_tool(&mut r, Box::new(GetScreenSizeTool));
     register_native_tool(&mut r, Box::new(GetDesktopStateTool));
@@ -8209,6 +8584,9 @@ pub fn build_registry_with_provider(
     // `health_report` — single-call cross-platform driver diagnostics.
     // Stable schema_version="1" contract for downstream consumers. Linux skips
     // tcc_* and bundle_identity with "not applicable on Linux".
+    // `health_report` は1回の呼び出しでプラットフォーム共通のドライバー診断を
+    // 返す。利用側には安定した schema_version="1" の契約を提供する。
+    // Linux では tcc_* と bundle_identity を「not applicable on Linux」として省く。
     register_native_tool(
         &mut r,
         Box::new(cua_driver_core::health_report::HealthReportTool::new(
@@ -8236,9 +8614,13 @@ pub fn build_registry_with_provider(
     );
     // `type_text_chars` is a deprecated invoke-time alias for `type_text`.
     // Keep it out of tools/list, matching the macOS and Windows registries.
+    // `type_text_chars` は `type_text` の廃止予定の呼び出し時別名。
+    // macOS と Windows のレジストリと同じく tools/list には公開しない。
     let _: &TypeTextCharsTool = &TypeTextCharsTool;
     // Cross-platform `page` tool definition lives in mcp-server; Linux plugs
     // in its AT-SPI + CDP backend here.
+    // 複数プラットフォームで共通の `page` ツールの定義は mcp-server に
+    // あり、Linux はここで AT-SPI と CDP のバックエンドを接続する。
     register_native_tool(
         &mut r,
         Box::new(cua_driver_core::page::PageTool::new(Arc::new(
@@ -8266,6 +8648,10 @@ mod click_button_schema_tests {
     /// Surface 5: schema must advertise the three canonical button values and
     /// describe the back-compat default. Linux already routed button=middle/right
     /// pre-Surface-5; this freezes the schema shape so the contract can't drift.
+    ///
+    /// Surface 5。スキーマがボタンの3つの標準値と後方互換用の既定値を示すことを
+    /// 確認する。Linux は Surface 5 以前から button=middle/right を処理し
+    /// ていた。このテストでスキーマの形式を固定し、実装とのずれを防ぐ。
     #[test]
     fn schema_advertises_button_enum_and_description() {
         let tool = ClickTool {

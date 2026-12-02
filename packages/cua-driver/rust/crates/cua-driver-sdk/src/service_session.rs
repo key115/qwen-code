@@ -2,6 +2,11 @@
 //!
 //! The accepted service connection owns exactly one trusted session. Authority
 //! is never returned as a bearer value and cannot move to another connection.
+//!
+//! 明示したサービス用の、認証済みの接続に紐付いたセッションクライアント。
+//!
+//! サービスが受け付けた接続は、信頼済みのセッションをちょうど一つ所有する。
+//! 権限を bearer 値として返すことはなく、別の接続に移すこともできない。
 
 use crate::{DriverError, TrustedSessionOptions};
 use cua_driver_core::daemon::{DaemonClientKind, DaemonRequest, DaemonResponse};
@@ -202,6 +207,9 @@ impl ServiceSessionClient {
             // Replace both handles before presenting the credential. Dropping
             // the old client handles makes the daemon observe EOF and publish
             // the detachable lease on Unix sockets and Windows named pipes.
+            // 資格情報を提示する前に、両方のハンドルを置き換える。古いクライアントハンドルを
+            // 破棄すれば、Unix ソケットでも Windows 名前付きパイプでも、
+            // デーモン側で EOF を観測して切り離し可能なリースを公開できる。
             connection.reader = BufReader::new(stream);
             connection.writer = writer;
             let request = DaemonRequest {
@@ -470,6 +478,8 @@ mod tests {
             assert_eq!(call.method, "trusted_session_call");
             // Closing the accepted connection after reading the action leaves
             // its completion unknown to the client.
+            // 操作を読み込んだ後にサービスが接続を閉じると、
+            // クライアントからはその操作の完了結果が分からない。
         });
 
         let client = ServiceSessionClient::connect_and_bind(
@@ -527,11 +537,15 @@ mod tests {
                 let call: DaemonRequest = serde_json::from_str(&line).unwrap();
                 assert_eq!(call.method, "trusted_session_call");
                 // Drop without a response. The SDK must not retry this action.
+                // 応答せず接続を破棄する。SDK はこの操作を再試行してはならない。
             }
 
             // The reconnect can beat the daemon task that records EOF from the
             // previous connection. A transient unavailable response must keep
             // the single-use credential intact and retry on a fresh socket.
+            // 再接続が、前の接続の EOF を記録するデーモン側タスクより先に
+            // 進むことがある。一時的な利用不能応答では 1 回限りの
+            // 資格情報を消費せず、新しいソケットで再試行する必要がある。
             {
                 let (stream, _) = listener.accept().unwrap();
                 let mut reader = BufReader::new(stream.try_clone().unwrap());

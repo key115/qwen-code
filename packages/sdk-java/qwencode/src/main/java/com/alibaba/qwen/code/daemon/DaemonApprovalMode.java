@@ -1,6 +1,6 @@
 package com.alibaba.qwen.code.daemon;
 
-/** Approval modes accepted by the current daemon session API. */
+/** Approval modes accepted by the current daemon session API. （現行のデーモンセッション API が受け付ける承認モード。） */
 public enum DaemonApprovalMode {
     PLAN("plan"),
     DEFAULT("default"),

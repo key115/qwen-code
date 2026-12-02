@@ -6,6 +6,7 @@ import com.alibaba.fastjson2.JSON;
 public class EnumTest {
     public static void main(String[] args) {
         // Test PlanEntryStatus enum
+        // PlanEntryStatus 列挙型をテストする。
         PlanEntryStatus status = PlanEntryStatus.PENDING;
         String json = JSON.toJSONString(status);
         System.out.println("JSON output: " + json);

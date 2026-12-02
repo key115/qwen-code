@@ -16,6 +16,7 @@ import {
 /**
  * Maps internal key names to user-friendly display names.
  */
+// 内部のキー名を人が読みやすい表示名に対応付ける。
 const KEY_NAME_MAP: Record<string, string> = {
   enter: 'Enter',
   escape: 'Esc',
@@ -70,6 +71,7 @@ const MODIFIER_MAPS: Record<string, ModifierMap> = {
 /**
  * Formats a single KeyBinding into a human-readable string (e.g., "Ctrl+C").
  */
+// 一つの KeyBinding を Ctrl+C などの読みやすい文字列に整形する。
 export function formatKeyBinding(
   binding: KeyBinding,
   platform?: string,
@@ -96,6 +98,7 @@ export function formatKeyBinding(
 /**
  * Formats the primary keybinding for a command.
  */
+// コマンドの主なキー割り当てを整形する。
 export function formatCommand(
   command: Command,
   config: KeyBindingConfig = defaultKeyBindingConfig,
@@ -107,6 +110,7 @@ export function formatCommand(
   }
 
   // Use the first binding as the primary one for display
+  // 表示用には最初の割り当てを主なものとして使う。
   return formatKeyBinding(bindings[0], platform);
 }
 
@@ -115,6 +119,9 @@ export function formatCommand(
  * Filters out platform-irrelevant bindings (e.g. cmd bindings on Windows).
  * Useful when showing alternative bindings (e.g. "Ctrl+V / Alt+V").
  */
+// コマンドのキー割り当てを区切り文字でつないで整形する。
+// Windows での Cmd など、その OS に無関係な割り当ては省く。
+// Ctrl+V / Alt+V のように代替の操作を表示するときに使う。
 export function formatCommandAll(
   command: Command,
   config: KeyBindingConfig = defaultKeyBindingConfig,
@@ -141,9 +148,15 @@ export function formatCommandAll(
     // Showing "Cmd+V" misleads users into thinking it works for
     // application-level paste (e.g. image paste), when in reality
     // the terminal handles Cmd+V as its own text paste.
+    // 表示上はすべての環境で Cmd/Super の割り当てを省く。
+    // macOS の Cmd と Linux/Windows の Super/Win は通常 OS や端末が処理し、アプリにキーイベントとして届かない。
+    // Super を符号化できるのは Kitty キーボードプロトコルだけで、その場合も確実ではない。
+    // Cmd+V を表示すると画像の貼り付けなどをアプリが処理できるように見えるが、実際には端末自身のテキスト貼り付けとして処理される。
     if (b.cmd) return false;
     // On macOS, skip alt-only bindings when a ctrl sibling exists
     // (prefer showing Ctrl+V over Option+V)
+    // macOS で Ctrl を使う同等の割り当てがある場合、Alt だけを修飾キーとする方は表示しない。
+    // たとえば Option+V より Ctrl+V を優先する。
     if (
       activePlatform === 'darwin' &&
       b.alt &&

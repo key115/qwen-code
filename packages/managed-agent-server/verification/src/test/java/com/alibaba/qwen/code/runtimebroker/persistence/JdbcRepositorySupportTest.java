@@ -22,6 +22,8 @@ class JdbcRepositorySupportTest {
                 managed.getScope(), null, managed.getProvisionerKind());
         // The de-hash replaces the legacy SHA-256 scope/request keys with
         // canonical references; identity separation must still hold.
+        // ハッシュの廃止に伴い、旧来の SHA-256 のスコープ・要求キーを正規参照に置き換えても、異なる識別
+        // 情報は引き続き分離する必要がある。
         String scopeRef = JdbcRepositorySupport.scopeKey(managed.getScope());
         assertTrue(scopeRef.startsWith("v1|"));
         assertEquals(scopeRef, JdbcRepositorySupport.scopeKey(managed.getScope()));

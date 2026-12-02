@@ -19,6 +19,10 @@ describe('goalToolResultProvenance', () => {
   it('stamps an ordinary tool result with the permit that asked for it', () => {
     // Without the stamp the catalog derives no provenance at all, so the
     // result cannot become the `external_fact` a completion is proved with.
+    //
+    // 日本語
+    // 印がなければ、カタログは出所を求められません。
+    // 結果は、完了の証明に使う `external_fact` になりません。
     expect(
       goalToolResultProvenance({
         name: 'run_shell_command',
@@ -39,6 +43,10 @@ describe('goalToolResultProvenance', () => {
     (name) => {
       // Excluded from the catalog on purpose: a Goal that cited its own reads
       // as proof would be arguing in a circle.
+      //
+      // 日本語
+      // 意図的にカタログから除外します。ゴールが自身の読み取り結果を
+      // 証明として参照すると、根拠が循環するためです。
       expect(goalToolResultProvenance({ name, goalContext: permit })).toEqual({
         goalContext: permit,
         provenance: 'goal_runtime',
@@ -52,6 +60,13 @@ describe('goalToolResultProvenance', () => {
     // ordinary tool result it would enter the verifier's catalog as an
     // `external_fact` (a schema dump cited as proof about the world) and
     // count toward the finishing turn's evidence-bearing results.
+    //
+    // 日本語
+    // ゴールのツールは既定で遅延公開のため、完了のターンは先に
+    // `tool_search select:` で update_goal を検出します。これを通常のツール結果として記録すると、
+    // 検証者のカタログに `external_fact` として入り、スキーマを表示しただけの出力が
+    // 外部の事実の証拠として使われます。
+    // 完了のターンで記録した証拠のあるツール結果の件数にも加わります。
     expect(
       goalToolResultProvenance(
         {
@@ -76,6 +91,9 @@ describe('goalToolResultProvenance', () => {
 
   it('keeps keyword and non-Goal discovery as evidence during a Goal turn', () => {
     // Without a complete Goal-only result, discovery stays external evidence.
+    //
+    // 日本語
+    // ゴールのツールだけを含む完全な結果でなければ、検出の結果は外部の証拠のままです。
     expect(
       goalToolResultProvenance({
         name: ToolNames.TOOL_SEARCH,
@@ -115,6 +133,12 @@ describe('goalToolResultProvenance', () => {
       // the bridge executes these as get_goal / update_goal; the exclusion
       // must follow the same identity or the result lands in the evidence
       // catalog as an ordinary external_fact.
+      //
+      // 日本語
+      // resolveDeferredToolCall は大文字と小文字を区別せず対象名を照合します。
+      // ブリッジはこれらを get_goal または update_goal として実行します。
+      // 除外時も同じ識別を使う必要があります。そうしなければ結果が
+      // 通常の external_fact として証拠カタログに入ります。
       expect(
         goalToolResultProvenance({
           name: ToolNames.TOOL_CALL,
@@ -187,6 +211,11 @@ describe('goalToolResultProvenance', () => {
       // A rendered human reply inside the wrapper's own output -- the text a
       // content-sniffing edit would key on. Only the `tool_search` branch may
       // read it; these eight must classify by invocation identity alone.
+      //
+      // 日本語
+      // ラッパー自身の出力に含まれる、人の返答を描画したテキストです。
+      // 内容を推測する変更なら、このテキストを根拠にします。これを読めるのは
+      // `tool_search` の分岐だけです。この8つは呼び出したツールの識別情報だけで分類します。
       expect(
         goalToolResultProvenance({ ...request, goalContext: permit }, [
           {
@@ -248,6 +277,10 @@ describe('codeModeToolResultStamp', () => {
   it('marks a nested Code Mode result as the recording subtype', () => {
     // The expectation keeps the bare literal: building it from the helper
     // would make the assertion tautological.
+    //
+    // 日本語
+    // 期待値はリテラルのままにします。ヘルパーで期待値を組み立てると、
+    // 検証が同じものを比べるだけになるためです。
     expect(codeModeToolResultStamp()).toEqual({
       subtype: 'code_mode_tool_result',
     });

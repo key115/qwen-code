@@ -9,6 +9,16 @@
 //! The page-tool tests cover CDP discovery and a DOM round-trip together.
 //! WebView2 can expose its listener before its first page target is ready, so
 //! the driver must tolerate a briefly empty `/json` response.
+//!
+//! CuaTestHarness.WebView（WPF と WebView2）および CuaTestHarness.Electron を
+//! 対象とした統合テスト。両方が同じ `tests/fixtures/shared/web/index.html` を
+//! 読み込むため、Chromium ベースの二つのホストで同じ `page` ツールの操作を検証できる。
+//!
+//! 上記の Cargo コマンドで実行する。
+//!
+//! page ツールのテストでは、CDP の接続先の検出と DOM とのやり取りをまとめて検証する。
+//! WebView2 は最初のページターゲットの準備前に接続を受け付け始めることがあるので、
+//! ドライバーは `/json` がしばらく空の応答を返しても処理を続けられる必要がある。
 
 #![cfg(target_os = "windows")]
 
@@ -28,6 +38,7 @@ use cua_driver_testkit::{
 };
 
 // ── workspace paths ──────────────────────────────────────────────────────────
+// ワークスペースのパス
 
 fn webview_exe() -> PathBuf {
     if let Ok(p) = std::env::var("HARNESS_WEBVIEW_EXE") {
@@ -49,6 +60,7 @@ fn electron_exe() -> PathBuf {
 }
 
 // ── shared session helper ────────────────────────────────────────────────────
+// 共通のセッション補助関数
 
 fn allocate_loopback_port() -> u16 {
     let listener =
@@ -89,6 +101,10 @@ fn wait_for_page_text(
 /// Launch the harness exe + a cua-driver child with `CUA_DRIVER_CDP_PORT`
 /// pointing at the harness's CDP endpoint. Polls list_windows until the
 /// host's window appears.
+///
+/// ハーネスの実行ファイルと cua-driver の子プロセスを起動し、
+/// `CUA_DRIVER_CDP_PORT` でハーネスの CDP 接続先を指定する。
+/// ホストのウィンドウが現れるまで list_windows を繰り返し呼ぶ。
 fn run_web_case<F>(toolkit: &str, action: &str, host_exe: PathBuf, title_substr: &str, f: F)
 where
     F: FnOnce(i64, u64, &mut McpDriver),
@@ -149,6 +165,9 @@ fn run_web_case_with_preparation<P, F>(
         // WebView2's first CoreWebView2Environment creation can exceed 12s on a
         // cold hosted runner. Keep polling the externally visible ready title;
         // process exit and the final deadline still fail closed.
+        // ホスト型ランナーのコールドスタート時は、WebView2 が最初の CoreWebView2Environment を
+        // 作成するのに 12 秒以上かかることがある。準備完了を示すウィンドウタイトルを外から
+        // 確認できるまでポーリングし、プロセスが終了した場合や最終期限に達した場合は失敗とする。
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
         let mut observed_titles = Vec::new();
         let (wid, _) = 'ready: loop {
@@ -297,6 +316,7 @@ fn wait_for_journal_text(journal: &FixtureJournal, id: &str, expected: &str) {
 }
 
 // ── WebView2 page tool ──────────────────────────────────────────────────────
+// WebView2 の page ツール
 
 #[test]
 #[ignore]
@@ -394,6 +414,10 @@ fn harness_webview_page_tool() {
     // CoreWebView2EnvironmentOptions.AdditionalBrowserArguments.
     // Combined with the `/json` Content-Length fix in mcp-server/src/cdp.rs,
     // the page tool now reaches WebView2's DOM via CDP just like Electron.
+    // CoreWebView2EnvironmentOptions.AdditionalBrowserArguments を通じて
+    // WebView2 が CDP を公開する機能の回帰テスト。mcp-server/src/cdp.rs
+    // で `/json` の Content-Length の処理も修正したことで、page ツールは
+    // Electron と同様に CDP 経由で WebView2 の DOM にアクセスできる。
     run_web_case(
         "webview2",
         "page_roundtrip",
@@ -410,6 +434,7 @@ fn harness_webview_page_tool() {
             );
 
             // click_element via DOM selector + counter readback.
+            // DOM セレクターで click_element を実行し、カウンターの値を読み戻す。
             let _ = driver.call(
                 "page",
                 serde_json::json!({
@@ -430,6 +455,7 @@ fn harness_webview_page_tool() {
 }
 
 // ── Electron page tool ───────────────────────────────────────────────────────
+// Electron の page ツール
 
 #[test]
 #[ignore]
@@ -437,6 +463,9 @@ fn harness_electron_page_tool() {
     // Regression guard for the CDP /json discovery fix (parse
     // Content-Length / Transfer-Encoding instead of read_to_end).
     // cua-driver's page tool now reaches Electron's CDP successfully.
+    // CDP の /json による接続先検出を検証する回帰テスト。read_to_end に
+    // 頼らず Content-Length または Transfer-Encoding を解析する修正により、
+    // cua-driver の page ツールは Electron の CDP に接続できる。
     run_web_case(
         "electron",
         "page_execute",
@@ -444,6 +473,7 @@ fn harness_electron_page_tool() {
         "CuaTestHarness Electron",
         |pid, wid, driver| {
             // 1. execute_javascript via CDP.
+            // 1. CDP 経由で execute_javascript を実行する。
             let marker = driver.call("page", serde_json::json!({
             "pid": pid, "window_id": wid, "action": "execute_javascript",
             "javascript": "document.querySelector('[data-cua-id=\"page-marker\"]').textContent"
@@ -456,6 +486,8 @@ fn harness_electron_page_tool() {
             // 2. Increment counter via direct execute_javascript (the
             //    click_element path has a separate probe-JSON-parsing gap
             //    documented below — track separately).
+            // 2. execute_javascript を直接使ってカウンターを増やす。click_element には
+            // 確認用 JSON の解析に関する別の問題があるため、下に記載して別途追跡する。
             let click = driver.call(
                 "page",
                 serde_json::json!({
@@ -489,6 +521,15 @@ fn harness_electron_page_tool() {
 /// `from_str` happily parses a JSON-string into a `Value::String`, so the
 /// inner-decode branch never ran and `parsed.get("vx")` returned None.
 /// Fix: match on Value::String and re-decode explicitly.
+///
+/// page.click_element の二重エンコードを修正した回帰テスト。
+///
+/// 以前は確認用 JavaScript に対する CDP の runtime.evaluate 応答が、
+/// 実際の `{vx,vy,...}` オブジェクトを JSON エンコードした文字列として返っていた。
+/// page ツールの `serde_json::from_str(&probe_json).or_else(...)` は解析エラー時に
+/// だけ内側の値をデコードするが、`from_str` は JSON 文字列を `Value::String` として
+/// 正常に解析するため、この分岐に入らず `parsed.get("vx")` が None を返し
+/// ていた。修正後は Value::String を判別し、明示的にもう一度デコードする。
 #[test]
 #[ignore]
 fn harness_electron_click_element() {
@@ -506,6 +547,7 @@ fn harness_electron_click_element() {
                 }),
             );
             // Prefer the tool text; fall back to a JSON-RPC error message.
+            // ツールが返したテキストを優先し、なければ JSON-RPC のエラーメッセージを使う。
             let text = if resp.text().is_empty() {
                 resp.raw["error"]["message"]
                     .as_str()
@@ -519,6 +561,7 @@ fn harness_electron_click_element() {
                 "click_element probe parse regressed: {text:?}"
             );
             // Verify the click actually fired in the DOM.
+            // DOM で実際にクリックが発生したことを確認する。
             wait_for_page_text(
                 driver,
                 pid,

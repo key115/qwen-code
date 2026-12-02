@@ -606,6 +606,9 @@ class HostedHarnessClientTest {
             // the old peer at the shared mutation channel, the attachment
             // included — the same rule detachSession's generation arm
             // follows.
+            // 世代交代を確認した時点で、共有の変更チャネルは以前の相手に
+            // 対応するローカル記録をすべて破棄する。アタッチの記録も含む。
+            // detachSession が世代交代を処理するときと同じ規則である。
             boolean retires = confirmed || !sameBoot;
             assertEquals(!retires, retires
                     ? laterHeartbeats.await(200, TimeUnit.MILLISECONDS)
@@ -670,6 +673,8 @@ class HostedHarnessClientTest {
                             .leaseDuration(Duration.ofSeconds(45)).build()));
             if (replacement) {
                 // A completed old prompt permits the replacement's new prompt before the old detach returns.
+                // 以前のプロンプトが完了すれば、以前のデタッチ処理が
+                // 戻る前でも、交代後の側は新しいプロンプトを送れる。
                 server.createContext("/session/" + SESSION_ID + "/status", exchange -> {
                     exchange.getResponseHeaders().set(HostedHarnessClient.BOOT_ID_HEADER, BOOT_ID);
                     sendJson(exchange, 200, "{\"sessionId\":\"" + SESSION_ID + "\",\"hasActivePrompt\":" + (calls.get() >= 2) + "}", false);
@@ -829,11 +834,14 @@ class HostedHarnessClientTest {
                     "authority", Map.of("operationId", "close-2", "claimGeneration", 3));
             assertEquals("close-2", client.settleLifecycle(session, request).get("operationId"));
             // The loop revision shell/3 is a public Shell on lifecycle v2 too.
+            // ループに対応したリビジョン shell/3 は、ライフサイクル v2 でも公開 Shell として扱う。
             var shell3 = new java.util.LinkedHashMap<>(request);
             shell3.put("toolProfile", "hosted-workspace-shell/3");
             assertEquals("close-2", client.settleLifecycle(session, shell3).get("operationId"));
             // The fixed-interval revision shell/4 settles on the same arm; a
             // dropped allowlist entry would refuse it before the mutation sends.
+            // 固定間隔に対応したリビジョン shell/4 も同じ経路で確定する。
+            // 許可リストから項目が欠けていれば、変更要求を送る前に拒否される。
             var shell4 = new java.util.LinkedHashMap<>(request);
             shell4.put("toolProfile", "hosted-workspace-shell/4");
             assertEquals("close-2", client.settleLifecycle(session, shell4).get("operationId"));
@@ -843,6 +851,8 @@ class HostedHarnessClientTest {
             wrongPhase.set(true);
             // The Harness answered 200 with a mismatched receipt: a
             // post-answer failure, not a pre-send protocol refusal.
+            // Harness は 200 を返したが、受領記録の内容が一致しない。送信前の
+            // プロトコル検査による拒否とは区別して、応答後の失敗として扱う。
             assertThrows(HostedHarnessSettleAnsweredException.class, () -> client.settleLifecycle(session, request));
             var unsupported = new java.util.LinkedHashMap<>(request);
             unsupported.put("toolProfile", "hosted-workspace-shell/2");
@@ -1097,6 +1107,8 @@ class HostedHarnessClientTest {
                 });
         // The busy-turn probe gets a real answer: the Harness reports the
         // first prompt still running, so the second is refused.
+        // ターンの使用状況を調べる問い合わせに Harness が応答する。
+        // 最初のプロンプトをまだ実行中なので、2 番目は拒否される。
         server.createContext("/session/" + SESSION_ID + "/status",
                 exchange -> sendSessionJson(exchange, 200,
                         "{\"sessionId\":\"" + SESSION_ID
@@ -1236,11 +1248,14 @@ class HostedHarnessClientTest {
                             List.of(block)))
                     .build();
             // The Harness may still run the earlier prompt: refused.
+            // Harness が以前のプロンプトをまだ実行している可能性があるので拒否する。
             assertThrows(DaemonException.class,
                     () -> client.submitTurn(next));
             assertEquals(1, promptCalls.get());
             // Once the Harness reports nothing running, the stale entry no
             // longer pins the Session.
+            // 実行中のプロンプトがないと Harness が報告すると、
+            // 古い記録はセッションを占有しなくなる。
             harnessActive.set(false);
             assertEquals(SECOND_PROMPT_ID,
                     client.submitTurn(next).getPromptId());
@@ -1254,6 +1269,11 @@ class HostedHarnessClientTest {
     // no second prompt is submitted. Letting the probe's
     // DaemonHttpException escape would map to a terminal Turn failure for a
     // prompt that was never submitted (review round 7, R7-2).
+    // Harness が状態照会を拒否した場合、ここでは Harness 側のセッションがすでに
+    // 消えている。安全側に倒して既存の記録を保持する。次のターンにはディスパッチャーが
+    // 再試行する通常の使用中エラー DaemonException を返し、2 番目のプロンプトを
+    // 送信しない。照会時の DaemonHttpException をそのまま伝えると、一度も送信し
+    // ていないプロンプトでターンが終端失敗として扱われる（第 7 回レビュー、R7-2）。
     @Test
     void aRefusedStatusProbeKeepsTheRetryableBusyTurnRefusal() {
         createSessionRoute();
@@ -1292,6 +1312,9 @@ class HostedHarnessClientTest {
     // The same fail-closed shape for a probe that answers 200 without the
     // hasActivePrompt field: the malformed read must surface as the
     // retryable busy-turn refusal, not as a DaemonProtocolException.
+    // 状態照会が 200 を返しても hasActivePrompt フィールドを欠く場合は、
+    // 同様に安全側に倒す。不正な応答は DaemonProtocolException では
+    // なく、再試行可能なターン使用中の拒否として伝える。
     @Test
     void aShapelessStatusProbeKeepsTheRetryableBusyTurnRefusal() {
         createSessionRoute();
@@ -1329,6 +1352,8 @@ class HostedHarnessClientTest {
     // A generation change the busy-turn probe observes propagates as
     // itself, so the dispatcher adopts the new generation instead of
     // retrying a busy refusal against the dead one.
+    // ターンの使用状況の照会で検出した世代交代は、そのまま世代交代として伝える。
+    // ディスパッチャーは終了した世代に対して使用中の拒否を再試行せず、新しい世代に切り替える。
     @Test
     void aBusyTurnProbeSurfacesAGenerationChange() {
         createSessionRoute();
@@ -1365,6 +1390,9 @@ class HostedHarnessClientTest {
     // A vetoed submission opens no send attempt on the entry that vetoes
     // it, so it leaves that entry's send clock alone: an idle status read
     // in flight across the veto still clears the marker when it lands.
+    // ローカルで拒否された送信は、拒否の根拠にした記録に対して
+    // 送信試行を開始しない。その記録の送信時計も進まないので、拒否を
+    // またいで進行していた状態照会がアイドルを返せばマーカーを消せる。
     @Test
     void aVetoedSubmitLeavesAnInFlightIdleReadAbleToClear() throws Exception {
         createSessionRoute();
@@ -1390,6 +1418,8 @@ class HostedHarnessClientTest {
                     // The first read parks and answers idle; the vetoed
                     // submit's own probe and any later one see a running
                     // prompt.
+                    // 最初の照会だけを待機させてアイドルを返す。拒否された送信が
+                    // 自身で行う照会とそれ以降の照会には、プロンプト実行中と答える。
                     boolean first = statusCalls.incrementAndGet() == 1;
                     if (first) {
                         parked.countDown();
@@ -1632,6 +1662,9 @@ class HostedHarnessClientTest {
     // re-attach omits it, and only an explicit cancellation takeover adds
     // the field — anything else would let the daemon mint a canned
     // CANCELLED record for a wait whose owner could still exist (Arm B).
+    // キャンセルフラグは独立したフィールドで送る。単に受動的に再アタッチするときは省略し、
+    // キャンセルを明示的に引き継ぐときだけ付ける。これ以外で付けると、待機処理の所有者が
+    // 残っている可能性があるのにデーモンが定型の CANCELLED 記録を作れてしまう（分岐 B）。
     @Test
     void carriesTheCancellationTakeoverFlagOnlyOnTheCancellationLoad() {
         AtomicReference<String> loadBody = new AtomicReference<>();
@@ -1657,6 +1690,9 @@ class HostedHarnessClientTest {
     // #13753 I2: the child Workspace capability describes the host, so it
     // rides every create and load, survives the lifecycle copy, and is
     // absent unless the control plane serves child Workspaces.
+    // #13753 I2。子 Workspace の機能情報はホストの能力を示す。作成時と
+    // 読み込み時のすべての要求に含め、ライフサイクル情報のコピーにも引き継ぐ。
+    // コントロールプレーンが子 Workspace を提供しない場合は含めない。
     @Test
     void carriesTheChildWorkspaceCapabilityOnlyWhenEnabled() {
         CreateHarnessSession.Builder create = CreateHarnessSession.builder()
@@ -1682,6 +1718,8 @@ class HostedHarnessClientTest {
 
     // #13753 I3: the snapshot capability rides beside the child Workspace
     // one, through every copy, and never alone.
+    // #13753 I3。スナップショットの機能情報は、すべてのコピーを通じて
+    // 子 Workspace の機能情報と一緒に引き継ぎ、単独では渡さない。
     @Test
     void carriesTheSnapshotCapabilityOnlyBesideChildWorkspaces() {
         CreateHarnessSession.Builder create = CreateHarnessSession.builder()
@@ -1705,6 +1743,9 @@ class HostedHarnessClientTest {
                 .toJson().get("childSnapshots"));
         // #13905 (item 40): restating child Workspaces keeps the snapshot
         // capability; only turning them off drops it, for good.
+        // #13905（項目 40）。子 Workspace を有効のまま再指定しても
+        // スナップショットの機能情報は保持する。子 Workspace を無効に
+        // した場合だけこの情報が失われ、再び有効にしても戻らない。
         assertEquals(Boolean.TRUE, enabled.withChildWorkspaces(true).toJson().get("childSnapshots"));
         assertEquals(Boolean.TRUE, enabled.forLifecycle("op-1", 3).withChildWorkspaces(true)
                 .toJson().get("childSnapshots"));
@@ -1774,6 +1815,8 @@ class HostedHarnessClientTest {
             assertEquals("await_agent", recovery.getPhase());
             // Every wait run is observable through the relay ledger, so the
             // predicates the coordinator gates on hold for this phase.
+            // 待機対象のすべての実行を中継台帳から観測できるので、
+            // この段階ではコーディネーターが判定に使う条件が成立する。
             assertFalse(recovery.hasUnknownOutcome());
             assertTrue(recovery.isContinuationReady());
             assertTrue(recovery.isCancellationReady());
@@ -1794,6 +1837,9 @@ class HostedHarnessClientTest {
         // keeps the same floor so an empty wait never readies a continuation
         // or a cancellation — the daemon's no-results guard would error the
         // turn instead of failing loudly at admission.
+        // 通信形式のパーサーは実行数を 1～1024 件に制限している。判定側でも同じ下限を
+        // 設け、空の待機を継続やキャンセルの準備完了とみなさない。下限がなければ受付時に
+        // 異常を通知できず、結果が空の場合のデーモン側の検査でターンがエラーになる。
         HarnessRuntimeRecovery recovery = new HarnessRuntimeRecovery(
                 "await_agent", "checkpoint-4", "activation-4", List.of());
         assertFalse(recovery.isContinuationReady());
@@ -1805,6 +1851,9 @@ class HostedHarnessClientTest {
         // A wait run the relay can no longer observe reports unknown: the
         // all-known conjunct must keep the gates shut, or the coordinator
         // would re-enter a wait it cannot observe (R1-15).
+        // 中継側で観測できなくなった待機対象の実行は不明と報告される。
+        // すべて既知であるという条件を満たさない限り処理を進めない。
+        // そうしないとコーディネーターは観測できない待機に再び入る（R1-15）。
         HarnessRuntimeRecovery recovery = new HarnessRuntimeRecovery(
                 "await_agent", "checkpoint-4", "activation-4", List.of(
                         new HarnessRuntimeExecutionRecovery("call-1", "agent",
@@ -1880,6 +1929,8 @@ class HostedHarnessClientTest {
 
             // A terminally fenced record keeps its distinction: the report
             // parses, and the coordinator may drive the cancellation over it.
+            // 終端でフェンスされた記録は、ほかの記録と区別したまま扱う。報告は
+            // 解析でき、コーディネーターはこの記録があってもキャンセルを進められる。
             assertNotNull(recovery);
             assertEquals("await_runtime", recovery.getPhase());
             assertFalse(recovery.hasUnknownOutcome());
@@ -2128,6 +2179,8 @@ class HostedHarnessClientTest {
                 assertTrue(scheduler.entered.await(5, TimeUnit.SECONDS));
                 // The attachment is visible, but its scheduled future has not
                 // been published. Deletion must still retire the eventual task.
+                // アタッチ情報はすでに見えるが、スケジュールされた処理の Future はまだ公開されていない。
+                // この時点で削除した場合も、後から登録されるタスクを終了させる必要がある。
                 client.closeSession(SESSION_ID);
                 scheduler.release.countDown();
                 creating.get(5, TimeUnit.SECONDS);
@@ -2397,6 +2450,8 @@ class HostedHarnessClientTest {
     void rejectsAKnownOutcomeWithoutStatus() {
         // F1: a "known" outcome without its status must fail at the
         // constructor instead of NPE-ing later in isContinuationReady().
+        // F1。「既知」の結果にステータスがない場合は、後の isContinuationReady()
+        // で NullPointerException になる前にコンストラクターで検出する。
         assertThrows(NullPointerException.class,
                 () -> new HarnessRuntimeExecutionRecovery("call-1", "tool",
                         "execution-1", "runtime-1", null, "known", null));
@@ -2407,6 +2462,8 @@ class HostedHarnessClientTest {
         // R1-6: the digest is the wire dedup key, so equal content must
         // hash identically no matter the map implementation or insertion
         // order; the constant pins the sorted-key canonical form.
+        // R1-6。ダイジェストは通信上の重複排除キーである。Map の実装や挿入順にかかわらず、
+        // 内容が等しければ同じハッシュ値になる。定数との比較で、キーをソートした正規形を検証する。
         Map<String, Object> insertionOrdered = new LinkedHashMap<>();
         insertionOrdered.put("type", "text");
         insertionOrdered.put("text", "hello");
@@ -2430,6 +2487,11 @@ class HostedHarnessClientTest {
         // first, while the canonical wire form (and the digest) is text-
         // first — the two assertions are only simultaneously satisfiable
         // when toJson() emits exactly what was hashed.
+        // Hosted ルートは受信した prompt メンバーのバイト列からダイジェストを再計算する
+        // ため、送信時の表現とハッシュ対象の表現が一致しなければならない。addText なら
+        // 順序の違いを確実に検証できる。元のブロックは type が先頭だが、正規化した
+        // 通信形式とダイジェストの計算では text が先頭になる。両方のアサーションが
+        // 成立するのは、toJson() がハッシュ対象と同じ内容を出力するときだけである。
         SubmitHarnessTurn turn = SubmitHarnessTurn.builder()
                 .session(new HarnessSessionRef(SESSION_ID, CLIENT_ID,
                         BOOT_ID, "/workspace", null, null, null))
@@ -2448,6 +2510,9 @@ class HostedHarnessClientTest {
         // R1-2: a 409 rejects this promptId definitively, so no terminal
         // event can ever clear a marker keyed by it; it must be dropped
         // and surfaced as PromptAlreadyActiveException.
+        // R1-2。409 はこの promptId の確定的な拒否を意味するため、
+        // この ID をキーとするマーカーを消す終端イベントは届かない。
+        // マーカーを破棄し、PromptAlreadyActiveException を呼び出し側に伝える。
         createSessionRoute();
         AtomicInteger promptCalls = new AtomicInteger();
         server.createContext("/session/" + SESSION_ID + "/prompt",
@@ -2480,6 +2545,7 @@ class HostedHarnessClientTest {
                             .build()));
             // The wire refusal carries its status and machine-readable
             // code through to the caller.
+            // 通信先からの拒否は、ステータスと機械可読なコードを保って呼び出し側に届く。
             assertEquals(409, conflict.getStatusCode());
             assertEquals("hosted_turn_active", conflict.getCode());
             PromptReceipt receipt = client.submitTurn(
@@ -2502,6 +2568,8 @@ class HostedHarnessClientTest {
         // The 409 vocabulary is wider than a turn conflict: a refusal
         // emitted because the session is closing must surface its own
         // code, not the conflict's.
+        // 409 はターンの競合以外にも使われる。セッションが終了処理中の
+        // ために拒否されたときは、その理由に対応するコードを伝える。
         createSessionRoute();
         server.createContext("/session/" + SESSION_ID + "/prompt",
                 exchange -> sendSessionJson(exchange, 409,
@@ -2564,6 +2632,8 @@ class HostedHarnessClientTest {
                     refusal.getCode());
             // The retained marker still owns the session: a different
             // identity is vetoed locally and never reaches the wire.
+            // 保持されたマーカーが引き続きセッションを占有するため、別の
+            // 識別子による送信はローカルで拒否され、通信先には届かない。
             DaemonException veto = assertThrows(DaemonException.class,
                     () -> client.submitTurn(SubmitHarnessTurn.builder()
                             .session(session)
@@ -2622,6 +2692,8 @@ class HostedHarnessClientTest {
             assertEquals(413, refusal.getStatusCode());
             // The retained entry still owns the session: a different
             // identity is vetoed locally.
+            // 保持された記録が引き続きセッションを占有するため、
+            // 別の識別子による送信はローカルで拒否される。
             DaemonException veto = assertThrows(DaemonException.class,
                     () -> client.submitTurn(SubmitHarnessTurn.builder()
                             .session(session)
@@ -2646,6 +2718,11 @@ class HostedHarnessClientTest {
         // admitted, so the marker this call owns is released and a
         // different identity still reaches the wire. The unfenced twin
         // covers a refusal produced before the middleware.
+        // 確定的な拒否のうち、フェンスの検査を通過した場合を扱う。フェンシング
+        // 用ミドルウェアを通った 409 以外の 4xx（ここではルート自身の本文検証が
+        // 返す 400）は、この送信が受け付けられなかったことを示す。そのため、この
+        // 呼び出しが所有するマーカーを解放し、別の識別子による送信は通信先に届く。
+        // フェンスを通らない対のテストでは、ミドルウェアより前で生成される拒否を扱う。
         createSessionRoute();
         AtomicInteger promptCalls = new AtomicInteger();
         server.createContext("/session/" + SESSION_ID + "/prompt",
@@ -2678,6 +2755,7 @@ class HostedHarnessClientTest {
                             .build()));
             assertEquals(400, refusal.getStatusCode());
             // The released marker must not veto a different identity.
+            // 解放されたマーカーによって別の識別子が拒否されてはならない。
             PromptReceipt receipt = client.submitTurn(
                     SubmitHarnessTurn.builder()
                             .session(session)
@@ -2698,6 +2776,8 @@ class HostedHarnessClientTest {
         // R1-4: hasActivePrompt:false describes the moment the server
         // evaluated it; it must not delete a different prompt identity
         // registered while the status request was in flight.
+        // R1-4。hasActivePrompt:false が示すのはサーバーが判定した瞬間の状態であり、
+        // 状態照会が戻るまでの間に登録された別のプロンプトの識別子を削除してはならない。
         createSessionRoute();
         AtomicInteger promptCalls = new AtomicInteger();
         server.createContext("/session/" + SESSION_ID + "/prompt",
@@ -2721,6 +2801,7 @@ class HostedHarnessClientTest {
                 exchange -> {
                     // Only the stale read parks; a busy-turn probe answers
                     // at once.
+                    // 待機するのは古い読み取りだけで、ターンの使用状況の照会にはすぐに答える。
                     if (statusCalls.incrementAndGet() == 1) {
                         statusEntered.countDown();
                         try {
@@ -2758,6 +2839,7 @@ class HostedHarnessClientTest {
                 assertTrue(statusEntered.await(5, TimeUnit.SECONDS));
                 // Inside the status round trip: P1's terminal event clears
                 // its entry and P2 registers.
+                // 状態照会の往復中に P1 の終端イベントが自身の記録を消し、P2 が登録される。
                 try (HarnessEventStream stream = client.streamEvents(
                         StreamHarnessEvents.builder()
                                 .session(session)
@@ -2787,6 +2869,10 @@ class HostedHarnessClientTest {
             // as it would: the busy-turn probe in the veto below reads that
             // live answer, so only a marker the earlier read wrongly
             // cleared lets the different identity through.
+            // 古いスナップショットで消せるのは P1 の記録だけである。登録中の識別子は P2 の
+            // ままなので、3 番目はクライアント側で拒否する。これ以降、Harness は実運用時と同じく、
+            // 受け付けたプロンプトが実行中だと報告する。下の拒否判定で行う使用状況の照会ではその時点の
+            // 応答を読むため、別の識別子が通るのは以前の読み取りが誤ってマーカーを消した場合だけである。
             harnessActive.set(true);
             assertThrows(DaemonException.class,
                     () -> client.submitTurn(SubmitHarnessTurn.builder()
@@ -2813,6 +2899,9 @@ class HostedHarnessClientTest {
         // admission and must not clear that submission's marker. Nothing
         // would restore a cleared marker, so the local one-turn veto would
         // be gone for the rest of the turn.
+        // 状態照会への応答が表すのはサーバーが評価した時点の状態である。プロンプトの POST が進行中に
+        // 返した応答は受付よりも古いので、その送信のマーカーを消してはならない。いったん消した
+        // マーカーは復元されず、ターンの残り期間はローカルの 1 ターン制限が働かなくなる。
         createSessionRoute();
         CountDownLatch sawPrompt = new CountDownLatch(1);
         CountDownLatch answerPrompt = new CountDownLatch(1);
@@ -2861,6 +2950,8 @@ class HostedHarnessClientTest {
                 assertTrue(sawPrompt.await(5, TimeUnit.SECONDS));
                 // The POST is parked server-side; the status answer
                 // (hasActivePrompt:false) evaluates before the admission.
+                // POST はサーバー側で待機中で、状態照会の
+                // 判定（hasActivePrompt:false）は受付よりも先に行われる。
                 client.getStatus(session);
                 answerPrompt.countDown();
                 submission.get(10, TimeUnit.SECONDS);
@@ -2871,6 +2962,11 @@ class HostedHarnessClientTest {
                 // as it would: the busy-turn probe in the veto below reads that
                 // live answer, so only a marker the earlier read wrongly
                 // cleared lets the different identity through.
+                // 進行中だった送信は状態照会の応答より後に受け付けられた。そのマーカーは
+                // 残っていなければならず、別の識別子はローカルで拒否されて通信先には届かない。
+                // これ以降、Harness は実運用時と同じく、受け付けたプロンプトが実行中だと
+                // 報告する。下の拒否判定で行う使用状況の照会ではその時点の応答を読むため、
+                // 別の識別子が通るのは以前の読み取りが誤ってマーカーを消した場合だけである。
                 harnessActive.set(true);
                 DaemonException veto = assertThrows(DaemonException.class,
                         () -> client.submitTurn(SubmitHarnessTurn.builder()
@@ -2902,6 +2998,12 @@ class HostedHarnessClientTest {
         // so the read snapshots the same ActivePrompt instance the map
         // holds (ActivePrompt has no equals/hashCode; remove(key, value)
         // matches only the identical instance).
+        // R4-7。observedSettled 条件が成立する場合の対照試験。マーカーを所有する送信が
+        // 決着した後の状態照会で、サーバーにアクティブなプロンプトがないと分かれば、
+        // マーカーを消せる。これは成否不明のまま保持した記録を回収する唯一の経路である。
+        // 送信呼び出しが完全に戻ってから状態を照会するので、照会が記録する ActivePrompt は
+        // マップ内と同じインスタンスになる。ActivePrompt は equals と hashCode を
+        // 定義せず、remove(key, value) はまったく同じインスタンスにだけ一致する。
         createSessionRoute();
         AtomicInteger promptCalls = new AtomicInteger();
         server.createContext("/session/" + SESSION_ID + "/prompt",
@@ -2933,6 +3035,7 @@ class HostedHarnessClientTest {
             assertFalse(client.getStatus(session).hasActivePrompt());
             // The cleared marker must not veto a different identity: the
             // second submission is admitted and reaches the wire.
+            // マーカーの削除後は別の識別子が拒否されず、2 番目の送信が受け付けられて通信先に届く。
             PromptReceipt receipt = client.submitTurn(
                     SubmitHarnessTurn.builder()
                             .session(session)
@@ -2955,6 +3058,10 @@ class HostedHarnessClientTest {
         // Clearing it would forget which prompt the running turn belongs
         // to, fail the local one-turn veto open, and hand the route a
         // spurious hosted_turn_active conflict against a healthy session.
+        // 状態照会後の判定で !active を確認する条件。ターンがまだ実行中
+        // という応答なら、決着済みのマーカーも保持する。消すと、実行中の
+        // ターンに対応するプロンプトを忘れ、ローカルの 1 ターン制限が働かず、
+        // 正常なセッションなのにルートで余計な hosted_turn_active の競合が返る。
         createSessionRoute();
         AtomicInteger promptCalls = new AtomicInteger();
         server.createContext("/session/" + SESSION_ID + "/prompt",
@@ -2978,6 +3085,8 @@ class HostedHarnessClientTest {
             // The submission settles (202 through the success path) before
             // the status read starts, so observedSettled alone would let
             // the clear through if !active were dropped.
+            // 送信は状態照会を始める前に成功経路の 202 で決着する。!active の
+            // 条件がなければ、observedSettled だけでマーカーを消せてしまう。
             assertNotNull(client.submitTurn(SubmitHarnessTurn.builder()
                     .session(session)
                     .promptId(PROMPT_ID)
@@ -2988,6 +3097,8 @@ class HostedHarnessClientTest {
             assertTrue(client.getStatus(session).hasActivePrompt());
             // The marker survives: a different identity is still vetoed
             // locally and never reaches the wire.
+            // マーカーは残るため、別の識別子による送信は
+            // 引き続きローカルで拒否され、通信先には届かない。
             DaemonException veto = assertThrows(DaemonException.class,
                     () -> client.submitTurn(SubmitHarnessTurn.builder()
                             .session(session)
@@ -3010,6 +3121,9 @@ class HostedHarnessClientTest {
         // retry's concluded send must settle the REGISTERED marker — the
         // entry the map holds — not the retry's own orphan candidate, or
         // no later status read can ever clear it.
+        // 最初の送信が進行中でも、同じ識別子で再試行した送信が決着したら、
+        // マップに登録されているマーカーにその結果を反映する。再試行で
+        // 作った未登録の候補に反映しても、以後の状態照会でマーカーを消せなくなる。
         createSessionRoute();
         CountDownLatch sawFirst = new CountDownLatch(1);
         CountDownLatch releaseFirst = new CountDownLatch(1);
@@ -3062,14 +3176,19 @@ class HostedHarnessClientTest {
             assertTrue(sawFirst.await(5, TimeUnit.SECONDS));
             // Same promptId and digest: the retry registers nothing and
             // its 202 settles the first call's entry.
+            // promptId とダイジェストが同じため、再試行では何も
+            // 登録しない。その 202 応答で最初の呼び出しの記録が決着する。
             assertNotNull(client.submitTurn(first));
             // The owning submission is still parked, so the status read
             // can clear the marker only if the retry settled the instance
             // the map holds.
+            // 元の送信はまだ待機中なので、状態照会がマーカーを消せるのは、
+            // 再試行がマップ内のインスタンスに決着を記録した場合だけである。
             assertFalse(client.getStatus(session).hasActivePrompt());
             releaseFirst.countDown();
             assertNull(inFlight.get(5, TimeUnit.SECONDS));
             // The cleared marker must not veto a different identity.
+            // 削除済みのマーカーが別の識別子を拒否してはならない。
             PromptReceipt receipt = client.submitTurn(
                     SubmitHarnessTurn.builder()
                             .session(session)
@@ -3093,6 +3212,10 @@ class HostedHarnessClientTest {
     // on the wire (e.g. a mixed-version takeover where the journal is newer
     // than this reader) must surface the code to the caller; a failure
     // without a recognizable code stays outcome-unknown.
+    // Issue #13320。読み込みが安全側に倒して拒否され、その理由が機械可読なコードで
+    // 届いたら、呼び出し側にもコードを伝える。たとえば異なるバージョン間で
+    // 引き継いだ際、ジャーナルが読み取り側より新しい場合が該当する。
+    // 認識可能なコードを伴わない失敗は、引き続き成否不明とする。
     @Test
     void namedLoadRefusalSurfacesItsMachineReadableCode() {
         AtomicInteger loadCalls = new AtomicInteger();
@@ -3101,6 +3224,8 @@ class HostedHarnessClientTest {
                     loadCalls.incrementAndGet();
                     // error and code deliberately differ, so the assertion
                     // proves which field is read.
+                    // どちらのフィールドを読んだかアサーションで判別できるよう、
+                    // error と code に意図的に異なる値を設定する。
                     sendJson(exchange, 503, "{\"error\":\"session open"
                             + " failed\",\"code\":\"managed_session_open_"
                             + "failed\"}", true);
@@ -3126,6 +3251,8 @@ class HostedHarnessClientTest {
     void aBootHeaderlessSessionCreationIsOutcomeUnknown() {
         // R1-5: a response that never passed the fencing middleware (for
         // example a gateway 502 page) cannot prove the POST did not run.
+        // R1-5。フェンシング用ミドルウェアを一度も通っていない応答（ゲートウェイ
+        // の 502 ページなど）からは、POST が実行されなかったと断定できない。
         AtomicInteger sessions = new AtomicInteger();
         server.createContext("/session", exchange -> {
             if (sessions.incrementAndGet() == 1) {
@@ -3197,6 +3324,7 @@ class HostedHarnessClientTest {
     @Test
     void codelessLoadFailureStaysOutcomeUnknown() {
         // An intermediary 503 carries no refusal envelope at all.
+        // 中継機器が返す 503 には拒否を表すメッセージが含まれない。
         server.createContext("/session/" + SESSION_ID + "/load",
                 exchange -> sendJson(exchange, 503, "Service Unavailable",
                         true));
@@ -3227,6 +3355,8 @@ class HostedHarnessClientTest {
     void closeByRefTreatsAnAbsentHarnessSessionAsClosed() throws Exception {
         // R1-3: a definitive 404 means the session is already gone, so the
         // local attachment and its heartbeat timer must be torn down.
+        // R1-3。確定的な 404 はセッションがすでに消えていることを示すので、
+        // ローカルのアタッチ情報とハートビートタイマーを破棄する。
         createSessionRoute();
         AtomicInteger heartbeats = new AtomicInteger();
         server.createContext("/session/" + SESSION_ID + "/heartbeat",
@@ -3270,6 +3400,8 @@ class HostedHarnessClientTest {
         // A gateway-shaped 502 on the private DELETE channel is
         // outcome-unknown: the attachment and its heartbeat survive
         // (definitive answers are the only ones that retire it).
+        // 専用の DELETE チャネルにゲートウェイ由来とみられる 502 が返った場合は成否不明と
+        // する。アタッチ情報とハートビートは維持し、確定的な応答を得たときだけ破棄する。
         createSessionRoute();
         AtomicInteger heartbeats = new AtomicInteger();
         server.createContext("/session/" + SESSION_ID + "/heartbeat",
@@ -3306,6 +3438,7 @@ class HostedHarnessClientTest {
     @Test
     void detachingAnAbsentSessionStopsTheHeartbeat() throws Exception {
         // R1-46: same definitive-404 tolerance as closeSession(ref).
+        // R1-46。closeSession(ref) と同じく、確定的な 404 は許容する。
         createSessionRoute();
         AtomicInteger heartbeats = new AtomicInteger();
         server.createContext("/session/" + SESSION_ID + "/heartbeat",
@@ -3348,6 +3481,8 @@ class HostedHarnessClientTest {
     void snapshotDeliversTheIdlessFrameThenLiveEvents() {
         // R1-47: the daemon answers ?snapshot=1 with an id-less synthetic
         // session_snapshot frame; the shared parser must accept it.
+        // R1-47。デーモンは ?snapshot=1 に対し、ID を持たない合成の
+        // session_snapshot フレームを返す。共通パーサーはこれを受け入れる必要がある。
         createSessionRoute();
         AtomicReference<String> query = new AtomicReference<>();
         server.createContext("/session/" + SESSION_ID + "/events",
@@ -3383,6 +3518,8 @@ class HostedHarnessClientTest {
     void streamEventsFencesAndResumesFromTheRefsWatermark() {
         // R1-44: a caller that omits the resume pair still gets the epoch
         // fence and the Last-Event-ID cursor from the session ref.
+        // R1-44。呼び出し側が再開用の 2 項目を省略しても、セッション
+        // 参照から epoch のフェンスと Last-Event-ID カーソルを取得する。
         server.createContext("/session/" + SESSION_ID + "/load",
                 exchange -> sendSessionJson(exchange, 200,
                         sessionJsonWithResultsReadyRuntimeRecovery()
@@ -3431,6 +3568,9 @@ class HostedHarnessClientTest {
         // The fallback half is only half the contract: an explicitly
         // supplied cursor/epoch must beat the ref's watermark, or the
         // coordinator's advancing per-turn cursor is silently discarded.
+        // 参照から補うのは仕様の一面にすぎない。カーソルと epoch が
+        // 明示されていれば参照のウォーターマークよりも優先する。そうしないと
+        // コーディネーターがターンごとに進めたカーソルが黙って破棄される。
         server.createContext("/session/" + SESSION_ID + "/load",
                 exchange -> sendSessionJson(exchange, 200,
                         sessionJsonWithResultsReadyRuntimeRecovery()
@@ -3472,6 +3612,9 @@ class HostedHarnessClientTest {
         // (HarnessCoordinator passes exactly 0 for a turn row without a
         // recorded watermark), so it must not be replaced by the ref's
         // watermark.
+        // 明示指定のカーソル 0 は、先頭からの再生を意味する。
+        // ウォーターマークが未記録のターン行には HarnessCoordinator が
+        // 実際に 0 を渡すので、参照のウォーターマークで置き換えてはならない。
         server.createContext("/session/" + SESSION_ID + "/load",
                 exchange -> sendSessionJson(exchange, 200,
                         sessionJsonWithResultsReadyRuntimeRecovery()
@@ -3511,6 +3654,9 @@ class HostedHarnessClientTest {
         // Harness's own answer, so it surfaces as the protocol failure it
         // is rather than a DaemonHttpException consumers key terminal
         // verdicts on.
+        // R5-4。専用の closeSession チャネルは変更チャネルと同じ規則で応答を分類する。フェンスを
+        // 通らずに返った真正な 4xx はルート到達前の拒否だが、Harness 自身の応答ではない。
+        // 利用側が終端判定に使う DaemonHttpException にはせず、プロトコルエラーとして伝える。
         createSessionRoute();
         server.createContext("/session/" + SESSION_ID,
                 exchange -> sendJson(exchange, 413,
@@ -3529,6 +3675,8 @@ class HostedHarnessClientTest {
         // R1-1: close() must not park behind a next() that is blocked in
         // the socket read; aborting works out of band and the consumer
         // fails with DaemonTransportException.
+        // R1-1。ソケット読み取りでブロックした next() の終了を close() が待ち続けては
+        // ならない。中止処理は別経路で機能し、利用側には DaemonTransportException が返る。
         createSessionRoute();
         CountDownLatch headersSent = new CountDownLatch(1);
         CountDownLatch release = new CountDownLatch(1);
@@ -3583,6 +3731,8 @@ class HostedHarnessClientTest {
         // R1-43: a peer that stops writing without closing must not park
         // the consumer forever; the idle watchdog closes the stream and
         // next() reports the idle timeout.
+        // R1-43。相手が接続を閉じずに書き込みを止めても、利用側が永久に待機しないようにする。
+        // 無通信監視タイマーがストリームを閉じ、next() が無通信タイムアウトを報告する。
         advertiseEventKeepalive();
         createSessionRoute();
         CountDownLatch headersSent = new CountDownLatch(1);
@@ -3622,6 +3772,8 @@ class HostedHarnessClientTest {
                 assertEquals("turn_complete", first.getType());
                 // The typed outcome tells a coordinator a silent peer from
                 // a reset socket or a server that ended the stream.
+                // コーディネーターは結果の型から、相手が無通信になった場合、ソケットが
+                // リセットされた場合、サーバーがストリームを終了した場合を区別できる。
                 HostedHarnessStreamIdleException failure = assertThrows(
                         HostedHarnessStreamIdleException.class,
                         () -> assertTimeoutPreemptively(
@@ -3633,6 +3785,8 @@ class HostedHarnessClientTest {
                 // A caller arriving after the out-of-band abort gets the
                 // same DaemonException-family signal from the closed
                 // guard, not the caller-initiated IllegalStateException.
+                // 別経路での中止後に呼び出した側にも、閉鎖済みの検査から同じ DaemonException 系の
+                // エラーを返す。呼び出し側自身が閉じたときの IllegalStateException とは区別する。
                 HostedHarnessStreamIdleException late = assertThrows(
                         HostedHarnessStreamIdleException.class, stream::next);
                 assertTrue(late.getMessage().contains("idle timeout"),
@@ -3651,6 +3805,10 @@ class HostedHarnessClientTest {
         // IllegalStateException on every release floor, and no DELETE ever
         // reaches the wire. The terminated-executor saturated classification
         // is pinned separately by aTerminatedHttpExecutorReleasesTheOwnedMarker.
+        // closeSession(String) にも他のすべての公開入口と同じ ensureOpen() の検査が
+        // ある。閉じたクライアントの挙動は JVM に依存せず、どの対応バージョンでも
+        // IllegalStateException となり、DELETE は送信されない。終了済みエグゼキューターの
+        // 飽和時の分類は aTerminatedHttpExecutorReleasesTheOwnedMarker で別に検証する。
         AtomicInteger deletes = new AtomicInteger();
         server.createContext("/session/" + SESSION_ID, exchange -> {
             deletes.incrementAndGet();
@@ -3677,6 +3835,13 @@ class HostedHarnessClientTest {
         // empty when the consumer parks again: the answer delay sits
         // between one watchdog tick and the budget, a window only the
         // entry stamp in next() survives.
+        // 無通信の許容時間を計るのは、利用側が next() 内で待機し、相手から何も
+        // 届かない間だけである。呼び出しの間隔（キューへの引き渡しでブロックする
+        // 時間や時間のかかるイベント処理）は含めない。このため、利用側が許容時間の
+        // 数倍止まっても正常な相手のストリームは維持できる。停止前にキープアライブを止め、
+        // 再開後少し待ってから相手が応答するので、利用側が再び待機に入るときソケットは
+        // 空である。応答までの時間は監視周期より長く許容時間より短い。この条件で
+        // ストリームが維持されるのは、next() に入った時刻を記録している場合だけである。
         advertiseEventKeepalive();
         createSessionRoute();
         CountDownLatch stopKeepalives = new CountDownLatch(1);
@@ -3697,6 +3862,7 @@ class HostedHarnessClientTest {
                                 exchange.getResponseBody().flush();
                             } catch (IOException writeFailed) {
                                 // The client went away mid-stream.
+                                // ストリームの途中でクライアントが切断した。
                                 return;
                             }
                         }
@@ -3708,6 +3874,10 @@ class HostedHarnessClientTest {
                         // without it the tick measures the whole stall and
                         // aborts the stream. Both values stay wide enough
                         // for a loaded CI runner to schedule the write late.
+                        // 遅延は監視周期 1 回分（120 ms）より長く、無通信の許容時間（1200 ms）より短い。
+                        // 開始時刻を記録していれば、利用側が待機を再開した後の最初の監視で約 650 ms と判定し、
+                        // ストリームは維持される。記録がなければ停止時間全体が計上されてストリームは中止される。
+                        // 負荷の高い CI で書き込みが遅れてもよいよう、どちらの値にも余裕を持たせる。
                         Thread.sleep(650);
                         exchange.getResponseBody().write(terminalEvent(2,
                                 PROMPT_ID).getBytes(StandardCharsets.UTF_8));
@@ -3736,6 +3906,8 @@ class HostedHarnessClientTest {
                 // Stop the keepalives before the stall so the socket is
                 // empty when the consumer parks again; three idle budgets
                 // pass between pulls, none of it charged.
+                // 利用側の停止前にキープアライブを止め、再び待機するときにソケットを空にする。
+                // 読み取りの間に無通信の許容時間の 3 倍が経過するが、どの時間も無通信に算入しない。
                 stopKeepalives.countDown();
                 Thread.sleep(3600);
                 stallOver.countDown();
@@ -3757,6 +3929,9 @@ class HostedHarnessClientTest {
         // A peer that stays alive through keepalive comments must not trip
         // the watchdog: the hosted events route emits these during
         // legitimately silent phases (long tool calls, approval waits).
+        // キープアライブコメントで生存を伝える相手に対して監視タイマーが
+        // 発火してはならない。Hosted のイベントルートは、長いツール呼び出し
+        // や承認待ちなど、無通信が正常な期間にこのコメントを送る。
         advertiseEventKeepalive();
         createSessionRoute();
         CountDownLatch stopKeepalives = new CountDownLatch(1);
@@ -3770,6 +3945,9 @@ class HostedHarnessClientTest {
                         // 120ms cadence against the 1500ms budget below
                         // tolerates a stall of more than ten keepalives on a
                         // loaded runner.
+                        // ハンドラーから戻ると通信が閉じるため、ハンドラー自身のスレッドで
+                        // キープアライブを繰り返す。120 ms 間隔、下記の許容時間 1500 ms なら、
+                        // 高負荷のランナーでキープアライブが 10 回分以上滞っても許容できる。
                         while (!stopKeepalives.await(120,
                                 TimeUnit.MILLISECONDS)) {
                             exchange.getResponseBody().write(
@@ -3804,10 +3982,15 @@ class HostedHarnessClientTest {
                 // watchdog must be sitting in the live pool's delay queue
                 // (read before any shutdown, where shutdownNow would
                 // already have removed it).
+                // 下の無効化ケースに対する陽性対照。動作中のプールの遅延キューに監視タスクが
+                // 入っていることを確認する。shutdownNow を呼ぶと取り除かれるので、停止を始める前に読み取る。
                 assertTrue(client.scheduler().getQueue().size() > 0);
                 // Consumer parked in read for over two idle budgets while the
                 // peer proves liveness only with keepalive comments: the
                 // refills stamp the budget, so the stream must survive.
+                // 利用側が無通信許容時間の 2 倍を超えて読み取りを待つ間、相手は
+                // キープアライブコメントだけで生存を伝える。受信バッファーを
+                // 補充するたびに時刻を記録し直すため、ストリームは維持される。
                 ExecutorService consumer = Executors.newSingleThreadExecutor();
                 try {
                     Future<DaemonEvent> event = consumer.submit(
@@ -3834,6 +4017,9 @@ class HostedHarnessClientTest {
         // caller: a consumer parked in next() against a silent peer must
         // keep waiting instead of aborting at the first watchdog tick.
         // The Harness advertises keepalives, so only ZERO disables it.
+        // Builder.sseIdleTimeout(Duration.ZERO) は期限管理を呼び出し側に委ねる。応答の
+        // ない相手に対して next() 内で待機する利用側は、最初の監視周期で中止されず待ち続ける。
+        // Harness はキープアライブ対応を通知しているため、この監視を無効にするのは ZERO だけである。
         advertiseEventKeepalive();
         createSessionRoute();
         CountDownLatch release = new CountDownLatch(1);
@@ -3869,6 +4055,8 @@ class HostedHarnessClientTest {
                 // The disable sentinel must leave nothing scheduled on the
                 // client's scheduler; a refactor normalizing ZERO to the
                 // 45-second default would park its watchdog in this queue.
+                // 無効を表す値ならクライアントのスケジューラーにタスクが残ってはならない。
+                // リファクタリングで ZERO を既定の 45 秒に置き換えると、監視タスクがこのキューに現れる。
                 assertEquals(0, client.scheduler().getQueue().size());
                 ExecutorService consumer =
                         Executors.newSingleThreadExecutor();
@@ -3876,6 +4064,8 @@ class HostedHarnessClientTest {
                     // Parked against a peer silent for several would-be
                     // watchdog intervals: with the watchdog disabled the
                     // event written afterwards still arrives.
+                    // 相手が本来の監視周期の数倍にわたり無通信でも、監視を無効にし
+                    // ていれば、その後に書き込んだイベントは待機中の利用側に届く。
                     Future<DaemonEvent> parked = consumer.submit(
                             stream::next);
                     Thread.sleep(500);
@@ -3899,6 +4089,9 @@ class HostedHarnessClientTest {
         // silent through every quiet phase of a healthy Turn, so a bound
         // would abort those streams during a rolling upgrade. The client
         // arms no watchdog against it, whatever sseIdleTimeout says.
+        // #14135。event-keepalive/1 を通知しない Harness は、正常なターンの静かな段階でも
+        // 何も送らない。ローリングアップグレード中にこのストリームを中止しないよう、
+        // その相手には sseIdleTimeout にかかわらず監視タイマーを設定しない。
         createSessionRoute();
         CountDownLatch release = new CountDownLatch(1);
         server.createContext("/session/" + SESSION_ID + "/events",
@@ -3936,6 +4129,8 @@ class HostedHarnessClientTest {
                 try {
                     // Parked against a peer silent for five budgets: with
                     // no watchdog the event written afterwards arrives.
+                    // 相手が許容時間の 5 倍にわたり無通信でも、監視タイマーが
+                    // なければ、後から書き込んだイベントは待機中の利用側に届く。
                     Future<DaemonEvent> parked = consumer.submit(
                             stream::next);
                     Thread.sleep(1000);
@@ -3961,6 +4156,9 @@ class HostedHarnessClientTest {
         // rejection as a DaemonTransportException (the mapping send()
         // uses), and must not strand the just-registered stream in the
         // client's set.
+        // ストリームを開く処理と client.close() が競合し、スケジューラーがすでに停止している。
+        // 監視開始がローカルで拒否されたら send() と同じく DaemonTransportException に
+        // 変換し、登録したばかりのストリームをクライアントの集合から取り除く。
         advertiseEventKeepalive();
         createSessionRoute();
         CountDownLatch release = new CountDownLatch(1);
@@ -3983,6 +4181,9 @@ class HostedHarnessClientTest {
             // reaches startIdleWatchdog: the scheduler is already down,
             // as after a client.close() snapshot, so arming the watchdog
             // rejects and the just-registered stream is dropped again.
+            // startIdleWatchdog に到達する唯一の経路である公開呼び出しを通じて競合を確認する。
+            // client.close() がスナップショットを取得した後と同様にスケジューラーはすでに
+            // 停止しており、監視開始が拒否され、登録直後のストリームは再び取り除かれる。
             client.scheduler().shutdownNow();
             DaemonTransportException failure = assertThrows(
                     DaemonTransportException.class,
@@ -4007,6 +4208,11 @@ class HostedHarnessClientTest {
         // stranded entry keeps its growable frame buffer for the client's
         // lifetime and is re-closed from the client.close() snapshot on
         // every shutdown.
+        // R4-5。デーモンがターンの途中で終了してソケットがリセットされるなど、
+        // input.close() に失敗すると、close() は DaemonTransportException として
+        // 例外を投げ直す。この場合も finally で登録を解除する。登録を残すと、
+        // 拡張可能なフレームバッファーがクライアントの存続中ずっと保持され、
+        // シャットダウンのたびに client.close() のスナップショットから再度閉じられる。
         createSessionRoute();
         InputStream failingOnClose = new InputStream() {
             @Override
@@ -4041,6 +4247,8 @@ class HostedHarnessClientTest {
         // A caller already queued on cursorLock when the stream closes must
         // get the closed-stream signal, not a transport error from reading
         // a torn-down stream.
+        // ストリームが閉じた時点ですでに cursorLock の取得待ちだった呼び出し側には、
+        // 解体済みのストリームを読むことによる通信エラーではなく、ストリームの閉鎖を通知する。
         createSessionRoute();
         CountDownLatch headersSent = new CountDownLatch(1);
         CountDownLatch release = new CountDownLatch(1);
@@ -4095,6 +4303,10 @@ class HostedHarnessClientTest {
         // outcome-unknown and keep the active-prompt marker. JDK 11 parks
         // such sends instead of surfacing the rejection (probed on
         // 11/17/21), so the deterministic arm runs on 17+ only.
+        // サーバーがすでに受け付けたリクエストの応答を引き渡す途中でタスクが
+        // 拒否されても、未送信とは断定できない。成否不明としてアクティブなプロンプトの
+        // マーカーを保持する。JDK 11 は拒否を表に出さず送信を待機させる（11、
+        // 17、21 で検証）ため、挙動を確定できるこの試験は 17 以降だけで実行する。
         Assumptions.assumeTrue(Runtime.version().feature() >= 17);
         createSessionRoute();
         CountDownLatch sawPrompt = new CountDownLatch(1);
@@ -4156,6 +4368,8 @@ class HostedHarnessClientTest {
                 // Park the only worker and saturate its queue, so the
                 // response delivery task is rejected after the server
                 // answered.
+                // 唯一のワーカーを待機させてそのキューを満杯にし、サーバーが
+                // 応答した後の応答引き渡しタスクが拒否されるようにする。
                 CountDownLatch parkerEntered = new CountDownLatch(1);
                 executor.execute(() -> {
                     parkerEntered.countDown();
@@ -4176,6 +4390,8 @@ class HostedHarnessClientTest {
                 // Retained marker: a different identity is vetoed
                 // locally by the marker itself, not by a second rejection
                 // from the still-saturated executor.
+                // 保持したマーカー自体が別の識別子をローカルで拒否する。
+                // まだ飽和しているエグゼキューターによる 2 回目の拒否と区別する。
                 DaemonException veto = assertThrows(DaemonException.class,
                         () -> client.submitTurn(SubmitHarnessTurn.builder()
                                 .session(session)
@@ -4204,6 +4420,10 @@ class HostedHarnessClientTest {
         // keep its outcome-unknown classification (and the marker) instead
         // of certifying non-dispatch. Same JDK caveat as the queue-full
         // mid-flight case: 11 parks such sends, so this runs on 17+.
+        // 送信中に close() が競合すると、リクエストがすでに通信路に出た後で
+        // エグゼキューターが停止する。ラップされた拒否は未送信の証拠にせず、
+        // 成否不明の分類とマーカーを維持する。送信中にキューが満杯になる場合
+        // と同様に JDK 11 はこうした送信を待機させるため、17 以降で実行する。
         Assumptions.assumeTrue(Runtime.version().feature() >= 17);
         createSessionRoute();
         CountDownLatch sawPrompt = new CountDownLatch(1);
@@ -4263,6 +4483,8 @@ class HostedHarnessClientTest {
                 assertTrue(sawPrompt.await(5, TimeUnit.SECONDS));
                 // The server has the request; terminating the executor now
                 // only kills the response delivery task.
+                // サーバーはリクエストを受け取り済みなので、ここで
+                // エグゼキューターを終了すると応答の引き渡しタスクだけが中断される。
                 executor.shutdownNow();
                 answerPrompt.countDown();
                 Throwable outcome = submission.get(10, TimeUnit.SECONDS);
@@ -4270,6 +4492,7 @@ class HostedHarnessClientTest {
                         instanceof PromptAdmissionUnknownException,
                         "expected admission unknown, got " + outcome);
                 // Retained marker: a different identity is vetoed locally.
+                // マーカーを保持しているので、別の識別子による送信はローカルで拒否される。
                 DaemonException veto = assertThrows(DaemonException.class,
                         () -> client.submitTurn(SubmitHarnessTurn.builder()
                                 .session(session)
@@ -4299,6 +4522,11 @@ class HostedHarnessClientTest {
         // rather than at the local one-turn veto. JDK 11 parks such sends
         // instead of surfacing the rejection (probed on 11/17/21), so the
         // deterministic arm runs on 17+ only.
+        // すでに終了したエグゼキューターがディスパッチを拒否した場合は、リクエストが JVM の
+        // 外へ出ていないと分かる。結果が確定した DaemonTransportException を返し、この
+        // 呼び出しが所有していたマーカーを解放する。別の識別子もローカルの 1 ターン制限では
+        // なく、ディスパッチ時に失敗する。JDK 11 は拒否を返さず送信を待機させる（11、
+        // 17、21 で検証）ため、挙動を確定できるこの試験は 17 以降だけで実行する。
         Assumptions.assumeTrue(Runtime.version().feature() >= 17);
         createSessionRoute();
         AtomicInteger promptCalls = new AtomicInteger();
@@ -4323,6 +4551,8 @@ class HostedHarnessClientTest {
                 (task, pool) -> {
                     // Only the caller's dispatch: a rejected selector-thread
                     // task trailing createSession would abort the client.
+                    // 対象は呼び出し元のディスパッチだけである。createSession の直後に
+                    // セレクタースレッドのタスクが拒否されると、クライアント自体が中止される。
                     if (Thread.currentThread() != caller) {
                         ForkJoinPool.commonPool().execute(task);
                         return;
@@ -4357,6 +4587,8 @@ class HostedHarnessClientTest {
             // The released marker must not veto a different identity: the
             // second submission reaches dispatch and fails on the
             // terminated executor, it is not vetoed locally.
+            // マーカーは解放済みなので別の識別子を拒否しない。2 番目の送信は
+            // ディスパッチまで進み、終了済みのエグゼキューターで失敗する。
             DaemonTransportException second = assertThrows(
                     DaemonTransportException.class,
                     () -> client.submitTurn(SubmitHarnessTurn.builder()
@@ -4382,6 +4614,10 @@ class HostedHarnessClientTest {
         // dropped connection — not an executor rejection, which kills the
         // client's selector manager and would make every later call fail
         // for an unrelated reason.
+        // IOException の経路では保持したマーカーに送信の決着を記録するので、
+        // 状態照会が hasActivePrompt:false を返すとマーカーは消え、別の識別子が通信先に届く。
+        // ここでは接続切断による通信エラーを使う。エグゼキューターによる拒否ではクライアントの
+        // セレクターマネージャーが終了し、その後の呼び出しがすべて無関係な理由で失敗してしまう。
         createSessionRoute();
         AtomicInteger promptCalls = new AtomicInteger();
         server.createContext("/session/" + SESSION_ID + "/prompt",
@@ -4391,6 +4627,8 @@ class HostedHarnessClientTest {
                         // Drop the connection without a response: the send
                         // fails with an IOException after the request left
                         // the JVM, so the outcome is unknown.
+                        // 応答せずに接続を切断する。リクエストが JVM を出た後で
+                        // 送信が IOException となるため、成否は不明である。
                         exchange.close();
                         return;
                     }
@@ -4423,6 +4661,8 @@ class HostedHarnessClientTest {
             // Retained marker: while the Harness reports a prompt running,
             // the busy-turn probe keeps it, so a different identity is
             // vetoed locally.
+            // 保持中のマーカー。Harness がプロンプト実行中と報告する間は使用状況の
+            // 照会でもマーカーが残るので、別の識別子はローカルで拒否される。
             DaemonException veto = assertThrows(DaemonException.class,
                     () -> client.submitTurn(SubmitHarnessTurn.builder()
                             .session(session)
@@ -4437,6 +4677,8 @@ class HostedHarnessClientTest {
             assertEquals(1, promptCalls.get());
             // The status-read recovery: settled marker, no active prompt
             // server-side, so the read clears it.
+            // 状態照会による回復。送信は決着済みでサーバー側に
+            // アクティブなプロンプトがないので、照会によってマーカーを消せる。
             harnessActive.set(false);
             assertFalse(client.getStatus(session).hasActivePrompt());
             PromptReceipt receipt = client.submitTurn(
@@ -4462,6 +4704,11 @@ class HostedHarnessClientTest {
         // the marker this call owned is released — the same rule the
         // DaemonTransportException arm states for a locally rejected
         // send.
+        // ディスパッチ前に非検査の例外等が送信処理の外に出た場合は、リクエストが
+        // サーバーに届いていないと確定できる。ここでは何も送信する前に、呼び出し
+        // スレッド上でエグゼキューターが SecurityException を投げてタスクを
+        // 拒否する。その呼び出しが所有するマーカーを解放するのは、ローカルで
+        // 送信を拒否した場合の DaemonTransportException の経路と同じ規則である。
         createSessionRoute();
         AtomicInteger promptCalls = new AtomicInteger();
         server.createContext("/session/" + SESSION_ID + "/prompt",
@@ -4490,6 +4737,8 @@ class HostedHarnessClientTest {
             public void execute(Runnable command) {
                 // Only the caller's dispatch: a selector-thread task trailing
                 // the previous response must not take the injected fault.
+                // 呼び出し元のディスパッチだけを対象とする。前の応答に
+                // 続くセレクタースレッドのタスクに、テスト用の障害がかからないようにする。
                 if (Thread.currentThread() == caller
                         && failNextSend.getAndSet(false)) {
                     throw new SecurityException("synthetic send failure");
@@ -4519,9 +4768,12 @@ class HostedHarnessClientTest {
                                             List.of(block)))
                             .build()));
             // The dispatch failed before anything left the JVM.
+            // JVM の外に何も送られていない段階でディスパッチに失敗した。
             assertEquals(0, promptCalls.get());
             // The released marker must not veto a different identity: the
             // next submission reaches the wire with no status read.
+            // マーカーが解放されていれば別の識別子は拒否されない。
+            // 次の送信は状態照会なしで通信先に届く。
             PromptReceipt receipt = client.submitTurn(
                     SubmitHarnessTurn.builder()
                             .session(session)
@@ -4533,6 +4785,7 @@ class HostedHarnessClientTest {
                             .build());
             assertEquals(SECOND_PROMPT_ID, receipt.getPromptId());
             // No busy-turn probe ran: a leftover marker would have sent one.
+            // ターンの使用状況の照会は行われなかった。マーカーが残っていれば照会が送られる。
             assertEquals(0, statusCalls.get());
             assertFalse(client.getStatus(session).hasActivePrompt());
         } finally {
@@ -4551,6 +4804,9 @@ class HostedHarnessClientTest {
         // proves this submission was never admitted, so the marker this
         // call owned is released and a different identity still reaches
         // the wire.
+        // フェンスを通る前にサーバー自身が返した確定的な 4xx の拒否では、成否は判明している。
+        // サーバー自身の応答としてステータスを伝える。この送信が受け付けられなかったことも確定する
+        // ため、この呼び出しが所有するマーカーを解放し、別の識別子による送信は通信先まで進む。
         createSessionRoute();
         AtomicInteger promptCalls = new AtomicInteger();
         server.createContext("/session/" + SESSION_ID + "/prompt",
@@ -4596,6 +4852,8 @@ class HostedHarnessClientTest {
         // Any definitive detach answer (here: 403 after an auth
         // revocation) must still retire the local attachment; the
         // ambiguous statuses are the only ones that keep it.
+        // デタッチに確定的な応答があれば、認可の取り消し後に 403 が返る場合でもローカルの
+        // アタッチ情報を破棄する。アタッチ情報を保持するのは成否不明のステータスだけである。
         createSessionRoute();
         AtomicInteger heartbeats = new AtomicInteger();
         server.createContext("/session/" + SESSION_ID + "/heartbeat",
@@ -4639,6 +4897,9 @@ class HostedHarnessClientTest {
         // but it proves the DELETE did not run — the session and its turn
         // are still alive — so the admission ledger stays and keeps
         // vetoing a different identity locally.
+        // デタッチと同じ後始末をクローズ経路でも検証する。確定的な拒否（DELETE の 403）でも
+        // アタッチ情報は破棄するが、DELETE が実行されずセッションとそのターンが存続すること
+        // も分かる。したがって受付台帳は保持し、引き続き別の識別子をローカルで拒否する。
         createSessionRoute();
         AtomicInteger heartbeats = new AtomicInteger();
         server.createContext("/session/" + SESSION_ID + "/heartbeat",
@@ -4657,6 +4918,8 @@ class HostedHarnessClientTest {
                         // Reached only when the refused close dropped the
                         // ledger: the production route answers a second
                         // admission on a live turn with this refusal.
+                        // クローズが拒否されたのに台帳を破棄した場合だけ到達する。実際の
+                        // ルートでは、実行中のターンに対する 2 回目の受付要求にこの拒否を返す。
                         sendSessionJson(exchange, 409,
                                 "{\"code\":\"hosted_turn_active\"}");
                         return;
@@ -4699,6 +4962,8 @@ class HostedHarnessClientTest {
             assertEquals(first, heartbeats.get());
             // The ledger survived the refused close: a different
             // identity is vetoed locally and never reaches the wire.
+            // クローズが拒否されても台帳は残ったため、別の
+            // 識別子はローカルで拒否され、通信先には届かない。
             DaemonException veto = assertThrows(DaemonException.class,
                     () -> client.submitTurn(SubmitHarnessTurn.builder()
                             .session(session)
@@ -4720,6 +4985,8 @@ class HostedHarnessClientTest {
     void aRefusedCloseByIdStillTearsDownTheHeartbeat() throws Exception {
         // Same teardown rule for the by-id overload: the attachment
         // retires, the admission ledger stays.
+        // ID を受け取るオーバーロードでも同じ後始末を行う。
+        // アタッチ情報は破棄し、受付台帳は保持する。
         createSessionRoute();
         runningStatusRoute();
         AtomicInteger heartbeats = new AtomicInteger();
@@ -4738,6 +5005,7 @@ class HostedHarnessClientTest {
                     if (call > 1) {
                         // Same wire refusal the production route answers a
                         // second admission on a live turn with.
+                        // 実際のルートが実行中のターンに対する 2 回目の受付要求に返すのと同じ拒否応答。
                         sendControlPlaneSessionJson(exchange, 409,
                                 "{\"code\":\"hosted_turn_active\"}");
                         return;
@@ -4781,6 +5049,8 @@ class HostedHarnessClientTest {
             // The ledger survived the refused close here too: a
             // different identity is vetoed locally and never reaches the
             // wire.
+            // この場合もクローズが拒否されても台帳は残るため、
+            // 別の識別子はローカルで拒否され、通信先には届かない。
             DaemonException veto = assertThrows(DaemonException.class,
                     () -> client.submitTurn(SubmitHarnessTurn.builder()
                             .session(session)
@@ -4805,6 +5075,9 @@ class HostedHarnessClientTest {
         // it surfaces as a protocol failure and the attachment — the
         // client's only liveness probe for the ref — stays, matching the
         // close path.
+        // R5-4。フェンスを通っていない確定的な応答（中継機器の 413 ページ）は Harness 自身の
+        // 応答ではないので、何も破棄しない。プロトコルエラーを伝え、この参照の生存を
+        // クライアントが確かめる唯一の手段であるアタッチ情報は、クローズの経路と同じく維持する。
         createSessionRoute();
         AtomicInteger heartbeats = new AtomicInteger();
         server.createContext("/session/" + SESSION_ID + "/heartbeat",
@@ -4847,6 +5120,8 @@ class HostedHarnessClientTest {
         // R5-4 close half: an unfenced definitive answer is not the
         // Harness's own answer, so the close keeps the local state and
         // surfaces a protocol failure, exactly like detach.
+        // R5-4 のクローズ側。フェンスを通っていない確定的な応答は Harness 自身の応答では
+        // ないため、デタッチと同様に、ローカル状態を保持してプロトコルエラーを伝える。
         createSessionRoute();
         AtomicInteger heartbeats = new AtomicInteger();
         server.createContext("/session/" + SESSION_ID + "/heartbeat",
@@ -4892,6 +5167,10 @@ class HostedHarnessClientTest {
         // it would fail the local one-turn veto open against the live
         // turn, and the next different-identity submission would spend a
         // round trip to be refused server-side.
+        // クローズが 409 hosted_turn_active で拒否された場合は、サーバー側でまだターンが
+        // 実行中だと分かる。クライアント自身の記録であるアタッチ情報は破棄するが、
+        // 受付台帳は維持する。台帳を忘れると、実行中のターンでもローカルの 1 ターン制限が
+        // 働かず、別の識別子を次に送った際にサーバー側で拒否されるまで余計な往復が生じる。
         createSessionRoute();
         AtomicInteger heartbeats = new AtomicInteger();
         server.createContext("/session/" + SESSION_ID + "/heartbeat",
@@ -4944,6 +5223,7 @@ class HostedHarnessClientTest {
             assertEquals(first, heartbeats.get());
             // The ledger survived: a different identity is still vetoed
             // locally and never reaches the wire.
+            // 台帳が残ったため、別の識別子は引き続きローカルで拒否され、通信先には届かない。
             DaemonException veto = assertThrows(DaemonException.class,
                     () -> client.submitTurn(SubmitHarnessTurn.builder()
                             .session(session)
@@ -4966,6 +5246,9 @@ class HostedHarnessClientTest {
         // The by-id twin: the refusal code must reach
         // discardLocalSessionState, or the production-facing overload
         // drops the ledger on a hosted_turn_active refusal.
+        // ID を受け取る方でも同じことを検証する。拒否コードが
+        // discardLocalSessionState まで届かないと、実運用で使うオーバーロードが
+        // hosted_turn_active の拒否を受けて台帳を破棄してしまう。
         createSessionRoute();
         runningStatusRoute();
         AtomicInteger heartbeats = new AtomicInteger();
@@ -5041,6 +5324,10 @@ class HostedHarnessClientTest {
         // close retires the attachment AND the admission ledger even
         // though the answer escaped as HostedHarnessGenerationException
         // rather than DaemonHttpException.
+        // 新しいブート ID でフェンスされた DELETE の応答は、デーモンプロセスの
+        // 再起動を示す。その相手に対応するローカル記録はすべて無効なので、
+        // DaemonHttpException ではなく HostedHarnessGenerationException として
+        // 応答が伝わっても、クローズ時にアタッチ情報と受付台帳の両方を破棄する。
         createSessionRoute();
         AtomicInteger heartbeats = new AtomicInteger();
         server.createContext("/session/" + SESSION_ID + "/heartbeat",
@@ -5098,6 +5385,8 @@ class HostedHarnessClientTest {
             // The ledger retired with the attachment: a different identity
             // is not vetoed locally and reaches the wire, where the
             // restarted generation refuses it.
+            // アタッチ情報とともに台帳も破棄されたため、別の識別子は
+            // ローカルで拒否されず通信先まで届き、再起動後の世代に拒否される。
             assertThrows(HostedHarnessGenerationException.class,
                     () -> client.submitTurn(SubmitHarnessTurn.builder()
                             .session(session)
@@ -5119,6 +5408,9 @@ class HostedHarnessClientTest {
         // and its heartbeat must survive — it is the client's only
         // liveness probe for this ref and its record that the ref is
         // still attached, while the server may still be deciding.
+        // デタッチに想定外の成功応答が返った場合は成否不明とし、アタッチ情報とハートビートを
+        // 維持する。サーバーがまだ判断中の可能性があり、これが参照の生存を確認する
+        // 唯一の手段であり、現在もアタッチ中であるというクライアント側の記録でもある。
         createSessionRoute();
         AtomicInteger heartbeats = new AtomicInteger();
         server.createContext("/session/" + SESSION_ID + "/heartbeat",
@@ -5156,6 +5448,7 @@ class HostedHarnessClientTest {
     @Test
     void anUnexpectedCloseAnswerKeepsTheAttachment() throws Exception {
         // Same outcome-unknown survival on the close path.
+        // クローズの経路でも成否不明の間は同様に維持する。
         createSessionRoute();
         AtomicInteger heartbeats = new AtomicInteger();
         server.createContext("/session/" + SESSION_ID + "/heartbeat",
@@ -5197,6 +5490,10 @@ class HostedHarnessClientTest {
         // the daemon process restarted, so the admission ledger entry
         // retires with the rest of the peer's local state instead of
         // vetoing every later identity for the client's lifetime.
+        // aGenerationChangeCloseRetiresLocalState と同じ状況をプロンプトの経路で検証する。
+        // プロンプトのチャネルで新しいブート ID によりフェンスされた応答を受けると、
+        // デーモンプロセスの再起動が分かる。相手のほかのローカル状態とともに受付台帳の記録を
+        // 破棄し、クライアントが存続する限り後続のすべての識別子を拒否し続ける事態を防ぐ。
         createSessionRoute();
         AtomicInteger promptCalls = new AtomicInteger();
         server.createContext("/session/" + SESSION_ID + "/prompt",
@@ -5228,11 +5525,14 @@ class HostedHarnessClientTest {
                     .build();
             assertNotNull(client.submitTurn(first));
             // The same-identity retry reaches the restarted peer's fence.
+            // 同じ識別子による再試行は、再起動した相手のフェンスまで届く。
             assertThrows(HostedHarnessGenerationException.class,
                     () -> client.submitTurn(first));
             // The ledger retired with it: a different identity is not
             // vetoed locally and reaches the wire, where the restarted
             // generation refuses it.
+            // 台帳も破棄されたので、別の識別子はローカルで
+            // 拒否されず通信先まで届き、再起動後の世代に拒否される。
             assertThrows(HostedHarnessGenerationException.class,
                     () -> client.submitTurn(SubmitHarnessTurn.builder()
                             .session(session)
@@ -5253,6 +5553,10 @@ class HostedHarnessClientTest {
         // local record for that peer is dead, so the heartbeat retires the
         // attachment AND the admission ledger instead of letting the
         // ledger's veto wedge the session for the client's lifetime.
+        // デーモンの再起動を観測する定期呼び出しは、スケジュール済みのハートビートだけ
+        // である。そのフェンスで世代交代が確定すれば、相手に対応するローカル記録は
+        // すべて無効になる。ハートビートはアタッチ情報と受付台帳をともに破棄し、
+        // 台帳による拒否でクライアントの存続中ずっとセッションが進まなくなるのを防ぐ。
         createSessionRoute();
         AtomicInteger heartbeats = new AtomicInteger();
         AtomicInteger fencedHeartbeats = new AtomicInteger();
@@ -5311,12 +5615,14 @@ class HostedHarnessClientTest {
                     "fenced heartbeat never fired");
             // The retirement settles: the heartbeat stops with the
             // attachment.
+            // 破棄処理が完了すると、アタッチ情報とともにハートビートも停止する。
             Thread.sleep(100);
             int first = heartbeats.get();
             Thread.sleep(60);
             assertEquals(first, heartbeats.get());
             // The ledger retired too: a different identity reaches the
             // wire instead of being vetoed locally.
+            // 台帳も破棄されたため、別の識別子はローカルで拒否されず通信先に届く。
             assertThrows(HostedHarnessGenerationException.class,
                     () -> client.submitTurn(SubmitHarnessTurn.builder()
                             .session(session)
@@ -5338,6 +5644,10 @@ class HostedHarnessClientTest {
         // fenced answer from a new boot id on /detach proves the daemon
         // restarted, so detach retires the attachment AND the admission
         // ledger — every local record for that peer is dead.
+        // aGenerationChangeCloseRetiresLocalState と同じ状況をデタッチで
+        // 検証する。/detach に返った応答が新しいブート ID でフェンスされていれば、
+        // デーモンの再起動が確定する。相手に対応するローカル記録は
+        // すべて無効なので、デタッチ時にアタッチ情報と受付台帳の両方を破棄する。
         createSessionRoute();
         AtomicInteger heartbeats = new AtomicInteger();
         server.createContext("/session/" + SESSION_ID + "/heartbeat",
@@ -5392,6 +5702,8 @@ class HostedHarnessClientTest {
             // The ledger retired with the attachment: a different identity
             // is not vetoed locally and reaches the wire, where the
             // restarted generation refuses it.
+            // アタッチ情報とともに台帳も破棄されたため、別の識別子は
+            // ローカルで拒否されず通信先まで届き、再起動後の世代に拒否される。
             assertThrows(HostedHarnessGenerationException.class,
                     () -> client.submitTurn(SubmitHarnessTurn.builder()
                             .session(session)
@@ -5416,6 +5728,12 @@ class HostedHarnessClientTest {
         // provesLiveTurn requires a DaemonHttpException, so the generation
         // branch never keeps the ledger. The by-id overload sends no
         // client-id header, so the fixture uses the control-plane shape.
+        // aGenerationChangeCloseRetiresLocalState と同じ状況を ID 指定で検証する。
+        // 新しいブート ID でフェンスされた 404 が DELETE に返ったら、応答が
+        // HostedHarnessGenerationException として外に伝わっても、discardLocalSessionState で
+        // アタッチ情報と台帳をともに破棄する。provesLiveTurn には DaemonHttpException が
+        // 必要なので、世代交代の経路で台帳を保持することはない。ID 指定のオーバーロードは
+        // クライアント ID ヘッダーを送らないため、テストではコントロールプレーンの要求形式を使う。
         createSessionRoute();
         AtomicInteger heartbeats = new AtomicInteger();
         server.createContext("/session/" + SESSION_ID + "/heartbeat",
@@ -5489,6 +5807,9 @@ class HostedHarnessClientTest {
         // same-identity retry admitted while that answer is in flight must
         // publish a fresh entry, or the stale snapshot's two-arg remove
         // clears the marker that is live now.
+        // 状態照会は、要求を送る前に登録済みの記録を控える。その応答が進行中に同じ識別子で
+        // 再試行が受け付けられたら、新しい記録を公開する必要がある。そうしないと、
+        // 古いスナップショットを使った 2 引数の remove が現在有効なマーカーを消してしまう。
         createSessionRoute();
         AtomicInteger promptCalls = new AtomicInteger();
         server.createContext("/session/" + SESSION_ID + "/prompt",
@@ -5497,6 +5818,7 @@ class HostedHarnessClientTest {
                     if (call == 1) {
                         // Outcome-unknown: the marker stays, settled,
                         // without anything admitted server-side.
+                        // 成否不明。サーバー側では何も受け付けていないが、送信が決着したマーカーは保持する。
                         sendSessionJson(exchange, 503, "{\"error\":\"x\"}");
                         return;
                     }
@@ -5540,6 +5862,7 @@ class HostedHarnessClientTest {
                     () -> client.submitTurn(first));
             // The status read snapshots the settled marker, then parks
             // server-side.
+            // 状態照会は決着済みのマーカーを記録した後、サーバー側で待機する。
             Future<Throwable> statusRead = caller.submit(() -> {
                 try {
                     client.getStatus(session);
@@ -5551,6 +5874,7 @@ class HostedHarnessClientTest {
             assertTrue(statusSeen.await(5, TimeUnit.SECONDS));
             // The same-identity retry is admitted while the status answer
             // is in flight.
+            // 状態照会への応答が返るまでの間に、同じ識別子での再試行が受け付けられる。
             assertNotNull(client.submitTurn(first));
             releaseStatus.countDown();
             assertNull(statusRead.get(5, TimeUnit.SECONDS));
@@ -5560,6 +5884,10 @@ class HostedHarnessClientTest {
             // as it would: the busy-turn probe in the veto below reads that
             // live answer, so only a marker the earlier read wrongly
             // cleared lets the different identity through.
+            // 古いスナップショットで有効なマーカーを消してはならないため、別の識別子は
+            // 引き続きローカルで拒否される。これ以降、Harness は実運用時と同じく、受け付けたプロンプトが
+            // 実行中だと報告する。下の拒否判定で行う使用状況の照会ではその時点の応答を読むため、
+            // 別の識別子が通るのは以前の読み取りが誤ってマーカーを消した場合だけである。
             harnessActive.set(true);
             DaemonException veto = assertThrows(DaemonException.class,
                     () -> client.submitTurn(SubmitHarnessTurn.builder()
@@ -5590,6 +5918,11 @@ class HostedHarnessClientTest {
         // could never clear the marker. After the drop a status read
         // answering hasActivePrompt:false clears it and a different
         // identity reaches the wire.
+        // R3-2 (d)。同じ識別子での再試行の通信が切断されると、その試行自身の受付期間が
+        // 閉じる。所有者の送信が決着した際と同じである。代わりに所有者の記録を未決着に
+        // 戻すと、再度決着させる経路がなく、文書化された回復手段である getStatus でも
+        // マーカーを消せない。セッションはクライアントの存続中ずっと進めなくなる。切断後に
+        // 状態照会が hasActivePrompt:false を返せばマーカーは消え、別の識別子が通信先に届く。
         createSessionRoute();
         AtomicInteger promptCalls = new AtomicInteger();
         server.createContext("/session/" + SESSION_ID + "/prompt",
@@ -5598,11 +5931,13 @@ class HostedHarnessClientTest {
                     if (call == 1) {
                         // Outcome-unknown: retained, settled, nothing
                         // admitted server-side.
+                        // 成否不明。送信は決着しており記録を保持する。サーバー側では何も受け付けていない。
                         sendSessionJson(exchange, 503, "{\"error\":\"x\"}");
                         return;
                     }
                     if (call == 2) {
                         // The retry's send is dropped before any answer.
+                        // 応答を受け取る前に再試行の通信が切断される。
                         exchange.close();
                         return;
                     }
@@ -5632,13 +5967,18 @@ class HostedHarnessClientTest {
                     () -> client.submitTurn(first));
             // Same promptId and digest: the retry registers nothing, and
             // its dropped send closes its own admission window.
+            // promptId とダイジェストが同じなので、再試行では何も登録しない。
+            // 送信が途中で切断されると、その再試行自身の受付期間が終了する。
             assertThrows(PromptAdmissionUnknownException.class,
                     () -> client.submitTurn(first));
             assertEquals(2, promptCalls.get());
             // No send is in flight anymore: the status answer postdates
             // every admission window the marker tracked, so it clears...
+            // 進行中の送信はもうない。状態照会への応答はマーカーが追跡し
+            // ていたすべての受付期間よりも後のものなので、マーカーを消せる。
             assertFalse(client.getStatus(session).hasActivePrompt());
             // ...and a different identity reaches the wire.
+            // これで別の識別子が通信先に届く。
             PromptReceipt receipt = client.submitTurn(
                     SubmitHarnessTurn.builder()
                             .session(session)
@@ -5661,6 +6001,10 @@ class HostedHarnessClientTest {
         // the earlier registration), so a status read answering
         // hasActivePrompt:false can still clear it — otherwise the
         // refusal would wedge the session.
+        // 試行ごとの受付期間について、拒否応答が返った場合を確認する。同じ識別子の
+        // 再試行はサーバーが以前の登録と照合して重複排除する。拒否が確定すればマーカーに
+        // は進行中の送信が残らず、hasActivePrompt:false という状態照会の
+        // 結果で消せる。この処理がなければ、拒否後にセッションが進めなくなる。
         createSessionRoute();
         AtomicInteger promptCalls = new AtomicInteger();
         server.createContext("/session/" + SESSION_ID + "/prompt",
@@ -5704,8 +6048,11 @@ class HostedHarnessClientTest {
             assertEquals(401, refusal.getStatusCode());
             // Both sends have concluded, so no later status answer can
             // predate an admission window: the read clears the marker...
+            // 両方の送信が終了したので、その後の状態照会への応答がいずれかの
+            // 受付期間に先行することはない。照会でマーカーを消せる。
             assertFalse(client.getStatus(session).hasActivePrompt());
             // ...and a different identity reaches the wire.
+            // これで別の識別子が通信先に届く。
             PromptReceipt receipt = client.submitTurn(
                     SubmitHarnessTurn.builder()
                             .session(session)
@@ -5726,6 +6073,9 @@ class HostedHarnessClientTest {
         // shape as anUncheckedSendEscapeLeavesTheMarkerRecoverable, but
         // the dispatch refusal raises an Error, which must release the
         // owned marker the same way.
+        // 未検査の例外などが外に出る分岐のうち、Error の場合を扱う。状況は
+        // anUncheckedSendEscapeLeavesTheMarkerRecoverable と同じディスパッチ前の失敗だが、
+        // 拒否によって Error が送出される。この場合も自分が所有するマーカーを解放する。
         createSessionRoute();
         AtomicInteger promptCalls = new AtomicInteger();
         server.createContext("/session/" + SESSION_ID + "/prompt",
@@ -5746,6 +6096,8 @@ class HostedHarnessClientTest {
             public void execute(Runnable command) {
                 // Only the caller's dispatch: a selector-thread task trailing
                 // the previous response must not take the injected fault.
+                // 呼び出し元のディスパッチだけを対象とする。前の応答に
+                // 続くセレクタースレッドのタスクに、テスト用の障害がかからないようにする。
                 if (Thread.currentThread() == caller
                         && failNextSend.getAndSet(false)) {
                     throw new OutOfMemoryError("synthetic send failure");
@@ -5775,9 +6127,12 @@ class HostedHarnessClientTest {
                                             List.of(block)))
                             .build()));
             // The dispatch failed before anything left the JVM.
+            // JVM の外に何も送られていない段階でディスパッチに失敗した。
             assertEquals(0, promptCalls.get());
             // The released marker must not veto a different identity: the
             // next submission reaches the wire with no status read.
+            // マーカーが解放されていれば別の識別子は拒否されない。
+            // 次の送信は状態照会なしで通信先に届く。
             PromptReceipt receipt = client.submitTurn(
                     SubmitHarnessTurn.builder()
                             .session(session)
@@ -5828,6 +6183,8 @@ class HostedHarnessClientTest {
         // A periodic task is off the queue while it runs, so the queue is
         // read on the single scheduler thread, where no heartbeat task can
         // be running and a live one must be queued.
+        // 定期タスクは実行中キューから外れる。そのため、スケジューラーの唯一のスレッド上で
+        // キューを読む。このときハートビートは実行中になれず、有効なら必ずキューに入っている。
         ScheduledThreadPoolExecutor scheduler = client.scheduler();
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
         boolean drained;
@@ -5843,6 +6200,8 @@ class HostedHarnessClientTest {
     void oversizedLoadRefusalCodeStaysOutcomeUnknown() {
         // The refusal code flows into the turn's error_code column, a
         // VARCHAR(128): anything longer is not a named refusal.
+        // 拒否コードはターンの error_code 列（VARCHAR(128)）に格納する。
+        // 128 文字を超えるものは名前付きの拒否コードとして扱わない。
         server.createContext("/session/" + SESSION_ID + "/load",
                 exchange -> sendJson(exchange, 503, "{\"error\":\"x\","
                         + "\"code\":\"" + "c".repeat(129) + "\"}", true));
@@ -5858,6 +6217,8 @@ class HostedHarnessClientTest {
     void loadRefusalCodeOutsideTheVocabularyStaysOutcomeUnknown() {
         // A code carrying control characters could forge log lines where the
         // refusal is recorded; only the snake_case vocabulary is named.
+        // 拒否の記録時に制御文字でログ行が偽装されるのを防ぐため、
+        // snake_case の語彙だけを名前付きの拒否コードとして扱う。
         server.createContext("/session/" + SESSION_ID + "/load",
                 exchange -> sendJson(exchange, 503, "{\"error\":\"x\","
                         + "\"code\":\"managed_session_open_failed\\nforged\""
@@ -5873,6 +6234,7 @@ class HostedHarnessClientTest {
     @Test
     void loadTransportFailureStaysOutcomeUnknown() {
         // The connection drops without an HTTP status: nothing to classify.
+        // HTTP ステータスを受け取らずに接続が切れたため、分類する材料はない。
         server.createContext("/session/" + SESSION_ID + "/load",
                 HttpExchange::close);
 
@@ -5892,6 +6254,10 @@ class HostedHarnessClientTest {
         // whether the prompt was admitted — the header stripper may have
         // forwarded a success — so it is outcome-unknown and the marker
         // of the possibly admitted turn stays.
+        // R4-1。許可リスト方式のプロキシがルートの本来の 202 応答を転送したが、
+        // ブートヘッダーを取り除いた。この応答からプロンプトの受付有無を
+        // 判断することはできない。実際の成功が転送された可能性があるので、
+        // 成否不明とし、受け付けられた可能性のあるターンのマーカーを保持する。
         createSessionRoute();
         AtomicInteger promptCalls = new AtomicInteger();
         server.createContext("/session/" + SESSION_ID + "/prompt",
@@ -5913,6 +6279,8 @@ class HostedHarnessClientTest {
                             session)));
             // The retained marker still owns the session: a different
             // identity is vetoed locally and never reaches the wire.
+            // 保持されたマーカーが引き続きセッションを占有するため、
+            // 別の識別子はローカルで拒否され、通信先には届かない。
             DaemonException veto = assertThrows(DaemonException.class,
                     () -> client.submitTurn(SubmitHarnessTurn.builder()
                             .session(session)
@@ -5940,6 +6308,12 @@ class HostedHarnessClientTest {
         // failure, never as a DaemonHttpException consumers key terminal
         // verdicts on. The connector's load fallback still covers the
         // fenced 409 and every outcome-unknown shape.
+        // R5-2。POST /session に対するブートヘッダーのない 2xx や 3xx は拒否を意味しない。
+        // 中継機器が成功応答からヘッダーを取り除いた可能性があるため成否不明とし、コネクターから
+        // 読み込みによる回復経路を利用できるようにする。フェンス前の真正な 4xx は要求がルート到達前に
+        // 拒否されたことを示すが、これも Harness 自身の応答ではない（R5-4）。プロトコルエラーとして
+        // 伝え、利用側が終端判定に使う DaemonHttpException にはしない。フェンスされた 409 と
+        // すべての成否不明の場合は、引き続きコネクターで読み込みにフォールバックできる。
         AtomicInteger createCalls = new AtomicInteger();
         server.createContext("/session", exchange -> {
             if (createCalls.incrementAndGet() == 1) {
@@ -5972,6 +6346,9 @@ class HostedHarnessClientTest {
         // stripper may have forwarded a real detach — so it is
         // outcome-unknown and both the attachment and the admission
         // ledger survive.
+        // R5-4。デタッチへのフェンスされていない 204 からは結果を断定できない。
+        // 中継機器がヘッダーを取り除いて本来のデタッチ成功応答を転送した可能性も
+        // あるため、成否不明としてアタッチ情報と受付台帳の両方を保持する。
         createSessionRoute();
         AtomicInteger heartbeats = new AtomicInteger();
         server.createContext("/session/" + SESSION_ID + "/heartbeat",
@@ -5997,6 +6374,8 @@ class HostedHarnessClientTest {
                     // No boot header: an intermediary stripped it. The
                     // explicit close avoids the JDK 11 pooled-connection
                     // quirk documented on sendSessionNoContent.
+                    // 中継機器が取り除いたため、ブートヘッダーはない。sendSessionNoContent で
+                    // 説明する JDK 11 の接続プールの挙動を避けるため、接続を明示的に閉じる。
                     exchange.getResponseHeaders().set("Connection",
                             "close");
                     exchange.sendResponseHeaders(204, -1);
@@ -6079,6 +6458,9 @@ class HostedHarnessClientTest {
         // R5-4: the client never follows redirects, so an unfenced 307
         // from a proxy proves the DELETE never ran — outcome-unknown, and
         // the close must not retire the attachment or the ledger.
+        // R5-4。クライアントはリダイレクトに追従しないので、プロキシから
+        // フェンスされていない 307 が返れば DELETE は実行されていないと分かる。
+        // 分類は成否不明とし、クローズ時にアタッチ情報や台帳を破棄してはならない。
         createSessionRoute();
         AtomicInteger heartbeats = new AtomicInteger();
         server.createContext("/session/" + SESSION_ID + "/heartbeat",
@@ -6146,6 +6528,10 @@ class HostedHarnessClientTest {
         // own answer, so the close surfaces a protocol failure and
         // retires nothing — the admission ledger survives either way, or
         // the local one-turn veto fails open against a running turn.
+        // R5-4 で例外型を絞っても R4-2 の台帳要件は変わらない。中継機器が
+        // ブートヘッダーを取り除いた 409 は Harness 自身の応答ではないため、
+        // クローズはプロトコルエラーを返し、何も破棄しない。いずれの扱いでも、
+        // 実行中のターンに対してローカルの 1 ターン制限が働くよう、受付台帳は維持する。
         createSessionRoute();
         AtomicInteger promptCalls = new AtomicInteger();
         server.createContext("/session/" + SESSION_ID + "/prompt",
@@ -6193,6 +6579,10 @@ class HostedHarnessClientTest {
         // this submission never reached the runtime, so the marker this
         // call owned is released like a locally rejected send — otherwise
         // the ledger vetoes every later identity until a status read.
+        // R6-2。serve の委譲アプリがプロトコル契約の手前で返す付加情報の
+        // ない 404 は、この送信がランタイムに届かなかったことを示す。
+        // ローカルで拒否した送信と同じく、呼び出しが所有するマーカーを解放する。
+        // 保持したままでは、状態照会まで後続の識別子がすべて台帳で拒否される。
         createSessionRoute();
         AtomicInteger promptCalls = new AtomicInteger();
         server.createContext("/session/" + SESSION_ID + "/prompt",
@@ -6203,6 +6593,8 @@ class HostedHarnessClientTest {
                         // See sendSessionNoContent: never pool a body-less
                         // fixture response (Java 11 keeps the dead
                         // connection and the next submission fails on it).
+                        // sendSessionNoContent を参照。テストで本文のない応答を返す接続はプールしない。
+                        // Java 11 が切断済みの接続を保持し、次の送信が失敗するためである。
                         exchange.getResponseHeaders().set("Connection",
                                 "close");
                         exchange.sendResponseHeaders(404, -1);
@@ -6227,6 +6619,8 @@ class HostedHarnessClientTest {
             assertTrue(error.getMessage().contains("pre-contract"));
             // The released marker must not veto a different identity: the
             // next submission reaches the wire with no status read.
+            // マーカーが解放されていれば別の識別子は拒否されない。
+            // 次の送信は状態照会なしで通信先に届く。
             PromptReceipt receipt = client.submitTurn(
                     SubmitHarnessTurn.builder()
                             .session(session)
@@ -6250,6 +6644,10 @@ class HostedHarnessClientTest {
         // earlier entry is already gone — its turn's terminal event was
         // consumed while this flight was in the air — the 202 owes no
         // future terminal event and no marker may be replanted for it.
+        // R3-2。ルートは同じ識別子の再送に対して受付ログをもとに付加情報の
+        // ない 202 を返し、イベントを出さない。今回の送信中に元のターンの
+        // 終端イベントが消費され、以前の記録がすでに消えているなら、202 に
+        // 続いて届く終端イベントはない。この応答でマーカーを登録し直してはならない。
         createSessionRoute();
         AtomicInteger promptCalls = new AtomicInteger();
         CountDownLatch retrySeen = new CountDownLatch(1);
@@ -6304,6 +6702,8 @@ class HostedHarnessClientTest {
             try {
                 // The same-identity retry is in flight, non-owning,
                 // while the turn's terminal event is consumed.
+                // 同じ識別子による再試行が進行中で、マーカーを所有し
+                // ていない間に、ターンの終端イベントが消費される。
                 Future<Throwable> retry = caller.submit(() -> {
                     try {
                         client.submitTurn(first);
@@ -6324,6 +6724,7 @@ class HostedHarnessClientTest {
             }
             // No marker may survive for the completed turn: a different
             // identity reaches the wire.
+            // 完了したターンのマーカーは残さず、別の識別子を通信先まで通す。
             PromptReceipt receipt = client.submitTurn(
                     SubmitHarnessTurn.builder()
                             .session(session)
@@ -6354,6 +6755,11 @@ class HostedHarnessClientTest {
         // emits no event, so that marker could never be cleared: the 202
         // arm retires it instead, and a different identity reaches the
         // wire.
+        // R17-2。aReplayedAdmissionAfterTerminalEventPlantsNoMarker と同様の検証で、再試行が
+        // 所有者になる順序を扱う。終端イベントが同じ識別子の再試行より先に消費されると
+        // 台帳は空になり、再試行は自分が新たに置いたマーカーを所有する。ルートはジャーナルに
+        // 基づき付加情報のない 202 を返し、イベントを出さない。後からこのマーカーを
+        // 消すイベントは届かないので、202 の処理で破棄し、別の識別子を通信先まで通す。
         createSessionRoute();
         AtomicInteger promptCalls = new AtomicInteger();
         server.createContext("/session/" + SESSION_ID + "/prompt",
@@ -6397,6 +6803,8 @@ class HostedHarnessClientTest {
                 // The terminal event is consumed before the retry:
                 // observeEvent clears the marker and records the terminal
                 // promptId.
+                // 再試行より先に終端イベントが消費される。observeEvent は
+                // マーカーを消し、終了した promptId を記録する。
                 DaemonEvent ended = assertTimeoutPreemptively(
                         Duration.ofSeconds(5), stream::next);
                 assertEquals("turn_complete", ended.getType());
@@ -6406,8 +6814,11 @@ class HostedHarnessClientTest {
             // The owning replay is answered from the journal with a bare
             // 202: the marker it just planted owes no future terminal
             // event and must not survive.
+            // マーカーを所有する再送には、ジャーナルから付加情報のない 202 を返す。
+            // 置いたばかりのマーカーに対応する終端イベントは以後届かないため、保持してはならない。
             assertNotNull(client.submitTurn(first));
             // A different identity reaches the wire.
+            // 別の識別子が通信先に届く。
             PromptReceipt receipt = client.submitTurn(
                     SubmitHarnessTurn.builder()
                             .session(session)
@@ -6446,6 +6857,7 @@ class HostedHarnessClientTest {
                     if (call == 2) {
                         // The owning replay parks server-side while the
                         // non-owning replay runs to its 202.
+                        // マーカーを所有する再送はサーバー側で待機し、その間に所有しない再送が 202 を受け取る。
                         ownerParked.countDown();
                         try {
                             assertTrue(releaseOwner.await(15,
@@ -6495,6 +6907,8 @@ class HostedHarnessClientTest {
                 // The terminal event is consumed before both replays:
                 // observeEvent clears the marker and records the terminal
                 // promptId, so both replays are answered from the journal.
+                // どちらの再送よりも先に終端イベントが消費される。observeEvent がマーカーを消し
+                // て終了した promptId を記録するため、どちらの再送もジャーナルから応答される。
                 DaemonEvent ended = assertTimeoutPreemptively(
                         Duration.ofSeconds(5), stream::next);
                 assertEquals("turn_complete", ended.getType());
@@ -6503,6 +6917,8 @@ class HostedHarnessClientTest {
             }
             // The owning replay plants the marker and parks mid-send; the
             // non-owning replay joins it and is answered first.
+            // マーカーを所有する再送はマーカーを置いて送信中に待機する。
+            // 所有しない再送は同じマーカーに参加し、先に応答を受け取る。
             Future<Throwable> owner = callers.submit(() -> {
                 try {
                     client.submitTurn(first);
@@ -6517,6 +6933,7 @@ class HostedHarnessClientTest {
             assertNull(owner.get(5, TimeUnit.SECONDS));
             // No marker may survive the journal replays: a different
             // identity reaches the wire.
+            // ジャーナルから応答した再送の後にマーカーは残らず、別の識別子が通信先に届く。
             PromptReceipt receipt = client.submitTurn(
                     SubmitHarnessTurn.builder()
                             .session(session)
@@ -6542,6 +6959,10 @@ class HostedHarnessClientTest {
         // concurrent loadSession registered a fresh attachment and a
         // running turn must not wipe either — matches() cannot key this
         // path because the by-id overload holds no client id.
+        // R5-3。ID 指定のクローズで破棄できるのは DELETE のディスパッチ前に観測した記録だけ
+        // である。並行する loadSession が新たなアタッチ情報と実行中のターンを登録して
+        // から拒否応答が返っても、そのどちらも消してはならない。ID 指定のオーバーロードは
+        // クライアント ID を保持しないため、この経路では matches() を照合に使えない。
         createSessionRoute();
         runningStatusRoute();
         AtomicInteger heartbeats = new AtomicInteger();
@@ -6591,6 +7012,7 @@ class HostedHarnessClientTest {
             HarnessSessionRef session = createSession(client);
             awaitHeartbeat(heartbeats);
             // The by-id DELETE parks server-side.
+            // ID 指定の DELETE はサーバー側で待機する。
             Future<Throwable> close = caller.submit(() -> {
                 try {
                     client.closeSession(SESSION_ID);
@@ -6602,6 +7024,7 @@ class HostedHarnessClientTest {
             assertTrue(deleteSeen.await(5, TimeUnit.SECONDS));
             // A concurrent caller re-registers the session and admits a
             // turn while the DELETE is in flight.
+            // DELETE が進行中に別の呼び出し元がセッションを登録し直し、ターンが受け付けられる。
             HarnessSessionRef reloaded = client.loadSession(
                     new LoadHarnessSession(SESSION_ID));
             assertNotNull(client.submitTurn(SubmitHarnessTurn.builder()
@@ -6613,6 +7036,8 @@ class HostedHarnessClientTest {
                     .build()));
             // The DELETE is refused with a definitive fenced answer whose
             // code does not prove a live turn.
+            // DELETE はフェンスされた確定的な応答で拒否される。その
+            // コードからは、実行中のターンがあることは証明できない。
             releaseDelete.countDown();
             Throwable closeFailure = close.get(5, TimeUnit.SECONDS);
             assertTrue(closeFailure instanceof DaemonHttpException,
@@ -6621,12 +7046,14 @@ class HostedHarnessClientTest {
                     ((DaemonHttpException) closeFailure).getStatusCode());
             // The concurrent caller's attachment survived: the heartbeat
             // it scheduled keeps beating.
+            // 並行する呼び出し元のアタッチ情報が残り、そこからスケジュールしたハートビートも続く。
             Thread.sleep(100);
             int first = heartbeats.get();
             awaitHeartbeatAfter(heartbeats, first,
                     "heartbeat must keep beating after the refused close");
             // ...and its admission marker survived: a different identity
             // is still vetoed locally.
+            // 受付マーカーも残っているため、別の識別子は引き続きローカルで拒否される。
             DaemonException veto = assertThrows(DaemonException.class,
                     () -> client.submitTurn(SubmitHarnessTurn.builder()
                             .session(reloaded)
@@ -6652,6 +7079,9 @@ class HostedHarnessClientTest {
         // retained admission marker is provably stale and must not
         // survive: after the supported load recovery re-opens the same
         // id, a different prompt identity must reach the wire.
+        // R6-1。デタッチの 204 はサーバー側でセッションが消えたことを示すため、
+        // 保持されていた受付マーカーは古いと確定し、破棄する。サポートされる読み込み経路で
+        // 同じ ID を再度開いた後は、別のプロンプト識別子が通信先に届く必要がある。
         createSessionRoute();
         AtomicInteger promptCalls = new AtomicInteger();
         server.createContext("/session/" + SESSION_ID + "/prompt",
@@ -6700,6 +7130,9 @@ class HostedHarnessClientTest {
         // catch (DaemonHttpException) and reads getErrorCode(), so the
         // wire 409 shape must stay visible through that type with the
         // peer's refusal body intact.
+        // R5-1。このリポジトリでコード付きのプロンプト拒否を利用するのは managed-agent-server の
+        // HarnessCoordinator だけである。catch (DaemonHttpException) で捕捉して getErrorCode() を
+        // 読むので、通信先の拒否本文を保ち、409 をその例外型で参照できるようにする。
         createSessionRoute();
         server.createContext("/session/" + SESSION_ID + "/prompt",
                 exchange -> sendSessionJson(exchange, 409,
@@ -6737,6 +7170,8 @@ class HostedHarnessClientTest {
 
     // The pre-canonicalization digest shape: the as-built serialization,
     // key order untouched.
+    // 正規化する前のダイジェストの形式。組み立てたままの
+    // 順序でシリアライズし、キーの順序は変更しない。
     private static String legacyDigestOf(List<Map<String, Object>> content) {
         try {
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
@@ -6761,6 +7196,11 @@ class HostedHarnessClientTest {
         // terminal verdict on the status — ActionResponseCoordinator
         // completes the action as invalid_action_response on a 400 —
         // where the merge base requeued it.
+        // R5-4。フェンス前の 4xx（ここではフェンシング用ミドルウェアより先に
+        // 本文パーサーが返した 400）はルート到達前の拒否であり、Harness 自身の応答では
+        // ない。これを DaemonHttpException にすると、利用側がステータスを根拠に
+        // 処理を終了できてしまう。分岐元の実装ではキューに戻していたアクションを、
+        // ActionResponseCoordinator は 400 で invalid_action_response として完了させる。
         createSessionRoute();
         String actionId = "tool_approval_0123456789abcdef0123456789abcdef";
         server.createContext("/session/" + SESSION_ID + "/actions/"
@@ -6811,6 +7251,8 @@ class HostedHarnessClientTest {
                 });
         // The mismatch shape the Harness itself answers: same 404 as an
         // absent session.
+        // クライアント ID が一致しないときに Harness 自身が
+        // 返す応答。セッションがないときと同じ 404 を返す。
         server.createContext("/session/" + SESSION_ID + "/detach",
                 exchange -> {
                     exchange.getResponseHeaders().set(
@@ -6835,6 +7277,8 @@ class HostedHarnessClientTest {
                     .build());
             // The stale ref's tolerated 404 says nothing about the
             // incarnation the current owner re-opened.
+            // 古い参照のデタッチで許容された 404 から、現在の
+            // 所有者が開き直したセッションの状態は判断できない。
             client.detachSession(staleRef);
             DaemonException veto = assertThrows(DaemonException.class,
                     () -> client.submitTurn(SubmitHarnessTurn.builder()
@@ -6858,6 +7302,10 @@ class HostedHarnessClientTest {
         // session the turn ran on no longer exists, nothing can clear a
         // retained marker, and the re-opened id would stay vetoed for
         // this client's lifetime.
+        // R3-2 (b)。クローズ時の 204 でセッションの消滅が確定したら、
+        // DELETE の進行中に置かれたマーカーも破棄する。そのターンを実行した
+        // セッションはもう存在せず、マーカーを保持しても消すきっかけがない。
+        // 同じ ID を開き直してもクライアントの存続中ずっと拒否されることになる。
         createSessionRoute();
         CountDownLatch sawDelete = new CountDownLatch(1);
         CountDownLatch releaseDelete = new CountDownLatch(1);
@@ -6904,6 +7352,7 @@ class HostedHarnessClientTest {
             assertTrue(sawDelete.await(5, TimeUnit.SECONDS));
             // The DELETE is parked server-side; the submission plants its
             // marker mid-flight.
+            // DELETE がサーバー側で待機している間に、送信側がマーカーを置く。
             Future<?> submission = callers.submit(() -> {
                 client.submitTurn(SubmitHarnessTurn.builder()
                         .session(session)
@@ -6922,6 +7371,8 @@ class HostedHarnessClientTest {
             submission.get(5, TimeUnit.SECONDS);
             // The close proved the session gone after the marker was
             // planted: it must not survive to veto a different identity.
+            // マーカーを置いた後にクローズでセッションの消滅が確定した
+            // ので、マーカーを残して別の識別子を拒否してはならない。
             PromptReceipt receipt = client.submitTurn(
                     SubmitHarnessTurn.builder()
                             .session(session)
@@ -6998,6 +7449,7 @@ class HostedHarnessClientTest {
                     .payloadDigest(digest)
                     .build();
             // Outcome-unknown: the marker is retained and settled.
+            // 成否不明。送信が決着したマーカーを保持する。
             assertThrows(PromptAdmissionUnknownException.class,
                     () -> client.submitTurn(first));
             Future<?> retry = callers.submit(() -> {
@@ -7007,6 +7459,8 @@ class HostedHarnessClientTest {
             assertTrue(sawRetry.await(5, TimeUnit.SECONDS));
             // The retry's send is parked: the status answer must not clear
             // the marker underneath its open admission window.
+            // 再試行の送信は待機中である。その受付期間がまだ開いている間に、
+            // 状態照会への応答でマーカーを消してはならない。
             assertFalse(client.getStatus(session).hasActivePrompt());
             releaseRetry.countDown();
             retry.get(5, TimeUnit.SECONDS);
@@ -7016,6 +7470,10 @@ class HostedHarnessClientTest {
             // as it would: the busy-turn probe in the veto below reads that
             // live answer, so only a marker the earlier read wrongly
             // cleared lets the different identity through.
+            // 再び受け付けたマーカーは有効なので、別の識別子はローカルで拒否され、通信先には
+            // 届かない。これ以降、Harness は実運用時と同じく、受け付けたプロンプトが実行中だと
+            // 報告する。下の拒否判定で行う使用状況の照会ではその時点の応答を読むため、
+            // 別の識別子が通るのは以前の読み取りが誤ってマーカーを消した場合だけである。
             harnessActive.set(true);
             DaemonException veto = assertThrows(DaemonException.class,
                     () -> client.submitTurn(SubmitHarnessTurn.builder()
@@ -7090,6 +7548,7 @@ class HostedHarnessClientTest {
                     .payloadDigest(digest)
                     .build();
             // Outcome-unknown: the marker is retained and settled.
+            // 成否不明。送信が決着したマーカーを保持する。
             assertThrows(PromptAdmissionUnknownException.class,
                     () -> client.submitTurn(first));
             AtomicReference<Future<?>> retry = new AtomicReference<>();
@@ -7109,6 +7568,8 @@ class HostedHarnessClientTest {
             };
             // The retry's send is parked: the status answer must not clear
             // the marker underneath its open admission window.
+            // 再試行の送信は待機中である。その受付期間がまだ開いている間に、
+            // 状態照会への応答でマーカーを消してはならない。
             assertFalse(client.getStatus(session).hasActivePrompt());
             client.statusSnapshotProbe = () -> {};
             releaseRetry.countDown();
@@ -7119,6 +7580,10 @@ class HostedHarnessClientTest {
             // as it would: the busy-turn probe in the veto below reads that
             // live answer, so only a marker the earlier read wrongly
             // cleared lets the different identity through.
+            // 再び受け付けたマーカーは有効なので、別の識別子はローカルで拒否され、通信先には
+            // 届かない。これ以降、Harness は実運用時と同じく、受け付けたプロンプトが実行中だと
+            // 報告する。下の拒否判定で行う使用状況の照会ではその時点の応答を読むため、
+            // 別の識別子が通るのは以前の読み取りが誤ってマーカーを消した場合だけである。
             harnessActive.set(true);
             DaemonException veto = assertThrows(DaemonException.class,
                     () -> client.submitTurn(SubmitHarnessTurn.builder()
@@ -7190,6 +7655,8 @@ class HostedHarnessClientTest {
                     .build());
             // The stale ref's tolerated 404 proves nothing about the
             // re-opened incarnation: the current owner's marker survives.
+            // 古い参照に対して許容された 404 から、開き直したセッションの
+            // 状態は判断できない。現在の所有者のマーカーは保持する。
             client.closeSession(staleRef);
             DaemonException veto = assertThrows(DaemonException.class,
                     () -> client.submitTurn(SubmitHarnessTurn.builder()
@@ -7287,6 +7754,8 @@ class HostedHarnessClientTest {
             assertTrue(retrySeen.await(5, TimeUnit.SECONDS));
             // The owner is definitively refused while the retry's send is
             // parked: its release must keep the entry the retry joined.
+            // 再試行の送信が待機中に所有者の要求が確定的に拒否される。所有者側で
+            // 解放処理をしても、再試行が参加した記録は保持する必要がある。
             releaseOwner.countDown();
             Throwable ownerFailure = owner.get(5, TimeUnit.SECONDS);
             assertTrue(ownerFailure instanceof DaemonHttpException,
@@ -7297,6 +7766,8 @@ class HostedHarnessClientTest {
             assertNull(retry.get(5, TimeUnit.SECONDS));
             // The re-admitted turn is live: a different identity is
             // vetoed locally and never reaches the wire.
+            // 再び受け付けたターンは実行中のため、別の
+            // 識別子はローカルで拒否され、通信先には届かない。
             DaemonException veto = assertThrows(DaemonException.class,
                     () -> client.submitTurn(SubmitHarnessTurn.builder()
                             .session(session)
@@ -7328,6 +7799,13 @@ class HostedHarnessClientTest {
         // fact gone self-retires on its heartbeat's definitive
         // hosted_session_not_found 404 (pinned by
         // aSessionNotFoundHeartbeatRetiresTheAttachment).
+        // R17-4。ID 指定のクローズが成功すると、クローズ開始時に観測したセッションの
+        // 削除が確定する。ただし 204 は、並行する loadSession が同じ ID を再登録する前に
+        // 送った DELETE への応答である。相手は新しいアタッチのハートビートをなお受け付けるので、
+        // こちらが新しい登録まで破棄すると、開き直したセッションはクライアントの存続中ずっと
+        // ハートビートを失う。成功時に破棄するのは観測済みのアタッチ情報だけである。本当に
+        // セッションが消えている登録は、ハートビートが確定的な 404 hosted_session_not_found を
+        // 受けて自ら終了する。これは aSessionNotFoundHeartbeatRetiresTheAttachment で検証する。
         createSessionRoute();
         AtomicInteger heartbeats = new AtomicInteger();
         server.createContext("/session/" + SESSION_ID + "/heartbeat",
@@ -7378,16 +7856,21 @@ class HostedHarnessClientTest {
             assertTrue(deleteSeen.await(5, TimeUnit.SECONDS));
             // A concurrent caller re-registers the session while the
             // DELETE is in flight.
+            // DELETE の進行中に別の呼び出し元がセッションを再登録する。
             client.loadSession(new LoadHarnessSession(SESSION_ID));
             releaseDelete.countDown();
             assertNull(close.get(5, TimeUnit.SECONDS));
             // The mid-flight replacement attachment postdates the
             // observation the 204 answers, so it survives the close and
             // keeps beating.
+            // 送信中に作られた新しいアタッチ情報は、204 が対応する
+            // 観測時点より後のものなので、クローズ後も残りハートビートを続ける。
             Thread.sleep(100);
             int beating = heartbeats.get();
             // A loaded runner can delay the 10ms heartbeat task past a fixed
             // observation window; wait for the replacement's beat instead.
+            // 負荷の高いランナーでは、10 ms のハートビートタスクが固定の観測期間を
+            // 過ぎてから実行されることがあるため、新しいアタッチのハートビートを待つ。
             awaitHeartbeatAfter(heartbeats, beating,
                     "the re-registered attachment must keep beating");
         } finally {
@@ -7407,6 +7890,11 @@ class HostedHarnessClientTest {
         // hosted_session_not_found 404 and self-retires — the periodic
         // task leaves the scheduler and no heartbeat is issued again,
         // instead of beating against the dead session forever.
+        // R16-1。参照指定のクローズでセッションを削除する際は識別子が一致するアタッチ情報を
+        // 破棄するため、並行する読み込みが別のクライアント ID で登録したアタッチは残る。
+        // 204 によってセッション自体は削除済みなので、残った登録のハートビートには
+        // 確定的な 404 hosted_session_not_found が返り、その登録は自ら終了する。定期タスクは
+        // スケジューラーから外れ、消滅したセッションにハートビートを送り続けることもない。
         createSessionRoute();
         AtomicInteger heartbeats = new AtomicInteger();
         server.createContext("/session/" + SESSION_ID + "/heartbeat",
@@ -7472,6 +7960,7 @@ class HostedHarnessClientTest {
             assertTrue(deleteSeen.await(5, TimeUnit.SECONDS));
             // A concurrent caller re-registers the session under a new
             // client identity while the DELETE is in flight.
+            // DELETE の進行中に別の呼び出し元が新しいクライアント識別子でセッションを再登録する。
             client.loadSession(new LoadHarnessSession(SESSION_ID));
             releaseDelete.countDown();
             assertNull(close.get(5, TimeUnit.SECONDS));
@@ -7479,6 +7968,9 @@ class HostedHarnessClientTest {
             // survivor's heartbeat met the definitive 404 and
             // self-retired: the scheduler queue drains and the heartbeats
             // stop.
+            // クローズが破棄したのは自分の識別子に対応するアタッチ情報だけである。
+            // 残った登録もハートビートへの確定的な 404 を受けて自ら終了し、
+            // スケジューラーのキューが空になってハートビートが止まる。
             awaitSchedulerDrained(client);
             Thread.sleep(100);
             int last = heartbeats.get();
@@ -7501,6 +7993,11 @@ class HostedHarnessClientTest {
         // so the attachment retires itself: it leaves the attachments map
         // and cancels its periodic task instead of beating against the
         // dead session for the client's lifetime.
+        // R17-4/R16-1。ハートビートにフェンスされた確定的な 404 hosted_session_not_found が
+        // 返ると、サーバー側のセッション記録が消えたと分かる。セッションを
+        // 削除するクローズやデタッチで使う根拠と同じである。アタッチ情報は
+        // attachments マップから自分を取り除いて定期タスクをキャンセルし、
+        // 消えたセッションにクライアントの存続中ずっとハートビートを送ることを防ぐ。
         createSessionRoute();
         AtomicInteger heartbeats = new AtomicInteger();
         server.createContext("/session/" + SESSION_ID + "/heartbeat",
@@ -7523,6 +8020,8 @@ class HostedHarnessClientTest {
             createSession(client);
             // The first heartbeat self-retires the attachment: the
             // scheduler queue drains and no further heartbeat is issued.
+            // 最初のハートビートでアタッチ情報が自ら終了する。スケジューラーの
+            // キューが空になり、その後ハートビートは送られない。
             awaitSchedulerDrained(client);
             Thread.sleep(100);
             int last = heartbeats.get();
@@ -7542,6 +8041,10 @@ class HostedHarnessClientTest {
         // registered listener must receive that exact reference so the
         // consumer can evict its own cache by identity — a reloaded
         // replacement gets its own notice, never the retired one's.
+        // コントロールプレーンはこのクライアントとは別に参照をキャッシュする。
+        // 確定的な 404 をハートビートが受けるとここでアタッチ情報を破棄する。
+        // 登録済みリスナーにはまさにその参照を渡す必要がある。利用側は参照の同一性に
+        // 基づいて自身のキャッシュを削除でき、再読み込みした参照には自分自身の通知だけが届く。
         createSessionRoute();
         server.createContext("/session/" + SESSION_ID + "/heartbeat",
                 exchange -> {
@@ -7577,6 +8080,9 @@ class HostedHarnessClientTest {
         // A proven generation change discards every local record for the
         // peer; the attachment's retirement rides the same notice so the
         // consumer's cache does not outlive the client's.
+        // 世代交代が確定すれば相手に対応するすべてのローカル記録を破棄する。
+        // 同じ通知でアタッチ情報の破棄も伝え、クライアントがキャッシュを
+        // 捨てた後に利用側のキャッシュだけが残らないようにする。
         createSessionRoute();
         server.createContext("/session/" + SESSION_ID + "/heartbeat",
                 exchange -> {
@@ -7624,6 +8130,11 @@ class HostedHarnessClientTest {
         // session must still retire that marker — the retirement must not
         // sit behind the attachment gate — or the local one-turn veto
         // wedges the re-opened id for this client's lifetime.
+        // R10-4。hosted_turn_active でクローズが拒否された場合はアタッチ情報を
+        // 破棄して受付台帳を保持するため、アタッチにひも付かないマーカーが残る。
+        // ライフサイクルのデタッチが 204 を返してセッションを削除したら、この
+        // マーカーも破棄する。破棄をアタッチ情報の有無に依存させると、同じ ID を
+        // 開き直してもクライアントの存続中ずっとローカルの 1 ターン制限で拒否される。
         createSessionRoute();
         runningStatusRoute();
         AtomicInteger promptCalls = new AtomicInteger();
@@ -7692,6 +8203,7 @@ class HostedHarnessClientTest {
             assertEquals(409, refusal.getStatusCode());
             // The refused close kept the ledger: a different identity is
             // vetoed locally.
+            // クローズが拒否され台帳が保持されたので、別の識別子はローカルで拒否される。
             DaemonException veto = assertThrows(DaemonException.class,
                     () -> client.submitTurn(SubmitHarnessTurn.builder()
                             .session(session)
@@ -7706,6 +8218,8 @@ class HostedHarnessClientTest {
             assertEquals(1, promptCalls.get());
             // The lifecycle detach's 204 deletes the session: the
             // orphaned marker retires with it.
+            // ライフサイクルのデタッチが 204 を返してセッションを削除すると、
+            // 対応するアタッチを失っていたマーカーも破棄される。
             var authority = Map.<String, Object>of("operationId",
                     "delete-1", "claimGeneration", 2);
             if (byId) {
@@ -7741,6 +8255,11 @@ class HostedHarnessClientTest {
         // under an earlier client identity. Identity-matched retirement
         // would leave the older marker to veto every later prompt
         // identity for this client's lifetime.
+        // R10-5。参照指定のクローズが返す 204 はセッションの削除を意味する。
+        // identity() はクライアント ID が一致するときだけルートに応答するためである。
+        // そのセッション ID に対応するマーカーは、以前のクライアント識別子で置かれた
+        // ものも含め、すべて古い。識別子の一致だけで破棄を決めると以前のマーカーは残り、
+        // クライアントの存続中ずっと、その後のあらゆるプロンプト識別子が拒否される。
         server.createContext("/session", exchange ->
                 sendSessionJson(exchange, 200, sessionJson()));
         server.createContext("/session/" + SESSION_ID + "/load",
@@ -7769,6 +8288,8 @@ class HostedHarnessClientTest {
         server.createContext("/session/" + SESSION_ID, exchange -> {
             // The current owner's fenced DELETE: the route deletes the
             // session and answers 204.
+            // 現在の所有者が送ったフェンス付きの DELETE に対して、
+            // ルートはセッションを削除して 204 を返す。
             assertEquals("client-2",
                     exchange.getRequestHeaders().getFirst(
                             HostedHarnessClient.CLIENT_ID_HEADER));
@@ -7784,6 +8305,7 @@ class HostedHarnessClientTest {
         try (HostedHarnessClient client = newClient()) {
             HarnessSessionRef older = createSession(client);
             // The marker is planted under the first client identity.
+            // マーカーは最初のクライアント識別子で置かれる。
             assertNotNull(client.submitTurn(SubmitHarnessTurn.builder()
                     .session(older)
                     .promptId(PROMPT_ID)
@@ -7795,6 +8317,8 @@ class HostedHarnessClientTest {
                     new LoadHarnessSession(SESSION_ID));
             // The 204 deletes the session: the marker the older identity
             // planted is stale regardless of the submitting identity.
+            // 204 はセッションの削除を示すため、古い識別子で置かれた
+            // マーカーは、どの識別子から送信したかにかかわらず古くなる。
             client.closeSession(current);
             HarnessSessionRef reopened = client.loadSession(
                     new LoadHarnessSession(SESSION_ID));
@@ -7818,6 +8342,9 @@ class HostedHarnessClientTest {
         // definitive, non-generation refusal says nothing about a turn
         // detach leaves running server-side, so the admission ledger
         // stays and a different identity remains vetoed locally.
+        // R3-6。aTurnActiveCloseKeepsTheLedger をデタッチでも検証する。世代交代に
+        // 起因しない確定的な拒否から、デタッチ後もサーバーで動いているターンの状態は
+        // 判断できない。受付台帳を維持し、引き続き別の識別子をローカルで拒否する。
         createSessionRoute();
         AtomicInteger promptCalls = new AtomicInteger();
         server.createContext("/session/" + SESSION_ID + "/prompt",
@@ -7866,6 +8393,9 @@ class HostedHarnessClientTest {
         // that can observe a proven generation change — and it must
         // retire the admission ledger too, or the ledger's veto wedges
         // the session for the client's lifetime.
+        // R4-3。heartbeatInterval(Duration.ZERO) で構築したクライアントは定期ハートビートを
+        // 設定しない。確実な世代交代を観測できる入口は公開呼び出しだけなので、そこで受付台帳も
+        // 破棄する必要がある。台帳が残るとクライアントが存続する間、セッションは拒否され続ける。
         createSessionRoute();
         AtomicInteger promptCalls = new AtomicInteger();
         server.createContext("/session/" + SESSION_ID + "/prompt",
@@ -7895,6 +8425,7 @@ class HostedHarnessClientTest {
                     () -> client.heartbeat(session));
             // The ledger retired with the rest of the peer's state: a
             // different identity is not vetoed locally.
+            // 相手のほかの状態とともに台帳も破棄されたため、別の識別子はローカルで拒否されない。
             PromptReceipt receipt = client.submitTurn(
                     SubmitHarnessTurn.builder()
                             .session(session)
@@ -7915,6 +8446,8 @@ class HostedHarnessClientTest {
         // R4-3: the read path observes the same proof through the same
         // validateGeneration chain and follows the same rule: the peer
         // restarted, so every local record for it is dead.
+        // R4-3。読み取り経路でも同じ validateGeneration の呼び出しを通じて同じ根拠を得る。
+        // 相手が再起動したので、その相手に対応するすべてのローカル記録を無効とする。
         createSessionRoute();
         AtomicInteger promptCalls = new AtomicInteger();
         server.createContext("/session/" + SESSION_ID + "/prompt",
@@ -7967,6 +8500,9 @@ class HostedHarnessClientTest {
         // ownership-gated: a same-identity retry whose send escapes
         // unchecked before dispatch must not delete the earlier entry —
         // the escape says nothing about the owner's admission window.
+        // R4-5。非検査の例外などがディスパッチ前に外に出る経路でも、自分が所有する
+        // 場合にだけマーカーを解放する。同じ識別子による再試行がその段階で失敗しても、
+        // 所有者の受付期間については何も分からないので、以前の記録を削除してはならない。
         createSessionRoute();
         AtomicInteger promptCalls = new AtomicInteger();
         server.createContext("/session/" + SESSION_ID + "/prompt",
@@ -7983,6 +8519,8 @@ class HostedHarnessClientTest {
             public void execute(Runnable command) {
                 // Only the caller's dispatch: a selector-thread task trailing
                 // the previous response must not take the injected fault.
+                // 呼び出し元のディスパッチだけを対象とする。前の応答に
+                // 続くセレクタースレッドのタスクに、テスト用の障害がかからないようにする。
                 if (Thread.currentThread() == caller
                         && failNextSend.getAndSet(false)) {
                     throw new SecurityException("synthetic send failure");
@@ -8010,11 +8548,14 @@ class HostedHarnessClientTest {
                     .build();
             // Outcome-unknown: the marker is retained, settled, with
             // nothing admitted server-side.
+            // 成否不明。サーバー側では何も受け付けていないが、送信が決着したマーカーを保持する。
             assertThrows(PromptAdmissionUnknownException.class,
                     () -> client.submitTurn(first));
             assertEquals(1, promptCalls.get());
             // The same-identity retry is not the marker's owner; its
             // pre-dispatch escape must leave the earlier entry alone.
+            // 同じ識別子での再試行はマーカーの所有者ではない。
+            // ディスパッチ前に例外等が外に出ても、以前の記録は変更しない。
             failNextSend.set(true);
             assertThrows(SecurityException.class,
                     () -> client.submitTurn(first));
@@ -8042,6 +8583,9 @@ class HostedHarnessClientTest {
         // The published tick formula, pinned on both sides: a tenth of the
         // budget keeps the abort close to the bound, and the 100 ms floor
         // bounds the single scheduler thread's wake rate.
+        // 公開されている監視周期の計算式を両側から確認する。許容時間の
+        // 10 分の 1 として期限に近い時刻で中止できるようにし、100 ms の
+        // 下限を設けてスケジューラーの唯一のスレッドが起きる頻度を抑える。
         assertEquals(200L,
                 HarnessEventStream.idleWatchdogIntervalMillis(2000L));
         assertEquals(100L,
@@ -8060,6 +8604,12 @@ class HostedHarnessClientTest {
         // and the queued period below — while the wall-clock assertions
         // charge the full budget and reject a fire later than a sanity
         // ceiling.
+        // R4-4。外側の監視処理の期限を決める目安として公開する中止時刻の範囲は、
+        // 許容時間から「許容時間＋max(100 ms, 許容時間の 10 分の 1)」までである。
+        // 上限は公称値であり、実際にはスケジューラーと読み取り側が起きるまでの遅延も含む。
+        // 高負荷ではこれを超えることがある（ここでは上限 2200 ms に対して 2500 ms を観測）。
+        // 周期は上の計算式と下のキュー内の周期で直接検証し、実時間のアサーションでは
+        // 許容時間全体を費やしたか、妥当な上限を過ぎてから発火していないかを確かめる。
         advertiseEventKeepalive();
         createSessionRoute();
         CountDownLatch release = new CountDownLatch(1);
@@ -8094,11 +8644,15 @@ class HostedHarnessClientTest {
                 // The fixture's 2000 ms budget fixes the tick at 200 ms; a
                 // formula mutation must not silently loosen the bound this
                 // test derives from it.
+                // このテストの許容時間は 2000 ms なので周期は 200 ms に決まる。式が
+                // 変わったために、そこから導く上限まで知らずに緩めてしまわないようにする。
                 assertEquals(200L, expectedTickMillis);
                 ScheduledThreadPoolExecutor scheduler = client.scheduler();
                 // A periodic task is off the delay queue while it runs, so
                 // the queue is read on the single scheduler thread, where
                 // a live watchdog must be queued.
+                // 定期タスクは実行中は遅延キューから外れる。スケジューラーの唯一のスレッド上で
+                // キューを読むことで、有効な監視タスクが必ずキューにあるときに確認できる。
                 int queued = scheduler.submit(
                         () -> scheduler.getQueue().size()).get();
                 assertEquals(1, queued,
@@ -8109,6 +8663,10 @@ class HostedHarnessClientTest {
                 // coarse-tick regression (a 1000 ms tick) does not abort
                 // before ~2700 ms. The queued tick's delay then exposes a
                 // period that outgrew the interval.
+                // 周期はストリーム作成時から始まる。現行の周期の 1.5 回分が過ぎてから
+                // 待機するとちょうど周期の中間に入り、約 2100 ms で中止される。周期が
+                // 粗くなる回帰（1000 ms 周期）なら約 2700 ms まで中止されない。キューに
+                // 入っている次のタスクの遅延時間からも、周期が想定間隔を超えたことを検出できる。
                 Thread.sleep(expectedTickMillis
                         + expectedTickMillis / 2);
                 Delayed nextTick = (Delayed) scheduler.submit(
@@ -8135,6 +8693,8 @@ class HostedHarnessClientTest {
                 // A watchdog that never fires fails the assertThrows above
                 // when the 10 s preemptive timeout expires; this ceiling
                 // only bounds how late a firing watchdog may abort.
+                // 監視が一度も発火しない場合は、10 秒の強制タイムアウトで上の assertThrows が失敗する。
+                // ここでの上限は、実際に発火する監視がどこまで遅れて中止を行えるかだけを制限する。
                 assertTrue(elapsedMillis < 3000,
                         "the idle watchdog fired later than 3 s after the "
                                 + "park: " + elapsedMillis);
@@ -8149,6 +8709,8 @@ class HostedHarnessClientTest {
     void automationOperationRejectsNonSuccessStatuses() {
         // A codeless intermediary 503 is an ambiguous answer, retried as
         // unknown; a refusal with a code flows out translated.
+        // 中継機器からのコードなしの 503 はあいまいな応答で、成否不明として
+        // 再試行する。コード付きの拒否は対応するエラーに変換して呼び出し側へ伝える。
         server.createContext(
                 "/session/" + SESSION_ID + "/automations/operations",
                 exchange -> sendJson(exchange, 503, "Service Unavailable",
@@ -8202,6 +8764,7 @@ class HostedHarnessClientTest {
     }
 
     /** Delegates to a real client and records each exchange it carries. */
+    // 実際のクライアントに委譲し、そこを通る各通信を記録する。
     private static final class RecordingHttpClient extends HttpClient {
         private final HttpClient delegate;
         private final List<String> sent;
@@ -8279,6 +8842,8 @@ class HostedHarnessClientTest {
 
     // The journal-contract marker is part of negotiation: a build too old to
     // open message.delta journals is refused once here, not per Session.
+    // ジャーナル契約のマーカーもネゴシエーションの対象である。message.delta ジャーナルを
+    // 開けない古いビルドはここで一度だけ拒否し、セッションごとに拒否を繰り返さない。
     @Test
     void refusesAHarnessWithoutTheJournalContractToken() {
         capabilitiesBody.set(
@@ -8291,6 +8856,8 @@ class HostedHarnessClientTest {
 
     // The load timeout is a distinct builder knob, validated like the
     // other timeouts.
+    // 読み込み用のタイムアウトはビルダーの独立した
+    // 設定で、他のタイムアウトと同様に検証する。
     @Test
     void loadTimeoutMustBePositive() {
         assertThrows(IllegalArgumentException.class,
@@ -8301,6 +8868,9 @@ class HostedHarnessClientTest {
     // The two knobs discriminate at the call site: a recovery-flagged load
     // pays loadTimeout while a plain attach load meets requestTimeout
     // (which also guards the connector's ConcurrentHashMap bin locks).
+    // 呼び出し時に 2 つの設定を使い分ける。回復フラグのある読み込みには loadTimeout、
+    // 通常のアタッチのための読み込みには requestTimeout を適用する。requestTimeout は
+    // コネクターの ConcurrentHashMap のビン単位のロックにも時間制限を設ける。
     @Test
     void recoveryLoadUsesLoadTimeoutPlainLoadUsesRequestTimeout()
             throws Exception {
@@ -8322,6 +8892,9 @@ class HostedHarnessClientTest {
                 // inside build(); give it headroom past the contended-lane
                 // round trip while keeping requestTimeout < sleep <
                 // loadTimeout so the discrimination itself is unchanged.
+                // requestTimeout は build() 内の /capabilities ネゴシエーションにも
+                // 適用する。競合のある環境での通信往復に余裕を持たせつつ、requestTimeout
+                // < sleep < loadTimeout の関係を保ってタイムアウトの使い分けを検証する。
                 .requestTimeout(Duration.ofMillis(1_000))
                 .loadTimeout(Duration.ofSeconds(10))
                 .build()) {
@@ -8334,6 +8907,8 @@ class HostedHarnessClientTest {
             // The drive disjunct of the same predicate: an active takeover
             // drive (passive=false, drive=true) also pays loadTimeout —
             // the connector's headline recovery path.
+            // 同じ判定で drive 条件を満たす場合。能動的に引き継ぎを進めるとき（passive=false、
+            // drive=true）にも loadTimeout を使う。コネクターの主要な回復経路である。
             assertNotNull(client.loadSession(
                     new LoadHarnessSession(SESSION_ID, null, false, null,
                             true)));
@@ -8343,6 +8918,9 @@ class HostedHarnessClientTest {
     // The serve delegating app answers with a bare 404 while its runtime is
     // still starting (before the contract middleware exists); that window is
     // transient, never a protocol defect (G3 Harness-restart race).
+    // serve の委譲アプリは、ランタイムがまだ起動中で契約を適用するミドルウェアが
+    // 存在しない間、付加情報のない 404 を返す。これは一時的な状態で
+    // あり、プロトコルの欠陥ではない（G3 Harness 再起動時の競合）。
     @Test
     void preContract404IsTransientNotAProtocolDefect() {
         createSessionRoute();
@@ -8426,6 +9004,8 @@ class HostedHarnessClientTest {
                     .build());
             // The stale ref's tolerated 404 says nothing about the
             // incarnation the current owner re-opened.
+            // 古い参照に対して許容された 404 から、現在の
+            // 所有者が開き直したセッションの状態は判断できない。
             client.detachLifecycle(staleRef, Map.of());
             DaemonException veto = assertThrows(DaemonException.class,
                     () -> client.submitTurn(SubmitHarnessTurn.builder()
@@ -8453,6 +9033,11 @@ class HostedHarnessClientTest {
         // and the re-opened id would stay vetoed for this client's
         // lifetime. The id-only overload retires it only when no re-load
         // raced the round trip; nothing races here.
+        // R10-4（参照指定）と R15-2（ID のみ指定）。デタッチへの 204 でセッションの消滅が確定したら、
+        // デタッチ進行中に置かれたマーカーも破棄する。そのターンが動いていたセッションは
+        // 消えており、保持したマーカーを消すきっかけはもうない。同じ ID を開き直しても
+        // クライアントの存続中ずっと拒否されてしまう。ID のみのオーバーロードでは、通信の
+        // 往復中に再読み込みとの競合がなかった場合だけ破棄する。このテストでは競合は起きない。
         createSessionRoute();
         CountDownLatch sawDetach = new CountDownLatch(1);
         CountDownLatch releaseDetach = new CountDownLatch(1);
@@ -8502,12 +9087,16 @@ class HostedHarnessClientTest {
             assertTrue(sawDetach.await(5, TimeUnit.SECONDS));
             // The detach is parked server-side; the submission plants its
             // marker mid-flight and is admitted.
+            // デタッチがサーバー側で待機している間に、送信側が
+            // マーカーを置き、その送信が受け付けられる。
             assertNotNull(client.submitTurn(requestForSession(block,
                     session)));
             releaseDetach.countDown();
             assertNull(detach.get(5, TimeUnit.SECONDS));
             // The 204 proved the session gone after the marker was
             // planted: it must not survive to veto a different identity.
+            // マーカーが置かれた後に 204 でセッションの消滅が確定した
+            // ため、マーカーを残して別の識別子を拒否してはならない。
             PromptReceipt receipt = client.submitTurn(
                     SubmitHarnessTurn.builder()
                             .session(session)
@@ -8541,6 +9130,12 @@ class HostedHarnessClientTest {
         // vetoed locally. The Harness reports a prompt running
         // throughout, so the busy-turn probe cannot heal a leftover
         // marker: only the kept record lets the next prompt through.
+        // デタッチや DELETE が閉じるのは稼働中のセッションだけで、永続ジャーナルは残る。
+        // 再読み込み後、決着済みの promptId を同じ識別子で再送すると、ルートはその
+        // ジャーナルから 202 を返し、追加の終端イベントは出さない。すべての終了経路で
+        // 終端イベントの記録を維持しないと、再送のマーカーが消せず、別の識別子がローカルで
+        // 拒否される。この間 Harness は一貫してプロンプト実行中と報告するため、使用状況の
+        // 照会では残ったマーカーを回収できない。記録を保持して初めて次のプロンプトが通る。
         createSessionRoute();
         AtomicInteger promptCalls = new AtomicInteger();
         server.createContext("/session/" + SESSION_ID + "/prompt",
@@ -8549,6 +9144,7 @@ class HostedHarnessClientTest {
                     var request = JsonSupport.parseObject(
                             readBody(exchange), "prompt");
                     // Both incarnations' client ids submit here.
+                    // ここでは開き直す前後の両方のクライアント ID が送信する。
                     exchange.getResponseHeaders().set(
                             HostedHarnessClient.BOOT_ID_HEADER, BOOT_ID);
                     sendJson(exchange, 202,
@@ -8582,6 +9178,7 @@ class HostedHarnessClientTest {
             try {
                 // Consume the terminal event: the marker clears and the
                 // terminal promptId is recorded.
+                // 終端イベントを消費すると、マーカーは消え、終了した promptId が記録される。
                 DaemonEvent ended = assertTimeoutPreemptively(
                         Duration.ofSeconds(5), stream::next);
                 assertEquals("turn_complete", ended.getType());
@@ -8593,6 +9190,8 @@ class HostedHarnessClientTest {
                     new LoadHarnessSession(SESSION_ID));
             // The journal answers the settled prompt's replay: the 202
             // owes no terminal event, so no marker may survive it.
+            // 決着済みプロンプトの再送にはジャーナルから応答する。202 に
+            // 続いて終端イベントは来ないため、マーカーを残してはならない。
             assertNotNull(client.submitTurn(requestForSession(block,
                     reopened)));
             PromptReceipt receipt = client.submitTurn(
@@ -8633,6 +9232,7 @@ class HostedHarnessClientTest {
                     var request = JsonSupport.parseObject(
                             readBody(exchange), "prompt");
                     // Both incarnations' client ids submit here.
+                    // ここでは開き直す前後の両方のクライアント ID が送信する。
                     exchange.getResponseHeaders().set(
                             HostedHarnessClient.BOOT_ID_HEADER, BOOT_ID);
                     sendJson(exchange, 202,
@@ -8644,6 +9244,8 @@ class HostedHarnessClientTest {
         teardownRoutes(entrance);
         // The re-loaded incarnation's turn is running: the busy-turn
         // probe reads that live answer and keeps the marker.
+        // 開き直したセッションのターンは実行中である。使用状況の
+        // 照会にはその実際の状態が返り、マーカーが保持される。
         runningStatusRoute();
         Map<String, Object> block = Map.of(
                 "type", "text", "text", "detach-reload-race");
@@ -8665,6 +9267,7 @@ class HostedHarnessClientTest {
             });
             // The teardown answered 204 and removed the attachment; its
             // ledger retirement is still ahead of it.
+            // 終了処理が 204 を返してアタッチ情報を削除した時点。台帳はまだ破棄されていない。
             assertTrue(cancelEntered.await(5, TimeUnit.SECONDS));
             HarnessSessionRef reloaded = client.loadSession(
                     new LoadHarnessSession(SESSION_ID));
@@ -8702,6 +9305,10 @@ class HostedHarnessClientTest {
         // identity's marker, which no event can clear any more. The
         // Harness reports a prompt running, so only the retirement — not
         // the busy-turn probe — lets the next prompt through.
+        // 競合のもう一方のケース。再読み込みでアタッチ情報だけを登録し、マーカーを
+        // 置いていない場合は、すでに終了した識別子のマーカーを保護してはならない。もうどの
+        // イベントでもそのマーカーを消せない。Harness はプロンプト実行中と報告するため、
+        // 次のプロンプトを通せるのは台帳を破棄した場合だけで、使用状況の照会では回復できない。
         createSessionRoute();
         AtomicInteger promptCalls = new AtomicInteger();
         server.createContext("/session/" + SESSION_ID + "/prompt",
@@ -8731,6 +9338,7 @@ class HostedHarnessClientTest {
         try {
             HarnessSessionRef original = createSession(client);
             // Outcome-unknown: the original identity's marker stays.
+            // 成否不明。元の識別子のマーカーは保持する。
             assertThrows(PromptAdmissionUnknownException.class,
                     () -> client.submitTurn(requestForSession(block,
                             original)));
@@ -8778,6 +9386,11 @@ class HostedHarnessClientTest {
         // The entry now speaks for the re-loaded identity's attempt, so it
         // must stay; the retry's 202 then republishes it, and a different
         // prompt is vetoed locally while the admitted one runs.
+        // 再読み込み後のディスパッチャーは、成否不明のプロンプトを同じ promptId とダイジェストで
+        // 再試行する。再試行は終了する側の識別子のマーカーに参加し、終了処理が記録を
+        // 破棄する時点でまだ進行中である。この記録は今や再読み込み後の識別子による試行も
+        // 表しているので、保持する必要がある。その後、再試行の 202 により再度公開され、
+        // 受け付けたプロンプトの実行中は別のプロンプトがローカルで拒否される。
         createSessionRoute();
         AtomicInteger promptCalls = new AtomicInteger();
         CountDownLatch retryEntered = new CountDownLatch(1);
@@ -8866,6 +9479,9 @@ class HostedHarnessClientTest {
         // The tolerated-404 twin: the stale ref's identity planted the
         // marker, but the re-loaded identity's same-identity retry joined
         // it and is in flight, so the stale ref's 404 must not retire it.
+        // 許容される 404 の場合も同じである。マーカーを置いたのは古い参照の識別子だが、
+        // 同一のプロンプト識別子を使う再読み込み後の再試行がすでに参加しており、
+        // 現在も進行中である。古い参照に対する 404 でマーカーを破棄してはならない。
         createSessionRoute();
         AtomicInteger promptCalls = new AtomicInteger();
         CountDownLatch retryEntered = new CountDownLatch(1);
@@ -8894,6 +9510,8 @@ class HostedHarnessClientTest {
                 });
         // The Harness now belongs to the re-loaded identity: the stale
         // ref's teardown is answered with the identity-scoped 404.
+        // 現在の Harness は再読み込み後の識別子に属する。
+        // 古い参照による終了処理には、その識別子を対象とした 404 を返す。
         com.sun.net.httpserver.HttpHandler notFound = exchange ->
                 sendJson(exchange, 404,
                         "{\"code\":\"hosted_session_not_found\"}", true);
@@ -8944,6 +9562,9 @@ class HostedHarnessClientTest {
     // The 204 teardown routes for every endSession entrance, answered for
     // the original identity (or none, on the headerless overloads), plus
     // a load that re-opens the session under client-2.
+    // endSession のすべての入口について終了処理に 204 を返すルートを用意する。元の
+    // クライアント識別子に対して応答し、ヘッダーを持たないオーバーロードでは識別子なし
+    // で応答する。加えて、client-2 としてセッションを開き直す読み込みも用意する。
     private void teardownRoutes(String entrance) {
         boolean headerless = "lifecycleById".equals(entrance)
                 || "closeById".equals(entrance);
@@ -8992,6 +9613,9 @@ class HostedHarnessClientTest {
         // No teardown retires a terminal-event record, so the map bounds
         // itself: past the limit the least recently used session's record
         // goes, and a record read since keeps its place.
+        // 終了処理では終端イベントの記録を破棄しないため、マップ自体で
+        // 件数を制限する。上限を超えると、最後に使われてから最も時間の
+        // たったセッションの記録を削除する。その間に読み取られた記録は残る。
         try (HostedHarnessClient client = newClient()) {
             Field limitField = HostedHarnessClient.class.getDeclaredField(
                     "TERMINAL_RECORD_LIMIT");
@@ -9033,6 +9657,9 @@ class HostedHarnessClientTest {
     // Unbounded until saturated, then refuses offers (from one thread when
     // set): a burst of client setup tasks on a slow runner can never trip
     // the injected rejection.
+    // 飽和するまでは無制限で受け付け、その後は offer を拒否する
+    // （設定時は 1 スレッドからの offer に限定）。遅いランナーでクライアントの
+    // セットアップタスクが集中しても、テスト用の拒否を引き起こさない。
     private static final class SaturatableQueue
             extends LinkedBlockingQueue<Runnable> {
         volatile boolean saturated;
@@ -9109,6 +9736,10 @@ class HostedHarnessClientTest {
         // provably stale, exactly like the close path's split. The
         // tolerated-404 half stays identity-matched
         // (aStaleRefDetachKeepsTheCurrentOwnersMarker).
+        // R6-1。デタッチへの 204 はセッションそのものの削除を示すため、受付台帳は無条件で
+        // 破棄する。同じセッション ID に以前のアタッチ識別子で置いたマーカーも確実に古い。
+        // この場合分けはクローズ経路と同じで、許容される 404 の場合は引き続き識別子が
+        // 一致するものだけを破棄する（aStaleRefDetachKeepsTheCurrentOwnersMarker）。
         runningStatusRoute();
         server.createContext("/session", exchange ->
                 sendSessionJson(exchange, 200, sessionJson()));
@@ -9152,6 +9783,8 @@ class HostedHarnessClientTest {
                     new LoadHarnessSession(SESSION_ID));
             // The current identity's 204 detach proves the session gone:
             // the older identity's marker retires with it.
+            // 現在の識別子によるデタッチへの 204 はセッションの
+            // 消滅を示すため、以前の識別子のマーカーも破棄する。
             client.detachSession(reloaded);
             PromptReceipt receipt = client.submitTurn(
                     SubmitHarnessTurn.builder()
@@ -9178,6 +9811,12 @@ class HostedHarnessClientTest {
         // the supported load recovery re-opens the id. The tolerated-404
         // half stays identity-matched
         // (aStaleRefLifecycleDetachKeepsTheCurrentOwnersMarker).
+        // R10-4。同じ状況を detachLifecycle で検証する。参照指定のオーバーロードが
+        // 返す 204 は、detachSession と同じく削除を証明する。同じセッション ID に以前の
+        // 識別子で置いたマーカーも古いと確定する。セッションはもう存在せず、保持して
+        // もマーカーを消すきっかけがない。読み込みで同じ ID を開き直しても、その後の
+        // すべての識別子が拒否されてしまう。許容される 404 では、引き続き識別子が一致する
+        // ものだけを破棄する（aStaleRefLifecycleDetachKeepsTheCurrentOwnersMarker）。
         runningStatusRoute();
         server.createContext("/session", exchange ->
                 sendSessionJson(exchange, 200, sessionJson()));
@@ -9221,6 +9860,8 @@ class HostedHarnessClientTest {
                     new LoadHarnessSession(SESSION_ID));
             // The current identity's 204 lifecycle detach proves the
             // session gone: the older identity's marker retires with it.
+            // 現在の識別子によるライフサイクルのデタッチへの 204 は
+            // セッションの消滅を示すため、以前の識別子のマーカーも破棄する。
             client.detachLifecycle(reloaded,
                     Map.of("operationId", "delete-1", "claimGeneration", 2));
             PromptReceipt receipt = client.submitTurn(
@@ -9246,6 +9887,10 @@ class HostedHarnessClientTest {
         // in flight postdates the snapshot, and a proven restart kills
         // every local record for the old peer — the retained marker would
         // veto every later identity for the client's lifetime.
+        // R11-1。参照指定のクローズで世代交代を処理する場合には観測済みスナップショットに限定する
+        // 規則を使わない。DELETE の進行中に公開されたマーカーはスナップショットより新しくても、
+        // 再起動が確定すれば以前の相手に対応するローカル記録はすべて無効である。
+        // マーカーを残すと、クライアントの存続中ずっと後続のすべての識別子が拒否される。
         generationChangeCloseRacingAMarkerPlantLeavesNoVeto(false);
     }
 
@@ -9254,6 +9899,8 @@ class HostedHarnessClientTest {
             throws Exception {
         // R11-1: the by-id twin — the same unconditional retirement on a
         // proven restart, through discardLocalSessionState.
+        // R11-1。ID 指定の場合も同様に、再起動が確定したら
+        // discardLocalSessionState を通じて無条件に破棄する。
         generationChangeCloseRacingAMarkerPlantLeavesNoVeto(true);
     }
 
@@ -9304,6 +9951,7 @@ class HostedHarnessClientTest {
             assertTrue(sawDelete.await(5, TimeUnit.SECONDS));
             // The DELETE is parked server-side; the submission plants its
             // marker mid-flight.
+            // DELETE がサーバー側で待機している間に、送信側がマーカーを置く。
             assertNotNull(client.submitTurn(requestForSession(block,
                     session)));
             releaseDelete.countDown();
@@ -9313,6 +9961,8 @@ class HostedHarnessClientTest {
             // The proven restart retired the mid-flight marker: a
             // different identity is not vetoed locally and reaches the
             // wire.
+            // 再起動が確定して送信中に置かれたマーカーが破棄された
+            // ため、別の識別子はローカルで拒否されず通信先に届く。
             PromptReceipt receipt = client.submitTurn(
                     SubmitHarnessTurn.builder()
                             .session(session)
@@ -9339,6 +9989,11 @@ class HostedHarnessClientTest {
         // dead, the admission ledger included — otherwise, with no
         // scheduled heartbeat armed, nothing ever retires the marker and
         // the ledger's veto wedges the session for the client's lifetime.
+        // R11-2。世代交代時に記録を破棄する規則は共有の変更チャネルでも成り立つ必要が
+        // ある。フェンス付きのキャンセルに再起動後の相手が応答すれば、受付台帳を含め、
+        // その世代に対応するすべてのローカル記録が無効だと分かる。定期ハートビートが
+        // 無効な場合、ここで破棄しないと、その後マーカーを消すきっかけがなく、
+        // クライアントが存続する限りセッションは台帳に拒否され続ける。
         createSessionRoute();
         AtomicInteger promptCalls = new AtomicInteger();
         server.createContext("/session/" + SESSION_ID + "/prompt",
@@ -9365,6 +10020,7 @@ class HostedHarnessClientTest {
                     () -> client.cancelTurn(session));
             // The ledger retired with the rest of the peer's state: a
             // different identity is not vetoed locally.
+            // 相手のほかの状態とともに台帳も破棄されたため、別の識別子はローカルで拒否されない。
             PromptReceipt receipt = client.submitTurn(
                     SubmitHarnessTurn.builder()
                             .session(session)
@@ -9384,6 +10040,8 @@ class HostedHarnessClientTest {
     void aTitleUpdateGenerationChangeRetiresLocalState() {
         // R11-2: a second sendMutation-routed entrance observes the same
         // proof through the shared channel and follows the same rule.
+        // R11-2。sendMutation を使う別の入口も、
+        // 同じ共有チャネル経由で同じ根拠を得て、同じ規則に従う。
         createSessionRoute();
         AtomicInteger promptCalls = new AtomicInteger();
         server.createContext("/session/" + SESSION_ID + "/prompt",
@@ -9428,6 +10086,8 @@ class HostedHarnessClientTest {
         // R11-2: the stream fence observes the same proof through
         // validateGeneration and follows the same rule: the peer
         // restarted, so every local record for it is dead.
+        // R11-2。ストリームのフェンスも validateGeneration を通じて同じことを確認し、
+        // 同じ規則に従う。相手が再起動したため、その相手に対応するすべてのローカル記録は無効である。
         createSessionRoute();
         AtomicInteger promptCalls = new AtomicInteger();
         server.createContext("/session/" + SESSION_ID + "/prompt",
@@ -9486,6 +10146,11 @@ class HostedHarnessClientTest {
         // promptId already sits in the durable input log) and surfaces as
         // PromptAlreadyActiveException with its code intact — not as a
         // plain DaemonHttpException after a release.
+        // R12-1。フェンス前の 409 でも、フェンスを通った場合と同じ種類の拒否コードが
+        // 返るため、同じようにコードによってマーカーを解放する条件を絞る。ブートヘッダーを
+        // 取り除いた hosted_prompt_recovery_required では、この promptId がすでに
+        // 永続入力ログに存在するため、マーカーを保持する。解放して通常の DaemonHttpException を
+        // 返すのではなく、コードを保った PromptAlreadyActiveException を伝える。
         createSessionRoute();
         AtomicInteger promptCalls = new AtomicInteger();
         server.createContext("/session/" + SESSION_ID + "/prompt",
@@ -9509,6 +10174,8 @@ class HostedHarnessClientTest {
                     refusal.getCode());
             // The retained marker still owns the session: a different
             // identity is vetoed locally and never reaches the wire.
+            // 保持されたマーカーが引き続きセッションを占有するため、
+            // 別の識別子はローカルで拒否され、通信先には届かない。
             DaemonException veto = assertThrows(DaemonException.class,
                     () -> client.submitTurn(SubmitHarnessTurn.builder()
                             .session(session)
@@ -9534,6 +10201,11 @@ class HostedHarnessClientTest {
         // vetoing until a status read. Surfacing it as
         // DaemonHttpException(409) instead would let the turn consumer
         // retry the identical refused submission forever.
+        // R15-3。フェンス前の 409 の本文に定義済みの拒否コードが含まれない場合、
+        // その応答はルートが返したものではない。ブートヘッダーを取り除いた中継機器が
+        // 生成したため、送信が拒否されたことは確定できない。成否不明として、所有する
+        // マーカーは状態照会まで別の送信を拒否し続ける。DaemonHttpException(409) として
+        // 伝えると、ターンの利用側が同一の拒否済み要求を際限なく再試行しうる。
         createSessionRoute();
         AtomicInteger promptCalls = new AtomicInteger();
         server.createContext("/session/" + SESSION_ID + "/prompt",
@@ -9552,6 +10224,8 @@ class HostedHarnessClientTest {
                             session)));
             // The retained marker still owns the session: a different
             // identity is vetoed locally and never reaches the wire.
+            // 保持されたマーカーが引き続きセッションを占有するため、
+            // 別の識別子はローカルで拒否され、通信先には届かない。
             DaemonException veto = assertThrows(DaemonException.class,
                     () -> client.submitTurn(SubmitHarnessTurn.builder()
                             .session(session)
@@ -9577,6 +10251,11 @@ class HostedHarnessClientTest {
         // is wedged for the client's lifetime even though the wire knows
         // nothing is running. The owed release rides the retry's ledger
         // decision; an outcome-unknown conclusion would block it instead.
+        // R11-3。所有する試行と同じ識別子でそれに参加した再試行の両方が確定的に
+        // 拒否された場合、最後の送信が終わった時点で所有者のいないマーカーを
+        // 解放する。さもなければ通信先では何も実行していないと分かっているのに、
+        // クライアントの存続中ずっとセッションが進まない。保留した解放は再試行が
+        // 台帳上の扱いを決めるときに行い、再試行の成否が不明なら解放を差し止める。
         createSessionRoute();
         CountDownLatch ownerSeen = new CountDownLatch(1);
         CountDownLatch releaseOwner = new CountDownLatch(1);
@@ -9649,6 +10328,8 @@ class HostedHarnessClientTest {
             assertTrue(retrySeen.await(5, TimeUnit.SECONDS));
             // Both attempts are definitively refused; the owner's release
             // is owed to the retry's conclusion.
+            // 両方の試行が確定的に拒否される。所有者が
+            // 行うべき解放は再試行が決着するときまで保留する。
             releaseOwner.countDown();
             Throwable ownerFailure = owner.get(5, TimeUnit.SECONDS);
             assertTrue(ownerFailure instanceof DaemonHttpException,
@@ -9662,6 +10343,8 @@ class HostedHarnessClientTest {
             // Both arms proved the prompt was never admitted: the settled
             // marker is discharged and a different identity reaches the
             // wire.
+            // どちらの経路でもプロンプトが一度も受け付けられなかったことが確定した
+            // ため、決着済みのマーカーが解放され、別の識別子が通信先に届く。
             PromptReceipt receipt = client.submitTurn(
                     SubmitHarnessTurn.builder()
                             .session(session)
@@ -9688,6 +10371,11 @@ class HostedHarnessClientTest {
         // entry. The owner's settled release must honour the block: this
         // promptId may be admitted server-side, so the marker keeps
         // vetoing until a status read clears it.
+        // R15-4。overlappingSameIdentityRefusalsReleaseTheMarker と逆の順に決着する場合。
+        // 参加した再試行の通信が切断され、まず成否不明として決着して保留中の解放を
+        // 差し止める。次に所有者の確定的な拒否で記録が決着する。所有者が解放を処理する
+        // ときにもこの差し止めに従う。この promptId はサーバー側で受け付けられて
+        // いる可能性があるため、状態照会で消えるまではマーカーによる拒否を維持する。
         createSessionRoute();
         CountDownLatch ownerSeen = new CountDownLatch(1);
         CountDownLatch releaseOwner = new CountDownLatch(1);
@@ -9708,6 +10396,7 @@ class HostedHarnessClientTest {
                     }
                     if (call == 2) {
                         // The retry's send is dropped before any answer.
+                        // 応答を受け取る前に再試行の通信が切断される。
                         exchange.close();
                         return;
                     }
@@ -9750,12 +10439,15 @@ class HostedHarnessClientTest {
                 }
             });
             // The retry's dropped send concludes outcome-unknown first.
+            // 通信が切断された再試行が先に成否不明として決着する。
             Throwable retryFailure = retry.get(5, TimeUnit.SECONDS);
             assertTrue(retryFailure
                             instanceof PromptAdmissionUnknownException,
                     String.valueOf(retryFailure));
             // The owner's definitive refusal concludes the entry: the
             // blocked release keeps the marker.
+            // 所有者の確定的な拒否で記録が決着する。解放が
+            // 差し止められているのでマーカーを保持する。
             releaseOwner.countDown();
             Throwable ownerFailure = owner.get(5, TimeUnit.SECONDS);
             assertTrue(ownerFailure instanceof DaemonHttpException,
@@ -9861,6 +10553,7 @@ class HostedHarnessClientTest {
             for (int round = 0; round < 60; round++) {
                 // Clear last round's settled marker through the documented
                 // recovery path.
+                // 文書化された回復経路を使い、前のラウンドで決着したマーカーを消す。
                 harnessActive.set(false);
                 assertFalse(client.getStatus(session).hasActivePrompt());
                 ownerSeen.set(new CountDownLatch(1));
@@ -9895,6 +10588,8 @@ class HostedHarnessClientTest {
                 assertNull(retry.get(10, TimeUnit.SECONDS));
                 // The busy-turn probe in the veto below reads a Harness
                 // that reports the re-admitted prompt running.
+                // 下の拒否時に行う使用状況の照会には、
+                // 再び受け付けたプロンプトを実行中と Harness が報告する。
                 harnessActive.set(true);
                 try {
                     client.submitTurn(second);
@@ -9921,6 +10616,11 @@ class HostedHarnessClientTest {
         // DaemonTransportException and the owned marker is released. JDK 11
         // parks such sends instead of surfacing the rejection (probed on
         // 11/17/21), so the deterministic arm runs on 17+ only.
+        // R13-1。実行中でも飽和したプールがタスクを提出時に拒否した場合、
+        // 終了済みプールと同様に未送信を証明できる。sendAsync は同期的に拒否を
+        // 返すため、結果が確定した DaemonTransportException として扱い、所有し
+        // ていたマーカーを解放する。JDK 11 はこうした拒否を返さず送信を待機させる（11、
+        // 17、21 で検証）ため、この挙動を確定できる試験は 17 以降だけで実行する。
         Assumptions.assumeTrue(Runtime.version().feature() >= 17);
         createSessionRoute();
         AtomicInteger promptCalls = new AtomicInteger();
@@ -9954,6 +10654,7 @@ class HostedHarnessClientTest {
         try {
             HarnessSessionRef session = createSession(client);
             // Saturate the RUNNING pool: one parked worker, a full queue.
+            // 実行中のプールを飽和させる。1 本のワーカーは待機中で、キューは満杯である。
             executor.execute(() -> {
                 parkerEntered.countDown();
                 try {
@@ -9965,6 +10666,8 @@ class HostedHarnessClientTest {
             assertTrue(parkerEntered.await(5, TimeUnit.SECONDS));
             // Only the caller's dispatch: a rejected selector-thread task
             // trailing createSession would abort the client instead.
+            // 呼び出し元のディスパッチだけを対象とする。createSession の直後に
+            // セレクタースレッドのタスクが拒否されると、クライアント自体が中止される。
             queue.onlyFrom = Thread.currentThread();
             queue.saturated = true;
             try {
@@ -9986,6 +10689,8 @@ class HostedHarnessClientTest {
                 // The released marker does not veto a different identity:
                 // the next submission reaches dispatch and fails on the
                 // still-saturated executor rather than at the local veto.
+                // マーカーが解放されたため、別の識別子は拒否されない。次の送信はディスパッチまで
+                // 進み、ローカルの制限ではなく、まだ飽和しているエグゼキューターで失敗する。
                 DaemonTransportException second = assertThrows(
                         DaemonTransportException.class,
                         () -> client.submitTurn(SubmitHarnessTurn.builder()
@@ -10015,6 +10720,9 @@ class HostedHarnessClientTest {
     // still running on the Harness. Without a /status route the probe's GET
     // falls through to a prefix handler whose header assertion fails on
     // the server thread, and the probe waits out the request timeout.
+    // 拒否の根拠となるプロンプトがまだ Harness で実行中のテストで、使用状況の照会に
+    // 返す応答。/status ルートがないと GET はプレフィックスのハンドラーに渡り、サーバースレッドで
+    // ヘッダーのアサーションが失敗し、照会は要求タイムアウトまで待つことになる。
     private void runningStatusRoute() {
         server.createContext("/session/" + SESSION_ID + "/status",
                 exchange -> {
@@ -10046,6 +10754,8 @@ class HostedHarnessClientTest {
 
     // The keepalive feature arms the idle watchdog (#14135); fixtures for
     // the watchdog advertise it the way the current Harness does.
+    // キープアライブ機能を通知すると無通信監視タイマーが有効になる（#14135）。
+    // 監視を検証するテストは現行の Harness と同じようにこの機能を通知する。
     private void advertiseEventKeepalive() {
         capabilitiesBody.set(capabilitiesJson(DIGEST, BOOT_ID).replace(
                 "\"hostedHarness\":{",
@@ -10386,6 +11096,11 @@ class HostedHarnessClientTest {
      * a body, while the Java 11 HttpClient keeps it pooled; the next request
      * over it fails with "HTTP/1.1 header parser received no bytes". This is
      * the same fixture fix as DaemonSessionClientTest#sendNoContent.
+     *
+     * 本文のない応答を送って接続を終了する。Java 11 の JDK の HTTP サーバーは本文の
+     * ない応答の後に接続を閉じるが、同じ Java 11 の HttpClient は接続をプールに残す。
+     * その接続での次のリクエストは「HTTP/1.1 header parser received no bytes」で
+     * 失敗する。DaemonSessionClientTest#sendNoContent と同じテスト用の対処である。
      */
     private static void sendSessionNoContent(HttpExchange exchange)
             throws IOException {
@@ -10406,6 +11121,9 @@ class HostedHarnessClientTest {
     // length keeps the response chunked and the exchange stays open so the
     // handler can keep writing frames, which is why the fixed-length
     // sendSse below cannot host this.
+    // ストリーミングのテスト用にヘッダーだけの SSE 応答を開始する。コンテンツ長に 0 を
+    // 指定してチャンク転送を維持し、通信を開いたままにしてハンドラーがフレームを
+    // 書き続けられるようにする。このため、下の固定長の sendSse は使えない。
     private static void sendSseHeaders(HttpExchange exchange)
             throws IOException {
         assertPrivateHeaders(exchange);

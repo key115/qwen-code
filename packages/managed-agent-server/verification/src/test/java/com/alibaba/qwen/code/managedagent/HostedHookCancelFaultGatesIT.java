@@ -56,6 +56,10 @@ import static org.junit.jupiter.api.Assertions.assertAll;
 // unit and keeps a descendant of its own, so a cancel or a timeout must
 // signal the whole unit, escalate to cgroup.kill when a descendant ignores
 // SIGTERM, and only report the terminal outcome once the unit is empty.
+// FG13d（#14054、#14449）。管理対象のコマンド Hook のキャンセルとタイムアウトを検査する。コマンドは
+// Runtime ワーカーに委譲された cgroup ユニットで子孫プロセスを伴って動く。キャンセル・タイムアウトは
+// ユニット全体に通知し、子孫が SIGTERM を無視すれば cgroup.kill に移り、ユニットが空になって初めて
+// 終端結果を報告する必要がある。
 @EnabledOnOs(OS.LINUX)
 class HostedHookCancelFaultGatesIT {
     private static final String PROFILE = "hosted-workspace-files/1";
@@ -109,6 +113,8 @@ class HostedHookCancelFaultGatesIT {
         // The command dies on the graceful SIGTERM; its descendant ignores
         // it, so only the unit-wide cgroup.kill can empty the unit, and the
         // record may only say cancelled once that happened.
+        // コマンド自身は正常終了用の SIGTERM で終了するが、子孫はそれを無視する。ユニット全体の
+        // cgroup.kill が全プロセスを終了させてから、レコードを cancelled と報告できる。
         awaitTerminalDrained(session, "cancelled", child);
         assertThat(events("hook.call")).hasSize(1);
         assertThat(events("hook.allow")).isEmpty();
@@ -135,6 +141,8 @@ class HostedHookCancelFaultGatesIT {
         // The timed-out command and its TERM-ignoring descendant must be
         // gone before the unit counts as drained, and the record may only
         // report the terminal state once that happened.
+        // タイムアウトしたコマンドと TERM を無視する子孫の両方が消えた時点で、ユニットのドレインが完了
+        // する。レコードが終端状態を報告できるのはそれからである。
         JsonNode child = events("hook.child").getFirst();
         awaitTerminalDrained(session, "settled", child);
         assertThat(hookResult(session).path("outcome").asText()).isEqualTo("timeout");
@@ -151,6 +159,9 @@ class HostedHookCancelFaultGatesIT {
         // SIGSTOP freezes the worker, not the fixture's own hold timer, so
         // the command must hold indefinitely: a finite hold would end while
         // the two 30 s owner lookups run and kill the child under the test.
+        // SIGSTOP が止めるのはワーカーで、フィクスチャー自身の保留タイマーではない。コマンドを無期限に
+        // 保留し、2 回の 30 秒の所有者照会中にタイマーが満了してテスト対象の子プロセスを終了させることを
+        // 防ぐ。
         boot("60000", "-1", "hook-ignore-term");
         JsonNode definition = api("POST", "/v1/agents", definition(), "definition", 202);
         String session = createSession(definition.path("id").asText(), "initial");
@@ -174,6 +185,8 @@ class HostedHookCancelFaultGatesIT {
             // The stopped worker cannot answer the owner lookup, so the
             // record reports the honest unknown and keeps the hold instead
             // of inventing an end for a command that still runs.
+            // 停止中のワーカーは所有者照会に応答できないため、レコードは結果不明を返して保持を続ける。
+            // 動作中のコマンドを根拠なく終了扱いにしない。
             waitFor(() -> {
                 JsonNode execution = hookExecution(session);
                 assertThat(execution.at("/run/state").asText()).isEqualTo("recovery_blocked");
@@ -196,6 +209,8 @@ class HostedHookCancelFaultGatesIT {
         // A dropped cancel reply keeps the route waiting on the Broker's
         // request timeout; give the command enough life that only the
         // delivered cancellation, never its own timeout, can settle it.
+        // キャンセルの応答を失うとルートは Broker の要求タイムアウトまで待つ。コマンド自身のタイムアウト
+        // ではなく、配送されたキャンセルだけで確定するよう、コマンドの存続時間を十分長くする。
         boot("180000", "-1", "hook-ignore-term");
         proxy.arm(HostedSessionRelayForwardingProxy.Rule.drop(
                 (method, path, body) -> path.contains("/control") && body.contains("\"kind\":\"hook-cancel\""),
@@ -216,6 +231,8 @@ class HostedHookCancelFaultGatesIT {
         cancelHook(session, executionId);
         // The cancel reply is gone, but the poll through the record's owner
         // resolves the same cancellation, and the gate drains exactly once.
+        // キャンセルの応答を失っても、レコードの所有者を通じたポーリングで同じキャンセルが解決され、
+        // ゲートのドレインは一度だけ行われる。
         awaitTerminalDrained(session, "cancelled", child,
                 Duration.ofSeconds(120));
         assertThat(events("hook.call")).hasSize(1);
@@ -245,6 +262,9 @@ class HostedHookCancelFaultGatesIT {
         // Session with a live turn (409 turn_active), so wait for the turn to
         // finish and confirm the held command survived it. The public Turn
         // status is lowercased by publicTurn().
+        // 非同期 Hook は受け入れ後も存続する。実行中のターンを持つ ACTIVE の Session への DELETE は 409
+        // turn_active で拒否されるため、ターンの完了を待ち、保留したコマンドがその後も存在することを
+        // 確かめる。公開 Turn の状態は publicTurn() が小文字にする。
         waitFor(() -> assertThat(api("GET", "/v1/agents/sessions/" + session + "/turns/" + turn,
                 null, null, 200).path("status").asText()).isIn("completed", "failed", "cancelled"));
         assertThat(running(hook)).as("held command must outlive the turn").isTrue();
@@ -256,6 +276,9 @@ class HostedHookCancelFaultGatesIT {
         // before the lifecycle Hooks from one that ran after them. SessionEnd
         // holds for three seconds, so a reordered drain keeps the unit
         // populated inside this window.
+        // 最初のライフサイクル Hook の開始時にはユニットがすでに空でなければならない。操作の確定後だけを
+        // 観測しても、ドレインが Hook の前後どちらだったか区別できない。SessionEnd は 3 秒待機するため、
+        // 順序が逆ならこの区間にはユニットにプロセスが残る。
         waitFor(() -> assertThat(events("hook.call").stream()
                 .anyMatch(event -> "SessionEnd".equals(event.path("eventName").asText()))).isTrue());
         assertThat(running(hook)).as("async command alive when SessionEnd started").isFalse();
@@ -264,6 +287,9 @@ class HostedHookCancelFaultGatesIT {
         // Hooks start; an absent unit is the drained state, not a failure.
         // cgroup() asserts containment through AssertJ's toRealPath(), which
         // refuses a path that no longer exists, so derive the path directly.
+        // ドレインの後片付けが、ライフサイクル Hook の開始前に空のユニットを削除する。ユニットがないこと
+        // はドレイン済みを意味し、失敗ではない。cgroup() が利用する AssertJ の toRealPath() は消えたパス
+        // を受け付けないため、パスは直接導出する。
         Path unit = unitPath(hook);
         if (Files.exists(unit)) {
             assertThat(unit).startsWith(hookRoot);
@@ -276,6 +302,8 @@ class HostedHookCancelFaultGatesIT {
         // The evidence file is append-ordered, so the call order is itself the
         // ordering witness the design doc promises. Each lifecycle event runs
         // exactly once.
+        // 証跡ファイルは追記順を保持するので、呼び出し順自体が設計文書で約束した順序を示す。
+        // ライフサイクルイベントはそれぞれ一度だけ実行される。
         assertThat(events("hook.call").stream().map(event -> event.path("eventName").asText()).toList())
                 .containsExactly("PreToolUse", "SessionEnd", "SessionDelete");
         assertThat(events("hook.done").stream()
@@ -289,6 +317,8 @@ class HostedHookCancelFaultGatesIT {
     // The record may report a terminal state only once the unit is empty:
     // inspect the first observation, not a later poll, so a regression that
     // settles early while the drain continues still fails the cell.
+    // レコードが終端状態を報告できるのはユニットが空になった後だけである。後のポーリングでなく最初の
+    // 観測を調べ、ドレイン中に早まって確定する回帰も検出する。
     private void awaitTerminalDrained(String session, String state, JsonNode child) throws Exception {
         awaitTerminalDrained(session, state, child, Duration.ofSeconds(60));
     }
@@ -343,6 +373,8 @@ class HostedHookCancelFaultGatesIT {
         if (lifecycle) {
             // SessionEnd holds long enough to observe whether the async unit is
             // already empty when the first lifecycle Hook starts.
+            // 最初のライフサイクル Hook が始まった時点で非同期ユニットが空かを観測できるだけの時間、
+            // SessionEnd を保留する。
             hooks.add(hook("session-end", "SessionEnd", false, program, timeoutMs, "3000", "hook-solo"));
             hooks.add(hook("session-delete", "SessionDelete", false, program, timeoutMs, "0", "hook-solo"));
         }

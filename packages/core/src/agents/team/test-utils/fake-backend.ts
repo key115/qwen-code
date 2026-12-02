@@ -5,6 +5,10 @@
  */
 
 /**
+ *
+ * 日本語
+ * FakeBackend は Backend インターフェースのテスト用の代替実装です。
+ * 実際の PTY サブプロセスの代わりに FakeAgent のインスタンスを作ります。Backend の全インターフェースを満たし、画面の移動やキャプチャには何もしないスタブを使います。
  * @fileoverview FakeBackend — test double for the Backend interface.
  *
  * Creates FakeAgent instances instead of real PTY subprocesses.
@@ -26,6 +30,9 @@ import { FakeAgent, type FakeAgentScript } from './fake-agent.js';
 /**
  * FakeBackend — Backend implementation that creates FakeAgent
  * instances for deterministic testing of multi-agent coordination.
+ *
+ * 日本語
+ * FakeBackend は FakeAgent を作る Backend 実装です。複数のエージェントの連携を、結果を再現できる形でテストします。
  */
 export class FakeBackend implements Backend {
   readonly type = DISPLAY_MODE.IN_PROCESS;
@@ -36,16 +43,25 @@ export class FakeBackend implements Backend {
   private exitCallback: AgentExitCallback | null = null;
 
   // ─── Test setup ─────────────────────────────────────────────
+  //
+  // 日本語
+  // テストの準備
 
-  /** Pre-register a script for an agent ID. */
+  /** Pre-register a script for an agent ID. （エージェント ID に対応するスクリプトを事前に登録します。） */
   setScript(agentId: string, script: FakeAgentScript): void {
     this.scripts.set(agentId, script);
   }
 
   // ─── Backend interface ──────────────────────────────────────
+  //
+  // 日本語
+  // Backend インターフェース
 
   async init(): Promise<void> {
     // Nothing to initialize.
+    //
+    // 日本語
+    // 初期化する処理はありません。
   }
 
   async spawnAgent(config: AgentSpawnConfig): Promise<void> {
@@ -63,6 +79,9 @@ export class FakeBackend implements Backend {
     await agent.start();
 
     // Watch for terminal status to fire exit callback.
+    //
+    // 日本語
+    // 終了状態を監視し、終了時のコールバックを呼びます。
     void agent.waitForCompletion().then(() => {
       const status = agent.getStatus();
       if (!isTerminalStatus(status)) return;
@@ -146,6 +165,9 @@ export class FakeBackend implements Backend {
   }
 
   // ─── Navigation & screen capture: no-op stubs ──────────────
+  //
+  // 日本語
+  // 画面移動とキャプチャ用の、何もしないスタブ
 
   switchTo(_agentId: string): void {}
   switchToNext(): void {}
@@ -167,6 +189,9 @@ export class FakeBackend implements Backend {
   }
 
   // ─── Input ─────────────────────────────────────────────────
+  //
+  // 日本語
+  // 入力
 
   forwardInput(_data: string): boolean {
     return false;
@@ -180,32 +205,44 @@ export class FakeBackend implements Backend {
   }
 
   // ─── Resize ────────────────────────────────────────────────
+  //
+  // 日本語
+  // サイズ変更
 
   resizeAll(_cols: number, _rows: number): void {}
 
   // ─── External session ──────────────────────────────────────
+  //
+  // 日本語
+  // 外部セッション
 
   getAttachHint(): string | null {
     return null;
   }
 
   // ─── Extra: matches InProcessBackend.getAgent() ────────────
+  //
+  // 日本語
+  // InProcessBackend.getAgent() に対応する追加メソッド
 
   /**
    * Get a FakeAgent by agent ID.
    * Matches InProcessBackend.getAgent() so TeamManager's event
    * bridge works unchanged.
+   *
+   * 日本語
+   * エージェント ID で FakeAgent を取得します。InProcessBackend.getAgent() に合わせているので、TeamManager のイベントブリッジをそのまま使えます。
    */
   getAgent(agentId: string): FakeAgent | undefined {
     return this.agents.get(agentId);
   }
 
-  /** Get all spawned agent IDs. */
+  /** Get all spawned agent IDs. （起動した全エージェントの ID を取得します。） */
   getAgentIds(): string[] {
     return Array.from(this.agents.keys());
   }
 
-  /** Get the spawn config for an agent (for test assertions). */
+  /** Get the spawn config for an agent (for test assertions). （検証用に、エージェントの起動設定を取得します。） */
   getSpawnConfig(agentId: string): AgentSpawnConfig | undefined {
     return this.spawnedConfigs.get(agentId);
   }

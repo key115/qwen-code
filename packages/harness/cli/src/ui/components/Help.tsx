@@ -19,6 +19,7 @@ interface HelpProps {
 }
 
 /** A single row: left = key (secondary bold), right = description (primary) */
+// 1行の左側は補助色の太字でキーを、右側は通常の文字色で説明を表示する。
 const Row: React.FC<{ label: string; desc: string }> = ({ label, desc }) => (
   <Box flexDirection="row">
     <Box width="30%">
@@ -31,6 +32,7 @@ const Row: React.FC<{ label: string; desc: string }> = ({ label, desc }) => (
 );
 
 /** Section heading */
+// セクション見出し
 const SectionHeading: React.FC<{ children: string }> = ({ children }) => (
   <Text bold color={theme.text.primary}>
     {children}
@@ -49,7 +51,7 @@ export const Help: React.FC<HelpProps> = ({ onClose }) => {
       onClose={onClose}
       footer={formatLocalizedShortcutHint(i18n.get, 'GO_BACK')}
     >
-      {/* ── Basics ── */}
+      {/* ── Basics ──（基本操作） */}
       <SectionHeading>{i18n.get('help.section.basics')}</SectionHeading>
       <Row label="@src/myFile.ts" desc={i18n.get('help.basics.context')} />
       <Row label="!npm run start" desc={i18n.get('help.basics.shell')} />
@@ -57,7 +59,7 @@ export const Help: React.FC<HelpProps> = ({ onClose }) => {
 
       <Box height={1} />
 
-      {/* ── Keyboard Shortcuts ── */}
+      {/* ── Keyboard Shortcuts ──（── キーボードショートカット ──） */}
       <SectionHeading>
         {i18n.get('help.section.keyboardShortcuts')}
       </SectionHeading>

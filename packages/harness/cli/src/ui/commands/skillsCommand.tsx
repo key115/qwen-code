@@ -115,6 +115,7 @@ async function reloadAction(
     if (pendingItemSet) {
       // If we showed the pending item, make sure it stays for at least 500ms
       // total to avoid a "flicker" where it appears and immediately disappears.
+      // 保留項目を表示した場合は、すぐに消えてちらつくのを防ぐため、合計で少なくとも 500ms は表示する。
       const elapsed = Date.now() - startTime;
       const minVisibleDuration = 500;
       if (elapsed < minVisibleDuration) {

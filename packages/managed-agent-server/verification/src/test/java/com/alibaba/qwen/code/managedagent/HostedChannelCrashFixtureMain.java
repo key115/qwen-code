@@ -22,6 +22,9 @@ import java.util.Map;
 // gates. Reboots against the same tenant and database — a lost generation
 // proves itself by the durable rows alone — and exposes a minimal control
 // surface so the IT can drive the lease machinery deterministically.
+// FG7c（#13802）。チャネルの異常終了検査でテストから停止できるコントロールプレーン。
+// 同じテナント・データベースで再起動し、失われた世代の事実は永続行だけから検証する。
+// 統合テストがリース処理を決まった順序で進められるよう、最小限の制御用インターフェースを設ける。
 public final class HostedChannelCrashFixtureMain {
     private HostedChannelCrashFixtureMain() {
     }
@@ -35,6 +38,9 @@ public final class HostedChannelCrashFixtureMain {
         // --server.port=0: the sibling convention — nobody reads the public
         // port (the control surface is a second application level), so there
         // is no reason to pre-reserve one through a TOCTOU window.
+        // 関連テストと同じく --server.port=0 とする。制御用インターフェースは別のアプリケーション階層に
+        // あり、公開ポートの番号を読む箇所はない。事前に空きポートを予約して確認と使用の間に競合を生じ
+        // させる必要はない。
         ObjectMapper mapper = new ObjectMapper();
         Files.createDirectories(root.resolve("workspace-mount"));
         var spring = (ServletWebServerApplicationContext) new SpringApplicationBuilder(
@@ -130,6 +136,8 @@ public final class HostedChannelCrashFixtureMain {
 
     // A generic 204 would read as success while the fix is in this log; the
     // IT's control() helper surfaces the body as the failure message.
+    // 汎用の 204 を返すと、対処に必要な情報がこのログに残っていても成功扱いになる。統合テストの
+    // control() ヘルパーは応答本体を失敗メッセージとして表示する。
     private static void respondFailure(HttpExchange exchange,
             RuntimeException failure) throws IOException {
         byte[] body = String.valueOf(failure)

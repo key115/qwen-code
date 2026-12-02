@@ -87,6 +87,8 @@ describe('getExtensionManager', () => {
     });
     // The real resolvers consult the ambient env; pin it out of the
     // assertion so the test decides the outcome, not the runner's env.
+    // 本物の関数は実行環境の環境変数を参照する。
+    // ランナーの環境で結果が変わらないよう、テストでその値を固定する。
     const envKeys = [
       'QWEN_USAGE_STATISTICS_ENABLED',
       'HTTPS_PROXY',
@@ -124,6 +126,10 @@ describe('getExtensionManager', () => {
     // `QwenLogger.getInstance` gate for enable/disable/link/update. The
     // winners are opposite on purpose — consent is env-then-settings, proxy
     // settings-then-env.
+    // 設定だけなら利用統計は無効、プロキシは未指定なので、環境変数を参照しないと期待値を得られない。
+    // utils.ts の2つの呼び出しを settings.privacy?.usageStatisticsEnabled ?? true と settings.proxy の直接参照に置き換えると、このケースが失敗する。
+    // その変更は enable、disable、link、update で QwenLogger.getInstance が呼ばれる条件も再び満たしてしまう。
+    // 利用統計への同意は環境変数、設定の順、プロキシは設定、環境変数の順で、優先順位の違いは意図したもの。
     mockLoadSettings.mockReturnValue({
       merged: { privacy: { usageStatisticsEnabled: false } },
     });
@@ -190,6 +196,7 @@ describe('extensionToOutputString', () => {
     );
 
     // Should contain either ✓ or ✗ (with ANSI color codes)
+    // ANSI の色指定を含む ✓ か ✗ のどちらかが表示される。
     expect(result).toMatch(/test-extension/);
     expect(result).toContain('(1.0.0)');
   });
@@ -204,6 +211,7 @@ describe('extensionToOutputString', () => {
     );
 
     // Should start with extension name (after stripping potential whitespace)
+    // 前後の空白を取り除けば、拡張機能の名前で始まるはず。
     expect(result.trim()).toMatch(/^test-extension/);
   });
 

@@ -22,6 +22,14 @@ export const HEADLESS_YOLO_NO_SANDBOX_WARNING =
  *
  * The `env` argument is injectable for tests; production callers omit it and
  * fall through to `process.env`.
+ *
+ * 日本語
+ * 非対話でサンドボックスなしの YOLO モードを実行する場合に、出力する警告を返す。
+ * サンドボックスが設定済み、すでにサンドボックス内、承認モードが YOLO 以外、
+ * またはユーザーが通知を明示的に無効にした場合は `null` を返す。
+ * 呼び出し元（llm.tsx）が `!config.isInteractive()` を確認する。
+ * このヘルパーは純粋関数として単体テストできるよう、意図的に対話モードを確認しない。
+ * テストでは `env` を注入できる。本番の呼び出し元は省略し、`process.env` が使われる。
  */
 export function getHeadlessYoloSafetyWarning(
   config: {
@@ -32,6 +40,9 @@ export function getHeadlessYoloSafetyWarning(
   env: NodeJS.ProcessEnv = process.env,
 ): string | null {
   // Keep this literal in sync with ApprovalMode.YOLO without importing core at runtime.
+  //
+  // 日本語
+  // 実行時に core をインポートせず、このリテラルを ApprovalMode.YOLO とそろえる。
   if (config.getApprovalMode() !== 'yolo') return null;
   if (config.getSandbox()) return null;
   if (config.getShellExecutionSandbox()) return null;
@@ -42,6 +53,15 @@ export function getHeadlessYoloSafetyWarning(
   // treat any non-empty value as "inside a sandbox". A strict 1/true
   // check here misfires inside real sandboxes, where the helper would
   // wrongly emit a "no sandbox" warning despite the run being contained.
+  //
+  // 日本語
+  // `SANDBOX` はサンドボックスを起動する処理自身が設定する。
+  // macOS の seatbelt なら `sandbox-exec`、Docker や Podman ならコンテナ名
+  // （例として `qwen-code-sandbox`）が入る。リポジトリのほかの箇所
+  // （sandboxConfig.ts、llm.tsx、Footer.tsx、prompts.ts など）と同様に、
+  // 空でなければサンドボックス内とみなす。1 または true に限定すると、
+  // 実際のサンドボックス内でも判定に失敗し、
+  // 隔離されているのにサンドボックスなしと警告してしまう。
   if (env['SANDBOX']) return null;
   if (isTruthyEnv(env['QWEN_CODE_SUPPRESS_YOLO_WARNING'])) return null;
   return HEADLESS_YOLO_NO_SANDBOX_WARNING;

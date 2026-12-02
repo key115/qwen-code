@@ -1,4 +1,6 @@
 //! Tool trait and registry.
+//!
+//! ツールを定義するトレイトと、ツールを登録するレジストリ。
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
@@ -45,6 +47,7 @@ tokio::task_local! {
 pub const AX_READINESS_BUDGET: Duration = Duration::from_millis(500);
 
 // Read before spawn_blocking, then pass the value explicitly to native code.
+// spawn_blocking を呼ぶ前に値を読み取り、ネイティブコードにはその値を明示的に渡す。
 #[doc(hidden)]
 pub fn current_ax_readiness_deadline() -> Option<std::time::Instant> {
     DISPATCH_AX_READINESS_DEADLINE
@@ -64,6 +67,7 @@ pub fn retain_dispatch_lifetime() -> impl Send + 'static {
         .ok()
         .flatten();
     // Session cleanup must finish before releasing the runtime drain permit.
+    // セッションの後始末を終えてから、ランタイムが処理の終了を待つための許可証を解放する。
     (session, runtime)
 }
 
@@ -79,6 +83,12 @@ pub fn computer_use_native_dispatch() -> bool {
 /// Resource adapters use this instead of consulting process-global
 /// compatibility configuration. The value exists only while the canonical
 /// registry chokepoint is executing a tool, including nested dispatch.
+///
+/// 現在の呼び出しに結び付いた、変更できない認可コンテキストを返す。
+///
+/// リソースのアダプターは、プロセス全体の互換性設定を参照する代わりにこの値を使う。
+/// 値が存在するのは、入れ子の呼び出しを含め、レジストリの
+/// 共通の呼び出し経路でツールを実行している間だけ。
 pub(crate) fn current_dispatch_authorization_context(
 ) -> Option<Arc<crate::session_authorization::EffectiveAuthorizationContext>> {
     DISPATCH_AUTHORIZATION_CONTEXT.try_with(Arc::clone).ok()
@@ -94,6 +104,8 @@ pub fn current_dispatch_runtime_scope() -> Option<String> {
 
 // Recording workers retain the dispatch that requested their read, even when
 // the caller times out before the native provider returns.
+// ネイティブ側が値を返す前に呼び出し元がタイムアウトしても、記録用の
+// ワーカーは読み取りを要求した呼び出しのコンテキストを保持する。
 pub(crate) struct CapturedDispatchContext {
     runtime: Option<String>,
     authorization: Option<Arc<crate::session_authorization::EffectiveAuthorizationContext>>,
@@ -226,6 +238,8 @@ fn try_admit_text_input(
     else {
         // Desktop-scoped input has no stable process identity. It continues to
         // use the process-wide physical action coordinator below.
+        // デスクトップ全体への入力には、操作先を一意に表す安定したプロセス識別子がない。
+        // そのため、引き続き下にあるプロセス全体の調停処理を使って物理的な入力操作を調整する。
         return Ok(None);
     };
     let mut active = active_text_input_pids()
@@ -241,6 +255,8 @@ fn try_admit_text_input(
 pub use cua_driver_contract::{CAPABILITY_VERSION, TOOLS_LIST_SCHEMA_VERSION};
 
 /// Metadata for a single tool.
+///
+/// 一つのツールを記述するメタデータ。
 #[derive(Debug, Clone)]
 pub struct ToolDef {
     pub name: String,
@@ -256,6 +272,11 @@ impl ToolDef {
     /// Build the runtime MCP definition from a canonical client contract.
     /// Only migrated tools use this bridge; platform-specific tools continue
     /// to own their live schemas until they can pass parity checks.
+    ///
+    /// クライアント向けの正規の仕様から、ランタイムが MCP に公開するツール定義を組み立てる。
+    /// この変換を使うのは移行済みのツールだけ。
+    /// プラットフォーム固有のツールは、両者の一致を
+    /// 確かめる検査を通るまで、実行時のスキーマを自分で定義する。
     pub fn from_contract(contract: &cua_driver_contract::ToolContract) -> Self {
         assert_eq!(
             contract.schema_mode,
@@ -280,6 +301,11 @@ impl ToolDef {
         //
         // Published SDK tools resolve capabilities from their typed Rust
         // contract. The legacy map remains only for runtime-only tools.
+        // capabilities は空でも必ず出力するため、利用側はこのキーが存在する前提で読み取れる。
+        // 既存の形式への追加なので、このフィールドを読まない以前の利用側もそのまま動く。
+        //
+        // SDK が公開しているツールの対応機能は、型付きの Rust の仕様から取得する。
+        // 従来の対応表はランタイムでのみ使うツールのために残す。
         let input_schema = advertised_runtime_input_schema(&self.name, &self.input_schema);
         let caps = advertised_capabilities_for(&self.name, &input_schema);
         let risk = crate::authorization::risk_metadata_json(&self.name);
@@ -309,6 +335,10 @@ impl ToolDef {
             // holds every `structuredContent` we emit — refusals included — to
             // the advertised schema, and a success-only schema made strict
             // clients discard our refusal message in favour of a schema error.
+            // 成功時の形式とともに拒否応答の形式も公開する。
+            // MCP は拒否応答を含むすべての structuredContent を公開スキーマと照合する。
+            // 成功時の形式だけを公開していたときは、厳密に検証する
+            // クライアントが拒否理由を捨ててスキーマエラーを表示していた。
             entry
                 .as_object_mut()
                 .expect("tool list entry is an object")
@@ -338,6 +368,9 @@ fn advertised_runtime_input_schema(tool_name: &str, schema: &Value) -> Value {
     };
     // Reuse the portable contract's exact tagged-union schema while retaining
     // the live runtime's broader legacy `scope=window|desktop` decoder.
+    // 移植可能な仕様にあるタグ付き共用体のスキーマをそのまま再利用する。
+    // 同時に、実行時には scope に window と desktop のどちらも
+    // 指定できる、従来の広い入力形式を引き続き解釈する。
     if let Some(portable) = cua_driver_contract::tool_contract(tool_name) {
         if let Some(portable_properties) = portable
             .input_schema
@@ -400,6 +433,32 @@ fn advertised_runtime_input_schema(tool_name: &str, schema: &Value) -> Value {
 ///
 /// Tools with no entry get `[]` — that's fine, it just means
 /// downstream consumers fall back to matching by tool name for them.
+///
+/// ツール名から対応機能のトークンを引く表を一か所にまとめる。
+/// 名前で検索するため、プラットフォーム固有の各モジュールで対応機能を重ねて宣言する必要がない。
+/// 仕様変更を追加に限る規則を一元的に保ち、複数のエージェントが
+/// 同じツールのファイルを編集したときのマージ競合も避けられる。
+///
+/// ### 対応機能の用語一覧
+/// 対応機能は、名前空間をドットで区切った文字列のトークンで表す。
+/// 以下が正規の一覧。
+/// 新しいツールや機能を公開するときは追加で拡張する。
+/// 既存の名前を変える場合は必ず CAPABILITY_VERSION を上げる。
+///
+/// - ポインター操作には、クリックとその左右・ダブルクリック、
+///   ドラッグ、スクロール、移動、ボタンのトークンがある。
+///   input.pointer.button はボタンを押す、離すという個別の操作を表す。
+/// - input.delivery_mode は、実行時のツールスキーマが
+///   共通の background と foreground の配送方式に対応していることを表す。
+/// - アクセシビリティのトークンには、ツリーとその構造化版・範囲を
+///   限定した版、ウィンドウ状態、要素トークンがある。
+///   Surface 6 の accessibility.element_tokens は、整数の element_index に
+///   加えて、不透明な識別子 element_token も引数として受け付けることを表す。
+/// - セッションの開始、取得、一覧、終了を表すトークンに加え、非推奨の session.capture_scope、
+///   session.capture_scope.read、session.capture_scope.escalate を互換性のために残す。
+///
+/// 対応表にないツールには空の配列を返す。
+/// 利用側はその場合に限りツール名で照合すればよい。
 pub fn default_capabilities_for(tool_name: &str) -> Vec<String> {
     if let Some(capabilities) = cua_driver_contract::tool_capabilities(tool_name) {
         return capabilities;
@@ -412,6 +471,12 @@ pub fn default_capabilities_for(tool_name: &str) -> Vec<String> {
         // `accessibility.element_tokens` token so consumers can branch
         // on its presence — Hermes' wrapper currently does this by name
         // for each tool; the capability token removes that coupling.
+        // ポインター入力。
+        //
+        // Surface 6 では、整数の element_index のほかに不透明な element_token も引数として
+        // 受け付けるツールが、accessibility.element_tokens に対応することを宣言する。
+        // これにより利用側はトークンの有無で処理を分けられる。
+        // 現在の Hermes のラッパーはツールごとに名前で判定しているが、トークンを使えば名前に依存しなくて済む。
         "double_click" => &[
             "input.pointer.click",
             "input.pointer.click.left",
@@ -449,6 +514,8 @@ pub fn default_capabilities_for(tool_name: &str) -> Vec<String> {
             // Bulk-set an editable field's value — semantically a
             // typing surface, even though the implementation skips
             // per-key events.
+            // 編集可能なフィールドの値をまとめて設定する。
+            // 実装はキーごとのイベントを発行しないが、操作の意味としては文字入力に当たる。
             "input.keyboard.type",
             "accessibility.element_tokens",
         ],
@@ -458,19 +525,27 @@ pub fn default_capabilities_for(tool_name: &str) -> Vec<String> {
         // surface in PR #1692 — get_window_state's vision capture mode
         // is the canonical screenshot path. `zoom` returns a JPEG of
         // a window region, so it claims screen.capture.region.
+        // 画面とキャプチャ。
+        // PR #1692 で通常の screenshot ツールを公開対象から外した。
+        // スクリーンショットの標準の取得経路は get_window_state の vision キャプチャモード。
+        // zoom はウィンドウ内の領域を JPEG で返すので、screen.capture.region に対応する。
         "zoom" => &[
             "screen.capture",
             "screen.capture.window",
             "screen.capture.region",
         ],
         // ── accessibility / window state ─────────────────────────────
+        // アクセシビリティとウィンドウの状態。
         "get_accessibility_tree" => &["accessibility.tree", "accessibility.tree.structured"],
         // `get_window_state` is declared in the published contract
         // (cua-driver-contract/src/desktop.rs) and resolved through the
         // contract lookup above, including
         // `accessibility.observation_revision.v1`.
+        // get_window_state は cua-driver-contract/src/desktop.rs の公開仕様に定義されている。
+        // 上にある仕様の検索処理で、accessibility.observation_revision.v1 を含む対応機能を取得する。
 
         // ── apps / windows ───────────────────────────────────────────
+        // アプリとウィンドウ。
         "launch_app" => &["app.launch"],
         "list_apps" => &["app.list"],
         "kill_app" => &["app.kill"],
@@ -485,6 +560,10 @@ pub fn default_capabilities_for(tool_name: &str) -> Vec<String> {
         // same accessibility/screen_recording booleans (mapped to the
         // platform's own permission model), so the capability surface
         // stays platform-agnostic.
+        // 権限と設定。
+        // Windows と Linux でも macOS の TCC のトークンに対応することを宣言する。
+        // これらのプラットフォームでも check_permissions が、各 OS の権限モデルに対応付けた
+        // accessibility と screen_recording の真偽値を返すため、利用側は同じ機能名で扱える。
         "check_permissions" => &[
             "system.permissions.tcc",
             "system.permissions.tcc.accessibility",
@@ -494,12 +573,14 @@ pub fn default_capabilities_for(tool_name: &str) -> Vec<String> {
         "set_config" => &["system.config.write"],
 
         // ── agent cursor ─────────────────────────────────────────────
+        // エージェントのカーソル。
         "set_agent_cursor_enabled" => &["agent_cursor.set_enabled"],
         "set_agent_cursor_motion" => &["agent_cursor.set_motion"],
         "set_agent_cursor_theme" => &["agent_cursor.set_theme"],
         "get_agent_cursor_state" => &["agent_cursor.state"],
 
         // ── recording / replay ───────────────────────────────────────
+        // 記録と再生。
         "start_recording" => &["recording.start"],
         "stop_recording" => &["recording.stop"],
         "get_recording_state" => &["recording.state"],
@@ -507,6 +588,7 @@ pub fn default_capabilities_for(tool_name: &str) -> Vec<String> {
         "install_ffmpeg" => &["recording.install_dependency"],
 
         // ── cross-platform page ──────────────────────────────────────
+        // プラットフォーム共通のページ操作。
         "page" => &["page.action"],
 
         // ── browser-tool v1 (exact-or-refused CDP surface) ───────────
@@ -514,6 +596,11 @@ pub fn default_capabilities_for(tool_name: &str) -> Vec<String> {
         // input tools claim distinct browser.* tokens (not the
         // input.pointer/keyboard families) because they act inside a
         // page via CDP, not on the OS input layer.
+        // ブラウザーツール v1 は CDP で対象を正確に特定できる場合にだけ処理し、それ以外は拒否する。
+        // トークンは既存の一覧に追加する。
+        // 意味は crate::browser を参照。
+        // 入力ツールが操作するのは OS の入力層ではなく CDP 経由のページ内なので、
+        // input.pointer や input.keyboard の系列とは別に browser.* のトークンを宣言する。
         "get_browser_state" => &["browser.state"],
         "browser_prepare" => &["browser.prepare"],
         "browser_navigate" => &["browser.navigate"],
@@ -525,10 +612,12 @@ pub fn default_capabilities_for(tool_name: &str) -> Vec<String> {
         "browser_pointer" => &["browser.input.pointer"],
 
         // ── driver self-service ──────────────────────────────────────
+        // ドライバー自身の確認と管理。
         "check_for_update" => &["driver.update_check"],
         "probe" => &["driver.probe"],
 
         // ── unsupported_platform stub & anything else ────────────────
+        // unsupported_platform のスタブと、その他のツール。
         _ => &[],
     };
     caps.iter().map(|s| (*s).to_owned()).collect()
@@ -544,6 +633,18 @@ pub fn default_capabilities_for(tool_name: &str) -> Vec<String> {
 /// schema keeps `tools/list` truthful on every platform and prevents either
 /// overclaiming a tool that cannot accept the field or omitting support from a
 /// richer live schema.
+///
+/// 実行時の個々のツール定義が公開する対応機能。
+///
+/// ほとんどの対応機能はツール名ごとに決まり、型付きの
+/// 移植可能な仕様か、実行時だけ使う従来の対応表に定義されている。
+/// 配送方式はこれと異なる。
+/// 型付きのデスクトップ SDK が受け付ける入力は意図的にデスクトップ全体を対象とするものに
+/// 絞られているが、各プラットフォームの実行時スキーマはウィンドウ向けの delivery_mode も受け付ける。
+/// このトークンだけは個々のスキーマから判定することで、どの
+/// プラットフォームでも tools/list が実際の対応状況を正確に示す。
+/// そのフィールドを受け付けないツールを対応扱いしたり、より多くの
+/// 入力形式を持つ実行時スキーマの対応を見落としたりせずに済む。
 pub fn advertised_capabilities_for(tool_name: &str, input_schema: &Value) -> Vec<String> {
     let mut capabilities = default_capabilities_for(tool_name);
     let accepts_delivery_mode = input_schema
@@ -567,6 +668,9 @@ pub enum ProtectedResourceOwnership {
 }
 
 /// A callable tool handler. Object-safe — uses `Box<dyn Tool>`.
+///
+/// 呼び出し可能なツールのハンドラー。
+/// オブジェクト安全なトレイトなので `Box<dyn Tool>` で扱える。
 #[async_trait]
 pub trait Tool: Send + Sync {
     fn def(&self) -> &ToolDef;
@@ -702,13 +806,20 @@ impl TrustedInvocationEvidence {
 }
 
 /// Thread-safe collection of all registered tools.
+///
+/// 登録されたすべてのツールを保持する、スレッドセーフなレジストリ。
 pub struct ToolRegistry {
     computer_use: Option<Arc<crate::computer_use::ComputerUseRuntime>>,
     preview_enabled: bool,
     tools: HashMap<String, Box<dyn Tool>>,
     /// Ordered list of tool names for `tools/list`.
+    ///
+    /// tools/list に使うツール名の順序付き一覧。
     order: Vec<String>,
     /// Shared recording session — auto-records each non-read-only tool call.
+    ///
+    /// 共用の記録セッション。
+    /// 読み取り専用でないツールの呼び出しを自動で記録する。
     pub recording: Arc<RecordingSession>,
     replay_registry: ReplayRegistrySlot,
     session_end_hooks: Vec<crate::session::SessionEndHookRegistration>,
@@ -724,6 +835,8 @@ pub struct ToolRegistry {
     protected_resource_grants: Arc<crate::consent::ProtectedResourceGrants>,
     protected_resource_ownership: Arc<crate::consent::ProtectedResourceOwnershipStore>,
     /// Opt-in 0-1000 coordinate translation at the canonical native boundary.
+    ///
+    /// ネイティブ処理を呼び出す共通の入口で、明示的な指定があれば0～1000の座標を変換する。
     normalized_coordinates: bool,
 }
 
@@ -876,6 +989,8 @@ impl ToolRegistry {
     }
 
     /// Content-free authorization status for this exact runtime.
+    ///
+    /// このランタイムの認可状態を、操作対象の内容を含めずに返す。
     pub fn authorization_status_json(&self) -> Value {
         crate::authorization::status_json_with_provider(self.approval_broker.provider_id())
     }
@@ -962,6 +1077,9 @@ impl ToolRegistry {
 
     /// Register the four platform-independent recording/replay tools.
     /// Call this after all platform tools have been registered.
+    ///
+    /// プラットフォームに依存しない記録・再生用ツールを4個登録する。
+    /// プラットフォーム固有のツールをすべて登録してから呼び出す。
     pub fn register_recording_tools(&mut self) {
         let session = self.recording.clone();
         self.register(Box::new(StartRecordingTool::new(session.clone())));
@@ -977,6 +1095,11 @@ impl ToolRegistry {
     /// (`start_session`, `get_session`, `list_sessions`, `end_session`, and
     /// the legacy capture-scope readers). Call alongside
     /// `register_recording_tools` from each platform's `register_all`.
+    ///
+    /// プラットフォーム共通のセッション管理と互換性維持用のツールを登録する。
+    /// 対象は start_session、get_session、list_sessions、
+    /// end_session と、従来のキャプチャ範囲を読み取るツール。
+    /// 各プラットフォームの register_all から register_recording_tools と一緒に呼び出す。
     pub fn register_session_tools(&mut self) {
         use crate::session_tools::{
             EndSessionTool, EscalateSessionTool, GetSessionStateTool, GetSessionTool,
@@ -992,6 +1115,9 @@ impl ToolRegistry {
 
     /// Wire up the replay tool's weak self-reference.
     /// Call this once, immediately after `Arc::new(registry)`.
+    ///
+    /// 再生ツールからレジストリ自身への弱参照を設定する。
+    /// Arc::new(registry) の直後に一度だけ呼び出す。
     pub fn init_self_weak(self: &Arc<Self>) {
         *self.replay_registry.lock().unwrap() = Arc::downgrade(self);
     }
@@ -1057,6 +1183,17 @@ impl ToolRegistry {
         //
         // Both fields are additive: existing consumers that read only
         // `tools` keep working unchanged.
+        // capability_version は各ツールが宣言する対応機能のトークンの仕様バージョン。
+        // トークンの用語体系に互換性を壊す変更があった場合だけ上げる。
+        // 新しいトークン、ツール、対応機能の宣言を追加するだけなら同じバージョンを保つ。
+        // 方針は CAPABILITY_VERSION を参照。
+        //
+        // schema_version は tools/list の各項目の残りの構造、つまり name、
+        // description、inputSchema、annotations、capabilities の仕様バージョン。
+        // 現在は「1」に固定しており、構造の互換性が失われた場合だけ上げる。
+        // 任意フィールドの追加は互換性を保つので対象外。
+        //
+        // どちらのフィールドも従来の応答への追加であり、tools だけを読む既存の利用側はそのまま動く。
         let result = serde_json::json!({
             "tools": list,
             "platform": std::env::consts::OS,
@@ -1068,6 +1205,8 @@ impl ToolRegistry {
     }
 
     /// Iterate over (name, &ToolDef) in registration order.
+    ///
+    /// ツール名と ToolDef への参照の組を登録順に列挙する。
     pub fn iter_defs(&self) -> impl Iterator<Item = (&str, &ToolDef)> {
         self.order
             .iter()
@@ -1075,16 +1214,23 @@ impl ToolRegistry {
     }
 
     /// Get a tool's ToolDef by name, or None if unknown.
+    ///
+    /// 名前でツールの ToolDef を取得する。
+    /// 未登録の名前なら None を返す。
     pub fn get_def(&self, name: &str) -> Option<&ToolDef> {
         self.tools.get(name).map(|t| t.def())
     }
 
     /// List all tool names in registration order.
+    ///
+    /// 全ツールの名前を登録順に列挙する。
     pub fn tool_names(&self) -> impl Iterator<Item = &str> {
         self.order.iter().map(|s| s.as_str())
     }
 
     /// Invoke a tool by name and (if recording is enabled) write its result to disk.
+    ///
+    /// 名前でツールを呼び出し、記録が有効であれば結果をディスクに書き込む。
     pub async fn invoke(&self, name: &str, args: Value) -> ToolResult {
         if let Ok(context) = DISPATCH_AUTHORIZATION_CONTEXT.try_with(Arc::clone) {
             let mut args = args;
@@ -1280,6 +1426,10 @@ impl ToolRegistry {
         // backwards compatibility with hermes-agent builds that still emit
         // the old name.  Aliased name is intentionally not registered, so it
         // never appears in tools/list.
+        // 非推奨の type_text_chars は type_text の別名。
+        // 古い名前を使う hermes-agent のビルドとの互換性を保つため、Swift の
+        // ToolRegistry.swift も同じ別名を受け付け、標準エラー出力に警告を出す。
+        // 別名自体は意図的に登録せず、tools/list には表示しない。
         let resolved_name: &str = match name {
             "type_text_chars" => {
                 eprintln!("[cua-driver-rs] deprecated tool name 'type_text_chars' — use 'type_text' instead.");
@@ -1358,6 +1508,9 @@ impl ToolRegistry {
         // Convert only the private dispatch copy. Authorization, consent,
         // manifests, recordings, and replay continue to use the caller's
         // normalized arguments, while platform workers receive pixels.
+        // ネイティブ処理に渡す専用のコピーだけを変換する。
+        // 認可、同意、マニフェスト、記録、再生では引き続き呼び出し元の正規化された
+        // 座標の引数を使い、プラットフォームのワーカーにはピクセル座標を渡す。
         if self.normalized_coordinates && !computer_use_native_dispatch() {
             let pid = args.opt_i64("pid").unwrap_or(0);
             let window_id = args.opt_u64("window_id").unwrap_or(0);
@@ -1374,6 +1527,9 @@ impl ToolRegistry {
         // Reject modality violations before reserving a recording turn. A
         // rejected action has no before/after evidence and must not leave a
         // pending recorder entry behind.
+        // 操作方式の違反は記録するターンを確保する前に拒否する。
+        // 拒否した操作には実行前と実行後の状態を示す記録が
+        // ないので、レコーダーに処理待ちの項目も残してはならない。
         if let Err(violation) = crate::capture_scope::enforce_tool(resolved_name, &args) {
             let mut structured =
                 violation.as_json(args.get("session").and_then(Value::as_str).unwrap_or(""));
@@ -1389,6 +1545,11 @@ impl ToolRegistry {
         // is process-global so independent registries cannot interleave text
         // through separate platform workers, and RAII releases it on task
         // cancellation as well as normal completion.
+        // 別のエージェントが同じプロセスに入力していると、
+        // 順番待ちをしているテキスト変更の前提が古くなることがある。
+        // 同意の要求、カーソル操作、記録、プラットフォーム側のフォーカス操作を始める前に、その重複を拒否する。
+        // ガードはプロセス全体で共有するので、別々のレジストリやワーカーを介しても入力が交互に混ざらない。
+        // 通常の完了時にもタスクのキャンセル時にも、RAII でガードを解放する。
         let _text_input_admission = match try_admit_text_input(resolved_name, &public_args) {
             Ok(admission) => admission,
             Err(mut refusal) => {
@@ -1456,6 +1617,9 @@ impl ToolRegistry {
         // Cua may report OS permission state, but an agent tool call never
         // manufactures a protected system prompt. Host setup happens outside
         // the model/tool stream in every permission mode.
+        // Cua は OS の権限状態を報告できるが、エージェントからの
+        // ツール呼び出しがシステムの権限確認画面を発生させることはない。
+        // どの権限モードでもホスト側のセットアップはモデルやツールとのやり取りの外で行う。
         if has_adapter("os_permission_prompt")
             && tool
                 .protected_resource_ownership("os_permission_prompt", &public_args)
@@ -1723,6 +1887,7 @@ impl ToolRegistry {
             };
 
         // Capture start time for recording timestamps only after validation.
+        // 入力の検証が済んでから、記録のタイムスタンプに使う開始時刻を取得する。
         let launch_snapshot = if resolved_name == "launch_app" {
             self.snapshot_running_pids().await
         } else {
@@ -1733,6 +1898,8 @@ impl ToolRegistry {
 
         // Reserve and capture the turn before dispatch so recorded evidence
         // shows the application immediately before the action changed it.
+        // ツールの実行前に、ターンを確保して状態を記録する。
+        // これにより、操作がアプリの状態を変える直前の様子が記録に残る。
         let should_record = !tool.def().read_only
             && !matches!(
                 resolved_name,
@@ -1797,6 +1964,8 @@ impl ToolRegistry {
         // The platform worker has exited, so another text operation for this
         // pid may now start even while result projection and evidence capture
         // finish for the completed call.
+        // プラットフォームのワーカーが終了したため、完了した呼び出しの結果の
+        // 整形や証拠の取得が続いていても、同じ PID への次のテキスト操作を開始できる。
         drop(_text_input_admission);
         if result.action_record.is_none() {
             if let Some(structured) = result.structured_content.as_ref() {
@@ -1809,6 +1978,9 @@ impl ToolRegistry {
                 // Some legacy successful actions return text only. Normalize
                 // them through an empty payload so internal accounting exists
                 // before the public contract cutover.
+                // 従来の操作には、成功時にテキストしか返さないものがある。
+                // 公開仕様の切り替え前にも内部の集計に必要な情報を
+                // 持てるよう、空のペイロードを介してこれらを正規化する。
                 result.action_record = crate::action_record::ActionExecutionRecord::from_legacy(
                     resolved_name,
                     &public_args,
@@ -1838,12 +2010,19 @@ impl ToolRegistry {
         // capture or result shaping. Keeping the global desktop lock through
         // recording/PiP screenshots would unnecessarily block an unrelated
         // runtime after the input side effect has already completed.
+        // 調停するのは物理的な操作そのもの。
+        // 操作後の証拠の取得や結果の整形は対象外。
+        // 記録用や PiP 用のスクリーンショットの撮影中までデスクトップ全体のロックを保持すると、
+        // 入力の効果はすでに現れているのに、無関係なランタイムまで待たせてしまう。
         drop(_desktop_action);
         restore_public_runtime_result(&mut result, &runtime_prefix);
         // Preserve the producer's private summary for recording/replay before
         // the public ActionResult projection deliberately replaces legacy
         // prose. Coordinate recovery and other internal diagnostics must not
         // depend on the narrowed MCP text surface.
+        // 公開用の ActionResult への変換で従来の説明文を置き換える前に、
+        // 結果を生成した側の内部用の要約を記録・再生のために残す。
+        // 座標の復元やその他の内部診断は、用途が限られた MCP の公開テキストに依存してはならない。
         let recording_result_text = result.content.iter().find_map(|content| {
             if let Content::Text { text, .. } = content {
                 Some(text.clone())
@@ -1882,12 +2061,17 @@ impl ToolRegistry {
         // Use the original name for downstream code paths below so the
         // exit-code matching and recording paths keep treating the alias
         // as a distinct call site.
+        // これ以降は呼び出し時の元の名前を使う。
+        // 終了コードの照合と記録では、引き続き別名による呼び出しを区別できるようにする。
         let name = resolved_name;
 
         // Record non-read-only, non-recording tool calls. The recording-
         // control tools themselves are excluded so the recorded turn
         // stream stays the actual user-action sequence (not the meta
         // start/stop frames).
+        // 読み取り専用でなく、記録の制御用でもないツールの呼び出しを記録する。
+        // 記録を開始・停止する制御操作そのものを除外することで、
+        // 記録されたターン列には実際のユーザー操作だけが残る。
         if let Some(pending_turn) = pending_turn {
             self.recording.finish_turn_with_outcome(
                 pending_turn,
@@ -2004,6 +2188,9 @@ impl ToolRegistry {
             // Whole-display scope discovery is X11-specific on Linux. It is
             // not a grant boundary in standard mode and must not turn routine
             // promptless operation into a pure-Wayland failure.
+            // ディスプレイ全体の範囲を特定する処理は、Linux では X11 固有。
+            // 標準モードでの権限付与の条件ではないため、通常は確認を
+            // 求めない操作が、Wayland だけの環境でこれを理由に失敗してはならない。
             return Ok(None);
         }
         let browser_scope = tool
@@ -2064,6 +2251,11 @@ impl ToolRegistry {
             // adapters, and the grant key is bound to this runtime-private
             // lifecycle session. Requiring display discovery here would make
             // this safe, headless-capable mode unusable on Linux CI.
+            // 操作の軌跡だけを記録する場合は、開始時点で画面をキャプチャしない。
+            // その後の各操作はそれぞれの観測・入力アダプターを通り、
+            // 権限付与のキーはこのランタイム内のセッションに結び付く。
+            // ここでディスプレイの検出を必須にすると、ヘッドレスで
+            // 使えるこの安全な記録方式が Linux の CI で使えなくなる。
             (
                 serde_json::json!({
                     "kind": "session_trajectory_recording",
@@ -2385,6 +2577,8 @@ impl ToolRegistry {
                 let Some(output_dir) = state.output_dir else {
                     // Stopping an already-stopped recorder is a side-effect-free
                     // no-op and must not manufacture an approval prompt.
+                    // すでに停止しているレコーダーを停止しても状態は変わらない。
+                    // この操作が承認の要求を新たに発生させてはならない。
                     return Ok(());
                 };
                 let output = canonical_proposed_path(&output_dir)?;
@@ -2976,6 +3170,9 @@ fn publish_action_result(result: &mut ToolResult) -> Result<(), String> {
     // the outer ToolResult text/images intact for human diagnostics, refusal
     // messages, recording/replay, and clients that intentionally degrade to
     // raw content.
+    // 互換性を壊す仕様変更により、機械可読な構造化データの範囲を絞る。
+    // 人が使う診断情報、拒否理由、記録・再生、必要に応じて生の内容を
+    // 使うクライアントのために、外側の ToolResult のテキストと画像はそのまま残す。
     result.structured_content = Some(structured);
     Ok(())
 }
@@ -5466,6 +5663,10 @@ mod capability_tests {
     //! top-level `capability_version` exposed in `tools/list`.
     //! These belong in cua-driver-core because they cover the shape
     //! of the registry response — no platform code involved.
+    //!
+    //! tools/list で公開する、ツールごとの capabilities 配列と最上位の capability_version の単体テスト。
+    //! 検証対象はレジストリの応答形式で、プラットフォーム固有の
+    //! コードは関係しないため、cua-driver-core に置く。
     use super::*;
 
     #[test]
@@ -5623,8 +5824,14 @@ mod capability_tests {
     /// without a capability claim should fail at unit-test time, not
     /// only when someone runs the platform-specific integration
     /// suite.
+    ///
+    /// default_capabilities_for で一つ以上の対応機能を返さなければならないツールの一覧。
+    /// 上で説明した用語一覧に対応している。
+    /// 新しいツールを追加して対応機能を宣言し忘れたときは、誰かがプラットフォーム固有の
+    /// 統合テストを実行するまで待たずに単体テストで検出できるよう、ここに置く。
     const TOOLS_REQUIRING_CAPABILITIES: &[&str] = &[
         // pointer
+        // ポインター。
         "click",
         "double_click",
         "right_click",
@@ -5636,6 +5843,7 @@ mod capability_tests {
         "mouse_drag",
         "parallel_mouse_drag",
         // keyboard
+        // キーボード。
         "type_text",
         "type_text_chars",
         "press_key",
@@ -5643,14 +5851,17 @@ mod capability_tests {
         "set_value",
         "perform_secondary_action",
         // screen
+        // 画面。
         "zoom",
         "get_screen_size",
         "get_desktop_state",
         "get_cursor_position",
         // accessibility
+        // アクセシビリティ。
         "get_accessibility_tree",
         "get_window_state",
         // app / window
+        // アプリとウィンドウ。
         "launch_app",
         "list_apps",
         "kill_app",
@@ -5659,10 +5870,12 @@ mod capability_tests {
         "set_window_frame",
         "debug_window_info",
         // permissions / config
+        // 権限と設定。
         "check_permissions",
         "get_config",
         "set_config",
         // sessions
+        // セッション。
         "start_session",
         "get_session",
         "list_sessions",
@@ -5670,21 +5883,25 @@ mod capability_tests {
         "get_session_state",
         "end_session",
         // agent cursor
+        // エージェントのカーソル。
         "set_agent_cursor_enabled",
         "set_agent_cursor_motion",
         "set_agent_cursor_theme",
         "get_agent_cursor_state",
         // recording / replay
+        // 記録と再生。
         "start_recording",
         "stop_recording",
         "get_recording_state",
         "replay_trajectory",
         "install_ffmpeg",
         // misc
+        // その他。
         "page",
         "check_for_update",
         "probe",
         // browser-tool v1
+        // ブラウザーツール v1。
         "get_browser_state",
         "browser_prepare",
         "browser_navigate",
@@ -5700,8 +5917,13 @@ mod capability_tests {
     /// produced by `default_capabilities_for` MUST be in this set —
     /// catches typos and accidental ad-hoc extensions that would
     /// silently break consumers that match by token.
+    ///
+    /// 正規に定めた対応機能のトークンをすべて列挙する。
+    /// default_capabilities_for が返す各トークンは、必ずこの集合に含まれなければならない。
+    /// トークンで機能を照合する利用側を知らないうちに壊すような、誤記や意図しない独自の追加を検出する。
     const CANONICAL_VOCABULARY: &[&str] = &[
         // pointer
+        // ポインター。
         "input.pointer.click",
         "input.pointer.click.left",
         "input.pointer.click.right",
@@ -5711,24 +5933,30 @@ mod capability_tests {
         "input.pointer.move",
         "input.pointer.button",
         // keyboard
+        // キーボード。
         "input.keyboard.type",
         "input.keyboard.type.terminal_safe",
         "input.keyboard.hotkey",
         "input.keyboard.press",
         "input.delivery_mode",
         // screen
+        // 画面。
         "screen.capture",
         "screen.capture.window",
         "screen.capture.region",
         "screen.dimensions",
         "screen.cursor.position",
         // accessibility
+        // アクセシビリティ。
         "accessibility.tree",
         "accessibility.tree.structured",
         "accessibility.tree.bounded",
         "accessibility.window_state",
         // Surface 6 — claimed by tools that accept the opaque
         // `element_token` arg + get_window_state which emits them.
+        // Surface 6。
+        // 引数として不透明な element_token を受け取るツールと、そのトークンを
+        // 発行する get_window_state がこの機能に対応することを宣言する。
         "accessibility.element_tokens",
         "accessibility.value.set",
         "accessibility.action.secondary",
@@ -5736,8 +5964,13 @@ mod capability_tests {
         // Advertising the token promises the versioned protocol is accepted;
         // platforms without approved native identity still answer with
         // explicit full-only responses.
+        // get_window_state で明示的に選択する、バージョン付きのリビジョン・差分プロトコル。
+        // このトークンを公開すれば、そのバージョンのプロトコルを受け付けることを約束する。
+        // ネイティブ側の識別情報を使用できると確認されていないプラットフォームも、
+        // 全件応答のみに対応していることを明示した応答を返す。
         "accessibility.observation_revision.v1",
         // app / window
+        // アプリとウィンドウ。
         "app.launch",
         "app.list",
         "app.kill",
@@ -5746,13 +5979,16 @@ mod capability_tests {
         "window.frame.set",
         "window.debug_info",
         // permissions
+        // 権限。
         "system.permissions.tcc",
         "system.permissions.tcc.accessibility",
         "system.permissions.tcc.screen_recording",
         // config
+        // 設定。
         "system.config.read",
         "system.config.write",
         // sessions
+        // セッション。
         "session.lifecycle.start",
         "session.lifecycle.read",
         "session.lifecycle.list",
@@ -5761,20 +5997,24 @@ mod capability_tests {
         "session.capture_scope.read",
         "session.capture_scope.escalate",
         // agent cursor
+        // エージェントのカーソル。
         "agent_cursor.move",
         "agent_cursor.set_enabled",
         "agent_cursor.set_motion",
         "agent_cursor.set_theme",
         "agent_cursor.state",
         // recording
+        // 記録。
         "recording.start",
         "recording.stop",
         "recording.state",
         "recording.replay",
         "recording.install_dependency",
         // page
+        // ページ。
         "page.action",
         // browser-tool v1
+        // ブラウザーツール v1。
         "browser.state",
         "browser.prepare",
         "browser.navigate",
@@ -5785,6 +6025,7 @@ mod capability_tests {
         "browser.download",
         "browser.input.pointer",
         // driver self
+        // ドライバー自身の機能。
         "driver.update_check",
         "driver.probe",
     ];
@@ -5834,6 +6075,9 @@ mod capability_tests {
         // Bumping this constant in a non-breaking PR is an error —
         // the version is the contract version, not the build version.
         // Pinned to "1" until we ship a BREAKING vocabulary change.
+        // 互換性を保つ PR でこの定数を上げるのは誤り。
+        // このバージョンはビルドではなく仕様のバージョンを表す。
+        // トークンの用語体系に互換性を壊す変更をリリースするまで「1」に固定する。
         assert_eq!(CAPABILITY_VERSION, "1");
     }
 
@@ -5865,6 +6109,10 @@ mod capability_tests {
         // `unsupported_platform`) return `[]`. Consumers fall back to
         // name-matching for those, which is fine — they were never
         // load-bearing for capability routing.
+        // 対応表にないツールは空の配列を返す。
+        // 例として unsupported_platform のような内部用ツールやスタブがある。
+        // 利用側はその場合に名前で照合する。
+        // これらの選択は元々、対応機能による振り分けに依存していない。
         assert!(default_capabilities_for("unsupported_platform").is_empty());
         assert!(default_capabilities_for("totally_made_up_tool").is_empty());
     }
@@ -5930,6 +6178,12 @@ mod capability_tests {
     /// token rather than coupling to tool names. Same set as the
     /// per-platform schema additions in this PR — keep the two lists
     /// in sync when a new element-targeting tool ships.
+    ///
+    /// Surface 6 では、不透明な element_token を引数として
+    /// 受け付けるすべてのツールで accessibility.element_tokens を宣言する。
+    /// Hermes、Codex、Claude Code の利用側は、ツール名に依存せず、機能トークンで処理を分けられる。
+    /// この集合はこの PR で各プラットフォームのスキーマに追加した対象と同じ。
+    /// 要素を指定するツールが増えたら、両方の一覧をそろえる。
     #[test]
     fn every_token_accepting_tool_claims_element_tokens_capability() {
         const TOKEN_TOOLS: &[&str] = &[
@@ -5945,6 +6199,7 @@ mod capability_tests {
             "perform_secondary_action",
             // get_window_state emits the tokens — same capability
             // claim, from the other side of the contract.
+            // get_window_state はトークンを発行する側として、同じ対応機能を宣言する。
             "get_window_state",
         ];
         for name in TOKEN_TOOLS {
@@ -5973,6 +6228,8 @@ mod capability_tests {
         // Specifically: click claims the `input.pointer.click.left`
         // family — that's the contract Hermes' cua_backend.py is
         // expected to dispatch on once this surface is wired up.
+        // 具体的には、click は input.pointer.click.left の系列に対応すると宣言する。
+        // この機能が接続されたら Hermes の cua_backend.py が振り分けに使う仕様である。
         let cap_strs: Vec<&str> = caps.iter().filter_map(|v| v.as_str()).collect();
         assert!(
             cap_strs.contains(&"input.pointer.click"),
@@ -6021,6 +6278,8 @@ mod capability_tests {
     fn to_list_entry_includes_empty_capabilities_array_for_unknown_tool() {
         // Even when no capabilities are claimed, the field is still
         // present — consumers can rely on the key existing.
+        // 対応機能を何も宣言しない場合もフィールドは存在する。
+        // 利用側はこのキーがある前提で扱える。
         let def = dummy_def("totally_made_up_tool");
         let entry = def.to_list_entry();
         let caps = entry
@@ -6034,6 +6293,8 @@ mod capability_tests {
     fn to_list_entry_preserves_existing_fields() {
         // Regression guard for the additive-only contract: every
         // pre-existing key in the response must still be there.
+        // 追加だけを許す仕様での回帰を防ぐ。
+        // 以前からあるすべてのキーが引き続き応答に含まれることを確認する。
         let def = ToolDef {
             name: "click".into(),
             description: "Click an element.".into(),
@@ -6046,6 +6307,8 @@ mod capability_tests {
         let entry = def.to_list_entry();
         // Keys old consumers (Swift Hermes, the .NET driver, etc.)
         // already read — must still be present.
+        // Swift の Hermes や .NET ドライバーなど、以前からの利用側がすでに読んでいるキー。
+        // 引き続き存在しなければならない。
         assert_eq!(entry["name"], "click");
         assert_eq!(entry["description"], "Click an element.");
         assert!(entry["inputSchema"].is_object());
@@ -6054,6 +6317,7 @@ mod capability_tests {
         assert_eq!(entry["annotations"]["idempotentHint"], false);
         assert_eq!(entry["annotations"]["openWorldHint"], true);
         // New key — the whole point of this PR.
+        // この PR で追加する目的のキー。
         assert!(entry["capabilities"].is_array());
     }
 
@@ -6078,6 +6342,8 @@ mod capability_tests {
             let entry = action_tool_entry(name);
             // The success variant is unchanged and still closed; it now sits
             // beside the refusal envelope instead of standing alone.
+            // 成功時の形式は従来どおりで、定義されていないプロパティを認めない。
+            // 今回は成功の形式だけでなく、拒否応答の形式も併記する。
             let success = &entry["outputSchema"]["anyOf"][0];
             assert_eq!(entry["outputSchema"]["type"], "object", "{name}");
             assert_eq!(success, &expected, "{name}");
@@ -6092,6 +6358,15 @@ mod capability_tests {
     /// clients reject them with `-32602`, which discarded the refusal message
     /// the driver had put in `content` and left agents with no signal to
     /// re-snapshot.
+    ///
+    /// 拒否応答も公開スキーマの検証を通ることを確かめる回帰テスト。
+    ///
+    /// 下の二つのペイロードは、実際の cua-driver mcp の
+    /// 標準入出力セッションで取得したものをそのまま使っている。
+    /// 成功時の形式だけを公開していたときは、厳密に
+    /// 検証する MCP クライアントがこれらを -32602 で拒否していた。
+    /// その結果、ドライバーが content に入れた拒否理由が失われ、エージェントは
+    /// スナップショットを取り直すべきだと判断する手掛かりを得られなかった。
     #[test]
     fn advertised_output_schema_accepts_live_refusal_payloads() {
         let schema = &action_tool_entry("click")["outputSchema"];
@@ -6125,6 +6400,8 @@ mod capability_tests {
 
         // The success variant stays strict: an unknown key is still a bug, and
         // must not be laundered through the permissive refusal variant.
+        // 成功時の形式には厳密な制約を保つ。
+        // 未知のキーはバグであり、許容範囲の広い拒否応答の形式として検証を通してはならない。
         assert!(
             !compiled.is_valid(&serde_json::json!({
                 "effect": "confirmed",
@@ -6175,6 +6452,7 @@ mod capability_tests {
         }
         .to_list_entry();
         // anyOf[0] is the success variant; anyOf[1] is the refusal envelope.
+        // anyOf の添字0が成功時の形式、添字1が拒否応答の形式。
         let z_index = &entry["outputSchema"]["anyOf"][0]["properties"]["windows"]["items"]
             ["properties"]["z_index"];
         assert_eq!(z_index["type"], serde_json::json!(["integer", "null"]));
@@ -6223,6 +6501,8 @@ mod capability_tests {
         // An empty registry still emits both version fields so
         // consumers don't have to special-case the bootstrap window
         // between server start and first tool register.
+        // 空のレジストリでも両方のバージョンフィールドを出力する。
+        // サーバー起動から最初のツールが登録されるまでの間を、利用側で特別扱いせずに済む。
         let reg = ToolRegistry::new();
         let v = reg.tools_list();
         assert_eq!(v["platform"], std::env::consts::OS);

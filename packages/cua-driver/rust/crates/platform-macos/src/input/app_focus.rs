@@ -326,6 +326,9 @@ unsafe extern "C" fn observe_user_click(
     }
     // The native enforcer reads mouseEventWindowUnderMousePointer (51), not
     // the synthetic window-routing fields 91/92. Ignore closed or foreign windows.
+    // ネイティブの強制処理が読むのは合成イベントのウィンドウ配送
+    // フィールド 91／92 でなく、mouseEventWindowUnderMousePointer（51）。
+    // すでに閉じたウィンドウや他プロセスのウィンドウは無視する。
     let window = CGEventGetIntegerValueField(event, 51);
     let owner = u32::try_from(window)
         .ok()
@@ -388,6 +391,9 @@ unsafe extern "C" fn observe_event(
 fn start_monitor(pid: i32, process: Arc<Mutex<ProcessFocus>>) {
     // The observer stays inside the native driver. A stopped or unavailable tap
     // invalidates beliefs; it can never turn into a permanent focus cache.
+    // オブザーバーはネイティブドライバー内に置く。イベントタップが
+    // 停止したり利用不能になったりしたら、保持している判断結果を
+    // 無効化する。フォーカス状態を永続的にキャッシュしてはならない。
     let _ = std::thread::Builder::new()
         .name("cua-app-focus".into())
         .spawn(move || unsafe {
@@ -418,6 +424,8 @@ fn start_monitor(pid: i32, process: Arc<Mutex<ProcessFocus>>) {
             let context = Arc::as_ptr(&process) as *mut c_void;
             // Observe only activation/process notifications. No keyboard or
             // pointer contents are collected by the per-process focus monitor.
+            // 監視するのはアクティブ化とプロセスの通知だけ。プロセスごとの
+            // フォーカス監視では、キー入力やポインター入力の内容を収集しない。
             let tap = create(pid, 0, 0, (1 << 13) | (1 << 21), observe_event, context);
             if tap.is_null() {
                 return;
@@ -465,6 +473,8 @@ fn start_monitor(pid: i32, process: Arc<Mutex<ProcessFocus>>) {
                 if needs_click_tap && click_tap.is_null() {
                     // Annotated session, head insert, listen-only, left-mouse-down.
                     // Matches the native tap, and never consumes/reposts user input.
+                    // 注釈付きセッションの先頭に挿入し、左マウスボタン押下だけを監視する読み取り専用の
+                    // タップ。ネイティブのタップと揃え、利用者の入力を消費したり再送したりしない。
                     click_tap = CGEventTapCreate(2, 0, 1, 1 << 1, observe_user_click, context);
                     if !click_tap.is_null() {
                         click_source =

@@ -27,13 +27,18 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 @DisabledOnOs(OS.WINDOWS)
 class ServiceAccountTest {
     // No such account exists, so only its group list decides.
+    // 該当するアカウントが存在しないので、グループのリストだけで判断する。
     private static final String STRANGER = "qwen-preflight-stranger";
     // Any uid but root's: the modes are matched by name.
+    // root 以外の任意の UID を使う。モードの照合が使うのは名前である。
     static final long OTHER_UID = 1_000_001;
 
     /**
      * Skips a test whose accounts must search every directory above this one,
      * as they cannot under macOS's 0700 per-user temporary directory.
+     *
+     * テストの各アカウントが上位の全ディレクトリを探索できなければスキップする。macOS のユーザー別の
+     * モード0700の一時ディレクトリでは探索できない。
      */
     static void assumeOthersCanSearchAbove(Path directory) {
         for (Path parent = directory.toAbsolutePath().getParent(); parent != null;
@@ -58,6 +63,8 @@ class ServiceAccountTest {
         if (owner.equals("root")) {
             // Root reads any file, so the owner bits need another owner, if
             // there is one to give the file to.
+            // root はどのファイルも読めるため、所有者の許可ビットを検証するには、可能なら別の所有者に
+            // ファイルを渡す必要がある。
             owner = nobodyExists() ? "nobody" : null;
             if (owner != null) {
                 Files.setOwner(file, file.getFileSystem().getUserPrincipalLookupService()
@@ -82,6 +89,7 @@ class ServiceAccountTest {
         assertFalse(member.canRead(file), "a member gets the group bits, not the others bits");
         assertTrue(other.canRead(file));
         // The owner bits alone apply to the owner.
+        // 所有者に適用されるのは所有者用の許可ビットだけである。
         mode(file, "-w-r--r--");
         if (self != null) {
             assertFalse(self.canRead(file));
@@ -98,16 +106,21 @@ class ServiceAccountTest {
         mode(locked, "---------");
         try {
             // Root by its uid, whatever its name.
+            // 名前にかかわらず、root かどうかは UID で判断する。
             ServiceAccount root = new ServiceAccount("admin", 0, Set.of("wheel"));
             assertFalse(new ServiceAccount("root", OTHER_UID, Set.of("root")).superuser());
             assertTrue(root.canEnter(locked));
             assertTrue(root.canRead(file));
             // Nor root a file that is not there.
+            // 存在しないファイルは root でも読めない。
             assertThrows(IOException.class, () -> root.canRead(directory.resolve("missing.env")));
             // Behind a directory this process may not enter, it cannot tell a
             // file root reads from one that is not there, and says so.
+            // このプロセスが入れないディレクトリの向こうでは、root が読めるファイルと存在しないファイルを
+            // 区別できないため、その旨を示す。
             if (Files.isExecutable(locked)) {
                 // This process is root.
+                // このプロセスは root である。
                 assertTrue(root.canRead(inside));
             } else {
                 assertThrows(AccessDeniedException.class, () -> root.canRead(inside));
@@ -136,6 +149,8 @@ class ServiceAccountTest {
         mode(nested, "rwxr-----");
         assertFalse(member.canEnter(nested), "reading a directory is not entering it");
         // Nor is an account of root's group root, which the modes keep out.
+        // root のグループに属してもそのアカウントが root になるわけではなく、モードで拒否されれば
+        // アクセスできない。
         mode(nested, "---------");
         assertFalse(new ServiceAccount(STRANGER, OTHER_UID, Set.copyOf(List.of("root", group)))
                 .canEnter(nested));
@@ -153,6 +168,7 @@ class ServiceAccountTest {
         mode(nested, "rwx--x--x");
         assertTrue(other.canRead(file));
         // A root-owned 0700 parent, as /root is, keeps the account out.
+        // /root のような root 所有・モード0700の親ディレクトリには、このアカウントは入れない。
         mode(directory, "rwx------");
         assertFalse(other.canRead(file));
         mode(directory, "rwx--x--x");
@@ -176,6 +192,7 @@ class ServiceAccountTest {
         assertTrue(other.canRead(link));
         // The directory holding the link keeps the account out, although
         // every directory above the target lets it in.
+        // リンク先の全上位ディレクトリに入れても、リンクを置いたディレクトリがそのアカウントを拒否する。
         mode(hidden, "rwx------");
         assertTrue(other.canRead(file));
         assertFalse(other.canRead(link));
@@ -195,6 +212,7 @@ class ServiceAccountTest {
         assertTrue(other.canRead(linked.resolve("application.yml")));
         // Only the target's path passes through outer, which the link's own
         // path never names.
+        // outer を通るのはリンク先のパスだけであり、リンク自身のパスには outer は現れない。
         mode(outer, "rwx------");
         assertFalse(other.canRead(linked.resolve("application.yml")));
     }
@@ -215,6 +233,8 @@ class ServiceAccountTest {
         // Linux follows 40 links and no more, so through 41 the account
         // reads nothing. The chain starts at the real path, so no link above
         // it counts.
+        // Linux がたどるリンクは40個までなので、41個を通してはそのアカウントも読めない。
+        // 連鎖は実パスを起点とし、その上位のリンクを数に含めない。
         assumeOthersCanSearchAbove(directory);
         Path root = directory.toRealPath();
         mode(root, "rwx--x--x");
@@ -253,12 +273,15 @@ class ServiceAccountTest {
         assertEquals(Optional.empty(), ServiceAccount.lookup(STRANGER));
         // A name `id` would read as an option is a name: `id -u -n` prints
         // this process's name.
+        // id がオプションと解釈しうる名前もアカウント名として扱う。id -u -n は現在のプロセスのユーザー名
+        // を出力する。
         assertEquals(Optional.empty(), ServiceAccount.lookup("-n"));
     }
 
     @Test
     void keepsTheGroupsOfAnAccountWithANamelessGroup() throws IOException {
         // `id` exits 1 here too, but still prints the groups, the nameless one as a number.
+        // ここでも id は終了コード1になるが、グループを出力し、名前のないグループは番号で示す。
         Optional<ServiceAccount> account = ServiceAccount.lookup(List.of("sh", "-c",
                 "echo 1001; echo svc 4242; echo 'cannot find name' >&2; exit 1"), "svc");
         assertEquals(Set.of("svc", "4242"), account.orElseThrow().groups());
@@ -272,11 +295,13 @@ class ServiceAccountTest {
         assertTrue(ServiceAccount.lookup(List.of("sh", "-c", "echo 0; echo wheel"), "admin")
                 .orElseThrow().superuser());
         // Output that is not `id`'s is no account.
+        // id 以外の出力からアカウントを認定しない。
         assertThrows(IOException.class, () -> ServiceAccount.lookup(
                 List.of("sh", "-c", "echo svc"), "svc"));
         assertThrows(IOException.class, () -> ServiceAccount.lookup(
                 List.of("sh", "-c", "echo 1001"), "svc"));
         // Nor is a shell that finds no `id` a missing account.
+        // シェルが id を見つけられない場合も、アカウントが存在しないという意味にはならない。
         assertThrows(IOException.class, () -> ServiceAccount.lookup(
                 List.of("sh", "-c", "echo 'id: not found' >&2; exit 127"), "svc"));
     }

@@ -426,9 +426,9 @@ export interface LoadServerHierarchicalMemoryResponse {
    * not listed here (see `ruleCount`).
    */
   contextFilePaths: string[];
-  /** Number of baseline rules injected at session start. */
+  /** Number of baseline rules injected at session start. （セッション開始時に挿入した常時適用ルールの件数。） */
   ruleCount: number;
-  /** Conditional rules (with `paths:`) for turn-level lazy injection. */
+  /** Conditional rules (with `paths:`) for turn-level lazy injection. （ターンごとに必要になってから挿入する、`paths:` 付きの条件付きルール。） */
   conditionalRules: RuleFile[];
   /**
    * Extension rules dropped for having no `paths:`, by display path.

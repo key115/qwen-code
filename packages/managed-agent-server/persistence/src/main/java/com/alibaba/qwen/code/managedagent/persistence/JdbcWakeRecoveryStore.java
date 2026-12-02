@@ -24,7 +24,9 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.function.LongSupplier;
 
-/** Discovers committed wake inputs independently of their source relay or MQ notice. */
+/** Discovers committed wake inputs independently of their source relay or MQ notice.
+ * ソースの中継や MQ 通知に依存せず、コミット済みのウェイク入力を探索する。
+ */
 @Repository
 public class JdbcWakeRecoveryStore
         implements WakeRecoveryStore {
@@ -51,7 +53,7 @@ public class JdbcWakeRecoveryStore
         this.packs = packs;
     }
 
-    /** Test hook: the clock the not-yet-due loop exemption compares against. */
+    /** Test hook: the clock the not-yet-due loop exemption compares against. （テスト用のフック。期限前のループを対象外とする判定で比較する時計。） */
     void setNowMillis(LongSupplier nowMillis) {
         this.nowMillis = nowMillis;
     }
@@ -64,7 +66,7 @@ public class JdbcWakeRecoveryStore
     private static final class Proof {
         private final Set<String> pending = new HashSet<>();
         private final Set<String> settled = new HashSet<>();
-        /** The unsettled deferred loop inputs this proof has skipped so far. */
+        /** The unsettled deferred loop inputs this proof has skipped so far. （この証明がこれまでに読み飛ばした、未確定で延期中のループ入力。） */
         private final Set<String> deferredTurns = new HashSet<>();
         private long revision;
         private long sequence;
@@ -72,12 +74,20 @@ public class JdbcWakeRecoveryStore
         /** A deferred loop input was skipped: the proof may answer "nothing
          * pending" only once every deferred input is settled or due. The
          * progress itself is cacheable — refusing the answer, not the pages
+         *
+         * 延期されたループ入力を読み飛ばした。すべての延期入力が確定するか期限に達して初めて「保留なし」
+         * と応答できる。証明の進捗自体はキャッシュできる。ページで読み取った進捗を捨てず、結論を保留する
+         * ことで、ページの範囲を越えたウェイク入力にも到達できる。
          * read, is what keeps a wake input past the page window reachable. */
         private boolean deferred;
         /** The earliest deferred notBefore. At or past it a cached proof that
          * certifies nothing is discarded so the input is re-read as due
          * (counted), not skipped. A proof that is also complete answers true
          * from the complete shortcut before this expiry is consulted; it is
+         *
+         * 延期中の最も早い notBefore。この時刻以降は、何も認定できなかったキャッシュを破棄して、
+         * 入力を期限到来済みとして読み直し件数に含める。完全でもある証明なら期限検査より先に完了の近道
+         * で true を返す。その無効化は起動時刻でなく、ジャーナルのリビジョンの前進によって行う。
          * invalidated by the journal revision advancing, not by the fire time. */
         private long deferredUntil = Long.MAX_VALUE;
     }
@@ -111,11 +121,15 @@ public class JdbcWakeRecoveryStore
                 hinted, defaultWorkspace, limit);
     }
 
-    /** A durable delay survives a failed load or a process dying after this claim. */
+    /** A durable delay survives a failed load or a process dying after this claim.
+     * 永続化した待機時間は、読み込みの失敗や取得後のプロセス停止があっても維持される。
+     */
     public boolean claim(Candidate candidate) {
         return Boolean.TRUE.equals(transactions.execute(status -> {
             // Match admission/lifecycle's Session-before-head lock order. An UPDATE
             // subquery would first lock the head, then wait for a shared Session lock.
+            // 受け入れ・ライフサイクルと同じく Session を先に、ヘッドを後にロックする。UPDATE のサブクエリ
+            // では先にヘッドをロックして Session の共有ロックを待ってしまう。
             var session = jdbc.queryForList("SELECT session_id FROM ma_session WHERE tenant_id = ?"
                             + " AND session_id = ? AND session_kind = 'PUBLIC' AND status = 'ACTIVE'"
                             + " AND retired_at IS NULL"
@@ -135,7 +149,7 @@ public class JdbcWakeRecoveryStore
         }));
     }
 
-    /** An empty result yields a partial proof without certifying consumption. */
+    /** An empty result yields a partial proof without certifying consumption. （結果が空なら部分的な証明を返し、消費済みとは認定しない。） */
     public synchronized Optional<Boolean> hasPendingInput(Candidate candidate) {
         if (JdbcRuntimeStageStore.hasWakeWorthyRow(
                 jdbc, ManagedSessionStore.sessionScopeKey(candidate.tenantId(), candidate.sessionId()))) {
@@ -155,6 +169,8 @@ public class JdbcWakeRecoveryStore
         }
         // A cached deferred proof expires at the earliest deferred fire time:
         // past it the input is due and must be counted, not skipped again.
+        // 延期入力を含むキャッシュ済みの証明は、最も早い延期の起動時刻で失効させる。それ以降は入力の期限
+        // が到来しており、再び読み飛ばさずに数えなければならない。
         if (proof != null && proof.deferred
                 && nowMillis.getAsLong() >= proof.deferredUntil) {
             proof = null;
@@ -225,6 +241,8 @@ public class JdbcWakeRecoveryStore
                         pending.remove(turnId);
                         // A cancelled (settled) unfired wakeup no longer arms
                         // the hint: drop it from the deferred latch.
+                        // 起動前に取り消されて確定したウェイクアップは、もう手掛かりを有効にしない。
+                        // 延期中の集合から外す。
                         if (proof.deferredTurns.remove(turnId)
                                 && proof.deferredTurns.isEmpty()) {
                             proof.deferred = false;
@@ -264,6 +282,10 @@ public class JdbcWakeRecoveryStore
                 // durable hint and silently drop the armed wakeup. The proven
                 // prefix is still cached below — the empty answer, not the
                 // progress, is what a deferred proof refuses.
+                // 未確定のウェイク入力が延期中のループウェイクアップだけのジャーナルからは、何も認定でき
+                // ない。どれかが期限に達したとき復旧が接続できるよう手掛かりを残す。ここで false
+                // を返すと永続化された手掛かりが消え、起動待ちを黙って失ってしまう。確認済みの先頭部分は以下
+                // でキャッシュする。延期した証明が拒むのは空の結論であり、進捗は維持する。
                 if (!proof.deferred) {
                     return Optional.of(false);
                 }
@@ -279,6 +301,11 @@ public class JdbcWakeRecoveryStore
         // returning here would re-prove from revision zero on every scan.
         // The complete Candidate fences every continuation to the same immutable
         // prefix. Losing it restarts proof at zero; it never clears a durable hint.
+        // 完全な証明なら延期中のウェイクアップが併存しても接続する。保留入力はそのウェイクアップの起動
+        // 時刻によらず、今すぐ復旧を要する。以下の put まで進め確認済みの先頭部分を保存する。
+        // ここで戻ると毎回リビジョン0から証明し直してしまう。完全な Candidate がすべての継続処理を同じ
+        // 不変の先頭部分に限定する。失っても証明を先頭からやり直すだけで、永続化済みの手掛かりは消さ
+        // ない。
         if (pendingProofs.size() == 128) {
             var completed = pendingProofs.entrySet().stream()
                     .filter(entry -> entry.getValue().complete).findFirst();
@@ -291,6 +318,8 @@ public class JdbcWakeRecoveryStore
                 } else {
                     // Rotate cleanup without evicting a live continuation: otherwise
                     // a backlog larger than the cache can restart every proof forever.
+                    // 有効な継続位置を追い出さず、後処理を順番に進める。滞留件数がキャッシュより多い場合に、
+                    // すべての証明をいつまでも最初から繰り返さないようにする。
                     pendingProofs.get(oldest);
                     return proof.complete ? Optional.of(true) : Optional.empty();
                 }
@@ -314,7 +343,7 @@ public class JdbcWakeRecoveryStore
                 candidate.committedSequence(), candidate.workspaceId()) == 1;
     }
 
-    /** Only a full prefix at this exact revision may clear the hint. */
+    /** Only a full prefix at this exact revision may clear the hint. （正確にこのリビジョンで先頭から全件の証明ができたときだけ手掛かりを消せる。） */
     public boolean recordPending(Candidate candidate, boolean pending) {
         if (!pending) {
             String scopeKey = ManagedSessionStore.sessionScopeKey(candidate.tenantId(), candidate.sessionId());
@@ -349,6 +378,13 @@ public class JdbcWakeRecoveryStore
      * so the input is re-read as due, while one that is also complete answers
      * true from the complete shortcut and stays memoized until the journal
      * advances. A settlement drops it from the deferred latch.
+     *
+     * 起動時刻が未来のループウェイクアップは延期中であって保留された作業ではなく、ウェイク復旧
+     * による Harness の接続を起こさない。期限到来済みか即時のループ入力（notBefore なし、
+     * または過去）だけを数える。延期を含む証明は進捗をキャッシュするが false を返さない。
+     * 何も認定できない証明は最も早い延期の起動時刻で失効して、期限が来た入力を読み直す。
+     * 完全でもある場合は完了の近道で true を返し、ジャーナルが進むまでキャッシュに残す。
+     * 確定すれば延期中の集合から除く。
      */
     private boolean isDeferredLoopInput(JsonNode event) {
         JsonNode payload = event.path("payload");

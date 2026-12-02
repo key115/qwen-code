@@ -35,7 +35,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 
-/** Private offline entry point, with no listeners or Worker acquisition. */
+/** Private offline entry point, with no listeners or Worker acquisition. （非公開のオフライン用の入口。リスナーを開かず、Worker を取得しない。） */
 public final class WorkspaceMigrationMain {
     private WorkspaceMigrationMain() {
     }

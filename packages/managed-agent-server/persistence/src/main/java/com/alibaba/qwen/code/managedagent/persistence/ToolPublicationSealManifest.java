@@ -29,6 +29,11 @@ import static com.alibaba.qwen.code.managedagent.contracts.persistence.ToolPubli
  * record of which streams are sealed and to what digest, so it is rebuilt and
  * re-hashed in full on every seal, and every row it names is written through the
  * same resource insert the terminal and admission lanes use.
+ *
+ * ストリームごとのシールマニフェストと、それが指すキャプチャリソース行を扱う。
+ * シール処理を公開カタログから分離した。どのストリームがどのダイジェストでシールされたかを記録
+ * するのはこのマニフェストだけなので、シールのたびに全体を再構築してハッシュを計算し直す。
+ * 指定するすべての行は、終端処理や受付経路と同じ方法でリソースとして挿入する。
  */
 final class ToolPublicationSealManifest {
     private static final ObjectMapper JSON = new ObjectMapper();

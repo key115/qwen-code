@@ -167,6 +167,7 @@ export interface TranscriptHistoryViewProps {
   inProgressToolUseIds?: string[];
   availableTerminalHeight?: number;
   /** Render the complete transcript instead of the anchored main-screen window. */
+  // メイン画面の表示位置に固定した範囲ではなく、会話履歴の全体を描画する。
   showAll?: boolean;
 }
 

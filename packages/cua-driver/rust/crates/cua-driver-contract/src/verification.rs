@@ -5,6 +5,11 @@
 //!
 //! The caller owns the task-level meaning of success. The driver only checks
 //! bounded predicates against one explicitly authorized window.
+//!
+//! プラットフォームに依存せず、同じ入力から同じ判定を得られる状態検証の契約。
+//!
+//! タスク全体で何を成功とするかは呼び出し元が決める。ドライバーは明示的に
+//! 許可された一つのウィンドウで、範囲を限定した条件だけを検査する。
 
 use crate::{Platform, SchemaMode, ToolAnnotations, ToolContract, ToolInput, ToolOutput};
 use schemars::{json_schema, JsonSchema, Schema, SchemaGenerator};

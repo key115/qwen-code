@@ -114,6 +114,9 @@ function makeResident(
 }
 
 // Fresh per test (beforeEach); `capped()` swaps in a capacity-limited one.
+//
+// 日本語
+// beforeEach でテストごとに作り直します。capped() は同時実行数の上限があるものへ差し替えます。
 let registry: BackgroundTaskRegistry;
 
 beforeEach(() => {
@@ -138,7 +141,7 @@ function reg(agentId: string, overrides?: Partial<AgentTaskRegistration>) {
   return registry.register(makeRegistration(agentId, overrides));
 }
 
-/** Registers a running background agent writing to `/tmp/test.jsonl`. */
+/** Registers a running background agent writing to `/tmp/test.jsonl`. （/tmp/test.jsonl に書く、実行中のバックグラウンドエージェントを登録します。） */
 function add(
   agentId: string,
   description: string,
@@ -167,7 +170,7 @@ function onNotify() {
   return callback;
 }
 
-/** Installs a notification spy, registers running `test-1`, cancels it. */
+/** Installs a notification spy, registers running `test-1`, cancels it. （通知用のスパイを取り付け、test-1 を実行中として登録してからキャンセルします。） */
 function cancelTest1() {
   const callback = onNotify();
   add('test-1', 'test agent');
@@ -185,7 +188,7 @@ function completeTest1(
   return callback;
 }
 
-/** The model-facing XML of the i-th notification. */
+/** The model-facing XML of the i-th notification. （i 番目の通知でモデルに渡す XML です。） */
 function xml(callback: Mock, i = 0): string {
   return callback.mock.calls[i]![1];
 }
@@ -302,6 +305,13 @@ describe('notification emission and agent context (#7156)', () => {
   // drain effect, the next turn). With an agent frame, Config.getModel()
   // resolves to the subagent's model and the main history can overflow its
   // smaller context window.
+  //
+  // 日本語
+  // 終了への遷移はエージェント自身の ALS コンテキストの中で起きます。
+  // コールバックの非同期の続きである React の更新、キューの取り出し処理、
+  // 次のターンがすべてそのコンテキストを継承します。このままでは Config.getModel() が
+  // サブエージェントのモデルを返し、メインの履歴が
+  // そのモデルの小さなコンテキスト枠を超える場合があります。
   it('invokes the notification callback outside the agent ALS frame', async () => {
     const seen: Array<{
       agentId: string | null;
@@ -323,6 +333,9 @@ describe('notification emission and agent context (#7156)', () => {
     await runWithAgentContext('bg-1', () =>
       runWithRuntimeContentGenerator(fakeView, async () => {
         // Sanity: we ARE inside the subagent frame here.
+        //
+        // 日本語
+        // 現在の処理がサブエージェントのコンテキスト内であることを先に確認します。
         expect(getCurrentAgentId()).toBe('bg-1');
         expect(getRuntimeContentGenerator()).toBe(fakeView);
         registry.complete('bg-1', 'done');
@@ -362,9 +375,15 @@ describe('BackgroundTaskRegistry', () => {
     });
 
     // Captured eagerly so the orphan annotation survives parent eviction.
+    //
+    // 日本語
+    // 親がレジストリから消えても親が不在であることを表示できるよう、先に控えます。
     expect(child.parentName).toBe('researcher');
 
     // Unknown parent (restart-resume of an orphaned nested agent): no throw.
+    //
+    // 日本語
+    // 親が不明でも例外を投げません。再起動後に親がいない入れ子のエージェントを再開する場合です。
     const orphan = reg('orphan-1', {
       description: 'orphan agent',
       outputFile: '/tmp/orphan.jsonl',
@@ -384,10 +403,16 @@ describe('BackgroundTaskRegistry', () => {
     expect(callback).toHaveBeenCalledOnce();
     const [displayText, modelText] = callback.mock.calls[0] as [string, string];
     // Display text: short summary without the full result
+    //
+    // 日本語
+    // 表示用には、結果の全文を含まない短い要約を使います。
     expect(displayText).toContain('completed');
     expect(displayText).toContain('test agent');
     expect(displayText).not.toContain('The result text');
     // Model text: full details including result for the LLM
+    //
+    // 日本語
+    // LLM にモデル向けのテキストを送る際は、結果を含む全詳細を使います。
     expect(modelText).toContain('The result text');
   });
 
@@ -590,6 +615,10 @@ describe('BackgroundTaskRegistry', () => {
   it('cancels a running background agent without emitting a notification', () => {
     // cancel() only aborts and marks the entry; the natural handler (bgBody)
     // notifies with the real partial/final result via complete()/fail().
+    //
+    // 日本語
+    // cancel() は中止して項目に印を付けるだけです。通常のハンドラー bgBody が
+    // 実際の途中結果や最終結果を complete() または fail() 経由で通知します。
     const callback = onNotify();
     const abortController = new AbortController();
     add('test-1', 'test agent', { abortController });
@@ -629,6 +658,10 @@ describe('BackgroundTaskRegistry', () => {
 
       // Pathological case: bgBody never emits; the grace-period fallback
       // clears hasUnfinalizedTasks() so the headless wait loop can exit.
+      //
+      // 日本語
+      // bgBody が終了通知を出さない場合でも、猶予期間の後の代替処理が
+      // hasUnfinalizedTasks() を解消し、ヘッドレスの待機ループが終了できます。
       vi.runAllTimers();
 
       expect(callback).toHaveBeenCalledOnce();
@@ -641,6 +674,9 @@ describe('BackgroundTaskRegistry', () => {
     withFakeTimers(() => {
       const callback = cancelTest1();
       // Natural handler wins the race with the partial result.
+      //
+      // 日本語
+      // 通常のハンドラーが先に途中結果を通知します。
       registry.finalizeCancelled('test-1', 'partial output');
       expect(callback).toHaveBeenCalledOnce();
       callback.mockClear();
@@ -648,6 +684,9 @@ describe('BackgroundTaskRegistry', () => {
       vi.runAllTimers();
 
       // Fallback lands on a notified entry and no-ops.
+      //
+      // 日本語
+      // 代替処理が実行された時点で通知済みなので、何もしません。
       expect(callback).not.toHaveBeenCalled();
     });
   });
@@ -663,6 +702,10 @@ describe('BackgroundTaskRegistry', () => {
   it('complete() after the cancellation has already been notified is a no-op', () => {
     // One notification per task_started (SDK contract): a late complete()
     // after finalizeCancelled notified must not double-fire.
+    //
+    // 日本語
+    // SDK の仕様では task_started 一件につき通知は一件です。
+    // finalizeCancelled の通知後に complete() が遅れて呼ばれても、二重に通知しません。
     const callback = cancelTest1();
     registry.finalizeCancelled('test-1', 'partial');
     expect(callback).toHaveBeenCalledOnce();
@@ -672,6 +715,9 @@ describe('BackgroundTaskRegistry', () => {
 
     expect(callback).not.toHaveBeenCalled();
     // Status stays cancelled — the notified terminal state wins.
+    //
+    // 日本語
+    // 一度通知した終了状態が優先され、状態は cancelled のままです。
     expect(registry.get('test-1')!.status).toBe('cancelled');
     expect(registry.get('test-1')!.result).toBe('partial');
   });
@@ -681,7 +727,7 @@ describe('BackgroundTaskRegistry', () => {
     add('test-1', 'test agent', { abortController });
 
     registry.complete('test-1', 'done');
-    registry.cancel('test-1'); // should be a no-op
+    registry.cancel('test-1'); // should be a no-op（何も実行しないことを確認します。）
 
     expect(registry.get('test-1')!.status).toBe('completed');
     expect(abortController.signal.aborted).toBe(false);
@@ -745,6 +791,10 @@ describe('BackgroundTaskRegistry', () => {
     it('rejects hex / scientific / non-decimal-integer overrides and falls back', () => {
       // Number() treats '0x10' (16), '1e2' (100), '1.0' (1) as integers; the
       // cap honors only plain decimal integers, like the rest of the codebase.
+      //
+      // 日本語
+      // Number() は '0x10' を 16、'1e2' を 100、'1.0' を 1 として整数に変換しますが、
+      // 上限の指定には、ほかの箇所と同じく通常の十進の整数表記だけを受け付けます。
       for (const raw of ['0x10', '1e2', '1.0']) {
         expect(resolveEnv(raw)).toBe(DEFAULT_MAX_CONCURRENT_BACKGROUND_AGENTS);
       }
@@ -970,6 +1020,9 @@ describe('BackgroundTaskRegistry', () => {
       reg('bg-1', { model: 'weak-model' });
 
       // The capped model is full...
+      //
+      // 日本語
+      // 上限付きのモデルは枠が埋まっています。
       expect(() =>
         registry.register(makeRegistration('bg-2', { model: 'weak-model' })),
       ).toThrow(
@@ -981,6 +1034,9 @@ describe('BackgroundTaskRegistry', () => {
       expect(registry.get('bg-2')).toBeUndefined();
 
       // ...but a different model is unaffected.
+      //
+      // 日本語
+      // 別のモデルには影響しません。
       reg('bg-3', { model: 'strong-model' });
       expect(registry.get('bg-3')?.status).toBe('running');
     });
@@ -992,11 +1048,18 @@ describe('BackgroundTaskRegistry', () => {
       });
 
       // A foreground sub-agent holds the only slot on the capped model.
+      //
+      // 日本語
+      // 前景のサブエージェントが、上限付きモデルの唯一の枠を使用中です。
       const fg = registry.tryReserveForegroundModelSlot('weak-model', null);
       expect(fg).toBeDefined();
 
       // A background launch refused against that model is told to wait for the
       // foreground sub-agent, not for a background agent that is not there.
+      //
+      // 日本語
+      // このモデルのバックグラウンド起動を拒否するときは、存在しないバックグラウンドの処理ではなく、
+      // 前景のサブエージェントを待つよう案内します。
       expect(() =>
         registry.register(makeRegistration('bg-1', { model: 'weak-model' })),
       ).toThrow(
@@ -1014,6 +1077,9 @@ describe('BackgroundTaskRegistry', () => {
       reg('bg-2', { model: 'uncapped-model' });
 
       // The global cap still bounds uncapped models.
+      //
+      // 日本語
+      // モデルに個別の上限がなくても全体の上限を適用します。
       expect(() => reg('bg-3', { model: 'uncapped-model' })).toThrow(
         'maximum concurrent background agents (2) reached',
       );
@@ -1037,11 +1103,20 @@ describe('BackgroundTaskRegistry', () => {
       expect(reservation?.model).toBe('weak-model');
 
       // A second same-model reservation is refused while the first is held.
+      //
+      // 日本語
+      // 最初の予約を保持している間は、同じモデルの二件目の予約を拒否します。
       expect(registry.tryReserveBackgroundSlot('weak-model')).toBeUndefined();
       // A reservation for a different model is still granted.
+      //
+      // 日本語
+      // 異なるモデルの予約は引き続き取得できます。
       expect(registry.tryReserveBackgroundSlot('strong-model')).toBeDefined();
 
       // Releasing frees the per-model slot.
+      //
+      // 日本語
+      // 予約を解放すると、そのモデルの枠が空きます。
       registry.releaseBackgroundSlot(reservation!);
       expect(registry.tryReserveBackgroundSlot('weak-model')).toBeDefined();
     });
@@ -1061,16 +1136,27 @@ describe('BackgroundTaskRegistry', () => {
       capped(2, { 'weak-model': 1 });
       // Fill both the weak-model cap (1) and the global cap (2) so neither
       // waiter below can reserve a slot immediately.
+      //
+      // 日本語
+      // 小さいモデルの上限（1）と全体の上限（2）を両方埋め、
+      // 下の二件がどちらもすぐには枠を予約できないようにします。
       reg('bg-weak', { model: 'weak-model' });
       reg('bg-other', { model: 'other-model' });
 
       // Both queue because the global cap is full.
+      //
+      // 日本語
+      // 全体の枠が埋まっているので、両方とも待ち行列に入ります。
       const weakWaiter = waitSlot('weak-model');
       const strongWaiter = waitSlot('strong-model');
       expect(registry.getQueuedCount()).toBe(2);
 
       // Freeing one global slot (but NOT the weak-model slot) lets the
       // strong-model waiter through while the weak-model waiter stays queued.
+      //
+      // 日本語
+      // 全体の枠だけを一つ解放し、小さいモデルの枠を使用中のままにすると、
+      // 大きいモデルの待機処理が進み、小さいモデルの処理は待ち続けます。
       registry.complete('bg-other', 'done');
 
       const strongReservation = await strongWaiter;
@@ -1078,6 +1164,9 @@ describe('BackgroundTaskRegistry', () => {
       expect(registry.getQueuedCount()).toBe(1);
 
       // The weak-model waiter is released only once a weak-model slot frees.
+      //
+      // 日本語
+      // 小さいモデルの待機処理を進めるのは、そのモデルの枠が空いたときだけです。
       registry.complete('bg-weak', 'done');
       const weakReservation = await weakWaiter;
       expect(weakReservation.model).toBe('weak-model');
@@ -1093,6 +1182,9 @@ describe('BackgroundTaskRegistry', () => {
       } as Record<string, number>);
 
       // Malformed entries are dropped; those models use the global cap.
+      //
+      // 日本語
+      // 不正な設定項目は除外します。該当するモデルには全体の上限を適用します。
       reg('bg-zero', { model: 'bad-zero' });
       reg('bg-negative', { model: 'bad-negative' });
       reg('bg-float', { model: 'bad-float' });
@@ -1101,6 +1193,9 @@ describe('BackgroundTaskRegistry', () => {
       expect(registry.get('bg-float')?.status).toBe('running');
 
       // The one valid entry is still enforced.
+      //
+      // 日本語
+      // 唯一有効な項目は引き続き適用します。
       reg('bg-good', { model: 'good' });
       expect(() => reg('bg-good-2', { model: 'good' })).toThrow(
         'for model "good" (1) reached',
@@ -1127,11 +1222,17 @@ describe('BackgroundTaskRegistry', () => {
       const first = registry.tryReserveForegroundModelSlot('weak-model', null);
       expect(first).toBeDefined();
       // Cap full: a second foreground claim is refused.
+      //
+      // 日本語
+      // 上限まで使っているので、前景で二件目の枠を取ろうとすると拒否します。
       expect(
         registry.tryReserveForegroundModelSlot('weak-model', null),
       ).toBeUndefined();
 
       // A waiter parks behind the full cap.
+      //
+      // 日本語
+      // 枠が埋まっている間、次の処理は待機します。
       const waiter = registry.waitForForegroundModelSlot(
         new AbortController().signal,
         'weak-model',
@@ -1140,6 +1241,9 @@ describe('BackgroundTaskRegistry', () => {
       expect(registry.getForegroundQueuedCount()).toBe(1);
 
       // Releasing the first claim drains the foreground waiter.
+      //
+      // 日本語
+      // 最初の確保を解放すると、待っていた前景の処理が進みます。
       registry.releaseBackgroundSlot(first!);
       const admitted = await waiter;
       expect(admitted.model).toBe('weak-model');
@@ -1156,6 +1260,10 @@ describe('BackgroundTaskRegistry', () => {
       expect(fg).toBeDefined();
       // The foreground claim must not consume the single global background
       // slot: a background reservation on another model still succeeds.
+      //
+      // 日本語
+      // 前景が確保した枠は、バックグラウンドが共有する唯一の全体枠を消費しません。
+      // 別のモデルでのバックグラウンドの予約は成功します。
       const bg = registry.tryReserveBackgroundSlot('other-model', null);
       expect(bg).toBeDefined();
     });
@@ -1169,12 +1277,20 @@ describe('BackgroundTaskRegistry', () => {
       registry.setNotificationCallback(callback);
 
       // Hold a foreground claim owned by the top-level (null) owner.
+      //
+      // 日本語
+      // 最上位の所有元（null）で、前景の枠を確保したままにします。
       const fg = registry.tryReserveForegroundModelSlot('weak-model', null);
       expect(fg).toBeDefined();
 
       // A background agent owned by the same (null) owner completes. The
       // foreground claim must not appear as an outstanding launch, so the
       // notification reports the owner fully terminal.
+      //
+      // 日本語
+      // 同じ所有元（null）のバックグラウンドエージェントが完了します。
+      // 前景の枠は未完了の起動に含めないため、
+      // 所有元のバックグラウンド処理が全て終了したと通知します。
       registry.register(makeRegistration('bg-1', { model: 'other-model' }));
       registry.complete('bg-1', 'done');
 
@@ -1206,6 +1322,9 @@ describe('BackgroundTaskRegistry', () => {
       );
 
       // reset() rejects a parked waiter too.
+      //
+      // 日本語
+      // reset() は待機中の処理も拒否します。
       const waiter2 = registry.waitForForegroundModelSlot(
         new AbortController().signal,
         'weak-model',
@@ -1224,10 +1343,17 @@ describe('BackgroundTaskRegistry', () => {
         maxConcurrentBackgroundAgentsByModel: { 'weak-model': 1 },
       });
       // Fill the weak-model cap with a running background agent.
+      //
+      // 日本語
+      // 実行中のバックグラウンドエージェントで、小さいモデルの枠を埋めます。
       registry.register(makeRegistration('bg-holder', { model: 'weak-model' }));
 
       // Park one background waiter and one foreground waiter on the capped
       // model.
+      //
+      // 日本語
+      // 同じ上限付きモデルで、バックグラウンドと前景の処理を
+      // 一件ずつ待ち行列に入れます。
       const bgWaiter = registry.waitForBackgroundSlot(
         new AbortController().signal,
         'weak-model',
@@ -1244,6 +1370,11 @@ describe('BackgroundTaskRegistry', () => {
       // Free the weak-model slot. The foreground waiter (blocking the user's
       // turn) is admitted first; the background waiter stays queued because
       // the per-model cap is now held by the foreground claim.
+      //
+      // 日本語
+      // 小さいモデルの枠を解放します。ユーザーのターンを待たせている
+      // 前景の処理を先に受け付けます。その処理がモデル別の枠を確保するので、
+      // バックグラウンドの処理は待ち行列に残ります。
       registry.complete('bg-holder', 'done');
 
       const fg = await fgWaiter;
@@ -1253,6 +1384,10 @@ describe('BackgroundTaskRegistry', () => {
 
       // Release the foreground claim so the background waiter can proceed,
       // then await it to avoid a dangling promise.
+      //
+      // 日本語
+      // 前景の確保を解放してバックグラウンドの処理を進め、
+      // Promise を保留したままにしないよう、その完了を待ちます。
       registry.releaseBackgroundSlot(fg);
       const bg = await bgWaiter;
       expect(bg.model).toBe('weak-model');
@@ -1274,6 +1409,10 @@ describe('BackgroundTaskRegistry', () => {
     expect(registry.get('b')!.status).toBe('cancelled');
     // abortAll is a shutdown path (no natural handler fires), so
     // finalizeCancellationIfPending notifies once per agent (SDK contract).
+    //
+    // 日本語
+    // abortAll はシャットダウン時に使い、通常のハンドラーは呼ばれません。
+    // SDK の仕様どおり、finalizeCancellationIfPending がエージェントごとに一度だけ通知します。
     expect(callback).toHaveBeenCalledTimes(2);
   });
 
@@ -1313,6 +1452,11 @@ describe('BackgroundTaskRegistry', () => {
     // Headless runs keep the event loop alive after task_stop until the
     // natural handler's terminal notification, or stream-json/SDK consumers
     // can miss it.
+    //
+    // 日本語
+    // ヘッドレスでは task_stop の後も、通常のハンドラーが終了を通知するまで
+    // イベントループを動かします。そうしないと、stream-json や SDK の利用側が
+    // 通知を受け取れない場合があります。
     add('test-1', 'test agent');
     expect(registry.hasUnfinalizedTasks()).toBe(true);
 
@@ -1328,6 +1472,11 @@ describe('BackgroundTaskRegistry', () => {
     // /clear and /resume gate on hasRunningTasks, so a just-cancelled task
     // (aborted, only its notification outstanding) must not make the switch
     // silently no-op; hasUnfinalizedTasks still reports it for headless.
+    //
+    // 日本語
+    // /clear と /resume は hasRunningTasks で実行可否を判定します。
+    // 中止済みで通知だけが残るタスクのために、切り替えが通知なしに無効になってはいけません。
+    // ヘッドレス用の hasUnfinalizedTasks では引き続きそのタスクを報告します。
     add('test-1', 'test agent');
     expect(registry.hasRunningTasks()).toBe(true);
 
@@ -1360,6 +1509,11 @@ describe('BackgroundTaskRegistry', () => {
     // If cancel races the natural handler and the loop already has a real
     // result, complete() moves cancelled → completed and notifies with it
     // instead of a bare "cancelled" notification discarding it.
+    //
+    // 日本語
+    // キャンセルが通常のハンドラーと競合したときに、ループに実際の結果があるなら、
+    // complete() は cancelled から completed へ変更し、その結果を通知します。
+    // 結果を捨てて単に「キャンセル」と通知することはありません。
     const callback = cancelTest1();
     registry.complete('test-1', 'real result after cancel race');
 
@@ -1384,6 +1538,9 @@ describe('BackgroundTaskRegistry', () => {
 
   it('second terminal call does not double-notify', () => {
     // Late fire-and-forget terminal calls must not duplicate the notification.
+    //
+    // 日本語
+    // 完了を待たずに呼んだ終了処理が遅れて実行されても、通知を二重に送らないことを確認します。
     const callback = completeTest1({}, 'first');
     registry.fail('test-1', 'late error');
 
@@ -1395,6 +1552,9 @@ describe('BackgroundTaskRegistry', () => {
     add('test-1', 'test agent');
 
     // Should not throw
+    //
+    // 日本語
+    // 例外を送出しないことを確認します。
     registry.complete('test-1', 'done');
     expect(registry.get('test-1')!.status).toBe('completed');
   });
@@ -1432,6 +1592,9 @@ describe('BackgroundTaskRegistry', () => {
       'running',
     ]);
     // Callers that need only running entries filter getAll() themselves.
+    //
+    // 日本語
+    // 実行中の項目だけが必要な呼び出し元は、getAll() の結果を自分で絞り込みます。
     expect(
       registry
         .getAll()
@@ -1467,6 +1630,9 @@ describe('BackgroundTaskRegistry', () => {
     });
 
     // Should not throw even though the callback does.
+    //
+    // 日本語
+    // コールバックが例外を投げても例外を外へ伝えません。
     expect(() => add('a', 'agent a')).not.toThrow();
     expect(registry.get('a')?.status).toBe('running');
   });
@@ -1494,6 +1660,9 @@ describe('BackgroundTaskRegistry', () => {
 
     const activities = registry.get('a')!.recentActivities ?? [];
     // The two oldest (Tool0, Tool1) roll off; Tool2..Tool11 remain.
+    //
+    // 日本語
+    // 最も古い Tool0 と Tool1 を除き、Tool2 から Tool11 を残します。
     expect(activities.map((a) => a.name)).toEqual(
       Array.from({ length: 10 }, (_, i) => `Tool${i + 2}`),
     );
@@ -1538,6 +1707,9 @@ describe('BackgroundTaskRegistry', () => {
 
     const modelText = xml(callback);
     // Escaping keeps the parent envelope a single task-notification element.
+    //
+    // 日本語
+    // エスケープによって、外側の包みを一つの task-notification 要素に保ちます。
     expect(modelText.match(/<\/task-notification>/g)!.length).toBe(1);
     expect(modelText).toContain('&lt;/result&gt;');
     expect(modelText).toContain('&lt;/task-notification&gt;');
@@ -1546,7 +1718,7 @@ describe('BackgroundTaskRegistry', () => {
   });
 
   describe('terminal-entry retention cap', () => {
-    /** Registers and completes `done-0..n-1` with increasing startTimes. */
+    /** Registers and completes `done-0..n-1` with increasing startTimes. （開始時刻を順に増やし、done-0 から done-(n−1) を登録して完了させます。） */
     function fillDone(n: number) {
       for (let i = 0; i < n; i++) {
         reg(`done-${i}`, { startTime: 100 + i * 1000 });
@@ -1558,12 +1730,20 @@ describe('BackgroundTaskRegistry', () => {
       // One past the cap forces a prune; strictly increasing startTimes give a
       // deterministic eviction order via the startTime tiebreaker (endTimes are
       // Date.now() inside complete).
+      //
+      // 日本語
+      // 上限より一件多くし、項目の除去を発生させます。
+      // 開始時刻を厳密に増やすと、終了時刻が一致しても開始時刻で除去順を決められます。
+      // 終了時刻は complete 内で Date.now() から取得します。
       for (let i = 0; i < MAX_RETAINED_TERMINAL_AGENTS + 2; i++) {
         reg(`a-${i}`, { startTime: i * 1000 });
         registry.complete(`a-${i}`, 'done');
       }
       expect(registry.getAll()).toHaveLength(MAX_RETAINED_TERMINAL_AGENTS);
       // The two oldest (`a-0`, `a-1`) get pruned; the newest survives.
+      //
+      // 日本語
+      // 最も古い a-0 と a-1 を除き、最も新しい項目は残します。
       expect(registry.get('a-0')).toBeUndefined();
       expect(registry.get('a-1')).toBeUndefined();
       expect(
@@ -1587,24 +1767,41 @@ describe('BackgroundTaskRegistry', () => {
     it('never evicts running entries even when terminal entries blow past the cap', () => {
       // A running entry's dialog row is the user's only handle on it;
       // pruning it would silently strand work in progress.
+      //
+      // 日本語
+      // 実行中の項目を操作する手段は、ダイアログの行だけです。
+      // 行を除くとユーザーが進行中の作業を見失います。
       reg('live', { startTime: 1 });
       fillDone(MAX_RETAINED_TERMINAL_AGENTS + 1);
       // Cap-of-32 terminals + 1 running survivor = 33 entries kept.
+      //
+      // 日本語
+      // 終了済みの上限 32 件と実行中の 1 件を合わせ、33 件を保持します。
       expect(registry.getAll()).toHaveLength(MAX_RETAINED_TERMINAL_AGENTS + 1);
       expect(registry.get('live')?.status).toBe('running');
       // The oldest terminal entry is the one evicted.
+      //
+      // 日本語
+      // 最も古い終了済み項目が除去されます。
       expect(registry.get('done-0')).toBeUndefined();
     });
 
     it('never evicts paused entries (recoverable, awaiting resume/abandon)', () => {
       // No public "transition to paused" call exists; Config-init resume
       // restoration writes paused entries directly via register().
+      //
+      // 日本語
+      // 一時停止状態に変える公開メソッドはありません。
+      // Config 初期化時の再開処理は register() で一時停止済みの項目を直接書き込みます。
       reg('paused-1', {
         description: 'paused',
         status: 'paused',
         startTime: 1,
       });
       // Push terminal entries past the cap to force an eviction choice.
+      //
+      // 日本語
+      // 終了済み項目を上限より多くし、除去対象を選ばせます。
       fillDone(MAX_RETAINED_TERMINAL_AGENTS + 1);
       expect(registry.get('paused-1')?.status).toBe('paused');
     });
@@ -1613,12 +1810,23 @@ describe('BackgroundTaskRegistry', () => {
       // cancel() defers the terminal notification to the natural handler /
       // grace timer; pruning would break the SDK contract that every register
       // pairs with exactly one terminal task-notification.
+      //
+      // 日本語
+      // cancel() は通常のハンドラーまたは猶予タイマーまで終了の通知を待ちます。
+      // 途中で項目を除くと、各 register に対し終端の task-notification を
+      // 一度だけ送る SDK の仕様が壊れます。
       registry.setNotificationCallback(() => {});
       reg('pending-cancel', { startTime: 1 });
       registry.cancel('pending-cancel');
       // Push terminal entries past the cap.
+      //
+      // 日本語
+      // 終了済み項目を上限まで追加した後、さらに追加します。
       fillDone(MAX_RETAINED_TERMINAL_AGENTS + 1);
       // notified=false: still owed a terminal notification, so it survives.
+      //
+      // 日本語
+      // notified=false なら終了の通知が残っているため、項目を保持します。
       expect(registry.get('pending-cancel')?.status).toBe('cancelled');
       expect(registry.get('pending-cancel')?.notified).toBeFalsy();
     });
@@ -1626,6 +1834,10 @@ describe('BackgroundTaskRegistry', () => {
     it('prunes an abandoned (paused → cancelled) entry the same as any other terminal', () => {
       // abandon() is the only path setting notified=true on a paused entry;
       // it must count toward the cap, or mass abandons bypass the bound.
+      //
+      // 日本語
+      // abandon() だけが一時停止中の項目を notified=true にします。
+      // 多数の項目を断念した場合も上限を超えないよう、上限の件数に加えます。
       reg('paused-overflow', {
         description: 'paused',
         status: 'paused',
@@ -1635,6 +1847,10 @@ describe('BackgroundTaskRegistry', () => {
       fillDone(MAX_RETAINED_TERMINAL_AGENTS);
       // 1 abandoned + 32 completed = 33 > cap; the abandoned entry
       // (startTime=1, earliest endTime) is the one evicted.
+      //
+      // 日本語
+      // 断念した 1 件に完了した 32 件を加えると 33 件になり、上限を超えます。
+      // 断念した項目（startTime=1 で終了時刻も最古）を除去します。
       expect(registry.getAll()).toHaveLength(MAX_RETAINED_TERMINAL_AGENTS);
       expect(registry.get('paused-overflow')).toBeUndefined();
     });
@@ -1979,6 +2195,11 @@ describe('BackgroundTaskRegistry', () => {
       // outputFile is mandatory, but an agent kind opting out of disk
       // persistence may pass ''; the XML must then omit `<output-file>`
       // rather than point parsers at a nonexistent file.
+      //
+      // 日本語
+      // outputFile は必須ですが、ディスクへ保存しない種類のエージェントは空文字列を渡せます。
+      // XML は <output-file> を省略し、
+      // 読み取り処理に存在しないファイルを示さないようにします。
       const callback = completeTest1({ outputFile: '' });
 
       expect(xml(callback)).not.toContain('<output-file>');
@@ -1997,8 +2218,15 @@ describe('BackgroundTaskRegistry', () => {
 
       // Foreground results go through the parent's tool-result channel; the
       // XML envelope too would feed the parent model the payload twice.
+      //
+      // 日本語
+      // 前景の結果は親のツール結果の経路で届けます。
+      // XML の包みにも入れると、同じ内容を親のモデルへ二度渡すことになります。
       expect(callback).not.toHaveBeenCalled();
       // The status mutation still happens — internal invariants intact.
+      //
+      // 日本語
+      // 内部の前提に従い、状態の更新は行われます。
       expect(registry.get('fg-1')!.status).toBe('completed');
       expect(registry.get('fg-1')!.notified).toBe(true);
     });
@@ -2017,12 +2245,20 @@ describe('BackgroundTaskRegistry', () => {
 
       // A still-running foreground entry must NOT keep the headless
       // event loop alive — the parent's tool-call await already does that.
+      //
+      // 日本語
+      // 実行中の前景の項目は、ヘッドレスのイベントループを別途維持しません。
+      // 親が結果を await しているため、すでにイベントループは動き続けます。
       expect(registry.hasUnfinalizedTasks()).toBe(false);
     });
 
     it('cancel does not schedule the grace timer', () => {
       // The grace-timer fallback is for background entries whose natural
       // handler may not fire; foreground ones unregister in agent.ts finally.
+      //
+      // 日本語
+      // 猶予タイマーの代替処理は、通常のハンドラーが動かない場合のバックグラウンド項目用です。
+      // 前景の項目は agent.ts の finally で登録を解除します。
       withFakeTimers(() => {
         const callback = onNotify();
         addSync('fg-4');
@@ -2030,6 +2266,9 @@ describe('BackgroundTaskRegistry', () => {
         registry.cancel('fg-4');
 
         // Advance well past the 5s grace window — no notification should fire.
+        //
+        // 日本語
+        // 5 秒の猶予を十分に過ぎるまでタイマーを進めても、通知は発生しません。
         vi.advanceTimersByTime(60_000);
         expect(callback).not.toHaveBeenCalled();
       });
@@ -2050,6 +2289,10 @@ describe('BackgroundTaskRegistry', () => {
     it('unregisterForeground throws if asked to remove a background entry', () => {
       // Background entries must end via complete/fail/finalizeCancelled to
       // keep notification + holdback invariants; a no-op would mask bugs.
+      //
+      // 日本語
+      // バックグラウンド項目は complete、fail または finalizeCancelled で終了する必要があります。
+      // 通知と終了待ちの前提を保つためです。何もしないと、不具合が表面化しません。
       add('bg-1', 'async agent');
 
       expect(() => registry.unregisterForeground('bg-1')).toThrow(
@@ -2061,6 +2304,10 @@ describe('BackgroundTaskRegistry', () => {
     it('unregisterForeground is a no-op for unknown agent ids', () => {
       // Idempotent: the foreground finally path runs unconditionally, and a
       // parallel cancel may already have cleared the entry.
+      //
+      // 日本語
+      // 繰り返し実行できることを確認します。前景の finally は常に動き、
+      // 並行するキャンセルがすでに項目を消した場合があります。
       expect(() => registry.unregisterForeground('missing')).not.toThrow();
     });
 
@@ -2068,6 +2315,11 @@ describe('BackgroundTaskRegistry', () => {
       // Non-interactive maps setRegisterCallback to SDK `task_started`;
       // foreground entries never get a terminal task-notification (the
       // emitNotification flavor gate), so firing it would leak orphaned tasks.
+      //
+      // 日本語
+      // 非対話モードの setRegisterCallback は SDK の task_started に対応します。
+      // emitNotification の種類の判定により、前景の項目は終了の task-notification を送らないので、
+      // 開始だけを通知すると対応する終了のないタスクが残ります。
       const onRegister = vi.fn();
       registry.setRegisterCallback(onRegister);
 
@@ -2076,6 +2328,9 @@ describe('BackgroundTaskRegistry', () => {
       expect(onRegister).not.toHaveBeenCalled();
 
       // Background entries still fire it.
+      //
+      // 日本語
+      // バックグラウンドの項目には引き続き開始の通知を送ります。
       add('bg-fires-register-cb', 'async agent');
       expect(onRegister).toHaveBeenCalledTimes(1);
       expect(onRegister.mock.calls[0]![0].agentId).toBe('bg-fires-register-cb');
@@ -2097,6 +2352,11 @@ describe('BackgroundTaskRegistry', () => {
       // The entry leaves the Map before the callback fires, so a getAll()
       // snapshot omits it. Otherwise it lingered in React state as running (the
       // bug that kept "1 local agent" shown after the foreground agent ended).
+      //
+      // 日本語
+      // コールバックが動く前に Map から項目が消えるため、getAll() のスナップショットには含まれません。
+      // 削除が後だと React の状態で実行中のまま残り、
+      // 前景のエージェントの終了後も「1 local agent」と表示されていました。
       addSync('fg-unregister-order');
 
       let observedFromCallback: BackgroundTaskEntry | undefined;
@@ -2111,6 +2371,9 @@ describe('BackgroundTaskRegistry', () => {
       registry.unregisterForeground('fg-unregister-order');
 
       // Deleted before the callback: get() is undefined and getAll() omits it.
+      //
+      // 日本語
+      // コールバックより前に削除したため、get() は undefined を返し、getAll() にも含まれません。
       expect(observedFromCallback).toBeUndefined();
       expect(snapshotDuringCallback).toEqual([]);
       expect(registry.get('fg-unregister-order')).toBeUndefined();
@@ -2119,6 +2382,10 @@ describe('BackgroundTaskRegistry', () => {
     it('background entries fire a task-notification on complete', () => {
       // Counterpart to the foreground "does not emit" cases above:
       // background results travel in the XML envelope.
+      //
+      // 日本語
+      // 上の前景で通知を送らない検証に対応します。
+      // バックグラウンドの項目では、XML の包みで結果を送ります。
       const callback = onNotify();
       add('bg-notify-1', 'async agent');
 
@@ -2156,6 +2423,10 @@ describe('BackgroundTaskRegistry', () => {
       );
       // The scheduler re-emits every still-awaiting call on each batch
       // transition; a call already listed must not be listed twice.
+      //
+      // 日本語
+      // スケジューラーは一括処理の状態が変わるたびに確認待ちの全呼び出しを再通知します。
+      // 一覧にある呼び出しをもう一度掲載してはいけません。
       emitter.emit(
         AgentEventType.TOOL_WAITING_APPROVAL,
         makeWaitingEvent('fg', 'c1'),
@@ -2178,6 +2449,9 @@ describe('BackgroundTaskRegistry', () => {
         registry.get('fg-inline-1')!.inlineApprovals!.map((a) => a.callId),
       ).toEqual(['c2']);
       // A result for a call that never asked changes nothing.
+      //
+      // 日本語
+      // 確認を求めていない呼び出しの結果は、確認の状態に影響しません。
       emitResult(emitter, 'c9');
       expect(onChange).toHaveBeenCalledTimes(3);
     });
@@ -2260,7 +2534,7 @@ describe('BackgroundTaskRegistry', () => {
   });
 
   describe('permission bubbling (pending approvals)', () => {
-    /** Registers `agentId` and parks approval `c1` answered by `respond`. */
+    /** Registers `agentId` and parks approval `c1` answered by `respond`. （agentId を登録し、respond が回答する承認 c1 を保留します。） */
     function park(
       agentId: string,
       respond: BackgroundApproval['respond'] = vi.fn(async () => {}),
@@ -2316,7 +2590,7 @@ describe('BackgroundTaskRegistry', () => {
       } as never);
     }
 
-    /** Two nested runtimes park approvals under the same generated callId. */
+    /** Two nested runtimes park approvals under the same generated callId. （二つの入れ子のランタイムが、生成された同じ callId で承認を保留します。） */
     function parkNestedCollision(agentId: string) {
       reg(agentId);
       const nestedA = bridge(agentId, true);
@@ -2328,7 +2602,7 @@ describe('BackgroundTaskRegistry', () => {
       return { nestedA, respondA, respondB };
     }
 
-    /** A nested approval parks FIRST, then the entry's own, same callId. */
+    /** A nested approval parks FIRST, then the entry's own, same callId. （入れ子の承認を先に保留し、次に項目自身の承認を同じ callId で保留します。） */
     function parkOwnCollision(agentId: string) {
       reg(agentId);
       const nested = bridge(agentId, true);
@@ -2542,6 +2816,10 @@ describe('BackgroundTaskRegistry', () => {
     it('names the nested runtime in the resolve fail reason', async () => {
       // Incident analysis reads this reason when a parked call never resumes;
       // with colliding callIds it must name the runtime, like the error log.
+      //
+      // 日本語
+      // 保留中の呼び出しが再開しなかった場合、この理由を障害調査で確認します。
+      // callId が衝突したときも、エラーログと同じく該当するランタイムが分かる必要があります。
       const respond = vi.fn(async () => {
         throw new Error('frames torn down');
       });
@@ -2566,6 +2844,10 @@ describe('BackgroundTaskRegistry', () => {
     it('names the nested runtime in the auto-reject error log', async () => {
       // The .catch in rejectPendingApprovals is the only trace of a teardown
       // reject; with colliding callIds only the runtime stamp attributes it.
+      //
+      // 日本語
+      // 終了処理による拒否の記録は rejectPendingApprovals の .catch にだけ残ります。
+      // callId が衝突した場合でも、ランタイムの印があれば拒否の発生元が分かります。
       const respond = vi.fn(async () => {
         throw new Error('frames torn down');
       });
@@ -2577,6 +2859,9 @@ describe('BackgroundTaskRegistry', () => {
 
       registry.cancel('bg-appr-autorej-nested', { notify: false });
       // respond rejects asynchronously; let the .catch handler run.
+      //
+      // 日本語
+      // respond は非同期に拒否します。.catch のハンドラーが実行されるまで待ちます。
       await Promise.resolve();
 
       expect(respond).toHaveBeenCalledWith(ToolConfirmationOutcome.Cancel);
@@ -2592,6 +2877,11 @@ describe('BackgroundTaskRegistry', () => {
       // Nested approvals park on the backgrounded ancestor; the UI must name
       // the actual waiter. OWN approvals stay unstamped: runtime and registry
       // ids use different suffixes, so the bridge caller declares nesting.
+      //
+      // 日本語
+      // 入れ子の承認はバックグラウンドで動く祖先の項目に保留されるため、
+      // UI は実際に待っているランタイムを示します。項目自身の承認には印を付けません。
+      // ランタイム ID とレジストリ ID の接尾部は異なるため、取り次ぎの呼び出し元が入れ子であることを明示します。
       reg('bg-appr-nested');
 
       emitWaiting(bridge('bg-appr-nested'), 'fork-runtime1', 'own-1');
@@ -2616,6 +2906,12 @@ describe('BackgroundTaskRegistry', () => {
       // for the parked call and the bridge's onResult clears the queue, so
       // cancel() must reject BEFORE aborting or respond(Cancel) never fires.
       // The abort listener below reproduces that chain.
+      //
+      // 日本語
+      // 実運用では abort() が保留中の呼び出しに対する仮の TOOL_RESULT を同期的に通知し、
+      // 取り次ぎの onResult が待ち行列を取り除きます。
+      // そのため cancel() は中止の前に承認を拒否します。中止が先だと respond(Cancel) を呼べません。
+      // 後続の中止リスナーはこの処理順を再現します。
       const abortController = new AbortController();
       reg('bg-appr-cancel', { abortController });
       const emitter = bridge('bg-appr-cancel');
@@ -2643,6 +2939,9 @@ describe('BackgroundTaskRegistry', () => {
       expect(registry.getPendingApprovals('bg-appr-9')).toHaveLength(1);
 
       // A same-call tool result clears the stale prompt, no double answer.
+      //
+      // 日本語
+      // 同じ呼び出しのツール結果は古い確認要求を取り除き、二度は回答しません。
       emitResult(emitter, 'bg-appr-9', 'c1', true);
       expect(registry.getPendingApprovals('bg-appr-9')).toHaveLength(0);
       expect(respond).not.toHaveBeenCalled();
@@ -2656,6 +2955,13 @@ describe('BackgroundTaskRegistry', () => {
       // sibling's transition re-emits the parked call. Drop it silently:
       // auto-rejecting cancels a call whose prompt is still in the dialog, and
       // the runtime's responded set then no-ops the user's real answer.
+      //
+      // 日本語
+      // スケジューラーが一括処理を再通知すると、agent-core は重複除去を行わず、
+      // 確認待ちの各呼び出しに TOOL_WAITING_APPROVAL を再送します。
+      // 兄弟の状態が変わっただけでも保留中の呼び出しが届くので、重複を破棄します。
+      // 自動拒否すると、確認がダイアログに残っている呼び出しまでキャンセルし、
+      // ランタイムが回答済みとみなして実際のユーザーの回答を無視します。
       reg('bg-appr-reemit');
       const emitter = bridge('bg-appr-reemit');
 
@@ -2664,16 +2970,26 @@ describe('BackgroundTaskRegistry', () => {
       expect(registry.getPendingApprovals('bg-appr-reemit')).toHaveLength(1);
 
       // A batch-mate status transition re-emits the parked call's event.
+      //
+      // 日本語
+      // 同じ一括処理の別の呼び出しの状態が変わり、保留中の呼び出しが再通知されます。
       emitWaiting(emitter, 'bg-appr-reemit', 'c1', respond);
 
       expect(respond).not.toHaveBeenCalled();
       expect(registry.getPendingApprovals('bg-appr-reemit')).toHaveLength(1);
       // The drop is logged at debug level so a session where "the approval
       // never appeared" can tell a re-emission drop from a lost event.
+      //
+      // 日本語
+      // 重複を除いたことはデバッグレベルで記録します。確認が表示されなかった場合に、
+      // 重複として除いたのかイベントを失ったのかを調べられます。
       expect(mockDebugLogger.debug).toHaveBeenCalledWith(
         expect.stringContaining('bg-appr-reemit/c1'),
       );
       // The user's dialog answer still reaches the parked call.
+      //
+      // 日本語
+      // ダイアログでユーザーが選んだ回答は、引き続き保留中の呼び出しに届きます。
       await proceed('bg-appr-reemit');
       expect(respond).toHaveBeenCalledWith(
         ToolConfirmationOutcome.ProceedOnce,
@@ -2686,6 +3002,12 @@ describe('BackgroundTaskRegistry', () => {
       // nested scheduler re-emits on sibling transitions too, so a stamped
       // event can arrive twice. Deduping on `subagentId === undefined` alone
       // would park a copy, double-listing it and inflating the pending count.
+      //
+      // 日本語
+      // 重複除去では、受信した subagentId と保留中の subagentId を比較します。
+      // 入れ子のスケジューラーも兄弟の状態変化で再通知するので、
+      // 印があるイベントも二度届くことがあります。subagentId === undefined の場合だけ調べると、
+      // 重複を保留して二重に表示し、確認待ちの件数も増やしてしまいます。
       reg('bg-appr-reemit-nested');
       const nested = bridge('bg-appr-reemit-nested', true);
 
@@ -2697,6 +3019,10 @@ describe('BackgroundTaskRegistry', () => {
       expect(respond).not.toHaveBeenCalled();
       // The park and drop log lines name the nested runtime so a collision
       // on a shared generated callId can be attributed in incident analysis.
+      //
+      // 日本語
+      // 保留と破棄のログに入れ子のランタイムの名前を載せます。
+      // 生成した同じ callId が衝突しても、障害調査で発生元が分かります。
       expect(mockDebugLogger.info).toHaveBeenCalledWith(
         expect.stringContaining('nested search-agent-aaa111'),
       );
@@ -2710,12 +3036,21 @@ describe('BackgroundTaskRegistry', () => {
       // restarts at `call_qwen_1`), so each nested runtime's first id-less
       // call hits the shared ancestor under the SAME callId. Each must park, or
       // the dropped one has no dialog prompt and its respond() never runs.
+      //
+      // 日本語
+      // 生成される callId は一つの会話内で一意です。
+      // 別々の入れ子のランタイムでは、同じ ID が共通の祖先に届くことがあります。
+      // 両方とも保留する必要があり、一方を破棄するとその確認がダイアログに表示されず、
+      // respond() が呼ばれません。
       reg('bg-collide');
       const ownEmitter = bridge('bg-collide');
       const nestedA = bridge('bg-collide', true);
       const nestedB = bridge('bg-collide', true);
 
       // The entry's own bridge stamps no subagentId (undefined).
+      //
+      // 日本語
+      // 項目自身の取り次ぎでは subagentId を設定しません。値は undefined です。
       emitWaiting(ownEmitter, 'bg-collide-runtime', 'call_qwen_1');
       emitWaiting(nestedA, 'search-agent-aaa111', 'call_qwen_1');
       emitWaiting(nestedB, 'search-agent-bbb222', 'call_qwen_1');
@@ -2748,6 +3083,11 @@ describe('BackgroundTaskRegistry', () => {
       // Pins the subagentId conjunct in resolvePendingApproval's find: a
       // callId-only find resumes the FIRST runtime and strips the second's
       // prompt without invoking its respond, so that call waits forever.
+      //
+      // 日本語
+      // resolvePendingApproval の検索で subagentId も照合することを確認します。
+      // callId だけで検索すると別のランタイムを再開し、
+      // 正しいランタイムに応答せず待たせ続けてしまいます。
       const { respondA, respondB } = parkNestedCollision(
         'bg-collide-resolve-2',
       );
@@ -2769,6 +3109,9 @@ describe('BackgroundTaskRegistry', () => {
         parkNestedCollision('bg-collide-clear');
 
       // A's call settled elsewhere; B's same-callId prompt must stay parked.
+      //
+      // 日本語
+      // A の呼び出しは別の経路で完了しました。同じ callId の B の確認は保留したままにします。
       emitResult(nestedA, 'search-agent-aaa111', 'call_qwen_1', true);
 
       expectOnlyParked('bg-collide-clear', 'search-agent-bbb222');
@@ -2798,6 +3141,12 @@ describe('BackgroundTaskRegistry', () => {
       // approval parked FIRST under the same callId, a find matching any
       // approval then resumes the nested runtime and strips its prompt, leaving
       // the own call waiting forever (the silent hang this PR fixes).
+      //
+      // 日本語
+      // ダイアログは subagentId のない、項目自身の承認に回答します。
+      // 同じ callId の入れ子の承認が先に保留されていた場合も、
+      // 適切な発行元を選ぶことで、別のランタイムを再開したまま
+      // 項目自身の呼び出しが無期限に待つ状態を防ぎます。
       const { respondNested, respondOwn } = parkOwnCollision('bg-collide-own');
 
       const ok = await proceed('bg-collide-own', 'call_qwen_1');
@@ -2814,6 +3163,9 @@ describe('BackgroundTaskRegistry', () => {
       );
 
       // Own call settled elsewhere; the same-callId nested prompt stays parked.
+      //
+      // 日本語
+      // 項目自身の呼び出しは別の経路で完了し、同じ callId の入れ子の確認は保留したままです。
       emitResult(
         ownEmitter,
         'bg-collide-clear-own-runtime',
@@ -2835,6 +3187,9 @@ describe('BackgroundTaskRegistry', () => {
       emitWaiting(emitter, 'bg-appr-10', 'late', respond);
 
       // Couldn't park (entry terminal) → rejected so the agent loop unblocks.
+      //
+      // 日本語
+      // 項目が終了状態で保留できなければ拒否し、エージェントループの待機を解除します。
       expect(respond).toHaveBeenCalledWith(ToolConfirmationOutcome.Cancel);
     });
   });

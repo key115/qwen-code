@@ -16,6 +16,8 @@ export const hooksCommand: CommandModule = {
   handler: () => {
     // In CLI mode, this command is not interactive.
     // Users should use /hooks in interactive mode for the full UI experience.
+    // CLI モードでは対話操作を行わない。
+    // 画面から操作するには対話モードの /hooks を使う。
     debugLogger.debug(
       'Use /hooks in interactive mode to manage hooks with the UI.',
     );

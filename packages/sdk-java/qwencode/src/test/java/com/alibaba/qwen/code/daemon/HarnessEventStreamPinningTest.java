@@ -76,6 +76,7 @@ class HarnessEventStreamPinningTest {
                         stream.next();
                     } catch (RuntimeException expectedOnClose) {
                         // The test closes the streams from the main thread.
+                        // ストリームはテストのメインスレッドから閉じる。
                     }
                 }));
             }
@@ -131,6 +132,11 @@ class HarnessEventStreamPinningTest {
     // under-size its stream fleet. runtime-broker's CarrierCount is the
     // same read; this module cannot see that test tree. Package-private
     // for HarnessEventStreamCarrierCountTest.
+    // JDK は jdk.virtualThreadScheduler.parallelism を 10 進数で読むが、
+    // Integer.getInteger は Integer.decode を経由する。「0100」は後者だと 64 になり、
+    // JVM が 100 本のキャリアスレッドを用意しても検証に使うストリームが足りなくなる。
+    // runtime-broker の CarrierCount も同じ方式で読むが、このモジュールからはそのテストを参照できない。
+    // HarnessEventStreamCarrierCountTest のためパッケージ内から参照できるようにしている。
     static int carrierCount() {
         String configured =
                 System.getProperty("jdk.virtualThreadScheduler.parallelism");
@@ -145,6 +151,12 @@ class HarnessEventStreamPinningTest {
         // parallelism alone: the JDK also clamps it down to
         // jdk.virtualThreadScheduler.maxPoolSize when that is set, so an
         // externally capped pool makes this read too high.
+        // JDK が並列度を読むのは VirtualThread.createDefaultScheduler の中の 1 回だけ
+        // で、空白の除去も例外の捕捉もせず Integer.parseInt に渡す。不正な値なら
+        // 検証が走る前にスケジューラーの初期化に失敗する。ここだけ寛容に読んでも、
+        // 仮想スレッドを開始できない JVM でストリーム数を誤るだけである。ここで扱うのは
+        // 並列度だけで、JDK は jdk.virtualThreadScheduler.maxPoolSize が指定されるとその
+        // 値を上限にするため、外部で上限を設けたプールに対しては実際より大きな値を返す。
         return Integer.parseInt(configured);
     }
 
@@ -155,6 +167,8 @@ class HarnessEventStreamPinningTest {
     // The module compiles at release 11, where virtual threads do not
     // exist; create them reflectively so the witness compiles everywhere
     // and runs wherever they exist.
+    // モジュールのコンパイル対象である Java 11 には仮想スレッドがない。どの環境でも
+    // コンパイルでき、仮想スレッドのある環境で検証を実行できるよう、リフレクションで生成する。
     private static Thread startVirtualThread(Runnable task) {
         try {
             Object builder = Thread.class.getMethod("ofVirtual")

@@ -94,6 +94,8 @@ export interface UIActions {
    * Interrupt the running model turn so the queued user prompts are sent as
    * the next turn. No-op when the queue holds no user prompt.
    */
+  // 実行中のモデルのターンを中断し、キュー内のユーザープロンプトを次のターンで送る。
+  // キューにユーザープロンプトがなければ何もしない。
   sendQueuedNow: () => void;
   setShortcutsHelpVisible: (visible: boolean) => void;
   setCleanUiDetailsVisible: (visible: boolean) => void;

@@ -29,7 +29,7 @@ const write = (file: string, value: unknown) => {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, JSON.stringify({ $version: 4, ...(value as object) }));
 };
-/** The two readers that carry the privacy choice: a normal load and `--bare`. */
+/** The two readers that carry the privacy choice: a normal load and `--bare`. （プライバシー設定を引き継ぐ 2 つの読み取り経路。通常の読み込みと `--bare`。） */
 const normalAndBareMerged = () => [
   loadSettings(workspace, { skipLoadEnvironment: true }).merged,
   createMinimalSettings().merged,
@@ -114,6 +114,10 @@ describe('operator execution sandbox policy', () => {
       if (model && typeof model === 'object' && !Array.isArray(model)) {
         // The restore re-adds only the operator key: a project that replaced
         // the whole section keeps its own model keys.
+        //
+        // 日本語
+        // 復元するのは運用者のキーだけ。プロジェクトがセクション全体を置き換えた場合も、
+        // プロジェクト自身のモデル設定は保持する。
         expect(merged.model?.name).toBe('x');
       }
     },
@@ -171,6 +175,9 @@ describe('operator execution sandbox policy', () => {
     const minimal = createMinimalSettings().merged;
     expect(minimal.privacy?.usageStatisticsEnabled).toBe(false);
     // Only the privacy choice survives; confinement stays unset.
+    //
+    // 日本語
+    // プライバシーの選択だけを引き継ぎ、実行環境の隔離設定は未設定のまま。
     expect(minimal.tools?.executionSandbox).toBeUndefined();
   });
   it('bare mode prefers privacy.* over a stale pre-v2 key in the same file', () => {
@@ -188,6 +195,9 @@ describe('operator execution sandbox policy', () => {
     write(user, { usageStatisticsEnabled: true });
     for (const merged of normalAndBareMerged()) {
       // `?? true` is the coercion config.ts applies before sending a beacon.
+      //
+      // 日本語
+      // `?? true` は config.ts がビーコンを送る前に行う値の補正。
       expect(merged.privacy?.usageStatisticsEnabled ?? true).toBe(false);
     }
   });

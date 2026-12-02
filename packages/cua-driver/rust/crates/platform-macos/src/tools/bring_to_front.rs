@@ -5,6 +5,13 @@
 //! an exact `window_id` is supplied, the tool independently verifies the
 //! process, semantic key window, and WindowServer layer-0 order before it says
 //! `activated: true`.
+//!
+//! macOS の `bring_to_front` ツール。
+//!
+//! フォーカスを代理するアプリを、明示的に最前面にしたままにするための手段。
+//! ネイティブの要求が成功しても、それだけで分かるのは要求が受理されたことだけ。
+//! 特定の `window_id` を指定した場合、プロセスの状態、意味上のキーウィンドウ、
+//! WindowServer のレイヤー 0 の順序を独立して確認してから `activated: true` を報告する。
 
 use std::time::{Duration, Instant};
 
@@ -161,6 +168,9 @@ fn wait_for_exact_window(pid: i32, window_id: u32) -> ExactWindowObservation {
 
 /// Best-effort completion of the one exact-window request. This addresses only
 /// the requested AX window; it never orders every window owned by the process.
+///
+/// 指定された1つのウィンドウを対象に、要求を可能な範囲で完了させる。対象にするのは
+/// この AX ウィンドウだけで、プロセスが所有するすべてのウィンドウを並べ替えることはない。
 pub(super) fn raise_exact_ax_window(pid: i32, window_id: u32) -> bool {
     unsafe {
         let app = AXUIElementCreateApplication(pid);
@@ -347,6 +357,11 @@ impl Tool for BringToFrontTool {
             // native-key. Pair both with public Cocoa activation and re-assert
             // only the exact AX window below; the three independent
             // postconditions remain authoritative over every request receipt.
+            // kCPSNoWindows の持続的な要求でプロセスをアクティブにし、アプリの全ウィンドウの
+            // 並び順は変えない。別の kCPSUserGenerated の手順で指定ウィンドウだけを
+            // ネイティブのキーウィンドウにする。両方を Cocoa の公開アクティブ化 API と
+            // 組み合わせ、以下では指定された AX ウィンドウだけに状態を再設定する。
+            // 最終判定には要求の受理通知より、独立した3つの事後条件を優先する。
             let skylight_process_accepted =
                 crate::input::skylight::set_front_process_persistently(pid, window_id);
             let skylight_exact_accepted =

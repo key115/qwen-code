@@ -6,6 +6,7 @@
  */
 
 // File for 'qwen mcp add-json' command
+// 'qwen mcp add-json' コマンドの実装。
 import type { McpCommandOptions } from './options.js';
 import { Command, Option } from '@commander-js/extra-typings';
 import {
@@ -54,6 +55,9 @@ export async function applyAddJsonClientSecret(
   // If --client-secret was requested and the config is an HTTP/SSE server
   // with oauth.clientId configured, interactively read the secret BEFORE
   // writing so cancellation does not leave partial state on disk.
+  // --client-secret が指定され、oauth.clientId が
+  // 設定済みの HTTP/SSE サーバーなら、書き込みの前に対話入力でシークレットを
+  // 受け取る。取り消し時に中途半端な設定をディスクへ残さないため。
   const type = (serverConfig as { type?: string }).type;
   const oauth = (serverConfig as { oauth?: { clientId?: string } }).oauth;
   const needsSecret =

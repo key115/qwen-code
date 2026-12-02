@@ -14,12 +14,15 @@
  * DEC private modes use CSI ? N h (set) and CSI ? N l (reset) format.
  * These are terminal-specific extensions to the ANSI standard.
  */
+// DEC（Digital Equipment Corporation）のプライベートモードを扱うシーケンス。
+// CSI ? N h で設定し、CSI ? N l で解除する、ANSI 規格に対する端末固有の拡張。
 
 import { csi } from './csi.js';
 
 /**
  * DEC private mode numbers
  */
+// DEC プライベートモード番号
 export const DEC = {
   CURSOR_VISIBLE: 25,
   ALT_SCREEN: 47,
@@ -34,16 +37,19 @@ export const DEC = {
 } as const;
 
 /** Generate CSI ? N h sequence (set mode) */
+// モードを有効にする CSI ? N h を生成する。
 export function decset(mode: number): string {
   return csi(`?${mode}h`);
 }
 
 /** Generate CSI ? N l sequence (reset mode) */
+// モードを解除する CSI ? N l を生成する。
 export function decreset(mode: number): string {
   return csi(`?${mode}l`);
 }
 
 // Pre-generated sequences for common modes
+// よく使うモードのためにあらかじめ生成したシーケンス。
 export const BSU = decset(DEC.SYNCHRONIZED_UPDATE);
 export const ESU = decreset(DEC.SYNCHRONIZED_UPDATE);
 export const EBP = decset(DEC.BRACKETED_PASTE);
@@ -58,6 +64,9 @@ export const EXIT_ALT_SCREEN = decreset(DEC.ALT_SCREEN_CLEAR);
 // events (button-motion), 1003 adds all-motion (no button held — for
 // hover), 1006 uses SGR format (CSI < btn;col;row M/m) instead of legacy
 // X10 bytes. Combined: wheel + click/drag for selection + hover.
+// マウス追跡の 1000 はボタンの押下・解放とホイール、1002 はボタンを押したままの移動、1003 はホバー用にボタンなしのすべての移動も報告する。
+// 1006 は従来の X10 のバイト列の代わりに SGR 形式を使う。
+// 組み合わせることでホイール、クリックとドラッグによる選択、ホバーを扱える。
 export const ENABLE_MOUSE_TRACKING =
   decset(DEC.MOUSE_NORMAL) +
   decset(DEC.MOUSE_BUTTON) +

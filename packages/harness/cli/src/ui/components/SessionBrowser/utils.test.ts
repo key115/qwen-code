@@ -63,7 +63,7 @@ describe('SessionBrowser utils', () => {
       const banana = createTestSession({ id: '2', displayName: 'Banana' });
 
       const asc = sortSessions([apple, banana], 'name', true);
-      expect(asc[0].id).toBe('2'); // Reversed alpha
+      expect(asc[0].id).toBe('2'); // Reversed alpha（名前の逆順）
 
       const desc = sortSessions([apple, banana], 'name', false);
       expect(desc[0].id).toBe('1');

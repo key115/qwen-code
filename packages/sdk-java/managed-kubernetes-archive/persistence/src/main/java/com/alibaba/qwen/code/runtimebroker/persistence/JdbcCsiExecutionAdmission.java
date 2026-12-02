@@ -27,7 +27,7 @@ import static com.alibaba.qwen.code.runtimebroker.CsiNativeActivationProof.canon
 import static com.alibaba.qwen.code.runtimebroker.CsiNativeActivationProof.id;
 import static com.alibaba.qwen.code.runtimebroker.CsiNativeActivationProof.number;
 
-/** Joins an immutable native grant to the original execution, never to a new head. */
+/** Joins an immutable native grant to the original execution, never to a new head. （不変のネイティブ許可を元の実行に結び付ける。新しいヘッドに結び付けることはない。） */
 public final class JdbcCsiExecutionAdmission {
     private static final ObjectMapper JSON = new ObjectMapper();
 
@@ -304,7 +304,7 @@ public final class JdbcCsiExecutionAdmission {
         return grantTail(execution, prefix, revision, value, checkpoint, pinned);
     }
 
-    /** Reconstructs grant context data; the caller must separately validate the original handle and installed owner. */
+    /** Reconstructs grant context data; the caller must separately validate the original handle and installed owner. （許可のコンテキストを復元する。元のハンドルと設定済みの所有者は、呼び出し元が別途検証しなければならない。） */
     public static Map<String, Object> historicalGrantContext(RuntimeProvisionRequest original,
             com.alibaba.qwen.code.runtimebroker.managedworkspace.ContextBinding installed, JsonNode handle) {
         require(original != null && installed != null && handle != null && handle.isObject()
@@ -386,7 +386,7 @@ public final class JdbcCsiExecutionAdmission {
         return frozen.preparedRef();
     }
 
-    /** Data extracted from the unique original dispatch checkpoint; not an admission capability. */
+    /** Data extracted from the unique original dispatch checkpoint; not an admission capability. （元のディスパッチに対応する唯一のチェックポイントから取り出したデータ。操作の受付を許可する権限はない。） */
     public record DispatchCheckpoint(long revision, long sequence, JsonNode ref) {
     }
 

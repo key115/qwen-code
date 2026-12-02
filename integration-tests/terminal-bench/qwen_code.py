@@ -18,6 +18,7 @@ class QwenCodeAgent(AbstractInstalledAgent):
         self._version = kwargs.get("version", "latest")
         
         # Configurable API settings through agent_kwargs
+        # agent_kwargs で指定できる API 設定。
         self._api_key = kwargs.get("api_key")
         self._base_url = kwargs.get("base_url")
 
@@ -26,6 +27,7 @@ class QwenCodeAgent(AbstractInstalledAgent):
         env = {}
         
         # API Key - prefer agent_kwargs over environment variables
+        # API キーは環境変数より agent_kwargs の指定を優先する。
         if self._api_key:
             env["OPENAI_API_KEY"] = self._api_key
         elif "OPENAI_API_KEY" in os.environ:
@@ -37,6 +39,7 @@ class QwenCodeAgent(AbstractInstalledAgent):
             )
         
         # Model - use model_name parameter or fallback
+        # モデルには model_name パラメーターを使い、未指定なら代替値を使う。
         if self._model_name:
             env["OPENAI_MODEL"] = self._model_name
         elif "OPENAI_MODEL" in os.environ:
@@ -45,6 +48,7 @@ class QwenCodeAgent(AbstractInstalledAgent):
             env["OPENAI_MODEL"] = "qwen3-coder-plus"
         
         # Base URL - prefer agent_kwargs over environment variables  
+        # ベース URL は環境変数より agent_kwargs の指定を優先する。
         if self._base_url:
             env["OPENAI_BASE_URL"] = self._base_url
         elif "OPENAI_BASE_URL" in os.environ:

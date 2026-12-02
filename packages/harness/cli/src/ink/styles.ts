@@ -44,6 +44,7 @@ export type AnsiColor =
   | 'ansi:whiteBright';
 
 /** Raw color value - not a theme key */
+// テーマのキーではなく、色そのものを表す値。
 export type Color = RGBColor | HexColor | Ansi256Color | AnsiColor;
 
 /**
@@ -51,6 +52,9 @@ export type Color = RGBColor | HexColor | Ansi256Color | AnsiColor;
  * Used to style text without relying on ANSI string transforms.
  * Colors are raw values - theme resolution happens at the component layer.
  */
+// テキストスタイルを構造化したプロパティ。
+// ANSI 文字列の変換に頼らずスタイルを指定できる。
+// 色は直接の値を受け取り、テーマによる色の解決はコンポーネント側で行う。
 export type TextStyles = {
   readonly color?: Color;
   readonly backgroundColor?: Color;
@@ -82,134 +86,174 @@ export type Styles = {
   /**
    * Size of the gap between an element's columns.
    */
+  // 要素内の列と列の間隔。
   readonly columnGap?: number;
 
   /**
    * Size of the gap between element's rows.
    */
+  // 要素内の行どうしの間隔。
   readonly rowGap?: number;
 
   /**
    * Size of the gap between an element's columns and rows. Shorthand for `columnGap` and `rowGap`.
    */
+  // 要素内の列と行の間隔。
+  // columnGap と rowGap をまとめて指定する。
   readonly gap?: number;
 
   /**
    * Margin on all sides. Equivalent to setting `marginTop`, `marginBottom`, `marginLeft` and `marginRight`.
    */
+  // 四辺の外側の余白。
+  // marginTop、marginBottom、marginLeft、marginRight をまとめて指定する。
   readonly margin?: number;
 
   /**
    * Horizontal margin. Equivalent to setting `marginLeft` and `marginRight`.
    */
+  // 左右の外側の余白。
+  // marginLeft と marginRight をまとめて指定する。
   readonly marginX?: number;
 
   /**
    * Vertical margin. Equivalent to setting `marginTop` and `marginBottom`.
    */
+  // 上下の外側の余白。
+  // marginTop と marginBottom をまとめて指定する。
   readonly marginY?: number;
 
   /**
    * Top margin.
    */
+  // 上側の外側の余白。
   readonly marginTop?: number;
 
   /**
    * Bottom margin.
    */
+  // 下側の外側の余白。
   readonly marginBottom?: number;
 
   /**
    * Left margin.
    */
+  // 左側のマージン。
   readonly marginLeft?: number;
 
   /**
    * Right margin.
    */
+  // 右側の外側の余白。
   readonly marginRight?: number;
 
   /**
    * Padding on all sides. Equivalent to setting `paddingTop`, `paddingBottom`, `paddingLeft` and `paddingRight`.
    */
+  // 四辺の内側の余白。
+  // paddingTop、paddingBottom、paddingLeft、paddingRight をまとめて指定する。
   readonly padding?: number;
 
   /**
    * Horizontal padding. Equivalent to setting `paddingLeft` and `paddingRight`.
    */
+  // 左右の内側の余白。
+  // paddingLeft と paddingRight をまとめて指定する。
   readonly paddingX?: number;
 
   /**
    * Vertical padding. Equivalent to setting `paddingTop` and `paddingBottom`.
    */
+  // 上下の内側の余白。
+  // paddingTop と paddingBottom をまとめて指定する。
   readonly paddingY?: number;
 
   /**
    * Top padding.
    */
+  // 上側の内側の余白。
   readonly paddingTop?: number;
 
   /**
    * Bottom padding.
    */
+  // 下側の内側の余白。
   readonly paddingBottom?: number;
 
   /**
    * Left padding.
    */
+  // 左側の内側の余白。
   readonly paddingLeft?: number;
 
   /**
    * Right padding.
    */
+  // 右側の内側の余白。
   readonly paddingRight?: number;
 
   /**
    * This property defines the ability for a flex item to grow if necessary.
    * See [flex-grow](https://css-tricks.com/almanac/properties/f/flex-grow/).
    */
+  // 必要に応じてフレックス項目がどれだけ伸びるかを指定する。
+  // 詳しくは flex-grow を参照。
   readonly flexGrow?: number;
 
   /**
    * It specifies the “flex shrink factor”, which determines how much the flex item will shrink relative to the rest of the flex items in the flex container when there isn’t enough space on the row.
    * See [flex-shrink](https://css-tricks.com/almanac/properties/f/flex-shrink/).
    */
+  // 行の空きが足りないとき、他のフレックス項目に対してこの項目をどの程度縮めるかを決める縮小係数。
+  // 詳しくは flex-shrink を参照。
   readonly flexShrink?: number;
 
   /**
    * It establishes the main-axis, thus defining the direction flex items are placed in the flex container.
    * See [flex-direction](https://css-tricks.com/almanac/properties/f/flex-direction/).
    */
+  // 主軸を定め、フレックスコンテナ内に項目を並べる向きを指定する。
+  // 詳しくは flex-direction を参照。
   readonly flexDirection?: 'row' | 'column' | 'row-reverse' | 'column-reverse';
 
   /**
    * It specifies the initial size of the flex item, before any available space is distributed according to the flex factors.
    * See [flex-basis](https://css-tricks.com/almanac/properties/f/flex-basis/).
    */
+  // 伸縮係数に従って空き領域を配分する前の、フレックス項目の初期サイズを指定する。
+  // 詳しくは flex-basis を参照。
   readonly flexBasis?: number | string;
 
   /**
    * It defines whether the flex items are forced in a single line or can be flowed into multiple lines. If set to multiple lines, it also defines the cross-axis which determines the direction new lines are stacked in.
    * See [flex-wrap](https://css-tricks.com/almanac/properties/f/flex-wrap/).
    */
+  // フレックス項目を一列に保つか複数行に折り返すかを指定する。
+  // 折り返す場合は交差軸も定め、新しい行が積み重なる向きを決める。
+  // 詳しくは flex-wrap を参照。
   readonly flexWrap?: 'nowrap' | 'wrap' | 'wrap-reverse';
 
   /**
    * The align-items property defines the default behavior for how items are laid out along the cross axis (perpendicular to the main axis).
    * See [align-items](https://css-tricks.com/almanac/properties/a/align-items/).
    */
+  // align-items は、主軸に直交する交差軸に沿って項目を配置する既定の方法を指定する。
   readonly alignItems?: 'flex-start' | 'center' | 'flex-end' | 'stretch';
 
   /**
    * It makes possible to override the align-items value for specific flex items.
    * See [align-self](https://css-tricks.com/almanac/properties/a/align-self/).
    */
+  // 個々のフレックス項目について align-items の指定を上書きできる。
+  // 詳しくは align-self を参照。
   readonly alignSelf?: 'flex-start' | 'center' | 'flex-end' | 'auto';
 
   /**
    * It defines the alignment along the main axis.
    * See [justify-content](https://css-tricks.com/almanac/properties/j/justify-content/).
    */
+  // 主軸に沿った配置を指定する。
+  // 詳しくは justify-content を参照。
   readonly justifyContent?:
     | 'flex-start'
     | 'flex-end'
@@ -222,43 +266,53 @@ export type Styles = {
    * Width of the element in spaces.
    * You can also set it in percent, which will calculate the width based on the width of parent element.
    */
+  // 要素の幅（空白文字の個数）。
   readonly width?: number | string;
 
   /**
    * Height of the element in lines (rows).
    * You can also set it in percent, which will calculate the height based on the height of parent element.
    */
+  // 行数で指定する要素の高さ。
+  // パーセントで指定すると親要素の高さを基に計算する。
   readonly height?: number | string;
 
   /**
    * Sets a minimum width of the element.
    */
+  // 要素の最小幅を指定する。
   readonly minWidth?: number | string;
 
   /**
    * Sets a minimum height of the element.
    */
+  // 要素の最小の高さを指定する。
   readonly minHeight?: number | string;
 
   /**
    * Sets a maximum width of the element.
    */
+  // 要素の最大幅を指定する。
   readonly maxWidth?: number | string;
 
   /**
    * Sets a maximum height of the element.
    */
+  // 要素の最大の高さを指定する。
   readonly maxHeight?: number | string;
 
   /**
    * Set this property to `none` to hide the element.
    */
+  // none を指定すると要素を非表示にする。
   readonly display?: 'flex' | 'none';
 
   /**
    * Add a border with a specified style.
    * If `borderStyle` is `undefined` (which it is by default), no border will be added.
    */
+  // 指定したスタイルで枠線を付ける。
+  // borderStyle が既定の undefined なら枠線を描かない。
   readonly borderStyle?: BorderStyle;
 
   /**
@@ -266,6 +320,8 @@ export type Styles = {
    *
    * @default true
    */
+  // 上の枠線を表示するかを指定する。
+  // 既定は true。
   readonly borderTop?: boolean;
 
   /**
@@ -273,6 +329,8 @@ export type Styles = {
    *
    * @default true
    */
+  // 下の枠線を表示するかを指定する。
+  // 既定は true。
   readonly borderBottom?: boolean;
 
   /**
@@ -280,6 +338,8 @@ export type Styles = {
    *
    * @default true
    */
+  // 左の枠線を表示するかを指定する。
+  // 既定は true。
   readonly borderLeft?: boolean;
 
   /**
@@ -287,36 +347,44 @@ export type Styles = {
    *
    * @default true
    */
+  // 右の枠線を表示するかを指定する。
+  // 既定は true。
   readonly borderRight?: boolean;
 
   /**
    * Change border color.
    * Shorthand for setting `borderTopColor`, `borderRightColor`, `borderBottomColor` and `borderLeftColor`.
    */
+  // 枠線の色。
+  // borderTopColor、borderRightColor、borderBottomColor、borderLeftColor をまとめて指定する。
   readonly borderColor?: Color;
 
   /**
    * Change top border color.
    * Accepts raw color values (rgb, hex, ansi).
    */
+  // 色の値を直接指定できる（RGB、16 進数、ANSI）。
   readonly borderTopColor?: Color;
 
   /**
    * Change bottom border color.
    * Accepts raw color values (rgb, hex, ansi).
    */
+  // 色の値を直接指定できる（RGB、16 進数、ANSI）。
   readonly borderBottomColor?: Color;
 
   /**
    * Change left border color.
    * Accepts raw color values (rgb, hex, ansi).
    */
+  // 色の値を直接指定できる（RGB、16 進数、ANSI）。
   readonly borderLeftColor?: Color;
 
   /**
    * Change right border color.
    * Accepts raw color values (rgb, hex, ansi).
    */
+  // 色の値を直接指定できる（RGB、16 進数、ANSI）。
   readonly borderRightColor?: Color;
 
   /**
@@ -325,6 +393,9 @@ export type Styles = {
    *
    * @default false
    */
+  // 枠線の色を暗くする。
+  // borderTopDimColor、borderBottomDimColor、borderLeftDimColor、borderRightDimColor をまとめて指定する。
+  // 既定は false。
   readonly borderDimColor?: boolean;
 
   /**
@@ -332,6 +403,8 @@ export type Styles = {
    *
    * @default false
    */
+  // 上の枠線の色を暗くする。
+  // 既定は false。
   readonly borderTopDimColor?: boolean;
 
   /**
@@ -339,6 +412,8 @@ export type Styles = {
    *
    * @default false
    */
+  // 下の枠線の色を暗くする。
+  // 既定は false。
   readonly borderBottomDimColor?: boolean;
 
   /**
@@ -346,6 +421,8 @@ export type Styles = {
    *
    * @default false
    */
+  // 左の枠線の色を暗くする。
+  // 既定は false。
   readonly borderLeftDimColor?: boolean;
 
   /**
@@ -353,17 +430,23 @@ export type Styles = {
    *
    * @default false
    */
+  // 右の枠線の色を暗くする。
+  // 既定は false。
   readonly borderRightDimColor?: boolean;
 
   /**
    * Add text within the border. Only applies to top or bottom borders.
    */
+  // 枠線内にテキストを加える。
+  // 上下の枠線だけに適用する。
   readonly borderText?: BorderTextOptions;
 
   /**
    * Background color for the box. Fills the interior with background-colored
    * spaces and is inherited by child text nodes as their default background.
    */
+  // ボックスの背景色。
+  // 内部を背景色付きの空白で塗りつぶし、子のテキストノードも既定の背景色として引き継ぐ。
   readonly backgroundColor?: Color;
 
   /**
@@ -373,6 +456,9 @@ export type Styles = {
    * default background is used. Useful for absolute-positioned overlays
    * where Box padding/gaps would otherwise be transparent.
    */
+  // 子要素を描く前に、内側の余白も含めてボックスの内部を空白で埋め、背後を透かさない。
+  // backgroundColor と同様だが SGR は出力せず、端末の既定の背景色を使う。
+  // 絶対配置で重ねたボックスの余白や間隔から後ろが見えるときに使う。
   readonly opaque?: boolean;
 
   /**
@@ -382,6 +468,9 @@ export type Styles = {
    *
    * @default 'visible'
    */
+  // 要素から内容が縦または横にはみ出す場合の扱い。
+  // scroll はコンテナの大きさを制限し、子要素による拡張を抑えて、描画時に scrollTop に基づく仮想スクロールを有効にする。
+  // 既定は visible。
   readonly overflow?: 'visible' | 'hidden' | 'scroll';
 
   /**
@@ -389,6 +478,8 @@ export type Styles = {
    *
    * @default 'visible'
    */
+  // 横方向にはみ出した内容の扱い。
+  // 既定は visible。
   readonly overflowX?: 'visible' | 'hidden' | 'scroll';
 
   /**
@@ -396,6 +487,8 @@ export type Styles = {
    *
    * @default 'visible'
    */
+  // 縦方向にはみ出した内容の扱い。
+  // 既定は visible。
   readonly overflowY?: 'visible' | 'hidden' | 'scroll';
 
   /**
@@ -410,6 +503,10 @@ export type Styles = {
    * indentation (tool message prefix, tree lines) so a multi-row drag
    * doesn't pick up leading whitespace from middle rows.
    */
+  // 全画面モードで、このボックス内のセルを選択の強調表示とコピー対象から外す。
+  // 行番号や差分記号の欄を除けば、差分をドラッグしてコードだけをコピーできる。
+  // 代替画面のテキスト選択時だけ有効。
+  // from-left-edge はボックスが占める各行で第 0 列からボックスの右端までを除外し、ツールメッセージの接頭辞やツリーの線が作る字下げを含め、複数行選択時に途中の行頭の空白が混じるのを防ぐ。
   readonly noSelect?: boolean | 'from-left-edge';
 };
 
@@ -446,6 +543,9 @@ const applyOverflowStyles = (node: LayoutNode, style: Styles): void => {
   // 'hidden' and 'scroll' both prevent expansion; 'scroll' additionally
   // signals that the renderer should apply scrollTop translation.
   // overflowX/Y are render-time concerns; for layout we use the union.
+  // Yoga の Overflow は子要素によってコンテナが広がるかを決める。
+  // hidden と scroll はどちらも拡張を防ぎ、scroll は描画側に scrollTop に応じた移動も要求する。
+  // overflowX と overflowY は描画時に扱い、レイアウトには両方向を合わせた設定を使う。
   const y = style.overflowY ?? style.overflow;
   const x = style.overflowX ?? style.overflow;
   if (y === 'scroll' || x === 'scroll') {
@@ -663,6 +763,7 @@ const applyDimensionStyles = (node: LayoutNode, style: Styles): void => {
       node.setMinWidthPercent(Number.parseInt(style.minWidth, 10));
     } else {
       // undefined means unset (NaN for Yoga), never a 0 constraint.
+      // undefined は未指定（Yoga では NaN）を表す。上限や下限の 0 として扱わない。
       node.setMinWidth(style.minWidth ?? Number.NaN);
     }
   }
@@ -672,6 +773,7 @@ const applyDimensionStyles = (node: LayoutNode, style: Styles): void => {
       node.setMinHeightPercent(Number.parseInt(style.minHeight, 10));
     } else {
       // undefined means unset (NaN for Yoga), never a 0 constraint.
+      // undefined は未指定（Yoga では NaN）を表す。上限や下限の 0 として扱わない。
       node.setMinHeight(style.minHeight ?? Number.NaN);
     }
   }
@@ -681,6 +783,7 @@ const applyDimensionStyles = (node: LayoutNode, style: Styles): void => {
       node.setMaxWidthPercent(Number.parseInt(style.maxWidth, 10));
     } else {
       // undefined means unset (NaN for Yoga), never a 0 constraint.
+      // undefined は未指定（Yoga では NaN）を表す。上限や下限の 0 として扱わない。
       node.setMaxWidth(style.maxWidth ?? Number.NaN);
     }
   }
@@ -690,6 +793,7 @@ const applyDimensionStyles = (node: LayoutNode, style: Styles): void => {
       node.setMaxHeightPercent(Number.parseInt(style.maxHeight, 10));
     } else {
       // undefined means unset (NaN for Yoga), never a 0 constraint.
+      // undefined は未指定（Yoga では NaN）を表す。上限や下限の 0 として扱わない。
       node.setMaxHeight(style.maxHeight ?? Number.NaN);
     }
   }
@@ -712,6 +816,9 @@ const applyBorderStyles = (
   // style may be a diff with only changed properties. For border side props,
   // we need the resolved value because `borderStyle` in a diff may not include
   // unchanged border side values (e.g. borderTop stays false but isn't in the diff).
+  // resolvedStyle は DOM ノードに設定済みの現在のスタイル全体。
+  // style は変更項目だけの差分の場合がある。
+  // たとえば borderTop が false のままなら borderStyle の差分に出ないため、個々の辺には解決済みの値を使う。
   const resolved = resolvedStyle ?? style;
 
   if ('borderStyle' in style) {
@@ -737,6 +844,8 @@ const applyBorderStyles = (
     // Handle individual border property changes (when only borderX changes without borderStyle).
     // Skip undefined values — they mean the prop was removed or never set,
     // not that a border should be enabled.
+    // borderStyle を変えずに特定の辺のプロパティだけを更新した場合を扱う。
+    // undefined は削除または未設定を表し、枠線を有効にする指定ではないため読み飛ばす。
     if ('borderTop' in style && style.borderTop !== undefined) {
       node.setBorder(LayoutEdge.Top, style.borderTop === false ? 0 : 1);
     }

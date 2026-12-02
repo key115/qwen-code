@@ -99,6 +99,7 @@ export const agentsCommand: SlashCommand = {
       }
     }
     // Default: open agent browser
+    // 既定ではエージェントの一覧を開く。
     return { type: 'dialog', dialog: 'agentBrowser' };
   },
 };

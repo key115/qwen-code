@@ -25,6 +25,9 @@ import static org.mockito.Mockito.when;
 /**
  * The relay admits only a terminal-capable READY binding behind the terminal
  * opt-in; every other state fails closed and never falls back.
+ *
+ * 端末機能が明示的に有効な場合にのみ、リレーは端末対応の READY バインディングを受け付ける。
+ * それ以外の状態は安全側で拒否し、代替先を使わない。
  */
 class WorkspaceTerminalRelayServiceTest {
     private static final String TENANT = "terminal-tenant";
@@ -78,6 +81,8 @@ class WorkspaceTerminalRelayServiceTest {
         // A terminal-capable READY binding is present, so only the opt-in guard
         // can refuse: without this stub the missing-binding refusal would mask
         // a deleted opt-in check and the test could never go red.
+        // 端末対応の READY バインディングを用意し、明示的な有効化の検査だけが拒否できるようにする。
+        // このスタブがなければバインディング不在の拒否が有効化検査の欠落を隠し、テストが失敗しなくなる。
         when(broker.findLatestBindingByHarnessSession(TENANT, SESSION))
                 .thenReturn(binding(
                         WorkspaceExecutionProfile.TERMINAL_CAPABILITY_DIGEST,

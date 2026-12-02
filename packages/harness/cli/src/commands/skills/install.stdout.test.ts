@@ -15,6 +15,13 @@
  * real `initializeOutputListenersAndFlush` drain, and only intercepts the
  * final `writeToStdout` / `writeToStderr` sinks.
  */
+// 報告された不具合の E2E 回帰テスト。
+// `qwen skills install --scope project <source>` は
+// 短いフラグ `-s` と別名 `project` を受け付け、
+// 診断ログだけでなく標準出力にも結果を表示する必要がある。
+// 他のスキルテストと異なり、ここでは実際の `coreEvents` と
+// `initializeOutputListenersAndFlush` の通知処理を使い、最終出力先の `writeToStdout` と
+// `writeToStderr` だけを差し替える。
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import stripAnsi from 'strip-ansi';

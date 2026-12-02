@@ -1,4 +1,6 @@
 //! Per-test daemon lifecycle for CLI and MCP transport fixtures.
+//!
+//! CLI および MCP のテストで、テストごとにデーモンの起動から終了までを管理する。
 
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -12,6 +14,8 @@ use crate::reaper::{spawn_in_job, ChildReaper};
 static DAEMON_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
 /// Keeps the temporary socket directory alive for the daemon lifetime.
+///
+/// デーモンが存続する間、一時ソケット用ディレクトリを保持する。
 pub(crate) struct TestDaemon {
     pub(crate) socket: String,
     pub(crate) pid: u32,
@@ -49,6 +53,8 @@ impl TestDaemon {
         let (socket, socket_dir) = {
             // Unix-domain socket paths are short on macOS, so keep the test
             // directory directly under /tmp with a compact filename.
+            // macOS の Unix ドメインソケットはパス長の上限が小さいため、
+            // テスト用ディレクトリを /tmp 直下に置き、短いファイル名を使う。
             let dir = tempfile::Builder::new()
                 .prefix("cua-")
                 .tempdir_in("/tmp")
@@ -90,6 +96,10 @@ impl TestDaemon {
         // the reaper adopts it on every exit path. Without the handle, a daemon
         // that dies during startup is indistinguishable from one that is merely
         // slow, which is what made #2480 undiagnosable from CI logs alone.
+        // 下の `try_wait` に `Child` のハンドルを渡せるよう直接起動する。
+        // どの経路で終了しても後始末用の処理が子を引き取る。ハンドルが
+        // なければ、起動中に終了したデーモンと単に時間がかかっているデーモンを
+        // 区別できず、#2480 のように CI ログだけでは診断できない。
         let mut child = spawn_in_job(&mut command)
             .inspect_err(|error| eprintln!("[testkit] daemon spawn failed: {error}"))
             .ok()?;
@@ -99,11 +109,16 @@ impl TestDaemon {
         // Keep the furthest point any probe reached. A late attempt can regress
         // (the pipe is torn down as the daemon exits), and the furthest outcome
         // is the one that explains where startup actually stopped.
+        // すべてのプローブのうち最も先まで進んだ結果を保持する。デーモンの
+        // 終了に伴ってパイプが閉じると、後の試行は手前で失敗し得る。
+        // 起動が実際にどこで止まったかを示すのは最も進んだ結果である。
         let mut furthest = ProbeOutcome::PipeUnavailable;
         let mut exit_status = None;
         while Instant::now() < deadline {
             // A daemon that has already exited will never become ready; report
             // its status now instead of burning the rest of the window.
+            // すでに終了したデーモンは準備完了にならないので、
+            // 残り時間を待たずに終了状態を報告する。
             if let Ok(Some(status)) = child.try_wait() {
                 exit_status = Some(status);
                 break;
@@ -143,6 +158,8 @@ impl TestDaemon {
 }
 
 /// Total time the daemon has to answer a readiness probe.
+///
+/// デーモンが準備完了の確認に応答するまでの合計待ち時間。
 const READINESS_WINDOW: Duration = Duration::from_secs(10);
 
 /// Per-attempt bound on a single readiness probe.
@@ -152,6 +169,14 @@ const READINESS_WINDOW: Duration = Duration::from_secs(10);
 /// consulted *between* attempts, so without an independent per-attempt bound
 /// one stalled connection consumes the entire readiness window and the failure
 /// surfaces as a bare "did not become ready" (#2480).
+///
+/// 準備完了を確認する試行 1 回あたりの時間上限。
+///
+/// Windows の名前付きパイプの読み取りにはタイムアウトがない。
+/// 接続を受けても応答しないサーバーでは読み取りが永久に戻らない。
+/// 全体の期限を確認するのは*試行と試行の間*だけなので、個別の
+/// 時間上限がなければ一つの接続が準備確認の時間を使い切り、
+/// 単に「did not become ready」としか報告されない（#2480）。
 #[cfg(target_os = "windows")]
 const PROBE_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -160,19 +185,37 @@ const PROBE_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(1);
 /// Ordered by progress so `max` across the window keeps the most informative
 /// outcome: knowing the pipe was reachable but never answered points at daemon
 /// startup, whereas never opening the pipe points at spawn or naming.
+///
+/// 1 回の準備確認がどの段階まで進んだか。
+///
+/// 進んだ順に並べているので、確認期間中の `max` を取れば最も
+/// 詳しい結果が残る。パイプに接続できても応答がなければデーモンの
+/// 初期化を、まったく開けなければ起動処理や名前の指定を調べられる。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum ProbeOutcome {
     /// The pipe/socket could not be opened at all.
+    ///
+    /// パイプまたはソケットを開けなかった。
     PipeUnavailable,
     /// Opened, but the request could not be written.
+    ///
+    /// 接続は開いたが、要求を書き込めなかった。
     WriteFailed,
     /// Request written, but no response line arrived before the attempt bound.
+    ///
+    /// 要求は書き込めたが、試行の期限までに応答行が届かなかった。
     NoResponse,
     /// A response arrived but was not valid JSON.
+    ///
+    /// 応答は届いたが、有効な JSON ではなかった。
     MalformedResponse,
     /// Valid JSON, but not the `ok: true` the protocol promises.
+    ///
+    /// 有効な JSON だが、プロトコルが規定する `ok: true` ではなかった。
     NotOk,
     /// Fully serviced — the daemon is ready.
+    ///
+    /// 要求を最後まで処理できた。デーモンは準備完了である。
     Ready,
 }
 
@@ -209,6 +252,14 @@ fn daemon_is_listening(_binary: &Path, socket: &str) -> ProbeOutcome {
 /// is unblocked when the daemon is reaped at teardown (the kill-on-close job
 /// object closes the pipe), and the harness is short-lived, so leaking a parked
 /// thread is preferable to hanging the whole readiness window.
+///
+/// 個別のタイムアウトを設けて名前付きパイプを 1 回確認する。
+///
+/// ブロッキング読み取り自体にはタイムアウトがないので、ワーカースレッドで
+/// 確認する。試行が期限切れならそのスレッドを待たずに進む。終了処理で
+/// デーモンが回収されると、ハンドルを閉じた時点で終了させる Job
+/// Object がパイプを閉じ、待機は解除される。短命なハーネスでは、
+/// 準備確認全体を停止させるよりもスレッドを一時的に残す方がよい。
 #[cfg(target_os = "windows")]
 fn daemon_is_listening(_binary: &Path, socket: &str) -> ProbeOutcome {
     probe_pipe_with_timeout(socket, PROBE_ATTEMPT_TIMEOUT)
@@ -241,6 +292,11 @@ fn probe_pipe_once(socket: &str) -> ProbeOutcome {
     // which makes it an unnecessarily heavy and timing-sensitive readiness
     // probe on hosted Windows runners. Completing `list` also proves that the
     // server has progressed past pipe creation and can service the connection.
+    // `status` を起動せず、実際の名前付きパイプのプロトコルを試す。
+    // 有限時間で終わる CLI コマンドにはテレメトリの完了監視が
+    // 付くため、ホステッド Windows ランナーでの準備確認には重すぎ、
+    // タイミングにも左右される。`list` の完了なら、サーバーが
+    // パイプ作成後まで進んで接続を処理できることも確認できる。
     let Ok(pipe) = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -294,6 +350,9 @@ mod readiness_probe_tests {
 
     /// The furthest-progress ordering is what makes the expiry message useful,
     /// so pin it rather than leaving it to derive order by accident.
+    ///
+    /// 期限切れのメッセージに必要なのは各試行が到達した
+    /// 段階の順序なので、自動導出に任せずテストで固定する。
     #[test]
     fn outcomes_are_ordered_by_progress() {
         let ordered = [
@@ -317,6 +376,10 @@ mod readiness_probe_tests {
     /// The reported outcome must survive a late regression: as a daemon exits,
     /// its pipe stops opening, and reporting `PipeUnavailable` would point at
     /// spawn/naming when the real evidence was an accepted-but-stalled pipe.
+    ///
+    /// 後続の試行がより手前で失敗しても、先に得た結果を保つ必要がある。デーモン終了時は
+    /// パイプを開けなくなるが、`PipeUnavailable` と報告すると起動処理や名前の指定に問題が
+    /// あるように見える。実際に得た証拠は、パイプが接続を受けた後に停止したことである。
     #[test]
     fn furthest_outcome_survives_a_late_regression() {
         let observed = [
@@ -346,6 +409,9 @@ mod readiness_probe_tests {
 
     /// Every outcome must explain itself; the whole point of #2480 is that the
     /// operator can tell a stall from a genuine startup failure.
+    ///
+    /// 各結果にはその状態が分かる説明が必要である。#2480 の目的は、運用担当者が
+    /// 停止したままの状態と実際の起動失敗を区別できるようにすることにある。
     #[test]
     fn every_outcome_has_a_distinct_description() {
         let all = [
@@ -367,6 +433,9 @@ mod readiness_probe_tests {
 
     /// The per-attempt bound must leave room for several attempts inside the
     /// window; if one attempt could span it, the flake in #2480 returns.
+    ///
+    /// 全体の確認期間内に複数回試せるよう、1 回の試行時間は短く制限する。
+    /// 1 回だけで全期間を使い切れると、#2480 の不安定な失敗が再発する。
     #[cfg(target_os = "windows")]
     #[test]
     fn attempt_bound_permits_multiple_attempts_per_window() {
@@ -478,6 +547,8 @@ mod readiness_probe_tests {
 
         // Leave the first probe worker blocked while proving a later probe can
         // still complete normally in the same harness process.
+        // 最初の試行のワーカーをブロックしたまま、同じハーネスプロセスで
+        // 後続の試行を正常終了できることを確かめる。
         let responsive_socket = socket_name("responsive");
         let (responsive_ready, responsive_request, responsive_server) =
             spawn_server(responsive_socket.clone(), Some(b"{\"ok\":true}\n"), None);

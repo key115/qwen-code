@@ -31,6 +31,10 @@ import static org.mockito.Mockito.mock;
 
 /** A probe for a root visible to its snapshot takes no lock; a pinned root is
  * locked by its primary key, and an absent root still leaves the primary-key
+ *
+ * スナップショットから見えているルートを確認するときはロックを
+ * 取らない。固定済みのルートは主キーでロックし、ルートが
+ * 存在しない場合は主キーの挿入位置にギャップロックが残る（#13996）。
  * insertion gap (#13996). */
 @Timeout(30)
 class ManagedLegacySessionGuardMySqlIT {
@@ -73,6 +77,8 @@ class ManagedLegacySessionGuardMySqlIT {
             } catch (TimeoutException slow) {
                 String schema = jdbc.queryForObject("SELECT DATABASE()", String.class);
                 // A slow insert alone is load, not the regression; only an InnoDB wait is.
+                // 挿入が遅いだけなら負荷の影響であり、ここでの回帰を
+                // 示すのは InnoDB でロック待ちが生じた場合だけである。
                 if (MySqlLockProbe.lockWaits(jdbc, schema) > 0) {
                     waits = MySqlLockProbe.describeLockWaits(jdbc, schema);
                 }
@@ -153,6 +159,8 @@ class ManagedLegacySessionGuardMySqlIT {
             holder.setAutoCommit(false);
             JdbcTemplate holderJdbc = onto(holder);
             // The lease writer holds root and head, as ToolPublicationRetentionStore.read does.
+            // リースの書き込み側は、ToolPublicationRetentionStore.read と
+            // 同様にルートとヘッドのロックを保持する。
             ToolPublicationRetentionStore.lockSessionHeadWithoutGuard(holderJdbc, tenant, session);
             Future<Boolean> collected = executor.submit(collector::runOnce);
             // The collector blocks on the root: with the consistent fast path its

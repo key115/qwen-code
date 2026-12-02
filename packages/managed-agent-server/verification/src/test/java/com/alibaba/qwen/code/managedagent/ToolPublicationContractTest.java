@@ -117,6 +117,10 @@ class ToolPublicationContractTest {
      * Replays the shared payload vectors — the digests are pinned from the
      * TypeScript canonicalizer, so an accepted vector also proves the two
      * implementations canonicalize the boolean marker fields byte-identically.
+     *
+     * 共有のペイロード検証データを再生する。ダイジェストは TypeScript の正規化処理が算出した値に固定
+     * しており、受理時には真偽値のマーカーフィールドが両実装でバイト単位まで同じように正規化された
+     * ことも確認できる。
      */
     @Test
     void acceptsAndRefusesThePublicationPayloadFamilies() throws Exception {
@@ -176,20 +180,26 @@ class ToolPublicationContractTest {
                 "managed-tool-publication-v1.fixtures.json").toFile());
         // Each vector carries correct requestDigest/argsDigest pins, so the
         // refusal can only come from the shape rule under test.
+        // 各検証データには正しい requestDigest と argsDigest を指定してあり、拒否の原因は検証対象の形式
+        // 規則だけとなる。
         String[][] rejected = {
                 // unknown tool family
+                // 未知のツール系列。
                 {"{\"toolName\":\"write_file\",\"input\":{\"command\":\"x\"}}",
                         "sha256:411f38324b9bf797e7ecf5976730ec141d9e12be2d19532c4ba516090e2e4b62",
                         "sha256:cf35b664f0e85cbf24dfda38ea6991fa01d9d315e402baacd2c02f2e92d0947a"},
                 // background flag must be boolean
+                // background フラグには真偽値が必要である。
                 {"{\"toolName\":\"run_shell_command\",\"input\":{\"command\":\"x\",\"is_background\":\"yes\"}}",
                         "sha256:602898b4332eb8b28dda69a40d2b3624b9d07f6593b749f1afca9c693ce51894",
                         "sha256:0d22e860fb36fbd030c30ca0caebad9443183694f0e1412d2b11caf550b8571a"},
                 // unknown shell input field
+                // Shell 入力に含まれる未知のフィールド。
                 {"{\"toolName\":\"run_shell_command\",\"input\":{\"command\":\"x\",\"shell\":\"bash\"}}",
                         "sha256:16125fd18f6212ddd9f0ed835e7929fa1dbc285caa632b3c34587d6cce2a6f7c",
                         "sha256:5162d0ee563de930a07dfff0db15a2166cab390b7e8d45abee7248c939270e23"},
                 // monitor bounds come from the turn's admission clamps
+                // monitor の上限と下限はターン受付時の制限値から決まる。
                 {"{\"toolName\":\"monitor\",\"input\":{\"command\":\"x\",\"max_events\":0}}",
                         "sha256:ea611ecaec0e65dc3449c8645d53242aafc21e7448527d524dcc86a1d7cf917c",
                         "sha256:8a87c588c0954e5046351b49417b4fa6de1ebd57de491a8fa211dd6e3e8c90dc"},
@@ -215,11 +225,16 @@ class ToolPublicationContractTest {
      * Pins the schema-rejection branch of {@link ToolPublicationContract#parseToolResult}
      * so a validator downgrade cannot silently let invalid records through while the
      * kind/size guards stay green.
+     *
+     * ToolPublicationContract.parseToolResult のスキーマ拒否分岐を検証する。種別とサイズのガードが通
+     * っても、バリデーターの機能低下で不正なレコードを見逃さないためである。
      */
     @Test
     void rejectsToolResultsThatViolateTheKindSchema() {
         // `page` requires captureId/streamId/firstOrdinal/offset/segments/toolResult/type.
         // A body with only `type` clears the kind/size pre-guards but fails the schema.
+        // page には captureId、streamId、firstOrdinal、offset、segments、toolResult、type が必要である。
+        // type だけの本文は種別とサイズの事前判定を通るが、スキーマには適合しない。
         byte[] missingFields = "{\"type\":\"page\"}".getBytes(StandardCharsets.UTF_8);
         assertThatThrownBy(() -> ToolPublicationContract.parseToolResult("page",
                 missingFields, missingFields.length))

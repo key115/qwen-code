@@ -238,6 +238,10 @@ public class ManagedSessionStoreController {
 
     // Not transactional: authentication commits before the events are
     // recorded, each in the stream consumer's own transactions.
+    //
+    // 日本語
+    // ここではトランザクションを張らない。認証を先にコミットし、
+    // イベントの記録はストリームの利用側がそれぞれのトランザクションで行う。
     @PostMapping("/events:ingest")
     public IngestReceipt ingestEvents(TenantContext tenant,
             @PathVariable String sessionId,

@@ -13,6 +13,7 @@ import { useI18nService } from '../../i18n/index.js';
 /**
  * Empty state component displayed when no sessions are found.
  */
+// セッションが1件も見つからないときの表示。
 export const SessionBrowserEmpty = ({
   canShowAllWorktrees = false,
 }: {

@@ -55,6 +55,8 @@ export class ConsolePatcher {
 
       // When it is non interactive mode, do not show info logging unless
       // it is debug mode. default to true if it is undefined.
+      // 非対話モードでは、デバッグモードのときだけ情報ログを表示する。
+      // 対話モードの指定が undefined なら既定で true とする。
       if (this.params.interactive === false) {
         if ((type === 'info' || type === 'log') && !this.params.debugMode) {
           return;
@@ -62,6 +64,7 @@ export class ConsolePatcher {
       }
       // When it is in the debug mode, redirect console output to stderr
       // depending on if it is stderr only mode.
+      // デバッグモードでは、標準エラー出力のみを使用する設定に従ってコンソール出力を標準エラー出力に振り向ける。
       if (type !== 'debug' || this.params.debugMode) {
         if (this.params.stderr) {
           this.originalConsoleError(content);

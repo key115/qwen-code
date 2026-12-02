@@ -15,15 +15,18 @@ const customGlobal = globalThis as Record<string, unknown>;
 
 // These globals must exist before importing `react-devtools-core` because
 // it references `window`, `self`, and `WebSocket` at module evaluation time.
+// react-devtools-core はモジュール評価時に window、self、WebSocket を参照するため、インポート前にこれらのグローバルを用意する。
 customGlobal['WebSocket'] ||= ws;
 customGlobal['window'] ||= globalThis;
 customGlobal['self'] ||= globalThis;
 
 // Filter out Ink's internal wrapper components from the DevTools tree
 // so users only see their own components.
+// DevTools のツリーには利用者自身のコンポーネントだけが見えるよう、Ink 内部のラッパーを除外する。
 (globalThis as any).__REACT_DEVTOOLS_COMPONENT_FILTERS__ = [
   {
     // ComponentFilterElementType – hide host components
+    // ComponentFilterElementType でホストコンポーネントを非表示にする。
     type: 1,
     // ElementTypeHostComponent
     value: 7,

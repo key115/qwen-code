@@ -22,6 +22,7 @@ import {
 } from './related-tests.js';
 
 /** `packages/<name>` owns what lies under it. */
+// packages/<name> がその配下を所有する。
 const packageOf = (file: string): string | null =>
   /^packages\/[^/]+/.exec(file)?.[0] ?? null;
 
@@ -80,13 +81,17 @@ describe('wholeSuiteReason', () => {
       'docs/guide.md',
       'packages/a/src/x.test.ts',
       // A test OF a setup is in the graph like any other test.
+      // セットアップ処理自体を検証するテストも、他のテストと同じくグラフに含まれる。
       'packages/a/src/globalSetup.test.ts',
       // Ordinary modules whose names hold a setup word.
+      // 名前の一部にセットアップ関連の単語がある、通常のモジュール。
       'packages/a/src/setupGithubCommand.ts',
       'packages/a/client/live/useLiveVoiceSetup.ts',
       'packages/a/src/commands/setup.ts',
       'packages/a/src/patches/is-in-ci.ts',
       // A manifest no workspace owns as its own: a fixture's, an example's.
+      // フィクスチャやサンプルのマニフェスト。
+      // どのワークスペースにとっても自分自身のマニフェストではない。
       'packages/a/examples/mcp-server/package.json',
       'packages/a/src/ui/__snapshots__/Footer.test.tsx.snap',
     ];
@@ -144,6 +149,8 @@ describe('wholeSuiteReason', () => {
     // A sibling's manifest belongs to the declared parent, not to its own
     // directory: the first-segment stub would call both of them the nesting
     // workspace's own.
+    // 兄弟ディレクトリのマニフェストが属するのは、そこで宣言された親ワークスペースであり、マニフェストのあるディレクトリ自体ではない。
+    // 最初のパス要素だけで判断するスタブは両方を外側のワークスペース自身のものにしてしまう。
     expect(
       wholeSuiteReason(
         root,
@@ -184,6 +191,7 @@ describe('filesNaming', () => {
     write('a/path.test.ts', 'read(join(ROOT, "docs/guide.md"))');
     write('a/template.ts', 'x = `${dir}/guide.md`;');
     // As a regex spells it, too.
+    // 正規表現で表記した名前も調べる。
     write('a/escaped.ts', 'const RE = /^docs\\/guide\\.md$/;');
     write('a/anchored.ts', 'const RE = /^guide\\.md$/;');
     write('a/longer.ts', "'my-guide.md' + 'guide.mdx' + 'guide.md.bak'");
@@ -252,6 +260,7 @@ describe('relatedTests', () => {
 
   beforeEach(() => {
     // The vitest `npm exec` runs: the root's.
+    // npm exec が実行する Vitest はルートにあるもの。
     write('node_modules/vitest/vitest.mjs');
     mkdirSync(join(root, 'node_modules/.bin'), { recursive: true });
     symlinkSync('../vitest/vitest.mjs', join(root, 'node_modules/.bin/vitest'));
@@ -262,6 +271,7 @@ describe('relatedTests', () => {
     write('docs/guide.md');
     // What names the doc: a test in the suite, a module it can import, and
     // the same two in a workspace it cannot reach.
+    // 文書名が現れる箇所は、スイート自身のテスト、そこからインポートできるモジュール、および到達できないワークスペースにある同種の 2 ファイル。
     write('packages/cli/src/docs.test.ts', "'guide.md'");
     write('packages/core/src/docs.test.ts', "'guide.md'");
     write('packages/core/src/loader.ts', "'guide.md'");
@@ -285,6 +295,8 @@ describe('relatedTests', () => {
     });
     // A test runs only in its own suite: core's is cli's to import from,
     // but not to run; and core cannot reach cli, its consumer.
+    // テストを実行するのは所属スイートだけ。
+    // cli は core からインポートできても core のテストを実行する立場ではなく、core からはその利用側の cli に到達できない。
     write('packages/cli/src/names.ts', "'guide.md'");
     expect(
       select(['packages/core/src/a.ts', 'docs/guide.md'], 'packages/core')
@@ -300,6 +312,7 @@ describe('relatedTests', () => {
 
   it('looks up a source module by name too: a test can assert its text', () => {
     // build-budget.test.ts reads agent-prompt.ts; it imports nothing of it.
+    // build-budget.test.ts は agent-prompt.ts をファイルとして読み、中のコードをインポートしない。
     write(
       'packages/core/src/a-text.test.ts',
       "readFileSync(join(here, 'a.ts'))",
@@ -335,6 +348,8 @@ describe('relatedTests', () => {
   it('runs the suite whole when the config declares projects inline', () => {
     // vitest >= 3.2 replaced the workspace FILE with this key; a suite that
     // collects other workspaces' tests cannot be handed this suite's seeds.
+    // Vitest 3.2 以降はワークスペースファイルに代わってこのキーを使用する。
+    // 他のワークスペースのテストも収集するスイートには、このスイートだけを前提にした探索開始パスを渡せない。
     write(
       'packages/core/vitest.config.ts',
       "export default defineConfig({ test: { projects: ['../other'] } })",
@@ -345,6 +360,8 @@ describe('relatedTests', () => {
   it('reads a quoted root or projects key the way vitest does', () => {
     // `'root': 'client'` is the same key as `root:`; missing it narrows the
     // suite and vitest then resolves every path under client/ twice.
+    // 引用付きの 'root': 'client' も root: と同じキーである。
+    // 見落としてスイートを絞ると Vitest が全パスに対して client/ を二重に解決する。
     write(
       'packages/core/vitest.config.ts',
       "export default { 'root': 'client' }",
@@ -361,6 +378,8 @@ describe('relatedTests', () => {
     // Production hardcodes `ownerOf` to null in a single-root repo, and the
     // one package IS the root: its tests can import it by name, so the graph
     // holds its build output, not only the source the diff names.
+    // 単一ルートのリポジトリでは本番の ownerOf が常に null を返す。
+    // 唯一のパッケージはルートで、テストが名前で自分自身をインポートできるため、差分のソースだけでなくビルド出力もグラフに入る。
     rmSync(join(root, 'packages'), { recursive: true });
     write(
       'package.json',
@@ -386,6 +405,8 @@ describe('relatedTests', () => {
   it('runs the suite whole for a path no command can carry, root included', () => {
     // Production hardcodes `ownerOf` to null for a single-root repo: every
     // path is in its reach, so an uncarriable one must not be dropped.
+    // 単一ルートでは本番の ownerOf は常に null で、すべてのパスに到達可能。
+    // コマンドに渡せないパスを単に落としてはならない。
     write('package.json', JSON.stringify({ scripts: { test: 'vitest run' } }));
     write('docs/a b.md');
     const single = relatedTests({
@@ -399,6 +420,7 @@ describe('relatedTests', () => {
     expect(single.bailReason('.')).toContain('cannot be carried');
     // In a multi-root repo the same root-level path reaches only the root
     // suite; a workspace suite keeps its selection.
+    // 複数ルートでは同じルート直下のパスが影響するのはルートのスイートだけで、ワークスペースのスイートは選択結果を維持する。
     expect(
       select(['packages/core/src/a.ts', 'docs/a b.md'], '.'),
     ).toBeUndefined();
@@ -423,6 +445,8 @@ describe('relatedTests', () => {
   it('treats a package whose runtime entry is source as source', () => {
     // Exporting the manifest is not being built: `./package.json` decides
     // nothing about where the module's code lives.
+    // マニフェストをエクスポートしていても、ビルドされたコードを使うと決まるわけではない。
+    // ./package.json からモジュール本体の場所は分からない。
     manifest('packages/core', {
       scripts: { test: 'vitest run' },
       exports: { '.': './src/index.ts', './package.json': './package.json' },
@@ -452,6 +476,7 @@ describe('relatedTests', () => {
     });
     expect(own.select('packages/group/member')).toBeDefined();
     // A different vitest at that level is the one npm exec would not run.
+    // この階層に別の Vitest があれば、それは npm exec が実行するものと異なる。
     rmSync(link);
     write('vendor/vitest.mjs');
     symlinkSync(join(root, 'vendor/vitest.mjs'), link);
@@ -462,6 +487,9 @@ describe('relatedTests', () => {
     // pnpm writes one shell launcher per install root. Each execs its own
     // relative path to the same vitest.mjs, and appends a `cmd-shim-target`
     // comment naming the module — metadata, not the command the shell runs.
+    // pnpm はインストールルートごとにシェルランチャーを書く。
+    // 各ランチャーは個別の相対パスから同じ vitest.mjs を実行し、モジュール名を記した cmd-shim-target コメントを付加する。
+    // このコメントはメタデータであり、実行コマンドではない。
     rmSync(join(root, 'node_modules/.bin/vitest'));
     write(
       'node_modules/.bin/vitest',
@@ -477,6 +505,7 @@ describe('relatedTests', () => {
     mkdirSync(bin, { recursive: true });
     const launcher = join(bin, 'vitest');
     // The comment names a DIFFERENT module: the exec line still decides.
+    // コメントは別のモジュール名を示していても、実際の exec 行で判定する。
     writeFileSync(
       launcher,
       '#!/bin/sh\nexec "$basedir/node" ' +
@@ -493,6 +522,7 @@ describe('relatedTests', () => {
     expect(own.select('packages/group/member')).toBeDefined();
     // A launcher that EXECS a different vitest is a different vitest, even
     // when its comment names the root's.
+    // ランチャーが実行する Vitest が異なれば、コメントにルートの Vitest が記載されていても別物である。
     write('vendor/vitest/vitest.mjs');
     writeFileSync(
       launcher,
@@ -505,6 +535,7 @@ describe('relatedTests', () => {
 
   it('hands a suite the build output of a package it imports by name', () => {
     // cli imports core by package name: its graph holds core's `dist`.
+    // cli は core をパッケージ名でインポートするため、そのグラフには core の dist が含まれる。
     manifest('packages/core', {
       scripts: { test: 'vitest run' },
       main: 'dist/index.js',
@@ -518,11 +549,13 @@ describe('relatedTests', () => {
       '../core/src/a.ts',
     ]);
     // A module that names a changed doc counts the same way.
+    // 変更された文書名に言及するモジュールも同じように数える。
     write('packages/core/dist/src/loader.js');
     expect(select(['docs/guide.md'], 'packages/cli')?.paths).toContain(
       '../core/dist/src/loader.js',
     );
     // A bundle has no counterpart: every entry stands in for it.
+    // バンドルにはソースと一対一で対応する出力がないため、すべてのエントリーを代わりに使う。
     rmSync(join(root, 'packages/core/dist/src'), { recursive: true });
     expect(select(['packages/core/src/a.ts'], 'packages/cli')?.paths).toEqual([
       '../core/dist/index.js',
@@ -530,18 +563,22 @@ describe('relatedTests', () => {
       '../core/src/a.ts',
     ]);
     // ...and a suite importing itself by name gets its own.
+    // 自分自身をパッケージ名でインポートするスイートには、自身のビルド出力を渡す。
     expect(
       select(['packages/core/src/a.ts'], 'packages/core')?.paths,
     ).toContain('dist/index.js');
     // A dependency's own test is no module anything imports.
+    // 依存先自身のテストは、他からインポートされるモジュールではない。
     write('packages/core/src/a.test.ts');
     expect(
       select(['packages/core/src/a.test.ts'], 'packages/cli')?.paths,
     ).toEqual(['../core/src/a.test.ts']);
     // An entry the build never produced: no path can name the graph's file.
+    // ビルドで生成されなかったエントリーに対しては、グラフにあるファイルのパスを指定できない。
     rmSync(join(root, 'packages/core/dist'), { recursive: true });
     expect(select(['packages/core/src/a.ts'], 'packages/cli')).toBeUndefined();
     // A source entry is in the graph as it is.
+    // ソースを直接指すエントリーなら、そのままグラフに入る。
     manifest('packages/core', {
       scripts: { test: 'vitest run' },
       exports: { '.': { import: './src/index.ts' } },
@@ -550,6 +587,7 @@ describe('relatedTests', () => {
       '../core/src/a.ts',
     ]);
     // What the suite cannot reach is not its concern.
+    // 到達できないファイルはそのスイートには影響しない。
     write('packages/web/src/w.ts');
     manifest('packages/web', {
       scripts: { test: 'vitest run' },
@@ -573,6 +611,8 @@ describe('relatedTests', () => {
 
   it('runs the suite whole when npm exec would not run the vitest npm test does', () => {
     // A workspace's own vitest: npm exec never looks there.
+    // ワークスペース固有の Vitest。
+    // npm exec はここを探さない。
     write('packages/core/node_modules/vitest/vitest.mjs');
     mkdirSync(join(root, 'packages/core/node_modules/.bin'), {
       recursive: true,
@@ -584,6 +624,7 @@ describe('relatedTests', () => {
     expect(select(['packages/core/src/a.ts'], 'packages/core')).toBeUndefined();
     expect(select(['packages/core/src/a.ts'], 'packages/cli')).toBeDefined();
     // One that is the root's, linked: the same vitest.
+    // ルートにあるものへのリンクなら同じ Vitest である。
     rmSync(join(root, 'packages/core/node_modules'), { recursive: true });
     mkdirSync(join(root, 'packages/core/node_modules/.bin'), {
       recursive: true,
@@ -594,6 +635,7 @@ describe('relatedTests', () => {
     );
     expect(select(['packages/core/src/a.ts'], 'packages/core')).toBeDefined();
     // None at the root: npm exec would go to the registry.
+    // ルートに存在しない場合、npm exec はレジストリから取得しようとする。
     rmSync(join(root, 'node_modules/.bin'), { recursive: true });
     expect(select(['packages/core/src/a.ts'], 'packages/cli')).toBeUndefined();
   });
@@ -613,6 +655,7 @@ describe('relatedTests', () => {
     });
     expect(ruled).toEqual(configs.map(() => undefined));
     // What only mentions a root in a comment, or a dir named root, is not one.
+    // コメントで root に触れたり、root という名前のディレクトリが出たりしても、ルート設定とは見なさない。
     write(
       'packages/core/vitest.config.ts',
       "// resolved against this file, not vitest's root/cwd\nconst p = '../root/x';",
@@ -632,6 +675,7 @@ describe('relatedTests', () => {
     ).toBeUndefined();
     expect(select(['scripts/globals.js'], 'packages/core')).toBeUndefined();
     // A sibling module is still the graph's to relate.
+    // 兄弟モジュールも引き続き、グラフから関連テストを見つける対象にする。
     expect(select(['packages/core/src/a.ts'], 'packages/core')).toBeDefined();
   });
 
@@ -682,6 +726,7 @@ describe('relatedTests', () => {
     expect(related.reason).toBe('it changes packages/core/package.json');
     expect(related.select('packages/core')).toBeUndefined();
     // ...while the same suite is narrowable in its own right.
+    // 一方、このスイート自体は関連テストだけに絞れる。
     expect(related.narrowable('packages/core')).toBe(true);
     expect(
       select(['packages/core/src/a.ts'], 'packages/core', [
@@ -706,6 +751,7 @@ describe('relatedTests', () => {
     });
     write('package.json', JSON.stringify({ scripts: { test: 'vitest run' } }));
     // The root's own: what lives outside every workspace.
+    // どのワークスペースにも属さないものはルート自身が扱う。
     expect(select(['docs/guide.md'], '.')?.paths).toEqual([
       'docs/guide.md',
       'scripts/lib/docs.ts',
@@ -722,10 +768,12 @@ describe('relatedTests', () => {
     ).toEqual(['src/a.ts']);
     write('packages/core/src/odd name.ts');
     // Beside a file the suite would relate: the uncarried one decides.
+    // スイートに関連するファイルがそばにあっても、コマンドで渡せないファイルの方が判定を決める。
     const both = ['packages/core/src/odd name.ts', 'packages/core/src/a.ts'];
     expect(select(both, 'packages/core')).toBeUndefined();
     expect(select(both, 'packages/cli')).toBeUndefined();
     // ...but it is nothing to a suite that cannot reach it.
+    // ただしそのファイルに到達できないスイートには影響しない。
     write('packages/web/src/w.ts');
     expect(
       select(
@@ -747,6 +795,8 @@ describe('relatedTests', () => {
     expect(select(['docs/guide.md'], 'packages/cli')).toBeUndefined();
     // At it, the run is still related: 397 of these, the suite's own test,
     // core's loader and the doc itself.
+    // 上限ちょうどなら、依然として関連テストだけを実行する。
+    // このうち 397 件と、スイート自身のテスト、core のローダー、文書そのものを含む。
     for (const f of ['n0.test.ts', 'n1.test.ts', 'n2.test.ts']) {
       rmSync(join(root, 'packages/cli/src', f));
     }

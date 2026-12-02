@@ -101,6 +101,7 @@ describe('runStatus', () => {
     mkdirSync(seven.worktreePath, { recursive: true });
     // The last check is when the watch's own gate marked one, the last
     // round the prepared snapshot's time.
+    // 最終確認はその監視自身の gate がチェックを記録した時刻、最終周期は準備したスナップショットの時刻。
     writeGateCursor(seven.gatePath, {
       version: 1,
       host: 'github.com',
@@ -118,6 +119,7 @@ describe('runStatus', () => {
     });
     const checked = new Date('2026-10-01T02:00:00.000Z');
     // The watch's own gate marks every check it made.
+    // 監視自身の gate は、行った確認をその都度記録する。
     writeFileSync(seven.checkedPath, '');
     utimesSync(seven.checkedPath, checked, checked);
     writeFileSync(seven.snapshotPath, '{}\n');
@@ -150,8 +152,10 @@ describe('runStatus', () => {
         worktreeExists: true,
         inPlace: false,
         // A plain directory, with no gitfile: not a git directory to trust.
+        // gitfile のない通常ディレクトリは、信頼できる Git ディレクトリとみなさない。
         gitTrusted: false,
         // A plain directory: git cannot tell what it holds.
+        // 通常ディレクトリなので、git では中にどんな作業があるかを判定できない。
         worktreeWork: expect.stringMatching(/not a git worktree/),
         fix: null,
       },
@@ -171,6 +175,7 @@ describe('runStatus', () => {
     ]);
     expect(runStatus({ pr: 12 }).watches.map(({ pr }) => pr)).toEqual([12]);
     // A quick ownership check skips the one git scan.
+    // 所有者だけをすばやく確認するときは、1回の Git 走査を省く。
     expect(runStatus({ pr: 7, work: false }).watches[0]!.worktreeWork).toBe(
       null,
     );
@@ -262,6 +267,7 @@ describe('runStatus', () => {
   });
 
   // FIFOs are POSIX only.
+  // FIFO は POSIX のみで利用できる。
   it.skipIf(process.platform === 'win32')(
     'never blocks on a state file or cursor that is not a regular file',
     () => {
@@ -303,6 +309,7 @@ describe('runStatus', () => {
       reportedTruncated: [],
     });
     // Closed then, before the PR was reopened and watched again.
+    // 当時はクローズされており、その後 PR が再オープンして再び監視された。
     const then = new Date('2026-10-19T00:00:00.000Z');
     utimesSync(paths.gatePath, then, then);
     expect(runStatus({}).watches[0]).toMatchObject({ stopped: null });
@@ -391,8 +398,11 @@ describe('runStatus', () => {
   it('lists a watch rooted in a linked worktree of the clone', () => {
     // A daemon session prepares its watch under its own worktree; the listing
     // scans every worktree of the clone, so the main worktree still sees it.
+    // デーモンのセッションは自身の作業ツリー下に監視を用意する。
+    // 一覧はクローンの全作業ツリーを走査するので、メインの作業ツリーからもその監視を見つけられる。
     const linked = `${repo}-linked`;
     // This suite's clone has no commit of its own; a worktree needs a HEAD.
+    // テスト用クローンにまだコミットがないが、作業ツリーを作るには HEAD が必要。
     execFileSync(
       'git',
       [
@@ -438,6 +448,7 @@ describe('runStatus', () => {
       expect(watches.map(({ pr }) => pr)).toEqual([7]);
       expect(watches[0]!.worktreePath).toBe(paths.worktreePath);
       // An explicit root still scans just that one worktree.
+      // ルートを明示した場合は従来どおりその作業ツリーだけを走査する。
       expect(runStatus({ root: repo, work: false }).watches).toEqual([]);
     } finally {
       execFileSync('git', ['worktree', 'remove', '--force', linked], {
@@ -470,8 +481,10 @@ describe('runStatus', () => {
     const live = autofixPrPaths(linked, 7);
     try {
       // A stale state file in the main worktree, with no worktree there.
+      // メインの作業ツリーに古い状態ファイルだけが残り、監視用の作業ツリーは存在しない。
       write(7);
       // A live watch in the linked worktree: its branch checked out.
+      // リンクした作業ツリーには稼働中の監視があり、対応するブランチがチェックアウトされている。
       execFileSync('git', ['branch', live.branch], { cwd: repo });
       mkdirSync(dirname(live.worktreePath), { recursive: true });
       execFileSync(
@@ -502,6 +515,7 @@ describe('runStatus', () => {
       const { watches } = runStatus({ work: false });
       expect(watches.map(({ pr }) => pr)).toEqual([7]);
       // The live worktree's root wins over the stale main-worktree state.
+      // 古いメイン側の状態より、現存する監視用作業ツリーのルートを優先する。
       expect(watches[0]!.worktreePath).toBe(live.worktreePath);
       expect(watches[0]!.worktreeExists).toBe(true);
     } finally {
@@ -544,6 +558,8 @@ describe('runStatus', () => {
     try {
       // The sibling's `.qwen/tmp` is a regular file, so reading it throws
       // ENOTDIR. One bad root must not abort the whole clone's listing.
+      // 並んでいる別の作業ツリーの .qwen/tmp が通常ファイルだと読み取り時に ENOTDIR が出る。
+      // 問題のあるルートが1つあっても、クローン全体の一覧取得を中断しない。
       mkdirSync(join(sibling, '.qwen'), { recursive: true });
       writeFileSync(join(sibling, '.qwen', 'tmp'), 'not a directory');
       const { watches } = runStatus({ work: false });
@@ -576,6 +592,7 @@ describe('runStatus', () => {
         { cwd: repo },
       );
       // A registered sibling worktree of the genuine clone.
+      // 本来のクローンに登録されている別の作業ツリー。
       const sibling = `${repo}-sibling`;
       execFileSync('git', ['worktree', 'add', '-q', '--detach', sibling], {
         cwd: repo,
@@ -650,6 +667,7 @@ describe('runStatus', () => {
         const { watches } = runStatus({});
         // The rewritten sibling is not vouched for against the genuine clone,
         // so its forged watch is not listed at all and its config never runs.
+        // 別の作業ツリーを本来のクローンに属すると検証できなければ、その下の不正な監視は列挙せず、そこの設定も実行しない。
         expect(watches.some(({ pr }) => pr === 7)).toBe(false);
         expect(existsSync(marker)).toBe(false);
       } finally {
@@ -764,6 +782,7 @@ describe('runStatus', () => {
     });
     try {
       // A stale state file in the linked root, with no worktree there.
+      // リンク側のルートに古い状態ファイルがあり、対応する作業ツリーはない。
       stateAt(autofixPrPaths(linked, 7), 7);
       const { watches } = runStatus({ work: false });
       expect(watches).toHaveLength(1);
@@ -791,6 +810,7 @@ describe('runStatus', () => {
     addWatchWorktree(host);
     try {
       // A state file force-added inside the watch worktree's own tree.
+      // 監視の作業ツリー内に強制追加された状態ファイル。
       const forged = autofixPrPaths(host.worktreePath, 9);
       stateAt(forged, 9);
       const { watches } = runStatus({ work: false });
@@ -838,6 +858,8 @@ describe('runStatus', () => {
     // The checkout is the clone's main worktree: a .git directory, which
     // the in-place trust check accepts and the watch's own .qwen/tmp files
     // are not the user's work.
+    // チェックアウトはクローンのメイン作業ツリーにある。
+    // in-place 用の検証は .git ディレクトリを受け付け、監視自身の .qwen/tmp のファイルは利用者の作業に含めない。
     write(7, {
       inPlace: true,
       worktreePath: repo,

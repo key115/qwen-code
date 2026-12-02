@@ -74,6 +74,8 @@ describe('exitOrKill runtime isolation', () => {
     expect(result.stdout.trim()).toBe('host survived:7');
     // Electron's native helper processes may emit startup/shutdown messages.
     // Worker errors and stderr are captured separately above and fail stdout.
+    // Electron のネイティブの補助プロセスは起動や終了時にメッセージを出すことがある。
+    // Worker のエラーと標準エラー出力は上で別途記録する。標準出力は検証失敗として扱う。
     if (!electron) expect(result.stderr).toBe('');
     if (!readLog) return [];
     return readFileSync(log, 'utf8')

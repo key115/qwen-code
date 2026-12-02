@@ -12,7 +12,9 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
-/** Advances replay floors through message projection coverage when explicitly enabled. */
+/** Advances replay floors through message projection coverage when explicitly enabled.
+ * 明示的に有効にした場合に、メッセージの投影済み範囲内で再生下限を進める。
+ */
 @Component
 public class ReplayFloorAdvancer {
     private static final Logger LOG = LoggerFactory.getLogger(
@@ -39,6 +41,10 @@ public class ReplayFloorAdvancer {
         // and starve while more than TARGET_LIMIT candidates remain. A target
         // whose advance keeps failing stays a candidate, so the attempted set
         // keeps it from wedging the pass.
+        // 1回の処理で先頭バッチだけでなく滞留分を消化する。候補は gmt_modified 順で、下限を進めてもこの
+        // 値は更新されない。追記が続く Session は満杯のバッチで毎回最後に並び、候補が TARGET_LIMIT
+        // を超えている間は処理されないおそれがある。下限更新が失敗し続ける対象も候補に残るため、
+        // 試行済み集合を使って1回の処理がそこで止まらないようにする。
         Set<ReplayFloorTarget> attempted = new HashSet<>();
         while (true) {
             List<ReplayFloorTarget> batch =
@@ -51,6 +57,7 @@ public class ReplayFloorAdvancer {
                 fresh = true;
                 try {
                     // The store clamps the requested floor to readable projection coverage.
+                    // ストアは、指定した下限を読み取り可能な投影済み範囲内に丸める。
                     store.advanceReplayFloor(target.tenantId(),
                             target.sessionId(), Long.MAX_VALUE);
                 } catch (RuntimeException error) {

@@ -85,6 +85,10 @@ describe('projectGoalCard', () => {
   it('shows a migrated Goal as paused, not as a re-asserted active one', () => {
     // Builds between #7895 and #12155 only ever persisted `migrated` with
     // `status: 'paused'`, and a paused Goal drives no turns.
+    //
+    // 日本語
+    // #7895 から #12155 の間のビルドでは、`migrated` を常に
+    // `status: 'paused'` とセットで保存しました。一時停止中のゴールはターンを進めません。
     expect(projectGoalCard(payload('migrated', 'paused')).kind).toBe('paused');
   });
 

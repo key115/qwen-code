@@ -10,6 +10,7 @@ import chalk from 'chalk';
 import { marked, type Tokens } from 'marked';
 
 // Mock the theme to use explicit colors instead of empty strings from the default theme.
+// 既定テーマの空文字列の代わりに明示的な色を使うよう、テーマをモックにする。
 vi.mock('../semantic-colors.js', () => ({
   theme: {
     text: {
@@ -47,6 +48,7 @@ describe('markdownTokenizer', () => {
   /**
    * Helper to replicate the colorization logic for expected values.
    */
+  // 期待値のために配色処理を再現する補助関数。
   const expectedColorize = (str: string, color: string) => {
     const resolved = resolveColor(color);
     if (!resolved) return str;
@@ -363,6 +365,7 @@ describe('markdownTokenizer', () => {
     it('should format headings with correct styles', () => {
       const tokens = lexMarkdown('# H1\n## H2\n### H3');
       // Each heading should end with double newline
+      // 各見出しの末尾に改行が二つあること。
       for (const token of tokens) {
         if (token.type === 'heading') {
           const result = formatToken(token);

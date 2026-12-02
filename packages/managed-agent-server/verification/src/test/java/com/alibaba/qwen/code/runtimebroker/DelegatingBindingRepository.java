@@ -7,6 +7,10 @@ import java.util.List;
  * Pass-through {@link RuntimeBindingRepository} base for test doubles, so a
  * double only overrides the calls it instruments. New interface methods land
  * here once instead of in every double.
+ *
+ * RuntimeBindingRepository の処理をそのまま委譲するテスト用の基底クラス。各テストダブルは観測
+ * 対象の呼び出しだけを上書きする。インターフェースにメソッドを追加した場合もここに 1 回追加すれ
+ * ば済む。
  */
 public abstract class DelegatingBindingRepository implements RuntimeBindingRepository {
     protected final RuntimeBindingRepository delegate;
@@ -44,6 +48,9 @@ public abstract class DelegatingBindingRepository implements RuntimeBindingRepos
     // claim it still admits the original Hook control, where the interface
     // default would refuse every draining admission. Delegate it so a double
     // over a JDBC repository keeps that distinction.
+    // 旧 Hook のフェンスは JDBC の仕様である。ライフサイクル操作権なしで Harness をドレインしていても
+    // 元の Hook 制御は受け付けるが、インターフェースの既定実装ではドレイン中の受付がすべて拒否される。
+    // JDBC リポジトリを包むテストダブルでもこの区別を保つため、処理を委譲する。
     @Override
     public void requireHookAdmission(RuntimeScope scope, String harnessSessionId,
             RuntimeLifecycleAuthority authority) {

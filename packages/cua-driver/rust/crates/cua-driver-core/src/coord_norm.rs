@@ -14,6 +14,23 @@
 //! Conversion is anchored to the **downscaled screenshot size** the matching
 //! `get_window_state` reported (`screenshot_width/height`), i.e. the very image
 //! the model reasoned over — so `norm/1000 * dim` lands in the right pixel.
+//!
+//! 相対座標（1000×1000 の正規化座標）の変換層。
+//!
+//! `CUA_DRIVER_RS_COORDINATE_SPACE=1` で有効にする互換層。既定は無効（`pixels`）。
+//! 0～1000 の正規化座標で学習したクライアント（Qwen-VL の `computer_use` など）が
+//! ピクセル指定のツールを操作できる。処理はすべて `cua-driver-core` 内に置き、
+//! プラットフォーム固有のツールを変更せずに済むため、フォークで上流の変更を
+//! 取り込みやすい。`packages/cua-driver/docs/relative-coordinates-design.md` を参照。
+//!
+//! `ToolRegistry::invoke` と `tools_list` に接続する三つのフック。
+//!   - 入力は `denormalize_args` で、実際のツールを呼ぶ直前に 0～1000 の値をピクセルに変換する。
+//!   - 出力の `normalize_result` は何も変更しない。問い合わせ結果をそのまま返す。
+//!   - ツール一覧の `rewrite_coord_desc` は、ピクセル指定の説明を正規化座標の説明に書き換える。
+//!
+//! 変換の基準は、対応する `get_window_state` が報告した**縮小後の
+//! スクリーンショットの寸法**（`screenshot_width/height`）。モデルが判断に
+//! 使った画像そのものを基準にするので、`norm/1000 * dim` が意図したピクセルを指す。
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -26,11 +43,17 @@ use crate::protocol::ToolResult;
 /// Convert a normalized coordinate to a pixel coordinate against `dim`, where
 /// `scale` is the normalization full-scale (the "1000" in 1000×1000). Qwen
 /// `computer_use` uses 1000; some cookbooks use 999 — see `coordinate_scale`.
+///
+/// `dim` を基準に正規化座標をピクセル座標に変換する。`scale` は正規化の
+/// 最大値（1000×1000 の「1000」）。Qwen の `computer_use` は 1000、
+/// 一部の手引きは 999 を使う。`coordinate_scale` を参照。
 pub fn norm_to_px(norm: f64, dim: u32, scale: f64) -> f64 {
     (norm / scale * dim as f64).round()
 }
 
 /// Convert a pixel coordinate back to a normalized coordinate against `dim`.
+///
+/// `dim` を基準にピクセル座標を正規化座標へ戻す。
 pub fn px_to_norm(px: f64, dim: u32, scale: f64) -> f64 {
     if dim == 0 {
         return 0.0;
@@ -43,6 +66,12 @@ pub fn px_to_norm(px: f64, dim: u32, scale: f64) -> f64 {
 /// normalize against the SCREEN size (move_cursor moves the agent-cursor
 /// overlay in screen space — it has no window_id); false = against the window's
 /// screenshot size.
+///
+/// ツールごとの入力座標フィールドを `(field, is_x_axis, screen_basis)` で
+/// 表す。`is_x_axis` が true なら幅、false なら高さで
+/// 換算する。`screen_basis` が true なら画面の寸法、
+/// false ならウィンドウのスクリーンショットの寸法を使う。
+/// move_cursor は window_id を持たず、画面座標でカーソルを動かす。
 fn input_coord_fields(tool: &str) -> &'static [(&'static str, bool, bool)] {
     match tool {
         "click" | "double_click" | "right_click" => &[("x", true, false), ("y", false, false)],
@@ -54,6 +83,8 @@ fn input_coord_fields(tool: &str) -> &'static [(&'static str, bool, bool)] {
         ],
         // zoom defines a crop rectangle in screenshot pixels; window-basis like
         // click. from_zoom (handled below) is the only zoom-space concern.
+        // zoom の切り抜き矩形はスクリーンショットのピクセル座標で、click と
+        // 同じウィンドウ基準。拡大画像の座標系を使うのは、後で扱う from_zoom だけである。
         "zoom" => &[
             ("x1", true, false),
             ("y1", false, false),
@@ -61,6 +92,7 @@ fn input_coord_fields(tool: &str) -> &'static [(&'static str, bool, bool)] {
             ("y2", false, false),
         ],
         // move_cursor positions the overlay in SCREEN space (no window_id).
+        // move_cursor は画面座標系でオーバーレイを配置するため、window_id を使わない。
         "move_cursor" => &[("x", true, true), ("y", false, true)],
         "set_window_frame" => &[
             ("x", true, true),
@@ -74,17 +106,30 @@ fn input_coord_fields(tool: &str) -> &'static [(&'static str, bool, bool)] {
         // Linux: no x/y params. Using window-basis here is safe for both: macOS
         // gets window-local conversion, Windows desktop-scope hits the screenshot_w=0
         // fallback path which routes to desktop_screenshot_size / screen_size.
+        // scroll の x/y はホイールの移動量でなく、イベントを送る場所を指定する。macOS は
+        // ウィンドウ内の画像ピクセル、Windows はデスクトップに限り画面絶対座標を使う。
+        // Windows では pid がないので screenshot_w=0 となり、デスクトップまたは画面の
+        // キャッシュを使う。Linux には x/y がない。ここでウィンドウ基準を指定すれば、
+        // macOS はウィンドウ内の座標を変換し、Windows のデスクトップスコープは
+        // screenshot_w=0 の分岐で desktop_screenshot_size / screen_size を参照する。
         "scroll" => &[("x", true, false), ("y", false, false)],
         // Linux-only stateful mouse tools — window-local coordinates.
+        // Linux 固有の、マウスの状態を保持するツール。座標はウィンドウ内を基準とする。
         "mouse_button_down" | "mouse_button_up" => &[("x", true, false), ("y", false, false)],
         "mouse_drag" => &[("x", true, false), ("y", false, false)],
         // type_text/press_key/hotkey accept x/y for focus-by-pixel (internally
         // delegates to click). Listed here so rewrite_coord_desc rewrites their
         // field descriptions; denormalize_args converts them the same way.
+        // type_text/press_key/hotkey はピクセル指定でフォーカスする x/y を
+        // 受け付ける（内部では click を使う）。この一覧に含めると rewrite_coord_desc は
+        // フィールドの説明を書き換え、denormalize_args は他と同じ方法で座標を変換する。
         "type_text" | "press_key" | "hotkey" => &[("x", true, false), ("y", false, false)],
         // parallel_mouse_drag has nested coords handled specially in
         // denormalize_args. Listed here (with empty fields) so
         // rewrite_coord_desc processes its top-level description.
+        // parallel_mouse_drag の入れ子の座標は denormalize_args で
+        // 個別に扱う。ここではフィールドを空にして一覧に含め、
+        // rewrite_coord_desc がツール自体の説明を処理できるようにする。
         "parallel_mouse_drag" => &[],
         _ => &[],
     }
@@ -100,6 +145,17 @@ fn input_coord_fields(tool: &str) -> &'static [(&'static str, bool, bool)] {
 /// so the caller can surface the error to the model instead of silently passing
 /// through unconverted normalized coordinates (which would land clicks at wrong
 /// positions).
+///
+/// ツール入力にある正規化座標をその場でピクセルに変換する。ウィンドウ基準の
+/// フィールドにはウィンドウのスクリーンショット寸法（`screenshot_w/h`）、
+/// 画面基準のもの（move_cursor）にはキャッシュした画面寸法を使う。
+/// デスクトップスコープのクリックでは pid/window_id がなく `screenshot_w == 0` になる。
+/// `get_desktop_state` が実際の画面ピクセルで撮影するため、この場合は画面寸法を使う。
+///
+/// 必要な寸法が得られないときは案内メッセージ付き
+/// の `Err` を返す。変換していない正規化座標を
+/// 黙って通して別の位置をクリックする事態を防ぎ、
+/// 呼び出し元からモデルにエラーを提示できる。
 pub fn denormalize_args(
     tool: &str,
     args: &mut Value,
@@ -122,6 +178,11 @@ pub fn denormalize_args(
     // window screenshot size. If no zoom cache exists, return an error.
     // parallel_mouse_drag does not support from_zoom — skip this block
     // so its nested handler below is always reached.
+    // from_zoom はウィンドウ内でなく拡大画像の座標である。
+    // ウィンドウ画像に代えてキャッシュ内の拡大画像の寸法から
+    // ピクセル座標に戻し、キャッシュがなければエラーとする。
+    // parallel_mouse_drag は from_zoom 非対応なので、
+    // この分岐を通らず、必ず後の入れ子用ハンドラーに渡す。
     if tool != "parallel_mouse_drag"
         && args
             .get("from_zoom")
@@ -139,6 +200,7 @@ pub fn denormalize_args(
             }
         } else {
             // Only error when the tool actually carries coordinate fields.
+            // 実際に座標フィールドを持つツールの場合だけエラーにする。
             let has_coords = input_coord_fields(tool)
                 .iter()
                 .any(|&(f, _, _)| args.get(f).and_then(|v| v.as_f64()).is_some());
@@ -154,6 +216,7 @@ pub fn denormalize_args(
     let screen = screen_size();
     for &(field, is_x, screen_basis) in input_coord_fields(tool) {
         // Skip fields the caller didn't provide (e.g. element_index addressing).
+        // element_index で指定する場合など、呼び出し元が渡さなかったフィールドは処理しない。
         if args.get(field).and_then(|v| v.as_f64()).is_none() {
             continue;
         }
@@ -201,6 +264,9 @@ pub fn denormalize_args(
     // parallel_mouse_drag: coordinates are nested inside drags[].{path, from_x,
     // from_y, to_x, to_y, x_from, x_to}. Each drag item has its own window_id,
     // so we look up per-item size from SIZE_CACHE.
+    // parallel_mouse_drag の座標は drags[].{path, from_x, from_y,
+    // to_x, to_y, x_from, x_to} に入っている。各ドラッグ項目には
+    // 独自の window_id があるため、SIZE_CACHE の寸法も項目ごとに引く。
     if tool == "parallel_mouse_drag" {
         if let Some(drags) = args.get_mut("drags").and_then(|v| v.as_array_mut()) {
             let scale = coordinate_scale();
@@ -217,6 +283,7 @@ pub fn denormalize_args(
                     }
                 };
                 // from_x/from_y/to_x/to_y + fn domain bounds x_from/x_to
+                // from_x/from_y/to_x/to_y と、関数の定義域の端点 x_from/x_to
                 for (field, is_x) in &[
                     ("from_x", true),
                     ("from_y", false),
@@ -297,6 +364,10 @@ fn denormalize_verify_state_bounds(
 /// Extract the downscaled screenshot size a `get_window_state` reported
 /// (`structuredContent.screenshot_width/height`) — the basis for normalizing
 /// this window's coordinates. Returns `None` if absent.
+///
+/// `get_window_state` が報告した縮小後のスクリーンショット寸法
+/// （`structuredContent.screenshot_width/height`）を取得する。
+/// ウィンドウ内の座標を正規化する基準で、省略時は `None` を返す。
 pub fn extract_screenshot_size(result: &ToolResult) -> Option<(u32, u32)> {
     let sc = result.structured_content.as_ref()?;
     let w = sc.get("screenshot_width").and_then(|v| v.as_u64())? as u32;
@@ -310,6 +381,13 @@ pub fn extract_screenshot_size(result: &ToolResult) -> Option<(u32, u32)> {
 /// giving the model contradictory coordinate information. The model is now
 /// guided to use 0–1000 coordinates purely through tool schema descriptions
 /// and MCP instructions; query results are returned unmodified.
+///
+/// 正規化モードでも処理しない。以前はモデルに 0～1000 の
+/// 範囲を示すため `screenshot_width/height` を 1000 に
+/// 書き換えたが、ピクセル単位の `elements[].frame`
+/// や `screen_width/height` と矛盾してしまった。現在は
+/// ツールスキーマの説明と MCP の指示だけで 0～1000 の
+/// 座標を案内し、問い合わせ結果はそのまま返す。
 pub fn normalize_result(_tool: &str, _result: &mut ToolResult) {}
 
 /// Rewrite coordinate-field descriptions in a `tools/list` payload from pixel
@@ -319,6 +397,14 @@ pub fn normalize_result(_tool: &str, _result: &mut ToolResult) {}
 /// are rewritten, so the docs match behavior (move_cursor uses the screen basis,
 /// the rest window-local). Uses the configured full-scale so the wording tracks
 /// `CUA_DRIVER_RS_COORDINATE_SCALE`.
+///
+/// `tools/list` 内の座標フィールドの説明を、
+/// ピクセル指定から 0～`scale` の正規化座標指定に書き換える。
+/// 呼び出し元が正規化モードのときだけ実行する。対象は実際に
+/// 変換するフィールドだけで、`denormalize_args` と同じ表を
+/// 使う（click/double_click/right_click/drag/zoom/move_cursor）。move_cursor は
+/// 画面基準、その他はウィンドウ内基準という実際の挙動に説明を合わせ、
+/// 範囲の上限には設定値 `CUA_DRIVER_RS_COORDINATE_SCALE` を反映する。
 pub fn rewrite_coord_desc(tools_list: &mut Value) {
     let scale = coordinate_scale() as u64;
     let tools = match tools_list.get_mut("tools").and_then(|t| t.as_array_mut()) {
@@ -332,6 +418,7 @@ pub fn rewrite_coord_desc(tools_list: &mut Value) {
         };
         let fields = input_coord_fields(&name);
         // Per-field coordinate descriptions — only for tools with coord fields.
+        // 座標フィールドを持つツールだけ、各フィールドの座標の説明を処理する。
         if !fields.is_empty() {
             let schema_key = if tool.get("inputSchema").is_some() {
                 "inputSchema"
@@ -350,6 +437,11 @@ pub fn rewrite_coord_desc(tools_list: &mut Value) {
                         // left undescribed (e.g. move_cursor's bare x/y). This runs
                         // only when `normalized` is set, so pixel mode is untouched.
                         // move_cursor is screen-space; the rest are window-local.
+                        // 無条件に挿入する。上流のスキーマに説明がなくても
+                        // （move_cursor の x/y など）、正規化モードでは 0～`scale` の
+                        // 値であることをモデルに必ず伝える。`normalized` が有効な場合
+                        // にだけ実行するため、ピクセルモードには影響しない。
+                        // move_cursor は画面座標、それ以外はウィンドウ内座標を使う。
                         let basis = if screen_basis { "screen" } else { "window" };
                         let desc = if is_x {
                             format!("X coordinate, 0–{scale} normalized to {basis} width (top-left origin).")
@@ -361,6 +453,8 @@ pub fn rewrite_coord_desc(tools_list: &mut Value) {
                 }
                 // from_zoom: rewrite to say "normalized" instead of "pixel"
                 // so the model sends 0–scale coords for zoom-image clicks too.
+                // from_zoom の説明では「pixel」を「normalized」に変え、拡大画像上を
+                // クリックする場合もモデルが 0～scale の座標を送るようにする。
                 if let Some(fobj) = props.get_mut("from_zoom").and_then(|f| f.as_object_mut()) {
                     fobj.insert(
                         "description".to_string(),
@@ -373,6 +467,7 @@ pub fn rewrite_coord_desc(tools_list: &mut Value) {
                 }
             }
         } // end if !fields.is_empty()
+          // if !fields.is_empty() の終わり
         if name == "verify_state" {
             rewrite_verify_state_bounds(tool, scale);
         }
@@ -381,6 +476,8 @@ pub fn rewrite_coord_desc(tools_list: &mut Value) {
         }
         // Top-level description: replace pixel-coordinate phrasing with
         // normalized wording. Multiple variants exist across platforms.
+        // ツール自体の説明にあるピクセル座標の表現を正規化座標に
+        // 書き換える。元の表現はプラットフォームによって異なる。
         if let Some(desc) = tool.get("description").and_then(|d| d.as_str()) {
             let norm = format!("0–{scale} normalized coordinates (top-left origin)");
             let mut d = desc.to_string();
@@ -401,6 +498,9 @@ pub fn rewrite_coord_desc(tools_list: &mut Value) {
             // Clean up redundant phrases left after replacement.
             // "...normalized coordinates (top-left origin) — the same space
             //  get_window_state returns. Top-left origin of the target's window."
+            // 置換後に残る重複表現を整理する。例として「...normalized
+            // coordinates (top-left origin) — the same space get_window_state
+            // returns. Top-left origin of the target's window.」がある。
             for redundant in &[
                 " — the same space get_window_state returns. Top-left origin of the target's window.",
                 " — the same space get_window_state returns.",
@@ -413,6 +513,7 @@ pub fn rewrite_coord_desc(tools_list: &mut Value) {
                 }
             }
             // "same pixel space as the screenshot" → "0–N normalized space"
+            // 「same pixel space as the screenshot」を「0–N normalized space」に置き換える。
             if d.contains("same pixel space") {
                 d = d.replace(
                     "same pixel space as the screenshot",
@@ -421,6 +522,7 @@ pub fn rewrite_coord_desc(tools_list: &mut Value) {
                 changed = true;
             }
             // "Prefer element_index over pixel coordinates" → normalized
+            // 「Prefer element_index over pixel coordinates」を正規化座標向けに書き換える。
             if d.contains("over pixel coordinates") {
                 d = d.replace(
                     "over pixel coordinates",
@@ -429,11 +531,13 @@ pub fn rewrite_coord_desc(tools_list: &mut Value) {
                 changed = true;
             }
             // "image-pixel -> screen-point" (macOS right_click)
+            // macOS の right_click にある「image-pixel -> screen-point」。
             if d.contains("image-pixel") {
                 d = d.replace("image-pixel", &format!("0–{scale}-normalized"));
                 changed = true;
             }
             // "zoom-image pixel coordinates" (macOS click from_zoom description)
+            // macOS の click の from_zoom 説明にある「zoom-image pixel coordinates」。
             if d.contains("zoom-image pixel coordinates") {
                 d = d.replace(
                     "zoom-image pixel coordinates",
@@ -442,11 +546,13 @@ pub fn rewrite_coord_desc(tools_list: &mut Value) {
                 changed = true;
             }
             // "true screen pixels" (get_desktop_state)
+            // get_desktop_state にある「true screen pixels」。
             if d.contains("true screen pixels") {
                 d = d.replace("true screen pixels", &norm);
                 changed = true;
             }
             // "screen-absolute pixel" (get_desktop_state)
+            // get_desktop_state にある「screen-absolute pixel」。
             if d.contains("screen-absolute pixel") {
                 d = d.replace("screen-absolute pixel", &format!("0–{scale} normalized"));
                 changed = true;
@@ -514,17 +620,28 @@ fn rewrite_browser_coordinate_guidance(tool: &mut Value) {
 // This global is only the *default* that `ToolRegistry::new()` copies into that
 // field, seeded once at startup from env/config (mirrors `CLAUDE_CODE_COMPAT`).
 // It is never the value `invoke` consults.
+// ── 座標系の既定値（起動時に設定） ──
+//
+// 実行中の切り替えは `ToolRegistry` のフィールドで管理し、`invoke` と `tools_list` が
+// それを読む。テストではグローバル状態と競合せず、レジストリごとに
+// 切り替えられる。このグローバル値は `ToolRegistry::new()` がフィールドに
+// コピーする*既定値*にすぎず、起動時に一度だけ環境または設定から初期化する
+// （`CLAUDE_CODE_COMPAT` と同じ方式）。`invoke` がこの値を参照することはない。
 
 static DEFAULT_NORMALIZED: AtomicBool = AtomicBool::new(false);
 static DEFAULT_NORMALIZED_SET: AtomicBool = AtomicBool::new(false);
 
 /// Seed the process-wide default coordinate mode (called once at startup).
+///
+/// プロセス全体の既定の座標モードを設定する。起動時に一度だけ呼ぶ。
 pub fn set_default_normalized(on: bool) {
     DEFAULT_NORMALIZED.store(on, Ordering::Relaxed);
     DEFAULT_NORMALIZED_SET.store(true, Ordering::Relaxed);
 }
 
 /// The default coordinate mode new registries inherit.
+///
+/// 新しく作るレジストリが引き継ぐ既定の座標モード。
 pub fn default_normalized() -> bool {
     if DEFAULT_NORMALIZED_SET.load(Ordering::Relaxed) {
         return DEFAULT_NORMALIZED.load(Ordering::Relaxed);
@@ -537,11 +654,20 @@ pub fn default_normalized() -> bool {
 /// `mobile_use` uses 999). Seeded once at startup from
 /// `CUA_DRIVER_RS_COORDINATE_SCALE`; default 1000. Stored as an integer because
 /// normalization scales are whole numbers in practice.
+///
+/// 正規化の最大値。1000×1000 の「1000」に当たる。
+/// 手引きによって 999 と 1000 が混在するため設定可能とする
+/// （Qwen の `computer_use` は 1000、`mobile_use` は 999）。
+/// 起動時に一度だけ `CUA_DRIVER_RS_COORDINATE_SCALE` で設定し、
+/// 既定は 1000。実際の正規化の最大値は整数なので、整数として保持する。
 static COORDINATE_SCALE: AtomicU64 = AtomicU64::new(1000);
 static COORDINATE_SCALE_SET: AtomicBool = AtomicBool::new(false);
 
 /// Seed the normalization full-scale (called once at startup). 0 is rejected
 /// (it would divide by zero) and falls back to 1000.
+///
+/// 正規化の最大値を起動時に一度設定する。0 を
+/// 指定するとゼロ除算になるため採用せず、1000 に戻す。
 pub fn set_coordinate_scale(scale: u32) {
     let s = if scale == 0 { 1000 } else { scale };
     COORDINATE_SCALE.store(s as u64, Ordering::Relaxed);
@@ -549,6 +675,8 @@ pub fn set_coordinate_scale(scale: u32) {
 }
 
 /// The active normalization full-scale, as f64 for the conversion math.
+///
+/// 現在の正規化の最大値。座標変換の計算に使う f64 として返す。
 pub fn coordinate_scale() -> f64 {
     if COORDINATE_SCALE_SET.load(Ordering::Relaxed) {
         return COORDINATE_SCALE.load(Ordering::Relaxed) as f64;
@@ -564,6 +692,10 @@ pub fn coordinate_scale() -> f64 {
 //
 // Cross-call window state is isolated by the runtime scope installed at the
 // canonical registry boundary. The fallback scope covers direct unit helpers.
+// ── ウィンドウ別の寸法キャッシュ ──
+//
+// 呼び出しをまたいで保持するウィンドウ状態は、共通のレジストリ境界で設定した
+// ランタイムスコープごとに分離する。直接使う単体テスト用の補助処理には既定のスコープがある。
 
 fn runtime_scope() -> String {
     crate::tool::current_dispatch_runtime_scope().unwrap_or_else(|| "legacy".to_owned())
@@ -572,6 +704,10 @@ fn runtime_scope() -> String {
 /// Per-(pid, window_id) screenshot-size cache. Keyed on window_id (not pid
 /// alone like the platform `resize_registry`) so multiple windows of the same
 /// process don't clobber each other's basis.
+///
+/// (pid, window_id) ごとにスクリーンショットの寸法を保持する。
+/// プラットフォームの `resize_registry` のように pid だけをキーにすると、
+/// 同じプロセスの複数ウィンドウが互いの基準寸法を上書きするため、window_id も使う。
 static SIZE_CACHE: OnceLock<Mutex<HashMap<(String, i64, u64), (u32, u32)>>> = OnceLock::new();
 
 fn size_cache() -> &'static Mutex<HashMap<(String, i64, u64), (u32, u32)>> {
@@ -580,6 +716,9 @@ fn size_cache() -> &'static Mutex<HashMap<(String, i64, u64), (u32, u32)>> {
 
 /// Cache the screenshot size for a (pid, window_id) so coordinate tools can
 /// resolve the normalization basis without re-capturing.
+///
+/// (pid, window_id) のスクリーンショット寸法をキャッシュし、
+/// 座標ツールが改めて撮影せずに正規化の基準を特定できるようにする。
 pub fn put_size(pid: i64, window_id: u64, w: u32, h: u32) {
     if let Ok(mut cache) = size_cache().lock() {
         cache.insert((runtime_scope(), pid, window_id), (w, h));
@@ -587,6 +726,8 @@ pub fn put_size(pid: i64, window_id: u64, w: u32, h: u32) {
 }
 
 /// Look up the cached screenshot size for a (pid, window_id).
+///
+/// (pid, window_id) のスクリーンショット寸法をキャッシュから取得する。
 pub fn get_size(pid: i64, window_id: u64) -> Option<(u32, u32)> {
     size_cache()
         .lock()
@@ -598,6 +739,10 @@ pub fn get_size(pid: i64, window_id: u64) -> Option<(u32, u32)> {
 /// Ingest the screenshot size from a `get_window_state` result into the cache,
 /// keyed by the call's (pid, window_id). `window_id` defaults to 0 when absent
 /// so the same fallback key is used on lookup.
+///
+/// `get_window_state` の結果に含まれるスクリーンショット寸法を、
+/// 呼び出し時の (pid, window_id) をキーにしてキャッシュする。
+/// `window_id` の省略時は 0 とし、検索時にも同じ既定のキーを使う。
 pub fn ingest_window_size(tool: &str, args: &Value, result: &ToolResult) {
     if tool != "get_window_state" {
         return;
@@ -610,10 +755,15 @@ pub fn ingest_window_size(tool: &str, args: &Value, result: &ToolResult) {
 }
 
 // ── Screen-size cache (for move_cursor, which is screen-space) ────────────────
+// ── 画面寸法のキャッシュ（画面座標を使う move_cursor 用） ──
 
 /// Logical screen size (from `get_screen_size`) — the basis for move_cursor's
 /// screen-space coordinates. The agent cursor overlay operates in CGEvent screen
 /// points (logical), not physical pixels.
+///
+/// `get_screen_size` から得た論理画面サイズ。move_cursor の
+/// 画面座標の基準となる。エージェントカーソルのオーバーレイは、
+/// 物理ピクセルでなく CGEvent の論理画面ポイントを使う。
 static SCREEN_SIZE: OnceLock<Mutex<HashMap<String, (u32, u32)>>> = OnceLock::new();
 
 fn screen_cache() -> &'static Mutex<HashMap<String, (u32, u32)>> {
@@ -621,6 +771,8 @@ fn screen_cache() -> &'static Mutex<HashMap<String, (u32, u32)>> {
 }
 
 /// Cache the logical screen size for normalizing move_cursor coordinates.
+///
+/// move_cursor の座標を正規化するため、論理画面サイズをキャッシュする。
 pub fn put_screen_size(w: u32, h: u32) {
     if let Ok(mut c) = screen_cache().lock() {
         c.insert(runtime_scope(), (w, h));
@@ -628,11 +780,14 @@ pub fn put_screen_size(w: u32, h: u32) {
 }
 
 /// The cached logical screen size, if a `get_screen_size` has been seen.
+///
+/// `get_screen_size` の結果をすでに受け取っていれば、その論理画面サイズをキャッシュから返す。
 pub fn screen_size() -> Option<(u32, u32)> {
     screen_cache().lock().ok()?.get(&runtime_scope()).copied()
 }
 
 // ── Desktop screenshot-size cache (for desktop-scope clicks) ────────────────
+// ── デスクトップ画像の寸法キャッシュ（デスクトップスコープのクリック用） ──
 
 /// Physical screenshot size (from `get_desktop_state`) — the basis for
 /// desktop-scope click/scroll coordinates. The model reasons over the full-
@@ -640,6 +795,13 @@ pub fn screen_size() -> Option<(u32, u32)> {
 /// physical pixels. Separate from `SCREEN_SIZE` (logical points) because
 /// move_cursor operates in screen points while desktop-scope clicks operate
 /// in screenshot pixels.
+///
+/// `get_desktop_state` から得た物理スクリーンショット寸法。
+/// デスクトップスコープでクリックやスクロールを行う場合の座標基準である。
+/// モデルは画面全体をネイティブ解像度で収めた PNG から判断するため、
+/// 0～1000 を物理ピクセルに変換する必要がある。move_cursor は
+/// 画面ポイント、デスクトップ上のクリックは画像ピクセルを
+/// 使うため、論理ポイントの `SCREEN_SIZE` とは別に保管する。
 static DESKTOP_SCREENSHOT_SIZE: OnceLock<Mutex<HashMap<String, (u32, u32)>>> = OnceLock::new();
 
 fn desktop_screenshot_cache() -> &'static Mutex<HashMap<String, (u32, u32)>> {
@@ -647,6 +809,8 @@ fn desktop_screenshot_cache() -> &'static Mutex<HashMap<String, (u32, u32)>> {
 }
 
 /// Cache the desktop screenshot size (physical pixels) for desktop-scope coords.
+///
+/// デスクトップスコープの座標変換用に、デスクトップ画像の寸法を物理ピクセル単位でキャッシュする。
 pub fn put_desktop_screenshot_size(w: u32, h: u32) {
     if let Ok(mut c) = desktop_screenshot_cache().lock() {
         c.insert(runtime_scope(), (w, h));
@@ -654,6 +818,8 @@ pub fn put_desktop_screenshot_size(w: u32, h: u32) {
 }
 
 /// The cached desktop screenshot size, if a `get_desktop_state` has been seen.
+///
+/// `get_desktop_state` の結果をすでに受け取っていれば、そのデスクトップ画像の寸法をキャッシュから返す。
 pub fn desktop_screenshot_size() -> Option<(u32, u32)> {
     desktop_screenshot_cache()
         .lock()
@@ -665,6 +831,10 @@ pub fn desktop_screenshot_size() -> Option<(u32, u32)> {
 /// Ingest screen/desktop sizes from tool results into the appropriate caches.
 /// `get_screen_size` → logical points (for move_cursor).
 /// `get_desktop_state` → physical screenshot pixels (for desktop-scope clicks).
+///
+/// ツールの結果から画面とデスクトップの寸法をそれぞれのキャッシュに
+/// 取り込む。`get_screen_size` は move_cursor 用の論理ポイント、
+/// `get_desktop_state` はデスクトップ上のクリック用の物理画像ピクセルを返す。
 pub fn ingest_screen_size(tool: &str, result: &ToolResult) {
     if tool != "get_screen_size" && tool != "get_desktop_state" {
         return;
@@ -687,10 +857,15 @@ pub fn ingest_screen_size(tool: &str, result: &ToolResult) {
 }
 
 // ── Zoom-image size cache (for from_zoom click denormalization) ─────────────
+// ── 拡大画像の寸法キャッシュ（from_zoom のクリックをピクセル座標に戻す際に使用） ──
 
 /// Per-pid zoom-image size cache. Keyed on pid alone (matching the platform
 /// `ZoomRegistry`). Written by `ingest_zoom_size` after a `zoom` call,
 /// read by `denormalize_args` when `from_zoom=true`.
+///
+/// プラットフォームの `ZoomRegistry` に合わせ、pid だけで拡大画像の
+/// 寸法を引く。`zoom` 呼び出し後に `ingest_zoom_size` が書き込み、
+/// `from_zoom=true` のときに `denormalize_args` が参照する。
 static ZOOM_SIZE_CACHE: OnceLock<Mutex<HashMap<(String, i64), (u32, u32)>>> = OnceLock::new();
 
 fn zoom_size_cache() -> &'static Mutex<HashMap<(String, i64), (u32, u32)>> {
@@ -713,6 +888,9 @@ pub fn get_zoom_size(pid: i64) -> Option<(u32, u32)> {
 
 /// Ingest the zoom image size from a `zoom` result into the cache so that
 /// subsequent `from_zoom=true` clicks can denormalize against it.
+///
+/// `zoom` の結果に含まれる拡大画像の寸法をキャッシュし、その後の `from_zoom=true` の
+/// クリックでこの寸法を基準にピクセル座標へ戻せるようにする。
 pub fn ingest_zoom_size(tool: &str, args: &Value, result: &ToolResult) {
     if tool != "zoom" {
         return;
@@ -728,6 +906,7 @@ pub fn ingest_zoom_size(tool: &str, args: &Value, result: &ToolResult) {
 }
 
 // ── Tests ───────────────────────────────────────────────────────────────────
+// ── テスト ──
 
 #[cfg(test)]
 mod tests {
@@ -735,10 +914,12 @@ mod tests {
     use serde_json::json;
 
     // ---- scalar conversion ----
+    // ---- スカラー値の変換 ----
 
     #[test]
     fn norm_to_px_maps_midpoint() {
         // 500/1000 of an 800px-wide image = 400px
+        // 幅 800 px の画像の 500/1000 = 400 px
         assert_eq!(norm_to_px(500.0, 800, 1000.0), 400.0);
     }
 
@@ -751,6 +932,7 @@ mod tests {
     #[test]
     fn norm_to_px_rounds_to_nearest() {
         // 333/1000 of 800 = 266.4 → 266
+        // 800 の 333/1000 は 266.4 なので、結果は 266。
         assert_eq!(norm_to_px(333.0, 800, 1000.0), 266.0);
     }
 
@@ -763,8 +945,10 @@ mod tests {
     #[test]
     fn norm_to_px_respects_custom_scale() {
         // Full-scale 999 → dim (mobile_use cookbook convention).
+        // 最大値が 999 なら dim に対応する（mobile_use の手引きの規約）。
         assert_eq!(norm_to_px(999.0, 800, 999.0), 800.0);
         // Same input under different scales lands differently: 999/1000*800 = 799.2 → 799
+        // 同じ入力でも最大値によって結果が変わる。999/1000*800 = 799.2 → 799。
         assert_eq!(norm_to_px(999.0, 800, 1000.0), 799.0);
     }
 
@@ -774,6 +958,7 @@ mod tests {
     }
 
     // ---- args field mapping (x uses width, y uses height) ----
+    // ---- 入力フィールドの対応（x は幅、y は高さを使う） ----
 
     #[test]
     fn denormalize_click_uses_width_for_x_height_for_y() {
@@ -794,6 +979,7 @@ mod tests {
     }
 
     // ---- exclusions / passthrough ----
+    // ---- 変換の対象外・そのまま通す値 ----
 
     #[test]
     fn denormalize_from_zoom_uses_zoom_cache_when_available() {
@@ -833,6 +1019,7 @@ mod tests {
     #[test]
     fn denormalize_leaves_non_coord_tools_untouched() {
         // scroll without x/y (keystroke path) — no coords to convert.
+        // x/y を指定しない scroll（キー入力経路）には、変換すべき座標がない。
         let mut args = json!({ "direction": "down", "pid": 1 });
         denormalize_args("scroll", &mut args, 800, 600).unwrap();
         assert_eq!(args, json!({ "direction": "down", "pid": 1 }));
@@ -841,6 +1028,7 @@ mod tests {
     #[test]
     fn denormalize_scroll_converts_xy_when_present() {
         // scroll with x/y (pixel-wheel path) — coords are window-local.
+        // x/y を指定した scroll（ピクセル位置へのホイール入力）にはウィンドウ内座標を使う。
         let mut args =
             json!({ "pid": 1, "window_id": 2, "direction": "down", "x": 500.0, "y": 500.0 });
         denormalize_args("scroll", &mut args, 800, 600).unwrap();
@@ -859,6 +1047,7 @@ mod tests {
     #[test]
     fn denormalize_parallel_mouse_drag_converts_nested_coords() {
         // Each drag item uses its own (pid, window_id) for SIZE_CACHE lookup.
+        // SIZE_CACHE はドラッグ項目ごとの (pid, window_id) を使って参照する。
         put_size(990030, 1, 800, 600);
         put_size(990030, 2, 1024, 768);
         let mut args = json!({
@@ -878,20 +1067,24 @@ mod tests {
             ]
         });
         // screenshot_w/h args are ignored — per-item lookup used instead
+        // screenshot_w/h の引数は無視し、項目ごとに寸法を引く。
         denormalize_args("parallel_mouse_drag", &mut args, 0, 0).unwrap();
         let d = args["drags"].as_array().unwrap();
         // Item 0 (window_id=1 → 800x600): from_x/to_x by width, from_y/to_y by height
+        // 項目 0（window_id=1 → 800x600）は幅で from_x/to_x、高さで from_y/to_y を換算する。
         assert_eq!(d[0]["from_x"], json!(0.0));
         assert_eq!(d[0]["from_y"], json!(0.0));
         assert_eq!(d[0]["to_x"], json!(800.0));
         assert_eq!(d[0]["to_y"], json!(600.0));
         // Item 1 (window_id=1 → 800x600): path points
+        // 項目 1（window_id=1 → 800x600）のパス上の点。
         let path = d[1]["path"].as_array().unwrap();
         assert_eq!(path[0][0], json!(400.0)); // 500/1000 * 800
         assert_eq!(path[0][1], json!(300.0)); // 500/1000 * 600
         assert_eq!(path[1][0], json!(800.0));
         assert_eq!(path[1][1], json!(0.0));
         // Item 2 (window_id=2 → 1024x768): fn domain x_from/x_to
+        // 項目 2（window_id=2 → 1024x768）の関数の定義域 x_from/x_to。
         assert_eq!(d[2]["x_from"], json!(0.0));
         assert_eq!(d[2]["x_to"], json!(512.0)); // 500/1000 * 1024
     }
@@ -906,6 +1099,7 @@ mod tests {
     #[test]
     fn denormalize_errors_when_window_cache_missing() {
         // screenshot_w=0 + has pid → window-scope without cache → error
+        // screenshot_w=0 で pid がある場合、ウィンドウスコープに必要なキャッシュがないのでエラー。
         let mut args = json!({ "pid": 42, "x": 500.0, "y": 500.0 });
         let err = denormalize_args("click", &mut args, 0, 0).unwrap_err();
         assert!(
@@ -918,9 +1112,13 @@ mod tests {
     fn denormalize_errors_when_screen_cache_missing() {
         // move_cursor with no screen size cached → error
         // Use a fresh args without touching any global cache
+        // 画面サイズがキャッシュされていない move_cursor はエラーに
+        // なる。グローバルキャッシュに触れず、新規の引数を使う。
         let mut args = json!({ "x": 500.0, "y": 500.0 });
         // Only test when screen cache is empty (other tests may populate it).
         // The core assertion: the error message guides to get_screen_size.
+        // 他のテストが値を設定することがあるため、画面キャッシュが空のときだけテストする。
+        // エラーメッセージが get_screen_size の使用を案内することを確認する。
         if screen_size().is_none() {
             let err = denormalize_args("move_cursor", &mut args, 0, 0).unwrap_err();
             assert!(err.contains("get_screen_size"), "{err}");
@@ -928,6 +1126,7 @@ mod tests {
     }
 
     // ---- output: size basis extraction + result normalization ----
+    // ---- 出力の基準寸法の取得と結果の正規化 ----
 
     #[test]
     fn extract_size_reads_screenshot_dims() {
@@ -949,6 +1148,8 @@ mod tests {
     fn normalize_result_is_noop() {
         // normalize_result no longer rewrites screenshot_width/height —
         // query results are returned unmodified.
+        // normalize_result は screenshot_width/height を
+        // 書き換えず、問い合わせ結果をそのまま返す。
         let mut r = ToolResult::text("ok")
             .with_structured(json!({ "screenshot_width": 800, "screenshot_height": 600 }));
         normalize_result("get_window_state", &mut r);
@@ -965,6 +1166,7 @@ mod tests {
     }
 
     // ---- tools/list description rewrite (function instruction) ----
+    // ---- tools/list の説明の書き換え（関数の指示） ----
 
     #[test]
     fn rewrite_changes_click_xy_descriptions_by_axis() {
@@ -991,8 +1193,10 @@ mod tests {
         assert!(yd.contains("0–1000"));
         assert!(yd.to_lowercase().contains("height"));
         // non-coord field untouched
+        // 座標以外のフィールドは元のまま。
         assert_eq!(props["pid"]["description"], json!("Target pid."));
         // top-level description's pixel wording rewritten too
+        // 最上位の説明にあるピクセル単位の表現も書き換える。
         let td = tl["tools"][0]["description"].as_str().unwrap();
         assert!(
             !td.contains("window-local screenshot pixels"),
@@ -1006,6 +1210,10 @@ mod tests {
         // not "window" — the basis the agent normalizes against differs.
         // The real upstream schema gives x/y NO description; normalized mode
         // must still INSERT one so the model knows the 0–1000 convention.
+        // move_cursor は画面座標を使う。モデルが正規化に使う基準が
+        // 違うため、説明には「window」ではなく「screen」と明記する。
+        // 上流の実際のスキーマでは x/y に説明がない。正規化モードでは、
+        // 0～1000 の規約がモデルに伝わるよう、説明を必ず追加する。
         let mut tl = json!({
             "tools": [{
                 "name": "move_cursor",
@@ -1032,6 +1240,8 @@ mod tests {
     fn rewrite_handles_daemon_snake_case_input_schema() {
         // The daemon list path (serve.rs) emits `input_schema` (snake_case),
         // not MCP's `inputSchema`. rewrite must reach both.
+        // デーモンの一覧取得経路（serve.rs）は、MCP の `inputSchema` では
+        // なくスネークケースの `input_schema` を出力する。書き換えは両方に適用する。
         let mut tl = json!({
             "tools": [{
                 "name": "click",
@@ -1054,6 +1264,9 @@ mod tests {
     // ---- global state: size cache + ingest + switch ----
     // Unique pid keys per test so the shared cache can't cross-contaminate
     // under cargo's parallel test runner.
+    // ---- グローバル状態（寸法キャッシュ・取り込み・切り替え） ---- Cargo は
+    // テストを並列で実行するため、テストごとに異なる pid を
+    // キーにして共有キャッシュが他のテストに影響しないようにする。
 
     #[test]
     fn size_cache_round_trip() {
@@ -1085,6 +1298,7 @@ mod tests {
     }
 
     // ---- desktop-scope ----
+    // ---- デスクトップスコープ ----
 
     #[test]
     fn ingest_zoom_size_caches_from_zoom_result() {
@@ -1115,6 +1329,7 @@ mod tests {
     #[test]
     fn denormalize_click_errors_window_scope_without_cache() {
         // pid present but no get_window_state yet → error
+        // pid はあるが get_window_state をまだ呼んでいないのでエラー。
         let mut args = json!({ "pid": 42, "x": 500.0, "y": 500.0 });
         let err = denormalize_args("click", &mut args, 0, 0).unwrap_err();
         assert!(err.contains("get_window_state"), "{err}");
@@ -1150,6 +1365,8 @@ mod tests {
     fn ingest_screen_size_from_get_desktop_state() {
         // Retina: get_desktop_state writes to desktop_screenshot cache (physical),
         // NOT to screen cache (logical).
+        // Retina では get_desktop_state が物理ピクセルの desktop_screenshot
+        // キャッシュに書き込む。論理ポイントの screen キャッシュは更新しない。
         let r = ToolResult::text("ok").with_structured(json!({
             "screen_width": 1920,
             "screen_height": 1080,
@@ -1168,5 +1385,6 @@ mod tests {
         ingest_screen_size("get_screen_size", &r);
         assert_eq!(screen_size(), Some((1920, 1080)));
         // desktop cache should not be touched
+        // デスクトップのキャッシュに変更がないことを確認する。
     }
 }

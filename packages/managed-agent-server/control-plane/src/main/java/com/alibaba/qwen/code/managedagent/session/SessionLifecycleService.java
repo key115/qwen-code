@@ -24,6 +24,10 @@ import java.util.Map;
  * back, with every other operation kind the shared table holds.
  * {@link SessionLifecycleCoordinator} delivers a close or a delete;
  * {@link TaskCancelCoordinator} a task cancel.
+ *
+ * 永続的な閉鎖・アーカイブ・削除操作を受理し、共有テーブルの他の全操作種別とともに読み戻す。
+ * 閉鎖・削除の配送は SessionLifecycleCoordinator、タスク取消の配送は TaskCancelCoordinator
+ * が担当する。
  */
 @Service
 public class SessionLifecycleService {
@@ -31,6 +35,8 @@ public class SessionLifecycleService {
 
     // The command names that archive and delete digests used before V17, so
     // a retry of an operation that V17 migrated still matches.
+    // V17 より前にアーカイブ・削除のダイジェストに使ったコマンド名。V17 で移行済みの操作の再試行も同じ
+    // ものとして照合できるようにする。
     private static final Map<OperationKind, String> DIGEST_NAMES = Map.of(
             OperationKind.CLOSE, "CLOSE_SESSION",
             OperationKind.ARCHIVE, "ARCHIVE_SESSION",
@@ -87,6 +93,7 @@ public class SessionLifecycleService {
 
     // The read-back shape is chosen by kind: a cwd change answers with its
     // own contract, every other kind with the command operation.
+    // 読み戻しの形式は種別で決まる。cwd 変更は独自の契約、それ以外はコマンド操作として応答する。
     public Object getPublicOperation(String tenantId, String actorId,
             String sessionId, String operationId) {
         OperationRecord operation = operation(tenantId, actorId, sessionId,
@@ -135,6 +142,7 @@ public class SessionLifecycleService {
 
     // The store's RUNNING/FAILED states surface with the W2 contract's
     // vocabulary; terminal refusal never retries.
+    // ストアの RUNNING／FAILED 状態を W2 契約の用語で公開する。確定的な拒否は再試行しない。
     private static String cwdStatus(String state) {
         return switch (state) {
             case "PENDING" -> "pending";
@@ -180,6 +188,7 @@ public class SessionLifecycleService {
 
     // A deleted Session's operations stay readable, so this does not hide
     // tombstones as the Session reads do.
+    // 削除済み Session の操作は引き続き読めるため、Session 読み取りと異なり削除済みを非表示にしない。
     private OperationRecord operation(String tenantId, String actorId,
             String sessionId, String operationId) {
         if (operationId.length() > 64) {
@@ -195,6 +204,7 @@ public class SessionLifecycleService {
     }
 
     // Another actor's key is another request, so it never replays this one.
+    // 別の操作主体のキーは別要求を表す。この要求の結果を再生することはない。
     private String actorDigest(String actorId) {
         return actorId == null ? ""
                 : digests.digest(Map.of("actorId", actorId));

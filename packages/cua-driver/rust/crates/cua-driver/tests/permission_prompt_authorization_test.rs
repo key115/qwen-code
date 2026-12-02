@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT
 
 //! Cross-platform socket proof for protected operating-system permission UI.
+//!
+//! OS が保護する権限確認画面について、複数の
+//! プラットフォームでソケット経由の動作を検証する。
 
 use cua_driver_testkit::RawDriver;
 

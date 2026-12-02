@@ -6,7 +6,7 @@ import org.junit.jupiter.api.Test;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
-/** Pure conversion coverage; this test does not exercise SQL admission. */
+/** Pure conversion coverage; this test does not exercise SQL admission. （変換処理だけのテスト。SQL 側での受け入れ判定は検証しない。） */
 class CsiNativeToolResultProofTest {
     private static final ObjectMapper JSON = new ObjectMapper();
 

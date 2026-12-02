@@ -30,6 +30,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * Replays the language-neutral managed-extension-record/1 fixtures (H0b)
  * that the TypeScript module replays too. The fixtures were generated and
  * labelled by an implementation independent of both languages.
+ *
+ * TypeScript モジュールと同じ、言語に依存しない managed-extension-record/1 のフィクスチャ（H0b）
+ * を再生する。生成と正解ラベルの付与は両言語から独立した実装が行った。
  */
 class ManagedExtensionRecordContractTest {
     private static final ObjectMapper JSON = new ObjectMapper();
@@ -43,6 +46,7 @@ class ManagedExtensionRecordContractTest {
 
         assertEquals(List.of(), SCHEMAS.getSchema(schema).validate(fixtures()));
         // A case the validator accepts must satisfy the schema as well.
+        // バリデーターが受理するケースはスキーマにも適合する必要がある。
         List<String> wrong = new ArrayList<>();
         for (Map.Entry<String, String[]> list : Map.of(
                 "grantCases", new String[] {"grant", "operationGrant"},
@@ -98,6 +102,7 @@ class ManagedExtensionRecordContractTest {
         }
 
         // Whole JSON nodes, so 1.0 or a reordered list cannot pass.
+        // JSON ノード全体を比較し、1.0 への変更やリストの並べ替えを見逃さない。
         assertEquals(JSON.readTree("1"), fixtures.required("contractVersion"));
         assertEquals(JSON.valueToTree(ManagedExtensionRecords.DOMAINS),
                 fixtures.required("domains"));

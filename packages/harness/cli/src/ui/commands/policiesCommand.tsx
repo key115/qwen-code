@@ -83,6 +83,7 @@ export const policiesCommand: SlashCommand = {
   isSafeConcurrent: true,
   autoExecute: true,
   // Default action: open the interactive permission manager
+  // 既定では対話式の権限管理画面を開く。
   action: listPoliciesCommand.action,
   subCommands: [listPoliciesCommand],
 };

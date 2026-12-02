@@ -49,6 +49,7 @@ function localCommandResult(text: string): GoalLocalCommandResult {
 }
 
 // ── Formatting helpers ──────────────────────────────────────────────────────
+// 表示の整形用の補助関数
 
 function formatTime(seconds: number): string {
   if (seconds < 60) return `${seconds}s`;
@@ -72,11 +73,13 @@ function goalTurnsProgress(
 }
 
 // ── Argument parsing ────────────────────────────────────────────────────────
+// 引数の解析
 
 function parseSetArgs(raw: string): {
   objective: string;
   maxTurns?: number;
   /** Set when --turns was given but its value is not a positive integer. */
+  // --turns の値が正の整数でない場合に設定する。
   invalidTurnsValue?: string;
 } {
   const turnsMatch = raw.match(/--turns\s+(\S+)/);
@@ -103,10 +106,13 @@ function parseSetArgs(raw: string): {
 
   // Other --flags (e.g. shell commands pasted into the objective) are folded
   // into the objective text as-is; only --turns is parsed as a command flag.
+  // コマンドのフラグとして解析するのは --turns だけ。
+  // 目標文に貼り付けたシェルコマンドなど、他の --flags は目標文の一部としてそのまま扱う。
   return { objective: objective.trim(), maxTurns, invalidTurnsValue };
 }
 
 // ── Sub-command helpers ─────────────────────────────────────────────────────
+// サブコマンド用の補助関数
 
 function goalUnavailable(
   messageType: GoalMessageResult['messageType'] = 'error',
@@ -118,6 +124,7 @@ function goalUnavailable(
 }
 
 /** Goal tools appear/disappear with goal state; refresh the cached schema. */
+// 目標の状態によって使えるツールが変わるため、キャッシュしたスキーマを更新する。
 function invalidateGoalToolSchema(context: CommandContext): void {
   context.services.agentContext?.config
     ?.getToolRegistry()
@@ -125,6 +132,7 @@ function invalidateGoalToolSchema(context: CommandContext): void {
 }
 
 // ── Sub-command handlers ────────────────────────────────────────────────────
+// サブコマンドの処理
 
 async function handleSet(
   context: CommandContext,
@@ -136,6 +144,8 @@ async function handleSet(
   // Backward compat with the removed `set` subcommand: strip a leading
   // "set" token so "/goal set <obj>" keeps working; the objective text stays
   // identical to what the old dispatch produced.
+  // 削除済みの set サブコマンドとの互換性を保つ。
+  // 先頭に set があれば取り除き、/goal set <obj> で以前と同じ目標文を得られるようにする。
   let effectiveArgs = args;
   const legacySetMatch = args.match(/^set(?:\s+|$)/);
   if (legacySetMatch) {
@@ -174,6 +184,7 @@ async function handleSet(
     ).value;
 
     // Invalidate tool schema cache so goal tools become visible to the model.
+    // モデルから目標ツールが見えるよう、ツールスキーマのキャッシュを無効にする。
     invalidateGoalToolSchema(context);
 
     const maxTurnsLabel = goalMaxTurnsLabel(goal.maxTurns);
@@ -252,6 +263,7 @@ async function handleClear(
 
   if (cleared) {
     // Refresh the tool schema cache after the goal state change.
+    // 目標の状態が変わったらツールスキーマのキャッシュを更新する。
     invalidateGoalToolSchema(context);
   }
 
@@ -279,6 +291,9 @@ async function handlePause(
   // Refresh the tool schema cache after the goal state change. Goal tools
   // stay visible while paused so the model can resume via UpdateGoal
   // (status "active") when the user explicitly asks for it.
+  // 目標の状態変更後にツールスキーマのキャッシュを更新する。
+  // 一時停止中も目標ツールは表示する。
+  // ユーザーが明示的に再開を求めたとき、モデルが UpdateGoal の状態を "active" にして再開できるため。
   invalidateGoalToolSchema(context);
 
   return localCommandResult(
@@ -296,12 +311,14 @@ async function handleResume(
   const goal = manager.getGoal();
 
   // No goal at all → nothing to resume
+  // 目標が存在しないため、再開するものはない。
   if (!goal) {
     return messageResult('No paused goal to resume.');
   }
 
   // Goal is still active (e.g. user pressed Ctrl+C / Esc to interrupt) →
   // re-trigger execution without changing status.
+  // Ctrl+C や Esc で実行だけを中断し、目標がまだ有効な場合は、状態を変えずに実行を再開する。
   if (goal.status === GoalStatus.Active) {
     invalidateGoalToolSchema(context);
 
@@ -323,6 +340,9 @@ Continuing work...`,
   // Goal is paused (or blocked — UpdateGoal promises the user can revive a
   // blocked goal with /goal resume) → activate it. This is a user action, so
   // an exhausted turn budget is topped up with a fresh block.
+  // 一時停止中またはブロック中の目標を有効に戻す。
+  // ブロック中でも /goal resume で再開できることは UpdateGoal の仕様。
+  // ユーザー自身の操作なので、ターンの上限に達していれば新しい枠を補う。
   const activated = (
     await manager.activateAfterResume({
       grantFreshBudget: true,
@@ -338,6 +358,9 @@ Continuing work...`,
   // Skipped when the active permission mode excludes plan state; this entry
   // point bypasses the tool permission pipeline, so it consults the shared
   // plan-exclusion policy directly.
+  // プロセスの終了前に計画状態が有効であれば復元する。
+  // 現在の権限モードが計画状態を許可しない場合は復元しない。
+  // この入口ではツールの権限判定を経由しないため、計画を除外する共通方針を直接確認する。
   const resumedGoalForPlan = manager.getGoal();
   if (resumedGoalForPlan?.planWasActive) {
     const fullConfig = context.services.agentContext?.config;
@@ -363,6 +386,7 @@ Continuing work...`,
   }
 
   // Invalidate tool schema cache so goal tools become visible again.
+  // 目標ツールを再表示するため、ツールスキーマのキャッシュを無効にする。
   invalidateGoalToolSchema(context);
 
   const resumedGoal = manager.getGoal();
@@ -389,6 +413,7 @@ Continuing work...`,
 }
 
 // ── Command definition ──────────────────────────────────────────────────────
+// コマンドの定義
 
 export const goalCommand: SlashCommand = {
   name: 'goal',

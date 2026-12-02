@@ -40,9 +40,12 @@ public final class HostedMySqlIsolationExtension implements BeforeAllCallback {
             }
             // Foreign-key checks are connection-scoped; the toggle and every
             // truncate must use this same connection, before any context boots.
+            // 外部キー検査の設定は接続単位なので、その切り替えとすべての TRUNCATE に同じ接続を使い、
+            // コンテキストの起動前に実行する。
             try (var statement = connection.createStatement()) {
                 statement.execute("SET FOREIGN_KEY_CHECKS = 0");
                 // Restore failures must not replace the original truncate failure.
+                // 設定の復元が失敗しても、元の TRUNCATE の失敗を置き換えてはいけない。
                 try (AutoCloseable restoreForeignKeyChecks =
                         () -> statement.execute("SET FOREIGN_KEY_CHECKS = 1")) {
                     for (String table : tables) {

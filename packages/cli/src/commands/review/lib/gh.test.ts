@@ -9,6 +9,8 @@ import type { MockInstance } from 'vitest';
 
 // Mock execFileSync before gh.ts is loaded. vi.mock is hoisted by vitest
 // above all imports, so gh.ts sees the mock when it imports node:child_process.
+// gh.ts の読み込み前に execFileSync をモックする。
+// Vitest が vi.mock を全 import の前に移すため、gh.ts が node:child_process をインポートした時点でモックが見える。
 const mockExecFileSync = vi.hoisted(() => vi.fn());
 vi.mock('node:child_process', () => ({
   default: { execFileSync: mockExecFileSync },
@@ -32,6 +34,8 @@ import {
 // The spawn-env pins below read CLICOLOR_FORCE, so stub it to the value that
 // makes `env: ghEnv()` and `env: process.env` observably differ — otherwise
 // those pins go inert on a machine that already exports CLICOLOR_FORCE=0.
+// 下の子プロセス環境の検証は CLICOLOR_FORCE を見るので、ghEnv() と process.env の違いを観測できる値に固定する。
+// もともと0を設定しているマシンでも検証が無意味にならないようにする。
 beforeEach(() => {
   vi.stubEnv('CLICOLOR_FORCE', '1');
 });
@@ -44,16 +48,22 @@ afterEach(() => {
 // and every gh child gets GH_HOST from ghEnv(). These tests pin the pure
 // state machine; the spawn-level cells below pin that the env actually
 // reaches `execFileSync`.
+// サブコマンドが --host を渡し、ghEnv() がすべての gh 子プロセスに GH_HOST を設定することで、実装が接続先を決める。
+// ここでは状態遷移を、後のプロセス起動のテストではその環境が実際に execFileSync に届くことを確かめる。
 describe('setGhHost / ghEnv', () => {
   afterEach(() => setGhHost(undefined));
 
   it('inherits the parent env and adds no GH_HOST of its own by default', () => {
     const env = ghEnv();
     // Inherited keys survive — gh still needs PATH, HOME, its auth env.
+    // 継承した変数は残す。
+    // gh には PATH、HOME、認証用の環境変数が必要。
     expect(env['PATH']).toBe(process.env['PATH']);
     // Pass-through, not absence: an operator-exported GH_HOST must still reach
     // the child, so asserting `undefined` here would go red in a GHE shell
     // against correct code.
+    // 運用者が設定した GH_HOST はそのまま子に渡す。
+    // ここで undefined を期待すると、GHE 用のシェルで正しい実装も失敗する。
     expect(env['GH_HOST']).toBe(process.env['GH_HOST']);
   });
 
@@ -70,6 +80,12 @@ describe('setGhHost / ghEnv', () => {
     // JSON.parse sees `{` on a line of its own — a failure no strip-ANSI pass
     // can undo, and `ghRaw`'s diff bytes carry the escapes into the file that
     // is written back.
+    // gh は空でない GH_FORCE_TTY をすべて有効とみなし、0でも色を付けるのでキーを削除する。
+    // CLICOLOR_FORCE=1 は NO_COLOR より優先されるため0に固定する。
+    // 色の強制は見た目だけの違いではない。
+    // gh 2.97.0 で標準出力をパイプに渡すと、トークン間に SGR が入り、1行1値の JSON が複数行の整形出力になった。
+    // parseNdjson は波括弧だけの行を解析できず、後で ANSI を除いても行構造は戻らない。
+    // ghRaw の差分にはエスケープがバイトとして書き戻される。
     const savedForce = process.env['CLICOLOR_FORCE'];
     const savedTty = process.env['GH_FORCE_TTY'];
     process.env['CLICOLOR_FORCE'] = '1';
@@ -92,6 +108,8 @@ describe('setGhHost / ghEnv', () => {
     expect(env).toBeDefined();
     expect(env!['GH_HOST']).toBe('github.example.com');
     // Inherited keys survive — gh still needs PATH, HOME, its auth env.
+    // 継承した変数は残す。
+    // gh には PATH、HOME、認証用の環境変数が必要。
     expect(env!['PATH']).toBe(process.env['PATH']);
   });
 
@@ -100,6 +118,8 @@ describe('setGhHost / ghEnv', () => {
     expect(ghEnv()['GH_HOST']).toBe('ghe.internal:8443');
     // Reset means "adds no GH_HOST of its own", not "no env object": the
     // colour/TTY neutralising is unconditional, so ghEnv() always returns one.
+    // リセット時には GH_HOST を独自に加えない。
+    // 色と TTY の強制設定は常に無効化するため、ghEnv() は環境オブジェクト自体を返す。
     setGhHost('');
     expect(ghEnv()['GH_HOST']).toBe(process.env['GH_HOST']);
     setGhHost('ghe.internal');
@@ -113,11 +133,17 @@ describe('setGhHost / ghEnv', () => {
     expect(() => setGhHost('https://ghe.internal')).toThrow(/--host/);
     // The rejection is a TypeError — the subcommand handlers split usage
     // (exit 2) from fetch failure (exit 1) on exactly this class.
+    // 不正な指定では TypeError を投げる。
+    // サブコマンドはこの例外の型で、使い方の誤り（終了コード2）と取得失敗（終了コード1）を区別する。
     expect(() => setGhHost('bad host')).toThrow(TypeError);
     // Flag-shaped values are not hostnames (the weld interpolates unquoted).
+    // フラグと同じ形の値はホスト名として扱わない。
+    // コマンドを組み合わせる側では引用符なしで補間される。
     expect(() => setGhHost('--help')).toThrow(TypeError);
     // A non-empty all-whitespace value is an error, not a silent reset —
     // only ''/undefined mean "restore default".
+    // 空白文字だけが入った値はエラー。
+    // 既定に戻すのは空文字列か undefined の場合だけ。
     expect(() => setGhHost(' ')).toThrow(TypeError);
   });
 
@@ -138,8 +164,11 @@ describe('resolveGhHost precedence', () => {
       // env (that would retarget a write at github.com). It is returned as ''
       // so callers validating the raw flag via setGhHost see a real value and
       // the documented TypeError fires.
+      // 空白文字だけのフラグが環境の設定に暗黙で切り替わると、書き込み先が github.com に変わり得る。
+      // その場合は空文字列を返し、生のフラグを setGhHost で検証する呼び出し元で仕様どおり TypeError になるようにする。
       expect(resolveGhHost(' ')).toBe('');
       // Genuinely-absent input still inherits the env.
+      // 実際に指定がなければ環境の設定を継承する。
       expect(resolveGhHost(undefined)).toBe('env.example.com');
       expect(resolveGhHost('')).toBe('env.example.com');
     } finally {
@@ -152,6 +181,8 @@ describe('resolveGhHost precedence', () => {
     // Load-bearing for the gates: a GHE operator who exports GH_HOST and
     // reviews a github.com PR must resolve to github.com, or the matcher
     // exits 6 and the write-side gates bind the wrong host.
+    // GH_HOST を設定した GHE の運用者が github.com の PR を確認する場合、明示した github.com に解決されることが判定の前提。
+    // 違えば照合が終了コード6で失敗し、書き込み時の検査も別のホストを参照する。
     const savedGhHost = process.env['GH_HOST'];
     process.env['GH_HOST'] = 'ghe.example.com';
     try {
@@ -170,6 +201,9 @@ describe('parseNdjson (the paginated check-runs decode)', () => {
     // the raw `{check_runs:[…]}{check_runs:[…]}` that a plain `--paginate` would
     // concatenate and make `JSON.parse` throw on. (`gh api` has no `--slurp`;
     // one real head had 508 check runs, so the first-page-only read missed 478.)
+    // gh api に --paginate と配列要素を取り出す jq を渡すと、各ページに jq が適用され、各要素が1行の NDJSON として出る。
+    // 単独の --paginate はページごとのオブジェクトを連結して JSON.parse できない。
+    // gh api に --slurp はなく、実例では508件のうち最初のページしか読まずに478件を取りこぼした。
     expect(parseNdjson('{"name":"a"}\n{"name":"b"}\n{"name":"c"}')).toEqual([
       { name: 'a' },
       { name: 'b' },
@@ -181,6 +215,8 @@ describe('parseNdjson (the paginated check-runs decode)', () => {
     // A check-runs snapshot feeds CI classification, and silently dropping a
     // malformed line could hide a *failing* run — the fail-open the pagination
     // fix closed, reintroduced by lenient parsing. So the default throws.
+    // チェック実行の一覧から CI 状態を判定するため、不正な行を黙って捨てれば失敗した実行が見えなくなる。
+    // ページネーションで直した誤判定を緩い解析で再発させないよう、既定では例外を投げる。
     expect(() =>
       parseNdjson('{"name":"a"}\ngh version 2.x available\n{"name":"b"}'),
     ).toThrow();
@@ -189,6 +225,8 @@ describe('parseNdjson (the paginated check-runs decode)', () => {
   it('skips a non-JSON line only when explicitly non-strict', () => {
     // The opt-in for a caller that genuinely expects interleaved notices and
     // can tolerate a lost record — not the check-runs path.
+    // 通知の混入を想定し、レコードを失ってもよい呼び出し元だけが指定できる。
+    // チェック実行の取得には使わない。
     expect(
       parseNdjson('{"name":"a"}\ngh version 2.x available\n{"name":"b"}', {
         strict: false,
@@ -205,6 +243,7 @@ describe('parseNdjson (the paginated check-runs decode)', () => {
 // ---------------------------------------------------------------------------
 // Transient-error retry
 // ---------------------------------------------------------------------------
+// 一時エラー時の再試行。
 
 function ghError(stderr: string): Error & { stderr: string } {
   const err = new Error(`gh: ${stderr}`) as Error & { stderr: string };
@@ -218,6 +257,7 @@ describe('gh() transient-error retry', () => {
   beforeEach(() => {
     mockExecFileSync.mockReset();
     // Skip the real Atomics.wait delay so tests run instantly.
+    // 実際の Atomics.wait による待機を省き、テストをすぐに実行できるようにする。
     atomsWaitSpy = vi.spyOn(Atomics, 'wait').mockReturnValue('ok');
   });
 
@@ -261,7 +301,7 @@ describe('gh() transient-error retry', () => {
     expect(() => gh('api', 'repos/o/r/pulls/1')).toThrow(
       /server is currently unavailable/,
     );
-    expect(mockExecFileSync).toHaveBeenCalledTimes(3); // 1 initial + 2 retries
+    expect(mockExecFileSync).toHaveBeenCalledTimes(3); // 1 initial + 2 retries（初回1回と再試行2回。）
   });
 
   it('does not retry on non-transient errors (e.g. HTTP 404)', () => {
@@ -286,6 +326,7 @@ describe('gh() transient-error retry', () => {
 
     gh('api', 'test');
     // Atomics.wait called with 3000ms then 6000ms
+    // Atomics.wait は最初に3000ミリ秒、次に6000ミリ秒を指定して呼ばれる。
     expect(atomsWaitSpy).toHaveBeenCalledTimes(2);
     expect(atomsWaitSpy.mock.calls[0]![3]).toBe(3000);
     expect(atomsWaitSpy.mock.calls[1]![3]).toBe(6000);
@@ -302,6 +343,9 @@ describe('ghWithInputRetried() DOES retry (idempotent writes)', () => {
     // retried variant exists precisely so publish-assets' content-hashed PUTs
     // survive a proxy blip, and a regression rewiring it to the plain
     // execFileSync path must fail here.
+    // 下の ghWithInput の呼び出し1回の検証と対になる。
+    // 再試行版は、プロキシの一時障害があっても publish-assets が内容ハッシュで識別する PUT を完了できるようにするもの。
+    // 通常の execFileSync に戻ればこのテストで失敗する。
     mockExecFileSync
       .mockImplementationOnce(() => {
         throw ghError('Internal Server Error (HTTP 500)');
@@ -397,7 +441,7 @@ describe('ensureAuthenticated() transient retry', () => {
     expect(() => ensureAuthenticated()).toThrow(
       'gh CLI is not authenticated. Run `gh auth login` and retry.',
     );
-    expect(mockExecFileSync).toHaveBeenCalledTimes(2); // 1 initial + 1 retry
+    expect(mockExecFileSync).toHaveBeenCalledTimes(2); // 1 initial + 1 retry（初回1回と再試行1回。）
   });
 
   it('does not retry when gh is not installed (ENOENT)', () => {
@@ -410,7 +454,7 @@ describe('ensureAuthenticated() transient retry', () => {
     expect(() => ensureAuthenticated()).toThrow(
       'gh CLI is not authenticated. Run `gh auth login` and retry.',
     );
-    expect(mockExecFileSync).toHaveBeenCalledTimes(1); // no retry
+    expect(mockExecFileSync).toHaveBeenCalledTimes(1); // no retry（再試行しない。）
     expect(atomsWaitSpy).not.toHaveBeenCalled();
   });
 });
@@ -428,6 +472,8 @@ describe('ghRaw()', () => {
     // string here would make String.prototype.toString an identity call and
     // the decode would never run — a utf8 refactor would ship green while
     // corrupting the byte to U+FFFD.
+    // UTF-8 として不正な1バイト（Latin-1 の é、0xE9）を実際の Buffer に入れ、latin1 の復号で保持されることを確かめる。
+    // JS 文字列をモックに返すと toString は同じ文字列を返して復号を通らず、utf8 に変更して U+FFFD に化けてもテストが通ってしまう。
     mockExecFileSync.mockReturnValueOnce(
       Buffer.from(' line one\r\n é\r\n', 'latin1'),
     );
@@ -439,6 +485,8 @@ describe('ghRaw()', () => {
         encoding: 'buffer',
         // The spawn must hand over ghEnv(), not the raw parent env — that is
         // the delivery path for the colour/TTY neutralising.
+        // 子プロセスに ghEnv() の環境を渡してこそ、色や TTY の強制を無効にできる。
+        // 親の生の環境を使っていないことを確認する。
         env: expect.objectContaining({ CLICOLOR_FORCE: '0' }),
       }),
     );
@@ -456,6 +504,8 @@ describe('isOwnerRepo', () => {
     // 2018); owners cannot. Only the owner half carries the flag-shape ban —
     // pinning BOTH directions so a "simplify to one segment rule" mutation
     // goes red (real dash-prefixed repos must stay reviewable).
+    // GitHub の所有者名はハイフンで始められないが、リポジトリ名には実例がある（yezhaodan/-Git は2018年から存在）。
+    // 両方を同じ規則にまとめて有効な名前まで拒否する変更を検出するため、所有者とリポジトリをそれぞれ検証する。
     expect(isOwnerRepo('yezhaodan/-Git')).toBe(true);
     expect(isOwnerRepo('-evil/repo')).toBe(false);
     expect(isOwnerRepo('QwenLM/qwen-code')).toBe(true);
@@ -481,6 +531,8 @@ describe('ghRaw() transient retry (buffer stderr)', () => {
     // In bytes mode `err.stderr` is a Buffer, so the typed-stderr check in
     // isTransientGhError cannot fire — retry depends on the marker being in
     // err.message (Node embeds it there). Pin that the retry still fires.
+    // バイトモードでは err.stderr は Buffer なので isTransientGhError の文字列用チェックには一致しない。
+    // Node が err.message に入れる印で一時エラーと認識し、再試行できることを確かめる。
     const err = new Error(
       'gh: No server is currently available (HTTP 503)',
     ) as Error & { stderr: Buffer };
@@ -514,6 +566,11 @@ describe('ghApiAllNested() paginates, decodes, and fails closed', () => {
     // `gh` with no minimum-version gate, and `--slurp` is not available on every
     // gh this runs against. A refactor that dropped --paginate, projected a
     // single object (`.key` not `.key[]`), or switched the transport fails here.
+    // presubmit.test.ts はこのヘルパー全体をモックするため、実際の引数をここで検証する。
+    // CI 分類で最初のページしか見なかった問題の修正はこの引数にある。
+    // 生のページを連結する ghApiAll では解析できないため、--paginate とキー配下の各要素を取り出す --jq を使って NDJSON として読む。
+    // 呼び出し元の gh に最低バージョンを要求しておらず --slurp のない版もあるので、単純な置換はできない。
+    // ページ取得を外す、配列の要素でなく単一のオブジェクトを投影する、受け渡し方法を変える、といった変更を検出する。
     mockExecFileSync.mockReturnValueOnce('{"name":"a"}\n{"name":"b"}\n');
 
     const result = ghApiAllNested(
@@ -534,6 +591,8 @@ describe('ghApiAllNested() paginates, decodes, and fails closed', () => {
     );
     // One request per call: a silent second round-trip (e.g. an empty-result
     // fallback to an older-gh workaround) would double the CI-snapshot fetches.
+    // 1回の呼び出しにつきリクエストは1回。
+    // 空の結果で古い gh 用の回避策に切り替えるなど、裏でもう1回往復すると CI スナップショットの取得数が倍になる。
     expect(mockExecFileSync).toHaveBeenCalledTimes(1);
     expect(result).toEqual([{ name: 'a' }, { name: 'b' }]);
   });
@@ -542,6 +601,8 @@ describe('ghApiAllNested() paginates, decodes, and fails closed', () => {
     // The jq expression is templated on `key`, not hardcoded to check_runs: pin
     // a second key so a regression that bakes in the first call site's key
     // (silently mis-projecting other endpoints' nested arrays) goes red.
+    // jq 式は key から組み立てる。
+    // 最初の呼び出し元の check_runs を固定すると他のエンドポイントの配列を取り違えるので、2つ目のキーでも検証する。
     mockExecFileSync.mockReturnValueOnce('');
 
     ghApiAllNested('repos/o/r/actions/workflows', 'workflows');
@@ -559,6 +620,9 @@ describe('ghApiAllNested() paginates, decodes, and fails closed', () => {
     // (TRANSIENT_RE only covers the 5xx family, so it is not retried) would hand
     // classifyCi([], []) the no_checks/totalChecks:0 state the approve gate
     // exempts — the fail-open this file's pagination fix exists to close.
+    // ghApiAllNested は ghApiAll と違い、取得失敗を空配列にせず例外を投げる。
+    // 403 や401は5xx用の TRANSIENT_RE に該当せず再試行されない。
+    // ここで空配列を返すと classifyCi は no_checks、totalChecks:0 を返して承認条件の例外に入り、ページネーションの修正が防ぐべき見逃しを再発させる。
     mockExecFileSync.mockImplementationOnce(() => {
       throw ghError('Not Found (HTTP 404)');
     });
@@ -574,6 +638,9 @@ describe('ghApiAllNested() paginates, decodes, and fails closed', () => {
     // silently skip a non-JSON line — e.g. an interleaved `gh version …` upgrade
     // notice — hiding a failing check run. Blank lines are skipped
     // unconditionally, so the fixture is a non-blank, non-JSON *string* line.
+    // ghApiAllNested は厳密な解析を明示する。
+    // 緩くすると、混入した gh の更新通知など JSON でない行を読み飛ばして、失敗したチェックを見落とし得る。
+    // 空行は常に除外するので、空でない非 JSON 文字列を使う。
     mockExecFileSync.mockReturnValueOnce(
       '{"name":"a"}\ngh version 2.x available\n{"name":"b"}',
     );
@@ -588,6 +655,8 @@ describe('ghApiAllNested() paginates, decodes, and fails closed', () => {
     // 2-record fixture (`.slice(0, 30)` still returns both). Feed well past one
     // default page — a documented real head had 508 check runs — so any cap
     // below this count reddens and a failing run can never hide behind it.
+    // 復号時に件数の上限を設けるとページネーションが無意味になるが、2件の入力では30件までに制限しても検出できない。
+    // 実際に1コミットで508件あったので、既定の1ページを大きく超える件数を与え、途中で件数を切って失敗した実行を隠す変更を検出する。
     const lines = Array.from(
       { length: 509 },
       (_, i) => `{"name":"r${i}"}`,

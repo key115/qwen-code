@@ -14,6 +14,7 @@ import { useI18nService } from '../../i18n/index.js';
 /**
  * Header component showing session count and sort information.
  */
+// セッション数と並べ替えの情報を表示する見出し。
 export const SessionListHeader = ({
   state,
 }: {

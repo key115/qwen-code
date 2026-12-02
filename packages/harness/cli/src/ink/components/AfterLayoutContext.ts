@@ -15,6 +15,8 @@ import type { AfterLayoutRegistry } from '../layout-effects.js';
  * The owning Ink root's after-layout registry. Null outside an Ink tree, in
  * which case `useAfterLayout` degrades to a plain per-commit layout effect.
  */
+// この Ink ルートが持つ、レイアウト後に実行する処理の登録先。
+// Ink ツリーの外では null となり、useAfterLayout は各コミットで動く通常のレイアウトエフェクトとして動作する。
 const AfterLayoutContext = createContext<AfterLayoutRegistry | null>(null);
 AfterLayoutContext.displayName = 'InternalAfterLayoutContext';
 

@@ -25,6 +25,14 @@ import org.springframework.web.bind.annotation.RestController;
  * prefix plus the writer-token header (verified per Session by
  * {@code authorizeOrdinary}) is the intended authentication boundary, and the
  * embedded deployment mounts it only through the explicit internal import.
+ *
+ * 日本語
+ * Session 単位の内部オートメーションルート。固定間隔の /loop を設定する際の作成経路である。書き手の紐付けで認証し、
+ * 紐付け先 Session の作成者として操作する。操作主体単位の公開コントローラーは従来どおりで、この経路にはユーザーのプリンシパルはない。
+ *
+ * <p>認証境界はほかの内部ストアのコントローラーと同じで、慣例どおり Spring Security のアノテーションは付けない。
+ * {@code /internal/} のルート接頭辞と書き手のトークンヘッダーを組み合わせ、
+ * {@code authorizeOrdinary} が Session ごとに検証する。組み込みデプロイでは明示的な内部用インポートを通じてだけ登録する。
  */
 @RestController
 public class ManagedAutomationSessionController {

@@ -18,6 +18,16 @@
  * query a server's tools right after adding it (bounded wait; a server still
  * connecting by then shows as `connecting`).
  */
+// ユーザースコープの `mcpServers` に対し、検証、一括作成、更新、削除、
+// 有効・無効の切り替えを行う。
+// 書き込みごとに設定ファイルをロックし、最初に呼び出し側の `expectedVersion` と
+// ディスク上の `mcpServers` を比較する。
+// 不一致なら `VERSION_CONFLICT` として何も書かない。バッチは全項目をまとめて確定する。
+// 既存項目を置き換えるには、検証時に取得した `confirmToken` が必要。
+// このトークンはバージョンと対象項目の内容に結び付く。
+// 書き込み後は呼び出しから戻る前にプールを同期し、ホストが追加直後からサーバーの
+// ツールを問い合わせられるようにする。待ち時間には上限があり、接続が終わらなければ
+// `connecting` と表示する。
 
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { isRecord } from '@qwen-code/core';
@@ -38,9 +48,11 @@ export const MAX_MCP_WRITE_ITEMS = 100;
 const MAX_CONFIG_KEY_LENGTH = 200;
 const CONFIRM_TOKEN_TTL_MS = 5 * 60 * 1000;
 /** Per process: tokens do not survive a daemon restart. */
+// トークンはプロセス単位で保持し、デーモンを再起動すると失効する。
 const CONFIRM_TOKEN_SECRET = randomBytes(32);
 
 /** A user-level entry: by `serverId`, or by `configKey` for one that does not load. */
+// ユーザースコープの１項目。`serverId` で指定し、読み込めない項目には `configKey` を使う。
 export type UserServerTarget =
   | { readonly serverId: string; readonly configKey?: never }
   | { readonly configKey: string; readonly serverId?: never };
@@ -61,6 +73,7 @@ export interface McpValidateResult {
     readonly preview?: 'create' | 'replace' | 'update';
   }>;
   /** Present when the batch is valid and would replace an existing entry. */
+  // バッチが有効で、既存の項目を置き換える場合に値が入る。
   readonly confirmToken?: string;
 }
 
@@ -87,6 +100,7 @@ export interface McpUpdateResult {
 export interface McpDeleteResult {
   readonly configVersion: string;
   /** The config key removed. */
+  // 削除された設定キー。
   readonly deleted: string;
   readonly credentialsDeleted: boolean;
 }
@@ -97,6 +111,7 @@ export interface McpSetEnabledResult {
 }
 
 /** Clock for confirm-token expiry; tests pin it. */
+// 確認トークンの有効期限を判定する時計。テストでは時刻を固定する。
 export type Clock = () => number;
 
 export function validateUserMcpServers(
@@ -214,6 +229,9 @@ export async function createUserMcpServers(
  * shallow top-level merge (a given `env` replaces the old one). An entry that
  * is not an object can only be replaced.
  */
+// `replace` は編集可能なフィールドを入れ替えて `disabled` を残す。
+// `merge` は最上位だけをマージする（`env` を与えれば従来の値全体を置き換える）。
+// オブジェクトでない項目には置換だけを許す。
 export async function updateUserMcpServer(
   context: DaemonMcpContext,
   request: UserServerTarget & {
@@ -254,6 +272,7 @@ export async function updateUserMcpServer(
 }
 
 /** Removes the entry from settings only; credentials are the caller's. */
+// 設定の項目だけを削除する。認証情報の処理は呼び出し側が担う。
 export async function deleteUserMcpServer(
   context: DaemonMcpContext,
   request: UserServerTarget & { readonly expectedVersion: string },
@@ -272,6 +291,7 @@ export async function deleteUserMcpServer(
 }
 
 /** Writes only `disabled`; config and credentials are kept. */
+// `disabled` だけを書き換え、他の設定や認証情報は維持する。
 export async function setUserMcpServerEnabled(
   context: DaemonMcpContext,
   request: {
@@ -301,12 +321,16 @@ export async function setUserMcpServerEnabled(
 }
 
 // ── internals ──────────────────────────────────────────────────────────────
+// ── 内部実装 ──────────────────────────────────────────────────────────────
 
 /**
  * Runs `apply` inside the settings lock against the `mcpServers` on disk.
  * `apply` must not edit when it returns an error, so a rejected write leaves
  * the file untouched. Then syncs the pool. Returns the new version.
  */
+// 設定をロックし、ディスク上の `mcpServers` に `apply` を実行する。
+// `apply` はエラーを返す場合に値を編集してはならない。拒否した書き込みで
+// ファイルを変更しないため。その後プールを同期し、新しいバージョンを返す。
 async function writeUserMcpServers(
   context: DaemonMcpContext,
   expectedVersion: string | undefined,
@@ -345,6 +369,7 @@ async function writeUserMcpServers(
 }
 
 /** The config key a write targets; plugin servers are read-only. */
+// 書き込み対象の設定キー。プラグインサーバーは読み取り専用。
 function configKeyOf(target: UserServerTarget): string {
   if (target.configKey !== undefined) return target.configKey;
   const parsed = parseServerId(target.serverId);
@@ -418,6 +443,7 @@ function invalidConfig(configKey: string, issues: string[]): DaemonMcpError {
 }
 
 // ── confirm token ──────────────────────────────────────────────────────────
+// ── 確認トークン ──────────────────────────────────────────────────────────
 
 type TokenItems = ReadonlyArray<{ configKey: string; config: unknown }>;
 

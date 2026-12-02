@@ -105,7 +105,7 @@ async function execute(tool: GetGoalTool) {
   return tool.build({}).execute(new AbortController().signal);
 }
 
-/** A v2 snapshot of one Goal record; `goal` overrides the record's fields. */
+/** A v2 snapshot of one Goal record; `goal` overrides the record's fields. （ゴールのレコード1件の v2 スナップショットです。`goal` でレコードのフィールドを上書きします。） */
 const goalSnapshot = (
   activity: GoalSnapshotV2['activity'],
   goal: Partial<GoalRecord> & Record<string, unknown>,
@@ -127,7 +127,7 @@ const goalSnapshot = (
   } as GoalRecord,
 });
 
-/** The worker view of the permitted Goal. */
+/** The worker view of the permitted Goal. （実行許可のあるゴールを、ワーカー向けにした表示です。） */
 const workerView = (objective: string, recordId: string) => ({
   goalId: permit.goalId,
   revision: permit.revision,
@@ -138,7 +138,7 @@ const workerView = (objective: string, recordId: string) => ({
 const buildGet = (config: GoalToolConfig, turn = permit) =>
   goalTurnContext.run(turn, () => new GetGoalTool(config).build({}));
 
-/** Builds update_goal under `turn`, by default a plain `complete` proposal. */
+/** Builds update_goal under `turn`, by default a plain `complete` proposal. （`turn` の下で update_goal の呼び出しを組み立てます。既定は単純な `complete` の提案です。） */
 const buildUpdate = (
   config: GoalToolConfig,
   turn = permit,
@@ -149,7 +149,7 @@ const buildUpdate = (
   },
 ) => goalTurnContext.run(turn, () => new UpdateGoalTool(config).build(params));
 
-/** Executes each invocation in order; each must refuse its stale permit. */
+/** Executes each invocation in order; each must refuse its stale permit. （各呼び出しを順に実行し、それぞれ古い実行許可を拒否することを確認します。） */
 async function expectStale(
   ...invocations: Array<{ execute(signal: AbortSignal): Promise<unknown> }>
 ) {
@@ -160,7 +160,7 @@ async function expectStale(
   }
 }
 
-/** Pauses `goal` (by default the current one) and returns it. */
+/** Pauses `goal` (by default the current one) and returns it. （`goal` を一時停止して返します。省略時は現在のゴールを使います。） */
 async function pauseGoal(
   runtime: GoalRuntime,
   goal: { goalId: string; revision: number } = runtime.getSnapshot().goal!,
@@ -174,7 +174,7 @@ async function pauseGoal(
 }
 
 describe('GetGoalTool', () => {
-  /** Reads get_goal outside any permit while the runtime holds this Goal. */
+  /** Reads get_goal outside any permit while the runtime holds this Goal. （ランタイムがこのゴールを保持している状態で、実行許可の外から get_goal を読みます。） */
   const readStopped = (
     goal: Parameters<typeof goalSnapshot>[1],
     getGoalForWorker = vi.fn(),
@@ -295,6 +295,10 @@ describe('GetGoalTool', () => {
         tokenBudget: 30_000_000,
         // A stopped Goal's cadence ceilings are reported beside the token
         // one, so an inspection can see which allowance ran out.
+        //
+        // 日本語
+        // 停止したゴールは、トークンの上限と一緒にターン数や時間の上限も報告します。
+        // 確認する側が、どの予算を使い切ったか判断できます。
         turnBudget: 40,
         activeTimeBudgetMs: 1_800_000,
         lastReason: GOAL_EVIDENCE_CATALOG_EXHAUSTED_REASON,
@@ -333,6 +337,11 @@ describe('GetGoalTool', () => {
     // Goals no longer run evidence checkpoints. A record an earlier build
     // stopped on one still carries the streak and the failure; the model is
     // told why the Goal stopped, not about a mechanism that is gone.
+    //
+    // 日本語
+    // ゴールは証拠のチェックポイントを生成しなくなりました。
+    // 以前のビルドがその処理で停止したレコードには連続回数と失敗が残ります。
+    // モデルには、削除済みの仕組みの説明ではなく、ゴールが停止した理由を伝えます。
     const result = await readStopped({
       status: 'usage_limited',
       limitKind: 'checkpoint_request',
@@ -483,6 +492,10 @@ describe('GetGoalTool', () => {
     });
     // `view` left the schema to stop paying for it on every request; a model
     // that still sends it is served, where any other unknown key is refused.
+    //
+    // 日本語
+    // リクエストのたびに `view` のトークンを消費しないよう、スキーマから取り除きました。
+    // 他の未知のキーは拒否しますが、古い仕様に従って `view` を送るモデルの呼び出しは処理します。
     expect(tool.validateToolParams({ view: 'full' })).toBeNull();
     expect(tool.validateToolParams({ verbose: true } as never)).not.toBeNull();
   });
@@ -498,7 +511,7 @@ describe('UpdateGoalTool', () => {
       turnCount: 3,
       activeTimeMs: 100,
     });
-  /** The permitted Goal's worker view and exact snapshot, and this recorder. */
+  /** The permitted Goal's worker view and exact snapshot, and this recorder. （許可済みのゴールのワーカー向けの表示と正確なスナップショット、およびこの記録用オブジェクトです。） */
   const permittedRuntime = (recordTerminalProposal = vi.fn()) => ({
     getGoalForWorker: vi
       .fn()
@@ -555,6 +568,12 @@ describe('UpdateGoalTool', () => {
     // tool's description but not its parameter descriptions, so a rule that
     // lived only on the parameter would be lost there. The parameter itself
     // just points at the description.
+    //
+    // 日本語
+    // 阻害要因の規則はツールの説明に一度だけ記載します。Code Mode は
+    // ツールの説明を伝えますが、パラメーターの説明は伝えないため、
+    // パラメーター側にだけ規則を書くと失われます。パラメーターは
+    // ツールの説明を参照するよう示すだけです。
     expect(schema.properties['blockerKind']!.enum).toContain('infeasible');
     expect(schema.properties['blockerKind']!.description).toContain(
       'the tool description says when each applies',
@@ -580,6 +599,11 @@ describe('UpdateGoalTool', () => {
     // The predicate is production's `isDeferredAndHidden`, true for this tool.
     // With `tool_search` unavailable the exec declaration is the model's only
     // surface, so the signature and its blocker rules have to survive there.
+    //
+    // 日本語
+    // 判定に使うのは本番の `isDeferredAndHidden` で、このツールでは true です。
+    // `tool_search` が使えない場合、モデルが見られるのは exec の宣言だけなので、
+    // そこにシグネチャと阻害要因の規則を残す必要があります。
     const plan = planCodeModeBindings(
       [new UpdateGoalTool(makeConfig({}))],
       () => true,
@@ -593,6 +617,11 @@ describe('UpdateGoalTool', () => {
     // The other corner, and the one production defaults to: the tool is
     // deferred and `tool_search` is available, so the exec declaration drops
     // its signature and points at the discovery path instead.
+    //
+    // 日本語
+    // 本番の既定となる逆のケースです。ツールを遅延公開にし、
+    // `tool_search` を利用できるので、exec の宣言ではシグネチャを省き、
+    // 代わりに検出の方法を案内します。
     const plan = planCodeModeBindings(
       [new UpdateGoalTool(makeConfig({}))],
       () => true,
@@ -608,6 +637,11 @@ describe('UpdateGoalTool', () => {
     // The schema validator coerces in place (a self-hosted model can send a
     // number for a string); the strip of a deprecated key must not leave that
     // repair on a copy that is then discarded.
+    //
+    // 日本語
+    // スキーマの検証処理はその場で型を変換します。自前でホストするモデルが、
+    // 文字列の代わりに数値を送る場合が一例です。非推奨のキーを取り除く処理で、
+    // 直後に破棄するコピーだけに変換結果が残ってはいけません。
     const recordTerminalProposal = recorded();
     const invocation = buildUpdate(
       makeConfig(permittedRuntime(recordTerminalProposal)),
@@ -644,6 +678,9 @@ describe('UpdateGoalTool', () => {
       } as never),
     ).not.toBeNull();
     // A call with no arguments at all gets the schema's answer, not a throw.
+    //
+    // 日本語
+    // 引数なしの呼び出しでは、例外を送出せずスキーマの検証結果を返します。
     expect(tool.validateToolParams(undefined as never)).toMatch(/must/i);
     expect(
       new GetGoalTool(
@@ -1029,7 +1066,7 @@ describe('UpdateGoalTool', () => {
 
 describe('ProposeGoalTool', () => {
   const TURN_KEY = 'user-turn-key';
-  /** Runs the tool inside the prompt-id context established by the scheduler. */
+  /** Runs the tool inside the prompt-id context established by the scheduler. （スケジューラーが設定したプロンプト ID のコンテキスト内でツールを実行します。） */
   const execute = (invocation: ReturnType<ProposeGoalTool['build']>) =>
     promptIdContext.run(TURN_KEY, () =>
       invocation.execute(new AbortController().signal),
@@ -1086,7 +1123,7 @@ describe('ProposeGoalTool', () => {
     return { invocation, details };
   }
 
-  /** Proposes `objective` over an idle runtime and answers with `outcome`. */
+  /** Proposes `objective` over an idle runtime and answers with `outcome`. （待機中のランタイムに `objective` を提案し、`outcome` で応答します。） */
   async function proposeIdle(
     outcome = ToolConfirmationOutcome.ProceedOnce,
     overrides?: Partial<ProposeGoalToolConfig>,
@@ -1097,7 +1134,7 @@ describe('ProposeGoalTool', () => {
     return { runtime, host, config, tool, ...(await confirm(tool, outcome)) };
   }
 
-  /** Opens the confirmation dialog for proposing `objective`. */
+  /** Opens the confirmation dialog for proposing `objective`. （`objective` を提案するための確認ダイアログを開きます。） */
   const openDialog = (config: ProposeGoalToolConfig, params = { objective }) =>
     new ProposeGoalTool(config)
       .build(params)
@@ -1112,6 +1149,10 @@ describe('ProposeGoalTool', () => {
     const invocation = tool.build({ objective });
     // Consent for an autonomous loop cannot come from a rule or an approval
     // mode; YOLO and AUTO_EDIT would otherwise approve an `info` dialog.
+    //
+    // 日本語
+    // 自律ループの同意はルールや承認モードから取得できません。
+    // そうしないと、YOLO と AUTO_EDIT が `info` のダイアログを承認します。
     expect(invocation.requiresUserInteraction?.()).toBe(true);
     expect(await invocation.getDefaultPermission()).toBe('ask');
     expect(invocation.getDescription()).toContain(objective);
@@ -1119,14 +1160,28 @@ describe('ProposeGoalTool', () => {
     // refusal: the constant it would otherwise read never reaches it. Same
     // fragment as the bundled skill's copy in goal-draft/SKILL.test.ts, so the
     // two cannot drift apart unnoticed.
+    //
+    // 日本語
+    // 拒否時の規則によって、モデルは拒否された提案を繰り返しません。
+    // そうでなければモデルが読むはずの定数は、モデルには届きません。
+    // 同梱スキルの goal-draft/SKILL.test.ts の記述と同じ断片なので、
+    // 両者が気付かれず食い違うことはありません。
     expect(tool.description).toContain(
       'do not propose the same or a reworded objective again',
     );
     // The tool is declared in an interactive plan-mode session and refuses at
     // confirmation time there; the clause is the model's only static hint.
+    //
+    // 日本語
+    // このツールは対話型の Plan モードのセッションでも宣言され、確認時に拒否します。
+    // この規則は、モデルが事前に参照できる唯一の手掛かりです。
     expect(tool.description).toContain('Not available in plan mode.');
     // The objective format is in the description for the same reason the
     // blocker rules are: code mode carries no parameter descriptions.
+    //
+    // 日本語
+    // 阻害要因の規則と同じ理由で、目的の形式もツールの説明に記載します。
+    // Code Mode がパラメーターの説明を渡さないためです。
     for (const fragment of [
       'numbered binary "Done when" checks that name a command',
       'what must not change',
@@ -1145,6 +1200,10 @@ describe('ProposeGoalTool', () => {
     );
     // A default code-mode session has the bridge, so the signature moves out
     // of the exec declaration and the discovery path is announced instead.
+    //
+    // 日本語
+    // 既定の Code Mode のセッションにはブリッジがあるため、
+    // exec の宣言からシグネチャを外し、代わりに検出の方法を案内します。
     const bridged = buildExecDescription(plan, true);
     expect(bridged).toContain(
       'Deferred tool signatures and descriptions are omitted below',
@@ -1190,6 +1249,21 @@ describe('ProposeGoalTool', () => {
     // discovery catalog renders `description.split('\n')[0]` only, so each
     // description keeps one short self-contained first line and the body opens
     // without restating it.)
+    //
+    // 日本語
+    // get_goal と update_goal はゴールの有無にかかわらず、すべてのセッションで登録します。
+    // この変更以降はツール自身が遅延公開され、スキーマをモデルへの要求に含めるのは
+    // 一度公開または宣言された後だけです。具体的には明示的な公開、`tools.visible`、
+    // ブリッジの機能が揃わない場合の先行登録へのフォールバック、
+    // または `tools.toolSearch.threshold` による事前読み込みです。事前読み込みには、
+    // ツール自体が遅延公開されるものも含めます。`tools.eager` に記載しただけでは
+    // 常時公開されません。そのリストが解除するのは権限による遅延の印だけで、
+    // これらのツールは自ら遅延公開します。上限には現在の3ツールが使う量に、
+    // 1文分の余裕を加えています。意識して決めることなく上限を超えてはいけません。
+    // 説明を短くする前は5,860でした。遅延ツールの検出カタログが描画するのは
+    // `description.split('\n')[0]` だけなので、それぞれの説明には
+    // 短く意味が通る1行目を置き、本文は
+    // それを繰り返さずに始めます。
     const tools = [
       new GetGoalTool(makeConfig({ getGoalForWorker: vi.fn() })),
       new UpdateGoalTool(makeConfig({})),
@@ -1214,6 +1288,16 @@ describe('ProposeGoalTool', () => {
     // tool's use, so each one carries a short self-contained first line and
     // keeps the full text below it, where `tool_search select:` still returns
     // it verbatim.
+    //
+    // 日本語
+    // 遅延ツールが初期状態で表示されるのは、検出カタログの項目だけです。
+    // `truncateDeferredToolDescription`（core/environmentContext.ts）は
+    // `description.split('\n')[0]` を、
+    // `MAX_DEFERRED_TOOL_DESC_LEN = 160` 文字に制限して描画します。
+    // 説明が1段落だけだと条件の途中で切り詰められ、利用を制限する条項がモデルに届かないため、
+    // 短く意味が通る1行目を用意し、
+    // その下に全文を置きます。`tool_search select:` は
+    // 全文をそのまま返します。
     const tools = [
       new GetGoalTool(makeConfig({ getGoalForWorker: vi.fn() })),
       new UpdateGoalTool(makeConfig({})),
@@ -1223,6 +1307,10 @@ describe('ProposeGoalTool', () => {
       const [firstLine, ...rest] = tool.description.split('\n');
       // At or under the cap the catalog shows the line whole; over it the
       // entry becomes the first 157 characters plus an ellipsis.
+      //
+      // 日本語
+      // 上限以下ならカタログは行全体を表示し、超えた場合は
+      // 先頭157文字と省略記号を表示します。
       expect(firstLine!.length).toBeLessThanOrEqual(160);
       expect(firstLine!.endsWith('.')).toBe(true);
       expect(rest.join('\n').trim().length).toBeGreaterThan(0);
@@ -1249,6 +1337,11 @@ describe('ProposeGoalTool', () => {
     // Parked, not set: setting it mid-turn would strip the rest of the
     // proposing turn of its Goal permit. The client applies it at the
     // turn boundary (see applyPendingGoalProposal below).
+    //
+    // 日本語
+    // 承認は保持するだけで、まだゴールを設定しません。途中で設定すると、
+    // 提案元のターンの残りがゴールの実行許可を失います。
+    // クライアントはターンの境界で適用します（下の applyPendingGoalProposal を参照）。
     expect(config.setPendingGoalProposal).toHaveBeenCalledTimes(1);
     expect(config.pending()).toEqual({
       objective,
@@ -1266,6 +1359,9 @@ describe('ProposeGoalTool', () => {
     expect(goal?.status).toBe('active');
     expect(goal?.objective).toBe(objective);
     // The runtime, not the tool, drives the first Goal turn.
+    //
+    // 日本語
+    // 最初のゴールターンを進めるのは、ツールではなくランタイムです。
     expect(host.started).toHaveLength(1);
   });
 
@@ -1300,6 +1396,12 @@ describe('ProposeGoalTool', () => {
     // hasPendingGoalProposal() re-check before either parks; the set-once
     // slot refuses the second, and execute() must surface that refusal
     // instead of reporting "approved".
+    //
+    // 日本語
+    // 同じターンで承認された2つの呼び出しが、どちらも承認を保持する前に
+    // hasPendingGoalProposal() の再確認を通る場合があります。
+    // 一度しか設定できない領域は2件目を拒否するため、execute() は
+    // 「承認された」と報告せず、その拒否を伝える必要があります。
     const { runtime, host, config, invocation } = await proposeIdle(
       ToolConfirmationOutcome.ProceedOnce,
       {
@@ -1321,6 +1423,10 @@ describe('ProposeGoalTool', () => {
 
     // No scheduler prompt-id context: the settle boundary could not tell this
     // approval apart from a stale one, so it is refused instead of parked.
+    //
+    // 日本語
+    // スケジューラーのプロンプト ID のコンテキストがなく、
+    // 確定処理が今回と古い承認を区別できないため、保持せず拒否します。
     const result = await invocation.execute(new AbortController().signal);
 
     expect(result.error?.type).toBe(ToolErrorType.EXECUTION_DENIED);
@@ -1337,6 +1443,14 @@ describe('ProposeGoalTool', () => {
     // coreToolScheduler.test.ts. What is checked here is the guard that stays
     // for a host which runs `execute()` anyway: the decline must refuse rather
     // than fall through to parking an approval.
+    //
+    // 日本語
+    // 実際の経路では、スケジューラーは `execute()` に入らずに
+    // キャンセルされた確認を確定します。その経路は
+    // coreToolScheduler.test.ts の、ホストが確認を拒否した理由を引き継ぐテストで検証します。
+    // ここでは、その状態でも `execute()` を実行するホストに備えた判定を確認します。
+    // 承認されなかった場合は、承認を保持する処理へ進まず、
+    // 呼び出しを拒否する必要があります。
     const { runtime, host, config, invocation } = await proposeIdle(
       ToolConfirmationOutcome.Cancel,
     );
@@ -1347,6 +1461,10 @@ describe('ProposeGoalTool', () => {
     expect(result.error?.type).toBe(ToolErrorType.EXECUTION_DENIED);
     // Not the bare 'The Goal was not set' prefix: PROPOSE_GOAL_NO_TURN_MESSAGE
     // shares it, so only this fragment tells the two refusal branches apart.
+    //
+    // 日本語
+    // 'The Goal was not set' という共通の接頭辞は PROPOSE_GOAL_NO_TURN_MESSAGE にも含まれるため、
+    // ここで使う断片でだけ、2つの拒否の分岐を区別できます。
     expect(String(result.llmContent)).toContain('the user did not approve it');
     expect(runtime.getSnapshot().goal).toBeNull();
     expect(host.started).toHaveLength(0);
@@ -1511,6 +1629,9 @@ describe('ProposeGoalTool', () => {
     await execute(invocation);
 
     // The user typed `/goal set …` before the proposing turn ended.
+    //
+    // 日本語
+    // 提案元のターンが終わる前に、ユーザーが `/goal set …` を入力しました。
     await runtime.dispatch({ action: 'create', objective: 'Typed by hand' });
 
     const applied = await applyPendingGoalProposal(runtime, config.pending()!);

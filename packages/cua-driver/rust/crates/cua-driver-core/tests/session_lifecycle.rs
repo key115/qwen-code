@@ -25,6 +25,33 @@
 //! and the daemon's `RecordingSession` — that requires a `serve`-layer/platform
 //! integration test. Here we assert the hooks those registries hang off of fire on
 //! both paths, which is the cross-platform half of the contract.
+//!
+//! セッションのライフサイクルと終了時の後片付けを通して確認する、
+//! プラットフォーム共通のテスト。Mac では `cargo test -p cua-driver-core` で実行する。
+//!
+//! セッションは呼び出し元が宣言する識別単位で、実行ごとに破棄する状態を所有する。
+//! エージェントのカーソル、セッション固有の設定上書き、このセッションが開始した
+//! 記録がそれに当たる。各状態を実際に管理するのは、このコアクレートの外部。
+//! - エージェントのカーソルは `platform-macos::CursorRegistry` とオーバーレイで管理する。
+//! - セッション固有の設定上書きは `platform-macos::SessionConfigRegistry` で管理する。
+//! - セッションが所有する記録は `serve.rs` の記録フックで停止する。
+//!
+//! コアだけを対象にしたテストからは、これらの状態に直接アクセスできない。終了時の
+//! 後片付けにつなぐ仕組みはすべて共通で、それぞれが `register_session_end_hook` に
+//! フックを登録する。明示的な `end_session` と、アイドル状態の TTL を調べる
+//! `evict_idle` の両方が、`fire_session_end` を各フックに通知して後片付けを行う。
+//!
+//! そこでこのテストでは、コア内で確実に検証できる最も深い層で後片付けを確認する。
+//! カーソルの削除、設定の消去、記録の停止という本番のフックに対応する代役を
+//! 一つずつ登録し、`end_session` と `evict_idle` のいずれの終了経路でも、すべてが
+//! それぞれちょうど1回呼ばれることを確かめる。定期回収が `end_session` と同様の後片付けを
+//! しなくなるなど、どちらかの経路で通知が途切れれば、フックが呼ばれずテストが失敗する。
+//!
+//! デーモン層でしか確認できないのは、`platform-macos::CursorRegistry`、
+//! オーバーレイ、`SessionConfigRegistry`、デーモンの `RecordingSession` の
+//! 実際の終了後の状態。ここでは検証せず、`serve` 層と各プラットフォームの
+//! 統合テストで確認する必要がある。ここで検証するのは、それらの管理機構が
+//! 依存するフックが両方の終了経路で実行されるという、共通の取り決めまで。
 
 use cua_driver_core::session::{
     active_session_count, end_session, evict_idle, is_session_ended, register_session_end_hook,
@@ -40,6 +67,13 @@ use std::time::Duration;
 /// observes it — making "my sweep returned my id" flaky. Serialize every test
 /// that runs an eviction so each sweep deterministically owns the sessions it
 /// touched. (Poison-tolerant: a panicking test must not wedge the rest.)
+///
+/// `evict_idle` はプロセス全体で一つの活動マップを操作し、このテストバイナリは
+/// 複数のテストを並列実行する。別のテストが並行して `evict_idle(ZERO)` を呼ぶと、
+/// このテストで調べる前にアイドルセッションを回収してしまい、「自分の回収処理が
+/// 自分の ID を返す」という検証が不安定になる。そこで回収を行うテスト同士を直列化し、
+/// 各テストが扱ったセッションを自分で確実に回収できるようにする。いずれかの
+/// テストがパニックになっても、ロックの汚染で後続のテストが止まらないようにする。
 fn eviction_lock() -> MutexGuard<'static, ()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| Mutex::new(()))
@@ -49,6 +83,9 @@ fn eviction_lock() -> MutexGuard<'static, ()> {
 
 /// Process-global session state is shared across every test in this binary, so
 /// each test uses its own unique session id and hooks that filter on it.
+///
+/// このバイナリ内の全テストがプロセス共通のセッション状態を共有する。
+/// 各テストで一意のセッション ID を使い、フックはその ID だけを対象にする。
 fn unique_id(tag: &str) -> String {
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -63,6 +100,17 @@ fn unique_id(tag: &str) -> String {
 ///
 /// Each counts fires for ONE specific session id (hooks are process-global, so we
 /// filter). A correctly-disposed session shows all three == 1.
+///
+/// セッションの後片付けで生じる三つの副作用。それぞれが
+/// 本番の `register_session_end_hook` への一つの登録を模擬する。
+/// - `cursor_removed` は、`platform-macos` の
+/// `CursorRegistry::remove` とオーバーレイの処理を表す。
+/// - `config_cleared` は、`platform-macos` の `SessionConfigRegistry::clear` を表す。
+/// - `recording_stopped` は、`serve.rs` の
+/// `RecordingSession::stop_owner(Some(sid))` を表す。
+///
+/// フックはプロセス全体で共有するため、それぞれ一つのセッション ID に対象を限定して
+/// 実行回数を数える。正しく片付けられたセッションでは三つのカウントがすべて 1 になる。
 struct Disposal {
     cursor_removed: Arc<AtomicUsize>,
     config_cleared: Arc<AtomicUsize>,
@@ -72,6 +120,9 @@ struct Disposal {
 impl Disposal {
     /// Register the three independent cleanup hooks for `sid`, mirroring how the
     /// macOS platform crate and the serve layer each register their own.
+    ///
+    /// macOS 用クレートと serve 層がそれぞれ登録する仕組みにならい、
+    /// `sid` に対して三つの独立した後片付け用フックを登録する。
     fn wire(sid: &str) -> Self {
         let cursor_removed = Arc::new(AtomicUsize::new(0));
         let config_cleared = Arc::new(AtomicUsize::new(0));
@@ -104,6 +155,9 @@ impl Disposal {
 
     /// Assert the session was fully disposed: every cleanup hook fired exactly
     /// once (cursor removed, config cleared, recording stopped).
+    ///
+    /// セッションの後片付けがすべて行われたことを確認する。各フックがちょうど1回呼ばれ、
+    /// カーソルが削除され、設定が消去され、記録が停止したことに相当する。
     fn assert_fully_disposed_once(&self, ctx: &str) {
         assert_eq!(
             self.counts(),
@@ -121,6 +175,10 @@ impl Disposal {
 /// Full lifecycle: start → activity (alive under long TTL) → explicit end
 /// disposes (all three hooks) → a recycled id starts fresh (no leaked/poisoned
 /// remnant).
+///
+/// ライフサイクル全体を試す。開始し、活動後も長い TTL 内では
+/// 生存し、明示的な終了で三つのフックが後片付けを行う。同じ ID を
+/// 使い直したセッションは、残留状態を引き継がず新しく始まる。
 #[test]
 fn end_session_disposes_then_id_reuse_starts_fresh() {
     let _guard = eviction_lock();
@@ -132,6 +190,11 @@ fn end_session_disposes_then_id_reuse_starts_fresh() {
     //    clock. The agent cursor is created on the session's first action; in core
     //    the trackable, not-ended, counted state is the proxy for "registered /
     //    cursor present" (the CursorRegistry is platform-macos, daemon-level only).
+    // 1. start_session(id) はセッションを活動中で追跡可能なものとして登録する。
+    // StartSessionTool と同様、再利用した ID を復活させ、活動時刻を記録して
+    // アイドル TTL の計時を始める。エージェントのカーソルは最初のアクションで作られる。
+    // CursorRegistry は macOS 用でデーモン層からしか使えないため、コアでは追跡でき、
+    // 未終了で、件数に入っている状態を「登録済みでカーソルあり」の代わりに確認する。
     revive_session(&sid);
     touch_session(&sid);
     assert!(
@@ -145,6 +208,7 @@ fn end_session_disposes_then_id_reuse_starts_fresh() {
     disposal.assert_not_disposed("just started");
 
     // 2. After activity, the session is alive and NOT evicted under a long TTL.
+    // 2. 活動直後のセッションは、長い TTL で回収対象を調べても回収されず、生存し続ける。
     touch_session(&sid);
     let evicted = evict_idle(Duration::from_secs(3600));
     assert!(
@@ -156,11 +220,15 @@ fn end_session_disposes_then_id_reuse_starts_fresh() {
 
     // 3. end_session disposes: all three cleanup hooks fire (cursor removed,
     //    config cleared, recording stopped).
+    // 3. end_session で後片付けする。三つのフックすべてが実行され、
+    // カーソルの削除、設定の消去、記録の停止に対応する。
     end_session(&sid);
     assert!(is_session_ended(&sid), "ended session is tombstoned");
     disposal.assert_fully_disposed_once("end_session");
     // The idle-TTL entry is gone, so a later sweep won't re-fire for it
     // (fire_session_end is idempotent regardless).
+    // アイドル TTL のエントリーもなくなっているため、後から回収を実行してもこの
+    // セッションについて再度通知しない。いずれにしても fire_session_end は冪等。
     assert!(
         !evict_idle(Duration::ZERO).contains(&sid),
         "no leftover TTL entry"
@@ -168,6 +236,8 @@ fn end_session_disposes_then_id_reuse_starts_fresh() {
     disposal.assert_fully_disposed_once("end_session is idempotent (no double-dispose)");
 
     // 4. Reuse the same id: it must start FRESH, not a leaked/poisoned remnant.
+    // 4. 同じ ID を再利用する。以前のセッションの残留状態では
+    // なく、まっさらな状態から開始しなければならない。
     assert!(
         revive_session(&sid),
         "re-declaring a recycled id revives it"
@@ -183,11 +253,15 @@ fn end_session_disposes_then_id_reuse_starts_fresh() {
     );
 
     // Clean up so we don't leak the TTL entry past the test.
+    // TTL のエントリーをテスト終了後に残さず片付ける。
     end_session(&sid);
 }
 
 /// Idle-TTL auto-eviction disposes a session the SAME way `end_session` does:
 /// every cleanup hook fires — not merely that the id left the activity map.
+///
+/// アイドル TTL による自動回収は、`end_session` と同じ方法で後片付けする。
+/// ID が活動マップから消えることに加え、すべての後片付け用フックが実行される。
 #[test]
 fn idle_ttl_eviction_disposes_like_end_session() {
     let _guard = eviction_lock();
@@ -195,14 +269,17 @@ fn idle_ttl_eviction_disposes_like_end_session() {
     let disposal = Disposal::wire(&sid);
 
     // Start, then leave the session UNTOUCHED past a short TTL.
+    // セッションを開始してから短い TTL を超えるまで、一切の活動を記録しない。
     touch_session(&sid);
     disposal.assert_not_disposed("before idle window");
 
     // Age the session well beyond the short TTL we'll sweep with.
+    // この後の回収で使う短い TTL を十分超えるまで、セッションを古くする。
     std::thread::sleep(Duration::from_millis(25));
     let evicted = evict_idle(Duration::from_millis(5));
 
     // (a) the id left the activity map (the shallow signal)...
+    // （a）ID が活動マップから消えたことを確認する。これは外から見える最初の指標。
     assert!(
         evicted.contains(&sid),
         "idle session past the short TTL is evicted"
@@ -210,16 +287,22 @@ fn idle_ttl_eviction_disposes_like_end_session() {
     // (b) ...AND it was disposed exactly like end_session: tombstoned + every
     //     cleanup hook fired once. This is the side-effect assertion, not just
     //     map membership.
+    // （b）さらに end_session と同じ後片付けが行われ、終了済みと記録され、すべてのフックが
+    // 1回ずつ実行されたことを確認する。マップ内の有無に加え、処理による副作用も確認できる。
     assert!(is_session_ended(&sid), "idle-evicted session is tombstoned");
     disposal.assert_fully_disposed_once("idle-TTL eviction");
 
     // A second sweep must not re-dispose (idempotent fan-out).
+    // 2回目の回収では後片付けを繰り返さない。フックへの通知は冪等。
     let _ = evict_idle(Duration::ZERO);
     disposal.assert_fully_disposed_once("idle-TTL eviction is idempotent");
 }
 
 /// A just-touched session survives a short-TTL sweep that evicts an idle sibling:
 /// guards against the sweep being over-eager (reaping live sessions).
+///
+/// 短い TTL でアイドル中の別のセッションを回収しても、直前に活動があったセッションは
+/// 生存する。まだ使われているセッションまで誤って回収するのを防ぐ。
 #[test]
 fn fresh_session_survives_short_ttl_that_evicts_idle_sibling() {
     let _guard = eviction_lock();
@@ -232,6 +315,8 @@ fn fresh_session_survives_short_ttl_that_evicts_idle_sibling() {
     std::thread::sleep(Duration::from_millis(40));
     // Touch `fresh` immediately before the sweep so its age (~0) is far under the
     // 10ms TTL, while `idle` (~40ms) is far over it.
+    // 回収の直前に `fresh` の活動時刻を更新し、経過時間（ほぼ 0）が 10 ms の TTL を
+    // 十分下回るようにする。一方、`idle` の経過時間（約 40 ms）は TTL を十分上回る。
     touch_session(&fresh);
     let evicted = evict_idle(Duration::from_millis(10));
 
@@ -246,4 +331,5 @@ fn fresh_session_survives_short_ttl_that_evicts_idle_sibling() {
     fresh_disposal.assert_not_disposed("fresh session not disposed by the sweep");
 
     end_session(&fresh); // cleanup
+                         // 後片付け。
 }

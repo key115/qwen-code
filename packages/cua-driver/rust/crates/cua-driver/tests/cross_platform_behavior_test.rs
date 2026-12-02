@@ -15,6 +15,18 @@
 //! cargo test -p cua-driver --test cross_platform_behavior_test -- --ignored \
 //!   --nocapture --test-threads=1
 //! ```
+//!
+//! 外部の CUA テストマトリクスに基づく、プラットフォーム共通の動作シナリオ。
+//!
+//! このソースツリーで管理する Rust テストで、パートナーのテストランナーを複製したもの
+//! ではない。対応する全 OS で Electron と Tauri が共通の Web フィクスチャーを読み込み、
+//! Windows では WebView2 も検証する。埋め込みブラウザーの項目では、Electron の場合は
+//! 正確な CDP の往復が必要。エンジンとネイティブウィンドウの対応を証明できないホストでは、
+//! 副作用を起こさず、構造化した拒否結果を返すことを求める。ドライバーの
+//! アクセシビリティースナップショットに依存せず、フィクスチャーが所有するループバックの
+//! 記録からアプリ内の状態変化を読み取って検証する。応答が成功しただけでは合格にしない。
+//!
+//! 共通フィクスチャーのビルド後に実行する。
 
 #![cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 
@@ -372,6 +384,10 @@ fn launch_host_with_evidence(spec: &HostSpec, scenario: &str, evidence: &mut Evi
                     // cold Windows WebView2 and macOS WKWebView helpers). Keep
                     // the extension Tauri-specific and bounded; every other
                     // harness still fails fast.
+                    // 新規環境のシステム WebView では、レンダラーの起動と、リモートの
+                    // アクセシビリティーサブツリーの公開に、汎用フィクスチャーの待ち時間では足りない場合
+                    // がある。Windows の WebView2 と macOS の WKWebView のヘルパーのコールドスタートで
+                    // 確認した。上限付きの延長は Tauri に限定し、ほかのハーネスは引き続き早期に失敗させる。
                     let ax_timeout = if spec.name == "tauri" {
                         Duration::from_secs(30)
                     } else {
@@ -419,6 +435,8 @@ fn window_origin(fixture: &Fixture, _state: &ToolResponse) -> (f64, f64) {
     {
         // macOS list_windows can report zero bounds for a daemon-proxied app;
         // the AX window frame remains the authoritative screen origin.
+        // macOS の list_windows は、デーモン経由のアプリについて位置と寸法にゼロを
+        // 返す場合がある。この場合も画面上の原点は AX ウィンドウのフレームを基準にする。
         if let Some(frame) = _state.structured()["elements"]
             .as_array()
             .and_then(|elements| {
@@ -461,6 +479,8 @@ fn require_element(snapshot: &ToolResponse, id: &str) -> u64 {
     // Some WebKit/Chromium AX adapters preserve the DOM id as an annotation
     // instead of emitting the common `id=...` form. Searching the visible
     // label fallback handles adapters that omit both forms.
+    // WebKit や Chromium の一部の AX アダプターでは、DOM の ID が一般的な `id=...` 形式になら
+    // ず、注釈として残る。どちらもないアダプターでは、表示されているラベルを検索して補う。
     let visible_label = match id {
         "editor-document" | "editor-save" | "scroll-tall" => id,
         "border-click-target" => "Click target (left / right / double)",
@@ -474,6 +494,8 @@ fn require_element(snapshot: &ToolResponse, id: &str) -> u64 {
     let platform_id = match id {
         // Chromium exposes the DOM id through AX, while data-cua-id is the
         // canonical identifier shared with the native harnesses.
+        // Chromium は AX を通じて DOM の ID を公開する。
+        // ネイティブのハーネスと共有する正式な識別子は data-cua-id。
         "border-click-target" => "click-target",
         _ => id,
     };
@@ -1177,6 +1199,9 @@ fn shared_case(spec: &HostSpec, action: &str, addressing: &str, delivery: &str) 
         // occluded, unfocused toplevel. Focus-free AT-SPI button actions are
         // the exception: they are externally verified by the fixture and the
         // focus/z-order/leak sentinels.
+        // Chromium の X11 レンダラーは、完全に覆われてフォーカスもないトップレベルウィンドウ宛ての
+        // 合成入力を破棄する。フォーカスを移さない AT-SPI のボタン操作は例外で、フィクスチャーと、
+        // フォーカス・重なり順・漏れを監視する仕組みを使って外部から確認している。
         {
             match (action, targeting) {
                 ("left_click" | "child_window", Targeting::Ax) => Vec::new(),
@@ -1191,6 +1216,10 @@ fn shared_case(spec: &HostSpec, action: &str, addressing: &str, delivery: &str) 
         // user-input event, and its keyboard channel is focus-bound. The driver
         // must refuse those background keyboard composites instead of reporting
         // a successful write that the page never observes.
+        // WebKitGTK は AT-SPI でテキストを書いても、レンダラーのユーザー入力イベントを
+        // 送らず、キーボード入力の経路にはフォーカスが必要。ドライバーは、
+        // ページ側で観測できない書き込みを成功として返さず、それらを
+        // 組み合わせたバックグラウンドのキーボード操作を拒否する必要がある。
         match (action, targeting) {
             ("type_text" | "type_submit", _)
             | ("editor_save", Targeting::Ax)

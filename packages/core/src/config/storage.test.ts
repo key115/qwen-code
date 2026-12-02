@@ -20,6 +20,11 @@ vi.mock('node:fs', async (importOriginal) => {
   // Default the mocks this file adds to the real implementations: a bare
   // vi.fn() returns undefined, silently turning fs reads and writes into
   // no-ops for every describe that does not restub them.
+  //
+  // 日本語
+  // このファイルで追加するモックは、既定で実際の実装を呼ぶようにする。
+  // vi.fn() だけでは undefined を返すため、モックを個別に設定し直さない
+  // すべての describe で fs の読み書きが黙って何もしなくなる。
   mockReaddirSync.mockImplementation((dir: unknown) =>
     actual.readdirSync(String(dir), { withFileTypes: true }),
   );
@@ -73,7 +78,7 @@ function resetRuntimeDir(): void {
   delete process.env['QWEN_RUNTIME_DIR'];
 }
 
-/** Runs `setup` before each case, then clears the runtime dir and env. */
+/** Runs `setup` before each case, then clears the runtime dir and env. （各ケースの前に `setup` を実行し、その後ランタイムディレクトリと環境を消去する。） */
 function isolateRuntimeDir(setup: () => void = resetRuntimeDir): void {
   const originalEnv = process.env['QWEN_RUNTIME_DIR'];
   beforeEach(setup);
@@ -285,6 +290,9 @@ describe('Storage – getPlansDir', () => {
 
   it('rejects Windows-style absolute path outside the project root', () => {
     // Project root on the C: drive, plansDirectory on D:.
+    //
+    // 日本語
+    // プロジェクトルートは C: ドライブ、plansDirectory は D: ドライブにある。
     const projectOnC = path.resolve('C:', 'work', 'project');
     const plansOnD = path.resolve('D:', 'plans');
     expect(() => Storage.getPlansDir(projectOnC, plansOnD)).toThrow(ESCAPES);
@@ -293,10 +301,14 @@ describe('Storage – getPlansDir', () => {
   it('rejects path with mixed separators that escapes project root', () => {
     // Windows-only: path.resolve treats backslashes as separators there,
     // while on POSIX they are literal characters and cannot traverse.
+    //
+    // 日本語
+    // Windows 固有。path.resolve はバックスラッシュを区切りとして扱う。
+    // POSIX では文字として扱い、ディレクトリをさかのぼれない。
     if (process.platform !== 'win32') {
       return;
     }
-    const tricky = '..\\..\\plans'; // backslashes with traversal
+    const tricky = '..\\..\\plans'; // backslashes with traversal（バックスラッシュを含む、親ディレクトリへの移動。）
     expect(() => Storage.getPlansDir(projectRoot, tricky)).toThrow(ESCAPES);
   });
 
@@ -325,6 +337,10 @@ describe('Storage – getPlansDir', () => {
 
     // The configured symlink path is accepted as long as it stays inside
     // the project root.
+    //
+    // 日本語
+    // 設定したシンボリックリンクは、プロジェクトルート内に収まる限り
+    // 受け付ける。
     expect(Storage.getPlansDir(project, './plans-link')).toBe(symlink);
   });
 
@@ -360,6 +376,9 @@ describe('Storage – getPlansDir', () => {
 describe('Storage – runtime path methods use getRuntimeBaseDir', () => {
   const customDir = path.resolve('custom');
   // Every case runs against the custom runtime base dir.
+  //
+  // 日本語
+  // 全ケースでカスタムのランタイム基準ディレクトリを使う。
   isolateRuntimeDir(() => {
     resetRuntimeDir();
     Storage.setRuntimeBaseDir(customDir);
@@ -383,6 +402,11 @@ describe('Storage – runtime path methods use getRuntimeBaseDir', () => {
     // IDE lock files are discovery anchors shared with the VS Code companion,
     // which can only see env vars (not settings-based runtimeOutputDir), so
     // getGlobalIdeDir must follow getGlobalQwenDir to keep both sides aligned.
+    //
+    // 日本語
+    // IDE のロックファイルは、VS Code コンパニオンと共有する探索の手掛かり。
+    // コンパニオンは環境変数しか見えず、設定由来の runtimeOutputDir は見えない。
+    // getGlobalIdeDir は getGlobalQwenDir に従い、双方の保存先を揃える。
     expect(Storage.getGlobalIdeDir()).toBe(
       path.join(Storage.getGlobalQwenDir(), 'ide'),
     );
@@ -659,7 +683,7 @@ describe('Storage – ensureAuditFallbackDir', () => {
     });
   }
 
-  /** The `n`th mkdirSync of `target` (or a path it accepts) runs `race` first. */
+  /** The `n`th mkdirSync of `target` (or a path it accepts) runs `race` first. （`target`、または対象として受理するパスの n 回目の mkdirSync で、先に `race` を実行する。） */
   function raceMkdir(
     target: string | ((dir: string) => boolean),
     n: number,
@@ -676,7 +700,7 @@ describe('Storage – ensureAuditFallbackDir', () => {
     );
   }
 
-  /** Like raceMkdir for readdirSync of `target`; `listFirst` lists first. */
+  /** Like raceMkdir for readdirSync of `target`; `listFirst` lists first. （`target` の readdirSync に対する raceMkdir と同様。`listFirst` なら先に内容を列挙する。） */
   function raceReaddir(
     target: string,
     n: number,
@@ -698,6 +722,12 @@ describe('Storage – ensureAuditFallbackDir', () => {
     // must not carry a branch that exists only to tolerate a test double.
     // Tests below restub readdirSync to reach shapes real tmpfs dirents never
     // have (untyped entries, EACCES) and mkdirSync as a race-injection seam.
+    //
+    // 日本語
+    // ファイル全体の fs モックを実際の API と同じ挙動に戻す。
+    // テストダブルだけを許容する分岐を、本番コードに持たせてはいけない。
+    // 以下のテストは、実際の tmpfs の Dirent では作れない項目（型なしや EACCES）を
+    // readdirSync の再モックで作り、mkdirSync を競合の挿入箇所に使う。
     mockRealpathSync.mockImplementation((p: unknown) =>
       actualFs.realpathSync(String(p)),
     );
@@ -725,6 +755,10 @@ describe('Storage – ensureAuditFallbackDir', () => {
     const mode = actualFs.statSync(ensure('/p')).mode;
     // On Windows mkdirSync's mode is a no-op and libuv emulates permission
     // bits by duplicating owner bits to group/other.
+    //
+    // 日本語
+    // Windows では mkdirSync のモード指定は作用しない。libuv は
+    // 所有者の権限ビットをグループとその他にコピーしてエミュレートする。
     if (process.platform !== 'win32') {
       expect(mode & 0o077).toBe(0);
       expect(mode & 0o700).toBe(0o700);
@@ -752,6 +786,11 @@ describe('Storage – ensureAuditFallbackDir', () => {
       // A dangling, looping, or file-targeting symlink tail fails the base
       // creation before any adoption check owns the state; the refusal must
       // be classified like its siblings, not escape as a raw errno trace.
+      //
+      // 日本語
+      // 末尾が切れたシンボリックリンク、循環するリンク、ファイルを指すリンクなら、
+      // 既存の場所の採用を検査する前に基準ディレクトリの作成が失敗する。
+      // 生の errno のまま上位へ出さず、ほかの拒否と同じように分類する。
       const tail = path.join(home, 'tail');
       const shapes = {
         dangling: () => actualFs.symlinkSync(path.join(home, 'nowhere'), tail),
@@ -777,6 +816,9 @@ describe('Storage – ensureAuditFallbackDir', () => {
       process.env['QWEN_HOME'] = path.join(repo, '.qwen-state');
       expectRefused(repo, INSIDE_REPO);
       // Refused before creating anything inside the working tree.
+      //
+      // 日本語
+      // 作業ツリー内で何かを作成する前に拒否する。
       expect(actualFs.existsSync(path.join(repo, '.qwen-state'))).toBe(false);
     }));
 
@@ -785,6 +827,12 @@ describe('Storage – ensureAuditFallbackDir', () => {
     // one, so a repo can be the audited root in one spelling and hold
     // QWEN_HOME in another. A byte-wise comparison misses that containment
     // and lands inside the working tree; the refusal must hold anyway.
+    //
+    // 日本語
+    // macOS のボリュームでは大文字小文字だけの違いは同じ場所を表すが、realpath は渡した表記を保つ。
+    // したがって監査対象のリポジトリと、その中の QWEN_HOME が別表記になる場合がある。
+    // バイト単位の比較では包含関係を見落とし、
+    // 作業ツリーの内側を保存先にしてしまう。表記が違っても拒否する必要がある。
     asDarwin(() =>
       withTemp('audit-CaseRepo-', (repo) => {
         const variant = repo.replace('audit-CaseRepo-', 'audit-caserepo-');
@@ -792,6 +840,9 @@ describe('Storage – ensureAuditFallbackDir', () => {
           process.env['QWEN_HOME'] = path.join(variant, '.qwen-state');
           expectRefused(repo, INSIDE_REPO);
           // Refused before creating anything inside the working tree.
+          //
+          // 日本語
+          // 作業ツリー内で何かを作成する前に拒否する。
           expect(actualFs.existsSync(path.join(variant, '.qwen-state'))).toBe(
             false,
           );
@@ -805,6 +856,10 @@ describe('Storage – ensureAuditFallbackDir', () => {
   it('lands case-variant spellings of one root at one leaf on case-insensitive platforms', () => {
     // Two spellings of the same physical repository must hash to one leaf,
     // or plan-files, guard-check, and relocation split across two roots.
+    //
+    // 日本語
+    // 同じ実体のリポジトリを二通りで表記しても、一つの末端へハッシュ化する必要がある。
+    // そうしないと plan-files、guard-check、移動処理が二つのルートに分かれる。
     asDarwin(() =>
       withTemp('audit-CaseRepo-', (repo) => {
         const variant = repo.replace('audit-CaseRepo-', 'audit-caserepo-');
@@ -819,6 +874,10 @@ describe('Storage – ensureAuditFallbackDir', () => {
       actualFs.mkdirSync(path.join(home, 'audits'), { recursive: true });
       // Predict the leaf the way the audited agent can: the hash is a pure
       // function of the project root.
+      //
+      // 日本語
+      // 監査対象のエージェントでも、同じ方法で末端の名前を予測できる。
+      // ハッシュはプロジェクトルートだけで決まるため。
       withPlantedLanding('/predictable', () =>
         expectRefused('/predictable', /not a directory/),
       );
@@ -831,11 +890,19 @@ describe('Storage – ensureAuditFallbackDir', () => {
       // mkdirSync(recursive) follows symlinks ABOVE the leaf and lstat skips
       // only the FINAL one, so a leaf-only check misses a redirected parent.
       // Planting `audits` is one raceless `ln -s`: ~/.qwen predates it.
+      //
+      // 日本語
+      // 再帰的な mkdirSync は末端より上のシンボリックリンクをたどり、lstat がたどらないのは
+      // 末端だけなので、末端だけの検査では親の参照先変更を見落とす。
+      // ~/.qwen は先に存在するため、`audits` にリンクを置くこと自体に競合は不要。
       withTemp('audit-attacker-', (attacker) => {
         actualFs.symlinkSync(attacker, path.join(home, 'audits'));
         try {
           expectRefused('/any/project', AUDITS_NOT_DIR);
           // Nothing was created inside the planter's directory.
+          //
+          // 日本語
+          // リンクを置いた側のディレクトリには何も作成していない。
           expect(actualFs.readdirSync(attacker)).toEqual([]);
         } finally {
           actualFs.rmSync(path.join(home, 'audits'), { force: true });
@@ -850,6 +917,11 @@ describe('Storage – ensureAuditFallbackDir', () => {
       // Validating the leaf alone leaves the escape open: artifacts land
       // BELOW it and mkdirSync treats a symlink-to-directory as a directory,
       // so writes "inside" follow the link while the leaf passes every check.
+      //
+      // 日本語
+      // 末端だけを検証しても外部へ出られる。成果物は末端より下に置き、
+      // mkdirSync はディレクトリへのシンボリックリンクをディレクトリとして扱う。
+      // そのため末端の検査がすべて通っても、内側への書き込みがリンク先に届く。
       withTemp('audit-out-', (escape) => {
         const leaf = ensure('/with-child');
         actualFs.symlinkSync(escape, path.join(leaf, SIDECAR));
@@ -864,6 +936,11 @@ describe('Storage – ensureAuditFallbackDir', () => {
       // Artifacts nest BELOW the leaf (audit-<ts>.sidecar/sidecar.json), so a
       // real subdirectory holding a symlinked file is the same escape as a
       // symlink child — validation must recurse, not stop at the leaf level.
+      //
+      // 日本語
+      // 成果物は末端より下に入れ子で置く（audit-<ts>.sidecar/sidecar.json）。
+      // 実ディレクトリの中にシンボリックリンクを置いた場合も、
+      // シンボリックリンクの子を直接置くのと同じなので、末端で止めず再帰的に検査する。
       const leaf = ensure('/nested-symlink');
       const victim = path.join(home, 'victim.md');
       actualFs.writeFileSync(victim, 'user content\n');
@@ -888,6 +965,13 @@ describe('Storage – ensureAuditFallbackDir', () => {
     // symlink. A FIFO plants the same shape without a socket's sun_path
     // cap, which the 64-char hash leaf exceeds (bind truncates on Linux,
     // fails on macOS).
+    //
+    // 日本語
+    // FIFO、ソケット、デバイスの項目はファイル種別のどの判定にも当てはまらない。
+    // 開くと処理が止まるか、反対側へ内容が流れるため、
+    // シンボリックリンクと同様に拒否する。FIFO なら、ソケットの sun_path の制限なしで
+    // 同じ種類の項目を作れる。64文字の末端名は上限を超え、
+    // ソケットの bind は Linux で切り詰められ、macOS で失敗する。
     const leaf = ensure('/with-special-file');
     const fifoPath = path.join(leaf, REPORT);
     const result = spawnSync('mkfifo', [fifoPath], { stdio: 'inherit' });
@@ -902,6 +986,10 @@ describe('Storage – ensureAuditFallbackDir', () => {
   it('keeps adopting a landing that holds a previous run own artifacts', () => {
     // The landing is REUSED (report and sidecar are durable), so refusing
     // a non-empty landing would refuse every run after the first.
+    //
+    // 日本語
+    // レポートと補助ファイルを残すため、保存先は繰り返し利用する。
+    // 空でない場所を拒否すると、初回以降のすべての実行を拒否してしまう。
     const leaf = ensure('/reused');
     actualFs.writeFileSync(path.join(leaf, REPORT), '# r\n');
     actualFs.mkdirSync(path.join(leaf, SIDECAR), { recursive: true });
@@ -912,6 +1000,11 @@ describe('Storage – ensureAuditFallbackDir', () => {
     // macOS `/var` → `/private/var`: plan-files and guard-check must hash
     // either spelling to one fallback root, or the relocation-containment
     // check spuriously fails.
+    //
+    // 日本語
+    // macOS の `/var` と `/private/var` は、plan-files と guard-check のどちらからも
+    // 同じ代替ルートへハッシュ化する必要がある。
+    // そうしないと移動先の包含範囲の検査が誤って失敗する。
     withTemp('audit-real-', (real) => {
       const link = path.join(os.tmpdir(), `audit-link-${Date.now()}`);
       try {
@@ -940,6 +1033,11 @@ describe('Storage – ensureAuditFallbackDir', () => {
       // Listing needs r while creating entries needs only w+x, so a 0300
       // landing still accepts writes: adoption must restore owner-read and
       // then validate, not skip validation because listing failed.
+      //
+      // 日本語
+      // 一覧表示には r が必要だが、作成には w と x だけで足りるため、0300 の保存先でも書き込める。
+      // 採用する際は所有者の読み取り権限を復元してから検証する。
+      // 列挙の失敗を理由に検証を省いてはいけない。
       const leaf = ensure('/planted-0300');
       rmrf(leaf);
       actualFs.mkdirSync(leaf);
@@ -983,6 +1081,11 @@ describe('Storage – ensureAuditFallbackDir', () => {
       // The pre-creation containment check resolves the deepest EXISTING
       // ancestor, so a missing QWEN_HOME passes it. A tail planted at the
       // mkdirSync seam (a same-UID race) must be caught by the re-check.
+      //
+      // 日本語
+      // 作成前の包含範囲の検査は最も深い既存の祖先を解決するので、
+      // QWEN_HOME が未作成でも通過する。同じ UID の競合を
+      // mkdirSync で再現し、末尾に置いたリンクが再検査で見つかることを確かめる。
       withTemp('audit-repo-', (repo) => {
         const target = path.join(repo, 'evil');
         actualFs.mkdirSync(target);
@@ -990,8 +1093,14 @@ describe('Storage – ensureAuditFallbackDir', () => {
         process.env['QWEN_HOME'] = base;
         raceMkdir(base, 1, () => actualFs.symlinkSync(target, base));
         // The audited root IS the repo the tail now points into.
+        //
+        // 日本語
+        // 末尾のリンクが指すリポジトリが、監査対象のルートである。
         expectRefused(repo, INSIDE_REPO);
         // Refused before anything was created inside the working tree.
+        //
+        // 日本語
+        // 作業ツリー内に何かを作成するより前に拒否する。
         expect(actualFs.existsSync(path.join(target, 'audits'))).toBe(false);
       });
     },
@@ -1003,6 +1112,11 @@ describe('Storage – ensureAuditFallbackDir', () => {
       // The first adoption validates `audits`, the second creates the leaf
       // THROUGH it: a swap in between relocates the landing past every check
       // that ran, so the pre-return re-validation must catch it.
+      //
+      // 日本語
+      // 一回目の採用で `audits` を検証し、二回目はそこを通って末端を作る。
+      // 途中で差し替わると、実行済みの検査では分からないまま保存先が移る。
+      // 返り値を返す直前の再検証で検出する必要がある。
       withTemp('audit-repo-', (repo) => {
         const stolen = path.join(repo, 'stolen');
         actualFs.mkdirSync(stolen);
@@ -1027,6 +1141,11 @@ describe('Storage – ensureAuditFallbackDir', () => {
       // Swapping a QWEN_HOME component ABOVE `audits` relocates the landing
       // while the re-adoption lstats still pass (both stay real dirs); only
       // the pre-return containment re-check sees the move.
+      //
+      // 日本語
+      // `audits` より上にある QWEN_HOME の構成要素を差し替えると、保存先全体が移る。
+      // 採用し直す際の lstat では両方とも実ディレクトリと判定されるため、
+      // 戻る前に包含範囲を再検査して初めて検出できる。
       withTemp('audit-repo-', (repo) => {
         const stolen = path.join(repo, 'stolen');
         actualFs.mkdirSync(stolen);
@@ -1038,6 +1157,9 @@ describe('Storage – ensureAuditFallbackDir', () => {
           actualFs.symlinkSync(stolen, inner);
         });
         // The audited root IS the repo the ancestor now points into.
+        //
+        // 日本語
+        // 祖先が現在指すリポジトリが、監査対象のルートである。
         expectRefused(repo, INSIDE_REPO);
       });
     },
@@ -1048,6 +1170,10 @@ describe('Storage – ensureAuditFallbackDir', () => {
     withTemp('audit-decoy-', (decoy) => {
       // Inject at the content check: the leaf's own lstat has already
       // passed, so only the pre-return re-validation can still see the swap.
+      //
+      // 日本語
+      // 内容の検査中に差し替えを起こす。末端自身の lstat は通過済みなので、
+      // 戻る直前の再検証でだけ差し替えを検知できる。
       mockReaddirSync.mockImplementationOnce((dir: unknown) => {
         rmrf(leaf);
         actualFs.symlinkSync(decoy, leaf);
@@ -1064,6 +1190,11 @@ describe('Storage – ensureAuditFallbackDir', () => {
       // The content check's snapshot precedes the pre-return re-validation;
       // a child planted in between passes the leaf-only re-adoption lstats,
       // so the re-validation must re-run the content check.
+      //
+      // 日本語
+      // 内容の検査によるスナップショットを取得した後、戻る前の再検証を行う。
+      // その間に子を置くと、末端だけを見る再採用の lstat は通過するため、
+      // 再検証では内容も改めて確認する必要がある。
       const leaf = ensure('/raced-child');
       withTemp('audit-race-', (escape) => {
         const audits = path.join(home, 'audits');
@@ -1082,6 +1213,12 @@ describe('Storage – ensureAuditFallbackDir', () => {
       // snapshot; a same-UID process can swap a listed file for a symlink
       // before the loop reaches it (the reused landing's names are
       // predictable). Every arm must decide from a fresh lstat instead.
+      //
+      // 日本語
+      // 内容の再検査では、自身が readdir から得たスナップショットで項目の型を知る。
+      // 同じ UID のプロセスは、反復処理が対象に到達する前に、
+      // 一覧のファイルをシンボリックリンクへ差し替えられる。再利用する保存先の項目名は予測できるため。
+      // すべての分岐が、その場で取り直した lstat に基づいて判定する必要がある。
       const leaf = ensure('/raced-swap');
       actualFs.writeFileSync(path.join(leaf, REPORT), '# report\n');
       withTemp('audit-swap-', (escape) => {
@@ -1089,6 +1226,10 @@ describe('Storage – ensureAuditFallbackDir', () => {
         raceMkdir(audits, 2, () => {
           // The swap, plus a stale snapshot still typing it a regular
           // file: the exact state the race leaves behind.
+          //
+          // 日本語
+          // 差し替えと、まだ通常ファイルと示す古いスナップショットを組み合わせる。
+          // 競合の直後に残る状態をそのまま再現する。
           actualFs.rmSync(path.join(leaf, REPORT));
           actualFs.symlinkSync(escape, path.join(leaf, REPORT));
           mockReaddirSync.mockImplementationOnce(() => [dirent(REPORT, true)]);
@@ -1102,6 +1243,11 @@ describe('Storage – ensureAuditFallbackDir', () => {
     // A non-directory `audits` makes the containment check's realpath fail
     // with ENOTDIR; that must fall through to the adoption checks and their
     // actionable message instead of escaping as a raw errno.
+    //
+    // 日本語
+    // `audits` がディレクトリでなければ、包含範囲を検証する realpath が
+    // ENOTDIR で失敗する。生の errno として上位へ伝えず、既存の場所の採用時の検査へ進めて、
+    // 対処できるメッセージを出す必要がある。
     actualFs.writeFileSync(path.join(home, 'audits'), 'planted\n');
     expectRefused('/audits-as-file', AUDITS_NOT_DIR);
   });
@@ -1110,6 +1256,11 @@ describe('Storage – ensureAuditFallbackDir', () => {
     // At the pre-return site nothing downstream owns a resolution failure:
     // a swap that makes realpath fail (EACCES/ELOOP/ENOTDIR) must fail
     // closed, not be swallowed into returning an unvalidated landing.
+    //
+    // 日本語
+    // 戻る直前の検査に失敗しても後続で解決エラーを処理する処理はない。
+    // 差し替えで realpath が EACCES、ELOOP、ENOTDIR などになる場合は、
+    // 安全側に倒して拒否し、未検証の保存先を返してはいけない。
     mockRealpathSync.mockImplementation((p: unknown) => {
       const target = String(p);
       if (target.startsWith(home)) {
@@ -1144,6 +1295,12 @@ describe('Storage – ensureAuditFallbackDir', () => {
       // symlinks: swapping the child for a link to a clean dir in between
       // validates the target and keeps the link. The arm must re-lstat the
       // child after the recursion returns.
+      //
+      // 日本語
+      // ディレクトリの分岐では lstat の後、リンクをたどる readdir で再帰する。
+      // 間に子を安全なディレクトリへのリンクに差し替えると、リンク先が
+      // 検証されリンク自体が残る。そのため再帰から戻った後で、
+      // 子を lstat でもう一度確認する必要がある。
       const leaf = ensure('/raced-dir-child');
       const sidecar = path.join(leaf, SIDECAR);
       actualFs.mkdirSync(sidecar);
@@ -1164,6 +1321,11 @@ describe('Storage – ensureAuditFallbackDir', () => {
       // The post-recursion re-lstat races a landing reused across runs: a
       // child removed between the recursive walk and that re-lstat leaves
       // nothing to validate and must not fail the adoption.
+      //
+      // 日本語
+      // 再帰後の lstat は複数回の実行で共用する保存先への別の操作と競合する。
+      // 再帰走査と lstat の間に子が削除された場合は検証対象がなく、
+      // 採用を失敗させてはいけない。
       const leaf = ensure('/vanished-dir-child');
       const sidecar = path.join(leaf, SIDECAR);
       actualFs.mkdirSync(sidecar);
@@ -1179,6 +1341,12 @@ describe('Storage – ensureAuditFallbackDir', () => {
       // swap inside either returns a symlinked landing; the re-adoption
       // lstats must run again after them. (The earlier leaf race injects at
       // the FIRST content check, before the re-adoption lstats.)
+      //
+      // 日本語
+      // 最後の内容と包含範囲の再検査では末端のリンクをたどるため、
+      // どちらかの途中に差し替えると、リンクになった保存先を返してしまう。
+      // 両方の後で、再採用時の lstat をやり直す必要がある。前の末端の競合テストは、
+      // 再採用時の lstat より前にある最初の内容検査で差し替える。
       const leaf = ensure('/raced-leaf-late');
       withTemp('audit-attacker-', (attacker) => {
         raceReaddir(leaf, 2, () => {
@@ -1197,10 +1365,19 @@ describe('Storage – ensureAuditFallbackDir', () => {
       // Swapping the `audits` parent relocates the whole landing while the
       // final content and containment checks FOLLOW the new root and pass;
       // only a re-adoption lstat after those checks can still see the swap.
+      //
+      // 日本語
+      // 親の `audits` を差し替えると保存先全体が移るが、
+      // 最後の内容と包含範囲の検査は新しいルートをたどって成功する。
+      // これらの検査後の再採用の lstat でだけ、差し替えを検出できる。
       const leaf = ensure('/raced-audits-late');
       withTemp('audit-attacker-', (attacker) => {
         // The relocation target must hold the predictable leaf name, or the
         // follow-based checks would fail ENOENT instead of passing the swap.
+        //
+        // 日本語
+        // 移動先にも、予測可能な名前を持つ末端を作っておく必要がある。
+        // なければリンクをたどる検査は差し替えを通さず、ENOENT で失敗してしまう。
         actualFs.mkdirSync(path.join(attacker, path.basename(leaf)));
         const audits = path.join(home, 'audits');
         raceReaddir(leaf, 2, () => {

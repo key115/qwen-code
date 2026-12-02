@@ -33,6 +33,7 @@ describe('defaultContextBindings', () => {
   it('has a block for every context that needs default bindings', () => {
     const contexts = defaultContextBindings.map((b) => b.context);
     // Global, Chat, Autocomplete, etc.
+    // Global、Chat、Autocomplete などのコンテキスト。
     expect(contexts).toContain('Global');
     expect(contexts).toContain('Chat');
     expect(contexts).toContain('Dialog');
@@ -109,7 +110,7 @@ describe('parseContextBindings', () => {
       {
         context: 'Chat',
         bindings: {
-          enter: null, // Explicit unbind
+          enter: null, // Explicit unbind（割り当ての明示的な解除。）
           tab: 'input:queueMessage',
         },
       },

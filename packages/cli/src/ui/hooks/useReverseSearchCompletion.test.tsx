@@ -240,6 +240,9 @@ describe('useReverseSearchCompletion', () => {
       );
 
       // should only return the two entries containing "foo"
+      //
+      // 日本語
+      // "foo" を含む2項目だけが返るはずです。
       expect(result.current.suggestions.map((s) => s.value)).toEqual([
         'foo',
         'barfoo',

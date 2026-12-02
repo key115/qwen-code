@@ -43,6 +43,8 @@ public class WakeRecovery {
                 }
                 // A stamped head's seal already proved a due input at this
                 // revision; only an unstamped head needs the journal replay.
+                // 印付きのヘッドは封印時にこのリビジョンで期限に達した入力があると確認済みである。
+                // ジャーナルの再生が必要なのは印のないヘッドだけ。
                 if (!candidate.stamped()) {
                     var proof = store.hasPendingInput(candidate);
                     if (proof.isEmpty()) {

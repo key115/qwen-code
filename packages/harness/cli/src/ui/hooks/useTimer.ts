@@ -14,6 +14,10 @@ import { useState, useEffect, useRef } from 'react';
  * @param resetKey A key that resets the elapsed time to 0 when changed.
  * @returns The elapsed time in seconds.
  */
+// 毎秒進むタイマーを管理するフック。
+// isActive が無効になったら、経過時間を保持して一時停止する。
+// resetKey が変わると経過時間を 0 に戻す。
+// 戻り値は経過秒数。
 export const useTimer = (isActive: boolean, resetKey: unknown) => {
   const [elapsedTime, setElapsedTime] = useState(0);
   const timerRef = useRef<NodeJS.Timeout | null>(null);
@@ -26,9 +30,12 @@ export const useTimer = (isActive: boolean, resetKey: unknown) => {
     }
 
     // Manage interval
+    // 繰り返しタイマーを管理する。
     if (isActive) {
       // Clear previous interval unconditionally before starting a new one
       // This handles resetKey changes while active, ensuring a fresh interval start.
+      // 新しい繰り返しタイマーを開始する前に、前のタイマーを必ず解除する。
+      // 有効なまま resetKey が変わっても、最初から計時し直せる。
       if (timerRef.current) {
         clearInterval(timerRef.current);
       }

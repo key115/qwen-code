@@ -23,7 +23,10 @@ import java.util.Map;
 import java.util.Set;
 import java.util.stream.StreamSupport;
 
-/** Reads command permissions from the committed journal, never from caller-supplied approval data. */
+/** Reads command permissions from the committed journal, never from caller-supplied approval data.
+ * コマンドの権限はコミット済みのジャーナルから読み取る。呼び出し元が渡した承認データは使わ
+ * ない。
+ */
 @Component
 public final class ManagedExtensionCommandVerifier implements RuntimeExtensionCommandVerifier {
     private final JdbcTemplate jdbc;
@@ -95,6 +98,8 @@ public final class ManagedExtensionCommandVerifier implements RuntimeExtensionCo
             }
         }
         // Recovery reads only this committed stage and its original owner, including while configuration admission is closed.
+        // 復旧時に読み取るのは、このコミット済みステージと当初の所有者だけである。設定の受け入れを停止し
+        // ている間も同じである。
         if ("execute".equals(operation.get("action").textValue())) {
             var owner = sessions.requireSession(tenant, harness);
             var approval = jdbc.queryForList("SELECT COALESCE(selected_approval_mode, approval_mode) FROM ma_session"

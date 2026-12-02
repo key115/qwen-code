@@ -48,6 +48,8 @@ function getServerDescription(config: MCPServerConfig): string {
  * For a single pending server: shows 3 radio options.
  * For multiple: iterates through each server one at a time.
  */
+// プロジェクト単位の MCP サーバーを許可または拒否する画面。
+// 保留中のサーバーが1件なら3つの選択肢を表示し、複数あれば順に1件ずつ確認する。
 export const McpServerApprovalDialog: React.FC<
   McpServerApprovalDialogProps
 > = ({ pendingServers, onComplete }) => {
@@ -58,6 +60,7 @@ export const McpServerApprovalDialog: React.FC<
 
   const handleReject = useCallback(() => {
     // On escape, reject all pending servers
+    // Esc を押したら保留中のサーバーをすべて拒否する。
     const results: McpApprovalResult[] = serverNames.map((name) => ({
       serverName: name,
       choice: McpApprovalChoice.REJECT,
@@ -70,6 +73,7 @@ export const McpServerApprovalDialog: React.FC<
   }
 
   // Handle all servers at once with a single choice
+  // 1回の選択ですべてのサーバーをまとめて処理する。
   const isSingle = serverNames.length === 1;
 
   const options: Array<RadioSelectItem<McpApprovalChoice>> = isSingle

@@ -39,6 +39,10 @@ public final class RuntimeBrokerHttpController implements AutoCloseable {
         AsyncContext async = request.startAsync();
         // Existing client and operation deadlines govern completion; do not
         // introduce the container's shorter default asynchronous timeout.
+        //
+        // 日本語
+        // 完了期限は既存のクライアントと操作の期限に従う。
+        // コンテナが既定で持つ、より短い非同期タイムアウトは適用しない。
         async.setTimeout(0);
         ServletExchange exchange = new ServletExchange(request, response, async);
         exchanges.add(exchange);
@@ -132,6 +136,9 @@ public final class RuntimeBrokerHttpController implements AutoCloseable {
                     async.complete();
                 } catch (IllegalStateException ignored) {
                     // The container has already completed or failed the exchange.
+                    //
+                    // 日本語
+                    // コンテナがこのやり取りをすでに完了させたか、エラーとして終了している。
                 }
             }
         }

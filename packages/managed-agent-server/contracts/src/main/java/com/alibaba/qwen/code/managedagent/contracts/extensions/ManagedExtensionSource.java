@@ -7,7 +7,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.time.Instant;
 
-/** Application-owned assets. Implementations authorize each resolve and never change a revision's bytes. */
+/** Application-owned assets. Implementations authorize each resolve and never change a revision's bytes. （アプリケーションが所有するアセット。実装は解決のたびに認可を確認し、各リビジョンのバイト列を変更しない。） */
 public interface ManagedExtensionSource {
     String id();
     Resolved resolve(Context context, Reference reference) throws IOException;
@@ -39,12 +39,12 @@ public interface ManagedExtensionSource {
         }
     }
 
-    /** archiveId is private adapter state, not a URL, public response or durable credential. */
+    /** archiveId is private adapter state, not a URL, public response or durable credential. （archiveId はアダプターの非公開状態であり、URL、公開応答、永続的な認証情報としては使わない。） */
     record Resolved(Reference reference, String archiveId, String expectedDigest) {
         @Override public String toString() { return "Resolved[reference=" + reference + ", archiveId=redacted]"; }
     }
 
-    /** Use NOT_FOUND for both nonexistent and inaccessible assets. */
+    /** Use NOT_FOUND for both nonexistent and inaccessible assets. （存在しないアセットもアクセス権のないアセットも NOT_FOUND で応答する。） */
     final class Failure extends RuntimeException {
         public enum Reason { NOT_FOUND, UNAVAILABLE, INVALID_SOURCE }
         private final Reason reason;

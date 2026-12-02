@@ -226,6 +226,9 @@ export interface SlashCommandProcessorActions {
 
 /**
  * Hook to define and process slash commands (e.g., /help, /clear).
+ *
+ * 日本語
+ * /help や /clear などのスラッシュコマンドを定義して処理するフック。
  */
 export const useSlashCommandProcessor = (
   config: Config | null,
@@ -1621,6 +1624,9 @@ export const useSlashCommandProcessor = (
                   return await handleSlashCommand(
                     result.originalInvocation.raw,
                     // Pass the approved commands as a one-time grant for this execution.
+                    //
+                    // 日本語
+                    // 承認されたコマンドを今回の実行限りの許可として渡す。
                     new Set(approvedCommands),
                     undefined,
                     invocationItemId,

@@ -23,6 +23,7 @@ import { buildCompactionStatusMessage } from './compactWireFrames.js';
 
 export interface SessionCompressionStatusBridge {
   /** Clear a running status when a turn terminates without a terminal progress event. */
+  // 進捗の終端イベントなしにターンが終わった場合、実行中の状態表示を消す。
   clear(): void;
   dispose(): void;
 }
@@ -66,6 +67,7 @@ export function installSessionCompressionStatusBridge(options: {
 
   coreEvents.on(CoreEvent.CompressionProgress, handleProgress);
   // Failed compression usage also covers manual and subagent requests.
+  // 圧縮失敗時の使用量には、手動とサブエージェントの要求も含める。
   const unsubscribeUsage = coreEvents.onSessionEvent(
     CoreEvent.CompressionUsage,
     options.sessionId,

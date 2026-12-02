@@ -1209,6 +1209,8 @@ describe('startCommand.handler', () => {
     // discards the disconnect() return value and awaits only this hook, so
     // the pending promise must hang off it for the test to detect a
     // regression that exits before the drain settles.
+    // 排出完了を待つ取り決めがあるのは waitForDisconnect。
+    // disconnectChannels は disconnect() の戻り値を捨ててこのフックだけを待つので、排出前の終了を検出するには保留中の Promise をこのフックから返す必要がある。
     const waitForDisconnect = vi.fn(
       () =>
         new Promise<void>((resolve) => {
@@ -1239,6 +1241,8 @@ describe('startCommand.handler', () => {
       await vi.waitFor(() => expect(waitForDisconnect).toHaveBeenCalled());
       // Let a real macrotask elapse: if shutdown did not await the drain,
       // exit(0) would have fired by now.
+      // 実際のマクロタスクを一度通す。
+      // シャットダウンが排出完了を待っていなければ、この時点で exit(0) が呼ばれている。
       await new Promise((resolve) => setImmediate(resolve));
       expect(exitSpy).not.toHaveBeenCalled();
 
@@ -1557,6 +1561,8 @@ describe('startCommand.handler', () => {
 
       // Transient cleanup does not preempt crash recovery: the sessions
       // still restore on the replacement bridge.
+      // 一時状態の後始末でクラッシュ復旧を妨げない。
+      // 置き換えたブリッジでセッションは引き続き復元される。
       expect(mockRouterRestoreSessions).toHaveBeenCalledTimes(1);
     } finally {
       processOnSpy.mockRestore();

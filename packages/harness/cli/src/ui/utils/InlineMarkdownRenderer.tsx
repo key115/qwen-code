@@ -29,6 +29,9 @@ const RenderInlineInternal: React.FC<RenderInlineProps> = ({
   // opening color code on the first wrapped line, so chalk-applied colors are
   // dropped on continuation lines. The Text color prop is reapplied by Ink to
   // every wrapped line, which preserves the color across line breaks.
+  // defaultColor は chalk で文字列に埋め込む代わりに、React の Text のプロパティで設定する。
+  // Ink の折り返し経路（trim:false、hard:true）では開始色コードが最初の行にしか出力されず、chalk の色は折り返した後の行で失われる。
+  // Text の色プロパティなら Ink が各行に適用し直すため、行をまたいでも色を保てる。
   const ansiText = applyMarkdown(text, undefined, codespanColor);
 
   return <Text color={defaultColor}>{ansiText}</Text>;

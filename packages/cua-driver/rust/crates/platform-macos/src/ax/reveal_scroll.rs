@@ -1,5 +1,8 @@
 //! Native background scrolling adapted from upstream #4861/#5079. Selection
 //! is read-only; dispatch reveals one element without waiting or replaying.
+//!
+//! 上流の #4861 と #5079 をもとにしたネイティブのバックグラウンドスクロール。対象選択では
+//! 状態を変更せず、実行時には1つの要素を表示範囲に移して、待機や再実行は行わない。
 
 use core_foundation::base::{CFRelease, CFRetain, CFTypeRef};
 use std::time::{Duration, Instant};
@@ -20,6 +23,8 @@ impl Drop for Element {
 }
 
 // Retained AX proxies already cross blocking workers in the element cache.
+// 参照を保持した AX プロキシは、既存の要素キャッシュでも
+// ブロッキング処理のワーカー間を移動する。
 unsafe impl Send for Element {}
 
 impl Element {
@@ -40,6 +45,9 @@ impl RevealTarget {
 
     /// The caller holds the background mutation lease and has just gated this
     /// exact element. Consume the target so no retry can follow an AX error.
+    ///
+    /// 呼び出し元がバックグラウンド変更のリースを保持し、直前にこの要素の操作可否を
+    /// 確認済み。AX エラー後に再試行されないよう、対象の所有権を消費する。
     pub unsafe fn dispatch(self, pid: i32, window_id: u32) -> Result<i32, &'static str> {
         if !belongs_to(self.element.ptr(), pid, window_id)
             || crate::windows::resolve_window_owner(pid, window_id)
@@ -157,6 +165,8 @@ fn pick_target(
         .filter(|(index, (rect, leaf))| {
             // AX can clamp an earlier row to the far edge. Respect the known
             // visible document order before revealing another row.
+            // AX は前の行の位置を表示領域の端に丸めることがある。別の行を
+            // 見える位置へ移動する前に、判明している文書内の表示順を尊重する。
             *leaf
                 && sliver(rect)
                 && past_edge(viewport, direction, *rect)
@@ -224,6 +234,9 @@ unsafe fn scroll_container(
 
 /// Select from one exact window. The supplied element remains retained by the
 /// blocking caller; the returned target owns its own reference across awaits.
+///
+/// 指定された1つのウィンドウから選択する。渡された要素の参照はブロッキング処理の
+/// 呼び出し元が保持し、返却する対象は await をまたぐ間も自身の参照を保持する。
 pub(crate) unsafe fn prepare(
     pid: i32,
     window_id: u32,

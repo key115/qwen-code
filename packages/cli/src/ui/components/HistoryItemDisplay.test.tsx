@@ -389,8 +389,14 @@ describe('<HistoryItemDisplay />', () => {
     );
 
     // The ANSI codes should be escaped for display.
+    //
+    // 日本語
+    // 表示用の ANSI 制御コードがエスケープされていること。
     expect(lastFrame()).toContain('Hello, \\u001b[31mred\\u001b[0m world!');
     // The raw ANSI codes should not be present.
+    //
+    // 日本語
+    // 生の ANSI 制御コードが残っていないこと。
     expect(lastFrame()).not.toContain('Hello, \u001b[31mred\u001b[0m world!');
   });
 

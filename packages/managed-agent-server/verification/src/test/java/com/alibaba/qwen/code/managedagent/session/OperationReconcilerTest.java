@@ -40,6 +40,9 @@ import static org.mockito.Mockito.when;
 /**
  * D7-2: one rule settles every acceptance-unknown operation, and only from
  * its kind's evidence. A parked operation is never claimed or sent again.
+ *
+ * D7-2。受付の成否が不明な全操作に同じ確定規則を適用し、各操作種別に対応する証拠だけを使う。
+ * 保留した操作は再取得も再送もしない。
  */
 class OperationReconcilerTest {
     private static final String TENANT = "tenant";
@@ -94,10 +97,12 @@ class OperationReconcilerTest {
         target.set(childRun("running", false));
         reconciler.reconcile();
         // Still unproven: parked again, never sent.
+        // 依然として証拠がないため、もう一度保留し、送信しない。
         verify(store).settleParkedOperation(PARKED_CANCEL,
                 AcceptanceVerdict.unknown(), RECHECK_AT);
         // The close cascade recorded a stop since: the parked cancel's
         // request is recorded too.
+        // その後、終了の連鎖処理が停止を記録したので、保留中のキャンセル要求も記録済みとなる。
         target.set(childRun("running", true));
         reconciler.reconcile();
         verify(store).settleParkedOperation(PARKED_CANCEL,
@@ -119,6 +124,8 @@ class OperationReconcilerTest {
 
     // An unreadable record must not pin a parked operation at the head of
     // the page: it is parked again for a whole recheck.
+    // レコードを読めなくても、保留操作がページの先頭を占有し続けてはならない。次の再確認周期まで再び
+    // 保留する。
     @Test
     void aReconciliationThatFailsWaitsAWholeRecheck() {
         when(store.findParkedOperations(anyInt()))
@@ -133,6 +140,8 @@ class OperationReconcilerTest {
 
     // A Turn input reads the Session journal through the store, and the
     // same rule settles it: the Harness is never asked again.
+    // ターンの入力はストアを通じてセッションのジャーナルを読み、同じ規則で確定する。Harness
+    // に再び問い合わせることはない。
     @Test
     void aParkedInputSettlesFromTheJournalOnly() {
         when(store.findParkedOperations(anyInt()))
@@ -151,6 +160,8 @@ class OperationReconcilerTest {
 
     // The settle's own guard keeps a row that left the parked state, but
     // the reconciler does not even read evidence for one.
+    // 保留を離れた行は確定処理自身のガードでも保護されるが、照合処理はそもそもその行の証拠を読み取ら
+    // ない。
     @Test
     void aRowNoLongerParkedIsLeftAlone() {
         when(store.findParkedOperations(anyInt()))
@@ -167,6 +178,8 @@ class OperationReconcilerTest {
     // A kind outside any Session lists its own parked rows and settles with
     // effects of its own, also when its evidence cannot be read; the Session
     // store's settle never touches it.
+    // どのセッションにも属さない種別は自身の保留行を一覧し、証拠を読み取れない場合を含めて自身の効果で
+    // 確定する。セッションストアの確定処理は扱わない。
     @Test
     void aKindOutsideAnySessionScansAndSettlesThroughItsSource() {
         ParkedOperation landed = new ParkedOperation(TENANT, null, "wop_1",
@@ -216,6 +229,9 @@ class OperationReconcilerTest {
     // coordinator's recovery shares. The scan only hands rows out, so the
     // next task on that single thread runs while the probe is still blocked,
     // and a row being reconciled is not handed out twice.
+    // #14456 のレビュー。SSH の検査は対象ノードで最長1分待つなど、証拠の取得は停止しうるが、走査はほか
+    // の全コーディネーターの復旧と同じスケジューラーで動く。走査は行を引き渡すだけなので、検査の待機中
+    // も単一スレッド上の次のタスクは動き、照合中の行を二重に引き渡すこともない。
     @Test
     void aBlockedEvidenceReadNeverHoldsTheSharedScheduler()
             throws Exception {
@@ -333,7 +349,7 @@ class OperationReconcilerTest {
         return provider;
     }
 
-    /** Runs each reconciliation on the calling thread. */
+    /** Runs each reconciliation on the calling thread. （各照合を呼び出し元のスレッドで実行する。） */
     private static final java.util.concurrent.ExecutorService DIRECT =
             new java.util.concurrent.AbstractExecutorService() {
                 @Override

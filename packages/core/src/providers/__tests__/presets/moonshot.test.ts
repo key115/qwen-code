@@ -56,6 +56,9 @@ describe('moonshotProvider', () => {
       findProviderByCredentials(CHINA_BASE_URL, 'MOONSHOT_API_KEY')?.id,
     ).toBe('moonshot');
     // Wrong base URL for the right key must not match.
+    //
+    // 日本語
+    // 正しいキーでも、ベース URL が違えば一致してはいけません。
     expect(
       findProviderByCredentials(
         'https://wrong.example.com/v1',
@@ -80,6 +83,9 @@ describe('moonshotProvider', () => {
     expect(models).toHaveLength(4);
 
     // K3 always thinks: mandatory, never a plain enable_thinking toggle.
+    //
+    // 日本語
+    // K3 では思考が必須で、enable_thinking だけのオン・オフ指定は使いません。
     expect(models?.[0]).toMatchObject({
       id: 'kimi-k3',
       name: '[Kimi] kimi-k3',

@@ -9,6 +9,9 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 
 // Mock fs module
+//
+// 日本語
+// fs モジュールをモックに置き換える。
 vi.mock('node:fs', () => ({
   existsSync: vi.fn(),
   mkdirSync: vi.fn(),
@@ -17,6 +20,9 @@ vi.mock('node:fs', () => ({
 }));
 
 // Mock i18n module
+//
+// 日本語
+// i18n モジュールをモックに置き換える。
 vi.mock('./index.js', () => ({
   detectSystemLanguage: vi.fn(),
   getLanguageNameFromLocale: vi.fn((locale: string) => {
@@ -36,6 +42,9 @@ vi.mock('./index.js', () => ({
 }));
 
 // Mock @qwen-code/qwen-code-core
+//
+// 日本語
+// @qwen-code/qwen-code-core をモックに置き換える。
 vi.mock('@qwen-code/qwen-code-core', () => ({
   Storage: {
     getGlobalQwenDir: vi.fn(() => '/mock/home/.qwen'),
@@ -235,6 +244,9 @@ describe('languageUtils', () => {
 
       const writtenContent = vi.mocked(fs.writeFileSync).mock.calls[0][1];
       // The marker should have -- removed, but the heading preserves original
+      //
+      // 日本語
+      // マーカーからは -- を取り除く。見出しには元の表記が残る。
       expect(writtenContent).toContain(
         '# Output language preference: Test--Language',
       );
@@ -398,6 +410,9 @@ describe('languageUtils', () => {
       initializeLlmOutputLanguage('Japanese');
 
       // Should NOT overwrite - user's existing file takes precedence
+      //
+      // 日本語
+      // 利用者が用意した既存ファイルを優先し、上書きしない。
       expect(fs.writeFileSync).not.toHaveBeenCalled();
     });
 
@@ -570,6 +585,9 @@ Always use formal tone.
       vi.mocked(i18n.detectSystemLanguage).mockReturnValue('en');
 
       // Should not throw, and should create new file
+      //
+      // 日本語
+      // 例外を送出せず、新しいファイルを作ることを確認する。
       expect(() => initializeLlmOutputLanguage()).not.toThrow();
       expect(fs.writeFileSync).toHaveBeenCalled();
     });
@@ -584,6 +602,9 @@ Always use formal tone.
       initializeLlmOutputLanguage();
 
       // Should not overwrite since file already has Chinese
+      //
+      // 日本語
+      // ファイルに中国語の設定があるため上書きしない。
       expect(fs.writeFileSync).not.toHaveBeenCalled();
     });
   });

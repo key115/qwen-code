@@ -24,6 +24,7 @@ describe('requestConsentInteractive', () => {
     );
 
     // First call enqueues the modal.
+    // 最初の呼び出しでモーダルをキューに入れる。
     expect(setConfirmationRequest).toHaveBeenCalledTimes(1);
     const enqueued = calls[0];
     expect(enqueued).not.toBeNull();
@@ -32,11 +33,14 @@ describe('requestConsentInteractive', () => {
     expect(request.onCancel).toBeTypeOf('function');
 
     // Simulate the user picking "Yes".
+    // ユーザーが "Yes" を選んだ場合を再現する。
     request.onConfirm(true);
 
     await expect(pending).resolves.toBe(true);
     // Second call clears the modal — this is the regression that caused
     // `/skills link` to freeze the UI.
+    // ２回目の呼び出しでモーダルを閉じる。ここが退行したため、
+    // 以前は `/skills link` で UI が固まった。
     expect(setConfirmationRequest).toHaveBeenCalledTimes(2);
     expect(setConfirmationRequest).toHaveBeenLastCalledWith(null);
   });

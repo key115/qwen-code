@@ -7,5 +7,6 @@ import static com.alibaba.acp.sdk.protocol.agent.response.SetSessionModeResponse
 public class SetSessionModeResponse extends Response<SetSessionModeResponseResult> {
     public static class SetSessionModeResponseResult {
         // Empty result class as per schema
+        // スキーマでフィールドが定義されていない結果を表すクラス。
     }
 }

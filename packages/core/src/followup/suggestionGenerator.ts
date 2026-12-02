@@ -26,6 +26,10 @@ const debugLogger = createDebugLogger('FOLLOWUP');
 /**
  * Prompt for suggestion generation.
  * Instructs the model to predict the user's next input.
+ *
+ * 日本語
+ * 候補生成用のプロンプトです。
+ * ユーザーが次に入力する内容を予測するようモデルに指示します。
  */
 export const SUGGESTION_PROMPT = `[SUGGESTION MODE: Suggest what the user might naturally type next.]
 
@@ -67,6 +71,9 @@ Reply with ONLY the suggestion, no quotes or explanation.`;
 
 /**
  * JSON schema for the suggestion response.
+ *
+ * 日本語
+ * 候補の応答形式を定義する JSON スキーマです。
  */
 const SUGGESTION_SCHEMA: Record<string, unknown> = {
   type: 'object',
@@ -80,7 +87,7 @@ const SUGGESTION_SCHEMA: Record<string, unknown> = {
   required: ['suggestion'],
 };
 
-/** Minimum assistant turns before generating suggestions */
+/** Minimum assistant turns before generating suggestions （候補を生成するまでに必要なアシスタントの最小ターン数です。） */
 const MIN_ASSISTANT_TURNS = 2;
 const MAX_CONTEXT_CHARS = 4_000;
 const CONTEXT_SEPARATOR = '\n\n';
@@ -183,10 +190,21 @@ function compactConversation(history: readonly Content[]): string {
 /**
  * Generate a prompt suggestion using an LLM call.
  *
+ *
+ * 日本語
+ * LLM を呼び出して、入力プロンプトの候補を生成します。
  * @param config - App config (provides BaseLlmClient and model)
+ *
+ * BaseLlmClient とモデルを提供するアプリの設定です。
  * @param conversationHistory - Full conversation history as Content[]
+ *
+ * Content[] 型の会話履歴全体です。
  * @param abortSignal - Signal to cancel the LLM call (e.g., when user types)
+ *
+ * ユーザーの入力時などに LLM の呼び出しを中断するシグナルです。
  * @returns Object with suggestion text and optional filter reason, or null on error/early skip
+ *
+ * 候補テキストと任意の除外理由を返します。エラーや早期終了の場合は null です。
  */
 export async function generatePromptSuggestion(
   config: Config,
@@ -196,6 +214,9 @@ export async function generatePromptSuggestion(
 ): Promise<{ suggestion: string | null; filterReason?: string }> {
   if (abortSignal.aborted) return { suggestion: null };
   // Don't suggest in very early conversations
+  //
+  // 日本語
+  // 会話の初期段階では候補を出しません。
   const modelTurns = conversationHistory.filter(
     (c) => c.role === 'model',
   ).length;
@@ -205,6 +226,9 @@ export async function generatePromptSuggestion(
 
   try {
     // Try cache-aware forked query if enabled and params available
+    //
+    // 日本語
+    // 機能が有効でパラメーターが揃っていれば、キャッシュを考慮した分岐クエリを試します。
     const sessionId = config.getSessionId();
     const cacheSafeSessionId = options?.enableCacheSharing
       ? getCacheSafeParamsSessionId()
@@ -216,6 +240,12 @@ export async function generatePromptSuggestion(
     // can hold ANOTHER session's transcript + systemInstruction. Only use it
     // when it belongs to THIS session; otherwise fall back to the
     // session-safe base-LLM path (#9233).
+    //
+    // 日本語
+    // キャッシュ向けパラメーターの保持場所はプロセス全体で共有されます。
+    // 別セッションのトランスクリプトや systemInstruction が入ることがあります。
+    // 現在のセッションの値だけを使います。それ以外の場合は、
+    // 現在のセッション内で安全なベース LLM の経路に戻ります（#9233）。
     const model = options?.model ?? config.getFastModel() ?? config.getModel();
     const useCache = cacheSafe?.model === model;
     const cacheSharingState = useCache
@@ -266,7 +296,7 @@ export async function generatePromptSuggestion(
   }
 }
 
-/** Generate suggestion via cache-aware forked query */
+/** Generate suggestion via cache-aware forked query （キャッシュを考慮した分岐クエリで候補を生成します。） */
 async function generateViaForkedQuery(
   config: Config,
   cacheSafeParams: CacheSafeParams,
@@ -289,6 +319,9 @@ async function generateViaForkedQuery(
   }
 
   // Fallback: try parsing text as JSON
+  //
+  // 日本語
+  // フォールバックとして、テキストを JSON として解析します。
   if (result.text) {
     try {
       const parsed = JSON.parse(result.text) as Record<string, unknown>;
@@ -296,6 +329,9 @@ async function generateViaForkedQuery(
       return typeof raw === 'string' ? raw : null;
     } catch {
       // Model returned plain text — use it directly
+      //
+      // 日本語
+      // モデルがプレーンテキストを返したので、そのまま使用します。
       return result.text;
     }
   }
@@ -303,7 +339,7 @@ async function generateViaForkedQuery(
   return null;
 }
 
-/** Generate via runSideQuery (always reports usage) */
+/** Generate via runSideQuery (always reports usage) （runSideQuery で生成します。この経路では使用量を常に報告します。） */
 async function generateViaBaseLlm(
   config: Config,
   conversationHistory: Content[],
@@ -324,18 +360,28 @@ async function generateViaBaseLlm(
     model,
     // Suggestions are best-effort UI hints; if the model is unavailable,
     // the user shouldn't pay 7× the latency for a hint they may ignore.
+    //
+    // 日本語
+    // 候補は可能な場合にだけ表示する UI のヒントです。
+    // モデルが利用できない状況で、採用されるとは限らないヒントのために待ち時間を7倍に増やさないようにします。
     maxAttempts: 1,
   });
 
   const text = result.text;
   if (text) {
     // Try to parse as JSON first (model might return {"suggestion": "..."})
+    //
+    // 日本語
+    // モデルが {"suggestion": "..."} を返すことがあるので、まず JSON として解析します。
     try {
       const parsed = JSON.parse(text) as Record<string, unknown>;
       const s = parsed['suggestion'];
       if (typeof s === 'string') return s;
     } catch {
       // Not JSON — use raw text as the suggestion
+      //
+      // 日本語
+      // JSON でなければ、未加工のテキストを候補にします。
     }
     return text;
   }
@@ -343,7 +389,7 @@ async function generateViaBaseLlm(
   return null;
 }
 
-/** Single-word suggestions allowed through the too_few_words filter */
+/** Single-word suggestions allowed through the too_few_words filter （too_few_words フィルターは、1語だけの候補も許可する場合があります。） */
 const ALLOWED_SINGLE_WORDS = new Set([
   'yes',
   'yeah',
@@ -400,6 +446,11 @@ function hasSentenceBoundary(suggestion: string): boolean {
 // Created on first use, and only on a Node build with full ICU: on a
 // small-icu build the first .segment() call can crash the process (#11747),
 // and this filter also runs on paths the CLI's ICU startup probe never covers.
+//
+// 日本語
+// 最初に使うときに、完全版の ICU を持つ Node ビルドの場合だけ生成します。
+// small-icu ビルドでは最初の .segment() でプロセスがクラッシュすることがあり（#11747）、
+// このフィルターは、CLI 起動時の ICU チェックを通らない経路でも動きます。
 let wordSegmenter: Intl.Segmenter | null | undefined;
 
 function getWordSegmenter(): Intl.Segmenter | null {
@@ -422,7 +473,7 @@ export function _setWordSegmenterForTest(
   wordSegmenter = segmenter;
 }
 
-/** Word count for scripts written without spaces, or null without full ICU. */
+/** Word count for scripts written without spaces, or null without full ICU. （空白で単語を区切らない文字体系の単語数を返します。完全版の ICU がなければ null です。） */
 function countSegmentedWords(text: string): number | null {
   const segmenter = getWordSegmenter();
   if (!segmenter) return null;
@@ -435,6 +486,9 @@ function countSegmentedWords(text: string): number | null {
 
 /**
  * Returns the filter reason if the suggestion should be suppressed, or null if it passes.
+ *
+ * 日本語
+ * 候補を非表示にする場合はその理由を返します。候補を表示できる場合は null です。
  */
 export function getFilterReason(suggestion: string): string | null {
   const lower = suggestion.toLowerCase();
@@ -446,6 +500,11 @@ export function getFilterReason(suggestion: string): string | null {
   // ESC/CSI, etc.) could be injected into the terminal. Rejecting here keeps the
   // displayed and inserted text consistent, since the accept path strips them on
   // buffer.insert.
+  //
+  // 日本語
+  // 候補の表示前に、C0 と C1 の制御バイトおよび ANSI エスケープを拒否します。
+  // 採用処理の buffer.insert でもそれらを取り除くので、先に拒否することで
+  // 表示と入力欄への挿入でテキストの扱いを揃えます。
   // eslint-disable-next-line no-control-regex
   if (/[\u0000-\u001f\u007f-\u009f]/.test(suggestion)) return 'control_chars';
 
@@ -478,6 +537,10 @@ export function getFilterReason(suggestion: string): string | null {
 
   // CJK text has no spaces — skip whitespace-based word count checks
   // and use character count instead
+  //
+  // 日本語
+  // CJK のテキストは空白で単語を区切らないため、
+  // 空白区切りの単語数の代わりに文字数で判定します。
   const hasCJK = /[\u4e00-\u9fff\u3040-\u309f\u30a0-\u30ff\uac00-\ud7af]/.test(
     suggestion,
   );
@@ -486,27 +549,41 @@ export function getFilterReason(suggestion: string): string | null {
   // with a dictionary-based segmenter instead of using CJK character bounds.
   // Only where the whitespace count cannot decide: a suggestion with spaces
   // (e.g. Thai plus a path or command) keeps the whitespace bounds.
+  //
+  // 日本語
+  // タイ語、ラオ語、クメール語、ビルマ語も単語を空白で区切りません。
+  // 単語は CJK の1文字より長いため、CJK 向けの文字数の範囲は使わず、
+  // 辞書ベースのセグメンターで単語数を数えます。
+  // この処理を使うのは、空白で区切っても判定できない場合だけです。
+  // タイ語にパスやコマンドが混ざるなど、空白を含む候補には従来の空白区切りの上限を適用します。
   const hasSpacelessScript =
     /[\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u.test(
       suggestion,
     );
   if (hasSpacelessScript && !hasCJK && wordCount < 2) {
-    if (suggestion.startsWith('/')) return null; // slash commands ok
+    if (suggestion.startsWith('/')) return null; // slash commands ok（スラッシュコマンドは許可します。）
     if (suggestion.length < 2) return 'too_few_words';
     const words = countSegmentedWords(suggestion);
     // Without a segmenter, fall back to a character bound sized for these
     // scripts' multi-character words.
+    //
+    // 日本語
+    // セグメンターが使えない場合は、
+    // これらの文字体系で単語が複数の文字からなることを考慮した文字数の制限を使います。
     if (words === null ? suggestion.length > 60 : words > 12) {
       return 'too_many_words';
     }
   } else if (!hasCJK) {
     if (wordCount < 2) {
-      if (suggestion.startsWith('/')) return null; // slash commands ok
+      if (suggestion.startsWith('/')) return null; // slash commands ok（スラッシュコマンドは許可します。）
       if (!ALLOWED_SINGLE_WORDS.has(lower)) return 'too_few_words';
     }
     if (wordCount > 12) return 'too_many_words';
   } else {
     // For CJK: filter if too short (< 2 chars) or too long (> 30 chars)
+    //
+    // 日本語
+    // CJK の場合、2文字未満か30文字超なら除外します。
     if (suggestion.length < 2) return 'too_few_words';
     if (suggestion.length > 30) return 'too_many_words';
   }
@@ -536,6 +613,10 @@ export function getFilterReason(suggestion: string): string | null {
 /**
  * Returns true if the suggestion should be filtered out.
  * Convenience wrapper around getFilterReason for tests and simple checks.
+ *
+ * 日本語
+ * 候補を除外すべき場合に true を返します。
+ * テストや簡単な判定で使う getFilterReason のラッパーです。
  */
 export function shouldFilterSuggestion(suggestion: string): boolean {
   return getFilterReason(suggestion) !== null;

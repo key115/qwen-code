@@ -8,61 +8,80 @@
 /**
  * Type definitions for the `qwen install` self-installation subsystem.
  */
+// `qwen install` が自身をインストールする仕組みの型定義。
 
 // ---------------------------------------------------------------------------
 // Command options
 // ---------------------------------------------------------------------------
+// コマンドのオプション
 
 /**
  * Parsed CLI flags for `qwen install`.
  */
+// `qwen install` の解析済み CLI フラグ。
 export interface InstallOptions {
   /** Overwrite existing installation without version check */
+  // バージョンの確認を省略して既存のインストールを上書きする。
   force: boolean;
   /** Suppress non-error output (for script invocation) */
+  // エラー以外の出力を抑える（スクリプトから呼ぶ場合）。
   quiet: boolean;
   /** Skip PATH configuration */
+  // PATH の設定を省く。
   skipPath: boolean;
   /** Compatibility no-op retained for older install scripts */
+  // 旧インストールスクリプトとの互換性を保つため、何もせず受け付ける。
   skipVerify: boolean;
   /** Target version to install (defaults to latest from manifest) */
+  // インストール対象のバージョン。既定はマニフェストの最新版。
   version?: string;
 }
 
 // ---------------------------------------------------------------------------
 // PATH configuration result
 // ---------------------------------------------------------------------------
+// PATH の設定結果
 
 /**
  * Result of attempting to configure the system PATH.
  */
+// システムの PATH 設定を試みた結果。
 export interface PathConfigResult {
   /** Whether the PATH was actually modified */
+  // PATH を実際に変更したかどうか。
   modified: boolean;
   /** Reason PATH modification was skipped (if not modified) */
+  // PATH を変更しなかった場合の理由。
   skipReason?:
     | 'runtime_path_exists'
     | 'rc_file_configured'
     | 'user_skip'
     | 'error';
   /** Detected user shell */
+  // 検出したユーザーのシェル。
   detectedShell: string;
   /** Configuration file that was modified (if any) */
+  // 変更した設定ファイル（変更した場合）。
   configFile?: string;
   /** Method used: RC file append (Unix) or Registry (Windows) */
+  // 利用した方法。Unix では RC ファイルへの追記、Windows ではレジストリ。
   method?: 'rc_append' | 'registry';
   /** Error message if modification failed */
+  // 変更に失敗した場合のエラーメッセージ。
   errorMessage?: string;
 }
 
 // ---------------------------------------------------------------------------
 // Install step tracking
 // ---------------------------------------------------------------------------
+// インストール手順の進捗管理
 
 /**
  * Each discrete step in the installation flow, used for step-timing and
  * error-stage attribution.
  */
+// インストール中の各工程。工程ごとの所要時間と、エラーが
+// 起きた段階の判定に使う。
 export type InstallStep =
   | 'resolve_dirs'
   | 'acquire_lock'
@@ -88,6 +107,8 @@ export type InstallStep =
  * What an install did relative to the versioned binaries already in the
  * install dir: `noop` when the target was installed and the run only relinked.
  */
+// インストール先にあるバージョン別の実行ファイルに対して行った処理。
+// 対象版がすでに存在し、リンクを張り直しただけなら `noop`。
 export type InstallPathKind =
   | 'noop'
   | 'fresh'
@@ -98,12 +119,16 @@ export type InstallPathKind =
 // ---------------------------------------------------------------------------
 // Error classification (avoids raw error strings / PII)
 // ---------------------------------------------------------------------------
+// エラーの分類（生のメッセージや個人情報は含めない）
 
 /**
  * Categorized error types.
  * Used instead of raw error messages to prevent PII leakage and enable
  * structured analysis.
  */
+// 分類済みのエラー種別。
+// 生のエラーメッセージの代わりに使い、個人情報の漏洩を防いで構造化した
+// 分析を可能にする。
 export type InstallErrorCategory =
   | 'network'
   | 'checksum'
@@ -119,16 +144,21 @@ export type InstallErrorCategory =
  * Classify an error into a safe category.
  * Inspects error codes and message patterns — never exposes raw strings.
  */
+// エラーを外部に示せる安全なカテゴリーに分類する。
+// エラーコードとメッセージのパターンを調べる。生の文字列は公開しない。
 export function classifyError(err: unknown): InstallErrorCategory {
   if (!(err instanceof Error)) return 'unknown';
 
   const msg = err.message.toLowerCase();
   // Child-process errors (execSync/spawn) carry a numeric exit status as
   // `code`; only string codes participate in errno-style classification.
+  // execSync/spawn など子プロセスのエラーの `code` は
+  // 数値の終了状態。errno 形式の分類には文字列のコードだけを使う。
   const rawCode = (err as { code?: unknown }).code;
   const code = typeof rawCode === 'string' ? rawCode.toLowerCase() : undefined;
 
   // Permission errors
+  // 権限エラー
   if (
     code === 'eacces' ||
     code === 'eperm' ||
@@ -138,6 +168,7 @@ export function classifyError(err: unknown): InstallErrorCategory {
   }
 
   // Disk space errors
+  // ディスク容量のエラー
   if (
     code === 'enospc' ||
     msg.includes('no space') ||
@@ -147,6 +178,7 @@ export function classifyError(err: unknown): InstallErrorCategory {
   }
 
   // Network / download errors
+  // ネットワーク・ダウンロードのエラー
   if (
     code === 'econnreset' ||
     code === 'econnrefused' ||
@@ -164,6 +196,7 @@ export function classifyError(err: unknown): InstallErrorCategory {
   }
 
   // Timeout (non-network)
+  // ネットワーク以外のタイムアウト
   if (
     msg.includes('timeout') ||
     msg.includes('timed out') ||
@@ -173,6 +206,7 @@ export function classifyError(err: unknown): InstallErrorCategory {
   }
 
   // Checksum mismatch
+  // チェックサムの不一致
   if (
     msg.includes('sha256') ||
     msg.includes('checksum') ||
@@ -182,6 +216,7 @@ export function classifyError(err: unknown): InstallErrorCategory {
   }
 
   // Extraction failures
+  // 展開の失敗
   if (
     msg.includes('extract') ||
     msg.includes('tar') ||
@@ -192,6 +227,7 @@ export function classifyError(err: unknown): InstallErrorCategory {
   }
 
   // Lock conflicts
+  // ロックの競合
   if (
     msg.includes('another update process') ||
     msg.includes('lock') ||
@@ -201,6 +237,7 @@ export function classifyError(err: unknown): InstallErrorCategory {
   }
 
   // Platform unsupported
+  // 未対応のプラットフォーム
   if (
     msg.includes('no compatible binary') ||
     msg.includes('unsupported platform')
@@ -214,8 +251,10 @@ export function classifyError(err: unknown): InstallErrorCategory {
 // ---------------------------------------------------------------------------
 // Error detail capture (message + code)
 // ---------------------------------------------------------------------------
+// エラー詳細（メッセージとコード）の取得
 
 /** Max reported length of an install error message. */
+// インストールエラーのメッセージで報告する最大長。
 export const INSTALL_ERROR_MESSAGE_MAX_LENGTH = 512;
 
 export interface InstallErrorInfo {
@@ -225,8 +264,13 @@ export interface InstallErrorInfo {
    * {message, code} here silently dropped both (object-spread bypasses
    * excess-property checks).
    */
+  // 長さを制限した元のエラーメッセージ。呼び出し元が `...extractErrorInfo(err)` で
+  // 展開しても両方のフィールドが残るよう、errorCode と組にして返す。以前のように
+  // {message, code} を返すと両方とも通知なしで失われた（オブジェクトの展開が
+  // 余分なプロパティの型検査を通らないため）。
   errorMessage?: string;
   /** Node/system error code (e.g. EACCES, UNABLE_TO_VERIFY_LEAF_SIGNATURE) */
+  // Node またはシステムのエラーコード（例：EACCES、UNABLE_TO_VERIFY_LEAF_SIGNATURE）。
   errorCode?: string;
 }
 
@@ -235,6 +279,9 @@ export interface InstallErrorInfo {
  * The `code` is an enum-like identifier and never carries user data; the
  * message is truncated to bound payload size.
  */
+// 例外として投げられた任意の値から、安全に扱えるエラー詳細を取り出す。
+// `code` は列挙値のような識別子で、ユーザーのデータを含まない。送信するデータの
+// 大きさを制限するため、メッセージは途中で切り詰める。
 export function extractErrorInfo(err: unknown): InstallErrorInfo {
   if (!(err instanceof Error)) {
     return {};

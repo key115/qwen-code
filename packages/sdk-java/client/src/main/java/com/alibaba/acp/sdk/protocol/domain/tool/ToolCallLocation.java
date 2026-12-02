@@ -7,6 +7,7 @@ public class ToolCallLocation extends Meta {
     private Integer line;
 
     // Getters and setters
+    // ゲッターとセッター
     public String getPath() {
         return path;
     }

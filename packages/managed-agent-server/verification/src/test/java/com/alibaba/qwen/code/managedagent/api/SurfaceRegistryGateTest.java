@@ -35,6 +35,15 @@ import static org.mockito.Mockito.mock;
  * boot supplies — registering the controller mounts the same handler
  * mapping without those deployments. The negative halves of the gate live
  * in {@link SurfaceRegistryGateNegativeTest}.
+ *
+ * D6 の対応検査。公開・WebShell コントローラーと条件付きの内部コントローラーを含め、モジュールが
+ * 登録する全ハンドラーを SurfaceRegistry と完全に一致させる。新規ルートの登録漏れや、
+ * 削除したルートの古い登録を防ぐ。Session ストアのコントローラーはデプロイ時と同じくプロパティで
+ * 有効化する。ツール公開のコントローラーはここで直接登録する。
+ * qwen.managed-agent.tool-publication.enabled を有効にするには、どのテスト環境も用意しない OSS
+ * クライアントと Runtime Broker ストアの Bean が必要なためである。
+ * 直接登録でも同じハンドラーマッピングを検査できる。異常系は SurfaceRegistryGateNegativeTest
+ * で確認する。
  */
 @SpringBootTest(properties = {
         "spring.datasource.url=jdbc:h2:mem:surface-gate;MODE=MySQL;"
@@ -68,6 +77,8 @@ class SurfaceRegistryGateTest {
     // The acceptance walk keys the dual-purpose events route off its
     // first capability; that order is EnumSet's ordinal iteration, so the
     // declaration order of Capability is load-bearing here.
+    // 二つの用途を持つイベントルートについて、受け入れテストは先頭の機能で処理を決める。その順序は
+    // EnumSet の列挙定数順なので、ここでは Capability の宣言順が意味を持つ。
     @Test
     void theDualPurposeEventsRouteLeadsWithTurnSubmit() {
         assertThat(SurfaceRegistry.PUBLIC_TURN_EVENTS.capabilities()
@@ -110,6 +121,9 @@ class SurfaceRegistryGateTest {
     /**
      * Every (method, template) pair a module-owned controller mounts, from
      * every {@link RequestMappingHandlerMapping} in the application.
+     *
+     * アプリケーション内のすべての RequestMappingHandlerMapping から、モジュール所有のコントローラー
+     * が登録する（メソッド、テンプレート）の組を列挙する。
      */
     static Set<String> moduleRoutes(ApplicationContext context) {
         Set<String> routes = new TreeSet<>();
@@ -129,6 +143,9 @@ class SurfaceRegistryGateTest {
                         // An untyped @RequestMapping mounts every HTTP
                         // method; without the sentinel the handler lands in
                         // neither set and the bijection passes silently.
+                        // HTTP メソッドを指定しない @RequestMapping はすべてのメソッドを登録する。
+                        // 番兵値がなければこのハンドラーはどちらの集合にも入らず、一対一対応の検査が誤って成功
+                        // する。
                         routes.add("* " + pattern);
                         continue;
                     }
@@ -145,6 +162,9 @@ class SurfaceRegistryGateTest {
      * The exact-bijection arm both the positive and the negative tests
      * assert on; every key names the offending route so the failure points
      * at the route, not the count.
+     *
+     * 正常系・異常系の双方が確認する厳密な一対一対応。それぞれのキーが不一致のルートを示すため、
+     * 失敗時には件数でなく該当ルートを特定できる。
      */
     static Map<String, String> drift(Set<String> mounted) {
         Map<String, String> drift = new TreeMap<>();
@@ -184,6 +204,9 @@ class SurfaceRegistryGateTest {
         // qwen.managed-agent.channels.enabled, which requires an isolated
         // internal listener this boot does not provision; registering the
         // controller mounts the same handler mapping without the deployment.
+        // チャネルアダプターのコントローラーは qwen.managed-agent.channels.enabled に依存し、専用の内部
+        // リスナーが必要だが、このテストではそれを用意しない。コントローラーを直接登録することで、
+        // 同じハンドラーマッピングをデプロイ環境なしで検査する。
         @Bean
         ManagedChannelAdapterController surfaceGateChannelAdapter() {
             return new ManagedChannelAdapterController(

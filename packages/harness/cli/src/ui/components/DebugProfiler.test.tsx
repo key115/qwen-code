@@ -55,6 +55,7 @@ describe('DebugProfiler', () => {
     for (let i = 0; i < ACTION_TIMESTAMP_CAPACITY + 10; i++) {
       profiler.reportAction();
       // To ensure we don't trigger the debounce
+      // 連続した更新をまとめるタイマーが発火しないようにする。
       profiler.lastActionTimestamp = 0;
     }
     expect(profiler.actionTimestamps.size).toBe(ACTION_TIMESTAMP_CAPACITY);
@@ -64,6 +65,7 @@ describe('DebugProfiler', () => {
     for (let i = 0; i < FRAME_TIMESTAMP_CAPACITY + 10; i++) {
       profiler.reportFrameRendered();
       // To ensure we don't trigger the debounce
+      // 連続した更新をまとめるタイマーが発火しないようにする。
       profiler.lastFrameStartTime = 0;
     }
     expect(profiler.possiblyIdleFrameTimestamps.size).toBe(
@@ -228,6 +230,7 @@ describe('DebugProfiler', () => {
 describe('DebugProfiler Component', () => {
   beforeEach(() => {
     // Reset the mock implementation before each test
+    // 各テストの前にモックの実装をリセットする。
     vi.mocked(useUIState).mockReturnValue({
       showDebugProfiler: false,
       constrainHeight: false,

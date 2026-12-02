@@ -25,6 +25,8 @@ export function mdField(s: unknown): string {
   // half is stripCommentGrammar — one implementation shared with the
   // verbatim-prose exits, so a hardening of the strip reaches both body
   // paths at once.
+  // コードスパンから値がはみ出す逆引用符と改行を処理する。
+  // コメント構文は stripCommentGrammar で処理し、文章をそのまま引用する場合とも実装を共有して、強化を両方の出力経路に反映する。
   const inner = stripCommentGrammar(String(s).replace(/[`\r\n]+/g, ' ')).trim();
   // A value that strips to nothing would emit a bare pair of backticks, which
   // is not a code span at all: two such runs in one paragraph pair up as
@@ -59,5 +61,9 @@ export function stripCommentGrammar(s: unknown): string {
   // — a non-string or missing field must degrade to rendered prose, never a
   // TypeError, because a thrown compose loses the whole round, Criticals
   // included (this module's stated invariant for every malformed shape).
+  // mdField と同じく値を文字列に変換する。
+  // scriptLintGate は補助ファイルを実行時に検証せず ScriptLintReport として JSON.parse し、その項目を引用する。
+  // レビューエージェントが書き換えられるファイルなので、文字列以外や値の欠落も文章として表示できるようにする。
+  // 合成中の TypeError でラウンド全体が失われると重大な指摘まで消えてしまうため、不正な形でもこのモジュールの方針を守る。
   return String(s).replace(/<!--|-->/g, ' ');
 }

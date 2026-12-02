@@ -17,6 +17,8 @@ import type { SemanticColors } from '../../semantic-tokens.js';
  * - ui.active: #2ADB5C (fallback would use AccentBlue #6AD86C)
  * - ui.dark: #2A2926 (fallback would use DarkGray #484743)
  */
+// DefaultDark では、Theme コンストラクターの既定の対応表が設計指定と異なる箇所の色を明示する。
+// text.response は Foreground の #EEEEEB に代えて #D4D4CF、ui.active は AccentBlue の #6AD86C に代えて #2ADB5C、ui.dark は DarkGray の #484743 に代えて #2A2926 を使う。
 const defaultDarkSemanticColors: SemanticColors = {
   text: {
     primary: darkTheme.Foreground,

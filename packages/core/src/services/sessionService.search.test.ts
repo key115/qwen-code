@@ -9,6 +9,9 @@
  * module-level `vi.mock`) because the search streams real bytes from disk
  * via `fs.createReadStream` — same rationale as
  * sessionService.corruption.test.ts.
+ *
+ * 日本語
+ * SessionService.searchSessionContent のテストです。モジュール単位の vi.mock を使わないよう、別ファイルに置きます。検索は fs.createReadStream でディスク上のバイトを逐次読み取るためです。sessionService.corruption.test.ts を分けた理由と同じです。
  */
 
 import fs from 'node:fs';
@@ -130,7 +133,7 @@ const search = (
 const idsOf = (hits: Array<{ sessionId: string }>) =>
   hits.map((hit) => hit.sessionId);
 
-/** Asserts `query` yields exactly one hit whose snippet contains `expected`. */
+/** Asserts `query` yields exactly one hit whose snippet contains `expected`. （query の結果が一件だけで、抜粋に expected が含まれることを検証します。） */
 async function soleHit(query: string, expected: string) {
   const hits = await search(query);
   expect(hits).toHaveLength(1);
@@ -139,6 +142,9 @@ async function soleHit(query: string, expected: string) {
 }
 
 // Lone lead surrogate, or lone trail surrogate.
+//
+// 日本語
+// 対になるコード単位のない、上位または下位のサロゲートです。
 const LONE_SURROGATE =
   /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
 
@@ -261,10 +267,17 @@ describe('SessionService.searchSessionContent', () => {
 
     // A double-space query still matches the single-space text, and the
     // snippet stays a bounded excerpt instead of the whole message.
+    //
+    // 日本語
+    // 空白が二つある検索語も空白が一つのテキストに一致します。
+    // 抜粋には長さ制限を適用し、メッセージ全文にはなりません。
     const hit = await soleHit('alpha  beta', 'alpha beta');
     expect(hit.snippet.length).toBeLessThan(200);
 
     // The other direction: a single-space query matches newline-separated text.
+    //
+    // 日本語
+    // 逆向きのケースです。空白一つの検索語は、改行で区切ったテキストにも一致します。
     writeUser(SESSION_B, 'b1', 'qdrant\npipeline');
     const cross = await search('qdrant pipeline');
     expect(idsOf(cross)).toContain(SESSION_B);
@@ -272,6 +285,9 @@ describe('SessionService.searchSessionContent', () => {
 
   it('keeps the snippet window correct when lowercasing changes string length', async () => {
     // U+0130 folds to two UTF-16 code units, shifting a naive index.
+    //
+    // 日本語
+    // U+0130 を小文字にすると UTF-16 の二つのコード単位になるため、単純な位置計算ではずれます。
     writeUser(SESSION_A, 'a1', `${'İ'.repeat(50)} needle`);
     await soleHit('needle', 'needle');
   });
@@ -279,6 +295,10 @@ describe('SessionService.searchSessionContent', () => {
   it('matches supplementary-plane case pairs in both directions', async () => {
     // Deseret uppercase folds to supplementary-plane lowercase code points;
     // a per-UTF-16-unit fold would leave it unchanged and miss the match.
+    //
+    // 日本語
+    // デゼレット文字の大文字は、補助平面の小文字のコードポイントに変換されます。
+    // UTF-16 コード単位ごとに変換すると変わらず、一致を見落とします。
     writeUser(SESSION_A, 'a1', '𐐀𐐯𐑊𐐮𐐻𐐯𐐼');
 
     await expect(search('𐐀𐐯𐑊𐐮𐐻𐐯𐐼'.toLowerCase())).resolves.toHaveLength(1);
@@ -291,9 +311,18 @@ describe('SessionService.searchSessionContent', () => {
     // Whole-string lowercasing maps word-final Σ to ς while a per-code-point
     // fold yields σ — without unification, Greek text ending in sigma never
     // matches, not even a byte-identical query.
+    //
+    // 日本語
+    // 文字列全体の小文字化は語末の Σ を ς にしますが、コードポイントごとに変換すると
+    // σ になります。統一しなければ、シグマで終わるギリシャ語のテキストには、
+    // バイト単位で同じ検索語でも一致しません。
     writeUser(SESSION_A, 'a1', 'ΟΔΥΣΣΕΥΣ');
     // Text-side ς (how Greek is normally written) exercises the fold loop's
     // own normalizeSigma: the uppercase fixture folds to σ without it.
+    //
+    // 日本語
+    // ギリシャ語で通常使う ς を本文側に置き、変換ループ自身の normalizeSigma を通します。
+    // これがなければ、大文字のフィクスチャーは σ になります。
     writeUser(SESSION_B, 'b1', 'οδυσσευς');
 
     for (const query of ['οδυσσευς', 'οδυσσευσ', 'ΟΔΥΣΣΕΥΣ']) {
@@ -312,6 +341,10 @@ describe('SessionService.searchSessionContent', () => {
   it('never ends the snippet window on a lone lead surrogate', async () => {
     // The match sits at the message start so the window end lands inside
     // the astral run, exercising the end-side clamp.
+    //
+    // 日本語
+    // 一致箇所をメッセージの冒頭に置き、抜粋の終端が補助平面の文字の並びの途中に来るようにします。
+    // これにより終端側の境界調整を検証します。
     writeUser(SESSION_A, 'a1', `needle ${'🚀'.repeat(40)}`);
     const hit = await soleHit('needle', 'needle');
     expect(hit.snippet).not.toMatch(LONE_SURROGATE);
@@ -320,6 +353,10 @@ describe('SessionService.searchSessionContent', () => {
   it('does not match text stripped by the user-prompt display projection', async () => {
     // Legacy payload-less record: the trailing hook-submit-context part is
     // not user-visible, so text inside it must not match.
+    //
+    // 日本語
+    // ペイロードがない以前の形式のレコードです。末尾の hook-submit-context は
+    // ユーザーには表示されないため、内部のテキストを検索結果に含めてはいけません。
     writeSession(SESSION_A, [
       recordFor(SESSION_A, {
         uuid: 'a1',
@@ -337,6 +374,9 @@ describe('SessionService.searchSessionContent', () => {
     await expect(search('visible prompt')).resolves.toHaveLength(1);
 
     // An authoritative empty displayText must not fall back to model-facing parts.
+    //
+    // 日本語
+    // 確定した表示用の displayText が空なら、モデル向けの要素へ代替してはいけません。
     writeSession(SESSION_B, [
       recordFor(SESSION_B, {
         uuid: 'b1',

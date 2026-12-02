@@ -312,6 +312,8 @@ type InteractiveStartupConfig = Config & {
  * (`isCompacting`) but its visible state is rendered by
  * CompressionProgressIndicator, so it must be kept out of displayed history.
  */
+// /compact が ui.setPendingItem で設定する COMPRESSION 項目は、コマンドの内部ロックとして使う。
+// isCompacting によって追加入力をキューに入れられるようにするためのもので、進捗は CompressionProgressIndicator が表示するので、履歴の表示対象からは外す。
 function isPendingCompactionMarker(item: HistoryItemWithoutId): boolean {
   return (
     item.type === MessageType.COMPRESSION &&
@@ -377,6 +379,7 @@ type SessionDisplayTitleSource =
   | null;
 
 /** Normalizes a persisted custom title for the prompt border label. */
+// 保存済みのカスタムタイトルを、入力欄の枠に載せるラベル用に整える。
 function toSessionName(raw: string | undefined): string | undefined {
   const cleaned = raw ? sanitizeTitleText(raw) : '';
   return cleaned || undefined;
@@ -405,7 +408,10 @@ function toStartupInitializationError(error: unknown): Error {
 
 // Stable noops for an externally supplied session —
 // hoisted to module scope so they don't bust downstream useMemo deps.
+// 外部から渡されたセッション用の、何もしない固定の関数。
+// 下流の useMemo の依存値が変わらないよう、モジュールのスコープに置く。
 /** Predicate: is this a user-submitted prompt rather than an internal command. */
+// 内部コマンドと区別して、ユーザーが送信したプロンプトかどうかを判定する。
 const isUserPrompt = (cmd: {
   commandMode: string;
   targetAgentId?: string;
@@ -431,6 +437,9 @@ const NOOP_HANDLE_EXTERNAL_IMPORT_APPROVAL = (
  * live data. Stored in customDialog state — avoids stale-closure issues
  * that occur when passing tasks as a prop at setCustomDialog() call time.
  */
+// カスタムダイアログの状態に保持するラッパー。
+// 統合されたタスクをコンテキストから取得するため、画面には常に最新のデータが出る。
+// setCustomDialog() の時点でプロパティとして渡した値が後で古くなる問題を防ぐ。
 function LiveUnifiedTaskPanel({
   onClose,
   addInfoItem,
@@ -501,6 +510,8 @@ export const AppContainer = (props: AppContainerProps) => {
   // Stable identity so useHistory's addItem stays referentially stable across
   // renders. An inline arrow here cascades into per-render re-fires of every
   // effect that depends on addItem (e.g. useTerminalSetupPrompt → ps fork).
+  // useHistory が返す addItem を描画の前後で同じ参照に保つ。
+  // ここで毎回アロー関数を作ると、addItem を参照するすべての effect が再実行され、たとえば useTerminalSetupPrompt が描画ごとに ps を起動してしまう。
   const onRecordItem = useCallback(
     (item: HistoryItemWithoutId) => recordSupplementaryHistoryRef.current(item),
     [],
@@ -579,12 +590,15 @@ export const AppContainer = (props: AppContainerProps) => {
   // The state machine is the single source of truth for focus/overlay state.
   // We derive the legacy booleans from the snapshot for backward compatibility
   // during incremental migration of downstream consumers.
+  // フォーカスとオーバーレイの状態は AppFocusStateMachine で一元管理する。
+  // 利用側を段階的に移行する間は、状態のスナップショットから従来の真偽値も取り出し、互換性を保つ。
   const focusMachine = useAppFocusMachine();
-  useAppFocusContextSync(); // syncs machine → KeyboardContextRegistry
+  useAppFocusContextSync(); // syncs machine → KeyboardContextRegistry（状態マシンの値を KeyboardContextRegistry に同期する。）
 
   const [showDebugProfiler, setShowDebugProfiler] = useState(false);
 
   // ── Unified Task Registry ──
+  // タスクを一元管理するレジストリ
   const taskRegistry = useMemo(() => new TaskRegistry(), []);
   useEffect(() => {
     config.taskRegistry = taskRegistry;
@@ -635,6 +649,8 @@ export const AppContainer = (props: AppContainerProps) => {
       // Applies to agent tasks too, not just workflows: once the retain is
       // gone a terminal task that is already past its grace period must leave
       // the rail right away instead of waiting for the next eviction tick.
+      // ワークフローだけでなくエージェントのタスクにも適用する。
+      // 保持する理由がなくなった時点ですでに猶予期間を過ぎた終了済みタスクは、次回の定期整理を待たずサイドバーから取り除く。
       taskRegistry.evictTerminal(taskId);
     },
     [taskRegistry],
@@ -651,6 +667,7 @@ export const AppContainer = (props: AppContainerProps) => {
       if (removedTaskId === viewedAgentTaskId) {
         // No retainReason cleanup needed: TaskRegistry.remove() deletes the
         // task before emitting task_removed.
+        // TaskRegistry.remove() はタスクを削除してから task_removed を通知するため、retainReason を別途片付ける必要はない。
         setViewedAgentTaskId(undefined);
       }
       if (removedTaskId === viewedWorkflowTaskId) {
@@ -664,6 +681,7 @@ export const AppContainer = (props: AppContainerProps) => {
     };
   }, [taskRegistry, viewedAgentTaskId, viewedWorkflowTaskId]);
   // Periodic eviction of terminal tasks past their grace period
+  // 猶予期間を過ぎた終了済みタスクを定期的に取り除く。
   useEffect(() => {
     const interval = setInterval(() => taskRegistry.evictAllTerminal(), 1_000);
     return () => clearInterval(interval);
@@ -698,6 +716,7 @@ export const AppContainer = (props: AppContainerProps) => {
   );
   // Ref tracks whether a customDialog is currently open, so the guarded
   // setter below never has a stale closure over `customDialog`.
+  // カスタムダイアログが開いているかを ref に保持し、下の状態更新関数が古い customDialog を参照しないようにする。
   const customDialogRef = useRef<React.ReactNode | null>(null);
   customDialogRef.current = customDialog;
 
@@ -705,10 +724,12 @@ export const AppContainer = (props: AppContainerProps) => {
    * Guarded setter: rejects opening a new dialog when one is already
    * displayed. Closing (passing null) is always allowed.
    */
+  // 表示中のダイアログがあれば、新しい画面を開く要求は受け付けない。
+  // null を渡して閉じる操作は常に許可する。
   const setCustomDialogGuarded = useCallback(
     (dialog: React.ReactNode | null): boolean => {
       if (dialog !== null && customDialogRef.current !== null) {
-        return false; // reject — a dialog is already open
+        return false; // reject — a dialog is already open（すでにダイアログが開いているため、新しく開く要求は受け付けない。）
       }
       setCustomDialog(dialog);
       return true;
@@ -722,6 +743,7 @@ export const AppContainer = (props: AppContainerProps) => {
   const [adminSettingsChanged, setAdminSettingsChanged] = useState(false);
 
   // Fold state — managed by FoldStateContext (Phase 7)
+  // 折りたたみの状態は FoldStateContext が管理する（第7段階）。
   const {
     cycleFoldLevel,
     constrainHeight,
@@ -734,6 +756,8 @@ export const AppContainer = (props: AppContainerProps) => {
   // Backward-compat shim: maps old setConstrainHeight(bool) to FoldState API.
   // Used by UIActions interface consumers. Will be removed once all consumers
   // migrate to useFoldState() directly.
+  // UIActions の利用側との互換性を保つため、従来の setConstrainHeight の真偽値を FoldState の操作に対応付ける。
+  // すべての利用側が useFoldState() を直接使うようになれば取り除ける。
   const setConstrainHeight = useCallback(
     (value: boolean) => {
       if (value && !constrainHeight) {
@@ -796,11 +820,14 @@ export const AppContainer = (props: AppContainerProps) => {
   );
 
   // Permission Pipeline: access queue store for Ctrl+C abort handling
+  // 権限確認のキューストアを参照し、Ctrl+C による中止を扱う。
   const permissionQueueStore = useOptionalPermissionQueueStore();
   const permissionQueueItems = useOptionalPermissionQueue(permissionQueueStore);
   const permissionQueueHasItems = permissionQueueItems.length > 0;
 
   // Lookup function for ToolActionsProvider — resolves PermissionRequestItem by id
+  // ToolActionsProvider に渡す検索関数。
+  // ID から PermissionRequestItem を特定する。
   const permissionQueueLookup = useCallback(
     (id: string) => permissionQueueStore?.getById(id),
     [permissionQueueStore],
@@ -820,6 +847,9 @@ export const AppContainer = (props: AppContainerProps) => {
    * By depending on overflowingIdsSize, the timer resets when new views
    * overflow, but avoids infinitely resetting during single-view streaming.
    */
+  // 展開できることを知らせるヒントの表示とタイマーを管理する。
+  // 範囲を超えた表示の件数に依存させ、新しく収まらない項目が増えたときは計り直す。
+  // 同じ1件のストリーミング更新ではタイマーを際限なくリセットしない。
   useEffect(() => {
     if (hasOverflowState) {
       triggerExpandHint(true);
@@ -852,6 +882,8 @@ export const AppContainer = (props: AppContainerProps) => {
       // Exit in the next tick to avoid blocking the React render cycle.
       // The WorktreeExitDialog already performed all cleanup before
       // calling onDone, so we just need to run exit hooks and exit.
+      // React の描画を妨げないよう、次の処理機会で終了する。
+      // WorktreeExitDialog は後始末を終えてから onDone を呼ぶので、ここでは終了フックを実行してプロセスを終了すればよい。
       setTimeout(async () => {
         setQuittingMessages([]);
         sessionLogger.setExitContext({
@@ -936,21 +968,25 @@ export const AppContainer = (props: AppContainerProps) => {
     useInputHistoryStore();
 
   // Terminal and layout hooks
+  // 端末とレイアウトのフック
   const { columns: terminalWidth, rows: terminalHeight } = useTerminalSize();
   const { stdin, setRawMode } = useStdin();
   const { stdout } = useStdout();
   const app: AppProps = useApp();
 
   // Additional hooks moved from App.tsx
+  // App.tsx から移した追加のフック
   const { stats: sessionStats } = useSessionStats();
   const branchName = useGitBranchName(config.getTargetDir());
 
   // Layout measurements
   // For performance profiling only
+  // 性能の計測だけに使うレイアウトの寸法。
   const rootUiRef = useRef<DOMElement>(null);
   const staticExtraHeight = 3;
 
   /** Refreshed each render — Stop hook reads latest transcript + prompt overrides. */
+  // Stop フックが常に最新の履歴とプロンプトの上書き設定を読めるよう、描画のたびに更新する。
   const autoMemoryMessagesRef = useRef<() => Message[]>(() => []);
   const disposeProjectServicesRef = useRef<() => Promise<void>>(async () => {});
   const disposeLocalSessionRef = useRef<() => Promise<void>>(async () => {});
@@ -981,6 +1017,8 @@ export const AppContainer = (props: AppContainerProps) => {
     }),
     // These identities delimit the project initialization, including a resume
     // that reuses Config. Reusing an aborted controller would skip its hooks.
+    // Config を再利用して再開する場合も、これらの識別情報でプロジェクトを初期化する単位を区別する。
+    // 中止済みのコントローラーを再利用すると、実行するはずのフックが飛んでしまう。
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [config, resumedSessionData, hasSessionBinding],
   );
@@ -1093,6 +1131,8 @@ export const AppContainer = (props: AppContainerProps) => {
    * input after base config init, but the first submitted prompt waits for
    * initial commands, project memory, and SessionStart hook context.
    */
+  // ローカル TUI セッションの最初のターンを開始できる条件。
+  // 基本設定の初期化が終われば描画と入力は可能だが、最初に送信したプロンプトは、初期コマンド、プロジェクトメモリ、SessionStart フックのコンテキストがそろうまで待つ。
   const awaitSessionStartHooks = useCallback(
     async (signal?: AbortSignal) => {
       await waitForTuiFirstTurnReady(config, sessionStartupRuntime, { signal });
@@ -1140,6 +1180,8 @@ export const AppContainer = (props: AppContainerProps) => {
       try {
         // The program cannot run if config initialization fails. Capture that
         // error below and rethrow from render so Ink's root boundary exits.
+        // 設定を初期化できなければプログラムを続けられない。
+        // 下でエラーを記録し、描画時に投げ直して Ink のルートのエラー境界から終了する。
         if (!config.isInitialized()) {
           const startupConfig = config as InteractiveStartupConfig;
           if (startupConfig.initializeForInteractiveStartup) {
@@ -1179,6 +1221,8 @@ export const AppContainer = (props: AppContainerProps) => {
         // Auto-memory: listen for turn-complete events for background extraction.
         // The service is always created so that toggling auto-memory mid-session
         // takes effect without a restart.
+        // ターン完了のイベントを購読し、メモリ情報をバックグラウンドで抽出する。
+        // セッション途中で自動メモリを有効にしても再起動せず反映できるよう、サービス自体は常に作る。
         {
           const autoMemDir = getAutoMemoryDir(config.storage);
           const autoMemService = new AutoMemoryExtractionService(config, {
@@ -1204,6 +1248,7 @@ export const AppContainer = (props: AppContainerProps) => {
           });
 
           // Trigger extraction after each turn completes
+          // ターンが完了するたびに、メモリの抽出を開始する。
           const onTurnComplete = ({
             prompt,
             promptResponse,
@@ -1212,6 +1257,7 @@ export const AppContainer = (props: AppContainerProps) => {
             parentBusinessInfo,
           }: TurnCompletePayload) => {
             // Check dynamically so toggling auto-memory mid-session takes effect.
+            // セッション途中に切り替えた自動メモリの設定も反映されるよう、その都度確認する。
             if (!config.isAutoMemoryEnabled()) return;
 
             ensureAutoMemoryDir(autoMemDir).catch((e: unknown) => {
@@ -1245,6 +1291,7 @@ export const AppContainer = (props: AppContainerProps) => {
             coreEvents.off(CoreEvent.TurnComplete, onTurnComplete);
 
           // Drain pending extractions and remove listener on exit
+          // 終了時に保留中の抽出処理を済ませ、リスナーを解除する。
           drainAutoMemory = async () => {
             // 重建项目时不能把超时视为已退出，否则旧任务会读到新项目的进程环境。
             // 进程退出仍由外层退出清理预算限制总等待时间。
@@ -1255,6 +1302,8 @@ export const AppContainer = (props: AppContainerProps) => {
         if (deferredInitialSessionStartRef.current) {
           // The initial --resume action owns SessionStart. Other startup work
           // continues while the session browser is open.
+          // 起動時に --resume を使った場合は、その再開処理が SessionStart を受け持つ。
+          // セッション一覧が開いている間も他の起動処理は進める。
           sessionStartDeferred = true;
         } else {
           sessionStartAttempted = true;
@@ -1338,6 +1387,8 @@ export const AppContainer = (props: AppContainerProps) => {
     // item, including the ones from the start session hook will cause a
     // re-render and an error when we try to reload config.
     //
+    // ここでは依存値の検査を無効にする。
+    // historyManager の変更に反応すると、SessionStart フック由来のものを含め、履歴項目が1つ増えるたびに再描画して設定を再読み込みしようとし、エラーになるため。
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     config,
@@ -1364,6 +1415,7 @@ export const AppContainer = (props: AppContainerProps) => {
       setSettingsNonce((prev) => prev + 1);
       // Sync disableAllHooks runtime flag so hooks can hot-recover
       // when the user flips disableAllHooks back to false.
+      // ユーザーが disableAllHooks を false に戻したら再起動なしでフックを復帰させられるよう、実行時のフラグを同期する。
       const allDisabled =
         settings.merged.disableAllHooks === true ||
         !settings.merged.hooksConfig.enabled;
@@ -1389,6 +1441,7 @@ export const AppContainer = (props: AppContainerProps) => {
 
   const mainAreaWidth = calculateMainAreaWidth(terminalWidth, config);
   // Derive widths for InputPrompt using shared helper
+  // 共通の補助関数を使って InputPrompt の各部分の幅を求める。
   const { inputWidth, suggestionsWidth } = useMemo(() => {
     const { inputWidth, suggestionsWidth } =
       calculatePromptWidths(mainAreaWidth);
@@ -1409,12 +1462,14 @@ export const AppContainer = (props: AppContainerProps) => {
   }, []);
 
   // Initialize input history from logger (past sessions)
+  // ロガーから過去のセッションの入力履歴を読み込み、初期値にする。
   useEffect(() => {
     // eslint-disable-next-line @typescript-eslint/no-floating-promises
     initializeFromLogger(logger);
   }, [logger, initializeFromLogger]);
 
   // One-time prompt to suggest running /terminal-setup when it would help.
+  // /terminal-setup が役立つ環境なら、実行を1回だけ案内する。
   const { terminalSetupTip } = useTerminalSetupPrompt({
     addConfirmUpdateExtensionRequest,
     addItem: historyManager.addItem,
@@ -1467,6 +1522,8 @@ export const AppContainer = (props: AppContainerProps) => {
     // Default to the terminal path: a missing payload means an emitter we
     // don't know about, and under-restoring the terminal is far worse than
     // an unnecessary repaint.
+    // イベントの内容がない場合は未知の送信元とみなし、端末の状態を復元する経路を選ぶ。
+    // 不要な再描画よりも、端末が元に戻り切らない方が影響が大きいため。
     const isTerminal = payload?.isTerminal ?? true;
     // A GUI editor opens in its own window, so the terminal never changes
     // hands — we hand over nothing. Leaving raw mode on is what matters:
@@ -1475,6 +1532,10 @@ export const AppContainer = (props: AppContainerProps) => {
     // for delivery once the editor closes, and ISIG turns Ctrl+C into a
     // SIGINT that kills the CLI. Input is dropped in software instead —
     // see inputLockedRef in KeypressContext.
+    // GUI エディターは別ウィンドウで開き、端末の制御は渡さない。
+    // 標準入力を一時停止して端末がカノニカルモードに戻ると、ECHO がキー入力を表示中の画面に書き、ICANON がエディターを閉じるまで入力をため、ISIG が Ctrl+C を CLI を終了させる SIGINT に変換する。
+    // raw モードは維持し、アプリ側で入力を止める。
+    // KeypressContext の inputLockedRef を参照。
     if (!isTerminal) {
       return;
     }
@@ -1487,6 +1548,9 @@ export const AppContainer = (props: AppContainerProps) => {
     // 2. Suspends stdin (removes readable listeners, disables raw mode)
     // 3. Disables Kitty keyboard protocol, modifyOtherKeys, mouse, focus reporting
     // 4. Shows cursor and clears screen for the editor
+    // Ink の enterAlternateScreen() を使う。
+    // 描画を止め、標準入力の readable リスナーを外して raw モードを切り、kitty キーボードプロトコル、modifyOtherKeys、マウスとフォーカスの通知を無効にする。
+    // 最後にカーソルを表示し、エディター用に画面を消去する。
     ink.enterAlternateScreen();
   }, []);
 
@@ -1495,6 +1559,8 @@ export const AppContainer = (props: AppContainerProps) => {
       const isTerminal = payload?.isTerminal ?? true;
       // Mirror of the GUI branch above: nothing was handed over, so there is
       // nothing to restore. KeypressContext releases its own lock.
+      // GUI の場合は端末の制御を渡していないので、復元する操作もない。
+      // 入力ロックは KeypressContext が自ら解除する。
       if (!isTerminal) {
         return;
       }
@@ -1504,6 +1570,8 @@ export const AppContainer = (props: AppContainerProps) => {
       // 2. Resumes rendering
       // 3. Re-enables Kitty keyboard, modifyOtherKeys, focus reporting
       // 4. Resets frame buffers for a clean repaint
+      // Ink の exitAlternateScreen() で、標準入力の readable リスナーと raw モードを戻して描画を再開する。
+      // kitty キーボード、modifyOtherKeys、フォーカスの通知を再び有効にし、フレームバッファをリセットして描き直す。
       if (ink) {
         ink.exitAlternateScreen();
       } else {
@@ -1554,9 +1622,12 @@ export const AppContainer = (props: AppContainerProps) => {
     requestRender,
   );
   // Follow the terminal background color while ui.theme is 'auto'
+  // ui.theme が auto の間は端末の背景色に追従する。
   useTerminalTheme(config, requestRender);
   // A product-provided session gate reports where it stands; without one the
   // session is usable right away.
+  // 製品がセッションの利用可否を確認する仕組みを提供する場合は、その状態を受け取る。
+  // 提供しない場合はただちにセッションを使える。
   const SessionGate = props.SessionGate;
   const hasSessionGate = SessionGate !== undefined;
   const [sessionGateState, setSessionGateState] = useState<SessionGateState>(
@@ -1577,6 +1648,7 @@ export const AppContainer = (props: AppContainerProps) => {
   }, [config, isConfigInitialized, sessionGateState.status]);
 
   // Session browser and resume functionality
+  // セッションの一覧表示と再開
   const isRuntimeReady = isConfigInitialized;
   const replaceRunLoopMessagesRef = useRef<ReplaceMessagesFn>(async () => {});
   const queueHookContextRef = useRef<
@@ -1681,6 +1753,8 @@ export const AppContainer = (props: AppContainerProps) => {
         // Mid-session resume (e.g. the /resume slash command) must re-fire
         // SessionStart with the resume source; the initial startup already
         // settled under its own source.
+        // /resume などによるセッション途中の再開では、再開を起動元として SessionStart を再度実行する。
+        // 最初の起動はすでに別の起動元として処理済みのため。
         try {
           await fireSessionStartHook(SessionStartSource.Resume);
         } catch (err) {
@@ -1720,6 +1794,7 @@ export const AppContainer = (props: AppContainerProps) => {
     fallBackToSessionStartup();
   }, [closeSessionBrowserRaw, fallBackToSessionStartup]);
   // Wrap handleDeleteSession to return a Promise for UIActions interface
+  // UIActions のインターフェースに合わせ、handleDeleteSession を包んで Promise を返す。
   const handleDeleteSession = useCallback(
     async (session: SessionInfo): Promise<void> => {
       await handleDeleteSessionSync(session);
@@ -1765,6 +1840,7 @@ export const AppContainer = (props: AppContainerProps) => {
 
   // MCP server approval state — declared early so `slashCommandActions`
   // (and therefore `/mcp reload`) can open the approval dialog directly.
+  // MCP サーバーの承認状態は先に宣言し、slashCommandActions を通じて /mcp reload からでも承認画面を直接開けるようにする。
   const [isMcpApprovalDialogOpen, setIsMcpApprovalDialogOpen] = useState(false);
   const [pendingProjectMcpServers, setPendingProjectMcpServers] = useState<
     Record<string, import('@qwen-code/core').MCPServerConfig>
@@ -1795,6 +1871,8 @@ export const AppContainer = (props: AppContainerProps) => {
         // If in a worktree session, show exit dialog first.
         // Don't set quittingMessages yet — that switches to QuittingDisplay
         // and hides the dialog. Set it only after the dialog completes.
+        // ワークツリーのセッションでは先に終了確認を表示する。
+        // quittingMessages を設定すると QuittingDisplay に切り替わって確認画面が隠れるので、設定は確認終了後まで待つ。
         const worktreeSettings = config.getWorktreeSettings();
         if (worktreeSettings && ownsWorktreeLifecycle(worktreeSettings)) {
           setIsWorktreeExitDialogOpen(true);
@@ -1937,6 +2015,7 @@ export const AppContainer = (props: AppContainerProps) => {
 
   // TODO(local-session-owner): expose memory-refresh actions from the local
   // session-owner path and invoke this callback from the active local branch.
+  // 将来はローカルセッションを管理する経路からメモリの再読み込み操作を公開し、アクティブなローカルセッションからこのコールバックを呼ぶ。
 
   const performMemoryRefresh = useCallback(async () => {
     commitItem(
@@ -1983,7 +2062,7 @@ export const AppContainer = (props: AppContainerProps) => {
       runLogger.warn('Error refreshing memory:', error);
     }
   }, [config, commitItem]);
-  void performMemoryRefresh; // Suppress TS6133 until the local session owner consumes this
+  void performMemoryRefresh; // Suppress TS6133 until the local session owner consumes this（ローカルセッションの管理側が使うようになるまで、未使用を示す TS6133 を抑える。）
 
   const cancelHandlerRef = useRef<(shouldRestorePrompt?: boolean) => void>(
     () => {},
@@ -2022,6 +2101,8 @@ export const AppContainer = (props: AppContainerProps) => {
   //
   // Both hooks are always called (React rules of hooks forbid conditional calls),
   // but only the local session owner drives the UI when no session handle is supplied.
+  // ローカルセッションの進行管理とランタイム状態の UI への投影。
+  // React のフックは条件付きで呼べないため両方を毎回呼ぶが、外部のセッションハンドルがなければローカルセッションの管理側だけが画面を動かす。
 
   const [sessionSystemPromptOverride, setSessionSystemPromptOverride] =
     useState<string | null>(initialSession?.systemPrompt ?? null);
@@ -2033,6 +2114,8 @@ export const AppContainer = (props: AppContainerProps) => {
   >(() => props.initialSessionTitle ?? baseConfig.topicState.getTopic());
   // The prompt border label. Only persisted custom titles reach it, never AI
   // or provisional titles; supplied sessions keep a plain border.
+  // 入力枠のラベルには保存済みのカスタムタイトルだけを表示し、AI 生成や仮のタイトルは使わない。
+  // 外部から渡されたセッションでは枠にラベルを付けない。
   const [sessionName, setSessionName] = useState<string | undefined>(() =>
     hasSessionBinding ? undefined : toSessionName(props.initialSessionTitle),
   );
@@ -2068,6 +2151,10 @@ export const AppContainer = (props: AppContainerProps) => {
   // session earns its own provisional/AI title. Resume rotations pass
   // through here too and land on the brand name until the resumed session's
   // stored title is published back.
+  // /clear と /new はタイトル更新のコールバックを通らずに Config のセッション ID を切り替える。
+  // そのままでは次のユーザーメッセージまで resetTitleSourceIfSessionChanged が呼ばれず、前のセッション名が端末に残る。
+  // セッションの切り替えでは AppContainer が必ず再描画されるため、その時点で古いタイトルを除く。
+  // 新しい仮タイトルや AI のタイトルが付くまでは computeTerminalTitle がブランド名を使い、再開時も保存済みタイトルが再公開されるまでは同様にする。
   const activeSessionIdForTitle = baseConfig.getSessionId();
   if (sessionDisplayTitleSessionIdRef.current !== activeSessionIdForTitle) {
     sessionDisplayTitleSessionIdRef.current = activeSessionIdForTitle;
@@ -2079,6 +2166,9 @@ export const AppContainer = (props: AppContainerProps) => {
   // the runtime switches, instead of waiting for the first turn's republish.
   // An unnamed resume changes nothing: marking the source 'custom' without a
   // title would stop AI titles from ever landing for that session.
+  // 再開または分岐したセッションは、ランタイムの切り替え時点で保存済みのカスタムタイトルを公開し、最初のターンまで待たない。
+  // 無名のセッションを再開したときは変更しない。
+  // タイトルがないのに出所だけを custom にすると、その後そのセッションに AI のタイトルが設定されなくなるため。
   resumedCustomTitleTapRef.current = (title, sessionId) => {
     if (!title || hasSessionBinding) {
       return;
@@ -2267,6 +2357,7 @@ export const AppContainer = (props: AppContainerProps) => {
   });
   // Must stay synchronous during render so submitQuery always sees the latest
   // projection controller on the same render pass.
+  // 同じ描画の中で submitQuery が常に最新のコントローラーを使うよう、この更新は描画中に同期的に行う。
   runtimeProjectionRef.current = localProjection.controller;
 
   const getLocalSession = localOrchestrator.getSession;
@@ -2314,6 +2405,9 @@ export const AppContainer = (props: AppContainerProps) => {
 
   // Both session kinds use the same UI consumers. Native-only operations retain
   // their original executor; the fallback also serves pre-binding local commands.
+  // どちらの種類のセッションでも同じ UI が値を使う。
+  // ネイティブ専用の操作は元の実行処理に任せる。
+  // 代替経路ではセッションを関連付ける前のローカルコマンドも扱う。
   const activeLoop = {
     streamingState: hasUiSession
       ? sessionView.streamingState
@@ -2412,6 +2506,7 @@ export const AppContainer = (props: AppContainerProps) => {
   const devModelQueue = useModelQueueDevScenario();
   const displayedActiveModelQueue = devModelQueue ?? activeModelQueue;
   // Restore also carries session identity and transcript options on the native path.
+  // ネイティブの復元経路では、セッションの識別情報と会話履歴のオプションも渡す。
   replaceRunLoopMessagesRef.current = hasSessionBinding
     ? replaceMessages
     : localOrchestrator.replaceMessages;
@@ -2420,6 +2515,8 @@ export const AppContainer = (props: AppContainerProps) => {
 
   // Promote streamingState while an asynchronous slash command owns the turn.
   // Model-specific loading UI is gated separately by model turn ownership.
+  // 非同期のスラッシュコマンドがターンを使っている間は streamingState も処理中に変える。
+  // モデルに固有の読み込み表示は、モデルのターンかどうかを別に判定して出す。
   const streamingState =
     isProcessing && rawStreamingState === StreamingState.Idle
       ? StreamingState.Responding
@@ -2428,11 +2525,15 @@ export const AppContainer = (props: AppContainerProps) => {
   // Publishes activity into the peer registry so another session's `ListAgents`
   // reports whether this one can take work now. No-ops unless a peer socket was
   // bound, and writes only on a transition.
+  // 他のセッションの ListAgents が、このセッションで今すぐ作業を引き受けられるかを報告できるよう、動作状態をピアのレジストリに公開する。
+  // ピアのソケットが確保済みで、状態が遷移したときだけ書き込む。
   useSessionRegistryStatus(streamingState, shellModeActive);
 
   // ── Cron scheduler isLoading bridge ─────────────────────────────────────────
   // Tell this session's cron manager when its agent is busy. The ref ensures the
   // callback always reads the latest value.
+  // このセッションのエージェントが処理中かどうかを cron マネージャーへ渡す。
+  // ref を使い、コールバックが毎回最新の値を読めるようにする。
   const streamingStateRef = useRef(streamingState);
   streamingStateRef.current = streamingState;
   const rewindReadinessRef = useRef({
@@ -2453,6 +2554,9 @@ export const AppContainer = (props: AppContainerProps) => {
     // picked up without restarting the scheduler. That used to need an external
     // registration, and every path that skipped it — headless, daemon — silently
     // froze on the id the scheduler started with.
+    // セッション ID を返す関数を別途登録する必要はない。
+    // マネージャーはタスクの所有者を調べるたびにこの Config を参照するため、/resume、/clear、分岐で ID が変わってもスケジューラーを再起動せずに反映される。
+    // 外部登録を必要としていた以前の方式では、ヘッドレスやデーモンなど登録を通らない経路で起動時の ID が使われ続けていた。
 
     // Restore persisted cron tasks on startup. The scheduler is otherwise
     // only lazily started by CronCreate, which means scheduled tasks created
@@ -2460,10 +2564,15 @@ export const AppContainer = (props: AppContainerProps) => {
     // task file synchronously and bring the scheduler up before any user
     // interaction occurs (interactive mode only — headless `-p` runs are
     // intentionally unaffected since AppContainer is not mounted there).
+    // 保存した cron タスクを起動時に復元する。
+    // 通常は CronCreate が呼ばれるまでスケジューラーが起動しないため、そのままでは前のセッションで作ったタスクが再開されない。
+    // ユーザーの操作を待たずにタスクファイルを同期確認し、必要に応じてスケジューラーを起動する。
+    // AppContainer を使わないヘッドレスの -p 実行は対象外。
     const taskCount = countCronTasksSync();
     if (taskCount > 0) {
       cronManager.ensureStarted();
       // Show feedback about restored tasks
+      // 復元したタスクについての案内を表示する。
       setTimeout(() => {
         addCronHistoryItem(
           {
@@ -2479,12 +2588,16 @@ export const AppContainer = (props: AppContainerProps) => {
       // Detach on unmount / Config change. The provider closes over this
       // component's refs; leaving it registered would have the next Config's
       // scheduler defer its fires on a stale component's streaming state.
+      // アンマウント時や Config の変更時は登録を外す。
+      // 状態取得関数はこのコンポーネントの ref を参照するため、登録が残ると次の Config のスケジューラーが古いストリーミング状態を見てタスクを延期してしまう。
       cronManager.setIsLoadingProvider(null);
     };
   }, [addCronHistoryItem, cronManager]);
 
   // QueryGuard for concurrency control.
   // A single instance lives for the lifetime of the component.
+  // クエリの同時実行を制御する QueryGuard。
+  // コンポーネントがマウントされている間は同じインスタンスを使う。
   const queryGuardRef = useRef(new QueryGuard());
   const queryGuard = queryGuardRef.current;
 
@@ -2492,6 +2605,9 @@ export const AppContainer = (props: AppContainerProps) => {
   // When a query starts (non-idle), tryStart() marks the guard as running.
   // When a query ends (idle), end() releases the guard so the queue processor
   // can pick up the next item.
+  // QueryGuard を StreamingState と同期する。
+  // 待機中から実行状態に移ると tryStart() がガードを確保し、待機に戻ると end() が解放する。
+  // これによりキューから次の項目を処理できる。
   const prevStreamingStateRef = useRef(streamingState);
   useEffect(() => {
     const prev = prevStreamingStateRef.current;
@@ -2502,6 +2618,7 @@ export const AppContainer = (props: AppContainerProps) => {
       streamingState !== StreamingState.Idle
     ) {
       // Transition to non-idle: mark query as running
+      // 待機状態を抜けたらクエリを実行中として記録する。
       runLogger.debug(`[QueryGuard] tryStart: ${prev} -> ${streamingState}`);
       queryGuard.tryStart();
     } else if (
@@ -2509,6 +2626,7 @@ export const AppContainer = (props: AppContainerProps) => {
       streamingState === StreamingState.Idle
     ) {
       // Transition to idle: release the guard
+      // 待機状態に戻ったらガードを解放する。
       runLogger.debug(`[QueryGuard] forceEnd: ${prev} -> ${streamingState}`);
       queryGuard.forceEnd();
     }
@@ -2517,6 +2635,7 @@ export const AppContainer = (props: AppContainerProps) => {
   // ── Goal pause/clear cancellation ──────────────────────────────────────────
   // When a goal is paused or cleared while the agent is running, abort the
   // current turn so the user regains control immediately.
+  // エージェントの実行中にユーザーが目標を一時停止または解除したら、現在のターンを中止してすぐ操作を返す。
   const cancelOngoingRequestRef = useRef(cancelOngoingRequest);
   cancelOngoingRequestRef.current = cancelOngoingRequest;
 
@@ -2530,6 +2649,8 @@ export const AppContainer = (props: AppContainerProps) => {
         // Hard-turn-limit auto-pause happens without any user action — surface
         // it in the conversation feed so the user knows why the goal stopped
         // and how to continue.
+        // ターン数の上限に達した自動一時停止はユーザーの操作なしで発生する。
+        // 停止理由と続行方法が分かるよう、会話履歴に表示する。
         if (payload.reason === 'safety-limit') {
           historyManager.addItem(
             {
@@ -2544,6 +2665,7 @@ export const AppContainer = (props: AppContainerProps) => {
     const handleGoalCleared = (payload: { reason?: string }) => {
       // When the goal completes naturally (via update_goal tool), the agent
       // loop will end on its own through the stop hook — no need to cancel.
+      // update_goal ツールで目標が自然に完了した場合は、停止フックを経由してエージェントループが自ら終了するため、取り消しを発行する必要はない。
       if (payload.reason === 'completed') return;
       cancelOngoingRequestRef.current?.();
     };
@@ -2558,6 +2680,8 @@ export const AppContainer = (props: AppContainerProps) => {
   // Adapter: dispatch QueuedCommand[] batches to submitUserInput or submitQuery.
   // processQueueIfReady batches commands by same commandMode, so commands[0]
   // is representative of the entire batch.
+  // キューのコマンド群を submitUserInput または submitQuery に振り分けるアダプター。
+  // processQueueIfReady は同じ commandMode ごとにまとめるため、先頭項目がバッチ全体のモードを示す。
   const executeQueuedInput = useCallback(
     async (commands: QueuedCommand[]) => {
       runLogger.debug(
@@ -2579,12 +2703,15 @@ export const AppContainer = (props: AppContainerProps) => {
       // User prompts go through submitUserInput — renders the User Message
       // bubble and triggers permission checks (matching pre-unification behavior).
       // Internal commands (task-notification, etc.) stay hidden from the UI.
+      // ユーザーのプロンプトは以前と同じく submitUserInput を通し、発言の表示と権限確認を行う。
+      // タスク通知などの内部コマンドは画面に表示しない。
       if (commands[0] && isUserPrompt(commands[0])) {
         await submitUserInput(combinedText, {
           queuedCommands: commands,
         });
       } else {
         // Show internal agent messages before the model processes them.
+        // モデルが処理する前にエージェント間の内部メッセージを表示する。
         for (const cmd of commands) {
           if (
             !cmd.targetAgentId &&
@@ -2607,6 +2734,8 @@ export const AppContainer = (props: AppContainerProps) => {
               // `kind === 'peer'` covers both in-process teammate mailbox
               // messages and cross-session ones; only the latter sets
               // `transport`, and only it renders as a peer row.
+              // kind が peer なら同じプロセスのチームメンバーのメールボックスと、別セッションからのメッセージの両方が該当する。
+              // transport があるのは後者だけで、ピアの行として表示するのも後者だけ。
               const peerOrigin =
                 cmd.origin?.kind === 'peer' ? cmd.origin : undefined;
               const item =
@@ -2802,6 +2931,8 @@ export const AppContainer = (props: AppContainerProps) => {
   // Local sessions keep their own view state, which the proxy-based model
   // events cannot refresh; mirror programmatic switches into it so the status
   // line follows auth activation and SDK model changes.
+  // ローカルセッションには独自の画面状態があり、プロキシ経由のモデルイベントでは更新されない。
+  // プログラムによる切り替えをここにも反映し、認証の有効化や SDK からのモデル変更にステータス行が追従するようにする。
   useEffect(() => {
     if (!hasSessionBinding) {
       setCurrentModel(sessionView.currentModel);
@@ -2851,6 +2982,8 @@ export const AppContainer = (props: AppContainerProps) => {
   slashCommandCatalogReadyRef.current = slashCommands !== undefined;
 
   // ── Shell execution lifecycle (drives shell mode + background tasks) ──
+  // シェルの実行状態。
+  // シェルモードとバックグラウンドタスクの動作を制御する。
   const [pendingShellHistoryItem, setPendingShellHistoryItem] =
     useState<HistoryItemWithoutId | null>(null);
 
@@ -2904,6 +3037,8 @@ export const AppContainer = (props: AppContainerProps) => {
 
   // Keep the internal pending-compaction lock marker out of conversation
   // history; CompressionProgressIndicator renders its visible state instead.
+  // 圧縮待ちを表す内部のロック項目は会話履歴から除く。
+  // 進捗は CompressionProgressIndicator が表示する。
   const visiblePendingSlashCommandHistoryItems = useMemo(
     () =>
       pendingSlashCommandHistoryItems.filter(
@@ -2930,6 +3065,8 @@ export const AppContainer = (props: AppContainerProps) => {
   // Model queue status is a foreground model phase, not conversation content.
   // Keep wrapping it only at the session display boundary so older controllers
   // can continue receiving the existing pending-snapshot wire shape.
+  // モデルのキュー状態は進行中の処理段階であり、会話内容には含めない。
+  // 既存のコントローラーでも従来の保留項目の通信形式を受け取れるよう、セッションの表示直前にだけ包んで扱う。
   const pendingDisplayHistoryItems = useMemo(
     () => [
       ...visiblePendingSlashCommandHistoryItems,
@@ -2987,6 +3124,7 @@ export const AppContainer = (props: AppContainerProps) => {
   const canUseMcpTools = isConfigInitialized && isMcpReady;
 
   // Drain queued commands when the model is idle.
+  // モデルが待機中になったら、キューに積まれたコマンドを処理する。
   useQueueProcessor({
     executeQueuedInput,
     queryGuard,
@@ -3021,6 +3159,9 @@ export const AppContainer = (props: AppContainerProps) => {
   // queue rather than the `messageQueue` projection, which is one render
   // behind that enqueue. cancelOngoingRequest keeps the queue intact, so it
   // drains as the next turn once the stream goes idle.
+  // 即時送信では、InputPrompt が同期的に下書きをキューへ追加し、ローカルのモデルが応答中のときだけここを呼ぶ。
+  // messageQueue の表示用データは追加より1回の描画分遅れるため、実際のキューを参照する。
+  // cancelOngoingRequest はキューを保持するので、ストリームが待機状態になれば次のターンとして送信される。
   const sendQueuedNow = useCallback(() => {
     if (!getCommandQueueSnapshot().some(isUserPrompt)) return;
     cancelOngoingRequest?.();
@@ -3029,22 +3170,25 @@ export const AppContainer = (props: AppContainerProps) => {
   cancelHandlerRef.current = useCallback(
     (shouldRestorePrompt: boolean = true) => {
       if (isToolAwaitingConfirmation(pendingHistoryItems)) {
-        return; // Don't clear - user may be composing a follow-up message
+        return; // Don't clear - user may be composing a follow-up message（続きのメッセージを入力している場合があるので、入力欄を消去しない。）
       }
 
       // If cancelling (shouldRestorePrompt=false), never modify the buffer.
       // ESC uses this path to abort a running turn, and the user's draft is
       // separate state from the turn being cancelled.
+      // 取り消し時に shouldRestorePrompt が false なら、バッファには触れない。
+      // Esc がこの経路で現在のターンを中止するときも、入力中の下書きは別の状態として扱う。
       if (!shouldRestorePrompt) {
         return;
       }
 
       if (isToolExecuting(pendingHistoryItems)) {
-        bufferRef.current?.setText(''); // Clear for Ctrl+C cancellation
+        bufferRef.current?.setText(''); // Clear for Ctrl+C cancellation（Ctrl+C による取り消しでは入力欄を消去する。）
         return;
       }
 
       // Restore the last message when shouldRestorePrompt=true
+      // shouldRestorePrompt が true なら最後のメッセージを入力欄に戻す。
       const lastUserMessage = inputHistory.at(-1);
       let textToSet = lastUserMessage || '';
 
@@ -3069,6 +3213,7 @@ export const AppContainer = (props: AppContainerProps) => {
       }
       config.injectionService.addInjection(trimmed, 'user_steering');
       // Render hints with a distinct style.
+      // ヒントは他の表示と区別できる書式にする。
       commitItem({
         type: 'hint',
         text: trimmed,
@@ -3101,6 +3246,7 @@ export const AppContainer = (props: AppContainerProps) => {
       reset();
       clearModelNextActionSuggestions();
       // Explicitly hide the expansion hint and clear its x-second timer when a new turn begins.
+      // 新しいターンが始まったら、展開のヒントを明示的に隠し、表示時間を計るタイマーを解除する。
       triggerExpandHint(null);
       if (!constrainHeight) {
         resetToConstrained();
@@ -3110,6 +3256,8 @@ export const AppContainer = (props: AppContainerProps) => {
       if (trimmedSubmittedValue) {
         // Arrow-key prompt history still reads from logger-backed input history.
         // Fire-and-forget: input history persistence should not block submission.
+        // 上下キーの入力履歴は引き続きロガーが保持する履歴から読む。
+        // 履歴への保存で送信を待たせないよう、書き込みの完了は待たない。
         void logger?.logMessage(MessageSenderType.USER, trimmedSubmittedValue);
       }
 
@@ -3132,7 +3280,7 @@ export const AppContainer = (props: AppContainerProps) => {
           undefined,
           undefined,
           true,
-          true, // skipProcessingLock: safe local commands should not show Thinking.
+          true, // skipProcessingLock: safe local commands should not show Thinking.（ローカルで安全に実行できるコマンドには思考中の表示が不要なため、処理ロックを省く。）
           imagePastedContents,
         );
         addInput(submittedValue);
@@ -3169,6 +3317,7 @@ export const AppContainer = (props: AppContainerProps) => {
         }
       } else {
         // Check hasCommandsInQueue to only notify on the first queued item
+        // hasCommandsInQueue を調べ、キューの先頭に最初の1件を追加したときだけ通知する。
         if (isIdle && !canSubmitPrompt && !hasCommandsInQueue()) {
           coreEvents.emitFeedback(
             'info',
@@ -3181,7 +3330,7 @@ export const AppContainer = (props: AppContainerProps) => {
           suppressWorkflowKeyword,
         });
       }
-      addInput(submittedValue); // Track input for up-arrow history
+      addInput(submittedValue); // Track input for up-arrow history（上キーで呼び出せる入力履歴に記録する。）
     },
     [
       uiConfig,
@@ -3211,6 +3360,7 @@ export const AppContainer = (props: AppContainerProps) => {
   const handleClearScreen = useCallback(() => {
     reset();
     // Explicitly hide the expansion hint and clear its x-second timer when clearing the screen.
+    // 画面を消去したら、展開のヒントも明示的に隠し、表示時間を計るタイマーを解除する。
     triggerExpandHint(null);
     historyManager.clearItems();
     clearErrorCount();
@@ -3226,6 +3376,8 @@ export const AppContainer = (props: AppContainerProps) => {
   // Preserve compaction's existing stash-restoration behavior while the
   // summary generates. Its internal COMPRESSION marker is filtered out of
   // displayed history above.
+  // 圧縮の要約を生成する間は、従来どおり一時保管した下書きを復元する。
+  // 内部の COMPRESSION 項目は上で表示用の履歴から除いている。
   const isCompacting = useMemo(
     () => pendingSlashCommandHistoryItems.some(isPendingCompactionMarker),
     [pendingSlashCommandHistoryItems],
@@ -3233,6 +3385,8 @@ export const AppContainer = (props: AppContainerProps) => {
 
   // Keep the editor mounted during asynchronous commands and session switches.
   // Submission and queue draining have their own readiness gate above.
+  // 非同期コマンドやセッション切り替えの途中でも入力欄をマウントしたままにする。
+  // 送信とキューの処理には、上で別途満たすべき開始条件がある。
   const isInputVisible =
     !isSelectingInitialSession &&
     (streamingState === StreamingState.Idle ||
@@ -3240,6 +3394,7 @@ export const AppContainer = (props: AppContainerProps) => {
       streamingState === StreamingState.WaitingForConfirmation);
 
   // Preserve the existing stash-restoration timing while the editor stays up.
+  // 入力欄を表示したまま、一時保管した下書きを戻すタイミングは従来どおりに保つ。
   const isInputActive =
     isInputVisible &&
     (!isProcessing || isCompacting || isPaidConfirmationPending) &&
@@ -3249,6 +3404,10 @@ export const AppContainer = (props: AppContainerProps) => {
   // Timing guarantee: useAfterLayout runs immediately after the frame's Yoga
   // pass, so getComputedHeight() is fresh. (It used to be a useLayoutEffect,
   // which relied on layout running inside every commit.)
+  // 第1段階。
+  // ResizeObserver の更新ループをやめ、Yoga ノードの高さを直接読む。
+  // useAfterLayout はフレームのレイアウト計算直後に呼ばれるため、getComputedHeight() はそのフレームの値を返す。
+  // 以前の useLayoutEffect は各コミット内でレイアウトが完了することに依存していた。
   const mainControlsNodeRef = useRef<DOMElement | null>(null);
   const [controlsHeight, setControlsHeight] = useState(0);
 
@@ -3261,6 +3420,9 @@ export const AppContainer = (props: AppContainerProps) => {
   // >=2 threshold eliminates ±1 oscillation without the old hysteresis hack.
   // Priority 'container': controlsHeight feeds availableTerminalHeight, which
   // feeds VirtualizedList's props, so it has to settle first.
+  // このコンポーネントが更新された各フレームで、操作欄の高さを Yoga の計算結果から読む。
+  // 差が2行以上のときだけ反映し、以前の特別な補正なしで1行の増減の繰り返しを防ぐ。
+  // controlsHeight から availableTerminalHeight が決まり、さらに VirtualizedList のプロパティに影響するため、container の優先度で先に確定させる。
   useAfterLayout(() => {
     const node = mainControlsNodeRef.current;
     if (!node?.yogaNode) return;
@@ -3273,6 +3435,7 @@ export const AppContainer = (props: AppContainerProps) => {
   const stableControlsHeight = controlsHeight;
 
   // Compute available terminal height based on stable controls measurement
+  // 安定した操作欄の高さを基に、端末の残りの表示行数を求める。
   const availableTerminalHeight = Math.max(
     0,
     terminalHeight - stableControlsHeight - 1,
@@ -3286,6 +3449,7 @@ export const AppContainer = (props: AppContainerProps) => {
   const { isFocused, hasReceivedFocusEvent } = useFocus();
 
   // Context file names computation
+  // コンテキストファイル名の算出。
   const contextFileNames = useMemo(() => {
     const fromSettings = settings.merged.context.fileName;
     return fromSettings
@@ -3297,6 +3461,8 @@ export const AppContainer = (props: AppContainerProps) => {
   // Initial prompt handling
   // Re-compute after config.initialize() completes (isConfigInitialized)
   // so that the session agent's initialPrompt is included.
+  // 初期プロンプトを扱う。
+  // セッションエージェントの initialPrompt も含められるよう、config.initialize() が完了して isConfigInitialized が変わったら計算し直す。
   const initialPrompt = useMemo(() => {
     if (!isConfigInitialized) return undefined;
     return config.getEffectiveQuestion();
@@ -3409,6 +3575,7 @@ export const AppContainer = (props: AppContainerProps) => {
   );
 
   // Background plugin reconcile — runs once after trust is accepted.
+  // 信頼の確認を受け入れた後、プラグインの状態をバックグラウンドで1回だけ照合して反映する。
   usePluginStartupChecks({
     config,
     settings,
@@ -3419,6 +3586,8 @@ export const AppContainer = (props: AppContainerProps) => {
   // The approval state hooks themselves are declared earlier in this file
   // (above `slashCommandActions`) so the slash command processor can open
   // the dialog from `/mcp reload` after a fresh disk read.
+  // 初回表示時に、承認を待っているプロジェクトの MCP サーバーを調べる。
+  // /mcp reload でディスクから再取得した後にも承認画面を開けるよう、承認状態のフック自体は slashCommandActions より前に宣言してある。
   useEffect(() => {
     if (!isTrustedFolder) return;
     const pending = getPendingProjectMcpServers(
@@ -3461,6 +3630,8 @@ export const AppContainer = (props: AppContainerProps) => {
       setShowErrorDetails(true);
       // Expand to FullyExpanded so debug console content is not height-constrained.
       // Use the shim which handles the constrainHeight → fold level mapping.
+      // デバッグコンソールの高さを制限しないよう FullyExpanded に切り替える。
+      // constrainHeight から折りたたみ段階への変換は既存の互換処理を使う。
       setConstrainHeight(false);
     };
     appEvents.on(AppEvent.OpenDebugConsole, openDebugConsole);
@@ -3474,6 +3645,7 @@ export const AppContainer = (props: AppContainerProps) => {
     (showPrompt: boolean) => {
       setShowEscapePrompt(showPrompt);
       // Cancel this session's pending ScheduleWakeup on first Esc press
+      // Esc の1回目でこのセッションに残っている ScheduleWakeup を取り消す。
       if (showPrompt && cronManager.cancelWakeup()) {
         historyManager.addItem(
           { type: MessageType.INFO, text: 'Loop wakeup cancelled' },
@@ -3486,11 +3658,14 @@ export const AppContainer = (props: AppContainerProps) => {
 
   // Legacy handleGlobalKeypress removed — all functionality now handled by
   // context routing action handlers registered below.
+  // 以前の handleGlobalKeypress は削除し、すべての機能を下で登録するコンテキスト別の操作ハンドラーで扱う。
 
   // ─── Keyboard Context Registration ───
   // Global, Chat, Shell, Fullscreen, Dialog contexts
   // are now managed centrally by useAppFocusContextSync() (called above).
   // Fullscreen overlay is driven by the state machine:
+  // キーボードコンテキストの登録。
+  // Global、Chat、Shell、Fullscreen、Dialog は上で呼んだ useAppFocusContextSync() が一元管理し、全画面のオーバーレイは状態マシンが切り替える。
   useEffect(() => {
     if (!focusMachine) return;
     const hasFullscreen = !!fullScreenDialog || showErrorDetails;
@@ -3504,6 +3679,7 @@ export const AppContainer = (props: AppContainerProps) => {
   // ─── Context Routing ───
   // Context-based routing dispatches key events using the ContextResolver
   // and routes to ActionHandlerRegistry handlers.
+  // ContextResolver がコンテキストに応じてキーイベントを振り分け、ActionHandlerRegistry に登録したハンドラーへ渡す。
   useContextRouting({
     enabled: true,
     debug: config.getDebugMode(),
@@ -3521,6 +3697,8 @@ export const AppContainer = (props: AppContainerProps) => {
   // ─── Global Action Handlers ───
   // These handlers replace the former handleGlobalKeypress.
   // Each handler corresponds to a binding in defaultContextBindings['Global'].
+  // 従来の handleGlobalKeypress に代わるグローバル操作のハンドラー。
+  // 各ハンドラーは defaultContextBindings の Global のキー割り当てに対応する。
   useRegisterActionHandlers(
     'Global',
     {
@@ -3535,6 +3713,10 @@ export const AppContainer = (props: AppContainerProps) => {
         // When Chat IS active, Chat:edit:clear resolves first → Chat fallback
         // calls handleInput → CLEAR_INPUT path clears buffer + resets completion
         // → returns false → falls through to Global app:interrupt handler.
+        // Ctrl+C で実行中の要求を中止し、入力を消去して押下回数を数える。
+        // Global の Ctrl+C は上位のコンテキストで処理しなかった場合にだけ届く。
+        // たとえばシェルにフォーカスがあるときや Global だけが有効な場合に動く。
+        // チャットが有効なら、Chat:edit:clear とフォールバックの handleInput を経由してバッファと補完をリセットし、false を返すことで Global の app:interrupt に引き継ぐ。
 
         if (activeShellId) {
           shellAbortControllerRef.current.abort();
@@ -3548,6 +3730,7 @@ export const AppContainer = (props: AppContainerProps) => {
       },
       'app:exit': (_key: Key) => {
         // Ctrl+D: exit if input is empty
+        // 入力欄が空のとき、Ctrl+D で終了する。
         if ((bufferRef.current?.text.length ?? 0) > 0) {
           return false;
         }
@@ -3615,11 +3798,13 @@ export const AppContainer = (props: AppContainerProps) => {
         return false;
       },
     },
-    true, // always active
+    true, // always active（常に有効。）
   );
 
   // ─── Fullscreen Action Handlers ───
   // Handles fullscreen dialogs (e.g. DebugConsoleView) and error details panels.
+  // 全画面用の操作ハンドラー。
+  // DebugConsoleView などの全画面ダイアログと、エラーの詳細パネルを扱う。
   useRegisterActionHandlers(
     'Fullscreen',
     {
@@ -3641,10 +3826,12 @@ export const AppContainer = (props: AppContainerProps) => {
       },
       'dialog:navigate:up': () =>
         // Navigation within fullscreen dialogs — let it bubble to Select/other primitives
+        // 全画面ダイアログの選択移動は、Select などの基本コンポーネントへ渡す。
         false,
       'dialog:navigate:down': () => false,
       'scroll:up': () =>
         // Scrolling within fullscreen — let it bubble to the scroll system
+        // 全画面でのスクロール操作はスクロールの仕組みに渡す。
         false,
       'scroll:down': () => false,
       'scroll:pageUp': () => false,
@@ -3654,21 +3841,26 @@ export const AppContainer = (props: AppContainerProps) => {
   );
 
   // Legacy shell-focus FocusZone removed — Shell contexts + handlers below.
+  // 旧来のシェルフォーカス用 FocusZone は削除し、下の Shell コンテキストとハンドラーに移した。
 
   // ─── Global: Shell Focus Navigation ───
   // These handlers were previously in the shell-focus FocusZone. Now they're
   // registered as Global action handlers so they work through context routing.
   // Focus transitions go through the AppFocusStateMachine.
+  // シェルのフォーカス移動は、以前の専用 FocusZone から Global の操作ハンドラーに移し、コンテキストによるキーの振り分けに乗せる。
+  // フォーカスの遷移自体は AppFocusStateMachine で行う。
   useRegisterActionHandlers(
     'Global',
     {
       'app:escape': (_key: Key) => {
         // Escape: cancel streaming, dismiss shortcuts help
+        // Esc でストリーミングを取り消し、ショートカットのヘルプを閉じる。
         if (shortcutsHelpVisible) {
           setShortcutsHelpVisible(false);
           return true;
         }
         // If a foreground shell command is running, abort it.
+        // フォアグラウンドでシェルコマンドが実行中なら中止する。
         if (activeShellId) {
           shellAbortControllerRef.current.abort();
           return true;
@@ -3677,6 +3869,7 @@ export const AppContainer = (props: AppContainerProps) => {
           // Permission prompt is showing — let ESC cascade to the
           // PermissionQueue's own handler (onAbort) instead of
           // cancelling the entire session.
+          // 権限の確認中はセッション全体を取り消さず、Esc を PermissionQueue 自身の中止ハンドラー onAbort に渡す。
           return false;
         }
         // If a slash command is running (isProcessing true but not streaming),
@@ -3685,6 +3878,8 @@ export const AppContainer = (props: AppContainerProps) => {
         // streamingState from Idle to Responding, which would otherwise
         // incorrectly route to cancelOngoingRequest instead of the command's
         // own abort handler.
+        // ストリーミング中ではなく isProcessing が真なら、スラッシュコマンドで登録された中止用コールバックを呼ぶ。
+        // isProcessing は streamingState を Idle から Responding に引き上げるため、先にスラッシュコマンドを判定しないと、コマンドの中止処理の代わりに cancelOngoingRequest を呼んでしまう。
         if (isProcessing) {
           paidConfirmationRef.current?.finish(false);
           triggerCancellableCallbacks?.();
@@ -3700,12 +3895,16 @@ export const AppContainer = (props: AppContainerProps) => {
         // Shift+Tab cycles through all 5 permission modes
         // (dontAsk → default → acceptEdits → yolo → auto → dontAsk).
         // Plan is no longer a permission mode, so it's not part of the cycle.
+        // Shift+Tab で dontAsk、default、acceptEdits、yolo、auto の5つの権限モードを順に切り替え、最初に戻る。
+        // 計画は権限モードではなくなったため含めない。
         const currentMode = uiConfig.getPermissionMode();
         let nextMode = getNextPermissionMode(currentMode);
 
         // Skip modes that cannot be activated:
         // - yolo when disabled by policy (disableYoloMode or untrusted)
         // - any non-default mode in untrusted folders
+        // 有効化できないモードは飛ばす。
+        // ポリシーで yolo が無効、または未信頼の場合には yolo を選ばず、未信頼のフォルダーでは既定モードだけを選べるようにする。
         let skipped = 0;
         while (skipped < 5 && nextMode !== currentMode) {
           const cannotSet =
@@ -3725,6 +3924,8 @@ export const AppContainer = (props: AppContainerProps) => {
             // Transient WARNING when entering yolo / dontAsk so users notice
             // the dramatic change. Uses showTransientMessage so at most one
             // warning is visible at a time and it auto-clears after timeout.
+            // yolo または dontAsk に入ったときは、大きな権限の変更に気付けるよう一時的な警告を出す。
+            // showTransientMessage で同時には1件だけ表示し、一定時間後に自動で消す。
             if (nextMode === 'yolo') {
               showTransientMessage({
                 message: getBypassPermissionsWarning(),
@@ -3737,11 +3938,13 @@ export const AppContainer = (props: AppContainerProps) => {
               });
             } else {
               // Leaving a dangerous mode — clear any residual warning immediately.
+              // 注意が必要なモードを抜けたら、残っている警告をすぐ消す。
               showTransientMessage(null);
             }
           } catch (e) {
             // Fallback: if setPermissionMode threw (e.g., bypass disabled),
             // try the next mode in the cycle instead of getting stuck.
+            // モードが制限されているなど、setPermissionMode が例外を投げた場合は、切り替えを止めず次の候補を試す。
             const fallback = getNextPermissionMode(nextMode);
             if (fallback !== currentMode && fallback !== nextMode) {
               try {
@@ -3793,7 +3996,7 @@ export const AppContainer = (props: AppContainerProps) => {
         return true;
       },
     },
-    true, // always active for Global
+    true, // always active for Global（Global では常に有効。）
   );
 
   const paddedTerminalTitle = computeTerminalTitle({
@@ -3850,6 +4053,10 @@ export const AppContainer = (props: AppContainerProps) => {
   // and everything DefaultAppLayout ranks above `dialog-manager` in its controls
   // ternary — `fullScreenDialog`, `customDialog`, the permission queue and the
   // pending-tool-confirmation fallback.
+  // ピアの受信承認以外に画面を使用するすべての表示を列挙する。
+  // 受信承認だけはユーザー自身の操作で開くものでなく、他の表示がなければ最後に出すため、自身を含む dialogsVisible で可否を判断すると循環する。
+  // DialogManager 内でピアより優先する全分岐と、DefaultAppLayout でダイアログより前に出す全画面、カスタム画面、権限キュー、保留ツール確認の両方を調べる必要がある。
+  // 片方だけを調べたときは、他の画面の背後でメッセージを引き取り、一度も表示しないまま期限切れにしてしまった。
   const otherDialogsVisible =
     permissionQueueHasItems ||
     hasPendingToolConfirmation ||
@@ -3879,6 +4086,8 @@ export const AppContainer = (props: AppContainerProps) => {
 
   // Registers this session as the review surface for held peer messages. Only
   // the TUI does — headless and ACP keep the text notice and /peers.
+  // 保留中のピアメッセージを審査する画面としてこのセッションを登録する。
+  // 登録するのは TUI だけで、ヘッドレスと ACP はテキストの通知と /peers を使う。
   const { peerInboundApprovalRequest, handlePeerInboundApproval } =
     usePeerInboundApproval({ settings, canPrompt: !otherDialogsVisible });
 
@@ -3909,6 +4118,8 @@ export const AppContainer = (props: AppContainerProps) => {
     startupProgressMessage ?? commandProgressMessage;
   // The first-turn readiness wait is a progress phase too. Without it here,
   // StatusRow drops the phrase and shows the model progress label instead.
+  // 最初のターンの準備待ちも進捗の一段階。
+  // これを含めないと StatusRow が待機中の文言を外し、代わりにモデルの進捗ラベルを表示してしまう。
   const isCommandProgressActive = Boolean(activeProgressMessage?.trim());
   const showLoadingIndicator = shouldShowLoadingIndicator(
     streamingState,
@@ -3934,6 +4145,8 @@ export const AppContainer = (props: AppContainerProps) => {
   // Visibility and timer lifecycle are intentionally separate. Permission
   // prompts hide the loading indicator, but the model turn remains alive and
   // its WaitingForConfirmation state must pause (not reset) elapsed time.
+  // 読み込み表示の可視性とタイマーは別に管理する。
+  // 権限確認の間は表示を隠してもモデルのターンは続くため、WaitingForConfirmation では経過時間をゼロに戻さず、一時停止する。
   const loadingTimerStreamingState =
     isModelTurnActive || isCommandProgressActive
       ? streamingState
@@ -3958,6 +4171,8 @@ export const AppContainer = (props: AppContainerProps) => {
 
   // The use count is re-read each render; the elapsed-time ticks while a turn
   // runs pick up the first /btw use within a second.
+  // 使用回数は描画のたびに読み直す。
+  // ターン中に経過時間が更新されるため、初めての /btw の使用も1秒以内に表示へ反映される。
   const btwTip = shouldShowBtwTip({
     showTips: showStatusTips,
     elapsedSeconds: elapsedTime,
@@ -4060,6 +4275,7 @@ export const AppContainer = (props: AppContainerProps) => {
   ]);
 
   // Handle pending run agent: submit query with @agent-name prefix
+  // 実行待ちのエージェントには、先頭に @agent-name を付けてクエリを送る。
   useEffect(() => {
     if (
       pendingRunAgent &&
@@ -4072,6 +4288,8 @@ export const AppContainer = (props: AppContainerProps) => {
       // Re-validate against the registry's live (enabled-only) set: the agent
       // may have been disabled while this run was queued (e.g. project agent
       // on trust revocation, plugin agent on hot-reload).
+      // レジストリで有効なエージェントに現在も含まれるかを再確認する。
+      // キューで待つ間に信頼設定が取り消されたり、プラグインが再読み込みされたりすると、対象のエージェントが無効になる場合があるため。
       if (!config.getAgentRegistry()?.getDefinition(name)) {
         handleWarning(`Agent "${name}" is disabled or unavailable.`);
         return;
@@ -4096,6 +4314,7 @@ export const AppContainer = (props: AppContainerProps) => {
 
   // Kept out of the uiState memo so a new pending array does not change
   // uiState's identity; only the derived boolean is published.
+  // 保留項目の配列が新しくなるたびに uiState の参照まで変えないよう、メモ化する値から配列を外し、そこから求めた真偽値だけを公開する。
   const hintMode = useMemo(
     () =>
       config.isModelSteeringEnabled() && isToolExecuting(pendingHistoryItems),
@@ -4384,6 +4603,8 @@ export const AppContainer = (props: AppContainerProps) => {
           // The choice still applies to this session, but on the next start the
           // dialog will ask again. Staying silent here made that look like the
           // approval was ignored.
+          // この選択は現在のセッションには適用されるが、次回起動時には再び確認する。
+          // ここで何も案内しないと承認が無視されたように見えていた。
           persistenceFailed = true;
           runLogger.warn(
             `[mcp] persisting project MCP approval failed server=${result.serverName} choice=${result.choice} user_settings=${settings.user.path}`,
@@ -4404,6 +4625,8 @@ export const AppContainer = (props: AppContainerProps) => {
       // bucket so future `mcpClientManager.restart()` calls (e.g. another
       // /mcp reload) continue to see them as live members of the
       // settings-backed set.
+      // 新しく承認されたサーバーに接続し、Config のディスク由来の設定にも追加する。
+      // 続いて /mcp reload などが mcpClientManager.restart() を呼んでも、設定に由来する利用可能なサーバーとして認識できるようにする。
       const mcpClientManager = config.getMcpClientManager();
       const existingMcp = { ...(config.getDiskMcpServers() ?? {}) };
       let mcpServersChanged = false;
@@ -4496,6 +4719,7 @@ export const AppContainer = (props: AppContainerProps) => {
           return;
         }
         // Release retain on previously viewed task
+        // 以前に詳細を表示したタスクの保持を解除する。
         if (viewedAgentTaskId && viewedAgentTaskId !== taskId) {
           releaseTaskView(viewedAgentTaskId);
         }
@@ -4536,9 +4760,11 @@ export const AppContainer = (props: AppContainerProps) => {
           return;
         }
         // Close all agent panels
+        // エージェントのパネルをすべて閉じる。
         closeAgentConfigDialog();
         closeAgentBrowser();
         // Set pending run agent to trigger execution in main session
+        // 実行待ちのエージェントを設定し、メインのセッションで実行を開始する。
         setPendingRunAgent({ name, query });
       },
       setInputText: (text: string) => {
@@ -4628,6 +4854,7 @@ export const AppContainer = (props: AppContainerProps) => {
     const inputError = fatalStartupError instanceof FatalInputError;
     const exitCode = inputError ? ExitCodes.FATAL_INPUT_ERROR : 1;
     // Let Ink paint the error before exit cleanup unmounts the UI.
+    // 終了時の後始末で UI をアンマウントする前に、Ink にエラーを描画させる。
     const timer = setTimeout(() => {
       sessionLogger.setExitContext({
         reason: inputError ? 'input_error' : 'config_error',

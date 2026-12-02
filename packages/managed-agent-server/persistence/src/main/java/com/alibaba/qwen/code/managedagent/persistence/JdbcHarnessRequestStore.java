@@ -22,11 +22,18 @@ import java.util.Objects;
  * row, as enqueue does, so they never overlap. Statements that move one item (delivery, reply, close) lock
  * only that item, in ascending id order, and leave its tenant, Session and epoch unchanged; a scan locks a
  * Session's items in the same order, so the two never wait on each other in a cycle.
+ *
+ * Session の項目を走査する文（引き継ぎ時の失効、定期走査、廃止）は、キュー投入と同じく最初に
+ * その ma_session 行をロックするので互いに重ならない。1項目を進める配送・応答・閉鎖は ID
+ * 昇順でその項目だけをロックし、テナント・Session・epoch を変えない。走査も同じ順番で項目を
+ * ロックするため、循環待ちにならない。
  */
 @Repository
 @Transactional(transactionManager = "managedAgentTransactionManager")
 public class JdbcHarnessRequestStore implements HarnessRequestStore {
-    /** Items stay readable this long after their deadline, so a late caller still sees its outcome. */
+    /** Items stay readable this long after their deadline, so a late caller still sees its outcome.
+     * 項目は期限を過ぎてからもこの期間は読み取れ、遅れた呼び出し元が結果を確認できる。
+     */
     static final long RETENTION_MILLIS = 600_000;
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final TypeReference<Map<String, String>> HEADERS = new TypeReference<>() {
@@ -44,6 +51,8 @@ public class JdbcHarnessRequestStore implements HarnessRequestStore {
             throw new IllegalArgumentException("Request timeout must be positive");
         }
         // A takeover holds this lock while it expires the older epochs, so no item can land behind it.
+        // 引き継ぎは古い epoch を失効させる間このロックを保持し、失効処理の後ろに新たな項目が入り込ま
+        // ないようにする。
         var current = jdbc.query("SELECT harness_instance_id, harness_owner_boot_id, harness_placement_epoch,"
                 + " harness_placement_state FROM ma_session WHERE tenant_id = ? AND session_id = ? FOR UPDATE",
                 (row, index) -> new Placement(expected.tenantId(), expected.sessionId(), expected.workspaceId(),
@@ -73,6 +82,9 @@ public class JdbcHarnessRequestStore implements HarnessRequestStore {
         requireLimit(limit);
         // The read takes no lock; each item is then claimed by its own compare-and-set, so a concurrent
         // poll of the same boot gets only what this one did not. Bodies are read only once claimed.
+        // 読み取りではロックを取らず、次に各項目を個別の compare-and-set で取得する。同じ起動世代の並行
+        // ポーリングが取得するのは、こちらが取得しなかった項目だけである。本文を読むのは取得が成功して
+        // からとする。
         var due = jdbc.query("SELECT id, COALESCE(OCTET_LENGTH(body), 0) FROM ma_harness_request"
                 + " WHERE holder_boot_id = ? AND state = 'PENDING' AND deadline > " + NOW + " ORDER BY id LIMIT ?",
                 (row, index) -> new long[] {row.getLong(1), row.getLong(2)}, bootId, limit);
@@ -141,6 +153,7 @@ public class JdbcHarnessRequestStore implements HarnessRequestStore {
         requireLimit(limit);
         long cutoff = JdbcHarnessPlacementStore.now(jdbc) - RETENTION_MILLIS;
         // Sessions in key order, so two sweeps take their row locks in the same order.
+        // 2つの走査が同じ順番で行をロックできるよう、Session をキー順で扱う。
         var sessions = jdbc.query("SELECT DISTINCT tenant_id, session_id FROM ma_harness_request"
                 + " WHERE deadline <= ? ORDER BY tenant_id, session_id LIMIT ?",
                 (row, index) -> new String[] {row.getString(1), row.getString(2)}, cutoff, limit);
@@ -157,7 +170,9 @@ public class JdbcHarnessRequestStore implements HarnessRequestStore {
         return deleted;
     }
 
-    /** Expires revoked holders' items under the placement lock already held by the caller. */
+    /** Expires revoked holders' items under the placement lock already held by the caller.
+     * 呼び出し元が取得済みの配置ロックの下で、失効した保有者の項目を期限切れにする。
+     */
     static void expireThroughEpoch(JdbcTemplate jdbc, String tenant, String session, long epoch) {
         jdbc.update("UPDATE ma_harness_request SET state = 'EXPIRED', gmt_modified = " + NOW
                 + " WHERE tenant_id = ? AND session_id = ? AND placement_epoch <= ?"

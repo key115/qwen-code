@@ -56,6 +56,7 @@ describe('chunkOfKey', () => {
   it('does not mistake a digest containing "chunk" for an assignment', () => {
     // Only the exact `--chunk-<digits>` segment form assigns; an embedded
     // word does not.
+    // チャンクを割り当てるのは --chunk-<数字> という完全な区間だけで、別の単語に含まれている場合は該当しない。
     expect(chunkOfKey('verify--chunky')).toBeNull();
   });
 });
@@ -75,6 +76,7 @@ describe('declaresOwnUncoverable', () => {
 
   it('never vetoes a chunk-less record — a quotation is not a declaration', () => {
     // The whole-diff auditor quoting the evidence it audited.
+    // 差分全体を担当した監査者が、監査した証拠を引用する場合。
     expect(declaresOwnUncoverable(rec({ finalText: declaring }), null)).toBe(
       false,
     );
@@ -101,6 +103,8 @@ describe('declaresOwnUncoverable', () => {
   it('ignores a declaration indented into prose', () => {
     // The `^` anchor with only whitespace allowed before the marker: a
     // quoted line inside a bullet does not match.
+    // ^ で行頭に固定し、印の前には空白だけを認める。
+    // 箇条書きの中で行を引用しても一致しない。
     const quoted = `- the agent said "${declaring}" which I verified`;
     expect(declaresOwnUncoverable(rec({ finalText: quoted }), 3)).toBe(false);
   });
@@ -117,6 +121,9 @@ describe('openedBrief / readBrief', () => {
     // it credits this arg. Deleting a brief is not opening it — so this atom
     // matches the whole JSON string value instead, and keeps a different
     // name so no future consolidation unifies the two the wrong way.
+    // 文章向けの照合を流用すると取り違える例。
+    // findings.ts の namesPath は名前の境界で照合するため、この引数を認識する。
+    // 指示書の削除は開いたことにはならないので、ここでは JSON の文字列値全体を比較し、誤って共通化されないよう別の名前を使う。
     const r = rec({
       successfulCallArgs: [
         JSON.stringify({ command: `rm ${briefPath(PLAN, key)}` }),
@@ -137,6 +144,10 @@ describe('openedBrief / readBrief', () => {
     // refusing an agent whose first successful call named another file and
     // whose LATER call opened the brief — its work re-owed. Match in the
     // second position pins the quantifier for all three atoms.
+    // 共有の argsNameExactPath は引数の一覧全体のうち 1 件でも一致すれば真となる。
+    // 他のテストは引数が 0 件か 1 件なので、先頭しか調べない実装でも通ってしまう。
+    // その実装では、最初に他のファイルを扱い、後で指示書を開いた担当者に再作業を求める。
+    // 2 番目を一致させて、3 つの判定すべてで一覧全体を調べることを確かめる。
     const other = `{"absolute_path":${JSON.stringify(`${PLAN}-other.txt`)}}`;
     expect(
       openedBrief(rec({ successfulCallArgs: [other, arg] }), PLAN, key),
@@ -149,6 +160,8 @@ describe('openedBrief / readBrief', () => {
   it('does not credit a record that made zero successful tool calls', () => {
     // `[].every(...)` is true: the existential quantifier needs its own
     // negative, like its two sibling atoms already have.
+    // [].every(...) は true になる。
+    // 「どれか 1 件」に該当しない場合を、他の 2 つの判定と同じく確認する。
     expect(openedBrief(rec({}), PLAN, key)).toBe(false);
   });
 
@@ -171,6 +184,7 @@ describe('openedBrief / readBrief', () => {
 
   it('readBrief requires a successful read_file, not a mention', () => {
     // A grep whose args contain the path opened nothing.
+    // grep の引数にパスが含まれても、ファイルを開いたことにはならない。
     const r = rec({ successfulCallArgs: [arg], successfulReadFileArgs: [] });
     expect(openedBrief(r, PLAN, key)).toBe(true);
     expect(readBrief(r, PLAN, key)).toBe(false);
@@ -199,6 +213,7 @@ describe('readFindingsPointer', () => {
       readFindingsPointer(rec({ successfulReadFileArgs: [arg] }), pointer),
     ).toBe(true);
     // Named by a listing, read by nothing.
+    // 一覧に名前が出ただけで、読み取った記録はない。
     expect(
       readFindingsPointer(rec({ successfulCallArgs: [arg] }), pointer),
     ).toBe(false);

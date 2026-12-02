@@ -26,6 +26,10 @@ describe('canonicalAgentToolName', () => {
 describe('describeAgentToolAllowEntryProblem', () => {
   // The declaration filter looks allowlist entries up by exact name, so every
   // pattern would name nothing an agent could be given.
+  //
+  // 日本語
+  // ツールの宣言を絞る処理では許可リストの項目を正確な名前で検索するため、
+  // パターンを指定しても許可できるツールはありません。
   it.each([
     ['the everything wildcard', '*'],
     ['an MCP server wildcard', 'mcp__warehouse__*'],
@@ -43,6 +47,9 @@ describe('describeAgentToolAllowEntryProblem', () => {
   });
 
   // In code mode exec is how the agent calls every other tool.
+  //
+  // 日本語
+  // コードモードでは、エージェントは exec を通じてほかのすべてのツールを呼びます。
   it.each([['exec'], ['Exec']])('refuses %s by either spelling', (name) => {
     expect(describeAgentToolAllowEntryProblem(name)).toMatch(
       /is the code-mode surface, not a tool to allow/,
@@ -86,6 +93,10 @@ describe('narrowAgentTools', () => {
 
   // Denies are applied after the allowlist, so naming a floor tool never
   // brings it back.
+  //
+  // 日本語
+  // 許可リストを適用した後で拒否ルールを適用するため、
+  // ワークフロー全体で拒否されるツールを指定しても使えるようにはなりません。
   it('removes floor and deny entries, MCP patterns included', () => {
     expect(
       narrowAgentTools({
@@ -122,6 +133,10 @@ describe('narrowAgentTools', () => {
 
   // The agent type's own list is compared by exact resolved name, the same
   // way its declaration filter reads it: a pattern there admits nothing.
+  //
+  // 日本語
+  // エージェント種別自身のリストは、ツールの宣言を絞る処理と同じ方法で
+  // 解決済みの名前と完全一致を確認します。パターンでは何も許可されません。
   it('gives an agent type pattern no power to admit a requested tool', () => {
     expect(() =>
       narrowAgentTools({

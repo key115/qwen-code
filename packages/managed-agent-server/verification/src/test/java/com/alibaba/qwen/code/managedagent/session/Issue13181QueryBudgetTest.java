@@ -81,6 +81,14 @@ import static org.mockito.Mockito.when;
  *   <li>Tool-publication authorization and async heartbeats
  *       read activation state from the journal head and refuse stale projections.</li>
  * </ol>
+ *
+ * GitHub #13181 のクエリ回数上限を4つの高頻度経路で検証する。H2 の MySQL モードにプロキシ
+ * DataSource を重ね、実運用と同じ配線で本番のストアとサービスが発行した文から回数を導く。
+ * materializeNextBatch は現在のバッチと参照されるメッセージ部分だけを読み、全履歴を読まず公開
+ * スナップショットも書かない。SSE の一斉配信は Workspace の読み取り許可をイベントごとでなく再
+ * 確認の時間枠ごとに1回調べる。listPublicSessions と listWebShellSessions は一定数の一括クエリで
+ * ページを組み立てる。ツール公開の認可と非同期ハートビートはジャーナルの先頭から有効化状態を
+ * 読み、古い投影を拒否する。
  */
 class Issue13181QueryBudgetTest {
     private static final ObjectMapper JSON = new ObjectMapper();
@@ -106,13 +114,17 @@ class Issue13181QueryBudgetTest {
         }
         // One text delta gives the assistant item a part, so the parts read
         // returns a row and its per-batch counts are pinned too.
+        // テキスト差分が1件あるとアシスタントの項目にメッセージ部分ができ、その読み取りが1行を返すため、
+        // バッチごとの回数も検証できる。
         fixture.store.appendPublicEventIfAbsent(tenant, sessionId, "turn-1",
                 "item.output_text.delta", Map.of("text", "part"), false,
                 "mat-part");
         // The terminal event settles the message within the final bounded batch.
+        // 最後の上限付きバッチ内で、終端イベントによってメッセージを確定する。
         fixture.store.appendPublicEventIfAbsent(tenant, sessionId, "turn-1",
                 "turn.completed", Map.of(), true, "mat-terminal");
         // 83 events with the session's own; the last batch covers the tail.
+        // セッション自身のものも含めて83イベントであり、最後のバッチが末尾を処理する。
         int batches = 9;
         List<Long> itemRowsRead = new ArrayList<>();
         List<Long> itemReads = new ArrayList<>();
@@ -127,6 +139,8 @@ class Issue13181QueryBudgetTest {
                     "from ma_message where", "order by first_sequence"));
             // The single fragment also counts the per-event attributes read
             // (the trailing " where" keeps ma_message out).
+            // 同じ断片でイベント別属性の読み取りも数える。末尾の「 where」によって ma_message は対象から
+            // 外れる。
             itemReads.add(fixture.ledger.count("from ma_message where"));
             partReads.add(fixture.ledger.count(
                     "select parts_json, body_resource_ref from ma_message"));
@@ -142,15 +156,22 @@ class Issue13181QueryBudgetTest {
         assertThat(snapshotWrites).containsOnly(0L);
         // Attributes are read per tool event; the last batch also reads its text
         // part and revision while flushing that one message.
+        // 属性はツールイベントごとに読む。最終バッチではその1件のメッセージをフラッシュするときに、
+        // テキスト部分とリビジョンも読む。
         assertThat(itemReads)
                 .containsExactly(9L, 10L, 10L, 10L, 10L, 10L, 10L, 10L, 3L);
         // The parts read rides the same discipline; the last batch also
         // projects the text delta, which reads the part it continues.
+        // メッセージ部分の読み取りにも同じ制限を適用する。最終バッチではテキスト差分も投影するため、
+        // その差分が継ぎ足す部分を読む。
         assertThat(partReads)
                 .containsExactly(0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 1L);
         // Five statements acquire Session/stream progress, read the batch and
         // commit coverage. Each new tool costs three; the final batch also
         // reads/inserts/flushes one text message and settles its items.
+        // セッションとストリームの進捗を取得し、バッチを読み、処理済み範囲をコミットするのに5文を使う。
+        // 新規ツール1件につき追加は3文。最終バッチはさらにテキストメッセージ1件を読み取り、挿入、
+        // フラッシュして、その項目を確定する。
         assertThat(totals)
                 .containsExactly(32L, 35L, 35L, 35L, 35L, 35L, 35L, 35L, 15L);
         assertThat(itemRowsRead).containsOnly(0L);
@@ -249,6 +270,8 @@ class Issue13181QueryBudgetTest {
             ManagedAgentProperties properties = EventStreams.pinnedProperties();
             // Longer than the completion budget, so no in-loop recheck can
             // fire mid-test even on a stalled runner.
+            // 完了待ちの上限より長く設定するため、実行環境が遅くてもテスト中にループ内の再確認が発動
+            // しない。
             properties.getEvents()
                     .setReadGrantRecheckInterval(Duration.ofSeconds(60));
             ManagedEventStreamService streams = EventStreams.streams(
@@ -258,6 +281,8 @@ class Issue13181QueryBudgetTest {
             streams.publicStream(tenant, "actor", sessionId, after);
             // The first in-loop grant check proves the hub subscription
             // exists, so published events can no longer be dropped.
+            // ループ内の初回の許可検査が行われればハブの購読は確立しており、その後に公開するイベントは落ち
+            // ない。
             await().atMost(Duration.ofSeconds(10)).until(() ->
                     fixture.ledger.count("ma_workspace_access") >= 2);
             for (int index = 0; index < events; index++) {
@@ -277,6 +302,8 @@ class Issue13181QueryBudgetTest {
             // 1 admission + 1 first in-loop check; the 60-second recheck
             // window (overridden above, beyond the completion budget)
             // covers every delivered event.
+            // 受付1回とループ内の初回検査1回。再確認の時間枠60秒は上で完了待ちの上限より長く設定しており、
+            // 配送される全イベントを覆う。
             assertThat(grants).isEqualTo(2);
         } finally {
             executor.shutdownNow();
@@ -313,6 +340,8 @@ class Issue13181QueryBudgetTest {
             // Control: the per-event checks only exist for workspace-bound
             // sessions, i.e. they are the permission check, not overhead of
             // the stream itself.
+            // 対照ケース。イベントごとの検査は Workspace に接続したセッションだけにあり、ストリーム自体の
+            // 処理負荷ではなく権限検査である。
             assertThat(fixture.ledger.count("ma_workspace_access"))
                     .isZero();
         } finally {
@@ -345,6 +374,8 @@ class Issue13181QueryBudgetTest {
         // Sessions 2 and 5 carry distinct environment events on their latest
         // turns; materializing then produces a real message coverage value
         // per session.
+        // セッション2と5の最新ターンには別々の環境イベントがある。そのため具体化すると、メッセージの処理
+        // 済み範囲にセッションごとの実際の値が入る。
         for (int index : new int[] {2, 5}) {
             fixture.store.appendPublicEventIfAbsent(plain, plainIds.get(index),
                     plainTurnIds.get(index), "environment.ready",
@@ -357,6 +388,7 @@ class Issue13181QueryBudgetTest {
                     .materializeNextBatch(plain, sid, 1000));
         }
         // One turn is already completed: its row must differ from the rest.
+        // 1つのターンは完了済みなので、その行はほかの行と区別される必要がある。
         fixture.jdbc.update("UPDATE ma_turn SET status ="
                 + " 'COMPLETED' WHERE tenant_id = ? AND session_id = ?",
                 plain, plainIds.get(7));
@@ -367,11 +399,14 @@ class Issue13181QueryBudgetTest {
         System.out.println("[issue-13181] listPublicSessions(20 rows): "
                 + fixture.ledger.summary());
         // Page + active turns + message coverage.
+        // ページ、有効なターン、メッセージの処理済み範囲の読み取り。
         assertThat(fixture.ledger.total()).isEqualTo(3);
         assertThat(fixture.ledger.count("ma_session.model_config_ciphertext")).isZero();
         assertThat(fixture.ledger.count("ma_session.permission_rules_json")).isZero();
         // The batch turn read projects only the summary columns; the page
         // never holds a parsed prompt graph per row.
+        // ターンの一括読み取りで取得するのは要約列だけであり、ページの各行に解析済みのプロンプトのグラフ
+        // は保持しない。
         assertThat(fixture.ledger.count("select * from ma_turn"))
                 .isZero();
         assertThat(fixture.ledger.count("session_id, turn_id, status,"
@@ -381,6 +416,8 @@ class Issue13181QueryBudgetTest {
         // message coverage: session 7 is the one without an active turn,
         // and the two environment sessions were covered through one more
         // event.
+        // 各行には自身のタイトル、有効なターン、メッセージの処理済み範囲が入る。有効なターンがないのは
+        // セッション7で、環境イベントがある2つのセッションではさらに1イベント先まで処理済みである。
         for (var row : publicPage) {
             int index = plainIds.indexOf(row.id());
             assertThat(row.metadata()).containsEntry("title", "s-" + index);
@@ -402,11 +439,14 @@ class Issue13181QueryBudgetTest {
         System.out.println("[issue-13181] listWebShellSessions(20 rows): "
                 + fixture.ledger.summary());
         // Page + latest turns + environment events + lifecycle summary; unbound rows read no model metadata.
+        // ページ、最新ターン、環境イベント、ライフサイクルの要約。未接続の行ではモデルのメタデータを読ま
+        // ない。
         assertThat(fixture.ledger.total()).isEqualTo(4);
         assertThat(fixture.ledger.count("row_number() over (partition by o.session_id",
                 "where o.tenant_id = ? and o.session_id in (",
                 "!scope_id is null")).isEqualTo(1);
         // The latest-turn batch read projects only the summary columns.
+        // 最新ターンの一括読み取りで取得するのは要約列だけである。
         assertThat(fixture.ledger.count("turn_record.*")).isZero();
         assertThat(fixture.ledger.count("turn_record.session_id,"
                 + " turn_record.turn_id, turn_record.status,"
@@ -415,6 +455,8 @@ class Issue13181QueryBudgetTest {
                 + " from ma_turn")).isEqualTo(1);
         // The latest turn surfaces even when completed, still per session,
         // and each row carries its own latest turn's environment event.
+        // 最新ターンは完了済みでもセッションごとに表示され、各行には自身の最新ターンの環境イベントが
+        // 入る。
         for (var row : webShellPage) {
             int index = plainIds.indexOf(row.sessionId());
             assertThat(row.title()).isEqualTo("s-" + index);
@@ -432,10 +474,12 @@ class Issue13181QueryBudgetTest {
         }
 
         // The single-session WebShell detail shares the batched assembly.
+        // 単一セッションの WebShell 詳細でも同じ一括組み立て処理を使う。
         fixture.ledger.reset();
         assertThat(fixture.service.getWebShellSession(plain, null,
                 plainIds.get(0)).sessionId()).isEqualTo(plainIds.get(0));
         // Session read + latest turns + environment events + lifecycle summary, one each.
+        // セッション、最新ターン、環境イベント、ライフサイクルの要約を各1回読む。
         assertThat(fixture.ledger.total()).isEqualTo(4);
 
         String bound = UUID.randomUUID().toString();
@@ -467,6 +511,9 @@ class Issue13181QueryBudgetTest {
         // One workspace session opts out of yolo: its actions capability
         // must differ from the other rows'. Another holds a completed close:
         // its retention capabilities must differ per row, not per page.
+        // 1つの Workspace セッションは yolo を無効にし、アクションの利用可否をほかの行と異ならせる。
+        // もう1つは終了処理が完了しており、保持に関する操作の可否もページ一律でなく行ごとに異なる必要が
+        // ある。
         fixture.jdbc.update("UPDATE ma_session SET approval_mode ="
                 + " 'confirm' WHERE tenant_id = ? AND session_id = ?",
                 bound, boundIds.get(3));
@@ -491,6 +538,9 @@ class Issue13181QueryBudgetTest {
         // Page + active turns + covered sequences + the workspace-close
         // batch; compression adds its projection, missing-head and active-operation
         // batches. The approval mode rides on the page's own SELECT *.
+        // ページ、有効なターン、処理済みのシーケンス、および Workspace の終了情報の一括取得。
+        // 圧縮により投影、先頭レコードがないもの、有効な操作の一括取得が加わる。承認モードはページ自身
+        // の SELECT * で取得する。
         assertThat(fixture.ledger.total()).isEqualTo(7);
         assertThat(fixture.ledger.count(
                 "approval_mode from ma_session"))
@@ -516,6 +566,9 @@ class Issue13181QueryBudgetTest {
         // rides on the page's own SELECT *. Model selection, context, approval
         // selection, ownership and lifecycle summary add one bounded query each;
         // compression adds three page-wide batches.
+        // ページ、最新ターン、Workspace 終了情報の一括取得。ターンがなければ環境イベントを読まず、
+        // 承認モードはページ自身の SELECT * で取得する。モデル選択、コンテキスト、承認の選択、所有権、
+        // ライフサイクル要約にはそれぞれ上限付きのクエリが1件、圧縮にはページ全体の一括取得が3件加わる。
         assertThat(fixture.ledger.total()).isEqualTo(11);
         assertThat(fixture.ledger.count("coalesce(selected_approval_mode, approval_mode)")).isEqualTo(1);
         assertThat(fixture.ledger.count("coalesce(owner_actor_key, creator_actor_key)")).isEqualTo(1);
@@ -554,6 +607,8 @@ class Issue13181QueryBudgetTest {
         // its session exercises the grant's role term, and the page's two
         // workspaces make the grant batch's single-query shape
         // discriminable.
+        // アクターのロールが OPERATOR 未満の2つ目の Workspace。そのセッションで許可のロール条件を検証
+        // し、2つの Workspace を含むページにより許可を単一クエリで一括取得していることを判別できる。
         fixture.jdbc.update("INSERT INTO ma_workspace"
                 + " (tenant_id, workspace_id, workspace_generation,"
                 + " storage_id, display_name, config_ref, policy_ref, state)"
@@ -585,6 +640,8 @@ class Issue13181QueryBudgetTest {
         // An eighth session whose creator has no access row at all — the
         // caller stays OPERATOR while its creator's grant is gone, the
         // shape the executable conjunct alone must refuse on.
+        // 8つ目は、作成者のアクセス行が存在しないセッション。呼び出し元は OPERATOR のままでも作成者の
+        // 許可は失われており、実行可能性の条件だけで拒否すべきケースである。
         fixture.jdbc.update("INSERT INTO ma_workspace_access"
                 + " (tenant_id, workspace_id, actor_id, role) VALUES (?,"
                 + " 'workspace', ?, 'OPERATOR')", tenant,
@@ -609,6 +666,9 @@ class Issue13181QueryBudgetTest {
         // Only "other", creator of indices 4 and 5, drops with "actor"
         // keeping OPERATOR, so those two Sessions fail the creator-keyed
         // facts while the caller's own role is intact.
+        // 1件は終了済みのため状態条件で除外する。workspace2 の許可を READER に下げ、そのセッションで
+        // ロール条件を検証する。インデックス4と5の作成者 other だけを降格し、actor は OPERATOR に保つ。
+        // この2件は呼び出し元のロールが有効なまま、作成者をキーとする条件を満たさなくなる。
         fixture.jdbc.update("UPDATE ma_session SET status ="
                 + " 'CLOSED' WHERE tenant_id = ? AND session_id = ?", tenant,
                 ids.get(3));
@@ -630,6 +690,9 @@ class Issue13181QueryBudgetTest {
         // submit-shaped sessions, plus model/context, approval/owner and lifecycle batches:
         // compression projection, missing-head and operation batches remain
         // constant, not per row.
+        // ページ、最新ターン、終了情報、両 Workspace の許可、送信可能な状態のセッションに対する実行条件
+        // を一括取得する。モデルとコンテキスト、承認と所有者、ライフサイクルの取得も加わる。圧縮の投影、
+        // 先頭レコードがないもの、操作の一括取得は行数によらない一定回数である。
         assertThat(fixture.ledger.total()).isEqualTo(13);
         assertThat(fixture.ledger.count("row_number() over (partition by o.session_id",
                 "where o.tenant_id = ? and o.session_id in (",
@@ -645,6 +708,9 @@ class Issue13181QueryBudgetTest {
         // holds OPERATOR or above on the Workspace AND whose creator still
         // holds the execution-registry facts — the two conjuncts split at
         // indices 4, 5 and 7.
+        // workspaceTurns が有効なのは、セッションが ACTIVE、呼び出し元の Workspace ロールが OPERATOR
+        // 以上、かつ作成者が実行レジストリの条件を満たす場合だけである。インデックス4、5、7で後者の2条件
+        // の成否が分かれる。
         for (var row : page) {
             int index = ids.indexOf(row.sessionId());
             assertThat(row.capabilities().workspaceTurns())
@@ -654,6 +720,8 @@ class Issue13181QueryBudgetTest {
 
         // A caller whose only grant is READER pays no facts read at all,
         // the zero-query shape the removed creator chain provided.
+        // READER の許可しか持たない呼び出し元では実行条件を一切読まない。削除した作成者経由の処理と
+        // 同じ、追加クエリ0件のケースである。
         fixture.jdbc.update("INSERT INTO ma_workspace_access"
                 + " (tenant_id, workspace_id, actor_id, role) VALUES (?,"
                 + " 'workspace', ?, 'READER')", tenant,
@@ -730,6 +798,7 @@ class Issue13181QueryBudgetTest {
         assertThat(view.capabilities().workspaceTurns()).isFalse();
         assertThat(JSON.valueToTree(view).path("capabilities").path("modelChange").asBoolean()).isTrue();
         // Busy admission remains separate from support and authorization.
+        // 使用中で受付できるかどうかは、対応の有無と認可とは別に判定する。
         fixture.store.insertTurnCommand(tenant, "SUBMIT", "busy", "digest", id, List.of(Map.of("type", "text", "text", "test")), "digest");
         assertThat(JSON.valueToTree(fixture.service.getWebShellSession(tenant, "actor", id)).path("capabilities").path("modelChange").asBoolean()).isTrue();
     }
@@ -743,6 +812,8 @@ class Issue13181QueryBudgetTest {
         // A non-creator holding OPERATOR on the Workspace sees the
         // capability, mirroring admission's atLeast(OPERATOR); a READER
         // does not.
+        // セッション作成者以外でも Workspace の OPERATOR なら利用可能と表示し、READER には表示しない。
+        // 受付側の atLeast(OPERATOR) に対応する。
         fixture.jdbc.update("INSERT INTO ma_workspace_access (tenant_id, workspace_id, actor_id, role) VALUES (?, 'workspace', ?, 'OPERATOR')", tenant, "other".getBytes(StandardCharsets.UTF_8));
         assertThat(JSON.valueToTree(fixture.service.getWebShellSession(tenant, "other", id)).path("capabilities").path("modelChange").asBoolean()).isTrue();
         fixture.jdbc.update("UPDATE ma_workspace_access SET role = 'READER' WHERE tenant_id = ? AND workspace_id = 'workspace' AND actor_id = ?", tenant, "other".getBytes(StandardCharsets.UTF_8));
@@ -754,6 +825,7 @@ class Issue13181QueryBudgetTest {
                 "UPDATE ma_workspace SET storage_id = 'storage'; UPDATE ma_workspace_access SET role = 'READER'"
         }) {
             // This fixture has only one tenant; each mutation proves a separate admission conjunct.
+            // このフィクスチャのテナントは1つだけ。個々の変更は受付に必要な別々の条件を検証する。
             for (String statement : mutation.split(";")) {
                 fixture.jdbc.update(statement);
             }
@@ -816,6 +888,7 @@ class Issue13181QueryBudgetTest {
                 "CREATE_SESSION", "tail-" + UUID.randomUUID(), "digest",
                 "qwen-code", null, null, List.of(), null).sessionId();
         // A partial drain leaves committed events beyond the message projection.
+        // ドレインを途中まで実行すると、メッセージ投影の範囲より先にコミット済みのイベントが残る。
         for (int index = 0; index < 5; index++) {
             fixture.store.appendPublicEventIfAbsent(tenant, sessionId,
                     "turn-1", "item.tool_call.updated",
@@ -929,6 +1002,8 @@ class Issue13181QueryBudgetTest {
         // Two Turns admitted out of gmt_create order: the turn.accepted
         // sequence makes turn-b the latest even though turn-a's gmt_create
         // is later.
+        // 2つのターンを gmt_create と逆の順序で受け付ける。turn-a の gmt_create の方が新しくても、
+        // turn.accepted のシーケンスでは turn-b が最新になる。
         String turnA = fixture.store.insertTurnCommand(tenant, "SUBMIT_TURN",
                 "order-a-" + UUID.randomUUID(), "digest", sessionId,
                 List.of(Map.of("type", "text", "text", "a")), "digest")
@@ -945,6 +1020,8 @@ class Issue13181QueryBudgetTest {
                         + " turn_id = ?", tenant, turnA);
         // Inverted environment sequences: the older Turn's failed event
         // sits at the higher sequence, the latest Turn's ready below it.
+        // 環境イベントのシーケンスも逆転させる。古いターンの失敗イベントが大きな番号を持ち、最新ターンの
+        // 準備完了イベントはそれより小さい。
         fixture.store.appendPublicEventIfAbsent(tenant, sessionId, turnB,
                 "environment.ready", Map.of("environmentId", "env-b"),
                 false, "order-env-ready");
@@ -954,6 +1031,8 @@ class Issue13181QueryBudgetTest {
         // The batch reads behind the page must report the latest Turn by
         // admission order and that Turn's own environment, not the newest
         // environment event of the Session.
+        // ページの一括読み取りは、受付順で最新のターンとそのターン自身の環境を返す必要がある。
+        // セッション全体で最も新しい環境イベントを採ってはならない。
         var page = fixture.service.listWebShellSessions(tenant, null, null,
                 20).data();
         assertThat(page).hasSize(1);
@@ -1081,6 +1160,7 @@ class Issue13181QueryBudgetTest {
             @Override public void validateConfiguration() {}
         };
         // A five-minute lease gives a 100-second interval, well beyond this bounded read.
+        // リースを5分にすると間隔は100秒になり、この時間制限付きの読み取りより十分に長い。
         ToolPublicationDataStore data = new ToolPublicationDataStore(fixture.jdbc, fixture.manager,
                 publication.store(), publication.sessions(), bucket, Duration.ofMinutes(10), Duration.ofMinutes(5),
                 new ToolPublicationDataStore.VerificationBudget(16 * 1024 * 1024, Duration.ofMinutes(25)));
@@ -1174,11 +1254,15 @@ class Issue13181QueryBudgetTest {
                 PUBLICATION_TOKEN, "op-1", "stdout", 0, bytes, digest("hello"));
         // Admission (claim and ready) and verification (verifier claim and
         // install) each authorize from the activation state in the head row.
+        // 受付（操作権取得と準備完了）および検証（検証者の操作権取得と設置）は、どちらも先頭行の有効化
+        // 状態を根拠に認可する。
         assertThat(fixture.ledger.count("from ma_session_journal_tx",
                 "for update")).isZero();
         // Positive control: admission and verification together lock the head
         // row twelve times, so the zero above cannot pass vacuously on a
         // broken store.
+        // 正の対照。受付と検証を合わせて先頭行を12回ロックするため、ストアの故障で上の0回の検査が偶然
+        // 通ることはない。
         assertThat(fixture.ledger.count(
                 "from ma_session_head", "for update"))
                 .isEqualTo(12);
@@ -1189,6 +1273,7 @@ class Issue13181QueryBudgetTest {
         Fixture fixture = new Fixture();
         PublicationFixture publication = publicationFixture(fixture);
         // A release committed after the reserve updates the head columns.
+        // 予約の後にコミットした解放が先頭行の列を更新する。
         append("activation.release",
                 event(journal.sequence + 1, "activation.changed",
                         activation("released")) + COMMIT_MARKER,
@@ -1200,6 +1285,7 @@ class Issue13181QueryBudgetTest {
                 "pub-1", PUBLICATION_TOKEN))
                 .hasMessageContaining("Original activation is fenced");
         // The head columns answered the check: no journal reads.
+        // 先頭行の列だけで判定でき、ジャーナルの読み取りは発生しない。
         assertThat(fixture.ledger.count("from ma_session_journal_tx",
                 "for update")).isZero();
     }
@@ -1209,6 +1295,7 @@ class Issue13181QueryBudgetTest {
         Fixture fixture = new Fixture();
         PublicationFixture publication = publicationFixture(fixture);
         // Restore a stale active projection after a committed release.
+        // 解放のコミット後に、古い有効状態の投影を復元する。
         var head = fixture.jdbc.queryForMap("SELECT activation_id,"
                 + " activation_phase, activation_event_epoch,"
                 + " activation_expires_at, activation_head_revision"
@@ -1228,6 +1315,7 @@ class Issue13181QueryBudgetTest {
                 head.get("activation_expires_at"),
                 head.get("activation_head_revision"));
         // A stale projection cannot authorize the original execution.
+        // 古い投影で元の実行を認可することはできない。
         fixture.ledger.reset();
         assertThatThrownBy(() -> publication.store().verifyDispatch(
                 publication.executions().findByExecutionCallId("execution-1"),
@@ -1242,6 +1330,7 @@ class Issue13181QueryBudgetTest {
         Fixture fixture = new Fixture();
         PublicationFixture publication = publicationFixture(fixture);
         // Simulate a stale active projection without rewinding the journal.
+        // ジャーナルを巻き戻さず、古い有効状態の投影を模す。
         var head = fixture.jdbc.queryForMap("SELECT activation_id,"
                 + " activation_phase, activation_event_epoch,"
                 + " activation_expires_at, activation_head_revision"
@@ -1263,6 +1352,8 @@ class Issue13181QueryBudgetTest {
         // A current binary then commits a batch with no activation change:
         // it must not advance the skewed columns' stamp, or the stale
         // active state would be certified as current.
+        // その後、現行のバイナリで有効化状態に変更のないバッチをコミットする。不整合のある列の記録時点を
+        // 進めてはならない。進めると古い有効状態を最新と保証してしまう。
         append("tool.dispatch",
                 event(journal.sequence + 1, "tool.intent",
                         JSON.createObjectNode()) + COMMIT_MARKER,
@@ -1273,6 +1364,7 @@ class Issue13181QueryBudgetTest {
         assertThat(stamped.get("activation_head_revision"))
                 .isNotEqualTo(stamped.get("journal_revision"));
         // The skew stays detectable and authorization refuses it.
+        // 不整合を引き続き検出でき、認可は拒否される。
         fixture.ledger.reset();
         assertThatThrownBy(() -> publication.store().verifyDispatch(
                 publication.executions().findByExecutionCallId("execution-1"),
@@ -1287,6 +1379,7 @@ class Issue13181QueryBudgetTest {
         Fixture fixture = new Fixture();
         PublicationFixture publication = publicationFixture(fixture);
         // A missing expiry cannot authorize an active grant.
+        // 有効期限がなければ、有効とされている許可でも認可に使えない。
         ObjectNode noExpiry = JSON.createObjectNode()
                 .put("activationId", ACTIVATION_ID).put("epoch", 1)
                 .put("phase", "active");
@@ -1305,6 +1398,7 @@ class Issue13181QueryBudgetTest {
                 .hasMessageContaining("Activation is not active");
         // An overflowing string expiresAt is likewise absent, never a
         // truncated timestamp.
+        // 文字列の expiresAt が表現範囲を超える場合も、切り詰めたタイムスタンプにはせず欠落として扱う。
         ObjectNode overflowing = JSON.createObjectNode()
                 .put("activationId", ACTIVATION_ID).put("epoch", 1)
                 .put("phase", "active")
@@ -1367,6 +1461,8 @@ class Issue13181QueryBudgetTest {
                 .hasMessageContaining("Activation is not active");
         // The head answers before the intent read: a fenced renew pays no
         // journal statement.
+        // 先頭行で判定できれば意図の記録を読む必要がない。フェンスで拒否した更新はジャーナルに対する
+        // SQL を発行しない。
         assertThat(fixture.ledger.count("from ma_session_journal_tx"))
                 .isZero();
     }
@@ -1376,6 +1472,7 @@ class Issue13181QueryBudgetTest {
         Fixture fixture = new Fixture();
         PublicationFixture publication = publicationFixture(fixture);
         // Both grant paths refuse an expired activation through the head.
+        // 2つの許可経路とも、先頭行を使って有効期限切れの有効化を拒否する。
         ObjectNode expired = JSON.createObjectNode()
                 .put("activationId", ACTIVATION_ID).put("epoch", 1)
                 .put("phase", "active")
@@ -1390,6 +1487,8 @@ class Issue13181QueryBudgetTest {
                 .hasMessageContaining("Activation is not active");
         // The head answers the activation term before the intent is read:
         // a fenced renew pays no journal statement at all.
+        // 有効化の条件は意図の記録を読む前に先頭行で判定する。フェンスで拒否した更新はジャーナル
+        // に対する SQL を1文も使わない。
         assertThat(fixture.ledger.count("from ma_session_journal_tx"))
                 .isZero();
         fixture.ledger.reset();
@@ -1398,6 +1497,7 @@ class Issue13181QueryBudgetTest {
                 "pub-1", PUBLICATION_TOKEN))
                 .hasMessageContaining("Original activation is fenced");
         // Through the head columns: no locked journal read at all.
+        // 先頭行の列から判定し、ジャーナルをロックして読むことは一度もない。
         assertThat(fixture.ledger.count("from ma_session_journal_tx",
                 "for update")).isZero();
     }
@@ -1431,6 +1531,8 @@ class Issue13181QueryBudgetTest {
         // The activation line sits past the declared event count (the
         // commit marker's slot): refused, never captured into the head
         // columns.
+        // 有効化の行が宣言されたイベント数の範囲外（コミットマーカーの位置）にある場合は拒否し、
+        // 先頭行の列にも取り込まない。
         assertThatThrownBy(() -> append("activation.misplaced",
                 event(journal.sequence + 1, "tool.intent",
                         JSON.createObjectNode())
@@ -1455,6 +1557,7 @@ class Issue13181QueryBudgetTest {
                 1, List.of(), null))
                 .hasMessageContaining("The event names another Session.");
         // A version the reader does not know is refused the same way.
+        // 読み取り側が知らないバージョンも同様に拒否する。
         assertThatThrownBy(() -> append("activation.unknown-version",
                 event(journal.sequence + 1, "activation.changed",
                         activation("active"), binding.get("sessionKey"), 2)
@@ -1463,6 +1566,8 @@ class Issue13181QueryBudgetTest {
                 .hasMessageContaining("event.v must be an integer from 1 to 1.");
         // A key carrying extra fields reads as foreign too, matching the
         // read paths' closed-key comparison.
+        // 余分なフィールドを持つキーも対象外として扱う。読み取り経路で定義済みのキー全体を照合する挙動と
+        // 一致する。
         ObjectNode paddedKey = binding.get("sessionKey").deepCopy();
         paddedKey.put("junk", 1);
         assertThatThrownBy(() -> append("activation.padded-key",
@@ -1472,6 +1577,7 @@ class Issue13181QueryBudgetTest {
                 .hasMessageContaining("event.sessionKey must be an object"
                         + " with exactly");
         // The head columns keep the previous activation.
+        // 先頭行の列には前の有効化状態が残る。
         assertThat(fixture.jdbc.queryForObject("SELECT activation_phase FROM"
                         + " ma_session_head", String.class))
                 .isEqualTo("active");
@@ -1499,6 +1605,8 @@ class Issue13181QueryBudgetTest {
         // The revision range read, the chain-contiguity count, and the one
         // verified page: constant, independent of the filler depth, and none
         // of them locked.
+        // リビジョンの範囲読み取り、連鎖の連続性を調べる件数取得、検証済みの1ページ。埋め草の深さによら
+        // ず回数は一定で、どれもロックを取らない。
         assertThat(reads).isEqualTo(4);
         assertThat(fixture.ledger.count("from ma_session_journal_tx",
                 "for update")).isZero();
@@ -1512,6 +1620,7 @@ class Issue13181QueryBudgetTest {
         JdbcToolExecutionRepository executions = publication.executions();
         long expiry = System.currentTimeMillis() + 180000;
         // Numeric strings use the same bounded expiry projection as numbers.
+        // 数値を表す文字列にも、数値の場合と同じ範囲制限付きの有効期限の投影を使う。
         ObjectNode stringExpiry = JSON.createObjectNode()
                 .put("activationId", ACTIVATION_ID).put("epoch", 1)
                 .put("phase", "active")
@@ -1525,6 +1634,7 @@ class Issue13181QueryBudgetTest {
                         + " FROM ma_session_head",
                 Long.class)).isEqualTo(expiry);
         // The head branch authorizes it without a journal read.
+        // 先頭行の分岐で、ジャーナルを読まずに認可する。
         fixture.ledger.reset();
         store.verifyDispatch(executions.findByExecutionCallId("execution-1"),
                 "pub-1", PUBLICATION_TOKEN);
@@ -1555,7 +1665,7 @@ class Issue13181QueryBudgetTest {
         journal.append(operation, records, events, resources, checkpointId);
     }
 
-    /** Wires the production stores over a query-recording H2 DataSource. */
+    /** Wires the production stores over a query-recording H2 DataSource. （クエリを記録する H2 の DataSource に本番のストアを接続する。） */
     private static final class Fixture {
         final DataSource dataSource;
         final QueryLedger ledger;
@@ -1626,8 +1736,9 @@ class Issue13181QueryBudgetTest {
         }
     }
 
-    /** Records each SQL statement and how many rows its ResultSet yielded. */
+    /** Records each SQL statement and how many rows its ResultSet yielded. （SQL 文ごとに、文そのものと ResultSet が返した行数を記録する。） */
     // The verifier's claim also sets both columns; only a renewal follows the timestamp directly.
+    // 検証者による操作権取得でも両列が設定される。タイムスタンプへ直接追随するのは更新時だけである。
     private static final String HEARTBEAT_RENEWAL = com.alibaba.qwen.code.runtimebroker.managedschema.ManagedSchemaTime.SQL_NOW
             .toLowerCase(Locale.ROOT) + ", claim_until = ?, verification_next_at = ? where";
 

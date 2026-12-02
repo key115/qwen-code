@@ -16,6 +16,10 @@
  * terminal ends up holding: render both trees through the real engine into a
  * headless xterm and compare every cell (glyph, width, colors, attributes).
  */
+// R2 の成立を確かめる中心的なテスト。
+// 巨大な一つの <Text> をブロックごとの兄弟要素に分けられるのは、実際の描画結果が同じ場合だけ。
+// measureText の合計は初回の見積もりにすぎず、描画行は measureTextNode が折り返して測定し直し、さらに render-node-to-output で描画時に三度目の折り返しを行う。
+// そこで両方のツリーを実際のエンジンでヘッドレスの xterm に描画し、端末に残った全セルの字形・幅・色・属性を比較する。
 
 import { describe, it, expect, beforeAll, afterEach } from 'vitest';
 import { Box, Text } from 'ink';
@@ -33,6 +37,7 @@ import {
 const WIDTHS = [40, 80, 81, 120];
 
 /** Everything MarkdownDisplay would send through formatToken, joined. */
+// MarkdownDisplay が formatToken に渡すすべての内容を連結したもの。
 function joinedText(tokens: Token[]): string {
   return tokens
     .map((token) => formatToken(token))
@@ -41,6 +46,8 @@ function joinedText(tokens: Token[]): string {
 }
 
 /** One row of the terminal, each cell serialised with its attributes. */
+// 端末の 1 行。
+// 各セルの属性も含めて直列化する。
 function dumpRows(terminal: Terminal): string[][] {
   const buffer = terminal.buffer.active;
   const rows: string[][] = [];
@@ -103,6 +110,9 @@ function expectSameRows(
  * variant shifts it and shows up as a mismatch — trimming trailing blank rows
  * alone would hide a height difference.
  */
+// テスト対象ツリーの直下に描画する。
+// 一方だけ末尾に余分な行があると位置がずれ、不一致として現れる。
+// 単に末尾の空行を取り除くだけでは高さの違いを見落とす。
 const SENTINEL = '<<end>>';
 
 async function paint(
@@ -130,6 +140,7 @@ async function paint(
  * Render the pre-chunking tree and the post-chunking tree and assert the
  * painted buffers match.
  */
+// チャンク分割の前後のツリーを描画し、描画バッファが一致することを確認する。
 async function assertChunkingIsInvisible(markdown: string, label: string) {
   const tokens = lexMarkdown(markdown).filter(
     (token) => token.type !== 'code' && token.type !== 'table',
@@ -190,6 +201,8 @@ const CJK = Array.from(
 
 // A line whose visible width is odd while the trailing glyph is 2 cells wide:
 // exercises the double-width-does-not-fit boundary at width 41/81.
+// 見かけの幅が奇数で、末尾の字形は 2 セル幅の行。
+// 幅 41 と 81 のとき、倍幅文字が残りの列に収まらない境界を検証する。
 const CJK_ODD_WIDTH = `${'a'.repeat(39)}宽\n${'b'.repeat(79)}宽`;
 
 const EMOJI = Array.from(
@@ -200,6 +213,9 @@ const EMOJI = Array.from(
 // NFD (decomposed) text. measureTextNode skips wrapText — and therefore
 // wrap-ansi's internal normalize() — when the widest line already fits, so
 // chunking changes which nodes take that shortcut.
+// NFD（分解形式）のテキスト。
+// 最も広い行が既に収まる場合、measureTextNode は wrapText とその先の wrap-ansi 内部の normalize() を省く。
+// チャンクに分けると、この省略対象となるノードが変わる。
 const NFD = Array.from(
   { length: 20 },
   (_, i) => `Ligne ${i} : élève, hängul 한ᅡᆫ, café.`,
@@ -212,6 +228,8 @@ const TRAILING_SPACES = Array.from(
 
 // A chalk span that crosses a newline inside one paragraph. Cutting inside it
 // would leave an unterminated SGR in one chunk and a stray reset in the next.
+// 1 段落内の改行をまたぐ chalk の装飾範囲。
+// その途中で分割すると、一方のチャンクに終了していない SGR、次のチャンクに対応する開始がないリセットが残る。
 const CROSS_LINE_BOLD = [
   ...Array.from({ length: 20 }, (_, i) => `Filler paragraph ${i}.`),
   '',
@@ -291,6 +309,8 @@ describe('markdownChunks', () => {
       // flexShrink defaults to 1 on both Box and Text, so a height cap would
       // otherwise spread the shrink across every chunk instead of trimming
       // one node's tail. MarkdownDisplay pins flexShrink={0} for this reason.
+      // Box も Text も flexShrink の既定値は 1。
+      // 高さを制限すると、1 ノードの末尾を切り詰める代わりにすべてのチャンクに縮小が分散するため、MarkdownDisplay は flexShrink={0} に固定する。
       const tokens = lexMarkdown(PROSE);
       const single = joinedText(tokens);
       const chunks = buildMarkdownChunks(tokens, createMarkdownChunkCache());
@@ -379,6 +399,7 @@ describe('markdownChunks', () => {
       const tokens = lexMarkdown(PROSE);
       const first = buildMarkdownChunks(tokens, cache);
       // Same token objects — every lookup should hit and produce the same text.
+      // 同じトークンオブジェクトなので、すべての参照でキャッシュに一致し、同じテキストが得られること。
       const second = buildMarkdownChunks(tokens, cache);
       expect(second).toEqual(first);
       expect(cache.formatted.has(tokens[0])).toBe(true);
@@ -393,6 +414,7 @@ describe('markdownChunks', () => {
       cache.themeToken = { stale: true };
       buildMarkdownChunks(tokens, cache);
       // Re-populated from scratch, not served from the stale map.
+      // 古い対応表を使わず、初めから値を登録し直す。
       expect(cache.themeToken).not.toEqual({ stale: true });
     });
 

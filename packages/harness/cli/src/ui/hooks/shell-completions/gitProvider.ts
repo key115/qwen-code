@@ -36,6 +36,7 @@ export const gitProvider: ShellCompletionProvider = {
     signal?: AbortSignal,
   ): Promise<CompletionResult> {
     // We are completing the first argument (subcommand)
+    // 第 1 引数（サブコマンド）を補完する。
     if (cursorIndex === 1) {
       const partial = tokens[1] || '';
       return {
@@ -51,6 +52,7 @@ export const gitProvider: ShellCompletionProvider = {
     }
 
     // We are completing the second argument (e.g. branch name)
+    // 第 2 引数（ブランチ名など）を補完する。
     if (cursorIndex === 2) {
       const subcommand = tokens[1];
       if (
@@ -84,12 +86,14 @@ export const gitProvider: ShellCompletionProvider = {
           };
         } catch {
           // If git fails (e.g. not a git repo), return nothing
+          // git が失敗した場合（Git リポジトリの外など）は候補を返さない。
           return { suggestions: [], exclusive: true };
         }
       }
     }
 
     // Unhandled git argument, fallback to default file completions
+    // 個別に扱っていない git の引数には、既定のファイル名補完を使う。
     return { suggestions: [], exclusive: false };
   },
 };

@@ -33,6 +33,8 @@ import static org.mockito.Mockito.when;
 class HostedMySqlIsolationExtensionTest {
     // Valid shape, closed port: a guard that fails to return reaches
     // DriverManager and throws instead of silently truncating a live catalog.
+    // 形式は正しく、閉じたポートを使う。ガードが早期に戻らなくても DriverManager で例外となり、
+    // 稼働中のカタログを誤って消去しないようにする。
     private static final String UNREACHABLE_URL =
             "jdbc:mysql://127.0.0.1:1/unreachable?connectTimeout=500&socketTimeout=500";
     private static final String REQUIRED =

@@ -18,7 +18,7 @@ import static com.alibaba.qwen.code.runtimebroker.service.RuntimeBrokerSupport.c
 import static com.alibaba.qwen.code.runtimebroker.service.RuntimeBrokerSupport.unavailable;
 import static com.alibaba.qwen.code.runtimebroker.service.RuntimeBrokerSupport.unwrap;
 
-/** Preserves durable startup identity when classifying provisioning failures. */
+/** Preserves durable startup identity when classifying provisioning failures. （プロビジョニングの失敗を分類するときも、永続化した起動時の識別情報を維持する。） */
 final class RuntimeProvisionFailureHandler {
     private final RuntimeBindingRepository bindingRepository;
     private final RuntimeProvisioner provisioner;
@@ -40,6 +40,11 @@ final class RuntimeProvisionFailureHandler {
      * them under scratch and under registered-storage (managed-context)
      * placement, so a transient provider answer never buries a recoverable
      * worker behind a permanent recovery block.
+     *
+     * すでに配置した外部ワーカーを引き続き引き継げる、再試行可能なプロバイダー応答は、容量不足と利用
+     * 不可／シャットダウンである。どちらの外部種別も、一時ストレージ配置と登録済みストレージ
+     * （Managed コンテキスト）配置で同じ扱いを使う。一時的なプロバイダー応答のために、回復可能な
+     * ワーカーが恒久的な回復ブロックに隠れてしまうことを防ぐ。
      */
     static boolean externalRetryable(RuntimeProvisionRequest request,
             RuntimeBrokerException failure) {
@@ -62,6 +67,8 @@ final class RuntimeProvisionFailureHandler {
         boolean retryable = !(cause instanceof RuntimeBrokerException failure) || failure.isRetryable();
         // A retryable external-workspace failure keeps the binding recoverable
         // instead of blocking it: the provider may answer on retry.
+        // 外部 Workspace の再試行可能な失敗では、バインディングをブロックせず回復可能に保つ。
+        // 再試行時にプロバイダーが応答することがある。
         if (original.getRequest().isManagedContext()
                 && RuntimeBrokerSupport.retryableExternalWorkspaceProvision(original.getRequest(), cause)) {
             return cause instanceof RuntimeBrokerException brokerFailure
@@ -74,12 +81,14 @@ final class RuntimeProvisionFailureHandler {
             }
             if (current.getRequest().isManagedContext() || !retryable) {
                 // A retry cannot succeed once the binding is blocked, so say so.
+                // バインディングがブロックされれば再試行しても成功しないため、そのことを明示する。
                 if (blockRecovery.test(current, cause) && retryable) {
                     return conflict("runtime_broker_recovery_blocked",
                             "Managed Runtime recovery is blocked.", cause);
                 }
             } else if (current.getResourceHandle() == null
                     // External ensureResource commits nothing before returning the handle.
+                    // 外部プロビジョナーの ensureResource はハンドルを返すまで何もコミットしない。
                     && !ExternalRuntimeKinds.isExternal(current.getRequest().getProvisionerKind())) {
                 blockRecovery.test(current, cause);
             }
@@ -107,6 +116,8 @@ final class RuntimeProvisionFailureHandler {
         }
         // No start occurred. Removing only this synthetic v1 placeholder lets
         // the same seed retry without authorizing recovery of a lost worker.
+        // 起動は行われていない。この合成の v1 プレースホルダーだけを取り除けば、消失したワーカーの回復を
+        // 許可することなく、同じシードで再試行できる。
         if (bindingRepository.compareAndSet(current, current.withResourceHandle(null, clock.instant())) == null) {
             throw unavailable("runtime_provision_fenced", "Runtime provisioning claim expired");
         }

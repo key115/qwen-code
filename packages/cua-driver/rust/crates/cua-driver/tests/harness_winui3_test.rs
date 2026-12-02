@@ -15,6 +15,20 @@
 //!   ..\tests\runners\windows-sandbox\run-tests-in-sandbox.ps1 harness_winui3
 //! or locally:
 //!   cargo test --test harness_winui3_test -- --ignored --nocapture
+//!
+//! .NET 8 の CuaTestHarness.WinUI3 アプリを対象とした統合テスト。
+//!
+//! harness_wpf_test.rs と対をなし、WinUI3 と DComp の描画経路を検証する。
+//! 両方が counter、text_body、exit という同じシナリオ ID を使うため、
+//! 両フレームワークに共通の AutomationId の回帰はどちらのテストでも検出できる。
+//!
+//! WinUI3 固有の検証対象
+//! - CommandBarFlyout は同じ HWND 内にポップアップをホストし、XAML Islands と DComp で
+//! 描画する。UIA でフライアウトのサブツリーをたどれることを検証する。
+//! - XAML Popup は別の HWND を持たない Popup プリミティブ。
+//! ウィンドウ内のフライアウトをエージェントが見失わないことを確認する。
+//!
+//! 上記の Windows Sandbox 用ランナーから実行するか、ローカルの Cargo コマンドで実行する。
 
 #![cfg(target_os = "windows")]
 
@@ -33,6 +47,9 @@ use cua_driver_testkit::{harness_app, spawn_in_job, Driver, McpDriver};
 
 /// Resolve the WinUI3 harness exe — the `HARNESS_WINUI3_EXE` override wins (if it
 /// points at an existing file), else the built path under `test-apps/`.
+///
+/// WinUI3 ハーネスの実行ファイルを探す。`HARNESS_WINUI3_EXE` が既存のファイルを
+/// 指していれば優先し、そうでなければ `test-apps/` 以下のビルド先を使う。
 fn harness_winui3_exe() -> PathBuf {
     if let Ok(p) = std::env::var("HARNESS_WINUI3_EXE") {
         let pb = PathBuf::from(p);
@@ -45,6 +62,10 @@ fn harness_winui3_exe() -> PathBuf {
 
 /// Launch the WinUI3 harness through the driver's reaper (kill-on-close Job
 /// Object) and return its pid. Returns `None` (skip) if the harness isn't built.
+///
+/// ドライバーの終了処理（ハンドルを閉じるとプロセスを終了させる Windows
+/// ジョブオブジェクト）のもとで WinUI3 ハーネスを起動し、PID を返す。
+/// ビルドされていなければ `None` を返し、テストをスキップする。
 fn launch_winui3(driver: &mut McpDriver) -> Option<u32> {
     let exe = harness_winui3_exe();
     if !exe.exists() {
@@ -321,6 +342,10 @@ fn harness_winui3_xaml_popup_open() {
 /// cua-driver `click` now tries Invoke → Toggle → SelectionItem →
 /// ExpandCollapse before falling through to PostMessage, so WinUI3
 /// CheckBox toggles correctly via UIA without needing delivery_mode:foreground.
+///
+/// click から TogglePattern への振り分けを検証する回帰テスト。cua-driver の `click` は Invoke、
+/// Toggle、SelectionItem、ExpandCollapse の順に試してから PostMessage に進むので、
+/// WinUI3 の CheckBox は delivery_mode:foreground を指定せず UIA で正しく切り替わる。
 #[test]
 #[ignore]
 fn harness_winui3_checkbox_toggle() {
@@ -361,6 +386,8 @@ fn harness_winui3_checkbox_toggle() {
 }
 
 /// Regression guard for SelectionItem.Select dispatch on RadioButton.
+///
+/// RadioButton への操作が SelectionItem.Select に振り分けられることを検証する回帰テスト。
 #[test]
 #[ignore]
 fn harness_winui3_radio_select() {
@@ -412,6 +439,16 @@ fn harness_winui3_radio_select() {
 /// Slider parents get an `[N]` flat-tree index. The `set_value` tool
 /// already falls back to RangeValuePattern, so writing the value works
 /// end-to-end against a WinUI3 Slider.
+///
+/// cua-driver の制約に関する記録。WinUI3 の Slider が実装するのは `RangeValuePattern` で、
+/// `ValuePattern` ではない。`set_value` ツールは `ValuePatternId` だけを照会するため
+/// （impl_.rs:2640）、RangeValuePattern のみの要素では何も設定されないまま終わる。
+/// ValuePattern が見つからなければ文字列を double に変換して RangeValuePattern.SetValue を
+/// 試す必要がある。このテストでは Slider の列挙と RangeValuePattern 経由の
+/// 値設定を検証する。現在は UIA キャッシュが RangeValuePattern を先読みし、対応し
+/// ていれば `detect_cached_actions` が `set_value` を報告するので、Slider の親要素に
+/// ツリーの平坦化リストの `[N]` インデックスが付く。`set_value` は RangeValuePattern も
+/// 使うため、WinUI3 Slider への値の書き込みを一連の操作として確認できる。
 #[test]
 #[ignore]
 fn harness_winui3_slider_set_value() {
@@ -459,6 +496,9 @@ fn harness_winui3_slider_set_value() {
 
 /// Regression guard for ExpandCollapse.Expand + SelectionItem.Select on
 /// WinUI3 ComboBox.
+///
+/// WinUI3 ComboBox の ExpandCollapse.Expand と
+/// SelectionItem.Select を検証する回帰テスト。
 #[test]
 #[ignore]
 fn harness_winui3_combo_select() {
@@ -472,6 +512,7 @@ fn harness_winui3_combo_select() {
             );
             let combo_idx = element_index_by_id(snap.text(), "cbo-color").expect("cbo-color");
             // Expand the dropdown via ExpandCollapse.
+            // ExpandCollapse でドロップダウンを開く。
             let expand = driver.call(
                 "click",
                 serde_json::json!({
@@ -483,6 +524,7 @@ fn harness_winui3_combo_select() {
             assert!(!expand.is_error(), "combo expand failed: {}", expand.text());
             std::thread::sleep(Duration::from_millis(400));
             // Re-snapshot — items materialize after expand.
+            // ドロップダウンを開くと項目が生成されるため、スナップショットを取り直す。
             let snap2 = driver.call(
                 "get_window_state",
                 serde_json::json!({"pid": pid as i64, "window_id": wid, "capture_mode": "ax"}),
@@ -490,6 +532,7 @@ fn harness_winui3_combo_select() {
             let item_idx = element_index_by_id(snap2.text(), "cbo-item-orange")
                 .expect("cbo-item-orange after expand");
             // Select the item via SelectionItem.Select.
+            // SelectionItem.Select で項目を選択する。
             let select = driver.call(
                 "click",
                 serde_json::json!({

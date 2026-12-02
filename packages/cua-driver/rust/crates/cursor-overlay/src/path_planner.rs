@@ -3,12 +3,21 @@
 //!
 //! Plans a minimum-turning-radius arc–straight–arc path from `(x0,y0,th0)`
 //! to `(x1,y1,th1)` with turn radius `R`, then samples it at any arc-length.
+//!
+//! Dubins 経路プランナー。Swift の `AgentCursorRenderer` にある Dubins 実装
+//! （`planPath`、`planDubins`、`DubinsPlannedPath`）をそのまま移植したもの。
+//!
+//! 始点姿勢 `(x0,y0,th0)` から終点姿勢 `(x1,y1,th1)` へ、旋回半径 `R` の円弧・直線・円弧で
+//! 最小旋回半径を守る経路を計画する。その後、任意の弧長で経路をサンプリングできる。
 
 use std::f64::consts::PI;
 
 // ── Public types ──────────────────────────────────────────────────────────
+// ── 公開型 ──
 
 /// Position + heading at a sampled point on the path.
+///
+/// 経路上のサンプリング地点の位置と向き。
 #[derive(Debug, Clone, Copy)]
 pub struct PathState {
     pub x: f64,
@@ -17,6 +26,8 @@ pub struct PathState {
 }
 
 /// The kind of path (Dubins arc–straight–arc, or linear fallback).
+///
+/// 経路の種類（Dubins の円弧・直線・円弧、または代替の直線）。
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum PathKind {
     Dubins,
@@ -24,6 +35,8 @@ enum PathKind {
 }
 
 /// The three Dubins segment types.
+///
+/// Dubins 経路を構成する 3 種類の区間。
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum SegType {
     L,
@@ -32,12 +45,15 @@ enum SegType {
 }
 
 /// A planned path (Dubins or linear fallback).
+///
+/// 計画済みの経路（Dubins 経路または代替の直線）。
 #[derive(Debug, Clone)]
 pub struct PlannedPath {
     pub length: f64,
     pub end_visual_heading: f64,
     kind: PathKind,
     // Dubins state
+    // Dubins 経路の状態
     x0: f64,
     y0: f64,
     th0: f64,
@@ -47,6 +63,7 @@ pub struct PlannedPath {
     seg3: f64,
     types: [SegType; 3],
     // Linear fallback
+    // 代替の直線経路
     x1: f64,
     y1: f64,
     th1: f64,
@@ -55,6 +72,9 @@ pub struct PlannedPath {
 impl PlannedPath {
     /// Sample the path at `distance` arc-length from the start.
     /// Matches `DubinsPlannedPath.sample(at:)`.
+    ///
+    /// 始点から弧長 `distance` の地点をサンプリングする。
+    /// `DubinsPlannedPath.sample(at:)` と同じ動作。
     pub fn sample(&self, distance: f64) -> PathState {
         match self.kind {
             PathKind::Linear => self.sample_linear(distance),
@@ -133,6 +153,7 @@ impl PlannedPath {
 }
 
 // ── PathPlanner entry-point ───────────────────────────────────────────────
+// ── PathPlanner の入口 ──
 
 pub struct PathPlanner;
 
@@ -141,7 +162,13 @@ impl PathPlanner {
     ///
     /// * `end_visual_heading` — the arrow heading at rest (for the rendered tip).
     /// * `turn_radius` — minimum turning radius in points (Swift default: 80).
+    ///
+    /// 位置 `(x0,y0)`・向き `th0` から、位置 `(x1,y1)`・向き `th1` までの Dubins カーソル経路を計画する。
+    ///
+    /// * `end_visual_heading` は、停止したときに表示する矢印の先端の向き。
+    /// * `turn_radius` は、ポイント単位の最小旋回半径。Swift での既定値は 80。
     // The flattened start/end poses are part of the cross-language overlay API.
+    // 始点と終点の姿勢を個別の引数に分けた形式は、言語間で共用するオーバーレイ API の仕様に含まれる。
     #[allow(clippy::too_many_arguments)]
     pub fn plan(
         x0: f64,
@@ -158,6 +185,7 @@ impl PathPlanner {
             return p;
         }
         // Linear fallback.
+        // 代替の直線経路。
         let d = (x1 - x0).hypot(y1 - y0).max(1.0);
         PlannedPath {
             length: d,
@@ -179,6 +207,7 @@ impl PathPlanner {
 }
 
 // ── Dubins internals ──────────────────────────────────────────────────────
+// ── Dubins 経路の内部処理 ──
 
 fn mod2pi(x: f64) -> f64 {
     let tau = 2.0 * PI;
@@ -295,6 +324,8 @@ fn dubins_lrl(d: f64, a: f64, b: f64) -> Option<DubinsSol> {
 
 // Keep this helper's arguments aligned with `PathPlanner::plan` so the fallback
 // and Dubins routes cannot accidentally swap pose components.
+// 代替の直線経路と Dubins 経路で姿勢の成分を取り違えないよう、
+// この補助関数の引数順を `PathPlanner::plan` と揃える。
 #[allow(clippy::too_many_arguments)]
 fn plan_dubins(
     x0: f64,

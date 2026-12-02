@@ -434,6 +434,9 @@ export function subscribeAgentViewSupervisor(
           onEvent(event);
         } catch {
           // Keep malformed subscribers from crashing the socket reader.
+          //
+          // 日本語
+          // 不正な購読処理でソケットの読み取りが停止するのを防ぐ。
         }
       }
     }

@@ -10,6 +10,10 @@
 // evidence re-runs work, fabricated evidence must never mint credit — and a
 // fresh run of the same PR (plan rewritten, epoch advanced) must start with
 // an empty history.
+// セッション台帳と再開マーカーを単独で検査する。
+// 台帳が裏付けられない不正形式・期限切れ・パス階層を移動し得る項目は不在として読む。
+// 以前の証拠が見えなければ作業をやり直せるが、偽の証拠を実績と認めてはならない。
+// また同じPRでも計画を新しく書き実行の基準時刻を進めたら、空の履歴から始める。
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import {
@@ -58,6 +62,9 @@ const envOf = (sessionId: string): NodeJS.ProcessEnv => ({
  * all requires it, so a test about ledger CONTENT states that precondition
  * explicitly rather than relying on its absence.
  */
+// sessionId が以前の証拠を読むことを許可する。
+// fetch-pr --resume が全検査に通った後で記録する条件である。
+// 以前の台帳項目を読むのに必要なので、内容を検証するテストではその前提を明示する。
 function authorize(sessionId: string, atMs: number = Date.now()): void {
   recordResume(plan, envOf(sessionId), atMs);
 }
@@ -78,6 +85,8 @@ describe('sessionEntryCount — the cap term the gate must not swallow', () => {
     appendRunSession(plan, envOf('S1'));
     appendRunSession(plan, envOf('S2'));
     // No `authorize()` call anywhere: that is the point.
+    // authorize() は一度も呼ばない。
+    // その条件での動作を確認する。
     expect(sessionEntryCount(plan)).toBe(2);
   });
 
@@ -105,6 +114,8 @@ describe('sessionEntryCount — the cap term the gate must not swallow', () => {
   it('still caps the VALIDATED entries at the bound', () => {
     // The cap's job — bounding the directory reads consumers pay per entry —
     // survives the reorder: valid entries past the bound are dropped.
+    // 並べ替えても、各項目について利用側が読むディレクトリ数に上限を設ける目的は維持する。
+    // 有効な項目でも上限を超えた分は除く。
     const mtime = statSync(plan).mtimeMs;
     const now = Date.now();
     const entries = Array.from({ length: 70 }, (_, i) => ({
@@ -124,6 +135,8 @@ describe('sessionEntryCount — the cap term the gate must not swallow', () => {
     // A count that admitted a foreign or stale entry would cap the wrong
     // number: it runs through `readSessions`, so the epoch, plan-mtime and
     // charset fences all still hold.
+    // 他の実行の項目や古い項目を含めると、誤った件数に上限を適用してしまう。
+    // 集計は readSessions を通すので、実行時刻、計画の更新時刻、使用可能な文字の検査がすべて効く。
     appendRunSession(plan, envOf('S1'));
     appendRunSession(plan, envOf('../evil'));
     expect(sessionEntryCount(plan)).toBe(1);
@@ -144,6 +157,12 @@ describe('ledgerResumeCount — entries past the original, no double subtraction
   // as a previous run's. Release run 33713579913 collected for 2260s on a
   // contended host; this block then read 1, then 0, then 0 across its three
   // attempts, against an expected 2.
+  // 台帳の最初の項目は元の実行で再開ではない。
+  // そこを除いた集合から再開中のセッション自身を除くが、元のセッション自身が再開した場合はすでに先頭項目を除いたため、もう一度引くと1回少なく数えてしまう。
+  // 以前は、マーカーが消えて元セッションが再開するという補完処理の想定条件で、消費済みの上限を通していた。
+  // 時刻はテストの収集時でなく呼び出し時に付ける。
+  // beforeEach で計画ファイルを書き、更新時刻と RUN_EPOCH_SLACK_MS（2秒）で比較するため、収集時の時刻だと収集にかかった時間だけ古く、以前の実行として除外される。
+  // リリース実行 33713579913 では混雑したホストで収集に2,260秒かかり、期待値2に対し3回の試行で順に1、0、0となった。
   function threeSessions(): void {
     const now = Date.now();
     appendRunSession(plan, envOf('S0'), now);
@@ -161,12 +180,15 @@ describe('ledgerResumeCount — entries past the original, no double subtraction
     // S0 resumes again: the exclusion removes the first entry, leaving S1
     // and S2 — two resumes, the cap already out. The double subtraction
     // read 1 here and admitted a third resume.
+    // S0 が再び再開すると最初の項目が除かれ、S1 と S2 が残る。
+    // すでに2回で上限だが、二重に差し引いていたときは1回と読んで3回目を許していた。
     expect(ledgerResumeCount(plan, { excludeSessionId: 'S0' })).toBe(2);
   });
 
   it('excludes a resuming session that is not the original', () => {
     threeSessions();
     // S1 retries its own resume: S2 is the only OTHER resume.
+    // S1 が自身の再開をやり直す場合、他の再開に数えるのは S2 だけ。
     expect(ledgerResumeCount(plan, { excludeSessionId: 'S1' })).toBe(1);
   });
 
@@ -214,6 +236,8 @@ describe('appendRunSession / priorSessionIds', () => {
   it('drops a traversal id from the MARKER even with a valid fence', () => {
     // The planted entry must fail ONLY the charset gate: with planMtimeMs
     // valid, removing SESSION_ID_RE from readResumeMarker is what this pins.
+    // 用意した項目は文字種の検査だけに失敗するようにする。
+    // planMtimeMs を有効にして、readResumeMarker から SESSION_ID_RE を取り除いた場合に検出できるようにする。
     recordResume(plan, envOf('S1'));
     const raw = JSON.parse(readFileSync(resumeMarkerPath(plan), 'utf8')) as {
       resumes: Array<Record<string, unknown>>;
@@ -232,6 +256,8 @@ describe('appendRunSession / priorSessionIds', () => {
   it('does not write the marker at all for a charset-refused id', () => {
     // The write-side gate, observed through the FILE: the read gate would
     // mask its removal.
+    // ファイルを直接見て書き込み側の検査を確かめる。
+    // 読み取り側を通すと、書き込み側を除いても隠れてしまう。
     recordResume(plan, envOf('../evil'));
     expect(existsSync(resumeMarkerPath(plan))).toBe(false);
   });
@@ -240,6 +266,8 @@ describe('appendRunSession / priorSessionIds', () => {
     // resumeAuthorized folds on the path key like every other comparison; a
     // raw-string compare ships green on byte-identical fixtures and refuses
     // the continuation on the first case-folding filesystem.
+    // resumeAuthorized でも他の比較と同様に、パス用に正規化したキーを使う。
+    // 元の文字列だけを比べても完全一致の入力しかないテストは通るが、大小文字を区別しない環境で再開が拒否される。
     recordResume(plan, envOf('S2'));
     appendRunSession(plan, envOf('S1'));
     expect(priorSessionIds(plan, envOf('s2'))).toEqual(['S1']);
@@ -248,6 +276,7 @@ describe('appendRunSession / priorSessionIds', () => {
   it('drops a traversal-shaped id on READ even when the file carries it', () => {
     // The ledger file itself is inside the record dir the orchestrator can
     // reach; a hand-written entry must still fail the character-set gate.
+    // 台帳ファイル自体がオーケストレーターから触れられる記録ディレクトリにあるため、直接書かれた項目にも文字種の検査を適用する。
     appendRunSession(plan, envOf('S1'));
     const raw = JSON.parse(
       readFileSync(runSessionsPath(plan), 'utf8'),
@@ -261,6 +290,7 @@ describe('appendRunSession / priorSessionIds', () => {
   it('drops entries older than the plan — a previous review of the same PR', () => {
     appendRunSession(plan, envOf('S0'), Date.now() - 60_000);
     // Rewriting the plan advances the run epoch past the stale entry.
+    // 計画を書き直すと、今回の実行の基準時刻が古い項目より後になる。
     writeFileSync(plan, JSON.stringify({ diffLines: 2, chunks: [] }));
     authorize('S2');
     expect(priorSessionIds(plan, envOf('S2'))).toEqual([]);
@@ -271,6 +301,9 @@ describe('appendRunSession / priorSessionIds', () => {
     // still matches. (Backdating the plan here would be a DIFFERENT plan
     // state, which the exact fresh-run boundary is right to reject — the
     // rewrite case has its own test below.)
+    // 再開は計画を書き直さず、記録した計画の更新時刻は現在と一致する。
+    // ここで時刻を過去に動かすと別の計画状態となり、新規実行との境界として拒否するのが正しい。
+    // 書き換えの場合は下の別テストで扱う。
     appendRunSession(plan, envOf('S1'));
     authorize('S2');
     expect(priorSessionIds(plan, envOf('S2'))).toEqual(['S1']);
@@ -280,6 +313,9 @@ describe('appendRunSession / priorSessionIds', () => {
     // The window's slack is inexact by construction: a previous run that
     // appended within it survives the fence. The recorded plan mtime is the
     // exact boundary — a fresh run rewrites the plan, a resume does not.
+    // 時間窓には許容幅があるため、その間に記録された前回の項目は残り得る。
+    // 正確な境界には、更新された計画の時刻を使う。
+    // 新規実行は計画を書き直し、再開は書き直さない。
     appendRunSession(plan, envOf('S0'));
     const later = new Date(Date.now() + 1000);
     utimesSync(plan, later, later);
@@ -291,6 +327,9 @@ describe('appendRunSession / priorSessionIds', () => {
     // The ledger is an address book, not permission. Without the marker any
     // session pointing at an old plan would inherit the ledgered attempts'
     // evidence — after head drift, stale work could certify unreviewed code.
+    // 台帳は場所を記すだけで許可を与えない。
+    // マーカーがなければ、古い計画を指定したセッションが以前の証拠を引き継げてしまう。
+    // head が変わった後には、以前の作業で未確認のコードまで確認済みと扱いかねない。
     appendRunSession(plan, envOf('S1'));
     expect(priorSessionIds(plan, envOf('S2'))).toEqual([]);
     authorize('S2');
@@ -301,6 +340,8 @@ describe('appendRunSession / priorSessionIds', () => {
     // These ids become path segments; on APFS/Windows `s1` and `S1` are one
     // directory, so treating a variant as a prior session double-reads every
     // record this run wrote and mints a resume that never happened.
+    // ID はパス要素になる。
+    // APFS や Windows では s1 と S1 が同一ディレクトリなので、異なる綴りを過去のセッションに数えると今回の記録を二度読み、実際にはなかった再開を計上してしまう。
     appendRunSession(plan, envOf('s1'));
     authorize('S1');
     expect(priorSessionIds(plan, envOf('S1'))).toEqual([]);
@@ -328,6 +369,8 @@ describe('appendRunSession / priorSessionIds', () => {
   it('swallows an unwritable record dir', () => {
     // The record dir path collides with an existing FILE: mkdir fails. The
     // append must not throw — bookkeeping never takes the review down.
+    // 記録ディレクトリの位置に通常ファイルがあり mkdir は失敗する。
+    // 記帳でレビューを停止させないので、追記から例外が外に出ないことを確かめる。
     writeFileSync(join(root, 'qwen-review-pr-7-fetch-prompts'), 'a file');
     expect(() => appendRunSession(plan, envOf('S1'))).not.toThrow();
   });
@@ -429,6 +472,8 @@ describe('the properties the threat model rests on', () => {
   it('refuses the bare traversal ids `..` and `.`', () => {
     // Today only the leading-alphanumeric rule stops these; pinning them
     // means a regex refactor cannot quietly hand them to the path assembler.
+    // 現在これらの値を拒否しているのは先頭を英数字に限る規則だけ。
+    // 正規表現を整理した際に、誤ってパスの組み立てに渡すようになったら検出する。
     for (const id of ['..', '.', './x', '..\\evil']) {
       appendRunSession(plan, envOf(id));
     }
@@ -449,6 +494,7 @@ describe('the properties the threat model rests on', () => {
   it('deduplicates on READ, not only on append', () => {
     // The file sits in a directory the orchestrator can reach; a duplicated
     // entry would make the cost ledger bill one session twice.
+    // オーケストレーターが触れる場所にあるファイルなので、重複項目をそのまま使うと費用台帳が一つのセッションを二重計上する。
     appendRunSession(plan, envOf('S1'));
     const raw = JSON.parse(readFileSync(runSessionsPath(plan), 'utf8'));
     writeFileSync(runSessionsPath(plan), JSON.stringify([...raw, ...raw]));
@@ -460,6 +506,8 @@ describe('the properties the threat model rests on', () => {
     // fetch-pr writes the plan and appends two statements later: Date.now()
     // floors to integer ms while mtimeMs is fractional, so without the slack
     // a same-millisecond entry would read as older than its own run.
+    // fetch-pr は計画を書いて2文後に台帳へ追記する。
+    // Date.now() はミリ秒の整数、mtimeMs は小数部を含むため、許容差がなければ同じミリ秒に書いた項目を自身の実行より古いものとしてしまう。
     const mtimeMs = statSync(plan).mtimeMs;
     appendRunSession(plan, envOf('S1'), Math.floor(mtimeMs));
     authorize('S2');
@@ -471,6 +519,8 @@ describe('the properties the threat model rests on', () => {
     // entry on a rewrite — but because nothing legitimate writes the future:
     // a forged future atMs shifts its session's billing window and its place
     // in the attempt ordering.
+    // 別実行を区別するのは計画の更新時刻の照合で、書き直せば以前の全項目が外れる。
+    // ここで未来の時刻を拒むのは、正規の書き手は未来を書かず、未来の atMs で利用量の集計範囲と試行の順番が変わるからである。
     appendRunSession(plan, envOf('S1'), Date.now() + 3_600_000);
     authorize('S2');
     expect(priorSessionIds(plan, envOf('S2'))).toEqual([]);
@@ -482,6 +532,7 @@ describe('the properties the threat model rests on', () => {
     const base = Math.floor(statSync(plan).mtimeMs);
     // Written out of order, as a hand-edited ledger or a backwards clock
     // step between attempts would leave it.
+    // 手で台帳を編集した場合や、試行の間で実時間が戻った場合のように、時刻順とは異なる並びで書く。
     appendRunSession(plan, envOf('S1'), base + 60_000);
     appendRunSession(plan, envOf('S0'), base);
     authorize('S2');
@@ -493,6 +544,7 @@ describe('the properties the threat model rests on', () => {
 
   it('refuses a ledger path that is not a regular file', () => {
     // A planted FIFO blocks readFileSync forever — a hang, not an error.
+    // FIFO を readFileSync で開くと例外を返さずに待ち続ける。
     mkdirSync(join(root, 'qwen-review-pr-7-fetch-prompts'), {
       recursive: true,
     });
@@ -500,6 +552,8 @@ describe('the properties the threat model rests on', () => {
     // A fully VALID entry behind the link: without the fence fields, the
     // mandatory planMtimeMs clause dropped it even through a FOLLOWING read,
     // and the node-type refusal was deletable with the test green.
+    // リンクの先にはすべての条件を満たす項目を置く。
+    // 時刻の検査項目が欠けていると、リンクをたどる実装でも必須の planMtimeMs の判定で除外するため、ファイルの種類の検査を削ってもテストが通ってしまった。
     writeFileSync(
       target,
       JSON.stringify([
@@ -522,6 +576,9 @@ describe('the properties the threat model rests on', () => {
     // microsecond off. Compared exactly, the run's OWN plan reads as a
     // different one and every entry is dropped — the resume ledger empties
     // itself on ext4 and APFS.
+    // repo-context が時刻を実際に復元した後の状態。
+    // mtimeMs はナノ秒単位の時計を倍精度で表し、utimesSync に秒の倍精度で渡して書き戻すと1マイクロ秒未満のずれが出る。
+    // 厳密に比較すると同じ実行の計画を別計画と扱い、ext4 と APFS で再開台帳からすべての項目が消える。
     appendRunSession(plan, envOf('S1'));
     const raw = JSON.parse(
       readFileSync(runSessionsPath(plan), 'utf8'),
@@ -536,6 +593,8 @@ describe('the properties the threat model rests on', () => {
     // The tolerance is representation noise, not a window. A fresh capture of
     // the same PR rewrites the plan seconds or minutes later, never inside
     // the same millisecond, so it stays outside.
+    // 許容差は時刻の表現誤差に限る。
+    // 同じPRでも新たに取得すれば数秒か数分後に計画を書き直し、同じミリ秒内には収まらないため、別の実行として除ける。
     appendRunSession(plan, envOf('S1'));
     const raw = JSON.parse(
       readFileSync(runSessionsPath(plan), 'utf8'),
@@ -550,6 +609,9 @@ describe('the properties the threat model rests on', () => {
     // The byte bound: a planted multi-gigabyte file would otherwise be read
     // fully into memory by every consumer. 256 KiB + 1 of valid JSON reads
     // as no ledger at all.
+    // 読み取るバイト数の上限。
+    // これがなければ数GBのファイルでも各利用側がメモリにすべて読み込んでしまう。
+    // 有効な JSON でも256 KiBを1バイト超えれば台帳なしとして扱う。
     mkdirSync(join(root, 'qwen-review-pr-7-fetch-prompts'), {
       recursive: true,
     });
@@ -557,6 +619,8 @@ describe('the properties the threat model rests on', () => {
     // A VALID entry rides inside: with the byte guard deleted the parse
     // succeeds and this entry survives — so only the guard can produce the
     // empty read, and deleting it goes red instead of green.
+    // 中身に有効な項目を入れる。
+    // バイト数の検査を外せば解析が成功して項目が残るため、読み取り結果が空になるのはサイズ制限が働いた場合に限られる。
     writeFileSync(
       runSessionsPath(plan),
       JSON.stringify([
@@ -577,6 +641,9 @@ describe('the properties the threat model rests on', () => {
     // The gate's per-session property: authorization granted to S3 must not
     // open the ledger to S2. Degraded to "any resume exists", every test
     // that reads as the session it authorized stays green.
+    // 許可がセッション単位であることを確認する。
+    // S3 への許可が S2 にも及ぶことはない。
+    // 単に再開がどれか一つあればよいと緩めても、許可したセッション自身から読むテストだけでは違いが分からない。
     appendRunSession(plan, envOf('S1'));
     authorize('S3');
     expect(priorSessionIds(plan, envOf('S2'))).toEqual([]);
@@ -587,6 +654,9 @@ describe('the properties the threat model rests on', () => {
     // depends on it, and on a FRESH run there is never a resume marker — a
     // gated variant returns null exactly where the floor exists to act, and
     // pre-review turns of a long-lived session bill as review cost.
+    // これまで直接検証されていなかった三つ目の公開読み取り関数。
+    // 費用集計の開始点に使い、新規レビューには再開マーカーがない。
+    // この読み取りまで許可制にすると、必要な場面で null が返り、長く使っているセッションでレビュー前のターンまで費用に入ってしまう。
     appendRunSession(plan, envOf('S1'), Date.now());
     const own = currentSessionEntry(plan, envOf('S1'));
     expect(own?.sessionId).toBe('S1');
@@ -600,6 +670,8 @@ describe('the properties the threat model rests on', () => {
     // planMtimeMs valid, deleting SESSION_ID_RE from readSessions is what
     // this pins — traversal ids would otherwise flow into subagents/<id>
     // path assembly.
+    // 手書きの項目は文字種だけが無効な状態にする。
+    // planMtimeMs が有効でも readSessions の SESSION_ID_RE が働くことを確認し、階層を移動し得るIDが subagents/<id> の組み立てに届くのを防ぐ。
     appendRunSession(plan, envOf('S1'));
     const raw = JSON.parse(
       readFileSync(runSessionsPath(plan), 'utf8'),
@@ -621,6 +693,10 @@ describe('the properties the threat model rests on', () => {
     // Backdate the plan so both timestamps sit inside the epoch window AND
     // below the future ceiling — otherwise the ceiling drops the later
     // duplicate and the ordering never gets to decide.
+    // 手書きで順序が前後した重複は、ファイル内の位置で採用分を決めない。
+    // 遅い atMs を取ると本当の開始からその時刻までの利用がすべての集計から消える。
+    // 両方を実行の時間窓内かつ未来時刻の上限内に収めるため計画時刻を過去にする。
+    // そうしないと遅い重複が上限で除かれ、並べ替えの検査にならない。
     const past = new Date(Date.now() - 300_000);
     utimesSync(plan, past, past);
     const mtime = statSync(plan).mtimeMs;
@@ -648,6 +724,10 @@ describe('the properties the threat model rests on', () => {
     // window — at now-based stamps, base+3000 exceeded the now+2000 future
     // ceiling and the S2_ entry was dropped by the fence before the dedup
     // this test pins ever saw it.
+    // s1、S1、S1. のような綴りは、大小文字、Win32 の末尾ピリオド、ハーネスがピリオドを下線へ変える規則で同じディレクトリに解決し得る。
+    // 同じ場所の別名を別セッションと扱うと既存の証拠を二重に使ってしまう。
+    // すべての時刻差が時間窓の両端内に収まるよう計画時刻を過去にする。
+    // 現在時刻を基にした base+3000 は未来側上限の now+2000 を超え、S2_ が重複検査より前に除かれていた。
     const past = new Date(Date.now() - 300_000);
     utimesSync(plan, past, past);
     const mtime = statSync(plan).mtimeMs;
@@ -664,6 +744,8 @@ describe('the properties the threat model rests on', () => {
         // directory — and note this also moots the Win32 trailing-dot alias:
         // `S2.` never reaches `S2`, because the lookup never uses the raw
         // name.
+        // ハーネスはピリオドを下線に変換するので S2. と S2_ は同じディレクトリ。
+        // この場合、元の名前で参照しないので、Win32 が末尾ピリオドを取り除いて S2 にする規則は結果に影響しない。
         { sessionId: 'S2.', atMs: base + 2000, planMtimeMs: mtime },
         { sessionId: 'S2_', atMs: base + 3000, planMtimeMs: mtime },
       ]),
@@ -672,9 +754,12 @@ describe('the properties the threat model rests on', () => {
     authorize('s1');
     authorize('s2_');
     // S9 is not in the ledger, so everything reads as prior.
+    // S9 は台帳にないため、すべてが過去の項目として読まれる。
     expect(priorSessionIds(plan, envOf('S9'))).toEqual(['S1', 'S2.']);
     // Reading as s1 (folds with S1, the EARLIEST entry): S2. started after
     // it, so it is a successor, not a prior — priors are the prefix.
+    // 最も早い項目の S1 と同じとみなす s1 として読む。
+    // S2. は開始がその後なので後続であり、過去に数えるのは現在の項目より前の部分だけ。
     expect(priorSessionIds(plan, envOf('s1'))).toEqual([]);
     expect(priorSessionIds(plan, envOf('s2_'))).toEqual(['S1']);
   });
@@ -683,6 +768,8 @@ describe('the properties the threat model rests on', () => {
     // The fence is symmetric by |diff|: pinned only from the older side, a
     // signed comparison ships green while a forged future-plan entry reads
     // as this run's.
+    // 時刻差の絶対値で比較するので両方向が対称。
+    // 古い側だけ検証すると、符号付き比較に変わって未来の計画の項目が今回分として通っても検出できない。
     appendRunSession(plan, envOf('S1'));
     const raw = JSON.parse(
       readFileSync(runSessionsPath(plan), 'utf8'),
@@ -702,6 +789,10 @@ describe('the properties the threat model rests on', () => {
       // resume needs it. chmod 0o000 is a POSIX-only fault: on Windows it
       // toggles the read-only attribute and the file stays readable, and root
       // with its DAC capabilities bypasses the mode entirely.
+      // 存在するが読めない通常ファイルには全履歴が残っている可能性がある。
+      // 追記は読んだ内容から全体を書き直すため、一時障害を無視すると再開に必要な最初の試行の場所まで消す。
+      // chmod 0o000 による障害は POSIX の通常ユーザーでのみ再現できる。
+      // Windows では読み取り専用属性が変わるだけで読め、DAC の権限を持つ root はモードによる制限を受けない。
       appendRunSession(plan, envOf('S1'));
       const before = readFileSync(runSessionsPath(plan), 'utf8');
       chmodSync(runSessionsPath(plan), 0o000);
@@ -719,6 +810,8 @@ describe('the properties the threat model rests on', () => {
   it('does not write at all when the id fails the charset gate', () => {
     // The write-side guard, discriminated from the read-side one by looking
     // at the FILE: with only the read gate, the bad id would be on disk.
+    // 書き込み側の検査だけを確かめるため、ファイルを直接見る。
+    // 読み取り側だけで拒む実装なら、不正なIDはディスクには残る。
     appendRunSession(plan, envOf('../evil'));
     expect(existsSync(runSessionsPath(plan))).toBe(false);
   });
@@ -726,6 +819,8 @@ describe('the properties the threat model rests on', () => {
   it('writes one marker entry for a same-session retry', () => {
     // recordResume's write-side dedup, discriminated by reading the raw
     // file: the read-side dedup would hide a double write.
+    // recordResume が書き込み時点で重複を除くことを、生ファイルで確かめる。
+    // 読み取り側を通すと二重書き込みが隠れる。
     recordResume(plan, envOf('S1'));
     recordResume(plan, envOf('S1'));
     const raw = JSON.parse(readFileSync(resumeMarkerPath(plan), 'utf8')) as {
@@ -739,12 +834,17 @@ describe('the properties the threat model rests on', () => {
     // same reason: surviving a plan rewrite means arriving with the cap
     // already spent, against this reader's own "a fresh run always starts
     // at zero".
+    // マーカーも台帳と同じ理由で計画の更新時刻に結び付ける。
+    // 前回のものが計画の書き直し後も残ると、再開枠を消費した状態で新規実行が始まり、常にゼロから始めるという読み取り側の約束に反する。
     recordResume(plan, envOf('S1'));
     expect(readResumeMarker(plan).resumes).toHaveLength(1);
     // A fresh capture rewrites the plan. Nudged 3s forward — outside the
     // 1ms tolerance AND small enough that the entry's atMs stays inside the
     // new epoch window (a +60s jump put the epoch past atMs, so the entry
     // died on the window fence and the plan-mtime clause was deletable).
+    // 新規取得で計画を書き直す。
+    // 時刻を3秒先へ動かし、1ミリ秒の許容差は超えるが、項目の atMs は新しい実行の時間窓にまだ入るようにする。
+    // 60秒先では時間窓で先に除かれ、計画の更新時刻の比較を削ってもテストが通っていた。
     writeFileSync(plan, JSON.stringify({ diffLines: 2, chunks: [] }));
     const later = new Date(Date.now() + 3_000);
     utimesSync(plan, later, later);
@@ -753,6 +853,7 @@ describe('the properties the threat model rests on', () => {
 
   it('dedupes identical restart entries on read', () => {
     // Each duplicate spends the once-per-review restart bound again.
+    // 重複をそのまま数えると、レビューごとに1回の再始動枠を何度も消費する。
     recordRestart(plan, 'head-moved');
     const raw = JSON.parse(readFileSync(resumeMarkerPath(plan), 'utf8')) as {
       restarts: Array<Record<string, unknown>>;
@@ -765,6 +866,8 @@ describe('the properties the threat model rests on', () => {
   it('drops a v2 marker even when it carries entries', () => {
     // The schemaVersion refusal, discriminated with POPULATED arrays: on an
     // empty marker the refusal and the fallback are byte-identical.
+    // 配列に要素を入れ、schemaVersion の拒否を区別する。
+    // マーカーが空だと拒否して戻る値と代替値はバイト単位で同じ。
     recordResume(plan, envOf('S1'));
     const raw = JSON.parse(
       readFileSync(resumeMarkerPath(plan), 'utf8'),
@@ -789,6 +892,8 @@ describe('the properties the threat model rests on', () => {
     () => {
       // The noFollow property, pinned for BOTH ledger writes as the sibling
       // test's comment promises — this is the resume.json half.
+      // 同列のテストの説明どおり、両方の台帳書き込みが noFollow を使うことを検証する。
+      // こちらは resume.json の側。
       mkdirSync(join(root, 'qwen-review-pr-7-fetch-prompts'), {
         recursive: true,
       });
@@ -806,6 +911,8 @@ describe('the properties the threat model rests on', () => {
     // The "bookkeeping never takes the review down" property, pinned for
     // the writer that lacked it: a FILE standing where the record dir must
     // be makes mkdir throw, and that throw must not escape.
+    // まだ検証のなかった書き手でも「記帳でレビューを停止させない」ことを確かめる。
+    // 記録ディレクトリの位置に通常ファイルがあると mkdir が例外になるが、外には伝播させない。
     writeFileSync(join(root, 'qwen-review-pr-7-fetch-prompts'), 'a file');
     expect(() => recordResume(plan, envOf('S1'))).not.toThrow();
     expect(() => recordRestart(plan, 'head-moved')).not.toThrow();
@@ -841,6 +948,8 @@ describe('the properties the threat model rests on', () => {
     // A twice-resumed run read as the middle attempt: the successor is not
     // "earlier evidence", and the middle attempt's last prior window closes
     // at its OWN start — not at null.
+    // 2回再開した実行を中間の試行として読む。
+    // 続くセッションは過去の証拠ではなく、直前の時間枠は null のまま開けておかず、中間の試行自身の開始時刻で閉じる。
     const past = new Date(Date.now() - 3600_000);
     utimesSync(plan, past, past);
     const mtime = statSync(plan).mtimeMs;
@@ -860,6 +969,8 @@ describe('the properties the threat model rests on', () => {
     const entries = priorSessionEntries(plan, envOf('S1'));
     expect(entries.map((e) => e.sessionId)).toEqual(['S0']);
     // S0's window closes when S1 began — not at S2, and never unbounded.
+    // S0 の時間枠は S1 の開始時刻で閉じる。
+    // S2 の開始まで延長したり、無制限にしたりしない。
     expect(entries[0].endsAtMs).toBe(base + 510_000);
   });
 
@@ -873,6 +984,8 @@ describe('the properties the threat model rests on', () => {
   it('writes through a planted symlink without following it', () => {
     // `noFollow: true` on both ledger writes: without it atomicWriteFileSync
     // resolves the chain and the rename lands on the TARGET.
+    // 台帳の両方の書き込みで noFollow: true を使う。
+    // これがないと atomicWriteFileSync がリンクの連鎖を解決し、rename がリンク先に届く。
     mkdirSync(join(root, 'qwen-review-pr-7-fetch-prompts'), {
       recursive: true,
     });
@@ -889,6 +1002,8 @@ describe('the properties the threat model rests on', () => {
   it('bounds each prior session by the next attempt start', () => {
     // Inside BOTH halves of the fence: at or after the plan's capture, and
     // not in the future. Backdate the plan so a later entry is still past.
+    // 計画の取得時刻以降で、現在より未来ではないという両側の条件を満たす。
+    // 後の項目も過去になるよう計画の時刻を戻す。
     const past = new Date(Date.now() - 300_000);
     utimesSync(plan, past, past);
     const base = Math.floor(statSync(plan).mtimeMs);
@@ -908,12 +1023,17 @@ describe('plant shapes — heal what cannot be legitimate, preserve what can', (
   // never writes one), so preserving it hands a planted shape a permanent
   // freeze of all recording — while a plausible regular file that merely
   // failed to read may hold every recorded entry, and must be preserved.
+  // パスの状態を分類する境界。
+  // リンク・FIFO・ディレクトリ・大きすぎる通常ファイルはこのモジュール自身が書かず、正規の台帳状態にならない。
+  // それらを温存すると以降の記録がずっと止まり得るが、妥当な通常ファイルが一時的に読めないだけの場合は全記録を含み得るので保存する。
 
   it('heals an OVERSIZE regular-file plant instead of freezing the ledger', () => {
     // >256 KiB can never be legitimate (≤64 capped entries ≈ a few KB).
     // Treated as a transient fault it froze every future append: nothing
     // ever removed the file, so the ledger was dead for the life of the
     // plan — the resume cap's backstop read 0 permanently.
+    // 正常な台帳は最大64件で数KBなので256 KiBを超えない。
+    // 過大ファイルを一時的な読み取り失敗と扱うと除去されず、計画の有効期間中ずっと追記不能になり、再開回数を台帳から補完する処理も恒久的に0を返していた。
     mkdirSync(join(root, 'qwen-review-pr-7-fetch-prompts'), {
       recursive: true,
     });
@@ -928,6 +1048,8 @@ describe('plant shapes — heal what cannot be legitimate, preserve what can', (
     // A directory passes an is-regular-file guard in the negative direction
     // and then fails the noFollow rename with EISDIR on every attempt —
     // swallowed, so nothing was ever recorded and nothing ever self-healed.
+    // ディレクトリは通常ファイルの判定を満たさず、その後の noFollow の rename は毎回 EISDIR で失敗する。
+    // 例外を抑えるため何も記録されないまま、自動復旧も働かなかった。
     mkdirSync(runSessionsPath(plan), { recursive: true });
     appendRunSession(plan, envOf('S1'));
     expect(lstatSync(runSessionsPath(plan)).isFile()).toBe(true);

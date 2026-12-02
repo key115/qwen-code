@@ -5,6 +5,11 @@
  */
 
 /**
+ *
+ * 日本語
+ * ワークスペースのチームです。<agentsDir>/squads.json にモード 0600 で保存し、エージェントの名簿と同じワークスペースロックの下で管理します。設計 §11.1 を参照してください。
+ * チームは名前、リーダーとなるエージェント、任意の役割を持つメンバーから成ります。@name が一つの対象に解決するよう、エージェントと同じ名前空間とパターンを使い、大文字と小文字を区別しません。
+ * エージェントを削除する代わりに廃止しても、名簿に存在しなくなった場合を考慮する必要があります。読み書きのたびに廃止済みや存在しないメンバーを除きます。リーダーが存在しない、廃止済み、無効の場合もチーム自体は残し、SessionSquadLeaderIssue を報告します。ユーザーが別のリーダーを選ぶまでは起動を拒否します。
  * @fileoverview Workspace squads: `<agentsDir>/squads.json`, mode 0600, under
  * the same workspace lock as the agent roster (session-multi-agent design §11.1).
  *
@@ -50,7 +55,7 @@ const MAX_INSTRUCTIONS_CHARS = 20_000;
 const MAX_ROLE_CHARS = 200;
 const MAX_MEMBERS = 32;
 
-/** A refused squad change; the route maps `status` and `code` to HTTP. */
+/** A refused squad change; the route maps `status` and `code` to HTTP. （拒否されたチームの変更です。ルートが status と code を HTTP の応答に対応付けます。） */
 export class SquadStoreError extends Error {
   constructor(
     readonly status: number,
@@ -106,6 +111,9 @@ function isValidSquad(value: unknown): value is SessionSquad {
 /**
  * Parses `squads.json`. Refuses rather than repairs, like the binding store:
  * reading a malformed file as empty would let the next write erase it.
+ *
+ * 日本語
+ * squads.json を解析します。対応付けのストアと同様、不正なファイルは修復せず拒否します。空として読むと、次の書き込みで元の内容を消してしまいます。
  */
 export function parseSquadsFile(
   value: unknown,
@@ -126,7 +134,7 @@ export function parseSquadsFile(
   return { schemaVersion: SESSION_SQUADS_SCHEMA_VERSION, squads };
 }
 
-/** For callers inside the workspace lock. Absent file = no squads. */
+/** For callers inside the workspace lock. Absent file = no squads. （ワークスペースロックを取得済みの呼び出し元が使います。ファイルがなければチームはありません。） */
 async function readSquadsUnlocked(
   projectRoot: string,
 ): Promise<SessionSquad[]> {
@@ -158,6 +166,9 @@ async function writeSquadsUnlocked(
     squads: [...squads],
   };
   // Same rules as a read, so a bad value fails here, not on the next read.
+  //
+  // 日本語
+  // 読み取りと同じ規則を使い、不正な値が次の読み取りではなくこの段階で失敗するようにします。
   parseSquadsFile(record);
   await fs.mkdir(getAgentsDir(projectRoot), {
     recursive: true,
@@ -170,7 +181,7 @@ async function writeSquadsUnlocked(
   );
 }
 
-/** Why `leaderAgentId` cannot lead right now, or undefined when it can. */
+/** Why `leaderAgentId` cannot lead right now, or undefined when it can. （leaderAgentId のエージェントが現在リーダーを務められない理由です。務められる場合は undefined です。） */
 export function squadLeaderIssue(
   squad: Pick<SessionSquad, 'leaderAgentId'>,
   agents: readonly WorkspaceAgent[],
@@ -185,6 +196,9 @@ export function squadLeaderIssue(
 /**
  * Drops members whose agent is gone from the roster or retired. Pure; the
  * squad (and its possibly unusable leader) is otherwise kept as it is.
+ *
+ * 日本語
+ * 対応するエージェントが名簿にないか、廃止済みのメンバーを除きます。副作用はなく、チームのほかの設定や現在は使えないリーダーは保持します。
  */
 export function pruneSquadMembers(
   squad: SessionSquad,
@@ -201,7 +215,7 @@ export function pruneSquadMembers(
     : { ...squad, members };
 }
 
-/** A squad with names resolved and its leader checked, for the routes. */
+/** A squad with names resolved and its leader checked, for the routes. （ルートが使う、名前を解決し、リーダーを検査したチームです。） */
 export function toSquadView(
   squad: SessionSquad,
   agents: readonly WorkspaceAgent[],
@@ -229,6 +243,9 @@ function nameTaken(
 ): boolean {
   const lowered = name.toLowerCase();
   // Retired agents and squads keep their names: old messages name them.
+  //
+  // 日本語
+  // 過去のメッセージが参照するため、廃止済みのエージェントとチームも名前を保持します。
   return (
     agents.some((agent) => agent.name.toLowerCase() === lowered) ||
     squads.some(
@@ -352,7 +369,7 @@ export interface NewSessionSquad {
   members?: unknown;
 }
 
-/** Absent leaves a field alone; `null` clears description / instructions. */
+/** Absent leaves a field alone; `null` clears description / instructions. （フィールドを省略した場合は保持します。description または instructions に null を渡すと消去します。） */
 export interface SessionSquadPatch {
   name?: unknown;
   description?: unknown;
@@ -364,6 +381,9 @@ export interface SessionSquadPatch {
 /**
  * Read-modify-write under the workspace lock. Every write also drops members
  * whose agent is gone, so the file heals as the roster changes.
+ *
+ * 日本語
+ * ワークスペースロックの下で読み取り、変更、書き込みを行います。書き込みのたびに対応するエージェントがいないメンバーも除き、名簿の変化をファイルへ反映します。
  */
 async function mutateSquads<T>(
   projectRoot: string,
@@ -389,6 +409,9 @@ async function mutateSquads<T>(
  * be taken by a squad before the roster is written (squad writes check the
  * agents the same way, in {@link mutateSquads}). Always writes, like
  * `updateWorkspaceAgents`.
+ *
+ * 日本語
+ * エージェントの名簿を読み取り、変更して書き込みます。同じワークスペースロック内でチームも参照するので、エージェント名をチーム名と照合してから名簿へ書くまでの間に、チームが同じ名前を取得することはありません。チームを書く mutateSquads も同様にエージェント名を調べます。updateWorkspaceAgents と同じく、毎回書き込みます。
  */
 export async function updateWorkspaceAgentsWithSquads(
   projectRoot: string,
@@ -405,7 +428,7 @@ export async function updateWorkspaceAgentsWithSquads(
   });
 }
 
-/** Every squad (retired included), with gone members dropped. */
+/** Every squad (retired included), with gone members dropped. （廃止済みも含む全チームです。存在しないメンバーは除きます。） */
 export async function readSquads(projectRoot: string): Promise<SessionSquad[]> {
   return withAgentStoreTransaction(projectRoot, async (transaction) => {
     const agents = await transaction.readAgents();
@@ -415,7 +438,7 @@ export async function readSquads(projectRoot: string): Promise<SessionSquad[]> {
   });
 }
 
-/** Squads as the routes return them, with the roster they were checked against. */
+/** Squads as the routes return them, with the roster they were checked against. （ルートが返す形式のチームと、照合に使った名簿です。） */
 export async function listSquadViews(
   projectRoot: string,
 ): Promise<SessionSquadView[]> {
@@ -516,6 +539,9 @@ export async function updateSquad(
  * Retires a squad: it keeps its name (old messages name it) and takes no new
  * work. An engagement already running in a session finishes on its own.
  * Idempotent.
+ *
+ * 日本語
+ * チームを廃止します。過去のメッセージが参照する名前は保持し、新しい作業は受け付けません。セッションで進行中の協働はそのまま完了します。何度呼んでも同じ結果です。
  */
 export async function retireSquad(
   projectRoot: string,

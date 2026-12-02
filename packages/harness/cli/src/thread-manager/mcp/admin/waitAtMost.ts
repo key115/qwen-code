@@ -8,6 +8,8 @@
  * Settles like `work`, or resolves `undefined` once `ms` pass first. The work
  * itself is not cancelled; the timer does not keep the process alive.
  */
+// `work` と同じ結果で決着する。先に `ms` が経過すれば `undefined` を返す。
+// 処理自体は取り消さず、タイマーによってプロセスの終了を妨げない。
 export async function waitAtMost<T>(
   work: Promise<T>,
   ms: number,

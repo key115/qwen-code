@@ -34,6 +34,9 @@ export const DefaultAppLayout: React.FC = () => {
   // Full-screen dialog mode: replaces the entire layout.
   // No height constraint — content flows into native terminal scrollback.
   // Used by /diff file detail view to allow unlimited-height diff rendering.
+  // 全画面ダイアログではレイアウト全体を差し替える。
+  // 高さを制限せず、内容を端末本来のスクロール履歴に流す。
+  // /diff のファイル詳細画面で高さの制限なく差分を表示するために使う。
   if (uiState.fullScreenDialog && !uiState.quittingMessages) {
     return (
       <Box
@@ -50,6 +53,7 @@ export const DefaultAppLayout: React.FC = () => {
 
   // If in alternate buffer mode, need to leave room to draw the scrollbar on
   // the right side of the terminal.
+  // 代替画面バッファを使うときは、端末の右側にスクロールバーを描画する余白を確保する。
   return (
     <Box
       flexDirection="column"

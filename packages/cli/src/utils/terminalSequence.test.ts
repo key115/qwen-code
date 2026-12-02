@@ -138,6 +138,9 @@ describe('emitTerminalSequence', () => {
     expect(writeRaw).toHaveBeenCalledTimes(1);
     expect(writeRaw).toHaveBeenCalledWith('\x07');
     // BEL must NOT be wrapped in DCS passthrough
+    //
+    // 日本語
+    // BEL を DCS パススルーで包んではいけない。
     expect(writeRaw.mock.calls[0]![0]).not.toContain('\x1bPtmux');
   });
 

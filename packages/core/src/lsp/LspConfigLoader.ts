@@ -22,7 +22,7 @@ import { createDebugLogger } from '../utils/debugLogger.js';
 const debugLogger = createDebugLogger('LSP');
 const MAX_TCP_PORT = 65_535;
 
-/** Parses an LSP config file, ignoring the UTF-8 BOM some editors prepend. */
+/** Parses an LSP config file, ignoring the UTF-8 BOM some editors prepend. （一部のエディターが先頭に付ける UTF-8 BOM を無視して、LSP の設定ファイルを解析します。） */
 function parseConfigJson(content: string): JsonValue {
   return JSON.parse(content.replace(/^\uFEFF/, '')) as JsonValue;
 }
@@ -37,6 +37,9 @@ export class LspConfigLoader {
   /**
    * Load user .lsp.json configuration.
    * Supports basic format: { "language": { "command": "...", "extensionToLanguage": {...} } }
+   *
+   * 日本語
+   * ユーザーの .lsp.json 設定を読み込みます。上の例のように、言語をキーとして command や extensionToLanguage を指定する基本形式に対応します。
    */
   async loadUserConfigs(): Promise<LspServerConfig[]> {
     const lspConfigPath = path.join(this.workspaceRoot, '.lsp.json');
@@ -75,6 +78,9 @@ export class LspConfigLoader {
 
   /**
    * Load LSP configurations declared by extensions (Claude plugins).
+   *
+   * 日本語
+   * 拡張機能（Claude プラグイン）が宣言した LSP 設定を読み込みます。
    */
   async loadExtensionConfigs(
     extensions: Extension[],
@@ -144,6 +150,9 @@ export class LspConfigLoader {
    * Merge configs: extension configs + user configs
    * Note: Built-in presets are disabled. LSP servers must be explicitly configured
    * by the user via .lsp.json or through extensions.
+   *
+   * 日本語
+   * 拡張機能の設定とユーザー設定をマージします。組み込みプリセットは無効です。ユーザーが .lsp.json か拡張機能で、LSP サーバーを明示的に設定する必要があります。
    */
   mergeConfigs(
     _detectedLanguages: string[],
@@ -151,11 +160,17 @@ export class LspConfigLoader {
     userConfigs: LspServerConfig[],
   ): LspServerConfig[] {
     // Merge configs, user configs take priority
+    //
+    // 日本語
+    // 設定をマージし、ユーザー設定を優先します。
     const mergedConfigs: LspServerConfig[] = [];
 
     const applyConfigs = (configs: LspServerConfig[]) => {
       for (const config of configs) {
         // Find if there's a preset with the same name, if so replace it
+        //
+        // 日本語
+        // 同名のプリセットがあるか確認し、あれば置き換えます。
         const existingIndex = mergedConfigs.findIndex(
           (c) => c.name === config.name,
         );
@@ -198,6 +213,9 @@ export class LspConfigLoader {
   /**
    * Parse configuration source and extract server configs.
    * Expects basic format keyed by language identifier.
+   *
+   * 日本語
+   * 設定の入力を解析し、サーバー設定を取り出します。言語識別子をキーにした基本形式を想定します。
    */
   private parseConfigSource(
     source: unknown,
@@ -216,6 +234,9 @@ export class LspConfigLoader {
       }
 
       // In basic format: key is language name, server name comes from command.
+      //
+      // 日本語
+      // 基本形式では、キーが言語名であり、サーバー名はコマンドから取得します。
       const languages = [key];
       const name =
         typeof spec['command'] === 'string' ? (spec['command'] as string) : key;

@@ -163,6 +163,9 @@ const debugLogger = createDebugLogger('CHAT_RECORDING');
  * Maximum number of auto-title generation attempts per session. See
  * {@link ChatRecordingService.autoTitleAttempts} for the rationale behind
  * retrying across turns.
+ *
+ * 日本語
+ * セッションごとの自動タイトル生成の最大試行回数です。ターンをまたいで再試行する理由は ChatRecordingService.autoTitleAttempts を参照してください。
  */
 const AUTO_TITLE_ATTEMPT_CAP = 3;
 const MAX_TITLE_USER_DISPLAY_TEXTS = 20;
@@ -174,6 +177,9 @@ const SESSION_FILE_CONTENT_CHAR_LIMIT = 16_000;
  * Re-append tail-readable metadata to EOF once this many bytes of other JSONL
  * content have been written since its last anchor. Half of the reader's 64KB
  * tail window leaves room for the anchor record itself.
+ *
+ * 日本語
+ * メタデータの最後の記録以降に、このバイト数以上の JSONL が書き込まれたら、末尾から読み取れるようメタデータをもう一度末尾に追記します。読み取り側が末尾の 64 KB を参照するため、その半分で追記するとメタデータ自身の大きさの分も収まります。
  */
 const METADATA_REANCHOR_BYTES = 32 * 1024;
 
@@ -317,11 +323,17 @@ export function sanitizeToolCallResultForRecording<
  * explicit user request). Read per-call rather than cached so tests can
  * flip the var between cases without reloading the module; the cost of
  * one env lookup per assistant turn is irrelevant next to an LLM call.
+ *
+ * 日本語
+ * 高速モデルに自動でタイトルを作らせたくない場合は、実行時に QWEN_DISABLE_AUTO_TITLE=1 または有効とみなす値を設定できます。ChatRecordingService.maybeTriggerAutoTitle が何もせず、ほかの機能には影響しません。ユーザーが明示的に実行する /rename --auto は動きます。テストごとにモジュールを再読み込みせず値を切り替えられるよう、キャッシュせず呼び出しごとに読みます。アシスタントターンごとの環境変数の取得は、LLM 呼び出しと比べて無視できる負荷です。
  */
 function autoTitleDisabledByEnv(): boolean {
   const v = process.env['QWEN_DISABLE_AUTO_TITLE'];
   if (!v) return false;
   // Accept "0", "false", "no", "off" (case-insensitive) as "not disabled".
+  //
+  // 日本語
+  // "0"、"false"、"no"、"off" は大文字と小文字を区別せず受け付け、自動生成を有効のままにします。
   const lowered = v.trim().toLowerCase();
   return (
     lowered !== '' &&
@@ -340,6 +352,10 @@ function autoTitleDisabledByEnv(): boolean {
  * - Append-only writes (crash-safe)
  * - Tree reconstruction by following parentUuid chain
  * - Future conversation branching by forking from any historical record
+ *
+ * 日本語
+ * JSONL ファイルの記録一件です。将来の会話の分岐に備え、uuid と parentUuid でツリーを構成します。
+ * 各記録がすべてのメタデータを持つので、クラッシュに強い追記専用の書き込みができます。parentUuid の連鎖からツリーを再構築でき、将来は過去の任意の記録から会話を分岐できます。
  */
 export type ChatRecordProvenance =
   | 'real_user'
@@ -349,9 +365,9 @@ export type ChatRecordProvenance =
   | 'goal_control'
   | 'goal_runtime'
   | 'system'
-  /** Written on behalf of a workspace agent (session multi-agent). */
+  /** Written on behalf of a workspace agent (session multi-agent). （セッションで協働するワークスペースエージェントに代わり書き込んだ記録です。） */
   | 'external_agent'
-  /** A prompt a Mod submitted with `$.prompt.submit`, not the person's. */
+  /** A prompt a Mod submitted with `$.prompt.submit`, not the person's. （ユーザー自身ではなく、Mod が $.prompt.submit で送信したプロンプトです。） */
   | 'mod_prompt';
 
 export type RecordToolResultOptions = {
@@ -370,6 +386,11 @@ export type RecordToolResultOptions = {
 // A prompt a Mod submitted keeps its turn's place in the title projection but
 // offers the title nothing, since the user did not type it. It is `null`, not
 // `''`, so it does not switch the title to the projection on its own.
+//
+// 日本語
+// Mod が送ったプロンプトは、タイトルを決めるために整形した並びの中でターンの位置を保ちます。
+// ユーザーが入力した内容ではないため、タイトルの候補は返しません。
+// 空文字列の代わりに null とし、それ自体ではタイトルの参照先を整形した値に切り替えません。
 function titleText(record: ChatRecord): string | null | undefined {
   if (record.provenance === 'mod_prompt') return null;
   return (record.systemPayload as UserPromptRecordPayload | undefined)
@@ -384,6 +405,9 @@ function titleText(record: ChatRecord): string | null | undefined {
  * own text parts, and a Mod-submitted prompt is not filtered out (the reader
  * does not filter it either). Both sidecar writers go through this one
  * function so a live write and a resume seed cannot disagree.
+ *
+ * 日本語
+ * 会話記録の最初のユーザーターンから決められる表示名です。正常な会話記録から一覧の読み取り処理が名前を決める規則と同じです。displayText の整形結果が明示的に空なら名前を返さず、その後のプロンプトを候補にします。整形結果そのものがない記録では自身のテキスト要素を使います。一覧の読み取り処理と同じく Mod が送信したプロンプトも対象です。補助ファイルへの書き込みは両方ともこの関数を通し、実行時の書き込みと再開時の初期値が食い違わないようにします。
  */
 function firstPromptLabelText(record: ChatRecord): string | undefined {
   const payload = record.systemPayload as UserPromptRecordPayload | undefined;
@@ -405,10 +429,10 @@ function copyGoalContext(goalContext: GoalTurnPermit): GoalTurnPermit {
   };
 }
 
-/** An `agent_mention` / `agent_message` record found by its key. */
+/** An `agent_mention` / `agent_message` record found by its key. （キーから見つかった agent_mention または agent_message の記録です。） */
 export interface ExternalAgentRecordRef {
   uuid: string;
-  /** The record's own ISO 8601 timestamp. */
+  /** The record's own ISO 8601 timestamp. （記録自身が持つ ISO 8601 のタイムスタンプです。） */
   timestamp: string;
 }
 
@@ -416,22 +440,28 @@ export interface ExternalAgentRecordRef {
  * Where a Managed session's records go instead of the transcript: the record
  * sink of its Managed Session authority. Declared structurally so this module
  * does not depend on the managed runtime.
+ *
+ * 日本語
+ * Managed セッションが会話記録の代わりに書き込む、Managed Session の管理主体の記録先です。このモジュールが管理対象ランタイムに依存しないよう、構造が同じ型として宣言します。
  */
 export interface ManagedSessionRecordWriter {
   /**
    * Whether the Managed Session format has a mapping for the record and the
    * record has the shape that mapping takes.
+   *
+   * 日本語
+   * Managed Session の形式に記録の変換規則があり、記録の構造がその規則を満たすかどうかです。
    */
   canCarry(record: ChatRecord): boolean;
-  /** Commits the record to the log as a Managed transaction. */
+  /** Commits the record to the log as a Managed transaction. （記録を Managed のトランザクションとしてログへ確定します。） */
   write(record: ChatRecord): Promise<void>;
-  /** The reader-facing records rebuilt from the log, in log order. */
+  /** The reader-facing records rebuilt from the log, in log order. （ログから順番どおりに再構築した、読み取り側向けの記録です。） */
   project(): Promise<ChatRecord[]>;
-  /** Records that this session stopped advancing the log. */
+  /** Records that this session stopped advancing the log. （このセッションがログを進めなくなったことを記録します。） */
   stopAdvancing(): Promise<void>;
-  /** The committed position the writer is sealed with. */
+  /** The committed position the writer is sealed with. （書き込みを締め切った時点の、確定済みのログ位置です。） */
   commitProof(): SessionWriterCommitProof;
-  /** The log's size in bytes, or `undefined` when it cannot be read. */
+  /** The log's size in bytes, or `undefined` when it cannot be read. （ログのバイト数です。読み取れない場合は undefined です。） */
   logSize(): number | undefined;
 }
 
@@ -439,6 +469,9 @@ export interface ManagedSessionRecordWriter {
  * A record the Managed Session format has no mapping for, or a record in a
  * shape its mapping does not take. It is refused before it is queued, so the
  * session keeps recording.
+ *
+ * 日本語
+ * Managed Session の形式に変換規則がないか、その規則を満たす構造ではない記録です。キューへ入れる前に拒否し、セッションは記録を続けます。
  */
 export class ManagedSessionRecordRefusedError extends Error {
   readonly code = 'managed_session_record_refused';
@@ -453,23 +486,26 @@ export class ManagedSessionRecordRefusedError extends Error {
 }
 
 export interface ChatRecord {
-  /** Daemon admission identity, distinct from CLI file-history prompt IDs. */
+  /** Daemon admission identity, distinct from CLI file-history prompt IDs. （デーモンで受け付けを管理する ID です。CLI がファイル履歴に使うプロンプト ID とは別です。） */
   daemonPromptId?: string;
-  /** Unique identifier for this logical message */
+  /** Unique identifier for this logical message （この論理上のメッセージに固有の ID です。） */
   uuid: string;
-  /** UUID of the parent message; null for root (first message in session) */
+  /** UUID of the parent message; null for root (first message in session) （親メッセージの UUID です。ルートに当たるセッションの最初のメッセージでは null です。） */
   parentUuid: string | null;
-  /** Session identifier - groups records into a logical conversation */
+  /** Session identifier - groups records into a logical conversation （記録を一つの会話にまとめるセッション ID です。） */
   sessionId: string;
-  /** ISO 8601 timestamp of when the record was created */
+  /** ISO 8601 timestamp of when the record was created （記録の作成時刻を示す ISO 8601 のタイムスタンプです。） */
   timestamp: string;
   /**
    * Message type: user input, assistant response, tool result, or system event.
    * System records are append-only events that can alter how history is reconstructed
    * (e.g., chat compression checkpoints) while keeping the original UI history intact.
+   *
+   * 日本語
+   * メッセージの種類です。ユーザー入力、アシスタントの応答、ツール結果、システムイベントが該当します。システム記録は追記専用のイベントで、UI の元の履歴を保持したまま、チャットの圧縮チェックポイントなどで履歴の再構築方法を変更できます。
    */
   type: 'user' | 'assistant' | 'tool_result' | 'system';
-  /** Optional subtype for distinguishing non-standard records */
+  /** Optional subtype for distinguishing non-standard records （標準とは異なる記録を区別する任意の下位種別です。） */
   subtype?:
     | 'chat_compression'
     | 'memory_catalog_snapshot'
@@ -516,11 +552,16 @@ export interface ChatRecord {
     // Session multi-agent records (agents/session-agents/contract.ts). Both
     // are `type: 'user'`: kept in model history, but never a real user
     // prompt, a turn boundary, a title source, or a cold notification.
+    //
+    // 日本語
+    // セッションで協働するマルチエージェントの記録です。agents/session-agents/contract.ts を参照してください。
+    // どちらも type: 'user' としてモデルの履歴に残しますが、実際のユーザー入力、
+    // ターンの境界、タイトルの出所、送信前の通知には該当しません。
     | 'agent_mention'
     | 'agent_message';
-  /** Explicit source classification used by Goal evidence validation. */
+  /** Explicit source classification used by Goal evidence validation. （ゴールの根拠の検証に使う、明示的な発生元の分類です。） */
   provenance?: ChatRecordProvenance;
-  /** Goal identity and logical turn that owned this model-facing record. */
+  /** Goal identity and logical turn that owned this model-facing record. （モデルが読むこの記録を所有する、ゴールの識別情報と論理上のターンです。） */
   goalContext?: GoalTurnPermit;
   backgroundTurn?: BackgroundNotificationTurn;
   /**
@@ -550,6 +591,10 @@ export interface ChatRecord {
    * exhausted) — and the only observable symptom today is one recovery banner
    * line, because no consumer of a record-derived plan reads `continuation`.
    * Pinned by the cap-refusal case in `client.test.ts`.
+   *
+   * 日本語
+   * subtype: 'notification' のうち、LlmClient.sendMessageStream の送信経路が受け付けて送信処理へ進んだターンの、ユーザー側の項目に true を設定します（client.ts）。受け付けの分岐が backgroundTurnContext の外で動いても記録されます。ターン実行より前に保存する記録（recordNotificationStrict や、送信前に recordNotification が作るコピー）には付きません。両方とも provenance: 'system' と subtype: 'notification' を持ち、channelTask の受け付けが backgroundTurnContext.exit を通ると backgroundTurn がなくなるので、これが両者を確実に区別する唯一の印です。セッションの復旧では印のない通知だけを切り詰め、印があって未応答の項目は応答を必要としない通知ではなく interrupted_prompt として扱います。
+   * 印を付けた時点でモデルがリクエストを受理したとは限りません。MaxSessionTurns、!boundedTurns、セッショントークン上限、Arena の制御シグナルによる送信前の拒否や、最初のトークンの前の中止は、記録を追記してから戻るため、拒否または中止したターンも印が付き interrupted_prompt として復旧します。復旧時に戻すべき情報項目が失われるので、記録を判定より後ろへ移せません。追記した JSONL の記録も後から変更できないため、この誤判定を許容します。中止以外の分岐は既定では無効か到達しません。maxSessionTurns は -1、Arena クライアントは未設定で、boundedTurns が 0 になるのはターンの再帰枠を使い切った後です。現時点で表に出るのは復旧バナーの一行だけです。記録から復旧計画を得る側が continuation を読まないためです。client.test.ts の上限による拒否のテストで検証します。
    */
   deliveredTurn?: boolean;
   /**
@@ -558,46 +603,61 @@ export interface ChatRecord {
    * notifications for UI restoration, but the live Prompts statistic counts
    * them (UserQuery/Cron/Teammate), so the resume seed must count them while
    * excluding cold background notifications (R17-1).
+   *
+   * 日本語
+   * リーダーがチームメンバーのメッセージを受け取る Teammate ターンを表す subtype: 'notification' の印です。チームメンバーのメッセージは UI の復元のため通知と同じように記録しますが、稼働中の Prompts の統計では UserQuery、Cron、Teammate を数えます。再開時の初期値にはこれらを含め、ターンをまだ開始していないバックグラウンド通知を除きます（R17-1）。
    */
   teammateTurn?: boolean;
-  /** Working directory at time of message */
+  /** Working directory at time of message （メッセージの時点の作業ディレクトリです。） */
   cwd: string;
-  /** CLI version for compatibility tracking */
+  /** CLI version for compatibility tracking （互換性を追跡するための CLI バージョンです。） */
   version: string;
-  /** Current git branch, if available */
+  /** Current git branch, if available （取得できた場合の現在の Git ブランチです。） */
   gitBranch?: string;
-  /** Stable identity shared with the visible user turn and API history. */
+  /** Stable identity shared with the visible user turn and API history. （画面上のユーザーターンと API の履歴で共有する固定の識別情報です。） */
   promptId?: string;
 
   // Content field - raw API format for history reconstruction
+  //
+  // 日本語
+  // 履歴を再構築するための、API の形式のままの Content フィールドです。
 
   /**
    * The actual Content object (role + parts) sent to/from LLM.
    * This is stored in the exact format needed for API calls, enabling
    * direct aggregation into Content[] for session resumption.
    * Contains: text, functionCall, functionResponse, thought parts, etc.
+   *
+   * 日本語
+   * LLM へ送ったか LLM から受け取った Content オブジェクトです。role と parts を持ちます。API 呼び出しに必要な形のまま保存するため、セッションを再開するときに直接 Content[] にまとめられます。テキスト、functionCall、functionResponse、思考の要素などを含みます。
    */
   message?: Content;
 
   // Metadata fields (not part of API Content)
+  //
+  // 日本語
+  // API の Content に含まれないメタデータです。
 
-  /** Token usage statistics */
+  /** Token usage statistics （トークンの使用量の集計です。） */
   usageMetadata?: GenerateContentResponseUsageMetadata;
-  /** Model used for this response */
+  /** Model used for this response （この応答に使ったモデルです。） */
   model?: string;
-  /** Hosted assistant batch synthesized from explicit user Skill invocations. */
+  /** Hosted assistant batch synthesized from explicit user Skill invocations. （ユーザーが明示的に Skill を実行したときに補った、ホスト側のアシスタントの一括処理です。） */
   clientInitiatedSkills?: true;
-  /** Effective session settings when user input reaches the recorder. */
+  /** Effective session settings when user input reaches the recorder. （ユーザー入力が記録処理へ届いた時点で有効なセッション設定です。） */
   executionContext?: {
     modelId: string;
     authType?: string;
     approvalMode: ApprovalMode;
   };
-  /** Context window size of the model used for this response */
+  /** Context window size of the model used for this response （この応答に使ったモデルのコンテキスト枠の大きさです。） */
   contextWindowSize?: number;
   /**
    * Tool call metadata for UI recovery.
    * Contains enriched info (displayName, status, result, etc.) not in API format.
+   *
+   * 日本語
+   * UI の復旧に使うツール呼び出しのメタデータです。API の形式にはない displayName、status、result などの補足情報を含みます。
    */
   toolCallResult?: Partial<ToolCallResponseInfo> & { status?: Status };
 
@@ -605,6 +665,9 @@ export interface ChatRecord {
    * Payload for records that need non-API metadata. For chat compression, this
    * stores all data needed to reconstruct the compressed history without
    * mutating the original UI list.
+   *
+   * 日本語
+   * API の形式にないメタデータを必要とする記録の内容です。チャットの圧縮では、元の UI の一覧に触れずに圧縮後の履歴を再構築するために必要なデータをすべて保存します。
    */
   systemPayload?:
     | ChatCompressionRecordPayload
@@ -638,24 +701,27 @@ export interface ChatRecord {
     | AgentMessageRecordPayload
     | AgentMentionRecordPayload;
 
-  /** Background subagent that produced this record (e.g. "explore-7f3c"). */
+  /** Background subagent that produced this record (e.g. "explore-7f3c"). （この記録を作ったバックグラウンドサブエージェントです。たとえば "explore-7f3c" です。） */
   agentId?: string;
-  /** Display name for the subagent (e.g. "Explore"). */
+  /** Display name for the subagent (e.g. "Explore"). （サブエージェントの表示名です。たとえば "Explore" です。） */
   agentName?: string;
-  /** UI hint for tools rendering subagent transcripts. */
+  /** UI hint for tools rendering subagent transcripts. （サブエージェントの会話記録を表示するツール用の UI 情報です。） */
   agentColor?: string;
-  /** True for records produced by a subagent (a sidechain off the parent session). */
+  /** True for records produced by a subagent (a sidechain off the parent session). （サブエージェントが作った記録、つまり親セッションから分岐した記録の場合に true です。） */
   isSidechain?: boolean;
-  /** Writer execution that produced this subagent round. */
+  /** Writer execution that produced this subagent round. （このサブエージェントのラウンドを記録した実行です。） */
   agentRunId?: string;
-  /** Round number within agentRunId. */
+  /** Round number within agentRunId. （agentRunId 内でのラウンド番号です。） */
   agentRound?: number;
-  /** Source kind for injected external input records. */
+  /** Source kind for injected external input records. （外部から挿入した入力の記録の発生元の種類です。） */
   externalInputKind?: 'message' | 'notification';
   /**
    * Idempotency key of an `agent_mention` / `agent_message` record the daemon
    * asked for (`recordExternalAgentRecordStrict`). Persisted so a re-sent
    * request after a restart finds the record instead of writing a second one.
+   *
+   * 日本語
+   * recordExternalAgentRecordStrict でデーモンが要求した agent_mention または agent_message の記録の冪等性キーです。再起動後に同じ要求を受けても二重に書かず、既存の記録を見つけられるように永続化します。
    */
   externalRecordKey?: string;
 
@@ -671,6 +737,10 @@ export interface ChatRecord {
    * feature at read time — it exists purely as per-message audit trail
    * so that when a record is inspected in isolation its origin is
    * self-contained (mirrors Claude Code's /branch behavior).
+   *
+   * 日本語
+   * 分岐したセッションの各記録に設定する、分岐元の情報です。sessionId は親（分岐元）のセッション ID です。messageUuid は親での同じメッセージの UUID であり、この記録の uuid と同じです。/branch は sessionId を書き換え、書き込み順に parentUuid を組み立て直す以外、各メッセージをそのまま複製します。
+   * /branch が複製したすべての記録に書きます。読み取り時に機能が参照することはありません。メッセージを一件だけ調べても由来が分かるようにする監査情報です。Claude Code の /branch の動作と同様です。
    */
   forkedFrom?: {
     sessionId: string;
@@ -684,11 +754,11 @@ export interface NotificationRecordPayload {
   backgroundTask?: {
     taskId: string;
     status: string;
-    /** `peer`: a message from another session; `taskId` is the message id. */
+    /** `peer`: a message from another session; `taskId` is the message id. （peer は別のセッションからのメッセージを表し、taskId がメッセージ ID です。） */
     kind: 'agent' | 'monitor' | 'shell' | 'workflow' | 'peer';
     toolUseId?: string;
     sourceTurnId?: string;
-    /** Structured fields for i18n rendering (persisted for page refresh). */
+    /** Structured fields for i18n rendering (persisted for page refresh). （多言語表示に使う構造化フィールドです。ページを再読み込みしても使えるように永続化します。） */
     description?: string;
     commandLabel?: string;
     eventCount?: number;
@@ -702,19 +772,22 @@ export interface UserPromptRecordPayload {
    * Core/headless: submitted projection, otherwise expanded pre-hook text.
    * ACP: display projection or raw request text before expansion. ACP omits
    * this payload when no projection, references, or input annotations exist.
+   *
+   * 日本語
+   * コアやヘッドレスでは、送信時の表示用の内容を保存し、なければフック前に展開したテキストを使います。ACP では表示用の内容か展開前の生の要求テキストを使います。表示用の内容、参照、入力の注記がすべてなければ、ACP はこのデータを省略します。
    */
   displayText: string;
-  /** Sanitized hook context duplicated from the tagged model-bound part. */
+  /** Sanitized hook context duplicated from the tagged model-bound part. （モデルへ送るタグ付きの要素から複製した、整形済みのフックのコンテキストです。） */
   hookContext: string;
-  /** The Mod that submitted the prompt; the record's provenance says so too. */
+  /** The Mod that submitted the prompt; the record's provenance says so too. （プロンプトを送信した Mod です。記録の provenance も同じ由来を示します。） */
   mod?: string;
-  /** The Mod sent the prompt as the person's own words, so it is unframed. */
+  /** The Mod sent the prompt as the person's own words, so it is unframed. （Mod がユーザー自身の言葉としてプロンプトを送信した場合、外側の包みを付けません。） */
   asUser?: true;
-  /** UI-only annotations; interpreted by transcript consumers, not the model. */
+  /** UI-only annotations; interpreted by transcript consumers, not the model. （UI 専用の注記です。モデルではなく、会話記録を利用する側が解釈します。） */
   inputAnnotations?: unknown[];
-  /** Daemon-owned attachment references used to restore prompt previews. */
+  /** Daemon-owned attachment references used to restore prompt previews. （プロンプトのプレビューを復元する際に使う、デーモン管理の添付ファイル参照です。） */
   attachmentReferences?: UserPromptAttachmentReference[];
-  /** Original ACP resource references, independent of model-input expansion. */
+  /** Original ACP resource references, independent of model-input expansion. （モデルへ渡す入力の展開とは別に保持する、元の ACP リソースの参照です。） */
   resourceLinks?: Array<Extract<ContentBlock, { type: 'resource_link' }>>;
 }
 
@@ -726,22 +799,31 @@ export interface UserPromptAttachmentReference {
 }
 
 export interface AgentBootstrapRecordPayload {
-  /** Bootstrap kind for future-proof decoding. */
+  /** Bootstrap kind for future-proof decoding. （将来も読み取れるように指定する、初期化の種類です。） */
   kind: 'fork';
   /**
    * Exact model-facing history prefix seeded before the agent emitted any
    * runtime events. For forks, this includes the inherited parent context and
    * the original first task prompt/user turn.
+   *
+   * 日本語
+   * エージェントが実行時のイベントを一つも送る前に渡した、モデル向けの履歴の先頭部分です。分岐では親から引き継いだコンテキストと、元の最初の作業プロンプトまたはユーザーターンを含みます。
    */
   history: Content[];
   /**
    * Legacy launch-time system instruction. Current writers omit this field and
    * resume reconstructs the instruction from the current parent runtime.
+   *
+   * 日本語
+   * 従来の形式で保存した起動時のシステム指示です。現在の記録処理では省略し、再開時に現在の親ランタイムから指示を再構築します。
    */
   systemInstruction?: string | Content;
   /**
    * Legacy launch-time tool declarations / allowlist. Current writers omit
    * this field and resume resolves tool names through the current registry.
+   *
+   * 日本語
+   * 従来の形式で保存した起動時のツール宣言または許可リストです。現在の記録処理では省略し、再開時に現在のレジストリからツール名を解決します。
    */
   tools?: Array<string | FunctionDeclaration>;
 }
@@ -752,7 +834,7 @@ export interface AgentSessionReadyRecordPayload {
 }
 
 export interface AgentRetryRecordPayload {
-  /** 1-based attempt number this attach resumes with (2+ on a retry). */
+  /** 1-based attempt number this attach resumes with (2+ on a retry). （記録処理を再び取り付ける際に使う、1 から数えた試行番号です。再試行では 2 以上になります。） */
   attempt: number;
 }
 
@@ -768,25 +850,35 @@ export interface AgentRetryRecordPayload {
  * kind-less and falling back to 'summarize' would misclassify fast markers
  * as truncation boundaries and re-introduce the silent pre-marker history
  * drop of #9320 on any session that ran /compress-fast before being resumed.
+ *
+ * 日本語
+ * チャット圧縮のチェックポイントに保存するデータです。UI に表示する元の履歴を保ったまま、再開時にモデルが使う実際の履歴を再構築できます。
+ * データにある ChatCompressionInfo は compressionKind を持ちません。'summarize' と 'fast' の区別（CLI の ui/types.ts の CompressionProps.compressionKind を参照）は、現在は一時的な UI 項目だけにあります。将来、この記録から圧縮マーカーを再構築する場合は、種別を再び判定する必要があります。種別なしで再構築して 'summarize' に戻すと、fast のマーカーが履歴の切り捨て位置と誤認され、再開前に /compress-fast を実行したセッションで、マーカーより前の履歴を通知なしに失う #9320 の問題が再発します。
  */
 export interface ChatCompressionRecordPayload {
-  /** Compression metrics/status returned by the compression service */
+  /** Compression metrics/status returned by the compression service （圧縮サービスが返した圧縮の計測値と状態です。） */
   info: ChatCompressionInfo;
   /**
    * Snapshot of the new history contents that the model should see after
    * compression (summary turns + retained tail). Stored as Content[] for
    * resume reconstruction.
+   *
+   * 日本語
+   * 圧縮後にモデルへ渡す新しい履歴のスナップショットです。要約ターンと保持した末尾の履歴を含みます。再開時の再構築用に Content[] として保存します。
    */
   compressedHistory: Content[];
   contextPrefixLength?: number;
-  /** Generated summary and restore entries preceding any retained raw input. */
+  /** Generated summary and restore entries preceding any retained raw input. （保持した元の入力より先に置く、生成した要約と復元用の項目です。） */
   summaryPrefixLength?: number;
   /**
    * Prompt identities parallel to compressedHistory. The first retained model
    * response may carry its owning prompt's identity when that prompt was summarized.
+   *
+   * 日本語
+   * compressedHistory の各項目と同じ位置にあるプロンプトの識別情報です。最初に残ったモデル応答に対応するプロンプトを要約した場合、その応答にプロンプトの識別情報が付くことがあります。
    */
   promptIds?: Array<string | null>;
-  /** Internal directory context, without changing the model-facing snapshot. */
+  /** Internal directory context, without changing the model-facing snapshot. （モデル向けのスナップショットを変えずに保持する、内部のディレクトリ情報です。） */
   directoryContextIndices?: number[];
   completedToolCallIds?: string[];
 }
@@ -796,35 +888,44 @@ export interface GoalTurnEndRecordPayload {
 }
 
 export interface SlashCommandRecordPayload {
-  /** Whether this record represents the invocation or the resulting output. */
+  /** Whether this record represents the invocation or the resulting output. （この記録がコマンドの呼び出しか、結果の出力かを表します。） */
   phase: 'invocation' | 'result';
-  /** Raw user-entered slash command (e.g., "/about"). */
+  /** Raw user-entered slash command (e.g., "/about"). （ユーザーが入力したスラッシュコマンドそのものです。たとえば "/about" です。） */
   rawCommand: string;
-  /** Whether the visible slash-command invocation reached model history. */
+  /** Whether the visible slash-command invocation reached model history. （表示上のスラッシュコマンドの呼び出しが、モデルの履歴にも入ったかどうかです。） */
   sentToModel?: boolean;
   /**
    * Whether the UI intentionally hid this invocation from visible history,
    * so resume/preview reconstruction skips the user row as well.
+   *
+   * 日本語
+   * この呼び出しを UI が表示用の履歴から意図的に除いたかどうかです。除いた場合は、再開やプレビューで履歴を組み立てる際もユーザーの行を省略します。
    */
   hiddenInvocation?: boolean;
   /**
    * History items the UI displayed for this command, in the same shape used by
    * the CLI (without IDs). Stored as plain objects for replay on resume.
+   *
+   * 日本語
+   * このコマンドで UI に表示した履歴項目です。ID を除いた CLI と同じ構造を持ち、再開時の再生用に通常のオブジェクトとして保存します。
    */
   outputHistoryItems?: Array<Record<string, unknown>>;
 }
 
 /**
  * Stored payload for @-command replay.
+ *
+ * 日本語
+ * @ コマンドの再生用に保存したデータです。
  */
 export interface AtCommandRecordPayload {
-  /** Files that were read for this @-command. */
+  /** Files that were read for this @-command. （この @ コマンドで読み取ったファイルです。） */
   filesRead: string[];
-  /** Status for UI reconstruction. */
+  /** Status for UI reconstruction. （UI の再構築に使う状態です。） */
   status: 'success' | 'error';
-  /** Optional result message for UI reconstruction. */
+  /** Optional result message for UI reconstruction. （UI の再構築に使う任意の結果メッセージです。） */
   message?: string;
-  /** Raw user-entered @-command query (optional for legacy records). */
+  /** Raw user-entered @-command query (optional for legacy records). （ユーザーが入力した @ コマンドの元の問い合わせです。従来の記録では省略されることがあります。） */
   userText?: string;
 }
 
@@ -835,19 +936,30 @@ export interface AtCommandRecordPayload {
  *   a title a user deliberately chose).
  * - `auto`: generated by the session-title service from conversation text;
  *   safe to re-generate or be replaced by a manual rename.
+ *
+ * 日本語
+ * セッションのカスタムタイトルの出所です。
+ * manual はユーザーが /rename で設定したタイトルです。2026 年より前の出所を記録しない形式も、安全のため手動として扱い、意図して設定したタイトルの自動上書きを防ぎます。
+ * auto はセッションタイトルのサービスが会話テキストから生成したタイトルです。再生成や手動の名前変更で上書きできます。
  */
 export type TitleSource = 'manual' | 'auto';
 
 /**
  * Stored payload for custom title set via /rename or auto-generation.
+ *
+ * 日本語
+ * /rename または自動生成で設定したカスタムタイトルを保存する内容です。
  */
 export interface CustomTitleRecordPayload {
-  /** The custom title for the session */
+  /** The custom title for the session （セッションのカスタムタイトルです。） */
   customTitle: string;
   /**
    * How this title was produced. Absent on legacy records — readers should
    * treat `undefined` as `'manual'` so existing user-set titles are never
    * replaced by auto-generation after an upgrade.
+   *
+   * 日本語
+   * タイトルの生成方法です。従来の記録にはないため、読み取り側は undefined を 'manual' として扱い、更新後もユーザーが以前に付けたタイトルを自動生成で上書きしません。
    */
   titleSource?: TitleSource;
 }
@@ -857,19 +969,22 @@ export interface CustomTitleRecordPayload {
  * `create_sub_session` caller). Immutable — written once, near the start of the
  * transcript. Lets a management UI link a sub-session back to its parent, and
  * survives a daemon restart via the session-list transcript scan.
+ *
+ * 日本語
+ * create_sub_session を呼んでこのセッションを起動した、親セッションの情報を保存します。値は変わらないため、会話記録の先頭付近に一度だけ書きます。管理 UI で子から親へリンクでき、デーモンの再起動後もセッション一覧が会話記録を検索して見つけられます。
  */
 export interface ParentSessionRecordPayload {
-  /** Id of the session that spawned this one. */
+  /** Id of the session that spawned this one. （このセッションを起動した親セッションの ID です。） */
   parentSessionId: string;
 }
 
-/** Immutable attribution describing which integration created the session. */
+/** Immutable attribution describing which integration created the session. （セッションを作った連携先を示す、後から変わらない作成元の情報です。） */
 export interface SessionSourceRecordPayload {
   sourceType: string;
   sourceId?: string;
 }
 
-/** Last-wins binding of the model a daemon session should restore. */
+/** Last-wins binding of the model a daemon session should restore. （デーモンセッションが復元するモデルの対応付けです。最後の記録が優先されます。） */
 export interface SessionModelRecordPayload {
   modelId: string;
   authType: string;
@@ -892,7 +1007,7 @@ export function isValidSessionWorkflowModePayload(
   );
 }
 
-/** Last-wins approval state a daemon session should restore. */
+/** Last-wins approval state a daemon session should restore. （デーモンセッションが復元する承認状態です。最後の記録が優先されます。） */
 export interface SessionApprovalModeRecordPayload {
   mode: ApprovalMode;
   prePlanMode?: ApprovalMode;
@@ -1003,6 +1118,9 @@ export function sessionModelPayloadsEqual(
 
 /**
  * Stored payload for UI telemetry replay.
+ *
+ * 日本語
+ * UI のテレメトリの再生用に保存する内容です。
  */
 export interface UiTelemetryRecordPayload {
   uiEvent:
@@ -1015,6 +1133,9 @@ export interface UiTelemetryRecordPayload {
 /**
  * Stored payload for attribution state snapshots.
  * Enables session persistence of AI contribution tracking.
+ *
+ * 日本語
+ * 作成元情報の状態のスナップショットを保存する内容です。AI の寄与の追跡情報をセッションに永続化できます。
  */
 export interface AttributionSnapshotPayload {
   snapshot: AttributionSnapshot;
@@ -1022,15 +1143,21 @@ export interface AttributionSnapshotPayload {
 
 /**
  * Stored payload for conversation rewind events.
+ *
+ * 日本語
+ * 会話の巻き戻しイベントを保存する内容です。
  */
 export interface RewindRecordPayload {
-  /** Number of UI history items truncated. */
+  /** Number of UI history items truncated. （UI の履歴から切り詰めた項目の件数です。） */
   truncatedCount: number;
 }
 
 /**
  * Stored payload for file history snapshot persistence.
  * Each entry records one or more snapshots for session resume.
+ *
+ * 日本語
+ * ファイル履歴のスナップショットを永続化する内容です。各項目には、セッションの再開に必要な一つ以上のスナップショットを記録します。
  */
 export interface FileHistorySnapshotRecordPayload {
   snapshots: SerializedFileHistorySnapshot[];
@@ -1044,6 +1171,9 @@ export interface UserTextElementsRecordPayload {
 /**
  * Cap (in UTF-16 code units) on the prompt / result text stored in a
  * `turn_result` record. Writers truncate and set the paired flag.
+ *
+ * 日本語
+ * turn_result に保存するプロンプトと結果のテキストの上限です。UTF-16 のコード単位で数え、書き込み側は切り詰めた場合に対応するフラグを設定します。
  */
 export const TURN_RESULT_TEXT_MAX_CHARS = 32_768;
 export const TURN_RESULT_ERROR_MESSAGE_MAX_CHARS = 4_096;
@@ -1100,6 +1230,9 @@ export function normalizeTurnResultError(
       if (converted.length > 0) message = converted;
     } catch {
       // Use the stable fallback below.
+      //
+      // 日本語
+      // 下にある、結果が安定する代替処理を使います。
     }
   }
   const boundedMessage = truncateTurnResultErrorField(
@@ -1134,19 +1267,22 @@ export function normalizeTurnResultError(
  * pollable turn-status queries survive daemon restarts. `state`
  * distinguishes normal completion (`completed`, with `stopReason`),
  * user/abort cancellation (`cancelled`), and failure (`error`).
+ *
+ * 日本語
+ * 受け付けた一件のプロンプトの確定結果です。ターン終了時に追記し、デーモンを再起動してもターンの状態を照会できるようにします。state は通常の完了（stopReason 付きの completed）、ユーザー操作や中止による cancelled、失敗の error を区別します。
  */
 export interface TurnResultRecordPayload {
   promptId: string;
   state: 'completed' | 'cancelled' | 'error';
   stopReason?: string;
   error?: TurnResultErrorPayload;
-  /** Epoch ms the turn started executing (agent clock). */
+  /** Epoch ms the turn started executing (agent clock). （ターンが実行を始めた時刻です。エージェントの時計で、エポックからのミリ秒を記録します。） */
   startedAt?: number;
-  /** Epoch ms the cancellation signal was received (agent clock). */
+  /** Epoch ms the cancellation signal was received (agent clock). （キャンセルのシグナルを受け取った時刻です。エージェントの時計で、エポックからのミリ秒を記録します。） */
   cancelledAt?: number;
-  /** Explicit user intent; legacy timestamps alone do not establish it. */
+  /** Explicit user intent; legacy timestamps alone do not establish it. （ユーザーが明示した操作意図です。従来のタイムスタンプだけでは判断できません。） */
   cancelReason?: 'user';
-  /** Epoch ms the turn settled (agent clock). */
+  /** Epoch ms the turn settled (agent clock). （ターンの結果が確定した時刻です。エージェントの時計で、エポックからのミリ秒を記録します。） */
   endedAt: number;
   promptText?: string;
   promptTextTruncated?: boolean;
@@ -1299,20 +1435,27 @@ export interface ChatRecordingRestoreState {
  * File location: ~/.qwen/tmp/<project_id>/chats/
  *
  * For session management (list, load, remove), use SessionService.
+ *
+ * 日本語
+ * 現在のチャットセッションをディスクへ記録するサービスです。
+ * ユーザーとアシスタントのすべてのメッセージ、ツール呼び出しと実行結果、トークン使用量、アシスタントの思考と推論を記録します。
+ * recordUserMessage() はユーザーメッセージを、recordAssistantTurn() はデータ一式を含むアシスタントターンを、recordToolResult() はツール結果を、それぞれ記録のキューに入れます。
+ * 記録はツリー構造を持つ JSONL ファイルです。各記録の uuid と parentUuid により、ファイルを全体で書き直さずに追記し、直線状の履歴を再構築できます。将来は過去の任意の位置から会話を分岐できます。
+ * ファイルの配置は ~/.qwen/tmp/<project_id>/chats/ です。セッションの一覧、読み込み、削除には SessionService を使います。
  */
 export class ChatRecordingService {
-  /** UUID of the active logical tail, including records queued for writing. */
+  /** UUID of the active logical tail, including records queued for writing. （書き込み待ちの記録も含め、現行の論理上の末尾を示す UUID です。） */
   private lastRecordUuid: string | null = null;
-  /** Bumped whenever the active branch is replaced (rewind, reset). */
+  /** Bumped whenever the active branch is replaced (rewind, reset). （巻き戻しやリセットで現行の分岐を置き換えるたびに増やします。） */
   private branchGeneration = 0;
   private branchCancellation?: AbortController;
-  /** UUID of the last active-tail record confirmed written to disk. */
+  /** UUID of the last active-tail record confirmed written to disk. （ディスクへの書き込みを確認した、現行の末尾の最後の記録の UUID です。） */
   private lastPersistedRecordUuid: string | null = null;
-  /** Active chain mirrored in memory so end-of-turn validation is incremental. */
+  /** Active chain mirrored in memory so end-of-turn validation is incremental. （ターン終了時に差分だけを検証できるよう、現行の連鎖をメモリにも保持します。） */
   private activeBranchRecords: ChatRecord[] = [];
-  /** Parent of the first mirrored record, or the restored tail before appends. */
+  /** Parent of the first mirrored record, or the restored tail before appends. （メモリに保持した最初の記録の親です。追記前に末尾を復元した場合はその値です。） */
   private activeBranchBaseUuid: string | null = null;
-  /** Unclosed tool calls at the current active tail. */
+  /** Unclosed tool calls at the current active tail. （現行の履歴の末尾までに閉じていないツール呼び出しです。） */
   private pendingBranchToolCalls: BranchToolCallIdentity[] = [];
   private readonly config: Config;
   /**
@@ -1325,6 +1468,10 @@ export class ChatRecordingService {
    * message was queued. For example, `turnParentUuids[0]` is the UUID right
    * before the very first user message (often `null` or the startup context
    * record).
+   *
+   * 日本語
+   * 各ユーザーターンを記録する直前の lastRecordUuid の値を追跡します。rewindRecording が parentUuid の連鎖の起点を変えると、巻き戻したメッセージは参照されない分岐に移り、再開時の reconstructHistory() が自動で除外します。
+   * インデックス i は、i+1 件目のユーザーメッセージをキューへ入れる前に観測した現行の末尾の UUID です。たとえば turnParentUuids[0] は最初のユーザーメッセージの直前の UUID です。多くの場合は null か、起動時のコンテキストの記録です。
    */
   private turnParentUuids: Array<string | null> = [];
   private turnPromptIds: Array<string | undefined> = [];
@@ -1342,7 +1489,7 @@ export class ChatRecordingService {
   private rejectedSidecarSignature: string | undefined;
   private legacyArchiveGeneration?: { filePath: string; value?: string };
   private pendingPromptTitleProjections = 0;
-  /** Session identity pinned by `pinSessionIdentity` at rotation time. */
+  /** Session identity pinned by `pinSessionIdentity` at rotation time. （記録先の切り替え時に pinSessionIdentity で固定したセッションの識別情報です。） */
   private pinnedSessionId: string | undefined;
   private state:
     | 'inactive'
@@ -1356,50 +1503,59 @@ export class ChatRecordingService {
         readonly lease: SessionWriterLease;
       }
     | undefined;
-  /** Serializes appends and authoritative read barriers. Always settles. */
+  /** Serializes appends and authoritative read barriers. Always settles. （追記と、確定済みの記録を読むための待ち合わせを直列化します。常に完了します。） */
   private operationTail: Promise<void> = Promise.resolve();
   private acceptingWrites = false;
   private closePromise: Promise<void> | undefined;
   private handoffRequested = false;
-  /** Prevents asynchronous metadata writers from becoming checkpoint siblings. */
+  /** Prevents asynchronous metadata writers from becoming checkpoint siblings. （非同期のメタデータ書き込みが、チェックポイントと同じ親にぶら下がるのを防ぎます。） */
   private topologyFence: TranscriptTopologyFence | undefined;
   private readonly deletedTelemetryPromptIds = new Set<string>();
   private readonly deletedTelemetryCallIds = new Set<string>();
   private readonly invalidatedHookExecutions = new Set<string>();
   private readonly pendingHookTurnParents = new Map<string, string | null>();
-  /** First async JSONL write failure; permanently degrades this recorder. */
+  /** First async JSONL write failure; permanently degrades this recorder. （非同期の JSONL 書き込みで最初に発生した失敗です。この記録処理は以降も機能が制限された状態になります。） */
   private writeFailure: Error | undefined;
   private integrityFailure: Error | undefined;
   private readonly writerLeaseRequired: boolean;
   /**
    * `externalRecordKey` -> record of the active chain, built from the
    * transcript on first use and extended by every external record written.
+   *
+   * 日本語
+   * externalRecordKey と現行の連鎖の記録を対応付けます。最初に使うときに会話記録から作り、その後は外部記録を書くたびに追加します。
    */
   private externalRecordIndex: Map<string, ExternalAgentRecordRef> | undefined;
   private externalRecordIndexLoad:
     | Promise<Map<string, ExternalAgentRecordRef>>
     | undefined;
-  /** Bumped whenever recorder state is rebuilt; a stale index load is dropped. */
+  /** Bumped whenever recorder state is rebuilt; a stale index load is dropped. （記録処理の状態を再構築するたびに増やし、古い状態から読み込んだインデックスを破棄します。） */
   private externalRecordIndexGeneration = 0;
-  /** In-memory cache of the current session's custom title (for re-append on exit) */
+  /** In-memory cache of the current session's custom title (for re-append on exit) （現在のセッションのカスタムタイトルのメモリキャッシュです。終了時の追記で使います。） */
   private currentCustomTitle: string | undefined;
   /**
    * Source of {@link currentCustomTitle}. `undefined` on legacy records that
    * pre-date the `titleSource` field — that's treated as manual everywhere
    * (safe default) without rewriting the persisted record.
+   *
+   * 日本語
+   * currentCustomTitle の出所です。titleSource ができる前の記録は undefined のため、安全側に倒して手動として扱います。永続化した記録は書き換えません。
    */
   private currentTitleSource: TitleSource | undefined;
   /** Parent session id once recorded, so {@link recordParentSession} is
    * idempotent — a bridge retry (after a failed response) must not append a
+   *
+   * 日本語
+   * 記録後に保持する親セッション ID です。recordParentSession を繰り返し呼んでも同じ結果にします。応答が失敗してつなぎの処理を再試行しても、変わらない同じ親子関係について parent_session を二度追記しません。
    * second `parent_session` record for the same immutable lineage. */
   private currentParentSessionId: string | undefined;
-  /** Immutable creator attribution once recorded. */
+  /** Immutable creator attribution once recorded. （記録後も変わらない作成元の情報です。） */
   private currentSourceType: string | undefined;
   private currentSourceId: string | undefined;
-  /** Last-wins daemon session model binding, used to skip duplicate writes. */
+  /** Last-wins daemon session model binding, used to skip duplicate writes. （デーモンセッションのモデルの対応付けです。最後の値を保持し、同じ値の書き込みを省略します。） */
   private currentSessionModel: SessionModelRecordPayload | undefined;
   private currentSessionWorkflowMode: boolean | undefined;
-  /** Last-wins daemon session approval state, used to skip duplicate writes. */
+  /** Last-wins daemon session approval state, used to skip duplicate writes. （デーモンセッションの承認状態です。最後の値を保持し、同じ値の書き込みを省略します。） */
   private currentSessionApprovalMode:
     | SessionApprovalModeRecordPayload
     | undefined;
@@ -1409,10 +1565,17 @@ export class ChatRecordingService {
    * Set when the recorder attached through the projected restore, which
    * carries no record stream. The session's first prompt (if any) is unknown
    * there, so a later prompt must not become its label.
+   *
+   * 日本語
+   * 記録のストリームを持たない、整形済みの復元データから記録処理を取り付けたときに設定します。その経路ではセッションの最初のプロンプトが分からないため、後から届いたプロンプトをセッションの名前にしてはいけません。
    */
   private firstPromptUnknown = false;
   // The Mods' prompts as the model read them, which a title drawn from the
   // conversation leaves out, as the projection does.
+  //
+  // 日本語
+  // モデルが読んだ形の Mod のプロンプトを保持します。
+  // 会話からタイトルを作るときは、表示用の整形と同じようにこれらを除きます。
   private readonly modPromptKeysForTitle = new Set<string>();
   /**
    * How many auto-title attempts have been made this process.
@@ -1424,6 +1587,10 @@ export class ChatRecordingService {
    * retry for a handful of turns until either the title lands or we hit the
    * cap, which protects against a persistently failing fast-model looping
    * on every turn. {@link AUTO_TITLE_ATTEMPT_CAP} sets the ceiling.
+   *
+   * 日本語
+   * このプロセスで自動タイトルを試した回数です。
+   * 最初のアシスタントターンが検索などのツール呼び出しだけで、ユーザーに表示するテキストがないことがあります。この場合はタイトルのサービスが null を返すので、セッションにつき一度に限ると生成できない時点で試行を使い切ります。タイトルが付くか上限に達するまで、数ターンにわたって再試行します。高速モデルが失敗し続けても毎ターン実行しないよう、AUTO_TITLE_ATTEMPT_CAP で上限を指定します。
    */
   private autoTitleAttempts = 0;
   /**
@@ -1433,13 +1600,16 @@ export class ChatRecordingService {
    * Stored on the instance so {@link finalize} (called on session switch
    * and shutdown) can cancel a pending call cleanly rather than letting
    * it burn tokens after the session has already moved on.
+   *
+   * 日本語
+   * 進行中の自動タイトル生成の LLM 呼び出しを制御する AbortController です。生成中でなければ undefined です。値があれば新しい生成を開始しないための印にもなります。セッション切り替えやシャットダウン時の finalize で保留中の呼び出しを中止し、セッションの移動後にトークンを消費しないよう、インスタンスに保持します。
    */
   private autoTitleController: AbortController | undefined;
-  /** Explicit title writes waiting to settle; background auto-title defers. */
+  /** Explicit title writes waiting to settle; background auto-title defers. （完了を待っている明示的なタイトル書き込みです。その間、バックグラウンドの自動生成は待機します。） */
   private pendingExplicitTitleWrites = 0;
-  /** Title writes whose durable result and final cached value are unresolved. */
+  /** Title writes whose durable result and final cached value are unresolved. （永続化の結果とキャッシュの最終値がまだ決まっていないタイトルの書き込みです。） */
   private pendingTitleWrites = 0;
-  /** Source writes whose durable result and cached value are unresolved. */
+  /** Source writes whose durable result and cached value are unresolved. （永続化の結果とキャッシュの値がまだ決まっていない作成元情報の書き込みです。） */
   private pendingSourceWrites = 0;
 
   /**
@@ -1449,6 +1619,9 @@ export class ChatRecordingService {
    * full duplicate of the entire snapshot to the JSONL on every turn,
    * inflating the on-disk session and making `/resume` slower to
    * hydrate.
+   *
+   * 日本語
+   * 直近で記録を受け付けた作成元情報のスナップショットを、JSON にシリアライズして保持します。再試行以外の各ターンで、同じ内容の書き込みを省くために使います。多数のファイルを扱うセッションでは、この判定がなければターンごとにスナップショット全体を JSONL に重複して書き、ディスク上のセッションが膨らんで /resume の復元が遅くなります。
    */
   private lastAttributionSnapshotJson: string | undefined;
   private cachedGitBranch:
@@ -1467,6 +1640,10 @@ export class ChatRecordingService {
    * output could push the only `custom_title` record past the 64KB
    * tail window, forcing the picker into a head-window fallback (or
    * returning undefined if the title is beyond both windows).
+   *
+   * 日本語
+   * 順序付きの書き込みキューで、最後の custom_title 記録より後に受け付けた JSONL のおおよそのバイト数です。タイトル以外の内容が十分に増えた時点で appendRecord が新しい custom_title をファイルの末尾へ追記し、セッション選択画面の末尾からの読み取り（readSessionTitleFromFile）がタイトルを見つけ続けられるようにします。
+   * たとえば長いエージェントターンが 64 KB を超えるツール出力を流すと、唯一の custom_title の記録が末尾の 64 KB より手前になることがあります。再追記がなければ、選択画面はファイルの先頭を調べ直し、タイトルがどちらの範囲にもなければ undefined を返します。
    */
   private bytesSinceTitleAnchor = 0;
   private hasNonTitleContentSinceTitleAnchor = false;
@@ -1527,6 +1704,9 @@ export class ChatRecordingService {
    * Returns the current custom title, if any. Read-only accessor for
    * callers (e.g. auto-title trigger) that need to know whether a title is
    * already set before attempting generation.
+   *
+   * 日本語
+   * 現在のカスタムタイトルがあれば返します。自動生成の起動処理など、生成を試す前にタイトルが設定済みか知りたい呼び出し元向けの、読み取り専用の取得処理です。
    */
   getCurrentCustomTitle(): string | undefined {
     return this.currentCustomTitle;
@@ -1535,6 +1715,9 @@ export class ChatRecordingService {
   /**
    * Returns the source of the current custom title, or `undefined` when no
    * title is set.
+   *
+   * 日本語
+   * 現在のカスタムタイトルの出所を返します。タイトルが未設定なら undefined です。
    */
   getCurrentTitleSource(): TitleSource | undefined {
     return this.currentTitleSource;
@@ -1542,6 +1725,9 @@ export class ChatRecordingService {
 
   /**
    * Returns the session ID.
+   *
+   * 日本語
+   * セッション ID を返します。
    * @returns The session ID.
    */
   private getSessionId(): string {
@@ -1560,11 +1746,14 @@ export class ChatRecordingService {
       this.chatsDirEnsured = true;
     } catch {
       // The file creation below reports the actionable error.
+      //
+      // 日本語
+      // 対処方法が分かるエラーは、後続のファイル作成処理で報告します。
     }
     return chatsDir;
   }
 
-  /** Resolve the existing local transcript without initializing a writer. */
+  /** Resolve the existing local transcript without initializing a writer. （書き込み処理を初期化せず、すでにあるローカルの会話記録を解決します。） */
   async getExistingTranscriptPath(): Promise<string | undefined> {
     try {
       const sessionId = this.getSessionId();
@@ -1584,6 +1773,10 @@ export class ChatRecordingService {
       const filename = `${sessionId}.jsonl`;
       // An exact grep glob must remain a literal basename, even if an SDK
       // caller bypassed CLI session ID validation.
+      //
+      // 日本語
+      // grep で完全一致を探すときは、glob に渡すファイル名をリテラルのベース名に保ちます。
+      // SDK の呼び出し元から渡された ID にも、同じ制約を適用します。
       if (
         !/^[a-zA-Z0-9._-]+$/.test(sessionId) ||
         path.basename(filename) !== filename
@@ -1613,6 +1806,9 @@ export class ChatRecordingService {
         : undefined;
     } catch {
       // The hint is optional; a missing or unreadable transcript is no error.
+      //
+      // 日本語
+      // ヒントは任意です。会話記録が存在しない、または読めない場合もエラーにはなりません。
       return undefined;
     }
   }
@@ -1638,6 +1834,10 @@ export class ChatRecordingService {
     const { filePath, value } = this.captureLegacyArchiveGeneration();
     // The async writer validates the archive epoch before writing. Only
     // creation needs the lock here; an existing file needs no mutation.
+    //
+    // 日本語
+    // 非同期の書き込み処理は、書く前にアーカイブの世代を検証します。
+    // ここでは作成だけにロックが必要で、既存のファイルは変更する必要がありません。
     if (!fs.existsSync(filePath)) {
       try {
         withSessionArchiveWriteLockSync(filePath, () => {
@@ -1652,6 +1852,11 @@ export class ChatRecordingService {
         // Another writer is initializing, or maintenance is in progress.
         // Defer the create to the queued write's async lock instead of
         // dropping the first record on otherwise healthy contention.
+        //
+        // 日本語
+        // 別の書き込み処理が初期化中か、メンテナンスが進行しています。
+        // 健全な競合で最初の記録を捨てないよう、
+        // キューに入った書き込みが非同期でロックを取得するまで作成を延期します。
         return filePath;
       }
     }
@@ -1680,6 +1885,9 @@ export class ChatRecordingService {
       );
     }
     // A Config storage rotation may have happened while this write queued.
+    //
+    // 日本語
+    // 書き込みが待機している間に、Config の保存先が切り替わった可能性があります。
     if (this.legacyArchiveGeneration?.filePath === filePath) {
       this.cachedConversationFile = filePath;
     }
@@ -2080,6 +2288,11 @@ export class ChatRecordingService {
     // Existing non-empty transcript with a persisted sidecar (e.g. resumed
     // session or after reader self-healing): carry forward the sidecar's bloom
     // and verified prefix hash only when it matches the exact pre-append file.
+    //
+    // 日本語
+    // 再開したセッションや読み取り側の自己修復の後など、空でない会話記録と永続化済みの補助ファイルがある場合は、
+    // 補助ファイルのブルームフィルターと検証済みの接頭ハッシュを引き継げます。
+    // 追記直前のファイルに完全に一致する場合だけ引き継ぎます。
     return this.adoptSidecarPrefixStateAsync(
       transcriptPath,
       sidecarPath,
@@ -2189,6 +2402,11 @@ export class ChatRecordingService {
     // Rewind records are append-only: every earlier physical record remains in
     // the file and in the filter, so keep the bloom + hash across rewind and
     // record the rewind record's own UUID as well.
+    //
+    // 日本語
+    // 巻き戻しも記録を追記する操作です。それより前の実際の記録は全てファイルとフィルターに残るので、
+    // 巻き戻しをまたいでブルームフィルターとハッシュを保持し、
+    // 巻き戻しを記録する項目自身の UUID も追加します。
     if (!this.prefixUuidBloom || this.prefixUuidBloomPath === undefined) return;
     let postStats: fs.Stats;
     try {
@@ -2282,6 +2500,13 @@ export class ChatRecordingService {
       // mid-turn list read healed at S0 and assistant output grew the file
       // before this prompt), avoiding repeated full-prefix re-hashing or
       // clobbering tail-extension state with a prefix-less checkpoint.
+      //
+      // 日本語
+      // 書き込み処理にファイルの先頭部分の検証情報がない場合は、
+      // 読み取り側が修復し、先頭部分の有効な状態を保持する補助ファイルから同期します。
+      // たとえばターンの途中に一覧を読み、S0 時点の状態を修復した後、今回のプロンプトまでにアシスタントの出力がファイルを伸ばした場合です。
+      // 先頭部分全体を何度もハッシュ化したり、
+      // 先頭情報のないチェックポイントで末尾を追加するための状態を上書きしたりせずに済みます。
       if (prefixSha256 === undefined) {
         const existing = await readSessionPromptTimeSidecarAsync(sidecarPath);
         if (
@@ -2335,6 +2560,9 @@ export class ChatRecordingService {
       }
     } catch {
       // Best-effort: a missing sidecar must never fail transcript recording.
+      //
+      // 日本語
+      // 補助ファイルがなくても、会話記録の書き込みは続けます。
     }
   }
 
@@ -2343,6 +2571,9 @@ export class ChatRecordingService {
    * transcript can be rebuilt without its first records (the writer recreates
    * a missing file on the next append), and the list otherwise degrades to a
    * bare session id. Managed logs own their metadata and are skipped.
+   *
+   * 日本語
+   * セッション一覧の表示名を、会話記録の先頭から独立して保持します。会話記録がなくなると、次に追記する際に書き込み処理が作り直すので、最初の記録が入っていない場合があります。その場合でも、一覧をセッション ID だけの表示に戻さずに済みます。Managed のログは独自のメタデータを持つので対象外です。
    */
   private persistListTitle(
     displayName: string,
@@ -2358,6 +2589,9 @@ export class ChatRecordingService {
       );
     } catch {
       // Best-effort: a missing sidecar must never fail a rename.
+      //
+      // 日本語
+      // 補助ファイルがなくても、名前の変更は続けます。
     }
   }
 
@@ -2367,12 +2601,19 @@ export class ChatRecordingService {
   ): StrictRecordAppendOptions['afterWrite'] {
     // The projected restore carries no record stream, so a later prompt
     // cannot stand in for the original prompt when the transcript loses its head.
+    //
+    // 日本語
+    // 整形済みの復元データは記録のストリームを持たないので、
+    // 会話記録の先頭を失っていても、後から届くプロンプトを元の最初のプロンプトの代わりにはできません。
     if (this.managedSink || this.firstPromptUnknown) return undefined;
     const text = firstPromptLabelText(record);
     if (!text) return undefined;
     const project = (filePath?: string) => {
       const sidecarPath = this.titleSidecarPath(filePath);
       // An earlier prompt or an explicit title always wins.
+      //
+      // 日本語
+      // 以前のプロンプトから決まった表示名か、明示的なタイトルを常に優先します。
       if (readSessionTitleSidecar(sidecarPath)) return;
       writeSessionTitleSidecar(
         sidecarPath,
@@ -2382,6 +2623,9 @@ export class ChatRecordingService {
     };
     try {
       // An already published title requires no lock or write.
+      //
+      // 日本語
+      // タイトルがすでに公開済みなら、ロック取得も書き込みも不要です。
       if (
         readSessionTitleSidecar(this.titleSidecarPath(legacyConversationFile))
       ) {
@@ -2389,7 +2633,7 @@ export class ChatRecordingService {
       }
       if (this.pendingPromptTitleProjections === 0) {
         if (!legacyConversationFile) {
-          project(); // The active writer already owns the long-lived lease.
+          project(); // The active writer already owns the long-lived lease.（稼働中の書き込み処理が、すでに長期間のリースを保持しています。）
           return undefined;
         }
         const generation = this.legacyArchiveGeneration?.value;
@@ -2406,15 +2650,25 @@ export class ChatRecordingService {
       }
     } catch {
       // A busy or unwritable sidecar must never drop a transcript record.
+      //
+      // 日本語
+      // 補助ファイルが使用中でも書き込めなくても、会話の記録は破棄しません。
     }
     // The queued append retries under the same lock. A later prompt cannot
     // bypass a deferred one and take the label first.
+    //
+    // 日本語
+    // キューの追記処理が同じロックの下で再試行します。
+    // 後から届いたプロンプトは保留中のものを追い越して表示名を取れません。
     this.pendingPromptTitleProjections++;
     return (filePath) => {
       try {
         project(filePath);
       } catch {
         // Best effort: the transcript is still authoritative.
+        //
+        // 日本語
+        // 補助ファイルへの書き込みが失敗しても、正式な情報は会話記録にあります。
       } finally {
         this.pendingPromptTitleProjections--;
       }
@@ -2426,6 +2680,9 @@ export class ChatRecordingService {
    * this, sessions created before the sidecar existed (or before the current
    * writer attached) would only gain one on their next prompt, which a resumed
    * session never gets because the first prompt is already in its history.
+   *
+   * 日本語
+   * 再開時に、解決済みの会話記録から一覧で使う表示名を復元します。これがなければ、補助ファイルの導入前や現在の書き込み処理の取り付け前に作ったセッションは、次の最初のプロンプトまで補助ファイルを作りません。再開したセッションの履歴には最初のプロンプトがすでにあるので、その機会は訪れません。
    */
   private seedTitleSidecar(promptDisplayText?: string): void {
     if (this.managedSink || (!this.currentCustomTitle && !promptDisplayText)) {
@@ -2449,6 +2706,9 @@ export class ChatRecordingService {
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'ELOCKED') throw error;
         // Do not let the next prompt take the label before this resume seed.
+        //
+        // 日本語
+        // 次のプロンプトが、再開時の初期値より先に表示名を決めないようにします。
         this.pendingPromptTitleProjections++;
         this.operationTail = this.operationTail.then(async () => {
           try {
@@ -2463,6 +2723,9 @@ export class ChatRecordingService {
             }
           } catch {
             // A failed seed does not break the resumed recorder.
+            //
+            // 日本語
+            // 初期値の保存に失敗しても、再開した記録処理を続けます。
           } finally {
             this.pendingPromptTitleProjections--;
           }
@@ -2470,6 +2733,9 @@ export class ChatRecordingService {
       }
     } catch {
       // Best-effort: a missing sidecar is a label gap, not a resume failure.
+      //
+      // 日本語
+      // 補助ファイルがなければ表示名の情報が不足するだけで、再開は続けます。
     }
   }
 
@@ -2489,6 +2755,9 @@ export class ChatRecordingService {
       return;
     }
     // An explicit name already on disk outranks a prompt-derived guess.
+    //
+    // 日本語
+    // ディスクに明示的な名前がすでにあれば、プロンプトからの推定より優先します。
     if (existing && existing.source !== 'prompt') return;
     const prompt = promptDisplayText?.trim();
     if (!prompt) return;
@@ -2533,6 +2802,10 @@ export class ChatRecordingService {
     this.rebuildTurnBoundaries(sessionData.conversation.messages);
     // Tracked separately from `userDisplayTextsForTitle`: that buffer keeps
     // only the newest 20 prompts, so its head is not the session's first turn.
+    //
+    // 日本語
+    // userDisplayTextsForTitle とは別に追跡します。
+    // そちらは新しい 20 件のプロンプトだけを保持し、先頭がセッションの最初のターンとは限りません。
     let firstPromptText: string | undefined;
     for (const record of sessionData.conversation.messages) {
       if (record.type === 'user' && record.subtype === undefined) {
@@ -2596,6 +2869,10 @@ export class ChatRecordingService {
     }
     // A prompt sent as the person's words reads as theirs to the model too,
     // and its bare text would also match a prompt the person typed alike.
+    //
+    // 日本語
+    // ユーザー自身の発言として送ったプロンプトは、モデルにもユーザー本人の言葉として見えます。
+    // 本文は、同じ内容をユーザーが直接入力した場合とも一致します。
     const key =
       record.provenance === 'mod_prompt' &&
       !(record.systemPayload as UserPromptRecordPayload | undefined)?.asUser
@@ -2603,9 +2880,15 @@ export class ChatRecordingService {
         : undefined;
     if (key?.trim()) {
       // A key submitted again is the newest, so it is evicted last.
+      //
+      // 日本語
+      // 再度送ったキーは最も新しいキーとして扱い、削除する順では最後になります。
       this.modPromptKeysForTitle.delete(key);
       this.modPromptKeysForTitle.add(key);
       // Only recent messages reach a title.
+      //
+      // 日本語
+      // タイトルの生成に使うのは最近のメッセージだけです。
       if (this.modPromptKeysForTitle.size > MAX_TITLE_USER_DISPLAY_TEXTS) {
         const [oldest] = this.modPromptKeysForTitle;
         this.modPromptKeysForTitle.delete(oldest!);
@@ -2617,6 +2900,11 @@ export class ChatRecordingService {
     // A projection only exists for a transcript that is already on disk, so
     // the first prompt (if any) predates this recorder. No record stream is
     // carried here, so the seed cannot recover it.
+    //
+    // 日本語
+    // 整形済みの再開データがあるのは、会話記録がすでにディスクにある場合だけなので、
+    // 最初のプロンプトがあれば、この記録処理より前のものです。
+    // この経路では記録のストリームを受け取らず、初期値を復元できません。
     this.firstPromptUnknown = true;
     this.clearPrefixUuidBloom();
     this.lastRecordUuid = state.lastCompletedUuid;
@@ -2683,6 +2971,9 @@ export class ChatRecordingService {
 
   /**
    * Creates base fields for a ChatRecord.
+   *
+   * 日本語
+   * ChatRecord の基本フィールドを作ります。
    */
   private createBaseRecord(
     type: ChatRecord['type'],
@@ -2793,16 +3084,22 @@ export class ChatRecordingService {
   /**
    * Set for a Managed session: its records go to the authority's record sink
    * instead of straight into the transcript.
+   *
+   * 日本語
+   * Managed セッションに設定します。その記録は会話記録ファイルへ直接書かず、管理主体の記録先へ渡します。
    */
   private managedSink?: ManagedSessionRecordWriter;
 
-  /** The Managed log's size when the recorder last measured its growth. */
+  /** The Managed log's size when the recorder last measured its growth. （記録処理が増加量を最後に測ったときの Managed ログのサイズです。） */
   private managedLogSizeSeen = 0;
 
   /**
    * Routes every record of a Managed session through its authority. Bound
    * before activation, so no record of the session reaches the transcript
    * directly.
+   *
+   * 日本語
+   * Managed セッションの全記録を管理主体経由で書き込みます。セッションを有効にする前に接続するため、直接会話記録へ書く項目はありません。
    */
   bindManagedSink(sink: ManagedSessionRecordWriter): void {
     if (
@@ -2820,6 +3117,9 @@ export class ChatRecordingService {
    * Whether a Managed session must refuse the record. The refusal happens
    * before the record is queued: a failed write would stop the recorder for
    * the rest of the session.
+   *
+   * 日本語
+   * Managed セッションで記録を拒否すべきかどうかです。キューに入れる前に拒否します。書き込みが失敗すると、そのセッションの残りの記録が停止するためです。
    */
   private refusesManagedRecord(record: ChatRecord): boolean {
     return this.managedSink !== undefined && !this.managedSink.canCarry(record);
@@ -2843,6 +3143,10 @@ export class ChatRecordingService {
         if (managedSink) {
           // The authority appends through the same lease; writing the record
           // here as well would leave a raw line in the Managed Session log.
+          //
+          // 日本語
+          // 管理主体は同じリースを使って追記します。
+          // ここでも記録を書くと、Managed Session のログに形式外の行が残ります。
           this.clearPrefixUuidBloom();
           await managedSink.write(record);
         } else if (lease) {
@@ -2919,6 +3223,9 @@ export class ChatRecordingService {
    * Fire-and-forget: queues a JSONL write on the internal operation tail.
    * A failed write permanently degrades this recorder; already-queued
    * descendants are skipped and later fire-and-forget calls become no-ops.
+   *
+   * 日本語
+   * 完了を待たず、内部の処理順に従って JSONL の書き込みをキューへ入れます。書き込みに失敗するとこの記録処理は以降も機能が制限され、キューにある後続項目は飛ばし、その後の非同期の書き込み要求も実行しません。
    */
   private appendRecord(
     record: ChatRecord,
@@ -3003,6 +3310,11 @@ export class ChatRecordingService {
     // Keep anchor accounting in logical queue order, matching appendRecord.
     // Once accepted, a failed write permanently stops this recorder, so no
     // rollback of this bookkeeping is needed on rejection.
+    //
+    // 日本語
+    // appendRecord に合わせ、論理上のキューの順番で、末尾に再記録する位置の集計を更新します。
+    // 受け付けた書き込みが失敗するとこの記録処理は以降も停止するため、
+    // 拒否時にこの集計を巻き戻す必要はありません。
     this.updateMetadataAnchorTracking(record);
 
     await pendingWrite;
@@ -3019,6 +3331,11 @@ export class ChatRecordingService {
       // Side artifacts keep updateActiveTail=false, but still move behind the
       // reserved checkpoint so they cannot become siblings of the completed
       // turn and invalidate the active transcript topology.
+      //
+      // 日本語
+      // 補助的な成果物は updateActiveTail=false のままでも、予約したチェックポイントの後ろへ移します。
+      // 完了したターンと同じ親にぶら下がると、
+      // 現行の会話記録の構造が壊れるためです。
       intent.record.parentUuid = this.lastRecordUuid;
       if (intent.resolve && intent.reject) {
         void this.appendRecordStrict(intent.record, intent.options).then(
@@ -3054,6 +3371,13 @@ export class ChatRecordingService {
    *
    * A Managed session only resets its anchor counters here;
    * {@link anchorManagedMetadata} measures its log once each record lands.
+   *
+   * 日本語
+   * タイトルと作成元のメタデータを、読み取り側が末尾から調べる範囲内に保ちます。各メタデータ記録から受け付けたバイト数を数え、範囲を外れる前にそれぞれ末尾へ追記します。
+   * 各メタデータの下位種別は、その種別のカウンターだけをリセットします。それ以外の記録では、現在有効か保留中のメタデータのカウンターに、シリアライズしたサイズを加えます。閾値に達したらファイル末尾に再び記録します。
+   * 実際の jsonl.writeLine と同じ JSON.stringify でサイズを推定します。記録ごとに一回シリアライズが増えますが、appendRecord はすでに負荷が桁違いに大きい非同期の書き込みを行います。
+   * バイト数には Buffer.byteLength(..., 'utf8') を使います。String.length は UTF-16 のコード単位を数えますが、jsonl.writeLine は UTF-8 を出力し、日中韓の文字や絵文字は .length が示す値の 2～3 倍のバイト数になる場合があります。過小に数えると、閾値に達する前に、ディスク上で最後の記録からの距離が末尾 64 KB の範囲を超えます。
+   * Managed セッションでは、ここではカウンターのリセットだけを行います。各記録が確定した後に anchorManagedMetadata でログを測ります。
    */
   private updateMetadataAnchorTracking(record: ChatRecord): void {
     const isTitleAnchor =
@@ -3081,6 +3405,10 @@ export class ChatRecordingService {
     } catch {
       // Anchor bookkeeping must not change the writer's success contract.
       // The real serializer will surface the failure through writeChain.
+      //
+      // 日本語
+      // メタデータを末尾に維持するための集計処理は、書き込みの成功条件を変えてはいけません。
+      // 実際のシリアライズで失敗した場合は、writeChain が報告します。
       return;
     }
     const bytes = Buffer.byteLength(serializedRecord, 'utf8') + 1;
@@ -3116,6 +3444,9 @@ export class ChatRecordingService {
    * queued later, and a flush waits for it. Growth of records that were queued
    * before an anchor still counts against that anchor, so a re-anchor comes
    * early rather than late.
+   *
+   * 日本語
+   * Managed セッションのタイトルと作成元を、読み取り側が調べる範囲内に保ちます。読み取り側は Legacy の会話記録と同じ範囲を調べますが、記録自身のサイズだけではログの増加量が分かりません。記録はトランザクション用の記録に包んで確定し、内容はリソースに入ります。アクティベーションの更新も記録の合間に追記します。そのため、記録を確定した後にログの増加量を測り、必要なら同じキューの書き込みの中で、その記録の直後にメタデータを追記します。後続のキューの項目より先に確定し、書き出しの待機対象にもなります。メタデータより前にキューに入れた記録による増加量も数えるため、再追記は遅くならず、早めに実行されます。
    */
   private async anchorManagedMetadata(
     sink: ManagedSessionRecordWriter,
@@ -3145,11 +3476,17 @@ export class ChatRecordingService {
     }
     for (const anchor of anchors) {
       // Its parent is the last record in the log, not the last one queued.
+      //
+      // 日本語
+      // 親はログに書いた最後の記録です。キューに入れた最後の記録とは限りません。
       anchor.parentUuid = this.lastPersistedRecordUuid;
       try {
         await sink.write(anchor);
       } catch (error) {
         // The record before it was committed; only later writes fail.
+        //
+        // 日本語
+        // 直前の記録は確定済みです。失敗するのは後続の書き込みだけです。
         this.enterWriteFailure(error, anchor.sessionId);
         return;
       }
@@ -3181,6 +3518,9 @@ export class ChatRecordingService {
    * mid-session (every 32KB of other writes) so the picker's
    * tail-window scan never has to fall back to
    * scanning the middle of the file.
+   *
+   * 日本語
+   * メモリにキャッシュしたタイトルから新しい custom_title をファイルの末尾に追記します。finalize と同じ記録形式を使い、セッション中には他の書き込みが 32 KB 増えるたびに呼びます。セッション選択画面は末尾からの読み取りで見つけられ、ファイルの途中まで探す必要がありません。
    */
   private reanchorTitle(): void {
     if (
@@ -3202,6 +3542,13 @@ export class ChatRecordingService {
       // and turns a transient I/O issue into an unbounded retry storm.
       // Skipping a single anchor write is the right tradeoff — finalize()
       // will re-emit one on the next lifecycle event.
+      //
+      // 日本語
+      // 失敗してもカウンターをリセットします。
+      // 閾値以上のまま残すと、以降すべての appendRecord が reanchorTitle を呼び、
+      // 一時的な入出力の問題で再試行が際限なく続きます。
+      // 一回の追記を省いても、次のライフサイクルの切り替えで
+      // finalize() が再びメタデータを追記します。
       this.bytesSinceTitleAnchor = 0;
       debugLogger.error('Error re-anchoring custom title:', error);
     }
@@ -3259,6 +3606,9 @@ export class ChatRecordingService {
   /**
    * Awaits all queued async writes. Call before process exit / session
    * teardown to ensure no records are dropped.
+   *
+   * 日本語
+   * キューに入っている非同期の書き込みすべてを待ちます。プロセスの終了やセッションの片付け前に呼び、記録が失われないようにします。
    */
   async flush(): Promise<void> {
     await this.operationTail;
@@ -3295,6 +3645,11 @@ export class ChatRecordingService {
       // Same order as daemon archive: lifetime ownership before the short
       // pathname guard. A stale legacy recorder cannot regain authority by
       // taking a lease for a restored transcript.
+      //
+      // 日本語
+      // デーモンのアーカイブと同じ順序で、短時間のパス名の保護より先に
+      // セッション全体の書き込み権を確保します。
+      // 復元された会話記録に対し、古い Legacy の記録処理が再び書き込み権を得ることを防ぎます。
       const lock = await acquireSessionArchiveWriteLock(transcriptPath);
       try {
         lock.assertHeld();
@@ -3416,6 +3771,11 @@ export class ChatRecordingService {
       // A Managed log holds wrapper records; the records a reader sees come
       // from its projection, and the active chain is rebuilt from them the
       // same way as from a transcript.
+      //
+      // 日本語
+      // Managed ログは実際の記録を包む項目を保持します。
+      // 読み取り側が扱う記録はログを変換した結果から取得し、
+      // その記録から、会話記録と同じ方法で現行の連鎖を再構築します。
       return prepareTranscriptRecords(await this.managedSink.project())
         .records as ChatRecord[];
     }
@@ -3530,6 +3890,14 @@ export class ChatRecordingService {
       // release-then-throw normal-close path below, it retains the active lock
       // so write ownership stays unambiguous until an external writer fence
       // recovers it.
+      //
+      // 日本語
+      // 引き継ぎの最後の書き込みを永続化できなかった場合は、安全側に倒して
+      // 封印と解放の両方を見送ります。永続化の証明がそろわず、
+      // 後継の書き込み処理に永続化していない記録を引き継ぐ可能性があるためです。
+      // 後続の通常終了では解放してから例外にしますが、この場合は稼働中のロックを保持します。
+      // 外部の処理が書き込み権を無効化して復旧するまで、
+      // 書き込みを担当する処理を一意に保ちます。
       this.state = 'integrity_failed';
       throw flushFailure;
     }
@@ -3547,10 +3915,26 @@ export class ChatRecordingService {
         // reads them, however far renewals moved the log since the last one.
         // A failed write does not skip them: an anchor the authority cannot
         // take fails on its own, and the seal below still follows.
+        //
+        // 日本語
+        // Managed ログを閉じる際は封印します。
+        // ロックを外して任意の書き込みを受け付ける状態にせず、管理主体が
+        // 確定した位置を固定します。コミットのマーカーがない記録は確定した範囲に入らないので、
+        // 書き込みに失敗した後も位置は正確です。
+        //
+        // 必要なメタデータを先に追記します。引き継ぎなどで finalize() を呼ばずに閉じても、
+        // タイトルと作成元をセッション一覧が読む範囲に残します。
+        // 最後の追記以降にアクティベーションの更新でログがどれだけ伸びても同じです。
+        // 書き込みに失敗した場合もこの処理を試します。管理主体がメタデータを受け付けなければ
+        // その追記だけが失敗し、後続の封印は行います。
         await this.anchorManagedMetadata(managedSink);
         try {
           // After the last record and before the seal: the authority refuses
           // a record that names a stopped activation.
+          //
+          // 日本語
+          // 最後の記録と封印の間に行います。
+          // 停止済みのアクティベーションを指定した記録は、管理主体が拒否するためです。
           await managedSink.stopAdvancing();
         } catch (error) {
           stopFailure = error;
@@ -3589,6 +3973,9 @@ export class ChatRecordingService {
    * rotates the shared Config to a new session id. Called on the outgoing
    * recorder at rotation time; a lease binding already owns the identity and
    * is never overridden.
+   *
+   * 日本語
+   * この記録処理に指定のセッションの識別情報を固定します。Config.startNewSession() が共有 Config を新しいセッション ID へ切り替えた後でも、遅れて行う書き込みは元のセッションの会話記録を対象にします。切り替え時に、離れる側の記録処理で呼び出します。リースで識別情報をすでに固定していれば、上書きしません。
    */
   pinSessionIdentity(sessionId: string): void {
     if (this.binding === undefined) {
@@ -3701,6 +4088,9 @@ export class ChatRecordingService {
    * Config after goal restore, so sessions journaled before the sidecar
    * existed gain a marker on their next load. Managed logs own their
    * metadata and are skipped.
+   *
+   * 日本語
+   * サイドバーのゴールの印を、稼働中のセッションだけを対象にする Goals の一覧から独立させます。セッションのカタログはディスクから補助ファイルを読むため、読み込んでいないセッションやアーカイブ済みセッションも印を表示できます。会話記録を正式な情報として保ち、補助ファイルに失敗した場合は次の状態変化や読み込みまで印の更新を待ちます。PR のバッジと同じ遅延を許容します。状態が変わるたびにジャーナルのフックから呼び、ゴールを復元した後にも Config が一度呼びます。補助ファイルの導入前に記録したセッションも、次に読み込む際に印を設定します。Managed ログは独自のメタデータを持つため、対象外です。
    */
   refreshGoalProjection(goal: GoalRecord | null): void {
     if (this.managedSink) return;
@@ -3727,6 +4117,9 @@ export class ChatRecordingService {
    * Clears cached filesystem paths after Config swaps to a new working
    * directory. The recorder keeps session state, but future appends must
    * resolve the JSONL path through the updated Config.storage.
+   *
+   * 日本語
+   * Config が新しい作業ディレクトリへ切り替わった後、キャッシュしたファイルシステムのパスを消去します。記録処理はセッションの状態を保持しますが、以降の追記では更新後の Config.storage を使って JSONL のパスを解決します。
    */
   resetStoragePaths(): void {
     if (this.writerLeaseRequired && this.state === 'active') {
@@ -3750,6 +4143,10 @@ export class ChatRecordingService {
    * Records a user message.
    * Queues the write immediately on the serialized async writer.
    *
+   *
+   * 日本語
+   * ユーザーメッセージを記録し、直列化した非同期の書き込み処理へすぐに入れます。
+   * message は API と同じ生の PartListUnion です。goalContext はこのメッセージを所有するゴールとターンを表します。promptPayload はユーザーが書いた表示用テキストとフックのコンテキストの由来を持ちます。promptId はこのターンの API の履歴項目と共有する ID、daemonPromptId はデーモンへ再送する通信上の ID です。
    * @param message The raw PartListUnion object as used with the API
    * @param goalContext Goal identity and turn that own this message
    * @param promptPayload User-authored display text and hook-context provenance
@@ -3778,6 +4175,10 @@ export class ChatRecordingService {
       };
       // Advance rewind associations only after the record is built, so a
       // rejected message cannot skew the projection.
+      //
+      // 日本語
+      // 巻き戻しに使う対応付けを進めるのは、記録の構築が終わってからです。
+      // 拒否したメッセージを反映して、整形した履歴がずれないようにします。
       this.trackTitleText(record);
       const turnId = getRecordRewindId(record);
       this.turnParentUuids.push(
@@ -3798,12 +4199,12 @@ export class ChatRecordingService {
     return this.userDisplayTextsForTitle;
   }
 
-  /** The keys of the messages the Mods submitted, which a title leaves out. */
+  /** The keys of the messages the Mods submitted, which a title leaves out. （Mod が送ったメッセージのキーです。タイトルの生成には使いません。） */
   getModPromptKeysForTitle(): ReadonlySet<string> {
     return this.modPromptKeysForTitle;
   }
 
-  /** User turns in the active transcript: the boundaries `/rewind` uses. */
+  /** User turns in the active transcript: the boundaries `/rewind` uses. （現行の会話記録のユーザーターンです。/rewind が境界として使います。） */
   getUserTurnCount(): number {
     return this.turnParentUuids.length;
   }
@@ -3844,6 +4245,10 @@ export class ChatRecordingService {
    * The model sees these as extra user-role parts in the same API Content as
    * tool results. Keeping a distinct subtype lets resume reconstruct that shape
    * instead of replaying consecutive user-role entries.
+   *
+   * 日本語
+   * ツール結果を送っている間に取り出したユーザーメッセージを記録します。
+   * モデルには、ツール結果と同じ API の Content 内にある追加のユーザーロールの要素として届きます。個別の下位種別を保持することで、再開時にユーザーロールの項目を続けて再生せず、同じ形式を再構築できます。
    */
   recordMidTurnUserMessage(
     message: PartListUnion,
@@ -3873,6 +4278,9 @@ export class ChatRecordingService {
    * Records a cron-fired prompt.
    * Stored as a user-role message with subtype 'cron' so the UI
    * restores it as a notification item instead of a user turn.
+   *
+   * 日本語
+   * cron が起動したプロンプトを記録します。ユーザーロールで subtype 'cron' として保存し、UI ではユーザーターンではなく通知項目として復元します。
    */
   recordCronPrompt(
     message: PartListUnion,
@@ -3912,6 +4320,10 @@ export class ChatRecordingService {
    * send; copies persisted before the turn runs leave it unset so session
    * recovery can still trim them. See `ChatRecord.deliveredTurn` for what the
    * stamp does and does not guarantee.
+   *
+   * 日本語
+   * バックグラウンドエージェントの通知を記録します。ユーザーロールで subtype 'notification' として保存し、UI ではユーザーターンではなく情報項目として復元します。
+   * client.ts の送信経路が受け付けて送信へ進んだ通知ターンのユーザー項目にだけ、deliveredTurn を true に設定します。ターンの実行より前に保存したコピーは未設定のままにし、セッション復旧で除けるようにします。この印が意味する範囲は ChatRecord.deliveredTurn を参照してください。
    */
   recordNotification(
     message: PartListUnion,
@@ -3936,6 +4348,9 @@ export class ChatRecordingService {
    * Durably records a daemon-delivered notification before its sender is
    * acknowledged. Unlike the ordinary in-process notification path, this
    * rejects when the writer is unavailable or the append fails.
+   *
+   * 日本語
+   * デーモンが届ける通知を、送信元へ受領を返す前に永続化します。通常のプロセス内の通知経路と異なり、書き込み処理が利用できないか、追記に失敗した場合は拒否します。
    */
   async recordNotificationStrict(
     message: PartListUnion,
@@ -3974,6 +4389,12 @@ export class ChatRecordingService {
    * in place on purpose and propagates to the caller, which reports the
    * feature as not supported in managed sessions.
    * TODO(multi-agent): add a managed mapping if managed sessions need agents.
+   *
+   * 日本語
+   * デーモンが ACP の子プロセスに書くよう求めたセッションのマルチエージェント記録（agent_mention または agent_message）を永続化します。エージェントの読み取りカーソルの基準となる uuid と記録自身の時刻を返します。リアルタイムの更新から、再生時と同じ情報を届けるためです。
+   * type: 'user' として書き、次のターンでメインのモデルが入力として読みます。再開時は appendApiHistoryRecord で復元します。新しいターンは始めず、下位種別のないユーザー記録だけが対象の自動タイトルにも使わず、送信前の通知として切り詰めることもありません。
+   * recordKey ごとに冪等です。externalRecordKey を記録に永続化するため、再起動後も再送を受けると既存の記録を created: false で返します。findExternalAgentRecord を参照してください。
+   * Managed セッションの ManagedSessionRecordSink.canCarry にはこれらの下位種別の変換規則がありません。appendRecordStrict はキューに入れる前に ManagedSessionRecordRefusedError を投げます。この拒否は意図して維持しており、呼び出し元は Managed セッションで機能が利用できないと報告します。Managed セッションでエージェントが必要になった場合は変換規則を追加します。
    */
   async recordExternalAgentRecordStrict(
     input:
@@ -4014,10 +4435,16 @@ export class ChatRecordingService {
         : {}),
     };
     // Not part of any background notification turn.
+    //
+    // 日本語
+    // バックグラウンド通知のターンには属しません。
     delete record.backgroundTurn;
     await this.appendRecordStrict(record);
     const ref = { uuid: record.uuid, timestamp: record.timestamp };
     // A rebuilt index (generation moved) reads this record from disk instead.
+    //
+    // 日本語
+    // 世代が進んでインデックスを再構築した場合は、この記録をディスクから読みます。
     if (generation === this.externalRecordIndexGeneration) {
       this.externalRecordIndex?.set(input.recordKey, ref);
     }
@@ -4029,6 +4456,9 @@ export class ChatRecordingService {
    * The first call reads the transcript once (`readActiveTranscriptChain`);
    * later calls are answered from memory. Throws when that read fails, so a
    * caller never mistakes an unreadable transcript for a missing record.
+   *
+   * 日本語
+   * 現行の連鎖で recordKey 用に書いた外部記録があれば返します。初回は readActiveTranscriptChain で会話記録を一度読み、以降はメモリから返します。読み込みに失敗した場合は例外を投げるため、読めない会話記録を、記録がないものと呼び出し元が取り違えません。
    */
   async findExternalAgentRecord(
     recordKey: string,
@@ -4048,6 +4478,10 @@ export class ChatRecordingService {
       const index = new Map<string, ExternalAgentRecordRef>();
       // Nothing persisted yet (a fresh session, whose transcript cannot be
       // loaded at all), or a Managed log, which refuses these records anyway.
+      //
+      // 日本語
+      // まだ何も永続化していない新規セッションでは会話記録自体を読み込めません。
+      // Managed ログでも同様です。そちらではこの種類の記録を拒否します。
       if (this.lastPersistedRecordUuid !== null && !this.managedSink) {
         for (const record of await this.readActiveTranscriptChain()) {
           if (
@@ -4075,6 +4509,9 @@ export class ChatRecordingService {
       },
       () => {
         // Retried on the next call.
+        //
+        // 日本語
+        // 次に呼び出したときに再試行します。
         if (this.externalRecordIndexLoad === load) {
           this.externalRecordIndexLoad = undefined;
         }
@@ -4146,6 +4583,10 @@ export class ChatRecordingService {
    * One entry, not a map: the Goal runtime holds a single permit at a time, so
    * a record stamped with a different turn id means the previous turn is over
    * and its total was either already taken or is no longer wanted.
+   *
+   * 日本語
+   * 現在実行中のゴールのターンに計上したトークンです。
+   * マップではなく一件だけ保持します。ゴールのランタイムは一度に一つの実行許可しか持たないので、別のターン ID の記録が来た時点で、それまでのターンは終わっています。その使用量は取り出し済みか、もう必要ありません。
    */
   private goalTurnSpend?: { turnId: string; tokens: number };
 
@@ -4172,6 +4613,10 @@ export class ChatRecordingService {
    * Answers zero for a turn that spent nothing, that was never opened, or
    * whose total has already been taken — a Goal with no model calls in a turn
    * bills nothing rather than guessing.
+   *
+   * 日本語
+   * turnId に計上したトークンを返し、同じターンを一度だけ数えるよう保持値を消費します。
+   * 何も使用しなかった、開始しなかった、または使用量を取り出し済みのターンには 0 を返します。モデル呼び出しがないターンの値を推測して計上しません。
    */
   takeGoalTurnTokens(turnId: string): number {
     if (this.goalTurnSpend?.turnId !== turnId) return 0;
@@ -4183,6 +4628,9 @@ export class ChatRecordingService {
   /**
    * Evidence-bearing tool results recorded in the Goal turn that is currently
    * open. Single entry for the same reason the spend is.
+   *
+   * 日本語
+   * 現在実行中のゴールのターンで、根拠にできるツール結果として記録したものです。トークン使用量と同じ理由で一件分だけ保持します。
    */
   private goalTurnToolResults?: { turnId: string; count: number };
 
@@ -4200,6 +4648,10 @@ export class ChatRecordingService {
    * `get_goal` and `update_goal` results are excluded: they are the Goal
    * runtime talking to itself, and a turn that only reads its own state is
    * exactly the idling this count exists to notice.
+   *
+   * 日本語
+   * turnId で記録した根拠にできるツール結果です。取り出すと消費し、同じターンを一度だけ数えます。
+   * get_goal と update_goal は、ゴールのランタイムが自身の状態をやり取りする結果なので除きます。自身の状態を読むだけで進まないターンを検出するための集計だからです。
    */
   takeGoalTurnToolResults(turnId: string): number {
     if (this.goalTurnToolResults?.turnId !== turnId) return 0;
@@ -4212,6 +4664,10 @@ export class ChatRecordingService {
    * Records an assistant turn with all available data.
    * Queues the write immediately on the serialized async writer.
    *
+   *
+   * 日本語
+   * 利用できる全データとともにアシスタントターンを記録します。直列化した非同期の書き込み処理へすぐに入れます。
+   * data.message はモデル応答の生の PartListUnion、data.model はモデル名、data.tokens はトークンの使用量、data.contextWindowSize はコンテキスト枠の大きさです。data.toolCallsMetadata は UI の復旧に使う補足付きのツール呼び出し情報です。
    * @param data.message The raw PartListUnion object from the model response
    * @param data.model The model name
    * @param data.tokens Token usage statistics
@@ -4290,6 +4746,12 @@ export class ChatRecordingService {
    *
    * Errors are swallowed. The title is best-effort and must never surface
    * as a user-visible error or interrupt recording.
+   *
+   * 日本語
+   * アシスタントターンの記録後、これまでの会話から短いセッションタイトルを生成します。完了を待たず、同じプロセスの同じセッションで高々一度、次の条件を満たす場合に試します。
+   * タイトルがまだ設定されていないことが必要です。手動の名前変更を上書きせず、セッション中に既存の自動タイトルを再生成する必要もありません。
+   * 高速モデルの設定が必要です。サービス自身も検査しますが、ここで確認すれば、生成できない場合のインポートや履歴の読み込みを省けます。
+   * 生成に失敗してもそのエラーは処理し、ユーザーに表示したり会話の記録を止めたりしません。
    */
   private maybeTriggerAutoTitle(): void {
     if (this.currentCustomTitle) return;
@@ -4300,6 +4762,11 @@ export class ChatRecordingService {
     // Opt-out env var — lets users silence auto-titling without having to
     // unset their fast model (which would break `/rename --auto`, recap,
     // compression, and other fast-model features).
+    //
+    // 日本語
+    // 環境変数で自動タイトルだけを無効にできます。
+    // 高速モデルの設定を消す必要がないので、/rename --auto、要約、
+    // 圧縮など、ほかの高速モデルの機能は使い続けられます。
     if (autoTitleDisabledByEnv()) return;
     // Headless/one-shot CLI flows (`qwen -p "…"`, cron, CI scripts) run a
     // single prompt and throw the session away. Spending fast-model tokens
@@ -4307,6 +4774,14 @@ export class ChatRecordingService {
     // Daemon (ACP) sessions are long-lived and user-resumable, so they
     // DO need auto-titles even though `isInteractive()` returns false
     // (the ACP child is spawned with pipe stdio, not a TTY).
+    //
+    // 日本語
+    // qwen -p "…"、cron、CI スクリプトなど、ヘッドレスまたは一回限りの CLI の処理は
+    // 一件のプロンプトを実行してセッションを破棄します。
+    // 誰も再開しないセッションのタイトルへ高速モデルのトークンを使わないよう、生成を省きます。
+    // デーモンの ACP セッションは長く続き、ユーザーが再開できます。
+    // そのため isInteractive() が false でも自動タイトルを付けます。
+    // ACP の子プロセスは TTY ではなくパイプの標準入出力で起動します。
     if (
       !this.config.isInteractive() &&
       !this.config.getExperimentalZedIntegration()
@@ -4332,6 +4807,10 @@ export class ChatRecordingService {
         if (controller.signal.aborted) return;
         // Any explicit title, including `/rename --auto`, wins over this
         // background attempt even while its durable write is still pending.
+        //
+        // 日本語
+        // /rename --auto を含む明示的なタイトル指定は、このバックグラウンドの試行より優先します。
+        // 永続化する書き込みが保留中でも同じです。
         if (this.currentCustomTitle) return;
         if (this.pendingExplicitTitleWrites > 0) return;
         if (this.writeFailure) return;
@@ -4339,6 +4818,12 @@ export class ChatRecordingService {
         // could have renamed (manually) since we started. Re-read the file's
         // latest title record before we append so we don't clobber it.
         // Cost is one 64KB tail read; happens once per successful generation.
+        //
+        // 日本語
+        // プロセスをまたぐ保護です。同じ JSONL へ書き込む別の CLI タブで、
+        // この試行を始めた後に手動で名前を変更している可能性があります。
+        // そのタイトルを上書きしないよう、追記する前にファイルの最新のタイトル記録を読み直します。
+        // 読み直しは末尾の 64 KB 一回で、生成に成功した場合にだけ行います。
         try {
           const sessionService = this.config.getSessionService();
           const onDisk = sessionService.getSessionTitleInfo(
@@ -4347,6 +4832,10 @@ export class ChatRecordingService {
           if (onDisk.source === 'manual') {
             // Sync in-memory state with what landed on disk so subsequent
             // turns don't retry against a stale cache.
+            //
+            // 日本語
+            // ディスクに書かれた値へメモリの状態を合わせ、
+            // 古いキャッシュを基に次のターンで再試行しないようにします。
             this.currentCustomTitle = onDisk.title;
             this.currentTitleSource = 'manual';
             return;
@@ -4354,6 +4843,10 @@ export class ChatRecordingService {
         } catch {
           // Best-effort — if the re-read fails for any reason, fall through
           // to the in-process check (which already passed) and proceed.
+          //
+          // 日本語
+          // 何らかの理由で読み直しに失敗した場合は、その失敗を許容します。
+          // すでに通過したプロセス内の検査を根拠に続行します。
         }
         if (controller.signal.aborted) return;
         if (this.currentCustomTitle) return;
@@ -4364,6 +4857,11 @@ export class ChatRecordingService {
         // Don't permanently disable: transient failures (network blips, rate
         // limits, bad UTF-16 in one turn's history) should still allow a
         // later turn to retry. The attempt cap bounds total waste.
+        //
+        // 日本語
+        // 一時的なネットワーク障害やレート制限、あるターンの履歴にある不正な UTF-16 で
+        // 失敗しても、以降の生成は無効にしません。
+        // 後のターンで再試行でき、全体の試行回数は上限で制限します。
         debugLogger.warn(
           `Auto-title generation failed: ${err instanceof Error ? err.message : String(err)}`,
         );
@@ -4371,6 +4869,11 @@ export class ChatRecordingService {
         // Clear only if we're still the active controller — `finalize()`
         // may have swapped to a new one during a subsequent session, and
         // we shouldn't overwrite that.
+        //
+        // 日本語
+        // 自身がまだ有効なコントローラーである場合だけ値を消します。
+        // 後続のセッションに切り替わる間に finalize() が
+        // 別のコントローラーへ差し替えた場合は、上書きしません。
         if (this.autoTitleController === controller) {
           this.autoTitleController = undefined;
         }
@@ -4382,6 +4885,10 @@ export class ChatRecordingService {
    * Records tool results (function responses) sent back to the model.
    * Queues the write immediately on the serialized async writer.
    *
+   *
+   * 日本語
+   * モデルへ返したツール結果（関数の応答）を記録し、直列化した非同期の書き込み処理にすぐ入れます。
+   * message は functionResponse の要素を持つ生の PartListUnion オブジェクトです。toolCallResult は UI の復旧に使う、任意のツール呼び出しの結果です。
    * @param message The raw PartListUnion object with functionResponse parts
    * @param toolCallResult Optional tool call result info for UI recovery
    */
@@ -4679,6 +5186,9 @@ export class ChatRecordingService {
         systemPayload: { truncatedCount: input.truncatedCount },
       };
       // The trusted caller owns chat/revision/turn admission; commit has no await gap.
+      //
+      // 日本語
+      // 信頼済みの呼び出し元がチャット、リビジョン、ターンの受け付けを管理します。確定処理の途中には await がありません。
       if (!input.isCurrent()) return false;
       const rewindWrite = strict(rewind);
       committed = true;
@@ -4722,6 +5232,9 @@ export class ChatRecordingService {
    * Records a slash command invocation as a system record. This keeps the model
    * history clean while allowing resume to replay UI output for commands like
    * /about.
+   *
+   * 日本語
+   * スラッシュコマンドの呼び出しをシステム記録として保存します。モデルの履歴に入れず、再開時は /about などのコマンドの UI 出力を再生できます。
    */
   recordSlashCommand(payload: SlashCommandRecordPayload): void {
     try {
@@ -4744,6 +5257,9 @@ export class ChatRecordingService {
    * reminder is assembled AFTER the user record is persisted, so without
    * this record the transcript would never show what memory the model was
    * given — the trajectory exporter reads it back as `turn.recall`.
+   *
+   * 日本語
+   * モデルへ送るリクエストに挿入した、マルチモーダルメディアの記憶を受動的に想起した内容を記録します。メモリの設計 M §9.3 の D10 の sideQuery モードを参照してください。リマインダーを組み立てるのはユーザーの記録を永続化した後なので、これを記録しないとモデルに渡した記憶が会話記録に現れません。実行の軌跡をエクスポートする処理が turn.recall として読み戻します。
    */
   recordOmniRecallReminder(payload: unknown): void {
     try {
@@ -4790,11 +5306,18 @@ export class ChatRecordingService {
    * Records a chat compression checkpoint as a system record. This keeps the UI
    * history immutable while allowing resume/continue flows to reconstruct the
    * compressed model-facing history from the stored snapshot.
+   *
+   * 日本語
+   * チャット圧縮のチェックポイントをシステム記録として保存します。UI の履歴を維持したまま、保存したスナップショットから /resume や /continue でモデル向けの圧縮済み履歴を再構築できます。
    */
   recordChatCompression(payload: ChatCompressionRecordPayload): void {
     try {
       // Own the containers before hook rescue replaces parts on live entries;
       // spread preserves the symbol metadata used to derive prompt identities.
+      //
+      // 日本語
+      // フックの復旧処理が稼働中の項目の要素を置き換える前に、コンテナを複製します。
+      // スプレッドにより、プロンプトの識別情報に使うシンボルのメタデータも引き継ぎます。
       const compressedHistory = withoutCompactionTranscriptHint(
         payload.compressedHistory,
       ).map((content) => ({
@@ -4847,6 +5370,9 @@ export class ChatRecordingService {
 
   /**
    * Records a UI telemetry event for replaying metrics on resume.
+   *
+   * 日本語
+   * 再開時に計測値を再生するため、UI のテレメトリイベントを記録します。
    */
   recordUiTelemetryEvent(
     uiEvent:
@@ -4914,6 +5440,11 @@ export class ChatRecordingService {
    * This makes all messages after that point sit on a dead branch in the
    * UUID tree, so `reconstructHistory()` will skip them on resume.
    *
+   *
+   * 日本語
+   * 会話の巻き戻しを記録し、parentUuid の連鎖の起点を変えます。
+   * lastRecordUuid を対象のユーザーターンを記録する直前の UUID へ戻し、巻き戻しのシステム記録を追記します。それ以降のメッセージは UUID のツリーの参照されない分岐へ移り、再開時に reconstructHistory() が除外します。
+   * targetTurnIndex は記録処理のターンを 0 から数えた巻き戻し先です。UI に表示するターンやファイルのチェックポイントの位置とは別に解決します。0 ならそれまでのユーザーターンを一件も残さず、1 なら一件残します。payload は巻き戻しの記録に保存する追加メタデータです。survivingFileHistorySnapshots には巻き戻し後も保持する識別済みのチェックポイントの一式を渡します。対象ターンのチェックポイントがあればそれも含めます。
    * @param targetTurnIndex 0-based recorder turn index to rewind to, resolved
    *   independently of visible UI turns and retained file checkpoint positions.
    *   For example, 0 keeps no preceding recorded user turns, 1 keeps one, etc.
@@ -4952,6 +5483,9 @@ export class ChatRecordingService {
       }
       this.pendingHookTurnParents.clear();
       // Re-root: point back to the record just before the target user turn.
+      //
+      // 日本語
+      // 対象のユーザーターンの直前の記録を指すように、起点を変更します。
       this.lastRecordUuid = this.turnParentUuids[targetTurnIndex] ?? null;
       this.advanceBranch();
       const projectionStart = Math.max(
@@ -4962,6 +5496,9 @@ export class ChatRecordingService {
         Math.max(0, targetTurnIndex - projectionStart),
       );
       // Trim future boundaries — they no longer exist in the active branch.
+      //
+      // 日本語
+      // それより後の境界は現行の分岐に存在しなくなるため、切り詰めます。
       this.turnParentUuids = this.turnParentUuids.slice(0, targetTurnIndex);
       this.turnPromptIds = this.turnPromptIds.slice(0, targetTurnIndex);
       this.turnDaemonPromptIds = this.turnDaemonPromptIds.slice(
@@ -4973,6 +5510,13 @@ export class ChatRecordingService {
       // active branch and `/resume` can find it. Without this, a
       // post-rewind identical snapshot would be skipped and the rewound
       // session would lose all attribution state on restore.
+      //
+      // 日本語
+      // 以前の作成元情報のスナップショットは、使わなくなった分岐に移ります。
+      // 重複判定のキーを消し、次のスナップショットを現行の分岐に書いて
+      // /resume で見つけられるようにします。
+      // これをしないと巻き戻し後に同じスナップショットを飛ばし、
+      // 巻き戻したセッションが復元時に作成元情報をすべて失います。
       this.lastAttributionSnapshotJson = undefined;
       const record: ChatRecord = {
         ...this.createBaseRecord('system'),
@@ -4985,6 +5529,10 @@ export class ChatRecordingService {
 
       // Last-wins session_model may now sit on the abandoned branch. Re-append
       // the live binding so cold restore still sees the model Config is on.
+      //
+      // 日本語
+      // 最後に書いた session_model が、使わなくなった分岐に移った可能性があります。
+      // 実行中のモデルの対応付けを再び追記し、再起動後の復元でも Config が使うモデルを読み取れるようにします。
       if (this.currentSessionModel) {
         this.appendRecord({
           ...this.createBaseRecord('system'),
@@ -5014,6 +5562,10 @@ export class ChatRecordingService {
 
       // Re-record surviving file history snapshots on the active branch so
       // they are visible to reconstructHistory on resume.
+      //
+      // 日本語
+      // 保持したファイル履歴のスナップショットを現行の分岐に記録し直し、
+      // 再開時に reconstructHistory が参照できるようにします。
       if (survivingFileHistorySnapshots?.length) {
         this.recordFileHistorySnapshotBatch(survivingFileHistorySnapshots);
       }
@@ -5028,6 +5580,10 @@ export class ChatRecordingService {
    * Call this after resuming a session so that subsequent rewinds within
    * the resumed session have correct boundary data. Also updates
    * `lastRecordUuid` to the last record in the chain.
+   *
+   * 日本語
+   * 再構築したメッセージ一覧から turnParentUuids を作り直します。
+   * セッションの再開後に呼び、そのセッションでさらに巻き戻す際に正しい境界を使います。lastRecordUuid も連鎖の最後の記録の UUID へ更新します。
    */
   rebuildTurnBoundaries(messages: ChatRecord[]): void {
     this.resetExternalRecordIndex();
@@ -5043,6 +5599,9 @@ export class ChatRecordingService {
     this.pendingBranchToolCalls = collectPendingBranchToolCalls(messages);
 
     // Ensure lastRecordUuid points to the end of the reconstructed chain.
+    //
+    // 日本語
+    // lastRecordUuid が再構築した連鎖の末尾を指すようにします。
     if (messages.length > 0) {
       this.lastRecordUuid = messages[messages.length - 1].uuid;
       this.lastPersistedRecordUuid = this.lastRecordUuid;
@@ -5079,6 +5638,9 @@ export class ChatRecordingService {
    * to connected daemon clients — without it, auto-generated titles are
    * only discoverable via the next session-list poll (generation runs in
    * this child process; the daemon bridge never sees it happen).
+   *
+   * 日本語
+   * 手動または自動のカスタムタイトルを記録した後に呼ぶ監視処理です。ACP のセッション層が登録し、接続中のデーモンクライアントへタイトルの変更をリアルタイムに送ります。タイトル生成は子プロセス内で行い、デーモンの取り次ぎはその実行を観測しません。通知がなければ、次にセッション一覧を確認するまで自動生成したタイトルが分かりません。
    */
   private titleRecordedCallback?: (
     customTitle: string,
@@ -5102,6 +5664,9 @@ export class ChatRecordingService {
    * Returns the currently registered title-recorded callback.
    * Used to chain callbacks (e.g., when a UI component needs to observe
    * title changes without replacing an existing ACP notification callback).
+   *
+   * 日本語
+   * 現在登録されているタイトル記録後のコールバックを返します。複数のコールバックを順につなぐ場合に使います。たとえば UI が、既存の ACP への通知を保持しながらタイトルの変更を監視できます。
    */
   getTitleRecordedCallback():
     | ((
@@ -5117,6 +5682,10 @@ export class ChatRecordingService {
    * Durably records an explicit custom title for the session. Explicit title
    * requests take priority over the best-effort background auto-title task.
    *
+   *
+   * 日本語
+   * 明示的に指定されたセッションのカスタムタイトルを永続化します。この要求はバックグラウンドで行う自動生成より優先します。
+   * customTitle はタイトルのテキストです。titleSource はタイトルの出所で、既存の /rename の呼び出しと同じ動作になるよう既定で 'manual' を使います。書き込んだら true、入出力に失敗したら false を返します。
    * @param customTitle The title text.
    * @param titleSource Where the title came from — defaults to `'manual'`
    *   so existing `/rename` call sites keep their behavior unchanged.
@@ -5136,6 +5705,9 @@ export class ChatRecordingService {
       .getSessionTitleInfo(this.getSessionId());
     if (onDisk.title) return false;
     // The daemon publishes after checking for a concurrent manual rename.
+    //
+    // 日本語
+    // デーモンは手動の名前変更が並行して発生しなかったか確認した後で公開します。
     return this.persistExplicitTitle(customTitle, 'auto', false);
   }
 
@@ -5170,6 +5742,10 @@ export class ChatRecordingService {
 
       // A Managed log keeps a title as metadata that its projection does not
       // replay, so the title must not become the parent of the next record.
+      //
+      // 日本語
+      // Managed ログではタイトルは読み取り時の変換で再生しないメタデータです。
+      // そのため、次の記録の親をタイトルにしてはいけません。
       await this.appendRecordStrict(record, {
         updateActiveTail: !this.managedSink,
         afterWrite: (filePath) =>
@@ -5186,6 +5762,9 @@ export class ChatRecordingService {
           );
         } catch {
           // Observer errors must never break title recording.
+          //
+          // 日本語
+          // 監視処理のエラーでタイトルの記録を失敗させてはいけません。
         }
       }
       persisted = true;
@@ -5215,6 +5794,10 @@ export class ChatRecordingService {
    * session list rehydrates it by scanning the transcript). Immutable — written
    * once when the sub-session is created.
    *
+   *
+   * 日本語
+   * create_sub_session を呼んでこのセッションを起動した親の情報を記録します。会話記録の先頭付近にシステム記録として追記し、デーモンの再起動後も親子関係を保持します。セッション一覧は会話記録を走査して復元します。値は変わらず、子セッションの作成時に一度だけ書きます。
+   * parentSessionId は起動したセッションの ID です。記録を永続化したら true、入出力に失敗したら false を返します。厳密な追記経路で書き込みを待ちます。完了を待たない appendRecord の失敗は後の flush() でしか分からず、この呼び出しの戻り値には使えないためです。
    * @param parentSessionId Id of the spawning session.
    * @returns true once the record is durably written, false on I/O error.
    *   AWAITS the write (via the strict append path) rather than the
@@ -5225,6 +5808,11 @@ export class ChatRecordingService {
     // Idempotent: the lineage is immutable and written once. A bridge retry
     // (the write succeeded but its response was lost) must not append a second
     // record — the session would then carry two `parent_session` entries.
+    //
+    // 日本語
+    // 親子関係は変わらないので、同じ操作を繰り返しても一度だけ書きます。
+    // 書き込みには成功したが応答が失われ、取り次ぎが再試行しても、
+    // 同じセッションへ二つ目の parent_session を追記してはいけません。
     if (this.currentParentSessionId === parentSessionId) return true;
     try {
       const record: ChatRecord = {
@@ -5248,6 +5836,9 @@ export class ChatRecordingService {
    * Persist the execution engine that owns this session. A failed write
    * rejects, so creation fails instead of continuing without a durable owner.
    * A session without chat recording has no recorder, so nothing is written.
+   *
+   * 日本語
+   * このセッションを所有する実行エンジンを永続化します。書き込めなければ拒否し、永続化した所有元がないまま作成を続けません。チャットを記録しないセッションは記録処理がないため、何も書き込みません。
    */
   async recordExecutionEngine(engine: SessionExecutionEngine): Promise<void> {
     const systemPayload: SessionExecutionEnginePayload = { version: 1, engine };
@@ -5259,7 +5850,7 @@ export class ChatRecordingService {
     });
   }
 
-  /** Persist immutable creator attribution near the start of the transcript. */
+  /** Persist immutable creator attribution near the start of the transcript. （後から変わらない作成元の情報を、会話記録の先頭付近に永続化します。） */
   async recordSessionSource(
     sourceType: string,
     sourceId?: string,
@@ -5305,7 +5896,7 @@ export class ChatRecordingService {
     }
   }
 
-  /** Persist the daemon session's current model so load/resume can restore it. */
+  /** Persist the daemon session's current model so load/resume can restore it. （読み込みや再開時に復元できるよう、現在のデーモンセッションのモデルを永続化します。） */
   async recordSessionModel(
     payload: SessionModelRecordPayload,
   ): Promise<boolean> {
@@ -5331,6 +5922,13 @@ export class ChatRecordingService {
       // stale one. Roll back on failure: ensureConversationFile can throw
       // before writeFailure latches, and a later identical call would
       // otherwise skip the write.
+      //
+      // 日本語
+      // 書き込みを await する前に値を設定し、書き込み待ちの間に巻き戻した場合も、
+      // 古い対応付けではなく新しい値を追記するようにします。
+      // 失敗したら元に戻します。ensureConversationFile は writeFailure が設定される前に
+      // 例外を投げる場合があり、戻さないと同じ値で後で呼び出したときに、
+      // 書き込みを誤って省略します。
       const previous = this.currentSessionModel;
       this.currentSessionModel = normalized;
       try {
@@ -5361,6 +5959,9 @@ export class ChatRecordingService {
       throw new Error('Workflow mode must be a boolean');
     }
     // Even a no-op must validate that the recorder still owns a live writer.
+    //
+    // 日本語
+    // 何も変更しない場合も、記録処理が稼働中の書き込み権を保持することを確認します。
     await this.assertCanStartTurn();
     if (this.currentSessionWorkflowMode === enabled) return;
     if (!this.writerLeaseRequired) this.ensureConversationFile();
@@ -5372,6 +5973,9 @@ export class ChatRecordingService {
     };
     const previous = this.currentSessionWorkflowMode;
     // A rewind queued during this append must re-anchor the same choice.
+    //
+    // 日本語
+    // この追記の間にキューに入った巻き戻しでも、同じ選択を末尾に書き直します。
     this.currentSessionWorkflowMode = enabled;
     try {
       await this.appendRecordStrict(record);
@@ -5381,7 +5985,7 @@ export class ChatRecordingService {
     }
   }
 
-  /** Persist the daemon session's approval state so load/resume can restore it. */
+  /** Persist the daemon session's approval state so load/resume can restore it. （読み込みや再開時に復元できるよう、デーモンセッションの承認状態を永続化します。） */
   async recordSessionApprovalMode(
     payload: SessionApprovalModeRecordPayload,
   ): Promise<boolean> {
@@ -5410,6 +6014,9 @@ export class ChatRecordingService {
         await this.appendRecordStrict(record);
       } catch (error) {
         // A newer mode may already be queued, so only invalidate deduplication.
+        //
+        // 日本語
+        // より新しいモードがすでにキューにある可能性があるため、重複判定の情報だけを無効にします。
         this.currentSessionApprovalMode = undefined;
         throw error;
       }
@@ -5432,22 +6039,40 @@ export class ChatRecordingService {
    * log on any resume, so there is no read-only resume to keep.
    *
    * Best-effort: errors are logged but never thrown.
+   *
+   * 日本語
+   * キャッシュしたメタデータをファイル末尾に再び追記し、現在のセッションを終了します。追記するのは、この記録処理が最後のタイトル以降にタイトル以外の内容を書いた場合だけです。読み込みや再開だけを行ったセッションは読み取り専用に保ち、一覧で新しい操作があった扱いにしません。Managed セッションでは、各記録の後や終了時と同じく、最後に追記してからログが閾値を超えて伸びた場合だけ追記します。Managed の再開はアクティベーションによる書き込みを常に行うため、読み取り専用の再開はありません。
+   * エラーはログに残し、例外は投げません。
    */
   finalize(): void {
     // Cancel any pending auto-title LLM call — the session is transitioning
     // (switch / shutdown) and the result is no longer useful. Without this,
     // a slow fast-model call could keep a socket open past the logical end
     // of the session.
+    //
+    // 日本語
+    // 保留中の自動タイトルの LLM 呼び出しがあれば中止します。
+    // セッションの切り替えやシャットダウンに進むため、結果がもう不要だからです。
+    // 中止しなければ、高速モデルの呼び出しが遅い場合に、
+    // 論理上のセッションが終わった後もソケットを開いたままにすることがあります。
     if (this.autoTitleController) {
       try {
         this.autoTitleController.abort();
       } catch {
         // best-effort
+        //
+        // 日本語
+        // 失敗しても処理を続けます。
       }
     }
     // A pending explicit rename owns the next title anchor. Re-appending the
     // previous cached title behind it would make the JSONL tail revert after
     // the rename succeeds.
+    //
+    // 日本語
+    // 保留中の明示的な名前変更が、次に末尾へ書くタイトルを決めます。
+    // その後ろへキャッシュ中の古いタイトルを追記すると、
+    // 名前の変更に成功しても JSONL の末尾が古いタイトルに戻ります。
     if (this.pendingExplicitTitleWrites > 0) {
       return;
     }
@@ -5457,6 +6082,10 @@ export class ChatRecordingService {
     if (this.managedSink) {
       // Re-anchored by the log's growth alone, which renewals add to while the
       // session is idle.
+      //
+      // 日本語
+      // ログの増加量だけを基に、メタデータをもう一度末尾へ記録します。
+      // セッションが待機中でも、アクティベーションの更新でログは増えます。
       this.countManagedLogGrowth(this.managedSink);
       if (this.bytesSinceTitleAnchor < METADATA_REANCHOR_BYTES) return;
     } else if (!this.hasNonTitleContentSinceTitleAnchor) {
@@ -5475,6 +6104,9 @@ export class ChatRecordingService {
         },
       };
       // A Managed title is metadata the projection does not replay.
+      //
+      // 日本語
+      // Managed のタイトルは、読み取り時の変換で再生しないメタデータです。
       this.appendRecord(
         record,
         this.managedSink ? { updateActiveTail: false } : undefined,
@@ -5486,6 +6118,9 @@ export class ChatRecordingService {
 
   /**
    * Records @-command metadata as a system record for UI reconstruction.
+   *
+   * 日本語
+   * @ コマンドのメタデータをシステム記録として保存し、UI の再構築に使います。
    */
   recordAtCommand(payload: AtCommandRecordPayload): void {
     try {
@@ -5517,6 +6152,11 @@ export class ChatRecordingService {
    * during a tool-driven turn) dedup correctly. A synchronous setup failure
    * rolls the key back; an async write failure permanently degrades this
    * recorder, so the current instance never retries it.
+   *
+   * 日本語
+   * 作成元情報の状態のスナップショットをセッションへ永続化します。再試行以外の各ターンの開始時に呼ぶため、再開したセッションは前のターンでの編集を含む最新の状態を参照できます。
+   * 同じ内容の連続した書き込みを省きます。スナップショットを JSON にした値が最後に書いた値とバイト単位で同じなら追記しません。この処理がなければ、多数のファイルを扱うセッションは変化がないターンにもスナップショット全体を JSONL へ複製し、セッションの容量が増えて /resume が遅くなります。
+   * ツールを使うターンなどで同じ値を同期的に何度も呼ぶ場合も重複を排除できるよう、先に重複判定のキーを設定します。同期の準備処理が失敗すればキーを戻します。非同期の書き込みが失敗した場合は記録処理が以降も機能を制限するため、このインスタンスでは再試行しません。
    */
   recordAttributionSnapshot(snapshot: AttributionSnapshot): void {
     let json: string | undefined;
@@ -5539,6 +6179,11 @@ export class ChatRecordingService {
       // Synchronous setup failures happen before an async write is queued and
       // do not degrade the recorder, so roll back the optimistic dedup key to
       // let the next identical snapshot retry.
+      //
+      // 日本語
+      // 同期の準備処理の失敗は、非同期の書き込みをキューに入れる前に起きます。
+      // 記録処理は続くので、先に設定した重複判定のキーを戻し、
+      // 次に同じスナップショットが来たら再試行します。
       if (json !== undefined && this.lastAttributionSnapshotJson === json) {
         this.lastAttributionSnapshotJson = undefined;
       }
@@ -5578,7 +6223,7 @@ export class ChatRecordingService {
     await this.appendRecordStrict(record);
   }
 
-  /** A resumed attempt must supersede an old cancellation before model execution. */
+  /** A resumed attempt must supersede an old cancellation before model execution. （再開する試行は、モデルを実行する前に以前のキャンセルを置き換える必要があります。） */
   async recordTurnAttempt(
     promptId: string | undefined,
     daemonPromptId: string,
@@ -5606,6 +6251,9 @@ export class ChatRecordingService {
    * Append the settled outcome of a turn. Best-effort by design: a
    * recording failure must never break turn settlement, so this uses the
    * non-strict append path (inactive/failed writers skip silently).
+   *
+   * 日本語
+   * ターンの確定結果を追記します。記録の失敗でターンの確定を妨げないよう、厳密でない追記経路を使います。書き込み処理が無効か失敗済みなら、通知なしに省略します。
    */
   recordTurnResult(payload: TurnResultRecordPayload, promptId?: string): void {
     if (!isTurnResultRecordPayload(payload)) {
@@ -5661,6 +6309,10 @@ export class ChatRecordingService {
     await this.appendRecordStrict(record, { updateActiveTail: false });
     // Derived list cache, refreshed after the authoritative append. Older
     // records carry no count; the load-time seed covers those sessions.
+    //
+    // 日本語
+    // 正式な記録を追記した後に更新する、一覧表示用のキャッシュです。
+    // 古い記録には件数がないため、読み込み時の初期化で補います。
     if (payload.artifactCount !== undefined) {
       writeSessionArtifactSummarySidecar(
         this.artifactSummarySidecarPath(),
@@ -5684,12 +6336,12 @@ export class ChatRecordingService {
       payload.artifacts.length,
     );
   }
-  /** Identifies the current active branch; changes when it is replaced. */
+  /** Identifies the current active branch; changes when it is replaced. （現在有効な分岐を識別します。分岐を置き換えると変わります。） */
   getBranchGeneration(): number {
     return this.branchGeneration;
   }
 
-  /** Cancels work tied to the current branch when that branch is replaced. */
+  /** Cancels work tied to the current branch when that branch is replaced. （現在の分岐を置き換えたとき、その分岐に結び付く作業をキャンセルします。） */
   getBranchAbortSignal(): AbortSignal {
     return (this.branchCancellation ??= new AbortController()).signal;
   }
@@ -5704,6 +6356,9 @@ export class ChatRecordingService {
   /**
    * One card's saved view state, beside the active tail. A save needs a
    * conversation record to hang from; without one it could not be read back.
+   *
+   * 日本語
+   * 現行の末尾に付随する、一つのカードの保存済み表示状態です。会話の記録に結び付けて保存する必要があり、対応する記録がなければ読み戻せません。
    */
   async recordGeneratedUiState(
     payload: GeneratedUiStateRecordPayload,

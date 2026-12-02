@@ -14,6 +14,10 @@
  * - `useAppFocusActions()`: get the state machine instance for sending events.
  * - `useAppFocusEffect()`: bridge that syncs state machine → KeyboardContextRegistry.
  */
+// AppFocusStateMachine を React から使うためのコンテキスト。
+// AppFocusProvider はコンポーネントツリーを囲んで状態機械を保持する。
+// useAppFocus() は現在の状態を読み、変化時に再描画する。
+// useAppFocusActions() からイベント送信用のインスタンスを取得し、useAppFocusEffect() で状態を KeyboardContextRegistry に同期する。
 
 import type React from 'react';
 import {
@@ -33,14 +37,19 @@ import { AppFocusStateMachine } from './AppFocusStateMachine.js';
 // ---------------------------------------------------------------------------
 // React contexts
 // ---------------------------------------------------------------------------
+// React コンテキスト。
 
 const AppFocusMachineContext = createContext<AppFocusStateMachine | null>(null);
 
 interface AppFocusProviderProps {
   children: React.ReactNode;
   /** Optional initial base focus (default: 'Chat'). */
+  // 任意の初期フォーカス。
+  // 既定は Chat。
   initialBase?: BaseFocus;
   /** Optional pre-created instance (useful for tests). */
+  // 作成済みの任意のインスタンス。
+  // テストで利用できる。
   machine?: AppFocusStateMachine;
 }
 
@@ -56,6 +65,7 @@ interface AppFocusProviderProps {
  * </AppFocusProvider>
  * ```
  */
+// 使い方
 export const AppFocusProvider: React.FC<AppFocusProviderProps> = ({
   children,
   initialBase = 'Chat',
@@ -76,6 +86,7 @@ export const AppFocusProvider: React.FC<AppFocusProviderProps> = ({
 // ---------------------------------------------------------------------------
 // Hooks
 // ---------------------------------------------------------------------------
+// フック
 
 /**
  * Access the raw AppFocusStateMachine instance.
@@ -83,6 +94,8 @@ export const AppFocusProvider: React.FC<AppFocusProviderProps> = ({
  *
  * Returns null if no provider is mounted (graceful degradation during migration).
  */
+// イベントを送って状態遷移を起こすため、AppFocusStateMachine 本体を取得する。
+// プロバイダーがマウントされていなければ null を返し、移行途中でも動作を続けられるようにする。
 export function useAppFocusMachine(): AppFocusStateMachine | null {
   return useContext(AppFocusMachineContext);
 }
@@ -93,6 +106,8 @@ export function useAppFocusMachine(): AppFocusStateMachine | null {
  *
  * Uses `useSyncExternalStore` for tear-free reads.
  */
+// 現在のフォーカス状態を読み、変わったらコンポーネントを再描画する。
+// useSyncExternalStore により、状態の一部だけが新しく見えることを防ぐ。
 export function useAppFocus(): AppFocusSnapshot {
   const machine = useContext(AppFocusMachineContext);
 
@@ -131,6 +146,9 @@ const DEFAULT_SNAPSHOT: AppFocusSnapshot = {
  *   Confirmation — this has its own activation logic driven by
  *   component-local state (e.g. suggestions visible, search active).
  */
+// AppFocusStateMachine の有効なコンテキストが変わったら KeyboardContextRegistry に反映する共通の同期箇所。
+// Global、Chat、Fullscreen、Dialog を管理する。
+// Autocomplete、HistorySearch、CommandSearch、VimNormal、Select、Tabs、Confirmation は、候補や検索の表示など各コンポーネントの状態で有効化されるため、ここでは管理しない。
 const MANAGED_CONTEXTS: KeyboardContextName[] = [
   'Global',
   'Chat',
@@ -146,9 +164,11 @@ export function useAppFocusContextSync(): void {
     if (!machine || !registry) return undefined;
 
     // Initial sync
+    // 初期状態を同期する。
     syncContexts(machine, registry);
 
     // Subscribe to changes
+    // 変更を購読する。
     return machine.subscribe(() => {
       syncContexts(machine, registry);
     });

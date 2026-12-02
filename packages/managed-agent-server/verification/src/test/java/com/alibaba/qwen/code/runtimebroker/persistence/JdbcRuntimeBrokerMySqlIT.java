@@ -60,6 +60,9 @@ class JdbcRuntimeBrokerMySqlIT {
         // The contract derives tenants up to prefix + 28 chars
         // ("-recovery-history-ids-tenant"), which must fit the raw
         // VARCHAR(36) tenant column, so the prefix stays at 8 characters.
+        // データベースが実行後も残るため、実行ごとに専用の接頭辞を使う。契約から導かれる最長のテナント名
+        // は接頭辞と 28 文字の「-recovery-history-ids-tenant」で、生の VARCHAR(36) テナント列に収める
+        // ため接頭辞は 8 文字にする。
         JdbcRepositoryContract.verify(dataSource(),
                 "m-" + UUID.randomUUID().toString().replace("-", "").substring(0, 6));
     }
@@ -69,6 +72,8 @@ class JdbcRuntimeBrokerMySqlIT {
         // Recovery candidates are scanned across every tenant, so bindings the
         // other tests seal with their own credential keys would fail to
         // decrypt here: the batch gets a schema of its own.
+        // 回復候補は全テナントをまたいで走査するため、他のテストが独自の資格情報キーで保護した
+        // バインディングがあるとここで復号に失敗する。このバッチには専用のスキーマを使う。
         inIsolatedSchema("broker_recovery_", source -> {
             com.alibaba.qwen.code.runtimebroker.managedschema.ManagedSchema.initialize(source);
             RuntimeMaintenanceRecoveryTest.verifyBatches(new JdbcRuntimeBindingRepository(source,

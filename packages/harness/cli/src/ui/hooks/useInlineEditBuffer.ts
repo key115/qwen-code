@@ -91,6 +91,8 @@ function editBufferReducer(
 
     case 'KILL_RIGHT': {
       // Delete from cursor to end of line; cursor stays put.
+      // カーソルから行末までを削除する。
+      // カーソル位置は変えない。
       if (state.cursorPos >= cpLen(state.buffer)) return state;
       return {
         ...state,
@@ -100,6 +102,7 @@ function editBufferReducer(
 
     case 'KILL_LEFT': {
       // Delete from start of line to cursor; cursor moves to 0.
+      // 行頭からカーソルまでを削除し、カーソルを 0 に戻す。
       if (state.cursorPos === 0) return state;
       return {
         ...state,
@@ -111,6 +114,8 @@ function editBufferReducer(
     case 'DELETE_WORD_LEFT': {
       // Delete the word left of the cursor using engine B's boundary rule so
       // the two engines agree (see text-buffer.ts findPrevWordStartInLine).
+      // 両方のエンジンが同じ境界を使うよう、エンジン B の規則でカーソルの左の単語を削除する。
+      // text-buffer.ts の findPrevWordStartInLine を参照。
       const start = findPrevWordStartInLine(state.buffer, state.cursorPos);
       if (start === null) return state;
       const before = cpSlice(state.buffer, 0, start);
@@ -127,15 +132,19 @@ function editBufferReducer(
 
       if (action.isNumberType) {
         // Number fields: only accept digits, sign, and decimal point
+        // 数値欄では数字、符号、小数点だけを受け付ける。
         const filtered = ch.replace(/[^0-9\-+.]/g, '');
         if (filtered.length === 0) return state;
         ch = filtered;
       } else {
         // String fields: strip unsafe characters, reject if empty
+        // 文字列欄では不適切な文字を取り除き、空になったら受け付けない。
         ch = stripUnsafeCharacters(ch);
         if (ch.length === 0) return state;
         // Reject remaining control characters (code point < 32)
         // while preserving multi-character IME input (e.g. CJK)
+        // コードポイントが 32 未満の制御文字が残っていれば拒否する。
+        // 日中韓文字などの IME による複数文字の入力は保持する。
         const segmenter = new Intl.Segmenter();
         const cps = Array.from(segmenter.segment(ch), (s) => s.segment).filter(
           (c) => (c.codePointAt(0) ?? 0) >= 32,

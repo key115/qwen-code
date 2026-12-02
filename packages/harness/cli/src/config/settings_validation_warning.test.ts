@@ -81,6 +81,7 @@ vi.mock('fs', async (importOriginal) => {
 });
 
 // Import loadSettings after all mocks are defined
+// すべてのモックを定義した後で loadSettings を読み込む。
 import {
   USER_SETTINGS_PATH,
   type LoadedSettings,
@@ -109,7 +110,7 @@ describe('Settings Validation Warning', () => {
           terafox: {
             name: 'terafox',
             type: 'custom',
-            DiffModified: '#ffffff', // Invalid key
+            DiffModified: '#ffffff', // Invalid key （無効なキー）
           },
         },
       },
@@ -122,12 +123,14 @@ describe('Settings Validation Warning', () => {
     });
 
     // Should NOT throw
+    // 例外を投げない想定。
     let settings: LoadedSettings | undefined;
     expect(() => {
       settings = loadSettings(MOCK_WORKSPACE_DIR);
     }).not.toThrow();
 
     // Should have recorded a warning in the settings object
+    // 設定オブジェクトに警告が記録される想定。
     expect(
       settings?.errors.some((e) =>
         e.message.includes("Unrecognized key(s) in object: 'DiffModified'"),
@@ -156,7 +159,7 @@ describe('Settings Validation Warning', () => {
     );
 
     (fs.readFileSync as Mock).mockImplementation((p: string) => {
-      if (p === USER_SETTINGS_PATH) return '{ "invalid": "json", }'; // Trailing comma is invalid in standard JSON
+      if (p === USER_SETTINGS_PATH) return '{ "invalid": "json", }'; // Trailing comma is invalid in standard JSON （標準の JSON では末尾のカンマは無効。）
       return '{}';
     });
 

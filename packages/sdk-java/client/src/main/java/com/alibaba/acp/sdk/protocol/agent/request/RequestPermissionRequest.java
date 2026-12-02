@@ -26,6 +26,7 @@ public class RequestPermissionRequest extends Request<RequestPermissionRequestPa
         private List<PermissionOption> options;
 
         // Getters and setters
+        // ゲッターとセッター
         public String getSessionId() {
             return sessionId;
         }

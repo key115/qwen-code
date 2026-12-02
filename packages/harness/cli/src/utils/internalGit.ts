@@ -12,6 +12,7 @@ import { promisify } from 'node:util';
 const execFileAsync = promisify(execFile);
 
 /** Run internal Git with the shared policy, without a shell or argument rewriting. */
+// シェルや引数の書き換えを介さず、共通の方針で内部の Git を実行する。
 export async function execInternalGit(
   args: string[],
   cwd: string,

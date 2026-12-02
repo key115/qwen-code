@@ -78,6 +78,13 @@ pub fn requested_format_resync_reason(
 /// full-only platforms) answer every versioned observation request with a
 /// transient full snapshot; nothing is retained, so each response gets a
 /// fresh lineage that can never be named as a future base.
+///
+/// 保持しない完全応答用に新しく発行する、履歴系列とリビジョンの識別子の組。
+///
+/// 安定したネイティブ識別子を採用できていないバックエンド（完全
+/// 応答のみを明示する OS）は、バージョン付き観測要求のたびに
+/// 一時的な完全スナップショットを返す。状態を保持しないため、応答ごと
+/// に新たな履歴系列を割り当て、今後の差分の基点には指定できない。
 pub fn unretained_full_ids() -> (String, String) {
     let lineage_id = format!("l_{}", uuid::Uuid::new_v4().simple());
     let revision_id = format!("{lineage_id}:r0");
@@ -528,6 +535,9 @@ where
 
     /// A budget omission cannot prove deletion. Only identical bounded captures
     /// may omit their full state; changed captures replace the captured view.
+    ///
+    /// 取得量の上限による省略では、削除を立証できない。上限を適用した取得結果が同一の場合に
+    /// 限り、完全な状態を省略できる。結果が変わった場合は、取得した範囲のビューを置き換える。
     pub fn observe_bounded(
         &mut self,
         captured: Vec<CapturedNode<I>>,

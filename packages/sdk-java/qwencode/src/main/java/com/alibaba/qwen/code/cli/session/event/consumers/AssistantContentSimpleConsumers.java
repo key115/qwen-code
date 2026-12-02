@@ -22,6 +22,9 @@ import org.slf4j.LoggerFactory;
 /**
  * Simple implementation of AssistantContentConsumers that provides empty implementations for all methods.
  *
+ *
+ * 日本語
+ * 全メソッドの既定動作を何もしないものとした AssistantContentConsumers の基本実装。
  * @author skyfire
  * @version $Id: 0.0.1
  */
@@ -165,8 +168,15 @@ public class AssistantContentSimpleConsumers implements AssistantContentConsumer
     /**
      * Constructor.
      *
+     *
+     * 日本語
+     * コンストラクター。
      * @param defaultPermissionOperation The default permission operation.
+     *
+     * 既定の権限判断。
      * @param defaultEventTimeout The default event timeout.
+     *
+     * イベント処理の既定のタイムアウト。
      */
     public AssistantContentSimpleConsumers(Operation defaultPermissionOperation, Timeout defaultEventTimeout) {
         this.defaultPermissionOperation = defaultPermissionOperation;
@@ -175,17 +185,26 @@ public class AssistantContentSimpleConsumers implements AssistantContentConsumer
 
     /**
      * Constructor.
+     *
+     * 日本語
+     * コンストラクター。
      */
     public AssistantContentSimpleConsumers() {
     }
 
     /**
      * The default permission operation.
+     *
+     * 日本語
+     * 既定の権限判断。
      */
     private Operation defaultPermissionOperation = Operation.deny;
 
     /**
      * The default event timeout.
+     *
+     * 日本語
+     * イベント処理の既定のタイムアウト。
      */
     protected Timeout defaultEventTimeout = Timeout.TIMEOUT_60_SECONDS;
 

@@ -49,6 +49,11 @@ public class ManagedAgentServerApplication {
         // Bound here, not through @ConfigurationProperties, which binds only after
         // this method returns: the statement cache defaults must see the final URL
         // and connection properties.
+        //
+        // 日本語
+        // ステートメントキャッシュの既定値には最終的な URL と接続プロパティが
+        // 必要なので、ここでバインドする。
+        // @ConfigurationProperties のバインドはこのメソッドが戻った後になる。
         binder.bind("spring.datasource.druid", Bindable.ofInstance(source));
         ManagedDataSourceDefaults.applyMySqlDefaults(source);
         return source;

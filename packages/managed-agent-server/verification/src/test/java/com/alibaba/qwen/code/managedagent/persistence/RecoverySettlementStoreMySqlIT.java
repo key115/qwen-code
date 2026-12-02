@@ -54,6 +54,8 @@ class RecoverySettlementStoreMySqlIT extends RecoverySettlementStoreTest {
             assertThat(jdbc.queryForObject("SELECT status FROM ma_turn WHERE tenant_id = ? AND session_id = ? AND turn_id = ? FOR UPDATE",
                     String.class, TENANT, sessionId, turnId)).isEqualTo("RUNNING");
             // The proposed UPDATE-first decision sees the committed owner, unlike requireTurn's snapshot.
+            // 提案された UPDATE を先に行う判定では、requireTurn のスナップショットと違い、コミットされた
+            // 所有者が見える。
             String predicates = route.equals("cancel")
                     ? " AND harness_event_epoch IS NULL AND is_submission_attempted = FALSE"
                     : " AND status IN ('ACCEPTED', 'RUNNING'" + (route.equals("fail") ? ", 'CANCELLING')" : ")");

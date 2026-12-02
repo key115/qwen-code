@@ -109,6 +109,7 @@ describe('collectUserPluginMcpRegistrations', () => {
       },
     ]);
     // The same key a session registers for this plugin.
+    // セッションがこのプラグインを登録するときと同じキー。
     expect(registrations[0].key).toEqual(
       pluginMcpRegistrations(
         {

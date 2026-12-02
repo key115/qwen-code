@@ -167,6 +167,7 @@ export const sandboxCommand: CommandModule = {
           process.stderr.on('error', stderrError);
           try {
             // env resolves PATH inside confinement and receives literal argv.
+            // 制限された環境内で env が PATH を解決し、引数を文字どおりに受け取る。
             const handle = await executeSandbox(
               policy,
               {

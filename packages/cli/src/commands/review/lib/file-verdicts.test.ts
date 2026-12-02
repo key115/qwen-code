@@ -9,6 +9,9 @@
 // its verdict) only means anything against real object ids. The parsing half
 // is the usual untrusted-boundary posture: the map lives in a model-promoted
 // cache, so malformed → null, never a throw.
+// blob の一覧は実際の Git から取る。
+// 内容による識別は Git 自身の働きであり、リベース前後でファイルの組が同じなら判定を引き継げるという性質は実際のオブジェクトIDで確かめてこそ意味がある。
+// 解析側はモデルが採用したキャッシュを信頼せず、不正なマップには例外を出さず null を返す。
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { execFileSync } from 'node:child_process';
@@ -74,6 +77,7 @@ describe('blobsAt / blobPairs', () => {
     expect(blobs['dir/b.ts']).toMatch(/^100644 [0-9a-f]{40,64}$/);
     expect(blobs['missing.ts']).toBe(NO_BLOB);
     // Content-addressed: the oid half equals what hash-object computes.
+    // 内容で識別するため、oid の部分は hash-object で算出した値に一致する。
     expect(blobs['a.ts']).toBe(`100644 ${git('hash-object', '--', 'a.ts')}`);
   });
 
@@ -89,6 +93,8 @@ describe('blobsAt / blobPairs', () => {
     const current = blobPairs(repo, base, head, ['run.sh'])!;
     // Same bytes both sides — git diff still prints old/new mode lines, and
     // the pair must move with them.
+    // 両側のバイトが同じでも git diff は変更前後のモードを表示する。
+    // 記録する組もそれに伴って変わる必要がある。
     expect(changedPairs(recorded, current, ['run.sh'])).toEqual(['run.sh']);
   });
 
@@ -97,12 +103,15 @@ describe('blobsAt / blobPairs', () => {
     // `binary` turns hunks into "Binary files … differ" for the same bytes.
     // A `<mode> <oid>` identity cannot see that, so the clean verdict
     // transferred over a diff no round ever read.
+    // レビューで読んでいるのは表示された差分で、同じバイト列でも .gitattributes の binary が指定されると、ハンクの代わりにバイナリの差異だけが表示される。
+    // モードと oid だけでは区別できず、以前はどのラウンドも読んでいない差分へ問題なしの判定を引き継いでいた。
     write('data.txt', 'line1\n');
     write('.gitattributes', 'data.txt binary\n');
     git('add', '-A');
     git('commit', '-q', '--no-verify', '-m', 'base');
     const base = git('rev-parse', 'HEAD');
     // The attribute goes away; `data.txt` itself is untouched.
+    // 属性が取り除かれるが、data.txt 自体に変更はない。
     write('.gitattributes', '\n');
     git('add', '-A');
     git('commit', '-q', '--no-verify', '-m', 'attributes only');
@@ -111,9 +120,12 @@ describe('blobsAt / blobPairs', () => {
     const recorded = blobPairs(repo, base, base, ['data.txt'])!;
     const current = blobPairs(repo, base, head, ['data.txt'])!;
     // The pair itself did NOT move — which is exactly the hole.
+    // 組自体は変わっていない。
+    // 以前の判定が見落としていたのはこの場合である。
     expect(recorded['data.txt']).toEqual(current['data.txt']);
     // …and the attributes file was recorded even though the caller never
     // named it, so the consumer can see the move.
+    // 呼び出し側が指定していなくても属性ファイルを記録したので、読み手はその変更を認識できる。
     expect(recorded['.gitattributes']).toBeDefined();
     expect(changedPairs(recorded, current, ['data.txt'])).toEqual(['data.txt']);
   });
@@ -122,6 +134,8 @@ describe('blobsAt / blobPairs', () => {
     // One `.gitattributes` governs a subtree, so the set that applies to a
     // path is every ancestor's. Recording only the root's would let a nested
     // one change unseen.
+    // 一つの .gitattributes はその配下を対象にするので、パスに適用され得るものはすべての祖先ディレクトリにある。
+    // ルートの分だけ記録すると、下位ディレクトリの変更が見えない。
     write('pkg/deep/a.ts', 'A\n');
     write('pkg/.gitattributes', '*.ts text\n');
     git('add', '-A');
@@ -132,6 +146,8 @@ describe('blobsAt / blobPairs', () => {
     expect(pairs['pkg/.gitattributes'].base).not.toBe(NO_BLOB);
     // The ones that do not exist are recorded inert rather than omitted, so
     // their later APPEARANCE is a move the consumer sees.
+    // 存在しないものも省かず、現在は影響しない状態として記録する。
+    // 後で出現すれば読み手が変更として検出できる。
     expect(pairs['.gitattributes']).toEqual({ base: NO_BLOB, head: NO_BLOB });
     expect(pairs['pkg/deep/.gitattributes']).toEqual({
       base: NO_BLOB,
@@ -150,6 +166,7 @@ describe('blobsAt / blobPairs', () => {
     try {
       // Unpinned, the pathspec would miss from here and read NO_BLOB — the
       // silent everything-absent shape that converts a fallback into a skip.
+      // 作業ディレクトリを固定しないと、ここからの pathspec は一致せず NO_BLOB になり、すべて不在として代替処理が暗黙にスキップされてしまう。
       expect(blobsAt(repo, sha, ['pkg/deep/a.ts'])).toEqual(fromRoot);
     } finally {
       process.chdir(prev);
@@ -176,6 +193,8 @@ describe('blobsAt / blobPairs', () => {
     git('commit', '-q', '--no-verify', '-m', 'change');
     const head1 = git('rev-parse', 'HEAD');
     // Rewrite history: same tree contents, brand-new shas.
+    // 履歴を書き換える。
+    // ツリーの内容は同じだが SHA は新しくなる。
     git('commit', '--amend', '-q', '--no-verify', '-m', 'change (amended)');
     const head2 = git('rev-parse', 'HEAD');
     expect(head2).not.toBe(head1);
@@ -189,6 +208,9 @@ describe('blobsAt / blobPairs', () => {
     // no-op and the path would read absent at both refs — a pair that never
     // transfers, so the failure is over-review, but the record would be
     // wrong. Null-prototype maps on the producer side are what this pins.
+    // 通常のオブジェクトでは __proto__ をキーにする生成側の代入が黙って反映されず、両 ref ともパス不在になる。
+    // 不在を含む組の判定は引き継がないため余分な再レビューにとどまるが、記録は正しくない。
+    // 生成側がプロトタイプのないマップを使うことを確かめる。
     write('__proto__', 'A\n');
     git('add', '-A');
     git('commit', '-q', '--no-verify', '-m', 'proto');
@@ -219,6 +241,8 @@ describe('blobsAt / blobPairs', () => {
 describe('blobsAt — pathspec magic', () => {
   // ':' is a reserved NTFS character (drive / ADS separator): the write
   // itself throws on Windows, where the merge-queue leg runs this suite.
+  // コロンは NTFS の予約文字でドライブや代替データストリームの区切りに使う。
+  // マージキューでこのテストを走らせる Windows ではファイルの書き込み自体が例外になる。
   it.skipIf(process.platform === 'win32')(
     'a colon-prefixed filename lists literally under --literal-pathspecs',
     () => {
@@ -242,6 +266,9 @@ describe('blobsAt — decode aliasing', () => {
       // two collapse to one key, so a plan path could resolve to the OTHER
       // file's tree entry on both sides and carry its clean verdict over an
       // edited file. Unusable beats wrong — the caller degrades to full.
+      // デコード後のパスにある U+FFFD は、このテストのように置換文字を元から含む名前か、不正なバイトをデコードで置換した名前か判別できない。
+      // 二つのキーが一つになると、計画のパスが両側で別ファイルのツリーエントリを返し、変更されたファイルに問題なしの判定を移し得る。
+      // 誤った結果を使わず、呼び出し側が全範囲へ戻す。
       const mangled = 'a\uFFFD.ts';
       writeFileSync(join(repo, mangled), 'A\n');
       git('add', '-A');
@@ -296,6 +323,8 @@ describe('changedPairs', () => {
     // The rename hole: a pure rename records (absent, blob) for its
     // destination, and a keep-both restructure reproduces the same pair
     // while the file became an all-new addition no round ever read.
+    // 名前だけの変更では新パスの組が「ベースに不在、head に blob」になる。
+    // 後で旧パスも残す構成に変えると、同じ組のまま、どのラウンドも読んでいない新規ファイルの追加になる。
     const rec = { 'added.ts': { base: NO_BLOB, head: 'h1' } };
     const cur = { 'added.ts': { base: NO_BLOB, head: 'h1' } };
     expect(changedPairs(rec, cur, ['added.ts'])).toEqual(['added.ts']);
@@ -311,6 +340,8 @@ describe('changedPairs', () => {
     // A plan-set shift between rounds: the current record carries a
     // `dir/.gitattributes` the recorded one never saw. Nothing about `a.ts`
     // moved, and it must still re-enter — an attribute change no round read.
+    // ラウンド間で計画の集合が変わり、以前の記録になかった dir/.gitattributes が現在の記録にある。
+    // a.ts 自体に変更がなくても、未確認の属性変更なので再び対象になる。
     const pair = { base: '100644 b', head: '100644 h', attrs: 'x' };
     const rec = { 'a.ts': pair };
     const cur = {
@@ -337,12 +368,17 @@ describe('blobPairs — the rendering the reviewer actually gets', () => {
     // "Binary files … differ", round 2 (same trees, file since removed) full
     // hunks — pairs byte-identical, clean verdict transferred over hunks no
     // round ever read.
+    // 二つの blob から分かるのは内容が変わったかで、Git が同じ表示をするかは分からない。
+    // 作業ツリーにだけある未追跡の .gitattributes は両ツリーで不在のままでも git diff に効く。
+    // 最初はバイナリの差異だけが見え、属性ファイルを消すと同じツリーでも次は全ハンクが見える。
+    // 組のバイト列だけなら同じなので、未確認のハンクに問題なしの判定を引き継いでしまう。
     write('x.txt', 'hello\n');
     git('add', '-A');
     git('commit', '-q', '--no-verify', '-m', 'base');
     const base = git('rev-parse', 'HEAD').trim();
 
     // Untracked, so it is in NEITHER tree.
+    // 未追跡なので、どちらのツリーにも含まれない。
     write('.gitattributes', 'x.txt binary\n');
     const withAttr = blobPairs(repo, base, base, ['x.txt'])!;
     rmSync(join(repo, '.gitattributes'));
@@ -350,6 +386,7 @@ describe('blobPairs — the rendering the reviewer actually gets', () => {
 
     // Same trees, same blobs — and git renders them differently, so the
     // record has to differ.
+    // ツリーも blob も同じだが Git の表示が違うので、記録も区別できなければならない。
     expect(withAttr['x.txt'].base).toBe(withoutAttr['x.txt'].base);
     expect(withAttr['x.txt'].head).toBe(withoutAttr['x.txt'].head);
     expect(changedPairs(withAttr, withoutAttr, ['x.txt'])).toContain('x.txt');
@@ -362,6 +399,9 @@ describe('the attrs component survives the cache, and fails closed', () => {
     // cache always differed from a freshly computed one, every attrs-bearing
     // file read as changed every round, and no verdict ever transferred. The
     // fold and the comparison were both right; the reader made them inert.
+    // 検証付きの読み取り側が各組を base と head だけで作り直し、changedPairs が比較する項目を取り落としていた。
+    // キャッシュから戻した記録と新規に計算したものが必ず異なり、属性のあるファイルは毎ラウンド変更扱いで判定を一度も引き継げなかった。
+    // 集約と比較は正しくても、読み取り側で意味が失われていた。
     write('x.txt', 'hello\n');
     git('add', '-A');
     git('commit', '-q', '--no-verify', '-m', 'base');
@@ -380,6 +420,10 @@ describe('the attrs component survives the cache, and fails closed', () => {
     // probes both failed compare `undefined === undefined` — a clean verdict
     // over a rendering neither round certified. The sentinel is never equal,
     // and the COMPARISON is what makes it so: a plain constant equals itself.
+    // 属性の取得自体が失敗すると renderingAttributes は catch で空オブジェクトを返す。
+    // この場合に何も記録しないと、2回とも失敗したラウンドが undefined 同士で一致し、どちらも確認できなかった表示の判定を引き継いでしまう。
+    // そこで特別な値は必ず不一致とする。
+    // 通常の定数は自分自身と等しいので、この扱いは比較側が実現する。
     const unanswered = {
       'x.txt': { base: 'b', head: 'h', attrs: 'unanswered' },
     };
@@ -396,6 +440,11 @@ describe('the attrs component survives the cache, and fails closed', () => {
     // `diff.unset.binary`, and after a rebase the verdict transferred over a
     // "Binary files … differ" no round ever read. `local-anchor`'s standard —
     // never equal, not even to itself — applies here too.
+    // diff 属性の値が set または unset のとき renderingAttributes は UNHASHABLE を返す。
+    // check-attr は属性の状態と同名のドライバーを同じバイト列で報告するが、差分表示は異なる。
+    // blobPairs は値をそのまま記録するため、通常の文字列比較では同じ定数同士が一致してしまった。
+    // data.bin diff=unset のリポジトリで問題なしの判定を採用後、マシン固有の設定に diff.unset.binary が加わると、リベース後に誰も読んでいないバイナリ差分の表示へ判定を移していた。
+    // local-anchor と同様、この値は自分自身とも一致しないと扱う。
     const unhashable = {
       'data.bin': { base: 'b', head: 'h', attrs: UNHASHABLE },
     };
@@ -405,6 +454,7 @@ describe('the attrs component survives the cache, and fails closed', () => {
 
     // …and the real answer, through git: identical trees, identical
     // records, still changed.
+    // 実際の Git を通した結果でも、ツリーと記録がともに同じであっても変更として扱う。
     write('data.bin', 'payload\n');
     write('.gitattributes', 'data.bin diff=unset\n');
     git('add', '-A');

@@ -8,6 +8,18 @@
 //!
 //! The MCP tool definition (name, schema, action dispatch) lives in
 //! `cua_driver_core::page` — this file only implements the backend.
+//!
+//! 共通の `PageBackend` トレイトの macOS 実装。
+//!
+//! `bundle_id` と Electron・WKWebView の検出結果に応じて次の経路に振り分ける。
+//! - **Apple Events**（Chromium 系と Safari）。
+//! 設定なしで `osascript do JavaScript` を使う。
+//! - **CDP**（Electron）。実行中のプロセスからポートを見つける。
+//! - **AX ツリーによる代替**（WKWebView と Tauri）。
+//! 読み取り専用で、JavaScript は実行しない。
+//!
+//! MCP ツールの定義（名前、スキーマ、アクションの振り分け）は
+//! `cua_driver_core::page` にある。このファイルはバックエンドを実装する。
 
 use async_trait::async_trait;
 use cua_driver_core::page::{ClickElementResult, PageBackend};
@@ -26,6 +38,8 @@ impl MacOsPageBackend {
     }
 
     /// Resolve `bundle_id` for `pid` via the running-apps list.
+    ///
+    /// 実行中のアプリ一覧を使い、`pid` に対応する `bundle_id` を調べる。
     async fn bundle_id_for(pid: i32) -> String {
         tokio::task::spawn_blocking(move || {
             crate::apps::list_running_apps()
@@ -54,6 +68,7 @@ impl PageBackend for MacOsPageBackend {
         }
 
         // Try JS path first; on error, fall back to AX walk.
+        // 先に JavaScript を試し、エラーが出たら AX ツリーをたどる。
         match execute_js("document.body.innerText", &bundle_id, pid, window_id).await {
             Ok(result) => Ok(result),
             Err(_) => ax_text_fallback(pid, window_id).await,
@@ -263,6 +278,8 @@ async fn resolve_cdp_port(pid: i32, cdp_port: Option<u16>, action: &str) -> anyh
 }
 
 /// Route JavaScript execution to the appropriate backend.
+///
+/// JavaScript の実行を適切なバックエンドに渡す。
 async fn execute_js(js: &str, bundle_id: &str, pid: i32, window_id: u64) -> anyhow::Result<String> {
     if BrowserJs::supports(bundle_id) {
         let window_id = u32::try_from(window_id)
@@ -284,6 +301,8 @@ async fn execute_js(js: &str, bundle_id: &str, pid: i32, window_id: u64) -> anyh
 }
 
 /// Extract page text via the AX tree.
+///
+/// AX ツリーからページのテキストを抽出する。
 async fn ax_text_fallback(pid: i32, window_id: u64) -> anyhow::Result<String> {
     let window_id = u32::try_from(window_id)
         .map_err(|_| anyhow::anyhow!("macOS window_id {window_id} is out of u32 range"))?;
@@ -295,6 +314,8 @@ async fn ax_text_fallback(pid: i32, window_id: u64) -> anyhow::Result<String> {
 }
 
 /// Query AX tree by CSS selector.
+///
+/// CSS セレクターで AX ツリーを検索する。
 async fn ax_query_fallback(
     pid: i32,
     window_id: u64,
@@ -338,6 +359,8 @@ fn format_ax_elements(elements: &[crate::browser::ax_page_reader::AXElement]) ->
 }
 
 /// Build a querySelectorAll JS snippet.
+///
+/// querySelectorAll を使う JavaScript の断片を組み立てる。
 fn build_query_selector_js(selector: &str, attributes: &[String]) -> String {
     let escaped_sel = json_string(selector);
     let attrs_js = if attributes.is_empty() {

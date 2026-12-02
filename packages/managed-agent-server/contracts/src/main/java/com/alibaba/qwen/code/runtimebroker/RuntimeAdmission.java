@@ -5,7 +5,7 @@ import com.alibaba.qwen.code.runtimebroker.protocol.RuntimeProviderKinds;
 import java.time.Instant;
 import java.util.Objects;
 
-/** Checks performed while the parent generation admission lock is held. */
+/** Checks performed while the parent generation admission lock is held. （親世代の受理ロックを取得した状態で行う検査。） */
 public final class RuntimeAdmission {
     private RuntimeAdmission() {
     }

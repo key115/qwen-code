@@ -20,6 +20,8 @@ class AgentStateStoreTransactionTest {
                 ManagedAgentStore.class);
         // A non-starting propagation (SUPPORTS/NOT_SUPPORTED/NEVER) also
         // resolves non-null, so pin the boundary-starting one.
+        // トランザクションを開始しない伝播設定（SUPPORTS、NOT_SUPPORTED、NEVER）も null 以外に解決される
+        // ため、境界でトランザクションを開始する設定であることまで確認する。
         assertThat(nineAttr).isNotNull();
         assertThat(nineAttr.getPropagationBehavior())
                 .isEqualTo(TransactionDefinition.PROPAGATION_REQUIRED);

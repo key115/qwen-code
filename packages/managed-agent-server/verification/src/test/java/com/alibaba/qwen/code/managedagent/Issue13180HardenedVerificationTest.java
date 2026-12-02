@@ -32,6 +32,10 @@ import static org.assertj.core.api.Assertions.assertThat;
  * binding key, dedicated internal listener). Every attack must now fail,
  * while the broker-provisioned credential and the recorded creator keep
  * working.
+ *
+ * #13180 の検証。署名認証モード、書き込み元を識別するバインディングキー、専用の内部リスナーを
+ * 備えた構成で、当初報告された各ケースを再検証する。すべて拒否され、ブローカーが発行した認証情報
+ * と記録済みの作成者については引き続き正しく機能する必要がある。
  */
 @SpringBootTest(
         webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
@@ -74,7 +78,9 @@ class Issue13180HardenedVerificationTest {
                 () -> internalPort);
     }
 
-    /** Gap 1: header-asserted tenant/actor identity must be rejected. */
+    /** Gap 1: header-asserted tenant/actor identity must be rejected.
+     * 確認項目 1。ヘッダーで自己申告したテナントや実行主体の ID は拒否する必要がある。
+     */
     @Test
     void gap1HeaderAssertedIdentityIsRejected() throws Exception {
         String tenant = UUID.randomUUID().toString();
@@ -96,6 +102,7 @@ class Issue13180HardenedVerificationTest {
         assertThat(createWithActor.body()).contains("authentication_required");
 
         // A signature made with the wrong key must not authenticate.
+        // 異なる鍵で作成した署名では認証に成功してはならない。
         String timestamp = now();
         HttpResponse<String> wrongKey = signed(publicPort, "GET",
                 "/v1/agents/sessions", tenant, "attacker", timestamp,
@@ -106,6 +113,7 @@ class Issue13180HardenedVerificationTest {
         assertThat(wrongKey.body()).contains("invalid_signature");
 
         // Control: a correctly signed request still works.
+        // 対照例として、正しく署名した要求が引き続き通ることを確認する。
         String t2 = now();
         HttpResponse<String> ok = signed(publicPort, "GET",
                 "/v1/agents/sessions", tenant, "attacker", t2,
@@ -142,6 +150,7 @@ class Issue13180HardenedVerificationTest {
         assertThat(takeover.body()).contains("writer_credential_invalid");
 
         // A direct commit with a self-minted token is rejected too.
+        // 自己発行トークンによる直接のコミットも拒否される。
         HttpResponse<String> forgeCommit = commit(internalPort, tenant,
                 session, SELF_MINTED, "writer-attacker", 2);
         assertThat(forgeCommit.statusCode()).as(forgeCommit.body())
@@ -157,6 +166,7 @@ class Issue13180HardenedVerificationTest {
         assertThat(crossTenant.body()).contains("writer_credential_invalid");
 
         // The provisioned token is scope-bound: another session rejects it.
+        // 発行されたトークンはスコープに結び付けられており、別のセッションでは拒否される。
         String otherSession = createSession(tenant, "victim");
         HttpResponse<String> crossSession = acquire(internalPort, tenant,
                 otherSession, token, "writer-attacker", 60_000);
@@ -165,6 +175,7 @@ class Issue13180HardenedVerificationTest {
         assertThat(crossSession.body()).contains("writer_credential_invalid");
 
         // Control: the legitimate harness re-acquires after the lapse.
+        // 対照例として、リース失効後に正規の Harness が再取得できることを確認する。
         HttpResponse<String> reacquire = acquire(internalPort, tenant,
                 session, token, "writer-victim-reboot", 60_000);
         assertThat(reacquire.statusCode()).as(reacquire.body()).isEqualTo(200);
@@ -172,7 +183,7 @@ class Issue13180HardenedVerificationTest {
                 .asLong()).isEqualTo(2);
     }
 
-    /** Gap 3: the internal surface must not answer on the public port. */
+    /** Gap 3: the internal surface must not answer on the public port. （確認項目 3。内部インターフェースは公開ポートで応答してはならない。） */
     @Test
     void gap3InternalSurfaceIsOffThePublicPort() throws Exception {
         String tenant = UUID.randomUUID().toString();
@@ -185,6 +196,7 @@ class Issue13180HardenedVerificationTest {
         assertThat(onPublic.statusCode()).as(onPublic.body()).isEqualTo(404);
 
         // The public API must not answer on the internal port either.
+        // 同様に、公開 API は内部ポートで応答してはならない。
         String timestamp = now();
         HttpResponse<String> onInternal = signed(internalPort, "GET",
                 "/v1/agents/sessions", tenant, "owner", timestamp,
@@ -194,19 +206,21 @@ class Issue13180HardenedVerificationTest {
                 .isEqualTo(404);
 
         // Control: each surface works on its own listener.
+        // 対照例として、各インターフェースがそれぞれ専用のリスナーで動作することを確認する。
         HttpResponse<String> okInternal = acquire(internalPort, tenant,
                 session, token, "writer-a", 60_000);
         assertThat(okInternal.statusCode()).as(okInternal.body())
                 .isEqualTo(200);
     }
 
-    /** Gap 4: a hosted approval answers its recorded creator only. */
+    /** Gap 4: a hosted approval answers its recorded creator only. （確認項目 4。ホスト型の承認に回答できるのは、記録済みの作成者だけである。） */
     @Test
     void gap4HostedApprovalOwnershipIsEnforced() throws Exception {
         String tenant = UUID.randomUUID().toString();
         String session = createSession(tenant, "owner");
 
         // The durable creator record must exist (V40 creator_actor_key).
+        // 作成者を永続化したレコード（V40 の creator_actor_key）が存在しなければならない。
         String creator = jdbc.queryForObject(
                 "SELECT creator_actor_key FROM ma_session WHERE"
                         + " tenant_id = ? AND session_id = ?",
@@ -255,6 +269,7 @@ class Issue13180HardenedVerificationTest {
         assertThat(intruder.body()).contains("session_not_found");
 
         // Fixed behavior: the recorded creator's answer is accepted.
+        // 修正後は、記録された作成者からの回答が受理される。
         String ownerTimestamp = now();
         String ownerKey = "owner-" + UUID.randomUUID();
         HttpResponse<String> owner = signed(publicPort, "POST", path, tenant,

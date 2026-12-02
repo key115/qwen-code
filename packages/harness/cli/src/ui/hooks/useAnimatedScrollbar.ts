@@ -65,6 +65,8 @@ export function useAnimatedScrollbar(
     }
 
     // Phase 1: Fade In
+    // 第 1 段階。
+    // 徐々に表示する。
     let start = Date.now();
     const animateFadeIn = () => {
       if (!isAnimatingRef.current) return;
@@ -81,8 +83,12 @@ export function useAnimatedScrollbar(
         }
 
         // Phase 2: Wait
+        // 第 2 段階。
+        // 待機する。
         timeout.current = setTimeout(() => {
           // Phase 3: Fade Out
+          // 第 3 段階。
+          // 徐々に消す。
           start = Date.now();
           const animateFadeOut = () => {
             if (!isAnimatingRef.current) return;
@@ -110,6 +116,7 @@ export function useAnimatedScrollbar(
   }, [cleanup]);
 
   // Cancel animations holding old colors without changing focus or scroll position.
+  // フォーカスやスクロール位置を変えずに、以前の色を保持しているアニメーションを取り消す。
   useLayoutEffect(() => {
     cleanup();
     colorRef.current = theme.ui.dark;

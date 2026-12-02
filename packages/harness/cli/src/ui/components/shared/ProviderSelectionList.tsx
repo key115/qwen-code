@@ -18,6 +18,7 @@ interface ProviderItem {
 }
 
 /** One navigation sequence, with a separate viewport and fixed title per group. */
+// グループをまたいで一つの順序で移動し、表示範囲と固定見出しはグループごとに持つ。
 export function ProviderSelectionList({
   items,
   customCount,

@@ -94,6 +94,9 @@ export function createPublicProviders(
   // Register the Qoder provider for `qoder-oauth`, and also when a Qoder
   // account already exists while settings point at another provider, so an
   // existing login keeps contributing models to `/model`.
+  // `qoder-oauth` の場合に Qoder プロバイダーを登録する。
+  // ほかのプロバイダーを選択していても Qoder のアカウントがすでにあるなら登録し、
+  // ログイン済みモデルを `/model` に引き続き表示する。
   const defaultQoderOAuth =
     getDefaultAuthType() === AuthType.QODER_OAUTH;
   const useQoderProvider =
@@ -121,6 +124,7 @@ export function createPublicProviders(
   return providers;
 }
 /** Every release is attempted; callers list dependencies in their own shutdown order. */
+// すべての解放処理を試みる。依存先はそれぞれの終了順に合わせて呼び出し元が列挙する。
 export async function disposeInOrder(
   actions: Array<() => unknown | Promise<unknown>>,
 ): Promise<void> {
@@ -137,6 +141,7 @@ export async function disposeInOrder(
 }
 
 /** Initialization helpers own partial-failure cleanup, not entry selection or state. */
+// 初期化の補助関数が担当するのは、部分的な失敗の後片付け。起動経路の選択や状態は扱わない。
 export async function initializeResources(
   resource: ResourceService,
   settings: LoadedSettings,

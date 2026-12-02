@@ -162,6 +162,7 @@ class ToolPublicationStorageMySqlIT {
                 blocker.rollback();
             }
             // Bypassing admission leaves the capture resource uninstalled in the Session journal.
+            // 受付を経由しないと、キャプチャリソースはセッションジャーナルに登録されない。
             assertThatThrownBy(() -> commit.get(5, TimeUnit.SECONDS))
                     .cause().isInstanceOfSatisfying(ManagedAgentException.class, error ->
                             assertThat(error.getCode()).isEqualTo("managed_session_resource_corrupt"));

@@ -26,7 +26,7 @@ describe('Color Utils', () => {
       expect(isValidColor('#0000ff')).toBe(true);
       expect(isValidColor('#fff')).toBe(true);
       expect(isValidColor('#000')).toBe(true);
-      expect(isValidColor('#FF0000')).toBe(true); // Case insensitive
+      expect(isValidColor('#FF0000')).toBe(true); // Case insensitive（大文字と小文字を区別しない。）
     });
 
     it('should validate Ink-supported color names', () => {
@@ -177,6 +177,7 @@ describe('Color Utils', () => {
   describe('Consistency between validation and resolution', () => {
     it('should have consistent behavior between isValidColor and resolveColor', () => {
       // Test that any color that isValidColor returns true for can be resolved
+      // isValidColor が true を返すすべての色を解決できることを検証する。
       const testColors = [
         '#ff0000',
         '#00ff00',
@@ -210,6 +211,7 @@ describe('Color Utils', () => {
       }
 
       // Test that invalid colors are consistently rejected
+      // 無効な色を一貫して拒否することを検証する。
       const invalidColors = [
         'invalidcolor',
         'notacolor',
@@ -228,6 +230,7 @@ describe('Color Utils', () => {
   describe('interpolateColor', () => {
     it('should interpolate between two colors', () => {
       // Midpoint between black (#000000) and white (#ffffff) should be gray
+      // 黒（#000000）と白（#ffffff）の中間色が灰色になること。
       expect(interpolateColor('#000000', '#ffffff', 0.5)).toBe('#7f7f7f');
     });
 
@@ -287,14 +290,19 @@ describe('Color Utils', () => {
   describe('getLuminance', () => {
     it('should calculate luminance correctly', () => {
       // White: 0.2126*255 + 0.7152*255 + 0.0722*255 = 255
+      // 白の輝度は 0.2126 × 255 + 0.7152 × 255 + 0.0722 × 255 = 255。
       expect(getLuminance('#ffffff')).toBeCloseTo(255);
       // Black: 0.2126*0 + 0.7152*0 + 0.0722*0 = 0
+      // 黒の輝度は 0.2126 × 0 + 0.7152 × 0 + 0.0722 × 0 = 0。
       expect(getLuminance('#000000')).toBeCloseTo(0);
       // Pure Red: 0.2126*255 = 54.213
+      // 純粋な赤の輝度は 0.2126 × 255 = 54.213。
       expect(getLuminance('#ff0000')).toBeCloseTo(54.213);
       // Pure Green: 0.7152*255 = 182.376
+      // 純粋な緑の輝度は 0.7152 × 255 = 182.376。
       expect(getLuminance('#00ff00')).toBeCloseTo(182.376);
       // Pure Blue: 0.0722*255 = 18.411
+      // 純粋な青の輝度は 0.0722 × 255 = 18.411。
       expect(getLuminance('#0000ff')).toBeCloseTo(18.411);
     });
 
@@ -333,6 +341,7 @@ describe('Color Utils', () => {
       // 0000/0000/0000 => #000000
       expect(parseColor('0000', '0000', '0000')).toBe('#000000');
       // 7fff/7fff/7fff => approx #7f7f7f (32767/65535 * 255 = 127.498... -> 127 -> 7f)
+      // 7fff/7fff/7fff はおよそ #7f7f7f に相当する（32767/65535 × 255 = 127.498… → 127 → 7f）。
       expect(parseColor('7fff', '7fff', '7fff')).toBe('#7f7f7f');
     });
 
@@ -346,6 +355,8 @@ describe('Color Utils', () => {
     // Deliberately wider than getThemeTypeFromBackgroundColor's 128 midpoint:
     // callers use this to ask "would auto switch away from this theme?", so it
     // must abstain on exactly the backgrounds auto refuses to act on.
+    // 意図的に getThemeTypeFromBackgroundColor の中間値 128 よりも広い判定区間を取る。
+    // 呼び出し側は「自動設定でこのテーマから切り替わるか」を調べるため、自動設定が切り替えを見送る背景色では、ここでも判断を保留する必要がある。
     it('reports light only above the light threshold', () => {
       expect(getBackgroundTypeWithHysteresis('#c4c4c4')).toBe('light'); // 140.8
       expect(getBackgroundTypeWithHysteresis('#ffffff')).toBe('light'); // 255
@@ -360,6 +371,8 @@ describe('Color Utils', () => {
     it('abstains inside the ambiguous band', () => {
       // The exact backgrounds from the bug report: the old warning path called
       // these "light" (its midpoint was 128) while auto-switching never fired.
+      // 不具合報告に含まれていた背景色そのもの。
+      // 以前の警告処理は中間値 128 を基準に「明るい」と判定していたが、自動のテーマ切り替えは発動しなかった。
       expect(getBackgroundTypeWithHysteresis('#c0c0c0')).toBeUndefined(); // 134.4
       expect(getBackgroundTypeWithHysteresis('#bfbfbf')).toBeUndefined(); // 132.9
       expect(getBackgroundTypeWithHysteresis('#b8b8b8')).toBeUndefined(); // 122.2

@@ -12,17 +12,20 @@
 
 /**
  * State for prompt suggestion display.
+ *
+ * 日本語
+ * プロンプト候補を表示するための状態です。
  */
 export interface FollowupState {
-  /** Current suggestion text */
+  /** Current suggestion text （現在の候補のテキストです。） */
   suggestion: string | null;
-  /** Whether to show suggestion */
+  /** Whether to show suggestion （候補を表示するかどうかを示します。） */
   isVisible: boolean;
-  /** Timestamp when suggestion was shown (for telemetry) */
+  /** Timestamp when suggestion was shown (for telemetry) （候補を表示した時刻です。テレメトリーで使用します。） */
   shownAt: number;
 }
 
-/** Initial empty state */
+/** Initial empty state （何も設定されていない初期状態です。） */
 export const INITIAL_FOLLOWUP_STATE: Readonly<FollowupState> = Object.freeze({
   suggestion: null,
   isVisible: false,
@@ -32,30 +35,44 @@ export const INITIAL_FOLLOWUP_STATE: Readonly<FollowupState> = Object.freeze({
 // ---------------------------------------------------------------------------
 // Framework-agnostic controller
 // ---------------------------------------------------------------------------
+//
+// 日本語
+// 特定のフレームワークに依存しないコントローラーです。
 
-/** Delay before showing suggestion after response completes */
+/** Delay before showing suggestion after response completes （応答が完了してから候補を表示するまでの待ち時間です。） */
 const SUGGESTION_DELAY_MS = 300;
-/** Debounce lock duration to prevent rapid-fire accepts */
+/** Debounce lock duration to prevent rapid-fire accepts （採用操作の連打を防ぐため、デバウンスでロックする時間です。） */
 const ACCEPT_DEBOUNCE_MS = 100;
 
 /**
  * Options for creating a followup controller
+ *
+ * 日本語
+ * フォローアップのコントローラーを作るときのオプションです。
  */
 export interface FollowupControllerOptions {
-  /** Whether the feature is enabled (checked when setting suggestion) */
+  /** Whether the feature is enabled (checked when setting suggestion) （機能の有効状態です。候補を設定するときに確認します。） */
   enabled?: boolean;
-  /** Called whenever the internal state changes */
+  /** Called whenever the internal state changes （内部状態が変わるたびに呼び出されます。） */
   onStateChange: (state: FollowupState) => void;
   /**
    * Returns the current onAccept callback.
    * A getter is used so the controller always invokes the latest callback
    * without requiring re-creation when the callback reference changes.
+   *
+   * 日本語
+   * 現在の onAccept コールバックを返します。
+   * ゲッターを使うため、コールバックの参照が変わってもコントローラーを作り直さず、常に最新のものを呼び出せます。
    */
   getOnAccept?: () => ((text: string) => void) | undefined;
   /**
    * Called when a suggestion outcome is determined (accepted or ignored).
    * Used for telemetry. Note: 'suppressed' outcomes are logged separately
    * at the generation site, not through this callback.
+   *
+   * 日本語
+   * 候補を採用したか無視したかが確定したときに呼び出され、テレメトリーに使われます。
+   * 'suppressed' の結果はこのコールバックに渡さず、候補を生成した箇所で別途記録します。
    */
   onOutcome?: (params: {
     outcome: 'accepted' | 'ignored';
@@ -65,6 +82,11 @@ export interface FollowupControllerOptions {
      * from `fallbackText` (no live suggestion — e.g. type-then-delete or
      * within the show delay). Lets analytics distinguish the two, since a
      * fallback accept reports `time_ms: 0` (it was never shown via the timer).
+     *
+     * 日本語
+     * 採用したテキストがコントローラーの現在の候補から来たか、fallbackText から来たかを示します。
+     * 入力後に消去したときや表示までの待ち時間中など、現在の候補がない場合にフォールバックします。
+     * フォールバックはタイマーによって表示していないため time_ms: 0 を報告します。この区別を分析で使用します。
      */
     accept_source?: 'live' | 'fallback';
     time_ms: number;
@@ -75,9 +97,13 @@ export interface FollowupControllerOptions {
 /**
  * Actions returned by createFollowupController.
  * These are stable (never change identity) and safe to call from any context.
+ *
+ * 日本語
+ * createFollowupController が返す操作です。
+ * 参照は変わらず、どのコンテキストからも呼び出せます。
  */
 export interface FollowupControllerActions {
-  /** Set suggestion text (with delayed show). Null clears immediately. */
+  /** Set suggestion text (with delayed show). Null clears immediately. （候補テキストを設定し、時間をおいて表示します。null を渡すとすぐに消去します。） */
   setSuggestion: (text: string | null) => void;
   /**
    * Accept the current suggestion and invoke onAccept callback.
@@ -86,16 +112,21 @@ export interface FollowupControllerActions {
    * delay, or dismissed after type-then-delete while the placeholder text is
    * still available), pass `fallbackText` so the accept — including telemetry —
    * is logged instead of silently bypassing this path.
+   *
+   * 日本語
+   * 現在の候補を採用し、onAccept コールバックを呼び出します。
+   * 表示までの待ち時間中や、入力後に消去して候補が非表示になってもプレースホルダーが残る場合など、現在の候補がなければ fallbackText を渡します。
+   * この経路で採用を処理し、テレメトリーも記録できます。
    */
   accept: (
     method?: 'tab' | 'enter' | 'right',
     options?: { skipOnAccept?: boolean; fallbackText?: string },
   ) => void;
-  /** Dismiss/clear suggestion */
+  /** Dismiss/clear suggestion （候補を非表示にして消去します。） */
   dismiss: () => void;
-  /** Hard-clear all state and timers */
+  /** Hard-clear all state and timers （すべての状態とタイマーを強制的に消去します。） */
   clear: () => void;
-  /** Clean up timers — call on unmount */
+  /** Clean up timers — call on unmount （タイマーを後片付けします。アンマウント時に呼び出します。） */
   cleanup: () => void;
 }
 
@@ -105,6 +136,10 @@ export interface FollowupControllerActions {
  * Encapsulates timer management, accept debounce, and state transitions so
  * that React hooks only need thin wrappers around `useState` + this
  * controller.
+ *
+ * 日本語
+ * 特定のフレームワークに依存しないフォローアップ候補のコントローラーを作ります。
+ * タイマーの管理、採用のデバウンス、状態遷移をまとめて扱います。React のフックでは、useState とこのコントローラーをつなぐ簡単な処理だけで済みます。
  */
 export function createFollowupController(
   options: FollowupControllerOptions,
@@ -144,6 +179,9 @@ export function createFollowupController(
     }
 
     // Only schedule new suggestions when enabled
+    //
+    // 日本語
+    // 有効な場合に限って新しい候補の表示を予約します。
     if (!enabled) {
       return;
     }
@@ -219,11 +257,17 @@ export function createFollowupController(
     }
 
     // Skip if already cleared (e.g., accept already ran)
+    //
+    // 日本語
+    // 採用済みなど、すでに候補が消去されている場合は何もしません。
     if (!currentState.isVisible && !currentState.suggestion) {
       return;
     }
 
     // Log ignored outcome if a suggestion was visible
+    //
+    // 日本語
+    // 候補を表示していた場合は、無視された結果を記録します。
     if (currentState.isVisible && currentState.suggestion) {
       try {
         onOutcome?.({

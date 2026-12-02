@@ -57,7 +57,7 @@ const snapshot = (goal: GoalRecord | null): GoalSnapshotV2 => ({
   activity: 'idle',
 });
 
-/** Parses the snapshot of a `goalRecord(overrides)`. */
+/** Parses the snapshot of a `goalRecord(overrides)`. （`goalRecord(overrides)` のスナップショットを解析します。） */
 const parseRecord = (overrides: Partial<GoalRecord>) =>
   parseGoalSnapshotV2(snapshot(goalRecord(overrides)));
 
@@ -67,6 +67,9 @@ const create = (objective: string): Request<'create'> => ({
   objective,
 });
 // Versioned requests against g-1.
+//
+// 日本語
+// g-1 に対する、バージョンを指定した要求です。
 const pause = (reason?: string): Request<'pause'> => ({
   action: 'pause',
   expectedGoalId: 'g-1',
@@ -91,7 +94,7 @@ const replace = (objective: string): Request<'replace'> => ({
   expectedRevision: 1,
 });
 
-/** Applies `request` at `now`, with the cursor at `r-<now>`. */
+/** Applies `request` at `now`, with the cursor at `r-<now>`. （カーソルを `r-<now>` に置き、時刻 `now` で `request` を適用します。） */
 const control = (
   current: GoalRecord | null,
   request: GoalControlRequest,
@@ -105,7 +108,7 @@ const control = (
     cursor: { recordId: `r-${now}` },
   });
 
-/** Applies `request` at 200 (cursor r-200, next id g-next), arming `grants`. */
+/** Applies `request` at 200 (cursor r-200, next id g-next), arming `grants`. （時刻200（カーソル r-200、次の ID g-next）で `request` を適用し、`grants` の予算を設定します。） */
 const arm = (
   current: GoalRecord | null,
   request: GoalControlRequest,
@@ -210,6 +213,11 @@ describe('goal reducer', () => {
     // The value it would otherwise keep is the previous turn's verifier
     // rejection, which explains why the Goal was still running rather than
     // why it stopped -- so a reasonless pause must not inherit it.
+    //
+    // 日本語
+    // この処理がそのまま残す値は、前のターンに対する検証者の拒否理由です。
+    // これはゴールが当時も進行中だった理由を説明します。
+    // 今回停止した理由ではないため、理由を指定しない一時停止で引き継いではいけません。
     const paused = control(
       goalRecord({ lastReason: 'the verifier wanted the test output pasted' }),
       pause(),
@@ -239,6 +247,9 @@ describe('goal reducer', () => {
     }
 
     // Only a pause carries one: resume and clear stay exact-key requests.
+    //
+    // 日本語
+    // 理由を持てるのは pause だけです。resume と clear は従来どおり、指定されたキーだけの要求です。
     for (const action of ['resume', 'clear'] as const) {
       expect(
         parseGoalControlRequest({
@@ -342,6 +353,11 @@ describe('goal reducer', () => {
       // Same objective, same revision, same accumulated turn count — only the
       // evidence window resets, because carrying the exhausted one back into
       // an active Goal would exhaust it again on the next turn.
+      //
+      // 日本語
+      // 目的、リビジョン、それまでに完了したターン数は同じで、リセットするのは証拠ウィンドウだけです。
+      // 使い切ったウィンドウを有効なゴールへ持ち越すと、
+      // 次のターンでまた使い切るためです。
       expect(resumed).toMatchObject({
         status: 'active',
         revision: 4,
@@ -387,6 +403,11 @@ describe('goal reducer', () => {
     // Only the legacy evidence bounds reset the window. A `usage_limited`
     // Goal stopped by an operational failure keeps its cursor, so a resume
     // does not move the window past records it never had a problem with.
+    //
+    // 日本語
+    // ウィンドウをリセットするのは、証拠に関する旧形式の制限だけです。
+    // 運用上の失敗で `usage_limited` になったゴールはカーソルを維持し、
+    // 再開しても、これまで問題のなかったレコードを通り越してウィンドウを動かしません。
     const resumed = control(
       goalRecord({
         status: 'usage_limited',
@@ -698,6 +719,12 @@ describe('goal reducer', () => {
   // journaled it. The parsers are closed-key allowlists, so dropping any of
   // these from them would reject the whole record, and a session resumed
   // after an upgrade would lose its Goal.
+  //
+  // 日本語
+  // 証拠をチェックポイントに圧縮していたビルドが書いた形式のレコードです。
+  // パーサーは指定されたキーだけを受け入れるため、これらのキーを除くと、
+  // レコード全体が拒否されます。その結果、アップグレード後にセッションを再開すると
+  // ゴールが失われます。
   const legacyCheckpointPayload = (
     overrides: Record<string, unknown> = {},
   ): Record<string, unknown> => ({
@@ -779,6 +806,9 @@ describe('goal reducer', () => {
 
   it('parses a legacy record without a Buffer global', () => {
     // Browser hosts bundling the goalWire subpath have no Buffer global.
+    //
+    // 日本語
+    // goalWire のサブパスをバンドルするブラウザー環境には、グローバルの Buffer がありません。
     const buffer = globalThis.Buffer;
     (globalThis as { Buffer?: unknown }).Buffer = undefined;
     try {
@@ -932,6 +962,9 @@ describe('token budget transitions', () => {
     expect(parseGoalSnapshotV2(stored)).toEqual(stored);
     expect(parseRecord({ tokenBudget: -1 })).toBeUndefined();
     // A Goal from before budgets existed restores unbounded, not defaulted.
+    //
+    // 日本語
+    // 予算導入前のゴールには既定値を設定せず、上限なしで復元します。
     expect(parseGoalSnapshotV2(snapshot(goalRecord()))).toEqual(
       snapshot(goalRecord()),
     );
@@ -974,6 +1007,10 @@ describe('budget wind-down marker', () => {
   it('survives a resume that does not re-arm anything', () => {
     // A paused Goal comes back to the same window; the hand-off it already
     // delivered there is still the truth about that window.
+    //
+    // 日本語
+    // 一時停止したゴールは同じ予算区間に戻ります。
+    // すでにその区間で引き継ぎを届けた事実は変わりません。
     const resumed = arm(
       goalRecord({
         status: 'paused',
@@ -1022,6 +1059,10 @@ describe('no-progress streak', () => {
   it('leaves the streak untouched when a finished turn reports none', () => {
     // The runtime reports nothing when it cannot tell a quiet turn from a
     // busy one. "Unmeasured" must not read as "idle" or as "made progress".
+    //
+    // 日本語
+    // ランタイムは、ターンが何もしていないか活動したかを区別できない場合、報告しません。
+    // 「未計測」を「アイドル」や「進捗あり」と解釈してはいけません。
     const finished = reduceGoalTurnFinished(
       goalRecord({ noProgressTurns: 2 }),
       { now: 200 },
@@ -1047,6 +1088,11 @@ describe('no-progress streak', () => {
       // Resuming is the user asking for another run at the objective. Starting
       // that run three-quarters of the way to the bound would end it after a
       // single quiet turn.
+      //
+      // 日本語
+      // 再開は、ユーザーが同じ目的で再度試すよう求める操作です。
+      // 上限の4分の3に達した状態で再開すると、
+      // 進捗のないターンが1回あるだけで終了します。
       const state = { status, ...(limitKind ? { limitKind } : {}) };
       const resumed = arm(
         goalRecord({ ...state, noProgressTurns: 2 }),
@@ -1100,6 +1146,10 @@ describe('turn and active-time budgets', () => {
   it('counts a budget as spent the moment the meter reaches it', () => {
     // The ceiling is absolute, so equality is already spent -- the same rule
     // `isGoalTokenBudgetSpent` uses, and what makes the re-arm well defined.
+    //
+    // 日本語
+    // 上限は累積値で表すため、等しくなった時点ですでに使い切っています。
+    // `isGoalTokenBudgetSpent` と同じ規則で、再設定の基準が明確になります。
     expect(isGoalTurnBudgetSpent({ turnCount: 19, turnBudget: 20 })).toBe(
       false,
     );
@@ -1138,6 +1188,10 @@ describe('turn and active-time budgets', () => {
     );
     // A replacement is a new Goal: its meter starts at zero, so the ceiling is
     // the grant itself rather than the old count plus the grant.
+    //
+    // 日本語
+    // 置き換えは新しいゴールです。消費量はゼロから始まるため、
+    // 上限は以前の累積値に許可量を足した値ではなく、許可量そのものです。
     expect(replaced).toMatchObject({ turnBudget: 5, turnCount: 0 });
   });
 
@@ -1166,6 +1220,10 @@ describe('turn and active-time budgets', () => {
     });
     // The stop prose and the kind belong to the window that ended. Both are
     // spread as `undefined` rather than deleted, so assert the value.
+    //
+    // 日本語
+    // 停止理由の説明と種類は、終了した予算区間に属します。
+    // どちらも削除せず `undefined` として展開するため、フィールドの値を検証します。
     expect(resumed?.lastReason).toBeUndefined();
     expect(resumed?.limitKind).toBeUndefined();
   });
@@ -1188,6 +1246,11 @@ describe('turn and active-time budgets', () => {
     // The resume branch keys off `isGoalBudgetLimitKind`. Keyed off
     // `token_budget` alone, a cadence-stopped Goal would resume still
     // rendering "ran its turn budget" as the reason it is active.
+    //
+    // 日本語
+    // 再開の分岐は `isGoalBudgetLimitKind` で判定します。
+    // `token_budget` だけを確認すると、ターン数で停止したゴールの再開後も、
+    // 有効なのに「ターン予算を使い切った」と理由が表示されます。
     for (const stopped of [turnStopped(), timeStopped()]) {
       const resumed = arm(stopped, resume());
       expect(resumed).toMatchObject({ status: 'active' });
@@ -1234,6 +1297,10 @@ describe('turn and active-time budgets', () => {
   it('re-arms only the ceilings that were actually spent', () => {
     // A resume granted because the turns ran out must not quietly widen a
     // token window the Goal had barely touched.
+    //
+    // 日本語
+    // ターン数を使い切ったために再開したゴールの、まだほとんど使っていない
+    // トークン予算を気付かれず広げてはいけません。
     const resumed = arm(
       turnStopped({ tokensUsed: 10, tokenBudget: 1_000 }),
       resume(),
@@ -1307,6 +1374,12 @@ describe('turn and active-time budgets', () => {
     // time ceiling is re-armed from that same figure -- so a Goal that stopped
     // after 30 active minutes resumes with a window starting there, not at a
     // wall clock the record never held.
+    //
+    // 日本語
+    // `transitionGoal` は状態遷移のたびに `elapsedActiveTime` を確定し、
+    // 時間の上限も同じ値から再設定します。
+    // 作業時間30分で停止したゴールは、その位置から新しい予算区間で再開します。
+    // レコードが保持していなかった実時間は基準にしません。
     const stopped = timeStopped();
     expect(elapsedActiveTime(stopped, 10 ** 9)).toBe(1_800_000);
   });

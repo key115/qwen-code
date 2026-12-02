@@ -101,6 +101,9 @@ describe('squad store', () => {
     expect((await refusal(create({ name: 'a.b' }))).code).toBe('invalid_name');
     expect((await refusal(create({ name: '@x' }))).code).toBe('invalid_name');
     // Case-insensitive, retired agents included.
+    //
+    // 日本語
+    // 大文字と小文字を区別せず、廃止済みのエージェントも含めます。
     expect((await refusal(create({ name: 'Alice' }))).status).toBe(409);
     expect((await refusal(create({ name: 'gone' }))).code).toBe('name_taken');
     await create();
@@ -129,6 +132,9 @@ describe('squad store', () => {
     const squad = await create({ members: [] });
     expect(squad.members).toEqual([]);
     // A paused agent may still be a member.
+    //
+    // 日本語
+    // 一時停止中のエージェントもメンバーにできます。
     const withPaused = await create({
       name: 'second',
       members: [{ agentId: 'ag_off' }, { agentId: 'ag_lead' }],
@@ -157,6 +163,9 @@ describe('squad store', () => {
       (await refusal(updateSquad(projectRoot, squad.id, { name: 'bob' }))).code,
     ).toBe('name_taken');
     // Renaming to its own name (any case) is not a clash with itself.
+    //
+    // 日本語
+    // 自分と同じ名前への変更は、大文字小文字の違いにかかわらず、自分自身とは衝突しません。
     await expect(
       updateSquad(projectRoot, squad.id, { name: 'Review' }),
     ).resolves.toMatchObject({ name: 'Review' });
@@ -174,6 +183,9 @@ describe('squad store', () => {
       (await refusal(updateSquad(projectRoot, squad.id, { name: 'x' }))).code,
     ).toBe('squad_retired');
     // The name stays taken.
+    //
+    // 日本語
+    // 名前は引き続き使用済みとして扱います。
     expect((await refusal(create())).code).toBe('name_taken');
   });
 
@@ -195,6 +207,9 @@ describe('squad store', () => {
       members: [{ agentId: 'ag_a' }],
     });
     // Kept, not deleted; a write heals the file and a new leader fixes it.
+    //
+    // 日本語
+    // チームは削除せず残します。書き込みでファイルを整え、新しいリーダーを選べば使えるようになります。
     const fixed = await updateSquad(projectRoot, squad.id, {
       leaderAgentId: 'ag_a',
     });
@@ -220,6 +235,9 @@ describe('squad store', () => {
     );
     expect(next.map((entry) => entry.id)).not.toContain('ag_new');
     // No squads file yet reads as none.
+    //
+    // 日本語
+    // チームのファイルがまだなければ、チームなしとして読み取ります。
     await fs.rm(getSquadsFilePath(projectRoot));
     await updateWorkspaceAgentsWithSquads(projectRoot, (agents, squads) => {
       expect(squads).toEqual([]);

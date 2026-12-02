@@ -1,4 +1,6 @@
 //! Fail-closed resolution for actions addressed only by process id.
+//!
+//! プロセス ID だけで指定された操作について、対象を特定できないときは実行せずに拒否する。
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -11,6 +13,8 @@ use crate::protocol::ToolResult;
 use crate::tool::{ProtectedResourceOwnership, Tool, ToolDef};
 
 /// Caller-recoverable metadata for an eligible top-level window.
+///
+/// 操作対象にできるトップレベルウィンドウに関し、呼び出し元が対象を指定し直す際に使えるメタデータ。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WindowTargetCandidate {
     pub window_id: u64,
@@ -31,6 +35,11 @@ pub enum PidWindowTargetResolution {
 ///
 /// Duplicate ids are ignored defensively because some platforms merge more
 /// than one native enumeration source.
+///
+/// 指定 PID で操作対象にできるウィンドウがいくつあるか判定する。
+///
+/// 複数のネイティブな列挙結果を統合する OS があるため、
+/// 同じ ID が複数回現れても 1 件として扱う。
 pub fn resolve_pid_window_target(
     candidates: impl IntoIterator<Item = WindowTargetCandidate>,
 ) -> PidWindowTargetResolution {
@@ -51,6 +60,9 @@ pub type WindowTargetCandidates =
 
 /// Tool decorator that resolves PID-only calls before an action can send input.
 /// Explicit `window_id` and `element_token` targets pass through unchanged.
+///
+/// 入力を送る前に PID だけで指定された呼び出しの対象を解決するツールデコレーター。
+/// `window_id` や `element_token` が明示されていれば、そのまま通す。
 pub struct PidOnlyWindowTargetGuard {
     inner: Box<dyn Tool>,
     candidates: WindowTargetCandidates,

@@ -77,6 +77,7 @@ describe('ToolResultDisplay', () => {
 
   it('does not fall back to plain text if availableHeight is set and not in alternate buffer', async () => {
     // availableHeight calculation: 20 - 1 - 5 = 14 > 3
+    // availableHeight の計算は 20 - 1 - 5 = 14 であり、3 を上回る。
     const { lastFrame, waitUntilReady, unmount } = await renderWithProviders(
       <ToolResultDisplay
         resultDisplay="**Some result**"

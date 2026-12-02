@@ -14,6 +14,23 @@
 //! permission is read first without asking. When macOS has never asked, it
 //! shows its consent prompt once, on the first route that needs that app.
 //! When the user has turned it off, the caller gets an honest refusal.
+//!
+//! アプリのスクリプトインターフェース（Apple
+//! Events）を通じて、バックグラウンドで操作する経路。
+//!
+//! アクセシビリティやキーイベントだけでは、バックグラウンドのアプリで実行できないコマンドが
+//! ある。TextEdit ではアプリがアクティブでないと「ファイル」メニューの「保存」が
+//! 無効になる。AppKit がメインウィンドウを基準に保存の可否を判断し、バックグラウンドの
+//! アプリにはメインウィンドウがないためである。またバックグラウンド宛てのキーイベントは
+//! メニューのキーショートカットまで届かない。Finder はアクティブでなくなると項目名の
+//! 編集欄を閉じ、ファイル名のセルに AXValue を書いても変わるのは一覧表示だけである。
+//! Apple Event なら、アプリのアクティブ化、ウィンドウの前面表示、ポインター操作を行わずに
+//! 同じコマンドをアプリ内で実行できる。利用者が最前面で操作中のアプリはそのままにできる。
+//!
+//! Apple Events には対象アプリごとに利用者から「オートメーション」の同意を
+//! 得る必要がある。最初に、プロンプトを出さずに許可状態を読む。macOS がまだ一度も
+//! 尋ねていなければ、そのアプリが必要な操作を初めて行うときに1回だけ同意画面を
+//! 表示する。利用者が許可を無効にしていれば、呼び出し元にはその旨を示して拒否する。
 
 use std::ffi::c_void;
 use std::io::Write;
@@ -22,15 +39,24 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 /// Whether this process may send Apple Events to an app.
+///
+/// このプロセスがアプリに Apple Events を送ることを許可されているかどうか。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AutomationPermission {
     Granted,
     /// macOS has not asked the user yet; the first event shows its prompt.
+    ///
+    /// macOS は利用者にまだ確認していない。最初のイベント送信時に同意画面が出る。
     NeedsConsent,
     /// The user turned it off in System Settings > Privacy & Security >
     /// Automation.
+    ///
+    /// 利用者が「システム設定」>「プライバシーと
+    /// セキュリティ」>「オートメーション」で無効にした。
     Denied,
     /// The target app is not running.
+    ///
+    /// 対象アプリが起動していない。
     NotRunning,
     Unknown(i32),
 }
@@ -72,6 +98,8 @@ fn permission_from_status(status: i32) -> AutomationPermission {
 }
 
 /// Read this process's Automation permission for `bundle_id` without asking.
+///
+/// `bundle_id` に対するこのプロセスのオートメーション許可を、プロンプトを出さずに読む。
 pub fn automation_permission(bundle_id: &str) -> AutomationPermission {
     let mut desc = AeDesc {
         descriptor_type: 0,
@@ -96,6 +124,8 @@ pub fn automation_permission(bundle_id: &str) -> AutomationPermission {
 }
 
 /// A route that did not run, in words a caller can act on.
+///
+/// 実行しなかった経路を、呼び出し元が対応を判断できる言葉で示す。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScriptRefusal {
     pub code: &'static str,
@@ -105,6 +135,10 @@ pub struct ScriptRefusal {
 /// Run `script` with `osascript`, passing `args` to its `on run argv`
 /// handler. Arguments never become script source, so a file name cannot
 /// inject AppleScript. Returns the script's result text.
+///
+/// `osascript` で `script` を実行し、`on run argv` ハンドラーに `args` を渡す。
+/// 引数がスクリプトのソースに埋め込まれることはないため、ファイル名から
+/// AppleScript が挿入されることはない。スクリプトの結果をテキストで返す。
 pub fn run_script(script: &str, args: &[&str], timeout: Duration) -> Result<String, ScriptRefusal> {
     let mut child = Command::new("/usr/bin/osascript")
         .arg("-")
@@ -157,6 +191,8 @@ pub fn run_script(script: &str, args: &[&str], timeout: Duration) -> Result<Stri
 }
 
 /// Map an osascript error line ("... (-1743)") to a refusal.
+///
+/// osascript のエラー行（「... (-1743)」など）を拒否結果に変換する。
 fn script_error_refusal(stderr: &str) -> ScriptRefusal {
     if stderr.contains("(-1743)") {
         ScriptRefusal {
@@ -167,6 +203,8 @@ fn script_error_refusal(stderr: &str) -> ScriptRefusal {
         }
     } else {
         // osascript prints "<offset>: execution error: <message> (<code>)".
+        // osascript はオフセット、実行エラーのメッセージ、
+        // 括弧で囲んだエラーコードの順に表示する。
         let message = stderr
             .split_once("execution error: ")
             .map(|(_, rest)| rest)
@@ -180,6 +218,8 @@ fn script_error_refusal(stderr: &str) -> ScriptRefusal {
 
 /// Check the permission before a route runs: refuse when the user turned it
 /// off, so no event is sent.
+///
+/// 経路を実行する前に許可状態を確認し、利用者が無効にしていればイベントを送らず拒否する。
 fn ensure_permitted(bundle_id: &str, app_name: &str) -> Result<(), ScriptRefusal> {
     match automation_permission(bundle_id) {
         AutomationPermission::Denied => Err(ScriptRefusal {
@@ -194,6 +234,7 @@ fn ensure_permitted(bundle_id: &str, app_name: &str) -> Result<(), ScriptRefusal
             reason: format!("{app_name} is not running"),
         }),
         // NeedsConsent: macOS shows its prompt once, on this event.
+        // NeedsConsent の場合、このイベントの送信時に macOS が1回だけ同意画面を表示する。
         _ => Ok(()),
     }
 }
@@ -211,6 +252,9 @@ end run
 
 /// Whether `name` can be a single file name (no path separators, not empty
 /// or a dot entry).
+///
+/// `name` が単独のファイル名として有効かを確認する。パス区切りを
+/// 含まず、空でも「.」や「..」の項目でもないことが条件である。
 pub fn valid_file_name(name: &str) -> bool {
     !name.is_empty() && name != "." && name != ".." && !name.contains('/') && !name.contains('\0')
 }
@@ -218,6 +262,9 @@ pub fn valid_file_name(name: &str) -> bool {
 /// Rename the file or folder at `path` to `new_name` through Finder, then
 /// read the folder back. Returns the new path once it exists and the old
 /// name is gone.
+///
+/// Finder で `path` のファイルまたはフォルダーを `new_name` に改名し、その
+/// フォルダーを読み直す。新しいパスが存在し、古い名前がなくなったら新しいパスを返す。
 pub fn finder_rename(path: &Path, new_name: &str) -> Result<std::path::PathBuf, ScriptRefusal> {
     if !valid_file_name(new_name) {
         return Err(ScriptRefusal {
@@ -236,6 +283,8 @@ pub fn finder_rename(path: &Path, new_name: &str) -> Result<std::path::PathBuf, 
     }
     // A name that differs only in case is the same entry on a case-
     // insensitive volume; anything else must not exist yet.
+    // 大文字・小文字を区別しないボリュームでは、その違いしかない名前は
+    // 同じ項目を指す。それ以外の名前の項目はまだ存在してはならない。
     let case_only = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -257,6 +306,7 @@ pub fn finder_rename(path: &Path, new_name: &str) -> Result<std::path::PathBuf, 
         Duration::from_secs(30),
     )?;
     // Read the folder back: the new name is listed and the old one is gone.
+    // フォルダーを読み直し、新しい名前が一覧にあり、古い名前が消えたことを確かめる。
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
         if folder_lists(parent, new_name) && (case_only || !path.exists()) {
@@ -289,6 +339,12 @@ fn folder_lists(folder: &Path, name: &str) -> bool {
 /// terminology: `docu` document, `ppth` its path (TextEdit) or `file` its
 /// file (the Standard Suite), `imod` modified, `core/save` save. Returns `false`
 /// when the app reports no unsaved changes.
+///
+/// アプリ `bundle_id` で開いているファイル `path` の文書を Cocoa Standard Suite
+/// の `save` コマンドで保存し、変更済みフラグを読み戻す。コードを直接使うこと
+/// で各アプリの用語に依存しない。`docu` は文書、`ppth` は TextEdit でのパス、
+/// `file` は Standard Suite のファイル、`imod` は変更済み、`core/save` は
+/// 保存を表す。アプリが未保存の変更はないと報告すれば `false` を返す。
 const SAVE_DOCUMENT_SCRIPT: &str = r#"on run argv
 	set thePath to item 1 of argv
 	tell application id (item 2 of argv)
@@ -314,6 +370,9 @@ end run
 
 /// Read the modified flag of the open document whose file is `path`, the
 /// same document lookup as [`SAVE_DOCUMENT_SCRIPT`] without saving.
+///
+/// `path` のファイルを開いている文書の変更済みフラグを読む。
+/// [`SAVE_DOCUMENT_SCRIPT`] と同じ方法で文書を探すが、保存はしない。
 const DOCUMENT_MODIFIED_SCRIPT: &str = r#"on run argv
 	set thePath to item 1 of argv
 	tell application id (item 2 of argv)
@@ -338,6 +397,8 @@ end run
 
 // Excel exposes neither the Standard Suite file nor modified properties.
 // Resolve its workbook by name, then guard the full path before the one save.
+// Excel は Standard Suite の file プロパティも modified プロパティも
+// 公開しない。名前からブックを探し、フルパスを確認したうえで1回だけ保存する。
 const EXCEL_DOCUMENT_SCRIPT: &str = r#"on run argv
 	set thePath to item 1 of argv
 	set theBundle to item 2 of argv
@@ -390,6 +451,10 @@ fn run_document_script(
 /// Whether the app reports unsaved changes in the document at `path`.
 /// Only reads when Automation is already granted, so a readback never shows
 /// the consent prompt; `None` when it cannot tell.
+///
+/// `path` の文書に未保存の変更があるとアプリが報告するか。
+/// オートメーションがすでに許可されている場合だけ読み取るので、
+/// 読み戻しで同意画面が出ることはない。判定できなければ `None`。
 pub fn document_modified(bundle_id: &str, path: &Path) -> Option<bool> {
     if automation_permission(bundle_id) != AutomationPermission::Granted {
         return None;
@@ -405,9 +470,13 @@ pub fn document_modified(bundle_id: &str, path: &Path) -> Option<bool> {
 }
 
 /// Outcome of a background save.
+///
+/// バックグラウンドでの保存の結果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SavedDocument {
     /// The file's modification time moved during the save.
+    ///
+    /// 保存中にファイルの最終更新時刻が変わった。
     pub file_written: bool,
 }
 
@@ -453,6 +522,8 @@ pub fn modified_time(path: &Path) -> Option<std::time::SystemTime> {
 
 /// Wait up to `timeout` for `path`'s modification time to move past
 /// `before`.
+///
+/// `path` の更新時刻が `before` より後になるのを、最長 `timeout` まで待つ。
 pub fn wait_for_new_mtime(
     path: &Path,
     before: Option<std::time::SystemTime>,
@@ -473,6 +544,8 @@ pub fn wait_for_new_mtime(
 
 /// The file path of a `file://` URL string, as `AXDocument` and `AXURL`
 /// report them.
+///
+/// `AXDocument` と `AXURL` が報告する `file://` 形式の URL 文字列に対応するファイルパス。
 pub fn file_url_to_path(url: &str) -> Option<std::path::PathBuf> {
     use core_foundation::{base::TCFType, string::CFString, url::CFURL};
     if !url.starts_with("file://") {
@@ -559,6 +632,7 @@ mod tests {
             "invalid_file_name"
         );
         // Renaming to the current name is already done; nothing is sent.
+        // 現在と同じ名前への改名はすでに完了した状態なので、何も送らない。
         assert_eq!(
             finder_rename(&dir.join("a.txt"), "a.txt").unwrap(),
             dir.join("a.txt")
@@ -569,6 +643,7 @@ mod tests {
     #[test]
     fn scripts_pass_values_as_arguments_only() {
         // Values reach the scripts through argv, never through the source.
+        // 値はソースに埋め込まず、argv を通じてスクリプトに渡す。
         assert!(FINDER_RENAME_SCRIPT.contains("item 1 of argv"));
         assert!(SAVE_DOCUMENT_SCRIPT.contains("item 2 of argv"));
         assert!(EXCEL_DOCUMENT_SCRIPT.contains("item 3 of argv"));

@@ -120,6 +120,7 @@ export async function createForkTranscript(input: {
   readonly strictFileHistoryRestore?: boolean;
   readonly cwd?: string;
   /** Retain creation entries only for the initial mirror replay. */
+  // 作成時の項目は、ミラーの初回再生で使う分だけ残す。
   readonly sessionMirror?: boolean;
   /**
    * `--resume-session-at`：只保留源历史链到该 entry UUID（含）；缺席即整链 fork。

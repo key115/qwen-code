@@ -16,6 +16,13 @@
 // remote matching. The clone's remote is a local path, which no setting
 // makes git print as a github.com URL (`insteadOf` is expanded in
 // `git remote -v` too); ../review/lib/remote-match.test.ts covers it.
+// スキルと同じ順序で監視のヘルパーを実行し、前のヘルパーが残すファイルだけを次へ渡す。
+// ベアのリモート、利用者のクローン、監視用作業ツリーでは実際の git を使い、gh は PATH 先頭の __fixtures__/fake-gh.mjs を本番と同じ方法で起動する。
+// 単体テストのプロセス内での gh の差し替えとは別に、ファイルを書いてから次で読む境界と gh の呼び方を調べる。
+// モデルは動かさず、修正エージェントが行うコミットをテストが作る。
+// 差し替えるのは表示を読むための標準出力とリモート照合の2モジュール。
+// クローンのリモートはローカルパスで、insteadOf も git remote -v で展開され、設定で github.com の URL に見せることはできない。
+// 照合自体は ../review/lib/remote-match.test.ts の対象。
 
 import {
   describe,
@@ -88,6 +95,8 @@ interface Comment {
 
 /** What GitHub holds, as fake-gh.mjs reads it; the PR's head is the bare
  * repository's branch. */
+// fake-gh.mjs が読み取る GitHub 側の状態。
+// PR の先端はベアリポジトリのブランチを指す。
 interface World {
   bare: string;
   host: string;
@@ -96,6 +105,8 @@ interface World {
   viewer: string;
   defaultBranch: string;
   /** Collaborators' permission; anyone else is a 404. */
+  // コラボレーターの権限。
+  // 該当しない人には 404 を返す。
   permissions: Record<string, string>;
   pr: {
     number: number;
@@ -124,6 +135,7 @@ interface World {
   nextId: number;
   /** The next write (a comment, a re-run) reaches GitHub, and its answer
    * is lost. */
+  // 次の書き込み（コメントや再実行）は GitHub に届くが、応答だけが失われる。
   loseNextAnswer?: boolean;
 }
 
@@ -133,6 +145,7 @@ type Event = Record<string, unknown> & { type: string };
 describe.skipIf(process.platform === 'win32')(
   'autofix-pr chain',
   // A case runs dozens of `gh` calls, each a process of its own.
+  // 1つのテストケースで数十回の gh 呼び出しを行い、それぞれ別のプロセスで動く。
   { timeout: 60_000 },
   () => {
     let home: string;
@@ -150,6 +163,8 @@ describe.skipIf(process.platform === 'win32')(
     // Most of the helpers' git commands drop GIT_CONFIG_GLOBAL, so the
     // runner's own git config (a global hooks path, signing) is kept out
     // through HOME.
+    // ヘルパーが実行する大半の git コマンドは GIT_CONFIG_GLOBAL を外す。
+    // そのため HOME を通じてランナー自身のグローバルなフックパスや署名設定を隔離する。
     beforeAll(() => {
       home = realpathSync(mkdtempSync(join(tmpdir(), 'autofix-chain-home-')));
       writeFileSync(
@@ -184,6 +199,8 @@ describe.skipIf(process.platform === 'win32')(
         .map((entry) => entry.args);
     /** The calls that change something on GitHub: the fake answers no other
      * kind of write. */
+    // GitHub 上の状態を変更する呼び出し。
+    // この代替実装は他の種類の書き込みを受け付けない。
     const writes = () =>
       ghCalls()
         .filter((args) => args.includes('--method') || args[0] === 'run')
@@ -192,10 +209,13 @@ describe.skipIf(process.platform === 'win32')(
     /** One helper, parsed by yargs as the CLI parses it: what it printed.
      * A refusal — exit 1, and its JSON line last on stderr — rejects, with
      * the line's fields on the error. */
+    // CLI と同じく yargs で1つのヘルパーの引数を解析して出力を取得する。
+    // 終了コード1で標準エラーの最終行に JSON を出して拒否した場合は、その行の各フィールドを持つエラーで拒否する。
     async function cli(...argv: string[]): Promise<Output[]> {
       mocks.stdout.mockClear();
       mocks.stderr.mockClear();
       // Each helper runs in a process of its own: no host carries over.
+      // 各ヘルパーは独立したプロセスで動くため、ホスト名を次へ引き継がない。
       setGhHost(undefined);
       await yargs()
         .command(autofixPrCommand)
@@ -219,6 +239,8 @@ describe.skipIf(process.platform === 'win32')(
 
     /** The gate as the scheduler runs it: the command `schedule` printed,
      * split into arguments by a real shell. */
+    // スケジューラーが実行する gate を再現する。
+    // schedule が出力したコマンドを実際のシェルで引数に分割する。
     async function gate(command: string): Promise<Output[]> {
       const out = join(dir, 'argv');
       execFileSync('sh', ['-c', command], {
@@ -252,6 +274,7 @@ describe.skipIf(process.platform === 'win32')(
 
     /** The round's snapshot: its line, and the events of the file it
      * names. */
+    // 周期のスナップショットの出力行と、そこで指定されたファイルにあるイベント。
     async function snapshot(...args: string[]) {
       const [line] = await cli('snapshot', '7', ...args);
       const file = JSON.parse(readFileSync(line['snapshot'] as string, 'utf8'));
@@ -259,6 +282,7 @@ describe.skipIf(process.platform === 'win32')(
     }
 
     /** What the fix agent does: change `sum.js`, verify, commit. */
+    // 修正エージェントが行う作業を再現し、sum.js を変更して検証しコミットする。
     function agentCommits(worktree: string, sum: string, message: string) {
       writeFileSync(join(worktree, 'sum.js'), sum);
       run(worktree, 'commit', '-q', '-am', message);
@@ -266,6 +290,7 @@ describe.skipIf(process.platform === 'win32')(
     }
 
     /** Someone else pushes to the PR's branch. */
+    // 他の人が PR のブランチにプッシュする。
     function pushFromElsewhere(file: string, message: string) {
       const other = join(dir, 'other');
       run(dir, 'clone', '-q', '-b', 'feat', bare, other);
@@ -284,6 +309,8 @@ describe.skipIf(process.platform === 'win32')(
 
     /** A workflow run on `sha`: a job per name, finished unless it is
      * `IN_PROGRESS`, and a failed one with `log`. */
+    // sha 上で動くワークフローの実行。
+    // 名前ごとに1ジョブあり、IN_PROGRESS 以外は完了、失敗時は log を持つ。
     function ci(
       sha: string,
       runId: number,
@@ -309,6 +336,7 @@ describe.skipIf(process.platform === 'win32')(
     }
 
     /** The latest job of `name` in run `runId` ends. */
+    // 実行 runId の中で、name という名前の最新ジョブが完了する。
     function finish(
       runId: number,
       name: string,
@@ -327,6 +355,7 @@ describe.skipIf(process.platform === 'win32')(
     function checkoutState() {
       // The watch's own files sit under `.qwen/tmp` of the clone (design
       // Section 5), the user's files never do.
+      // クローンの .qwen/tmp 配下には監視用のファイルだけがあり、利用者のファイルはそこに置かない（設計第5節）。
       const status = run(clone, 'status', '--porcelain=v1', '-uall')
         .split('\n')
         .filter((line) => !line.startsWith('?? .qwen/tmp/'))
@@ -337,6 +366,7 @@ describe.skipIf(process.platform === 'win32')(
         status,
         readFileSync(join(clone, 'sum.js'), 'utf8'),
         // The watch's branch and worktree go with its cleanup.
+        // 監視を片付けると専用のブランチと作業ツリーもなくなる。
         run(clone, 'for-each-ref', '--format=%(refname)', 'refs/heads'),
         run(clone, 'worktree', 'list', '--porcelain'),
       ].join('\n');
@@ -344,6 +374,8 @@ describe.skipIf(process.platform === 'win32')(
 
     /** The pushes the bare repository received, in order: each one onto
      * the PR's branch, and none forced. */
+    // ベアリポジトリが受信したプッシュを順番に確認する。
+    // すべて PR のブランチ宛てで、強制プッシュはない。
     function expectPushes(expected: Array<[string, string]>) {
       const pushes = readFileSync(pushLog, 'utf8')
         .split('\n')
@@ -418,6 +450,7 @@ describe.skipIf(process.platform === 'win32')(
       bare = join(dir, 'bare.git');
       run(dir, 'clone', '-q', '--bare', src, bare);
       // GitHub keeps refs/pull/<n>/head on the branch's head; so does this.
+      // GitHub と同じく refs/pull/<n>/head をブランチの先端に保つ。
       pushLog = join(dir, 'pushes.log');
       writeFileSync(pushLog, '');
       writeFileSync(
@@ -434,6 +467,7 @@ describe.skipIf(process.platform === 'win32')(
       chmodSync(join(bare, 'hooks', 'post-receive'), 0o755);
       run(bare, 'update-ref', 'refs/pull/7/head', 'refs/heads/feat');
       // The user's own checkout, on another branch, with work of its own.
+      // 利用者の元のチェックアウトは別のブランチにあり、固有の作業を持っている。
       clone = join(dir, 'clone');
       run(dir, 'clone', '-q', bare, clone);
       writeFileSync(
@@ -452,6 +486,7 @@ describe.skipIf(process.platform === 'win32')(
         bare,
         // Not github.com, `gh`'s usual default: a helper that drops the host
         // shows.
+        // gh の通常の既定値 github.com とは異なるホストを使い、指定を落としたヘルパーを検出できるようにする。
         host: 'ghe.example.com',
         owner: 'o',
         repo: 'r',
@@ -472,6 +507,8 @@ describe.skipIf(process.platform === 'win32')(
         reviews: [],
         threads: [],
         // Above every id `ci` gives a job: a re-run's job comes after them.
+        // ci が各ジョブに与える ID より大きい値。
+        // やり直しで作られるジョブの ID は元のジョブより後になる。
         nextId: 100_000,
       };
       writeFileSync(worldPath, JSON.stringify(world, null, 2));
@@ -481,6 +518,7 @@ describe.skipIf(process.platform === 'win32')(
     afterEach(() => {
       try {
         // Some helpers take a failed `gh` call for no answer and go on.
+        // gh の呼び出しが失敗しても「応答なし」として処理を続けるヘルパーがある。
         expect(
           ghLogEntries().filter((entry) => entry.unsupported !== undefined),
         ).toEqual([]);
@@ -531,6 +569,8 @@ describe.skipIf(process.platform === 'win32')(
       });
 
       // The start: prepare, record the task, run one round, schedule.
+      // 開始時の流れ。
+      // 準備してタスクを記録し、1周期実行して定期実行に登録する。
       const { report, worktree } = await prepare();
       expect(report).toMatchObject({
         headSha: head,
@@ -546,6 +586,7 @@ describe.skipIf(process.platform === 'win32')(
       const { line, events } = await snapshot('--task', id);
       expect(line).toMatchObject({ action: 'fix', headSha: head });
       // The branch is ahead of its base, never behind it.
+      // ブランチはベースより進んでおり、遅れはない。
       expect(line).not.toHaveProperty('baseBehind');
       expect(events.map((e) => e.type)).toEqual([
         'ci_failed',
@@ -600,10 +641,13 @@ describe.skipIf(process.platform === 'win32')(
       // The thread reply reaches GitHub and its answer is lost: `reply`
       // fails, and run again with the same plan it finds the reply on the
       // PR instead of posting it twice.
+      // スレッドへの返信が GitHub に届いても応答が失われると reply は失敗する。
+      // 同じ計画で実行し直したときは PR 上でその返信を見つけ、二重投稿しない。
       updateWorld((world) => {
         world.loseNextAnswer = true;
       });
       // A reply that failed is still owed: the skill runs it again.
+      // 返信の呼び出しが失敗すれば対応は完了していないため、スキルが再実行する。
       await expect(cli('reply', '7', plan, '--task', id)).rejects.toMatchObject(
         {
           refused: 'failed',
@@ -624,6 +668,7 @@ describe.skipIf(process.platform === 'win32')(
       expect(summary.body.endsWith(REPLY_MARKER)).toBe(true);
 
       // What the start reads before it creates the task (its step 8).
+      // 開始処理が手順8でタスクを作る前に読む内容。
       expect(await cli('status', '7')).toMatchObject([
         {
           watches: [
@@ -643,10 +688,14 @@ describe.skipIf(process.platform === 'win32')(
       // cursor, so the first fire reports the stranger's comment the round
       // read, once, as `wait` — a scheduled round ends that without a word —
       // and nothing else: not the watch's own replies.
+      // 周期のスナップショットは gate のカーソルを動かさない。
+      // 定期タスクの初回実行ではその周期で読んだ第三者のコメントを wait として一度報告し、周期は何も表示せず終了する。
+      // 他のイベントも監視自身の返信も報告しない。
       expect(await gate(gateCommand)).toMatchObject([
         { action: 'wait', events: [{ type: 'untrusted_comment', id: 'IC_1' }] },
       ]);
       // Nor, then, the push's green CI.
+      // その後プッシュ済みの先端の CI が成功しても報告しない。
       expect(await gate(gateCommand)).toEqual([]);
       ci(fix, 12, { test: 'SUCCESS', lint: 'SUCCESS' });
       expect(await gate(gateCommand)).toEqual([]);
@@ -673,6 +722,7 @@ describe.skipIf(process.platform === 'win32')(
       const head = prHead();
       ci(head, 11, { test: 'FAILURE' }, 'expected 3, got 4\n');
       // A `--once` round: no task, and the watch ends with it.
+      // --once の周期には定期タスクがなく、その周期とともに監視も終了する。
       const { worktree } = await prepare();
       expect(await cli('sync', '7')).toMatchObject([{ synced: true }]);
       expect((await snapshot()).line).toMatchObject({ action: 'fix' });
@@ -734,6 +784,7 @@ describe.skipIf(process.platform === 'win32')(
 
       // The start's round: the fix agent changed nothing and answered
       // `rerun`.
+      // 開始時の周期で修正エージェントは何も変更せず、rerun と回答した。
       await cli('sync', '7', '--task', id);
       expect((await snapshot('--task', id)).events).toMatchObject([
         { type: 'ci_failed', key: `test@${head}@#110` },
@@ -745,6 +796,7 @@ describe.skipIf(process.platform === 'win32')(
         { rerun: true, runId: 11, checks: ['test'] },
       ]);
       // Nothing pushed, nothing answered, nothing for a person: no summary.
+      // プッシュも返信も人の対応待ちもないため、要約は投稿しない。
       expect(
         await cli('reply', '7', writePlan({ summary: null }), '--task', id),
       ).toMatchObject([{ posted: [] }]);
@@ -753,6 +805,7 @@ describe.skipIf(process.platform === 'win32')(
 
       // The re-run failed too: the gate wakes a round, which may not re-run
       // it again.
+      // 再実行も失敗したので gate が次の周期を起動するが、これ以上同じチェックを再実行してはいけない。
       expect(await gate(gateCommand)).toMatchObject([
         { action: 'fix', events: [{ type: 'ci_failed', runId: 11 }] },
       ]);
@@ -779,6 +832,7 @@ describe.skipIf(process.platform === 'win32')(
         { watches: [{ pushes: 0, needsHuman: [{ sha: head }] }] },
       ]);
       // The user stops the watch (the skill's Section "Stop").
+      // 利用者が監視を停止する（スキルの「Stop」節）。
       expect(await cli('cleanup', '7')).toMatchObject([{ removed: true }]);
 
       expect(writes()).toEqual([
@@ -799,6 +853,8 @@ describe.skipIf(process.platform === 'win32')(
 
       // The start's round: the job hung, and the fix agent answered
       // `rerun`. GitHub re-runs it, and its answer is lost on the way back.
+      // 開始時の周期でジョブが動かなくなり、修正エージェントが rerun と回答する。
+      // GitHub は再実行を受理するが、帰りの応答は失われる。
       await cli('sync', '7', '--task', id);
       const first = `e2e@${head}@#120`;
       expect((await snapshot('--task', id)).events).toMatchObject([
@@ -820,6 +876,7 @@ describe.skipIf(process.platform === 'win32')(
         },
       );
       // Not re-run for sure: the skill leaves it for a person.
+      // この時点では再実行を確認できないので、スキルは人の判断に委ねる。
       const lost = writePlan({
         summary: { body: 'e2e timed out; its re-run got no answer.' },
         handledChecks: [first],
@@ -830,10 +887,12 @@ describe.skipIf(process.platform === 'win32')(
       ]);
       expect(await gate(gateCommand)).toEqual([]);
       // The re-run went ahead all the same, and timed out again.
+      // 再実行は実際には行われ、再び時間切れになった。
       finish(12, 'e2e', 'TIMED_OUT', timedOut);
 
       // The gate wakes a round, and the re-run whose answer was lost was
       // the head's one.
+      // gate が周期を起動するが、応答を失った先の再実行ですでにこの先端の枠を使っている。
       expect(await gate(gateCommand)).toMatchObject([
         { action: 'fix', events: [{ type: 'ci_failed', runId: 12 }] },
       ]);
@@ -841,6 +900,7 @@ describe.skipIf(process.platform === 'win32')(
       const { events } = await snapshot('--task', id);
       expect(events).toMatchObject([{ type: 'ci_failed', check: 'e2e' }]);
       // The re-run's own attempt, the job it queued.
+      // 再実行自身の試行と、それがキューに入れたジョブ。
       const key = events[0]['key'] as string;
       expect(key).toBe(`e2e@${head}@#100001`);
       await cli('ci-log', '7', '12', '--task', id);
@@ -879,6 +939,7 @@ describe.skipIf(process.platform === 'win32')(
       const { worktree } = await prepare();
       const { gate: gateCommand, task: id } = await schedule();
       // The round's commit, push and summary.
+      // この周期が行うコミット、プッシュ、要約。
       const pushes = async (attempt: number, summary: object) => {
         const sha = agentCommits(
           worktree,
@@ -907,6 +968,8 @@ describe.skipIf(process.platform === 'win32')(
 
       // The start's round pushes a fix, whose CI is still running when a
       // member comments.
+      // 開始時の周期が修正をプッシュする。
+      // その CI がまだ実行中の時点でメンバーがコメントする。
       await cli('sync', '7', '--task', id);
       expect((await snapshot('--task', id)).events).toMatchObject([
         { type: 'ci_failed', check: 'test', runId: 11 },
@@ -927,6 +990,8 @@ describe.skipIf(process.platform === 'win32')(
 
       // Round 2 answers the comment with a push of its own: no round reads
       // the second head's result.
+      // 第2周期はそのコメントに自身のプッシュで応じる。
+      // 2番目の先端の結果を読んだ周期はない。
       expect(await gate(gateCommand)).toMatchObject([
         { action: 'fix', events: [{ type: 'issue_comment', id: 'IC_2' }] },
       ]);
@@ -942,6 +1007,7 @@ describe.skipIf(process.platform === 'win32')(
       finish(12, 'test', 'FAILURE', 'expected 3, got 5\n');
       ci(third, 13, { test: 'FAILURE' }, 'expected 3, got 6\n');
       // Meanwhile the base moves on, so the failure may be the base's.
+      // その間にベースも進んだため、失敗の原因はベース側にある可能性がある。
       run(
         bare,
         'update-ref',
@@ -951,6 +1017,8 @@ describe.skipIf(process.platform === 'win32')(
 
       // Round 3 asks GitHub how the second head ended: failed, so it
       // counts with the third.
+      // 第3周期が2番目の先端の結果を GitHub に問い合わせる。
+      // 失敗しているので3番目の先端と合わせて数える。
       const asked = ghCalls().length;
       const round3 = await roundOnFailure();
       expect(round3.event).not.toHaveProperty('exhausted');
@@ -966,6 +1034,8 @@ describe.skipIf(process.platform === 'win32')(
 
       // Round 4: the second, third and fourth heads all failed it. A spent
       // check is not handed to the fix agent, so no base merge is hinted.
+      // 第4周期では2、3、4番目の先端がすべてこのチェックに失敗した。
+      // 回数を使い切ったチェックは修正エージェントに渡さないので、ベースのマージも案内しない。
       const { line, event: spent } = await roundOnFailure();
       expect(spent).toMatchObject({ exhausted: true });
       expect(line).not.toHaveProperty('baseBehind');
@@ -990,6 +1060,7 @@ describe.skipIf(process.platform === 'win32')(
       expect(await cli('cleanup', '7')).toMatchObject([{ removed: true }]);
 
       // A summary per push, and the one that leaves the check for a person.
+      // 各プッシュの要約に加え、チェックを人の対応に委ねる要約を出す。
       expect(writes()).toEqual(
         Array(4).fill(
           'api --method POST repos/o/r/issues/7/comments --input -',
@@ -1020,6 +1091,7 @@ describe.skipIf(process.platform === 'win32')(
       });
 
       // The start's round: the fix agent cannot resolve the conflict.
+      // 開始時の周期で、修正エージェントが競合を解消できない。
       await cli('sync', '7', '--task', id);
       expect((await snapshot('--task', id)).events).toEqual([
         { type: 'conflict' },
@@ -1031,6 +1103,8 @@ describe.skipIf(process.platform === 'win32')(
 
       // A member's comment wakes a round, which pushes; GitHub has not
       // computed the new head's mergeability when the round replies.
+      // メンバーのコメントで起動した周期がプッシュする。
+      // 返信時点では GitHub が新しい先端のマージ可否をまだ計算していない。
       updateWorld((world) => {
         world.comments.push({
           id: 'IC_3',
@@ -1069,12 +1143,14 @@ describe.skipIf(process.platform === 'win32')(
         ),
       ).toMatchObject([{ posted: [{ kind: 'summary' }] }]);
       // Computed since: still conflicting, and still left for a person.
+      // その後の計算でも競合が続き、人の対応待ちの状態を保つ。
       updateWorld((world) => {
         world.pr.mergeable = 'CONFLICTING';
       });
       expect(await gate(gateCommand)).toEqual([]);
 
       // Someone else's push is a head no round answered.
+      // 他の人がプッシュした先端には、まだどの周期も対応していない。
       const theirs = pushFromElsewhere('README.md', 'Add a readme');
       const [woke] = await gate(gateCommand);
       expect(woke['events']).toContainEqual({ type: 'conflict' });
@@ -1105,6 +1181,8 @@ describe.skipIf(process.platform === 'win32')(
       expect(await cli('cleanup', '7')).toMatchObject([{ removed: true }]);
 
       // A reader, and a user GitHub answers 404 for — a no, not an error.
+      // 読み取り権限の利用者と、GitHub が 404 を返す利用者。
+      // 後者は権限なしという回答で、問い合わせ自体の異常ではない。
       for (const author of ['carol', 'dave']) {
         updateWorld((world) => {
           world.pr.author = author;
@@ -1137,6 +1215,7 @@ describe.skipIf(process.platform === 'win32')(
 
     it('runs a scheduled in-place watch end to end: schedule, gate without re-nagging, take-over resume, and cleanup keeping checkout', async () => {
       // Dedicated clean checkout on the PR head branch tracking origin/feat.
+      // origin/feat を追跡する PR の先端ブランチにある、変更のない専用チェックアウト。
       const inPlaceDir = join(dir, 'in-place');
       run(dir, 'clone', '-q', '-b', 'feat', bare, inPlaceDir);
       process.chdir(inPlaceDir);
@@ -1170,6 +1249,7 @@ describe.skipIf(process.platform === 'win32')(
 
       // First round handles the initial failing check, commits in the user's
       // checkout, pushes and replies.
+      // 初回は最初のチェック失敗に対応し、利用者のチェックアウトでコミットしてプッシュし、返信する。
       expect(await cli('sync', '7', '--task', taskId)).toMatchObject([
         { synced: true },
       ]);
@@ -1202,12 +1282,15 @@ describe.skipIf(process.platform === 'win32')(
         [{ posted: [{ kind: 'summary' }] }],
       );
       // Gate stays quiet once CI passes on the pushed head.
+      // プッシュ後の先端で CI が通ったら gate は何も通知しない。
       ci(fixedSha, 12, { test: 'SUCCESS' });
       expect(await gate(gateCmd)).toEqual([]);
 
       // New trusted comment arrives: gate wakes once (advancing cursor) and
       // does not re-nag on the next tick when the user chooses "Not now",
       // while prepared snapshot still surfaces the unhandled comment.
+      // 信頼できる投稿者の新規コメントで gate が一度だけ起動してカーソルが進む。
+      // 利用者が「Not now」を選んでも次の周期で催促せず、準備したスナップショットには未対応のコメントが引き続き現れる。
       updateWorld((world) => {
         world.comments.push({
           id: 'IC_INPLACE_1',
@@ -1238,6 +1321,7 @@ describe.skipIf(process.platform === 'win32')(
 
       // Another session resumes via --in-place --take-over + schedule --again;
       // the old session's gate stops with watched_elsewhere.
+      // 別セッションが --in-place --take-over と schedule --again で再開し、元のセッションの gate は watched_elsewhere で停止する。
       process.env['QWEN_CODE_SESSION_ID'] = 'session-b';
       const [resumed] = await cli(
         'prepare',
@@ -1267,6 +1351,7 @@ describe.skipIf(process.platform === 'win32')(
       ]);
 
       // Cleanup keeps the user's checkout, branch and pushed commit.
+      // 後片付けの後も、利用者のチェックアウト、ブランチ、プッシュしたコミットは残る。
       expect(await cli('cleanup', '7')).toMatchObject([
         { removed: true, inPlace: true },
       ]);
@@ -1320,6 +1405,9 @@ describe.skipIf(process.platform === 'win32')(
       const wt = prep['worktreePath'] as string;
       // Schedule CLI boundary: `schedule --no-resolve` maps argv to watch.resolve === false
       // and emits `--no-resolve` in the tick prompt (then restore default schedule).
+      // CLI の引数から定期設定への反映を確認する。
+      // schedule --no-resolve は watch.resolve === false になり、周期のプロンプトにも --no-resolve が出る。
+      // その後で既定の定期設定に戻す。
       const [schedNoRes] = await cli(
         'schedule',
         '7',
@@ -1340,6 +1428,7 @@ describe.skipIf(process.platform === 'win32')(
 
       // Verify fake-gh projects the PullRequestReviewThread query strictly:
       // omitting `headRefOid` from the selection omits it from the response.
+      // fake-gh が PullRequestReviewThread の問い合わせに従い、選択項目から headRefOid を外せば応答にも含めないことを確認する。
       const projected = JSON.parse(
         execFileSync(
           'gh',
@@ -1360,6 +1449,7 @@ describe.skipIf(process.platform === 'win32')(
       expect(projected.data.node.pullRequest).toEqual({ state: 'OPEN' });
 
       // fake-gh must reject unresolveReviewThread as unsupported (not match resolveReviewThread).
+      // fake-gh は unresolveReviewThread を resolveReviewThread と照合せず、未対応として拒否する必要がある。
       let unresolveStatus: number | null = null;
       try {
         execFileSync(
@@ -1431,6 +1521,7 @@ describe.skipIf(process.platform === 'win32')(
       });
 
       // World reflects PRRT_FIXED resolved and PRRT_DECLINED still open.
+      // テスト環境に PRRT_FIXED は解決済み、PRRT_DECLINED は未解決のままと反映される。
       const worldAfter = JSON.parse(readFileSync(worldPath, 'utf8')) as {
         threads: Array<{ id: string; isResolved?: boolean }>;
       };
@@ -1444,6 +1535,7 @@ describe.skipIf(process.platform === 'win32')(
       ).toBe(false);
 
       // A new thread replied with --no-resolve stays open even when marked resolve: true.
+      // --no-resolve で新しいスレッドに返信した場合、resolve: true の指定があってもスレッドは開いたまま。
       updateWorld((world) => {
         world.threads.push({
           id: 'PRRT_NORESOLVE',
@@ -1507,6 +1599,10 @@ describe.skipIf(process.platform === 'win32')(
       // round snapshots at B, then the contributor rolls the branch back to
       // previously-pushed sha2 and `sync` adopts sha2 without this round
       // pushing. `reply` must refuse to resolve a new thread on sha2.
+      // 巻き戻しのケース。
+      // 別のコントリビューターが sha2 の上に B をプッシュし、次の周期が B でスナップショットを作る。
+      // その後で先端が以前の sha2 に戻り、本周期からのプッシュなしに sync が sha2 を採用する。
+      // reply は sha2 上の新しいスレッドの解決を拒否する必要がある。
       const otherSha = pushFromElsewhere('extra.txt', 'Contributor push B');
       expect(await cli('sync', '7')).toMatchObject([
         { synced: true, headSha: otherSha },
@@ -1530,6 +1626,7 @@ describe.skipIf(process.platform === 'win32')(
       const [snapRollback] = await cli('snapshot', '7');
       expect(snapRollback).toMatchObject({ action: 'fix', headSha: otherSha });
       // External rollback back to previously-pushed sha2.
+      // 外部からの操作で、以前にプッシュした sha2 へ先端が戻る。
       run(bare, 'update-ref', 'refs/heads/feat', sha2);
       run(bare, 'update-ref', 'refs/pull/7/head', sha2);
       expect(await cli('sync', '7')).toMatchObject([
@@ -1569,6 +1666,10 @@ describe.skipIf(process.platform === 'win32')(
       // (seeing PRRT_805), Round 2 snapshots at sha2 after PRRT_806 arrives, then
       // Round 1 commits and pushes with Round 1's --snapshot-round -> push succeeds
       // but withholds lastPush, so Round 2 cannot resolve PRRT_806 without pushing.
+      // プッシュ前に2つのスナップショット取得が交差するケース（P1 #2）。
+      // 第1周期が sha2 で PRRT_805 を読み、第2周期が PRRT_806 の到着後に同じ sha2 を読む。
+      // その後、第1周期がコミットし、自身の --snapshot-round でプッシュする。
+      // プッシュは成功するが lastPush は残さず、第2周期が自分でプッシュせずに PRRT_806 を解決するのを防ぐ。
       updateWorld((world) => {
         world.threads.push({
           id: 'PRRT_805',

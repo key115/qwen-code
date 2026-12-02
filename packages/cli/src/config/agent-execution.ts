@@ -48,6 +48,9 @@ export function agentExecutionFactory(
   fileSourced: (key: string) => boolean = isFileSourcedEnvKey,
 ): ExecutionEnvironmentFactory | undefined {
   // Sandbox and daemon handoffs do not preserve environment provenance.
+  //
+  // 日本語
+  // サンドボックスやデーモンへ処理を引き渡すと、環境変数の由来を保持できない。
   if (
     process.platform === 'win32' ||
     env['SANDBOX'] ||

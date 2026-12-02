@@ -62,6 +62,9 @@ describe('FakeAgent', () => {
       onStart: (a) => a.setStatus(AgentStatus.RUNNING),
     });
     // onStart set RUNNING; start() only sets IDLE if still INIT
+    //
+    // 日本語
+    // onStart が RUNNING を設定しました。start() は、まだ INIT の場合だけ IDLE にします。
     expect(agent.getStatus()).toBe(AgentStatus.RUNNING);
   });
 
@@ -79,6 +82,9 @@ describe('FakeAgent', () => {
     agent.enqueueMessage('test');
 
     // Should have gone IDLE → RUNNING → IDLE
+    //
+    // 日本語
+    // IDLE、RUNNING、IDLE の順に遷移するはずです。
     expect(events).toHaveLength(2);
     expect(events[0]!.newStatus).toBe(AgentStatus.RUNNING);
     expect(events[1]!.newStatus).toBe(AgentStatus.IDLE);
@@ -98,6 +104,9 @@ describe('FakeAgent', () => {
     expect(agent.getStatus()).toBe(AgentStatus.RUNNING);
 
     // Manual idle
+    //
+    // 日本語
+    // 手動でアイドル状態にします。
     agent.goIdle();
     expect(agent.getStatus()).toBe(AgentStatus.IDLE);
   });
@@ -115,6 +124,9 @@ describe('FakeAgent', () => {
     resolvePromise();
     await promise;
     // Give microtask queue a tick
+    //
+    // 日本語
+    // マイクロタスクのキューが進むのを待ちます。
     await new Promise((r) => setTimeout(r, 0));
 
     expect(agent.getStatus()).toBe(AgentStatus.IDLE);
@@ -133,10 +145,13 @@ describe('FakeAgent', () => {
   });
 
   // Each action runs on a started (IDLE) agent and must emit nothing.
+  //
+  // 日本語
+  // 各操作は起動済みの IDLE のエージェントで行い、何も通知しないことを確認します。
   it.each([
     [
       'does not emit when status is unchanged',
-      (a: FakeAgent) => a.setStatus(AgentStatus.IDLE), // same as current
+      (a: FakeAgent) => a.setStatus(AgentStatus.IDLE), // same as current（現時点と同じ状態です。）
     ],
     ['goIdle is a no-op if not RUNNING', (a: FakeAgent) => a.goIdle()],
     [
@@ -204,7 +219,7 @@ describe('FakeAgent', () => {
     const agent = await started();
     agent.abort();
 
-    await agent.waitForCompletion(); // should not hang
+    await agent.waitForCompletion(); // should not hang（処理が止まったままにならないことを確認します。）
     expect(agent.getStatus()).toBe(AgentStatus.CANCELLED);
   });
 
@@ -213,7 +228,7 @@ describe('FakeAgent', () => {
     agent.enqueueMessage('one');
     agent.enqueueMessage('two');
 
-    await agent.waitForMessageCount(2); // should not hang
+    await agent.waitForMessageCount(2); // should not hang（処理が止まったままにならないことを確認します。）
     expect(agent.getReceivedMessages()).toHaveLength(2);
   });
 

@@ -44,6 +44,10 @@ import java.util.Locale;
  * broker can run multi-tenant without an external gateway. Active only when
  * the resolved mode is SIGNED; internal routes stay protected by the writer
  * binding credential instead.
+ *
+ * 日本語
+ * テナントと操作主体のヘッダーの組み合わせを HMAC 署名で認証する。外部ゲートウェイなしで Broker をマルチテナントで
+ * 動かすための仕組みで、有効な認証モードが SIGNED のときだけ動作する。内部ルートは引き続き書き手の紐付けの認証情報で保護する。
  */
 @Component
 public class SignatureAuthFilter extends OncePerRequestFilter
@@ -75,11 +79,19 @@ public class SignatureAuthFilter extends OncePerRequestFilter
         String path = PublicSurface.pathWithinApplication(request);
         // The terminal upgrade authenticates with the single-use ticket, not
         // the signature headers a browser WebSocket cannot set.
+        //
+        // 日本語
+        // ブラウザーの WebSocket では署名ヘッダーを設定できないため、
+        // 端末のアップグレードは使い捨てチケットで認証する。
         if (PublicSurface.terminalUpgrade(request)) {
             return true;
         }
         // Coverage follows the routed path (as the tenant filter does); the
         // canonical string still signs the raw request URI.
+        //
+        // 日本語
+        // 適用範囲はテナントフィルターと同様にルーティング先のパスから決める。
+        // 署名の正規文字列には引き続き生のリクエスト URI を使う。
         return !PublicSurface.covers(path);
     }
 
@@ -90,6 +102,9 @@ public class SignatureAuthFilter extends OncePerRequestFilter
         String tenantId = request.getHeader(TenantContextFilter.HEADER);
         if (tenantId == null) {
             // The tenant filter answers a missing tenant with 400.
+            //
+            // 日本語
+            // テナントが指定されていない場合はテナントフィルターが 400 を返す。
             chain.doFilter(request, response);
             return;
         }
@@ -106,6 +121,10 @@ public class SignatureAuthFilter extends OncePerRequestFilter
         }
         // getHeader signs the first value while the controllers bind the
         // comma-joined pair, so a repeated key must be refused outright.
+        //
+        // 日本語
+        // getHeader は先頭の値を署名対象にし、コントローラーはコンマで
+        // 連結した値を受け取る。両者の解釈を一致させるため、同じキーの繰り返しは拒否する。
         if (Collections.list(
                 request.getHeaders(IDEMPOTENCY_HEADER)).size() > 1) {
             reject(request, response, HttpServletResponse.SC_BAD_REQUEST,
@@ -139,6 +158,13 @@ public class SignatureAuthFilter extends OncePerRequestFilter
         // substitute body on the same method and path inside the window. The
         // per-request buffer is bounded; the aggregate is bounded by the
         // servlet worker-thread count times that limit.
+        //
+        // 日本語
+        // 本文は署名の対象なので、ここでバッファーに保存し、
+        // 後続のフィルターにも同じ本文を渡す。これにより、
+        // 有効期間内に同じメソッドとパスで使われる署名も、
+        // 元の本文だけを認証する。バッファーにはリクエスト単位で上限を設け、
+        // 全体はその上限とサーブレットのワーカースレッド数の積までに抑える。
         long maxBody = security.getMaxSignedBodyBytes();
         long declared = request.getContentLengthLong();
         if (declared > maxBody) {
@@ -236,6 +262,15 @@ public class SignatureAuthFilter extends OncePerRequestFilter
             // decoded content then depends on the signed bytes alone. MVC
             // reads the header, not getReader(), so the pin must live on
             // the header accessors.
+            //
+            // 日本語
+            // charset パラメーターは署名対象外だが、Unicode 以外の
+            // 文字セットを指定すると、Spring の JSON デコーダーに
+            // よる署名済みバイト列の解釈が変わる。JSON のエンコーディングは RFC
+            // 8259 で UTF-8 と定められているため、JSON メディアタイプでは
+            // 後続処理に見える Content-Type を UTF-8 に固定し、
+            // 復号結果が署名済みバイト列だけで決まるようにする。MVC は
+            // getReader() ではなくヘッダーを読むため、ヘッダーのアクセサーで固定する。
             @Override
             public String getContentType() {
                 return pinJsonUtf8(super.getContentType());
@@ -409,6 +444,12 @@ public class SignatureAuthFilter extends OncePerRequestFilter
     // under-declared body cannot outgrow the bound. The presize hint from
     // the declared length is capped at the chunk size: a client-controlled
     // Content-Length must not pin the full bound before a byte arrives.
+    //
+    // 日本語
+    // 読み取りが上限を超えた時点で null を返す。
+    // チャンク転送や実際より小さい長さの申告でも上限を超えて蓄積しない。
+    // Content-Length はクライアントが決めるため、事前確保サイズの目安は
+    // チャンクサイズまでとし、最初の 1 バイトが届く前に上限いっぱいを確保しない。
     private static byte[] readBounded(InputStream source, long max,
             long declared) throws IOException {
         int hint = (int) Math.min(8192L, Math.min(Math.max(declared, 0),

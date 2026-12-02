@@ -111,6 +111,8 @@ describe('useAtCompletion with peer sessions', () => {
   it('[AC4] shows the peer once the first roster load lands', async () => {
     // The roster is cold on the first keystroke, so the row can only appear if
     // the load that the search itself kicked off replays the completion.
+    // 最初のキー入力時点ではピアの一覧が未取得です。
+    // 検索自身が開始した読み込みで補完が再実行された場合にだけ、その行が表示されます。
     const { result } = await renderHook(() =>
       useHarness('rev', mockConfig, testRootDir),
     );
@@ -143,6 +145,8 @@ describe('useAtCompletion with peer sessions', () => {
   it('offers no peer rows when the surface cannot act on them', async () => {
     // Remote-controller mode: submit never reaches the local attachment
     // pipeline, so a row here would insert a token nothing acts on.
+    // リモートコントローラーのモードでは、送信がローカル側の添付処理に届きません。
+    // 候補を出すと、どの処理も扱わないトークンを挿入することになります。
     const { result } = await renderHook(() =>
       useHarness('rev', mockConfig, testRootDir, false),
     );

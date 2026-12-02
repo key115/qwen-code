@@ -16,6 +16,10 @@ import java.util.Optional;
  * JDBC ledger of the H5 channel delivery outbox. Times are the database
  * clock's epoch milliseconds, the store's convention, so gmt_create and
  * gmt_modified never depend on an application host's clock.
+ *
+ * H5 のチャネル配送アウトボックスの JDBC 台帳。ストアの慣例どおりデータベース時計の Unix
+ * エポックからのミリ秒を使い、gmt_create と gmt_modified をアプリケーションホストの時計に依存さ
+ * せない。
  */
 public final class JdbcChannelDeliveryRepository
         implements ChannelDeliveryRepository {
@@ -63,6 +67,7 @@ public final class JdbcChannelDeliveryRepository
                     candidate.state(), receiptJson(candidate.providerReceipt()), now, now);
         } catch (DuplicateKeyException duplicate) {
             // A retried create of one delivery: keep the first row.
+            // 同じ配送の作成が再試行された場合は最初の行を維持する。
         }
         Optional<ChannelDelivery> stored = find(candidate.tenantId(),
                 candidate.channelInstanceId(), candidate.deliveryId());

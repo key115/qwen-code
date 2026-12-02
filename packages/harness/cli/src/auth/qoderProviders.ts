@@ -23,6 +23,9 @@ import type { SettingsService } from '@qwen-code/resource';
  * uses it so an existing login keeps contributing Qoder models even when
  * settings select another provider.
  */
+// このプロセスで Qoder のアカウントを使えるかどうか。設定で別のプロバイダーを
+// 選択していても、ログイン済みの Qoder モデルを候補に含められるよう、
+// プロバイダーの組み立てで使う。
 export function isQoderAccountConfigured(): boolean {
   return QODER_ACCOUNT_REGIONS.some((region) =>
     hasQoderStoredAccount(region),
@@ -30,6 +33,7 @@ export function isQoderAccountConfigured(): boolean {
 }
 
 /** Prefer the configured region, then any region that has a stored account. */
+// 設定されたリージョンを優先し、次にアカウントが保存されているリージョンを探す。
 export function resolveConfiguredQoderRegion(): QoderAccountRegion {
   const preferred = resolveQoderAccountRegion();
   if (hasQoderStoredAccount(preferred)) return preferred;
@@ -44,6 +48,9 @@ export function resolveConfiguredQoderRegion(): QoderAccountRegion {
  * over the shared Responses codecs. Registered for `qoder-oauth` or whenever a
  * Qoder account is already available.
  */
+// Qoder の OAuth プロバイダー。共通の Responses コーデックを使い、リクエストの帰属先を
+// 明示した動的な qcode カタログを提供する。`qoder-oauth` を選んだ場合、または利用可能な
+// Qoder アカウントがすでにある場合に登録する。
 export function createQoderProviders(
   settingsService: SettingsService,
   _transportManager: ModelTransportManager,

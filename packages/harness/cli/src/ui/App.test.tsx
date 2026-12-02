@@ -234,7 +234,7 @@ describe('App', () => {
     });
 
     expect(lastFrame()).toContain('Tips for getting started');
-    expect(lastFrame()).toContain('Action Required'); // From ToolConfirmationQueue
+    expect(lastFrame()).toContain('Action Required'); // From ToolConfirmationQueue（ToolConfirmationQueue に由来する。）
     expect(lastFrame()).toContain('Composer');
     expect(lastFrame()).toMatchSnapshot();
     unmount();

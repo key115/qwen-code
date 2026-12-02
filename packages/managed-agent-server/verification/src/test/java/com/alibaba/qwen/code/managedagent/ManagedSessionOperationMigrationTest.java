@@ -17,7 +17,9 @@ import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-/** Fresh lifecycle admissions retain request identity across retries and claims. */
+/** Fresh lifecycle admissions retain request identity across retries and claims.
+ * 新しいライフサイクル操作の受付は、再試行や処理権取得をまたいで要求の同一性を保つ。
+ */
 class ManagedSessionOperationMigrationTest {
     @Test
     void completesFreshLifecycleOperationsAndReplaysTheirOriginalKeys() {

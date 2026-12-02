@@ -2,6 +2,11 @@
 //!
 //! The callback is immutable constructor configuration. It is never exposed as
 //! a tool and Cua does not prescribe or render a consent interface.
+//!
+//! 通常の認可後に残る判断を信頼済みホストに渡すためのアダプター。
+//!
+//! コールバックはコンストラクターで固定する。ツールとして
+//! 公開せず、同意を求める UI の設計や描画も Cua では行わない。
 
 use std::sync::Arc;
 
@@ -28,6 +33,11 @@ pub struct DriverAuthorizationDecision {
 ///
 /// `resource_json` contains an attested resource identity. Hosts must avoid
 /// logging it or forwarding it to a model.
+///
+/// 信頼済みホストコードだけに渡す、内容を限定した要求。
+///
+/// `resource_json` に含まれるのは検証済みのリソース識別情報である。
+/// ホストはこの値をログに記録したりモデルに渡したりしてはならない。
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct DriverAuthorizationRequest {
     pub schema: String,
@@ -58,6 +68,12 @@ pub enum DriverAuthorizationHostError {
 /// Cua invokes this only for a residual boundary whose active permission mode
 /// requires a host grant. Routine standard-mode automation and every
 /// in-manifest bounded operation bypass it.
+///
+/// 信頼済みの埋め込みアプリケーションが任意で実装するコールバック。
+///
+/// Cua がこのコールバックを呼ぶのは、通常の認可後に残った判断について、
+/// 現在の権限モードでホストの許可を要する場合だけである。標準モードの
+/// 日常的な自動操作とマニフェストに記載された範囲内の操作では呼び出さない。
 #[uniffi::export(with_foreign)]
 #[async_trait]
 pub trait DriverAuthorizationHost: Send + Sync {

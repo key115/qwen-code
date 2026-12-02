@@ -772,7 +772,7 @@ export interface CreateSubSessionInfo {
   model?: string;
   /** Optional named group for a scheduled-task run session. */
   groupId?: string;
-  /** Optional display name for the sub-session in the session list. */
+  /** Optional display name for the sub-session in the session list. （セッション一覧に表示するサブセッションの任意の名前。） */
   name?: string;
   /**
    * Registered workspace (absolute path or id) to run the sub-session in.
@@ -806,7 +806,7 @@ export interface CreateSubSessionInfo {
  * (the sub-session's first-turn output) is present only for `'first-turn'`. */
 export interface CreateSubSessionResult {
   sessionId: string;
-  /** Canonical destination for a cross-workspace session link. */
+  /** Canonical destination for a cross-workspace session link. （ワークスペースをまたぐセッションリンクの正規化済みの宛先。） */
   workspaceCwd?: string;
   result?: string;
   stopReason?: string;

@@ -10,6 +10,9 @@ import { Logger } from '@qwen-code/qwen-code-core/core/logger.js';
 
 /**
  * Hook to manage the logger instance.
+ *
+ * 日本語
+ * ロガーのインスタンスを管理するフック。
  */
 export const useLogger = (storage: Storage, sessionId: string) => {
   const [ready, setReady] = useState<{

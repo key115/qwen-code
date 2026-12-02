@@ -22,15 +22,18 @@ interface ToolsListProps {
 }
 
 /** Tool category key. */
+// ツールの分類を表すキー。
 type ToolCategory = 'builtin' | 'mcp';
 
 /** Human-readable labels for each category. */
+// 分類ごとの表示名。
 const CATEGORY_LABELS: Record<ToolCategory, string> = {
   builtin: 'Built-in',
   mcp: 'MCP',
 };
 
 /** Display order for categories. */
+// 分類の表示順。
 const ORDERED_CATEGORIES: ToolCategory[] = ['builtin', 'mcp'];
 
 const ALL_CATEGORY_VALUES = new Set<string>(ORDERED_CATEGORIES);
@@ -47,8 +50,12 @@ const MAX_ITEMS_TO_SHOW = 10;
  * Uses BaseTabDialog + SettingsListPanel for consistent UI patterns.
  * ESC closes the view.
  */
+// 登録済みのツールを、組み込みと MCP のタブに分けて一覧表示する全画面のダイアログ。
+// 各ツールは読み取り専用で、名前のすぐ下に説明を表示する。
+// BaseTabDialog と SettingsListPanel で他の画面と操作をそろえ、Esc で閉じる。
 export const ToolsList: React.FC<ToolsListProps> = ({ tools, onClose }) => {
   // Categorize tools
+  // ツールを種類別に分ける。
   const { categoryCounts, initialTab } = useMemo(() => {
     const counts = new Map<ToolCategory, number>();
     for (const cat of ORDERED_CATEGORIES) {
@@ -60,6 +67,7 @@ export const ToolsList: React.FC<ToolsListProps> = ({ tools, onClose }) => {
     }
 
     // Pick the first non-empty tab in display order
+    // 表示順で最初に項目があるタブを選ぶ。
     let first: ToolCategory = 'builtin';
     for (const cat of ORDERED_CATEGORIES) {
       if ((counts.get(cat) ?? 0) > 0) {
@@ -73,6 +81,7 @@ export const ToolsList: React.FC<ToolsListProps> = ({ tools, onClose }) => {
   const [activeTab, setActiveTab] = useState<ToolCategory>(initialTab);
 
   // Build tabs (only show tabs that have tools)
+  // ツールがある種類だけタブを作る。
   const tabs: TabItem[] = useMemo(
     () =>
       ORDERED_CATEGORIES.filter(
@@ -85,6 +94,7 @@ export const ToolsList: React.FC<ToolsListProps> = ({ tools, onClose }) => {
   );
 
   // Filter and sort tools for active tab
+  // 選択中のタブのツールを絞り込み、並べ替える。
   const filteredTools = useMemo(
     () =>
       tools
@@ -98,6 +108,7 @@ export const ToolsList: React.FC<ToolsListProps> = ({ tools, onClose }) => {
   );
 
   // Max tools across all tabs for stable layout height
+  // タブを切り替えても表示の高さを保てるよう、1つのタブにあるツール数の最大値を求める。
   const maxToolsAcrossTabs = useMemo(() => {
     let max = 0;
     for (const count of categoryCounts.values()) {
@@ -107,6 +118,7 @@ export const ToolsList: React.FC<ToolsListProps> = ({ tools, onClose }) => {
   }, [categoryCounts]);
 
   // Convert tools to SettingsDialogItem[]
+  // ツールを SettingsDialogItem の配列に変換する。
   const listItems: SettingsDialogItem[] = useMemo(
     () =>
       filteredTools.map((tool) => ({
@@ -125,6 +137,7 @@ export const ToolsList: React.FC<ToolsListProps> = ({ tools, onClose }) => {
   const handleClose = onClose ?? (() => {});
 
   // No-op handlers for read-only mode
+  // 読み取り専用の一覧で使う、何もしないハンドラー。
   const noopToggle = (_key: string, _item: SettingsDialogItem) => {};
   const noopEdit = (
     _key: string,

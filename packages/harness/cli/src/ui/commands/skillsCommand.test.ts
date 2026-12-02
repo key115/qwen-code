@@ -189,6 +189,7 @@ describe('skillsCommand', () => {
         (s) => s.name === 'reload',
       )!;
       // Make reload take some time so timer can fire
+      // タイマーが発火するまで再読み込みに時間がかかるようにする。
       const reloadSkillsMock = vi.fn().mockImplementation(async () => {
         await new Promise((resolve) => setTimeout(resolve, 200));
       });
@@ -197,9 +198,11 @@ describe('skillsCommand', () => {
       const actionPromise = reloadCmd.action!(context, '');
 
       // Initially, no pending item (flicker prevention)
+      // 表示のちらつきを避けるため、最初は保留項目を表示しない。
       expect(context.ui.setPendingItem).not.toHaveBeenCalled();
 
       // Fast forward 100ms to trigger the pending item
+      // 100ms 進め、保留項目の表示を開始する。
       await vi.advanceTimersByTimeAsync(100);
       expect(context.ui.setPendingItem).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -209,10 +212,12 @@ describe('skillsCommand', () => {
       );
 
       // Fast forward another 100ms (reload complete), but pending item should stay
+      // さらに 100ms 進めて再読み込みが完了しても、保留項目はまだ表示しておく。
       await vi.advanceTimersByTimeAsync(100);
       expect(context.ui.setPendingItem).not.toHaveBeenCalledWith(null);
 
       // Fast forward to reach 500ms total
+      // 開始から合計 500ms に達するまで進める。
       await vi.advanceTimersByTimeAsync(300);
       await actionPromise;
 
@@ -283,7 +288,7 @@ describe('skillsCommand', () => {
         const skillManager =
           context.services.agentContext!.config.getSkillManager();
         vi.mocked(skillManager.getSkills).mockReturnValue([
-          { name: 'skill2' }, // skill1 removed, skill3 added
+          { name: 'skill2' }, // skill1 removed, skill3 added（skill1 が削除され、skill3 が追加された。）
           { name: 'skill3' },
         ] as SkillDefinition[]);
       });

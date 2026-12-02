@@ -32,6 +32,14 @@ import java.util.concurrent.ConcurrentHashMap;
  * advice: the refusal-diagnosis advice (which changes the 400 envelope) must
  * exist only in the publication witness's context, since the wedge witness
  * observes the production envelope as it is.
+ *
+ * 本番の公開コントローラーと許可・データ・受付の各ストアを、インメモリのオブジェクトストアと
+ * 組み合わせる。環境を用意したテストでのみ起動できる、OSS を使う条件付きの
+ * ToolPublicationConfiguration に対応する。プローブ統合テストの予約・終了分岐はオブジェクトの
+ * バイト列に触れないため、ストアには安定したインメモリスタブを使える。
+ * HostedBackgroundPublicationGate と HostedRecoveryWedgeGate が共用する。リクエストのアドバイス
+ * は意図的に含めない。400 のエンベロープを変える拒否診断は公開機能のテストのコンテキストだけに置
+ * き、停止状態を検証するテストでは本番の応答をそのまま観測するためである。
  */
 @Configuration(proxyBeanMethods = false)
 public final class PublicationProbeWiring {

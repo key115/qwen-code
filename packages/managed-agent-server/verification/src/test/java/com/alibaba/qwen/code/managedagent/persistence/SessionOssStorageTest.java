@@ -19,7 +19,7 @@ import java.util.UUID;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/** H2 coverage for S1a resource externalization and S1b journal packs. */
+/** H2 coverage for S1a resource externalization and S1b journal packs. （S1a のリソース外部化と S1b のジャーナルパックを H2 で検証する。） */
 class SessionOssStorageTest {
     private static final String TENANT = "tenant-oss";
     private static final String WORKSPACE = "workspace-oss";
@@ -127,6 +127,8 @@ class SessionOssStorageTest {
         resources.upload(TENANT, SESSION, "res-quarantine", wrong);
         // The controller wraps finalize in a transaction that rolls back on the fail-closed
         // throw; the quarantine must still persist because it commits REQUIRES_NEW.
+        // コントローラーは確定処理をトランザクションで包み、安全側で例外を投げるとロールバックする。
+        // 隔離は REQUIRES_NEW で別途コミットするため、その場合でも永続化される必要がある。
         TransactionTemplate outer =
                 new TransactionTemplate(new DataSourceTransactionManager(jdbc.getDataSource()));
         assertThatThrownBy(() -> outer.executeWithoutResult(status ->

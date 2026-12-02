@@ -14,12 +14,35 @@
 //! `capture_mode` is still *accepted* on `get_window_state` so older MCP/CLI
 //! callers don't hard-break under `additionalProperties:false`, but it has no
 //! effect — both tree and screenshot come back regardless of its value.
+//!
+//! `capture_mode` は**非推奨。指定しても効果はない。**
+//!
+//! 現在の `get_window_state` は認識方式にかかわらず、要素ツリーと
+//! スクリーンショットを必ず両方返す。画像を扱えるエージェントは両方から対象を
+//! 特定し、結果を照合できる。Electron が入力をそのまま確認済みとして返す、
+//! Catalyst が null を返す、仮想化された表示範囲外のフレームが `h:1` に
+//! なるなど、ツリーだけでは誤ることがあるため、照合用の画像を常に返す。
+//!
+//! 入力方式を選ぶのは*キャプチャ時*ではなく、対象を
+//! 指定する*操作時*である。**アクセシビリティ経由の
+//! 要素操作**は `element_index` または `element_token` で
+//! 指定し、**ピクセル経由の要素操作**は `x` と `y` で指定する。
+//!
+//! 古い MCP／CLI クライアントが `additionalProperties:false` によって
+//! 拒否されるのを防ぐため、`get_window_state` は今も `capture_mode` を
+//! *受け付ける*。値にかかわらず、ツリーとスクリーンショットを両方返す。
 
 /// The `capture_mode` JSON-schema fragment, shared by every platform's
 /// `get_window_state` so the (deprecated) param advertises an identical shape
 /// across macOS / Linux / Windows. Retained for back-compat only — see the
 /// module docs. The enum keeps `ax` / `vision` so a client that still sends one
 /// validates, but the value is ignored.
+///
+/// `capture_mode` の JSON Schema 断片。全プラットフォームの
+/// `get_window_state` が共有し、macOS、Linux、Windows でこの
+/// 非推奨パラメーターを同じ形で公開する。後方互換のためだけに残して
+/// いる。詳細はモジュールの説明を参照。今も `ax` または `vision` を
+/// 送るクライアントが検証を通るよう列挙値を維持し、指定された値は無視する。
 pub fn capture_mode_schema() -> serde_json::Value {
     serde_json::json!({
         "type": "string",
@@ -41,10 +64,12 @@ mod tests {
     fn schema_is_marked_deprecated_and_keeps_enum_for_back_compat() {
         let schema = capture_mode_schema();
         // Enum retained so an old client sending ax/vision still validates.
+        // 古いクライアントが ax または vision を送っても検証を通るよう、列挙値を維持する。
         let modes = schema["enum"].as_array().unwrap();
         assert!(modes.iter().any(|m| m == "ax"));
         assert!(modes.iter().any(|m| m == "vision"));
         // Description must signal it's a no-op so nobody relies on it.
+        // この指定に依存する利用者が出ないよう、効果がないことを説明に明記する。
         let desc = schema["description"].as_str().unwrap();
         assert!(desc.contains("DEPRECATED"), "must flag deprecation: {desc}");
         assert!(desc.contains("both"), "must say both are returned: {desc}");

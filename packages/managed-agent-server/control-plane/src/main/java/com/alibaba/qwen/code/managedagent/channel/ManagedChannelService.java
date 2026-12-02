@@ -74,6 +74,15 @@ import java.util.function.Supplier;
  * ledger follows; a claim that outlives its lease settles unknown and is
  * never resent; an explicit resend opens a new chain. Public reads serve
  * the three channel resources over the committed rows.
+ *
+ * H5b/H5c の制御プレーンのチャネルサービス。受信時にはプラットフォームイベントの4要素の識別子
+ * （V47 経路行）で重複を除き、経路の Session を解決または作成して、入力の受け入れを Harness
+ * に依頼する。経路リビジョン・入力・ウェイクは1つのジャーナルトランザクションで記録する。
+ * V47 行が受理済みになるのは Harness の応答後なので、どの時点で異常終了してもコミット済みの受理
+ * 結果に戻る。送信時にはアダプターが処理権を取得する。各段階で Harness が先に記録のリビジョンを
+ * コミットし、V47 台帳が追従する。リースを越えて残った処理は結果不明として確定し、自動で再送
+ * しない。明示的な再送は新しい配送系列として開始する。公開の読み取りはコミット済みの行から3種類
+ * のチャネルリソースを返す。
  */
 @Service
 public class ManagedChannelService {
@@ -127,12 +136,15 @@ public class ManagedChannelService {
     }
 
     // --- trusted adapter surface ---
+    // 信頼済みアダプター向けのインターフェース
 
     public ChannelInstanceView register(String tenantId, String channelId,
             RegisterChannelRequest request) {
         requireChannelId(channelId);
         // The actor column is VARCHAR under a PAD SPACE collation: a
         // trailing-space variant would fold onto another actor's identity.
+        // actor 列は PAD SPACE 照合順序の VARCHAR である。末尾に空白を加えた値は、別の操作主体の識別子と
+        // 同一視され得る。
         String actorId = request.actorId();
         if (actorId == null || actorId.isBlank()
                 || Character.isWhitespace(
@@ -153,6 +165,7 @@ public class ManagedChannelService {
                 || request.cwdRelative().isBlank() ? "."
                 : request.cwdRelative();
         // The selection validates the identifiers the way creation will.
+        // 選択時にも、作成時と同じ方法で識別子を検証する。
         try {
             new WorkspaceSelection(request.workspaceId(), cwd);
         } catch (IllegalArgumentException error) {
@@ -224,6 +237,8 @@ public class ManagedChannelService {
             // Redelivery of an admitted event: the original admission,
             // nothing new in the journal. The Harness answers the committed
             // revision when it can; the row alone answers when it cannot.
+            // 受理済みイベントが再配信された場合は、ジャーナルに新たに記録せず元の受理結果を返す。
+            // 可能なら Harness がコミット済みリビジョンを返し、それができなければ行だけで応答する。
             try {
                 Map<String, Object> replay = harness.runChannelOperation(
                         tenantId, binding.sessionId(), submitBody(instance,
@@ -263,6 +278,8 @@ public class ManagedChannelService {
         List<ClaimedDelivery> claimed = new ArrayList<>();
         // The discovery query, not a window of the newest bindings, is what
         // makes every owed delivery reachable however old its thread is.
+        // 新しいバインディングの一部に探索対象を限らない。探索クエリを使うことで、古いスレッドの未処理
+        // 配送もすべて見つけられる。
         for (String sessionId : instances.listSessionsWithPendingDeliveries(
                 tenantId, channelId, MAX_CLAIM_SESSIONS)) {
             if (claimed.size() >= limit) {
@@ -322,6 +339,9 @@ public class ManagedChannelService {
         // terminal state: the reconciler skips terminal deliveries, so a
         // receipt written after stepLedger closed the delivery would leave a
         // gap no recovery entry can reach.
+        // 配送行が終端状態に達する前にセグメントの受領記録を永続化する。照合処理は終了済みの配送を読み
+        // 飛ばすため、stepLedger が配送を閉じた後に受領記録を書こうとすると、復旧経路のどこからも埋めら
+        // れない欠落が生じる。
         if ("accepted".equals(request.outcome())) {
             boolean stored = segments.receipt(tenantId, channelId, deliveryId,
                     request.ordinal(), request.providerMessageId());
@@ -330,6 +350,9 @@ public class ManagedChannelService {
             // before the segment ledger existed. Only the missing row needs
             // convergence: plan it from the committed record and retry, so the
             // receipt is durable before the line closes.
+            // false は、すでに受領記録がある無害な再生か、セグメント台帳の導入前に配送の処理権が取得され、
+            // 行が一度も計画されていない場合を示す。後者だけはコミット済み記録から計画して再試行し、
+            // 配送行を閉じる前に受領記録を永続化する。
             if (!stored && segments.list(tenantId, channelId, deliveryId).stream()
                     .noneMatch(segment -> segment.ordinal() == request.ordinal())) {
                 instances.findDeliveryRecord(tenantId, claim.sessionId(), deliveryId)
@@ -372,6 +395,8 @@ public class ManagedChannelService {
         // Reject a resent id that already names a different first segment
         // before planning, so a refused resend leaves no orphan segment rows
         // under the existing delivery's key.
+        // 再送 ID がすでに別の先頭セグメントを指していれば、計画の前に拒否する。拒否後に既存配送のキーの
+        // 下でセグメント行が孤立するのを防ぐ。
         deliveries.find(tenantId, channelId, resentId).ifPresent(existing -> {
             if (!existing.segmentId().equals(String.valueOf(first.get("segmentId")))
                     || existing.ordinal() != ((Number) first.get("ordinal")).intValue()) {
@@ -381,6 +406,10 @@ public class ManagedChannelService {
                 // ApiExceptionHandler.logInternalRefusal). Both ordinals are
                 // logged: an ordinal-only divergence keeps the segment ids
                 // identical, so the ids alone would not say what diverged.
+                // 系列が一致する再生は同じ結果に収束する設計なので、ここに来るのは Harness と台帳の内容が
+                // 実際に異なる場合である。ログには識別子だけを残し、要求本文を含めない
+                // （ApiExceptionHandler.logInternalRefusal を参照）。順序番号だけが異なる場合はセグメント
+                // ID だけでは差が分からないので、双方の順序番号も記録する。
                 LOG.warn("channel resend identity conflict tenant={}"
                         + " channel={} delivery={} resent={} storedSegment={}"
                         + " storedOrdinal={} resentSegment={} resentOrdinal={}",
@@ -395,6 +424,9 @@ public class ManagedChannelService {
         // The new chain carries only the segments proven unsent, so none of
         // them holds a receipt yet. Plan them before the delivery row is
         // visible, so a public read never sees an empty segments array.
+        // 新しい系列には未送信と確認できたセグメントだけを含めるため、受領記録はまだ1つもない。
+        // 公開の読み取りで segments が空にならないよう、配送行が見えるようになる前にセグメントを計画
+        // する。
         List<SegmentLedger> plan = new ArrayList<>();
         for (Object entry : resentSegments) {
             Map<?, ?> segment = (Map<?, ?>) entry;
@@ -411,6 +443,13 @@ public class ManagedChannelService {
         // is only a PREFIX of the plan is a valid transient — plan() inserts
         // row by row and the claim sweep may have materialized segment 0
         // already — so it converges instead of conflicting (review 5855558143).
+        // 先頭の検査で確認できるのは最初のセグメントの一致だけである。セグメント0だけを共有して途中から
+        // 異なる場合、INSERT IGNORE の一意キーは順序番号を含まず (tenant_id, channel_id, delivery_id,
+        // segment_id) なので、同じ順序番号に新旧の2行が並ぶ混在した系列になり得る。計画前に (segmentId,
+        // ordinal) の系列全体を比較し、不一致を拒否する（レビュー 5853133846）。保存済み部分が計画の先頭
+        // 部分と一致するだけなら正当な途中状態である。plan() は1行ずつ挿入し、処理権の走査が先に
+        // セグメント0を作成していることがあるため、この場合は競合にせず残りを反映する（レビュー
+        // 5855558143）。
         List<SegmentLedger> stored = segments.list(tenantId, channelId, resentId);
         int divergence = stored.isEmpty() ? -1 : firstChainDivergence(stored, plan);
         if (divergence >= 0) {
@@ -421,6 +460,8 @@ public class ManagedChannelService {
             // Name the diverging position and both segment identities — the
             // counts alone are equal in an equal-length divergence and say
             // nothing. Identities only, never the request body.
+            // どの位置で異なったかと、双方のセグメント識別子を示す。長さが同じ系列の不一致は件数では判断
+            // できない。要求本文は記録しない。
             LOG.warn("channel resend chain conflict tenant={} channel={}"
                     + " delivery={} resent={} position={}"
                     + " storedSegment={} storedOrdinal={}"
@@ -450,6 +491,12 @@ public class ManagedChannelService {
      * chain the plan will complete). Both are ordered by ordinal; receipts are
      * ignored — a replayed resend carries none while the stored chain may
      * already hold some. A stored chain longer than the plan diverges at the
+     *
+     * 保存済み系列と再送計画が最初に異なる位置。保存済み系列が計画と完全一致するか、途中までのすべて
+     * の要素が計画の先頭と一致するなら -1 を返す。後者は計画で残りを埋められる途中状態である。
+     * 双方は順序番号で並ぶ。再送時には受領記録がなく、保存済み側にはあり得るため、受領記録は比較
+     * しない。保存済み系列の方が長ければ計画の末尾位置を差とし、呼び出し元が計画の範囲外を読まない
+     * ようにする。
      * plan's end, so the caller never indexes past the plan. */
     private static int firstChainDivergence(List<SegmentLedger> stored,
             List<SegmentLedger> resent) {
@@ -475,6 +522,11 @@ public class ManagedChannelService {
      * committed record already reached while a commit answer was being
      * lost, so a delivered delivery is never requested unknown and a
      * committed claim is never invisible to both recovery entry points.
+     *
+     * 受領記録がないままリースが切れた処理では、送信後にアダプターが停止した可能性がある。
+     * 結果を不明と記録し、再送しない（参照設計14節の項目5）。確定前に、期限切れの各処理の台帳を、
+     * コミット応答の消失中に実際に到達していた記録の状態と照合する。配送済みのものを不明とせず、
+     * コミット済みの処理が両方の復旧経路から見えなくなることも防ぐ。
      */
     @Scheduled(scheduler = "managedAgentScheduler", fixedDelayString =
             "${qwen.managed-agent.channels.scan-delay:30s}")
@@ -512,6 +564,13 @@ public class ManagedChannelService {
         // through; whenever a step occurs its returned row is adopted so the
         // state acted on below stays fresh without a second delivery-row
         // SELECT.
+        // まず台帳をコミット済み記録に合わせる。応答を失った受領記録はすでに保存されており、台帳に届か
+        // なかった claim_delivery のコミットも記録を sending に進めている。台帳に不変な計画全体が
+        // そろい、全セグメントに受領記録があれば、それらだけで台帳を整合させ、走査のたびの LONGTEXT
+        // の読込・解析・再計画を省く（#16818 A）。既存行すべてに受領記録があり、記録がどの状態でも、
+        // 計画が途中で切れていれば本文を読み、planSegments で末尾を修復する（R5-1）。
+        // 配送行は一度だけ読み、状態を進めるたびに返された行を引き継ぐため、以下では2回目の SELECT
+        // を使わず最新状態で処理できる。
         Optional<ChannelDelivery> ledger = deliveries.find(tenantId,
                 channelId, deliveryId);
         Optional<ChannelDelivery> converged = convergeFullyReceiptedFromLedger(
@@ -546,18 +605,23 @@ public class ManagedChannelService {
             // durable enough to settle. Returning here would keep the row
             // at the sweep's head forever and starve every later claim
             // behind the oldest 50 (R8 P2).
+            // 処理権の行はコミットされたが配送の獲得を示すコミットは届かず、すでにリースも失効している。
+            // 処理権の記録は永続化済みなので確定できる。ここで単に戻ると走査の先頭に行が残り続け、最古の50
+            // 件より後の処理がすべて滞留する（R8 P2）。
             stepLedger(tenantId, channelId, deliveryId, "unknown", null, claim.claimGeneration());
             return;
         }
         if (ledger.isEmpty() || !"sending".equals(ledger.get().state())) {
             // Nothing provably in flight here: a terminal row needs no
             // recovery.
+            // ここには処理中と確認できるものはなく、終端状態の行は復旧を要しない。
             return;
         }
         if (!"ACTIVE".equals(instances.sessionStatus(tenantId,
                 claim.sessionId()))) {
             // No writer is left to revise the record: the ledger, the
             // public read model, records the unknown outcome.
+            // 記録を改訂できる書き込み主体はもういない。公開読み取りモデルである台帳に結果不明と記録する。
             stepLedger(tenantId, channelId, deliveryId, "unknown", null, claim.claimGeneration());
             return;
         }
@@ -591,6 +655,18 @@ public class ManagedChannelService {
      * (rejected or cancelled) keeps the read so the ledger mirrors the record
      * instead of overriding it from the receipts. Convergence stays ahead of
      * the settle path.
+     *
+     * 不変なセグメント計画の全件と各受領記録が台帳にそろえば、記録本文から反映すべきものは残ってい
+     * ない。台帳自身の受領記録で遅れた配送行を閉じ、最新行を返すことで LONGTEXT の読込を省く。
+     * これは最後の受領記録の保存後に台帳の delivered への遷移が失敗した場合に当たる。
+     * 計画の完全性の確認は必須である（R5-1）。計画はトランザクションで書かれないので、中断されると、
+     * delivered を含むどの状態でも先頭部分の受領記録だけが残り得る。現在の行がすべてそろって見える
+     * だけでは完全性を証明できない。計画件数は不変で配送とともに保存されるため、台帳の行数がその件数
+     * に一致するときだけ読込を省ける。不足時は本文を読み、途中の系列で配送を閉じず planSegments
+     * で末尾を補う。台帳行がなかったり受領記録に null があったりしても空を返す。呼び出し元の読込済み
+     * 行を使い、省略経路で追加取得するのは記録の状態だけである。LONGTEXT 本文を含まない単一行検索と
+     * なる。拒否または取消で終了した場合は本文を読み、受領記録で結果を上書きせず台帳に記録の状態を
+     * 反映する。照合は常に確定経路より先に行う。
      */
     private Optional<ChannelDelivery> convergeFullyReceiptedFromLedger(
             Optional<ChannelDelivery> ledger, String tenantId, String sessionId,
@@ -612,6 +688,8 @@ public class ManagedChannelService {
             // cancellation that committed after the last receipt but before
             // the ledger step must not be overwritten from the receipts. Only
             // the record's state is looked up here; its body stays unread.
+            // 終端の拒否結果は引き続き記録が決める。最後の受領記録の後、台帳を進める前にコミットされた拒否
+            // や取消を受領記録で上書きしない。ここでは記録の状態だけを取得し、本文は読まない。
             var record = instances.findDeliveryRecord(tenantId, sessionId,
                     deliveryId);
             if (record.isPresent()
@@ -627,7 +705,7 @@ public class ManagedChannelService {
         return ledger;
     }
 
-    /** The last provider receipt the committed record holds, when any. */
+    /** The last provider receipt the committed record holds, when any. （コミット済み記録が持つ最後のプロバイダー受領記録。存在する場合に取得する。） */
     private static String lastSegmentReceipt(JsonNode tree) {
         String receipt = null;
         for (JsonNode segment : tree.path("segments")) {
@@ -640,6 +718,7 @@ public class ManagedChannelService {
     }
 
     // --- public reads ---
+    // 公開読み取り
 
     public PublicList<PublicChannel> listChannels(String tenantId,
             String actorId, String cursor, int limit) {
@@ -712,6 +791,7 @@ public class ManagedChannelService {
     }
 
     // --- helpers ---
+    // 補助処理
 
     private ChannelBinding bindRoute(String tenantId,
             ChannelInstance instance, String routeId,
@@ -726,6 +806,12 @@ public class ManagedChannelService {
         // title falls back to, or in the registered platform name would
         // refuse the route's Session: fold them to spaces here, keeping
         // the senderId fallback for a subject that folds to blank.
+        // 経路の Session は、登録された Workspace 選択の下で接続の所有者を操作主体として作成する。
+        // 経路自身のキーで冪等化し、応答消失時も同じ結果を返し、2つ目の Session を作らない（決定事項
+        // 4）。作成経路はタイトルの C0 制御文字と DEL を拒否するが、生成側が処理するのは改行・復帰・NUL
+        // だけである。件名やその代替の senderId、登録済みのプラットフォーム名にタブが含まれていても
+        // Session を作成できるよう、ここで該当文字を空白に置換する。件名が空白だけになった場合は
+        // senderId を使う。
         String subject = event.subject() == null ? null
                 : event.subject().replaceAll("[\\p{Cntrl}]", " ");
         String title = instance.platform().replaceAll("[\\p{Cntrl}]", " ")
@@ -771,6 +857,10 @@ public class ManagedChannelService {
         // the record here as well: this pre-check fires before the full-chain
         // block below, so without its own retirement the refused record would
         // stay planned and be re-imported on every sweep (verify-pr F1).
+        // 計画の前に識別子を検査する。保留中の記録の先頭セグメントが保存済み配送行と違うなら別系列で
+        // ある。セグメント行の書き込み前に拒否し、キーの下に孤立行が残って公開投影に表示されるのを防ぐ。
+        // この検査は後続の全系列の検査より先に行うので、ここでも記録を確定しないと拒否済み記録が
+        // planned のまま残り、走査のたびに再取込される（verify-pr F1）。
         Optional<ChannelDelivery> stored = deliveries.find(tenantId, channelId,
                 pending.deliveryId());
         if (stored.isPresent() && (!stored.get().segmentId().equals(firstSegmentId)
@@ -788,6 +878,12 @@ public class ManagedChannelService {
         // sweep discovers pending work from the journal, not from claim rows.
         // Settle the record so it leaves the pending set instead of being
         // re-imported on every sweep (review R7-1).
+        // 先頭の検査で証明できるのは系列の先頭が一致することだけである。後続で異なれば planSegments の
+        // INSERT IGNORE により混在する。一意制約は (tenant_id, channel_id, delivery_id, segment_id)
+        // にあり順序番号にはない。取込時にも系列全体を検査する。経路はこの記録をすでに planned
+        // としてコミットし、走査は処理権の行でなくジャーナルで保留作業を見つけるため、再送を拒否するだけ
+        // では次回に持ち越せない。記録を確定して保留集合から外し、走査のたびの再取込を防ぐ（レビュー
+        // R7-1）。
         List<SegmentLedger> storedChain = segments.list(tenantId, channelId,
                 pending.deliveryId());
         if (!storedChain.isEmpty()
@@ -802,6 +898,10 @@ public class ManagedChannelService {
         // would make findOrCreate reject the row the first claim wrote. The
         // plan's size is persisted so the reconcile gate can prove the ledger
         // complete rather than trusting the rows it happens to hold (R5-1).
+        // 配送単位の識別子には記録の先頭セグメントを使う。部分送信を再開しても変わらない。
+        // 最初の未送信セグメントを使うと findOrCreate が初回の取得時に作成した行を拒否してしまう。
+        // 計画件数を保存し、照合の際に現存する行をうのみにせず、台帳が完全か証明できるようにする
+        // （R5-1）。
         ChannelDelivery ledger = deliveries.findOrCreate(new ChannelDelivery(
                 tenantId, channelId, pending.deliveryId(),
                 firstSegmentId, firstOrdinal, "planned", null,
@@ -843,13 +943,19 @@ public class ManagedChannelService {
      * re-claim never overwrites a stored receipt. This is also the reconciler's
      * convergence step: the write-once backfill lands any receipt whose answer
      * was lost, leaving an already-stored receipt intact.
+     *
+     * 記録の全セグメントを台帳に計画し、部分送信の再開なら既存の受領記録も引き継ぐ。
+     * 処理権を再取得しても保存済み受領記録を上書きしないため冪等である。照合時にも一度限りの補完で、
+     * 応答が消失した受領記録だけを反映し、すでにあるものを維持する。
      */
     private void planSegments(String tenantId, String channelId,
             String deliveryId, JsonNode record) {
         segments.plan(tenantId, channelId, deliveryId, recordPlan(record));
     }
 
-    /** The (segmentId, ordinal, receipt) plan a delivery record names. */
+    /** The (segmentId, ordinal, receipt) plan a delivery record names.
+     * 配送記録が指定する (segmentId, ordinal, receipt) の計画。
+     */
     private static List<SegmentLedger> recordPlan(JsonNode record) {
         List<SegmentLedger> plan = new ArrayList<>();
         for (JsonNode segment : record.required("segments")) {
@@ -866,6 +972,12 @@ public class ManagedChannelService {
      * Harness's to move, and the delivery line admits no planned/partial ->
      * rejected step: a planned chain that never dispatched cancels, a partial
      * one settles unknown (no provider refusal a never-dispatched chain never
+     *
+     * 保存済み系列と競合する保留記録を終了させ、取得処理が走査のたびに取り込まないようにする。
+     * ジャーナル記録の状態を変更する権限は Harness にあり、配送行に planned／partial から rejected
+     * への遷移はない。一度も送信していない planned は取消、部分送信済みなら結果不明と確定する。
+     * そもそも配送を依頼していない系列にはプロバイダーからの拒否もない。どちらも走査対象の保留集合
+     * から外れる。
      * received). Both leave the pending set the sweep selects from. */
     private void settleConflictingChain(String tenantId, PendingDelivery pending) {
         Map<String, Object> body = new LinkedHashMap<>();
@@ -884,7 +996,9 @@ public class ManagedChannelService {
         }
     }
 
-    /** The provider message id a record segment's receipt holds, when any. */
+    /** The provider message id a record segment's receipt holds, when any.
+     * セグメントの受領記録に含まれるプロバイダーメッセージ ID。存在する場合に取得する。
+     */
     private static String segmentReceipt(JsonNode segment) {
         JsonNode receipt = segment.path("receipt");
         if (!receipt.isObject()) {
@@ -897,6 +1011,9 @@ public class ManagedChannelService {
     /**
      * Moves the ledger to the state the record reached, one legal step at a
      * time; a row already there is this step's replay.
+     *
+     * 記録が到達した状態まで、許可された遷移を1段階ずつ台帳に反映する。すでに同じ状態ならこの段階の
+     * 再生である。
      */
     private ChannelDelivery stepLedger(String tenantId, String channelId,
             String deliveryId, String state, String providerReceipt) {
@@ -915,6 +1032,8 @@ public class ManagedChannelService {
         if (!ChannelDeliveryRepository.isLegalStep(current.state(), state)) {
             // The record moved through a step the ledger never saw (a
             // partial resumed to sending before its receipt): take it.
+            // 台帳が観測しなかった段階を記録側は通過している。受領記録の到着前に partial から sending
+            // に戻った場合などは、その段階も台帳に反映する。
             if (ChannelDeliveryRepository.isLegalStep(current.state(),
                     "sending") && ChannelDeliveryRepository.isLegalStep(
                             "sending", state)) {
@@ -1066,6 +1185,10 @@ public class ManagedChannelService {
      * PAD SPACE collation: a trailing-space variant would fold onto another
      * identity. Null/empty pass (nullable route fields); required fields are
      * separately bounded non-blank by the adapter contract.
+     *
+     * プラットフォームまたはリポジトリの識別子は、PAD SPACE 照合順序の VARCHAR 列に保存する。
+     * 末尾の空白だけが異なると別の識別子と同一視される。任意の経路フィールド用に null と空文字は
+     * 許し、必須フィールドはアダプター契約で別途、空白でないことと長さを検証する。
      */
     static void requireNoTrailingSpace(String value, String name) {
         if (value != null && !value.isEmpty()
@@ -1080,6 +1203,8 @@ public class ManagedChannelService {
         if (!(error instanceof HarnessHttpFailure http)) {
             // A generation clash or dropped connection is transient for the
             // adapter: the same retryable envelope an HTTP refusal takes.
+            // 世代の競合や接続切断はアダプターにとって一時的である。HTTP の拒否と同じ再試行可能な形式で
+            // 伝える。
             return new ManagedAgentException(503,
                     "channel_operation_failed",
                     "The Hosted Harness failed the channel operation.");
@@ -1098,6 +1223,11 @@ public class ManagedChannelService {
         // lease, a busy or briefly unavailable Workspace, a closing
         // Session) are the opposite: the adapter drops every 409, so they
         // cross as the retryable 503.
+        // 400 はサーバー障害ではなく確定的な判定である。中継後もこの分類が保持されて初めてアダプターは
+        // 恒久拒否を認識できるので、503 に広げない。逆に、期限切れを待てば解消する旧書き込みリース、
+        // 使用中・一時利用不能の Workspace、終了処理中の Session といった Harness の 409
+        // は再試行できる。アダプターは 409 をすべて打ち切るため、これらは再試行可能な 503 として中継
+        // する。
         int status = http.getStatusCode() == 409
                 ? (HarnessConflictCodes.isTransient(code)
                         ? 503 : 409)
@@ -1175,7 +1305,7 @@ public class ManagedChannelService {
         }
     }
 
-    /** The route chain identity, exactly as the Harness derives it. */
+    /** The route chain identity, exactly as the Harness derives it. （Harness と完全に同じ方法で導出する経路系列の識別子。） */
     static String routeId(String channelId, String accountId, String kind,
             String senderId, String chatId, String threadId) {
         return ROUTE_PREFIX + DigestUtils.sha256Hex(String.join(
@@ -1186,7 +1316,9 @@ public class ManagedChannelService {
                 .getBytes(StandardCharsets.UTF_8));
     }
 
-    /** The Session creation key of a route: the Idempotency-Key it replays by. */
+    /** The Session creation key of a route: the Idempotency-Key it replays by.
+     * 経路の Session 作成キー。再生に使う Idempotency-Key である。
+     */
     static String creationKey(String tenantId, String channelId,
             String routeId) {
         return CREATION_PREFIX + DigestUtils.sha256Hex(String.join(
@@ -1194,7 +1326,7 @@ public class ManagedChannelService {
                 .getBytes(StandardCharsets.UTF_8));
     }
 
-    /** For tests: the ledger row as stored. */
+    /** For tests: the ledger row as stored. （テスト用に、保存された状態の台帳行を取得する。） */
     Optional<ChannelDelivery> ledger(String tenantId, String channelId,
             String deliveryId) {
         return deliveries.find(tenantId, channelId, deliveryId);

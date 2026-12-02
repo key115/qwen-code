@@ -1,4 +1,7 @@
 //! Parity check for `set_agent_cursor_enabled` + `set_agent_cursor_motion`.
+//!
+//! `set_agent_cursor_enabled` と `set_agent_cursor_motion` の
+//! 動作が参照実装と一致することを確かめる。
 
 use std::io::{Read, Write};
 use std::time::{Duration, Instant};
@@ -41,6 +44,7 @@ fn main() {
     }
 
     // 1. set_agent_cursor_enabled missing field error.
+    // 1. set_agent_cursor_enabled に必要なフィールドが欠けたときのエラー。
     let r1 = req(
         &mut pipe,
         r#"{"method":"call","name":"set_agent_cursor_enabled","args":{}}"#,
@@ -53,6 +57,7 @@ fn main() {
     println!("Missing-enabled err OK");
 
     // 2. set_agent_cursor_enabled true.
+    // 2. set_agent_cursor_enabled に true を指定する。
     let r2 = req(
         &mut pipe,
         r#"{"method":"call","name":"set_agent_cursor_enabled","args":{"enabled":true}}"#,
@@ -62,6 +67,7 @@ fn main() {
     println!("Enabled OK");
 
     // 3. set_agent_cursor_enabled false.
+    // 3. set_agent_cursor_enabled に false を指定する。
     let r3 = req(
         &mut pipe,
         r#"{"method":"call","name":"set_agent_cursor_enabled","args":{"enabled":false}}"#,
@@ -74,12 +80,14 @@ fn main() {
     println!("Disabled OK");
 
     // Re-enable for subsequent tests.
+    // 後続のテストのために再び有効にする。
     let _ = req(
         &mut pipe,
         r#"{"method":"call","name":"set_agent_cursor_enabled","args":{"enabled":true}}"#,
     );
 
     // 4. set_agent_cursor_motion — tune knobs.
+    // 4. set_agent_cursor_motion で動きのパラメーターを調整する。
     let r4 = req(
         &mut pipe,
         r#"{"method":"call","name":"set_agent_cursor_motion","args":{"start_handle":0.4,"arc_size":0.3,"spring":0.8,"glide_duration_ms":500}}"#,

@@ -39,6 +39,9 @@ function matchingDepth<TPayload>(
 /**
  * Convert persisted folder-trust rules into the shared precedence shape.
  * TRUST_PARENT is resolved to the containing directory before matching.
+ *
+ * 日本語
+ * 保存済みのフォルダー信頼ルールを、共通の優先順位判定用の形式に変換する。TRUST_PARENT は照合前に親ディレクトリへ解決する。
  */
 export function buildTrustPrecedenceRules<T extends string>(
   rules: Iterable<{ path: string; trustLevel: T }>,
@@ -74,6 +77,9 @@ export function buildTrustPrecedenceRules<T extends string>(
  * Resolve the most-specific rule that contains the requested location.
  * An untrusted rule wins when trusted and untrusted rules match at the same
  * depth. The result is independent of persisted rule insertion order.
+ *
+ * 日本語
+ * 指定された場所を含むルールのうち、最も具体的なものを取得する。同じ深さで信頼と不信頼の両方のルールが一致したら、不信頼を優先する。結果は、ルールを保存した順序に依存しない。
  */
 export function resolveTrustRule<TPayload>(
   rules: Iterable<TrustPrecedenceRule<TPayload>>,

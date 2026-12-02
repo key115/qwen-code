@@ -12,6 +12,9 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 /**
  * Probes the text rule of display names and actor IDs with every code point
  * of the Basic Multilingual Plane and a few astral ones.
+ *
+ * 表示名とアクター ID の文字列規則を、基本多言語面の全コードポイントと補助面のいくつかの
+ * コードポイントで検証する。
  */
 class TextFieldProbeTest {
     @Test
@@ -44,6 +47,8 @@ class TextFieldProbeTest {
 
     // The rule restated as code point ranges: no C0 control, DEL, C1 control
     // or lone surrogate.
+    // コードポイントの範囲で表した同じ規則。C0 制御文字、DEL、C1 制御文字、単独のサロゲートを認め
+    // ない。
     private static boolean isText(int codePoint) {
         boolean control = codePoint <= 0x1F
                 || (codePoint >= 0x7F && codePoint <= 0x9F);

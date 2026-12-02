@@ -97,14 +97,14 @@ describe('useTimer', () => {
     expect(result.current).toBe(3);
 
     act(() => {
-      rerender({ isActive: true, resetKey: 1 }); // Change resetKey
+      rerender({ isActive: true, resetKey: 1 }); // Change resetKey（resetKey を変更します。）
     });
-    expect(result.current).toBe(0); // Should reset to 0
+    expect(result.current).toBe(0); // Should reset to 0（0にリセットされるはずです。）
 
     act(() => {
       vi.advanceTimersByTime(1000);
     });
-    expect(result.current).toBe(1); // Starts incrementing from 0
+    expect(result.current).toBe(1); // Starts incrementing from 0（0から増加し始めます。）
   });
 
   it('should be 0 if isActive is false, regardless of resetKey changes', async () => {
@@ -128,14 +128,14 @@ describe('useTimer', () => {
     const { result, rerender } = await renderTimerHook(true, 0);
 
     act(() => {
-      vi.advanceTimersByTime(3000); // Advance to 3 seconds
+      vi.advanceTimersByTime(3000); // Advance to 3 seconds（3秒まで進めます。）
     });
     expect(result.current).toBe(3);
 
     act(() => {
       rerender({ isActive: false, resetKey: 0 });
     });
-    expect(result.current).toBe(3); // Time should be preserved when timer becomes inactive
+    expect(result.current).toBe(3); // Time should be preserved when timer becomes inactive（タイマーを無効にしたときも経過時間が保持されるはずです。）
 
     act(() => {
       rerender({ isActive: true, resetKey: 0 });

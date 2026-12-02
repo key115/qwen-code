@@ -12,7 +12,7 @@ import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
-/** Process-tree helpers for the fault gates. POSIX only. */
+/** Process-tree helpers for the fault gates. POSIX only. （障害ゲート用のプロセスツリーのヘルパー。POSIX 専用。） */
 public final class ProcessTrees {
     private static final boolean PROCFS = Files.isDirectory(
             Path.of("/proc/self"));
@@ -28,6 +28,9 @@ public final class ProcessTrees {
     /**
      * Whether a process still runs. The JDK counts a zombie as alive, and a
      * killed tool's orphans stay zombies wherever PID 1 does not reap them.
+     *
+     * プロセスがまだ動作中かどうか。JDK はゾンビプロセスも生存とみなし、終了したツールの孤児プロセス
+     * は、PID 1 が回収しない環境ではゾンビのまま残る。
      */
     public static boolean running(ProcessHandle process) {
         if (!process.isAlive()) {
@@ -46,12 +49,13 @@ public final class ProcessTrees {
             return true;
         }
         // The state follows the command name, which is in parentheses.
+        // 状態は括弧で囲まれたコマンド名の直後にある。
         int name = stat.lastIndexOf(')');
         return name < 0 || name + 2 >= stat.length()
                 || stat.charAt(name + 2) != 'Z';
     }
 
-    /** SIGKILLs a process and every descendant, then waits for them. */
+    /** SIGKILLs a process and every descendant, then waits for them. （プロセスとすべての子孫を SIGKILL で終了させ、その終了を待つ。） */
     public static void kill(ProcessHandle root, Duration timeout) {
         List<ProcessHandle> tree = new ArrayList<>(
                 root.descendants().toList());
@@ -59,7 +63,9 @@ public final class ProcessTrees {
         kill(tree, timeout);
     }
 
-    /** SIGKILLs every process given, then waits until none runs. */
+    /** SIGKILLs every process given, then waits until none runs.
+     * 指定した全プロセスを SIGKILL で終了させ、どれも動作しなくなるまで待つ。
+     */
     public static void kill(Collection<ProcessHandle> processes, Duration timeout) {
         processes.forEach(ProcessHandle::destroyForcibly);
         long deadline = System.nanoTime() + timeout.toNanos();
@@ -79,7 +85,7 @@ public final class ProcessTrees {
         }
     }
 
-    /** Sends a signal by name, such as STOP or CONT. */
+    /** Sends a signal by name, such as STOP or CONT. （STOP や CONT など、名前で指定したシグナルを送る。） */
     public static void signal(long pid, String name) {
         try {
             Process kill = new ProcessBuilder("kill", "-" + name,

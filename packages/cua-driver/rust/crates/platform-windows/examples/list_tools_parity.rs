@@ -4,6 +4,14 @@
 //! - Output is one tool per line as `"name: <first sentence>"` or just `"name"`.
 //! - Lines are sorted alphabetically by tool name (matches Swift's sort).
 //! - All expected core tools are present.
+//!
+//! CLI サブコマンド `list-tools` の動作を参照実装と照合する。
+//!
+//! バイナリを直接実行し、次の点を確かめる。
+//! - 1行に1ツールずつ、`"name: <first sentence>"` または
+//! 単に `"name"` という形式で出力する。
+//! - 行はツール名のアルファベット順に並び、Swift 版と同じ順序になる。
+//! - 想定する主要ツールがすべて含まれる。
 
 use std::process::Command;
 
@@ -25,6 +33,7 @@ fn main() {
     assert!(!lines.is_empty(), "no output from list-tools");
 
     // Names are sorted ascending.
+    // ツール名は昇順に並ぶ。
     let names: Vec<&str> = lines.iter().map(|l| l.split(':').next().unwrap()).collect();
     let mut sorted = names.clone();
     sorted.sort();
@@ -34,6 +43,7 @@ fn main() {
     );
 
     // All core tools are present.
+    // 主要ツールがすべて含まれる。
     let expected = [
         "click",
         "double_click",
@@ -68,6 +78,7 @@ fn main() {
     }
 
     // Each non-empty line should have `name: <summary>` shape OR just `name`.
+    // 空でない各行は `name: <summary>` または `name` の形式を取る。
     for line in &lines {
         if line.contains(':') {
             let after = line.split_once(':').unwrap().1;

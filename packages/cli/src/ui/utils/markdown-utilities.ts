@@ -186,6 +186,9 @@ export const findLastSafeSplitPoint = (
   });
   if (enclosingFence) {
     // The end of the content is contained in a code block. Split right before.
+    //
+    // 日本語
+    // 内容の末尾がコードブロックの中なので、そのブロックの直前で分割する。
     return hasLengthCap && enclosingFence.startIndex === 0
       ? searchEnd
       : enclosingFence.startIndex;
@@ -202,11 +205,17 @@ export const findLastSafeSplitPoint = (
   };
 
   // Search for the last double newline (\n\n) not in a code block.
+  //
+  // 日本語
+  // コードブロック内を除いて最後の二重改行を探す。
   let searchStartIndex = searchEnd;
   while (searchStartIndex >= 0) {
     const dnlIndex = content.lastIndexOf('\n\n', searchStartIndex);
     if (dnlIndex === -1) {
       // No more double newlines found.
+      //
+      // 日本語
+      // これ以上二重改行は見つからない。
       break;
     }
 

@@ -12,6 +12,8 @@
  * to display the exact names of each resource, rather than just a flat
  * "Commands, Skills, MCP Servers (2)" summary.
  */
+// プラグインが提供するリソースの個別の名前を表示する。
+// 種類と件数をまとめて表示するだけでなく、コマンド、エージェント、スキルの各ディレクトリを非同期で読んで各リソースの名前を示す。
 
 import type React from 'react';
 import { useState, useEffect } from 'react';
@@ -28,12 +30,16 @@ import { theme } from '../../semantic-colors.js';
 // ---------------------------------------------------------------------------
 // Directory reading helpers
 // ---------------------------------------------------------------------------
+// ディレクトリを読み込む補助関数
 
 /**
  * Reads .md file base names from a directory (non-recursive by default).
  * Used for agents which follow the `<name>.md` convention.
  * When `recursive` is true, also scans subdirectories (used for output styles).
  */
+// ディレクトリ内の .md ファイルの拡張子を除いた名前を取得する。
+// 既定では直下だけを調べ、<name>.md の規約に従うエージェントに使う。
+// 出力スタイルでは recursive を有効にして、サブディレクトリも調べる。
 async function getBaseFileNames(
   dirPath: string,
   options?: { recursive?: boolean },
@@ -63,6 +69,9 @@ async function getBaseFileNames(
  * derived from the file path (e.g. `commands/foo/bar.md` → `foo:bar`). Matches
  * the identity scheme used by the slash menu.
  */
+// コマンドのディレクトリを再帰的に調べ、ファイルパスから名前空間付きのコマンド名を作る。
+// たとえば commands/foo/bar.md は foo:bar になる。
+// スラッシュコマンドのメニューと同じ命名規則を使う。
 async function getCommandNamesFromDir(
   baseDir: string,
   currentDir: string = baseDir,
@@ -76,6 +85,8 @@ async function getCommandNamesFromDir(
     const skillEntry = mdFiles.find((e) => /^skill\.md$/i.test(e.name));
     // Mirror runtime suppression: SKILL.md hides sibling .md files in the
     // same directory; subdirectories are unaffected.
+    // 実行時と同様に、SKILL.md があれば同じディレクトリの他の .md ファイルを隠す。
+    // サブディレクトリには影響しない。
     const mdToProcess = skillEntry ? [skillEntry] : mdFiles;
     for (const entry of mdToProcess) {
       const full = path.join(currentDir, entry.name);
@@ -116,6 +127,7 @@ async function getSkillNameFromFile(
     }
   } catch {
     // Fall through to fallback
+    // 通常の取得に失敗したら代替処理に進む。
   }
   return fallbackName;
 }
@@ -126,6 +138,9 @@ async function getSkillNameFromFile(
  * 1. Direct: SKILL.md at the top level — parses frontmatter for the real name
  * 2. Subdirectory: each subdirectory containing SKILL.md uses the directory name
  */
+// スキルのディレクトリから名前を読み取る。
+// 直下に SKILL.md があればフロントマターから正式名を得る。
+// サブディレクトリに SKILL.md があれば、それぞれのディレクトリ名を使う。
 async function getSkillDirNames(dirPath: string): Promise<string[]> {
   try {
     const directSkillPath = path.join(dirPath, 'SKILL.md');
@@ -140,6 +155,7 @@ async function getSkillDirNames(dirPath: string): Promise<string[]> {
       }
     } catch {
       // No direct SKILL.md — fall through to scan subdirs
+      // 直下に SKILL.md がなければ、サブディレクトリを調べる。
     }
 
     const entries = await readdir(dirPath, { withFileTypes: true });
@@ -154,6 +170,7 @@ async function getSkillDirNames(dirPath: string): Promise<string[]> {
           }
         } catch {
           // No SKILL.md in this directory — skip
+          // このディレクトリに SKILL.md はないので飛ばす。
         }
       }
     }
@@ -166,6 +183,7 @@ async function getSkillDirNames(dirPath: string): Promise<string[]> {
 // ---------------------------------------------------------------------------
 // Resolved component names
 // ---------------------------------------------------------------------------
+// 取得したコンポーネント名
 
 interface ResolvedComponents {
   commands: string[];
@@ -179,6 +197,7 @@ interface ResolvedComponents {
 /**
  * Collect all directory paths for a given resource type.
  */
+// 指定したリソースの種類に対応するディレクトリパスをすべて集める。
 function collectPaths(
   plugin: LoadedPlugin,
   conventionPath: string | undefined,
@@ -200,6 +219,7 @@ function collectPaths(
 /**
  * Asynchronously resolve all component names for a plugin.
  */
+// プラグインが提供する全コンポーネントの名前を非同期で取得する。
 async function resolveComponents(
   plugin: LoadedPlugin,
 ): Promise<ResolvedComponents> {
@@ -213,6 +233,7 @@ async function resolveComponents(
   };
 
   // Commands: read .md files from command directories with namespacing
+  // コマンドのディレクトリから .md ファイルを読み取り、名前空間付きの名前にする。
   const cmdPaths = collectPaths(
     plugin,
     plugin.commandsPath,
@@ -226,6 +247,7 @@ async function resolveComponents(
   }
 
   // Also include metadata-defined commands
+  // メタデータで定義されたコマンドも含める。
   if (plugin.commandsMetadata) {
     for (const name of Object.keys(plugin.commandsMetadata)) {
       if (!result.commands.includes(name)) result.commands.push(name);
@@ -233,6 +255,7 @@ async function resolveComponents(
   }
 
   // Agents: read .md files from agent directories
+  // エージェントのディレクトリから .md ファイルを読み取る。
   const agentPaths = collectPaths(
     plugin,
     plugin.agentsPath,
@@ -246,6 +269,7 @@ async function resolveComponents(
   }
 
   // Skills
+  // スキル
   const skillPaths = collectPaths(
     plugin,
     plugin.skillsPath,
@@ -259,16 +283,19 @@ async function resolveComponents(
   }
 
   // Hooks: from hooksConfig keys
+  // フック名は hooksConfig のキーから取得する。
   if (plugin.hooksConfig) {
     result.hooks = Object.keys(plugin.hooksConfig);
   }
 
   // MCP Servers: from mcpServers keys
+  // MCP サーバー名は mcpServers のキーから取得する。
   if (plugin.mcpServers) {
     result.mcpServers = Object.keys(plugin.mcpServers);
   }
 
   // Output Styles: read .md files from output-styles directories (recursive)
+  // 出力スタイルは output-styles 以下を再帰的に調べて .md ファイルから取得する。
   const outputStylePaths = collectPaths(
     plugin,
     plugin.outputStylesPath,
@@ -287,6 +314,7 @@ async function resolveComponents(
 // ---------------------------------------------------------------------------
 // Component
 // ---------------------------------------------------------------------------
+// コンポーネント
 
 interface PluginComponentsDisplayProps {
   plugin: LoadedPlugin;
@@ -299,6 +327,9 @@ interface PluginComponentsDisplayProps {
  * indicator while resolving, then shows each resource type with individual
  * names as a comma-joined list.
  */
+// プラグインが提供するリソースを個別の名前で表示する。
+// useEffect でディレクトリを非同期に読み取り、その間は読み込み中の印を表示する。
+// 完了後はリソースの種類ごとに、個々の名前をコンマ区切りで並べる。
 export function PluginComponentsDisplay({
   plugin,
 }: PluginComponentsDisplayProps): React.JSX.Element | null {
@@ -323,6 +354,7 @@ export function PluginComponentsDisplay({
   }
 
   // Check if there are any components at all
+  // コンポーネントが１件でもあるか調べる。
   const hasAny =
     components.commands.length > 0 ||
     components.agents.length > 0 ||

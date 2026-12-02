@@ -67,6 +67,10 @@ describe('agent-frontmatter-schema', () => {
     it('does not walk the prototype chain for `__proto__` / `constructor`', () => {
       // Implemented with `Map.get`, not a plain object lookup, so prototype
       // keys cannot return Object.prototype / Function constructor.
+      //
+      // 日本語
+      // 通常のオブジェクトのプロパティー検索ではなく、Map.get で実装しています。
+      // プロトタイプにあるキーで Object.prototype や Function のコンストラクターが返ることはありません。
       expect(claudePermissionModeToApprovalMode('__proto__')).toBeUndefined();
       expect(claudePermissionModeToApprovalMode('constructor')).toBeUndefined();
       expect(
@@ -80,6 +84,12 @@ describe('agent-frontmatter-schema', () => {
       // We map to `default` (which also requires approval) rather than
       // `auto-edit` (which auto-approves). This preserves the restrictive
       // intent.
+      //
+      // 日本語
+      // Claude Code の dontAsk は、ユーザー確認が必要なツール呼び出しを拒否します。
+      // 対応する設定は、同じく承認を必要とする default です。
+      // 自動承認する auto-edit は使わず、
+      // 元の制約を維持します。
       expect(claudePermissionModeToApprovalMode('dontAsk')).toBe('default');
     });
   });
@@ -192,6 +202,9 @@ describe('agent-frontmatter-schema', () => {
       // sees the attack surface; it just can't reach via prototype walk.
       expect(Object.hasOwn(result!, '__proto__')).toBe(true);
       // Object.prototype must remain untouched.
+      //
+      // 日本語
+      // Object.prototype が変更されないことを確認します。
       expect(({} as Record<string, unknown>)['command']).toBeUndefined();
     });
   });
@@ -307,6 +320,10 @@ describe('agent-frontmatter-schema', () => {
     it('drops the whole field rather than filtering a partially invalid args array', () => {
       // Running with silently-truncated arguments is worse than not running:
       // a dropped `-y` or a dropped package specifier changes what executes.
+      //
+      // 日本語
+      // 引数を通知なしで切り詰めると、実行しない場合より悪い結果になることがあります。
+      // -y やパッケージの指定を失うと、実行する内容が変わるためです。
       expect(
         parseAgentExecutor({
           kind: 'acp',
@@ -329,6 +346,10 @@ describe('agent-frontmatter-schema', () => {
     it('does not pass through unrecognized keys', () => {
       // The result is rebuilt from known fields only, so a definition cannot
       // smuggle extra executor options past the parser into the spawn site.
+      //
+      // 日本語
+      // 結果は既知のフィールドから組み立て直します。
+      // 定義に追加された実行オプションがパーサーを通り抜けてプロセス起動処理に届くことはありません。
       const result = parseAgentExecutor({
         kind: 'acp',
         command: 'npx',

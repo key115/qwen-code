@@ -17,6 +17,8 @@ export interface StashedPromptNoticeProps {
  * stash itself, so the notice is present exactly while an auto-restore is still
  * possible.
  */
+// Ctrl+S で下書きを一時保管していることを知らせる。
+// 保管中かどうかに従って表示を切り替え、自動的に復元できる間だけ案内が見えるようにする。
 export const StashedPromptNotice: React.FC<StashedPromptNoticeProps> = ({
   hasStash,
 }) => {

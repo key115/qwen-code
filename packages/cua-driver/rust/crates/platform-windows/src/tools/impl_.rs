@@ -1,4 +1,7 @@
 //! Real Windows tool implementations (compiled only on Windows).
+//!
+//! Windows 用のツール実装。
+//! Windows をターゲットとする場合だけコンパイルする。
 
 use async_trait::async_trait;
 
@@ -13,6 +16,19 @@ use async_trait::async_trait;
 ///
 /// No-op when the overlay is disabled or `key` is empty (a direct platform
 /// call without lifecycle metadata); the render thread drops the command.
+///
+/// 重なり順でエージェントカーソルのオーバーレイを hwnd のすぐ上に固定する。
+/// 実際にシステム全体の重なり順に並ぶウィンドウを対象に
+/// するため、ハンドルをルートの祖先ウィンドウにそろえる。
+///
+/// UWP アプリやパッケージ化されたアプリでは、内部の
+/// Windows.UI.Core.CoreWindow を ApplicationFrameHost.exe がホストする。
+/// UIA は内部のウィンドウを指すが、重なり順に現れるのはホストだけ。
+/// GA_ROOT ならどちらのハンドルからもホストを特定でき、画面に
+/// 実際に描かれるウィンドウの一段上にオーバーレイを配置できる。
+///
+/// オーバーレイが無効な場合や、ライフサイクル情報なしでプラットフォームを
+/// 直接呼び出して key が空の場合、描画スレッドはこのコマンドを破棄する。
 fn pin_overlay_above(key: &str, hwnd: u64) {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GA_ROOT};
@@ -49,6 +65,23 @@ fn pin_overlay_above(key: &str, hwnd: u64) {
 /// (wrapped in the UWP fg-steal bypass) and does not raise or activate the
 /// window. MSAA-walked elements are skipped (no ScrollItemPattern) and keep the
 /// existing failure.
+///
+/// 座標指定の操作を行う画面上の点を求める。
+/// キャッシュにある要素の中心が画面外なら、先に要素が見える位置までスクロールする。
+///
+/// 要素の中心座標はツリー走査時にキャッシュする。
+/// 縦に狭い画面では、背の高いウィンドウのレイアウトが変わり、
+/// 一部のコントロールが表示領域の下に出ることがある。
+/// キャッシュした中心がウィンドウの外だと、そこでタップしてもタスクバーや別のウィンドウに届いてしまう。
+/// 失敗とする前に、UIA の ScrollItemPattern::ScrollIntoView で対象自身の
+/// ScrollViewer を動かして要素を表示し、その時点の外接矩形の中心を読み直す。
+///
+/// 戻り値は次のとおり。
+/// - すでに範囲内なら Ok((cx,cy)) として元の座標を返す。
+///   この場合は COM を呼び出さない。
+/// - スクロールで範囲内に入った場合は、新しい中心座標を Ok((nx,ny)) として返す。
+/// - 最小化されている場合や、まだ画面外にある場合は、理由を区別できる Err(result) を返す。
+///   タスクバーを誤って操作するより、明確にエラーを知らせる。
 fn resolve_onscreen_point_with_scroll(
     element_cache: &crate::uia::cache::BoundElementCache,
     pid: u32,
@@ -94,6 +127,10 @@ fn resolve_onscreen_point_with_scroll(
     // remaining inside the outer HWND rectangle. UIA's IsOffscreen property is
     // authoritative for that case; without it a foreground tap can land on the
     // visible control covering the stale point (for example a bottom toolbar).
+    // 中心座標が外側の HWND の矩形内にあっても、ScrollViewer や隣に
+    // ドッキングされた要素に隠れている場合がある。
+    // そうした場合は UIA の IsOffscreen プロパティを判断の基準にする。
+    // 確認せずに前面でタップすると、古い座標に重なっている下部ツールバーなどのコントロールに届いてしまう。
     if let Some(retained) = element_cache.get_element_retained(pid, hwnd, idx) {
         if retained.is_uia() {
             let is_offscreen =
@@ -112,6 +149,7 @@ fn resolve_onscreen_point_with_scroll(
             return Ok((cx, cy));
         }
         // `retained` drops here → COM Release.
+        // ここで retained が破棄され、COM の Release が呼ばれる。
     } else if cached_center_in_window {
         return Ok((cx, cy));
     }
@@ -267,12 +305,30 @@ impl From<anyhow::Error> for ClickDispatchError {
 /// hook) we degrade to `GetWindowRect.top-left + (px, py)` — matches
 /// the capture fallback which also keeps the full PrintWindow bitmap
 /// without crop.
+///
+/// get_window_state が返した PNG の左上を原点とする
+/// ウィンドウ内のピクセル座標 (px, py) を、画面座標に変換する。
+///
+/// crate::capture::screenshot_window は GetWindowRect の寸法で得た PrintWindow のバッファーを
+/// DWMWA_EXTENDED_FRAME_BOUNDS に合わせ、四辺からさらに 1 ピクセルずつ内側に切り抜く（DWM_CROP_INSET_PX）。
+/// したがって画像の左上の画面座標は (dwm_frame.left + 1, dwm_frame.top
+/// + 1) となり、呼び出し元の (px, py) はそこからの差分となる。
+///
+/// PR #1697 より前の click、right_click、double_click、drag は ClientToScreen(px, py) を呼んでいた。
+/// この関数はクライアント領域を原点とするので、タイトルバーの高さが
+/// 加算され、画像内で指定した点より約 30 ピクセル下にクリックが届いていた。
+/// この補助関数は画面座標をスクリーンショットの見え方と一致させる。
+///
+/// 古い Windows やシェル拡張のフックなどで DWM の呼び出し
+/// が失敗したら、GetWindowRect の左上に (px, py) を加える。
+/// キャプチャ側もその場合には切り抜かず、PrintWindow の画像全体を使うため、同じ原点になる。
 fn bitmap_to_screen(hwnd: u64, px: i32, py: i32) -> (i32, i32) {
     use windows::Win32::Foundation::{HWND, RECT};
     use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
     use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
 
     // Keep this constant in sync with `capture::DWM_CROP_INSET_PX`.
+    // この定数は capture::DWM_CROP_INSET_PX と同じ値に保つ。
     const DWM_CROP_INSET_PX: i32 = 1;
     let h = HWND(hwnd as *mut _);
     unsafe {
@@ -292,6 +348,8 @@ fn bitmap_to_screen(hwnd: u64, px: i32, py: i32) -> (i32, i32) {
         // Fallback path — capture also keeps the full bitmap when DWM
         // bounds aren't available, so the bitmap origin IS GetWindowRect
         // top-left in that branch.
+        // DWM の矩形が取れないときはキャプチャ側も画像全体を使うため、
+        // この経路では GetWindowRect の左上がそのまま画像の原点になる。
         let mut wr = RECT::default();
         let _ = GetWindowRect(h, &mut wr);
         (wr.left + px, wr.top + py)
@@ -319,6 +377,24 @@ fn screen_to_bitmap(hwnd: u64, sx: i32, sy: i32) -> (i32, i32) {
 /// `key` is the session's cursor key (see [`resolve_cursor_key`]). An empty key
 /// is possible only for a direct platform call without lifecycle metadata; in
 /// that case every overlay operation short-circuits.
+///
+/// エージェントカーソルを画面座標 (sx, sy) まで滑らかに移動させ、到着を待ってから戻る。
+/// オーバーレイが有効でなければ何もしない。
+///
+/// 最初の呼び出しではカーソルが画面外の初期位置 (-200, -200) にある。
+/// 画面外から急に飛び込むような動きにならないよう、最初は ClickPulse で
+/// 目的地に直接表示し、アニメーションの完了を待たない。
+///
+/// 以後は crate::overlay::animate_cursor_to に任せる。
+/// この関数は MoveTo を送り、描画スレッドからの一度限りの到着通知を待つ。
+/// カーソルが画面上でも到着する前にクリックが発生するのを防ぐため。
+/// 以前は tokio::sleep で 80～600 ms 待つ時間を推定していたため、
+/// ばねの動きを使ったアニメーションとタイミングが食い違っていた。
+///
+/// key はセッションのカーソルキー。
+/// resolve_cursor_key を参照。
+/// 空になるのはライフサイクル情報を伴わずにプラットフォームを
+/// 直接呼んだ場合だけで、そのときはオーバーレイの操作をすべて省く。
 async fn overlay_glide_to(key: &str, sx: f64, sy: f64) {
     if key.is_empty() {
         return;
@@ -329,6 +405,7 @@ async fn overlay_glide_to(key: &str, sx: f64, sy: f64) {
     let pos = crate::overlay::current_position(key);
     if pos.0 < 0.0 && pos.1 < 0.0 {
         // Snap to target on first use; no animation to wait for.
+        // 初回は目的地に直接表示するので、アニメーションの完了を待つ必要はない。
         crate::overlay::send_command(
             key.to_owned(),
             cursor_overlay::OverlayCommand::ClickPulse { x: sx, y: sy },
@@ -344,6 +421,14 @@ async fn overlay_glide_to(key: &str, sx: f64, sy: f64) {
     // regardless of render load, while the cursor still animates visually on the
     // render thread. Speed-based glides (`== 0`, the default) keep the precise
     // arrival-await since their duration depends on distance.
+    // 所要時間を固定した移動では、クリックの時刻を描画スレッドに依存させない。
+    // glide_duration_ms が正なら、経路の移動は指定した実時間で
+    // 正確に完了する（render_state::tick_motion を参照）。
+    // 描画スレッドの到着通知を待つとクリックの待ち時間が
+    // フレームレートに左右され、多数のカーソルが同時に動くと遅くなる。
+    // そこで移動を送って決められた時間だけ待つ。
+    // カーソルは描画スレッドで動き続け、描画負荷にかかわらず送信から一定時間後にクリックできる。
+    // 既定の速度指定（値が 0）では距離によって所要時間が変わるので、正確な到着通知を待つ。
     let motion = crate::overlay::current_motion(key);
     if motion.glide_duration_ms > 0.0 {
         crate::overlay::send_command(
@@ -554,6 +639,9 @@ fn pid_window_guarded<T: Tool + 'static>(
 
 /// Cursor sentinel for a direct platform call without lifecycle metadata.
 /// Normal runtime dispatch supplies either a named or implicit session key.
+///
+/// ライフサイクル情報を持たないプラットフォームの直接呼び出しで、カーソルなしを示す値。
+/// 通常のランタイムは名前付きまたは暗黙のセッションキーを渡す。
 pub(crate) const NO_CURSOR: &str = "";
 
 /// Resolve the cursor key for a tool invocation, or [`NO_CURSOR`] (`""`) for an
@@ -563,6 +651,13 @@ pub(crate) const NO_CURSOR: &str = "";
 /// boundary. Precedence: explicit `session`, trusted implicit `_session_id`,
 /// then the legacy `cursor_id` alias. A direct platform invocation that has no
 /// lifecycle metadata remains cursor-less.
+///
+/// ツール呼び出しに使うカーソルキーを求める。
+/// 匿名呼び出しの場合は NO_CURSOR（空文字列）を返す。
+///
+/// カーソルの生存期間は、信頼できるディスパッチ処理で決定したセッションと結び付いている。
+/// 優先順位は明示的な session、信頼済みの暗黙の _session_id、旧形式の別名 cursor_id の順。
+/// ライフサイクル情報を伴わずにプラットフォームを直接呼んだ場合はカーソルを使わない。
 pub(crate) fn resolve_cursor_key(args: &Value) -> String {
     for key in ["session", "_session_id", "cursor_id"] {
         if let Some(v) = args.get(key).and_then(|v| v.as_str()) {
@@ -581,6 +676,14 @@ pub(crate) fn resolve_cursor_key(args: &Value) -> String {
 /// Pure + arg-shape agnostic (works for both click and scroll args) so it's
 /// unit-testable without Win32. When this returns `false` but `x,y` are present
 /// with no pid/window_id, the caller returns a coordinate-scope error.
+///
+/// クリックまたはスクロールでウィンドウを指定せず、画面の絶対座標を使う場合に true を返す。
+/// 条件は x と y がどちらも数値で、pid と window_id はいずれも
+/// 指定されず、scope に "desktop" が明示されていること。
+///
+/// 副作用がなく、クリックとスクロールのどちらの引数でも使えるので、Win32 なしで単体テストできる。
+/// false のときに x と y があり、pid も window_id もなければ、
+/// 呼び出し元で座標の適用範囲に関するエラーを返す。
 fn is_windowless_desktop_action(args: &serde_json::Value) -> bool {
     if args.get("scope").and_then(Value::as_str) != Some("desktop") {
         return false;
@@ -595,6 +698,7 @@ fn is_windowless_desktop_action(args: &serde_json::Value) -> bool {
 }
 
 // ── DriverConfig + ResizeRegistry + ZoomRegistry ─────────────────────────────
+// ドライバー設定、縮小倍率、ズーム情報の管理
 
 #[derive(Clone)]
 pub struct DriverConfig {
@@ -618,6 +722,14 @@ impl Default for DriverConfig {
 /// one-shot invocations — matching the macOS daemon's startup load. See #2008.
 /// (`capture_mode` is still loaded/persisted for back-compat but no longer
 /// affects behavior — `get_window_state` always returns tree + screenshot.)
+///
+/// ~/.cua-driver/config.json から DriverConfig を読み、キーが
+/// なかったり形式が正しくなかったりする場合は既定値を使う。
+/// macOS デーモンの起動時の読み込みと同様に、ToolState の構築時（新しい
+/// cua-driver call プロセスごと）に一度読み込むので、以前の set_config
+/// max_image_dimension=... が別の単発呼び出しでも有効になる（#2008）。
+/// 互換性のため capture_mode は引き続き読み書きするが、get_window_state は
+/// 常にツリーとスクリーンショットを返すので挙動には影響しない。
 pub fn load_driver_config() -> DriverConfig {
     let mut cfg = DriverConfig::default();
     if let Some(v) =
@@ -658,11 +770,18 @@ impl ResizeRegistry {
 /// Per-process zoom context — stores padded crop origin and resize scale from
 /// the most recent `zoom` call so `click(from_zoom=true)` can translate
 /// zoom-image pixel coordinates back to full-window coordinates.
+///
+/// プロセスごとのズーム情報。
+/// 直近の zoom で余白を含めて切り抜いた領域の原点とリサイズ倍率を保持し、
+/// click(from_zoom=true) でズーム画像のピクセル座標をウィンドウ全体の座標に戻せるようにする。
 #[derive(Clone, Copy, Debug)]
 pub struct ZoomContext {
     pub origin_x: f64,
     pub origin_y: f64,
     /// Inverse resize scale: `cw / out_w` (1.0 = no downscale).
+    ///
+    /// リサイズ倍率の逆数（cw / out_w）。
+    /// 1.0 は縮小なし。
     pub scale_inv: f64,
 }
 
@@ -769,6 +888,7 @@ impl ToolState {
 }
 
 // ── list_apps ────────────────────────────────────────────────────────────────
+// アプリの一覧取得（list_apps）
 
 pub struct ListAppsTool;
 
@@ -826,6 +946,16 @@ impl Tool for ListAppsTool {
         //    that launch_path. Remaining installed entries are emitted with
         //    running=false, pid=0. Remaining running pids (no installed-app
         //    match) are emitted as running=true with launch_path=null.
+        // 一覧を作る手順。
+        // 1. 表示中のトップレベルウィンドウを列挙し、ユーザーに見える画面を持つ実行中の PID を集める。
+        // 2. プロセステーブルを列挙し、PID に実行ファイル名とフルパスを対応付ける。
+        // これはスタートメニューや UWP の launch_path と照合するために使う。
+        // 3. スタートメニューのショートカットと WinRT の PackageManager からインストール済みアプリを列挙する。
+        // 各項目には launch_path がある。
+        // 4. 実行ファイルのパスがインストール済みデスクトップアプリの launch_path と
+        // 一致する PID は一つの項目にまとめ、running=true とその launch_path を返す。
+        // 残ったインストール済み項目は running=false、pid=0。
+        // インストール済み項目に一致しない実行中の PID は running=true、launch_path=null とする。
         let apps = tokio::task::spawn_blocking(|| -> Vec<serde_json::Value> {
             use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
             use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
@@ -833,6 +963,9 @@ impl Tool for ListAppsTool {
             // Per-step timings logged via `tracing::debug!` (silent at default
             // log level — enable with `RUST_LOG=cua_driver=debug` when debugging
             // a slow list_apps invocation).
+            // 各段階の所要時間は tracing::debug! に記録する。
+            // 通常のログレベルでは出力されない。
+            // list_apps の遅延を調べるときは RUST_LOG=cua_driver=debug で有効にできる。
             let t0 = std::time::Instant::now();
             let wins = crate::win32::list_windows_via_win32(None);
             tracing::debug!(target: "list_apps", "step 1 list_windows: {} wins ({}ms)", wins.len(), t0.elapsed().as_millis());
@@ -863,6 +996,9 @@ impl Tool for ListAppsTool {
             // Process discovery supplies a basename. Retain ambiguous launchers
             // separately rather than attributing a running pid to a profile by
             // shortcut mtime or enumeration order.
+            // プロセスの列挙で得られるのは実行ファイルのベース名。
+            // 起動元を特定できない場合に、ショートカットの更新日時や列挙順を
+            // 根拠に PID を特定のプロファイルに結び付けず、候補を別々の項目として残す。
             let mut by_exe: std::collections::HashMap<String, Vec<usize>> =
                 std::collections::HashMap::new();
             for (i, app) in installed.iter().enumerate() {
@@ -949,6 +1085,8 @@ impl Tool for ListAppsTool {
         }
         // `apps` is the unified shape; `processes` retained for any pre-existing
         // callers that consumed the old running-only shape.
+        // 統合した一覧は apps に入れる。
+        // 従来の実行中プロセスだけの形式を読む呼び出し元のため、processes も残す。
         let structured = json!({
             "apps": apps,
             "processes": apps.iter().filter(|a| a["running"].as_bool().unwrap_or(false))
@@ -977,6 +1115,7 @@ fn disambiguate_installed_match(
 }
 
 // ── list_windows ─────────────────────────────────────────────────────────────
+// ウィンドウの一覧取得（list_windows）
 
 pub struct ListWindowsTool;
 
@@ -990,6 +1129,9 @@ impl Tool for ListWindowsTool {
             // Description matches Swift `ListWindowsTool.swift` semantics —
             // Windows-specific caveat: no Spaces concept, so on_current_space
             // / space_ids are always omitted and current_space_id is null.
+            // 説明は Swift の ListWindowsTool.swift と同じ意味を持つ。
+            // Windows には Spaces の概念がないため、on_current_space と
+            // space_ids は常に省略し、current_space_id は null とする。
             description: "List every top-level window currently known to the window manager. \
                 Each record self-contains its owning app identity so the caller never has to \
                 join back against list_apps.\n\n\
@@ -1047,6 +1189,7 @@ impl Tool for ListWindowsTool {
         }
 
         // Swift surfaces a warning when a pid filter matches nothing.
+        // Swift 版では PID の絞り込みで一件も一致しなければ警告を返す。
         let missing_pid_warning = if let Some(fp) = filter_pid {
             if windows.is_empty() {
                 use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
@@ -1078,6 +1221,12 @@ impl Tool for ListWindowsTool {
         // front. Swift convention: higher z_index = closer to front.
         // Invert via `(len - 1 - i)` so the front-most window gets the
         // largest z.
+        // list_windows は最初に EnumWindows の結果を使う。
+        // これは Win32 のウィンドウマネージャーが返す手前から奥への標準の重なり順。
+        // EnumWindows にはなく UIA だけが見つけた HWND は末尾に足す。
+        // Win32 での確定した順番がないので最背面扱いになる。
+        // 一覧のインデックスが大きいほど奥だが、Swift の z_index は大きいほど手前。
+        // len - 1 - i で逆順にし、最前面のウィンドウの値が最大になるようにする。
         let app_target = app_context
             .then(|| crate::win32::windows::resolve_app_window(&windows))
             .flatten();
@@ -1118,6 +1267,8 @@ impl Tool for ListWindowsTool {
             .count();
         // Swift text format 1:1 — append the SPI-unavailable note since
         // Windows has no equivalent of macOS Spaces.
+        // テキスト形式は Swift 版と同じ。
+        // Windows には macOS の Spaces に相当する機能がないため、SPI を利用できない旨を末尾に添える。
         let header = format!(
             "✅ Found {total} window(s) across {pid_count} app(s); {on_screen} on-screen. \
              (SkyLight Space SPIs unavailable — on_current_space / space_ids omitted.)"
@@ -1148,6 +1299,8 @@ impl Tool for ListWindowsTool {
 
         // Legacy alias: keep the old flat fields under each record for any
         // pre-existing Rust callers, but they read from the same source.
+        // 旧形式との互換性のため、各レコードには以前の平坦なフィールドも残す。
+        // どちらも同じ元データから値を取る。
         let legacy_windows: Vec<serde_json::Value> = windows
             .iter()
             .map(|w| {
@@ -1161,6 +1314,7 @@ impl Tool for ListWindowsTool {
         let structured = json!({
             "windows":          records,
             "current_space_id": serde_json::Value::Null,  // Windows has no Spaces
+                                                          // Windows には Spaces がない。
             "_legacy_windows":  legacy_windows,
         });
         ToolResult::text(lines.join("\n")).with_structured(structured)
@@ -1205,6 +1359,7 @@ mod list_windows_z_index_tests {
 }
 
 // ── get_window_state ─────────────────────────────────────────────────────────
+// ウィンドウの状態取得（get_window_state）
 
 struct PendingUiaTree(crate::uia::UiaTreeResult);
 
@@ -1248,6 +1403,9 @@ impl Tool for GetWindowStateTool {
             // Windows-specific adaptations (UIA instead of AX; no SkyLight
             // Space validation; no per-call `javascript` field — that's a
             // macOS AppleScript hook).
+            // 説明は Swift の GetWindowStateTool.swift を Windows 向けに調整したもの。
+            // AX の代わりに UIA を使い、SkyLight の Space 検証は行わない。
+            // 呼び出しごとの javascript フィールドは macOS の AppleScript 用なので、こちらにはない。
             description: "Walk a running app's UIA tree and return BOTH a structured \
                 `elements` array (preferred) AND a Markdown rendering of the same tree \
                 (back-compat). Every actionable element is tagged with [element_index N] \
@@ -1321,6 +1479,8 @@ impl Tool for GetWindowStateTool {
                 }
             },"additionalProperties":false}),
             // Swift annotation: idempotent: false (each call is a fresh snapshot).
+            // Swift 版と同様に idempotent は false。
+            // 呼び出すたびに新しいスナップショットを取る。
             read_only: true, destructive: false, idempotent: false, open_world: false,
         })
     }
@@ -1332,6 +1492,7 @@ impl Tool for GetWindowStateTool {
             return result;
         }
         // Swift error wording 1:1.
+        // エラーの文言は Swift 版と同じ。
         let pid = match args.get("pid").and_then(|v| v.as_i64()) {
             Some(v) => v as u32,
             None => return ToolResult::error("Missing required integer field pid."),
@@ -1347,6 +1508,9 @@ impl Tool for GetWindowStateTool {
         // Validate window belongs to pid — Swift's hard error.
         // Exact HWND validation must never enter global UIA enumeration. This
         // Win32 anchor remains available even when the target provider hangs.
+        // ウィンドウが指定の PID に属するか確認し、不一致なら Swift 版と同じくエラーにする。
+        // 明示された HWND の検証で全体の UIA 列挙を行ってはならない。
+        // 対象の UIA プロバイダーが応答しなくても、この確認には Win32 を使える。
         let target_window = tokio::task::spawn_blocking(move || {
             crate::win32::windows::find_window_by_pid_and_handle(pid, hwnd)
         })
@@ -1379,6 +1543,13 @@ impl Tool for GetWindowStateTool {
         // time: an element ax action (element_index) or an element px action (x,y).
         // We don't read the arg; it stays in the schema only so old callers don't
         // trip additionalProperties:false.
+        // capture_mode は非推奨で、指定しても無視する。
+        // get_window_state は UIA ツリーとスクリーンショットの両方を返し、
+        // エージェントが照合して操作対象を確かめられるようにする。
+        // UIA ツリーだけでは表示を正しく反映しないことがあるため。
+        // 実行する段階で、element_index を使うアクセシビリティ操作か、x と y を使うピクセル指定の操作かを選ぶ。
+        // 引数は読み取らないが、以前の呼び出し元が
+        // additionalProperties:false で拒まれないようスキーマには残す。
         let app_context = args.bool_or("app_context", false);
         let query = args.opt_str("query");
         let screenshot_out_file = args.opt_str("screenshot_out_file");
@@ -1387,6 +1558,11 @@ impl Tool for GetWindowStateTool {
         // incomplete/provider-invalidated captures stay explicit non-retained
         // full responses. Parsing stays in core so the closed error surface
         // matches the other platforms byte for byte.
+        // accessibility.observation_revision.v1 では、UIA の RuntimeId は候補を
+        // 探すためだけに使い、CompareElements で同じ要素が続いていることを確認する。
+        // MSAA による取得、不完全な取得、プロバイダー側で無効に
+        // なった取得は、後で参照するために保持しない全件応答と明示する。
+        // 解析はコアに置き、返し得るエラーを他のプラットフォームとバイト単位で一致させる。
         let observation_revision_request =
             match cua_driver_core::observation_revision::parse_observation_revision_request(
                 args.get("observation_revision"),
@@ -1422,6 +1598,8 @@ impl Tool for GetWindowStateTool {
         // Optional caps — when omitted, fall back to the walker's built-in
         // defaults (#22865). minimum:1 enforced in the schema, but defend
         // against 0 here too.
+        // ノード数などの上限は任意で、省略時はツリー探索の既定値を使う（#22865）。
+        // スキーマで最小値 1 を指定しているが、ここでも 0 を受け付けないようにする。
         let max_elements = args
             .get("max_elements")
             .and_then(|v| v.as_u64())
@@ -1440,6 +1618,13 @@ impl Tool for GetWindowStateTool {
         // `screenshot_out_file` still forces a capture to disk regardless. With
         // `screenshot_out_file` the bytes go to disk and the path is surfaced
         // instead of embedding base64; otherwise the base64 PNG is embedded.
+        // UIA ツリーは必ずたどる。
+        // 既定ではスクリーンショットも返し、エージェントが、実際の表示を
+        // 反映していないことのあるツリーと画面を見比べられるようにする。
+        // include_screenshot:false なら画像の取得自体を省き、ツリーだけを返す。
+        // アクセシビリティ操作の前に番号を取り直す場合に負荷を抑えられる。
+        // screenshot_out_file があればこの指定にかかわらずキャプチャし、画像をディスクに書いてパスを返す。
+        // 出力先の指定がなければ base64 の PNG を埋め込む。
         let include_screenshot = args.get("include_screenshot").and_then(|v| v.as_bool());
         let observation_only = args
             .get("_observation_only")
@@ -1503,6 +1688,9 @@ impl Tool for GetWindowStateTool {
                         // `screenshot_out_file` set (any mode) → write to disk and
                         // surface the path, never embed bytes. Otherwise (vision,
                         // no out_file) → embed base64.
+                        // screenshot_out_file があれば、モードにかかわらずディスクに
+                        // 保存し、画像のバイト列を埋め込まずパスを返す。
+                        // vision で出力先の指定がなければ base64 で埋め込む。
                         if let Some(ref path) = out_file {
                             std::fs::write(path, &png)?;
                             (Some((None, Some(path.clone()), w, h, original_w)), None)
@@ -1662,6 +1850,9 @@ impl Tool for GetWindowStateTool {
                     // node whose msaa_role is Some came from the MSAA
                     // walker, so the entire snapshot must Drop via
                     // IAccessible and click must dispatch through MSAA.
+                    // キャッシュを対応する操作経路に結び付ける。
+                    // msaa_role が Some のノードは MSAA で探索したものなので、そのスナップショット全体を
+                    // 破棄する際は IAccessible を使い、クリックも MSAA 経由で送る必要がある。
                     let bindings_transferred =
                         !observation_only && (tr.complete || (!is_msaa && tr.read_complete()));
                     let snapshot_id = bindings_transferred.then(|| {
@@ -1758,12 +1949,17 @@ impl Tool for GetWindowStateTool {
                     // `{element_index, element_token, role, label, depth,
                     // parent_index?, frame?: {x,y,w,h}}`. Frame is
                     // included when UIA reported a usable BoundingRectangle.
+                    // 利用側には構造化された elements 配列を推奨する。
+                    // プラットフォーム共通の仕様に合わせ、各項目は element_index、
+                    // element_token、role、label、depth と、任意の parent_index と frame を持つ。
+                    // UIA から利用できる BoundingRectangle を得られたときだけ x、y、w、h の frame を含める。
                     let elements: Vec<serde_json::Value> = tr
                         .nodes
                         .iter()
                         .filter_map(|n| {
                             let idx = n.element_index?;
                             // `label`: name → value → automation_id → help_text.
+                            // label は name、value、automation_id、help_text の順で選ぶ。
                             let label = n
                                 .name
                                 .clone()
@@ -1809,6 +2005,10 @@ impl Tool for GetWindowStateTool {
                             // edit holding typed content) would otherwise hide the
                             // text from a caller reading the structured side. See
                             // the macOS get_window_state builder for the rationale.
+                            // 要素の value は label と別に返す。
+                            // label は名前、値、automation_id、補足説明から一つを選ぶため、名前を持つ ValuePattern の
+                            // 編集欄に入力されたテキストがあっても、その内容を構造化データ側から読めなくなるため。
+                            // 背景は macOS 版の get_window_state で応答を組み立てる箇所を参照。
                             if let Some(value) = n.value.clone().filter(|v| !v.is_empty()) {
                                 entry["value"] = json!(value);
                             }
@@ -1850,6 +2050,8 @@ impl Tool for GetWindowStateTool {
                         structured["capture_incomplete_details"] = json!(tr.incomplete_notes);
                     }
                     // Surface 6: snapshot id mirror for debug correlation.
+                    // Surface 6。
+                    // デバッグ時の照合用にスナップショット ID をこちらにも載せる。
                     if let Some(snapshot_id) = snapshot_id {
                         structured["snapshot_id"] =
                             json!(cua_driver_core::element_token::token_for(snapshot_id, 0)
@@ -1871,6 +2073,14 @@ impl Tool for GetWindowStateTool {
                     // UIA tree means element_index has nothing to bind to, so the
                     // deliberate move is an element px action — read the screenshot
                     // already in this response and click by pixel (x,y).
+                    // バックグラウンド操作で UIA の探索自体が終わっても、
+                    // 操作可能な要素がゼロなら正常なスナップショットとは限らない。
+                    // キャンバス、WebGL、独自描画など UIA が扱えない画面か、ツリーがまだ準備できていない場合
+                    // がある（Chromium や Electron では有効化後に安定するまで待つ必要がある）。
+                    // elements が空というだけでコントロールがないと誤解しないよう、
+                    // 取得結果に制約があることを示し、次の方法を案内する。
+                    // 空のツリーでは element_index を結び付ける対象がないので、
+                    // 応答に含まれる画像で位置を確かめてピクセル座標 (x,y) を指定する。
                     if !uia_worker_restart_required && is_msaa {
                         structured["degraded"] = json!(true);
                         structured["degraded_reason"] = json!(
@@ -1911,6 +2121,8 @@ impl Tool for GetWindowStateTool {
                     // base64 is embedded only when no out_file was given (vision
                     // path). With `screenshot_out_file` the bytes went to disk and
                     // we surface the path instead — never both.
+                    // vision の応答に base64 を埋め込むのは出力先の指定がない場合だけ。
+                    // screenshot_out_file があれば、画像を書き出した先のパスだけを返す。
                     if let Some(b64) = b64_opt {
                         content.push(cua_driver_core::protocol::Content::image_png(b64));
                     }
@@ -1919,6 +2131,9 @@ impl Tool for GetWindowStateTool {
                     // Surface 7: mirror the MCP image part's `mimeType` onto
                     // the structured payload so consumers don't have to sniff
                     // magic bytes off the base64 to know the format.
+                    // Surface 7。
+                    // MCP の画像パートの mimeType を構造化データにも含める。
+                    // 利用側が base64 データの先頭のバイト列から形式を推測せずに済む。
                     structured["screenshot_mime_type"] = json!("image/png");
                     if let Some(fp) = file_path {
                         structured["screenshot_file_path"] = json!(fp);
@@ -1931,6 +2146,11 @@ impl Tool for GetWindowStateTool {
                     // (so MCP clients with structured-only parsing can detect
                     // and act on it). Without this the caller saw an empty
                     // response with no clue why and burned turns retrying.
+                    // キャプチャに失敗した理由を、人が読める内容と structuredContent の両方に含める。
+                    // 最も多いのは対象ウィンドウが最小化されている場合（#1973）。
+                    // これでモデルは取得できた UIA ツリーと一緒に理由を読み、
+                    // 構造化データだけを読む MCP クライアントも失敗を検出して対応できる。
+                    // 以前は理由のない空の応答になり、呼び出し元が再試行を重ねていた。
                     content.push(cua_driver_core::protocol::Content::text(format!(
                         "screenshot unavailable: {err}"
                     )));
@@ -2002,12 +2222,24 @@ impl Tool for GetWindowStateTool {
 ///
 /// Args are returned trimmed; their internal quoting is preserved as-is so
 /// `--profile-directory="Profile 2"` survives.
+///
+/// list_apps が返す launch_path を、ShellExecuteEx の lpFile に
+/// 渡す単一の項目と、後続の引数文字列に分ける。
+/// 入力には次の3形式がある。
+/// - パスだけを指定した場合は、そのパスと空の引数文字列を返す。
+/// - 引用符で囲んだ実行ファイル名に引数が続く場合は、パスの引用符を外し、残りを引数として返す。
+/// - AUMID またはシェルの起動用トークンの場合は、文字列全体をファイル名として返し、引数は空にする。
+///   これらはシェルが直接解決できる。
+///
+/// 返す引数文字列の前後の空白は取り除く。
+/// 内部の引用符はそのままなので、空白を含むプロファイル名の引用も保たれる。
 fn split_launchable_target(s: &str) -> (String, String) {
     let trimmed = s.trim();
     if trimmed.is_empty() {
         return (String::new(), String::new());
     }
     // AUMID / shell launch tokens go through unchanged.
+    // AUMID とシェルの起動用トークンはそのまま通す。
     if trimmed.starts_with("shell:") || trimmed.contains('!') {
         return (trimmed.to_owned(), String::new());
     }
@@ -2018,6 +2250,7 @@ fn split_launchable_target(s: &str) -> (String, String) {
             return (path.to_owned(), args);
         }
         // Unterminated quote — fall through and hand the whole thing back.
+        // 引用符が閉じていない場合は次の処理に進み、文字列全体を返す。
         return (trimmed.to_owned(), String::new());
     }
     // No quoting: be permissive. If the input contains a space and the
@@ -2025,6 +2258,11 @@ fn split_launchable_target(s: &str) -> (String, String) {
     // `<exe> <args>`. Otherwise hand the string back whole (lets bare paths
     // with embedded spaces still work — most installs put `Program Files`
     // shortcuts through the quoted branch above).
+    // 引用符がない場合は幅広い入力を受け付ける。
+    // 空白を含み、最初の空白区切りの語が .exe を指すなら、実行ファイルと引数に分ける。
+    // それ以外は文字列全体を返すので、途中に空白のあるパスを引用符なしで渡しても使える。
+    // 多くのインストーラーは Program Files にある実行ファイルへの
+    // ショートカットを引用符で囲むので、そちらは上の分岐で扱う。
     if let Some(first_space) = trimmed.find(char::is_whitespace) {
         let (first, rest) = trimmed.split_at(first_space);
         if first.to_ascii_lowercase().ends_with(".exe") {
@@ -2036,6 +2274,9 @@ fn split_launchable_target(s: &str) -> (String, String) {
 
 /// Index of the first URL not already consumed as the primary shell target.
 /// An explicit app target consumes no URL; a URLs-only launch consumes index 0.
+///
+/// シェルの主な起動対象としてまだ使っていない最初の URL の添字。
+/// アプリを明示した場合は URL を一つも消費せず、URL だけなら添字 0 を起動に使う。
 fn first_unopened_shell_url_index(has_app_target: bool) -> usize {
     usize::from(!has_app_target)
 }
@@ -2050,6 +2291,10 @@ fn first_unopened_shell_url_index(has_app_target: bool) -> usize {
 /// full paths (`"C:\...\msedge.exe"`), and round-tripped launch paths with
 /// trailing arguments (`"\"C:\...\chrome.exe\" --foo"` — the first token is
 /// matched via `split_launchable_target`).
+///
+/// 実行ファイル名の末尾の .exe の有無や大文字小文字を区別せず照合する。
+/// App Paths で使う msedge のような名前、フルパス、取得した起動パスに引数が付いた形式を受け付ける。
+/// 引数付きの場合は split_launchable_target で取り出した最初の項目を照合する。
 fn is_chromium_browser_target(target: &str) -> bool {
     let (file, _) = split_launchable_target(target);
     let candidate = if file.is_empty() {
@@ -2075,6 +2320,7 @@ fn is_chromium_browser_target(target: &str) -> bool {
             | "thorium"
             | "iridium"
             | "browser" // Yandex Browser's exe is browser.exe
+                        // Yandex Browser の実行ファイル名は browser.exe。
             | "arc"
     )
 }
@@ -2139,9 +2385,11 @@ fn inject_chromium_anti_throttling_flags(extra_args: &mut Vec<String>) {
         }
     }
     let _ = CHROMIUM_ANTI_THROTTLING_FLAGS; // referenced for docs alignment
+                                            // ドキュメントと対応付けるために参照する。
 }
 
 // ── launch_app ───────────────────────────────────────────────────────────────
+// アプリの起動。
 
 /// Shape of the resolved launch-target params, used to decide whether the
 /// best-effort foreground-restore guard should fire.
@@ -2149,6 +2397,12 @@ fn inject_chromium_anti_throttling_flags(extra_args: &mut Vec<String>) {
 /// The decision is intentionally a pure function of the params (not of any
 /// HWND state) so it can be unit-tested. See
 /// [`should_restore_foreground_after_launch`].
+///
+/// 解決済みの起動対象を表す引数。
+/// 元の前面ウィンドウへの復帰を試みるガードを使うかどうかの判定に用いる。
+///
+/// 単体テストができるように、HWND の状態に依存せず、引数だけで判定する純粋関数にしている。
+/// should_restore_foreground_after_launch を参照。
 #[derive(Clone, Copy, Debug)]
 struct LaunchTargetShape {
     has_aumid: bool,
@@ -2172,6 +2426,17 @@ struct LaunchTargetShape {
 /// - Any app-identifying field present (`aumid` / `bundle_id` / `name` /
 ///   `path` / `launch_path`) → RESTORE. The intent is hidden-launch +
 ///   background drive; the no-foreground contract applies.
+///
+/// バックグラウンドでアプリを開く指定なら true。
+/// 生成したアプリが新しいウィンドウを有効にした後で、ユーザーが元々見ていたウィンドウへ戻す必要がある。
+/// 既定のブラウザーで URL を開く指定なら、ユーザーはそのページの表示を求めているので false。
+///
+/// 監査仕様に合わせ、次の規則で判定する。
+/// - URL だけが指定され、アプリを識別するフィールドがなければ前面を元に戻さない。
+///   ユーザーは既定のブラウザーで URL を開くことを求めているので、
+///   そのために起動したブラウザーが前面にあってよい。
+/// - aumid、bundle_id、name、path、launch_path のいずれかでアプリを指定していれば前面を元に戻す。
+///   意図は非表示で起動してバックグラウンドで操作することで、前面を変えないという仕様が適用される。
 fn should_restore_foreground_after_launch(shape: LaunchTargetShape) -> bool {
     let has_app_identifier = shape.has_aumid
         || shape.has_bundle_id
@@ -2180,6 +2445,7 @@ fn should_restore_foreground_after_launch(shape: LaunchTargetShape) -> bool {
         || shape.has_launch_path;
     // URLs-only carve-out: when the caller passed urls AND no
     // app-identifying field, skip the restore.
+    // urls だけが渡され、アプリを識別するフィールドがない場合は例外として前面を元に戻さない。
     if shape.has_urls && !has_app_identifier {
         return false;
     }
@@ -2247,6 +2513,11 @@ async fn restore_foreground_polling_best_effort(prior_foreground_addr: usize, sp
     // legitimately Alt-Tabbing, and we shouldn't yank focus back. Skip
     // the entire guard. This is the launcher-stub fallback case
     // (rare for fresh launches).
+    // 起動した PID が得られなければ、どのウィンドウがそのプロセスに属するか分からない。
+    // 3秒間に前面が変わったのはユーザーが Alt+Tab で
+    // 切り替えたためかもしれず、フォーカスを取り戻してはならない。
+    // ここではガード全体を省く。
+    // これは起動用スタブに対する代替処理の場合で、新規起動ではまれにしか起こらない。
     if spawned_pid == 0 {
         tracing::trace!(
             target: "launch_app.focus_restore",
@@ -2277,11 +2548,16 @@ async fn restore_foreground_polling_best_effort(prior_foreground_addr: usize, sp
                 // Always close the handle, even if `is_invalid()` (cheap;
                 // matches the OpenProcess pairing convention used elsewhere
                 // in this crate).
+                // is_invalid() であっても必ずハンドルを閉じる。
+                // 処理は軽く、このクレートの他の箇所で OpenProcess と対にする扱いにも合っている。
                 let _ = CloseHandle(handle);
             }
             // Silently no-op if OpenProcess failed (target may have already
             // exited; rare for a fresh launch but not impossible for a
             // launcher-stub).
+            // OpenProcess が失敗した場合は何もせず、エラーも報告しない。
+            // 対象が終了済みの可能性がある。
+            // 新規起動ではまれだが、起動用スタブなら起こり得る。
         })
         .await;
     }
@@ -2304,6 +2580,10 @@ async fn restore_foreground_polling_best_effort(prior_foreground_addr: usize, sp
         // Alt-Tabbed during the polling window and we'd be yanking
         // focus away from them. Resolves fg_now's owning PID via
         // GetWindowThreadProcessId and compares against spawned_pid.
+        // 現在の前面ウィンドウを起動した PID が所有している場合だけ元に戻す。
+        // それ以外はポーリング中にユーザーが Alt+Tab で切り替えた可能性が
+        // あり、元に戻すとユーザーからフォーカスを奪ってしまう。
+        // GetWindowThreadProcessId で fg_now の所有 PID を調べ、spawned_pid と比較する。
         let activated_then_restored: Option<bool> = {
             let prior = HWND(prior_foreground_addr as *mut _);
             let fg_now = unsafe { GetForegroundWindow() };
@@ -2315,6 +2595,8 @@ async fn restore_foreground_polling_best_effort(prior_foreground_addr: usize, sp
                 if fg_pid != spawned_pid {
                     // Foreground changed but to something we didn't
                     // spawn (e.g. user Alt-Tabbed). Don't touch it.
+                    // 前面が変わっても、こちらで起動したプロセスのウィンドウでなければ手を加えない。
+                    // たとえばユーザーが Alt+Tab で切り替えた場合が該当する。
                     None
                 } else if !unsafe { IsWindow(prior) }.as_bool() {
                     tracing::trace!(
@@ -2373,6 +2655,11 @@ impl Tool for LaunchAppTool {
             // route through `IApplicationActivationManager` so packaged
             // (Microsoft Store / UWP / MSIX) apps return the real
             // process pid instead of a stub-redirect pid.
+            // Swift の LaunchAppTool.swift の説明を移植し、Windows 固有の事項を加えた。
+            // Windows は bundle_id を name の別名として受け付ける。
+            // さらに、値が ! を含む AUMID（App User Model ID）の形式なら IApplicationActivationManager を使う。
+            // Microsoft Store、UWP、MSIX のパッケージアプリでは、起動を
+            // 転送したスタブではなく、実際のプロセスの PID を返せる。
             description: "Launch a Windows app hidden — the driver never brings the target to \
                 the foreground, the target's window is launched with SW_SHOWNOACTIVATE so it \
                 does not steal focus from whatever is currently frontmost.\n\n\
@@ -2466,6 +2753,12 @@ impl Tool for LaunchAppTool {
         // process with a different name owns the actual window. Captured
         // here (before the launch) so the new soffice.bin pid won't be
         // in the snapshot.
+        // 起動前に、実行中の PID の集合を記録する。
+        // 独立して動く start_minimized のポーリングタスクは、これにより起動後に
+        // 生じたプロセスを見つけ、そのウィンドウも最小化できる。
+        // LibreOffice の swriter.exe から soffice.bin、GIMP の gimp-3.exe から gimp-3.2.exe など、
+        // 起動用スタブが終了して別名の子プロセスが実際のウィンドウを所有する場合も対象になる。
+        // 起動前に取得するので、新しい soffice.bin の PID は記録に含まれない。
         let pre_launch_pids: std::sync::Arc<std::collections::HashSet<u32>> = if start_minimized {
             let pids: std::collections::HashSet<u32> = crate::win32::list_processes()
                 .into_iter()
@@ -2490,12 +2783,18 @@ impl Tool for LaunchAppTool {
         // Stored as `usize` (not `HWND`) so this `invoke` future stays
         // `Send` — `HWND` wraps `*mut c_void` and would taint the future
         // for the multi-threaded tokio runtime if held across `.await`.
+        // この invoke の Future が Send のままであるよう、HWND を usize として保存する。
+        // HWND は生ポインターを包むので、.await をまたいで保持すると
+        // マルチスレッドの Tokio ランタイムで使えなくなる。
         let foreground_before_addr: usize =
             unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as usize };
 
         // Pure-function decision on whether to fire the post-launch
         // restore. Shape mirrors the resolved params — see
         // `should_restore_foreground_after_launch` for the rule.
+        // 起動後に元の前面へ戻すかどうかを純粋関数で判定する。
+        // 判定に使うデータは解決済みの引数に対応している。
+        // 規則は should_restore_foreground_after_launch を参照。
         let launch_shape = LaunchTargetShape {
             has_aumid: aumid_opt.is_some(),
             has_bundle_id: bundle_id_opt.is_some(),
@@ -2536,6 +2835,10 @@ impl Tool for LaunchAppTool {
         // (alias of name on Windows). launch_path is highest precedence for
         // round-trip with list_apps; the value is handed to ShellExecuteEx
         // unchanged (UWP routing below is bypassed when launch_path is set).
+        // 起動対象の優先順位は launch_path、path、aumid、name、
+        // bundle_id の順で、Windows の bundle_id は name の別名。
+        // list_apps が返した値をそのまま渡せるよう launch_path を最優先し、
+        // 指定があれば下の UWP 経路を通さず、値をそのまま ShellExecuteEx に渡す。
         let target = launch_path_opt
             .clone()
             .or(path_opt.clone())
@@ -2570,6 +2873,11 @@ impl Tool for LaunchAppTool {
             // an aumid-specific bug. The actual cause of #1635 was the upstream
             // PS argv quote-stripping bug fixed in #1637; this message just stops
             // misleading anyone who hits the error for unrelated reasons.
+            // エラーには、起動対象を解決する処理が実際に受け付ける全フィールドを示す。
+            // 元の Swift 版の「bundle_id または name」という文言は Windows に aumid、path、
+            // launch_path、urls を追加する以前のもので、#1635 が aumid 固有の問題に見えていた。
+            // 実際の原因は上流の PowerShell が argv の引用符を取り除いていたことで、#1637 で修正済み。
+            // 今回のメッセージは、別の理由でエラーに遭った人の誤解を防ぐための変更。
             return ToolResult::error(
                 "Provide one of: bundle_id, name, aumid, path, launch_path, or urls to identify the app to launch.",
             );
@@ -2595,6 +2903,24 @@ impl Tool for LaunchAppTool {
         // `path` is intentionally excluded from packaged routing — when
         // the caller has a concrete executable in mind they want
         // CreateProcess semantics, not Start Menu activation.
+        // パッケージアプリ（UWP / MSIX）の起動経路を決める。
+        //
+        // 最も明示的な指定を優先し、次の順に起動経路を決める。
+        // 1. launch_path があれば UWP の経路を使わない。
+        // 取得した値を再利用できるよう、そのまま ShellExecuteEx に渡す。
+        // UWP の PID を確実に取得したい場合は aumid を渡す。
+        // 2. aumid 引数があれば、その値を AUMID としてパッケージアプリの経路を使う。
+        // 3. bundle_id に ! があれば、その値を AUMID としてパッケージアプリの経路を使う。
+        // Win32 の PATH 検索は実行ファイル名に ! を生成しないため、呼び出し元の意図を判別できる。
+        // 4. path がなく name があれば shell:AppsFolder を検索する。
+        // パッケージアプリが見つかれば取得した AUMID を使い、デスクトップアプリの
+        // 登録なら shell:AppsFolder 配下の AppUserModelID を ShellExecuteExW に渡す。
+        // 見つからなければ従来の Win32 経路へ進む。
+        // 5. その他は従来どおり ShellExecuteExW を使う。
+        //
+        // path は意図的にパッケージアプリの判定から除く。
+        // 実行ファイルを指定した呼び出し元は、スタートメニューから
+        // の起動ではなく CreateProcess と同じ扱いを期待するため。
         let mut name_lookup_missed = false;
         let mut shell_target_from_name: Option<String> = None;
         let aumid_for_uwp: Option<String> = if launch_path_opt.is_some() || path_opt.is_some() {
@@ -2611,6 +2937,9 @@ impl Tool for LaunchAppTool {
             // interactive shell broker is unhealthy. Bound it before the
             // separate ShellExecuteEx deadline below; the resolver keeps a
             // timed-out worker single-flight until COM really returns.
+            // 対話用シェルのブローカーに異常があると、初回の AppsFolder の COM 列挙が進まなくなることがある。
+            // 下の ShellExecuteEx には別の期限があるので、その前に列挙の待ち時間を制限する。
+            // タイムアウトしたワーカーは COM の呼び出しが実際に戻るまで1件だけに保つ。
             match crate::launch_uwp::resolve_apps_folder_target_by_name_bounded(n.clone()).await {
                 Ok(Some(crate::launch_uwp::AppsFolderLaunchTarget::PackagedAumid(aumid))) => {
                     Some(aumid)
@@ -2649,6 +2978,9 @@ impl Tool for LaunchAppTool {
         // Single launch path. `display` is the human-readable identifier
         // we report in the success header; for the packaged path it's
         // the AUMID, which is more informative than the display name.
+        // 共通の起動経路。
+        // display は成功時の見出しに載せる、人が読める識別子。
+        // パッケージアプリでは、表示名より詳しい情報を持つ AUMID を使う。
         let display = aumid_for_uwp
             .clone()
             .or_else(|| resolved_target.clone())
@@ -2661,6 +2993,10 @@ impl Tool for LaunchAppTool {
         // fail because the shell only resolves a single filesystem path
         // there. No-op for AUMID tokens / plain paths without args / UWP
         // `shell:appsFolder\..!..` tokens.
+        // launch_path から取得した起動対象には、ショートカットの引数が含まれる場合がある。
+        // ShellExecuteEx に別々に渡せるよう、ファイル名とそれに続く引数に分ける。
+        // lpFile ではシェルが一つのファイルパスしか解決できないため、文字列全体を渡すと失敗する。
+        // AUMID、引数のない通常のパス、UWP の shell:appsFolder トークンはそのまま扱う。
         let (target_file_opt, extra_joined) = {
             let base_extra = extra_args.join(" ");
             if launch_path_opt.is_some() {
@@ -2712,6 +3048,9 @@ impl Tool for LaunchAppTool {
         // ShellExecuteExW. Both branches still need to handle `urls`
         // (additional URLs always go through ShellExecuteExW since the
         // Start Menu doesn't activate by URL).
+        // AUMID が解決できればそれを使って起動し、それ以外は従来の ShellExecuteExW を使う。
+        // どちらも urls を扱う必要がある。
+        // スタートメニューは URL 指定で起動できないので、追加の URL は常に ShellExecuteExW で開く。
         let pid = if let Some(aumid) = aumid_for_uwp.clone() {
             let aumid_clone = aumid.clone();
             let args_clone = extra_joined.clone();
@@ -2732,6 +3071,8 @@ impl Tool for LaunchAppTool {
             // Legacy ShellExecuteExW path — unchanged behavior for plain
             // Win32 apps and for callers passing an explicit `path` /
             // `launch_path`.
+            // 従来の ShellExecuteExW 経路。
+            // 通常の Win32 アプリと、path または launch_path を明示する呼び出し元には従来どおりの動作になる。
             let launch_token = match crate::standard_user_launch::app_launch_token() {
                 Ok(token) => token,
                 Err(message) => return ToolResult::error(message),
@@ -2871,6 +3212,10 @@ impl Tool for LaunchAppTool {
                 // When an app target was launched above, none of the URLs has
                 // been consumed yet. URLs-only launches use the first URL as
                 // `lpFile`, so only their remaining URLs belong here.
+                // 追加の URL は既定のブラウザーで開く。
+                // フォーカスは移さず PID も取得しない点は、Swift の NSWorkspace が追加の URL を扱う場合と同じ。
+                // 上でアプリを起動した場合、URL はまだ使っていない。
+                // URL だけを指定した場合は先頭を lpFile に使っているので、ここでは残りだけを扱う。
                 let first_unopened_url = first_unopened_shell_url_index(target_for_shell.is_some());
                 for url in &urls_clone[first_unopened_url.min(urls_clone.len())..] {
                     if let AppLaunchToken::StandardUser(token) = &launch_token {
@@ -2905,6 +3250,12 @@ impl Tool for LaunchAppTool {
             // blocking task (a spawn_blocking thread can't be cancelled — it
             // unblocks if/when the modal is dismissed) and return an error so
             // the daemon stays responsive instead of wedging on the request.
+            // 15秒は十分に余裕のある期限。
+            // ShellExecuteExW はウィンドウの表示時ではなく、アクティブ化が
+            // 始まってプロセスが生成された時点で戻るため、正常な起動なら1秒もかからない。
+            // 期限を過ぎたらブロッキングタスクの完了を待たずに
+            // エラーを返し、デーモンが他の要求を処理できるようにする。
+            // spawn_blocking のスレッドはキャンセルできず、モーダルが閉じられれば待機が解ける。
             let result = tokio::time::timeout(std::time::Duration::from_secs(15), launch).await;
 
             match result {
@@ -2943,6 +3294,10 @@ impl Tool for LaunchAppTool {
         // reconstruct the `HWND` only inside the synchronous probes (see
         // `restore_foreground_polling_best_effort`). Mirrors how
         // `launch_uwp.rs` carries its restore target.
+        // HWND が包む生の *mut c_void は Send ではないため、タスクをまたいで渡す際は前面ウィンドウの
+        // ハンドルを usize に変換し、同期的に状態を照会する箇所でのみ HWND を組み立て直す。
+        // restore_foreground_polling_best_effort を参照。
+        // launch_uwp.rs が復帰先を保持する方法と同じ。
         if aumid_for_uwp.is_none() && restore_foreground {
             let spawned_pid_for_restore = pid;
             let target_foreground_addr = foreground_before_addr;
@@ -2958,6 +3313,8 @@ impl Tool for LaunchAppTool {
         // When the packaged path was taken we still need to fan out any
         // extra URLs to the default browser (ShellExecuteEx — no pid
         // capture, mirroring Swift's NSWorkspace secondary-URL flow).
+        // パッケージアプリの経路を使った場合も、追加の URL はすべて既定のブラウザーで開く。
+        // Swift の NSWorkspace が追加の URL を扱うときと同様、ShellExecuteEx を使い PID は取得しない。
         if aumid_for_uwp.is_some() && !urls.is_empty() {
             let urls_clone = urls.clone();
             let n_show_for_urls = n_show;
@@ -2997,6 +3354,18 @@ impl Tool for LaunchAppTool {
         // descendant + name-related processes and pick the first one with a
         // window. The resolved pid is reflected in the response's `pid` field
         // so callers can target it with subsequent calls. See #1615.
+        // Swift の resolveWindows と同様に、この PID のウィンドウを取得し
+        // て返し、呼び出し元が改めて list_windows を呼ぶ手間を省く。
+        // Win32 へのウィンドウ登録は起動より遅れることがあるため、200 ミリ秒間隔で5回再試行する。
+        //
+        // 起動用スタブの代替処理。
+        // GIMP の gimp-3.exe から gimp-3.2.exe、LibreOffice の swriter.exe から
+        // soffice.bin のように、ラッパーが別の実行ファイルを起動して終了すると、
+        // 元の PID にウィンドウは作られず list_windows(Some(pid)) は空のままになる。
+        // 最初の再試行回数を使い切ったら、起動した PID の子孫と名前が
+        // 関連するプロセスを調べ、ウィンドウを持つ最初のものを選ぶ。
+        // 以後の呼び出しで指定できるよう、その PID を応答の pid に載せる。
+        // #1615 を参照。
         let mut windows_json: Vec<serde_json::Value> = Vec::new();
         let mut resolved_pid: u32 = pid;
 
@@ -3012,6 +3381,16 @@ impl Tool for LaunchAppTool {
         // frame and report `(frame_hwnd, afh_pid)` so the returned handles
         // resolve in `get_window_state` and element actions land. Retry: the
         // frame can lag the activation by a few hundred ms.
+        // UWP やパッケージアプリのホストウィンドウを特定する。
+        // launch_uwp が返すのは CalculatorApp.exe などのアプリ本体の PID だが、
+        // 実際に操作するトップレベルの HWND は ApplicationFrameHost.exe が所有する。
+        // 本体が所有するのはホストのフレームの子になった CoreWindow だけ
+        // なので、list_windows(Some(app_pid)) は空になる。
+        // 従来の再試行では、スタブの代替検索でも見つからないか、ウィンドウを全く返せず、
+        // UWP アプリを起動しても windows 配列が空になるか操作できない PID が返っていた。
+        // app_pid に対応するホストフレームを求め、(frame_hwnd, afh_pid) を報告することで、
+        // get_window_state が返されたハンドルを解決でき、要素への操作も届くようにする。
+        // フレームの出現は起動より数百ミリ秒遅れる場合があるので再試行する。
         if aumid_for_uwp.is_some() {
             for _ in 0..10 {
                 let host =
@@ -3029,6 +3408,9 @@ impl Tool for LaunchAppTool {
                     // Report the AFH pid: that's the pid that owns the frame
                     // HWND, so `get_window_state(resolved_pid, window_id)`
                     // validates and `list_windows(Some(resolved_pid))` lists it.
+                    // フレームの HWND を所有する AFH の PID を返す。
+                    // これなら get_window_state(resolved_pid, window_id) の検証を通り、
+                    // list_windows(Some(resolved_pid)) でもそのウィンドウを列挙できる。
                     resolved_pid = w.pid;
                     break;
                 }
@@ -3060,6 +3442,9 @@ impl Tool for LaunchAppTool {
             // Launcher-stub fallback. Compute the exe basename from the
             // launchable target so name-based matching has something to work
             // with (e.g. "gimp-3.exe" → prefix "gimp" matches "gimp-3.2.exe").
+            // 起動用スタブに対する代替処理。
+            // 名前で照合するため、起動対象から実行ファイル名を取り出す。
+            // たとえば gimp-3.exe から得た接頭辞 gimp は gimp-3.2.exe にも一致する。
             let basename_for_match = target_file_opt
                 .as_deref()
                 .and_then(|t| t.rsplit(|c: char| c == '\\' || c == '/').next())
@@ -3070,10 +3455,17 @@ impl Tool for LaunchAppTool {
             // plugin scan, etc.) before the main window registers. We don't
             // want to wait 20s for every launcher — gate on basename prefix
             // matching known-slow apps. Add to this list as encountered.
+            // 起動に時間がかかると分かっているアプリは、再試行の猶予を長くする。
+            // 特に GIMP 3.x は初回にフォントキャッシュの再構築やプラグインの
+            // 走査などを行うため、メインウィンドウの登録まで10～20秒かかる。
+            // すべての起動で20秒待たずに済むよう、実行ファイル名の接頭辞で該当アプリを識別する。
+            // 他にも見つかったら一覧に追加する。
             let bn_lower = basename_for_match.to_ascii_lowercase();
             let is_slow_launcher = bn_lower.starts_with("gimp")
                 || bn_lower.starts_with("blender")          // OpenGL init can stall
+                                                            // OpenGL の初期化に時間がかかる場合がある。
                 || bn_lower.starts_with("inkscape")         // similar GTK pattern
+                                                            // GTK でも同様の傾向がある。
                 || bn_lower.starts_with("krita")
                 || bn_lower.starts_with("freecad");
             let max_candidate_attempts: usize = if is_slow_launcher { 30 } else { 3 };
@@ -3088,8 +3480,12 @@ impl Tool for LaunchAppTool {
             // For slow launchers we may also need to RE-SCAN candidates over
             // time, because the wrapper may not have spawned its child yet
             // when we first scanned. Cap total wait at ~12s (slow) / 0.6s (fast).
+            // 起動が遅いと最初の走査時にラッパーがまだ子プロセスを
+            // 生成していない場合があるので、時間を置いて候補を調べ直す。
+            // 待ち時間の上限は遅い場合が約12秒、速い場合が0.6秒。
             let mut tried: std::collections::HashSet<u32> = std::collections::HashSet::new();
             tried.insert(pid); // already tried in the primary loop
+                               // 最初のループで試行済み。
             let mut candidate_queue: Vec<u32> = candidates_initial
                 .into_iter()
                 .filter(|p| tried.insert(*p))
@@ -3122,12 +3518,16 @@ impl Tool for LaunchAppTool {
                 // For slow launchers, keep re-scanning descendants — the
                 // wrapper may not have spawned its child yet. Cap total
                 // wait at ~12s (60 × 200ms) for the slow path.
+                // 起動が遅い場合はラッパーの子プロセスがまだ生成されていない可能性があるので、子孫を繰り返し調べる。
+                // この経路の待ち時間は約12秒（200ミリ秒を60回）まで。
                 if !is_slow_launcher || total_attempts > 60 {
                     break;
                 }
                 // Give the wrapper a moment to spawn before re-scanning.
+                // 再走査の前に、ラッパーが子プロセスを生成する時間を少し置く。
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                 total_attempts += 3; // count the 500ms wait as 3 attempts
+                                     // 500ミリ秒の待ちを3回分の試行として数える。
                 let basename_rescan = basename_for_match.clone();
                 let fresh = tokio::task::spawn_blocking(move || {
                     crate::win32::related_processes(pid, &basename_rescan)
@@ -3140,6 +3540,8 @@ impl Tool for LaunchAppTool {
                 // new_ones we want another iteration that hits the
                 // total_attempts cap. The loop body handles the empty queue
                 // by falling through to the re-scan again.
+                // new_ones が空でも外側のループを続け、次の反復で total_attempts の上限を確認する。
+                // キューが空ならループ本体から再び走査に進む。
             }
         }
         let pid = resolved_pid;
@@ -3164,15 +3566,35 @@ impl Tool for LaunchAppTool {
         // SW_SHOWMINNOACTIVE preserves the foreground while minimizing. Using
         // SW_MINIMIZE here would itself activate the next z-order window and
         // force a visible restore-after-steal cycle.
+        // start_minimized の後処理で、見つかったウィンドウをすべてタスクバーへ最小化する。
+        // デスクトップ向け ShellExecuteEx 経路では nShow=SW_SHOWMINNOACTIVE により
+        // 起動時に最小化するが、次の3つの場合はこの代替処理が必要。
+        // 1. AUMID / UWP のアクティブ化では、ActivateApplication に nShow がないため最小化されずに起動する。
+        // 2. nShow の指定を無視し、ウィンドウの位置や大きさを自分で決めるアプリ。
+        // LibreOffice や一部の Electron アプリが代表例。
+        // 3. LibreOffice の swriter.exe から soffice.bin への起動や GIMP など、
+        // 実際のウィンドウが現れる前に起動用スタブの PID が終了する場合。
+        // この時点の windows_json は空になる。
+        //
+        // 3番目の場合に備え、起動したプロセスとその関連プロセスのウィンドウを
+        // 最大5秒探し続け、現れたものを最小化するバックグラウンドタスクを起動する。
+        // タスクは切り離して実行するので、launch_app の応答を待たせない。
+        //
+        // SW_SHOWMINNOACTIVE は現在の前面を保ったまま最小化する。
+        // ここで SW_MINIMIZE を使うと重なり順で次のウィンドウが有効に
+        // なり、奪われたフォーカスを元に戻す動きが画面に見えてしまう。
         if start_minimized {
             // First, minimize anything already resolved (covers the common
             // single-process path where windows_json was populated).
+            // まず、すでに見つかったウィンドウを最小化する。
+            // windows_json に結果が入っている、一般的な単一プロセスのケースはこれで処理できる。
             let immediate_hwnds: Vec<u64> = windows_json
                 .iter()
                 .filter_map(|w| w["window_id"].as_u64())
                 .collect();
             // Capture pid + basename for the post-launch polling task to
             // pick up launcher-stub child processes.
+            // 起動後のポーリングで起動用スタブの子プロセスを見つけられるよう、PID と実行ファイル名を記録する。
             let stub_basename = target_file_opt
                 .as_deref()
                 .and_then(|t| t.rsplit(|c: char| c == '\\' || c == '/').next())
@@ -3183,6 +3605,9 @@ impl Tool for LaunchAppTool {
             // name-relatives of the launched app, so we don't accidentally
             // minimize a user's unrelated app that started during the 5 s
             // poll window.
+            // parent_pid は起動したプロセス群の起点。
+            // 起動後の最小化はその子孫か名前が関連するプロセスに限定し、5秒の監視中に
+            // ユーザーが起動した無関係なアプリを誤って最小化しないようにする。
             let parent_pid = pid;
             let immediate_hwnds_for_poll = immediate_hwnds.clone();
             let _ = tokio::task::spawn_blocking(move || {
@@ -3215,6 +3640,18 @@ impl Tool for LaunchAppTool {
             // Loop ends early once we've minimized the first set of
             // windows AND they remain minimized for three ticks — the typical
             // app has its main window up within ~2 s of launch.
+            // スタブ経由でウィンドウが遅れて現れる場合は、応答を返す前にポーリングする。
+            // start_minimized の効果は応答時点で外から確認できる必要があり、タスクを
+            // 切り離すと、起動成功の直後に最小化前のウィンドウが一時的に見えてしまう。
+            // 5秒間、200ミリ秒ごとに、起動前の記録になく、かつ起動したアプリに属する PID を探す。
+            // 対象は起点の PID の子孫か、起動した実行ファイルと同じ接頭辞を持つプロセス。
+            // swriter.exe から soffice.bin のように名前が変わっても、直接の子孫なら含まれる。
+            // 最小化するのはこれらの可視ウィンドウだけ。
+            // この条件がなければ、その5秒の間にユーザーが開いた Chrome、
+            // 端末、IDE まで最小化されると CodeRabbit が指摘した。
+            //
+            // 最初に見つかったウィンドウを最小化した後、その状態が3回続いたらループを早めに終える。
+            // 通常は起動から約2秒以内にメインウィンドウが現れる。
             let pre_pids = pre_launch_pids.clone();
             let basename_for_poll = stub_basename.clone();
             let launch_foreground_lock = foreground_lock.take();
@@ -3234,6 +3671,9 @@ impl Tool for LaunchAppTool {
                     // Build the family pid set fresh each tick — both
                     // descendant graph and name-relatives can grow as
                     // launcher-stub chains spawn deeper children.
+                    // ポーリングのたびに関連 PID の集合を作り直す。
+                    // 起動用スタブからさらに子プロセスが生成されるにつれて、
+                    // 子孫と名前で関連付けられるプロセスの両方が増えることがある。
                     let family_new_pids: Vec<u32> = tokio::task::spawn_blocking(move || {
                         let related: std::collections::HashSet<u32> =
                             crate::win32::related_processes(parent_pid, &basename_clone)
@@ -3284,6 +3724,7 @@ impl Tool for LaunchAppTool {
                         if hit_count_total > 0 && idle_ticks_after_any_hit >= 3 {
                             // Stable: known windows remained minimized and no
                             // new window appeared for 600 ms.
+                            // 既知のウィンドウが最小化されたままで、600ミリ秒間新しいウィンドウが現れなければ安定したとみなす。
                             break;
                         }
                     } else {
@@ -3296,6 +3737,7 @@ impl Tool for LaunchAppTool {
         }
 
         // Match Swift text format 1:1.
+        // テキストの書式を Swift 版に正確に合わせる。
         let mut summary = format!("✅ Launched {display} (pid {pid}) in background.");
         if !windows_json.is_empty() {
             summary.push_str("\n\nWindows:");
@@ -3317,6 +3759,9 @@ impl Tool for LaunchAppTool {
         // path (so the caller can round-trip the same value to relaunch),
         // and `null` for plain Win32 launches (which truly have no bundle
         // identifier concept on Windows).
+        // パッケージアプリの経路を使った場合は bundle_id に AUMID を返す。
+        // 呼び出し元はそのまま再起動に使える。
+        // 通常の Win32 アプリにはバンドル識別子という概念がないため null を返す。
         let bundle_id_response = match aumid_for_uwp.as_ref() {
             Some(a) => serde_json::Value::String(a.clone()),
             None => serde_json::Value::Null,
@@ -3334,6 +3779,7 @@ impl Tool for LaunchAppTool {
 }
 
 // ── click ─────────────────────────────────────────────────────────────────────
+// クリック。
 
 fn posted_pixel_click_result(pid: u32, click_word: &str) -> ToolResult {
     ToolResult::text(format!("✅ Posted {click_word} to pid {pid}.")).with_structured(json!({
@@ -3358,6 +3804,11 @@ impl Tool for ClickTool {
             // primitive with two addressing modes — element_index via UIA, or
             // window-local pixel coords via PostMessage).  Windows-only schema
             // extras (`button`, no `modifier`/`action`/`debug_image_out`) apply here.
+            // 説明は Swift の ClickTool.swift と同じ仕様に合わせる。
+            // 左クリックの対象は、UIA の element_index と、PostMessage で
+            // 使うウィンドウ内のピクセル座標のどちらでも指定できる。
+            // ここでは Windows 固有のスキーマに従い、button を
+            // 追加し、modifier、action、debug_image_out は含めない。
             description: "Left-click against a target pid. **Prefer `element_index` over \
                 pixel coordinates** — element_index works on backgrounded / minimized / \
                 hidden / off-desktop windows, surfaces a stable handle that survives \
@@ -3437,6 +3888,10 @@ impl Tool for ClickTool {
         // When the caller gives x,y with NO pid/window_id, treat x,y as TRUE
         // SCREEN pixels. The core registry has already enforced the session's
         // effective capture scope; this local check validates the action form.
+        // ウィンドウを指定せず、デスクトップ上の絶対座標を使う場合。
+        // PID も window_id もなく x、y を渡したときは、画面上の実ピクセル座標として扱う。
+        // セッションに実際に適用するキャプチャ範囲はコアの
+        // レジストリが確認済みで、ここでは操作の引数形式を検証する。
         let has_pid = args.get("pid").map(|v| !v.is_null()).unwrap_or(false);
         let has_window_id = args.get("window_id").map(|v| !v.is_null()).unwrap_or(false);
         let has_xy = args.get("x").map(|v| v.is_number()).unwrap_or(false)
@@ -3473,6 +3928,9 @@ impl Tool for ClickTool {
             // Resolve the application window before moving the agent cursor.
             // WindowFromPoint can return a transparent layered overlay, and the
             // cursor overlay is about to occupy this exact screen point.
+            // エージェントのカーソルを動かす前に、対象のアプリケーションウィンドウを特定する。
+            // WindowFromPoint は透明なレイヤードウィンドウを返すことがあり、
+            // ちょうどその画面座標にこれからカーソルのオーバーレイが移動するため。
             let root = unsafe {
                 use windows::Win32::Foundation::POINT;
                 use windows::Win32::UI::WindowsAndMessaging::{
@@ -3492,6 +3950,7 @@ impl Tool for ClickTool {
             let hwnd_u = root.0 as u64;
 
             // Animate the agent cursor to the screen point, then click.
+            // エージェントのカーソルを画面上の点まで滑らかに移動してからクリックする。
             overlay_glide_to(&cursor_key, sx as f64, sy as f64).await;
             crate::overlay::send_command(
                 cursor_key.clone(),
@@ -3523,6 +3982,7 @@ impl Tool for ClickTool {
                         "✅ Sent {click_word} via SendInput at screen ({sx},{sy}) on HWND 0x{hwnd_u:x} (desktop scope)."
                     ))
                     // SendInput dispatched but is not driver-verifiable (no read-back).
+                    // SendInput で送信したが、結果を読み戻せないため、ドライバーでは効果を確認できない。
                     .with_structured(json!({ "path": "pixel", "verified": false, "effect": "unverifiable" }))
                 }
                 Ok(Err(e)) => ToolResult::error(e.to_string()),
@@ -3537,6 +3997,9 @@ impl Tool for ClickTool {
         // Surface 6: element_token / element_index precedence resolution.
         // Windows uses u64 HWND but the token registry stores u32; truncate
         // through the same path get_window_state used when registering.
+        // Surface 6 での element_token と element_index の優先順位を解決する。
+        // Windows の HWND は u64 だがトークンのレジストリは u32 で保存する
+        // ため、get_window_state が登録時に使ったのと同じ方法で切り詰める。
         let resolved = match cua_driver_core::element_token::resolve_element_args(
             pid as i32,
             args.opt_u64("element_index").map(|v| v as usize),
@@ -3619,12 +4082,17 @@ impl Tool for ClickTool {
         // half) instead of the center (press half). Defaults to first
         // action in the element's `actions=[...]` list, which preserves
         // existing semantics for UIA elements.
+        // 任意の action 引数でアクセシビリティツリーに表示された操作を選べる。
+        // 現在、動作が変わるのは MSAA の BUTTONDROPDOWN だけで、expand を指定すると
+        // 中央の押しボタン部分ではなく右端のドロップダウン矢印をクリックする。
+        // 既定は要素の actions リストの先頭で、UIA 要素の従来の動作を保つ。
         let action_req = args
             .get("action")
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
 
         // Resolve HWND: explicit, or auto from pid.
+        // 明示された HWND を使い、省略時は PID から求める。
         let hwnd = match hwnd_opt {
             Some(h) => h,
             None => {
@@ -3747,6 +4215,8 @@ impl Tool for ClickTool {
 
             tracing::debug!(target: "click", pid, hwnd, idx, "dispatching indexed click");
             // UIA path: get cached center (no COM call needed — captured at walk time).
+            // UIA の経路では、ツリー走査時に記録した中心座標をキャッシュから取得する。
+            // COM 呼び出しは不要。
             let (cx, cy) = match element_cache.get_element_center(pid, hwnd, idx) {
                 Some(v) => v,
                 None => {
@@ -4146,6 +4616,7 @@ impl Tool for ClickTool {
                                     "the original target window no longer available".into(),
                             };
                             // A synchronous UIA Invoke may wait until its modal closes.
+                            // 同期的に呼んだ UIA の Invoke は、モーダルウィンドウが閉じるまで戻らないことがある。
                             return ToolResult::text(format!(
                                 "Click is pending with {detail}; observe before another action."
                             ))
@@ -4206,6 +4677,9 @@ impl Tool for ClickTool {
             }
             // px/py are bitmap pixels — see `bitmap_to_screen` for the
             // mapping (DWM-frame top-left + 1-px inset, NOT ClientToScreen).
+            // px と py はビットマップ上のピクセル座標。
+            // 変換方法は bitmap_to_screen を参照。
+            // ClientToScreen は使わず、DWM のフレーム左上から1ピクセル内側を原点とする。
             let (sx_i, sy_i) = bitmap_to_screen(hwnd, px as i32, py as i32);
             let (sx, sy) = (sx_i as f64, sy_i as f64);
             pin_overlay_above(&cursor_key, hwnd);
@@ -4407,6 +4881,7 @@ impl Tool for ClickTool {
             match result {
                 Ok(Ok(())) => {
                     // Match Swift text format: "✅ Posted click/double-click/triple-click to pid X."
+                    // クリック、ダブルクリック、トリプルクリックを送った PID の表示は、上記の Swift 版の書式に合わせる。
                     let click_word = match count {
                         2 => "double-click",
                         3 => "triple-click",
@@ -4419,6 +4894,7 @@ impl Tool for ClickTool {
             }
         } else {
             // Match Swift's error wording for the missing-target case.
+            // 対象が指定されていない場合のエラーメッセージを Swift 版に合わせる。
             ToolResult::error("Provide element_index or (x, y) to address the click target.")
         }
     }
@@ -4458,6 +4934,7 @@ mod pixel_click_transport_tests {
 }
 
 // ── type_text ─────────────────────────────────────────────────────────────────
+// テキスト入力。
 
 /// px-focus for the keyboard family (type_text / press_key / hotkey): pixel-click
 /// at (x,y) to establish real renderer focus before a keystroke — the *element px
@@ -4503,6 +4980,10 @@ async fn focus_by_pixel(
         // background_occluded / background_uipi_blocked). Re-wrapping it as a
         // text-only error made keyboard-family PX calls lose the actionable
         // capability result produced by the actual actuator.
+        // クリックツールが返す background_occluded や
+        // background_uipi_blocked などの構造化された拒否結果をそのまま渡す。
+        // テキストだけのエラーに包み直すと、キーボード系ツールでピクセル座標を指定した
+        // とき、実際に操作を試みた処理から得られた、対処に使える情報が失われていた。
         return Err(focus);
     }
     // Brief settle so the renderer registers focus before the keystrokes.
@@ -4690,6 +5171,10 @@ impl Tool for TypeTextTool {
         // invocation tags into the text param (see text_sanitize docs).
         // Returns Cow::Borrowed on the no-match fast path so the common
         // case is allocation-free.
+        // 送信前に、文字列の末尾にあるエージェントプロトコルの閉じタグを取り除く。
+        // LLM が自分のツール呼び出しのタグを text 引数に誤って生成した場合に対応する。
+        // text_sanitize の説明を参照。
+        // 該当しない場合は Cow::Borrowed を返すので、通常はメモリを割り当てない。
         let text = cua_driver_core::text_sanitize::strip_trailing_agent_protocol_tags(&text_raw)
             .into_owned();
         let raw_pid = match args.require_i64("pid") {
@@ -4698,6 +5183,7 @@ impl Tool for TypeTextTool {
         };
         let pid = raw_pid as u32;
         // Surface 6: element_token / element_index precedence resolution.
+        // Surface 6 での element_token と element_index の優先順位を解決する。
         let resolved = match cua_driver_core::element_token::resolve_element_args(
             pid as i32,
             args.opt_u64("element_index").map(|v| v as usize),
@@ -4901,6 +5387,9 @@ impl Tool for TypeTextTool {
                     // Foreground SendInput delivered, but with no read-back the
                     // driver can't confirm the effect → unverifiable. No escalation:
                     // foreground IS the escalated rung (mirrors macOS PATH_KEY_EVENTS_FG).
+                    // 前面への SendInput は届いたが、結果を読み戻さないため効果は確認できず、unverifiable とする。
+                    // 前面への送信はすでに最終段階なので、さらに別の方法は試さない。
+                    // macOS の PATH_KEY_EVENTS_FG と同じ。
                     "effect": "unverifiable",
                 })),
                 Ok(Err(e)) => ToolResult::error(e.to_string()),
@@ -4917,6 +5406,10 @@ impl Tool for TypeTextTool {
         // can see *where* the agent is typing — same visual feedback as a click.
         // Only when an element_index is supplied (we have its cached center);
         // the focused-element path has no resolvable position to point at.
+        // 入力先にエージェントのカーソルを滑らかに移動し、
+        // クリックと同じく、どこに入力しているかを見えるようにする。
+        // 中心座標をキャッシュしてある element_index の指定時だけ行う。
+        // フォーカス中の要素を使う経路では、指し示す位置を特定できない。
         if let Some(idx) = elem_idx {
             if let Some((cx, cy)) = element_cache.get_element_center(pid, hwnd, idx as usize) {
                 overlay_glide_to(&cursor_key, cx as f64, cy as f64).await;
@@ -4953,6 +5446,10 @@ impl Tool for TypeTextTool {
                 // get_window_state snapshot-replace on the same (pid, hwnd)
                 // can't Release it to zero while this SetValue is in flight.
                 // The guard is held for the whole closure.
+                // 要素が属するスナップショットから参照を保持する。
+                // SetValue の途中で同じ (pid, hwnd) に対する get_window_state が
+                // スナップショットを入れ替えても、Release で参照数がゼロにならないようにする。
+                // ガードはクロージャの終わりまで保持する。
                 let element_guard = cache_for_write.get_element_retained(pid, hwnd, idx)?;
                 let ptr = element_guard.as_ptr();
                 use windows::core::{Interface, BSTR};
@@ -4975,6 +5472,9 @@ impl Tool for TypeTextTool {
                         // the current document and append as the deterministic
                         // background fallback; replacing the whole value violates
                         // type_text's insertion contract for editors.
+                        // ValuePattern にはキャレット位置や選択範囲へ挿入する API がない。
+                        // バックグラウンドの代替処理では現在の文書を保持し、常に末尾に追記する。
+                        // 値全体を置き換えると、エディターでテキストを挿入するという type_text の仕様に反する。
                         let current = vp
                             .CurrentValue()
                             .map(|value| value.to_string())
@@ -4995,6 +5495,9 @@ impl Tool for TypeTextTool {
                 // (works regardless of which window is foreground), proving the
                 // a11y write actually took rather than trusting SetValue's
                 // return alone.
+                // 要素のハンドルから値を読み戻す。
+                // どのウィンドウが前面にあっても読み取れるので、SetValue の戻り値だけに
+                // 頼らず、アクセシビリティ経由の書き込みが反映されたことを確認できる。
                 let verify = tokio::task::spawn_blocking(move || {
                     let value = read_cached_element_value(&element_cache, pid, hwnd, idx);
                     classify_value_write_readback(value.as_deref(), &before, &expected)
@@ -5044,6 +5547,10 @@ impl Tool for TypeTextTool {
                     // read-back is "confirmed"; a deferred provider or an Electron UIA echo
                     // that we refuse to trust is "unverifiable". Only the echo
                     // recommends pixel escalation.
+                    // effect は UIA で値を読み戻した結果に合わせる。
+                    // 信頼できる読み戻しで反映が確認できれば confirmed、プロバイダーの更新が遅れている場合や、
+                    // Electron の UIA が値を返してもそれを反映の根拠にできない場合は unverifiable とする。
+                    // ピクセル指定での操作を勧めるのは後者のうち Electron の場合だけ。
                     let mut s = value_write_structured_result(text_len, verify, verified);
                     if ax_echo_surface {
                         // Electron UIA echo → the element px action is the next rung,
@@ -5081,6 +5588,9 @@ impl Tool for TypeTextTool {
         //
         // Read back only an exact cached element. A system-focused UIA probe
         // can block for minutes and does not bind the target window's recipient.
+        // キャッシュ内で特定した要素からだけ読み戻す。
+        // システムでフォーカスされている要素を UIA で照会すると数分間待たされる
+        // ことがあり、対象ウィンドウで実際に入力を受け取った要素とも結び付かない。
         let text_for_post = text.clone();
         let verify_pid = pid;
         let verify_idx = elem_idx.map(|i| i as usize);
@@ -5111,6 +5621,8 @@ impl Tool for TypeTextTool {
                 }
                 // A changed value does not prove the insertion point. Even an
                 // exact-element read-back must not trigger an automatic replay.
+                // 値が変わっても挿入位置まで確認できるわけではない。
+                // 該当要素から直接読み戻した場合も、自動で入力をやり直してはならない。
                 match (&before, &after) {
                     (Some(_), Some(_)) if observed => ToolResult::text(format!(
                         "📨 Sent {text_len} char(s) to pid {raw_pid} via PostMessage \
@@ -5291,6 +5803,10 @@ fn classify_value_write_readback(
         // SetValue returned success. Some providers publish their new Value only
         // after this tool call unwinds, so an old or unreadable synchronous value
         // is pending verification, not evidence that the write failed.
+        // SetValue は成功を返した。
+        // プロバイダーによってはこのツール呼び出しが戻ってから新しい Value を公開する。
+        // 同期的な読み取りで以前の値が返る場合や読み取れない場合
+        // は、書き込み失敗の証拠とはせず、確認待ちとして扱う。
         _ => "pending",
     }
 }
@@ -5303,6 +5819,14 @@ fn classify_value_write_readback(
 /// `None` if the index isn't cached or the element exposes no readable text
 /// pattern. Mirrors the cache-retain + `mem::forget` discipline of the
 /// ValuePattern.SetValue path so the cached COM ref isn't released.
+///
+/// type_text の結果を照合するため、element_index で指定されたキャッシュ内の要素からテキストを読み戻す。
+/// まず ValuePattern.CurrentValue を試し、取得できなければ TextPattern の文書テキストを使う。
+/// (PID, ウィンドウ) ごとのキャッシュにあるハンドルから
+/// 入力先そのものを読むので、そのウィンドウが前面かどうかを問わない。
+/// 添字がキャッシュにない場合や、要素に読み取り可能なテキストパターンがない場合は None を返す。
+/// キャッシュの COM 参照を解放しないよう、ValuePattern.SetValue と
+/// 同じく参照の保持と mem::forget を組み合わせる。
 fn read_cached_element_value(
     element_cache: &crate::uia::cache::BoundElementCache,
     pid: u32,
@@ -5333,11 +5857,14 @@ fn read_cached_element_value(
             })
     };
     // The cache guard owns the ref; don't let `elem`'s Drop release it.
+    // 参照はキャッシュのガードが所有する。
+    // elem の Drop には解放させない。
     std::mem::forget(elem);
     val
 }
 
 // ── press_key ─────────────────────────────────────────────────────────────────
+// キーを押す操作。
 
 pub struct PressKeyTool {
     state: Arc<ToolState>,
@@ -5431,6 +5958,7 @@ impl Tool for PressKeyTool {
         };
         let pid = raw_pid as u32;
         // Surface 6: element_token / element_index precedence resolution.
+        // Surface 6 での element_token と element_index の優先順位を解決する。
         let resolved = match cua_driver_core::element_token::resolve_element_args(
             pid as i32,
             args.opt_u64("element_index").map(|v| v as usize),
@@ -5458,6 +5986,7 @@ impl Tool for PressKeyTool {
         let delivery = DeliveryMode::from_args(&args);
         // Swift requires window_id when element_index is supplied — ports the
         // same validation.
+        // Swift と同じく、element_index があれば window_id も必須とする。
         if elem_idx.is_some() && hwnd_opt.is_none() {
             return ToolResult::error(
                 "window_id is required when element_index is used — the element_index cache \
@@ -5672,6 +6201,7 @@ impl Tool for PressKeyTool {
 }
 
 // ── hotkey ────────────────────────────────────────────────────────────────────
+// ホットキー。
 
 fn is_modifier(k: &str) -> bool {
     matches!(
@@ -5799,6 +6329,8 @@ impl Tool for HotkeyTool {
         }
         // Parse keys array (Swift's only path).  Legacy key+modifiers shape
         // still accepted as a Rust-side convenience.
+        // Swift が受け付ける keys 配列を解析する。
+        // Rust 版では利便性のため、従来の key と modifiers の組み合わせも受け付ける。
         let (key, mods, full_keys) = if let Some(arr) = args.get("keys") {
             let raw = match arr.as_array() {
                 Some(r) => r,
@@ -5872,6 +6404,7 @@ impl Tool for HotkeyTool {
         let delivery = DeliveryMode::from_args(&args);
 
         // Resolve HWND: use window_id if given, else pick first window for pid.
+        // window_id を指定していればその HWND を使い、省略時はその PID の最初のウィンドウを選ぶ。
         let hwnd = match hwnd_opt {
             Some(h) => h,
             None => {
@@ -5894,6 +6427,8 @@ impl Tool for HotkeyTool {
         // Match Swift's text format exactly: `"✅ Pressed K1+K2+... on pid X."`
         // where K1+K2+... is `keys.joined(separator: "+")` of the FULL keys
         // array as the caller supplied it (modifiers + non-modifier in order).
+        // Swift 版と同じ書式で、押したキーと対象の PID を表示する。
+        // キーの表示には呼び出し元が渡した keys 配列全体を使い、修飾キーも通常のキーも元の順に + で連結する。
         let key_display = full_keys.join("+");
 
         // px form: pixel-click to focus, then the combo acts on the focused field
@@ -5984,6 +6519,9 @@ impl Tool for HotkeyTool {
             // bound the call so a hung provider returns an error instead of
             // blocking the daemon indefinitely. 4 s matches the budget the
             // rest of this file uses for similar UIA scans.
+            // UIA でプロセスをまたいで部分木を走査すると、応答しないプロバイダーで進まなくなる場合がある。
+            // デーモンがいつまでも待たずにエラーを返せるよう、呼び出しに期限を設ける。
+            // 4秒はこのファイルの他の UIA 走査と同じ。
             let result = tokio::task::spawn_blocking(move || {
                 crate::uia::windows_enum::try_invoke_accelerator_in_window(
                     hwnd as isize,
@@ -6088,6 +6626,7 @@ impl Tool for HotkeyTool {
 }
 
 // ── perform_secondary_action ─────────────────────────────────────────────────
+// 副次的なアクションの実行。
 
 pub struct PerformSecondaryActionTool {
     _state: Arc<ToolState>,
@@ -6433,6 +6972,7 @@ mod perform_secondary_action_schema_tests {
 }
 
 // ── set_value ─────────────────────────────────────────────────────────────────
+// 値の設定。
 
 pub struct SetValueTool {
     _state: Arc<ToolState>,
@@ -6449,6 +6989,11 @@ impl Tool for SetValueTool {
             // Windows transport (UIA ValuePattern instead of AXValue).
             // Swift's AXPopUpButton special-case has a UIA analogue
             // (SelectionPattern) that's not yet wired up here; documented.
+            // Swift の SetValueTool.swift の説明を移植し、Windows の処理に合わせた。
+            // AXValue に相当するのは UIA の ValuePattern。
+            // Swift で特別扱いする AXPopUpButton にも UIA の
+            // SelectionPattern が対応するが、ここではまだ使っていない。
+            // その旨は説明に記載済み。
             description: "Set a value on a UIA element via the ValuePattern interface.\n\n\
                 Two semantic modes (matching Swift's split):\n\
                 - **Standard input** (text fields, sliders, combo box edit): writes the value \
@@ -6471,6 +7016,8 @@ impl Tool for SetValueTool {
                 },"additionalProperties":false
             }),
             // Swift: idempotent: true (setting same value twice is idempotent).
+            // Swift と同じく idempotent は true。
+            // 同じ値を2回設定しても結果は変わらない。
             read_only: false, destructive: true, idempotent: true, open_world: true,
         })
     }
@@ -6493,6 +7040,7 @@ impl Tool for SetValueTool {
             None => return ToolResult::error("Missing required string field value."),
         };
         // Surface 6: element_token / element_index precedence resolution.
+        // Surface 6 での element_token と element_index の優先順位を解決する。
         let resolved = match cua_driver_core::element_token::resolve_element_args(
             pid as i32,
             args.opt_u64("element_index").map(|v| v as usize),
@@ -6545,6 +7093,9 @@ impl Tool for SetValueTool {
         // value, so a value write gets the same visual feedback as a click —
         // the viewer can see *where* the agent is acting. No-op when the
         // overlay is disabled or the element has no cached center.
+        // 値を書き込む前にエージェントのカーソルを対象要素まで滑らかに移動する。
+        // クリックと同様に、どこを操作しているかが見て分かる。
+        // オーバーレイが無効な場合や要素の中心座標がキャッシュにない場合は何もしない。
         if let Some((cx, cy)) = element_cache.get_element_center(pid, hwnd, idx) {
             pin_overlay_above(&cursor_key, hwnd);
             overlay_glide_to(&cursor_key, cx as f64, cy as f64).await;
@@ -6562,6 +7113,10 @@ impl Tool for SetValueTool {
             // get_window_state snapshot-replace on the same (pid, hwnd) can't
             // Release it to zero while this Value/RangeValue SetValue is in
             // flight. The guard is held for the whole closure.
+            // 要素が属するスナップショットから参照を保持する。
+            // 同じ (pid, hwnd) に対する get_window_state が並行してスナップショットを入れ替えても、
+            // Value または RangeValue の SetValue の途中で Release により参照数がゼロにならないようにする。
+            // ガードはクロージャの終わりまで保持する。
             let element_guard = element_cache
                 .get_element_retained(pid, hwnd, idx)
                 .ok_or_else(|| anyhow::anyhow!("Element {idx} not in cache."))?;
@@ -6607,6 +7162,9 @@ impl Tool for SetValueTool {
             // Fall through to RangeValuePattern for Sliders / ProgressBars /
             // numeric ranges. RangeValue.SetValue takes a double, so coerce
             // the string. Documented gap-closer (PR #1699 harness exposed).
+            // スライダーやプログレスバーなどの数値範囲には RangeValuePattern を試す。
+            // RangeValue.SetValue は倍精度浮動小数点数を取るので、文字列を変換する。
+            // PR #1699 のテストで判明した対応漏れを補う処理で、仕様にも記載している。
             use windows::Win32::UI::Accessibility::{
                 IUIAutomationRangeValuePattern, UIA_RangeValuePatternId,
             };
@@ -6646,6 +7204,7 @@ impl Tool for SetValueTool {
 }
 
 // ── scroll ────────────────────────────────────────────────────────────────────
+// スクロール。
 
 pub struct ScrollTool {
     _state: Arc<ToolState>,
@@ -6659,6 +7218,8 @@ impl Tool for ScrollTool {
             name: "scroll".into(),
             // Description ported from Swift `ScrollTool.swift` with the
             // Windows-specific transport note (WM_VSCROLL/WM_HSCROLL).
+            // Swift の ScrollTool.swift から説明を移植し、Windows 固有の
+            // 配送方法である WM_VSCROLL と WM_HSCROLL について補足した。
             description: "Scroll the target pid's focused region.\n\n\
                 Windows transport: WM_VSCROLL / WM_HSCROLL posted to the window — the same \
                 events the OS sends when scrollbars or trackpads scroll, so any window that \
@@ -6727,6 +7288,8 @@ impl Tool for ScrollTool {
             let direction = input.direction;
             let amount = input.amount.unwrap_or(3) as u32;
             // Direction → (horizontal?, sign). Positive ticks = up / right.
+            // 方向を、水平かどうかと符号の組に変換する。
+            // 正の目盛り数は上または右を表す。
             let (horizontal, sign) = match direction {
                 ScrollDirection::Up => (false, 1),
                 ScrollDirection::Down => (false, -1),
@@ -6749,6 +7312,7 @@ impl Tool for ScrollTool {
         }
 
         // Window-scoped arguments retain the richer platform contract.
+        // ウィンドウを対象とする引数では、より多くの指定ができるプラットフォーム固有の仕様を維持する。
         let direction = match args.get("direction").and_then(|v| v.as_str()) {
             Some(d) => d.to_owned(),
             None => return ToolResult::error("Missing required string field direction."),
@@ -6756,6 +7320,7 @@ impl Tool for ScrollTool {
         let amount = args.u64_or("amount", 3).clamp(1, 50) as u32;
 
         // Swift error wording 1:1.
+        // エラーメッセージを Swift 版に正確に合わせる。
         let raw_pid = match args.get("pid").and_then(|v| v.as_i64()) {
             Some(p) => p,
             None => return ToolResult::error("Missing required integer field pid."),
@@ -6766,6 +7331,7 @@ impl Tool for ScrollTool {
         let direction_display = direction.clone();
         let by_display = by.clone();
         // Surface 6: element_token / element_index precedence resolution.
+        // Surface 6 での element_token と element_index の優先順位を解決する。
         let resolved = match cua_driver_core::element_token::resolve_element_args(
             pid as i32,
             args.opt_u64("element_index").map(|v| v as usize),
@@ -6799,6 +7365,7 @@ impl Tool for ScrollTool {
         }
 
         // Resolve HWND: use window_id if given, else first window for pid.
+        // window_id があればその HWND を使い、なければその PID の最初のウィンドウを使う。
         let hwnd = match hwnd_opt {
             Some(h) => h,
             None => {
@@ -6821,6 +7388,10 @@ impl Tool for ScrollTool {
         // UIA while their top-level HWND ignores WM_VSCROLL. Prefer the
         // accessibility channel for an indexed target; the message path below
         // remains the fallback for native Win32 scrollbars.
+        // WebView2 や Tauri のホストでは、トップレベルの HWND が WM_VSCROLL を無視し
+        // ても、添字で指定したスクロール領域を UIA 経由で取得できる場合がある。
+        // 添字の指定時はアクセシビリティ経由を優先し、標準の Win32
+        // スクロールバーには下のメッセージ経由の代替処理を残す。
         if delivery == DeliveryMode::Background && crate::input::is_chromium_target_window(hwnd) {
             return crate::input::delivery::background_unavailable_error(
                 hwnd,
@@ -6944,6 +7515,9 @@ impl Tool for ScrollTool {
             // A supplied PX target is window-local in the get_window_state
             // bitmap. Route the wheel there so nested web scrollers receive it;
             // otherwise retain the whole-window center fallback.
+            // ピクセルで指定した対象は、get_window_state のビットマップ内のウィンドウ相対座標。
+            // 入れ子のウェブ表示領域をスクロールできるよう、その位置にホイール操作を送る。
+            // 座標を指定しなければ従来どおりウィンドウ全体の中心を使う。
             let px = args.get("x").and_then(|value| value.as_f64());
             let py = args.get("y").and_then(|value| value.as_f64());
             if px.is_some() != py.is_some() {
@@ -7027,6 +7601,9 @@ impl Tool for ScrollTool {
                 // Match Swift's text format shape 1:1 (Swift uses key names
                 // like "pagedown"; Windows uses Win32 SB_* constants — show
                 // the actual mechanism for traceability).
+                // テキストの書式は Swift 版に正確に合わせる。
+                // Swift は pagedown などのキー名を使うが、Windows は Win32 の SB_* 定数を
+                // 使うので、実際に使った仕組みを表示し、後から追跡できるようにする。
                 let mech_name = match (direction_display.as_str(), by_display.as_str()) {
                     ("up", "page") => "SB_PAGEUP",
                     ("down", "page") => "SB_PAGEDOWN",
@@ -7056,6 +7633,11 @@ impl Tool for ScrollTool {
 // (`crate::wgc::screenshot_window_via_wgc`) are still in use by
 // `GetWindowStateTool` — that's where the actual screenshot machinery
 // lives now.
+// PR #1692 で ScreenshotTool と ScreenshotCompatTool を削除した。
+// 現在は常にスクリーンショットを返す get_window_state が、画像取得の唯一の標準経路。
+// GetWindowStateTool は引き続き crate::capture::screenshot_window_bytes_with_occlusion
+// や screenshot_display_bytes などのキャプチャ関数と WGC バックエンドの
+// crate::wgc::screenshot_window_via_wgc を使い、これらが実際の撮影を担う。
 
 /// Chromium/Electron windows silently drop `PostMessage` mouse events — their
 /// input thread only honors SendInput-origin events (#1623). `ClickTool`
@@ -7165,6 +7747,10 @@ fn winui3_uia_multi_invoke(
     // The cache owns this element's ref (AddRef'd under the cache lock by
     // get_element_retained); `from_raw` took ownership without AddRef, so forget
     // it to avoid double-releasing the cache's ref.
+    // 要素の参照はキャッシュが所有する。
+    // get_element_retained がキャッシュのロック中に AddRef を呼んでいる。
+    // from_raw は AddRef せずに所有権を引き受けたので、キャッシュの
+    // 参照を二重に解放しないよう、ここでは破棄時の解放を省く。
     std::mem::forget(elem);
     outcome
 }
@@ -7186,6 +7772,8 @@ fn winui3_uia_multi_invoke(
 ///
 /// Returns `None` for non-WinUI3 targets (caller falls through to its normal
 /// routing).
+///
+/// 対象が WinUI3 でなければ None を返し、呼び出し元は通常の経路で処理を続ける。
 async fn winui3_background_gesture(
     element_cache: &crate::uia::cache::BoundElementCache,
     pid: u32,
@@ -7225,6 +7813,7 @@ async fn winui3_background_gesture(
 }
 
 // ── double_click ──────────────────────────────────────────────────────────────
+// ダブルクリック。
 
 pub struct DoubleClickTool {
     state: Arc<ToolState>,
@@ -7279,6 +7868,7 @@ impl Tool for DoubleClickTool {
         }
         use crate::input::delivery::{DeliveryMode, EventKind};
         // Swift error wording 1:1.
+        // エラーメッセージを Swift 版に正確に合わせる。
         let raw_pid = match args.get("pid").and_then(|v| v.as_i64()) {
             Some(p) => p,
             None => return ToolResult::error("Missing required integer field pid."),
@@ -7286,6 +7876,7 @@ impl Tool for DoubleClickTool {
         let pid = raw_pid as u32;
         use cua_driver_core::tool_args::ArgsExt;
         // Surface 6: element_token / element_index precedence resolution.
+        // Surface 6 での element_token と element_index の優先順位を解決する。
         let resolved = match cua_driver_core::element_token::resolve_element_args(
             pid as i32,
             args.opt_u64("element_index").map(|v| v as usize),
@@ -7315,6 +7906,8 @@ impl Tool for DoubleClickTool {
         let delivery = DeliveryMode::from_args(&args);
         let cursor_key = resolve_cursor_key(&args);
         // Swift validates "both x and y or neither" and "no element_index without window_id".
+        // Swift と同じく、x と y は両方指定するか両方省略し、
+        // element_index を指定する場合は window_id も指定することを確認する。
         let has_xy = x.is_some() && y.is_some();
         let partial_xy = x.is_some() != y.is_some();
         if partial_xy {
@@ -7337,6 +7930,7 @@ impl Tool for DoubleClickTool {
         }
 
         // Resolve HWND: explicit, or auto from pid.
+        // 明示された HWND を使い、省略時は PID から求める。
         let hwnd = match hwnd_opt {
             Some(h) => h,
             None => {
@@ -7448,6 +8042,8 @@ impl Tool for DoubleClickTool {
                 crate::input::post_click_screen(hwnd, cx, cy, 2, "left")?;
                 // Swift text format 1:1: `"✅ Posted double-click to [N] role \"title\" at screen-point (X, Y)."`.
                 // UIA role/title placeholder pending element-cache enrichment.
+                // テキストは Swift 版と同じ書式で、ダブルクリック先の要素の添字、役割、タイトル、画面座標を表示する。
+                // 要素キャッシュに情報が加わるまでは、UIA の役割とタイトルには仮の値を使う。
                 Ok(format!(
                     "✅ Posted double-click to [{idx}] at screen-point ({cx}, {cy})."
                 ))
@@ -7482,6 +8078,8 @@ impl Tool for DoubleClickTool {
             }
             // bitmap pixels -> screen via DWM-frame origin (see
             // `bitmap_to_screen` doc for why ClientToScreen is wrong).
+            // DWM のフレームを原点として、ビットマップのピクセル座標を画面座標に変換する。
+            // ClientToScreen では正しく変換できない理由は bitmap_to_screen の説明を参照。
             let (sx_i, sy_i) = bitmap_to_screen(hwnd, px as i32, py as i32);
             let (sx, sy) = (sx_i as f64, sy_i as f64);
             pin_overlay_above(&cursor_key, hwnd);
@@ -7557,6 +8155,7 @@ impl Tool for DoubleClickTool {
             match result {
                 Ok(Ok(())) => {
                     // Match Swift's pixel-path text 1:1.
+                    // ピクセル座標で指定した場合のメッセージを Swift 版に正確に合わせる。
                     ToolResult::text(format!(
                         "✅ Posted double-click to pid {pid} at window-pixel ({xi}, {yi}) → screen-point ({sx_i}, {sy_i})."))
                 }
@@ -7565,12 +8164,14 @@ impl Tool for DoubleClickTool {
             }
         } else {
             // Unreachable — guarded by the earlier validation block.
+            // 先に引数を検証しているため、ここには到達しない。
             unreachable!()
         }
     }
 }
 
 // ── right_click ───────────────────────────────────────────────────────────────
+// 右クリック。
 
 pub struct RightClickTool {
     state: Arc<ToolState>,
@@ -7624,6 +8225,7 @@ impl Tool for RightClickTool {
         }
         use crate::input::delivery::{DeliveryMode, EventKind};
         // Swift error wording 1:1.
+        // エラーメッセージを Swift 版に正確に合わせる。
         let raw_pid = match args.get("pid").and_then(|v| v.as_i64()) {
             Some(p) => p,
             None => return ToolResult::error("Missing required integer field pid."),
@@ -7631,6 +8233,7 @@ impl Tool for RightClickTool {
         let pid = raw_pid as u32;
         use cua_driver_core::tool_args::ArgsExt;
         // Surface 6: element_token / element_index precedence resolution.
+        // Surface 6 での element_token と element_index の優先順位を解決する。
         let resolved = match cua_driver_core::element_token::resolve_element_args(
             pid as i32,
             args.opt_u64("element_index").map(|v| v as usize),
@@ -7660,6 +8263,7 @@ impl Tool for RightClickTool {
         let delivery = DeliveryMode::from_args(&args);
         let cursor_key = resolve_cursor_key(&args);
         // Port Swift's full validation set.
+        // Swift 版が行う検証をすべて移植する。
         let has_xy = x.is_some() && y.is_some();
         let partial_xy = x.is_some() != y.is_some();
         if partial_xy {
@@ -7682,6 +8286,7 @@ impl Tool for RightClickTool {
         }
 
         // Resolve HWND: explicit, or auto from pid.
+        // 明示された HWND を使い、省略時は PID から求める。
         let hwnd = match hwnd_opt {
             Some(h) => h,
             None => {
@@ -7789,6 +8394,9 @@ impl Tool for RightClickTool {
                 // Match Swift's element-path text 1:1
                 // (`"✅ Shown menu for [N] role \"title\"."`).  UIA role/title
                 // placeholder pending element-cache enrichment.
+                // 要素を指定した場合のメッセージを Swift 版に正確に合わせ、
+                // メニューを表示した要素の添字、役割、タイトルを示す。
+                // 要素キャッシュに情報が加わるまでは、UIA の役割とタイトルには仮の値を使う。
                 Ok(format!("✅ Shown menu for [{idx}] (screen ({cx}, {cy}))."))
             })
             .await;
@@ -7821,6 +8429,8 @@ impl Tool for RightClickTool {
             }
             // bitmap pixels -> screen via DWM-frame origin (see
             // `bitmap_to_screen` doc).
+            // DWM のフレームを原点として、ビットマップのピクセル座標を画面座標に変換する。
+            // bitmap_to_screen の説明を参照。
             let (sx_i, sy_i) = bitmap_to_screen(hwnd, px as i32, py as i32);
             let (sx, sy) = (sx_i as f64, sy_i as f64);
             pin_overlay_above(&cursor_key, hwnd);
@@ -7894,6 +8504,7 @@ impl Tool for RightClickTool {
             match result {
                 Ok(Ok(())) => {
                     // Swift pixel-path text 1:1.
+                    // ピクセル座標で指定した場合のメッセージを Swift 版に正確に合わせる。
                     ToolResult::text(format!(
                         "✅ Posted right-click to pid {pid} at window-pixel ({xi}, {yi}) → screen-point ({sx_i}, {sy_i})."))
                 }
@@ -7902,12 +8513,14 @@ impl Tool for RightClickTool {
             }
         } else {
             // Guarded above by the early validation block — unreachable.
+            // 先に引数を検証しているため、ここには到達しない。
             unreachable!()
         }
     }
 }
 
 // ── drag ─────────────────────────────────────────────────────────────────────
+// ドラッグ。
 
 pub struct DragTool {
     state: Arc<ToolState>,
@@ -8006,6 +8619,7 @@ impl Tool for DragTool {
             };
         }
         // Swift error wording 1:1.
+        // エラーメッセージを Swift 版に正確に合わせる。
         let raw_pid = match args.get("pid").and_then(|v| v.as_i64()) {
             Some(p) => p,
             None => return ToolResult::error("Missing required integer field pid."),
@@ -8014,6 +8628,8 @@ impl Tool for DragTool {
         let delivery = DeliveryMode::from_args(&args);
 
         // Accepts numeric JSON as either float or integer — coerce both to f64.
+        // JSON の数値には浮動小数点数と整数のどちらも指定できる。
+        // いずれも f64 に変換する。
         let coerce = |key: &str| -> Option<f64> {
             args.opt_f64(key)
                 .or_else(|| args.opt_i64(key).map(|i| i as f64))
@@ -8082,6 +8698,10 @@ impl Tool for DragTool {
         // Compute screen-coord endpoints. Same correction as the click
         // tools — bitmap pixels are anchored to the DWM-frame top-left,
         // not the client area top-left (see `bitmap_to_screen` doc).
+        // ドラッグの始点と終点を画面座標で求める。
+        // クリック系のツールと同じ補正を使う。
+        // ビットマップのピクセル座標の原点はクライアント領域の左上ではなく、DWM のフレームの左上。
+        // bitmap_to_screen の説明を参照。
         let (sx_from, sy_from) = bitmap_to_screen(hwnd, from_x as i32, from_y as i32);
         let (sx_to, sy_to) = bitmap_to_screen(hwnd, to_x as i32, to_y as i32);
 
@@ -8239,11 +8859,17 @@ impl Tool for DragTool {
         // cursor stays sandwiched at z+1 of the dragged window for the full
         // path. Drag stays within a single HWND, so one pin at the start is
         // sufficient — the 80 ms z-order tick keeps it asserted thereafter.
+        // ドラッグの間、エージェントのカーソルが対象ウィンドウの
+        // すぐ上（重なり順の z+1）を保つよう、その位置にオーバーレイを固定する。
+        // ドラッグ先は同じ HWND 内に収まるので、最初に一度固定すれば、
+        // 以降は80ミリ秒ごとの重なり順の更新で位置を維持できる。
         pin_overlay_above(&cursor_key, hwnd);
 
         // Move the agent cursor to the drag-start, show the press state, and
         // track the same interpolated step count and duration while the
         // posted-message drag runs.
+        // エージェントのカーソルをドラッグの始点に移してボタンを押した状態を表示する。
+        // メッセージのポストによるドラッグの進行に合わせ、同じ補間ステップ数と所要時間でカーソルを動かす。
         overlay_glide_to(&cursor_key, sx_from as f64, sy_from as f64).await;
         crate::overlay::send_command(
             cursor_key.clone(),
@@ -8281,6 +8907,7 @@ impl Tool for DragTool {
         match result {
             Ok(Ok(())) => {
                 // Match Swift's text format verbatim.
+                // テキストは Swift 版の書式をそのまま使う。
                 let button_suffix = if button == "left" {
                     String::new()
                 } else {
@@ -8301,6 +8928,7 @@ impl Tool for DragTool {
 }
 
 // ── get_screen_size ───────────────────────────────────────────────────────────
+// 画面サイズの取得（get_screen_size）
 
 /// Read the primary display size in PHYSICAL pixels.
 ///
@@ -8308,6 +8936,13 @@ impl Tool for DragTool {
 /// `SM_CXSCREEN` / `SM_CYSCREEN` already return physical pixels — the same
 /// coordinate space screenshots and pixel clicks use on Windows. Shared by
 /// `get_screen_size` and `get_desktop_state`.
+///
+/// プライマリーディスプレイの寸法を物理ピクセルで取得する。
+///
+/// cua-driver.manifest で permonitorv2 の DPI 対応を指定して
+/// いるので、SM_CXSCREEN と SM_CYSCREEN は物理ピクセルを返す。
+/// Windows のスクリーンショットやピクセル指定のクリックと同じ座標系で
+/// あり、get_screen_size と get_desktop_state の両方で使う。
 fn physical_screen_size() -> (i32, i32) {
     use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
     unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) }
@@ -8339,6 +8974,10 @@ impl Tool for GetScreenSizeTool {
         // SM_CXSCREEN/SM_CYSCREEN return PHYSICAL pixels — the same
         // coordinate space screenshots and pixel clicks use on Windows.
         // Report these as-is, along with the scale factor for reference.
+        // cua-driver.manifest の permonitorv2 DPI 対応により、
+        // SM_CXSCREEN と SM_CYSCREEN が返す寸法は物理ピクセルである。
+        // Windows のスクリーンショットやピクセル指定のクリックと
+        // 同じ座標系なので、値をそのまま返し、参考としてスケール係数を添える。
         let (w, h) = physical_screen_size();
         let dpi = unsafe { GetDpiForSystem() };
         let scale = if dpi == 0 { 1.0 } else { dpi as f64 / 96.0 };
@@ -8348,6 +8987,7 @@ impl Tool for GetScreenSizeTool {
 }
 
 // ── get_desktop_state ─────────────────────────────────────────────────────────
+// デスクトップの状態取得（get_desktop_state）
 
 /// `get_desktop_state` — full-display vision screenshot (Windows).
 ///
@@ -8360,6 +9000,18 @@ impl Tool for GetScreenSizeTool {
 /// Mirrors the `get_window_state` vision branch's ToolResult shape: an
 /// `image_png` content part (or a written-out file path), a text summary line,
 /// and a `structuredContent` object.
+///
+/// Windows でディスプレイ全体の画像を返す get_desktop_state。
+///
+/// 画面の映像だけを取得する。
+/// プライマリーディスプレイ全体をネイティブの物理ピクセル寸法のまま縮小せずに
+/// 取り込み、画面の絶対座標で選んだ点がずれないようにして実際の画面サイズを返す。
+/// UIA ツリーの探索は行わず、PID や window_id も使わない。
+/// 対象がプライマリーディスプレイのデスクトップである操作のための画像。
+///
+/// ToolResult の形式は get_window_state の vision 分岐と同じ。
+/// image_png のコンテンツパート（または保存先のファイルパス）、
+/// 1 行の要約、structuredContent オブジェクトを返す。
 pub struct GetDesktopStateTool;
 static GDS_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
 
@@ -8393,10 +9045,13 @@ impl Tool for GetDesktopStateTool {
         let screenshot_out_file = input.screenshot_out_file;
 
         // True screen geometry in physical pixels (same space as the capture).
+        // 実際の画面寸法を、キャプチャと同じ物理ピクセル座標系で取得する。
         let (screen_width, screen_height) = physical_screen_size();
 
         // Capture the FULL display at native size — no resize. Run the
         // blocking GDI capture off the async runtime.
+        // ディスプレイ全体をネイティブサイズで取り込み、リサイズしない。
+        // 同期的な GDI のキャプチャは非同期ランタイムの外で実行する。
         let out_file = screenshot_out_file.clone();
         let res = tokio::task::spawn_blocking(
             move || -> anyhow::Result<(Option<String>, Option<String>, u32, u32)> {
@@ -8456,6 +9111,7 @@ impl Tool for GetDesktopStateTool {
 }
 
 // ── get_cursor_position ───────────────────────────────────────────────────────
+// カーソル位置の取得（get_cursor_position）
 
 pub struct GetCursorPositionTool;
 static GCP_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
@@ -8489,12 +9145,14 @@ impl Tool for GetCursorPositionTool {
             let _ = GetCursorPos(&mut pt);
         }
         // Text format matches Swift `GetCursorPositionTool` 1:1.
+        // テキストの形式は Swift の GetCursorPositionTool と同じ。
         ToolResult::text(format!("✅ Cursor at ({}, {})", pt.x, pt.y))
             .with_structured(json!({ "x": pt.x, "y": pt.y }))
     }
 }
 
 // ── move_cursor ───────────────────────────────────────────────────────────────
+// カーソルの移動（move_cursor）
 
 pub struct MoveCursorTool {
     state: Arc<ToolState>,
@@ -8544,6 +9202,7 @@ impl Tool for MoveCursorTool {
         let y = args.f64_or("y", 0.0);
         // The trusted dispatch boundary always supplies a lifecycle key,
         // including for an unnamed implicit session.
+        // 信頼済みのディスパッチ処理は、名前のない暗黙のセッションでも必ずライフサイクル用のキーを渡す。
         let cursor_key = resolve_cursor_key(&args);
         if !cursor_key.is_empty() {
             self.state
@@ -8555,6 +9214,11 @@ impl Tool for MoveCursorTool {
         // the cursor settles to the natural macOS-style pose.
         // Use the acknowledged animation path so a first-ever move seeds and
         // displays the session cursor just as reliably as a coordinate click.
+        // 移動の終点では左上（45°）を向く。
+        // Swift の AgentCursor.animateAndWait(endAngleDegrees: 45) の
+        // 規約に合わせ、macOS で自然に見える向きで止まるようにする。
+        // 到着通知のあるアニメーションを使い、初めての移動でも、座標指定のクリックと
+        // 同じようにセッションのカーソルを初期配置して表示できるようにする。
         crate::overlay::animate_cursor_to(cursor_key.clone(), x, y).await;
         let shown = if cursor_key.is_empty() {
             "default"
@@ -8566,6 +9230,7 @@ impl Tool for MoveCursorTool {
 }
 
 // ── set_agent_cursor_enabled ──────────────────────────────────────────────────
+// エージェントカーソルの有効化設定（set_agent_cursor_enabled）
 
 pub struct SetAgentCursorEnabledV2Tool {
     state: Arc<ToolState>,
@@ -8806,6 +9471,7 @@ fn canonical_cursor_def(name: &str) -> ToolDef {
 }
 
 // ── check_permissions ─────────────────────────────────────────────────────────
+// 権限の確認。
 
 pub struct CheckPermissionsTool;
 static PERMS_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
@@ -8880,6 +9546,9 @@ impl Tool for CheckPermissionsTool {
         // Distinguish the unavailable case from a real measurement — don't
         // render a fake RID 0x0000 or a fake elevation status when the lookup
         // failed. See CodeRabbit review on PR #1641.
+        // 取得不能と実測値を区別する。
+        // 照会に失敗した場合は、仮の RID 0x0000 や権限昇格の状態を表示しない。
+        // PR #1641 の CodeRabbit のレビューを参照。
         let status_text = match il_rid {
             Some(rid) => format!(
                 "Process integrity level: {il_name} (RID 0x{rid:04X}, {})\n\
@@ -8972,6 +9641,7 @@ if ($null -ne $rid) {{ Write-Output ([int]$rid) }}
 }
 
 // ── get_config ────────────────────────────────────────────────────────────────
+// 設定の取得（get_config）
 
 pub struct GetConfigTool {
     state: Arc<ToolState>,
@@ -8986,6 +9656,9 @@ impl Tool for GetConfigTool {
             // Description ported from Swift `GetConfigTool.swift` with the
             // Windows config path. Swift's `agent_cursor.*` subtree is not
             // mirrored on Windows yet (separate cursor-overlay config path).
+            // 説明は Swift の GetConfigTool.swift を基にし、設定ファイルのパスは Windows のものを使う。
+            // Swift の agent_cursor.* のサブツリーは Windows には
+            // まだ反映されておらず、カーソルオーバーレイ用の設定は別経路で扱う。
             description: "Report the current persistent driver config.\n\n\
                 Pure read-only. Returns defaults when the underlying state is unset — \
                 same fallback the daemon uses at startup. Sibling to `set_config`.\n\n\
@@ -9008,6 +9681,11 @@ impl Tool for GetConfigTool {
         // Scope to the CALLING session's cursor (session > cursor_id > default)
         // and read it from the overlay deterministically — `all_states().first()`
         // was a nondeterministic HashMap read across sessions (macOS BUG 3).
+        // macOS 版で追加した変更（コミット adb9ecca）に合わせ、入れ子の agent_cursor.enabled を追加する。
+        // Swift と同じ形式で get_config を使う呼び出し元は、一つの場所からカーソルの有効状態を読み取れる。
+        // 呼び出し中のセッションのカーソルだけを対象とし（session、cursor_id、
+        // default の順）、その状態をオーバーレイから確実に読み取る。
+        // 以前の all_states().first() ではセッションをまたいで HashMap の並びに左右された（macOS の BUG 3）。
         let cursor_enabled = crate::overlay::is_enabled(&resolve_cursor_key(&args));
         let (pip_enabled, pip_geometry) = pip_preview::read_pip_keys_from_file();
         let payload = json!({
@@ -9022,12 +9700,14 @@ impl Tool for GetConfigTool {
             "experimental_pip_geometry": pip_geometry,
         });
         // Match Swift's text format 1:1: `"✅ <pretty JSON>"`.
+        // テキストは Swift と同じ形式で、✅ に続けて整形済みの JSON を表示する。
         let pretty = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string());
         ToolResult::text(format!("✅ {pretty}")).with_structured(payload)
     }
 }
 
 // ── set_config ────────────────────────────────────────────────────────────────
+// 設定の変更（set_config）
 
 pub struct SetConfigTool {
     state: Arc<ToolState>,
@@ -9042,6 +9722,9 @@ impl Tool for SetConfigTool {
             // Description ported from Swift `SetConfigTool.swift`.  Windows
             // accepts BOTH Swift's `{key, value}` dotted-path shape AND a
             // legacy per-field shape; documented as intentional.
+            // 説明は Swift の SetConfigTool.swift を基にしている。
+            // Windows がドット区切りのパスを使う Swift の {key, value} 形式と、
+            // フィールドを直接指定する旧形式の両方を受け付けるのは、文書で明示した仕様。
             description: "Write a setting into the persistent driver config. Values take \
                 effect immediately.\n\n\
                 Pass named configuration fields, for example max_image_dimension.\n\n\
@@ -9080,6 +9763,7 @@ impl Tool for SetConfigTool {
         let mut cfg = self.state.config.write().unwrap();
         let mut applied = false;
         // Swift-compatible {key, value} shape.
+        // Swift と互換の {key, value} 形式。
         if let (Some(key), Some(val)) =
             (args.get("key").and_then(|v| v.as_str()), args.get("value"))
         {
@@ -9133,6 +9817,7 @@ impl Tool for SetConfigTool {
             }
         }
         // Configuration field.
+        // 設定フィールド。
         if let Some(mode) = args.get("capture_mode").and_then(|v| v.as_str()) {
             cfg.capture_mode = mode.to_owned();
             if let Err(e) =
@@ -9182,6 +9867,8 @@ impl Tool for SetConfigTool {
         }
         // Emit the same pretty-JSON payload as `get_config` (matches Swift's
         // `set_config` return shape — both tools echo the full config after).
+        // get_config と同じ整形済み JSON を返す。
+        // Swift の set_config の返却形式に合わせ、どちらのツールも処理後の設定全体を返す。
         let cursor_enabled = self
             .state
             .cursor_registry
@@ -9207,6 +9894,7 @@ impl Tool for SetConfigTool {
 }
 
 // ── get_accessibility_tree ────────────────────────────────────────────────────
+// アクセシビリティツリーの取得（get_accessibility_tree）
 
 pub struct GetAccessibilityTreeTool;
 
@@ -9278,6 +9966,7 @@ impl Tool for GetAccessibilityTreeTool {
 }
 
 // ── zoom ──────────────────────────────────────────────────────────────────────
+// ズーム画像の取得（zoom）
 
 pub struct ZoomTool {
     state: Arc<ToolState>,
@@ -9290,6 +9979,7 @@ impl Tool for ZoomTool {
         ZOOM_DEF.get_or_init(|| ToolDef {
             name: "zoom".into(),
             // Description ported from Swift `ZoomTool.swift`.
+            // 説明は Swift の ZoomTool.swift を基にしている。
             description: "Zoom into a rectangular region of a window screenshot at full (native) \
                 resolution. Use this when `get_window_state` returned a resized image and you \
                 need to read small text, identify icons, or verify UI details.\n\n\
@@ -9314,6 +10004,7 @@ impl Tool for ZoomTool {
                 },"additionalProperties":false
             }),
             // Swift annotation: idempotent: false.
+            // Swift 版の注記と同じく idempotent は false。
             read_only: true, destructive: false, idempotent: false, open_world: false,
         })
     }
@@ -9352,6 +10043,11 @@ impl Tool for ZoomTool {
         // runs on a fresh native-resolution capture. Scale by the stored resize
         // ratio so the crop lands on the intended region; the zoom context then
         // holds native-pixel values, which is what `from_zoom` clicks expect.
+        // #1880。
+        // 呼び出し元の座標は、直前の get_window_state が返した、縮小されている可能性のある画像を基準とする。
+        // 一方、ここで切り抜くのは新たに取得したネイティブ解像度の画像。
+        // 目的の領域を切り抜けるよう保存済みの倍率で座標を変換する。
+        // ズーム情報にもネイティブピクセルの値が入り、from_zoom 指定のクリックと基準がそろう。
         let ratio = self
             .state
             .resize_registry
@@ -9383,6 +10079,7 @@ impl Tool for ZoomTool {
                 let (w, h) = (crop.out_w, crop.out_h);
                 use cua_driver_core::protocol::Content;
                 // Match Swift's text format 1:1.
+                // テキスト形式は Swift 版と同じ。
                 let summary = "✅ Zoomed region captured at native resolution. \
                     To click a target in this image, use \
                     `click(pid, x, y, from_zoom=true)` where x,y are pixel \
@@ -9394,6 +10091,9 @@ impl Tool for ZoomTool {
                     is_error: None,
                     // Surface 7: `mime_type` mirrors the MCP image part's `mimeType`
                     // onto the structured payload (additive — `format` stays).
+                    // Surface 7。
+                    // MCP の画像パートの mimeType と同じ値を、構造化データの mime_type に追加する。
+                    // 既存の format フィールドも残す。
                     structured_content: Some(json!({
                         "width": w, "height": h, "format": "jpeg",
                         "mime_type": "image/jpeg"
@@ -9408,6 +10108,7 @@ impl Tool for ZoomTool {
 }
 
 // ── type_text_chars ───────────────────────────────────────────────────────────
+// 文字単位のテキスト入力。
 
 pub struct TypeTextCharsTool {
     _state: Arc<ToolState>,
@@ -9445,6 +10146,8 @@ impl Tool for TypeTextCharsTool {
         };
         // Same trailing-protocol-tag scrub as the main TypeTextTool — see
         // cua_driver_core::text_sanitize for rationale.
+        // メインの TypeTextTool と同じく、末尾のプロトコルタグを取り除く。
+        // 理由は cua_driver_core::text_sanitize を参照。
         let text = cua_driver_core::text_sanitize::strip_trailing_agent_protocol_tags(&text_raw)
             .into_owned();
         let delay_ms = args.u64_or("delay_ms", 30);
@@ -9498,6 +10201,7 @@ impl Tool for TypeTextCharsTool {
 // gating prompt before invoking.
 
 // ── invoke_menu ───────────────────────────────────────────────────────────
+// メニュー項目の実行。
 
 pub struct InvokeMenuTool;
 static INVOKE_MENU_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
@@ -9596,6 +10300,9 @@ impl Tool for InvokeMenuTool {
             // `HWND` wraps a raw pointer and is intentionally not `Send`.
             // Move the integer handle into the blocking worker and rebuild the
             // process-local wrapper there instead of carrying it across threads.
+            // HWND は生ポインターを包む型で、意図的に Send を実装していない。
+            // ラッパーをスレッド間で渡さず、整数のハンドルをブロッキング処理の
+            // ワーカーに移して、そこでプロセス内のラッパーを組み立て直す。
             let hwnd = HWND(hwnd_value as usize as *mut _);
             let prior = unsafe { GetForegroundWindow() };
             let needs_activation = prior != hwnd;
@@ -9646,6 +10353,7 @@ impl Tool for InvokeMenuTool {
 }
 
 // ── set_window_frame ──────────────────────────────────────────────────────
+// ウィンドウの位置と大きさの設定。
 
 pub struct SetWindowFrameTool;
 
@@ -9826,6 +10534,7 @@ impl Tool for SetWindowFrameTool {
 }
 
 // ── bring_to_front ────────────────────────────────────────────────────────
+// ウィンドウを前面に移動。
 
 pub struct BringToFrontTool;
 static BTF_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
@@ -9874,6 +10583,7 @@ impl Tool for BringToFrontTool {
         let hwnd_opt = args.opt_u64("window_id");
 
         // Resolve hwnd: explicit, or auto from pid.
+        // 明示された HWND を使い、省略時は PID から求める。
         let hwnd = match hwnd_opt {
             Some(h) => h,
             None => {
@@ -9917,6 +10627,9 @@ impl Tool for BringToFrontTool {
                 // Iconic windows have no rendered pixels and live at the sentinel
                 // (-32000, -32000) position. Restore before changing z-order so
                 // bring_to_front is also the advertised recovery path for capture.
+                // 最小化したウィンドウには描画済みのピクセルがなく、位置には番兵値 (-32000, -32000) が入る。
+                // 重なり順を変える前に復元することで、案内どおり
+                // bring_to_front を使って再びキャプチャできる状態にする。
                 let was_minimized = unsafe { IsIconic(target) }.as_bool();
                 if was_minimized {
                     let _ = unsafe { ShowWindowAsync(target, SW_RESTORE) };
@@ -9972,6 +10685,10 @@ impl Tool for BringToFrontTool {
                 // surface is painted. Flush DWM before returning, but do not make
                 // the restore operation depend on any particular capture backend.
                 // Capture has its own WGC fallback for freshly restored surfaces.
+                // 復元した HWND は、コンポジターが表示面を描画する前に、
+                // すでに最小化状態を解除したと報告することがある。
+                // 戻る前に DWM の描画をフラッシュするが、復元処理は特定のキャプチャバックエンドに依存させない。
+                // 復元直後の表示面を撮影する場合は、キャプチャ側に WGC を使う代替経路がある。
                 if was_minimized {
                     let _ = unsafe { DwmFlush() };
                 }
@@ -10190,6 +10907,12 @@ fn kill_app_stale_process_refusal(message: String) -> ToolResult {
 // for modern XAML / UWP / WinUI3 targets. SSH-side PowerShell probes from
 // Session 0 see nothing (cross-session HWNDs return empty class names);
 // this tool gives the same view from inside the daemon process.
+// ウィンドウ情報の診断。
+//
+// 指定した PID のトップレベルウィンドウについて、デーモンから見える情報をすべて出力する診断ツール。
+// cua-driver autostart kick で起動したデーモンはセッション2で動く。
+// Win32 クラス名、所有する実行ファイルの名前とフルパス、さらに CUIAutomation を
+// 利用できれば、現在フォーカスされている UIA 要素とその対応パターンの一覧も出力する。
 
 pub struct DebugWindowInfoTool;
 static DEBUG_WI_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
@@ -10250,6 +10973,7 @@ impl Tool for DebugWindowInfoTool {
             };
 
             // Helper: read class name + title
+            // クラス名とタイトルを読み取る補助関数。
             fn class_name(h: HWND) -> Option<String> {
                 let mut buf = [0u16; 256];
                 let n = unsafe { GetClassNameW(h, &mut buf) };
@@ -10262,6 +10986,7 @@ impl Tool for DebugWindowInfoTool {
             }
 
             // ── Process info: session id + exe path
+            // プロセスのセッション ID と実行ファイルのパス。
             let mut session_id: u32 = 0;
             let _ = unsafe { ProcessIdToSessionId(pid_v, &mut session_id) };
 
@@ -10293,6 +11018,7 @@ impl Tool for DebugWindowInfoTool {
             };
 
             // ── Enumerate top-level visible windows owned by this pid
+            // この PID が所有する、表示中のトップレベルウィンドウを列挙する。
             struct Ctx { target_pid: u32, hwnds: Vec<isize> }
             extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
                 unsafe {
@@ -10301,6 +11027,7 @@ impl Tool for DebugWindowInfoTool {
                     GetWindowThreadProcessId(hwnd, Some(&mut p));
                     if p == ctx.target_pid && IsWindowVisible(hwnd).as_bool() {
                         // Only true top-level (no owner) windows.
+                        // 所有者のいない、本来のトップレベルウィンドウだけを対象とする。
                         let owner = GetWindow(hwnd, GW_OWNER);
                         if owner.unwrap_or_default().is_invalid() {
                             ctx.hwnds.push(hwnd.0 as isize);
@@ -10315,6 +11042,8 @@ impl Tool for DebugWindowInfoTool {
             };
 
             // ── Init UIA (best-effort; non-fatal if it fails)
+            // UIA の初期化を試す。
+            // 失敗しても処理を続ける。
             let mut focused_info: Option<serde_json::Value> = None;
             let coinit_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
             if let Ok(uia) = unsafe {
@@ -10322,6 +11051,7 @@ impl Tool for DebugWindowInfoTool {
             } {
                 if let Ok(focused) = unsafe { uia.GetFocusedElement() } {
                     // Patterns we care about for input routing
+                    // 入力の配送先を決める際に調べる UIA パターン。
                     let pattern_ids = [
                         (UIA_ValuePatternId.0, "Value"),
                         (UIA_InvokePatternId.0, "Invoke"),
@@ -10372,6 +11102,7 @@ impl Tool for DebugWindowInfoTool {
             }
 
             // ── Build per-window JSON
+            // ウィンドウごとの JSON を組み立てる。
             let xaml_classes: HashSet<&str> = [
                 "ApplicationFrameWindow",
                 "WinUIDesktopWin32WindowClass",
@@ -10435,6 +11166,7 @@ impl Tool for DebugWindowInfoTool {
 }
 
 // ── registry builder ──────────────────────────────────────────────────────────
+// ツールレジストリの構築
 
 pub fn build_registry(compat: bool) -> ToolRegistry {
     build_registry_with_provider(compat, None)
@@ -10488,6 +11220,14 @@ pub fn build_registry_with_provider(
     // registration lets each direct runtime clean up its own cursor state and
     // deregisters when that runtime's registry is dropped. Mirrors the macOS
     // `register_all` session_end hook (platform-macos/src/tools/mod.rs).
+    // session_end でセッションのカーソルを削除する。
+    // 明示的な end_session、CLI の session end、デーモンによるアイドル期限切れの回収のいずれも対象。
+    // 呼び出し元が指定した session の ID がカーソルキーなので、対応するメタデータを
+    // レジストリから消し、そのカーソルをオーバーレイが描画するのを止める。
+    // どちらも "default" を保護し、匿名や単発実行のカーソルは残す。
+    // フックの有効範囲を登録元のランタイムに限り、各ランタイムが自分の
+    // カーソルを片付け、レジストリの破棄時に登録を解除できるようにする。
+    // macOS 版 register_all の session_end フックと同じ仕組み（platform-macos/src/tools/mod.rs）。
     let cursor_registry = state.cursor_registry.clone();
     let observation_revisions = state.observation_revisions.clone();
     let session_end_hook =
@@ -10630,7 +11370,21 @@ pub fn build_registry_with_provider(
     // functions they wrap are still the actual screenshot machinery.
     // Delete the structs in a follow-up after confirming no callers
     // depend on them via `Tool` trait reflection.
+    // screenshot と ScreenshotCompatTool は公開ツールから削除した。
+    // ウィンドウのスクリーンショットは、現在は常に画像を
+    // 返す get_window_state を唯一の標準経路として取得する。
+    // 理由は次のとおり。
+    // 1. 入口を一つにすると、呼び出し元は常に window_id を伴って取得する。
+    // screenshot は対象が曖昧で、ヘッドレスのエージェント処理では
+    // 画面全体へのフォールバックが常に誤った対象を選んでいた。
+    // 2. get_window_state は常にツリーと一緒に PNG を返すため、screenshot にしかない情報はない。
+    // 3. Claude Code の画像処理は、参照ツールを指定する設定で get_window_state に
+    // 切り替えられるので、専用の screenshot という名前は必要ない。
+    // ScreenshotTool と ScreenshotCompatTool の構造体は当面、このファイルに非公開の実装補助として残す。
+    // 実際に画像を取得するのは、これらが呼ぶ capture::* の関数。
+    // Tool トレイトの実行時の型情報を通じた依存がないと確認したら、後続の変更で構造体を削除する。
     let _ = compat; // formerly drove the ScreenshotCompatTool branch
+                    // 以前は ScreenshotCompatTool 分岐の切り替えに使っていた。
     r.register(Box::new(GetScreenSizeTool));
     r.register(Box::new(GetDesktopStateTool));
     r.register(Box::new(GetCursorPositionTool));
@@ -10649,6 +11403,9 @@ pub fn build_registry_with_provider(
     // `health_report` — single-call cross-platform driver diagnostics.
     // Stable schema_version="1" contract for downstream consumers. Windows skips
     // tcc_* and bundle_identity with "not applicable on Windows".
+    // health_report は一度の呼び出しで実行できる、プラットフォーム共通のドライバー診断。
+    // 利用側には schema_version が "1" の安定した仕様を提供する。
+    // Windows は tcc_* と bundle_identity を「Windows では該当なし」としてスキップする。
     r.register(Box::new(
         cua_driver_core::health_report::HealthReportTool::new(std::sync::Arc::new(
             crate::health_report::WindowsHealthProvider,
@@ -10669,11 +11426,20 @@ pub fn build_registry_with_provider(
     // mcp-server's `ToolRegistry::invoke`. Keeping it out of the registry
     // means it doesn't show up in `tools/list` either, matching Swift's
     // ToolRegistry.swift (`type_text_chars` not in `handlers`).
+    // type_text_chars は意図的に登録しない。
+    // Swift と同じく type_text の非推奨の別名として、
+    // mcp-server の ToolRegistry::invoke が呼び出し時に解決する。
+    // 登録しないので tools/list にも現れず、ToolRegistry.swift
+    // の handlers に type_text_chars がない Swift 版と一致する。
     let _: &TypeTextCharsTool = &TypeTextCharsTool {
         _state: state.clone(),
     }; // touch struct so it stays in this crate for now
+       // 構造体を参照して、このクレートに当面残す。
        // Cross-platform `page` tool definition lives in mcp-server; Windows plugs
        // in its UIA TextPattern + FindAll backend (CDP for execute_javascript).
+       // プラットフォーム共通の page ツール定義は mcp-server にあり、
+       // Windows は UIA の TextPattern と FindAll を使うバックエンドを組み込む。
+       // execute_javascript には CDP を使う。
     r.register(Box::new(cua_driver_core::page::PageTool::new(
         std::sync::Arc::new(super::page::WindowsPageBackend::new()),
     )));
@@ -10700,6 +11466,9 @@ mod cursor_key_resolution_tests {
         // No session/cursor_id → NO_CURSOR (""): the action still runs but no
         // cursor is shown. Canonical core dispatch injects `_session_id` before
         // real platform calls.
+        // session と cursor_id がどちらもなければ NO_CURSOR（空文字列）。
+        // 操作は実行するがカーソルは表示しない。
+        // 通常のコアのディスパッチ経路では、実際にプラットフォームを呼ぶ前に _session_id を補う。
         assert_eq!(resolve_cursor_key(&json!({})), NO_CURSOR);
         assert_eq!(resolve_cursor_key(&json!({ "pid": 1 })), NO_CURSOR);
         assert_eq!(
@@ -10735,6 +11504,7 @@ mod cursor_key_resolution_tests {
     #[test]
     fn empty_strings_fall_through_to_no_cursor() {
         // An empty `session` falls through to `cursor_id`; both empty → NO_CURSOR.
+        // session が空なら cursor_id を使い、両方とも空なら NO_CURSOR。
         assert_eq!(
             resolve_cursor_key(&json!({ "session": "", "cursor_id": "c1" })),
             "c1"
@@ -10750,6 +11520,9 @@ mod cursor_key_resolution_tests {
         // The regression this whole port fixes: two concurrent runs each declare
         // their own `session`, so they resolve DISTINCT cursor keys and own
         // separate overlay cursors instead of clobbering one shared cursor.
+        // この移植で防ぐ回帰。
+        // 並行する二つの実行がそれぞれ session を宣言すると、別々のカーソルキーが得られる。
+        // 各実行が専用のオーバーレイカーソルを持ち、一つの共有カーソルを互いに上書きしない。
         let a =
             resolve_cursor_key(&json!({ "pid": 10, "element_index": 1, "session": "calc-2plus1" }));
         let b =
@@ -10783,6 +11556,9 @@ mod launch_focus_restore_decision_tests {
         // asked for navigation in the default browser. The freshly-launched
         // browser instance IS the legitimate foreground; restoring would
         // hide the page the user wanted to see.
+        // URL のみで launch_app を呼ぶ場合、ユーザーは既定のブラウザーでそのページを開くことを明示している。
+        // そのために起動されたブラウザーが前面にあるのが正しく、前の
+        // ウィンドウへ戻すとユーザーが見たかったページを隠してしまう。
         let shape = LaunchTargetShape {
             has_urls: true,
             ..empty()
@@ -10815,6 +11591,10 @@ mod launch_focus_restore_decision_tests {
         // app-identifying launch" — the caller (`LaunchAppTool::invoke`)
         // gates the polling spawn on `aumid_for_uwp.is_none()` so we don't
         // double-restore.
+        // AUMID を使う経路では launch_uwp.rs が同期的に前面を
+        // 元へ戻すが、判定関数の結果は「アプリを指定した起動」のまま。
+        // 呼び出し元の LaunchAppTool::invoke は aumid_for_uwp.is_none() の
+        // 場合だけポーリングを開始するため、二度復帰することはない。
         let shape = LaunchTargetShape {
             has_aumid: true,
             ..empty()
@@ -10845,6 +11625,9 @@ mod launch_focus_restore_decision_tests {
         // App-identifying field present alongside urls — the user wants
         // the named app to open these URLs in the background, NOT for the
         // urls to take over the default browser's foreground. Restore.
+        // urls とともにアプリの識別情報がある場合、指定のアプリで
+        // バックグラウンドで URL を開くのがユーザーの意図。
+        // 既定のブラウザーが前面に出ないよう、元のウィンドウに戻す。
         let shape = LaunchTargetShape {
             has_name: true,
             has_urls: true,
@@ -10877,6 +11660,7 @@ mod launch_focus_restore_decision_tests {
     fn no_target_does_not_restore() {
         // Empty params (validated as an error before launch dispatch) — no
         // restore needed because nothing was launched.
+        // 引数が空の場合は起動処理の前に検証エラーとなり、何も起動していないので前面を元に戻す必要はない。
         assert!(!should_restore_foreground_after_launch(empty()));
     }
 
@@ -10907,6 +11691,7 @@ mod chromium_flag_injection_tests {
                 "{name}.exe should match"
             );
             // Case-insensitive.
+            // 大文字と小文字を区別しない。
             assert!(
                 is_chromium_browser_target(&name.to_uppercase()),
                 "uppercase {name} should match"
@@ -10923,6 +11708,7 @@ mod chromium_flag_injection_tests {
             r"C:\Program Files\Google\Chrome\Application\chrome.exe"
         ));
         // Forward slashes too (some shells write paths that way).
+        // パスの区切りにスラッシュを使うシェルもあるため、その形式も確認する。
         assert!(is_chromium_browser_target(
             r"C:/Program Files/Google/Chrome/Application/chrome.exe"
         ));
@@ -10931,6 +11717,7 @@ mod chromium_flag_injection_tests {
     #[test]
     fn detects_launch_path_with_trailing_args() {
         // Round-tripped launch_path from list_apps with shortcut arguments.
+        // ショートカットの引数を含む launch_path を list_apps から受け取り、そのまま渡す場合。
         assert!(is_chromium_browser_target(
             r#""C:\Program Files\Google\Chrome\Application\chrome.exe" --profile-directory="Profile 2""#
         ));
@@ -10946,6 +11733,7 @@ mod chromium_flag_injection_tests {
             );
         }
         // Empty target.
+        // 対象が空の場合。
         assert!(!is_chromium_browser_target(""));
     }
 
@@ -10991,6 +11779,7 @@ mod chromium_flag_injection_tests {
         let mut args = vec!["file:///C:/test_page.html".to_string()];
         inject_chromium_anti_throttling_flags(&mut args);
         // URL must still be present.
+        // URL が引き続き含まれていること。
         assert!(args.iter().any(|a| a == "file:///C:/test_page.html"));
         // All three flags now in args.
         assert!(args
@@ -11011,6 +11800,10 @@ mod click_button_schema_tests {
     /// Surface 5: schema must keep advertising the three canonical button
     /// values. Windows was already shipping `button` (pre-Surface-5) so this
     /// test is the freeze test — guards against an inadvertent rename/removal.
+    ///
+    /// Surface 5 のスキーマには、ボタンを指定する標準の3種類の値を引き続き明示する。
+    /// Windows 版は Surface 5 の前から button を公開している。
+    /// このテストで仕様を固定し、意図しない改名や削除を検出する。
     #[test]
     fn schema_advertises_button_enum() {
         let tool = ClickTool {
@@ -11040,10 +11833,12 @@ mod desktop_scope_tests {
     use serde_json::json;
 
     // ── is_windowless_desktop_action ──────────────────────────────────────────
+    // ウィンドウを指定しないデスクトップ操作の判定。
 
     #[test]
     fn windowless_true_for_xy_under_desktop_scope_click_shape() {
         // Click arg shape: {x, y}.
+        // クリックの引数は x と y。
         assert!(is_windowless_desktop_action(
             &json!({"x": 10, "y": 20, "scope": "desktop"})
         ));
@@ -11052,6 +11847,7 @@ mod desktop_scope_tests {
     #[test]
     fn windowless_true_for_xy_under_desktop_scope_scroll_shape() {
         // Scroll arg shape: {direction, x, y}.
+        // スクロールの引数は direction、x、y。
         assert!(is_windowless_desktop_action(&json!({
             "direction": "down", "x": 10, "y": 20, "scope": "desktop"
         })));
@@ -11088,12 +11884,14 @@ mod desktop_scope_tests {
         ));
         assert!(!is_windowless_desktop_action(&json!({"scope": "desktop"})));
         // Non-numeric x/y must not qualify.
+        // x や y が数値でない場合は条件に該当しない。
         assert!(!is_windowless_desktop_action(&json!({
             "x": "10", "y": "20", "scope": "desktop"
         })));
     }
 
     // ── get_desktop_state schema ──────────────────────────────────────────────
+    // デスクトップの状態を取得するツールのスキーマ。
 
     #[test]
     fn get_desktop_state_schema_shape() {

@@ -25,6 +25,11 @@ import org.springframework.web.bind.annotation.RestController;
  * read and retired under their target Session; a manual run fires one
  * occurrence; definitions and occurrences page separately. Every mutation
  * takes an Idempotency-Key and answers 202 with the committed resource.
+ *
+ * 日本語
+ * H6b の公開オートメーションリソース。対象 Session の下で定義を作成、改訂、取得、
+ * 廃止する。手動実行は 1 回分の実行を起動する。定義と各回の実行は別々にページ取得する。
+ * すべての変更操作は Idempotency-Key を受け取り、コミット済みのリソースを 202 で返す。
  */
 @RestController
 @RequestMapping("/v1/agent-automations")

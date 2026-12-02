@@ -16,6 +16,7 @@ import { SHIFT_TAB_DISPLAY } from '../constants/shortcuts.js';
 /**
  * Brand placeholders use the product constants selected at process startup.
  */
+// ブランド名のプレースホルダーには、プロセス起動時に選択された製品定数を使う。
 const BRAND_PLACEHOLDER = '{brand}';
 const CLI_NAME_PLACEHOLDER = '{cli}';
 
@@ -30,6 +31,9 @@ export function applyBrandPlaceholders(text: string): string {
  * selected tip intact across locale switches, while colocated translations
  * prevent independent arrays from drifting out of alignment.
  */
+// 組み込みヒントをこの一か所で管理する。
+// 意味に基づく固定 ID により、言語を切り替えても選択中のヒントを保てる。
+// 訳文を各項目のすぐそばに置くことで、言語別の配列のずれを防ぐ。
 export const INFORMATIVE_TIP_CATALOG = [
   {
     id: 'settings.set-your-preferred-editor-for-opening-files',

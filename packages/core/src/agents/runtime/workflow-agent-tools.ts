@@ -5,6 +5,12 @@
  */
 
 /**
+ *
+ * 日本語
+ * agent({ tools }) に指定できる値と、起動時にサブエージェントのツールを絞る仕組みです。
+ * 許可リストは権限を絞るためだけに使います。起動処理はエージェント定義と同じ tools フィールドに結果を書き、サブエージェントの宣言処理がリスト外のツールを除きます。宣言しなかったツールを呼び出しても、実行せず「見つからない」と返します。拒否ルールは許可リストの後に適用するので、ワークフロー全体の制約や拒否ルールが除くツールを許可リストから戻すことはできません。
+ * 各項目はツール名の完全一致で調べます。宣言を絞る処理はパターンを展開しないので、パターンは通知なしに無視せず拒否します。コードモードでほかのツールの呼び出しに使う exec も、このリストには指定できません。
+ * ここで検証するのは名前だけです。セッションで登録され、非表示や管理用ツールではないなど、サブエージェントが実際に利用できるかは宣言を絞る処理が決めます。エージェント定義の許可リストも同じ仕組みです。
  * @fileoverview What `agent({ tools })` accepts, and how a dispatch narrows a
  * subagent to it.
  *
@@ -31,13 +37,16 @@
 import { matchesToolPattern } from '../../permissions/rule-parser.js';
 import { resolveBuiltinToolName, ToolNames } from '../../tools/tool-names.js';
 
-/** Most names a refusal lists before it says how many more there were. */
+/** Most names a refusal lists before it says how many more there were. （拒否メッセージが、残り件数を表示する前に名前を個別に列挙する上限です。） */
 const MAX_LISTED_TOOL_NAMES = 10;
 
 /**
  * A built-in tool named by its display name or a legacy alias becomes its tool
  * name, so both spellings share one resume key. Any other name comes back as
  * given.
+ *
+ * 日本語
+ * 組み込みツールの表示名や旧名を正式なツール名へ正規化し、どの表記でも再開時に同じキーを使えるようにします。それ以外の名前はそのまま返します。
  */
 export function canonicalAgentToolName(name: string): string {
   return resolveBuiltinToolName(name) ?? name;
@@ -48,6 +57,9 @@ export function canonicalAgentToolName(name: string): string {
  * it can. The reason is a sentence that follows `agent({tools}): `. The entry
  * is echoed as written, so a caller that shows the reason must strip control
  * characters from it.
+ *
+ * 日本語
+ * agent({ tools }) の項目を許可するツール名として使えない理由です。有効なら null を返します。理由は agent({tools}): の後に続く文で、指定をそのまま表示するため、呼び出し元は表示前に制御文字を除く必要があります。
  */
 export function describeAgentToolAllowEntryProblem(
   name: string,
@@ -64,7 +76,7 @@ export function describeAgentToolAllowEntryProblem(
   return null;
 }
 
-/** `"a", "b", "c"`, capped, for a refusal message. */
+/** `"a", "b", "c"`, capped, for a refusal message. （拒否メッセージ用に上限付きで列挙した名前です。たとえば "a", "b", "c" です。） */
 export function listAgentToolNames(names: readonly string[]): string {
   const shown = names
     .slice(0, MAX_LISTED_TOOL_NAMES)
@@ -75,32 +87,41 @@ export function listAgentToolNames(names: readonly string[]): string {
 }
 
 export interface AgentToolNarrowingInput {
-  /** The script's `tools` entries as the sandbox handed them over. */
+  /** The script's `tools` entries as the sandbox handed them over. （サンドボックスから受け取ったスクリプトの tools の項目です。） */
   readonly requested: readonly string[];
-  /** `requested` mapped to registered tool names, index for index. */
+  /** `requested` mapped to registered tool names, index for index. （requested の各項目を同じ順番で登録済みのツール名に変換したものです。） */
   readonly requestedNames: readonly string[];
   /**
    * The agent definition's own allowlist as written, or `undefined` when the
    * agent inherits every tool (no allowlist, or one holding `'*'`).
+   *
+   * 日本語
+   * エージェント定義の許可リストを記述どおりに保持します。全ツールを継承する場合（許可リストがないか、'*' を含む場合）は undefined です。
    */
   readonly agentTypeTools?: readonly string[];
-  /** `agentTypeTools` mapped to registered tool names. */
+  /** `agentTypeTools` mapped to registered tool names. （agentTypeTools の各項目を登録済みツール名に変換したものです。） */
   readonly agentTypeToolNames?: readonly string[];
   /**
    * Every deny that applies to this dispatch — the workflow floor, the agent
    * definition's denies and this call's — mapped to registered tool names.
    * Entries may be MCP patterns.
+   *
+   * 日本語
+   * ワークフロー全体、エージェント定義、今回の呼び出しの拒否を全て集め、登録済みのツール名に変換します。MCP のパターンを含むこともあります。
    */
   readonly denies: readonly string[];
   /**
    * Resolves a registered name to its producer-carried MCP identity, so deny
    * patterns read the server boundary from the producer instead of a
    * flattened spelling (foo vs foo_).
+   *
+   * 日本語
+   * 登録名から、登録元が保持する MCP 識別情報を取得します。拒否パターンは連結後の表記から推測せず、登録元の情報でサーバーの境界を判断します。
    */
   readonly getMcpIdentity?: (
     name: string,
   ) => { serverName: string; serverToolName: string } | undefined;
-  /** Whether the agent answers through `structured_output`. */
+  /** Whether the agent answers through `structured_output`. （エージェントが structured_output で回答するかどうかです。） */
   readonly schema: boolean;
 }
 
@@ -110,6 +131,9 @@ export interface AgentToolNarrowingInput {
  * deny, plus `structured_output` for a schema agent. Throws, naming the
  * entries as written, when the bound or the denies leave no requested tool —
  * such an agent could only spend its dispatch.
+ *
+ * 日本語
+ * agent({ tools }) でサブエージェントに宣言できるツールを返します。要求された名前をエージェント定義の許可リストで絞り、全ての拒否を適用し、スキーマを使う場合は structured_output を加えます。許可リストや拒否ルールによって要求したツールが一つも残らなければ、指定された名前を示す例外を投げます。その状態で起動しても、利用できるツールがなく起動枠を消費するだけです。
  */
 export function narrowAgentTools(input: AgentToolNarrowingInput): string[] {
   const requestedNames = [...new Set(input.requestedNames)];

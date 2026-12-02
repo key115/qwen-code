@@ -20,7 +20,7 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.UUID;
 
-/** Offline intent/seal only; never starts, stops or releases a worker. */
+/** Offline intent/seal only; never starts, stops or releases a worker. （オフラインで意図と封印だけを扱う。ワーカーを開始、停止、解放することはない。） */
 public final class WorkspaceCsiRetirementMain {
     private WorkspaceCsiRetirementMain() {
     }

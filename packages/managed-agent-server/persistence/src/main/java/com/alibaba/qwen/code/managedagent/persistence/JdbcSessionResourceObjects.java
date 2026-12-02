@@ -29,6 +29,12 @@ import java.util.UUID;
  * separate receipt. Upload and read are proxied by the server because
  * {@link ToolPublicationObjectStore} exposes no presign operation; integrity is verified at
  * finalize and again on every external read.
+ *
+ * サイズが大きい非公開 Session リソースをサーバー経由で OSS に移す（D2）。ma_resource の割り当て
+ * 行が永続化された冪等性の記録になる。一意の業務キーとダイジェスト・長さの照合により、
+ * 別の受領記録を作らず再生と競合を判定する。ToolPublicationObjectStore は事前署名操作を提供
+ * しないため、アップロードと読み取りはサーバーが中継する。確定時に整合性を検証し、
+ * 外部から読み取るたびに再検証する。
  */
 @Service
 public class JdbcSessionResourceObjects {
@@ -49,6 +55,9 @@ public class JdbcSessionResourceObjects {
         // before the quarantine write; the quarantine then commits in a second REQUIRES_NEW
         // transaction that survives the fail-closed rollback of the finalize attempt (and of any
         // surrounding controller transaction).
+        // finalize は独立の REQUIRES_NEW トランザクションを使い、隔離を書き込む前に行ロックを解放する。
+        // 隔離は2つ目の REQUIRES_NEW でコミットするため、確定処理やそれを囲むコントローラーが失敗を理由
+        // にロールバックしても残る。
         this.finalizeTx = new TransactionTemplate(manager);
         this.finalizeTx.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
         this.quarantineTx = new TransactionTemplate(manager);
@@ -83,7 +92,9 @@ public class JdbcSessionResourceObjects {
         return objects;
     }
 
-    /** Body resolution for external reads; the caller has already authorized the writer. */
+    /** Body resolution for external reads; the caller has already authorized the writer.
+     * 外部読み取りの本文を解決する。書き込み主体の認可は呼び出し元で済んでいる。
+     */
     public ManagedSessionStoreModels.StoredResource readExternal(String tenantId,
             String workspaceId, String sessionId, String resourceId) {
         config();
@@ -132,6 +143,8 @@ public class JdbcSessionResourceObjects {
         }
         // The OSS object path below is scoped by tenant/Session; reads resolve
         // the stored object_key, so this naming identity is not a schema key.
+        // 以下の OSS オブジェクトパスはテナント／Session の範囲内で命名する。読み取りには保存済み
+        // object_key を使うので、この命名用識別情報はスキーマ上のキーではない。
         List<Map<String, Object>> existing = jdbc.queryForList(
                 "SELECT storage_kind, state, object_key, byte_length, sha256 FROM ma_resource"
                         + " WHERE tenant_id = ? AND session_id = ? AND resource_id = ? FOR UPDATE",
@@ -180,6 +193,9 @@ public class JdbcSessionResourceObjects {
         // The verify/publish attempt runs in its own REQUIRES_NEW transaction. On a digest
         // mismatch it returns true and commits (it only read and locked the row), releasing the
         // row lock so the quarantine write below cannot deadlock against it.
+        // 検証・公開の試行は独立した REQUIRES_NEW トランザクションで行う。ダイジェスト不一致なら true
+        // を返してコミットする。行の読み取りとロックしかしておらず、これで行ロックを解放して、以降の隔離
+        // 書き込みとのデッドロックを防ぐ。
         boolean mismatch = Boolean.TRUE.equals(finalizeTx.execute(status -> {
             Map<String, Object> row = lockAllocation(tenantId, sessionId, resourceId);
             if ("PUBLISHED".equals(row.get("state")) || "REFERENCED".equals(row.get("state"))) {
@@ -209,6 +225,8 @@ public class JdbcSessionResourceObjects {
         if (mismatch) {
             // Persist the quarantine in a separate REQUIRES_NEW transaction so it survives the
             // fail-closed throw below (and the rollback of any surrounding transaction).
+            // 隔離は別の REQUIRES_NEW トランザクションで永続化する。後続の拒否例外や外側のトランザクション
+            // のロールバックがあってもこの記録を残す。
             quarantineTx.executeWithoutResult(status -> jdbc.update(
                     "UPDATE ma_resource SET quarantine_reason = 'digest_mismatch',"
                             + " last_verified_at = ? WHERE tenant_id = ? AND session_id = ? AND resource_id = ?",

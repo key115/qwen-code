@@ -19,6 +19,7 @@ import { getSpacingCategory, FoldLevel } from '../constants/messageLayout.js';
 import type { HistoryItem, HistoryItemWithoutId } from '../types.js';
 
 // -- Contexts needed by HistoryItemDisplay sub-components --
+// HistoryItemDisplay の子コンポーネントに必要なコンテキスト。
 import { SettingsContext } from '../contexts/SettingsContext.js';
 import { ConfigContext } from '../contexts/ConfigContext.js';
 import { UIStateContext, type UIState } from '../contexts/UIStateContext.js';
@@ -34,6 +35,7 @@ import {
 import { MermaidRenderContext } from './MermaidBlock.js';
 
 // Stable function refs to avoid infinite re-render in ToolActionsProvider
+// ToolActionsProvider が無限に再描画されないよう、関数の参照を一定に保つ。
 const ALWAYS_FALSE = (_callId: string): boolean => false;
 const NOOP_ONE = (_callId: string): void => {};
 const NOOP_MANY = (_callIds: string[]): void => {};
@@ -41,6 +43,7 @@ const NOOP_MANY = (_callIds: string[]): void => {};
 // ---------------------------------------------------------------------------
 // Headless-safe provider stack
 // ---------------------------------------------------------------------------
+// 端末画面のない環境でも使えるプロバイダーの構成。
 
 /**
  * A static, no-op Config for headless rendering. We only need methods that
@@ -48,6 +51,9 @@ const NOOP_MANY = (_callIds: string[]): void => {};
  * getSessionId, getToolRegistry, etc.). Config's constructor gives sane defaults
  * for everything — the export path never triggers side effects.
  */
+// 画面なしで描画するための静的な Config。
+// HistoryItemDisplay の子が呼ぶ getUseBackgroundColor、getSessionId、getToolRegistry などのメソッドだけが必要。
+// Config のコンストラクターが妥当な既定値を用意するため、このエクスポート経路では副作用を起こさない。
 function createHeadlessConfig(): Config {
   const emptyFile = () => ({
     path: '',
@@ -79,6 +85,8 @@ const defaultAppState: AppState = {
  * Build a minimal UIState for headless rendering.
  * Only fields accessed by message sub-components are meaningful.
  */
+// 画面なしで描画するための最小限の UIState を組み立てる。
+// メッセージの子コンポーネントが読むフィールドだけに意味がある。
 function createHeadlessUIState(terminalWidth: number): UIState {
   return {
     history: [],
@@ -146,6 +154,8 @@ interface HeadlessProvidersProps {
  * Minimal provider stack for headless export rendering.
  * Provides only the contexts that HistoryItemDisplay sub-components consume.
  */
+// エクスポート用の描画に必要なプロバイダーだけを重ねる。
+// HistoryItemDisplay の子が使うコンテキストだけを提供する。
 function HeadlessProviders({
   children,
   terminalWidth,
@@ -171,7 +181,7 @@ function HeadlessProviders({
                     toggleExpansion={NOOP_ONE}
                     toggleAllExpansion={NOOP_MANY}
                   >
-                    {/* Exported text keeps mermaid source, not diagrams. */}
+                    {/* Exported text keeps mermaid source, not diagrams.（エクスポートするテキストには Mermaid の図ではなくソースを残す。） */}
                     <MermaidRenderContext.Provider value={false}>
                       <Box width={terminalWidth} flexDirection="column">
                         {children}
@@ -191,6 +201,7 @@ function HeadlessProviders({
 // ---------------------------------------------------------------------------
 // Message rendering component
 // ---------------------------------------------------------------------------
+// メッセージを描画するコンポーネント。
 
 function assignIds(items: HistoryItemWithoutId[]): HistoryItem[] {
   return items.map((item, i) => ({ ...item, id: i + 1 }));
@@ -206,6 +217,8 @@ interface ExportMessagesProps {
  * Renders a slice of HistoryItem[] through HistoryItemDisplay,
  * replicating the augmentation logic from MainContent.
  */
+// HistoryItem 配列の一部を HistoryItemDisplay で描画する。
+// 項目に情報を補う方法は MainContent に合わせる。
 function ExportMessages({
   historyItems,
   renderRange,
@@ -217,15 +230,19 @@ function ExportMessages({
   );
 
   // Augment with computed flags (mirrors MainContent logic)
+  // MainContent と同様、計算したフラグを付け加える。
   const augmented = useMemo(() => {
     // We need the full collapsed list context for prevType calculation
     // when renderRange is used, so we compute on the full list then slice.
+    // renderRange 指定時の prevType は折りたたんだ一覧全体の前後関係に依存するため、全件を使って計算した後で範囲を切り出す。
     const fullAugmented = collapsed.map((item, i) => {
       const prevType = i > 0 ? collapsed[i - 1]?.type : undefined;
       const isFirstThinking =
         item.type === 'thinking' && prevType !== 'thinking';
       // Track tool group adjacency for internal tool chrome. External spacing
       // is handled by MessageSlot/getSpacingGap.
+      // ツールグループが隣り合うかを追跡し、グループ内部の枠などに使う。
+      // 外側の間隔は MessageSlot と getSpacingGap が扱う。
       const isToolGroupBoundary =
         item.type === 'tool_group' || prevType === 'tool_group';
       const category = getSpacingCategory(item.type);
@@ -277,6 +294,7 @@ function ExportMessages({
 // ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
+// 公開 API
 
 const DEFAULT_CHUNK_SIZE = 40;
 const DEFAULT_COLUMNS = 80;
@@ -285,6 +303,8 @@ const DEFAULT_COLUMNS = 80;
  * Streams rendered messages in chunks. Each chunk is a fresh
  * renderToAnsiString call — keeps the yoga layout tree small.
  */
+// 描画済みメッセージを分割して順に出力する。
+// チャンクごとに renderToAnsiString を新しく呼び、Yoga のレイアウトツリーを小さく保つ。
 export async function streamRenderedMessages(
   messages: Message[],
   settings: LoadedSettings,
@@ -298,10 +318,12 @@ export async function streamRenderedMessages(
   const chunkSize = opts.chunkSize ?? DEFAULT_CHUNK_SIZE;
 
   // Convert Message[] → HistoryItem[]
+  // Message 配列を HistoryItem 配列に変換する。
   const { uiHistory } = convertMessagesToHistoryFormats(messages);
   const historyItems = assignIds(uiHistory);
 
   // Collapse for accurate count
+  // 正確に数えるため、先に折りたたむ。
   const collapsed = collapseReadOnlyGroups(historyItems);
   const total = collapsed.length;
 
@@ -328,6 +350,8 @@ export async function streamRenderedMessages(
  * Renders messages to a plain text string suitable for export.
  * Uses the same React rendering pipeline as the interactive UI.
  */
+// メッセージをエクスポート用のプレーンテキストに描画する。
+// 対話 UI と同じ React の描画処理を使う。
 export async function renderMessagesToPlainText(
   messages: readonly Message[],
   settings: LoadedSettings,

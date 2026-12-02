@@ -75,6 +75,10 @@ public final class SessionModelConfig {
         }
         // The model id lands in ma_session.model_id VARCHAR(128), counted in
         // characters; the shared text rule still bans blank/control content.
+        //
+        // 日本語
+        // モデル ID は文字数で制限する ma_session.model_id の
+        // VARCHAR(128) に格納する。空白だけの値と制御文字は共通テキスト規則でも禁止する。
         String model = text(node, "model", 512);
         if (model.length() > 128) {
             throw invalid();

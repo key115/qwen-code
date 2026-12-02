@@ -8,7 +8,9 @@ import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.Objects;
 
-/** Explicit initializer for the fresh Managed database, independent of legacy bootstrap. */
+/** Explicit initializer for the fresh Managed database, independent of legacy bootstrap.
+ * 新規 Managed データベースの明示的な初期化処理。従来のブートストラップには依存しない。
+ */
 public final class ManagedSchema {
     public static final String FLYWAY_LOCATION = "classpath:db/managed-schema";
     public static final String RESOURCE = "/db/managed-schema/V1__managed_schema.sql";
@@ -59,6 +61,7 @@ public final class ManagedSchema {
     public static int schemaVersion(DataSource source) {
         validate(source);
         // Keep V1 until the first formal release; update the shared baseline in place.
+        // 初の正式リリースまでは V1 を維持し、共有のベースラインを直接更新する。
         return 1;
     }
 

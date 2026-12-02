@@ -16,6 +16,10 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * The claimed-commit dispatch gate: the parent's own lifecycle cleanup
  * families are lifecycle work, never new ordinary work. Hook domains keep
  * hook-chain analysis; unrelated domains stay admission-closed.
+ *
+ * 操作権を伴うコミットのディスパッチ判定。親自身のライフサイクルの後片付けに属する処理は
+ * ライフサイクル作業であり、通常の新規作業とは扱わない。フックのドメインはフック連鎖の解析を維持
+ * し、無関係なドメインの受付は閉じたままにする。
  */
 @SpringBootTest(properties = {
         "spring.datasource.url=jdbc:h2:mem:lifecycle-gate;"
@@ -33,7 +37,7 @@ class ManagedExtensionRecordLifecycleGateTest {
 
     private static final ObjectMapper JSON = new ObjectMapper();
 
-    /** One committed-domain event line, exactly as the journal would carry. */
+    /** One committed-domain event line, exactly as the journal would carry. （ジャーナルに記録する形式そのままの、コミット済みドメインイベント1行。） */
     private static String domainEvent(String domain) {
         var payload = JSON.createObjectNode().put("domain", domain);
         payload.putObject("recordRef").put("resourceId", "ref-" + domain);
@@ -43,7 +47,9 @@ class ManagedExtensionRecordLifecycleGateTest {
         return event.toString();
     }
 
-    /** input.accepted is ordinary-new work and stays fenced, claim or not. */
+    /** input.accepted is ordinary-new work and stays fenced, claim or not.
+     * input.accepted は通常の新規作業なので、操作権の有無によらずフェンスで止める。
+     */
     @Test
     void keepsOrdinaryNewWorkAdmissionClosed() {
         byte[] ordinary = ("{\"managedSession\":{\"kind\":\"input.accepted\","
@@ -81,6 +87,10 @@ class ManagedExtensionRecordLifecycleGateTest {
      * cancelled through the child cleanup families above, and the team
      * records stay as the lead last committed them — so the gate keeps
      * every team domain closed under a claim.
+     *
+     * H4e-b1。リードの終了はチームの記録を書かない。メンバーの実行は上記の子の後片付け経路で
+     * キャンセルし、チーム記録はリードの最後のコミットのまま残す。したがって操作権がある間もすべての
+     * チームドメインの受付を閉じる。
      */
     @Test
     void keepsTeamRecordsAdmissionClosed() {
@@ -95,13 +105,15 @@ class ManagedExtensionRecordLifecycleGateTest {
         }
     }
 
-    /** Hook domains never lose their chain analysis at the same gate. */
+    /** Hook domains never lose their chain analysis at the same gate. （同じ受付判定でもフックのドメインは常に連鎖の解析を行う。） */
     @Test
     void hookDomainsStillDriveTheChainAnalysis() {
         byte[] hook = domainEvent("hook_execution")
                 .getBytes(StandardCharsets.UTF_8);
         // The analysis reaches for the hook body's resource before it can
         // decide — a missing one must surface, proving no child-style skip.
+        // 判定前にフック本文のリソースを参照するため、リソースがなければエラーとして現れる必要がある。
+        // これにより子の処理のように解析を省略していないことを確認する。
         assertThatThrownBy(() -> records.hasNewLifecycleDispatch(TENANT,
                 "session", hook, resourceId -> null))
                 .isInstanceOfSatisfying(Exception.class, error -> assertThat(

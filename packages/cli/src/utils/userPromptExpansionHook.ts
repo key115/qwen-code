@@ -32,6 +32,11 @@ export function serializeUserPromptExpansionPrompt(
   // Hook inputs should see the same verbose text form the model receives after
   // slash-command expansion, including non-text parts that would otherwise be
   // hidden by the compact serializer.
+  //
+  // 日本語
+  // フックの入力には、スラッシュコマンドを展開した後の、
+  // モデルが受け取るものと同じ詳細なテキスト形式を使う。
+  // 簡易形式のシリアライザーで隠れる非テキスト部分も含む。
   return partToString(content, { verbose: true });
 }
 

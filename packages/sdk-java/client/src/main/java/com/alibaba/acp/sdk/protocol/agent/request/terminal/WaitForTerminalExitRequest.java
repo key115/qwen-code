@@ -21,6 +21,7 @@ public class WaitForTerminalExitRequest extends Request<WaitForTerminalExitReque
         private String terminalId;
 
         // Getters and setters
+        // ゲッターとセッター
         public String getSessionId() {
             return sessionId;
         }

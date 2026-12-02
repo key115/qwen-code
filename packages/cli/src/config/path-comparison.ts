@@ -23,6 +23,9 @@ export function getPathComparisonVariants(rawPath: string): Set<string> {
     variants.add(path.normalize(fs.realpathSync(rawPath)));
   } catch {
     // Non-existent paths still compare by their resolved lexical form.
+    //
+    // 日本語
+    // 存在しないパスも、文字列として解決した形で比較する。
   }
   return variants;
 }

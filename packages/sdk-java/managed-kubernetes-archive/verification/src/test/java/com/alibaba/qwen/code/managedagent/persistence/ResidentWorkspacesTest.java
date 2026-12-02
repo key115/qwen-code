@@ -269,6 +269,8 @@ class ResidentWorkspacesTest {
         var request = residents.request(context);
         ready(request);
         // Owned fault injection models a cleared slot after the original generation existed.
+        // テスト側で障害を発生させ、元の世代が存在し
+        // ていた後でスロットが消去された状態を再現する。
         jdbc.update("UPDATE ma_runtime_slot SET active_binding_id = NULL WHERE request_key = ?", request.requestKey());
         assertThatThrownBy(() -> bindings.findOrCreate(request)).isInstanceOf(RuntimeBrokerException.class);
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_runtime_binding WHERE request_key = ?", Long.class,

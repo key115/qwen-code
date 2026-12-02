@@ -11,11 +11,14 @@ import type { GoalRecoveryRecord } from './goal-persistence.js';
  * A running `goal_status` card a build before 2026-07-29 (#7895) journaled
  * inside a `slash_command` record. The runtime does not restore such a Goal;
  * this is what the card still says about it.
+ *
+ * 日本語
+ * 2026年7月29日の #7895 より前のビルドが、`slash_command` のレコードに記録した、実行中の `goal_status` カードです。ランタイムはこのゴールを復元しません。カードに残っている表示内容を表します。
  */
 export interface LegacyRunningGoalCard {
   condition: string;
   iterations: number;
-  /** Absent when no card of this run carried one. */
+  /** Absent when no card of this run carried one. （この実行中に記録したカードのいずれにも値がなければ、省略します。） */
   setAt?: number;
 }
 
@@ -38,6 +41,12 @@ export interface LegacyRunningGoalCard {
  *
  * Read for presentation only: the session list's label and the trailing
  * card an ACP replay emits so the running card is not the last word.
+ *
+ * 日本語
+ * トランスクリプトにその後のゴールの状態が記録されていない場合の、最新の実行中（`set` または `checking`）の旧形式ゴールカードです。
+ * 全カードより新しい `goal_state` レコードがあれば、以後はゴール状態を記録するビルドが判断します。内容に応じてランタイムはゴールを復元するか、復元せず、古いカードは履歴になります。最新のカードが終端状態（`achieved`、`cleared` など）なら、古い実行は終了しています。どちらの種類も含めた最新のゴールレコードが実行中のカードである場合にのみ、カード上は実行中でも実際には進行する処理がないゴールが残ります。
+ * `setAt` を書き込んだのは `set` カードだけなので、実行を開始したカードから引き継ぎます。種類や条件が異なるカード、または `goal_state` レコードに達したらさかのぼる処理を止めます。終了カードが間に入らず2つの実行が続くことがあり、条件で実行を識別するためです。
+ * セッション一覧のラベルと、ACP の履歴再生が最後に出すカードの表示用にだけ読み取ります。実行中のカードを最後の表示にしないためです。
  */
 export function findRunningLegacyGoalCard(
   records: readonly GoalRecoveryRecord[],
@@ -50,6 +59,11 @@ export function findRunningLegacyGoalCard(
       // Newer than any card: a journaling build owns the Goal. Older than
       // the running card: the run the card belongs to started after it,
       // so nothing before it can be that run's `set` card.
+      //
+      // 日本語
+      // すべてのカードより新しければ、状態を記録するビルドがゴールを管理します。
+      // 実行中のカードより古い場合、そのカードの実行はこのレコードの後に始まったため、
+      // このレコードより前にあるカードは、その実行の `set` カードになりません。
       return running;
     }
     const cards = legacyGoalCards(record);
@@ -76,7 +90,7 @@ export function findRunningLegacyGoalCard(
   return running;
 }
 
-/** The card kinds a replay shows; a card of any other kind is not one. */
+/** The card kinds a replay shows; a card of any other kind is not one. （履歴の再生に表示するカードの種類です。それ以外の種類はゴールカードとして扱いません。） */
 const GOAL_CARD_KINDS = new Set([
   'set',
   'achieved',
@@ -101,6 +115,9 @@ function isRunningKind(kind: string): boolean {
 /**
  * The goal cards one record persisted, oldest first. A transcript is a file:
  * the payload and every entry are checked before a field is read.
+ *
+ * 日本語
+ * 1つのレコードに保存されたゴールカードを古い順に返します。トランスクリプトはファイルなので、フィールドを読む前に内容と各項目を検証します。
  */
 function legacyGoalCards(record: GoalRecoveryRecord): LegacyGoalCard[] {
   if (record.type !== 'system' || record.subtype !== 'slash_command') {

@@ -24,6 +24,14 @@ import java.util.Set;
  * wake at or below it is a no-op — and is never recovery evidence: the independent SQL wake
  * recovery scan finds committed unconsumed inputs after writer loss even when a notice was already
  * claimed.
+ *
+ * EventTransport コンシューマーの SQL 側（設計 2026-10-04-managed-agent-event-transport、
+ * MQ2c）。各判定の根拠はここで読む SQL の状態で、ブローカーの MQ オフセットや配送済み
+ * エンベロープは証拠にならない。ウェイクの処理済み位置は SESSION ストリーム独立の
+ * wake_covered_sequence で、起動を試みた最大のジャーナルシーケンスを表す。同じか古い位置の再
+ * 配送・順序逆転の通知を無視するためにだけ使い、復旧の証拠にはしない。書き込み主体の喪失後は、
+ * 通知がすでに取得されていても独立した SQL ウェイク復旧走査がコミット済みの未消費入力を
+ * 見つける。
  */
 public class JdbcTransportConsumerStore
         implements TransportConsumerStore {
@@ -39,6 +47,10 @@ public class JdbcTransportConsumerStore
      * What the activation fence reads for one Session: its public status, its journal head
      * (workspace, state, committed sequence) and whether a writer holds the journal under a lease
      * that has not expired by database time. Empty when the Session or its journal does not exist.
+     *
+     * ある Session の起動フェンスが読む情報。公開状態、ジャーナルのヘッド（Workspace・状態・コミット
+     * 済みシーケンス）、データベース時刻で未失効のリースにより書き込み主体がジャーナルを保持して
+     * いるかを含む。Session またはジャーナルがなければ空。
      */
 
     public Optional<WakeFence> wakeFence(String tenantId, String sessionId) {
@@ -71,6 +83,9 @@ public class JdbcTransportConsumerStore
         // Live exactly as hasLiveWriter decides it: an ACTIVE journal under a
         // lease unexpired by database time. Sealing keeps the lease column, and
         // a SEALED journal is re-acquirable at once, so it holds no writer.
+        // 生存判定は hasLiveWriter と同じで、データベース時刻で未失効のリースにある ACTIVE なジャーナル
+        // に限る。封印してもリース列は残るが、SEALED のジャーナルはただちに再取得でき、書き込み主体を
+        // 保持していない。
         Timestamp now = databaseNow();
         boolean live = "ACTIVE".equals(row.state())
                 && row.leaseUntil() != null
@@ -84,6 +99,9 @@ public class JdbcTransportConsumerStore
     /**
      * Those of a tenant's {@code sessionIds} whose journal {@code writerId} holds: ACTIVE under a
      * lease unexpired by database time.
+     *
+     * 指定テナントの sessionIds のうち、指定 writerId がジャーナルを保持するもの。データベース時刻で
+     * 未失効のリースがあり、ACTIVE であることが条件。
      */
     public Set<String> heldBy(String writerId, String tenantId,
             List<String> sessionIds) {
@@ -116,6 +134,9 @@ public class JdbcTransportConsumerStore
      * Claims the wake at {@code sequence}: true exactly once per Session and sequence above the
      * watermark, so a redelivered, duplicated or older wake is refused even when two nodes race on
      * it.
+     *
+     * sequence のウェイクを取得する。Session ごとに処理済み位置より大きいシーケンスに対して一度だけ
+     * true を返す。2ノードが競合しても、再配送・重複・古いウェイクを拒否する。
      */
     public boolean claimWake(String tenantId, String sessionId,
             long sequence) {
@@ -129,6 +150,8 @@ public class JdbcTransportConsumerStore
     /**
      * The public event sequence the message projection covers, or empty when the Session has no
      * projection progress.
+     *
+     * メッセージ投影で反映済みの公開イベントシーケンス。Session の投影にまだ進捗がなければ空。
      */
     public OptionalLong materializedThrough(String tenantId,
             String sessionId) {
@@ -149,6 +172,12 @@ public class JdbcTransportConsumerStore
      * Session's two streams name the same workspace. Empty while it has neither — a journal may be
      * created after the Session's first public events. Both sources are written once and never
      * updated, so a caller may cache a found value.
+     *
+     * Session のエンベロープに指定する Workspace。バインド済みならその Workspace、未バインドなら
+     * ジャーナル記録上の Workspace（Session ストアに設定された Workspace）とし、Session
+     * の2つのストリームで同じものを使う。どちらもまだなければ空。ジャーナルの作成が最初の公開
+     * イベントより遅れることがある。両方とも一度だけ書き、変更されないため、見つかれば呼び出し元で
+     * キャッシュしてよい。
      */
     public Optional<String> workspaceOf(String tenantId, String sessionId) {
         List<Optional<String>> workspace = jdbc.query(

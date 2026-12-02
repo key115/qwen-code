@@ -6,6 +6,7 @@
  */
 
 /** Shared JSONC field editing, including comment preservation. */
+// コメントを維持しながら JSONC のフィールドを編集する共通処理。
 export {
   deleteCommentJsonProperty,
   getCommentJsonProperty,

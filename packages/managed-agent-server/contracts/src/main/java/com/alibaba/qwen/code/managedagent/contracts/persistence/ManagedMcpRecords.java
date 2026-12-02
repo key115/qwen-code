@@ -8,7 +8,7 @@ import java.util.List;
 import java.util.Set;
 import java.util.function.BooleanSupplier;
 
-/** Closed MCP domain bodies; the shared fixtures also run in TypeScript. */
+/** Closed MCP domain bodies; the shared fixtures also run in TypeScript. （MCP ドメインのレコード本体に許可する形式。共有フィクスチャは TypeScript でも検証する。） */
 public final class ManagedMcpRecords {
     private static final Set<String> CONFIG_KEYS = Set.of("configurationId",
             "runtimeSessionId", "serverId", "serverRevision", "configRevision", "catalogRevision",

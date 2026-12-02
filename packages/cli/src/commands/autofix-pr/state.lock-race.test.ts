@@ -11,6 +11,8 @@ import { dirname, join } from 'node:path';
 // The holder releases the lock between this helper's failed take and its
 // read of the lock: the read is what the race reaches, so it is the one
 // call made to fail.
+// このヘルパーがロックの取得に失敗してからロックを読むまでの間に、保持者がロックを解放する。
+// 競合の影響を受けるのは読み取りなので、その呼び出しだけを失敗させる。
 const race = vi.hoisted(() => ({ lockPath: '', armed: false }));
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>();
@@ -51,6 +53,8 @@ describe('withWatchLock, released while it looks', () => {
     const paths = autofixPrPaths(dir, 7);
     mkdirSync(dirname(paths.lockPath), { recursive: true });
     // Held by a live helper: this very process, under another token.
+    // ロック保持者は実行中のヘルパー。
+    // このプロセス自身が別のトークンで保持している。
     writeFileSync(
       paths.lockPath,
       JSON.stringify({ pid: process.pid, ns: null, at: Date.now(), id: 'x' }),

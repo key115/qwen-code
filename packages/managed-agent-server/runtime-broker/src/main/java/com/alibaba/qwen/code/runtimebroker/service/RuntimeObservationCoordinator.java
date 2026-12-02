@@ -50,6 +50,10 @@ import static com.alibaba.qwen.code.runtimebroker.service.RuntimeBrokerSupport.u
  * Coordinates Phase 3b durable session adoption, publisher detach, staged
  * delivery queries/acknowledgements, and per-binding single-puller background
  * observation staging.
+ *
+ * フェーズ 3b における永続セッションの引き継ぎ、公開側のデタッチ、用意済み配信データへの
+ * 問い合わせと受領確認、およびバインディングごとに一つの取得担当がバックグラウンド観測を配信用に
+ * 準備する処理を調整する。
  */
 final class RuntimeObservationCoordinator {
     private static final int DEFAULT_MAX_ENTRIES = 64;
@@ -212,6 +216,7 @@ final class RuntimeObservationCoordinator {
 
     CompletionStage<SessionContext> adoptExternalFileRelease(RuntimeSessionRecord saved, RuntimeBindingRecord binding) {
         // The binding must be locally attested before the release path can use it.
+        // 解放経路で使用する前に、このレプリカでバインディングの実体を確認する必要がある。
         return ensureLiveBinding(binding).thenCompose(live -> adoptSession(saved, live, false));
     }
 
@@ -333,7 +338,7 @@ final class RuntimeObservationCoordinator {
             try {
                 stageStore.releaseBindingPuller(claim);
             } catch (RuntimeException ignored) {
-                /* best-effort shutdown release */
+                /* best-effort shutdown release （シャットダウン時に可能な範囲で解放する。） */
             }
         }
         activeClaims.clear();
@@ -385,6 +390,7 @@ final class RuntimeObservationCoordinator {
         SessionContext context = new SessionContext(saved.getSession(), live.record(), live.lease());
         if (!scanExecutions) {
             // A routine request attaches a route; dispatch and reconciliation still own execution state.
+            // 通常の要求は通信経路を接続する。実行状態は引き続きディスパッチと照合が管理する。
             adopted.complete(context);
             return adopted;
         }
@@ -407,7 +413,7 @@ final class RuntimeObservationCoordinator {
         try {
             scanAndDrive();
         } catch (RuntimeException ignored) {
-            /* transient repository/transport scan errors retry on next tick */
+            /* transient repository/transport scan errors retry on next tick （リポジトリまたは通信層の一時的な走査エラーは、次の定期処理で再試行する。） */
         }
     }
 
@@ -443,6 +449,8 @@ final class RuntimeObservationCoordinator {
             PullableRun sample = group.getValue().getFirst();
             // Usability is local to this replica: claim only a binding whose
             // lease it can use, or it locks out the replica that can.
+            // 利用可能かどうかはレプリカごとに異なる。自分がリースを使えるバインディングだけについて操作権
+            // を取る。使えないレプリカが取ると、実際に使えるレプリカを締め出してしまう。
             RuntimeBindingRecord binding = bindingRepository.findById(sample.bindingId());
             if (binding == null || binding.getGeneration() != sample.runtimeGeneration()
                     || binding.getState() != RuntimeBindingRecord.State.READY

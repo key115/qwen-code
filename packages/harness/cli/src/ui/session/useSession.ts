@@ -73,6 +73,7 @@ const INACTIVE_ACCESS: SessionAccessState = {
 };
 
 /** Projects semantic session facts into the existing terminal UI. */
+// セッションの状態や出来事を既存の端末 UI に反映する。
 export function useSession({
   enabled,
   config,
@@ -101,6 +102,7 @@ export function useSession({
   );
   // Programmatic switches (auth activation, SDK) bypass requestModelChange;
   // keep the displayed session model in sync with the live config.
+  // 認証の有効化や SDK からのプログラムによる切り替えは requestModelChange を通らないため、表示上のセッションモデルを実際の設定に合わせる。
   useEffect(() => {
     const onModelChanged = (event: { sessionId: string }) => {
       if (event.sessionId !== config.getSessionId()) return;
@@ -161,6 +163,7 @@ export function useSession({
     thought,
   } = useSyncExternalStore(uiSession.subscribe, uiSession.getSnapshot);
   // Preserve the original render cache, including updates batched before send settles.
+  // 送信が確定する前にまとめられた更新も含め、従来の描画キャッシュを維持する。
   const streamingState = useMemo(
     () =>
       uiSession.getStreamingState({
@@ -206,6 +209,7 @@ export function useSession({
       )
         return;
       // The local executor may already own this exact request in the UI queue.
+      // ローカルの実行器がすでに UI キューの同じ要求を担当している場合がある。
       if (permissionStore.getById(approval.id)) return;
       const dispose = presentSessionApproval(
         approval,
@@ -319,6 +323,7 @@ export function useSession({
         case 'history':
           if (update.kind === 'display_pending') break;
           // Native history is already committed to the same UI history owner.
+          // 端末の履歴はすでに同じ UI 履歴の管理先へ反映されている。
           if (binding?.kind === 'local' && update.kind !== 'pending') break;
           if (update.kind === 'append')
             uiSession.apply({
@@ -377,7 +382,7 @@ export function useSession({
         restoredInput.current = restoreData;
       }
       if (!cancelled && binding?.kind !== 'local') await session.start();
-    })().catch(() => {}); // Access failures are delivered as session state.
+    })().catch(() => {}); // Access failures are delivered as session state.（アクセスに失敗した場合はセッション状態として伝える。）
     return () => {
       cancelled = true;
       stop();
@@ -589,6 +594,7 @@ export function useSession({
     [],
   );
   // Keep UI waiting/rollback behavior at the operation boundary, not in Config.
+  // UI の待機とロールバックは Config 内ではなく、操作の開始と終了を扱う箇所に置く。
   const sessionHandle = useMemo<SessionHandle | undefined>(
     () =>
       session

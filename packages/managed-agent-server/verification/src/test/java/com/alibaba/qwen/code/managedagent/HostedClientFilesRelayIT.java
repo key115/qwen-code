@@ -47,6 +47,12 @@ import static org.awaitility.Awaitility.await;
 // closed, unregister fences the credential, and only the token digest is
 // persisted. Turn-level read/write/approval joint evidence is the follow-up
 // increment; the in-process tool-turn suite pins that conversion already.
+// スライス 4 の結合検証。スクリプトで動かすブラウザー、MySQL 上の実際のコントロールプレーン、同梱の
+// Harness の 3 プロセスをまたいでクライアントファイルの登録を確認する。Java から Harness
+// に登録を通知し、Harness の MCP 経路は initialize と tools/list を Java 側のキューに載せ、
+// ブラウザーが SSE で読み出して応答する。検出が拒否されれば登録は失敗して閉じ、登録解除は認証情報を
+// 失効させる。永続化するのはトークンのダイジェストだけである。Turn 単位の読み書き・承認の結合検証は
+// 後続の作業であり、その変換自体はプロセス内のツール Turn テストで確認済みである。
 class HostedClientFilesRelayIT {
     private static final String TOKEN = "client-files-relay-fixture-token";
     private static final String CAPABILITY = "sha256:" + "a".repeat(64);
@@ -90,6 +96,10 @@ class HostedClientFilesRelayIT {
         // route requires an existing binding, so the browser flow is
         // concurrent: fire register, wait for the binding to appear in
         // status, then drain. A fresh binding is generation 1.
+        // 登録のディスパッチは同期的で、register がブロックしている間に Harness の MCP 経路が
+        // initialize と tools/list をキューに入れる。ストリームルートは既存のバインディングを要する
+        // ため、ブラウザー側では並行して登録を開始し、状態照会にバインディングが現れるのを待ってから要求
+        // を読み出す。新しいバインディングの世代は 1 である。
         var registering = startRegister(session);
         awaitBinding(session, 1);
         Drain drain = startDrain(session, 1, false);
@@ -98,6 +108,8 @@ class HostedClientFilesRelayIT {
         draining.get(30, java.util.concurrent.TimeUnit.SECONDS);
         // The browser ack must not carry the relay credential: it is dispatched
         // server-to-harness only. Re-adding the field to the response reds this.
+        // リレーの認証情報はサーバーから Harness にだけ送るため、ブラウザーへの受領応答に含めない。
+        // このフィールドを応答に戻すとテストが失敗する。
         assertThat(registration.has("token")).isFalse();
         assertThat(registration.path("serverId").asText())
                 .isEqualTo("local-files");
@@ -105,11 +117,15 @@ class HostedClientFilesRelayIT {
         assertThat(registration.path("toolCount").asInt()).isEqualTo(1);
         // The plaintext is observable only on the Harness MCP leg (captured by
         // the relay proxy), never in the browser response.
+        // 平文が観測可能なのは Harness の MCP 経路だけであり、ブラウザー応答には一切含まれない。
+        // この検査ではリレープロキシ側で確認する。
         await().atMost(Duration.ofSeconds(10)).until(() -> !capturedTokens.isEmpty());
         String token = capturedTokens.get(0);
         assertThat(token).isNotBlank();
         // The Harness presented the registered credential on its MCP leg:
         // a wrong token would have 403'd the leg and failed the register.
+        // Harness は MCP 経路で登録時の認証情報を提示した。誤ったトークンならこの経路は 403 になり、
+        // 登録が失敗する。
         assertThat(browserMethods).contains("initialize", "tools/list");
         assertThat(webShell("POST", "/status",
                 Map.of("sessionId", session), 200).path("state").asText())
@@ -122,6 +138,7 @@ class HostedClientFilesRelayIT {
                 .isNotEqualTo(token);
 
         // Re-registration advances the generation and rotates the credential.
+        // 再登録は世代を進め、認証情報をローテーションする。
         drain.stop();
         var replacing = startRegister(session);
         awaitBinding(session, 2);
@@ -133,6 +150,8 @@ class HostedClientFilesRelayIT {
         assertThat(replaced.has("token")).isFalse();
         // Rotation is witnessed on the MCP leg: a credential different from the
         // gen-1 token is presented once the second registration installs.
+        // 2 回目の登録が反映された後に第 1 世代のトークンと異なる認証情報が提示されることを、MCP
+        // 経路で確認する。
         await().atMost(Duration.ofSeconds(10))
                 .until(() -> !capturedTokens.get(capturedTokens.size() - 1).equals(token));
         String rotatedToken = capturedTokens.get(capturedTokens.size() - 1);
@@ -146,6 +165,9 @@ class HostedClientFilesRelayIT {
         // which re-registration already rotated away): only the unregister
         // fence can invalidate the credential that was live immediately before
         // it, so a regression that skips the fence turns this red.
+        // 登録解除はバインディングを閉じ、それまで有効だった認証情報でも Runtime の MCP 経路を開けなく
+        // する。再登録で失効済みの第 1 世代でなく、第 2 世代のトークンを使って確認する。
+        // 直前まで有効だった認証情報が失効する理由は登録解除時の制御だけなので、ここが抜ければ失敗する。
         assertThat(webShell("POST", "/unregister",
                 Map.of("sessionId", session), 200).path("state").asText())
                 .isEqualTo("closed");
@@ -166,6 +188,8 @@ class HostedClientFilesRelayIT {
 
         // A browser that refuses discovery fails the registration closed:
         // the Harness cannot list tools, so Java answers 503.
+        // ブラウザーが検出を拒否すると登録は失敗して閉じる。Harness はツール一覧を取得できず、Java は
+        // 503 を返す。
         String refused = createSession("yolo");
         var refusing = startRegister(refused);
         awaitBinding(refused, 1);
@@ -174,6 +198,9 @@ class HostedClientFilesRelayIT {
         // refusal while register is still pending. Joining only after register
         // settles would let the queued initialize expire at the request-TTL and
         // prove nothing about a refused tools/list.
+        // 登録完了を待つ前に読み出し処理に合流し、register がまだ保留中の段階で検出要求を拒否させる。
+        // 完了後まで待つとキューの initialize が要求の TTL で期限切れとなり、tools/list の拒否を検査でき
+        // ない。
         var offlineDraining = beginAsync(offline);
         HttpResponse<String> unavailable = refusing.get(60,
                 java.util.concurrent.TimeUnit.SECONDS);
@@ -182,9 +209,13 @@ class HostedClientFilesRelayIT {
                 .isEqualTo("client_files_relay_unavailable");
         // The browser actually refused tools/list during the pending register,
         // so a regression treating a refusal as an empty catalog turns this red.
+        // register が保留中にブラウザーが実際に tools/list を拒否したことを確認する。拒否を空のカタログ
+        // として扱う回帰があれば、この検査が失敗する。
         assertThat(offline.refusedMethods).contains("tools/list");
         // The evidence line's discoveryRefusalClosed also claims the binding is
         // left closed: a refused first registration must not keep serving.
+        // 証跡行の discoveryRefusalClosed はバインディングが閉じたままであることも示す。
+        // 初回の登録を拒否した後、サービスを提供し続けてはいけない。
         assertThat(jdbc.queryForObject(
                 "SELECT state FROM ma_client_files_binding WHERE session_id = ?",
                 String.class, refused)).isEqualTo("closed");
@@ -208,6 +239,8 @@ class HostedClientFilesRelayIT {
         // The browser's answer reached the model through the relay: the
         // tool message content is the end-to-end proof; the transcript
         // keeps the tool call completed and the turn settled.
+        // ブラウザーの応答がリレーを通ってモデルに到達したことを、ツールメッセージの内容で端から端まで
+        // 確かめる。トランスクリプトではツール呼び出しが完了し、ターンも確定している。
         assertThat(modelToolMessages)
                 .anySatisfy(message -> assertThat(message).contains("client file content"));
         assertThat(transcript.toString()).contains("turn.completed");
@@ -216,6 +249,10 @@ class HostedClientFilesRelayIT {
         // streamed to the model. (The result content follows the normal durable
         // tool-result policy and is witnessed reaching the model above; the
         // projection references it rather than inlining it in the tool_call.)
+        // durableResult。クライアントファイルのツール呼び出しはモデルにストリーミングされるだけでなく、
+        // ジャーナルに基づくトランスクリプトの射影に完了済みとして永続化される。内容には通常のツール結果
+        // の保持規則を適用し、モデルまでの到達は上で確認した。射影の tool_call には内容を埋め込まず、
+        // その参照を格納する。
         JsonNode toolCallItem = null;
         for (JsonNode item : transcript.path("items")) {
             if ("tool_call".equals(item.path("type").asText())) {
@@ -232,6 +269,7 @@ class HostedClientFilesRelayIT {
         drain.stop();
 
         // A default-mode Session must ask before the browser tool runs.
+        // 既定モードの Session では、ブラウザーツールを実行する前に許可を求めなければならない。
         String approved = createSession("default");
         Drain approvalDrain = registerBinding(approved);
         submitTurn(approved, "CF_TOOL read the client file");
@@ -333,6 +371,8 @@ class HostedClientFilesRelayIT {
         await().atMost(Duration.ofSeconds(20)).untilAsserted(() -> {
             // Prove the registration identity: status echoes the generation only
             // to a caller that already knows the connection identity.
+            // 登録の識別情報を確かめる。状態の照会が世代を返す相手は、接続の識別情報をすでに知っている
+            // 呼び出し元だけである。
             JsonNode status = webShell("POST", "/status",
                     Map.of("sessionId", session, "connectionId", "conn-it"), 200);
             assertThat(status.path("state").asText()).isEqualTo("active");
@@ -505,6 +545,8 @@ class HostedClientFilesRelayIT {
         // The real deployment path: Java admits the Session, warms the
         // Workspace and attaches the Harness, so the relay dispatch finds
         // a fully authorized execution binding.
+        // 実配備と同じ経路。Java が Session を受け入れ、Workspace をウォームアップし、Harness
+        // に接続する。このためリレーのディスパッチは、適切に認可された実行バインディングを見つけられる。
         HttpResponse<String> created = http.send(
                 HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port
                         + "/api/agent/web-shell/v1/sessions/create"))
@@ -566,7 +608,7 @@ class HostedClientFilesRelayIT {
                 .build(), HttpResponse.BodyHandlers.ofString());
     }
 
-    /** The scripted browser: drains the SSE request stream and answers. */
+    /** The scripted browser: drains the SSE request stream and answers. （スクリプトで動かすブラウザー。SSE の要求ストリームを読み出して応答する。） */
     private Drain startDrain(String session, long generation, boolean refuseList)
             throws Exception {
         Drain drain = new Drain(session, generation, refuseList);
@@ -574,6 +616,9 @@ class HostedClientFilesRelayIT {
         // No request timeout: the SSE exchange stays open for the whole
         // binding lifetime. The response headers only commit on the first
         // event, so the join happens in begin() after register settles.
+        // リクエストのタイムアウトは設けない。SSE のやり取りはバインディングの存続中ずっと開いたまま
+        // だからである。応答ヘッダーは最初のイベントで確定するので、register の完了後に begin()
+        // で接続に合流する。
         drain.stream = http.sendAsync(
                 HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port
                         + "/api/agent/web-shell/v1/client-files/requests/stream"))
@@ -628,6 +673,7 @@ class HostedClientFilesRelayIT {
                 }
             } catch (IOException ended) {
                 // The stream ends when the binding closes or the test stops.
+                // バインディングが閉じるか、テストが終了するとストリームが終わる。
             }
         }
 
@@ -687,6 +733,7 @@ class HostedClientFilesRelayIT {
                 }
             } catch (IOException ignored) {
                 // Best-effort teardown.
+                // 後片付けは可能な範囲で行う。
             }
         }
     }
@@ -738,6 +785,9 @@ class HostedClientFilesRelayIT {
     /**
      * The scripted model: calls the advertised mcp_* tool while the prompt
      * marker is unanswered, then completes once the tool result arrives.
+     *
+     * スクリプトで制御するモデル。プロンプトのマーカーが未応答の間は公開された mcp_* ツールを呼び、
+     * ツール結果が届いたら完了する。
      */
     private void modelReply(com.sun.net.httpserver.HttpExchange exchange)
             throws IOException {
@@ -820,6 +870,8 @@ class HostedClientFilesRelayIT {
             }
             // shutdownNow, not close: a drained SSE exchange can keep the
             // selector alive forever after its body stream is closed.
+            // 本体ストリームを閉じた後も、読み取り済みの SSE のやり取りがセレクターを無期限に維持する場合
+            // があるため、close ではなく shutdownNow を使う。
             http.shutdownNow();
         }
     }

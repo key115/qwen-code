@@ -110,11 +110,13 @@ describe('commentJson', () => {
 
 
       // Verify comments preserved
+      // コメントが保たれたことを確認する。
       expect(updatedContent).toContain('// Settings');
       expect(updatedContent).toContain('// Active server');
       expect(updatedContent).toContain('// API key');
 
       // Verify updates applied
+      // 更新が反映されたことを確認する。
       expect(updatedContent).toContain('"model": "gemini-2.5-flash"');
       expect(updatedContent).toContain('"newSection"');
       expect(updatedContent).toContain('"API_KEY": "new-test-key"');
@@ -197,6 +199,7 @@ describe('commentJson', () => {
       expect(updatedContent).toContain('"context7"');
       expect(updatedContent).not.toContain('"oldServer"');
       // The comment for the removed server should still be preserved
+      // サーバーを削除しても、そのコメントは残る。
       expect(updatedContent).toContain('// Server to remove');
     });
 

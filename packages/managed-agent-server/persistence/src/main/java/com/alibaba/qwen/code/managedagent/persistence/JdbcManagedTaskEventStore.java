@@ -45,18 +45,33 @@ import java.util.function.Supplier;
  * discarding one. Output events carry their segment identity in the per-stream ordinal space, and
  * appends keep the ranges continuous and non-overlapping, so a {@code cursor_expired} recovery
  * joins Artifacts and events without duplication.
+ *
+ * listSessionTaskEvents と queryWebShellTaskEvents の基盤となるタスク別の上限付き
+ * イベントジャーナル（#12827 の H3）。生成元は原因となる操作をコミットするトランザクション内で
+ * イベントも書く。タスクごとのシーケンスをイベントストリーム行のロック下でコミット順に採番する
+ * ため、読み取りがコミット途中のイベントを追い越さない。1イベントが論理カーソルの1位置に対応し、
+ * カーソルは永続状態のみを指すので、再起動・投影の再構築・アーカイブ後も識別は保たれる。
+ * 保持下限はタスク別のイベントストリーム行に永続化し、保持イベントが空になっても残す。
+ * 期限切れで削除するのは最古の連続部分のみで、全文がまだアーカイブされて検索可能になる前の出力
+ * イベントを越えないよう可視性のバリアーで下限を制限する。アーカイブ失敗時も情報は失われず、
+ * バックログ上限では次のイベントを黙って捨てず受理を拒否する。出力イベントはストリームごとの順序
+ * 番号でセグメントを識別し、追記時に範囲が連続して重複しないようにする。cursor_expired
+ * から復旧するときは Artifact とイベントを重複なく結合できる。
  */
 @Repository
 public class JdbcManagedTaskEventStore
         implements ManagedTaskEventStore {
-    /** The newest unique references a task view lists; the 101st refuses. */
+    /** The newest unique references a task view lists; the 101st refuses. （タスクビューに表示する最新の重複しない参照。101件目は拒否する。） */
 
-    /** The expiry pass keeps this many retained rows behind every append. */
+    /** The expiry pass keeps this many retained rows behind every append. （各追記後の期限切れ処理で、直近の行をこの件数まで残す。） */
 
     /**
      * Retained rows a task's journal may hold; an append past the bound is a
      * refusal, which is the producer backpressure the contract requires
      * while the barrier pins the floor.
+     *
+     * タスクのジャーナルに保持できる行の上限。これを超える追記は拒否する。バリアーで保持下限が止ま
+     * っている間、契約が要求する生成側への負荷制御となる。
      */
 
     private static final ObjectMapper JSON = new ObjectMapper();
@@ -69,16 +84,23 @@ public class JdbcManagedTaskEventStore
                 Objects.requireNonNull(jdbc.getDataSource(), "dataSource")));
     }
 
-    /** One committed task event, as the journal row holds it. */
+    /** One committed task event, as the journal row holds it. （ジャーナル行に保存されたコミット済みのタスクイベント1件。） */
 
     /**
      * The durable per-task positions: the committed tail, the retention
      * floor and the newest unique artifact references, oldest first.
+     *
+     * タスクごとに永続化する位置情報。コミット済み末尾、保持下限、最新の重複しない Artifact
+     * 参照を持ち、参照は古い順に並べる。
      */
 
-    /** Scoped durable task positions; raw identity delimiters never enter the encoding. */
+    /** Scoped durable task positions; raw identity delimiters never enter the encoding.
+     * スコープ付きの永続的なタスク位置。元の識別子の区切り文字を符号化に持ち込まない。
+     */
 
-    /** Operational positions survive an empty event set and projection rebuilds. */
+    /** Operational positions survive an empty event set and projection rebuilds.
+     * 運用上の位置情報は、イベント集合が空になっても、投影を再構築しても失われない。
+     */
     public CursorPositions positions(String tenantId, String sessionId, String taskId) {
         return jdbc.query("SELECT last_sequence, replay_floor_sequence, artifact_refs_resource_ref"
                         + " FROM ma_event_stream WHERE tenant_id = ? AND session_id = ?"
@@ -116,7 +138,10 @@ public class JdbcManagedTaskEventStore
         });
     }
 
-    /** Segment ends are cursor facts, so expiry cannot make a duplicate segment admissible. */
+    /** Segment ends are cursor facts, so expiry cannot make a duplicate segment admissible.
+     * セグメントの終端はカーソルに関する永続的な事実である。期限切れ処理によって重複セグメントが
+     * 受理可能になることはない。
+     */
     public long appendOutput(String tenantId, String sessionId, String taskId, String text, boolean truncated,
             String captureId, String streamId, Long firstOrdinal, Long endOrdinal, long occurredAt) {
         return transaction(() -> {
@@ -194,7 +219,9 @@ public class JdbcManagedTaskEventStore
         });
     }
 
-    /** Floor movement and prefix deletion share the stream lock and the producer transaction. */
+    /** Floor movement and prefix deletion share the stream lock and the producer transaction.
+     * 保持下限の移動と先頭部分の削除には、同じストリームロックと生成元のトランザクションを使う。
+     */
     public long expireThrough(String tenantId, String sessionId, String taskId, long throughSequence) {
         return transaction(() -> {
             lockStream(tenantId, sessionId, taskId, 0);

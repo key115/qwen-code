@@ -35,6 +35,11 @@ import Yoga, {
 //
 // The trick: if the default export has an ensureYogaLoaded method (= our shim),
 // delegate to it. Otherwise (= real yoga-layout), do nothing.
+// esbuild バンドルに対応する事前読み込みフック。
+// esbuild では yoga-layout を yoga-layout-lazy.ts に置き換え、トップレベルの await を遅延 Promise にする。
+// インポート時に WASM の読み込みだけを始め、レイアウトコードが動く前に ensureYogaLoaded() が完了を待って Yoga の Proxy を用意する。
+// Bun は元のトップレベル await に対応してインポート時点で Yoga を使えるので、何もしない。
+// 既定エクスポートに ensureYogaLoaded がある互換実装なら委譲し、元の yoga-layout なら処理を省く。
 export async function ensureYogaLoaded(): Promise<void> {
   if (typeof (Yoga as any).ensureYogaLoaded === 'function') {
     await (Yoga as any).ensureYogaLoaded();
@@ -57,6 +62,7 @@ import {
 
 // --
 // Edge/Gutter mapping
+// 辺と間隔の値の対応。
 
 const EDGE_MAP: Record<LayoutEdge, Edge> = {
   all: Edge.All,
@@ -78,6 +84,7 @@ const GUTTER_MAP: Record<LayoutGutter, Gutter> = {
 
 // --
 // Yoga adapter
+// Yoga のアダプター。
 
 export class YogaLayoutNode implements LayoutNode {
   readonly yoga: YogaNode;
@@ -87,6 +94,7 @@ export class YogaLayoutNode implements LayoutNode {
   }
 
   // Tree
+  // ツリー
 
   insertChild(child: LayoutNode, index: number): void {
     this.yoga.insertChild((child as YogaLayoutNode).yoga, index);
@@ -106,6 +114,7 @@ export class YogaLayoutNode implements LayoutNode {
   }
 
   // Layout
+  // レイアウト
 
   calculateLayout(width?: number, _height?: number): void {
     this.yoga.calculateLayout(width, undefined, Direction.LTR);
@@ -132,6 +141,7 @@ export class YogaLayoutNode implements LayoutNode {
   }
 
   // Computed layout
+  // 計算済みのレイアウト。
 
   getComputedLeft(): number {
     return this.yoga.getComputedLeft();
@@ -158,6 +168,7 @@ export class YogaLayoutNode implements LayoutNode {
   }
 
   // Style setters
+  // スタイルの設定メソッド。
 
   setWidth(value: number): void {
     this.yoga.setWidth(value);
@@ -315,6 +326,7 @@ export class YogaLayoutNode implements LayoutNode {
   }
 
   // Lifecycle
+  // ライフサイクル
 
   free(): void {
     this.yoga.free();
@@ -330,6 +342,9 @@ export class YogaLayoutNode implements LayoutNode {
 // The TS yoga-layout port is synchronous — no WASM loading, no linear memory
 // growth, so no preload/swap/reset machinery is needed. The Yoga instance is
 // just a plain JS object available at import time.
+// インスタンスの管理。
+// TypeScript に移植した yoga-layout は同期的で、WASM の読み込みも線形メモリの拡大もないため、事前読み込み、入れ替え、リセットの仕組みは要らない。
+// Yoga はインポート時に使える通常の JavaScript オブジェクト。
 
 export function createYogaLayoutNode(): LayoutNode {
   return new YogaLayoutNode(Yoga.Node.create());

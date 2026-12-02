@@ -25,6 +25,8 @@ function truncateKey(key: string): string {
  * Built-in models show the display name only; provider/custom models append the
  * qualified key so the user can disambiguate or copy it.
  */
+// 組み込みモデルは表示名だけを示す。プロバイダーのモデルやカスタムモデルには
+// 修飾済みのキーを添え、識別やコピーをできるようにする。
 function formatModelCell(model: Model): string {
   const name = model.displayName || model.key;
   return name === model.key ? name : `${name} (${truncateKey(model.key)})`;
@@ -43,11 +45,14 @@ function writeErr(line: string): void {
 }
 
 /** Entry point for the open-source `--list-models` route. Provider-agnostic. */
+// オープンソース版の `--list-models` 処理の入口。プロバイダーには依存しない。
 export async function runModelListCommand(
   options: RunModelListOptions,
 ): Promise<void> {
   // Keep --list-models script-friendly: suppress queued UserFeedback emitted
   // during config loading before the process exits.
+  // --list-models をスクリプトから使えるよう、プロセスの終了前に、設定読み込みで
+  // キューに積まれた UserFeedback の出力を抑える。
   coreEvents.on(CoreEvent.UserFeedback, () => {});
 
   try {

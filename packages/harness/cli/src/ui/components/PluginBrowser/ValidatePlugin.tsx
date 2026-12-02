@@ -10,6 +10,7 @@
  *
  * Renders the same structured report used by the CLI and SDK entry points.
  */
+// ローカルのプラグインディレクトリまたはマニフェストファイルを検証し、CLI や SDK の入口と同じ構造のレポートを表示する。
 
 import type React from 'react';
 import { useState, useEffect } from 'react';
@@ -23,17 +24,21 @@ import {
 // ---------------------------------------------------------------------------
 // Props
 // ---------------------------------------------------------------------------
+// プロパティ
 
 export interface ValidatePluginProps {
   /** Path to a plugin directory or plugin.json manifest file. */
+  // プラグインディレクトリまたはマニフェスト plugin.json のパス。
   path?: string;
   /** Called when the user dismisses the view. */
+  // ユーザーが画面を閉じたときに呼ぶ。
   onClose: () => void;
 }
 
 // ---------------------------------------------------------------------------
 // Internal state
 // ---------------------------------------------------------------------------
+// 内部状態
 
 type ValidateState =
   | { status: 'loading' }
@@ -44,6 +49,7 @@ type ValidateState =
 // ---------------------------------------------------------------------------
 // Component
 // ---------------------------------------------------------------------------
+// コンポーネント
 
 export function ValidatePlugin({
   path: inputPath,
@@ -82,6 +88,7 @@ export function ValidatePlugin({
   }, [inputPath]);
 
   // -- No path --
+  // パスが指定されていない場合
   if (state.status === 'no-path') {
     return (
       <Box flexDirection="column" paddingX={1}>
@@ -110,6 +117,7 @@ export function ValidatePlugin({
   }
 
   // -- Error --
+  // エラー
   if (state.status === 'error') {
     return (
       <Box flexDirection="column" paddingX={1}>
@@ -127,6 +135,7 @@ export function ValidatePlugin({
   }
 
   // -- Results --
+  // 検証結果
   const { report } = state;
   const { errorCount, warningCount, componentCount } = report.summary;
 

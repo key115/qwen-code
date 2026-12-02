@@ -1,4 +1,6 @@
 //! Parity check for `hotkey`.
+//!
+//! `hotkey` の動作を参照実装と照合する。
 
 use std::io::{Read, Write};
 use std::time::{Duration, Instant};
@@ -43,6 +45,8 @@ fn main() {
     // 1. Missing pid — daemon's schema validator catches this before the
     //    tool runs; either schema-layer or tool-layer wording is acceptable
     //    as long as `pid` is named in the error.
+    // 1. pid がない場合はツールの実行前にデーモンのスキーマ検証が検出する。
+    // エラー文に `pid` が出れば、スキーマ層とツール層のどちらの文言でもよい。
     let r1 = req(&mut pipe, r#"{"method":"call","name":"hotkey","args":{}}"#);
     let v1: serde_json::Value = serde_json::from_str(r1.trim()).unwrap();
     let e1 = extract_text(&v1);
@@ -53,6 +57,7 @@ fn main() {
     println!("Missing-pid err OK: {e1:?}");
 
     // 2. Missing keys.
+    // 2. keys を省略する。
     let r2 = req(
         &mut pipe,
         r#"{"method":"call","name":"hotkey","args":{"pid":1}}"#,
@@ -66,6 +71,7 @@ fn main() {
     println!("Missing-keys err OK: {e2:?}");
 
     // 3. Real hotkey against Chrome — ctrl+end (scroll to bottom; harmless).
+    // 3. Chrome へ実際に ctrl+end を送る。ページ末尾へのスクロールで、内容は変化しない。
     let lw = req(
         &mut pipe,
         r#"{"method":"call","name":"list_windows","args":{}}"#,

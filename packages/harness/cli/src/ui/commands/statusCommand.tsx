@@ -16,6 +16,7 @@ import { UsageStatusPanel } from '../components/UsageStatusPanel.js';
 import { CLI_VERSION } from '../../generated/git-commit.js';
 
 /** Open the session-only usage/status panel on the given tab. */
+// 現在のセッションの使用量・状態パネルを指定したタブで開く。
 export function openUsageStatusPanel(
   context: CommandContext,
   initialTab: 'usage' | 'status',

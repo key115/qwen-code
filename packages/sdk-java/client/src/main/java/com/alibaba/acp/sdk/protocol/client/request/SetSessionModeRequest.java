@@ -21,6 +21,7 @@ public class SetSessionModeRequest extends Request<SetSessionModeRequestParams> 
         private String modeId;
 
         // Getters and setters
+        // ゲッターとセッター
         public String getSessionId() {
             return sessionId;
         }

@@ -16,6 +16,11 @@ import static org.assertj.core.api.Assertions.assertThat;
  * the GET-operation routes serve. The drift harness also goes red when
  * the DTO records and their schemas drift; what this suite adds is the
  * discriminated cwd instances' conformance to the published contracts.
+ *
+ * 作業ディレクトリ操作の要求と応答の実例を、レビュー済み OpenAPI スキーマで検証する。failed
+ * なら failure_code が必須という条件や、操作を取得する GET ルートの oneOf も対象である。
+ * DTO のレコードとスキーマの不一致は既存の検査でも検出する。このテストでは、種別で区別した実例が
+ * 公開契約に適合することを確認する。
  */
 class ManagedCwdOperationContractShapeTest {
     private static final OpenApiContract CONTRACT = OpenApiContract.load();
@@ -52,6 +57,7 @@ class ManagedCwdOperationContractShapeTest {
                 MAPPER.valueToTree(webFailed))).isEmpty();
 
         // ... and against the oneOf unions the GET routes actually serve.
+        // GET ルートが実際に返す oneOf の各選択肢に対しても確認する。
         assertThat(CONTRACT.validate("/components/schemas/PublicOperation",
                 MAPPER.valueToTree(completed))).isEmpty();
         assertThat(CONTRACT.validate("/components/schemas/PublicOperation",

@@ -71,6 +71,8 @@ describe('isAlternateBufferEnabled', () => {
   // The layout must match the alternate-screen decision in interactiveCli:
   // Ink clips alternate-screen frames to the terminal rows, so the
   // main-screen layout would push the composer below the viewport.
+  // レイアウトは interactiveCli の代替画面の判断と一致する必要があります。
+  // Ink は代替画面のフレームを端末の行数で切り詰めるため、メイン画面用のレイアウトでは入力欄が表示領域より下へ押し出されます。
   it('should return true when config.getUseAlternateBuffer returns true', () => {
     const config = {
       getUseAlternateBuffer: () => true,

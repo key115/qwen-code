@@ -10,6 +10,7 @@ import type { AgentActionResult } from './agentSettings.js';
 import type { AgentSource } from '@qwen-code/core';
 
 /** Canonical display labels for each agent source, shared across CLI and UI. */
+// CLI と UI が共有する、エージェントの取得元ごとの標準表示名。
 export const AGENT_SOURCE_LABELS: Record<AgentSource, string> = {
   'built-in': 'Built-in',
   user: 'User',
@@ -26,6 +27,11 @@ export const AGENT_SOURCE_LABELS: Record<AgentSource, string> = {
  * This function ONLY returns the description of what happened. It is up to the
  * caller to append any interface-specific guidance.
  */
+// エージェントに対する操作のメッセージを組み立てる共通処理。
+// 各スコープとパスの描画方法（太字や淡色など）は呼び出し側で
+// 決められる。
+// この関数が返すのは操作結果の説明だけ。
+// 画面固有の案内は呼び出し側で追記する。
 export function renderAgentActionFeedback(
   result: AgentActionResult,
   formatScope: (label: string, path: string) => string,

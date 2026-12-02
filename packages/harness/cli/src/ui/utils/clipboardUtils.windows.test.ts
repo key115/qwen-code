@@ -15,6 +15,7 @@ import {
 } from './clipboardUtils.js';
 
 // Mock dependencies
+// 依存先をモックに置き換える。
 vi.mock('node:fs/promises');
 vi.mock('@qwen-code/core', async (importOriginal) => {
   const actual =
@@ -48,6 +49,7 @@ describe('saveClipboardImage Windows Path Escaping', () => {
     });
 
     // Mock fs calls to succeed
+    // ファイルシステムの呼び出しが成功するようにモックを設定する。
     vi.mocked(fs.mkdir).mockResolvedValue(undefined);
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     vi.mocked(fs.stat).mockResolvedValue({ size: 100 } as any);
@@ -75,8 +77,10 @@ describe('saveClipboardImage Windows Path Escaping', () => {
 
     // The path C:\User's Files\.gemini-clipboard\clipboard-....png
     // should be escaped in the script as 'C:\User''s Files\...'
+    // スクリプトではパス C:\User's Files\.gemini-clipboard\clipboard-....png 内の引用符を二重にして、'C:\User''s Files\...' の形にエスケープする。
 
     // Check if the script contains the escaped path
+    // スクリプトにエスケープ済みのパスが含まれるか確認する。
     expect(script).toMatch(/'C:\\User''s Files/);
   });
 

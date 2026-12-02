@@ -36,6 +36,9 @@ import type { Key } from '../hooks/useKeypress.js';
 // AskUserDialog only needs state management for tab indices — keyboard
 // tab switching is handled via Dialog context action handlers
 // dispatched through BaseTabDialog's Dialog fallback.
+// タブ番号の状態だけを管理するため、ここでは useTabbedNavigation を使わない。
+// このフックは Tabs のコンテキストと操作ハンドラーを登録し、左右キーや Tab を一覧や Dialog のコンテキストより先に受け取ってしまう。
+// キーボードでのタブ移動は BaseTabDialog のフォールバックを通して Dialog の操作ハンドラーに任せる。
 
 import { RenderInline } from '../utils/InlineMarkdownRenderer.js';
 import { AskUserPreview } from './AskUserPreview.js';
@@ -68,12 +71,15 @@ import {
 // ---------------------------------------------------------------------------
 // AskUser-specific input routing
 // ---------------------------------------------------------------------------
+// AskUser 固有の入力の振り分け
 
 /**
  * Preserve the few keyboard semantics that belong to AskUser rather than the
  * text editor itself. Character editing, cursor rendering, submit, and terminal
  * paste stay owned by TextInput/TextBuffer.
  */
+// AskUser 固有のキー操作だけをここで扱う。
+// 文字の編集、カーソル表示、送信、端末からの貼り付けは TextInput と TextBuffer に任せる。
 function useAskUserInputRouting(
   buffer: TextBuffer,
   isActive: boolean,
@@ -149,10 +155,13 @@ function useAskUserInputRouting(
 
 interface AskUserDialogState {
   /** Answers keyed by question text. */
+  // 質問文をキーに回答を保存する。
   answers: { [questionText: string]: string };
   /** Preview and notes metadata keyed by question text. */
+  // 質問文をキーにプレビューとメモの情報を保存する。
   annotations: { [questionText: string]: QuestionAnnotation };
   /** Preserve choice identity and input drafts independently of answer strings. */
+  // 選択肢を識別する情報と入力途中の文は、回答文字列と個別に保持する。
   choiceStates: Record<string, ChoiceState>;
   isChatFocused: boolean;
   isEditingCustomOption: boolean;
@@ -270,17 +279,21 @@ function askUserDialogReducerLogic(
 /**
  * Props for the AskUserDialog component.
  */
+// AskUserDialog コンポーネントに渡すプロパティ。
 interface AskUserDialogProps {
   getPreferredEditor?: () => EditorType | undefined;
   /**
    * The list of questions to ask the user.
    */
+  // ユーザーに表示する質問の一覧。
   questions: Question[];
   /**
    * Callback fired when the user submits their answers.
    * Returns a map of question text to answer string and, for preview
    * questions, the selected preview and optional notes.
    */
+  // 回答の送信時に呼ぶコールバック。
+  // 質問文と回答の対応を渡し、プレビュー付きの質問では選択したプレビューと任意のメモも渡す。
   onSubmit: (
     answers: { [questionText: string]: string },
     annotations?: { [questionText: string]: QuestionAnnotation },
@@ -288,23 +301,30 @@ interface AskUserDialogProps {
   /**
    * Callback fired when the user cancels the dialog (e.g. via Escape).
    */
+  // Esc などで画面を閉じて回答を取り消したときに呼ぶコールバック。
   onCancel: (feedback?: string) => void;
   /**
    * Optional callback to notify parent when text input is active.
    * Useful for managing global keypress handlers.
    */
+  // テキスト入力が有効になったことを親に通知する任意のコールバック。
+  // 画面全体のキー操作を管理する際に使う。
   onActiveTextInputChange?: (active: boolean) => void;
   /**
    * Width of the dialog.
    */
+  // ダイアログの幅。
   width: number;
   /**
    * Height constraint for scrollable content.
    */
+  // スクロール可能な内容に設ける高さの制限。
   availableHeight?: number;
   /**
    * Custom keyboard shortcut hints (e.g., ["Ctrl+P to edit"])
    */
+  // 呼び出し側で追加するキー操作のヒント。
+  // たとえば「Ctrl+P to edit」。
   extraParts?: string[];
 }
 
@@ -329,6 +349,7 @@ const ReviewView: React.FC<ReviewViewProps> = ({
   const isCancelSelected = selectedAction === 'cancel';
 
   // Handle review confirmation actions through the Confirmation context.
+  // 確認タブでの確定操作は Confirmation のコンテキストで扱う。
   useRegisterKeyboardContext('Confirmation', true);
   useRegisterActionHandlers('Confirmation', {
     'confirm:yes': () => {
@@ -415,6 +436,7 @@ const ReviewView: React.FC<ReviewViewProps> = ({
 };
 
 /** Chat is a separate focus target below the question controls. */
+// チャット入力は質問の操作欄の下に置き、個別にフォーカスを移せるようにする。
 function ChatRow({ focused, number }: { focused: boolean; number?: number }) {
   return (
     <Box flexDirection="column" marginTop={1}>
@@ -443,6 +465,8 @@ function useBlockQuestionTabs(active: boolean) {
 
 interface ChoiceState {
   /** Option indices; options.length denotes the custom response. */
+  // 選択肢を表すインデックス。
+  // options.length は自由記入の選択肢を指す。
   selected: number[];
   text: string;
 }
@@ -460,6 +484,7 @@ function choiceAnswer(question: Question, state: ChoiceState): string {
 }
 
 /** Ordinary questions share an input row, while confirmation remains mode-specific. */
+// 通常の質問では入力欄を共用し、回答を確定する手順は選択方式ごとに扱う。
 function ChoiceQuestionView({
   question,
   state,
@@ -533,6 +558,7 @@ function ChoiceQuestionView({
     items,
     onSelect: (index) => {
       // Enter in a multi-select input edits the selection, not the question step.
+      // 複数選択の入力欄で Enter を押すと、選択内容を編集し、次の質問には進まない。
       if (multi && index === customIndex) return;
       select(index);
     },
@@ -617,6 +643,8 @@ function ChoiceQuestionView({
       if (key.ctrl || key.alt || !/^[1-9]$/.test(key.sequence)) return false;
       const index = Number(key.sequence) - 1;
       // Chat is numbered customIndex + 2; the multi-select Submit row has no number.
+      // チャットの番号は customIndex + 2。
+      // 複数選択の送信行に番号は付けない。
       if (index === customIndex + 1) {
         onChat();
         return true;
@@ -761,8 +789,10 @@ function ChoiceQuestionView({
 }
 
 // ============== Preview Question View (single-select) ==============
+// プレビュー付きの質問画面（単一選択）
 
 /** A single-select question that has at least one option preview. */
+// 少なくとも1つの選択肢にプレビューがある単一選択の質問。
 function isPreviewQuestion(question: Question): boolean {
   return !question.multiSelect && question.options.some((o) => o.preview);
 }
@@ -784,6 +814,8 @@ interface PreviewQuestionViewProps {
 type PreviewSelection = { type: 'option'; index: number } | { type: 'chat' };
 
 /** Preview options share a width; navigation never commits an answer. */
+// プレビューの幅は全選択肢でそろえる。
+// 選択肢を移動しただけでは回答を確定しない。
 const PreviewQuestionView: React.FC<PreviewQuestionViewProps> = ({
   question,
   getPreferredEditor,
@@ -814,6 +846,7 @@ const PreviewQuestionView: React.FC<PreviewQuestionViewProps> = ({
   );
   const previewWidth = Math.max(5, availableWidth - leftWidth - 4);
   // This budget depends on terminal geometry, not the controls area's height.
+  // ここで使える大きさは操作欄の高さを参照せず、端末の寸法から求める。
   const previewMaxLines = Math.max(
     1,
     Math.min(
@@ -841,6 +874,7 @@ const PreviewQuestionView: React.FC<PreviewQuestionViewProps> = ({
   }, [notesValue, onNotesChange]);
 
   // Escape leaves the notes editor without erasing the draft.
+  // Esc を押すと入力途中のメモを残して編集を終える。
   useAskUserInputRouting(notesInput, isEditingNotes, false);
   useRegisterActionHandlers(
     'Dialog',
@@ -907,6 +941,7 @@ const PreviewQuestionView: React.FC<PreviewQuestionViewProps> = ({
     enableNumericSelection: !isChatFocused,
   });
   // Keep parent tab navigation active while Chat is focused.
+  // チャットにフォーカスがある間も、親画面のタブ移動を有効にしておく。
   useRegisterFallbackHandler(
     'Select',
     (key) => {
@@ -1010,6 +1045,8 @@ export const AskUserDialog: React.FC<AskUserDialogProps> = ({
   // renders inside the controls area whose height feeds back into that value,
   // creating a loop (dialog size → controls height → availableTerminalHeight
   // → dialog size) that trips React's "Maximum update depth exceeded" guard.
+  // UIStateContext.availableTerminalHeight を代替の高さに使わない。
+  // この画面が描かれる操作欄の高さはその値に影響するため、画面の大きさを変えるたびに操作欄と利用可能な高さが変わり、React の更新回数の上限に達してしまう。
   const availableHeight = availableHeightProp;
 
   const [state, dispatch] = useReducer(askUserDialogReducerLogic, initialState);
@@ -1028,7 +1065,8 @@ export const AskUserDialog: React.FC<AskUserDialogProps> = ({
 
   // Subtract BaseTabDialog chrome (tab bar + separator + footer margin + footer)
   // so child views receive only the height available for their content.
-  const TAB_DIALOG_CHROME = showReviewTab ? 4 : 3; // with tabs: tab bar(1) + separator(1) + footer margin(1) + footer(1); without tabs: title(1) + separator(1) + footer(1)
+  // 子の画面に本文が使える高さだけを渡すため、BaseTabDialog のタブ、区切り、フッター前の余白、フッターが使う行を引く。
+  const TAB_DIALOG_CHROME = showReviewTab ? 4 : 3; // with tabs: tab bar(1) + separator(1) + footer margin(1) + footer(1); without tabs: title(1) + separator(1) + footer(1)（タブありではタブ、区切り、フッター前の余白、フッターに各1行を使う。タブなしでは見出し、区切り、フッターに各1行を使う。）
   const contentAvailableHeight =
     availableHeight !== undefined
       ? Math.max(1, availableHeight - TAB_DIALOG_CHROME)
@@ -1037,6 +1075,8 @@ export const AskUserDialog: React.FC<AskUserDialogProps> = ({
 
   // BaseTabDialog handles keyboard navigation with clamped endpoints.
   // goToNextTab (clamping, no wrap) is only used for auto-advance on answer.
+  // キーによるタブ移動は、両端で止まる BaseTabDialog の処理に任せる。
+  // 回答後に自動で次のタブに進むときだけ goToNextTab を使い、末尾から先頭へは戻さない。
   const [currentIndex, setCurrentIndex] = useState(0);
 
   const goToNextTab = useCallback(() => {
@@ -1170,6 +1210,8 @@ export const AskUserDialog: React.FC<AskUserDialogProps> = ({
   // ─── BaseTabDialog tabs ───
   // Multiple questions or any multi-select: question tabs + Review tab.
   // A single ordinary or preview single-select shows only the title.
+  // 複数の質問か複数選択の質問がある場合は、質問ごとのタブと確認タブを作る。
+  // 通常の単一選択、またはプレビュー付き単一選択が1問だけの場合は、見出しだけを表示する。
   const dialogTabs = useMemo((): TabItem[] => {
     if (!showReviewTab) return [];
     const questionTabs: TabItem[] = questions.map((q, i) => ({
@@ -1200,6 +1242,8 @@ export const AskUserDialog: React.FC<AskUserDialogProps> = ({
   // BTD auto-adds "Tab/←→ switch" (order 10) and "Esc back" (order 100)
   // via its internal tabNavHints and onClose handler, so we only supply
   // context-specific action hints here.
+  // BaseTabDialog が自動生成するフッターのヒントを補う。
+  // Tab または左右キーによる移動（順序10）と Esc で戻る操作（順序100）は内部の tabNavHints と onClose で加わるので、ここでは状況に応じた操作だけを追加する。
   const dynamicExtraHints = useMemo((): ShortcutHint[] => {
     const hints: ShortcutHint[] = [];
 
@@ -1229,12 +1273,14 @@ export const AskUserDialog: React.FC<AskUserDialogProps> = ({
       }
 
       // When there's no review tab and not editing, show ↑↓ navigate
+      // 確認タブがなく編集中でもないときは、上下キーで移動できることを表示する。
       if (!showReviewTab && !isEditingCustomOption) {
         hints.push({ label: SHORTCUT_HINTS.NAVIGATE, order: 20 });
       }
     }
 
     // Append caller-provided custom hint strings
+    // 呼び出し側が指定した操作ヒントを末尾に追加する。
     if (extraParts) {
       extraParts.forEach((part, i) => {
         hints.push({ label: part, order: 50 + i });
@@ -1252,6 +1298,7 @@ export const AskUserDialog: React.FC<AskUserDialogProps> = ({
 
   // Quit handler: Ctrl+C cancels the dialog (side-effect) but returns false
   // to let the event bubble to AppContainer's interrupt counter.
+  // Ctrl+C でダイアログを閉じた後に false を返し、割り込み回数を数える AppContainer にもイベントを伝える。
   const quitHandlers = useMemo(
     () => ({
       'app:interrupt': () => {
@@ -1267,6 +1314,7 @@ export const AskUserDialog: React.FC<AskUserDialogProps> = ({
   useRegisterActionHandlers('Global', quitHandlers, !submitted);
 
   // Content to render inside BaseTabDialog
+  // BaseTabDialog の内側に描画する内容
   const themeRevision = useThemeRevision();
   const dialogContent = useMemo(() => {
     void themeRevision;
@@ -1284,6 +1332,7 @@ export const AskUserDialog: React.FC<AskUserDialogProps> = ({
     if (!currentQuestion) return null;
 
     // Adjust width for content area padding (BaseTabDialog adds paddingX=1)
+    // BaseTabDialog が左右に1桁ずつ余白を付けるため、本文に渡す幅を調整する。
     const contentWidth = width - 2;
 
     if (isPreviewQuestion(currentQuestion)) {

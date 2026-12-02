@@ -31,6 +31,7 @@ describe('checkForUpdates', () => {
     vi.useFakeTimers();
     vi.resetAllMocks();
     // Clear DEV environment variable before each test
+    // 各テストの前に DEV 環境変数を消去する。
     delete process.env['DEV'];
 
     mockSettings = {

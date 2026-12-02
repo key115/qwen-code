@@ -19,6 +19,10 @@ import java.util.UUID;
  * The cross-instance stream wake-up reads every locally followed Session's
  * public event tail in one batched query; it must name each Session by tenant
  * and Session together and never return a Session it was not asked for.
+ *
+ * インスタンス間のストリーム起床処理は、ローカルで購読している全セッションの公開イベントの末尾を
+ * 1回の一括クエリで取得する。各セッションはテナントとセッションの組で指定し、要求されていない
+ * セッションを返してはならない。
  */
 class ManagedEventTailsTest {
     private ManagedEventTailsFixture fixture;

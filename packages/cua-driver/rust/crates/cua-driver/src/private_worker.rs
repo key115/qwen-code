@@ -3,6 +3,11 @@
 //! This is intentionally not a CLI product surface. A trusted SDK host starts
 //! it directly and owns the inherited stdin/stdout channel for the lifetime of
 //! one runtime generation.
+//!
+//! プロセスを分離して SDK ランタイムを起動する非公開のエントリーポイント。
+//!
+//! 意図的に製品の CLI として公開していない。信頼された SDK ホストが直接起動し、
+//! 一つのランタイム世代が存続する間、継承された標準入力と標準出力のチャネルを所有する。
 
 use cua_driver_sdk::worker::{
     ActionCompletion, ChannelRequest, ChannelResponse, WorkerInitialization,

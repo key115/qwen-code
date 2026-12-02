@@ -75,12 +75,19 @@ describe('token plan provider', () => {
       contextWindowSize: 262144,
     });
     // Plus/2.5 variants are genuinely multimodal and stay that way.
+    //
+    // 日本語
+    // Plus と 2.5 の各モデルは実際にマルチモーダルに対応し、その扱いを維持します。
     expect(
       template.find((model) => model.id === 'qwen3.6-plus')?.generationConfig
         ?.modalities,
     ).toEqual({ image: true, video: true });
     // qwen3.8-max is hybrid on Token Plan: it can be turned off and takes
     // the full effort ladder up to max.
+    //
+    // 日本語
+    // Token Plan の qwen3.8-max は思考の有無を選べます。オフにできるほか、
+    // max までのすべての推論レベルを指定できます。
     const qwen38Max = template.find((model) => model.id === 'qwen3.8-max');
     expect(qwen38Max?.generationConfig).toEqual({
       contextWindowSize: 1000000,
@@ -93,6 +100,9 @@ describe('token plan provider', () => {
       disableField: 'reasoning_effort',
     });
     // qwen4-max takes the native three-tier ladder with default high.
+    //
+    // 日本語
+    // qwen4-max はモデル固有の3段階を受け付け、既定は high です。
     const qwen4Max = template.find((model) => model.id === 'qwen4-max');
     expect(qwen4Max?.capabilities?.reasoning).toEqual({
       thinking: true,
@@ -109,12 +119,18 @@ describe('token plan provider', () => {
         ?.generationConfig?.modalities,
     ).toEqual({ image: true });
     // glm-5.3 and MiniMax-M2.5 reject enable_thinking: false.
+    //
+    // 日本語
+    // glm-5.3 と MiniMax-M2.5 は enable_thinking: false を拒否します。
     for (const id of ['glm-5.3', 'MiniMax-M2.5']) {
       const model = template.find((entry) => entry.id === id);
       expect(model?.generationConfig?.thinkingMandatory).toBe(true);
       expect(model?.capabilities?.reasoning?.canDisable).toBe(false);
     }
     // glm-5.2 is hybrid: declaring the enable_thinking switch lets Off ship.
+    //
+    // 日本語
+    // glm-5.2 は思考の有無を選べます。enable_thinking の切り替えを宣言すると、オフの指定をリクエストに含められます。
     expect(
       template.find((model) => model.id === 'glm-5.2')?.capabilities?.reasoning,
     ).toEqual({

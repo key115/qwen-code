@@ -48,6 +48,8 @@ async function parse(command: string): Promise<void> {
 
 // Real stdout invokes the write callback once the chunk is flushed, and `emit`
 // waits for it, so a faithful stub has to invoke it too.
+// 実際の標準出力はデータを送り出した後に書き込みのコールバックを呼び、emit はその完了を待つ。
+// テスト用の代替実装も同じタイミングでコールバックを呼ぶ必要がある。
 function stubWrite(): typeof process.stdout.write {
   return ((
     _chunk: unknown,
@@ -233,6 +235,7 @@ describe('board CLI', () => {
     await new Promise((resolve) => setImmediate(resolve));
     // `parseArguments` calls process.exit once this resolves, so it must not
     // resolve while a pipe write is still queued.
+    // この処理が完了すると parseArguments が process.exit を呼ぶため、パイプへの書き込みがキューに残っている間は完了させない。
     expect(settled).toBe(false);
     expect(flush).toBeDefined();
 
@@ -250,6 +253,7 @@ describe('board CLI', () => {
     ) => {
       // Real stdout reports a closed reader to the callback and then re-emits
       // it on the stream.
+      // 実際の標準出力では、読み手が閉じたことをコールバックに伝えた後、同じエラーがストリームでも通知される。
       cb?.(epipe);
       process.stdout.emit('error', epipe);
       return false;

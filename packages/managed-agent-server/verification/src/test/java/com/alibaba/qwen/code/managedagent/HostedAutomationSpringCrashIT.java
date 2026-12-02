@@ -48,6 +48,11 @@ import static org.assertj.core.api.Assertions.assertThat;
 // the IT kills it with a POSIX signal mid-fire. This class starts with the
 // fixture plumbing and the first crash window; the remaining windows land
 // on top of the same lifecycle.
+// FG11c スライス 2（#14446）。自動処理ドメインについて Spring 側の異常終了を検証する。
+// スキャナーとそのリースは Spring が管理するため、コントロールプレーンを別 JVM の
+// HostedAutomationCrashFixtureMain で動かし、統合テストから発火中に POSIX シグナルで停止させる。
+// このクラスではフィクスチャーの準備と最初の異常終了区間を扱い、残りの区間でも同じ起動・終了の仕組み
+// を使う。
 class HostedAutomationSpringCrashIT {
     private static final String MODEL = "fg11c2-model";
     private static final String TOKEN = "fg11-harness-token";
@@ -96,6 +101,8 @@ class HostedAutomationSpringCrashIT {
         }
         // Drop the owned database only after the children are gone: an open
         // pooled connection would hold the metadata lock DROP DATABASE needs.
+        // 所有するデータベースを削除するのは子プロセスの終了後に限る。プールの接続が開いたままだと、
+        // DROP DATABASE に必要なメタデータロックが保持されるためである。
         if (isolated != null) {
             isolated.close();
             isolated = null;
@@ -129,6 +136,8 @@ class HostedAutomationSpringCrashIT {
         // The control plane drives one scanner tick: with no definition
         // armed the tick must succeed and leave the ledger empty, which is
         // the baseline every crash case is measured against.
+        // コントロールプレーンがスキャナーを一度実行する。有効な定義がセットされていなければ処理が成功
+        // し、台帳は空のままになる。これが全異常終了ケースの比較基準である。
         control("scan", "");
         assertThat(occurrences(tenant)).as("no definition, no occurrence")
                 .isZero();
@@ -167,6 +176,7 @@ class HostedAutomationSpringCrashIT {
         if (fixtureDatabaseUrl == null) {
             // Cases that do not need a private database share the one the
             // pass provided.
+            // 専用データベースが不要なケースは、実行用に用意したデータベースを共有する。
             fixtureDatabaseUrl = required("mysql.url");
         }
         Path log = root.resolve("fixture.log");
@@ -424,6 +434,7 @@ class HostedAutomationSpringCrashIT {
                 .path("id").asText();
         assertThat(definition).startsWith("asch_");
         // One scanner tick must open a slot for the every-minute definition.
+        // 一度のスキャナー巡回で毎分実行の定義に対する予定を一つ開く必要がある。
         control("scan", "");
         await("occurrence for the definition", 120, () -> {
             Integer count = jdbc.queryForObject(
@@ -463,6 +474,8 @@ class HostedAutomationSpringCrashIT {
             } catch (Exception parked) {
                 // The scanner thread is parked on the watermark row; the
                 // kill ends it, so the control answer never arrives.
+                // スキャナースレッドはウォーターマーク行を待っている。その状態で停止させるため制御要求への
+                // 応答は届かない。
             }
         });
     }
@@ -502,6 +515,7 @@ class HostedAutomationSpringCrashIT {
         await("the watermark advance reached the hold", 60,
                 () -> watermarkReached() ? true : null);
         // The answer landed; the covered marker has not moved yet.
+        // 応答は届いたが、処理済み範囲を示す印はまだ進んでいない。
         killFixture();
         startFixture(root, tenantName);
         await("the watermark catches up without a second fire", 240, () -> {
@@ -522,12 +536,16 @@ class HostedAutomationSpringCrashIT {
                 .isEqualTo(1);
         // The kill also drops the Harness's Session connection, so the
         // wake turn may be aborted before its model call; no Turn is asserted.
+        // プロセスの停止で Harness の Session 接続も切れるため、ウェイクのターンがモデル呼び出し前に中断
+        // される可能性がある。Turn についてはアサーションを設けない。
         assertThat(occurrenceOutcome(definition)).isEqualTo("fired");
     }
 
     private String freshDatabaseUrl() {
         // The owned database is created through an admin connection and
         // dropped on close; the Hosted lane creates only its own catalog.
+        // 管理用の接続でテスト専用のデータベースを作成し、終了時に削除する。Hosted のテスト経路は自身の
+        // カタログだけを作成する。
         isolated = new IsolatedManagedSchemaMySqlTestDatabase();
         fixtureDatabaseUrl = isolated.url();
         return fixtureDatabaseUrl;
@@ -574,6 +592,7 @@ class HostedAutomationSpringCrashIT {
         assertThat(occurrenceOutcome(definition)).isEqualTo("firing");
         // Kill Spring with the answer in flight: the occurrence is committed,
         // the answer never lands.
+        // 応答の配送中に Spring を停止する。発生予定はコミット済みだが、応答は届かない。
         killFixture();
         startFixture(root, tenantName);
         await("one run chain for the re-driven slot", 240, () -> {
@@ -595,6 +614,8 @@ class HostedAutomationSpringCrashIT {
         // The kill also drops the Harness's Session connection, so the wake
         // turn may be aborted before its model call. This case owns the
         // committed run and its accepted input, not a Turn count.
+        // プロセスの停止で Harness の Session 接続も切れ、モデル呼び出し前にウェイクのターンが中止され
+        // 得る。このケースではコミット済みの実行と受け入れ済み入力を確認し、Turn の数は検査しない。
     }
 
     private boolean fireReached() {
@@ -666,6 +687,8 @@ class HostedAutomationSpringCrashIT {
                 tenant, schedule);
         // The waiters poll this helper before the slot row exists, so an
         // absent row must read as a value they can compare, not a throw.
+        // 待機処理は予定の行が作成される前からこのヘルパーをポーリングする。行がなければ例外ではなく、
+        // 呼び出し元が比較できる値を返す。
         return outcomes.isEmpty() ? "absent" : outcomes.get(0);
     }
 
@@ -692,6 +715,9 @@ class HostedAutomationSpringCrashIT {
         // The store is the primary child's. The second child binds no
         // internal listener (port 0) and points its store base URL at the
         // primary, or the Harness rejects every load with a store mismatch.
+        // ストアはプライマリの子プロセスが提供する。二つ目の子は内部リスナーを公開せず（ポート 0）、
+        // ストアのベース URL をプライマリに合わせる。そうしないと Harness はストアの不一致としてすべての
+        // ロードを拒否する。
         Child second = startChild(rootB, tenantName, 0, reservePort(),
                 reservePort(), fixtureInternalPort);
         try {
@@ -701,6 +727,8 @@ class HostedAutomationSpringCrashIT {
                     202).path("id").asText();
             // Two scanners, one due slot: the first claims it, and the
             // second's tick must leave the ledger alone.
+            // スキャナーは二つで期日を迎えた予定は一つ。最初のスキャナーが取得したら、二番目の巡回は台帳を
+            // 変更してはいけない。
             control("scan", "");
             controlAt(second.controlUrl(), "scan", "");
             await("one occurrence and one run chain", 180, () -> {
@@ -752,6 +780,8 @@ class HostedAutomationSpringCrashIT {
                 session)) ? true : null);
         // The automation verbs load the Session on the Harness, never create
         // it, so the Session runs one Turn first.
+        // 自動処理の操作は Harness 上で Session をロードするだけで新規作成しないため、先に Session で
+        // Turn を一度実行する。
         apiRequest("POST", "/v1/agents/sessions/" + session + "/events",
                 Map.of("type", "agent.session.input.message", "input",
                         List.of(Map.of("type", "input_text", "text",

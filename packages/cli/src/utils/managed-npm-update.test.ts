@@ -82,6 +82,13 @@ function vendoredRipgrepDir(prefix: string): string {
 // ships rg.exe instead of rg and must not fail activation, and COPYING is the
 // non-directory entry the real tree carries beside the platform directories —
 // so the heal tries `COPYING/rg` and has to swallow that failure too.
+//
+// 日本語
+// 公開済みの tarball と同じ構成にする。pnpm pack は `bin` 以外のファイルのモードを
+// 0644 にそろえる。同梱の ripgrep バイナリーも対象（#12668）。
+// win32 ディレクトリには rg ではなく rg.exe が入り、有効化の失敗を起こしてはいけない。
+// COPYING は、実際の構成でも各プラットフォームのディレクトリと並ぶ通常のファイル。
+// 復旧処理は `COPYING/rg` も試すので、その失敗も許容する必要がある。
 function writeVendoredRipgrep(prefix: string): string {
   const ripgrepDir = vendoredRipgrepDir(prefix);
   for (const platform of ['x64-linux', 'arm64-darwin', 'x64-win32']) {
@@ -101,6 +108,12 @@ function writeVendoredRipgrep(prefix: string): string {
 // file, so the exec-bit assertion is only meaningful on the POSIX installs
 // this heals. Guarding the assertion rather than the case keeps the win32
 // fixture above — the only coverage of the ENOENT swallow — running everywhere.
+//
+// 日本語
+// Windows に POSIX のモードビットはなく、書き込み可能な通常ファイルのモードを stat は 0o666 と報告する。
+// そのため、実行ビットの検証は、この処理が復旧する POSIX のインストール環境でのみ意味がある。
+// テストケース全体ではなく検証だけを条件付きにし、ENOENT の無視を検証する唯一の
+// 上の win32 のテストデータはすべての環境で実行する。
 function expectExecBit(filePath: string): void {
   if (process.platform !== 'win32') {
     expect(fs.statSync(filePath).mode & 0o111).not.toBe(0);
@@ -109,6 +122,10 @@ function expectExecBit(filePath: string): void {
 
 // Rewind an activated payload to the state a build without the heal leaves it
 // in, so the heal of an already-adopted version directory is observable.
+//
+// 日本語
+// 有効化済みの配布ファイルを、復旧処理のないビルドが作る状態に戻す。
+// これで採用済みのバージョンディレクトリが復旧されることを確認できる。
 function clearVendoredRipgrepExecBits(prefix: string): void {
   for (const binary of ['x64-linux/rg', 'arm64-darwin/rg']) {
     fs.chmodSync(path.join(vendoredRipgrepDir(prefix), binary), 0o644);
@@ -318,12 +335,22 @@ describe('managed npm update', () => {
       // force a failure here, needing neither a read-only mount nor a non-root
       // uid, so it behaves the same on a laptop and on CI. Skipped on win32
       // because creating a symlink there needs a privilege tests do not have.
+      //
+      // 日本語
+      // 自身を参照するシンボリックリンクは chmod を ELOOP で失敗させる。
+      // 読み取り専用のマウントも root 以外の UID も必要とせず、ローカル環境と CI で
+      // 同じように失敗を再現できる。win32 では
+      // テストにない特権がシンボリックリンクの作成に必要なので、スキップする。
       const looped = path.join(stagedRipgrep, 'x64-linux', 'rg');
       fs.rmSync(looped);
       fs.symlinkSync('rg', looped);
 
       // A binary that cannot be chmod'ed must not turn into a failed
       // self-update: a non-zero worker exit is reported as `update-failed`.
+      //
+      // 日本語
+      // chmod できないバイナリーがあっても、自動更新を失敗として扱わない。
+      // 更新ワーカーが 0 以外で終了すると `update-failed` として報告されるため。
       await expect(
         activateManagedNpmUpdate(update, '2.0.0', bootstrap),
       ).resolves.toBeUndefined();
@@ -337,6 +364,9 @@ describe('managed npm update', () => {
         ),
       ).toMatchObject({ version: '2.0.0' });
       // The failure does not abort the loop: the remaining binaries heal.
+      //
+      // 日本語
+      // エラーでループは中断されず、残りのバイナリーも復旧する。
       const activatedRipgrep = vendoredRipgrepDir(update.versionDir);
       expectExecBit(path.join(activatedRipgrep, 'arm64-darwin', 'rg'));
     },
@@ -358,6 +388,11 @@ describe('managed npm update', () => {
     // The freshly healed staging tree is discarded, so the surviving payload
     // has to be healed in its place — otherwise the pointer keeps naming a
     // 0644 tree and no further update fires for this version.
+    //
+    // 日本語
+    // 復旧済みのステージングツリーは破棄されるため、残る配布ファイルをその場で
+    // 復旧する必要がある。そうしないとポインターが引き続き
+    // モード 0644 のツリーを参照し、このバージョンに対する次の更新も実行されない。
     expect(staged.versionDir).toBe(adopted.versionDir);
     expect(fs.existsSync(staged.stagingDir)).toBe(false);
     expect(
@@ -386,6 +421,10 @@ describe('managed npm update', () => {
 
     // The pointer stays on 3.0.0 and that directory is what the launcher runs,
     // so it is the one that has to come out healed.
+    //
+    // 日本語
+    // ポインターは 3.0.0 を指したままで、ランチャーはそのディレクトリから起動する。
+    // したがって、そのディレクトリを復旧する必要がある。
     expect(
       JSON.parse(
         fs.readFileSync(path.join(older.launcherRoot, 'active.json'), 'utf8'),
@@ -745,6 +784,10 @@ describe('global npm configuration', () => {
   it('resolves it with real npm when npm refuses to print the path', () => {
     // npm will not print a value that looks like a secret, and a UUID in the
     // global prefix is enough to trip its redaction.
+    //
+    // 日本語
+    // npm は秘密情報に見える値を表示しない。グローバルプレフィックスに
+    // UUID が含まれるだけで伏せ字の対象になる。
     for (const key of Object.keys(process.env)) {
       if (/^npm_config_(globalconfig|prefix|userconfig)$/i.test(key)) {
         vi.stubEnv(key, undefined);
@@ -755,6 +798,9 @@ describe('global npm configuration', () => {
     fs.mkdirSync(prefix);
     vi.stubEnv('NPM_CONFIG_PREFIX', prefix);
     // A developer's ~/.npmrc must not decide the global configuration here.
+    //
+    // 日本語
+    // 開発者の ~/.npmrc がこのテストのグローバル設定を決めてはいけない。
     vi.stubEnv('NPM_CONFIG_USERCONFIG', path.join(root, 'npmrc'));
 
     const update = prepareManagedNpmUpdate(

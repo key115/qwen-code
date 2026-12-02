@@ -134,6 +134,7 @@ final class AgentMessageProjection {
         List<Object> arguments = new ArrayList<>(List.of(tenantId, sessionId));
         selected.forEach(item -> arguments.add(item.id()));
         // Bodies are fetched only after the metadata-only lookahead has selected a bounded page.
+        // メタデータだけを先読みして上限内のページを選んだ後で、初めて本文を取得する。
         List<ItemRecord> rows = List.copyOf(jdbc.query(
                 "SELECT " + ManagedSchemaProjection.MESSAGE.columns() + " FROM ma_message WHERE tenant_id = ?"
                         + " AND session_id = ? AND item_id IN (" + AgentStoreRows.placeholders(selected.size())
@@ -229,7 +230,7 @@ final class AgentMessageProjection {
 
     record EventSize(long sequence, long bytes) {}
 
-    /** The message projection coverage of each Session, in one read. */
+    /** The message projection coverage of each Session, in one read. （各 Session のメッセージ投影が反映済みの範囲を1回の読み取りで求める。） */
     Map<String, Long> findMessageCoveredSequences(String tenantId,
             List<String> sessionIds) {
         if (sessionIds.isEmpty()) {
@@ -287,7 +288,9 @@ final class AgentMessageProjection {
                 limit);
     }
 
-    /** Advances only through readable message coverage, retaining active-Turn evidence. */
+    /** Advances only through readable message coverage, retaining active-Turn evidence.
+     * 実行中の Turn の証拠を保持し、読み取り可能なメッセージ投影の範囲内でのみ下限を進める。
+     */
     ReplayWindow advanceReplayFloor(String tenantId, String sessionId,
             long floorSequence) {
         storeRows.requireSessionForUpdate(tenantId, sessionId);
@@ -361,6 +364,9 @@ final class AgentMessageProjection {
                 // the session row lock this method already holds, so no
                 // missing sequence can still appear. Skipping ahead once
                 // beats throwing on every scan and wedging the projection.
+                // シーケンスの欠番は恒久的である。appendEvent はこのメソッドがすでに保持する Session
+                // 行ロックの下で番号を割り当てるので、後から欠番が埋まることはない。一度だけ先へ進め、
+                // 走査のたびに例外を出して投影が止まるのを避ける。
                 AgentStoreRows.LOG.error("Message projection skips a permanent event gap"
                                 + " tenant={} session={} missingSequences={}-{}"
                                 + " nextEvent={}",
@@ -380,6 +386,14 @@ final class AgentMessageProjection {
                 // here. The remaining guards mirror settleTurnItems (never
                 // re-settle a completed item, never push last_sequence
                 // backwards).
+                // 飛ばした範囲に Turn の終端イベントが含まれていた可能性がある。その確定処理だけが項目を
+                // in_progress から進めるので、該当する項目を永久に取り残さないようここで確定する。
+                // ただし対象は終了を証明できる Turn だけである。終端イベントがジャーナルにあれば、その実体化
+                // ですでに確定しているため、この検査は何もしない。それ以外は行がもう稼働中でないことを
+                // 要する。recordHarnessEvents は終端イベントの追記と同じトランザクションで行を更新するので、
+                // 行が稼働中なら終端イベントがまだ届き得る。その Turn は自身のイベントか復旧時の
+                // turn.failed で確定し、ここでは確定しない。残りの条件は settleTurnItems と同じで、
+                // 完了済み項目を再確定せず、last_sequence を戻さない。
                 jdbc.update("UPDATE ma_message SET item_status ="
                                 + " 'failed', last_sequence = CASE WHEN"
                                 + " last_sequence < ? THEN ? ELSE"
@@ -606,6 +620,11 @@ final class AgentMessageProjection {
      * workflowLaunchSummaryText} in hosted-workflow-turn.ts), so both projections of the turn
      * agree. The block itself is never given a text key — the daemon parser requires its closed key
      * set.
+     *
+     * ワークフローの子の最初の Turn は workflow_launch ブロックを1つだけ持ち、テキストを含まない
+     * （#13803 K1）。メッセージにはデーモンのジャーナルと同じ起動用の固定値を記す
+     * （hosted-workflow-turn.ts の workflowLaunchSummaryText）。これで両方の投影が一致する。
+     * デーモンのパーサーが認めるキーは固定されているため、ブロック自体には text キーを加えない。
      */
     static String workflowLaunchSummary(Map<String, Object> block) {
         if (!"workflow_launch".equals(block.get("type"))
@@ -635,6 +654,9 @@ final class AgentMessageProjection {
         // last_sequence, whatever events sit between the two deltas — an
         // announcement row must not split an assistant message in two
         // (#13300 R3-3, symmetric with the write-side identity lookup).
+        // 同じ系列の直前の Part は、2つの差分の間にどのイベントがあっても last_sequence が最大のもので
+        // ある。通知行でアシスタントのメッセージを分割しない（#13300 R3-3。書き込み側の識別子検索と
+        // 対称）。
         List<ItemPartRecord> parts = projectedParts.computeIfAbsent(itemId,
                 key -> new ArrayList<>(partsForItem(event.tenantId(), event.sessionId(), key)));
         String partId = event.contentPartId() != null ? event.contentPartId() : parts.stream()
@@ -652,6 +674,8 @@ final class AgentMessageProjection {
         String sourceStatus = string(event.data().get("status"));
         // Protocol tokens must fold with Locale.ROOT: under a tr_TR default
         // locale "FAILED" becomes "faıled" and misses these arms.
+        // プロトコルトークンの大文字・小文字の正規化には Locale.ROOT を使う。既定ロケールが tr_TR
+        // だと「FAILED」が「faıled」になり、この分岐に一致しない。
         String status = switch (sourceStatus == null ? ""
                 : sourceStatus.toLowerCase(Locale.ROOT)) {
             case "completed", "success" -> "completed";
@@ -794,6 +818,8 @@ final class AgentMessageProjection {
                 String digest = WorkspaceEvidenceResources.digest(bytes);
                 // The body resource id keeps its minted hash component: it is a
                 // bounded content identity, not an index key.
+                // 本文リソース ID には発行時のハッシュ部分を残す。これは長さを制限したコンテンツの識別情報
+                // で、索引キーではない。
                 String ownerHash = ManagedSchemaKeys.key(
                         ManagedSessionStore.sessionScopeKey(tenantId, sessionId), item);
                 String id = "message:" + ownerHash + ":" + revision + ":" + digest;
@@ -842,6 +868,9 @@ final class AgentMessageProjection {
                 // The minted id embeds this Session's scope hash, so the same id
                 // under another scope means the immutable row was moved: the raw
                 // unique key no longer conflicts, but the identity still differs.
+                // 発行した ID はこの Session のスコープのハッシュを含む。別のスコープで同じ ID が見つかっ
+                // たら、不変のはずの行が移動したことになる。元の一意キーでは競合しなくなっても、識別情報は
+                // 一致しない。
                 Integer foreign = jdbc.queryForObject(
                         "SELECT COUNT(*) FROM ma_resource WHERE resource_id = ?"
                                 + " AND (tenant_id <> ? OR session_id <> ?)",

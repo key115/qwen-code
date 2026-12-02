@@ -11,6 +11,7 @@ public class NewSessionResponse extends Response<NewSessionResponseResult> {
         private SessionModeState modes;
 
         // Getters and setters
+        // ゲッターとセッター
         public String getSessionId() {
             return sessionId;
         }

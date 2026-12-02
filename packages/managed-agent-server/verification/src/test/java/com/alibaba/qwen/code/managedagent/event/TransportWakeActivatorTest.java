@@ -80,6 +80,7 @@ class TransportWakeActivatorTest {
         assertEquals(Outcome.SCHEDULED, activator.onWake(wake(3)));
 
         // Nothing loaded on the listener thread: the ordered lane moves on.
+        // リスナーのスレッドでは何も読み込まないので、順序を保つ配送経路は次に進める。
         verify(harness, never()).recoverForWake(anyString(), anyString());
         assertEquals(1, queued.size());
         queued.getFirst().run();
@@ -181,6 +182,8 @@ class TransportWakeActivatorTest {
 
     // Whether another writer won is read from SQL after the failure, never
     // from the failure's status: a 409 also names a parked Turn.
+    // 別の書き込み主体が競合に勝ったかは、失敗後に SQL から読み取る。409 は保留中のターンも示すため、
+    // 失敗のステータスだけでは判断しない。
     @Test
     void aFailedLoadIsFencedOnlyWhenSqlShowsAnotherWriter() {
         doThrow(AutomationHarnessFake.refusal(409, "writer_conflict"))

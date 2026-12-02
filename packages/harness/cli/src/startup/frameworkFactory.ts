@@ -13,6 +13,7 @@ import type { SettingsService } from '@qwen-code/resource';
 import type { EntryFramework } from '../framework/entryFramework.js';
 
 /** Creates an entry Framework only when its command needs runtime resources. */
+// コマンドがランタイムのリソースを必要とする場合だけ、エントリー用の Framework を作成する。
 export type CliFrameworkFactory = (
   signal: AbortSignal,
   settings: SettingsService,
@@ -21,6 +22,7 @@ export type CliFrameworkFactory = (
 ) => EntryFramework | Promise<EntryFramework>;
 
 /** Callback owned by main; commands select an entry without owning its lifetime. */
+// main が管理するコールバック。コマンドはエントリーを選ぶだけで、存続期間は管理しない。
 export type StartFramework = (
   mode: FrameworkMode,
   input: FrameworkInitInput,

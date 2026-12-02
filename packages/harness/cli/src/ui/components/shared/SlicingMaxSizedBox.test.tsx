@@ -38,6 +38,7 @@ describe('<SlicingMaxSizedBox />', () => {
       </OverflowProvider>,
     );
     // 20000 characters + 3 for '...'
+    // 20,000 文字に「...」の 3 文字を加える。
     expect(lastFrame()).toContain('20003');
     unmount();
   });
@@ -58,6 +59,7 @@ describe('<SlicingMaxSizedBox />', () => {
       </OverflowProvider>,
     );
     // maxLines=3, so it should keep 3-1 = 2 lines
+    // maxLines=3 なので、3 - 1 = 2 行を残す。
     expect(lastFrame()).toContain('Line 1');
     expect(lastFrame()).toContain('Line 2');
     expect(lastFrame()).not.toContain('Line 3');
@@ -125,6 +127,7 @@ describe('<SlicingMaxSizedBox />', () => {
       </OverflowProvider>,
     );
     // maxLines=3, so it should keep 3-1 = 2 items
+    // maxLines=3 なので、3 - 1 = 2 件を残す。
     expect(lastFrame()).toContain('Item 1');
     expect(lastFrame()).toContain('Item 2');
     expect(lastFrame()).not.toContain('Item 3');

@@ -175,6 +175,9 @@ vi.mock('../omni/reactive-degrade.js', () => ({
 }));
 
 // In-memory fs: no real file system operations during tests.
+//
+// 日本語
+// メモリ上のファイルシステムを使い、テスト中は実際のファイル操作を行いません。
 const mockFileSystem = new Map<string, string>();
 
 vi.mock('node:fs', () => {
@@ -230,6 +233,9 @@ vi.mock('../telemetry/loggers.js', () => ({
   logContentRetryFailure: mockLogContentRetryFailure,
   logProtocolTagSanitized: mockLogProtocolTagSanitized,
   // Real compress() logs every attempt (R3.4 integration test): no-op.
+  //
+  // 日本語
+  // 本物の compress() は試行ごとにログを出します。R3.4 の統合テストでは、このログ記録を何もしない処理に置き換えます。
   logChatCompression: vi.fn(),
 }));
 
@@ -271,11 +277,15 @@ vi.mock('../utils/debugLogger.js', async (importOriginal) => {
 
 // LlmChat reads only `candidates[0].content.parts`, `finishReason` and
 // `usageMetadata` from a chunk: the builders emit that shape.
+//
+// 日本語
+// LlmChat がチャンクから参照するのは candidates[0].content.parts、finishReason、
+// usageMetadata だけです。テスト用のビルダーもこの構造を返します。
 type UsageMetadata =
   | GenerateContentResponse['usageMetadata']
   | Record<string, unknown>;
 
-/** A chunk with a single text part. */
+/** A chunk with a single text part. （テキスト要素を一つだけ含むチャンクです。） */
 function textChunk(
   text: string,
   finishReason?: string,
@@ -284,10 +294,10 @@ function textChunk(
   return modelChunk([{ text }], finishReason, usageMetadata);
 }
 
-/** A `finishReason: 'STOP'` chunk carrying `parts`. */
+/** A `finishReason: 'STOP'` chunk carrying `parts`. （parts を含む、finishReason: 'STOP' のチャンクです。） */
 const stopResponse = (parts: Part[]) => modelChunk(parts, 'STOP');
 
-/** Trailing usage-only chunk some providers emit after the finish reason. */
+/** Trailing usage-only chunk some providers emit after the finish reason. （一部のプロバイダーが終了理由の後に送る、使用量だけを含む最終チャンクです。） */
 function usageChunk(usageMetadata: UsageMetadata): GenerateContentResponse {
   return {
     candidates: [],
@@ -295,7 +305,7 @@ function usageChunk(usageMetadata: UsageMetadata): GenerateContentResponse {
   } as unknown as GenerateContentResponse;
 }
 
-/** A stream that yields `chunks` and then throws `error`. */
+/** A stream that yields `chunks` and then throws `error`. （chunks を出力した後に error を投げるストリームです。） */
 function streamThenThrow(
   chunks: GenerateContentResponse[],
   error: unknown,
@@ -306,11 +316,11 @@ function streamThenThrow(
   })();
 }
 
-/** A one-chunk text stream that ends with `STOP`. */
+/** A one-chunk text stream that ends with `STOP`. （テキストのチャンクを一つ出力し、STOP で終わるストリームです。） */
 const textStream = (text = 'ok', usageMetadata?: UsageMetadata) =>
   streamOf(textChunk(text, 'STOP', usageMetadata));
 
-/** A `ChatCompressionService.compress` result. */
+/** A `ChatCompressionService.compress` result. （ChatCompressionService.compress の戻り値です。） */
 function compressResult(
   compressionStatus: CompressionStatus,
   newHistory: Content[] | null = null,
@@ -331,7 +341,7 @@ function compressResult(
   };
 }
 
-/** A `ContentGenerator` whose stream method is `generateContentStream`. */
+/** A `ContentGenerator` whose stream method is `generateContentStream`. （ストリーム用メソッドに generateContentStream を持つ ContentGenerator です。） */
 function makeContentGenerator(
   generateContentStream: unknown = vi.fn(),
 ): ContentGenerator {
@@ -384,6 +394,9 @@ describe('LlmChat', async () => {
     vi.mocked(uiTelemetryService.setLastPromptTokenCount).mockClear();
     mockContentGenerator = makeContentGenerator();
     // Pass-through for tests that don't care about retry logic.
+    //
+    // 日本語
+    // 再試行処理を検証しないテストでは、そのまま処理を通します。
     mockRetryWithBackoff.mockImplementation(async (apiCall) => apiCall());
     mockConfig = {
       getTruncateToolOutputThreshold: () =>
@@ -394,7 +407,7 @@ describe('LlmChat', async () => {
       getUsageStatisticsEnabled: () => true,
       getDebugMode: () => false,
       getContentGeneratorConfig: vi.fn().mockReturnValue({
-        authType: 'gemini', // Ensure this is set for fallback tests
+        authType: 'gemini', // Ensure this is set for fallback tests（フォールバックのテスト用に、この値が設定されていることを保証します。）
         model: 'test-model',
       }),
       getModel: vi.fn().mockReturnValue('gemini-pro'),
@@ -447,6 +460,9 @@ describe('LlmChat', async () => {
   /**
    * Drain `stream` and expect InvalidStreamError once transient retries
    * exhaust; call under fake timers (it advances them past the delays).
+   *
+   * 日本語
+   * stream を最後まで読み取り、一時エラーの再試行枠を使い切ると InvalidStreamError が発生することを確認します。待ち時間を越えるまでタイマーを進めるため、偽タイマーが有効な状態で呼び出してください。
    */
   async function expectStreamExhaustion(
     stream: AsyncGenerator<StreamEvent>,
@@ -454,6 +470,9 @@ describe('LlmChat', async () => {
   ): Promise<void> {
     const collecting = drain(stream);
     // Build the assertion first (not awaited), then advance timers.
+    //
+    // 日本語
+    // 先にアサーションを組み立て、待たずにタイマーを進めます。
     const resultPromise = (async () => {
       if (expectedError) {
         await expect(collecting).rejects.toMatchObject(expectedError);
@@ -473,7 +492,7 @@ describe('LlmChat', async () => {
     target: LlmChat = chat,
   ) => target.sendMessageStream('test-model', { message }, promptId);
 
-  /** `send`, then collect every event the stream yields. */
+  /** `send`, then collect every event the stream yields. （send を実行し、ストリームが出力するイベントを全て集めます。） */
   const sendCollect = async (
     message: string | Part[],
     promptId: string,
@@ -484,6 +503,9 @@ describe('LlmChat', async () => {
    * A session-turn send (`isSessionTurn`), then collect. The availability
    * ledger participates only for these; background sends use `sendCollect`
    * (no flag) so the ledger excludes them.
+   *
+   * 日本語
+   * isSessionTurn を付けてセッションのターンとして送信し、イベントを集めます。可用性の記録はこの種の送信だけを対象にします。バックグラウンドの送信はフラグを付けず sendCollect を使うため、記録の対象外です。
    */
   const sendSessionCollect = async (
     message: string | Part[],
@@ -503,31 +525,31 @@ describe('LlmChat', async () => {
       ),
     );
 
-  /** `send`, then drain the stream. */
+  /** `send`, then drain the stream. （send を実行し、ストリームを最後まで読み取ります。） */
   const sendDrain = async (
     message: string | Part[],
     promptId: string,
     target: LlmChat = chat,
   ) => drain(await send(message, promptId, target));
 
-  /** The mocked `generateContentStream`. */
+  /** The mocked `generateContentStream`. （モックに置き換えた generateContentStream です。） */
   const streamMock = () =>
     vi.mocked(mockContentGenerator.generateContentStream);
 
-  /** The request passed to the `index`th `generateContentStream` call. */
+  /** The request passed to the `index`th `generateContentStream` call. （generateContentStream の index 番目の呼び出しに渡したリクエストです。） */
   const requestAt = (index: number) => streamMock().mock.calls[index]![0];
 
-  /** Assert how many times `generateContentStream` was called. */
+  /** Assert how many times `generateContentStream` was called. （generateContentStream の呼び出し回数を検証します。） */
   const expectStreamCalls = (times: number) =>
     expect(mockContentGenerator.generateContentStream).toHaveBeenCalledTimes(
       times,
     );
 
-  /** The events of `type` among `events`. */
+  /** The events of `type` among `events`. （events のうち type に一致するイベントです。） */
   const eventsOfType = (events: StreamEvent[], type: StreamEventType) =>
     events.filter((event) => event.type === type);
 
-  /** Whether some CHUNK event's first-candidate parts satisfy `match`. */
+  /** Whether some CHUNK event's first-candidate parts satisfy `match`. （CHUNK イベントの最初の候補に、match を満たす parts があるかを返します。） */
   const someChunk = (
     events: StreamEvent[],
     match: (parts: Part[]) => boolean | undefined,
@@ -538,7 +560,7 @@ describe('LlmChat', async () => {
         match(event.value.candidates?.[0]?.content?.parts ?? []),
     );
 
-  /** The text of every part of every CHUNK event, in order. */
+  /** The text of every part of every CHUNK event, in order. （各 CHUNK イベントの全ての要素から、出現順にテキストを取り出します。） */
   const chunkTexts = (events: StreamEvent[]) =>
     events
       .filter((event) => event.type === StreamEventType.CHUNK)
@@ -549,11 +571,11 @@ describe('LlmChat', async () => {
           ) ?? [],
       );
 
-  /** Whether any event is a RETRY. */
+  /** Whether any event is a RETRY. （RETRY イベントが含まれるかを返します。） */
   const hasRetry = (events: StreamEvent[]) =>
     events.some((event) => event.type === StreamEventType.RETRY);
 
-  /** Whether a CHUNK event's first part carries `text`. */
+  /** Whether a CHUNK event's first part carries `text`. （CHUNK イベントの最初の要素に text があるかを返します。） */
   const hasChunkText = (events: StreamEvent[], text: string) =>
     events.some(
       (event) =>
@@ -561,7 +583,7 @@ describe('LlmChat', async () => {
         event.value.candidates?.[0]?.content?.parts?.[0]?.text === text,
     );
 
-  /** Collect `stream`, advancing fake timers 5 s before each event. */
+  /** Collect `stream`, advancing fake timers 5 s before each event. （各イベントの前に偽タイマーを 5 秒進めながら、stream のイベントを集めます。） */
   async function collectAdvancing(stream: AsyncGenerator<StreamEvent>) {
     const events: StreamEvent[] = [];
     const iterator = stream[Symbol.asyncIterator]();
@@ -575,7 +597,7 @@ describe('LlmChat', async () => {
     return events;
   }
 
-  /** A signed reasoning-episode part. */
+  /** A signed reasoning-episode part. （署名付きの推論エピソードを表す要素です。） */
   const signed = (text: string, thoughtSignature: string): Part => ({
     text,
     thought: true,
@@ -583,26 +605,26 @@ describe('LlmChat', async () => {
   });
 
   const summaryAck = (): Content[] => [userText('summary'), modelText('ack')];
-  /** NOOP at `tokens` (0 matches the bare `compressResult(NOOP)`). */
+  /** NOOP at `tokens` (0 matches the bare `compressResult(NOOP)`). （tokens を指定した NOOP です。0 のときは引数が NOOP だけの compressResult と同じです。） */
   const noop = (tokens = 0) =>
     compressResult(CompressionStatus.NOOP, null, tokens, tokens);
   const compressed = (from: number, to: number, history = summaryAck()) =>
     compressResult(CompressionStatus.COMPRESSED, history, from, to);
-  /** A failed `status` result that kept the history at `tokens`. */
+  /** A failed `status` result that kept the history at `tokens`. （履歴のトークン数を tokens のままにした、失敗ステータス status の結果です。） */
   const failed = (status: CompressionStatus, tokens: number) =>
     compressResult(status, null, tokens, tokens);
 
   const tooLong = () =>
     new Error('prompt is too long: 135000 tokens > 128000 maximum');
 
-  /** `target`'s model turn, asserting its history is [user, model]. */
+  /** `target`'s model turn, asserting its history is [user, model]. （target の履歴が [user, model] の順であることを検証し、モデルターンを返します。） */
   const soleModelTurn = (target: LlmChat = chat) => {
     const history = target.getHistory();
     expect(history.length).toBe(2);
     return history[1]!;
   };
 
-  /** `record` was called once, with `message`. */
+  /** `record` was called once, with `message`. （record が message を引数として一度だけ呼ばれたことを確認します。） */
   const expectRecordedMessage = (
     record: ReturnType<typeof vi.fn>,
     message: unknown,
@@ -611,13 +633,13 @@ describe('LlmChat', async () => {
     expect(record).toHaveBeenCalledWith(expect.objectContaining({ message }));
   };
 
-  /** Resolve every `generateContentStream` call with `stream`. */
+  /** Resolve every `generateContentStream` call with `stream`. （generateContentStream が呼ばれるたびに stream を返すようにします。） */
   const mockStream = (stream: AsyncGenerator<GenerateContentResponse>) =>
     vi
       .mocked(mockContentGenerator.generateContentStream)
       .mockResolvedValue(stream);
 
-  /** Resolve successive `generateContentStream` calls with `streams` in order. */
+  /** Resolve successive `generateContentStream` calls with `streams` in order. （generateContentStream が呼ばれるたびに、streams の各値を順に返すようにします。） */
   const mockStreamsOnce = (
     ...streams: Array<AsyncGenerator<GenerateContentResponse>>
   ) => {
@@ -626,7 +648,7 @@ describe('LlmChat', async () => {
     return mock;
   };
 
-  /** Run `fn` under fake timers, restoring real timers afterwards. */
+  /** Run `fn` under fake timers, restoring real timers afterwards. （偽タイマーを使って fn を実行し、その後に実際のタイマーを戻します。） */
   const fakeTimers =
     <A extends unknown[]>(fn: (...args: A) => Promise<void>) =>
     async (...args: A): Promise<void> => {
@@ -638,14 +660,14 @@ describe('LlmChat', async () => {
       }
     };
 
-  /** Resolve every `compress` call with `result`. */
+  /** Resolve every `compress` call with `result`. （compress が呼ばれるたびに result を返すようにします。） */
   const mockCompress = (result: ReturnType<typeof compressResult>) => {
     const spy = vi.spyOn(ChatCompressionService.prototype, 'compress');
     spy.mockResolvedValue(result);
     return spy;
   };
 
-  /** Resolve successive `compress` calls with `results` in order. */
+  /** Resolve successive `compress` calls with `results` in order. （compress が呼ばれるたびに、results の各値を順に返すようにします。） */
   const mockCompressOnce = (
     ...results: Array<ReturnType<typeof compressResult>>
   ) => {
@@ -654,7 +676,7 @@ describe('LlmChat', async () => {
     return spy;
   };
 
-  /** Point `getContentGeneratorConfig` at a Gemini `test-model` plus `overrides`. */
+  /** Point `getContentGeneratorConfig` at a Gemini `test-model` plus `overrides`. （getContentGeneratorConfig が Gemini の test-model に overrides を反映した設定を返すようにします。） */
   const mockGeneratorConfig = (
     overrides: Partial<ReturnType<Config['getContentGeneratorConfig']>> = {},
   ) =>
@@ -664,7 +686,7 @@ describe('LlmChat', async () => {
       ...overrides,
     });
 
-  /** An `LlmChat` on `mockConfig` with optional history, recorder and config. */
+  /** An `LlmChat` on `mockConfig` with optional history, recorder and config. （mockConfig を使った LlmChat です。履歴、記録器、設定を必要に応じて指定できます。） */
   function newChat({
     history = [],
     recorder,
@@ -683,7 +705,7 @@ describe('LlmChat', async () => {
     );
   }
 
-  /** A `ChatCompletionChunk` with one choice carrying `delta`. */
+  /** A `ChatCompletionChunk` with one choice carrying `delta`. （delta を持つ候補を一つ含む ChatCompletionChunk です。） */
   const openaiChunk = (
     id: string,
     delta: Record<string, unknown>,
@@ -696,7 +718,7 @@ describe('LlmChat', async () => {
       choices: [{ index: 0, delta, finish_reason: finishReason }],
     }) as unknown as OpenAI.Chat.ChatCompletionChunk;
 
-  /** Route sends through the real OpenAI pipeline and converter over `create`. */
+  /** Route sends through the real OpenAI pipeline and converter over `create`. （create を経由して、実際の OpenAI のパイプラインと変換器で送信を処理します。） */
   function useOpenAIPipeline(create: ReturnType<typeof vi.fn>) {
     const provider = {
       buildClient: () =>
@@ -735,6 +757,11 @@ describe('LlmChat', async () => {
     // Destructive rewrites (compaction, truncation, orphan stripping) clear
     // the SkillTool's loaded-skill tracking so an evicted body never stays
     // stuck behind the dedup guard; the cost is at most one duplicate body.
+    //
+    // 日本語
+    // 圧縮、切り詰め、対応のない項目の除去で履歴を書き換えると、
+    // SkillTool は読み込み済みスキルの記録を消します。履歴から消えたスキル本文も
+    // 重複防止に阻まれず再読み込みでき、本文が重複するのは多くても一回です。
     const wireSkillTracker = () => {
       const skillTool = { clearLoadedSkills: vi.fn() };
       vi.mocked(mockConfig.getToolRegistry).mockReturnValue({
@@ -851,7 +878,7 @@ describe('LlmChat', async () => {
       'search-result',
     );
     for await (const _ of stream) {
-      /* consume */
+      /* consume （ストリームを読み取ります。） */
     }
 
     expect(syncReviewedDeclarations).toHaveBeenCalledOnce();
@@ -870,6 +897,11 @@ describe('LlmChat', async () => {
     // The sync receives the live history array by reference, so snapshot its
     // shape at call time — after the rollback both recorded calls would
     // otherwise read as the same popped array.
+    //
+    // 日本語
+    // 同期処理は現在の履歴配列を参照で受け取るので、呼び出し時点の構造を記録します。
+    // 記録しないと、ロールバック後には二つの呼び出しの引数が
+    // どちらも末尾を取り除いた同じ配列に見えます。
     const syncedShapes: Array<{ length: number; hasSearchResponse: boolean }> =
       [];
     const syncReviewedDeclarations = vi.fn((history: readonly Content[]) => {
@@ -905,6 +937,11 @@ describe('LlmChat', async () => {
     // Throw inside the setup window between the push and the generator's
     // return (here: the request-history derivation), so the catch pops the
     // committed response.
+    //
+    // 日本語
+    // 履歴への追加からジェネレーターが戻るまでの初期化中に、
+    // ここではリクエスト用の履歴を作る段階で例外を投げます。
+    // catch が、すでに追加した応答を履歴から取り除くことを確認します。
     vi.spyOn(
       chat as unknown as { getRequestHistoryForRoute: () => unknown },
       'getRequestHistoryForRoute',
@@ -924,6 +961,12 @@ describe('LlmChat', async () => {
     // schema that is no longer in history. The push synced once with the
     // response present; the rollback must sync again over the popped
     // history.
+    //
+    // 日本語
+    // ロールバック時に再同期しなければ、レジストリには
+    // 履歴から消えたスキーマが有効なまま残ります。
+    // 履歴への追加時は応答を含む状態で一度同期するので、ロールバック時は
+    // 応答を取り除いた履歴を使って再度同期する必要があります。
     expect(syncedShapes).toEqual([
       { length: 1, hasSearchResponse: true },
       { length: 0, hasSearchResponse: false },
@@ -935,7 +978,7 @@ describe('LlmChat', async () => {
     const block = (ctx: string) =>
       `<qwen:session-start-context hidden="true">\nSessionStart additional context:\n${ctx}\n</qwen:session-start-context>`;
 
-    /** A fresh chat's system instruction after `base` and then `contexts`. */
+    /** A fresh chat's system instruction after `base` and then `contexts`. （新しいチャットに base、続いて contexts を適用した後のシステム指示です。） */
     function instructionAfter(base: string, ...contexts: string[]) {
       const isolatedChat = newChat({ chatConfig: {} });
       isolatedChat.setSystemInstruction(base);
@@ -1353,6 +1396,12 @@ describe('LlmChat', async () => {
     // else in this suite reaches it — the ACP-level suites only assert that a
     // *mocked* `setTools` was called. Without this pin, dropping the write
     // left all 592 tests green while every request went out tool-less.
+    //
+    // 日本語
+    // generationConfig.tools を書き込むのは setTools だけで、
+    // このスイートにはほかにそこを通るテストがありません。ACP レベルのスイートは、
+    // モックの setTools が呼ばれたことだけを確認します。この検証を追加する前は、
+    // 書き込みをなくすと全リクエストからツールが消えても 592 件のテストが全て通っていました。
     it('writes the declarations into the config sent to the model', () => {
       const isolatedChat = newChat({ chatConfig: {} });
 
@@ -1378,6 +1427,10 @@ describe('LlmChat', async () => {
 
     // A tool-restricted registry refresh hands `setTools` an empty list, so
     // the clear has to land rather than keep advertising stale declarations.
+    //
+    // 日本語
+    // ツールを使えない状態でレジストリを更新すると、setTools には空のリストが渡ります。
+    // 設定を確実に空にして、古い定義を送信し続けないようにします。
     it('clears previously-set declarations when given an empty list', () => {
       const isolatedChat = newChat({
         chatConfig: { tools: [toolNamed('stale_tool')] },
@@ -1679,6 +1732,10 @@ describe('LlmChat', async () => {
       );
       // The prepared resume hardcodes isSessionTurn, so it must bind the ledger
       // turn boundary like the interactive path (R7-5).
+      //
+      // 日本語
+      // 準備済みの再開処理は isSessionTurn を明示的に設定するため、
+      // 対話経路と同じように可用性の記録をターンの境界に結び付ける必要があります（R7-5）。
       expect(beginTurn).toHaveBeenCalledWith('prepared-prompt');
     });
 
@@ -1986,7 +2043,7 @@ describe('LlmChat', async () => {
   describe('sendMessageStream', () => {
     type Message = Parameters<LlmChat['sendMessageStream']>[1]['message'];
 
-    /** `send` for any message shape, a bare Part included. */
+    /** `send` for any message shape, a bare Part included. （単独の Part を含め、任意の形式のメッセージに対して send を実行します。） */
     const sendAny = (message: Message, promptId: string, target = chat) =>
       target.sendMessageStream('test-model', { message }, promptId);
 
@@ -2005,7 +2062,7 @@ describe('LlmChat', async () => {
       expect(mockContentGenerator.generateContentStream).not.toHaveBeenCalled();
     });
 
-    /** A user prompt followed by the model's (unanswered) call. */
+    /** A user prompt followed by the model's (unanswered) call. （ユーザーのプロンプトに、結果がまだ返っていないモデルの呼び出しが続きます。） */
     const afterCall = (
       prompt: string,
       name: string,
@@ -2016,7 +2073,7 @@ describe('LlmChat', async () => {
       content('model', fnCall(name, args, id)),
     ];
 
-    /** Seed `target` with a pending `read_file` call, then send its result. */
+    /** Seed `target` with a pending `read_file` call, then send its result. （target に未応答の read_file 呼び出しを設定し、その結果を送信します。） */
     function sendToolResult(
       promptId: string,
       target: LlmChat = chat,
@@ -2035,14 +2092,14 @@ describe('LlmChat', async () => {
       );
     }
 
-    /** `sendToolResult`, collected under fake timers. */
+    /** `sendToolResult`, collected under fake timers. （sendToolResult のイベントを偽タイマーの下で集めます。） */
     const collectToolResult = async (
       advanceByMs: number,
       ...args: Parameters<typeof sendToolResult>
     ) =>
       collectStreamWithFakeTimers(await sendToolResult(...args), advanceByMs);
 
-    /** `collectToolResult` on `target` (default: a fresh recorder chat). */
+    /** `collectToolResult` on `target` (default: a fresh recorder chat). （target で collectToolResult を実行します。既定は記録器付きの新しいチャットです。） */
     async function runToolResult(
       promptId: string,
       advanceByMs: number,
@@ -2054,7 +2111,7 @@ describe('LlmChat', async () => {
       return { events, recordAssistantTurn, runChat };
     }
 
-    /** Every attempt is a quiet STOP except the calls `isSpecial` picks. */
+    /** Every attempt is a quiet STOP except the calls `isSpecial` picks. （isSpecial が選んだ呼び出しを除き、全ての試行は進展を伴わない STOP で終わります。） */
     const quietExcept = (
       isSpecial: (call: number) => boolean,
       special: () => AsyncGenerator<GenerateContentResponse>,
@@ -2082,6 +2139,9 @@ describe('LlmChat', async () => {
      * Mocks the retry wrapper as a pass-through, sends `message` over a
      * stream that yields `chunks` and then fails with `error`, asserts the
      * drain rejects with it, and returns the history.
+     *
+     * 日本語
+     * 再試行処理をそのまま通すモックに置き換え、chunks の出力後に error を投げるストリームで message を送信します。最後まで読み取ろうとすると同じエラーで失敗することを確認し、履歴を返します。
      */
     async function sendThenFail(
       message: string,
@@ -2095,7 +2155,7 @@ describe('LlmChat', async () => {
       return chat.getHistory();
     }
 
-    /** A recorder chat sending `hello` under a cancellable signal. */
+    /** A recorder chat sending `hello` under a cancellable signal. （キャンセル可能なシグナルを使って hello を送信する、記録器付きのチャットです。） */
     function cancellable() {
       const controller = new AbortController();
       const recordAssistantTurn = vi.fn();
@@ -2106,7 +2166,7 @@ describe('LlmChat', async () => {
           { message: 'hello', config: { abortSignal: controller.signal } },
           promptId,
         );
-      /** History and the JSONL record both hold `parts` (and `extra`). */
+      /** History and the JSONL record both hold `parts` (and `extra`). （履歴と JSONL の記録の両方に parts と extra が残ります。） */
       const expectPersisted = (parts: Part[], extra = {}) => {
         expect(recordingChat.getHistory()).toEqual([
           userText('hello'),
@@ -2150,6 +2210,9 @@ describe('LlmChat', async () => {
 
     it('marks the pushed user entry with the send promptId', async () => {
       // Rewind reads this mark through getHistoryShallow.
+      //
+      // 日本語
+      // 巻き戻し処理は getHistoryShallow 経由でこの印を読み取ります。
       streamMock().mockImplementation(async () =>
         streamOf(stopResponse([{ text: 'ok' }])),
       );
@@ -2176,6 +2239,9 @@ describe('LlmChat', async () => {
         ),
       ).toBe('session########7');
       // No identity supplied (retry, continuation, tool result): unmarked.
+      //
+      // 日本語
+      // 再試行、続行、ツール結果などで識別情報が渡されない場合は、印を付けません。
       expect(getApiHistoryPromptId(await sendMarked())).toBeUndefined();
     });
 
@@ -2371,6 +2437,9 @@ describe('LlmChat', async () => {
       const before = chat.getUserContentPushCount();
       await sendDrain('hello', 'prompt-id-push-count');
       // Landed once: the signal client.ts's Retry strip/restore gates on.
+      //
+      // 日本語
+      // 履歴への追加は一度です。client.ts はこの情報を基に、再試行時に対象を一時的に除去し、復元するか判断します。
       expect(chat.getUserContentPushCount()).toBe(before + 1);
     });
 
@@ -2385,6 +2454,9 @@ describe('LlmChat', async () => {
 
     it('should succeed if a tool call is followed by an empty part', async () => {
       // The tool call makes the invalid (empty) final chunk acceptable.
+      //
+      // 日本語
+      // ツール呼び出しがあることで、不正な空の最終チャンクを受理できます。
       mockStream(
         streamOf(modelChunk([fnCall('test_tool', {})]), textChunk('')),
       );
@@ -2393,7 +2465,7 @@ describe('LlmChat', async () => {
       ).resolves.not.toThrow();
 
       const modelTurn = soleModelTurn();
-      expect(modelTurn?.parts?.length).toBe(1); // The empty part is discarded
+      expect(modelTurn?.parts?.length).toBe(1); // The empty part is discarded（空の要素は破棄します。）
       expect(modelTurn?.parts![0]!.functionCall).toBeDefined();
     });
 
@@ -2407,6 +2479,9 @@ describe('LlmChat', async () => {
 
     it('should succeed if the stream ends with an invalid part but has a finishReason and contained a valid part', async () => {
       // A valid chunk, then an invalid (empty) one carrying the finishReason.
+      //
+      // 日本語
+      // 有効なチャンクの後に、finishReason を持つ不正な空のチャンクが続きます。
       mockStream(
         streamOf(textChunk('Initial valid content...'), textChunk('', 'STOP')),
       );
@@ -2415,6 +2490,9 @@ describe('LlmChat', async () => {
       ).resolves.not.toThrow();
 
       // History keeps only the valid part.
+      //
+      // 日本語
+      // 履歴には有効な要素だけが残ります。
       const modelTurn = soleModelTurn();
       expect(modelTurn?.parts?.length).toBe(1);
       expect(modelTurn?.parts![0]!.text).toBe('Initial valid content...');
@@ -2423,6 +2501,10 @@ describe('LlmChat', async () => {
     it('should consolidate subsequent text chunks after receiving an empty text chunk', async () => {
       // The empty-text chunk this case was named for is gone ({ text: '' } is
       // an invalid part); what matters is consolidating what follows it.
+      //
+      // 日本語
+      // テスト名の由来になった空テキストのチャンクは残りません。{ text: '' } は無効な要素です。
+      // ここで重要なのは、その後に続く内容が一つにまとまることです。
       mockStream(streamOf(textChunk('Hello'), textChunk(' World!', 'STOP')));
       await sendDrain('test message', 'prompt-id-empty-chunk-consolidation');
 
@@ -2522,6 +2604,9 @@ describe('LlmChat', async () => {
           textChunk('This is the '),
           textChunk('first part.'),
           // This function call should break the consolidation.
+          //
+          // 日本語
+          // この関数呼び出しの前後では結合を分けます。
           modelChunk([fnCall('do_stuff', {})]),
           textChunk('This is the second part.'),
         ),
@@ -2553,6 +2638,9 @@ describe('LlmChat', async () => {
       const modelTurn = soleModelTurn();
       expect(modelTurn.role).toBe('model');
       // The bug dropped the visible text part (parts.length 0).
+      //
+      // 日本語
+      // 不具合があると表示用のテキスト要素が消え、parts.length が 0 になっていました。
       expect(modelTurn?.parts?.length).toBe(1);
       expect(modelTurn?.parts![0]!.text).toBe(
         'This is the visible text that should not be lost.',
@@ -2563,6 +2651,11 @@ describe('LlmChat', async () => {
       // A dangling model[functionCall] (Ctrl+Y race, crash-resume on a partial
       // tool_use turn) is closed by the inline repair pass, so the wire
       // payload doesn't 400 with "tool_use_id ... corresponding tool_use".
+      //
+      // 日本語
+      // Ctrl+Y の競合や、tool_use の途中でクラッシュして再開したときに対応する結果のない model[functionCall] は、
+      // 送信前の補修処理で結果を補います。これにより、
+      // tool_use_id に対応する tool_use がないという理由で送信内容が HTTP 400 になりません。
       chat.setHistory(
         afterCall(
           'first message',
@@ -2586,6 +2679,10 @@ describe('LlmChat', async () => {
       expect(userTurn.parts!.some((p) => p.text === prompt)).toBe(true);
       // tool_result first: Anthropic-compatible backends reject a user message
       // not opening with it (upstream Claude Code's `hoistToolResults`).
+      //
+      // 日本語
+      // tool_result は先頭に置きます。Anthropic 互換のバックエンドは、
+      // これで始まらないユーザーメッセージを拒否します。上流の Claude Code では hoistToolResults が同じ処理を行います。
       expect(userTurn.parts![0]!.functionResponse?.id).toBe(
         'call_dangling_for_send',
       );
@@ -2628,6 +2725,10 @@ describe('LlmChat', async () => {
     it('does NOT synthesize when the user supplies a matching tool_result', async () => {
       // Retry-of-ToolResult: the real tool_result closes the pair before the
       // repair pass runs, so no second, synthetic fr for the same callId.
+      //
+      // 日本語
+      // ツール結果の再試行では、補修前に実際の tool_result で呼び出しと応答が対応するため、
+      // 同じ callId に二つ目の仮の functionResponse は作りません。
       chat.setHistory(
         afterCall(
           'do the read',
@@ -2651,7 +2752,7 @@ describe('LlmChat', async () => {
       const frParts = chat
         .getHistory()[2]!
         .parts!.filter((p) => p.functionResponse);
-      expect(frParts.length).toBe(1); // only the real one
+      expect(frParts.length).toBe(1); // only the real one（実際の結果だけが残ります。）
       expect(frParts[0]!.functionResponse?.id).toBe('call_retry_real_fr');
       expect(
         (frParts[0]!.functionResponse?.response as { output?: string })?.output,
@@ -2666,6 +2767,9 @@ describe('LlmChat', async () => {
         }),
       );
       // The function response gets an empty (thought-only) reply.
+      //
+      // 日本語
+      // 関数結果に対して、思考だけで本文のない応答が返ります。
       mockStream(streamOf(modelChunk([{ thought: true }], 'STOP')));
       await expectStreamExhaustion(
         await sendAny(
@@ -2732,6 +2836,12 @@ describe('LlmChat', async () => {
       // queued ToolCallRequest). Without the tool_use in history the next
       // request reads user → user[tool_result], which DeepSeek/Anthropic
       // reject, so the partial turn must persist before the re-throw.
+      //
+      // 日本語
+      // 不安定なネットワークを再現します。functionCall のチャンクが届き、ToolCallRequest がすでに
+      // キューに入った後で SSE が切断されます。履歴に tool_use がなければ、次のリクエストは
+      // user の直後に user[tool_result] が続く形となり、DeepSeek や Anthropic に拒否されます。
+      // このため、例外を投げ直す前に途中までのターンを永続化する必要があります。
       const history = await sendThenFail(
         'open /tmp/x.txt please',
         'prompt-weak-network-tool',
@@ -2763,6 +2873,11 @@ describe('LlmChat', async () => {
       // Reasoning providers (DeepSeek, Claude 4.6+) pair thinking with the
       // tool_use; keeping it stops DeepSeek's `injectThinkingOnToolUseTurns`
       // prepending a synthetic block that discards the original reasoning.
+      //
+      // 日本語
+      // DeepSeek や Claude 4.6 以降などの推論対応プロバイダーは、思考を
+      // tool_use と対応付けます。思考を保持すれば、DeepSeek の injectThinkingOnToolUseTurns が
+      // 元の推論を捨てて仮のブロックを先頭に挿入することを防げます。
       await sendThenFail(
         'read /tmp/a.txt',
         'prompt-thinking-tool-weak-network',
@@ -2783,6 +2898,9 @@ describe('LlmChat', async () => {
       expect(modelTurn.role).toBe('model');
       const parts = modelTurn.parts!;
       // Anthropic requires thinking blocks first in the assistant content.
+      //
+      // 日本語
+      // Anthropic では、アシスタントのコンテンツの先頭に思考ブロックが必要です。
       expect(parts[0]!.thought).toBe(true);
       expect(parts[0]!.text).toBe('planning the read');
       const functionCallPart = parts.find((p) => p.functionCall);
@@ -2912,6 +3030,11 @@ describe('LlmChat', async () => {
       // Plain-text partials are dropped on purpose: Retry pops the user prompt
       // and re-issues it, so a stale partial would bias or duplicate output.
       // Only tool_use turns need the partial bridge (tool_use → tool_result).
+      //
+      // 日本語
+      // プレーンテキストの途中出力は意図的に破棄します。再試行では履歴の末尾からユーザーのプロンプトを
+      // 取り除いて送り直すため、古い途中出力が残ると結果に影響したり出力が重複したりします。
+      // 途中のターンを残して tool_use と tool_result をつなぐ必要があるのは、tool_use を含む場合だけです。
       const history = await sendThenFail(
         'hello',
         'prompt-weak-network-text',
@@ -3035,10 +3158,17 @@ describe('LlmChat', async () => {
 
       // Retries still run first (#7039): the quiet completion is only
       // accepted once the budget is spent, never on first occurrence.
+      //
+      // 日本語
+      // 先に再試行します（#7039）。進展のない終了を受理するのは
+      // 再試行枠を全て使った後で、初回の発生時には受理しません。
       expectStreamCalls(5);
       expect(mockLogContentRetry).toHaveBeenCalledTimes(4);
       expect(hasRetry(events)).toBe(true);
       // Completes instead of aborting (#9026); the thought-only turn survives.
+      //
+      // 日本語
+      // 中断せずに完了し、思考だけのターンが残ります（#9026）。
       expect(chat.getHistory().at(-1)).toEqual({
         role: 'model',
         parts: [{ thought: true, text: 'I should keep working.' }],
@@ -3049,6 +3179,10 @@ describe('LlmChat', async () => {
       vi.useFakeTimers();
       // Every attempt ends with a valid STOP and nothing else — the
       // deterministic shape that aborted whole headless runs before.
+      //
+      // 日本語
+      // 全ての試行が有効な STOP だけで終わります。この形式では以前、
+      // ヘッドレス実行が毎回途中で打ち切られていました。
       streamMock().mockImplementation(async () => streamOf(stopResponse([])));
       const { events, recordAssistantTurn, runChat } = await runToolResult(
         'prompt-id-tool-result-quiet-completion',
@@ -3060,6 +3194,10 @@ describe('LlmChat', async () => {
       expect(hasRetry(events)).toBe(true);
       // Not ending on the user's functionResponse: a placeholder model turn
       // keeps alternation, and the JSONL record carries the same text.
+      //
+      // 日本語
+      // ユーザーの functionResponse が履歴の末尾にならないよう、仮のモデルターンを
+      // 加えて役割の交互順を保ちます。JSONL にも同じテキストを記録します。
       expect(runChat.getHistory().at(-1)).toEqual(modelText('(empty content)'));
       expectRecordedMessage(recordAssistantTurn, [{ text: '(empty content)' }]);
     });
@@ -3068,6 +3206,12 @@ describe('LlmChat', async () => {
     // consumed by another error class; the attempt that follows must still
     // carry the acceptance instead of running un-armed into the exhausted
     // budget.
+    //
+    // 日本語
+    // 一度限りの受理を有効にした最終試行が延期されたり、
+    // 別の種類のエラーで消費されたりしても、次の試行に受理の設定を
+    // 引き継ぐ必要があります。引き継がないと、再試行枠を使い切った状態で
+    // 受理が無効なまま試行することになります。
     it.each<
       [
         string,
@@ -3080,6 +3224,9 @@ describe('LlmChat', async () => {
     >([
       [
         // Dies at the socket before its first chunk: replayable.
+        //
+        // 日本語
+        // 最初のチャンクが届く前にソケットが切断されるので、最初から再送できます。
         'still accepts a quiet completion when the armed attempt is transport-replayed (#9026)',
         'prompt-id-tool-result-armed-transport-replay',
         5,
@@ -3090,6 +3237,10 @@ describe('LlmChat', async () => {
       [
         // PROTOCOL_TAG_LEAK is rescheduled by the tag-leak retry branch with
         // the transient budget already spent (rearm keyed to that bucket).
+        //
+        // 日本語
+        // 一時エラー用の枠を使い切った後、タグ漏れの再試行分岐が PROTOCOL_TAG_LEAK を受けて
+        // 試行を再設定します。受理の再有効化は一時エラー用の枠で判定します。
         'still accepts a quiet completion when the armed attempt leaks protocol tags (#9026)',
         'prompt-id-tool-result-armed-tag-leak',
         5,
@@ -3100,6 +3251,10 @@ describe('LlmChat', async () => {
       [
         // Throttled (429) and rescheduled by the rate-limit branch; the
         // rescheduled attempt is still the final one.
+        //
+        // 日本語
+        // スロットリング（429）を受け、レート制限の分岐で試行を再設定します。
+        // 再設定しても、この試行が最後であることは変わりません。
         'still accepts a quiet completion when the armed attempt hits a rate limit (#9026)',
         'prompt-id-tool-result-armed-rate-limit',
         5,
@@ -3116,6 +3271,10 @@ describe('LlmChat', async () => {
       [
         // A non-NO_TOOL_RESULT_PROGRESS transient error takes the final
         // retry slot; the budget is shared, so the last attempt is armed.
+        //
+        // 日本語
+        // NO_TOOL_RESULT_PROGRESS 以外の一時エラーが残り一回の再試行枠を使います。
+        // 同じ枠を共有しているため、最終試行では受理が有効になります。
         'arms the quiet completion when a mixed error type exhausts the budget (#9026)',
         'prompt-id-tool-result-mixed-final-error',
         4,
@@ -3153,6 +3312,10 @@ describe('LlmChat', async () => {
       vi.useFakeTimers();
       // Two tag-leak retries exhaust only the tag-leak budget; that must NOT
       // arm acceptance, the full transient retry-first budget remains (#7039).
+      //
+      // 日本語
+      // タグ漏れによる二回の再試行で使い切るのは、その種類の枠だけです。
+      // 一時エラーではまだ全ての再試行が可能なので、受理を有効にしてはいけません（#7039）。
       quietExcept(
         (call) => call <= 2,
         () => streamThenThrow([], tagLeak()),
@@ -3163,6 +3326,9 @@ describe('LlmChat', async () => {
       );
 
       // Calls 3-6 exhaust the transient budget; only the 7th is armed.
+      //
+      // 日本語
+      // 3 回目から 6 回目の呼び出しで一時エラー用の枠を使い切り、7 回目だけ受理を有効にします。
       expectStreamCalls(7);
       expect(runChat.getHistory().at(-1)).toEqual(modelText('(empty content)'));
       expect(recordAssistantTurn).toHaveBeenCalledOnce();
@@ -3172,6 +3338,10 @@ describe('LlmChat', async () => {
       vi.useFakeTimers();
       // The armed attempt delivers text, then the socket dies: continuation
       // recovery must keep the one-shot acceptance (rearm at that branch).
+      //
+      // 日本語
+      // 受理を有効にした試行でテキストを届けた後にソケットが切断されます。
+      // 続行による復旧でも一度限りの受理を保つ必要があるため、その分岐で再度有効にします。
       quietExcept(
         (call) => call === 5,
         () => streamThenThrow([textChunk('partial answer')], socketReset()),
@@ -3183,6 +3353,9 @@ describe('LlmChat', async () => {
 
       expectStreamCalls(6);
       // The prefix survives; visible text means no placeholder is added.
+      //
+      // 日本語
+      // 続行前のテキストが残ります。表示可能なテキストがあるので、仮の内容は加えません。
       expect(runChat.getHistory().at(-1)).toEqual(modelText('partial answer'));
       expectRecordedMessage(recordAssistantTurn, [{ text: 'partial answer' }]);
     });
@@ -3203,6 +3376,9 @@ describe('LlmChat', async () => {
       expectStreamCalls(5);
       expect(runChat.getHistory().at(-1)).toEqual(content('model', imagePart));
       // History and JSONL share a source: the record holds the inlineData.
+      //
+      // 日本語
+      // 履歴と JSONL は元のデータを共有するため、記録にも inlineData が残ります。
       expectRecordedMessage(recordAssistantTurn, [imagePart]);
     });
 
@@ -3210,7 +3386,7 @@ describe('LlmChat', async () => {
       call: number,
     ) => AsyncGenerator<GenerateContentResponse>;
 
-    /** Answer every `generateContentStream` call with `make(call)` (1-based). */
+    /** Answer every `generateContentStream` call with `make(call)` (1-based). （generateContentStream の呼び出しごとに make(call) の結果を返します。call は 1 始まりです。） */
     const streamEach = (make: StreamMaker) => {
       let call = 0;
       streamMock().mockImplementation(async () => make(++call));
@@ -3219,6 +3395,9 @@ describe('LlmChat', async () => {
     /**
      * Answer every attempt with `make`, send the pending tool result on
      * `target`, and expect `type` exhaustion after 5 attempts.
+     *
+     * 日本語
+     * 試行ごとに make の結果を返し、target で保留中のツール結果を送信します。5 回の試行後、type の再試行枠を使い切ることを確認します。
      */
     async function expectToolResultExhaustion(
       promptId: string,
@@ -3266,6 +3445,11 @@ describe('LlmChat', async () => {
       // mapAnthropicFinishReasonToLlm maps Anthropic's `refusal` to SAFETY;
       // unmapped (FINISH_REASON_UNSPECIFIED), the armed attempt would accept
       // it as a quiet "(empty content)" completion, masking the refusal.
+      //
+      // 日本語
+      // mapAnthropicFinishReasonToLlm は Anthropic の refusal を SAFETY に変換します。
+      // この変換がなく FINISH_REASON_UNSPECIFIED になると、受理を有効にした試行は
+      // 進展のない「(empty content)」での完了とみなし、拒否が見えなくなります。
       const recordAssistantTurn = vi.fn();
       const recordingChat = chatWithRecorder(recordAssistantTurn);
       await expectToolResultExhaustion(
@@ -3275,6 +3459,9 @@ describe('LlmChat', async () => {
       );
       expect(recordAssistantTurn).not.toHaveBeenCalled();
       // The refusal must not be masked by an accepted placeholder turn.
+      //
+      // 日本語
+      // 仮のターンを受理して拒否が見えなくならないことを確認します。
       expect(
         recordingChat
           .getHistory()
@@ -3350,6 +3537,10 @@ describe('LlmChat', async () => {
       vi.useFakeTimers();
       // Guards `&& !part.thought` in the contentText filter: thought parts sit
       // inline, so unguarded, reasoning would count as progress (no retries).
+      //
+      // 日本語
+      // contentText フィルターの && !part.thought を検証します。思考の要素はほかの要素と一緒に届くので、
+      // この条件がなければ推論を進展とみなし、再試行しなくなります。
       streamEach((call) =>
         streamOf(
           stopResponse(
@@ -3469,7 +3660,7 @@ describe('LlmChat', async () => {
       );
     });
 
-    /** Stream `chunks`, send `test`, and expect the stream to complete. */
+    /** Stream `chunks`, send `test`, and expect the stream to complete. （chunks をストリームで返し、test を送信して、ストリームが完了することを確認します。） */
     async function expectCompletes(
       promptId: string,
       ...chunks: GenerateContentResponse[]
@@ -3492,6 +3683,9 @@ describe('LlmChat', async () => {
         'prompt-id-1',
         textChunk('valid response', 'STOP'),
         // Some providers emit a trailing usage-only chunk after finishReason.
+        //
+        // 日本語
+        // 一部のプロバイダーは finishReason の後で、使用量だけを含むチャンクを送ります。
         usageChunk({
           promptTokenCount: 11,
           candidatesTokenCount: 5,
@@ -3548,12 +3742,20 @@ describe('LlmChat', async () => {
           contents: [userText('hello')],
           // The send path window-clamps every main-turn request; with a
           // near-empty prompt the 32K default ceiling binds.
+          //
+          // 日本語
+          // メインターンの送信処理は毎回、コンテキスト枠に合わせて上限を調整します。
+          // プロンプトがほぼ空なら、既定の上限 32K が適用されます。
           config: { maxOutputTokens: 32_000 },
         },
         'prompt-id-1',
       );
       // The Footer-driving counter reflects prompt size only (the in-flight
       // round's output is not in history yet): promptTokenCount=42.
+      //
+      // 日本語
+      // フッターの表示に使うカウンターに反映されるのはプロンプトの大きさだけです。
+      // 進行中のラウンドの出力はまだ履歴にないため、promptTokenCount は 42 になります。
       expect(uiTelemetryService.setLastPromptTokenCount).toHaveBeenCalledWith(
         42,
       );
@@ -3593,6 +3795,11 @@ describe('LlmChat', async () => {
         // Each request extends the previous one: earlier entries are re-sent
         // byte-identically, so the injected blocks stay inside the cached
         // prefix instead of being re-prefilled every turn (#16259).
+        //
+        // 日本語
+        // 各リクエストは直前のリクエストに内容を加え、既存の項目はバイト単位で同じ状態で再送します。
+        // 挿入したブロックはキャッシュ済みの先頭部分に残るため、
+        // ターンごとにプリフィルし直す必要がありません（#16259）。
         const previous = requestAt(index).contents as Content[];
         expect(request.slice(0, previous.length)).toEqual(previous);
         expect(snapshots(request)).toHaveLength(index + 1);
@@ -3748,6 +3955,11 @@ describe('LlmChat', async () => {
       // Same entries and the same parts, but the request copy leads with the
       // catalog so the recovery prompt stays last (#16259). Stored history
       // keeps the appended order.
+      //
+      // 日本語
+      // 項目と要素は共通ですが、リクエスト用のコピーでは冒頭にカタログを置き、
+      // 復旧用のプロンプトを末尾に残します（#16259）。
+      // 保存する履歴は、追加した順序のままです。
       const durableRequest = prepare(recovery, { image: true }, false);
       const durableHistory = target.getHistory();
       expect(durableRequest).toHaveLength(durableHistory.length);
@@ -3824,6 +4036,10 @@ describe('LlmChat', async () => {
       expect(snapshot).toBeDefined();
       // Injected blocks lead; the instruction closes the entry, so a model
       // reading the tail still finds the task.
+      //
+      // 日本語
+      // 挿入したブロックを先頭に置き、指示を項目の末尾に置きます。
+      // モデルが末尾を読んでも、依頼内容が見つかります。
       expect(sent).toEqual([
         reminder,
         expect.objectContaining({ text: hookContext.text }),
@@ -3833,6 +4049,11 @@ describe('LlmChat', async () => {
       // Stored history keeps the assembled order, injected blocks last: the
       // transcript display projection and the resume receipt both read the
       // hook block at the tail, ahead of the catalog snapshot appended after it.
+      //
+      // 日本語
+      // 保存する履歴は組み立てた順序を保ち、挿入したブロックを末尾に置きます。
+      // 会話記録の表示用データと再開時の受領記録は、いずれも
+      // 後から追加したカタログのスナップショットより前にある、末尾のフックブロックを読みます。
       const storedUserEntry = chat
         .getHistory()
         .find((entry) =>
@@ -3867,6 +4088,10 @@ describe('LlmChat', async () => {
       )!;
       // Turn 1's entry is re-sent unchanged, so the injected blocks stay inside
       // the shared provider prefix instead of being re-prefilled every turn.
+      //
+      // 日本語
+      // 1 ターン目の項目はそのまま再送するため、挿入したブロックは
+      // プロバイダーの共通の先頭部分に残り、ターンごとのプリフィルが不要です。
       expect(replayed).toEqual(firstSent);
     });
 
@@ -3879,6 +4104,11 @@ describe('LlmChat', async () => {
       // One contiguous region: the marker, then a label and the image. The
       // cache passes count these trailing blocks, so they must not be split
       // or moved ahead of the prompt.
+      //
+      // 日本語
+      // マーカーに続けてラベルと画像を置き、一つの連続した範囲にします。
+      // キャッシュ処理は末尾のこれらのブロックを数えるため、
+      // ブロックを分割したりプロンプトより前に移動したりしてはいけません。
       const volatile = [
         {
           text: 'Recent images reattached',
@@ -3896,6 +4126,10 @@ describe('LlmChat', async () => {
 
       // The send path stamps tool-output provenance on the response part, so
       // compare the ordering by identity rather than by deep equality.
+      //
+      // 日本語
+      // 送信処理が応答要素にツール出力の由来を記録するため、
+      // 順序の比較には深い等価性の比較ではなく、オブジェクトの同一性を使います。
       const sentParts = (requestAt(0).contents as Content[]).at(-1)!.parts!;
       expect(sentParts).toHaveLength(6);
       expect(sentParts[0].functionResponse).toEqual(
@@ -3935,6 +4169,9 @@ describe('LlmChat', async () => {
       await sendDrain(parts, 'prompt-context-interleaved');
 
       // Only the appended block moves; the caller's own interleaving survives.
+      //
+      // 日本語
+      // 位置が変わるのは追記したブロックだけで、呼び出し元が並べた要素の相対順序は残ります。
       expect((requestAt(0).contents as Content[]).at(-1)!.parts).toEqual([
         parts[0],
         parts[1],
@@ -4114,6 +4351,10 @@ describe('LlmChat', async () => {
       async (_label, badValue) => {
         // Both hostile: both coerce to 0, so the per-chat counter stays 0 and
         // the `if (lastPromptTokenCount)` guard skips the global telemetry.
+        //
+        // 日本語
+        // いずれも不正な値で 0 に変換されるので、チャット単位のカウンターは 0 のままです。
+        // if (lastPromptTokenCount) の条件により、システム全体のテレメトリも記録しません。
         mockStream(
           textStream('response', {
             promptTokenCount: badValue,
@@ -4130,6 +4371,10 @@ describe('LlmChat', async () => {
         ).not.toHaveBeenCalled();
         // `coerceUsageCount` warns on hostile defined values (diagnosable
         // coercion); `null`/`undefined` (field omitted) must stay silent.
+        //
+        // 日本語
+        // coerceUsageCount は、不正な値が明示的に指定されたら変換を診断できるよう警告します。
+        // フィールドが省略されて null または undefined のときは警告しません。
         const warning = (text: string) =>
           mockDebugLoggerWarn.mock.calls.find(
             (args) => typeof args[0] === 'string' && args[0].includes(text),
@@ -4143,6 +4388,9 @@ describe('LlmChat', async () => {
           expect(promptWarn).toBeDefined();
           expect(warning('hostile totalTokenCount')).toBeDefined();
           // The hostile value must be embedded so logs are actionable.
+          //
+          // 日本語
+          // ログを見て対処できるよう、警告には不正な値そのものを含めます。
           expect(promptWarn?.[0]).toContain(String(badValue));
         }
       },
@@ -4232,7 +4480,7 @@ describe('LlmChat', async () => {
     });
     const toolCall = (id: string) => fnCall('tool', {}, id);
 
-    /** Stream `parts` as one chunk to model `m1`; return `target`'s history. */
+    /** Stream `parts` as one chunk to model `m1`; return `target`'s history. （parts を一つのチャンクとしてモデル m1 から流し、target の履歴を返します。） */
     async function consolidate(
       parts: Part[],
       message = 'h1',
@@ -4245,7 +4493,7 @@ describe('LlmChat', async () => {
       return target.getHistory();
     }
 
-    /** `consolidate`, then expect the model turn to hold `expected`. */
+    /** `consolidate`, then expect the model turn to hold `expected`. （consolidate を実行し、モデルターンが expected を保持することを確認します。） */
     async function expectConsolidated(
       parts: Part[],
       expected: Part[],
@@ -4290,6 +4538,11 @@ describe('LlmChat', async () => {
       // Several episodes split by tool calls (Anthropic interleaved thinking,
       // Responses reasoning items on parallel calls): one merged blob with the
       // first signature would discard the others and the interleaving.
+      //
+      // 日本語
+      // 複数の推論エピソードはツール呼び出しで区切られます。Anthropic の交互に現れる思考や、
+      // Responses の並列呼び出しに伴う推論項目が該当します。一つのブロックにまとめて先頭の署名だけを残すと、
+      // 残りの署名と要素が現れた順序が失われます。
       await expectConsolidated(
         [
           ...[thought('A'), sig('sigA'), toolCall('call1')],
@@ -4308,6 +4561,11 @@ describe('LlmChat', async () => {
       // recordAssistantTurn takes its own `message`: dropping reasoning only
       // there would keep history assertions green yet lose every
       // thoughtSignature on `--resume` replay.
+      //
+      // 日本語
+      // recordAssistantTurn は独自の message を受け取ります。この経路だけで推論が欠落すると、
+      // 履歴の検証は通ったままでも、--resume で再現した際に
+      // 全ての thoughtSignature が失われます。
       const recordAssistantTurn = vi.fn();
       await consolidate(
         [
@@ -4354,6 +4612,16 @@ describe('LlmChat', async () => {
       // user-set max_tokens skips MAX_TOKENS escalation and recovery, which a
       // functionCall would not (recovery's skip only exits a loop already
       // entered; escalation is gated only on `!hasUserMaxTokensOverride`).
+      //
+      // 日本語
+      // ep2 は署名だけのチャンクが届く前に MAX_TOKENS で切断されます。
+      // flushThoughtEpisode の「Known limitation」が扱うケースです。署名なしの思考が
+      // tool_use の隣に残ると、プロキシ経由の適応型思考を使う Claude ではセッションが進まなくなります。
+      // ツール結果が届いた後は、全てのリクエストが
+      // dropUnsignedThinkingFromAssistantMessages で例外になり、復旧できません。
+      // ユーザーが max_tokens を指定すると MAX_TOKENS の上限引き上げと復旧を両方省きますが、
+      // functionCall があるだけでは同じ動作になりません。復旧のスキップは
+      // 開始済みのループを抜けるだけで、上限の引き上げは !hasUserMaxTokensOverride だけで判定します。
       mockGeneratorConfig({ samplingParams: { max_tokens: 4096 } });
       const history = await consolidate(
         [signed('ep1', 'sig1'), toolCall('call1'), thought('ep2 partial')],
@@ -4376,6 +4644,15 @@ describe('LlmChat', async () => {
       // array (tried, reverted) can't tell that from DeepSeek's normal unsigned
       // output; a stream's own truncation only leaves the episode trailing.
       // Pins accepted behavior, not safety against such a proxy.
+      //
+      // 日本語
+      // 意図的に対処を見送った既知の問題です。末尾だけを調べる
+      // dropDanglingUnsignedTrailingThought では、プロキシがストリームの途中で
+      // 一つのエピソードの署名チャンクを落とし、署名なしの思考が
+      // functionCall より前に残るケースを検出できません（「Known limitation」を参照）。
+      // 配列全体を走査する案も試しましたが、DeepSeek の通常の署名なし出力と区別できず、元に戻しました。
+      // ストリーム自体が途中で切断された場合は、そのエピソードが末尾にだけ残ります。
+      // このテストは、上記のプロキシへの耐性ではなく、現状受け入れている動作を固定するものです。
       const history = await consolidate(
         [thought('reasoning with a dropped signature'), toolCall('call1')],
         'buried dangling episode',
@@ -4391,6 +4668,11 @@ describe('LlmChat', async () => {
       // Both wires end an episode with a signature-only chunk, so fresh text
       // after a signed episode starts a new one (e.g. reasoning for two
       // parallel tool calls streamed back to back).
+      //
+      // 日本語
+      // どちらの通信形式でも、署名だけのチャンクでエピソードが終わります。
+      // 署名済みのエピソードに新しいテキストが続けば、別のエピソードとして扱います。
+      // 並列のツール呼び出し二件の推論が連続して届く場合などが該当します。
       await expectConsolidated(
         [
           thought('A'),
@@ -4409,6 +4691,11 @@ describe('LlmChat', async () => {
       // anthropicContentGenerator emits one chunk per signature_delta event,
       // so a long signature arrives split; concatenating (not "first fragment
       // wins") rebuilds a valid, replayable signature.
+      //
+      // 日本語
+      // anthropicContentGenerator は signature_delta イベントごとに一つのチャンクを出すため、
+      // 長い署名はいくつかに分かれて届きます。先頭の断片だけを残さず全てを結合し、
+      // 再送できる有効な署名を復元します。
       await expectConsolidated(
         [
           thought('A'),
@@ -4426,6 +4713,11 @@ describe('LlmChat', async () => {
       // Guards `openEpisodeText.length > 0` in the split: else a signature
       // before its text (non-compliant proxy) flushes a phantom empty signed
       // episode, then the text unsigned: two corrupted parts, not one.
+      //
+      // 日本語
+      // 分割条件の openEpisodeText.length > 0 を検証します。この条件がなければ、
+      // 仕様に合わないプロキシが本文より先に署名を送ったとき、本文のない署名付きのエピソードと
+      // 署名なしの本文が別々に確定し、破損した要素が二つできます。
       await expectConsolidated(
         [sig('s'), thought('A')],
         [signed('A', 's')],
@@ -4439,6 +4731,12 @@ describe('LlmChat', async () => {
       // per delta before the signature chunk is the NORMAL shape. Without it
       // every block fragments into N-1 unsigned parts plus a signed tail (on
       // proxy-hosted Claude with a tool_use, the truncation hazard again).
+      //
+      // 日本語
+      // 分割条件の openEpisodeSignature !== '' を検証します。署名チャンクの前に
+      // 差分ごとの思考チャンクが並ぶのは、通常の形式です。この条件がなければ、
+      // 各ブロックは N-1 個の署名なしの要素と一つの署名付きの末尾に分かれます。
+      // プロキシ経由の Claude で tool_use がある場合、再び切断時の問題が生じます。
       await expectConsolidated(
         [thought('part one '), thought('part two'), sig('sig')],
         [signed('part one part two', 'sig')],
@@ -4459,6 +4757,10 @@ describe('LlmChat', async () => {
     it('should preserve two OpenAI-Responses-shaped reasoning episodes (JSON-encoded signature payloads), each next to the function_call it preceded', async () => {
       // Match the Responses converter's completed-item envelope, preserving
       // each summary and payload next to the tool call it preceded.
+      //
+      // 日本語
+      // Responses の変換器が出力する完了済み項目の形式に合わせ、
+      // 各要約とペイロードを、それに続いていたツール呼び出しのそばに残します。
       const sigA = JSON.stringify({ id: 'rs_1', encrypted_content: 'encA' });
       const sigB = JSON.stringify({ id: 'rs_2', encrypted_content: 'encB' });
       await expectConsolidated(
@@ -4546,6 +4848,10 @@ describe('LlmChat', async () => {
     it('should still record a mid-turn signature-only reasoning episode with no accompanying text, rather than dropping it', async () => {
       // An empty-text signature-only chunk may still be replayable (Anthropic
       // spec), so it stays its own Part even before a functionCall.
+      //
+      // 日本語
+      // 本文が空で署名だけのチャンクも、Anthropic の仕様では再送できる場合があります。
+      // functionCall の前にあっても、独立した Part として残します。
       await expectConsolidated(
         [
           ...[thought('visible reasoning'), sig('sig1'), toolCall('call1')],
@@ -4569,6 +4875,16 @@ describe('LlmChat', async () => {
       // purpose, update that doc. JSONL holds only because
       // `recordArgs.message` is built after the drop: a reorder would leave
       // the wedge shape for `--resume`.
+      //
+      // 日本語
+      // 既知の、許容している情報の欠落です。署名を付けない DeepSeek の応答が途中で切れると、
+      // 署名なしの [thought, functionCall, thought] が、
+      // 署名するプロバイダーの最終署名が欠落した場合と同じ形になります。そのため末尾の思考は
+      // 履歴と JSONL の両方から取り除きます。復旧結果をまとめる箇所で
+      // ターンに署名があることを条件にすると誤りです（該当箇所の説明を参照）。
+      // 意図的な変更でこの検証が失敗するなら、その説明も更新してください。JSONL で末尾が除かれるのは、
+      // 取り除いた後で recordArgs.message を組み立てるためです。順序が逆なら、
+      // --resume 時に復旧できない形が残ります。
       const recordAssistantTurn = vi.fn();
       const chatWithRecording = chatWithRecorder(recordAssistantTurn);
       await consolidate(
@@ -4607,21 +4923,21 @@ describe('LlmChat', async () => {
   });
 
   describe('auto-compression integration', () => {
-    /** The `info` payload of a COMPRESSED stream event. */
+    /** The `info` payload of a COMPRESSED stream event. （COMPRESSED ストリームイベントの info ペイロードです。） */
     const infoOf = (event: StreamEvent | undefined) =>
       (event as { info: ChatCompressionInfo }).info;
 
     const compressedEvent = (events: StreamEvent[]) =>
       events.find((event) => event.type === StreamEventType.COMPRESSED);
 
-    /** The pre-send auto pass NOOPs; the reactive pass compresses to `history`. */
+    /** The pre-send auto pass NOOPs; the reactive pass compresses to `history`. （送信前の自動圧縮は NOOP になり、エラー後の圧縮では結果を history に置き換えます。） */
     const reactiveCompaction = (
       originalTokenCount: number,
       history = summaryAck(),
     ) =>
       mockCompressOnce(noop(), compressed(originalTokenCount, 40_000, history));
 
-    /** One outcome per request: an Error rejects it, a stream answers it. */
+    /** One outcome per request: an Error rejects it, a stream answers it. （リクエストごとに一つの結果を使います。Error なら拒否し、ストリームなら応答します。） */
     const mockRequests = (
       ...outcomes: Array<Error | AsyncGenerator<GenerateContentResponse>>
     ) => {
@@ -4644,7 +4960,7 @@ describe('LlmChat', async () => {
         generateText,
       } as unknown as ReturnType<typeof mockConfig.getBaseLlmClient>);
 
-    /** ~172K estimated tokens of inherited history. */
+    /** ~172K estimated tokens of inherited history. （引き継いだ履歴は推定で約 172K トークンです。） */
     const largeInheritedHistory = (): Content[] => [
       userText('x'.repeat(688_000)),
       modelText('ack'),
@@ -4713,11 +5029,18 @@ describe('LlmChat', async () => {
 
       // The first send's compression rejects; streamDoneResolver must still
       // run so this.sendPromise resolves, or every later send blocks forever.
+      //
+      // 日本語
+      // 初回送信の圧縮は失敗します。それでも streamDoneResolver を実行して
+      // this.sendPromise を解決しないと、その後の送信が全て待ち続けます。
       await expect(send('first', 'prompt-id-deadlock-1')).rejects.toThrow(
         'compression API down',
       );
 
       // A leaked lock would hang this NOOP send.
+      //
+      // 日本語
+      // ロックを解放し忘れると、この NOOP の送信が止まります。
       compressSpy.mockResolvedValueOnce(noop());
       mockStream(textStream('second response'));
       await sendDrain('second', 'prompt-id-deadlock-2');
@@ -4729,6 +5052,10 @@ describe('LlmChat', async () => {
       const compressSpy = mockCompress(noop());
       // Fail the post-compression getRequestHistory, not the hard-tier
       // estimator's getHistoryShallow(true) (used at lastPromptTokenCount 0).
+      //
+      // 日本語
+      // 圧縮後の getRequestHistory で失敗させます。上限到達時の推定が
+      // lastPromptTokenCount が 0 の場合に使う getHistoryShallow(true) は失敗させません。
       vi.spyOn(
         chat as unknown as { getRequestHistory: () => Content[] },
         'getRequestHistory',
@@ -4762,6 +5089,10 @@ describe('LlmChat', async () => {
 
       // The service's threshold check sees the seeded inherited size, not
       // the constructor default of 0.
+      //
+      // 日本語
+      // サービスの閾値判定は、コンストラクターの既定値である 0 ではなく、
+      // あらかじめ設定した引き継ぎ履歴のサイズを受け取ります。
       const compressSpy = mockCompress(noop(123_456));
       mockStream(textStream());
       await sendDrain('go', 'prompt-id-seed', subagentChat);
@@ -4770,6 +5101,11 @@ describe('LlmChat', async () => {
       // The effective count, not the bare seed: 123,456 + char/4 of 'go' (1),
       // lastOutputTokenCount 0. The exact value catches over- and
       // under-counting on the send path.
+      //
+      // 日本語
+      // 実際の判定に使うカウントは基準値だけでなく、123,456 に go の文字数を 4 で割った推定値 1 を加えた数です。
+      // lastOutputTokenCount は 0 です。値を正確に検証することで、
+      // 送信処理での過大計上と過小計上の両方を検出します。
       expect(compressSpy.mock.calls[0][1].originalTokenCount).toBe(123_457);
       expect(compressSpy.mock.calls[0][1].precomputedEffectiveTokens).toBe(
         123_457,
@@ -4808,6 +5144,10 @@ describe('LlmChat', async () => {
 
       // The ACP send re-appends the block after a compaction of its own and
       // still forwards the option, so this rescue must not add a second copy.
+      //
+      // 日本語
+      // ACP の送信側は独自に圧縮した後でブロックを再び追加し、オプションも渡します。
+      // この救済処理では同じブロックをもう一つ追加してはいけません。
       await drain(
         await chat.sendMessageStream(
           'test-model',
@@ -4845,6 +5185,11 @@ describe('LlmChat', async () => {
       // The COMPRESSED conjunct is the whole gate: `compressionInfo` is
       // assigned on every send (NOOP on the exact-route arm), so without it
       // the rescue would re-append on every suppressed turn.
+      //
+      // 日本語
+      // COMPRESSED の条件が追加の可否を決めます。compressionInfo は送信のたびに代入され、
+      // ルートが正確に一致する分岐では NOOP になります。この条件がなければ、
+      // 抑制したターン全てで救済処理がブロックを再追加します。
       expect(
         chat
           .getHistory()
@@ -4900,11 +5245,17 @@ describe('LlmChat', async () => {
 
     it('persists the in-flight user turn in the in-send compression snapshot', async () => {
       // Resume replaces history with this pre-push compression snapshot.
+      //
+      // 日本語
+      // 再開時は、入力を追加する前に撮ったこの圧縮スナップショットで履歴を置き換えます。
       const compressedHistory: Content[] = [
         { role: 'user', parts: [{ text: 'COMPACTION_SUMMARY' }] },
         { role: 'model', parts: [{ text: 'ACK' }] },
       ];
       // Derive ids synchronously, as the real recording service does.
+      //
+      // 日本語
+      // 実際の記録サービスと同じく、同期的に ID を求めます。
       const recordedPromptIds: Array<Array<string | null>> = [];
       const recordChatCompression = vi.fn(
         (payload: { compressedHistory: Content[] }) => {
@@ -4950,10 +5301,16 @@ describe('LlmChat', async () => {
         ),
       ).toEqual(['COMPACTION_SUMMARY', 'ACK', 'QUESTION_P']);
       // The mark must already be on the recorded copy.
+      //
+      // 日本語
+      // 記録用のコピーにもこの時点で印が付いている必要があります。
       const promptIds = recordedPromptIds[0]!;
       expect(promptIds).toEqual([null, null, promptId]);
 
       // Round-trip the persisted shape through the resume builder.
+      //
+      // 日本語
+      // 永続化した形式を再開用のビルダーに通し、同じ内容を取り出せることを確認します。
       const resumed = buildApiHistoryFromConversation({
         messages: [
           {
@@ -4991,6 +5348,12 @@ describe('LlmChat', async () => {
       // pendingUserMessage, lastPromptTokenCount), so the first send after
       // inherited history (count 0) can compact: sendMessageStream MUST pass
       // its user message through tryCompress to service.compress.
+      //
+      // 日本語
+      // 簡易判定は estimatePromptTokens(history, pendingUserMessage, lastPromptTokenCount) で
+      // プロンプトの大きさを見積もります。履歴を引き継いだ後の初回送信でも、カウントが 0 の状態から
+      // 圧縮を実行できるよう、sendMessageStream はユーザーメッセージを
+      // tryCompress 経由で service.compress に渡す必要があります。
       expect(chat.getLastPromptTokenCount()).toBe(0);
 
       const compressSpy = mockCompressOnce(compressed(150_000, 40_000));
@@ -5010,10 +5373,13 @@ describe('LlmChat', async () => {
         'prompt-id-first-turn',
       );
       // COMPRESSED first: fed the pending message, the cheap-gate sized it.
+      //
+      // 日本語
+      // 初めに COMPRESSED が届きます。送信待ちのメッセージが簡易判定に渡り、大きさが見積もられたことを示します。
       const first = await stream.next();
       expect(first.done).toBe(false);
       expect(first.value?.type).toBe(StreamEventType.COMPRESSED);
-      await drain(stream); // releases the send-lock
+      await drain(stream); // releases the send-lock（送信ロックを解放します。）
 
       expect(compressSpy).toHaveBeenCalledTimes(1);
       const passedOpts = compressSpy.mock.calls[0][1];
@@ -5033,12 +5399,23 @@ describe('LlmChat', async () => {
       // token anchor cache sharing needs: sendMessageStream → tryCompress →
       // real compress → cheap-gate (172K anchor) → real splitter →
       // cache-sharing request (mocked at baseLlmClient) → persistence.
+      //
+      // 日本語
+      // レビューの R3.4 に対応します。上のテストはサービスをモックするので、
+      // 実際の簡易判定は実行しません。このテストではキャッシュ共有に必要な
+      // プロバイダーのトークン数を基準値にし、sendMessageStream から tryCompress、
+      // 実際の compress、簡易判定（基準値 172K）、実際の分割処理、
+      // キャッシュ共有リクエスト（baseLlmClient でモック）、永続化まで一連の処理を実行します。
       chat.setHistory(largeInheritedHistory());
       chat.setLastPromptTokenCount(172_000);
       expect(chat.getLastPromptTokenCount()).toBe(172_000);
 
       // 200K DEFAULT_TOKEN_LIMIT: auto 170K, hard 177K; ~172K sits between,
       // so the cheap-gate (force=false) compacts without hard-rescue.
+      //
+      // 日本語
+      // DEFAULT_TOKEN_LIMIT が 200K なら自動圧縮の閾値は 170K、上限到達時の閾値は 177K です。
+      // 約 172K はその間に収まるので、上限到達時の救済処理を使わず簡易判定（force=false）で圧縮します。
       const coldSpy = vi.spyOn(sideQueryModule, 'runSideQuery');
       const generateText = vi.fn().mockResolvedValue(snapshotReply());
       withBaseLlmClient(generateText);
@@ -5048,6 +5425,9 @@ describe('LlmChat', async () => {
         await sendCollect('follow-up after restore', 'prompt-r3-4'),
       );
       // Google GenAI takes the cache-sharing request, not the cold query.
+      //
+      // 日本語
+      // Google GenAI はキャッシュを共有するリクエストを使い、キャッシュのない問い合わせは使いません。
       expect(generateText).toHaveBeenCalled();
       expect(coldSpy).not.toHaveBeenCalled();
     });
@@ -5057,6 +5437,12 @@ describe('LlmChat', async () => {
       // baseline is derived locally and the service skips cache sharing for
       // the cold side query. A gate re-sourced from opts.originalTokenCount
       // would mis-route to the shared path; a dropped derivation zeroes it.
+      //
+      // 日本語
+      // プロバイダーの基準値がない場合の R3.4 です。lastPromptTokenCount が 0 のとき、
+      // 0 以外の基準値をローカルで求め、サービスはキャッシュを共有せず
+      // 補助問い合わせを行います。判定が opts.originalTokenCount を基準にすると
+      // 誤って共有経路に入り、算出処理を省くと値が 0 になってしまいます。
       chat.setHistory(largeInheritedHistory());
       expect(chat.getLastPromptTokenCount()).toBe(0);
 
@@ -5089,6 +5475,10 @@ describe('LlmChat', async () => {
 
       // 1: auto-compression fails. The service saw 0; tryCompress's failure
       // branch then increments the chat's counter to 1.
+      //
+      // 日本語
+      // 1 回目は自動圧縮が失敗します。サービスへのカウントは 0 で、
+      // tryCompress の失敗分岐がチャットのカウンターを 1 に増やします。
       compressSpy.mockResolvedValueOnce(
         failed(CompressionStatus.COMPRESSION_FAILED_API_ERROR, 100_000),
       );
@@ -5099,11 +5489,19 @@ describe('LlmChat', async () => {
       // 2: a forced /compress succeeds. force bypasses the breaker but still
       // forwards the carried counter (1) as-is; success must reset it so
       // later auto-compressions are not suppressed.
+      //
+      // 日本語
+      // 2 回目は強制した /compress が成功します。force によって停止条件を通過しますが、
+      // 引き継いだカウンター（1）はそのまま渡します。成功したらカウンターをリセットし、
+      // 以降の自動圧縮が無効のままにならないようにします。
       compressSpy.mockResolvedValueOnce(compressed(100_000, 30_000));
       await chat.tryCompress('prompt-latch-force', true);
       expect(compressSpy.mock.calls[1][1].consecutiveFailures).toBe(1);
 
       // 3: the next auto-compression sees the reset counter.
+      //
+      // 日本語
+      // 3 回目となる次の自動圧縮では、リセット済みのカウンターを読みます。
       compressSpy.mockResolvedValueOnce(noop(30_000));
       mockStream(textStream());
       await sendDrain('second', 'prompt-latch-2');
@@ -5219,14 +5617,30 @@ describe('LlmChat', async () => {
       // actual count: this is the only assertion covering the
       // producer→`tryCompress`→`compress()` hops, so dropping either forward
       // or swapping in `actualTokens` must turn it red (#13432).
+      //
+      // 日本語
+      // 上限はエラーに含まれる最初の数値、limitTokens です。このテストだけが
+      // 生成元から tryCompress を経て compress() に届くまでの値を検証します。
+      // いずれかの段階で値の受け渡しを省いた場合も、
+      // actualTokens に置き換えた場合もテストが失敗する必要があります（#13432）。
       expect(reactiveOpts.observedServerCeiling).toBe(128_000);
       // The kind travels on the same producer→`tryCompress`→`compress()`
       // hops: an input-bound ceiling must not size an output budget
       // downstream (#13876).
+      //
+      // 日本語
+      // 上限の種類も、同じく生成元から tryCompress を経て compress() に渡ります。
+      // 入力に対する上限を使って、後段で出力枠の大きさを
+      // 決めないことを確認します（#13876）。
       expect(reactiveOpts.observedServerCeilingKind).toBe('total');
       // The route that reported the ceiling must travel with it, or the
       // service cannot tell a retry on that route from a side-query on another
       // one (#13876). Same producer→tryCompress→compress() hop.
+      //
+      // 日本語
+      // 上限を報告したルートも、一緒に渡す必要があります。
+      // そうすることでサービスは同じルートでの再試行と、別ルートへの
+      // 補助問い合わせを区別できます（#13876）。生成元から tryCompress を経て compress() に伝わります。
       expect(reactiveOpts.requestRouteKey).toBe(
         mockConfig.getModelRouteIdentity(mockConfig.getModel()),
       );
@@ -5235,6 +5649,10 @@ describe('LlmChat', async () => {
       expect(events[0]?.type).toBe(StreamEventType.COMPRESSED);
       // The overflow message reports the actual count (135000), so the
       // published original count is provider-authoritative: no `~` marker.
+      //
+      // 日本語
+      // 上限超過のメッセージに実際のトークン数（135000）があるので、公開する元のカウントは
+      // プロバイダーの測定値です。推定を示す ~ は付きません。
       expect(infoOf(events[0]).originalTokenCountIsEstimated).toBe(false);
       expect(events[1]?.type).toBe(StreamEventType.RETRY);
       expect(events[1]).not.toHaveProperty('retryInfo');
@@ -5353,6 +5771,11 @@ describe('LlmChat', async () => {
       // The side queries strip marked snapshots unconditionally, so witness
       // them with the catalog ACTIVE: under suppression their strip and the
       // curated readers' conditional filter produce the same payload.
+      //
+      // 日本語
+      // 補助問い合わせは印の付いたスナップショットを常に除くので、確認時は
+      // カタログを有効にします。抑制中は補助問い合わせによる除去と
+      // 選別済みの読み取りで行う条件付きの除去が、同じリクエスト内容になります。
       catalog = CATALOG_SENTINEL;
       expect(JSON.stringify(chat.getHistoryShallow())).toContain(
         CATALOG_SENTINEL,
@@ -5414,6 +5837,10 @@ describe('LlmChat', async () => {
       ];
       // The fixture appends the answer to the same array, so freeze what the
       // retry must have captured before the send runs.
+      //
+      // 日本語
+      // フィクスチャーは同じ配列に応答を追加するため、
+      // 再試行で記録しておくべき内容を送信前に固定します。
       const expectedContents = structuredClone(compressedHistory);
       reactiveCompaction(135_000, compressedHistory);
       mockRequests(
@@ -5441,12 +5868,18 @@ describe('LlmChat', async () => {
       // its snapshot is what recovery re-sends, so replaying the captured
       // pre-compaction contents would durably persist the oversized request
       // that the provider just rejected.
+      //
+      // 日本語
+      // 試行ごとに一回記録します。再試行で記録するのは圧縮後の履歴です。
+      // 復旧ではその時のスナップショットを送り直します。圧縮前に記録した内容を再送すると、
+      // プロバイダーが拒否したばかりの大きすぎるリクエストが
+      // 永続化されてしまいます。
       expect(snapshots).toHaveLength(2);
       expect(snapshots[1]).not.toEqual(snapshots[0]);
       expect(snapshots[1]).toEqual(expectedContents);
     });
 
-    /** Reactive overflow without an actual count: the baseline is a `~` projection. */
+    /** Reactive overflow without an actual count: the baseline is a `~` projection. （実測値がない状態で上限超過に対処する場合、基準値は ~ を付けた推定値です。） */
     async function expectProjectedBaseline(
       message: string,
       promptId: string,
@@ -5465,6 +5898,10 @@ describe('LlmChat', async () => {
     it('uses the parsed context limit when reactive overflow lacks an actual token count', async () => {
       // No actual token count: the published original count is the parsed
       // limit, a projection that must keep the `~` estimated marker.
+      //
+      // 日本語
+      // 実際のトークン数がないので、表示する圧縮前のカウントには解析できた上限を使います。
+      // これは推定値であるため、~ を残します。
       await expectProjectedBaseline(
         "This model's maximum context length is 128000 tokens.",
         'prompt-id-reactive-limit-only',
@@ -5472,7 +5909,7 @@ describe('LlmChat', async () => {
       );
     });
 
-    /** A mid-stream `error` must compact (first) instead of replaying. */
+    /** A mid-stream `error` must compact (first) instead of replaying. （ストリームの途中で error が届いた場合は、再送より先に圧縮する必要があります。） */
     async function expectCompactsInsteadOfReplay(
       error: Error,
       promptId: string,
@@ -5485,6 +5922,10 @@ describe('LlmChat', async () => {
       const events = await sendCollect('latest', promptId);
       // A replay would emit a plain RETRY with no COMPRESSED event at all
       // and never call compress.
+      //
+      // 日本語
+      // 再送では通常の RETRY が出るだけで、COMPRESSED は一度も出ず、
+      // compress も呼び出されません。
       expect(events[0]?.type).toBe(StreamEventType.COMPRESSED);
       expect(compressSpy).toHaveBeenCalledTimes(2);
       expect(events[1]?.type).toBe(StreamEventType.RETRY);
@@ -5496,6 +5937,12 @@ describe('LlmChat', async () => {
       // (no status, a request id, `Range` unknown to the permanence list): a
       // retryable upstream failure. Re-sending cannot shrink it (continuation
       // grows it), so the gate must fall through to one-shot compaction.
+      //
+      // 日本語
+      // ゲートウェイは、入力長の超過による拒否を、すでに HTTP 200 を返したストリームに送ります。
+      // ステータスなしでリクエスト ID があり、Range は恒久エラーの一覧にないため、
+      // 再試行可能な上流エラーになります。再送してもサイズは縮まず、途中からの続行ではむしろ増えるので、
+      // 一度限りの圧縮に進む必要があります。
       await expectCompactsInsteadOfReplay(
         Object.assign(
           new Error(
@@ -5512,6 +5959,11 @@ describe('LlmChat', async () => {
       // Byte-size sibling: a proxy's bare 413 reason phrase (no status, a
       // request id) is a retryable upstream failure; only the payload-overflow
       // exclusion keeps it out of the replay gate.
+      //
+      // 日本語
+      // 同様の事例として、バイト数による拒否もあります。プロキシがステータスを付けず HTTP 413 の理由文と
+      // リクエスト ID だけを返すと、再試行可能な上流エラーになります。
+      // ペイロード超過を除外する判定だけが、このエラーを再送の対象から外します。
       await expectCompactsInsteadOfReplay(
         Object.assign(new Error('413 Request Entity Too Large'), {
           requestID: 'req-1',
@@ -5524,6 +5976,10 @@ describe('LlmChat', async () => {
       mockGeneratorConfig({ contextWindowSize: 262_144 });
       // Neither actual nor limit tokens parsed: the configured window is a
       // fallback projection and must keep the `~` estimated marker.
+      //
+      // 日本語
+      // 実際のトークン数も上限も解析できないとき、設定されたコンテキスト枠を代替の推定値として使います。
+      // 推定を示す ~ は残す必要があります。
       await expectProjectedBaseline(
         'context_length_exceeded',
         'prompt-id-reactive-window-fallback',
@@ -5689,6 +6145,11 @@ describe('LlmChat', async () => {
       // Reactive compression is force=true (tryCompress skips its increment);
       // the overflow handler bumps the counter by 1, so only repeated reactive
       // failures latch the breaker, not one transient error (R1.2).
+      //
+      // 日本語
+      // 上限超過後の圧縮は force=true なので、tryCompress はカウンターを増やしません。
+      // 上限超過の処理で 1 だけ増やし、一時エラー一回では止めず、
+      // 何度も圧縮に失敗した場合に停止状態にします（R1.2）。
       expect(compressSpy.mock.calls[2][1].consecutiveFailures).toBe(1);
     });
 
@@ -5717,18 +6178,27 @@ describe('LlmChat', async () => {
   // Past `computeThresholds(window).hard`, sendMessageStream lets a latched
   // breaker recover and calls tryCompress with force=true, so
   // MAX_CONSECUTIVE_FAILURES never gates the attempt that saves the request.
+  //
+  // 日本語
+  // タスク 9（P3）では、上限超過時の救済圧縮を API 呼び出しより前に行います。
+  // computeThresholds(window).hard を超えた場合、sendMessageStream は停止状態でも
+  // 復旧を試せるよう、tryCompress を force=true で呼び出します。
+  // これにより、リクエストを救済する試行を MAX_CONSECUTIVE_FAILURES で止めません。
   describe('sendMessageStream hard-tier rescue', () => {
     /**
      * 200K raw window; thresholds use the FULL window (the output clamp
      * replaced the reservation): effective = 200K − 20K SUMMARY_RESERVE,
      * hard = max(180K − 3K, auto + 3K) = 177K; 176K + a message tips over.
+     *
+     * 日本語
+     * コンテキスト枠の全体は 200K です。出力枠を事前に確保する方式から送信時に上限を調整する方式に変えたため、閾値の計算では枠全体を使います。実効枠は 200K − 20K（SUMMARY_RESERVE）で、hard = max(180K − 3K, auto + 3K) = 177K です。176K にメッセージを加えるとこれを超えます。
      */
     beforeEach(() => {
       mockGeneratorConfig({ contextWindowSize: 200_000 });
     });
 
     type CompressSpy = ReturnType<typeof mockCompress>;
-    /** 720K chars: far over the hard threshold. */
+    /** 720K chars: far over the hard threshold. （720K 文字は、上限到達時の閾値を大幅に超えます。） */
     const oversizedHistory = (): Content[] => [
       userText('x'.repeat(720_000)),
       modelText('ack'),
@@ -5744,7 +6214,7 @@ describe('LlmChat', async () => {
       return { target, recordChatCompression };
     }
 
-    /** The rescue rejected before any request and rolled the counts back. */
+    /** The rescue rejected before any request and rolled the counts back. （救済処理はリクエスト送信前に失敗し、カウントを元に戻しました。） */
     function expectRolledBack(
       target: LlmChat,
       recordChatCompression: ReturnType<typeof vi.fn>,
@@ -5760,7 +6230,7 @@ describe('LlmChat', async () => {
       );
     }
 
-    /** From 176,999 tokens, `count` sends each reject with `error`. */
+    /** From 176,999 tokens, `count` sends each reject with `error`. （初期値を 176,999 トークンとし、count 回の送信を全て error で失敗させます。） */
     async function expectRescueRejections(
       count: number,
       messagePrefix: string,
@@ -5775,7 +6245,7 @@ describe('LlmChat', async () => {
       }
     }
 
-    /** The bound held: MAX forced attempts, then one request and a logged skip. */
+    /** The bound held: MAX forced attempts, then one request and a logged skip. （上限が守られ、強制試行を MAX 回行った後、リクエストを一回送って圧縮のスキップをログに記録しました。） */
     function expectRescueSkipped(compressSpy: CompressSpy, promptId: string) {
       expect(compressSpy).toHaveBeenCalledTimes(MAX_CONSECUTIVE_FAILURES);
       expect(compressSpy.mock.calls.map(([, opts]) => opts.force)).toEqual(
@@ -5790,7 +6260,7 @@ describe('LlmChat', async () => {
       );
     }
 
-    /** The second compress call's force flag and 177K-threshold estimate. */
+    /** The second compress call's force flag and 177K-threshold estimate. （compress の二回目の呼び出しに渡した force フラグと、177K の閾値の判定に使う推定値です。） */
     function expectFollowUp(compressSpy: CompressSpy, forced: boolean) {
       const opts = compressSpy.mock.calls[1][1];
       expect(opts.force).toBe(forced);
@@ -5801,7 +6271,7 @@ describe('LlmChat', async () => {
       }
     }
 
-    /** Send 'hi' as `model` on a fresh chat seeded at `seed` tokens. */
+    /** Send 'hi' as `model` on a fresh chat seeded at `seed` tokens. （seed トークンを設定した新規チャットで、model を使って hi を送信します。） */
     async function sendHiOnFreshChat(
       promptId: string,
       seed?: number,
@@ -5836,6 +6306,10 @@ describe('LlmChat', async () => {
 
       // Seed JUST under the 177K hard threshold; the pending message's few
       // estimate-tokens push it over, so the rescue must trigger.
+      //
+      // 日本語
+      // 初期値を上限到達時の閾値 177K の直前に置きます。まだ送っていないメッセージの
+      // 推定トークン数が数トークン加わるだけで閾値を超え、救済処理が必要になります。
       target.setLastPromptTokenCount(176_999);
       const userMessage = 'this is the next user message';
       await sendDrain(userMessage, 'prompt-id-hard-rescue-forces', target);
@@ -5846,6 +6320,11 @@ describe('LlmChat', async () => {
       // trigger='auto' is the orphan-strip safety wire (C1): without it
       // force=true defaults compactTrigger to 'manual', stripping the trailing
       // model+functionCall mid tool-loop.
+      //
+      // 日本語
+      // trigger='auto' は、対応する結果のないツール呼び出しが誤って除かれるのを防ぎます（C1）。
+      // 指定しなければ force=true により compactTrigger が既定の 'manual' となり、
+      // ツール処理の途中で末尾にある model と functionCall を取り除いてしまいます。
       expect(passedOpts.trigger).toBe('auto');
       expect(passedOpts.pendingUserMessage).toBeDefined();
       expect(passedOpts.pendingUserMessage?.role).toBe('user');
@@ -5866,6 +6345,11 @@ describe('LlmChat', async () => {
       // The snapshot carries the pending turn the compression belongs to:
       // resume replaces history wholesale at the compression record, so a
       // snapshot without it would resurrect the answer with no question.
+      //
+      // 日本語
+      // 圧縮に対応する送信待ちのターンを、スナップショットに含めます。
+      // 再開時は圧縮の記録で履歴全体を置き換えるため、
+      // スナップショットにこのターンがなければ、質問を欠いたまま回答が復元されます。
       expect(recordPayload.summaryPrefixLength).toBe(summaryAck().length);
       expect(recordPayload.compressedHistory).toEqual([
         ...summaryAck(),
@@ -6005,6 +6489,11 @@ describe('LlmChat', async () => {
     // From a 50K seed, a first send primes the counters with `usage`, then a
     // small follow-up sends. `noopTokens` undefined: the follow-up's compress
     // is a hard-tier COMPRESSED rescue; otherwise every compress NOOPs there.
+    //
+    // 日本語
+    // 初期値を 50K とし、一回目の送信の usage でカウンターを設定します。
+    // 次に短いメッセージを送信します。noopTokens が undefined なら、
+    // 二回目の送信は上限到達時の救済で COMPRESSED になり、それ以外では全ての compress が NOOP になります。
     it.each<
       [
         string,
@@ -6328,6 +6817,14 @@ describe('LlmChat', async () => {
       // skips tryCompress's `if (!force)`), only the reactive handler does,
       // so zeroing each send would oscillate the counter 0↔1. Forward it
       // as-is; a COMPRESSED result resets it in the post-call handler.
+      //
+      // 日本語
+      // compress の !force チェックにより、force=true で停止条件はすでに無視されます。
+      // 停止状態でも呼び出し前のリセットは不要です。事前にリセットすると、繰り返し失敗する場合に
+      // 停止が効かなくなります。上限到達時の救済が失敗しても force によって
+      // tryCompress の if (!force) を通らないため、カウンターを増やすのは上限超過後の処理だけです。
+      // 送信ごとにリセットすると 0 と 1 を行き来します。値をそのまま渡し、
+      // COMPRESSED が返った後の処理でリセットします。
       const compressSpy = vi.spyOn(
         ChatCompressionService.prototype,
         'compress',
@@ -6335,6 +6832,10 @@ describe('LlmChat', async () => {
 
       // 1: latch the breaker with MAX_CONSECUTIVE_FAILURES below-hard
       // failures (cheap-gate path, force=false).
+      //
+      // 日本語
+      // 1 回目の手順では、上限未到達の状態で MAX_CONSECUTIVE_FAILURES 回失敗させ、
+      // 自動圧縮を停止します。簡易判定の経路で、force=false です。
       compressSpy.mockResolvedValue(
         failed(
           CompressionStatus.COMPRESSION_FAILED_INFLATED_TOKEN_COUNT,
@@ -6349,12 +6850,20 @@ describe('LlmChat', async () => {
       }
       // Pre-increment: the i-th call sees i; the chat's counter is now
       // MAX_CONSECUTIVE_FAILURES (latched).
+      //
+      // 日本語
+      // 増加前の値を確認します。i 番目の呼び出しには i が渡り、現在のチャットのカウンターは
+      // MAX_CONSECUTIVE_FAILURES に達して停止状態です。
       expect(compressSpy.mock.calls.at(-1)![1].consecutiveFailures).toBe(
         MAX_CONSECUTIVE_FAILURES - 1,
       );
 
       // 2: in the hard tier the rescue fires (force=true) and its COMPRESSED
       // result triggers the post-call reset.
+      //
+      // 日本語
+      // 2 回目の手順では、上限到達時に救済処理（force=true）が実行されます。
+      // 戻り値が COMPRESSED なので、呼び出し後にカウンターをリセットします。
       compressSpy.mockClear();
       compressSpy.mockResolvedValueOnce(compressed(178_000, 40_000));
       chat.setLastPromptTokenCount(176_999);
@@ -6363,12 +6872,19 @@ describe('LlmChat', async () => {
       expect(compressSpy).toHaveBeenCalledTimes(1);
       expect(compressSpy.mock.calls[0][1].force).toBe(true);
       // Forwarded as-is: the LATCHED value, NOT zero.
+      //
+      // 日本語
+      // 0 にせず、停止状態に達した値をそのまま渡します。
       expect(compressSpy.mock.calls[0][1].consecutiveFailures).toBe(
         MAX_CONSECUTIVE_FAILURES,
       );
 
       // 3: a below-hard follow-up (force=false) forwards 0, proving the
       // post-call reset ran on step 2's result.
+      //
+      // 日本語
+      // 3 回目の手順では、上限未到達の次の送信（force=false）に 0 を渡します。
+      // 手順 2 の結果を受けて、呼び出し後のリセットが実行されたことが分かります。
       compressSpy.mockClear();
       compressSpy.mockResolvedValueOnce(noop(40_000));
       chat.setLastPromptTokenCount(50_000);
@@ -6381,7 +6897,7 @@ describe('LlmChat', async () => {
       const compressSpy = mockCompressOnce(noop());
       mockStream(textStream());
 
-      chat.setLastPromptTokenCount(50_000); // well below the 177K hard threshold
+      chat.setLastPromptTokenCount(50_000); // well below the 177K hard threshold（上限到達時の閾値 177K を大幅に下回ります。）
       await sendDrain('small message', 'prompt-id-hard-rescue-below');
 
       expect(compressSpy).toHaveBeenCalledTimes(1);
@@ -6393,6 +6909,12 @@ describe('LlmChat', async () => {
       // old reservation hard-rescued a 170K prompt on 200K (hard ~111K); now
       // hard = 177K, so the cheap-gate path runs and the request is clamped:
       // maxOutputTokens = 200000 − ~170001 − 10000 (margin) ≈ 20K.
+      //
+      // 日本語
+      // claude-sonnet-4-6 の出力上限 65,536 は、64K の上限に収めます。
+      // 旧来の事前確保方式では 200K 枠で 170K のプロンプトを扱うと救済処理に入っていました（閾値は約 111K）。
+      // 現在の閾値は 177K なので、簡易判定を通ってリクエストの出力枠を調整します。
+      // maxOutputTokens = 200000 − 約 170001 − 10000（余裕）で、約 20K になります。
       mockGeneratorConfig({
         model: 'claude-sonnet-4-6',
         contextWindowSize: 200_000,
@@ -6407,10 +6929,17 @@ describe('LlmChat', async () => {
       );
 
       // 170K < hard (177K): cheap-gate, not rescue.
+      //
+      // 日本語
+      // 170K は上限到達時の閾値 177K を下回るため、簡易判定を使います。
       expect(compressSpy).toHaveBeenCalledTimes(1);
       expect(compressSpy.mock.calls[0][1].force).toBe(false);
       // char/4("hi") = 1 token, ×1.5 safety factor (ceil'd) = 2: estimate
       // 170,002, room = 200,000 − 170,002 − 10,000.
+      //
+      // 日本語
+      // hi の文字数を 4 で割ると 1 トークンと見積もり、1.5 倍の安全係数を掛けて切り上げると 2 です。
+      // 推定値は 170,002 で、残りは 200,000 − 170,002 − 10,000 です。
       const maxOutputTokens = sentMaxOutputTokens();
       expect(maxOutputTokens).toBe(19_998);
       expect(170_000 + maxOutputTokens!).toBeLessThanOrEqual(200_000);
@@ -6572,6 +7101,11 @@ describe('LlmChat', async () => {
       // The failed turn charges nothing: ownership must survive into the next
       // turn's gate estimate even though the flag is authoritative — re-adding
       // the estimation conjunct at the gate must turn this red.
+      //
+      // 日本語
+      // 失敗したターンのトークン数は計上しません。確定値フラグが有効でも、
+      // 次のターンの判定に使う推定値まで、要素の所有元の情報を引き継ぐ必要があります。
+      // 判定に推定値の場合だけに限定する条件を戻すと、このテストは失敗するはずです。
       expect(chat.getLastPromptTokenCount()).toBe(5000);
 
       const compressSpy = mockCompress(noop());
@@ -6638,6 +7172,10 @@ describe('LlmChat', async () => {
       const retained = getAutoMemorySnapshot([], 'replay catalog')!;
       // A distinct part object with the same text: dedup compares text, so
       // only the replayed copy is newly owned.
+      //
+      // 日本語
+      // 同じテキストを持つ別の要素オブジェクトです。重複判定はテキストを比較するため、
+      // 再送したコピーだけに新たな所有元を記録します。
       const replayed = { ...retained };
       const target = newChat({
         history: [content('user', retained), modelText('ack')],
@@ -6646,6 +7184,10 @@ describe('LlmChat', async () => {
       mockStream(textStream('replayed again'));
       // Dedup returns undefined here (the catalog text already matches), so
       // the marking loop is the only thing that owns the replayed part.
+      //
+      // 日本語
+      // カタログのテキストはすでに同じなので、重複判定はここで undefined を返します。
+      // 再送した要素の所有元を記録するのは、このループだけです。
       await sendDrain(
         [{ text: 'retry' }, replayed],
         'catalog-replay-carried',
@@ -6960,6 +7502,10 @@ describe('LlmChat', async () => {
       const pending = (requestAt(0).contents as Content[]).at(-1)!;
       // The catalog leads the pending turn now: injected context sits ahead of
       // the user's own text so the instruction stays last (#16259).
+      //
+      // 日本語
+      // 送信待ちのターンはカタログから始まるようになりました。挿入するコンテキストを
+      // ユーザーのテキストより前に置き、依頼が末尾に来るようにします（#16259）。
       expect(
         pending.parts?.some(
           (part) =>
@@ -6984,6 +7530,9 @@ describe('LlmChat', async () => {
       await sendHiOnFreshChat('prompt-window-clamp-ceiling', 50_000);
 
       // Room = 200K − ~50K − 10K = ~140K; the 32K default ceiling binds.
+      //
+      // 日本語
+      // 残りは 200K − 約 50K − 10K で約 140K ですが、既定の上限 32K が適用されます。
       expect(sentMaxOutputTokens()).toBe(32_000);
     });
 
@@ -7007,14 +7556,24 @@ describe('LlmChat', async () => {
       // system-prompt + tool-schema overhead: unpadded, a 40K window would
       // grant ~30K against a real ~18K+ prompt (E2E dry-run: 18,359 + 26,764
       // = 45,123 > 40,000). The 20K pad drops the grant to ~10K.
+      //
+      // 日本語
+      // lastPromptTokenCount が 0 の場合、文字数を 4 で割る推定では
+      // システムプロンプトとツールスキーマの約 15K～20K を見落とします。余裕を加えなければ、
+      // 40K の枠で実際のプロンプトが約 18K 以上あるのに約 30K を割り当てます。
+      // E2E の試行では 18,359 + 26,764 = 45,123 が 40,000 を超えました。20K の余裕により割り当ては約 10K に下がります。
       mockGeneratorConfig({ contextWindowSize: 40_000 });
       mockCompress(noop());
       mockStream(textStream('first send'));
 
-      await sendHiOnFreshChat('prompt-first-send-clamp-pad'); // fresh: count 0
+      await sendHiOnFreshChat('prompt-first-send-clamp-pad'); // fresh: count 0（新規の状態なので、カウントは 0 です。）
 
       // 40000 − (1-token estimate + 20000 pad) − 10000 margin = 9,999,
       // NOT the ~30K an unpadded estimate would produce.
+      //
+      // 日本語
+      // 40000 −（推定 1 トークン + 余裕 20000）− 余裕 10000 = 9,999 です。
+      // 余裕を足さない推定で算出される約 30K より小さくなります。
       expect(sentMaxOutputTokens()).toBe(9_999);
     });
 
@@ -7037,7 +7596,7 @@ describe('LlmChat', async () => {
       expect(sentMaxOutputTokens()).toBe(9_919);
     });
 
-    /** A fresh 40K-window chat seeded with an estimated 79-token count. */
+    /** A fresh 40K-window chat seeded with an estimated 79-token count. （40K の枠と、79 トークンという推定の初期値を持つ新しいチャットです。） */
     function estimatedSeedChat(text: string, usage: UsageMetadata) {
       mockGeneratorConfig({ contextWindowSize: 40_000 });
       mockCompress(noop(79));
@@ -7085,6 +7644,11 @@ describe('LlmChat', async () => {
       // 65,536-token local model: the old flat 64K reservation left 1,536
       // input tokens and rejected a ~6K prompt. Now it sends normally with the
       // model's 32,768 limit (room 65,536 − ~6,280 − 10,000 ≈ 49K).
+      //
+      // 日本語
+      // 65,536 トークンのローカルモデルでは、従来は一律に 64K を事前確保していたため、
+      // 入力に 1,536 トークンしか使えず、約 6K のプロンプトが拒否されました。現在は
+      // 残りが 65,536 − 約 6,280 − 10,000 で約 49K となり、モデルの上限 32,768 で正常に送信できます。
       mockGeneratorConfig({
         model: 'qwen3coder-64k',
         contextWindowSize: 65_536,
@@ -7099,13 +7663,16 @@ describe('LlmChat', async () => {
       );
 
       // Normal auto-path cheap-gate (force=false), NOT hard-tier rescue.
+      //
+      // 日本語
+      // 上限到達時の救済に入らず、通常の自動圧縮の簡易判定（force=false）を使います。
       expect(compressSpy).toHaveBeenCalledTimes(1);
       expect(compressSpy.mock.calls[0][1].force).toBe(false);
       expect(sentMaxOutputTokens()).toBe(32_768);
     });
   });
 
-  /** Make every `structuredClone` call throw; returns the spy. */
+  /** Make every `structuredClone` call throw; returns the spy. （structuredClone が呼び出されるたびに例外を投げるようにし、スパイを返します。） */
   const forbidDeepClone = () =>
     vi.spyOn(globalThis, 'structuredClone').mockImplementation(() => {
       throw new Error('unexpected deep clone');
@@ -7524,6 +8091,11 @@ describe('LlmChat', async () => {
     // Walk-only accessor for `useLlmStream.handleCompletedTools`' dedup pass,
     // skipping getHistory()'s multi-ms structuredClone on long sessions.
     // Contract: every user-turn fr id, deduped; other parts and turns ignored.
+    //
+    // 日本語
+    // useLlmStream.handleCompletedTools の重複除去で使う、走査専用のアクセサーです。
+    // 長いセッションで数ミリ秒かかる getHistory() の structuredClone を省きます。
+    // ユーザーターンの全ての functionResponse ID を重複なく返し、ほかの要素やターンは無視します。
     const frTurn = (output: string, id: string) =>
       content('user', fnResponse('read_file', { output }, id));
 
@@ -7545,6 +8117,9 @@ describe('LlmChat', async () => {
 
     it('skips functionCall parts in model turns (only user[fr] counts)', () => {
       // Walking every turn would pull in (and double-count) functionCall ids.
+      //
+      // 日本語
+      // 全てのターンを走査すると、functionCall の ID まで拾い、二重に数えることになります。
       chat.setHistory([
         content('model', fnCall('read_file', {}, 'cid_model')),
         frTurn('u', 'cid_user'),
@@ -7557,6 +8132,9 @@ describe('LlmChat', async () => {
 
     it('collapses duplicate fr ids across multiple user turns to one Set entry', () => {
       // Dedup callers only ask "is this id paired anywhere", so a Set fits.
+      //
+      // 日本語
+      // 重複除去の呼び出し元は、その ID に対応する結果がどこかにあるかだけを調べるので、Set が適しています。
       chat.setHistory([frTurn('1', 'cid_dup'), frTurn('2', 'cid_dup')]);
 
       const ids = chat.getHistoryFunctionResponseIds();
@@ -7566,6 +8144,9 @@ describe('LlmChat', async () => {
 
     it('handles entries with no parts and parts with no functionResponse', () => {
       // Malformed history (missing parts, empty parts) must not crash.
+      //
+      // 日本語
+      // 履歴が壊れて要素が省略されたり空になったりしても、処理はクラッシュしてはいけません。
       chat.setHistory([
         { role: 'user', parts: undefined as unknown as Part[] },
         { role: 'user', parts: [] },
@@ -7577,6 +8158,9 @@ describe('LlmChat', async () => {
 
     it('does not deep-clone history (returns a fresh Set, not aliased to internal state)', () => {
       // Mutating the returned Set must not bleed into the next call.
+      //
+      // 日本語
+      // 返された Set を変更しても、次の呼び出しには影響しません。
       chat.setHistory([frTurn('v', 'cid_immut')]);
 
       const first = chat.getHistoryFunctionResponseIds();
@@ -7757,6 +8341,10 @@ describe('LlmChat', async () => {
     it('keeps the first answered call for an id reused across turns and skips orphan response ids', () => {
       // The fingerprint is the replay oracle: a reused id keeps naming the
       // call first executed under it; an orphan functionResponse adds nothing.
+      //
+      // 日本語
+      // 再送は指紋で判定します。ID を再利用しても、その ID で最初に実行した呼び出しを指し続けます。
+      // 対応する呼び出しのない functionResponse では指紋を追加しません。
       chat.setHistory([
         content('model', readCall('cid_reused', 'a.ts')),
         content(
@@ -8008,7 +8596,7 @@ describe('LlmChat', async () => {
       inlineData: { mimeType, data },
     });
 
-    /** The TPM-throttling 429 that makes the primary eligible for fallback. */
+    /** The TPM-throttling 429 that makes the primary eligible for fallback. （1 分あたりのトークン数の制限による 429 で、主モデルがフォールバック対象になります。） */
     const tpmCapacityError = () =>
       Object.assign(
         new StreamContentError(
@@ -8017,7 +8605,7 @@ describe('LlmChat', async () => {
         { status: 429 },
       );
 
-    /** A primary stream that reports usage and then fails with `error`. */
+    /** A primary stream that reports usage and then fails with `error`. （使用量を報告した後に error で失敗する主モデルのストリームです。） */
     const usageThenThrow = (error: unknown) =>
       streamThenThrow(
         [
@@ -8028,7 +8616,7 @@ describe('LlmChat', async () => {
         error,
       );
 
-    /** Serve `resolveForModel` through `getBaseLlmClient`; returns it. */
+    /** Serve `resolveForModel` through `getBaseLlmClient`; returns it. （getBaseLlmClient 経由で resolveForModel を提供し、同じ resolveForModel を返します。） */
     function mockResolver(resolveForModel: ReturnType<typeof vi.fn>) {
       vi.mocked(mockConfig.getBaseLlmClient).mockReturnValue({
         resolveForModel,
@@ -8036,7 +8624,7 @@ describe('LlmChat', async () => {
       return resolveForModel;
     }
 
-    /** No primary retries and `fallbacks` resolved by `resolveForModel`. */
+    /** No primary retries and `fallbacks` resolved by `resolveForModel`. （主モデルの再試行は行わず、fallbacks は resolveForModel で解決します。） */
     function wireFallbacks(
       fallbacks: string[],
       resolveForModel: ReturnType<typeof vi.fn> = vi.fn(),
@@ -8051,6 +8639,13 @@ describe('LlmChat', async () => {
       // constant default would collapse every fallback onto one key). Include
       // the route's authType when a fallback config carries one, so the helper
       // can also express same-model different-route health (R15).
+      //
+      // 日本語
+      // 可用性の記録は、解決済みルートの識別情報を代替モデルのキーに使います。
+      // フォールバックのテストでルートを区別できるよう、モデルに個別の識別情報を割り当てます。
+      // 既定の固定値では全ての代替モデルが同じキーになるためです。
+      // 代替モデルの設定に authType がある場合はルートに含めます。
+      // 同じモデルでも異なるルートで可用性が異なる状態を表せます（R15）。
       vi.mocked(mockConfig.getModelRouteIdentity).mockImplementation(
         (model?: string, config?: { authType?: string }) =>
           model
@@ -8060,7 +8655,7 @@ describe('LlmChat', async () => {
       return mockResolver(resolveForModel);
     }
 
-    /** A `resolveForModel` result serving `model` from `generateContentStream`. */
+    /** A `resolveForModel` result serving `model` from `generateContentStream`. （generateContentStream から model を提供する resolveForModel の結果です。） */
     const fallbackRoute = (
       model: string,
       generateContentStream: unknown,
@@ -8073,7 +8668,7 @@ describe('LlmChat', async () => {
       model,
     });
 
-    /** Fallbacks `fallback-a` then `fallback-b`, each on its own stream mock. */
+    /** Fallbacks `fallback-a` then `fallback-b`, each on its own stream mock. （fallback-a、fallback-b の順に試し、それぞれに個別のストリームのモックを使います。） */
     function wireTwoFallbacks(
       configA?: Record<string, unknown>,
       configB?: Record<string, unknown>,
@@ -8094,7 +8689,7 @@ describe('LlmChat', async () => {
       return { fallbackA, fallbackB, resolveForModel };
     }
 
-    /** Resolve the exact vision-agent image route; returns `resolveForModel`. */
+    /** Resolve the exact vision-agent image route; returns `resolveForModel`. （画像用エージェントの画像ルートを厳密に解決し、resolveForModel を返します。） */
     const mockVisionRoute = (
       generateContentStream: unknown,
       maxRetries: number,
@@ -8169,7 +8764,7 @@ describe('LlmChat', async () => {
       );
     });
 
-    /** The primary fails with `error`; the fallback chain stays untouched. */
+    /** The primary fails with `error`; the fallback chain stays untouched. （主モデルは error で失敗し、代替モデルは一つも試しません。） */
     async function expectNoFallback(
       error: Error,
       promptId: string,
@@ -8191,6 +8786,9 @@ describe('LlmChat', async () => {
     /**
      * A read_file tool_use attempt throws `error` and the retry answers `text`:
      * history must end [user, model(text)] with no functionCall anywhere.
+     *
+     * 日本語
+     * read_file の tool_use を含む試行が error を投げ、再試行は text を返します。履歴の末尾は [user, model(text)] となり、functionCall はどこにも残りません。
      */
     async function expectPartialRolledBack(
       callId: string,
@@ -8226,6 +8824,9 @@ describe('LlmChat', async () => {
     it('should retry on invalid content, succeed, and report metrics', async () => {
       vi.useFakeTimers();
       // A fresh generator per attempt: invalid empty text, then valid.
+      //
+      // 日本語
+      // 試行ごとに新しいジェネレーターを使い、初回は無効な空のテキスト、次は有効なテキストを出力します。
       streamMock()
         .mockImplementationOnce(async () => streamOf(textChunk('')))
         .mockImplementationOnce(async () => textStream('Successful response'));
@@ -8239,6 +8840,9 @@ describe('LlmChat', async () => {
       expect(chunks.some((c) => c.type === StreamEventType.RETRY)).toBe(true);
       expect(hasChunkText(chunks, 'Successful response')).toBe(true);
       // History recorded once, with no duplicates.
+      //
+      // 日本語
+      // 履歴には一回だけ記録され、重複はありません。
       const history = chat.getHistory();
       expect(history.length).toBe(2);
       expect(history[0]).toEqual(userText('test'));
@@ -8310,6 +8914,9 @@ describe('LlmChat', async () => {
       await expectStreamExhaustion(await send('test', 'prompt-id-retry-fail'));
 
       // 1 initial + 4 transient retries.
+      //
+      // 日本語
+      // 初回 1 回と、一時エラーによる再試行 4 回です。
       expectStreamCalls(5);
       expect(mockLogContentRetry).toHaveBeenCalledTimes(4);
       expect(mockLogContentRetryFailure).toHaveBeenCalledTimes(1);
@@ -8499,6 +9106,11 @@ describe('LlmChat', async () => {
       // The functionCall triggers the partial push, then a TPM 429 fires; the
       // retry must drop the partial first, or it is a second consecutive
       // `model` entry with an orphan tool_use (invalid alternation + a 400).
+      //
+      // 日本語
+      // functionCall により途中までの内容が履歴に入り、その後でトークン数の制限による 429 が発生します。
+      // 再試行前に途中までの項目を取り除く必要があります。残すと二つの model 項目が続き、
+      // 対応する結果のない tool_use が残って役割の交互順が崩れ、HTTP 400 になります。
       await expectPartialRolledBack(
         'call_failed_retry_attempt',
         '/tmp/a.txt',
@@ -8516,6 +9128,11 @@ describe('LlmChat', async () => {
       // The transient budget (NO_FINISH_REASON / NO_RESPONSE_TEXT) has its own
       // popPendingPartialAssistantTurn call site the rate-limit case cannot
       // pin; this cut retries after the initial 2000 ms delay.
+      //
+      // 日本語
+      // 一時エラー用の再試行枠（NO_FINISH_REASON と NO_RESPONSE_TEXT）には、
+      // レート制限のテストでは確認できない独自の popPendingPartialAssistantTurn の呼び出しがあります。
+      // この切断では最初の 2000 ms の待機後に再試行します。
       await expectPartialRolledBack(
         'call_transient_retry_partial',
         '/tmp/t.txt',
@@ -8823,8 +9440,16 @@ describe('LlmChat', async () => {
       // The session-token-limit gate reads the count keyed by the REQUEST
       // route; a fallback serves the same request (the session model never
       // changes), so the count must survive that read (#9454).
+      //
+      // 日本語
+      // セッションのトークン上限の判定は、リクエスト側のルートをキーにカウントを読みます。
+      // 代替モデルも同じリクエストに応答し、セッションのモデルは変わらないので、
+      // カウントはこの読み取りでも有効な必要があります（#9454）。
       expect(chat.getLastPromptTokenCount('test-model@route')).toBe(99_999);
       // It still belongs to the request route: other routes invalidate it.
+      //
+      // 日本語
+      // カウントは引き続きリクエスト側のルートに属し、別のルートから読み取ると無効になります。
       expect(chat.getLastPromptTokenCount('other-model@route')).toBe(0);
     });
 
@@ -8913,18 +9538,27 @@ describe('LlmChat', async () => {
       fallbackB.mockImplementation(async () => textStream('fallback-b ok'));
 
       // Request 1: primary exhausts, fallback-a exhausts, fallback-b serves.
+      //
+      // 日本語
+      // リクエスト 1 では主モデルと fallback-a が再試行枠を使い切り、fallback-b が応答します。
       const events1 = await sendSessionCollect('test', 'prompt-availability');
       expect(hasChunkText(events1, 'fallback-b ok')).toBe(true);
       expect(fallbackA).toHaveBeenCalledTimes(1);
       expect(fallbackB).toHaveBeenCalledTimes(1);
 
       // Request 2, same turn: fallback-a is skipped, fallback-b serves again.
+      //
+      // 日本語
+      // 同じターンのリクエスト 2 では fallback-a を除き、再び fallback-b が応答します。
       const events2 = await sendSessionCollect('test', 'prompt-availability');
       expect(hasChunkText(events2, 'fallback-b ok')).toBe(true);
       expect(fallbackA).toHaveBeenCalledTimes(1);
       expect(fallbackB).toHaveBeenCalledTimes(2);
 
       // Request 3, new turn: fallback-a is re-probed once (and exhausts again).
+      //
+      // 日本語
+      // 新しいターンのリクエスト 3 では fallback-a の可用性を一度確認し、再び枠を使い切ります。
       const events3 = await sendSessionCollect(
         'test',
         'prompt-availability-turn-2',
@@ -8959,10 +9593,20 @@ describe('LlmChat', async () => {
       // unavailable; a mutant gating the primary on the ledger would skip it.
       // fallback-a is marked unavailable so request 2 also exercises the skip read.
       // Marks use the resolved route key the ledger keys on (wireFallbacks mock).
+      //
+      // 日本語
+      // 可用性の記録で制御するのは代替モデルの選択だけです。主モデルは毎回試します。
+      // 記録上は利用不可でも、回復している可能性があるためです。
+      // 主モデルにも記録を適用するように変えると、ここで主モデルが飛ばされます。
+      // fallback-a を利用不可と記録し、リクエスト 2 でその記録を読み取って飛ばす処理も検証します。
+      // 可用性の記録が参照する解決済みルートのキーを使って印を付けます（wireFallbacks のモック）。
       service.markTerminal('test-model@test0001', 'quota');
       service.markTerminal('fallback-a@test0001', 'quota');
 
       // Request 1: the primary serves despite being marked unavailable.
+      //
+      // 日本語
+      // リクエスト 1 では、利用不可と記録した主モデルが応答します。
       streamMock().mockImplementationOnce(async () => textStream('primary ok'));
       const events1 = await sendSessionCollect(
         'test',
@@ -8973,6 +9617,10 @@ describe('LlmChat', async () => {
 
       // Request 2, same turn: the primary is attempted again (now fails), the
       // ledger skips fallback-a, and fallback-b serves.
+      //
+      // 日本語
+      // 同じターンのリクエスト 2 でも主モデルを試し、今度は失敗します。
+      // 可用性の記録に従って fallback-a を飛ばし、fallback-b が応答します。
       streamMock().mockRejectedValueOnce(tpmCapacityError());
       fallbackB.mockImplementation(async () => textStream('fallback-b ok'));
       const events2 = await sendSessionCollect(
@@ -8983,6 +9631,9 @@ describe('LlmChat', async () => {
       expect(fallbackA).not.toHaveBeenCalled();
       expect(fallbackB).toHaveBeenCalledTimes(1);
       // The primary was attempted on both requests despite the terminal mark.
+      //
+      // 日本語
+      // 利用不可の印があっても、両方のリクエストで主モデルを試しました。
       expectStreamCalls(2);
     });
 
@@ -9013,6 +9664,10 @@ describe('LlmChat', async () => {
 
       // Request 1: primary exhausts, fallback-a exhausts (ordinal 1), fallback-b
       // serves (ordinal 2).
+      //
+      // 日本語
+      // リクエスト 1 では、主モデルと 1 番目の fallback-a が再試行枠を使い切り、
+      // 2 番目の fallback-b が応答します。
       const events1 = await sendSessionCollect('test', 'prompt-ordinal');
       expect(fallbackEvents(events1)).toEqual([
         fallbackEvent('test-model', 'fallback-a', 1),
@@ -9022,6 +9677,11 @@ describe('LlmChat', async () => {
       // Request 2, same turn: fallback-a is skipped by the ledger BEFORE the
       // ordinal increments, so fallback-b's ordinal is 1, not 2. A mutant moving
       // the skip below fallbackIndex++ would report 2 here.
+      //
+      // 日本語
+      // 同じターンのリクエスト 2 では、順番を増やす前に可用性の記録を読み、fallback-a を飛ばします。
+      // そのため、fallback-b は 1 番目になります。
+      // スキップを fallbackIndex++ の後に移すと、ここで 2 番目と報告してしまいます。
       const events2 = await sendSessionCollect('test', 'prompt-ordinal');
       expect(fallbackEvents(events2)).toEqual([
         fallbackEvent('test-model', 'fallback-b', 1),
@@ -9055,6 +9715,9 @@ describe('LlmChat', async () => {
       fallbackB.mockImplementation(async () => textStream('fallback-b ok'));
 
       // Request 1: fallback-a exhausts and is marked unavailable for the turn.
+      //
+      // 日本語
+      // リクエスト 1 では fallback-a が再試行枠を使い切り、このターンでは利用不可と記録します。
       const events1 = await sendSessionCollect('test', 'prompt-retry');
       expect(hasChunkText(events1, 'fallback-b ok')).toBe(true);
       expect(fallbackA).toHaveBeenCalledTimes(1);
@@ -9062,6 +9725,10 @@ describe('LlmChat', async () => {
 
       // Request 2 reuses the prompt id but is an explicit Retry: it is a turn
       // boundary, so fallback-a is re-probed instead of staying skipped.
+      //
+      // 日本語
+      // リクエスト 2 は同じプロンプト ID を使う明示的な再試行です。
+      // ターンの境界となるため、fallback-a を飛ばさず、再度利用できるか確認します。
       const events2 = await sendSessionCollect('test', 'prompt-retry', true);
       expect(hasChunkText(events2, 'fallback-b ok')).toBe(true);
       expect(fallbackA).toHaveBeenCalledTimes(2);
@@ -9095,6 +9762,9 @@ describe('LlmChat', async () => {
       fallbackB.mockImplementation(async () => textStream('fallback-b ok'));
 
       // Live turn 1: fallback-a exhausts and is consumed for this turn.
+      //
+      // 日本語
+      // 実行中のターン 1 では fallback-a が再試行枠を使い切り、このターンでは利用済みになります。
       await sendSessionCollect('test', 'turn-1');
       expect(fallbackA).toHaveBeenCalledTimes(1);
 
@@ -9102,10 +9772,19 @@ describe('LlmChat', async () => {
       // turn and uses an id no prompt-id blacklist would match. It must not
       // rotate the live turn's key (which would un-consume fallback-a); it keeps
       // the gate-off behaviour and tries fallback-a itself.
+      //
+      // 日本語
+      // サブエージェントの送信は deriveConfig で Config を共有しますが、セッションのターンには属しません。
+      // 送信の ID は、除外対象のプロンプト ID 一覧には一致しません。実行中のターンのキーを切り替えてはいけません。
+      // キーを切り替えると fallback-a が未使用に戻ります。この送信では記録による判定を無効のままにし、
+      // fallback-a を試します。
       await sendCollect('test', 'session-1#agent-1#0');
       expect(fallbackA).toHaveBeenCalledTimes(2);
 
       // Back on live turn 1: fallback-a is still consumed, so it stays skipped.
+      //
+      // 日本語
+      // 実行中のターン 1 に戻ると fallback-a は使い切ったままなので、引き続き飛ばします。
       const events3 = await sendSessionCollect('test', 'turn-1');
       expect(hasChunkText(events3, 'fallback-b ok')).toBe(true);
       expect(fallbackA).toHaveBeenCalledTimes(2);
@@ -9136,6 +9815,10 @@ describe('LlmChat', async () => {
       const capacityError = tpmCapacityError();
       // Primary: 429 on live request 1, serves the background round, 429 on
       // live request 2.
+      //
+      // 日本語
+      // 主モデルは通常のリクエスト 1 で 429 を返し、バックグラウンドのラウンドでは応答し、
+      // 通常のリクエスト 2 で再び 429 を返します。
       streamMock()
         .mockRejectedValueOnce(capacityError)
         .mockResolvedValueOnce(textStream('background ok'))
@@ -9144,12 +9827,20 @@ describe('LlmChat', async () => {
       fallbackB.mockImplementation(async () => textStream('fallback-b ok'));
 
       // Live turn 1 consumes fallback-a.
+      //
+      // 日本語
+      // 実行中のターン 1 で fallback-a を使い切ります。
       await sendSessionCollect('test', 'turn-1');
       expect(fallbackA).toHaveBeenCalledTimes(1);
 
       // A background round driven through turnModelRound (the subagent shared
       // loop / unified-loop speculation shape) shares the Config but is not a
       // session turn; it must not rotate the live turn's key.
+      //
+      // 日本語
+      // turnModelRound 経由のバックグラウンドラウンドは、サブエージェントの共有ループや
+      // 統合ループでの先行処理の形を取り、Config を共有します。セッションのターンに属さないため、
+      // 実行中のターンのキーを切り替えてはいけません。
       const background = turnModelRound(chat, 'test-model');
       const iterator = background.sendRound(
         {
@@ -9166,6 +9857,9 @@ describe('LlmChat', async () => {
       expect(fallbackA).toHaveBeenCalledTimes(1);
 
       // Live turn 1's next request still skips fallback-a.
+      //
+      // 日本語
+      // 実行中のターン 1 の次のリクエストでも、引き続き fallback-a を飛ばします。
       const events2 = await sendSessionCollect('test', 'turn-1');
       expect(hasChunkText(events2, 'fallback-b ok')).toBe(true);
       expect(fallbackA).toHaveBeenCalledTimes(1);
@@ -9193,17 +9887,28 @@ describe('LlmChat', async () => {
       const capacityError = tpmCapacityError();
       streamMock().mockRejectedValue(capacityError);
       // fallback-a 429s once, then recovers.
+      //
+      // 日本語
+      // fallback-a は一度 429 を返した後に回復します。
       fallbackA
         .mockRejectedValueOnce(capacityError)
         .mockResolvedValueOnce(textStream('fallback-a ok'));
 
       // First forked send: fallback-a exhausts; the request fails. The internal
       // send must not mark fallback-a consumed in the shared ledger.
+      //
+      // 日本語
+      // 分岐した最初の送信では fallback-a が再試行枠を使い切り、リクエストは失敗します。
+      // この内部の送信では、共有の可用性記録に fallback-a を利用済みとして登録してはいけません。
       await expect(sendCollect('test', 'forked_query')).rejects.toThrow();
       expect(fallbackA).toHaveBeenCalledTimes(1);
 
       // Second forked send: fallback-a has recovered and must be tried again,
       // not skipped because a prior forked send consumed it.
+      //
+      // 日本語
+      // 分岐した二回目の送信では fallback-a が回復しているので、改めて試行する必要があります。
+      // 先の分岐で再試行枠を使い切ったことを理由に飛ばしてはいけません。
       const events2 = await sendCollect('test', 'forked_query');
       expect(hasChunkText(events2, 'fallback-a ok')).toBe(true);
       expect(fallbackA).toHaveBeenCalledTimes(2);
@@ -9229,12 +9934,18 @@ describe('LlmChat', async () => {
       );
       const capacityError = tpmCapacityError();
       // Primary 429s on the live turn, then recovers for the background send.
+      //
+      // 日本語
+      // 主モデルは通常のターンで 429 を返し、バックグラウンド送信までに回復します。
       streamMock()
         .mockRejectedValueOnce(capacityError)
         .mockResolvedValueOnce(textStream('primary ok'));
       fallbackA.mockRejectedValue(capacityError);
 
       // Live turn: fallback-a exhausts and is consumed for the turn.
+      //
+      // 日本語
+      // 通常のターンでは fallback-a が枠を使い切り、そのターンの利用済みとして記録されます。
       await expect(
         sendSessionCollect('test', 'prompt-live-mark'),
       ).rejects.toThrow();
@@ -9248,6 +9959,12 @@ describe('LlmChat', async () => {
       // must not rotate the turn key or clear the live turn's consumed mark —
       // not merely be skipped itself. Observe the write half directly: the
       // background send issues no ledger write or turn-boundary call at all.
+      //
+      // 日本語
+      // isSessionTurn を付けないバックグラウンド送信に回復した主モデルが応答しても、
+      // ターンのキーを切り替えたり、通常のターンの利用済みの印を消したりしてはいけません。
+      // この送信自体が判定から外れたことに加え、書き込み側を直接確認します。
+      // バックグラウンド送信は、可用性の記録の更新もターンの境界処理の呼び出しも一切行いません。
       const ledgerWrites = [
         vi.spyOn(service, 'markRetryOncePerTurn'),
         vi.spyOn(service, 'consumeStickyAttempt'),
@@ -9290,6 +10007,9 @@ describe('LlmChat', async () => {
       );
       const capacityError = tpmCapacityError();
       // Primary: 429 on request 1, recovered on the Retry, 429 again on request 3.
+      //
+      // 日本語
+      // 主モデルはリクエスト 1 で 429 を返し、明示的な再試行で回復して、リクエスト 3 で再び 429 を返します。
       streamMock()
         .mockRejectedValueOnce(capacityError)
         .mockResolvedValueOnce(textStream('primary ok'))
@@ -9298,11 +10018,18 @@ describe('LlmChat', async () => {
       fallbackB.mockImplementation(async () => textStream('fallback-b ok'));
 
       // Request 1: fallback-a exhausts and is consumed for the turn.
+      //
+      // 日本語
+      // リクエスト 1 で fallback-a が再試行枠を使い切り、このターンの利用済みとして記録されます。
       await sendSessionCollect('test', 'prompt-retry-primary');
       expect(fallbackA).toHaveBeenCalledTimes(1);
 
       // Request 2 is an explicit Retry that the recovered primary serves. The
       // turn boundary must still reset the ledger even though no fallback runs.
+      //
+      // 日本語
+      // リクエスト 2 は明示的な再試行で、回復した主モデルが応答します。
+      // フォールバックを行わなくても、ターンの境界で可用性の記録をリセットする必要があります。
       const retryEvents = await sendSessionCollect(
         'test',
         'prompt-retry-primary',
@@ -9313,6 +10040,10 @@ describe('LlmChat', async () => {
 
       // Request 3 (a continuation, not a Retry) hits a capacity error again:
       // fallback-a was re-probed by the Retry's reset, so it is attempted.
+      //
+      // 日本語
+      // リクエスト 3 は同じ処理の続きで、再び処理容量のエラーになります。
+      // 明示的な再試行で記録がリセットされた fallback-a が候補に戻り、試行されます。
       await sendSessionCollect('test', 'prompt-retry-primary');
       expect(fallbackA).toHaveBeenCalledTimes(2);
     });
@@ -9321,6 +10052,10 @@ describe('LlmChat', async () => {
       const service = new ModelAvailabilityService();
       // Gate OFF, but a real service is injected: the gate must short-circuit
       // before the getter, and the chain must not skip exhausted fallbacks.
+      //
+      // 日本語
+      // 実際のサービスを注入しますが、可用性の判定は無効です。ゲッターを呼ぶ前に判定を打ち切り、
+      // フォールバックの連鎖では再試行枠を使い切った候補も飛ばさず試します。
       vi.mocked(mockConfig.isModelAvailabilityTrackingEnabled).mockReturnValue(
         false,
       );
@@ -9349,6 +10084,9 @@ describe('LlmChat', async () => {
       await sendSessionCollect('test', 'prompt-gate-off');
 
       // With the gate off the exhausted fallback-a is retried on request 2.
+      //
+      // 日本語
+      // 判定が無効なので、リクエスト 2 は再試行枠を使い切った fallback-a を再度試します。
       expect(fallbackA).toHaveBeenCalledTimes(2);
       expect(fallbackB).toHaveBeenCalledTimes(2);
       expect(mockConfig.getModelAvailabilityService).not.toHaveBeenCalled();
@@ -9378,6 +10116,9 @@ describe('LlmChat', async () => {
       const capacityError = tpmCapacityError();
       streamMock().mockRejectedValue(capacityError);
       // fallback-a emits a chunk, then exhausts its budget on a capacity error.
+      //
+      // 日本語
+      // fallback-a はチャンクを送った後、処理容量のエラーで再試行枠を使い切ります。
       fallbackA.mockResolvedValue(
         streamThenThrow([textChunk('fallback-a partial')], capacityError),
       );
@@ -9385,6 +10126,10 @@ describe('LlmChat', async () => {
 
       // Request 1: fallback-a emits output then fails; the chain stops (no
       // fallback-b) but the ledger must still record fallback-a as consumed.
+      //
+      // 日本語
+      // リクエスト 1 で fallback-a が出力を送った後に失敗し、連鎖はそこで止まって fallback-b を試しません。
+      // それでも可用性の記録では fallback-a を利用済みとして扱う必要があります。
       await expect(
         sendSessionCollect('test', 'prompt-output-then-fail'),
       ).rejects.toThrow();
@@ -9392,6 +10137,9 @@ describe('LlmChat', async () => {
       expect(fallbackB).not.toHaveBeenCalled();
 
       // Request 2, same turn: fallback-a is skipped, so fallback-b serves.
+      //
+      // 日本語
+      // 同じターンのリクエスト 2 では fallback-a を飛ばし、fallback-b が応答します。
       const events2 = await sendSessionCollect(
         'test',
         'prompt-output-then-fail',
@@ -9434,6 +10182,12 @@ describe('LlmChat', async () => {
       // fresh generator per call (mockImplementation, not mockResolvedValue) so
       // request 2 genuinely replays the post-output 401 rather than reading an
       // already-drained stream.
+      //
+      // 日本語
+      // fallback-a はチャンクを送った後、フォールバック対象外の認証エラーで失敗します。
+      // mockImplementation を使い、呼び出しごとに新しいジェネレーターを作ります。
+      // これにより、リクエスト 2 でも出力後に 401 が発生する状況を再現できます。
+      // mockResolvedValue では、読み取り済みのストリームを再利用することになります。
       fallbackA.mockImplementation(async () =>
         streamThenThrow([textChunk('fallback-a partial')], authError),
       );
@@ -9441,6 +10195,10 @@ describe('LlmChat', async () => {
 
       // Request 1: fallback-a emits output then fails on auth; the chain stops
       // and the ledger must NOT record fallback-a (auth is not capacity).
+      //
+      // 日本語
+      // リクエスト 1 で fallback-a は出力を送った後、認証エラーで失敗し、連鎖が止まります。
+      // 認証エラーは処理容量のエラーではないため、可用性の記録に fallback-a を登録しません。
       await expect(
         sendSessionCollect('test', 'prompt-output-auth'),
       ).rejects.toThrow();
@@ -9450,6 +10208,12 @@ describe('LlmChat', async () => {
       // again rather than skipped. Capture the stream to pin that the fresh
       // generator genuinely replays the post-output chunk — a shared,
       // already-drained stream (mockResolvedValue) would emit nothing here.
+      //
+      // 日本語
+      // 同じターンのリクエスト 2 では利用済みの記録がないので、fallback-a をもう一度試します。
+      // 新しいジェネレーターから出力のチャンクが再び届くことを検証できるよう、ストリームを記録します。
+      // mockResolvedValue で読み取り済みのストリームを共有すると、
+      // この時点では何も出力されません。
       const stream2 = await chat.sendMessageStream(
         'test-model',
         { message: 'test' },
@@ -9473,6 +10237,12 @@ describe('LlmChat', async () => {
       // 429 capacity for the primary and fallback-a and streams a completion
       // for fallback-b. The real OpenAI SDK + fetch path drives the real
       // fallback chain and the real ModelAvailabilityService over real sockets.
+      //
+      // 日本語
+      // 実際の通信経路を確かめます。ローカルの OpenAI 互換サーバーが主モデルと
+      // fallback-a には処理容量のエラー 429 を返し、fallback-b には応答を
+      // ストリーミングします。本物の OpenAI SDK と fetch がソケット通信を通じて、
+      // 実際のフォールバックの連鎖と ModelAvailabilityService を動かします。
       const { preloadRuntimeFetchModule } = await import(
         '../utils/runtimeFetchOptions.js'
       );
@@ -9559,6 +10329,10 @@ describe('LlmChat', async () => {
         );
         // Distinct route identity per fallback model so the ledger discriminates
         // them (the constant default would collapse both onto one key).
+        //
+        // 日本語
+        // 可用性の記録で区別できるように、代替モデルごとに異なるルート識別情報を設定します。
+        // 既定の固定値では、どちらも同じキーになります。
         vi.mocked(mockConfig.getModelRouteIdentity).mockImplementation(
           (model?: string) => (model ? `${model}@real` : 'gemini-pro@test0001'),
         );
@@ -9592,6 +10366,9 @@ describe('LlmChat', async () => {
         );
 
         // Request 1: primary 429 -> fallback-a 429 (recorded) -> fallback-b serves.
+        //
+        // 日本語
+        // リクエスト 1 では主モデルが 429 を返し、fallback-a も 429 を返して記録され、fallback-b が応答します。
         const events1 = await sendSessionCollect(
           'test',
           'real-http-ledger-turn',
@@ -9600,6 +10377,9 @@ describe('LlmChat', async () => {
         expect(requests).toContain('fallback-a');
 
         // Request 2, same turn: the ledger skips the exhausted fallback-a.
+        //
+        // 日本語
+        // 同じターンのリクエスト 2 では、可用性の記録に従い再試行枠を使い切った fallback-a を飛ばします。
         requests.length = 0;
         const events2 = await sendSessionCollect(
           'test',
@@ -9614,6 +10394,12 @@ describe('LlmChat', async () => {
         // boundary, R10-4): same base prompt id, but the new ledgerTurnKey
         // resets the consumed mark, so the exhausted fallback-a is re-probed
         // over the real socket instead of staying skipped.
+        //
+        // 日本語
+        // リクエスト 3 では、ヘッドレスランタイムでのゴール実行の境界を表す新規ターンキーを使います（R10-4）。
+        // 元のプロンプト ID は同じですが、新しい ledgerTurnKey が
+        // 利用済みの印をリセットします。再試行枠を使い切った fallback-a も候補に戻り、
+        // 実際のソケットを通じてもう一度試します。
         requests.length = 0;
         const events3 = await collect(
           await chat.sendMessageStream(
@@ -9653,6 +10439,14 @@ describe('LlmChat', async () => {
       // resolved-id keying skips both aliases. (Within request 1 the second
       // alias is caught by the same-model guard, so the discrimination is the
       // second request, where it is reached with the primary still current.)
+      //
+      // 日本語
+      // 設定内の二つの項目は解決後に同じモデルを指し、三つ目は利用可能です。
+      // 設定上の ID を可用性の記録のキーにすると、次のリクエストでは二つ目の別名から
+      // 再試行枠を使い切った同じモデルを再度試してしまいます。
+      // 解決後の ID をキーにすれば、どちらの別名も飛ばします。
+      // リクエスト 1 では二つ目の別名を同一モデルの判定が除きます。
+      // 主モデルがまだ現在のモデルであるリクエスト 2 で、この違いを検証します。
       const aliasA = vi.fn();
       const aliasB = vi.fn();
       const healthy = vi.fn();
@@ -9672,6 +10466,10 @@ describe('LlmChat', async () => {
 
       // Request 1: alias-a exhausts model-x; alias-b is the same resolved model
       // (same-model guard); fallback-c serves.
+      //
+      // 日本語
+      // リクエスト 1 では alias-a 経由で model-x の再試行枠を使い切ります。
+      // alias-b は同じモデルに解決されるため同一モデルの判定で飛ばし、fallback-c が応答します。
       const events1 = await sendSessionCollect('test', 'prompt-resolved-id');
       expect(hasChunkText(events1, 'fallback-c ok')).toBe(true);
       expect(aliasA).toHaveBeenCalledTimes(1);
@@ -9679,6 +10477,10 @@ describe('LlmChat', async () => {
 
       // Request 2, same turn: model-x is consumed under its RESOLVED id, so
       // both aliases skip it. Configured-id keying would re-probe via alias-b.
+      //
+      // 日本語
+      // 同じターンのリクエスト 2 では、解決後の ID で model-x が利用済みなので、どちらの別名でも飛ばします。
+      // 設定上の ID を使うと、alias-b 経由で再び試行してしまいます。
       const events2 = await sendSessionCollect('test', 'prompt-resolved-id');
       expect(hasChunkText(events2, 'fallback-c ok')).toBe(true);
       expect(aliasA).toHaveBeenCalledTimes(1);
@@ -9715,6 +10517,10 @@ describe('LlmChat', async () => {
       );
       // wireFallbacks keys route identity by model + authType, so the two
       // routes resolving to the same model id ('shared') keep separate health.
+      //
+      // 日本語
+      // wireFallbacks はモデルと authType の組でルートを識別するため、
+      // 同じモデル ID shared に解決される二つのルートも、可用性を個別に記録します。
       const capacityError = tpmCapacityError();
       streamMock().mockRejectedValue(capacityError);
       openaiShared.mockRejectedValue(capacityError);
@@ -9727,6 +10533,12 @@ describe('LlmChat', async () => {
       // model resets the same-model guard) -> anthropic:shared resolves to the
       // SAME model id 'shared' but a different route. It must be re-probed and
       // serve, not skipped by the openai route's consumed mark.
+      //
+      // 日本語
+      // 主モデルは 429、openai:shared も 429 で利用不可を記録し、間に入る bridge も 429 を返します。
+      // bridge によって同一モデルの判定がリセットされ、次に anthropic:shared を試します。
+      // 同じモデル ID shared に解決しますが、ルートは別です。
+      // openai の利用済みの印では除かれず、試行すると応答します。
       const events = await sendSessionCollect('test', 'prompt-route-key');
       expect(hasChunkText(events, 'anthropic ok')).toBe(true);
       expect(openaiShared).toHaveBeenCalledTimes(1);
@@ -9761,12 +10573,20 @@ describe('LlmChat', async () => {
       fallbackB.mockImplementation(async () => textStream('fallback-b ok'));
 
       // Request 1 under the turn's base prompt id consumes fallback-a.
+      //
+      // 日本語
+      // ターンの元のプロンプト ID を使うリクエスト 1 で、fallback-a の試行枠を使い切ります。
       await sendSessionCollect('test', 'turn-base');
       expect(fallbackA).toHaveBeenCalledTimes(1);
 
       // A mid-turn continuation rewrites the prompt id but passes the base
       // ledger key, so it must not reset the turn's consumed marks. Without
       // ledgerTurnKey the suffixed id would rotate the key and re-probe.
+      //
+      // 日本語
+      // ターン途中からの続行ではプロンプト ID を変更しても、元の可用性記録のキーを渡します。
+      // このため、ターンの利用済みの印をリセットしてはいけません。
+      // ledgerTurnKey がなければ、接尾辞を付けた ID にキーが切り替わり、利用可否を再び確認してしまいます。
       const events2 = await collect(
         await chat.sendMessageStream(
           'test-model',
@@ -9929,6 +10749,10 @@ describe('LlmChat', async () => {
 
     // `socketCut` is the canonical retryable UND_ERR_SOCKET cut; the per-code
     // drift guard and non-retryable shapes stay inline on purpose.
+    //
+    // 日本語
+    // socketCut は再試行できる標準的な UND_ERR_SOCKET の切断を表します。
+    // エラーコードごとの回帰を検出するケースと再試行不能のケースは、意図的にテスト内に直接記述します。
     const socketCut = () =>
       Object.assign(new TypeError('terminated'), {
         cause: Object.assign(new Error('other side closed'), {
@@ -9936,11 +10760,11 @@ describe('LlmChat', async () => {
         }),
       });
 
-    /** Stream that yields `chunks` and then dies from a socket cut. */
+    /** Stream that yields `chunks` and then dies from a socket cut. （chunks を出力してから、ソケット切断で失敗するストリームです。） */
     const cutAfter = (chunks: GenerateContentResponse[]) =>
       streamThenThrow(chunks, socketCut());
 
-    /** Collect all events from `stream`, catching the terminal error. */
+    /** Collect all events from `stream`, catching the terminal error. （stream の全イベントを集め、最後のエラーがあれば捕捉します。） */
     async function drainCollecting(stream: AsyncGenerator<StreamEvent>) {
       const events: StreamEvent[] = [];
       let caughtError: unknown;
@@ -9952,7 +10776,7 @@ describe('LlmChat', async () => {
       return { events, caughtError };
     }
 
-    /** Assert `calls` stream requests and `retries` RETRY events. */
+    /** Assert `calls` stream requests and `retries` RETRY events. （ストリームへのリクエストが calls 回、RETRY イベントが retries 回であることを検証します。） */
     function expectAttempts(
       events: StreamEvent[],
       calls: number,
@@ -9962,13 +10786,13 @@ describe('LlmChat', async () => {
       expect(eventsOfType(events, StreamEventType.RETRY)).toHaveLength(retries);
     }
 
-    /** One retry (two requests) and, when given, a chunk carrying `text`. */
+    /** One retry (two requests) and, when given, a chunk carrying `text`. （再試行は一回で、リクエストは二回です。text を指定した場合は、それを含むチャンクも検証します。） */
     function expectRecovered(events: StreamEvent[], text?: string) {
       expectAttempts(events, 2, 1);
       if (text !== undefined) expect(hasChunkText(events, text)).toBe(true);
     }
 
-    /** Attempt 1 yields `chunks`, throws `error`; the retry streams `text`. */
+    /** Attempt 1 yields `chunks`, throws `error`; the retry streams `text`. （一回目は chunks を出した後に error を投げ、再試行は text をストリーミングします。） */
     async function recoverFrom(
       error: unknown,
       promptId: string,
@@ -9979,7 +10803,7 @@ describe('LlmChat', async () => {
       return collectStreamWithFakeTimers(await send('test', promptId), 5_000);
     }
 
-    /** `drainCollecting` while advancing fake timers by each of `steps`. */
+    /** `drainCollecting` while advancing fake timers by each of `steps`. （steps の各値に従って偽タイマーを進めながら、drainCollecting でイベントを集めます。） */
     async function drainAdvancing(
       stream: AsyncGenerator<StreamEvent>,
       ...steps: number[]
@@ -9989,14 +10813,14 @@ describe('LlmChat', async () => {
       return collecting;
     }
 
-    /** Pull the next event while advancing fake timers by `ms`. */
+    /** Pull the next event while advancing fake timers by `ms`. （偽タイマーを ms ミリ秒進めながら、次のイベントを取得します。） */
     async function nextAfter(stream: AsyncGenerator<StreamEvent>, ms: number) {
       const next = stream.next();
       await vi.advanceTimersByTimeAsync(ms);
       return next;
     }
 
-    /** `send('test', promptId)` carrying an abort signal. */
+    /** `send('test', promptId)` carrying an abort signal. （中断用シグナル付きの send('test', promptId) です。） */
     async function sendAbortable(promptId: string) {
       const controller = new AbortController();
       const stream = await chat.sendMessageStream(
@@ -10013,7 +10837,7 @@ describe('LlmChat', async () => {
         expect.objectContaining(fields),
       );
 
-    /** A single attempt from `source` rejects with `message`, no retry. */
+    /** A single attempt from `source` rejects with `message`, no retry. （source を使った一回の試行が message で失敗し、再試行しないことを確認します。） */
     async function expectRejectedWithoutRetry(
       source: AsyncGenerator<GenerateContentResponse>,
       promptId: string,
@@ -10060,7 +10884,7 @@ describe('LlmChat', async () => {
         throw error;
       }
 
-      /** `first` fails, then a `Recovered` answer; collected under fake timers. */
+      /** `first` fails, then a `Recovered` answer; collected under fake timers. （first が失敗した後に Recovered という応答があり、偽タイマーの下でイベントを集めます。） */
       async function recoverAfter(
         first: AsyncGenerator<GenerateContentResponse>,
         promptId: string,
@@ -10075,7 +10899,7 @@ describe('LlmChat', async () => {
           modelText('Recovered'),
         ]);
 
-      /** Send 'test', advancing `ms` if given; the drain fails with `error`. */
+      /** Send 'test', advancing `ms` if given; the drain fails with `error`. （test を送信し、ms があればタイマーを進めます。最後まで読み取ろうとすると error で失敗します。） */
       async function failedEvents(error: Error, promptId: string, ms?: number) {
         const stream = await send('test', promptId);
         const { events, caughtError } = await (ms === undefined
@@ -10179,6 +11003,13 @@ describe('LlmChat', async () => {
         // frame); a 5xx is the server's verdict, so a closed answer must fail.
         // The sibling above can't pin this: without a finish reason the gate
         // declines on that conjunct whatever the allow-list says.
+        //
+        // 日本語
+        // 終了後の障害を無視して受理できるのは、回答の成否を示さない種類だけです。
+        // ソケットの切断や、追跡用の ID があり HTTP ステータスのないフレームが該当します。
+        // 5xx はサーバーの失敗判定なので、すでに終了した回答でも失敗として扱います。
+        // 上の類似テストではこの条件を確認できません。終了理由がない場合は、
+        // エラーの種類が許可されていても終了理由の条件で受理しないためです。
         const error = serverError();
         streamMock().mockResolvedValueOnce(
           streamThenThrow([textChunk('a complete answer', 'STOP')], error),
@@ -10308,6 +11139,9 @@ describe('LlmChat', async () => {
      * attempts, logged 'exhausted'. The error is caught, not a deferred
      * `expect().rejects`: it settles only after both retry delays, so awaiting
      * it first deadlocks and not awaiting it trips `vitest/valid-expect`.
+     *
+     * 日本語
+     * 各試行が makeStream() を流し、三回の試行後に切断エラーが表面化し、ログには 'exhausted' と記録します。後回しにした expect().rejects は使わずエラーを直接捕捉します。二回分の再試行の待機が終わるまで処理が完了せず、先に await すると停止し、await を付けないと vitest/valid-expect に違反するためです。
      */
     async function expectTransportExhausted(
       makeStream: () => AsyncGenerator<GenerateContentResponse>,
@@ -10331,6 +11165,10 @@ describe('LlmChat', async () => {
       vi.useFakeTimers();
       // Nothing delivered: the log blames exhaustion; 'skipped_after_content'
       // would misattribute "gave up" as "unsafe to recover".
+      //
+      // 日本語
+      // 何も配信していないので、再試行枠を使い切ったことをログで示します。
+      // 'skipped_after_content' とすると、再試行を諦めた状態を、復旧できない状態と取り違えます。
       const transportError = socketCut();
       await expectTransportExhausted(
         () => streamThenThrow([], transportError),
@@ -10343,6 +11181,11 @@ describe('LlmChat', async () => {
       // Every attempt yields a thought: streamYieldedChunk is true, the content
       // flag false. 'exhausted' pins the ternary to the content flag for the
       // dominant #7832 shape: repeated socket cuts mid-thinking.
+      //
+      // 日本語
+      // 全ての試行が思考を返すため、streamYieldedChunk は true、本文のフラグは false になります。
+      // ログの 'exhausted' により、三項演算子が本文のフラグを使うことを確認します。
+      // #7832 で主に問題となる、思考中にソケット切断が繰り返される場合です。
       await expectTransportExhausted(
         () =>
           cutAfter([modelChunk([{ text: 'Still reasoning…', thought: true }])]),
@@ -10350,7 +11193,7 @@ describe('LlmChat', async () => {
       );
     });
 
-    /** Attempt 2 resumed from the delivered `prefix` instead of replaying. */
+    /** Attempt 2 resumed from the delivered `prefix` instead of replaying. （二回目の試行では最初から再送せず、配信済みの prefix から続行しました。） */
     function expectContinuedNotReplayed(events: StreamEvent[], prefix: string) {
       expect((requestAt(1).contents as Content[]).at(-2)).toEqual(
         modelText(prefix),
@@ -10367,6 +11210,10 @@ describe('LlmChat', async () => {
       vi.useFakeTimers();
       // Replay stays closed once output reached callers (it would duplicate);
       // attempt 2 is the continuation path ('transport stream continuation').
+      //
+      // 日本語
+      // 出力が呼び出し元まで届くと、重複するため最初からの再送はできません。
+      // 二回目の試行は、接続切断後に続行する経路に入ります（'transport stream continuation'）。
       const prefix = 'Partial response before socket close';
       const events = await recoverFrom(
         socketCut(),
@@ -10383,6 +11230,11 @@ describe('LlmChat', async () => {
       // Thinking models stream thoughts early, then reason for minutes, when
       // gateways close long-lived SSE (#7832). Replay stays allowed: the
       // partial turn is discarded wholesale, so nothing seen appears twice.
+      //
+      // 日本語
+      // 思考モデルは早期に思考を流し、その後数分間推論します。その間に
+      // ゲートウェイが長時間の SSE 接続を閉じることがあります（#7832）。
+      // 途中までのターンを丸ごと捨てるため、再送しても表示済みの内容は二重になりません。
       const text = 'Recovered after thinking-phase retry';
       const events = await recoverFrom(
         socketCut(),
@@ -10392,6 +11244,9 @@ describe('LlmChat', async () => {
       );
       expectRecovered(events, text);
       // The log flags that thinking chunks flowed (thinking-phase replays).
+      //
+      // 日本語
+      // 思考のチャンクが流れたことをログが示します。思考段階で再送した場合の記録です。
       expectWarned('Transport stream retry scheduled', {
         retryDecision: 'retry',
         yieldedNonContentChunks: true,
@@ -10404,6 +11259,12 @@ describe('LlmChat', async () => {
       // thinking, replay would duplicate visible output. Assert which path
       // fired (continuation), not the request count; anchoring on visible text
       // only also covers thoughts not leaking into the continuation prefix.
+      //
+      // 日本語
+      // 本文のフラグは一度立つと残ります。思考の有無にかかわらず、思考以外の出力が流れた後に
+      // 再送すると表示内容が重複します。このテストでは回数より、続行の経路に入ったことを確認します。
+      // 表示用のテキストだけを続行の起点にすることも確認し、
+      // 思考が続行前のテキストに混ざる問題を検出します。
       const events = await recoverFrom(
         socketCut(),
         'prompt-transport-no-replay-after-thinking-then-content',
@@ -10420,6 +11281,11 @@ describe('LlmChat', async () => {
       // A cut after a functionCall closes both paths (replay would duplicate
       // the call; continuation across a functionCall is excluded). The log must
       // blame delivered content ("unsafe to recover"), not exhaustion.
+      //
+      // 日本語
+      // functionCall の後に切断されると、どちらの経路も使えません。再送すると呼び出しが重複し、
+      // functionCall をまたいで続行する場合も対象外です。
+      // ログは再試行枠を使い切ったことではなく、配信済みの内容があるため復旧できないことを示します。
       await expectRejectedWithoutRetry(
         cutAfter([
           modelChunk([{ text: 'Choosing a tool…', thought: true }]),
@@ -10448,6 +11314,9 @@ describe('LlmChat', async () => {
         ),
       );
       // No candidate output: the false side of the thinking-phase diagnostic.
+      //
+      // 日本語
+      // 候補から出力がなく、思考段階だったかどうかの診断値が false になります。
       expectWarned('Transport stream retry scheduled', {
         retryDecision: 'retry',
         yieldedNonContentChunks: false,
@@ -10468,23 +11337,23 @@ describe('LlmChat', async () => {
           entry.parts?.some((part) => part.text?.includes(needle)),
         );
 
-      /** A status-less gateway error frame that carries only a request id. */
+      /** A status-less gateway error frame that carries only a request id. （HTTP ステータスがなく、リクエスト ID だけを持つゲートウェイのエラーフレームです。） */
       const statuslessError = () =>
         Object.assign(new Error("'id'"), {
           code: 'KeyError',
           requestID: 'cd7f37f3-d38a-9dec-804f-f70dda5650eb',
         });
 
-      /** Tripwire stream: consumed only if a finished or cut turn is wrongly resumed. */
+      /** Tripwire stream: consumed only if a finished or cut turn is wrongly resumed. （完了または切断されたターンから、誤って続行した場合にだけ読み取られる検出用のストリームです。） */
       const tripwire = () => streamOf(textChunk('fabricated tail', 'STOP'));
 
-      /** A finish chunk with no parts (no candidate content at all). */
+      /** A finish chunk with no parts (no candidate content at all). （要素を含まない終了チャンクです。候補の内容は一切ありません。） */
       const bareFinish = () =>
         ({
           candidates: [{ finishReason: 'STOP' }],
         }) as unknown as GenerateContentResponse;
 
-      /** `drainCollecting` under fake timers: advance 0, then `ms`. */
+      /** `drainCollecting` under fake timers: advance 0, then `ms`. （偽タイマーの下で drainCollecting を実行し、タイマーを 0、続いて ms ミリ秒進めます。） */
       async function drainTimed(
         stream: AsyncGenerator<StreamEvent>,
         ms: number,
@@ -10503,7 +11372,7 @@ describe('LlmChat', async () => {
       ) =>
         collectStreamWithFakeTimers(await send(message, promptId, target), ms);
 
-      /** Attempt 1 is cut after `prefix`; attempt 2 ends the answer with `rest`. */
+      /** Attempt 1 is cut after `prefix`; attempt 2 ends the answer with `rest`. （一回目は prefix の後に切断され、二回目は rest で回答を完了します。） */
       function cutThenFinish(
         prefix: string,
         rest: string,
@@ -10529,7 +11398,7 @@ describe('LlmChat', async () => {
           target,
         );
 
-      /** Exactly one RETRY, and it is a continuation. */
+      /** Exactly one RETRY, and it is a continuation. （RETRY は一回だけで、続行を示します。） */
       function expectOneContinuation(events: StreamEvent[]) {
         const retries = eventsOfType(events, StreamEventType.RETRY);
         expect(retries).toHaveLength(1);
@@ -10545,7 +11414,7 @@ describe('LlmChat', async () => {
             event.type === StreamEventType.RETRY && event.isContinuation,
         );
 
-      /** First-part text of every CHUNK event, joined in order. */
+      /** First-part text of every CHUNK event, joined in order. （各 CHUNK イベントの最初の要素のテキストを、出現順に連結します。） */
       const deliveredText = (events: StreamEvent[]) =>
         eventsOfType(events, StreamEventType.CHUNK)
           .map(
@@ -10570,6 +11439,9 @@ describe('LlmChat', async () => {
        * the prefix is folded in once, before either layer is written, so tests
        * assert both agree. Two earlier shapes broke that (record deduped
        * against trimmed `contentText` vs the raw part; merging after append).
+       *
+       * 日本語
+       * --resume と --continue は this.history ではなく、recordAssistantTurn が書く JSONL を読みます。続行の要素は残りの出力だけを含むので、どちらに書き込む前にも、続行前のテキストを一度だけ合流させ、両方の結果が一致することを検証します。以前は、記録の重複除去が生の要素でなく前後の空白を除いた contentText を使ったり、記録後に合流したりすると不一致になりました。
        */
       function recordedText(
         recordAssistantTurn: ReturnType<typeof vi.fn>,
@@ -10580,7 +11452,7 @@ describe('LlmChat', async () => {
         return message.find((part) => part.text !== undefined)?.text;
       }
 
-      /** `record` ran once, and its first text part is `text`. */
+      /** `record` ran once, and its first text part is `text`. （record は一回だけ実行され、最初のテキスト要素は text です。） */
       const expectRecordedText = (
         record: ReturnType<typeof vi.fn>,
         text: string | undefined,
@@ -10589,7 +11461,7 @@ describe('LlmChat', async () => {
         expect(recordedText(record)).toBe(text);
       };
 
-      /** The first text part of `target`'s last history entry. */
+      /** The first text part of `target`'s last history entry. （target の履歴の最後の項目にある、最初のテキスト要素です。） */
       const lastText = (target: LlmChat) =>
         target
           .getHistory()
@@ -10601,7 +11473,7 @@ describe('LlmChat', async () => {
         return { record, target: chatWithRecorder(record) };
       }
 
-      /** `cutThenFinish` on a fresh recording chat. */
+      /** `cutThenFinish` on a fresh recording chat. （記録器付きの新しいチャットで cutThenFinish を実行します。） */
       async function recordCutThenFinish(
         prefix: string,
         rest: string,
@@ -10612,7 +11484,7 @@ describe('LlmChat', async () => {
         return { record, target };
       }
 
-      /** A recording chat plus a controller to cancel its send. */
+      /** A recording chat plus a controller to cancel its send. （記録器付きのチャットと、送信をキャンセルするためのコントローラーです。） */
       const cancellable = () => ({
         controller: new AbortController(),
         ...recording(),
@@ -10630,7 +11502,7 @@ describe('LlmChat', async () => {
           promptId,
         );
 
-      /** Rejects with the abort reason once `controller` aborts. */
+      /** Rejects with the abort reason once `controller` aborts. （controller で中断すると、その中断理由で処理が失敗します。） */
       const untilAbort = <T>(controller: AbortController) =>
         new Promise<T>((_resolve, reject) => {
           controller.signal.addEventListener(
@@ -10651,14 +11523,14 @@ describe('LlmChat', async () => {
           isContinuation: true,
         });
 
-      /** The resumed attempt's first event (after the retry delay) is a CHUNK. */
+      /** The resumed attempt's first event (after the retry delay) is a CHUNK. （再試行の待ち時間が過ぎた後、続行した試行の最初のイベントは CHUNK です。） */
       async function expectResumedChunk(stream: AsyncGenerator<StreamEvent>) {
         const resumed = stream.next();
         await vi.advanceTimersByTimeAsync(5_000);
         expect((await resumed).value?.type).toBe(StreamEventType.CHUNK);
       }
 
-      /** User cancel while the consumer is suspended between events. */
+      /** User cancel while the consumer is suspended between events. （イベント間で読み取り側が待機している間に、ユーザーがキャンセルします。） */
       async function cancelBetweenEvents(
         controller: AbortController,
         stream: AsyncGenerator<StreamEvent>,
@@ -10973,9 +11845,17 @@ describe('LlmChat', async () => {
         expectStreamCalls(2);
         // `isContinuation` tells the UI to KEEP the text already on screen;
         // a plain RETRY would make it discard the first half.
+        //
+        // 日本語
+        // isContinuation は、表示中のテキストを残すよう UI に伝えます。
+        // 通常の RETRY だけなら、UI は前半を破棄します。
         expectOneContinuation(events);
         // The continuation request shows the model its own output and asks
         // it to resume; it does not re-send the original request alone.
+        //
+        // 日本語
+        // 続行リクエストではモデルに自分の出力を示し、その続きから回答するよう求めます。
+        // 元のリクエストだけを単に送り直す処理ではありません。
         const secondRequest = requestContentsOfCall(1);
         expect(secondRequest.at(-2)).toEqual(modelText('<html><body>'));
         const instruction = secondRequest.at(-1)!;
@@ -10985,6 +11865,9 @@ describe('LlmChat', async () => {
           '<previous_response_suffix>',
         );
         // Both halves reach the caller, in order and exactly once.
+        //
+        // 日本語
+        // 前半と後半が順番に、それぞれ一度だけ呼び出し元に届きます。
         expect(deliveredText(events)).toBe('<html><body></body></html>');
       });
 
@@ -10992,6 +11875,10 @@ describe('LlmChat', async () => {
         vi.useFakeTimers();
         // A gateway error frame is no socket cut, but once answer text reached
         // the caller replay would duplicate it, so keep it and ask to resume.
+        //
+        // 日本語
+        // ゲートウェイのエラーフレームはソケット切断とは別ですが、回答のテキストが
+        // 呼び出し元に届いてから再送すると重複します。既存のテキストを保持し、その続きからの応答を求めます。
         mockStreamsOnce(
           streamThenThrow([textChunk('<html><body>')], statuslessError()),
           streamOf(textChunk('</body></html>', 'STOP')),
@@ -11005,9 +11892,16 @@ describe('LlmChat', async () => {
         expectStreamCalls(2);
         expectOneContinuation(events);
         // In order, exactly once: the invariant the replay gate protects.
+        //
+        // 日本語
+        // 出現順に一度だけ届けることが、再送可否の判定で保つ条件です。
         expect(deliveredText(events)).toBe('<html><body></body></html>');
         // Same fields as the replay log: the reason names the cause; the
         // request id is the only handle a gateway ticket can be filed against.
+        //
+        // 日本語
+        // 再送時のログと同じフィールドを持ちます。理由には原因を記録し、
+        // リクエスト ID はゲートウェイの問い合わせを起票する際に使える唯一の手掛かりです。
         expect(mockDebugLoggerWarn).toHaveBeenCalledWith(
           'Transport stream continuation scheduled',
           expect.objectContaining({
@@ -11022,6 +11916,9 @@ describe('LlmChat', async () => {
        * One attempt, no RETRY, no error, and the completed answer reaches
        * history as a clean end would leave it. No fake timers: nothing
        * retries, so there is no backoff to advance.
+       *
+       * 日本語
+       * 試行は一回で、RETRY もエラーも出ません。完了した回答は正常終了した場合と同じ形で履歴に残ります。再試行がなく待ち時間を進める必要がないため、偽タイマーは使いません。
        */
       async function expectAcceptedAnswer(promptId: string) {
         const { events, caughtError } = await drainCollecting(
@@ -11039,16 +11936,29 @@ describe('LlmChat', async () => {
         // there throws *after* the answer completed. Failing strands it out of
         // history and JSONL; continuing adds a fabricated tail after a false
         // "connection dropped mid-response" instruction.
+        //
+        // 日本語
+        // パイプラインは終了チャンクの後も使用量を取得します。SDK のエラー検査は
+        // チャンクの位置を問わないため、そこでゲートウェイエラーが起きると、
+        // 回答が完了してから例外になります。失敗として扱うと、回答が履歴にも
+        // JSONL にも残りません。逆に続行すると、実際には応答途中で切断していないのにそう伝えてしまい、
+        // 回答の末尾に余計な内容が加わります。
         mockStreamsOnce(
           streamThenThrow(
             [textChunk('a complete answer', 'STOP')],
             statuslessError(),
           ),
           // A wrong resume lands here: a regression shows as a call count.
+          //
+          // 日本語
+          // 誤って続行するとここに到達するため、呼び出し回数でその回帰を検出できます。
           tripwire(),
         );
         await expectAcceptedAnswer('prompt-upstream-statusless-after-finish');
         // The trailing failure stays visible as the acceptance log.
+        //
+        // 日本語
+        // 終了後の障害は、受理時のログに残ります。
         expect(mockDebugLoggerWarn).toHaveBeenCalledWith(
           ACCEPTED_LOG,
           expect.objectContaining({ finishReason: 'STOP' }),
@@ -11057,6 +11967,9 @@ describe('LlmChat', async () => {
 
       it('accepts the completed answer when a transport cut lands after the terminal finish reason', async () => {
         // Same post-completion shape via a socket cut: neither fail nor resume.
+        //
+        // 日本語
+        // ソケット切断でも、同じく回答完了後であれば、失敗扱いにも続行にもなりません。
         mockStreamsOnce(
           cutAfter([textChunk('a complete answer', 'STOP')]),
           tripwire(),
@@ -11068,6 +11981,11 @@ describe('LlmChat', async () => {
         // The gate is for transport cuts and status-less frames in the usage
         // tail; a user cancel is neither and, like the isAbortError rethrows in
         // the model-fallback paths, is never converted into another outcome.
+        //
+        // 日本語
+        // この判定の対象は、末尾の使用量を読む段階での接続切断と、HTTP ステータスのないフレームです。
+        // ユーザーによるキャンセルは対象外です。モデルのフォールバック経路の isAbortError と同じく、
+        // キャンセルを別の結果に変換せず、エラーを投げ直します。
         const abortError = Object.assign(new Error('Aborted'), {
           name: 'AbortError',
         });
@@ -11079,6 +11997,9 @@ describe('LlmChat', async () => {
         expect(caughtError).toBe(abortError);
         expect(eventsOfType(events, StreamEventType.RETRY)).toHaveLength(0);
         // The cancelled turn must not persist as a completed model turn.
+        //
+        // 日本語
+        // キャンセルしたターンを、完了済みのモデルターンとして永続化してはいけません。
         expect(chat.getHistory().at(-1)).toEqual(userText('test'));
         expectNotAccepted();
       });
@@ -11087,6 +12008,10 @@ describe('LlmChat', async () => {
         vi.useFakeTimers();
         // The pipeline raises PROTOCOL_TAG_LEAK on a post-finish blip it deemed
         // untrustworthy; accepting would persist it and bypass that budget.
+        //
+        // 日本語
+        // パイプラインは、完了後に届いた信頼できない断片に対して PROTOCOL_TAG_LEAK を投げます。
+        // 受理すると、その断片を永続化し、不正なストリームの再試行枠を通らなくなります。
         mockStreamsOnce(
           streamThenThrow(
             [textChunk('a complete answer', 'STOP')],
@@ -11100,6 +12025,9 @@ describe('LlmChat', async () => {
         await sendTimed('prompt-invalid-stream-after-finish');
         expectStreamCalls(2);
         // Rode its invalid-stream budget; not swallowed by the acceptance gate.
+        //
+        // 日本語
+        // 受理の判定はエラーを無視せず、不正ストリーム用の枠で再試行しました。
         expect(mockLogContentRetry).toHaveBeenCalledWith(
           mockConfig,
           expect.objectContaining({
@@ -11116,6 +12044,11 @@ describe('LlmChat', async () => {
         // The gate must classify with the send loop's context: a code only the
         // configured `retryErrorCodes` call throttling (request id, no status)
         // looks like an accepted status-less frame, certifying throttled turns.
+        //
+        // 日本語
+        // 受理の可否は送信ループと同じ情報を使って分類する必要があります。設定の retryErrorCodes だけで
+        // スロットリングと判定できるコードで、リクエスト ID がありステータスがない場合、
+        // その設定がないと通常のステータスなしフレームに見え、制限されたターンを誤って受理します。
         mockGeneratorConfig({
           authType: AuthType.USE_OPENAI,
           retryErrorCodes: [4999],
@@ -11136,6 +12069,9 @@ describe('LlmChat', async () => {
         );
         expectStreamCalls(2);
         // Rode the rate-limit retry that owns it; not swallowed by the gate.
+        //
+        // 日本語
+        // 受理判定でエラーを無視せず、担当するレート制限の分岐で再試行しました。
         expect(hasRetry(events)).toBe(true);
         expectNotAccepted();
       });
@@ -11143,6 +12079,9 @@ describe('LlmChat', async () => {
       /**
        * Tool-result send: attempt 1's prose is cut, attempt 2 closes quiet
        * (thought + STOP) and then takes `trailing` if given, attempt 3 answers.
+       *
+       * 日本語
+       * ツール結果を送信します。一回目は本文の途中で切断され、二回目は思考と STOP だけで進展なく終了します。trailing を指定した場合はその後で失敗し、三回目が応答します。
        */
       async function quietToolResultClose(
         callId: string,
@@ -11172,6 +12111,14 @@ describe('LlmChat', async () => {
         // with-error sibling is why the progress term is turn-scoped: a
         // trailing frame once left this shape to no arm, killing a turn that
         // recovers without it.
+        //
+        // 日本語
+        // 終了後にエラーがないケースです。思考だけの終了は表示上の進展がなく（#7039）、
+        // 不正ストリームの再試行で三回目に進みます。最初からの再試行を選ぶこの方針により、
+        // 一回目の本文は破棄されます。終了時の受理判定が破棄するわけではありません。
+        // エラーがある類似ケースが、進展をターン単位で見る理由です。
+        // 以前は末尾のフレームにエラーがあるとどの復旧経路にも入らず、
+        // そのエラーがなければ復旧できるターンまで失敗していました。
         const { record, target } = recording();
         const { caughtError } = await quietToolResultClose(
           'call_quiet_tool_result_close',
@@ -11182,6 +12129,10 @@ describe('LlmChat', async () => {
         expectStreamCalls(3);
         // The answer is the retry's; the prefix the caller watched stream is
         // in neither durable layer, with no error involved.
+        //
+        // 日本語
+        // 残る回答は再試行のものです。呼び出し元が見た最初のテキストは、
+        // エラーがなくても二つの永続化先のどちらにも残りません。
         expectRecordedText(record, 'the recovered answer');
         expect(JSON.stringify(target.getHistory())).not.toContain(
           'Let me read that file.',
@@ -11201,6 +12152,15 @@ describe('LlmChat', async () => {
           // nulls the error, NO_TOOL_RESULT_PROGRESS throws, and the fresh
           // restart (resetTransportContinuation) loses the prose from both
           // layers. Both admitted classes take that conjunct: each is pinned.
+          //
+          // 日本語
+          // R17-1 では進展のない終了の後、末尾の使用量を読む段階で失敗します。
+          // 試行自身が出力していないため、終了による続行拒否の条件を満たさず、続行の経路で処理します。
+          // その結果、続行前のテキストを再開した回答に組み込みます。
+          // 受理判定はこの試行だけの進展を確認し、受理を見送る必要があります。受理してエラーを消すと
+          // NO_TOOL_RESULT_PROGRESS が投げられ、最初からやり直す処理
+          // （resetTransportContinuation）が両方の保存先から本文を失わせます。
+          // この条件は受理できる二種類のエラーの両方に適用します。それぞれをテストで検証します。
           const { record, target } = recording();
           const { events, caughtError } = await quietToolResultClose(
             'call_quiet_close_with_frame',
@@ -11211,6 +12171,9 @@ describe('LlmChat', async () => {
           expect(caughtError).toBeUndefined();
           expectStreamCalls(3);
           // Continuations, not fresh restarts: that is what keeps the prefix.
+          //
+          // 日本語
+          // 最初からやり直さずに続行するので、前に出力したテキストが残ります。
           const retries = eventsOfType(events, StreamEventType.RETRY);
           expect(retries).toHaveLength(2);
           expect(
@@ -11220,6 +12183,9 @@ describe('LlmChat', async () => {
             ),
           ).toBe(true);
           // Prose folded in both layers; the failure is not a completion.
+          //
+          // 日本語
+          // 本文を履歴と記録の両方に合流しました。失敗時点で完了として扱ってはいません。
           expectRecordedText(
             record,
             'Let me read that file. the recovered answer',
@@ -11233,6 +12199,11 @@ describe('LlmChat', async () => {
         // With a user[functionResponse] tail every attempt defers finishReason
         // off each yielded chunk and a failed attempt never re-emits it, so the
         // veto must read what processStreamResponse observed.
+        //
+        // 日本語
+        // 末尾が user[functionResponse] なら、各試行のチャンクから finishReason を外して後回しにします。
+        // 失敗した試行はそれを再び出さないため、続行を拒否するかどうかは
+        // processStreamResponse が観測した値で判定します。
         chat.setHistory([
           userText('read the file'),
           content(
@@ -11243,22 +12214,36 @@ describe('LlmChat', async () => {
         // A 5xx is outside the gate's allow-list, so this veto is the operative
         // cause (a socket cut or traced status-less frame here is accepted by
         // the gate and #7039 retries the quiet close: the two siblings above).
+        //
+        // 日本語
+        // 5xx は受理できる種類の一覧にないため、ここで実際に効くのは終了による続行拒否です。
+        // ソケット切断や追跡用の ID が付いたステータスなしフレームであれば受理判定を通り、
+        // #7039 の処理で進展のない終了を再試行します。上の二つの類似テストがその例です。
         const serverError = Object.assign(
           new Error('Upstream inference unavailable'),
           { status: 500, code: 'server_error' },
         );
         mockStreamsOnce(
           // Attempt 1 delivers prose and is cut, arming a continuation.
+          //
+          // 日本語
+          // 一回目は本文を配信してから途切れるので、続行を有効にします。
           streamThenThrow(
             [textChunk('Let me read that file. ')],
             statuslessError(),
           ),
           // Attempt 2: own text + STOP, then a 5xx in the usage tail.
+          //
+          // 日本語
+          // 二回目は独自のテキストを配信して STOP で終わり、末尾の使用量で 5xx が発生します。
           streamThenThrow(
             [textChunk('The file is empty.', 'STOP')],
             serverError,
           ),
           // Consumed only by a wrongly scheduled third attempt.
+          //
+          // 日本語
+          // 誤って三回目の試行を設定した場合にだけ読み取られます。
           tripwire(),
         );
         const stream = await chat.sendMessageStream(
@@ -11280,6 +12265,10 @@ describe('LlmChat', async () => {
         );
         // The log names the closed finish only if the veto saw it: here only
         // via the observed-close mirror (the deferral strips it off chunks).
+        //
+        // 日本語
+        // 続行拒否の判定で終了を確認できたときだけ、ログに終了理由が出ます。
+        // ここでは後回しにしてチャンクから外したため、観測した終了理由を控えた値から読みます。
         expect(mockDebugLoggerWarn).toHaveBeenCalledWith(
           'Server stream retry not taken',
           expect.objectContaining({
@@ -11292,6 +12281,10 @@ describe('LlmChat', async () => {
         vi.useFakeTimers();
         // Observed-close is per-attempt state reset beside `lastFinishReason`:
         // an earlier completed send must not leak its reason into this one.
+        //
+        // 日本語
+        // 観測した終了理由は試行ごとに保持し、lastFinishReason と一緒にリセットします。
+        // 以前完了した送信の理由が今回に混ざってはいけません。
         mockStreamsOnce(streamOf(textChunk('first answer', 'STOP')));
         await sendDrain('first', 'prompt-observed-close-isolation-1');
         const events = await cutThenFinish(
@@ -11311,6 +12304,11 @@ describe('LlmChat', async () => {
         // Unrecognised wire values map to FINISH_REASON_UNSPECIFIED, a truthy
         // "could not tell", not terminal; treating it as closed would refuse
         // the very continuation this arm exists for.
+        //
+        // 日本語
+        // 認識できない通信上の値は FINISH_REASON_UNSPECIFIED に変換されます。
+        // 真と評価される値ですが、意味は判定不能で、終了を表しません。
+        // 終了と見なすと、この分岐が扱うべき続行を拒否してしまいます。
         mockStreamsOnce(
           streamThenThrow(
             [textChunk('partial answer', 'FINISH_REASON_UNSPECIFIED')],
@@ -11331,6 +12329,11 @@ describe('LlmChat', async () => {
         // The carve-out's own witness: MAX_TOKENS truncation, then a gateway
         // idle cut. The reason must ride the *pre-error* chunk:
         // `lastFinishReason` resets per attempt; only the failing one feeds it.
+        //
+        // 日本語
+        // 例外扱いを直接検証します。MAX_TOKENS で出力が途中までになり、その後ゲートウェイの
+        // アイドルタイムアウトで切断されます。エラーより前のチャンクに終了理由を載せる必要があります。
+        // lastFinishReason は試行ごとにリセットし、失敗したその試行の値だけを参照します。
         mockStreamsOnce(
           cutAfter([textChunk('partial answer', 'MAX_TOKENS')]),
           streamOf(textChunk(' completed', 'STOP')),
@@ -11348,6 +12351,11 @@ describe('LlmChat', async () => {
         // The finish chunk arrived, so recovery is refused because the answer
         // closed, not because content reached the caller; the log must name
         // that cause, or a gateway ticket points at the wrong gate.
+        //
+        // 日本語
+        // 終了チャンクが届いたので、復旧しない理由は回答が終了したことです。
+        // 先に内容が呼び出し元へ届いたことが理由ではありません。この区別をログに出さないと、
+        // ゲートウェイへの問い合わせで、別の判定に原因があると誤解します。
         const toolChunk = modelChunk(
           [fnCall('read_file', { path: '/tmp/a.txt' }, 'call_1')],
           'STOP',
@@ -11370,6 +12378,10 @@ describe('LlmChat', async () => {
         vi.useFakeTimers();
         // Unmerged, history keeps only the continuation half: later turns,
         // /compress and --resume see an answer starting mid-document.
+        //
+        // 日本語
+        // 結合しなければ履歴に続行部分しか残らず、後のターン、/compress、--resume には
+        // 文書の途中から始まる回答が見えます。
         await cutThenFinish(
           'first half ',
           'second half',
@@ -11378,6 +12390,9 @@ describe('LlmChat', async () => {
         const history = chat.getHistory();
         expect(history.at(-1)).toEqual(modelText('first half second half'));
         // The resume instruction is request-only, never history as user text.
+        //
+        // 日本語
+        // 続行を指示する文はリクエスト専用で、ユーザーのテキストとして履歴に残しません。
         expect(hasText(history, RESUME_INSTRUCTION)).toBe(false);
       });
 
@@ -11389,6 +12404,9 @@ describe('LlmChat', async () => {
           'prompt-transport-continuation-record',
         );
         // One turn in, one turn on disk, agreeing with in-memory history.
+        //
+        // 日本語
+        // 一ターンを入力し、ディスクにも一ターンを保存します。保存内容はメモリ上の履歴に一致します。
         expectRecordedText(record, 'first half second half');
         expectLastText('first half second half', target);
       });
@@ -11398,6 +12416,11 @@ describe('LlmChat', async () => {
         // R1-1: the record deduped against trimmed `contentText` while
         // history merged the raw part, so a token-boundary cut fused "The
         // result is" + " 42." into "The result is42." in the transcript only.
+        //
+        // 日本語
+        // R1-1 では、記録の重複除去は前後の空白を除いた contentText を使い、
+        // 履歴には生の要素を結合していました。このため、トークンの境界で切れた "The result is" と
+        // " 42." を結合すると、会話記録にだけ "The result is42." が残りました。
         const { record, target } = await recordCutThenFinish(
           'The result is',
           ' 42.',
@@ -11412,12 +12435,20 @@ describe('LlmChat', async () => {
         // The dedup-divergence half of R1-1: " total" is a 6-byte overlap
         // only while untrimmed, so trimming lost the dedup and recorded
         // "The grand totaltotal sum is 9.".
+        //
+        // 日本語
+        // R1-1 のうち重複判定の差を検証します。" total" の重複範囲は、空白を残したときだけ 6 バイトです。
+        // 空白を除くと重複を取り除けず、
+        // "The grand totaltotal sum is 9." と記録していました。
         const { record, target } = await recordCutThenFinish(
           'The grand total',
           ' total sum is 9.',
           'prompt-transport-continuation-record-boundary-overlap',
         );
         // Whatever the dedup decides, both layers must decide it the same.
+        //
+        // 日本語
+        // 重複除去の結果がどうなっても、履歴と記録の両方で同じ結果にする必要があります。
         expectRecordedText(record, lastText(target));
         expect(recordedText(record)).not.toContain('totaltotal');
       });
@@ -11428,6 +12459,12 @@ describe('LlmChat', async () => {
         // a synthetic chunk AFTER the history push, where `Turn.run` returns on
         // Esc. Merging in the outer send loop left a merged record against a
         // remainder-only history there; append-only JSONL never reconciles it.
+        //
+        // 日本語
+        // R2-2 では、ツール結果から続行すると finishReason を仮のチャンクとして
+        // 履歴への追加後に送り直します。Turn.run はここで Esc を受けて戻ることがあります。
+        // 外側の送信ループで結合していたときは、この時点で記録には結合後の回答があり、
+        // 履歴には続行部分しかありませんでした。追記専用の JSONL では後から一致させられません。
         const { record, target } = recording();
         mockStreamsOnce(
           cutAfter([textChunk('Analysis: the file ')]),
@@ -11441,6 +12478,9 @@ describe('LlmChat', async () => {
         const collecting = (async () => {
           for await (const event of stream) {
             // Only the synthetic deferred chunk keeps its finishReason.
+            //
+            // 日本語
+            // 後回しにした仮のチャンクにだけ、finishReason が残ります。
             if (
               event.type === StreamEventType.CHUNK &&
               event.value.candidates?.[0]?.finishReason
@@ -11455,6 +12495,9 @@ describe('LlmChat', async () => {
         const historyText = lastText(target);
         expectRecordedText(record, 'Analysis: the file contains the bug.');
         // Record and history must agree even though the send was abandoned.
+        //
+        // 日本語
+        // 送信を途中で放棄しても、記録と履歴は一致する必要があります。
         expect(historyText).toBe(recordedText(record));
       });
 
@@ -11507,6 +12550,9 @@ describe('LlmChat', async () => {
       /**
        * 'write a game': attempt 1 is cut after 'Here is the game: ', attempt 2
        * yields only `close` and dies from `error`; `rest` (if given) answers.
+       *
+       * 日本語
+       * 'write a game' を送ります。一回目は 'Here is the game: ' に続いて切断し、二回目は close だけを出して error で失敗します。rest を指定した場合は、その内容で応答します。
        */
       async function closeWithoutNewText(
         close: GenerateContentResponse,
@@ -11532,6 +12578,15 @@ describe('LlmChat', async () => {
         // miss a status-less frame. The prose reached neither history nor
         // JSONL. Without the trailing error the attempt is accepted: the gate's
         // doing.
+        //
+        // 日本語
+        // R11-1 では、受理する側がこの試行自身の contentText で完了を判定していました。
+        // 思考だけの終了では空文字のため受理せず、どの復旧経路もこの失敗を処理しませんでした。
+        // 再送には続行前のテキストが空であることが必要で、控えた終了理由により続行も拒否しました。
+        // レート制限、上限超過、不正ストリームのいずれも、
+        // ステータスのないフレームを扱わず、本文は履歴にも
+        // JSONL にも残りませんでした。終了後のエラーがなければ、この試行は受理されます。
+        // 違いは終了時の受理判定にあります。
         const { record, target } = recording();
         const { caughtError } = await closeWithoutNewText(
           modelChunk(
@@ -11544,6 +12599,9 @@ describe('LlmChat', async () => {
         );
         expect(caughtError).toBeUndefined();
         // The watched prefix reaches both layers, as a clean close would.
+        //
+        // 日本語
+        // 通常の終了と同じく、表示した続行前のテキストが両方の保存先に届きます。
         expectRecordedText(record, 'Here is the game: ');
         const historyText = target
           .getHistory()
@@ -11553,6 +12611,9 @@ describe('LlmChat', async () => {
           )?.text;
         expect(historyText).toBe('Here is the game: ');
         // Nothing was refused: no recovery decision was needed.
+        //
+        // 日本語
+        // 復旧の判定が不要だったため、何も拒否しませんでした。
         expect(mockDebugLoggerWarn).not.toHaveBeenCalledWith(
           'Transport stream retry not taken',
           expect.anything(),
@@ -11568,6 +12629,15 @@ describe('LlmChat', async () => {
         // `hasAnyContent` declines, so every arm fell through and the prose was
         // lost. The veto stops a *fabricated tail* on an answer with output;
         // an attempt with no output has nothing to fabricate onto.
+        //
+        // 日本語
+        // R15-1 では、モデルが完了済みと判断した回答からの続行を求められると、
+        // 要素のない終了チャンクを送り、末尾の使用量で失敗します。
+        // エラー処理は、以前は破棄された保留中の終了チャンクも配信します。STOP によって
+        // 終了理由の判定で続行を拒否し、受理側も今回の試行の
+        // hasAnyContent が偽のため受理せず、全ての経路が外れて本文が失われました。
+        // 終了理由による拒否は、出力のある回答の末尾に余計な内容を作ることを防ぐためです。
+        // 出力のない試行には、末尾を加える対象がありません。
         const { record, target } = recording();
         const { caughtError } = await closeWithoutNewText(
           bareFinish(),
@@ -11579,6 +12649,9 @@ describe('LlmChat', async () => {
         expect(caughtError).toBeUndefined();
         expectStreamCalls(3);
         // The turn completes, with the watched prose in both durable layers.
+        //
+        // 日本語
+        // ターンが完了し、表示した本文が二つの永続化先に残ります。
         expectRecordedText(record, 'Here is the game: the completed game');
         expectLastText('Here is the game: the completed game', target);
       });
@@ -11590,6 +12663,13 @@ describe('LlmChat', async () => {
         // closed attempt; empty-response validation then throws and re-sends
         // the *original* prompt on the invalid-stream budget, losing the
         // prefix. Declining lets the continuation arm keep it in both layers.
+        //
+        // 日本語
+        // R11-1 の hasAnyContent 条件のもう一方を検証します。ステータスのない類似ケースは上にあります。
+        // ターン単位で完了を判断するだけだと、この終了済みの試行を受理します。
+        // その後、空の応答を検証する処理が例外を投げ、不正ストリーム用の再試行枠を使って
+        // 元のプロンプトを送り直すため、続行前のテキストが失われます。
+        // 受理を見送れば続行経路に進み、両方の保存先にそのテキストが残ります。
         const { record, target } = recording();
         const { caughtError } = await closeWithoutNewText(
           bareFinish(),
@@ -11601,6 +12681,9 @@ describe('LlmChat', async () => {
         expect(caughtError).toBeUndefined();
         expectStreamCalls(3);
         // Resumed from the prefix, not re-sent from the original prompt.
+        //
+        // 日本語
+        // 元のプロンプトだけを再送せず、先に出力したテキストから再開しました。
         expectRecordedText(record, 'Here is the game: the completed game');
       });
 
@@ -11617,7 +12700,7 @@ describe('LlmChat', async () => {
         );
       });
 
-      /** A continuation (after 'doomed fragment ') superseded by a fresh-restart retry. */
+      /** A continuation (after 'doomed fragment ') superseded by a fresh-restart retry. （'doomed fragment ' の後の続行が、最初からやり直す再試行によって置き換わる場合です。） */
       function freshRestartAfterCut(promptId: string, target: LlmChat = chat) {
         mockStreamsOnce(
           cutAfter([textChunk('doomed fragment ')]),
@@ -11638,12 +12721,20 @@ describe('LlmChat', async () => {
         // The mirror of the merge: superseded text leaves history, so it stays
         // out of the transcript too; recording the prefix when the continuation
         // is *scheduled* would fix `--resume` on success but duplicate it here.
+        //
+        // 日本語
+        // 結合する場合と対になる条件です。置き換えられたテキストは履歴から消え、会話記録にも残しません。
+        // 続行を設定した時点で前のテキストを記録すれば、成功時の --resume は復元できますが、
+        // このケースではテキストが重複します。
         const { record, target } = recording();
         await freshRestartAfterCut(
           'prompt-transport-continuation-record-superseded',
           target,
         );
         // Three attempts: the continuation was scheduled, then superseded.
+        //
+        // 日本語
+        // 試行は三回です。いったん続行を設定し、その後で別の再試行に切り替えました。
         expectStreamCalls(3);
         expectRecordedText(record, 'a clean answer');
       });
@@ -11656,6 +12747,14 @@ describe('LlmChat', async () => {
         // so `pendingPartialAssistantRecord` stashes the partial while the
         // prefix stays set. The success-exit merge never runs, so the prefix
         // stays out of BOTH layers; merging unconditionally would desync them.
+        //
+        // 日本語
+        // 続行前のテキストと保留中の途中記録が同時に存在する唯一のケースです。
+        // functionCall を含む試行が失敗すると、もう続行できません。
+        // canContinueAfterTransportCut が !streamYieldedFunctionCall を要求するためです。
+        // pendingPartialAssistantRecord に途中の出力を保持しますが、続行前のテキストも設定されたままです。
+        // 成功時の結合が行われないため、続行前のテキストは
+        // どちらの保存先にも残りません。無条件に結合すると、両者が食い違います。
         const { record, target } = recording();
         mockStreamsOnce(
           cutAfter([textChunk('delivered half ')]),
@@ -11677,6 +12776,11 @@ describe('LlmChat', async () => {
         // This send rejects: attach the assertion before advancing timers (as
         // `expectStreamExhaustion` does); `collectStreamWithFakeTimers` would
         // leave the mid-advance rejection unhandled.
+        //
+        // 日本語
+        // この送信は失敗するため、expectStreamExhaustion と同様に、タイマーを進める前にアサーションを設定します。
+        // collectStreamWithFakeTimers を使うと、
+        // タイマーを進めている途中の失敗を捕捉できません。
         const settled = (async () =>
           expect(drain(stream)).rejects.toThrow('terminated'))();
         await vi.advanceTimersByTimeAsync(0);
@@ -11684,8 +12788,14 @@ describe('LlmChat', async () => {
         await settled;
         expectStreamCalls(2);
         // No text part at all: the attempt yielded only a functionCall.
+        //
+        // 日本語
+        // 試行から届いたのは functionCall だけで、テキストの要素は一つもありません。
         expectRecordedText(record, undefined);
         // And the durable record still matches what survives in memory.
+        //
+        // 日本語
+        // この場合も、永続化した記録はメモリ上に残った内容と一致します。
         const lastTurn = target.getHistory().at(-1);
         expect(lastTurn?.role).toBe('model');
         expect(
@@ -11718,6 +12828,9 @@ describe('LlmChat', async () => {
         );
         expectStreamCalls(3);
         // The third request carries BOTH earlier fragments, not just the last.
+        //
+        // 日本語
+        // 三回目のリクエストは、直前の断片だけでなく先行する二つの断片を両方含みます。
         expect(requestContentsOfCall(2).at(-2)).toEqual(
           modelText('part one part two '),
         );
@@ -11731,6 +12844,12 @@ describe('LlmChat', async () => {
         // *and* is cut. Merge-time dedup only checks the final attempt, so the
         // replay would be baked into every later request and history
         // (corrupting /compress, --resume and later turns).
+        //
+        // 日本語
+        // 上の二例が同時に起きます。途中の試行が一つ前の末尾を再出力した後に切断されます。
+        // 結合時の重複除去は最終試行しか調べないため、このままでは重複が
+        // 後続の全てのリクエストと履歴に組み込まれ、
+        // /compress、--resume、その後のターンに不正な内容が残ります。
         mockStreamsOnce(
           cutAfter([textChunk('part one ')]),
           cutAfter([textChunk('part one part two ')]),
@@ -11741,13 +12860,16 @@ describe('LlmChat', async () => {
           10_000,
         );
         // The third request must not carry "part one" twice.
+        //
+        // 日本語
+        // 三回目のリクエストに "part one" が二重に含まれてはいけません。
         expect(requestContentsOfCall(2).at(-2)).toEqual(
           modelText('part one part two '),
         );
         expectLastText('part one part two part three');
       });
 
-      /** Whether every RETRY among `events` is a continuation. */
+      /** Whether every RETRY among `events` is a continuation. （events 内の全ての RETRY が続行であるかを返します。） */
       const allRetriesContinue = (events: StreamEvent[]) =>
         eventsOfType(events, StreamEventType.RETRY).every(
           (event) =>
@@ -11760,6 +12882,12 @@ describe('LlmChat', async () => {
         // looks like nothing was delivered though earlier text is on screen;
         // the replay gate runs first and, unguarded on the accumulated text,
         // emits a plain RETRY that discards output the user was watching.
+        //
+        // 日本語
+        // streamYieldedContentChunk は試行ごとの状態です。以前のテキストが表示中でも、
+        // 思考中の切断は何も配信していないように見えます。
+        // 先に判定する再送の分岐で蓄積済みのテキストを確認しないと、
+        // 通常の RETRY が出て、ユーザーが見ている出力を捨ててしまいます。
         mockStreamsOnce(
           cutAfter([textChunk('part one ')]),
           cutAfter([
@@ -11774,9 +12902,15 @@ describe('LlmChat', async () => {
           10_000,
         );
         // Each RETRY must continue; a plain one drops "part one " in the UI.
+        //
+        // 日本語
+        // 全ての RETRY が続行を示す必要があります。通常の RETRY では、UI が "part one " を捨てます。
         expect(eventsOfType(events, StreamEventType.RETRY)).toHaveLength(2);
         expect(allRetriesContinue(events)).toBe(true);
         // The delivered text anchors the third request, not regenerated.
+        //
+        // 日本語
+        // 三回目のリクエストは、配信済みのテキストを起点に続行します。そのテキストを生成し直しません。
         expect(requestContentsOfCall(2).at(-2)).toEqual(modelText('part one '));
         expectLastText('part one part two');
       });
@@ -11785,6 +12919,10 @@ describe('LlmChat', async () => {
         vi.useFakeTimers();
         // Covers `textIndex > 0`: the delivered text merges into the *text*
         // part, not spliced at index 0 ahead of the leading thought.
+        //
+        // 日本語
+        // textIndex > 0 を検証します。配信済みのテキストは本文の要素に組み込み、
+        // インデックス 0 にある先頭の思考より前には挿入しません。
         mockStreamsOnce(
           cutAfter([textChunk('part one ')]),
           streamOf(
@@ -11816,6 +12954,12 @@ describe('LlmChat', async () => {
         // AFTER an unsigned trailing thought it would bury that episode before
         // the coalescing-site trailing-only drop (the "fourth call site" in
         // dropDanglingUnsignedTrailingThought's doc), so it is dropped first.
+        //
+        // 日本語
+        // textIndex < 0 を検証します。配信済みのテキストは独立した要素になります。
+        // 末尾にある署名なしの思考より後に置くと、その思考が末尾でなくなり、
+        // 復旧結果をまとめる箇所の末尾専用の除去処理から見えなくなります。
+        // dropDanglingUnsignedTrailingThought の説明で「fourth call site」と呼ぶ箇所なので、先に思考を除きます。
         mockStreamsOnce(
           cutAfter([textChunk('part one ')]),
           streamOf(
@@ -11838,10 +12982,18 @@ describe('LlmChat', async () => {
         );
         expect((caughtError as Error).message).toContain('terminated');
         // Initial attempt + maxContinuationRetries continuations, then stop.
+        //
+        // 日本語
+        // 初回の試行と maxContinuationRetries 回の続行を行い、そこで停止します。
         expectStreamCalls(4);
         // Plain-text cuts reach not-taken with content but no functionCall,
         // pinning the log's ternary key to `streamYieldedContentChunk` (keyed
         // on `streamYieldedFunctionCall` it would log 'exhausted').
+        //
+        // 日本語
+        // プレーンテキストの途中で切断されると、本文はあり functionCall はない状態で復旧を見送ります。
+        // ログの三項演算子が streamYieldedContentChunk を使うことをここで検証します。
+        // streamYieldedFunctionCall で判定すると 'exhausted' と誤って記録します。
         expectWarned('Transport stream retry not taken', {
           retryDecision: 'skipped_after_content',
         });
@@ -11948,6 +13100,10 @@ describe('LlmChat', async () => {
       it('does not continue a cut that delivered a functionCall', async () => {
         // A user turn between a functionCall and its functionResponse is a
         // sequence providers reject; the scheduler's repair path owns it.
+        //
+        // 日本語
+        // functionCall とその functionResponse の間にユーザーターンを置くと、
+        // プロバイダーが拒否する順序になります。この場合はスケジューラーが補修します。
         mockStream(
           cutAfter([
             modelChunk([
@@ -11970,6 +13126,13 @@ describe('LlmChat', async () => {
         // deferred-batch release relies on this: a closed call released ahead
         // of this error reaches error-path persistence and repair, not a
         // resume of prose whose tool decision the model never saw.
+        //
+        // 日本語
+        // HTTP ステータスのない障害は本文に対して続行を認めますが、
+        // functionCall を配信済みなら、ソケット切断の場合と同じく対象外になります。
+        // Anthropic の保留バッチの解放はこの条件に依存します。エラーに先立って解放した完了済みの呼び出しは、
+        // エラー時の永続化と補修へ進みます。モデルがツールについての判断を見ていない本文から
+        // 続行することはありません。
         const upstreamError = statuslessError();
         mockStreamsOnce(
           streamThenThrow(
@@ -11990,10 +13153,13 @@ describe('LlmChat', async () => {
         expect(eventsOfType(events, StreamEventType.RETRY)).toHaveLength(0);
         expect(caughtError).toBe(upstreamError);
         // Persisted on the error path, paired for the scheduler's repair flow.
+        //
+        // 日本語
+        // エラー時の処理で永続化し、スケジューラーが補修する際に呼び出しと結果を対応付けます。
         expect(lastTurnCallsReadFile()).toBe(true);
       });
 
-      /** Chunks opening the `read_file` call `call_1`, then its finish. */
+      /** Chunks opening the `read_file` call `call_1`, then its finish. （read_file の呼び出し call_1 を開くチャンクに、その終了のチャンクが続きます。） */
       const toolCallChunks = () => [
         openaiChunk('chunk-tool-open', {
           tool_calls: [
@@ -12011,7 +13177,7 @@ describe('LlmChat', async () => {
         openaiChunk('chunk-finish', {}, 'tool_calls'),
       ];
 
-      /** A `create` implementation that streams `chunks`, then throws `error` if given. */
+      /** A `create` implementation that streams `chunks`, then throws `error` if given. （chunks をストリーミングし、error が指定されていればその後に投げる create の実装です。） */
       const openaiAttempt =
         (chunks: OpenAI.Chat.ChatCompletionChunk[], error?: Error) =>
         async () =>
@@ -12020,7 +13186,7 @@ describe('LlmChat', async () => {
             if (error) throw error;
           })();
 
-      /** Tripwire attempt: consumed only if a cut is wrongly resumed. */
+      /** Tripwire attempt: consumed only if a cut is wrongly resumed. （切断後に誤って続行した場合にだけ読み取られる、検出用の試行です。） */
       const openaiTripwire = () =>
         openaiAttempt([
           openaiChunk('chunk-tail', { content: 'fabricated tail' }),
@@ -12042,6 +13208,15 @@ describe('LlmChat', async () => {
         // fabricated continuation tail into history. Released, the
         // functionCall shuts continuation; error-path persistence and the
         // repair flow take over.
+        //
+        // 日本語
+        // 実際の OpenAI パイプラインで、変換器は functionCall の要素を終了チャンクだけで出力します。
+        // 終了チャンクは末尾の使用量を待つ間保留され、その間に
+        // ゲートウェイエラーが届きます。本文をすでに配信して再送できないため、
+        // 終了チャンクを保留したままだと呼び出しが取り残され、LlmChat が
+        // 履歴に余計な続きの出力を追加します。チャンクを解放すれば、
+        // functionCall によって続行を止め、エラー時の永続化と
+        // 補修に進みます。
         const upstreamError = statuslessError();
         const create = vi
           .fn()
@@ -12063,10 +13238,17 @@ describe('LlmChat', async () => {
           5_000,
         );
         // One attempt: the functionCall shuts replay and continuation gates.
+        //
+        // 日本語
+        // functionCall によって再送も続行もできないので、試行は一回です。
         expect(create).toHaveBeenCalledTimes(1);
         expect(continuations(events)).toHaveLength(0);
         // The error propagates (no successful continuation) and the call
         // persists on the error path for the scheduler's repair flow.
+        //
+        // 日本語
+        // エラーは伝播して続行は成功せず、呼び出しはエラー時の経路で永続化されます。
+        // 後からスケジューラーがこの呼び出しを補修できます。
         expect(caughtError).toBeDefined();
         expect(lastTurnCallsReadFile()).toBe(true);
       });
@@ -12080,6 +13262,15 @@ describe('LlmChat', async () => {
         // the open replay and continuation gates: a recoverable cut killed the
         // turn, leaving an undispatched call for a caller that saw nothing.
         // The merge base (no flush) replayed cleanly.
+        //
+        // 日本語
+        // R16-2 の一連の経路を検証します。LlmChat はプロトコルタグの判定で先頭が JSON のチャンクを
+        // 呼び出し元への配信から除きますが、パイプラインの解放判定では
+        // 配信済みと数えます。そこで解放した functionCall を数えると、
+        // streamYieldedContentChunk と streamYieldedFunctionCall が立ち、
+        // 元は可能だった再送や続行が止まり、復旧できる切断でターンが失敗していました。
+        // 呼び出し元には何も見えず、未実行の呼び出しだけが残ります。
+        // 比較元のコミットでは保留分を送らないため、再送で正常に復旧していました。
         const create = vi
           .fn()
           .mockImplementationOnce(
@@ -12094,6 +13285,9 @@ describe('LlmChat', async () => {
             ),
           )
           // Consumed by the replay, which is the point: the turn recovers.
+          //
+          // 日本語
+          // 再送でこの試行の応答を読み取り、ターンが復旧することを確認します。
           .mockImplementationOnce(
             openaiAttempt([
               openaiChunk('chunk-retry-answer', {
@@ -12110,6 +13304,9 @@ describe('LlmChat', async () => {
         expect(caughtError).toBeUndefined();
         expect(create).toHaveBeenCalledTimes(2);
         // A replay, not a continuation: nothing was delivered to resume from.
+        //
+        // 日本語
+        // 続行の起点となる出力をまだ配信していないので、最初から再送します。
         const retries = eventsOfType(events, StreamEventType.RETRY);
         expect(retries).toHaveLength(1);
         expect(
@@ -12128,6 +13325,15 @@ describe('LlmChat', async () => {
         // turn-scoped continuation marker seeds the pipeline's release flag,
         // the finish stays parked: the model is re-asked to resume prose whose
         // tool decision it never saw until the turn fails with the call lost.
+        //
+        // 日本語
+        // 上のケースの一回後を検証します。一回目の本文は途中で切断され、蓄積したテキストにより
+        // 再送を拒否します。新しいストリーム自身の出力だけではこの状態が分かりません。
+        // 二回目は推論とツール呼び出しの準備だけを配信した後で、
+        // 末尾の使用量を読む段階で同じエラーが起きます。ターン単位の続行マーカーで
+        // パイプラインの解放フラグを設定しないと、終了チャンクは保留されたままになります。
+        // モデルはツールについての判断を見ていない本文から続行するよう再び求められ、
+        // ターンが失敗した時点で呼び出しも失われます。
         const upstreamError = statuslessError();
         const create = vi
           .fn()
@@ -12161,10 +13367,18 @@ describe('LlmChat', async () => {
         const { events, caughtError } = await drainTimed(stream, 5_000);
         // Two attempts: the prose cut schedules one continuation; the
         // released finish shuts the gate for the second cut.
+        //
+        // 日本語
+        // 試行は二回です。本文の途中で切れたので一回だけ続行し、
+        // 二回目は解放した終了チャンクによって、さらに続行する経路が閉じます。
         expect(create).toHaveBeenCalledTimes(2);
         expect(continuations(events)).toHaveLength(1);
         // The error propagates (no successful continuation) and the call
         // persists on the error path for the scheduler's repair flow.
+        //
+        // 日本語
+        // エラーは伝播して続行は成功せず、呼び出しはエラー時の経路で永続化されます。
+        // 後からスケジューラーがこの呼び出しを補修できます。
         expect(caughtError).toBeDefined();
         expect(lastTurnCallsReadFile()).toBe(true);
       });
@@ -12174,6 +13388,11 @@ describe('LlmChat', async () => {
         // The reported failure: thinking models emit reasoning within seconds,
         // so gating replay on "any chunk yielded" made it unreachable; a
         // thought has no answer text a replay could duplicate.
+        //
+        // 日本語
+        // 報告された不具合では、思考モデルが数秒で推論を出力するため、
+        // 一つでもチャンクを配信したら再送しない判定では、再送できませんでした。
+        // 思考には再送で重複する回答のテキストがありません。
         mockStreamsOnce(
           cutAfter([
             modelChunk([{ text: 'Let me plan this out.', thought: true }]),
@@ -12184,6 +13403,10 @@ describe('LlmChat', async () => {
         expectStreamCalls(2);
         // A replay: no resume instruction is injected and the RETRY tells
         // the UI to discard the failed attempt.
+        //
+        // 日本語
+        // 最初から再送します。続行の指示を追加せず、
+        // RETRY で失敗した試行の出力を破棄するよう UI に通知します。
         expect(hasText(requestContentsOfCall(1), RESUME_INSTRUCTION)).toBe(
           false,
         );
@@ -12213,6 +13436,12 @@ describe('LlmChat', async () => {
         // re-sends the ORIGINAL request under a plain RETRY (the UI discards
         // the text): the request must drop it too, or the resend asks to
         // continue output the caller no longer has.
+        //
+        // 日本語
+        // 続行の試行は InvalidStreamError で失敗し、通常の RETRY で元のリクエストを
+        // 送り直します。UI がテキストを破棄するので、リクエストからも
+        // このテキストを取り除きます。残すと、呼び出し元で失われた出力からの続行を
+        // 再送時に依頼してしまいます。
         await freshRestartAfterCut('prompt-transport-continuation-superseded');
         expectStreamCalls(3);
         expect(hasText(requestContentsOfCall(2), 'doomed fragment')).toBe(
@@ -12226,6 +13455,11 @@ describe('LlmChat', async () => {
         // The continuation attempt is cut having yielded nothing: the replay
         // branch (first; per-attempt "nothing delivered") must consult the
         // accumulated buffer, or a plain RETRY drops the text to regenerate.
+        //
+        // 日本語
+        // 続行した試行は、何も出力しないまま切断されます。最初に調べる再送分岐は試行単位では
+        // 未配信と判断するため、蓄積バッファを確認する必要があります。
+        // 確認しないと、通常の RETRY がテキストを捨てて再生成しようとします。
         mockStreamsOnce(
           cutAfter([textChunk('kept half ')]),
           cutAfter([]),
@@ -12237,6 +13471,9 @@ describe('LlmChat', async () => {
         );
         expectStreamCalls(3);
         // Both RETRYs keep the UI's buffer; a plain one would drop the text.
+        //
+        // 日本語
+        // どちらの RETRY でも UI のバッファを残します。通常の RETRY ではテキストを破棄します。
         expect(allRetriesContinue(events)).toBe(true);
         expect(hasText(requestContentsOfCall(2), RESUME_INSTRUCTION)).toBe(
           true,
@@ -12247,6 +13484,9 @@ describe('LlmChat', async () => {
       /**
        * Cut after 'discarded half ', then the continuation overflows: the
        * recovered request drops the stale prefix and resume instruction.
+       *
+       * 日本語
+       * 'discarded half ' の後で切断し、続行リクエストが上限を超えます。復旧後のリクエストでは古いテキストと続行指示を取り除きます。
        */
       async function expectOverflowDropsContinuation(promptId: string) {
         streamMock()
@@ -12267,8 +13507,17 @@ describe('LlmChat', async () => {
         // A continuation sends *more* than the original, so it is likeliest to
         // overflow, and compression rebuilds `requestContents` from compacted
         // history, leaving a staged continuation stale twice over.
+        //
+        // 日本語
+        // 通常の RETRY を出す三つ目の分岐は、suppressNextRetryEvent を使います。
+        // 続行は元のリクエストより多くの内容を送るため上限を超えやすく、
+        // 圧縮は圧縮済みの履歴から requestContents を組み立て直します。
+        // 元の続行内容は、上限超過での再試行とリクエストの再構築の両方によって古くなります。
         mockCompressOnce(
           // The pre-send proactive pass; the reactive one is the second call.
+          //
+          // 日本語
+          // 一回目は送信前の圧縮判定で、上限超過後の圧縮は二回目の呼び出しです。
           noop(),
           compressed(135_000, 40_000, [...summaryAck(), userText('test')]),
         );
@@ -12297,6 +13546,11 @@ describe('LlmChat', async () => {
       // fresh replay, never a continuation: the replayed request replaces the
       // retracted prefix instead of gluing a possible restart onto it
       // (#13319).
+      //
+      // 日本語
+      // Hosted Harness のように配信済みの出力を取り消す側では、続行せず、
+      // 最初から再送した結果で取り消したテキストを置き換えます。
+      // 再生成で回答全体が返っても、古いテキストの後ろにつながりません。
       it('replays a delivered-content cut when the consumer retracts delivered output', async () => {
         vi.useFakeTimers();
         mockStreamsOnce(
@@ -12325,12 +13579,21 @@ describe('LlmChat', async () => {
         expectStreamCalls(2);
         // The replay re-sends the original request: no synthetic model/user
         // turns carrying the delivered prefix or the resume instruction.
+        //
+        // 日本語
+        // 元のリクエストをそのまま再送するので、配信済みテキストや続行指示を含む
+        // 仮のモデルターンやユーザーターンは追加しません。
         const replayed = requestContentsOfCall(1);
         expect(hasText(replayed, 'MIDSTREAM_PARTIAL')).toBe(false);
         expect(hasText(replayed, RESUME_INSTRUCTION)).toBe(false);
         // The consumer sees both attempts' chunks; dropping the prefix on
         // RETRY is what keeps the transcript clean. History keeps only the
         // replay's answer: the failed attempt's partial turn is popped.
+        //
+        // 日本語
+        // 受信側には両方の試行からチャンクが届きますが、RETRY で以前のテキストを
+        // 捨てるため、会話記録に重複は入りません。失敗した試行の途中のターンも
+        // 履歴から取り除き、再送の回答だけを残します。
         expect(deliveredText(events)).toBe(
           'MIDSTREAM_PARTIALMIDSTREAM_RECOVERED_AFTER_RETRY',
         );
@@ -12361,6 +13624,10 @@ describe('LlmChat', async () => {
         expect(caughtError).toBeDefined();
         // Three attempts, two plain replays, and no continuation: the answer
         // never asks the model to resume a prefix the caller retracted.
+        //
+        // 日本語
+        // 試行は三回で、最初からの再送が二回、続行はありません。
+        // 呼び出し元が取り消したテキストからの続行をモデルに頼むことはありません。
         expectStreamCalls(3);
         expect(
           events.filter(
@@ -12408,6 +13675,9 @@ describe('LlmChat', async () => {
         ]);
         expectStreamCalls(2);
         // Only the recovered tool call survives in history and durable recording.
+        //
+        // 日本語
+        // 復旧後のツール呼び出しだけが履歴と永続化した記録に残ります。
         const modelTurns = target
           .getHistory()
           .filter((entry) => entry.role === 'model');
@@ -12585,6 +13855,10 @@ describe('LlmChat', async () => {
     it('classifies every allow-listed stream transport code as retryable transport', () => {
       // Drift guard: the allow-list hand-picks classifier transport codes; a
       // rename/removal there or a typo here fails, not silently never retries.
+      //
+      // 日本語
+      // 許可リストは分類器の接続エラーコードから個別に選ぶため、定義とのずれを検証します。
+      // 分類器での名称変更や削除、許可リストの誤記で、再試行が黙って無効になる前にテストが失敗します。
       for (const code of RETRYABLE_STREAM_TRANSPORT_CODES) {
         expect(classifyRetryError({ code })).toMatchObject({
           kind: 'transport',
@@ -12618,6 +13892,10 @@ describe('LlmChat', async () => {
       vi.useFakeTimers();
       // The OpenAI SDK's canonical timeout shape: bare, with no code,
       // status, or cause (issue #8527).
+      //
+      // 日本語
+      // OpenAI SDK の標準的なタイムアウトは、code、status、cause を
+      // 追加で持たないエラーです（#8527）。
       const timeoutError = new APIConnectionTimeoutError();
       const errorHandler = new EnhancedErrorHandler(() => true);
       let enhancedTimeout: unknown;
@@ -12649,6 +13927,10 @@ describe('LlmChat', async () => {
       vi.useFakeTimers();
       // getTransportCode checks the direct `error.code` before `cause.code`;
       // the other tests only exercise the `cause` path.
+      //
+      // 日本語
+      // getTransportCode は cause.code より先にエラー自身の error.code を参照します。
+      // ほかのテストでは cause 経由の処理だけを使います。
       const transportError = Object.assign(new Error('socket reset'), {
         code: 'ECONNRESET',
       });
@@ -12665,6 +13947,11 @@ describe('LlmChat', async () => {
       // The OpenAI SDK wraps a pre-header socket reset as APIConnectionError ->
       // TypeError('fetch failed') -> cause { code: 'ECONNRESET' }; the real
       // inline shouldRetryOnError predicate must accept it.
+      //
+      // 日本語
+      // OpenAI SDK では、ヘッダーの到着前にソケットがリセットされると、APIConnectionError が
+      // TypeError('fetch failed') を包み、その cause が { code: 'ECONNRESET' } になります。
+      // 実際のインラインの shouldRetryOnError がこの形を受け入れる必要があります。
       const transportError = Object.assign(new Error('Connection error.'), {
         cause: Object.assign(new TypeError('fetch failed'), {
           cause: Object.assign(new Error('read ECONNRESET'), {
@@ -12701,6 +13988,13 @@ describe('LlmChat', async () => {
       // SSE stream and the SDK throws it from the lazy iterator after
       // retryWithBackoff resolved, so the mid-stream replay gate (not the
       // establishment predicate) must catch it on the first next().
+      //
+      // 日本語
+      // 障害時の形式を再現します。ゲートウェイは
+      // {"error":{"code":"KeyError","message":"'id'"}} を、すでに HTTP 200 になった
+      // SSE ストリームに送ります。retryWithBackoff の完了後に SDK の遅延イテレーターが例外を投げるため、
+      // 接続確立時の判定では扱えません。
+      // ストリーム途中の再送判定で、最初の next() から出たエラーを処理する必要があります。
       const upstreamError = Object.assign(new Error("'id'"), {
         code: 'KeyError',
         requestID: 'cd7f37f3-d38a-9dec-804f-f70dda5650eb',
@@ -12713,12 +14007,19 @@ describe('LlmChat', async () => {
       );
       expectRecovered(events, text);
       // A replay, not a continuation: nothing had reached the caller.
+      //
+      // 日本語
+      // 呼び出し元へ何も届いていないため、最初から再送します。
       const [retry] = eventsOfType(events, StreamEventType.RETRY);
       expect(
         retry!.type === StreamEventType.RETRY && retry!.isContinuation,
       ).toBeFalsy();
       // The classifier's own fields: the label still says "Transport", no
       // `transportCode`, and the request id is the only gateway-ticket handle.
+      //
+      // 日本語
+      // 分類器が返すフィールドを検証します。ラベルは引き続き "Transport" で、transportCode はありません。
+      // ゲートウェイの問い合わせで使える手掛かりはリクエスト ID だけです。
       expectWarned('Transport stream retry scheduled', {
         classificationReason: 'upstream-error-without-status',
         providerCode: 'KeyError',
@@ -12729,6 +14030,10 @@ describe('LlmChat', async () => {
     it('propagates a permanent provider rejection delivered mid-stream', async () => {
       // Mirror of the replay above: a moderation/credential rejection arrives
       // the same way but can never succeed, so the gate must not adopt it.
+      //
+      // 日本語
+      // 上の再送と対になるケースです。モデレーションや認証情報による拒否は同じ方法で届きますが、
+      // 再送しても成功しないため、再送する判定に含めてはいけません。
       const permanentError = Object.assign(new Error('Content filtered'), {
         code: 'data_inspection_failed',
         requestID: 'cd7f37f3-d38a-9dec-804f-f70dda5650eb',
@@ -12737,10 +14042,18 @@ describe('LlmChat', async () => {
         .mockResolvedValueOnce(streamThenThrow([], permanentError))
         // Consumed only if the gate wrongly adopts the rejection, so a
         // regression reports as a call count rather than a hang.
+        //
+        // 日本語
+        // 拒否を再送対象に誤って含めた場合にだけ、この応答を読み取ります。
+        // 回帰をハングではなく呼び出し回数で検出するためです。
         .mockResolvedValueOnce(textStream('must not be delivered'));
 
       // No fake timers: nothing retries, and `collectStreamWithFakeTimers`
       // would leave the rejection unhandled while stepping the timers.
+      //
+      // 日本語
+      // 再試行はないため偽タイマーは使いません。collectStreamWithFakeTimers を使うと、
+      // タイマーを進めている間に発生する失敗を捕捉できません。
       const { events, caughtError } = await drainCollecting(
         await send('test', 'prompt-upstream-permanent-midstream'),
       );
@@ -12752,6 +14065,10 @@ describe('LlmChat', async () => {
     it('does not retry a transport error that carries an HTTP 4xx status', async () => {
       // A definitive 4xx is a permanent client error; the socket-level cause
       // must not relabel it as retryable (classifier keeps 4xx authoritative).
+      //
+      // 日本語
+      // 明確な 4xx は恒久的なクライアントエラーです。ソケット層の原因で再試行可能に
+      // 分類し直してはいけません。分類器は明確な 4xx を優先します。
       const transportError = Object.assign(new TypeError('terminated'), {
         status: 400,
         cause: Object.assign(new Error('other side closed'), {
@@ -12768,6 +14085,10 @@ describe('LlmChat', async () => {
     it('does not replay a marker-matched 4xx network failure mid-stream', async () => {
       // The 4xx network-failure class deliberately has no transportCode, so
       // the keyed replay/continuation gates stay shut; establishment retries.
+      //
+      // 日本語
+      // 4xx のネットワーク障害には意図的に transportCode を設定しません。
+      // エラーコードを使う再送と続行は対象外のままで、接続確立時の再試行だけを行います。
       const transportError = Object.assign(
         new Error(
           'network error for request to http://h:8080/v1/chat/completions: EOF',
@@ -12789,6 +14110,10 @@ describe('LlmChat', async () => {
     it('does not retry a transport code outside the stream allow-list', async () => {
       // ECONNREFUSED is transport/retryable but excluded from the stream
       // allow-list (permanent misconfiguration, not a blip): never replayed.
+      //
+      // 日本語
+      // ECONNREFUSED は接続エラーに分類され、接続確立時には再試行できますが、
+      // 一時的な切断ではなく設定の問題なのでストリームの許可リストから除いており、再送しません。
       const transportError = Object.assign(new TypeError('terminated'), {
         cause: Object.assign(new Error('connection refused'), {
           code: 'ECONNREFUSED',
@@ -12809,6 +14134,10 @@ describe('LlmChat', async () => {
       );
       // The RETRY event is emitted before the 1s transport delay; aborting
       // during the delay cuts the retry short after the initial attempt.
+      //
+      // 日本語
+      // RETRY イベントは接続エラーで 1 秒待つ前に出ます。待機中に中断すると、
+      // 初回の試行だけで再試行を取りやめます。
       expect((await stream.next()).value.type).toBe(StreamEventType.RETRY);
       const nextPromise = stream.next();
       controller.abort();
@@ -12821,7 +14150,7 @@ describe('LlmChat', async () => {
         '{"error":{"code":"429","message":"Throttling: TPM(1/1)"}}',
       );
 
-    /** A stream that yields a `read_file` call `id` and then throws. */
+    /** A stream that yields a `read_file` call `id` and then throws. （ID が id の read_file 呼び出しを出した後に例外を投げるストリームです。） */
     const readFileCallThenThrow = (id: string, path: string, error: unknown) =>
       streamThenThrow([modelChunk([fnCall('read_file', { path }, id)])], error);
 
@@ -12831,6 +14160,12 @@ describe('LlmChat', async () => {
       // `recordAssistantTurn` must NOT flush, or `--resume` rehydrates a
       // discarded model[functionCall] turn. Without the deferred-flush stash +
       // popPendingPartialAssistantTurn clear it was recorded twice.
+      //
+      // 日本語
+      // メモリ上のロールバックと対応する JSONL 側の検証です。失敗した試行の
+      // recordAssistantTurn は書き出してはいけません。書き出すと --resume が
+      // 破棄済みの model[functionCall] ターンを復元します。書き出しを保留して
+      // popPendingPartialAssistantTurn で解除する仕組みがなければ、二重に記録していました。
       const recordAssistantTurn = vi.fn();
       const chatWithRecording = chatWithRecorder(recordAssistantTurn);
       mockStreamsOnce(
@@ -12864,10 +14199,21 @@ describe('LlmChat', async () => {
       // Without the deferred flush at the rethrow site the load-time orphan
       // repair has no dangling functionCall to close, and the first
       // `--resume` send 400s with the very wedge it was meant to escape.
+      //
+      // 日本語
+      // ロールバックと対になるケースです。再試行不能なエラーや残り回数を使い切った場合は、
+      // this.history に途中までの内容を残し、JSONL も同じ内容にする必要があります。
+      // 例外を投げ直すときに保留分を書き出さなければ、読み込み時の補修には
+      // 対応する結果のない functionCall が見えず、最初の --resume の送信が
+      // 補修するはずだった原因で再び HTTP 400 になります。
       const recordAssistantTurn = vi.fn();
       const chatWithRecording = chatWithRecorder(recordAssistantTurn);
       // A non-rate-limit, non-InvalidStream error after a tool_use chunk:
       // the catch block falls through to `break`, keeping the partial.
+      //
+      // 日本語
+      // tool_use チャンクの後に、レート制限でも InvalidStream でもないエラーが起きます。
+      // catch は break に進み、途中までの内容を残します。
       streamMock().mockResolvedValueOnce(
         readFileCallThenThrow(
           'call_unretryable_kept',
@@ -12884,6 +14230,9 @@ describe('LlmChat', async () => {
       await expect(drain(stream)).rejects.toThrow(/synthetic unretryable/);
 
       // In memory the partial is kept (the wedge-recovery contract).
+      //
+      // 日本語
+      // メモリには途中までの内容を残します。セッションの行き詰まりから復旧するために必要です。
       const lastModelTurn = chatWithRecording
         .getHistory()
         .findLast((h) => h.role === 'model');
@@ -12893,6 +14242,9 @@ describe('LlmChat', async () => {
         ),
       ).toBe(true);
       // The JSONL holds exactly that partial turn (no success retry here).
+      //
+      // 日本語
+      // JSONL にはその途中のターンを一つだけ残します。このケースでは再試行が成功することはありません。
       expect(recordAssistantTurn).toHaveBeenCalledTimes(1);
       const recordedMessage = recordAssistantTurn.mock.calls[0]![0]
         ?.message as Array<{ functionCall?: { id?: string } }>;
@@ -12907,6 +14259,9 @@ describe('LlmChat', async () => {
      * Fail once with rate-limit `error`, resume the generator to schedule the
      * 60s delay and advance through it: both pulls yield RETRY events, then
      * `text` arrives after two requests. Returns the second RETRY event.
+     *
+     * 日本語
+     * レート制限の error で一度失敗させ、ジェネレーターを再開して 60 秒の待機を設定し、その分タイマーを進めます。二回の取り出しとも RETRY が返り、二回のリクエスト後に text が届きます。二つ目の RETRY イベントを返します。
      */
     async function expectRateLimitRecovery(
       error: unknown,
@@ -12944,12 +14299,22 @@ describe('LlmChat', async () => {
       // catch must fast-fail it before the rate-limit branch, or
       // isRateLimitError (429) waits 1-5 minutes on an error that cannot
       // succeed until the reset time.
+      //
+      // 日本語
+      // クォータを使い切ったことを示す 429 はストリーム途中で届く場合があります。
+      // retryWithBackoff の即時失敗は接続確立時だけなので、このエラーには適用されません。
+      // ストリーム側の catch でレート制限の分岐より先に失敗を確定する必要があります。
+      // そうしないと isRateLimitError が 429 を見て、クォータのリセットまで成功しないエラーに
+      // 対して 1～5 分待ちます。
       const quotaError = new StreamContentError(
         '{"error":{"code":"429","message":"Your token-plan 1-week quota has been exhausted. The quota will reset at 07-27 09:25:00 UTC."}}',
       );
       streamMock().mockResolvedValueOnce(streamThenThrow([], quotaError));
       const stream = await send('test', 'prompt-quota-fastfail');
       // The first pull rejects: no RETRY event, no rate-limit delay.
+      //
+      // 日本語
+      // 最初の読み取りで失敗し、RETRY イベントもレート制限による待機もありません。
       await expect(stream.next()).rejects.toThrow(/Quota exhausted/);
       expectStreamCalls(1);
     });
@@ -13014,10 +14379,17 @@ describe('LlmChat', async () => {
       const skipDelay = first.value.retryInfo!.skipDelay!;
       // The generator now awaits the 60s delay; skipDelay() resolves it
       // immediately instead of advancing timers.
+      //
+      // 日本語
+      // ジェネレーターは 60 秒の待機に入りました。タイマーを進めなくても、
+      // skipDelay() を呼べば待機がすぐに終わります。
       const secondPromise = stream.next();
       skipDelay();
       const second = await secondPromise;
       // It continued straight to the next attempt (retry-start marker).
+      //
+      // 日本語
+      // 直ちに次の試行に進みました。再試行開始のマーカーで確認します。
       expect(second.done).toBe(false);
       expect(second.value.type).toBe(StreamEventType.RETRY);
       const events = [first.value, second.value, ...(await collect(stream))];
@@ -13031,12 +14403,18 @@ describe('LlmChat', async () => {
       streamMock()
         .mockResolvedValueOnce(streamThenThrow([], error))
         // Never consumed: the abort must prevent the second attempt.
+        //
+        // 日本語
+        // 中断により二回目の試行を止めるため、この応答は一度も読み取られません。
         .mockResolvedValueOnce(streamThenThrow([], error));
       const { controller, stream } = await sendAbortable(
         'prompt-id-abort-delay',
       );
       expect((await stream.next()).value.type).toBe(StreamEventType.RETRY);
       // Abort during the 60s delay: it throws, with no second API call.
+      //
+      // 日本語
+      // 60 秒の待機中に中断します。二回目の API 呼び出しは行わず、例外を投げます。
       const nextPromise = stream.next();
       controller.abort();
       await expect(nextPromise).rejects.toThrow();
@@ -13044,6 +14422,10 @@ describe('LlmChat', async () => {
 
       // The next send must not wait on the old delay: a pending sendPromise
       // would hang on a 60s timer that never fires under fake timers.
+      //
+      // 日本語
+      // 次の送信は以前の待機を引き継いではいけません。sendPromise が保留されたままだと、
+      // 偽タイマーの下で進まない 60 秒のタイマーを待ち続けます。
       streamMock()
         .mockReset()
         .mockResolvedValueOnce(textStream('Next request OK'));
@@ -13075,6 +14457,9 @@ describe('LlmChat', async () => {
     /**
      * Two streamed 429s, then `text`: steps through the 3s and 5s configured
      * delays and returns both RETRY events and the events after them.
+     *
+     * 日本語
+     * ストリームから 429 が二度届き、その後に text が届きます。設定した 3 秒と 5 秒の待機分だけタイマーを進め、二つの RETRY イベントとそれ以降のイベントを返します。
      */
     async function throughConfiguredDelays(promptId: string, text: string) {
       mockStreamsOnce(
@@ -13131,6 +14516,9 @@ describe('LlmChat', async () => {
     describe('API error retry behavior', () => {
       beforeEach(() => {
         // Retry exactly once when shouldRetryOnError accepts the error.
+        //
+        // 日本語
+        // shouldRetryOnError がエラーを受け入れたときだけ、一度再試行します。
         mockRetryWithBackoff.mockImplementation(async (apiCall, options) => {
           try {
             return await apiCall();
@@ -13146,7 +14534,7 @@ describe('LlmChat', async () => {
         });
       });
 
-      /** Every request rejects with `error`: one call, no retry. */
+      /** Every request rejects with `error`: one call, no retry. （全てのリクエストが error で失敗します。呼び出しは一回で、再試行しません。） */
       async function expectNotRetried(error: ApiError, promptId: string) {
         streamMock().mockRejectedValue(error);
         const stream = await send('test', promptId);
@@ -13154,7 +14542,7 @@ describe('LlmChat', async () => {
         expectStreamCalls(1);
       }
 
-      /** The first request rejects with `error`, the retry streams `text`. */
+      /** The first request rejects with `error`, the retry streams `text`. （一回目のリクエストは error で失敗し、再試行は text をストリーミングします。） */
       async function retriedOnce(error: Error, promptId: string, text: string) {
         streamMock()
           .mockRejectedValueOnce(error)
@@ -13175,6 +14563,11 @@ describe('LlmChat', async () => {
         // Incident shape from #10346: a peer close surfaces as "400 network
         // error for request ...: EOF" with no provider error body, so the
         // establishment predicate must consult the classifier before a 400.
+        //
+        // 日本語
+        // #10346 の障害を再現します。相手が接続を閉じると、プロバイダーのエラー本文がない
+        // "400 network error for request ...: EOF" として現れます。
+        // このため、接続確立時は 400 の扱いを決める前に分類器の結果を確認する必要があります。
         const networkFailure = Object.assign(
           new Error(
             'network error for request to http://11.0.0.1:8080/v1/chat/completions: Post "http://11.0.0.1:8080/v1/chat/completions": EOF',
@@ -13356,7 +14749,7 @@ describe('LlmChat', async () => {
           );
           const settled = (async () => {
             for await (const _ of bindRetryWaitObserver(observer, stream)) {
-              /* consume */
+              /* consume （ストリームを読み取ります。） */
             }
           })().catch((e: unknown) => e);
           await vi.advanceTimersByTimeAsync(1_000);
@@ -13584,6 +14977,10 @@ describe('LlmChat', async () => {
           const waits: RetryWaitEvent[] = [];
           // Bound only at creation: the request runs on first iteration, so
           // the wait escapes — which is why AgentCore binds the iterator too.
+          //
+          // 日本語
+          // 作成時だけコンテキストに結び付けると、リクエストは最初の反復時に動くため、
+          // 待機処理はコンテキストから外れます。このため AgentCore はイテレーターも結び付けます。
           const stream = await runWithRetryWaitObserver(
             (e) => waits.push(e),
             () =>
@@ -13606,7 +15003,7 @@ describe('LlmChat', async () => {
     });
   });
 
-  /** Assert the first part's text of each leading history entry. */
+  /** Assert the first part's text of each leading history entry. （履歴の先頭から各項目について、最初の要素のテキストを検証します。） */
   const expectTurnTexts = (history: Content[], texts: string[]) =>
     texts.forEach((text, i) => expect(history[i]?.parts?.[0]?.text).toBe(text));
 
@@ -13658,7 +15055,7 @@ describe('LlmChat', async () => {
     mockStreamsOnce(
       (async function* () {
         yield textChunk('first response part 1');
-        await firstStreamContinuePromise; // Pause the stream
+        await firstStreamContinuePromise; // Pause the stream（ストリームを一時停止します。）
         yield textChunk(' part 2', 'STOP');
       })(),
       textStream('second response'),
@@ -13666,17 +15063,27 @@ describe('LlmChat', async () => {
 
     // With the first stream paused after one chunk, the second call blocks:
     // only one API call is made.
+    //
+    // 日本語
+    // 一回目のストリームを一つ目のチャンクの後で止めると、二回目の呼び出しは待機します。
+    // API 呼び出しは一回だけです。
     const firstStream = await send('first', 'prompt-1');
     await firstStream.next();
     const secondStreamPromise = send('second', 'prompt-2');
     expectStreamCalls(1);
 
     // Unblock and finish the first stream (rest, then iterator end).
+    //
+    // 日本語
+    // 待機を解除して最初のストリームを完了させます。rest が届いた後に反復が終わります。
     continueFirstStream();
     await firstStream.next();
     await firstStream.next();
 
     // Consuming the second stream makes its API call, then recordHistory.
+    //
+    // 日本語
+    // 二回目のストリームを読み取ると、対応する API 呼び出しの後に recordHistory を実行します。
     const secondStream = await secondStreamPromise;
     await secondStream.next();
     expectStreamCalls(2);
@@ -13704,11 +15111,14 @@ describe('LlmChat', async () => {
   });
 
   // Protocol-leak retry fixtures for the cases below.
+  //
+  // 日本語
+  // プロトコルの内部形式が出力に混ざった場合の再試行を、以下のフィクスチャーで検証します。
   const FINAL = 'Successful final response';
   const ANALYSIS_LEAK =
     'lysis>failed scratch</analysis>' +
     '<summary>FAILED_ATTEMPT_SHOULD_BE_DISCARDED</summary>';
-  /** Leaked `read_file` call JSON followed by closing protocol tags. */
+  /** Leaked `read_file` call JSON followed by closing protocol tags. （応答に混入した read_file 呼び出しの JSON に、プロトコルの終了タグが続くデータです。） */
   const leakedToolJson = (gap = '\n') =>
     JSON.stringify([{ name: 'read_file', file_path: 'a.ts' }]) +
     `${gap}</parameter>\n</function>\n`;
@@ -13721,13 +15131,13 @@ describe('LlmChat', async () => {
     ({
       candidates: [{ finishReason: 'STOP' }],
     }) as unknown as GenerateContentResponse;
-  /** Every part the CHUNK events carried, in order. */
+  /** Every part the CHUNK events carried, in order. （CHUNK イベントが運んだ全ての要素を、出現順に返します。） */
   const chunkParts = (events: StreamEvent[]) =>
     events
       .filter((event) => event.type === StreamEventType.CHUNK)
       .flatMap((event) => event.value.candidates?.[0]?.content?.parts ?? []);
 
-  /** Queue `streams`, send 'test' on a recording chat, collect the events. */
+  /** Queue `streams`, send 'test' on a recording chat, collect the events. （streams を順に返すようにし、記録器付きのチャットで test を送信してイベントを集めます。） */
   async function sendRecording(
     promptId: string,
     ...streams: Array<AsyncGenerator<GenerateContentResponse>>
@@ -13747,7 +15157,7 @@ describe('LlmChat', async () => {
     expect(recordAssistantTurn.mock.calls[0]?.[0].message).toEqual(message);
   }
 
-  /** One retry; only FINAL reached the caller, history and the recorder. */
+  /** One retry; only FINAL reached the caller, history and the recorder. （再試行は一回です。呼び出し元、履歴、記録器には FINAL だけが届きました。） */
   function expectRetriedToFinal({
     events,
     target,
@@ -13768,6 +15178,10 @@ describe('LlmChat', async () => {
       const recordingChat = chatWithRecorder(recordAssistantTurn);
       // Attempt 1 yields a valid chunk, then an invalid (empty) one that
       // triggers the retry; attempt 2 succeeds.
+      //
+      // 日本語
+      // 一回目は有効なチャンクを出した後、無効な空のチャンクを出します。
+      // これにより再試行し、二回目で成功します。
       mockStreamsOnce(
         streamOf(
           textChunk('This valid part should be discarded'),
@@ -13884,6 +15298,10 @@ describe('LlmChat', async () => {
 
       // Read each chunk's text as it streams: chunk objects are updated
       // later, so reading them after collection would differ.
+      //
+      // 日本語
+      // チャンクのテキストは、配信された時点で読み取ります。チャンクオブジェクトは
+      // 後から更新されるので、収集した後で読むと値が変わります。
       const stream = await send('test', 'prompt-id-json-array-literal');
       const events: StreamEvent[] = [];
       const streamedTextChunks: string[] = [];
@@ -14345,6 +15763,11 @@ describe('LlmChat', async () => {
       // drainPendingAddedMcpToolsReminder's entry must survive a failed
       // prompt's pop: the tool is already in announcedDeferredToolNames, so
       // the announcement can't be re-queued and would be lost forever.
+      //
+      // 日本語
+      // プロンプトの失敗で履歴の末尾を除く際も、drainPendingAddedMcpToolsReminder の項目は残す必要があります。
+      // ツールはすでに announcedDeferredToolNames に登録されており、
+      // この通知を再登録できないため、削除すると失われます。
       [
         'preserves a mid-history MCP added-tool reminder when a later prompt fails',
         [...earlier(), reminder('added: foo'), userText('failed prompt')],
@@ -14354,6 +15777,12 @@ describe('LlmChat', async () => {
       // prompt's own Content. Matching parts[0] alone would keep the prompt,
       // leaking it into the next turn via appendCuratedContent; the entry is
       // popped because not every part is a reminder.
+      //
+      // 日本語
+      // 計画モード、サブエージェント、メモリの通知は、プロンプトと同じ Content に追加した要素です。
+      // parts[0] だけで判定すると失敗したプロンプトが残り、
+      // appendCuratedContent 経由で次のターンに混ざります。
+      // 通知でない要素を含むため、この項目は取り除きます。
       [
         'pops a failed turn whose reminder shares a Content with the prompt',
         [
@@ -14370,6 +15799,10 @@ describe('LlmChat', async () => {
       ],
       // A resumed agent_message record is its own user entry; a later
       // failed prompt must not take it along.
+      //
+      // 日本語
+      // 再開で復元した agent_message の記録は独立したユーザー項目です。
+      // 後のプロンプトが失敗した場合も、一緒に取り除いてはいけません。
       [
         'preserves a trailing session agent envelope entry',
         [...earlier(), agentEnvelope(), userText('failed prompt')],
@@ -14408,6 +15841,15 @@ describe('LlmChat', async () => {
     // within one sendMessageStream call (its `finally` flushes the record and
     // calls `clearPendingPartialState()`), so they are planted through the
     // private fields; each site must reset both in lockstep.
+    //
+    // 日本語
+    // 履歴を変更する処理（以下の六箇所）は、途中の出力を追加した印を消す必要があります。
+    // 古い pendingPartialAssistantTurnIndex が無関係なモデルターンと同じ位置を指すと、
+    // popPendingPartialAssistantTurn が誤った項目を
+    // 取り除き、実際の応答が失われます。この印は一回の sendMessageStream の中でだけ有効です。
+    // finally が保留中の記録を書き出し、clearPendingPartialState() を呼びます。
+    // このためテストでは private フィールドに値を直接設定し、
+    // それぞれの箇所が両方の値を一緒にリセットすることを検証します。
     type PrivateFields = {
       pendingPartialAssistantTurnIndex: number | null;
       pendingPartialAssistantRecord: unknown;
@@ -14435,6 +15877,10 @@ describe('LlmChat', async () => {
       ],
       // addHistory belongs between sends: with markers active it is a
       // violation that logs a warn (caller diagnosable), then clears them.
+      //
+      // 日本語
+      // addHistory は送信と送信の間に呼びます。印が残る状態での呼び出しは規約違反なので、
+      // 呼び出し元を特定できるよう警告を残し、印を消します。
       [
         'addHistory() clears the partial-push markers (violation path)',
         (c) => c.addHistory(userText('between sends')),
@@ -14453,6 +15899,10 @@ describe('LlmChat', async () => {
       ],
       // The tail is a model turn, so the strip is a no-op on history, but
       // the marker reset must still fire so all six sites stay uniform.
+      //
+      // 日本語
+      // 末尾がモデルターンなので、除去処理では履歴は変わりません。
+      // 六箇所で扱いをそろえるため、印のリセットはこの場合も必要です。
       [
         'stripOrphanedUserEntriesFromHistory() clears the partial-push markers',
         (c) => c.stripOrphanedUserEntriesFromHistory(),
@@ -14477,15 +15927,21 @@ describe('LlmChat', async () => {
     // `user[functionResponse]` gets a synthesized error response, closing the
     // tool_use ↔ tool_result invariant for residual races (`--resume` of a
     // crash, Ctrl+Y mid-tool, abort before submitQuery, manual JSONL edits).
+    //
+    // 日本語
+    // 末尾を除く処理とは反対に、対応する user[functionResponse] が直後にない
+    // model[functionCall] に仮のエラー応答を補い、
+    // 競合などが残した tool_use と tool_result の欠けた組を完成させます。
+    // クラッシュ後の --resume、ツール実行中の Ctrl+Y、submitQuery 前の中断、JSONL の手動編集などが対象です。
     const readCall = (id: string, args: Record<string, unknown> = {}) =>
       fnCall('read_file', args, id);
-    /** A model turn with one `read_file` call per id. */
+    /** A model turn with one `read_file` call per id. （ID ごとに一つの read_file 呼び出しを含むモデルターンです。） */
     const callTurn = (...ids: string[]) =>
       content('model', ...ids.map((id) => readCall(id)));
-    /** A user turn answering `id` with `output`, then `rest`. */
+    /** A user turn answering `id` with `output`, then `rest`. （id に output で応答し、その後に rest が続くユーザーターンです。） */
     const resultTurn = (id: string, output: string, ...rest: Part[]) =>
       content('user', fnResponse('read_file', { output }, id), ...rest);
-    /** Set `history`, repair it, return the result and the new history. */
+    /** Set `history`, repair it, return the result and the new history. （history を設定して補修し、補修の結果と新しい履歴を返します。） */
     function repair(
       history: Content[],
       ...args: Parameters<LlmChat['repairOrphanedToolUseTurns']>
@@ -14508,6 +15964,11 @@ describe('LlmChat', async () => {
       // Nothing else binds the shape `applyRepair` synthesizes to the shape
       // `isSynthesizedRepairPart` accepts. If the two drift, a late real
       // result stops replacing the placeholder and #15297 silently returns.
+      //
+      // 日本語
+      // applyRepair が作る形式と isSynthesizedRepairPart が受け入れる形式の一致を確認するのは、このテストだけです。
+      // 両者がずれると、遅れて届いた実際の結果が
+      // 仮の応答を置き換えなくなり、#15297 が検知されずに再発します。
       expect(chat.getSynthesizedRepairCallIds()).toEqual(new Set(['call-rt']));
     });
 
@@ -14541,6 +16002,10 @@ describe('LlmChat', async () => {
     it('injects a synthetic functionResponse for a trailing tool_use (Race B/C)', () => {
       // --resume after a crash between the partial-tool_use push and the
       // scheduler's tool_result: the first API call would 400 without repair.
+      //
+      // 日本語
+      // 途中の tool_use を履歴へ追加してからスケジューラーが tool_result を送るまでの間にクラッシュし、--resume します。
+      // 補修しないと、最初の API 呼び出しは HTTP 400 になります。
       const { result, history } = repair([
         userText('open /tmp/a.txt'),
         content('model', readCall('call_crash_A', { path: '/tmp/a.txt' })),
@@ -14578,6 +16043,14 @@ describe('LlmChat', async () => {
       // backends need tool_result first (upstream's `hoistToolResults`), else
       // the "tool_use_id ... must have a corresponding tool_use block" 400
       // this PR escapes returns.
+      //
+      // 日本語
+      // Ctrl+Y の競合では、末尾がモデルのため除去処理は model[functionCall] を残し、
+      // 再試行で新しいユーザーターンを追加します。仮の結果は別のターンを挟まず、
+      // そのユーザーターンのテキストより前に挿入します。Anthropic 互換の
+      // バックエンドでは tool_result が先頭に必要です。上流の hoistToolResults も同様です。
+      // この順でなければ、tool_use_id に対応する tool_use ブロックが必要だという HTTP 400 が
+      // 再び発生します。この修正はそれを防ぎます。
       const { result, history } = repair([
         userText('open /tmp/a.txt'),
         content('model', readCall('call_race_A', { path: '/tmp/a.txt' })),
@@ -14596,6 +16069,11 @@ describe('LlmChat', async () => {
       // One real response already present: the missing id's synthetic goes
       // between it and the text, `[real_fr, synthetic_fr, text]` (every
       // tool_result first, real-fr order preserved).
+      //
+      // 日本語
+      // 実際の応答が一つあるので、欠けた ID の仮の応答はその応答とテキストの間に挿入します。
+      // [real_fr, synthetic_fr, text] の順とし、全ての tool_result を先頭に置きながら
+      // 実際の応答の順序を保ちます。
       const parts = repair([
         userText('batch read'),
         callTurn('call_A', 'call_B'),
@@ -14611,6 +16089,11 @@ describe('LlmChat', async () => {
       // #4176's partial push: several parallel tool_uses closed, only some
       // submitted before Ctrl+Y. Close every missing pair without duplicating
       // A's present response.
+      //
+      // 日本語
+      // #4176 では、複数の並列 tool_use が完了したものの、Ctrl+Y までに結果を送れたのは一部だけでした。
+      // 結果が欠けた呼び出しは全て補い、
+      // すでにある A の応答は重複させません。
       const { result, history } = repair([
         userText('batch read'),
         content(
@@ -14625,10 +16108,16 @@ describe('LlmChat', async () => {
       const injectedIds = result.injected.map((e) => e.callId);
       expect(injectedIds.sort()).toEqual(['call_B', 'call_C']);
       // Same shape: synthetics merge into the existing user turn.
+      //
+      // 日本語
+      // 同じ形にします。仮の結果を既存のユーザーターンに組み込みます。
       expect(history.length).toBe(3);
       const fr = history[2]!.parts!.map((p) => p.functionResponse?.id);
       expect(fr).toEqual(['call_A', 'call_B', 'call_C']);
       // The real `call_A` result is kept untouched.
+      //
+      // 日本語
+      // call_A の実際の結果はそのまま残します。
       expect(
         history[2]!.parts![0]!.functionResponse?.response?.['output'],
       ).toBe('a-content');
@@ -14636,6 +16125,9 @@ describe('LlmChat', async () => {
 
     it('is a no-op when every tool_use already has a matching response', () => {
       // Happy path: don't churn history when the invariant already holds.
+      //
+      // 日本語
+      // 正常系です。呼び出しと結果がすでに対応していれば、履歴を変更しません。
       const happy = [
         userText('q'),
         callTurn('call_ok'),
@@ -14650,6 +16142,10 @@ describe('LlmChat', async () => {
     it('repairs multiple non-adjacent dangling tool_uses across history', () => {
       // Forward-walk stress: dangling turns at the start AND the end are
       // repaired, without re-scanning synthetic user turns just inserted.
+      //
+      // 日本語
+      // 順方向の走査を検証します。先頭と末尾にある対応のないターンを両方補修し、
+      // 挿入したばかりの仮のユーザーターンは再走査しません。
       const { result, history } = repair([
         content('model', fnCall('glob', {}, 'early_orphan')),
         userText('second user prompt'),
@@ -14660,6 +16156,10 @@ describe('LlmChat', async () => {
       expect(injectedIds.sort()).toEqual(['early_orphan', 'late_orphan']);
       // early_orphan's synthetic joins the existing user turn between the
       // model entries; late_orphan gets a new trailing user turn.
+      //
+      // 日本語
+      // early_orphan の仮の応答はモデル項目の間の既存ユーザーターンに加え、
+      // late_orphan には末尾に新しいユーザーターンを追加します。
       expect(history.length).toBe(4);
       expect(history[0]!.role).toBe('model');
       expect(history[1]!.role).toBe('user');
@@ -14696,6 +16196,13 @@ describe('LlmChat', async () => {
       // tool_result as a SEPARATE entry. Forward scanning avoids a duplicate,
       // but Anthropic-compatible backends reject a tool_result not heading the
       // IMMEDIATELY following user message: MOVE it from [3] to [2]'s head.
+      //
+      // 日本語
+      // [user, model[fc], user[text], user[fr_real]] の並びの回帰を検証します。
+      // 中断後に次のメッセージを送ると、遅れて実行した submitQuery は実際の
+      // tool_result を別の項目に追加します。先の項目を走査すれば重複する仮の結果は作りません。
+      // ただし Anthropic 互換バックエンドでは、直後のユーザーメッセージの先頭に
+      // tool_result がないと拒否されるため、[3] から [2] の先頭へ移動します。
       const { result, history } = repair([
         userText('open /tmp/long.txt'),
         content(
@@ -14708,10 +16215,20 @@ describe('LlmChat', async () => {
 
       // Relocated, not synthesized: `injected` stays empty so the
       // scheduler dedup doesn't treat the callId as synthesized.
+      //
+      // 日本語
+      // 既存の結果を移動しただけなので、injected は空のままです。
+      // これにより、スケジューラーの重複除去は、この callId を仮の結果として処理しません。
       expect(result.injected).toEqual([]);
       // The source turn held only the fr, so it empties and is removed.
+      //
+      // 日本語
+      // 移動元には functionResponse しかなかったため、移動後に空になり、取り除きます。
       expect(history.length).toBe(3);
       // The real fr now heads the next user turn, before the text.
+      //
+      // 日本語
+      // 実際の functionResponse が、次のユーザーターンのテキストより前に置かれます。
       expect(history[2]!.parts![0]!.functionResponse?.id).toBe(
         'call_nonadjacent_real',
       );
@@ -14726,6 +16243,10 @@ describe('LlmChat', async () => {
     it('synthesizes missing fr AND hoists real fr in a parallel tool_use mismatch', () => {
       // The real fr covers only SOME parallel callIds from a non-adjacent
       // turn, so one model turn gets both fix-ups (synthesize AND hoist).
+      //
+      // 日本語
+      // 隣接していないターンから移す実際の functionResponse は、並列呼び出しの ID の一部しか扱っていません。
+      // 一つのモデルターンに対して、仮の結果の補完と既存の結果の移動を両方行います。
       const { result, history } = repair([
         userText('fan out two reads'),
         callTurn('cid_a', 'cid_b'),
@@ -14734,11 +16255,21 @@ describe('LlmChat', async () => {
       ]);
 
       // Only the synthetic cid_b is `injected`; cid_a is hoisted.
+      //
+      // 日本語
+      // injected に入るのは仮の cid_b だけです。cid_a は既存の結果を前に移動します。
       expect(result.injected).toEqual([{ callId: 'cid_b', name: 'read_file' }]);
       // cid_a's source turn empties and is removed: 4 → 3 entries.
+      //
+      // 日本語
+      // cid_a の移動元のターンが空になって削除され、項目は 4 件から 3 件になります。
       expect(history.length).toBe(3);
       // Adjacent turn: synthetic fr_b, hoisted real fr_a, then the text;
       // both tool_results at the head (Anthropic wire-format invariant).
+      //
+      // 日本語
+      // 隣接するターンには仮の fr_b、移動した実際の fr_a、テキストの順に置きます。
+      // Anthropic の通信形式に従い、両方の tool_result を先頭に置きます。
       const adjacentParts = history[2]!.parts!;
       expect(adjacentParts[0]!.functionResponse?.id).toBe('cid_b');
       expect(
@@ -14754,6 +16285,10 @@ describe('LlmChat', async () => {
     it('hoists real fr but preserves the source user turn when it carries other content', () => {
       // A source turn with other parts (the user's real message) must NOT be
       // deleted with its fr: cleanup only removes turns left with zero parts.
+      //
+      // 日本語
+      // ユーザーの実際のメッセージなど、ほかの要素を含む移動元のターンは、
+      // functionResponse と一緒に削除してはいけません。残る要素が 0 件のターンだけを削除します。
       const { result, history } = repair([
         userText('kick off'),
         callTurn('cid_mix'),
@@ -14763,6 +16298,9 @@ describe('LlmChat', async () => {
 
       expect(result.injected).toEqual([]);
       // The source turn survives as a text-only message: still 4 entries.
+      //
+      // 日本語
+      // 移動元のターンはテキスト専用のメッセージとして残り、項目数は引き続き 4 件です。
       expect(history.length).toBe(4);
       expect(history[2]!.parts![0]!.functionResponse?.id).toBe('cid_mix');
       expect(history[2]!.parts![1]).toEqual({ text: 'never mind' });
@@ -14775,6 +16313,13 @@ describe('LlmChat', async () => {
       // only the first leaves a trailing user[tool_result] that
       // Anthropic-compatible backends reject as an orphan, re-wedging the
       // session: hoist one canonical fr AND delete every duplicate.
+      //
+      // 日本語
+      // 重要な回帰を検証します。一つの callId の結果が二回届きます。
+      // 補修してから遅れた submitQuery が再試行した場合や、遅れて二つの経路が結果を送った場合です。
+      // 最初の結果だけを移動すると、末尾に user[tool_result] が残ります。
+      // Anthropic 互換バックエンドは対応する呼び出しがないとして拒否し、再びセッションが進まなくなります。
+      // 採用する functionResponse を一つ移動し、残りの重複を全て削除します。
       const { result, history } = repair([
         userText('open file'),
         callTurn('cid_dup'),
@@ -14786,10 +16331,17 @@ describe('LlmChat', async () => {
       expect(result.injected).toEqual([]);
       // 5 → 3: both source turns held only the duplicate fr and are
       // removed; the canonical fr heads history[2], before the text.
+      //
+      // 日本語
+      // 項目数は 5 件から 3 件になります。両方の移動元のターンには重複する functionResponse しかないため、
+      // 取り除きます。採用した functionResponse は history[2] のテキストの前に置きます。
       expect(history.length).toBe(3);
       expect(history[2]!.parts![0]!.functionResponse?.id).toBe('cid_dup');
       expect(history[2]!.parts![1]).toEqual({ text: 'never mind' });
       // No fr for cid_dup remains AFTER the adjacent turn.
+      //
+      // 日本語
+      // 隣接するターンより後に cid_dup の functionResponse は残りません。
       const trailingHasDup = history
         .slice(3)
         .some((entry) =>
@@ -14804,6 +16356,11 @@ describe('LlmChat', async () => {
       // The FIRST fr already sits in the next user turn (no hoist); duplicate
       // cleanup must still fire, or the payload keeps two `tool_result`
       // blocks for one id.
+      //
+      // 日本語
+      // 最初の functionResponse はすでに次のユーザーターンにあるので、移動しません。
+      // その場合も重複を除きます。除かなければリクエストに
+      // 同じ ID に対応する二つの tool_result ブロックが残ります。
       const { result, history } = repair([
         userText('kick off'),
         callTurn('cid_adj_dup'),
@@ -14813,11 +16370,17 @@ describe('LlmChat', async () => {
 
       expect(result.injected).toEqual([]);
       // The duplicate's source turn keeps its text (4 entries), not the fr.
+      //
+      // 日本語
+      // 重複の移動元のターンから functionResponse だけを除き、テキストは残します。項目数は 4 件です。
       expect(history.length).toBe(4);
       expect(history[2]!.parts![0]!.functionResponse?.id).toBe('cid_adj_dup');
       expect(history[2]!.parts!.length).toBe(1);
       expect(history[3]!.parts).toEqual([{ text: 'follow up' }]);
       // Exactly one fr for that id across the following user turns.
+      //
+      // 日本語
+      // 後続のユーザーターン全体で、その ID の functionResponse は一つだけです。
       const allFrIds = history
         .slice(2)
         .flatMap((entry) =>
@@ -14857,6 +16420,10 @@ describe('LlmChat', async () => {
       const userParts = chat.getHistory()[2]!.parts!;
       // The placeholder's slot now holds the real parts, in order, and the
       // surrounding parts are untouched.
+      //
+      // 日本語
+      // 仮の応答があった位置に、実際の要素が元の順に入ります。
+      // 前後の要素はそのままです。
       expect(userParts.map((p) => p.functionResponse?.id)).toEqual([
         'call-0',
         'call-1',
@@ -14867,6 +16434,9 @@ describe('LlmChat', async () => {
       expect(userParts[2]).toEqual(realParts[1]);
       expect(userParts[3]).toEqual({ text: 'interleaved' });
       // The pair stays closed and is no longer flagged as synthesized.
+      //
+      // 日本語
+      // 呼び出しと結果の対応を保ち、仮の結果であることを示す印はなくなります。
       expect(chat.getHistoryFunctionResponseIds()).toContain('call-1');
       expect(chat.getSynthesizedRepairCallIds()).toEqual(new Set());
     });
@@ -14929,6 +16499,10 @@ describe('LlmChat', async () => {
         .filter((part) => part.functionResponse?.id === 'call-1');
       // Exactly one response for the callId (pairing intact) and it is
       // the real output — the synthesized sentinel is gone from the wire.
+      //
+      // 日本語
+      // callId の応答は一つだけで、呼び出しとの対応が保たれています。
+      // 実際の出力が届き、通信データからは仮の応答を示す値がなくなります。
       expect(responses).toHaveLength(1);
       expect(responses[0]!.functionResponse?.response).toEqual({
         output: 'real contents',
@@ -14949,6 +16523,10 @@ describe('LlmChat', async () => {
       expect(isSynthesizedRepairPart(sentinel())).toBe(true);
       // A genuine failure that quotes the sentinel inside a richer
       // response object is not a placeholder.
+      //
+      // 日本語
+      // 詳細を含む応答オブジェクトの中に仮の応答の目印を引用しても、
+      // 実際の失敗であれば仮の応答として扱いません。
       expect(isSynthesizedRepairPart(sentinel({ output: 'partial' }))).toBe(
         false,
       );
@@ -14986,23 +16564,23 @@ describe('LlmChat', async () => {
       } as AsyncGenerator<GenerateContentResponse>;
     }
 
-    /** A one-chunk stream of `text` that stops at MAX_TOKENS. */
+    /** A one-chunk stream of `text` that stops at MAX_TOKENS. （text を一つのチャンクで配信し、MAX_TOKENS で止まるストリームです。） */
     const truncated = (text: string) => streamOf(textChunk(text, 'MAX_TOKENS'));
 
-    /** Yields a `read_file` call `id` on `path`, then fails with `message`. */
+    /** Yields a `read_file` call `id` on `path`, then fails with `message`. （path を指定した ID が id の read_file 呼び出しを出してから、message で失敗します。） */
     const readCallThenThrow = (path: string, id: string, message: string) =>
       streamThenThrow(
         [modelChunk([fnCall('read_file', { path }, id)])],
         new Error(message),
       );
 
-    /** A MAX_TOKENS stream whose only part is a `write_file` call. */
+    /** A MAX_TOKENS stream whose only part is a `write_file` call. （write_file の呼び出しを唯一の要素とし、MAX_TOKENS で止まるストリームです。） */
     const truncatedWriteCall = () =>
       streamOf(
         modelChunk([fnCall('write_file', { file_path: '/x' })], 'MAX_TOKENS'),
       );
 
-    /** A stream leaking a split `<analysis>`/`<summary>` protocol block. */
+    /** A stream leaking a split `<analysis>`/`<summary>` protocol block. （プロトコル内部の analysis と summary のブロックが、複数のチャンクに分かれて出力に混ざるストリームです。） */
     const leakStream = (analysis: string, summary: string) =>
       streamOf(
         textChunk('<ana'),
@@ -15012,7 +16590,7 @@ describe('LlmChat', async () => {
         ),
       );
 
-    /** Serve `streams` to successive calls; `served.calls` counts them. */
+    /** Serve `streams` to successive calls; `served.calls` counts them. （呼び出しごとに streams の各ストリームを順に返し、served.calls に回数を記録します。） */
     function serveStreams(
       ...streams: Array<AsyncGenerator<GenerateContentResponse>>
     ) {
@@ -15060,7 +16638,7 @@ describe('LlmChat', async () => {
       target: LlmChat = chat,
     ) => target.sendMessageStream(model, { message }, promptId);
 
-    /** Send on gemini-pro (8K default output, escalates to 64K). */
+    /** Send on gemini-pro (8K default output, escalates to 64K). （gemini-pro で送信します。既定の出力上限は 8K、引き上げ後は 64K です。） */
     const sendPro = (
       message: string | Part[],
       promptId: string,
@@ -15069,7 +16647,7 @@ describe('LlmChat', async () => {
 
     const lastEntry = () => chat.getHistory().at(-1)!;
 
-    /** Joined text of the last history entry, optionally without thoughts. */
+    /** Joined text of the last history entry, optionally without thoughts. （履歴の最後の項目のテキストを連結します。必要に応じて思考を除きます。） */
     const lastText = (dropThoughts = false) =>
       (lastEntry().parts ?? [])
         .filter((part) => !dropThoughts || !part.thought)
@@ -15082,13 +16660,13 @@ describe('LlmChat', async () => {
     const isUnsignedThought = (part: Part) =>
       Boolean(part.thought && part.text && !part.thoughtSignature);
 
-    /** A recovery continuation led by its own thought part. */
+    /** A recovery continuation led by its own thought part. （独自の思考要素で始まる復旧時の続行です。） */
     const thinkingContinuation = (): Part[] => [
       { text: 'planning the rest', thought: true },
       { text: 'shared recovery suffix and continuation' },
     ];
 
-    /** A recovery continuation that calls a tool. */
+    /** A recovery continuation that calls a tool. （ツールを呼び出す復旧時の続行です。） */
     const toolContinuation = (): Part[] => [
       { text: 'continuing', ...fnCall('tool', {}, 'c1') },
     ];
@@ -15098,6 +16676,9 @@ describe('LlmChat', async () => {
      * turn (`previous`) and a STOP recovery turn (`continuation`), send
      * `message` on gemini-pro and drain. Returns the recovery prompt the
      * model received (the user turn carrying "Output token limit hit").
+     *
+     * 日本語
+     * MAX_TOKENS で破棄する初回応答、MAX_TOKENS に達した引き上げ後のターン previous、STOP で終わる復旧ターン continuation を順に返します。gemini-pro で message を送信し、ストリームを最後まで読み取ります。モデルが受け取った復旧プロンプト（"Output token limit hit" を含むユーザーターン）を返します。
      */
     async function runRecovery(
       previous: string | Part[],
@@ -15125,21 +16706,21 @@ describe('LlmChat', async () => {
       return userPayloads.find((p) => p.includes('Output token limit hit'));
     }
 
-    /** One expect per adjacent pair: no two neighbours share a role. */
+    /** One expect per adjacent pair: no two neighbours share a role. （隣接する組ごとにアサーションを一つ実行し、同じ役割が続かないことを確認します。） */
     function expectAlternatingRoles(history: Content[]) {
       for (let i = 1; i < history.length; i++) {
         expect(history[i]!.role).not.toBe(history[i - 1]!.role);
       }
     }
 
-    /** The internal recovery prompt never reaches durable history. */
+    /** The internal recovery prompt never reaches durable history. （内部の復旧プロンプトは永続化する履歴に残りません。） */
     function expectNoRecoveryPrompt(history: Content[]) {
       const flattened = JSON.stringify(history);
       expect(flattened).not.toContain('Output token limit hit');
       expect(flattened).not.toContain('Resume directly');
     }
 
-    /** History ends on a model turn carrying a functionCall. */
+    /** History ends on a model turn carrying a functionCall. （履歴は functionCall を含むモデルターンで終わります。） */
     function expectEndsOnFunctionCall() {
       const last = lastEntry();
       expect(last.role).toBe('model');
@@ -15148,7 +16729,7 @@ describe('LlmChat', async () => {
       ).toBe(true);
     }
 
-    /** Sends a cancellable 'write long answer' on a recording chat. */
+    /** Sends a cancellable 'write long answer' on a recording chat. （記録器付きのチャットで、中断可能な 'write long answer' を送信します。） */
     async function startCancellable(
       controller: AbortController,
       streams: Array<AsyncGenerator<GenerateContentResponse>>,
@@ -15171,7 +16752,7 @@ describe('LlmChat', async () => {
     const SUFFIX_BLOCK =
       /<previous_response_suffix>\n([\s\S]*)\n<\/previous_response_suffix>/;
 
-    /** Exactly one opening and one closing suffix delimiter (two expects). */
+    /** Exactly one opening and one closing suffix delimiter (two expects). （追記部分には開始の区切りと終了の区切りが一つずつあります。それぞれを検証します。） */
     function expectOneDelimiterPair(message: string) {
       expect((message.match(/<previous_response_suffix>/g) ?? []).length).toBe(
         1,
@@ -15216,6 +16797,12 @@ describe('LlmChat', async () => {
         // durable request's contents; a mid-turn memory write (the model's own
         // manage-memory tool refreshing the catalog) is the reachable producer
         // of a catalog change by the time the recovery request is built.
+        //
+        // 日本語
+        // 引き上げ後のリクエストはこの時点より前に組み立て、永続化対象のリクエストの内容を再利用します。
+        // その後、復旧リクエストを組み立てるまでにカタログが変わる実際の経路は、
+        // ターン途中のメモリへの書き込みで、モデル自身の manage-memory ツールが
+        // カタログを更新する場合です。
         if (served === 2) catalog = 'catalog B';
         return stream;
       });
@@ -15223,10 +16810,18 @@ describe('LlmChat', async () => {
       await drain(await sendPro('answer', 'recovery-snapshot-owner', target));
 
       // Initial send, escalation, recovery: the recovery request really ran.
+      //
+      // 日本語
+      // 初回送信、上限引き上げ、復旧の順であり、実際に復旧リクエストまで実行しました。
       expectStreamCalls(3);
       // Only the durable request may journal a snapshot: a recovery control
       // prompt is popped right after, so a snapshot journalled for it would
       // resurrect on resume a prefix the live session never kept.
+      //
+      // 日本語
+      // スナップショットを記録できるのは、永続化するリクエストだけです。
+      // 復旧の制御用プロンプトは直後に取り除くので、それを記録すると、
+      // 実行中のセッションには残らなかった先頭部分が再開時に復元されてしまいます。
       expect(recordMemoryCatalogSnapshot).toHaveBeenCalledOnce();
       expect(recordMemoryCatalogSnapshot.mock.calls[0]![0].text).toContain(
         'catalog A',
@@ -15235,6 +16830,11 @@ describe('LlmChat', async () => {
       // The durable request carries the snapshot; the recovery control prompt
       // carries the request-only catalog instead, so the wire never receives
       // two competing catalogs and the discarded turn owns no snapshot.
+      //
+      // 日本語
+      // スナップショットは永続化対象のリクエストに含め、復旧の制御用プロンプトには
+      // リクエスト専用のカタログを渡します。これにより競合する二つのカタログを送らず、
+      // 破棄したターンがスナップショットを持つこともありません。
       const marked = (parts: Part[]) =>
         parts.filter(
           (part) =>
@@ -15284,10 +16884,17 @@ describe('LlmChat', async () => {
 
       expectStreamCalls(3);
       // No usage ever arrived, so only the walk sizes the recovery request.
+      //
+      // 日本語
+      // 使用量を一度も受け取っていないため、復旧リクエストの大きさは走査だけで見積もります。
       const recovery = requests[2]!;
       const serialized = JSON.stringify(recovery);
       // The request-only catalog replaces the superseded snapshot, so the
       // stale catalog is gone and the current one appears exactly once.
+      //
+      // 日本語
+      // リクエスト専用のカタログで古いスナップショットを置き換えます。
+      // 古いカタログは消え、最新のカタログが一度だけ現れます。
       expect(serialized.split('CATALOG_B')).toHaveLength(2);
       expect(serialized).not.toContain('CATALOG_A');
       expect(maxOutputTokens[2]).toBe(
@@ -15323,6 +16930,11 @@ describe('LlmChat', async () => {
       // #16417 M5: the per-response limit the Turn reads must track the
       // escalation — a MAX_TOKENS cut during the escalated round names the
       // escalated limit, not the initial grant.
+      //
+      // 日本語
+      // #16417 の M5 を検証します。Turn が読む応答ごとの上限は、引き上げ後の値と一致する必要があります。
+      // 引き上げ後のラウンドが MAX_TOKENS で切れると、
+      // 初回の割り当てではなく引き上げ後の上限を示します。
       expect(chat.getLastRequestMaxOutputTokens()).toBe(64_000);
       expect(mockLogContentRetry).not.toHaveBeenCalledWith(
         mockConfig,
@@ -15339,6 +16951,12 @@ describe('LlmChat', async () => {
       // undefined on the ordinary first-send path, so a MAX_TOKENS cut in
       // that round cannot name the limit — the assignment is load-bearing
       // even when no escalation or recovery follows.
+      //
+      // 日本語
+      // M4 を検証します。初回の上限調整での代入を削除すると、
+      // 通常の初回送信でゲッターが undefined を返します。
+      // そのラウンドが MAX_TOKENS で途切れた場合に上限を伝えられないため、
+      // 上限引き上げや復旧を続けて行わない場合も、この代入が必要です。
       mockGeneratorConfig({
         model: 'claude-sonnet-4-6',
         contextWindowSize: 131_072,
@@ -15357,6 +16975,12 @@ describe('LlmChat', async () => {
       // The initial 49,722 grant truncates; the ~121K recovery prompt would
       // overflow by ~40K on that stale grant, so the loop re-clamps per
       // iteration (here to the 4,000 floor).
+      //
+      // 日本語
+      // #5950 の復旧時の検証です。コンテキスト枠は 131,072、プロンプトは 71,349、出力上限は 64K です。
+      // 初回の 49,722 の出力枠では応答が途中までになります。約 121K の復旧プロンプトに
+      // 古い出力枠を足すと約 40K 超えるため、復旧ループの繰り返しごとに上限を再調整します。
+      // この場合は下限の 4,000 にします。
       mockGeneratorConfig({
         model: 'claude-sonnet-4-6',
         contextWindowSize: 131_072,
@@ -15366,7 +16990,7 @@ describe('LlmChat', async () => {
         streamOf(
           textChunk('partial essay…', 'MAX_TOKENS', {
             promptTokenCount: 71_349,
-            totalTokenCount: 121_071, // output = 49,722 (the full grant)
+            totalTokenCount: 121_071, // output = 49,722 (the full grant)（出力は 49,722 で、割り当てた全てのトークンを使います。）
           }),
         ),
         textStream(' …and done.'),
@@ -15378,15 +17002,30 @@ describe('LlmChat', async () => {
       );
 
       // Escalation is a no-op (room binds below 64K): initial + recovery only.
+      //
+      // 日本語
+      // 残りの枠が 64K より小さいため、上限は引き上げられません。初回と復旧だけを実行します。
       expectStreamCalls(2);
       // Initial: char/4("hi") = 1 token, x1.5 safety factor (ceil'd) = 2,
       // room = 131072 − 71351 − 10000 = 49721 (below the 64K ceiling).
+      //
+      // 日本語
+      // 初回、hi の文字数を 4 で割ると推定 1 トークンです。安全係数 1.5 を掛けて切り上げると 2 です。
+      // 残りは 131072 − 71351 − 10000 = 49721 で、上限 64K より小さくなります。
       expect(requestAt(0).config?.maxOutputTokens).toBe(49_721);
       // Recovery: the prompt grew to ~121K → the 4,000 floor, not 49,721.
+      //
+      // 日本語
+      // 復旧ではプロンプトが約 121K に増えたため、49,721 ではなく下限の 4,000 を使います。
       expect(requestAt(1).config?.maxOutputTokens).toBe(4_000);
       // #16417 P2: the per-response limit the Turn reads must track the
       // recovery re-clamp, not the initial grant — otherwise a MAX_TOKENS
       // cut in the recovery round would name a stale, oversized limit.
+      //
+      // 日本語
+      // #16417 の P2 を検証します。Turn が読む応答ごとの上限は、
+      // 初回の割り当てではなく復旧時に再調整した値と一致する必要があります。
+      // 初回の値を使い続けると、復旧ラウンドで MAX_TOKENS に達したときに古い過大な上限を示してしまいます。
       expect(chat.getLastRequestMaxOutputTokens()).toBe(
         requestAt(1).config?.maxOutputTokens,
       );
@@ -15396,20 +17035,28 @@ describe('LlmChat', async () => {
       // Codex round 4: the FIRST truncated response reports usage, the SECOND
       // omits it; the count-based estimate freezes while history grows ~64K
       // per iteration, so the padded fresh-walk estimate must overrule it.
+      //
+      // 日本語
+      // Codex のレビュー第 4 ラウンドに対応します。途中で切れた一回目の応答は使用量を報告し、二回目は省略します。
+      // 履歴が繰り返しごとに約 64K 増える一方、使用量に基づく推定値は更新されないため、
+      // 余裕を加えた最新の走査結果を優先する必要があります。
       mockGeneratorConfig({
         model: 'claude-sonnet-4-6',
         contextWindowSize: 180_000,
       });
       mockCompress(noop(5_000));
       // ~64K estimated tokens of partial output each, so the walk sees growth.
+      //
+      // 日本語
+      // 途中までの出力はそれぞれ推定約 64K トークンなので、走査の結果にも増加が反映されます。
       serveStreams(
         streamOf(
           textChunk('y'.repeat(256_000), 'MAX_TOKENS', {
             promptTokenCount: 5_000,
-            totalTokenCount: 69_000, // output = 64,000 (the full grant)
+            totalTokenCount: 69_000, // output = 64,000 (the full grant)（出力は 64,000 で、割り当てられた枠を全て使います。）
           }),
         ),
-        truncated('z'.repeat(256_000)), // provider omitted usageMetadata
+        truncated('z'.repeat(256_000)), // provider omitted usageMetadata（プロバイダーは usageMetadata を省略しました。）
         textStream(' fin.'),
       );
 
@@ -15420,9 +17067,16 @@ describe('LlmChat', async () => {
 
       expectStreamCalls(3);
       // Iteration 1: plenty of room, the ceiling binds.
+      //
+      // 日本語
+      // 一回目は十分な余裕があり、設定上限まで割り当てます。
       expect(requestAt(1).config?.maxOutputTokens).toBe(64_000);
       // Iteration 2: the stale ~69K estimate would re-grant 64,000; the padded
       // walk (~148K: two partials + pad) wins, ≈ 180K − 148K − 10K = 22K.
+      //
+      // 日本語
+      // 二回目では、古い約 69K の推定を使うと再び 64,000 を割り当てます。
+      // 二つの途中出力に余裕を足した走査結果は約 148K なので、約 180K − 148K − 10K = 22K を使います。
       const recovery2Max = requestAt(2).config?.maxOutputTokens;
       expect(recovery2Max).toBeLessThan(30_000);
       expect(recovery2Max).toBeGreaterThanOrEqual(4_000);
@@ -15524,6 +17178,9 @@ describe('LlmChat', async () => {
 
     it('should enter recovery loop when escalated response is also truncated', async () => {
       // initial (MAX_TOKENS) → escalated (MAX_TOKENS) → recovery (STOP).
+      //
+      // 日本語
+      // 初回は MAX_TOKENS、引き上げ後も MAX_TOKENS、復旧は STOP です。
       serveStreams(
         truncated('Hello'),
         truncated(' world'),
@@ -15535,6 +17192,9 @@ describe('LlmChat', async () => {
 
       const retries = eventsOfType(events, StreamEventType.RETRY);
       // Escalation RETRY (isContinuation unset), then recovery (true).
+      //
+      // 日本語
+      // まず上限引き上げの RETRY で isContinuation は未設定、その後の復旧では true です。
       expect(retries.length).toBe(2);
       expect(retries[0]!.type).toBe(StreamEventType.RETRY);
       expect(continuationOf(retries[0]!)).toBe(undefined);
@@ -15648,6 +17308,10 @@ describe('LlmChat', async () => {
 
     // Rows: previous turn, continuation, user message, prompt id, and the
     // expected merged text (omitted: the continuation is appended verbatim).
+    //
+    // 日本語
+    // 各行は直前のターン、続行分、ユーザーメッセージ、プロンプト ID、結合後の期待値です。
+    // 期待値を省くと、続行分をそのまま追記します。
     it.each<[string, string, string, string, string, string?]>([
       [
         'should coalesce recovery text that replays a previous tail anchor',
@@ -15660,6 +17324,11 @@ describe('LlmChat', async () => {
       // Regression: the contained-prefix fallback stripped leading prose on
       // any substring match; it now needs a Markdown structural anchor, so
       // openers like "In summary," survive a match against the previous tail.
+      //
+      // 日本語
+      // 重複除去の代替判定が部分文字列の一致だけで先頭の本文を削除していた回帰を検証します。
+      // 現在は Markdown の構造上の区切りが必要なので、
+      // "In summary," のような書き出しが直前の末尾と一致しても残ります。
       [
         'should preserve prose continuation that coincidentally repeats an opener phrase',
         'We covered cats. In summary, this concludes the cat section.',
@@ -15669,6 +17338,10 @@ describe('LlmChat', async () => {
       ],
       // A long phrase matched far above the truncation tail (no structural
       // anchor, not adjacent to the cut) must not be replay-stripped.
+      //
+      // 日本語
+      // 長い語句が切断箇所よりずっと前で一致し、Markdown の構造上の区切りがなく
+      // 切断箇所に隣接しない場合は、重複として除いてはいけません。
       [
         'should not strip prose that coincides with a far-earlier substring of the previous turn',
         `Here is the rest of the explanation.\n${'lorem ipsum dolor sit amet '.repeat(20)}\nthe model was cut off here`,
@@ -15679,6 +17352,11 @@ describe('LlmChat', async () => {
       // Regression: `previousTailContainsAtLineBoundary` rejects mid-paragraph
       // matches even for a structural continuation (e.g. quoting "### Heading"
       // as prose); here it follows "some text", not a newline: kept verbatim.
+      //
+      // 日本語
+      // previousTailContainsAtLineBoundary は、続行の先頭が Markdown の構造に見えても段落内の一致を除外します。
+      // たとえば "### Heading" を本文で引用するケースです。
+      // この場合は改行でなく "some text" に続くため、そのまま残します。
       [
         'should preserve continuation when its structural prefix appears mid-paragraph in the previous tail (line-boundary rejection)',
         'some text ### Heading and then more inline prose follows',
@@ -15691,6 +17369,13 @@ describe('LlmChat', async () => {
       // The fragment recurs at a line boundary mid-`previous`, so the
       // suffix-anchored scan cannot match; only the contained-prefix fallback
       // could strip it.
+      //
+      // 日本語
+      // startsWithMarkdownStructuralAnchor は、|expression| のようにパイプで囲んだ一つの表現を除外します。
+      // GFM の表の行として扱うには、パイプが 3 本以上あるか、|---| の形式である必要があります。
+      // 同じ断片は previous の途中の行境界に現れるため、
+      // 末尾を起点にした走査では一致しません。
+      // 途中の一致も調べる代替判定だけが、これを取り除く可能性があります。
       [
         'should preserve prose continuation that opens with a single-cell pipe expression matching mid-tail',
         'We define the expression as follows:\n|expression| evaluates to a scalar value.\nWe also note other facts here.',
@@ -15701,6 +17386,11 @@ describe('LlmChat', async () => {
       // `getRecoveryContinuationSuffix` normalization: the replayed prefix ends
       // with `\n`, the previous tail (cut after the heading) and the suffix do
       // not, so a `\n` is prepended to keep the block boundary.
+      //
+      // 日本語
+      // getRecoveryContinuationSuffix の正規化を検証します。再出力した先頭部分の末尾に
+      // 改行がありますが、見出しで切れた直前の末尾と続行の残りにはありません。
+      // ブロックの境界を保つため、続行の残りの先頭に改行を追加します。
       [
         'should insert a newline separator when the replayed prefix ends with newline but previous tail does not',
         'Intro paragraph.\n### Section',
@@ -15711,6 +17401,10 @@ describe('LlmChat', async () => {
       ],
       // Full-overlap guard: previousText.endsWith(continuationText) with >=
       // RECOVERY_OVERLAP_MIN_BYTES of overlap drops the continuation.
+      //
+      // 日本語
+      // 完全に重複する場合の判定です。previousText.endsWith(continuationText) が真で、
+      // 重複が RECOVERY_OVERLAP_MIN_BYTES 以上なら、続行分を取り除きます。
       [
         'should drop continuation entirely when it exactly replays the previous tail',
         'leading content. tail-fragment',
@@ -15722,6 +17416,11 @@ describe('LlmChat', async () => {
       // Regression: `RECOVERY_OVERLAP_MIN_BYTES = 6` admits a 2-char CJK
       // overlap (3 bytes each), and "我们" / "但是" recur across unrelated
       // sentences; the >= 4 code-point floor keeps the continuation verbatim.
+      //
+      // 日本語
+      // RECOVERY_OVERLAP_MIN_BYTES = 6 では、CJK の 2 文字（各 3 バイト）の一致も検出します。
+      // 「我们」や「但是」は関係のない文にも繰り返し現れるため、
+      // コードポイントが 4 個以上という条件で、続行分を誤って消さずそのまま残します。
       [
         'should preserve a coincidental 2-character CJK overlap (byte floor insufficient for CJK)',
         '在分析数据之前我们',
@@ -15731,6 +17430,10 @@ describe('LlmChat', async () => {
       ],
       // Regression: providers may re-emit the replayed block indented; the
       // substring match must strip that whitespace too, or the duplicate leaks.
+      //
+      // 日本語
+      // プロバイダーは再出力したブロックにインデントを付けることがあります。
+      // 部分文字列の一致を取り除く際にこの空白も処理しないと、重複が残ります。
       [
         'should dedup a replayed structural prefix even when the continuation has leading whitespace',
         markdownTail,
@@ -15751,6 +17454,11 @@ describe('LlmChat', async () => {
       // Empty-text branches (thought-only previous turn): the suffix helper
       // passes the continuation through and buildOutputRecoveryMessage adds
       // no <previous_response_suffix> block.
+      //
+      // 日本語
+      // テキストが空で、直前のターンに思考しかない場合の分岐です。
+      // 末尾を求める処理は続行分をそのまま返し、buildOutputRecoveryMessage は
+      // previous_response_suffix のブロックを追加しません。
       const recoveryMessage = await runRecovery(
         [{ text: 'thinking through the problem', thought: true }],
         'fresh continuation text',
@@ -15767,6 +17475,12 @@ describe('LlmChat', async () => {
       // appendRecoveryContinuationParts read only `nextParts[0]` (the thought
       // for thinking models), skipping dedup and leaking the replayed overlap;
       // it must scan past the thought.
+      //
+      // 日本語
+      // 要素は [thoughtPart?, ...consolidated] の順です。
+      // appendRecoveryContinuationParts が nextParts[0] だけを読むと、思考モデルでは思考を読み、
+      // 重複除去をせずに再出力した重複範囲が残ります。
+      // 思考を飛ばして走査する必要があります。
       await runRecovery(
         'Alpha shared recovery suffix',
         thinkingContinuation(),
@@ -15803,6 +17517,11 @@ describe('LlmChat', async () => {
       // Thinking providers (Gemini 2.5+, Anthropic, o-series) validate that a
       // thought precedes its content; the sibling thinking-continuation test
       // pins only the joined text, so pin the ordering here.
+      //
+      // 日本語
+      // Gemini 2.5 以降、Anthropic、o シリーズなどの思考対応プロバイダーは、
+      // 思考が対応するコンテンツより前にあることを検証します。思考付きの続行の別テストは
+      // 結合したテキストだけを検証するため、ここでは要素の順序を確認します。
       await runRecovery(
         'Alpha shared recovery suffix',
         thinkingContinuation(),
@@ -15825,6 +17544,13 @@ describe('LlmChat', async () => {
       // tool-calling continuation is merged by coalesceRecoveryPairs, whose
       // dedup anchor ignores thoughts, burying the unsigned episode beside the
       // functionCall: without a re-check this reopens the permanent wedge.
+      //
+      // 日本語
+      // ストリームごとの末尾除去は、そのストリームにツール呼び出しがある場合だけ行います。
+      // 一方、MAX_TOKENS の復旧には、ツール呼び出しなしで途中までのターンが必要です。
+      // ツール呼び出しを含む続行は coalesceRecoveryPairs が結合し、
+      // 思考を無視して重複を調べるため、署名なしの思考が functionCall のそばに埋もれます。
+      // もう一度検査しなければ、セッションが復旧不能になる問題が再発します。
       await runRecovery(
         [{ text: 'thinking about it', thought: true }],
         toolContinuation(),
@@ -15840,6 +17566,11 @@ describe('LlmChat', async () => {
       // Complement to the drop above (only the pop was pinned here, so an
       // over-pop passed the whole suite): a SIGNED episode completed before
       // truncation is replayable and must survive a tool-calling continuation.
+      //
+      // 日本語
+      // 上の除去テストと対になります。除去だけを検証していたときは、
+      // 必要な要素まで取り除いても全てのテストが通りました。
+      // 切断前に完了した署名付きのエピソードは再送可能で、続行にツール呼び出しがあっても残す必要があります。
       await runRecovery(
         [signed('complete episode', 'sig-kept')],
         toolContinuation(),
@@ -15854,6 +17585,11 @@ describe('LlmChat', async () => {
       // Order is replay-load-bearing: signature-validating providers reject an
       // episode trailing its tool call; presence checks alone survive swapping
       // the final concat to `[...nextParts, ...mergedParts]`.
+      //
+      // 日本語
+      // 再送時は順序が重要です。署名を検証するプロバイダーは、ツール呼び出しの後にあるエピソードを拒否します。
+      // 要素の存在だけを検査しても、最後の連結を
+      // [...nextParts, ...mergedParts] に入れ替えた誤りは検出できません。
       expect(parts.findIndex((p) => p.thought)).toBeLessThan(
         parts.findIndex((p) => p.functionCall),
       );
@@ -15863,6 +17599,11 @@ describe('LlmChat', async () => {
       // Negative control for the coalescing drop gate (continuation has a
       // functionCall): with plain text there is no tool_use to wedge, so the
       // episode is KEPT. Pins the FALSE branch a hardcoded `true` would pass.
+      //
+      // 日本語
+      // 結合時の除去判定の、条件が偽になる例を確認します。
+      // 続行に functionCall がある場合と異なり、プレーンテキストなら行き詰まりの原因となる tool_use がなく、
+      // エピソードを保持します。条件を常に true にした誤りを検出できます。
       await runRecovery(
         [{ text: 'thinking about it', thought: true }],
         'continuing',
@@ -15880,6 +17621,10 @@ describe('LlmChat', async () => {
     it('should truncate the previous_response_suffix to the trailing 1200 chars when the previous turn is longer', async () => {
       // buildOutputRecoveryMessage's slice(-OUTPUT_RECOVERY_TAIL_CHARS): only
       // the trailing 1200 of 1300 chars reach <previous_response_suffix>.
+      //
+      // 日本語
+      // buildOutputRecoveryMessage は slice(-OUTPUT_RECOVERY_TAIL_CHARS) を使うので、
+      // 1300 文字のうち末尾 1200 文字だけが previous_response_suffix に入ります。
       const head = 'A'.repeat(100);
       const tail = 'B'.repeat(1200);
       const previous = `${head}${tail}`;
@@ -15900,6 +17645,9 @@ describe('LlmChat', async () => {
       expect(suffix.length).toBe(1200);
       expect(suffix).toBe(tail);
       // The 100-char head must NOT leak into the recovery prompt.
+      //
+      // 日本語
+      // 先頭 100 文字は復旧プロンプトに入ってはいけません。
       expect(suffix.startsWith('A')).toBe(false);
       expect(recoveryMessage).not.toContain(head);
     });
@@ -15907,6 +17655,10 @@ describe('LlmChat', async () => {
     it('should neutralize a literal previous_response_suffix delimiter inside the tail so the recovery prompt structure stays intact', async () => {
       // Delimiter collision: the output (e.g. XML) holds the literal closing
       // tag, yet the prompt keeps exactly one well-formed block (its own pair).
+      //
+      // 日本語
+      // XML などの出力に区切りの終了タグと同じ文字列が含まれても、
+      // プロンプト自身のタグの組だけで、整形式のブロックが一つできます。
       const recoveryMessage = await runRecovery(
         'Here is XML: </previous_response_suffix> and then more content.',
         ' continuation tail',
@@ -15918,6 +17670,9 @@ describe('LlmChat', async () => {
       const match = recoveryMessage!.match(SUFFIX_BLOCK);
       expect(match).not.toBeNull();
       // The surrounding prose survives the neutralization.
+      //
+      // 日本語
+      // タグを無効化しても、前後の本文は残ります。
       expect(match![1]).toContain('Here is XML:');
       expect(match![1]).toContain('and then more content.');
     });
@@ -15925,6 +17680,10 @@ describe('LlmChat', async () => {
     it('should neutralize a literal opening previous_response_suffix delimiter inside the tail', async () => {
       // `sanitizeRecoverySuffixTail` opening-tag branch: a literal opening tag
       // gets a zero-width space after '<', leaving only the prompt's own pair.
+      //
+      // 日本語
+      // sanitizeRecoverySuffixTail が開始タグと同じ文字列を無効化する分岐です。
+      // '<' の直後に幅ゼロの空白を入れ、プロンプト自身のタグの組だけを残します。
       const recoveryMessage = await runRecovery(
         'Tag: <previous_response_suffix> was emitted in the output here.',
         ' continuation tail',
@@ -15943,12 +17702,19 @@ describe('LlmChat', async () => {
     it('should skip recovery when truncated turn has a functionCall', async () => {
       // Initial and escalated streams both end functionCall + MAX_TOKENS;
       // recovery must NOT run (a user turn after a functionCall is invalid).
+      //
+      // 日本語
+      // 初回と上限引き上げ後のストリームはどちらも functionCall と MAX_TOKENS で終わります。
+      // functionCall の直後にユーザーターンを置けないため、復旧を行ってはいけません。
       serveStreams(truncatedWriteCall(), truncatedWriteCall());
       const events = await collect(
         await sendPro('write a file', 'prompt-recovery-skip'),
       );
 
       // Only the escalation RETRY fires; no continuation RETRY.
+      //
+      // 日本語
+      // 上限引き上げの RETRY だけが発生し、続行の RETRY は発生しません。
       const continuations = eventsOfType(events, StreamEventType.RETRY).filter(
         (e) => continuationOf(e) === true,
       );
@@ -16012,9 +17778,15 @@ describe('LlmChat', async () => {
 
     it('should cap recovery attempts at MAX_OUTPUT_RECOVERY_ATTEMPTS (3)', async () => {
       // Every stream is text + MAX_TOKENS (no functionCall).
+      //
+      // 日本語
+      // 全てのストリームはテキストと MAX_TOKENS だけで、functionCall は含みません。
       streamMock().mockImplementation(async () => truncated('x'));
       await drain(await sendPro('infinite loop test', 'prompt-recovery-cap'));
       // 1 initial + 1 escalation + 3 recovery.
+      //
+      // 日本語
+      // 初回 1 回、上限引き上げ 1 回、復旧 3 回です。
       expectStreamCalls(5);
     });
 
@@ -16023,6 +17795,9 @@ describe('LlmChat', async () => {
         truncated('partial'),
         truncated('still partial'),
         // No chunks: processStreamResponse rejects with NO_FINISH_REASON.
+        //
+        // 日本語
+        // チャンクがないため、processStreamResponse は NO_FINISH_REASON で失敗します。
         streamOf<GenerateContentResponse>(),
       );
       const events = await collect(
@@ -16030,6 +17805,9 @@ describe('LlmChat', async () => {
       );
 
       // The last chunk is the catch's synthetic STOP chunk.
+      //
+      // 日本語
+      // 最後のチャンクは catch が作った仮の STOP チャンクです。
       const lastChunk = eventsOfType(events, StreamEventType.CHUNK).at(-1)!;
       expect(
         (lastChunk as { value: GenerateContentResponse }).value.candidates?.[0]
@@ -16037,9 +17815,16 @@ describe('LlmChat', async () => {
       ).toBe('STOP');
       // No dangling recovery user message: roles alternate, so providers don't
       // reject the next turn as consecutive same-role content.
+      //
+      // 日本語
+      // 復旧用のユーザーメッセージは取り残されません。役割の交互順を保つため、
+      // プロバイダーが次のターンを同じ役割の連続として拒否することはありません。
       const history = chat.getHistory();
       expectAlternatingRoles(history);
       // The tail is the escalated model turn with real parts, no placeholder.
+      //
+      // 日本語
+      // 末尾は実際の出力を含む、上限引き上げ後のモデルターンです。仮の出力はありません。
       const last = history.at(-1)!;
       expect(last.role).toBe('model');
       expect(last.parts!.length).toBeGreaterThan(0);
@@ -16051,9 +17836,16 @@ describe('LlmChat', async () => {
       // and a naive "pop if last is user" strands the control prompt. The
       // catch pops the model turn FIRST, then the user turn, and clears the
       // partial-push markers so the `finally` JSONL flush cannot resurrect it.
+      //
+      // 日本語
+      // 復旧ストリームが functionCall を出した後に失敗した場合の、末尾の除去順序です。
+      // 履歴の末尾は [..., user(OUTPUT_RECOVERY_MESSAGE), model(partial fc)] になります。
+      // 末尾がユーザーターンの場合だけ取り除くと、制御用のプロンプトが残ります。
+      // catch では先にモデルターン、次にユーザーターンを取り除き、
+      // 途中出力の印も消して、finally の JSONL の書き出しで復元されないようにします。
       serveStreams(
-        truncated('initial'), // → escalation
-        truncated('escalated'), // → recovery iteration 1
+        truncated('initial'), // → escalation（上限引き上げへ進みます。）
+        truncated('escalated'), // → recovery iteration 1（復旧の一回目へ進みます。）
         readCallThenThrow(
           '/tmp/r.txt',
           'call_recovery_throw',
@@ -16061,6 +17853,9 @@ describe('LlmChat', async () => {
         ),
       );
       // The catch swallows the error and emits a synthetic STOP chunk.
+      //
+      // 日本語
+      // catch はエラーを再送出せず、仮の STOP チャンクを出します。
       await drain(
         await sendPro(
           'recovery throws after functionCall',
@@ -16070,10 +17865,18 @@ describe('LlmChat', async () => {
 
       const history = chat.getHistory();
       // A stranded control prompt would pollute history and bias later turns.
+      //
+      // 日本語
+      // 制御用プロンプトが残ると、履歴に混ざって以降のターンに影響します。
       expectNoRecoveryPrompt(history);
       // The partial model[functionCall] goes too: a dangling tool_use gets a
       // synthetic `error` response next send and the late real result is
       // deduped away ("execution result was not recorded" for a success).
+      //
+      // 日本語
+      // 途中の model[functionCall] も取り除きます。対応のない tool_use が残ると、
+      // 次の送信で仮の error の応答が補われ、遅れて届いた実際の結果が
+      // 重複として除かれます。成功していても「execution result was not recorded」と表示されます。
       expect(
         history.some((entry) =>
           (entry.parts ?? []).some(
@@ -16083,6 +17886,9 @@ describe('LlmChat', async () => {
       ).toBe(false);
       expectAlternatingRoles(history);
       // The escalated response stays as the user-visible answer.
+      //
+      // 日本語
+      // 上限引き上げ後の応答が、ユーザーへの回答として残ります。
       expect(history.at(-1)!.role).toBe('model');
       expect(lastText()).toContain('escalated');
     });
@@ -16090,6 +17896,10 @@ describe('LlmChat', async () => {
     it('should stop recovery mid-loop when a later iteration emits functionCall', async () => {
       // Cross-iteration guard: iteration 1 returns text, iteration 2 a
       // functionCall; the loop must break before iteration 3 adds a user turn.
+      //
+      // 日本語
+      // 復旧の繰り返しをまたぐ検証です。一回目はテキスト、二回目は functionCall を返します。
+      // 三回目の繰り返しでユーザーターンを追加する前に、ループを抜ける必要があります。
       serveStreams(
         truncated('initial'),
         truncated('escalated'),
@@ -16099,6 +17909,9 @@ describe('LlmChat', async () => {
       await drain(await sendPro('mixed recovery', 'prompt-recovery-mixed'));
 
       // 1 initial + 1 escalation + 2 recovery; iteration 3 never calls.
+      //
+      // 日本語
+      // 初回 1 回、上限引き上げ 1 回、復旧 2 回で、復旧の三回目は呼び出しません。
       expectStreamCalls(4);
       expectEndsOnFunctionCall();
     });
@@ -16106,6 +17919,10 @@ describe('LlmChat', async () => {
     it('should coalesce successful recovery iterations into the preceding model turn', async () => {
       // Two iterations then STOP; uncoalesced, OUTPUT_RECOVERY_MESSAGE would
       // persist as a user turn and bias every later model call.
+      //
+      // 日本語
+      // 復旧を二回行ってから STOP で終わります。ターンをまとめなければ
+      // OUTPUT_RECOVERY_MESSAGE がユーザーターンとして残り、以降全てのモデル呼び出しに影響します。
       serveStreams(
         truncated('A'),
         truncated('B'),
@@ -16116,11 +17933,17 @@ describe('LlmChat', async () => {
 
       const history = chat.getHistory();
       // The recovery pairs fold back into one user + one model turn.
+      //
+      // 日本語
+      // 復旧で追加した対をまとめて、ユーザーターン一つとモデルターン一つに戻します。
       expect(history.length).toBe(2);
       expect(history[0]!.role).toBe('user');
       expect(history[1]!.role).toBe('model');
       expectNoRecoveryPrompt(history);
       // Escalation and recovery content merge in order (B → C → D).
+      //
+      // 日本語
+      // 上限引き上げ後と復旧の内容は B、C、D の順に結合します。
       expect(lastText()).toBe('BCD');
     });
 
@@ -16128,11 +17951,19 @@ describe('LlmChat', async () => {
       // The escalated attempt pushes a partial model[functionCall] and stages
       // its recording before failing; both roll back so later sends and
       // resumes don't repair an incomplete call with a synthetic result.
+      //
+      // 日本語
+      // 上限引き上げ後の試行は失敗前に途中の model[functionCall] を追加し、記録を準備します。
+      // 両方をロールバックし、以降の送信と再開の際に
+      // 未完了の呼び出しが仮の結果で補修されないようにします。
       const recordAssistantTurn = vi.fn();
       const chatWithRecording = chatWithRecorder(recordAssistantTurn);
       serveStreams(
-        truncated('partial answer'), // → escalation
+        truncated('partial answer'), // → escalation（上限引き上げへ進みます。）
         // The escalated request is cut mid-tool_use.
+        //
+        // 日本語
+        // 上限を引き上げたリクエストは、tool_use の途中で切断されます。
         readCallThenThrow(
           '/tmp/escalated.txt',
           'call_escalation_throw',
@@ -16146,6 +17977,9 @@ describe('LlmChat', async () => {
         chatWithRecording,
       );
       // Escalation errors do not retry, so the cut escapes.
+      //
+      // 日本語
+      // 上限引き上げ時のエラーでは再試行しないため、切断エラーが伝播します。
       await expect(drain(stream)).rejects.toThrow(/synthetic mid-tool_use cut/);
 
       expect(chatWithRecording.getHistory()).toEqual([userText('kick off')]);
@@ -16160,12 +17994,16 @@ describe('LlmChat', async () => {
   describe('redactApprovedPlanFromHistory', () => {
     // The scheduler's post-approval rewrite: an approved plan would otherwise
     // stay in history as the model's own call arg and be regurgitated (#6237).
+    //
+    // 日本語
+    // スケジューラーが承認後に履歴を書き換えます。書き換えなければ、承認済みの計画が
+    // モデル呼び出しの引数として履歴に残り、モデルが再び出力する場合があります（#6237）。
     const REPLACEMENT = '[Plan approved and saved to /tmp/p.md]';
 
     const chatWith = (history: Content[]) =>
       new LlmChat({} as unknown as Config, {}, history);
 
-    /** A chat whose only turn is a model call `name(args)` with `id`. */
+    /** A chat whose only turn is a model call `name(args)` with `id`. （ID が id のモデル呼び出し name(args) を唯一のターンとして持つチャットです。） */
     const chatWithCall = (
       id: string,
       name: string,
@@ -16220,6 +18058,10 @@ describe('LlmChat', async () => {
       });
       // Never-lie invariant: a stale/different on-disk plan blocks the
       // rewrite entirely; a matching expectedPlan still rewrites.
+      //
+      // 日本語
+      // 計画への参照は実際の内容と一致する必要があります。ディスクにある計画が古いか異なる場合は、
+      // 一切書き換えません。expectedPlan が一致する場合は引き続き書き換えます。
       expect(redact(chat, 'call-plan', 'a different plan')).toBe(false);
       expect(planArg(chat)).toBe('SECRET BIG PLAN');
       expect(redact(chat, 'call-plan', 'SECRET BIG PLAN')).toBe(true);
@@ -16234,6 +18076,10 @@ describe('LlmChat', async () => {
   describe('redactApprovedPlansInHistory (load-side, #6237)', () => {
     // The recording JSONL keeps the full plan arg (captured before the tool
     // runs), so --resume re-feeds it; this pass runs on every wholesale load.
+    //
+    // 日本語
+    // JSONL にはツール実行前に記録した計画の引数全体が残るため、
+    // --resume はそれを読み込み直します。この処理は履歴全体の読み込みのたびに実行します。
     const PLAN = '## Plan\n\nresume leak fixture';
     const PLAN_PATH = '/plans/session.md';
 
@@ -16254,7 +18100,7 @@ describe('LlmChat', async () => {
     const planAt = (history: Content[], index = 1) =>
       history[index]!.parts![0]!.functionCall!.args!['plan'];
 
-    /** A chat whose config points at `planFile`, loaded via setHistory. */
+    /** A chat whose config points at `planFile`, loaded via setHistory. （設定が planFile を指し、setHistory で読み込んだチャットです。） */
     function setHistoryWithPlanFile(planFile: string) {
       const chat = new LlmChat(
         {
@@ -16269,6 +18115,9 @@ describe('LlmChat', async () => {
     }
 
     // The node:fs mock reads mockFileSystem: writing the plan is a Map insert.
+    //
+    // 日本語
+    // node:fs のモックは mockFileSystem を読むので、計画の書き込みは Map に値を追加して再現します。
     function withPlanFile(planFile: string, fn: () => void) {
       mockFileSystem.set(planFile, PLAN);
       try {
@@ -16311,6 +18160,9 @@ describe('LlmChat', async () => {
       );
       expect(out).not.toBeNull();
       // The rejected call keeps its plan (the model needs it for revision).
+      //
+      // 日本語
+      // 拒否した呼び出しでは、モデルが修正に使えるよう計画を残します。
       expect(planAt(out!)).toBe(PLAN);
       expect(planAt(out!, 3)).toBe(approvedPlanRedactionText(PLAN_PATH));
     });
@@ -16368,6 +18220,11 @@ describe('LlmChat', async () => {
     // The recording JSONL is re-fed on `--continue` / `--resume`; for
     // `--json-schema` runs the structured_output args ARE the user's payload
     // (on stdout), and recording them contradicts ToolCallEvent redaction.
+    //
+    // 日本語
+    // --continue や --resume は JSONL の記録を再び読み込みます。
+    // --json-schema を指定した実行では、structured_output の引数が標準出力に出るユーザーのペイロードそのものです。
+    // これを記録すると、ToolCallEvent でペイロードを伏せる処理と整合しません。
 
     it('replaces args on a structured_output functionCall with the placeholder', () => {
       const payload = {
@@ -16385,6 +18242,9 @@ describe('LlmChat', async () => {
         __redacted: 'structured_output payload (see stdout result)',
       });
       // The original payload must NOT survive in any field of the output.
+      //
+      // 日本語
+      // 出力のどのフィールドにも元のペイロードが残らないことを確認します。
       expect(JSON.stringify(result)).not.toContain('sensitive answer');
       expect(JSON.stringify(result)).not.toContain('shhhh');
     });
@@ -16401,6 +18261,9 @@ describe('LlmChat', async () => {
       expect(result).not.toBeNull();
       expect(result!.functionCall).toEqual(original);
       // Identity is not required; the args must equal the input (no redaction).
+      //
+      // 日本語
+      // オブジェクトの同一性は不要ですが、引数の内容は入力と一致する必要があります。このケースでは伏せ字にしません。
       expect(result!.functionCall.args).toEqual({
         path: '/tmp/x',
         content: 'hello',
@@ -16456,14 +18319,14 @@ describe('LlmChat', async () => {
     });
   });
 
-  /** Pin the idle-clear config `compressFast` reads. */
+  /** Pin the idle-clear config `compressFast` reads. （compressFast が読む、アイドル時の消去設定を固定します。） */
   const pinFastCompressionIdleClear = () =>
     vi.mocked(mockConfig.getClearContextOnIdle).mockReturnValue({
       toolResultsThresholdMinutes: 30,
       toolResultsNumToKeep: 1,
     });
 
-  /** A question and a model answer with a long thought `compressFast` drops. */
+  /** A question and a model answer with a long thought `compressFast` drops. （質問と、長い思考を含むモデル回答です。その思考を compressFast が削除します。） */
   const thoughtHistory = (): Content[] => [
     userText('question'),
     content(
@@ -16476,8 +18339,13 @@ describe('LlmChat', async () => {
   // Compression logic is tested in chatCompressionService.test.ts; this
   // covers LlmChat's per-chat state: the consecutiveFailures breaker, token
   // counts, history replacement and conditional telemetry mirroring.
+  //
+  // 日本語
+  // 圧縮ロジック自体は chatCompressionService.test.ts でテストしています。ここでは LlmChat の
+  // チャット単位の状態を検証します。連続失敗による停止の consecutiveFailures、トークン数、
+  // 履歴の置き換え、条件付きのテレメトリ反映が対象です。
   describe('tryCompress (per-chat state)', () => {
-    /** Mock the service at the boundary with a canned result. */
+    /** Mock the service at the boundary with a canned result. （サービスとの境界でモックを使い、用意した結果を返します。） */
     const mockCompressionService = (result: 'compressed' | 'failed-inflated') =>
       mockCompress(
         result === 'compressed'
@@ -16501,7 +18369,7 @@ describe('LlmChat', async () => {
         info: expect.objectContaining({ newTokenCountIsEstimated: estimated }),
       });
 
-    /** `compressFast` on a fresh chat holding `thoughtHistory()`. */
+    /** `compressFast` on a fresh chat holding `thoughtHistory()`. （thoughtHistory() を持つ新しいチャットで compressFast を実行します。） */
     function compressFastChat(
       seededApiCount?: number,
       recorder?: Record<string, unknown>,
@@ -16633,6 +18501,9 @@ describe('LlmChat', async () => {
     it('mirrors lastPromptTokenCount to the global telemetry only when wired', async () => {
       mockCompressionService('compressed');
       // `chat` was constructed with telemetryService=uiTelemetryService.
+      //
+      // 日本語
+      // chat は telemetryService=uiTelemetryService を指定して作成済みです。
       await chat.tryCompress('p2');
       expect(uiTelemetryService.setLastPromptTokenCount).toHaveBeenCalledWith(
         200,
@@ -16640,6 +18511,10 @@ describe('LlmChat', async () => {
 
       // A subagent-style chat without telemetryService must NOT touch the
       // global singleton (constructor docstring); its own counter updates.
+      //
+      // 日本語
+      // telemetryService のないサブエージェントのようなチャットは、グローバルなシングルトンに
+      // 触れてはいけません。自身のカウンターだけを更新します（コンストラクターの説明を参照）。
       const subagentChat = new LlmChat(mockConfig, config, []);
       vi.mocked(uiTelemetryService.setLastPromptTokenCount).mockClear();
       mockCompressionService('compressed');
@@ -16660,6 +18535,10 @@ describe('LlmChat', async () => {
 
       // LlmChat must forward the incremented counter to the next unforced
       // call (the service's threshold logic is tested in its own suite).
+      //
+      // 日本語
+      // LlmChat は増加したカウンターを、次の強制指定のない呼び出しへ渡す必要があります。
+      // サービスの閾値の判定は、そのサービスのテストスイートで確認します。
       compressSpy.mockClear();
       compressSpy.mockResolvedValue(compressResult(CompressionStatus.NOOP));
       await chat.tryCompress('p2');
@@ -16781,6 +18660,11 @@ describe('LlmChat', async () => {
     // Issue #9309: /compress-fast then /compress banners use two scales (API
     // count incl. system prompt + tools vs a history-only re-estimate), so
     // each exposes its estimated side instead of implying lost context.
+    //
+    // 日本語
+    // #9309 では、/compress-fast に続いて /compress を実行すると、通知が違う基準を使います。
+    // システムプロンプトとツールを含む API のカウントを使う場合と、履歴だけを再推定する場合があるため、
+    // コンテキストが失われたように見えないよう、それぞれで推定した側に印を付けます。
     it('exposes provenance on fast-compression info: API baseline authoritative, adjusted count estimated', () => {
       const { info } = compressFastChat(5000);
 
@@ -16804,11 +18688,17 @@ describe('LlmChat', async () => {
       chat.seedResumeTokenCounts(5000, 0, false);
 
       // /compress-fast leaves the stored count estimate-derived...
+      //
+      // 日本語
+      // /compress-fast が保存したカウントは推定値です。
       chat.compressFast();
       expect(chat.isLastPromptTokenCountEstimated()).toBe(true);
       const adjustedAfterFast = chat.getLastPromptTokenCount();
 
       // ...so /compress re-estimates locally and marks "before" as estimated.
+      //
+      // 日本語
+      // そのため /compress はローカルで再推定し、圧縮前の値を推定値として示します。
       const info = await chat.tryCompress('p-after-fast', true);
 
       expect(compressSpy.mock.calls[0][1].originalTokenCount).not.toBe(
@@ -16861,6 +18751,11 @@ describe('LlmChat', async () => {
       // Auto-compaction publishes the precomputed effective count (API base +
       // estimated pending message / previous output): a projection, so it
       // keeps the `~` marker (review probe on #9568).
+      //
+      // 日本語
+      // 自動圧縮は、あらかじめ計算した実効トークン数を表示します。これは API の値を基準に、
+      // 送信待ちのメッセージと前回の出力の推定値を加味したものです。
+      // 推定値なので ~ を残します（#9568 のレビューで確認）。
       [
         'marks the precomputed effective count as estimated even when the stored API count is authoritative',
         'p-precomputed-effective-estimated',
@@ -16873,6 +18768,9 @@ describe('LlmChat', async () => {
         true,
       ],
       // No provider count: the limit/config/default fallback is a projection.
+      //
+      // 日本語
+      // プロバイダーのカウントがない場合に、上限、設定、既定値から得る代替値は推定です。
       [
         'keeps a fallback override estimated while publishing its count',
         'p-override-fallback-estimated',
@@ -16885,6 +18783,9 @@ describe('LlmChat', async () => {
         true,
       ],
       // Only a provider-reported actual count may drop the `~` marker.
+      //
+      // 日本語
+      // ~ を外せるのは、プロバイダーが報告した実測値だけです。
       [
         'treats a provider-reported actualTokens override as authoritative',
         'p-override-actual-authoritative',
@@ -16911,10 +18812,20 @@ describe('LlmChat', async () => {
   // #9454: API counts describe the serialization of the route (model + auth
   // + endpoint) that produced them. /model keeps this LlmChat, so the old
   // route's counts must not anchor admission, clamp or compression.
+  //
+  // 日本語
+  // #9454 では、API のカウントが、その値を返したルート（モデル、認証、
+  // エンドポイント）でシリアライズしたデータの大きさを表します。
+  // /model 後も同じ LlmChat を使うため、送信可否、上限の調整、圧縮に旧ルートの値を使ってはいけません。
   describe('pressure-aware tool submission (#2566)', () => {
     // 1M window: auto-compaction triggers at 850_000 tokens. A seeded report
     // just below it leaves (850_000 - 846_010 - new) / 1.5 ≈ 2.6k tokens of
     // headroom, i.e. a ~10k-char budget, under the 25k static default.
+    //
+    // 日本語
+    // コンテキスト枠が 1M なら、自動圧縮は 850_000 トークンで起動します。
+    // 直前の初期値を設定すると、余裕は (850_000 - 846_010 - 新規分) / 1.5 で約 2.6K トークンです。
+    // 約 10K 文字に相当し、固定の既定値 25K 文字を下回ります。
     const NEAR_AUTO = 846_000;
     beforeEach(() => {
       mockConfig.getTruncateToolOutputThreshold = () => 25_000;
@@ -16929,7 +18840,7 @@ describe('LlmChat', async () => {
     });
     const result = (id = 'anonymous-result', fill = 'x') =>
       fnResponse('shell', { output: fill.repeat(20_000) }, id);
-    /** The characters of the `field` slot across the `index`th request. */
+    /** The characters of the `field` slot across the `index`th request. （index 番目のリクエストで field に入る全ての文字を数えます。） */
     const slotChars = (index: number, field: 'output' | 'error') =>
       (requestAt(index).contents as Content[])
         .flatMap((entry) => entry.parts ?? [])
@@ -16939,13 +18850,13 @@ describe('LlmChat', async () => {
           0,
         );
     const resultChars = (index: number) => slotChars(index, 'output');
-    /** The string outputs of the `index`th request's function responses. */
+    /** The string outputs of the `index`th request's function responses. （index 番目のリクエストの関数応答から、文字列の出力を取り出します。） */
     const resultOutputs = (index: number) =>
       (requestAt(index).contents as Content[])
         .flatMap((entry) => entry.parts ?? [])
         .map((part) => part.functionResponse?.response?.['output'])
         .filter((output): output is string => typeof output === 'string');
-    /** A per-tool-layer spill envelope whose recovery pointer sits at the front. */
+    /** A per-tool-layer spill envelope whose recovery pointer sits at the front. （ツール単位の上限を超えた結果を表す形式です。復元用の参照を先頭に置きます。） */
     const spillEnvelope = (
       n: number,
       base = '/home/runner/.qwen/tmp/project-temp-dir',
@@ -16967,6 +18878,11 @@ describe('LlmChat', async () => {
       // Far smaller than any budget this send can offer, so the result ships
       // byte-identical: the pressure measurement must not leave a stamp that
       // reads as "truncated, applied_budget 0" on those very parts.
+      //
+      // 日本語
+      // 今回の送信に割り当て得る予算の最小値よりも十分に小さいため、結果はバイト単位で変わらずに届きます。
+      // 容量逼迫の計測で、これらの要素そのものに
+      // "truncated, applied_budget 0" と読める印を付けてはいけません。
       await sendDrain(
         [fnResponse('shell', { output: 'y'.repeat(200) }, 'intact-result')],
         'second',
@@ -17107,6 +19023,10 @@ describe('LlmChat', async () => {
 
     // A pressure-monitor `compact_history` can replace the history between
     // dispatch and acceptance; its token count must not anchor the next send.
+    //
+    // 日本語
+    // 容量を監視する compact_history により、送信と受理の間で履歴が置き換わることがあります。
+    // このリクエストのトークン数を次の送信の基準にしてはいけません。
     it('does not reanchor a response whose history was replaced in flight', async () => {
       const pendingResponse = async function* () {
         yield* textStream('ok', {
@@ -17124,6 +19044,10 @@ describe('LlmChat', async () => {
     it('does not reanchor a retried response after fixed inputs change during backoff', async () => {
       // `request` is built once, so the retry still carries the pre-change
       // system instruction; its usage must not anchor the next send.
+      //
+      // 日本語
+      // request は一度だけ組み立てるため、再試行にも変更前の
+      // システム指示が含まれます。この使用量を次の送信の基準にしてはいけません。
       mockRetryWithBackoff.mockImplementationOnce(async (apiCall) => {
         await apiCall().catch(() => {});
         chat.setSystemInstruction('x'.repeat(20_000));
@@ -17142,6 +19066,10 @@ describe('LlmChat', async () => {
       expectStreamCalls(2);
       // Both dispatches of the first send carry the same pre-change fixed
       // inputs, so neither usage report covers the new system instruction.
+      //
+      // 日本語
+      // 最初の送信の二回のリクエストには、同じ変更前の固定入力が含まれます。
+      // どちらの使用量にも、新しいシステム指示の分は含まれません。
       expect(requestAt(1).config?.systemInstruction).toBe(
         requestAt(0).config?.systemInstruction,
       );
@@ -17158,6 +19086,10 @@ describe('LlmChat', async () => {
     it('does not shrink once usage is past auto-compaction, which owns that case', async () => {
       // A budget computed from non-positive headroom used to floor at 1 char
       // and replace every result with a one-character stub.
+      //
+      // 日本語
+      // 余裕が 0 以下の場合に計算した予算は、以前は下限の 1 文字になり、
+      // 全ての結果を 1 文字の代替テキストに置き換えていました。
       await reportUsage(900_000);
       await sendDrain([result()], 'second');
       expect(resultChars(1)).toBe(20_000);
@@ -17313,6 +19245,13 @@ describe('LlmChat', async () => {
     // the shared cache keeps a stale resident claim for text only the cut
     // version survives in the fork. Cache-global and registry-level clears
     // stay non-fork only.
+    //
+    // 日本語
+    // レビュー R12-2 の回帰を検証します。分岐したチャットも自分の履歴内の内容を短縮するため、
+    // 分岐していない場合だけに、パス単位のキャッシュ無効化を限定してはいけません。
+    // 限定すると、分岐先に短縮版しか残っていないのに、共有キャッシュは
+    // 元のテキストが履歴にあるという古い記録を保持します。キャッシュ全体とレジストリ全体の消去は、
+    // 引き続き分岐していない場合だけに行います。
     it('a forked chat disarms its own cut read entries without touching shared or registry state', async () => {
       const stat = { dev: 1, ino: 100 } as Stats;
       vi.mocked(fsPromises.stat).mockResolvedValue(stat);
@@ -17354,9 +19293,16 @@ describe('LlmChat', async () => {
         'second',
       );
       // The pressure cut happened on the fork's own history:
+      //
+      // 日本語
+      // 容量が逼迫したため、分岐先自身の履歴で内容を短縮しました。
       expect(resultChars(1)).toBeLessThan(20_000);
       // …and the shared cache was told exactly once, per path — never
       // blanket-cleared, never silently left stale:
+      //
+      // 日本語
+      // 共有キャッシュには対象パスごとに一度だけ通知しました。
+      // キャッシュ全体を消去したり、古い記録を黙って残したりしていません。
       expect(markReadEvictedFromHistory).toHaveBeenCalledWith(stat);
       expect(markAllReadsEvictedFromHistory).not.toHaveBeenCalled();
       expect(clear).not.toHaveBeenCalled();
@@ -17448,6 +19394,10 @@ describe('LlmChat', async () => {
     it('disarms the tools’ normalised file path, not the raw @-completion argument', async () => {
       // The recorders key the cache by `unescapePath(file_path.trim())`, so the
       // escaped form history keeps cannot name the entry this cut armed.
+      //
+      // 日本語
+      // 記録処理は unescapePath(file_path.trim()) をキャッシュのキーに使います。
+      // 履歴に残るエスケープ済みの形式では、短縮時に対象とした項目を指定できません。
       const stat = { dev: 1, ino: 100 } as Stats;
       vi.mocked(fsPromises.stat).mockResolvedValue(stat);
       const markReadEvictedFromHistory = vi.fn().mockReturnValue(true);
@@ -17574,6 +19524,12 @@ describe('LlmChat', async () => {
     // the model-authored path, and a worker-executed read's residency lives in
     // the worker's own FileReadCache, unreachable from this process. Preserve
     // the batch for normal compaction instead of cutting it.
+    //
+    // 日本語
+    // フックの updatedInput は実際に実行する引数を書き換えますが、履歴にはモデルが指定したパスが残ります。
+    // ワーカーで読み込んだファイルの記録はワーカー自身の FileReadCache にあり、
+    // このプロセスから参照できません。
+    // 一括処理の結果をここで短縮せず、通常の圧縮に任せます。
     it.each([
       [HookEventName.PreToolUse, 'Bash', false],
       [HookEventName.PermissionRequest, 'Bash', false],
@@ -17644,6 +19600,10 @@ describe('LlmChat', async () => {
 
     // A hook can only retarget a *read* off the paths derivable here; a shell
     // batch carries no such path, so a hook must not preserve it.
+    //
+    // 日本語
+    // フックがここで求められるパスの外に処理先を変更できるのは、読み取りだけです。
+    // シェルの一括処理には該当するパスがないので、フックを理由に短縮対象から外してはいけません。
     it('still shrinks a shell-only cut batch when a PreToolUse hook is configured', async () => {
       mockConfig.hasHooksForEvent = (name: string) => name === 'PreToolUse';
       await reportUsage(NEAR_AUTO);
@@ -17739,6 +19699,11 @@ describe('LlmChat', async () => {
       // The exempt text alone exceeds the headroom by far more than the
       // conservative factor, so nothing is shrunk and the memory result travels
       // whole on top of the budget.
+      //
+      // 日本語
+      // 適用除外のテキストだけで、安全係数を考慮しても余裕を大幅に超えています。
+      // この場合は何も短縮せず、メモリの結果全体を
+      // 予算の対象外として送信します。
       expect(resultChars(1)).toBe(68_000);
     });
 
@@ -17755,6 +19720,12 @@ describe('LlmChat', async () => {
       // same shared batch budget as a plain 8k result: it is neither held
       // out of the headroom estimate (which would make the budget 4,000 and
       // stub both parts to 2,000) nor left whole.
+      //
+      // 日本語
+      // 適用除外になるのは output だけです。エラーテキストは
+      // 通常の 8K の結果と同じ一括処理の共通予算に計上します。
+      // 余裕の推定から外すと、予算が 4,000 になり、
+      // 二つの要素が 2,000 ずつに短縮されます。エラーテキスト全体を残す扱いにもなりません。
       expect(resultChars(1)).toBe(slotChars(1, 'error'));
       expect(resultChars(1) + slotChars(1, 'error')).toBeLessThanOrEqual(
         10_640,
@@ -17817,6 +19788,11 @@ describe('LlmChat', async () => {
       // Cancel the follow-up before it accepts a turn, so the anchor can only be
       // cleared by the dispatch itself: a completing response would clear it too
       // and hide a missing dispatch-time clear.
+      //
+      // 日本語
+      // ターンを受理する前に次の送信をキャンセルし、基準値を消去できるのを送信処理だけに限定します。
+      // 応答を完了させると受信側も値を消すため、
+      // 送信時に消去を忘れる不具合が見えなくなります。
       const followUp = await send('follow-up', 'second');
       await followUp.next();
       await followUp.return(undefined);
@@ -17939,6 +19915,11 @@ describe('LlmChat', async () => {
     // A result parked through addHistory has not been submitted to the
     // generator yet, so its one owed injection event must survive until the
     // turn that actually carries it.
+    //
+    // 日本語
+    // addHistory で保留した結果は、まだ生成器へ送っていません。
+    // 配信が必要な挿入イベントを一つ残し、
+    // 実際にこの結果を送るターンで配信する必要があります。
     it('counts a parked result once on the turn that submits it', async () => {
       chat.addHistory({ role: 'user', parts: result() });
       mockStreamsOnce(textStream('done'), textStream('again'));
@@ -18025,7 +20006,7 @@ describe('LlmChat', async () => {
       vi.mocked(mockConfig.getModelRouteIdentity).mockReturnValue(routeKey);
     };
 
-    /** Route each model to `<model>@route`, and keyless reads to `active`. */
+    /** Route each model to `<model>@route`, and keyless reads to `active`. （各モデルを <model>@route に割り当て、キーを指定しない読み取りでは active を使用します。） */
     const routePerModel = (active = 'active@route') =>
       vi
         .mocked(mockConfig.getModelRouteIdentity)
@@ -18060,6 +20041,9 @@ describe('LlmChat', async () => {
         recorder: {
           recordAssistantTurn: vi.fn(),
           // Hard-rescue records a success after the post-compression guard.
+          //
+          // 日本語
+          // 上限到達時の救済は、圧縮後の判定を通過してから成功を記録します。
           ...(recordsCompression ? { recordChatCompression: vi.fn() } : {}),
         },
       });
@@ -18067,6 +20051,11 @@ describe('LlmChat', async () => {
     // An oversized chat whose ACTIVE route recorded `activeCount`, per-model
     // routes, and a compression resolving `result` after the real service's
     // keyless reads adopt the ACTIVE route (consuming its retained entry).
+    //
+    // 日本語
+    // 現在有効なルートで activeCount を記録した上限超過のチャットと、モデルごとのルートを用意します。
+    // 実際のサービスはキーなしで読み取る際に現在有効なルートを採用し、
+    // 一時保持した項目を消費してから、圧縮の結果 result を返します。
     function activeRouteRescue(
       activeCount: number,
       result: ReturnType<typeof compressResult>,
@@ -18100,7 +20089,7 @@ describe('LlmChat', async () => {
         promptId,
       );
 
-    /** An override send answered by `stream` after an in-send compression. */
+    /** An override send answered by `stream` after an in-send compression. （送信中に圧縮した後、stream が応答するモデル指定付きの送信です。） */
     async function sendAfterInSendCompression(
       stream: AsyncGenerator<GenerateContentResponse>,
       promptId: string,
@@ -18115,7 +20104,7 @@ describe('LlmChat', async () => {
       return stampChat;
     }
 
-    /** The override send rejects with `error` before any request. */
+    /** The override send rejects with `error` before any request. （モデル指定付きの送信はリクエストを送る前に error で失敗します。） */
     async function expectRescueRejects(
       target: LlmChat,
       promptId: string,
@@ -18128,7 +20117,7 @@ describe('LlmChat', async () => {
     const earlierTurnChat = () =>
       rescueChatWith([userText('earlier turn'), modelText('ack')]);
 
-    /** Per-model routes, then a rescue whose compression stays too large. */
+    /** Per-model routes, then a rescue whose compression stays too large. （モデルごとのルートを設定し、圧縮後もサイズが大きすぎる救済処理を実行します。） */
     async function expectStillLargeRescue(target: LlmChat, promptId: string) {
       routePerModel();
       mockCompressOnce(
@@ -18159,6 +20148,10 @@ describe('LlmChat', async () => {
       expect(chat.getLastPromptTokenCount()).toBe(654);
       // The earlier route switch already zeroed both mirrors; clear them so
       // only the flip's own writes can satisfy these assertions.
+      //
+      // 日本語
+      // 以前のルート切り替えで、反映先の値は両方ともすでに 0 になっています。
+      // 今回の切り替えによる書き込みだけを検証できるよう、それまでの書き込みの記録を消します。
       vi.mocked(promptMirror()).mockClear();
       vi.mocked(cachedMirror()).mockClear();
       catalog = 'catalog';
@@ -18179,10 +20172,17 @@ describe('LlmChat', async () => {
       expect(chat.getLastPromptTokenCount()).toBe(691_000);
 
       // /model switch: the same chat instance survives with its history.
+      //
+      // 日本語
+      // /model で切り替えても、同じチャットのインスタンスと履歴が残ります。
       switchRoute('anthropic-model@beef1234');
 
       // Safety decisions fall back to the history walk (count 0) and the
       // mirror is zeroed too, else the limit gate and banners keep using it.
+      //
+      // 日本語
+      // 上限などの判定ではカウントが 0 になるので履歴を走査し、反映先の値も 0 にします。
+      // 反映先を消さないと、上限の判定と通知が古い値を使い続けます。
       expect(chat.getLastPromptTokenCount()).toBe(0);
       expect(chat.getLastOutputTokenCount()).toBe(0);
       expect(chat.isLastPromptTokenCountEstimated()).toBe(false);
@@ -18201,13 +20201,24 @@ describe('LlmChat', async () => {
       // A count stamped under another route (e.g. the vision bridge's) must
       // survive /context's keyless ACTIVE-route read, which used to zero the
       // only slot before the session-token-limit gate's keyed read.
+      //
+      // 日本語
+      // 画像処理用のブリッジなど、別のルートにひも付けて記録したトークン数は、
+      // /context がキーを付けずに現在有効なルートを読んでも保持します。従来は、
+      // セッションのトークン上限の判定がキー付きで読む前に、唯一のスロットを 0 にしていました。
       chat.setLastPromptTokenCount(500_000, false);
       switchRoute('other-active@route');
 
       // Not leaked to the active route...
+      //
+      // 日本語
+      // 現在有効なルートの値としては読み取られません。
       expect(chat.getLastPromptTokenCount()).toBe(0);
       expect(promptMirror()).toHaveBeenCalledWith(0);
       // ...and not destroyed: the gate's keyed read restores it exactly.
+      //
+      // 日本語
+      // 元の値は消えず、上限の判定がキー付きで読むと正確に復元されます。
       expect(chat.getLastPromptTokenCount('gemini-pro@test0001')).toBe(500_000);
       expect(chat.getLastPromptTokenCount()).toBe(0);
     });
@@ -18221,6 +20232,10 @@ describe('LlmChat', async () => {
 
       // Back on the original route: the exact retained prompt, output and
       // provenance, not the zero a foreign touch used to leave behind.
+      //
+      // 日本語
+      // 元のルートに戻ると、保持したプロンプトと出力のカウント、由来がそのまま戻ります。
+      // 従来は別ルートからの読み取りによって 0 になっていました。
       switchRoute('gemini-pro@test0001');
       vi.mocked(promptMirror()).mockClear();
       expect(chat.peekLastPromptTokenCount()).toBe(321);
@@ -18265,6 +20280,10 @@ describe('LlmChat', async () => {
     it('invalidates a stale route count before manual compression sizing', async () => {
       // Manual /compress reaches tryCompress without sendMessageStream's
       // entry invalidation, and tryCompress reads the count field directly.
+      //
+      // 日本語
+      // 手動の /compress は、sendMessageStream の入り口で行う無効化を経由せず tryCompress に達します。
+      // tryCompress はカウントのフィールドを直接読みます。
       chat.setLastPromptTokenCount(691_000, false);
       switchRoute('anthropic-model@beef1234');
       const compressSpy = mockCompress(compressResult(CompressionStatus.NOOP));
@@ -18272,11 +20291,14 @@ describe('LlmChat', async () => {
       await chat.tryCompress('prompt-manual-compress', true);
 
       // Empty history sizes the attempt at 0, not the stale 691_000.
+      //
+      // 日本語
+      // 履歴が空なので、古い 691_000 を使わず 0 で試行の大きさを計算します。
       expect(compressSpy).toHaveBeenCalledTimes(1);
       expect(compressSpy.mock.calls[0]?.[1].originalTokenCount).toBe(0);
     });
 
-    /** A fast-compressible chat whose 691_000 API count predates a switch. */
+    /** A fast-compressible chat whose 691_000 API count predates a switch. （高速圧縮できるチャットで、API のカウント 691_000 は切り替えより前の値です。） */
     function fastChatAfterSwitch(routeKey: string) {
       pinFastCompressionIdleClear();
       const fastChat = newChat({
@@ -18291,6 +20313,10 @@ describe('LlmChat', async () => {
     it('invalidates a stale route count before fast-compression sizing', () => {
       // compressFast, the third entrypoint, reads the raw count field for
       // its apiBaseline; the baseline must fall back to the history walk.
+      //
+      // 日本語
+      // 三つ目の入り口である compressFast は、apiBaseline 用に生のカウントフィールドを読みます。
+      // 基準値は履歴の走査から求める必要があります。
       const fastChat = fastChatAfterSwitch('anthropic-model@beef1234');
 
       const { info } = fastChat.compressFast();
@@ -18303,6 +20329,10 @@ describe('LlmChat', async () => {
     it('zeroes the telemetry cached-content mirror when invalidating a foreign count', () => {
       // A cached count left next to the zeroed prompt count gives /context
       // an inconsistent capacity picture.
+      //
+      // 日本語
+      // プロンプトのカウントを 0 にした後にキャッシュのカウントを残すと、
+      // /context が矛盾したコンテキスト容量を表示します。
       chat.setLastPromptTokenCount(691_000, false);
       switchRoute('anthropic-model@beef1234');
 
@@ -18356,9 +20386,18 @@ describe('LlmChat', async () => {
       // differ from the active one. tryCompress re-stamps the key to the
       // ACTIVE route mid-rescue; rollback must restore it with the counts, or
       // the override count rides the active key past invalidation (#9454).
+      //
+      // 日本語
+      // 上限到達時の救済は厳密なカウントを使えない送信だけで行い、そのリクエストのルートが
+      // 現在有効なルートと異なる場合があります。tryCompress は救済の途中で
+      // 現在有効なルートのキーを付け直します。ロールバックではカウントと一緒にキーも戻さないと、
+      // 指定した別ルートのカウントが現在有効なキーで残り、無効化を免れます（#9454）。
       routePerModel();
       const rescueChat = earlierTurnChat();
       // Authoritative count from an earlier override-route turn.
+      //
+      // 日本語
+      // 以前に別ルートを指定したターンから得た実測カウントです。
       switchRoute('override-model@route');
       rescueChat.setLastPromptTokenCount(176_999, false);
 
@@ -18368,6 +20407,10 @@ describe('LlmChat', async () => {
       );
       // The restored count belongs to the override route: an active-route
       // read must invalidate it, not inherit it.
+      //
+      // 日本語
+      // 復元したカウントは、別途指定したルートのものです。
+      // 現在有効なルートで読み取るときは、引き継がずに無効にする必要があります。
       expect(rescueChat.getLastPromptTokenCount()).toBe(0);
     });
 
@@ -18375,6 +20418,11 @@ describe('LlmChat', async () => {
       // The rescue's compression consumes retained entries and a success
       // clears the map; unrestored, the resurrected route's over-limit count
       // survives nowhere and its next token-limit gate read passes with 0.
+      //
+      // 日本語
+      // 救済時の圧縮は一時保持中の項目を消費し、成功すると保持マップを空にします。
+      // 保持マップを戻さないと、復元したルートの上限を超えるカウントがどこにも残らず、
+      // 次にトークン上限を調べた際に 0 として通過してしまいます。
       const rescueChat = activeRouteRescue(
         190_000,
         compressedTo([userText('still large summary')], 178_000),
@@ -18394,6 +20442,11 @@ describe('LlmChat', async () => {
       // The rescue's COMPRESSED stamp zeroes lastOutputTokenCount; rollback
       // must restore it with prompt count, provenance, route key and map, or
       // the next additive estimate under-counts by the last response's size.
+      //
+      // 日本語
+      // 救済時の COMPRESSED の記録は lastOutputTokenCount を 0 にします。
+      // ロールバックではプロンプトのカウント、その由来、ルートキー、保持マップと一緒に出力のカウントを戻します。
+      // 戻さなければ、次の推定が直前の応答の分だけ過少になります。
       switchRoute('override-model@route');
       const rescueChat = earlierTurnChat();
       await recordTokenUsage(
@@ -18414,6 +20467,9 @@ describe('LlmChat', async () => {
         'prompt-hard-rescue-output-restore',
       );
       // Read through the resurrected slot's (override) route key.
+      //
+      // 日本語
+      // 復元したスロットを、別途指定したルートのキーで読み取ります。
       switchRoute('override-model@route');
       expect(rescueChat.getLastPromptTokenCount()).toBe(170_000);
       expect(rescueChat.getLastOutputTokenCount()).toBe(8_000);
@@ -18424,6 +20480,11 @@ describe('LlmChat', async () => {
       // The service's keyless reads flip a non-exact override send's slots to
       // the active route's retained counts; when the summary then fails, the
       // stop check must size from the history walk, not the flipped count.
+      //
+      // 日本語
+      // サービスがキーなしで読み取ると、厳密なカウントを使えない別ルート指定の送信では、
+      // スロットが現在有効なルートに保持された値に切り替わります。その後で要約に失敗したとき、
+      // 送信を止めるかどうかは、切り替わったカウントではなく履歴の走査で判断します。
       const rescueChat = activeRouteRescue(
         150_000,
         compressResult(
@@ -18446,6 +20507,12 @@ describe('LlmChat', async () => {
       // when usage arrives for the REQUEST route; the stamp must retain the
       // occupant, or the active route's next keyed read returns 0 and
       // bypasses the session token limit.
+      //
+      // 日本語
+      // 送信中の圧縮で、スロットのキーが現在有効なルートになったまま、
+      // リクエスト側のルートの使用量が届く場合があります。記録する際は既存のスロットの値を退避します。
+      // 退避しないと、現在有効なルートの次のキー付き読み取りが 0 を返し、
+      // セッションのトークン上限を誤って通過します。
       const stampChat = await sendAfterInSendCompression(
         textStream('ok', { promptTokenCount: 61_000, totalTokenCount: 62_000 }),
         'prompt-stamp-retains-occupant',
@@ -18462,6 +20529,12 @@ describe('LlmChat', async () => {
       // setLastPromptTokenCount re-keys the count to the ACTIVE route. A send
       // ending without usage (abort, 400: reactive overflow's case) never
       // stamps its own, so its gate would read 0 despite the compressed count.
+      //
+      // 日本語
+      // 送信中の圧縮はリクエスト側のルートに対して行いますが、
+      // setLastPromptTokenCount は現在有効なルートにキーを付け直します。
+      // 中断や 400（エラー後の圧縮のケース）で使用量が届かないまま終わると、
+      // 送信自身のカウントを記録せず、圧縮後の値があっても上限の判定で 0 を読みます。
       const stampChat = await sendAfterInSendCompression(
         streamOf(textChunk('ok', 'STOP')),
         'prompt-compression-stamps-request-route',
@@ -18471,14 +20544,21 @@ describe('LlmChat', async () => {
         60_000,
       );
       // The compressed history is shared by every route.
+      //
+      // 日本語
+      // 圧縮後の履歴は全てのルートで共通です。
       expect(stampChat.getLastPromptTokenCount('active@route')).toBe(60_000);
     });
 
     it('drops stale retained counts when a successful compression rewrites the history (#9506)', async () => {
       // Compression rewrites the shared history every retained entry sizes; a
       // stale count would be adopted later and block a prompt that now fits.
+      //
+      // 日本語
+      // 圧縮は、全ての保持項目が大きさを計算していた共有履歴を書き換えます。
+      // 古いカウントを後から使うと、今は収まるプロンプトを拒否してしまいます。
       chat.setLastPromptTokenCount(691_000, false);
-      switchRoute('override@route'); // retains the count under its own key
+      switchRoute('override@route'); // retains the count under its own key（カウントを元のルートキーで保持します。）
       expect(chat.getLastPromptTokenCount()).toBe(0);
       mockCompressOnce(compressed(691_000, 50_000, [userText('summary')]));
 
@@ -18491,6 +20571,10 @@ describe('LlmChat', async () => {
     it('drops all retained counts when fast compression rewrites the history (#9506)', () => {
       // compressFast rewrites the same shared history; clearing only the
       // active route's entry would leave stale counts adoptable later.
+      //
+      // 日本語
+      // compressFast も同じ共有履歴を書き換えます。現在有効なルートの項目だけを消すと、
+      // 古いカウントが残り、後から使われる可能性があります。
       const fastChat = fastChatAfterSwitch('other-route@fast');
       expect(fastChat.getLastPromptTokenCount()).toBe(0);
 
@@ -18503,6 +20587,10 @@ describe('LlmChat', async () => {
     it('does not anchor an exact route output clamp on the active route count', async () => {
       // An exact `\0` route send targets another serialization than the
       // ACTIVE route's count, so entry invalidation must compare its route.
+      //
+      // 日本語
+      // NUL（\0）を含む厳密なルートへの送信では、現在有効なルートのカウントと
+      // 異なるシリアライズを使います。送信開始時の無効化ではこのルートと比較する必要があります。
       chat.setLastPromptTokenCount(691_000, false);
 
       const routeStream = vi.fn().mockResolvedValue(textStream());
@@ -18517,6 +20605,10 @@ describe('LlmChat', async () => {
           maxRetries: 0,
           // Room for the full explicit ceiling on the zeroed-count estimate
           // (history walk + ESTIMATE_CLAMP_OVERHEAD_PAD + clamp margin).
+          //
+          // 日本語
+          // カウントを 0 にした推定では、明示した上限を全て割り当てる余裕があります。
+          // 履歴の走査に ESTIMATE_CLAMP_OVERHEAD_PAD と上限調整用の余裕を加えて計算します。
           contextWindowSize: 64_000,
           modalities: {},
         },
@@ -18538,6 +20630,10 @@ describe('LlmChat', async () => {
 
       // Had the active route's 691_000 anchored the clamp, the request
       // would have been floored at MIN_CLAMPED_OUTPUT_TOKENS.
+      //
+      // 日本語
+      // 現在有効なルートの 691_000 を上限の調整に使うと、
+      // リクエストの出力枠は下限の MIN_CLAMPED_OUTPUT_TOKENS になっていました。
       const routeRequest = routeStream.mock.calls[0]?.[0] as {
         config?: { maxOutputTokens?: number };
       };
@@ -18548,6 +20644,11 @@ describe('LlmChat', async () => {
   // Three-strike replacement for the single-shot hasFailedCompressionAttempt
   // lock: after MAX_CONSECUTIVE_FAILURES failures auto-compaction stops until
   // a successful compress (forced or not) resets the counter.
+  //
+  // 日本語
+  // 一回で停止する hasFailedCompressionAttempt に代わって、失敗を三回まで数えます。
+  // MAX_CONSECUTIVE_FAILURES 回失敗すると自動圧縮は停止し、
+  // 強制かどうかを問わず、圧縮に成功したときにカウンターをリセットします。
   describe('compression failure circuit breaker', () => {
     const failed = (status: CompressionStatus) =>
       compressResult(status, null, 100_000, 100_000);
@@ -18555,6 +20656,10 @@ describe('LlmChat', async () => {
     it('tolerates MAX_CONSECUTIVE_FAILURES - 1 failures and increments the counter each time', async () => {
       // Every call fails; LlmChat keeps calling and forwarding the incremented
       // counter (NOOP-at-threshold gating is the service's, tested there).
+      //
+      // 日本語
+      // 全ての呼び出しが失敗しますが、LlmChat は呼び出しを続け、増加したカウンターを渡します。
+      // 閾値で NOOP になる判定はサービス側の責務で、こちらはサービスのテストで検証します。
       const compressSpy = mockCompress(
         failed(CompressionStatus.COMPRESSION_FAILED_INFLATED_TOKEN_COUNT),
       );
@@ -18563,9 +20668,15 @@ describe('LlmChat', async () => {
       for (let i = 0; i < MAX_CONSECUTIVE_FAILURES; i++) {
         await chat.tryCompress(`p${i}`);
         // The i-th call sees consecutiveFailures = i (counter pre-increment).
+        //
+        // 日本語
+        // i 番目の呼び出しで consecutiveFailures = i を見るのは、カウンターを増やす前です。
         expect(compressSpy.mock.calls[i][1].consecutiveFailures).toBe(i);
       }
       // Tripped: LlmChat doesn't short-circuit (the service's gate NOOPs).
+      //
+      // 日本語
+      // 停止条件に達しても LlmChat は呼び出しを省きません。サービス側で判定して NOOP を返します。
       expect(compressSpy).toHaveBeenCalledTimes(MAX_CONSECUTIVE_FAILURES);
       await chat.tryCompress('p-last');
       expect(
@@ -18576,6 +20687,10 @@ describe('LlmChat', async () => {
     it('does not increment the counter on forced-call failures', async () => {
       // Forced compressions (manual /compress, reactive overflow) bypass the
       // breaker AND must not count, or a flaky /compress burns it for auto.
+      //
+      // 日本語
+      // 手動の /compress や上限超過後の圧縮などの強制圧縮は、停止条件を無視し、
+      // 失敗回数にも含めません。含めると、/compress の一時的な失敗で自動圧縮まで止まります。
       const compressSpy = mockCompress(
         failed(CompressionStatus.COMPRESSION_FAILED_EMPTY_SUMMARY),
       );
@@ -18583,6 +20698,9 @@ describe('LlmChat', async () => {
         await chat.tryCompress(`p-force-${i}`, true);
       }
       // After 5 forced failures, an unforced call must still see counter=0.
+      //
+      // 日本語
+      // 強制圧縮が 5 回失敗しても、強制指定なしの呼び出しでカウンターは 0 のままです。
       compressSpy.mockResolvedValueOnce(compressResult(CompressionStatus.NOOP));
       await chat.tryCompress('p-unforced');
       const lastCall = compressSpy.mock.calls.at(-1);
@@ -18599,6 +20717,10 @@ describe('LlmChat', async () => {
 
       // Two failures, then a forced success, then an unforced call that
       // must see the counter back at 0.
+      //
+      // 日本語
+      // 二回失敗した後に強制圧縮を成功させ、次に強制せずに呼び出します。
+      // このとき、カウンターは 0 に戻っている必要があります。
       await chat.tryCompress('p1');
       await chat.tryCompress('p2');
       expect(compressSpy.mock.calls[1][1].consecutiveFailures).toBe(1);
@@ -18618,6 +20740,9 @@ describe('LlmChat', async () => {
      * Stream one STOP chunk of `parts` (or `chunks`) for `message` on
      * `target` ('gemini-pro'), consume it, and return the yielded chunk
      * values plus the last history entry's parts.
+     *
+     * 日本語
+     * target（gemini-pro）で message を送信し、parts を含む STOP チャンク一つ、または chunks を流します。ストリームを読み取り、チャンクの値と履歴の最後の項目の要素を返します。
      */
     async function runXml(
       promptId: string,
@@ -18640,13 +20765,13 @@ describe('LlmChat', async () => {
       };
     }
 
-    /** The first chunk carrying any functionCall part. */
+    /** The first chunk carrying any functionCall part. （functionCall の要素を一つでも含む最初のチャンクです。） */
     const callChunk = (chunks: GenerateContentResponse[]) =>
       chunks.find((c) =>
         c.candidates?.[0]?.content?.parts?.some((p) => p.functionCall),
       );
 
-    /** The first chunk carrying a functionCall recovered from XML. */
+    /** The first chunk carrying a functionCall recovered from XML. （XML から復元した functionCall を含む最初のチャンクです。） */
     const recoveredChunk = (chunks: GenerateContentResponse[]) =>
       chunks.find((c) =>
         c.candidates?.[0]?.content?.parts?.some((p) =>
@@ -18659,6 +20784,10 @@ describe('LlmChat', async () => {
 
     // Order is replay-load-bearing: a signature-validating provider rejects
     // a turn whose reasoning episode trails the tool call it preceded.
+    //
+    // 日本語
+    // 再送時は順序が重要です。署名を検証するプロバイダーは、
+    // 先行していた推論エピソードが対応するツール呼び出しの後ろにあるターンを拒否します。
     const expectThoughtBeforeCall = (parts: Part[]) =>
       expect(parts.findIndex((p) => p.thought)).toBeLessThan(
         parts.findIndex((p) => p.functionCall),
@@ -18724,6 +20853,9 @@ describe('LlmChat', async () => {
       expect(fc.name).toBe('read_file');
       expect(fc.args).toEqual({ file_path: 'a.ts' });
       // History holds the recovered functionCall parts, not raw XML.
+      //
+      // 日本語
+      // 履歴には生の XML の代わりに、復元した functionCall の要素が残ります。
       expect(parts.some((p) => p.functionCall)).toBe(true);
       expect(hasRawXml(parts)).toBe(false);
     });
@@ -18762,6 +20894,12 @@ describe('LlmChat', async () => {
       // ('' for a signature-only episode), so an episode passes a bare
       // `.text !== undefined` check; the XML splice must not replace it with
       // remainingText, silently deleting its text and thoughtSignature.
+      //
+      // 日本語
+      // 回帰を防ぐ検証です。flushThoughtEpisode は常に episodePart.text を設定します。
+      // 署名だけのエピソードでは空文字なので、.text !== undefined だけでも
+      // 思考エピソードが条件を通ります。XML を取り除く処理で remainingText に置き換えると、
+      // テキストと thoughtSignature が気付かないうちに消えるため、置き換えてはいけません。
       const { chunks, parts } = await runXml(
         'prompt-xml-fallback-with-reasoning',
         [signed('planning my read', 'sig-should-survive'), { text: XML }],
@@ -18775,6 +20913,9 @@ describe('LlmChat', async () => {
       expect(parts.some((p) => p.functionCall)).toBe(true);
       expect(parts.some((p) => p.text?.includes('<invoke'))).toBe(false);
       // Presence checks alone miss a splice of the calls ahead of the episode.
+      //
+      // 日本語
+      // 要素の存在だけを調べても、呼び出しをエピソードの前に挿入する誤りは見つかりません。
       expectThoughtBeforeCall(parts);
     });
 
@@ -18784,6 +20925,13 @@ describe('LlmChat', async () => {
       // appends the call AFTER the unsigned episode: once the tool result
       // returns, dropUnsignedThinkingFromAssistantMessages throws on every
       // request. A trailing-only re-check misses it (the call is now last).
+      //
+      // 日本語
+      // この経路では dropDanglingUnsignedTrailingThought は除去を行いません。
+      // XML からの復元には hasToolCall === false が必要で、この値なら除去処理を早期に終了します。
+      // 復元した呼び出しは署名なしのエピソードより後に加わります。ツール結果が返った後、
+      // dropUnsignedThinkingFromAssistantMessages が毎回のリクエストで例外を投げます。
+      // 最後は呼び出しになるため、末尾だけを調べ直しても、このエピソードは見つかりません。
       const { parts } = await runXml('prompt-xml-fallback-dangling-episode', [
         signed('planning my read', 'sig-complete'),
         { text: XML },
@@ -18792,11 +20940,17 @@ describe('LlmChat', async () => {
 
       expect(parts.some((p) => p.functionCall)).toBe(true);
       // The signed episode is untouched; the dangling unsigned one is gone.
+      //
+      // 日本語
+      // 署名付きのエピソードはそのまま残り、末尾の署名なしエピソードだけがなくなります。
       const signedPart = parts.find((p) => p.thought && p.thoughtSignature);
       expect(signedPart?.thoughtSignature).toBe('sig-complete');
       expect(parts.some((p) => p.thought && !p.thoughtSignature)).toBe(false);
       expect(parts.some((p) => p.text === 'cut off mid-thought')).toBe(false);
       // The surviving signed episode must still precede the recovered call.
+      //
+      // 日本語
+      // 残った署名付きのエピソードは、引き続き復元した呼び出しより前にある必要があります。
       expectThoughtBeforeCall(parts);
     });
 
@@ -18807,6 +20961,14 @@ describe('LlmChat', async () => {
       // history and JSONL. The XML part has a stray `thoughtSignature`, no
       // `thought` flag (a real wire shape, see isVisibleTextPart); the
       // non-empty remainingText ('Sure.') makes the ordering observable.
+      //
+      // 日本語
+      // 末尾かどうかは、復元処理がテキストを取り除く前のストリームの構造で判定します。
+      // この署名なしのエピソードは、署名しないプロバイダーが STOP で完了したターンの先頭にあります。
+      // 除去すると、履歴と JSONL から推論が失われます。
+      // XML の要素には thoughtSignature が付いていても
+      // thought フラグがないことが実際の通信で起こります（isVisibleTextPart を参照）。
+      // remainingText に空でない 'Sure.' を使うと、要素の順序を確認できます。
       const { parts } = await runXml('prompt-xml-fallback-preceding-episode', [
         { text: 'planning my read', thought: true },
         { text: 'Sure.\n' + XML, thoughtSignature: 'stray-sig' },
@@ -18815,15 +20977,25 @@ describe('LlmChat', async () => {
       expect(parts.some((p) => p.functionCall)).toBe(true);
       expect(parts.some((p) => p.text?.includes('<invoke'))).toBe(false);
       // Never trailing, so it survives: no wedge risk on this provider.
+      //
+      // 日本語
+      // このエピソードは元から末尾ではないため残ります。このプロバイダーでは処理が行き詰まりません。
       expect(parts.some((p) => p.thought && !p.thoughtSignature)).toBe(true);
       expect(parts.some((p) => p.text === 'planning my read')).toBe(true);
       // Streamed prose must survive re-insertion or `--resume` loses it.
+      //
+      // 日本語
+      // ストリーミングした本文は、再挿入の後にも残す必要があります。消えると --resume でも復元できません。
       expect(parts.some((p) => p.text === 'Sure.')).toBe(true);
     });
 
     it('keeps a SIGNED trailing reasoning episode when XML tool call recovery fires', async () => {
       // Complement to the drop above, which is scoped to UNSIGNED trailing
       // episodes: a mutation that popped unconditionally would still pass it.
+      //
+      // 日本語
+      // 上の除去は末尾にある署名なしのエピソードに限ります。ここではその反対のケースを検証します。
+      // 無条件に末尾を削除しても、上のテストだけでは検出できません。
       const { parts } = await runXml('prompt-xml-fallback-signed-trailing', [
         { text: XML },
         signed('a complete afterthought', 'sig-trailing'),
@@ -18835,6 +21007,10 @@ describe('LlmChat', async () => {
       expect(trailing?.text).toBe('a complete afterthought');
       // It arrived AFTER the XML, but the consumed text is spliced out and
       // recovered calls go last, so it still ends up ahead of them.
+      //
+      // 日本語
+      // XML より後に届きましたが、解析に使ったテキストを取り除き、
+      // 復元した呼び出しは最後に置くため、最終的に呼び出しより前に並びます。
       expectThoughtBeforeCall(parts);
     });
 
@@ -18844,9 +21020,16 @@ describe('LlmChat', async () => {
       ]);
 
       // The recovered tool call is still executed despite the prefix.
+      //
+      // 日本語
+      // 先頭に別のテキストがあっても、復元したツール呼び出しを実行します。
       expect(callChunk(chunks)).toBeDefined();
       // History keeps the prefix as a text part ahead of the recovered call
       // and drops the raw XML (--resume fidelity).
+      //
+      // 日本語
+      // 履歴では、復元した呼び出しの前に元のテキストを一つの要素として残し、
+      // --resume で実行時と同じ履歴を復元できるよう、生の XML を取り除きます。
       const textIndex = parts.findIndex((p) => p.text === 'Sure.');
       const callIndex = parts.findIndex((p) => p.functionCall);
       expect(textIndex).toBeGreaterThanOrEqual(0);
@@ -18859,6 +21042,12 @@ describe('LlmChat', async () => {
       // `thoughtSignature` independently, so a signed part may lack
       // `thought: true`. contentText (`part.text && !part.thought`) detects the
       // XML there, so removal must use the same predicate or raw XML leaks.
+      //
+      // 日本語
+      // 判定条件の違いを検証します。loggingContentGenerator は thought と
+      // thoughtSignature を別々に展開するため、署名付きの要素に
+      // thought: true がない場合があります。contentText は part.text && !part.thought で
+      // XML を見つけるため、除去も同じ条件を使わないと生の XML が残ります。
       const { chunks, parts } = await runXml(
         'prompt-xml-fallback-stray-signature',
         [{ text: 'Sure.\n' + XML, thoughtSignature: 'stray-sig' }],
@@ -18873,6 +21062,10 @@ describe('LlmChat', async () => {
       [
         // A structured tool call short-circuits the fallback (no double
         // execution).
+        //
+        // 日本語
+        // 構造化済みのツール呼び出しがあれば、代替の復元処理を省いて
+        // 二重に実行しないようにします。
         'does not recover when a structured tool call is already present',
         'list and read',
         'prompt-xml-guard-toolcall',
@@ -18880,6 +21073,9 @@ describe('LlmChat', async () => {
       ],
       [
         // The prose guard vetoes recovery.
+        //
+        // 日本語
+        // 本文を確認する判定により、復元を見送ります。
         'does not recover documentation prose containing invoke examples',
         'explain the tool',
         'prompt-xml-guard-prose',
@@ -18900,6 +21096,9 @@ describe('LlmChat', async () => {
       const result = await runXml(promptId, parts, { message });
       expect(recoveredChunk(result.chunks)).toBeUndefined();
       // History keeps the raw XML text unchanged.
+      //
+      // 日本語
+      // 履歴には生の XML テキストが変更されずに残ります。
       expect(hasRawXml(result.parts)).toBe(true);
     });
 
@@ -18917,6 +21116,9 @@ describe('LlmChat', async () => {
         message: Array<{ text?: string; functionCall?: { name?: string } }>;
       };
       // The recovered tool call is persisted, not the raw XML text.
+      //
+      // 日本語
+      // 生の XML テキストを置き換え、復元したツール呼び出しを永続化します。
       expect(
         recorded.message.some((p) => p.functionCall?.name === 'read_file'),
       ).toBe(true);
@@ -18938,8 +21140,14 @@ describe('LlmChat', async () => {
       );
       expect(hasRawXml(parts)).toBe(false);
       // The earlier prose appears exactly once (no duplication from the join).
+      //
+      // 日本語
+      // 先行する本文は、結合しても重複せず一度だけ現れます。
       expect(parts.filter((p) => p.text === 'I will read it.')).toHaveLength(1);
       // The interleaved non-text part is preserved, in order.
+      //
+      // 日本語
+      // 途中にある非テキストの要素も、順序を保って残します。
       expect(parts.some((p) => p.inlineData)).toBe(true);
       const textIdx = parts.findIndex((p) => p.text === 'I will read it.');
       const imageIdx = parts.findIndex((p) => p.inlineData);
@@ -18965,6 +21173,9 @@ describe('LlmChat', async () => {
       );
       expect(hasRawXml(parts)).toBe(false);
       // The non-text part that split the XML must survive the rebuild.
+      //
+      // 日本語
+      // XML の途中に挟まる非テキストの要素は、再構築後にも残す必要があります。
       expect(parts.some((p) => p.inlineData)).toBe(true);
     });
 
@@ -18972,7 +21183,7 @@ describe('LlmChat', async () => {
       'does not recover XML without a finish reason: %s',
       async (xml) => {
         vi.useFakeTimers();
-        mockStream(streamOf(textChunk(xml))); // no finishReason
+        mockStream(streamOf(textChunk(xml))); // no finishReason（finishReason がありません。）
         const stream = await chat.sendMessageStream(
           'gemini-pro',
           { message: 'read the file' },
@@ -18981,6 +21192,10 @@ describe('LlmChat', async () => {
 
         // The recovery gate must not fire; stream validation throws
         // NO_FINISH_REASON so the retry path handles the truncated stream.
+        //
+        // 日本語
+        // 復元処理を行わず、ストリームの検証が NO_FINISH_REASON を投げます。
+        // 再試行の経路が途中で切れたストリームを扱います。
         const chunks: GenerateContentResponse[] = [];
         const collecting = (async () => {
           for await (const event of stream) {
@@ -18995,6 +21210,9 @@ describe('LlmChat', async () => {
         await resultPromise;
 
         // No synthetic tool-call chunk may be dispatched.
+        //
+        // 日本語
+        // 仮のツール呼び出しのチャンクを送ってはいけません。
         expect(recoveredChunk(chunks)).toBeUndefined();
       },
     );
@@ -19002,6 +21220,11 @@ describe('LlmChat', async () => {
       // A reverse proxy can reject the serialized body (HTTP 413) below the
       // auto-compaction threshold; the send must recover via the same one-shot
       // reactive compression, with an actionable error when that cannot fit.
+      //
+      // 日本語
+      // 自動圧縮の閾値を下回っていても、リバースプロキシがシリアライズ済みの本文を HTTP 413 で拒否する場合があります。
+      // 送信は同じ一回限りのエラー後の圧縮で復旧し、
+      // それでも収まらなければ対処方法を含むエラーを返す必要があります。
       function sdkStyle413(): Error {
         return Object.assign(
           new Error(
@@ -19014,14 +21237,14 @@ describe('LlmChat', async () => {
         );
       }
 
-      /** The pre-send cheap gate NOOPs, then the reactive attempt: `result`. */
+      /** The pre-send cheap gate NOOPs, then the reactive attempt: `result`. （送信前の簡易判定では NOOP を返し、エラー後の圧縮では result を返します。） */
       const noopThen = (result: ReturnType<typeof compressResult>) =>
         mockCompressOnce(noop(), result);
 
       const summarized = (originalTokenCount = 90_000, newTokenCount = 4_000) =>
         compressed(originalTokenCount, newTokenCount, [userText('summary')]);
 
-      /** Reject the next model requests with `errors`, then answer `text`. */
+      /** Reject the next model requests with `errors`, then answer `text`. （以降のモデルリクエストを順に errors で失敗させ、その後で text を返します。） */
       function failThen(errors: unknown[], text?: string) {
         const mock = streamMock();
         for (const error of errors) mock.mockRejectedValueOnce(error);
@@ -19032,7 +21255,7 @@ describe('LlmChat', async () => {
         }
       }
 
-      /** Send 'next prompt', consume it, and return what the stream threw. */
+      /** Send 'next prompt', consume it, and return what the stream threw. （'next prompt' を送って最後まで読み取り、ストリームが投げたエラーを返します。） */
       async function sendCaught(promptId: string) {
         const stream = await send('next prompt', promptId);
         try {
@@ -19082,6 +21305,12 @@ describe('LlmChat', async () => {
         // estimate the actual (tiny) history. Anchoring on the window stamps
         // ≈ window − visible history, force-re-compacting the just-compacted
         // history or false-tripping the session-token limit next turn (#10380).
+        //
+        // 日本語
+        // HTTP 413 だけではプロバイダーのトークン数が分からないので、圧縮は実際の小さな履歴を見積もって基準にします。
+        // コンテキスト枠全体を基準にすると、「枠全体 − 見えている履歴」の近似値を記録します。
+        // その値のため、圧縮したばかりの履歴をまた強制圧縮したり、
+        // 次のターンでセッションのトークン上限に誤って達したりします（#10380）。
         const compressSpy = noopThen(summarized());
         failThen([sdkStyle413()], 'recovered after compaction');
 
@@ -19093,6 +21322,10 @@ describe('LlmChat', async () => {
         );
         // A few dozen estimated tokens; the window fallback
         // (contextWindowSize ?? DEFAULT_TOKEN_LIMIT) is >= 200K.
+        //
+        // 日本語
+        // 推定値は数十トークンです。代替値のコンテキスト枠
+        // （contextWindowSize ?? DEFAULT_TOKEN_LIMIT）は 200K 以上です。
         expect(reactiveOpts?.originalTokenCount).toBeGreaterThan(0);
         expect(reactiveOpts?.originalTokenCount).toBeLessThan(10_000);
       });
@@ -19107,6 +21340,9 @@ describe('LlmChat', async () => {
         );
         await expect(collect(stream)).rejects.toThrow(/start a new session/i);
         // One pre-send cheap gate + one reactive attempt; no compression loop.
+        //
+        // 日本語
+        // 送信前の簡易判定一回と、エラー後の圧縮一回だけで、圧縮を繰り返しません。
         expect(compressSpy).toHaveBeenCalledTimes(2);
       });
 
@@ -19114,6 +21350,12 @@ describe('LlmChat', async () => {
       // propagation cases below). Any other failure status earns the
       // new-session advice. A history too large for any compression request
       // belongs here: a later send only adds to it (#9455).
+      //
+      // 日本語
+      // 一時的な失敗として元の 413 を返すのは API のエラーだけです。
+      // そのままエラーを返すケースは下で検証します。それ以外の失敗ステータスでは
+      // 新規セッションを案内します。圧縮リクエストにすら収まらない履歴も該当します。
+      // 後から送信しても、履歴はさらに増えるだけです（#9455）。
       it.each([
         [
           'compaction cannot recover the 413',
@@ -19143,6 +21385,10 @@ describe('LlmChat', async () => {
       it('keeps token-wording overflow on the original reactive path', async () => {
         // Regression guard: the 413 classification must not change how
         // provider-reported context-length wording is recovered.
+        //
+        // 日本語
+        // 回帰を防ぐ検証です。413 の分類を変えても、
+        // プロバイダーがコンテキスト長の超過を文言で報告する場合の復旧方法は変わりません。
         const compressSpy = noopThen(summarized(135_000, 40_000));
         failThen([tooLong()], 'recovered');
 
@@ -19158,6 +21404,11 @@ describe('LlmChat', async () => {
         // Detection walks the .cause chain, so copying the status onto the
         // actionable error must use the same deep lookup, or status bucketing
         // records unknown for cause-wrapped 413s (#10380).
+        //
+        // 日本語
+        // 検出は .cause の連鎖をたどるため、対処方法を含むエラーにステータスを写す際も
+        // 同じように深い場所まで調べます。調べなければ原因に含まれる 413 が
+        // ステータスの集計で unknown になります（#10380）。
         const causeWrapped413 = (): Error =>
           new Error('request failed', { cause: sdkStyle413() });
         noopThen(summarized());
@@ -19176,6 +21427,11 @@ describe('LlmChat', async () => {
           // A transient side-query failure (504/reset) must not earn the
           // destructive new-session advice: reactiveCompressionAttempted is
           // per-send, so the next prompt gets a fresh one-shot (#10380).
+          //
+          // 日本語
+          // 補助問い合わせの一時的な 504 や接続リセットでは、新規セッションを案内しません。
+          // reactiveCompressionAttempted は送信単位なので、
+          // 次のプロンプトでは一回限りの復旧を改めて試せます（#10380）。
           () => {
             vi.spyOn(ChatCompressionService.prototype, 'compress')
               .mockResolvedValueOnce(compressResult(CompressionStatus.NOOP))
@@ -19205,6 +21461,10 @@ describe('LlmChat', async () => {
       it('advises reducing the current request when compaction NOOPs on a 413', async () => {
         // NOOP means no earlier history to compress: the oversize is in the
         // current request, so /clear + retry would fail identically (#10380).
+        //
+        // 日本語
+        // NOOP は圧縮できる以前の履歴がないことを表します。今回のリクエスト自体が大きすぎるため、
+        // /clear で履歴を消してから再試行しても、同じ理由で失敗します（#10380）。
         noopThen(compressResult(CompressionStatus.NOOP));
         failThen([sdkStyle413()]);
 

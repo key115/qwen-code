@@ -1,4 +1,7 @@
 //! Windows identity and endpoint evidence for the first-class browser tools.
+//!
+//! ブラウザー専用ツールが Windows 上でプロセスの
+//! 同一性とエンドポイントの対応を確認するための情報。
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -182,6 +185,9 @@ fn lifetime_scoped_descendants_from_processes(
             // Toolhelp parent ids are not lifetime-scoped. Validate every
             // parent -> child edge so pid reuse anywhere in the transitive
             // tree cannot graft an older unrelated process onto this root.
+            // Toolhelp の親 PID はプロセスの生存期間を区別しない。親子関係を
+            // 一つずつ検証し、子孫ツリーのどこかで PID が再利用されても、
+            // 古い無関係なプロセスがこのルートの子孫と判定されないようにする。
             if !listener_process_belongs_to_root_lifetime(parent_started, child_started) {
                 continue;
             }
@@ -554,6 +560,8 @@ async fn browser_endpoints_once(pid: u32) -> Result<Vec<(u16, String, u32)>, Bro
             // Re-read both the socket owner and process identity after the
             // HTTP probe so pid recycling during discovery cannot become
             // exact ownership evidence.
+            // HTTP での確認後に、ソケットの所有者とプロセスの識別情報を再取得する。
+            // 検出中の PID の再利用を、所有者が一致した証拠として扱わないため。
             let reproved = loopback_listeners_for_exact_pid(pid).await?;
             if reproved.contains(&(port, owner_pid)) {
                 endpoints.push((port, ws_url, owner_pid));
@@ -655,6 +663,9 @@ async fn browser_endpoints_for_pid(pid: u32) -> Result<Vec<(u16, String, u32)>, 
     // WebView2 child owns DevTools. Standalone Chromium/Electron executables
     // never enter this fallback: their endpoint must be owned by the exact
     // approved pid.
+    // Tauri や WPF などの埋め込みホストでは、ネイティブのホストがウィンドウを、WebView2 の
+    // 子プロセスが DevTools を所有する。単体の Chromium や Electron の実行ファイルはこの
+    // 代替経路を通らず、承認された PID 自身がエンドポイントを所有していなければならない。
     retry_empty_endpoint_discovery(
         ENDPOINT_DISCOVERY_ATTEMPTS,
         ENDPOINT_DISCOVERY_RETRY_DELAY,
@@ -673,6 +684,10 @@ async fn loopback_listeners_for_spawned_tree(
         // attests the exact private-profile DevTools URL it just read from
         // DevToolsActivePort; ordinary and existing-profile discovery never
         // accept descendant-owned endpoints.
+        // Windows ARM の Edge は子孫プロセスにブラウザーの役割を渡して、
+        // ランチャーを終了することがある。この代替処理は、コアが専用プロファイルの
+        // DevToolsActivePort から読み取った正確な DevTools URL を検証する間に限る。通常の
+        // 検出や既存プロファイルの検出では、子孫が所有するエンドポイントを受け入れない。
         Err(error) if error.code == BrowserRefusalCode::BrowserBindingStale => {
             raw_loopback_listeners_for_process_tree(root_pid).await
         }
@@ -735,6 +750,9 @@ fn owned_endpoint_from_listener(
             // ownership scope. Core authorizes and fingerprints root_pid;
             // retain the exact socket owner separately for audit evidence and
             // the narrow Windows launcher-handoff promotion path.
+            // 検出処理は、文書で定めた範囲内で listener_pid が所有することを確認済み。コアは root_pid を
+            // 認可して識別情報を記録する。監査証跡と、Windows のランチャーからの引き継ぎ時に
+            // 限って正式な対象として扱う処理のために、ソケットを実際に所有するプロセスも別に保持する。
             owner_pid: root_pid,
             listener_pid: Some(i64::from(listener_pid)),
             detail: Some(format!(
@@ -951,6 +969,9 @@ impl BrowserPlatform for WindowsBrowserPlatform {
         // including the invisible resize border. General window enumeration
         // intentionally uses DWM's visible frame instead, so obtain the
         // correlation geometry directly from GetWindowRect here.
+        // CDP の Browser.getWindowBounds が返すのは、見えないサイズ変更用の境界を
+        // 含む Chromium の Win32 外接矩形。一般のウィンドウ列挙では意図的に DWM の
+        // 可視フレームを使うため、ここでは照合用の位置と寸法を GetWindowRect から直接取得する。
         let bounds = cdp_comparable_window_bounds(window_id)?;
         Ok(NativeWindowInfo {
             pid,
@@ -1065,6 +1086,9 @@ impl BrowserPlatform for WindowsBrowserPlatform {
         // Setup may approve the exact PID-owned port before Chromium publishes
         // its final browser WebSocket id. Reprove that stable port ownership
         // here; the connection layer still uses the approved WebSocket path.
+        // セットアップでは、Chromium がブラウザーの最終的な WebSocket ID を公開する前に、
+        // その PID が所有するポートを承認できる。ここで同じプロセスが引き続きポートを
+        // 所有することを再確認する。接続層は承認済みの WebSocket パスをそのまま使う。
         if !loopback_port_is_owned_with_retry(pid_u32, port).await? {
             return Ok(None);
         }
@@ -1103,6 +1127,9 @@ impl BrowserPlatform for WindowsBrowserPlatform {
         // The subtraction baseline must remain a conservative superset: a
         // transient identity-reproof failure must not make an old exact-pid
         // listener appear newly created after the approved setup action.
+        // 差分を取る基準には、候補を取りこぼさない広めの集合を保つ。識別情報の
+        // 再確認が一時的に失敗しても、以前から同じ PID にあったリスナーを、
+        // 承認済みのセットアップ操作で新設されたものと判定してはいけない。
         let listeners_before = unfiltered_loopback_ports_for_exact_pid(pid_u32).await?;
         let handle =
             tokio::task::spawn_blocking(move || crate::browser_setup_ui::enable(hwnd, descriptor))
@@ -1511,9 +1538,12 @@ mod tests {
         let starts = HashMap::from([
             (42, 100),
             // This pid was reused by a real child of the new browser root.
+            // この PID は、新しいブラウザーのルートプロセスの実際の子が再利用した。
             (43, 300),
             // This unrelated process names pid 43 as its parent but predates
             // that incarnation, so validating only against root 42 is unsafe.
+            // この無関係のプロセスは親を PID 43 と記録しているが、現在その PID を
+            // 使うプロセスより先に存在した。ルートの 42 との関係だけを確認するのは不十分。
             (44, 200),
             (45, 400),
         ]);
@@ -1561,8 +1591,10 @@ mod tests {
         let current = HashMap::from([
             (42, 100),
             // pid 43 was recycled between the socket snapshot and reproof.
+            // ソケットを記録してから所有者を再確認するまでに、PID 43 は再利用された。
             (43, 201),
             // pid 44 vanished and is intentionally absent.
+            // PID 44 はすでに消滅したため、意図的に含めていない。
         ]);
 
         assert_eq!(

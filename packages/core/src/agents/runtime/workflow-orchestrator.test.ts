@@ -5,6 +5,9 @@
  */
 
 // T7 (PR #4732 R1): `vi` directly, like every other test file in the repo.
+//
+// 日本語
+// T7（PR #4732 R1）の確認です。リポジトリのほかのテストと同様、vi を直接使います。
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import {
   grantUnattendedFixes,
@@ -64,6 +67,11 @@ import type { WorkflowOrchestratorEmitter } from './workflow-sandbox.js';
 // FIX-C3 (TST-2-C1): hoisted, so `created` exists for the vi.mock factory and
 // resets per case (accumulating, it let later tests pass by coincidence).
 // FIX-C8 (TST-2-I2): the full create/execute signatures, so drift fails.
+//
+// 日本語
+// FIX-C3（TST-2-C1）の対応です。巻き上げにより vi.mock のファクトリーで created を使えます。
+// テストごとにリセットし、以前の状態がたまって後続テストが偶然通るのを防ぎます。
+// FIX-C8（TST-2-I2）の対応です。create と execute のシグネチャをすべて含め、実装とずれれば失敗するようにします。
 const {
   created,
   nextFinalText,
@@ -87,12 +95,23 @@ const {
   }>,
   nextFinalText: { value: undefined as string | undefined },
   // T10 (PR #4732 R1): simulates non-GOAL modes, on which the dispatch throws.
+  //
+  // 日本語
+  // T10（PR #4732 R1）の検証です。起動処理が例外を投げる、GOAL 以外のモードを再現します。
   nextTerminateMode: { value: 'GOAL' as string },
   // R1 (#1 + #3): getExecutionSummary().outputTokens, observed via onTokens.
+  //
+  // 日本語
+  // R1（#1 と #3）の検証です。getExecutionSummary().outputTokens を onTokens 経由で観測します。
   nextOutputTokens: { value: 0 as number },
   // R3 (wenshao #6): makes execute() throw, as the real one does on
   // reasoning-loop failure after setting ERROR; returning with ERROR is only
   // the rare `createChat` early-return path.
+  //
+  // 日本語
+  // R3（wenshao #6）の検証です。実際の実装と同じく、推論ループが失敗して
+  // ERROR を設定した後に execute() が例外を投げるようにします。
+  // ERROR のまま戻るのは createChat が早期に戻るまれな経路だけです。
   nextExecuteThrow: { value: null as Error | null },
   nextExecuteHook: {
     value: undefined as
@@ -103,6 +122,10 @@ const {
 
 // P3 R2 self-review (P3-T6 gap): isolation:'worktree' tests override single
 // methods; by default all succeeds and the clean worktree is removed.
+//
+// 日本語
+// P3 R2 の自己レビュー（P3-T6 の不足分）です。isolation:'worktree' のテストは
+// メソッドを個別に上書きします。既定ではすべて成功し、変更のないワークツリーを削除します。
 const worktreeStubs = vi.hoisted(() => {
   const makeStub = () => ({
     checkGitAvailable: vi.fn(async () => ({ available: true })),
@@ -148,6 +171,10 @@ vi.mock('../../services/gitWorktreeService.js', async (importOriginal) => {
 
 // `workingDir` resolution is tested in `agents/worktree-pin.test.ts`; here
 // it is a seam for what the ORCHESTRATOR does with the resolver's verdict.
+//
+// 日本語
+// workingDir の解決そのものは agents/worktree-pin.test.ts で検証します。
+// ここでは、解決結果をワークフローの起動管理がどう扱うかを調べるために差し替えます。
 const pinStub = vi.hoisted(() => ({
   resolve: {
     value: undefined as ((workingDir: string) => Promise<unknown>) | undefined,
@@ -186,6 +213,12 @@ vi.mock('./agent-headless.js', () => ({
       // signature (eventEmitter?, hooks?, runtimeView?). Accepting them as
       // `unknown` lets the mock detect if the production call site ever adds
       // a positional argument that the mock would silently drop.
+      //
+      // 日本語
+      // 次の三つの任意引数は実際の AgentHeadless.create の
+      // シグネチャ（eventEmitter?、hooks?、runtimeView?）に合わせています。
+      // unknown として受け取ることで、実運用の呼び出し箇所で
+      // 位置引数が追加され、モックが受け取らない場合を検出できます。
       _eventEmitter?: unknown,
       _hooks?: unknown,
       _runtimeView?: unknown,
@@ -227,6 +260,13 @@ vi.mock('./agent-headless.js', () => ({
         // catch arm at :287-294). If `nextExecuteThrow.value` is set,
         // re-throw it so the orchestrator's `await subagent.execute()`
         // call rejects without ever reaching the line below it.
+        //
+        // 日本語
+        // R3（wenshao #6）の検証です。実運用で AgentHeadless.execute() 自身が投げる
+        // ERROR の経路を再現します。
+        // agent-headless.ts の 287～294 行目の catch と同じく、nextExecuteThrow.value が設定されていれば
+        // その値を投げ直します。起動管理側の await subagent.execute() は
+        // 次の行に到達せず拒否されます。
         if (nextExecuteThrow.value) {
           throw nextExecuteThrow.value;
         }
@@ -238,6 +278,11 @@ vi.mock('./agent-headless.js', () => ({
       // R1 (#1 + #3): expose `getExecutionSummary` so the production
       // dispatch's `reportTokens` helper can read `outputTokens` after
       // every `subagent.execute()` call, regardless of terminate mode.
+      //
+      // 日本語
+      // R1（#1 と #3）の検証です。getExecutionSummary をモックに加え、
+      // 実運用の起動処理にある reportTokens が、終了モードにかかわらず
+      // subagent.execute() を呼ぶたびに outputTokens を読めるようにします。
       getExecutionSummary: () => ({ outputTokens: nextOutputTokens.value }),
     }),
   },
@@ -253,6 +298,9 @@ vi.mock('./agent-headless.js', () => ({
 }));
 
 // Config is read only to build a real subagent (mocked above): empty is safe.
+//
+// 日本語
+// Config を参照するのは実際のサブエージェントを構築する場合だけです。その処理は上でモックしてあるため、空の Config でも問題ありません。
 function fakeConfig(): Config {
   return {} as unknown as Config;
 }
@@ -262,7 +310,7 @@ type RunInput = Partial<WorkflowRunRequest> & {
   dispatch?: WorkflowAgentDispatch;
 };
 
-/** `new WorkflowOrchestrator(dispatch).run(...)`, `args` undefined unless given. */
+/** `new WorkflowOrchestrator(dispatch).run(...)`, `args` undefined unless given. （new WorkflowOrchestrator(dispatch).run(...) を呼びます。args は指定しなければ undefined です。） */
 function runWf({ dispatch = async () => 'unused', ...request }: RunInput) {
   return new WorkflowOrchestrator(dispatch).run({
     args: undefined,
@@ -270,13 +318,13 @@ function runWf({ dispatch = async () => 'unused', ...request }: RunInput) {
   });
 }
 
-/** A dispatch answering `${tag}${prompt}`. */
+/** A dispatch answering `${tag}${prompt}`. （${tag}${prompt} を結果として返す起動処理です。） */
 const answers =
   (tag: string): WorkflowAgentDispatch =>
   async (prompt) =>
     `${tag}${prompt}`;
 
-/** What `promise` rejects with, or undefined when it resolves. */
+/** What `promise` rejects with, or undefined when it resolves. （promise が拒否されたときの理由を返します。成功した場合は undefined です。） */
 const rejectionOf = (promise: Promise<unknown>): Promise<unknown> =>
   promise.then(
     () => undefined,
@@ -289,6 +337,9 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
  * Asserts `run` is unsettled after `ms`. Two arms, since a rejection-shaped
  * gate regression would escape a fulfillment-only attach as an
  * unhandledRejection; the timer tick outlasts a gate-less settle.
+ *
+ * 日本語
+ * ms の経過後も run が完了していないことを検証します。成功と拒否の両方を監視します。条件判定の退行が拒否として現れた場合、成功だけを受け取ると未処理の拒否になるためです。判定を通り抜けて即座に完了する場合よりも後までタイマーを進めます。
  */
 async function expectPending(run: Promise<unknown>, ms = 0) {
   let settled = false;
@@ -308,7 +359,7 @@ const setEnv = (vars: EnvVars) => {
   }
 };
 
-/** Runs `fn` with `vars` set (undefined deletes one), then restores them. */
+/** Runs `fn` with `vars` set (undefined deletes one), then restores them. （vars を設定して fn を実行し、その後で元に戻します。値が undefined の変数は削除します。） */
 async function withEnv<T>(vars: EnvVars, fn: () => Promise<T>): Promise<T> {
   const saved = Object.fromEntries(
     Object.keys(vars).map((key) => [key, process.env[key]]),
@@ -321,20 +372,20 @@ async function withEnv<T>(vars: EnvVars, fn: () => Promise<T>): Promise<T> {
   }
 }
 
-/** A dispatch that burns `tokens` of `budget`, then answers 'ok'. */
+/** A dispatch that burns `tokens` of `budget`, then answers 'ok'. （budget のうち tokens トークンを消費してから 'ok' を返す起動処理です。） */
 const burning = (budget: WorkflowBudgetImpl, tokens: number) => async () => {
   budget.recordSpent(tokens);
   return 'ok';
 };
 
-/** A budget of `total` output tokens with `spent` already burned. */
+/** A budget of `total` output tokens with `spent` already burned. （出力トークンの上限が total で、そのうち spent をすでに消費した予算です。） */
 function budgetOf(total: number | null, spent = 0) {
   const budget = new WorkflowBudgetImpl(total);
   if (spent > 0) budget.recordSpent(spent);
   return budget;
 }
 
-/** An in-memory journal; the orchestrator only ever calls `append`. */
+/** An in-memory journal; the orchestrator only ever calls `append`. （メモリ内のジャーナルです。起動管理が呼ぶのは append だけです。） */
 function memoryJournal() {
   const entries: JournalEntry[] = [];
   const journal = {
@@ -353,7 +404,7 @@ function memoryJournal() {
   return { journal, entries };
 }
 
-/** Runs `script` against a fresh journal; returns the replay a resume loads. */
+/** Runs `script` against a fresh journal; returns the replay a resume loads. （新しいジャーナルを使って script を実行し、再開時に読み取る再生用データを返します。） */
 async function journaledReplay(
   script: string,
   dispatch: WorkflowAgentDispatch = answers('r:'),
@@ -363,7 +414,7 @@ async function journaledReplay(
   return buildReplay(entries);
 }
 
-/** Journal entries of one type. */
+/** Journal entries of one type. （指定した種類のジャーナル記録です。） */
 const ofType = <T extends JournalEntry['type']>(
   entries: JournalEntry[],
   type: T,
@@ -372,7 +423,7 @@ const ofType = <T extends JournalEntry['type']>(
     (entry): entry is Extract<JournalEntry, { type: T }> => entry.type === type,
   );
 
-/** Runs `script`; `dependsOn(label)` names a dispatch's dependencies. */
+/** Runs `script`; `dependsOn(label)` names a dispatch's dependencies. （script を実行します。dependsOn(label) は、指定した起動処理が依存する起動の名前を返します。） */
 async function queuedDeps(
   script: string,
   extra: Partial<WorkflowRunRequest> = {},
@@ -394,6 +445,9 @@ async function queuedDeps(
 /**
  * Starts `script` with a parking dispatch; once it is in flight, pauses
  * `scheduler`, settles it (an Error rejects) and waits for the pause.
+ *
+ * 日本語
+ * 待機できる起動処理で script を開始します。起動が進行中になったら scheduler を一時停止し、起動を完了させます。Error を渡すと拒否し、その後は一時停止の完了を待ちます。
  */
 async function settleWhilePaused(
   scheduler: WorkflowDispatchScheduler,
@@ -421,7 +475,7 @@ async function settleWhilePaused(
 
 type Emits = { emit(event: string, payload: unknown): void };
 
-/** Starts round 1, then parks until `signal` aborts: a stalled attempt. */
+/** Starts round 1, then parks until `signal` aborts: a stalled attempt. （第 1 ラウンドを開始して signal が中止を通知するまで待機し、進捗が止まった試行を再現します。） */
 async function stallUntilAborted(
   emitter: Emits,
   signal: AbortSignal | undefined,
@@ -440,11 +494,11 @@ async function stallUntilAborted(
   });
 }
 
-/** The fast-path dispatch most createProductionDispatch cases make. */
+/** The fast-path dispatch most createProductionDispatch cases make. （createProductionDispatch のテストの多くが作る、簡略経路の起動処理です。） */
 const dispatchHello = () =>
   createProductionDispatch(fakeConfig())('hello', { label: 'h1' });
 
-/** Clears the AgentHeadless mock's per-case state. */
+/** Clears the AgentHeadless mock's per-case state. （AgentHeadless のモックがテストケースごとに保持する状態を消去します。） */
 function resetHeadlessMock() {
   created.length = 0;
   nextFinalText.value = undefined;
@@ -459,7 +513,7 @@ describe('WorkflowOrchestrator', () => {
       throw new Error(message);
     };
   type BudgetUpdate = { spent: number; total: number | null };
-  /** Runs `request` as a resume of `prior` entries, collecting respawns. */
+  /** Runs `request` as a resume of `prior` entries, collecting respawns. （prior の項目から再開する形で request を実行し、起動し直したエージェントの情報を集めます。） */
   const resumeFrom = (prior: JournalEntry[], request: RunInput) => {
     const respawns: string[] = [];
     const run = runWf({
@@ -493,6 +547,10 @@ describe('WorkflowOrchestrator', () => {
 
   // P4: outcome.meta surfaces the extracted `export const meta = {...}`
   // declaration; null when the script omits it.
+  //
+  // 日本語
+  // P4。outcome.meta には、スクリプトの export const meta = {...} 宣言から抽出した値が入ります。
+  // 宣言がない場合は null です。
   it('outcome.meta is null when the script has no meta declaration', async () => {
     expect((await runWf({ script: `return 1` })).meta).toBeNull();
   });
@@ -512,6 +570,10 @@ describe('WorkflowOrchestrator', () => {
 
   // P4: a body that throws still surfaces the meta on the wrapped error, so
   // the display can identify which workflow ran before the body failed.
+  //
+  // 日本語
+  // P4。本体が例外を投げても、ラップしたエラーから meta を取得できます。
+  // これにより、本体が失敗する前にどのワークフローを実行していたかを表示できます。
   it('WorkflowExecutionError carries meta when the body throws AFTER meta parsed', async () => {
     const caught = await rejectionOf(
       runWf({
@@ -546,6 +608,9 @@ describe('WorkflowOrchestrator', () => {
   });
 
   // TST-C1: concurrent runs must produce distinct runIds.
+  //
+  // 日本語
+  // TST-C1。同時に実行したワークフローには、それぞれ異なる runId を割り当てます。
   it('runId is unique across concurrent runs', async () => {
     const orchestrator = new WorkflowOrchestrator(async () => 'ok');
     const [a, b, c] = await Promise.all(
@@ -571,6 +636,12 @@ describe('WorkflowOrchestrator', () => {
   // countedDispatch before + after, and the try/catch around agentCompleted
   // on rejection) alone keep the registry record in sync with the live run;
   // dropping one would leave the UI stale. These three tests pin them.
+  //
+  // 日本語
+  // P4b のレビュー第 5 ラウンド（wenshao）。safePhase、safeLog、
+  // countedDispatch の処理前後、失敗時の agentCompleted を囲む try/catch がイベントを通知します。
+  // レジストリの記録を実行中の状態に同期するのは、これらのコールバックだけです。
+  // 一つでも省けば UI が古い状態のままになるため、この三つのテストで確認します。
   it('emitter callbacks fire in expected order with expected args', async () => {
     const events: Array<{ kind: string; payload: unknown }> = [];
     const outcome = await runWf({
@@ -595,6 +666,9 @@ describe('WorkflowOrchestrator', () => {
     expect(outcome.result).toBe('ok');
     expect(outcome.phases).toEqual(['Plan', 'Build']);
     // Relative ordering only: no barrier between phase/log and dispatch emits.
+    //
+    // 日本語
+    // 相対的な順序だけを検証します。フェーズやログの通知と実行開始の通知の間に同期の障壁はありません。
     const expected: Array<[string, unknown]> = [
       ['phase', 'Plan'],
       ['log', 'starting'],
@@ -733,6 +807,9 @@ describe('WorkflowOrchestrator', () => {
     expect(dependsOn('b').sort()).toEqual(['a']);
     expect(dependsOn('m').sort()).toEqual(['a']);
     // The no-dispatch branch must not re-inject the ancestor 'a' edge.
+    //
+    // 日本語
+    // エージェントを実行しない分岐では、祖先 a への関係を再挿入してはいけません。
     expect(dependsOn('z').sort()).toEqual(['b', 'm']);
   });
 
@@ -748,6 +825,10 @@ describe('WorkflowOrchestrator', () => {
   it('emitter subscriber errors do not break the run (defensive try/catch)', async () => {
     // Every callback throws; without each emit site's try/catch the first
     // subscriber error would fail a sound run.
+    //
+    // 日本語
+    // どのコールバックも例外を投げます。通知する箇所ごとに try/catch がなければ、
+    // 購読側の最初のエラーで正常な実行まで失敗します。
     const boom = (name: string) => () => {
       throw new Error(`${name}-subscriber-boom`);
     };
@@ -774,9 +855,15 @@ describe('WorkflowOrchestrator', () => {
   });
 
   // ── P5: budget gate via WorkflowRunRequest.budget ─────────────────────
+  //
+  // 日本語
+  // P5。WorkflowRunRequest.budget による予算判定
 
   it('P5: budget gate refuses to dispatch once budget is exhausted', async () => {
     // Pre-burned, so the first agent() call lands over-cap.
+    //
+    // 日本語
+    // あらかじめ予算を使い切っているため、最初の agent() から上限を超えています。
     const dispatch = vi.fn(async () => 'never reached');
     const caught = await rejectionOf(
       runWf({
@@ -788,6 +875,10 @@ describe('WorkflowOrchestrator', () => {
     expect(caught).toBeInstanceOf(Error);
     // Cross-realm: the sandbox rewraps the host error in a vm-realm Error
     // (T1/T8/T14). The gate short-circuits before scheduler.run.
+    //
+    // 日本語
+    // レルムをまたぐ場合、サンドボックスはホスト側のエラーを VM レルムの Error に包み直します。
+    // T1、T8、T14 のケースです。予算の判定は scheduler.run を呼び出す前に打ち切ります。
     expect(String(caught)).toContain('token budget exceeded');
     expect(String(caught)).toContain('1000');
     expect(dispatch).not.toHaveBeenCalled();
@@ -796,6 +887,9 @@ describe('WorkflowOrchestrator', () => {
   it('P5: budget gate stops further dispatches mid-run on overshoot', async () => {
     const budget = budgetOf(100);
     // Each dispatch burns 60 tokens; the budget runs out after 2.
+    //
+    // 日本語
+    // 実行一回あたり 60 トークンを使うので、二回で予算を使い切ります。
     const dispatch = vi.fn(burning(budget, 60));
     const caught = await rejectionOf(
       runWf({
@@ -805,6 +899,9 @@ describe('WorkflowOrchestrator', () => {
       }),
     );
     // q1 = 60/100, q2 = 120/100 (overshoot), q3 = gate refuses
+    //
+    // 日本語
+    // q1 は 60/100、q2 は 120/100 で超過し、q3 は予算判定で拒否されます。
     expect(dispatch).toHaveBeenCalledTimes(2);
     expect(String(caught)).toContain('token budget exceeded');
     expect(budget.spent()).toBe(120);
@@ -812,7 +909,7 @@ describe('WorkflowOrchestrator', () => {
 
   it('P5: budget.total === null (no cap) — gate never fires', async () => {
     const budget = budgetOf(null);
-    const dispatch = vi.fn(burning(budget, 1_000_000)); // 1M per agent
+    const dispatch = vi.fn(burning(budget, 1_000_000)); // 1M per agent（エージェント一件あたり 1M トークンです。）
     const outcome = await runWf({
       dispatch,
       script: `await agent('q1'); await agent('q2'); await agent('q3'); return 'done';`,
@@ -839,12 +936,24 @@ describe('WorkflowOrchestrator', () => {
     // so the entry gate alone overshoots by up to (N-1) × per-dispatch
     // tokens. The slot-acquire re-check sees finished dispatches' spend and
     // refuses thunks arriving after the bust; the run-level limit rejects.
+    //
+    // 日本語
+    // R1 の重大指摘 2。parallel() は N 個のサンクを全て使用済み 0 の時点でキューに入れます。
+    // 入り口の判定だけでは、最大で (N-1) × 実行一回あたりのトークン数だけ
+    // 超過します。スロットを取るときに再確認して、完了した実行の使用量を把握します。
+    // 上限超過後のサンクはそこで拒否し、ワークフロー全体も予算超過として失敗します。
     const budget = budgetOf(100);
     // 3 successful dispatches saturate the cap.
+    //
+    // 日本語
+    // 成功した実行三回で上限に達します。
     const dispatch = vi.fn(burning(budget, 40));
     let dispatched = 0;
     let completed = 0;
     // 10 thunks, far more than the budget allows (100 / 40 ≈ 3).
+    //
+    // 日本語
+    // 10 個のサンクを用意します。100 / 40 で約 3 回の予算を大きく上回ります。
     await expect(
       runWf({
         dispatch,
@@ -859,6 +968,10 @@ describe('WorkflowOrchestrator', () => {
     ).rejects.toThrow(/token budget exceeded/);
     // Not the without-fix 10: at width 1 the re-checks serialize, so exactly
     // 3 pass (spent 0/40/80 at acquire; cap 100).
+    //
+    // 日本語
+    // 並行数が 1 なので再確認は順に実行し、修正前の 10 回ではなく、
+    // スロット取得時の使用量が 0、40、80 のちょうど三回だけ通過します。上限は 100 です。
     expect(dispatch).toHaveBeenCalledTimes(3);
     expect(dispatched).toBe(10);
     expect(completed).toBe(dispatched);
@@ -927,10 +1040,19 @@ describe('WorkflowOrchestrator', () => {
 
   // R1 #4 (debugLogger.warn at both gate sites) has no test: a spy would be
   // brittle. Verify with DEBUG=WORKFLOW=1 and a budget-exhausted dispatch.
+  //
+  // 日本語
+  // R1 の指摘 4。二箇所の予算判定での debugLogger.warn は、スパイで検証すると壊れやすいため、
+  // テストには含めていません。DEBUG=WORKFLOW=1 を指定し、予算を使い切った実行で確認できます。
 
   // A turn target gates on the whole turn's spend (main loop and other runs
   // included), while the registry mirrors this run alone: its own spend, and
   // no cap, since the target is not this run's.
+  //
+  // 日本語
+  // ターン全体の目標は、メインループとほかの実行を含むターン全体の使用量で判定します。
+  // レジストリに反映するのはこの実行自身の使用量だけです。
+  // ターン全体の目標はこの実行固有の上限ではないため、上限は反映しません。
   it('gates a turn target on the turn spend and reports only the run to the registry', async () => {
     let turnSpent = 499_999;
     const budget = new WorkflowBudgetImpl(500_000, {
@@ -938,7 +1060,7 @@ describe('WorkflowOrchestrator', () => {
       turnSpent: () => turnSpent,
     });
     const dispatch = vi.fn(async () => {
-      turnSpent += 10; // tokens spent elsewhere in the turn while this ran
+      turnSpent += 10; // tokens spent elsewhere in the turn while this ran（このワークフローの実行中に、同じターン内のほかの処理で消費したトークンです。）
       return 'ok';
     });
     const budgetUpdates: BudgetUpdate[] = [];
@@ -959,6 +1081,9 @@ describe('WorkflowOrchestrator', () => {
   });
 
   // ── P5 T4: budgetUpdated emitter event ─────────────────────────────────
+  //
+  // 日本語
+  // P5 T4。budgetUpdated イベントの通知
 
   it('P5 T4: budgetUpdated fires after each successful completion with cumulative spent + total', async () => {
     const budget = budgetOf(1000);
@@ -966,6 +1091,9 @@ describe('WorkflowOrchestrator', () => {
     await runWf({
       dispatch: async (prompt) => {
         // As production onTokens does, before the then() re-snapshot.
+        //
+        // 日本語
+        // 本番の onTokens と同様に、then() でスナップショットを取り直す前に処理します。
         budget.recordSpent(prompt === 'q1' ? 150 : 250);
         return 'ok';
       },
@@ -987,6 +1115,9 @@ describe('WorkflowOrchestrator', () => {
       script: `await agent('q1'); return 'done';`,
       emitter: { budgetUpdated: (spent) => budgetUpdates.push(spent) },
       // budget intentionally omitted
+      //
+      // 日本語
+      // 意図的に budget を省略します。
     });
     expect(budgetUpdates).toEqual([]);
   });
@@ -996,6 +1127,12 @@ describe('WorkflowOrchestrator', () => {
     // even when execute() throws. Without budgetUpdated on the error arm the
     // registry's tokensSpent/perPhaseTokens diverge from budget.spent(), and
     // (budgetUpdated being the sole UI driver since R2 #12) nothing re-renders.
+    //
+    // 日本語
+    // R3 の指摘 1（bot）。reportTokens は finally で実行するため（R3 の指摘 6）、
+    // execute() が例外を投げても使用量が増えます。エラー分岐で budgetUpdated を通知しないと、
+    // レジストリの tokensSpent と perPhaseTokens が budget.spent() と食い違います。
+    // R2 の指摘 12 以降は budgetUpdated だけが UI の更新を駆動するため、表示も更新されません。
     const budget = budgetOf(1000);
     const budgetUpdates: BudgetUpdate[] = [];
     const completions: Array<{ label?: string; error?: string }> = [];
@@ -1003,6 +1140,9 @@ describe('WorkflowOrchestrator', () => {
       runWf({
         dispatch: async () => {
           // Production records tokens BEFORE the throw (reportTokens in finally).
+          //
+          // 日本語
+          // 本番では例外を投げる前にトークンを記録します。reportTokens は finally で動きます。
           budget.recordSpent(150);
           throw new Error('dispatch-boom');
         },
@@ -1017,6 +1157,9 @@ describe('WorkflowOrchestrator', () => {
     expect(completions).toHaveLength(1);
     expect(completions[0]?.error).toBe('dispatch-boom');
     // The error arm reports the cumulative spend at throw time.
+    //
+    // 日本語
+    // エラー分岐は、例外を投げた時点での累積使用量を通知します。
     expect(budgetUpdates).toEqual([{ spent: 150, total: 1000 }]);
   });
 
@@ -1025,6 +1168,12 @@ describe('WorkflowOrchestrator', () => {
     // calls trip the agent cap, blaming the cap for budget exhaustion. With a
     // pre-busted budget the script swallows every rejection across more calls
     // than the cap, so the run completes; a cap error would fail it.
+    //
+    // 日本語
+    // wenshao による R3 の指摘 7。予算の判定前にエージェントを数えると、拒否した呼び出しが
+    // エージェント数の上限にも達し、予算の枯渇を件数の上限として報告していました。
+    // このテストではすでに予算を使い切り、スクリプトは件数の上限を超える数の呼び出しで全ての拒否を捕捉します。
+    // そのためワークフローは完了します。件数の上限エラーになれば、このテストは失敗します。
     const dispatch = vi.fn(async () => 'never');
     const caught = await rejectionOf(
       runWf({
@@ -1045,6 +1194,9 @@ describe('WorkflowOrchestrator', () => {
 
   it('P5 R3 #1: budgetUpdated does NOT fire when no budget passed AND dispatch rejects', async () => {
     // The `if (budget)` gate covers both arms.
+    //
+    // 日本語
+    // if (budget) の判定は成功・失敗の両方の分岐に適用します。
     const budgetUpdates: number[] = [];
     await expect(
       runWf({
@@ -1052,6 +1204,9 @@ describe('WorkflowOrchestrator', () => {
         script: `await agent('q1'); return 'done';`,
         emitter: { budgetUpdated: (spent) => budgetUpdates.push(spent) },
         // budget intentionally omitted
+        //
+        // 日本語
+        // 意図的に budget を省略します。
       }),
     ).resolves.toMatchObject({ result: 'done' });
     expect(budgetUpdates).toEqual([]);
@@ -1073,6 +1228,9 @@ describe('WorkflowOrchestrator', () => {
   });
 
   // ── P-nested: workflow() global ───────────────────────────────────────
+  //
+  // 日本語
+  // P-nested。グローバル関数 workflow()
 
   it('P-nested: workflow(name) resolves via injected resolver and returns nested result', async () => {
     const outcome = await runWf({
@@ -1118,6 +1276,10 @@ describe('WorkflowOrchestrator', () => {
       resolveSavedWorkflow: async () => ({
         // The trace and failures list carry it; the agent promise resolves
         // to null, so it is no unhandled rejection.
+        //
+        // 日本語
+        // トレースと失敗一覧にエラーを記録します。エージェントの Promise は
+        // null で解決するので、未処理の拒否は発生しません。
         script: `agent('x'); return 'child-done';`,
       }),
     });
@@ -1154,10 +1316,18 @@ describe('WorkflowOrchestrator', () => {
   // R12 (doudouOUC): the budget gate and agent cap returned a bare
   // Promise.reject past the pause gate, so a paused run catching it kept
   // executing. Entry-gate rejections settle through the same gate.
+  //
+  // 日本語
+  // R12（doudouOUC）。以前は予算判定とエージェント数の上限で、停止中かを確認せず
+  // Promise.reject を直接返したため、一時停止中でも拒否を捕捉したスクリプトが実行を続けていました。
+  // 入り口での拒否も、一時停止を扱う同じ待機処理を通して確定します。
   it('holds a budget-gate rejection behind the pause gate until resume', async () => {
     const scheduler = pausedScheduler();
     const dispatch = vi.fn(async () => 'unused');
     // Already over cap at entry.
+    //
+    // 日本語
+    // 処理の入り口ですでに上限を超えています。
     const run = runWf({
       dispatch,
       script: OVER_BUDGET,
@@ -1165,6 +1335,9 @@ describe('WorkflowOrchestrator', () => {
       scheduler,
     });
     // Without the gate the rejection settles within a few microtasks.
+    //
+    // 日本語
+    // 待機処理を経由しなければ、数回のマイクロタスク内に拒否が確定します。
     await expectPending(run, 20);
     scheduler.resume();
     await expect(run).resolves.toMatchObject({
@@ -1193,6 +1366,9 @@ describe('WorkflowOrchestrator', () => {
         result: expect.stringMatching(/exceeded the maximum of 1 agent/),
       });
       // 'first' passed the cap and dispatched on resume; 'second' never did.
+      //
+      // 日本語
+      // first は件数上限を通過して再開時に実行され、second は実行されませんでした。
       await vi.waitFor(() => expect(dispatch).toHaveBeenCalledTimes(1));
     });
   });
@@ -1200,6 +1376,10 @@ describe('WorkflowOrchestrator', () => {
   it('preserves an entry-gate rejection when cancellation aborts its pause gate', async () => {
     // As for dispatch errors: abort rejects the gate waiter, and the reject
     // arm must still surface the real entry-gate error.
+    //
+    // 日本語
+    // 実行エラーの場合と同様に、中断によって一時停止の待機が拒否されます。
+    // 拒否側の分岐では、入り口の判定で発生した実際のエラーを引き続き返す必要があります。
     const controller = new AbortController();
     const scheduler = pausedScheduler(controller.signal);
     const run = runWf({
@@ -1208,6 +1388,9 @@ describe('WorkflowOrchestrator', () => {
       scheduler,
     });
     // A bare Promise.reject regression settles during this wait.
+    //
+    // 日本語
+    // Promise.reject を直接返す回帰があれば、この待機中に拒否が確定します。
     await expectPending(run, 20);
     controller.abort();
     await expect(run).resolves.toMatchObject({
@@ -1229,6 +1412,9 @@ describe('WorkflowOrchestrator', () => {
 
   it('P-nested: nested agents share the parent agent-count cap', async () => {
     // The cap is read from env; with 2, parent(1) + nested(2) trips it.
+    //
+    // 日本語
+    // 上限は環境変数から読みます。上限が 2 の場合、親の 1 件と入れ子側の 2 件を合わせると超過します。
     await withEnv({ QWEN_CODE_MAX_WORKFLOW_AGENTS: '2' }, async () => {
       const dispatch = vi.fn(async () => 'ok');
       const caught = await rejectionOf(
@@ -1239,6 +1425,9 @@ describe('WorkflowOrchestrator', () => {
         }),
       );
       // p1 (1) + n1 (2) pass; n2 (3) trips the cap.
+      //
+      // 日本語
+      // p1（1 件目）と n1（2 件目）は通過し、n2（3 件目）は上限に達して拒否されます。
       expect(dispatch).toHaveBeenCalledTimes(2);
       expect(String(caught)).toMatch(/exceeded the maximum of 2 agent/);
     });
@@ -1248,13 +1437,16 @@ describe('WorkflowOrchestrator', () => {
     const budget = budgetOf(100);
     const caught = await rejectionOf(
       runWf({
-        dispatch: burning(budget, 60), // 2 agents = 120 > 100
+        dispatch: burning(budget, 60), // 2 agents = 120 > 100（エージェント二件で 120 トークンを使用し、100 を超えます。）
         script: `await agent('p1'); return await workflow('child');`,
         budget,
         resolveSavedWorkflow: TWO_NESTED,
       }),
     );
     // p1 spends 60; n1 spends 60 (total 120); n2 is gated.
+    //
+    // 日本語
+    // p1 と n1 がそれぞれ 60 トークンを使って合計 120 になり、n2 は予算判定で拒否されます。
     expect(String(caught)).toMatch(/token budget exceeded/);
     expect(budget.spent()).toBe(120);
   });
@@ -1264,6 +1456,9 @@ describe('WorkflowOrchestrator', () => {
       runWf({
         script: `return await workflow('child');`,
         // The nested script tries to nest again.
+        //
+        // 日本語
+        // 入れ子のスクリプトが、さらに入れ子のワークフローを呼び出そうとします。
         resolveSavedWorkflow: async () => ({
           script: `return await workflow('grandchild');`,
         }),
@@ -1275,6 +1470,9 @@ describe('WorkflowOrchestrator', () => {
 
   it('P-nested: workflow() throws when no resolver is wired', async () => {
     // resolveSavedWorkflow omitted
+    //
+    // 日本語
+    // resolveSavedWorkflow は省略します。
     const caught = await rejectionOf(
       runWf({ script: `return await workflow('child');` }),
     );
@@ -1293,6 +1491,9 @@ describe('WorkflowOrchestrator', () => {
   });
 
   // ── P6: resume journal ────────────────────────────────────────────────
+  //
+  // 日本語
+  // P6。再開用ジャーナル
 
   it('P6: a normal run journals a started+result per agent() call', async () => {
     const { journal, entries } = memoryJournal();
@@ -1302,6 +1503,9 @@ describe('WorkflowOrchestrator', () => {
       journal,
     });
     // 2 agents → 2 started + 2 result.
+    //
+    // 日本語
+    // エージェント二件に対して、started が二件、result が二件です。
     expect(ofType(entries, 'started')).toHaveLength(2);
     const results = ofType(entries, 'result');
     expect(results).toHaveLength(2);
@@ -1311,6 +1515,10 @@ describe('WorkflowOrchestrator', () => {
 
   // Checked before deriveAgentKey, whose hash.update() would throw an opaque
   // ERR_INVALID_ARG_TYPE ahead of the dispatch's descriptive error.
+  //
+  // 日本語
+  // deriveAgentKey より前に検証します。その中の hash.update() が先に例外を投げると、
+  // 実行側の具体的なエラーに代わって、原因を判別しにくい ERR_INVALID_ARG_TYPE が出ます。
   it('P6: rejects an invalid prompt before journal key derivation', async () => {
     const { journal, entries } = memoryJournal();
     await expect(
@@ -1321,6 +1529,9 @@ describe('WorkflowOrchestrator', () => {
       }),
     ).rejects.toThrow(/non-empty string prompt/);
     // The mis-call consumes nothing: no started marker, no result line.
+    //
+    // 日本語
+    // 誤った呼び出しでは何も記録せず、started の印も result の行も追加しません。
     expect(entries).toHaveLength(0);
   });
 
@@ -1328,6 +1539,12 @@ describe('WorkflowOrchestrator', () => {
   // A sequential `await agent()` used to throw where a `parallel()` slot got
   // `null`: one broken agent ended a sequential script but only dented a
   // fan-out. These pin one contract, and the journal records, for both.
+  //
+  // 日本語
+  // エージェント単位の失敗は null で確定
+  // 以前は逐次の await agent() が例外を投げるケースでも、parallel() の同じ実行枠は
+  // null を返していました。一件のエージェントの失敗で、逐次スクリプトは終了し、
+  // 並列実行は一件だけ欠けました。両経路の戻り値とジャーナルの記録をそろえて検証します。
 
   it.each([
     ['direct', `agent('a')`],
@@ -1368,6 +1585,10 @@ describe('WorkflowOrchestrator', () => {
 
   // effort and disallowedTools are normalized before the resume key: another
   // spelling of a request replays, a different request does not.
+  //
+  // 日本語
+  // 再開キーを求める前に effort と disallowedTools を正規化します。
+  // 同じリクエストの表記違いは記録を再利用し、内容が違えば再利用しません。
   it('derives one resume key for equivalent effort and disallowedTools spellings', async () => {
     const keyFor = async (
       effort: string,
@@ -1386,6 +1607,9 @@ describe('WorkflowOrchestrator', () => {
     expect(await keyFor('high', ['edit', 'write_file'])).not.toBe(medium);
     expect(await keyFor('medium', ['edit'])).not.toBe(medium);
     // A built-in tool named by its display name is the same deny.
+    //
+    // 日本語
+    // 組み込みツールを表示名で指定しても、同じ禁止指定として扱います。
     expect(await keyFor('medium', ['WriteFile', 'Edit'])).toBe(medium);
   });
 
@@ -1404,6 +1628,9 @@ describe('WorkflowOrchestrator', () => {
     });
     expect(outcome.result).toBe('saw null');
     // started, then failed — never a result.
+    //
+    // 日本語
+    // started に続いて failed を記録し、result は記録しません。
     expect(entries.map((e) => e.type)).toEqual(['started', 'failed']);
     const started = entries[0] as { key: string; agentId: string };
     const failed = entries[1] as { key: string; agentId: string };
@@ -1430,6 +1657,10 @@ describe('WorkflowOrchestrator', () => {
 
   // A run-level failure (budget or cap) still ends the run, and the journal
   // must not call the admitted agent itself failed.
+  //
+  // 日本語
+  // 予算や件数上限によるワークフロー全体の失敗で実行を終了しても、
+  // ジャーナルには、すでに受理したエージェント自身の失敗として記録してはいけません。
   it('propagates a run-level dispatch failure without a failed record', async () => {
     const { journal, entries } = memoryJournal();
     await expect(
@@ -1446,6 +1677,10 @@ describe('WorkflowOrchestrator', () => {
 
   // Keys open at a user cancel were merely interrupted; marking them failed
   // would tell the next resume that sound agents are broken.
+  //
+  // 日本語
+  // ユーザーがキャンセルした時点で完了していないキーは、中断されただけです。
+  // failed と記録すると、次の再開時に正常なエージェントまで失敗したと判定されます。
   it('writes no failed record when the run itself was aborted', async () => {
     const { journal, entries } = memoryJournal();
     const controller = new AbortController();
@@ -1467,6 +1702,9 @@ describe('WorkflowOrchestrator', () => {
   });
 
   // ── Resume says why a call is running live again ──────────────────────
+  //
+  // 日本語
+  // 再開時に呼び出しを実行し直す理由を示す
 
   it.each([
     [true, 'failed in the previous run'],
@@ -1495,6 +1733,11 @@ describe('WorkflowOrchestrator', () => {
   // An interrupted fan-out: one agent in flight, its sibling finished. The
   // unfinished one is a respawn; the finished one re-runs only because the
   // prefix invariant sends everything after a miss live.
+  //
+  // 日本語
+  // 並列実行の途中で中断し、一方がまだ実行中、もう一方は完了済みです。
+  // 未完了の側は再起動します。完了済みの側を実行し直すのは、
+  // ジャーナルを再利用できない最初の箇所より後は全て実行するという規則があるためです。
   it('does not report a respawn for a completed call dragged live by the invariant', async () => {
     const keyA = deriveAgentKey(deriveArgsSeed(undefined), 'a', {});
     const keyB = deriveAgentKey(keyA, 'b', {});
@@ -1502,8 +1745,14 @@ describe('WorkflowOrchestrator', () => {
     const { run, respawns } = resumeFrom(
       [
         // 'a' was in flight when the run stopped: started, never resulted.
+        //
+        // 日本語
+        // ワークフローが止まった時点で a は実行中でした。started はありますが result はありません。
         { type: 'started', key: keyA, agentId: '1' },
         // 'b' had already come back.
+        //
+        // 日本語
+        // b はすでに結果を返していました。
         { type: 'started', key: keyB, agentId: '2' },
         { type: 'result', key: keyB, agentId: '2', result: 'from the journal' },
       ],
@@ -1517,9 +1766,15 @@ describe('WorkflowOrchestrator', () => {
     );
     const outcome = await run;
     // Both run live: the existing invariant, unchanged.
+    //
+    // 日本語
+    // 既存の規則どおり、両方を実行し直します。
     expect(dispatched).toEqual(['a', 'b']);
     expect(outcome.result).toBe('live:b');
     // Only the one that never finished is a respawn.
+    //
+    // 日本語
+    // 再起動として扱うのは、完了していなかった方だけです。
     expect(respawns).toEqual([
       '[resume] respawning "inflight": interrupted in a previous run (1 prior attempt)',
     ]);
@@ -1644,6 +1899,9 @@ describe('WorkflowOrchestrator', () => {
   });
 
   // Awaits agent('a') through a two-arm .then while agent('keep') runs.
+  //
+  // 日本語
+  // agent('keep') の実行中に、成功と失敗の両方を指定した .then で agent('a') を待ちます。
   const SAW_A = `
         let saw = 'none';
         const p = agent('a').then(
@@ -1659,6 +1917,11 @@ describe('WorkflowOrchestrator', () => {
     // The success arm resolves held results on abort, so this AWAITING
     // script sees the finished work, not an AbortError. (The
     // unhandledRejection rationale belongs to the fire-and-forget tests below.)
+    //
+    // 日本語
+    // 中断時、成功側は保留中の結果で解決します。このスクリプトは明示的に待機しているため、
+    // AbortError ではなくすでに完了した処理の結果を受け取ります。
+    // unhandledRejection の扱いは、下の結果を待たない呼び出しのテストで説明します。
     const controller = new AbortController();
     const scheduler = new WorkflowDispatchScheduler(1, controller.signal);
     const { run } = await settleWhilePaused(scheduler, 'A', { script: SAW_A });
@@ -1670,6 +1933,12 @@ describe('WorkflowOrchestrator', () => {
   // unhandledRejection, whether its dispatch had succeeded (the reviewer's
   // "CRITICAL: Unhandled Promise Rejection" alarm) or was QUEUED and rejected
   // by abortPending(), a rethrow that must reach only awaiting callers.
+  //
+  // 日本語
+  // キャンセルされたワークフローで結果を待たずに呼んだ agent() は、プロセスレベルの
+  // unhandledRejection を発生させてはいけません。すでに実行が成功したケースでは、レビューで
+  // 「CRITICAL: Unhandled Promise Rejection」と指摘されました。まだキュー内にあり、
+  // abortPending() が拒否したケースでも、拒否の投げ直しは結果を待つ呼び出し元だけに届く必要があります。
   it.each([
     [
       'raises no unhandledRejection for an un-awaited successful dispatch on cancel',
@@ -1700,6 +1969,9 @@ describe('WorkflowOrchestrator', () => {
 
       await expect(run).resolves.toMatchObject({ result: 'done' });
       // Let any pending unhandledRejection events fire before asserting.
+      //
+      // 日本語
+      // 未処理の unhandledRejection イベントがあれば、検証の前に発生できるよう待ちます。
       await sleep(20);
       expect(unhandled).toBe(0);
     } finally {
@@ -1728,6 +2000,9 @@ describe('WorkflowOrchestrator', () => {
       },
     });
     // Both dispatches are cached; their results park behind the gate.
+    //
+    // 日本語
+    // 二件ともキャッシュから結果を取得し、一時停止の解除を待ちます。
     await vi.waitFor(() => expect(completed).toBe(2));
     controller.abort();
     await expect(run).resolves.toMatchObject({ result: 'resolved:r:a' });
@@ -1736,12 +2011,16 @@ describe('WorkflowOrchestrator', () => {
   it('keeps a paused run alive past the wall-clock budget and completes it after resume', async () => {
     // The wall-clock hang backstop must suspend on pause and re-arm on
     // resume; killing a paused run would make resume impossible.
+    //
+    // 日本語
+    // 実時間でハングを打ち切るタイマーも一時停止し、再開時に再び有効にする必要があります。
+    // 一時停止したワークフローをタイムアウトで終了すると、再開できません。
     await withEnv({ QWEN_CODE_MAX_WORKFLOW_SECONDS: '0.4' }, async () => {
       const scheduler = new WorkflowDispatchScheduler(1);
       const { run } = await settleWhilePaused(scheduler, 'done', {
         script: `return await agent('a');`,
       });
-      await sleep(500); // past the 400 ms budget while paused
+      await sleep(500); // past the 400 ms budget while paused（一時停止中に 400 ms の制限を超えるまで進めます。）
       await expectPending(run);
       scheduler.resume();
       await expect(run).resolves.toMatchObject({ result: 'done' });
@@ -1750,6 +2029,9 @@ describe('WorkflowOrchestrator', () => {
 
   it('P6: resume serves the cached prefix without re-dispatching', async () => {
     // Run 2 resumes run 1's agents, both cached: no dispatch at all.
+    //
+    // 日本語
+    // 実行 2 は実行 1 のエージェントを再開します。両方ともキャッシュから取得するため、一件も起動しません。
     const resumeReplay = await journaledReplay(
       `await agent('a'); await agent('b'); return 'done';`,
     );
@@ -1764,18 +2046,26 @@ describe('WorkflowOrchestrator', () => {
       scheduler,
     });
     // A gate-less cached resolve settles in ~4 microtasks.
+    //
+    // 日本語
+    // キャッシュの結果を一時停止の待機に通さなければ、約四回のマイクロタスクで確定します。
     await expectPending(run);
     expect(dispatch).not.toHaveBeenCalled();
     scheduler.resume();
     const outcome = await run;
-    expect(dispatch).not.toHaveBeenCalled(); // fully cached
-    expect(outcome.result).toBe('r:a|r:b'); // cached values, not LIVE
+    expect(dispatch).not.toHaveBeenCalled(); // fully cached（全てキャッシュから取得します。）
+    expect(outcome.result).toBe('r:a|r:b'); // cached values, not LIVE（LIVE の値は使わず、キャッシュした値を返します。）
   });
 
   it('P6: first miss runs live and the suffix goes live (first-miss invalidates suffix)', async () => {
     // Run 2 changes #2's prompt ('b' → 'B'): 'a' is cached, 'B' misses, and
     // journaled 'c' runs live too (first-miss invalidates the suffix, and the
     // prefix-hash chain changes #3's key anyway).
+    //
+    // 日本語
+    // 実行 2 では二つ目のプロンプトを b から B に変更します。a はキャッシュにあり、B はありません。
+    // 最初にキャッシュが使えなかった項目より後は無効になるため、記録済みの c も実行します。
+    // それまでの呼び出しを含むハッシュの連鎖により、三つ目のキーも変わります。
     const resumeReplay = await journaledReplay(
       `await agent('a'); await agent('b'); await agent('c'); return 1;`,
     );
@@ -1793,6 +2083,9 @@ describe('WorkflowOrchestrator', () => {
       resumeReplay,
     });
     // 'a' cached; 'B' and 'c' live.
+    //
+    // 日本語
+    // a はキャッシュを使い、B と c は実行し直します。
     expect(dispatched).toEqual(['B', 'c']);
     expect(outcome.result).toBe('r:a|LIVE:B|LIVE:c');
   });
@@ -1819,6 +2112,10 @@ describe('WorkflowOrchestrator', () => {
   it('P6: cached dispatches do NOT consume the agent-count cap', async () => {
     // Run 2 resumes 3 cached agents under cap=2: the cap counts only LIVE
     // dispatches, so it never trips.
+    //
+    // 日本語
+    // 実行 2 は上限が 2 の状態で、キャッシュにあるエージェント三件を再開します。
+    // 上限で数えるのは実際に起動したものだけなので、上限エラーにはなりません。
     await withEnv({ QWEN_CODE_MAX_WORKFLOW_AGENTS: '10' }, async () => {
       const resumeReplay = await journaledReplay(
         `await agent('a'); await agent('b'); await agent('c'); return 1;`,
@@ -1830,13 +2127,16 @@ describe('WorkflowOrchestrator', () => {
         journal: memoryJournal().journal,
         resumeReplay,
       });
-      expect(outcome.result).toBe('ok'); // no cap error despite 3 > 2
+      expect(outcome.result).toBe('ok'); // no cap error despite 3 > 2（件数は 3 > 2 でも、上限エラーは発生しません。）
     });
   });
 });
 
 describe('createProductionDispatch', () => {
   // FIX-C3: each case observes only its own execute call, mode back to GOAL.
+  //
+  // 日本語
+  // FIX-C3。各ケースは自分の execute の呼び出しだけを観測し、モードを GOAL に戻します。
   beforeEach(resetHeadlessMock);
 
   it.each([
@@ -1906,6 +2206,13 @@ describe('createProductionDispatch', () => {
   // per-attempt signal chained to the parent, not the caller's object;
   // propagation is tested in workflow-stall.test.ts, where timing is
   // controllable. Here the subagent must always get a live signal.
+  //
+  // 日本語
+  // FIX-C4（TST-2-C2）。受け取ったシグナルを検証し、execute() の第二引数を省くと失敗するようにします。
+  // P-stall。停滞を監視するラッパーは、呼び出し元のシグナルそのものではなく、
+  // 親の中断を引き継ぐ試行ごとのシグナルをサブエージェントに渡します。
+  // 中断の伝播はタイミングを制御できる workflow-stall.test.ts で検証します。
+  // ここでは、サブエージェントが動作するシグナルを常に受け取ることを確認します。
   it('threads a per-attempt abort signal through to subagent.execute', async () => {
     const signal = new AbortController().signal;
     await createProductionDispatch(fakeConfig(), signal)('hello', {
@@ -1919,6 +2226,9 @@ describe('createProductionDispatch', () => {
     await dispatchHello();
     expect(created.length).toBe(1);
     // Always supplied (the watchdog aborts it), just chained to no parent.
+    //
+    // 日本語
+    // 監視処理が中断に使うため、このシグナルは常に渡します。このケースでは親のシグナルと連動しません。
     expect(created[0]!.signal).toBeDefined();
     expect(created[0]!.signal!.aborted).toBe(false);
   });
@@ -2024,6 +2334,10 @@ describe('createProductionDispatch', () => {
 
   // FIX-C2 (UP-2-C1): the binary's §XmO bullets; without the JSON-format
   // instruction, JSON-returning subagents wrap output in code fences.
+  //
+  // 日本語
+  // FIX-C2（UP-2-C1）。バイナリに含まれる §XmO の箇条書きを検証します。
+  // JSON 形式の指示がなければ、JSON を返すサブエージェントが出力をコードフェンスで囲んでしまいます。
   it('passes the binary §XmO verbatim system prompt to subagent', async () => {
     await dispatchHello();
     const sp = created[0]!.promptConfigSystemPrompt ?? '';
@@ -2035,6 +2349,10 @@ describe('createProductionDispatch', () => {
 
   // T11 (PR #4732 R1): bounded, so one agent() cannot loop forever. The env
   // knobs are cleared so an operator's exported values cannot flip this.
+  //
+  // 日本語
+  // T11（PR #4732 の R1）。一回の agent() が無限に続かないように上限を設けます。
+  // 実行者が設定した環境変数で結果が変わらないよう、上書き用の変数を消します。
   it('passes bounded runConfig (max_turns + max_time_minutes)', async () => {
     await withEnv(
       {
@@ -2044,6 +2362,9 @@ describe('createProductionDispatch', () => {
       async () => {
         await dispatchHello();
         // Literal anchors: editing a DEFAULT_* constant must fail this.
+        //
+        // 日本語
+        // 期待値には数値を直接使います。DEFAULT_* 定数を変更したら、この検証は失敗する必要があります。
         expect(created[0]!.runConfig).toEqual({
           max_turns: 50,
           max_time_minutes: 10,
@@ -2054,6 +2375,10 @@ describe('createProductionDispatch', () => {
 
   // In a clean env the DEFAULT_* constants and the resolvers agree, so only a
   // stubbed env proves the dispatch site uses the resolvers.
+  //
+  // 日本語
+  // 環境変数がなければ DEFAULT_* 定数と解決関数の結果が同じなので、
+  // 呼び出し側が解決関数を使うことは、環境変数を差し替えたテストで確認します。
   it('fast-path dispatch honors the env-tunable subagent bounds', async () => {
     await withEnv(
       {
@@ -2085,6 +2410,9 @@ describe('createProductionDispatch', () => {
   });
 
   // T11: SendMessage plus tools breaking workflow return/cleanup contracts.
+  //
+  // 日本語
+  // T11。SendMessage や関連ツールが、ワークフローの戻り値と後片付けの取り決めを崩す場合です。
   it('disallows workflow-only floor tools for workflow subagents', async () => {
     await dispatchHello();
     expect(created[0]!.toolConfig?.tools).toEqual(['*']);
@@ -2102,6 +2430,12 @@ describe('createProductionDispatch', () => {
   // all — the fast path must declare an empty list instead of the
   // ordinary '*' floor, so no tool-bearing agent() can run against this
   // Harness's own host from inside a managed child.
+  //
+  // 日本語
+  // #13858 S1。ホスト型ワークフローの子プロセスのサブエージェントにはツールを一切与えません。
+  // 高速経路は通常の '*' でツールを許可せず、空のリストを明示します。
+  // これにより、マネージドな子プロセス内の agent() が
+  // ツールを有効にしたまま、この Harness 自身のホストに対して動くことを防ぎます。
   it('refuseSubagentTools declares an empty tool list on the fast path', async () => {
     await createProductionDispatch(
       fakeConfig(),
@@ -2117,6 +2451,10 @@ describe('createProductionDispatch', () => {
 
   // T10 (PR #4732 R1): a non-GOAL terminate mode must throw; otherwise
   // `await agent(...)` resolves to '' on user cancel and the script runs on.
+  //
+  // 日本語
+  // T10（PR #4732 の R1）。終了モードが GOAL 以外なら例外を投げます。
+  // そうしないと、ユーザーがキャンセルしても await agent(...) が空文字で解決し、スクリプトが続いてしまいます。
   it.each([['CANCELLED'], ['MAX_TURNS'], ['TIMEOUT'], ['ERROR']])(
     'throws when subagent terminate mode is %s',
     async (mode) => {
@@ -2132,6 +2470,11 @@ describe('createProductionDispatch', () => {
   // The CLASS decides whether the script sees `null` or the run ends. Burned
   // turns or an error are the agent's own failure; CANCELLED (a stall, a user
   // skip or a run abort) stays a plain Error for the stall wrapper.
+  //
+  // 日本語
+  // エラーのクラスで、スクリプトが null を受け取るか、ワークフロー全体が終了するかが決まります。
+  // ターンを使い切った場合やエラーはエージェント自身の失敗です。CANCELLED は停滞、ユーザーによるスキップ、
+  // ワークフロー全体の中断などで発生し、停滞を監視するラッパーには通常の Error として渡します。
   it.each([
     ['MAX_TURNS', 'max_turns'],
     ['TIMEOUT', 'timeout'],
@@ -2168,12 +2511,15 @@ describe('createProductionDispatch', () => {
   });
 
   // ── R1 (#1 + #3): token reporting across all terminate modes ──────────
+  //
+  // 日本語
+  // R1（指摘 1 と 3）。全ての終了モードでのトークン報告
 
   beforeEach(() => {
     nextOutputTokens.value = 0;
   });
 
-  /** A fast-path dispatch whose onTokens reports land in `reports`. */
+  /** A fast-path dispatch whose onTokens reports land in `reports`. （高速経路で起動し、onTokens の報告を reports に集めます。） */
   const reporting = () => {
     const reports: number[] = [];
     const dispatch = createProductionDispatch(
@@ -2207,6 +2553,9 @@ describe('createProductionDispatch', () => {
         new RegExp(`terminate mode: ${mode}`),
       );
       // R1: recorded BEFORE the throw, or failed dispatches escape the budget.
+      //
+      // 日本語
+      // R1。失敗した実行のトークン数も予算に含めるため、例外を投げる前に記録します。
       expect(reports).toEqual([777]);
     },
   );
@@ -2220,12 +2569,21 @@ describe('createProductionDispatch', () => {
   });
 
   // ── R3 (wenshao #6): tokens MUST also be recorded when execute() THROWS ──
+  //
+  // 日本語
+  // R3（wenshao の指摘 6）。execute() が例外を投げてもトークン数を記録する
 
   it('R3 #6: records tokens when subagent.execute() THROWS (the real production ERROR path)', async () => {
     // R1 #3 covered execute() RETURNING with ERROR (the rare `createChat`
     // early return). The production path RE-THROWS from agent-headless.ts's
     // catch arm, and reportTokens sat after the await, not in a `finally`,
     // so it leaked tokens (wenshao's R3 repro).
+    //
+    // 日本語
+    // R1 の指摘 3 は、createChat が早期リターンし、execute() が ERROR を返すまれなケースを扱いました。
+    // 本番では agent-headless.ts の catch が例外を投げ直します。
+    // reportTokens が finally ではなく await の後にあったため、
+    // 例外時のトークンが集計されませんでした（wenshao の R3 の再現ケース）。
     nextExecuteThrow.value = new Error('reasoning-loop boom');
     nextOutputTokens.value = 4242;
     const { reports, dispatch } = reporting();
@@ -2233,6 +2591,9 @@ describe('createProductionDispatch', () => {
       /reasoning-loop boom/,
     );
     // Exactly once, whether execute() or the mode gate (R1 #3) threw.
+    //
+    // 日本語
+    // execute() 自身とモード判定（R1 の指摘 3）のどちらが例外を投げても、記録は一回です。
     expect(reports).toEqual([4242]);
   });
 
@@ -2244,6 +2605,10 @@ describe('createProductionDispatch', () => {
 describe('WorkflowOrchestrator failure-context preservation', () => {
   // T19 (PR #4732 R1): phases and logs survive on the thrown error for the
   // tool layer; the sandbox instance used to be discarded with it.
+  //
+  // 日本語
+  // T19（PR #4732 の R1）。フェーズとログは、ツール層に渡す例外に保持します。
+  // 以前はサンドボックスのインスタンスと一緒に失われていました。
   it('throws WorkflowExecutionError carrying phases and logs on script failure', async () => {
     const caught = await rejectionOf(
       runWf({
@@ -2378,7 +2743,7 @@ describe('WorkflowOrchestrator schema preflight', () => {
 });
 
 describe('WorkflowOrchestrator P2 — parallel() / pipeline() / caps', () => {
-  /** A 5 ms dispatch tracking its peak in-flight count. */
+  /** A 5 ms dispatch tracking its peak in-flight count. （5 ms のエージェント実行で、同時に進行中だった件数の最大値を記録します。） */
   const peakTracker = () => {
     const state = { inFlight: 0, peak: 0 };
     const dispatch = async () => {
@@ -2396,6 +2761,11 @@ describe('WorkflowOrchestrator P2 — parallel() / pipeline() / caps', () => {
     // EAD-1 (P2 self-review): a non-JSON-serializable value (BigInt /
     // circular) becomes null at its index; revival is per element, so
     // errors-as-data holds for return values too.
+    //
+    // 日本語
+    // EAD-1（P2 の自己レビュー）。BigInt や循環参照など、JSON にシリアライズできない値は、
+    // 対応する位置で null になります。復元処理は要素ごとに行うため、
+    // 戻り値で発生したエラーもデータとして扱えます。
     it.each([
       [
         'resolves all thunks to a position-aligned array',
@@ -2435,6 +2805,9 @@ describe('WorkflowOrchestrator P2 — parallel() / pipeline() / caps', () => {
         );`,
       });
       // 50 thunks >> window, so the window fully fills: peak === cap.
+      //
+      // 日本語
+      // 50 個のサンクは実行枠より十分に多く、枠が全て埋まります。最大同時実行数は上限と一致します。
       expect(state.peak).toBe(cpuCap());
     });
 
@@ -2488,6 +2861,10 @@ describe('WorkflowOrchestrator P2 — parallel() / pipeline() / caps', () => {
 
     // TST-1 (P2 self-review): pipeline shares parallel's per-run window; a
     // separate (or no) limiter would let concurrency exceed the cap.
+    //
+    // 日本語
+    // TST-1（P2 の自己レビュー）。pipeline は parallel とワークフローごとの実行枠を共有します。
+    // 別々に制限するか制限を設けなければ、同時実行数が上限を超えます。
     it('caps concurrent agents across a pipeline fan-out (shares the run window)', async () => {
       const { state, dispatch } = peakTracker();
       await runWf({
@@ -2505,6 +2882,13 @@ describe('WorkflowOrchestrator P2 — parallel() / pipeline() / caps', () => {
     // timeout) under a barrier impl. PR #4947 R2 T6 (DragonnZhang): an
     // elapsed-time threshold failed on a 3-core macOS-14 runner (cpu limit 1,
     // FIFO); force the limit to 2 and use this timing-free gate.
+    //
+    // 日本語
+    // TST-2（P2 の自己レビュー）。項目ごとに段階を順に実行し、全項目を待つ段階間の同期はありません。
+    // 項目 1 の段階 1 は、項目 0 が段階 2 に到達するまで待ちます。段階の同期がある実装なら
+    // 互いに待ち続け、テストがタイムアウトします。PR #4947 の R2 T6（DragonnZhang）では、
+    // 経過時間に基づくテストが 3 コアの macOS-14 ランナーで失敗しました。CPU に基づく上限が 1 で FIFO でした。
+    // 上限を 2 に固定し、実時間に依存しない待機条件を使います。
     it('is staggered with no inter-stage barrier (item A reaches stage 2 while item B is still in stage 1)', async () => {
       await withEnv({ QWEN_CODE_MAX_WORKFLOW_CONCURRENCY: '2' }, async () => {
         let releaseItem1Stage1: () => void = () => {};
@@ -2514,9 +2898,12 @@ describe('WorkflowOrchestrator P2 — parallel() / pipeline() / caps', () => {
         let item0ReachedStage2 = false;
         await runWf({
           dispatch: async (prompt) => {
-            if (prompt === 's1-0') return 'ok'; // item 0's stage 1: fast
+            if (prompt === 's1-0') return 'ok'; // item 0's stage 1: fast（項目 0 の段階 1 はすぐに完了します。）
             if (prompt === 's1-1') {
               // Blocks until item 0 reaches stage 2.
+              //
+              // 日本語
+              // 項目 0 が段階 2 に達するまで待ちます。
               await item1Stage1Gate;
               return 'ok';
             }
@@ -2799,6 +3186,10 @@ describe('WorkflowOrchestrator P2 — parallel() / pipeline() / caps', () => {
 
     // TST-3 (P2 self-review): beyond the pre-aborted fast path, a MID-FLIGHT
     // abort must reject, not resolve silent nulls that let the run continue.
+    //
+    // 日本語
+    // TST-3（P2 の自己レビュー）。開始前の中断の即時処理に加え、実行中の中断でも拒否を返す必要があります。
+    // 黙って null で解決すると、ワークフローが続いてしまいます。
     it('parallel() rejects when aborted MID-FLIGHT (after dispatches started)', async () => {
       const ac = new AbortController();
       const dispatch = vi.fn(async () => {
@@ -2813,6 +3204,9 @@ describe('WorkflowOrchestrator P2 — parallel() / pipeline() / caps', () => {
         abortOnTimeout: ac,
       });
       // Abort once at least one dispatch is in flight.
+      //
+      // 日本語
+      // 少なくとも一件のエージェントが実行中になってから中断します。
       setTimeout(() => ac.abort(), 10);
       await expect(p).rejects.toThrow(/abort/i);
       expect(dispatch.mock.calls.length).toBeGreaterThan(0);
@@ -2825,6 +3219,13 @@ describe('WorkflowOrchestrator P2 — parallel() / pipeline() / caps', () => {
     // /deep-research), a thunk-level limiter lets outer chains hold every slot
     // while inner agents wait: a silent hang until the 30-min wall clock. A
     // window of 1 makes that worst case deterministic.
+    //
+    // 日本語
+    // F1（P2 のレビュー第 1 ラウンド）。並行数の制限はエージェントの起動に適用します。
+    // 上流の /deep-research のような pipeline(items, item => parallel(...)) で
+    // サンクに上限を適用すると、外側の処理が全ての実行枠を保持し、
+    // 内側のエージェントが待つため、実時間で 30 分の上限になるまで止まります。
+    // 実行枠を 1 にすれば、この最悪のケースを確実に検証できます。
     it.each([
       [
         'a parallel() inside a pipeline() stage does not deadlock at concurrency=1',
@@ -2879,6 +3280,9 @@ describe('WorkflowOrchestrator P2 — parallel() / pipeline() / caps', () => {
 
     it('resolveMaxAgentsPerRun rejects hex / scientific / non-decimal-integer overrides', () => {
       // All pass Number.isInteger; only plain decimal integers may override.
+      //
+      // 日本語
+      // どれも Number.isInteger は通りますが、上書き値として使えるのは単純な十進整数だけです。
       for (const raw of ['0x10', '1e3', '1.0']) {
         expect(agentCap(raw)).toBe(DEFAULT_MAX_AGENTS_PER_RUN);
       }
@@ -2886,6 +3290,9 @@ describe('WorkflowOrchestrator P2 — parallel() / pipeline() / caps', () => {
 
     it('resolveConcurrencyLimit treats hex / scientific overrides as invalid (cpu default)', () => {
       // Rejected (cpu default), not parsed as 16 / 100.
+      //
+      // 日本語
+      // 16 や 100 とは解釈せず、無効な値として CPU に基づく既定値を使います。
       const cpuDefault = concurrency('-1');
       for (const raw of ['0x10', '1e2']) {
         expect(concurrency(raw)).toBe(cpuDefault);
@@ -2894,15 +3301,27 @@ describe('WorkflowOrchestrator P2 — parallel() / pipeline() / caps', () => {
 
     // PR #4947 R1 T4 (wenshao): clamped, so a fat-fingered override cannot
     // silently uncap the run.
+    //
+    // 日本語
+    // PR #4947 の R1 T4（wenshao）。上限内に収めることで、上書き値の入力ミスでも
+    // 気付かないうちに実行の上限がなくなることはありません。
     it('resolveMaxAgentsPerRun clamps an over-ceiling override to the hard maximum', () => {
       expect(agentCap('999999999')).toBe(10_000);
       // Just under the ceiling is preserved.
+      //
+      // 日本語
+      // 上限をわずかに下回る値はそのまま使います。
       expect(agentCap('9999')).toBe(9999);
     });
 
     // Build-and-test agents routinely exceed 50 turns / 10 minutes, and a cut
     // off agent shows up as a silent `null`; so both bounds are tunable, on
     // the agent cap's contract.
+    //
+    // 日本語
+    // ビルドとテストを実行するエージェントは 50 ターンや 10 分を超えることがよくあります。
+    // 打ち切られると説明なしに null が返るため、両方の上限を
+    // エージェント数の上限と同じ方式で調整できるようにします。
     it('per-subagent bounds default, honor an override, and clamp', () => {
       expect(resolveSubagentMaxTurns({})).toBe(
         DEFAULT_WORKFLOW_SUBAGENT_MAX_TURNS,
@@ -2913,6 +3332,9 @@ describe('WorkflowOrchestrator P2 — parallel() / pipeline() / caps', () => {
       expect(maxTurns('120')).toBe(120);
       expect(maxMinutes('45')).toBe(45);
       // Literal ceilings; HARD_* would assert against themselves.
+      //
+      // 日本語
+      // 上限は値を直接指定します。HARD_* を使うと定数を自身と比較することになります。
       expect(maxTurns('999999')).toBe(500);
       expect(maxMinutes('999999')).toBe(100);
     });
@@ -2929,6 +3351,9 @@ describe('WorkflowOrchestrator P2 — parallel() / pipeline() / caps', () => {
     it('resolveConcurrencyLimit honors a valid override and clamps the cpu default to [2,16]', () => {
       expect(concurrency('4')).toBe(4);
       // invalid → cpu-derived default, always within [2, 16]
+      //
+      // 日本語
+      // 無効な値なら CPU に基づく既定値を使います。必ず [2, 16] の範囲に収まります。
       const fallback = concurrency('-1');
       expect(fallback).toBeGreaterThanOrEqual(2);
       expect(fallback).toBeLessThanOrEqual(16);
@@ -2937,6 +3362,11 @@ describe('WorkflowOrchestrator P2 — parallel() / pipeline() / caps', () => {
     // `availableParallelism()` honours affinity and container limits, where
     // `os.cpus()` reports the host or nothing. The floor is 2: a window of 1
     // would serialize every `parallel()` on a small machine.
+    //
+    // 日本語
+    // availableParallelism() は CPU アフィニティとコンテナの制限を反映します。
+    // os.cpus() はホスト全体の情報を返すか、何も返しません。下限は 2 です。
+    // 実行枠が 1 では、小規模なマシンで全ての parallel() が逐次実行になります。
     it('resolveConcurrencyLimit derives the default from availableParallelism, floored at 2', () => {
       const at = (parallelism: number) =>
         resolveConcurrencyLimit({}, () => parallelism);
@@ -2949,9 +3379,15 @@ describe('WorkflowOrchestrator P2 — parallel() / pipeline() / caps', () => {
     });
 
     // PR #4947 R1 T4 (wenshao): 999999 concurrent LLM calls would OOM.
+    //
+    // 日本語
+    // PR #4947 の R1 T4（wenshao）。LLM を 999999 件同時に呼び出せば、メモリ不足になります。
     it('resolveConcurrencyLimit clamps an over-ceiling override to the hard maximum', () => {
       expect(concurrency('999999')).toBe(64);
       // Just under the ceiling is preserved.
+      //
+      // 日本語
+      // 上限をわずかに下回る値はそのまま使います。
       expect(concurrency('63')).toBe(63);
     });
 
@@ -2974,8 +3410,17 @@ describe('WorkflowOrchestrator P2 — parallel() / pipeline() / caps', () => {
 // The override path (the fast path is covered above) goes through
 // SubagentManager.createAgentHeadless, so each test wires a fake Config whose
 // `getSubagentManager()` stub has just enough surface for the path under test.
+//
+// 日本語
+// P3（PR #5xxx）。agentType、model、分離、スキーマ
+// 上書きの経路は SubagentManager.createAgentHeadless を通ります。高速経路は上で検証しています。
+// 各テストでは偽の Config を組み立て、getSubagentManager() のスタブに
+// 検証対象の経路が使う最小限のメソッドを用意します。
 describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', () => {
   // mockImplementation persists: reset it so no test's override bleeds over.
+  //
+  // 日本語
+  // mockImplementation は後のケースにも残るため、テストごとの上書きが他に影響しないようリセットします。
   beforeEach(async () => {
     const { GitWorktreeService } = await import(
       '../../services/gitWorktreeService.js'
@@ -2998,9 +3443,9 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
       tools?: string[];
     };
     runtimeContextSame: boolean;
-    /** The exact Config the dispatch handed to the runtime agent. */
+    /** The exact Config the dispatch handed to the runtime agent. （エージェントの起動処理が実行時に渡した Config そのものです。） */
     runtimeContext: Config;
-    /** What the subagent's Config answers for "where am I?". */
+    /** What the subagent's Config answers for "where am I?". （サブエージェントの Config が、現在の作業場所として返す値です。） */
     runtimeTargetDir?: string;
     runtimeIgnoreFiles?: string;
     options?: {
@@ -3015,19 +3460,23 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
     executeOptions?: { enforceTimeLimitDuringRetryWait?: boolean };
   };
 
-  /** The minimal surface read after createAgentHeadless returns. */
+  /** The minimal surface read after createAgentHeadless returns. （createAgentHeadless が戻った後で読み取る最小限のインターフェースです。） */
   type SubagentOutcome = {
     finalText: string;
     terminateMode: string;
     // Drives the attached AgentEventEmitter (schema mode listens on it for
     // `structured_output` calls) to simulate the model.
+    //
+    // 日本語
+    // モデルの動作を再現するため、接続した AgentEventEmitter にイベントを送ります。
+    // スキーマモードはそこで structured_output の呼び出しを待ち受けます。
     runWithEmitter?: (
       emitter: Emits,
       signal?: AbortSignal,
     ) => void | Promise<void>;
   };
 
-  /** onCreate for a subagent that ends with `finalText` under `terminateMode`. */
+  /** onCreate for a subagent that ends with `finalText` under `terminateMode`. （terminateMode の終了モードで finalText を返すサブエージェント用の onCreate です。） */
   const ends =
     (finalText: string, terminateMode = 'GOAL') =>
     async (): Promise<SubagentOutcome> => ({ finalText, terminateMode });
@@ -3035,11 +3484,11 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
 
   function fakeConfigWithMgr(opts: {
     transcriptDir?: string;
-    /** Registry tools beyond the built-ins (always known), e.g. MCP tools. */
+    /** Registry tools beyond the built-ins (always known), e.g. MCP tools. （常に利用できる組み込みツール以外の、MCP などのレジストリのツールです。） */
     registeredTools?: Array<{ name: string; displayName?: string }>;
-    /** Tools MCP discovery registers once `waitForMcpReady` settles. */
+    /** Tools MCP discovery registers once `waitForMcpReady` settles. （waitForMcpReady が完了した後に、MCP の検出処理が登録するツールです。） */
     discoveredTools?: Array<{ name: string; displayName?: string }>;
-    /** The manager's findSubagentByName. */
+    /** The manager's findSubagentByName. （マネージャーの findSubagentByName です。） */
     lookup?: (name: string) => Promise<{
       name: string;
       description: string;
@@ -3050,7 +3499,7 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
       model?: string;
       mcpServers?: Record<string, unknown>;
     } | null>;
-    /** Defaults to a subagent that ends GOAL with 'ok'. */
+    /** Defaults to a subagent that ends GOAL with 'ok'. （既定では ok を返して GOAL で終了するサブエージェントを使います。） */
     onCreate?: (call: StubSubagentCall) => Promise<SubagentOutcome>;
   }) {
     const calls: StubSubagentCall[] = [];
@@ -3058,6 +3507,10 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
     let disposed = 0;
     // Schema mode's rebuildToolRegistryOnOverride creates a registry and
     // copies tools into it; the stub only has to not crash.
+    //
+    // 日本語
+    // スキーマモードの rebuildToolRegistryOnOverride はレジストリを新しく作り、
+    // 既存のツールを複製します。スタブはここで例外を出さなければ十分です。
     const registered = [...(opts.registeredTools ?? [])];
     const fakeRegistry = {
       copyDiscoveredToolsFrom: () => {},
@@ -3074,6 +3527,11 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
       // Plan-revision state shaped like Config's: an own field set through
       // `this`, so on an un-shimmed Object.create wrapper the write lands as
       // a shadowing OWN property; the write-through tests assert it doesn't.
+      //
+      // 日本語
+      // Config と同じ形の計画改訂の状態で、this 経由で設定する自身のフィールドです。
+      // 補助処理のない Object.create のラッパーでは、書き込みが
+      // 継承した値を隠す自身のプロパティになります。元の状態へ書き込むテストでその問題がないことを確認します。
       sessionWorkflowPlanRevision: 'approved-revision' as unknown,
       setSessionWorkflowPlanRevision(
         this: Record<string, unknown>,
@@ -3085,9 +3543,15 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
         this['sessionWorkflowPlanRevision'] = undefined;
       },
       // Snapshotted by the approval profile layered over derived contexts.
+      //
+      // 日本語
+      // 派生コンテキストの上に適用する承認プロファイルが、この値のスナップショットを取ります。
       getApprovalMode: () => 'default' as ApprovalMode,
       isTrustedFolder: () => true,
       // P3 R2 self-review: read by isolation:'worktree' provisioning.
+      //
+      // 日本語
+      // P3 R2 の自己レビュー。isolation:'worktree' の準備処理が参照します。
       getTargetDir: () => '/fake/repo',
       getFileFilteringOptions: () => ({
         respectGitIgnore: true,
@@ -3111,6 +3575,12 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
         // are exempt unless checkMcpNames, built-ins match, anything else
         // needs a registered name or display name. (The schema-deny refusal
         // resolves names itself.)
+        //
+        // 日本語
+        // 実際のマネージャーと同様に、組み込みツールと registeredTools を対象にします。
+        // MCP 名は checkMcpNames を指定しない限り検査対象外で、組み込み名は一致します。
+        // それ以外は、登録名か表示名に一致する必要があります。
+        // スキーマに必要なツールの禁止を拒否する処理は、自分で名前を解決します。
         findUnmatchedToolNames: async (
           names: string[],
           options: { checkMcpNames?: boolean } = {},
@@ -3124,6 +3594,9 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
               ),
           ),
         // Registered or built-in spellings become tool names; others pass.
+        //
+        // 日本語
+        // 登録済みまたは組み込みの表記は正式なツール名に変換し、ほかの表記はそのまま通します。
         resolveToolNames: async (names: string[]) =>
           names.map(
             (name) =>
@@ -3187,12 +3660,19 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
                   );
                 }
                 // R3 (wenshao #6): the real execute() throw, on this path too.
+                //
+                // 日本語
+                // R3（wenshao の指摘 6）。この経路でも実際の execute() が例外を投げる場合を検証します。
                 if (nextExecuteThrow.value) throw nextExecuteThrow.value;
               },
               getFinalText: () => outcome.finalText,
               getTerminateMode: () => outcome.terminateMode,
               // R1 (#1): reportTokens reads it in every mode, including the
               // schema early return (Critical #1) and failures (Critical #3).
+              //
+              // 日本語
+              // R1 の指摘 1。reportTokens は全てのモードでこの値を読みます。
+              // スキーマモードの早期リターン（重大指摘 1）と、失敗時（重大指摘 3）も含みます。
               getExecutionSummary: () => ({
                 outputTokens: nextOutputTokens.value,
               }),
@@ -3221,7 +3701,7 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
       ? R
       : never;
 
-  /** Builds a manager-backed config and dispatches `prompt` once through it. */
+  /** Builds a manager-backed config and dispatches `prompt` once through it. （マネージャーを備えた設定を組み立て、それを使って prompt を一回実行します。） */
   function dispatchVia(
     mgrOpts: MgrOpts,
     prompt: string,
@@ -3234,7 +3714,7 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
     });
   }
 
-  /** dispatchVia, settled: `value` is what the dispatch resolved to. */
+  /** dispatchVia, settled: `value` is what the dispatch resolved to. （dispatchVia を実行して完了まで待ちます。value はエージェントが返した値です。） */
   async function dispatched(
     mgrOpts: MgrOpts,
     prompt: string,
@@ -3245,7 +3725,7 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
     return Object.assign(mgr, { value: await mgr.result });
   }
 
-  /** dispatchVia, refused with `message` before any subagent is created. */
+  /** dispatchVia, refused with `message` before any subagent is created. （dispatchVia がサブエージェントを作る前に、message で拒否されることを確認します。） */
   async function expectRefused(
     mgrOpts: MgrOpts,
     prompt: string,
@@ -3258,7 +3738,7 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
     return mgr;
   }
 
-  /** A findSubagentByName resolving every name to this definition. */
+  /** A findSubagentByName resolving every name to this definition. （どの名前を指定しても、この定義を返す findSubagentByName です。） */
   const defines =
     (
       name: string,
@@ -3275,7 +3755,7 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
     ) =>
     async () => ({ name, description, systemPrompt, level, ...extra });
 
-  /** Emits a structured_output call in `round` and its result. */
+  /** Emits a structured_output call in `round` and its result. （round で structured_output の呼び出しと、その結果を通知します。） */
   function emitStructuredOutput(
     emitter: Emits,
     round: number,
@@ -3311,6 +3791,9 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
    * onCreate for a schema agent: one structured_output call per round
    * ([args, success = true, result timestamp = round]), then CANCELLED, as a
    * schema dispatch ends once it captures a result or gives up.
+   *
+   * 日本語
+   * スキーマ対応エージェントの onCreate です。ラウンドごとに structured_output を一回呼び出します。各組は [args, success = true, 結果のタイムスタンプ = round] です。結果を取得した時点か、諦めた時点で実行を終えるため、その後は CANCELLED になります。
    */
   const answersSchema =
     (...rounds: Array<[Record<string, unknown>, boolean?, number?]>) =>
@@ -3426,6 +3909,9 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
       );
 
       // The manager owns external factory/process creation; never enter it.
+      //
+      // 日本語
+      // 外部ファクトリーやプロセスの作成はマネージャーの責務です。このテストではその経路に入りません。
       expect(calls).toEqual([]);
       expect(onCreate).not.toHaveBeenCalled();
       expect(createRegistry).not.toHaveBeenCalled();
@@ -3488,6 +3974,9 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
       enforceTimeLimitDuringRetryWait: true,
     });
     // The workflow floor must be unioned in.
+    //
+    // 日本語
+    // ワークフローが最低限必要とするツールも集合に加えます。
     expect(calls[0].config.disallowedTools).toEqual(
       expect.arrayContaining(FLOOR),
     );
@@ -3496,6 +3985,9 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
   /**
    * dispatchVia with transcripts in a temp dir: returns the calls and the
    * records of the one transcript left. `settle` observes the dispatch.
+   *
+   * 日本語
+   * 一時ディレクトリに会話記録を置いて dispatchVia を実行し、呼び出しと、残った一つの会話記録の各項目を返します。settle で実行結果を確認します。
    */
   async function transcriptOf(
     mgrOpts: MgrOpts,
@@ -3566,6 +4058,9 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
   });
 
   // Case-insensitive, like the real SubagentManager lookup.
+  //
+  // 日本語
+  // 実際の SubagentManager の検索と同じく、大文字小文字を区別しません。
   const codeReviewer = async (name: string) =>
     name.toLowerCase() === 'code-reviewer'
       ? {
@@ -3579,6 +4074,11 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
   // agentName, the only human-readable identity left on disk, is the resolved
   // canonical name the agent runs under: not the default, not the script's
   // raw spelling (the lookup is case-insensitive).
+  //
+  // 日本語
+  // agentName は、人が読める識別情報でディスクに残る唯一の項目です。
+  // 読み込み時に解決した正規の名前で実行し、その名前を記録します。
+  // 既定名やスクリプト上の表記は使いません。検索は大文字小文字を区別しないためです。
   it('records the agentType name in the transcript for an unlabeled override dispatch', async () => {
     const { calls, records } = await transcriptOf(
       { lookup: codeReviewer, onCreate: ends('review-output') },
@@ -3592,6 +4092,11 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
   // A label cannot rename a resolved agentType, or a labeled fan-out's
   // records could not be correlated by agentName with AgentTool launches of
   // the same agentType.
+  //
+  // 日本語
+  // ラベルは、解決済みの agentType の名前を変えられません。
+  // 名前を変えると、ラベル付きの並列実行で記録した agentName と、
+  // 同じ agentType を AgentTool から起動した記録を対応付けられません。
   it('stamps the resolved agentType name in the transcript when a label is also set', async () => {
     const { calls, records, meta } = await transcriptOf(
       { lookup: codeReviewer, onCreate: ends('review-output') },
@@ -3606,6 +4111,11 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
   // resolveWorkflowAgentIdentity hands its result to the override path; a
   // second findSubagentByName is an uncached directory read + frontmatter
   // parse on the hot path, again per stall retry.
+  //
+  // 日本語
+  // resolveWorkflowAgentIdentity は解決結果を上書きの経路へ渡します。
+  // findSubagentByName をもう一度呼ぶと、頻繁に通る経路で、キャッシュされていないディレクトリの読み取りと
+  // フロントマターの解析が発生し、停滞後の再試行でも繰り返すことになります。
   it('resolves the agentType once per dispatch instead of per path', async () => {
     const lookup = vi.fn(async (name: string) =>
       name === 'Explore'
@@ -3625,6 +4135,10 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
 
   // The identity invariant's third leg: an ephemeral override runs, and is
   // recorded, under its display name, not as an unlabeled runtime agent.
+  //
+  // 日本語
+  // 識別名に関する三つ目の条件です。一時的な上書きを使う場合も、表示名でエージェントを実行し、
+  // その名前を記録します。ラベルのないランタイムエージェントとは区別できます。
   it('runs a labeled model-only override under the label and records it in the transcript', async () => {
     const { calls, records } = await transcriptOf(
       { onCreate: ends('model-output') },
@@ -3637,6 +4151,10 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
 
   // resolveWorkflowAgentIdentity's truthy check: the dispatch still throws,
   // but the transcript seeded first records the default, not ''.
+  //
+  // 日本語
+  // resolveWorkflowAgentIdentity の真偽値判定を確認します。実行自体は失敗しますが、
+  // 先に作る会話記録には空文字ではなく既定名が入ります。
   it('never records a blank identity for an empty agentType', async () => {
     const { records } = await transcriptOf(
       { lookup: async () => null, onCreate: ends('') },
@@ -3650,6 +4168,10 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
   // The stall error interpolates the display name; a model-authored
   // definition can register 'rev\n' raw (validateName checks the TRIMMED
   // name), and must not fragment the single-line error.
+  //
+  // 日本語
+  // 停滞エラーの文言にはエージェントの表示名を含めます。
+  // 単一行に収まるべきエラーが表示名によって複数行に分かれないことを確認します。
   it('sanitizes control characters out of the agentType stall error', async () => {
     const { result } = dispatchVia(
       {
@@ -3711,10 +4233,16 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
   it('opts.model is threaded into SubagentConfig.model for provider routing', async () => {
     const { calls } = await dispatched({}, 'hi', { model: 'qwen3-max' });
     // No agentType → ephemeral default config built, then opts.model applied.
+    //
+    // 日本語
+    // agentType を指定しなければ、一時的な既定設定を作り、その後で opts.model を適用します。
     expect(calls[0].config.model).toBe('qwen3-max');
   });
 
   // The fast-path sibling's wiring guard, for the override dispatch site.
+  //
+  // 日本語
+  // 高速経路と同じ呼び出しの引数を、上書き側でも検証します。
   it('override-path dispatch honors the env-tunable subagent bounds', async () => {
     await withEnv(
       {
@@ -3757,6 +4285,9 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
 
   it('floor disallowedTools always unioned (agentType cannot re-enable them)', async () => {
     // An agentType cannot re-enable what workflow forbids.
+    //
+    // 日本語
+    // agentType によって、ワークフローが禁止したツールを再び有効にすることはできません。
     const { calls } = await dispatched(
       {
         lookup: defines(
@@ -3771,6 +4302,9 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
       { agentType: 'Permissive' },
     );
     // Union: Foo (from agentType) + workflow-only floor.
+    //
+    // 日本語
+    // agentType から得た Foo と、ワークフロー固有の必須ツールを合わせます。
     expect(calls[0].config.disallowedTools ?? []).toEqual(
       expect.arrayContaining(['Foo', ...FLOOR]),
     );
@@ -3778,6 +4312,10 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
 
   // effort needs the agent's own content-generator config (override path
   // only), as a per-agent override, never a session change.
+  //
+  // 日本語
+  // effort はセッション全体の変更ではなく、エージェント単位の上書きです。
+  // このため、上書きの経路でエージェント自身のコンテンツ生成器の設定が必要です。
   it('routes effort through the override path as a per-agent model override', async () => {
     const { calls, value } = await dispatched(
       { onCreate: ends('done') },
@@ -3798,6 +4336,9 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
   });
 
   // A host caller dispatching directly gets the sandbox's normalization.
+  //
+  // 日本語
+  // ホスト側の呼び出し元が直接実行しても、サンドボックスと同じように正規化します。
   it('normalizes a host-supplied effort alias and refuses an unknown tier', async () => {
     const { config, calls } = fakeConfigWithMgr({});
     const dispatch = createProductionDispatch(config);
@@ -3823,6 +4364,9 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
     );
     const disallowed = calls[0]!.config.disallowedTools ?? [];
     // The built-in display name arrives as its tool name.
+    //
+    // 日本語
+    // 組み込みツールの表示名を受け取ると、対応するツール名に変換します。
     expect(disallowed).toEqual(
       expect.arrayContaining([
         'Foo',
@@ -3846,6 +4390,10 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
 
   // A schema agent answers only through structured_output: denying it, by
   // either name and without the registry's help, is refused before spawning.
+  //
+  // 日本語
+  // スキーマ対応エージェントが回答に使うのは structured_output だけです。
+  // レジストリを使わない経路でも、どちらの名前で禁止しても起動前に拒否します。
   it.each([['structured_output'], ['StructuredOutput']])(
     'refuses a schema agent that denies %s before spawning',
     async (name) => {
@@ -3872,6 +4420,9 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
   });
 
   // A deny matching nothing would leave the tool the script meant to remove.
+  //
+  // 日本語
+  // 禁止指定がどのツールにも一致しないと、スクリプトが除こうとしたツールが残ります。
   it('refuses a deny entry that matches no tool before spawning', async () => {
     await expectRefused(
       {},
@@ -3893,6 +4444,9 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
 
   // Re-checked for callers bypassing the sandbox: a bare string would spread
   // into characters, a padded name deny nothing.
+  //
+  // 日本語
+  // 直接実行する呼び出し元についても、不正な禁止指定を再検証します。
   it.each([
     ['a bare string', 'write_file'],
     ['a padded name', [' edit']],
@@ -3932,6 +4486,9 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
     });
 
     // Denies apply after the allowlist, so a floor tool stays out.
+    //
+    // 日本語
+    // 許可リストを適用した後に禁止指定を適用するため、必須ツールに含まれていても許可しません。
     it('never brings back a floor tool', async () => {
       const { calls } = await dispatched({}, 'scan', {
         tools: ['agent', 'ask_user_question', 'read_file'],
@@ -3946,6 +4503,12 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
     // child) denies every requested tool by its own name at narrow time —
     // the call is refused with the named reason, never provisioning a
     // subagent on the wrong host.
+    //
+    // 日本語
+    // #13858 S1。このワークフローのツールを拒否するホストは、マネージドワークフローの子プロセスです。
+    // 実行に使うツールを絞り込むときに、要求されたツールを個別の名前で拒否します。
+    // どのツールを拒否したか分かる理由を返し、
+    // 誤ったホストでサブエージェントを準備することを防ぎます。
     it('refuseSubagentTools refuses a tool-bearing agent by name before provisioning', async () => {
       const mgr = dispatchVia(
         {},
@@ -3969,6 +4532,12 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
     // everything" and converts it to '*'), so the refusing host hands the
     // manager the runtime list itself. hosted-workflow-turn.integration.test
     // pins the same through the real manager.
+    //
+    // 日本語
+    // #13858 R4-1。ツールを名前で指定しない場合も、実行に影響するオプションがあれば
+    // 上書きの経路を通ります。定義の許可リストと、実行時に確定したツール一覧は用途が異なります。
+    // 拒否するホストは、制限を確実に適用できるよう実行時の一覧を直接マネージャーへ渡します。
+    // hosted-workflow-turn.integration.test は、実際のマネージャーを使って同じ挙動を検証します。
     it('refuseSubagentTools declares an empty tool list on the override path', async () => {
       const { calls } = await dispatched(
         {},
@@ -4000,6 +4569,10 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
       );
       // The fake agent never answers through structured_output; only its
       // declaration matters here.
+      //
+      // 日本語
+      // この偽のエージェントは structured_output から回答することはありません。
+      // このテストで必要なのは宣言だけです。
       await mgr.result.catch(() => undefined);
       expect(mgr.calls).toHaveLength(1);
       expect(mgr.calls[0]!.options?.toolConfigOverride).toEqual({
@@ -4059,6 +4632,9 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
       ],
       [
         // Those tools exist only in the registry built for the agent.
+        //
+        // 日本語
+        // これらのツールは、エージェント用に構築したレジストリにだけ存在します。
         'leaves mcp__ names to the agent when its type brings its own MCP servers',
         { lookup: db },
         'query',
@@ -4067,6 +4643,9 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
       ],
       [
         // Denies resolve as in the agent's own config, display names included.
+        //
+        // 日本語
+        // 禁止指定は、表示名を含め、エージェント自身の設定と同じルールで解決します。
         'removes a tool the agent type denies by display name',
         {
           registeredTools: warehouse,
@@ -4084,6 +4663,9 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
     });
 
     // No tools or '*' means every tool: no bound.
+    //
+    // 日本語
+    // ツールの指定がない場合か '*' の場合は、制限なしで全てのツールを含みます。
     it.each([
       ['no allowlist', undefined],
       ['an empty allowlist', []],
@@ -4110,6 +4692,9 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
     );
 
     // The agent type's list is definition-authored and echoed in the refusal.
+    //
+    // 日本語
+    // エージェントタイプの一覧はその定義にある値で、拒否の通知にもそのまま示します。
     it('strips control characters from the lists a refusal echoes', async () => {
       const { result } = dispatchVia(
         {
@@ -4126,6 +4711,9 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
     });
 
     // Discovery runs in the background; a dispatch racing it must not refuse.
+    //
+    // 日本語
+    // 検出はバックグラウンドで実行するため、それと同時に実行を要求しても拒否してはいけません。
     it.each([['mcp__warehouse__query'], ['query (warehouse MCP Server)']])(
       'waits for MCP discovery before judging %s',
       async (name) => {
@@ -4158,6 +4746,9 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
     });
 
     // Its own servers' names are judged by its own registry.
+    //
+    // 日本語
+    // エージェント自身のサーバー名は、エージェント専用のレジストリで判定します。
     it('does not wait for discovery for names its agent type serves itself', async () => {
       const { config } = await dispatched({ lookup: db }, 'query', {
         agentType: 'Db',
@@ -4218,6 +4809,9 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
     });
 
     // Re-checked for a caller that reaches the dispatch directly.
+    //
+    // 日本語
+    // 起動処理を直接呼ぶ呼び出し元についても再検証します。
     it.each([
       [
         'a bare string',
@@ -4241,6 +4835,9 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
     );
 
     // Name refusals are decided before any worktree is provisioned.
+    //
+    // 日本語
+    // 名前に基づく拒否は、ワークツリーを準備する前に確定させます。
     it.each([
       ['an unknown name', { tools: ['Bash'] }],
       ['a fully denied list', { tools: ['edit'], disallowedTools: ['edit'] }],
@@ -4257,6 +4854,10 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
 
   // Every option the resume key projects keeps a dispatch off the fast path;
   // sharing the list means a new option cannot be silently ignored there.
+  //
+  // 日本語
+  // 再開キーに組み込むオプションがあれば、高速経路を使いません。
+  // 同じオプション一覧を共有することで、新しいオプションが高速経路で黙って無視されるのを防ぎます。
   it.each(DISPATCH_AFFECTING_AGENT_OPTS.map((key) => [key]))(
     'keeps a dispatch that sets only %s off the fast path',
     async (key) => {
@@ -4285,6 +4886,10 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
 
   // R7-1: the schema wrapper is the second un-shimmed Object.create builder;
   // its revision writes must reach the base, not shadow session state.
+  //
+  // 日本語
+  // R7-1。スキーマのラッパーは、補助処理なしで Object.create を使う二箇所目の生成処理です。
+  // 計画改訂の書き込みはセッションの状態を隠さず、元のオブジェクトに届く必要があります。
   it('schema-mode override writes Session Workflow revision mutations through to the base Config', async () => {
     const { config, calls } = await dispatched(
       { onCreate: answersSchema([{ ok: true }, true, 2]) },
@@ -4306,6 +4911,9 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
     nextOutputTokens.value = 555;
     const reports: number[] = [];
     // Schema mode's success path ends in an abort (CANCELLED).
+    //
+    // 日本語
+    // スキーマモードの成功経路は、処理の中断（CANCELLED）で終わります。
     const { value } = await dispatched(
       { onCreate: answersSchema([{ ok: true, value: 42 }, true, 2]) },
       'extract',
@@ -4315,12 +4923,19 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
     );
     expect(value).toEqual({ ok: true, value: 42 });
     // R1 #1: recorded BEFORE the schema branching, so this path reports too.
+    //
+    // 日本語
+    // R1 の指摘 1。スキーマの条件で分岐する前に記録するため、この経路でも報告します。
     expect(reports).toEqual([555]);
   });
 
   it('R3 #6: override-path records tokens when execute() THROWS (sibling of fast path)', async () => {
     // wenshao's R3 #6 at the override site (fast path: see above): both wrap
     // execute() in try/finally so tokens survive the ERROR-via-throw path.
+    //
+    // 日本語
+    // 上書き側での wenshao の R3 指摘 6 を検証します。高速経路は上と同様です。
+    // どちらも execute() を try/finally で囲み、例外による ERROR でもトークン数を保持します。
     nextExecuteThrow.value = new Error('override-path boom');
     nextOutputTokens.value = 9999;
     const reports: number[] = [];
@@ -4328,7 +4943,7 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
       {
         onCreate: async () => ({
           finalText: '',
-          terminateMode: 'GOAL', // execute() throws BEFORE the mode check
+          terminateMode: 'GOAL', // execute() throws BEFORE the mode check（execute() はモードを確認する前に例外を投げます。）
           runWithEmitter: () => {},
         }),
       },
@@ -4344,6 +4959,9 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
 
   it('schema-mode: 3 failed structured_output calls → upstream-aligned terminal error', async () => {
     // The third failed structured_output submission stops the agent.
+    //
+    // 日本語
+    // structured_output の送信が三回失敗すると、エージェントを止めます。
     const { result } = dispatchVia(
       {
         onCreate: answersSchema(
@@ -4368,6 +4986,11 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
   // R3 review (wenshao T6 [M2]): a plain-text answer (no attempt counted)
   // gets "no validation attempt", NOT the failed-submission wording, which
   // describes a different failure mode.
+  //
+  // 日本語
+  // R3 のレビュー（wenshao T6 [M2]）。プレーンテキストの回答では試行回数を数えません。
+  // この場合は「no validation attempt」を返します。
+  // 送信失敗を示す文言は、別の失敗の場合に使います。
   it('schema-mode: subagent never calls structured_output → "no validation attempt" terminal', async () => {
     const { result } = dispatchVia(
       { onCreate: ends('plain-text answer the script will discard') },
@@ -4391,6 +5014,11 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
   // R1 self-review (P3-T6 gap): the `state.result === null` guard lets the
   // model RECOVER. Only 0 and 3+ failures were tested; inverting the guard,
   // or pendingArgs cleanup dropping recovered args, would slip past.
+  //
+  // 日本語
+  // R1 の自己レビュー（P3-T6 の未検証箇所）。state.result === null の判定により、
+  // モデルは修正して回答できます。以前は失敗が 0 回と 3 回以上の場合しか検証していなかったため、
+  // 条件を反転したり pendingArgs の片付けが修正後の引数を消したりしても検出できませんでした。
   it.each([
     [
       'schema-mode: subagent calls structured_output successfully → returns validated args',
@@ -4400,6 +5028,9 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
     ],
     [
       // Round 2's corrected args are the result, not round 1's.
+      //
+      // 日本語
+      // 結果として使うのは、ラウンド 2 で修正した引数です。
       'schema-mode: success on 2nd attempt (1 failure then valid) captures round-2 args',
       answersSchema([{ bad: 'shape' }, false], [{ ok: true, attempt: 2 }]),
       { type: 'object' },
@@ -4423,6 +5054,11 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
   // R1 self-review (P3-T6 gap): composed, since a floor made conditional on
   // schema (the union inside `if (opts.schema === undefined)`) would pass
   // the separate tests.
+  //
+  // 日本語
+  // R1 の自己レビュー（P3-T6 の未検証箇所）。スキーマと必須ツールの両方を同時に設定します。
+  // 必須ツールを加える処理を if (opts.schema === undefined) の中に置いてしまうと、
+  // 個別に検証するテストでは検出できません。
   it('schema-mode + agentType: floor disallowedTools still unioned', async () => {
     const { calls } = await dispatched(
       {
@@ -4445,6 +5081,10 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
 
   // R1 self-review (P3-T6 gap): the `if (signal?.aborted)` check keeps
   // user-cancelled schema runs from reading as schema failures.
+  //
+  // 日本語
+  // R1 の自己レビュー（P3-T6 の未検証箇所）。if (signal?.aborted) の検査により、
+  // ユーザーがキャンセルしたスキーマの実行を、スキーマの失敗と取り違えません。
   it('schema-mode: caller abort takes priority over terminal "no structured_output" error', async () => {
     const externalAbort = new AbortController();
     const { result } = dispatchVia(
@@ -4453,6 +5093,9 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
           finalText: '',
           terminateMode: 'CANCELLED',
           // Aborted with state.result still null: AbortError must win.
+          //
+          // 日本語
+          // state.result が null のまま中断しても、AbortError を優先します。
           runWithEmitter: () => {
             externalAbort.abort();
           },
@@ -4467,8 +5110,15 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
 
   // R1 self-review (P3-T6 gap): dispose() runs in a finally so per-agent MCP
   // processes / hooks never leak, whether the dispatch succeeds or not.
+  //
+  // 日本語
+  // R1 の自己レビュー（P3-T6 の未検証箇所）。dispose() は finally で実行します。
+  // 実行の成否にかかわらず、エージェント専用の MCP プロセスとフックを残しません。
   it('override path always calls dispose() on the success path', async () => {
     // Model-only: no agentType resolution, still createAgentHeadless.
+    //
+    // 日本語
+    // モデルだけを指定します。agentType は解決しませんが、createAgentHeadless は呼び出します。
     const helper = await dispatched({ onCreate: ends('done') }, 'hi', {
       model: 'qwen3-max',
     });
@@ -4477,6 +5127,9 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
 
   it('override path always calls dispose() even when terminateMode is non-GOAL', async () => {
     // non-GOAL → the dispatch throws after execute
+    //
+    // 日本語
+    // GOAL 以外なので、execute の後に実行処理が例外を投げます。
     const helper = dispatchVia({ onCreate: ends('', 'ERROR') }, 'hi', {
       model: 'qwen3-max',
     });
@@ -4486,6 +5139,10 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
 
   // R2 self-review (sec-2): a model-authored agentType must not fragment a
   // single-line error across log records.
+  //
+  // 日本語
+  // R2 の自己レビュー（sec-2）。モデルが指定した agentType によって、
+  // 一行のエラーが複数のログレコードに分割されないことを確認します。
   it('agentType not found: control chars in name are scrubbed from the error message', async () => {
     // newline + nul + del: control codes < 0x20 or == 0x7f.
     const evil = 'Explore\n\rEvil\x00\x7f';
@@ -4497,6 +5154,9 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
     expect(error).toBeInstanceOf(Error);
     const msg = (error as Error).message;
     // The message must NOT contain raw newlines / NULs.
+    //
+    // 日本語
+    // メッセージに未処理の改行や NUL が含まれてはいけません。
     // eslint-disable-next-line no-control-regex
     expect(msg).not.toMatch(/[\n\r\u0000\u007f]/);
     expect(msg).toContain('not found');
@@ -4504,12 +5164,16 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
 
   // R2 self-review (test-5): the thrown-from-execute branch (schema-mode
   // failure path), which the non-GOAL case above does not reach.
+  //
+  // 日本語
+  // R2 の自己レビュー（test-5）。execute が例外を投げるスキーマモードの失敗経路を検証します。
+  // 上にある GOAL 以外の終了のケースでは、この経路に到達しません。
   it('override path: dispose() still runs in finally when execute throws', async () => {
     const helper = dispatchVia(
       {
         onCreate: async () => ({
           finalText: '',
-          terminateMode: 'GOAL', // not reached
+          terminateMode: 'GOAL', // not reached（この箇所には到達しません。）
           runWithEmitter: () => {
             throw new Error('simulated subagent failure');
           },
@@ -4523,16 +5187,26 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
   });
 
   // ─── workingDir: pin to a caller-owned worktree ─────────────────
+  //
+  // 日本語
+  // workingDir。呼び出し元が所有するワークツリーを固定する
 
   const PINNED = { workingDir: '.qwen/tmp/review-pr-7' };
 
   // The fast path cannot rebind a directory: `workingDir` would be dropped
   // and the agent run in the parent tree, the failure it exists to prevent.
+  //
+  // 日本語
+  // 高速経路ではディレクトリを設定し直せず、workingDir を無視して
+  // 親のワークツリーでエージェントを実行することになります。このオプションはそれを防ぎます。
   it('workingDir forces the override path even with no agentType/model/schema', async () => {
     created.length = 0;
     const helper = dispatchVia({ onCreate: ends('pinned') }, 'hi', PINNED);
     await expect(helper.result).resolves.toBe('pinned');
     // Went through SubagentManager, not the fast path's AgentHeadless.create.
+    //
+    // 日本語
+    // 高速経路の AgentHeadless.create を使わず、SubagentManager を経由しました。
     expect(helper.calls).toHaveLength(1);
     expect(created).toHaveLength(0);
   });
@@ -4540,6 +5214,9 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
   it('workingDir rebinds the subagent runtime context to the pinned directory', async () => {
     const helper = await dispatched({ onCreate: ends('pinned') }, 'hi', PINNED);
     // Not the parent's '/fake/repo': its tools resolve inside the worktree.
+    //
+    // 日本語
+    // ツールは親ディレクトリの '/fake/repo' ではなく、ワークツリーの中を基準にパスを解決します。
     expect(helper.calls[0]!.runtimeTargetDir).toBe(
       '/fake/repo/.qwen/tmp/review-pr-7',
     );
@@ -4547,7 +5224,7 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
     expect(helper.calls[0]!.runtimeIgnoreFiles).toContain('.cursorignore');
   });
 
-  /** Revision mutations reach `base`, with no own shadow on the wrapper. */
+  /** Revision mutations reach `base`, with no own shadow on the wrapper. （計画改訂の変更は base に届き、ラッパー自身のプロパティで元の値を隠しません。） */
   function expectRevisionWriteThrough(
     base: Config,
     runtime: Config,
@@ -4567,6 +5244,11 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
   // R7-1: todo_write is allowed, and a divergent one clears the revision on
   // the wrapper. Unshimmed, that lands as an OWN property and the root keeps
   // rejecting top-level Agent launches against a plan that no longer exists.
+  //
+  // 日本語
+  // R7-1。todo_write は許可されており、内容が既存の計画と異なる場合はラッパー経由で改訂状態を消します。
+  // 補助処理がなければラッパー自身のプロパティへの書き込みになり、
+  // ルートには古い状態が残って、すでにない計画を理由に最上位の Agent の起動を拒否し続けます。
   it('workingDir override writes Session Workflow revision mutations through to the base Config', async () => {
     const helper = await dispatched({ onCreate: ends('pinned') }, 'hi', PINNED);
     expectRevisionWriteThrough(helper.config, helper.calls[0]!.runtimeContext, {
@@ -4577,6 +5259,9 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
   });
 
   // R7-1 sibling: the same contract for the isolation-worktree wrapper.
+  //
+  // 日本語
+  // R7-1 の関連ケースです。分離用ワークツリーのラッパーでも同じ条件を検証します。
   it("isolation:'worktree' override writes Session Workflow revision mutations through to the base Config", async () => {
     const helper = await dispatched({ onCreate: ends('isolated') }, 'hi', {
       isolation: 'worktree',
@@ -4603,6 +5288,9 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
   // The sandbox gate reads raw opts before JSON revival, which a getter can
   // evade; this refusal sees the revived object. Otherwise isolation would
   // silently win, against AgentTool's working_dir-wins rule.
+  //
+  // 日本語
+  // 復元後のオプションも検証し、AgentTool の working_dir を優先する規則に従います。
   it('workingDir + isolation throws instead of letting one silently win', async () => {
     await expectRefused(
       {},
@@ -4685,7 +5373,7 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
     }
   });
 
-  /** A background fix of /autofix-pr at `wt`, its agent `agent-x`. */
+  /** A background fix of /autofix-pr at `wt`, its agent `agent-x`. （wt で /autofix-pr のバックグラウンド修正が動作しており、そのエージェントは agent-x です。） */
   const fixAt = async (wt: string) => {
     grantUnattendedFixes('wf-session', {
       pr: 7,
@@ -4719,6 +5407,10 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
 
   // Only the top-level session dispatches (no subagent runs a workflow), but
   // the guard is the agent tool's: a fix's own agent is not held off.
+  //
+  // 日本語
+  // ワークフローを起動するのは最上位のセッションだけで、サブエージェントからは実行しません。
+  // ただし判定は Agent ツールと共有するため、修正処理自身のエージェントは待たせません。
   it("dispatches what the fix's own agent asks for in the session's directory there", async () => {
     try {
       await fixAt('/fake/repo');
@@ -4753,6 +5445,9 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
   });
 
   // A refused pin must not fall through to an agent in the parent tree.
+  //
+  // 日本語
+  // 作業先の固定を拒否した場合に、親のワークツリーでエージェントを起動してはいけません。
   it('workingDir surfaces the resolver refusal and dispatches nothing', async () => {
     pinStub.resolve.value = async () => ({
       error: 'workingDir "x" is not a registered linked worktree.',
@@ -4767,6 +5462,9 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
 
   // Both interpolated halves: the resolver's error, and the echoed
   // `workingDir`, where JSON.stringify escapes only C0, not DEL or C1 (NEL).
+  //
+  // 日本語
+  // メッセージに埋め込む、解決処理のエラーと workingDir の両方を単一行として検証します。
   it.each([
     [
       'workingDir scrubs control characters from resolver errors',
@@ -4792,6 +5490,9 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
   });
 
   // A workflow script never wrote `working_dir`; errors name its own opt.
+  //
+  // 日本語
+  // スクリプト側は working_dir という名前を使わないため、エラーにはスクリプト自身のオプション名を出します。
   it('names the workflow opt, not the tool parameter, when resolving', async () => {
     await dispatched({}, 'hi', { workingDir: 'wt' });
     expect(pinStub.seenLabels).toEqual(['workingDir']);
@@ -4800,8 +5501,13 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
   // ─── isolation:'worktree' provision error branches ──────────────
   // R2 self-review (test-1, [critical]): these branches were covered only by
   // the E2E S7 happy path; each test stubs the method controlling one.
+  //
+  // 日本語
+  // isolation:'worktree' の準備に失敗する場合
+  // R2 の自己レビュー（test-1、重大）。これらの分岐は E2E S7 の正常経路しか検証していませんでした。
+  // 各テストで対象の分岐を決めるメソッドをスタブにします。
 
-  /** Gives each new GitWorktreeService stub `overrides()` over the defaults. */
+  /** Gives each new GitWorktreeService stub `overrides()` over the defaults. （新しい GitWorktreeService のスタブごとに、既定の設定に overrides() を重ねます。） */
   async function stubWorktree(overrides: () => Record<string, unknown>) {
     const { GitWorktreeService } = await import(
       '../../services/gitWorktreeService.js'
@@ -4820,6 +5526,9 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
   it("isolation:'worktree' refuses when parent cwd is already inside a worktree", async () => {
     const { config } = fakeConfigWithMgr({});
     // A target dir that looks nested-worktree-ish.
+    //
+    // 日本語
+    // 入れ子のワークツリーに見える作業先ディレクトリです。
     (config as unknown as { getTargetDir: () => string }).getTargetDir = () =>
       '/some/repo/.qwen/worktrees/agent-existing/inner';
     await expect(
@@ -4866,12 +5575,20 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
   // ─── isolation:'worktree' cleanup error branches ────────────────
   // R2 self-review (test-2, [major]): each removeUserWorktree outcome yields
   // its own preserved suffix, and none was tested.
+  //
+  // 日本語
+  // isolation:'worktree' の後片付けに失敗する場合
+  // R2 の自己レビュー（test-2、重要）。removeUserWorktree の結果ごとに、保持したことを示す異なる追記が付きます。
+  // 以前はどの結果も検証していませんでした。
 
   it.each([
     [
       "isolation:'worktree' cleanup: removeUserWorktree failure preserves path+branch",
       () => ({
         // Clean on both checks, so cleanup reaches the failing remove.
+        //
+        // 日本語
+        // 二回の検査でどちらも変更がないため、後片付けは失敗する削除処理まで到達します。
         hasWorktreeChanges: vi
           .fn(async () => false)
           .mockImplementation(async () => false),
@@ -4884,11 +5601,14 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
     ],
     [
       // AgentTool's suffix verbatim, with the recover hint.
+      //
+      // 日本語
+      // 復旧の案内を含め、AgentTool の追記をそのまま使います。
       "isolation:'worktree' cleanup: branchPreserved race yields branch-only suffix",
       () => ({
         removeUserWorktree: vi.fn(async () => ({
           success: true,
-          branchPreserved: true, // race: commits landed between checks and delete
+          branchPreserved: true, // race: commits landed between checks and delete（検査と削除の間にコミットが追加される競合です。）
         })),
       }),
       [/worktree directory removed/, /git worktree add/],
@@ -4910,6 +5630,10 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
 
   // ─── isolation:'worktree' option combinations ───────────────────
   // R2 self-review (test-3/4): single-option tests miss interactions.
+  //
+  // 日本語
+  // isolation:'worktree' と他のオプションの組み合わせ
+  // R2 の自己レビュー（test-3/4）。単一のオプションだけを検証すると、組み合わせた場合の影響を見落とします。
 
   it("model + isolation:'worktree': model threaded through AND worktree provisioned", async () => {
     const { config, calls, value } = await dispatched(
@@ -4921,6 +5645,9 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
     const runtime = calls[0].runtimeContext;
     expect(calls[0].config.model).toBe('qwen3-max');
     // The default-clean stub auto-removes; no suffix expected.
+    //
+    // 日本語
+    // 既定のスタブは変更なしとして自動的に削除するため、追記は付きません。
     expect(String(value)).not.toMatch(/worktree preserved/);
     expect(calls[0].runtimeContextSame).toBe(false);
     expect(runtime.getTargetDir()).toBe(worktree);
@@ -4929,6 +5656,10 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
     expect(runtime.getProjectRoot()).toBe(worktree);
     // Inherited through the approval profile's prototype chain; the fake
     // path is not on disk, so assert presence, not resolved directories.
+    //
+    // 日本語
+    // 承認プロファイルのプロトタイプチェーンを経由して値を継承します。
+    // テスト用のパスはディスクに存在しないため、解決先のディレクトリではなく値の存在を検証します。
     expect(runtime.getWorkspaceContext()).toBeDefined();
     expect(runtime.getFileService().getQwenIgnoreFileNamesDisplay()).toBe(
       '.qwenignore, .cursorignore',
@@ -4944,13 +5675,24 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
     );
     // Verbatim, no suffix: operator info goes to debugLogger (see
     // runOverridePath's "schema-mode... payload is returned verbatim").
+    //
+    // 日本語
+    // 出力は追記せず、そのまま返します。実行者向けの情報は debugLogger に送ります。
+    // runOverridePath の「schema-mode... payload is returned verbatim」を参照してください。
     expect(value).toEqual({ ok: true, in_worktree: true });
   });
 
   // ─── R3 review (wenshao Round 2) ────────────────────────────────
+  //
+  // 日本語
+  // R3 のレビュー（wenshao の第 2 ラウンド）
 
   // T0 [Critical]: the outer try used to open AFTER schema setup, so a
   // setup throw after provisioning orphaned the worktree on disk.
+  //
+  // 日本語
+  // T0（重大）。以前はスキーマの準備後に外側の try が始まっていました。
+  // ワークツリーを作った後で準備が失敗すると、ディスクにワークツリーが残りました。
   it("isolation:'worktree' + schema setup throws → worktree is still cleaned up", async () => {
     const removeCalls: string[] = [];
     await stubWorktree(() => ({
@@ -4961,6 +5703,9 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
     }));
     const { config } = fakeConfigWithMgr({ onCreate: ends('unused') });
     // Make createSchemaConfigOverride's rebuildToolRegistryOnOverride throw.
+    //
+    // 日本語
+    // createSchemaConfigOverride が呼ぶ rebuildToolRegistryOnOverride に例外を投げさせます。
     (
       config as unknown as { createToolRegistry: () => Promise<unknown> }
     ).createToolRegistry = async () => {
@@ -4973,11 +5718,18 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
       }),
     ).rejects.toThrow(/simulated registry rebuild failure/);
     // Cleanup must have called removeUserWorktree even though setup threw.
+    //
+    // 日本語
+    // 準備が例外で失敗しても、後片付けで removeUserWorktree を呼ぶ必要があります。
     expect(removeCalls).toContain('agent-deadbe1');
   });
 
   // T1 + T4 [Critical/H1]: otherwise prepareTools filters it out, leaving the
   // model a silent structured-output dead-end.
+  //
+  // 日本語
+  // T1 と T4（重大／H1）。この処理がなければ prepareTools によって対象のツールが除外され、
+  // モデルは構造化出力を返せず、理由も通知されません。
   it('schema-mode + agentType restricted tools: structured_output appended to allowlist', async () => {
     const { calls } = await dispatched(
       {
@@ -4996,12 +5748,18 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
     const tools = (calls[0].config as { tools?: string[] }).tools ?? [];
     expect(tools).toContain('structured_output');
     // The original agentType tools survive, not replaced.
+    //
+    // 日本語
+    // 元の agentType のツールは置き換えずに残します。
     expect(tools).toEqual(
       expect.arrayContaining(['Read', 'Grep', 'Glob', 'structured_output']),
     );
   });
 
   // T1 + T4 [Critical/H1] companion: appended, not replacing the persona.
+  //
+  // 日本語
+  // T1 と T4（重大／H1）の関連ケースです。既存のペルソナを保ち、内容を追記します。
   it('schema-mode + agentType: systemPrompt appends schema instructions (persona preserved)', async () => {
     const personaPrompt = 'You are Explore. Read-only. Be fast.';
     const { calls } = await dispatched(
@@ -5021,6 +5779,11 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
   // T2 + T5 [M1]: `{ once: true }` removed only on a real parent abort, so N
   // schema calls leaked N listeners + child controllers; the outer finally
   // now removes it however the dispatch ends.
+  //
+  // 日本語
+  // T2 と T5（M1）。{ once: true } では、親が実際に中断されたときしかリスナーが削除されません。
+  // スキーマの呼び出し N 回でリスナーと子のコントローラーが N 個ずつ残っていたため、
+  // 現在はどのように実行が終わっても外側の finally で削除します。
   it('schema-mode: parent-abort listener is removed after each call (no accumulation)', async () => {
     const sharedSignal = new AbortController().signal;
     let liveListeners = 0;
@@ -5045,6 +5808,9 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
     });
     const dispatch = createProductionDispatch(config, sharedSignal);
     // Run 5 schema-mode dispatches against the same parent signal.
+    //
+    // 日本語
+    // 同じ親のシグナルを使い、スキーマモードのエージェントを五回実行します。
     for (let i = 0; i < 5; i++) {
       await dispatch('extract', { schema: { type: 'object' } });
     }
@@ -5053,6 +5819,10 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
 
   // T6 [M2]: TIMEOUT / MAX_TURNS / ERROR without a call are not content
   // failures, which the old path reported for every non-result outcome.
+  //
+  // 日本語
+  // T6（M2）。ツールを呼ばず TIMEOUT、MAX_TURNS、ERROR に達した場合は、出力内容の検証失敗ではありません。
+  // 以前は結果のない終了を全て、内容の検証失敗として報告していました。
   it.each(['TIMEOUT', 'MAX_TURNS', 'ERROR'])(
     'schema-mode + terminateMode=%s → "did not complete" terminal, not a structured-output failure',
     async (mode) => {
@@ -5082,8 +5852,15 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
 
   // T6 [M2] companion: the real 3-failure path names the count and the last
   // error.
+  //
+  // 日本語
+  // T6（M2）の関連ケースです。実際に三回失敗した場合は回数と最後の
+  // エラーを明示します。
   it('schema-mode: 3 failed structured_output calls → stopped after 3 failed submissions', async () => {
     // The dispatch aborts (CANCELLED) on the 3rd failure.
+    //
+    // 日本語
+    // 三回目の失敗時点でエージェントを中断し、CANCELLED にします。
     const { result } = dispatchVia(
       {
         onCreate: answersSchema(
@@ -5217,6 +5994,9 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
     it('gives the structured_output tool this call validator, not the shared one', async () => {
       const id = 'https://example.com/schemas/workflow-tool-shared-id.json';
       // The shared validator now holds this $id for another shape.
+      //
+      // 日本語
+      // 共有バリデーターには、同じ $id が別の構造ですでに登録されています。
       SchemaValidator.validate(
         { $id: id, type: 'object', required: ['a'] },
         {},
@@ -5360,6 +6140,9 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
                   ? [{ success: true, args: { a: 1 } }]
                   : [
                       // As if the tool had let the other shape through.
+                      //
+                      // 日本語
+                      // ツールがもう一方の構造を許可した状態を再現します。
                       { success: true, args: { a: 1 } },
                       { success: true, args: { b: 2 } },
                     ],
@@ -5386,6 +6169,11 @@ describe('WorkflowOrchestrator P3 — agentType / model / isolation / schema', (
 // Every `agent()` dispatch leaves AgentTool's per-agent JSONL transcript;
 // before, a run left only the journal (a prompt hash, no `result` line for
 // a dispatch that threw).
+//
+// 日本語
+// agent() でエージェントを起動するたびに、AgentTool と同じ JSONL 会話記録をエージェントごとに残します。
+// 以前、ワークフローの実行で残るのはジャーナルだけでした。記録はプロンプトのハッシュで、
+// 実行が例外を投げた場合は result の行もありませんでした。
 describe('createProductionDispatch — subagent transcripts', () => {
   let projectDir: string;
 
@@ -5433,12 +6221,18 @@ describe('createProductionDispatch — subagent transcripts', () => {
     expect(names).toHaveLength(1);
     const recs = recordsIn(names[0]!);
     // The launch prompt as the first `user` record, as readers expect.
+    //
+    // 日本語
+    // 読み取り側の期待どおり、起動時のプロンプトを最初の user レコードにします。
     expect(recs[0]!['type']).toBe('user');
     expect(partsOf(recs[0]!)).toEqual([{ text: 'review chunk 3 of 7' }]);
     expect(recs[0]!['agentId']).toMatch(/^workflow-agent-[0-9a-f]{16}$/);
     expect(recs[0]!['agentName']).toBe('chunk-3');
     expect(recs[0]!['sessionId']).toBe('sess-1');
     // Pins buildAgentTranscriptAttach's launch metadata wiring.
+    //
+    // 日本語
+    // buildAgentTranscriptAttach が起動時のメタデータを渡す経路を検証します。
     expect(recs[0]!['version']).toBe('9.9.9');
     expect(recs[0]!['cwd']).toBe(projectDir);
     expect(names[0]).toBe(`agent-${recs[0]!['agentId'] as string}.jsonl`);
@@ -5546,6 +6340,10 @@ describe('createProductionDispatch — subagent transcripts', () => {
 
   // An empty prompt seeds no user record, so it is refused before any
   // transcript starts.
+  //
+  // 日本語
+  // 空のプロンプトではユーザーの記録を作れないため、
+  // 会話記録を開始する前に拒否します。
   it('rejects an empty or non-string prompt before attaching a transcript', async () => {
     const dispatch = createProductionDispatch(transcriptConfig());
     await expect(dispatch('', { label: 'empty' })).rejects.toThrow(
@@ -5558,6 +6356,9 @@ describe('createProductionDispatch — subagent transcripts', () => {
   });
 
   // One resolved display name for both, so '' cannot diverge.
+  //
+  // 日本語
+  // 両方に同じ解決済みの表示名を使うので、空文字だけが一方に残ることはありません。
   it('keeps the runtime agent name and the transcript aligned for an empty label', async () => {
     await createProductionDispatch(transcriptConfig())('task', { label: '' });
     expect(created).toHaveLength(1);
@@ -5604,6 +6405,11 @@ describe('createProductionDispatch — subagent transcripts', () => {
   // A stall retry is ONE `agent()` call; an id per attempt would show two
   // agents, one with almost no tool calls, which a coverage gate reads as an
   // agent that did nothing.
+  //
+  // 日本語
+  // 停滞による再試行は、一回の agent() 呼び出しの一部です。試行ごとに ID を付けると、
+  // 二つのエージェントとして表示され、一方はツールをほとんど呼びません。
+  // カバレッジ判定はこれを何もしなかったエージェントと読み取ります。
   it('appends a stall retry to the first attempt transcript', async () => {
     let attempt = 0;
     nextExecuteHook.value = async (emitter, signal) => {
@@ -5630,13 +6436,22 @@ describe('createProductionDispatch — subagent transcripts', () => {
     const names = transcriptNames();
     expect(names).toHaveLength(1);
     // One launch record, not one per attempt.
+    //
+    // 日本語
+    // 起動レコードは呼び出しごとに一件で、試行ごとには作りません。
     const records = recordsIn(names[0]!);
     expect(records.filter((r) => r['type'] === 'user')).toHaveLength(1);
     // Attempt 2 seeded an agent_retry marker before its own records.
+    //
+    // 日本語
+    // 二回目の試行は、自身の記録より先に agent_retry の印を追加しました。
     expect(records[1]!['type']).toBe('system');
     expect(records[1]!['subtype']).toBe('agent_retry');
     expect(records[1]!['systemPayload']).toEqual({ attempt: 2 });
     // A retry that did nothing would end the file at the marker.
+    //
+    // 日本語
+    // 再試行で何も行わなければ、その印でファイルが終わります。
     expect(records.map((r) => r['type'])).toEqual([
       'user',
       'system',
@@ -5669,6 +6484,10 @@ describe('createProductionDispatch — subagent transcripts', () => {
 
   // The journal has no `result` line for a thrown dispatch; the transcript
   // keeps what the agent was asked and how far it got.
+  //
+  // 日本語
+  // 例外になった実行には、ジャーナルに result の行がありません。
+  // 会話記録には、依頼内容とエージェントが到達したところまでが残ります。
   it('leaves a transcript for a dispatch that ends on a non-GOAL terminal', async () => {
     nextTerminateMode.value = 'MAX_TURNS';
     const dispatch = createProductionDispatch(transcriptConfig());

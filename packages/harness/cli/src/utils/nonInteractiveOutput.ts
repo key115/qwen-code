@@ -72,6 +72,8 @@ export function getHeadlessResultExitCode(msg: SDKMessage): number | undefined {
  * Sets `process.exitCode` based on a stream-json result message.
  * Centralises the exit-code derivation used in every stream-json consumer.
  */
+// stream-json の結果メッセージに基づいて `process.exitCode` を設定する。
+// stream-json の各利用側で共通となる終了コードの決定処理をまとめる。
 export function setStreamJsonResultExitCode(msg: SDKMessage): void {
   const exitCode = getHeadlessResultExitCode(msg);
   if (typeof exitCode === 'number') {

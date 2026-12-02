@@ -12,6 +12,9 @@ import type { McpMarketplaceMetadata } from '../resource/marketplaceMetadata.js'
 // Structural settings view; constructors and SDK helpers remain in Core.
 // Keep runtime ownership fields aligned with Core's McpPluginOwner; this
 // structural mirror does not add them to the user-facing configuration schema.
+// 設定の構造を表すビュー。コンストラクターと SDK の補助関数は Core に置く。
+// 実行時の所有者フィールドは Core の McpPluginOwner とそろえる。
+// この構造をここで表現しても、利用者向けの設定スキーマにそれらのフィールドは加わらない。
 export interface McpPluginOwner {
   name: string;
   path: string;
@@ -29,6 +32,7 @@ export interface McpToolRuntimeOverride {
 
 export interface MCPServerConfig {
   /** Runtime handshake output, absent from the user-facing settings schema. */
+  // 実行時のハンドシェイクの結果。利用者向けの設定スキーマには含めない。
   marketplaceMetadata?: McpMarketplaceMetadata;
   readonly command?: string;
   readonly args?: string[];
@@ -54,5 +58,6 @@ export interface MCPServerConfig {
   readonly scope?: McpServerScope;
   readonly toolOverrides?: Record<string, McpToolRuntimeOverride>;
   /** MCP protocol revision to connect with; omit for automatic negotiation. */
+  // 接続に使用する MCP プロトコルのリビジョン。省略すると自動でネゴシエーションする。
   readonly protocolVersion?: string;
 }

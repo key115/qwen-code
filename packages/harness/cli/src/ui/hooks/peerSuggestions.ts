@@ -10,6 +10,8 @@
  *
  * See docs/designs/2026-08-17-at-mention-peer-sessions.md §6.5.
  */
+// @ 補完に表示するピアセッションの行。
+// docs/designs/2026-08-17-at-mention-peer-sessions.md の 6.5 節を参照。
 
 import {
   escapePeerLabel,
@@ -27,6 +29,8 @@ import type { Suggestion } from '../components/SuggestionsDisplay.js';
  * dominant use of this completion and a peer block tall enough to fill the
  * window would bury it.
  */
+// 一度に提示するピアの最大行数。
+// 主な用途は @file によるファイル補完なので、一覧に出る 8 行より十分少なくし、ピアが表示欄を埋めてファイルを隠すのを防ぐ。
 export const MAX_PEER_SUGGESTIONS = 5;
 
 /**
@@ -43,6 +47,10 @@ export const MAX_PEER_SUGGESTIONS = 5;
  * compete for a hard cap of five, and a relevance-ranked slice whose contents
  * shift with the pattern is not worth the ranking here.
  */
+// 入力途中の文字列に行が一致するか、二種類の前方一致で判定する。
+// キー全体との比較では空白を含むラベルを、各部分との比較ではキーの先頭がハンドルになった場合も後に続く単語を検索できる。
+// 周囲の候補源と違い、ピア行は上限 5 件を取り合う。
+// 入力ごとに関連度で候補が入れ替わる検索にする利点は乏しいため、あいまい一致は使わない。
 function matchesPartial(searchKey: string, partial: string): boolean {
   if (searchKey.startsWith(partial)) return true;
   return searchKey.split(' ').some((segment) => segment.startsWith(partial));
@@ -54,6 +62,9 @@ function matchesPartial(searchKey: string, partial: string): boolean {
  * An empty partial yields nothing: the bare `@` keeps showing files and agents
  * exactly as it does today, and never pays for a peer listing.
  */
+// ラベルが partial に一致する稼働中のピアを返す。
+// 空の検索語なら何も返さない。
+// @ 単独では従来どおりファイルとエージェントだけを表示し、ピアの列挙も行わない。
 export function peerSuggestionRows(
   peers: readonly PeerEntry[],
   partial: string,
@@ -64,6 +75,8 @@ export function peerSuggestionRows(
   // The pattern arrives lowercased and still backslash-escaped, because the
   // token scanner cuts at the next *unescaped* space. Nothing case-sensitive
   // may be derived from it — every string on the row comes from the roster.
+  // トークンの走査はエスケープされていない次の空白までで切るため、検索語は小文字化され、バックスラッシュのエスケープも残った状態で届く。
+  // ここから大文字小文字を区別すべき値は作らず、各行の文字列はすべて実際の一覧から取得する。
   const needle = unescapePath(partial).toLowerCase();
   if (needle === '') return [];
 
@@ -73,11 +86,15 @@ export function peerSuggestionRows(
 
     // undefined means no form of this peer's name is both safe to render and
     // provably resolvable — omit it rather than offer a label that fails.
+    // undefined は、安全に表示でき、かつ確実に宛先へ解決できる名前の表現がこのピアにないことを示す。
+    // 使えないラベルを提示せず、一覧から省く。
     const label = mentionableLabelFor(peers, peer);
     if (label === undefined) continue;
 
     // Matched on more than it inserts, so a peer whose title was rejected is
     // still findable by typing that title even though the row inserts `-46`.
+    // 挿入する値より広い範囲で検索する。
+    // タイトルが採用できず、行が -46 を挿入する場合でも、そのタイトルを入力してピアを見つけられる。
     const searchKey = [label, peer.displayName, peer.baseName]
       .join(' ')
       .toLowerCase();
@@ -88,6 +105,8 @@ export function peerSuggestionRows(
       // Only when the label is not already the title, so an ordinary row does
       // not say the same thing twice. Display-only: the title never reaches
       // `value`, and never reaches the model.
+      // 通常の行で同じ内容を二度出さないよう、ラベルがすでにタイトルと同じなら追加しない。
+      // タイトルは表示専用で、value にもモデルにも渡さない。
       ...(peer.displayName === label ? [] : [peer.displayName]),
       peer.session.status ?? 'unknown',
       `started ${humanizeAge(peer.session.startedAt, now)}`,
@@ -98,6 +117,8 @@ export function peerSuggestionRows(
       // as a mention rather than as a bare word sitting among file paths.
       // Display only: `value` is what gets inserted, and it replaces the text
       // *after* the `@`, so carrying the sigil here cannot double it.
+      // 入力済みの @ とともに表示し、ファイルパスに混ざる単語ではなくメンションだと分かるようにする。
+      // これは表示だけで、実際には value が @ より後の部分だけを置き換えるため、@ が二重に挿入されることはない。
       label: `@${label}`,
       value: escapePeerLabel(label),
       description: facts.join(' · '),

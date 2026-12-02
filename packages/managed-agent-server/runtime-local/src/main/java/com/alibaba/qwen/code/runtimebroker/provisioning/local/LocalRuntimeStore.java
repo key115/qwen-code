@@ -38,7 +38,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.ReentrantLock;
 
-/** Private local-disk authority; its records never contain worker credentials. */
+/** Private local-disk authority; its records never contain worker credentials. （ローカルディスク上の非公開の管理元。そのレコードにワーカーの認証情報を含めない。） */
 final class LocalRuntimeStore {
     private static final int RECORD_LIMIT = 64 * 1024;
     private static final Map<Path, ReentrantLock> LOCKS = new ConcurrentHashMap<>();
@@ -86,7 +86,7 @@ final class LocalRuntimeStore {
             }
         }
 
-        /** Malformed or unreadable identity fails closed into one operator-facing error. */
+        /** Malformed or unreadable identity fails closed into one operator-facing error. （識別情報が不正な形式または読み取り不能な場合は処理を拒否し、運用者向けの単一のエラーを返す。） */
         static IllegalStateException identityUnavailable(Throwable cause) {
             return new IllegalStateException("Trusted Linux host/boot identity is unavailable"
                     + " (/etc/machine-id, /proc/sys/kernel/random/boot_id,"
@@ -207,6 +207,9 @@ final class LocalRuntimeStore {
                     syncDirectory(this.directory.getParent());
                 } catch (FileAlreadyExistsException ignored) {
                     // A second Broker initialized the directory; validate it below.
+                    //
+                    // 日本語
+                    // 別の Broker が先にディレクトリを初期化した。以下で検証する。
                 }
             }
             validate(this.directory, true);
@@ -247,6 +250,9 @@ final class LocalRuntimeStore {
                     createdLock = true;
                 } catch (FileAlreadyExistsException ignored) {
                     // Another Broker created the permanent lock inode.
+                    //
+                    // 日本語
+                    // 別の Broker が永続ロック用の inode を作成した。
                 }
             }
             validate(lockPath, false);
@@ -390,6 +396,9 @@ final class LocalRuntimeStore {
             ByteBuffer bytes = ByteBuffer.allocate(RECORD_LIMIT + 1);
             while (bytes.hasRemaining() && channel.read(bytes) != -1) {
                 // Read no more than the bounded record even if the file grows.
+                //
+                // 日本語
+                // 読み取り中にファイルが増えても、レコードの上限を超えて読み込まない。
             }
             if (bytes.position() > RECORD_LIMIT) {
                 throw new IOException("Recovery record exceeds its size limit");

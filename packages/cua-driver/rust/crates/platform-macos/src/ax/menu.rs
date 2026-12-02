@@ -264,6 +264,8 @@ pub(crate) fn track(pid: i32) -> anyhow::Result<Arc<MenuMonitor>> {
 }
 
 /// Returns a retained live menu; the caller owns its release.
+///
+/// 現在のメニューを参照保持した状態で返す。解放は呼び出し元が行う。
 pub(super) unsafe fn copy_current(pid: i32) -> Option<AXUIElementRef> {
     let monitor = registry().lock().ok()?.get(&pid)?.upgrade()?;
     if !monitor.is_current() {

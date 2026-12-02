@@ -58,6 +58,8 @@ class ManagedShellProtocolTest {
     void acceptsAMismatchedIdNoLonger() {
         // The coercion the validator once silently allowed: the answer
         // names a stranger operation and still parses everywhere else.
+        // かつて検証器が黙って許していた型変換。応答は無関係な操作を指すが、ほかの箇所ではそのまま解析
+        // できる。
         Map<String, Object> evidence = new java.util.LinkedHashMap<>();
         evidence.put("exitCode", 0);
         evidence.put("exitSignal", null);

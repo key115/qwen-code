@@ -17,6 +17,24 @@
 //! N clients run concurrently. (SSE streaming + transport-level session headers
 //! are a follow-up; tool calls are request/response, so `application/json`
 //! suffices.) Loopback-only — a local automation surface, not a public endpoint.
+//!
+//! デーモン用の Streamable HTTP MCP トランスポート（trycua/cua#1799）。
+//!
+//! 標準入出力では `qwen-cua-driver mcp` の1プロセスが一本のパイプに対応するため、
+//! 同じクライアントが複数のサブエージェントからツールを呼んでもすべて順番に
+//! 実行される。デーモン自体はすでに接続ごとに一つのタスクを持ち、並行実行できる。
+//! この HTTP フロントエンドでは各エージェントが共通のデーモンに自分の接続を開ける。
+//! 各接続内は FIFO 順で一つのエージェントの呼び出し順を守り、別々の接続は並列に
+//! 動かす。`(pid, window_id)` ごとの要素キャッシュとセッションごとのカーソルにより、
+//! 異なる接続による同時操作は衝突しない（この PR でのセッション識別の対応を参照）。
+//!
+//! 最小限の HTTP/1.1 を手書きで実装した。デーモンの UDS の行単位プロトコルと同じく、
+//! 新しい依存は追加しない。JSON-RPC 本文を付けた `POST` を共通の MCP ハンドラー
+//! （`cua_driver_core::server::handle_request`）で処理し、`application/json` の JSON-RPC 応答を
+//! 返す。TCP 接続ごとに別のタスクを持つので N 個のクライアントを並行処理できる。
+//! SSE ストリーミングやトランスポート単位のセッションヘッダーは今後の対応であり、
+//! ツール呼び出しは要求と応答の組なので `application/json` で足りる。ループバックだけ
+//! で受け付けるローカルの自動操作用インターフェースであり、公開エンドポイントではない。
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -33,6 +51,10 @@ const MCP_HTTP_TOKEN_ENV: &str = "CUA_DRIVER_RS_MCP_HTTP_TOKEN";
 
 /// Resolve the configured HTTP MCP port: `CUA_DRIVER_RS_MCP_HTTP_PORT` (> 0), or
 /// `None` (disabled — the daemon spawns the listener only when this is set).
+///
+/// 設定された HTTP MCP ポートを解決する。正の `CUA_DRIVER_RS_MCP_HTTP_PORT` が
+/// あればそれを使い、なければ `None`（無効）とする。デーモンが
+/// リスナーを起動するのは、この設定があるときだけである。
 pub fn configured_port() -> anyhow::Result<Option<u16>> {
     configured_port_from(std::env::var_os("CUA_DRIVER_RS_MCP_HTTP_PORT"))
 }
@@ -54,6 +76,9 @@ fn configured_port_from(value: Option<std::ffi::OsString>) -> anyhow::Result<Opt
 }
 
 /// Spawn the HTTP MCP listener bound to `127.0.0.1:port` (loopback only).
+///
+/// `127.0.0.1:port` にバインドした HTTP MCP リスナーを
+/// 起動する。ループバックでのみ接続を受け付ける。
 pub fn spawn(sdk: Arc<crate::sdk_adapter::SdkAdapter>, port: u16) -> anyhow::Result<()> {
     let token = Arc::<str>::from(configured_auth_token().map_err(anyhow::Error::msg)?);
     tokio::spawn(async move {
@@ -88,6 +113,10 @@ pub fn spawn(sdk: Arc<crate::sdk_adapter::SdkAdapter>, port: u16) -> anyhow::Res
 /// Handle one TCP connection: a keep-alive loop of HTTP requests. Requests on a
 /// single connection stay FIFO-ordered (so one agent's ordered calls are safe);
 /// parallelism comes from DISTINCT connections, each its own task.
+///
+/// 一つの TCP 接続で、キープアライブの HTTP 要求を繰り返し処理する。同一接続の
+/// 要求は FIFO 順を保つため、同じエージェントの順序に依存する呼び出しを
+/// 安全に扱える。別の接続には独立のタスクがあり、接続間で並列に実行できる。
 async fn serve_conn(
     mut stream: TcpStream,
     sdk: Arc<crate::sdk_adapter::SdkAdapter>,
@@ -110,6 +139,7 @@ async fn serve_conn(
     loop {
         let Some(req) = read_http_request(&mut stream, &token).await? else {
             return Ok(()); // clean EOF
+                           // 正常な EOF。
         };
         let keep_alive = req.keep_alive;
         if req.has_origin {
@@ -143,12 +173,16 @@ async fn serve_conn(
                     write_http(&mut stream, 200, resp_json.as_bytes(), keep_alive).await?
                 }
                 // Notification (no id): MCP wants 202 Accepted, no body.
+                // ID を持たない通知には、MCP の要件どおり本文なしの 202 Accepted を返す。
                 None => write_http(&mut stream, 202, b"", keep_alive).await?,
             }
         }
         // Honor the client's Connection: close (and HTTP/1.0 default) — close the
         // connection so a client reading until EOF doesn't hang. Parallelism comes
         // from distinct connections regardless of keep-alive.
+        // クライアントの Connection: close と、HTTP/1.0 では既定で接続を
+        // 閉じるという規約に従う。EOF まで読み取るクライアントが待ち続けないよう接続を
+        // 閉じる。キープアライブの有無にかかわらず、並列実行は別々の接続で実現する。
         if !keep_alive {
             return Ok(());
         }
@@ -158,6 +192,10 @@ async fn serve_conn(
 /// Parse a JSON-RPC request body and dispatch via the shared MCP handler. Returns
 /// `Some(json)` for a request, or `None` for a notification (no `id`). Applies the
 /// caller-declared `session` identity so HTTP behaves identically to stdio.
+///
+/// JSON-RPC の要求本文を解析して共通 MCP ハンドラーに渡す。要求なら `Some(json)`、
+/// `id` のない通知なら `None` を返す。HTTP が標準入出力経由と同じように
+/// 振る舞うよう、呼び出し元の宣言した `session` の識別情報を適用する。
 async fn dispatch(
     body: &[u8],
     sdk: &Arc<crate::sdk_adapter::SdkAdapter>,
@@ -215,6 +253,10 @@ fn serialize(resp: &Response) -> String {
 /// recording key) — the HTTP-side equivalent of
 /// `serve.rs::apply_session_identity`. Runtime-private idle-TTL activity is
 /// refreshed later at the authorized registry boundary.
+///
+/// 明示的な `session` 引数を、セッション別の設定や記録に使う `_session_id` にも反映する。
+/// HTTP 側での `serve.rs::apply_session_identity` に相当する処理である。ランタイム内部の
+/// アイドル TTL 用の活動時刻は、後で承認済みレジストリの境界に達してから更新する。
 fn apply_session_identity(req: &mut Request, transport_session: &str) {
     let Some(params) = req.params.as_mut() else {
         return;
@@ -239,21 +281,31 @@ fn apply_session_identity(req: &mut Request, transport_session: &str) {
 }
 
 /// One parsed HTTP/1.1 request.
+///
+/// 解析済みの HTTP/1.1 要求1件。
 struct HttpRequest {
     method: String,
     #[allow(dead_code)]
     path: String,
     body: Vec<u8>,
     /// Browser requests carry Origin; native MCP clients normally do not.
+    ///
+    /// ブラウザーの要求は Origin を含む。ネイティブ MCP クライアントは通常これを送らない。
     has_origin: bool,
     /// Whether to keep the connection open after responding (HTTP/1.1 default;
     /// false if the client sent `Connection: close` or spoke HTTP/1.0).
+    ///
+    /// 応答後も接続を維持するか。HTTP/1.1 の既定は維持で、クライアントが
+    /// `Connection: close` を送ったときや HTTP/1.0 の場合は偽となる。
     keep_alive: bool,
     authorized: bool,
 }
 
 /// Read one HTTP/1.1 request, or `None` on clean EOF. Minimal: request line +
 /// headers until CRLFCRLF, then `Content-Length` bytes.
+///
+/// HTTP/1.1 の要求を一つ読み取る。正常な EOF なら `None` を返す。要求行とヘッダーを
+/// CRLFCRLF まで読み、次に `Content-Length` で指定されたバイト数を読む最小限の実装。
 async fn read_http_request(
     stream: &mut TcpStream,
     token: &str,
@@ -264,6 +316,7 @@ async fn read_http_request(
         let n = stream.read(&mut byte).await?;
         if n == 0 {
             return Ok(None); // EOF — peer closed
+                             // 相手側が接続を閉じたことによる EOF。
         }
         head.push(byte[0]);
         if head.ends_with(b"\r\n\r\n") {
@@ -283,6 +336,7 @@ async fn read_http_request(
     let mut content_length = 0usize;
     let mut has_origin = false;
     let mut keep_alive = version.eq_ignore_ascii_case("HTTP/1.1"); // 1.1 defaults to keep-alive
+                                                                   // HTTP/1.1 は既定で接続を維持する。
     let mut authorized = false;
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {

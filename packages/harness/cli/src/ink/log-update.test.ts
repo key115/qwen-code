@@ -224,6 +224,8 @@ describe('LogUpdate main-screen scrollback protocol', () => {
 
         // Keep rendering after the shortened logical frame. Its committed
         // prefix still lives in scrollback, not at the top of the viewport.
+        // 論理フレームを短くした後も描画を続ける。
+        // 既に確定した先頭部分はスクロール履歴にあり、表示領域の先頭にはない。
         const continuedLines = [
           ...history,
           'Write(index.html) done',
@@ -250,6 +252,8 @@ describe('LogUpdate main-screen scrollback protocol', () => {
 
         // Grow past a full viewport again. The logical and physical cursors
         // must stay aligned when the shortened frame resumes normal scrolling.
+        // 再び表示領域全体を超えるまで伸ばす。
+        // 短くしたフレームから通常のスクロールに戻る時も、論理カーソルと物理カーソルが一致しなければならない。
         const grownLines = [
           'UPDATED_HEADER', ...history.slice(1),
           ...Array.from({ length: 40 }, (_, i) => `REPLY_LINE_${i}`),
@@ -265,6 +269,7 @@ describe('LogUpdate main-screen scrollback protocol', () => {
         expect(lines.slice(-41)).toEqual(grownLines.slice(-41));
 
         // An explicit transcript replacement still clears the old transcript.
+        // 明示的に記録を置き換える場合は、従来どおり以前の記録を消去する。
         const replacementLines = ['NEW_SESSION', 'input'];
         const replacement = frame({
           ...options, height: replacementLines.length, lines: replacementLines,

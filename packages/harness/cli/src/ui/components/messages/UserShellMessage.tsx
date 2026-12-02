@@ -25,6 +25,7 @@ export const UserShellMessage: React.FC<UserShellMessageProps> = ({
   const useBackgroundColor = config.getUseBackgroundColor();
 
   // Remove leading '!' if present, as App.tsx adds it for the processor.
+  // 処理用に App.tsx が付けた先頭の ! があれば取り除く。
   const commandToDisplay = text.startsWith('!') ? text.substring(1) : text;
 
   return (

@@ -16,7 +16,7 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Import;
 
-/** Opt-in native journal callbacks; each operation retains its writer-credential check. */
+/** Opt-in native journal callbacks; each operation retains its writer-credential check. （明示的に有効化するネイティブのジャーナルコールバック。各操作では書き手の認証情報を引き続き検証する。） */
 @Configuration(proxyBeanMethods = false)
 @Import({ManagedSessionStoreController.class, ManagedMemorySessionController.class, ManagedSideQueryStoreController.class,
         ManagedAutomationSessionController.class, TenantContextArgumentResolver.class,

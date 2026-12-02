@@ -18,6 +18,8 @@ type Output = {
 // Single-pass measurement: computes both width and height in one
 // iteration instead of two (widestLine + countVisualLines).
 // Uses indexOf to avoid array allocation from split('\n').
+// 幅と高さを一度の走査で求め、widestLine と countVisualLines で二度回るのを避ける。
+// indexOf で改行を探し、split による配列確保も避ける。
 function measureText(text: string, maxWidth: number): Output {
   if (text.length === 0) {
     return {
@@ -28,6 +30,8 @@ function measureText(text: string, maxWidth: number): Output {
 
   // Infinite or non-positive width means no wrapping — each line is one visual line.
   // Must check before the loop since Math.ceil(w / Infinity) = 0.
+  // 幅が無限または 0 以下なら折り返さず、各行がそのまま表示上の 1 行になる。
+  // Math.ceil(w / Infinity) は 0 になるので、ループ前に確認する。
   const noWrap = maxWidth <= 0 || !Number.isFinite(maxWidth);
 
   let height = 0;

@@ -2,7 +2,7 @@ package com.alibaba.qwen.code.managedagent.contracts.persistence;
 
 import com.alibaba.qwen.code.runtimebroker.schema.ManagedIdentityRefs;
 
-/** Operator metadata only; registration does not attest or mount storage. */
+/** Operator metadata only; registration does not attest or mount storage. （運用者向けのメタデータ。登録時にストレージを検証したりマウントしたりすることはない。） */
 public record ExternalStorageRegistration(ExternalStorageIdentity identity, StorageAlias alias) {
     public ExternalStorageRegistration {
         if (identity == null || alias == null) {
@@ -15,6 +15,9 @@ public record ExternalStorageRegistration(ExternalStorageIdentity identity, Stor
          * The largest integer both sides of the wire represent exactly (2^53-1):
          * above it a JSON number may round, so a revision would stop identifying
          * one registration.
+         *
+         * 日本語
+         * 通信の両端が正確に表現できる最大の整数（2^53-1）。これを超えると JSON の数値が丸められ、リビジョンで登録を一意に識別できなくなる。
          */
         public static final long MAX_REGISTRATION_REVISION = 9_007_199_254_740_991L;
 
@@ -29,6 +32,9 @@ public record ExternalStorageRegistration(ExternalStorageIdentity identity, Stor
 
         public String ownerKey() {
             // A revision must never create a second owner for the same provider storage.
+            //
+            // 日本語
+            // リビジョンを更新しても、同じプロバイダーのストレージに別の所有者が生じてはならない。
             return ManagedIdentityRefs.ref(ManagedIdentityRefs.PHYSICAL_REF_BYTES,
                     "external-storage/1", providerId, physicalKey);
         }

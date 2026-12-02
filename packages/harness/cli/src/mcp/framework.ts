@@ -6,6 +6,7 @@
  */
 
 // Process-level MCP helpers shared by AppFramework and its product subclass.
+// AppFramework と製品側の派生クラスが共有する、プロセス単位の MCP 補助関数。
 
 import { realpathSync } from 'node:fs';
 import { dirname } from 'node:path';
@@ -57,6 +58,7 @@ export function createMcpManagerSettings(
 }
 
 /** Pool key for a user-level server: the realpath'd user settings file + name. */
+// ユーザー単位のサーバーのプールキー。実パスに解決したユーザー設定ファイルと名前を組み合わせる。
 export function userMcpServerKey(name: string): McpServerKey {
   const settingsPath = realpathOrSelf(Storage.getGlobalSettingsPath());
   return mcpServerKey(fileMcpSourceId(settingsPath), name);
@@ -68,6 +70,10 @@ export function userMcpServerKey(name: string): McpServerKey {
  * a process or socket. A server enabled later is picked up by the session that
  * registers it.
  */
+// プロセスのためにプールが接続を維持するユーザー単位のサーバー。
+// `disabled` のサーバーはセッションが使わず、接続するとプロセスやソケットを
+// 消費するだけなので除外する。後で有効になったサーバーは、それを登録するセッションが
+// 取得する。
 export function collectUserMcpRegistrations(
   settings: LoadedSettings,
 ): McpServerRegistration[] {
@@ -99,6 +105,17 @@ export function collectUserMcpRegistrations(
  * what makes those plugins available at all. Throws when plugins cannot be
  * loaded.
  */
+// ユーザー単位で有効なプラグインの MCP サーバーを、
+// `SessionMcpManager.startPlugin` と同じ `pluginMcpRegistrations` で
+// 組み立てる。後から同じプラグインを同じ設定で
+// 読むセッションはプールの接続を共用し、設定が違えば別の接続を持つ。
+// `userSettings` にはユーザースコープだけを入れる。
+// プロジェクト単位のプラグインやインストールは、それを読み込んだセッションが扱う。
+// `skipAdditionalPlugins` が
+// 「このプロセスにはまだ識別情報がない」と示さない限り、製品（企業向け）プラグインも含む。
+// 読み込み自体がサインインを開始することはない。`factory` はそれらを
+// 提供する製品のプラグインマネージャーのファクトリー。読み込めなければ例外を
+// 投げる。
 export interface UserPluginLoadOptions {
   readonly factory?: PluginManagerFactory;
   readonly skipAdditionalPlugins?: boolean;
@@ -132,6 +149,10 @@ export async function collectUserPluginMcpRegistrations(
  * loaded — a caller syncing the pool must then skip the sync, or the plugin
  * servers would be released as if they had been removed.
  */
+// デーモンがユーザー単位で接続を維持する全サーバー。ユーザー設定のサーバーと、
+// ユーザー単位のプラグインの MCP サーバーを含む。プラグインを読み込め
+// なかった場合は undefined。この場合はプールの同期を見送り、
+// プラグインが削除されたと誤認して接続を解放しないようにする。
 export async function collectDaemonUserMcpRegistrations(
   userSettings: LoadedSettings,
   options: UserPluginLoadOptions = {},

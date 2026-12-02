@@ -15,10 +15,15 @@ import org.springframework.stereotype.Service;
  * surface), the creator actor is derived from the Session row, and the
  * mutations delegate to {@link ManagedAutomationService} with the bound
  * Session forced as the target. The public actor-scoped routes are untouched.
+ *
+ * 内部の Session 単位の自動処理経路向けのサービス。内部 API にはユーザープリンシパルがないため、
+ * 書き込み主体のバインディングで対象 Session を認可し、Session 行から作成者を操作主体として
+ * 求める。変更は対象をその Session に固定して ManagedAutomationService に委譲する。
+ * 公開の操作主体単位の経路には影響しない。
  */
 @Service
 public class ManagedAutomationSessionService {
-    /** Covers the per-Session capacity (32) in one page for the internal list. */
+    /** Covers the per-Session capacity (32) in one page for the internal list. （内部一覧で Session ごとの上限（32件）を1ページに収める。） */
     private static final int SESSION_PAGE_LIMIT = 100;
 
     private final ManagedSessionStore sessions;
@@ -43,6 +48,7 @@ public class ManagedAutomationSessionService {
         }
         // The internal route's target is always the bound Session, never a
         // caller-chosen one.
+        // 内部経路の対象は常にバインディングに定められた Session で、呼び出し元には選ばせない。
         AutomationDefinitionRequest scoped = new AutomationDefinitionRequest(
                 sessionId, definition.goal(), definition.cron(),
                 definition.timezone(), definition.prompt(),

@@ -57,7 +57,7 @@ const DASHSCOPE = 'https://dashscope.aliyuncs.com/compatible-mode/v1';
 const GATEWAY = 'https://gateway.test/v1';
 const IMAGE = { imageOnly: true, supportsImageGeneration: true };
 
-/** The install writes process.env directly; afterEach unstubs these keys. */
+/** The install writes process.env directly; afterEach unstubs these keys. （インストール処理が process.env へ直接書き込むため、afterEach でこれらのキーのスタブを解除します。） */
 function preserveEnv(...keys: string[]) {
   for (const key of keys) vi.stubEnv(key, process.env[key]);
 }
@@ -72,7 +72,7 @@ function makePlan(
   };
 }
 
-/** A plan carrying one modelProviders patch (openai, prepend-and-remove-owned). */
+/** A plan carrying one modelProviders patch (openai, prepend-and-remove-owned). （modelProviders に対するパッチ1件（openai、先頭に追加して管理対象を除去）を持つ計画です。） */
 function modelsPlan(
   models: ModelConfig[],
   patch: Partial<ProviderModelProvidersPatch> = {},
@@ -91,7 +91,7 @@ function modelsPlan(
   });
 }
 
-/** A custom-provider plan (media endpoint by default); `existing` is the reconnect's list. */
+/** A custom-provider plan (media endpoint by default); `existing` is the reconnect's list. （カスタムプロバイダーの計画です。既定はメディア用エンドポイントで、`existing` は再接続に使う一覧です。） */
 const customPlan = (
   inputs: Partial<ProviderSetupInputs> & Pick<ProviderSetupInputs, 'modelIds'>,
   existing?: Parameters<typeof buildInstallPlan>[2],
@@ -102,7 +102,7 @@ const customPlan = (
     existing,
   );
 
-/** A MiniMax preset plan, at the international endpoint by default. */
+/** A MiniMax preset plan, at the international endpoint by default. （MiniMax プリセットの計画です。既定は国際版のエンドポイントです。） */
 const minimaxPlan = (
   modelIds: string[],
   inputs: Partial<ProviderSetupInputs> = {},
@@ -120,7 +120,7 @@ const minimaxModel = (
   extra: Partial<ModelConfig> = {},
 ) => ({ id, name, baseUrl: MINIMAX, envKey: 'MINIMAX_API_KEY', ...extra });
 
-/** qwen3-asr-flash already installed as a voice model at the first endpoint. */
+/** qwen3-asr-flash already installed as a voice model at the first endpoint. （最初のエンドポイントに、音声モデルとして qwen3-asr-flash をすでにインストール済みです。） */
 const firstVoice = (): ModelConfig => ({
   id: 'qwen3-asr-flash',
   baseUrl: 'https://first.example/v1',
@@ -128,7 +128,7 @@ const firstVoice = (): ModelConfig => ({
   envKey: 'FIRST',
 });
 
-/** Connects qwen3-asr-flash at `baseUrl` with a throwaway key. */
+/** Connects qwen3-asr-flash at `baseUrl` with a throwaway key. （テスト用の使い捨てのキーで、`baseUrl` の qwen3-asr-flash に接続します。） */
 const asrPlan = (
   baseUrl: string,
   advancedConfig?: ProviderSetupInputs['advancedConfig'],
@@ -148,7 +148,7 @@ const rejecting = (message: string) =>
     throw new Error(message);
   });
 
-/** Applies `plan` to `settings` (a fresh adapter by default). */
+/** Applies `plan` to `settings` (a fresh adapter by default). （`plan` を `settings` に適用します。既定では新しいアダプターを使います。） */
 const apply = (
   plan: ProviderInstallPlan,
   settings: ProviderSettingsAdapter = createAdapter(),
@@ -164,7 +164,7 @@ const rejectsPurpose = (
     step: 'modelPurpose',
   });
 
-/** Applies `plan` with a refreshAuth rejecting `message`; asserts the rethrow. */
+/** Applies `plan` with a refreshAuth rejecting `message`; asserts the rethrow. （`message` で失敗する refreshAuth を使って `plan` を適用し、例外が再送出されることを検証します。） */
 const failRefresh = (
   plan: ProviderInstallPlan,
   settings: Adapter,
@@ -181,7 +181,7 @@ function expectNothingWritten(adapter: Adapter) {
   expect(adapter.persist).not.toHaveBeenCalled();
 }
 
-/** One setValue assertion per `key: value` entry. */
+/** One setValue assertion per `key: value` entry. （`key: value` の各項目で、setValue の呼び出しを1件ずつ検証します。） */
 function expectSet(adapter: Adapter, values: Record<string, unknown>) {
   for (const [key, value] of Object.entries(values))
     expect(adapter.setValue).toHaveBeenCalledWith(key, value);
@@ -202,7 +202,7 @@ async function expectMerged(
   expectSet(adapter, { 'modelProviders.openai': merged });
 }
 
-/** Installs `models` on the Responses route while OpenAI `current` is selected at the gateway. */
+/** Installs `models` on the Responses route while OpenAI `current` is selected at the gateway. （ゲートウェイで OpenAI の `current` を選択した状態で、Responses 経路に `models` をインストールします。） */
 async function installResponses(
   providers: ModelProvidersConfig,
   current: string,
@@ -227,7 +227,7 @@ async function installResponses(
   return { adapter, syncAuthState };
 }
 
-/** Settings holding an OpenAI-routed `idealab` bucket with an invalid `wireApi`. */
+/** Settings holding an OpenAI-routed `idealab` bucket with an invalid `wireApi`. （OpenAI に振り分ける `idealab` の設定グループが、不正な `wireApi` を持つ設定です。） */
 const idealabAdapter = (
   providers: ModelProvidersConfig = {},
   values: Record<string, unknown> = {},
@@ -466,6 +466,9 @@ describe('applyProviderInstallPlan', () => {
     preserveEnv(envKey);
     await apply(plan, adapter, { refreshAuth });
     // A service-role reconnect must not re-point the chat session.
+    //
+    // 日本語
+    // サービス専用の役割で再接続しても、チャットセッションの接続先を変えてはいけません。
     expectNotSet(adapter, 'security.auth.selectedType', 'model.name');
     expect(refreshAuth).not.toHaveBeenCalled();
   });
@@ -611,6 +614,11 @@ describe('applyProviderInstallPlan', () => {
       // The other purpose's owned model lives in a user-named bucket that only
       // resolves to the same protocol. The install rewrites only
       // `modelProviders.openai`, so nothing can drop it: no guard may fire.
+      //
+      // 日本語
+      // 別用途の管理対象モデルは、同じプロトコルに解決されるだけのユーザー指定の設定グループにあります。
+      // インストールが書き換えるのは `modelProviders.openai` だけなので、
+      // そのモデルは外れず、保護の判定も発動してはいけません。
       const sibling =
         installs === 'conversation'
           ? minimaxModel('image-01', '[MiniMax] service', IMAGE)
@@ -639,6 +647,11 @@ describe('applyProviderInstallPlan', () => {
     // Unlike the removal guards, the purpose-change guard stays route-aware:
     // the legacy-bucket cleanup deletes an identity match from any bucket on
     // the Responses route, so replacing an image model there is a real removal.
+    //
+    // 日本語
+    // 用途変更を防ぐ判定では、削除を防ぐ判定と異なり、経路を区別します。
+    // 旧設定グループの整理では、Responses 経路上のどのグループからも識別情報が一致したモデルを除くため、
+    // そこで画像モデルを置き換える場合は実際に削除が発生します。
     const existing: ModelProvidersConfig = {
       myrouter: [{ id: 'main', baseUrl: MEDIA, imageOnly: true }],
       openai: [],
@@ -801,6 +814,10 @@ describe('applyProviderInstallPlan', () => {
     const adapter = createAdapter();
     // CI sets NODE_OPTIONS (e.g. --max-old-space-size): snapshot it to assert
     // the rejected plan left it UNCHANGED rather than assuming it's unset.
+    //
+    // 日本語
+    // CI は NODE_OPTIONS（例 --max-old-space-size）を設定します。未設定と思い込まずに値を控え、
+    // 拒否された計画がその値を変えなかったことを検証します。
     const originalNodeOptions = process.env['NODE_OPTIONS'];
     const plan = makePlan({ env: { NODE_OPTIONS: '--require /tmp/evil.js' } });
 
@@ -808,6 +825,9 @@ describe('applyProviderInstallPlan', () => {
       /reserved environment variable: NODE_OPTIONS/,
     );
     // The evil value must not leak into the live process.
+    //
+    // 日本語
+    // 不正な値が動作中のプロセスに入り込んではいけません。
     expect(process.env['NODE_OPTIONS']).toBe(originalNodeOptions);
     expect(process.env['NODE_OPTIONS']).not.toBe('--require /tmp/evil.js');
     expectNotSet(adapter, 'env.NODE_OPTIONS');
@@ -876,6 +896,10 @@ describe('applyProviderInstallPlan', () => {
       'model.name': 'new-model',
       // Id-only selection must clear any stale baseUrl disambiguator
       // (empty-string tombstone overrides a lower-scope value on merge).
+      //
+      // 日本語
+      // ID だけで選択する場合、区別用の古い baseUrl を消去します。
+      // 空文字列にすると、マージ時に優先順位の低いスコープの値を打ち消します。
       'model.baseUrl': '',
     });
     expect(adapter.persist).toHaveBeenCalled();
@@ -953,13 +977,25 @@ describe('applyProviderInstallPlan', () => {
     expectMerged(
       [
         // Same id, different baseUrl → preserved (different identity)
+        //
+        // 日本語
+        // ID が同じでも baseUrl が異なれば別のモデルなので維持します。
         { id: 'gpt-4o', baseUrl: 'https://proxy-a.example/v1' },
         // Same id+baseUrl as incoming → removed
+        //
+        // 日本語
+        // 追加する項目と ID と baseUrl の両方が同じなら除去します。
         { id: 'gpt-4o', baseUrl: 'https://api.openai.com/v1' },
         // Different id, same baseUrl as incoming → preserved
+        //
+        // 日本語
+        // baseUrl が同じでも ID が異なれば維持します。
         { id: 'gpt-3.5', baseUrl: 'https://api.openai.com/v1' },
       ],
       // ownsModel intentionally omitted — exercises isSameModelIdentity path
+      //
+      // 日本語
+      // 意図的に ownsModel を省略し、isSameModelIdentity の経路を検証します。
       modelsPlan([{ id: 'gpt-4o', baseUrl: 'https://api.openai.com/v1' }]),
       [
         { id: 'gpt-4o', baseUrl: 'https://api.openai.com/v1' },
@@ -1036,6 +1072,10 @@ describe('applyProviderInstallPlan', () => {
     );
     // The reinstall still persists the merged providers map — preserving the
     // selection must not silently skip the install itself.
+    //
+    // 日本語
+    // 再インストールでも、マージしたプロバイダーマップを保存します。
+    // 選択を維持するからといって、インストール自体を気付かれず省略してはいけません。
     expectSet(adapter, { 'modelProviders.openai': models });
     expectNotSet(adapter, 'model.name');
     expect(syncAuthState).not.toHaveBeenCalled();
@@ -1055,6 +1095,10 @@ describe('applyProviderInstallPlan', () => {
     );
     // The plan still offers the user's chosen model on the new route: keep it
     // over the plan's first model, but re-sync the live session onto the wire.
+    //
+    // 日本語
+    // 新しい経路でも計画にユーザーが選んだモデルが含まれます。
+    // 計画の先頭のモデルよりユーザーの指定を優先し、稼働中のセッションを新しい通信形式に同期し直します。
     expectNotSet(adapter, 'model.name');
     expect(syncAuthState).toHaveBeenCalledWith(
       AuthType.USE_OPENAI_RESPONSES,
@@ -1097,6 +1141,11 @@ describe('applyProviderInstallPlan', () => {
     // The pre-install wire resolution scans every modelProviders entry, so an
     // invalid `wireApi` in an unrelated bucket would throw ahead of the plan's own
     // error contract. A non-OpenAI plan never consults it.
+    //
+    // 日本語
+    // インストール前の通信形式の解決は modelProviders の全項目を走査するため、
+    // 関係のないグループに不正な `wireApi` があると、計画で定めたエラー処理より前に
+    // 例外を送出します。OpenAI 以外の計画はこの解決処理を使いません。
     const plan = modelsPlan(
       [{ id: 'm', envKey: 'ANTHROPIC_API_KEY' }],
       { authType: AuthType.USE_ANTHROPIC },
@@ -1113,6 +1162,11 @@ describe('applyProviderInstallPlan', () => {
     // The pre-install wire probe walks every bucket of the previous providers
     // map with the throwing resolver; an invalid `wireApi` in a bucket the plan
     // never touches must skip the probe, not refuse the install.
+    //
+    // 日本語
+    // インストール前の通信形式の調査は、以前のプロバイダーマップの全グループを
+    // 例外を送出する解決処理で走査します。計画が触れないグループに不正な `wireApi` がある場合は、
+    // 調査を飛ばし、インストール自体は拒否しません。
     const adapter = idealabAdapter({}, { 'model.name': 'q1' });
     const plan = modelsPlan(
       [{ id: 'q1', envKey: 'TEST_API_KEY', wireApi: 'responses' as const }],
@@ -1135,6 +1189,13 @@ describe('applyProviderInstallPlan', () => {
     // entry. An invalid `wireApi` in a bucket the plan never touches must not
     // refuse the install, least of all with a bare Error the daemon answers as
     // a 500 instead of the 400 `model_purpose_conflict`.
+    //
+    // 日本語
+    // 音声用途との衝突の確認では、インストール後のプロバイダーマップの全グループから
+    // レジストリを組み立て直します。レジストリのコンストラクターは、各項目を検証します。
+    // 計画が触れないグループに不正な `wireApi` があっても、インストールを拒否してはいけません。
+    // 特にデーモンが HTTP 500 として返す一般的な Error は避け、
+    // 用途の衝突には HTTP 400 の `model_purpose_conflict` を使う必要があります。
     const baseUrl = 'https://voice.example/v1';
     const adapter = idealabAdapter({
       openai: [
@@ -1158,6 +1219,11 @@ describe('applyProviderInstallPlan', () => {
     // Same map, but the plan reconnects the voice id at another endpoint: the
     // refusal must still be the `modelPurpose` ProviderInstallError the daemon
     // maps to `model_purpose_conflict`, not the registry's validation Error.
+    //
+    // 日本語
+    // 同じマップですが、計画は別のエンドポイントで音声モデルの ID に再接続します。
+    // 拒否時には、デーモンが `model_purpose_conflict` に変換する `modelPurpose` の ProviderInstallError を
+    // 引き続き返します。レジストリの検証 Error は返しません。
     const adapter = idealabAdapter({ openai: [firstVoice()] });
     const plan = asrPlan('https://second.example/v1', { purpose: 'voice' });
     await expect(apply(plan, adapter)).rejects.toMatchObject({
@@ -1196,6 +1262,12 @@ describe('applyProviderInstallPlan', () => {
     // install's version, so the reinstall retires the default route's one;
     // otherwise the next template change prompts a spurious update whose
     // accept path duplicates every model.
+    //
+    // 日本語
+    // 差分を確認するためにテンプレートから再生成しても、API 由来の印を付けたインストールの
+    // バージョンは再現できません。そのため再インストール時に既定経路の記録を取り除きます。
+    // そうしないと、次のテンプレート変更で不要な更新が提案され、
+    // 承認した場合にすべてのモデルが重複します。
     expectSet(adapter, { 'providerMetadata.test.version': undefined });
   });
 
@@ -1206,6 +1278,9 @@ describe('applyProviderInstallPlan', () => {
     const otherEnvKey = generateCustomEnvKey(AuthType.USE_OPENAI, otherBaseUrl);
     const other = { baseUrl: otherBaseUrl, envKey: otherEnvKey };
     // model-b at another baseUrl: keep both and select the one just installed.
+    //
+    // 日本語
+    // 別の baseUrl の model-b です。両方を維持し、いまインストールした方を選択します。
     const stored = () => [
       { id: 'model-b', name: 'model-b', ...other },
       { id: 'model-a', name: 'model-a', baseUrl, envKey },
@@ -1286,6 +1361,12 @@ describe('applyProviderInstallPlan', () => {
   // The catch path in applyProviderInstallPlan has three deliberate safety
   // nets, previously untested; these pin them down so a refactor that
   // "simplifies" the catch can't silently regress.
+  //
+  // 日本語
+  // ロールバックの安全策
+  // applyProviderInstallPlan の catch に意図して設けた3つの安全策には、テストがありませんでした。
+  // それらをここで検証し、catch を簡略化するリファクタリングで
+  // 気付かないうちに退行するのを防ぎます。
 
   it('restores runtime model providers when refreshAuth rejects after reloadModelProviders ran', async () => {
     const previousProviders = {
@@ -1305,6 +1386,10 @@ describe('applyProviderInstallPlan', () => {
 
     // Two reloads: the success-path one with the patched providers, then the
     // rollback one handing back the snapshot taken *before* any patch.
+    //
+    // 日本語
+    // 再読み込みは2回です。成功時の経路で変更後のプロバイダーを渡し、
+    // ロールバックでは変更を適用する前のスナップショットを渡し直します。
     expect(reloadModelProviders).toHaveBeenCalledTimes(2);
     expect(reloadModelProviders).toHaveBeenLastCalledWith(previousProviders);
   });
@@ -1321,6 +1406,10 @@ describe('applyProviderInstallPlan', () => {
 
     // A backup() throw inside the try must still reach the env rollback (before
     // the "backup inside try" fix it escaped uncaught and env vars leaked).
+    //
+    // 日本語
+    // try の内側で backup() が例外を送出しても、環境変数のロールバックに進む必要があります。
+    // backup を try の内側に移す前は、例外を捕捉できず、環境変数の変更が残りました。
     expect(process.env['TEST_API_KEY']).toBe('old-value');
   });
 
@@ -1336,6 +1425,10 @@ describe('applyProviderInstallPlan', () => {
 
     // restore() throwing must not mask the original error and must not skip
     // the env-var rollback loop that runs after it.
+    //
+    // 日本語
+    // restore() の例外で、元のエラーを隠したり、
+    // 後続の環境変数のロールバックループを飛ばしたりしてはいけません。
     expect(adapter.restore).toHaveBeenCalled();
     expect(process.env['TEST_API_KEY']).toBe('before-install');
   });
@@ -1350,15 +1443,23 @@ describe('applyProviderInstallPlan', () => {
     }).catch((err: unknown) => err);
 
     expect(caught).toBeInstanceOf(Error);
-    expect(caught).toBeInstanceOf(ProviderInstallError); // a class at runtime
+    expect(caught).toBeInstanceOf(ProviderInstallError); // a class at runtime（実行時にもクラスとして存在します。）
     const err = caught as ProviderInstallError & { cause?: Error };
     // Step + authType are structured properties; the user-facing message stays
     // the underlying error text.
+    //
+    // 日本語
+    // ステップと authType は構造化したプロパティです。
+    // ユーザーに表示するメッセージには元のエラーテキストをそのまま使います。
     expect(err.step).toBe('refreshAuth');
     expect(err.authType).toBe('openai');
     expect(err.message).toBe('endpoint unreachable');
     // Original error preserved via cause so callers matching on err.code
     // (NodeJS.ErrnoException) still work.
+    //
+    // 日本語
+    // 元のエラーを cause に保持します。
+    // これにより、err.code（NodeJS.ErrnoException）を照合する呼び出し元が引き続き動きます。
     expect(err.cause).toBeInstanceOf(Error);
     expect((err.cause as Error).message).toBe('endpoint unreachable');
   });
@@ -1372,6 +1473,9 @@ describe('applyProviderInstallPlan', () => {
     let reloadCalls = 0;
     const reloadModelProviders = vi.fn(() => {
       // The rollback-time reload (the second call) explodes.
+      //
+      // 日本語
+      // ロールバック時の再読み込み（2回目の呼び出し）が例外を送出します。
       if (++reloadCalls === 2) throw new Error('reload restore failed');
     });
     const plan = makePlan({ env: { TEST_API_KEY: 'during' } });
@@ -1382,6 +1486,10 @@ describe('applyProviderInstallPlan', () => {
 
     // The rethrow must still carry the original error, env vars must still
     // be rolled back, and the broken rollback reload must not mask anything.
+    //
+    // 日本語
+    // 再送出する例外には元のエラーを含め、環境変数もロールバックする必要があります。
+    // ロールバック時の再読み込みの失敗が、それらを覆い隠してはいけません。
     expect(reloadModelProviders).toHaveBeenCalledTimes(2);
     expect(process.env['TEST_API_KEY']).toBe('before');
   });

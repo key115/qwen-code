@@ -78,6 +78,7 @@ type LocalUserMessage = Parameters<
 >[0];
 
 /** Native sources owned by the existing executor, before session/UI conversion. */
+// セッション用または UI 用に変換する前の、既存の実行器が管理する元データ。
 export interface LocalTuiSessionSource {
   changeModel?: (config: Config, model: string) => Promise<boolean>;
   config: Config;
@@ -117,6 +118,8 @@ const LIVE: SessionMessageSource = {
 };
 
 /** Adapts the existing local TUI executor. It owns observations, never an input queue. */
+// 既存のローカル TUI 実行器を接続する。
+// 観測は担当するが、入力キューは管理しない。
 export class LocalTuiSessionAdapter implements LocalSessionHandle {
   private readonly messages = createSessionMessageChannel({
     pendingAssistantText: '',
@@ -526,6 +529,7 @@ export class LocalTuiSessionAdapter implements LocalSessionHandle {
   }
 
   /** Called after the TUI commits its latest state, not while React renders. */
+  // React の描画中ではなく、TUI の最新の状態がコミットされた後に呼ぶ。
   sync(titleChange?: { title: string; origin?: AiTitleOrigin }): void {
     if (this.released || this.ended) return;
     const source = this.source();
@@ -798,6 +802,8 @@ export class LocalTuiSessionAdapter implements LocalSessionHandle {
         this.readSource()?.config === this.config
       ) {
         // Read the executor: a returned input can be rejected, queued or running.
+        // 実行器を確認する。
+        // 返された入力は却下済み、待機中、実行中のいずれかになり得る。
         this.messages.applyEvent({
           type: 'status',
           activityStatus: this.getExecutionState().isResponding
@@ -1136,6 +1142,7 @@ export class LocalTuiSessionAdapter implements LocalSessionHandle {
       return Promise.reject(error);
     }
     // Native shortcut validation must throw before its fallback is chosen.
+    // ネイティブのショートカットの検証エラーは、代替処理が選ばれる前に例外として送出する必要がある。
     this.config.setPermissionMode(...args);
     const pending = source.runtime.handlePermissionModeChange(args[0]);
     this.sync();

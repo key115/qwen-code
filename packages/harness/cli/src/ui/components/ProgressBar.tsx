@@ -10,7 +10,7 @@ import { Box, Text } from 'ink';
 import { theme } from '../semantic-colors.js';
 
 interface ProgressBarProps {
-  value: number; // 0 to 100
+  value: number; // 0 to 100（進捗は0から100までの値。）
   width: number;
   warningThreshold?: number;
   label?: string;

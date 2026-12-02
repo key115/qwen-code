@@ -1,4 +1,6 @@
 //! Parity check for `replay_trajectory` error wording.
+//!
+//! `replay_trajectory` のエラー文言を参照実装と照合する。
 
 use std::io::{Read, Write};
 use std::time::{Duration, Instant};
@@ -41,6 +43,7 @@ fn main() {
     }
 
     // 1. Empty `dir` string (schema-layer required, but should also be checked at tool layer).
+    // 1. `dir` に空文字列を指定する。スキーマ上は必須で、ツール層でも検証する必要がある。
     let r1 = req(
         &mut pipe,
         r#"{"method":"call","name":"replay_trajectory","args":{"dir":""}}"#,
@@ -53,6 +56,7 @@ fn main() {
     println!("Empty-dir err OK");
 
     // 2. Nonexistent directory.
+    // 2. 存在しないディレクトリを指定する。
     let r2 = req(
         &mut pipe,
         r#"{"method":"call","name":"replay_trajectory","args":{"dir":"C:\\does\\not\\exist"}}"#,

@@ -58,6 +58,10 @@ describe('qwencloudStandardProvider', () => {
     );
     // Platform must be an explicit choice, never inferred from UI language,
     // and each option carries its own key-acquisition link.
+    //
+    // 日本語
+    // プラットフォームは UI の言語から推測せず、明示的に選択させます。
+    // 各選択肢に、それぞれのキー取得ページへのリンクを含めます。
     expect(options.every((o) => o.apiKeyUrl?.startsWith('https://'))).toBe(
       true,
     );
@@ -72,6 +76,10 @@ describe('qwencloudStandardProvider', () => {
     expect(QWENCLOUD_PROVIDERS).toContain(qwencloudStandardProvider);
     // Coding Plan is an Alibaba ModelStudio product, never a QwenCloud
     // access method, and the sub-menu is built from this filtered group.
+    //
+    // 日本語
+    // Coding Plan は Alibaba ModelStudio の製品であり、QwenCloud のアクセス方式には含めません。
+    // サブメニューは、この絞り込み済みのグループから組み立てます。
     expect(QWENCLOUD_PROVIDERS).not.toContain(codingPlanProvider);
   });
 
@@ -107,6 +115,9 @@ describe('qwencloudStandardProvider', () => {
     expect(validate('sk-abc123', QWENCLOUD_CHINA_BASE_URL)).toBeNull();
     expect(validate('sk-ws-abc123', QWENCLOUD_CHINA_BASE_URL)).toBeNull();
     // A Token Plan key cannot draw down pay-as-you-go billing.
+    //
+    // 日本語
+    // Token Plan のキーは従量課金の枠を利用できません。
     expect(validate('sk-sp-abc123', QWENCLOUD_CHINA_BASE_URL)).toMatch(
       /Token Plan/,
     );
@@ -176,6 +187,13 @@ describe('qwencloudStandardProvider', () => {
     // a Token Plan install when the Standard wizard re-runs. Its envKey and
     // baseUrl conjuncts each exclude the sibling independently; the baseUrl
     // leg is exercised on its own in the foreign-baseUrl case below.
+    //
+    // 日本語
+    // 2つの QwenCloud のプリセットは uiGroup、カタログ、プロトコルのグループが共通です。
+    // Standard のウィザードを再実行しても ownsModel の判定により、
+    // applyModelProvidersPatch が Token Plan の設定を除去しません。
+    // envKey と baseUrl の条件は、それぞれ単独でも他方の設定を除外します。
+    // baseUrl の条件は、下の別の baseUrl を使うケースで単独で検証します。
     const owns = qwencloudStandardProvider.ownsModel!;
     expect(
       owns({
@@ -205,6 +223,12 @@ describe('qwencloudStandardProvider', () => {
     // negatives all differ in envKey, so the baseUrl conjunct was never
     // exercised independently. This case proves the baseUrl check works
     // even when envKey matches.
+    //
+    // 日本語
+    // ownsModel では envKey と baseUrl の両方を条件にします。
+    // 既存の不一致例はすべて envKey が異なるため、baseUrl の条件を単独で検証していませんでした。
+    // このケースでは、envKey が一致しても
+    // baseUrl の確認が機能することを検証します。
     const owns = qwencloudStandardProvider.ownsModel!;
     expect(
       owns({
@@ -233,6 +257,9 @@ describe('qwencloudStandardProvider', () => {
       ).toBe(true);
     }
     // A saved ModelStudio config must keep resolving to ModelStudio.
+    //
+    // 日本語
+    // 保存した ModelStudio の設定は引き続き ModelStudio に解決する必要があります。
     expect(
       providerMatchesCredentials(
         qwencloudStandardProvider,
@@ -251,6 +278,12 @@ describe('qwencloudStandardProvider', () => {
     // short-circuit on envKey and never exercise the URL gate. These cases
     // pass the correct envKey with a wrong URL, proving the URL check works
     // independently.
+    //
+    // 日本語
+    // 上の不一致例は envKey と URL が両方異なり、
+    // envKey の判定で打ち切るため、URL の条件を検証していません。
+    // ここでは正しい envKey と異なる URL を渡し、
+    // URL の確認が独立して機能することを確かめます。
     expect(
       providerMatchesCredentials(
         qwencloudStandardProvider,

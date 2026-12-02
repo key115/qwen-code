@@ -59,6 +59,11 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  * finishes, the finish rules, claim fencing, the maintenance hold, crash
  * resumption and bounded retries
  * (docs/design/2026-10-09-managed-child-workspace.md).
+ *
+ * 子 Workspace の状態遷移（#13753 I1）を MySQL モードの H2 と本物のリポジトリで検証する。
+ * 準備、分離した子のバインディング、2種類の終了とその規則、操作権のフェンス、保守時の保持、
+ * 停止後の再開、回数に上限のある再試行が対象である
+ * （docs/design/2026-10-09-managed-child-workspace.md）。
  */
 @SpringBootTest(properties = {
         "spring.datasource.url=jdbc:h2:mem:child-workspace;MODE=MySQL;DB_CLOSE_DELAY=-1;DATABASE_TO_LOWER=TRUE",
@@ -68,6 +73,8 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
         "qwen.managed-agent.harness.enabled=false",
         // The context's own scan judges claims by the real clock, while
         // these tests drive their own service on a fake one.
+        // コンテキスト自身の走査は本物の時計で操作権を判定する。テストが動かす専用のサービスはテスト用の
+        // 時計を使う。
         "qwen.managed-agent.child-workspace.scan-delay=1h"
 })
 @DisabledOnOs(value = OS.WINDOWS, disabledReason = "Child Workspaces are not supported on Windows")
@@ -91,7 +98,9 @@ class ChildWorkspaceServiceTest {
     private Path project;
     private final AtomicLong clock = new AtomicLong(System.currentTimeMillis());
     private final StubWarmer warmer = new StubWarmer();
-    /** The tenants this test created: the one database is shared by every test of the class. */
+    /** The tenants this test created: the one database is shared by every test of the class.
+     * このテストが作成したテナント。クラスの全テストが1つのデータベースを共有する。
+     */
     private final Set<String> tenants = ConcurrentHashMap.newKeySet();
     private ChildWorkspaceService service;
 
@@ -121,7 +130,7 @@ class ChildWorkspaceServiceTest {
         service = worker("worker-a");
     }
 
-    /** Parks whatever this test left owing, so no later scan drives it. */
+    /** Parks whatever this test left owing, so no later scan drives it. （このテストが残した未処理事項を保留し、後の走査が実行しないようにする。） */
     @AfterEach
     void parkLeftovers() {
         for (String tenant : tenants) {
@@ -151,6 +160,8 @@ class ChildWorkspaceServiceTest {
         assertThat(bound.getWorkspaceId()).isEqualTo(parent.workspace().getWorkspaceId());
         // #13753 I2: the merge is recorded while the child runs and waits,
         // at no cost, for its close; nothing touches the running worktree.
+        // #13753 I2。子が動いている間にマージを記録し、試行回数を消費せずその終了を待つ。実行中の
+        // worktree には何も触れない。
         Row waiting = service.finish(parent.tenantId(), parent.sessionId(), "run-1", JdbcChildWorkspaceStore.MERGE);
         assertThat(waiting.state()).isEqualTo(JdbcChildWorkspaceStore.READY);
         assertThat(waiting.finishRequest()).isEqualTo(JdbcChildWorkspaceStore.MERGE);
@@ -310,6 +321,8 @@ class ChildWorkspaceServiceTest {
 
     // The predicate the relay's merge wait reads: it must agree with
     // scan()'s own on which hosts run the steps.
+    // リレーがマージ待ちに使う条件。どのホストが各段階を実行するかについて、scan() 自身の判定と一致
+    // しなければならない。
     @Test
     void capableAnswersWhetherThisHostRunsSteps() {
         assertThat(service.capable()).isTrue();
@@ -328,6 +341,8 @@ class ChildWorkspaceServiceTest {
         // #13753 I2: a discard replaces a merge that has not started, and
         // the merge it replaced can no longer come back. The discard pins
         // the result the merge would have taken; a repeated one is the same.
+        // #13753 I2。破棄は未開始のマージを置き換え、置換後にそのマージが復活することはない。
+        // 破棄はマージが取り込むはずだった結果を固定する。破棄の繰り返しは同じ要求である。
         assertThat(service.finish(parent.tenantId(), parent.sessionId(), "run-1", JdbcChildWorkspaceStore.DISCARD)
                 .finishRequest()).isEqualTo(JdbcChildWorkspaceStore.DISCARD_PINNED);
         assertThat(service.finish(parent.tenantId(), parent.sessionId(), "run-1", JdbcChildWorkspaceStore.DISCARD)
@@ -349,6 +364,7 @@ class ChildWorkspaceServiceTest {
                 "child_workspace_not_found");
 
         // Once a merge started it runs to its end: a discard is refused.
+        // 一度始めたマージは最後まで実行し、破棄は拒否する。
         service.prepare(parent.tenantId(), parent.sessionId(), "run-4");
         for (String started : List.of(JdbcChildWorkspaceStore.MERGING, JdbcChildWorkspaceStore.APPLYING,
                 JdbcChildWorkspaceStore.APPLIED)) {
@@ -361,6 +377,8 @@ class ChildWorkspaceServiceTest {
 
     // The same race through the service: the discard lands while the step
     // that leaves ready is deciding, and the merge it replaced never runs.
+    // 同じ競合をサービス経由で検証する。ready から進む段階の判定中に破棄が記録され、置き換えられた
+    // マージは実行されない。
     @Test
     void aDiscardLandingAsTheMergeStartsWinsAtTheService() throws Exception {
         var parent = createSession("project");
@@ -388,6 +406,8 @@ class ChildWorkspaceServiceTest {
 
     // #13753 I2: a merge is asked only of a child that completed, so a
     // discard that replaces it before the result is pinned keeps the work.
+    // #13753 I2。マージを要求するのは完了した子に対してだけなので、結果を固定する前にマージを置き換え
+    // た破棄は作業を維持する。
     @Test
     void aDiscardThatReplacesAnUnstartedMergePinsTheChildsWork() throws Exception {
         var parent = createSession("project");
@@ -409,6 +429,7 @@ class ChildWorkspaceServiceTest {
         assertThat(git.pinned(root, repository, ready.childWorkspaceId(), "base")).isNull();
 
         // A discard nobody asked to merge first pins nothing (I1).
+        // 先行するマージ要求がなかった破棄では何も固定しない（I1）。
         Row other = service.prepare(parent.tenantId(), parent.sessionId(), "run-2");
         Files.writeString(root.resolve(other.childCwdRelative()).resolve("other.txt"), "other\n");
         Row unpinned = service.finish(parent.tenantId(), parent.sessionId(), "run-2", JdbcChildWorkspaceStore.DISCARD);
@@ -426,6 +447,7 @@ class ChildWorkspaceServiceTest {
                 + " outcome_code = 'child_workspace_git' WHERE child_workspace_id = ?", ready.childWorkspaceId());
 
         // Recorded only; the scan finds the ended row by its request.
+        // 記録だけを行う。走査が要求によって終了済みの行を見つける。
         assertThat(store.requestFinish(parent.tenantId(), parent.sessionId(), "run-1",
                 JdbcChildWorkspaceStore.DISCARD, clock.get()).finishRequest())
                 .isEqualTo(JdbcChildWorkspaceStore.DISCARD_PINNED);
@@ -446,6 +468,11 @@ class ChildWorkspaceServiceTest {
     // preparing row: a merge is admitted only from ready, and only a merge
     // becomes discard_pinned. The state is injected to pin the two spellings
     // of "a discard" to one reading.)
+    // owes() は結果を固定する破棄を破棄として読む。準備中の行でそれを見つけた段階も同じ解釈をしなけれ
+    // ば、先に準備が進み、ベースから worktree を作り直して子の作業を固定前に失う。実際の API
+    // が準備中の行に終了要求を記録することはない。マージは ready からしか受け付けず、discard_pinned
+    // に移るのはマージだけである。2通りの破棄表記が同じ意味になることを検証するため、この状態を注入
+    // する。
     @Test
     void aPreparingRowAskedToDiscardPinnedIsNotPreparedFirst() throws Exception {
         var parent = createSession("project");
@@ -463,6 +490,8 @@ class ChildWorkspaceServiceTest {
 
     // A worktree that is gone or broken, or a repository that is gone,
     // holds no result to keep: the discard goes on as an ordinary one.
+    // worktree が消失または破損している場合や、リポジトリが消失した場合には保存すべき結果がないため、
+    // 通常の破棄として進める。
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(strings = {"worktree", "worktree-git", "repository"})
     void aDiscardWithNoResultLeftGoesOnWithoutAPin(String removed) throws Exception {
@@ -487,12 +516,14 @@ class ChildWorkspaceServiceTest {
         assertThat(discarded.outcomeCode()).as(removed).isEqualTo("discarded");
         assertThat(discarded.resultCommit()).as(removed).isNull();
         // The row names the pin failure: on this path nothing else records it.
+        // この経路ではほかに記録するものがないため、固定の失敗を行に明記する。
         assertThat(discarded.lastError()).as(removed).isNotNull();
         assertThat(worktree).as(removed).doesNotExist();
     }
 
     // A pin that keeps failing is retried, then never holds the discard
     // back: the discard goes on as it did before the pin.
+    // 固定が失敗し続けても再試行の後は破棄を妨げない。固定を導入する前と同じように破棄を進める。
     @Test
     void aPinThatKeepsFailingLetsTheDiscardGoOnAfterTheRetries() throws Exception {
         var parent = createSession("project");
@@ -500,6 +531,7 @@ class ChildWorkspaceServiceTest {
         Files.writeString(root.resolve(ready.childCwdRelative()).resolve("new.txt"), "child\n");
         store.requestFinish(parent.tenantId(), parent.sessionId(), "run-1", JdbcChildWorkspaceStore.MERGE, clock.get());
         // Writing the result pin fails; everything else works.
+        // 結果を固定する書き込みだけが失敗し、ほかはすべて成功する。
         Path failing = temp.resolve("pin-fails-git");
         Files.writeString(failing, "#!/bin/sh\ncase \" $* \" in"
                 + " *\" update-ref --no-deref refs/qwen/child-workspaces/\"*\"/result \"*) exit 1;; esac\n"
@@ -514,6 +546,7 @@ class ChildWorkspaceServiceTest {
             assertThat(retried.attempts()).isEqualTo(1);
             assertThat(root.resolve(ready.childCwdRelative()).resolve("new.txt")).hasContent("child");
             // The last of the bounded retries.
+            // 回数制限付きの再試行の最終回。
             jdbc.update("UPDATE ma_operation SET attempt_count = ?, available_at = 0"
                     + " WHERE operation_kind = 'CHILD_WORKSPACE' AND operation_id = ?", ChildWorkspaceService.MAX_ATTEMPTS - 1,
                     ready.childWorkspaceId());
@@ -537,6 +570,7 @@ class ChildWorkspaceServiceTest {
         Row claimed = store.claim(store.find(parent.tenantId(), parent.sessionId(), "run-1"), "worker",
                 clock.get(), 60_000);
         // The discard lands between the claim and the start of the merge.
+        // 操作権取得からマージ開始までの間に破棄が記録される。
         store.requestFinish(parent.tenantId(), parent.sessionId(), "run-1", JdbcChildWorkspaceStore.DISCARD, clock.get());
         assertThat(store.startFinish(claimed, "worker", JdbcChildWorkspaceStore.MERGING, JdbcChildWorkspaceStore.MERGE,
                 clock.get())).isFalse();
@@ -574,6 +608,8 @@ class ChildWorkspaceServiceTest {
 
     // #13753 I3: a snapshot is the same copy a worktree is, bound with the
     // read profile, and nothing of it ever merges.
+    // #13753 I3。スナップショットは worktree と同じコピーを読み取り用プロファイルでバインドしたもので
+    // あり、その内容をマージすることはない。
     @Test
     void aSnapshotIsAReadOnlyCopyThatOnlyEverDiscards() throws Exception {
         var parent = createSession("project");
@@ -590,6 +626,7 @@ class ChildWorkspaceServiceTest {
         assertThat(ready.state()).isEqualTo(JdbcChildWorkspaceStore.READY);
         assertThat(ready.snapshot()).isTrue();
         // The frozen view: the parent's working tree as it was, ignored files left out.
+        // 凍結したビューには、その時点の親の作業ツリーが入り、無視対象のファイルは含まれない。
         Path copy = root.resolve(ready.childCwdRelative());
         assertThat(copy.resolve("f.txt")).hasContent("uncommitted");
         assertThat(copy.resolve("untracked.txt")).hasContent("untracked");
@@ -601,12 +638,14 @@ class ChildWorkspaceServiceTest {
         var parentProfiles = jdbc.queryForMap("SELECT tool_profile, approval_mode FROM ma_session"
                 + " WHERE session_id = ?", parent.sessionId());
         // The exact profile the hosted side declares read-only (read_file and glob).
+        // Hosted 側が読み取り専用として定義するプロファイルそのもの（read_file と glob）。
         assertThat(WorkspaceToolProfiles.READ).isEqualTo("hosted-workspace-read/1");
         assertThat(parentProfiles.get("tool_profile")).isNotEqualTo("hosted-workspace-read/1");
         assertThat(profiles.get("tool_profile")).isEqualTo("hosted-workspace-read/1");
         assertThat(profiles.get("approval_mode")).isEqualTo(parentProfiles.get("approval_mode"));
 
         // A merge asked of a snapshot is recorded as the discard it is.
+        // スナップショットへのマージ要求は、その実際の意味である破棄として記録する。
         Row asked = service.finish(parent.tenantId(), parent.sessionId(), "run-1", JdbcChildWorkspaceStore.MERGE);
         assertThat(asked.finishRequest()).isEqualTo(JdbcChildWorkspaceStore.DISCARD);
         assertThat(asked.state()).isEqualTo(JdbcChildWorkspaceStore.READY);
@@ -627,6 +666,9 @@ class ChildWorkspaceServiceTest {
     // A relay from before snapshots asks a merge of any ready row, and its
     // store records it as asked. The scan runs that merge as the discard a
     // snapshot's every finish is: what the copy holds never lands.
+    // スナップショット導入前のリレーは ready の行すべてへマージを要求し、ストアも要求どおり記録する。
+    // 走査はスナップショットのほかの終了と同様、そのマージを破棄として処理する。コピーの内容が元に反映
+    // されることはない。
     @Test
     void aMergeRecordedOnASnapshotByAnOlderRelayRunsAsADiscard() throws Exception {
         var parent = createSession("project");
@@ -640,6 +682,7 @@ class ChildWorkspaceServiceTest {
         assertThat(service.find(parent.tenantId(), parent.sessionId(), "run-1").finishRequest())
                 .isEqualTo(JdbcChildWorkspaceStore.MERGE);
         // The copy lies in the parent's storage, so a shell there can change it.
+        // コピーは親のストレージ内にあるため、そこで動く Shell が変更できる。
         Files.writeString(root.resolve(ready.childCwdRelative()).resolve("stray.txt"), "stray\n");
         close(child);
         clock.addAndGet(ChildWorkspaceService.CHILD_CLOSE_DELAY_MS);
@@ -657,6 +700,8 @@ class ChildWorkspaceServiceTest {
     // A worktree's request names no mode, as every row admitted before
     // snapshots did: such a row is a worktree, merged as before, and its
     // child keeps the parent's profile.
+    // worktree の要求は、スナップショット導入前に受け付けた全行と同様、モードを指定しない。
+    // このような行は worktree であり、従来どおりマージし、子も親のプロファイルを使う。
     @Test
     void aRequestNamingNoModeIsAWorktree() throws Exception {
         var parent = createSession("project");
@@ -725,6 +770,7 @@ class ChildWorkspaceServiceTest {
         Row row = store.admit(parent.tenantId(), parent.sessionId(), "run-1", storage, clock.get());
         Row other = store.admit(parent.tenantId(), parent.sessionId(), "run-2", storage, clock.get());
         // Physical admission uses the database clock; expiry is forced below.
+        // 物理的な受付はデータベースの時計を使う。下で期限切れを発生させる。
         clock.set(System.currentTimeMillis());
         Row first = store.claim(row, "a", clock.get(), ChildWorkspaceService.LEASE_MS);
         Row rival = store.claim(other, "a", clock.get(), ChildWorkspaceService.LEASE_MS);
@@ -749,6 +795,7 @@ class ChildWorkspaceServiceTest {
         leases.releaseMaintenance(storage, second.childWorkspaceId(), second.claimGeneration(), secondStep);
         assertThat(holder(storage)).isNull();
         // A new physical step requires a live claim, even after a prior worker returned.
+        // 以前のワーカーの処理が戻った後でも、新しい物理操作を開始するには有効な操作権が必要である。
         assertBroker(() -> leases.holdForMaintenance(storage, rival.childWorkspaceId(), rival.claimGeneration()),
                 "workspace_unavailable");
         Row rivalReplacement = store.claim(other, "c", clock.get(), ChildWorkspaceService.LEASE_MS);
@@ -777,6 +824,7 @@ class ChildWorkspaceServiceTest {
                 ChildWorkspaceStore.columns(), clock.get())).isFalse();
 
         // Same state, newer claim: only the claim generation tells them apart.
+        // 状態は同じでも操作権は新しい。両者を区別するのは操作権の世代だけである。
         Row second = store.admit(parent.tenantId(), parent.sessionId(), "run-2", parent.workspace(), clock.get());
         Row first = store.claim(second, "worker-a", clock.get(), ChildWorkspaceService.LEASE_MS);
         clock.addAndGet(ChildWorkspaceService.LEASE_MS + 1);
@@ -816,6 +864,8 @@ class ChildWorkspaceServiceTest {
         Files.writeString(root.resolve(ready.childCwdRelative()).resolve("keep.txt"), "child\n");
         // One storage root resolution is one maintenance hold: a second
         // would find the storage busy and park the row in applying.
+        // ストレージルートの解決1回が保守時の保持1回に相当する。2回目はストレージが使用中と判断し、行を
+        // applying のまま保留してしまう。
         warmer.provider = provider(root, 1);
 
         Row merged = service.finish(parent.tenantId(), parent.sessionId(), "run-1", JdbcChildWorkspaceStore.MERGE);
@@ -838,6 +888,8 @@ class ChildWorkspaceServiceTest {
         // The write landed and was recorded, then the worker died before
         // committing merged; the storage was free since, and the parent
         // edited a merged path.
+        // 書き込みとその記録は成功したが、merged のコミット前にワーカーが停止した。その後ストレージは
+        // 空き、親がマージ済みのパスを編集した。
         git.apply(root, repository, merge.parentTree(), merge.mergedTree());
         updateChild("UPDATE ma_workspace SET child_state = 'applied', finish_request = 'merge',"
                 + " result_commit = ?, parent_tree = ?, merged_tree = ? WHERE child_workspace_id = ?",
@@ -885,6 +937,7 @@ class ChildWorkspaceServiceTest {
         Row ready = service.prepare(parent.tenantId(), parent.sessionId(), "run-1");
         Files.writeString(root.resolve(ready.childCwdRelative()).resolve("keep.txt"), "child\n");
         // The cleanup's unpin fails; the write before it does not.
+        // 後片付けでの固定解除が失敗するが、それより前の書き込みは失敗しない。
         Path failing = temp.resolve("unpin-fails-git");
         Files.writeString(failing, "#!/bin/sh\ncase \" $* \" in *\" update-ref \"*\" -d \"*) exit 1;; esac\n"
                 + "exec git \"$@\"\n");
@@ -933,6 +986,7 @@ class ChildWorkspaceServiceTest {
         assertThat(blocked.outcomeCode()).isEqualTo("merged");
         assertThat(blocked.lastError()).contains("filter.evil.clean");
         // A discard that fails too keeps the outcome: the merge landed.
+        // 破棄も失敗したとしても、マージが成立したという結果を維持する。
         Row still = service.finish(parent.tenantId(), parent.sessionId(), "run-1", JdbcChildWorkspaceStore.DISCARD);
         assertThat(still.state()).isEqualTo(JdbcChildWorkspaceStore.BLOCKED);
         assertThat(still.outcomeCode()).isEqualTo("merged");
@@ -1028,6 +1082,8 @@ class ChildWorkspaceServiceTest {
     // #13753 I2: a result's receipt reports an ended merge, so a later
     // discard that cannot finish must leave that outcome, its paths and its
     // result alone, as I1 already did for `merged`.
+    // #13753 I2。結果の受領記録はマージが終了したことを報告する。後の破棄が完了できなくても、
+    // その成否、パス、結果を維持する。I1 が merged について既に行っていたのと同じである。
     @Test
     void anEndedMergeKeepsItsOutcomeThroughADiscardThatCannotFinish() throws Exception {
         var parent = createSession("project");
@@ -1126,6 +1182,7 @@ class ChildWorkspaceServiceTest {
         clock.addAndGet(1_001);
 
         // Neither the capability switch nor a grace period proves the original process stopped.
+        // 機能の切り替えも猶予期間の経過も、元のプロセスが停止した証拠にはならない。
         service.scan();
         assertThat(holder(parent.workspace())).isEqualTo(maintenanceHolder(dead));
         clock.addAndGet(ChildWorkspaceService.RESUMABLE_GRACE_MS);
@@ -1188,6 +1245,7 @@ class ChildWorkspaceServiceTest {
             String key = storageKey(parent.workspace());
             // The step holds the storage and its first Git command waits at
             // the gate.
+            // この段階はストレージを保持し、最初の Git コマンドが検査用の待機箇所で止まる。
             for (int wait = 0; wait < 500 && !Files.exists(pid); wait++) {
                 sleep(10);
             }
@@ -1195,6 +1253,8 @@ class ChildWorkspaceServiceTest {
                     + " WHERE physical_id = ? AND maintenance_id IS NOT NULL", String.class, key)).hasSize(1);
             // Another worker takes the row over. Done in SQL, not by waiting
             // out the claim, which the running step keeps renewing.
+            // 別のワーカーが行を引き継ぐ。実行中の段階が操作権を更新し続けるため、期限切れを待たず SQL
+            // で引き継ぎを行う。
             assertThat(jdbc.update("UPDATE ma_operation SET claim_owner = 'thief',"
                     + " claim_generation = claim_generation + 1 WHERE operation_kind = 'CHILD_WORKSPACE' AND operation_id = ?",
                     row.childWorkspaceId())).isEqualTo(1);
@@ -1206,6 +1266,8 @@ class ChildWorkspaceServiceTest {
             assertThat(root.resolve(ChildWorktreeGit.CONTAINER)).doesNotExist();
             // The worker that gave up its claim still freed the storage it
             // held, though its generation is no longer the row's.
+            // 操作権を手放したワーカーは行にある世代とは異なる世代になっていても、自身が保持していた
+            // ストレージを解放した。
             assertThat(jdbc.queryForList("SELECT holder_id FROM ma_storage_owner"
                     + " WHERE physical_id = ?", String.class, key)).containsOnlyNulls();
             long blocked = Long.parseLong(Files.readString(pid).strip());
@@ -1224,6 +1286,8 @@ class ChildWorkspaceServiceTest {
     void theScanTheMigrationGateAndTheHoldSweepReadThroughIndexes() {
         // None of the three tables is pruned: each read must key on what it
         // filters, not scan the accumulated history.
+        // 3テーブルのいずれも古い記録を削除しない。蓄積した履歴を全走査せず、絞り込み条件をキーとして
+        // 読み取る必要がある。
         assertThat(indexColumns("ma_operation", "idx_ma_operation_due"))
                 .containsExactly("operation_kind", "delivery_state", "available_at");
         assertThat(indexColumns("ma_operation", "idx_ma_operation_storage"))
@@ -1327,7 +1391,9 @@ class ChildWorkspaceServiceTest {
         return provider(storageRoot, Integer.MAX_VALUE);
     }
 
-    /** A provider whose storage root answers {@code budget} times, then the storage is busy. */
+    /** A provider whose storage root answers {@code budget} times, then the storage is busy.
+     * ストレージルートが budget 回だけ応答し、その後はストレージが使用中になるプロバイダー。
+     */
     private ChildWorkspaceProvider provider(Path storageRoot, int budget) {
         return provider(storageRoot, budget, git);
     }
@@ -1338,6 +1404,7 @@ class ChildWorkspaceServiceTest {
             @Override
             public Path storageRoot(ContextBinding binding) {
                 // Another test's row must never reach this test's repository.
+                // 別のテストの行がこのテストのリポジトリに届いてはならない。
                 if (!tenants.contains(binding.getTenantId())) {
                     throw new IllegalStateException("foreign storage " + binding.getTenantId());
                 }
@@ -1361,7 +1428,9 @@ class ChildWorkspaceServiceTest {
         assertThat(git.pinned(root, repository, row.childWorkspaceId(), "result")).isNull();
     }
 
-    /** The holder of the storage's lease when a maintenance hold holds it, else null. */
+    /** The holder of the storage's lease when a maintenance hold holds it, else null.
+     * 保守のためストレージを保持している場合はそのリースの保持者を返し、それ以外では null を返す。
+     */
     private String holder(ContextBinding storage) throws Exception {
         List<String> holders = jdbc.queryForList("SELECT holder_id FROM ma_storage_owner"
                 + " WHERE physical_id = ? AND maintenance_id IS NOT NULL", String.class, storageKey(storage));

@@ -47,6 +47,7 @@ interface RawStyle {
 /**
  * Parse a single `.md` file into a `RawStyle`.
  */
+// 1 つの `.md` ファイルを解析して `RawStyle` にする。
 async function readMarkdownFile(
   filePath: string,
   source: OutputStyleSource,
@@ -101,6 +102,7 @@ async function readMarkdownDir(
     const fullPath = path.join(dir, entry.name);
     if (entry.isDirectory() && options?.recursive) {
       // Recurse into subdirectories for plugin output-styles
+      // プラグインの output-styles ディレクトリはサブディレクトリも再帰的にたどる。
       const nested = await readMarkdownDir(
         fullPath,
         source,
@@ -160,6 +162,7 @@ function rawToConfig(
       );
 
     // Parse keep-coding-instructions frontmatter field.
+    // フロントマターの keep-coding-instructions フィールドを解析する。
     let keepCodingInstructions: boolean | undefined;
     const rawKCI = raw.frontmatter['keep-coding-instructions'];
     if (rawKCI !== undefined) {
@@ -167,6 +170,7 @@ function rawToConfig(
     }
 
     // Parse force-for-plugin frontmatter field (only meaningful for plugin styles).
+    // フロントマターの force-for-plugin フィールドを解析する。プラグインのスタイルにだけ意味がある。
     let forceForPlugin: boolean | undefined;
     const rawForce = raw.frontmatter['force-for-plugin'];
     if (rawForce !== undefined) {
@@ -174,6 +178,7 @@ function rawToConfig(
     }
 
     // Namespace plugin styles as `pluginName:styleName` to avoid collisions.
+    // 名前の衝突を避けるため、プラグインのスタイルは `pluginName:styleName` と名付ける。
     const finalName =
       raw.source === 'plugin' && raw.pluginName
         ? `${raw.pluginName}:${name}`
@@ -195,6 +200,7 @@ function rawToConfig(
 }
 
 /** One-shot directory scan. Workspace directories are owned by the scoped resources. */
+// ディレクトリを 1 回だけ走査する。ワークスペースのディレクトリはスコープ別リソースが管理する。
 export async function loadOutputStylesFromDir(
   dir: string,
   source: OutputStyleSource,
@@ -215,6 +221,9 @@ export async function loadOutputStylesFromDir(
  * directory of `.md` files or a single `.md` file. Mirrors how plugin
  * `outputStyles` entries are interpreted at the consumer level.
  */
+// マニフェストで宣言されたパスから出力スタイルを読み込む。パスには複数の `.md`
+// ファイルを含むディレクトリも、単一の `.md` ファイルも指定できる。
+// プラグインの `outputStyles` を利用側が解釈する方法に合わせる。
 export async function loadOutputStylesFromPath(
   entryPath: string,
   source: OutputStyleSource,

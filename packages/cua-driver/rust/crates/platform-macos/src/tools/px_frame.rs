@@ -9,6 +9,15 @@
 //! misclick reported as success. There is no safe fallback here: without the
 //! window's origin there is nothing to add the local point to, so a missing or
 //! stale window is a refusal.
+//!
+//! `click`、`double_click`、`right_click`、`drag`、`scroll` のピクセル操作用に、
+//! ウィンドウ内のスクリーンショット座標を画面座標に変換する共通処理。
+//!
+//! issue #2237。もともとは各ツールが同じ変換コードを個別に持ち、`window_bounds_by_id` が
+//! `None` を返すと、ウィンドウ内の座標を画面の絶対座標としてそのまま使っていた。
+//! 「開く」「保存」パネルが閉じられると、その背後にあるものがクリックされても
+//! 成功と報告されていた。ウィンドウの原点がなければローカル座標に加算できないので、
+//! 安全に代用できる値はない。対象が見つからない場合や古い場合は拒否する。
 
 use cua_driver_core::protocol::ToolResult;
 
@@ -16,10 +25,16 @@ use crate::windows::WindowBounds;
 
 /// A window's screen origin plus the physical-pixels-per-logical-point scale
 /// of its `screencapture` output.
+///
+/// 画面上のウィンドウ原点と、`screencapture` の
+/// 出力における論理ポイントあたりの物理ピクセル数。
 #[derive(Debug, Clone)]
 pub struct WindowPxFrame {
     pub bounds: WindowBounds,
     /// Physical capture pixels per logical point (1.0 non-Retina, 2.0 Retina).
+    ///
+    /// 論理ポイントあたりのキャプチャ画像上の
+    /// 物理ピクセル数。非 Retina は 1.0、Retina は 2.0。
     pub scale: f64,
 }
 
@@ -27,6 +42,10 @@ impl WindowPxFrame {
     /// Window-local capture pixels → `(screen_x, screen_y, local_pt_x,
     /// local_pt_y)`. The local-point pair is what
     /// `CGEventSetWindowLocation` needs for background delivery.
+    ///
+    /// ウィンドウ内のキャプチャ画像のピクセル座標を `(screen_x, screen_y, local_pt_x, local_pt_y)` に
+    /// 変換する。最後の2値はバックグラウンド配送に使う
+    /// `CGEventSetWindowLocation` が必要とするローカル座標（ポイント単位）。
     pub fn to_screen(&self, cx: f64, cy: f64) -> (f64, f64, f64, f64) {
         let lx = cx / self.scale;
         let ly = cy / self.scale;
@@ -35,19 +54,31 @@ impl WindowPxFrame {
 }
 
 /// Why a window-local pixel action cannot be translated.
+///
+/// ウィンドウ内のピクセル操作の座標を変換できない理由。
 #[derive(Debug, Clone, PartialEq)]
 pub enum PxFrameError {
     /// WindowServer has no usable frame for this id: it was closed, the id is
     /// stale or fabricated, or the record carries degenerate `0×0` bounds
     /// (`windows.rs`'s missing-`kCGWindowBounds` default), which would make
     /// the window origin indistinguishable from the screen origin.
+    ///
+    /// WindowServer にこの ID の有効なフレームがない。ウィンドウが閉じた、ID が
+    /// 古い／実在しない、または境界が `0×0`（`windows.rs` で `kCGWindowBounds` が
+    /// 欠けている場合の既定値）である。この寸法ではウィンドウ原点と画面原点を区別できない。
     WindowNotFound { window_id: u32 },
     /// The current capture could not be obtained or decoded, so its pixel
     /// coordinate system cannot be proven against the WindowServer frame.
+    ///
+    /// 現在のキャプチャを取得またはデコードできず、その
+    /// ピクセル座標系が WindowServer のフレームに対応するか確認できない。
     CaptureUnavailable { window_id: u32, reason: String },
     /// The capture dimensions are not a coherent 1×/2× representation of the
     /// requested WindowServer frame. Dispatching with this transform would
     /// recreate #2237's wrong-surface misclick.
+    ///
+    /// キャプチャ寸法が、要求された WindowServer のフレームを1倍または2倍した値として
+    /// 整合しない。この座標変換で操作を送ると、#2237 のように別の画面を誤ってクリックする。
     FrameMismatch {
         window_id: u32,
         bounds_width: f64,
@@ -66,6 +97,13 @@ pub enum PxFrameError {
 /// but arbitrary ratios are not: the original #2237 failure paired a parent
 /// window screenshot with panel bounds and would otherwise look like a
 /// plausible-but-wrong ~2.2× scale.
+///
+/// 生のウィンドウ画像と WindowServer の境界が同じ座標系を表していることを
+/// 確認し、論理ポイントあたりの物理ピクセル数（バッキングスケール）を返す。
+///
+/// macOS のウィンドウ画像は1倍または2倍。小さな丸め誤差は許容するが、
+/// 任意の比率は許容しない。#2237 では親ウィンドウの画像と子パネルの
+/// 境界が組み合わされ、それらしく見える誤った約2.2倍の比率になっていた。
 pub fn validate_capture_frame(
     window_id: u32,
     bounds: &WindowBounds,
@@ -104,12 +142,17 @@ pub fn validate_capture_frame(
 
 /// Resolve `window_id`'s screen origin and capture scale. Blocking: enumerates
 /// CGWindowList and takes one window capture to measure the scale.
+///
+/// `window_id` の画面上の原点とキャプチャ倍率を求める。CGWindowList を
+/// 列挙し、倍率を測るためにウィンドウ画像を1回取得する同期処理。
 pub fn resolve_window_px_frame(window_id: u32) -> Result<WindowPxFrame, PxFrameError> {
     let bounds = crate::windows::window_bounds_by_id(window_id)
         .filter(|b| b.width > 0.0 && b.height > 0.0)
         .ok_or(PxFrameError::WindowNotFound { window_id })?;
     // A window-local point is meaningful only when the current capture proves
     // the same frame and scale. Never guess 1× on capture failure.
+    // ウィンドウ内の点は、現在のキャプチャが同じフレームと倍率に対応すると
+    // 確認できた場合にだけ意味を持つ。キャプチャに失敗しても 1 倍とは推定しない。
     let png = crate::capture::screenshot_window_bytes(window_id).map_err(|e| {
         PxFrameError::CaptureUnavailable {
             window_id,
@@ -126,6 +169,8 @@ pub fn resolve_window_px_frame(window_id: u32) -> Result<WindowPxFrame, PxFrameE
 }
 
 /// The shared refusal for a pixel action whose window cannot be framed.
+///
+/// ピクセル操作で対象ウィンドウのフレームを特定できなかった場合に使う共通の拒否応答。
 pub fn refusal(error: &PxFrameError) -> ToolResult {
     match error {
         PxFrameError::WindowNotFound { window_id } => ToolResult::error(format!(
@@ -162,6 +207,10 @@ pub fn refusal(error: &PxFrameError) -> ToolResult {
 /// whose optional screenshot could not be proven. The latter must keep its AX
 /// payload rather than turning a capture problem into a total perception
 /// failure.
+///
+/// 操作の拒否応答と、状態を取得できても任意のスクリーンショットを
+/// 検証できなかった場合の応答で共用する構造化形式。後者では、
+/// キャプチャだけの問題で状態全体を失わないよう、AX の結果を保持する。
 pub fn error_structured(error: &PxFrameError) -> serde_json::Value {
     match error {
         PxFrameError::WindowNotFound { window_id } => serde_json::json!({
@@ -205,6 +254,9 @@ pub fn error_structured(error: &PxFrameError) -> serde_json::Value {
 
 /// Resolve the frame off the async path, mapping both the task error and the
 /// refusal onto a `ToolResult` the caller can return directly.
+///
+/// 非同期処理の外でフレームを解決する。タスク自体のエラーも操作を
+/// 拒否する結果も、呼び出し元がそのまま返せる `ToolResult` に変換する。
 pub async fn resolve_or_refuse(window_id: u32) -> Result<WindowPxFrame, ToolResult> {
     match tokio::task::spawn_blocking(move || resolve_window_px_frame(window_id)).await {
         Ok(Ok(frame)) => Ok(frame),
@@ -241,6 +293,7 @@ mod tests {
     #[test]
     fn resolves_2x_retina_scale() {
         // A point 60 capture px in is 30 pt in.
+        // キャプチャ画像で端から60ピクセルの点は、論理座標では端から30ポイント。
         let (sx, sy, lx, ly) = frame(2.0).to_screen(60.0, 80.0);
         assert_eq!((sx, sy), (130.0, 620.0));
         assert_eq!((lx, ly), (30.0, 40.0));
@@ -261,6 +314,7 @@ mod tests {
     #[test]
     fn backing_scale_never_divides_by_zero_bounds() {
         // windows.rs defaults absent kCGWindowBounds to 0×0.
+        // windows.rs は kCGWindowBounds がない場合に 0×0 を返す。
         let mut b = frame(1.0).bounds;
         b.width = 0.0;
         assert_eq!(
@@ -294,6 +348,9 @@ mod tests {
 
     /// Locks the exact regression: a stale window_id used to fall through to
     /// "treat x,y as screen coordinates".
+    ///
+    /// 古い window_id を指定した際に x,y が画面座標として
+    /// 扱われてしまった不具合の再発を検出する。
     #[test]
     fn missing_window_refuses_instead_of_treating_local_as_screen_px() {
         let refused = refusal(&PxFrameError::WindowNotFound { window_id: 67340 });

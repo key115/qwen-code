@@ -99,10 +99,15 @@ impl Tool for RightClickTool {
         // right-click (the explicit last resort for surfaces that drop
         // background CGEvents), via the same skylight assist click uses. The AX
         // (AXShowMenu) path is background-by-design and untouched.
+        // delivery_mode が foreground の場合、座標指定の右クリックに先立って、click と
+        // 同じ skylight 補助処理でウィンドウを一時的に最前面にする。バックグラウンドの
+        // CGEvent を受け付けない画面で明示的に選ぶ最後の手段である。AX（AXShowMenu）の
+        // 経路はバックグラウンドでの実行を前提としており、この設定の影響を受けない。
         let delivery_mode = super::DeliveryMode::parse(args.opt_str("delivery_mode").as_deref());
         let cursor_key = super::cursor_tools::resolve_cursor_key(&args);
 
         // Surface 6: element_token / element_index precedence resolution.
+        // Surface 6 における element_token と element_index の優先順位の解決。
         let element_token_arg = args.opt_str("element_token");
         let window_id_arg = args.opt_u64("window_id").map(|v| v as u32);
         let element_index_arg = args.opt_u64("element_index").map(|v| v as usize);
@@ -149,9 +154,12 @@ impl Tool for RightClickTool {
         }
 
         // ── AX element path ──────────────────────────────────────────────────
+        // AX 要素を指定する経路。
         if let (Some(idx), Some(wid)) = (element_index, window_id) {
             // Retain out of the cache so a concurrent get_window_state can't
             // free the element mid-action (use-after-free → daemon crash).
+            // 要素をキャッシュから取得するときに参照を保持する。並行する get_window_state が
+            // 操作中に要素を解放すると、解放済みメモリを参照してデーモンがクラッシュする。
             let element_guard = match element_cache.get_element_retained(pid, wid, idx) {
                 Some(e) => e,
                 None => {
@@ -209,8 +217,10 @@ impl Tool for RightClickTool {
         }
 
         // ── Pixel path ───────────────────────────────────────────────────────
+        // ピクセル座標を指定する経路。
         let (mut cx, mut cy) = (x.unwrap(), y.unwrap());
         // Scale back from downscaled-image space to native pixels when needed.
+        // 必要に応じて縮小画像の座標を元のピクセル座標に戻す。
         if let Some(ratio) = self.state.resize_registry.ratio(pid, window_id) {
             cx *= ratio;
             cy *= ratio;
@@ -219,6 +229,9 @@ impl Tool for RightClickTool {
         // Window-local → screen coordinate translation + win-local logical coords
         // for CGEventSetWindowLocation (shared with click.rs via px_frame, which
         // refuses a window with no live frame).
+        // ウィンドウ内の座標を画面座標に変換し、CGEventSetWindowLocation 用の
+        // ウィンドウ内の論理座標も求める。click.rs と共用する px_frame は
+        // 現在のフレームが取得できないウィンドウへの操作を拒否する。
         let (screen_x, screen_y, win_local_x, win_local_y) = if let Some(wid) = window_id {
             match super::px_frame::resolve_or_refuse(wid).await {
                 Ok(frame) => {
@@ -270,6 +283,7 @@ impl Tool for RightClickTool {
         }
 
         // Pin overlay above the target window before animating.
+        // アニメーション前にオーバーレイを対象ウィンドウの上に固定する。
         if let Some(wid) = window_id {
             crate::cursor::overlay::send_command(
                 cursor_key.clone(),
@@ -277,6 +291,7 @@ impl Tool for RightClickTool {
             );
         }
         // Animate cursor to the click point; wait for arrival before firing.
+        // カーソルをクリック位置までアニメーションで移動し、到着を待ってからイベントを送る。
         crate::cursor::overlay::animate_cursor_to(cursor_key.clone(), screen_x, screen_y).await;
         crate::cursor::overlay::send_command(
             cursor_key.clone(),
@@ -311,6 +326,8 @@ impl Tool for RightClickTool {
                 }
             };
             // Foreground rung: brief front → right-click → restore prior frontmost.
+            // フォアグラウンドの経路では対象を一時的に最前面にし、
+            // 右クリックした後、元の最前面のアプリに戻す。
             match (fg, window_id) {
                 (true, Some(wid)) => {
                     crate::input::skylight::with_foreground_assist(pid as libc::pid_t, wid, do_it)?;
@@ -337,6 +354,7 @@ impl Tool for RightClickTool {
 }
 
 // ── Blocking AX path ─────────────────────────────────────────────────────────
+// ブロッキング AX 処理。
 
 fn try_ax_show_menu(element_ptr: usize, idx: usize) -> Option<ToolResult> {
     let element = element_ptr as AXUIElementRef;
@@ -355,6 +373,14 @@ fn try_ax_show_menu(element_ptr: usize, idx: usize) -> Option<ToolResult> {
     // a user performs, delivered to backgrounded windows via the window-local
     // primitive. This makes "right-click element N" land on any element, not
     // just ones with a native context-menu AX action.
+    // AX だけで行う AXShowMenu は、要素がそのアクションに対応すると明示して
+    // いる場合にだけ試す。NSButton、独自の NSView でクリックを受ける領域、
+    // 大半の Web ノードなどの通常のコントロールは対応していない。これらに AXShowMenu を
+    // 呼ぶと kAXErrorActionUnsupported（-25206）が返り、かつては「AXShowMenu failed」で
+    // 処理が止まり、エージェントはピクセル座標を直接指定する必要があった。代わりに要素の
+    // 画面上の中心を求め、利用者が実際に行うのと同じ座標指定の右クリックを合成する。
+    // バックグラウンドのウィンドウにはウィンドウ内座標を使う操作で届ける。これにより「要素 N を
+    // 右クリック」は、AX のコンテキストメニューに対応する要素に限らず、どの要素にも届く。
     if advertised.iter().any(|a| a == "AXShowMenu") {
         let err = unsafe { perform_action(element, "AXShowMenu") };
         if err == kAXErrorSuccess {
@@ -378,6 +404,7 @@ fn pixel_right_click_element(
     let title = unsafe { copy_string_attr(element, "AXTitle") }.unwrap_or_default();
 
     // Pixel right-click at the element's screen-space center.
+    // 要素の画面座標での中心を、ピクセル指定で右クリックする。
     let (cx, cy) =
         unsafe { crate::ax::bindings::element_screen_center(element) }.ok_or_else(|| {
             anyhow::anyhow!(

@@ -15,14 +15,17 @@ export type Props = {
   /**
    * Content to render inside the static render zone.
    */
+  // 静的な描画領域に表示する内容。
   readonly children: ReactNode;
   /**
    * Width constraint for the render area.
    */
+  // 描画領域の幅の制約。
   readonly width: number;
   /**
    * Optional styles to apply to the container.
    */
+  // コンテナーに適用する任意のスタイル。
   readonly style?: Styles;
 };
 
@@ -35,6 +38,9 @@ export type Props = {
  * given width applied via `width` style, giving equivalent layout for typical
  * static-content use cases.
  */
+// Ink の StaticRender の互換実装。
+// 元のコンポーネントは更新中の領域の上に固定幅の静的出力欄を持つが、このエンジンには同じ領域がない。
+// 代わりに width で指定した幅の縦方向のフレックスボックス内に子を描き、一般的な静的コンテンツで同等の配置にする。
 export function StaticRender({ children, width, style }: Props): ReactNode {
   return (
     <ink-box style={{ flexDirection: 'column', width, ...style }}>

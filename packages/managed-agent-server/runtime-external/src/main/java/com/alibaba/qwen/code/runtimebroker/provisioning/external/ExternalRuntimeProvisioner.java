@@ -47,6 +47,20 @@ import java.util.concurrent.Executors;
  * profile hooks — the boot document, the profile admission rules and the
  * storage evidence — so the two kinds cannot drift apart in placement,
  * recovery, idempotency or release semantics.
+ *
+ * 日本語
+ * 運用者が管理する HTTP プロバイダーが配置する、Session 専用の一時ワーカー。
+ *
+ * <p>プロバイダーは Broker が発行した起動文書を受け取り、論理要求ハンドルをそのまま返してワーカーの
+ * HTTP(S) オリジンを報告する。識別情報についての判断はすべて Broker に残す。
+ * ハンドルはトークンを除いた起動文書のダイジェストに紐付き、各エンドポイントを使う前にアテステーションで検証する。
+ * {@link #release} を、別の Broker が所有する可能性のあるワーカーの停止許可とみなさない。
+ *
+ * <p>外部種別の系統（{@link ExternalRuntimeKinds}）が共通で使う転送、識別、
+ * 復旧の処理もこのクラスが担当する。既定の {@code external-scratch} プロファイルは
+ * managed-context（登録済み Workspace）の要求を拒否する。
+ * {@link ExternalWorkspaceProvisioner} が上書きするのは起動文書、
+ * プロファイルの受理条件、ストレージの証拠を扱うフックだけで、配置、復旧、冪等性、解放の動作は両方の種別で共通となる。
  */
 public class ExternalRuntimeProvisioner implements RuntimeProvisioner {
     public static final String KIND = "external-scratch";
@@ -60,6 +74,9 @@ public class ExternalRuntimeProvisioner implements RuntimeProvisioner {
     private final ExecutorService executor = Executors.newThreadPerTaskExecutor(
             Thread.ofVirtual().name("runtime-external-", 0).factory());
     // Both maps are guarded by the placements monitor.
+    //
+    // 日本語
+    // 両方のマップを placements のモニターで保護する。
     private final Map<RuntimeProvisionSeed, Placement> placements = new HashMap<>();
     private final Map<List<Object>, Placement> placementsByLease = new HashMap<>();
 
@@ -81,6 +98,10 @@ public class ExternalRuntimeProvisioner implements RuntimeProvisioner {
      * The resource-handle version minted for this request. Profiles with a
      * separate capability override it so a handle minted for one profile can
      * never be adopted as another's, even under the same provider and storage.
+     *
+     * 日本語
+     * この要求用に発行するリソースハンドルのバージョン。固有の機能を持つプロファイルは上書きし、
+     * プロバイダーとストレージが同じでも別プロファイルのハンドルとして引き継げないようにする。
      */
     protected int handleVersion(RuntimeProvisionRequest request) {
         return HANDLE_VERSION;
@@ -91,6 +112,10 @@ public class ExternalRuntimeProvisioner implements RuntimeProvisioner {
      * handle is available. {@link #validateHandle} still checks the version the
      * request itself demands, so this wider predicate never adopts a handle
      * across profiles.
+     *
+     * 日本語
+     * 起動時にハンドルしか得られない状態から、保存済みのバージョンを復旧できるかを判定する。{@link #validateHandle} は
+     * 引き続き要求自体が必要とするバージョンを照合するので、ここで広めに受け付けてもプロファイルをまたぐ引き継ぎは起きない。
      */
     protected boolean admitsHandleVersion(int version) {
         return version == HANDLE_VERSION;
@@ -164,6 +189,10 @@ public class ExternalRuntimeProvisioner implements RuntimeProvisioner {
             } catch (RuntimeBrokerException error) {
                 // A permanent outcome frees this seed's bounded retry slot; a
                 // retryable one keeps it so the original resource stays recoverable.
+                //
+                // 日本語
+                // 結果が確定したら、このシード用に確保した上限付きの再試行枠を解放する。
+                // 再試行可能なら枠を残し、元のリソースを復旧できるようにする。
                 if (!error.isRetryable()) {
                     forgetPlacement(saved);
                 }
@@ -197,6 +226,10 @@ public class ExternalRuntimeProvisioner implements RuntimeProvisioner {
             } catch (RuntimeBrokerException error) {
                 // A permanent outcome frees this seed's bounded retry slot; a
                 // retryable one keeps it so the original resource stays recoverable.
+                //
+                // 日本語
+                // 結果が確定したら、このシード用に確保した上限付きの再試行枠を解放する。
+                // 再試行可能なら枠を残し、元のリソースを復旧できるようにする。
                 if (!error.isRetryable()) {
                     forgetPlacement(saved);
                 }
@@ -217,6 +250,11 @@ public class ExternalRuntimeProvisioner implements RuntimeProvisioner {
      * binding, which re-runs the provider observe without the profile's extra
      * establishment probe. Everything that brings a placement up or repairs one
      * keeps the full evidence rule.
+     *
+     * 日本語
+     * {@code establishing} が false になるのは、すでに稼働中の紐付けを
+     * 確認するときだけである。この場合はプロファイル独自の確立時チェックを省き、プロバイダーへの
+     * 観測を再度実行する。配置を立ち上げるときや修復するときは、すべての証拠を引き続き要求する。
      */
     private CompletionStage<RuntimeObservation> reconcile(RuntimeProvisionRequest request,
             RuntimeProvisionSeed seed, RuntimeResourceHandle handle, RuntimeLease lastLease,
@@ -236,12 +274,22 @@ public class ExternalRuntimeProvisioner implements RuntimeProvisioner {
                 // The endpoint-evidence guard runs before any provider call:
                 // a lease that disagrees with the saved endpoint is a
                 // permanent conflict, not something reattach may "repair".
+                //
+                // 日本語
+                // どのプロバイダー呼び出しよりも先にエンドポイントの証拠を検査する。
+                // リースが保存済みエンドポイントと食い違う場合は確定した競合であり、
+                // 再接続で「修復」できるものと扱わない。
                 if (lastLease != null && !lastLease.getEndpoint().equals(originalEndpoint)) {
                     throw conflict();
                 }
                 // UNKNOWN means the provider lost its process-local attachment,
                 // not that the Worker is gone. Reattach only the exact original
                 // endpoint; never enter provisioning or mint a replacement.
+                //
+                // 日本語
+                // UNKNOWN はプロバイダーがプロセス内の接続情報を失ったことを示す。
+                // Worker の消失は確定していない。元のエンドポイントに
+                // だけ再接続し、プロビジョニングや代替の発行は行わない。
                 if (observation.getOutcome() == RuntimeObservation.Outcome.UNKNOWN
                         && lastLease != null && supportsReattach(request)) {
                     try {
@@ -251,12 +299,23 @@ public class ExternalRuntimeProvisioner implements RuntimeProvisioner {
                             // A GONE reattach answer is an identity verdict
                             // (the worker is provably gone), not a transient
                             // failure: keep it on the permanent-conflict path.
+                            //
+                            // 日本語
+                            // 再接続時の GONE はワーカーの消失を
+                            // 確認した識別上の判定なので、
+                            // 一時障害として再試行せず、恒久的な競合として扱う。
                             throw failure;
                         }
                         // Any other non-retryable refusal is an evidence
                         // verdict (for example a continuity denial), not a
                         // transport failure: keep it on the permanent arm
                         // instead of retrying until the reconcile timeout.
+                        //
+                        // 日本語
+                        // 再試行できないほかの拒否も、
+                        // 継続性の否定など証拠に基づく判定である。
+                        // 通信障害として照合の期限まで繰り返さず、
+                        // 確定した拒否として扱う。
                         if (!failure.isRetryable()
                                 && !"runtime_external_provider_failed".equals(failure.getCode())) {
                             throw failure;
@@ -268,6 +327,15 @@ public class ExternalRuntimeProvisioner implements RuntimeProvisioner {
                         // Assign instead of returning so the endpoint
                         // bookkeeping below still runs, keeping the lease
                         // usable for a later confirm.
+                        //
+                        // 日本語
+                        // 再試行可能な再接続の失敗だけでは識別情報の
+                        // 有効性を判断できず、元のワーカーが
+                        // まだ稼働している可能性がある。
+                        // 紐付けを恒久的にフェンスする競合の分岐に進まず、
+                        // 再試行可能なままとする。その場で戻らず値を
+                        // 代入して、以降のエンドポイント管理も実行し、
+                        // 後から同じリースで確認できるようにする。
                         observation = RuntimeObservation.unknown(handle);
                     }
                 }
@@ -276,6 +344,9 @@ public class ExternalRuntimeProvisioner implements RuntimeProvisioner {
                     throw conflict();
                 }
                 // UNKNOWN loses readiness evidence, not ownership of the original endpoint.
+                //
+                // 日本語
+                // UNKNOWN は準備完了の証拠がないことを示す。元のエンドポイントの所有権は維持する。
                 savePlacement(new Placement(request, seed, handle,
                         observation.getEndpoint() == null ? originalEndpoint : observation.getEndpoint()));
                 return observation;
@@ -323,6 +394,10 @@ public class ExternalRuntimeProvisioner implements RuntimeProvisioner {
     public CompletionStage<Void> release(RuntimeProvisionRequest request, RuntimeLease lease) {
         // Also called when an operation loses its CAS or attestation fails, so it
         // cannot authorize a physical stop of a worker the winner may be using.
+        //
+        // 日本語
+        // 操作が CAS に失敗したときやアテステーションに失敗したときにも呼ばれる。
+        // 成功した側がワーカーを使っている可能性があるため、ここを実際の停止の根拠にはできない。
         return CompletableFuture.completedFuture(null);
     }
 
@@ -340,6 +415,11 @@ public class ExternalRuntimeProvisioner implements RuntimeProvisioner {
      * {@code establishing} is true only while the placement is being brought up
      * or reconciled; the confirm of an already live binding passes false, so an
      * extra readiness probe never adds an exchange to every dispatch.
+     *
+     * 日本語
+     * プロバイダーに 1 回照会し、プロファイル自身の証拠の規則で観測結果を変換する。
+     * {@code establishing} を true にするのは、配置の立ち上げまたは照合中に限る。
+     * 稼働中の紐付けの確認では false にし、ディスパッチのたびに準備確認の通信が増えないようにする。
      */
     private RuntimeObservation observe(RuntimeProvisionRequest request, RuntimeProvisionSeed seed,
             RuntimeResourceHandle handle, boolean establishing) {
@@ -371,6 +451,10 @@ public class ExternalRuntimeProvisioner implements RuntimeProvisioner {
      * Whether UNKNOWN may be followed by an explicit provider reattach. Profiles
      * that have a durable binding opt in; provider-process-local scratch workers
      * retain their existing fail-closed observation semantics.
+     *
+     * 日本語
+     * UNKNOWN の後にプロバイダーへ明示的に再接続してよいかどうか。永続的な紐付けを持つプロファイルが明示的に有効にする。
+     * プロバイダーのプロセス内にしか状態を持たない一時ワーカーでは、確認できなければ拒否する既存の観測規則を維持する。
      */
     protected boolean supportsReattach(RuntimeProvisionRequest request) {
         return false;
@@ -383,6 +467,11 @@ public class ExternalRuntimeProvisioner implements RuntimeProvisioner {
      * <p>{@code establishing} tells the override whether this observation is
      * bringing a placement up or reconciling one, as opposed to confirming an
      * already live binding. An extra probe belongs only to the former.
+     *
+     * 日本語
+     * プロバイダーの観測応答を Broker の観測結果へ変換する。追加の証拠を持つプロファイルはこれを上書きし、状態の変換はここに委ねる。
+     *
+     * <p>{@code establishing} は配置の立ち上げ・照合中か、すでに稼働中の紐付けの確認かを上書き側に伝える。追加のチェックは前者だけで行う。
      */
     protected RuntimeObservation observation(RuntimeProvisionRequest request, RuntimeProvisionSeed seed,
             RuntimeResourceHandle handle, Map<String, Object> response, boolean establishing) {
@@ -399,12 +488,19 @@ public class ExternalRuntimeProvisioner implements RuntimeProvisioner {
         }
         // GONE, or anything the contract does not name, blocks adoption: a vanished
         // external worker is never silently replaced under the original identity.
+        //
+        // 日本語
+        // GONE と契約に定義されていない状態では引き継ぎを拒否する。
+        // 消失した外部ワーカーを元の識別情報のまま暗黙に置き換えない。
         throw conflict();
     }
 
     /**
      * Builds the boot document sent to the provider. The default is the shipped
      * boot-v1 scratch document; profiles add their own closed members.
+     *
+     * 日本語
+     * プロバイダーに渡す起動文書を作る。既定は同梱の一時環境用 boot-v1 文書で、各プロファイルは自分の契約で定義したメンバーだけを追加する。
      */
     protected Map<String, Object> bootDocument(RuntimeProvisionRequest request, RuntimeProvisionSeed seed) {
         return boot(request, seed);
@@ -413,6 +509,10 @@ public class ExternalRuntimeProvisioner implements RuntimeProvisioner {
     /**
      * Profile-specific admission rules, evaluated inside {@link #validate} before
      * the boot size bound. The default refuses managed-context requests.
+     *
+     * 日本語
+     * {@link #validate} 内で起動文書のサイズ検査より先に評価する、
+     * プロファイル固有の受理条件。既定では managed-context の要求を拒否する。
      */
     protected void validateProfile(RuntimeProvisionRequest request, RuntimeProvisionSeed seed) {
         if (request.isManagedContext()) {
@@ -509,7 +609,7 @@ public class ExternalRuntimeProvisioner implements RuntimeProvisioner {
         }
     }
 
-    /** Validates an unleased first-start original without adopting a replacement endpoint. */
+    /** Validates an unleased first-start original without adopting a replacement endpoint. （初回起動時のリース未取得の元のワーカーを検証し、代わりのエンドポイントを引き継ぐことはしない。） */
     public final void validateTerminalOriginal(RuntimeBindingRecord binding) {
         if (binding == null) {
             throw conflict();
@@ -526,7 +626,7 @@ public class ExternalRuntimeProvisioner implements RuntimeProvisioner {
                 binding.getResourceHandle());
     }
 
-    /** Exports the original boot only to the trusted local recovery host. */
+    /** Exports the original boot only to the trusted local recovery host. （元の起動文書は、信頼済みのローカル復旧ホストだけにエクスポートする。） */
     public final Map<String, Object> recoveryProviderRequest(
             RuntimeBindingRecord binding) {
         Map<String, Object> boot = validatedSavedBoot(binding);
@@ -544,7 +644,7 @@ public class ExternalRuntimeProvisioner implements RuntimeProvisioner {
         return java.util.Collections.unmodifiableMap(body);
     }
 
-    /** Validates durable originals without observing, allocating or adopting a placement. */
+    /** Validates durable originals without observing, allocating or adopting a placement. （永続化された元のワーカーを検証する。配置の観測、割り当て、引き継ぎは行わない。） */
     protected final Map<String, Object> validatedSavedBoot(RuntimeBindingRecord binding) {
         if (binding == null || binding.getLease() == null) {
             throw conflict();
@@ -666,7 +766,7 @@ public class ExternalRuntimeProvisioner implements RuntimeProvisioner {
         }
     }
 
-    /** Canonical-JSON SHA-256, the digest discipline every external identity uses. */
+    /** Canonical-JSON SHA-256, the digest discipline every external identity uses. （外部のすべての識別情報に共通する、正規化 JSON の SHA-256 ダイジェスト。） */
     protected static String canonicalDigest(Object value) {
         return digest(value);
     }

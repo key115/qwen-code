@@ -25,6 +25,10 @@ import {
 // The client module is loaded through a runtime path rather than a static
 // import so cli's composite TypeScript program does not have to list a
 // browser file that lives outside this package.
+// Web Shell のエディターはブラウザー用コードで共通の境界が SDK だけなので、デーモンの規則をインポートせず multiSession が強制するスコープを求め直す。
+// ここで両者の結果を比較し、ストアが multiSessionCompatibilityError で拒否する値をエディターが初期表示するのを防ぐ。
+// packages/web-shell/client/components/channels/channel-editor-state.ts を参照。
+// CLI の複合 TypeScript プロジェクトで外部のブラウザーファイルの列挙が不要なよう、静的インポートせず実行時にパスからクライアントのモジュールを読み込む。
 const clientModulePath = fileURLToPath(
   new URL(
     '../../../../web-shell/client/components/channels/channel-editor-state.ts',
@@ -106,6 +110,8 @@ const CASES: Array<{
     // The case this PR fixed: the legacy `field.default === 'thread'` branch
     // returns 'thread' for an existing multiSession instance, which the store
     // rejects, so the client must apply the forced scope first.
+    // 今回修正したケース。
+    // 既存の multiSession で従来の field.default === 'thread' の分岐はストアが拒否する thread を返すため、先に強制スコープを適用する。
     label: 'plugin default thread, multiSession, no stored scope',
     pluginDefault: 'thread',
     rawConfig: {},
@@ -157,6 +163,8 @@ describe('web-shell/daemon session scope parity', () => {
     // accept the value; that rejection is the failure the client copy exists
     // to prevent. An explicit stored scope is preserved on both sides and the
     // store is expected to reject it, so parity is the only claim there.
+    // 記録済みの値がなくエディターが初期値を入れる場合、ストアの検証が受け付ける値にする。
+    // 記録済みの明示スコープは双方で保持し、ストアが拒否すること自体は想定どおりなので、その場合に確かめるのは両者の一致だけ。
     if (testCase.rawConfig['sessionScope'] === undefined) {
       expect(
         multiSessionCompatibilityError(testCase.label, {

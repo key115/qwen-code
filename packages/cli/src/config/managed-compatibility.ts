@@ -33,7 +33,7 @@ export type ManagedCompatibility =
   | { readonly status: 'compatible' }
   | { readonly status: 'deferred' | 'unknown'; readonly reason: string };
 
-/** A workspace runtime as its session hosts see it. */
+/** A workspace runtime as its session hosts see it. （セッションホストから見たワークスペースのランタイム。） */
 export interface ManagedCompatibilityRuntime {
   readonly workspaceCwd: string;
   readonly workspaceTrusted: boolean;
@@ -41,13 +41,21 @@ export interface ManagedCompatibilityRuntime {
    * The effective environment the runtime gives its session hosts. The
    * evaluation reads it once, so the hosts must be spawned with the same
    * variables.
+   *
+   * 日本語
+   * ランタイムがセッションホストへ渡す実効環境。評価では 1 回だけ読むので、
+   * ホストの起動には同じ環境変数を使う必要がある。
    */
   readonly environment: Readonly<NodeJS.ProcessEnv>;
-  /** Arguments the daemon forwards to every session host. */
+  /** Arguments the daemon forwards to every session host. （デーモンがすべてのセッションホストに渡す引数。） */
   readonly forwardedArgs: readonly string[];
   /**
    * Whether the running workspace holds MCP servers outside its files: added
    * at runtime or registered by a client.
+   *
+   * 日本語
+   * 稼働中のワークスペースに、ファイルで定義していない MCP サーバーがあるか。
+   * 実行時に追加したものか、クライアントが登録したものが該当する。
    */
   readonly hasLiveMcpServers: () => boolean;
 }
@@ -64,6 +72,13 @@ export interface ManagedCompatibilityRequest {
  * proven.
  * Reads only local files, and never writes, locks or repairs what it reads.
  * Reasons name the source, never configuration values.
+ *
+ * 日本語
+ * 第 1 段階の Managed エンジンが、このランタイムのセッションを現在の設定のまま実行できるか判定する。
+ * `deferred` はエンジンがセッションまたは設定に対応していないこと、
+ * `unknown` は判定に必要な情報を確認できなかったことを示す。
+ * ローカルファイルを読むだけで、書き込み、ロック、修復は行わない。
+ * 理由には設定の取得元だけを示し、値は含めない。
  */
 export async function evaluateManagedCompatibility(
   request: ManagedCompatibilityRequest,
@@ -93,6 +108,11 @@ export async function evaluateManagedCompatibility(
   // A forwarded `--experimental-lsp` feeds the LSP decision below together
   // with the operator kill switch, so it is a known argument rather than an
   // unclassifiable one.
+  //
+  // 日本語
+  // 転送された `--experimental-lsp` は運用者の無効化スイッチとともに下の LSP 判定に使う。
+  // そのため、分類不能な引数ではなく、
+  // 既知の引数として扱う。
   if (
     runtime.forwardedArgs.filter((arg) => arg !== '--experimental-lsp').length >
     0
@@ -106,16 +126,27 @@ export async function evaluateManagedCompatibility(
   }
   // A session host resolves such a location against its own working
   // directory, which the evaluation cannot know.
+  //
+  // 日本語
+  // セッションホストは、この種の位置を自分の作業ディレクトリからの相対パスとして解決する。
+  // 評価処理からはその作業ディレクトリを特定できない。
   let environment: Readonly<Record<string, string>>;
   let locationDependsOnWorkingDirectory: boolean;
   try {
     // Every rule below reads this one copy, as a spawned session host
     // receives it.
+    //
+    // 日本語
+    // 下のルールは、子として起動したセッションホストが受け取る
+    // この 1 つのコピーを読む。
     environment = passedEnvironment(runtime.environment);
     locationDependsOnWorkingDirectory =
       hasWorkingDirectoryLocation(environment);
   } catch (error) {
     // The reason names no variable or path; the log line says which failed.
+    //
+    // 日本語
+    // 判定理由に変数名やパスは含めない。失敗した箇所はログに残す。
     debugLogger.warn(
       'The home directory or the environment could not be read:',
       error,
@@ -145,6 +176,13 @@ export async function evaluateManagedCompatibility(
   // evaluations, so neither a settings write nor a runtime-env swap can leave
   // this answer stale. The forwarded flag is the argv entrance that child
   // receives, and `isLspOptedIn` applies the operator kill switch first.
+  //
+  // 日本語
+  // LSP は、判定対象となる環境で、起動済みのセッションホストが読むのと同じ
+  // スナップショットと環境を使って解決する。評価間でキャッシュしないので、
+  // 設定への書き込みやランタイム環境の切り替えで結果が古くならない。
+  // 転送したフラグは、その子が引数で LSP を有効化するときに使う。
+  // `isLspOptedIn` は先に運用者の無効化スイッチを適用する。
   if (
     isLspOptedIn(
       runtime.forwardedArgs.includes('--experimental-lsp') ? true : undefined,
@@ -174,6 +212,10 @@ export async function evaluateManagedCompatibility(
   }
   // Session creation parses the settings value, as boot does, before a
   // requested mode replaces it; a value it rejects fails every session.
+  //
+  // 日本語
+  // セッションを作成するときは、起動時と同じように、要求されたモードで置き換える前に
+  // 設定値を解析する。この段階で拒否される値があるとすべてのセッションが失敗する。
   let settingsApprovalMode: ApprovalMode | undefined;
   if (merged.tools?.approvalMode) {
     try {
@@ -222,6 +264,13 @@ export async function evaluateManagedCompatibility(
  * are used as they are. Throws when the home directory cannot be looked up,
  * or cannot be resolved as settings loading resolves it, for example because
  * it does not exist.
+ *
+ * 日本語
+ * 起動されるセッションホストに渡る変数のうち、設定や拡張機能ストアの場所を指定するものが、
+ * 作業ディレクトリに依存する場所を指すか判定する。設定の読み込みは、ユーザーの設定ディレクトリと
+ * ワークスペースがホームかどうかを判断するためにホームを解決する。ホームが空または相対の場合も該当する。
+ * `QWEN_HOME` がホームを基準に展開される場合はその配下を指す。システム設定のパスはそのまま使う。
+ * ホーム自体を取得できないか、存在しないなどの理由で設定読み込みと同じ方法で解決できない場合は、例外を投げる。
  */
 function hasWorkingDirectoryLocation(
   environment: Readonly<Record<string, string>>,
@@ -229,6 +278,9 @@ function hasWorkingDirectoryLocation(
   const variables = spawnedEnvironmentView(environment);
   const home = os.homedir();
   // An empty home directory is not fully qualified either.
+  //
+  // 日本語
+  // 空のホームディレクトリも完全修飾ではない。
   if (!isFullyQualifiedPath(home)) return true;
   resolveHomeDirectory(home);
   const qwenHome = variables['QWEN_HOME'];
@@ -253,6 +305,10 @@ function hasWorkingDirectoryLocation(
 /**
  * The hook registry skips the configuration fields of a hooks object; any
  * other entry counts unless it is an empty list.
+ *
+ * 日本語
+ * フックレジストリは hooks オブジェクトの設定フィールドをスキップする。
+ * ほかの項目は、空のリストでない限りフックとして数える。
  */
 function hasHooks(hooks: Record<string, unknown> | undefined): boolean {
   return Object.entries(hooks ?? {}).some(

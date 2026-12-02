@@ -21,6 +21,7 @@ import {
  * Builds the live main-conversation marker shown after the current response
  * while background subagents are still running.
  */
+// バックグラウンドのサブエージェントがまだ動いているとき、メインの会話で現在の応答の後に表示する実行中の印を作る。
 export function buildBackgroundAgentWaitingItem({
   tasks,
   streamingState,

@@ -69,6 +69,8 @@ final class RuntimeExecutionDispatcher {
     private final SharedDispatchWait sharedDispatchWait;
     // Executions whose transport.execute call is in flight in this process,
     // as opposed to dispatches, which also covers a claim being fenced.
+    // このプロセスで transport.execute の呼び出しが進行している実行の集合。操作権のフェンシング中も
+    // 含む dispatches とは範囲が異なる。
     private final Set<String> invocations = ConcurrentHashMap.newKeySet();
 
     RuntimeExecutionDispatcher(RuntimeBindingRegistry bindingRegistry,
@@ -113,6 +115,9 @@ final class RuntimeExecutionDispatcher {
         // A shared-dispatch wait owns its PREPARED row: close() rejects every
         // queued tick with shutdownNow(), so settle here before unblocking the
         // wait, or the row stays active and fences the binding's release.
+        // 共有ディスパッチの待機処理は、自分の PREPARED 行を所有する。close() は shutdownNow()
+        // でキュー内の定期処理をすべて拒否するので、待機を解除する前にここで確定する。
+        // さもなければ行がアクティブなままになり、バインディングを解放できない。
         sharedDispatchWait.cancelPendingRequests();
         dispatches.values().forEach(future -> future.cancel(false));
     }
@@ -148,6 +153,10 @@ final class RuntimeExecutionDispatcher {
         // lane, so only it must carry a grant and a foreground payload. A
         // deferred file Tool on the same profile publishes nothing and takes
         // the file arm below; a v2 Shell call still fails that arm's tool set.
+        // この配置先で Broker が公開データを移送するのは、publication-v3 の Shell 呼び出しだけである。
+        // その呼び出しにだけ許可とフォアグラウンドのペイロードを必須とする。同じプロファイルでも遅延実行
+        // のファイルツールには公開するものがなく、下のファイル用分岐を通る。v2 の Shell はその分岐の対応
+        // ツールに含まれず、引き続き拒否される。
         if (WorkspaceExecutionProfile.isExternalShellRequest(
                 context.binding().getRequest())
                 && isPublicationV3(prepared.getReference())
@@ -166,6 +175,8 @@ final class RuntimeExecutionDispatcher {
         // The file arm: a Tool v2 reservation on either external placement. A
         // publication-v3 record is the Shell lane above, which this arm would
         // otherwise refuse for its non-file payload.
+        // ファイル用の分岐。どちらの外部配置先でも Tool v2 の予約を扱う。publication-v3 の記録は上の
+        // Shell 経路が扱うもので、こちらに渡すとファイル以外のペイロードとして拒否してしまう。
         if (WorkspaceExecutionProfile.isExternalWorkspaceRequest(context.binding().getRequest())
                 && !isPublicationV3(prepared.getReference())
                 && (!"deferred".equals(prepared.getReference().get("dispatchMode"))
@@ -274,6 +285,10 @@ final class RuntimeExecutionDispatcher {
         // invocation's own stage, never under the session lock, and it must
         // complete before the Shell starts: the worker prepares against a
         // channel that already exists.
+        // このプロセスが開始していないディスパッチには、回復経路でチャネルが渡ってこない。begin
+        // は実行単位で冪等なため、ここで開けば元のディスパッチが使ったチャネルを得られる。
+        // 呼び出し自身の非同期ステージで実行し、セッションロックの内側では行わない。ワーカーはすでに存在
+        // するチャネルに対して準備するため、Shell の起動前に完了しなければならない。
         CompletionStage<String> channel = externalChannelId != null
                 ? CompletableFuture.completedFuture(externalChannelId)
                 : externalShellLane.channel(context, executing, grant);
@@ -296,6 +311,8 @@ final class RuntimeExecutionDispatcher {
                     // Stop counting as running before the outcome is
                     // written, so a cancel that reads that outcome does not
                     // treat this finished invocation as still running.
+                    // 結果を書き込む前に実行中の集計から外す。結果を読んだキャンセル処理が、終了済みの呼び出し
+                    // をまだ実行中だとみなさないようにする。
                     invocations.remove(executing.getExecutionCallId());
                     if (error != null || result == null) {
                         executionState.markUnknown(executing);
@@ -390,6 +407,10 @@ final class RuntimeExecutionDispatcher {
      * bounds the scheduled delay between rounds for one execution; rounds
      * for all executions share the single coordination thread, so pick-up
      * lateness under concurrency also carries that thread's queue wait.
+     *
+     * v3 の結果ポーリングは 100 ms から倍増し、最大 2 秒とする。この上限は一つの実行について次の照会
+     * までに設定する遅延に適用される。すべての実行の照会が単一の調整スレッドを共有するため、
+     * 並行度が高いと実際の開始の遅れにはこのスレッドのキュー待ちも加わる。
      */
     static long v3PollDelayMillis(int attempt) {
         return Math.min(2_000, 100L << Math.min(attempt, 6));
@@ -436,6 +457,10 @@ final class RuntimeExecutionDispatcher {
                         // result the drain below moves. A foreground Shell may
                         // outlive the execute call's own request timeout, and
                         // this poll is then the only way its outcome arrives.
+                        // 外部経路のワーカーは自分のローカルキャプチャで確定し、何も公開しないため、ワーカーの
+                        // 状態照会結果が下のドレインで移送する結果となる。フォアグラウンド Shell は execute
+                        // のリクエストタイムアウトを超えて動く場合があり、そのときはこのポーリングが結果を得る
+                        // 唯一の手段である。
                         if ((measured || externalShell) && error == null && status != null
                                 && "settled".equals(status.get("state"))
                                 && status.get("result") instanceof Map<?, ?> raw) {
@@ -455,6 +480,8 @@ final class RuntimeExecutionDispatcher {
                         // A background Shell start settles its handle as the
                         // detached family: nothing is ever published for it,
                         // so the status answer is its only durable settle.
+                        // バックグラウンド Shell の起動は切り離し型の処理としてハンドルを確定する。
+                        // 後から公開されるものはないため、状態照会の応答だけが永続的な結果確定の根拠になる。
                         if (error == null && status != null && "settled".equals(status.get("state"))
                                 && status.get("result") instanceof Map<?, ?> detached
                                 && isDetachedCapture(detached)) {
@@ -470,6 +497,8 @@ final class RuntimeExecutionDispatcher {
                         // Each round costs two repository reads and one worker
                         // call; back off instead of pinning them at 10/s for
                         // the whole window.
+                        // 1 回の照会ごとにリポジトリ読み取りが 2 回、ワーカー呼び出しが 1 回必要になる。
+                        // 期間中ずっと毎秒 10 回に固定せず、間隔を徐々に広げる。
                         long delay = v3PollDelayMillis(attempt);
                         try {
                             scheduler.schedule(() -> pollV3Result(context,
@@ -550,6 +579,8 @@ final class RuntimeExecutionDispatcher {
     private final class DispatchRenewal implements AutoCloseable {
         // Same virtual-thread rule as BindingRenewal: guarded repository
         // calls must not pin the caller's carrier while they block.
+        // BindingRenewal と同じ仮想スレッドの規則を適用する。ロックで守られたリポジトリ呼び出しが待機し
+        // ても、呼び出し側のキャリアスレッドを固定してはならない。
         private final ReentrantLock monitor = new ReentrantLock();
         private final ToolExecutionRecord original;
         private final SessionContext context;
@@ -605,6 +636,7 @@ final class RuntimeExecutionDispatcher {
                         closeLocked();
                     }
                     // A transient repository failure does not prove claim loss.
+                    // 一時的なリポジトリ障害は、操作権を失った証拠にはならない。
                 }
             } finally {
                 monitor.unlock();

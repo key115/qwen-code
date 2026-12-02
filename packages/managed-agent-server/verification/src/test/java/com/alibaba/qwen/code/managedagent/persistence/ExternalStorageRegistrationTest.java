@@ -227,6 +227,7 @@ public class ExternalStorageRegistrationTest {
         assertThat(found.get().toString()).isEqualTo("RegisteredExternalStorage[redacted]");
 
         // The read path resolves no other tenant and no other alias, and writes nothing.
+        // 読み取り経路では別のテナントや別名を解決せず、書き込みも行わない。
         assertThat(store.find("tenant-other", "workspace")).isEmpty();
         assertThat(store.find("tenant", "workspace-other")).isEmpty();
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_storage", Integer.class)).isEqualTo(storage);
@@ -268,6 +269,8 @@ public class ExternalStorageRegistrationTest {
         switch (corruption) {
             // The alias identity is the raw (tenant_id, storage_id) tuple now; the
             // remaining alias-level drift is a physical mapping with no owner row.
+            // 別名の識別子には現在、(tenant_id, storage_id) の組をそのまま使う。別名の水準で残る不整合は、
+            // 所有者行がない物理的な対応付けである。
             case "alias" -> jdbc.update("UPDATE ma_storage SET physical_id = ? WHERE tenant_id = ? AND storage_id = ?",
                     WorkspaceTestStorage.key("other-tenant", "bad"), "tenant", "bad");
             case "tenant" -> jdbc.update("UPDATE ma_storage SET tenant_id = 'other-tenant' WHERE tenant_id = ? AND storage_id = ?", "tenant", "bad");
@@ -292,6 +295,7 @@ public class ExternalStorageRegistrationTest {
                 registration("provider", "volume", "workspace", "/aliases/one"));
         // A revision or mount root that drifted away from the persisted JSON is
         // never reconciled by picking one side.
+        // リビジョンやマウントルートが保存済み JSON と食い違う場合、一方を採用するだけの照合は行わない。
         jdbc.update("UPDATE ma_storage SET registration_revision = 2");
         assertReadPathMismatch();
         jdbc.update("UPDATE ma_storage SET registration_revision = 1");
@@ -325,6 +329,7 @@ public class ExternalStorageRegistrationTest {
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessage("Invalid external storage registration.");
         // The registry record mirrors the same bound without importing the DTO.
+        // レジストリの記録も、DTO をインポートせず同じ境界を反映する。
         assertThat(com.alibaba.qwen.code.runtimebroker.spi.ExternalStorageRegistry
                 .RegisteredExternalStorage.MAX_REGISTRATION_REVISION).isEqualTo(max);
         assertThatThrownBy(() -> new com.alibaba.qwen.code.runtimebroker.spi.ExternalStorageRegistry.RegisteredExternalStorage("provider", "volume",

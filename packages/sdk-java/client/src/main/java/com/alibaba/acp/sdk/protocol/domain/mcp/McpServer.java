@@ -13,10 +13,12 @@ public class McpServer extends Meta {
     private List<EnvVariable> env;
 
     // Stdio-specific fields
+    // 標準入出力を使う場合のフィールド
     private List<HttpHeader> headers;
     private String url;
 
     // Getters and setters
+    // ゲッターとセッター
     public String getType() {
         return type;
     }

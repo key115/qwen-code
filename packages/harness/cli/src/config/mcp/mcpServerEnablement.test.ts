@@ -18,6 +18,7 @@ import {
 } from './mcpServerEnablement.js';
 
 // Mutable session view used by the enablement tests; no disk loading is needed.
+// 有効・無効のテストで使う変更可能なセッションビュー。ディスクからの読み込みは不要。
 const mockMergedMcpServers: Record<string, { disabled?: boolean }> = {};
 const sessionSettings = {
   merged: { mcpServers: mockMergedMcpServers },

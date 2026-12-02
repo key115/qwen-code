@@ -24,12 +24,16 @@ export type Props = Except<Styles, 'textWrap'> & {
    * Tab order index. Nodes with `tabIndex >= 0` participate in
    * Tab/Shift+Tab cycling; `-1` means programmatically focusable only.
    */
+  // Tab 移動の順序を決めるインデックス。
+  // 0 以上のノードは Tab と Shift+Tab の巡回対象になり、-1 はプログラムからだけフォーカスできる。
   tabIndex?: number;
   /**
    * Focus this element when it mounts. Like the HTML `autofocus`
    * attribute — the FocusManager calls `focus(node)` during the
    * reconciler's `commitMount` phase.
    */
+  // HTML の autofocus のように、要素がマウントされたときにフォーカスを当てる。
+  // リコンサイラーの commitMount 中に FocusManager が focus(node) を呼ぶ。
   autoFocus?: boolean;
   /**
    * Fired on left-button click (press + release without drag). Only works
@@ -37,6 +41,9 @@ export type Props = Except<Styles, 'textWrap'> & {
    * otherwise. The event bubbles from the deepest hit Box up through
    * ancestors; call `event.stopImmediatePropagation()` to stop bubbling.
    */
+  // 左クリック（ドラッグせず押して離す）で発火する。
+  // マウス追跡を有効にした AlternateScreen 内でだけ動作する。
+  // イベントはポインター位置の最深の Box から祖先へ伝播し、event.stopImmediatePropagation() で止められる。
   onClick?: (event: ClickEvent) => void;
   onFocus?: (event: FocusEvent) => void;
   onFocusCapture?: (event: FocusEvent) => void;
@@ -50,8 +57,12 @@ export type Props = Except<Styles, 'textWrap'> & {
    * re-fire on the parent. Only works inside `<AlternateScreen>` where
    * mode-1003 mouse tracking is enabled.
    */
+  // マウスがこの Box の描画矩形に入ると発火する。
+  // DOM の mouseenter と同様にバブリングせず、子の間を移動しても親では再発火しない。
+  // モード 1003 のマウス追跡が有効な AlternateScreen 内でのみ動作する。
   onMouseEnter?: () => void;
   /** Fired when the mouse moves out of this Box's rendered rect. */
+  // マウスがこの Box の描画矩形から出ると発火する。
   onMouseLeave?: () => void;
   /**
    * Rows the content is scrolled down by. Only meaningful with
@@ -60,17 +71,24 @@ export type Props = Except<Styles, 'textWrap'> & {
    * may adjust the node's own `scrollTop` (clamping, at-bottom follow) and
    * that adjustment is kept.
    */
+  // 内容を下へスクロールした行数。
+  // overflowY が scroll のときだけ意味を持つ。
+  // リコンサイラーはプロパティの変化時に DOM の scrollTop に書き、次の変更までに描画側が行った範囲制限や末尾追従の調整は保持する。
   scrollTop?: number;
   /**
    * Keep the viewport pinned to the bottom as content grows. Only
    * meaningful with `overflowY="scroll"`.
    */
+  // 内容が増えても表示領域を末尾に固定する。
+  // overflowY が scroll のときだけ意味を持つ。
   stickyScroll?: boolean;
 };
 
 /**
  * `<Box>` is an essential Ink component to build your layout. It's like `<div style="display: flex">` in the browser.
  */
+// Box は Ink のレイアウトを組むための基本コンポーネント。
+// ブラウザーの display: flex を指定した div に相当する。
 function Box(t0: any) {
   const $ = _c(46);
   let autoFocus;

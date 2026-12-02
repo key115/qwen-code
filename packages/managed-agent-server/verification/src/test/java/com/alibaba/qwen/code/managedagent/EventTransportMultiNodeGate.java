@@ -79,6 +79,19 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  * broker must be this run's
  * alone: the nodes join the server's default groups and the oracle reads
  * the gate group, so a second run against it would split their lite topics.
+ *
+ * MQ3 のデプロイ障害検査（設計 2026-10-14-managed-agent-event-transport-mq3）。
+ * 二つのコントロールプレーンノードが各自の JVM でアプリケーション全体と同梱の Hosted Harness
+ * を実行し、一つの MySQL データベースと RocketMQ 5.5 LiteTopic クラスターを共有する。
+ * §8 の各障害は実際のプロセスで生じさせる。特定時点でのノード停止、Broker の一時停止、
+ * 時計のずれ、フラグ無効化を対象とする。各ノードは判定を証跡ファイルに追記し、テストはノードの
+ * 申告だけでなく、証跡と SQL、公開 API で確認する。event-transport-multi-node-gates プロファイル
+ * で、scripts/rocketmq-lite-broker.sh start による Broker、MySQL 8.4、同梱の CLI を使って実行
+ * する。接続先等はすべてシステムプロパティで受け取り、不足はテスト失敗とする。libfaketime
+ * がない場合の時計ずれのケースだけはスキップし、CI のレポート検査はそのスキップを失敗とする。
+ * 各ケースのタイムアウトの合計はプロファイルのフォークのタイムアウト未満になる。
+ * ノードはサーバー既定のグループに参加し、判定用の購読者はテスト用グループを読むため、Broker
+ * は実行ごとに専有する。同じ Broker に対し別の実行が並行すると LiteTopic が分配されてしまう。
  */
 public class EventTransportMultiNodeGate {
     private static final ObjectMapper JSON = new ObjectMapper();
@@ -91,12 +104,15 @@ public class EventTransportMultiNodeGate {
     private static final Pattern LISTENING = Pattern.compile(
             "listening on http://127\\.0\\.0\\.1:(\\d+)");
     // Short leases so a crashed node's hold lapses within a row.
+    // 障害で停止したノードの保持が一つのケース内で失効するよう、短いリースを使う。
     private static final String WRITER_LEASE = "6s";
     private static final Duration SETTLE = Duration.ofSeconds(90);
     private static final Duration DELIVERY = Duration.ofSeconds(60);
     // A wake a crashed member held unacknowledged moves to another member
     // only once the broker expires the dead client (about two minutes by
     // default), and its lite topic's later messages wait behind it.
+    // 停止したメンバーが受領確認していなかったウェイクは、Broker がそのクライアントを期限切れとした後
+    // （既定で約 2 分）に別のメンバーへ渡る。同じ LiteTopic の後続メッセージはその間待機する。
     private static final Duration REDELIVERY = Duration.ofMinutes(4);
 
     private static IsolatedManagedSchemaMySqlTestDatabase database;
@@ -110,10 +126,13 @@ public class EventTransportMultiNodeGate {
     private static LitePushConsumer oracle;
     // Every body the oracle group sees, on the bootstrap lane and on each
     // Session lane a row watches.
+    // 各ケースが監視するブートストラップ経路と各 Session 経路で、検証用購読グループが受信したすべての
+    // 本体。
     private static final List<String> SEEN = new CopyOnWriteArrayList<>();
     private static final HttpClient HTTP = HttpClient.newHttpClient();
     // Child processes and a frozen proxy outlive a killed gate JVM unless
     // this JVM cleans them up on its way out.
+    // テストの JVM が終了時に片付けないと、子プロセスと一時停止中のプロキシは JVM が停止した後も残る。
     private static final List<Process> STARTED = new CopyOnWriteArrayList<>();
     private static volatile long frozenProxy;
     private static boolean schemaReady;
@@ -146,6 +165,7 @@ public class EventTransportMultiNodeGate {
                                 .start().waitFor(5, TimeUnit.SECONDS);
                     } catch (Exception unsignalled) {
                         // The broker script's stop still ends it.
+                        // Broker スクリプトの stop でも終了できる。
                     }
                 });
             }
@@ -212,6 +232,8 @@ public class EventTransportMultiNodeGate {
             // Let acknowledgements leave first: a node killed holding an
             // unacknowledged message holds its lite topic for the broker's
             // client expiry, and the next row would wait behind it.
+            // 先に受領確認を送り終える。未確認メッセージを保持したノードが停止すると、Broker
+            // がクライアントを期限切れとするまでその LiteTopic が保持され、次のケースまで待たされる。
             Thread.sleep(2_000);
         }
         for (Node node : nodes) {
@@ -221,6 +243,7 @@ public class EventTransportMultiNodeGate {
     }
 
     // --- rows ---
+    // テストケース
 
     /**
      * §8 duplicate, reorder and redelivery after a lost acknowledgement, with both nodes in the
@@ -229,6 +252,13 @@ public class EventTransportMultiNodeGate {
      * The load is held until every copy is decided, so each refusal is the claim watermark's, never
      * a live writer's. Which node a copy lands on is the broker's choice; the concurrent claim race
      * itself is pinned at the SQL level (EventTransportConsumerSqlTest).
+     *
+     * §8 の重複、順序逆転、受領確認消失後の再配送を、両ノードが共有ブートストラップグループにいる
+     * 状態で確認する。書き込みリースの失効後、Session のコミット済みウェイクを新しい方を 2 回、
+     * 次に古い方の順で再送しても、実際の Harness による Session のロードは一度だけである。
+     * 各コピーの判定完了までロードを保留するため、重複の拒否理由は稼働中の書き込み側でなく取得
+     * ウォーターマークに限定できる。コピーの配送先ノードは Broker が決める。取得の競合自体は SQL
+     * レベルの EventTransportConsumerSqlTest が確認する。
      */
     @Test
     @Timeout(240)
@@ -236,6 +266,8 @@ public class EventTransportMultiNodeGate {
         // The second node joins after the Turns: any node's dispatcher may
         // claim a fresh Turn, and the row needs a's Harness to hold the
         // Session it then frees.
+        // 二番目のノードは Turn の後に参加させる。どちらのディスパッチャーも新しい Turn を取得できるが、
+        // このケースではノード a の Harness が Session を保持してから解放する必要がある。
         Node a = node("a").start(true);
         String session = createSession(a);
         turn(a, session, "MQ3_FIRST");
@@ -245,6 +277,8 @@ public class EventTransportMultiNodeGate {
         List<ManagedEventEnvelope> wakes = committedWakes(session, 2);
         // Live writer: each wake the two Turns committed was owned, on the
         // bootstrap lane and on the owner's lane alike.
+        // 書き込み側が有効な間は、二つの Turn がコミットした各ウェイクはブートストラップ経路でも所有者側
+        // の経路でも所有済みとして扱われる。
         await().atMost(DELIVERY).untilAsserted(() -> assertThat(since(Map.of(), "wake",
                 session, a, b).stream().map(line -> line.path("sequence").asLong()))
                 .contains(wakes.get(0).sequence(), wakes.get(1).sequence()));
@@ -273,6 +307,7 @@ public class EventTransportMultiNodeGate {
         assertThat(writerGeneration(session)).isEqualTo(generation + 1);
         assertThat(writerId(session)).isEqualTo(activator.bootId);
         // Nothing more is coming: the copies were all consumed.
+        // すべてのコピーが消費済みなので、これ以上は届かない。
         Thread.sleep(5_000);
         assertThat(since(base, "wake", session, b, a2)).hasSize(3);
         assertThat(writerGeneration(session)).isEqualTo(generation + 1);
@@ -282,6 +317,10 @@ public class EventTransportMultiNodeGate {
      * §8 consumer crash before processing: the node the broker hands the wake to halts before it
      * reads anything, so nothing is claimed or acknowledged; the broker re-dispatches to the other
      * member of the shared bootstrap group, which activates the Session.
+     *
+     * §8 の消費側の処理前の異常終了。Broker からウェイクを受けたノードは読み取り前に停止し、
+     * 取得も受領確認もしない。Broker は共有ブートストラップグループのもう一方のメンバーに再送し、
+     * そのノードが Session を起動する。
      */
     @Test
     @Timeout(360)
@@ -327,6 +366,12 @@ public class EventTransportMultiNodeGate {
      * refused on the watermark, so the Session is never loaded twice for one wake, and new input
      * still runs on the survivor through its Turn. (That a claim never blocks a later wake is
      * pinned at the SQL level, EventTransportConsumerSqlTest.)
+     *
+     * §8 のローカルな変更後・受領確認前の消費側の異常終了。受信側はウェイクを取得してからリスナーが
+     * 戻る前に停止する。もう一方のノードは再配送を受けてもウォーターマークに基づいて拒否するため、
+     * 一つのウェイクで Session を二重にロードしない。新しい入力は存続ノード上でその Turn として実行
+     * できる。取得済みのウェイクが後続のウェイクを妨げないことは SQL レベルの
+     * EventTransportConsumerSqlTest で確認する。
      */
     @Test
     @Timeout(360)
@@ -356,6 +401,7 @@ public class EventTransportMultiNodeGate {
                 assertThat(line.path("rule").asText()).isEqualTo("halt-after-claim"));
         assertThat(wakeWatermark(session)).isEqualTo(wake.sequence());
         // The unacknowledged copy moves to the survivor and is refused there.
+        // 未確認のコピーは存続ノードに移り、そこで拒否される。
         await().atMost(REDELIVERY).untilAsserted(() ->
                 assertThat(outcomes(since(wakesBefore, "wake", session, survivor)))
                         .containsExactly("DUPLICATE"));
@@ -375,6 +421,11 @@ public class EventTransportMultiNodeGate {
      * broker. The wake is committed, never sent on either lane and never claimed; the Turn
      * dispatcher — that input's own ledger — picks the Turn up on the other node once the dead
      * node's leases lapse and settles it there, once.
+     *
+     * §8 のジャーナル経路で SQL コミットと公開の間に生成側が停止する場合。Harness が Turn
+     * の入力をコミットした後、ウェイクが Broker に届く前にノードが停止する。ウェイクはコミット済み
+     * だが両経路とも未送信で、取得もされていない。停止したノードのリース失効後、入力自身の台帳に
+     * 基づく Turn ディスパッチャーが別ノードで Turn を引き継ぎ、一度だけ確定する。
      */
     @Test
     @Timeout(240)
@@ -392,6 +443,7 @@ public class EventTransportMultiNodeGate {
         Node survivor = halted == a ? b : a;
         long lost = lines(halted, "halt").getFirst().path("wakes").get(0).asLong();
         // A whole node is gone, its Harness with it.
+        // ノード全体が停止し、その Harness も利用できなくなる。
         halted.crash();
         assertThat(journalWakes(session)).as("the committed wakes").contains(lost);
         await().atMost(SETTLE).pollInterval(Duration.ofMillis(500)).until(() ->
@@ -413,6 +465,12 @@ public class EventTransportMultiNodeGate {
      * only the scheduled materialization pass, on the other node, can project that batch: the
      * committed events are served with no gap, the projection covers them, and the items carry the
      * input and the reply.
+     *
+     * §8 の公開経路で SQL コミットと公開の間に生成側が停止する場合。Turn の最終バッチ
+     * （turn.completed を含む）を記録するノードが、コミット後、Broker への引き渡し前に停止する。
+     * これ以上その Session の通知はないため、バッチを射影できるのはもう一方のノードの定期処理だけで
+     * ある。コミット済みイベントが欠落なく提供され、射影は全イベントを含み、項目に入力と応答が含ま
+     * れることを確認する。
      */
     @Test
     @Timeout(240)
@@ -430,6 +488,7 @@ public class EventTransportMultiNodeGate {
         halted.crash();
         JsonNode halt = lines(halted, "halt").getFirst();
         // The batch the dead node committed, not one a re-run would write.
+        // 停止したノードが実際にコミットしたバッチを確認する。再実行が書き込む別のバッチではない。
         JsonNode completed = null;
         for (JsonNode event : events(survivor, session)) {
             if (halt.path("eventId").asText().equals(event.path("event_id").asText())) {
@@ -458,6 +517,10 @@ public class EventTransportMultiNodeGate {
      * §8 broker short outage: the proxy every client talks to is frozen while a Turn runs. The Turn
      * completes, both hand-offs on the committing thread stay bounded — the broker is never on the
      * commit path — and once the proxy is back the transport carries the next Turn's wake.
+     *
+     * §8 の Broker の短時間停止。Turn の実行中に全クライアントが使うプロキシを一時停止する。Broker
+     * はコミット経路に含まれないので、Turn は完了し、コミットスレッドの二つの引き渡しは時間制限内に
+     * 収まる。プロキシ復帰後、転送経路が次の Turn のウェイクを配送する。
      */
     @Test
     @Timeout(240)
@@ -490,6 +553,12 @@ public class EventTransportMultiNodeGate {
      * with the flag on refuses to start (its startup probes need the broker), and the same node —
      * the only one left — restarted with the flag off starts and serves. Once the broker is back,
      * it restarts with the flag on and carries wakes again.
+     *
+     * §8 の Broker の長時間停止とフラグの切り戻し。クライアントの再試行が尽きてもプロキシが止まった
+     * ままの間、稼働中のノードは両経路の引き渡しを時間制限内に保ちながら Turn の処理を続ける。
+     * フラグを有効にしたまま再起動すると、起動時の検査に Broker が必要なので失敗する。
+     * 同じノードが唯一残った状態でフラグを無効にして再起動すれば、起動して処理を提供できる。Broker
+     * 復帰後はフラグを有効にして再起動し、再びウェイクを配送する。
      */
     @Test
     @Timeout(360)
@@ -500,8 +569,12 @@ public class EventTransportMultiNodeGate {
         assertThat(writerId(session)).isEqualTo(a.bootId);
         // Establish a's writer before b joins: either dispatcher can claim
         // a fresh Turn, but a live writer keeps its journal ownership.
+        // b の参加より先に a の書き込み権限を確立する。どちらのディスパッチャーも新しい Turn
+        // を取得できるが、現在有効な書き込み側はジャーナルの所有権を維持する。
         Node b = node("b").start(true);
         // The surviving node must still own the journal whose failed sends we await.
+        // 失敗した送信を待っている間も、対応するジャーナルを存続ノードが引き続き所有していなければなら
+        // ない。
         assertThat(writerId(session)).isEqualTo(a.bootId);
 
         try (Frozen proxy = freezeProxy()) {
@@ -511,8 +584,11 @@ public class EventTransportMultiNodeGate {
             String refused = b.startSpringExpectingFailure(true, Duration.ofMinutes(4));
             // Pins MQ3 finding 3 (startup needs the broker): a fix that lets a
             // node start through an outage inverts this.
+            // MQ3 の調査結果 3、すなわち起動には Broker が必要であることを確認する。障害中でも起動を許す
+            // 変更が入れば、この期待は逆になる。
             assertThat(refused).contains("capability probe failed");
             // The client's own attempts have run out: sends are failing.
+            // クライアント自身の再試行回数を使い切り、送信が失敗している。
             await().atMost(DELIVERY).until(() -> Files.readString(a.root.resolve(
                     "spring.log")).contains("dropped authoritative_journal envelope"));
             Map<Node, Integer> journalBefore = baseline("journal-handoff", null, a);
@@ -520,6 +596,7 @@ public class EventTransportMultiNodeGate {
             turn(a, session, "MQ3_DEEP_IN_THE_OUTAGE");
             // A Session nobody holds yet: its first load and subscription
             // happen in the outage.
+            // まだ誰も保持していない Session を使い、初回ロードと購読が障害期間中に発生するようにする。
             String cold = createSession(a);
             long started = System.nanoTime();
             turn(a, cold, "MQ3_COLD_IN_THE_OUTAGE");
@@ -552,6 +629,10 @@ public class EventTransportMultiNodeGate {
      * §8 flag rollback across the fleet: with every node restarted flag-off, Turns run exactly as
      * before and nothing reaches the broker or the consumers; turned back on, the next Turn's wake
      * is published again and the Session is served as before.
+     *
+     * §8 の全ノードでのフラグ切り戻し。全ノードをフラグ無効で再起動すると、Turn は従来どおり実行さ
+     * れ、Broker にも消費側にも何も届かない。再び有効にすると、次の Turn のウェイクが公開され、
+     * Session も従来どおり提供される。
      */
     @Test
     @Timeout(300)
@@ -565,11 +646,14 @@ public class EventTransportMultiNodeGate {
         await().atMost(DELIVERY).untilAsserted(() -> {
             assertThat(sentWakes(session)).contains(first);
             // The watched Session lane carries the public stream too.
+            // 監視している Session の経路には公開ストリームも流れる。
             assertThat(seenPublic(session)).isPositive();
         });
 
         // A rolling restart of whole nodes: a Harness that outlives its
         // control plane keeps attachments the restarted one does not honor.
+        // ノード全体を順次再起動する。Harness がコントロールプレーンより長く存続すると、再起動後の
+        // コントロールプレーンが引き継がない接続を保持し続けてしまう。
         for (Node node : List.of(a, b)) {
             node.restart(false);
         }
@@ -582,6 +666,8 @@ public class EventTransportMultiNodeGate {
         assertThat(SEEN).as("anything on the Session's or the bootstrap lane").hasSize(seen);
         // Flag off, the hooked beans do not exist at all: a wake sent now
         // waits on the broker, unconsumed.
+        // フラグ無効時には、監視を組み込んだ Bean 自体が存在しない。このとき送ったウェイクは消費されず
+        // Broker に待機する。
         ManagedEventEnvelope parked = journalEnvelopes(session).getLast();
         inject(parked);
         Thread.sleep(5_000);
@@ -592,6 +678,7 @@ public class EventTransportMultiNodeGate {
             node.restart(true);
         }
         // Flag on again, the parked wake is consumed.
+        // フラグを再び有効にすると、待機していたウェイクが消費される。
         await().atMost(DELIVERY).until(() -> since(Map.of(), "wake", session, a, b).stream()
                 .anyMatch(line -> line.path("sequence").asLong() == parked.sequence()));
         turn(a, session, "MQ3_FLAG_ON_AGAIN");
@@ -605,6 +692,10 @@ public class EventTransportMultiNodeGate {
      * §8 stale wake after a re-route: the Session moved from the node that committed a wake to
      * another node, whose Harness now holds its journal. The old wake, delivered again, finds that
      * live writer on whichever node it lands: no claim, no load, the writer unchanged.
+     *
+     * §8 の経路変更後の古いウェイク。ウェイクをコミットしたノードから別ノードへ Session が移り、
+     * 移動先の Harness がジャーナルを保持している。再配送された古いウェイクは、どちらのノードに届い
+     * ても現在有効な書き込み側を認識する。取得もロードも行わず、書き込み側は変化しない。
      */
     @Test
     @Timeout(240)
@@ -617,12 +708,15 @@ public class EventTransportMultiNodeGate {
         ManagedEventEnvelope stale = committedWakes(session, 1).getFirst();
         freeSession(a, session);
         // Only b runs the re-routed Turn; a2 joins the lane after it.
+        // 経路を変更した Turn を実行するのは b だけであり、a2 はその後でこの経路に参加する。
         turn(b, session, "MQ3_REROUTED_TO_B");
         assertThat(writerId(session)).isEqualTo(b.bootId);
         Node a2 = node("a2").start(true);
         long generation = writerGeneration(session);
         // Every wake so far met a live writer, and a live writer is never
         // claimed past.
+        // ここまでのウェイクはすべて有効な書き込み側を確認している。有効な書き込み側を差し置いてウェイク
+        // を取得することはない。
         assertThat(wakeWatermark(session)).isNull();
         Map<Node, Integer> wakesBefore = baseline("wake", session, b, a2);
         Map<Node, Integer> loadsBefore = baseline("load", session, b, a2);
@@ -650,6 +744,15 @@ public class EventTransportMultiNodeGate {
      * Session runs with the flag off, so the skewed node is the only member of the bootstrap lane,
      * and no Turn runs while a skewed node is up: the Turn dispatch lease is stamped with the JVM
      * clock, which the MQ3 design records as outside this row.
+     *
+     * §8 の Java ノード間の時計ずれ。ウェイクの判定はデータベース時刻に従う。JVM の時計が 10
+     * 分進んだノードも、別ノードの有効な書き込み側を有効と判定する。10 分遅れたノードも、期限切れを
+     * 正しく認識して Session を起動する。libfaketime はアプリケーション JVM の時計だけをずらし、
+     * Harness はホストの時計を使う。各ノードで実際に時計がずれたことも確かめる。ウェイク経路は
+     * Clock の Bean を参照しないので、libfaketime がなければ検証できず、このケースをスキップする。
+     * Session 保持側のノードはフラグを無効にし、時計をずらしたノードだけをブートストラップ経路に参加
+     * させる。そのノードの稼働中は Turn を実行しない。Turn のディスパッチリースは JVM 時計で記録さ
+     * れ、MQ3 の設計でもこのケースの対象外だからである。
      */
     @Test
     @Timeout(300)
@@ -662,6 +765,8 @@ public class EventTransportMultiNodeGate {
         turn(a, session, "MQ3_HELD_BY_A");
         // Started after the Turn: a node this far ahead reads every Turn
         // dispatch lease, which the JVM clock stamps, as lapsed.
+        // Turn の後に起動する。JVM 時計をこれだけ進めたノードには、同じ時計で記録する Turn
+        // のディスパッチリースがすべて期限切れに見えるためである。
         Node ahead = node("ahead").skewed(Duration.ofMinutes(10)).start(true);
         ManagedEventEnvelope wake = journalEnvelopes(session).getFirst();
         long generation = writerGeneration(session);
@@ -675,6 +780,8 @@ public class EventTransportMultiNodeGate {
 
         // Let the acknowledgement leave before the node goes: an unacknowledged
         // message would hold the lane for the broker's client expiry.
+        // ノードを停止させる前に受領確認が送信されるのを待つ。未確認のメッセージが残ると、Broker
+        // がクライアントを期限切れとするまで経路が保持される。
         Thread.sleep(3_000);
         ahead.crash();
         freeSession(a, session);
@@ -689,6 +796,7 @@ public class EventTransportMultiNodeGate {
         assertThat(writerId(session)).isEqualTo(behind.bootId);
         assertThat(writerGeneration(session)).isEqualTo(generation + 1);
         // The lease it was granted, and keeps renewing, is live by database time.
+        // 付与されたリースは更新が続いており、データベース時刻で有効である。
         assertThat(leaseLive(session)).isTrue();
         Thread.sleep(4_000);
         assertThat(leaseLive(session)).isTrue();
@@ -698,6 +806,10 @@ public class EventTransportMultiNodeGate {
      * Awaitility ignores the interrupt a row's {@code @Timeout} sends, so a
      * stalled row would run every await out and the class past its fork:
      * each wait fails fast once the calling thread is interrupted.
+     *
+     * Awaitility は各ケースの @Timeout が送る割り込みを無視するため、停止したケースが毎回待ち時間を
+     * 使い切ると、クラス全体がフォークの期限を超えてしまう。各待機は呼び出しスレッドへの割り込みを
+     * 検出したらすぐ失敗するようにする。
      */
     private static ConditionFactory await() {
         Thread caller = Thread.currentThread();
@@ -705,6 +817,7 @@ public class EventTransportMultiNodeGate {
     }
 
     // --- the public API ---
+    // 公開 API
 
     private String createSession(Node node) {
         return api(node, "POST", "/v1/agents/sessions", UUID.randomUUID().toString(),
@@ -718,12 +831,13 @@ public class EventTransportMultiNodeGate {
                 202);
     }
 
-    /** Sends an input to a node armed to halt while it handles it. */
+    /** Sends an input to a node armed to halt while it handles it. （入力の処理中に停止するよう設定したノードに入力を送る。） */
     private void inputToANodeThatMayHalt(Node node, String session, String text) {
         try {
             input(node, session, text);
         } catch (UncheckedIOException dropped) {
             // The node halted mid-request; the gate asserts what it committed.
+            // ノードはリクエストの途中で停止した。検証するのはそれまでにコミットした内容である。
         }
     }
 
@@ -743,7 +857,7 @@ public class EventTransportMultiNodeGate {
                 null, null, 200).path("data");
     }
 
-    /** Sends one input through the node's public API and waits for its Turn. */
+    /** Sends one input through the node's public API and waits for its Turn. （ノードの公開 API を通して入力を一つ送り、その Turn を待つ。） */
     private void turn(Node node, String session, String text) {
         int before = completedTurns(node, session);
         input(node, session, text);
@@ -792,19 +906,20 @@ public class EventTransportMultiNodeGate {
     }
 
     // --- faults and evidence ---
+    // 障害と証跡
 
     private void arm(String rule, String session) throws IOException {
         Files.createDirectories(shared.resolve("faults").resolve(rule));
         Files.createFile(shared.resolve("faults").resolve(rule).resolve(session));
     }
 
-    /** Lets the loads the hold-load fault parked go on. */
+    /** Lets the loads the hold-load fault parked go on. （ロード保留用の障害設定で一時停止したロードを再開させる。） */
     private void release(String session) throws IOException {
         Files.createDirectories(shared.resolve("release"));
         Files.createFile(shared.resolve("release").resolve(session));
     }
 
-    /** Crashes a node outright and waits until its writer lease has lapsed. */
+    /** Crashes a node outright and waits until its writer lease has lapsed. （ノードを強制終了し、その書き込みリースの失効まで待つ。） */
     private void freeSession(Node node, String session) {
         node.crash();
         await().atMost(SETTLE).pollInterval(Duration.ofMillis(250)).until(() ->
@@ -814,7 +929,9 @@ public class EventTransportMultiNodeGate {
                         + " 'MANAGED_SESSION'", Boolean.class, tenant, session)));
     }
 
-    /** Writes how long the broker took to hand the held wake on, for the record. */
+    /** Writes how long the broker took to hand the held wake on, for the record.
+     * 保持されていたウェイクを Broker が次に引き渡すまでに要した時間を記録する。
+     */
     private void recordRedelivery(String session, Node halted, List<JsonNode> survivorLines)
             throws IOException {
         long haltedAt = lines(halted, "halt").getFirst().path("at").asLong();
@@ -844,7 +961,9 @@ public class EventTransportMultiNodeGate {
         throw new AssertionError("no node halted");
     }
 
-    /** Each node's count of {@code event} lines (for the Session, if named). */
+    /** Each node's count of {@code event} lines (for the Session, if named).
+     * 各ノードの event 行の件数。Session を指定した場合はその分だけを数える。
+     */
     private static Map<Node, Integer> baseline(String event, String session, Node... sources) {
         Map<Node, Integer> counts = new LinkedHashMap<>();
         for (Node source : sources) {
@@ -853,7 +972,7 @@ public class EventTransportMultiNodeGate {
         return counts;
     }
 
-    /** The {@code event} lines each node wrote after its baseline. */
+    /** The {@code event} lines each node wrote after its baseline. （各ノードが基準時点より後に書き込んだ event 行。） */
     private static List<JsonNode> since(Map<Node, Integer> baseline, String event,
             String session, Node... sources) {
         List<JsonNode> recent = new ArrayList<>();
@@ -884,7 +1003,9 @@ public class EventTransportMultiNodeGate {
         throw new AssertionError("no node activated " + session);
     }
 
-    /** Every line the hooked transport beans wrote: none exist with the flag off. */
+    /** Every line the hooked transport beans wrote: none exist with the flag off.
+     * 監視を組み込んだ転送用 Bean の全出力行。フラグが無効なら一行も存在しない。
+     */
     private static int hookLines(Node node) {
         int count = 0;
         for (String event : List.of("journal-handoff", "public-handoff", "wake", "load")) {
@@ -893,7 +1014,9 @@ public class EventTransportMultiNodeGate {
         return count;
     }
 
-    /** A wire's hand-offs on the committing thread happened and stayed short. */
+    /** A wire's hand-offs on the committing thread happened and stayed short.
+     * コミットスレッド上で対象経路への引き渡しが実際に行われ、短時間で完了したことを確認する。
+     */
     private static void assertBounded(List<JsonNode> handoffs, String wire) {
         assertThat(handoffs).as("%s hand-offs while the broker is frozen", wire).isNotEmpty();
         assertThat(handoffs.stream().mapToLong(line -> line.path("micros").asLong()).max()
@@ -914,6 +1037,7 @@ public class EventTransportMultiNodeGate {
         try {
             String text = Files.readString(evidence);
             // The node may be writing: a line without its newline is not yet whole.
+            // ノードが書き込み中の場合がある。末尾の改行がない行はまだ完成していない。
             String whole = text.substring(0, text.lastIndexOf('\n') + 1);
             for (String line : whole.split("\n")) {
                 if (line.isEmpty()) {
@@ -932,6 +1056,7 @@ public class EventTransportMultiNodeGate {
     }
 
     // --- broker ---
+    // ブローカー
 
     private static String endpoints() {
         return System.getProperty("qwen.gate.rocketmq.endpoints");
@@ -941,7 +1066,7 @@ public class EventTransportMultiNodeGate {
         return System.getProperty("qwen.gate.rocketmq.topic");
     }
 
-    /** Has the oracle read the Session's own lite topic as well. */
+    /** Has the oracle read the Session's own lite topic as well. （検証用購読者に Session 専用の LiteTopic も読ませる。） */
     private static void watch(String session) throws Exception {
         oracle.subscribeLite(session);
     }
@@ -972,7 +1097,7 @@ public class EventTransportMultiNodeGate {
         return new ArrayList<>(wakes.values());
     }
 
-    /** The Session's committed wakes, as the journal wire sent them. */
+    /** The Session's committed wakes, as the journal wire sent them. （ジャーナル経路が送信した形式での、Session のコミット済みウェイク。） */
     private List<ManagedEventEnvelope> committedWakes(String session, int count) {
         await().atMost(DELIVERY).until(() -> seenWakes(session).size() >= count);
         try {
@@ -982,7 +1107,9 @@ public class EventTransportMultiNodeGate {
         }
     }
 
-    /** The wake sequences of the Session the broker has carried, on any lane read. */
+    /** The wake sequences of the Session the broker has carried, on any lane read.
+     * 読み取り対象のいずれかの経路を Broker が配送した、その Session のウェイクのシーケンス番号。
+     */
     private List<Long> sentWakes(String session) throws Exception {
         return seenWakes(session).stream().map(ManagedEventEnvelope::sequence).toList();
     }
@@ -991,6 +1118,9 @@ public class EventTransportMultiNodeGate {
      * The Session's committed wakes, read from its journal rather than the
      * broker: for a node with the flag off, or a wake never sent, the journal
      * is the only witness.
+     *
+     * Broker ではなく Session 自身のジャーナルから読むコミット済みウェイク。フラグが無効なノードや、
+     * 未送信のウェイクについてはジャーナルだけが証跡となる。
      */
     private List<ManagedEventEnvelope> journalEnvelopes(String session) throws Exception {
         List<ManagedEventEnvelope> wakes = new ArrayList<>();
@@ -1016,6 +1146,9 @@ public class EventTransportMultiNodeGate {
      * SIGSTOPs the broker's gRPC proxy until closed — only the process the
      * pid file names that is listening on the gate's endpoint, and only once
      * it is seen stopped.
+     *
+     * テストを閉じるまで Broker の gRPC プロキシを SIGSTOP で一時停止する。対象は PID ファイルに記載
+     * され、かつテストのエンドポイントで待ち受けているプロセスに限り、停止状態を確認してから進む。
      */
     private static Frozen freezeProxy() throws Exception {
         String recorded = Files.readString(Path.of(System.getProperty(
@@ -1076,6 +1209,7 @@ public class EventTransportMultiNodeGate {
     }
 
     // --- SQL ---
+    // SQL 関連の処理
 
     private boolean leaseLive(String session) {
         return Boolean.TRUE.equals(jdbc.queryForObject("SELECT writer_lease_until >"
@@ -1109,6 +1243,7 @@ public class EventTransportMultiNodeGate {
     }
 
     // --- the model ---
+    // モデル
 
     private static void reply(HttpExchange exchange) throws IOException {
         try (exchange) {
@@ -1132,6 +1267,7 @@ public class EventTransportMultiNodeGate {
     }
 
     // --- nodes ---
+    // ノード
 
     private Node node(String name) {
         Node node = new Node(name, caseRoot.resolve(name));
@@ -1139,7 +1275,9 @@ public class EventTransportMultiNodeGate {
         return node;
     }
 
-    /** One control-plane node: a packaged Hosted Harness and the application. */
+    /** One control-plane node: a packaged Hosted Harness and the application.
+     * 一つのコントロールプレーンノード。同梱された Hosted Harness とアプリケーションで構成する。
+     */
     private final class Node {
         public final String name;
         public final Path root;
@@ -1161,6 +1299,10 @@ public class EventTransportMultiNodeGate {
          * the libfaketime that {@code qwen.gate.faketime.library} names: the
          * process's wall clock moves, monotonic time does not, and the
          * node's Harness keeps the host clock.
+         *
+         * qwen.gate.faketime.library で指定した libfaketime を使い、アプリケーション JVM の時計をホスト
+         * から指定量ずらす。変わるのはプロセスの実時間時計で、単調時計は変えず、ノードの Harness
+         * もホスト時計を使い続ける。
          */
         public Node skewed(Duration skew) {
             this.skew = skew;
@@ -1229,6 +1371,7 @@ public class EventTransportMultiNodeGate {
                     }
                 } catch (IOException ended) {
                     // The process is gone; the log holds what it said.
+                    // プロセスはすでに終了している。出力した内容はログに残っている。
                 }
             });
             await().atMost(remainingBootTime(deadline, Duration.ofSeconds(60)))
@@ -1287,6 +1430,7 @@ public class EventTransportMultiNodeGate {
 
         public void startSpring(boolean transport) throws Exception {
             // Only the first boot of the class migrates the schema.
+            // スキーマを移行するのはこのクラスの最初の起動だけである。
             Duration boot = Duration.ofSeconds(schemaReady ? 90 : 180);
             long deadline = System.nanoTime() + boot.toNanos();
             boolean firstBoot = springPort == 0;
@@ -1311,6 +1455,7 @@ public class EventTransportMultiNodeGate {
                 }
                 springPort = 0;
                 // An early consumer may already have attached the old store URL.
+                // 早い時点で動き始めた消費側が、以前のストア URL にすでに接続している場合がある。
                 kill(harness);
                 synchronized (harnessOutput) {
                     harnessOutput.setLength(0);
@@ -1324,6 +1469,8 @@ public class EventTransportMultiNodeGate {
             if (!skew.isZero()) {
                 // An LD_PRELOAD the loader cannot use is ignored with a
                 // warning: prove the node's wall clock really moved.
+                // ローダーが使えない LD_PRELOAD は警告だけで無視されるため、ノードの実時間時計が実際にずれた
+                // ことを確認する。
                 long nodeClock = lines(this, "ready").getLast().path("at").asLong();
                 assertThat(Duration.ofMillis(nodeClock - observed).minus(skew).abs())
                         .as("%s wall clock off the host's by %s", name, skew)
@@ -1331,7 +1478,7 @@ public class EventTransportMultiNodeGate {
             }
         }
 
-        /** Starts the application and returns the log of a start that fails. */
+        /** Starts the application and returns the log of a start that fails. （アプリケーションを起動し、起動失敗時のログを返す。） */
         public String startSpringExpectingFailure(boolean transport, Duration within)
                 throws Exception {
             long offset = Files.exists(root.resolve("spring.log"))
@@ -1350,6 +1497,8 @@ public class EventTransportMultiNodeGate {
         private void launch(boolean transport) throws Exception {
             // A restart keeps the node's address: its Harness holds its
             // Sessions against this store URL.
+            // 再起動後もノードのアドレスを維持する。Harness がこのストア URL に対して各 Session を保持して
+            // いるためである。
             if (springPort == 0) {
                 springPort = freePort();
             }
@@ -1415,7 +1564,7 @@ public class EventTransportMultiNodeGate {
             kill(spring);
         }
 
-        /** Restarts the whole node: a new Harness, the same address. */
+        /** Restarts the whole node: a new Harness, the same address. （ノード全体を再起動し、同じアドレスで新しい Harness を使う。） */
         public void restart(boolean transport) throws Exception {
             crash();
             synchronized (harnessOutput) {

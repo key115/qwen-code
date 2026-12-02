@@ -81,12 +81,15 @@ class ChildResultRelayStoreTest {
     void stampsAndReadsChildLineageWithIdempotentCreation() {
         String parent = boundParent();
         // A root Session answers no lineage without an exception.
+        // ルート Session の系譜を問い合わせると、例外を投げずに系譜なしを返す。
         assertThat(state.findChildLineage(TENANT, parent)).isNull();
         StoreModels.SessionLineage lineage = new StoreModels.SessionLineage(
                 parent, parent, "run-1", 1);
         // This context runs without Hosted Workspace files, so the
         // lineage case passes no launch input; the turn chain is the
         // create pipeline's own, already covered elsewhere.
+        // このコンテキストでは Hosted Workspace のファイル機能が無効なので、系譜のケースには起動時入力を
+        // 渡さない。ターンの連鎖は作成パイプライン自身のもので、別のテストで確認済みである。
         List<Map<String, Object>> input = List.of();
         String digest = "child-digest";
         String creationKey = key(parent, "run-1");
@@ -108,6 +111,7 @@ class ChildResultRelayStoreTest {
                 .isEqualTo(parentRow.workspace().getWorkspaceId());
         assertThat(child.toolProfile()).isEqualTo(parentRow.toolProfile());
         // The derived key replays the original admission.
+        // 導出したキーで当初の受け入れ結果を再生する。
         StoreModels.Admission replayed = state.insertChildSessionCommand(
                 TENANT, parent, creationKey, digest, "audit", input, null,
                 lineage);
@@ -175,6 +179,8 @@ class ChildResultRelayStoreTest {
         // #13803 (K2): the runtime exists now — the relay's discovery page
         // and the cascade's live-scope query return workflow rows beside
         // child_agent rows; the shell kind still has no delivery to drive.
+        // #13803（K2）。Runtime の実装が加わり、リレーの検出ページと連鎖処理の稼働中スコープ照会は、
+        // child_agent 行とともにワークフロー行も返す。shell 種別には引き続き駆動すべき配送がない。
         insertRecordRow(scopeKey, session, "workflow-live", "workflow",
                 "planned", "pending");
         jdbc.update("INSERT INTO ma_session (tenant_id,"
@@ -187,6 +193,8 @@ class ChildResultRelayStoreTest {
                 .containsExactly("run-live", "workflow-live");
         // Every column the relay binds to is selected and mapped (the
         // discovery claim's projected shape).
+        // リレーが利用するすべての列を選択してマッピングする。これは検出時の取得処理が使う射影の形で
+        // ある。
         assertThat(pending.get(0)).satisfies(row -> {
             assertThat(row.tenantId()).isEqualTo(TENANT);
             assertThat(row.parentSessionId()).isEqualTo(session);
@@ -202,6 +210,8 @@ class ChildResultRelayStoreTest {
         // still-unclaimed workflow row; a terminal classification retires
         // the claimed run even though its extension record still sits
         // delivery-pending.
+        // 台帳の取得権が有効な間は、自身の実行もまだ取得されていないワークフロー行と並んで検出できる。
+        // 終端の分類に達すると、拡張レコードが配送待ちのままでも、取得済みの実行は検出対象を外れる。
         RelayRow claimed = relayStore.claim(TENANT, session, "run-live",
                 "key-live", "owner", 30_000, 100);
         assertThat(claimed).isNotNull();
@@ -214,6 +224,8 @@ class ChildResultRelayStoreTest {
                 .containsExactly("workflow-live");
         // A record the consumer already advanced owes the delivering
         // ledger its owed step: it surfaces, until classify retires it.
+        // コンシューマーが先に進めたレコードでも、配送中の台帳の次の処理は残る。分類処理が終了扱いにする
+        // まで検出できる。
         jdbc.update("UPDATE ma_session_record SET"
                         + " delivery_state = 'consumed'"
                         + " WHERE tenant_id = ? AND record_id = 'run-settled'",
@@ -233,6 +245,8 @@ class ChildResultRelayStoreTest {
                 .containsExactly("workflow-live");
         // A parked backoff row and a lease-ahead row stay out of the
         // bounded window; each resurfaces exactly when owed.
+        // バックオフで保留中の行と、リース期限がまだ先の行は、件数制限付きの検出範囲に入らない。
+        // それぞれ処理の期日になった時点で再び現れる。
         RelayRow parked = relayStore.claim(TENANT, session, "run-parked",
                 "key-parked", "owner", 30_000, 100);
         insertRecordRow("scope-x", session, "run-parked", "child_agent",
@@ -251,17 +265,21 @@ class ChildResultRelayStoreTest {
                 .extracting(PendingChild::childRunId)
                 .containsExactly("workflow-live");
         // ...but the claimant itself always sees its own live claim.
+        // ただし取得者自身は、自分の有効な取得状態を常に確認できる。
         assertThat(relayStore.findPendingChildren("owner", 10))
                 .extracting(PendingChild::childRunId)
                 .containsExactly("run-leased", "workflow-live");
         relayStore.classify(leased, "owner", "done", null, 100);
         // Tidy the fixture row the runtime now discovers: retire it like
         // every other row of this class, so no other probe sees it.
+        // Runtime が新たに検出するこのフィクスチャーの行も、このクラスの他の行と同様に終了扱いにし、
+        // 別のテストに現れないようにする。
         relayStore.classify(relayStore.claim(TENANT, session,
                 "workflow-live", "key-workflow-live", "owner", 30_000, 100),
                 "owner", "done", null, 100);
         assertThat(relayStore.findPendingChildren("probe", 10)).isEmpty();
         // And classify respects the claimant: a stale writer mutates nothing.
+        // 分類時にも取得者を確認し、古い書き込み側は何も変更できない。
         RelayRow guarded = relayStore.claim(TENANT, session, "run-guarded",
                 "key-guarded", "owner-a", 30_000, 100);
         relayStore.classify(guarded, "owner-b", "orphaned", "fake", 100);
@@ -275,6 +293,9 @@ class ChildResultRelayStoreTest {
     // parent's consuming revision, writing the mirror `pending`; the
     // consumption commit then corrects that row rather than leaving it
     // claiming the result was never consumed.
+    // FG10b。受け入れから親による消費リビジョンまでの間に分類がコミットされ、複製行に pending
+    // と書かれることがある。その後に消費をコミットするとこの行を修正し、結果が未消費という表示を残さ
+    // ない。
     @Test
     void correctsAClassifiedMirrorOnConsumption() {
         long now = 600_000L;
@@ -298,6 +319,8 @@ class ChildResultRelayStoreTest {
                 .isEqualTo("delivered/accepted/pending");
         // A consumption that commits before classification writes no row:
         // the later classification reads the record and mirrors it.
+        // 分類より先に消費がコミットされても、その時点では行を作らない。後の分類がレコードを読み取り、
+        // 複製に反映する。
         relayStore.markConsumed(TENANT, session, "run-absent", now + 1_000);
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_delivery"
                         + " WHERE tenant_id = ? AND delivery_kind ="
@@ -347,6 +370,7 @@ class ChildResultRelayStoreTest {
         assertThat(claimed).isNotNull();
         assertThat(claimed.state()).isEqualTo("creating");
         // A second claimant under a live lease waits.
+        // リースが有効な間は、二番目の取得者を待たせる。
         assertThat(relayStore.claim(TENANT, "parent-x", "run-x", "key-x",
                 "owner-b", now + 30_000, now)).isNull();
         claimed = relayStore.claim(TENANT, "parent-x", "run-x", "key-x",
@@ -367,6 +391,7 @@ class ChildResultRelayStoreTest {
         assertThat(orphaned.state()).isEqualTo("orphaned");
         assertThat(orphaned.claimedBy()).isNull();
         // An expired lease yields to another worker.
+        // 期限切れのリースは別のワーカーが引き継げる。
         RelayRow expired = relayStore.claim(TENANT, "parent-x", "run-y",
                 "key-y", "owner-a", now + 1_000, now);
         assertThat(expired).isNotNull();
@@ -379,6 +404,8 @@ class ChildResultRelayStoreTest {
     // R4-2: the accepted/consumed arm obeys the same due/lease
     // eligibility as the launch arm — a backed-off or foreign-leased
     // watching row must not squat a slot ahead of a newer due launch.
+    // R4-2。受け入れ・消費済み分岐にも、起動分岐と同じ期日とリースの条件を適用する。バックオフ中または
+    // 他者がリース中の監視行に、期日が来た新しい起動より先に枠を占めさせない。
     @Test
     void appliesEligibilityToTheAcceptedArmToo() {
         long now = 200_000L;
@@ -407,6 +434,8 @@ class ChildResultRelayStoreTest {
                 .containsExactly("run-due");
         // Retire the fixture rows: the discovery page is fleet-wide, so a
         // leftover would leak into this class's other probes.
+        // 検出ページはワーカー群全体で共有する。フィクスチャーの行を終了扱いにし、このクラス内の他の
+        // テストに残らないようにする。
         relayStore.classify(relayStore.find(TENANT, session,
                 "run-accepted-backed-off"), "owner", "done", null,
                 now + 2_000);
@@ -421,6 +450,8 @@ class ChildResultRelayStoreTest {
     // R4-4: claim() lets the current owner continue immediately, so the
     // page must not hide a due row behind its own live lease — that is
     // what the five-second heartbeat paces against.
+    // R4-4。claim() は現所有者がすぐ処理を続行できるようにする。このため、期日が来た行を、自身の有効な
+    // リースを理由にページから隠してはいけない。この進行間隔を決めるのが 5 秒のハートビートである。
     @Test
     void hidesLiveClaimsFromOtherWorkersButNotTheirOwner() {
         long now = 100_000L;
@@ -432,12 +463,14 @@ class ChildResultRelayStoreTest {
         relayStore.advance(row, "owner", "watching", "child-1",
                 now + 5_000, null, now + 30_000, now);
         // Due at +5s: visible to the claimant, hidden from everyone else.
+        // 5 秒後に期日になる。取得者には見え、他のワーカーには見えない。
         assertThat(relayStore.findPendingChildren("owner", now + 5_000, 10))
                 .extracting(PendingChild::childRunId)
                 .containsExactly("run-owned");
         assertThat(relayStore.findPendingChildren("stranger", now + 5_000,
                 10)).isEmpty();
         // Lease expiry admits the rest of the fleet.
+        // リースが期限切れになると、他のワーカーも取得できる。
         assertThat(relayStore.findPendingChildren("stranger", now + 30_000,
                 10)).extracting(PendingChild::childRunId)
                 .containsExactly("run-owned");
@@ -448,6 +481,9 @@ class ChildResultRelayStoreTest {
     // R4-3: the fail commit of a FAILED/CANCELLED Turn moves delivery to
     // `cancelled`; while the watching ledger still owes the close
     // admission, the row must stay discoverable until classify lands.
+    // R4-3。FAILED または CANCELLED の Turn の失敗をコミットすると、配送状態は cancelled になる。
+    // 監視中の台帳がクローズの受け入れをまだ必要とする間は、分類の反映まで行を検出できなければなら
+    // ない。
     @Test
     void keepsAFailedChildDiscoverableUntilCloseAdmits() {
         long now = 300_000L;
@@ -462,6 +498,7 @@ class ChildResultRelayStoreTest {
                 .extracting(PendingChild::childRunId)
                 .containsExactly("run-cancelled");
         // A live lease still hides it from the rest of the fleet.
+        // 有効なリースを保持している間、この行は他のワーカーには見えない。
         assertThat(relayStore.findPendingChildren("stranger", now + 1_000,
                 10)).isEmpty();
         relayStore.classify(relayStore.find(TENANT, session, "run-cancelled"),
@@ -474,6 +511,9 @@ class ChildResultRelayStoreTest {
     // the record settled (delivery `cancelled`), so the parked ledger
     // row is the only durable holder of the owed close admission, and
     // the discovery page is the only thing that can ever drive it again.
+    // 機能上の理由で持ち越したクローズ義務も、同じキャンセル済み分岐で処理する。レコードの配送は
+    // cancelled で確定しており、残ったクローズの受け入れを永続的に保持するのは保留中の台帳行だけで
+    // ある。処理を再開させられるのは検出ページだけである。
     @Test
     void keepsACloseDebtDiscoverableOnTheCancelledArm() {
         long now = 400_000L;
@@ -488,6 +528,7 @@ class ChildResultRelayStoreTest {
                 .extracting(PendingChild::childRunId)
                 .containsExactly("run-debt");
         // Terminal classifications drop it; the parked debt never is one.
+        // 終端の分類に達した行は検出対象から外す。保留中のクローズ義務は終端の分類にはならない。
         relayStore.classify(relayStore.find(TENANT, session, "run-debt"),
                 "owner", "done", null, now + 2_000);
         assertThat(relayStore.findPendingChildren("owner", now + 3_000, 10))
@@ -500,6 +541,11 @@ class ChildResultRelayStoreTest {
     // where the host cannot close the child, exactly as when the close is
     // admitted at once; a proven result retires `done`/`delivered`. Either
     // way the owed close parks, discoverable, on its own row.
+    // #14165 FG10d。クローズ義務が残っても、走査が確定した分類は書き換えない。結果を示す証跡が残ってい
+    // ない実行（復旧ブロックのワークフローや、続行を断念した場合）は、ホストが子を閉じられない場合
+    // でも、即座にクローズを受け入れた場合と同じく走査と配送行を unknown で終了する。
+    // 結果が判明した場合は done と delivered で終了する。いずれも残ったクローズは別の行で保留し、
+    // 検出可能にしておく。
     @Test
     void retainsACloseDebtUnderTheWalksOwnClassification() {
         long now = 450_000L;
@@ -548,6 +594,9 @@ class ChildResultRelayStoreTest {
     // the earliest arms (`binding`): narrower arm-2 state lists made
     // this combination permanently undiscoverable even before a parent
     // close, so no reconciliation could ever find it.
+    // 続行を断念した結果の確定はコミットされたものの、続く close_debt の書き込みが失敗すると、配送は
+    // cancelled でも台帳は初期の binding 分岐をまだたどっている。第 2 分岐の状態一覧を狭くすると、
+    // 親のクローズ前からこの組み合わせが永久に検出できず、照合処理でも見つけられなかった。
     @Test
     void keepsABindingRowDiscoverableAfterSettlement() {
         long now = 500_000L;
@@ -570,6 +619,9 @@ class ChildResultRelayStoreTest {
     // Debts sort after every other due row: one accumulates per finished
     // child where close is unavailable, and ahead of the bounded page they
     // would keep a newer launch from ever being reached.
+    // 残ったクローズ義務は、期日が来た他のすべての行の後に並べる。クローズできない環境では、終了した子
+    // ごとに一件ずつ蓄積する。これらが件数制限付きページの先頭を占めると、新しい起動に到達でき
+    // なくなる。
     @Test
     void sortsCloseDebtsAfterNewerDueWork() {
         long now = 600_000L;
@@ -586,6 +638,7 @@ class ChildResultRelayStoreTest {
                 .extracting(PendingChild::childRunId)
                 .containsExactly("run-z-new");
         // Retire the fixture rows: the discovery page is fleet-wide.
+        // フィクスチャーの行を終了扱いにする。検出ページはワーカー群全体で共有するためである。
         relayStore.classify(relayStore.find(TENANT, session,
                 "run-a-old-debt"), "owner", "done", null, now + 2_000);
         relayStore.classify(relayStore.claim(TENANT, session, "run-z-new",
@@ -628,6 +681,7 @@ class ChildResultRelayStoreTest {
             String run = runs.get(index);
             long createdAt = index == 4 ? 9 : 10;
             // Debt ordering belongs to the operation, not its optional record.
+            // 未処理の義務の並び順は、任意のレコードではなく操作自体に属する。
             insertRecordRow("scope-tie", session, run, "workflow",
                     "planned", "pending", debt ? 100 - index : createdAt);
             if (debt) {
@@ -676,6 +730,7 @@ class ChildResultRelayStoreTest {
                 relayStore.classify(close, "owner", closeState, null, now - 90);
             }
             // Keep START eligible so only NOT EXISTS can exclude this record.
+            // START は対象に残し、このレコードを除外できる条件が NOT EXISTS だけになるようにする。
             jdbc.update("UPDATE ma_operation SET state = 'binding'"
                             + " WHERE scope_kind = 'SESSION' AND scope_id = ? AND operation_id = ?"
                             + " AND operation_kind = 'CHILD_SESSION_START'",
@@ -750,11 +805,16 @@ class ChildResultRelayStoreTest {
     // `ready`) and never carries the execution enum — a column read
     // classifies every row started and wedges the give-up chain behind
     // verdicts the wire keeps refusing.
+    // 実行の証跡はレコード自体の本体にある。runtime_state 列は Runtime の状態を射影した値（unbound、
+    // provisioning、ready）で、実行状態の列挙値を保持しない。この列だけで判断するとすべての行を開始
+    // 済みと分類し、通信側が拒否し続ける判定によって断念処理が先に進めなくなる。
     @Test
     void readsTheExecutionLineFromTheRecordBody() {
         String session = UUID.randomUUID().toString();
         // `delivered` keeps the fixtures off the fleet-wide discovery
         // page; only the execution read is under test here.
+        // delivered によってフィクスチャーを全ワーカー共通の検出ページから外し、この検査を実行状態の
+        // 読み取りだけに絞る。
         insertRecordRow("scope-e", session, "run-exec-intent",
                 "child_agent", "delivered", "pending");
         jdbc.update("UPDATE ma_session_record SET"
@@ -778,16 +838,21 @@ class ChildResultRelayStoreTest {
                 "run-exec-dispatch")).isEqualTo("dispatch_started");
         // A terminal record projects a null runtime_state; the body
         // still answers its execution line.
+        // 終端状態のレコードは runtime_state を null として射影するが、その本体からは引き続き実行状態を
+        // 取得できる。
         insertRecordRow("scope-e", session, "run-exec-settled",
                 "child_agent", "delivered", "completed");
         insertRecordBody("resource-run-exec-settled", session, "settled");
         assertThat(relayStore.executionState(TENANT, session,
                 "run-exec-settled")).isEqualTo("settled");
         // No committed record row at all is the never-started answer.
+        // コミット済みのレコード行が一つもないことが、未開始を示す。
         assertThat(relayStore.executionState(TENANT, session,
                 "run-missing")).isNull();
         // A row whose body cannot prove the line owes the caller a
         // bounded retry, never a guessed verdict.
+        // 行の本体から実行状態を確定できない場合は、判定を推測せず、呼び出し元に上限付きの再試行を
+        // 求める。
         insertRecordRow("scope-e", session, "run-exec-corrupt",
                 "child_agent", "delivered", "pending");
         assertThatThrownBy(() -> relayStore.executionState(TENANT,
@@ -816,6 +881,8 @@ class ChildResultRelayStoreTest {
     // Two workers read the same expired lease; the first renews it. The
     // second, deciding from its stale read, must meet that fresh lease
     // rather than take the run's walk over as well.
+    // 二つのワーカーが同じ期限切れリースを読み、先に一方が更新する。古い読み取りに基づいて判断するもう
+    // 一方は更新後のリースを尊重し、同じ実行の走査を引き継いではいけない。
     @Test
     void anExpiredLeaseIsWonByOneOfTwoWorkersThatReadIt() {
         String session = UUID.randomUUID().toString();
@@ -859,6 +926,8 @@ class ChildResultRelayStoreTest {
         assertThat(turn.dispatched()).isTrue();
         // A Turn whose admission never landed is a pre-admission failure,
         // never dispatch proof (R23's cascade producer).
+        // 受け入れが一度も成立しなかった Turn は、受け入れ前の失敗であり、ディスパッチ済みの証拠にはなら
+        // ない（R23 の連鎖処理の生成側）。
         jdbc.update("INSERT INTO ma_turn (tenant_id, session_id,"
                         + " turn_id, prompt_id, input_json, payload_digest,"
                         + " status, is_submission_attempted, gmt_create,"
@@ -869,6 +938,7 @@ class ChildResultRelayStoreTest {
         assertThat(relayStore.latestTurn(TENANT, session).dispatched())
                 .isFalse();
         // H4d-b: the first Turn stays the task the child was created with.
+        // H4d-b。最初の Turn は、子の作成時に指定したタスクとして保持する。
         assertThat(relayStore.firstTurn(TENANT, session).turnId())
                 .isEqualTo("turn-1");
         assertThat(relayStore.firstTurn(TENANT, UUID.randomUUID().toString()))
@@ -885,6 +955,9 @@ class ChildResultRelayStoreTest {
         // NEWEST assistant message wins over an older assistant and over
         // a newer non-assistant row, and the chosen item's output_text
         // parts join in sequence order.
+        // R1-90。結果照会の二つの判定を確認する。古いアシスタントのメッセージや、より新しくても
+        // アシスタント以外の行よりも、最新のアシスタントメッセージを選ぶ。選ばれた項目の output_text
+        // の各部分はシーケンス順に連結する。
         jdbc.update("INSERT INTO ma_message (tenant_id, session_id,"
                         + " item_id, turn_id, item_type, item_role,"
                         + " item_status, attributes_json, first_sequence,"

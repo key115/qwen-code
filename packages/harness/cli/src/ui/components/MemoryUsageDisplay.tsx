@@ -33,7 +33,7 @@ export const MemoryUsageDisplay: React.FC<{
     };
 
     const intervalId = setInterval(updateMemory, 2000);
-    updateMemory(); // Initial update
+    updateMemory(); // Initial update（初回の表示更新）
     return () => clearInterval(intervalId);
   }, [color, isActive]);
 

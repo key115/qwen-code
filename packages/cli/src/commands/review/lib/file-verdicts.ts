@@ -29,12 +29,27 @@
 // environment keeps the commit anchor and only the machine that reviewed
 // keeps rebase survival — the same graceful degradation the cache has always
 // had.
+// PR のレビューでリベースをまたいで使える、ファイルの内容に基づく判定。
+// コミットの基準点は履歴に結び付く。
+// リベース後に rescope が古い SHA を拒否するのは正しいが（間違ったコードの範囲を読むのを防ぐ）、増分レビューの代わりに全範囲の確認が必要になる。
+// 前回実際に読んだ差分は、各ファイルのベース側と head 側のツリーエントリの組で決まる。
+// ツリーエントリは内容で識別され履歴に依存しない。
+// リベースしてもファイルの差分が同じなら、組は問題なしを確認したラウンドとバイト単位で同一で、判定を引き継げる。
+// ファイル自身の変更を修正したり、マージベースが変わったりして組が変化した場合は、そのファイル全体を再び対象にする。
+// 識別には oid とモードの両方を使う。
+// 実行ビットの変更や通常ファイルとシンボリックリンクの切り替えも git diff に行として現れ、内容だけ同じでも同じ差分とはいえない。
+// 今回読む内容を表す組は fetch-pr が取得時に記録し、ローカルの場合の内容候補と同様に、Step 8 で十分な作業量で問題なしと確認されたときだけレビューキャッシュに採用する。
+// 100ファイル分のマップは脚注の LEDGER_MAX_BYTES に収まらないので、レビュー投稿のマーカーには載せない。
+// 新しい環境ではコミットの基準点を使い、リベース後の引き継ぎは実際にレビューしたマシンだけが使える。
+// 従来のキャッシュと同じ段階的な代替動作である。
 
 import { renderingAttributes, UNHASHABLE } from './local-anchor.js';
 import { gitRaw } from './git.js';
 import { LITERAL_PATHSPECS } from './diff-flags.js';
 
 /** A file absent on one side: created by the PR, or deleted by it. */
+// 片側にファイルがない場合。
+// PR が作成したか、削除したファイル。
 export const NO_BLOB = 'absent';
 
 /**
@@ -46,6 +61,10 @@ export const NO_BLOB = 'absent';
  * here to close — two rounds whose probes both failed would read as
  * unchanged. `changedPairs` treats it as changed on either side.
  */
+// 属性の検査で表示方法を取得できなかったことを表す値。
+// local-anchor の UNHASHABLE と同じく、意味は比較時の扱いで決まる。
+// 定数をそのまま文字列で比べると、2ラウンドとも取得が失敗した場合に変化なしとなる。
+// そのため changedPairs はどちらかの側がこの値なら変更として扱う。
 const UNANSWERED_ATTRS = 'unanswered';
 
 export interface BlobPair {
@@ -61,6 +80,10 @@ export interface BlobPair {
    * recording `absent/absent` in both trees. Optional, so a record written
    * before this field reads as changed once and is re-recorded.
    */
+  // Git がそのパスについて報告した、実際に有効な差分表示の属性。
+  // 二つの blob が示す内容の変化だけでは、同じ表示になるかは判断できない。
+  // レビュー側の未追跡の .gitattributes はどちらのツリーでも不在だが、git diff の表示に反映される。
+  // この項目を省略可能にし、古い記録は初回だけ変更扱いにして記録し直す。
   attrs?: string;
 }
 
@@ -68,6 +91,8 @@ export type FileVerdicts = Record<string, BlobPair>;
 
 /** A verdicts map that keys arbitrary file paths safely — `__proto__`
  *  included: on a plain object that assignment is a silent no-op. */
+// __proto__ を含む任意のファイルパスをキーとして扱える判定マップ。
+// 通常のオブジェクトだとそのキーへの代入が黙って反映されない。
 function nullProtoMap<T>(): Record<string, T> {
   return Object.create(null) as Record<string, T>;
 }
@@ -91,6 +116,14 @@ function nullProtoMap<T>(): Record<string, T> {
  * A ref that cannot be listed at all returns null: the caller must treat the
  * whole lookup as unusable rather than reading "everything absent".
  */
+// 指定 ref の各パスについて、モードと oid からなるツリーエントリの識別情報を200パスごとの ls-tree でまとめて得る。
+// ref にないものは NO_BLOB とする。
+// pathspec は作業ディレクトリ基準なので repoRoot に固定する。
+// サブディレクトリから実行すると一致しない pathspec が終了値0で空の出力を返し、全 ref のすべてのパスが NO_BLOB で同じに見え、代替処理が暗黙にスキップされてしまう。
+// 一覧は CRLF を正規化するテキスト用関数ではなく gitRaw でバイト列として読む。
+// -z はパスのバイトを保つためにある。
+// 現在は一致しないパスが NO_BLOB のままでも、changedPairs がベース不在の組を引き継がず再確認するが、正確に読めば CRLF を含む名前でも毎回確認し直す必要がない。
+// ref の一覧自体が取得不能なら null とし、すべて不在と解釈せず、照会全体を使えないと扱う。
 export function blobsAt(
   repoRoot: string,
   ref: string,
@@ -127,6 +160,11 @@ export function blobsAt(
     // The whole lookup goes unusable rather than resolving the wrong file —
     // the caller degrades to the full-range review, which is the direction
     // every other failure here takes.
+    // NUL 終端で、モード・種別・oid の後ろにタブ区切りでパスがある。
+    // -z は非ASCIIパスを変形する C 言語風の引用も無効にする。
+    // バイトを保持した一覧でも、デコード時に不正な UTF-8 のバイトが U+FFFD に置き換わると、実際に U+FFFD を含む別ファイルとキーが重なる。
+    // 両側で別ファイルの組を記録して、編集済みのファイルが未変更扱いになり、問題なしの判定が引き継がれてしまう。
+    // 別ファイルに解決するより照会全体を利用不能とし、他の失敗時と同じ全範囲のレビューへ戻す。
     const text = raw.toString('utf8');
     if (text.includes('\uFFFD')) return null;
     const seen = new Set<string>();
@@ -138,6 +176,8 @@ export function blobsAt(
       const path = record.slice(tab + 1);
       // Two records decoding to one key is the same aliasing by another
       // route (a repo can hold both spellings).
+      // 二つの記録が同じキーにデコードされるのも、別の形で起こる同じ衝突。
+      // リポジトリには両方の名前が存在し得る。
       if (seen.has(path)) return null;
       seen.add(path);
       if (meta.length >= 3 && Object.hasOwn(out, path)) {
@@ -160,6 +200,11 @@ export function blobsAt(
  * to remember. They carry `NO_BLOB` on a side where they do not exist, like
  * any other path.
  */
+// 指定パスについて base と head の組を記録する。
+// そのラウンドで変更していなくても、それらに効く .gitattributes も含める。
+// binary、-diff、text などが blob の表示を決め、実際に確認するのはその表示なので、これらを無視すると未確認の差分に問題なしの判定を引き継ぎ得る。
+// 読み手の changedPairs が判断できるのは書き手が記録した範囲だけなので、呼び出し側任せにせずここで追加する。
+// 存在しない側は他のパスと同じ NO_BLOB とする。
 export function blobPairs(
   repoRoot: string,
   baseSha: string,
@@ -187,6 +232,12 @@ export function blobPairs(
   // record even when both blobs stand still. It is machine-local by nature,
   // which is the safe direction: another checkout reads it as changed and
   // re-reviews.
+  // 実際に有効な表示方法も、ツリーからの推定ではなく Git に問い合わせる。
+  // 属性ファイルの blob だけで見えるのは二つのツリーが含むものだけで、未追跡の .gitattributes は両側とも不在のまま git diff に効く。
+  // 最初のラウンドではバイナリの差異しか見えず、ファイルを取り除いた次回には、同じツリーの全ハンクが見えても組の値は同じなので、未確認のハンクに判定を引き継ぎかねない。
+  // 正本となる check-attr は、作業ツリーのファイル、.git/info/attributes、設定上の差分ドライバーなど、Git が使うすべての情報源を Git の優先順位で扱う。
+  // 結果をパスごとの第3項目として加え、両 blob が同じでも表示の変化を記録する。
+  // この情報は本質的にマシン固有であり、別のチェックアウトで変更と判定して再レビューする方が安全である。
   const attrs = renderingAttributes(
     repoRoot,
     paths.filter((p) => out[p] !== undefined),
@@ -200,6 +251,10 @@ export function blobPairs(
     // `undefined === undefined`, and a clean verdict transferred over a
     // rendering neither round ever certified. Failing closed costs a
     // re-review; failing open costs the review.
+    // 属性を取得できなかったパスには、欠落の代わりに必ず不一致とする値を入れる。
+    // 検査自体が失敗すると renderingAttributes は catch で空オブジェクトを返す。
+    // 何も記録しないと、2ラウンドとも失敗したとき undefined 同士として一致し、どちらも確認できていない表示に問題なしの判定が移っていた。
+    // 再レビューの手間は、確認そのものを省いてしまうより小さい。
     out[p].attrs = attrs[p] ?? UNANSWERED_ATTRS;
   }
   return out;
@@ -216,11 +271,16 @@ export function blobPairs(
  * so neither travels with the PR, and a round cannot be made to disagree with
  * itself through them.
  */
+// 指定パスに適用され得る .gitattributes を、リポジトリルートと各パスのすべての祖先ディレクトリから挙げる。
+// ディスクを別途走査せず文字列から導く。
+// 存在しないファイルは両側とも NO_BLOB となって影響せず、ls-tree の項目が一つ増えるだけで済む。
+// Git は .git/info/attributes とユーザーのグローバル属性も読むが、どちらもツリーに属さずPRに付いてこないので、これらを使って同じラウンドの中で結果を矛盾させることはできない。
 function governingAttributePaths(paths: readonly string[]): string[] {
   const out = new Set<string>([GITATTRIBUTES]);
   for (const p of paths) {
     const parts = p.split('/');
     // The last element is the filename, so stop before it.
+    // 最後の要素はファイル名なので、その手前で止める。
     for (let i = 1; i < parts.length; i++) {
       out.add(`${parts.slice(0, i).join('/')}/${GITATTRIBUTES}`);
     }
@@ -233,6 +293,8 @@ function governingAttributePaths(paths: readonly string[]): string[] {
  * Malformed → null, and the caller degrades to the full review — the same
  * untrusted-boundary posture as every other cache read.
  */
+// モデルが採用したキャッシュから読んだ fileVerdicts のマップを検証する。
+// 不正なら null を返し、他のキャッシュ読み取りと同様、呼び出し側は全範囲のレビューに戻る。
 export function readFileVerdicts(raw: unknown): FileVerdicts | null {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
     return null;
@@ -249,6 +311,10 @@ export function readFileVerdicts(raw: unknown): FileVerdicts | null {
     // `changedPairs` saw a difference on every attrs-bearing file every
     // round and no verdict ever transferred. A record written before the
     // field legitimately has none, which reads as changed once.
+    // 第3項目も読み戻す。
+    // ここで落とすと、キャッシュ経由の記録には attrs がなく、新たに計算した組にだけ取得結果が入る。
+    // changedPairs は毎ラウンド、属性の付いた全ファイルを変更とみなし、逆に判定がまったく引き継がれなくなる。
+    // この項目ができる前の記録に値がないのは正当で、その場合だけ最初の1回を変更とする。
     out[path] = {
       base: p.base,
       head: p.head,
@@ -259,6 +325,7 @@ export function readFileVerdicts(raw: unknown): FileVerdicts | null {
 }
 
 /** Every `.gitattributes` path either side recorded, in one set. */
+// どちらかの側で記録された .gitattributes の全パスを一つの集合にする。
 function attributePaths(...sides: FileVerdicts[]): string[] {
   const out = new Set<string>();
   for (const side of sides) {
@@ -277,6 +344,9 @@ function attributePaths(...sides: FileVerdicts[]): string[] {
  * producer is what has to include them; this is the consumer's half, and it
  * fails safe on what it can see.
  */
+// この記録に含まれる .gitattributes が二つの状態の間で変わったかを調べる。
+// blobPairs には計画のファイル一覧が渡されるため、記録されていない属性ファイルはここから判断できない。
+// 必要なものを含めるのは生成側の役目で、こちらの読み取り側は見える範囲で保守的に判断する。
 function attributesMoved(
   recorded: FileVerdicts,
   current: FileVerdicts,
@@ -285,6 +355,8 @@ function attributesMoved(
     const rec = Object.hasOwn(recorded, p) ? recorded[p] : undefined;
     const cur = Object.hasOwn(current, p) ? current[p] : undefined;
     // Present on one side only is a move: added, deleted, or newly in scope.
+    // 片側にだけある場合も変化とみなす。
+    // 追加・削除、または新たに対象に入った場合が該当する。
     if (!rec || !cur) return true;
     return rec.base !== cur.base || rec.head !== cur.head;
   });
@@ -307,6 +379,13 @@ const GITATTRIBUTES = '.gitattributes';
  * round ever read. Added files re-enter every round; their incremental
  * saving is the one this identity cannot carry soundly.
  */
+// 組が変わったパスと、過去の判定を移せない未記録のパスを返す。
+// paths は現在の計画のファイル一覧で、以前の記録にだけあり現行差分が触れないファイルはレビュー対象に加えない。
+// ベース側が NO_BLOB の組は値が同じでも引き継がない。
+// マージベースにパスがなかったという状態は、内容を変えないリネームの移動先にも当たり、ここでは移動元を参照していない。
+// 後で旧パスを戻して新パスも同じ内容のコピーとして残した場合、組が完全に同じでも実際の差分は未確認の新規追加になる。
+// 追加ファイルは毎ラウンド対象に戻す。
+// この識別方法で確実には節約できない部分である。
 export function changedPairs(
   recorded: FileVerdicts,
   current: FileVerdicts,
@@ -327,6 +406,13 @@ export function changedPairs(
   // of them retires every transferable verdict for this round — coarse, and
   // the fail-safe direction: a full review costs tokens, a transferred
   // verdict over an unread rendering costs the review.
+  // .gitattributes が決めるのは blob の表示であり、ラウンドが読むのはその表示である。
+  // binary、-diff、text は同じバイト列でも git diff の表示を変え、一方の履歴ではバイナリの違いだけ、もう一方では各ハンクが見えることもある。
+  // これらのファイルはツリー内でPRから変更でき、モードと oid だけでは変化が見えない。
+  // 未確認のハンクが初めて表示された場合も、内容がバイナリ表示に隠れた場合も、以前の判定を引き継ぐのは正しくない。
+  // 属性ファイルは一つのサブツリーに効き、適用される集合もツリーによって変わるので、各組には埋め込まずここで判定する。
+  // どれかが変わればそのラウンドで引き継げる判定を一律に無効化する。
+  // 全レビューにはトークンを使うが、未確認の表示を確認済みにするのを避けられる。
   if (attributesMoved(recorded, current)) return [...paths];
   return paths.filter((p) => {
     const rec = Object.hasOwn(recorded, p) ? recorded[p] : undefined;
@@ -345,6 +431,12 @@ export function changedPairs(
     // driver configured — recorded verbatim by `blobPairs`, and a plain
     // constant like the sentinel above: `local-anchor`'s standard is that it
     // never equals, not even itself, so it is refused here the same way.
+    // 表示は第3項目で、blob だけを比較すると記録する意味がない。
+    // 未追跡の .gitattributes は両 blob を変えず attrs を変えるためである。
+    // 以前の記録にこの項目がなければ初回だけ変更とし、記録し直す。
+    // UNHASHABLE は取得側自身が返す、決して一致とみなさない値。
+    // diff 属性の値が set・unset と綴られている場合、ドライバー名をデコードできない場合、diff.unspecified ドライバーが設定されている場合などに blobPairs がそのまま記録する。
+    // 上記の特殊値と同じく普通の定数だが、local-anchor の方針どおり自分自身とも一致しないものとして、ここでも引き継ぎを拒否する。
     if (
       rec.attrs === UNANSWERED_ATTRS ||
       cur.attrs === UNANSWERED_ATTRS ||

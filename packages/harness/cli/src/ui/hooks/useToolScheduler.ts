@@ -27,12 +27,15 @@ const MAX_RETIRED_TOOL_CALL_IDS = 512;
  * The shape expected by the TUI projection layer.
  * It matches the Core ToolCall structure + the UI metadata flag.
  */
+// TUI の表示変換層が受け取る形。
+// コアの ToolCall に UI のメタデータのフラグを加えた構造に対応する。
 export type TrackedToolCall = ToolCall & {
   responseSubmittedToAssistant?: boolean;
   subagentHistory?: SubagentActivityItem[];
 };
 
 // Narrowed types for specific statuses
+// 各状態に絞り込んだ型。
 export type TrackedWaitingToolCall = Extract<
   TrackedToolCall,
   { status: 'awaiting_approval' }
@@ -49,6 +52,7 @@ export type TrackedCancelledToolCall = Extract<
 /**
  * Projects tool-call snapshots published by the per-agent executors.
  */
+// エージェント別の実行器が発行するツール呼び出しのスナップショットを UI 用に変換する。
 export function useToolScheduler(
   _onComplete: (tools: CompletedToolCall[]) => Promise<void>,
   config: Config,
@@ -62,6 +66,7 @@ export function useToolScheduler(
   RetireToolCallsFn,
 ] {
   // State stores tool calls organized by their originating toolCallScopeId
+  // 呼び出し元の toolCallScopeId ごとにツール呼び出しをまとめて状態に保持する。
   const [toolCallsMap, setToolCallsMap] = useState<
     Record<string, TrackedToolCall[]>
   >({});
@@ -103,6 +108,12 @@ export function useToolScheduler(
       // The UI already wrote a synthetic cancelled history item in cancelTurn();
       // accepting later success/progress updates would show the cancelled tools
       // again as running or completed.
+      // _startBatch() の finally で clearBatch() が発行する空更新を読み飛ばす。
+      // 受け入れると完了済みツールを追加する利用側の useEffect より先に toolCallsMap が消え、ツールが一瞬だけ表示されて消える。
+      // 新規バッチの開始時には schedule() がすでに状態を空にするため UI には不要。
+      // 今後は明示的な問い合わせライフサイクルのイベントから状態を組み立て、空更新でも表示を失わないようにする。
+      // cancelAll() 後はキャンセル済みバッチの遅れて届く更新も破棄する。
+      // cancelTurn() がすでにキャンセルを表す履歴を記録しており、後から進行や成功を受け取ると実行中や完了として再表示されるため。
       if (cancelledCallIdsRef.current.size > 0) {
         const eventCallIds = visibleToolCalls.map((tc) => tc.request.callId);
         const isCancelledBatchUpdate =
@@ -116,6 +127,7 @@ export function useToolScheduler(
       }
 
       // Update output timer for UI spinners (Side Effect)
+      // UI のスピナー用に出力タイマーを更新する副作用。
       const hasExecuting = visibleToolCalls.some(
         (tc) => tc.status === CoreToolCallStatus.Executing,
       );
@@ -133,6 +145,8 @@ export function useToolScheduler(
         // 2. Were previously shown (e.g., they are now executing or completed).
         // This prevents "thinking" tools (reads/searches) from flickering in the UI
         // unless they specifically required user interaction.
+        // ルート以外のスケジューラーでは、現在承認待ちのツールと、以前表示していて現在は実行中または完了したツールだけを表示する。
+        // 読み取りや検索などの思考中のツールは、明示的なユーザー操作が必要な場合だけ表示し、画面のちらつきを抑える。
         const filteredToolCalls = isRoot
           ? visibleToolCalls
           : visibleToolCalls.filter(
@@ -143,6 +157,7 @@ export function useToolScheduler(
 
         // If this is a subagent and we have no tools to show and weren't showing any,
         // we can skip the update entirely to avoid unnecessary re-renders.
+        // サブエージェントから表示するツールがなく、直前にも何も表示していなかった場合は、不要な再描画を避けるため更新全体を省ける。
         if (
           !isRoot &&
           filteredToolCalls.length === 0 &&
@@ -220,6 +235,7 @@ export function useToolScheduler(
   );
 
   // Flatten the map for the UI components that expect a single list of tools.
+  // ツールを単一の一覧で受け取る UI のため、対応表を平坦化する。
   const toolCalls = useMemo(
     () => Object.values(toolCallsMap).flat(),
     [toolCallsMap],
@@ -227,6 +243,7 @@ export function useToolScheduler(
   latestToolCallsRef.current = toolCalls;
 
   // Provide a setter that maintains compatibility with legacy [].
+  // 従来の空配列による指定との互換性を維持する更新関数を提供する。
   const setToolCallsForDisplay = useCallback(
     (action: React.SetStateAction<TrackedToolCall[]>) => {
       setToolCallsMap((prev) => {
@@ -239,10 +256,12 @@ export function useToolScheduler(
         }
 
         // Re-group by toolCallScopeId to preserve multi-scheduler state
+        // 複数のスケジューラーの状態を保つため、toolCallScopeId ごとにまとめ直す。
         const nextMap: Record<string, TrackedToolCall[]> = {};
         for (const call of nextFlattened) {
           // All tool calls should have a toolCallScopeId from the core.
           // Default to ROOT_TOOL_CALL_SCOPE_ID as a safeguard.
+          // すべてのツール呼び出しにはコアから toolCallScopeId が付くはずだが、欠けていれば予備として ROOT_TOOL_CALL_SCOPE_ID を使う。
           const sid = call.toolCallScopeId ?? ROOT_TOOL_CALL_SCOPE_ID;
           if (!nextMap[sid]) {
             nextMap[sid] = [];
@@ -268,6 +287,7 @@ export function useToolScheduler(
 /**
  * ADAPTER: Merges UI metadata (submitted flag).
  */
+// UI のメタデータ（送信済みフラグ）を結合するアダプター。
 function adaptToolCalls(
   coreCalls: ToolCall[],
   prevTracked: TrackedToolCall[],

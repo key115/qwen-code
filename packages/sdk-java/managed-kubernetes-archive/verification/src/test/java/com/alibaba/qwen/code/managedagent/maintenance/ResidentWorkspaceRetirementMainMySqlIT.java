@@ -71,6 +71,8 @@ class ResidentWorkspaceRetirementMainMySqlIT {
             assertThat(process.waitFor(30, TimeUnit.SECONDS)).isTrue();
             assertThat(process.exitValue()).as("Private maintenance process must succeed; stderr: %s", errors).isZero();
             // spring-jcl can report classpath discovery before Boot configures logging.
+            // Boot がログ出力を設定するより先に、spring-jcl が
+            // クラスパスの検出結果を報告することがある。
             String value = Files.readString(output, StandardCharsets.UTF_8).lines()
                     .filter(line -> !line.startsWith("Standard Commons Logging discovery in action with spring-jcl:"))
                     .collect(java.util.stream.Collectors.joining("\n")).strip();

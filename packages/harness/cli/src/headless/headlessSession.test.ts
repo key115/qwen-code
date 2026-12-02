@@ -103,6 +103,9 @@ describe('headless background wind-down policy', () => {
     // A foreground process has no external host to wind it down, so the
     // daemon's 10s bound must apply to -p too; otherwise a background task
     // that never exits keeps the CLI alive for the full 600s wait ceiling.
+    // フォアグラウンドのプロセスには外から終了させるホストがないため、
+    // -p にもデーモンと同じ 10 秒の上限を適用する。適用しないと、
+    // 終了しないバックグラウンドタスクのために CLI が最大 600 秒間残る。
     const { session } = createSession();
     expect(session['backgroundWindDownPolicy']()).toEqual({
       waitCeilingMs: 600_000,

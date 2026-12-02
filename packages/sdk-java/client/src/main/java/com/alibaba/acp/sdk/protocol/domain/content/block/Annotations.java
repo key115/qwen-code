@@ -10,6 +10,7 @@ public class Annotations extends Meta {
     private String lastModified;
 
     // Getters and setters
+    // ゲッターとセッター
     public List<Role> getAudience() {
         return audience;
     }
@@ -35,6 +36,7 @@ public class Annotations extends Meta {
     }
 
     // Inner class for Role
+    // Role を表す内部クラス。
     public static class Role {
         private String role;
 

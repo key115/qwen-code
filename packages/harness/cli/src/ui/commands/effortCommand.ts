@@ -201,6 +201,8 @@ export const effortCommand: SlashCommand = {
           // Ordinary /effort selections explicitly leave UltraCode. Keep this
           // command-level behavior out of Config.setReasoningEffort(): control
           // requests that only update effort do not implicitly change it.
+          // 通常の /effort 選択では UltraCode を明示的に解除する。
+          // 強度だけを更新する制御要求が暗黙に UltraCode を変更しないよう、この挙動は Config.setReasoningEffort() に含めず、コマンド内で処理する。
           gcConfig.setUltracode?.(false);
           addEffortCommandResult(
             context,

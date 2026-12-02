@@ -8,6 +8,17 @@
 //!
 //! For clicks, coordinates are window-client-relative (ScreenToClient applied
 //! if screen coords are given). We pack with MAKELPARAM(x,y).
+//!
+//! Windows のバックグラウンド入力を合成する。
+//!
+//! CuaDriver.Win のリファレンスに合わせ、次の方式を使う。
+//! - マウスは LPARAM(x,y) に座標を詰め、PostMessageW(WM_LBUTTONDOWN/UP) で
+//! 送る。PostMessage は非同期で、対象ウィンドウをアクティブにしない。
+//! - テキスト入力は一文字ごとに PostMessageW(WM_CHAR) で送る。
+//! - キーの押下には PostMessageW(WM_KEYDOWN) と PostMessageW(WM_KEYUP) を使う。
+//!
+//! クリック座標はウィンドウのクライアント領域を基準にする。画面座標が渡された
+//! 場合は ScreenToClient で変換する。座標は MAKELPARAM(x,y) で詰める。
 
 pub mod delivery;
 pub mod inject;
@@ -43,6 +54,9 @@ use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
 
 /// Windows mandatory integrity-level RIDs. Higher = more privileged. See
 /// https://learn.microsoft.com/en-us/windows/win32/secauthz/mandatory-integrity-control
+///
+/// Windows の必須整合性レベルを表す RID。値が高いほど権限が強い。
+/// https://learn.microsoft.com/en-us/windows/win32/secauthz/mandatory-integrity-control を参照。
 #[allow(dead_code)]
 mod il {
     pub const UNTRUSTED: u32 = 0x0000;
@@ -85,6 +99,9 @@ fn uipi_blocked_message(hwnd: u64, pid: u32, target: u32, own: u32) -> String {
 
 /// Read the mandatory integrity level (the last sub-authority of the
 /// integrity SID) of a process handle. Returns `None` on any API failure.
+///
+/// プロセスハンドルの必須整合性レベル（整合性 SID の最後の
+/// サブオーソリティ）を読み取る。API 呼び出しに失敗した場合は `None` を返す。
 unsafe fn process_integrity_rid(process: HANDLE) -> Option<u32> {
     let mut token = HANDLE::default();
     if OpenProcessToken(process, TOKEN_QUERY, &mut token).is_err() {
@@ -94,6 +111,9 @@ unsafe fn process_integrity_rid(process: HANDLE) -> Option<u32> {
     // First call: probe required buffer size. Returns ERROR_INSUFFICIENT_BUFFER
     // and writes `needed`; we don't check the error because we always need a
     // second call to actually populate `buf`.
+    // 最初の呼び出しで必要なバッファーサイズを調べる。ERROR_INSUFFICIENT_BUFFER が
+    // 返り、`needed` に必要量が入る。`buf` に実データを入れるには、
+    // いずれにしても2回目の呼び出しが要るため、ここではエラーを調べない。
     let _ = GetTokenInformation(token, TokenIntegrityLevel, None, 0, &mut needed);
     if needed == 0 {
         let _ = CloseHandle(token);
@@ -145,6 +165,14 @@ unsafe fn process_integrity_rid(process: HANDLE) -> Option<u32> {
 /// This check is shared by background `PostMessage` and foreground `SendInput`
 /// paths. Returning a diagnostic before either attempt is the minimum honest
 /// behavior: the caller learns it can't drive this target and why.
+///
+/// 現在のプロセスから `hwnd` への入力が UIPI（ユーザーインターフェース特権の
+/// 分離）でブロックされるなら、呼び出し元が対処可能なエラーとして
+/// 表示するための診断文を返す。それ以外は `None`。
+///
+/// このチェックは、バックグラウンドの `PostMessage` と
+/// フォアグラウンドの `SendInput` の両方で使う。送信前に診断結果を
+/// 返せば、呼び出し元は対象を操作できないことと、その理由を把握できる。
 pub fn post_message_blocked_by_uipi(hwnd: u64) -> Option<String> {
     let h = HWND(hwnd as *mut _);
     let mut pid: u32 = 0;

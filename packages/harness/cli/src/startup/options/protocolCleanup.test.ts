@@ -50,6 +50,7 @@ describe('protocol root resource cleanup', () => {
       }
     });
     // The real ACP client invokes common cleanup when the connection closes.
+    // 実際の ACP クライアントは接続が閉じたときに共通の後片付け処理を呼ぶ。
     mocks.acp.mockImplementation(() => mocks.runCleanup());
   });
 

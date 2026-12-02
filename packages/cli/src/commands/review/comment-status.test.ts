@@ -121,6 +121,8 @@ describe('buildThreadStatuses — thread grouping', () => {
     // Parity with the context file's re-check section: a Critical posted
     // without attribution carries its severity only in the invisible
     // marker, and only the reviewing account's markers count.
+    // コンテキストファイルの再確認セクションと同じ規則。
+    // 帰属表示を付けずに投稿した Critical の重大度は非表示の印だけに含まれ、レビュー実行アカウント自身の印だけを数える。
     const [own] = buildThreadStatuses(
       [
         comment({
@@ -155,6 +157,8 @@ describe('buildThreadStatuses — thread grouping', () => {
     // the state a failed identity lookup used to swallow silently, where a
     // planted marker from a ghost or deleted author would otherwise
     // promote to a blocker.
+    // me が空のときは、印に基づく分岐を決して成立させない。
+    // 識別情報の照会失敗が以前は黙って無視され、この状態で存在しない著者や削除された著者の印がブロッカーに昇格しえた。
     const [t] = buildThreadStatuses(
       [
         comment({
@@ -181,6 +185,8 @@ describe('buildThreadStatuses — thread grouping', () => {
     );
     // Both point at each other; neither is a root. Nothing to report, but
     // the walk must terminate.
+    // 両方がお互いを指しており、ルートがない。
+    // 報告は空でよいが、探索は終了しなければならない。
     expect(threads).toHaveLength(0);
   });
 
@@ -271,6 +277,9 @@ describe('buildThreadStatuses — signals', () => {
     // the negation branch is exercised: "blocking" hits /\bblocking\b/, and
     // the leading "No " must suppress it. (The bare plural "blockers" matches
     // no pattern at all, which would test nothing.)
+    // 否定の分岐を実際に通るよう、carriesBlockerSignal に一致する語句を本文に含める。
+    // blocking は単語として一致し、先頭の「No 」でその判定が解除される。
+    // 複数形の blockers だけでは、そもそもどのパターンにも一致せず検証にならない。
     const [negated] = buildThreadStatuses(
       [comment({ id: 1, body: 'No blocking issues here, just a nit.' })],
       'author',
@@ -279,6 +288,8 @@ describe('buildThreadStatuses — signals', () => {
     expect(negated.isBlocker).toBe(false);
     // Control: the same signal un-negated IS flagged, proving the false above
     // is the negation logic and not a pattern that never fired.
+    // 対照として、同じ表現から否定を外せば対象になる。
+    // 上の false はマッチしないパターンでなく、否定の判定に由来する。
     const [asserted] = buildThreadStatuses(
       [comment({ id: 2, body: 'This is a blocking defect.' })],
       'author',
@@ -290,6 +301,8 @@ describe('buildThreadStatuses — signals', () => {
   it('never reports authorReplied for a ghost author matching a ghost replier', () => {
     // A deleted PR-author account and a deleted reply account both fall back
     // to '' — without the guard they match each other.
+    // 削除された PR 著者と、削除された返信者はどちらも空文字列に置き換わる。
+    // 検査がなければ両者が同じアカウントに見える。
     const [t] = buildThreadStatuses(
       [comment({ id: 1 }), comment({ id: 2, in_reply_to_id: 1, user: null })],
       '',
@@ -323,6 +336,10 @@ describe('buildThreadStatuses — own pathless summary', () => {
     // re-read, so the re-check can never rule it fixed: the pipeline would
     // manufacture a permanent blocker every round. Pathless roots authored
     // by the reviewing account must stay out of blocker promotion.
+    // Aone はレビュー本文をパスのない全体コメントとして投稿し、本文に列挙した Critical には **[Critical]** が付く。
+    // carriesBlockerSignal だけなら昇格するが、この種のスレッドは outdated にならず、ステップ 6 で読み直せる位置もない。
+    // 修正済みと確認する手段がないため、ラウンドごとに永続するブロッカーを作ってしまう。
+    // そこでレビュー実行アカウントが書いた、パスのないルートコメントは昇格させない。
     const [summary] = buildThreadStatuses(
       [
         comment({
@@ -345,6 +362,8 @@ describe('buildThreadStatuses — own pathless summary', () => {
   it('still promotes a pathless blocker from a different account', () => {
     // The exclusion targets the pipeline's own summary only; a human's
     // pathless blocker is a genuine concern and keeps its promotion.
+    // 除くのは処理自身の要約だけ。
+    // 人が記したパスのないブロッカーは実際の懸念なので、引き続き昇格対象とする。
     const [human] = buildThreadStatuses(
       [
         comment({
@@ -396,6 +415,9 @@ describe('commentStatusCommand handler — identity fail-closed', () => {
   // unknown-identity shapes — a thrown lookup AND an empty login — must
   // degrade the report to an \`error\` a consumer sees, never a
   // complete-looking index that silently undercounts blockers.
+  // pr-context と同じ条件をハンドラー単位で検証する。
+  // 照会が例外になる場合も空のログイン名が返る場合も、レポートには利用側が識別できる error を含める。
+  // 件数の少ないブロッカー索引を完全な結果として見せない。
   const MARKER_COMMENT = {
     id: 1,
     user: { login: 'review-bot' },
@@ -442,6 +464,8 @@ describe('commentStatusCommand handler — identity fail-closed', () => {
     // Exit-0-with-empty-output is a stubbed or proxied gh, not a
     // confirmed identity: with `me = ''` the marker disjunct never fires
     // and the blocker index undercounts while reading as complete.
+    // gh が終了値 0 で空の出力を返す場合は、スタブやプロキシが応答しただけで識別情報を確認できていない。
+    // me が空なら印の分岐が成立せず、完全そうに見える索引からブロッカーが抜ける。
     csCurrentUserMock.mockReturnValue('');
     await runHandler();
     expect(writtenReport().error).toMatch(

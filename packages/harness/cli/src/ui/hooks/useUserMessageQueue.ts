@@ -50,6 +50,9 @@ export interface UseUserMessageQueueReturn {
  * Task notifications and agent-targeted commands are filtered out — only
  * raw user prompts surface here.
  */
+// 共通のコマンドキューを購読し、ユーザープロンプトを QueuedMessageDisplay の表示専用 string[] に変換する。
+// UI が必要とするキューの操作（enqueue、clear、pop）も公開する。
+// タスク通知とエージェント宛てコマンドを除き、元のユーザープロンプトだけをここに表示する。
 export function useUserMessageQueue(
   shouldSkipSlashCommands?: (message: string) => boolean,
 ): UseUserMessageQueueReturn {

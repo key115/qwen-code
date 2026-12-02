@@ -113,6 +113,8 @@ class ManagedArtifactSchedulingTest {
         // The typed property, not a hardcoded constant, is the cadence:
         // mutating messageMaterializerTask to schedule with a literal
         // Duration turns this red.
+        // 間隔を決めるのは型付きプロパティである。messageMaterializerTask のスケジュールを固定の
+        // Duration に変えると、このテストは失敗する。
         var properties = new ManagedAgentProperties();
         properties.getEvents().setMaterializeInterval(
                 java.time.Duration.ofMillis(10));
@@ -129,6 +131,9 @@ class ManagedArtifactSchedulingTest {
     // @Scheduled sibling: the materialize pass must keep firing on its own
     // pool. This is the arm the publication/preview parking tests cannot
     // see — their slow sibling lives on another dedicated scheduler.
+    // 別の長時間実行の @Scheduled タスクで Spring Boot 共有の単一スレッドスケジューラーを占有する。
+    // その間もマテリアライズ処理が専用プールで繰り返し動く必要がある。公開とプレビューの保留テスト
+    // では、遅いタスクは別の専用スケジューラーにいるため、このケースは検証できない。
     @Test
     void materializerKeepsPassingWhileTheSharedDefaultPoolIsParked()
             throws Exception {
@@ -165,12 +170,16 @@ class ManagedArtifactSchedulingTest {
             // Sample while the hog still parks the shared pool: reading
             // after the release races with the freed thread running the
             // overdue pass.
+            // 共有プールがまだ占有されている間に観測する。解放後に読むと、空いたスレッドが遅延した処理を
+            // 実行する動きと競合する。
             int after = materialized.get();
             DefaultPoolHog.release.countDown();
             assertThat(after).isGreaterThan(before);
             // The qualifier is the pool's only discriminating property:
             // every sibling dedicated scheduler is poolSize(1) too, so a
             // retargeted @Qualifier leaves the count assertion green.
+            // プールをほかと区別できるのは修飾子だけである。ほかの専用スケジューラーもすべて poolSize(1)
+            // なので、@Qualifier が別のプールを指していても件数のアサーションは通る。
             assertThat(materializeThread.get())
                     .startsWith("message-materialize-");
         } finally {

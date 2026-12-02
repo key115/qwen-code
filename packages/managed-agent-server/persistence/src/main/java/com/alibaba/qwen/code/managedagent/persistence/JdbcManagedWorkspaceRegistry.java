@@ -70,6 +70,8 @@ public class JdbcManagedWorkspaceRegistry
         // Shell is negotiated on its own token and its own close support, so
         // an operator that qualified files never gains Shell by inheriting
         // that verdict: both profiles must be negotiated separately.
+        // Shell は独自のトークンと閉鎖対応を使ってネゴシエーションする。ファイル用の条件を満たしただけ
+        // で Shell が許可されることはなく、両プロファイルを別々にネゴシエーションする必要がある。
         this.externalShellActivation = () -> {
             if (!settings.isExternalWorkspaceShellConfigured()) {
                 return false;
@@ -107,6 +109,10 @@ public class JdbcManagedWorkspaceRegistry
      * carries no tool profile, so this admits either negotiated profile and
      * the Session-level admission decides which one this Session may use.
      * Shell still requires its own flag and negotiation.
+     *
+     * 登録済み外部バインディングの実行条件。バインディング自体はツールプロファイルを持たないので、
+     * ネゴシエーション済みのどちらのプロファイルもここでは許し、この Session でどちらを使えるかは
+     * Session の受け入れ時に決める。Shell には自身のフラグとネゴシエーションが必要である。
      */
     public boolean externalExecutionAllowed(ContextBinding binding) {
         return externalFilesAllowed(binding) || externalShellAllowed(binding);
@@ -175,6 +181,9 @@ public class JdbcManagedWorkspaceRegistry
     /**
      * The actor's role on the Workspace; {@link WorkspaceAccess#NONE} for no
      * grant row or an actor id the registry key cannot encode.
+     *
+     * この Workspace での操作主体のロール。権限行がない場合や、レジストリキーで操作主体 ID
+     * を表せない場合は WorkspaceAccess.NONE。
      */
     public WorkspaceAccess accessOf(String tenantId, String actorId,
             String workspaceId) {
@@ -213,11 +222,13 @@ public class JdbcManagedWorkspaceRegistry
         // An out-of-enum stored value (only reachable by an out-of-band
         // write past V53's CHECK) fails closed exactly like a revoked
         // grant, never into valueOf's IllegalArgumentException.
+        // 保存されたロールが列挙外なら、取り消された権限と同様に拒否する。通常の V53 の CHECK
+        // を経ない書き込みでしか生じない値を valueOf に渡して IllegalArgumentException にしない。
         return roles.isEmpty() ? WorkspaceAccess.NONE
                 : WorkspaceAccess.valueOf(roles.getFirst());
     }
 
-    /** The read half of {@link #accessOf}: one grant read per decision. */
+    /** The read half of {@link #accessOf}: one grant read per decision. （accessOf の読み取り側。各判定で権限を一度だけ読む。） */
     public boolean canRead(String tenantId, String actorId,
             String workspaceId) {
         return accessOf(tenantId, actorId, workspaceId).canRead();
@@ -260,6 +271,10 @@ public class JdbcManagedWorkspaceRegistry
      * the registry's current binding stamp as well, so a page answers the
      * creator-submit gate from this one read instead of a per-row
      * bindingCurrent.
+     *
+     * Workspace ID のページに対する findReadable の一括版。レジストリの現在のバインディングの印も
+     * 返す。ページの各行について bindingCurrent を照会せず、この1回の読み取りで作成者の送信条件を
+     * 判定できる。
      */
     public Map<String, ReadableGrant> findReadable(
             String tenantId, String actorId,
@@ -382,6 +397,9 @@ public class JdbcManagedWorkspaceRegistry
      * Resolve external eligibility after the Workspace page has been read. One
      * storage query and one readiness evaluation replace per-row JDBC reads
      * inside a ResultSet mapper.
+     *
+     * Workspace のページを読み終えてから外部プロファイルの適格性を判定する。ResultSet マッパー内の行
+     * ごとの JDBC 照会を、1回のストレージ検索と1回の準備状態の評価に置き換える。
      */
     private boolean[] externalEligibility(String tenantId, List<WorkspaceRow> rows) {
         boolean[] result = new boolean[rows.size()];
@@ -425,6 +443,9 @@ public class JdbcManagedWorkspaceRegistry
     /**
      * Whether the registry still holds the Workspace generation and storage a
      * Session was bound to; a re-registration changes them.
+     *
+     * レジストリが今も Session のバインド時の Workspace 世代とストレージを保持しているかを調べる。
+     * 再登録があると両者は変わる。
      */
     public boolean bindingCurrent(String tenantId, String workspaceId,
             long generation, String storageId) {
@@ -439,6 +460,9 @@ public class JdbcManagedWorkspaceRegistry
      * A readable Workspace with the generation and storage the registry holds
      * now, so a batch caller can tell whether a Session's recorded binding is
      * still the current one.
+     *
+     * 現在レジストリが保持する世代とストレージを伴う読み取り可能な Workspace。一括で照会した側は、
+     * 記録済みの Session バインディングが今も現行かを判定できる。
      */
 
     public ResolvedBinding resolveForCreation(String tenantId,
@@ -459,6 +483,9 @@ public class JdbcManagedWorkspaceRegistry
     // Default switches lock the tenant/workspace key before the row. Keep the
     // same lookup order: default_tenant would lock its secondary index first
     // and deadlock with a switch that already holds the row.
+    // 既定値の切り替えは行より先にテナント／Workspace キーをロックする。ここも同じ検索順を使う。
+    // default_tenant から検索すると二次索引を先にロックし、行を取得済みの切り替えとデッドロックする
+    // ことがある。
     private static String selectionPredicate(WorkspaceSelection selection) {
         return selection == null ? "tenant_id = ? AND is_default = TRUE" : "tenant_id = ? AND workspace_id = ?";
     }

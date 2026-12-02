@@ -61,6 +61,9 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 // No print-on-failure: the byte-budget commits carry ~1.3 MB bodies, and
 // one such line in the Actions log stalled the runner's log pipeline long
 // enough to time out every Maven step that ran this class.
+// 失敗時に本文を出力しない。バイト予算のコミットには約 1.3 MB の本文があり、かつて Actions
+// のログにその 1 行を出しただけでランナーのログ処理が滞り、このクラスを実行した Maven の各ステップが
+// タイムアウトした。
 @AutoConfigureMockMvc(print = MockMvcPrint.NONE)
 class ManagedSessionStoreIntegrationTest {
     private static final String TENANT = "tenant-store";
@@ -485,6 +488,8 @@ class ManagedSessionStoreIntegrationTest {
     void acceptsTheStageHTransactionsTheAuthorityWrote() throws Exception {
         // The requests the TypeScript authority sent through its HTTP store,
         // pinned by http-managed-session-store.test.ts.
+        // TypeScript の正本が HTTP ストアに送信した要求。http-managed-session-store.test.ts で内容を固定
+        // している。
         JsonNode written = ManagedExtensionProjectionContractTest.contract(
                 "managed-extension-journal-v1.fixtures.json");
         assertThat(written.required("contractVersion").intValue())
@@ -521,6 +526,8 @@ class ManagedSessionStoreIntegrationTest {
         // The journal task node carries the projection plus the identity
         // fields read here, and exactly those, so a new projected column
         // cannot reach this contract without the replay comparing it.
+        // ジャーナルのタスクノードに含むのは、投影と、ここで読む識別フィールドに限る。投影に列が追加され
+        // たら、再生時にその列を比較しなければこの契約を通過できない。
         taskFields.addAll(List.of("kind", "sessionId", "taskId"));
         taskFields.sort(null);
         for (JsonNode task : tasks) {
@@ -850,6 +857,8 @@ class ManagedSessionStoreIntegrationTest {
 
         // The event and its bytes live in TurnEventLines, which the reader
         // replay replays too, so this happy path stays authority-valid.
+        // イベント本体とそのバイト列は TurnEventLines にあり、読み取り側の再生テストも同じものを再生する
+        // ため、この正常系は正本側の規則でも有効なままになる。
         String turnBytes = TurnEventLines.turnBytes(TENANT, WORKSPACE,
                 SESSION);
         ObjectNode turn = transactionRequest(turnBytes, WRITER_A, 1);
@@ -947,6 +956,8 @@ class ManagedSessionStoreIntegrationTest {
 
         // Its own bytes hold the event at sequence 2, so only the oversized
         // resource can refuse this commit.
+        // このリソースのバイト列はシーケンス 2 のイベントを含むため、このコミットを拒否する理由はサイズ
+        // 超過のリソースだけである。
         String oversizedBytes = turnBytes.replace("\"sequence\":1,",
                 "\"sequence\":2,").replace("turn-1:accepted",
                         "turn-2:accepted");
@@ -1096,6 +1107,7 @@ class ManagedSessionStoreIntegrationTest {
                 .andExpect(jsonPath("$.error.code").value("invalid_request"));
 
         // A code that fits the column still records the block.
+        // 列に収まるコードであれば、引き続きブロック状態を記録できる。
         ObjectNode fits = overlong.deepCopy()
                 .put("recoveryDetailCode", "x".repeat(128));
         mvc.perform(post(base + "/recovery:block")
@@ -1111,6 +1123,8 @@ class ManagedSessionStoreIntegrationTest {
                         .value("x".repeat(128)));
         // The receipt echoes the request; the durable row must carry the
         // full 128 characters, not a truncation of them.
+        // 受領記録には要求の値がそのまま返る。永続化した行にも 128 文字すべてを保持し、途中で切り捨てて
+        // はならない。
         assertThat(jdbc.queryForObject(
                 "SELECT recovery_detail_code FROM"
                         + " ma_session_head WHERE"
@@ -1140,6 +1154,11 @@ class ManagedSessionStoreIntegrationTest {
         // reader caps a delta's text at 4096 bytes, so the density comes
         // from the event count (210 deltas, under MAX_TRANSACTION_EVENTS),
         // not from one padded line.
+        // 小さい初期トランザクション 1 件と各約 1 MB の密なトランザクション 11 件を使う。
+        // 件数上限に余裕があっても、8 MiB を超えるバイトが見える前に予算でページを区切る必要がある。
+        // コミットのガードはイベント範囲の各行に正本のイベントエンベロープを要求し、読み取り側は各差分の
+        // テキストを 4096 バイトまでに制限する。1 行を水増しする代わりに、MAX_TRANSACTION_EVENTS
+        // を下回る 210 件の差分で密度を確保する。
         int deltas = 210;
         List<Integer> sizes = new ArrayList<>();
         java.util.function.BiConsumer<String, Integer> commit =
@@ -1150,6 +1169,8 @@ class ManagedSessionStoreIntegrationTest {
                         if (revision == 1) {
                             // Genesis stays canonical: exactly two small
                             // records (session.create requires recordCount 2).
+                            // 初期トランザクションは正規の形式どおり小さなレコード 2 件にする。session.create
+                            // では recordCount が 2 である必要がある。
                             records =
                                     "{\"subtype\":\"session_execution_engine\"}\n"
                                             + "{\"subtype\":\"managed_session_header_v1\"}\n";
@@ -1208,11 +1229,14 @@ class ManagedSessionStoreIntegrationTest {
                 };
         // The genesis is tiny; eleven dense transactions carry the
         // cumulative bytes past 8 MiB.
+        // 初期トランザクションは小さいが、密なトランザクション 11 件で合計が 8 MiB を超える。
         for (int revision = 1; revision <= 12; revision++) {
             commit.accept(String.valueOf((char) ('a' + revision - 1)), revision);
         }
         // The split below holds only while revisions 1..9 fit the budget
         // and a tenth does not.
+        // 以下の分割が成立するのは、リビジョン 1～9 が予算内に収まり、10 件目が収まらない場合だけで
+        // ある。
         long firstPage = sizes.subList(0, 9).stream()
                 .mapToLong(Integer::longValue).sum();
         assertThat(firstPage).isLessThanOrEqualTo(
@@ -1222,6 +1246,8 @@ class ManagedSessionStoreIntegrationTest {
 
         // The byte budget cuts the page even under a generous count limit;
         // the follow-up page reaches the remaining rows.
+        // 件数上限に余裕があっても、バイト予算に達した時点でページを区切る。残る行は次のページで取得
+        // する。
         mvc.perform(get(base + "/transactions")
                         .header(TenantContextFilter.HEADER, TENANT)
                         .header(ManagedSessionStoreModels.WRITER_TOKEN_HEADER,

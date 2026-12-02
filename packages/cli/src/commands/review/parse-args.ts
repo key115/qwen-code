@@ -15,6 +15,11 @@
 // Scope: pure argument classification only. Anything that needs repo state —
 // matching a PR URL's owner/repo against `git remote -v`, checking that a
 // file path exists — stays with the caller.
+// qwen review parse-args は /review スキルの引数を決まった規則で解析する。
+// 以前は --comment、--effort の空白形式・等号形式、対象がPR番号・URL・ファイルパス・ローカル差分のどれかを判別する規則を SKILL.md の文章で示し、実行ごとにモデルが解釈したため、別々の解析不具合が三つ出た。
+// 今はこのモジュールを正本とし、スキルは生の引数文字列を渡し、返された JSON 判定をそのまま使う。
+// ここで扱うのは引数の分類のみ。
+// PR URL の所有者・リポジトリ名を git remote -v と照合したり、ファイルの存在を調べたりするなど、リポジトリ状態を使う処理は呼び出し側が担当する。
 
 import type { CommandModule } from 'yargs';
 import { atomicWriteFileSync } from '@qwen-code/qwen-code-core';
@@ -44,6 +49,12 @@ export type ReviewEffort = 'low' | 'medium' | 'high';
  * as ever), `suggestion` posts Criticals and Suggestions — today's behaviour. The floor governs what
  * the review PUBLISHES, never what it finds or verifies.
  */
+// PRレビューで指摘を投稿する重大度の下限。
+// critical は Critical だけを投稿し、通常は投稿可能な高確度の Suggestion は記録して保留する。
+// 新しく加わった処理が安全側で拒否する場合として分類された Critical も保留する（#10291）。
+// 低確度と Nice-to-have は従来どおり端末だけに出す。
+// suggestion は現在と同じく Critical と Suggestion を投稿する。
+// 下限が変えるのは公開内容で、発見や検証の対象は変わらない。
 export type ReviewSeverityFloor = 'critical' | 'suggestion';
 
 /**
@@ -58,6 +69,12 @@ export type ReviewSeverityFloor = 'critical' | 'suggestion';
  * _shape_ of review, not a depth of the same one — and selecting it skips the
  * agent machinery (roster, coverage, budget) entirely rather than shrinking it.
  */
+// レビューの進め方を選ぶ。
+// auto は従来の作業量に応じた処理で、3A・3B・3C の各段階で複数の担当に分かれる。
+// minimal は #9783 の比較用で、オーケストレーター自身の文脈で経験ある技術者として差分を一度読み、具体的な失敗例を伴う指摘を最大15件返す。
+// サブエージェントへの分担、検証、逆方向の監査、投稿は行わない。
+// 同じPR群で通常の処理と最小プロンプトを使い、モデルごとに比較するための方式である。
+// effort が表す同じ方式内の深さとは独立し、選ぶと roster・coverage・budget などエージェント向けの仕組み全体を通らない。
 export type ReviewTopology = 'auto' | 'minimal';
 
 export type ReviewTarget =
@@ -65,6 +82,7 @@ export type ReviewTarget =
   | {
       type: 'pr-url';
       /** Canonicalized: lowercased scheme and host, query/fragment dropped. */
+      // スキームとホストを小文字にし、クエリーとフラグメントを取り除いて正規化済み。
       url: string;
       host: string;
       owner: string;
@@ -78,6 +96,10 @@ export type ReviewTarget =
        * can never pass as the target. Absent when the grammar holds exactly
        * two segments (GitHub).
        */
+      // Aone の入れ子グループなど、URL の形式に含まれるグループの全パス（group/subgroup/project）。
+      // owner と repo は末尾2要素に縮めるため、それだけでは対象を一意に識別できない。
+      // match-remote や fetchDiff の origin 検査は、両側にパスがあれば全要素を比べ、別グループの同名リポジトリを対象と誤認しない。
+      // GitHub のように形式がちょうど2要素ならこの項目はない。
       groupPath?: string;
       number: number;
     }
@@ -87,6 +109,7 @@ export type ReviewTarget =
 export interface ParsedReviewArgs {
   target: ReviewTarget;
   /** Resolved effort after defaults and the `--comment` override. */
+  // 既定値と --comment による上書きを適用した後の作業量。
   effort: ReviewEffort;
   effortSource:
     | 'explicit'
@@ -97,11 +120,14 @@ export interface ParsedReviewArgs {
     | 'forced-by-fix';
   comment: {
     /** `--comment` appeared in the arguments. */
+    // 引数に --comment があった。
     requested: boolean;
     /**
      * `--comment` applies (the target is a PR and it was requested — by the
      * flag, or by the standing `review.comment` setting).
      */
+    // --comment が有効。
+    // 対象がPRで、フラグまたは常設の review.comment 設定で投稿が要求されている。
     effective: boolean;
   };
   /**
@@ -116,10 +142,18 @@ export interface ParsedReviewArgs {
    * longer exists. So on a PR target `--fix` is ignored with a warning, exactly
    * as `--comment` is on a local one.
    */
+  // --fix は報告後、確認した指摘を作業ツリーへ反映する。
+  // --comment と対になる機能で、適用できる対象も逆になる。
+  // --comment はPRへの書き込みなのでPRが必要であり、--fix にはユーザーの手元に残る作業ツリーが必要。
+  // PRレビューのツリーは fetch-pr が一時的に作って Step 9 で消すので、そこで行った修正は数分後に消え、存在しなくなったディレクトリに修正したと誤って報告することになる。
+  // そこでローカル対象の --comment と同様、PR対象の --fix は警告して無視する。
   fix: {
     /** `--fix` appeared in the arguments. */
+    // 引数に --fix があった。
     requested: boolean;
     /** `--fix` applies (the target has a durable working tree). */
+    // --fix が有効。
+    // 対象の作業ツリーがレビュー後にも残る。
     effective: boolean;
   };
   /**
@@ -131,6 +165,10 @@ export interface ParsedReviewArgs {
    * exactly as `--comment` is — the floor is a posting rule, and rounds exist
    * only for PRs.
    */
+  // 投稿の下限、またはラウンドに合わせた既定値 auto。
+  // ラウンドが分かる Step 6 で、第5ラウンドまでは suggestion、第6以降は critical に解決する。
+  // ラウンド数は前回の投稿の台帳にありまだ取得していないので、パーサー内では auto を確定できない。
+  // ラウンドも投稿もPRだけにあるため、PR以外への明示的な --severity-floor は --comment と同様に警告して無視する。
   severityFloor: ReviewSeverityFloor | 'auto';
   severityFloorSource: 'explicit' | 'configured' | 'default';
   /**
@@ -139,11 +177,16 @@ export interface ParsedReviewArgs {
    * posts, edits, nor continues an interrupted pipeline run, forces
    * `comment.effective`, `fix.effective`, and `resume.effective` to false.
    */
+  // レビューの進め方。
+  // 既定の auto は従来の作業量に応じた処理。
+  // minimal は1回だけ読む比較方式で、投稿・編集・中断した処理の継続を行わないので、comment.effective、fix.effective、resume.effective をすべて偽にする。
   topology: ReviewTopology;
   topologySource: 'explicit' | 'default';
   /** The `--host` flag's value, when present — recorded verbatim so the
    *  write gate can bind a recorded bare-number target's platform (the
    *  target itself carries no host in that spelling). */
+  // --host があれば指定値をそのまま記録する。
+  // 番号だけで指定した対象自身はホストを持たないので、書き込み前の検査が対象のプラットフォームを確定するために使う。
   host?: string;
   /**
    * `--resume`: continue an interrupted run of this same target instead of
@@ -157,10 +200,18 @@ export interface ParsedReviewArgs {
    * parser cannot see remotes, so Step 1's lightweight branch owns telling
    * the user the flag is inert there.
    */
+  // --resume は同じ対象の中断済み実行を最初からやり直さず継続する。
+  // Step 1 が fetch-pr --resume に渡すと、ディスク上の状態を検査し、一致しなくなった場合はそのまま新規実行に戻る。
+  // 再開経路は fetch-pr だけにあり、ローカルレビューの差分は変化する手元の作業ツリーから取るため、再開できる安定した中断状態がなく、PR対象に限る。
+  // effective が示すのは対象の形が合うことだけ。
+  // 対応リモートのない別リポジトリの pr-url は軽量モードへ進み fetch-pr を呼ばない。
+  // パーサーはリモートを調べないため、この場合にフラグが効かないことは Step 1 の軽量分岐が知らせる。
   resume: {
     /** `--resume` appeared in the arguments. */
+    // 引数に --resume があった。
     requested: boolean;
     /** `--resume` applies (the target is a PR). */
+    // --resume を適用できる対象、すなわちPRである。
     effective: boolean;
   };
   /**
@@ -170,10 +221,17 @@ export interface ParsedReviewArgs {
    * stays false), and the routing clause treats it as confirm-before-running.
    * False for an explicitly typed number, a PR URL, and every non-PR target.
    */
+  // 文中で先行する文章よりPRらしい形を優先し、番号だけのトークンを対象に繰り上げたか。
+  // 最初にユーザーが明示した対象とは違い、位置関係からの推定なので投稿権限を与えず、comment.effective は偽のまま、実行前に確認する経路へ進む。
+  // 先頭で明示した番号、PR URL、PR以外の対象では偽。
   promotedNumberTarget: boolean;
   /** Non-flag tokens beyond the first target token, reported not guessed. */
+  // 最初の対象より後のフラグでないトークン。
+  // 推測せず報告する。
   extraTokens: string[];
   /** Unrecognized `--flags`, reported not guessed. */
+  // 認識されなかったフラグ。
+  // 推測せず報告する。
   unknownFlags: string[];
   warnings: string[];
 }
@@ -191,6 +249,9 @@ export const EFFORT_LEVELS: ReadonlySet<string> = new Set([
  * byte-identical copies that can silently diverge. `run` and `save-artifact`
  * keep their own shapes (per-target defaults; a resolved value without `low`).
  */
+// fetch-pr、capture-local、plan-diff が共有する --effort の定義。
+// 説明に medium の担当一覧から何を外すかを含むので、担当構成が変わっても同じ文字列を3か所で同期せず一つを直せる。
+// run は対象別既定値、save-artifact は low を含まない解決済み値と、それぞれ独自の形式を使う。
 export const EFFORT_OPTION = {
   type: 'string',
   choices: [...EFFORT_LEVELS],
@@ -210,6 +271,10 @@ export const EFFORT_OPTION = {
  * Only `fetch-pr` has a `--resume`, so only its help speaks of one: the
  * other two commands' `--help` must not describe a flag they do not take.
  */
+// 三つの取得コマンドで共有する --deadline。
+// 制限時間をどこでも同じく整数の分数または none で受け付ける。
+// 省略時は lib/deadline.ts にある各段階の既定時間を記録する。
+// --resume を受け付けるのは fetch-pr だけなので、他二つのヘルプにはそのフラグを出さない。
 export const deadlineOption = (command: {
   resumes: boolean;
 }): { type: 'string'; describe: string } => ({
@@ -245,6 +310,9 @@ export const SEVERITY_FLOORS: ReadonlySet<string> = new Set([
   // default's name, so an operator typing `--severity-floor auto` means
   // "the round-adaptive rule" (overriding a configured floor), not a typo
   // to reject and then promote into a bogus file target.
+  // auto は明示指定しても有効。
+  // スキーマにある既定値の名前で、--severity-floor auto は設定上の下限を上書きしてラウンドに応じた規則を使うという意味になる。
+  // 誤記として拒否した後、架空のファイルパスに繰り上げるような扱いはしない。
   'auto',
 ]);
 
@@ -253,6 +321,8 @@ export const TOPOLOGIES: ReadonlySet<string> = new Set([
   // `auto` is a legal EXPLICIT value for the same reason it is for
   // `--severity-floor`: typing `--topology auto` means "the standing
   // effort-driven pipeline", not a typo to reject.
+  // --severity-floor と同様に auto の明示指定を認める。
+  // --topology auto は従来の作業量に応じた処理を選ぶ正当な指定である。
   'auto',
 ]);
 
@@ -262,6 +332,9 @@ export const TOPOLOGIES: ReadonlySet<string> = new Set([
 // (`/pull/42oops` is not PR 42), and owner/repo are restricted to GitHub's
 // name charset — which as a side effect keeps shell metacharacters out of
 // every derived value.
+// 判定された所有者・リポジトリ・番号は呼び出し側が gh コマンドに組み込むため、取り出すだけでなく検証する。
+// スキームは大小文字を区別せず、番号はパス要素の末尾で終わる必要がある（/pull/42oops は42番ではない）。
+// 所有者とリポジトリは GitHub の名前の許可文字に限り、結果としてシェルのメタ文字も各値に入らない。
 const PR_URL_RE =
   /^(https?):\/\/([A-Za-z0-9.-]+(?::\d+)?)\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/pull\/(\d+)(?=$|[/?#])/i;
 
@@ -281,6 +354,13 @@ const PR_URL_RE =
 // classifier additionally gates the match on the CANONICAL pair
 // (isAoneCanonicalHost), so a family-only GHE host's `/codereview/` URL
 // stays `invalid-url` instead of becoming a misrouted live target.
+// Aone Code の CR は、所定のホストにグループ・任意の下位グループ・プロジェクト・codereview・グローバルIDが並ぶ URL を使う。
+// 末尾は Aone の refspec や a1 mr view が使う MR のグローバルIDで、GitHub PR番号と同じく target の number に保持する。
+// サブコマンドに --host を渡すとそのヒントでプラットフォームを選び、ヒントがない場合だけ現クローンの origin に戻る。
+// グループが入れ子なら aone.parseRemoteUrl と同じく最後の2要素を所有者・リポジトリとして保持する。
+// GHE の各ホストで有効な /pull/<n> と違い、正規のドット境界を持つ alibaba-inc.com のサブドメインに限定し、似ただけの名前を invalid-url として拒否する。
+// さらに形式で一致した後 isAoneCanonicalHost で正規ホスト2種に絞る。
+// そのドメイン内でも GHE 側の /codereview/ を誤って実対象にしない。
 const AONE_CR_URL_RE =
   /^(https?):\/\/((?:[A-Za-z0-9-]+\.)+alibaba-inc\.com(?::\d+)?)\/((?:[A-Za-z0-9_.-]+\/)+[A-Za-z0-9_.-]+)\/codereview\/(\d+)(?=$|[/?#])/i;
 
@@ -290,6 +370,9 @@ const AONE_CR_URL_RE =
  * did) sends the caller off to stat a file that does not exist. The verdict
  * always carries the lowercase form.
  */
+// 大小文字を区別しない。
+// --effort High の意味は明らかで、以前のように High をファイルパスにすると存在しないファイルを調べてしまう。
+// 判定値は常に小文字で返す。
 function asEffort(value: string): ReviewEffort | null {
   const lower = value.toLowerCase();
   return EFFORT_LEVELS.has(lower) ? (lower as ReviewEffort) : null;
@@ -312,11 +395,14 @@ function asTopology(value: string): ReviewTopology | null {
  * target, and classifying it as a file path demoted the real target the
  * user typed right after it into `extraTokens`.
  */
+// 先頭がハイフン一つのトークンもフラグとする。
+// -c をファイルパスとみなすと、その直後に指定した本来の対象が extraTokens へ落ちてしまう。
 function isFlag(token: string): boolean {
   return token.length > 1 && token.startsWith('-');
 }
 
 /** What `--deadline` accepts: whole minutes or `none`, whitespace trimmed. */
+// --deadline は前後の空白を除き、整数の分数または none を認める。
 function isDeadlineValue(token: string): boolean {
   const t = token.trim();
   return /^\d+$/.test(t) || t.toLowerCase() === 'none';
@@ -327,6 +413,8 @@ function isPureInteger(token: string): boolean {
 }
 
 /** A token that classifies as a PR target (number or PR URL). */
+// PR の対象に分類されるトークン。
+// 番号かPR URL。
 function isPrShapedToken(token: string): boolean {
   const shape = classifyToken(token);
   return (
@@ -338,6 +426,7 @@ function isPrShapedToken(token: string): boolean {
 
 // tokenizeArgs lives in the CLI-level shared home (utils/shell-args.ts) so
 // /audit consumes it without importing across command groups.
+// tokenizeArgs は CLI で共有する utils/shell-args.ts に置き、/audit からも別コマンドグループへのインポートなしで使えるようにする。
 export { tokenizeArgs } from '../../utils/shell-args.js';
 
 /**
@@ -346,6 +435,8 @@ export { tokenizeArgs } from '../../utils/shell-args.js';
  * user typed as a URL is never a file path, and guessing one would send the
  * caller off to stat a nonsense path instead of surfacing the typo.
  */
+// URL に見えるが有効なPR URL ではない値を invalid-url とする。
+// ユーザーが URL として入力したものをファイルと推測すると、誤記を伝えず意味のないパスを stat することになるので、file 分類へは落とさない。
 function classifyToken(token: string): ReviewTarget | 'invalid-url' | null {
   if (isFlag(token)) return null;
   // A PR number carrying the sentence's own trailing punctuation is still
@@ -353,6 +444,10 @@ function classifyToken(token: string): ReviewTarget | 'invalid-url' | null {
   // integer test only — callers keep the original spelling in extraTokens
   // and warning text, and path-shaped tokens are untouched (review R2-4
   // on #15998).
+  // 文末の句読点が付いていても、例えば「有更新了，重新评审 6711。
+  // 」の 6711 はPR番号。
+  // 整数判定のためだけに句読点を正規化する。
+  // extraTokens と警告には入力時の綴りを残し、パス形式のトークンには手を加えない（#15998 の R2-4）。
   const integerForm = token.replace(/[.,，。!！?？;；、]+$/, '');
   if (isPureInteger(integerForm)) {
     return { type: 'pr-number', number: Number(integerForm) };
@@ -368,6 +463,10 @@ function classifyToken(token: string): ReviewTarget | 'invalid-url' | null {
     // refused too). The canonical pair only: a `*.alibaba-inc.com` GHE
     // instance (`ghe.alibaba-inc.com`) legitimately serves `/pull/` pages,
     // and the family wildcard once refused its real PR URLs.
+    // Aone は /pull/ ページを提供しないため、正規の Aone ホスト上の /pull/<n> は拒否する。
+    // Aone の CR はグローバル MR ID の /codereview/<id> 形式で、Aone 以外に同形式を認めない条件と対になる。
+    // Aone の正規2ホストだけに限定する。
+    // 同じドメイン配下の ghe.alibaba-inc.com など GHE インスタンスは正当な /pull/ を提供し、以前ドメイン全体に条件を広げた際には実在のPRまで拒否していた。
     if (isAoneCanonicalHost(lowerHost)) return 'invalid-url';
     return {
       type: 'pr-url',
@@ -389,10 +488,16 @@ function classifyToken(token: string): ReviewTarget | 'invalid-url' | null {
     // explicit GHE host to GitHub and aim fetch/submit at GHE PR #<id> —
     // a target the supplied URL never named as a valid GHE resource.
     // Fail closed, mirroring the `/pull/`-on-Aone refusal above.
+    // /codereview/ ページがあるのは Aone の正規2ホストのみ。
+    // 上の文法は意図的に同系ドメインの形式全体を拾うが、正規2ホスト以外には GHE インスタンスがある。
+    // その URL を認めると、明示した GHE ホストを GitHub に割り当て、URL では正当な GHE 資源として指定していない同番号のPRを取得・投稿対象としてしまう。
+    // Aone 上の /pull/ を拒むのと対称に拒否する。
     if (!isAoneCanonicalHost(lowerHost)) return 'invalid-url';
     // Nested-group repos collapse to the last two segments (mirroring
     // aone.parseRemoteUrl), so `…/sub/maxcompute/odps_src/codereview/N`
     // yields owner `maxcompute`, repo `odps_src`.
+    // 入れ子グループの owner と repo は aone.parseRemoteUrl と同様に末尾2要素へまとめる。
+    // 例えば sub/maxcompute/odps_src の CR は owner が maxcompute、repo が odps_src。
     const segs = groupPath.split('/').filter(Boolean);
     const owner = segs[segs.length - 2];
     const repo = segs[segs.length - 1];
@@ -401,6 +506,8 @@ function classifyToken(token: string): ReviewTarget | 'invalid-url' | null {
       // The canonicalized URL keeps the FULL path — a collapsed spelling
       // would name a different (possibly nonexistent) repo to anything
       // that re-reads it.
+      // 正規化した URL にはパス全体を残す。
+      // 縮めたパスを読み直すと、実在しない可能性もある別リポジトリを指してしまう。
       url: `${scheme.toLowerCase()}://${lowerHost}/${segs.join('/')}/codereview/${Number(num)}`,
       host: lowerHost,
       owner,
@@ -410,6 +517,9 @@ function classifyToken(token: string): ReviewTarget | 'invalid-url' | null {
       // against nested-group remotes in BOTH directions (a two-segment
       // target must not match a three-segment remote sharing its tail,
       // nor the reverse).
+      // Aone は2要素の場合も含めて対象にグループパスの全体を持つ。
+      // URL は厳密に一つのリポジトリを指定するので、入れ子リモートとの識別では両方向とも全要素を比べる。
+      // 末尾が同じでも、2要素の対象は3要素のリモートに一致せず、その逆も同じ。
       groupPath: segs.join('/'),
       number: Number(num),
     };
@@ -426,20 +536,30 @@ interface ReviewArgsDefaults {
    * an explicit flag — an invalid value warns and falls back instead of
    * dropping silently. The `--comment`/`--fix` forcings still override it.
    */
+  // review.effort の常設既定値を生で受け取る（auto は呼び出し側が undefined にしている）。
+  // 明示値も以前に記憶した値もない場合に使い、フラグと同じく大小文字を区別せず検証する。
+  // 不正なら警告して既定に戻し、黙って捨てない。
+  // --comment と --fix による強制条件は引き続き優先する。
   effort?: string;
   /** The last valid effort explicitly typed for this project. */
+  // このプロジェクトで最後に明示入力された有効な作業量。
   lastUsedEffort?: ReviewEffort;
   /**
    * The standing `review.comment` setting: treat a PR review as if
    * `--comment` was passed. The target binding is untouched — the run still
    * authorises only the PR the arguments name.
    */
+  // 常設の review.comment が有効なら、PRレビューは --comment を渡した場合と同様に扱う。
+  // 対象を結び付ける条件は同じで、引数で指定したPRについてだけ投稿を認める。
   comment?: boolean;
   /**
    * The standing `review.severityFloor` setting, raw (`auto` already mapped
    * to undefined by the caller). Validated exactly like the flag — a typo
    * warns and falls back to the round-adaptive default.
    */
+  // 常設の review.severityFloor の生値。
+  // auto は呼び出し側がすでに undefined にしている。
+  // フラグと同じ検証を行い、誤記なら警告してラウンドに応じた既定値へ戻す。
   severityFloor?: string;
 }
 
@@ -465,6 +585,9 @@ export function parseReviewArgs(
   // reaches this far raw. Discarding it silently would run every review at
   // the built-in default while the operator believes another level is on —
   // the flag path warns on the identical typo, so this one does too.
+  // 設定読み込み時に列挙値を検証しないため、手編集した誤記もそのまま届く。
+  // 既定設定の値を明示フラグと同様に検証し、黙って破棄して利用者が別の値のつもりで毎回組み込み既定値が使われるのを避ける。
+  // フラグで同じ誤記をしたときと同様に警告する。
   let configuredEffort: ReviewEffort | undefined;
   let invalidConfiguredEffort: string | undefined;
   if (defaults.effort !== undefined) {
@@ -483,6 +606,8 @@ export function parseReviewArgs(
       // The default's own name: the same round-adaptive rule as an unset
       // setting. The settings caller pre-maps it, but a direct caller must
       // get identical semantics.
+      // 既定動作自身の名前で、設定なしと同じラウンド依存の規則。
+      // 設定の利用側はあらかじめ変換するが、直接呼ぶ場合も意味をそろえる。
     } else if (normalized !== null) {
       configuredFloor = normalized;
     } else {
@@ -496,6 +621,10 @@ export function parseReviewArgs(
   // rejected occurrences are recorded here and their warnings composed at
   // the end; emitting "using the default effort" inline once told the user
   // the default applied while an earlier valid `--effort low` stayed active.
+  // 拒否した --effort の警告には、実際に使う作業量を示す。
+  // 後から来た有効な指定が優先され、--comment の上書きもあるため、すべてを処理するまでは確定しない。
+  // 無効な指定をここで記録し、最後に文章を組み立てる。
+  // 以前はその場で「既定値を使う」と出していたが、先の有効な --effort low が実際には有効のままだった。
   type EffortIssue =
     | { kind: 'invalid-eq'; value: string }
     | { kind: 'missing' }
@@ -507,22 +636,32 @@ export function parseReviewArgs(
   // disposal pool as the three value flags above: a deadline-shaped value
   // is consumed with the flag, anything else is an invalid value of it and
   // is rescued or discarded exactly as `--effort`'s would be.
+  // --deadline は取得コマンドのオプションで、/review のフラグではないが値を取る。
+  // 値を取る上の三つのフラグと同じ仕組みで余った値を扱い、期限の形式に合う値はフラグと一緒に消費する。
+  // それ以外は --effort の無効値と同じ規則で対象候補として残すか破棄する。
   const deadlineIssues: EffortIssue[] = [];
   const consumedDeadlineValues: string[] = [];
   // `--severity-floor` shares the value-token grammar and therefore the same
   // deferred-warning problem; its issues are a separate list because its
   // resolution sentence is its own.
+  // --severity-floor は値トークンの文法も、警告を実際の解決結果まで待つ必要も共通する。
+  // 解決時の説明文は固有なので問題は別の一覧に蓄える。
   const floorIssues: EffortIssue[] = [];
   // `--topology` shares the value-token grammar too, for the same reason.
+  // --topology も同じ理由で、値トークンの文法を共有する。
   const topologyIssues: EffortIssue[] = [];
 
   // First pass: pull out flags (and each value-taking flag's value token,
   // when the spaced form legitimately consumes one). Non-flag tokens are kept
   // in order; invalid spaced values are kept as *candidates* whose disposal
   // is decided after we know whether any other token is the target.
+  // 最初の走査でフラグを取り出し、空白区切りの形式で正当に値を取る場合はその値も取り出す。
+  // フラグ以外の順序は維持する。
+  // 空白区切りの無効値は一度候補として保持し、他のトークンが対象になるかを見てから処遇を決める。
   interface Kept {
     token: string;
     /** Set when this token arrived as an invalid value of the named flag. */
+    // このトークンが指定フラグの無効な値として現れたときに設定する。
     invalidValueOf?:
       | '--effort'
       | '--severity-floor'
@@ -547,6 +686,8 @@ export function parseReviewArgs(
     if (token === '--host' || token.startsWith('--host=')) {
       // Recorded verbatim for the write gate's platform binding; the value
       // is consumed either way and never leaks into the target tokens.
+      // 書き込み検査でプラットフォームを結び付ける際に使うので、そのまま記録する。
+      // どの場合も値はここで消費し、対象のトークンに混ざらない。
       if (token.includes('=')) {
         const value = token.slice(token.indexOf('=') + 1);
         if (value !== '') recordedHostFlag = value;
@@ -567,6 +708,7 @@ export function parseReviewArgs(
     if (token === '--effort' || token.startsWith('--effort=')) {
       if (token.includes('=')) {
         // `--effort=<value>`: self-contained; never consumes a second token.
+        // 等号形式の --effort=<value> は単独のトークンで完結し、次のトークンは消費しない。
         const value = token.slice(token.indexOf('=') + 1);
         const effortValue = asEffort(value);
         if (effortValue !== null) {
@@ -576,6 +718,8 @@ export function parseReviewArgs(
           // same intent — it joins the disposal pool exactly as the spaced
           // form does, so which codebase gets reviewed cannot depend on
           // which syntax happened to be typed (round-8 review finding).
+          // どの形式のフラグでも、PRの形をした無効値は同じ指定意図の誤記とみなす。
+          // 等号形式でも空白形式と同じ候補一覧へ入れ、どちらで入力したかによってレビュー対象のコードが変わらないようにする（第8ラウンドの指摘）。
           kept.push({ token: value, invalidValueOf: '--effort' });
         } else {
           effortIssues.push({ kind: 'invalid-eq', value });
@@ -592,6 +736,8 @@ export function parseReviewArgs(
       // A quoted-empty value ('' survives tokenization) is a missing value,
       // not a candidate — and it is CONSUMED, or the leftover '' token would
       // classify as an empty-string file target.
+      // 引用した空文字列はトークン化後も残る。
+      // 候補ではなく値の欠落として消費し、残った空トークンが空文字列のファイルパスに分類されないようにする。
       if (next === '') {
         effortIssues.push({ kind: 'missing' });
         i++;
@@ -600,12 +746,16 @@ export function parseReviewArgs(
       if (next === undefined || isFlag(next)) {
         // Flag-final, or followed by another flag: the value is simply
         // missing. Never consume a flag as a value.
+        // フラグが末尾、または次もフラグなら値は欠落。
+        // 別のフラグを値として消費しない。
         effortIssues.push({ kind: 'missing' });
         continue;
       }
       // Spaced form with an invalid non-flag value. Whether `next` is a
       // discarded typo or the review target is decided below, once we know
       // whether any other token can be the target.
+      // 空白形式で次がフラグでない無効値の場合。
+      // next を誤記として捨てるかレビュー対象とするかは、他に対象になれるトークンがあるか判明してから決める。
       kept.push({ token: next, invalidValueOf: '--effort' });
       i++;
       continue;
@@ -684,6 +834,9 @@ export function parseReviewArgs(
     // generic unknown-flag arm below would leave that value on the line,
     // where `90` reads as PR #90 and `none` as a file. Consume it, and say
     // which wall the run gets instead.
+    // --deadline は fetch-pr、capture-local、plan-diff の取得オプションで /review のフラグではないが、値を取る。
+    // 一般の未知フラグと同じ扱いにすると、後ろの 90 を90番のPR、none をファイルと解釈してしまう。
+    // 値まで消費し、代わりに適用する制限時間を知らせる。
     if (token === '--deadline' || token.startsWith('--deadline=')) {
       unknownFlags.push('--deadline');
       if (token.includes('=')) {
@@ -716,6 +869,7 @@ export function parseReviewArgs(
       }
       // Not a deadline: the ordinary invalid-value disposal decides whether
       // it is the target the caller meant (a PR number or URL) or a typo.
+      // 期限の値ではないので、通常の無効値と同様に、本来の対象（PR番号やURL）か誤記かを判定する。
       kept.push({ token: next, invalidValueOf: '--deadline' });
       i++;
       continue;
@@ -747,6 +901,14 @@ export function parseReviewArgs(
   // ambiguous invocation — silently reviewing the first would review the
   // wrong PR half the time, so both are refused, loudly, and the review
   // falls back to the local diff nothing contradicted.
+  // フラグの無効値は、そのトークンが何を表せるかで扱いを決める。
+  // 数字だけやPR URL のような値は対象候補に残す。
+  // /review --effort 6711 はフラグを誤った6711番のレビューと読めるので、さらに --severity-floor blocker が混ざってもどのコードを確認するかを変えない。
+  // ファイルらしい値を残すのは、それしか候補がない場合だけ。
+  // 別の候補の隣の blocker のような列挙値の誤記を架空のパスとして調べず、誤記が二つでも一方を対象に決めない。
+  // フラグの外で明示されたトークンは常に優先し、その場合フラグの無効値はすべて誤記となる。
+  // 救済できるPRも一意でなければならない。
+  // 二つのフラグの無効値に別々のPR番号が指定された場合、最初の番号を選ぶと半分の確率で別のPRを確認するため、両方の拒否を知らせ、明示的に否定されていないローカル差分に戻る。
   const soleCandidate = kept.length === 1;
   const isPrShaped = isPrShapedToken;
   const isPrUrlToken = (token: string): boolean => {
@@ -765,6 +927,13 @@ export function parseReviewArgs(
   // to prevent). The identity is the classified target's number plus, for
   // a URL, its host/owner/repo. Both flag syntaxes already landed in `kept`
   // above, so the pool sees every spelling.
+  // 空白形式と等号形式を両方数える。
+  // 等号形式の無効値はその場で消費して invalid-eq として記録するが、入力されたPR番号であることは変わらない。
+  // 片方の形式だけで曖昧さをすり抜けないよう、--severity-floor=6711 --effort 6712 も両方を空白で指定した場合と同じ扱いにする。
+  // 区別するのは綴りでなく対象で、番号と同じPRのURLなら一つであり曖昧ではない。
+  // 第9ラウンドでは元の文字列の Set がそれを二つと数え、ローカルツリーに黙って戻る不具合があった。
+  // 分類した番号に、URL ならホスト・所有者・リポジトリを加えて識別する。
+  // 上で両形式を kept に取り込むので、候補一覧がどの綴りも扱える。
   const targetKey = (token: string): string => {
     const shape = classifyToken(token);
     if (shape === null || shape === 'invalid-url') return `raw:${token}`;
@@ -774,6 +943,8 @@ export function parseReviewArgs(
       // CR URLs that share their last two segments and the global id
       // (`groupA/sub/app` vs `groupB/sub/app`, same N) are DIFFERENT
       // targets and must not dedupe into one.
+      // owner と repo に縮めずグループパス全体を使う。
+      // 末尾2要素とグローバルIDが同じ入れ子の CR URL でも、groupA/sub/app と groupB/sub/app は別の対象であり、重複として一つにしてはならない。
       return `pr:${shape.number}@${shape.host}/${shape.groupPath ?? `${shape.owner}/${shape.repo}`}`;
     return `raw:${token}`;
   };
@@ -788,12 +959,18 @@ export function parseReviewArgs(
   // no other repo is in play (the bare entry merges into the URL's key),
   // but two DIFFERENT repo-qualified keys with the same number name two
   // PRs — the number-only collapse once silently deduped them.
+  // 区別するのはPRという対象。
+  // 番号だけの指定と同番号のURLは、他のリポジトリがなければ一つのPRで、番号のみの項目をURLのキーに統合する。
+  // リポジトリを指定したキーが別々なら、同番号でもPRは二つ。
+  // 以前は番号だけにまとめて誤って重複としていた。
   const distinctPr = new Set<string>();
   for (const k of prShapedKeys) {
     const bare = k.split('@')[0];
     if (k.includes('@')) {
       // Repo-qualified keys are distinct PRs; one subsumes a bare
       // same-number entry already in the set.
+      // リポジトリを含む別々のキーはそれぞれ別のPR。
+      // 同番号だけの項目がすでにあれば、一つのリポジトリ指定付きキーに含める。
       if (distinctPr.has(bare)) distinctPr.delete(bare);
       distinctPr.add(k);
     } else if (
@@ -811,6 +988,11 @@ export function parseReviewArgs(
   // `--effort <cr-url> 7` reviewed (and could POST to) the wrong platform
   // (round-12 finding). A DIFFERENT number still outranks, as the user
   // typed it outside any flag.
+  // 有効な対象候補から、同じPRを異なる形で繰り返した場合を除く。
+  // 救済候補に一つのPRだけがあり、そのURLがフラグの無効値として現れたとき、位置引数の同番号は同じ対象の言い直しで、競合する有効値ではない。
+  // 競合とみなすとホスト・プラットフォームを持つ唯一のURLが捨てられ、現ディレクトリのクローンの同番号PRへ対象が変わる。
+  // 第12ラウンドでは --effort の後の CR URL と番号7の組み合わせが別プラットフォームのレビューや投稿に結び付いていた。
+  // フラグの外で別の番号を明示した場合は引き続きそちらが優先。
   const poolKey = distinctPr.size === 1 ? [...distinctPr][0] : undefined;
   const poolPrNumber =
     poolKey !== undefined
@@ -855,6 +1037,11 @@ export function parseReviewArgs(
   // platform's — which spelling won depending on token order (round-10
   // finding: a loud refusal at the merge base degraded to a silent
   // wrong-platform retarget).
+  // 同じ救済対象のPRに複数の綴りがあれば、対象にするのは一つだけで、残りも余分な引数でなく同じ意図の言い直しとして扱う。
+  // すべてを入れていたときは、正当に重複をまとめた呼び出しで「余分な引数を無視」と知らせていた（第9ラウンド）。
+  // ホスト・プラットフォームを持つのはリポジトリ指定付きURLだけなので、番号だけより優先する。
+  // 番号を採ると現クローンの同番号PRに黙って切り替わり、どちらを先に入力したかで対象が変わる。
+  // 第10ラウンドの指摘では、マージベース時の明示的な拒否が別プラットフォームへの無言の切り替えに変わっていた。
   const preferredRescueToken =
     !hasValidCandidate && distinctPr.size === 1
       ? kept.find(
@@ -864,6 +1051,8 @@ export function parseReviewArgs(
   // Each flag's deferred-warning list, keyed by the flag an invalid value
   // arrived as; resolved inside the guard below, where `invalidValueOf` is
   // known to be set.
+  // 無効値を受け取ったフラグごとの、後で出す警告の一覧。
+  // 下の検査内では invalidValueOf が必ずあるので、そこで選ぶ。
   const issueListFor = {
     '--effort': effortIssues,
     '--severity-floor': floorIssues,
@@ -882,9 +1071,11 @@ export function parseReviewArgs(
         continue;
       }
       if (isPrShaped(k.token)) {
-        if (rescuedPr) continue; // same PR, restated — not an extra token
+        if (rescuedPr) continue; // same PR, restated — not an extra token（同じPRの言い直しなので、余分なトークンには数えない。）
         // A bare number may not become the rescued target while the
         // same-PR URL spelling is present — the URL carries the identity.
+        // 同じPRの URL があれば番号だけを救済先にしない。
+        // 対象の識別情報を持つのは URL の方である。
         if (
           preferredRescueToken !== undefined &&
           k.token !== preferredRescueToken &&
@@ -905,6 +1096,11 @@ export function parseReviewArgs(
   // path spelling (`./6711`) is not PR-shaped and stays a file target when
   // no PR-shaped token is present; beside one, the PR wins and the path is
   // disclosed as an extra.
+  // PRの形をしたトークンは入力順にかかわらずファイルらしい値より優先する。
+  // 「有更新了，重新评审 6711」のように番号の前に文章があると、その文章はファイルパスに分類される。
+  // 先着順では文章を対象にし、本来の番号を extraTokens へ送っていた。
+  // ./6711 のようにパスとして明示されればPR番号ではなく、他にPR指定がなければそのファイルを使う。
+  // PRもあればPRを優先し、パスを余分な引数として明示する。
   const prIdx = targetTokens.findIndex(isPrShapedToken);
   // Whether the PR target is a bare number PROMOTED over preceding prose —
   // a positional guess, not a target the user typed first. The guess may
@@ -913,6 +1109,10 @@ export function parseReviewArgs(
   // re-parses this same verbatim record, refuses posting. The warning is
   // decided AFTER the URL preference below, from the token that actually
   // became the target (review R2-2).
+  // 先行する文章より優先して番号だけのPRを対象に繰り上げたかを記録する。
+  // 先頭でユーザーが選んだ対象ではなく位置関係からの推定であり、レビュー対象にできても公開の書き込みは許可しない。
+  // comment.effective を偽に保ち、同じ元入力を再解析する書き込み検査が投稿を拒否する（#15998 の R2-1）。
+  // 警告の有無は下の URL 優先規則を適用後、実際に対象になったトークンを基に決める（R2-2）。
   let promotedNumberTarget = false;
   if (prIdx > 0) {
     const promotedShape = classifyToken(targetTokens[prIdx]);
@@ -926,6 +1126,7 @@ export function parseReviewArgs(
   // Same preference for positional spellings: when the target tokens hold
   // both a bare number and a same-number PR URL, the URL becomes the
   // target regardless of arrival order.
+  // 位置引数でも、番号だけと同じ番号のPR URL の両方があれば、どちらが先に来ても URL を対象にする。
   const urlIdx = targetTokens.findIndex(isPrUrlToken);
   if (urlIdx > 0) {
     const [urlToken] = targetTokens.splice(urlIdx, 1);
@@ -935,6 +1136,8 @@ export function parseReviewArgs(
   // Pick the first classifiable target token. A token that looks like a URL
   // but is not a valid PR URL is refused, not guessed at: it goes into
   // `extraTokens` with its own warning instead of becoming the target.
+  // 分類できる最初の対象トークンを採る。
+  // URL に見えて有効なPR URL でない値は推測せず拒否し、対象にせず専用の警告とともに extraTokens に入れる。
   let target: ReviewTarget = { type: 'local' };
   let targetAssigned = false;
   const extraTokens: string[] = [];
@@ -945,6 +1148,8 @@ export function parseReviewArgs(
     // preference above can move a number ahead of a malformed URL, and the
     // refused URL keeps its specific warning instead of demoting into the
     // generic extra-argument line (review nit on #15998).
+    // 不正URLの診断は位置に依存しない。
+    // PR形式の優先で番号が不正URLより前に移っても、一般の余分な引数の警告に格下げせず、不正URL自身の診断を保つ（#15998 のレビュー指摘）。
     if (classified === 'invalid-url') {
       warnings.push(
         `Unrecognized URL ${JSON.stringify(tok)} — not a PR/CR URL (expected …/pull/<number> or …/codereview/<id>); refusing to guess a target from it.`,
@@ -956,6 +1161,8 @@ export function parseReviewArgs(
       // A bare number restating the assigned URL target's number is the
       // same intent restated, not an extra argument (mirror of the
       // rescue loop's restatement handling).
+      // すでに選んだPR URL と同じ番号だけのトークンは余分な引数でなく同じ意図の言い直し。
+      // 救済処理のループと同じ扱いにする。
       if (
         target.type === 'pr-url' &&
         classified !== null &&
@@ -982,6 +1189,9 @@ export function parseReviewArgs(
   // The topology resolves like the effort — an explicit flag beats the
   // standing `auto` default. There is no configured (settings) topology: the
   // minimal arm is an explicit A/B comparison, never a background default.
+  // レビュー方式の決定は作業量と同様、明示フラグが既定の auto に優先する。
+  // 設定ファイルで方式の既定を選ぶ仕組みはない。
+  // minimal は明示的な比較専用で、裏で自動的に使う既定値にはしない。
   const topology: ReviewTopology = explicitTopology ?? 'auto';
   const topologySource: ParsedReviewArgs['topologySource'] =
     explicitTopology !== null ? 'explicit' : 'default';
@@ -991,6 +1201,10 @@ export function parseReviewArgs(
   // run, and letting `fetch-pr --resume` consume that state would destroy a
   // run this arm never continues. This keeps the guarantee in code rather
   // than in whichever prose the orchestrator reads.
+  // minimal 方式は端末内で完結し、PRへ投稿せず作業ツリーも編集しないので、両書き込みを無効にする。
+  // --resume も無効にする。
+  // 新たな1回読みは中断した処理を継続できず、fetch-pr --resume に状態を消費させると、実際には再開しないレビューが失われる。
+  // これをオーケストレーターの読む説明任せにせず、コードで保証する。
   const isMinimal = topology === 'minimal';
 
   const commentRequested = commentRequestedByFlag || defaults.comment === true;
@@ -999,6 +1213,9 @@ export function parseReviewArgs(
   // requires a target the user typed, and the write gate re-parses this
   // same verbatim record. A URL that superseded the promoted number is an
   // explicit target and keeps its authority.
+  // 繰り上げた番号だけでは公開書き込みを許可しない（#15998 の R2-1）。
+  // 位置から推定した対象でレビューはできるが、投稿にはユーザーの明示対象が必要で、書き込み検査は同じ元入力を再解析する。
+  // 繰り上げた番号に代わって選ばれた URL は明示対象なので、投稿権限を保つ。
   const promotedNumberFinal =
     promotedNumberTarget && target.type === 'pr-number';
   const commentEffective =
@@ -1014,6 +1231,10 @@ export function parseReviewArgs(
     // the request actually came from, the same distinction the
     // forced-by-comment warning makes: a setting-driven operator told the
     // `--comment` flag is ignored goes hunting a flag they never typed.
+    // 本来は投稿可能だが minimal のためだけに抑制した場合に限る。
+    // PR以外ではそもそも投稿対象でないため上の通常処理を使う。
+    // 警告には要求元がフラグか設定かを正しく示し、投稿に伴う作業量の強制時と同様に区別する。
+    // 設定を使ったユーザーに --comment が無視されたと伝えると、入力していないフラグを探すことになる。
     warnings.push(
       commentRequestedByFlag
         ? 'Warning: `--comment` is ignored because `--topology minimal` is terminal-only — the minimal arm posts nothing.'
@@ -1028,6 +1249,9 @@ export function parseReviewArgs(
     // the target, and fired exactly when the promotion withheld a requested
     // posting authority (review R2-2): a demoted number never draws it, and
     // a re-review nobody asked to post costs no confirmation turn.
+    // URL の優先処理が終わり、実際に選んだトークンが分かった後で判断する。
+    // 繰り上げのために要求された投稿権限を認めなかった場合だけ知らせる（#15998 の R2-2）。
+    // 優先から外れた番号には警告せず、投稿を頼まれていない再レビューに確認の手間を増やさない。
     warnings.push(
       commentRequestedByFlag
         ? `Bare number ${target.number} was promoted to the PR target from prose, so \`--comment\` posting authority is withheld — a count is indistinguishable from a PR id; confirm the intended PR and re-invoke with its number typed first to post.`
@@ -1049,6 +1273,8 @@ export function parseReviewArgs(
   // `--fix` edits a working tree, so it needs one that outlives the review. A
   // PR review's tree is the ephemeral worktree Step 9 removes; a `local` or
   // `file` review's tree is the user's own checkout.
+  // --fix は作業ツリーを編集するので、レビュー後にも残るツリーが必要。
+  // PRレビュー用のツリーは Step 9 で削除する一時物で、local または file レビューはユーザー自身のチェックアウトを使う。
   const fixEffective = fixRequested && !isPr && !isMinimal;
   if (fixRequested && isPr) {
     warnings.push(
@@ -1079,6 +1305,8 @@ export function parseReviewArgs(
   }
   // Posting requires a verified review: an *effective* --comment forces
   // high. An ignored --comment (non-PR target) must not change the effort.
+  // 投稿には検証済みのレビューが必要なため、有効な --comment は作業量を high にする。
+  // PR以外で無視される --comment は作業量を変えない。
   if (commentEffective && effort !== 'high') {
     effort = 'high';
     effortSource = 'forced-by-comment';
@@ -1098,6 +1326,10 @@ export function parseReviewArgs(
   //
   // `--fix` and `--comment` cannot both be effective — they require opposite
   // target types — so these two blocks can never fight over the level.
+  // 未検証の指摘でユーザーのファイルを編集するのは、未検証の指摘をPRに投稿するのと同じ問題である。
+  // low は Step 4 を行わず検証されないので、有効な --fix は検証担当が判定する最も低い段階の medium 以上にする。
+  // medium で指摘自体は検証済みになり、high が追加する逆方向の監査はまだ見つかっていない指摘を探すためのもので、既存の指摘を反映するかには必要ない。
+  // --fix と --comment は適用できる対象が逆なため、両方が有効になって作業量の決定が衝突することもない。
   if (fixEffective && effort === 'low') {
     effort = 'medium';
     effortSource = 'forced-by-fix';
@@ -1115,6 +1347,7 @@ export function parseReviewArgs(
 
   // Now the resolution is final; compose the deferred effort warnings so
   // each states what is actually in effect.
+  // ここで作業量が確定したので、保留していた警告を組み立て、それぞれに実際の適用値を示す。
   const resolution =
     effortSource === 'explicit'
       ? `--effort ${effort} (the last valid occurrence) is in effect`
@@ -1198,6 +1431,10 @@ export function parseReviewArgs(
   // mirrors `--comment`: the floor is a posting rule and rounds exist only
   // for PRs, so an explicit flag on a local/file target warns and is
   // ignored, and a configured setting is silently inert there.
+  // 投稿の重大度下限は作業量と同じく明示フラグ、設定値、組み込み既定値の順に決める。
+  // ただし既定値は auto で、まだ取得していない直前の投稿の台帳からラウンドを知る Step 6 まで具体的な値は決められない。
+  // PR以外では --comment と同様に扱う。
+  // 下限は投稿用でラウンドはPRだけにあるため、local や file に対する明示フラグは警告のうえ無視し、設定値だけなら黙って適用対象外とする。
   let severityFloor: ReviewSeverityFloor | 'auto' = 'auto';
   let severityFloorSource: ParsedReviewArgs['severityFloorSource'] = 'default';
   if (explicitFloor !== null && !isPr) {
@@ -1249,6 +1486,7 @@ export function parseReviewArgs(
 
   // The topology's deferred warnings, composed now that the resolution is
   // final — the same shape as the effort's and the floor's.
+  // 方式が確定したので、作業量や投稿の下限と同様に保留していた警告を組み立てる。
   const topologyResolution =
     topologySource === 'explicit'
       ? `--topology ${topology} (the last valid occurrence) is in effect`
@@ -1316,6 +1554,10 @@ interface ParseArgsCliArgs {
  * (case normalization included), so a typo warns instead of dropping
  * silently.
  */
+// settings.json の review.effort と review.comment から parseReviewArgs の常設既定値を用意する。
+// 作業量 auto は他の値と同じく大小文字を区別せず、組み込み規則を表す undefined にする。
+// それ以外は生の値を渡し、parseReviewArgs が明示 --effort と同じく大小文字の正規化も含めて検証する。
+// 誤記は黙って捨てず警告する。
 function reviewDefaultsFromSettings(): {
   effort?: string;
   comment?: boolean;
@@ -1435,6 +1677,10 @@ export const parseArgsCommand: CommandModule = {
     // nesting (`['parse-args']` standalone, `['review', 'parse-args']`
     // under the real CLI) — skip that prefix, or the guard rejects every
     // real nested invocation.
+    // -- 区切りの後のトークンは位置引数 [raw] に入らず argv._ に残る。
+    // 以前は区切りの後に --effort low を渡すと、誤ってローカル対象と既定作業量が黙って返ったため拒否する。
+    // argv._ にはコマンド名の並びも入る。
+    // 単独では parse-args、本物の CLI で入れ子なら review と parse-args が先頭にあるので、ここを飛ばして正常な呼び出しまで拒まないようにする。
     const positionals = (argv['_'] as unknown[]).map(String);
     let commandPrefix = 0;
     while (
@@ -1458,11 +1704,16 @@ export const parseArgsCommand: CommandModule = {
     // and the run measures the old behaviour without saying so. This is the
     // first command of a fresh review; `drive` repeats the check, because
     // the verifier brief sends agents there without a step 1.
+    // 引数解析の前に確認する。
+    // 以後の各段階が使うのはビルド済みバンドルなので、直前のビルド以降にレビューコマンドを編集しても反映されず、古い動作を測ったことが分からない。
+    // 新規レビューの最初のコマンドで確認し、Step 1 を経ずに検証担当の指示書から呼ばれる drive でも同じ検査を行う。
     const bundleNotice = bundleStalenessNotices(process.argv[1]);
     if (bundleNotice) {
       // `…Safe`, the convention for diagnostics in this subsystem: stderr
       // piped to `head` raises EPIPE, and a warning that kills the review it
       // is warning about would be worse than the staleness it reports.
+      // このサブシステムの診断には末尾が Safe の関数を使う。
+      // stderr を head にパイプした場合の EPIPE で、古さを知らせるだけの警告がレビューを停止させないようにする。
       writeStderrLineSafe(bundleNotice);
     }
 
@@ -1481,6 +1732,8 @@ export const parseArgsCommand: CommandModule = {
       // Step 0's write is the round's FIRST into `.qwen/tmp`: the scratch
       // directory is refused here when the workspace redirected it, before
       // this file — or anything after it — lands through the link.
+      // Step 0 の書き込みはこのラウンドで最初の .qwen/tmp への書き込み。
+      // ワークスペースが一時ディレクトリを別の場所に向けている場合は、このファイルや後続の成果物がリンク先に書かれる前にここで拒否する。
       if (writesIntoReviewTmp(out)) ensureReviewTmpDir('parse-args');
       mkdirSync(dirname(out), { recursive: true });
       writeFileSync(out, json, 'utf8');

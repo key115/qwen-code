@@ -27,6 +27,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class ManagedSchemaTest {
     // Pin the original business identities independently of the mutable DDL.
+    // 変更可能な DDL とは独立して、本来の業務上の識別情報を検証する。
     private static final Map<String, List<String>> BUSINESS_KEYS = Map.ofEntries(
             Map.entry("ma_session", List.of("tenant_id", "session_id")),
             Map.entry("ma_user_message_queue", List.of("tenant_id", "session_id")),
@@ -601,6 +602,7 @@ class ManagedSchemaTest {
     }
 
     // Server and Broker must admit every operation kind their routes write.
+    // Server と Broker は、それぞれのルートが書き込むすべての操作種別を受け付ける必要がある。
     @Test
     void theCurrentOperationKindCheckAdmitsEveryShippedKind() throws Exception {
         DataSource migrated = source();
@@ -616,6 +618,7 @@ class ManagedSchemaTest {
                     operation(statement, kind.name(), kind.name(), kind.name(), null);
                 }
                 // SshWorkspaceStore writes this kind as a plain string.
+                // SshWorkspaceStore はこの種別を通常の文字列として書き込む。
                 operation(statement, "WORKSPACE_CREATE", "WORKSPACE_CREATE",
                         "WORKSPACE_CREATE", null);
                 assertThrows(SQLException.class,
@@ -626,6 +629,8 @@ class ManagedSchemaTest {
 
     // Every shipped receipt namespace must satisfy the length CHECK, including the
     // RESOURCE_ALLOCATE namespace used by session resource allocation.
+    // 現行のすべての受領記録の名前空間が長さの CHECK 制約を満たす必要がある。セッションリソースの
+    // 割り当てで使う RESOURCE_ALLOCATE も含む。
     @Test
     void theCurrentReceiptNamespaceCheckAdmitsEveryShippedNamespace() throws Exception {
         DataSource migrated = source();

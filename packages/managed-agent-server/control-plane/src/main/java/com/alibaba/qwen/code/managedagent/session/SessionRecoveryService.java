@@ -106,6 +106,8 @@ public class SessionRecoveryService {
     // #17543: a cleanup recheck needs a Harness that can open the Session.
     // When none can, say so, instead of failing with an uncoded error or the
     // ineligible-work refusal that never changes.
+    // #17543。後処理の再検査には該当 Session を開ける Harness が必要である。該当するものがなければ、
+    // その旨を明示し、コードのないエラーや解消しない処理対象外の拒否にはしない。
     private boolean recheckCleanup(String tenantId, String sessionId, String promptId) {
         try {
             return harness.recheckRecoveryCleanup(tenantId, sessionId, promptId);
@@ -114,11 +116,14 @@ public class SessionRecoveryService {
         } catch (HostedHarnessRecoveryDeclinedException decline) {
             // A typed decline is terminal: the retriable 503 below would
             // invite clients to retry a refusal that never changes.
+            // 型で識別できる辞退は終端結果である。後続の再試行可能な 503 では、結果の変わらない拒否を
+            // クライアントに再試行させてしまう。
             throw new ManagedAgentException(409, HostedHarnessRecoveryDeclinedException.CODE,
                     "The Hosted Harness declined this recovery cleanup: " + decline.getReason(),
                     decline);
         } catch (RuntimeException unavailable) {
             // The API maps a ManagedAgentException without logging its cause.
+            // API は ManagedAgentException の原因をログに出さずに応答へ変換する。
             LOG.warn("Managed recovery cleanup recheck unavailable tenant={} session={}",
                     tenantId, sessionId, unavailable);
             throw new ManagedAgentException(503, "recovery_runtime_unavailable",
@@ -168,6 +173,10 @@ public class SessionRecoveryService {
         // evidence exists only on the owning replica, so reading it here would
         // let a warm replica answer what a cold one refuses (P6). `inspect()`
         // returns above this line for every public active-Turn view anyway.
+        // 稼働中の Turn のビューは、通常のクライアントでも運用者の再検査でも、どのレプリカでも永続化され
+        // た制御プレーン状態に従う。稼働中の Harness の証拠は所有レプリカにしかなく、ここで使うと
+        // ウォームなレプリカが答える内容をコールドなレプリカが拒否する（P6）。公開の稼働中 Turn
+        // のビューについては、inspect() はすべてここより前に戻る。
         if (active) {
             boolean recheck = operator && recheckIntent(turn);
             if (recovery.hasNativeTerminal(session.tenantId(), session.sessionId(), turn.turnId())) {
@@ -184,6 +193,12 @@ public class SessionRecoveryService {
         // projection to have proved this exact revision carries no pending
         // input, and no durable obligation to survive. Anything less falls
         // through to the evidence-driven arms below, which stay conservative.
+        // 中断状態の永続的な証明（docs/design/2026-11-18-managed-suspension-recovery-view.md）。
+        // ビューは Harness のキャッシュエントリーの有無ではなく永続状態に従う。封印済みヘッドは必要だが
+        // 十分ではない。読み込みを拒否した場合にも取得直後の書き込み主体を閉じるので、同じく封印済み・
+        // 解放済みで投影が最新のヘッドになる。ready にはさらに、このリビジョンに保留入力がないことを
+        // ウェイク投影が証明し、かつ引き継ぐべき永続的な責務がないことを要する。それ以外は後続の保守的な
+        // 証拠ベースの分岐へ進む。
         HeadRecovery head = heads.isEmpty() ? null : heads.getFirst();
         if (!active && head != null && "SEALED".equals(head.journalState())) {
             boolean projectionCurrent = head.activationHeadRevision() != null
@@ -199,6 +214,9 @@ public class SessionRecoveryService {
             // pending wake input unattempted (docs/design/2026-11-19-managed-
             // control-plane-wake-seal-stamp.md §3.3). Any acquisition clears
             // the stamp, so a refused load's seal never inherits it.
+            // 正常な中断で、このリビジョンのすべての保留ウェイク入力が未試行であると確認してから印を付けた
+            // （docs/design/2026-11-19-managed-control-plane-wake-seal-stamp.md の3.3節）。
+            // 取得のたびに印を消すので、拒否された読み込みで行った封印が前の印を引き継ぐことはない。
             boolean sealStamped = head.journalRevision() != null
                     && head.journalRevision().equals(head.wakeSealRevision());
             // A suspension that certified its background holds may leave a
@@ -208,6 +226,11 @@ public class SessionRecoveryService {
             // certified the same way: it has no Turn row, and the wake scan
             // resumes it at its due time. Only the seal at this exact revision
             // proves either.
+            // バックグラウンドで保持する作業を認定した中断では、実行中の投影された実行や未完了の後処理が残
+            // っていてよい。それらこそが認定した対象で、プルと次の排出専用ロードで整合させる。
+            // ウェイクから始まり保留となった Turn 自身の未完了後処理も同じ方法で認定する。Turn
+            // 行は持たず、期限になるとウェイク走査が再開する。どちらも、この正確なリビジョンの封印だけが
+            // 証明になる。
             boolean holdsCertified = sealStamped
                     && (head.wakeSealBackground() || head.wakeSealParkedWake());
             if ("released".equals(head.activationPhase()) && (wakeProven || sealStamped)
@@ -225,6 +248,9 @@ public class SessionRecoveryService {
         // #17538: without live evidence, only the exact native terminal and a
         // live head with no outstanding work can prove readiness. An unreadable
         // attachment or an invalid observer response cannot use this fallback.
+        // #17538。稼働中の証拠がなければ、所定のネイティブ終端と未完了作業のない生きたヘッドだけが準備
+        // 完了を証明できる。接続が読めない場合やオブザーバーの応答が不正な場合にはこの代替判定を使わ
+        // ない。
         if (evidence == null && turn != null && head != null
                 && "ACTIVE".equals(head.journalState())
                 && harness.cachedRecoveryAttachment(session.tenantId(), session.sessionId()) == null
@@ -245,6 +271,8 @@ public class SessionRecoveryService {
         // An active Turn returned from the durable branch above, so the
         // evidence-driven arms below only see settled Turns, where a Harness
         // `ready` without an allowed next turn reads as awaiting evidence.
+        // アクティブな Turn は上の永続状態の分岐で戻る。以下の証拠ベースの分岐が見るのは確定済みの Turn
+        // だけであり、Harness の ready に次の Turn の許可が伴わなければ証拠待ちと読む。
         String state = evidence.state() != null && STATES.contains(evidence.state())
                 ? evidence.state() : "awaiting_evidence";
         if ("ready".equals(state)) {
@@ -281,6 +309,7 @@ public class SessionRecoveryService {
             }
         } catch (RuntimeException unavailable) {
             // An unreadable response is not proof that the Session is absent.
+            // 応答が読み取れないだけでは、Session が存在しないとは証明できない。
         }
         return new RecoveryStatus("awaiting_evidence", "recovery_evidence_unavailable", target, false, false, false);
     }
@@ -289,6 +318,8 @@ public class SessionRecoveryService {
         // A null target lets the Harness name its last accepted input, even
         // when it is this Turn's own prompt: a withdrawn submission mark
         // does not prove non-admission (R10-4).
+        // 対象を null にすると、この Turn 自身のプロンプトも含め、Harness が最後に受理した入力を返せる。
+        // 送信の印が取り消されたことは未受理の証明にならない（R10-4）。
         return turn == null || cancelledBeforeAdmission(turn) ? null : turn.promptId();
     }
 

@@ -18,6 +18,10 @@ import static org.assertj.core.api.Assertions.assertThat;
  * it must leave a Session with live work to that Turn's own driver, and its
  * keyset cursor must advance past an unreadable prefix so later debts are
  * still reached.
+ *
+ * 未処理の義務の走査は、永続化された投影と対応する記述子を読む。別スコープの記述子や読めない記述
+ * 子から後片付け用の読み込みを行わない。実行中の作業があるセッションはそのターン自身の処理に
+ * 任せる。キーセットカーソルは読み取れない先頭部分を通過し、後続の義務にも到達する必要がある。
  */
 @SpringBootTest(properties = {
         "spring.datasource.url=jdbc:h2:mem:hosted-cleanup-debt;"
@@ -109,6 +113,8 @@ class HostedCleanupDebtStoreTest {
         // The first page is twenty raw rows whose descriptors are all
         // unreadable: no valid debt, but the cursor must still advance and the
         // page must not look exhausted, or the valid debt behind them starves.
+        // 最初のページは記述子がすべて読めない生の20行で、有効な義務が1件もない。それでもカーソルを進
+        // め、末尾に達した扱いにしない。さもないと、その後の有効な義務に永遠に到達しない。
         var first = store.findOwed(20, -1, "");
         assertThat(first.debts()).isEmpty();
         assertThat(first.exhausted()).isFalse();
@@ -125,6 +131,9 @@ class HostedCleanupDebtStoreTest {
     // its discharge through the drain-only wake, so the scan must not hand it
     // to a cleanup-only load. Any acquisition clears the certificate and the
     // debt becomes retryable again.
+    // フェーズ3b §4.8。封印時にこの義務をバックグラウンドの保持として証明したなら、解除はドレイン専用
+    // の起床処理が担当する。走査は後片付け専用の読み込みに渡してはならない。新たに書き込み権を取得
+    // すると証明が消え、再試行可能になる。
     @Test
     void skipsADebtWhoseSealCertifiedItAsABackgroundHold() {
         String session = session("certified");
@@ -135,11 +144,13 @@ class HostedCleanupDebtStoreTest {
         assertThat(store.findOwed(10, -1, "").debts()).isEmpty();
 
         // A stamp for another revision certifies nothing about this prefix.
+        // 別のリビジョンの印は、この先頭部分について何も証明しない。
         jdbc.update("UPDATE ma_session_head SET wake_seal_revision = 2 WHERE session_id = ?", session);
         assertThat(store.findOwed(10, -1, "").debts()).singleElement()
                 .satisfies(debt -> assertThat(debt.promptId()).isEqualTo(prompt));
 
         // An acquired (live) head has no certificate either.
+        // 取得済みで稼働中の先頭レコードにも証明はない。
         jdbc.update("UPDATE ma_session_head SET wake_seal_revision = 3, state = 'ACTIVE',"
                 + " wake_seal_background = 0 WHERE session_id = ?", session);
         assertThat(store.findOwed(10, -1, "").debts()).singleElement()
@@ -149,6 +160,8 @@ class HostedCleanupDebtStoreTest {
     // S4 (#18149): a parked Turn owes its own cleanup through the wait; a
     // wake-started Turn has no Turn row to keep the scan away, so the park
     // certificate does.
+    // S4（#18149）。保留中のターンは待機中も自身の後片付けを負う。起床で開始したターンには走査を除外
+    // できるターン行がないため、代わりに保留の証明を使う。
     @Test
     void skipsADebtWhoseSealParkedItsTurn() {
         String session = session("parked");

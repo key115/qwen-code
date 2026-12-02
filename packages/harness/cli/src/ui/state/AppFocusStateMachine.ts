@@ -35,56 +35,78 @@
  * └─────────────────────────────────────────────────┘
  * ```
  */
+// AppFocusStateMachine は、ベースビューの切り替えとオーバーレイの重なりを一元管理する。
+// ビューの状態を複数の真偽値に分散させず、名前付きイベントで遷移させる。
+// getActiveContexts() が現在の状態から有効なキーボードコンテキストを一意に決めるため、個々のコンポーネントに判定は要らない。
+// モーダルとダイアログはベースビューに重ね、取り除けば元のビューに戻る。
+// 図のとおり、最上段のオーバーレイ、またはベースビューが実際にフォーカスを持ち、キーボードコンテキストの有効化とカーソルや枠の描画に反映される。
 
 // ---------------------------------------------------------------------------
 // Focus states
 // ---------------------------------------------------------------------------
+// フォーカスの状態。
 
 /**
  * Base focus — the app always stays in Chat focus.
  */
+// 常に Chat を基本のフォーカスとする。
 export type BaseFocus = 'Chat';
 
 /**
  * Overlay focus — stacks on top of base focus.
  * Can be layered (e.g. Dialog on top of Chat, Fullscreen on top of Dialog).
  */
+// オーバーレイのフォーカスは基本のフォーカスの上に重なる。
+// Chat の上に Dialog、さらにその上に Fullscreen のように重ねられる。
 export type OverlayFocus = 'Fullscreen' | 'Dialog';
 
 /**
  * The effective focus is either the top overlay or the base focus.
  */
+// 実際のフォーカスは最上段のオーバーレイにあり、オーバーレイがなければ基本のフォーカスに戻る。
 export type EffectiveFocus = BaseFocus | OverlayFocus;
 
 // ---------------------------------------------------------------------------
 // Events (state transitions)
 // ---------------------------------------------------------------------------
+// 状態遷移を表すイベント。
 
 export type AppFocusEvent =
   // Base focus transitions
+  // 基本のフォーカスの遷移。
   | { type: 'FOCUS_CHAT' }
   // Overlay push/pop
+  // オーバーレイを積む操作と取り除く操作。
   | { type: 'PUSH_OVERLAY'; overlay: OverlayFocus }
   | { type: 'POP_OVERLAY'; overlay: OverlayFocus }
   // Convenience: replace top or clear all overlays
+  // 最上段の入れ替えと、すべてのオーバーレイの解除を行う補助操作。
   | { type: 'CLEAR_OVERLAYS' };
 
 // ---------------------------------------------------------------------------
 // State shape
 // ---------------------------------------------------------------------------
+// 状態を表すデータの構造。
 
 export interface AppFocusSnapshot {
   /** Current base focus (main view). */
+  // 現在の基本のフォーカス。
+  // メインビューに対応する。
   readonly baseFocus: BaseFocus;
   /** Overlay stack — bottom to top. Empty means no overlay. */
+  // オーバーレイを下から上の順に保持する。
+  // 空ならオーバーレイはない。
   readonly overlayStack: readonly OverlayFocus[];
   /** Computed: the topmost focus (overlay or base). */
+  // 最上段にある実際のフォーカスを求めた値。
+  // オーバーレイかベースビューを指す。
   readonly effectiveFocus: EffectiveFocus;
 }
 
 // ---------------------------------------------------------------------------
 // Listener
 // ---------------------------------------------------------------------------
+// 状態変化を受け取るリスナー。
 
 export type FocusChangeListener = (
   snapshot: AppFocusSnapshot,
@@ -94,6 +116,7 @@ export type FocusChangeListener = (
 // ---------------------------------------------------------------------------
 // State machine class
 // ---------------------------------------------------------------------------
+// 状態機械を実装するクラス。
 
 export class AppFocusStateMachine {
   private _baseFocus: BaseFocus;
@@ -105,6 +128,9 @@ export class AppFocusStateMachine {
    * between those calls (even with identical content), React assumes the store
    * changed and re-renders, causing an infinite loop.
    */
+  // useSyncExternalStore 用のスナップショットはキャッシュし、同じ状態には同じ参照を返す。
+  // React は描画中と描画後に getSnapshot() を呼ぶ。
+  // その間に参照が変わると、内容が同一でもストアが変わったとみなし、再描画を繰り返してしまう。
   private _cachedSnapshot: AppFocusSnapshot;
 
   constructor(initialBase: BaseFocus = 'Chat') {
@@ -118,6 +144,7 @@ export class AppFocusStateMachine {
   }
 
   // ── Queries ──────────────────────────────────────────────────────────
+  // 状態の照会。
 
   get baseFocus(): BaseFocus {
     return this._baseFocus;
@@ -134,11 +161,14 @@ export class AppFocusStateMachine {
   }
 
   /** Snapshot for immutable reads (React state sync). */
+  // 状態を変更せずに読み取るスナップショット。
+  // React の状態との同期に使う。
   getSnapshot(): AppFocusSnapshot {
     return this._cachedSnapshot;
   }
 
   /** Build a fresh snapshot from current state (internal use). */
+  // 現在の状態から新しいスナップショットを作る内部処理。
   private _buildSnapshot(): AppFocusSnapshot {
     return {
       baseFocus: this._baseFocus,
@@ -153,13 +183,17 @@ export class AppFocusStateMachine {
    * Deterministically derives active keyboard contexts from current state.
    * Replaces all per-component guard expressions.
    */
+  // 現在のフォーカスの状態から有効なキーボードコンテキストを一意に求める。
+  // 各コンポーネントが個別に行っていた判定をここで引き受ける。
   getActiveContexts(): Set<string> {
     const contexts = new Set<string>();
 
     // Global is ALWAYS active
+    // Global は常に有効。
     contexts.add('Global');
 
     // Chat context is active when no blocking overlay is present
+    // 入力を遮るオーバーレイがないときは Chat コンテキストが有効。
     const hasBlockingOverlay = this._overlayStack.includes('Dialog');
 
     if (!hasBlockingOverlay) {
@@ -167,6 +201,7 @@ export class AppFocusStateMachine {
     }
 
     // Each overlay adds its context
+    // オーバーレイごとに対応するコンテキストを追加する。
     for (const overlay of this._overlayStack) {
       contexts.add(overlay);
     }
@@ -175,22 +210,26 @@ export class AppFocusStateMachine {
   }
 
   /** Check if a specific focus is the effective (topmost) focus. */
+  // 指定のフォーカスが実際に最上段にあるか調べる。
   isEffective(focus: EffectiveFocus): boolean {
     return this.effectiveFocus === focus;
   }
 
 
   /** Check if a specific overlay is in the stack. */
+  // 指定のオーバーレイがスタックにあるか調べる。
   hasOverlayOf(overlay: OverlayFocus): boolean {
     return this._overlayStack.includes(overlay);
   }
 
   // ── Transitions ──────────────────────────────────────────────────────
+  // 状態遷移。
 
   /**
    * Send an event to the state machine.
    * Returns the new snapshot.
    */
+  // 状態機械にイベントを送り、更新後のスナップショットを返す。
   send(event: AppFocusEvent): AppFocusSnapshot {
     const prev = this._cachedSnapshot;
 
@@ -201,6 +240,7 @@ export class AppFocusStateMachine {
 
       case 'PUSH_OVERLAY': {
         // Deduplicate: don't push the same overlay twice
+        // 同じオーバーレイを二重に積まない。
         if (!this._overlayStack.includes(event.overlay)) {
           this._overlayStack.push(event.overlay);
         }
@@ -226,6 +266,7 @@ export class AppFocusStateMachine {
     const next = this._buildSnapshot();
 
     // Only notify and update cache if state actually changed
+    // 実際に状態が変わった場合にだけ通知し、キャッシュを更新する。
     if (
       prev.baseFocus !== next.baseFocus ||
       prev.effectiveFocus !== next.effectiveFocus ||
@@ -240,6 +281,7 @@ export class AppFocusStateMachine {
   }
 
   // ── Convenience methods (typed wrappers around send) ──────────────
+  // send を型付きで呼ぶための補助メソッド。
 
   focusChat(): void {
     this.send({ type: 'FOCUS_CHAT' });
@@ -262,6 +304,7 @@ export class AppFocusStateMachine {
   }
 
   // ── Subscription ──────────────────────────────────────────────────
+  // 状態変化の購読。
 
   subscribe(listener: FocusChangeListener): () => void {
     this._listeners.add(listener);

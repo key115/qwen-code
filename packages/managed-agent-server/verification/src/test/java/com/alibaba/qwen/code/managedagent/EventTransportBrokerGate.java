@@ -83,6 +83,14 @@ import static org.mockito.Mockito.when;
  * {@code scripts/rocketmq-lite-broker.sh start}; the broker coordinates
  * arrive as system properties, and a missing one fails the gate rather than
  * skipping it.
+ *
+ * MQ2d の Broker 検査（設計 2026-10-12-managed-agent-event-transport-mq2）。実際の RocketMQ 5.5
+ * LiteTopic クラスターに対して EventTransport を動かし、MQ2 の完了条件が挙げる §8 の障害を
+ * Broker 自体に発生させる。二つの生成側、二つの消費経路、所有者の照合を含むアプリケーション全体
+ * を H2 上で動かし、Harness だけを代替する。消費側の各判定は引き続き SQL から読み取る。
+ * event-transport-broker-gates プロファイルで、scripts/rocketmq-lite-broker.sh start が起動した
+ * Broker に対して実行する。接続先の情報はシステムプロパティで受け取り、足りない場合は検査を
+ * スキップせず失敗させる。
  */
 @Timeout(300)
 @SpringBootTest(properties = {
@@ -94,6 +102,7 @@ import static org.mockito.Mockito.when;
         "qwen.managed-agent.harness.enabled=false",
         "qwen.managed-agent.session-store.enabled=true",
         // The scheduled pass would race the notices the rows hand over.
+        // 定期処理の巡回が、各テストケースから引き渡す通知と競合する可能性がある。
         "qwen.managed-agent.events.materialize-interval=1h",
         "qwen.managed-agent.event-transport.enabled=true",
         "qwen.managed-agent.event-transport.endpoints=${qwen.gate.rocketmq.endpoints}",
@@ -109,11 +118,14 @@ class EventTransportBrokerGate {
     static final int ROUNDS = 300;
     static final long GROWTH_BUDGET_NANOS = Duration.ofMillis(1).toNanos();
     // The journal hand-off's own bound: a round past it is no runner stall.
+    // ジャーナルの引き渡し自体に定めた上限。これを過ぎるラウンドはテスト実行環境の一時停止とはみなさ
+    // ない。
     static final long GROWTH_STALL_BUDGET_NANOS = Duration.ofMillis(20).toNanos();
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final ThreadMXBean THREADS = ManagementFactory.getThreadMXBean();
     private static final Duration DELIVERY = Duration.ofSeconds(60);
     // Long enough for a broker to deliver a message it is going to deliver.
+    // Broker が配送する予定のメッセージを実際に届けるのに十分な長さとする。
     private static final Duration QUIET = Duration.ofSeconds(8);
 
     @MockitoBean
@@ -204,6 +216,10 @@ class EventTransportBrokerGate {
      * Both wires through the real broker: the journal producer's envelopes
      * and the public producer's land on the Session's own LiteTopic as the
      * contract's canonical bytes, and the wake rides the bootstrap lane too.
+     *
+     * 二つの通信経路とも実際の Broker を通す。ジャーナルの生成側と公開データの生成側が作る
+     * エンベロープは、契約の正規バイト列として Session 専用の LiteTopic に届く。
+     * ウェイクはブートストラップ経路にも届く。
      */
     @Test
     void bothWiresDeliverCanonicalEnvelopesToTheSessionLiteTopic()
@@ -224,6 +240,8 @@ class EventTransportBrokerGate {
         // Derived from the source events, never from the serializer under
         // test: what arrives is parsed back under the contract and compared
         // field by field, then held to its own canonical form.
+        // 期待値はテスト対象のシリアライザーではなく元のイベントから導く。受信した内容を契約に従って解析
+        // し直してフィールドごとに比較し、その内容自体が正規形でもあることを確認する。
         List<ManagedEventEnvelope> expected = new ArrayList<>();
         for (JsonNode event : journal) {
             expected.add(ManagedEventEnvelopes.from(event));
@@ -254,7 +272,7 @@ class EventTransportBrokerGate {
         return envelopes;
     }
 
-    /** §8 duplicate delivery: the second copy is refused on the watermark. */
+    /** §8 duplicate delivery: the second copy is refused on the watermark. （§8 の重複配送。二つ目のコピーはウォーターマークによって拒否する。） */
     @Test
     void aDuplicatedWakeActivatesOnce() throws Exception {
         String session = session("ACTIVE");
@@ -272,7 +290,7 @@ class EventTransportBrokerGate {
         assertThat(wakeWatermark(session)).isEqualTo(3);
     }
 
-    /** §8 reorder: an older wake after a newer one is a no-op. */
+    /** §8 reorder: an older wake after a newer one is a no-op. （§8 の順序入れ替わり。新しいウェイクの後に古いものが届いても何もしない。） */
     @Test
     void aReorderedWakeIsANoOp() throws Exception {
         String session = session("ACTIVE");
@@ -295,6 +313,11 @@ class EventTransportBrokerGate {
      * other's writer is another node's — its public notices materialize it,
      * and a duplicated or reordered notice reaches the consumer and runs no
      * batch.
+     *
+     * 所有者側の経路を確認する。このノードが接続を保持する 2 件の Session のうち、自身の Harness
+     * がジャーナルに書き込む方だけを購読する。もう一方の書き込み側は別ノードである。
+     * 公開通知によって対象の状態を具体化し、重複・順序逆転した通知もコンシューマーには届くがバッチは
+     * 実行しない。
      */
     @Test
     void theOwnerMaterializesOnceDespiteDuplicatesAndReorder()
@@ -302,6 +325,7 @@ class EventTransportBrokerGate {
         String session = session("ACTIVE");
         head(session, "ACTIVE", 3, 120, WRITER);
         // Attached here too, but another node's Harness writes its journal.
+        // こちらのノードにも接続があるが、ジャーナルには別ノードの Harness が書き込む。
         String elsewhere = session("ACTIVE");
         head(elsewhere, "ACTIVE", 3, 120, "another-writer");
         when(harness.writerIdentity()).thenReturn(WRITER);
@@ -329,6 +353,8 @@ class EventTransportBrokerGate {
         await().atMost(DELIVERY).until(() -> noticesSeen(session) >= notices + 2);
         // A batch would be queued onto another thread: hold the count for a
         // while rather than reading it once.
+        // バッチは別スレッドのキューに入るため、件数を一度読むだけでなく、しばらく同じ値を保つことを確認
+        // する。
         await().during(Duration.ofSeconds(3)).atMost(Duration.ofSeconds(10))
                 .until(() -> notifiedBatches(session) == batches);
         assertThat(projectionWatermark(session)).isEqualTo(3);
@@ -347,6 +373,15 @@ class EventTransportBrokerGate {
      * stale acknowledgement consumed
      * nothing in SQL: the wake is unclaimed, and once the journal is free a
      * later notice still activates it.
+     *
+     * §11 の所有者引き継ぎ。書き込みリースが失効した古いノードが、他の所有者の書き込み側が
+     * ジャーナルを保持している間も、所有者グループで Session の購読を保つ状況を確認する。
+     * 古いノードはウェイクを受信してもロードも取得もせず、副作用なしで受領確認する。
+     * 次の照合で購読を解除した後、新所有者が購読しても、このウェイクは届かない。受領確認でグループの
+     * オフセットが進んだためである。これを二つの対照で確かめる。新所有者の購読前に同じ LiteTopic
+     * に送った未確認の通知は滞留分として届き、購読後の新しい通知も届く。古いノードの受領確認
+     * によって SQL 側で消費されたものはない。ウェイクは未取得のままで、ジャーナルが解放されれば後の
+     * 通知で処理を起動できる。
      */
     @Test
     void aStaleSubscriberAcknowledgesAsANoOpAndTheWakeStaysClaimable()
@@ -367,6 +402,7 @@ class EventTransportBrokerGate {
         LitePushConsumer stale = subscribe(owners, session, message -> {
             // Recorded after the node handled it, so the checks below see a
             // finished consume.
+            // ノードが処理した後に記録するので、後続の検査では消費済みの状態を確認できる。
             ConsumeResult answer = com.alibaba.qwen.code.managedagent.adapters.event.RocketMqMessages.consume(staleNode, message);
             staleAnswers.add(answer);
             staleSaw.add(body(message));
@@ -385,6 +421,8 @@ class EventTransportBrokerGate {
 
         // The stale node's next reconciliation tick drops its subscription;
         // closing it outright keeps the broker from handing it anything more.
+        // 古いノードは次回の定期照合で購読を解除する。ここで購読を閉じると、Broker はそのノードに以後の
+        // 通知を渡さない。
         stale.unsubscribeLite(session);
         opened.remove(stale);
         stale.close();
@@ -393,6 +431,9 @@ class EventTransportBrokerGate {
         // backlog. So the new subscription resumes from the group's offset —
         // not from the latest message — and the acknowledged wake's absence
         // below is the acknowledgement's doing.
+        // 新所有者が購読する前に同じ LiteTopic に送られ、所有者グループの誰も受領確認していない通知は
+        // 滞留分として届く。新しい購読が最新メッセージからではなくグループのオフセットから再開すること、
+        // 後の確認でウェイクが届かない理由が受領確認にあることを示す。
         String backlogBody = ManagedEventEnvelopes.toJson(wake(session, 4));
         inject(session, wake(session, 4));
         List<String> newOwnerSaw = new CopyOnWriteArrayList<>();
@@ -405,6 +446,7 @@ class EventTransportBrokerGate {
         assertThat(newOwnerSaw).doesNotContain(wakeBody);
         assertThat(staleSaw).containsOnlyOnce(wakeBody);
         // The new owner's subscription is live: a later notice reaches it.
+        // 新所有者の購読は有効なので、その後の通知は届く。
         String laterBody = ManagedEventEnvelopes.toJson(wake(session, 5));
         inject(session, wake(session, 5));
         await().atMost(DELIVERY).until(() -> newOwnerSaw.contains(laterBody));
@@ -412,6 +454,8 @@ class EventTransportBrokerGate {
 
         // The journal freed (the new owner sealed it): a later notice of the
         // same wake still finds it unclaimed.
+        // 新所有者がジャーナルを封印して書き込みが解放された後も、同じウェイクの後続通知には未取得の状態
+        // が見える。
         jdbc.update("UPDATE ma_session_head SET state ="
                 + " 'SEALED' WHERE tenant_id = ? AND session_id = ?",
                 TENANT, session);
@@ -440,6 +484,19 @@ class EventTransportBrokerGate {
      * scheduler-noise mitigation, so CI takes no widened allowance. The
      * journal wire's after-commit hand-off is measured alongside. The
      * figures are written to target/ for the record.
+     *
+     * MQ2 の完了条件として、コミット後の経路に性能退行がないことを確認する。同一スレッド上で同じ
+     * バッチを、実配備の複合経路（ハブから公開転送へ）とフラグ無効時の複合経路（ハブのみ）へ交互に
+     * 流す。コミットスレッドの公開時間とハブの購読者への配送時間を各ラウンドで比較し、ラウンドごとの
+     * 増分の中央値で判定する。マシン全体の低速化は同じラウンドの両側に及び、差を取れば相殺される。
+     * 片側の計測中だけスレッドがスケジュールされない場合は、そのラウンドの増分に停止時間がすべて
+     * 表れるが、一つのラウンドだけで中央値は決まらない。フラグが全ラウンドに加えたコストは、
+     * そのまま中央値に反映される。中央値に現れない少数の反復的な悪化にも別の上限を設ける。
+     * 通常の上限を超えてよいのは採用ラウンドの 10 分の 1 までで、停止時間の上限はどの回も超えてはい
+     * けない。少数の短い停止はスケジューラーの影響として扱うが、上限を数十ミリ秒超過すれば一度でも
+     * 退行とする。上限はどの環境でも 1 ミリ秒とし、スケジューラーの影響は中央値で抑えるため CI
+     * でも緩めない。ジャーナル経路のコミット後の引き渡しも同時に計測し、記録として target/
+     * に数値を書き出す。
      */
     @Test
     void thePostCommitPathDoesNotRegress() throws Exception {
@@ -487,6 +544,7 @@ class EventTransportBrokerGate {
             }
         }
         // Discard the warm-up quarter, then the flag's per-round growth.
+        // ウォームアップ用の最初の 4 分の 1 を除外してから、フラグによるラウンドごとの増分を求める。
         List<Long> publishGrowth = deltas(onPublish, offPublish, ROUNDS / 4);
         List<Long> deliveryGrowth = deltas(onDelivery, offDelivery, ROUNDS / 4);
         long onP95 = p95(onPublish.subList(ROUNDS / 4, ROUNDS));
@@ -514,6 +572,8 @@ class EventTransportBrokerGate {
                 JSON.writerWithDefaultPrettyPrinter().writeValueAsString(record));
         // The public transport only copies and enqueues on the committing
         // thread: a regression is a whole millisecond of per-round growth.
+        // 公開転送がコミットスレッドで行うのはコピーとキューへの追加だけなので、ラウンドごとに丸 1
+        // ミリ秒の増加があれば退行とみなす。
         assertThat(growthWithinBudget(publishGrowth, GROWTH_BUDGET_NANOS))
                 .as("publish growth within budget (on p95 %,d ns,"
                         + " off p95 %,d ns, growth p95 %,d ns,"
@@ -615,6 +675,7 @@ class EventTransportBrokerGate {
             }
         }
         // Discard the warm-up quarter.
+        // ウォームアップ用の最初の 4 分の 1 を除く。
         long onP95 = p95(onPublish.subList(rounds / 4, rounds));
         long offP95 = p95(offPublish.subList(rounds / 4, rounds));
         long onDeliveryP95 = p95(onDelivery.subList(rounds / 4, rounds));
@@ -638,6 +699,9 @@ class EventTransportBrokerGate {
      * Deployment faults fail startup instead of degrading: a topic that is
      * not LITE (the subscription probe alone would pass it), and a probe
      * group nobody pre-created.
+     *
+     * デプロイの誤りは機能を落として起動するのでなく、起動失敗にする。対象は LITE ではないトピック
+     * （購読の検査だけなら通る）と、事前に作成されていない検査用グループである。
      */
     @Test
     void aMisconfiguredBrokerFailsStartup() {
@@ -654,6 +718,7 @@ class EventTransportBrokerGate {
     }
 
     // --- broker clients ---
+    // Broker クライアント
 
     private String bootstrapLiteTopic() {
         return properties.getEventTransport().getWakeBootstrapLiteTopic();
@@ -670,6 +735,10 @@ class EventTransportBrokerGate {
      * new, so its lite topic is read from the start; the shared bootstrap
      * lite topic resumes from the group's committed offset on a reused
      * broker, and its row subscribes before it sends.
+     *
+     * 判定基準となるグループが LiteTopic で受け取ったすべての本体。各ケースの Session は新しいため、
+     * その専用 LiteTopic は先頭から読む。Broker を再利用する場合、共有ブートストラップ LiteTopic
+     * はグループのコミット済みオフセットから再開し、該当ケースでは送信前に購読する。
      */
     private List<String> oracle(String liteTopic) throws Exception {
         List<String> seen = new CopyOnWriteArrayList<>();
@@ -739,6 +808,7 @@ class EventTransportBrokerGate {
     }
 
     // --- latency ---
+    // 待ち時間
 
     private static void measure(CommittedEventPublisher composite,
             SessionEventHub.Subscription subscription, EventRecord event,
@@ -802,6 +872,11 @@ class EventTransportBrokerGate {
      * gate reads the median of the growth rather than its p95: a stalled
      * minority of rounds then does not decide the verdict, while a cost the
      * flag adds to every round shifts the median in full.
+     *
+     * ウォームアップを除いた後の各ラウンドで、フラグ有効時と無効時の差を求める。共有実行環境で片側が
+     * 中断されると停止時間はすべてそのラウンドの増分に残るため、判定には増分の p95 ではなく中央値を
+     * 使う。これで一部のラウンドの停止に結果を左右されず、毎回発生するフラグのコストは全量が中央値に
+     * 現れる。
      */
     static List<Long> deltas(List<Long> on, List<Long> off, int from) {
         List<Long> growth = new ArrayList<>();
@@ -813,6 +888,8 @@ class EventTransportBrokerGate {
 
     /**
      * One arm's retained samples as p50/p95/p99/max, in microseconds.
+     *
+     * 一方の条件で採用したサンプルの p50、p95、p99、最大値をマイクロ秒で示す。
      */
     static Map<String, Long> armMicros(List<Long> samples, int from) {
         List<Long> retained = samples.subList(from, samples.size());
@@ -828,6 +905,9 @@ class EventTransportBrokerGate {
      * The growth's median, p95 and max, in microseconds, the count of its
      * rounds over the budget, and the budget itself, so the record states
      * the threshold the count was taken against.
+     *
+     * 増分の中央値・p95・最大値をマイクロ秒で記録し、上限を超えたラウンド数と上限値そのものも併記
+     * する。これで、どのしきい値に対する超過回数かを記録から確認できる。
      */
     static Map<String, Long> growthMicros(List<Long> growth,
             long budgetNanos) {
@@ -843,6 +923,9 @@ class EventTransportBrokerGate {
     /**
      * One metric's record block: both arms' levels and the growth
      * statistics, in a fixed order so the artifact diffs run against run.
+     *
+     * 指標一つ分の記録ブロック。両条件での測定値と増分の統計を固定順で出力し、実行ごとの結果を差分で
+     * 比較できるようにする。
      */
     static Map<String, Object> metricMicros(Map<String, Long> on,
             Map<String, Long> off, Map<String, Long> growth) {
@@ -860,6 +943,11 @@ class EventTransportBrokerGate {
      * of rounds; the frequency bound keeps a recurring minority regression
      * below the median's notice visible; the stall budget refuses a round
      * too large for a descheduling stall to explain, however rare it is.
+     *
+     * コミット後の検査が合格するには、増分の中央値が上限以内、上限を超えるラウンドは採用回数の 10
+     * 分の 1 以内、停止時間の上限を超えるラウンドは 0 件である必要がある。中央値は少数の停止の影響を
+     * 抑える。頻度の上限は、中央値に表れないが繰り返す一部の悪化を検出する。停止時間の上限は、
+     * スケジューリングの中断だけでは説明できない長いラウンドを、まれでも拒否する。
      */
     static boolean growthWithinBudget(List<Long> growth, long budgetNanos) {
         return median(growth) <= budgetNanos
@@ -867,7 +955,7 @@ class EventTransportBrokerGate {
                 && roundsOverBudget(growth, GROWTH_STALL_BUDGET_NANOS) == 0;
     }
 
-    /** Retained rounds whose growth exceeded the budget. */
+    /** Retained rounds whose growth exceeded the budget. （採用したラウンドのうち、増分が上限を超えたもの。） */
     static long roundsOverBudget(List<Long> growth, long budgetNanos) {
         long rounds = 0;
         for (long delta : growth) {
@@ -878,7 +966,7 @@ class EventTransportBrokerGate {
         return rounds;
     }
 
-    /** The high median: an even count takes the upper middle sample. */
+    /** The high median: an even count takes the upper middle sample. （上側中央値。サンプル数が偶数なら中央の 2 値のうち大きい方を使う。） */
     static long median(List<Long> samples) {
         List<Long> sorted = new ArrayList<>(samples);
         Collections.sort(sorted);
@@ -897,6 +985,7 @@ class EventTransportBrokerGate {
     }
 
     // --- SQL and record fixtures ---
+    // SQL と記録用のフィクスチャー
 
     private String session(String status) {
         String session = UUID.randomUUID().toString();

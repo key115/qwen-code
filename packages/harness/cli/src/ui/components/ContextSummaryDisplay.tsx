@@ -26,10 +26,14 @@ interface ContextSummaryDisplayProps {
 
 interface ContextSummaryParts {
   /** Ordered, non-empty summary segments joined with " · " for display. */
+  // 表示順に並べた空でない要約項目。
+  // 「 · 」でつないで表示する。
   summaryParts: string[];
   /** The MCP segment (if any); used to anchor the auth-warning marker. */
+  // MCP の項目がある場合は、そこに認証が必要であることを示す警告記号を添える。
   mcpText: string;
   /** Whether the MCP segment should show the auth-needed warning marker. */
+  // MCP の項目に認証を促す警告記号を表示するかどうか。
   mcpNeedsAuth: boolean;
 }
 
@@ -38,6 +42,8 @@ interface ContextSummaryParts {
  * full-width {@link ContextSummaryDisplay} component and any single-line consumer
  * (e.g. the rotating info line) so the formatting/pluralization stays in one place.
  */
+// コンテキストの要約項目を表示順に作る、副作用のない関数。
+// 全幅の ContextSummaryDisplay と、交代で表示する情報行などの1行表示で共用し、書式や単数・複数の扱いをそろえる。
 export function computeContextSummaryParts(
   {
     memoryMdFileCount,
@@ -153,6 +159,9 @@ export function computeContextSummaryParts(
  * there is nothing to show. Note: the MCP auth-needed warning marker (" !") is
  * intentionally dropped in the plain-string form since it carries no color here.
  */
+// 各項目を「 · 」でつなぎ、「2 AGENTS.md files · 1 MCP server · 25 skills」のような一つの文字列でコンテキストの要約を表す。
+// 表示する項目がなければ空文字列を返す。
+// プレーンテキストでは色を付けられないため、MCP の認証が必要なことを示す「 !」は意図的に省く。
 export function buildContextSummaryString(
   props: ContextSummaryDisplayProps,
   t: I18nService['get'],

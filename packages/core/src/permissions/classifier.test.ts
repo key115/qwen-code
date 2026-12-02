@@ -55,13 +55,13 @@ function makeInput(over: Partial<ClassifierInput> = {}): ClassifierInput {
   };
 }
 
-/** Queues stage 1 = block, stage 2 = allow. */
+/** Queues stage 1 = block, stage 2 = allow. （第1段階に拒否、第2段階に許可を用意します。） */
 const escalateThenAllow = () =>
   runSideQueryMock
     .mockResolvedValueOnce({ shouldBlock: true })
     .mockResolvedValueOnce({ thinking: 't', shouldBlock: false, reason: '' });
 
-/** A sideQuery implementation that aborts `controller`, then throws. */
+/** A sideQuery implementation that aborts `controller`, then throws. （`controller` を中断してから例外を送出する sideQuery の実装です。） */
 const abortThenThrow = (controller: AbortController) => async () => {
   controller.abort();
   throw new Error('aborted');
@@ -82,7 +82,7 @@ type SideQueryOptions = {
   };
 };
 
-/** The options object passed to the `index`-th sideQuery call. */
+/** The options object passed to the `index`-th sideQuery call. （`index` 番目の sideQuery 呼び出しに渡したオプションのオブジェクトです。） */
 const sideQueryOptions = (index: number) =>
   runSideQueryMock.mock.calls[index]?.[1] as SideQueryOptions;
 
@@ -179,6 +179,9 @@ describe('classifyAction — stage 1 escalates to stage 2', () => {
 
     expect(result.shouldBlock).toBe(false);
     // Allow path discards the reason field.
+    //
+    // 日本語
+    // 許可の経路では理由のフィールドを破棄します。
     expect(result.reason).toBe('');
     expect(result.stage).toBe('thinking');
   });
@@ -504,7 +507,7 @@ describe('classifyAction — unavailable on stage 2 failure', () => {
 });
 
 describe('classifier configuration', () => {
-  /** Runs stage 1 (block) + stage 2 with the given timeouts; returns the spy. */
+  /** Runs stage 1 (block) + stage 2 with the given timeouts; returns the spy. （指定のタイムアウトで第1段階（拒否）と第2段階を実行し、スパイを返します。） */
   async function timeoutsUsedFor(stage1Ms: number, stage2Ms: number) {
     const timeoutSpy = vi
       .spyOn(AbortSignal, 'timeout')
@@ -549,6 +552,9 @@ describe('classifier configuration', () => {
     const opts = sideQueryOptions(1);
     expect(opts.config?.maxOutputTokens).toBe(4096);
     // Thinking is disabled in every stage (latency-sensitive permission gate).
+    //
+    // 日本語
+    // 応答時間が重要な権限判定なので、全段階で思考を無効にします。
     expect(opts.config?.thinkingConfig?.includeThoughts).toBe(false);
   });
 
@@ -573,10 +579,18 @@ describe('classifier configuration', () => {
 
 // Context-overflow detection is delegated to the shared
 // `isContextLengthExceededError` (tested in utils/contextLengthError.test.ts).
+//
+// 日本語
+// コンテキストの上限超過の検出は共通の
+// `isContextLengthExceededError` に任せます。utils/contextLengthError.test.ts でテストします。
 
 describe('sanitizeClassifierReason', () => {
   // Security-critical: the LLM-generated reason is interpolated into the main
   // model's tool-error message; unsanitized, it can stage a prompt injection.
+  //
+  // 日本語
+  // 安全上重要です。LLM が生成した理由はメインモデルへのツールエラーに埋め込むため、
+  // サニタイズしないとプロンプトインジェクションに使われる可能性があります。
 
   it('passes empty / falsy through unchanged', () => {
     expect(sanitizeClassifierReason('')).toBe('');
@@ -592,6 +606,11 @@ describe('sanitizeClassifierReason', () => {
     // The threat is a pseudo-tag like `<system>...` confusing the downstream
     // model. One /<[^>]*>/g pass over `<scr<script>extra>` leaves orphaned `>`
     // (fine); what must NOT survive is any complete `<...>` pair.
+    //
+    // 日本語
+    // `<system>...` のような擬似タグが、後続のモデルを混乱させるおそれがあります。
+    // 上の重なったタグの例に対して正規表現を1回適用しただけでは、対応する開始記号のない `>` が残ります。
+    // それ自体は問題ありませんが、完全な `<...>` の組は残してはいけません。
     const result = sanitizeClassifierReason('<scr<script>extra>payload');
     expect(result).not.toMatch(/<[^>]*>/);
   });
@@ -599,6 +618,10 @@ describe('sanitizeClassifierReason', () => {
   it('bounds iteration so adversarial inputs cannot create unbounded work', () => {
     // The 8-iteration cap keeps it O(n) however the input is structured, so
     // even many overlapping tags terminate promptly.
+    //
+    // 日本語
+    // 反復を8回に制限して入力の構造によらず O(n) に保つため、
+    // タグが多数重なっていても速やかに終了します。
     const adversarial = '<a'.repeat(2000) + '>'.repeat(2000);
     const t0 = Date.now();
     sanitizeClassifierReason(adversarial);

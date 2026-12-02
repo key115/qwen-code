@@ -27,21 +27,29 @@ const NOOP = () => {};
 const MAX_DIRECTORY_SUGGESTIONS = 50;
 
 // ── Types ────────────────────────────────────────────────────────────────────
+// ── 型 ────────────────────────────────────────────────────────────────────
 
 interface DirectoryPathInputProps {
   /** Resolved real path is reported on success. */
+  // 成功時は解決後の実パスを通知する。
   onSubmit: (resolvedPath: string) => void;
   /** Esc / Ctrl+C closes the input. */
+  // Esc または Ctrl+C で入力欄を閉じる。
   onCancel: () => void;
   /** Optional bold title rendered above the input. */
+  // 任意の見出し。
+  // 入力欄の上に太字で表示する。
   title?: string;
   /** Optional descriptive subtitle. */
+  // 任意の説明用の副見出し。
   description?: React.ReactNode;
   /** Optional input placeholder. */
+  // 任意の入力プレースホルダー。
   placeholder?: string;
 }
 
 // ── Component ────────────────────────────────────────────────────────────────
+// ── コンポーネント ────────────────────────────────────────────────────────────────
 
 /**
  * Generic directory path input with directory completion.
@@ -60,6 +68,12 @@ interface DirectoryPathInputProps {
  *                     way the resolved real path is reported via onSubmit.
  *   - Esc / Ctrl+C  → onCancel.
  */
+// ディレクトリ名の補完に対応した汎用のパス入力欄。
+// メインプロンプトと同じ useCompletion の状態管理を使い、移動、スクロール、Enter での確定を CLI の他の入力欄とそろえる。
+// 空の入力には誤選択を避けるため候補を出さず、キー入力ごとに getDirectoryCompletions で候補を計算する。
+// 上下矢印で移動し、Tab で選択中の候補と末尾のパス区切りを適用して下層へ進める。
+// Enter は強調中の候補があればそれを、なければ入力内容を検証し、解決した実パスを onSubmit に渡す。
+// Esc または Ctrl+C は onCancel を呼ぶ。
 export function DirectoryPathInput({
   onSubmit,
   onCancel,
@@ -72,6 +86,9 @@ export function DirectoryPathInput({
   // Drive the input from the underlying TextBuffer directly. useTextBuffer
   // owns its own reducer, so the parent re-renders on every edit; reading
   // buffer.text inline keeps suggestions in lock-step with each keystroke.
+  // 基となる TextBuffer から直接入力を読み取る。
+  // useTextBuffer が独自のリデューサーを持つため、編集ごとに親が再描画される。
+  // buffer.text をその場で読めば、キー入力と候補表示が同期する。
   const buffer = useSearchBuffer({ initialText: '', onChange: NOOP });
   const text = buffer.text;
 
@@ -79,9 +96,14 @@ export function DirectoryPathInput({
   // Used so we can render the same coloured scope tag the Trust tab shows
   // (e.g. [session] yellow, [project (local)] blue) next to candidates that
   // are already trusted.
+  // ワークスペースのコンテキストにある追加の作業ディレクトリのスナップショット。
+  // 信頼済みの候補に、信頼タブと同じ色分けの範囲ラベルを付けるために使う。
+  // たとえば session は黄、project (local) は青。
   const config = useConfig();
   // The module keeps a flat list with no source attribution, so a suggestion can
   // be marked as already trusted but not as to *where* the trust came from. See #67.
+  // このモジュールは出典を持たない平坦な一覧を保つため、候補が信頼済みであるとは表示できても、どこで信頼されたかは表示できない。
+  // issue 67 参照。
   const trustedDirs = useMemo(
     () => new Set(config.permission?.getAdditionalDirectories() ?? []),
     [config],
@@ -101,6 +123,8 @@ export function DirectoryPathInput({
 
   // Recompute candidates per keystroke. Empty input clears the list so an
   // accidental Enter never picks the cwd's first sub-directory by surprise.
+  // キー入力ごとに候補を求め直す。
+  // 入力が空のときは一覧も消し、誤って Enter を押しても現在の作業ディレクトリの最初の子を選んでしまわないようにする。
   useEffect(() => {
     if (text.trim().length === 0) {
       setSuggestions([]);
@@ -121,6 +145,8 @@ export function DirectoryPathInput({
         // mark already-trusted entries with the same coloured scope tag
         // used in the Trust tab listing so both surfaces speak the same
         // visual language.
+        // SuggestionsDisplay は description を右寄せの案内として描く。
+        // 信頼済みの項目には信頼タブの一覧と同じ色付きの範囲ラベルを付け、どちらでも同じ意味に見えるようにする。
         description: tag ? `[${tag.label}]` : undefined,
         descriptionColor: tag?.color,
       };
@@ -130,6 +156,8 @@ export function DirectoryPathInput({
 
   // When the candidate list shape changes, snap the highlight to the first
   // entry (or -1 when empty) and rewind the visible window to the top.
+  // 候補一覧の構成が変わったら先頭を強調する。
+  // 空なら -1 にし、表示範囲も先頭へ戻す。
   useEffect(() => {
     setActiveSuggestionIndex(suggestions.length > 0 ? 0 : -1);
     setVisibleStartIndex(0);
@@ -164,6 +192,8 @@ export function DirectoryPathInput({
       // Pressing Enter on a highlighted suggestion always selects that
       // candidate, regardless of the buffer text. The visible highlight
       // is the user's current intent.
+      // 候補にフォーカスした状態では、バッファーのテキストにかかわらず Enter はその候補を選ぶ。
+      // 目に見えるフォーカスを現在のユーザーの意図として扱う。
       if (activeSuggestionIndex >= 0) {
         const active = suggestions[activeSuggestionIndex];
         if (active) {
@@ -192,6 +222,7 @@ export function DirectoryPathInput({
         if (picked) {
           // Append the path separator so subsequent keystrokes drill
           // further into the chosen directory without a manual `/`.
+          // 手動で / を加えず次のキー入力で選択したディレクトリのさらに下を探せるよう、末尾にパス区切りを補う。
           buffer.setText(picked.value + path.sep, 'end');
         }
         return true;

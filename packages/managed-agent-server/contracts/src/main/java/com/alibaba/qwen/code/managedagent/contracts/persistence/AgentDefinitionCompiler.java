@@ -16,6 +16,11 @@ import java.util.Map;
  * profile a Session pins. Content that cannot take effect refuses
  * admission with {@code 409 agent_definition_unsupported} naming the field,
  * instead of being dropped.
+ *
+ * 日本語
+ * 保存済み AgentDefinition のリビジョンから、Session の受理時に有効となる承認モードと
+ * 固定するツールプロファイルを構築する（D8c-1）。適用できない内容は黙って捨てず、対象フィールドを
+ * 示す {@code 409 agent_definition_unsupported} で受理を拒否する。
  */
 public final class AgentDefinitionCompiler {
     private static final ObjectMapper JSON = new ObjectMapper();
@@ -65,7 +70,7 @@ public final class AgentDefinitionCompiler {
                 definition.containsKey("hook_catalog"));
     }
 
-    /** Projects a pinned Session without reapplying current admission allowlists. */
+    /** Projects a pinned Session without reapplying current admission allowlists. （現在の受け付け許可リストを再適用せず、固定済み Session の表示用データを生成する。） */
     public static Compiled fromPinnedContent(Map<String, Object> definition,
             boolean workspaceBound, String approvalMode, String toolProfile) {
         return new Compiled(model(definition.get("model"), null),
@@ -164,6 +169,10 @@ public final class AgentDefinitionCompiler {
         }
         // Shell definitions must start with an asking policy (#13271).
         // An eligible Session owner may select Full Access later.
+        //
+        // 日本語
+        // Shell 定義の初期ポリシーはユーザーに確認するモードでなければならない（#13271）。
+        // 条件を満たす Session の所有者は後から Full Access を選択できる。
         if (profile.startsWith("hosted-workspace-shell/")
                 && "yolo".equals(approvalMode)) {
             throw unsupported("tools");

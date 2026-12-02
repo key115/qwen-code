@@ -75,6 +75,8 @@ import { keyboardContextsCommand } from '../ui/commands/keyboardContextsCommand.
  * Loads the core, hard-coded slash commands that are an integral part
  * of the CLI application.
  */
+// CLI 本体に組み込まれた、固定のスラッシュコマンドを
+// 読み込む。
 export class BuiltinCommandLoader implements ICommandLoader {
   constructor(private config: Config | null) {}
 
@@ -85,6 +87,10 @@ export class BuiltinCommandLoader implements ICommandLoader {
    * @param _signal An AbortSignal (unused for this synchronous loader).
    * @returns A promise that resolves to an array of `SlashCommand` objects.
    */
+  // 組み込みコマンドの元の定義をすべて集め、
+  // 必要に応じて設定などの依存先を注入し、利用できないものを除く。
+  // 引数：_signal：中止用の AbortSignal。この同期ローダーでは使わない。
+  // 戻り値：`SlashCommand` 配列に解決する Promise。
   async loadCommands(_signal: AbortSignal): Promise<SlashCommand[]> {
     const terminalSetupCommands =
       this.config?.isInteractive?.() === true &&

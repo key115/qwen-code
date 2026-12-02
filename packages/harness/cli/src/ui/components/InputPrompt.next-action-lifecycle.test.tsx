@@ -31,6 +31,9 @@ import type { TextBuffer } from './shared/text-buffer.js';
 // Controllable stand-in for the clipboard image capture: tests park a
 // submission on a pending capture by installing an override; everything
 // else passes through to the real implementation.
+// クリップボードの画像取得を制御できるテスト用の代替処理。
+// 必要な場合だけ未完了の取得処理を差し込み、送信を待機させる。
+// それ以外は実際の処理を通す。
 const clipboardCaptureMocks = vi.hoisted(() => ({
   materialize: null as ((contents: unknown) => Promise<unknown>) | null,
 }));
@@ -162,6 +165,7 @@ describe('InputPrompt next-action lifecycle', () => {
     expect(bufferRef.current?.text).toBe('');
 
     // Shift+Tab keeps its permission-mode binding and cannot accept a preview.
+    // Shift+Tab は引き続き権限モードの切り替えに使い、プレビューの採用には使わない。
     await act(async () => {
       stdin.write('\x1b[Z');
     });
@@ -239,6 +243,7 @@ describe('InputPrompt next-action lifecycle', () => {
       expect(bufferRef.current?.text).toBe('Review the diff');
 
       // Keep Enter within the fast-return window even on a busy test runner.
+      // テスト環境に負荷がかかっていても、Enter を短い間隔のキー入力として扱う時間内に収める。
       const now = vi.spyOn(Date, 'now').mockReturnValue(Date.now());
       try {
         if (delivery === 'committed') {
@@ -426,6 +431,7 @@ describe('InputPrompt next-action lifecycle', () => {
 
     // In INSERT mode ESC belongs to the INSERT → NORMAL transition: it must
     // keep the accepted text, not revert it.
+    // Vim の INSERT 中の Esc は NORMAL に戻るため、採用済みの本文は取り消さず保持する。
     await act(async () => {
       stdin.write('\x1b');
       await vi.advanceTimersByTimeAsync(100);
@@ -436,6 +442,7 @@ describe('InputPrompt next-action lifecycle', () => {
 
     // From NORMAL mode — where ESC has no other job — the next press
     // reverts the accepted suggestion.
+    // Esc に他の役割がない NORMAL モードでは、次の Esc で採用した候補を取り消す。
     await act(async () => {
       stdin.write('\x1b');
       await vi.advanceTimersByTimeAsync(100);
@@ -485,6 +492,7 @@ describe('InputPrompt next-action lifecycle', () => {
     });
 
     // ESC with the dropdown open closes it and keeps the accepted text.
+    // 候補一覧が開いているときの Esc は一覧を閉じ、採用した本文を保持する。
     await act(async () => {
       stdin.write('\x1b');
       await vi.advanceTimersByTimeAsync(100);
@@ -496,6 +504,8 @@ describe('InputPrompt next-action lifecycle', () => {
 
     // With the dropdown closed, the next ESC performs INSERT → NORMAL and
     // still keeps the accepted text: the revert is deferred to NORMAL mode.
+    // 一覧を閉じた後の次の Esc は INSERT から NORMAL に戻るため、引き続き本文を保持する。
+    // 候補の取り消しは NORMAL に入るまで保留する。
     await act(async () => {
       stdin.write('\x1b');
       await vi.advanceTimersByTimeAsync(100);
@@ -505,6 +515,7 @@ describe('InputPrompt next-action lifecycle', () => {
     expect(lastFrame()).toContain('vim:NORMAL');
 
     // From NORMAL mode the next ESC reverts the accepted suggestion.
+    // NORMAL モードから次の Esc で採用済みの候補を取り消す。
     await act(async () => {
       stdin.write('\x1b');
       await vi.advanceTimersByTimeAsync(100);
@@ -522,6 +533,8 @@ describe('InputPrompt next-action lifecycle', () => {
 
     // The ESC that dismissed the preview must not seed another Vim double-ESC
     // gesture. The next ESC should reach the prompt's normal escape flow.
+    // プレビューを閉じた Esc は Vim の2回押しに数えない。
+    // 次の Esc は入力欄の通常の処理へ届く必要がある。
     await act(async () => {
       stdin.write('\x1b');
       await vi.advanceTimersByTimeAsync(100);
@@ -559,6 +572,7 @@ describe('InputPrompt next-action lifecycle', () => {
 
     // ESC with the preview visible dismisses it, but the key still belongs to
     // vim's INSERT → NORMAL transition: it must not be swallowed whole.
+    // プレビューが見えていれば Esc で閉じるが、Vim の INSERT から NORMAL への遷移にも同じキーを使えるよう、ここで握りつぶさない。
     await act(async () => {
       stdin.write('\x1b');
       await vi.advanceTimersByTimeAsync(100);
@@ -597,6 +611,8 @@ describe('InputPrompt next-action lifecycle', () => {
 
     // Accept, ESC to NORMAL (text kept), ESC to revert: the list is visible
     // again while vim sits in NORMAL over an empty buffer.
+    // 候補を採用し、Esc で本文を保持したまま NORMAL に戻り、もう1回の Esc で採用を取り消す。
+    // 空のバッファの上に候補一覧が戻り、Vim は NORMAL にとどまる。
     await act(async () => {
       stdin.write('\t');
     });
@@ -619,6 +635,8 @@ describe('InputPrompt next-action lifecycle', () => {
 
     // `f` arms vim's find-char op; the ESC that dismisses the list must
     // also cancel it, or the next key would be eaten as the find target.
+    // Vim の f で検索対象の文字を待っているとき、候補一覧を閉じる Esc でこの操作も取り消す。
+    // 取り消さないと次のキーが検索対象として消費される。
     await act(async () => {
       stdin.write('f');
     });
@@ -804,6 +822,7 @@ describe('InputPrompt next-action lifecycle', () => {
     });
 
     // A new draft typed while the submission is still pending…
+    // 送信がまだ完了していない間に、次の下書きを入力する。
     for (const ch of 'new draft') {
       await act(async () => {
         stdin.write(ch);
@@ -815,6 +834,7 @@ describe('InputPrompt next-action lifecycle', () => {
 
     // …must survive the failed submission instead of being overwritten by
     // the restored pre-submit text.
+    // 送信に失敗しても次の下書きは保持し、送信前の文を復元する際に上書きしない。
     await act(async () => {
       rejectSubmit?.(new Error('submission failed'));
     });
@@ -828,6 +848,7 @@ describe('InputPrompt next-action lifecycle', () => {
 
     // The kept draft is not a revertable accepted suggestion: ESC must not
     // clear it.
+    // 残した下書きは候補から採用した本文ではないので、Esc で消去しない。
     await act(async () => {
       stdin.write('\x1b');
     });
@@ -860,6 +881,7 @@ describe('InputPrompt next-action lifecycle', () => {
     // Fill the composer programmatically: rapid per-key writes followed by
     // Enter would trip the paste-protection heuristics and skew the
     // submitted value.
+    // 少しずつ高速に文字を書き込んで直後に Enter を押すと貼り付け保護にかかり、送信値が変わってしまうため、テストでは入力欄に本文を直接設定する。
     await act(async () => {
       bufferRef.current?.setText('first message');
     });
@@ -872,6 +894,8 @@ describe('InputPrompt next-action lifecycle', () => {
     });
     // The submission is parked on the pending image capture; the composer
     // still shows the submitted text and stays editable.
+    // 画像取得が完了するまで送信は待機する。
+    // その間も入力欄には送信した文が表示され、編集を続けられる。
     expect(onSubmit).not.toHaveBeenCalled();
 
     for (const ch of ' and next') {
@@ -886,6 +910,7 @@ describe('InputPrompt next-action lifecycle', () => {
     // Capture completes and the submit succeeds: the submission carries
     // the Enter-time snapshot while the composer keeps what the user
     // typed during the wait.
+    // 画像の取得が完了して送信が成功すると、送信内容は Enter 時点の本文になり、待機中にユーザーが編集した文は入力欄に残る。
     await act(async () => {
       releaseCapture?.();
     });
@@ -936,6 +961,8 @@ describe('InputPrompt next-action lifecycle', () => {
     // E.g. a pending approval dialog takes focus away from the prompt; the
     // Chat action handlers stay registered, but ESC must not clear the
     // composer behind the user's back.
+    // たとえば承認画面にフォーカスが移っても、Chat の操作ハンドラーの登録は残る。
+    // ユーザーが気付かないうちに背後の入力欄を Esc で消去しないこと。
     await act(async () => {
       focusControlRef.current?.(false);
     });
@@ -947,6 +974,7 @@ describe('InputPrompt next-action lifecycle', () => {
 
     // A second ESC within the double-press window must not reach the
     // double-ESC clear path either — the composer stays intact.
+    // 2回押しの時間内にもう一度 Esc を押しても、入力欄を消去する処理には進まず、下書きが残ること。
     await act(async () => {
       stdin.write('\x1b');
     });

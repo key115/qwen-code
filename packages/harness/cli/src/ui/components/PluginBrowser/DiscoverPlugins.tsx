@@ -18,6 +18,7 @@
  * - Enter opens plugin details (scope selection, install, homepage links)
  * - Esc returns from details to list (or closes dialog from list)
  */
+// 主な機能
 
 import type React from 'react';
 import { useState, useCallback, useMemo, useEffect } from 'react';
@@ -55,6 +56,7 @@ type PluginMarketplaceEntry = z.infer<typeof PluginMarketplaceEntrySchema>;
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------
+// 定数
 
 const MAX_ITEMS_TO_SHOW = 8;
 const noop = () => {};
@@ -62,6 +64,7 @@ const noop = () => {};
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
+// 型
 
 export interface InstallablePlugin {
   entry: PluginMarketplaceEntry;
@@ -75,6 +78,7 @@ export interface DiscoverPluginsProps {
   settings: LoadedSettings;
   onClose: () => void;
   /** Callback invoked after a successful install operation. */
+  // インストールが成功した後に呼ぶコールバック。
   onPluginsChanged?: () => void;
   targetPlugin?: string;
 }
@@ -84,6 +88,7 @@ type ViewMode = 'list' | 'detail' | 'installing';
 // ---------------------------------------------------------------------------
 // Detail menu items
 // ---------------------------------------------------------------------------
+// 詳細メニューの項目
 
 interface DetailMenuItem {
   label: string;
@@ -128,6 +133,7 @@ function buildDetailMenuItems(plugin: InstallablePlugin): DetailMenuItem[] {
 // ---------------------------------------------------------------------------
 // Detail Row Component
 // ---------------------------------------------------------------------------
+// 詳細の１行を描画するコンポーネント
 
 interface DetailRowProps {
   label: string;
@@ -167,6 +173,7 @@ const DetailRow = ({
 // ---------------------------------------------------------------------------
 // Main Component
 // ---------------------------------------------------------------------------
+// メインコンポーネント
 
 export function DiscoverPlugins({
   config,
@@ -180,6 +187,7 @@ export function DiscoverPlugins({
   const manager = usePluginManager(config, settings);
 
   // --- Data state ---
+  // データの状態
   const [availablePlugins, setAvailablePlugins] = useState<InstallablePlugin[]>(
     [],
   );
@@ -187,6 +195,7 @@ export function DiscoverPlugins({
   const [loadError, setLoadError] = useState<string | null>(null);
 
   // --- View state ---
+  // 画面の状態
   const [viewMode, setViewMode] = useState<ViewMode>('list');
   const [selectedPlugin, setSelectedPlugin] =
     useState<InstallablePlugin | null>(null);
@@ -203,6 +212,7 @@ export function DiscoverPlugins({
   // ---------------------------------------------------------------------------
   // Load all marketplace plugins
   // ---------------------------------------------------------------------------
+  // すべてのマーケットプレイスのプラグインを読み込む。
 
   useEffect(() => {
     let cancelled = false;
@@ -221,6 +231,7 @@ export function DiscoverPlugins({
         }
 
         // Load all marketplaces
+        // すべてのマーケットプレイスを読み込む。
         const allPlugins: InstallablePlugin[] = [];
         const failures: string[] = [];
 
@@ -249,6 +260,7 @@ export function DiscoverPlugins({
         if (cancelled) return;
 
         // Filter out already-installed plugins
+        // インストール済みのプラグインを除く。
         const uninstalled = allPlugins.filter((p) => !p.isInstalled);
 
         uninstalled.sort((a, b) => a.entry.name.localeCompare(b.entry.name));
@@ -264,6 +276,7 @@ export function DiscoverPlugins({
         }
 
         // Handle targetPlugin — navigate directly to details
+        // targetPlugin が指定されていれば詳細に直接移動する。
         if (targetPlugin && !cancelled) {
           const found = allPlugins.find((p) => p.entry.name === targetPlugin);
           if (found) {
@@ -304,6 +317,7 @@ export function DiscoverPlugins({
   // ---------------------------------------------------------------------------
   // Convert to SettingsDialogItem for the list panel
   // ---------------------------------------------------------------------------
+  // 一覧パネル用の SettingsDialogItem に変換する。
 
   const pluginItems: SettingsDialogItem[] = useMemo(
     () =>
@@ -330,6 +344,7 @@ export function DiscoverPlugins({
   // ---------------------------------------------------------------------------
   // List operations
   // ---------------------------------------------------------------------------
+  // 一覧の操作
 
 
   const openDetail = useCallback(
@@ -353,6 +368,7 @@ export function DiscoverPlugins({
   // ---------------------------------------------------------------------------
   // Install operations
   // ---------------------------------------------------------------------------
+  // インストール操作
 
   const handleSingleInstall = useCallback(
     async (plugin: InstallablePlugin, scope: 'user' | 'project' | 'local') => {
@@ -377,6 +393,7 @@ export function DiscoverPlugins({
       let reloadError: unknown;
       try {
         // Reload plugins from disk so Installed tab shows the new plugin.
+        // インストール済みタブに新しいプラグインを表示するため、ディスクからプラグインを読み直す。
         await config?.reloadPlugins?.();
       } catch (err) {
         reloadError = err;
@@ -393,6 +410,7 @@ export function DiscoverPlugins({
       );
       onPluginsChanged?.();
       // The install completed even if refreshing the in-memory plugin list failed.
+      // メモリ内のプラグイン一覧の更新に失敗しても、インストール自体は完了している。
       setAvailablePlugins((prev) =>
         prev.filter((p) => p.pluginId !== plugin.pluginId),
       );
@@ -416,6 +434,7 @@ export function DiscoverPlugins({
   // ---------------------------------------------------------------------------
   // Detail view
   // ---------------------------------------------------------------------------
+  // 詳細画面
 
   const detailMenuItems = useMemo(
     () => (selectedPlugin ? buildDetailMenuItems(selectedPlugin) : []),
@@ -457,6 +476,7 @@ export function DiscoverPlugins({
   );
 
   // Detail view keyboard handling
+  // 詳細画面のキー入力処理
   const detailActionHandlers = useMemo(
     () => ({
       'dialog:navigate:up': () => {
@@ -491,8 +511,10 @@ export function DiscoverPlugins({
   // ---------------------------------------------------------------------------
   // Render
   // ---------------------------------------------------------------------------
+  // 描画
 
   // Loading state
+  // 読み込み中の表示
   if (loading) {
     return (
       <Box flexDirection="column" paddingX={1}>
@@ -502,6 +524,7 @@ export function DiscoverPlugins({
   }
 
   // Error state
+  // エラー時の表示
   if (loadError) {
     return (
       <Box flexDirection="column" paddingX={1}>
@@ -514,6 +537,7 @@ export function DiscoverPlugins({
   }
 
   // Empty state
+  // 項目がないときの表示
   if (availablePlugins.length === 0 && !loading) {
     return (
       <Box flexDirection="column" paddingX={1}>
@@ -530,6 +554,7 @@ export function DiscoverPlugins({
   }
 
   // Installing state overlay
+  // インストール中に一覧に重ねて表示する画面
   if (viewMode === 'installing') {
     return (
       <Box flexDirection="column" paddingX={1}>
@@ -555,6 +580,7 @@ export function DiscoverPlugins({
   }
 
   // --- Detail View ---
+  // 詳細画面
   if (viewMode === 'detail' && selectedPlugin) {
     const entry = selectedPlugin.entry;
     return (
@@ -566,7 +592,7 @@ export function DiscoverPlugins({
           {entry.version && <Text dimColor> v{entry.version}</Text>}
         </Box>
 
-        {/* Plugin info */}
+        {/* Plugin info（プラグイン情報） */}
         <DetailRow label="Marketplace" value={selectedPlugin.marketplaceName} />
         {entry.description && (
           <DetailRow label="Description" value={entry.description} />
@@ -587,7 +613,7 @@ export function DiscoverPlugins({
           <DetailRow label="Tags" value={entry.tags.join(', ')} />
         )}
 
-        {/* Trust warning */}
+        {/* Trust warning（プラグインを信頼してよいかを確認する警告） */}
         <Box marginY={1}>
           <PluginTrustWarning
             pluginName={entry.name}
@@ -595,7 +621,7 @@ export function DiscoverPlugins({
           />
         </Box>
 
-        {/* Menu options */}
+        {/* Menu options（メニューの選択肢） */}
         {detailMenuItems.map((item, idx) => {
           const isActive = idx === detailMenuIndex;
           const prefix = isActive ? '❯ ' : '  ';
@@ -626,6 +652,7 @@ export function DiscoverPlugins({
   }
 
   // --- List View ---
+  // --- 一覧表示 ---
   return (
     <Box flexDirection="column">
       <SettingsListPanel

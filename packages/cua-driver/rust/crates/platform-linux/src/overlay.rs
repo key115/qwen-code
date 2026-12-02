@@ -33,6 +33,40 @@
 //! (`RenderStateCore`, `tick_motion`, `apply_command_base`, `render_frame`).
 //! What stays here is the X11 window plumbing: connection setup,
 //! override-redirect visual, ShapeInput passthrough, and the XPutImage paint.
+//!
+//! Linux のエージェントカーソルを表示する。
+//! X11 の RGBA ウィンドウを override-redirect で作成する。
+//!
+//! 構成
+//! - XComposite の 32 ビット ARGB ビジュアルを使い、ディスプレイ全体を覆う X11 ウィンドウを作る。
+//!   override-redirect のため、ウィンドウマネージャーは親を付け替えない。
+//! - アニメーション中は専用スレッドでカーソル周辺のタイルを
+//!   約 60 Hz で描き、XPutImage で転送して XShape で切り抜く。
+//! - XShape は入力領域と表示領域の両方を切り抜く。
+//!   コンポジターのない X11 ではサーバーがアルファを合成しないため、保存して
+//!   おいた実際の背景とタイルをソフトウェアで合成し、不透明にして転送する。
+//!   表示領域はコンポジター使用時と同じく、アルファが 0 でないピクセルの連続区間とする。
+//!   背景を読めなければそのフレームを延期し、それが続けばセッション中はアルファマスクを二値化する。
+//!   半透明の光彩は失われるがカーソルは表示できる。
+//! - ソフトウェア合成ではタイル直下のルートウィンドウを読むと、自分が前回描いたピクセルも返る。
+//!   そのため描画した矩形ごとに元の背景と上に描いた値を保存し、後で
+//!   読み戻した値が転送値と異なるときだけ、新たに描かれた背景とみなす。
+//!   RandR の変更やコンポジターの起動・終了でこの履歴を信用できなくなったら、
+//!   オーバーレイを短時間隠し、下のウィンドウが再描画してから読み直す。
+//! - コンポジターを使わない場合、アルファが 0 でない部分は、画面上ではすべて不透明になる。
+//!   そのため、カーソルが静止している間は、その下で更新された内容を読めない。
+//!   サーバーがその領域を元のウィンドウの描画対象から
+//!   外すため、カーソルが動くか消えるまで以前の背景が残る。
+//!   アルファをしきい値で切る経路でも同じ制約があり、そちらはアルファ 128 以上のより狭い輪郭に限られる。
+//! - 重なり順は 80 ms ごとに XRaiseWindow を呼んで保ち、通常のウィンドウの上に表示する。
+//! - XWayland 上の X11 アプリケーションでも同じ X11 経路を使う。
+//!
+//! ## プラットフォーム間での共通化（2026 年 5 月の重複調査）
+//!
+//! アニメーション状態と描画処理は cursor_overlay::render_state の RenderStateCore、
+//! tick_motion、apply_command_base、render_frame に集約した。
+//! ここでは X11 接続、override-redirect ウィンドウのビジュアル、
+//! ShapeInput による入力の透過と XPutImage による描画を扱う。
 
 #[cfg(target_os = "linux")]
 use std::collections::VecDeque;
@@ -48,6 +82,10 @@ const X11_EVENT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// How often the `_NET_WM_CM_S{n}` owner is re-sampled. A compositing manager
 /// starting or stopping emits no event we subscribe to, and it decides whether
 /// the server blends our alpha, so the sample cannot be startup-only.
+///
+/// _NET_WM_CM_S{n} の所有者を調べ直す間隔。
+/// コンポジターの起動・終了は購読しているイベントでは分からないが、サーバーが
+/// アルファを合成するかどうかが変わるため、起動後も定期的に確認する。
 #[cfg(target_os = "linux")]
 const X11_COMPOSITOR_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -58,6 +96,7 @@ use cursor_overlay::{
 };
 
 // ── Global channel ────────────────────────────────────────────────────────
+// グローバルチャネル
 
 static CMD_TX: OnceLock<std::sync::mpsc::SyncSender<OverlayMsg>> = OnceLock::new();
 static CMD_RX_CELL: Mutex<Option<std::sync::mpsc::Receiver<OverlayMsg>>> = Mutex::new(None);
@@ -142,6 +181,9 @@ impl X11OverlayThreadCleanup {
 
     /// Run a hook in the only teardown interval where registration can race:
     /// after channel disconnection but before renderer/waiter cleanup.
+    ///
+    /// 登録が終了処理と競合し得る唯一の区間、つまりチャネルを切断し
+    /// てからレンダラーと待機者を片付けるまでの間にフックを実行する。
     fn teardown_with_after_disconnect(&mut self, after_disconnect: impl FnOnce()) {
         self.disconnect_receiver();
         after_disconnect();
@@ -156,6 +198,9 @@ impl Drop for X11OverlayThreadCleanup {
         // the waiter sweep. Registrations before release are swept below;
         // registrations after release observe a disconnected channel and cancel
         // themselves. Future calls must observe the renderer as unavailable.
+        // 先に切断すると、終了処理と並行するアニメーターが待機者の回収後に要求をキューに追加できなくなる。
+        // 解放前の登録は以下で回収し、解放後の登録はチャネルの切断を検出して自ら取り消す。
+        // それ以降の呼び出しは、レンダラーが利用できないことを検出する必要がある。
         self.teardown_with_after_disconnect(|| {});
     }
 }
@@ -286,6 +331,8 @@ pub fn send_command_for(key: CursorKey, cmd: OverlayCommand) {
 }
 
 /// Dispatch to the X11 owner, which acknowledges arrivals via ARRIVAL_TX.
+///
+/// X11 を所有するスレッドへ送り、到着は ARRIVAL_TX を通して通知する。
 fn try_send_command_for(key: CursorKey, cmd: OverlayCommand) -> bool {
     if key.is_empty() {
         return false;
@@ -326,6 +373,9 @@ pub fn is_enabled_for(key: &str) -> bool {
 
 /// Truthful render acknowledgement for lifecycle inspection. This checks the
 /// exact session key and never inherits the seeded default cursor.
+///
+/// ライフサイクル検査用に、実際に描画されたことを確認する。
+/// 指定のセッションキーを厳密に調べ、初期登録された既定カーソルの状態は引き継がない。
 pub fn is_visible_for_session(key: &str) -> bool {
     RENDER
         .lock()
@@ -457,6 +507,8 @@ pub async fn animate_cursor_to_for(key: CursorKey, x: f64, y: f64) {
     ) {
         // A full or disconnected channel cannot ever produce an arrival. Drop
         // the registered sender now so this async operation cannot hang.
+        // 満杯または切断済みのチャネルでは到着を通知できない。
+        // 登録した送信側をここで破棄し、この非同期処理が待ち続けるのを防ぐ。
         arrival_cancel(&key);
         return;
     }
@@ -475,6 +527,8 @@ pub fn remove_cursor(key: CursorKey) {
 }
 
 /// Clear the render-side tombstone after explicit session revival.
+///
+/// セッションが明示的に復活したら、描画側の終了済み記録を消す。
 pub fn revive_cursor(key: CursorKey) {
     if key.is_empty() {
         return;
@@ -486,6 +540,8 @@ pub fn revive_cursor(key: CursorKey) {
 }
 
 /// Spawn the overlay on a dedicated thread.  Non-blocking.
+///
+/// 専用スレッドでオーバーレイを起動し、呼び出し元にはすぐに戻る。
 pub fn run_on_thread() {
     let rx = match CMD_RX_CELL.lock().unwrap().take() {
         Some(r) => r,
@@ -517,6 +573,11 @@ pub fn run_on_thread() {
 // The platform-agnostic fields + tick + apply_command + render pipeline live
 // in `cursor_overlay::render_state` (2026-05 dedup audit). What stays here
 // is the X11-specific screen dimensions.
+// アニメーション状態
+//
+// プラットフォーム共通のフィールド、tick、apply_command、描画処理は、
+// 2026 年 5 月の重複調査で cursor_overlay::render_state にまとめた。
+// ここでは X11 固有の画面寸法を保持する。
 
 struct RenderState {
     core: RenderStateCore,
@@ -540,6 +601,10 @@ impl RenderState {
         // Linux at present; `apply_command_base` consumes SetShape +
         // SetGradient and returns false for ShowFocusRect — both cases drop
         // the visual update silently so callers don't see an error.
+        // Linux では MoveTo も ClickPulse も、番兵値を特別扱いせず常に self.pos を更新する。
+        // 現状 Linux はカスタム形状、グラデーション、フォーカス矩形の描画には対応していない。
+        // apply_command_base は SetShape と SetGradient を処理し、ShowFocusRect には false を返す。
+        // いずれも見た目の変更は行わず、呼び出し元にはエラーを返さない。
         let _ = self.core.apply_command_base(cmd, false, false);
     }
 
@@ -547,6 +612,11 @@ impl RenderState {
     /// tick can change pixels. A brand-new sentinel cursor is deliberately
     /// quiescent, so an idle MCP server can park on bounded maintenance waits
     /// instead of rebuilding and repainting X11 cursor tiles at 60 fps.
+    ///
+    /// 次の更新でピクセルが変わり得るため、描画ループをフレーム周期で起こす必要がある間は真。
+    /// 作成直後で座標が番兵値のカーソルは静止扱いとする。
+    /// アイドル時の MCP サーバーは、毎秒 60 回タイルを
+    /// 再構築・再描画せず、一定時間ごとの保守処理まで待機できる。
     #[cfg(target_os = "linux")]
     fn needs_frame_tick(&self) -> bool {
         let fade_start = self.core.motion.idle_hide_ms / 1000.0;
@@ -561,6 +631,11 @@ impl RenderState {
             // mid-swing on Linux while macOS keeps levitating. The term dies
             // with `idle_alpha` once the idle fade completes, returning the
             // parked-overlay fast path to the fully hidden cursor.
+            // 静止時の浮遊運動（shared_float_motion）は一時的な効果ではなく、カーソルの通常の表示に含まれる。
+            // カーソルが画面にあり、動きを減らす設定が無効な間は、移動が終わってもフレームを供給する。
+            // 供給を止めると macOS 版は浮遊を続ける一方で Linux 版だけが途中で止まる。
+            // アイドル時のフェードが終わると idle_alpha とともに浮遊成分も
+            // 消え、完全に非表示のカーソルは再び描画を休止できる。
             || (self.core.visible
                 && self.core.pos.0 >= -100.0
                 && self.core.idle_alpha >= 0.004
@@ -606,6 +681,9 @@ fn apply_messages_after_wake(
     // For a parked wake, advance pre-existing quiescent state before commands
     // mutate it. This preserves each cursor's independent idle clock while
     // ensuring newly commanded animations render their initial frame at dt=0.
+    // 休止から起きたら、コマンドで変更する前に既存の静止状態の時間を進める。
+    // こうすればカーソルごとのアイドル時間を保ちつつ、
+    // 新しく指示されたアニメーションは dt=0 から描画できる。
     let arrived = parked_elapsed
         .map(|dt| tick_render_map(map, dt))
         .unwrap_or_default();
@@ -639,6 +717,11 @@ fn process_render_wake(
     // just after recv_timeout reports Timeout starts at dt=0. Active-frame
     // wakes retain their existing apply-then-tick ordering; pre-ticking those
     // could fire an old path's arrival waiter after a replacement is registered.
+    // 休止中のループは、コマンドを受け取ったときも保守用の待機時間が過ぎたときも起きる。
+    // チャネルからコマンドを取り出す前に以前の状態を更新すれば、
+    // recv_timeout が Timeout を返した直後に届いたコマンドも dt=0 で始まる。
+    // 描画中は従来どおりコマンドを適用してから時間を進める。
+    // 先に進めると、差し替え後の待機者を登録したのに以前の経路から到着通知が届くおそれがある。
     let parked_wake = first_msg.is_some() || maintenance_timeout;
     let (mut arrived, had_msg) =
         apply_messages_after_wake(map, first_msg, rx, parked_wake.then_some(elapsed_dt));
@@ -734,6 +817,11 @@ fn recoverable_x11_z_order_error(error: &x11rb::x11_utils::X11Error, overlay_win
     // between our ancestor resolution and the restack), so it no longer
     // shares the overlay's parent. Both mean only "this z-order nudge did
     // not land"; the next eligible reassertion retries with fresh state.
+    // BadWindow は、生存確認後から重なり順が変わるまでの間に兄弟ウィンドウが消えたことを示す。
+    // BadMatch は、親を付け替えるウィンドウマネージャーが対象を
+    // フレーム内へ移し、オーバーレイと親が異なるために発生する。
+    // 祖先の特定と並べ替えの間に移された場合も同じ。
+    // いずれも今回の重なり順の調整だけが失敗したので、次に調整できる時点で状態を調べ直して再試行する。
     matches!(
         error.error_kind,
         x11rb::protocol::ErrorKind::Window | x11rb::protocol::ErrorKind::Match
@@ -745,6 +833,9 @@ fn recoverable_x11_z_order_error(error: &x11rb::x11_utils::X11Error, overlay_win
 #[cfg(target_os = "linux")]
 /// Return `Ok(true)` for display changes, `Ok(false)` for unrelated or safely
 /// recoverable events, and `Err` for protocol failures that disable the overlay.
+///
+/// ディスプレイの変更には Ok(true)、無関係なイベントや安全に回復できるイベントに
+/// は Ok(false)、オーバーレイを停止させるプロトコルエラーには Err を返す。
 fn classify_x11_overlay_event(
     event: &x11rb::protocol::Event,
     overlay_win: u32,
@@ -758,6 +849,13 @@ fn classify_x11_overlay_event(
         // ConfigureWindow path is checked synchronously, so a non-overlay bad
         // value is the stale sibling and is safe to retry with fresh state on
         // the next eligible z-order reassertion.
+        // X11ZOrderEnforcer::reassert の同期的な確認後、結果を個別に検査しない ConfigureWindow
+        // 要求がサーバーに届くまでに、固定先のウィンドウが消える（BadWindow）か、
+        // 親がウィンドウマネージャーのフレームになる（BadMatch）場合がある。
+        // VoidCookie を破棄した後、x11rb はエラーをここに届ける。
+        // この接続のほかの ConfigureWindow は同期的に検査するので、
+        // エラーの対象がオーバーレイ以外なら古くなった兄弟ウィンドウである。
+        // 次の重なり順の調整時に状態を調べ直して再試行できる。
         x11rb::protocol::Event::Error(error)
             if recoverable_x11_z_order_error(error, overlay_win) =>
         {
@@ -841,6 +939,9 @@ fn prepare_x11_overlay_geometry(
     // invalidated an old bounding shape during RandR reconfiguration, this
     // prevents a zero-filled full-root frame from becoming visible between the
     // ConfigureWindow request and the next cursor-local paint.
+    // サイズを変える前に描画先のウィンドウを隠す。
+    // RandR の再構成中に従来の表示領域がリセットまたは無効化されても、ConfigureWindow から
+    // 次のカーソルタイルの描画までの間に、ゼロで埋めた全画面ウィンドウが見えるのを防ぐ。
     conn.shape_rectangles(
         SO::SET,
         SK::BOUNDING,
@@ -889,6 +990,9 @@ fn map_x11_overlay_with_empty_input(
     // Check both safety-critical shapes before mapping. If either request is
     // rejected, the full-root overlay must remain unmapped rather than falling
     // back to the server's default full-window input region.
+    // マップする前に入力領域と表示領域の両方を検査する。
+    // どちらかの要求が拒否されたら、画面全体を覆うオーバーレイはマップしない。
+    // サーバー既定の入力領域に戻ると、ウィンドウ全体が入力を受け取ってしまう。
     clear_x11_overlay_input_shape(conn, win)?;
     conn.shape_rectangles(
         SO::SET,
@@ -905,6 +1009,7 @@ fn map_x11_overlay_with_empty_input(
 }
 
 // ── X11 thread ────────────────────────────────────────────────────────────
+// X11 スレッド
 
 #[cfg(target_os = "linux")]
 fn run_overlay_thread(cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMsg>) {
@@ -922,6 +1027,7 @@ fn run_overlay_thread(cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
     let rx = cleanup.receiver();
 
     // Connect to X11.
+    // X11 に接続する。
     let (conn, screen_num) = match x11rb::connect(None) {
         Ok(c) => c,
         Err(e) => {
@@ -937,6 +1043,9 @@ fn run_overlay_thread(cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
     // output layout may have changed. Running the full-root overlay without a
     // repair signal is unsafe: a stale/reset bounding shape can expose the
     // zero-filled backing window. Fail closed if subscription is unavailable.
+    // ルートウィンドウの寸法や出力配置の変化は RandR イベントを根拠に判定する。
+    // 領域が古くなったりリセットされたりすると、ゼロで埋めた描画先ウィンドウが露出する。
+    // 画面全体を覆うオーバーレイを適切に修復できるよう、イベントを購読できない場合は起動しない。
     if let Err(e) = subscribe_x11_display_changes(&conn, root) {
         tracing::warn!("X11 overlay: cannot subscribe to RandR display changes: {e}");
         return;
@@ -944,6 +1053,9 @@ fn run_overlay_thread(cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
     // The setup screen is a connection-time snapshot. Query after subscribing
     // so a display change racing startup is either reflected here or queued as
     // a RandR event for the loop below.
+    // 接続情報に含まれる画面は接続時点の状態にすぎない。
+    // 購読後に寸法を問い合わせると、起動と競合するディスプレイの変更は、ここで
+    // 取得する値か、下のループで処理する RandR イベントのどちらかに反映される。
     let (scr_w, scr_h) = match current_x11_root_geometry(&conn, root) {
         Ok((width, height)) => (u32::from(width), u32::from(height)),
         Err(e) => {
@@ -955,6 +1067,7 @@ fn run_overlay_thread(cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
     tracing::debug!(compositor_present, "X11 overlay compositor state");
 
     // Update render state with screen size.
+    // 画面サイズを描画状態に反映する。
     {
         let mut guard = RENDER.lock().unwrap();
         if let Some(map) = guard.as_mut() {
@@ -965,6 +1078,8 @@ fn run_overlay_thread(cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
 
     // Find 32-bit ARGB visual for compositing.
     // Falls back to the default visual if XComposite 32-bit isn't available.
+    // 合成用の 32 ビット ARGB ビジュアルを探す。
+    // XComposite の 32 ビットビジュアルが使えない場合は既定のものを使う。
     let (visual_id, depth, colormap) = find_argb_visual(&conn, screen).unwrap_or((
         screen.root_visual,
         screen.root_depth,
@@ -972,6 +1087,7 @@ fn run_overlay_thread(cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
     ));
 
     // Create a matching colormap if we got a non-default visual.
+    // 既定以外のビジュアルが見つかった場合は、対応するカラーマップを作成する。
     let colormap = if visual_id != screen.root_visual {
         let cm = conn.generate_id().unwrap();
         conn.create_colormap(ColormapAlloc::NONE, cm, root, visual_id)
@@ -994,6 +1110,16 @@ fn run_overlay_thread(cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
     // for the session — a compositing manager appearing later blends the
     // opaque shaped window correctly, whereas switching paths would hand this
     // 24-bit window premultiplied translucent pixels it cannot represent.
+    // ARGB ビジュアルが役立つのはコンポジターがアルファを合成する場合だけで、ソフトウェア合成では
+    // 不透明に合成済みのピクセルを形状マスク内に描くため、アルファチャンネルは不要。
+    // ARGB32 ウィンドウを作れても正しく表示できないサーバーもある。
+    // xorgxrdp は更新時に形状指定済みの ARGB 領域を真っ黒に
+    // 再描画し、そこをルートから読み出しても黒しか返さない。
+    // このためカーソルが消え、背景の比較も誤って黒の上に影を重ねることになる。
+    // 該当するのはコンポジターのないサーバーなので、起動時にコンポジターがなければ ARGB を選ばない。
+    // software_only によりセッション中はソフトウェア合成を使い続ける。
+    // 後からコンポジターが起動しても不透明で形状のあるウィンドウを正しく扱えるが、そこで経路を
+    // 切り替えると、24 ビットウィンドウで表現できない乗算済みの半透明ピクセルを渡してしまう。
     let (visual_id, depth, colormap, software_only) =
         if compositor_present || visual_id == screen.root_visual {
             (visual_id, depth, colormap, false)
@@ -1013,6 +1139,8 @@ fn run_overlay_thread(cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
     // Belt and braces for servers whose root reads are unreliable even for
     // the visual chosen above: `resolve_backdrop` stops treating a readback
     // mismatch as proof of a repaint.
+    // 選んだビジュアルでもルートウィンドウの読み戻しを信頼できないサーバーに
+    // 備え、resolve_backdrop は値が一致しないだけでは再描画されたと判定しない。
     let readback_untrusted = !x11_visual_readback_reliable(
         &conn,
         root,
@@ -1025,14 +1153,17 @@ fn run_overlay_thread(cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
     .unwrap_or(false);
 
     // Create the overlay window.
+    // オーバーレイのウィンドウを作る。
     let win = conn.generate_id().unwrap();
     let win_aux = CreateWindowAux::new()
         .background_pixel(0)
         .border_pixel(0)
         .colormap(colormap)
         // Override-redirect = no window manager decoration, no focus.
+        // override-redirect を使うので、ウィンドウマネージャーは枠を付けず、フォーカスも与えない。
         .override_redirect(1u32)
         // Input passthrough: do not receive button/key events.
+        // ボタンやキーのイベントを受け取らず、背後に通す。
         .event_mask(EventMask::NO_EVENT);
 
     conn.create_window(
@@ -1053,6 +1184,9 @@ fn run_overlay_thread(cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
     // Set window title (identifies our overlay, matches Windows convention).
     // `Cua.` namespace mirrors the Windows class-name + install-path
     // convention; was `TropeCUA.` (leaked codename from an early C# ref).
+    // オーバーレイを識別できるようタイトルを設定する。
+    // Cua. という名前空間は Windows のクラス名とインストールパスの規約に合わせたもの。
+    // 以前の TropeCUA. は初期の C# 参照実装で使っていたコード名だった。
     let title = format!("Cua.AgentCursorOverlay.{}", cfg.cursor_id);
     conn.change_property8(
         PropMode::REPLACE,
@@ -1069,6 +1203,11 @@ fn run_overlay_thread(cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
     // bare/non-composited X servers before the first cursor command paints a
     // real visible shape. ShapeMask with a None pixmap would reset either
     // region to the full window; an empty rectangle list expresses emptiness.
+    // マップ前に入力領域と表示領域を両方とも空にする。
+    // 入力領域を空にするとクリックは背後へ届く。
+    // 表示領域を空にすると、コンポジターのない X サーバーで初回の
+    // カーソル描画前に、ゼロで埋めた全画面ウィンドウが黒く表示されない。
+    // ShapeMask に None の pixmap を渡すと領域がウィンドウ全体に戻るため、空の矩形リストで空領域を表す。
     if let Err(e) = map_x11_overlay_with_empty_input(&conn, win) {
         tracing::warn!(
             "X11 overlay: cannot establish click-through input shape; overlay remains unmapped: {e}"
@@ -1079,6 +1218,9 @@ fn run_overlay_thread(cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
     // One GC is sufficient for the lifetime of the overlay window. Recreating
     // and freeing it every 16 ms adds two avoidable X11 requests to the hot
     // path and compounds server pressure during sustained cursor movement.
+    // オーバーレイの存続中は描画用の GC を 1 個使い回せる。
+    // 16 ms ごとに作成・解放するとフレームごとに X11 要求が 2 件増え、
+    // 継続的にカーソルを動かすとサーバーに負荷がかかる。
     let gc_id = match conn.generate_id() {
         Ok(id) => id,
         Err(e) => {
@@ -1101,6 +1243,9 @@ fn run_overlay_thread(cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
     // Render at ~60 Hz only while pixels can change. Quiescent cursors use
     // bounded channel waits so X11/RandR events are serviced without repainting;
     // the final frame remains intact between maintenance wakes.
+    // ピクセルが変わり得る間だけ約 60 Hz で描画する。
+    // 静止中はチャネルを期限付きで待ち、X11／RandR イベントを処理する。
+    // 定期的に起きても描き直さず、最後のフレームを保つ。
     let frame_dur = Duration::from_millis(16);
     let z_order_interval = Duration::from_millis(80);
     let mut last_tick = Instant::now();
@@ -1115,9 +1260,16 @@ fn run_overlay_thread(cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
     // sees no pixels of ours. (A previous overlay instance torn down moments
     // earlier can still be on screen; that resolves itself as soon as the
     // cursor vacates the rect and its owner repaints.)
+    // 実際の寸法を調べてウィンドウをマップしてからキャッシュを作るため、仮の寸法で初期化されることはない。
+    // このウィンドウはまだ描画しておらず表示領域も空なので、
+    // 最初にルートから読むピクセルに自分の絵は含まれない。
+    // 直前に破棄した別のオーバーレイがまだ見えることはあるが、
+    // カーソルがその矩形を離れ、背後のウィンドウが再描画すれば解消する。
     let mut backdrop = X11BackdropCache::default();
     // Startup probe result; a property of the server, not of the compositor,
     // so it is never re-sampled when a compositing manager comes or goes.
+    // 起動時の検査結果。
+    // コンポジターではなくサーバー自体の性質なので、コンポジターが起動・終了しても調べ直さない。
     backdrop.readback_untrusted = readback_untrusted;
     if readback_untrusted {
         tracing::warn!(
@@ -1127,6 +1279,8 @@ fn run_overlay_thread(cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
     }
     // Arrivals resolve callers waiting for the destination frame to be visible,
     // so they are held back across a deferred paint instead of firing early.
+    // 到着通知を待つ呼び出し元は、目的地点のフレームが実際に表示されるのを待っている。
+    // 描画を延期した場合は早く通知せず、表示されるまで保留する。
     let mut pending_arrivals: Vec<CursorKey> = Vec::new();
     let z_enforcer = X11ZOrderEnforcer {
         conn: &conn,
@@ -1139,6 +1293,10 @@ fn run_overlay_thread(cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
         // or XPutImage until pixels can change. The 50 ms maintenance bound
         // services X11/RandR events; a resting visible cursor also reasserts
         // z-order at most every 80 ms. Neither maintenance path authorizes paint.
+        // ピクセルが変わらない間は Pixmap の確保、RGBA から BGRA へのコピー、XShape の更新、XPutImage を省く。
+        // 50 ms 以内に X11／RandR のイベントを処理し、静止中でも
+        // 表示中のカーソルの重なり順は最短 80 ms 間隔で再設定する。
+        // いずれの保守処理でも、それだけでは再描画しない。
         let (first_msg, maintenance_timeout) =
             match wait_for_overlay_work(rx, frame_tick_needed, maintenance_deadline) {
                 OverlayWake::Frame => (None, false),
@@ -1151,6 +1309,10 @@ fn run_overlay_thread(cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
         // bounded maintenance timeout above to service this queue. Detect
         // RandR changes before touching render state; unrelated X events remain
         // cheap and do not authorize a repaint.
+        // X11 イベントでは std::mpsc の待機が解除されないため、静止中の
+        // オーバーレイは上の期限付き待機でイベントキューを処理する。
+        // 描画状態に触れる前に RandR の変更を検出する。
+        // 無関係な X イベントの処理は軽く、再描画の理由にもならない。
         let screen_changed = match drain_x11_overlay_events(&conn, win) {
             Ok(changed) => changed,
             Err(e) => {
@@ -1177,6 +1339,10 @@ fn run_overlay_thread(cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
             // the framebuffer still holds our last frame until the windows
             // underneath repaint it, so stay blank for the resync grace instead
             // of reading our own pixels back as desktop.
+            // 保存した背景はすべてサイズ変更前の画面に対応する。
+            // 修復処理で表示領域を空にしても Expose イベントがキューに入るだけで、
+            // 背後のウィンドウが描き直すまでフレームバッファーには前の絵が残る。
+            // それを背景として読み込まないよう、再同期の猶予期間は表示しない。
             backdrop.resync(Instant::now());
             #[cfg(test)]
             X11_RANDR_REPAIR_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1197,6 +1363,9 @@ fn run_overlay_thread(cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
         // it decides which pixel policy is correct: with one present the server
         // blends our alpha and a root read no longer sees the windows below us.
         // Poll the selection owner rather than let a stale sample pick the path.
+        // コンポジターは RandR イベントを起こさず起動・終了することがあり、その有無で合成方式が変わる。
+        // 起動中はサーバーがアルファを合成し、ルートを読んでも背後のウィンドウは見えない。
+        // 古い判定で経路を選ばないよう、セレクションの所有者を定期的に調べる。
         let compositor_changed = if last_compositor_poll.elapsed() >= X11_COMPOSITOR_POLL_INTERVAL {
             last_compositor_poll = Instant::now();
             let present = x11_compositor_present(&conn, screen_num);
@@ -1206,6 +1375,8 @@ fn run_overlay_thread(cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
                 // Same reasoning as the RandR repair: what we already painted is
                 // still on screen, so blank and let it be repainted before the
                 // next root read (and repaint now that the policy changed).
+                // RandR の修復と同じく、すでに描いた絵がまだ画面にある。
+                // 次にルートを読む前にいったん隠して背後の再描画を待ち、方式が変わったのでオーバーレイも描き直す。
                 backdrop.resync(Instant::now());
                 tracing::debug!(compositor_present, "X11 overlay compositor state changed");
             }
@@ -1224,6 +1395,7 @@ fn run_overlay_thread(cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
             .map(|reply| (f64::from(reply.root_x), f64::from(reply.root_y)));
 
         // Drain commands and tick.
+        // コマンドをすべて取り出し、状態を次の時刻に進める。
         let (
             arrived,
             pinned_wid,
@@ -1275,6 +1447,8 @@ fn run_overlay_thread(cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
         // Reassert immediately after a command or target change, then at most
         // every 80 ms while any cursor remains visible. Hidden event-service
         // heartbeats neither reassert z-order nor authorize a repaint.
+        // コマンドや対象の変更直後に重なり順を再設定し、その後も表示中のカーソルがあれば最短 80 ms 間隔で行う。
+        // 非表示中にイベント処理のため定期的に起きても、重なり順の再設定や再描画は行わない。
         let pin_changed = pinned_wid != last_pinned;
         last_pinned = pinned_wid;
         if z_order_reassertion_needed(
@@ -1292,12 +1466,19 @@ fn run_overlay_thread(cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
             // root read no longer matches the pixels we uploaded there, so
             // `resolve_backdrop` drops the save-under for those pixels on its
             // own rather than serving a backdrop that is no longer under us.
+            // オーバーレイ自身の重なり順を変えても下にある内容は変わらないので、背景キャッシュは無効化しない。
+            // 無効化すれば 80 ms ごとに自分の輪郭内を改めて読み込むことになる。
+            // 再度前面に出すまでに別のウィンドウが上から描いた場合は、次の読み戻し値が
+            // 転送値と異なるため、resolve_backdrop が該当ピクセルの古い背景を自動で取り除く。
             z_enforcer.reassert(pinned_wid);
         }
 
         // Render after a command, during an active animation/fade, and once
         // more as the final active state settles. This leaves the X11 window in
         // its completed/cleared state before the next blocking receive.
+        // コマンド直後、アニメーションやフェードの途中、そして
+        // 動作が終わって静止状態に移るときに最後の 1 回を描画する。
+        // 次の受信で待機する前に、X11 ウィンドウには最終状態か消去済みの状態が残る。
         let mut paint_deferred = false;
         if had_msg
             || screen_changed
@@ -1320,6 +1501,9 @@ fn run_overlay_thread(cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
                     // compositor branch premultiplied translucent pixels would
                     // display them as opaque dark artifacts, so the downgrade
                     // pins the software-composited path for the session.
+                    // software_only のウィンドウは 24 ビットなので、コンポジター向けの
+                    // 乗算済み半透明ピクセルを渡すと不透明な暗い模様になる。
+                    // 切り替え後はセッション終了までソフトウェア合成を使う。
                     compositor_present && !software_only,
                     screen_changed,
                     &mut backdrop,
@@ -1329,6 +1513,8 @@ fn run_overlay_thread(cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
                         // A broken X11 connection cannot recover inside this
                         // owner thread. Exit instead of spinning at frame cadence
                         // and repeatedly allocating/rendering work nobody can see.
+                        // X11 の接続が壊れた場合、この所有スレッドの中では回復できない。
+                        // 見えないフレームの確保と描画を繰り返さないよう、ループを終了する。
                         tracing::warn!("X11 overlay paint failed; disabling overlay: {e}");
                         break;
                     }
@@ -1339,6 +1525,8 @@ fn run_overlay_thread(cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
         // Preserve the original ordering: callers waiting on arrival only
         // resume after the destination frame has reached the X11 window. A
         // deferred paint has not reached it yet, so they wait for the retry.
+        // 到着を待っている呼び出し元を再開するのは、目的地点のフレームが X11 ウィンドウに届いた後だけ。
+        // 描画を延期したときは、再試行して届くまで通知を待つ。
         pending_arrivals.extend(arrived);
         if !paint_deferred {
             for key in pending_arrivals.drain(..) {
@@ -1348,6 +1536,8 @@ fn run_overlay_thread(cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
 
         // A deferred frame is still owed to the window: keep ticking so it is
         // retried instead of leaving a stale cursor until the next command.
+        // 延期したフレームはまだ表示する必要がある。
+        // 次のコマンドまで古いカーソルを残さず、更新を続けて再試行する。
         frame_tick_needed = next_frame_tick_needed || paint_deferred;
         maintenance_deadline = next_maintenance_deadline(
             last_tick,
@@ -1370,12 +1560,19 @@ fn run_overlay_thread(cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
 }
 
 // ── Z-order enforcer (Linux impl of cursor_overlay::ZOrderEnforcer) ──────
+// 重なり順の制御（cursor_overlay::ZOrderEnforcer の Linux 実装）
 
 /// X11 implementation of [`cursor_overlay::ZOrderEnforcer`].
 ///
 /// Borrows the X11 connection and overlay window id; lives only inside
 /// `run_overlay_thread` (the X11 connection is not `'static`). Reasserted after
 /// commands, target/display changes, and at most every 80 ms while visible.
+///
+/// cursor_overlay::ZOrderEnforcer の X11 実装。
+///
+/// X11 の接続とオーバーレイのウィンドウ ID を借用する。
+/// 接続は 'static でないため run_overlay_thread の中だけで使う。
+/// コマンド、対象やディスプレイの変更後に重なり順を再設定し、表示中は最短 80 ms 間隔で維持する。
 #[cfg(target_os = "linux")]
 struct X11ZOrderEnforcer<'a, C: x11rb::connection::Connection> {
     conn: &'a C,
@@ -1394,6 +1591,16 @@ struct X11ZOrderEnforcer<'a, C: x11rb::connection::Connection> {
 /// window that actually occupies a stacking slot, so it is the correct
 /// sibling. Returns `None` for a dead window or a chain that never reaches
 /// the root (also proving liveness, replacing a separate attribute probe).
+///
+/// 指定の X11 ウィンドウの親をたどり、root の直接の子である最上位の祖先を特定する。
+///
+/// ConfigureWindow に sibling を指定するときは、対象と兄弟の親が同じでなければならない。
+/// オーバーレイはルート直下の override-redirect ウィンドウだが、xfwm4、Mutter、
+/// KWin などは、固定先のクライアントをウィンドウマネージャーのフレームに入れる。
+/// クライアントの XID を直接使って並べ替えると BadMatch になる。
+/// 実際の重なり順を占めるのはルート直下のフレームなので、これを兄弟にする。
+/// ウィンドウが消えたか親をたどってもルートに届かない場合
+/// は None を返すため、属性を別途問い合わせず生存も確認できる。
 #[cfg(target_os = "linux")]
 fn resolve_x11_root_child(
     conn: &impl x11rb::connection::Connection,
@@ -1403,6 +1610,7 @@ fn resolve_x11_root_child(
     use x11rb::protocol::xproto::ConnectionExt as XprotoConnectionExt;
     let mut current = xid;
     // A parent chain deeper than this is not a plausible WM frame tree.
+    // これより深い親子関係は、通常のウィンドウマネージャーのフレーム構造として考えにくい。
     for _ in 0..32 {
         let tree = conn.query_tree(current).ok()?.reply().ok()?;
         if tree.root != root {
@@ -1431,10 +1639,17 @@ impl<'a, C: x11rb::connection::Connection> ZOrderEnforcer for X11ZOrderEnforcer<
         // intended z-reassertion. Resolving the root-child ancestor both
         // probes liveness and yields the only sibling the server will
         // accept under a reparenting WM (see resolve_x11_root_child).
+        // ZOrderEnforcer の取り決めに従い、target が消えていれば None と
+        // 同じく兄弟を指定せず、通常の重なり順の最上部へ移す。
+        // 無効な XID を sibling に使い続けると、制御ループの毎回（約 125 Hz）で
+        // BadWindow が発生し、X サーバーに不要な要求を送りながら重なり順を直せない。
+        // ルート直下の祖先を調べれば、生存確認と、親が付け替えられた場合に
+        // 指定できる兄弟の特定を兼ねられる（resolve_x11_root_child を参照）。
         let target_live =
             target.and_then(|xid| resolve_x11_root_child(self.conn, self.root, xid as u32));
         let aux = if let Some(target_xid) = target_live {
             // Place overlay just above the pinned window's top-level frame.
+            // 固定先ウィンドウの最上位フレームのすぐ上にオーバーレイを置く。
             ConfigureWindowAux::new()
                 .sibling(target_xid)
                 .stack_mode(StackMode::ABOVE)
@@ -1444,6 +1659,9 @@ impl<'a, C: x11rb::connection::Connection> ZOrderEnforcer for X11ZOrderEnforcer<
             // Windows / NSStatusWindowLevel, so a plain ABOVE here cannot
             // accidentally float over a focused foreground app the way
             // HWND_TOPMOST would on Windows.)
+            // 固定先がない場合や対象 XID が失効した場合は、通常の重なり順の最上部に上げる。
+            // X11 には Windows や NSStatusWindowLevel のような OS の常時最前面レベルはないため、ここで単に ABOVE を
+            // 指定しても Windows の HWND_TOPMOST のように、後からフォーカスされたアプリの上に居座ることはない。
             ConfigureWindowAux::new().stack_mode(StackMode::ABOVE)
         };
         self.conn.configure_window(self.win, &aux).ok();
@@ -1458,6 +1676,7 @@ fn find_argb_visual(
 ) -> Option<(u32, u8, u32)> {
     use x11rb::protocol::xproto::VisualClass;
     // Walk all depth entries looking for a 32-bit ARGB visual.
+    // すべての色深度の項目を走査し、32 ビット ARGB のビジュアルを探す。
     for depth_entry in &screen.allowed_depths {
         if depth_entry.depth != 32 {
             continue;
@@ -1495,6 +1714,11 @@ fn x11_compositor_present(conn: &impl x11rb::connection::Connection, screen_num:
 /// bloom/click effects peak below 40 px from the anchor and built-in/custom
 /// silhouettes render at 26 px. Keep generous headroom so active work stays
 /// independent of the root-window area without clipping antialiasing.
+///
+/// 現在の Linux カーソルは、論理ピクセルで 128×128 のタイルに収まる。
+/// 光彩やクリックの効果は基点から 40 px 未満、組み込み・カスタム両方の輪郭は 26 px で描く。
+/// アンチエイリアスの縁も切れないよう余裕を取り、描画量が
+/// ルートウィンドウの面積に左右されないようにする。
 #[cfg(target_os = "linux")]
 const X11_CURSOR_TILE_MARGIN: f64 = 64.0;
 #[cfg(target_os = "linux")]
@@ -1519,6 +1743,9 @@ struct X11PaintTile {
 /// Loop-constant X11 handles the paint path needs. Bundled so the per-frame
 /// paint entry point keeps a reviewable argument list as the compositing
 /// inputs grow.
+///
+/// 描画に必要な X11 ハンドルはループ中一定。
+/// 合成時の入力が増えても、フレームごとの描画関数の引数を見通せるようまとめて保持する。
 #[cfg(target_os = "linux")]
 struct X11PaintTarget {
     mapped: std::cell::Cell<bool>,
@@ -1537,6 +1764,14 @@ struct X11PaintTarget {
 /// rect is still our own paint when it equals `uploaded`, in which case the
 /// true backdrop is `under`; once it differs, the window that owns those pixels
 /// has serviced its Expose and the live read is the truth again.
+///
+/// オーバーレイが描画した画面上の矩形について、直下のデスクトップと上に描いたピクセルの両方を保存する。
+/// いずれもルートの XGetImage が ZPixmap として返すものと
+/// 同じ行優先の BGRX で、サイズは width * height * 4 バイト。
+///
+/// 2 つの値を保存すれば、同じ矩形を読み戻したときに内容を判別できる。
+/// 読み戻した値が uploaded と同じ間はまだ自分の絵が残っており、正しい背景は under にある。
+/// 値が変われば、背後のウィンドウが Expose に応じて再描画したので、読み戻した値が新しい背景になる。
 #[cfg(target_os = "linux")]
 struct X11SavedBackdrop {
     bounds: X11TileBounds,
@@ -1546,10 +1781,16 @@ struct X11SavedBackdrop {
 
 /// One painted frame: the root-space rects the overlay actually made visible,
 /// and the save-unders covering them.
+///
+/// 描画した 1 フレーム分の記録。
+/// オーバーレイが実際に表示したルート座標の矩形と、それらの下に保存した背景を含む。
 #[cfg(target_os = "linux")]
 struct X11BackdropFrame {
     /// When a later frame superseded this one. `None` while the frame is the
     /// one on screen, which can never be read back as backdrop.
+    ///
+    /// 後続フレームがこのフレームを置き換えた時刻。
+    /// 画面に残っている間は None とし、その画面の値は背景として使わない。
     vacated_at: Option<Instant>,
     painted: Vec<x11rb::protocol::xproto::Rectangle>,
     saved: Vec<X11SavedBackdrop>,
@@ -1562,6 +1803,11 @@ impl X11BackdropFrame {
     /// about correctness rides on the exact value: while the frame is retained,
     /// `resolve_backdrop` still prefers the live read for every pixel its owner
     /// has repainted.
+    ///
+    /// カーソルが離れたフレームの背景は、現在の画面を読むより古い背景を
+    /// 使うほうが不適切になるほど時間が経てば破棄する。
+    /// 保持中でも、所有ウィンドウが描き直したピクセルには resolve_backdrop が最新の
+    /// 読み戻し値を優先するため、正しく動くために期限の厳密な値には依存しない。
     fn expired(&self, now: Instant) -> bool {
         match self.vacated_at {
             None => self.painted.is_empty(),
@@ -1575,15 +1821,27 @@ impl X11BackdropFrame {
 /// backdrop ourselves. XGetImage on the root returns our own painted pixels
 /// wherever the overlay is currently shaped in, so those pixels are served from
 /// here instead and everything else keeps the live read.
+///
+/// コンポジターなしでソフトウェア合成するために保存した背景。
+/// サーバーがアルファを合成しないため、自分で実際の背景と合成する。
+/// ルートの XGetImage で現在のオーバーレイの表示領域を読むと自分の絵が
+/// 返るので、そこには保存した背景を使い、それ以外は最新の読み戻し値を使う。
 #[cfg(target_os = "linux")]
 #[derive(Default)]
 struct X11BackdropCache {
     /// Newest frame at the front.
+    ///
+    /// 最新のフレームを先頭に置く。
     frames: VecDeque<X11BackdropFrame>,
     /// Set while the overlay must stay blank so the windows it uncovered can
     /// service their Expose before the next root read.
+    ///
+    /// 次にルートを読むまでに、露出した背後のウィンドウが Expose に
+    /// 応じて再描画できるよう、オーバーレイを隠して待つ間だけ設定する。
     resync_until: Option<Instant>,
     /// Whether the blanking shape for the current resync has been sent.
+    ///
+    /// 今回の再同期で、表示領域を空にする要求をすでに送信したか。
     resync_blanked: bool,
     slow_reads: u8,
     unbacked_frames: u8,
@@ -1596,6 +1854,13 @@ struct X11BackdropCache {
     /// inside a save-under serve the saved backdrop instead of adopting the
     /// unreadable live pixels — compositing each frame over those drives a
     /// translucent shadow geometrically to black.
+    ///
+    /// 起動時の検査で、オーバーレイの表示領域内に対する
+    /// ルートの GetImage が転送値を返さないと分かった場合に設定する。
+    /// xorgxrdp では 24 ビットのルート上に作った 32 ビット ARGB の子について黒が返る。
+    /// この場合 resolve_backdrop は読み戻した値から前の絵が残っているかを判断できない。
+    /// 保存済みの領域内で値が一致しなければ、読み取れない画面の値を採用せず保存済みの背景を返す。
+    /// さもないと、フレームごとに黒く読まれた背景へ合成するたびに半透明の影が幾何級数的に黒に近づく。
     readback_untrusted: bool,
 }
 
@@ -1605,34 +1870,61 @@ struct X11BackdropCache {
 /// windows underneath repaint before it reads the root again. Emptying the
 /// bounding shape only queues Expose; the framebuffer still physically holds
 /// our last frame until the owning clients answer it.
+///
+/// ディスプレイの変更やコンポジターの起動・終了でキャッシュ全体を
+/// 消した後は、自分のピクセルと背景を区別できない。
+/// この時間だけオーバーレイを隠し、背後のウィンドウが描き直してからルートを読み直す。
+/// 表示領域を空にしても Expose がキューに入るだけで、
+/// 所有クライアントが応答するまではフレームバッファーに前の絵が残る。
 #[cfg(target_os = "linux")]
 const X11_BACKDROP_RESYNC_GRACE: Duration = Duration::from_millis(200);
 /// How long a vacated frame's save-under stays available. Long is safe:
 /// `resolve_backdrop` only uses it for pixels that still hold our own paint.
+///
+/// カーソルが離れたフレームの背景を利用できる期間。
+/// resolve_backdrop はまだ自分の絵が残っているピクセルだけに使うので、長めでも安全。
 #[cfg(target_os = "linux")]
 const X11_BACKDROP_RETENTION: Duration = Duration::from_secs(2);
 /// Memory ceiling on retained frames, ~2.3 MB per cursor at the largest badged
 /// tile. This is what actually bounds the history during continuous motion:
 /// 32 frames is roughly half a second at the 60 Hz frame budget.
+///
+/// 保持するフレーム数によるメモリ上限。
+/// バッジ付きの最大タイルではカーソル 1 個当たり約 2.3 MB になる。
+/// 移動が続くときはこの上限で履歴量を抑える。
+/// 60 Hz なら 32 フレームは約 0.5 秒。
 #[cfg(target_os = "linux")]
 const X11_BACKDROP_MAX_FRAMES: usize = 32;
 /// A frame's whole root read (one round trip, all tiles) must fit well inside
 /// the 16 ms frame budget.
+///
+/// 全タイルを合わせた 1 フレーム分のルート読み出し（通信 1 往復）は、
+/// フレームに割り当てた 16 ms より十分短く終える必要がある。
 #[cfg(target_os = "linux")]
 const X11_BACKDROP_READ_BUDGET: Duration = Duration::from_millis(8);
 /// Consecutive over-budget frames that latch software compositing off.
+///
+/// 制限時間を超えたフレームがこの回数続けば、ソフトウェア合成を無効にする。
 #[cfg(target_os = "linux")]
 const X11_BACKDROP_SLOW_READ_LIMIT: u8 = 3;
 /// Consecutive frames the overlay may hold still waiting for a usable backdrop
 /// before compositing is latched off for the session. Three frames is ~50 ms of
 /// frozen cursor, which is cheaper than either painting a tile we cannot
 /// account for or losing translucency to a single transient X11 error.
+///
+/// 使用可能な背景を待って表示を止めておける連続フレーム数。
+/// 超えたらセッション終了まで合成を無効にする。
+/// 3 フレームなら停止は約 50 ms で、背景不明のタイルを描いたり、
+/// 一時的な X11 エラー 1 回で半透明表示を失ったりするより影響が小さい。
 #[cfg(target_os = "linux")]
 const X11_BACKDROP_UNBACKED_FRAME_LIMIT: u8 = 3;
 
 /// Software compositing is compositor-less only, and only until a slow server
 /// latches it off. Split out so the hard constraint — a compositing manager
 /// changes nothing about this path — is locked by a test.
+///
+/// ソフトウェア合成を使うのは、コンポジターがなく、かつサーバーの遅延で合成を無効にするまで。
+/// コンポジターが動作しているときの経路に影響しないことをテストできるよう、判定を切り出している。
 #[cfg(target_os = "linux")]
 fn backdrop_compositing_enabled(compositor_present: bool, cache: &X11BackdropCache) -> bool {
     !compositor_present && cache.enabled()
@@ -1640,6 +1932,9 @@ fn backdrop_compositing_enabled(compositor_present: bool, cache: &X11BackdropCac
 
 /// Intersect a root-space rect with a tile, returning tile-local
 /// `(x0, y0, x1, y1)` half-open bounds, or `None` when they do not overlap.
+///
+/// ルート座標の矩形とタイルの交差部分を、タイル内の半開区間 (x0, y0, x1, y1) で返す。
+/// 重ならなければ None。
 #[cfg(target_os = "linux")]
 fn clip_to_tile(
     bounds: X11TileBounds,
@@ -1666,6 +1961,9 @@ fn clip_to_tile(
 }
 
 /// Tile-local half-open bounding box of a shape, or `None` when it is empty.
+///
+/// 形状を囲む矩形を、タイル内の半開区間で返す。
+/// 形状が空なら None。
 #[cfg(target_os = "linux")]
 fn shape_bounding_box(
     shape: &[x11rb::protocol::xproto::Rectangle],
@@ -1690,6 +1988,9 @@ fn shape_bounding_box(
 /// Copy the `(x0, y0, x1, y1)` sub-rect out of a tile-sized BGRX buffer. Only
 /// the painted bounding box is ever consulted later, so save-unders store that
 /// instead of the whole tile.
+///
+/// タイルと同じ寸法の BGRX バッファーから、(x0, y0, x1, y1) の部分矩形をコピーする。
+/// 後で参照するのは描画範囲の外接矩形だけなので、タイル全体を保存する必要はない。
 #[cfg(target_os = "linux")]
 fn crop_tile_pixels(
     pixels: &[u8],
@@ -1726,6 +2027,10 @@ impl X11BackdropCache {
     /// Latch compositing off after repeated over-budget root reads. A loaded VM
     /// must not pay an unbounded XGetImage round trip every frame forever; the
     /// overlay falls back to the alpha-cutoff path for the rest of the session.
+    ///
+    /// ルートの読み出しが繰り返し時間超過すれば、このセッションの合成を無効にする。
+    /// 負荷の高い仮想マシンで毎フレームの XGetImage に
+    /// 際限なく待たされないよう、以後はアルファのしきい値で切り抜く。
     fn note_read_duration(&mut self, elapsed: Duration) {
         if self.disabled {
             return;
@@ -1746,11 +2051,21 @@ impl X11BackdropCache {
     /// fail for the same reason, latching the cutoff look in silently. Returns
     /// `true` once the failures have persisted long enough that compositing is
     /// latched off and the caller should paint the cutoff tile after all.
+    ///
+    /// 合成できなかったフレームを記録し、その回は何も描かない。
+    /// 代わりにしきい値で切ったタイルを今すぐ描くと、背景を保存し
+    /// ていないピクセルが表示され、重なる後続フレームが同じ理由で失敗する。
+    /// 意図せずその表示に固定されるのを防ぎ、失敗が
+    /// 規定回数続いて明示的に合成を無効にした時点で true を返す。
+    /// その時だけ、呼び出し元はしきい値で切ったタイルを描く。
     fn note_unbacked_frame(&mut self) -> bool {
         if self.disabled {
             // Already latched off — most likely by the slow-read budget during
             // this very frame. Nothing is owed to the cache; paint the cutoff
             // tile now instead of holding a frame back for nothing.
+            // 合成はすでに無効。
+            // 多くの場合、このフレームの読み出しが時間を超えたため。
+            // キャッシュへ保存する必要はなく、フレームを無駄に延期せず、しきい値で切ったタイルを今すぐ描く。
             return true;
         }
         self.unbacked_frames = self.unbacked_frames.saturating_add(1);
@@ -1768,6 +2083,10 @@ impl X11BackdropCache {
     /// Drop every save-under without blanking. Only correct where nothing of
     /// ours is on screen to be read back — the compositing-manager path, which
     /// never paints an opaque tile in the first place.
+    ///
+    /// オーバーレイを隠さず、保存した背景をすべて破棄する。
+    /// これは自分の絵が画面の読み戻しに現れない場合、つまり最初から
+    /// 不透明タイルを描かないコンポジター経由の経路に限って使える。
     fn invalidate(&mut self) {
         self.frames.clear();
     }
@@ -1776,6 +2095,10 @@ impl X11BackdropCache {
     /// when the screen the save-unders describe stops being the screen we are
     /// painting on: a RandR geometry change, or a compositing manager arriving
     /// or leaving.
+    ///
+    /// 保存した背景をすべて破棄し、再同期の猶予期間はオーバーレイを隠す。
+    /// RandR による寸法の変更やコンポジターの起動・終了で、
+    /// 保存した背景が現在の描画先に対応しなくなったときに使う。
     fn resync(&mut self, now: Instant) {
         self.frames.clear();
         self.resync_until = Some(now + X11_BACKDROP_RESYNC_GRACE);
@@ -1784,6 +2107,10 @@ impl X11BackdropCache {
 
     /// Whether painting is still suppressed. Clears the state once the grace
     /// has elapsed so the next frame reads a root nobody has our pixels on.
+    ///
+    /// 描画を引き続き止める必要があるかを返す。
+    /// 猶予期間が終われば抑止状態を解除し、次のフレームは自分が
+    /// 描いたピクセルの消えたルートウィンドウから背景を読む。
     fn resyncing(&mut self, now: Instant) -> bool {
         match self.resync_until {
             Some(deadline) if now < deadline => true,
@@ -1799,6 +2126,9 @@ impl X11BackdropCache {
     /// Whether the caller still has to blank the bounding shape for this
     /// resync. Answering `true` once per resync keeps the wait from re-sending
     /// a shape the server already has.
+    ///
+    /// 今回の再同期で呼び出し元がまだ表示領域を空にする必要があるか。
+    /// 再同期につき 1 回だけ true を返し、待機中に同じ形状をサーバーへ送り直すのを防ぐ。
     fn take_resync_blanking(&mut self) -> bool {
         if self.resync_blanked {
             return false;
@@ -1810,6 +2140,10 @@ impl X11BackdropCache {
     /// Retire frames that are too old to be worth keeping and cap memory. The
     /// on-screen frame is pinned while it has painted rects: those pixels are
     /// what the server is displaying right now.
+    ///
+    /// 保持する価値がなくなった古いフレームを取り除き、メモリ量も制限する。
+    /// 現在の画面に描画した矩形が残るフレームは保持し続ける。
+    /// そのピクセルをまさに今サーバーが表示しているため。
     fn prune(&mut self, now: Instant) {
         while self.frames.len() > X11_BACKDROP_MAX_FRAMES {
             self.frames.pop_back();
@@ -1831,6 +2165,9 @@ impl X11BackdropCache {
         // The frame that was on screen is only vacated now, not when it was
         // painted: a cursor that rested for a minute still leaves its pixels
         // behind for the owning client to repaint after it finally moves.
+        // 画面にあったフレームを使い終えたのは描画時ではなく、次のフレームで今置き換えた時点。
+        // カーソルが 1 分間静止した後でも、移動直後には元のピクセルが
+        // 残っており、所有クライアントの再描画を待つ必要がある。
         if let Some(previous) = self.frames.front_mut() {
             previous.vacated_at.get_or_insert(at);
         }
@@ -1854,6 +2191,16 @@ impl X11BackdropCache {
     ///
     /// Returns `None` when a painted pixel has no save-under at all, so callers
     /// fail closed instead of compositing against pixels that may be our own.
+    ///
+    /// 指定された bounds の実際の背景を、ルートからの最新の読み戻し値と保存済みの背景から復元する。
+    ///
+    /// オーバーレイが描いたピクセルについて、読み戻し値が転送値と一致する間だけ保存した背景を使う。
+    /// 所有ウィンドウがその場所を塗り直せばすぐに最新の読み戻し値を優先する。
+    /// これでカーソルの残像がフレームごとに合成・再保存されるのを防げ、
+    /// クライアントが Expose に何秒で応答するかを仮定せずに済む。
+    ///
+    /// すでに描いたピクセルに対応する保存済みの背景が一つもなければ None を返す。
+    /// 呼び出し元は自分のピクセルかもしれない値を背景にして合成せずに済む。
     fn resolve_backdrop(
         &self,
         now: Instant,
@@ -1875,6 +2222,9 @@ impl X11BackdropCache {
         // mask of pixels the frame in hand painted and still owes an answer
         // for. Newest frame first, so the most recent paint over a pixel is the
         // one its live value is compared against.
+        // decided はタイル全体について決まった結果を保持し、pending は処理中の
+        // フレームが描いたピクセルのうち、まだ背景を特定できていないものを示す。
+        // 新しいフレームから調べるため、最新の読み戻し値と比較するのは、そのピクセルへ最後に転送した値になる。
         let mut decided = vec![false; pixels];
         let mut pending = vec![false; pixels];
         for frame in &self.frames {
@@ -1942,6 +2292,11 @@ impl X11BackdropCache {
                         // repainted — so the save-under is served regardless.
                         // The cost is that a genuine repaint under the cursor
                         // goes unnoticed until the save-under expires.
+                        // 比較するのは色だけ。
+                        // 4 バイト目はルートから読むと未使用のパディングで、転送時は 255 固定なので比較できない。
+                        // 自分のウィンドウが読み戻しに現れないサーバー（readback_untrusted）では、
+                        // 値の差からは再描画の有無が分からず、保存済みの背景を常に使う。
+                        // そのため、カーソルの下で実際に再描画されても、保存済み背景が期限切れになるまで気付けない。
                         if self.readback_untrusted
                             || fresh[dst..dst + 3] == saved.uploaded[src..src + 3]
                         {
@@ -1957,6 +2312,10 @@ impl X11BackdropCache {
             // blend our own cursor in as if it were desktop. Every painted rect
             // of a composited frame lies inside one of its save-unders, so this
             // only trips on a frame recorded without one.
+            // このフレームのマスクを消し、描いたピクセルに対応する保存済みの背景がなければ合成を中止する。
+            // 画面の値を信頼すれば、自分のカーソルをデスクトップとして合成してしまう。
+            // 合成済みフレームの描画矩形はすべて保存した背景の範囲内に
+            // あるので、これは背景を保存せず記録したフレームでのみ発生する。
             let mut unbacked = false;
             for row in by0..by1 {
                 for col in bx0..bx1 {
@@ -2033,6 +2392,9 @@ fn render_x11_tiles(map: &RenderMap) -> Vec<X11PaintTile> {
             // composite pixels regardless of upload order — and identical
             // backdrops, because every root read for a frame is issued before
             // any upload.
+            // 各カーソルを、それと交差するすべてのタイルに描く。
+            // tiny-skia が自動で切り抜くため、重なったタイルの合成後のピクセルは転送順に依存しない。
+            // フレーム内のルートの読み出し要求はすべて転送前に発行するので、背景も一致する。
             for rs in map.cursors.values() {
                 cursor_overlay::paint_cursor(
                     &mut pixmap,
@@ -2052,6 +2414,10 @@ fn render_x11_tiles(map: &RenderMap) -> Vec<X11PaintTile> {
 /// XPutImage (ZPixmap). The pixmaps are premultiplied RGBA; X11 ARGB is
 /// premultiplied BGRA. XShape hides pixels from previous tile positions, so
 /// no full-root clear/upload is required when a cursor moves.
+///
+/// カーソル周辺の tiny-skia タイルを XPutImage（ZPixmap）でルート全体を覆う X11 オーバーレイに転送する。
+/// pixmap は乗算済み RGBA、X11 の ARGB は乗算済み BGRA の順に並ぶ。
+/// 前のタイル位置は XShape が隠すので、カーソルが動くたびに画面全体をクリアして転送する必要はない。
 #[cfg(target_os = "linux")]
 const NONCOMPOSITED_ALPHA_CUTOFF: u8 = 128;
 
@@ -2067,6 +2433,16 @@ const NONCOMPOSITED_ALPHA_CUTOFF: u8 = 128;
 /// and not others would upload two different pixel policies into one bounding
 /// shape, so the frame is deferred (or, eventually, compositing is latched off)
 /// as a unit.
+///
+/// 1 フレームの全タイルについて、その下にある実際のデスクトップのピクセルを読む。
+///
+/// すべての要求を発行してから応答を受け取るので、タイル数にかかわらずフレーム当たり通信は 1 往復。
+/// フレーム最初の put_image より先に呼ぶ必要がある。
+/// そうすれば重なったタイル同士が互いの転送直後のピクセルを読むことがなく、同じ描画前の画面を読める。
+///
+/// 読み出しの失敗や想定外の結果が一つでもあれば、フレーム全体を失敗とする。
+/// 一部のタイルだけを合成すると、同じ表示領域に異なる方式のピクセルが
+/// 混在するので、フレーム全体を延期し、失敗が続けば合成を無効にする。
 #[cfg(target_os = "linux")]
 fn read_root_backdrops(
     conn: &impl x11rb::connection::Connection,
@@ -2079,6 +2455,8 @@ fn read_root_backdrops(
     // Tiles are pre-clamped to the screen by `cursor_tile_bounds`, so the rect
     // is in bounds by construction; a stale-geometry race after RandR simply
     // errors out into the deferral below.
+    // タイルは cursor_tile_bounds で画面内に収まるよう調整済み。
+    // RandR の変更と競合して寸法が古くなった場合は読み出しが失敗し、以下の描画延期の処理に進む。
     let cookies: Vec<_> = tiles
         .iter()
         .map(|tile| {
@@ -2108,6 +2486,10 @@ fn read_root_backdrops(
             // also what makes the readback comparison in `resolve_backdrop`
             // meaningful: an 8-bit-per-channel root returns exactly the bytes
             // we uploaded.
+            // 画面キャプチャーのデコードと同じく 1 ピクセル 4 バイトの
+            // BGRX だけを扱い、ほかの形式は推測せず読み出し失敗とする。
+            // 1 チャンネル 8 ビットのルートからは転送したバイトが
+            // 正確に戻るので、resolve_backdrop での比較も成立する。
             if !matches!(reply.depth, 24 | 32) || reply.data.len() != expected {
                 return None;
             }
@@ -2139,6 +2521,23 @@ fn read_root_backdrops(
 /// map and upload on this connection, so no separate sync is needed. Errors
 /// report as unreliable: a server that cannot service this exchange cannot
 /// service the per-frame paint either.
+///
+/// このビジュアルのウィンドウをサーバーが正しく表示し、ルートの GetImage にも反映するかを調べる。
+/// コンポジターなしのオーバーレイには両方が必要。
+/// PutImage の結果は実際に表示され、再描画後も残る必要があるが、xorgxrdp は
+/// 24 ビットのルート上の 32 ビット ARGB の子を領域更新時に黒一色で塗り直す。
+/// さらに resolve_backdrop は後でルートから読んだ値を転送値と
+/// 比較して、自分の絵が残るか誰かが描き直したかを判定する。
+/// 黒しか読めなければ、すべてのピクセルでこの判定を誤る。
+///
+/// 起動時に候補ビジュアルごとに一度、実物と同様に全画面で override-redirect の
+/// 一時ウィンドウを作り、表示領域を原点の 4×1 の帯に絞って試す。
+/// 小さな矩形ウィンドウでは xorgxrdp も正しい ARGB 値を返すため、簡易な検査では
+/// 大きなウィンドウの形状指定領域だけが更新後に黒くなる問題を見落とす。
+/// マップ、形状指定、帯の転送に続いてルートから直後と
+/// 遅延更新の後に計 2 回読み出し、ウィンドウを破棄する。
+/// 同じ接続の get_image の往復で、応答はマップと転送の後になるため別の同期は不要。
+/// ここでエラーになるサーバーではフレームごとの描画も行えないので、信頼できないものとして扱う。
 #[cfg(target_os = "linux")]
 fn x11_visual_readback_reliable(
     conn: &impl x11rb::connection::Connection,
@@ -2157,6 +2556,7 @@ fn x11_visual_readback_reliable(
 
     const PROBE_WIDTH: u16 = 4;
     // Distinctive opaque colours a desktop corner is unlikely to hold.
+    // デスクトップの隅にはまず現れない、識別しやすい不透明な色。
     let uploaded: Vec<u8> = (0..u32::from(PROBE_WIDTH))
         .flat_map(|i| {
             let i = i as u8;
@@ -2193,6 +2593,8 @@ fn x11_visual_readback_reliable(
         conn.create_gc(gc, win, &CreateGCAux::new())?;
         // Shape before mapping so only the probe strip ever shows, exactly as
         // the real overlay exposes only its painted runs.
+        // 実際のオーバーレイが描いた区間だけを表示するのと同じく、
+        // 検査の帯だけが見えるようマップ前に形状を指定する。
         conn.shape_rectangles(
             SO::SET,
             SK::BOUNDING,
@@ -2228,8 +2630,15 @@ fn x11_visual_readback_reliable(
         // the bytes are still in its shadow framebuffer — and only blacks
         // the region out when its update timer re-renders it from the window
         // tree, so an immediate-only probe would wrongly bless the visual.
+        // 同じ接続で転送直後に読み出し、ピクセルが一度も見えないサーバーを検出する。
+        // さらに遅延更新するサーバーが変更領域を処理できるだけ待ち、もう一度読む。
+        // xorgxrdp は最初は内部のシャドーフレームバッファーに正しい値が残っているため
+        // 通るが、更新タイマーがウィンドウツリーから再描画した時点で領域を黒にする。
+        // 直後の検査だけではビジュアルを誤って利用可能と判定してしまう。
         let matches_upload = |reply: &x11rb::protocol::xproto::GetImageReply| {
             // Colour only: the fourth byte is an unused pad in the root read.
+            // 色だけを比較する。
+            // ルートからの読み出しの 4 バイト目は未使用のパディング。
             matches!(reply.depth, 24 | 32)
                 && reply.data.len() == uploaded.len()
                 && uploaded
@@ -2254,6 +2663,7 @@ fn x11_visual_readback_reliable(
     })();
     // Destroy on every exit so a failed probe cannot leave a stray mapped
     // window at the origin.
+    // どの終了経路でも破棄し、検査に失敗しても原点にマップされたウィンドウを残さない。
     conn.destroy_window(win).ok();
     conn.flush().ok();
     probe
@@ -2261,6 +2671,9 @@ fn x11_visual_readback_reliable(
 
 /// A composited tile: its bounds, the opaque pixels to upload, the tile-local
 /// visible shape, and the backdrop they were blended over.
+///
+/// 合成済みタイルの情報。
+/// 範囲、転送する不透明なピクセル、タイル内の表示領域、合成時に下に敷いた背景を保持する。
 #[cfg(target_os = "linux")]
 type X11CompositedTile = (
     X11TileBounds,
@@ -2270,6 +2683,9 @@ type X11CompositedTile = (
 );
 
 /// Compose every tile of a frame, or none of it.
+///
+/// フレームの全タイルをまとめて合成する。
+/// 一部だけの合成は行わない。
 #[cfg(target_os = "linux")]
 fn composite_x11_tiles(
     now: Instant,
@@ -2290,6 +2706,10 @@ fn composite_x11_tiles(
 
 /// Hide every overlay pixel. Used while a resync waits for the windows we
 /// uncovered to repaint: the wait is only useful if we are not painting.
+///
+/// オーバーレイのピクセルをすべて隠す。
+/// 再同期時に露出したウィンドウが塗り直すまで待つ間に使う。
+/// 待機中にこちらが絵を描くと待つ意味がなくなる。
 #[cfg(target_os = "linux")]
 fn blank_x11_overlay_shape(
     conn: &impl x11rb::connection::Connection,
@@ -2319,6 +2739,10 @@ fn blank_x11_overlay_shape(
 /// overlay deliberately left the previous frame on screen because it could not
 /// account for the pixels this one would cover; the caller must retry on the
 /// next frame tick rather than treating the state as settled.
+///
+/// 描画フレームが X11 ウィンドウに届いたかを示す。
+/// Deferred は、このフレームが覆うピクセルの背景を特定できず、あえて画面に前のフレームを残した状態。
+/// 呼び出し元は静止状態とみなさず、次の更新時に再試行する。
 #[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum X11PaintOutcome {
@@ -2341,10 +2765,14 @@ fn paint_x11_tiles(
     // Phase A — decide, then read every root rect before any pixel is uploaded.
     // Under a compositing manager no root read is issued, no record is written
     // and the cache stays empty: that path is exactly what it was before.
+    // 段階 A。
+    // まず描画方式を決め、ピクセルを一つも転送しないうちにルートの全矩形を読む。
+    // コンポジター使用時は従来どおり、ルートを読まず記録もせず、キャッシュを空に保つ。
     let now = Instant::now();
     let compositing_available = backdrop_compositing_enabled(compositor_present, backdrop);
     if compositing_available {
         // Retire stale save-unders before they can be consumed, not after.
+        // 古い背景は使用後でなく、使用前に破棄する。
         backdrop.prune(now);
     } else {
         backdrop.invalidate();
@@ -2357,12 +2785,18 @@ fn paint_x11_tiles(
 
     // Phase B — assemble the true backdrop per tile and blend, or hold the
     // previous frame until we can.
+    // 段階 B。
+    // タイルごとに実際の背景を組み立てて合成する。
+    // できない間は前のフレームを表示したままにする。
     if compositing_available && !tiles.is_empty() {
         if backdrop.resyncing(now) {
             // Nothing left describes what is under us. Stay invisible until the
             // windows we uncovered have answered their Expose; painting now
             // would recontaminate the region we are waiting on and bake our own
             // cursor into the first save-under.
+            // 下にある背景の記録がすでにない。
+            // 露出したウィンドウが Expose に応じて描き直すまで非表示を保つ。
+            // 今描けば待機中の領域を再び覆い、最初に保存する背景に自分のカーソルが入ってしまう。
             if backdrop.take_resync_blanking() {
                 blank_x11_overlay_shape(conn, target.win, checked_requests)?;
             }
@@ -2378,6 +2812,7 @@ fn paint_x11_tiles(
                 for (bounds, bgra, mut tile_shape, under) in frame {
                     // Only the painted bounding box is ever consulted again, so
                     // that is all the frame keeps.
+                    // 後で参照するのは描画範囲の外接矩形だけなので、フレームもその部分だけを保持する。
                     if let Some(bbox) = shape_bounding_box(&tile_shape) {
                         let width = usize::from(bounds.width);
                         saved.push(X11SavedBackdrop {
@@ -2405,6 +2840,10 @@ fn paint_x11_tiles(
             // otherwise latch the cutoff look in for the session. Once the
             // failures persist, compositing is latched off deliberately and
             // this frame paints the cutoff tile after all.
+            // 保存済みの背景を特定できないピクセルを描かず、前のフレームを保つ。
+            // 一度そこを塗ると次のフレームでも同じ理由で失敗し、一時的な
+            // X11 エラーだけでセッション中ずっとしきい値表示になってしまう。
+            // 失敗が続いたときだけ明示的に合成を無効にし、そのフレームからしきい値で切ったタイルを描く。
             None if !backdrop.note_unbacked_frame() => {
                 return Ok(X11PaintOutcome::Deferred);
             }
@@ -2436,6 +2875,15 @@ fn paint_x11_tiles(
     // literal black. Shaping first means the frontier briefly exposes zero
     // backing server-side, but both requests travel in one batch ahead of a
     // single flush, so no frame with the bare frontier is ever presented.
+    // 段階 C。
+    // 新しい表示領域を設定してから、その中に転送する。
+    // 以前は逆順だったが、ウィンドウへの出力は現在の表示領域に切り抜かれる。
+    // 先に転送すると、新しい形状で増える縁のピクセルは捨てられ、
+    // 後から領域を広げた部分にはゼロで埋まった描画先が現れる。
+    // ARGB ではゼロが透明で目立たないが、背景の読み戻しがその縁を黒とみなし、影が硬い黒い輪になる。
+    // 24 ビットのウィンドウではそのまま黒く見える。
+    // 形状を先に設定すると一瞬ゼロの領域がサーバー側に生じるものの、両要求を
+    // まとめて 1 回でフラッシュするので、縁を描く前のフレームは表示されない。
     let shape_cookie = conn.shape_rectangles(
         SO::SET,
         SK::BOUNDING,
@@ -2461,6 +2909,10 @@ fn paint_x11_tiles(
 
     // Phase D — upload. A composited buffer covers the whole tile rect; pixels
     // outside the shape are the backdrop copied back and are never displayed.
+    // 段階 D。
+    // タイルを転送する。
+    // 合成済みバッファーはタイル矩形の全体を覆うが、形状外に
+    // はコピーした背景が入るだけで、そこは表示されない。
     for (bounds, bgra) in payloads {
         let cookie = conn.put_image(
             ImageFormat::Z_PIXMAP,
@@ -2486,6 +2938,12 @@ fn paint_x11_tiles(
     // clearing paint (no tiles) records an empty frame, which vacates the frame
     // that was on screen without discarding its save-unders: the trail it left
     // is still there until its owners repaint it.
+    // 段階 E。
+    // フラッシュの成功後に、実際に表示した範囲を記録する。
+    // 矩形は設定した領域そのものなので、自分の描画が残っている場所を正しく追跡できる。
+    // 消去時（タイルがない場合）は空のフレームを記録する。
+    // 前のフレームは画面から外れるが、その残像は所有ウィンドウが
+    // 再描画するまで残るため、保存していた背景は捨てない。
     if compositing_available && backdrop.enabled() && (composited || tiles.is_empty()) {
         backdrop.record_frame(Instant::now(), visible_shape, saved);
     }
@@ -2503,6 +2961,16 @@ fn paint_x11_tiles(
 /// `backdrop` is a tile-sized row-major BGRX buffer as XGetImage returns it for
 /// the root. Returns `None` when it does not match the tile so callers fail
 /// closed onto the alpha-cutoff path rather than uploading a guess.
+///
+/// 乗算済みのカーソルタイルとその下の実際の背景をソフトウェアで合成する。
+/// コンポジターのないサーバーはアルファを合成しないため、ここで背景と混ぜて不透明なピクセルを送る。
+/// XShape の 1 ビットの表示・非表示だけに丸めず、半透明の光彩と滑らかな縁を残せる。
+/// 表示領域はコンポジター経由と同じく α≠0 の連続区間。
+/// 境界付近は α≈0 で合成結果が背景とほぼ同じになるため、1 ビットの輪郭は見えない。
+///
+/// backdrop は、ルートに対する XGetImage が返すタイル大の行優先 BGRX バッファー。
+/// タイルと一致しなければ None を返すので、呼び出し元は内容を
+/// 推測して転送せず、アルファのしきい値を使う経路に切り替えられる。
 #[cfg(target_os = "linux")]
 fn composited_bgra_and_visible_shape(
     pm: &tiny_skia::Pixmap,
@@ -2530,6 +2998,8 @@ fn composited_bgra_and_visible_shape(
             let inverse = 255 - u32::from(alpha);
             // Premultiplied source over an opaque backdrop; the result is
             // opaque, so alpha carries no information the server has to blend.
+            // 乗算済みの前景を不透明な背景の上に合成する。
+            // 結果も不透明なので、サーバー側でアルファを使ってさらに合成する必要はない。
             let over = |source: u8, back: u8| {
                 source.saturating_add(((u32::from(back) * inverse + 127) / 255) as u8)
             };
@@ -2590,6 +3060,8 @@ fn bgra_and_visible_shape(
                 // translucent bloom without a compositor. Drop low-alpha
                 // bloom pixels, then make retained premultiplied pixels opaque
                 // so they do not appear as a dark disk on bare X11.
+                // コンポジターがないと XShape は表示・非表示の二値しか扱えず、半透明の光彩は再現できない。
+                // 低アルファの光彩を除き、残る乗算済みピクセルを不透明に変換して、素の X11 で暗い円に見えるのを防ぐ。
                 alpha >= NONCOMPOSITED_ALPHA_CUTOFF
             };
 
@@ -3339,6 +3811,10 @@ mod tests {
         // BadMatch. That only means the z-order nudge missed — it must not
         // kill the overlay (it used to: the first PinAbove under xfwm4
         // silently disabled the cursor for the daemon's lifetime).
+        // 祖先の特定から並べ替えまでの間に、ウィンドウマネージャーが
+        // 兄弟ウィンドウをフレームの下に移すと、サーバーは BadMatch を返す。
+        // このとき失敗したのは重なり順の調整だけなので、オーバーレイまで止めてはならない。
+        // 従来は xfwm4 上で最初の PinAbove によって、デーモンが終了するまでカーソルが消えていた。
         let error = x11rb::protocol::Event::Error(x11rb::x11_utils::X11Error {
             error_kind: x11rb::protocol::ErrorKind::Match,
             error_code: 8,
@@ -3357,6 +3833,8 @@ mod tests {
     fn overlay_badmatch_remains_fatal() {
         // A Match error naming the overlay window itself is not a stale
         // sibling — something is structurally wrong with our own window.
+        // Match エラーがオーバーレイのウィンドウ自体を示すなら、兄弟ウィンドウの
+        // 消滅では説明できず、自分のウィンドウ側に構造上の問題がある。
         let error = x11rb::protocol::Event::Error(x11rb::x11_utils::X11Error {
             error_kind: x11rb::protocol::ErrorKind::Match,
             error_code: 8,
@@ -3400,6 +3878,9 @@ mod tests {
     // The idle-park contract now applies to reduced-motion sessions: with the
     // float bob active (the default), a visible cursor keeps ticking so it
     // levitates at rest, and only a hidden or reduced-motion cursor parks.
+    // アイドル時に描画を休止する条件は、動きを減らす設定のセッションに適用される。
+    // 既定で有効な浮遊運動を使うと、表示中のカーソルは静止時も
+    // 浮き続けるよう更新され、非表示または動きを減らしたカーソルだけが休止する。
     #[test]
     fn resting_visible_cursor_only_requires_cheap_z_order_ticks() {
         let mut map = default_render_map();
@@ -3421,9 +3902,11 @@ mod tests {
 
         // Default reduced_motion (auto) floats, so frames keep flowing while
         // the cursor is visible…
+        // 既定の reduced_motion（auto）では浮遊運動が働くので、カーソルが見える間はフレームが更新される。
         assert!(render_map_needs_frame_tick(&map));
 
         // …and stop once the idle fade has fully hidden it.
+        // アイドル時のフェードで完全に見えなくなると、フレーム更新が止まる。
         let cursor = map.cursors.get_mut("default").unwrap();
         cursor.core.idle_alpha = 0.0;
         assert!(!render_map_needs_frame_tick(&map));
@@ -3456,6 +3939,8 @@ mod tests {
         assert!(arrived.is_empty());
         // The production render gate includes `had_msg`, so disabling paints
         // one final transparent frame before both scheduler paths park.
+        // 本番の描画条件には had_msg が含まれる。
+        // そのため無効化時は、どちらのスケジューリング経路も休止する前に、最後に透明なフレームを 1 枚描く。
         assert!(had_msg);
         assert!(!map.cursors["default"].core.visible);
         assert!(!render_map_needs_frame_tick(&map));
@@ -3480,6 +3965,8 @@ mod tests {
         let cursor = map.cursors.get_mut("default").unwrap();
         // The public animate path seeds a newly created cursor near its target
         // before sending MoveTo; mirror that valid on-screen starting state.
+        // 公開のアニメーション経路は MoveTo を送る前に、新しく作ったカーソルを目的地付近に置く。
+        // その有効な画面内の開始状態をテストでも再現する。
         cursor.core.pos = (100.0, 100.0);
         cursor.core.motion.idle_hide_ms = 500.0;
         cursor.core.visual.reduced_motion = cursor_overlay::ReducedMotion::On;
@@ -3526,6 +4013,9 @@ mod tests {
         // Model five command-channel wakeups at 100 ms intervals. The parked
         // elapsed time must advance all existing cursors before each unrelated
         // command is applied.
+        // コマンドチャネルによって 100 ms 間隔で 5 回起きる状況を再現する。
+        // 関係のないコマンドが適用されるたびに、その前の休止中の
+        // 経過時間を既存の全カーソルに反映する必要がある。
         for _ in 0..5 {
             let (arrived, had_msg) = process_render_wake(
                 &mut map,
@@ -3565,6 +4055,8 @@ mod tests {
 
         // Model a command arriving after recv_timeout returned Timeout but
         // before the render loop's try_recv drain.
+        // recv_timeout が Timeout を返した後、描画ループが try_recv で
+        // キューを読み切る前にコマンドが届く状況を再現する。
         let (tx, rx) = std::sync::mpsc::channel();
         tx.send(OverlayMsg::Cmd(KeyedOverlayCommand {
             key: "other".to_owned(),
@@ -3623,6 +4115,8 @@ mod tests {
             let old_path_len = cursor.core.path.as_ref().unwrap().length.max(1.0);
             // The old path would finish on the next 16 ms tick if active-frame
             // wakes were globally changed to tick before applying commands.
+            // 描画中に起きる全経路を「先に時間を進めてからコマンドを適用」に
+            // 変えると、以前の経路が次の 16 ms の更新で完了してしまう。
             cursor.core.dist = old_path_len - 0.001;
         }
 
@@ -3658,6 +4152,8 @@ mod tests {
 
             // Cheap 80 ms z-order heartbeats advance the idle clock without
             // requesting expensive frame paints during the opaque delay.
+            // 重なり順を保つための軽い 80 ms 間隔の更新でアイドル時計を進める。
+            // 不透明表示の待機期間には、重いフレーム描画を要求しない。
             for _ in 0..6 {
                 cursor.tick(0.08);
                 assert!(!cursor.needs_frame_tick());
@@ -3667,6 +4163,8 @@ mod tests {
 
         // Shorten the final maintenance wait to the exact fade deadline rather
         // than overshooting by another 80 ms and jumping the first alpha frame.
+        // 最後の保守用待機をフェード開始時刻にちょうど合うよう短縮する。
+        // さらに 80 ms 過ぎてから目に見えて透明度が変わった最初のフレームを描くのを防ぐ。
         let deadline_wait = render_map_idle_wait_interval(&map).unwrap();
         assert!(deadline_wait >= Duration::from_millis(19));
         assert!(deadline_wait <= Duration::from_millis(21));
@@ -3844,6 +4342,10 @@ mod tests {
 
     /// Golden for the documented fallback: whenever the real backdrop cannot be
     /// read (or a compositor is present), tiles still paint exactly like this.
+    ///
+    /// 仕様にある代替表示の期待値。
+    /// 実際の背景を読み出せない場合、またはコンポジターがある場合
+    /// も、タイルがここに示すとおりに描画されることを確認する。
     #[test]
     fn compositorless_shape_drops_bloom_and_unpremultiplies_visible_pixels() {
         let mut pixmap = tiny_skia::Pixmap::new(4, 1).unwrap();
@@ -3865,8 +4367,11 @@ mod tests {
     }
 
     // ── Save-unders / software compositing ───────────────────────────────
+    // 背景の保存とソフトウェア合成
 
     /// 4×1 premultiplied cursor strip with alphas 0 / 64 / 180 / 255.
+    ///
+    /// アルファが順に 0、64、180、255 の乗算済みカーソル画像を、4×1 の帯で表す。
     fn composite_test_pixmap() -> tiny_skia::Pixmap {
         let mut pixmap = tiny_skia::Pixmap::new(4, 1).unwrap();
         pixmap.data_mut().copy_from_slice(&[
@@ -3875,10 +4380,14 @@ mod tests {
             180, 90, 45, 180, // translucent body
             200, 100, 50, 255, // opaque core
         ]);
+        // 上の 4 ピクセルは順に、透明、薄い光彩、半透明の本体、不透明な中心。
         pixmap
     }
 
     /// Matching BGRX root read: four distinct opaque desktop pixels.
+    ///
+    /// 対応するルートからの BGRX 読み出し。
+    /// デスクトップ上の色の異なる不透明な 4 ピクセル。
     fn composite_test_backdrop() -> Vec<u8> {
         vec![
             10, 20, 30, 255, //
@@ -3918,6 +4427,7 @@ mod tests {
         assert_eq!(&bgra[8..12], &[66, 114, 206, 255]);
         assert_eq!(&bgra[12..16], &[50, 100, 200, 255]);
         // Every uploaded pixel is opaque: the server has nothing left to blend.
+        // 転送する全ピクセルが不透明なので、サーバー側に合成すべきものは残らない。
         assert!(bgra.chunks_exact(4).all(|pixel| pixel[3] == 255));
     }
 
@@ -3941,6 +4451,7 @@ mod tests {
         assert_ne!(&over_white[4..8], &over_black[4..8]);
         assert_ne!(&over_white[8..12], &over_black[8..12]);
         // The opaque core hides whatever is beneath it.
+        // 不透明な中心部は下にあるものを完全に覆う。
         assert_eq!(&over_white[12..16], &over_black[12..16]);
     }
 
@@ -3953,12 +4464,15 @@ mod tests {
         let (bgra, shape) = composited_bgra_and_visible_shape(&pixmap, &backdrop).unwrap();
 
         // The alpha=64 bloom pixel sits at x=1: the cutoff path shapes it away.
+        // アルファ 64 の光彩は x=1 にある。
+        // しきい値を使う経路では表示領域から除かれる。
         assert!(cutoff_shape.iter().all(|rect| rect.x > 1));
         assert!(shape
             .iter()
             .any(|rect| rect.x <= 1 && i32::from(rect.x) + i32::from(rect.width) > 1));
         // ...and its colour lands strictly between the backdrop and the
         // unpremultiplied source instead of being forced to either end.
+        // 合成後の色は、背景色とアルファを乗算する前の元の色の間にあり、どちらの端の値にも固定されない。
         let unpremultiplied = [8u32 * 255 / 64, 16 * 255 / 64, 32 * 255 / 64];
         for (channel, source) in unpremultiplied.iter().enumerate() {
             let out = u32::from(bgra[4 + channel]);
@@ -3997,6 +4511,9 @@ mod tests {
 
     /// A save-under as the paint path records one: the desktop that was under
     /// the rect, and the pixels the overlay put on top of it.
+    ///
+    /// 描画経路と同じ形で背景を保存する。
+    /// 矩形の下にあったデスクトップと、オーバーレイがその上に置いたピクセルを組にする。
     fn saved_backdrop(
         bounds: X11TileBounds,
         under: Vec<u8>,
@@ -4023,6 +4540,8 @@ mod tests {
 
         // 0xAA is what the overlay uploaded, so a root read that still returns
         // it is our own paint rather than desktop.
+        // 0xAA はオーバーレイが転送した値なので、ルートから今も同じ値が
+        // 戻れば、そこにはデスクトップでなく自分の描画結果が残っている。
         let out = cache.resolve_backdrop(now, tile, &[0xAA; 16]).unwrap();
 
         assert_eq!(&out[0..8], &desktop[0..8]);
@@ -4043,6 +4562,8 @@ mod tests {
         // The owner answered its Expose: the first pixel no longer holds what
         // we uploaded, so the live read is the truth and the stale save-under
         // must not be served.
+        // 所有ウィンドウが Expose に応じて描き直した。
+        // 先頭のピクセルが転送値と異なるので、読み戻した値が正しく、古い背景を返してはならない。
         let mut live = vec![0xAAu8; 16];
         live[0..4].copy_from_slice(&[0x77, 0x77, 0x77, 0xFF]);
         let out = cache.resolve_backdrop(now, tile, &live).unwrap();
@@ -4055,6 +4576,11 @@ mod tests {
     /// our own footprint (xorgxrdp + ARGB32 overlay), the mismatch must serve
     /// the save-under, not adopt the unreadable black — compositing each frame
     /// over the last otherwise drives a translucent shadow to solid black.
+    ///
+    /// 光彩の回帰テスト。
+    /// xorgxrdp と ARGB32 オーバーレイの組み合わせのように、自分の表示領域をルートから
+    /// 読むと黒になるサーバーでは、転送値と一致しなくても黒を採用せず保存した背景を返す。
+    /// 前の絵に重ねて合成し続けると半透明の影が真っ黒になってしまう。
     #[test]
     fn untrusted_readback_serves_the_save_under_on_mismatch() {
         let tile = tile_bounds(0, 0, 4, 1);
@@ -4068,12 +4594,15 @@ mod tests {
         );
 
         // Live read is black where we painted — unreadable, not repainted.
+        // 自分で描画した場所を今読むと黒になる。
+        // 再描画されたのではなく読み出せない。
         let mut live = vec![0xAAu8; 16];
         live[0..8].fill(0x00);
         let out = cache.resolve_backdrop(now, tile, &live).unwrap();
 
         // Both painted pixels come from the save-under; the unpainted rest of
         // the tile keeps the live read.
+        // 描画済みの 2 ピクセルには保存した背景を使い、タイルの未描画部分では読み戻した値をそのまま使う。
         assert_eq!(&out[0..8], &[0x11; 8]);
         assert_eq!(&out[8..16], &[0xAA; 8]);
     }
@@ -4084,6 +4613,7 @@ mod tests {
         let mut cache = X11BackdropCache::default();
         let now = Instant::now();
         // The overlay uploads alpha=255; a depth-24 root read pads with zero.
+        // オーバーレイはアルファ 255 を転送するが、色深度 24 のルートを読むとパディングには 0 が入る。
         let uploaded: Vec<u8> = (0..4).flat_map(|_| [0x20, 0x30, 0x40, 0xFF]).collect();
         let live: Vec<u8> = (0..4).flat_map(|_| [0x20, 0x30, 0x40, 0x00]).collect();
         cache.record_frame(
@@ -4106,6 +4636,8 @@ mod tests {
         let now = Instant::now();
 
         // Frame 1: empty cache, the whole tile is read live.
+        // 1 フレーム目。
+        // キャッシュが空なので、タイル全体をルートから直接読む。
         let desktop: Vec<u8> = (1u8..17).collect();
         assert_eq!(
             cache.resolve_backdrop(now, first, &desktop).unwrap(),
@@ -4119,14 +4651,20 @@ mod tests {
 
         // Frame 2: the shifted tile. 0xAA marks everything the root read would
         // hand back, including our own frame-1 pixels.
+        // 2 フレーム目はタイルがずれている。
+        // 0xAA はルートが返す領域全体を表し、1 フレーム目に自分が描いたピクセルも含む。
         let out = cache.resolve_backdrop(now, second, &[0xAA; 16]).unwrap();
 
         // x=2 was inside frame 1's shape and still holds our pixels → served
         // from the save-under.
+        // x=2 は 1 フレーム目の表示領域内で、まだ自分のピクセルが残っている。
+        // そのため保存済みの背景を使う。
         assert_eq!(&out[0..4], &desktop[8..12]);
         // x=3 was inside frame 1's tile but outside its shape → read live.
+        // x=3 は 1 フレーム目のタイル内でも表示領域の外だったので、ルートから読み出した値を使う。
         assert_eq!(&out[4..8], &[0xAA; 4]);
         // x=4,5 are the newly exposed band → read live.
+        // x=4 と x=5 は新しく露出した帯なので、ルートから読み出した値を使う。
         assert_eq!(&out[8..16], &[0xAA; 8]);
     }
 
@@ -4180,6 +4718,9 @@ mod tests {
         // The cursor rests for five seconds, then moves. The old frame's pixels
         // were vacated just now, so the window under them has not repainted yet
         // and the save-under has to survive the next few frames.
+        // カーソルは 5 秒間静止した後に動く。
+        // 前のフレームが占めた場所は今空いたばかりで、背後のウィンドウは
+        // まだ再描画していないため、その後数フレームは背景の記録を残す必要がある。
         let moved = start + Duration::from_secs(5);
         for step in 0..3 {
             cache.record_frame(
@@ -4214,6 +4755,8 @@ mod tests {
 
         // Nothing painted for a long while, so nothing pruned either: expiry is
         // applied where the save-unders are consumed.
+        // 長時間何も描かれなかったので、その間は古い記録の削除も行われていない。
+        // 背景の有効期限は参照する場所で判定する。
         let later = start + X11_BACKDROP_RETENTION + Duration::from_secs(1);
         assert_eq!(
             cache.resolve_backdrop(later, tile, &[0xAA; 16]).unwrap(),
@@ -4255,6 +4798,7 @@ mod tests {
         );
         // The cursor faded out: the tile is cleared, but the trail it leaves is
         // still on screen until its owner repaints it.
+        // カーソルがフェードして消え、タイルを空にしても、残像は所有ウィンドウが再描画するまで画面に残る。
         cache.record_frame(start + Duration::from_millis(16), Vec::new(), Vec::new());
 
         let out = cache
@@ -4316,6 +4860,8 @@ mod tests {
 
         // The save-unders are gone and painting is suppressed, so no root read
         // can happen while our own pixels are still on screen.
+        // 保存した背景をすべて破棄し、描画も止めている。
+        // 自分のピクセルが画面に残っている間はルートを読み出さない。
         assert!(cache.frames.is_empty());
         assert!(cache.resyncing(start));
         assert!(cache.take_resync_blanking());
@@ -4323,6 +4869,7 @@ mod tests {
         assert!(cache.resyncing(start + X11_BACKDROP_RESYNC_GRACE - Duration::from_millis(1)));
         assert!(!cache.resyncing(start + X11_BACKDROP_RESYNC_GRACE));
         // The next resync blanks again.
+        // 次の再同期では改めて表示領域を空にする。
         cache.resync(start + X11_BACKDROP_RESYNC_GRACE);
         assert!(cache.take_resync_blanking());
     }
@@ -4337,6 +4884,8 @@ mod tests {
         }
         // A frame that composites clears the streak, so a one-off X11 error
         // cannot cost the session its translucency.
+        // 合成に成功したフレームで連続失敗回数をリセットするので、
+        // 一度の X11 エラーでセッション中の半透明表示を失わない。
         cache.note_composited_frame();
         for _ in 1..X11_BACKDROP_UNBACKED_FRAME_LIMIT {
             assert!(!cache.note_unbacked_frame());
@@ -4357,6 +4906,7 @@ mod tests {
         assert!(cache.enabled());
 
         // A fast frame clears the streak.
+        // 速く読み出せたフレームで連続時間超過の回数をリセットする。
         cache.note_read_duration(Duration::from_millis(1));
         cache.note_read_duration(over_budget);
         cache.note_read_duration(over_budget);
@@ -4396,6 +4946,8 @@ mod tests {
     #[test]
     fn cropping_a_tile_buffer_keeps_row_order() {
         // 3×3 tile, one distinct byte quad per pixel.
+        // 3×3 のタイル。
+        // 各ピクセルをそれぞれ異なる 4 バイトで表す。
         let tile: Vec<u8> = (0u8..9)
             .flat_map(|index| [index, index, index, 255])
             .collect();
@@ -4417,9 +4969,20 @@ mod tests {
     // a configurable delay. The invariant every frame asserts is the one the
     // whole design exists for — the backdrop we composite over is the real
     // desktop, never our own previous frame.
+    // フレームバッファーのモデル
+    //
+    // 背景保存の処理は、自分の描いたピクセルもルートの読み戻しに実際に含まれる画面を前提にしている。
+    // このテストは描画を画面に書き、そこから値を読み、背後の
+    // ウィンドウが指定の遅延後に Expose に応答する様子をモデル化する。
+    // どのフレームでも、合成に使う背景が実際のデスクトップであり、
+    // 自分で描いた以前のフレームが混ざらないことを確かめる。
 
     /// 8×1 premultiplied cursor strip: transparent edges, a translucent bloom
     /// and an opaque core, i.e. every alpha class the shape has to handle.
+    ///
+    /// 乗算済みカーソル画像を 8×1 の帯にしたもの。
+    /// 両端は透明で、半透明の光彩と不透明な中心部を含む。
+    /// 形状が扱うすべてのアルファの種類を検証できる。
     fn strip_cursor_pixmap() -> tiny_skia::Pixmap {
         let mut pixmap = tiny_skia::Pixmap::new(8, 1).unwrap();
         let alphas = [0u8, 40, 120, 255, 255, 120, 40, 0];
@@ -4439,12 +5002,20 @@ mod tests {
     struct ScreenModel {
         /// What the windows underneath would draw: the answer every composited
         /// backdrop has to reproduce.
+        ///
+        /// 背後のウィンドウが本来描く内容。
+        /// どのフレームの背景を復元しても、この結果に一致する必要がある。
         desktop: Vec<u8>,
         /// What a root read actually returns, including our own paint.
+        ///
+        /// 自分が描いたピクセルも含め、ルートから実際に読める内容。
         screen: Vec<u8>,
         painted_at: Vec<Option<usize>>,
         /// Frames a vacated pixel takes to be repainted by its owner; `None`
         /// models a client that never answers its Expose at all.
+        ///
+        /// カーソルが離れたピクセルを所有ウィンドウが描き直すまでのフレーム数。
+        /// None は Expose にまったく応答しないクライアントを表す。
         repaint_delay: Option<usize>,
     }
 
@@ -4471,6 +5042,10 @@ mod tests {
 
         /// Redraw part of the desktop. Pixels the overlay is currently covering
         /// keep our paint: the server clips their owner away from them.
+        ///
+        /// デスクトップの一部を描き直す。
+        /// 現在オーバーレイに覆われているピクセルは所有ウィンドウの
+        /// 描画領域からサーバーが除くので、オーバーレイが描いた値のまま残る。
         fn redraw_desktop(&mut self, range: std::ops::Range<usize>, tint: u8) {
             for pixel in range {
                 let at = pixel * 4;
@@ -4493,6 +5068,8 @@ mod tests {
                     let at = (x + col) * 4;
                     // The server keeps our colour bytes; a depth-24 root read
                     // pads the fourth byte with zero rather than our 255.
+                    // サーバーは転送した色のバイトを保持するが、色深度 24 の
+                    // ルートでは第 4 バイトが 255 ではなく 0 で埋まる。
                     self.screen[at..at + 3].copy_from_slice(&bgra[col * 4..col * 4 + 3]);
                     self.screen[at + 3] = 0;
                     self.painted_at[x + col] = Some(frame);
@@ -4517,6 +5094,9 @@ mod tests {
 
     /// Drive the real cache and the real compositing helper across `path`,
     /// asserting on every frame that the backdrop resolves to the true desktop.
+    ///
+    /// 実際のキャッシュと合成用関数を使って path に沿って描画し、
+    /// 各フレームで復元した背景が本来のデスクトップに一致することを確かめる。
     fn run_screen_model(model: &mut ScreenModel, path: &[usize], redraw: Option<(usize, u8)>) {
         let pixmap = strip_cursor_pixmap();
         let start = Instant::now();
@@ -4566,6 +5146,9 @@ mod tests {
 
     /// One pass right and back again, so every frame's tile overlaps the trail
     /// the previous frames left behind.
+    ///
+    /// 一度右へ移動してから戻る。
+    /// どのフレームのタイルも、それまでのフレームが残した軌跡と重なる。
     fn sweep_path(limit: usize) -> Vec<usize> {
         (0..=limit).chain((0..limit).rev()).collect()
     }
@@ -4583,6 +5166,9 @@ mod tests {
         // The 200 ms-style timing guess is exactly what this case used to
         // break: nothing under the trail is ever repainted, so every vacated
         // pixel still holds our own paint when it is read back.
+        // 従来の「200 ms 程度で描き直される」という仮定を破る例。
+        // 軌跡の下のウィンドウは一度も再描画しないので、カーソルが離れた
+        // ピクセルを読み直しても、常に自分が以前描いた値が残っている。
         let mut model = ScreenModel::new(64, None);
         run_screen_model(&mut model, &sweep_path(12), None);
     }
@@ -4592,6 +5178,8 @@ mod tests {
         // The trail is repainted quickly and then its owner draws something
         // else there. Returning over it must show the new content, not the
         // save-under captured on the way out.
+        // 軌跡の下はすぐに再描画され、その後所有ウィンドウがそこに別の内容を描く。
+        // カーソルが戻ってきたら、往路で保存した背景ではなく更新後の内容を表示する必要がある。
         let mut model = ScreenModel::new(64, Some(1));
         run_screen_model(&mut model, &sweep_path(12), Some((13, 0x5A)));
     }

@@ -33,6 +33,9 @@ class ManagedAgentReplayOutageTest {
     // replay-driven dispatch would defer the Turn once per client retry,
     // spend the whole pre-admission budget inside one outage, and terminally
     // fail a Turn whose client kept reading 202s.
+    // Harness 障害時の再送契約。記録済みの送信については、クライアントが何度再試行しても再ディスパッチ
+    // せず、記録した 202 を返す。再送のたびにディスパッチすると同じ障害中にターンを何度も延期し、
+    // クライアントには 202 を返し続けながら受付前の回数を使い切って最終失敗にしてしまう。
     @Test
     void defersWithoutBurningBudgetWhileTheHarnessIsDisabled() {
         JdbcDataSource source = new JdbcDataSource();
@@ -57,6 +60,7 @@ class ManagedAgentReplayOutageTest {
                 List.of(Map.of("type", "text", "text", "hold"));
         // The recorded create and submit stand in for the 202s whose
         // responses the outage hid from the client.
+        // 記録した作成と送信は、障害によりクライアントが 202 の応答を受け取れなかった場合を表す。
         Admission session = store.insertSessionCommand(tenant,
                 "CREATE_SESSION", "outage-create", "digest-create",
                 "qwen-code", null, null, List.of(), null);
@@ -76,11 +80,14 @@ class ManagedAgentReplayOutageTest {
         }
 
         // No replay re-dispatched while the Harness was down...
+        // Harness の停止中、再送による再ディスパッチは一度も発生しなかった。
         verify(coordinator, never()).dispatch(anyString(), anyString(),
                 anyString());
         // ...so the Turn never deferred, never spent its pre-admission
         // budget, and stays parked where the availability-gated sweep can
         // re-offer it once the Harness returns.
+        // このためターンは延期で受付前の回数を消費せず、Harness が戻れば可用性を確認する走査が再び処理
+        // 対象にできる位置にとどまる。
         TurnRecord row = store.findTurn(tenant, session.sessionId(),
                 turn.turnId()).orElseThrow();
         assertThat(row.status()).isEqualTo("ACCEPTED");

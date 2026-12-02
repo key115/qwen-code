@@ -1,4 +1,6 @@
 //! Parity check for `right_click` text format + validation guards.
+//!
+//! `right_click` のテキスト形式と入力検証を参照実装と照合する。
 
 use std::io::{Read, Write};
 use std::time::{Duration, Instant};
@@ -67,6 +69,7 @@ fn main() {
         .unwrap();
 
     // 1. Missing target.
+    // 1. 対象を省略する。
     let r1 = req(
         &mut pipe,
         &format!(
@@ -79,6 +82,7 @@ fn main() {
     println!("Missing-target err OK");
 
     // 2. Partial xy.
+    // 2. x、y の片方だけを指定する。
     let r2 = req(
         &mut pipe,
         &format!(
@@ -90,6 +94,7 @@ fn main() {
     println!("Partial-xy err OK");
 
     // 3. Both modes.
+    // 3. 二つのモードを両方指定する。
     let r3 = req(
         &mut pipe,
         &format!(
@@ -101,6 +106,7 @@ fn main() {
     println!("Both-modes err OK");
 
     // 4. element_index without window_id.
+    // 4. window_id を伴わない element_index を指定する。
     let r4 = req(
         &mut pipe,
         &format!(
@@ -112,6 +118,7 @@ fn main() {
     println!("Element-without-window err OK");
 
     // 5. Real pixel right-click.
+    // 5. ピクセル座標で実際に右クリックする。
     let rc = format!(
         r#"{{"method":"call","name":"right_click","args":{{"pid":{pid},"window_id":{wid},"x":300,"y":300}}}}"#
     );

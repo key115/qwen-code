@@ -13,8 +13,11 @@ import { type ColorsTheme, Theme } from './theme.js';
 const shadesOfPurpleColors: ColorsTheme = {
   type: 'dark',
   // Required colors for ColorsTheme interface
+  //
+  // 日本語
+  // ColorsTheme インターフェースで必須の色。
   Background: '#2d2b57', // Main background
-  Foreground: '#e3dfff', // Default text color (hljs, hljs-subst)
+  Foreground: '#e3dfff', // Default text color (hljs, hljs-subst)（テキストの既定色（hljs、hljs-subst）。）
   LightBlue: '#847ace', // Light blue/purple accent
   AccentBlue: '#a599e9', // Borders, secondary blue
   AccentPurple: '#ac65ff', // Comments (main purple)
@@ -26,12 +29,15 @@ const shadesOfPurpleColors: ColorsTheme = {
   AccentRedDim: '#8B3A4A',
   DiffAdded: '#383E45',
   DiffRemoved: '#572244',
-  Comment: '#B362FF', // Comment color (same as AccentPurple)
+  Comment: '#B362FF', // Comment color (same as AccentPurple)（コメントの色（AccentPurple と同じ）。）
   Gray: '#726c86', // Gray color
   GradientColors: ['#4d21fc', '#847ace', '#ff628c'],
 };
 
 // Additional colors from CSS that don't fit in the ColorsTheme interface
+//
+// 日本語
+// ColorsTheme インターフェースに収まらない、CSS 由来の追加色。
 const additionalColors = {
   AccentYellowAlt: '#f8d000', // Attr yellow (slightly different)
   AccentOrange: '#fb9e00', // Keywords, built_in, meta
@@ -100,6 +106,9 @@ export const ShadesOfPurple = new Theme(
     },
 
     // Strings and related elements (all green)
+    //
+    // 日本語
+    // 文字列と関連要素はすべて緑。
     'hljs-string': {
       color: shadesOfPurpleColors.AccentGreen,
     },
@@ -182,6 +191,9 @@ export const ShadesOfPurple = new Theme(
     },
 
     // Additional elements that might be needed
+    //
+    // 日本語
+    // 必要に応じて使う追加の要素。
     'hljs-type': {
       color: shadesOfPurpleColors.AccentYellow,
       fontWeight: 'normal',
@@ -230,6 +242,9 @@ export const ShadesOfPurple = new Theme(
     },
 
     // Punctuation (if supported by the parser)
+    //
+    // 日本語
+    // 句読記号（パーサーが対応する場合）。
     'hljs-punctuation': {
       color: shadesOfPurpleColors.Gray,
     },
@@ -322,6 +337,9 @@ export const ShadesOfPurple = new Theme(
     },
 
     // Line highlighting (if line numbers are enabled)
+    //
+    // 日本語
+    // 行番号が有効な場合の行の強調表示。
     'hljs.hljs-line-numbers': {
       borderRight: `1px solid ${shadesOfPurpleColors.Gray}`,
     },

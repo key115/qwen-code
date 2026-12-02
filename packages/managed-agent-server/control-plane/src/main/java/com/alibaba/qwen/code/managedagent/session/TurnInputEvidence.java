@@ -15,6 +15,11 @@ import java.util.Optional;
  * Harness answered. The Session journal decides it: the prompt's
  * {@code submitInput} commit completes it, and a journal that no writer can
  * extend any more without that commit fails it with its Turn's code.
+ *
+ * D7-2。送信に対して Harness から応答がないまま Turn が失敗したとき、Turn 入力を保留する。
+ * 結果は Session ジャーナルで判定する。プロンプトの submitInput のコミットがあれば完了、
+ * そのコミットがなく、以後どの書き込み主体もジャーナルを延長できなければ、その Turn のコードで
+ * 失敗とする。
  */
 @Component
 public class TurnInputEvidence implements AcceptanceEvidence {

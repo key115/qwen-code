@@ -27,6 +27,10 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * Hook admission checks once keys, occurrence ordinals and catalog pins through indexed
  * projections, on H2 in MySQL mode; ManagedAgentMySqlIT runs the same current admission contracts
  * on MySQL.
+ *
+ * H2 の MySQL モードで、Hook の受付がインデックス付き投影を通して once キー、各発生の通し番号、
+ * カタログの固定値を確認する。同じ現行の受付契約を MySQL 上で検証するのは ManagedAgentMySqlIT
+ * である。
  */
 class ManagedHookAdmissionIndexTest {
     private static final String TENANT = "tenant-hook-index";
@@ -40,6 +44,8 @@ class ManagedHookAdmissionIndexTest {
                         dataSource, TENANT, WORKSPACE, UUID.randomUUID().toString());
         // Equal modulo 4: both are ordinal 1 of their occurrence, beside a
         // committed sibling, and both consume a once key.
+        // 4 で割った余りが等しい。どちらもそれぞれの発生における通し番号が 1 で、すでにコミット済みの
+        // 兄弟があり、once キーを 1 つ消費する。
         HookAdmissionHistory.Admission early = history.admitUntil(10);
         HookAdmissionHistory.Admission late = history.admitUntil(402);
         assertThat(early.history()).isEqualTo(9);
@@ -65,11 +71,14 @@ class ManagedHookAdmissionIndexTest {
         int committed = revisions(jdbc, sessionId);
 
         // The oldest once key, not only a recent one, is still consumed.
+        // 最近の once キーだけでなく、最も古い once キーも使用済みのままである。
         ObjectNode once = history.execution(1000);
         once.put("onceKey", "once-1");
         assertRefused(history, "reuse-once", once, "onceKey");
         // Ordinal 2 of the first occurrence is taken; its next one is not
         // when it keeps the occurrence's registration, event and plan.
+        // 最初の発生の通し番号 2 は使用済みだが、同じ登録、イベント、計画のままであれば、次の通し番号は
+        // 空いている。
         ObjectNode ordinal = history.execution(1000);
         ordinal.put("occurrenceId", "occurrence-0").put("ordinal", 2);
         assertRefused(history, "reuse-ordinal", ordinal, "unique ordinals");
@@ -77,6 +86,7 @@ class ManagedHookAdmissionIndexTest {
         moved.put("occurrenceId", "occurrence-0").put("ordinal", 9).put("eventName", "AfterTool");
         assertRefused(history, "moved-event", moved, "unique ordinals");
         // A plan that exists, but is not the occurrence's.
+        // 存在はするが、この発生に属さない計画。
         byte[] other = "{\"hooks\":[]}".getBytes(StandardCharsets.UTF_8);
         CommitResource plan =
                 new CommitResource(
@@ -104,6 +114,7 @@ class ManagedHookAdmissionIndexTest {
 
         // After a catalog replacement, new occurrences bind to the new
         // registration while an existing occurrence keeps its own.
+        // カタログを置き換えると、新たな発生は新しい登録に結び付き、既存の発生は元の登録を保持する。
         ObjectNode replaced = history.replaceCatalog("registration-2", "catalog-2");
         committed = revisions(jdbc, sessionId);
         ObjectNode rebound = replaced.deepCopy();
@@ -130,6 +141,7 @@ class ManagedHookAdmissionIndexTest {
         JdbcDataSource dataSource = migrated();
         JdbcTemplate jdbc = new JdbcTemplate(dataSource);
         // Two Sessions of one tenant name the same once keys and occurrences.
+        // 同じテナントの 2 つのセッションが、同じ名前の once キーと発生を持つ。
         List<String> sessions = List.of(UUID.randomUUID().toString(), UUID.randomUUID().toString());
         for (String sessionId : sessions) {
             new HookAdmissionHistory(dataSource, TENANT, WORKSPACE, sessionId).admitUntil(4);
@@ -195,6 +207,7 @@ class ManagedHookAdmissionIndexTest {
                         Integer.class,
                         sessionId);
         // A once key the checks found free is taken before the insert lands.
+        // 検査時には空いていた once キーが、挿入の成立前に取得される。
         ObjectNode execution = history.execution(5);
         history.interleaveOnceKey("once-5");
         Logger log = (Logger) LoggerFactory.getLogger(JdbcManagedExtensionRecordStore.class);
@@ -207,6 +220,7 @@ class ManagedHookAdmissionIndexTest {
             log.detachAppender(logged);
         }
         // Only the log names the index; the refusal does not.
+        // インデックス名が現れるのはログだけで、拒否応答には含まれない。
         assertThat(logged.list)
                 .singleElement()
                 .satisfies(

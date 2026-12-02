@@ -14,6 +14,10 @@ import { channelCommand } from './channel.js';
 // registered subcommand fails on its own demandOption contract, while an
 // unregistered one falls through to the parent's demandCommand verdict and
 // never mentions the subcommand's flags.
+// #17173 R2-10。
+// 管理用サブコマンドを channel のコマンドツリーに登録する経路にテストがなく、.command() を1行外しても全テストが通っていた。
+// 必須フラグを省いた引数を実際のツリーで解析する。
+// 登録済みなら自身の demandOption で失敗し、未登録なら親の demandCommand まで進みサブコマンドのフラグがエラーに出ない。
 
 async function registrationFailure(subcommand: string): Promise<string> {
   let failure = '';
@@ -25,11 +29,14 @@ async function registrationFailure(subcommand: string): Promise<string> {
         failure = msg;
         // A capturing fail that does not throw would let yargs continue into
         // the handler; stop the parse at the validation verdict.
+        // エラーを記録するだけで例外を出さなければ、yargs がそのままハンドラーに進んでしまう。
+        // 検証結果が出たところで解析を止める。
         throw new Error(msg);
       })
       .parseAsync();
   } catch {
     // The captured verdict is the assertion target.
+    // 記録した検証結果をアサーションで比較する。
   }
   return failure;
 }

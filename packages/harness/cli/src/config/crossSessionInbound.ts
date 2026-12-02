@@ -37,6 +37,32 @@
  * `core/messaging/inbound-policy.ts` is what makes a repo-sourced hold ask
  * rather than park, precisely because this comparison cannot tell.
  */
+// `security.crossSessionInbound` を複数の設定層から解決する。
+// 信頼済みのスコープでは最初に見つかった設定を採用し、リポジトリの共有ファイルには方針を厳しくする変更だけを認める。
+// リポジトリの共有設定 `.qwen/settings.json` が、クローンした
+// 利用者の `hold` を意に反して `accept` に緩めないようにする。
+// 設定を厳しくする変更だけを認める規則は、その権限の拡大を防ぐためにある。
+// リポジトリの共有設定と違い、`settings.local.json` は
+// 利用者自身がプロジェクトごとに置く設定で、クローン先に
+// は配布されない。したがってローカル設定は信頼側に置く。
+// `permissions/autoModeClassifierInit.ts` が
+// ユーザーとローカルのファイルだけを読むのと同じ線引きである。
+// 共有設定とまとめると、全体の `hold` を 1 プロジェクトだけで
+// 緩和できないうえ、利用者自身の `hold` までリポジトリ由来と
+// みなされ、`inbound-policy.ts` がメッセージごとに
+// 確認してしまう。
+// このスコープを使う前の信頼判定は必須。`LoadedSettings` は
+// 未信頼の `project` を空にするが、`local` はディスクの
+// 値を保持する（`settings.ts:355-361`）。
+// `mergeSettings` と `getExplicitLoadingPhrasesMode` も
+// 含め、値を直接読む側でそれぞれ確認する。これは、未信頼のローカル設定が
+// 方針を緩めてしまう不具合を防ぐためである。
+// 信頼済みの各層に指定がなければ、比較のために仮の基準値 `accept` を使う。
+// 実際の既定値は権限モードに従い、`hold`
+// や `refuse` にもなり得る。この比較だけでリポジトリ側の
+// 値が実際にも厳しくなるとは断定できない。
+// そのため `core/messaging/inbound-policy.ts` は、
+// リポジトリ由来の保留を黙って待たせず、利用者に確認する。
 
 import {
   INBOUND_SEVERITY,
@@ -49,6 +75,7 @@ import type { Settings } from './settingsSchema.js';
 const VALID_VALUES: readonly string[] = ['accept', 'hold', 'refuse'];
 
 /** Human-facing scope label, used by `/peers` to name the file to edit. */
+// `/peers` が編集先のファイルを案内するために使う、利用者向けのスコープ名。
 export type CrossSessionInboundScope =
   | 'flag'
   | 'user'
@@ -58,10 +85,13 @@ export type CrossSessionInboundScope =
 export interface ResolvedCrossSessionInboundSetting {
   policy: CrossSessionInbound;
   /** Coarse trust class consumed by core for hold attribution. */
+  // 保留の出所を判定するために Core が使う、大まかな信頼区分。
   source: CrossSessionInboundSource;
   /** Precise scope, for telling the user which file to change. */
+  // 利用者に変更先のファイルを伝えるための正確なスコープ。
   scope: CrossSessionInboundScope;
   /** Path of the file that set it, when the scope has one. */
+  // 値を設定したファイルのパス。ファイルを持つスコープの場合だけ。
   path?: string;
 }
 
@@ -96,6 +126,12 @@ function describe(
  * user's own choice by design, and without attribution that user has no way to
  * discover why their setting is being ignored.
  */
+// 実効的な受信方針とその出所を返す。どのスコープにも指定が
+// なければ undefined を返し、呼び出し元は権限モードに
+// 応じて判断する。
+// リポジトリ側の設定が利用者自身の選択に優先する場合がある設計なので、
+// 値と一緒にスコープを渡す。出所がなければ、利用者には自分の
+// 設定が適用されない理由が分からない。
 export function resolveCrossSessionInbound(
   loadedSettings: LoadedSettings,
 ): ResolvedCrossSessionInboundSetting | undefined {
@@ -104,6 +140,9 @@ export function resolveCrossSessionInbound(
   // Trusted scopes: the first one that expresses an opinion wins outright.
   // Ordered as the rest of the codebase orders them — flag, then this project's
   // personal override, then the user-wide default.
+  // 信頼済みのスコープでは、最初に見つかった明示的な設定をそのまま採用する。
+  // 他の設定処理と同じく、フラグ、プロジェクトごとの個人設定、
+  // ユーザー全体の既定値の順で調べる。
   for (const candidate of [
     describe(loadedSettings.flag, 'flag', 'user'),
     loadedSettings.isTrusted
@@ -118,6 +157,7 @@ export function resolveCrossSessionInbound(
   }
 
   // The repository's shared file: honoured only when strictly more restrictive.
+  // リポジトリの共有ファイルは、方針を明確に厳しくする場合だけ採用する。
   const project = describe(loadedSettings.project, 'project', 'repo');
   if (
     project &&

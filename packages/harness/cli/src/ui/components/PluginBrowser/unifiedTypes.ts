@@ -9,6 +9,8 @@
  * Unified types for the Installed tab — covers plugins, failed plugins, and
  * MCP servers in a single discriminated union.
  */
+// インストール済みタブの共通型。
+// プラグイン、読み込みに失敗したプラグイン、MCP サーバーを種類で判別できる共用体で表す。
 
 import type {
   FailedPluginItem,
@@ -22,6 +24,7 @@ import type {
 // ---------------------------------------------------------------------------
 // Unified item union — rendered by UnifiedInstalledCell
 // ---------------------------------------------------------------------------
+// UnifiedInstalledCell が描画する項目の共用体
 
 export type UnifiedPluginItem = InstalledPluginItem;
 export type UnifiedFailedPluginItem = FailedPluginItem;
@@ -33,6 +36,7 @@ export type UnifiedInstalledItem = PluginRuntimeItem;
 // ---------------------------------------------------------------------------
 // Scope grouping for display
 // ---------------------------------------------------------------------------
+// 表示用にスコープ別にまとめる処理
 
 export type ScopeGroup =
   | 'flag'

@@ -38,8 +38,20 @@ const PARSE_OPTIONS = { allowTrailingComma: true } as const;
  * Uses writeWithBackupSync to publish complete bytes with one rename, keeping
  * the existing file readable if the process stops before publication.
  *
+ *
+ * 日本語
+ * コメントと書式を保持したまま JSON ファイルを更新する。
+ * マージモード（既定）では、既存内容に更新を深くマージし、updates に含まれないキーを保持する。
+ * 単一のサブツリーを深くマージせず丸ごと置き換えるには、replacePath を指定できる。
+ * 同期モード（sync=true）では、ファイルを updates と完全に一致させる。元のファイルにあって
+ * updates にないキーを削除し、移行後に不要なキーが残るのを防ぐ。
+ * writeWithBackupSync を使って、書き込み済みの内容全体を 1 回の名前変更で反映する。
+ * 反映前にプロセスが止まっても既存ファイルを読み取れる。
  * @returns true if the file was successfully written, false if the write
  * was refused (e.g. the result would not be valid JSON or file not parseable).
+ *
+ * 書き込みに成功した場合は true、結果が有効な JSON にならない、
+ * またはファイルを解析できないなどの理由で書き込みを拒否した場合は false。
  */
 export function updateSettingsFilePreservingFormat(
   filePath: string,
@@ -162,6 +174,11 @@ export function applyUpdates(
     // Sync mode: remove keys from current that are not present in updates,
     // then recursively apply updates. This prevents nested zombie keys
     // from persisting after migrations that restructure nested objects.
+    //
+    // 日本語
+    // 同期モードでは、updates にないキーを現在のオブジェクトから削除し、
+    // 更新を再帰的に適用する。これにより、入れ子の構造を変更する移行の後に
+    // 不要になったキーが残らない。
     const keysToRemove = Object.keys(result).filter(
       (key) => !Object.hasOwn(updates, key),
     );

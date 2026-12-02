@@ -21,6 +21,9 @@ import { QWEN_DIR } from '../utils/paths.js';
 import { atomicWriteFile } from '../utils/atomicFileWrite.js';
 
 // Mock debugLogger
+//
+// 日本語
+// debugLogger をモックに差し替えます。
 const mockDebugLogger = vi.hoisted(() => ({
   debug: vi.fn(),
   info: vi.fn(),
@@ -32,6 +35,9 @@ vi.mock('../utils/debugLogger.js', () => ({
 }));
 
 // Mock dependencies
+//
+// 日本語
+// 依存先をモックに差し替えます。
 vi.mock('node:fs', () => ({
   promises: {
     readFile: vi.fn(),
@@ -84,7 +90,7 @@ describe('MCPOAuthTokenStorage', () => {
     ({ MCPOAuthTokenStorage } = await import('./oauth-token-storage.js'));
   }
 
-  /** Fresh module and storage per case, with the encrypted-file flag set. */
+  /** Fresh module and storage per case, with the encrypted-file flag set. （暗号化ファイルのフラグを有効にして、ケースごとに新しいモジュールとストレージを使います。） */
   function withEncryptedFlag(flag: 'true' | 'false') {
     beforeEach(async () => {
       await loadStorageModule();
@@ -125,17 +131,17 @@ describe('MCPOAuthTokenStorage', () => {
     const tokensPath = () =>
       path.join('/mock/home', QWEN_DIR, 'mcp-oauth-tokens.json');
 
-    /** The token file holds `credentials`. */
+    /** The token file holds `credentials`. （トークンファイルは `credentials` を保持します。） */
     const mockFile = (...credentials: OAuthCredentials[]) =>
       vi.mocked(fs.readFile).mockResolvedValue(JSON.stringify(credentials));
 
-    /** No token file yet, and its directory can be created. */
+    /** No token file yet, and its directory can be created. （トークンファイルはまだなく、そのディレクトリは作成できます。） */
     function mockNoFile() {
       vi.mocked(fs.readFile).mockRejectedValue({ code: 'ENOENT' });
       vi.mocked(fs.mkdir).mockResolvedValue(undefined);
     }
 
-    /** The credentials array of the first atomic write. */
+    /** The credentials array of the first atomic write. （最初のアトミックな書き込みに含まれる認証情報の配列です。） */
     const firstWrite = () =>
       JSON.parse(
         vi.mocked(atomicWriteFile).mock.calls[0][1] as string,
@@ -146,7 +152,7 @@ describe('MCPOAuthTokenStorage', () => {
         expect.stringContaining(message),
       );
 
-    /** The plaintext warning named the env var on both channels. */
+    /** The plaintext warning named the env var on both channels. （平文保存の警告は、両方の出力先で環境変数の名前を掲載しました。） */
     function expectPlaintextWarning() {
       const naming = expect.stringContaining(FORCE_ENCRYPTED_FILE_ENV_VAR);
       expect(mockDebugLogger.warn).toHaveBeenCalledWith(naming);
@@ -346,7 +352,7 @@ describe('MCPOAuthTokenStorage', () => {
     });
 
     describe('isTokenExpired', () => {
-      /** Whether a token expiring `ms` from now counts as expired. */
+      /** Whether a token expiring `ms` from now counts as expired. （今から `ms` ミリ秒後に期限が切れるトークンを、期限切れと見なすかどうかです。） */
       const expiresIn = (ms: number) =>
         tokenStorage.isTokenExpired({
           ...mockToken,
@@ -369,6 +375,9 @@ describe('MCPOAuthTokenStorage', () => {
 
       it('should return true for token expiring within buffer time', () => {
         // 1 minute from now, within the 5-minute buffer.
+        //
+        // 日本語
+        // 今から1分後なので、5分の猶予の範囲内です。
         expect(expiresIn(60000)).toBe(true);
       });
     });

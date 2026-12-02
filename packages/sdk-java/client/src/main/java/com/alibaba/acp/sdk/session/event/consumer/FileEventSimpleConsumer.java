@@ -31,6 +31,11 @@ import static com.alibaba.acp.sdk.protocol.jsonrpc.Error.ErrorCode.RESOURCE_NOT_
  * that handles file read and write operations. It supports reading text files with optional
  * line range parameters and writing content to text files.
  *
+ *
+ * 日本語
+ * ファイル操作イベントの基本実装。
+ *
+ * FileEventConsumer を実装し、テキストファイルの読み書きを処理する。読み取りでは、必要に応じて行の範囲を指定できる。
  * @author SkyFire
  * @version 0.0.1
  */
@@ -115,7 +120,12 @@ public class FileEventSimpleConsumer implements FileEventConsumer {
     /**
      * Gets the character set used for file operations
      *
+     *
+     * 日本語
+     * ファイル操作で使用する文字セットを取得する。
      * @return The character set used for file operations
+     *
+     * ファイル操作で使用する文字セット
      */
     public Charset getCharset() {
         return charset;
@@ -124,7 +134,12 @@ public class FileEventSimpleConsumer implements FileEventConsumer {
     /**
      * Sets the character set used for file operations
      *
+     *
+     * 日本語
+     * ファイル操作で使用する文字セットを設定する。
      * @param charset The character set to use for file operations
+     *
+     * ファイル操作で使用する文字セット
      */
     public void setCharset(Charset charset) {
         this.charset = charset;
@@ -133,7 +148,12 @@ public class FileEventSimpleConsumer implements FileEventConsumer {
     /**
      * Gets the timeout for read file operations
      *
+     *
+     * 日本語
+     * ファイル読み取りのタイムアウトを取得する。
      * @return The timeout for read file operations
+     *
+     * ファイル読み取りのタイムアウト
      */
     public Timeout getReadTimeout() {
         return readTimeout;
@@ -142,7 +162,12 @@ public class FileEventSimpleConsumer implements FileEventConsumer {
     /**
      * Sets the timeout for read file operations
      *
+     *
+     * 日本語
+     * ファイル読み取りのタイムアウトを設定する。
      * @param readTimeout The timeout for read file operations
+     *
+     * ファイル読み取りのタイムアウト
      */
     public void setReadTimeout(Timeout readTimeout) {
         this.readTimeout = readTimeout;
@@ -151,7 +176,12 @@ public class FileEventSimpleConsumer implements FileEventConsumer {
     /**
      * Gets the timeout for write file operations
      *
+     *
+     * 日本語
+     * ファイル書き込みのタイムアウトを取得する。
      * @return The timeout for write file operations
+     *
+     * ファイル書き込みのタイムアウト
      */
     public Timeout getWriteTimeout() {
         return writeTimeout;
@@ -160,7 +190,12 @@ public class FileEventSimpleConsumer implements FileEventConsumer {
     /**
      * Sets the timeout for write file operations
      *
+     *
+     * 日本語
+     * ファイル書き込みのタイムアウトを設定する。
      * @param writeTimeout The timeout for write file operations
+     *
+     * ファイル書き込みのタイムアウト
      */
     public void setWriteTimeout(Timeout writeTimeout) {
         this.writeTimeout = writeTimeout;

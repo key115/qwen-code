@@ -51,6 +51,9 @@ describe('buildWorkflowResultPreview', () => {
   });
 
   // Workflow scripts run in their own VM context, where instanceof fails.
+  //
+  // 日本語
+  // ワークフローのスクリプトは独自の VM コンテキストで動作するため、instanceof による判定は通りません。
   it('keeps the name and message of Errors and the contents of Maps and Sets from another context', () => {
     const value = vm.runInNewContext(
       '({ err: new TypeError("boom"), map: new Map([["k", 1]]), set: new Set(["v"]), errors: [new Error("lost")] })',

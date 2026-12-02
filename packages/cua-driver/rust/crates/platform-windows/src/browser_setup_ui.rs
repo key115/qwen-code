@@ -1,4 +1,7 @@
 //! Exact Windows UIA setup for Chromium existing-profile attachment.
+//!
+//! Windows の UI Automation で対象を厳密に特定し、
+//! Chromium の既存プロファイルに接続するためのセットアップ。
 
 use std::time::{Duration, Instant};
 use std::{

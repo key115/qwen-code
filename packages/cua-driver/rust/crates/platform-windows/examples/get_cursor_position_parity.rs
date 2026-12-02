@@ -6,6 +6,14 @@
 //! that agree with the platform's native `GetCursorPos`.
 //!
 //! Hard 4-second timeout on every round-trip.
+//!
+//! MCP ツール `get_cursor_position` の動作を参照実装と照合する。
+//!
+//! 名前付きパイプを介して稼働中のデーモンを操作する。テキストが整数座標を含む Swift 版の
+//! `"✅ Cursor at (X, Y)"` 形式と完全に一致すること、`structuredContent` 内の `x` と `y` が
+//! ともに整数で、ネイティブの `GetCursorPos` の結果と一致することを確かめる。
+//!
+//! 往復する呼び出しごとの厳密なタイムアウトは4秒。
 
 use std::io::{Read, Write};
 use std::time::{Duration, Instant};
@@ -53,6 +61,7 @@ fn main() {
     println!("Response text: {text:?}");
 
     // Parse "✅ Cursor at (X, Y)" by hand — no regex crate dependency.
+    // 正規表現クレートに依存せず、「✅ Cursor at (X, Y)」を直接解析する。
     let stripped = text
         .strip_prefix("✅ Cursor at (")
         .and_then(|s| s.strip_suffix(')'))
@@ -81,6 +90,8 @@ fn main() {
     // Compare against the native GetCursorPos at this moment for a sanity check
     // (allow ±5 px slop since the cursor can drift between the daemon call
     // and our local call).
+    // 念のため、その時点のネイティブ GetCursorPos の結果とも比較する。デーモンを呼んで
+    // からローカルで取得するまでにカーソルが動く場合を考慮し、±5 px のずれを認める。
     use windows::Win32::Foundation::POINT;
     use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
     let mut pt = POINT { x: 0, y: 0 };

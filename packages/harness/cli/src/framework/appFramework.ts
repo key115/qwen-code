@@ -31,8 +31,10 @@ import {
 } from '../config/createCliSettingsService.js';
 
 /** Each entry owns its resource preparation and shutdown order. */
+// 各エントリーが自分のリソースの準備と終了順序を管理する。
 export abstract class AppFramework {
   /** Install product Settings before the entry creates its first service. */
+  // 各エントリーが最初のサービスを作る前に、製品の Settings を組み込む。
   static setSettingsServiceFactory(
     factory: SettingsServiceFactory,
   ): () => void {
@@ -40,6 +42,8 @@ export abstract class AppFramework {
   }
 
   /** The entry's Settings；进程级权限管理器从它读规则与设置。 */
+  // エントリーの Settings。
+  // プロセス単位の権限マネージャーが、ここからルールと設定を読み取る。
   abstract readonly settingsService: SettingsService;
 
   private stopBackgroundPreparation?: () => Promise<void>;
@@ -47,6 +51,7 @@ export abstract class AppFramework {
   private restoreGoalManager?: () => void;
 
   /** Registers background work; products may override the download sources. */
+  // バックグラウンド処理を登録する。製品側でダウンロード元を差し替えられる。
   protected readonly prepareEnvironment: (
     signal: AbortSignal,
   ) => Promise<() => Promise<void>> = (signal) =>
@@ -105,6 +110,7 @@ export abstract class AppFramework {
   abstract init(): Promise<void>;
   abstract dispose(): Promise<void>;
   /** Product handoff only. Ordinary local TUI keeps its existing creation path. */
+  // 製品側に引き渡す場合専用。通常のローカル TUI は従来の生成処理を使う。
   async prepareSession(
     _fallbackSettings: SessionSettings,
   ): Promise<SessionHandle | undefined> {
@@ -116,6 +122,7 @@ export interface FrameworkInitInput {
   argv: CliArgs;
   settings: LoadedSettings;
   /** Product factory for new session hook runners. */
+  // 新しいセッションのフック実行器を作る製品側のファクトリー。
   createHookRunner?: (config: Config) => HookRunner;
   createGoalManager?: (storage: GoalStorage, sessionId: string) => GoalManager;
   /** 入口已确定的会话工作目录；会话打开时用它声明 cwd，不再回读入口 Config。 */

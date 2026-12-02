@@ -149,6 +149,8 @@ class ToolPublicationStoreTest {
     void localReservationDoesNotWaitForLifecyclePlacementOrThePublicationGuard() throws Exception {
         // An ordinary original publishes below its Session root, without either
         // tenant guard (design 2026-11-04-managed-publication-placement).
+        // 通常の原本は自身のセッションルートの下で公開し、どちらのテナントガードも使わない（設計
+        // 2026-11-04-managed-publication-placement）。
         try (var pool = Executors.newSingleThreadExecutor()) {
             new TransactionTemplate(manager).executeWithoutResult(status -> {
                 JdbcWorkspaceLifecycleStore.lockPlacement(jdbc, "tenant-1");
@@ -356,6 +358,8 @@ class ToolPublicationStoreTest {
     void newOrdinaryReservationDoesNotRecreatePlacementWhenPublicSessionIsMissing() {
         // An ordinary original publishes below its Session root, without
         // placement (design 2026-11-04-managed-publication-placement).
+        // 通常の原本は自身のセッションルートの下で公開し、配置ロックを使わない（設計
+        // 2026-11-04-managed-publication-placement）。
         jdbc.update("DELETE FROM ma_tenant_guard WHERE guard_domain = 'runtime_placement'");
         assertThat(jdbc.queryForList("SELECT " + ManagedSchemaProjection.SESSION.columns() + " FROM ma_session WHERE session_kind = 'PUBLIC'")).isEmpty();
         assertThat(reserve().path("state").asText()).isEqualTo("OPEN");
@@ -866,6 +870,8 @@ class ToolPublicationStoreTest {
         if (ambient) {
             // An ordinary receipt takes neither tenant guard (designs
             // 2026-11-04-managed-publication-tenant-guards and -placement).
+            // 通常の受領記録はどちらのテナントガードも取得しない（設計
+            // 2026-11-04-managed-publication-tenant-guards および -placement）。
             assertThat(lockOrder).isEmpty();
         }
         var diagnostics = new JdbcManagedExtensionRecordStore(jdbc);
@@ -1215,6 +1221,7 @@ class ToolPublicationStoreTest {
                 }
             })).hasMessage("revoked mid-range");
             // Restore the lease only for the existing private-reader corruption checks.
+            // 既存の非公開読み取り元の破損検査を行うためだけにリースを元に戻す。
             jdbc.update("UPDATE ma_session_head SET writer_lease_until = ?",
                     java.time.Instant.parse("2037-01-01T00:00:00Z").toEpochMilli());
             if (keepApiFixture) {
@@ -1584,6 +1591,7 @@ class ToolPublicationStoreTest {
         verificationTime[0] = jdbc.queryForObject("SELECT " + ManagedSchemaTime.SQL_NOW + "", java.sql.Timestamp.class)
                 .getTime() / 1000 * 1000;
         // Advance verification time with fixture reads, excluding JDBC latency.
+        // JDBC の遅延を除くため、フィクスチャを読むタイミングで検証用の時刻を進める。
         JdbcTemplate verificationJdbc = new com.alibaba.qwen.code.managedagent.persistence.ManagedSchemaJdbcTemplate(jdbc.getDataSource()) {
             @Override
             public <T> T queryForObject(String sql, Class<T> type) {
@@ -1594,6 +1602,7 @@ class ToolPublicationStoreTest {
             }
         };
         // Keep renewal margin when a JDBC driver truncates fractional timestamps.
+        // JDBC ドライバーがタイムスタンプの秒未満を切り捨てても、リース更新の余裕を保つ。
         var data = new ToolPublicationDataStore(verificationJdbc, manager, store, sessions, bucket,
                 Duration.ofSeconds(3), Duration.ofSeconds(2),
                 new ToolPublicationDataStore.VerificationBudget(256, Duration.ofSeconds(10)));
@@ -1845,6 +1854,8 @@ class ToolPublicationStoreTest {
     // Two tool.intent lines sharing one sequence are refused by the
     // commit-side full-envelope validation: the second line's position is
     // refused at commit, before the pair can enter a journal.
+    // シーケンスを共有する 2 本の tool.intent 行は、コミット時にエンベロープ全体を検証して拒否する。
+    // 2 行がジャーナルに入る前に、2 行目の位置が不正と判定される。
     @Test
     void duplicateIntentLinesAtOneSequenceAreRejectedAtCommit() {
         store = newStore(10 * ALLOCATION, 10);
@@ -1860,6 +1871,8 @@ class ToolPublicationStoreTest {
     }
 
     // Corrupted committed evidence must never resolve duplicate intent positions.
+    // コミット済みの証拠が破損している場合、重複する intent の位置を正当なものとして解決してはなら
+    // ない。
     @Test
     void duplicateIntentLinesInAPreExistingJournalAreFenced() {
         store = newStore(10 * ALLOCATION, 10);
@@ -1900,6 +1913,8 @@ class ToolPublicationStoreTest {
     // A journal line scoped to another Session (or a version the reader
     // does not know) must not serve as publication evidence; the commit
     // side refuses to write it in the first place.
+    // 別のセッションを指すジャーナル行や、読み取り元が知らないバージョンの行を公開の証拠に使ってはなら
+    // ない。コミット側でもそのような行は書き込み前に拒否する。
     @Test
     void foreignScopedIntentLinesAreRejectedAtCommit() {
         ObjectNode intent = JSON.createObjectNode().put("executionCallId", "execution-2")
@@ -1924,6 +1939,8 @@ class ToolPublicationStoreTest {
 
     // A misscoped domain.committed line is refused by the commit-side
     // envelope scope check before any domain check runs.
+    // スコープを誤った domain.committed 行は、ドメイン固有の検査より先にコミット時のエンベロープの
+    // スコープ検査で拒否する。
     @Test
     void unknownDomainLinesAreRejectedAtCommit() {
         ObjectNode payload = JSON.createObjectNode()
@@ -1938,6 +1955,8 @@ class ToolPublicationStoreTest {
     // A binding naming a never-committed intent sequence is a client fault
     // (400) — the 500 corruption fault is reserved for a
     // journal damaged inside the committed span.
+    // 一度もコミットされていない intent シーケンスを指定したバインディングはクライアント側の不正で
+    // 400 とする。破損を表す 500 は、コミット済み範囲内でジャーナルが損傷している場合に限る。
     @Test
     void aNeverCommittedIntentSequenceIsAClientFault() {
         store = newStore(10 * ALLOCATION, 10);
@@ -1957,6 +1976,7 @@ class ToolPublicationStoreTest {
                 checkpointPayload("checkpoint-1")) + MARKER, 1,
                 List.of(), null);
         // A revision vanishes between the intent's and the locked head.
+        // intent のリビジョンとロック済みの先頭の間で 1 つのリビジョンが消失する。
         jdbc.update("DELETE FROM ma_session_journal_tx WHERE tenant_id = 'tenant-1'"
                 + " AND session_id = 'session-1' AND journal_revision = 3");
         assertThatThrownBy(() -> store.apply(request("renew"), WRITER_TOKEN, PUBLICATION_TOKEN))
@@ -1977,6 +1997,8 @@ class ToolPublicationStoreTest {
         // A damaged write zeroed a revision's byte_length between the
         // intent's and the head must refuse the evidence with
         // the journal-corruption fault (500), not a client request fault.
+        // 書き込みの破損で intent と先頭の間のリビジョンの byte_length が 0 になった場合、クライアント
+        // 要求の不備ではなくジャーナル破損の 500 として証拠を拒否しなければならない。
         byte[] zeroed = new byte[0];
         jdbc.update(
                 "UPDATE ma_session_journal_tx SET record_bytes = ?, byte_length = 0, record_digest = ?"
@@ -1996,6 +2018,7 @@ class ToolPublicationStoreTest {
         store = newStore(10 * ALLOCATION, 10);
         reserve();
         // The intent's sequence suddenly matches two revisions.
+        // intent のシーケンスが突然 2 つのリビジョンに一致する。
         jdbc.update(
                 "UPDATE ma_session_journal_tx SET last_sequence = 2 WHERE tenant_id ="
                         + " 'tenant-1' AND session_id = 'session-1' AND"
@@ -2014,6 +2037,8 @@ class ToolPublicationStoreTest {
         // Two activation changes in one transaction: the head must record
         // the last one. The two payloads differ in
         // every column, so all four discriminate last from first.
+        // 1 トランザクションにアクティベーションの変更が 2 つあれば、先頭に記録するのは後の変更である。
+        // 両ペイロードはすべての列が異なり、4 列すべてで後の値か先の値かを識別できる。
         ObjectNode firstActive = activation("active");
         firstActive.put("expiresAt", System.currentTimeMillis() + 180_000);
         ObjectNode lastReleased = activation("released");
@@ -2034,6 +2059,7 @@ class ToolPublicationStoreTest {
         assertThatThrownBy(() -> store.apply(request("renew"), WRITER_TOKEN, PUBLICATION_TOKEN))
                 .hasMessageContaining("Activation is not active");
         // Missing authoritative head columns must never revive an activation.
+        // 正本の先頭の列が欠けても、アクティベーションを復活させてはならない。
         jdbc.update("UPDATE ma_session_head SET"
                 + " activation_id = NULL, activation_phase = NULL,"
                 + " activation_event_epoch = NULL,"
@@ -2097,6 +2123,8 @@ class ToolPublicationStoreTest {
         assertThat(store.verifyDispatch(execution, "pub-1", PUBLICATION_TOKEN)).isNotNull();
         // Expire the head lease only. acquireWriter would also rewrite writer identity and
         // reinstate a live lease, so the fence would trip on identity, never on writer_live.
+        // 失効させるのは先頭のリースだけとする。acquireWriter を使うと書き込み元の識別情報も変わり、
+        // 有効なリースが再設定される。そうなるとフェンスが writer_live でなく識別情報で作動してしまう。
         jdbc.update("UPDATE ma_session_head SET writer_lease_until = 946684800000");
         assertThatThrownBy(() -> store.verifyDispatch(execution, "pub-1", PUBLICATION_TOKEN))
                 .hasMessageContaining("Original Session owner is fenced");
@@ -2231,6 +2259,7 @@ class ToolPublicationStoreTest {
         secondRequest.set("binding", second);
         assertRefused(() -> store.apply(secondRequest, WRITER_TOKEN, PUBLICATION_TOKEN), false, "active_captures");
         // A fenced capture stops counting, so the refused reservation now fits.
+        // フェンスで切り離したキャプチャは計上されなくなるため、先ほど拒否された予約が上限内に収まる。
         store.apply(request("fence"), WRITER_TOKEN, null);
         assertThat(store.apply(secondRequest, WRITER_TOKEN, PUBLICATION_TOKEN).path("state").asText())
                 .isEqualTo("OPEN");
@@ -2247,6 +2276,8 @@ class ToolPublicationStoreTest {
         // The Session's bytes and its one slot are both taken by an open
         // capture: the byte limit is named, and it is retryable, because the
         // capture gives both back when it ends.
+        // 開いているキャプチャがセッションのバイト枠と唯一のスロットの両方を使用している。
+        // 拒否理由にはバイト上限を示す。終了時には両方の枠が戻るため、再試行できる。
         assertRefused(() -> store.apply(secondRequest, WRITER_TOKEN, PUBLICATION_TOKEN), false, "session_bytes");
         store.apply(request("fence"), WRITER_TOKEN, null);
         assertThat(store.apply(secondRequest, WRITER_TOKEN, PUBLICATION_TOKEN).path("state").asText())
@@ -2262,6 +2293,8 @@ class ToolPublicationStoreTest {
         ObjectNode secondRequest = request("reserve");
         secondRequest.set("binding", second);
         // One byte of the open capture is used: only that byte outlives it.
+        // 開いているキャプチャのうち、使用済みなのは 1 バイト。キャプチャ終了後も残るのはその 1
+        // バイトだけである。
         jdbc.update("UPDATE ma_output_capture SET capture_used_bytes = 1");
         store = new ToolPublicationStore(jdbc, manager, sessions, executions, bindings,
                 new ToolPublicationStore.Capacity(CAPTURE_BYTES * 2, ALLOCATION + 1, 10 * ALLOCATION, 10));
@@ -2271,6 +2304,8 @@ class ToolPublicationStoreTest {
         assertRefused(() -> store.apply(secondRequest, WRITER_TOKEN, PUBLICATION_TOKEN), true, "session_bytes");
         // A finished capture keeps everything it used until its Session is
         // collected: nothing about it frees on its own.
+        // 終了済みのキャプチャで使用した分は、セッションが回収されるまで保持される。終了しただけで解放さ
+        // れるものはない。
         jdbc.update("UPDATE ma_output_capture SET state = 'FENCED', expires_at = NULL,"
                 + " capture_used_bytes = capture_held_bytes, producer_used_bytes = producer_held_bytes,"
                 + " admission_used_bytes = admission_held_bytes");
@@ -2290,6 +2325,8 @@ class ToolPublicationStoreTest {
         store.apply(secondRequest, WRITER_TOKEN, PUBLICATION_TOKEN);
         // The first capture finished here with everything used; the second
         // is still open but now belongs to another Session of the tenant.
+        // 最初のキャプチャはこのセッションで全割り当てを使い切って終了した。2 番目は開いたままだが、
+        // 現在は同じテナントの別のセッションに属する。
         jdbc.update("UPDATE ma_output_capture SET state = 'FENCED', expires_at = NULL,"
                 + " capture_used_bytes = capture_held_bytes, producer_used_bytes = producer_held_bytes,"
                 + " admission_used_bytes = admission_held_bytes WHERE publication_id = ?",
@@ -2298,6 +2335,8 @@ class ToolPublicationStoreTest {
                 "pub-2".getBytes(StandardCharsets.UTF_8));
         // The tenant fails first, and its open capture could make room
         // there; the Session's used bytes still leave none.
+        // テナントの制限に先にかかり、そのテナントの開いているキャプチャが終了すればテナント内に空きが
+        // できる可能性はある。しかし、このセッションの使用済みバイトを差し引くと空きはない。
         store = new ToolPublicationStore(jdbc, manager, sessions, executions, bindings,
                 new ToolPublicationStore.Capacity(CAPTURE_BYTES * 2, 2 * ALLOCATION - 1, 3 * ALLOCATION - 1, 10));
         assertRefused(() -> store.apply(secondRequest, WRITER_TOKEN, PUBLICATION_TOKEN), true, "session_bytes");
@@ -2315,6 +2354,8 @@ class ToolPublicationStoreTest {
         store.apply(secondRequest, WRITER_TOKEN, PUBLICATION_TOKEN);
         // The first capture finished with everything used, in another Session
         // of the tenant; this Session holds only the second, still open.
+        // 最初のキャプチャは同じテナントの別のセッションで全割り当てを使い切って終了した。
+        // このセッションに属するのは、まだ開いている 2 番目のキャプチャだけである。
         jdbc.update("UPDATE ma_output_capture SET state = 'FENCED', expires_at = NULL, scope_ref = ?,"
                 + " capture_used_bytes = capture_held_bytes, producer_used_bytes = producer_held_bytes,"
                 + " admission_used_bytes = admission_held_bytes WHERE publication_id = ?", OTHER_SCOPE,
@@ -2334,6 +2375,8 @@ class ToolPublicationStoreTest {
         secondRequest.set("binding", second);
         // Finished and fenced with its output fully used, but not yet
         // referenced: the receipt still gives back the admission it did not use.
+        // 終了済みでフェンスがかかり、出力をすべて使用したが、まだ参照されていない。受領記録は受付時に
+        // 確保して未使用だった分を返す。
         jdbc.update("UPDATE ma_output_capture SET state = 'FENCED', expires_at = NULL, producer_phase = 'FINISHED',"
                 + " capture_used_bytes = capture_held_bytes, producer_used_bytes = producer_held_bytes,"
                 + " admission_used_bytes = 100");
@@ -2360,6 +2403,8 @@ class ToolPublicationStoreTest {
             Map<String, Object> keys = jdbc.queryForMap("SELECT scope_ref FROM ma_output_capture");
             // Distinct numbers: the capture holds 10 bytes less than an
             // allocation, has used 3, and now belongs to another Session.
+            // 区別できる値を使う。キャプチャの保持量は割当量より 10 バイト少なく、使用済みは 3 バイトで、
+            // 現在は別のセッションに属する。
             jdbc.update("UPDATE ma_output_capture SET capture_held_bytes = capture_held_bytes - 10,"
                     + " capture_used_bytes = 3, scope_ref = ?", OTHER_SCOPE);
             ObjectNode secondRequest = request("reserve");
@@ -2397,6 +2442,8 @@ class ToolPublicationStoreTest {
         reserve();
         // Hand the first capture to another Session of the same tenant: the
         // tenant still carries its bytes, this Session no longer does.
+        // 最初のキャプチャを同一テナントの別セッションに移す。このテナント分のバイトとしては計上され
+        // 続けるが、このセッションの計上からは外れる。
         jdbc.update("UPDATE ma_output_capture SET scope_ref = ?", OTHER_SCOPE);
         ObjectNode secondRequest = request("reserve");
         secondRequest.set("binding", second);
@@ -2415,6 +2462,7 @@ class ToolPublicationStoreTest {
     }
 
     // A refusal that used bytes alone cause is a 409; any other is a 429.
+    // 使用済みバイトだけが拒否の原因なら 409、ほかの要因があれば 429 を返す。
     private static void assertRefusal(ManagedAgentException error, boolean retained, String limit) {
         assertThat(error.getStatus()).isEqualTo(retained ? 409 : 429);
         assertThat(error.getCode()).isEqualTo(retained ? "managed_tool_publication_retention_exhausted"
@@ -2430,12 +2478,15 @@ class ToolPublicationStoreTest {
                 new ToolPublicationStore.Capacity(CAPTURE_BYTES * 2, 10 * ALLOCATION, 10 * ALLOCATION, 10));
         reserve();
         // Three open captures of this Session hold three allocations.
+        // このセッションの開いているキャプチャ 3 件が、割り当て 3 件分を保持する。
         copyCapture("pub-1", "pub-3");
         copyCapture("pub-1", "pub-4");
         ObjectNode secondRequest = request("reserve");
         secondRequest.set("binding", second);
         // Open captures end, so what they hold does not count against a
         // batch: each limit admits as many as it could hold (#14518).
+        // 開いているキャプチャはいずれ終了するため、それらが現在保持する分はバッチの上限計算に算入
+        // しない。各制限で本来保持できる件数まで受理する（#14518）。
         assertAdmits(secondRequest, new ToolPublicationStore.Capacity(CAPTURE_BYTES * 2, 10 * ALLOCATION,
                 4 * ALLOCATION - 1, 10), "tenant_bytes", 3);
         assertAdmits(secondRequest, new ToolPublicationStore.Capacity(CAPTURE_BYTES * 2, 4 * ALLOCATION - 1,
@@ -2443,18 +2494,21 @@ class ToolPublicationStoreTest {
         assertAdmits(secondRequest, new ToolPublicationStore.Capacity(CAPTURE_BYTES * 2, 10 * ALLOCATION,
                 10 * ALLOCATION, 3), "active_captures", 3);
         // The tightest limit decides, whichever one refused.
+        // どの制限が拒否の契機でも、最も厳しい制限が上限を決める。
         assertAdmits(secondRequest, new ToolPublicationStore.Capacity(CAPTURE_BYTES * 2, 5 * ALLOCATION / 2,
                 39 * ALLOCATION / 10, 10), "tenant_bytes", 2);
         assertAdmits(secondRequest, new ToolPublicationStore.Capacity(CAPTURE_BYTES * 2, 10 * ALLOCATION,
                 39 * ALLOCATION / 10, 2), "tenant_bytes", 2);
         // This Session's used bytes stay charged while it lives, so they
         // come off what it could hold.
+        // このセッションが存在する間は使用済みバイトが計上されるので、保持できる量からその分を差し引く。
         jdbc.update("UPDATE ma_output_capture SET capture_used_bytes = capture_held_bytes,"
                 + " producer_used_bytes = producer_held_bytes, admission_used_bytes = admission_held_bytes"
                 + " WHERE publication_id = ?", "pub-1".getBytes(StandardCharsets.UTF_8));
         assertAdmits(secondRequest, new ToolPublicationStore.Capacity(CAPTURE_BYTES * 2, 4 * ALLOCATION - 1,
                 10 * ALLOCATION, 10), "session_bytes", 2);
         // A refusal that used bytes alone cause says it too.
+        // 使用済みバイトだけが拒否の原因なら、応答にもそう示す。
         store = new ToolPublicationStore(jdbc, manager, sessions, executions, bindings,
                 new ToolPublicationStore.Capacity(CAPTURE_BYTES * 2, 2 * ALLOCATION - 1, 10 * ALLOCATION, 10));
         assertThatThrownBy(() -> store.apply(secondRequest, WRITER_TOKEN, PUBLICATION_TOKEN))
@@ -2463,6 +2517,7 @@ class ToolPublicationStoreTest {
                     assertThat(error.getDetails()).containsEntry("admits", 0L);
                 });
         // Used bytes past the limit still leave none, not fewer than none.
+        // 使用済みバイトが上限を超えても、残りは 0 であって負の値にはならない。
         jdbc.update("UPDATE ma_output_capture SET capture_used_bytes = capture_held_bytes,"
                 + " producer_used_bytes = producer_held_bytes, admission_used_bytes = admission_held_bytes"
                 + " WHERE publication_id = ?", "pub-3".getBytes(StandardCharsets.UTF_8));
@@ -2474,6 +2529,7 @@ class ToolPublicationStoreTest {
                     assertThat(error.getDetails()).containsEntry("admits", 0L);
                 });
         // Another Session's used bytes free when it retires, so they do not.
+        // 別のセッションの使用済みバイトはそのセッションの退役時に解放されるため、差し引かない。
         jdbc.update("UPDATE ma_output_capture SET scope_ref = ? WHERE publication_id = ?", OTHER_SCOPE,
                 "pub-1".getBytes(StandardCharsets.UTF_8));
         assertAdmits(secondRequest, new ToolPublicationStore.Capacity(CAPTURE_BYTES * 2, 10 * ALLOCATION,
@@ -2492,6 +2548,9 @@ class ToolPublicationStoreTest {
         // This Session keeps one finished, fully used capture and one open,
         // unused one; another Session has two open captures, one fully used.
         // The three open captures take every slot.
+        // このセッションは全量使用済みで終了したキャプチャと、開いている未使用のキャプチャを各 1
+        // 件持つ。別セッションには開いているものが 2 件あり、そのうち片方は全量使用済みである。
+        // 開いている 3 件ですべてのスロットを占める。
         jdbc.update("UPDATE ma_output_capture SET state = 'FENCED', expires_at = NULL,"
                 + " capture_used_bytes = capture_held_bytes, producer_used_bytes = producer_held_bytes,"
                 + " admission_used_bytes = admission_held_bytes WHERE publication_id = ?",
@@ -2507,9 +2566,12 @@ class ToolPublicationStoreTest {
                 3 * ALLOCATION, 10 * ALLOCATION, 3);
         // Only this Session's used bytes come off: not what its open capture
         // holds, nor what the other Session used.
+        // 差し引くのはこのセッションの使用済みバイトだけである。開いているキャプチャが確保した量も、
+        // 別セッションの使用量も含めない。
         assertAdmits(secondRequest, capacity, "active_captures", 2);
         // A pending finish can still give its terminal back, so its used
         // bytes do not come off either.
+        // 終了処理が保留中なら終端分を返せる可能性が残るので、その使用済みバイトも差し引かない。
         jdbc.update("UPDATE ma_output_capture SET producer_phase = 'FINISHING',"
                 + " capture_used_bytes = capture_held_bytes, producer_used_bytes = producer_held_bytes,"
                 + " admission_used_bytes = admission_held_bytes WHERE publication_id = ?",
@@ -2528,6 +2590,7 @@ class ToolPublicationStoreTest {
     }
 
     // Another open capture of the same Session, as a reservation leaves it.
+    // 予約が成立した直後の状態にある、同じセッションの別の未終了キャプチャ。
     private void copyCapture(String from, String to) {
         jdbc.update("INSERT INTO ma_output_capture (scope_ref, tenant_id, workspace_id, session_id,"
                 + " publication_id, execution_call_id, capture_id, binding_json, binding_digest, token_hash, state,"

@@ -37,6 +37,22 @@
 // captured output, not from a rerun — the report is the record of what
 // actually failed, and `trimOutput` keeps the failure section (the tail) plus
 // rescued summary lines. A file this cannot parse is disclosed, never guessed.
+// qwen review test-delta はPR側で失敗したテストコマンドだけをベースツリーで再実行し、失敗ファイル集合の差を報告する。
+// これで「以前からの失敗」かを推測でなく実測で決められる。
+// 従来の担当7の指示書は、PRが変更したファイルなら Critical、触れなかったファイルなら既存として、パスで差分と失敗を対応させていた。
+// 環境依存の失敗が偶然変更ファイルで起きるとPRが原因でない Critical にされ、PRが触れていないファイルのテストを壊すと既存として見逃される。
+// 後者は base-tree が見つけるべきケースである。
+// ビルド済みのベースで同じコマンドを走らせ、ベースでも発生する失敗はファイルの場所によらず既存、PRでだけ発生するものはPR側と測定できる。
+// 実際のメンテナーの検証から二つの方針を得た。
+// まず件数でなく失敗ファイルの集合を比べる。
+// 不安定なテストは同じツリーでも失敗するテスト名が変わり、実際に同じブランチの AuthDialog でも変化した。
+// ファイルの集合は比較に十分安定し、新規の集合が空なら既存であることの最も強い根拠になる。
+// また再実行はPR側の失敗分だけにする。
+// 成功したテストには帰属する失敗がなく、PR以前に成功していたベース側を再実行しても差分に関する情報は増えない。
+// 費用はPRで失敗したコマンドごとに1回。
+// PR側の失敗は再実行せず、build-test が実際の結果を保存した出力から読む。
+// trimOutput は失敗の節がある末尾と取り出した要約行を残す。
+// 読み取れないファイルは推測せず知らせる。
 
 import type { CommandModule } from 'yargs';
 import { randomBytes } from 'node:crypto';
@@ -91,23 +107,33 @@ import {
 const RERUNNABLE_COMMAND_RE = TEST_COMMAND_RE;
 
 /** `trimOutput`'s own marker — the one signal that a stored output is partial. */
+// 保存済み出力が一部だけだと分かる唯一の印である trimOutput 自身のマーカー。
 const TRIM_MARKER_RE = /\.\.\. \[\d+ characters omitted/;
 
 // The failing-file parser lives in lib/ because build-test needs it too: the
 // PR side has to be measured off its UNTRIMMED output, at capture time.
 // Re-exported here for the callers (and tests) that have always found it here.
+// PR側の失敗は取得時に省略前の出力から測る必要があり build-test も使うので、失敗ファイルのパーサーを lib/ に置く。
+// 以前からこの場所を利用している呼び出し側とテストのために再エクスポートする。
 export { failingFilesOf, relativeToRoot } from './lib/failing-files.js';
 
 /** One rerun: the same command, in the base tree. */
+// 同じコマンドをベースツリーで1回再実行した結果。
 export interface DeltaEntry {
   command: string;
   /** Failing test files parsed from the PR-side report's captured output. */
+  // PR側のレポートが保存した出力から読み取った失敗テストファイル。
   prFailingFiles: string[];
   /** Failing test files from the base-side rerun. */
+  // ベース側の再実行で失敗したテストファイル。
   baseFailingFiles: string[];
   /** Failing on the PR side only — the PR's own, by measurement. */
+  // 実測上PR側だけで失敗したファイル。
+  // PRによる失敗。
   netNew: string[];
   /** Failing on BOTH sides — pre-existing, whatever file the diff touches. */
+  // 両側で失敗したファイル。
+  // 差分がどのファイルを変更したかにかかわらず既存の失敗。
   shared: string[];
   base: CommandResult;
   /**
@@ -115,6 +141,9 @@ export interface DeltaEntry {
    * command failed — the delta for this command proves nothing, and the
    * path-based judgment stays in force. Disclosed, never silently dropped.
    */
+  // コマンドは失敗したがPR側で解析可能な失敗ファイルが一つも示されなかったとき真。
+  // このコマンドの差だけでは何も証明できず、パスに基づく判断が残る。
+  // 黙って省かずに明示する。
   unparsed: boolean;
   /**
    * True when the PR side had to be re-parsed out of the TRIMMED stored
@@ -125,12 +154,17 @@ export interface DeltaEntry {
    * and understates `netNew` — the direction that loses a failure the PR
    * caused — when only the PR side does.
    */
+  // PR側を省略済みの保存出力から解析し直した場合に真。
+  // 取得時の failingFiles がないか不正で、省略マーカーがあるときに該当する。
+  // 省略前に集合を測定してあれば設定しない。
+  // 失われる影響は両方向にあり、ベースでも失敗したファイルなら shared が減り、PR側だけの失敗なら netNew が減って今回の変更が起こした失敗を落とし得る。
   prTruncated: boolean;
 }
 
 export interface TestDeltaReport {
   entries: DeltaEntry[];
   /** Union across entries, deduplicated. */
+  // 各項目をまとめ、重複を除いた集合。
   netNew: string[];
   shared: string[];
   /**
@@ -140,9 +174,13 @@ export interface TestDeltaReport {
    * check, and an equivalent discoverable only by substring-matching `note` is
    * the silent cap the same brief rules out.
    */
+  // 全体の時間予算に収まらず実行できなかったコマンド。
+  // その失敗の原因は未特定のまま。
+  // 担当7の指示書は mutants.skippedForBudget や hunks.skippedForBudget を確認するよう求めるので、同等の情報を note の部分文字列からしか得られない状態にせず、構造化した項目で示す。
   skippedForBudget: string[];
   note: string;
   /** Structured execution boundary metadata for the base-side rerun phase. */
+  // ベース側の再実行に使った実行境界を示す構造化メタデータ。
   executionBoundary?: ReviewExecutionBoundary;
 }
 
@@ -150,6 +188,7 @@ export interface TestDeltaArgs {
   report: string;
   baseline: string;
   /** Optional fetch-pr / capture-local plan file for tiered trust classification. */
+  // 信頼レベルの分類に使う任意の fetch-pr または capture-local の計画ファイル。
   plan?: string;
   out?: string;
   /**
@@ -158,9 +197,15 @@ export interface TestDeltaArgs {
    * camel-cased `--pr-worktree`; a field named for the flag itself would read
    * `undefined` on every real invocation.
    */
+  // レポートの失敗を取得したPR作業ツリー。
+  // 両側のパスをリポジトリ相対にして比べるためルート部分を取り除く。
+  // yargs が --pr-worktree をキャメルケースに変えた名前に合わせる。
+  // フラグ名のままの項目では実際のすべての呼び出しで undefined になる。
   prWorktree?: string;
   timeout: number;
   /** Test seam — production spawns the real command. */
+  // テストから実行処理を差し替えるための箇所。
+  // 本番は実際のコマンドを起動する。
   exec?: (command: string, cwd: string, timeoutMs: number) => BaseRunResult;
   /**
    * Containment gate, injectable for the same reason `exec` is: it resolves
@@ -170,10 +215,16 @@ export interface TestDeltaArgs {
    * delta arithmetic pass a gate that never refuses; the one test that is
    * about the gate drives the real chain.
    */
+  // exec と同じ理由で実行環境を制限する判定も差し替え可能にする。
+  // この判定は利用者自身の設定と環境から方針を解決するので、分離を required にしたマシンでは、このファイルのテスト31件中21件で実際に結果が変わった。
+  // 差分計算のテストには拒否しない判定を渡し、判定自身のテストでは本物の処理を通す。
   refuse?: (root: string) => string | null;
   /** Injectable clock, for tests only — the budget math cannot be driven to
    *  its cutoff in real time. Matches `test-efficacy`'s seam; without it a
    *  test has to reassign the global `Date.now`. */
+  // テスト専用に時計を渡せるようにする。
+  // 実時間を待って予算計算の上限に達するのは現実的でなく、test-efficacy と同じ方法を使う。
+  // これがなければグローバルの Date.now を差し替える必要がある。
   now?: () => number;
 }
 
@@ -189,12 +240,21 @@ export interface TestDeltaArgs {
  * attributed to this PR by "measurement". Parse the raw text, report the
  * bounded one.
  */
+// ベース側の再実行結果と、出力の長さを制限する前に測った値。
+// レポート用の output は省略される。
+// trimOutput は省いた中央部分からモジュールエラーと実行器の要約を拾うが、このコマンドが読むファイル別の FAIL 行は拾わない。
+// 失敗の節が末尾に残す長さを超えると、ベース側の失敗が抜ける。
+// netNew はPR側からベース側を引くので、抜けたファイルごとに、このPRが原因という架空の Critical を「測定」したことになる。
+// 生テキストを解析し、レポートには長さを抑えた方を使う。
 /**
  * Nothing of its own any more: `failingFiles` moved onto `CommandResult` when
  * build-test grew the untrimmed capture, and this re-declared it. Kept as the
  * name the injectable `exec` seam has always been spelled with rather than
  * churning every caller for an alias.
  */
+// 現在この型独自の項目はない。
+// build-test が省略前の出力を取得するようになり、ここで再宣言していた failingFiles は CommandResult に移った。
+// 別名のためだけに全呼び出し側を書き換えず、差し替え用 exec が従来使ってきた名前を残す。
 export type BaseRunResult = CommandResult;
 
 /**
@@ -204,9 +264,13 @@ export type BaseRunResult = CommandResult;
  * build just paid for. Commands the budget cannot fit are disclosed, never
  * silently dropped.
  */
+// test-efficacy と同様にコマンド全体で使える時間の上限。
+// --timeout は個別コマンド用なので、既定300秒で3件失敗すれば計900秒となり、ツール上限600秒で強制終了し、用意したベースツリーのインストールとビルドを費やしてもレポートは残らない。
+// 予算に入らないコマンドは明示する。
 const TOTAL_BUDGET_MS = 540_000;
 
 /** The CLI default, reused when a programmatic caller omits `--timeout`. */
+// プログラムからの呼び出しで --timeout を省いた場合も使う CLI の既定値。
 const DEFAULT_TIMEOUT_S = 300;
 
 export function runTestDelta(args: TestDeltaArgs): TestDeltaReport {
@@ -226,6 +290,12 @@ export function runTestDelta(args: TestDeltaArgs): TestDeltaReport {
   // So the duplicate is gone rather than re-synchronised: one `run`, one place
   // where the boundary is decided, and no way for the two sides to drift again.
   // `kind` defaults to 'test', which is the restrictive shape (no network).
+  // ベース側の再実行にも PR 側と同じ分離境界を適用する。
+  // 以前は build-test の run() を正確に複製していたが、本体にコンテナ実行が加わると片方だけが変わった。
+  // PR側は選択した環境変数だけでネットワークなしのイメージ、ベース側は全環境変数とネットワークを持つホストで実行することになり、環境変数やソケットを使うテストは差分と無関係な理由で片方だけ失敗し得る。
+  // その結果、偽の Critical を生んだり真の退行を既存と見逃したりする。
+  // 複製を同期し直す代わりに run と境界決定箇所を一つにまとめ、両側がずれないようにする。
+  // kind の既定は制限の厳しい test（ネットワークなし）。
   const policy = sandboxPolicy();
   const trustContext = args.plan ? trustInputFromPlan(args.plan) : undefined;
   const initialVerdict = sandboxVerdict(
@@ -252,6 +322,8 @@ export function runTestDelta(args: TestDeltaArgs): TestDeltaReport {
   // Boundary values are evaluated before the outer finally runs. Close here,
   // before constructing any returned executionBoundary, while the finally
   // remains the exception-path fallback.
+  // 実行境界の値は外側の finally が動く前に評価される。
+  // 返す executionBoundary を作る前にここで閉じ、finally は例外が生じた場合の後始末として残す。
   const closeSession = (): void => {
     if (vmSession?.initialized && closeStatus === undefined) {
       const closed = closeGuestSessionSync(
@@ -291,6 +363,10 @@ export function runTestDelta(args: TestDeltaArgs): TestDeltaReport {
   // is also the honest answer for the measurement itself: with containment
   // unavailable the PR side either refused too or ran somewhere else, and a
   // delta between two differently-shaped runs is worse than no delta.
+  // required は、レビュー対象リポジトリのコマンドをどの段階でもコンテナ外で走らせないという利用者の指定で、この再実行にも適用する。
+  // ベースツリーの内容はベースコミット由来なので、PRのコードがホストに届くこととは別に、設定が全工程で約束どおり効く必要がある。
+  // 測定自体にも拒否が適切である。
+  // 分離が使えないとき PR 側も拒否されたか別環境で走ったかのいずれかで、その差を測ると未測定より誤解を生む。
   const refusal = args.refuse
     ? args.refuse(baseline)
     : refuseUnsandboxedPhase(
@@ -319,6 +395,8 @@ export function runTestDelta(args: TestDeltaArgs): TestDeltaReport {
   }
 
   // Failed for real: a timeout is an infrastructure result and reruns as one.
+  // 実際に失敗したものを対象とする。
+  // 時間切れはインフラの結果として、再実行でもその扱いにする。
   const failed = (report.test ?? []).filter(
     (t) => !t.timedOut && t.exitCode !== 0,
   );
@@ -330,15 +408,19 @@ export function runTestDelta(args: TestDeltaArgs): TestDeltaReport {
 
   // A programmatic caller may omit `timeout`; `NaN * 1000` reaches spawnSync as
   // an invalid deadline. Fall back to the CLI's own default.
+  // プログラムからの呼び出しでは timeout を省略できる。
+  // NaN に1000を掛けると spawnSync に無効な期限が届くため、CLI と同じ既定値を使う。
   const perCommandMs =
     (Number.isFinite(args.timeout) ? args.timeout : DEFAULT_TIMEOUT_S) * 1000;
   const now = args.now ?? Date.now;
   const startedAt = now();
   const skippedForBudget: string[] = [];
   /** Reruns killed by a deadline the BUDGET shortened, not by their own. */
+  // 個々のコマンドに元からある期限でなく、全体の予算で短くした期限によって打ち切った再実行。
   const budgetClamped: string[] = [];
   const entries: DeltaEntry[] = [];
   /** Commands that did not match the emitter's grammar, so were never run. */
+  // 出力元が生成するコマンドの文法に一致せず、実行しなかったコマンド。
   const skippedUnrecognised: string[] = [];
   try {
     if (vmSession) {
@@ -396,6 +478,11 @@ export function runTestDelta(args: TestDeltaArgs): TestDeltaReport {
       // sub-second command still gets a usable window, and capped by the
       // per-command deadline so a slow command is not skipped for wanting more
       // than it would ever be given.
+      // test-efficacy が変異版の実行に基準測定値を使うように、各回に必要な枠はPR側での実行時間から見積もる。
+      // 一律5秒なら、残り6秒でも開始し、確実な時間切れを後で budgetClamped が説明することになる。
+      // 入らない再実行は始めない方が安く正確である。
+      // seconds はPR側での実測、ベースもビルド済みで準備されているため最も近い推定値になる。
+      // 1秒未満のコマンドにも実用的な時間を与える下限を設け、長いコマンドに与えることのない時間を予約して見送らないよう個別の期限を上限にする。
       const estimateMs = Math.max((t.seconds ?? 0) * 1000, 30_000);
       if (remaining < Math.min(estimateMs, perCommandMs)) {
         skippedForBudget.push(t.command);
@@ -414,6 +501,12 @@ export function runTestDelta(args: TestDeltaArgs): TestDeltaReport {
       // Non-empty too: the producer OMITS the field when nothing failed to
       // parse, so an empty array can only be hand-made — and taking it as
       // authoritative would skip the reparse and understate both sets.
+      // build-test が省略前の出力で測った失敗集合を優先し、その項目の導入以前のレポートでは長さを抑えた出力から解析し直す。
+      // ベース側と同じく、省略後の出力は情報を失うが取得時の出力は完全だからである。
+      // ここが唯一の読み手であり、レポートは他の処理も編集し得るので、形を検証する。
+      // failingFiles が文字列配列でなければ、そのまま .filter に渡して例外を出さず、測定値なしとして欠落時と同じ代替を使う。
+      // 空配列も許さない。
+      // 生成側は何も読めなければ項目自体を省くので、手製の空配列を正本にして再解析を飛ばすと両集合を少なく数えてしまう。
       const measured =
         Array.isArray(t.failingFiles) &&
         t.failingFiles.length > 0 &&
@@ -425,11 +518,15 @@ export function runTestDelta(args: TestDeltaArgs): TestDeltaReport {
       // A clamped deadline is not the same fact as a slow command: if the
       // budget cut this rerun short, "timed out — infrastructure" would send the
       // reader hunting a hang that is really an exhausted budget. Record which.
+      // 全体予算が短くした期限はコマンド自体が遅いという意味ではない。
+      // 「インフラの時間切れ」とだけ伝えると、実際には予算切れなのに読み手が停止した処理を探すため、どちらの理由かを記録する。
       const clamped = remaining < perCommandMs;
       const base = exec(t.command, baseline, Math.min(perCommandMs, remaining));
       if (base.timedOut && clamped) budgetClamped.push(t.command);
       // Prefer what the run itself measured off the untrimmed text; fall back to
       // re-parsing the bounded output only for a seam that supplies neither.
+      // 実行自身が省略前のテキストから測った値を優先する。
+      // テストなどの差し替えでその情報がない場合だけ、長さを抑えた出力を解析し直す。
       const baseFailingFiles = base.timedOut
         ? []
         : (base.failingFiles ?? failingFilesOf(base.output, baseline));
@@ -437,6 +534,8 @@ export function runTestDelta(args: TestDeltaArgs): TestDeltaReport {
       // parsed NOTHING attributes nothing — regardless of what the base rerun
       // managed to parse. Requiring both sides to be empty silently dropped a
       // failed command whose FAIL lines the trim had scattered.
+      // netNew と shared はPR側を元に導くので、ベース側で何件読めても、PR側で何も解析できなければ帰属はできない。
+      // 両側が空の場合だけとしていたときは、省略で FAIL 行が欠けた失敗コマンドを黙って除いていた。
       const unparsed = prFailingFiles.length === 0;
       // Only when the PR side had to be re-parsed out of build-test's STORED
       // output, which that command trimmed. A report that carries `failingFiles`
@@ -448,6 +547,11 @@ export function runTestDelta(args: TestDeltaArgs): TestDeltaReport {
       // dropped is missing from `shared` when base fails it too, and missing from
       // `netNew` when only the PR side does — the direction that loses a failure
       // the PR caused. Hence the capture-time field; this is the legacy seam.
+      // PR側を build-test が省略した保存出力から再解析したときにだけ注意を出す。
+      // failingFiles を持つレポートは省略前に測定しており、同じ注意は誤報になる。
+      // 代替経路では、欠けたファイルが両側の失敗なら shared が減り、PR側だけなら netNew も減って新たな失敗を見逃す。
+      // 以前の「shared だけ」という表現では影響を過小に示していた。
+      // このため取得時の項目を導入し、こちらを旧レポート用に残している。
       const prTruncated =
         measured === undefined && TRIM_MARKER_RE.test(t.output ?? '');
       // A base run that never finished attributes NOTHING: with its failing set
@@ -467,6 +571,14 @@ export function runTestDelta(args: TestDeltaArgs): TestDeltaReport {
       // read as green it would promote a failure the base selection merely
       // left out to netNew. A green base that RAN tests keeps its zero — that
       // is the measurement this command exists for.
+      // ベース実行が完了しなければ失敗集合は不明であり、何も帰属できない。
+      // そこでPR側の失敗を新規とすると、インフラの時間切れから最も強い根拠を捏造してしまう。
+      // 該当ファイルはどちらの一覧にも含めず理由を添える。
+      // ベース側の再実行が失敗し、失敗ファイル名が一つもない場合も同じ。
+      // 未ビルド、node_modules の欠落、PRで追加したワークスペースをベースで解決できない場合、ENOBUFS による切り詰めなどは、非ゼロで終了しても FAIL 行がなく、ここからは成功時の空集合と区別できない。
+      // テストを一つも実行していない結果でPR側の全失敗を netNew としてはいけない。
+      // vitest related がベースで対象なしとなり、No test files found と passWithNoTests により0終了した場合も同様で、選択されなかったテストの失敗を新規と誤認しない。
+      // 実際にテストを走らせて成功した場合のゼロこそ、このコマンドが比較したい測定値である。
       const baseRanNothing =
         base.exitCode === 0 &&
         baseFailingFiles.length === 0 &&

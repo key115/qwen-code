@@ -112,7 +112,7 @@ describe('Goal verifier evidence window', () => {
     );
   const tool = (uuid: string, turnId: string, output: string) =>
     record(uuid, 'tool_result', { turnId, toolResponse: { output } });
-  /** What one record costs the window: itself, its comma, and a new turn id. */
+  /** What one record costs the window: itself, its comma, and a new turn id. （1件のレコードがウィンドウの予算から消費する分です。レコード自体、その区切りのカンマ、新しいターン ID が含まれます。） */
   const cost = (entry: unknown, newTurnId?: string) =>
     Buffer.byteLength(JSON.stringify(entry), 'utf8') +
     1 +
@@ -187,6 +187,9 @@ describe('Goal verifier evidence window', () => {
     expect(window.evidence.map((entry) => entry.uuid)).toEqual(['kept']);
     expect(window.turnIds).toEqual(['turn-3']);
     // Records that were never candidates are not "left out".
+    //
+    // 日本語
+    // 最初から候補でなかったレコードは、省略数に含めません。
     expect(window.omitted).toBe(0);
   });
 
@@ -221,6 +224,11 @@ describe('Goal verifier evidence window', () => {
     // `small-but-older` would fit, but the window is a contiguous tail: a
     // gap in the middle would make `omitted` mean something other than
     // "older than everything present".
+    //
+    // 日本語
+    // `small-but-older` 自体は収まりますが、ウィンドウは末尾から連続する範囲です。
+    // 途中に穴を空けると、`omitted` が
+    // 「表示された最古のレコードより古い」という意味でなくなります。
     expect(window.evidence.map((entry) => entry.uuid)).toEqual(['newest']);
     expect(window.turnIds).toEqual(['turn-3']);
     expect(window.omitted).toBe(3);
@@ -265,6 +273,10 @@ describe('Goal verifier evidence window', () => {
   it('classifies a legacy direct exec result from its response name alone', () => {
     // No assistant partner carries this call id anywhere in the chain, so the
     // structured response name is the only thing that can identify script output.
+    //
+    // 日本語
+    // チェーンのどこにもこの呼び出し ID を持つ対のアシスタントレコードがありません。
+    // スクリプトの出力だと識別できる手掛かりは、構造化された応答の名前だけです。
     const legacy = record('legacy-exec', 'tool_result', { turnId: 'turn-3' });
     legacy.message = {
       parts: [
@@ -342,6 +354,12 @@ describe('Goal verifier evidence window', () => {
       // evidence in the window, and thread_block's fixed reply is what a blocked
       // proposal cites as user authority. The wrapper stamp must not reach the
       // rest of the thread family at this layer either.
+      //
+      // 日本語
+      // `infeasible` や `external` の阻害要因が認められるのは、ウィンドウに external_fact の証拠がある場合だけです。
+      // 一方、blocked の提案は thread_block の固定応答を、ユーザー自身の判断の証拠として参照します。
+      // 包んだ呼び出しの印は、この層でも
+      // thread 系列の残りの操作に伝わってはいけません。
       const direct = record('direct-thread', 'tool_result', {
         turnId: 'turn-3',
         provenance: 'tool_result',
@@ -377,6 +395,9 @@ describe('Goal verifier evidence window', () => {
     expect(short.omitted).toBe(1);
 
     // A second record of a turn already listed does not pay for the id again.
+    //
+    // 日本語
+    // すでに一覧にあるターンの2件目のレコードは、同じ ID の分を再度消費しません。
     const sameTurn = [tool('a', 'turn-3', '1'), tool('b', 'turn-3', '2')];
     const [b, a] = build(sameTurn).evidence;
     expect(build(sameTurn, cost(b, 'turn-3') + cost(a)).evidence).toHaveLength(
@@ -398,6 +419,10 @@ describe('Goal verifier evidence window', () => {
 
     // `does-not-fit` has to be rendered to be measured; everything older
     // than it is only counted.
+    //
+    // 日本語
+    // `does-not-fit` は描画してサイズを測る必要があります。
+    // それより古いレコードは件数だけを数えます。
     const window = build(
       [exploding, tool('does-not-fit', 'turn-2', 'x'.repeat(500)), newest],
       budget + 5,
@@ -480,6 +505,10 @@ describe('Goal verifier evidence window', () => {
   it('does not require the current turn to have recorded anything, or to be the newest turn', () => {
     // The lineage checks the citation path needed are not the window's: it
     // reads whatever this Goal revision recorded, newest first.
+    //
+    // 日本語
+    // 引用経路に必要な履歴の連続性の検査は、ウィンドウの抽出条件とは異なります。
+    // このゴールのリビジョンが記録したものを、新しい順にそのまま読み取ります。
     const window = build(
       [tool('previous', 'turn-2', 'ok')],
       256_000,

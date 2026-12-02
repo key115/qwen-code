@@ -25,6 +25,13 @@ import java.util.regex.Pattern;
  * it names this URL's Session and terminal; it never re-reads a principal.
  * The ticket names its binding without the lease, so the upgrade re-reads the
  * binding and refuses one that changed since admission.
+ *
+ * 日本語
+ * ブラウザーが端末 WebSocket のアップグレード時に提示した短命のチケットを消費する。ブラウザーでは
+ * WebSocket の認証ヘッダーを設定できないため、認証済みのチケット発行エンドポイントで端末へのアクセス可否を
+ * すべて検証し、その結果をベアラーサブプロトコルで渡す使い捨てチケットに紐付ける。アップグレードではチケットを消費し、
+ * URL の Session と端末が一致することを再確認する。プリンシパルを読み直すことはない。
+ * チケットはリースを含めずに紐付けを特定するため、アップグレード時に紐付けを再取得し、受理後に変化していれば拒否する。
  */
 public final class TerminalRelayHandshakeInterceptor implements HandshakeInterceptor {
     public static final String BINDING_ATTRIBUTE =
@@ -33,7 +40,7 @@ public final class TerminalRelayHandshakeInterceptor implements HandshakeInterce
             TerminalRelayHandshakeInterceptor.class.getName() + ".sessionId";
     public static final String TERMINAL_ATTRIBUTE =
             TerminalRelayHandshakeInterceptor.class.getName() + ".terminalId";
-    /** Keep in sync with the Web Shell's bearer subprotocol prefix. */
+    /** Keep in sync with the Web Shell's bearer subprotocol prefix. （Web Shell のベアラーサブプロトコルの接頭辞とそろえる。） */
     public static final String BEARER_SUBPROTOCOL_PREFIX = "qwen-bearer.";
     private static final Pattern SESSION_PATH = Pattern.compile(
             "^" + PublicSurface
@@ -61,6 +68,11 @@ public final class TerminalRelayHandshakeInterceptor implements HandshakeInterce
         // The router's own normalized path (decoded, matrix-stripped), the
         // same derivation the header filters exempt on — a hand-rolled
         // context-strip could disagree with them on an encoded spelling.
+        //
+        // 日本語
+        // ヘッダーフィルターが例外を判定するときと同様、ルーターが算出した正規化済みパス（デコードし、
+        // マトリックスパラメーターを除いたもの）を使う。コンテキストパスを
+        // 独自に除去すると、エンコードされた表記の解釈が食い違い得る。
         String path = PublicSurface
                 .pathWithinApplication(http);
         Matcher matcher = SESSION_PATH.matcher(path);
@@ -100,7 +112,7 @@ public final class TerminalRelayHandshakeInterceptor implements HandshakeInterce
         return true;
     }
 
-    /** The ticket rides the bearer subprotocol; never a URL parameter. */
+    /** The ticket rides the bearer subprotocol; never a URL parameter. （チケットはベアラーサブプロトコルで渡す。URL パラメーターには含めない。） */
     private static String bearerTicket(HttpServletRequest http) {
         String protocols = http.getHeader("Sec-WebSocket-Protocol");
         if (protocols == null) {
@@ -120,5 +132,8 @@ public final class TerminalRelayHandshakeInterceptor implements HandshakeInterce
             ServerHttpResponse response, WebSocketHandler wsHandler,
             Exception exception) {
         // Nothing to clean up: the relay owns the worker connection lifecycle.
+        //
+        // 日本語
+        // ワーカー接続のライフサイクルは中継側が管理するため、ここで行う後始末はない。
     }
 }

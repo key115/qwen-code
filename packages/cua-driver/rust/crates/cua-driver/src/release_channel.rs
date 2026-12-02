@@ -1,4 +1,6 @@
 //! Persistent stable/nightly update-channel preference.
+//!
+//! 安定版またはナイトリー版という更新チャネルの選択を保存する。
 
 use std::fmt;
 use std::path::PathBuf;
@@ -110,6 +112,8 @@ fn set_at(path: &std::path::Path, channel: ReleaseChannel) -> Result<(), String>
     if let Err(error) = std::fs::rename(&temporary, &path) {
         // std::fs::rename cannot replace an existing destination on Windows.
         // Keep partial contents out of the canonical path on all platforms.
+        // Windows の std::fs::rename では、移動先に既存のファイルがあると
+        // 置き換えられない。どのプラットフォームでも正規のパスに書きかけの内容を残さない。
         if path.exists() {
             std::fs::remove_file(&path)
                 .map_err(|remove| format!("cannot replace {}: {remove}", path.display()))?;

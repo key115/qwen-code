@@ -1,4 +1,6 @@
 //! Exact Linux AT-SPI handling for Chromium's browser-owned debugging consent.
+//!
+//! Chromium 自身が管理するデバッグの同意画面を、Linux の AT-SPI で正確に扱う。
 
 use std::time::{Duration, Instant};
 

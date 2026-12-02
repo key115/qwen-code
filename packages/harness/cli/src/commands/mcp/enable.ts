@@ -51,6 +51,7 @@ async function handleEnable(
   const settings = await resolveCommandSettings();
 
   // Get all servers including extensions
+  // 拡張機能で追加されたものも含め、すべてのサーバーを取得する。
   const mcpServers = await getMcpServersFromConfig(
     settings.merged,
     commandOptions.projectConfigValidator,

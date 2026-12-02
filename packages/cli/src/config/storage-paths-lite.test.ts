@@ -49,6 +49,10 @@ describe('settings locations in a given environment', () => {
 
   // A session host locates its user directory with core's Storage; the
   // evaluation must locate the same one.
+  //
+  // 日本語
+  // セッションホストはコアの Storage でユーザーディレクトリを特定する。
+  // 評価でも同じ場所を特定する必要がある。
   it.each(['~', '~/qwen', '~\\qwen', '~qwen', 'qwen', home, '', undefined])(
     'locates QWEN_HOME=%j where core does',
     (value) => {
@@ -138,6 +142,9 @@ describe('settings locations in a given environment', () => {
   });
 
   // The oracle for the model: what a real child process reads.
+  //
+  // 日本語
+  // モデルとの比較に使う正解は、実際の子プロセスから読み取った値。
   it('agrees with what a spawned process reads from its process.env', () => {
     const names = [
       'INHERITED',
@@ -182,6 +189,9 @@ describe('settings locations in a given environment', () => {
     runOn('win32');
 
     // Windows keeps the current directory of each drive under such a name.
+    //
+    // 日本語
+    // Windows はドライブごとのカレントディレクトリをこのような名前で保持する。
     expect({ ...passedEnvironment({ '=C:': 'C:\\qwen' }) }).toStrictEqual({
       '=C:': 'C:\\qwen',
     });
@@ -256,6 +266,9 @@ describe('settings locations in a given environment', () => {
     const other = path.resolve('/other');
 
     // Upper case sorts first, so the exact name wins over other spellings.
+    //
+    // 日本語
+    // 大文字がソート順で先になるため、目的の表記がほかの表記より優先される。
     expect(getGlobalQwenDirLite({ qwen_home: other, QWEN_HOME: home })).toBe(
       home,
     );
@@ -263,6 +276,9 @@ describe('settings locations in a given environment', () => {
       home,
     );
     // A first spelling without a value is not passed on at all.
+    //
+    // 日本語
+    // ソート順の先頭にある表記に値がなければ、変数自体を渡さない。
     expect(
       getGlobalQwenDirLite({ QWEN_HOME: undefined, qwen_home: other }),
     ).toBe(path.join(os.homedir(), '.qwen'));

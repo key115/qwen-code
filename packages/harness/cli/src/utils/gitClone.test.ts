@@ -20,6 +20,7 @@ import path from 'node:path';
 import { cloneFromGit } from './gitClone.js';
 
 // Exercise real Git: mocks cannot catch dependency-level argument rejection.
+// 実際の Git を動かす。依存する実装に引数を拒否される問題はモックでは検出できない。
 describe('cloneFromGit with real Git', () => {
   let root: string;
   let source: string;

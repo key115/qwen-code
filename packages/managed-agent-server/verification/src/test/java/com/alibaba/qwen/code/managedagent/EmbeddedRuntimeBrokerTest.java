@@ -44,6 +44,9 @@ class EmbeddedRuntimeBrokerTest {
         // The never-answering step backstop is twice the operation lease; it
         // must stay above the provisioner and transport declared waits, or a
         // slow-but-healthy runtime is cut mid-wait and never converges.
+        // 応答のないステップに対する最終的な待ち時間は操作リースの 2 倍である。プロビジョナーと転送経路
+        // が宣言する待ち時間より長く保つ必要がある。これを下回ると、遅いだけで正常な Runtime が待機中に
+        // 打ち切られ、処理が収束しない。
         long stepCallTimeoutMillis = EmbeddedRuntimeBroker.LEASE.toMillis() * 2;
         assertThat(stepCallTimeoutMillis)
                 .isGreaterThan(com.alibaba.qwen.code.runtimebroker.provisioning.local.LocalProcessRuntimeProvisioner.READY_TIMEOUT.toMillis());
@@ -183,6 +186,9 @@ class EmbeddedRuntimeBrokerTest {
         // No in-process drain entry: the resolver must reject every
         // closed-or-closing row durably, so the retired set no longer grows
         // on the lifecycle path and the fence survives restarts.
+        // プロセス内のドレイン記録には頼らず、解決処理が永続データに基づいてクローズ済みまたはクローズ中
+        // の行をすべて拒否する。こうしてライフサイクル操作のたびに終了済みの集合を増やす必要がなくなり、
+        // 再起動後も制限が効く。
         when(store.findSessionById(SESSION_ID)).thenReturn(
                 Optional.of(new SessionRecord("tenant-a", SESSION_ID,
                         "qwen-code", null, status, null, null, 0, 0, 1,
@@ -204,6 +210,8 @@ class EmbeddedRuntimeBrokerTest {
         // deliver() settles before completing the operation, so drain() reads
         // the row while it is still CLOSING and must not count on the
         // in-process set: the durable fence has to refuse the warm.
+        // deliver() は操作を完了させる前に結果を確定するため、drain() が行を読む時点ではまだ CLOSING
+        // である。プロセス内の集合に頼らず、永続化された状態でウォームアップを拒否する必要がある。
         when(store.findSessionById(SESSION_ID)).thenReturn(
                 Optional.of(new SessionRecord("tenant-a", SESSION_ID,
                         "qwen-code", null, "CLOSING", null, null, 0, 0, 1,
@@ -226,6 +234,8 @@ class EmbeddedRuntimeBrokerTest {
         // A vanished row is the one state the durable fence cannot cover;
         // the in-process entry keeps the closed refusal instead of the
         // not-owned one.
+        // 永続化された制御だけでは扱えないのは、行自体が消えた場合である。このときはプロセス内の記録を
+        // 使い、所有していないという拒否ではなく、クローズ済みという拒否を維持する。
         when(store.findSessionById(SESSION_ID)).thenReturn(Optional.empty());
         try (EmbeddedRuntimeBroker broker = broker(store, properties())) {
             broker.drain(SESSION_ID).toCompletableFuture().join();
@@ -262,6 +272,8 @@ class EmbeddedRuntimeBrokerTest {
         try (EmbeddedRuntimeBroker broker = broker(store, properties())) {
             // The durable row fences CLOSED, so drain() adds no in-process
             // entry for it; the re-warm still refuses.
+            // CLOSED の状態は永続行で制御できるため、drain() はこの行のプロセス内記録を追加しない。
+            // 再度のウォームアップも拒否する。
             broker.drain(SESSION_ID).toCompletableFuture().join();
             assertThatThrownBy(() -> broker.warm(SESSION_ID)
                     .toCompletableFuture().join())
@@ -295,6 +307,9 @@ class EmbeddedRuntimeBrokerTest {
             // The admission fence refuses new work on a closed Session, but
             // release is teardown: it must still resolve the Session's scope
             // so an already-released Runtime Session answers idempotently.
+            // クローズ済み Session での新しい作業は受け入れ時に拒否するが、解放は後片付けである。
+            // すでに解放済みの Runtime Session に冪等に応答するため、Session のスコープは引き続き解決
+            // する。
             assertThat(broker.service().release(SESSION_ID, RUNTIME_ID)
                     .toCompletableFuture().join()).isTrue();
         }
@@ -313,6 +328,8 @@ class EmbeddedRuntimeBrokerTest {
         try (EmbeddedRuntimeBroker broker = broker(store, properties())) {
             // A Runtime Session this process does not hold would provision a
             // Runtime, which is new work on a closed Session.
+            // このプロセスが保持していない Runtime Session では Runtime のプロビジョニングが必要になり、
+            // クローズ済み Session 上で新しい作業を始めることになる。
             assertThatThrownBy(() -> broker.service().acquire(SESSION_ID,
                     RUNTIME_ID, "bootstrap").toCompletableFuture().join())
                     .hasCauseInstanceOf(RuntimeBrokerException.class)
@@ -359,6 +376,9 @@ class EmbeddedRuntimeBrokerTest {
             // resolves the Session's scope, and the binding check reports
             // the execution's recorded generation as unanswerable — the
             // binding it was dispatched to is gone from this Broker.
+            // UNKNOWN の結果の照合は、クローズ後に証跡を確認する処理である。書き込み制限で先に応答せず、
+            // Session のスコープを解決する。実行の送信先だったバインディングはこの Broker にもうないため、
+            // バインディングの検査が記録上の世代について回答不能と報告する。
             RuntimeBrokerService service = serviceOf(broker);
             assertThatThrownBy(() -> service.reconcileExecution(SESSION_ID,
                     RUNTIME_ID, "call-1").toCompletableFuture().join())
@@ -439,6 +459,8 @@ class EmbeddedRuntimeBrokerTest {
         // An absent value binds as null and a suffix-less one as seconds;
         // every shape below the floor must be refused here rather than
         // degrade each v3 execution later.
+        // 設定の値がなければ null、単位の接尾辞がなければ秒としてバインドする。下限未満の指定はすべて
+        // ここで拒否し、後で一つ一つの v3 実行が影響を受けることを防ぐ。
         for (java.time.Duration window : new java.time.Duration[] {
                 null, java.time.Duration.ZERO, java.time.Duration.ofMillis(-1),
                 java.time.Duration.ofMillis(999)}) {
@@ -469,6 +491,7 @@ class EmbeddedRuntimeBrokerTest {
                 broker.getIsolationClass());
         // persistedSession confirms the historical record's parent binding
         // before it settles anything.
+        // persistedSession は何かを確定する前に、履歴レコードの親バインディングを確認する。
         RuntimeBindingRecord binding = bindings.findOrCreate(
                 new RuntimeProvisionRequest(scope, null));
         RuntimeSessionRecord acquiring = new RuntimeSessionRecord(
@@ -540,6 +563,7 @@ class EmbeddedRuntimeBrokerTest {
                     .isInstanceOfSatisfying(RuntimeBrokerException.class,
                             error -> assertThat(error.getCode()).isEqualTo("workspace_unavailable"));
             // A mount replaced after boot is not the administrator's mount.
+            // 起動後に差し替えられたマウントは、管理者が指定したマウントではない。
             Path elsewhere = java.nio.file.Files.createDirectory(temp.toRealPath().resolve("elsewhere"));
             java.nio.file.Files.delete(storage);
             java.nio.file.Files.createSymbolicLink(storage, elsewhere);

@@ -149,6 +149,9 @@ describe('wrapForMultiplexer', () => {
     delete process.env['STY'];
     const seq = `\x1b]9;hello${BEL}`;
     // ESC bytes in payload should be doubled
+    //
+    // 日本語
+    // ペイロード内の ESC バイトは 2 つ重ねる必要がある。
     expect(wrapForMultiplexer(seq)).toBe(
       `\x1bPtmux;\x1b\x1b]9;hello${BEL}\x1b\\`,
     );
@@ -215,14 +218,23 @@ describe('oscKittyNotify', () => {
     const b64Title = Buffer.from('Title', 'utf8').toString('base64');
     const b64Body = Buffer.from('Body', 'utf8').toString('base64');
     // Step 1: title with e=1 (base64)
+    //
+    // 日本語
+    // 手順 1。タイトルを e=1（Base64）で送る。
     expect(seqs[0]).toContain('i=42:d=0:p=title:e=1');
     expect(seqs[0]).toContain(b64Title);
     expect(seqs[0]).not.toContain('Title');
     // Step 2: body with e=1 (base64)
+    //
+    // 日本語
+    // 手順 2。本文を e=1（Base64）で送る。
     expect(seqs[1]).toContain('i=42:p=body:e=1');
     expect(seqs[1]).toContain(b64Body);
     expect(seqs[1]).not.toContain('Body');
     // Step 3: activate (no payload to encode)
+    //
+    // 日本語
+    // 手順 3。通知を有効にする。エンコードするペイロードはない。
     expect(seqs[2]).toContain('i=42:d=1:a=focus');
   });
 });

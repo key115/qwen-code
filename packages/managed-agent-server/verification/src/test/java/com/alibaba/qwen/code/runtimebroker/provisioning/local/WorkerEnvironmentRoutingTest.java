@@ -26,6 +26,9 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  * Both worker launch paths must inherit the server environment through the
  * filter. The surefire configuration sets the probe variables; a worker that
  * records its own environment proves what actually reached it.
+ *
+ * どちらのワーカー起動経路でも、フィルターを通してサーバーの環境を継承する必要がある。Surefire
+ * の設定が検証用変数を設定し、ワーカー自身が環境を記録することで実際に届いた値を確認する。
  */
 class WorkerEnvironmentRoutingTest {
     private static final List<String> REMOVED = List.of("QWEN_MANAGED_AGENT_WORKER_ENV_PROBE",
@@ -58,6 +61,7 @@ class WorkerEnvironmentRoutingTest {
         try (var provisioner = new LocalProcessRuntimeProvisioner(worker(names), directory,
                 new HttpRuntimeTransport(), ignored -> "storage:a", store)) {
             // Without a seed the store records the launch intent the durable path requires.
+            // シードを指定しない場合、ストアが永続化経路の必要とする起動の意図を記録する。
             launchFailure = awaitFailure(provisioner.provision(request()));
         }
         assertTrue(recordedLaunch(directory), "the durable path records its launch in the store");
@@ -76,6 +80,8 @@ class WorkerEnvironmentRoutingTest {
                 && REMOVED.stream().allMatch(name -> System.getenv(name) != null);
         // The surefire block is the only writer of these names. An IDE run should
         // skip, but a CI run without them means the pin was dropped, so it fails.
+        // これらの変数名に値を設定するのは Surefire の設定だけである。IDE 実行ではスキップしてよいが、
+        // CI で欠けている場合は検証条件自体が外れたことを意味するので失敗させる。
         if (!present && "true".equals(System.getenv("GITHUB_ACTIONS"))) {
             throw new AssertionError("the surefire configuration sets the worker environment probes");
         }
@@ -104,6 +110,7 @@ class WorkerEnvironmentRoutingTest {
             return expected;
         } catch (ExecutionException | TimeoutException expected) {
             // The worker records its environment and exits non-zero, so the launch fails.
+            // ワーカーは自身の環境を記録して 0 以外で終了するため、起動は失敗する。
             return expected;
         }
         return null;

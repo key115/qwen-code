@@ -14,6 +14,10 @@ import {
 
 // A LoadedSettings stub exposing forScope()/user/workspace/isTrusted — enough
 // for the scope-resolution helpers, which only read those.
+//
+// 日本語
+// forScope()、user、workspace、isTrusted を公開する LoadedSettings のスタブ。
+// スコープを解決するヘルパーが読むのはこれらだけなので、この構成で足りる。
 function makeLoaded({
   isTrusted,
   user = {},
@@ -48,6 +52,10 @@ function makeSettings({
 
   // When undefined, treat as "not present in this scope" (the key is omitted),
   // matching how LoadedSettings is shaped when a settings file doesn't define it.
+  //
+  // 日本語
+  // undefined は、このスコープにキーが存在せず省略された場合として扱う。
+  // 設定ファイルで定義していない場合の LoadedSettings と同じ形にする。
   if (userModelProviders !== undefined) {
     userSettings['modelProviders'] = userModelProviders;
   }

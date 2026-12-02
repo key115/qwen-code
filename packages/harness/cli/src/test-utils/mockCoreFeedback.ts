@@ -17,6 +17,10 @@ type Severity = 'info' | 'warning' | 'error';
  * The returned `emitFeedback` spy records `(severity, message)` pairs with ANSI
  * styling optionally stripped, so assertions can match plain text.
  */
+// 単独で動くサブコマンドがユーザー向けの出力に使う正式な経路
+// `coreEvents.emitFeedback` を置き換える。
+// 返す `emitFeedback` スパイは `(severity, message)` の
+// 組を記録する。必要に応じて ANSI 装飾を除いて平文で検証できる。
 export function createMockCoreFeedback(options: { stripAnsi?: boolean } = {}) {
   const emitFeedback = vi.fn();
   const coreEvents = {
@@ -56,6 +60,9 @@ export function createMockCoreFeedback(options: { stripAnsi?: boolean } = {}) {
  * });
  * ```
  */
+// `coreEvents.emitFeedback` だけを差し替えて本来のモジュールを使いたいテスト向けの
+// `vi.mock('@qwen-code/core', ...)` 補助関数。
+// 例
 export function withMockCoreFeedback<T extends Record<string, unknown>>(
   actual: T,
   mockCoreEvents: ReturnType<typeof createMockCoreFeedback>['coreEvents'],

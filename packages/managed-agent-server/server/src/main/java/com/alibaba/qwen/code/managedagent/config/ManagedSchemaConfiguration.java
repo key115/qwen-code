@@ -57,6 +57,9 @@ public class ManagedSchemaConfiguration {
                         "A history-only catalog is not a fresh Managed database");
             }
             // Broker may have initialized the same canonical baseline first.
+            //
+            // 日本語
+            // 同じ正規のベースラインを Broker が先に初期化している場合がある。
             if (populated) {
                 ManagedSchema.validate(source);
                 if (!history) {

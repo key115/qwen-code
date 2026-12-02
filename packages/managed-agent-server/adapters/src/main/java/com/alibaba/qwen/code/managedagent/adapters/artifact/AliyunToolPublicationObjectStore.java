@@ -22,7 +22,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.function.Supplier;
 
-/** Private OSS profile: immutable keys in a bucket that has never enabled versioning. */
+/** Private OSS profile: immutable keys in a bucket that has never enabled versioning. （非公開の OSS プロファイル。バージョニングを一度も有効にしていないバケットで、変更不可のキーを使う。） */
 public final class AliyunToolPublicationObjectStore implements ToolPublicationObjectStore {
     private static final Set<String> TRANSIENT_CLIENT_ERRORS = Set.of(
             "ConnectionTimeout", "SocketTimeout", "ConnectionRefused",
@@ -34,6 +34,10 @@ public final class AliyunToolPublicationObjectStore implements ToolPublicationOb
     public static void configureClientRetries(ClientConfiguration configuration) {
         // A nonzero limit exposes the failed HTTP status to the strategy. The
         // strategy never retries; the guarded read loop owns every new request.
+        //
+        // 日本語
+        // 上限を 0 以外にすると、失敗時の HTTP ステータスが戦略に渡る。
+        // 戦略自身は再試行せず、新しい各要求は検査付きの読み取りループが発行する。
         configuration.setMaxErrorRetry(1);
         configuration.setRetryStrategy(new RetryStrategy() {
             @Override
@@ -120,6 +124,11 @@ public final class AliyunToolPublicationObjectStore implements ToolPublicationOb
     // Reads rely on the caller's length and SHA-256 verification and fail closed on
     // mismatch; only put/delete re-probe versioning, where a bucket drifted after
     // construction would break forbid-overwrite or turn deletion into a delete marker.
+    //
+    // 日本語
+    // 読み取りでは呼び出し側が長さと SHA-256 を検証し、不一致なら拒否する。
+    // バージョニングを再確認するのは put/delete だけである。構築後にバケット設定が
+    // 変わると、上書き禁止を守れなくなるか、削除が削除マーカーの追加に変わるためである。
     @Override
     public InputStream open(String key, Runnable guard) {
         return read(() -> client.getObject(bucket, key), guard).getObjectContent();

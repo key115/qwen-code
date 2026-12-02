@@ -10,6 +10,8 @@
  * that runs it, so these assert the disclosures rather than the layout: what is
  * claimed, what is hidden, and what already touched the disk.
  */
+// この画面はピアのメッセージと、その実行を許可する操作を並べて示す。
+// 検証するのは配置よりも、どの情報が自己申告か、画面に収まらない内容があるか、何がすでにディスクに保存されたかが伝わること。
 
 import { peerHandle, type HeldMessageSummary } from '@qwen-code/core';
 import { act } from 'react';
@@ -42,6 +44,9 @@ function summary(
  * wrap is absent from the raw frame. Flattening lets a test assert what the
  * dialog says without also asserting where the terminal happened to break it.
  */
+// 描画結果から枠線と折り返しを除く。
+// Ink は段落を画面の幅で折り返すので、改行をまたぐ文はそのままでは検索できない。
+// 行をつなげれば、端末幅に依存せずメッセージの内容を検証できる。
 function flatten(frame: string | undefined): string {
   return (frame ?? '')
     .replace(/[│╭╮╰╯─]/g, ' ')
@@ -78,6 +83,8 @@ describe('PeerInboundApprovalDialog', () => {
   // costs nothing at compile time and simply renders no reason at all — asking
   // someone to approve a message without telling them why it was stopped. Every
   // cause the gate can prompt on therefore needs an assertion of its own.
+  // 理由の説明は文字列をキーとした表から引くため、理由の項目が欠けていてもコンパイル時には分からず、停止理由を告げずに承認を求めてしまう。
+  // 確認を求め得る理由ごとに、それぞれの説明をテストする。
   it.each([
     ['no-mode-asserted', 'bypasses permission checks'],
     ['mode-mismatch', 'different permission posture'],
@@ -98,6 +105,8 @@ describe('PeerInboundApprovalDialog', () => {
 
   // [AC17] Identity here is a claim. Presenting it as anything more would turn
   // a display convention into a trust signal.
+  // AC17 で扱う送信者情報は自己申告。
+  // 本人確認済みであるかのように見せると、表示上の取り決めを信頼の根拠と誤解させてしまう。
   it('labels the sender as unverified', async () => {
     const { lastFrame } = await renderWithProviders(
       <PeerInboundApprovalDialog request={request()} onComplete={vi.fn()} />,
@@ -109,6 +118,8 @@ describe('PeerInboundApprovalDialog', () => {
 
   // The handle is computed from the reply address, so it is the part of the
   // attribution that lines up with `/peers`. The name stays marked as a claim.
+  // ハンドルは返信先アドレスから算出するため、/peers の一覧と照合できる。
+  // 表示名には引き続き自己申告であることを明記する。
   it('attributes by the handle derived from the reply address', async () => {
     const { lastFrame } = await renderWithProviders(
       <PeerInboundApprovalDialog request={request()} onComplete={vi.fn()} />,
@@ -148,6 +159,7 @@ describe('PeerInboundApprovalDialog', () => {
 
   // [AC17] Truncation is only safe if the user is told they are approving more
   // than they can see.
+  // AC17 で本文を一部だけ表示する場合、承認の対象には表示されていない部分も含まれることをユーザーに知らせる。
   it('states that approval delivers the full body when truncated', async () => {
     const { lastFrame } = await renderWithProviders(
       <PeerInboundApprovalDialog
@@ -161,6 +173,8 @@ describe('PeerInboundApprovalDialog', () => {
 
   // [AC16] Approving "a message" that silently brought files is not informed
   // consent, so the count and the fact they are already written are shown.
+  // AC16 では添付ファイルの件数と、すでにディスクに保存済みであることを示す。
+  // それを伝えずにメッセージを承認させると、ユーザーは実際の対象を知らずに同意してしまう。
   it('discloses attachments and that declining removes them', async () => {
     const { lastFrame } = await renderWithProviders(
       <PeerInboundApprovalDialog
@@ -172,6 +186,7 @@ describe('PeerInboundApprovalDialog', () => {
     const frame = lastFrame();
     // Fragments rather than sentences: Ink wraps the paragraph at the dialog
     // width, so a phrase that spans a wrap is absent from the frame.
+    // Ink は段落を画面の幅で折り返すため、文全体ではなく、改行をまたがない部分に分けて検証する。
     expect(frame).toContain('2 files arrived');
     expect(frame).toContain('already been');
     expect(frame).toContain('Declining');
@@ -179,6 +194,7 @@ describe('PeerInboundApprovalDialog', () => {
 
   // [AC13] The messages behind this one are not prompted for, so the dialog
   // says where to find them.
+  // AC13 で現在のメッセージの後ろに保留中のものには個別の確認を出さないため、それらを確認できる場所を案内する。
   it('points at /peers for messages held behind this one', async () => {
     const { lastFrame } = await renderWithProviders(
       <PeerInboundApprovalDialog

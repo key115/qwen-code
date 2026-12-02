@@ -3,6 +3,12 @@
 //! Platform walkers keep their complete native cache so original handles stay
 //! resolvable. This module only projects the protocol response to the indexed
 //! rows rendered by the filtered Markdown tree.
+//!
+//! 問い合わせ条件で絞り込んだアクセシビリティスナップショットの共通の応答形式。
+//!
+//! 各プラットフォームのツリー走査処理は、元のハンドルを引き続き解決できるよう
+//! ネイティブキャッシュを完全な形で保つ。ここで絞り込むのはプロトコルの応答だけ
+//! で、フィルター済み Markdown ツリーに描いたインデックス付きの行を返す。
 
 use serde_json::Value;
 use std::collections::HashSet;

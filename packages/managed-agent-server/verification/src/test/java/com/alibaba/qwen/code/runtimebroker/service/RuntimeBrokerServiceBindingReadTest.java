@@ -24,7 +24,9 @@ import java.util.concurrent.atomic.AtomicReference;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 
-/** The live-binding-only read the relay and the cascade bond to. */
+/** The live-binding-only read the relay and the cascade bond to.
+ * 中継処理と連鎖的なクローズ処理が参照する、稼働中のバインディングだけを対象とした照会。
+ */
 class RuntimeBrokerServiceBindingReadTest {
     private static <T> T stub(Class<T> iface) {
         return iface.cast(Proxy.newProxyInstance(iface.getClassLoader(),
@@ -79,15 +81,19 @@ class RuntimeBrokerServiceBindingReadTest {
         RuntimeBindingRecord ready = row("aaa", RuntimeBindingRecord.State.READY);
         rows.set(List.of(inert, ready));
         // A lexically-greater inert id must not beat the older READY row.
+        // 辞書順で大きくても稼働していない ID が、以前の READY 行に優先してはならない。
         assertSame(ready, service.findLatestBindingByHarnessSession("tenant",
                 "session"));
         // Nothing READY? Meant nothing.
+        // READY が一つもなければ、結果は該当なしである。
         rows.set(List.of(inert));
         assertNull(service.findLatestBindingByHarnessSession("tenant",
                 "session"));
         // Two READY rows spanning the page boundary, lower id first:
         // the new Javadoc's rule wins — "the newest READY id wins across
         // pages", never the first page that holds any READY row.
+        // ページ境界をまたいで二つの READY 行を置き、小さい ID を先にする。新しい JavaDoc の規則どおり、
+        // 最初に READY を含むページではなく、全ページの中で最も新しい READY の ID を選ぶ。
         RuntimeBindingRecord readyLow = row("0000a",
                 RuntimeBindingRecord.State.READY);
         RuntimeBindingRecord readyHigh = row("zzzz0",
@@ -105,6 +111,9 @@ class RuntimeBrokerServiceBindingReadTest {
     }
 
     /** The evidence read: any state's newest id across the whole
+     *
+     * 証拠の読み取りでは、全体を走査して状態を問わず最新の ID を返す。退役したバインディングでも過去
+     * のディスパッチを証明できる。
      * traversal — a retired binding still proves its dispatch. */
     @Test
     void answersTheNewestBindingAcrossPagesInAnyState() {
@@ -150,6 +159,7 @@ class RuntimeBrokerServiceBindingReadTest {
                 service.findLatestBindingByHarnessSessionAnyState("tenant",
                         "session"));
         // An all-retired history is a full answer, never an absence.
+        // 履歴がすべて退役済みでも、有効な応答であり該当なしとはしない。
         RuntimeBindingRecord lost = row("0000a",
                 RuntimeBindingRecord.State.LOST);
         rows.set(List.of(lost));
@@ -157,6 +167,7 @@ class RuntimeBrokerServiceBindingReadTest {
                 service.findLatestBindingByHarnessSessionAnyState("tenant",
                         "session"));
         // Only an empty history means nothing ever stood there.
+        // 過去に一度も存在しなかったことを示すのは空の履歴だけである。
         rows.set(List.of());
         assertNull(service.findLatestBindingByHarnessSessionAnyState(
                 "tenant", "session"));

@@ -13,6 +13,9 @@
 // consumers treat 'unknown' identically to 'focused' (no throttling).
 // Subscribers are notified synchronously when focus changes, used by
 // TerminalFocusProvider to avoid polling.
+// DECSET 1004 による端末フォーカスを React の外から参照する通知機構。
+// フォーカス通知に非対応の端末は既定で unknown とし、利用側は focused と同じく頻度を制限しない。
+// 変化時に同期通知することで TerminalFocusProvider は定期確認を省ける。
 export type TerminalFocusState = 'focused' | 'blurred' | 'unknown';
 
 let focusState: TerminalFocusState = 'unknown';
@@ -22,6 +25,7 @@ const subscribers: Set<() => void> = new Set();
 export function setTerminalFocused(v: boolean): void {
   focusState = v ? 'focused' : 'blurred';
   // Notify useSyncExternalStore subscribers
+  // useSyncExternalStore の購読者に通知する。
   for (const cb of subscribers) {
     cb();
   }
@@ -42,6 +46,7 @@ export function getTerminalFocusState(): TerminalFocusState {
 }
 
 // For useSyncExternalStore
+// useSyncExternalStore で使う。
 export function subscribeTerminalFocus(cb: () => void): () => void {
   subscribers.add(cb);
   return () => {

@@ -34,6 +34,9 @@ import type { BashCommandOutcome } from './localSession.shared.js';
  * - The Ctrl+B backgrounding action (backgroundForegroundExecutions)
  * - The /shell interactive command flow (handleShellCommand)
  */
+// フォアグラウンドのシェルコマンド実行と Ctrl+B でのバックグラウンド化を扱うフック。
+// バックグラウンドタスクの UI パネル、進捗、追い出しは共通の TaskRegistry が追跡する。
+// このフックの担当は、フォアグラウンドシェルのフォーカス（activeShellId）、シェル出力の時刻（lastShellOutputTime）、Ctrl+B でのバックグラウンド化（backgroundForegroundExecutions）、/shell の対話コマンド処理（handleShellCommand）に限る。
 export const useExecutionLifecycle = (
   addItemToHistory: UseHistoryManagerReturn['addItem'],
   setPendingHistoryItem: React.Dispatch<
@@ -228,6 +231,8 @@ export const useExecutionLifecycle = (
 
           // Only an explicit abort suppresses model continuation. Execution
           // failures remain completed so the model can explain the error.
+          // 明示的な中止のときだけモデルによる続行を抑止する。
+          // 実行に失敗しても完了扱いにし、モデルがエラーを説明できるようにする。
           if (abortSignal.aborted) {
             return {
               kind: 'cancelled',

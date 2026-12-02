@@ -22,10 +22,14 @@ export type HighlightToken = {
 
 // Command-name characters, matching the set the command loaders produce —
 // namespaced plugin and skill commands use `:` and `.`.
+// コマンドの読み込み処理が作る名前に使える文字。
+// 名前空間付きのプラグインやスキルのコマンドはコロンとピリオドも使う。
 const COMMAND_NAME_CHARS = 'a-zA-Z0-9._:-';
 // A mid-line command has to follow whitespace or CJK punctuation. Imported
 // rather than restated so highlighting can never disagree with what the inline
 // ghost triggers on.
+// 行の途中のコマンドは空白または日中韓の句読記号の後に置く。
+// 行内補完と強調表示の判定を一致させるため、同じ定数をインポートする。
 const COMMAND_SEPARATORS = MID_INPUT_SLASH_SEPARATORS;
 
 // Matches slash commands (e.g., /help), @ references (files or MCP resource URIs),
@@ -39,6 +43,11 @@ const COMMAND_SEPARATORS = MID_INPUT_SLASH_SEPARATORS;
 // The @ pattern uses the same source as the command processor to ensure consistency.
 // It matches any character except strict delimiters (ASCII whitespace, comma, etc.).
 // This supports URIs like `@file:///example.txt` and filenames with Unicode spaces (like NNBSP).
+// /help などのコマンド、ファイルや MCP リソース URI の @ 参照、大きな貼り付けのプレースホルダーに一致する。
+// 行頭の / なら行全体をコマンドとし、行の途中では区切りの後を候補にする。
+// 途中の候補は実在するコマンドに解決できるときだけ強調するので、ls /usr/bin のような一般のパスは通常表示のまま。
+// @ はコマンド処理と同じパターンを使い、ASCII 空白やコンマなどの厳密な区切り以外を許す。
+// ファイル URI や、幅の狭い改行禁止空白を含む Unicode ファイル名にも対応する。
 const HIGHLIGHT_REGEX = new RegExp(
   `(^/[${COMMAND_NAME_CHARS}]+|(?<=[${COMMAND_SEPARATORS}])/[${COMMAND_NAME_CHARS}]+|(?<!\\\\)@${AT_MENTION_HIGHLIGHT_REGEX_SOURCE}|${PASTED_TEXT_PLACEHOLDER_REGEX.source})`,
   'g',
@@ -46,6 +55,7 @@ const HIGHLIGHT_REGEX = new RegExp(
 
 // Trailing punctuation a user would write in prose right after a command
 // ("use /plan." / "用 /plan：") but which is not part of the name.
+// 「use /plan.」や「用 /plan：」のように、文中でコマンドの直後に付くが、名前には含まれない句読点。
 const TRAILING_PUNCTUATION_REGEX = /[.:-]+$/;
 
 const highlightCache = new LRUCache<string, readonly HighlightToken[]>(
@@ -54,6 +64,8 @@ const highlightCache = new LRUCache<string, readonly HighlightToken[]>(
 
 // Command catalogs are memoized upstream, so identity is stable per catalog.
 // Give each one an id so cached tokens can't leak across catalog changes.
+// コマンドカタログは上流でメモ化され同じカタログの参照が安定している。
+// カタログ変更後に古いトークンを流用しないよう個別の ID を付ける。
 const commandSetIds = new WeakMap<ReadonlySet<string>, number>();
 let nextCommandSetId = 0;
 
@@ -77,6 +89,7 @@ function commandSetCacheKey(
  * @returns The matched command name including its leading `/`, or null when
  *   the token is not a command (an ordinary path, say).
  */
+// 行内の /token をコマンドカタログで調べ、見つかれば先頭の / を含むコマンド名を、通常のパスなどコマンドでなければ null を返す。
 function resolveMidLineCommand(
   fullMatch: string,
   knownCommands: ReadonlySet<string> | undefined,
@@ -90,6 +103,7 @@ function resolveMidLineCommand(
   }
   // The name pattern is greedy, so prose punctuation gets swallowed. Retry
   // without it before giving up.
+  // 名前のパターンは最長一致で文章の句読記号まで取り込むため、該当なしと決める前に句読記号を除いて再試行する。
   const trimmed = name.replace(TRAILING_PUNCTUATION_REGEX, '');
   if (trimmed !== name && trimmed && knownCommands.has(trimmed)) {
     return `/${trimmed}`;
@@ -141,6 +155,9 @@ export function parseInputForHighlighting(
         // Mid-line: only a resolvable command earns the accent. Anything else
         // stays part of the surrounding run rather than becoming its own
         // default token, so plain prose tokenizes exactly as it did before.
+        // 行の途中で強調色を付けるのは解決できたコマンドだけ。
+        // それ以外は周囲のテキストの一部に残し、個別の既定色トークンにしない。
+        // これで通常の文章は従来と同じトークン列になる。
         const resolved = resolveMidLineCommand(fullMatch, knownCommands);
         if (resolved === null) {
           continue;
@@ -160,6 +177,8 @@ export function parseInputForHighlighting(
       // A line-leading `/` only invokes a command on the first line; elsewhere
       // it is ordinary text. Mid-line matches already resolved above, so they
       // are commands on any line.
+      // 行頭の / がコマンドを起動するのは最初の行に限り、それ以降は通常のテキストになる。
+      // 行途中の名前はすでに上で解決済みなので、どの行でもコマンドとなる。
       if (type === 'command' && matchIndex === 0 && index !== 0) {
         tokens.push({ text: matchText, type: 'default' });
       } else {

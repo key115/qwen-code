@@ -50,6 +50,7 @@ describe('<ToolMessage /> - Raw Markdown Display Snapshots', () => {
       description: '(raw markdown, alternate buffer)',
     },
     // Test cases where height constraint affects rendering in regular buffer but not alternate
+    // 高さの制限が通常画面バッファの表示だけに影響し、代替画面バッファには影響しない場合を検証する。
     {
       renderMarkdown: true,
       useAlternateBuffer: false,

@@ -53,6 +53,8 @@ class SchedulerHoldTest {
                     .hasMessageContaining("the scheduler takes the hold");
             // The refused hold runs once the busy task returns; it must not
             // park the thread with no caller left to let it go.
+            // 受け付けなかった保持タスクも、先に実行中のタスクが戻れば実行される。解放する呼び出し元がい
+            // なくなった状態でスレッドを占有してはならない。
             busy.countDown();
             CountDownLatch probe = new CountDownLatch(1);
             scheduler.execute(probe::countDown);
@@ -78,6 +80,8 @@ class SchedulerHoldTest {
             });
             // The caller is interrupted while its hold is still queued, the
             // way a case's @Timeout interrupts it mid-take.
+            // 保持処理がまだキューにある間に呼び出し元が割り込まれる。テストの @Timeout が取得の途中で
+            // 割り込む場合に相当する。
             AtomicReference<Throwable> thrown = new AtomicReference<>();
             Thread caller = new Thread(() -> {
                 try {

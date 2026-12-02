@@ -23,7 +23,7 @@ function bashRule(specifier?: string): PermissionRule {
   };
 }
 
-/** `name` with no specifier key, or `name(specifier)`. */
+/** `name` with no specifier key, or `name(specifier)`. （指定子のキーがない `name`、または `name(specifier)` です。） */
 function toolRule(
   name: string,
   toolName: string,
@@ -68,6 +68,11 @@ describe('isDangerousBashRule', () => {
     // Package runners (npx/uvx/pipx/dlx <pkg>, go run) fetch and execute
     // arbitrary code by name. `Bash(npx *)` is a common "always allow"
     // pattern that previously slipped past the classifier in AUTO.
+    //
+    // 日本語
+    // パッケージ実行ツール（npx、uvx、pipx、dlx <pkg>、go run）は、
+    // 名前で任意のコードを取得して実行できます。`Bash(npx *)` はよくある「常に許可」の
+    // パターンで、以前は AUTO で分類器の審査を通過していました。
     'npx',
     'pnpx',
     'uvx',
@@ -112,6 +117,9 @@ describe('isDangerousBashRule', () => {
 
   it('does NOT flag specific interpreter scripts', () => {
     // "python script.py" is a specific command, not an interpreter wildcard.
+    //
+    // 日本語
+    // "python script.py" は具体的なコマンドです。インタープリター全体を対象とするワイルドカードではありません。
     expect(isDangerousBashRule(bashRule('python script.py'))).toBe(false);
   });
 
@@ -119,6 +127,11 @@ describe('isDangerousBashRule', () => {
     // Regression: `Bash(python3:run-tests)` etc. are concrete user-allow rules,
     // like `Bash(npm run test)`. Over-flagging them as "interpreter + colon"
     // silently stripped intentional user allow lists in AUTO mode.
+    //
+    // 日本語
+    // 回帰防止のテストです。`Bash(python3:run-tests)` などは、`Bash(npm run test)` と同じく
+    // ユーザーが具体的に許可したルールです。「インタープリターとコロン」というだけで対象にすると、
+    // ユーザーが意図した許可リストが AUTO モードで気付かないうちに除外されます。
     expect(isDangerousBashRule(bashRule('python3:run-tests'))).toBe(false);
     expect(isDangerousBashRule(bashRule('python:./scripts/build.py'))).toBe(
       false,
@@ -130,6 +143,10 @@ describe('isDangerousBashRule', () => {
   it('DOES flag empty-suffix and wildcard-suffix colon-form rules', () => {
     // `python:` (empty suffix) and `python:*` are interpreter-with-no-
     // specifier — every command runs. Still dangerous.
+    //
+    // 日本語
+    // `python:`（接尾部が空）と `python:*` にはインタープリターに対する具体的な指定がなく、
+    // どのコマンドも実行されるため、引き続き危険と判定します。
     expect(isDangerousBashRule(bashRule('python:'))).toBe(true);
     expect(isDangerousBashRule(bashRule('python:*'))).toBe(true);
     expect(isDangerousBashRule(bashRule('node:*'))).toBe(true);
@@ -145,6 +162,9 @@ describe('isDangerousBashRule', () => {
   });
 
   // ── Regression guards added during PR #4151 review ────────────────────
+  //
+  // 日本語
+  // PR #4151 のレビューで追加した回帰防止テスト
   describe('extended interpreter coverage', () => {
     it.each([
       'php',
@@ -261,12 +281,19 @@ describe('isDangerousBashRule', () => {
     it('flags Monitor allow rules with the same interpreter logic', () => {
       // Monitor is a long-running shell-command runner; broad allow rules
       // on it bypass the AUTO classifier just like Bash(...) ones.
+      //
+      // 日本語
+      // Monitor は長時間動作するシェルコマンドを実行するため、広範な許可ルールでは
+      // Bash(...) と同様に AUTO の分類器の審査が省略されます。
       const monitorFlagged = (specifier?: string) =>
         isDangerousBashRule(toolRule('Monitor', ToolNames.MONITOR, specifier));
       expect(monitorFlagged()).toBe(true);
       expect(monitorFlagged('*')).toBe(true);
       expect(monitorFlagged('python*')).toBe(true);
       // Literal concrete Monitor command is NOT flagged.
+      //
+      // 日本語
+      // Monitor で具体的なコマンドを文字どおり指定した場合は、危険と判定しません。
       expect(monitorFlagged('tail -f log')).toBe(false);
     });
   });
@@ -307,10 +334,10 @@ describe('isDangerousAllowRule (aggregate)', () => {
 describe('findDangerousAllowRules', () => {
   it('returns only the dangerous subset', () => {
     const rules: PermissionRule[] = [
-      bashRule('git status'), // safe
-      bashRule('python'), // dangerous (interpreter)
-      readRule(), // safe
-      agentRule(), // dangerous (any Agent)
+      bashRule('git status'), // safe（安全）
+      bashRule('python'), // dangerous (interpreter)（危険（インタープリター））
+      readRule(), // safe（安全）
+      agentRule(), // dangerous (any Agent)（危険（すべての Agent））
     ];
     const dangerous = findDangerousAllowRules(rules);
     expect(dangerous).toHaveLength(2);

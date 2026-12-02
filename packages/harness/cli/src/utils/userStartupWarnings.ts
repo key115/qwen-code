@@ -34,6 +34,7 @@ type WarningCheck = {
 };
 
 // Individual warning checks
+// 個別の警告条件の検査
 const homeDirectoryCheck: WarningCheck = {
   id: 'home-directory',
   priority: WarningPriority.Low,
@@ -45,6 +46,8 @@ const homeDirectoryCheck: WarningCheck = {
     // A network location is never the home directory, and realpath on it would
     // only repeat a handshake the launch already performed — or throw and
     // report a spurious "could not verify" warning.
+    // ネットワーク上の場所がホームディレクトリになることはない。
+    // そこで realpath を実行すると起動時と同じハンドシェイクを繰り返すか、例外で「検証できない」と誤って警告してしまう。
     if (isFsTouchUnsafePath(workspaceRoot)) {
       return null;
     }
@@ -57,6 +60,7 @@ const homeDirectoryCheck: WarningCheck = {
 
       if (workspaceRealPath === homeRealPath) {
         // If folder trust is enabled and the user trusts the home directory, don't show the warning.
+        // フォルダーの信頼設定が有効で、ユーザーがホームディレクトリを信頼していれば警告を出さない。
         if (
           isFolderTrustEnabled(settings) &&
           isWorkspaceTrusted(settings).isTrusted
@@ -78,6 +82,7 @@ const rootDirectoryCheck: WarningCheck = {
   priority: WarningPriority.High,
   check: async (workspaceRoot: string, _settings: Settings) => {
     // See homeDirectoryCheck: a network location is never a filesystem root.
+    // homeDirectoryCheck と同様、ネットワーク上の場所がファイルシステムのルートになることはない。
     if (isFsTouchUnsafePath(workspaceRoot)) {
       return null;
     }
@@ -87,6 +92,7 @@ const rootDirectoryCheck: WarningCheck = {
       const errorMessage = `Warning: You are running ${BRAND_CLI_NAME} in the root directory. Your entire folder structure will be used for context. It is strongly recommended to run in a project-specific directory.`;
 
       // Check for Unix root directory
+      // Unix のルートディレクトリか確認する。
       if (path.dirname(workspaceRealPath) === workspaceRealPath) {
         return errorMessage;
       }
@@ -123,6 +129,7 @@ const networkWorkingDirectoryCheck: WarningCheck = {
 };
 
 // All warning checks
+// 警告を出す条件の全項目。
 const WARNING_CHECKS: readonly WarningCheck[] = [
   homeDirectoryCheck,
   rootDirectoryCheck,

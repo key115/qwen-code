@@ -40,7 +40,7 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
-/** The relay's state machine against recorded control-plane calls. */
+/** The relay's state machine against recorded control-plane calls. （記録した制御プレーンの呼び出しに照らして、リレーの状態遷移を検証する。） */
 class ChildResultRelayTest {
     private static final String TENANT = "tenant-relay";
     private static final String PARENT = UUID.randomUUID().toString();
@@ -60,7 +60,7 @@ class ChildResultRelayTest {
 
     private static final class RecordingHarness implements HarnessConnector {
         final List<Map<String, Object>> operations = new CopyOnWriteArrayList<>();
-        /** Message operations, each with the Session it went to. */
+        /** Message operations, each with the Session it went to. （各メッセージ操作と、その操作を送ったセッション。） */
         final List<Map<String, Object>> messageOperations =
                 new CopyOnWriteArrayList<>();
         volatile String refuseMessageCode;
@@ -137,6 +137,9 @@ class ChildResultRelayTest {
 
         /** The route's `409 child_operation_record` — the parent's own
          * committed veto, never a transient shape, represented by the
+         *
+         * 経路が返す 409 child_operation_record は親自身がコミットした拒否であり、一時的な状態ではない。
+         * Harness の契約境界でこれを表現する。
          * Harness contract boundary. */
         private static HarnessHttpFailure recordRefusal() {
             return refusal("child_operation_record");
@@ -167,6 +170,8 @@ class ChildResultRelayTest {
         // As the store does: a recorded finish request answers its row;
         // the same request — and a discard over a recorded discard_pinned
         // — answers the row unchanged; a snapshot's merge is its discard.
+        // ストアと同じ動作。記録済みの終了要求にはその行を返す。同じ要求の再送と、記録済みの
+        // discard_pinned に対する破棄は行を変えずに返す。スナップショットのマージ要求は破棄として扱う。
         when(childWorkspaces.requestFinish(anyString(), anyString(),
                 anyString(), anyString())).thenAnswer(args -> {
                     JdbcChildWorkspaceStore.Row before = childWorkspaces.find(
@@ -277,6 +282,7 @@ class ChildResultRelayTest {
     void completesTheToolArmWithoutANotification() {
         // The same walk on the tool arm: the same commits, and never a
         // bundled wake input on the acceptance op.
+        // ツール分岐も同じ順序で同じ内容をコミットする。受付の操作に起床入力をまとめることはない。
         when(store.readResource(TENANT, PARENT, "resource-body")).thenReturn(
                 "{\"kind\":\"child_agent\","
                         + "\"inputRef\":{\"resourceId\":\"resource-input\"},"
@@ -344,6 +350,8 @@ class ChildResultRelayTest {
         // The acceptance is committed: the next scan must still issue the
         // relay's own mark_accepted — the early-out covers only arms past
         // delivering, never the delivering arm itself.
+        // 受付はコミット済みだが、次の走査でもリレー自身の mark_accepted を送る必要がある。
+        // 早期終了するのは delivering より後の分岐だけで、delivering 自身は含まない。
         when(store.hasAcceptance(TENANT, PARENT, RUN)).thenReturn(true);
         relay.scan();
         assertThat(row.get().state()).isEqualTo("done");
@@ -352,6 +360,7 @@ class ChildResultRelayTest {
                 .containsExactly("dispatch_started", "attach", "commit_result",
                         "accept", "mark_accepted");
         // A done child owes its own Session a close (P2-1).
+        // 完了した子には、自分自身のセッションを閉じる義務がある（P2-1）。
         verify(childCloses).admitChildClose(TENANT, PARENT, CHILD, RUN);
     }
 
@@ -360,6 +369,8 @@ class ChildResultRelayTest {
         // #13803 (K1): the kind selects the envelope: a workflow row is
         // created from the workflow reference, never a prompt, and the
         // wake label names the pinned definition.
+        // #13803（K1）。種別でエンベロープを選択する。ワークフロー行はプロンプトでなくワークフロー参照
+        // から作成し、起床のラベルに固定済みの定義を示す。
         when(store.readResource(TENANT, PARENT, "resource-body")).thenReturn(
                 "{\"kind\":\"workflow\","
                         + "\"inputRef\":{\"resourceId\":\"resource-input\"},"
@@ -420,6 +431,9 @@ class ChildResultRelayTest {
         // build — never a prompt-shaped guess from another envelope. The
         // reason pins the deliberate refusal: a guess that called the
         // (unstubbed) prompt arm would also defer, but on its own failure.
+        // リレーが構築できない種別には上限付きの延期を返し、ほかのエンベロープからプロンプト形式を推測
+        // しない。意図した拒否であることは理由で確認する。スタブのないプロンプト分岐を誤って呼んでも、
+        // その分岐自身の失敗で延期になり得るためである。
         assertThat(row.get().state()).isEqualTo("creating");
         assertThat(row.get().attempts()).isEqualTo(1);
         assertThat(row.get().lastError())
@@ -440,6 +454,7 @@ class ChildResultRelayTest {
         verify(sessions, never()).createChildSession(anyString(), anyString(),
                 anyString(), anyString(), anyString(), Mockito.anyBoolean());
         // An orphaned run closes nothing: the cascade owns that side.
+        // 孤立した実行は何も閉じない。その側は終了の連鎖処理が担当する。
         verify(childCloses, never()).admitChildClose(anyString(), anyString(),
                 anyString(), anyString());
     }
@@ -460,6 +475,7 @@ class ChildResultRelayTest {
                 "watching", "owner", now + 30_000, 0, 0, null, now, now));
         // The acceptance committed, but the advance to delivering died
         // with the reply: the row stays watching instead.
+        // 受付はコミットされたが、応答喪失とともに delivering への更新が失われ、行は watching に残る。
         when(store.hasAcceptance(TENANT, PARENT, RUN)).thenReturn(true);
         when(store.latestTurn(TENANT, CHILD)).thenReturn(
                 new TurnLine("turn-1", "COMPLETED", now + 1L, null, true,
@@ -468,9 +484,11 @@ class ChildResultRelayTest {
                 .thenReturn("审阅通过");
         // First scan: no early-out; the same idempotent walk re-plays the
         // result and the acceptance, then advances.
+        // 初回走査は早期終了せず、同じ冪等な手順で結果と受付を再現して先に進む。
         relay.scan();
         assertThat(row.get().state()).isEqualTo("delivering");
         // Next scan: only the owed mark_accepted remains, and it closes.
+        // 次の走査には未処理の mark_accepted だけが残り、これで終了する。
         relay.scan();
         assertThat(row.get().state()).isEqualTo("done");
         assertThat(harness.operations.stream()
@@ -489,6 +507,7 @@ class ChildResultRelayTest {
         relay.scan();
         // A running Turn is a wait, not a failure: no attempt, no error,
         // no harness call.
+        // 実行中のターンは失敗でなく待機とする。試行回数を消費せず、エラーも Harness 呼び出しもない。
         assertThat(row.get().attempts()).isZero();
         assertThat(row.get().lastError()).isNull();
         assertThat(harness.operations).isEmpty();
@@ -502,6 +521,9 @@ class ChildResultRelayTest {
     // the durable mark on its still-active row. The relay consumes it:
     // the record settles recovery_blocked (never failed as if observed),
     // the child's close is admitted, and the ledger classifies unknown.
+    // #14387。コーディネーターが再実行を拒否したワークフローターンは、有効な行に永続的な印を保持する。
+    // リレーはそれを読み取り、観測した失敗とせず recovery_blocked で記録を確定する。
+    // 子の終了は受け付け、台帳は unknown に分類する。
     @Test
     void aWorkflowTurnMarkedRecoveryBlockedSettlesTheRunBlocked() {
         row.set(new RelayRow(TENANT, PARENT, RUN, "creation-key", CHILD,
@@ -529,6 +551,9 @@ class ChildResultRelayTest {
     // classification, never in place of it (the debt arm used to write
     // `done`/`delivered` for a run that delivered nothing). A proven
     // failure keeps `done`.
+    // #14165 FG10d。ホストが子を閉じられなくても、ブロックされた実行は unknown に分類して廃止する。
+    // 終了義務は分類結果を置き換えず、その隣で保留する。以前の義務処理では、何も配送しなかった実行に
+    // done または delivered を書いていた。失敗が証明済みなら done のままとする。
     @Test
     void aBlockedRunWithoutCloseRetainsTheDebtUnderUnknown() {
         when(childCloses.closeSupported()).thenReturn(false);
@@ -556,6 +581,10 @@ class ChildResultRelayTest {
     // own CANCELLED settlement, and the run's real end is the user's
     // cancel — never an outcome-unknown verdict (review finding on
     // #14461). The watch keeps looking while the cancel drives.
+    // RUNNING で保留した後にキャンセルしたターンには印が残る（insertCancelCommand は error_code
+    // を消さない）。ここでブロックの分岐に入れてはならない。コーディネーターがそのキャンセルを
+    // CANCELLED まで進めるため、この実行の実際の結末はユーザーによるキャンセルで、結果不明ではない
+    // （#14461 のレビュー指摘）。キャンセルの進行中も監視を続ける。
     @Test
     void aMarkedTurnInCancellingKeepsWaitingForTheCancel() {
         row.set(new RelayRow(TENANT, PARENT, RUN, "creation-key", CHILD,
@@ -595,6 +624,10 @@ class ChildResultRelayTest {
     // closing the child Session — the row parks as a discoverable
     // `close_debt` instead of retiring, and a later capable scan
     // discharges the owed admission before the row retires.
+    // Workspace セッションを閉じる機能のないホストは終了を受け付けないが、先に子を閉じる順序のために親
+    // の確定を待たせてはならず、失敗した実行は確定する。ただし記録の確定は子の終了ではない。
+    // 行を廃止せず、発見できる close_debt として保留し、後で対応可能な走査が終了を受け付けてから行を
+    // 廃止する。
     @Test
     void aHostWithoutCloseSettlesAndRetainsTheCloseDebt() {
         when(childCloses.closeSupported()).thenReturn(false);
@@ -616,6 +649,8 @@ class ChildResultRelayTest {
                 anyString(), anyString());
         // Capability returns: the next due scan discharges exactly the
         // owed close, nothing else re-commits, and the row retires.
+        // 機能が復帰したら次の期限到来時の走査で必要な終了だけを行い、ほかのものは再コミットせず、
+        // 行を廃止する。
         when(childCloses.closeSupported()).thenReturn(true);
         RelayRow parked = row.get();
         row.set(new RelayRow(parked.tenantId(), parked.parentSessionId(),
@@ -635,6 +670,9 @@ class ChildResultRelayTest {
     // admission and the retention flag: read twice, a flip between them
     // could lose the debt either way — never admit and call it settled,
     // or admit and still park. One read, one decision, pinned here.
+    // 断念時の終了を許可するかを調べた1回の機能確認を、受付と保持フラグの両方に使う。2回読むと、
+    // その合間の状態変化で、受け付けずに確定したと判断したり、受け付けた後も保留したりして義務の扱いを
+    // 誤りうる。1回の読み取りで1つの判定を行うことを確認する。
     @Test
     void aGiveUpDecidesCloseFromASingleCapabilityRead() {
         Mockito.when(childCloses.closeSupported()).thenReturn(true, false);
@@ -653,6 +691,10 @@ class ChildResultRelayTest {
     // only chain it can honestly commit (dispatch then attach from the
     // recorded binding) and settles child_failed over those proofs,
     // never creation_failed over the missing id.
+    // リレーからセッション ID が失われたことは、未開始の証拠ではない。台帳は creating/null でも、
+    // 系譜が子を示し、子のコミット済みターンが実行開始を証明する。断念処理は記録済みのバインディング
+    // からディスパッチ、接続の順で証明可能な連鎖だけを再現し、それに基づいて child_failed で確定する。
+    // ID の欠落から creation_failed とはしない。
     @Test
     void aGiveUpReadsLineageAndTurnBeforeChoosingTheFailureProof() {
         when(store.findLineageChild(TENANT, PARENT, RUN)).thenReturn(CHILD);
@@ -685,6 +727,9 @@ class ChildResultRelayTest {
     // only: another worker's settlement landed in between must be the
     // verdict the walk reads — a stale `planned` snapshot must never
     // relaunch creation for a cancelled record.
+    // 探索ページが取得した配送状態は操作権取得前の証拠にすぎない。間で別のワーカーが確定したなら、
+    // その記録をたどって判定する。古い planned スナップショットからキャンセル済みの作成を再開しては
+    // ならない。
     @Test
     void aStalePageSnapshotDoesNotRelaunchASettledRecord() {
         when(store.deliveryState(TENANT, PARENT, RUN)).thenReturn(
@@ -704,6 +749,9 @@ class ChildResultRelayTest {
     // facts — and retires the walk under `unknown`, never `done`: the
     // owed close parks on its own close-debt row, still names the child,
     // and discharges once a capable scan sees it.
+    // 終了機能のないホストでも、上限に達した断念処理は親の記録を期限内に確定する。断念とそれに伴う開始
+    // 済みの判定は証明済みで、処理は done でなく unknown で廃止する。残った終了義務は子の名前を持つ
+    // 専用の行で保留し、対応可能な走査が見つけたら解除する。
     @Test
     void aGiveUpWithoutCloseSupportRetainsItsCloseDebt() {
         when(childCloses.closeSupported()).thenReturn(false);
@@ -744,6 +792,11 @@ class ChildResultRelayTest {
     // A host that cannot close parks a debt for the idle interval, not the
     // heartbeat: nothing discharges it before a restart brings the
     // capability back, and every visit costs a page slot and a write.
+    // 終了義務の行でも受付の失敗が64回を超えれば上限を使い切る。その上限に伴う断念処理は記録を確定し
+    // て unknown に分類するが、この行では既に両方とも済んでいるため再実行しない。終了義務の分岐は自身
+    // の操作1つだけを再試行し、失敗が解消すれば同じ行の義務を解除する。終了機能のないホストは
+    // ハートビートでなくアイドル間隔まで義務を保留する。再起動で機能が復帰するまで解消できず、
+    // 確認のたびにページの枠と書き込みを1つずつ使うためである。
     @Test
     void aCloseDebtWithoutCloseSupportWaitsTheIdleInterval() {
         when(childCloses.closeSupported()).thenReturn(false);
@@ -783,6 +836,8 @@ class ChildResultRelayTest {
     // A debt whose child no longer stands is discharged by fact: no
     // admission fires, and the row retires `done` instead of parking
     // forever against a permanently-shut Session.
+    // 子がもう存在しなければ事実に基づいて終了義務を解除する。終了受付は呼ばず、永久に閉じたセッション
+    // を待ち続けずに done で行を廃止する。
     @Test
     void anAlreadyClosedChildDischargesTheDebtByFact() {
         when(store.sessionStatus(TENANT, CHILD)).thenReturn("CLOSED");
@@ -798,6 +853,8 @@ class ChildResultRelayTest {
     // An answered acceptance short-circuits arms the relay owes nothing
     // — never the retained close debt: a delivered run parked on a
     // capability-less host discharges like every sibling.
+    // 受付への応答済みならリレーに義務のない分岐は省略するが、保持した終了義務は対象外である。
+    // 機能のないホストで保留した配送済みの実行も、ほかと同じように義務を解除する。
     @Test
     void anAcceptedCloseDebtStillDischarges() {
         when(store.hasAcceptance(TENANT, PARENT, RUN)).thenReturn(true);
@@ -815,6 +872,10 @@ class ChildResultRelayTest {
     // settled task. A parent that closes in that window must not erase
     // the owed close under `orphaned`: the reconciliation retains the
     // debt (nothing re-settles), and the ordinary discharge closes it.
+    // 確定がコミットされた後、停止や応答喪失で close_debt の書き込みだけが失われた状態。
+    // 記録は終端だが台帳の処理は続き、親の連鎖処理は確定済みのタスクを既に飛ばしている。
+    // この間に親が閉じても、orphaned として残った終了義務を消してはならない。照合で義務を保持し、
+    // 何も再確定せず通常の義務処理で閉じる。
     @Test
     void aSettledRowRetainsItsCloseAcrossTheParentsClose() {
         when(store.findPendingChildren(Mockito.anyString(), Mockito.anyInt()))
@@ -846,6 +907,9 @@ class ChildResultRelayTest {
     // row for reconciliation, and the walk must never re-enter the
     // creation path — launching here would start work already recorded
     // as never started. With no child standing it retires `unknown`.
+    // 作成失敗の確定はコミットされたが、終端の分類の書き込みが失われた場合。確定済みの分岐が照合用に行
+    // を見つけ、作成経路には戻らない。ここで起動すると、未開始と記録した作業を始めてしまう。
+    // 子が残っていなければ unknown で廃止する。
     @Test
     void aSettledCancelledRecordNeverReEntersCreation() {
         when(store.findPendingChildren(Mockito.anyString(), Mockito.anyInt()))
@@ -866,6 +930,9 @@ class ChildResultRelayTest {
     // a binding-state interruption that left a standing child parks the
     // close debt — no fail commit, no dispatch — and the ordinary
     // discharge then admits exactly one close.
+    // 同様に確定・キャンセル済みの状態では、未処理の分だけを再開する。バインド中の中断で子が残っていれ
+    // ば、失敗のコミットもディスパッチもせず終了義務を保留し、通常の義務解除で終了をちょうど1回
+    // 受け付ける。
     @Test
     void aSettledCancelledRecordWithAStandingChildRetainsItsClose() {
         when(store.findPendingChildren(Mockito.anyString(), Mockito.anyInt()))
@@ -893,6 +960,8 @@ class ChildResultRelayTest {
     // The lineage fallback of the same boundary: a creation-answer-lost
     // row that learned its child only from the committed lineage keeps
     // that id on the parked debt, so the discharge knows its Session.
+    // 同じ境界で系譜から補う場合。作成の応答が失われ、コミット済みの系譜で初めて子を特定した行は、
+    // その ID を保留中の終了義務に残す。これで義務解除側が対象のセッションを特定できる。
     @Test
     void aSettledLineageRowRetainsItsCloseAcrossParentDelete() {
         when(store.findPendingChildren(Mockito.anyString(), Mockito.anyInt()))
@@ -915,6 +984,8 @@ class ChildResultRelayTest {
     // parent-first race, a child that still stands keeps its one
     // discoverable holder — the debt parks with its name, and no
     // classification retires the owed close while the child stands.
+    // 同じ分岐の既定の保持動作。親優先の競合でどちらが勝っても、まだ生きている子の義務を発見できる行を
+    // 1つ維持する。子の名前とともに義務を保留し、子が生きている間はどの分類でも終了義務を廃止しない。
     @Test
     void aStandingChildNeverOrphansAcrossParentClose() {
         when(store.sessionStatus(TENANT, PARENT)).thenReturn("CLOSED");
@@ -933,6 +1004,8 @@ class ChildResultRelayTest {
     // side's lineage shows up after the veto, the give-up owes the
     // bounded wait and never commits a `creation_failed` verdict over a
     // now-provable running child.
+    // 子がいないという証拠は取りまとめる前の時点のものにすぎない。拒否後に作成側の系譜が見つかったら、
+    // 断念処理は上限付きの待機に入り、実行中と証明できる子に対して creation_failed をコミットしない。
     @Test
     void aGiveUpDefersALateLifecycleChildRatherThanMisclassifyIt() {
         when(store.findLineageChild(TENANT, PARENT, RUN))
@@ -974,6 +1047,8 @@ class ChildResultRelayTest {
     // And nothing is owed a close that already happened: a settled row
     // whose child is terminaled for any other reason classifies exactly
     // as the old orphaned arm did.
+    // 既に閉じた子に終了義務はない。別の理由で子が終端になった確定済み行は、従来の孤立分岐と同じ分類に
+    // する。
     @Test
     void aSettledRowWithAnAlreadyClosedChildStillOrphans() {
         when(store.findPendingChildren(Mockito.anyString(), Mockito.anyInt()))
@@ -995,6 +1070,10 @@ class ChildResultRelayTest {
     // or a failed acceptance call interrupts before `accepted`. A parent
     // closing in that walk must not orphan the owed close either — the
     // same retention parks and discharges it.
+    // タスクの確定が配送の確定に先行する。配送が accepting になる時点で commitChildResult はタスクを
+    // completed と投影し、終了連鎖の生きたスコープから外す。応答喪失や受付呼び出しの失敗があれば
+    // accepted に届く前に中断する。その間に親が閉じても終了義務を孤立させず、同じ保持処理で保留して
+    // 解除する。
     @Test
     void anAcceptingDeliveryRetainsItsCloseAcrossParentClose() {
         when(store.findPendingChildren(Mockito.anyString(), Mockito.anyInt()))
@@ -1024,6 +1103,9 @@ class ChildResultRelayTest {
     // commit, so nothing moves delivery to `cancelled` while the child
     // Session is still owed its durable close; the recovered retry
     // closes first, then commits exactly once.
+    // R4-3。終了の受付に失敗した場合、失敗のコミットより先に行を保留する。子セッションの永続的な終了
+    // 受付がまだ必要な間は、配送を cancelled に移さない。次の試行が復旧すれば先に閉じ、その後ちょうど1
+    // 回コミットする。
     @Test
     void aFalteredCloseDelaysTheFailCommitUntilAdmitted() {
         row.set(new RelayRow(TENANT, PARENT, RUN, "creation-key", CHILD,
@@ -1043,6 +1125,7 @@ class ChildResultRelayTest {
         Mockito.doReturn(null).when(childCloses).admitChildClose(TENANT,
                 PARENT, CHILD, RUN);
         // The retry window arrived: the parked row is due again.
+        // 再試行可能な時間になり、保留行は再び処理期限に達した。
         RelayRow parked = row.get();
         row.set(new RelayRow(parked.tenantId(), parked.parentSessionId(),
                 parked.childRunId(), parked.creationKey(),
@@ -1062,6 +1145,8 @@ class ChildResultRelayTest {
     // an over-bound result takes the quota refusal with its proven
     // classification, and the child close lands before it, never after
     // the classification.
+    // R1-10/R1-11。コピーの上限は親の永続的なインラインサイズ上限である。これを超える結果は証明済みの
+    // 分類を伴うクォータ拒否となる。子の終了はその前に成立し、分類後まで遅れない。
     @Test
     void anOverBoundResultSettlesQuotaWithItsClose() {
         row.set(new RelayRow(TENANT, PARENT, RUN, "creation-key", CHILD,
@@ -1086,12 +1171,15 @@ class ChildResultRelayTest {
     // R1-7/12: an attached give-up closes the child BEFORE the parent
     // settlement — and `started` names exactly what the parent's
     // committed attach proves, so the funnel accepts the transition.
+    // R1-7/12。接続済みの断念処理は親の確定より先に子を閉じる。started が示すのは親がコミットした接続
+    // から証明できる内容に限るため、共通の処理がその遷移を受け付ける。
     @Test
     void anAttachedGiveUpClosesSettlesAndClassifies() {
         row.set(new RelayRow(TENANT, PARENT, RUN, "creation-key", CHILD,
                 "watching", "owner", now + 30_000, 63, 0, null, now, now));
         // A settled Turn that yields no Turn line at all retried 64
         // times: the watcher defers until the give-up chain runs.
+        // 確定済みのターンがターン行を一度も返さず、64回再試行した。監視は断念処理が動くまで延期する。
         when(store.latestTurn(TENANT, CHILD)).thenReturn(null);
         relay.scan();
         assertThat(row.get().state()).isEqualTo("unknown");
@@ -1109,6 +1197,9 @@ class ChildResultRelayTest {
     // replaying the same `attach` op carries the full `child_failed`
     // pairing the committed transition legality recognizes, the ledger's
     // walk never decides on wire answers.
+    // R1-7/12。バインド中に断念し、実行の記録が dispatch_started にある場合、失われたのは接続の確認
+    // 応答である。同じ attach 操作を再現すれば、コミット済みの遷移規則が認める child_failed
+    // の組み合わせがすべてそろう。台帳をたどる処理は通信上の応答だけで判断しない。
     @Test
     void aBindingGiveUpReconcilesItsLostAttachReply() {
         row.set(new RelayRow(TENANT, PARENT, RUN, "creation-key", CHILD,
@@ -1130,6 +1221,8 @@ class ChildResultRelayTest {
     // dispatched (`intent`) and no child Turn exists to suggest
     // otherwise: the reconciliation takes its unstarted pairing —
     // the veto the wire might use is never reached at all.
+    // R1-7/12。同じバインド中の断念でも、記録が未配送を証明する intent で、反対を示す子ターンもない
+    // 場合。照合は未開始に対応する組み合わせを使い、通信側が使いうる拒否判定には到達しない。
     @Test
     void anIntentGiveUpTakesTheUnstartedPairing() {
         row.set(new RelayRow(TENANT, PARENT, RUN, "creation-key", CHILD,
@@ -1144,6 +1237,8 @@ class ChildResultRelayTest {
                 .containsExactly("fail");
         // The minted child dies named: the verdict carries the Session
         // the creation committed, so its close is never unaccountable.
+        // 作成済みの子は、終了時にも明示的に特定する。作成処理がコミットしたセッションを判定に含める
+        // ため、どの子を閉じたのか不明にならない。
         assertThat(harness.operations.get(0))
                 .containsEntry("stopReason", "creation_failed")
                 .containsEntry("started", false)
@@ -1153,6 +1248,8 @@ class ChildResultRelayTest {
     // A record that already carries its own never-started proof still
     // earns only the unstarted pairing when the give-up runs — never
     // the started failure a fall-through would invent over it.
+    // 記録自身がすでに未開始を証明していれば、断念時も未開始に対応する組み合わせだけを使う。
+    // 後続分岐へ進んで開始済みの失敗を作り出してはならない。
     @Test
     void aProvenNeverStartedGiveUpKeepsTheUnstartedPairing() {
         row.set(new RelayRow(TENANT, PARENT, RUN, "creation-key", CHILD,
@@ -1174,6 +1271,9 @@ class ChildResultRelayTest {
     // recovered — terminal reconciliation needs the historical identity,
     // not warmth: the READY read answers nothing here, and the retired
     // row drives the same dispatch/attach replay.
+    // R23。親のディスパッチと接続を復旧する前にバインディングが廃止された。終端時の照合に必要なのは
+    // 現在の準備状態でなく過去の識別情報である。READY の読み取りは空でも、廃止行から同じディスパッチと
+    // 接続の再現を進める。
     @Test
     void aGiveUpReplaysTheRepairChainFromARetiredBinding() {
         row.set(new RelayRow(TENANT, PARENT, RUN, "creation-key", CHILD,
@@ -1207,6 +1307,8 @@ class ChildResultRelayTest {
     // terminal pre-admission failure — the give-up owes the bounded wait
     // until the coordinator settles the admission, never a verdict
     // minted ahead of it.
+    // R24。有効な ACCEPTED ターンは、受付前の終端失敗と同様に未配送に見える。
+    // 断念処理はコーディネーターが受付を確定するまで上限付きで待ち、それより先に判定結果を作らない。
     @Test
     void anEnqueuedTurnDefersTheVerdictUntilItSettles() {
         row.set(new RelayRow(TENANT, PARENT, RUN, "creation-key", CHILD,
@@ -1223,6 +1325,8 @@ class ChildResultRelayTest {
                 anyString(), anyString(), anyString());
         // The coordinator settles the admission as a pre-admission
         // failure: the named never-started pairing commits then.
+        // コーディネーターが受付前の失敗として確定した後に、子を特定した未開始の組み合わせをコミット
+        // する。
         when(store.latestTurn(TENANT, CHILD)).thenReturn(
                 new TurnLine("turn-1", "FAILED", now + 1L,
                         "workspace_unavailable", false, null));
@@ -1247,6 +1351,9 @@ class ChildResultRelayTest {
     // durable negative proof — a terminal CANCELLED Turn whose admission
     // evidence remains (the historical binding) takes the same dispatch
     // replay, never a never-started verdict over an unanswered question.
+    // R25。応答喪失後の G3 の印の取り消しはリセットであり、未受付の永続的な証明ではない。
+    // 終端の CANCELLED ターンに履歴バインディングという受付の証拠が残る場合、同じディスパッチを再現
+    // する。答えがないことだけを根拠に未開始としない。
     @Test
     void aWithdrawnSubmissionMarkReconcilesFromItsHistoricalBinding() {
         row.set(new RelayRow(TENANT, PARENT, RUN, "creation-key", CHILD,
@@ -1280,6 +1387,8 @@ class ChildResultRelayTest {
     // R23: a Turn whose admission never landed is a pre-admission
     // failure — it proves no dispatch, so the never-started pairing
     // settles named instead of hunting a binding that never existed.
+    // R23。受付が一度も成立しなかったターンは受付前の失敗であり、未配送を証明する。
+    // 存在しなかったバインディングを探さず、対象を特定して未開始の組み合わせで確定する。
     @Test
     void aPreAdmissionFailedTurnNeverCountsAsDispatch() {
         row.set(new RelayRow(TENANT, PARENT, RUN, "creation-key", CHILD,
@@ -1306,6 +1415,9 @@ class ChildResultRelayTest {
     // binding never existed physically imaginable dispatch chain — the
     // win defers (owed), never writes a bogus creation_failed over the
     // binding-less launched child.
+    // 系譜に基づく R のケースと同じ区間だが、こちらは確定済みの場合。intent と子のターンが実行済みで
+    // あることを示すものの、バインディングがなく物理的なディスパッチの連鎖を再構成できない。
+    // 未処理として延期し、起動済みの子に誤った creation_failed を書かない。
     @Test
     void anIntentGiveUpWithNoPhysicalBindingDefersNotVerdicts() {
         row.set(new RelayRow(TENANT, PARENT, RUN, "creation-key", CHILD,
@@ -1346,6 +1458,8 @@ class ChildResultRelayTest {
 
     // R1-7/12: a creation the control plane never proved has no close
     // obligation and takes the never-started pairing only.
+    // R1-7/12。制御プレーンが作成を一度も証明できなかった場合、終了義務はなく、未開始に対応する
+    // 組み合わせだけを使う。
     @Test
     void anUnprovenCreationSettlesCreationFailedWithoutAClose() {
         row.set(new RelayRow(TENANT, PARENT, RUN, "creation-key", null,
@@ -1365,6 +1479,8 @@ class ChildResultRelayTest {
     // R1-7/12: a refusal anywhere in the give-up chain keeps the row as
     // the settlement's durable holder — no speculative retirement; the
     // recovered retry closes, settles and only then classifies.
+    // R1-7/12。断念の途中のどこで拒否されても、確定の永続的な責任を持つ行を残し、推測で廃止しない。
+    // 復旧後の再試行で終了、確定、分類の順に実行する。
     @Test
     void aRefusedGiveUpChainKeepsItsDebtRecoverable() {
         row.set(new RelayRow(TENANT, PARENT, RUN, "creation-key", CHILD,
@@ -1384,6 +1500,7 @@ class ChildResultRelayTest {
         relay.scan();
         assertThat(row.get().state()).isEqualTo("unknown");
         // The close replays idempotently under its stable key each round.
+        // 終了は毎回、同じ安定したキーを使って冪等に再現する。
         verify(childCloses, Mockito.times(2)).admitChildClose(TENANT,
                 PARENT, CHILD, RUN);
         assertThat(harness.operations)
@@ -1396,6 +1513,7 @@ class ChildResultRelayTest {
 
     // R1-7/12: the same debt ordering guards the close gate itself — a
     // faltered admission parks before any settlement reaches the wire.
+    // R1-7/12。同じ義務の順序が終了の受付自体も守る。受付失敗時は確定要求を送信する前に保留する。
     @Test
     void aFalteredGiveUpCloseRetainsTheCleanupDebt() {
         row.set(new RelayRow(TENANT, PARENT, RUN, "creation-key", CHILD,
@@ -1422,7 +1540,7 @@ class ChildResultRelayTest {
                 .containsExactly("attach", "attach", "fail");
     }
 
-    /** A row already past attach, watching its child. */
+    /** A row already past attach, watching its child. （接続まで完了し、子を監視している行。） */
     private void watching() {
         row.set(new RelayRow(TENANT, PARENT, RUN, "creation-key", CHILD,
                 "watching", "owner", now + 30_000, 0, 0, null, now, now));
@@ -1439,6 +1557,8 @@ class ChildResultRelayTest {
 
     // A child that never held a message ran no message turn: its journal
     // is never read and H4b's API Turn result stands.
+    // メッセージを一度も保持しなかった子はメッセージターンを実行していない。ジャーナルは読まず、H4b
+    // の API ターンの結果を維持する。
     @Test
     void neverReadsTheJournalOfAChildWithoutMessages() {
         watching();
@@ -1452,6 +1572,8 @@ class ChildResultRelayTest {
     // A parent's message received between the journal read and the edge
     // read was never seen waiting by the journal read: the settlement
     // would close it away unread, so the relay watches again.
+    // ジャーナルの読み取りと接続関係の読み取りの間に届いた親のメッセージは、ジャーナル上で待機中と確認
+    // できていない。ここで確定すると未読のまま閉じてしまうので、リレーは再び監視する。
     @Test
     void holdsAChildOverAReceiptItsJournalReadDidNotSee() {
         watching();
@@ -1466,6 +1588,7 @@ class ChildResultRelayTest {
         assertThat(harness.operations).isEmpty();
         assertThat(row.get().attempts()).isZero();
         // Seen by the next read (and settled): the settlement proceeds.
+        // 次の読み取りで確認して確定済みなら、確定処理を進める。
         when(store.journalTurns(TENANT, CHILD)).thenReturn(
                 new JdbcChildResultRelayStore.JournalTurns(0,
                         Set.of("msg_1:message"), now, null));
@@ -1479,6 +1602,8 @@ class ChildResultRelayTest {
 
     // A committed result stands over a newer message turn that failed:
     // re-settling it as a failure would conflict forever.
+    // コミット済みの結果は、その後のメッセージターンが失敗しても維持する。失敗として再確定すれば永久に
+    // 競合する。
     @Test
     void acceptsACommittedResultOverANewerFailedMessageTurn() {
         watching();
@@ -1501,6 +1626,8 @@ class ChildResultRelayTest {
 
     // A committed failure stands as a committed result does: a newer
     // turn never re-settles it (a result over it would only conflict).
+    // コミット済みの失敗もコミット済みの結果と同様に維持する。新しいターンはそれを再確定せず、
+    // 後から成功結果を書こうとしても競合するだけである。
     @Test
     void closesAnAlreadyFailedRunWithoutSettlingItAgain() {
         watching();
@@ -1514,6 +1641,7 @@ class ChildResultRelayTest {
 
     // An active child still handing its parent a message keeps its
     // Session until that message left.
+    // 稼働中の子が親にメッセージを引き渡している間は、メッセージが送り出されるまでセッションを保つ。
     @Test
     void keepsTheChildOpenWhileItsOwnMessageOwesItsHandover() {
         row.set(new RelayRow(TENANT, PARENT, RUN, "creation-key", CHILD,
@@ -1536,6 +1664,8 @@ class ChildResultRelayTest {
 
     // H4d-b: a message on the child's edge that still owes its handover
     // holds the settlement — the child's own runtime, not a failed step.
+    // H4d-b。子の接続関係に引き渡し待ちのメッセージがあると確定を待つ。これは子自身の実行中の処理で
+    // あり、段階の失敗ではない。
     @Test
     void holdsAChildWhileAMessageOnItsEdgeOwesItsHandover() {
         watching();
@@ -1565,6 +1695,9 @@ class ChildResultRelayTest {
     // a turn queued behind a busy mount past the bound — holds its
     // settlement only for a bounded stretch without activity, and then
     // fails: its earlier turn's result would report the message as read.
+    // 子が待機中のメッセージを読まない場合（セッションがブロック中、または使用中のマウントの後ろで
+    // ターンが上限を超えて待つ場合など）、動きのない一定時間だけ確定を待ち、その後は失敗とする。
+    // 前のターンの結果を使うと未読のメッセージを既読と報告してしまうためである。
     @Test
     void failsAChildWhoseMessageTurnNeverComes() {
         watching();
@@ -1588,6 +1721,8 @@ class ChildResultRelayTest {
     // #18149 Stage 3: an Action-parked child Turn stays RUNNING, so a park
     // that outlives the message-turn bound with a message still waiting is
     // a wait, never the bound's failure.
+    // #18149 ステージ3。アクション待ちで保留された子ターンは RUNNING のままなので、メッセージが待機中
+    // のまま保留がメッセージターンの制限を超えても、上限による失敗とせず待機を続ける。
     @Test
     void waitsOutAParkedChildPastTheMessageTurnBound() {
         watching();
@@ -1609,6 +1744,8 @@ class ChildResultRelayTest {
     // The settlement names the messages it saw, so the parent refuses it
     // over one opened after the relay's reads (a message accepted in that
     // window would otherwise be closed away unread).
+    // 確定要求は読み取ったメッセージを指定する。その後で開いたメッセージがあれば親が確定を拒否し、
+    // 読み取り後に受け付けたメッセージが未読のまま閉じられるのを防ぐ。
     @Test
     void namesTheMessagesItSawOnTheSettlement() {
         watching();
@@ -1622,6 +1759,8 @@ class ChildResultRelayTest {
 
     // A committed result is never recomputed: its reply was lost, and the
     // child's newest turn may have moved since.
+    // コミット済みの結果は再計算しない。失われたのは応答だけであり、その間に子の最新ターンが変わって
+    // いる可能性がある。
     @Test
     void acceptsAnAlreadyCommittedResultWithoutRecomputingIt() {
         watching();
@@ -1636,6 +1775,8 @@ class ChildResultRelayTest {
 
     // The message's wake turn ran after the API Turn: it is the child's
     // newest answer, read from the journal it alone appears in.
+    // メッセージの起床ターンは API ターンの後に実行され、子の最新の応答を持つ。このターンが記録される
+    // 唯一の場所であるジャーナルから結果を読む。
     @Test
     void settlesFromTheMessageTurnTheChildRanLast() {
         watching();
@@ -1683,6 +1824,8 @@ class ChildResultRelayTest {
 
     // A message that opened after the relay's reads is the parent's own
     // veto at the settle seam: watch again, never spend an attempt.
+    // リレーの読み取り後に開いたメッセージがあれば、親自身が確定を拒否する。試行回数を消費せずに監視を
+    // やり直す。
     @Test
     void watchesAgainWhenTheParentHoldsTheSettleForAMessage() {
         watching();
@@ -1697,6 +1840,7 @@ class ChildResultRelayTest {
     }
 
     // H4d-b: a continuation's first input carries its chain's history.
+    // H4d-b。継続処理の最初の入力は、それまでの連鎖の履歴を含む。
     @Test
     void createsAContinuationWithItsChainHistory() {
         when(store.readResource(TENANT, PARENT, "resource-body")).thenReturn(
@@ -1727,6 +1871,8 @@ class ChildResultRelayTest {
 
     // An earlier result is data inside the history's markup: it cannot
     // close its block or forge the next instruction.
+    // 履歴のマークアップ内では前の結果をデータとして扱い、その結果が自身のブロックを終了させたり、
+    // 次の指示を偽装したりできないようにする。
     @Test
     void escapesTheEarlierTextsOfAContinuationHistory() {
         when(store.readResource(TENANT, PARENT, "resource-body")).thenReturn(
@@ -1758,6 +1904,8 @@ class ChildResultRelayTest {
 
     // The history stays under the Hosted prompt bound: the oldest run is
     // left out first, and a newest run that alone does not fit is cut.
+    // 履歴は Hosted のプロンプト上限内に収める。最も古い実行から除外し、最新の実行だけでも入らなければ
+    // それを切り詰める。
     @Test
     void boundsAContinuationHistoryOldestFirst() throws Exception {
         when(store.readResource(TENANT, PARENT, "resource-body")).thenReturn(
@@ -1803,6 +1951,7 @@ class ChildResultRelayTest {
     }
 
     // ---- #13753 I2: worktree runs ----
+    // #13753 I2 の worktree 実行。
 
     private static final String WORKSPACE_ID = "a".repeat(32);
 
@@ -1823,6 +1972,7 @@ class ChildResultRelayTest {
     }
 
     // ---- #13753 I3: snapshot runs ----
+    // #13753 I3 のスナップショット実行。
 
     private void snapshotRun(String completion) {
         when(store.readResource(TENANT, PARENT, "resource-body")).thenReturn(
@@ -1869,6 +2019,8 @@ class ChildResultRelayTest {
         relay.scan();
         // Preparing: looked at again on the heartbeat, at no cost, with
         // the Git left to the child Workspace scan.
+        // 準備中なら試行回数を消費せず、ハートビートで再確認する。Git の処理は子 Workspace
+        // の走査に任せる。
         verify(store).scheduleRetry(any(RelayRow.class), anyString(),
                 Mockito.eq(now + 5_000L), anyLong(), anyLong());
         verify(store, never()).defer(any(RelayRow.class), anyString(),
@@ -1918,6 +2070,8 @@ class ChildResultRelayTest {
 
     // A mode this relay does not serve is never run as shared: the run
     // settles never started, and nothing is created or prepared.
+    // このリレーが対応しないモードを共有モードとして実行しない。実行は未開始として確定し、何も作成・
+    // 準備しない。
     @Test
     void aRunInAModeThisRelayDoesNotServeNeverStartsAsShared() {
         when(store.readResource(TENANT, PARENT, "resource-body")).thenReturn(
@@ -1939,6 +2093,8 @@ class ChildResultRelayTest {
 
     // Production writes the mode on every launch, so a shared run names
     // it: that run creates its child shared, never fails closed.
+    // 本番では起動ごとにモードを書き込むので、共有実行はその旨を明示する。この場合は安全側の失敗とせ
+    // ず、子も共有として作る。
     @Test
     void aRunNamingSharedCreatesItsChildShared() {
         when(store.readResource(TENANT, PARENT, "resource-body")).thenReturn(
@@ -1959,6 +2115,8 @@ class ChildResultRelayTest {
 
     // A snapshot changed nothing: its result commits at once, with no
     // workspace member, and its copy is asked to discard, never to merge.
+    // スナップショットが何も変更しなかった場合、Workspace メンバーなしで結果をすぐコミットする。
+    // コピーには破棄だけを求め、マージは求めない。
     @Test
     void aCompletedSnapshotChildCommitsAtOnceAndDiscardsItsCopy() {
         snapshotRun("sent");
@@ -2008,6 +2166,8 @@ class ChildResultRelayTest {
 
     // Every arm that holds a worktree's settlement for its merge settles a
     // snapshot at once, asking only its discard.
+    // worktree の確定をマージ待ちにするどの分岐でも、スナップショットなら直ちに確定し、破棄だけを要求
+    // する。
     @Test
     void aSnapshotNeverHoldsAQuotaAStopOrAGiveUpForAMerge() {
         snapshotRun("sent");
@@ -2027,6 +2187,7 @@ class ChildResultRelayTest {
                 .containsEntry("stopReason", "quota_exceeded");
 
         // A stop that cancelled the message turn after a completed task.
+        // タスク完了後のメッセージターンをキャンセルした停止処理。
         harness.operations.clear();
         when(store.stopState(TENANT, PARENT, RUN)).thenReturn(
                 new JdbcChildResultRelayStore.StopState(true, false));
@@ -2044,6 +2205,7 @@ class ChildResultRelayTest {
         assertThat(row.get().state()).isEqualTo("done");
 
         // A give-up after a completed Turn.
+        // ターン完了後の断念処理。
         harness.operations.clear();
         when(store.stopState(TENANT, PARENT, RUN)).thenReturn(null);
         when(store.hasSessionMessages(TENANT, CHILD)).thenReturn(false);
@@ -2092,6 +2254,7 @@ class ChildResultRelayTest {
         }
         // Each is asked to discard (a repeated discard is the same request),
         // so nothing it created outlives the run.
+        // どれも破棄を要求する。繰り返した破棄は同じ要求なので、作成したものが実行終了後まで残らない。
         verify(childWorkspaces, Mockito.times(3)).requestFinish(TENANT, PARENT,
                 RUN, JdbcChildWorkspaceStore.DISCARD);
         verify(sessions, never()).createChildSession(anyString(), anyString(),
@@ -2123,6 +2286,7 @@ class ChildResultRelayTest {
         verify(sessions, never()).createChildSession(anyString(), anyString(),
                 anyString(), anyString(), anyString(), Mockito.anyBoolean());
         // A row an earlier attempt admitted is still asked to discard.
+        // 以前の試行が受け付けた行についても破棄を要求する。
         row.set(new RelayRow(TENANT, PARENT, RUN, "creation-key", null,
                 "creating", "owner", now + 30_000, 0, 0, null, now, now));
         when(childWorkspaces.request(TENANT, PARENT, RUN,
@@ -2158,6 +2322,8 @@ class ChildResultRelayTest {
         // child_parent_unavailable settles immediately: the parent's profile
         // cannot admit a child, so retrying would defer the refusal until the
         // parent's Turn deadline.
+        // child_parent_unavailable は直ちに確定する。親のプロファイルが子を受け付けられないため、
+        // 再試行しても拒否が親ターンの期限まで先送りされるだけである。
         harness.operations.clear();
         row.set(new RelayRow(TENANT, PARENT, RUN, "creation-key", null,
                 "creating", "owner", now + 30_000, 0, 0, null, now, now));
@@ -2176,6 +2342,7 @@ class ChildResultRelayTest {
     void aClosingParentsWorktreeChildIsAskedToDiscard() {
         when(store.sessionStatus(TENANT, PARENT)).thenReturn("CLOSING");
         // A shared run has no row: nothing is asked.
+        // 共有実行には行がないので、何も要求しない。
         relay.scan();
         assertThat(row.get().state()).isEqualTo("orphaned");
         verify(childWorkspaces, never()).requestFinish(anyString(), anyString(),
@@ -2193,6 +2360,7 @@ class ChildResultRelayTest {
 
         // A merge already running refuses the discard: that lands, and the
         // run is still classified.
+        // マージがすでに実行中なら破棄は拒否される。その拒否は反映され、実行は引き続き分類される。
         row.set(new RelayRow(TENANT, PARENT, RUN, "creation-key", null,
                 "creating", "owner", now + 30_000, 0, 0, null, now, now));
         when(childWorkspaces.find(TENANT, PARENT, RUN)).thenReturn(
@@ -2209,6 +2377,8 @@ class ChildResultRelayTest {
     // A row that ended blocked with its request cleared takes no new
     // merge ask: askMerge's not-ready clause decides, and the result
     // commits with the recorded outcome in its receipt.
+    // 要求を消して blocked で終了した行には新たなマージを求めない。askMerge の準備未完了の条件で判断
+    // し、記録済みの結果を受領記録に含めてコミットする。
     @Test
     void aCompletedRunWhoseWorkspaceEndedBlockedIsNotAskedToMergeAgain() {
         worktreeRun("sent");
@@ -2233,6 +2403,7 @@ class ChildResultRelayTest {
 
     // The merge is asked once a pass: askMerge records it, and the wait
     // that follows never asks it again.
+    // マージを要求するのは1走査につき1回。askMerge が記録し、後続の待機処理は要求を繰り返さない。
     @Test
     void aCompletedWorktreeChildAsksItsMergeOncePerPass() {
         worktreeRun("sent");
@@ -2245,6 +2416,7 @@ class ChildResultRelayTest {
                 .thenReturn("child result");
         // A store-faithful find: the recorded request is visible to the
         // next read in the same pass.
+        // ストアと同じ挙動の検索。同じ走査内の次の読み取りで、記録済みの要求が見える。
         AtomicReference<JdbcChildWorkspaceStore.Row> workspace =
                 new AtomicReference<>(workspaceRow(JdbcChildWorkspaceStore.READY,
                         null, null, List.of(), null));
@@ -2274,6 +2446,7 @@ class ChildResultRelayTest {
         relay.scan();
         // The give-up waits for the merge, at no cost, so the work never
         // lands after the failure is told.
+        // 断念処理は回数を消費せずにマージを待つ。失敗を報告した後になって作業が反映されることを防ぐ。
         assertThat(row.get().state()).isEqualTo("watching");
         assertThat(harness.operations).isEmpty();
         verify(store).scheduleRetry(any(RelayRow.class), anyString(),
@@ -2343,6 +2516,8 @@ class ChildResultRelayTest {
         // The merge is asked and the child's close admitted (the merge runs
         // once the child is closed); nothing commits while the outcome is
         // owed, and the wait costs no attempt.
+        // マージを要求し、子の終了を受け付ける。マージは子が閉じた後に動く。結果待ちの間は何もコミットせ
+        // ず、待機で試行回数も消費しない。
         verify(childWorkspaces, atLeastOnce()).requestFinish(TENANT, PARENT, RUN,
                 JdbcChildWorkspaceStore.MERGE);
         verify(childCloses).admitChildClose(TENANT, PARENT, CHILD, RUN);
@@ -2370,6 +2545,8 @@ class ChildResultRelayTest {
 
         // A later discard (the parent closing) leaves the outcome, paths and
         // result alone, so a replayed commit carries the same bytes.
+        // 親の終了に伴い後で破棄しても、成否、パス、結果は変化しない。再現したコミットも同じバイト列を
+        // 持つ。
         harness.operations.clear();
         row.set(new RelayRow(TENANT, PARENT, RUN, "creation-key", CHILD,
                 "watching", "owner", now + 30_000, 0, 0, null, now, now));
@@ -2440,6 +2617,8 @@ class ChildResultRelayTest {
         verify(childCloses).admitChildClose(TENANT, PARENT, CHILD, RUN);
         assertThat(harness.operations).isEmpty();
         // Any other refusal is not the row's settled order: it surfaces.
+        // これ以外の拒否はその行に対する確定済みの指示を示すものではないため、そのまま呼び出し元に
+        // 伝える。
         Mockito.reset(childWorkspaces);
         when(childWorkspaces.find(TENANT, PARENT, RUN)).thenReturn(
                 workspaceRow(JdbcChildWorkspaceStore.READY, null, null, List.of(),
@@ -2473,6 +2652,8 @@ class ChildResultRelayTest {
                 Mockito.eq(now + 300_000L), anyLong(), anyLong());
         // The merge is asked all the same, so a parent's close meanwhile
         // pins the work; the close it needs waits for a host that can.
+        // それでもマージを要求するので、途中で親が閉じれば作業は保持される。必要な終了は対応できるホスト
+        // を待つ。
         verify(childWorkspaces, atLeastOnce()).requestFinish(TENANT, PARENT, RUN,
                 JdbcChildWorkspaceStore.MERGE);
         verify(childCloses, never()).admitChildClose(anyString(), anyString(),
@@ -2490,6 +2671,7 @@ class ChildResultRelayTest {
                         null));
         when(store.hasSessionMessages(TENANT, CHILD)).thenReturn(true);
         // A message still waits for the turn that reads it.
+        // メッセージはまだ、それを読むターンを待っている。
         when(store.journalTurns(TENANT, CHILD)).thenReturn(
                 new JdbcChildResultRelayStore.JournalTurns(1,
                         Set.of("msg_1:message"), now, null));
@@ -2499,12 +2681,14 @@ class ChildResultRelayTest {
         relay.scan();
         // Recorded while the child still runs, so a parent's close pins the
         // work; the child is not closed and nothing settles.
+        // 子の実行中に記録されるので、親が閉じれば作業は保持される。子は閉じず、何も確定しない。
         verify(childWorkspaces).requestFinish(TENANT, PARENT, RUN,
                 JdbcChildWorkspaceStore.MERGE);
         verify(childCloses, never()).admitChildClose(anyString(), anyString(),
                 anyString(), anyString());
         assertThat(harness.operations).isEmpty();
         // A row already asked is never asked again.
+        // すでに要求した行に再度要求することはない。
         when(childWorkspaces.find(TENANT, PARENT, RUN)).thenReturn(
                 workspaceRow(JdbcChildWorkspaceStore.READY,
                         JdbcChildWorkspaceStore.MERGE, null, List.of(), null));
@@ -2525,6 +2709,7 @@ class ChildResultRelayTest {
                         null));
         when(store.hasSessionMessages(TENANT, CHILD)).thenReturn(true);
         // The stop cancelled the message turn that followed the task.
+        // 停止処理が、タスクの後に続いたメッセージターンをキャンセルした。
         when(store.journalTurns(TENANT, CHILD)).thenReturn(
                 new JdbcChildResultRelayStore.JournalTurns(0,
                         Set.of("msg_1:message"), now,
@@ -2562,6 +2747,7 @@ class ChildResultRelayTest {
                         null));
         when(store.hasSessionMessages(TENANT, CHILD)).thenReturn(true);
         // A message still waits: the stop stops it first and looks again.
+        // メッセージがまだ待機中なら、停止処理は先にそれを止めてから再確認する。
         when(store.journalTurns(TENANT, CHILD)).thenReturn(
                 new JdbcChildResultRelayStore.JournalTurns(1,
                         Set.of("msg_1:message"), now, null));
@@ -2571,6 +2757,7 @@ class ChildResultRelayTest {
         relay.scan();
         assertThat(harness.operations).isEmpty();
         // Recorded meanwhile, so a parent's close pins the task's work.
+        // その間に記録されているため、親が閉じればタスクの作業を保持できる。
         verify(childWorkspaces).requestFinish(TENANT, PARENT, RUN,
                 JdbcChildWorkspaceStore.MERGE);
         verify(childCloses, never()).admitChildClose(anyString(), anyString(),
@@ -2584,6 +2771,7 @@ class ChildResultRelayTest {
         row.set(new RelayRow(TENANT, PARENT, RUN, "creation-key", CHILD,
                 "watching", "owner", now + 30_000, 0, 0, null, now, now));
         // The task Turn failed; a later message turn completed.
+        // タスクのターンは失敗し、その後のメッセージターンは完了した。
         when(store.latestTurn(TENANT, CHILD)).thenReturn(
                 new TurnLine("turn-1", "FAILED", now + 1L, "model", true,
                         null));
@@ -2608,6 +2796,8 @@ class ChildResultRelayTest {
 
     // A creation whose answer was lost is replayed, never refused: the
     // stop records no merge before the child is bound to the run.
+    // 応答を失った作成要求は拒否せずに再現する。子が実行にバインドされるまで、停止処理はマージを記録
+    // しない。
     @Test
     void aStopNeverAsksAMergeBeforeALostCreationReplays() {
         worktreeRun("sent");
@@ -2635,6 +2825,8 @@ class ChildResultRelayTest {
     // ... and when the stop takes effect (a message turn it cancelled
     // settled after the task), the child is still bound before any finish
     // is recorded: a later pass settles it bound.
+    // 停止の効果が現れた場合（キャンセルしたメッセージターンがタスクの後に確定した場合）も、終了を記録
+    // する前に子をバインドする。後続の走査でバインド済みの状態から確定する。
     @Test
     void aStopBindsALostCreationBeforeAskingItsWorkspaceToFinish() {
         worktreeRun("sent");
@@ -2668,6 +2860,7 @@ class ChildResultRelayTest {
                 new TurnLine("turn-1", "FAILED", now + 1L, "model", true,
                         null));
         // The failure committed; its reply was lost.
+        // 失敗はコミット済みで、その応答が失われた。
         when(store.childRunBody(TENANT, PARENT, RUN)).thenReturn(json(
                 "{\"run\":{\"state\":\"failed\"}}"));
         when(childWorkspaces.find(TENANT, PARENT, RUN)).thenReturn(
@@ -2690,6 +2883,7 @@ class ChildResultRelayTest {
                         null));
         when(store.hasSessionMessages(TENANT, CHILD)).thenReturn(true);
         // A message the child never answered, past the wait's bound.
+        // 待機の上限を超えても子が応答しなかったメッセージ。
         when(store.journalTurns(TENANT, CHILD)).thenReturn(
                 new JdbcChildResultRelayStore.JournalTurns(1,
                         Set.of("msg_1:message"), now - 31 * 60_000L, null));
@@ -2731,6 +2925,8 @@ class ChildResultRelayTest {
         relay.scan();
         // The request and the close are durable for a host that runs the
         // merge; this one looks again rarely, never at an attempt's cost.
+        // マージを実行できるホストのために、要求と終了は永続化されている。このホストは長めの間隔で再確認
+        // するだけで、試行回数を消費しない。
         verify(childWorkspaces, atLeastOnce()).requestFinish(TENANT, PARENT, RUN,
                 JdbcChildWorkspaceStore.MERGE);
         verify(childCloses).admitChildClose(TENANT, PARENT, CHILD, RUN);
@@ -2741,6 +2937,7 @@ class ChildResultRelayTest {
         assertThat(harness.operations).isEmpty();
 
         // The same wait holds a result whose merge is owed.
+        // マージが未完了の結果も同じように待機する。
         when(store.terminalResultText(TENANT, CHILD, "turn-1"))
                 .thenReturn("child result");
         when(childWorkspaces.find(TENANT, PARENT, RUN)).thenReturn(
@@ -2758,6 +2955,7 @@ class ChildResultRelayTest {
         when(store.stopState(TENANT, PARENT, RUN)).thenReturn(
                 new JdbcChildResultRelayStore.StopState(true, false));
         // Nothing minted yet, the Workspace still preparing.
+        // Workspace がまだ準備中で、何も作成されていない。
         when(childWorkspaces.find(TENANT, PARENT, RUN)).thenReturn(
                 workspaceRow(JdbcChildWorkspaceStore.PREPARING, null, null,
                         List.of(), null));
@@ -2769,6 +2967,7 @@ class ChildResultRelayTest {
         assertThat(row.get().state()).isEqualTo("done");
 
         // A child whose Turn the stop cancelled.
+        // 停止処理でターンをキャンセルされた子。
         harness.operations.clear();
         row.set(new RelayRow(TENANT, PARENT, RUN, "creation-key", CHILD,
                 "watching", "owner", now + 30_000, 0, 0, null, now, now));
@@ -2820,6 +3019,8 @@ class ChildResultRelayTest {
     // Open question 3's escape: a parent's close settles the run and asks
     // the discard, and the recorded discard_pinned releases the settlement
     // even with the merge's outcome still owed.
+    // 未解決事項3の解消経路。親の終了が実行を確定して破棄を要求し、discard_pinned が記録されれば、
+    // マージ結果がまだ未確定でも確定待ちを解除できる。
     @Test
     void aParentCloseReleasesAStopHeldByAnOwedMerge() {
         worktreeRun("sent");
@@ -2861,6 +3062,8 @@ class ChildResultRelayTest {
         // A later Turn that fails while the merge an earlier completed Turn
         // asked for waits never replaces that merge, and the failure is
         // told only once the merge has its outcome.
+        // 先に完了したターンの要求によるマージが待機中に後のターンが失敗しても、マージを置き換えない。
+        // マージの結果が出てから初めて失敗を報告する。
         harness.operations.clear();
         when(childWorkspaces.find(TENANT, PARENT, RUN)).thenReturn(
                 workspaceRow(JdbcChildWorkspaceStore.READY,
@@ -2884,6 +3087,7 @@ class ChildResultRelayTest {
 
         // An over-bound answer from a completed child merges the work
         // before it settles the quota.
+        // 完了した子の応答が上限を超えていても、クォータによる確定の前に作業をマージする。
         harness.operations.clear();
         when(childWorkspaces.find(TENANT, PARENT, RUN)).thenReturn(
                 workspaceRow(JdbcChildWorkspaceStore.READY, null, null, List.of(),
@@ -2900,6 +3104,7 @@ class ChildResultRelayTest {
         verify(childWorkspaces, atLeastOnce()).requestFinish(TENANT, PARENT, RUN,
                 JdbcChildWorkspaceStore.MERGE);
         // While the merge is owed the wait never re-reads the result text.
+        // マージを待つ間、待機側が結果のテキストを読み直すことはない。
         when(childWorkspaces.find(TENANT, PARENT, RUN)).thenReturn(
                 workspaceRow(JdbcChildWorkspaceStore.READY,
                         JdbcChildWorkspaceStore.MERGE, null, List.of(), null));
@@ -2919,6 +3124,7 @@ class ChildResultRelayTest {
         assertThat(row.get().state()).isEqualTo("done");
 
         // A discard asked first keeps its place: nothing is waited for.
+        // 先に要求された破棄を優先し、何も待たない。
         harness.operations.clear();
         when(childWorkspaces.find(TENANT, PARENT, RUN)).thenReturn(
                 workspaceRow(JdbcChildWorkspaceStore.READY, null, null, List.of(),
@@ -2953,6 +3159,7 @@ class ChildResultRelayTest {
         row.set(new RelayRow(TENANT, PARENT, RUN, "creation-key", CHILD,
                 "watching", "owner", now + 30_000, 63, 0, null, now, now));
         // A completed Turn that yields no answer retried to the budget.
+        // 完了済みのターンから応答を得られず、回数上限まで再試行した。
         when(store.latestTurn(TENANT, CHILD)).thenReturn(
                 new TurnLine("turn-1", "COMPLETED", now + 1L, null, true,
                         null));
@@ -2962,6 +3169,7 @@ class ChildResultRelayTest {
         verify(childWorkspaces, atLeastOnce()).requestFinish(TENANT, PARENT, RUN,
                 JdbcChildWorkspaceStore.MERGE);
         // The merge lands before the give-up's failure is told.
+        // 断念による失敗を報告する前にマージを反映する。
         assertThat(row.get().state()).isEqualTo("watching");
         assertThat(harness.operations).isEmpty();
         when(childWorkspaces.find(TENANT, PARENT, RUN)).thenReturn(
@@ -2986,6 +3194,7 @@ class ChildResultRelayTest {
                 workspaceRow(JdbcChildWorkspaceStore.READY, null, null, List.of(),
                         null));
         // The creation committed, then its answer was lost.
+        // 作成がコミットされた後に応答を失った。
         when(store.findLineageChild(TENANT, PARENT, RUN)).thenReturn(CHILD);
         relay.scan();
         assertThat(harness.operations).isEmpty();
@@ -2999,6 +3208,9 @@ class ChildResultRelayTest {
     // the lineage child: the row is not bound, and holding the settlement
     // would leave the row `creating`, re-entering this chain on every
     // scan. It settles on time and asks the discard.
+    // 作成の応答を失って断念する場合は、系譜から分かった子のためにマージを記録しない。
+    // 行は未接続なので、確定を待つと creating のまま毎回同じ処理に入る。期限どおり確定して破棄を要求
+    // する。
     @Test
     void aWorktreeGiveUpWithALostCreationDiscardsInsteadOfMerging() {
         worktreeRun("sent");
@@ -3010,6 +3222,7 @@ class ChildResultRelayTest {
                         null));
         // The creation committed, then its answer was lost; the child's
         // task Turn completed.
+        // 作成のコミット後にその応答を失い、子のタスクターンは完了した。
         when(store.findLineageChild(TENANT, PARENT, RUN)).thenReturn(CHILD);
         when(store.latestTurn(TENANT, CHILD)).thenReturn(
                 new TurnLine("turn-1", "COMPLETED", now + 1L, null, true,
@@ -3067,13 +3280,14 @@ class ChildResultRelayTest {
                         null));
         relay.scan();
         // A shared run has no row: the fail arm only looks.
+        // 共有実行には行がないので、失敗の分岐は検索だけを行う。
         verify(childWorkspaces, never()).request(anyString(), anyString(),
                 anyString(), anyString());
         verify(childWorkspaces, never()).requestFinish(anyString(), anyString(),
                 anyString(), anyString());
     }
 
-    /** The retry window arrived: the parked row is due again. */
+    /** The retry window arrived: the parked row is due again. （再試行の時間に達し、保留行が再び処理対象になった。） */
     private void dueAgain() {
         RelayRow parked = row.get();
         row.set(new RelayRow(parked.tenantId(), parked.parentSessionId(),
@@ -3084,6 +3298,7 @@ class ChildResultRelayTest {
     }
 
     // H4f: a committed stop request is honored before any arm runs.
+    // H4f。どの分岐を動かすよりも先に、コミット済みの停止要求を反映する。
     @Test
     void aStopRequestedRunWithNothingMintedSettlesUnstarted() {
         when(store.stopState(TENANT, PARENT, RUN)).thenReturn(
@@ -3118,6 +3333,7 @@ class ChildResultRelayTest {
         assertThat(harness.operations).isEmpty();
         assertThat(row.get().state()).isEqualTo("watching");
         // A Turn already cancelling is waited on, not cancelled again.
+        // すでにキャンセル中のターンは終了を待ち、再度キャンセルしない。
         when(store.latestTurn(TENANT, CHILD)).thenReturn(new TurnLine(
                 "turn-1", "CANCELLING", null, null, true, "epoch-1"));
         relay.scan();
@@ -3127,6 +3343,8 @@ class ChildResultRelayTest {
 
         // The Turn ended without a result: the child's close is admitted
         // before the cancelled settlement, never a child_failed one.
+        // ターンは結果なしで終了した。先に子の終了を受け付け、child_failed でなくキャンセルとして確定
+        // する。
         when(store.latestTurn(TENANT, CHILD)).thenReturn(new TurnLine(
                 "turn-1", "CANCELLED", now + 1, null, true, "epoch-1"));
         relay.scan();
@@ -3160,6 +3378,8 @@ class ChildResultRelayTest {
 
     // H4d-b: a child whose task ended still works while a message turn
     // runs or waits; the stop reaches that work before the run settles.
+    // H4d-b。タスクが終わった子でもメッセージターンが稼働・待機中なら作業中である。
+    // 実行の確定より先に、その作業へ停止を届ける。
     @Test
     void aStopReachesTheChildsMessageTurnsBeforeItSettles() {
         row.set(new RelayRow(TENANT, PARENT, RUN, "creation-key", CHILD,
@@ -3185,6 +3405,8 @@ class ChildResultRelayTest {
         assertThat(row.get().state()).isEqualTo("watching");
         // The message turn ended cancelled: the stop's end, never the
         // task's earlier result.
+        // メッセージターンがキャンセルで終了した。実行の結末はそれ以前のタスクの結果でなく、停止による
+        // 終了である。
         when(store.journalTurns(TENANT, CHILD)).thenReturn(
                 new JdbcChildResultRelayStore.JournalTurns(0,
                         Set.of("msg_1:message"), now,
@@ -3200,6 +3422,7 @@ class ChildResultRelayTest {
     }
 
     // A running task and the message waiting behind it are both stopped.
+    // 稼働中のタスクと、その後ろで待っているメッセージの両方を停止する。
     @Test
     void aStopCancelsTheTaskAndTheMessagesQueuedBehindIt() {
         row.set(new RelayRow(TENANT, PARENT, RUN, "creation-key", CHILD,
@@ -3220,6 +3443,7 @@ class ChildResultRelayTest {
                 .containsExactly("stop");
         assertThat(harness.operations).isEmpty();
         // The task is cancelled and nothing is owed: the run settles.
+        // タスクがキャンセルされ残る義務もないので、実行を確定する。
         when(store.latestTurn(TENANT, CHILD)).thenReturn(new TurnLine(
                 "turn-1", "CANCELLED", now + 1, null, true, "epoch-1"));
         when(store.journalTurns(TENANT, CHILD)).thenReturn(
@@ -3235,6 +3459,8 @@ class ChildResultRelayTest {
 
     // The task is cancelled, but a message input is still owed: the run
     // waits for it rather than settling over work still running.
+    // タスクがキャンセルされてもメッセージ入力がまだ未処理なら、稼働中の作業を残して確定せず、
+    // その入力を待つ。
     @Test
     void aCancelledTaskWaitsForItsOwedMessagesToStop() {
         row.set(new RelayRow(TENANT, PARENT, RUN, "creation-key", CHILD,
@@ -3259,6 +3485,8 @@ class ChildResultRelayTest {
     // The stop goes out before the Turn cancel, whose own load would attach
     // a dropped child without it; a stop that fails still lets the cancel
     // out, and then counts its attempt.
+    // ターンのキャンセル時の読み込みは、接続を失った子に接続し直す。その前に停止を送る。
+    // 停止に失敗してもキャンセルを送ってから試行回数に数える。
     @Test
     void theMessageStopPrecedesTheTurnCancelAndNeverBlocksIt() {
         row.set(new RelayRow(TENANT, PARENT, RUN, "creation-key", CHILD,
@@ -3289,6 +3517,8 @@ class ChildResultRelayTest {
     // A child waiting on its recovery, closing, or out of cold-open slots
     // takes no stop yet: the heartbeat asks again without spending an
     // attempt.
+    // 復旧待ち、終了中、またはコールドオープン枠の不足にある子はまだ停止を受け付けない。
+    // ハートビートで試行回数を使わず再要求する。
     @ParameterizedTest
     @ValueSource(strings = {"hosted_turn_recovery_required",
             "hosted_session_closing", "hosted_session_open_busy"})
@@ -3313,6 +3543,8 @@ class ChildResultRelayTest {
 
     // A message input no turn took within the bound holds the stop no
     // longer than it would hold the settlement: the run settles cancelled.
+    // 期限内にどのターンも受け取らなかったメッセージ入力が停止を待たせる期間は、通常の確定の場合を超え
+    // ない。実行はキャンセルとして確定する。
     @Test
     void aStopStuckOnAMessageNoTurnTakesSettlesAtTheBound() {
         row.set(new RelayRow(TENANT, PARENT, RUN, "creation-key", CHILD,
@@ -3339,6 +3571,8 @@ class ChildResultRelayTest {
 
     // A message turn that completed before the stop is the child's natural
     // end, delivered from its own journal turn.
+    // 停止前にメッセージターンが完了していれば、それが子の自然終了である。子自身のジャーナル上のターン
+    // から結果を配送する。
     @Test
     void aMessageTurnThatCompletedBeforeTheStopIsDelivered() {
         row.set(new RelayRow(TENANT, PARENT, RUN, "creation-key", CHILD,
@@ -3364,6 +3598,7 @@ class ChildResultRelayTest {
 
     // A message turn that failed on its own keeps child_failed, as a task
     // Turn that failed on its own does.
+    // 自然に失敗したメッセージターンは、自然に失敗したタスクターンと同様に child_failed を維持する。
     @Test
     void aMessageTurnThatFailedOnItsOwnStaysFailed() {
         row.set(new RelayRow(TENANT, PARENT, RUN, "creation-key", CHILD,
@@ -3387,6 +3622,8 @@ class ChildResultRelayTest {
 
     // The contract preserves a natural terminal outcome: a child whose
     // Turn failed on its own settles child_failed, never cancelled.
+    // 契約では自然終了の結果を維持する。子自身のターンが自然に失敗した場合は cancelled でなく
+    // child_failed で確定する。
     @Test
     void aNaturalFailureThatWinsTheRaceStaysFailed() {
         row.set(new RelayRow(TENANT, PARENT, RUN, "creation-key", CHILD,
@@ -3408,6 +3645,8 @@ class ChildResultRelayTest {
 
     // An accepted Turn not yet dispatched takes the cancel like a running
     // one; the cancelling one it leaves is then only waited on.
+    // 受付済みでまだディスパッチしていないターンも、稼働中と同様にキャンセルする。その後キャンセル中に
+    // なったターンは待つだけである。
     @Test
     void anAcceptedTurnIsCancelledLikeARunningOne() {
         row.set(new RelayRow(TENANT, PARENT, RUN, "creation-key", CHILD,
@@ -3427,6 +3666,8 @@ class ChildResultRelayTest {
     // A cancel landing on a Turn mid-recovery can end it FAILED: once a
     // cancel took effect on that Turn, the end is the stop's, and the run
     // settles cancelled rather than child_failed.
+    // 復旧中のターンへのキャンセルが FAILED で終わることがある。そのターンにキャンセルが効いたなら結末
+    // は停止によるものなので、実行は child_failed でなく cancelled として確定する。
     @Test
     void aFailedEndAfterThisArmsStopRequestSettlesCancelled() {
         row.set(new RelayRow(TENANT, PARENT, RUN, "creation-key", CHILD,
@@ -3452,6 +3693,8 @@ class ChildResultRelayTest {
         // Creation committed its lineage, the row never learned it, and
         // the child's Turn failed before its admission landed. The stop
         // binds the child first, then settles it named on the next pass.
+        // 作成処理は系譜をコミットしたが行には子の情報が届かず、子のターンは受付前に失敗した。
+        // 停止は先に子をバインドし、次の走査で子を特定して確定する。
         when(store.stopState(TENANT, PARENT, RUN)).thenReturn(
                 new JdbcChildResultRelayStore.StopState(true, false));
         when(store.findLineageChild(TENANT, PARENT, RUN)).thenReturn(CHILD);
@@ -3479,6 +3722,8 @@ class ChildResultRelayTest {
     void anUnprovenStopOwesARetryNotAVerdict() {
         // The settling revision is refused (a mint landed first, or the
         // parent's writer faltered): nothing is classified, the row defers.
+        // 先に子が作成された場合や親の書き込み主体が失敗した場合、確定リビジョンは拒否される。
+        // 何も分類せず、行は延期する。
         when(store.stopState(TENANT, PARENT, RUN)).thenReturn(
                 new JdbcChildResultRelayStore.StopState(true, false));
         harness.refuseKind = "close_scope";
@@ -3506,6 +3751,8 @@ class ChildResultRelayTest {
 
     // R1-66: the relay's page of sequential harness calls must not ride
     // the shared default scheduler — its pin is the annotation itself.
+    // R1-66。Harness を順番に呼ぶリレーのページ処理に、共有の既定スケジューラーを使ってはならない。
+    // このことをアノテーションそのもので検証する。
     @Test
     void scanRunsOnItsOwnScheduler() throws Exception {
         var scheduled = ChildResultRelay.class.getMethod("scan")
@@ -3522,6 +3769,12 @@ class ChildResultRelayTest {
     // Turn ran to its deadline with no output at all. The binding arm has to
     // read the Turn and settle the proven pre-admission terminal shape at once,
     // on the FIRST attempt, carrying the child's own error code.
+    // #17261。Runtime を取得する前にセッションの読み込みが失敗した子を扱う。コーディネーターは
+    // ディスパッチを送らずそのターンを FAILED で確定するため、バインディングは現れない。
+    // 子のターンを読む唯一の分岐 watching には binding から届かない。バインドだけを再試行すると確定
+    // 済みの失敗が約4.7時間のバックオフに隠れ、親のターンが何も出力せず期限に達してしまう。binding
+    // の分岐自身がターンを読み、受付前の終端が証明できたら初回の試行で直ちに子自身のエラーコードを伴
+    // って確定する必要がある。
     @Test
     void aChildThatFailedBeforeBindingSettlesAtOnceWithItsOwnErrorCode() {
         row.set(new RelayRow(TENANT, PARENT, RUN, "creation-key", CHILD,
@@ -3544,10 +3797,12 @@ class ChildResultRelayTest {
                 .containsEntry("childSessionId", CHILD);
         // The diagnosis survives on the ledger: an operator reading the row
         // sees the child's real cause, not a generic deadline.
+        // 台帳に診断を残す。運用者が行を読めば、汎用の期限切れでなく子の実際の原因が分かる。
         assertThat(row.get().lastError())
                 .contains("hosted_harness_unavailable")
                 .contains("before admission");
         // Settled on the first pass — no attempt budget was spent waiting.
+        // 初回の走査で確定し、待機に試行回数を消費しなかった。
         verify(store, never()).defer(any(RelayRow.class), anyString(),
                 anyLong(), any(), anyLong(), anyLong());
     }
@@ -3556,6 +3811,9 @@ class ChildResultRelayTest {
     // wait. An enqueued ACCEPTED Turn shares `!dispatched()` with the terminal
     // failure, and a RUNNING or dispatched Turn may still bind — neither may
     // be settled as never-started just because no binding is visible yet.
+    // 同じ条件の逆の場合。まだ進行中の子は正当な待機である。キュー内の ACCEPTED ターンも終端失敗と同様
+    // に !dispatched() であり、RUNNING または配送済みのターンも後からバインドしうる。
+    // バインディングがまだ見えないだけで、いずれも未開始と確定してはならない。
     @Test
     void aChildStillOnItsWayKeepsWaitingForItsBinding() {
         for (TurnLine live : List.of(
@@ -3581,6 +3839,8 @@ class ChildResultRelayTest {
 
     // A child with no Turn at all is still the original wait: nothing has
     // decided anything, so the binding arm must not invent a verdict.
+    // ターン自体がまだない子は従来どおり待機する。何も決まっていないため、binding 分岐で判定を作っては
+    // ならない。
     @Test
     void aChildWithoutAnyTurnYetKeepsWaitingForItsBinding() {
         row.set(new RelayRow(TENANT, PARENT, RUN, "creation-key", CHILD,
@@ -3602,12 +3862,17 @@ class ChildResultRelayTest {
     // binding and must still tell the started failure, never the
     // never-started one, for a child that really ran (#17261's guard must
     // not regress R23/R25).
+    // ガードは READY のバインディングだけを読むため、廃止済みの子も一度もバインドしなかった子と同じ
+    // 分岐に入る。履歴行を読む前はその終端ターンが未配送に見える。断念処理は AnyState のバインディング
+    // で配送の証拠を再確認し、実行済みの子には未開始でなく開始後の失敗を返す必要がある（#17261
+    // のガードで R23/R25 を後退させない）。
     @Test
     void aRetiredBindingsTerminalChildStillTakesTheStartedPairing() {
         row.set(new RelayRow(TENANT, PARENT, RUN, "creation-key", CHILD,
                 "binding", "owner", now + 30_000, 0, 0, null, now, now));
         when(store.executionState(TENANT, PARENT, RUN)).thenReturn("intent");
         // Undispatched and terminal: exactly the shape the new guard admits.
+        // 未配送かつ終端。新しいガードが受け付ける状態そのものである。
         when(store.latestTurn(TENANT, CHILD)).thenReturn(new TurnLine(
                 "turn-1", "CANCELLED", now + 1L, null, false, null));
         when(broker.findLatestBindingByHarnessSession(TENANT, CHILD))

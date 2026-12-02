@@ -45,6 +45,20 @@ import java.util.concurrent.CompletionStage;
  * identity, physical key, registration revision, alias path and mount root come
  * from {@link ExternalStorageRegistry}, never from the request, the provider
  * reply or the boot document. Any disagreement is a permanent refusal.
+ *
+ * 日本語
+ * Workspace 内で共有するワーカー。Workspace は登録済みの永続ストレージか、元の Sandbox が所有する一時ディレクトリのどちらかである。
+ *
+ * <p>ここは内部のプロビジョニング、取得証拠の検証、ドレイン用の処理であり、Hosted の公開プロファイルではない。
+ * 同梱の {@code managed-context/1} 起動文書に、許可された {@code storage}
+ * メンバーを加えて発行する。取得時には、現在のストレージ継続性を裏付ける証拠と、元のワーカーによる独立したアテステーションも
+ * 必要となる。公開プロファイルの有効化はコントロールプレーンが別途判定する。検査付きドレインがあっても、
+ * あらゆるクローズをサポートするわけではない。{@link #supportsDrainedStop()} は
+ * {@code false} を保ち、該当する種別であることを保存済みの紐付けの証拠の代わりにしない。
+ *
+ * <p>信頼の境界として、要求が指定するのはテナントに紐付いた別名だけとする。プロバイダー ID、物理キー、
+ * 登録リビジョン、別名のパス、マウントルートは {@link ExternalStorageRegistry}
+ * から取り、要求、プロバイダー応答、起動文書の値を採用しない。食い違いはすべて確定した拒否となる。
  */
 public final class ExternalWorkspaceProvisioner extends ExternalRuntimeProvisioner
         implements ExternalWorkspaceAcquisitionVerifier,
@@ -56,6 +70,10 @@ public final class ExternalWorkspaceProvisioner extends ExternalRuntimeProvision
      * names {@code mountNonce}; the persisted registration cannot carry it yet
      * (S2), so it is refused rather than ignored and this tuple is the one both
      * documents state.
+     *
+     * 日本語
+     * このプロファイルが検証する証拠のフィールド。設計上は {@code mountNonce} も含み得るが、
+     * 永続化される登録情報ではまだ保持できない（S2）。無視せず拒否し、双方の文書で同じ組み合わせを定めている。
      */
     private static final Set<String> EVIDENCE_KEYS =
             Set.of("storageRef", "mountRoot", "continuity");
@@ -76,12 +94,12 @@ public final class ExternalWorkspaceProvisioner extends ExternalRuntimeProvision
         return KIND;
     }
 
-    /** Structural selection only; not acquisition or execution authority. */
+    /** Structural selection only; not acquisition or execution authority. （構造に基づく選択だけを行う。取得権限や実行権限は付与しない。） */
     public static boolean isWorkspaceRequest(RuntimeProvisionRequest request) {
         return WorkspaceExecutionProfile.isExternalWorkspaceRequest(request);
     }
 
-    /** The external foreground-Shell placement carries its own handle version. */
+    /** The external foreground-Shell placement carries its own handle version. （外部フォアグラウンド Shell の配置には専用のハンドルバージョンを使う。） */
     @Override
     protected int handleVersion(RuntimeProvisionRequest request) {
         return WorkspaceExecutionProfile.isExternalShellRequest(request)
@@ -92,6 +110,10 @@ public final class ExternalWorkspaceProvisioner extends ExternalRuntimeProvision
      * Startup recovery sees only the handle, so both external Workspace
      * versions are recoverable; the per-request check still refuses a files
      * handle for a Shell request and the reverse.
+     *
+     * 日本語
+     * 起動時の復旧で参照できるのはハンドルだけなので、外部 Workspace の両方のバージョンを復旧可能とする。
+     * 要求ごとの検証では、Shell の要求にファイル用ハンドルを使う場合と、その逆を引き続き拒否する。
      */
     @Override
     protected boolean admitsHandleVersion(int version) {
@@ -105,11 +127,17 @@ public final class ExternalWorkspaceProvisioner extends ExternalRuntimeProvision
         // managed-external-reattach). The session-isolated arm keeps the
         // provision/observe shape: a provider without a reattach endpoint
         // would turn its UNKNOWN observation into a permanent conflict.
+        //
+        // 日本語
+        // 再接続するのは常駐 Workspace プロファイルだけである（設計
+        // managed-external-reattach）。Session 分離の方式では
+        // provision/observe の形を保つ。再接続用エンドポイントを
+        // 持たないプロバイダーに再接続させると、UNKNOWN の観測を恒久的な競合として扱ってしまう。
         return isWorkspaceRequest(request)
                 && "workspace".equals(request.getScope().getIsolationClass());
     }
 
-    /** Verifies the saved original for acquisition; never provisions a replacement. */
+    /** Verifies the saved original for acquisition; never provisions a replacement. （取得時に保存済みの元のワーカーを検証する。代替ワーカーのプロビジョニングは行わない。） */
     public CompletionStage<Void> verifyAcquisition(RuntimeBindingRecord binding) {
         try {
             if (binding == null || !isWorkspaceRequest(binding.getRequest())
@@ -124,6 +152,10 @@ public final class ExternalWorkspaceProvisioner extends ExternalRuntimeProvision
             var lease = binding.getLease();
             // Reconcile only the saved original. Unlike provision-only observation,
             // this same response must also positively confirm storage continuity.
+            //
+            // 日本語
+            // 照合の対象は保存済みの元のワーカーだけである。プロビジョニングだけの観測と異なり、
+            // 同じ応答でストレージの継続性も明確に確認しなければならない。
             return client.observe(Map.of("protocolVersion", 1,
                     "provisionRequestId", seed.getProvisionRequestId(),
                     "identity", handle.getValue().get("identity"),
@@ -135,6 +167,11 @@ public final class ExternalWorkspaceProvisioner extends ExternalRuntimeProvision
                         // This path brings the saved original up or repairs it,
                         // so the establishing probe runs — the same contract the
                         // base class documents for this flag.
+                        //
+                        // 日本語
+                        // この経路は元の配置を立ち上げるか修復するので、
+                        // 確立時のチェックを行う。基底クラスがこの
+                        // フラグに対して定めた契約と同じである。
                         requireOriginalReady(binding, observation(request, seed, handle, response, true));
                         if (!(response.get("storage") instanceof Map<?, ?> evidence)
                                 || !(binding(request).ephemeral()
@@ -241,6 +278,14 @@ public final class ExternalWorkspaceProvisioner extends ExternalRuntimeProvision
      * storage-bound: it keeps the base (scratch-shaped) request and fails closed in
      * {@link #validateProfile} rather than being silently re-typed as a Workspace
      * placement with an unregistered binding.
+     *
+     * 日本語
+     * 登録済みの別名 ID <em>そのものが</em> Workspace ID である。これを選ぶと
+     * 要求は managed-context となり、起動処理に推測させずストレージの紐付けを明示的に渡す。
+     *
+     * <p>Hosted Workspace の機能ダイジェストを受け入れないスコープはストレージに
+     * 紐付いていない。未登録の紐付けを持つ Workspace 配置へ暗黙に変換せず、
+     * 基底の一時環境形式の要求を維持して {@link #validateProfile} で拒否する。
      */
     @Override
     public RuntimeProvisionRequest createRequest(RuntimeScope scope, String isolationKey) {
@@ -263,6 +308,11 @@ public final class ExternalWorkspaceProvisioner extends ExternalRuntimeProvision
      * The shipped worker admits a boot-v2 document only with a {@code storage}
      * member whose {@code mountRoot} equals the context {@code mountRoot}, under
      * {@code session} isolation and the Workspace capability digest.
+     *
+     * 日本語
+     * 同梱ワーカーが boot-v2 文書を受理する条件は、{@code storage} メンバーがあり、
+     * その {@code mountRoot} がコンテキストの {@code mountRoot} と等しく、
+     * {@code session} 分離と Workspace の機能ダイジェストを使っていることである。
      */
     @Override
     protected Map<String, Object> bootDocument(RuntimeProvisionRequest request, RuntimeProvisionSeed seed) {
@@ -276,6 +326,10 @@ public final class ExternalWorkspaceProvisioner extends ExternalRuntimeProvision
      * A provider may report storage continuity on {@code RUNNING}. Present evidence
      * must corroborate the registration; absent evidence keeps the phase-1
      * meaning because this profile authorizes no writes yet.
+     *
+     * 日本語
+     * プロバイダーは {@code RUNNING} でストレージの継続性を報告できる。証拠があれば登録情報との
+     * 一致を確認する。このプロファイルはまだ書き込みを許可しないため、証拠がない場合は段階 1 の扱いを維持する。
      */
     @Override
     protected RuntimeObservation observation(RuntimeProvisionRequest request, RuntimeProvisionSeed seed,
@@ -286,6 +340,12 @@ public final class ExternalWorkspaceProvisioner extends ExternalRuntimeProvision
         // so its registration is durable even when a scratch-shaped alias
         // would otherwise be read as ephemeral. It also needs positive
         // publication readiness, which the files lane never asks for.
+        //
+        // 日本語
+        // 外部フォアグラウンド Shell 経路は契約上 Session
+        // ごとに分離される。一時環境形式の別名が通常は揮発性と
+        // 解釈される場合でも、この登録は永続的である。ファイル経路では
+        // 要求しない、公開機能の準備完了の明確な証拠も必要とする。
         boolean shell = WorkspaceExecutionProfile.isExternalShellRequest(request);
         if (registered.ephemeral()) {
             if (shell) {
@@ -295,6 +355,10 @@ public final class ExternalWorkspaceProvisioner extends ExternalRuntimeProvision
             if (reported == null) {
                 // Absent evidence keeps the phase-1 meaning on every state,
                 // RUNNING included: this profile authorizes no writes yet.
+                //
+                // 日本語
+                // 証拠がない場合は RUNNING を含むすべての状態で段階
+                // 1 の扱いを維持する。このプロファイルはまだ書き込みを許可しない。
                 return super.observation(request, seed, handle, response, establishing);
             }
             if (!"RUNNING".equals(response.get("state"))) {
@@ -328,6 +392,12 @@ public final class ExternalWorkspaceProvisioner extends ExternalRuntimeProvision
                 // retry, adopt nothing, replace nothing. Any other state
                 // (GONE included) must follow the base mapper — a vanished
                 // external worker is never silently replaced.
+                //
+                // 日本語
+                // RUNNING でもストレージの継続性を確認で
+                // きなければ準備完了の証拠にはならない。再試行し、
+                // 引き継ぎや置き換えは行わない。GONE を含むほかの状態の変換は
+                // 基底クラスに従い、消失した外部ワーカーを暗黙に置き換えない。
                 if ("RUNNING".equals(response.get("state"))) {
                     return RuntimeObservation.unknown(handle);
                 }
@@ -341,6 +411,11 @@ public final class ExternalWorkspaceProvisioner extends ExternalRuntimeProvision
             // The registration record cannot persist a mount nonce yet, so a
             // reported nonce cannot be verified. Refuse it explicitly instead of
             // accepting a member this profile would silently ignore.
+            //
+            // 日本語
+            // 現在の登録レコードはマウントの nonce を永続化できず、
+            // 報告された値を検証できない。このプロファイルが確認で
+            // きないフィールドを黙って無視せず、明示的に拒否する。
             if (evidence.containsKey("mountNonce")) {
                 throw refuse("external_storage_registration_mismatch",
                         "External storage evidence carries a mount nonce this profile"
@@ -363,6 +438,10 @@ public final class ExternalWorkspaceProvisioner extends ExternalRuntimeProvision
             if ("unknown".equals(evidence.get("continuity"))) {
                 // Indeterminate continuity loses readiness evidence but never
                 // ownership: retry, adopt nothing, replace nothing.
+                //
+                // 日本語
+                // ストレージの継続性が不明な場合、準備完了の証拠は失われるが
+                // 所有権は残る。再試行し、引き継ぎも置き換えも行わない。
                 return RuntimeObservation.unknown(handle);
             }
         }
@@ -377,6 +456,15 @@ public final class ExternalWorkspaceProvisioner extends ExternalRuntimeProvision
         // placement is being established or reconciled — repeating it on every
         // live confirm would add an attested exchange to each dispatch, and the
         // dispatch itself already refuses honestly against a closed channel.
+        //
+        // 日本語
+        // RUNNING で継続性を確認しても、ワーカーがフォアグラウンド
+        // Shell を収録できる証拠としては足りない。対象のリース、
+        // リビジョン、プロセス世代について自身の公開経路が応答する必要がある。
+        // 応答がなければ準備完了とは判断できないが、所有権は残る。
+        // この検査は配置の確立・照合時だけに行う。稼働中の確認ごとに行うと、
+        // 各ディスパッチでアテステーションを伴う通信が増える。
+        // チャネルが閉じている場合はディスパッチ自体がすでに拒否する。
         return publicationReady(request, seed, observed, registered.registrationRevision())
                 ? observed : RuntimeObservation.unknown(handle);
     }
@@ -398,11 +486,20 @@ public final class ExternalWorkspaceProvisioner extends ExternalRuntimeProvision
      * The canonical storage identity digest the provider echoes as
      * {@code storageRef}: sorted-key JSON of the registered identity, SHA-256,
      * lowercase hex. The token-free discipline is the same one the handle uses.
+     *
+     * 日本語
+     * プロバイダーが {@code storageRef} として返す、ストレージ識別情報の正規ダイジェスト。
+     * 登録済み識別情報のキーを整列して JSON にし、SHA-256 を小文字の 16 進数で表す。ハンドルと同様、トークンは含めない。
      */
     static String storageRef(ExternalStorageRegistry.RegisteredExternalStorage storage) {
         // Canonical JSON (members sorted by name, integers as JSON integers,
         // SHA-256 lowercase hex) over exactly the registered identity tuple the
         // design documents: providerId, physicalKey, registrationRevision.
+        //
+        // 日本語
+        // 設計で定めた登録済み識別情報の組、providerId、physicalKey、
+        // registrationRevision だけについて正規化 JSON を作る。
+        // メンバーを名前順に整列し、整数は JSON の整数で表し、SHA-256 は小文字の 16 進数とする。
         return canonicalDigest(Map.of(
                 "providerId", storage.providerId(),
                 "physicalKey", storage.physicalKey(),
@@ -420,6 +517,10 @@ public final class ExternalWorkspaceProvisioner extends ExternalRuntimeProvision
         } catch (RuntimeException failure) {
             // A registry read that could not complete is not evidence of absence:
             // keep the placement adoptable so the Broker retries it.
+            //
+            // 日本語
+            // レジストリの読み取りを完了できなかったことは、不在の証拠ではない。
+            // Broker が再試行できるよう配置を引き継ぎ可能な状態に保つ。
             throw new RuntimeBrokerException(503, "runtime_external_unavailable",
                     "External Runtime provider is unavailable.", true);
         }

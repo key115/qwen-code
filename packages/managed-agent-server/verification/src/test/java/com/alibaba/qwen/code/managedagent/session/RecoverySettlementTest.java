@@ -316,6 +316,12 @@ class RecoverySettlementTest {
     // settlement route re-opens the same unloadable Session. The terminal
     // row leaves findDispatchable/findRuntimeRecoveryParked, so the sweep
     // and every later restart stop re-offering it.
+    // #17260。旧 Shell 構成から残った公開子セッションの CANCELLING ターンについて、Harness
+    // がセッションを開けない場合を扱う。構造上の拒否を型で識別すると初回の処理で
+    // managed_runtime_recovery_blocked を付けて FAILED に確定する。このコードによるコマンド確定は、
+    // 未確認の入力とキャンセルを保留する。免除された再試行にも実行結果不明の保留にも進まず、確定経路が
+    // 読み込めない同じセッションを再び開くこともない。終端行は findDispatchable と
+    // findRuntimeRecoveryParked の対象を離れ、その後の走査や再起動で再提示されない。
     @Test
     void anUnsupportedPublicChildCancellationSettlesTerminallyOnTheFirstDrive() {
         Fixture fixture = new Fixture(0, "CANCELLING", false);
@@ -347,6 +353,9 @@ class RecoverySettlementTest {
     // through createOrLoad, where nothing was parked and nothing was
     // replayed. The verdict is still terminal, but the recorded message
     // must not send an on-call engineer after a park that never existed.
+    // 接続済みの Harness 起動識別子がないセッションでも、createOrLoad を通じて同じ型付き拒否に至る。
+    // 保留も再生も起きていない。判定はやはり終端だが、当番担当者を実在しなかった保留状態の調査に向
+    // かわせるメッセージを記録してはならない。
     @Test
     void anUnsupportedBootlessSessionDoesNotClaimAnAbandonedPark() {
         Fixture fixture = new Fixture(0, "RUNNING", false);
@@ -370,6 +379,8 @@ class RecoverySettlementTest {
 
     // The same structural decline on a non-cancelling recovery drive: one
     // terminal write, no park for the recheck sweep to re-drive.
+    // キャンセル中でない復旧でも同じ構造上の拒否があれば、終端を書き込むのは1回で、再確認の走査が再
+    // 実行する保留は残さない。
     @Test
     void anUnsupportedPublicChildRecoveryDriveSettlesTerminallyWithoutParking() {
         Fixture fixture = new Fixture(0, "RUNNING", false);
@@ -391,6 +402,8 @@ class RecoverySettlementTest {
     // The terminal write is the durable act; the cache discard after it is
     // best-effort hygiene. An unreachable owner must not throw the
     // abandonment back into the retry lane it exists to close.
+    // 永続的な操作は終端の書き込みであり、その後のキャッシュ削除は可能な範囲の後片付けである。
+    // 所有者に到達できなくても、この断念処理自身が解消するはずの再試行経路へ戻してはならない。
     @Test
     void aFailedCacheDiscardCannotUndoTheUnsupportedRecoveryTerminal() {
         Fixture fixture = new Fixture(0, "CANCELLING", false);
@@ -524,7 +537,9 @@ class RecoverySettlementTest {
             }
         }
 
-        /** A Session that never attached a harness boot drives createOrLoad. */
+        /** A Session that never attached a harness boot drives createOrLoad.
+         * 一度も Harness の起動インスタンスに接続していないセッションは createOrLoad を呼ぶ。
+         */
         private void unbindHarnessBoot() {
             when(store.requireSession("tenant", "session")).thenReturn(new SessionRecord(
                     "tenant", "session", "qwen-code", null, null, "ACTIVE", null, "epoch-old",

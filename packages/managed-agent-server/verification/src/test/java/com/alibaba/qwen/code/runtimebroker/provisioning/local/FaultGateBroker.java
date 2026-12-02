@@ -49,6 +49,10 @@ import java.util.concurrent.TimeoutException;
  * local-process provisioner, and the production HTTP transport routed through
  * the gate's fault proxy. It reads one JSON command per line on standard
  * input and answers each on standard output.
+ *
+ * 障害ゲート用の Broker プロセス一つ。本番の RuntimeBrokerService を JDBC リポジトリ上で動かし、
+ * 本番のローカルプロセス用プロビジョナーと、ゲートの障害プロキシを経由する本番の HTTP
+ * 通信層を使う。標準入力から 1 行ずつ JSON コマンドを読み、各応答を標準出力に書く。
  */
 public final class FaultGateBroker {
     private static final Duration COMMAND_TIMEOUT = Duration.ofSeconds(90);
@@ -60,6 +64,7 @@ public final class FaultGateBroker {
         PrintStream out = new PrintStream(System.out, true,
                 StandardCharsets.UTF_8);
         // Nothing but replies may reach standard output.
+        // 標準出力に流してよいのは応答だけである。
         System.setOut(System.err);
         JSONObject config = JSON.parseObject(Files.readString(
                 Path.of(args[0])));
@@ -99,6 +104,8 @@ public final class FaultGateBroker {
                 Duration.ofMillis(config.getLongValue("requestTimeoutMillis")));
         // A context selects managed-context/1: the provisioner then places
         // every scope on the configured storage, with boot v2.
+        // コンテキストを指定すると managed-context/1 が選ばれる。プロビジョナーはすべてのスコープを、
+        // 起動 v2 で設定済みのストレージに配置する。
         JSONObject context = config.getJSONObject("context");
         LocalProcessRuntimeProvisioner local =
                 new LocalProcessRuntimeProvisioner(List.of(
@@ -170,6 +177,7 @@ public final class FaultGateBroker {
                             record.getExecutionCallId(), command.getString("payloadJson")))
                     .thenApply(FaultGateBroker::execution);
             // One step, as Broker HTTP's POST /executions.
+            // Broker HTTP の POST /executions と同じく 1 段階で行う。
             case "createImmediate" -> service.createExecution(harness, session,
                     command.getString("key"), command.getJSONObject("reference"))
                     .thenApply(FaultGateBroker::execution);

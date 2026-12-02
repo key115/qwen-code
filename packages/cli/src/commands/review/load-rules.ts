@@ -20,6 +20,12 @@
 // Missing files are skipped silently. If no rules are found, the script
 // writes an empty file (or omits the file when `--out` is not given) and
 // reports "no rules found" so the caller can skip the rule-injection step.
+// qwen review load-rules は PR のベースブランチからプロジェクト固有のコードレビュールールを読み、1 つの Markdown ファイルにまとめる。
+// PR 内の変更でレビュー対象自身のルールを書き換えられないよう、PR ブランチではなくベースから取得する。
+// 読み取り順は .qwen/review-rules.md、.github/copilot-instructions.md（なければルートの copilot-instructions.md のみ）、AGENTS.md の「Code Review」節、QWEN.md の同名の節。
+// 存在しないファイルは読み飛ばす。
+// ルールが見つからなければ空ファイルを作成し、--out が指定されなければファイルは作成しない。
+// 「no rules found」と報告し、呼び出し側がルール追加の処理を省けるようにする。
 
 import type { CommandModule } from 'yargs';
 import { mkdirSync, writeFileSync } from 'node:fs';
@@ -36,6 +42,8 @@ export function extractCodeReviewSection(content: string): string | null {
   // Find `## Code Review` heading and return everything up to the next
   // top-level `## ` heading, or end of file. Done with line-based scanning
   // rather than a regex with `\Z` (which JS doesn't support).
+  // 「## Code Review」見出しを探し、次の同階層の「## 」見出しまたはファイル末尾までを返す。
+  // JavaScript の正規表現は \Z をサポートしないため、行単位で走査する。
   const lines = content.split('\n');
   let start = -1;
   let end = lines.length;
@@ -68,6 +76,11 @@ export function loadCombined(baseRef: string): {
   // ran with none of the project's `## Code Review` rules and nothing in the
   // run said why. `comment-status` gives its own untrusted-worktree degradation
   // a distinct warning for exactly this reason.
+  // Git に問い合わせられない状態と、指定した ref にファイルが存在しない状態は区別する。
+  // 前者では gitProbe の status が null になる（使用できない起動ディレクトリ、プロセス起動失敗、タイムアウトなど）。
+  // 後者の Git 終了値は 128。
+  // 両者をまとめると空のルールファイルが生成され、「No review rules found」が agent-prompt --roster を介して全担当者への指示に入り、プロジェクトの「Code Review」ルールが適用されない理由も伝わらない。
+  // comment-status が信頼できないワークツリーでの機能制限を個別の警告にしているのも同じ理由である。
   const unread: string[] = [];
   const showFile = (path: string): string | null => {
     const { out, status } = gitProbe('show', `${baseRef}:${path}`);
@@ -76,6 +89,7 @@ export function loadCombined(baseRef: string): {
   };
 
   // 1. Qwen-native rules.
+  // 1. Qwen 固有のルール。
   const qwenRules = showFile('.qwen/review-rules.md');
   if (qwenRules) {
     sections.push(`### From .qwen/review-rules.md\n\n${qwenRules.trim()}`);
@@ -85,6 +99,8 @@ export function loadCombined(baseRef: string): {
   // 2. Copilot-compatible rules: prefer .github/copilot-instructions.md;
   //    only fall back to root-level copilot-instructions.md if the
   //    preferred one doesn't exist on the base branch.
+  // 2. Copilot 互換ルール。
+  // .github/copilot-instructions.md を優先し、ベースブランチに存在しない場合だけルートの copilot-instructions.md を使う。
   const copilotPreferred = showFile('.github/copilot-instructions.md');
   if (copilotPreferred) {
     sections.push(
@@ -102,6 +118,7 @@ export function loadCombined(baseRef: string): {
   }
 
   // 3. AGENTS.md — extract Code Review section only.
+  // 3. AGENTS.md からは「Code Review」節だけを抽出する。
   const agentsMd = showFile('AGENTS.md');
   if (agentsMd) {
     const section = extractCodeReviewSection(agentsMd);
@@ -112,6 +129,7 @@ export function loadCombined(baseRef: string): {
   }
 
   // 4. QWEN.md — extract Code Review section only.
+  // 4. QWEN.md からは「Code Review」節だけを抽出する。
   const qwenMd = showFile('QWEN.md');
   if (qwenMd) {
     const section = extractCodeReviewSection(qwenMd);

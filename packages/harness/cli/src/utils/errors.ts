@@ -45,10 +45,12 @@ function isJsonLikeOutput(outputFormat: OutputFormat): boolean {
 /**
  * Extracts the appropriate error code from an error object.
  */
+// エラーオブジェクトから適切なエラーコードを取り出す。
 function extractErrorCode(error: unknown): string | number {
   const errorWithCode = error as ErrorWithCode;
 
   // Prioritize exitCode for FatalError types, fall back to other codes
+  // FatalError 系では exitCode を優先し、なければほかのコードを使う。
   if (typeof errorWithCode.exitCode === 'number') {
     return errorWithCode.exitCode;
   }
@@ -59,12 +61,13 @@ function extractErrorCode(error: unknown): string | number {
     return errorWithCode.status;
   }
 
-  return 1; // Default exit code
+  return 1; // Default exit code （既定の終了コード。）
 }
 
 /**
  * Converts an error code to a numeric exit code.
  */
+// エラーコードを数値の終了コードに変換する。
 function getNumericExitCode(errorCode: string | number): number {
   return typeof errorCode === 'number' ? errorCode : 1;
 }
@@ -242,6 +245,9 @@ export function handleErrorWithOutput(
  * In JSON and streaming JSON modes, emits an SDK result error event.
  * In text mode, outputs error message and re-throws.
  */
+// JSON とテキストの両出力形式でエラーを統一的に処理する。
+// JSON およびストリーミング JSON モードでは、SDK の結果エラーイベントを送る。
+// テキストモードではエラーメッセージを出力し、例外を投げ直す。
 export function handleError(
   error: unknown,
   config: Config,
@@ -259,6 +265,7 @@ export function handleError(
 /**
  * Handles cancellation/abort signals consistently.
  */
+// キャンセルと中断のシグナルを統一的に処理する。
 export function handleCancellationError(config: Config): never {
   const cancellationError = new FatalCancellationError('Operation cancelled.');
 

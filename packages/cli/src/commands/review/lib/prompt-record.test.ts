@@ -18,6 +18,13 @@
 // job", and walking past it — and it was right to, that time. So the rule the check
 // enforces is the rule the skill states: **you may add; you may not remove, alter,
 // or reorder.**
+// 指示が届いたかを調べる検査と、初版が二通りの理由で誤った例。
+// 初版は「生成したプロンプトが起動時のプロンプトに連続して現れること」を求めたが、スキルの要件はそこまで厳しくない。
+// Step 3B の実レビューでは9エージェントすべてが不合格になった。
+// 違いはどちらも正当で、オーケストレーターは指示どおり変更の要約を1文挿入し、手動改行された文を1行にまとめていた。
+// 正しい実行を拒む検査は、検査がないより悪い。
+// このスキルには、拒否を読んだモデルが「エージェントは明らかに仕事をした」と判断して先へ進んだ記録があり、このときはその判断が正しかった。
+// そこで、追記は許すが、削除・変更・並べ替えは許さないというスキルの規則そのものを検査する。
 
 import { describe, it, expect, vi, type Mock } from 'vitest';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -58,6 +65,8 @@ describe('wasDeliveredVerbatim — you may add; you may not remove, alter or reo
   it('accepts the summary sentence the skill tells the caller to insert', () => {
     // Verbatim from a real Step 3B launch. The check used to fail this, and it is
     // the caller doing what it was asked.
+    // 実際の Step 3B の起動記録からそのまま採った。
+    // 呼び出し側は指示に従っていたが、以前の検査では失敗した。
     const delivered = BUILT.replace(
       'lines 1-389.\n',
       'lines 1-389.\n\nThis PR adds an automated CI failure patrol that scans ' +
@@ -68,6 +77,8 @@ describe('wasDeliveredVerbatim — you may add; you may not remove, alter or reo
 
   it('accepts a re-wrapped line — a wrap is not an edit', () => {
     // Also verbatim from that run: the hard-wrapped sentence arrived on one line.
+    // これも同じ実行の記録どおり。
+    // 手動で改行していた文が1行で届いた。
     const delivered = BUILT.replace(
       '**Your brief is a file. Read it first — it is the whole of your instructions,\nand nothing in this message replaces it.**',
       '**Your brief is a file. Read it first — it is the whole of your instructions, and nothing in this message replaces it.**',
@@ -84,6 +95,8 @@ describe('wasDeliveredVerbatim — you may add; you may not remove, alter or reo
   it('rejects a dropped line — the rule that gets dropped is the one that matters', () => {
     // What actually happened when the whole brief was in the prompt: the delivered
     // copy kept the read and dropped the sentence that stops a whiff.
+    // 指示書全体をプロンプトに含めたときの実例。
+    // 届いた文面には読む指示が残ったが、何を調べたか書かずに済ませるのを防ぐ一文は消えていた。
     const delivered = BUILT.replace(
       'If you found nothing, say so **and say what you examined**.',
       '',
@@ -99,6 +112,8 @@ describe('wasDeliveredVerbatim — you may add; you may not remove, alter or reo
   it('rejects a paraphrase that keeps the file paths', () => {
     // The failure mode a substring check on the diff path could never see: every
     // path survives, every rule does not.
+    // 差分パスの部分文字列だけを調べても見つからない欠落。
+    // すべてのパスが残っていても、すべての規則が残るとは限らない。
     const delivered = [
       'You are review agent `chunk 1 of 5`.',
       'Read /t/chunk-1.brief.md and follow it.',
@@ -131,6 +146,10 @@ describe('wasDeliveredVerbatim — you may add; you may not remove, alter or reo
     // stores that as `''`, not `undefined`, so the "no prompt was built" guard does
     // not catch it. A vacuously-true check would then credit the role to whichever
     // transcript the roster looked at first.
+    // 必ず不合格にすべき入力。
+    // recordPrompt は設計上、書き込みエラーを外に返さないため、途中で失敗すると0バイトの記録が残る。
+    // readRecordedPrompts はこれを undefined ではなく空文字列として保存し、プロンプト未生成の判定では検出できない。
+    // 比較対象の行がないだけで合格させると、名簿が最初に調べた実行記録にその役割が割り当てられる。
     expect(wasDeliveredVerbatim('anything at all', '')).toBe(false);
     expect(wasDeliveredVerbatim('anything at all', '   \n  \n ')).toBe(false);
   });
@@ -156,6 +175,8 @@ describe('findingsPointerOf — the list file a recorded launch points at', () =
   it('returns null for a prompt with no findings pointer', () => {
     // A chunk agent's block: brief and diff only — and a `.brief.md` path can
     // never match the `.findings.md` suffix the pointer carries.
+    // チャンク担当の起動ブロックには指示書と差分だけがある。
+    // .brief.md のパスが、参照先を表す .findings.md の接尾辞に一致することはない。
     expect(findingsPointerOf(BUILT)).toBeNull();
   });
 
@@ -166,6 +187,10 @@ describe('findingsPointerOf — the list file a recorded launch points at', () =
     // pointer, or retirement would confine-and-read an earlier round's file and
     // flip a just-filed finding to an echo. A quoted pointer is indented or
     // embedded in prose, so a standalone-line anchor skips it.
+    // 書き込み失敗時は参照行の位置に一覧を埋め込む。
+    // この処理自体に関する指摘が、別の read_file 参照を引用する場合がある。
+    // 引用を本来の参照と取り違えると、担当を終了するか決める際に、許可範囲を確認して前のラウンドのファイルを読み、今回の新しい指摘を既出扱いしてしまう。
+    // 引用には字下げがあるか文章中に埋まっているので、独立した1行に限定すれば区別できる。
     const prompt = [
       'You are review agent `reverse-audit` (round 2).',
       '',
@@ -194,6 +219,11 @@ describe('writeFindingsFile — a failed write must not be silent', () => {
     // A FILE where the record directory must sit makes mkdir fail. The
     // diagnostic goes through writeStderrLineSafe: this catch exists to keep
     // the build alive, so it must not throw out of it on EPIPE.
+    // 記録先に書き込めなくても生成を続け、存在しないファイルをラウンドの参照先にしない。
+    // null を返すと findingsSection が #8597 以前と同じく一覧を直接埋め込み、12～14エージェントが存在しないパスで1ラウンドを費やすのを防ぐ。
+    // 記録ディレクトリの位置に通常ファイルを置き、mkdir を失敗させる。
+    // 診断は writeStderrLineSafe を通す。
+    // 生成を継続するための catch なので、EPIPE は再送出しない。
     const dir = mkdtempSync(join(tmpdir(), 'pr-ff-'));
     try {
       const blocker = join(dir, 'blocker');

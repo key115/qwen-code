@@ -4,6 +4,7 @@ import * as os from 'node:os';
 import { resolveEnvVars, parseChannelConfig } from './config-utils.js';
 
 // Mock the channel-registry so we don't pull in real plugins
+// 実際のプラグインを読み込まないよう channel-registry をテスト用の実装に差し替える。
 vi.mock('./channel-registry.js', () => ({
   getPlugin: async (type: string) => {
     const plugins: Record<
@@ -36,7 +37,7 @@ vi.mock('./channel-registry.js', () => ({
         requiredConfigFields: ['endpoint'],
         envResolvableConfigFields: ['endpoint'],
       },
-      bare: { channelType: 'bare' }, // no requiredConfigFields
+      bare: { channelType: 'bare' }, // no requiredConfigFields（requiredConfigFields の指定なし。）
       github: {
         channelType: 'github',
         requiredConfigFields: ['token'],
@@ -576,6 +577,8 @@ describe('parseChannelConfig', () => {
     // github's defaultSessionScope is 'chat_thread'; multiSession requires
     // per-sender sessions, so the exemption must win before the compatibility
     // check (otherwise this config throws).
+    // GitHub の defaultSessionScope は chat_thread で、multiSession は送信者別のセッションを必要とする。
+    // この設定に例外を適用せず互換性チェックを先に通すと例外になるため、適用順序を確かめる。
     const result = await parseChannelConfig('bot', {
       type: 'github',
       token: 'ghp_test',
@@ -593,6 +596,7 @@ describe('parseChannelConfig', () => {
     });
     expect(result['purgeLegacySessions']).toBe(true);
     // A stringified "true" must not silently leave the QQ purge off.
+    // 文字列の "true" が渡ったときに、気づかないまま QQ の消去処理が無効にならないようにする。
     await expect(
       parseChannelConfig('bot', {
         type: 'github',
@@ -610,6 +614,7 @@ describe('parseChannelConfig', () => {
     });
     expect(result['forwardBotMessages']).toBe(true);
     // A stringified "true" must not silently leave bot forwarding off.
+    // 文字列の "true" が渡ったときに、ボットのメッセージ転送が黙って無効にならないようにする。
     await expect(
       parseChannelConfig('bot', {
         type: 'github',

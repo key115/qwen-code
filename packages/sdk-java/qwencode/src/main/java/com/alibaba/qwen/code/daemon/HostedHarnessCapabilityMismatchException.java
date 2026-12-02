@@ -1,6 +1,6 @@
 package com.alibaba.qwen.code.daemon;
 
-/** The connected Hosted Harness does not match Java admission policy. */
+/** The connected Hosted Harness does not match Java admission policy. （接続先の Hosted Harness が Java 側の受け入れポリシーを満たしていない。） */
 public final class HostedHarnessCapabilityMismatchException
         extends DaemonException {
     private static final String CODE = "managed_capability_mismatch";

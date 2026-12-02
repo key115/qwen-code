@@ -22,6 +22,9 @@ import { writeStdoutLine } from '../../utils/stdioHelpers.js';
  * @param consentDescription The description of the thing they will be consenting to.
  * @returns boolean, whether they consented or not.
  */
+// consentDescription に示した操作の許可を、標準入力から Y/n を読んで尋ねる。
+// 戻り値は同意の有無。
+// 対話モードで呼ぶと CLI の動作を妨げるので、そこでの呼び出しは避ける。
 export async function requestConsentNonInteractive(
   consentDescription: string,
 ): Promise<boolean> {
@@ -41,6 +44,9 @@ export async function requestConsentNonInteractive(
  * @param marketplace The marketplace config containing available plugins.
  * @returns The name of the selected plugin.
  */
+// 非対話モードの CLI で、marketplace の設定から利用可能なプラグインを一覧にし、矢印キーで選べるようにする。
+// 選んだプラグインの名前を返す。
+// 対話モードで呼ぶと CLI の表示を妨げる。
 export async function requestChoicePluginNonInteractive(
   marketplace: ClaudeMarketplaceConfig,
 ): Promise<string> {
@@ -51,6 +57,7 @@ export async function requestChoicePluginNonInteractive(
   }
 
   // Build choices for prompts select
+  // 選択プロンプトに渡す選択肢を組み立てる。
 
   const choices = plugins.map((plugin) => ({
     title: chalk.green(chalk.bold(`[${plugin.name}]`)),
@@ -68,6 +75,7 @@ export async function requestChoicePluginNonInteractive(
   });
 
   // Handle cancellation (Ctrl+C)
+  // Ctrl+C による取り消しを処理する。
   if (response.plugin === undefined) {
     throw new Error(t('Plugin selection cancelled.'));
   }
@@ -84,6 +92,9 @@ export async function requestChoicePluginNonInteractive(
  * @param addExtensionUpdateConfirmationRequest A function to actually add a prompt to the UI.
  * @returns boolean, whether they consented or not.
  */
+// 対話モードで consentDescription に示す操作の同意を求め、その結果を真偽値で返す。
+// addExtensionUpdateConfirmationRequest が実際のプロンプトを画面に追加する。
+// 非対話モードでは利用できない。
 export async function requestConsentInteractive(
   consentDescription: string,
   addExtensionUpdateConfirmationRequest: (value: ConfirmationRequest) => void,
@@ -102,6 +113,9 @@ export async function requestConsentInteractive(
  * @param prompt A yes/no prompt to ask the user
  * @returns Whether or not the user answers 'y' (yes). Defaults to 'yes' on enter.
  */
+// prompt の質問を表示して標準入力から y/n を待つ。
+// 「y」と答えたかを真偽値で返し、Enter だけなら「はい」とする。
+// 対話モードで呼ぶと CLI の動作を妨げる。
 async function promptForConsentNonInteractive(
   prompt: string,
 ): Promise<boolean> {
@@ -128,6 +142,9 @@ async function promptForConsentNonInteractive(
  * @param addExtensionUpdateConfirmationRequest Function to update the UI state with the confirmation request.
  * @returns Whether or not the user answers yes.
  */
+// 対話モードで Markdown の質問 prompt を表示し、「はい」と答えたかを返す。
+// addExtensionUpdateConfirmationRequest は確認要求を画面の状態に反映する。
+// 非対話モードで呼ぶと CLI の動作を妨げる。
 async function promptForConsentInteractive(
   prompt: string,
   addExtensionUpdateConfirmationRequest: (value: ConfirmationRequest) => void,
@@ -146,6 +163,7 @@ async function promptForConsentInteractive(
  * Builds a consent string for installing an extension based on it's
  * extensionConfig.
  */
+// extensionConfig に基づいて拡張機能のインストールに同意を求める文面を組み立てる。
 export function extensionConsentString(
   extensionConfig: ExtensionConfig,
   commands: string[] = [],
@@ -228,6 +246,7 @@ export function extensionConsentString(
     );
     for (const workflow of workflows) {
       // The description comes from a third-party script's meta block.
+      // この説明文はサードパーティースクリプトのメタ情報から取得する。
       const description = stripAnsi(workflow.description).replace(/\s+/g, ' ');
       output.push(`  * ${chalk.bold(workflow.name)}: ${description}`);
     }
@@ -239,6 +258,7 @@ export function extensionConsentString(
  * Names of the workflows present in both versions whose script content
  * differs, compared by {@link ExtensionWorkflowDefinition.contentDigest}.
  */
+// 新旧どちらの版にもあるワークフローのうち、ExtensionWorkflowDefinition.contentDigest で比較してスクリプトの内容が異なるものの名前。
 function changedWorkflowScripts(
   workflows: ExtensionWorkflowDefinition[],
   previousWorkflows: ExtensionWorkflowDefinition[],
@@ -266,6 +286,8 @@ function changedWorkflowScripts(
  *
  * Throws if the user does not consent.
  */
+// extensionConfig と previousExtensionConfig の同意文が異なれば、拡張機能のインストールに同意を求める。
+// previousExtensionConfig が null なら必ず尋ね、同意が得られなければ例外を出す。
 export const requestConsentOrFail = async (
   requestConsent: (consent: string) => Promise<boolean>,
   options?: ExtensionRequestOptions,
@@ -294,6 +316,8 @@ export const requestConsentOrFail = async (
   );
   // The consent text lists names and descriptions only, so an update that
   // changes nothing but a script's code would otherwise install silently.
+  // 同意文に載るのは名前と説明だけ。
+  // このままだとコードだけを書き換えたスクリプトの更新が確認なしでインストールされてしまう。
   const changedScripts = previousExtensionConfig
     ? changedWorkflowScripts(workflows, previousWorkflows)
     : [];

@@ -164,5 +164,6 @@ export const sourcesCommand: CommandModule = {
       .version(false),
   handler: () => {
     // Yargs shows the help menu when no subcommand is provided.
+    // サブコマンドの指定がないときは yargs がヘルプを表示する。
   },
 };

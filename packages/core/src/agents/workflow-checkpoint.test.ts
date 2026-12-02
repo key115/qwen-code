@@ -36,6 +36,9 @@ import {
 
 const RUN_ID = 'wf_0123abcd';
 // A pid no test process has: the claim is told whether it is running.
+//
+// 日本語
+// どのテストプロセスも使用していない PID です。稼働中かどうかは取得処理に指定します。
 const DEAD_PID = 999_999;
 
 let root: string;
@@ -80,7 +83,7 @@ function checkpoint(
   };
 }
 
-/** A run dir as a run leaves it: journal lines, then its checkpoint. */
+/** A run dir as a run leaves it: journal lines, then its checkpoint. （実行が残す形のディレクトリです。ジャーナルの行に続いてチェックポイントを書き込みます。） */
 async function leaveRun(
   cp: WorkflowCheckpoint,
   journalLines: object[] = [{ type: 'launched', version: 1 }],
@@ -197,8 +200,15 @@ describe('writing and reading a checkpoint', () => {
 
   // A resume refuses to start on this answer, so it must mean the write did
   // not happen -- not that there was nowhere to make it.
+  //
+  // 日本語
+  // 再開処理はこの結果を受け取ると開始を拒否するため、
+  // 保存先がない場合と、書き込み自体に失敗した場合を区別する必要があります。
   it('reports a write that failed, apart from one it could not attempt', async () => {
     // No run directory: the write needs its parent to exist.
+    //
+    // 日本語
+    // 実行ディレクトリがありません。書き込みには親ディレクトリが必要です。
     await expect(writeWorkflowCheckpoint(config, checkpoint())).resolves.toBe(
       'failed',
     );
@@ -224,6 +234,9 @@ describe('writing and reading a checkpoint', () => {
       try {
         await fs.symlink(outside, path.join(root, RUN_ID));
         // Nowhere a checkpoint could live is not a failed write.
+        //
+        // 日本語
+        // チェックポイントを置く場所がない場合は、書き込み失敗とは区別します。
         expect(await writeWorkflowCheckpoint(config, checkpoint())).toBe(
           'unavailable',
         );
@@ -240,6 +253,12 @@ describe('claimInterruptedWorkflowRuns', () => {
   // the only way it could: by carrying neither them nor `argsOmitted`. Read
   // as "unknown", such a run is refused a retry for want of args it never
   // had, and its resume notice asks the user for them.
+  //
+  // 日本語
+  // argsRecorded が導入される前は、実行に引数がなかったことを示すために、
+  // 引数と argsOmitted の両方を省略していました。
+  // これを引数の有無が不明と解釈すると、元からなかった引数を理由に再開を拒否し、
+  // 再開時の通知でユーザーに引数を求めてしまいます。
   it('claims a run that had no args as a run that had none, not as one whose args are unknown', async () => {
     await leaveRun({ ...checkpoint(), argsRecorded: undefined }, [
       { type: 'launched', version: 1 },
@@ -298,12 +317,18 @@ describe('claimInterruptedWorkflowRuns', () => {
       endTime: journalWrittenAt,
     });
     // Claimed once: the checkpoint is gone, and the run is ordinary history.
+    //
+    // 日本語
+    // 一度取得するとチェックポイントがなくなり、この実行は通常の履歴として扱います。
     expect(await readWorkflowCheckpoint(config, RUN_ID)).toBeUndefined();
     expect(await claimInterruptedWorkflowRuns(config, stopped)).toEqual([]);
     expect((await listWorkflowSnapshots(config)).map((s) => s.runId)).toEqual([
       RUN_ID,
     ]);
     // The journal stays: it is what a resume replays.
+    //
+    // 日本語
+    // ジャーナルは再開時に再生できるよう残します。
     await expect(
       fs.access(path.join(root, RUN_ID, 'journal.jsonl')),
     ).resolves.toBeUndefined();
@@ -383,11 +408,17 @@ describe('claimInterruptedWorkflowRuns', () => {
     const release = markWorkflowRunPersistenceActive(config, RUN_ID);
     try {
       // Some session here still has it: not interrupted.
+      //
+      // 日本語
+      // 現在のプロセス内のセッションがまだこの実行を保持しています。中断扱いにはしません。
       expect(await claimInterruptedWorkflowRuns(config, stopped)).toEqual([]);
     } finally {
       release();
     }
     // An earlier process that happened to have our pid left it.
+    //
+    // 日本語
+    // 現在のプロセスと偶然同じ PID だった以前のプロセスが残したものです。
     const claimed = await claimInterruptedWorkflowRuns(config, {
       isProcessRunning: () => true,
     });
@@ -410,6 +441,9 @@ describe('claimInterruptedWorkflowRuns', () => {
     const key = getWorkflowTaskMutationKey(config, RUN_ID);
 
     // A resume holds the run's lock while it starts, and is active once it has.
+    //
+    // 日本語
+    // 再開処理は開始中に実行のロックを保持し、開始後は実行中になります。
     await tryWithWorkflowTaskMutation(key, async () => {
       expect(await claimInterruptedWorkflowRuns(config, stopped)).toEqual([]);
     });
@@ -422,6 +456,9 @@ describe('claimInterruptedWorkflowRuns', () => {
 
     const claimed = await claimInterruptedWorkflowRuns(config, {
       // Between the scan and the claim, a resume in another process starts.
+      //
+      // 日本語
+      // スキャンと取得の間に、別のプロセスが再開を開始します。
       isProcessRunning: () => {
         writeFileSync(
           path.join(root, RUN_ID, 'checkpoint.json'),
@@ -563,6 +600,9 @@ describe('claimInterruptedWorkflowRun', () => {
   });
 
   // The id reaches here from a client; it is a path segment below.
+  //
+  // 日本語
+  // ID はクライアントから届き、後続の処理でパスの一要素として使います。
   it('touches no path for an id that is not a run id', async () => {
     const outside = path.join(root, '..', `escape-${path.basename(root)}`);
     await fs.mkdir(outside, { recursive: true });

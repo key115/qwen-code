@@ -10,6 +10,10 @@
 // comment from a trusted author, every body ends with the marker that keeps
 // the tool from answering itself, and each posted id is recorded the moment
 // it exists, so a retry after a failure never posts the same reply twice.
+// qwen autofix-pr reply は1周期分の返信を投稿し、対応内容を記録する。
+// 計画はスキルが作るが、投稿可能かはこのヘルパーが判定する。
+// 対象は PR に今も存在し、信頼された作成者から新しいコメントがあるスレッドだけ。
+// 自己返信を防ぐマーカーを本文末尾に付け、投稿 ID が分かった時点で記録するので、失敗後の再試行でも同じ返信を二重投稿しない。
 
 import type { CommandModule } from 'yargs';
 import { createHash } from 'node:crypto';
@@ -52,9 +56,12 @@ import { assertNoFixInFlight, roundSnapshotPath } from './fix.js';
 import { AutofixPrRefusal } from './refusal.js';
 
 /** GitHub refuses a comment body longer than this. */
+// これを超える長さのコメント本文は GitHub が拒否する。
 const MAX_BODY_CHARS = 65_536;
 
 /** Longest `needsHuman` line kept; a longer one is cut. */
+// 保存する needsHuman の1行の最大長。
+// 長すぎれば切り詰める。
 const MAX_NEEDS_HUMAN_CHARS = 300;
 
 export interface ReplyPlan {
@@ -62,6 +69,9 @@ export interface ReplyPlan {
    * `resolve: true` only when the round verified and pushed a fix for that
    * thread; the helper resolves it fail-closed unless `--no-resolve` or
    * `--no-post`. */
+  // 返信先のレビュースレッドを先頭コメントで識別する。
+  // resolve: true を付けるのは、その周期でスレッドに対応する修正を検証してプッシュした場合だけ。
+  // ヘルパーは条件をすべて確認できる場合に限り解決し、--no-resolve または --no-post なら解決しない。
   replies?: Array<{
     replyTo: number;
     body: string;
@@ -70,14 +80,21 @@ export interface ReplyPlan {
   }>;
   /** The round's PR comment: what the push addressed and how it was
    * verified, or — with nothing pushed — what blocks it and needs a person. */
+  // その周期が PR に投稿するコメント。
+  // プッシュで対処した内容と検証方法、あるいは何もプッシュしなかった場合は作業を妨げる点と人の判断が必要なことを示す。
   summary?: { body: string; handled?: string[] } | null;
   /** Comments handled without a reply of their own. */
+  // 個別に返信せず対応済みとするコメント。
   handled?: string[];
   /** Failed check attempts handled without a push (their snapshot `key`). */
+  // プッシュせずに対応した失敗チェックの試行。
+  // スナップショットの key で指定する。
   handledChecks?: string[];
   /** The head's merge conflict was left for a human. */
+  // 先端のマージ競合を人の判断に委ねたことを示す。
   handledConflict?: boolean;
   /** One line per item the round left for a person, for `status`. */
+  // status 用に、人の対応待ちになった項目を1件ずつ1行にする。
   needsHuman?: string[];
 }
 
@@ -100,20 +117,28 @@ export type ResolveSkipReason =
 export interface ReplyOutcome {
   posted: Array<{ kind: 'thread' | 'summary'; id: string; url: string }>;
   /** Replies already posted by an earlier run of the same plan. */
+  // 同じ計画を以前に実行した際に投稿済みの返信。
   skipped: number;
   /** The summary was posted already (its comments are handled, or it
    * reported this head's push). */
+  // 要約がすでに投稿済みであること。
+  // 対象コメントが対応済みか、この先端のプッシュについて報告済みの場合。
   summarySkipped: boolean;
   handledCommentIds: number;
   handledChecks: number;
   /** Keys of an earlier head, which the round pushed past: not recorded. */
+  // 周期の途中でプッシュして通過した、以前の先端のキー。
+  // 記録しない。
   ignoredChecks: number;
   /** Replies found already on the PR (a POST whose answer was lost) and
    * recorded instead of posted again. */
+  // 応答を失った POST の返信を PR 上で見つけた場合、再投稿せず記録する。
   adopted: number;
   /** Review threads resolved on GitHub by this run (their GraphQL ids). */
+  // 今回 GitHub 上で解決したレビュースレッドの GraphQL ID。
   resolvedThreads: string[];
   /** Threads marked `resolve: true` that were left open (fail-closed). */
+  // resolve: true の指定があったが、確認条件を満たさず未解決にしたスレッド。
   resolveSkipped: Array<{ replyTo: number; reason: ResolveSkipReason }>;
 }
 
@@ -133,6 +158,7 @@ function bodyOf(value: unknown, what: string): string {
     throw new TypeError(`${what} must be a non-empty string`);
   }
   // A body that already carries the marker at its end keeps one copy.
+  // マーカーがすでに末尾にあれば、その1つだけを残す。
   const trimmed = value.trimEnd();
   const text = trimmed.endsWith(REPLY_MARKER)
     ? trimmed
@@ -146,6 +172,8 @@ function bodyOf(value: unknown, what: string): string {
 }
 
 /** Parses and shape-checks a plan file; throws on anything malformed. */
+// 計画ファイルを解析し形式を検証する。
+// 不正な内容があれば例外を出す。
 export function parsePlan(raw: unknown): Required<ReplyPlan> {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
     throw new TypeError('the reply plan must be a JSON object');
@@ -224,6 +252,8 @@ export function parsePlan(raw: unknown): Required<ReplyPlan> {
   const handled = stringList(plan['handled'], 'handled');
   // One reply per thread and one answer per comment: a plan that names
   // either twice would post the same reply twice.
+  // スレッドごとに返信は1つ、コメントへの回答も1回だけ。
+  // 同じものを二重指定した計画では同じ返信が2度投稿されるため、これを許さない。
   const threads = new Set<number>();
   for (const reply of replies) {
     if (threads.has(reply.replyTo)) {
@@ -249,8 +279,10 @@ export function parsePlan(raw: unknown): Required<ReplyPlan> {
     handledChecks: stringList(plan['handledChecks'], 'handledChecks'),
     handledConflict: conflict === true,
     // Shown in a list, one line each.
+    // 一覧に1件ずつ1行で表示する。
     needsHuman: stringList(plan['needsHuman'], 'needsHuman').map((text) => {
       // By code point, so a cut never splits a surrogate pair.
+      // サロゲートペアを途中で分割しないよう、コードポイント単位で切る。
       const line = [
         ...text
           .replace(/\p{Cf}/gu, '')
@@ -265,6 +297,7 @@ export function parsePlan(raw: unknown): Required<ReplyPlan> {
 }
 
 /** The head SHA a check attempt key names (`<check>@<head>@<attempt>`). */
+// チェック試行のキー（<check>@<head>@<attempt>）が指す先端の SHA。
 function keyHead(key: string): string | null {
   return /@([0-9a-f]{40,64})@[^@]*$/.exec(key)?.[1] ?? null;
 }
@@ -276,12 +309,17 @@ function keyHead(key: string): string | null {
  * thread resolution can prove this round actually pushed a new head after
  * reading the thread).
  */
+// この周期で準備したスナップショット。
+// 記録するのは、失敗したチェックのキーと開始時の headSha。
+// 再実行やレビューをきっかけとした新しい実行で、周期の途中に失敗表示が変わっても、この周期の回答は有効。
+// スレッドを解決するときは headSha から、スレッドを読んだ後に本周期が実際に新しい先端をプッシュしたと確認できる。
 function roundSnapshot(path: string): {
   checks: Set<string>;
   headSha: string | null;
   roundId: string | null;
 } {
   // A FIFO in its place would block, the lock held.
+  // その位置に FIFO があると、ロックを持ったまま読み取りが停止する。
   if (!isRegularFile(path)) {
     return { checks: new Set(), headSha: null, roundId: null };
   }
@@ -322,6 +360,8 @@ function roundSnapshot(path: string): {
  * the trusted comments no round has handled, by thread for replies, and the
  * failed check attempts still reported.
  */
+// 最新の準備済みスナップショットから今対応できるものを求める。
+// どの周期も対応していない信頼されたコメントを返信用にスレッド別で取得し、現在も報告されている失敗チェックの試行を取り出す。
 function actionable(snapshot: Snapshot): {
   threads: Map<number, Set<string>>;
   comments: Set<string>;
@@ -359,6 +399,8 @@ function actionable(snapshot: Snapshot): {
 
 /** sha256 of a body as GitHub stores it (line endings and trailing space
  * aside), to recognize a reply on the PR as the one an earlier run posted. */
+// 改行形式と末尾の空白を除き、GitHub が保存する本文の SHA-256 を求める。
+// PR 上の返信が以前の実行で投稿したものか識別するため。
 function bodyHash(body: string): string {
   return createHash('sha256')
     .update(body.replace(/\r\n/g, '\n').trimEnd())
@@ -376,6 +418,7 @@ function threadComments(pr: PrData, replyTo: number): CommentNode[] {
 function postComment(path: string, body: string): { id: string; url: string } {
   // Not retried: a POST that reached GitHub before a proxy error would be
   // posted twice.
+  // プロキシのエラーより前に GitHub へ POST が届いていれば二重投稿になるので、この操作は再試行しない。
   const response = JSON.parse(
     ghWithInput(
       JSON.stringify({ body }),
@@ -496,6 +539,9 @@ function resolveReviewThread(threadId: string):
     // Single-attempt write: any transient retry happens in the caller AFTER
     // re-running `fetchLiveThread` and every live guard, so a head move or
     // collaborator follow-up arriving during backoff cannot be closed past.
+    // 書き込みはこの関数では1回だけ。
+    // 一時障害を再試行する場合、呼び出し元で再び fetchLiveThread とすべての最新状態の確認を行ってから送る。
+    // 待機中に先端が進んだりコラボレーターが追記したりしたスレッドを解決しないようにする。
     const response = JSON.parse(
       ghWithInput(
         JSON.stringify({
@@ -537,21 +583,27 @@ export interface ReplyArgs {
   pr: number;
   planPath: string;
   /** `--no-post`: record what was handled, post nothing (`--no-reply`). */
+  // --no-post は対応内容を記録するが投稿はしない（--no-reply）。
   post: boolean;
   /** `--no-resolve`: leave fixed review threads open instead of resolving them. */
+  // --no-resolve は修正済みレビュースレッドも開いたままにする。
   resolve?: boolean;
   /** The scheduled task that woke the round. */
+  // この周期を起動した定期タスク。
   task?: string;
 }
 
 /** The plan at `path`: one that cannot be read, is no JSON, or is not
  * shaped as a plan is the plan's to fix (`plan_invalid`). */
+// path にある計画を読む。
+// 読み取れない、JSON でない、または計画の形式でない場合は plan_invalid として計画側の修正を求める。
 function readPlan(path: string): Required<ReplyPlan> {
   let text: string;
   try {
     text = readFileSync(path, 'utf8');
   } catch (err) {
     // Not there, or not a file: the write of the plan failed.
+    // 存在しないかファイルでなければ、計画の書き込みに失敗していた。
     throw new AutofixPrRefusal(
       'plan_invalid',
       `the reply plan cannot be read: ${(err as Error).message}`,
@@ -589,6 +641,8 @@ function replyLocked(
   assertNoFixInFlight(paths, args.pr);
   // The option the watch was started with holds for its rounds, whatever
   // a round's turn remembers of it; a `--once` round has options of its own.
+  // 周期を実行するターンがどう記憶していても、各周期には監視開始時のオプションが適用される。
+  // --once の周期だけは自身のオプションを持つ。
   if (args.post && args.task !== undefined && state.watch?.reply === false) {
     throw new AutofixPrRefusal(
       'plan_invalid',
@@ -611,6 +665,8 @@ function replyLocked(
   // Every bot thread the plan may name was asked about by the round's
   // snapshot; one opened since is not the plan's, so it waits for the gate
   // rather than fail the replies to the rest.
+  // 計画で指定できるボットスレッドはすべて、その周期のスナップショットで照会済み。
+  // 後から開かれたスレッドは計画の対象外なので、他の返信まで失敗にせず、次の gate で扱う。
   const { pr } = fetchPrData(state, roundReplyCheck(state, false));
   if (pr.state !== 'OPEN') {
     throw new AutofixPrRefusal(
@@ -624,11 +680,15 @@ function replyLocked(
   };
   // The head the watch knows — `sync` and `push` read it from the branch —
   // rather than the API's, which can lag a push by some seconds.
+  // API の値はプッシュ後に数秒遅れる場合があるので、sync や push がブランチから読み取った、監視が把握している先端を使う。
   const head = state.lastKnownHeadSha;
 
   // Replies an earlier run was posting when it stopped: each one on the PR
   // was posted although its answer was lost, and is recorded with exactly
   // the comments it answered; one that is not on the PR never was posted.
+  // 前回の実行が投稿中に終了した返信。
+  // PR 上で見つかれば応答を失っただけなので、実際に回答したコメントと組にして記録する。
+  // PR 上になければ投稿されていない。
   let adopted = 0;
   if ((state.pendingPosts ?? []).length > 0) {
     const posted = new Set(state.postedCommentIds);
@@ -653,10 +713,14 @@ function replyLocked(
       handledIds.push(...intent.handled);
       // The head the summary reported, not the current one: a later push
       // still needs a summary of its own.
+      // 現在の先端ではなく、その要約が実際に報告した先端。
+      // 後続のプッシュには独自の要約が必要。
       if (intent.where === 'summary') {
         summarized = intent.sha;
         // What that summary reported, from its own intent: a later plan's
         // items are not covered by it.
+        // その要約が何を報告したかを、自身の投稿予定から読み取る。
+        // 後の計画の項目まで報告済みにはしない。
         summarizedBlocked = intent.needsHuman ?? [];
       }
       adopted += 1;
@@ -676,6 +740,9 @@ function replyLocked(
               // reported other items on this head, and adopting this summary
               // must not make those reportable again. Another head's record
               // is not merged — it is superseded.
+              // 同じ先端では以前の周期が報告した項目もあるため、置き換えず和集合を取る。
+              // 今回の要約を取り込んでも以前の項目を再報告可能にしない。
+              // 別の先端の記録は統合せず、新しいものが取って代わる。
               texts: [
                 ...new Set([
                   ...(state.reportedNeedsHuman?.sha === summarized
@@ -695,11 +762,13 @@ function replyLocked(
   const done = new Set(handledBefore);
 
   // Everything is checked before anything is posted.
+  // 何か投稿する前にすべての検証を終える。
   const pending: typeof plan.replies = [];
   let skipped = 0;
   for (const reply of plan.replies) {
     // A comment answered already — by an earlier run of this plan, or by a
     // reply the step above found — is not answered again; the rest are.
+    // 同じ計画の過去の実行で回答したコメントや、直前の処理で投稿済みの返信が見つかったコメントは飛ばし、残りだけに回答する。
     const open = reply.handled.filter((id) => !done.has(id));
     if (open.length === 0) {
       skipped += 1;
@@ -735,9 +804,12 @@ function replyLocked(
   // A failure of another head — the round pushed past it, or someone else
   // pushed while it ran — is history: prepared snapshots read only the
   // current head, so it is not recorded.
+  // この周期か他の人が途中でプッシュしたため別の先端のものになった失敗は過去の情報。
+  // 準備済みのスナップショットは現在の先端だけを読むので記録しない。
   const knownChecks = new Set(state.handledChecks ?? []);
   // The round of a background fix claimed its snapshot under another
   // name, and no round prepared one since.
+  // バックグラウンド修正の周期がスナップショットを別名で引き取り、それ以後の周期では新しいものを準備していない。
   const roundSnap = roundSnapshot(roundSnapshotPath(paths, args.pr));
   const roundChecks = roundSnap.checks;
   const held = heldKeys(pr, state);
@@ -746,6 +818,8 @@ function replyLocked(
   for (const key of new Set(plan.handledChecks)) {
     // Not a key at all — a gate key, a check name — would otherwise pass for
     // one of another head and be dropped while the round counts it handled.
+    // gate 用のキーやチェック名など、そもそも要求された形式のキーでない値を区別する。
+    // 別の先端用のキーと取り違えて落とすと、その周期は実際には扱っていない項目を対応済みにしてしまう。
     if (keyHead(key) === null) {
       throw new AutofixPrRefusal(
         'plan_invalid',
@@ -768,6 +842,9 @@ function replyLocked(
       // once the run has ended, and answered then: recorded now, it would
       // be hidden. Any other the round saw is not reported again: the
       // round's answer stands.
+      // 実行中のため延期され確保されている失敗は、実行完了後に改めて報告して対応する。
+      // 今記録すると見えなくなる。
+      // 周期が確認したそれ以外の失敗は再報告されないため、今回の回答を有効とする。
       if (held.has(key)) {
         ignoredChecks += 1;
         continue;
@@ -781,6 +858,10 @@ function replyLocked(
   // before anything is posted: a reply that reaches the PR marks its
   // comments handled at once, and a round after a later failure would not
   // see them again.
+  // 先端ごとに新しいものを後ろにして保持する。
+  // 後の周期は新しいイベントだけに対応するので、以前に人へ委ねた項目は監視終了まで一覧に残す。
+  // 何か投稿する前に記録する。
+  // 返信が PR に届くとすぐコメントが対応済みになり、その後の失敗を処理する周期では再び見えなくなるため。
   const now = new Date().toISOString();
   const freshNeedsHuman = [...new Set(plan.needsHuman)].filter(
     (text) =>
@@ -799,6 +880,9 @@ function replyLocked(
   // already reported on this head. Deliberately not `freshNeedsHuman`: the
   // record above consumes that before any POST, so a run whose summary never
   // arrived would find nothing left to report when it is run again.
+  // この計画の報告内容を、この先端で PR に届いた要約がすでに報告した内容と比較する。
+  // ここは freshNeedsHuman を使わない。
+  // 上の記録処理が POST 前にそれを消費するため、要約が届かなかった計画を再実行したときに報告対象なしとなってしまう。
   const planNeedsHuman = [...new Set(plan.needsHuman)].filter(
     (text) => text !== '',
   );
@@ -831,6 +915,7 @@ function replyLocked(
   const base = `repos/${state.owner}/${state.repo}`;
   // Each POST is announced in the state file first, so that a POST whose
   // answer is lost is recognized on the PR by the next run.
+  // 各 POST の前に状態ファイルへ投稿予定を記録し、応答を失っても次回の実行が PR 上で投稿を特定できるようにする。
   const post = (
     where: number | 'summary',
     handled: string[],
@@ -845,6 +930,8 @@ function replyLocked(
       sha: head,
       // What a summary reports, so a run that finds it on the PR after losing
       // its answer marks exactly these as reported.
+      // 要約が何を報告するかを控える。
+      // 応答を失っても次回 PR 上でその要約を見つければ、該当する項目だけを報告済みにする。
       ...(needsHuman && needsHuman.length > 0 ? { needsHuman } : {}),
     };
     record({ pendingPosts: [...(state.pendingPosts ?? []), intent] });
@@ -873,6 +960,8 @@ function replyLocked(
     );
     // Recorded at once: a later failure must not leave this reply unknown,
     // or the next round would answer the same comments again.
+    // 後続処理が失敗してもこの返信が不明にならないよう、すぐに記録する。
+    // そうしないと次の周期が同じコメントに再回答してしまう。
     record({
       postedCommentIds: [...state.postedCommentIds, posted.id],
       handledCommentIds: [
@@ -890,10 +979,14 @@ function replyLocked(
   // whatever was posted on this head before, so a blocked round is not silent
   // where an earlier one already reported — and a report that never reached
   // the PR is still due when the plan is run again.
+  // 要約の投稿は、コメントに対応するものはどれかが未対応の間に1回、コメントに対応しないものは先端ごとに1回。
+  // 以前に何か投稿していても、PR に届いた要約でまだ報告していない人の対応待ち項目があれば新たに報告する。
+  // 先の周期が報告済みの先端でも阻害要因を黙ってしまわず、届かなかった報告は計画を再実行しても必要なままにする。
   const summary = plan.summary;
   const summaryHandled = (summary?.handled ?? []).filter((id) => !done.has(id));
   // A head this watch pushed and has not summarized needs its summary even
   // when the comments it names were answered meanwhile.
+  // この監視がプッシュした先端についてまだ要約していなければ、対象のコメントがその間に回答済みになっていても要約を投稿する必要がある。
   const pushUnsummarized =
     state.pushedShas.includes(head) && state.summarizedSha !== head;
   const summaryDue =
@@ -905,6 +998,8 @@ function replyLocked(
   if (summary && summaryDue) {
     // Its comments are recorded with it. `--no-post` records the same,
     // posting nothing.
+    // 要約の対象コメントも一緒に記録する。
+    // --no-post の場合も同じように記録し、投稿はしない。
     const result = args.post
       ? post(
           'summary',
@@ -926,6 +1021,8 @@ function replyLocked(
       // Only now, with the summary posted (or recorded for a watch that posts
       // nothing), are its items reported: a failed POST above leaves this
       // untouched, so the next run still owes the PR its report.
+      // 要約を投稿できた時点（投稿しない監視では記録できた時点）で初めて該当項目を報告済みにする。
+      // 前段の POST が失敗していればここは変わらず、次の実行で引き続き報告する必要がある。
       ...(planNeedsHuman.length > 0
         ? {
             reportedNeedsHuman: {
@@ -951,6 +1048,7 @@ function replyLocked(
     // A conflict is recorded only while there is one: GitHub reports it,
     // or — right after this watch pushed the head, when GitHub answers
     // `UNKNOWN` until it has recomputed the merge — may still report it.
+    // 競合は、GitHub が現在報告している場合か、この監視が先端をプッシュした直後でマージ可否の再計算まで UNKNOWN が返り、まだ報告される可能性がある場合だけ記録する。
     ...(plan.handledConflict &&
     (pr.mergeable === 'CONFLICTING' ||
       (pr.mergeable === 'UNKNOWN' && state.pushedShas.includes(head)))
@@ -964,6 +1062,9 @@ function replyLocked(
   // only after re-reading the candidate thread and its parent PR state/head
   // in one atomic GraphQL response immediately before resolving. Never calls
   // unresolve.
+  // スレッドを解決するのは、返信と対応済み状態を保存し、その周期自身が現在の先端をプッシュしたことを確認し、解決直前の1つの GraphQL 応答で候補スレッドと親 PR の状態・先端を同時に再確認した場合だけ。
+  // プッシュはスナップショットの roundId と対応付け、外部の変更を sync したら無効にする。
+  // 解決の取り消しは行わない。
   const resolveCandidates = plan.replies.filter(
     (reply) => reply.resolve === true,
   );
@@ -1005,6 +1106,7 @@ function replyLocked(
         // Retry at most once on a transient mutation transport error, always
         // re-running `fetchLiveThread` and every live guard before attempting
         // the mutation again.
+        // 更新要求の一時的な通信エラーの場合だけ最大1回再試行し、送信前に必ず fetchLiveThread とすべての最新状態の確認をやり直す。
         for (let attempt = 0; attempt < 2; attempt += 1) {
           const liveResult = fetchLiveThread(initialThread.id);
           if (!liveResult.ok) {

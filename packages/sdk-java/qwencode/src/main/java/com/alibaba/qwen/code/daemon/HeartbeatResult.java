@@ -1,6 +1,6 @@
 package com.alibaba.qwen.code.daemon;
 
-/** Server timestamp returned after a session heartbeat. */
+/** Server timestamp returned after a session heartbeat. （セッションのハートビートの応答に含まれるサーバー時刻。） */
 public final class HeartbeatResult {
     private final String sessionId;
     private final String clientId;

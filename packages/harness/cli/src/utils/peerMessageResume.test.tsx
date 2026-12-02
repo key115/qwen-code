@@ -14,6 +14,12 @@
  * producing nothing. The parity assertions are the guard; per-path assertions
  * cannot catch drift between them.
  */
+// ピアのメッセージは `/resume` で復元され、その後も同じ内容に見える必要がある。
+// この行は、キュー内のコマンドからのライブ表示と、
+// 保存したメッセージからの再開表示の２経路で組み立てる。
+// 本来一致するはずの経路の片方だけで何も表示されなかった過去の
+// 不具合を防ぐには、経路別の検証に加えて両者の一致を
+// 検証する必要がある。
 
 import { describe, expect, it } from 'vitest';
 import {
@@ -49,6 +55,7 @@ const ENVELOPE = buildCrossSessionEnvelope({
 });
 
 /** What the transport enqueues, after the model-facing wrapper is applied. */
+// モデル向けのラッパーを付けた後、通信層がキューに積む値。
 const PERSISTED_TEXT = wrapTextByOrigin(ENVELOPE, PEER_ORIGIN);
 
 function persistedUserMessage(): Message {
@@ -79,6 +86,8 @@ async function frameOf(item: HistoryItemWithoutId): Promise<string> {
   const content = (item as { content: React.ReactNode }).content;
   // No fold state: the row renders the same at every level, so passing one here
   // would imply a dependency the component no longer has.
+  // この行は展開レベルによらず同じように描画されるため、折りたたみ状態は渡さない。
+  // 渡すと既に不要になった依存があるように見えてしまう。
   const result = await renderWithProviders(<>{content}</>);
   const frame = result.lastFrame() ?? '';
   result.unmount();
@@ -96,6 +105,7 @@ describe('peer messages on resume', () => {
     expect(frame).toContain(NAME);
     expect(frame).toContain(BODY);
     // Neither the envelope nor the model-facing wrapper belongs on screen.
+    // 通信用の外枠もモデル向けのラッパーも画面に出さない。
     expect(frame).not.toContain('cross-session-message');
     expect(frame).not.toContain('Another Qwen Code session sent a message');
   });
@@ -106,6 +116,10 @@ describe('peer messages on resume', () => {
    * Before this existed it fell through to the plain-user case and redrew the
    * raw envelope as though the user had typed it.
    */
+  // ターンの途中で届いたメッセージは、ユーザーメッセージの代わりに
+  // `queued_command` の添付として保存されるため、再開時に別の分岐を通る。
+  // この分岐がないと、通常のユーザーメッセージとして処理され、受信した外枠が
+  // ユーザーの入力のように再表示されていた。
   it('projects a persisted queued command back into a peer row', async () => {
     const { uiHistory } = convertMessagesToHistoryFormats([
       persistedQueuedCommand(),
@@ -123,6 +137,9 @@ describe('peer messages on resume', () => {
    * recorded registry membership has no `knownPeer`, and that must not read as
    * a sender nobody had registered — which is what every test above resumes.
    */
+  // 印は保存した発生元情報に含まれる。登録状態を記録していなかった版の
+  // トランスクリプトには `knownPeer` がないが、送信元が未登録だったという
+  // 意味で扱ってはならない。上記のテストはいずれもその形式から再開する。
   it('keeps the unregistered marker, and only where it was recorded', async () => {
     const unregistered = { ...PEER_ORIGIN, knownPeer: false };
     const { uiHistory } = convertMessagesToHistoryFormats([
@@ -132,6 +149,8 @@ describe('peer messages on resume', () => {
         isMeta: true,
         // No `body`, so the row has to recover the text from the stored form,
         // which now ends in the extra sentence the model was shown.
+        // `body` がないため、行のテキストを保存形式から復元する。
+        // 末尾にはモデルに提示した追加の一文が含まれる。
         origin: { ...unregistered, body: undefined },
         message: {
           role: 'user',
@@ -166,6 +185,9 @@ describe('peer messages on resume', () => {
    * carry `kind: 'peer'` too, and routing them here would break a feature that
    * works today.
    */
+  // 判定に使うのは `kind` ではなく `transport`。同一プロセス内のチームメイトの
+  // メッセージにも `kind: 'peer'` が付くため、それらをここに振り分けると既存の
+  // 動作を壊す。
   it('leaves an in-process teammate message to its own renderer', () => {
     const teammate = {
       type: 'user',

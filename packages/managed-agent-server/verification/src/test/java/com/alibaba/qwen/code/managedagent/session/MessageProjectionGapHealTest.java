@@ -49,6 +49,13 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * TransactionTemplate boundary production gets from the @Transactional proxy,
  * because the permanence premise rests on the session row lock the scan
  * holds for the whole batch.
+ *
+ * #13182 の指摘1の回帰テスト。ma_public_event の投影カーソルより先にシーケンス欠落が見つかれば、
+ * それは永続的な欠落である。appendEvent は materializeNextBatch がすでに保持するセッション行の
+ * ロックの下で番号を割り当てるため、欠落番号が後から現れることはない。走査のたびに例外となって
+ * セッションが進めなくなるのを防ぐため、投影は欠落箇所を一度だけ飛び越える。走査は本番の
+ * Transactional プロキシと同じ TransactionTemplate の境界内で行い、バッチ全体で行ロックを保持
+ * するという前提を満たす。
  */
 class MessageProjectionGapHealTest {
     private static final String TENANT = "gap-heal";
@@ -65,6 +72,7 @@ class MessageProjectionGapHealTest {
                 List.of(), null).sessionId();
 
         // The session.created event landed at sequence 1 and materializes.
+        // session.created イベントがシーケンス1に入り、投影に反映される。
         materialize(store, sessionId);
         assertThat(covered(sessionId)).isEqualTo(1);
 
@@ -74,6 +82,10 @@ class MessageProjectionGapHealTest {
         // report the gap exactly once, naming only the truly missing
         // sequence — a readvance that keeps `expected++` would log a second,
         // bogus gap between them.
+        // シーケンス3、4にイベントが入り、2はロールバック、保持期間に伴う削除、書き込み失敗などにより
+        // 現れない。欠落後に異なる項目のイベントが2件連続することで、実際に欠けた番号だけを一度報告する
+        // ことを確認する。再開時に expected++ のままだと、2件の間に存在しない欠落をもう一度ログに出して
+        // しまう。
         insertGapEvent(sessionId, 3, "turn-gap", "item.output_text.delta",
                 "{\"text\":\"survives the gap\",\"itemId\":\"item-gap-3\"}");
         insertGapEvent(sessionId, 4, "turn-gap", "item.output_text.delta",
@@ -88,6 +100,7 @@ class MessageProjectionGapHealTest {
         try {
             // The first scan heals past the permanent gap instead of
             // throwing.
+            // 初回の走査が例外を投げず、永続的な欠落を越えて処理を再開する。
             assertThatCode(() -> materialize(store, sessionId))
                     .doesNotThrowAnyException();
         } finally {
@@ -108,6 +121,7 @@ class MessageProjectionGapHealTest {
 
         // Both events after the gap were projected, not merely skipped:
         // their part rows exist in the materialized model.
+        // 欠落後の2件は飛ばされず投影され、具体化したモデルにそれぞれの部分行が存在する。
         assertThat(partCount(sessionId, "survives the gap")).isEqualTo(1);
         assertThat(partCount(sessionId, "also survives")).isEqualTo(1);
 
@@ -116,6 +130,8 @@ class MessageProjectionGapHealTest {
             // so every later scan is a no-op for it. (materialize() swallows
             // a failing target into a log line, so only the observable
             // database state can pin this.)
+            // 修復したセッションは以後走査対象に戻らず、その後は何回走査しても何も起きない。materialize()
+            // は対象の失敗をログに出すだけなので、観測可能なデータベース状態でこれを確認する。
             assertThat(store.findMaterializationTargets(32)).isEmpty();
             materializer.materialize();
         }
@@ -123,6 +139,8 @@ class MessageProjectionGapHealTest {
 
         // Re-scans must not have re-materialized the healed events:
         // appendPart would have grown their text with CONCAT.
+        // 再走査で修復済みイベントを二重に具体化していないことを検証する。二重なら appendPart の CONCAT
+        // でテキストが伸びているはずである。
         assertThat(partCount(sessionId, "survives the gap")).isEqualTo(1);
         assertThat(partCount(sessionId, "also survives")).isEqualTo(1);
         assertThat(store.findMaterializationTargets(32)).isEmpty();
@@ -132,6 +150,9 @@ class MessageProjectionGapHealTest {
     // allocates a sequence under the same lock the scan holds. This pins
     // that the scan really holds it — a second connection holding the lock
     // must stall the scan.
+    // 欠落が永続的と言える根拠は、appendEvent が走査と同じセッション行ロックの下で番号を割り当てる点に
+    // ある。別の接続がロックを保持すると走査が待たされることを確かめ、実際にこのロックを使うことを検証
+    // する。
     @Test
     void theScanHoldsTheSessionRowLockForTheWholeBatch() throws Exception {
         ManagedAgentStore store = store();
@@ -174,6 +195,10 @@ class MessageProjectionGapHealTest {
     // the snapshot they feed) at "streaming" forever. The fixture's turn
     // row is terminal: a live turn would instead be settled by its own
     // terminal event or by turn recovery, never by the heal.
+    // 欠落範囲にはターンの終端イベントが含まれた可能性がある。その確定だけが項目を in_progress
+    // から進めるため、修復時にこうした項目を失敗として確定し、それを使うスナップショットごと永久に
+    // streaming にならないようにする。フィクスチャのターン行は終端状態。実行中のターンは修復ではなく、
+    // 自身の終端イベントまたはターン復旧が確定する。
     @Test
     void aLostTerminalTurnEventSettlesItsOrphanedItemsAsFailed() {
         ManagedAgentStore store = store();
@@ -189,6 +214,10 @@ class MessageProjectionGapHealTest {
         // defends: row and event commit in one transaction, so production
         // never produces this); turn-U's terminal event in the journal must
         // not protect turn-T's item.
+        // turn-T が開いてアシスタントの差分を1件流すが、シーケンス4の turn.completed が届かず、5から
+        // turn-U が続く。turn-T の行は終了済みである。これは防御対象となる破損状態で、行とイベントを同一
+        // トランザクションでコミットする本番では生じない。ジャーナルに turn-U の終端イベントがあっても
+        // turn-T の項目を保護してはならない。
         insertTurn(sessionId, "turn-T", "COMPLETED");
         insertTurn(sessionId, "turn-U", "COMPLETED");
         insertGapEvent(sessionId, 2, "turn-T", "turn.accepted",
@@ -205,6 +234,7 @@ class MessageProjectionGapHealTest {
 
         // The orphaned assistant item settles as failed; the already
         // completed input items are never re-settled.
+        // 取り残されたアシスタント項目は失敗として確定し、既に完了した入力項目は再度確定しない。
         assertThat(itemStatus(sessionId, "item-out-T")).isEqualTo("failed");
         assertThat(itemStatus(sessionId,
                 StoreModels.inputItemId("turn-T"))).isEqualTo("completed");
@@ -217,6 +247,9 @@ class MessageProjectionGapHealTest {
     // gap: when the lost sequence is unrelated and the turn's terminal event
     // is still in the journal, its items stay in_progress until their own
     // turn.completed settles them.
+    // 欠落箇所をまたいでイベントが続くターンに、補償用の確定を適用してはならない。欠落が無関係で自身の
+    // 終端イベントがジャーナルに残るなら、項目はそのターンの turn.completed で確定するまで
+    // in_progress のまま保つ。
     @Test
     void aTurnSpanningTheGapStillCompletesItsOwnItems() {
         ManagedAgentStore store = store();
@@ -229,6 +262,9 @@ class MessageProjectionGapHealTest {
         // turn-W opens and streams; sequence 4 is an unrelated loss; turn-W
         // continues past it — with a tool call, not another text delta, so
         // nothing re-pins the text item's status — and completes at 6.
+        // turn-W が開いてストリームを開始する。シーケンス4の欠落は無関係で、その後も turn-W は続き、
+        // 6で完了する。途中はテキスト差分でなくツール呼び出しなので、テキスト項目の状態を改めて
+        // 書き換えるものはない。
         insertTurn(sessionId, "turn-W", "RUNNING");
         insertGapEvent(sessionId, 2, "turn-W", "turn.accepted",
                 "{\"input\":[{\"text\":\"hi W\"}]}");
@@ -250,6 +286,8 @@ class MessageProjectionGapHealTest {
     // its terminal event is committed past the gap but not yet
     // materialized. The heal must leave its in-flight item alone — the
     // event's own settle completes it.
+    // 最初の保護条件そのものを検証する。ターン行はすでに終端状態で、終端イベントは欠落より後にコミット
+    // 済みだが未反映である。修復は進行中の項目を変更せず、イベント自身の確定で完了させる必要がある。
     @Test
     void aCommittedTerminalEventPastTheGapProtectsItsItems() {
         ManagedAgentStore store = store();
@@ -265,6 +303,7 @@ class MessageProjectionGapHealTest {
         insertGapEvent(sessionId, 3, "turn-V", "item.output_text.delta",
                 "{\"text\":\"answer V\",\"itemId\":\"item-out-V\"}");
         // Sequence 4 is lost; turn-V's terminal event is committed at 6.
+        // シーケンス4が欠落し、turn-V の終端イベントは6にコミットされる。
         insertGapEvent(sessionId, 5, "turn-V", "item.tool_call.updated",
                 "{\"toolCallId\":\"call-1\",\"status\":\"completed\"}");
         insertGapEvent(sessionId, 6, "turn-V", "turn.completed", "{}");
@@ -280,6 +319,8 @@ class MessageProjectionGapHealTest {
     // its terminal event has not been written yet. The heal must leave the
     // turn's items alone — its own terminal event (or turn recovery's
     // turn.failed) settles them.
+    // ターンの途中で欠落するケース。ターンは実行中で、終端イベントはまだ書かれていない。
+    // 修復時は項目に触れず、自身の終端イベント、またはターン復旧の turn.failed で確定する。
     @Test
     void aGapInsideARunningTurnLeavesItsItemsStreaming() {
         ManagedAgentStore store = store();
@@ -296,6 +337,7 @@ class MessageProjectionGapHealTest {
                 "{\"text\":\"answer W\",\"itemId\":\"item-out-W\"}");
         // Sequence 4 is lost; the next event is another turn's, and turn-W
         // has no terminal event anywhere yet.
+        // シーケンス4が欠落し、次のイベントは別のターンのもの。turn-W の終端イベントはまだどこにもない。
         insertGapEvent(sessionId, 5, "turn-U", "turn.accepted",
                 "{\"input\":[{\"text\":\"hi U\"}]}");
 
@@ -358,6 +400,7 @@ class MessageProjectionGapHealTest {
             String turnId, String type, String data) {
         // A projectable event type, so the test can witness that events after
         // the gap are still materialized, not merely skipped over.
+        // 欠落後のイベントが飛ばされず具体化されたことを観測できるよう、投影対象のイベント種別を使う。
         jdbc.update("INSERT INTO ma_public_event (tenant_id, session_id,"
                         + " sequence_id, event_id, turn_id, event_type,"
                         + " data_json, is_terminal, source_key, gmt_create,"

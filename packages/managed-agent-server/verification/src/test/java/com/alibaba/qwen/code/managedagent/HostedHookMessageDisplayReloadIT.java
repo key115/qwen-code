@@ -50,6 +50,8 @@ import static org.awaitility.Awaitility.await;
 // FG13f (issue #14449): a MessageDisplay command Hook suppresses the reply,
 // the Harness is restarted so the Session is loaded from the store, and the
 // next model request must not carry the suppressed text.
+// FG13f（#14449）。MessageDisplay のコマンド Hook が応答を抑制した後、Harness を再起動してストア
+// から Session をロードする。モデルへの次のリクエストに抑制したテキストが含まれないことを確認する。
 @EnabledOnOs(OS.LINUX)
 class HostedHookMessageDisplayReloadIT {
     private static final String PROFILE = "hosted-workspace-files/1";
@@ -462,6 +464,7 @@ class HostedHookMessageDisplayReloadIT {
             HostedDurableWorkers.stop(temporary.resolve("broker"), json);
         } catch (Exception stopped) {
             // The worker directory is already gone.
+            // ワーカーのディレクトリはすでに消えている。
         }
         try {
             if (hookRoot != null) {
@@ -481,6 +484,7 @@ class HostedHookMessageDisplayReloadIT {
             }
         } catch (IOException ignored) {
             // Best effort: a still-populated unit keeps the subtree.
+            // 後片付けは可能な範囲で行う。ユニット内にまだプロセスがいればサブツリーは残る。
         }
         http.close();
     }
@@ -510,12 +514,15 @@ class HostedHookMessageDisplayReloadIT {
             }
         } catch (IOException ignored) {
             // Evidence is best effort; the assertions already reported.
+            // 証跡の収集は可能な範囲にとどめる。アサーションの結果はすでに報告されている。
         }
     }
 
     // The advertised ports are probed and then rebound by the application; a
     // bind conflict there is retried with fresh ports (see
     // HostedGateTestSupport#bootWithFreshPorts).
+    // 公開するポートは事前確認の後でアプリケーションが改めてバインドする。そこで競合した場合は、
+    // 新しいポートを選んで起動を再試行する（HostedGateTestSupport#bootWithFreshPorts 参照）。
     private void probePorts() {
         port = reservePort();
         harnessPort = reservePort();

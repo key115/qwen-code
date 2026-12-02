@@ -12,19 +12,19 @@ import {
   type ValidationResult,
 } from './types.js';
 
-/** Valid, with no errors. */
+/** Valid, with no errors. （有効で、エラーはありません。） */
 function expectValid(result: ValidationResult) {
   expect(result.isValid).toBe(true);
   expect(result.errors).toHaveLength(0);
 }
 
-/** Invalid, listing `error`. */
+/** Invalid, listing `error`. （無効で、error を一覧に含めます。） */
 function expectError(result: ValidationResult, error: string) {
   expect(result.isValid).toBe(false);
   expect(result.errors).toContain(error);
 }
 
-/** Still valid, but listing `warning`. */
+/** Still valid, but listing `warning`. （有効ですが、warning を一覧に含めます。） */
 function expectWarning(result: ValidationResult, warning: string) {
   expect(result.isValid).toBe(true);
   expect(result.warnings).toContain(warning);
@@ -396,8 +396,8 @@ describe('SubagentValidator', () => {
     it('should collect warnings from all validation steps', () => {
       const configWithWarnings: SubagentConfig = {
         ...validConfig,
-        name: 'TestAgent', // Will generate warning about case
-        description: 'A'.repeat(1001), // Will generate warning about long description
+        name: 'TestAgent', // Will generate warning about case（大文字と小文字の使い方について警告が出ます。）
+        description: 'A'.repeat(1001), // Will generate warning about long description（説明が長いことについて警告が出ます。）
       };
 
       const result = validator.validateConfig(configWithWarnings);

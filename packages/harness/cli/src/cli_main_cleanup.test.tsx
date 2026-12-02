@@ -97,6 +97,9 @@ vi.mock('./config/config.js', () => ({
 // main() ends by parsing process.argv through the real command tree, which would
 // route on vitest's own argv. The tree is stubbed out so main() stops right
 // after the process-level setup these tests are about.
+// main() は最後に実際のコマンドツリーで process.argv を解析するため、そのままでは
+// vitest 自身の引数でコマンドが選ばれてしまう。ツリーをスタブに置き換え、このテストの対象で
+// あるプロセス単位の準備を終えたところで main() が止まるようにする。
 vi.mock('./commands/index.js', () => ({
   createCommand: vi.fn(async () => ({
     parseAsync: vi.fn(async () => {}),
@@ -190,6 +193,11 @@ describe('qwen.tsx main function cleanup', () => {
    * and runCliStartup() re-creates the wiring: main() performs the
    * process-level setup, then the startup tail runs with the given argv.
    */
+  // 本番では main() がコマンドツリーで argv を解析し、ルートコマンドの
+  // アクションが解析結果を handleRootCommand に渡す。このテストでは
+  // ツリーをモックにするため、setCliArgs() で argv を与え、
+  // runCliStartup() で同じ呼び出し順を再現する。main() が
+  // プロセスの準備を終えた後、指定した argv で残りの起動処理を実行する。
   let stubbedCliArgs: Partial<CliArgs> = {};
 
   function setCliArgs(args: Partial<CliArgs>): void {

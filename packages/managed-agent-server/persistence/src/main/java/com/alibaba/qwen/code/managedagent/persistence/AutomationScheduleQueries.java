@@ -70,6 +70,10 @@ final class AutomationScheduleQueries {
     // so the plain equality alone folds a trailing-space identity onto its unpadded twin. Keep both
     // conjuncts: the plain equality first so the indexed seek survives (a binary value probing a
     // VARCHAR index drops that column from the lookup), the cast second so the match is byte-exact.
+    // MySQL の utf8mb4_bin（ma_workspace_access と ma_schedule の既定の照合順序）は PAD SPACE で、
+    // 単純な等値比較だけでは末尾の空白の有無を区別しない。両方の条件を使う。まず通常の等値比較で索引
+    // による探索を維持し、次のキャストでバイト単位の一致も確認する。VARCHAR 索引をバイナリ値で検索
+    // すると、その列が索引探索に使われなくなる。
     private static String workspaceMatch(String column, String identity, boolean h2) {
         String indexedEquality = column + " = " + identity;
         return h2 ? indexedEquality : indexedEquality
@@ -78,6 +82,8 @@ final class AutomationScheduleQueries {
 
     private static String unsuffixedIdentity(String identity, boolean h2) {
         // Strip only the CTE's PAD SPACE sentinel for indexed joins; H2 needs UTF-8 bytes first.
+        // 索引を使う結合では、CTE の PAD SPACE 用の番兵だけを除く。H2 は先に UTF-8 のバイト列へ変換する
+        // 必要がある。
         if (!h2) {
             return unsuffixedText(identity);
         }
@@ -95,12 +101,19 @@ final class AutomationScheduleQueries {
      * itself, applied before the page limit (a controller-side post-filter
      * would cut the page first and derive a wrong cursor). No actor/workspace
      * reachability is re-derived here.
+     *
+     * 内部の書き込みバインディング用の Session 単位のページ。対象 Session の認可はバインディングで済
+     * んでいるので、Session 自身で絞ってからページ件数を適用する。コントローラーで後から絞ると、
+     * 先にページが切られカーソルが誤る。操作主体や Workspace からの到達可能性をここで計算し直さ
+     * ない。
      */
     static SchedulePage listSession(JdbcTemplate jdbc, RowMapper<ScheduleRow> mapper,
             String tenantId, String sessionId, ScheduleCursor cursor, int limit) {
         // Retired definitions are history, not capacity: the internal list
         // feeds the model's inline tool_result, so the page is bounded by the
         // live capacity (32), never by the Session's lifetime creations.
+        // 廃止された定義は履歴であって現在の容量に含めない。内部一覧はモデルのインラインの tool_result
+        // に渡るため、Session の累計作成数でなく現役の上限32件でページを制限する。
         String select = "SELECT " + ManagedSchemaProjection.SCHEDULE.columns("s")
                 + " FROM ma_schedule s WHERE s.tenant_id = ? AND s.session_id = ?"
                 + " AND s.state = ?";
@@ -128,7 +141,7 @@ final class AutomationScheduleQueries {
         return count == null ? 0 : count;
     }
 
-    /** Live, enabled, unblocked definitions whose lease is free or expired. */
+    /** Live, enabled, unblocked definitions whose lease is free or expired. （存続中で有効かつ処理を妨げられておらず、リースが空きまたは期限切れの定義。） */
     static List<ScheduleRow> findArmed(JdbcTemplate jdbc, RowMapper<ScheduleRow> mapper,
             String liveState, long now, int limit) {
         return jdbc.query("SELECT " + ManagedSchemaProjection.SCHEDULE.columns() + " FROM ma_schedule"

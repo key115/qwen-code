@@ -14,7 +14,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
-/** Original boot6 application cleanup, carrying no live execution permission. */
+/** Original boot6 application cleanup, carrying no live execution permission. （元の boot6 アプリケーションを後片付けする処理。現在の実行を許可する権限は持たない。） */
 public final class CsiFileFinalizeProtocol {
     public static final String PATH = ManagedCsiFilesProtocol.PREFIX + "/finalize";
     public static final int REQUEST_LIMIT = 16 * 1024;

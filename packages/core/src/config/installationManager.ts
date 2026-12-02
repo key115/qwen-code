@@ -41,7 +41,12 @@ export class InstallationManager {
   /**
    * Retrieves the installation ID from a file, creating it if it doesn't exist.
    * This ID is used for unique user installation tracking.
+   *
+   * 日本語
+   * ファイルからインストール ID を取得する。ファイルがなければ作成する。この ID は利用者ごとのインストールの識別に使う。
    * @returns A UUID string for the user.
+   *
+   * 利用者の UUID 文字列。
    */
   getInstallationId(): string {
     try {

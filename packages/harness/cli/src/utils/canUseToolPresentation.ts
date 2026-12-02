@@ -41,6 +41,10 @@ const HEADLESS_CONFIRMATION_OUTCOMES = new Set<ToolConfirmationOutcome>([
  * workflow script are deliberately excluded because a remote client cannot
  * perform those local UI actions.
  */
+// 既存の確認方針を、SDK やヘッドレスで使う通信形式に変換する。
+// フィードバックの入力、エディターの起動、ワークフロースクリプトの閲覧など、
+// ローカル画面に依存する TUI 専用操作はリモートクライアントで
+// 実行できないため除く。
 export function getCanUseToolPresentation(
   details: SerializableConfirmationDetails | undefined,
   persistable = true,

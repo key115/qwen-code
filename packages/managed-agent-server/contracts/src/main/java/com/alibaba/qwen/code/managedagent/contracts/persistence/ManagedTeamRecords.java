@@ -17,17 +17,28 @@ import java.util.regex.Pattern;
  * Session. The shared fixtures in packages/core pin the validators, and
  * managed-team-record.ts there replays the same cases. The domains stay
  * disabled for submission until the slice that ships their producers.
+ *
+ * 日本語
+ * チームの 4 種類のレコード本体（#12827 の H4e）。名簿とライフサイクル（{@code managed-team_state}）、
+ * ボード（{@code managed-team_task}）、
+ * メールボックス（{@code managed-team_message}）、
+ * 計画の承認（{@code managed-team_plan}）はすべてリーダーの Session が保持する。
+ * packages/core の共有フィクスチャで検証規則を固定し、同じ場所の managed-team-record.ts でも
+ * 同じケースを検証する。これらのレコードを生成する機能が導入されるまで、各ドメインは送信を受け付けない。
  */
 public final class ManagedTeamRecords {
-    /** Legacy MAX_TEAMMATES; the lead is not a member. */
+    /** Legacy MAX_TEAMMATES; the lead is not a member. （従来の MAX_TEAMMATES。リーダーをメンバー数に含めない。） */
     public static final int MAX_MEMBERS = 10;
     public static final int MAX_NAME_LENGTH = 64;
     public static final int MAX_BLOCKERS = 64;
-    /** Bytes of a description, a message, a plan or its feedback. */
+    /** Bytes of a description, a message, a plan or its feedback. （説明、メッセージ、計画またはそのフィードバックのバイト数。） */
     public static final long MAX_CONTENT_BYTES = 64 * 1024;
-    /** Legacy MAX_METADATA_BYTES. */
+    /** Legacy MAX_METADATA_BYTES. （従来の MAX_METADATA_BYTES。） */
     public static final long MAX_METADATA_BYTES = 32 * 1024;
     /** The name that stands for the lead wherever a record names a
+     *
+     * 日本語
+     * レコードの参加者名でリーダーを表す名前。
      * participant. */
     public static final String LEADER = "leader";
 
@@ -49,7 +60,7 @@ public final class ManagedTeamRecords {
             "name", "teamId");
     private static final List<String> TASK_FIXED = List.of("number",
             "taskId", "teamId");
-    /** Every message key but the run is fixed, except the two set once. */
+    /** Every message key but the run is fixed, except the two set once. （run 以外のメッセージのキーは固定。ただし 2 つのキーは一度だけ設定できる。） */
     private static final List<String> MESSAGE_FIXED = List.of(
             "contentDigest", "contentRef", "from", "kind", "messageId",
             "teamId", "to");
@@ -59,7 +70,7 @@ public final class ManagedTeamRecords {
             "closing", "deleted");
     private static final List<String> TASK_STATUSES = List.of("pending",
             "in_progress", "completed", "deleted");
-    /** Who may send each kind: a member to the leader, or the reverse. */
+    /** Who may send each kind: a member to the leader, or the reverse. （種類ごとに許す送信方向。メンバーからリーダーへ、またはその逆。） */
     private static final List<String> TO_LEADER = List.of(
             "plan_approval_request", "shutdown_approved",
             "shutdown_rejected");
@@ -71,10 +82,10 @@ public final class ManagedTeamRecords {
     private static final List<String> RUN_IDENTITIES = List.of("definition",
             "executionCallId", "effectId", "dispatchId", "deliveryId",
             "execution", "runtime", "delivery");
-    /** Legacy sanitizeName output: dash-separated lowercase runs. */
+    /** Legacy sanitizeName output: dash-separated lowercase runs. （従来の sanitizeName の出力形式。小文字の並びをハイフンで区切る。） */
     private static final Pattern NAME = Pattern.compile(
             "[a-z0-9]+(?:-[a-z0-9]+)*");
-    /** The largest integer both validators read exactly. */
+    /** The largest integer both validators read exactly. （両方のバリデーターが正確に読み取れる最大の整数。） */
     private static final long MAX_COUNT = 9_007_199_254_740_990L;
 
     private ManagedTeamRecords() {
@@ -84,6 +95,10 @@ public final class ManagedTeamRecords {
      * Checks the body of a managed-team_state record: the append-only
      * roster and the lifecycle. The run is admitted while the team lives
      * and cancelled once it is deleted.
+     *
+     * 日本語
+     * managed-team_state のレコード本体を検査する。追記専用の名簿とライフサイクルを保持する。
+     * チームの存続中は run を admitted とし、削除後は cancelled とする。
      */
     public static void requireState(JsonNode team) {
         ManagedExtensionRecords.closed(team, STATE_KEYS, "Team state");
@@ -127,7 +142,7 @@ public final class ManagedTeamRecords {
                 "leadSessionId");
     }
 
-    /** Whether {@code team} may open a team: active, with no members yet. */
+    /** Whether {@code team} may open a team: active, with no members yet. （{@code team} がチームの最初のリビジョンになれるかを判定する。状態が active で、メンバーがまだいない場合に限る。） */
     public static boolean isStateStart(JsonNode team) {
         return accepts(() -> {
             requireState(team);
@@ -141,6 +156,11 @@ public final class ManagedTeamRecords {
      * and lead never change, the lifecycle stays or takes one step, and an
      * active team that stays active may gain one member, appended. A
      * deleted team is frozen.
+     *
+     * 日本語
+     * {@code next} が {@code previous} に続けるかを判定する。
+     * チームの ID とリーダーは変わらず、ライフサイクルは現状を保つか 1 段階だけ進む。
+     * active を維持するチームは名簿の末尾にメンバーを 1 人追加できる。削除済みのチームは変更できない。
      */
     public static boolean isStateSuccessor(JsonNode previous, JsonNode next) {
         return accepts(() -> {
@@ -172,6 +192,10 @@ public final class ManagedTeamRecords {
      * Checks the body of a managed-team_task record: one board item of the
      * Legacy task model. Its run is admitted until the task is deleted and
      * cancelled after.
+     *
+     * 日本語
+     * managed-team_task のレコード本体を検査する。従来のタスクモデルのボード項目
+     * 1 件を表し、run はタスク削除まで admitted、削除後は cancelled になる。
      */
     public static void requireTask(JsonNode task) {
         ManagedExtensionRecords.closed(task, TASK_KEYS, "Team task");
@@ -216,7 +240,7 @@ public final class ManagedTeamRecords {
         }
     }
 
-    /** Whether {@code task} may open a task: any status but deleted. */
+    /** Whether {@code task} may open a task: any status but deleted. （{@code task} がタスクの最初のリビジョンになれるかを判定する。deleted 以外のどの状態でも開始できる。） */
     public static boolean isTaskStart(JsonNode task) {
         return accepts(() -> {
             requireTask(task);
@@ -228,6 +252,10 @@ public final class ManagedTeamRecords {
      * Whether {@code next} may follow {@code previous}: the task's identity
      * and number never change, its dependencies only grow, and every other
      * field moves freely until the task is deleted, which freezes it.
+     *
+     * 日本語
+     * {@code next} が {@code previous} に続けるかを判定する。タスク ID と番号は変わらず、
+     * 依存関係は追加だけが可能。残りのフィールドはタスクの削除まで自由に変更でき、削除後はすべて固定される。
      */
     public static boolean isTaskSuccessor(JsonNode previous, JsonNode next) {
         return accepts(() -> {
@@ -251,6 +279,11 @@ public final class ManagedTeamRecords {
      * Session message, the send is an act completed by the commit, so the
      * run is settled from its first revision and only its session delivery
      * moves.
+     *
+     * 日本語
+     * managed-team_message のレコード本体を検査する。1 人の宛先へのメールボックスメッセージ
+     * 1 件を、リーダーの送信キューの項目として保持する。Session メッセージと同様に、
+     * 送信は記録の確定で完了するため、最初のリビジョンから run は確定済みで、Session 配送だけが進む。
      */
     public static void requireMessage(JsonNode message) {
         ManagedExtensionRecords.closed(message, MESSAGE_KEYS,
@@ -286,6 +319,9 @@ public final class ManagedTeamRecords {
                 "Team message run must name its sending call");
         JsonNode delivery = run.get("delivery");
         // The run carries no deliveryId, so the delivery is a session one.
+        //
+        // 日本語
+        // run には deliveryId がないため、配送種別は Session 配送になる。
         require(!delivery.isNull(),
                 "Team message delivery must be a session delivery");
         String state = delivery.get("state").textValue();
@@ -317,6 +353,9 @@ public final class ManagedTeamRecords {
     }
 
     /** Whether {@code message} may open a message: its delivery is still
+     *
+     * 日本語
+     * {@code message} がメッセージの最初のリビジョンになれるかを判定する。配送がまだ planned であることが条件。
      * planned. */
     public static boolean isMessageStart(JsonNode message) {
         return accepts(() -> {
@@ -330,6 +369,10 @@ public final class ManagedTeamRecords {
      * Whether {@code next} may follow {@code previous}: the message, its
      * parties and its content never change, the target and the input are
      * set once, and the delivery takes one shared step at a time.
+     *
+     * 日本語
+     * {@code next} が {@code previous} に続けるかを判定する。メッセージ、
+     * 送受信の当事者、内容は変わらず、宛先と入力は一度だけ設定できる。配送は共通規則で 1 段階ずつ進む。
      */
     public static boolean isMessageSuccessor(JsonNode previous,
             JsonNode next) {
@@ -356,6 +399,10 @@ public final class ManagedTeamRecords {
      * submitted for the leader's approval. Its run waits for the decision,
      * settles with it, or is cancelled when the plan is withdrawn or
      * superseded.
+     *
+     * 日本語
+     * managed-team_plan のレコード本体を検査する。メンバーがリーダーの承認を求めて提出した計画 1 件を表す。
+     * run は判断を待ち、判断が下ると確定する。計画が撤回されたり別の計画に置き換わったりした場合はキャンセルされる。
      */
     public static void requirePlan(JsonNode plan) {
         ManagedExtensionRecords.closed(plan, PLAN_KEYS, "Team plan");
@@ -385,6 +432,9 @@ public final class ManagedTeamRecords {
     }
 
     /** Whether {@code plan} may open a plan request: it waits for its
+     *
+     * 日本語
+     * {@code plan} が計画の申請を開始できるかを判定する。判断待ちの状態から始まる。
      * decision. */
     public static boolean isPlanStart(JsonNode plan) {
         return accepts(() -> {
@@ -397,6 +447,10 @@ public final class ManagedTeamRecords {
      * Whether {@code next} may follow {@code previous}: the request, its
      * member and its plan never change, and the run ends once, which fixes
      * the decision.
+     *
+     * 日本語
+     * {@code next} が {@code previous} に続けるかを判定する。
+     * 申請、申請者、計画は変わらず、run の一度きりの終了によって判断が確定する。
      */
     public static boolean isPlanSuccessor(JsonNode previous, JsonNode next) {
         return accepts(() -> {
@@ -414,6 +468,9 @@ public final class ManagedTeamRecords {
      * A purely logical lifecycle in one of {@code states}: nothing runs for
      * a team record, so it pins no definition and names no physical
      * identity.
+     *
+     * 日本語
+     * {@code states} のいずれかの状態を取る論理上のライフサイクル。チームレコード自体には実行がないため、定義を固定せず、物理的な ID を指定しない。
      */
     private static String logicalRun(JsonNode run, String label,
             List<String> states) {

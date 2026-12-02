@@ -22,6 +22,7 @@ export interface AgentDetailPageProps {
 }
 
 /** Final field descriptions shared by rendering, navigation, and persistence. */
+// 表示、項目間の移動、保存で共通して使う最終的な項目定義。
 export type AgentDetailField =
   | {
       type: 'select';

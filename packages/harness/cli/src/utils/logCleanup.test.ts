@@ -70,8 +70,8 @@ describe('logCleanup', () => {
 
   it('should delete log files older than 7 days', async () => {
     const now = Date.now();
-    const oldTime = now - 8 * 24 * 60 * 60 * 1000; // 8 days ago
-    const newTime = now - 1 * 24 * 60 * 60 * 1000; // 1 day ago
+    const oldTime = now - 8 * 24 * 60 * 60 * 1000; // 8 days ago （8 日前）
+    const newTime = now - 1 * 24 * 60 * 60 * 1000; // 1 day ago （１日前）
 
     const entries = [
       { name: 'old.output', isFile: () => true },

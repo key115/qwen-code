@@ -67,6 +67,9 @@ class ClientFilesRelayServiceTest {
         // The production default window: a short global TTL made any stall past
         // it between mcp() and the drain expire the row and flake the suite under
         // load. Only the expiry test needs a short TTL, and sets it itself.
+        // 本番既定の時間枠。以前は全テストで短い TTL を使っていたため、負荷が高いと mcp() とドレインの間
+        // に TTL を超えて行が失効し、テストが不安定になった。短い TTL が必要なのは失効のテストだけ
+        // なので、そこで個別に設定する。
         properties.getClientFiles().setRequestTtl(Duration.ofSeconds(25));
         properties.getClientFiles().setRelayUrl("http://127.0.0.1:4170");
         agentService = mock(ManagedAgentService.class);
@@ -85,6 +88,8 @@ class ClientFilesRelayServiceTest {
     void tearDown() {
         // The constructor starts the waiter poller; stop it so each test does
         // not leak a scheduled executor thread.
+        // コンストラクターは待機要求をポーリングする処理を開始する。テストごとにスケジュール済み
+        // executor のスレッドが残らないよう停止する。
         service.shutdown();
     }
 
@@ -100,6 +105,8 @@ class ClientFilesRelayServiceTest {
         assertThat(service.status(tenant, ACTOR, session, CONNECTION).state()).isEqualTo("active");
         // The one-time credential must not leak through the record's toString
         // into any log or error that prints the registration.
+        // 登録情報を出力するログやエラーに、レコードの toString を通じて一度限りの認証情報が漏れてはなら
+        // ない。
         assertThat(registration.toString()).doesNotContain(registration.token());
     }
 
@@ -131,6 +138,8 @@ class ClientFilesRelayServiceTest {
         Registration registration = service.register(tenant, ACTOR, session, CONNECTION);
         // The CLI harness route test posts this same fixture, so a field
         // rename on either side of the dispatch turns one suite red.
+        // CLI の Harness 経路のテストも同じフィクスチャを POST するため、ディスパッチのどちら側で
+        // フィールド名が変わっても片方のテストが失敗する。
         Map<String, Object> expected = new ObjectMapper().readValue(
                 getClass().getResourceAsStream("/clientfiles/dispatch-register.json"), Map.class);
         expected.put("generation", ((Number) expected.get("generation")).longValue());
@@ -156,6 +165,8 @@ class ClientFilesRelayServiceTest {
         // The previous credential is active again at the generation the previous
         // client's downlink was opened with, so a stream at that generation keeps
         // draining rows mcp() enqueues afterwards (instead of being refused 409).
+        // 以前のクライアントが下りストリームを開いた世代で、以前の認証情報が再び有効になる。
+        // 同じ世代のストリームは 409 で拒否されず、その後 mcp() がキューに入れた行を引き続き取り出せる。
         long restoredGeneration = first.generation();
         assertThat(service.status(tenant, ACTOR, session, CONNECTION).generation())
                 .isEqualTo(restoredGeneration);
@@ -177,6 +188,8 @@ class ClientFilesRelayServiceTest {
         // The registration that keeps serving must not have its in-flight queue
         // failed by the refused attempt: the row stays queued and the browser's
         // answer still settles the Runtime call.
+        // 提供を続けている登録の処理中キューを、拒否された試行によって失敗させてはならない。
+        // 行はキューに残り、ブラウザーの応答で Runtime の呼び出しを確定できる。
         assertThat(jdbc.queryForObject("SELECT state FROM ma_client_files_request WHERE request_id='1'",
                 String.class)).isEqualTo("queued");
         service.respond(tenant, ACTOR, session, first.generation(), CONNECTION, "1",
@@ -205,11 +218,13 @@ class ClientFilesRelayServiceTest {
         Registration registration = service.register(tenant, ACTOR, session, CONNECTION);
         // A stale stream callback for an older generation must not close the
         // current binding.
+        // 古い世代のストリームから届いたコールバックで、現行のバインディングを閉じてはならない。
         service.streamClosed(tenant, ACTOR, session, registration.generation() + 1);
         assertThat(service.status(tenant, ACTOR, session, CONNECTION).state()).isEqualTo("active");
         service.streamClosed(tenant, ACTOR, session, registration.generation());
         assertThat(service.status(tenant, ACTOR, session, CONNECTION).state()).isEqualTo("closed");
         // A second callback for the now-closed binding is a no-op.
+        // すでに閉じたバインディングに対する2回目のコールバックでは何も起きない。
         service.streamClosed(tenant, ACTOR, session, registration.generation());
         assertThat(service.status(tenant, ACTOR, session, CONNECTION).state()).isEqualTo("closed");
     }
@@ -253,6 +268,8 @@ class ClientFilesRelayServiceTest {
         // This is the one test that needs a short TTL so the request expires
         // within the assertion window; the rest of the suite runs on the
         // production 25 s window set in setup.
+        // 検証を待つ間に要求を失効させるため、短い TTL が必要なのはこのテストだけである。
+        // ほかのテストはセットアップで指定する本番の25秒を使う。
         properties.getClientFiles().setRequestTtl(Duration.ofMillis(300));
         Registration registration = service.register(tenant, ACTOR, session, CONNECTION);
         String answer = service.mcp(tenant, session, registration.token(), request("9"))
@@ -323,6 +340,9 @@ class ClientFilesRelayServiceTest {
         // identity from status (it is echoed only to a caller that already
         // proves it): an omitted or foreign connectionId must be refused, and
         // the waiter must stay unsettled.
+        // 同じアクターの2つ目のクライアントが、状態の取得でこの登録の識別情報を知ることがあってはなら
+        // ない。識別情報はすでに所有を証明した呼び出し元にだけ返す。connectionId がない場合や別の接続の
+        // 場合は拒否し、待機要求は未確定のままにする。
         assertThatThrownBy(() -> service.respond(tenant, ACTOR, session, generation, null,
                 "1", "{\"jsonrpc\":\"2.0\",\"id\":\"1\",\"result\":{}}", null))
                 .hasFieldOrPropertyWithValue("code", "client_files_generation_conflict");
@@ -333,6 +353,7 @@ class ClientFilesRelayServiceTest {
                 String.class)).isEqualTo("queued");
         assertThat(call.isDone()).isFalse();
         // The owning connection still settles it.
+        // 所有する接続からは引き続き確定できる。
         service.respond(tenant, ACTOR, session, generation, CONNECTION, "1",
                 "{\"jsonrpc\":\"2.0\",\"id\":\"1\",\"result\":{\"ok\":true}}", null);
         assertThat(call.get(5, TimeUnit.SECONDS)).contains("\"ok\":true");
@@ -343,14 +364,18 @@ class ClientFilesRelayServiceTest {
         Registration registration = service.register(tenant, ACTOR, session, CONNECTION);
         long generation = registration.generation();
         // The owning connection attaches.
+        // 所有する接続は接続できる。
         service.requireStreamConnection(tenant, ACTOR, session, generation, CONNECTION);
         // An omitted or foreign identity is refused, not short-circuited: a
         // second client of the same actor must not attach to this queue.
+        // 識別情報がない場合や別の接続を示す場合には、判定を省略せず拒否する。同じアクターの別の
+        // クライアントがこのキューに接続してはならない。
         assertThatThrownBy(() -> service.requireStreamConnection(tenant, ACTOR, session, generation, null))
                 .hasFieldOrPropertyWithValue("code", "client_files_generation_conflict");
         assertThatThrownBy(() -> service.requireStreamConnection(tenant, ACTOR, session, generation, "other-tab"))
                 .hasFieldOrPropertyWithValue("code", "client_files_generation_conflict");
         // A stale generation is refused as well.
+        // 古い世代も拒否する。
         assertThatThrownBy(() -> service.requireStreamConnection(tenant, ACTOR, session, generation + 1, CONNECTION))
                 .hasFieldOrPropertyWithValue("code", "client_files_generation_conflict");
     }
@@ -378,6 +403,8 @@ class ClientFilesRelayServiceTest {
         assertThat(foreign.generation()).isZero();
         // Nothing obtainable from those responses can attach to the downlink or
         // settle the queued call; the waiter stays unsettled.
+        // これらの応答で取得できる情報からは下りストリームへの接続もキュー内の呼び出しの確定もできず、
+        // 待機要求は未確定のままになる。
         assertThatThrownBy(() -> service.requireStreamConnection(tenant, ACTOR, session,
                 leaked.generation(), leaked.connectionId()))
                 .hasFieldOrPropertyWithValue("code", "client_files_generation_conflict");
@@ -388,6 +415,7 @@ class ClientFilesRelayServiceTest {
                 String.class)).isEqualTo("queued");
         assertThat(call.isDone()).isFalse();
         // The owner, proving its identity, still gets the full status and settles.
+        // 識別情報で所有を証明できる接続には、従来どおり状態を完全に返し、確定も許可する。
         Status owned = service.status(tenant, ACTOR, session, CONNECTION);
         assertThat(owned.owned()).isTrue();
         assertThat(owned.generation()).isEqualTo(generation);
@@ -423,6 +451,8 @@ class ClientFilesRelayServiceTest {
         // An old tab whose registration was replaced tears down with its own
         // (now stale) connection identity: it must not close the current binding,
         // and it must not learn the replacement's generation or identity either.
+        // 登録を置き換えられた古いタブは、自身の古い接続識別情報で終了処理を行う。現行のバインディングを
+        // 閉じたり、置換先の世代や識別情報を知ったりしてはならない。
         Status stale = service.unregister(tenant, ACTOR, session, "superseded-connection");
         assertThat(stale.state()).isEqualTo("active");
         assertThat(stale.owned()).isFalse();
@@ -430,6 +460,7 @@ class ClientFilesRelayServiceTest {
         assertThat(stale.connectionId()).isNull();
         assertThat(service.status(tenant, ACTOR, session, CONNECTION).state()).isEqualTo("active");
         // The owning connection still closes it.
+        // 所有する接続からは引き続き閉じられる。
         assertThat(service.unregister(tenant, ACTOR, session, CONNECTION).state())
                 .isEqualTo("closed");
     }
@@ -477,6 +508,8 @@ class ClientFilesRelayServiceTest {
         // A long TTL keeps the first row queued for the whole assertion: with the
         // old 300 ms TTL a slow machine expired the row before the second call,
         // so the refusal never happened (a speed-correlated failure, not flake).
+        // 長い TTL を設定して、検証が終わるまで最初の行をキューに残す。以前の300msでは遅い環境で2回目の
+        // 呼び出し前に行が失効し、拒否が発生しなかった。これは実行速度に対応して起きる失敗である。
         properties.getClientFiles().setRequestTtl(Duration.ofSeconds(60));
         properties.getClientFiles().setQueueDepth(1);
         Registration registration = service.register(tenant, ACTOR, session, CONNECTION);
@@ -510,6 +543,9 @@ class ClientFilesRelayServiceTest {
                     // binding-row lock in enqueueBounded is held to commit; the
                     // bare test store needs the surrounding transaction to
                     // reproduce that atomicity.
+                    // 本番のストアはトランザクションプロキシのため、enqueueBounded で取得したバインディング行
+                    // のロックはコミットまで保持される。素のテスト用ストアでこの不可分性を再現するには、
+                    // 外側のトランザクションが必要である。
                     transactions.execute(status ->
                             service.mcp(tenant, session, registration.token(), request(id)));
                     admitted.incrementAndGet();
@@ -541,6 +577,8 @@ class ClientFilesRelayServiceTest {
         Registration registration = service.register(tenant, ACTOR, session, CONNECTION);
         // Seed more settled rows than a single bounded delete (256) can clear,
         // all older than the retention cutoff (request-ttl + 60s).
+        // 1回の削除上限256件を超える確定済み行を作る。すべて保持期間の境界（request-ttl + 60秒）より古く
+        // する。
         long old = System.currentTimeMillis() - 120_000;
         for (int i = 0; i < 300; i++) {
             store.enqueue(tenant, session, registration.generation(), "r" + i, "{}",
@@ -563,6 +601,9 @@ class ClientFilesRelayServiceTest {
         // bodies may hold file content) past their TTL: the sweeps create no
         // state, so they keep running. Restoring the isEnabled early return
         // turns this red.
+        // 機能を無効化しても、保存済みの行は TTL を過ぎて残ってはならない。本文にはファイル内容が入って
+        // いる可能性がある。走査は状態を新しく作らないので、引き続き実行する。isEnabled による早期
+        // return を戻すとこの検証が失敗する。
         properties.getClientFiles().setEnabled(false);
         service.expireRequests();
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_client_files_request", Integer.class))
@@ -577,6 +618,8 @@ class ClientFilesRelayServiceTest {
         // A browser that vanished without an unregister: the deadline passes
         // and the sweep closes the row. It must also tear down the harness
         // catalog, not leave it advertising tools every call then refuses.
+        // 登録解除せずブラウザーが消えた場合、期限後の走査で行を閉じる。以後どの呼び出しも拒否するツール
+        // を公開し続けないよう、Harness のカタログも削除する必要がある。
         jdbc.update("UPDATE ma_client_files_binding SET expires_at=?", System.currentTimeMillis() - 1);
         service.expireRequests();
         assertThat(jdbc.queryForObject("SELECT state FROM ma_client_files_binding", String.class))
@@ -594,6 +637,8 @@ class ClientFilesRelayServiceTest {
         // No browser holds the credential of a refused first registration, so
         // the binding this attempt created must not linger active until
         // binding-ttl with nothing able to drain it.
+        // 初回登録が拒否されると、その認証情報を持つブラウザーは存在しない。誰もキューを取り出せないの
+        // に、作成したバインディングを binding-ttl まで有効なまま残してはならない。
         assertThat(jdbc.queryForObject("SELECT state FROM ma_client_files_binding", String.class))
                 .isEqualTo("closed");
     }
@@ -605,6 +650,8 @@ class ClientFilesRelayServiceTest {
         // The payload must carry the generation: a replacement catalog installed
         // between the close and this dispatch must not be dropped. Removing
         // "generation" from the payload turns this red.
+        // ペイロードに世代を含める。終了からこのディスパッチまでの間に設置された新しいカタログを削除して
+        // はならず、generation を省くとこの検証は失敗する。
         verify(harness).clientFilesOperation(eq(tenant), eq(session),
                 eq(Map.of("action", "unregister", "generation", registration.generation())));
     }
@@ -616,6 +663,8 @@ class ClientFilesRelayServiceTest {
         awaitQueue(registration.generation(), 1);
         // The method's own close/fail-queue work (the coordinator test exercises
         // it only through a mock relay). Emptying the body leaves state=active.
+        // メソッド自身が行う終了処理とキューの失敗処理を検証する。コーディネーターのテストはモックの
+        // リレー経由でしかこれを扱わない。メソッド本体が空だと state=active のままになる。
         service.closeForSession(tenant, session);
         assertThat(jdbc.queryForObject("SELECT state FROM ma_client_files_binding", String.class))
                 .isEqualTo("closed");
@@ -628,6 +677,8 @@ class ClientFilesRelayServiceTest {
         // The DeferredResult ceiling is derived from the request TTL so it always
         // outlives the TTL that settles the future, even when the operator raises
         // request-ttl past a fixed safety net.
+        // DeferredResult の上限は要求の TTL から求める。運用者が request-ttl を固定の保護時間より長くし
+        // ても、future を確定する TTL より常に長く待てるようにする。
         properties.getClientFiles().setRequestTtl(Duration.ofMillis(250));
         assertThat(service.mcpAsyncTimeoutMillis()).isEqualTo(60_250L);
         properties.getClientFiles().setRequestTtl(Duration.ofSeconds(120));
@@ -642,6 +693,10 @@ class ClientFilesRelayServiceTest {
         // registerCapturingPrevious so a pre-lock relay.find would have seen the
         // stale generation; a regression to the pre-lock read rewinds the accepted
         // winner to generation 1 and turns this red.
+        // 補償処理は、registerCapturingPrevious が不可分に置き換えたバインディングを復元する。
+        // 並行した成功側のコミットより前にロックなしで読んだ値は使わない。失敗側の
+        // registerCapturingPrevious の途中で成功側をコミットさせ、ロック前の relay.find なら古い世代を
+        // 返すようにする。ロック前の取得に戻すと、受理済みの成功側が世代1に巻き戻り検証が失敗する。
         String winnerHash = "w".repeat(64);
         ClientFilesRelayStore spyStore = spy(store);
         java.util.concurrent.atomic.AtomicInteger captures =
@@ -650,6 +705,8 @@ class ClientFilesRelayServiceTest {
             if (captures.incrementAndGet() == 2) {
                 // The loser's re-register: a concurrent winner commits gen 2
                 // before the loser's atomic capture reads the current binding.
+                // 失敗側の再登録。並行した成功側は、失敗側が現在のバインディングを不可分に取得する前に世代2
+                // をコミットする。
                 store.register(tenant, session, ACTOR, "local-files", winnerHash,
                         System.currentTimeMillis() + 60_000, System.currentTimeMillis(), "conn-winner");
             }
@@ -673,6 +730,7 @@ class ClientFilesRelayServiceTest {
 
     private void mcpInBackground(String token, String body) {
         // mcp registers a waiter and returns immediately; no thread needed.
+        // mcp は待機要求を登録してすぐ戻るため、スレッドは必要ない。
         service.mcp(tenant, session, token, body);
     }
 

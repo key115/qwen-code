@@ -5,6 +5,7 @@
  */
 
 /** Stable error codes; the daemon passes `code` to the host as-is. */
+// 固定のエラーコード。デーモンは `code` をホストにそのまま渡す。
 export type DaemonMcpErrorCode =
   | 'BUSY'
   | 'IDENTITY_CHANGED'
@@ -33,6 +34,7 @@ export class DaemonMcpError extends Error {
     readonly code: DaemonMcpErrorCode,
     message: string,
     /** Wire-shaped (snake_case), secret-free detail, e.g. per-item issues. */
+    // 項目ごとの問題などを、秘密情報を含まない通信形式（スネークケース）で示す。
     readonly details?: Record<string, unknown>,
   ) {
     super(message);

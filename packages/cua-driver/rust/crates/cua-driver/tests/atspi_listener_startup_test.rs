@@ -1,4 +1,7 @@
 //! Linux process-level readiness when AT-SPI accepts a connection but stalls.
+//!
+//! AT-SPI が接続を受け付けたまま応答しなくなる場合
+//! に、Linux でプロセスの準備状態を検証する。
 
 #![cfg(target_os = "linux")]
 

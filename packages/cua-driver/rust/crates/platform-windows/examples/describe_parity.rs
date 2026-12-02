@@ -1,4 +1,6 @@
 //! Parity check for the `describe` CLI subcommand.
+//!
+//! CLI サブコマンド `describe` の動作を参照実装と照合する。
 
 use std::process::Command;
 
@@ -12,6 +14,7 @@ fn main() {
         .join("target/debug/qwen-cua-driver.exe");
 
     // 1. Known tool — describe `click`.
+    // 1. 登録済みのツール `click` の説明を取得する。
     let out = Command::new(&exe)
         .args(["describe", "click"])
         .output()
@@ -32,6 +35,7 @@ fn main() {
         "describe missing input_schema: block"
     );
     // The JSON schema after should be pretty-printed (multi-line).
+    // その後に表示される JSON スキーマは複数行に整形されているはず。
     let schema_section = stdout.split("\ninput_schema:\n").nth(1).unwrap_or("");
     assert!(
         schema_section.contains("\n  "),
@@ -40,6 +44,7 @@ fn main() {
     println!("describe known-tool OK");
 
     // 2. Unknown tool — exit code 64, stderr lists tools alphabetically.
+    // 2. 未知のツールでは終了コード 64 となり、標準エラーにツールを名前順で表示する。
     let out2 = Command::new(&exe)
         .args(["describe", "this_tool_does_not_exist"])
         .output()
@@ -60,6 +65,7 @@ fn main() {
         "stderr missing 'Available tools:' header"
     );
     // Parse the listed tools (each on its own indented line) and verify sort.
+    // 字下げして1行ずつ表示されたツールを読み取り、ソート順を確かめる。
     let listed: Vec<&str> = stderr
         .lines()
         .filter(|l| l.starts_with("  ") && !l.trim().is_empty())

@@ -5,6 +5,14 @@
  */
 
 /**
+ *
+ * 日本語
+ * JSONL ジャーナルを使い、同じセッション内でワークフローを再開します。実行中に agent() を起動するたび、<projectDir>/workflows/<runId>/journal.jsonl に started を追記します。値が返れば result を、値を得ずに終了したら failed を記録します。Workflow({resumeFromRunId}) で再実行するとジャーナルを読み、先頭から変わっていない最長範囲の agent() 呼び出しにキャッシュした結果を返します。直前までのハッシュ、プロンプト、オプションから作るハッシュが初めて変わるか、記録した結果がない呼び出し以降は、すべて実際に起動します。
+ * 最初の行は launched です。開始時に一度だけ書き、再開時は書かないため、起動した実行のジャーナルは空ではありません。ディスクにジャーナルがなければ再開を拒否します。再生するものがなく、古い実行 ID で全エージェントを起動し直すと続行したように見えるためです。
+ * started と failed は、同じキーの以前の結果を無効にします。初めてキャッシュに当たらなかった時点で、再利用範囲の後の結果を不可分に取り除き、その後に実際の起動を始めます。診断用の記録は残します。failed は前の起動が値を返さず終了したことを表し、started だけならエージェントの実行中に中断しました。ユーザーがキャンセルした実行は failed を記録しないため、未完のキーは失敗ではなく中断として扱います。
+ * キーは上流の v2 と同じ方法で、prefixHash、prompt、canonicalOpts から v2:sha256 を導出します。prefixHash は直前の呼び出しのキーで、最初の呼び出しだけは空です。たとえば三つ目の呼び出しを編集するとそのキーが変わり、四つ目以降のキーへ順に伝わるため、変更箇所からキャッシュが無効になります。
+ * canonicalOpts には実行に影響する schema、model、effort、isolation、agentType、workingDir、disallowedTools、tools だけを含めます。オブジェクトのキーを整列するため、スキーマの順序や label の変更ではキャッシュが無効になりません。
+ * ワークフローのスクリプトには決定性が必要です。サンドボックス内では Date.now と Math.random が例外になり、agent() の順序とキーの連鎖が繰り返し実行しても安定する前提を支えます。
  * @fileoverview Same-session workflow resume via a JSONL journal. Every
  * `agent()` dispatch in a run appends a `started` line to
  * `<projectDir>/workflows/<runId>/journal.jsonl`, then a `result` line when
@@ -64,7 +72,7 @@ import {
 
 const debugLogger = createDebugLogger('WORKFLOW_JOURNAL');
 
-/** Journal-format version tag, prefixed onto every key. */
+/** Journal-format version tag, prefixed onto every key. （すべてのキーの先頭に付ける、ジャーナル形式のバージョンです。） */
 export const JOURNAL_KEY_VERSION = 'v2';
 
 export interface JournalStartedEntry {
@@ -89,6 +97,10 @@ export interface JournalResultEntry {
  * interrupted agent is worth respawning quietly, one that actually failed is
  * worth saying so — and before this record the two were indistinguishable,
  * both leaving a `started` with no `result` behind.
+ *
+ * 日本語
+ * このキーの起動は、ターン数や時間の上限、モデルや初期化のエラー、進展がなく再試行を使い切ったことなどで、結果を返さず終わりました。
+ * 起動自身に原因がある場合にだけ記録します。ユーザーがキャンセルした実行では記録しません。中断なら何も通知せず再起動できますが、実際に失敗したならその旨を知らせる必要があります。この区別を記録する前は、どちらも result のない started だけが残っていました。
  */
 export interface JournalFailedEntry {
   type: 'failed';
@@ -102,6 +114,9 @@ export interface JournalFailedEntry {
  * launched non-empty before any agent settles, so "this run was interrupted
  * before its first result" and "this run's journal is gone" are different
  * files on disk.
+ *
+ * 日本語
+ * 各実行の最初の記録です。起動時に一度だけ作り、再開時には作りません。データはありません。エージェントが結果を返す前からジャーナルを空でなくし、「最初の結果より前に中断した実行」と「ジャーナルが失われた実行」をディスク上で識別できるようにします。
  */
 export interface JournalLaunchedEntry {
   type: 'launched';
@@ -120,21 +135,24 @@ export type JournalEntry =
  * apart from an empty replay because a resume means something different for
  * each: an empty journal belongs to a run that had nothing to cache yet, while
  * a journal that is not there leaves nothing to resume at all.
+ *
+ * 日本語
+ * ジャーナルを読んだ結果です。missing と unreadable は、読み取れた空のジャーナルと区別します。記録が空なら結果をキャッシュする前の実行ですが、ジャーナル自体がない場合は再開できるものがありません。
  */
 export type JournalLoadResult =
   | { kind: 'loaded'; replay: JournalReplay }
   | { kind: 'missing' }
   | { kind: 'unreadable'; reason: string };
 
-/** Parsed journal: completed results + started-but-maybe-incomplete markers. */
+/** Parsed journal: completed results + started-but-maybe-incomplete markers. （解析済みのジャーナルです。完了した結果と、開始後に未完了の可能性がある印を保持します。） */
 export interface JournalReplay {
   sourceRef?: WorkflowSourceRef;
   sourceError?: string;
-  /** key → the latest success, unless a later attempt invalidated it. */
+  /** key → the latest success, unless a later attempt invalidated it. （キーごとに直近の成功を保持します。後の試行が無効にした場合は除きます。） */
   results: Map<string, JournalResultEntry>;
-  /** key → all `started` entries seen (length > 1 ⇒ prior respawns). */
+  /** key → all `started` entries seen (length > 1 ⇒ prior respawns). （キーごとに読み取った全 started 記録を保持します。複数あれば以前に再起動しています。） */
   started: Map<string, JournalStartedEntry[]>;
-  /** Keys whose dispatch settled without a result. See JournalFailedEntry. */
+  /** Keys whose dispatch settled without a result. See JournalFailedEntry. （結果を返さずに終了した起動のキーです。JournalFailedEntry を参照してください。） */
   failed: Set<string>;
 }
 
@@ -144,6 +162,9 @@ export interface JournalReplay {
  * hands the session config to the agent untouched, is taken only when every
  * one of them is absent. `label` / `phase` / `stallMs` are deliberately not
  * here: they are cosmetic or operational.
+ *
+ * 日本語
+ * 起動の動作に影響する agent() のオプションを列挙します。再開キーがこれらだけを使い、オーケストレーターが設定を加工せずエージェントへ渡す経路はすべて未指定の場合にだけ使います。label、phase、stallMs は表示や運用のための値なので含めません。
  */
 export const DISPATCH_AFFECTING_AGENT_OPTS = [
   'schema',
@@ -176,6 +197,11 @@ export const DISPATCH_AFFECTING_AGENT_OPTS = [
  * prompt run against two different worktrees is two different questions. Were
  * it projected away, a resume that changed only the directory would replay
  * the previous tree's answers as if they were this one's.
+ *
+ * 日本語
+ * 起動に影響するオプションを、同じ内容なら同じ結果になる文字列へ変換します。動作を変えるのは schema、model、effort、isolation、agentType、workingDir、disallowedTools、tools だけです。label、phase、stallMs は表示や運用用なので、キャッシュを無効にしてはいけません。オブジェクトのキーは入れ子も含めて整列するため、シリアライズの際にスキーマのキー順が変わっても同じハッシュになります。
+ * effort、disallowedTools、tools が変わると、エージェントの思考の深さや利用できる操作が変わるので、再開時に起動をやり直します。サンドボックスはここへ渡す前に effort の別名を階層名に統一し、ツールの一覧を整列して重複を除き、組み込みツールの表示名を正式名へ変換します。そのため 'med' と 'medium'、Edit と edit、順序だけ異なるツール一覧は同じキーになります。それ以外の名前は記述どおりに扱うので、同じ MCP ツールを指す別の表記は別キーになります。
+ * 同じプロンプトを異なるワークツリーで実行すると質問の対象が異なるので、workingDir もキーに含めます。除いてしまうと、ディレクトリだけを変えた再開で、以前のツリーの回答を今回のツリーの回答として再生してしまいます。
  */
 export function canonicalizeAgentOpts(opts: WorkflowAgentOpts): string {
   const projected: Record<string, unknown> = {};
@@ -203,6 +229,11 @@ export function canonicalizeAgentOpts(opts: WorkflowAgentOpts): string {
     // A non-serializable opt (shouldn't happen — opts are JSON-revived
     // before crossing the vm boundary) falls back to an empty projection
     // so the dispatch still gets a stable (prompt-only) key.
+    //
+    // 日本語
+    // シリアライズできないオプションがあれば、空の値として扱います。
+    // オプションは VM の境界を越える前に JSON から復元するため、通常は起きません。
+    // この場合もプロンプトだけに基づく安定したキーを作れます。
     return '{}';
   }
 }
@@ -211,6 +242,9 @@ export function canonicalizeAgentOpts(opts: WorkflowAgentOpts): string {
  * Derive a dispatch's resume key from the rolling prefix hash, the prompt,
  * and the canonical opts. Returns `{key}`; the caller chains by setting the
  * next `prefixHash = key`.
+ *
+ * 日本語
+ * 直前までの接頭ハッシュ、プロンプト、正規化したオプションから、起動を再開する際のキーを導出します。{key} を返すので、呼び出し元は次回に prefixHash = key として連鎖させます。
  */
 export function deriveAgentKey(
   prefixHash: string,
@@ -232,6 +266,9 @@ export function deriveAgentKey(
  * disjoint key space: every `agent()` call misses the journal and re-runs live
  * instead of silently replaying the previous run's results. (The tool documents
  * "pass the same args" as a user obligation; this enforces it.)
+ *
+ * 日本語
+ *  再開に使う接頭ハッシュの連鎖を、実行の args から初期化します。args を起点に含めるため、引数が異なる再開では全ての agent() が以前のジャーナルのキーに一致せず、実際に起動します。ツールの説明で同じ引数を渡すよう求めていることを、ここでも保証します。
  */
 export function deriveArgsSeed(args: unknown): string {
   const hash = createHash('sha256');
@@ -241,6 +278,10 @@ export function deriveArgsSeed(args: unknown): string {
   } catch {
     // `args` is contractually JSON; a non-serializable value (cycle/BigInt)
     // hashes to a stable sentinel so the chain stays deterministic.
+    //
+    // 日本語
+    // args は JSON を前提とします。循環参照や BigInt などシリアライズできない値は
+    // 固定の代替値でハッシュ化し、連鎖の結果が実行ごとに変わらないようにします。
     serialized = 'non-serializable-args';
   }
   hash.update(serialized);
@@ -254,6 +295,10 @@ export function deriveArgsSeed(args: unknown): string {
  * An entry type this build does not know is skipped rather than rejected, so
  * a journal written by a newer build still replays here for the records this
  * one understands.
+ *
+ * 日本語
+ * 記録順に再生用のマップを構築します。最新の試行が以前の成功や失敗を置き換えます。開始記録は再起動のテレメトリ用に蓄積します。
+ * このビルドが知らない記録の種類は拒否せずに飛ばします。そのため、新しいビルドが書いたジャーナルでも理解できる記録は再生できます。
  */
 export function buildReplay(entries: JournalEntry[]): JournalReplay {
   let sourceRef: WorkflowSourceRef | undefined;
@@ -270,6 +315,11 @@ export function buildReplay(entries: JournalEntry[]): JournalReplay {
       // A later attempt supersedes the prior terminal failure. If it is
       // interrupted, the next resume must describe it as interrupted rather
       // than carrying the stale failure classification forward forever.
+      //
+      // 日本語
+      // 後の試行が以前に確定した失敗を置き換えます。
+      // その試行が中断されたなら、次の再開では中断と表示します。
+      // 古い失敗の分類をそのまま引き継ぎ続けることを防ぎます。
       failed.delete(e.key);
       const list = started.get(e.key);
       if (list) list.push(e);
@@ -351,6 +401,9 @@ async function readEntries(journalPath: string): Promise<JournalEntry[]> {
  * JSONL journal with serialized append and atomic replay-prefix retention.
  * Ordinary appends are best-effort at the call site. Prefix retention must
  * succeed before a resumed run starts live work.
+ *
+ * 日本語
+ * JSONL ジャーナルです。追記は直列化し、再開時に再利用する接頭部分は不可分に確定します。通常の追記は呼び出し元で失敗を許容しますが、再開時に実際の起動を始めるには、再利用範囲の確定に成功する必要があります。
  */
 export class WorkflowJournal {
   private pending = Promise.resolve();
@@ -377,7 +430,7 @@ export class WorkflowJournal {
       .catch(() => false);
   }
 
-  /** Ensure the advertised journal path exists without affecting the run. */
+  /** Ensure the advertised journal path exists without affecting the run. （実行結果に影響を与えず、案内したジャーナルのパスが存在するようにします。） */
   async ensureExists(): Promise<boolean> {
     try {
       if (await this.hasSymlinkedPath()) return false;
@@ -410,6 +463,10 @@ export class WorkflowJournal {
    * would otherwise land after the delete and recreate the file, leaving a run
    * id that never registered with a non-empty journal a later resume would
    * accept.
+   *
+   * 日本語
+   * 登録されなかった実行のジャーナルファイルを削除します。失敗しても後続処理は続けます。
+   * 先に、キューに入っている全ての追記の完了を待ちます。処理中の追記が削除後に実行されるとファイルが再作成され、未登録の実行 ID に空でないジャーナルが残り、後から再開できてしまいます。
    */
   async remove(): Promise<void> {
     await this.drain();
@@ -431,6 +488,9 @@ export class WorkflowJournal {
    * Load and parse every entry into replay maps. A file that is not there and
    * a file that cannot be read are reported as such rather than as an empty
    * replay; a file that exists and holds no entries is `loaded`.
+   *
+   * 日本語
+   * すべての記録を読み、再生用のマップへ解析します。ファイルがない場合や読めない場合は、その状態を明示します。ファイルが存在し、記録がない場合は loaded です。
    */
   async load(): Promise<JournalLoadResult> {
     try {
@@ -456,6 +516,9 @@ export class WorkflowJournal {
   /**
    * Record that the run launched. Best-effort: the record only sharpens what a
    * later resume can say, so failing to write it must not fail the launch.
+   *
+   * 日本語
+   * 実行が開始したことを記録します。この記録は後から再開時に説明できる情報を増やすだけなので、書き込みの失敗でワークフローの起動を失敗にしてはいけません。
    */
   async markLaunched(): Promise<void> {
     await this.append({ type: 'launched', version: 1 }).catch((error) =>
@@ -518,7 +581,7 @@ export class WorkflowJournal {
     return operation;
   }
 
-  /** Append one entry; a failed invalidation blocks all later writes. */
+  /** Append one entry; a failed invalidation blocks all later writes. （記録を一件追記します。無効化に失敗した場合、それ以降の書き込みは全て止めます。） */
   append(entry: JournalEntry): Promise<void> {
     const operation = this.pending.then(() => {
       if (this.writeError) throw this.writeError;
@@ -528,7 +591,7 @@ export class WorkflowJournal {
     return operation;
   }
 
-  /** Wait until every append issued so far has settled. */
+  /** Wait until every append issued so far has settled. （これまで要求した全ての追記の処理が終わるまで待ちます。） */
   drain(): Promise<void> {
     return this.pending;
   }

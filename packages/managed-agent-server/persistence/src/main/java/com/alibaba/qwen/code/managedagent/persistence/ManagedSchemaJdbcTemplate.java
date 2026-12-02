@@ -17,7 +17,9 @@ import java.sql.Timestamp;
 import java.sql.Types;
 import java.util.Map;
 
-/** Preserves byte-exact schema identities at the JDBC map boundary. */
+/** Preserves byte-exact schema identities at the JDBC map boundary.
+ * JDBC のマップ変換境界で、スキーマの識別子がバイト単位で完全に一致するようにする。
+ */
 public class ManagedSchemaJdbcTemplate extends JdbcTemplate {
     public ManagedSchemaJdbcTemplate(DataSource source) {
         super(source);
@@ -30,6 +32,12 @@ public class ManagedSchemaJdbcTemplate extends JdbcTemplate {
      * exact UTF-8 bytes there. Only the binary column's index stays usable:
      * a binary value probing a VARCHAR index drops that column from the
      * lookup, so such a join must convert the binary side to text instead.
+     *
+     * テキストの識別子をバイナリ列と比較できる形にする。MySQL はバイナリ比較の非バイナリ側を自動的に
+     * バイト列へ変換するが、H2 は VARCHAR と VARBINARY の等値比較を拒否するため、この側でテキストを
+     * 正確な UTF-8 バイト列に変換する。この形で利用できるインデックスはバイナリ列側だけである。
+     * バイナリ値で VARCHAR のインデックスを検索するとその列が検索キーに使われなくなるため、
+     * 該当する結合では逆にバイナリ側をテキストに変換する。
      */
     public static String binaryIdentity(String expression, boolean h2) {
         return h2 ? "STRINGTOUTF8(" + expression + ")" : expression;
@@ -73,6 +81,7 @@ public class ManagedSchemaJdbcTemplate extends JdbcTemplate {
                                                         .getDatabaseProductName());
                     }
                     // H2 does not implement MySQL's contextual string-to-binary coercion.
+                    // H2 は、比較の文脈に応じて文字列をバイナリに変換する MySQL の動作を実装していない。
                     if (h2) {
                         if (parameters == null) {
                             parameters = statement.getParameterMetaData();

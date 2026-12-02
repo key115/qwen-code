@@ -501,6 +501,7 @@ class MainActivity : AppCompatActivity() {
         if (microphoneAuthorized && view != null && profile != null &&
             intent.action in listOf(Intent.ACTION_OPEN_DOCUMENT, Intent.ACTION_CREATE_DOCUMENT)) {
             // Finish the launcher's request after it has returned, without opening a doomed picker.
+            // 起動元から制御が戻ってからリクエストを完了する。使えないファイル選択画面は開かない。
             window.decorView.post {
                 onActivityResult(requestCode, Activity.RESULT_CANCELED, null)
                 if (view !== webView || profile !== activeProfile || isFinishing || isDestroyed) return@post

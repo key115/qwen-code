@@ -33,6 +33,18 @@
 // is already past 570s before four more suites are reached. That is what
 // `--resume` is for — the same run continued in a second call, with a second
 // ceiling. See `runBuildTest`.
+// `build-test` の時間配分とその根拠。
+// `run_shell_command` は `timeout > 600000` を「Timeout cannot exceed 600000ms」として拒否する（shell.ts）。
+// 一呼び出しの上限は10分であり、全体予算はシェルが Node より早く計時を始める分と最後のレポート書き込み時間を引いて決める。
+// 各コマンドの期限には実測値を使う。
+// 無負荷の環境でこのリポジトリの `npm test --workspace="packages/cli"` に401秒かかった。
+// 従来の300秒では完走せず、実際の PR #9113、#9109、#9106 のレビューでは286秒、300秒、300秒で終了し、一回の呼び出しの最大半分を費やしたのに何も確認できなかった。
+// 以前は全体予算を「コマンド期限の2倍から30秒を引く」で求めていたが、上限と一致したのは期限が300秒のときだけ。
+// 実測に合わせて期限を延ばすと全体予算がシェル上限を越すため、現在は両者を独立に決める。
+// 全体はシェル上限から、各コマンドは最も遅い実行から求める。
+// インストール24秒、必要なビルド、packages/core の106秒、packages/cli の401秒だけでも、残り四つのスイートに入る前に570秒を超える。
+// この場合は `--resume` で同じ実行を次の呼び出しに引き継ぎ、新しい時間枠を使う。
+// `runBuildTest` 参照。
 
 /**
  * The shell tool's own hard maximum, which the agent's brief welds onto every
@@ -41,15 +53,23 @@
  * copies, and the budget's "30s of headroom under the 600-second tool timeout"
  * comment was the only thing tying them together.
  */
+// シェルツール自身の絶対上限。
+// エージェントの指示では長いレビューコマンド（`build-test`、`test-efficacy`）のすべてにこれを指定する。
+// 以前は指示と予算に別々の定数があり、「600秒のツール上限から30秒の余裕を残す」というコメントだけで結び付けていた。
+// 共通の数値として公開する。
 export const SHELL_TOOL_MAX_TIMEOUT_MS = 600_000;
 
 /**
  * Headroom between the whole-call budget and the tool timeout: process start,
  * the report write, and the drift between the shell's clock and node's.
  */
+// 全体予算とツールのタイムアウトの間に設ける余裕。
+// プロセスの起動、レポートの書き込み、シェルと Node の計時開始のずれを見込む。
 export const BUILD_TEST_BUDGET_HEADROOM_S = 30;
 
 /** The default whole-call budget: everything the ceiling leaves usable. */
+// 一回の呼び出し全体の既定予算。
+// 上限から必要な余裕を引いた残りすべて。
 export const DEFAULT_WHOLE_CALL_BUDGET_S =
   SHELL_TOOL_MAX_TIMEOUT_MS / 1000 - BUILD_TEST_BUDGET_HEADROOM_S;
 
@@ -58,6 +78,8 @@ export const DEFAULT_WHOLE_CALL_BUDGET_S =
  * command a review of this repo runs (401s, measured above), and still inside
  * the whole-call budget with headroom to spare.
  */
+// コマンドごとの既定期限。
+// このリポジトリのレビューで最も遅い単一コマンド（上記の実測で401秒）を実行でき、全体予算内にも余裕を残す長さ。
 export const DEFAULT_COMMAND_TIMEOUT_S = 540;
 
 /**
@@ -66,4 +88,7 @@ export const DEFAULT_COMMAND_TIMEOUT_S = 540;
  * dimension stops being cheaper than the reviewer's attention; past it, the
  * honest answer is the disclosure `notRun` already carries.
  */
+// 得られた結果を報告するまでに使える `--resume` の継続回数。
+// 10分の呼び出し四回を超えると、ビルドとテストの追加調査はレビュー担当者の注意を向けるより負担が大きくなる。
+// それ以降は `notRun` が示す未実行の内容をそのまま報告する。
 export const MAX_RESUME_CALLS = 3;

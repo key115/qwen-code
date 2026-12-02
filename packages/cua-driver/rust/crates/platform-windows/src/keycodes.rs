@@ -2,6 +2,11 @@
 ///
 /// Windows defines these codes as the corresponding uppercase ASCII value,
 /// independent of the active keyboard layout.
+///
+/// ASCII の英字または数字に対応する Windows の仮想キーコードを返す。
+///
+/// Windows は使用中のキーボード配列に依存せず、対応する
+/// 大文字の ASCII コードを仮想キーコードとして定義している。
 pub(crate) fn ascii_alphanumeric_virtual_key_code(key: &str) -> Option<u16> {
     let [byte] = key.as_bytes() else {
         return None;

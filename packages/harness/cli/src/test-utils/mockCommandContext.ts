@@ -11,6 +11,7 @@ import { mergeSettings, type LoadedSettings } from '../config/settings.js';
 import type { SessionStatsState } from '../ui/contexts/SessionContext.js';
 
 // A utility type to make all properties of an object, and its nested objects, partial.
+// オブジェクトのすべてのプロパティを、入れ子も含め省略可能にする型。
 type DeepPartial<T> = T extends object
   ? {
       [P in keyof T]?: DeepPartial<T[P]>;
@@ -24,6 +25,10 @@ type DeepPartial<T> = T extends object
  * @param overrides - A deep partial object to override any default mock values.
  * @returns A complete, mocked CommandContext object.
  */
+// テスト用に、入れ子まで型の付いた CommandContext のモックを作る。
+// すべての関数は初めから `vi.fn()` のモックになっている。
+// 引数：overrides：入れ子の任意のモック既定値を上書きできる部分オブジェクト。
+// 戻り値：すべてのプロパティを持つ CommandContext のモック。
 export const createMockCommandContext = (
   overrides: DeepPartial<CommandContext> = {},
 ): CommandContext => {
@@ -46,7 +51,7 @@ export const createMockCommandContext = (
         log: vi.fn(),
         logMessage: vi.fn(),
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      } as any, // Cast because Logger is a class.
+      } as any, // Cast because Logger is a class. （Logger はクラスなのでキャストする。）
     },
     ui: {
       addItem: vi.fn(),
@@ -97,12 +102,14 @@ export const createMockCommandContext = (
 
         if (
           // We only want to recursively merge plain objects
+          // 再帰的なマージの対象はプレーンオブジェクトだけ。
           Object.prototype.toString.call(sourceValue) === '[object Object]' &&
           Object.prototype.toString.call(targetValue) === '[object Object]'
         ) {
           output[key] = merge(targetValue, sourceValue);
         } else {
           // If not, we do a direct assignment. This preserves Date objects and others.
+          // それ以外は直接代入し、Date などのオブジェクトをそのまま維持する。
           output[key] = sourceValue;
         }
       }

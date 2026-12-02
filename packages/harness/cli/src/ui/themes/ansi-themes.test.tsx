@@ -18,6 +18,7 @@ import { SettingsContext } from '../contexts/SettingsContext.js';
 import { createMockSettings } from '../../test-utils/settings.js';
 
 // The shared test alias discards colors. Exercise the real ANSI tokenizer.
+// 共通のテスト用エイリアスは色を取り除くため、実際の ANSI トークナイザーを使う。
 vi.mock('@alcalzone/ansi-tokenize', async () => {
   const { createRequire } = await import('node:module');
   const { pathToFileURL } = await import('node:url');
@@ -29,6 +30,8 @@ vi.mock('@alcalzone/ansi-tokenize', async () => {
 
 // Reflect all fields, including the protected syntax style map, so newly added
 // tokens cannot silently reintroduce RGB defaults into a palette-only theme.
+// 保護された構文スタイルの対応表を含む全フィールドを調べる。
+// トークンを追加したとき、パレットだけを使うテーマに RGB の既定値が気付かないうちに戻るのを防ぐ。
 function colorEntries(value: unknown, path = ''): Array<[string, string]> {
   if (typeof value === 'string') return [[path, value]];
   if (!value || typeof value !== 'object') return [];
@@ -58,6 +61,7 @@ function expectBasicSgr(output: string): void {
   expect(sgr.length).toBeGreaterThan(0);
   for (const [, parameters] of sgr) {
     // 38/48 are extended color introducers (both truecolor and 256-color).
+    // 38 と 48 は拡張色の開始コードで、フルカラーと 256 色の両方に使われる。
     expect(parameters).not.toMatch(/(?:^|;)(?:38|48)(?:;|$)/);
   }
 }
@@ -157,6 +161,7 @@ describe('ANSI themes', () => {
       {
         ...ansiTheme,
         // Named nonempty endpoints would normally interpolate into RGB.
+        // 名前の付いた空でない両端の色は、通常なら補間で RGB 値になる。
         Background: 'black',
         Gray: 'white',
         MessageBackground: undefined,

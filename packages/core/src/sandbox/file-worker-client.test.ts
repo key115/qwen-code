@@ -126,9 +126,18 @@ describe('sandbox file worker client', () => {
     // The caller's signal is the only cancellation path for a sandboxed
     // write; swapping it for a fresh controller lets a cancelled write run
     // to completion and commit after the caller gave up (PR #12067 review).
+    //
+    // 日本語
+    // サンドボックス内の書き込みを取り消す手段は、呼び出し元のシグナルだけです。
+    // 別のコントローラーに置き換えると、中断した書き込みが最後まで動き、
+    // 呼び出し元が処理を諦めた後で確定します（PR #12067 のレビュー）。
     expect(call[3]).toBe(signal);
     // The wire protocol frames the request on stdin; a PTY would merge the
     // reply into a terminal stream.
+    //
+    // 日本語
+    // 通信プロトコルでは標準入力に要求のフレームを載せます。
+    // PTY を使うと応答が端末ストリームに混ざります。
     expect(call[4] ?? false).toBe(false);
   });
   it.each(['ESTALE', 'EACCES', 'ENOSPC'])(

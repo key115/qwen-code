@@ -64,7 +64,7 @@ function adapterFor(
   return { adapter, writes };
 }
 
-/** Plans a custom-provider install against `initial`'s existing models. */
+/** Plans a custom-provider install against `initial`'s existing models. （`initial` の既存モデルを使い、カスタムプロバイダーのインストール計画を作ります。） */
 function planOver(
   initial: ModelProvidersConfig,
   mapping?: ProviderProtocolConfig,
@@ -83,7 +83,7 @@ const applyWithoutRefresh = (
   settings: ProviderSettingsAdapter,
 ) => applyProviderInstallPlan(plan, { settings, doRefreshAuth: false });
 
-/** The custom preset as a released install saved it. */
+/** The custom preset as a released install saved it. （リリース済みのインストール処理が保存したカスタムプリセットです。） */
 const releasedPreset = () => ({
   ...customProvider,
   envKey: 'RELEASED_KEY',
@@ -194,6 +194,10 @@ describe('released Responses configuration', () => {
       vi.stubEnv('RELEASED_KEY', 'test-only-old');
       // buildInstallPlan adds the display name to a stored entry, so a legacy
       // entry without it differs from the install.
+      //
+      // 日本語
+      // buildInstallPlan は保存する項目に表示名を追加するため、
+      // 表示名を持たない旧項目は、インストール処理の結果とは異なります。
       const legacy = {
         id: 'same',
         baseUrl,
@@ -209,6 +213,12 @@ describe('released Responses configuration', () => {
       // only for exactly two segments; a dotted id would be walked as a nested
       // path (`modelProviders.my.gateway`), so cleanup must skip it. When the
       // untouched stale entry still wins, post-write verification fails loudly.
+      //
+      // 日本語
+      // どちらの設定アダプターも、パスがちょうど2区間の `modelProviders.<id>` をグループへの書き込みとして扱います。
+      // ドットを含む ID では入れ子のパス（`modelProviders.my.gateway`）として
+      // たどるため、整理の対象から外します。変更しなかった古い項目が
+      // 引き続き優先される場合は、書き込み後の検証が明示的に失敗します。
       if (matches) await install;
       else
         await expect(install).rejects.toMatchObject({ step: 'modelProviders' });

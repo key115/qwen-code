@@ -364,6 +364,7 @@ class HostedWorkspaceToolTurnIT {
             arguments.add(prefix + "root=" + workspaces.get(index));
             Files.createDirectory(workspaces.get(index).resolve("child"));
             // Give initialized roots an unambiguous birth time without a timing-dependent sleep.
+            // 時間に依存する sleep を使わず、初期化済みの各ルートに明確な作成時刻を与える。
             Files.setLastModifiedTime(workspaces.get(index), FileTime.fromMillis(1));
         }
         boolean verifiedRecovery = List.of("Linux", "Mac OS X").contains(System.getProperty("os.name"));
@@ -374,6 +375,7 @@ class HostedWorkspaceToolTurnIT {
         }
         if (sseGaps) {
             // Keep SQL polling outside the 10s receive window to require live hub delivery.
+            // 10 秒の受信枠内では SQL ポーリングを行わず、ライブハブからの配送でのみ受信できるようにする。
             arguments.add("--qwen.managed-agent.events.poll-interval=60s");
             arguments.add("--qwen.managed-agent.events.heartbeat-interval=60s");
             application.initializers(context -> context.getBeanFactory().registerSingleton(
@@ -618,6 +620,7 @@ class HostedWorkspaceToolTurnIT {
                     runtimes.addAll((Set<?>) ReflectionTestUtils.getField(local, "starting"));
                     var producers = new HashSet<ProcessHandle>();
                     // Other Hosted fixtures can retain workers in the same JVM.
+                    // 同じ JVM で別の Hosted テスト用構成のワーカーが残っていることがある。
                     for (Object value : runtimes) {
                         Process process = (Process) ReflectionTestUtils.getField(value, "process");
                         producers.add(process.toHandle());
@@ -650,6 +653,7 @@ class HostedWorkspaceToolTurnIT {
                     cancellationProbe.close();
                 }
                 // Interrupt parked streams before Spring closes the executor and waits out the 60s poll.
+                // Spring が実行器を閉じて 60 秒のポーリングを待つ前に、待機中のストリームを中断する。
                 if (sseGaps) {
                     spring.getBean(ExecutorService.class).shutdownNow();
                 }
@@ -716,6 +720,13 @@ class HostedWorkspaceToolTurnIT {
         // is known. A settled turn's owed release is paid by the detach's
         // terminal drain (#16484), so release-before-forward ends RELEASED
         // like release; only the never-settled turns above stay READY.
+        // #13800。復旧不能で保留されたターンがマウントをいつまでも保持することはなくなった。
+        // すべての実行が SETTLED となり、処理中の制御もなく、未確認の作業がなくなった時点で、返却処理は
+        // メンバーシップを解除する。Runtime Session はフリートで使える READY のままになる。
+        // ここで実際に作業が確定しないのは PREPARED の prepare-twice 実行だけで、その結果が分かるまで元
+        // のメンバーシップを保つ。確定済みターンに残った解放はデタッチの終端ドレインが処理する
+        // （#16484）。そのため release-before-forward は release と同じく RELEASED で終わり、READY
+        // に残るのは前述の未確定ターンだけである。
         boolean retained = !storeFaults && fault.equals("prepare-twice");
         assertThat(member.get("execution_storage_id")).as(fault + " execution membership")
                 .isEqualTo(retained ? physical : null);
@@ -794,6 +805,9 @@ class HostedWorkspaceToolTurnIT {
         for (JsonNode resource : target.path("resources")) {
             // Led by the indexed session scope key, as in HostedGateTestSupport:
             // the raw tenant+session form scans the lane's accumulated ma_resource rows.
+            // HostedGateTestSupport と同じく、インデックスのあるセッションスコープキーを先頭にする。
+            // テナントとセッションをそのまま使うと、このレーンに蓄積した ma_resource の行を走査することに
+            // なる。
             List<Map<String, Object>> stored = jdbc.queryForList("SELECT " + ManagedSchemaProjection.RESOURCE.columns() + " FROM ma_resource WHERE tenant_id = ? AND session_id = ? AND resource_id = ? AND tenant_id = ? AND session_id = ?",
                     tenant, sessionId, resource.path("resourceId").asText(), tenant, sessionId);
             if (!applied) {

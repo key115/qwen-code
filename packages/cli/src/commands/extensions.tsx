@@ -36,5 +36,7 @@ export const extensionsCommand: CommandModule = {
   handler: () => {
     // This handler is not called when a subcommand is provided.
     // Yargs will show the help menu.
+    // サブコマンドが指定されるとこのハンドラーは呼ばれない。
+    // ヘルプの表示は yargs が行う。
   },
 };

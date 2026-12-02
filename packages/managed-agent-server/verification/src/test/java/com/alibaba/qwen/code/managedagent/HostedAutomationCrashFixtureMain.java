@@ -44,6 +44,12 @@ import java.util.concurrent.atomic.AtomicBoolean;
 // scanner tick so the two-scanner race is deterministic, and ready.json
 // carries the ports the test needs. Everything else is ordinary traffic
 // through the internal server.
+// FG11c スライス 2（#14446）。自動処理の異常終了を検証するため、テストから停止できる
+// コントロールプレーンを用意する。FG7c の HostedChannelCrashFixtureMain に対応するスキャナー有効版
+// で、発火中の Spring を SIGKILL した後、二つ目の実行が作られなかったことを永続行から確認できる。
+// 制御用の機能は最小限に保つ。二つのスキャナーの競合を決まった順で検証するため、定期走査を一度起動
+// するエンドポイントを一つだけ設け、必要なポートは ready.json に記す。それ以外は内部サーバーの通常の
+// 通信を使う。
 public final class HostedAutomationCrashFixtureMain {
     private static final AtomicBoolean ARMED = new AtomicBoolean();
     private static final CountDownLatch FIRE_REACHED =
@@ -184,6 +190,12 @@ public final class HostedAutomationCrashFixtureMain {
     // and the covered marker has not moved yet. Locking the schedule row
     // cannot express it (the settle's HELD proof reads the same row), so
     // the fixture parks the store's own advanceWatermark call instead.
+    // FG11c スライス 2 の発火時の区間。スキャナーは発生予定を firing として記録してから
+    // runAutomationOperation を呼ぶ。この呼び出しを保留すれば、通信を変更せず、発生予定の記録から応答
+    // までの間に Spring が異常終了した場合と同じ状態を作れる。ウォーターマークの検査では、応答が
+    // fired としてコミット済みで、処理済み範囲を示す印は進む前という区間を見る。確定時の HELD
+    // の確認もスケジュール行を読むため、その行のロックではこの状態を表せない。代わりにストア自身の
+    // advanceWatermark を保留する。
     static class HoldStore extends JdbcAutomationLedgerStore {
         HoldStore(JdbcTemplate jdbc) {
             super(jdbc);
@@ -236,6 +248,8 @@ public final class HostedAutomationCrashFixtureMain {
                                 // Hold the answer after the Harness committed:
                                 // Spring still sees the occurrence as `firing`,
                                 // which is the ambiguous-answer window.
+                                // Harness がコミットしてから応答を保留する。Spring からは発生予定がまだ firing
+                                // に見え、応答結果が不確定な区間になる。
                                 if ("runAutomationOperation".equals(
                                         method.getName())
                                         && ARMED.get()) {

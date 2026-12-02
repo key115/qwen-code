@@ -55,6 +55,7 @@ export interface NativeReleaseSelection {
 }
 
 /** Product selection may return a lazy artifact so rollback can remain offline. */
+// ロールバックをオフラインで行えるよう、製品側の選択処理は必要時に取得する成果物を返せる。
 export interface ReleasePolicy {
   resolve(
     operation: NativeOperation,
@@ -92,6 +93,7 @@ export interface NativeInstallationResult {
 export interface NativeInstallOptions {
   readonly sourceMarker: string;
   /** Installer-verified bootstrap; evaluated only when installed-version reuse did not apply. */
+  // インストーラーで検証した起動処理。インストール済みバージョンを再利用できなかった場合だけ評価する。
   readonly bootstrap?: () => Promise<
     { version: string; binaryPath: string } | undefined
   >;
@@ -109,10 +111,12 @@ export interface NativeInstallationService {
   update(): Promise<NativeInstallationResult>;
   rollback(options?: { previous?: boolean }): Promise<NativeInstallationResult>;
   /** Installation calls this after product PATH/entry maintenance; cached installs skip it. */
+  // インストールでは製品の PATH と起動用エントリーの更新後に呼ぶ。キャッシュを再利用した場合は省略する。
   cleanup(version: string): Promise<void>;
 }
 
 /** Explicit instance, finite paths, no dispatcher or product runtime dependency. */
+// 明示的なインスタンスと限定したパスだけを使い、ディスパッチャーや製品の実行環境に依存しない。
 export function createNativeInstallation(
   deps: NativeInstallationDependencies,
 ): NativeInstallationService {
@@ -171,6 +175,7 @@ export function createNativeInstallation(
         return { fromVersion, toVersion };
     } catch {
       // Missing or invalid history is expected on existing installations.
+      // 既存のインストールでは履歴の欠落や不正な履歴も想定内。
     }
     return undefined;
   }
@@ -200,6 +205,7 @@ export function createNativeInstallation(
       return previous;
     } catch {
       // Rollback history is best effort after the entry has already switched.
+      // 起動用エントリーを切り替えた後のロールバック履歴は、可能な範囲で記録する。
       return undefined;
     } finally {
       await rm(temporary, { force: true }).catch(() => {});
@@ -244,6 +250,7 @@ export function createNativeInstallation(
   }
 
   /** Own temporary resources even when checksum, extraction or activation fails. */
+  // チェックサム検証、展開、有効化のいずれに失敗した場合も、一時リソースの後片付けを担う。
   async function withArtifact<T>(
     selection: NativeReleaseSelection,
     operation: NativeOperation,
@@ -390,6 +397,7 @@ export function createNativeInstallation(
           await store.copyInstallMarker(current, deps.paths.binDir);
       } catch {
         /* best-effort marker propagation */
+        // マーカーは可能な範囲で引き継ぐ。
       }
       emit('cleanup', 'start');
       await store.cleanupOldVersions(

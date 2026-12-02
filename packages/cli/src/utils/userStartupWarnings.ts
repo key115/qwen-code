@@ -20,6 +20,9 @@ type WarningCheck = {
 };
 
 // Individual warning checks
+//
+// 日本語
+// 警告ごとのチェック
 const rootDirectoryCheck: WarningCheck = {
   id: 'root-directory',
   check: async (options: WarningCheckOptions) => {
@@ -29,6 +32,9 @@ const rootDirectoryCheck: WarningCheck = {
         'Warning: You are running Qwen Code in the root directory. Your entire folder structure will be used for context. It is strongly recommended to run in a project-specific directory.';
 
       // Check for Unix root directory
+      //
+      // 日本語
+      // Unix のルートディレクトリか確認する。
       if (path.dirname(workspaceRealPath) === workspaceRealPath) {
         return errorMessage;
       }
@@ -60,6 +66,9 @@ const ripgrepAvailabilityCheck: WarningCheck = {
 };
 
 // All warning checks
+//
+// 日本語
+// すべての警告チェック
 const WARNING_CHECKS: readonly WarningCheck[] = [
   rootDirectoryCheck,
   ripgrepAvailabilityCheck,

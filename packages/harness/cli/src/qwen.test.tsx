@@ -85,6 +85,7 @@ type CliDependencies = {
   createSdkServer?: (params: SdkServerParams) => SdkServer | Promise<SdkServer>;
 };
 // Hoisted constants and mocks
+// 先頭に巻き上げる定数とモック。
 const performance = vi.hoisted(() => ({
   now: vi.fn(),
 }));
@@ -209,6 +210,7 @@ vi.mock('ink', async (importOriginal) => {
 });
 
 // Custom error to identify mock process.exit calls
+// モックの process.exit 呼び出しを識別するための独自エラー。
 class MockProcessExitError extends Error {
   constructor(readonly code?: string | number | null | undefined) {
     super('PROCESS_EXIT_MOCKED');
@@ -217,6 +219,7 @@ class MockProcessExitError extends Error {
 }
 
 // Mock dependencies
+// 依存先をモックに置き換える。
 vi.mock('./config/settings.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('./config/settings.js')>();
   const mocked = {
@@ -268,6 +271,9 @@ vi.mock('./config/config.js', () => ({
 // main() ends by parsing process.argv through the real command tree, which would
 // route on vitest's own argv. The tree is stubbed out so main() stops right
 // after the process-level setup these tests are about.
+// main() は最後に実際のコマンドツリーで process.argv を解析するため、そのままでは
+// vitest 自身の引数でコマンドが選ばれてしまう。ツリーをスタブに置き換え、このテストの対象で
+// あるプロセス単位の準備を終えたところで main() が止まるようにする。
 vi.mock('./commands/index.js', () => ({
   createCommand: vi.fn(async () => ({
     hook: vi.fn(),
@@ -316,6 +322,11 @@ import * as readStdinModule from './utils/readStdin.js';
  * setCliArgs() and runCliStartup() re-creates the wiring: main() performs the
  * process-level setup, then the startup tail runs with the given argv.
  */
+// 本番では main() がコマンドツリーで argv を解析し、ルートの
+// アクションがその argv で handleRootCommand を実行する。
+// このテストではツリーをモックにするので、setCliArgs() で argv を与え、
+// runCliStartup() で呼び出し順を再現する。プロセス単位の準備を
+// main() が済ませてから、与えた argv で残りの起動処理を実行する。
 let stubbedCliArgs: CliArgs | undefined;
 let lastFrameworkInput: FrameworkInitInput | undefined;
 
@@ -673,6 +684,9 @@ describe('qwen.tsx main function', () => {
   // undici synthesizes this error when a response body is destroyed before it
   // ended — e.g. when the first-payload deadline cancels an unconsumed SSE
   // stream. It is a cancellation, not a crash.
+  // undici は、未読み取りの SSE ストリームを最初のデータ待ちの期限で
+  // 取り消した場合など、終了前に応答本体を破棄したときにこのエラーを生成する。
+  // 異常終了ではなく取り消しとして扱う。
   const undiciAbortError = () =>
     Object.assign(new Error('Request aborted'), {
       name: 'AbortError',
@@ -693,9 +707,13 @@ describe('qwen.tsx main function', () => {
     // Simulate an unhandled rejection.
     // We are not using Promise.reject here as vitest will catch it.
     // Instead we will dispatch the event manually.
+    // 未処理の Promise の拒否を模擬する。
+    // Promise.reject を使うと vitest が捕捉してしまう。
+    // 代わりに手動でイベントを送る。
     process.emit('unhandledRejection', rejectionError, Promise.resolve());
 
     // We need to wait for the rejection handler to be called.
+    // 拒否を処理するハンドラーの呼び出しを待つ。
     await new Promise(process.nextTick);
 
     expect(appEventsMock.emit).not.toHaveBeenCalledWith(
@@ -706,17 +724,20 @@ describe('qwen.tsx main function', () => {
     );
 
     // Simulate a second rejection
+    // 2 回目の拒否を模擬する。
     const secondRejectionError = new Error('Second test unhandled rejection');
     process.emit('unhandledRejection', secondRejectionError, Promise.resolve());
     await new Promise(process.nextTick);
 
     // Unhandled rejections are logged, but they no longer force-open the debug console.
+    // 未処理の拒否はログに残すが、デバッグコンソールを強制的に開くことはない。
     const openDebugConsoleCalls = appEventsMock.emit.mock.calls.filter(
       (call) => call[0] === AppEvent.OpenDebugConsole,
     );
     expect(openDebugConsoleCalls.length).toBe(0);
 
     // Avoid the process.exit error from being thrown.
+    // process.exit のモックがエラーを投げるのを避ける。
     processExitSpy.mockRestore();
   });
 
@@ -949,6 +970,7 @@ describe('qwen.tsx cwd startup sync', () => {
       vi.stubEnv(ENV_WORKTREE_INFO, '{broken');
 
       // Stop after settings loading, before starting the Host runtime.
+      // 設定読み込み後、ホストの実行環境の起動前に停止する。
       const framework = new AppFramework(new AbortController().signal);
       try {
         await expect(
@@ -1182,6 +1204,9 @@ describe('setWindowTitle', () => {
     // setWindowTitle is not exported, but we can test its effect if we had a way to call it.
     // Since we can't easily call it directly without exporting it, we skip direct testing
     // and rely on startInteractiveUI tests which call it.
+    // setWindowTitle はエクスポートしていないが、呼び出せる経路からその効果を確認できる。
+    // 直接呼ぶためだけに公開せず、setWindowTitle を
+    // 使う startInteractiveUI のテストで動作を確認する。
   });
 });
 
@@ -1197,6 +1222,7 @@ describe('initializeOutputListenersAndFlush', () => {
     );
 
     // Mock listenerCount to return 0
+    // listenerCount をモックで 0 に固定する。
     vi.spyOn(coreEvents, 'listenerCount').mockReturnValue(0);
     const drainSpy = vi.spyOn(coreEvents, 'drainBacklogs');
 
@@ -1205,6 +1231,8 @@ describe('initializeOutputListenersAndFlush', () => {
     expect(drainSpy).toHaveBeenCalled();
     // We can't easily check if listeners were added without access to the internal state of coreEvents,
     // but we can verify that drainBacklogs was called.
+    // coreEvents の内部状態を参照せずにリスナーの登録を直接確認するのは難しいが、
+    // drainBacklogs の呼び出しは確認できる。
   });
 
   it('should append a newline when flushing fallback user feedback to stderr', async () => {
@@ -1256,6 +1284,7 @@ describe('initializeOutputListenersAndFlush', () => {
     expect(feedbackListener).toBeUndefined();
 
     // Output and ConsoleLog listeners should still be installed
+    // Output と ConsoleLog のリスナーは引き続き登録される想定。
     const outputListener = onSpy.mock.calls.find(
       (call) => call[0] === CoreEvent.Output,
     );
@@ -2279,6 +2308,7 @@ describe('qwen.tsx main function kitty protocol', () => {
     );
 
     // Mock stdin to be non-TTY
+    // stdin を非 TTY として模擬する。
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     (process.stdin as any).isTTY = false;
 
@@ -2295,6 +2325,9 @@ describe('qwen.tsx main function kitty protocol', () => {
     // In this test setup, runHeadlessSessionSpy might be called on the mocked module,
     // but we need to ensure we are checking the correct spy instance.
     // Since vi.mock is hoisted, runHeadlessSessionSpy is defined early.
+    // ここではモックモジュール上の runHeadlessSessionSpy が
+    // 呼ばれることがあるので、正しいスパイのインスタンスを確認する。
+    // vi.mock は巻き上げられるため、runHeadlessSessionSpy は先に定義される。
     expect(runHeadlessSessionSpy).toHaveBeenCalled();
     expect(runHeadlessSessionSpy).toHaveBeenCalledWith();
     expect(
@@ -2314,6 +2347,7 @@ describe('qwen.tsx main function exit codes', () => {
       throw new MockProcessExitError(code);
     });
     // Mock stderr to avoid cluttering output
+    // 出力を散らかさないよう stderr をモックにする。
     vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
 
     originalIsTTY = process.stdin.isTTY;
@@ -2481,6 +2515,7 @@ describe('project hooks settings handoff', () => {
 
   beforeEach(async () => {
     // Dynamically import and get the mocked functions
+    // 動的にインポートしてモックの関数を取得する。
     const configModule = await import('./config/config.js');
     loadCliConfig = vi.mocked(configModule.loadCliConfig);
     setCliArgs({
@@ -2492,12 +2527,14 @@ describe('project hooks settings handoff', () => {
 
     vi.clearAllMocks();
     // Mock the main function's dependencies to isolate the config loading part
+    // 設定読み込み部分を分離するため、main 関数の依存先をモックに置き換える。
 
     vi.spyOn(process, 'exit').mockImplementation((() => {}) as unknown as (
       code?: string | number | null,
     ) => never);
 
     // Default mock implementation for loadCliConfig
+    // loadCliConfig の既定のモック実装。
     loadCliConfig.mockResolvedValue(
       createMockConfig({
         getQuestion: vi.fn().mockReturnValue('test question'),
@@ -2563,6 +2600,7 @@ describe('project hooks settings handoff', () => {
 
 describe('startInteractiveUI', () => {
   // Mock dependencies
+  // 依存先をモックに置き換える。
   const mockConfig = createMockConfig({
     getProjectRoot: () => '/root',
     getScreenReader: () => false,
@@ -2670,9 +2708,11 @@ describe('startInteractiveUI', () => {
     );
 
     // Verify render was called with correct options
+    // 正しいオプションで render を呼んだことを確認する。
     const [reactElement, options] = renderSpy.mock.calls[0];
 
     // Verify render options
+    // 描画のオプションを確認する。
     expect(options).toEqual(
       expect.objectContaining({
         alternateBuffer: true,
@@ -2684,6 +2724,7 @@ describe('startInteractiveUI', () => {
     );
 
     // Verify React element structure is valid (but don't deep dive into JSX internals)
+    // React 要素の構造が有効か確かめる。JSX の内部の詳細には立ち入らない。
     expect(reactElement).toBeDefined();
   });
 
@@ -2832,13 +2873,17 @@ describe('startInteractiveUI', () => {
     );
 
     // Verify all startup tasks were called
+    // 起動時のタスクがすべて呼ばれたことを確認する。
     expect(getVersion).toHaveBeenCalledTimes(1);
     // 5 cleanups: mouseEvents, lineWrapping, locale binding,
     // instance.unmount, and TTY check.
     // 共享配置来源改由 Framework 最终释放，不再登记为 TUI 的普通 cleanup。
+    // 後片付けは mouseEvents、lineWrapping、言語のバインディング、
+    // instance.unmount、TTY の確認の 5 つ。
     expect(registerCleanup).toHaveBeenCalledTimes(5);
 
     // Verify cleanup handler is registered with unmount function
+    // unmount 関数を使う後片付け用ハンドラーが登録されたことを確認する。
     const cleanupFn = vi.mocked(registerCleanup).mock.calls[0][0];
     expect(typeof cleanupFn).toBe('function');
   });

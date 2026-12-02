@@ -14,6 +14,7 @@ import type { SkillDisplayInfo } from '../components/SkillBrowser.js';
 
 export interface UseBrowserDialogsReturn {
   // Skill browser + detail view
+  // スキル一覧と詳細画面。
   isSkillBrowserOpen: boolean;
   isSkillDetailViewOpen: boolean;
   selectedSkillInfo: SkillDisplayInfo | undefined;
@@ -23,12 +24,14 @@ export interface UseBrowserDialogsReturn {
   closeSkillDetailView: () => void;
 
   // Plugin browser
+  // プラグイン一覧。
   isPluginBrowserOpen: boolean;
   pluginBrowserArgs: string | undefined;
   openPluginBrowser: (args?: string) => void;
   closePluginBrowser: () => void;
 
   // Config error detail
+  // 設定エラーの詳細。
   isConfigErrorDetailOpen: boolean;
   selectedConfigError: ConfigLoadError | undefined;
   configErrorLabel: string | undefined;
@@ -36,6 +39,7 @@ export interface UseBrowserDialogsReturn {
   closeConfigErrorDetail: () => void;
 
   // Hook browser + config
+  // フックの一覧と設定。
   isHookBrowserOpen: boolean;
   isHookConfigDialogOpen: boolean;
   selectedHookEntry: HookRegistryEntry | undefined;
@@ -45,6 +49,7 @@ export interface UseBrowserDialogsReturn {
   closeHookConfigDialog: () => void;
 
   // MCP browser
+  // MCP の一覧画面。
   isMcpBrowserOpen: boolean;
   openMcpBrowser: () => void;
   closeMcpBrowser: () => void;
@@ -56,6 +61,8 @@ export interface UseBrowserDialogsReturn {
  * is independent — extracting them together keeps the AppContainer body
  * shorter without coupling them to each other.
  */
+// 専用のフックを持たないスキル、プラグイン、設定エラー、フック、MCP の一覧と詳細ダイアログの状態をまとめる。
+// 各項目は独立したまま、AppContainer 本体を短く保つために同じ場所へ取り出す。
 export function useBrowserDialogs(): UseBrowserDialogsReturn {
   const [isSkillBrowserOpen, setIsSkillBrowserOpen] = useState(false);
   const [isSkillDetailViewOpen, setIsSkillDetailViewOpen] = useState(false);

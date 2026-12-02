@@ -41,6 +41,9 @@ export interface NonInteractiveSlashCommandPolicy {
 }
 
 // Grouped dependencies for clarity and easier mocking
+//
+// 日本語
+// 依存先をまとめ、参照関係を分かりやすくしてテストで差し替えやすくする。
 export interface CommandContext {
   /**
    * Execution mode for the current invocation.
@@ -52,12 +55,15 @@ export interface CommandContext {
   executionMode?: 'interactive' | 'non_interactive' | 'acp';
   executionPolicy?: NonInteractiveSlashCommandPolicy;
   // Invocation properties for when commands are called.
+  //
+  // 日本語
+  // コマンド実行時の呼び出し情報。
   invocation?: {
-    /** The raw, untrimmed input string from the user. */
+    /** The raw, untrimmed input string from the user. （前後の空白も含む、ユーザーが入力した元の文字列。） */
     raw: string;
-    /** The primary name of the command that was matched. */
+    /** The primary name of the command that was matched. （一致したコマンドの正式名。） */
     name: string;
-    /** The arguments string that follows the command name. */
+    /** The arguments string that follows the command name. （コマンド名の後に続く引数の文字列。） */
     args: string;
     /** The visible user history item owned by this invocation. */
     historyItemId?: number;
@@ -65,6 +71,9 @@ export interface CommandContext {
   // Core services and configuration
   services: {
     // TODO(abhipatel12): Ensure that config is never null.
+    //
+    // 日本語
+    // 今後、config が常に非 null であることを保証する。
     config: Config | null;
     settings: LoadedSettings;
     logger: Logger | null;
@@ -76,10 +85,13 @@ export interface CommandContext {
     peerMessaging?: PeerMessaging | null;
   };
   // UI state and history management
+  //
+  // 日本語
+  // UI の状態と履歴の管理。
   ui: {
     /** The current history items. */
     history: HistoryItem[];
-    /** Adds a new item to the history display. */
+    /** Adds a new item to the history display. （履歴の表示に新しい項目を追加する。） */
     addItem: UseHistoryManagerReturn['addItem'];
     /** Clears all history items and the console screen. */
     clear: (sessionId?: string) => void;
@@ -87,9 +99,12 @@ export interface CommandContext {
     clearPendingState?: () => void;
     /**
      * Sets the transient debug message displayed in the application footer in debug mode.
+     *
+     * 日本語
+     * デバッグモードでアプリのフッターに一時表示するメッセージを設定する。
      */
     setDebugMessage: (message: string) => void;
-    /** The currently pending history item, if any. */
+    /** The currently pending history item, if any. （現在保留中の履歴項目。なければ値はない。） */
     pendingItem: HistoryItemWithoutId | null;
     /**
      * Sets a pending item in the history, which is useful for indicating
@@ -128,12 +143,15 @@ export interface CommandContext {
   // Session-specific data
   session: {
     stats: SessionStatsState;
-    /** A transient list of shell commands the user has approved for this session. */
+    /** A transient list of shell commands the user has approved for this session. （このセッションに限りユーザーが承認したシェルコマンドの一時的な一覧。） */
     sessionShellAllowlist: Set<string>;
     /** Reset session metrics and prompt counters for a fresh session. */
     startNewSession?: (sessionId: string) => void;
   };
   // Flag to indicate if an overwrite has been confirmed
+  //
+  // 日本語
+  // 上書きが確認済みかどうかを示すフラグ。
   overwriteConfirmed?: boolean;
   /** Abort signal for cancelling long-running slash command operations via ESC. */
   abortSignal?: AbortSignal;
@@ -155,7 +173,7 @@ export interface ToolActionReturn {
   restoreResponseBinding?: RestoreToolResponseBinding;
 }
 
-/** The return type for a command action that results in the app quitting. */
+/** The return type for a command action that results in the app quitting. （アプリの終了を要求するコマンドアクションの戻り値の型。） */
 export interface QuitActionReturn {
   type: 'quit';
   messages: HistoryItem[];
@@ -216,6 +234,9 @@ export interface StreamMessagesActionReturn {
 
 /**
  * The return type for a command action that needs to open a dialog.
+ *
+ * 日本語
+ * ダイアログを開くコマンドアクションの戻り値の型。
  */
 export interface OpenDialogActionReturn {
   type: 'dialog';
@@ -306,12 +327,15 @@ export interface SubmitPromptActionReturn {
 /**
  * The return type for a command action that needs to pause and request
  * confirmation for a set of shell commands before proceeding.
+ *
+ * 日本語
+ * 処理を一時停止して複数のシェルコマンドの確認を求め、回答後に続けるコマンドアクションの戻り値の型。
  */
 export interface ConfirmShellCommandsActionReturn {
   type: 'confirm_shell_commands';
-  /** The list of shell commands that require user confirmation. */
+  /** The list of shell commands that require user confirmation. （ユーザーの確認が必要なシェルコマンドの一覧。） */
   commandsToConfirm: string[];
-  /** The original invocation context to be re-run after confirmation. */
+  /** The original invocation context to be re-run after confirmation. （確認後に再実行する元の呼び出しコンテキスト。） */
   originalInvocation: {
     raw: string;
   };
@@ -319,9 +343,9 @@ export interface ConfirmShellCommandsActionReturn {
 
 export interface ConfirmActionReturn {
   type: 'confirm_action';
-  /** The React node to display as the confirmation prompt. */
+  /** The React node to display as the confirmation prompt. （確認プロンプトとして表示する React ノード。） */
   prompt: ReactNode;
-  /** The original invocation context to be re-run after confirmation. */
+  /** The original invocation context to be re-run after confirmation. （確認後に再実行する元の呼び出しコンテキスト。） */
   originalInvocation: {
     raw: string;
   };
@@ -388,6 +412,9 @@ export interface CommandCompletionItem {
 }
 
 // The standardized contract for any command in the system.
+//
+// 日本語
+// システム内のすべてのコマンドに共通するインターフェース。
 export interface SlashCommand {
   name: string;
   altNames?: string[];
@@ -520,9 +547,12 @@ export interface SlashCommand {
   };
 
   // The action to run. Optional for parent commands that only group sub-commands.
+  //
+  // 日本語
+  // 実行するアクション。サブコマンドをまとめるだけの親コマンドでは省略できる。
   action?: (
     context: CommandContext,
-    args: string, // TODO: Remove args. CommandContext now contains the complete invocation.
+    args: string, // TODO: Remove args. CommandContext now contains the complete invocation.（呼び出し情報の全体が CommandContext に入ったため、別引数の args は今後削除する。）
   ) =>
     | void
     | SlashCommandActionReturn

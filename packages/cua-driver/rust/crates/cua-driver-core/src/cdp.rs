@@ -11,6 +11,13 @@
 //!  2. Reuse or connect the selected page WebSocket through `CdpPool`.
 //!  3. Send Runtime.evaluate with userGesture=true.
 //!  4. Let the shared demultiplexer match the response without losing events.
+//!
+//! プラットフォーム共通の CDP（Chrome DevTools Protocol）ヘルパー。
+//!
+//! 共通の `page` ツールで、従来と互換性のある `Runtime.evaluate` を提供する。
+//! HTTP によるターゲットの検出と、先頭のページまたは URL のヒントに基づく選択は、
+//! 公開済みの従来動作を維持する。WebSocket 呼び出しには、ブラウザー専用ツールと同じ、
+//! イベントに対応した [`crate::browser::cdp_ws::CdpConnection`] の接続プールを使う。
 
 use serde_json::Value;
 use std::sync::OnceLock;
@@ -28,6 +35,10 @@ fn legacy_pool() -> &'static CdpPool {
 /// Returns the formatted result (or `exception: ...` if the evaluated code
 /// raised). Caller is responsible for prefixing the human-readable label
 /// (e.g. `"cdp.runtime.evaluate.user_gesture: ..."`).
+///
+/// 整形した結果を返す。評価したコードが例外を送出した場合は `exception: ...` を
+/// 返す。`"cdp.runtime.evaluate.user_gesture: ..."` など、
+/// 人が読めるラベルを先頭に付けるのは呼び出し元の責任。
 pub async fn evaluate(port: u16, expression: &str, await_promise: bool) -> anyhow::Result<String> {
     evaluate_targeted(port, expression, await_promise, None).await
 }
@@ -35,6 +46,9 @@ pub async fn evaluate(port: u16, expression: &str, await_promise: bool) -> anyho
 /// Evaluate `expression` in the unique page whose URL contains
 /// `target_url_contains`. When no hint is supplied, preserves the legacy
 /// first-page behavior.
+///
+/// URL に `target_url_contains` を含むページが一つに絞れる場合は、そこで
+/// `expression` を評価する。ヒントがなければ、最初のページを使う従来の動作を保つ。
 pub async fn evaluate_targeted(
     port: u16,
     expression: &str,
@@ -46,6 +60,7 @@ pub async fn evaluate_targeted(
 }
 
 // ── High-level evaluate ───────────────────────────────────────────────────
+// ── 上位の評価処理 ──
 
 async fn cdp_evaluate(
     port: u16,
@@ -55,6 +70,8 @@ async fn cdp_evaluate(
 ) -> anyhow::Result<Value> {
     // A listener can be reachable before Chromium publishes its first page
     // target. Bound both that readiness interval and the HTTP roundtrip.
+    // リスナーに接続できるようになっても、Chromium が最初のページターゲットをまだ公開し
+    // ていないことがある。準備完了を待つ時間と HTTP の往復時間の両方に上限を設ける。
     let pages = tokio::time::timeout(std::time::Duration::from_secs(10), cdp_wait_for_page(port))
         .await
         .map_err(|_| {
@@ -135,6 +152,7 @@ fn format_cdp_result(response: &Value) -> String {
 }
 
 // ── HTTP page discovery ───────────────────────────────────────────────────
+// ── HTTP によるページの検出 ──
 
 async fn cdp_wait_for_page(port: u16) -> anyhow::Result<Vec<Value>> {
     loop {
@@ -158,6 +176,10 @@ async fn cdp_list_pages(port: u16) -> anyhow::Result<Vec<Value>> {
     // forever. Parse Content-Length / Transfer-Encoding: chunked from the
     // response headers and read exactly that many body bytes, leaving the
     // socket open (it's torn down when we drop the stream).
+    // `Connection: close` が有効なら都合がよいが、Chromium の CDP HTTP サーバーは
+    // これを無視して接続を開いたままにするため、`read_to_end` はいつまでも戻らない。
+    // レスポンスヘッダーの Content-Length または Transfer-Encoding: chunked を読み取り、
+    // それに従って本文を必要な分だけ読む。ソケットは開いたままで、ストリームの破棄時に閉じる。
     let req = format!("GET /json HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
     stream.write_all(req.as_bytes()).await?;
 
@@ -208,6 +230,8 @@ async fn cdp_list_pages(port: u16) -> anyhow::Result<Vec<Value>> {
         // No Content-Length and not chunked — fall back to read-until-EOF.
         // Server will close eventually if it actually honoured our
         // Connection: close header.
+        // Content-Length がなくチャンク形式でもない場合は、EOF まで読み込む。
+        // Connection: close ヘッダーにサーバーが従っていれば、いずれ接続が閉じる。
         let mut buf = Vec::new();
         reader.read_to_end(&mut buf).await?;
         buf

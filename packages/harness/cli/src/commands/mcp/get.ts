@@ -7,6 +7,7 @@
 
 import chalk from 'chalk';
 // File for 'qwen mcp get' command
+// 'qwen mcp get' コマンドの実装。
 import type { McpCommandOptions } from './options.js';
 import { Command, Option } from '@commander-js/extra-typings';
 import {
@@ -23,6 +24,7 @@ import type { MergedSettings, SettingSource } from '../../config/settings.js';
 type Scope = 'user' | 'local' | 'project';
 
 // Search local first (personal overrides), then project (.mcp.json), then user.
+// まずローカルの個別指定を探し、次にプロジェクト（.mcp.json）、最後にユーザー設定を探す。
 const SEARCH_ORDER: readonly Scope[] = ['local', 'project', 'user'] as const;
 
 function scopeLabel(scope: Scope): string {
@@ -165,6 +167,8 @@ export async function resolveMcpServerForCommand(
 
   // Preserve scope lookup rather than selecting from the merged runtime view.
   // Project .mcp.json remains independent of settings source selection.
+  // マージ済みの実行時ビューから選ばず、従来どおりスコープごとに調べる。
+  // プロジェクトの .mcp.json は、設定の読み込み元の選択には依存しない。
   for (const candidate of options.scope
     ? [options.scope as Scope]
     : SEARCH_ORDER) {

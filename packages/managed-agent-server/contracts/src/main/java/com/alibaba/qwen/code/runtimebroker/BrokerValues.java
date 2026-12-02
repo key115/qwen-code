@@ -337,6 +337,12 @@ public final class BrokerValues {
      * Under the default parse an integer written with a non-zero exponent,
      * such as 40e-1, can arrive as a Double and is then rejected too. A
      * cursor is validated exactly but never narrowed to a long.
+     *
+     * 日本語
+     * 解析済みの JSON 数値が厳密に表す任意の大きさの整数を返す。該当しない場合は null。
+     * 40000000000000001E-16 や 65540S のように Double または Float では丸められ、
+     * Short または Byte では桁あふれで値が変わりうるため、いずれも受理しない。既定の解析では、40e-1 のようにゼロ以外の
+     * 指数で書いた整数も Double になることがあり、その場合も拒否する。カーソルの値は厳密に検証するが、long に狭めない。
      */
     public static BigDecimal exactInteger(Object value) {
         if (value instanceof Integer || value instanceof Long) {
@@ -355,6 +361,10 @@ public final class BrokerValues {
     /**
      * The exact long a parsed JSON integer denotes, or null: an
      * {@link #exactInteger(Object) exact integer} that fits in a long.
+     *
+     * 日本語
+     * 解析済みの JSON 整数が表す厳密な long 値。
+     * {@link #exactInteger(Object) exact integer} が long に収まらなければ null。
      */
     public static Long exactLong(Object value) {
         BigDecimal integer = exactInteger(value);
@@ -365,6 +375,9 @@ public final class BrokerValues {
             return integer.longValueExact();
         } catch (ArithmeticException exception) {
             // A value beyond a long is not an exact long.
+            //
+            // 日本語
+            // long の範囲を超える値は、long で厳密には表現できない。
             return null;
         }
     }
@@ -403,6 +416,12 @@ public final class BrokerValues {
         // count grows with the scale's magnitude on both sides: a scale
         // of -N persists as an N-digit integer literal that the same
         // codec then refuses to read back.
+        //
+        // 日本語
+        // JDBC コーデックは BigDecimal を指数なしの
+        // 形式で書き込むため、スケールが正負どちらに大きくなっても
+        // 桁数が増える。スケールが -N のときは N 桁の整数リテラルと
+        // して保存され、同じコーデックが読み戻す際に拒否しうる。
         if (value instanceof BigDecimal decimal
                 && (decimal.scale() > MAXIMUM_DECIMAL_SCALE
                         || decimal.scale() < -MAXIMUM_DECIMAL_SCALE)) {
@@ -412,6 +431,10 @@ public final class BrokerValues {
         }
         // Precision grows the plain form too, so the scale bound alone does
         // not keep a persisted literal inside the reader's digit budget.
+        //
+        // 日本語
+        // 精度が高い場合も指数なしの表記は長くなるため、スケールの制限だけでは
+        // 保存するリテラルが読み取り側の桁数上限に収まるとは限らない。
         if ((value instanceof BigDecimal decimal
                         && plainDigits(decimal) > MAXIMUM_NUMBER_DIGITS)
                 || (value instanceof BigInteger integer
@@ -423,6 +446,10 @@ public final class BrokerValues {
         }
         // Mutable Number subtypes (AtomicLong, adders) would alias caller
         // state into a record, so only immutable JSON scalars pass.
+        //
+        // 日本語
+        // AtomicLong や加算器などの変更可能な Number サブタイプを許すと、
+        // 呼び出し元の状態をレコードと共有してしまう。変更不能な JSON のスカラー値だけを許可する。
         if (value == null || value instanceof String || value instanceof Boolean
                 || value instanceof Byte || value instanceof Short
                 || value instanceof Integer || value instanceof Long
@@ -436,6 +463,11 @@ public final class BrokerValues {
     // Digits of the plain form: integer digits plus fraction digits, with a
     // leading zero when the magnitude is below one. Called once the scale
     // is known to be within ±MAXIMUM_DECIMAL_SCALE.
+    //
+    // 日本語
+    // 指数を使わない表記の桁数。整数部と小数部の桁数の合計で、
+    // 絶対値が 1 未満なら先頭のゼロを含める。スケールが
+    // ±MAXIMUM_DECIMAL_SCALE 以内と分かった後に呼び出す。
     private static long plainDigits(BigDecimal decimal) {
         long precision = decimal.precision();
         long scale = decimal.scale();
@@ -447,6 +479,12 @@ public final class BrokerValues {
     // numeric subtypes by magnitude (a written 1L can read back as Integer).
     // Identity comparison therefore canonicalizes numbers by value so a
     // round-tripped payload still matches the caller's own map.
+    //
+    // 日本語
+    // JSON の数値型は 1 つだが、永続化して読み戻すと Java の
+    // 数値サブタイプは値の大きさで決まる（1L が Integer と
+    // して返る場合など）。保存後に読み戻したペイロードと呼び出し元のマップを
+    // 同一視できるように、同一性を比較する際は数値を値に基づいて正規化する。
     public static boolean sameJsonMap(Map<String, Object> first,
             Map<String, Object> second) {
         if (first == second) {

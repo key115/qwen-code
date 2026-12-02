@@ -86,14 +86,14 @@ function approvalEvent(
   };
 }
 
-/** A fresh registry (or `r`) holding one registered run. */
+/** A fresh registry (or `r`) holding one registered run. （登録済みの実行が一件ある新しいレジストリ、または r です。） */
 function registered(
   runId: string,
   overrides?: Partial<WorkflowTaskRegistration>,
   r = new WorkflowRunRegistry(),
 ) {
   const entry = r.register(reg(runId, overrides));
-  /** Queues a dispatch; `label`, `cached` etc. only when given in `rest`. */
+  /** Queues a dispatch; `label`, `cached` etc. only when given in `rest`. （エージェントの実行をキューに入れます。label や cached などは rest に含まれる場合だけ指定します。） */
   const queue = (
     id: string,
     prompt: string,
@@ -104,7 +104,7 @@ function registered(
   return { r, entry, queue };
 }
 
-/** registered(), with a status-change spy attached before registering. */
+/** registered(), with a status-change spy attached before registering. （registered() の登録前に、状態変更を記録するスパイを取り付けます。） */
 function watched(runId: string) {
   const r = new WorkflowRunRegistry();
   const onStatusChange = vi.fn();
@@ -115,6 +115,9 @@ function watched(runId: string) {
 /**
  * A registered run whose approvals bridge from `emitter`. `channel: false`
  * leaves it without a host approval channel.
+ *
+ * 日本語
+ * emitter から承認要求を仲介する登録済みの実行です。channel: false なら、ホストに承認を求める経路がありません。
  */
 function bridged(
   runId: string,
@@ -128,12 +131,16 @@ function bridged(
   if (channel) {
     // A host that can answer: the badge callback alone is display-only and
     // no longer qualifies as a parking channel.
+    //
+    // 日本語
+    // 承認を返せるホストです。バッジを更新するコールバックだけでは表示にしか使えず、
+    // 承認を保留して応答を待つための経路にはなりません。
     r.setApprovalChangeCallback(() => {});
     r.setApprovalRequestCallback(() => {});
   }
   const emitter = new AgentEventEmitter();
   const cleanup = r.bridgeApprovalEvents(runId, emitter);
-  /** Emits approvalEvent(event) on `on` and returns it. */
+  /** Emits approvalEvent(event) on `on` and returns it. （on で approvalEvent(event) を通知し、そのイベントを返します。） */
   const emit = (event?: Partial<AgentApprovalRequestEvent>, on = emitter) => {
     const request = approvalEvent(event);
     on.emit(AgentEventType.TOOL_WAITING_APPROVAL, request);
@@ -147,7 +154,7 @@ function bridged(
   return { r, entry, emitter, cleanup, emit, resolve, pending };
 }
 
-/** Waits until each responder was rejected with a bare Cancel. */
+/** Waits until each responder was rejected with a bare Cancel. （全ての応答処理が、ラップされていない Cancel で拒否されるまで待ちます。） */
 function expectCancelled(...responds: unknown[]) {
   return vi.waitFor(() => {
     for (const respond of responds) {
@@ -156,14 +163,14 @@ function expectCancelled(...responds: unknown[]) {
   });
 }
 
-/** The parked approval of approvalEvent()'s default source, emitted at `at`. */
+/** The parked approval of approvalEvent()'s default source, emitted at `at`. （approvalEvent() の既定の発生元から at に通知し、保留した承認要求です。） */
 const parkedAt = (at: number) => ({
   subagentId: 'workflow-agent-a',
   callId: 'call-1',
   at,
 });
 
-/** Recorded workflow event `event-<n>`: exactly id, type, at and `rest`. */
+/** Recorded workflow event `event-<n>`: exactly id, type, at and `rest`. （記録済みのワークフローイベント event-<n> です。id、type、at、および rest だけを持ちます。） */
 const ev = (n: number, type: string, at: number, rest: object = {}) => ({
   id: `event-${n}`,
   type,
@@ -171,19 +178,19 @@ const ev = (n: number, type: string, at: number, rest: object = {}) => ({
   ...rest,
 });
 
-/** A registry with a completion spy; `text(i)` is call i's model text. */
+/** A registry with a completion spy; `text(i)` is call i's model text. （完了処理を記録するスパイ付きのレジストリです。text(i) は i 番目の呼び出しのモデルのテキストです。） */
 function withCompletion() {
   const r = new WorkflowRunRegistry();
   const completion = vi.fn();
   r.setCompletionCallback(completion);
   const text = (call = 0) => completion.mock.calls[call][1] as string;
-  /** Registers a backgrounded run on this registry. */
+  /** Registers a backgrounded run on this registry. （このレジストリにバックグラウンド実行を登録します。） */
   const bg = (runId: string, overrides?: Partial<WorkflowTaskRegistration>) =>
     r.register(reg(runId, { isBackgrounded: true, ...overrides }));
   return { r, completion, text, bg };
 }
 
-/** withCompletion() plus one backgrounded run (`entry`, `queue`). */
+/** withCompletion() plus one backgrounded run (`entry`, `queue`). （withCompletion() に、バックグラウンド実行一件（entry と queue）を加えます。） */
 function background(
   runId: string,
   overrides: Partial<WorkflowTaskRegistration> = {},
@@ -193,7 +200,7 @@ function background(
   return { ...c, ...run };
 }
 
-/** A run handle; `pausable` adds pause/resume spies that succeed. */
+/** A run handle; `pausable` adds pause/resume spies that succeed. （実行ハンドルです。pausable を指定すると、成功する一時停止と再開のスパイを加えます。） */
 const fakeHandle = (runId: string, pausable = false) =>
   ({
     runId,
@@ -436,6 +443,10 @@ describe('WorkflowRunRegistry', () => {
   it('fails closed when only a badge (approval-change) callback is registered', async () => {
     // The shape the interactive TUI had: an approval-change consumer that
     // repaints "needs approval" but cannot answer the request.
+    //
+    // 日本語
+    // 対話型 TUI が従来使っていた形です。承認状態の変更を受け取り、
+    // 承認が必要と再表示しますが、要求には応答できません。
     const { r, entry } = registered('wf_badge_only_host');
     r.setApprovalChangeCallback(() => {});
     const emitter = new AgentEventEmitter();
@@ -701,6 +712,10 @@ describe('WorkflowRunRegistry', () => {
 
     // The sync-throw arm cleans up inside parkPendingApproval and the bridge
     // rejects the responder directly, not via resolvePendingApproval.
+    //
+    // 日本語
+    // 同期的に例外を投げる分岐は parkPendingApproval 内で後片付けし、
+    // ブリッジが resolvePendingApproval を経由せず、応答処理を直接拒否します。
     await expectCancelled(respond);
     expect(pending()).toEqual([]);
     expect(
@@ -731,9 +746,15 @@ describe('WorkflowRunRegistry', () => {
     expect(entry.status).toBe('failed');
     expect(entry.error).toContain(target.approvalId);
     // fail() drains the still-pending sibling approval.
+    //
+    // 日本語
+    // fail() は、ほかに保留中の承認要求も処理して終了させます。
     expect(entry.pendingApprovals).toEqual([]);
     await expectCancelled(siblingRespond);
     // The run's controller is aborted via the handle fallback.
+    //
+    // 日本語
+    // ハンドルの代替経路で、実行のコントローラーを中断します。
     expect(abortController.signal.aborted).toBe(true);
   });
 
@@ -860,6 +881,10 @@ describe('WorkflowRunRegistry', () => {
 
   // A second start under a live id would run two copies of its agents against
   // one journal, so each refusal says what to do about the run that holds it.
+  //
+  // 日本語
+  // 実行中の ID で二回目の開始を許すと、同じジャーナルで二組のエージェントが動きます。
+  // このためどの拒否メッセージも、ID を保持する実行に対する対処を示します。
   it('says what to do about a run id that is still live', () => {
     const r = new WorkflowRunRegistry();
     const fresh = () => new AbortController();
@@ -938,6 +963,10 @@ describe('WorkflowRunRegistry', () => {
 
   // A start reserved before the controls went off would otherwise register
   // afterwards, hidden and uncancellable.
+  //
+  // 日本語
+  // 操作を無効にする前に予約した開始を、その後で登録してしまうと、
+  // 利用者から見えずキャンセルもできない状態になります。
   it('cancelBackgroundRuns aborts background starts that have not registered', () => {
     const r = new WorkflowRunRegistry();
     const background = new AbortController();
@@ -951,6 +980,9 @@ describe('WorkflowRunRegistry', () => {
     expect(background.signal.aborted).toBe(true);
     expect(foreground.signal.aborted).toBe(false);
     // The reservation stays the runner's to release, as after abortAll.
+    //
+    // 日本語
+    // abortAll の後と同様、予約を解除するのはランナーです。
     expect(r.isStarting('wf_bg_starting')).toBe(true);
     r.releaseStart('wf_bg_starting', background);
     r.releaseStart('wf_fg_starting', foreground);
@@ -981,6 +1013,11 @@ describe('WorkflowRunRegistry', () => {
     // Same contract as abortAll: the reservation stays until the runner's
     // start-failure path releases it, so a competing start cannot slip in
     // between the abort and that release.
+    //
+    // 日本語
+    // abortAll と同じ規則です。ランナーが開始失敗の経路で解除するまで予約が残るため、
+    // 中断とその予約の解除の間に、同じ ID の別の開始処理が
+    // 割り込むことはありません。
     expect(r.isStarting('wf_starting')).toBe(true);
     expect(() =>
       r.reserveStart('wf_starting', () => new AbortController()),
@@ -1005,7 +1042,7 @@ describe('WorkflowRunRegistry', () => {
   it('onPhaseStarted appends + sets currentPhase, dedupes consecutive', () => {
     const { r } = registered('wf_1');
     r.onPhaseStarted('wf_1', 'Plan');
-    r.onPhaseStarted('wf_1', 'Plan'); // dedup
+    r.onPhaseStarted('wf_1', 'Plan'); // dedup（重複を除去します。）
     r.onPhaseStarted('wf_1', 'Build');
     const e = r.get('wf_1')!;
     expect(e.phases).toEqual(['Plan', 'Build']);
@@ -1202,6 +1239,11 @@ describe('WorkflowRunRegistry', () => {
       // R12 (doudouOUC): paused is still an ACTIVE registry state (duplicate
       // register throws, mutations land) but no longer a BLOCKING one — a
       // paused-and-forgotten run must not block /clear forever.
+      //
+      // 日本語
+      // R12（doudouOUC）。一時停止中もレジストリでは有効な実行として扱います。
+      // 二重登録は例外となり、状態は更新できますが、ほかの処理を止める状態ではありません。
+      // 一時停止したまま放置した実行が、/clear を無期限に妨げないようにします。
       expect(r.hasRunningEntries()).toBe(status !== 'paused');
       expect(() => r.register(reg(entry.runId))).toThrow(/already active/);
       r.onPhaseStarted(entry.runId, 'Active phase');
@@ -1257,16 +1299,25 @@ describe('WorkflowRunRegistry', () => {
     expect(entry.status).toBe('running');
 
     // Rejection: running -> paused (skipping pausing) is rejected
+    //
+    // 日本語
+    // running から pausing を飛ばして paused へ移る要求は拒否します。
     r.onDispatchStateChange('wf_guards', 'paused');
     expect(entry.status).toBe('running');
 
     // Valid cycle: running -> pausing -> paused -> running
+    //
+    // 日本語
+    // 正しい順序は running、pausing、paused、running です。
     r.onDispatchStateChange('wf_guards', 'pausing');
     expect(entry.status).toBe('pausing');
     r.onDispatchStateChange('wf_guards', 'paused');
     expect(entry.status).toBe('paused');
 
     // Rejection: paused -> pausing (backwards) is rejected
+    //
+    // 日本語
+    // paused から pausing に戻る要求は拒否します。
     r.onDispatchStateChange('wf_guards', 'pausing');
     expect(entry.status).toBe('paused');
 
@@ -1277,6 +1328,10 @@ describe('WorkflowRunRegistry', () => {
   it('fires statusChange once per accepted dispatch-state transition', () => {
     // useBackgroundTaskView re-pulls entries only via this callback, so every
     // accepted pause/resume transition must emit (and a rejected one must not).
+    //
+    // 日本語
+    // useBackgroundTaskView が項目を取り直すきっかけは、このコールバックだけです。
+    // 許可した一時停止や再開は毎回通知し、拒否した遷移は通知しません。
     const { r, entry } = registered('wf_emit', { isBackgrounded: true });
     const cb = vi.fn();
     r.setStatusChangeCallback(cb);
@@ -1288,6 +1343,9 @@ describe('WorkflowRunRegistry', () => {
 
     cb.mockClear();
     // running -> paused skips pausing — rejected, no emit.
+    //
+    // 日本語
+    // running から paused へは pausing を飛ばすため、拒否して通知しません。
     r.onDispatchStateChange(entry.runId, 'paused');
     expect(cb).not.toHaveBeenCalled();
     expect(entry.status).toBe('running');
@@ -1310,6 +1368,11 @@ describe('WorkflowRunRegistry', () => {
     // Dispatches in flight at cancel report tokens later in a `finally`;
     // onBudgetUpdated must follow them like onAgentCompleted does, or a
     // cancelled run's completed count and tokensSpent diverge.
+    //
+    // 日本語
+    // キャンセル時に実行中のエージェントは、その後で finally からトークン数を報告します。
+    // onAgentCompleted と同様に、onBudgetUpdated もこれに応じて更新しないと、
+    // キャンセル済みの実行で完了件数と tokensSpent が食い違います。
     const { r, entry } = registered('wf_budget_cancel', {
       isBackgrounded: true,
     });
@@ -1367,6 +1430,11 @@ describe('WorkflowRunRegistry', () => {
     // Live mirror: lines as emitted, including ones the sandbox tail later
     // reorders or never receives (nested appendLog merges notify nobody; the
     // overflow sentinel can be pushed without emission).
+    //
+    // 日本語
+    // 実行中の表示には、通知順に各行を反映します。サンドボックス側の末尾ログで
+    // 並べ替える行や、末尾ログに届かない行も含みます。入れ子の appendLog による結合は通知されず、
+    // 上限超過を示す行も通知せずに追加することがあります。
     r.onLogAppended(entry.runId, 'parent-1', 1_001);
     r.onLogAppended(entry.runId, 'nested-1', 1_002);
     r.onLogAppended(entry.runId, 'nested-2', 1_003);
@@ -1377,6 +1445,9 @@ describe('WorkflowRunRegistry', () => {
     ]);
 
     // Both persisted log projections must keep agreeing after settlement.
+    //
+    // 日本語
+    // 完了後も、永続化する二種類のログ表示の内容を一致させます。
     expect(entry.events.filter((event) => event.type === 'log')).toEqual(
       entry.recentLogs.map((message) =>
         expect.objectContaining({ type: 'log', message }),
@@ -1387,6 +1458,9 @@ describe('WorkflowRunRegistry', () => {
       '[workflow log truncated at 10000 lines]',
     ]);
     // Non-log events survive the resync.
+    //
+    // 日本語
+    // 再同期してもログ以外のイベントは残ります。
     expect(entry.events[0]).toMatchObject({ type: 'phase-started' });
   });
 
@@ -1406,6 +1480,9 @@ describe('WorkflowRunRegistry', () => {
     expect(logEvents[0]).toMatchObject({ type: 'log', message: 'line-51' });
     expect(logEvents[99]).toMatchObject({ type: 'log', message: 'line-150' });
     // Non-log events survive the log eviction window.
+    //
+    // 日本語
+    // ログの保持枠から古い項目を追い出しても、ログ以外のイベントは残ります。
     expect(entry.events[0]).toMatchObject({ type: 'phase-started' });
   });
 
@@ -1470,7 +1547,7 @@ describe('WorkflowRunRegistry', () => {
     expect(e.status).toBe('completed');
     expect(e.error).toBeUndefined();
     expect(e.endTime).toBe(2_000);
-    expect(e.phases).toEqual([]); // onPhaseStarted is gated by status
+    expect(e.phases).toEqual([]); // onPhaseStarted is gated by status（onPhaseStarted を処理するかどうかは状態で決まります。）
   });
 
   it('fail records the message and settles', () => {
@@ -1503,6 +1580,10 @@ describe('WorkflowRunRegistry', () => {
     expect(all).toHaveLength(MAX_RETAINED_TERMINAL_WORKFLOWS);
     // Oldest-by-endTime are evicted first; the surviving subset must be
     // the most recently-completed ones.
+    //
+    // 日本語
+    // endTime が古い項目から削除するため、
+    // 残るのは直近に完了した項目である必要があります。
     const ids = all.map((e) => e.runId);
     expect(ids).toContain(`wf_${MAX_RETAINED_TERMINAL_WORKFLOWS + 4}`);
     expect(ids).not.toContain('wf_0');
@@ -1543,6 +1624,10 @@ describe('WorkflowRunRegistry', () => {
 
     // Under the retention cap nothing is swept, so the release is not a
     // row-removing mutation and must stay silent.
+    //
+    // 日本語
+    // 保持上限を下回るので、何も削除しません。予約を解除しても行は減らないため、
+    // 通知は送信しません。
     expect(statusChange).not.toHaveBeenCalled();
     expect(r.get(held.runId)).toBe(held);
   });
@@ -1560,6 +1645,10 @@ describe('WorkflowRunRegistry', () => {
     });
     // complete() emits BEFORE it sweeps; without the trailing eviction emit a
     // consumer only sees the over-cap list and keeps the dropped row.
+    //
+    // 日本語
+    // complete() は整理処理の前に通知します。削除後の通知がなければ、
+    // 利用側は上限を超えた一覧だけを受け取り、削除した行を表示し続けます。
     r.register(reg('wf_overflow'));
     r.complete('wf_overflow', null, 9_000);
 
@@ -1598,6 +1687,9 @@ describe('WorkflowRunRegistry', () => {
     r.onAgentDispatched('wf_sc');
     r.complete('wf_sc', 'ok', 7_000);
     // 1 (register) + 1 (phase) + 1 (dispatched) + 1 (complete) = 4
+    //
+    // 日本語
+    // 登録 1 回、フェーズ 1 回、実行開始 1 回、完了 1 回で合計 4 回です。
     expect(cb).toHaveBeenCalledTimes(4);
   });
 
@@ -1611,6 +1703,9 @@ describe('WorkflowRunRegistry', () => {
   });
 
   // P-notif: terminal-completion notification callback.
+  //
+  // 日本語
+  // P-notif。終了時の通知コールバックです。
   it('notification callback fires on complete and fail, not on cancel', () => {
     const r = new WorkflowRunRegistry();
     const cb = vi.fn();
@@ -1627,6 +1722,9 @@ describe('WorkflowRunRegistry', () => {
     expect(cb.mock.calls[1][0].status).toBe('failed');
 
     // A user-initiated cancel is intentionally NOT notified.
+    //
+    // 日本語
+    // ユーザー自身がキャンセルした場合は、意図的に通知を送りません。
     r.register(reg('wf_cancelled'));
     r.cancel('wf_cancelled', 3_000);
     expect(cb).toHaveBeenCalledTimes(2);
@@ -1882,6 +1980,12 @@ describe('WorkflowRunRegistry', () => {
   // and tool result are gone, so it must carry the cost and the way back in.
   // A failure count does not say which agents are missing or why: that decides
   // between re-running the whole thing and re-running one prompt.
+  //
+  // 日本語
+  // バックグラウンド実行の通知は後のターンに届き、その時点ではハンドルと
+  // ツールの戻り値は残っていないため、通知には消費量と再開方法を含めます。
+  // 失敗件数だけでは、どのエージェントの結果がどの理由で欠けたか分かりません。
+  // その情報があれば、全体を実行し直すか、該当するプロンプトだけを再実行するか判断できます。
   it('names the agents that failed, with their errors', () => {
     const { r, entry, queue, text } = background('wf_failures');
     queue('d1', 'p', 1, { label: 'scout' });
@@ -1895,6 +1999,10 @@ describe('WorkflowRunRegistry', () => {
     expect(modelText).toContain('[scout] terminate mode: MAX_TURNS');
     // Element text is escaped: a label or error carrying markup must not be
     // able to close the tag it sits in.
+    //
+    // 日本語
+    // 要素内のテキストはエスケープします。ラベルやエラーにマークアップが含まれても、
+    // それを囲むタグを閉じることはできません。
     expect(modelText).toContain(
       '[audit &lt;core&gt;] model &lt;errored&gt; &amp; died',
     );
@@ -1931,6 +2039,10 @@ describe('WorkflowRunRegistry', () => {
 
   // "Why is it running that agent again?" is the first question a resume
   // raises, and the two answers call for different reactions.
+  //
+  // 日本語
+  // 再開時には、まず「なぜそのエージェントをもう一度実行するのか」が問題になります。
+  // 考えられる二つの理由によって、利用者が取る対応は変わります。
   it.each([
     [true, '[resume] re-running "scout": it failed in the previous run'],
     [
@@ -1951,6 +2063,10 @@ describe('WorkflowRunRegistry', () => {
     ).toHaveLength(1);
     // Settlement replaces the live mirror from the sandbox buffer. The
     // respawn line must therefore be present in that buffer too.
+    //
+    // 日本語
+    // 完了処理は、実行中に反映したログをサンドボックスのバッファで置き換えます。
+    // そのため、再起動を示す行はそのバッファにも必要です。
     r.setRecentLogs(entry.runId, [expected]);
 
     expect(r.get(entry.runId)?.agentsRespawned).toBe(1);
@@ -1974,6 +2090,11 @@ describe('WorkflowRunRegistry', () => {
   // A backgrounded run has nothing but this notification: the trailer that
   // carries the hint on a foreground failure never reaches it. The tool decides
   // whether the script is one the model authored; the registry only relays.
+  //
+  // 日本語
+  // バックグラウンド実行で受け取るのは、この通知だけです。
+  // フォアグラウンドで失敗した際に末尾の表示が伝えるヒントは届きません。
+  // スクリプトをモデルが書いたかどうかはツールが判断し、レジストリはその情報を中継します。
   it('carries the authoring hint on a failed background run', () => {
     const hint =
       'hint: Load the `workflow-authoring` skill for the script reference if you have not, fix the script, and retry.';
@@ -2059,6 +2180,11 @@ describe('WorkflowRunRegistry', () => {
   // A qualified run name only comes from the extension tier; the advice must
   // not call a third-party file the user's saved workflow, and must name a
   // destination the next extension update will not overwrite.
+  //
+  // 日本語
+  // 修飾付きの名前が付くのは拡張機能で定義したワークフローだけです。
+  // 案内は第三者のファイルをユーザーの保存済みワークフローと呼ばず、
+  // 次回の拡張機能の更新で上書きされない保存先を示します。
   it('names an extension workflow in the recovery and diagnostics advice', () => {
     const { r, text, bg } = withCompletion();
     const failed = bg('wf_ext_fail', {
@@ -2089,6 +2215,11 @@ describe('WorkflowRunRegistry', () => {
   // In a name-only session the model may not pass a script path, so the
   // notification must not offer one: a run resumes by the name the runner
   // verified, and any other run is only its starter's to retry.
+  //
+  // 日本語
+  // 名前だけを許可するセッションではモデルがスクリプトのパスを渡せないので、通知もパスを案内してはいけません。
+  // ランナーが検証した名前で再開します。
+  // 検証済みの名前がない実行を再試行できるのは、起動した側だけです。
   it('resumes by the verified name in a name-only session, and says who can retry the rest', () => {
     const { r, text, bg } = withCompletion();
     r.setNameOnly(true);
@@ -2108,6 +2239,10 @@ describe('WorkflowRunRegistry', () => {
 
     // A name without a verified resume name — one recorded from a path that
     // a lookup would not lead back to — is not offered.
+    //
+    // 日本語
+    // 再開用に検証済みの名前がない場合は、名前を案内しません。
+    // たとえばパスを基に記録した名前を検索しても、元のスクリプトに戻れない場合です。
     const shadowed = bg('wf_shadowed', {
       workflowName: 'audit',
       scriptPath: '/home/u/.qwen/workflows/audit.js',
@@ -2134,6 +2269,9 @@ describe('WorkflowRunRegistry', () => {
   });
 
   // Outside the lock a verified name changes nothing: the call names the path.
+  //
+  // 日本語
+  // パスの利用制限がなければ、名前の検証にかかわらず、呼び出しにはパスを指定します。
   it('ignores the resume name outside a name-only session', () => {
     const { r, entry, text } = background('wf_unlocked', {
       workflowName: 'audit',
@@ -2151,6 +2289,11 @@ describe('WorkflowRunRegistry', () => {
   // An unpersisted inline script (no storage, symlinked root) leaves nothing to
   // resume from, and a run with no journal nothing to read: the notification
   // then names neither rather than a path that is not there.
+  //
+  // 日本語
+  // ストレージがない場合やルートがシンボリックリンクの場合は、インラインスクリプトが保存されず、
+  // 再開元がありません。ジャーナルを持たない実行も読み戻し先がありません。
+  // 通知では、存在しないパスはどちらも案内しません。
   it('omits the recovery block when the run has no script or journal on disk', () => {
     const { r, text } = background('wf_bare');
     r.fail('wf_bare', 'boom', 2_000);
@@ -2163,6 +2306,10 @@ describe('WorkflowRunRegistry', () => {
 
   // A resume replays the run's journal. A run that wrote none is told so, in
   // place of a call the runner would refuse.
+  //
+  // 日本語
+  // 再開は実行のジャーナルを再生します。ジャーナルを書かなかった実行には、そのことを伝えます。
+  // ランナーが拒否する呼び出しは案内しません。
   it('offers no resume call for a run that wrote no journal', () => {
     const { r, text, bg } = background('wf_nojournal', {
       scriptPath: '/runtime/workflows/generated/inline/wf_nojournal.js',
@@ -2184,6 +2331,10 @@ describe('WorkflowRunRegistry', () => {
 
   // Args that cannot be pasted back are NAMED, never truncated: half a JSON
   // literal in a resume call is a call that fails to parse.
+  //
+  // 日本語
+  // そのまま貼り直せない引数については、途中で切らず、必要な引数の名前を示します。
+  // JSON リテラルが途中までしかない再開呼び出しは、構文解析に失敗します。
   it('names oversized args instead of truncating the resume call', () => {
     const { r, text } = background('wf_bigargs', {
       scriptPath: '/runtime/workflows/generated/inline/wf_bigargs.js',
@@ -2287,6 +2438,10 @@ describe('WorkflowRunRegistry', () => {
 
   // Mirrors the monitor case: in a daemon/ACP session the invocation store and
   // `promptIdContext` hold different ids, and the consumer matches the former.
+  //
+  // 日本語
+  // モニターの場合と同様に、デーモンや ACP のセッションでは、呼び出しストアと
+  // promptIdContext が異なる ID を持ちます。受け手は前者で照合します。
   it('prefers the invocation-context turn over the prompt-id context', () => {
     const { r, completion, bg } = withCompletion();
     const entry = promptIdContext.run('local-turn', () =>
@@ -2319,6 +2474,10 @@ describe('WorkflowRunRegistry', () => {
 
   // A channel session's completion and approvals go back to the chat that
   // launched the run, so the entry keeps the origin it registered under.
+  //
+  // 日本語
+  // チャネルのセッションでは、完了通知と承認要求を実行を起動したチャットに返します。
+  // そのため、項目には登録時の発信元を保持します。
   it('records the channel launch origin of the registering turn', () => {
     const origin = {
       channelName: 'dingtalk',
@@ -2340,6 +2499,10 @@ describe('WorkflowRunRegistry', () => {
 
   // The originator decides who may vote on the run's approvals, so it is
   // taken only from the invocation of the turn the run is attributed to.
+  //
+  // 日本語
+  // ワークフローの承認に誰が投票できるかは発信元で決まるため、
+  // そのワークフローにひも付くターンの呼び出し情報からだけ取得します。
   it('takes no originator from an invocation of another turn', () => {
     const entry = runWithInvocationContext(
       {
@@ -2370,6 +2533,13 @@ describe('WorkflowRunRegistry', () => {
   // status !== 'running' guard dropped those logs, leaving the dialog's Logs
   // section empty. Ctrl+C (aborted before the dialog touches the registry) is
   // unchanged, and logs after 'completed'/'failed' are still rejected.
+  //
+  // 日本語
+  // P4 のレビュー第 7 ラウンド（wenshao）。ダイアログでキャンセルすると、状態を同期的に 'cancelled' にします。
+  // その後、中断したツールの catch が setRecentLogs を呼びます。
+  // 以前は status !== 'running' の条件でこれらのログを捨て、
+  // ダイアログの Logs 欄が空になりました。Ctrl+C はダイアログがレジストリを操作する前に中断される経路で、
+  // 挙動は変わりません。'completed' や 'failed' の後のログも引き続き拒否します。
   it('setRecentLogs after a cancel transition still writes (dialog-initiated)', () => {
     const { r } = registered('wf_late_logs');
     r.cancel('wf_late_logs', 5_000);
@@ -2394,6 +2564,11 @@ describe('WorkflowRunRegistry', () => {
   // P4 Round 7 (wenshao): reset() and abortAll() match the agent, shell and
   // monitor registries. Without them /clear and session-resume leak stale
   // rows into the pill, dialog and /workflows, and in-flight runs keep going.
+  //
+  // 日本語
+  // P4 のレビュー第 7 ラウンド（wenshao）。reset() と abortAll() は、エージェント、シェル、
+  // モニターのレジストリと同じ動作にそろえます。これらがなければ、/clear やセッションの再開後に
+  // 古い行がステータス表示、ダイアログ、/workflows に残り、実行中の処理も続いてしまいます。
   it('reset() drops every entry without aborting controllers', () => {
     const r = new WorkflowRunRegistry();
     const ac1 = new AbortController();
@@ -2405,6 +2580,10 @@ describe('WorkflowRunRegistry', () => {
     expect(r.list()).toEqual([]);
     // Like the shell registry's reset(): drop in-memory entries only;
     // abortAll() is the controller-aborting path.
+    //
+    // 日本語
+    // シェルのレジストリの reset() と同様に、メモリ上の項目だけを消します。
+    // コントローラーを中断するのは abortAll() です。
     expect(ac1.signal.aborted).toBe(false);
   });
 
@@ -2428,6 +2607,10 @@ describe('WorkflowRunRegistry', () => {
     expect(acPaused.signal.aborted).toBe(true);
     // Already-terminal entry's controller is NOT re-aborted (no-op for
     // settled entries).
+    //
+    // 日本語
+    // すでに終了状態の項目のコントローラーは、再度中断しません。
+    // 完了した項目に対しては何もしません。
     expect(acDone.signal.aborted).toBe(false);
     expect(r.get('wf_running')!.status).toBe('cancelled');
     expect(r.get('wf_pausing')!.status).toBe('cancelled');
@@ -2452,6 +2635,12 @@ describe('WorkflowRunRegistry', () => {
   // watchdog; counting it would let a forgotten run block /clear and session
   // switching forever. Mirrors BackgroundTaskRegistry.hasRunningTasks(), and
   // session-switch teardown cancels paused runs via abortAll() instead.
+  //
+  // 日本語
+  // R12（doudouOUC）。一時停止した実行は、進行中の処理がすべて終わり、監視タイマーも停止しています。
+  // これを処理中と数えると、放置された実行が /clear やセッションの
+  // 切り替えを無期限に妨げます。BackgroundTaskRegistry.hasRunningTasks() と同じ判定を使い、
+  // セッション切り替え時の後片付けでは abortAll() で一時停止中の実行をキャンセルします。
   it('hasRunningEntries() does not block on a paused run', () => {
     const r = new WorkflowRunRegistry();
     expect(r.hasRunningEntries()).toBe(false);
@@ -2460,6 +2649,9 @@ describe('WorkflowRunRegistry', () => {
     r.onDispatchStateChange('wf_1', 'paused');
     expect(r.hasRunningEntries()).toBe(false);
     // Resume re-arms the block; terminal settles it again.
+    //
+    // 日本語
+    // 再開すると再びブロックし、終了状態になると解除します。
     r.onDispatchStateChange('wf_1', 'running');
     expect(r.hasRunningEntries()).toBe(true);
     r.complete('wf_1', null, 1_000);
@@ -2467,6 +2659,9 @@ describe('WorkflowRunRegistry', () => {
   });
 
   // ── P5: budget + warning latch ─────────────────────────────────────
+  //
+  // 日本語
+  // P5。予算と一度だけの警告
 
   it('P5: register initializes tokensSpent=0, tokenBudgetTotal=null, perPhaseTokens=Map', () => {
     const { entry } = registered('wf_1');
@@ -2492,10 +2687,10 @@ describe('WorkflowRunRegistry', () => {
   it('P5: onBudgetUpdated attributes delta to the entry currentPhase', () => {
     const { r } = registered('wf_1');
     r.onPhaseStarted('wf_1', 'Find');
-    r.onBudgetUpdated('wf_1', 200, 1000); // +200 → Find
-    r.onBudgetUpdated('wf_1', 350, 1000); // +150 → Find
+    r.onBudgetUpdated('wf_1', 200, 1000); // +200 → Find（Find フェーズに 200 を加えます。）
+    r.onBudgetUpdated('wf_1', 350, 1000); // +150 → Find（Find フェーズに 150 を加えます。）
     r.onPhaseStarted('wf_1', 'Verify');
-    r.onBudgetUpdated('wf_1', 500, 1000); // +150 → Verify
+    r.onBudgetUpdated('wf_1', 500, 1000); // +150 → Verify（Verify フェーズに 150 を加えます。）
     const e = r.get('wf_1')!;
     expect(e.tokensSpent).toBe(500);
     expect(e.perPhaseTokens.get('Find')).toBe(350);
@@ -2504,7 +2699,7 @@ describe('WorkflowRunRegistry', () => {
 
   it('P5: onBudgetUpdated attributes to the null sentinel before first phase()', () => {
     const { r } = registered('wf_1');
-    r.onBudgetUpdated('wf_1', 100, null); // no phase yet
+    r.onBudgetUpdated('wf_1', 100, null); // no phase yet（まだフェーズがありません。）
     const e = r.get('wf_1')!;
     expect(e.perPhaseTokens.get(null)).toBe(100);
   });
@@ -2512,6 +2707,9 @@ describe('WorkflowRunRegistry', () => {
   it('P5: onBudgetUpdated is a no-op on missing entries', () => {
     const r = new WorkflowRunRegistry();
     // Missing entry — no throw.
+    //
+    // 日本語
+    // 対応する項目がなくても、例外は投げません。
     r.onBudgetUpdated('wf_unknown', 100, 1000);
   });
 
@@ -2521,6 +2719,11 @@ describe('WorkflowRunRegistry', () => {
       // The runner's `finally` aborts after EVERY settlement, so in-flight
       // dispatches drain after completed/failed just as after cancelled; the
       // counters must follow or fire-and-forget runs freeze at 1/2 agents.
+      //
+      // 日本語
+      // ランナーの finally は、どの終了状態でも中断します。
+      // 完了や失敗の後も、キャンセルの後と同じように進行中の処理が終わります。
+      // カウンターも追従しなければ、結果を待たない実行の表示が 1/2 件のまま止まります。
       const { r, entry } = registered('wf_drain', { isBackgrounded: true });
 
       r.onAgentDispatched(entry.runId);
@@ -2537,6 +2740,9 @@ describe('WorkflowRunRegistry', () => {
       expect(entry.tokensSpent).toBe(350);
 
       // The cap still holds after settlement.
+      //
+      // 日本語
+      // 完了後も上限の値が保持されます。
       r.onAgentCompleted(entry.runId);
       expect(entry.agentsCompleted).toBe(2);
     },
@@ -2547,11 +2753,17 @@ describe('WorkflowRunRegistry', () => {
     // `WorkflowBudgetImpl.recordSpent` only adds positive deltas, so spent is
     // monotonic. A backwards/zero call means a buggy caller: no-op (no emit,
     // no mutation) rather than overwriting the tracker with a stale value.
+    //
+    // 日本語
+    // R1 の指摘 8。budgetUpdated はすべての実行後に通知されますが、
+    // WorkflowBudgetImpl.recordSpent は正の差分しか加えないので、使用量は減りません。
+    // 差分が負またはゼロなら、呼び出し元の誤りとみなし、状態を変えず通知もしません。
+    // 古い値で記録を上書きすることを防ぎます。
     const { r } = registered('wf_1');
     r.onPhaseStarted('wf_1', 'A');
     r.onBudgetUpdated('wf_1', 100, 1000);
-    r.onBudgetUpdated('wf_1', 100, 1000); // same total → delta 0 → no-op
-    r.onBudgetUpdated('wf_1', 50, 1000); // backwards → no-op
+    r.onBudgetUpdated('wf_1', 100, 1000); // same total → delta 0 → no-op（合計が同じなら差分は 0 なので、何もしません。）
+    r.onBudgetUpdated('wf_1', 50, 1000); // backwards → no-op（値が減る場合も、何もしません。）
     const e = r.get('wf_1')!;
     expect(e.tokensSpent).toBe(100);
     expect(e.perPhaseTokens.get('A')).toBe(100);
@@ -2559,12 +2771,15 @@ describe('WorkflowRunRegistry', () => {
 
   it('P5 R1 #8: onBudgetUpdated does NOT emit statusChange on no-op deltas', () => {
     const { r, onStatusChange: cb } = watched('wf_1');
-    r.onBudgetUpdated('wf_1', 100, 1000); // first delta → emits
+    r.onBudgetUpdated('wf_1', 100, 1000); // first delta → emits（最初の差分では通知します。）
     cb.mockClear();
-    r.onBudgetUpdated('wf_1', 100, 1000); // delta = 0, total unchanged → skip
-    r.onBudgetUpdated('wf_1', 100, 1000); // same again → still skip
+    r.onBudgetUpdated('wf_1', 100, 1000); // delta = 0, total unchanged → skip（差分が 0 で合計が変わらないので、通知しません。）
+    r.onBudgetUpdated('wf_1', 100, 1000); // same again → still skip（同じ値が続いても、引き続き通知しません。）
     expect(cb).not.toHaveBeenCalled();
     // But a cap change (rare; defensive) still emits even at no spend delta.
+    //
+    // 日本語
+    // まれなケースへの備えとして、上限が変われば使用量の差分がなくても通知します。
     r.onBudgetUpdated('wf_1', 100, 2000);
     expect(cb).toHaveBeenCalledTimes(1);
   });
@@ -2585,7 +2800,7 @@ describe('WorkflowRunRegistry', () => {
 
   it('P5: shouldShowUsageWarning latch survives reset() (per-session, not per-clear)', () => {
     const r = new WorkflowRunRegistry();
-    r.shouldShowUsageWarning(); // flips to true
+    r.shouldShowUsageWarning(); // flips to true（true に切り替わります。）
     r.register(reg('wf_1'));
     r.reset();
     expect(r.shouldShowUsageWarning()).toBe(false);
@@ -2596,6 +2811,11 @@ describe('workflow status guards', () => {
   // The terminal guard is an explicit positive match, not the negation of
   // the active whitelist — a status later added to WorkflowStatus must not
   // silently classify as terminal and flow into WorkflowSnapshot.status.
+  //
+  // 日本語
+  // 終了状態は、有効な状態の一覧の補集合ではなく、明示的に列挙して判定します。
+  // WorkflowStatus に後から加えた値を自動で終了状態に分類して
+  // WorkflowSnapshot.status に渡すことを防ぎます。
   it.each<WorkflowStatus>(['completed', 'failed', 'cancelled'])(
     'classifies %s as terminal',
     (status) => {
@@ -2616,6 +2836,11 @@ describe('workflow status guards', () => {
 // The registry keeps the first large-run warning and nothing after it: the flag
 // tells the user a run grew past what was expected, once, while it can still
 // be stopped.
+//
+// 日本語
+// レジストリには、規模が大きくなったことを示す最初の警告だけを保持します。
+// 想定以上に規模が膨らんだことを、ユーザーがまだ実行を止められる間に
+// 一度だけ知らせます。
 describe('WorkflowRunRegistry.onSizeWarning', () => {
   const warning = {
     axis: 'agents' as const,
@@ -2768,6 +2993,9 @@ describe('workflow completion result projection', () => {
 
   it('keeps an emoji whole at the display line boundary', () => {
     // The two pairs straddle the marker-aware cut and the raw 4,096-unit cut.
+    //
+    // 日本語
+    // 二つずつの入力で、境界マーカーを考慮した切り詰めと、単純に 4,096 単位で切る場合の境界をそれぞれまたぎます。
     const { display } = completionFor(
       'x'.repeat(4_074) + '🙂' + 'y'.repeat(11) + '🙂tail',
     );

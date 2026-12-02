@@ -21,6 +21,13 @@
  * registers the command on every start; the MCP SDK and zod load from
  * `session-send-mcp-server.ts` only when the command runs.
  */
+// 非公開の qwen agents session-send-mcp --url <endpoint> は、デーモンがセッションエージェントのプログラムに実行単位で渡す標準入出力 MCP サーバー。
+// Claude Code には --mcp-config、Codex には -c mcp_servers.* で渡す。
+// 唯一のツール session_send は、QWEN_SESSION_SEND_TOKEN の実行ごとの Bearer トークンで専用エンドポイントを呼び、共有チャットに投稿する。
+// 標準出力は MCP の通信専用で、診断は標準エラーに出す。
+// デーモンがこのコマンドを起動すると cli.ts は通常の起動処理より先にここへ振り分ける。
+// Codex は最小限の環境で MCP サーバーを起動するため、設定やバナー、更新確認、HOME に依存する処理を介さない。
+// config.ts は毎回このコマンドを登録するので、MCP SDK と zod の読み込みは実行時まで遅らせ、session-send-mcp-server.ts が担当する。
 
 import type { Argv, CommandModule } from 'yargs';
 
@@ -29,15 +36,19 @@ export const SESSION_SEND_TOOL_NAME = 'session_send';
 const POST_TIMEOUT_MS = 30_000;
 
 // TODO(multi-agent): model-facing text — needs eval before release
+// モデルに提示する文面なので、リリース前に評価が必要。
 export const SESSION_SEND_DESCRIPTION =
   'Post a message into the shared conversation; mention @AgentName to ask another agent.';
 // TODO(multi-agent): model-facing text — needs eval before release
+// モデルに提示する文面なので、リリース前に評価が必要。
 export const SESSION_SEND_TEXT_DESCRIPTION = 'The message to post (Markdown).';
 
 /**
  * POSTs `text` to the daemon. Resolves with the tool's answer ("sent"),
  * rejects with a message the model can read.
  */
+// text をデーモンに POST する。
+// 成功するとツールの応答「sent」で解決し、失敗するとモデルが読めるメッセージを添えて拒否する。
 export async function postSessionSend(
   url: string,
   token: string | undefined,
@@ -66,6 +77,7 @@ export async function postSessionSend(
     if (message || code) detail = `${detail}: ${message ?? code}`;
   } catch {
     // Not JSON.
+    // JSON 形式ではない。
   }
   throw new Error(`Could not post the message (${detail}).`);
 }
@@ -97,6 +109,9 @@ export const sessionSendMcpCommand: CommandModule<object, SessionSendMcpArgs> =
  * `agents session-send-mcp`, for cli.ts's fast path. Undefined when absent,
  * empty, or given anything else (the daemon passes exactly this).
  */
+// cli.ts の高速起動経路用に、agents session-send-mcp に続く引数から --url <endpoint> または --url=<endpoint> を読む。
+// 省略、空の値、それ以外の書式なら undefined。
+// デーモンはこの書式だけを渡す。
 export function readSessionSendMcpUrl(
   argv: readonly string[],
 ): string | undefined {

@@ -32,6 +32,10 @@ vi.mock('node:crypto', () => ({
 vi.mock('../utils/jsonl-utils.js');
 // The transcript and its synthetic path are already mocked here; real archive
 // exclusion is covered by session-archive-write-fence.test.ts.
+//
+// 日本語
+// 会話記録とテスト用のパスは、ここですでにモックしています。
+// 実際のアーカイブを対象から外すことは session-archive-write-fence.test.ts で検証します。
 vi.mock('./session-archive-write-fence.js', () => ({
   acquireSessionArchiveWriteLock: vi.fn(async () => ({
     assertHeld: vi.fn(),
@@ -128,6 +132,9 @@ describe('ChatRecordingService - recordCustomTitle', () => {
     vi.spyOn(fs, 'existsSync').mockReturnValue(false);
 
     // writeLine is async; mockResolvedValue lets the writeChain settle on flush.
+    //
+    // 日本語
+    // writeLine は非同期です。mockResolvedValue を使うと、flush 時に writeChain が完了します。
     vi.mocked(jsonl.writeLine).mockResolvedValue(undefined);
     mockLease = {
       sessionId: 'test-session-id',
@@ -508,11 +515,23 @@ describe('ChatRecordingService - recordCustomTitle', () => {
       // custom_title append at EOF — keeping the title within the
       // 64KB tail window the picker scans even if no lifecycle event
       // (finalize) has fired.
+      //
+      // 日本語
+      // タイトルを書き込み、大きなメッセージの追記を続けて、
+      // 累積が 32 KB の閾値を超えるようにします。
+      // 閾値を超えた後に最初のタイトル以外のレコードを追記すると、
+      // ファイルの末尾に custom_title を再記録します。
+      // finalize などのライフサイクルイベントがまだ発生していなくても、
+      // タイトルをセッション選択画面が走査する末尾 64 KB に残せます。
       await chatRecordingService.recordCustomTitle('long-running-task');
       vi.mocked(jsonl.writeLine).mockClear();
 
       // Each user message carries ~2KB of text — 20 of them put well
       // over 32KB on the wire (counting the ~200B per-record envelope).
+      //
+      // 日本語
+      // ユーザーメッセージごとに約 2 KB のテキストがあるため、20 件の記録は
+      // 1 レコードあたり約 200 バイトの付帯情報も含めると 32 KB を大きく超えます。
       const bulkText = 'x'.repeat(2000);
       for (let i = 0; i < 20; i++) {
         chatRecordingService.recordUserMessage([{ text: bulkText }]);
@@ -528,6 +547,10 @@ describe('ChatRecordingService - recordCustomTitle', () => {
       expect(titleAppendsAfterClear.length).toBeGreaterThanOrEqual(1);
       // The re-anchored record must carry the same title + source as
       // the original — it's a copy, not a fresh rename.
+      //
+      // 日本語
+      // 再記録したレコードには、最初と同じタイトルと出所が必要です。
+      // 新しい名前変更ではなく、元のレコードの複製だからです。
       const reanchored = titleAppendsAfterClear[0][1] as ChatRecord;
       expect(reanchored.systemPayload).toEqual({
         customTitle: 'long-running-task',
@@ -569,6 +592,10 @@ describe('ChatRecordingService - recordCustomTitle', () => {
     it('does not re-anchor when no title has been set', async () => {
       // The counter only matters when there's a title to keep alive;
       // sessions that never set one shouldn't pay for spurious writes.
+      //
+      // 日本語
+      // カウンターが必要なのは、末尾に残すタイトルがある場合だけです。
+      // タイトルを一度も設定していないセッションで余分な書き込みをしてはいけません。
       const bulkText = 'x'.repeat(2000);
       for (let i = 0; i < 30; i++) {
         chatRecordingService.recordUserMessage([{ text: bulkText }]);
@@ -593,6 +620,16 @@ describe('ChatRecordingService - recordCustomTitle', () => {
       // `customTitle` alone, never a hardcoded `'manual'`. Otherwise
       // resuming a legacy session on a current build would silently
       // reclassify it the first time the threshold fires.
+      //
+      // 日本語
+      // セッション選択画面がタイトルを淡色で表示するかは、保存した titleSource によって決まります。
+      // このフィールドが導入される前の custom_title レコードには、
+      // 出所がありません。その場合、getSessionTitleInfo は
+      // source: undefined を返します。
+      // ライターがタイトルを再記録するときも、この形に合わせて
+      // customTitle だけを出力し、固定の 'manual' を付けてはいけません。
+      // 付けると現行版で以前のセッションを再開したとき、最初に閾値を超えた時点で
+      // タイトルの出所が通知なしに再分類されます。
       vi.mocked(mockConfig.getResumedSessionData).mockReturnValue({
         ...resumedSessionWithTitle('legacy-title'),
       });
@@ -629,6 +666,11 @@ describe('ChatRecordingService - recordCustomTitle', () => {
       // Key must be ABSENT, not present-and-undefined — JSON.stringify
       // would still serialize an explicit `undefined` away, but the
       // record-shape contract is "no key when no source", so pin it.
+      //
+      // 日本語
+      // キー自体が存在しないことを確認します。キーの値を明示的に undefined にしても、
+      // JSON.stringify は出力から省きますが、
+      // レコードの仕様は、出所がない場合はキーを持たないことです。
       expect(reanchored.systemPayload).toEqual({ customTitle: 'legacy-title' });
       expect(
         Object.prototype.hasOwnProperty.call(
@@ -649,6 +691,18 @@ describe('ChatRecordingService - recordCustomTitle', () => {
       // Twelve 1500-char CJK messages ≈ 21K UTF-16 units (under threshold)
       // but ≈ 57K UTF-8 bytes (over). Anchor fires only when the counter
       // measures bytes, not chars.
+      //
+      // 日本語
+      // このテストで使う CJK 文字は UTF-16 の 1 コード単位、UTF-8 の 3 バイトです。
+      // jsonl.writeLine は UTF-8 で出力するため、レコードごとの
+      // String.length では複数バイトのペイロードを実際の約 3 分の 1 に見積もります。
+      // 文字数だけを数えると、32 KB の閾値に達したと判定するまでに
+      // 約 96 KB の CJK の内容がディスクに入り、タイトルが
+      // セッション選択画面の走査する末尾 64 KB から外れます。
+      //
+      // CJK 文字 1500 字のメッセージ 12 件では、UTF-16 で約 21K コード単位となり閾値未満ですが、
+      // UTF-8 では約 57 KB となり閾値を超えます。タイトルを再記録するのは、
+      // カウンターが文字数ではなくバイト数を測った場合だけです。
       await chatRecordingService.recordCustomTitle('cjk-session');
       vi.mocked(jsonl.writeLine).mockClear();
 
@@ -675,6 +729,15 @@ describe('ChatRecordingService - recordCustomTitle', () => {
       // system. Resetting on failure trades one missed anchor for
       // bounded recovery; finalize() will re-emit on the next lifecycle
       // event.
+      //
+      // 日本語
+      // ディスク容量不足や権限の取り消しで reanchorTitle が失敗したときに、
+      // バイト数のカウンターを閾値のままにすると、それ以降は
+      // appendRecord を呼ぶたびに失敗する再記録を起動します。
+      // 回数に上限のない再試行により、すでに不調なシステムの入出力負荷が増えます。
+      // 失敗時にリセットすれば、再記録を一回見送るだけで負荷を抑えられます。
+      // 次のライフサイクルイベントで finalize() がタイトルを
+      // もう一度記録します。
       await chatRecordingService.recordCustomTitle('long-running-task');
       vi.mocked(jsonl.writeLine).mockClear();
 
@@ -682,6 +745,12 @@ describe('ChatRecordingService - recordCustomTitle', () => {
       // a re-anchor — the initial title write already happened) throws.
       // Bulk records pass through to the real implementation so the
       // byte counter still accumulates exactly as production would.
+      //
+      // 日本語
+      // private の appendRecord を包み、custom_title の追記で例外を投げます。
+      // 最初のタイトルの書き込みは済んでいるので、ここでは再記録だけが該当します。
+      // 大きなレコードの書き込みはそのまま実際の実装を使い、
+      // 本番と同じようにバイト数が累積するようにします。
       let reanchorAttempts = 0;
       const svc = chatRecordingService as unknown as {
         appendRecord(record: ChatRecord): void;
@@ -698,6 +767,11 @@ describe('ChatRecordingService - recordCustomTitle', () => {
       // 25 × 2KB ≈ 50KB > 32KB → first re-anchor fires (and throws).
       // With the counter-reset fix, it stays reset; without it, every
       // subsequent message would re-trigger reanchor.
+      //
+      // 日本語
+      // 25 × 2 KB は約 50 KB で 32 KB を超えます。最初の再記録を行い、そこで例外が発生します。
+      // カウンターをリセットする修正があれば、その値はリセットされたままです。
+      // 修正がなければ、その後の各メッセージで再記録が再び起動します。
       const bulkText = 'x'.repeat(2000);
       for (let i = 0; i < 25; i++) {
         chatRecordingService.recordUserMessage([{ text: bulkText }]);
@@ -706,6 +780,10 @@ describe('ChatRecordingService - recordCustomTitle', () => {
 
       // One failed attempt is acceptable; multiple means the counter was
       // pinned and turned a single fault into a per-record loop.
+      //
+      // 日本語
+      // 一回の試行失敗は許容します。複数回試行した場合はカウンターが閾値に残り、
+      // 一つの障害をレコードごとに繰り返す処理へ変えています。
       expect(reanchorAttempts).toBe(1);
     });
 
@@ -713,6 +791,11 @@ describe('ChatRecordingService - recordCustomTitle', () => {
       // A handful of small messages must not trigger a re-anchor —
       // the cost would defeat the whole point. Threshold is 32KB;
       // five 200B user messages stay safely under it.
+      //
+      // 日本語
+      // 少数の短いメッセージで、タイトルの再記録が起動してはいけません。
+      // この場合まで書き込むと、再記録の頻度を抑える意味がなくなります。閾値は 32 KB です。
+      // 200 バイトのユーザーメッセージ五件は、十分に閾値を下回ります。
       await chatRecordingService.recordCustomTitle('quick-session');
       vi.mocked(jsonl.writeLine).mockClear();
 

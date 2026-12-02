@@ -1,4 +1,6 @@
 //! Windows hosted-runner desktop cleanup performed before behavioral capture.
+//!
+//! 動作の録画前に、Windows のホステッドランナーでデスクトップを整理する。
 
 #[cfg(any(target_os = "windows", test))]
 fn is_hosted_runner_console(title: &str, class_name: &str) -> bool {

@@ -17,7 +17,7 @@ import org.springframework.transaction.PlatformTransactionManager;
 import java.nio.file.Files;
 import java.nio.file.Path;
 
-/** Offline private CREATE only; no worker, Harness, or public CSI selection. */
+/** Offline private CREATE only; no worker, Harness, or public CSI selection. （オフラインでの非公開 CREATE のみを扱う。ワーカーや Harness は起動せず、公開経路で CSI を選択することもない。） */
 public final class WorkspaceCsiSessionMain {
     private WorkspaceCsiSessionMain() {
     }

@@ -21,6 +21,10 @@ import type { SlashCommand } from '../commands/types.js';
  * constant so a mid-line command that triggers a ghost is also the one that
  * gets highlighted.
  */
+// 入力途中の / の直前に許すのは、空白と、中国語の文章でトークンの前に置く全角の句読記号。
+// 英語で半角記号の後ろに来る / は通常空白でも区切られ、半角まで認めると a,/b のような普通の入力で発動する。
+// 曲線状の引用符も macOS や Word が英文で使うため、英語の引用内の /usr がコマンド検索にならないよう除外する。
+// highlight.ts も同じ定数を使い、行の途中で補完を出すコマンドと強調するコマンドを一致させる。
 export const MID_INPUT_SLASH_SEPARATORS = '\\s。、，；：？！（）';
 
 /**
@@ -33,6 +37,9 @@ export const MID_INPUT_SLASH_SEPARATORS = '\\s。、，；：？！（）';
  * appears in ordinary prose and arithmetic ("50 / 3"), and completing it to an
  * arbitrary alphabetically-first command would be noise rather than help.
  */
+// 入力途中のコマンドトークンは、前述の区切り文字に続く / と、その後の 1 文字以上のコマンド名で構成し、カーソル位置で終わる。
+// 先頭の区切りを必須にすることで、あいまい検索とサブコマンドを扱う行頭の候補一覧と対象を分ける。
+// 50 / 3 のように単独の / は通常の文章や計算にも現れるため、任意の先頭候補を示さないよう、少なくとも 1 文字の入力を求める。
 const MID_INPUT_SLASH_REGEX = new RegExp(
   `[${MID_INPUT_SLASH_SEPARATORS}]/([a-zA-Z0-9._:-]+)$`,
 );
@@ -52,6 +59,12 @@ const MID_INPUT_SLASH_REGEX = new RegExp(
  *
  * @returns The typed partial name without the leading `/`, or null.
  */
+// 入力途中の / に続く未完成のコマンド名を取得する。
+// 呼び出し側はカーソルのある論理行で、その前までのテキストを渡す。
+// 2 行目以降では仮の改行を前に足し、直前に実際の改行がある行頭の / にも一致させる。
+// 入力全体の先頭は候補一覧の担当。
+// バッファーの位置はコードポイント単位、String.prototype.slice は UTF-16 単位なので、入力全体ではなく行単位で処理してずれを避ける。
+// / を除く未完成の名前か null を返す。
 export function findMidInputSlashQuery(
   textBeforeCursor: string,
 ): string | null {
@@ -65,18 +78,26 @@ export interface CommandGhostMatch {
    * command matched, otherwise the prefix every matching command agrees on.
    * Never contains whitespace or `/`.
    */
+  // / の後に挿入するトークン。
+  // 候補が一つなら完全なコマンド名、複数なら全候補が共有する接頭辞。
+  // 空白や / は含まない。
   token: string;
   /**
    * Whether exactly one command matched, i.e. `token` is a complete name and no
    * longer name shares it. Decides the trailing space on accept — the same rule
    * bash uses, where an ambiguous common prefix never gets one.
    */
+  // 一致したコマンドが一つだけで、token と同じ接頭辞を持つより長い名前がないかを示す。
+  // 採用時に末尾の空白を付ける条件で、bash と同様に曖昧な接頭辞には付けない。
   isUniqueMatch: boolean;
   /** The not-yet-typed remainder, rendered as ghost text. Never empty. */
+  // 候補として淡く表示する、まだ入力されていない残りの部分。
+  // 空になることはない。
   suffix: string;
 }
 
 // Mirrors findCommandByPart / commandMatchTier: name → displayName → altName.
+// findCommandByPart と commandMatchTier に合わせ、name、displayName、altName の順にする。
 const CANDIDATE_TIERS = ['name', 'displayName', 'altName'] as const;
 
 interface Candidate {
@@ -113,6 +134,10 @@ function collectCandidates(cmd: SlashCommand): Candidate[] {
   // only because no candidate can match a token that starts with `/`, and
   // loaders pass display names through unvalidated. The same command's
   // canonical name is still a candidate.
+  // MCP プロンプトの表示名など、空白を含む候補は挿入後に二つのトークンに分かれるため対象にできない。
+  // / も同じ理由で除外する。
+  // 加えて、表示名は読み込み時に検証されず、/ で始まるトークンに候補が一致しないことが、行内補完と候補一覧を分ける前提になっている。
+  // 同じコマンドの正式名は引き続き候補にする。
   return candidates.filter((candidate) => !/[\s/]/.test(candidate.text));
 }
 
@@ -123,6 +148,9 @@ function collectCandidates(cmd: SlashCommand): Candidate[] {
  * a code-unit comparison could stop between a surrogate pair and produce a
  * token containing half of one.
  */
+// 最長共通接頭辞はコードポイント単位で比較する。
+// コマンド名はディレクトリ名に由来し、補助平面の文字を含むことがある。
+// UTF-16 コード単位で比較すると、サロゲートペアの途中で切れたトークンを作り得る。
 function longestCommonPrefix(values: readonly string[]): string {
   if (values.length === 0) {
     return '';
@@ -159,6 +187,12 @@ function longestCommonPrefix(values: readonly string[]): string {
  * Either way, a completion that several commands still share is reported as
  * non-unique, and the caller leaves the trailing space off.
  */
+// 未完成のコマンド名を前方一致だけで補完する。
+// 淡色の候補は入力済みテキストにそのまま続く必要があり、あいまい一致は候補一覧で扱う。
+// 複数の候補がある場合は、一つを推測するよりも最長共通接頭辞を示す。
+// 同じ接頭辞のスキルが多い一覧での誤選択を防ぐため。
+// 共通して補える部分がまったくなければ、短い入力でも案内を出せるよう最短の名前を提示する。
+// いずれも複数候補なら一意でないと伝え、末尾の空白は付けない。
 export function findBestCommandGhostMatch(
   commands: readonly SlashCommand[],
   query: string,
@@ -172,6 +206,7 @@ export function findBestCommandGhostMatch(
 
   for (const cmd of commands) {
     // Same filter the dropdown's fzf index uses.
+    // 候補一覧の fzf インデックスと同じフィルター。
     if (cmd.hidden) {
       continue;
     }
@@ -189,6 +224,8 @@ export function findBestCommandGhostMatch(
   // Tier pruning has to happen before the common prefix is computed: mixing an
   // `ab-name` (tier 0) with an `ab-display` (tier 1) would collapse to `ab-`
   // and quietly undo "name beats displayName".
+  // 共通接頭辞を求める前に、一致の優先順位で候補を絞る。
+  // 第 0 段階の ab-name と第 1 段階の ab-display を混ぜると ab- に縮まり、name を displayName に優先する規則が崩れる。
   const bestTier = Math.min(...matches.map((candidate) => candidate.tier));
   const bestTierMatches = matches.filter(
     (candidate) => candidate.tier === bestTier,
@@ -197,6 +234,9 @@ export function findBestCommandGhostMatch(
   // One command must not compete with itself: `/tasks` carries altNames `bg`
   // and `background`, and letting both into the prefix computation would make
   // an unambiguous command look ambiguous. Shortest spelling wins per command.
+  // 同じコマンドを別の候補として競合させない。
+  // たとえば /tasks の別名 bg と background を両方使うと、一意に決まるコマンドが曖昧に見える。
+  // コマンドごとに最短の綴りを使う。
   const byCommand = new Map<SlashCommand, Candidate>();
   for (const candidate of bestTierMatches) {
     const existing = byCommand.get(candidate.command);
@@ -214,6 +254,8 @@ export function findBestCommandGhostMatch(
   if (finalists.length === 1) {
     // Slice by typed length so the candidate's original casing is preserved —
     // the inserted token has to stay resolvable by findCommandByPart.
+    // 入力した長さで切り出し、候補名の元の大文字・小文字を保つ。
+    // 挿入したトークンを findCommandByPart で引き続き検索できるようにする。
     const { text } = finalists[0];
     const suffix = text.slice(query.length);
     return suffix ? { token: text, isUniqueMatch: true, suffix } : null;
@@ -222,6 +264,9 @@ export function findBestCommandGhostMatch(
   // Compared case-sensitively: `DEPLOY-a` and `deploy-b` share no casing, so
   // there is nothing both of them agree on. `query` is ASCII (the trigger regex
   // says so), so slicing by its length is safe on the code-unit indexed string.
+  // 大文字・小文字を区別して比較する。
+  // DEPLOY-a と deploy-b は表記を共有しないため、一致する接頭辞はない。
+  // query は起動条件の正規表現で ASCII に限定されるので、その長さをコード単位の位置として切り出せる。
   const sharedSuffix = longestCommonPrefix(
     finalists.map((candidate) => candidate.text.slice(query.length)),
   );
@@ -238,6 +283,9 @@ export function findBestCommandGhostMatch(
   // ghost two thirds of one-character prefixes. Offer the shortest match
   // instead — still flagged non-unique, so Tab inserts it without the trailing
   // space that would claim the token is finished.
+  // /he に対する help と herdr のように、入力直後から候補が分かれる場合。
+  // 何も出ないと故障に見え、実在の一覧で計測すると 1 文字入力の接頭辞の 3 分の 2 で候補を失う。
+  // 代わりに最短の候補を一意でないと明示して提示し、Tab で採用しても、入力終了を示す空白は付けない。
   const shortest = finalists.reduce((best, candidate) =>
     candidate.text.length < best.text.length ||
     (candidate.text.length === best.text.length &&
@@ -247,6 +295,7 @@ export function findBestCommandGhostMatch(
   );
   // Sliced by typed length so the candidate keeps its own casing and stays
   // resolvable by findCommandByPart.
+  // 入力した長さで切り出し、候補の大文字・小文字を保って findCommandByPart で引き続き検索できるようにする。
   const suffix = shortest.text.slice(query.length);
   return suffix
     ? { token: shortest.text, isUniqueMatch: false, suffix }

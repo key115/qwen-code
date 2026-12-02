@@ -284,6 +284,7 @@ describe('UserResource', () => {
 
     await skill(home, 'shared', 'After');
     // The store watcher re-reads before notifying the view.
+    // ストアの監視はビューに通知する前にファイルを読み直す。
     await vi.waitFor(
       () =>
         expect(
@@ -295,6 +296,9 @@ describe('UserResource', () => {
     // Native signals can also invalidate a missing commands target anchored
     // at the same parent. The batch must include the changed Skill, but need
     // not contain exactly one target-level event.
+    // ネイティブ通知は、同じ親を起点に監視している未作成の commands
+    // ディレクトリも無効化する場合がある。まとめた通知には変更されたスキルが必要だが、
+    // 対象ごとのイベント数が 1 件とは限らない。
     expect(changed.mock.calls[0][0]).toEqual(
       expect.arrayContaining([
         expect.objectContaining({

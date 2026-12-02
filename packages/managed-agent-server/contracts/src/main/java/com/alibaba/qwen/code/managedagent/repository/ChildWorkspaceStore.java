@@ -48,7 +48,7 @@ public interface ChildWorkspaceStore {
             String state, String finishRequest, String outcomeCode, List<String> conflictPaths,
             String lastError, String claimedBy, Long claimedUntil, long claimGeneration,
             int attempts, long nextRetryAt, long createdAt, long updatedAt, String workspaceMode) {
-        /** Whether the row is a read-only snapshot, whose every finish is a discard. */
+        /** Whether the row is a read-only snapshot, whose every finish is a discard. （行が読み取り専用スナップショットかを判定する。読み取り専用の場合、終了時は常に破棄する。） */
         public boolean snapshot() {
             return SNAPSHOT.equals(workspaceMode);
         }

@@ -10,6 +10,7 @@ import tinygradient from 'tinygradient';
 import { theme } from '../semantic-colors.js';
 
 /** Preserve the original child styling when a theme has no selection gradient. */
+// テーマに選択用グラデーションがないときは、子要素の元の装飾を保持する。
 export function SelectionGradient({
   colors,
   children,
@@ -22,6 +23,8 @@ export function SelectionGradient({
   // Like the header logo, use native Text colors: the cell renderer does not
   // apply ink-gradient's Transform. Sampling code points only determines hue;
   // Ink still owns all text measurement, wrapping and truncation.
+  // セル描画は ink-gradient の Transform を適用しないため、ヘッダーのロゴと同じように Text 自体に色を付ける。
+  // コードポイントごとの位置は色合いを決めるためだけに使い、寸法の計算、折り返し、切り詰めは Ink に任せる。
   const gradient = tinygradient(colors);
   const paint = (node: ReactNode): ReactNode => {
     if (typeof node === 'string' || typeof node === 'number') {

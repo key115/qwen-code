@@ -8,6 +8,7 @@
 import { describe, it, expect } from 'vitest';
 import { editorCommand } from './editorCommand.js';
 // 1. Import the mock context utility
+// 1. モック用コンテキストのユーティリティをインポートする。
 import { createMockCommandContext } from '../../test-utils/mockCommandContext.js';
 
 describe('editorCommand', () => {

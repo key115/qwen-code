@@ -33,6 +33,7 @@ interface StatRowData {
   isSection?: boolean;
   isSubtle?: boolean;
   // Dynamic keys for model values
+  // 各モデルの値に使う動的なキー
   [key: string]: string | React.ReactNode | boolean | undefined | number;
 }
 
@@ -102,6 +103,7 @@ export const ModelStatsDisplay: React.FC<ModelStatsDisplayProps> = ({
     });
 
   // Helper to create a row with values for each model
+  // モデルごとの値を並べた行を作る補助関数。
   const createRow = (
     label: string,
     getValue: (
@@ -123,6 +125,7 @@ export const ModelStatsDisplay: React.FC<ModelStatsDisplayProps> = ({
   const rows: StatRowData[] = [];
 
   // API Section
+  // API の項目
   rows.push({ label: 'API', isSection: true });
   rows.push(createRow('Requests', (m) => m.api.totalRequests.toLocaleString()));
   rows.push(
@@ -144,9 +147,11 @@ export const ModelStatsDisplay: React.FC<ModelStatsDisplayProps> = ({
   );
 
   // Spacer
+  // 余白
   rows.push({ label: '' });
 
   // Tokens Section
+  // トークン数の項目
   rows.push({ label: 'Tokens', isSection: true });
   rows.push(
     createRow('Total', (m) => (
@@ -225,19 +230,23 @@ export const ModelStatsDisplay: React.FC<ModelStatsDisplayProps> = ({
   );
 
   // Roles Section
+  // ロール別の項目
   if (allRoles.length > 0) {
     // Spacer
+    // 余白
     rows.push({ label: '' });
     rows.push({ label: 'Roles', isSection: true });
 
     allRoles.forEach((role) => {
       // Role Header Row
+      // ロールの見出し行
       const roleHeaderRow: StatRowData = {
         label: role,
         isSection: true,
         color: theme.text.primary,
       };
       // We don't populate model values for the role header row
+      // ロールの見出し行にはモデル別の値を入れない。
       rows.push(roleHeaderRow);
 
       const addRoleStat = (
@@ -298,6 +307,7 @@ export const ModelStatsDisplay: React.FC<ModelStatsDisplayProps> = ({
       flexGrow: 1,
       renderCell: (row: StatRowData) => {
         // Don't render anything for section headers in model columns
+        // セクションの見出し行ではモデルの欄を空ける。
         if (row.isSection) return null;
         const val = row[name];
         if (val === undefined || val === null) return null;

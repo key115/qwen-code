@@ -76,6 +76,7 @@ export async function handleUpdate(args: UpdateArgs) {
         return;
       }
       // TODO(chrstnb): we should list extensions if the requested extension is not installed.
+      // 指定された拡張機能が未インストールなら、拡張機能の一覧を表示するようにしたい。
       const updatedExtensionInfo = (await extensionManager.updateExtension(
         extension,
         updateState,
@@ -113,7 +114,7 @@ export async function handleUpdate(args: UpdateArgs) {
         (extensionName, state) => {
           extensionState.set(extensionName, {
             status: state,
-            processed: true, // No need to process as we will force the update.
+            processed: true, // No need to process as we will force the update.（更新を強制するため、この処理は不要。）
           });
         },
       );

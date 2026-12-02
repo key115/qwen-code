@@ -50,6 +50,7 @@ impl DesktopRuntime {
         let id = NEXT_RUNTIME_ID.fetch_add(1, Ordering::Relaxed);
         let layout = RuntimeLayout::resolve(app)?;
         // Callers pass a workspace already resolved by resolve_workspace.
+        // 呼び出し元が resolve_workspace で解決したワークスペースを渡す。
         let token = random_token();
         let mut command = Command::new(&layout.node);
         command
@@ -64,6 +65,8 @@ impl DesktopRuntime {
         // macOS GUI apps inherit launchd's minimal PATH, which hides user
         // tooling (gh, docker, Homebrew, CLIs in ~/.local/bin) from the
         // daemon's shell subprocesses; prepend the standard locations.
+        // macOS の GUI アプリは launchd の最小限の PATH を継承する。デーモンの子シェルから gh、docker、
+        // Homebrew や ~/.local/bin の CLI が見つかるよう、標準的なパスを前に追加する。
         apply_daemon_path_env(&mut command);
 
         let mut child = spawn_runtime_group(&mut command)
@@ -96,6 +99,8 @@ impl DesktopRuntime {
         // Share the child before blocking on startup so a concurrent stop
         // (app exit, restart, or a newer start) can kill an in-flight daemon
         // instead of orphaning it in its own process group.
+        // 起動完了を待つ前に子のハンドルを共有する。アプリの終了や再起動、新しい起動要求と重なっても、
+        // 起動途中のデーモンをグループに残さず停止できる。
         let child = Arc::new(Mutex::new(Some(child)));
         let stopping = Arc::new(AtomicBool::new(false));
         on_spawned(Arc::clone(&child), Arc::clone(&stopping));
@@ -146,6 +151,9 @@ impl Drop for DesktopRuntime {
 // window for it, and closing that window stops the runtime (#9043). The flag
 // must be set through the group builder: `group_spawn` replaces the command's
 // creation flags with the builder's own.
+// ランタイムを独立したプロセスグループで起動する。Windows の同梱 Node.js はコンソールアプリなので、
+// GUI から CREATE_NO_WINDOW なしで起動すると端末が現れ、その端末を閉じるとランタイムも停止する（#9043）。
+// group_spawn はコマンドの作成フラグをビルダーの値で置き換えるため、フラグはグループのビルダーに設定する。
 #[cfg(windows)]
 fn spawn_runtime_group(command: &mut Command) -> std::io::Result<GroupChild> {
     const CREATE_NO_WINDOW: u32 = 0x08000000;
@@ -194,6 +202,7 @@ fn layout_from_root(root: PathBuf) -> (PathBuf, PathBuf) {
     let entry = root.join("lib").join("cli-entry.js");
     // Tauri's resource_dir() returns `\\?\` verbatim paths on Windows, and
     // Node's entry-script resolution cannot handle that prefix (#8929).
+    // Windows 版 Tauri の resource_dir() は `\\?\` で始まるパスを返すが、Node はこの接頭辞付きでエントリースクリプトを解決できない（#8929）。
     (
         dunce::simplified(&node).to_path_buf(),
         dunce::simplified(&entry).to_path_buf(),
@@ -222,6 +231,7 @@ fn ensure_supported_workspace_path(path: &Path) -> Result<(), String> {
 
 pub(crate) fn resolve_workspace(configured: &Path) -> Result<PathBuf, String> {
     // dunce::canonicalize strips the Windows `\\?\` prefix when safe (#8615).
+    // dunce::canonicalize は安全に変換できる場合に Windows の `\\?\` 接頭辞を取り除く（#8615）。
     let workspace = dunce::canonicalize(configured).map_err(|error| {
         format!(
             "Failed to resolve desktop workspace {}: {error}",
@@ -322,6 +332,8 @@ fn stop_runtime_child(child: &mut GroupChild) {
 // Kills and reaps the child behind a shared startup/runtime handle. The
 // `Option::take` makes concurrent stops (pending stop vs `DesktopRuntime::stop`)
 // idempotent: whichever runs first owns the kill.
+// 起動中・稼働中で共有するハンドルの子を停止して回収する。Option::take により、
+// 起動待ちの停止要求と DesktopRuntime::stop が重なっても最初の呼び出しだけが子を停止する。
 pub(crate) fn stop_runtime_handle(child: &Mutex<Option<GroupChild>>) {
     let taken = match child.lock() {
         Ok(mut guard) => guard.take(),
@@ -407,6 +419,7 @@ enum StartupChildState {
     Exited(String),
     // A concurrent stop took the child out of the shared handle while startup
     // was still in flight.
+    // 起動が完了する前に、並行する停止処理が共有ハンドルから子を取り出した。
     Stopped,
 }
 
@@ -479,6 +492,8 @@ fn wait_for_health(
     // mounted. Deep health stays 503 (`reason: "bootstrap"`) until the
     // runtime app is ready, so navigating after a 200 cannot race into the
     // deferred-runtime window.
+    // 簡易の /health はランタイムや Web Shell のマウント前にも起動用アプリが応答する。
+    // ?deep=true は準備完了まで 503（reason: "bootstrap"）を返すので、200 を受け取ってからなら画面を開ける。
     let health_url = base_url
         .join("health?deep=true")
         .map_err(|error| format!("Failed to construct runtime health URL: {error}"))?;
@@ -556,6 +571,9 @@ fn runtime_arguments(workspace: &Path) -> Vec<OsString> {
 // installs, or CLIs under ~/.local/bin (#12690). The standard user locations
 // are prepended and the inherited PATH is kept after them. Other platforms
 // inherit a full session PATH and are left untouched.
+// Finder や Dock から起動した macOS アプリは launchd の最小限の PATH（/usr/bin:/bin:/usr/sbin:/sbin）を継承する。
+// そのままではデーモンの子シェルから gh、docker、Homebrew や ~/.local/bin の CLI を探索できない（#12690）。
+// ユーザーが使う標準的なパスを先頭に追加し、もとの PATH を後ろに残す。他の OS ではセッションの PATH をそのまま使う。
 #[cfg(target_os = "macos")]
 fn daemon_path_prepend_entries() -> Vec<String> {
     let mut entries = vec![
@@ -577,6 +595,8 @@ fn daemon_path_prepend_entries() -> Vec<String> {
 // Prepend entries that are not already present in `inherited`. Entries that
 // are present keep their original position; the inherited value is preserved
 // verbatim as the tail (no empty entry when `inherited` is empty).
+// inherited に含まれない項目だけを先頭に加える。既存項目の順序を保つため継承値全体を末尾に使い、
+// 継承値が空なら空のパス要素を追加しない。
 fn merged_daemon_path(inherited: &str, prepend: &[String]) -> String {
     let mut merged: Vec<String> = Vec::new();
     for entry in prepend {
@@ -672,6 +692,8 @@ mod tests {
     // The bundled runtime is a console application, so it must be created
     // with `CREATE_NO_WINDOW`: the probe child reports its own attached
     // console window, and there must be none (#9043).
+    // 同梱ランタイムはコンソールアプリなので CREATE_NO_WINDOW で起動する。
+    // テスト用の子プロセスに、接続中のコンソールウィンドウがないことを報告させる（#9043）。
     #[cfg(windows)]
     #[test]
     fn runtime_child_gets_no_windows_console() {
@@ -845,6 +867,8 @@ mod tests {
         // expected value from the same inputs instead of asserting a fixed
         // prefix: missing entries are prepended (in order) and the inherited
         // value is kept verbatim as the tail.
+        // 継承する PATH はテスト環境で変わるので、同じ入力から期待値を計算する。
+        // 不足する項目は順に先頭に追加され、継承した値は末尾にそのまま残る。
         let inherited = std::env::var_os("PATH")
             .expect("inherited PATH")
             .to_string_lossy()
@@ -931,6 +955,7 @@ mod tests {
 
     // A pending stop (app exit / restart while startup is still in flight)
     // must reap the child it took from the shared handle.
+    // 起動完了前のアプリ終了や再起動でも、共有ハンドルから引き取った子プロセスが回収されることを確認する。
     #[cfg(unix)]
     #[test]
     fn pending_stop_reaps_a_child_taken_from_the_shared_handle() {

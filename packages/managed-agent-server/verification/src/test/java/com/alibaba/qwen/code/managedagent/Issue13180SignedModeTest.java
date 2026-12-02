@@ -21,6 +21,10 @@ import static org.assertj.core.api.Assertions.assertThat;
  * a signed request installs the principal and drives tenant scoping. The
  * internal surface stays outside the signature scheme and keeps its own
  * credential check.
+ *
+ * #13180 の確認項目 1 の修正後の動作。署名モードではブローカー自身がテナントと実行主体のヘッダー
+ * の組を認証する。未署名の要求には 401 を返し、署名済み要求では認証主体を設定してテナントの
+ * スコープを決める。内部インターフェースは署名方式の対象外で、独自の認証情報を検証する。
  */
 @SpringBootTest(
         webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
@@ -98,6 +102,7 @@ class Issue13180SignedModeTest {
         assertThat(read.body()).contains(session);
 
         // A signature over another tenant does not unlock the session.
+        // 別のテナントについて作成した署名ではセッションを利用できない。
         String foreignTimestamp = now();
         HttpResponse<String> foreign = call("GET",
                 "/v1/agents/sessions/" + session, "tenant-other", "actor-a",
@@ -131,7 +136,7 @@ class Issue13180SignedModeTest {
         assertThat(acquire.statusCode()).as(acquire.body()).isEqualTo(200);
     }
 
-    /** Signed-mode hosted create replays under the recorded actor. */
+    /** Signed-mode hosted create replays under the recorded actor. （署名モードでのホスト型作成操作は、記録済みの実行主体として再生される。） */
     @Test
     void signedHostedCreateReplaysUnderTheSameActor() throws Exception {
         byte[] createBody = "{\"agent_id\":\"qwen-code\",\"input\":[]}"
@@ -202,6 +207,8 @@ class Issue13180SignedModeTest {
 
         // The identical signed bytes with a UTF-8 declaration must be an
         // idempotent replay of the same content, never a conflict.
+        // 同じ署名済みバイト列に UTF-8 を宣言した要求は、元と同じ内容の冪等な再実行となり、競合しては
+        // ならない。
         String replayTimestamp = now();
         HttpResponse<String> replay = http.send(
                 HttpRequest.newBuilder(URI.create(
@@ -224,6 +231,7 @@ class Issue13180SignedModeTest {
                 .hasValue("true");
 
         // A fresh UTF-8 control persists the identical content digest.
+        // 新たな対照用の UTF-8 要求でも同じコンテンツダイジェストが永続化される。
         String controlKey = UUID.randomUUID().toString();
         String controlTimestamp = now();
         HttpResponse<String> control = call("POST", "/v1/agents", TENANT,
@@ -236,7 +244,7 @@ class Issue13180SignedModeTest {
                 .isEqualTo(attackDigest);
     }
 
-    /** The bare collection route and its normalized spellings are covered. */
+    /** The bare collection route and its normalized spellings are covered. （コレクションのルートそのものと、その正規化後の各表記を検証する。） */
     @Test
     void theBareCollectionRouteRequiresASignature() throws Exception {
         for (String path : new String[] {"/v1/agents", "/v1/%61gents",

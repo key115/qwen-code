@@ -16,6 +16,7 @@ export type SessionModelSource = 'system' | 'user' | 'organization' | 'custom';
 
 export interface SessionModelInfo {
   /** SDK-compatible model id alias. Kept alongside modelId for existing UI code. */
+  // SDK 互換のモデル ID の別名。既存の UI コード向けに modelId と併記する。
   value?: string;
   modelId: string;
   displayName: string;
@@ -29,64 +30,91 @@ export interface SessionModelInfo {
   isEnabled?: boolean;
   isNew?: boolean;
   /** Whether the model supports reasoning / chain-of-thought. */
+  // モデルが推論や段階的な思考に対応するかどうか。
   isReasoning?: boolean;
   /** Whether the model accepts multimodal/vision input. */
+  // モデルがマルチモーダル入力や画像入力を受け付けるかどうか。
   isVl?: boolean;
   /** Maximum input token count. */
+  // 入力トークン数の上限。
   maxInputTokens?: number;
   /** Maximum output token count. */
+  // 出力トークン数の上限。
   maxOutputTokens?: number;
   /** Explicit reasoning effort levels supported by this model. */
+  // このモデルで明示的に指定できる推論の強度。
   efforts?: string[];
   /** Server-designated default reasoning effort, when provided. */
+  // 指定がある場合に使う、サーバー側で定めた既定の推論の強度。
   defaultEffort?: string;
   /** Whether the model supports disabling thinking explicitly. */
+  // モデルの思考を明示的に無効化できるかどうか。
   supportsDisabled?: boolean;
   /** Supported configurable context window sizes in tokens. */
+  // 設定可能なコンテキストウィンドウのサイズ（トークン数）。
   availableContextWindows?: number[];
   /** Server-designated default tier (one of `availableContextWindows`). */
+  // サーバーが指定する既定の段階（`availableContextWindows` のいずれか）。
   defaultContextWindow?: number;
   /** Free-form tags (e.g. 'limited_time_free', 'DogFooding'). */
+  // 自由形式のタグ（例 'limited_time_free'、'DogFooding'）。
   tags?: string[];
   /**
    * Codebase security-tag strategies. Determines whether the model is available
    * when the workspace repo carries a given tag (e.g. 'C4'). Absent → no restriction.
    * Shape mirrors core `ModelStrategy` ({ tag, enabled, disabled_message_key }).
    */
+  // コードベースのセキュリティタグに応じた規則。ワークスペースのリポジトリに特定のタグ（例
+  // 'C4'）が付いている場合に、そのモデルを利用できるかを決める。指定がなければ制限しない。
+  // 形式はコアの `ModelStrategy`（{ tag, enabled, disabled_message_key }）に合わせる。
   strategies?: ModelStrategy[];
   /** Output format, e.g. 'openai', 'dashscope'. */
+  // 出力形式。例は 'openai'、'dashscope'。
   format?: string;
   /** Usage scene the entry belongs to, e.g. 'chat', 'assistant'. */
+  // この項目の用途。例は 'chat'、'assistant'。
   scene?: string;
   /**
    * Original top-level key in the server model-list response before client-side
    * merging, e.g. 'assistant' or 'byok_enterprise'.
    */
+  // クライアント側で統合する前の、サーバーのモデル一覧レスポンスの最上位キー。
+  // 例は 'assistant'、'byok_enterprise'。
   serverScene?: string;
   /**
    * Optional icon for the model — server-provided string (URL, emoji, or
    * provider identifier). Forwarded verbatim from the catalog response.
    */
+  // モデルのアイコン（任意）。サーバーが URL、絵文字、プロバイダーの
+  // 識別子などを文字列で指定し、カタログのレスポンスからそのまま引き継ぐ。
   icon?: string;
   /** BYOK: custom endpoint URL. */
+  // BYOK 用のカスタムエンドポイント URL。
   url?: string;
   /** BYOK: bare model identifier within the provider, e.g. 'gpt-4o'. */
+  // BYOK 用の、プロバイダー内でのモデル識別子。例は 'gpt-4o'。
   model?: string;
   /** BYOK: provider key, e.g. 'openai', 'deepseek'. */
+  // BYOK 用のプロバイダーのキー。例は 'openai'、'deepseek'。
   provider?: string;
   /**
    * Raw `context_config` block from the server, preserved structure-for-structure
    * (tier labels → { token_count, is_default }).
    */
+  // サーバーから受け取った `context_config` の構造をそのまま保持する（段階名 → {
+  // token_count, is_default }）。
   context_config?: ContextConfig;
   /**
    * Raw `thinking_config` block from the server, preserved structure-for-structure.
    */
+  // サーバーから受け取った `thinking_config` の構造をそのまま保持する。
   thinking_config?: ThinkingConfig;
   /**
    * Raw model entry from the model list API. SDK hosts can read newly-added
    * server fields here without waiting for CLI DTO changes.
    */
+  // モデル一覧 API が返した元のモデル項目。サーバーで追加されたフィールドは、
+  // CLI の DTO の更新を待たず SDK ホストから参照できる。
   serverModel?: ServerModelJson;
 }
 
@@ -167,6 +195,8 @@ function asStrategyArray(value: unknown): ModelStrategy[] | undefined {
  * Parse an over-the-wire array of `SessionModelInfo`-shaped records.
  * Drops malformed entries and ignores unknown fields.
  */
+// 通信で受け取った `SessionModelInfo` 形式のレコード配列を解析する。
+// 不正な形式の項目を除き、未知のフィールドを無視する。
 export function parseSessionModels(
   value: unknown,
 ): SessionModelInfo[] | undefined {

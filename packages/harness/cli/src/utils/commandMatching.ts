@@ -25,6 +25,12 @@ export interface CommandMatchResult {
  *   2. cmd.displayName === part
  *   3. cmd.altNames includes part
  */
+// １段の一覧から、正式名、displayName、altName のいずれかが
+// 指定した部分と完全一致するコマンドを探す。比較は大文字・小文字を区別する（`===`）。
+// あいまい検索や大文字・小文字を区別しない検索は候補表示用の挙動で、振り分けに
+// は使わない。
+// 下記の優先順で調べ、各段階では最初に一致したものを返す。
+// 3. cmd.altNames に part が含まれる場合
 export function findCommandByPart(
   commands: readonly SlashCommand[],
   part: string,

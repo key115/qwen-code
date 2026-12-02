@@ -288,6 +288,7 @@ export interface ThreadSessionParams {
   /** 借用共享服务，关闭会话只退订监听，不销毁其他会话仍需使用的来源。 */
   readonly settingsService: SettingsService;
   /** Process-level MCP pool owned by the application framework. */
+  // アプリケーションの Framework が管理するプロセス共通の MCP プール。
   readonly mcpManager?: McpManager;
   readonly builtinPlugins?: import('@qwen-code/core').BuiltinPluginContributions;
   readonly permissionManager: import('@qwen-code/core').PermissionManager;
@@ -634,6 +635,7 @@ export class ThreadSession implements ThreadSessionInternals {
       runLogger.log('[thread-session] all hook events enabled', { sessionId });
     }
     // Pass this session's flag settings directly to its settings resolver.
+    // このセッションのフラグ設定を、対応する設定リゾルバーに直接渡す。
     const flagSettings = cliArgs.settings
       ? resolveSessionFlagSettings(cliArgs.settings, cwd)
       : undefined;
@@ -655,6 +657,7 @@ export class ThreadSession implements ThreadSessionInternals {
         settingsService.resolve({
           ...getSettingsResolveOptions(cwd, settingSources, flagSettings),
           // Session flags, not the daemon terminal, determine execution mode.
+          // 実行モードの判定には、デーモンの端末ではなくセッションのフラグを使う。
           headless,
         }),
     );
@@ -705,6 +708,7 @@ export class ThreadSession implements ThreadSessionInternals {
       emitMessage: message => this.host.events.emit({ kind: 'threadMessage', message }),
     });
     // Replay creation entries before initialization can append target metadata.
+    // 初期化で対象のメタデータが追記される前に、作成時の項目を再生する。
     if (cliArgs.sessionMirror) {
       this.transcriptUnsubscribe = config
         .getTranscriptStore()
@@ -1033,6 +1037,7 @@ export class ThreadSession implements ThreadSessionInternals {
   // ===========================================================================
   // turn
   // ===========================================================================
+  // ターン
 
   /**
    * 在空闲会话上内联跑一轮：`set_goal` 的 kickoff 借用。转发给命令管理器——turn 记账
@@ -1294,6 +1299,7 @@ export class ThreadSession implements ThreadSessionInternals {
   }
 
   /** Persist the acknowledged session even before its first prompt. */
+  // 最初のプロンプトを受ける前でも、確認済みのセッションを永続化する。
   async persistSessionCheckpoint(): Promise<void> {
     const runner = await this.getQueryRunner();
     await this.transcriptWriter?.recordActiveLeaf(
@@ -1555,6 +1561,7 @@ export class ThreadSession implements ThreadSessionInternals {
   }
 
   /** Cache accepted transcript state together with legacy sidecar and runtime worktree roots. */
+  // 確定したトランスクリプトの状態を、旧形式のサイドカーや実行時のワークツリーのルートとともにキャッシュする。
   private cacheResumeArtifactStates(
     config: Config,
     state: TranscriptResumeReadState,
@@ -1655,6 +1662,7 @@ export class ThreadSession implements ThreadSessionInternals {
         this.finishResumeRead();
       } else {
         // Keep the candidate for retry, but never keep process admission while idle.
+        // 再試行の候補は保持するが、待機中はプロセスの利用枠を解放する。
         this.releaseResumeLease();
       }
       try {

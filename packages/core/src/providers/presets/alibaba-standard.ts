@@ -287,6 +287,11 @@ export const alibabaStandardProvider: ProviderConfig = {
   // The Responses API on these endpoints serves the server-side `web_search`
   // / `web_extractor` tools with the same key, so the built-in tool needs no
   // extra configuration.
+  //
+  // 日本語
+  // これらのエンドポイントの Responses API では、サーバー側の `web_search`
+  // と `web_extractor` を同じキーで使えるため、組み込みツールに
+  // 追加設定は不要です。
   webSearch: { backend: 'dashscope' },
   uiGroup: 'alibaba',
   uiLabels: { flowTitle: 'Alibaba ModelStudio', baseUrlStepTitle: 'Region' },

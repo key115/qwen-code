@@ -7,7 +7,7 @@ import java.util.List;
 import java.util.Set;
 import java.util.function.BooleanSupplier;
 
-/** One ordinary tool invocation produced by an extension command expansion. */
+/** One ordinary tool invocation produced by an extension command expansion. （拡張コマンドの展開によって生成される通常のツール呼び出し 1 件。） */
 public final class ManagedToolStageRecords {
     private static final Set<String> KEYS = Set.of("kind", "toolStageId", "expansionId", "stepIndex", "toolName",
             "inputRef", "permissionRef", "resultRef", "run");

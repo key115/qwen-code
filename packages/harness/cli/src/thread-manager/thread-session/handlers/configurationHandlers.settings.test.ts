@@ -299,6 +299,7 @@ it('updates flag settings on the existing manager and reloads dependent resource
     expect(session.getCurrentSettings()).toBe(currentSettings);
     expect(setCurrentSettings).not.toHaveBeenCalled();
     // The flag layer lives on this session's manager; the process-level slot is untouched.
+    // フラグによる上書きはこのセッションのマネージャーで管理する。プロセス共通の格納先は変更しない。
     expect(getFlagSettingsInput()).toBeUndefined();
     expect(currentSettings.flag.path).toBe('<flag>');
     expect(currentSettings.merged.context.fileName).toBe('flag.md');
@@ -374,6 +375,7 @@ it('keeps flag settings isolated between sessions in one process', async () => {
     expect(settingsB.merged.context.fileName).not.toBe('only-a.md');
     expect(settingsB.flag.path).toBe('');
     // A fresh process-wide load must not inherit A's flag layer either.
+    // プロセス全体の設定を新たに読み込む場合も、A のフラグによる上書きを引き継がない。
     expect(getFlagSettingsInput()).toBeUndefined();
     expect(loadSettings(workspace).flag.settings).toEqual({});
   } finally {

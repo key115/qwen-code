@@ -72,6 +72,9 @@ describe('<ModelStatsDisplay />', () => {
       this: number,
     ) {
       // Use a stable 'en-US' format for test consistency.
+      //
+      // 日本語
+      // テスト結果が環境で変わらないよう、en-US の書式に固定する。
       return new Intl.NumberFormat('en-US').format(this);
     });
   });

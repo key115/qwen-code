@@ -240,6 +240,9 @@ describe('<LoadingIndicator />', () => {
       );
       const output = lastFrame();
       // Check for single line output
+      //
+      // 日本語
+      // 出力が1行に収まることを確かめる。
       expect(output?.includes('\n')).toBe(false);
       expect(output).toContain('Loading...');
       expect(output).toContain('(5s · esc to cancel)');

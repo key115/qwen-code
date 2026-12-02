@@ -17,6 +17,10 @@ export function resolveLogRoot(
     }
     // Tauri resolves app_log_dir() via SHGetKnownFolderPath on Windows,
     // ignoring the LOCALAPPDATA env override used on other platforms.
+    //
+    // 日本語
+    // Windows の Tauri は SHGetKnownFolderPath で app_log_dir() を求めるため、
+    // 他の OS で使える環境変数 LOCALAPPDATA の上書きは効かない。
     return path.join(localAppData, appId, 'logs');
   }
   return path.join(isolatedState, appId, 'logs');

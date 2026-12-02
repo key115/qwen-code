@@ -16,7 +16,9 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.function.Function;
 
-/** The original Runtime remains referenced until its Hosted cleanup is confirmed. */
+/** The original Runtime remains referenced until its Hosted cleanup is confirmed.
+ * Hosted 後処理の完了を確認するまで元の Runtime への参照を維持する。
+ */
 final class HostedCleanupReferences {
     private HostedCleanupReferences() {}
 
@@ -28,6 +30,10 @@ final class HostedCleanupReferences {
      * True when the transaction carries a Hosted cleanup event. Retention takes
      * placement before binding and Session locks, so cleanup admission must
      * join that order before it can inspect the original binding.
+     *
+     * トランザクションに Hosted 後処理イベントがあるとき true。保持期間処理はバインディングと
+     * Session のロックより先に配置をロックするため、後処理の受け入れでも元のバインディングを検査する
+     * 前にその順序を守る。
      */
     static boolean containsCleanup(byte[] recordBytes) {
         return Arrays.stream(new String(recordBytes, StandardCharsets.UTF_8).split("\n"))
@@ -51,6 +57,8 @@ final class HostedCleanupReferences {
         if (!"confirmed".equals(payload.path("state").textValue())) {
             // The caller holds placement before its Session/head locks, matching
             // retention. A current read also rejects a binding collected before admission.
+            // 呼び出し元は保持期間処理と同じく Session／ヘッドをロックする前に配置を保持する。
+            // 最新状態の読み取りにより、受け入れ前にすでに回収されたバインディングも拒否する。
             var originals = jdbc.query("SELECT tenant_id, workspace_id, workspace_generation, runtime_generation"
                             + " FROM ma_runtime_binding WHERE binding_id = ? FOR UPDATE",
                     (row, index) -> tenant.equals(row.getString("tenant_id"))
@@ -70,6 +78,11 @@ final class HostedCleanupReferences {
         // lock. A locking probe of a missing owner would gap-lock the index
         // other Sessions' commits insert into (design
         // 2026-11-03-managed-journal-commit-tenant-guard).
+        // この Session の後処理参照を書き込むのは自身のコミットだけであり、最初の読み取り前に Session
+        // 行で順序が定まるため、通常の照会で先行分をすべて確認できる。廃止処理が参照を削除するのはこの
+        // コミットが保持するヘッド行のロック下だけなので、見つかった行はロック付きで読み直す。
+        // 所有者がなかった場合の照会までロック付きにすると、他の Session がコミットで使う索引に
+        // ギャップロックを取ってしまう（設計 2026-11-03-managed-journal-commit-tenant-guard）。
         var previous = references(jdbc, tenant, session, owner, false);
         if (!previous.isEmpty()) {
             previous = references(jdbc, tenant, session, owner, true);

@@ -82,6 +82,7 @@ export const MultiFolderTrustDialog: React.FC<MultiFolderTrustDialogProps> = ({
   ]);
 
   // Escape behavior for cancel — register action handler on Dialog context
+  // Esc で取り消す操作のハンドラーを Dialog コンテキストに登録する。
   const escapeHandlers = useMemo(
     (): Record<string, ActionHandler> => ({
       'dialog:escape': () => {

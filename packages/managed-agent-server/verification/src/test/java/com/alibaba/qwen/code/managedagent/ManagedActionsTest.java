@@ -116,6 +116,8 @@ class ManagedActionsTest {
 
     // The logback context is JVM-wide, so a failed assertion must not leave the
     // capture attached for the rest of the surefire fork.
+    // Logback のコンテキストは JVM 全体で共有される。アサーションが失敗しても、同じ Surefire
+    // フォークで続くテストにログ取得器を残してはならない。
     private final Logger serviceLog = (Logger) LoggerFactory.getLogger(ManagedActionService.class);
     private final ListAppender<ILoggingEvent> logged = new ListAppender<>();
 
@@ -376,6 +378,7 @@ class ManagedActionsTest {
                         + " WHERE tenant_id = ? AND session_id = ?",
                 "other", tenant, second)).isEqualTo(1);
         // At limit 2 the unreadable child is the lookahead row, not a returned Action.
+        // 上限が 2 のとき、読み取れない子は先読みの 1 行に当たり、返却する Action には含まれない。
         assertThatThrownBy(() -> service.listPublic(tenant, "owner", root, null, limit, true))
                 .isInstanceOfSatisfying(ManagedAgentException.class, error -> {
                     assertThat(error.getStatus()).isEqualTo(404);
@@ -430,6 +433,7 @@ class ManagedActionsTest {
             case "edit" -> "{ \"file_path\" : \"notes.md\", \"old_string\" : \"a\", \"new_string\" : \"b\" }";
             case "run_shell_command" -> "{ \"command\" : \"printf 'text'\" }";
             // #15076: the task list is the only preview this profile adds.
+            // #15076。このプロファイルで追加するプレビューはタスク一覧だけである。
             case "todo_write" -> "{ \"todos\" : [ { \"id\" : \"1\", \"content\" : \"audit\", \"status\" : \"pending\" } ] }";
             case "loop_wakeup" -> "{ \"delaySeconds\" : 60, \"prompt\" : \"/loop tick\" }";
             case "cron_create" -> "{ \"cron\" : \"*/5 * * * *\", \"prompt\" : \"/loop tick\", \"recurring\" : true }";
@@ -520,6 +524,8 @@ class ManagedActionsTest {
             } else if ("null-bytes".equals(fault)) {
                 // The damage shape the other two arms miss: the row is still
                 // committed and REFERENCED, but its bytes are gone.
+                // ほかの 2 ケースでは検出できない破損を扱う。行はコミット済みで REFERENCED のままだが、
+                // 対応するバイト列は失われている。
                 jdbc.update("UPDATE ma_resource SET inline_bytes = NULL"
                                 + " WHERE tenant_id = ? AND session_id = ? AND resource_id = ?",
                         tenant, session, resourceId);
@@ -535,6 +541,8 @@ class ManagedActionsTest {
             if (List.of("missing", "digest", "corrupt", "unreferenced", "null-bytes").contains(fault)) {
                 // Omitting the preview is deliberate; its cause must still be
                 // greppable, and must never carry the stored payload.
+                // プレビューは意図的に省略する。省略理由はログを検索すれば分かる必要があり、保存された
+                // ペイロードそのものを含めてはならない。
                 assertThat(logged.list).anySatisfy(event ->
                         assertThat(event.getFormattedMessage()).contains(journal.id));
                 assertThat(logged.list).allSatisfy(event ->
@@ -547,6 +555,7 @@ class ManagedActionsTest {
         logged.list.clear();
         inputViews(tenant, session, plain.id);
         // A version 1 Action stops at the eligibility gate and must not warn.
+        // バージョン 1 の Action は対象判定で処理を終え、警告を出してはならない。
         assertThat(logged.list).isEmpty();
     }
 
@@ -594,6 +603,8 @@ class ManagedActionsTest {
                 case "mcp" -> wrapper.put("payloadJson", "{\"toolName\":\"managed_mcp_call\",\"input\":{\"grant\":\"internal authorization\"}}");
                 // The two guards no other arm reaches: a producer-added payload field, and a
                 // blank (not merely non-textual) runtimeSessionId.
+                // ほかのケースが到達しない 2 つの検査を扱う。生成元が追加したペイロードフィールドと、
+                // 値がテキスト型でないだけでなく空白である runtimeSessionId である。
                 case "payloadField" -> wrapper.put(
                         "payloadJson", "{\"toolName\":\"write_file\",\"input\":{},\"grant\":\"internal authorization\"}");
                 case "blankRuntime" -> wrapper.put("runtimeSessionId", "");
@@ -760,6 +771,8 @@ class ManagedActionsTest {
             // The journal itself now owns event-envelope validation, so an
             // envelope that is not a well-formed event is refused before
             // the Action store reads it.
+            // イベントエンベロープの検証はジャーナル自身が担当するようになった。正しい形式のイベント
+            // でなければ、Action ストアが読む前に拒否される。
             String expected =
                     "version".equals(field)
                             ? "managed_session_extension_record_rejected"
@@ -1228,6 +1241,11 @@ class ManagedActionsTest {
         // <= 3 was caught, against 7 for the literal hold this replaced.
         // The release latch and the hold await scale with the hold, so
         // widening the lease cannot strand them on a stale literal ceiling.
+        // 保持時間をリース期間に上限制御後の更新周期 6 回分を足した値とし、時間設定を変えても保持が
+        // リースを上回る関係を保つ。リース期限後にも更新機会が 6 回あるので、5 回以下の成功で停止する
+        // 更新ループは処理権を失う。3 周期の設定で検出できたのは 3 回以下の停止で、置き換え前の固定保持
+        // 時間では 7 回まで検出できた。解放用ラッチと保持の待機時間も連動させ、リースを延ばしても古い
+        // 固定上限に阻まれないようにする。
         long period = Math.max(1, Math.min(
                 properties.getDispatch().getLeaseRenewInterval().toMillis(),
                 lease.toMillis() / 3));
@@ -1253,6 +1271,8 @@ class ManagedActionsTest {
                 if ("resolveAction".equals(call.getMethod().getName())) {
                     // recover() scans every deliverable operation, so responses
                     // left behind by sibling tests reach this mock as well.
+                    // recover() は配送可能な操作をすべて走査するため、同じ組の別のテストが残した応答もこの
+                    // モックに届く。
                     if (!journal.id.equals(call.getArgument(2))) {
                         return null;
                     }
@@ -1273,6 +1293,8 @@ class ManagedActionsTest {
             // The claim precedes resolveAction's entry, so anchoring the hold
             // to `entered` guarantees the delivery is held past the lease
             // deadline however long dispatch and claiming took.
+            // 処理権は resolveAction への進入前に取得する。entered を保持時間の起点にすることで、
+            // ディスパッチや処理権取得にかかった時間にかかわらず、リース期限後まで配送を保留できる。
             long heldSince = System.currentTimeMillis();
             await().atMost(Duration.ofMillis(holdBudgetMillis))
                     .until(() -> System.currentTimeMillis() - heldSince >= holdMillis);
@@ -1454,6 +1476,8 @@ class ManagedActionsTest {
                 System.currentTimeMillis(), 9007199254740991L);
         // No recorded creator: the tenant-scoped caller answers, matching
         // the read semantics of a non-Workspace Session.
+        // 記録された作成者がいない場合は、テナントをスコープとする呼び出し元が回答する。Workspace
+        // に属さないセッションの読み取り規則と一致する。
         readAccepted(auth(post(path(anonymous, open.id) + "/responses"),
                 tenant, "anyone")
                         .header("Idempotency-Key", "open-answer")
@@ -1464,6 +1488,7 @@ class ManagedActionsTest {
         ActionJournal journal = action(tenant, owned,
                 System.currentTimeMillis(), 9007199254740991L);
         // Action responses inherit the private Session's read boundary.
+        // Action への回答には、非公開セッションと同じ読み取り権限の境界が適用される。
         mvc.perform(auth(post(path(owned, journal.id) + "/responses"),
                 tenant, "other")
                         .header("Idempotency-Key", "foreign-answer")

@@ -133,6 +133,7 @@ class ManagedAgentPreflightTest {
             assertTrue(check.detail().endsWith(
                     "advertises another capability digest"), check.detail());
             // Without the credentials file, each side has its own variable.
+            // 認証情報ファイルがない場合、両側がそれぞれ固有の変数を使う。
             assertEquals("give the Harness's QWEN_HOSTED_HARNESS_CAPABILITY_DIGEST"
                     + " and the control plane's QWEN_MANAGED_AGENT_CAPABILITY_DIGEST"
                     + " the same value", check.fix());
@@ -152,6 +153,7 @@ class ManagedAgentPreflightTest {
                     check.detail());
             assertEquals("install Qwen Code 0.26.0", check.fix());
             // Without a manifest the fix names no version.
+            // マニフェストがなければ、修正の案内でバージョンを指定しない。
             assertEquals("install the Qwen Code version the distribution manifest names",
                     ManagedAgentPreflight.harnessCheck(harness("http://127.0.0.1:"
                             + old.getAddress().getPort()), null).fix());
@@ -163,6 +165,7 @@ class ManagedAgentPreflightTest {
     @Test
     void tellsAFailedCompatibilityRequestFromAnIncompatibleHarness() throws IOException {
         // The probe is answered; the negotiation's own request is not.
+        // 最初の検査には応答があるが、ネゴシエーション自身の要求にはない。
         for (int second : new int[] {-1, 503}) {
             HttpServer server = sequenceServer(second);
             try {
@@ -178,6 +181,7 @@ class ManagedAgentPreflightTest {
                         ? "did not answer the compatibility request"
                         : "answered the compatibility request with HTTP 503"), check.detail());
                 // The response body is the Harness's text and stays out.
+                // 応答本文は Harness 側のテキストなので、出力に含めない。
                 assertFalse(check.detail().contains("forged"), check.detail());
             } finally {
                 server.stop(0);
@@ -196,6 +200,7 @@ class ManagedAgentPreflightTest {
             server.stop(0);
         }
         // A row that answers 503 names the URL it dialled.
+        // 503 を受けた行には、実際に接続した URL を示す。
         HttpServer failing = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         failing.createContext("/capabilities", exchange -> {
             exchange.sendResponseHeaders(503, -1);
@@ -214,6 +219,8 @@ class ManagedAgentPreflightTest {
 
     // Answers the first /capabilities request, then drops (-1) or answers
     // the next with that status and a body full of control characters.
+    // 最初の /capabilities には応答し、次は切断する（-1）か、指定ステータスと制御文字の多い本文で応答
+    // する。
     private static HttpServer sequenceServer(int second) throws IOException {
         HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         byte[] envelope = capabilities(DIGEST, "")
@@ -270,6 +277,7 @@ class ManagedAgentPreflightTest {
                         check.detail());
                 assertEquals("install Qwen Code 0.26.0", check.fix());
                 // Without a manifest there is nothing to compare.
+                // マニフェストがなければ比較できるものがない。
                 ManagedAgentPreflight.Check unknown =
                         ManagedAgentPreflight.harnessCheck(harness(url), null);
                 assertEquals(ManagedAgentPreflight.Status.PASS, unknown.status());
@@ -293,6 +301,7 @@ class ManagedAgentPreflightTest {
         String classPath = System.getProperty("java.class.path");
         try {
             // The row reads the manifest the distribution ships beside lib/.
+            // この行は配布物の lib/ の隣にあるマニフェストを読む。
             System.setProperty("java.class.path", jar.toString());
             ManagedAgentPreflight.Check harness = ManagedAgentPreflight.checks(
                     new String[] {
@@ -322,6 +331,8 @@ class ManagedAgentPreflightTest {
             throws IOException {
         // The probe meets one instance behind the origin, the negotiation
         // another: the row must not describe both as if they were one.
+        // 最初の検査とネゴシエーションが同じオリジンの背後で異なるインスタンスに届くため、両者を同一
+        // インスタンスのように記述してはならない。
         String probe = capabilities(DIGEST, "")
                 .replace("\"qwenCodeVersion\":\"0.26.0\"",
                         "\"qwenCodeVersion\":\"0.27.0\"");
@@ -342,6 +353,7 @@ class ManagedAgentPreflightTest {
     @Test
     void requiresTheLifecycleTheWorkspaceToolsNeed() throws IOException {
         // D3: ordinary files needs lifecycle v2 (external-files keeps v1).
+        // D3。通常の files はライフサイクル v2 が必要で、external-files は v1 を使い続ける。
         HttpServer textOnly = capabilitiesServer(capabilities(DIGEST, "")
                 .replace("\"lifecycleProtocolVersion\":1,", ""));
         HttpServer filesOnly = capabilitiesServer(
@@ -366,6 +378,7 @@ class ManagedAgentPreflightTest {
                     + " in the Harness environment; an explicit value replaces the whole"
                     + " list, so set it to hosted-workspace-files/1,hosted-workspace-shell/1", noShell.fix());
             // Profiles an AgentDefinition may select need their lifecycle too.
+            // AgentDefinition が選べるプロファイルにも、それぞれのライフサイクルが必要である。
             ManagedAgentProperties mcp = harness(
                     "http://127.0.0.1:" + filesOnly.getAddress().getPort());
             mcp.getHarness().setWorkspaceFilesEnabled(true);
@@ -381,6 +394,7 @@ class ManagedAgentPreflightTest {
         }
         // The fix keeps what the Harness already offers: the variable
         // replaces the whole list.
+        // この変数は一覧全体を置き換えるため、修正の案内には Harness がすでに提供しているものも残す。
         HttpServer mcpOnly = capabilitiesServer(
                 capabilities(DIGEST, "\"hosted-workspace-mcp/1\""));
         try {
@@ -408,6 +422,8 @@ class ManagedAgentPreflightTest {
             shell.getHarness().setWorkspaceShellEnabled(true);
             // Shell Sessions that pin MCP servers need workspace-shell-mcp/1.
             // The version matches, so the fix names the missing capability.
+            // MCP サーバーを固定する Shell セッションには workspace-shell-mcp/1 が必要。
+            // バージョンは一致するため、修正の案内では足りない機能を名指しする。
             ManagedAgentPreflight.Check noShellMcp =
                     ManagedAgentPreflight.harnessCheck(shell, "0.26.0");
             assertEquals(ManagedAgentPreflight.Status.WARN, noShellMcp.status());
@@ -435,12 +451,15 @@ class ManagedAgentPreflightTest {
         Path lib = Files.createDirectories(directory.resolve("lib"));
         Path jar = Files.writeString(lib.resolve("server.jar"), "");
         // Two levels below the root, so the first entry resolves nothing.
+        // ルートの2階層下なので、最初のエントリからは何も解決できない。
         Path elsewhere = Files.createDirectories(directory.resolve("elsewhere/deep"));
         Path other = Files.writeString(elsewhere.resolve("other.jar"), "");
         Path manifest = Files.writeString(directory.resolve("manifest.json"),
                 "{\"compatibility\":{\"qwenCodeVersion\":\"0.26.0\"}}");
         // The manifest the database row reads, found from any classpath
         // entry: the first one resolves to nothing.
+        // データベースの行が読むマニフェストは、どのクラスパスエントリからでも探す。最初のエントリからは
+        // 何も解決できない。
         assertEquals(manifest, ManagedAgentPreflight.findManifest(
                 other + java.io.File.pathSeparator + jar));
         assertEquals("0.26.0", ManagedAgentPreflight.manifestQwenCodeVersion(manifest));
@@ -457,6 +476,7 @@ class ManagedAgentPreflightTest {
         Path state = Files.createDirectory(directory.resolve("state"));
         ManagedAgentProperties properties = workerProperties(state);
         // A copy, because /proc/<pid>/exe resolves a symlink back to its target.
+        // /proc/<pid>/exe はシンボリックリンクの参照先を示すので、ここではコピーを使う。
         Path runtime = Files.copy(Path.of("/bin/sh"), directory.resolve("qwen-runtime"),
                 java.nio.file.StandardCopyOption.REPLACE_EXISTING);
         runtime.toFile().setExecutable(true);
@@ -474,6 +494,8 @@ class ManagedAgentPreflightTest {
         }
         // The same binary reached through a symlink: /proc names the target,
         // so the configured path has to be resolved before it is compared.
+        // シンボリックリンク経由で同じ実行ファイルに到達する場合、/proc は参照先を示す。
+        // 設定したパスも解決したうえで比較する必要がある。
         Path link = Files.createSymbolicLink(directory.resolve("current"), runtime);
         properties.getRuntimeBroker().setNodeExecutable(link.toString());
         Process throughLink = worker(link, state);
@@ -499,12 +521,14 @@ class ManagedAgentPreflightTest {
         properties.getRuntimeBroker().setDurableLocalProcess(false);
         Path node = node(directory);
         // Workers run `node <entry> managed-runtime-worker` in the state directory.
+        // ワーカーは状態ディレクトリで node <entry> managed-runtime-worker を実行する。
         Process worker = worker(node, state);
         Process other = worker(node, elsewhere);
         Process notWorker = new ProcessBuilder(node.toString(), "-c", "sleep 60 & wait")
                 .directory(state.toFile()).start();
         // The marker without the entry before it, or from another program,
         // is not a worker.
+        // 直前にエントリがないマーカーや、別のプログラムのマーカーはワーカーを示さない。
         Process imitation = new ProcessBuilder(node.toString(), "-c", "sleep 60 & wait",
                 "-f", "managed-runtime-worker").directory(state.toFile()).start();
         Process diagnostic = new ProcessBuilder("tail", "-f", "/dev/null",
@@ -523,6 +547,7 @@ class ManagedAgentPreflightTest {
             assertTrue(check.fix().startsWith("stop them before starting the server:"
                     + " systemctl kill --kill-whom=all"), check.fix());
             // A durable Broker adopts them, so the fix does not ask for a kill.
+            // 永続状態を使う Broker がこれらのワーカーを引き継ぐため、修正案で強制終了を勧めない。
             properties.getRuntimeBroker().setDurableLocalProcess(true);
             ManagedAgentPreflight.Check durable = ManagedAgentPreflight.workersCheck(
                     properties, () -> List.of(worker.toHandle()), false);
@@ -530,12 +555,15 @@ class ManagedAgentPreflightTest {
             assertTrue(durable.fix().startsWith("a durable Broker adopts them"),
                     durable.fix());
             // Online, a durable Broker's adopted workers look like leftovers.
+            // オンライン時には、永続状態を使う Broker が引き継いだワーカーが取り残されたワーカーのように
+            // 見える。
             ManagedAgentPreflight.Check adopted = ManagedAgentPreflight.workersCheck(
                     properties, () -> List.of(worker.toHandle()), true);
             assertEquals(ManagedAgentPreflight.Status.SKIP, adopted.status());
             assertTrue(adopted.detail().startsWith("online: the running durable Broker"),
                     adopted.detail());
             // Online, a worker that still has its parent belongs to the server.
+            // オンライン時、親プロセスが存続するワーカーはサーバーに属する。
             properties.getRuntimeBroker().setDurableLocalProcess(false);
             ManagedAgentPreflight.Check owned = ManagedAgentPreflight.workersCheck(
                     properties, () -> List.of(worker.toHandle()), true);
@@ -543,6 +571,7 @@ class ManagedAgentPreflightTest {
             assertEquals("online: no Runtime worker outlived an earlier run",
                     owned.detail());
             // The preflight process never counts itself.
+            // 事前検査のプロセス自身を数えることはない。
             assertEquals(ManagedAgentPreflight.WorkerMatch.MATCH,
                     ManagedAgentPreflight.workerMatch(worker.toHandle(),
                             state.toRealPath(), ProcessHandle.current().pid(), null));
@@ -564,6 +593,7 @@ class ManagedAgentPreflightTest {
         properties.getRuntimeBroker().setProvisioner("local-process");
         properties.getRuntimeBroker().setEnabled(false);
         // Online reports the same reason when no worker can exist.
+        // ワーカーが存在し得ない場合、オンラインでも同じ理由を報告する。
         ManagedAgentPreflight.Check disabled = ManagedAgentPreflight
                 .workersCheck(properties, List::of, true);
         assertEquals(ManagedAgentPreflight.Status.SKIP, disabled.status());
@@ -578,6 +608,8 @@ class ManagedAgentPreflightTest {
         ManagedAgentProperties properties = workerProperties(state);
         // Another uid's worker reads as this: its argv is world-readable,
         // /proc/<pid>/exe and cwd are not. Its pid is not one this run has.
+        // 別 UID のワーカーはこの状態に見える。argv は誰でも読めるが /proc/<pid>/exe と cwd は読めず、
+        // その PID は今回の実行が持つものではない。
         long foreign = ProcessHandle.current().pid() + 100_000L;
         ProcessHandle unreadable = handle(foreign, Optional.empty(),
                 Optional.of(new String[] {"/opt/qwen-code/dist/cli.js",
@@ -590,6 +622,7 @@ class ManagedAgentPreflightTest {
                 check.detail());
         assertEquals("run --check as root or as the service account", check.fix());
         // An ordinary process without the argv stays out of the count.
+        // 該当する argv がない通常のプロセスは件数に含めない。
         ProcessHandle other = handle(foreign, Optional.empty(),
                 Optional.of(new String[] {"-f", "/dev/null"}));
         assertEquals(ManagedAgentPreflight.Status.PASS, ManagedAgentPreflight
@@ -608,6 +641,7 @@ class ManagedAgentPreflightTest {
                         "/opt/qwen-code/dist/cli.js", "managed-runtime-worker"}));
         try {
             // The pid list is not the whole answer, so the row says so.
+            // PID 一覧は結果のすべてではないので、報告にもその旨を示す。
             ManagedAgentPreflight.Check check = ManagedAgentPreflight.workersCheck(
                     properties, () -> List.of(worker.toHandle(), unreadable), false);
             assertEquals(ManagedAgentPreflight.Status.WARN, check.status());
@@ -632,6 +666,7 @@ class ManagedAgentPreflightTest {
         Process second = worker(node, state);
         try {
             // The order the scan reports them in is not the order printed.
+            // 走査で報告される順序と表示順は異なる。
             ManagedAgentPreflight.Check check = ManagedAgentPreflight.workersCheck(
                     properties, () -> List.of(second.toHandle(), first.toHandle()), false);
             assertEquals(ManagedAgentPreflight.Status.WARN, check.status());
@@ -646,6 +681,7 @@ class ManagedAgentPreflightTest {
     }
 
     // A ProcessHandle whose /proc entry this run cannot read or does not have.
+    // 今回の実行では /proc のエントリがないか、読み取れない ProcessHandle。
     private static ProcessHandle handle(long pid, Optional<String> command,
             Optional<String[]> arguments) {
         ProcessHandle.Info info = new ProcessHandle.Info() {
@@ -731,6 +767,9 @@ class ManagedAgentPreflightTest {
         // stopped server's workers are. It starts in the state directory, so
         // the check cannot run before a `cd` lands, and its output cannot hold
         // the launcher's pipe open.
+        // 中継のシェルが終了し、停止したサーバーのワーカーと同じように親プロセスが変わる。
+        // 最初から状態ディレクトリで起動するため cd の反映より先に検査されることがなく、その出力が起動元
+        // のパイプを開いたままにすることもない。
         Process launcher = new ProcessBuilder("sh", "-c",
                 "\"$1\" -c 'sleep 60 & wait' /opt/qwen-code/dist/cli.js"
                         + " managed-runtime-worker >/dev/null 2>&1 & echo $!", "launcher",
@@ -742,6 +781,8 @@ class ManagedAgentPreflightTest {
         ProcessHandle handle = ProcessHandle.of(orphan).orElseThrow();
         // $! names the child at fork; until its own exec lands, /proc holds
         // the launcher's argv and the worker does not match yet.
+        // $! は fork 時の子を指す。子自身の exec が適用されるまでは /proc に起動元の argv があり、
+        // まだワーカーの条件に一致しない。
         long deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
         while (System.nanoTime() < deadline && !endsWithWorkerMarker(handle)) {
             Thread.sleep(10);
@@ -755,6 +796,7 @@ class ManagedAgentPreflightTest {
                     + orphan + ")", check.detail());
             // The service is running, so the fix does not advise a cgroup-wide
             // kill that would stop it.
+            // サーバーが動作中なので、それまで停止してしまう cgroup 全体の強制終了を修正案に載せない。
             assertFalse(check.fix().startsWith("stop them before starting the server"),
                     check.fix());
             assertTrue(check.fix().startsWith("online: to reap them without stopping"
@@ -789,6 +831,7 @@ class ManagedAgentPreflightTest {
                     + linked.pid() + ")", ManagedAgentPreflight.workersCheck(
                             properties, () -> List.of(linked.toHandle()), false).detail());
             // A worker keeps a state directory that was removed and created again.
+            // ワーカーは、一度削除されて同じパスに作り直された状態ディレクトリを保持している。
             Files.delete(removed);
             Files.createDirectory(removed);
             properties.getRuntimeBroker().setStateDirectory(removed.toString());
@@ -806,6 +849,7 @@ class ManagedAgentPreflightTest {
         assertEquals(ManagedAgentPreflight.Status.SKIP, missing.status());
         assertEquals("state directory does not exist yet", missing.detail());
         // A path that cannot be resolved is not a missing directory.
+        // パスが解決できない場合と、ディレクトリが存在しない場合は区別する。
         Path file = Files.writeString(directory.resolve("file"), "");
         properties.getRuntimeBroker().setStateDirectory(file.resolve("child").toString());
         ManagedAgentPreflight.Check unreadable =
@@ -823,6 +867,7 @@ class ManagedAgentPreflightTest {
 
     // A copy of sh named node: the command preflight reads is the
     // executable's own path.
+    // node という名前にした sh のコピーを使う。事前検査が読むコマンドは実行ファイル自身のパスである。
     private static Path node(Path directory) throws IOException {
         Path node = Files.copy(Path.of("/bin/sh"), directory.resolve("node"),
                 java.nio.file.StandardCopyOption.REPLACE_EXISTING);
@@ -832,6 +877,8 @@ class ManagedAgentPreflightTest {
 
     // `sleep & wait` keeps the shell in place, as a lone command would not
     // under bash, so the worker's argv survives on every /bin/sh.
+    // sleep & wait ならシェルがそのまま残り、どの /bin/sh でもワーカーの argv を維持できる。bash
+    // ではコマンドが1つだけだとシェルが残らない。
     private static Process worker(Path node, Path directory) throws IOException {
         return new ProcessBuilder(node.toString(), "-c", "sleep 60 & wait",
                 "/opt/qwen-code/dist/cli.js", "managed-runtime-worker")
@@ -839,6 +886,7 @@ class ManagedAgentPreflightTest {
     }
 
     // The shell's `sleep 60` child outlives it unless it is killed too.
+    // シェルの子 sleep 60 も終了させないと、シェル終了後も動き続ける。
     private static void reap(Process process) throws InterruptedException {
         process.descendants().forEach(ProcessHandle::destroyForcibly);
         process.destroyForcibly().waitFor();
@@ -847,6 +895,7 @@ class ManagedAgentPreflightTest {
     @Test
     void checksTheListenersInsteadOfBindingThemOnline() throws IOException {
         // Nothing accepts, so the backlog holds every connect below.
+        // 接続を受け付ける処理がないため、以下の全接続がバックログに入る。
         try (java.net.ServerSocket listener = new java.net.ServerSocket(0, 50,
                 java.net.InetAddress.getLoopbackAddress())) {
             ManagedAgentPreflight.Check open = ManagedAgentPreflight.listeningCheck(
@@ -856,13 +905,16 @@ class ManagedAgentPreflightTest {
                     + " is listening (online)", open.detail());
             int live = listener.getLocalPort();
             // --online=true reads as --online; another value fails.
+            // --online=true は --online として扱い、これ以外の指定値はこのケースで失敗する。
             List<String> valued = statuses("--check", "--online=true", "--server.port=" + live);
             assertTrue(valued.contains("server-port:PASS"), valued.toString());
             List<String> invalid = statuses("--check", "--online=maybe", "--server.port=" + live);
             assertTrue(invalid.contains("online:FAIL"), invalid.toString());
             // A malformed value still runs the remaining rows offline.
+            // 値が不正でも、残りの行はオフラインで実行する。
             assertTrue(invalid.contains("server-port:FAIL"), invalid.toString());
             // Offline, the busy port's fix points at --online.
+            // オフラインでポートが使用中の場合、修正の案内は --online を示す。
             ManagedAgentPreflight.Check busy = ManagedAgentPreflight.checks(new String[] {
                     "--check", "--server.port=" + live, "--spring.datasource.url="})
                     .stream().filter(check -> check.name().equals("server-port"))
@@ -876,6 +928,8 @@ class ManagedAgentPreflightTest {
         }
         // --online=false turns the mode off again: a free port binds, and the
         // last spelling on the command line wins.
+        // --online=false でモードを再び無効にする。空きポートならバインドでき、コマンドラインで最後に
+        // 指定した形式が優先される。
         List<String> offline = statuses("--check", "--online=false",
                 "--server.port=" + closed);
         assertTrue(offline.contains("server-port:PASS"), offline.toString());
@@ -894,6 +948,7 @@ class ManagedAgentPreflightTest {
         List<String> online = statuses("--check", "--online", "--server.port=" + closed);
         assertTrue(online.contains("server-port:FAIL"), online.toString());
         // Without a local-process Runtime, online gives the offline reason.
+        // ローカルプロセスの Runtime がなければ、オンラインでもオフラインと同じ理由を示す。
         ManagedAgentPreflight.Check workers = ManagedAgentPreflight.checks(new String[] {
                 "--check", "--online", "--server.port=" + closed, "--spring.datasource.url="})
                 .stream().filter(check -> check.name().equals("workers"))
@@ -926,6 +981,7 @@ class ManagedAgentPreflightTest {
             port = listener.getLocalPort();
             try (java.net.Socket client = new java.net.Socket("127.0.0.1", port)) {
                 // The server closes first, so the TIME_WAIT is on its port.
+                // サーバーが先に閉じるため、TIME_WAIT が残るのはサーバーのポートである。
                 listener.accept().close();
                 assertEquals(-1, client.getInputStream().read());
             }
@@ -944,6 +1000,7 @@ class ManagedAgentPreflightTest {
     @Test
     void rejectsAPortOutsideTheTcpRange() {
         // A bad port must fail its own row, not throw out of the report.
+        // 不正なポートはその行の失敗として報告し、例外で報告全体を止めてはならない。
         for (int port : new int[] {-1, 65536}) {
             ManagedAgentPreflight.Check offline =
                     ManagedAgentPreflight.portCheck("server", "127.0.0.1", port);
@@ -965,6 +1022,7 @@ class ManagedAgentPreflightTest {
     }
 
     // The smallest envelope HostedHarnessClient accepts, as the Harness sends it.
+    // Harness が送る形式で、HostedHarnessClient が受け付ける最小限のエンベロープ。
     private static String capabilities(String digest, String v2Profiles) {
         return "{\"v\":1,\"qwenCodeVersion\":\"0.26.0\",\"transports\":[\"rest\"],"
                 + "\"features\":[\"managed_session_journal_delta_v1\",\"hosted_harness_private_v1\"],"
@@ -979,6 +1037,7 @@ class ManagedAgentPreflightTest {
     }
 
     // Serves one body per /capabilities request, in order, the last one on.
+    // /capabilities の各要求に順番に本文を1つずつ返し、最後に達した後はその本文を返し続ける。
     private static HttpServer capabilitiesServer(List<String> bodies) throws IOException {
         HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         List<byte[]> bytes = bodies.stream()
@@ -998,6 +1057,7 @@ class ManagedAgentPreflightTest {
     }
 
     // Records the Authorization header of every request, the probe's first.
+    // 各要求の Authorization ヘッダーを記録する。最初は検査用の要求である。
     private static HttpServer capabilitiesServer(String body, List<String> authorizations)
             throws IOException {
         HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
@@ -1044,6 +1104,7 @@ class ManagedAgentPreflightTest {
                                     + server.getAddress().getPort()), null).status());
             // The probe's, then the negotiation's: both send the configured
             // token.
+            // 検査、ネゴシエーションの順に、どちらも設定済みのトークンを送る。
             assertEquals(2, authorizations.size(), authorizations.toString());
             authorizations.forEach(actual ->
                     assertEquals("Bearer token", actual, authorizations.toString()));
@@ -1085,6 +1146,7 @@ class ManagedAgentPreflightTest {
     @Test
     void explainsARejectedNegotiationToken() throws IOException {
         // The probe is answered; the negotiation's own request is refused.
+        // 検査には応答があるが、ネゴシエーション自身の要求は拒否される。
         HttpServer server = sequenceServer(401);
         try {
             ManagedAgentPreflight.Check check = ManagedAgentPreflight.harnessCheck(
@@ -1113,6 +1175,7 @@ class ManagedAgentPreflightTest {
     void keepsCredentialsInAMistypedHarnessUrlOutOfTheReport() throws IOException {
         // The parser's own message quotes the value it rejected, so the row
         // fails on the setting alone.
+        // パーサー自身のメッセージには拒否した値が引用されるため、報告行は設定名だけで失敗を示す。
         for (String base : List.of("user:secret@127.0.0.1:1",
                 " https://user:secret@127.0.0.1:1",
                 "user:secret@harness.internal:8080",
@@ -1131,10 +1194,13 @@ class ManagedAgentPreflightTest {
             assertTrue(check.fix().startsWith(
                     "set QWEN_MANAGED_AGENT_HARNESS_BASE_URL"), check.fix());
             // A forgotten scheme is the likeliest typo, so the fix names http.
+            // 最もありそうな入力ミスはスキームの記載漏れなので、修正案に http を示す。
             assertTrue(check.fix().contains("http"), check.fix());
         }
         // One trailing space still parses to a reachable probe, but the server
         // parses the property untrimmed and cannot start with it.
+        // 末尾に空白が1つあっても検査用には接続可能な値として解析できるが、サーバーは設定値をトリムせず
+        // 解析するため、その値では起動できない。
         HttpServer live = capabilitiesServer(capabilities(DIGEST, ""));
         try {
             ManagedAgentPreflight.Check padded = ManagedAgentPreflight.harnessCheck(
@@ -1156,6 +1222,7 @@ class ManagedAgentPreflightTest {
         assertEquals("x".repeat(200) + "...",
                 ManagedAgentPreflight.printable("x".repeat(500)));
         // The cut must not split a surrogate pair.
+        // 切り詰める位置でサロゲートペアを分断してはならない。
         assertEquals("x".repeat(199) + "\uD83D\uDE00" + "...",
                 ManagedAgentPreflight.printable(
                         "x".repeat(199) + "\uD83D\uDE00y"));
@@ -1167,6 +1234,7 @@ class ManagedAgentPreflightTest {
         byte[] envelope = capabilities(DIGEST, "")
                 .getBytes(java.nio.charset.StandardCharsets.UTF_8);
         // Invalid JSON: the newline and the escape are inside a string.
+        // 不正な JSON。改行とエスケープが文字列の内部にある。
         byte[] hostile = ("{\"v\":1,\"broken\":\"line\n\u001b[2JPASS harness"
                 + " forged\"}").getBytes(java.nio.charset.StandardCharsets.UTF_8);
         AtomicInteger requests = new AtomicInteger();
@@ -1181,6 +1249,8 @@ class ManagedAgentPreflightTest {
         try {
             // The negation is refused; the parser's message quotes the body,
             // so the row has to keep it on one line.
+            // 否定形は拒否され、パーサーのメッセージが本文を引用するため、報告行はそれを1行に収める必要が
+            // ある。
             ManagedAgentPreflight.Check check = ManagedAgentPreflight.harnessCheck(
                     harness("http://127.0.0.1:" + server.getAddress().getPort()),
                     "0.26.0");
@@ -1197,18 +1267,22 @@ class ManagedAgentPreflightTest {
     void readsTheArgvARealRuntimeWorkerHas() {
         // EmbeddedRuntimeBroker builds [node, <entry>, managed-runtime-worker],
         // and ProcessHandle.Info.arguments() leaves out argv[0].
+        // EmbeddedRuntimeBroker は [node, <entry>, managed-runtime-worker] を組み立てる。
+        // ProcessHandle.Info.arguments() には argv[0] は含まれない。
         assertTrue(ManagedAgentPreflight.isWorkerCommand("/opt/qwen-code/node/bin/node",
                 new String[] {"/opt/qwen-code/dist/cli.js", "managed-runtime-worker"},
                 null));
         assertFalse(ManagedAgentPreflight.isWorkerCommand("/opt/qwen-code/node/bin/node",
                 new String[] {"managed-runtime-worker"}, null));
         // The executable is the operator-configured one, matched by prefix.
+        // 実行ファイルは運用者が設定したもので、接頭辞の一致で判定する。
         assertTrue(ManagedAgentPreflight.isWorkerCommand("/usr/bin/nodejs",
                 new String[] {"/opt/qwen-code/dist/cli.js", "managed-runtime-worker"},
                 null));
         assertFalse(ManagedAgentPreflight.isWorkerCommand("tail",
                 new String[] {"-f", "/dev/null", "managed-runtime-worker"}, null));
         // A renamed build the Broker was told to use is a worker too.
+        // Broker に使うよう指定したビルドであれば、名前を変更していてもワーカーである。
         assertTrue(ManagedAgentPreflight.isWorkerCommand("/opt/qwen/bin/qwen-runtime",
                 new String[] {"/opt/qwen-code/dist/cli.js", "managed-runtime-worker"},
                 "/opt/qwen/bin/qwen-runtime"));
@@ -1221,6 +1295,7 @@ class ManagedAgentPreflightTest {
     void readsAReplacedServerBinaryAsTheServer() {
         assertTrue(ManagedAgentPreflight.isServerCommand("java"));
         // apt upgrade unlinks the binary under the running JVM.
+        // apt upgrade で稼働中の JVM の実行ファイルがアンリンクされる。
         assertTrue(ManagedAgentPreflight.isServerCommand("java (deleted)"));
         assertFalse(ManagedAgentPreflight.isServerCommand("node"));
     }
@@ -1373,6 +1448,7 @@ class ManagedAgentPreflightTest {
         assertEquals(ManagedAgentPreflight.Status.WARN, world.status());
         assertEquals("chmod 600 " + file, world.fix());
         // The server reads it at startup, so an unreadable file fails.
+        // サーバーが起動時に読むので、ファイルが読み取れなければ失敗する。
         properties.getHarness().setCredentialsFile(
                 directory.resolve("missing.env").toString());
         ManagedAgentPreflight.Check missing =
@@ -1380,6 +1456,7 @@ class ManagedAgentPreflightTest {
         assertEquals(ManagedAgentPreflight.Status.FAIL, missing.status());
         assertTrue(missing.fix().startsWith("chown it to the service account"));
         // An unusable path reports a row instead of ending the run.
+        // 利用できないパスでも実行全体を終了せず、結果の行を報告する。
         properties.getHarness().setCredentialsFile("/etc/qwen\0managed.env");
         assertEquals(ManagedAgentPreflight.Status.WARN,
                 ManagedAgentPreflight.credentialsFileCheck(properties).status());
@@ -1418,17 +1495,20 @@ class ManagedAgentPreflightTest {
             properties.getHarness().setBaseUrl(
                     "http://127.0.0.1:" + server.getAddress().getPort());
             // run() adds the validation row before the Harness row.
+            // run() は Harness の行より先に検証結果の行を追加する。
             assertEquals(ManagedAgentPreflight.Status.PASS,
                     ManagedAgentPreflight.startupValidationCheck(properties)
                             .status());
             assertEquals(ManagedAgentPreflight.Status.PASS,
                     ManagedAgentPreflight.harnessCheck(properties, null).status());
             // The probe's, then the negotiation's: both send the file's token.
+            // 検査、ネゴシエーションの順に、どちらもファイルのトークンを送る。
             assertEquals(2, authorizations.size(), authorizations.toString());
             authorizations.forEach(actual ->
                     assertEquals("Bearer " + token, actual,
                             authorizations.toString()));
             // A direct token beside the file is refused, so it is not sent.
+            // ファイルと直接指定のトークンの併用は拒否し、そのトークンは送らない。
             authorizations.clear();
             ManagedAgentProperties conflicting = new ManagedAgentProperties();
             conflicting.getHarness().setEnabled(true);
@@ -1514,15 +1594,18 @@ class ManagedAgentPreflightTest {
         assertEquals("set QWEN_MANAGED_AGENT_RUNTIME_BROKER_TOKEN",
                 ManagedAgentPreflight.brokerChecks(properties).get(0).fix());
         // A file startup has not read gets no advice to edit it.
+        // 起動時に読まなかったファイルについて、編集を勧めない。
         properties.getHarness().setCredentialsFile("/etc/harness.env");
         assertEquals("credentials were not read from /etc/harness.env;"
                 + " see the validation row",
                 ManagedAgentPreflight.brokerChecks(properties).get(0).fix());
         // Nor does one it never reads, while the Harness is disabled.
+        // Harness が無効でそもそも読まないファイルについても同様である。
         properties.getHarness().setEnabled(false);
         assertEquals("set QWEN_MANAGED_AGENT_RUNTIME_BROKER_TOKEN",
                 ManagedAgentPreflight.brokerChecks(properties).get(0).fix());
         // The Harness takes the Broker URL and token from the file together.
+        // Harness は Broker の URL とトークンの両方を同じファイルから取得する。
         Path textOnly = credentialsFile(directory, "token", DIGEST);
         ManagedAgentProperties bound = fromFile(textOnly, "http://127.0.0.1:1");
         List<ManagedAgentPreflight.Check> withoutBroker =
@@ -1558,12 +1641,14 @@ class ManagedAgentPreflightTest {
         properties.validateForPreflight();
         properties.getRuntimeBroker().setEnabled(true);
         // The standalone default resolves the Store and Broker to port 8080.
+        // スタンドアロンの既定設定では、Store と Broker はどちらもポート8080に解決される。
         assertEquals("http://127.0.0.1:8080",
                 properties.getSessionStore().getBaseUrl());
         assertEquals(ManagedAgentPreflight.Status.PASS,
                 urlRow(properties).status());
 
         // A configured internal connector origin is also the comparison target.
+        // 内部コネクターのオリジンを設定した場合は、それも比較対象になる。
         properties.getSessionStore().setBaseUrl("http://127.0.0.1:8081");
         ManagedAgentPreflight.Check moved = urlRow(properties);
         assertEquals(ManagedAgentPreflight.Status.WARN, moved.status());
@@ -1580,6 +1665,8 @@ class ManagedAgentPreflightTest {
 
         // A remote deployment's HTTPS origin is valid for the shared Spring
         // listener; there is no separate plaintext Broker socket to reject it.
+        // リモート環境の HTTPS オリジンは Spring の共用リスナーとして有効である。拒否の根拠となる別の
+        // 平文 Broker ソケットは存在しない。
         String https = "https://managed.example:8443";
         ManagedAgentPreflight.Check tls = urlCheck(https + "/", https);
         assertEquals(ManagedAgentPreflight.Status.PASS, tls.status());
@@ -1599,6 +1686,8 @@ class ManagedAgentPreflightTest {
         String origin = "http://127.0.0.1:8080";
         // Canonical http(s)://host[:port][/] spellings pass when the origin
         // matches, including case-insensitive scheme and host names.
+        // http(s)://host[:port][/] という正規形はオリジンが一致すれば通る。スキームとホストの大小文字は
+        // 区別しない。
         for (String url : List.of("http://127.0.0.1:8080", "http://127.0.0.1:8080/",
                 "HTTP://127.0.0.1:8080")) {
             assertEquals(ManagedAgentPreflight.Status.PASS,
@@ -1609,6 +1698,7 @@ class ManagedAgentPreflightTest {
         assertEquals(ManagedAgentPreflight.Status.PASS,
                 urlCheck("http://[::1]:8080", "http://[0:0:0:0:0:0:0:1]:8080").status());
         // Non-canonical WHATWG spellings and invalid ports/octets are refused directly.
+        // WHATWG で解釈できても正規形でない表記、不正なポートやオクテットは直接拒否する。
         for (String url : List.of("http://127.1:8080", "http://2130706433:8080",
                 "http://0177.0.0.1:8080", "http://127.0.0.010:8080",
                 "http:/127.0.0.1:8080", "http:///127.0.0.1:8080",
@@ -1620,6 +1710,7 @@ class ManagedAgentPreflightTest {
                     + ", which is not a valid URL", check.detail());
         }
         // Dot-segment paths are refused as non-origin URLs rather than folded.
+        // ドットセグメントを含むパスは折り畳まず、オリジンだけの URL でないため拒否する。
         for (String url : List.of("http://127.0.0.1:8080/./", "http://127.0.0.1:8080/proxy/..")) {
             ManagedAgentPreflight.Check check = urlCheck(url, origin);
             assertEquals(ManagedAgentPreflight.Status.FAIL, check.status(), url);
@@ -1627,6 +1718,7 @@ class ManagedAgentPreflightTest {
                     + ", which is not an http or https origin", check.detail());
         }
         // The Harness accepts only an http or https origin.
+        // Harness が受け付けるのは http または https のオリジンだけである。
         assertEquals(ManagedAgentPreflight.Status.FAIL,
                 urlCheck("127.0.0.1:8080", origin).status());
         ManagedAgentPreflight.Check ftp = urlCheck("ftp://127.0.0.1:8080", origin);
@@ -1637,6 +1729,7 @@ class ManagedAgentPreflightTest {
                 urlCheck("http://127.0.0.1:8080/broker", origin).status());
         // A host name the URI parser takes only as a registry authority is
         // still read as a host.
+        // URI パーサーがレジストリ形式の authority としてのみ受け取るホスト名も、ホストとして読み取る。
         assertEquals("the Hosted Harness refuses http://qwen_broker:8080,"
                 + " because it uses plain http outside the loopback interface",
                 urlCheck("http://qwen_broker:8080", origin).detail());
@@ -1644,6 +1737,8 @@ class ManagedAgentPreflightTest {
                 urlCheck("https://qwen_broker:port", origin).status());
         // Only whether the Harness accepts an https host with an xn-- label
         // depends on IDNA; plain http to one is refused either way.
+        // xn-- ラベルの HTTPS ホストを Harness が受け付けるかどうかだけが IDNA に依存する。
+        // そのホストへの平文 HTTP はどちらの場合も拒否する。
         assertEquals(ManagedAgentPreflight.Status.WARN,
                 urlCheck("https://xn--bcher-kva.example:8080", origin).status());
         assertEquals(ManagedAgentPreflight.Status.FAIL,
@@ -1681,6 +1776,7 @@ class ManagedAgentPreflightTest {
                 unset.check().detail());
         assertNull(unset.account());
         // Preflight running as the account checks as itself.
+        // 事前検査を対象アカウントとして実行した場合は、そのアカウント自身の権限で検査する。
         ManagedAgentPreflight.AccessCheck self =
                 ManagedAgentPreflight.serviceUserCheck("svc", "svc", name -> {
                     throw new AssertionError("no lookup for this process");
@@ -1731,6 +1827,7 @@ class ManagedAgentPreflightTest {
                 new ServiceAccount("qwen-preflight-stranger", ServiceAccountTest.OTHER_UID,
                         Set.of());
         // This process owns both files, so it alone can read them.
+        // このプロセスが両ファイルを所有し、読めるのはこのプロセスだけである。
         assertEquals(ManagedAgentPreflight.Status.PASS,
                 ManagedAgentPreflight.credentialsFileCheck(properties).status());
         ManagedAgentPreflight.Check credentials =
@@ -1763,6 +1860,8 @@ class ManagedAgentPreflightTest {
             throws IOException {
         // The kernel refuses the loop to the service account as to anyone, so
         // running the check as another account would tell nothing more.
+        // ループはサービスアカウントでもほかのアカウントでもカーネルが拒否する。別のアカウントで検査して
+        // も追加情報は得られない。
         ServiceAccountTest.assumeOthersCanSearchAbove(directory);
         ServiceAccountTest.mode(directory, "rwx--x--x");
         Path loop = Files.createSymbolicLink(directory.resolve("loop"), Path.of("loop"));
@@ -1786,6 +1885,9 @@ class ManagedAgentPreflightTest {
         // The modes shut this process out where they let the service account
         // in, so it cannot tell what the server reads, and says whom to run
         // the check as instead of judging the file.
+        // パーミッション上、サービスアカウントにはアクセスできてもこのプロセスにはできない。
+        // そのためサーバーが何を読めるかは判定せず、ファイルの評価を下す代わりにどのアカウントで実行すべ
+        // きかを示す。
         ServiceAccountTest.assumeOthersCanSearchAbove(directory);
         Path locked = Files.createDirectory(directory.resolve("locked"));
         Path searched = Files.createDirectory(directory.resolve("searched"));
@@ -1809,6 +1911,7 @@ class ManagedAgentPreflightTest {
             ManagedAgentProperties properties = new ManagedAgentProperties();
             properties.getHarness().setEnabled(true);
             // Where this process can look, it judges as the modes say.
+            // このプロセスから確認できる場合は、設定されたパーミッションに従って判定する。
             Path absent = open.resolve("harness.env");
             properties.getHarness().setCredentialsFile(absent.toString());
             assertEquals(new ManagedAgentPreflight.Check("credentials",
@@ -1818,6 +1921,8 @@ class ManagedAgentPreflightTest {
             assumeFalse(Files.isExecutable(locked), "root enters any directory");
             // Root reads whatever the modes say, but a credentials file this
             // process cannot reach may not be there at all.
+            // root はモードにかかわらず読めるが、このプロセスから到達できない認証情報ファイルが実際に存在
+            // するかどうかは分からない。
             Path missing = locked.resolve("harness.env");
             properties.getHarness().setCredentialsFile(missing.toString());
             assertEquals(new ManagedAgentPreflight.Check("credentials",
@@ -1827,6 +1932,8 @@ class ManagedAgentPreflightTest {
                     ManagedAgentPreflight.credentialsFileCheck(properties, root));
             // Nor that root reads a value file there whose property alone
             // tells it holds a secret, so the check would not open it.
+            // その場所の値ファイルを root が読むかどうかも確かめられない。設定名だけで秘密情報と分かる
+            // ため、検査はファイルを開かない。
             assertEquals(new ManagedAgentPreflight.Check("config",
                     ManagedAgentPreflight.Status.FAIL,
                     lockedValue + " is not readable by " + runner + ", which runs this check",
@@ -1834,6 +1941,7 @@ class ManagedAgentPreflightTest {
                     ManagedAgentPreflight.configFileCheck(lockedValue, root, runner,
                             "spring.datasource.password", Set.of()));
             // Nor can it see past a directory the account alone may enter.
+            // そのアカウントだけが入れるディレクトリの先を見ることもできない。
             assertEquals(new ManagedAgentPreflight.Check("config",
                     ManagedAgentPreflight.Status.FAIL,
                     behind + " is not readable by " + runner + ", which runs this check",
@@ -1841,6 +1949,8 @@ class ManagedAgentPreflightTest {
                     ManagedAgentPreflight.configFileCheck(behind, stranger));
             // Even for a config tree value file whose property alone tells it
             // holds a secret, which it then need not read.
+            // 設定ツリーの値ファイルでも同じである。設定名だけで秘密情報を含むと分かる場合、検査が内容を
+            // 読む必要はない。
             assertEquals(new ManagedAgentPreflight.Check("config",
                     ManagedAgentPreflight.Status.FAIL,
                     value + " is not readable by " + runner + ", which runs this check",
@@ -1848,6 +1958,7 @@ class ManagedAgentPreflightTest {
                     ManagedAgentPreflight.configFileCheck(value, stranger, runner,
                             "spring.datasource.password", Set.of()));
             // Nor read a file the account alone may, to judge what it holds.
+            // そのアカウントだけが読めるファイルについて、中身を判定するために読むこともできない。
             assertEquals(new ManagedAgentPreflight.Check("config",
                     ManagedAgentPreflight.Status.FAIL,
                     unread + " is not readable by " + runner + ", which runs this check",
@@ -1855,6 +1966,8 @@ class ManagedAgentPreflightTest {
                     ManagedAgentPreflight.configFileCheck(unread, stranger));
             // Nor a credentials file, which the startup validation reads as
             // this process, whoever the account.
+            // 認証情報ファイルも同様で、起動時の検証は対象アカウントが誰でも、実行中のこのプロセスの権限で
+            // 読む。
             properties.getHarness().setCredentialsFile(unread.toString());
             assertEquals(new ManagedAgentPreflight.Check("credentials",
                     ManagedAgentPreflight.Status.FAIL,
@@ -2009,6 +2122,7 @@ class ManagedAgentPreflightTest {
                             .status(), same[0] + "/" + same[1]);
         }
         // Flyway order, not text order: 1.9 comes before 1.10.
+        // テキスト順でなく Flyway の順序では、1.9 が 1.10 より先に来る。
         ManagedAgentPreflight.Check older =
                 ManagedAgentPreflight.schemaCheck("1.9", "1.10", valid);
         assertEquals(ManagedAgentPreflight.Status.WARN, older.status());
@@ -2037,6 +2151,8 @@ class ManagedAgentPreflightTest {
                 + " schema column is missing: ma_session.x", check.detail());
         // Neither a fresh database nor one an upgrade has yet to migrate is
         // held to this release's baseline.
+        // 新規のデータベースも、アップグレードでまだ移行が済んでいないものも、このリリースの基準を満たす
+        // よう要求されない。
         assertEquals(ManagedAgentPreflight.Status.PASS,
                 ManagedAgentPreflight.schemaCheck(null, "1", rewritten)
                         .status());
@@ -2060,6 +2176,7 @@ class ManagedAgentPreflightTest {
             assertEquals(ManagedAgentPreflight.Status.PASS,
                     ManagedAgentPreflight.schemaCheck(connection, "1").status());
             // What a release that rewrote its baseline finds in the database.
+            // ベースラインを書き換えたリリースから見たデータベースの状態。
             try (Statement statement = connection.createStatement()) {
                 statement.execute("ALTER TABLE ma_operation"
                         + " DROP CONSTRAINT ck_ma_operation_kind");
@@ -2193,6 +2310,7 @@ class ManagedAgentPreflightTest {
 
     // Binds the file the way startup validation does before run()'s
     // Harness row.
+    // run() の Harness 行を処理する前に、起動時の検証と同じ方法でファイルをバインドする。
     private static ManagedAgentProperties fromFile(Path file, String baseUrl) {
         ManagedAgentProperties properties = new ManagedAgentProperties();
         properties.getHarness().setEnabled(true);

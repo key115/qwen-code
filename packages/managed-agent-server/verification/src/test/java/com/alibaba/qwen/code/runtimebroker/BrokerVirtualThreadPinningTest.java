@@ -88,6 +88,8 @@ class BrokerVirtualThreadPinningTest {
         // JDBC admission requires the native session repository on the same
         // DataSource, so the latch gates the guarded findById SQL instead of
         // wrapping the repository.
+        // JDBC の受付には同じ DataSource のネイティブのセッションリポジトリが必要である。
+        // そのためリポジトリをラップせず、ロックで保護された findById の SQL 実行をラッチで制御する。
         DataSource gated = gateSessionReads(source, latch);
         service = com.alibaba.qwen.code.runtimebroker.service.BrokerServiceTestAccess.create(
                 ignored -> CompletableFuture.completedFuture(SCOPE),

@@ -12,6 +12,21 @@
 //! the verbs match the CLI subcommand names (`cua-driver recording start|
 //! stop|status`) and removes the "is this a setting write?" ambiguity of
 //! the old `set_*` name.
+//!
+//! 操作履歴の記録・再生に使う、プラットフォーム共通のツール。
+//!
+//! `ToolRegistry::register_recording_tools()` を通じて全プラットフォームで登録する。
+//!
+//! - `start_recording` はディスクへの操作履歴の記録を開始する。必要なら映像も録る。
+//! - `stop_recording` は履歴の記録を停止し、映像ファイルを確定する。
+//! - `get_recording_state` は現在の記録状態を問い合わせる。
+//! - `replay_trajectory` は以前に記録した操作履歴を再生する。
+//!
+//! `02f1f033..` で従来の切り替え式の `set_recording(enabled: bool)`
+//! から名称を変更した。理由は `JOURNAL_VIDEO.md` を
+//! 参照。操作を分けると CLI のサブコマンド
+//! （`cua-driver recording start| stop|status`）と動詞が揃い、
+//! 従来の `set_*` が設定の書き込みなのか分かりにくい問題も解消する。
 
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
@@ -127,6 +142,8 @@ impl Tool for StartRecordingTool {
         let record_video = args.bool_or("record_video", false);
         // Use the trusted connection when no named lifecycle was selected.
         // CLI recording commands without either key remain daemon-wide.
+        // 名前付きライフサイクルが選択されなければ信頼済みの接続を使う。
+        // どちらのキーもない CLI の録画コマンドは引き続きデーモン全体に作用する。
         let owner = args
             .opt_str("_session_id")
             .or_else(|| args.opt_str("_transport_session_id"));
@@ -142,6 +159,10 @@ impl Tool for StartRecordingTool {
                 // ffmpeg TCC prompt deadlock), surface the actual error
                 // prominently — the per-turn capture still runs, but the
                 // caller deserves to know the mp4 won't materialize.
+                // 映像を要求して失敗した場合（macOS の ffmpeg で TCC
+                // プロンプトがデッドロックした場合など）は、実際の
+                // エラーを目立つ形で示す。ターンごとのキャプチャは
+                // 続くが、mp4 が生成されないことは呼び出し元に伝える。
                 let video_failed = record_video && !state.video_active;
                 let video_note = if record_video && state.video_active {
                     " (video → recording.mp4)".to_string()
@@ -215,6 +236,9 @@ impl Tool for StopRecordingTool {
         // Manual stop is unconditional — `None` requester tears down whatever
         // recording is active. Session-scoped teardown is driven by the
         // registry-owned session-end hook, which calls `stop_owner(sid)`.
+        // 手動停止は無条件。要求元が `None` なら実行中の記録を
+        // すべて停止する。セッション単位での終了はレジストリの
+        // セッション終了フックが `stop_owner(sid)` を呼んで行う。
         match self.session.stop_owner(None) {
             Ok(()) => {
                 let state = self.session.current_state();
@@ -251,6 +275,7 @@ impl Tool for GetRecordingStateTool {
         GET_REC_DEF.get_or_init(|| ToolDef {
             name: "get_recording_state".into(),
             // Description ported from Swift `GetRecordingStateTool.swift`.
+            // Swift の `GetRecordingStateTool.swift` から移植した説明文。
             description: "Report the current trajectory recorder state: whether recording \
                 is enabled, the output directory (when enabled), and the 1-based counter \
                 for the next turn folder that will be written. Counter increments on every \
@@ -270,6 +295,7 @@ impl Tool for GetRecordingStateTool {
         // Match Swift text format 1:1:
         //   "✅ recording: enabled output_dir=<path> next_turn=<N>"
         //   "✅ recording: disabled"
+        // Swift と同じテキスト形式で出力する。
         let summary = if state.enabled {
             format!(
                 "recording: enabled output_dir={} next_turn={}",
@@ -305,6 +331,9 @@ impl Tool for ReplayTrajectoryTool {
             // Description ported from Swift `ReplayTrajectoryTool.swift`
             // with its caveats about element-indexed actions and recording-
             // during-replay semantics.
+            // 説明文は Swift の `ReplayTrajectoryTool.swift` から
+            // 移植した。要素インデックス指定の操作と、
+            // 再生中に記録した場合の挙動に関する注意も含む。
             description: "Replay a recorded trajectory by re-invoking every turn's tool call \
                 in lexical order. `dir` must point at a directory previously written by \
                 `start_recording`. Each `turn-NNNNN/` is parsed for `action.json`, and the \
@@ -341,6 +370,7 @@ impl Tool for ReplayTrajectoryTool {
 
     async fn invoke(&self, args: Value) -> ToolResult {
         // Swift error wording 1:1.
+        // Swift と同じエラー文を使う。
         let dir_str = match args.get("dir").and_then(|v| v.as_str()) {
             Some(v) if !v.is_empty() => v.to_owned(),
             _ => return ToolResult::error("Missing required string field `dir`."),
@@ -350,6 +380,7 @@ impl Tool for ReplayTrajectoryTool {
         let stop_on_error = args.bool_or("stop_on_error", true);
 
         // Expand ~/
+        // ~/ を展開する。
         let dir = {
             let p = std::path::PathBuf::from(&dir_str);
             if let Some(relative) = dir_str.strip_prefix("~/") {
@@ -371,6 +402,7 @@ impl Tool for ReplayTrajectoryTool {
         }
 
         // Collect and sort turn-NNNNN directories.
+        // turn-NNNNN ディレクトリを集めてソートする。
         let mut turn_dirs: Vec<_> = std::fs::read_dir(&dir)
             .map(|rd| {
                 rd.filter_map(|e| e.ok())
@@ -500,10 +532,12 @@ impl Tool for ReplayTrajectoryTool {
 }
 
 // ── helpers ───────────────────────────────────────────────────────────────────
+// ── 補助処理 ──
 
 fn recording_state_json(state: &RecordingState) -> Value {
     json!({
         // "recording" mirrors the Swift field name for parity.
+        // 「recording」は互換性を保つため Swift のフィールド名に合わせている。
         "recording": state.enabled,
         "enabled": state.enabled,
         "output_dir": state.output_dir,
@@ -515,6 +549,10 @@ fn recording_state_json(state: &RecordingState) -> Value {
         // `_session_id`), or null when started anonymously. Informational; the
         // proxy-exit teardown drives ownership via the daemon `session_end`
         // signal rather than reading this back.
+        // 実行中の記録を所有するセッション（デーモンが注入した
+        // `_session_id`）。匿名で開始した場合は null。参照用の情報であり、
+        // プロキシ終了時にこれを読み戻すことはない。所有関係を確認し
+        // て終了する際は、デーモンの `session_end` シグナルを使う。
         "owner": state.owner,
     })
 }
@@ -544,6 +582,11 @@ fn parse_action_json(path: &std::path::Path) -> anyhow::Result<(String, Value)> 
 // command it would run (read-only preview); `confirm: true` runs it. Marked
 // destructive + open_world so conforming MCP clients also gate it behind a
 // human approval. ffmpeg is invoked as a separate process, never linked.
+// Linux／Windows の映像バックエンドが外部プロセスとして呼び出す ffmpeg 用の、
+// 確認を必要とするインストーラー。`confirm` を指定しなければ、実行予定の
+// コマンドを表示するだけの読み取り専用プレビューとなり、`confirm: true` で
+// 実行する。MCP 準拠のクライアントでも利用者の承認を求められるよう、
+// destructive と open_world を付ける。ffmpeg は別プロセスとして実行し、リンクはしない。
 
 pub struct InstallFfmpegTool;
 static INSTALL_FFMPEG_DEF: OnceLock<ToolDef> = OnceLock::new();

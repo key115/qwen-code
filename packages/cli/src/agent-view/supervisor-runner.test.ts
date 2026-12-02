@@ -416,6 +416,10 @@ async function runTestSupervisor(
   let authToken: string | undefined = undefined;
   // Observe startup failures immediately; cleanup still awaits the original
   // promise so errors are reported before its directory can be removed.
+  //
+  // 日本語
+  // 起動時の失敗をすぐ監視する。後片付けでも元の Promise を待つため、
+  // ディレクトリを削除する前にエラーを報告できる。
   void supervisorPromise.then(
     () => {
       settled = true;

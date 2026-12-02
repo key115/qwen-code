@@ -125,6 +125,8 @@ class ExternalHttpRuntimeClientTest {
 
     // The retryable set is exactly 408/429/5xx; every other non-200 is
     // permanent. 3xx is already pinned above (302 must not be retried).
+    // 再試行可能なのは 408、429、5xx だけで、それ以外の 200 以外の応答は恒久的な失敗とする。
+    // 3xx については、302 を再試行してはならないことを上で検証している。
     @ParameterizedTest
     @ValueSource(ints = {503, 429, 408, 404, 409})
     void classifiesProviderStatusesIntoTheRetryableSet(int status) throws Exception {
@@ -209,6 +211,9 @@ class ExternalHttpRuntimeClientTest {
     // The request-level timeout is satisfied once headers arrive; a body
     // that then stalls past the deadline is what .orTimeout exists for.
     // The handler needs its own dispatch thread or this test deadlocks.
+    // 要求単位のタイムアウトはヘッダーの到着で役目を終える。その後、本文が期限を過ぎても進まない場合を
+    // 扱うのが .orTimeout である。このテストのハンドラーには専用の実行スレッドが必要で、共有すると
+    // デッドロックする。
     @Test
     void timesOutAStalledResponseBodyAsRetryable() throws Exception {
         var releaseBody = new CountDownLatch(1);

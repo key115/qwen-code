@@ -6,6 +6,10 @@
 
 // Mock os.homedir before anything else imports it. The holder is mutable so
 // individual tests can relocate "home" (the homeDir fingerprint component).
+//
+// 日本語
+// ほかの処理がインポートする前に os.homedir をモックする。
+// 値を変更できるようにして、各テストでホームの位置（フィンガープリント内の homeDir）を変える。
 const mockHome = vi.hoisted(() => ({ dir: '/uninitialized-mock-home' }));
 
 vi.mock('os', async (importOriginal) => {
@@ -37,6 +41,10 @@ import { resetTrustedFoldersForTesting } from './trustedFolders.js';
 
 // Keys written to fixture .env files leak into process.env via
 // loadEnvironment (by design); use a unique prefix and clean them up.
+//
+// 日本語
+// テストデータの .env で設定したキーは、loadEnvironment により仕様どおり process.env に入る。
+// 固有の接頭辞を使い、終了時に削除する。
 const TEST_ENV_PREFIX = 'SETTINGS_CACHE_TEST_';
 
 describe('loadSettingsCached', () => {
@@ -57,6 +65,11 @@ describe('loadSettingsCached', () => {
   // All fixtures carry the current settings version so loadSettings never
   // rewrites them (a migration self-write would turn the second call into a
   // legitimate miss and hide what these tests assert).
+  //
+  // 日本語
+  // テストデータはすべて現在の設定バージョンで作り、loadSettings が書き換えないようにする。
+  // 移行処理による書き換えがあると、2 回目の呼び出しで正当にキャッシュミスし、
+  // このテストで確認すべき動作が分からなくなる。
   const versioned = (settings: Record<string, unknown>) => ({
     [SETTINGS_VERSION_KEY]: SETTINGS_VERSION,
     ...settings,
@@ -69,6 +82,10 @@ describe('loadSettingsCached', () => {
     resetTrustedFoldersForTesting();
     // IDE trust feeds the ideTrust fingerprint component; clear it so state
     // never leaks between tests.
+    //
+    // 日本語
+    // IDE の信頼設定はフィンガープリントの ideTrust に反映する。
+    // テスト間で状態を引き継がないようリセットする。
     ideContextStore.clear();
   };
 
@@ -86,6 +103,10 @@ describe('loadSettingsCached', () => {
 
     // Sandbox every settings path inside tmpRoot: user/workspace via
     // QWEN_HOME + cwd, system/system-defaults via their test overrides.
+    //
+    // 日本語
+    // すべての設定パスを tmpRoot 内に限定する。ユーザーとワークスペースは QWEN_HOME と cwd で、
+    // システムとシステム既定値はテスト用の指定で上書きする。
     vi.stubEnv('QWEN_HOME', qwenHome);
     vi.stubEnv(
       'QWEN_CODE_SYSTEM_SETTINGS_PATH',
@@ -116,6 +137,10 @@ describe('loadSettingsCached', () => {
 
     // Identity is the strongest possible assertion: loadSettings() always
     // constructs a new LoadedSettings, so same instance ⇒ no reload ran.
+    //
+    // 日本語
+    // 同一インスタンスかどうかが最も確実な検証になる。loadSettings() は常に
+    // 新しい LoadedSettings を作るので、同一なら再読み込みは実行されていない。
     expect(second).toBe(first);
     expect(second.merged.model?.name).toBe('cached');
   });
@@ -203,6 +228,10 @@ describe('loadSettingsCached', () => {
   it('reloads when os.homedir() changes even if no settings path moves', () => {
     // The R2 corner: QWEN_HOME pins the user/system paths and no .env exists
     // anywhere, so only the homeDir fingerprint component can catch this.
+    //
+    // 日本語
+    // R2 の境界例。QWEN_HOME がユーザーとシステムのパスを固定し、.env がどこにもない。
+    // フィンガープリントの homeDir だけがこの変更を検出できる。
     const first = loadSettingsCached(workspaceDir);
 
     const otherHome = path.join(tmpRoot, 'home-2');
@@ -218,6 +247,12 @@ describe('loadSettingsCached', () => {
     // result: IDE trust is the one trust input that can change within a live
     // process (trustedFolders.json is a permanent singleton, folder-trust
     // toggles live in the settings files themselves).
+    //
+    // 日本語
+    // ideTrust は、古い信頼判断やマージ結果がキャッシュに残るのを防ぐ。
+    // IDE の信頼設定は、稼働中のプロセスで設定ファイルを変更せずに変わる唯一の信頼情報。
+    // trustedFolders.json は永続する単一インスタンスであり、
+    // フォルダーの信頼機能の切り替えは設定ファイルにある。
     const first = loadSettingsCached(workspaceDir);
 
     ideContextStore.set({ workspaceState: { isTrusted: true } });
@@ -244,6 +279,14 @@ describe('loadSettingsCached', () => {
     // hit-path fail-open (and the caching fail-open, since the rebuilt
     // fingerprint reads it too). loadSettings itself does not read it here
     // (the workspace dir is not process.cwd()), so the reload still succeeds.
+    //
+    // 日本語
+    // フィンガープリントの検証で想定外のエラーが起きたら、
+    // 例外を表に出さず完全な再読み込みに切り替える。isEntryFresh は最初に
+    // ideContextStore を読む。この読み取りを失敗させることで、
+    // キャッシュヒット時の代替経路と、キャッシュに保存できない場合の代替経路を検証できる。
+    // 新しいフィンガープリントの構築もここを読むため。loadSettings 自体は
+    // このケースで ideContextStore を読まない。ワークスペースのディレクトリが
     writeJson(userSettingsPath(), versioned({ model: { name: 'ok' } }));
     const first = loadSettingsCached(workspaceDir);
 
@@ -251,12 +294,17 @@ describe('loadSettingsCached', () => {
       throw new Error('boom');
     });
     const second = loadSettingsCached(workspaceDir);
-    expect(second).not.toBe(first); // reloaded, not a propagated error
-    expect(second.merged.model?.name).toBe('ok'); // ...and still correct
+    expect(second).not.toBe(first); // reloaded, not a propagated error（process.cwd() ではないため、再読み込みは成功する。）
+    expect(second.merged.model?.name).toBe('ok'); // ...and still correct（結果の内容も引き続き正しい。）
 
     // Recovery: the degraded call could not cache (rebuilding the fingerprint
     // also threw), so this first post-recovery call is itself a miss, then
     // subsequent calls hit normally.
+    //
+    // 日本語
+    // 復旧時の動作。代替の呼び出しでは、フィンガープリントの再構築も失敗したのでキャッシュできなかった。
+    // 復旧後の最初の呼び出しもキャッシュミスになり、
+    // それ以降の呼び出しは通常どおりヒットする。
     trustSpy.mockRestore();
     const third = loadSettingsCached(workspaceDir);
     expect(third.merged.model?.name).toBe('ok');
@@ -266,6 +314,10 @@ describe('loadSettingsCached', () => {
   it('does not cache a load failure and recovers once the file is fixed', () => {
     // A malformed operator sandbox policy must fail closed without caching
     // the failure, so a repaired file can be loaded normally.
+    //
+    // 日本語
+    // 運用者のサンドボックスポリシーが不正なら、安全のため処理を止めてキャッシュしない。
+    // 修復したファイルを正常に読み込めるようにする。
     fs.writeFileSync(userSettingsPath(), '{"tools":{"executionSandbox":');
 
     expect(() => loadSettingsCached(workspaceDir)).toThrow(
@@ -310,6 +362,9 @@ describe('loadSettingsCached', () => {
     }
 
     // 64 newer entries pushed the first workspace out of the LRU map.
+    //
+    // 日本語
+    // 新しい 64 項目が入り、最初のワークスペースが LRU マップから押し出された。
     expect(loadSettingsCached(workspaceDir)).not.toBe(first);
   });
 });

@@ -24,6 +24,12 @@ import static org.assertj.core.api.Assertions.assertThat;
  * <pre>
  * mvn -Dtest=ManagedSurfaceCaptureTest -Dcapability.parity.capture=true test
  * </pre>
+ *
+ * TypeScript の機能対応表が読み取る SurfaceRegistry のルート一覧のコピー（#15075）。
+ * コミット済みファイルとレジストリの一致はこのテストが確認する。レジストリを変更すると、
+ * コピーを再取得するまでビルドが失敗する。通常の検証はファイルに書き込まない。再取得は
+ * -Dcapability.parity.capture=true によって明示的に有効にする。普通のテスト実行が比較元を更新し
+ * てしまうと、2 回目の実行が初回に変更したデータとの比較で成功してしまうためである。
  */
 class ManagedSurfaceCaptureTest {
     private static final String CAPTURE_PROPERTY =

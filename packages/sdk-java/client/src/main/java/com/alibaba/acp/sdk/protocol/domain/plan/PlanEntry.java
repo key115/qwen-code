@@ -8,6 +8,7 @@ public class PlanEntry extends Meta {
     private PlanEntryStatus status;
 
     // Getters and setters
+    // ゲッターとセッター
     public String getContent() {
         return content;
     }

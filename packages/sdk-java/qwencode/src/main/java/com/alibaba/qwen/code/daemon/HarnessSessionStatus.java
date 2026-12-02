@@ -2,7 +2,7 @@ package com.alibaba.qwen.code.daemon;
 
 import java.util.Map;
 
-/** Validated live summary returned by the Hosted Harness. */
+/** Validated live summary returned by the Hosted Harness. （Hosted Harness が返す、検証済みの現在の状態の概要。） */
 public final class HarnessSessionStatus {
     private final String harnessSessionId;
     private final boolean activePrompt;
@@ -30,7 +30,7 @@ public final class HarnessSessionStatus {
         return raw;
     }
 
-    /** Null when an older Harness supplies no affirmative evidence. */
+    /** Null when an older Harness supplies no affirmative evidence. （古い Harness から明示的な証跡を取得できない場合は null。） */
     public HarnessRecoveryStatus getRecovery() {
         return recovery;
     }

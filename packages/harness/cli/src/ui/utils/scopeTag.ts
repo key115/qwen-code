@@ -15,6 +15,9 @@ import { theme } from '../semantic-colors.js';
  * visual stays consistent across light / dark / no-colour themes without
  * hard-coding hex values at the call site.
  */
+// ワークスペースのディレクトリ項目の横に示す、出所を表す色付きタグの形式。
+// color は実行時のテーマの意味別の色から取得する。
+// 呼び出し側に 16 進色を直書きせず、ライト、ダーク、無彩色の各テーマで表示の一貫性を保つ。
 export interface ScopeTag {
   label: string;
   color: string;
@@ -37,6 +40,10 @@ export interface ScopeTag {
  * candidate dropdown (DirectoryPathInput.tsx) so both surfaces describe the
  * same entry with identical wording and colouring.
  */
+// ディレクトリの WorkingDirectorySource を、範囲を示す読みやすいラベルとひと目で区別できるテーマ色に対応付ける。
+// session と command は黄の「session」、localSettings はリンク色の「project (local)」、projectSettings はシアンの「project」、userSettings は緑の「user」、cliArg と flagSettings は紫の「cli」と「--settings」、policySettings は赤の「policy」。
+// 不明な出所でのみ null を返す。
+// 信頼タブの一覧（TrustTab.tsx）と追加するディレクトリの候補（DirectoryPathInput.tsx）で共有し、同じ項目に同じ文言と色を使う。
 export function formatScopeTag(
   source: PermissionRuleSource | undefined,
 ): ScopeTag | null {
@@ -62,6 +69,7 @@ export function formatScopeTag(
 }
 
 /** Sources that cannot be added/deleted through the UI. */
+// UI で追加・削除できない出所。
 const READ_ONLY_SOURCES: ReadonlySet<PermissionRuleSource> = new Set([
   'policySettings',
   'flagSettings',
@@ -72,6 +80,7 @@ const READ_ONLY_SOURCES: ReadonlySet<PermissionRuleSource> = new Set([
  * Returns true when a permission rule source is read-only (not editable
  * through the /permissions UI).
  */
+// 権限ルールの出所が読み取り専用で、/permissions の UI から編集できない場合に true を返す。
 export function isReadOnlySource(source: PermissionRuleSource): boolean {
   return READ_ONLY_SOURCES.has(source);
 }
@@ -80,6 +89,8 @@ export function isReadOnlySource(source: PermissionRuleSource): boolean {
  * Maps a ToolConfirmationOutcome to a scope tag indicating where the
  * resulting rule will be stored. Used in permission prompt options.
  */
+// 権限プロンプトの選択肢で使用する。
+// ToolConfirmationOutcome を、その結果として作られるルールの保存先を示す範囲タグに変換する。
 export function formatOutcomeScopeTag(
   outcome: ToolConfirmationOutcome,
 ): ScopeTag | null {

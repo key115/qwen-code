@@ -3,6 +3,13 @@
 //! This is the fast, no-TCC-grant discovery tool. For the full per-window AX subtree
 //! with interactive element indices, use `get_window_state` (or
 //! `get_window_state` with `capture_mode="ax"` to skip the screenshot).
+//!
+//! get_accessibility_tree は、実行中のアプリと表示中の
+//! ウィンドウを含む軽量なデスクトップスナップショットを返す。
+//!
+//! TCC の許可を必要としない高速な探索ツール。操作可能な要素のインデックスを
+//! 含む、ウィンドウごとの完全な AX 部分ツリーには `get_window_state` を使う。
+//! スクリーンショットを省く場合は `get_window_state` に `capture_mode="ax"` を指定する。
 
 use async_trait::async_trait;
 use cua_driver_core::{
@@ -55,6 +62,7 @@ impl Tool for GetAccessibilityTreeTool {
 
     async fn invoke(&self, _args: Value) -> ToolResult {
         let _ = &self.state; // state not needed for this tool
+                             // このツールは状態を使用しない。
 
         let apps = crate::apps::list_running_apps();
         let windows = crate::windows::visible_windows();

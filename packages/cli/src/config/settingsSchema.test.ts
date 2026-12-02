@@ -68,11 +68,20 @@ describe('SettingsSchema', () => {
         // Pinned to the SDK vocabulary rather than restated as a literal, so
         // a permission mode added there without this schema following turns
         // this assertion red instead of shipping a stale editor enum.
+        //
+        // 日本語
+        // 同じリテラルを再定義せず、SDK の選択肢に照合する。
+        // SDK で権限モードが増え、このスキーマが追従しなければ、
+        // エディターに古い列挙を出荷する前にこの検証が失敗する。
         enum: DAEMON_APPROVAL_MODES.filter((mode) => mode !== 'plan'),
       },
     });
     // The key is workspace-restricted; the description is the only in-editor
     // signal, so it must say so (mirrored verbatim into the VSCode schema).
+    //
+    // 日本語
+    // ワークスペースでは指定できないキーであり、エディター内で分かるのは説明だけなので、
+    // 説明にその旨を記す必要がある。VS Code のスキーマには同じ文言が反映される。
     expect(allowedApprovalModes.description).toMatch(
       /values set in Workspace settings are ignored/,
     );
@@ -323,6 +332,12 @@ describe('SettingsSchema', () => {
     // registered once while the tool registry is built, so a mid-session
     // toggle would leave the dialog claiming the feature is on while the
     // tool is absent from the registry.
+    //
+    // 日本語
+    // requiresRestart には意味がある。Workflow ツールは
+    // ツールレジストリを構築するときに一度だけ登録される。
+    // セッションの途中で切り替えると、ダイアログでは機能がオンでも、
+    // レジストリにツールがないという状態になり得る。
     it('should keep dynamic workflows opt-in and restart-scoped', () => {
       expect(
         getSettingsSchema().tools.properties.workflowsEnabled,
@@ -376,6 +391,12 @@ describe('SettingsSchema', () => {
     // whole numbers in range: without them the write paths accept values the
     // runtime silently replaces with the default. The maximum is core's
     // constant so the schema cannot drift from the runtime contract.
+    //
+    // 日本語
+    // 型と範囲は resolveWebSearchTimeoutMs に合わせる。この関数は
+    // 範囲内の整数だけを受け付ける。制約がなければ書き込みは成功しても、
+    // ランタイムで値が黙って既定値に置き換わる。最大値にはコアの
+    // 定数を使い、スキーマとランタイムの仕様が食い違わないようにする。
     it('should bound tools.webSearch.timeoutMs to the runtime contract', () => {
       expect(
         getSettingsSchema().tools.properties.webSearch.properties.timeoutMs,
@@ -404,6 +425,13 @@ describe('SettingsSchema', () => {
     // mem0-settings.test.ts). Neither copy is derived from the other, so both
     // are asserted against the documented contract in
     // docs/users/features/mem0.md: drifting either one turns a test red.
+    //
+    // 日本語
+    // 同梱の Mem0 ランタイムも、別に持つ Zod の定義で同じフィールドを検証する。
+    // mem0-settings.ts の `int().min(1).max(30_000).default(5000)` は
+    // mem0-settings.test.ts で固定する。二つの定義は互いを生成元としていないので、
+    // 両方を docs/users/features/mem0.md に記載の仕様と照合する。
+    // 片方がずれてもテストが失敗する。
     it('should bound memory.mem0.timeoutMs to the runtime contract', () => {
       expect(
         getSettingsSchema().memory.properties.mem0.jsonSchemaOverride
@@ -492,6 +520,12 @@ describe('SettingsSchema', () => {
       // This value is not what bounds a peer: the inbound gate is (review-class
       // parity, an explicit hold or refuse), with the tighten-only workspace
       // ranking and the per-session inbox token around it.
+      //
+      // 日本語
+      // docs/design/2026-09-14-cross-session-messaging-default-on.md の変更から既定でオン。
+      // ピアを制限するのはこの値ではなく、受信時の判定。審査区分の一致や
+      // 明示的な保留または拒否を見て、さらにワークスペースでは制限の強化のみを認め、
+      // セッションごとに受信トークンを確認する。
       const crossSessionMessaging =
         getSettingsSchema().agents.properties.crossSessionMessaging;
 
@@ -508,6 +542,10 @@ describe('SettingsSchema', () => {
       expect(crossSessionInbound.type).toBe('enum');
       // Unset is not a fourth policy: it means approval-mode parity, which
       // the gate derives. A concrete default here would silence that.
+      //
+      // 日本語
+      // 未設定は第4のポリシーではなく、承認モードを揃えることを意味する。
+      // 受信時の判定で導出するため、ここで具体的な既定値を設定すると、その導出が働かなくなる。
       expect(crossSessionInbound.default).toBeUndefined();
       expect(crossSessionInbound.options).toEqual([
         { value: 'accept', label: 'Accept' },
@@ -528,6 +566,15 @@ describe('SettingsSchema', () => {
       // returns the five-minute default. A user who hand-edits
       // settings.json to the new value gets a silently shorter review
       // window, with the whole suite green.
+      //
+      // 日本語
+      // 選択肢はコアのテーブル、ここにある選択肢、生成された
+      // JSON Schema の三か所に存在する。コアに登録せずここだけに選択肢を加えても、
+      // どのテストも失敗しない。`parseHeldExpiry` は不明値の分岐で
+      // デバッグログ（既定では無効）を出し、
+      // 既定の5分を返す。ユーザーが settings.json を手で変更して
+      // 新しい値を指定すると、全テストが通ったまま、
+      // 知らされずに短い確認時間が適用される。
       const crossSessionHeldExpiry =
         getSettingsSchema().agents.properties.crossSessionHeldExpiry;
 
@@ -536,6 +583,10 @@ describe('SettingsSchema', () => {
       );
       // And the declared default must be one core resolves to a real
       // lifetime, not one that happens to fall back to it.
+      //
+      // 日本語
+      // 宣言した既定値は、コアが有効期間として明示的に扱う値でなければならない。
+      // 単にフォールバックでその期間になる値では不十分。
       expect(HELD_EXPIRY_OPTIONS).toContain(crossSessionHeldExpiry.default);
     });
 
@@ -593,6 +644,10 @@ describe('SettingsSchema', () => {
         expect(setting.category).toBe('Model');
         // Absent means no ceiling: a cadence is what an operator asks for,
         // not a number the project picks on their behalf.
+        //
+        // 日本語
+        // 未指定なら上限なし。実行頻度は運用者が指定するもので、
+        // プロジェクトが運用者に代わって決めるものではない。
         expect(setting.default).toBeUndefined();
         expect(setting.minimum).toBe(-1);
         expect(setting.maximum).toBe(cap);
@@ -684,9 +739,15 @@ describe('SettingsSchema', () => {
       const categories = new Set();
 
       // Collect categories from top-level settings
+      //
+      // 日本語
+      // トップレベルの設定からカテゴリを集める。
       Object.values(getSettingsSchema()).forEach((definition) => {
         categories.add(definition.category);
         // Also collect from nested properties
+        //
+        // 日本語
+        // 入れ子のプロパティからも集める。
         const defWithProps = definition as typeof definition & {
           properties?: Record<string, unknown>;
         };
@@ -714,6 +775,13 @@ describe('SettingsSchema', () => {
       // hot-reloadable — otherwise the SettingsWatcher suppresses MCP-only
       // edits and registerMcpHotReload never fires for the advertised
       // add/remove/restart/gating changes.
+      //
+      // 日本語
+      // この三つはランタイムが構成を反映する際の入力になる。mcpServers がサーバーのマップで、
+      // mcp.allowed と mcp.excluded は mcpGatingEqual が読む。いずれも
+      // ホットリロード対応が必要。対応していないと SettingsWatcher が MCP だけの編集を抑制し、
+      // 追加、削除、再起動、許可判定の変更で働くはずの
+      // registerMcpHotReload が実行されない。
       expect(getSettingsSchema().mcpServers.requiresRestart).toBe(false);
       expect(getSettingsSchema().mcp.properties!.allowed.requiresRestart).toBe(
         false,
@@ -725,6 +793,12 @@ describe('SettingsSchema', () => {
       // input), so it stays restart-required. The mcp parent node also stays
       // restart-required; the watcher resolves the longest-matching schema key,
       // so the flipped leaves win for allowed/excluded edits regardless.
+      //
+      // 日本語
+      // serverCommand は起動時に一度だけ参照し、以降の設定反映では使わないので、
+      // 再起動が必要なままにする。mcp の親ノードも再起動が必要なままにする。
+      // ウォッチャーは最長で一致するスキーマのキーを採用するので、
+      // allowed と excluded の編集では、切り替えた末端の設定が優先される。
       expect(
         getSettingsSchema().mcp.properties!.serverCommand.requiresRestart,
       ).toBe(true);
@@ -753,6 +827,9 @@ describe('SettingsSchema', () => {
           const def = definition as SettingDefinition;
           if (def.type === 'boolean') {
             // Boolean settings can have boolean or undefined defaults (for optional settings)
+            //
+            // 日本語
+            // 真偽値の設定の既定値は、真偽値または undefined（任意設定の場合）。
             expect(['boolean', 'undefined']).toContain(typeof def.default);
           }
           if (def.properties) {
@@ -777,6 +854,9 @@ describe('SettingsSchema', () => {
 
     it('should have showInDialog property configured', () => {
       // Check that user-facing settings are marked for dialog display
+      //
+      // 日本語
+      // ユーザー向け設定がダイアログに表示されることを確認する。
       expect(getSettingsSchema().general.properties.vimMode.showInDialog).toBe(
         true,
       );
@@ -802,6 +882,9 @@ describe('SettingsSchema', () => {
       ).toBe(true);
 
       // Check that advanced settings are hidden from dialog
+      //
+      // 日本語
+      // 高度な設定がダイアログから隠れていることを確認する。
       expect(getSettingsSchema().security.properties.auth.showInDialog).toBe(
         false,
       );
@@ -813,10 +896,13 @@ describe('SettingsSchema', () => {
       expect(getSettingsSchema().telemetry.showInDialog).toBe(false);
 
       // Check that some settings are appropriately hidden
+      //
+      // 日本語
+      // 一部の設定が適切に非表示になっていることを確認する。
       expect(getSettingsSchema().ui.properties.theme.showInDialog).toBe(true);
       expect(getSettingsSchema().ui.properties.customThemes.showInDialog).toBe(
         false,
-      ); // Managed via theme editor
+      ); // Managed via theme editor（テーマエディターで管理する。）
       expect(getSettingsSchema().ui.properties.accessibility.showInDialog).toBe(
         false,
       );
@@ -839,6 +925,11 @@ describe('SettingsSchema', () => {
       // Edited in settings.json, not from the in-browser Settings page: brand
       // is deployment identity, not a preference one viewer of a workspace
       // should be able to change for everyone else.
+      //
+      // 日本語
+      // ブラウザー内の Settings ページではなく settings.json で編集する。
+      // ブランドはデプロイメント全体の識別情報なので、ワークスペースの閲覧者一人が
+      // ほかの全員の設定を変えられる個人設定とは異なる。
       expect(brand.showInDialog).toBe(false);
 
       const { name, logoPath } = brand.properties;
@@ -888,6 +979,9 @@ describe('SettingsSchema', () => {
       expect(arrowKeysScrollTranscript).toBeDefined();
       expect(arrowKeysScrollTranscript.type).toBe('boolean');
       // Default must stay false — bare ↑/↓ are input-history keys.
+      //
+      // 日本語
+      // 既定値は false のままにする。単独の ↑ と ↓ は入力履歴に使う。
       expect(arrowKeysScrollTranscript.default).toBe(false);
       expect(arrowKeysScrollTranscript.showInDialog).toBe(true);
       expect(arrowKeysScrollTranscript.requiresRestart).toBe(false);
@@ -909,9 +1003,15 @@ describe('SettingsSchema', () => {
       expect(showToolCallArgs).toBeDefined();
       expect(showToolCallArgs.type).toBe('boolean');
       // Default must stay false — the compact tool view is the baseline.
+      //
+      // 日本語
+      // 既定値は false のままにする。簡潔なツール表示が標準である。
       expect(showToolCallArgs.default).toBe(false);
       expect(showToolCallArgs.showInDialog).toBe(true);
       // Read at render time, so no restart is needed.
+      //
+      // 日本語
+      // 描画時に参照するので、再起動は不要。
       expect(showToolCallArgs.requiresRestart).toBe(false);
     });
 
@@ -940,6 +1040,11 @@ describe('SettingsSchema', () => {
       // The runtime clamps the total cap to the tracked-id set size; the
       // schema maximum must match so editors reject values that the daemon
       // would otherwise silently clamp.
+      //
+      // 日本語
+      // ランタイムは合計上限を追跡 ID セットの大きさ以下に切り詰める。
+      // スキーマの最大値も合わせ、デーモンが黙って切り詰めるような値を
+      // エディター側で拒否できるようにする。
       expect(serve.maxConcurrentSubSessionsTotal.maximum).toBe(
         MAX_TRACKED_SPAWNED_SESSIONS,
       );
@@ -947,6 +1052,9 @@ describe('SettingsSchema', () => {
 
     it('should infer Settings type correctly', () => {
       // This test ensures that the Settings type is properly inferred from the schema
+      //
+      // 日本語
+      // Settings 型がスキーマから正しく推論されることを確認する。
       const settings: Settings = {
         ui: {
           theme: 'dark',
@@ -959,6 +1067,9 @@ describe('SettingsSchema', () => {
       };
 
       // TypeScript should not complain about these properties
+      //
+      // 日本語
+      // これらのプロパティで TypeScript のエラーが出ないこと。
       expect(settings.ui?.theme).toBe('dark');
       expect(settings.ui?.renderMode).toBe('raw');
       expect(settings.context?.includeDirectories).toEqual(['/path/to/dir']);
@@ -1007,6 +1118,13 @@ describe('SettingsSchema', () => {
       // `"stream-json"` — a documented, first-class CLI output format. The
       // settings schema drives VS Code validation of `.qwen/settings.json`, so
       // it must not reject a value the runtime accepts and runs.
+      //
+      // 日本語
+      // ランタイムは settings.json の `output.format` を
+      // `normalizeOutputFormat` 経由で読む。`"stream-json"` の場合は
+      // `OutputFormat.STREAM_JSON` を返す。これはドキュメントにある正式な CLI 出力形式。
+      // 設定スキーマは VS Code での `.qwen/settings.json` の検証に使われるため、
+      // ランタイムが受理して使う値を拒否してはいけない。
       const format = getSettingsSchema().output?.properties.format;
 
       expect(format.type).toBe('enum');
@@ -1014,6 +1132,11 @@ describe('SettingsSchema', () => {
       // Pin the options to the full runtime enum, array-derived (order
       // included) so a removed, added, or reordered core format fails this
       // test until the schema follows.
+      //
+      // 日本語
+      // 選択肢はランタイムの列挙全体から配列として求め、順序も含めて固定する。
+      // コア側で形式を削除、追加、並べ替えした場合、
+      // スキーマも追従するまでこのテストは失敗する。
       expect(values).toEqual(Object.values(OutputFormat));
     });
 

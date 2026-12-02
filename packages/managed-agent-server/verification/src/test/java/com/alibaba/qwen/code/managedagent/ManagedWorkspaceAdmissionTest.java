@@ -188,6 +188,7 @@ class ManagedWorkspaceAdmissionTest {
                 WorkspaceExecutionProfile.POLICY_REF);
         grant(tenant, "ws-ssh-child", "actor-a", true);
         // An open (unfenced) SSH storage registration naming the granted node.
+        // 利用を許可したノードを指す、フェンスを設けていない使用可能な SSH ストレージ登録。
         jdbc.update("INSERT INTO ma_storage"
                         + " (tenant_id,storage_id,storage_kind,registration_json,fence_operation_id)"
                         + " VALUES (?,?,?,?,NULL)",
@@ -203,12 +204,16 @@ class ManagedWorkspaceAdmissionTest {
         properties.getHarness().setApprovalMode("default");
         // D5′: the SSH arm of admitsPublicChildAgents — provisioner, a
         // configured node and session isolation; extension execution stays off.
+        // D5′。admitsPublicChildAgents の SSH 分岐にはプロビジョナー、設定済みノード、セッションの分離
+        // が必要で、拡張の実行は引き続き無効である。
         properties.getRuntimeBroker().setProvisioner("ssh-process");
         properties.getRuntimeBroker().getSsh().setEnabled(true);
         properties.getRuntimeBroker().getSsh().setNodes(List.of(node));
         assertThat(properties.admitsPublicChildAgents()).isTrue();
         // The autowired registry reads the context's SSH settings live; grant
         // the node access there for this test and restore afterwards.
+        // 自動配線されたレジストリはコンテキストの SSH 設定をその都度読む。このテスト用にそこでノードへ
+        // のアクセスを許可し、終了後に戻す。
         var contextSsh = contextProperties.getRuntimeBroker().getSsh();
         contextSsh.setEnabled(true);
         contextSsh.setNodes(List.of(node));
@@ -569,6 +574,8 @@ class ManagedWorkspaceAdmissionTest {
         // A bound Session whose Workspace files admission is off must not
         // borrow the unbound arm: reds if the workspace()==null guard is
         // deleted from the capability disjunct.
+        // 関連付け済みのセッションで Workspace ファイルの受付が無効なら、未関連付け用の分岐を使っては
+        // ならない。機能判定の選択肢から workspace が null であるというガードを削ると失敗する。
         UnavailableHarnessConnector filesOffAttachments = new UnavailableHarnessConnector() {
             @Override
             public boolean isAvailable() { return true; }
@@ -971,6 +978,9 @@ class ManagedWorkspaceAdmissionTest {
         // The WebShell create route has no post-service re-read that could
         // mask the replay probe: with the grant revoked, the recorded
         // creation command must answer 404 here, never a 202 replay.
+        // WebShell の作成ルートはサービス呼び出し後に再読み取りしないため、再実行の判定を隠せない。
+        // 許可を取り消した後は、記録済み作成コマンドへの応答は 404 であり、202 の再生を返してはなら
+        // ない。
         mvc.perform(post("/api/agent/web-shell/v1/sessions/create")
                         .header(TenantContextFilter.HEADER, tenant)
                         .principal(actor(tenant, "actor-a"))
@@ -1033,6 +1043,8 @@ class ManagedWorkspaceAdmissionTest {
                 registry, new com.alibaba.qwen.code.managedagent.harness.SdkHarnessRules());
         // The plain store instance is no Spring proxy, so its @Transactional
         // boundaries come from the template.
+        // 直接生成したストアは Spring プロキシではないため、@Transactional の境界はテンプレートで設定
+        // する。
         TransactionTemplate transaction = new TransactionTemplate(
                 transactionManager);
         List<InputBlock> input = List.of(new InputBlock("text", "go"));
@@ -1040,6 +1052,7 @@ class ManagedWorkspaceAdmissionTest {
                 service.submitTurn(tenant, "actor-a", "submit", sessionId,
                         input).replayed()).isFalse());
         // The creator's own retry replays the recorded outcome.
+        // 作成者自身の再試行では記録済みの結果を再生する。
         transaction.executeWithoutResult(status -> assertThat(
                 service.submitTurn(tenant, "actor-a", "submit", sessionId,
                         input).replayed()).isTrue());
@@ -1047,6 +1060,8 @@ class ManagedWorkspaceAdmissionTest {
         // A second actor in the same tenant must never see it — not with
         // the same body, and not with a different one (which would turn the
         // 409 into an oracle confirming the key is live).
+        // 同じテナントの別の実行主体には、本文が同じでも異なっても結果を見せてはならない。
+        // 本文違いのときだけ 409 を返すと、そのキーが現存することを確認できてしまう。
         transaction.executeWithoutResult(status ->
                 assertThatThrownBy(() -> service.submitTurn(tenant, "actor-b",
                         "submit", sessionId, input))
@@ -1131,10 +1146,14 @@ class ManagedWorkspaceAdmissionTest {
         // operation row records the last-visible status — CLOSED or
         // ARCHIVED, the two pre-delete states a bound delete admits — and
         // the Session row becomes a tombstone.
+        // 関連付け済みセッションの削除で残る永続状態を確認する。操作行は最後に可視だった CLOSED または
+        // ARCHIVED を記録し、セッション行は削除済みを示す行になる。この 2 状態が関連付け済みセッションで
+        // 削除を受け付ける開始状態である。
         recordDelete(tenant, sessionId, "CLOSED");
 
         // The recorded rename answers with the Session as last visible —
         // its pre-delete status — rather than a 404 or a 409.
+        // 記録済みの名前変更は 404 や 409 ではなく、最後に参照できた削除前のセッション状態を返す。
         transaction.executeWithoutResult(status -> {
             var replay = service.renameSession(tenant, "actor-a", "rename",
                     sessionId, "new title");
@@ -1146,6 +1165,9 @@ class ManagedWorkspaceAdmissionTest {
         // tombstone a readable non-creator meets the reads' not-found —
         // workspace_unavailable is the live-Session refusal — and an actor
         // without a grant gets the same not-found.
+        // 結果を返すのはそのセッション自身の実行主体に限る。削除済みの行を読める作成者以外の主体には、
+        // 読み取り時と同じ未検出を返す。workspace_unavailable は生存中のセッションでの拒否である。
+        // 許可を持たない主体も同じ未検出となる。
         transaction.executeWithoutResult(status ->
                 assertThatThrownBy(() -> service.renameSession(tenant,
                         "actor-b", "rename", sessionId, "new title"))
@@ -1216,6 +1238,8 @@ class ManagedWorkspaceAdmissionTest {
                 };
         // actor-a settles the rename synchronously; the receipt is COMPLETED
         // before actor-b's raced call below.
+        // actor-a は名前変更を同期的に確定する。下の actor-b の呼び出しと競合する時点では、受領記録は
+        // COMPLETED となっている。
         ManagedAgentService recorder = new ManagedAgentService(gated,
                 new RequestDigests(), mock(HarnessCoordinator.class), harness,
                 registry, new com.alibaba.qwen.code.managedagent.harness.SdkHarnessRules());
@@ -1258,6 +1282,7 @@ class ManagedWorkspaceAdmissionTest {
         assertThat(store.findCommand(tenant, "RENAME_SESSION", "rename")
                 .orElseThrow().status()).isEqualTo("COMPLETED");
         // The COMPLETED arm answers the identical request identically.
+        // COMPLETED の分岐でも同じ要求には同じ応答を返す。
         transaction.executeWithoutResult(status ->
                 assertThatThrownBy(() -> settleService.renameSession(tenant,
                         "actor-b", "rename", sessionId, "new title"))
@@ -1267,6 +1292,7 @@ class ManagedWorkspaceAdmissionTest {
                                     .isEqualTo("workspace_unavailable");
                         }));
         // The recorder still replays its own completed outcome.
+        // 記録した本人は引き続き自身の完了済みの結果を再生できる。
         transaction.executeWithoutResult(status -> {
             var replay = settleService.renameSession(tenant, "actor-a",
                     "rename", sessionId, "new title");
@@ -1341,6 +1367,8 @@ class ManagedWorkspaceAdmissionTest {
 
         // actor-z holds no grant row at all: the recorded key and a fresh
         // key answer alike for every title shape.
+        // actor-z には許可行が一切ない。どの形式のタイトルでも、記録済みキーと新しいキーで同じ応答と
+        // なる。
         for (String title : new String[] {"t".repeat(300), "",
                 "bad\ntitle", "new title"}) {
             assertNotFound(service, transaction, tenant, sessionId, "rename",
@@ -1408,6 +1436,8 @@ class ManagedWorkspaceAdmissionTest {
 
         // Same key and same title, but a different Session: not the
         // recorded request, so no replay — and Y keeps its title.
+        // キーとタイトルが同じでも、セッションが違えば記録済みの要求には該当しない。再生は行わず、Y
+        // のタイトルは変わらない。
         transaction.executeWithoutResult(status ->
                 assertThatThrownBy(() -> service.renameSession(tenant,
                         "actor-b", "rename", sessionY, "new title"))
@@ -1467,6 +1497,8 @@ class ManagedWorkspaceAdmissionTest {
         // The non-recorder OPERATOR's same-title replay meets the same
         // refusal the completed outcome answers, and the recorder's row
         // stays untouched.
+        // 記録者以外の OPERATOR が同じタイトルで再送しても、完了済みの結果と同じ拒否を返し、記録者の行を
+        // 変更しない。
         transaction.executeWithoutResult(status ->
                 assertThatThrownBy(() -> service.renameSession(tenant,
                         "actor-b", "rename", sessionId, "new title"))
@@ -1488,6 +1520,7 @@ class ManagedWorkspaceAdmissionTest {
                 Integer.class, tenant, sessionId)).isZero();
 
         // The recorder's own retry resumes the settlement to completion.
+        // 記録者自身の再試行は確定処理を再開し、完了させる。
         transaction.executeWithoutResult(status -> assertThat(
                 service.renameSession(tenant, "actor-a", "rename", sessionId,
                         "new title").replayed()).isTrue());
@@ -1687,6 +1720,11 @@ class ManagedWorkspaceAdmissionTest {
     // plain access read answers NONE (the invisible-404 shape a caller
     // already meets below a valid role) and creation keeps its domain
     // 404, instead of a valueOf IllegalArgumentException surfacing a 500.
+    // 保存済みのロールが列挙値の範囲外なら、ロールをあらかじめ絞らない読み取りでも権限を与えない。
+    // この値が存在し得るのは V53 の CHECK 制約を経由しない外部の書き込みがあった場合だけである。
+    // 通常のアクセス読み取りは NONE とし、有効なロールに満たない呼び出し元がすでに受ける、存在を明かさ
+    // ない 404 と同じ扱いにする。作成もそのドメインの 404 を維持し、valueOf の
+    // IllegalArgumentException による 500 を返さない。
     @Test
     void anOutOfEnumStoredRoleFailsClosedAtEveryRoleRead() {
         String tenant = UUID.randomUUID().toString();
@@ -1774,6 +1812,7 @@ class ManagedWorkspaceAdmissionTest {
                 Map.of("type", "text", "text", "again"));
 
         // The creator lookup gates the service; other readers are not creators.
+        // サービスの利用可否は作成者の照会結果で判定する。他の読み取り可能な主体は作成者として扱わない。
         assertThat(registry.createdSession(tenant, "actor-a", sessionId))
                 .isTrue();
         assertThat(registry.createdSession(tenant, "actor-b", sessionId))
@@ -1783,6 +1822,8 @@ class ManagedWorkspaceAdmissionTest {
         // The lookup pins this Session, not any bound Session the actor
         // created in the tenant: actor-b's own Session does not admit
         // actor-a, and vice versa.
+        // 照会はテナント内でその主体が作成した任意の関連付け済みセッションではなく、対象セッション自身を
+        // 指定する。actor-b のセッションは actor-a を受け付けず、その逆も同様である。
         String otherSession = store.insertWorkspaceSessionCommand(SessionCreationCommand.builder()
                 .tenantId(tenant)
                 .actorId("actor-b")
@@ -1813,6 +1854,9 @@ class ManagedWorkspaceAdmissionTest {
         // Unarchive stays gated for bound Sessions even under the opt-in.
         // It throws before any command row is written, so the rename probe
         // after it cannot collide with a leftover PENDING operation.
+        // オプトインが有効でも、ワークスペースに関連付いたセッションのアーカイブ解除は拒否する。
+        // コマンド行の書き込み前に例外となるので、後の名前変更の検査が残存する PENDING 操作と競合する
+        // ことはない。
         assertThatThrownBy(() -> transaction.execute(status ->
                 gated.beginSessionMutation(tenant, "UNARCHIVE_SESSION",
                         "unarchive-1", digest, sessionId,
@@ -1823,6 +1867,8 @@ class ManagedWorkspaceAdmissionTest {
         // Rename is the one lifecycle-adjacent mutation the enabled store
         // opens for a bound Session: it begins PENDING and completes with
         // the new title.
+        // 有効化したストアが関連付け済みセッションに許可するライフサイクルに近い更新は、名前変更だけで
+        // ある。PENDING で始まり、新しいタイトルで完了する。
         var rename = transaction.execute(status ->
                 gated.beginSessionMutation(tenant, "RENAME_SESSION",
                         "rename-1", digest, sessionId,
@@ -1834,6 +1880,7 @@ class ManagedWorkspaceAdmissionTest {
                         "renamed title", "boot")).title())
                 .isEqualTo("renamed title");
         // Cancel stays open for a bound Session under the opt-in.
+        // オプトインを有効にした関連付け済みセッションでは、引き続きキャンセルできる。
         assertThat(gated.insertCancelCommand(tenant, "CANCEL", "cancel-1",
                 digest, sessionId, admission.turnId()).turnId())
                 .isEqualTo(admission.turnId());
@@ -1849,6 +1896,8 @@ class ManagedWorkspaceAdmissionTest {
         String digest = "sha256:" + "a".repeat(64);
         // A Session pinned to a compiled stored definition (D8c-1) passes
         // the later-Turn gate exactly like qwen-code.
+        // 保存済み定義をコンパイルして固定したセッション（D8c-1）は、qwen-code と同じく後続ターンの受付
+        // 判定を通る。
         String agentId = "agent_" + "b".repeat(32);
         new JdbcManagedAgentDefinitionStore(jdbc, new RequestDigests()).create(tenant, "def",
                 "def-digest", agentId, "c".repeat(64),
@@ -1867,6 +1916,8 @@ class ManagedWorkspaceAdmissionTest {
                 .sessionId();
         // A Session whose snapshotted profile refs are not the frozen pair
         // is refused too, even with the qwen-code agent.
+        // セッションに保存したプロファイル参照が固定済みの組と異なれば、エージェントが qwen-code
+        // でも拒否する。
         register(tenant, "ws-drift", "storage-drift");
         grant(tenant, "ws-drift", "actor-a", true);
         String driftedId = store.insertWorkspaceSessionCommand(SessionCreationCommand.builder()
@@ -1909,6 +1960,8 @@ class ManagedWorkspaceAdmissionTest {
                                 .isEqualTo("workspace_unavailable"));
         // The same shape on the frozen profile with the qwen-code agent
         // stays admitted.
+        // 同じ形でも、固定済みのプロファイルと qwen-code エージェントの組み合わせなら引き続き
+        // 受け付ける。
         assertThat(enabled.getWebShellSession(tenant, "actor-a", controlId)
                 .capabilities().workspaceTurns()).isTrue();
         ManagedAgentService disabled = new ManagedAgentService(store,
@@ -1941,6 +1994,8 @@ class ManagedWorkspaceAdmissionTest {
         // A Harness that lost the Session answers the notification with a
         // 4xx (a HarnessHttpFailure). The notification is best-effort, so the
         // rename still completes synchronously.
+        // セッションを失った Harness は通知に 4xx（HarnessHttpFailure）を返す。通知は可能な範囲で行う
+        // ため、名前変更自体は同期的に完了する。
         HarnessHttpFailure lost = mock(HarnessHttpFailure.class);
         UnavailableHarnessConnector harness =
                 new UnavailableHarnessConnector() {
@@ -1982,6 +2037,8 @@ class ManagedWorkspaceAdmissionTest {
 
         // The lost notification never fails the request: the SQL title is
         // already durable, so the rename answers 200 and its receipt completes.
+        // 通知を失っても要求は失敗しない。SQL のタイトルはすでに永続化されているので、名前変更は 200
+        // を返し、受領記録は完了する。
         transaction.executeWithoutResult(status -> assertThat(
                 service.renameSession(tenant, "actor-a", "rename-1", sessionId,
                         "first").replayed()).isFalse());
@@ -1993,6 +2050,7 @@ class ManagedWorkspaceAdmissionTest {
                         + " AND tenant_id = ? AND operation = 'RENAME_SESSION' AND idempotency_key = ?",
                 String.class, tenant, "rename-1")).isEqualTo("COMPLETED");
         // No pending row survives to wedge a fresh key on session_operation_active.
+        // 保留行は残らないため、新しいキーが session_operation_active で妨げられることはない。
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM"
                         + " ma_request_receipt WHERE namespace = 'SESSION_COMMAND' AND tenant_id = ?"
                         + " AND session_id = ? AND state = 'PENDING'",
@@ -2011,6 +2069,7 @@ class ManagedWorkspaceAdmissionTest {
         String tenant = UUID.randomUUID().toString();
         String otherTenant = UUID.randomUUID().toString();
         // Each Workspace differs from the admitted one in exactly one guard.
+        // 各ワークスペースは、受理されるワークスペースとちょうど 1 つのガード条件だけが異なる。
         register(tenant, "ws-valid", "storage-valid",
                 WorkspaceExecutionProfile.CONFIG_REF,
                 WorkspaceExecutionProfile.POLICY_REF);
@@ -2036,6 +2095,8 @@ class ManagedWorkspaceAdmissionTest {
                 Clock.systemUTC(), ignored -> {}, registry, enabled, new com.alibaba.qwen.code.managedagent.harness.SdkHarnessRules());
         // An unproxied store has no @Transactional; creation resolves the
         // Workspace only inside a transaction, as the Spring bean provides.
+        // プロキシを経由しないストアでは @Transactional は適用されない。作成時のワークスペースの解決は、
+        // Spring Bean が通常提供するのと同じくトランザクション内でのみ行う。
         TransactionTemplate transaction = new TransactionTemplate(
                 transactionManager);
         List<Map<String, Object>> input = List.of(
@@ -2044,6 +2105,7 @@ class ManagedWorkspaceAdmissionTest {
 
         for (String workspace : List.of("ws-policy", "ws-tenant")) {
             // Captured first so the label survives when nothing is thrown.
+            // 例外が発生しなかった場合にもラベルを残せるよう、先に取得する。
             Throwable thrown = catchThrowable(() -> transaction.execute(status ->
                     gated.insertWorkspaceSessionCommand(SessionCreationCommand.builder()
                             .tenantId(tenant)
@@ -2059,6 +2121,8 @@ class ManagedWorkspaceAdmissionTest {
                     .isInstanceOfSatisfying(ManagedAgentException.class, error -> {
                         // The store's message, not the registry's "Workspace is
                         // unavailable.", ties the refusal to the store guard.
+                        // 拒否がストア側のガードによるものだと特定するため、レジストリの「Workspace is
+                        // unavailable.」ではなくストアからのメッセージを確認する。
                         assertThat(error.getMessage()).isEqualTo(
                                 "Hosted Workspace execution is not available.");
                         assertThat(error.getStatus())
@@ -2076,6 +2140,8 @@ class ManagedWorkspaceAdmissionTest {
 
         // The same store admits the Workspace that passes every guard, so the
         // refusals above come from the policy and mount-tenant checks alone.
+        // 同じストアがすべてのガードを満たすワークスペースを受け付けるので、上の拒否はポリシーとマウント
+        // のテナントの検査だけに由来すると分かる。
         assertThat(transaction.execute(status ->
                 gated.insertWorkspaceSessionCommand(SessionCreationCommand.builder()
                         .tenantId(tenant)
@@ -2125,6 +2191,8 @@ class ManagedWorkspaceAdmissionTest {
                 // The opt-in is off and the 3-arg registration's profile
                 // refs are drifted, so the refusal is over-determined and
                 // cannot isolate the isWorkspaceFilesAvailable clause.
+                // オプトインが無効で、3 引数版登録のプロファイル参照も規定から外れている。拒否理由が複数成立
+                // するため、このケースだけでは isWorkspaceFilesAvailable の条件を切り分けられない。
                 .andExpect(jsonPath("$.capabilities.workspaceTurns")
                         .value(false));
         mvc.perform(post("/api/agent/web-shell/v1/sessions/create")
@@ -2297,6 +2365,10 @@ class ManagedWorkspaceAdmissionTest {
     // creator keeps OPERATOR, a second operator submits; once only the
     // creator drops, submit and rename meet the family's domain 409 — and
     // cancel, exempt from the facts, still aborts that live Turn.
+    // 受付範囲の拡大と作成者に基づく制限を 1 つのケースで検証する。作成者が OPERATOR を保つ間は 2
+    // 人目のオペレーターも送信できる。作成者だけが降格すると送信と名前変更はこの操作系列の
+    // ドメインエラー 409 を返すが、この条件を必要としないキャンセルは実行中のターンを引き続き中断
+    // する。
     @Test
     void aSecondOperatorSubmitsUntilTheCreatorsFactsFail() {
         String tenant = UUID.randomUUID().toString();
@@ -2324,6 +2396,8 @@ class ManagedWorkspaceAdmissionTest {
                 "workspace_unavailable");
         // Cancel is the exception that needs no facts: admission reaches
         // the Turn lookup for the operator even after the creator falls.
+        // キャンセルはこれらの事実を必要としない例外である。作成者が降格した後でも、オペレーターの要求は
+        // ターンの検索まで進む。
         assertRefused(() -> service.cancelTurn(tenant, "operator2",
                 "cancel-1", sessionId, "turn_missing"), "turn_not_found");
     }
@@ -2407,12 +2481,15 @@ class ManagedWorkspaceAdmissionTest {
         assertThat(enabled.getWebShellSession(tenant, "actor-a", sessionId)
                 .capabilities().workspaceTurns()).isTrue();
         // The opt-in clause: the same caller and Session without it.
+        // オプトインの条件を確認する。同じ呼び出し元とセッションでオプトインだけを無効にする。
         assertThat(optedOut.getWebShellSession(tenant, "actor-a", sessionId)
                 .capabilities().workspaceTurns()).isFalse();
 
         // Only the creator drops; actor-b keeps OPERATOR and the Workspace
         // drains, so the Session's creator-keyed facts fail while the
         // second operator's own role is intact.
+        // 降格するのは作成者だけである。actor-b は OPERATOR を保ち、ワークスペースはドレイン状態に入る。
+        // 2 人目自身のロールは維持されるが、セッションの作成者に基づく条件が成立しなくなる。
         jdbc.update("UPDATE ma_workspace_access SET role = 'READER'"
                 + " WHERE tenant_id = ? AND workspace_id = 'ws-a'"
                 + " AND actor_id = ?", tenant,
@@ -2425,6 +2502,8 @@ class ManagedWorkspaceAdmissionTest {
                 .capabilities().workspaceTurns()).isFalse();
         // New work splits the readable-below-OPERATOR 403 from the
         // admitted-OPERATOR 409 domain refusal.
+        // 新しい作業では、読み取り可能だが OPERATOR 未満の主体に対する 403 と、OPERATOR として受理された
+        // 後のドメインによる 409 拒否を区別する。
         assertRefused(() -> enabled.submitTurn(tenant, "actor-a", "submit",
                 sessionId, List.of(new InputBlock("text", "go"))),
                 "session_operation_forbidden");
@@ -2433,6 +2512,8 @@ class ManagedWorkspaceAdmissionTest {
                 "workspace_unavailable");
         // Cancelling aborts work already running and needs role and shape
         // alone: the OPERATOR passes admission and meets the missing Turn.
+        // キャンセルはすでに実行中の作業を中断するもので、必要なのはロールと受付形式だけである。
+        // OPERATOR は受付を通過し、対象ターンがないことを示す結果に到達する。
         assertRefused(() -> enabled.cancelTurn(tenant, "actor-b", "cancel-b",
                 sessionId, "turn_missing"), "turn_not_found");
         assertRefused(() -> enabled.cancelTurn(tenant, "actor-a", "cancel",
@@ -2453,6 +2534,8 @@ class ManagedWorkspaceAdmissionTest {
         // Cancelling cites the admission shape, so closing the Session
         // restores the legacy refusal instead of writing a CANCEL command
         // for a Turn that can no longer run.
+        // キャンセルは受付時の形式を考慮するため、セッションのクローズ後は従来どおり拒否する。
+        // もう実行できないターンに対して CANCEL コマンドは書かない。
         jdbc.update("UPDATE ma_session SET status = 'CLOSED'"
                 + " WHERE tenant_id = ? AND session_id = ?",
                 tenant, sessionId);
@@ -2484,6 +2567,7 @@ class ManagedWorkspaceAdmissionTest {
                 "rename", sessionId, "Renamed"), "workspace_unavailable");
         // The rename was refused before its command was written, so no
         // PENDING command blocks a later operation.
+        // 名前変更はコマンドを書き込む前に拒否された。後続操作を妨げる PENDING コマンドは残らない。
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM"
                 + " ma_request_receipt WHERE namespace = 'SESSION_COMMAND' AND tenant_id = ? AND"
                 + " state = 'PENDING'", Integer.class, tenant))
@@ -2524,6 +2608,9 @@ class ManagedWorkspaceAdmissionTest {
         // role gate runs before any recorded key is honoured: a READER
         // retrying another caller's key with identical content is refused
         // 403, and the OPERATOR's own retry replays its recorded admission.
+        // 送信側の操作系列ではコマンドの再生を実行主体のスコープで分けないため、保存済みキーを認める前に
+        // ロールを検査する。READER が別の呼び出し元のキーを同じ内容で再送しても 403 を返し、OPERATOR
+        // 本人の再試行には記録済みの受付を再生する。
         assertRefused(() -> service.submitTurn(tenant, "actor-b",
                 "submit-1", sessionId, input), "session_operation_forbidden");
         assertRefused(() -> service.submitTurn(tenant, "actor-b",
@@ -2554,6 +2641,8 @@ class ManagedWorkspaceAdmissionTest {
         // Re-registration flips the admission gate off; the recorded
         // admission must still answer the same-key retry — replay is a read
         // of the record, not a re-admission.
+        // 再登録で受付を無効にしても、同じキーの再試行には記録済みの受付を返す。再生は記録の読み取りで
+        // あり、新しい受付は行わない。
         jdbc.update("UPDATE ma_workspace SET"
                 + " workspace_generation = workspace_generation + 1"
                 + " WHERE tenant_id = ?", tenant);
@@ -2602,6 +2691,7 @@ class ManagedWorkspaceAdmissionTest {
         var selection = new WorkspaceSelection("ws-a", ".");
         List<InputBlock> input = List.of(new InputBlock("text", "go"));
         // Workspace resolution runs inside the creation transaction.
+        // ワークスペースは作成トランザクション内で解決する。
         TransactionTemplate transaction = new TransactionTemplate(
                 transactionManager);
         CommandAdmission first = transaction.execute(status ->
@@ -2611,6 +2701,8 @@ class ManagedWorkspaceAdmissionTest {
         assertThat(first.replayed()).isFalse();
         // The recorded create answers through a files outage; only a fresh
         // key meets the availability refusal.
+        // files が利用できない間も、記録済みの作成には応答できる。可用性を理由に拒否するのは新規のキー
+        // だけである。
         CommandAdmission replay = transaction.execute(status ->
                 workspaceFilesService(tenant, false).createWorkspaceSession(
                         tenant, "actor-a", "create-1", "qwen-code", null,
@@ -3040,6 +3132,8 @@ class ManagedWorkspaceAdmissionTest {
     // The delete flow's durable footprint, as the lifecycle admission
     // writes it: a DELETE operation row naming the last-visible status,
     // then the Session row as a tombstone.
+    // ライフサイクルの受付が永続化する削除の記録。まず DELETE の操作行に最後に可視だった状態を記録し、
+    // 次にセッション行を削除済みとして残す。
     private void recordDelete(String tenant, String sessionId,
             String statusBefore) {
         jdbc.update("INSERT INTO ma_operation (operation_ref, scope_kind, scope_id,"

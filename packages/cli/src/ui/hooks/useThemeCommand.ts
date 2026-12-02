@@ -61,6 +61,9 @@ export const useThemeCommand = (
     (themeName: string | undefined) => {
       if (!themeManager.setActiveTheme(themeName)) {
         // If theme is not found, open the theme selection dialog and set error message
+        //
+        // 日本語
+        // テーマが見つからなければ、テーマ選択ダイアログを開いてエラーメッセージを設定する。
         setIsThemeDialogOpen(true);
         setThemeError(
           t('Theme "{{themeName}}" not found.', {
@@ -68,7 +71,7 @@ export const useThemeCommand = (
           }),
         );
       } else {
-        setThemeError(null); // Clear any previous theme error on success
+        setThemeError(null); // Clear any previous theme error on success（成功時は以前のテーマエラーを消す。）
       }
     },
     [setThemeError],

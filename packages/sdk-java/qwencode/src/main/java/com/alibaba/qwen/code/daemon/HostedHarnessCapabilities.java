@@ -4,7 +4,7 @@ import java.util.Collections;
 import java.util.ArrayList;
 import java.util.List;
 
-/** Negotiated private protocol contract for one Hosted Harness process. */
+/** Negotiated private protocol contract for one Hosted Harness process. （1 つの Hosted Harness プロセスに対し、ネゴシエーションで合意した非公開プロトコルの仕様。） */
 public final class HostedHarnessCapabilities {
     private final int currentProtocolVersion;
     private final List<Integer> supportedProtocolVersions;

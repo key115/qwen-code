@@ -53,6 +53,9 @@ describe('BaseSelectionList', () => {
   ];
 
   // Helper to render the component with default props
+  //
+  // 日本語
+  // 既定の props でコンポーネントを描画する補助関数。
   const renderComponent = (
     props: Partial<
       BaseSelectionListProps<
@@ -110,6 +113,9 @@ describe('BaseSelectionList', () => {
       const output = lastFrame();
 
       // Use regex to assert the structure: Indicator + Whitespace + Number + Label
+      //
+      // 日本語
+      // 印、空白、番号、ラベルの順に並ぶことを正規表現で検証する。
       expect(output).toMatch(/›\s+1\.\s+Item A/);
       expect(output).toMatch(/\s+2\.\s+Item B/);
       expect(output).toMatch(/\s+3\.\s+Item C/);
@@ -159,6 +165,9 @@ describe('BaseSelectionList', () => {
       renderComponent({}, 0); // Item A selected
 
       // Check renderItem context colors against the mocked theme
+      //
+      // 日本語
+      // renderItem のコンテキストが渡す色をモックテーマと照合する。
       expect(mockRenderItem).toHaveBeenCalledWith(
         items[0],
         expect.objectContaining({
@@ -170,9 +179,12 @@ describe('BaseSelectionList', () => {
     });
 
     it('should apply primary color to unselected, enabled items', () => {
-      renderComponent({}, 0); // Item A selected, Item C unselected/enabled
+      renderComponent({}, 0); // Item A selected, Item C unselected/enabled（項目 A が選択中。項目 C は有効で、選択されていない。）
 
       // Check renderItem context colors for Item C
+      //
+      // 日本語
+      // 項目 C について renderItem のコンテキストの色を確認する。
       expect(mockRenderItem).toHaveBeenCalledWith(
         items[2],
         expect.objectContaining({
@@ -187,6 +199,9 @@ describe('BaseSelectionList', () => {
       renderComponent({}, 0); // Item A selected, Item B disabled
 
       // Check renderItem context colors for Item B
+      //
+      // 日本語
+      // 項目 B について renderItem のコンテキストの色を確認する。
       expect(mockRenderItem).toHaveBeenCalledWith(
         items[1],
         expect.objectContaining({
@@ -199,9 +214,15 @@ describe('BaseSelectionList', () => {
 
     it('should apply success color to disabled items if they are selected', () => {
       // The component should visually reflect the selection even if the item is disabled.
+      //
+      // 日本語
+      // 無効な項目でも、選択されていれば表示に反映すること。
       renderComponent({}, 1); // Item B (disabled) selected
 
       // Check renderItem context colors for Item B
+      //
+      // 日本語
+      // 項目 B について renderItem のコンテキストの色を確認する。
       expect(mockRenderItem).toHaveBeenCalledWith(
         items[1],
         expect.objectContaining({
@@ -240,6 +261,9 @@ describe('BaseSelectionList', () => {
       }));
 
       // We must increase maxItemsToShow (default 10) to see the 10th item and beyond
+      //
+      // 日本語
+      // 10 番目以降の項目まで確認するために、maxItemsToShow を既定の 10 より大きくする必要がある。
       const { lastFrame } = renderComponent({
         items: longList,
         maxItemsToShow: 15,
@@ -276,6 +300,9 @@ describe('BaseSelectionList', () => {
 
     const renderScrollableList = (initialActiveIndex: number = 0) => {
       // Define the props used for the initial render and subsequent rerenders
+      //
+      // 日本語
+      // 初回描画とその後の再描画で使用する props を定義する。
       const componentProps: BaseSelectionListProps<
         string,
         { value: string; label: string; key: string }
@@ -304,6 +331,9 @@ describe('BaseSelectionList', () => {
       );
 
       // Function to simulate the activeIndex changing over time
+      //
+      // 日本語
+      // 時間の経過に伴う activeIndex の変化を模擬する関数。
       const updateActiveIndex = async (newIndex: number) => {
         vi.mocked(useSelectionList).mockReturnValue({
           activeIndex: newIndex,
@@ -350,7 +380,7 @@ describe('BaseSelectionList', () => {
       output = lastFrame();
       expect(output).toContain('Item 2');
       expect(output).toContain('Item 4');
-      expect(output).not.toContain('Item 5'); // Item 5 should no longer be visible
+      expect(output).not.toContain('Item 5'); // Item 5 should no longer be visible（項目 5 は表示されなくなること。）
     });
 
     it('should pin the scroll offset to the end if selection starts near the end', async () => {
@@ -424,6 +454,9 @@ describe('BaseSelectionList', () => {
 
       await waitFor(() => {
         // Item 6 (index 5) should be selected
+        //
+        // 日本語
+        // 項目 6（インデックス 5）が選択されること。
         expect(mockRenderItem).toHaveBeenCalledWith(
           expect.objectContaining({ value: 'Item 6' }),
           expect.objectContaining({ isSelected: true }),
@@ -431,6 +464,9 @@ describe('BaseSelectionList', () => {
       });
 
       // Item 4 (index 3) should not be selected
+      //
+      // 日本語
+      // 項目 4（インデックス 3）は選択されないこと。
       expect(mockRenderItem).toHaveBeenCalledWith(
         expect.objectContaining({ value: 'Item 4' }),
         expect.objectContaining({ isSelected: false }),
@@ -446,6 +482,9 @@ describe('BaseSelectionList', () => {
       const output = lastFrame();
 
       // Should show all available items (10 items)
+      //
+      // 日本語
+      // 利用可能な全 10 件の項目を表示すること。
       expect(output).toContain('Item 1');
       expect(output).toContain('Item 10');
       expect(mockRenderItem).toHaveBeenCalledTimes(10);

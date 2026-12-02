@@ -4,6 +4,8 @@ import type { ChannelPlugin } from '@qwen-code/channel-base';
 const { dingtalkPlugin } = vi.hoisted(() => {
   // A prototype-based (class-instance) plugin, a shape the extension loader
   // accepts: createChannel lives on the prototype, not as an own property.
+  // 拡張機能のローダーが受け付けるクラスのインスタンス型のプラグイン。
+  // createChannel は自身のプロパティではなくプロトタイプ上にある。
   class InvalidDingtalkPlugin {
     channelType = 'dingtalk';
     displayName = 'DingTalk';
@@ -178,6 +180,8 @@ describe('built-in channel registry', () => {
     // (DingtalkAdapter.ts:908), so pin both the multiline render hint and the
     // neutral copy: neither survives an accidental revert to a plain string
     // field or to text that promises additive guidance.
+    // すべての管理可能なチャネルに共通の記述子を補うが、DingTalk はその指示に追記せず、自分の既定ブロックと置き換える（DingtalkAdapter.ts:908）。
+    // 複数行の表示ヒントと、追記を約束しない中立な説明文の両方を確かめ、単なる文字列入力や古い説明へ戻るのを検出する。
     const instructions = entry?.fields.find(
       (field) => field.key === 'instructions',
     );

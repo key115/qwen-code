@@ -17,6 +17,24 @@
 //! Round-trip target: feeding `to_virtualdesk_absolute` followed by the inverse
 //! `from_virtualdesk_absolute` must recover the input screen pixel within ±1
 //! (rounding only — never sign-flip, never land on a different monitor).
+//!
+//! `MOUSEEVENTF_VIRTUALDESK` が使う絶対座標の
+//! 正規化を、外部状態に依存しない計算として実装する。
+//!
+//! `SendInput` に `MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK` を指定すると、
+//! `MOUSEINPUT::dx` と `dy` は全モニターを合わせた仮想デスクトップを `0..=65535` に
+//! 収めた**正規化座標**として解釈される。`(0, 0)` が仮想画面の左上、`(65535, 65535)` が右下に当たる。
+//!
+//! セカンダリモニターがプライマリーの**左側**または**上側**にある場合、
+//! `GetSystemMetrics(SM_XVIRTUALSCREEN)` または `SM_YVIRTUALSCREEN` は負に
+//! なる。プライマリーの左上は `(0, 0)` のまま、仮想矩形が負の領域に広がるため
+//! である。順変換ではスケーリングの**前に**仮想原点の分だけ平行移動し、
+//! 結果を `0..=65535` に収める必要がある。issue #1979 ではこの構成でクリックが
+//! 別の画面へ届いたため、Windows がなくても単体テストできる純粋関数にしている。
+//!
+//! `to_virtualdesk_absolute` と逆変換 `from_virtualdesk_absolute` を
+//! 続けて行うと、入力した画面上のピクセルに丸め誤差 ±1 以内で
+//! 戻ること。符号が変わったり、別のモニターに移ったりしてはならない。
 
 /// Convert a screen-space pixel `(sx, sy)` to the `MOUSEEVENTF_VIRTUALDESK`
 /// normalized absolute coordinate `(dx, dy)` for `MOUSEINPUT`.
@@ -47,6 +65,30 @@
 /// rightmost / bottommost pixel of the virtual desktop (dx = 65535 ↔ last
 /// pixel, not "one past the last"); negative-offset layouts inherit the same
 /// fence-post logic on their left/top edges.
+///
+/// 画面上のピクセル `(sx, sy)` を、`MOUSEINPUT` に設定する
+/// `MOUSEEVENTF_VIRTUALDESK` の正規化絶対座標 `(dx, dy)` に変換する。
+///
+/// 入力
+/// - `sx` と `sy` は仮想デスクトップの画面ピクセル。対象の
+/// モニターがプライマリーの左または上にあれば負になり得る。
+/// - `virt_x` と `virt_y` は `GetSystemMetrics(SM_XVIRTUALSCREEN | SM_YVIRTUALSCREEN)` が
+/// 返す値。セカンダリモニターがプライマリーの原点より外側に延びる方向では負になる。
+/// - `virt_w` と `virt_h` は `GetSystemMetrics(SM_CXVIRTUALSCREEN | SM_CYVIRTUALSCREEN)` が
+/// 返す正の寸法。実際には想定しにくい幅 0 の仮想デスクトップでも
+/// ゼロ除算しないよう、呼び出し元でも `.max(1)` を適用する。
+///
+/// `0..=65535` に制限した値を返す。Windows で同じ仮想デスクトップ矩形を
+/// 使って逆変換すると、丸め誤差 ±1 ピクセル以内で `(sx, sy)` に戻る。
+///
+/// 中間計算はすべて i64 を使い、`(sx - virt_x) * 65535` などの積が現実的なディスプレイ構成で
+/// オーバーフローしないようにする。幅 10,000 ピクセル × 65,535 も十分に収まる。
+///
+/// `virt_w` ではなく `(virt_w - 1)` で割る理由。Windows は `dx = 0` を仮想画面の最初の
+/// 列（`screen_x = virt_x`）、`dx = 65535` を最後の列（`screen_x = virt_x + virt_w - 1`）に
+/// 対応付けるので、順変換は `dx = (sx - virt_x) * 65535 / (virt_w - 1)` と
+/// なる。右端・下端のピクセルは 65,535 に対応し、末尾の次を指すわけでは
+/// ない。オフセットが負の構成でも、左端・上端で同じように境界を数える。
 #[inline]
 pub fn to_virtualdesk_absolute(
     sx: i32,
@@ -59,10 +101,15 @@ pub fn to_virtualdesk_absolute(
     // Divisor floor of 1 — virt_w/virt_h are sourced from GetSystemMetrics with
     // `.max(1)` at the call site, so a zero divisor cannot reach here, but we
     // keep the guard local in case the helper is reused elsewhere.
+    // 除数の最小値は 1。virt_w と virt_h は呼び出し元で GetSystemMetrics の
+    // 値に `.max(1)` を適用するので通常 0 は来ないが、将来ほかで
+    // この補助関数を使ってもよいようにここでも確認する。
     let denom_x = (virt_w as i64 - 1).max(1);
     let denom_y = (virt_h as i64 - 1).max(1);
     // i64 arithmetic — `sx - virt_x` stays in i32 range for any realistic
     // monitor layout, and the * 65535 multiply needs i64 headroom.
+    // i64 で計算する。現実的なモニター配置で `sx - virt_x` は i32 に
+    // 収まるが、65,535 を掛けた値には i64 の余裕が必要。
     let nx = (sx as i64 - virt_x as i64) * 65535 / denom_x;
     let ny = (sy as i64 - virt_y as i64) * 65535 / denom_y;
     (nx.clamp(0, 65535) as i32, ny.clamp(0, 65535) as i32)
@@ -74,6 +121,13 @@ pub fn to_virtualdesk_absolute(
 /// This mirrors Windows' own internal reverse mapping (`dx * (virt_w - 1) / 65535
 /// + virt_x`) and is used **only** by the round-trip tests; the production
 /// click dispatcher never needs to reverse the normalization.
+///
+/// [`to_virtualdesk_absolute`] の逆変換。`0..=65535` 内の絶対座標
+/// `(dx, dy)` と仮想デスクトップの矩形から画面上のピクセルを復元する。
+///
+/// Windows 自身が使う、上記の内部の逆変換と同じ計算を行う。
+/// この計算を使用するのは往復変換テストだけで、
+/// 本番のクリック処理は正規化した座標を戻す必要がない。
 #[inline]
 #[cfg(test)]
 pub fn from_virtualdesk_absolute(
@@ -88,6 +142,8 @@ pub fn from_virtualdesk_absolute(
     // Round-to-nearest for the inverse — the forward direction truncates, so a
     // truncating inverse compounds rounding bias and trips the ±1 round-trip
     // assertion at the right/bottom edges.
+    // 逆変換では最近傍に丸める。順方向が切り捨てなので、逆方向でも
+    // 切り捨てると誤差が偏り、右端・下端で往復誤差 ±1 の検証が失敗する。
     let span_x = (virt_w as i64 - 1).max(0);
     let span_y = (virt_h as i64 - 1).max(0);
     let sx = (dx as i64 * span_x + denom / 2) / denom + virt_x as i64;
@@ -104,11 +160,19 @@ mod tests {
     /// Each tuple: (label, virt_x, virt_y, virt_w, virt_h, sample screen pts).
     /// The sample points cover: the four corners of the virtual desktop, plus
     /// any case-specific pixel of interest (e.g. the reporter's `(-1795, 383)`).
+    ///
+    /// テスト対象の配置。issue #1979 に該当するのは左に置く場合。
+    ///
+    /// 各組はラベル、virt_x、virt_y、virt_w、virt_h、画面座標の
+    /// サンプルで構成する。サンプルには仮想デスクトップの四隅のほか、
+    /// 報告された `(-1795, 383)` など配置ごとに注目するピクセルを含める。
     fn layouts() -> Vec<(&'static str, i32, i32, i32, i32, Vec<(i32, i32)>)> {
         vec![
             (
                 // The reporter's setup: secondary to the LEFT of primary, both 1920x1080.
                 // Primary occupies (0..1920, 0..1080); secondary occupies (-1920..0, 0..1080).
+                // 報告された配置。いずれも 1920×1080 で、セカンダリはプライマリーの左。
+                // プライマリーが (0..1920, 0..1080)、セカンダリが (-1920..0, 0..1080) を占める。
                 "secondary-left-of-primary",
                 -1920,
                 0,
@@ -121,10 +185,17 @@ mod tests {
                     (0, 0),       // first pixel of primary on the X seam
                     (-1795, 383), // the exact pixel from issue #1979
                     (-1198, 292), // the second pixel from issue #1979
+                                  // (-1920, 0) は仮想デスクトップの左上（セカンダリの左上）。
+                                  // (1919, 1079) は仮想デスクトップの右下（プライマリーの右下）。
+                                  // (-1, 0) は X 方向の境界線上にあるセカンダリの最後のピクセル。
+                                  // (0, 0) は X 方向の境界線上にあるプライマリーの最初のピクセル。
+                                  // (-1795, 383) は issue #1979 で報告された座標。
+                                  // (-1198, 292) は issue #1979 で報告された2番目の座標。
                 ],
             ),
             (
                 // Secondary to the RIGHT of primary. Virt origin at (0, 0), width 3840.
+                // セカンダリがプライマリーの右にある。仮想原点は (0, 0)、幅は 3840。
                 "secondary-right-of-primary",
                 0,
                 0,
@@ -138,8 +209,12 @@ mod tests {
                     (2125, 383), // mirror of the reporter's pixel onto the right layout
                 ],
             ),
+            // (1919, 0) は境界線にあるプライマリーの最後のピクセル。
+            // (1920, 0) は境界線にあるセカンダリの最初のピクセル。
+            // (2125, 383) は報告された座標を右側の配置に合わせて反転したもの。
             (
                 // Secondary ABOVE primary. Virt origin at (0, -1080), height 2160.
+                // セカンダリがプライマリーの上にある。仮想原点は (0, -1080)、高さは 2160。
                 "secondary-above-primary",
                 0,
                 -1080,
@@ -149,6 +224,7 @@ mod tests {
             ),
             (
                 // Secondary BELOW primary. Virt origin at (0, 0), height 2160.
+                // セカンダリがプライマリーの下にある。仮想原点は (0, 0)、高さは 2160。
                 "secondary-below-primary",
                 0,
                 0,
@@ -159,6 +235,8 @@ mod tests {
             (
                 // Three horizontal monitors: [-1920..0, 0..1920, 1920..3840], all 1080 tall.
                 // virt rect (-1920, 0, 5760, 1080).
+                // 横に3台並べた配置。X 範囲は [-1920..0, 0..1920, 1920..3840] で、
+                // すべて高さ 1080。仮想矩形は (-1920, 0, 5760, 1080)。
                 "three-horiz-mixed-signs",
                 -1920,
                 0,
@@ -172,10 +250,12 @@ mod tests {
                     (1920, 0),
                     (3839, 1079),
                     (-1795, 383), // reporter's pixel still on leftmost monitor
+                                  // 報告されたピクセルは、この配置でも最も左のモニターにある。
                 ],
             ),
             (
                 // Single monitor — the baseline. No offsets.
+                // 基準となる単一モニター。オフセットはない。
                 "single-monitor-1920x1080",
                 0,
                 0,
@@ -194,6 +274,13 @@ mod tests {
                 // virt rect (-2560, 0, 4480, 1440); secondary occupies
                 // (-2560..0, 0..1440), primary occupies (0..1920, 0..1080) inside
                 // the same virt height band.
+                // セカンダリが HiDPI の場合。cua-driver は Per-Monitor-V2 の DPI 対応を宣言しているため
+                // （Win32 マニフェスト参照）、GetSystemMetrics が返す寸法は DPI の倍率によらずピクセル単位で
+                // あり、正規化計算は同じ解像度の場合と変わらない。1920×1080 のプライマリーの左に 2560
+                // ×1440 などの大きなセカンダリを置き、補助関数が特定の DPI を仮定しないことを確かめる。
+                //
+                // 仮想矩形は (-2560, 0, 4480, 1440)。同じ仮想高さの範囲内で、
+                // セカンダリが (-2560..0, 0..1440)、プライマリーが (0..1920, 0..1080) を占める。
                 "hidpi-secondary-left-2560x1440",
                 -2560,
                 0,
@@ -202,6 +289,7 @@ mod tests {
                 vec![
                     (-2560, 0),
                     (4479 - 2560, 1439), // bottom-right of virtual desk
+                    // 仮想デスクトップの右下。
                     (-1, 0),
                     (0, 0),
                     (-2000, 720),
@@ -212,6 +300,8 @@ mod tests {
                 // Pathological tall layout: primary at top, two secondaries stacked
                 // below, mixed with one to the right of primary. Just a sanity
                 // case for a virt rect spanning both positive and negative.
+                // 極端に縦長の配置。プライマリーを上に置き、下に2台、さらに
+                // 右側にもセカンダリを置く。正負の両方に広がる仮想矩形の確認用。
                 "mixed-vertical-and-horizontal",
                 -1920,
                 -1080,
@@ -270,6 +360,8 @@ mod tests {
         // Two adjacent X pixels must produce non-decreasing absolute coords;
         // ditto for Y. If the formula has a sign-flip or `.abs()` bug on
         // negative offsets, monotonicity breaks across the (-1, 0) seam.
+        // X が隣り合う2ピクセルは絶対座標でも減少してはならない。Y も同様。負の
+        // オフセットで符号反転や `.abs()` の誤りがあると、(-1, 0) の境界で単調性が崩れる。
         for (label, vx, vy, vw, vh, _) in layouts() {
             for sx in (vx..vx + vw - 1).step_by(7) {
                 let (dx_a, _) = to_virtualdesk_absolute(sx, vy, vx, vy, vw, vh);
@@ -296,6 +388,8 @@ mod tests {
         // normalized range. If a sign error is folding negative coords into
         // the positive band (via `.abs()` for example), the top-left of a
         // negative-origin layout would map to a non-zero dx.
+        // 仮想デスクトップの四隅は正規化範囲の端点に一致する必要がある。`.abs()` などで
+        // 負の座標を誤って正の範囲へ折り返すと、負の原点の左上が 0 以外の dx になる。
         for (label, vx, vy, vw, vh, _) in layouts() {
             let (tl_x, tl_y) = to_virtualdesk_absolute(vx, vy, vx, vy, vw, vh);
             assert_eq!(tl_x, 0, "{label}: top-left x ≠ 0 (got {tl_x})");
@@ -313,6 +407,9 @@ mod tests {
         // into the FIRST HALF of the [0, 65535] X band — that's the half of
         // the virtual desktop owned by the secondary monitor. If the math
         // sign-flips, the click lands on the primary monitor instead.
+        // issue #1979 で報告された条件。セカンダリが (-1920..0, 0..1080) を占める場合、
+        // 画面座標 (-1795, 383) が正規化される先は [0, 65535] の X 範囲の**前半**でなければならない。
+        // そこがセカンダリの占める領域であり、符号が反転すればプライマリーにクリックが届く。
         let (dx, dy) = to_virtualdesk_absolute(-1795, 383, -1920, 0, 3840, 1080);
         assert!(
             dx < 65535 / 2,
@@ -320,6 +417,8 @@ mod tests {
         );
         // Sanity floor: 125 px in on a 3840 px wide virt → dx ≈ 2133. Allow
         // a generous band so the test isn't brittle to rounding tweaks.
+        // おおよその値の確認。幅 3840 の仮想デスクトップで端から 125 px の位置なら dx は
+        // 約 2133。丸め方の小さな変更でテストが壊れないよう、判定範囲には余裕を持たせる。
         assert!(
             (2000..2400).contains(&dx),
             "reporter pixel: dx={dx} outside expected ~2133 ± 200 band"
@@ -329,6 +428,7 @@ mod tests {
             "reporter pixel: dy={dy} outside expected ~23247 ± rounding band"
         );
         // Round-trip recovers the input within ±1 (the strongest guarantee).
+        // 往復変換により元の座標を ±1 以内で復元する。これは最も厳しい保証。
         let (rx, ry) = from_virtualdesk_absolute(dx, dy, -1920, 0, 3840, 1080);
         assert!(
             (rx - (-1795)).abs() <= 1,
@@ -342,6 +442,8 @@ mod tests {
         // The (-1, 0) ↔ (0, 0) seam between secondary (left) and primary
         // (right) is exactly where a sign-flip bug surfaces. Every pixel
         // with sx < 0 in the reporter's layout must produce dx < 32768.
+        // 左のセカンダリと右のプライマリーの境界 (-1, 0) ↔ (0, 0) で符号反転の誤りが
+        // 現れる。報告された配置では、sx < 0 の全ピクセルで dx < 32768 になる必要がある。
         for sx in [-1920, -1500, -1000, -500, -100, -1] {
             let (dx, _) = to_virtualdesk_absolute(sx, 540, -1920, 0, 3840, 1080);
             assert!(
@@ -350,6 +452,7 @@ mod tests {
             );
         }
         // And every pixel with sx >= 0 must produce dx >= 32768.
+        // 同様に、sx >= 0 の全ピクセルで dx >= 32768 になる必要がある。
         for sx in [0, 100, 500, 1000, 1919] {
             let (dx, _) = to_virtualdesk_absolute(sx, 540, -1920, 0, 3840, 1080);
             assert!(

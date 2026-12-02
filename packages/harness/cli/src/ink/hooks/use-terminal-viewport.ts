@@ -69,6 +69,8 @@ export function computeTerminalViewportVisibility(
  * Visibility is stored in refs so Yoga layout effects never trigger another
  * React render. Callers naturally observe changes on their next render.
  */
+// Ink の要素が端末の表示領域に重なるかを読む。
+// Yoga のレイアウトエフェクトが再描画を起こさないよう可視状態は参照に保存し、利用側が次に描画するときに変化を確認する。
 export function useTerminalViewport(): TerminalViewportResult {
   const terminalSize = useContext(TerminalSizeContext);
   const elementRef = useRef<DOMElement | null>(null);

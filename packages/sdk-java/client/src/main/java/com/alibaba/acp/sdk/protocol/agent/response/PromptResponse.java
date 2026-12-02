@@ -10,6 +10,7 @@ public class PromptResponse extends Response<PromptResponseResult> {
         private StopReason stopReason;
 
         // Getters and setters
+        // ゲッターとセッター
         public StopReason getStopReason() {
             return stopReason;
         }

@@ -4,10 +4,19 @@
 //! When an integration test runs, Cargo sets `CARGO_MANIFEST_DIR` to the crate
 //! under test (`crates/cua-driver`), so `workspace_root()` resolves the same
 //! whether called from the test or from here.
+//!
+//! テスト時に環境変数の指定か `CARGO_MANIFEST_DIR` から
+//! 解決するファイルシステムパス。
+//!
+//! 統合テストの実行時、Cargo は `CARGO_MANIFEST_DIR` に
+//! テスト対象のクレート（`crates/cua-driver`）を設定する。
+//! そのため `workspace_root()` は、テストからでもここからでも同じ場所を返す。
 
 use std::path::PathBuf;
 
 /// The Rust workspace root (`packages/cua-driver/rust`).
+///
+/// Rust ワークスペースのルート（`packages/cua-driver/rust`）。
 pub fn workspace_root() -> PathBuf {
     if let Some(root) = std::env::var_os("CUA_TEST_WORKSPACE_ROOT") {
         return PathBuf::from(root);
@@ -18,6 +27,7 @@ pub fn workspace_root() -> PathBuf {
         .unwrap() // crates/
         .parent()
         .unwrap() // workspace root
+        // ワークスペースのルート
         .to_owned()
 }
 
@@ -25,6 +35,11 @@ pub fn workspace_root() -> PathBuf {
 /// build when present and falling back to debug. One impl replaces the four
 /// divergent spellings (and the macOS release-or-debug variant) that were
 /// copy-pasted across the test files.
+///
+/// ビルド済みの `qwen-cua-driver` バイナリ（Windows では `.exe`）。
+/// リリース版があればそちらを、なければデバッグ版を使う。
+/// テストファイルに複製されていた 4 種類の異なる指定と、macOS の
+/// リリース版またはデバッグ版を選ぶ指定を一つの実装にまとめる。
 pub fn driver_binary() -> PathBuf {
     if let Some(path) = std::env::var_os("CUA_TEST_DRIVER_BIN") {
         return PathBuf::from(path);
@@ -57,6 +72,10 @@ pub fn driver_binary() -> PathBuf {
 /// A built harness app under `test-apps/<dir>/<exe>` (produced by
 /// `tests/fixtures/build/{windows.ps1,macos.sh}`). Example:
 /// `harness_app("harness-wpf", "CuaTestHarness.Wpf.exe")`.
+///
+/// `test-apps/<dir>/<exe>` にあるビルド済みハーネスアプリ。
+/// `tests/fixtures/build/{windows.ps1,macos.sh}` が生成する。
+/// たとえば `harness_app("harness-wpf", "CuaTestHarness.Wpf.exe")`。
 pub fn harness_app(dir: &str, exe: &str) -> PathBuf {
     let root = std::env::var_os("CUA_TEST_APPS_ROOT")
         .map(PathBuf::from)

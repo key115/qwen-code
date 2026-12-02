@@ -211,6 +211,8 @@ class RuntimeBrokerStorageAdmissionTest {
 
     // External-scratch has its own row above: a retryable ensure failure with
     // no persisted handle leaves that kind adoptable instead of blocked.
+    // external-scratch は上に専用の行を持つ。ハンドルが未保存の段階で ensure が再試行可能な失敗になっ
+    // た場合、この種別はブロックせず引き継ぎ可能に保つ。
     @ParameterizedTest
     @CsvSource({
             "ssh-process, ssh_runtime_busy"

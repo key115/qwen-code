@@ -17,6 +17,9 @@
  *   plugin-details   → details + install actions for a single plugin
  *   installing       → in-progress install
  */
+// １つのマーケットプレイス内のプラグインを検索し、詳細の確認、インストール先の選択、インストール後のオプション設定を行う。
+// marketplace-list で取得元を選び、plugin-list にそのプラグインを表示する。
+// plugin-details には個別の詳細とインストール操作を、installing にはインストールの進捗を表示する。
 
 import type React from 'react';
 import { useState, useCallback, useMemo, useEffect } from 'react';
@@ -54,6 +57,7 @@ type PluginMarketplaceEntry = z.infer<typeof PluginMarketplaceEntrySchema>;
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------
+// 定数
 
 const MAX_ITEMS = 8;
 const noop = () => {};
@@ -61,15 +65,21 @@ const noop = () => {};
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
+// 型
 
 export interface BrowseMarketplaceProps {
   /** Pre-selected marketplace name; if provided, skips the marketplace list. */
+  // あらかじめ選択したマーケットプレイスの名前。
+  // 指定があればマーケットプレイス一覧を省く。
   marketplace?: string;
   /** Called to close or return to the parent view. */
+  // 画面を閉じるか、親画面に戻るときに呼ぶ。
   onClose: () => void;
   /** Callback invoked after a successful install operation. */
+  // インストールが成功した後に呼ぶコールバック。
   onPluginsChanged?: () => void;
   /** Active session config for cwd resolution and post-install reload. */
+  // 作業ディレクトリの解決とインストール後の再読み込みに使う、現在のセッションの設定。
   config: Config | null;
   settings: LoadedSettings;
 }
@@ -90,6 +100,7 @@ type ViewMode =
 // ---------------------------------------------------------------------------
 // Detail menu
 // ---------------------------------------------------------------------------
+// 詳細メニュー
 
 interface DetailAction {
   label: string;
@@ -134,6 +145,7 @@ function buildDetailActions(plugin: BrowsablePlugin): DetailAction[] {
 // ---------------------------------------------------------------------------
 // Component
 // ---------------------------------------------------------------------------
+// コンポーネント
 
 export function BrowseMarketplace({
   marketplace: initialMarketplace,
@@ -159,6 +171,7 @@ export function BrowseMarketplace({
       : undefined;
 
   // --- State ---
+  // 状態
   const [viewMode, setViewMode] = useState<ViewMode>(
     visibleInitialMarketplace ? 'plugin-list' : 'marketplace-list',
   );
@@ -175,6 +188,7 @@ export function BrowseMarketplace({
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
 
   // --- Marketplace list ---
+  // マーケットプレイスの一覧
   const knownMarketplaces = useMemo(() => {
     const config = loadKnownMarketplacesConfig();
     return Object.keys(config).filter(
@@ -197,6 +211,7 @@ export function BrowseMarketplace({
   );
 
   // --- Load plugins for selected marketplace ---
+  // 選択したマーケットプレイスのプラグインを読み込む。
   useEffect(() => {
     if (!selectedMarketplace) return;
 
@@ -253,6 +268,7 @@ export function BrowseMarketplace({
   }, [cwd, selectedMarketplace, manager]);
 
   // --- Plugin list items ---
+  // プラグイン一覧の項目
   const pluginItems: SettingsDialogItem[] = useMemo(
     () =>
       plugins.map((p) => {
@@ -274,6 +290,7 @@ export function BrowseMarketplace({
   );
 
   // --- Detail actions ---
+  // 詳細画面の操作
   const detailActions = useMemo(
     () => (selectedPlugin ? buildDetailActions(selectedPlugin) : []),
     [selectedPlugin],
@@ -282,6 +299,7 @@ export function BrowseMarketplace({
   // ---------------------------------------------------------------------------
   // Handlers
   // ---------------------------------------------------------------------------
+  // ハンドラー
 
   const selectMarketplace = useCallback((name: string) => {
     if (blockedMarketplaceSet.has(name.toLowerCase())) return;
@@ -331,6 +349,7 @@ export function BrowseMarketplace({
       let reloadError: unknown;
       try {
         // Reload plugins from disk so Installed tab shows the new plugin.
+        // インストール済みタブに新しいプラグインを表示するため、ディスクからプラグインを読み直す。
         await config?.reloadPlugins?.();
       } catch (err) {
         reloadError = err;
@@ -347,6 +366,7 @@ export function BrowseMarketplace({
       );
       onPluginsChanged?.();
       // The install completed even if refreshing the in-memory plugin list failed.
+      // メモリ内のプラグイン一覧の更新に失敗しても、インストール自体は完了している。
       setPlugins((prev) =>
         prev.map((p) =>
           p.pluginId === plugin.pluginId ? { ...p, isInstalled: true } : p,
@@ -393,6 +413,7 @@ export function BrowseMarketplace({
   );
 
   // --- Marketplace list key handler ---
+  // マーケットプレイス一覧のキー入力処理
   const handleMarketplaceKey = useCallback(
     (key: Key, currentItem: SettingsDialogItem | undefined): boolean => {
       if (keyMatchers[Command.RETURN](key) && currentItem) {
@@ -405,6 +426,7 @@ export function BrowseMarketplace({
   );
 
   // --- Plugin list key handler ---
+  // プラグイン一覧のキー入力処理
   const handlePluginListKey = useCallback(
     (key: Key, currentItem: SettingsDialogItem | undefined): boolean => {
       if (keyMatchers[Command.RETURN](key) && currentItem) {
@@ -417,6 +439,7 @@ export function BrowseMarketplace({
   );
 
   // --- Detail view keyboard ---
+  // 詳細画面のキー入力
   const detailActionHandlers = useMemo(
     () => ({
       'dialog:navigate:up': () => {
@@ -449,8 +472,10 @@ export function BrowseMarketplace({
   // ---------------------------------------------------------------------------
   // Render
   // ---------------------------------------------------------------------------
+  // 描画
 
   // --- Marketplace list ---
+  // マーケットプレイスの一覧
   if (viewMode === 'marketplace-list') {
     if (knownMarketplaces.length === 0) {
       return (
@@ -487,6 +512,7 @@ export function BrowseMarketplace({
   }
 
   // --- Installing ---
+  // インストール中の表示
   if (viewMode === 'installing') {
     return (
       <Box flexDirection="column" paddingX={1}>
@@ -512,6 +538,7 @@ export function BrowseMarketplace({
   }
 
   // --- Loading ---
+  // 読み込み中の表示
   if (loading) {
     return (
       <Box flexDirection="column" paddingX={1}>
@@ -521,6 +548,7 @@ export function BrowseMarketplace({
   }
 
   // --- Load error ---
+  // 読み込みエラー
   if (loadError) {
     return (
       <Box flexDirection="column" paddingX={1}>
@@ -533,6 +561,7 @@ export function BrowseMarketplace({
   }
 
   // --- Plugin details ---
+  // プラグインの詳細
   if (viewMode === 'plugin-details' && selectedPlugin) {
     const entry = selectedPlugin.entry;
     return (
@@ -587,7 +616,7 @@ export function BrowseMarketplace({
           </Box>
         )}
 
-        {/* Trust warning */}
+        {/* Trust warning（プラグインを信頼してよいかを確認する警告） */}
         {!selectedPlugin.isInstalled && (
           <Box marginY={1}>
             <PluginTrustWarning
@@ -597,7 +626,7 @@ export function BrowseMarketplace({
           </Box>
         )}
 
-        {/* Action menu */}
+        {/* Action menu（操作メニュー） */}
         {detailActions.map((action, idx) => {
           const isActive = idx === detailIndex;
           const prefix = isActive ? '❯ ' : '  ';
@@ -628,6 +657,7 @@ export function BrowseMarketplace({
   }
 
   // --- Plugin list ---
+  // プラグインの一覧
   return (
     <Box flexDirection="column">
       <Box paddingX={1} marginBottom={1}>

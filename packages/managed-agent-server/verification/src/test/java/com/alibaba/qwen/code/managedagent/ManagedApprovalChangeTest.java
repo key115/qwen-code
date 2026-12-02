@@ -96,6 +96,9 @@ class ManagedApprovalChangeTest {
         // must ask the Harness instead of hard-coding false; plan mode and input
         // attachments stay closed. Dropping `harness.supportsSessionSkills()` for
         // `false` reddens both assertions.
+        // 外部レーンは呼び出し元のカタログを受理するため、Web Shell の投影は Harness に問い合わせる必要
+        // がある。プランモードと入力添付は引き続き無効である。harness.supportsSessionSkills() を固定値
+        // false にすると、両方のアサーションが失敗する。
         var properties = new ManagedAgentProperties();
         properties.getRuntimeBroker().setProvisioner(
                 com.alibaba.qwen.code.runtimebroker.protocol.RuntimeProviderKinds.EXTERNAL_WORKSPACE);
@@ -256,6 +259,8 @@ class ManagedApprovalChangeTest {
 
     // S4 (#18149): a wake-started Turn's park has no Turn row to unpark, so
     // the change makes its head due for the wake scan instead.
+    // S4（#18149）。起床で始まったターンを保留しても、保留解除の対象となるターン行が存在しない。
+    // この変更では、代わりに先頭を次の起床走査の処理対象にする。
     @Test
     void aWakeOwnedParkCertificateAdmitsTheApprovalChangeAndMakesItsWakeDue() {
         when(harness.supportsLiveApprovalSelection()).thenReturn(true);
@@ -308,6 +313,9 @@ class ManagedApprovalChangeTest {
     // A real parked seal through the production park guard: the head
     // certificate, the claimed Turn and the projected Action row all carry
     // the identities the guard joins, never a hand-written Turn error code.
+    // 本番の保留ガードを通して実際に保留状態を封印する。先頭の証明、処理権を取得したターン、
+    // 投影済みの Action 行は、いずれもガードが結合に使う識別子を持つ。ターンのエラーコードを手書きして
+    // 代用しない。
     private String parkedApprovalTurn() {
         var input = List.<Map<String, Object>>of(Map.of("type", "text", "text", "hello"));
         var admitted = transaction().execute(status -> store.insertTurnCommand(tenant, "SUBMIT_TURN",

@@ -29,6 +29,16 @@ const GIT_CO_AUTHOR_PATH = 'general.gitCoAuthor';
  *   shape is already on V4-equivalent data).
  * - Any other present value (string, number, array, null) is dropped with
  *   a warning so the caller sees an actionable message.
+ *
+ * 日本語
+ * V3 から V4 への移行で、gitCoAuthor を真偽値からオブジェクトにする。
+ * V4 より前は、`general.gitCoAuthor` の 1 つの真偽値でコミットメッセージと PR 本文の
+ * クレジット付与を両方制御していた。V4 ではどちらか一方だけを無効にできる。
+ * 保存済みの真偽値は `{ commit: v, pr: v }` に展開する。以前の選択を両方に引き継ぎ、
+ * 設定ダイアログが期待するオブジェクトの形にするため。
+ * - 真偽値はその位置で展開する。
+ * - `commit` と `pr` のキーを持つオブジェクトは変更しない。手で新しい形に直したデータはすでに V4 相当。
+ * - 文字列、数値、配列、null など、それ以外の値は除去し、対処できる警告を出す。
  */
 export class V3ToV4Migration implements SettingsMigration {
   readonly fromVersion = 3;
@@ -53,10 +63,26 @@ export class V3ToV4Migration implements SettingsMigration {
     //     etc.) get reset by the migrate() body's drop-and-warn path
     //     so runtime normalization doesn't quietly re-enable
     //     attribution against the user's intent.
+    //
+    // 日本語
+    // バージョンのない設定（$version キーがない）では、V1 と V2 の移行処理は
+    // 後から追加された `gitCoAuthor` を目印のキーとして扱わない。
+    // この形しかない設定では、以前の移行がどれも実行されないため、
+    // ここで検出する。
+    // - 旧形式の真偽値（`gitCoAuthor: false`）を
+    //   `{commit: false, pr: false}` に展開する。
+    //   これにより、初回の保存時にダイアログが既定値で通知なしに上書きするのを防ぐ。
+    // - 不正な形（`gitCoAuthor: "off"`、`gitCoAuthor: []` など）は、
+    //   migrate() で取り除いて警告を出す。
+    //   実行時の正規化によって、ユーザーの意図に反して
+    //   クレジットが通知なしに再有効化されないようにする。
     if (s['$version'] === undefined) {
       const value = getNestedProperty(s, GIT_CO_AUTHOR_PATH);
       if (value === undefined) return false;
       // Already in the v4 shape — leave the loader to stamp $version: 4.
+      //
+      // 日本語
+      // すでに v4 の形なら、$version: 4 の設定はローダーに任せる。
       if (
         typeof value === 'object' &&
         value !== null &&
@@ -66,6 +92,10 @@ export class V3ToV4Migration implements SettingsMigration {
       }
       // Anything else (boolean, string, number, array, null) needs
       // rewriting via migrate().
+      //
+      // 日本語
+      // 真偽値、文字列、数値、配列、null など、それ以外の形は
+      // migrate() で書き換える。
       return true;
     }
     return false;
@@ -86,6 +116,9 @@ export class V3ToV4Migration implements SettingsMigration {
 
     if (typeof value === 'boolean') {
       // Legacy shape — rewrite as { commit, pr } preserving the prior choice.
+      //
+      // 日本語
+      // 旧形式。以前の選択を保ったまま { commit, pr } に書き換える。
       setNestedPropertySafe(result, GIT_CO_AUTHOR_PATH, {
         commit: value,
         pr: value,
@@ -98,6 +131,15 @@ export class V3ToV4Migration implements SettingsMigration {
       // enable-intent strings to `{commit: true, pr: true}`, and
       // anything else to disabled with a warning (safer-by-default
       // than enabling against an ambiguous opt-out).
+      //
+      // 日本語
+      // 文字列の場合。`"gitCoAuthor": "off"` などを手で設定して無効化したユーザーの環境で、
+      // 値の形を解析できなかっただけで、クレジットの付与を
+      // 通知なしに再有効化してはいけない。
+      // 無効化を意図する文字列は `{commit: false, pr: false}`、
+      // 有効化を意図する文字列は `{commit: true, pr: true}` にする。
+      // ほかの値は無効にして警告する。
+      // 無効化の意図が曖昧な場合に、有効へ戻すことを避けるため。
       const lowered = value.trim().toLowerCase();
       const disableIntent = ['false', 'no', 'off', '0', 'disabled', ''];
       const enableIntent = ['true', 'yes', 'on', '1', 'enabled'];
@@ -127,6 +169,11 @@ export class V3ToV4Migration implements SettingsMigration {
       // Invalid non-string shape (number, array, null). Drop and
       // disable rather than re-enable on ambiguity — same
       // safer-by-default contract as `pickBool` at runtime.
+      //
+      // 日本語
+      // 数値、配列、null などの文字列でない不正な形。値を除去し、
+      // 判断が曖昧な場合は再有効化せず無効にする。
+      // 実行時の `pickBool` と同じ、安全側の既定動作。
       setNestedPropertySafe(result, GIT_CO_AUTHOR_PATH, {
         commit: false,
         pr: false,
@@ -136,6 +183,9 @@ export class V3ToV4Migration implements SettingsMigration {
       );
     }
     // Object values (including the new shape) pass through unchanged.
+    //
+    // 日本語
+    // オブジェクト値は、新形式を含めてそのまま返す。
 
     result['$version'] = 4;
 

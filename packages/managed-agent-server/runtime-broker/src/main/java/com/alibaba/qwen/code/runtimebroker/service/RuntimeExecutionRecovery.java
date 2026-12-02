@@ -65,6 +65,10 @@ final class RuntimeExecutionRecovery {
      * exited answer settles the process row with that evidence; anything
      * else keeps the row active and its hold, exactly the wedge semantics
      * — a status that cannot be proven never becomes a claimed end.
+     *
+     * バックグラウンドプロセスの実体を所有する側に状態を問い合わせる。終了済みの応答ならその証拠で
+     * プロセス行を確定する。他の応答では行とその保持を有効なままにする。処理が進めないときの仕様
+     * どおり、確認できない状態を終了済みと宣言しない。
      */
     CompletionStage<ToolExecutionRecord> observeBackgroundProcess(
             String harnessSessionId, String runtimeSessionId,
@@ -90,6 +94,14 @@ final class RuntimeExecutionRecovery {
      * It runs unfenced, like a client Monitor control: the hold row itself
      * keeps the Runtime Session from releasing while the process may run,
      * so a racing close's drain is never refused busy because of it.
+     *
+     * H4f。公開のタスクキャンセルからバックグラウンドの Shell または Monitor の監視を一つ停止する。
+     * 対象はタスクを所有する Harness セッション内で、その処理を開始した呼び出しによって特定する。
+     * ドレイン走査の「状態確認→停止→状態確認」をその保持行だけに適用する。行が確定するのはワーカー
+     * が終了の証拠を返した場合だけで、ワーカーはタスク記録を確定する停止マーク付きの完了処理が戻る
+     * まで停止応答を返さない。クライアントの Monitor 制御と同じくフェンスなしで動く。
+     * プロセスがまだ動いている可能性がある間は保持行自体が Runtime セッションの解放を防ぐため、
+     * 並行するクローズのドレインがこの制御を理由に使用中として拒否されることはない。
      */
     CompletionStage<ToolExecutionRecord> stopBackgroundProcess(
             String tenantId, String harnessSessionId,
@@ -108,6 +120,11 @@ final class RuntimeExecutionRecovery {
         // and may recover a binding and send control RPCs that settle rows, so
         // a mismatched caller tenant must 404 here with zero side effects —
         // the raw registry lookup this replaces was a read-only map check.
+        // 引き継ぎに伴う状態変更より先に、テナントのスコープを読み取り専用で確認する。
+        // 引き継ぎ先のテナントは呼び出し元の申告でなく harnessSessionId から決まる。
+        // 引き継ぎにはバインディングの復旧や、行を確定させる制御 RPC が伴うことがあるため、呼び出し元の
+        // テナントが一致しない場合はここで 404 を返し、副作用を一切起こさない。従来のレジストリの直接
+        // 照会はマップを読むだけだった。
         if (sessionRepository.findHistorical(
                 tenantId, harnessSessionId, row.getRuntimeSessionId()) == null) {
             return failed(notFound("runtime_execution_not_found",
@@ -116,6 +133,9 @@ final class RuntimeExecutionRecovery {
         // Adopt the durable Session like observeBackgroundProcess does: a
         // cancel can land on a Broker that restarted (or a replica) and has
         // no in-memory registry entry yet, and the raw registry would 404.
+        // observeBackgroundProcess と同じように、永続化したセッションを引き継ぐ。再起動後の Broker
+        // や別のレプリカにキャンセルが届いた時点では、プロセス内のレジストリにまだ記録がなく、
+        // そのまま検索すれば 404 になる。
         return adoptedSessions.apply(harnessSessionId, row.getRuntimeSessionId())
                 .thenCompose(context -> {
                     if (!context.session().getScope().getTenantId()
@@ -152,6 +172,8 @@ final class RuntimeExecutionRecovery {
         for (ToolExecutionRecord candidate : batch) {
             // A timed-out lookup completes on the JVM's timeout thread;
             // the next repository read must not block that thread.
+            // 照会のタイムアウトは JVM のタイムアウト処理スレッド上で完了する。次のリポジトリ読み取りで
+            // そのスレッドをブロックしてはならない。
             scanned = scanned.thenComposeAsync(ignored -> {
                 requireOpen(closed);
                 ToolExecutionRecord current = executionState.requireExecution(context, candidate.getExecutionCallId());
@@ -161,6 +183,7 @@ final class RuntimeExecutionRecovery {
             });
         }
         // Yield between pages even when every status completes synchronously.
+        // すべての状態照会が同期的に完了する場合でも、ページの間で他の処理に実行を譲る。
         return scanned.thenComposeAsync(ignored -> {
             if (batch.size() < 100) {
                 observeScannedBackgroundProcesses(context);
@@ -182,6 +205,14 @@ final class RuntimeExecutionRecovery {
      * sweep's per-row prelude in {@code settleUnprovenBackgroundRows} is
      * the same shape, kept separate because it owns the in-memory index
      * and the status→terminate→status follow-up.
+     *
+     * バックグラウンドの :process 行はプロセスの存続中ずっと PREPARED のため、上の照合フィルターの
+     * 対象にならない。最終ページの後に、永続化した証拠に基づいてアクティブな各行を観測する。
+     * 終了を証明できればここで確定し、それ以外なら保持を続ける。各観測は結果を待たずに開始し、
+     * 行ごとに障害を分離する。取得処理はその完了を待たず、ストア障害や壊れた制御処理で失敗してはなら
+     * ない。解放時の走査または後のスキャンで再び問い合わせる。settleUnprovenBackgroundRows
+     * にある解放時の走査の行単位の前処理も同じ形だが、そちらはメモリ内インデックスと後続の「状態確認
+     * →終了要求→状態確認」を所有するため分けている。
      */
     private void observeScannedBackgroundProcesses(SessionContext context) {
         List<ToolExecutionRecord> rows;
@@ -221,6 +252,10 @@ final class RuntimeExecutionRecovery {
      * `activeControls` past the sweep's own proof, or a release that settled
      * every row would still refuse `runtime_session_busy` solely for the
      * outstanding status answer (#13830 review).
+     *
+     * スキャン時の読み取り専用の保守照会はフェンスを取らない。走査で終了を確認した後も
+     * activeControls を保持すると、すべての行を確定した解放処理が、状態応答が未着という理由だけで
+     * runtime_session_busy を返してしまう（#13830 レビュー）。
      */
     private CompletionStage<ToolExecutionRecord> observeScannedProcessRow(
             SessionContext context, ToolExecutionRecord invocation,
@@ -234,6 +269,10 @@ final class RuntimeExecutionRecovery {
      * rides {@code shell-status}/{@code shell-terminate}, the Monitor watch
      * {@code monitor-status}/{@code monitor-stop}. The sweep and the scan
      * only ever touch hold rows, so the family is always present.
+     *
+     * 保持行の種別によって保守操作が決まる。バックグラウンド Shell は shell-status と
+     * shell-terminate、Monitor の監視は monitor-status と monitor-stop を使う。走査とスキャンは保持
+     * 行だけを扱うので、種別は必ず存在する。
      */
     private static String statusKind(ToolExecutionRecord process) {
         ManagedHoldFamily family = ManagedHoldFamily.of(process);
@@ -259,6 +298,10 @@ final class RuntimeExecutionRecovery {
      * terminal for both the status read and the stop the release asks
      * for, whose answer carries the same receipt view; anything else
      * keeps the row active and holding, exactly the wedge semantics.
+     *
+     * バックグラウンドプロセスの実体を所有する側に対する 1 回の保守操作。exited の応答ならその証拠で
+     * 行を確定する。状態照会でも解放時の停止要求でも、同じ受領記録の内容を含む応答によって終端と
+     * なる。他の応答なら、進めないときの仕様どおり、行をアクティブなままにして保持を続ける。
      */
     private CompletionStage<ToolExecutionRecord> controlProcessRow(
             SessionContext context, ToolExecutionRecord invocation,
@@ -314,6 +357,12 @@ final class RuntimeExecutionRecovery {
      * A failed lookup moves on, because busy remains the accurate answer
      * for what could not be proven. Only a drain issues each live row's
      * stop; a routine release observes and holds.
+     *
+     * 解放に際して使用中かどうかを判定する前に、この Broker がセッションに対して受け付けた各保持行
+     * について、その実体を所有する側に一度だけ問い合わせる。終了が証明できればここで確定し、
+     * それ以外は保持する。その後の使用中または保持中の応答は、実際にまだ動いている処理に基づく。
+     * 照会に失敗しても次に進む。終了を確認できなかった対象については使用中が正しい答えだからである。
+     * 稼働中の各行に停止を要求するのはドレインだけで、通常の解放は観測と保持だけを行う。
      */
     CompletionStage<Void> settleUnprovenBackgroundRows(
             SessionContext context, boolean drain) {
@@ -354,6 +403,10 @@ final class RuntimeExecutionRecovery {
             // hold, and the busy answer behind it stays accurate. A routine
             // release stops nothing: the run holds its Runtime for as long
             // as it needs it, and the release answers held instead.
+            // 先に状態を確認する。ドレインでは、所有者がまだ実行中と認識する行に 1 回停止を求め、
+            // その証拠を必要とする。停止を証明できない場合は保持を続けるため、その後の使用中の応答も正確で
+            // ある。通常の解放は何も停止せず、実行は必要な間 Runtime を保持し、解放要求には保持中と応答
+            // する。
             chain = chain.thenCompose(ignored -> observeProcessRow(
                     context, invocation, row)
                     .thenCompose(current -> !drain || current.isTerminal()
@@ -388,6 +441,13 @@ final class RuntimeExecutionRecovery {
      * observe-and-hold). A settled execution whose capture never proved its
      * writer stopped keeps the mount for good. Kept beside the sweep so the
      * broker facade stays under its size ratchet.
+     *
+     * 観測だけの走査が終わった後の、マウント返却の後半処理。ロック下で操作権を再検査し、走査済みの
+     * バックグラウンド行を除いてアクティブな操作があれば拒否する。続いてその除外を外して読み直し、
+     * 走査で停止を確認できなかった行があれば、書き込み元が稼働中にマウントを返さず保持する（#13800、
+     * 観測して保持）。実行が確定してもキャプチャ処理で書き込み元の停止を確認できなかった場合は、
+     * マウントを保持し続ける。Broker の窓口クラスを定められたサイズ上限内に保つため、走査の近くに
+     * 置く。
      */
     CompletionStage<Boolean> releaseMountAfterSweep(SessionContext context,
             String claimId, String runtimeId) {
@@ -409,6 +469,9 @@ final class RuntimeExecutionRecovery {
             // still live or unproven keeps the mount. Re-read without the
             // exclusion so a row the sweep could not settle is never handed
             // back over.
+            // 観測で確定するのは終了を証明できた行だけである。稼働中または未確認のバックグラウンド行は
+            // マウントを保持する。除外を外して再度読み取り、走査で確定できなかった行があるままマウントを
+            // 返却することを防ぐ。
             if (executionRepository.hasActiveByRuntimeSession(
                     context.binding().getBindingId(),
                     context.binding().getGeneration(), runtimeId)) {
@@ -437,6 +500,12 @@ final class RuntimeExecutionRecovery {
      * inside the repository's Session-and-generation fence, so a stale
      * cross-generation row never enters the sweep or the busy-check
      * exclusion set.
+     *
+     * 永続台帳は、このセッションに対して過去に受け付けたすべてのバックグラウンドプロセスを把握する。
+     * メモリ内インデックスが把握するのは、この Broker プロセス自身が受け付けたものだけである。
+     * 補完しないと、新しいコンテキスト（Broker 再起動後のすべての解放経路）の走査には何も現れず、
+     * 終端に達していない :process 行が使用中を返し続ける。スキャンはリポジトリのセッションと世代の
+     * フェンス内に限り、古い他世代の行は走査にも使用中判定の除外集合にも入らない。
      */
     private List<ToolExecutionRecord> durableBackgroundProcessRows(
             SessionContext context) {

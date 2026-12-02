@@ -89,10 +89,14 @@ impl Tool for DoubleClickTool {
         // delivery_mode: foreground briefly fronts the window before the pixel
         // double-click (the explicit last resort for surfaces that drop
         // background CGEvents), via the same skylight assist click uses.
+        // delivery_mode が foreground の場合、座標指定のダブルクリック前にウィンドウを
+        // 一時的に最前面にする。バックグラウンドの CGEvent を受け付けない画面で
+        // 明示的に選ぶ最後の手段で、click と同じ skylight の補助処理を使う。
         let delivery_mode = super::DeliveryMode::parse(args.opt_str("delivery_mode").as_deref());
         let cursor_key = super::cursor_tools::resolve_cursor_key(&args);
         // Surface 6: token / index precedence — see click.rs for the
         // canonical comment.
+        // Surface 6 のトークンとインデックスの優先順位。基準となる説明は click.rs を参照。
         let element_token_arg = args.opt_str("element_token");
         let window_id_arg = args.opt_u64("window_id").map(|v| v as u32);
         let element_index_arg = args.opt_u64("element_index").map(|v| v as usize);
@@ -119,9 +123,12 @@ impl Tool for DoubleClickTool {
         };
 
         // ── AX element path ──────────────────────────────────────────────────
+        // AX 要素を指定する経路。
         if let (Some(idx), Some(wid)) = (element_index, window_id) {
             // Retain out of the cache so a concurrent get_window_state can't
             // free the element mid-action (use-after-free → daemon crash).
+            // 要素をキャッシュから取得するときに参照を保持する。並行する get_window_state が
+            // 操作中に要素を解放すると、解放済みメモリを参照してデーモンがクラッシュする。
             let element_guard = match element_cache.get_element_retained(pid, wid, idx) {
                 Some(e) => e,
                 None => {
@@ -136,6 +143,9 @@ impl Tool for DoubleClickTool {
             // advertises AXOpen uses the exact semantic route; all other
             // elements require the stricter routed-pointer proof. Do not let a
             // failed AXOpen silently cross into an ungated pointer fallback.
+            // 送信前にバックグラウンドで使う操作方法を一つ選ぶ。要素が AXOpen に対応していれば、
+            // その要素に直接 AX 操作を行う。それ以外ではポインターの配送先をより厳密に
+            // 確認する。AXOpen の失敗から、確認を経ずにポインター操作へ移行してはならない。
             let has_ax_open = tokio::task::spawn_blocking(move || unsafe {
                 copy_action_names(element_ptr as AXUIElementRef)
                     .iter()
@@ -157,6 +167,8 @@ impl Tool for DoubleClickTool {
 
             // Thread the resolved session cursor key into the blocking AX path
             // so its ClickPulse lands on THIS session's cursor, not "default".
+            // 解決済みのセッションのカーソルキーをブロッキング AX 処理まで渡し、
+            // ClickPulse を「default」ではなくこのセッションのカーソルに表示する。
             let ck = cursor_key.clone();
             let result = tokio::task::spawn_blocking(move || {
                 ax_double_click(
@@ -179,6 +191,7 @@ impl Tool for DoubleClickTool {
         }
 
         // ── Pixel path ───────────────────────────────────────────────────────
+        // ピクセル座標を指定する経路。
         let mut cx = match args.get("x").and_then(|v| v.as_f64()) {
             Some(v) => v,
             None => {
@@ -193,6 +206,7 @@ impl Tool for DoubleClickTool {
         };
 
         // Scale back from downscaled-image space to native pixels when needed.
+        // 必要に応じて縮小画像の座標を元のピクセル座標に戻す。
         if let Some(ratio) = self.state.resize_registry.ratio(pid, window_id) {
             cx *= ratio;
             cy *= ratio;
@@ -202,6 +216,9 @@ impl Tool for DoubleClickTool {
         // for CGEventSetWindowLocation (shared with click.rs via px_frame, which
         // refuses a window with no live frame instead of silently treating the
         // local point as screen-absolute).
+        // ウィンドウ内の座標を画面座標に変換し、CGEventSetWindowLocation 用の
+        // ウィンドウ内の論理座標も求める。click.rs と共用する px_frame は、現在のフレームを
+        // 取得できない場合にローカル座標を画面の絶対座標として扱わず、操作を拒否する。
         let (screen_x, screen_y, win_local_x, win_local_y) = if let Some(wid) = window_id {
             match super::px_frame::resolve_or_refuse(wid).await {
                 Ok(frame) => {
@@ -253,6 +270,7 @@ impl Tool for DoubleClickTool {
         }
 
         // Pin overlay above the target window before animating.
+        // アニメーション前にオーバーレイを対象ウィンドウの上に固定する。
         if let Some(wid) = window_id {
             crate::cursor::overlay::send_command(
                 cursor_key.clone(),
@@ -260,6 +278,7 @@ impl Tool for DoubleClickTool {
             );
         }
         // Animate cursor to the click point; wait for arrival before firing.
+        // カーソルをクリック位置までアニメーションで移動し、到着を待ってからイベントを送る。
         crate::cursor::overlay::animate_cursor_to(cursor_key.clone(), screen_x, screen_y).await;
         crate::cursor::overlay::send_command(
             cursor_key.clone(),
@@ -289,6 +308,8 @@ impl Tool for DoubleClickTool {
                 }
             };
             // Foreground rung: brief front → double-click → restore prior frontmost.
+            // フォアグラウンドの経路では対象を一時的に最前面にし、
+            // ダブルクリックした後、元の最前面のアプリに戻す。
             match (fg, window_id) {
                 (true, Some(wid)) => {
                     crate::input::skylight::with_foreground_assist(
@@ -320,6 +341,7 @@ impl Tool for DoubleClickTool {
 }
 
 // ── Blocking AX path ─────────────────────────────────────────────────────────
+// ブロッキング AX 処理。
 
 fn ax_double_click(
     pid: i32,
@@ -333,6 +355,7 @@ fn ax_double_click(
     let element = element_ptr as AXUIElementRef;
 
     // Try AXOpen first (Finder items, openable list rows, document cells).
+    // Finder の項目、開くことができるリスト行、文書のセルなどでは、最初に AXOpen を試す。
     if has_ax_open {
         let err = unsafe { perform_action(element, "AXOpen") };
         if err == kAXErrorSuccess {
@@ -350,10 +373,12 @@ fn ax_double_click(
     }
 
     // Resolve screen center and fall back to pixel double-click.
+    // 要素の画面上の中心を求め、その座標でのダブルクリックに切り替える。
     let (cx, cy) = unsafe { element_screen_center(element) }
         .ok_or_else(|| anyhow::anyhow!("Cannot resolve screen center for element [{idx}]"))?;
 
     // Drive THIS session's cursor (threaded in via `cursor_key`), not "default".
+    // `cursor_key` で渡されたこのセッションのカーソルを動かす。「default」は使わない。
     crate::cursor::overlay::send_command(
         cursor_key.to_owned(),
         cursor_overlay::OverlayCommand::ClickPulse { x: cx, y: cy },
@@ -367,6 +392,13 @@ fn ax_double_click(
     // screen center into a window-local stamp. If bounds are missing, refuse
     // rather than stamping screen coords as window-local — that no-ops or hits
     // the wrong location while still routing to `wid`.
+    // 素の click_at_xy は使わず、ウィンドウ内座標を指定するプリミティブを使う。click_at_xy だけ
+    // ではバックグラウンドのウィンドウやキーウィンドウ以外への配送が安定せず、イベントに
+    // 記録されたウィンドウ内座標でヒットテストする AppKit コントロールでは何も起きない。
+    // `click` のピクセル経路と同じ方法で、アプリを最前面にせずにダブルクリックを届ける。
+    // 配送先はウィンドウなので、画面上の中心点からウィンドウ内座標を求めるには、そのウィンドウの
+    // 境界が必須となる。境界を得られない場合は操作を拒否する。画面座標をウィンドウ内座標として
+    // 記録すると、`wid` には配送されても何も起きなかったり、別の場所に当たったりする。
     let (wx, wy) = crate::windows::window_bounds_by_id(wid)
         .map(|b| (cx - b.x, cy - b.y))
         .ok_or_else(|| {

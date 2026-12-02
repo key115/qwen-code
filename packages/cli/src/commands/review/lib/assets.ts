@@ -18,9 +18,16 @@
 //
 // Everything here is pure so the naming and validation rules are unit-testable
 // without a GitHub, a filesystem, or a mock. The command layer owns I/O.
+// publish-assets のうち、利用者が指定したアセット用リポジトリに公開する証拠画像の検証、命名、URL を決定する部分。
+// GitHub の API には Web UI のドラッグ＆ドロップに相当する画像投稿先がないので、PR コメントに画像を入れるには永続的な場所に置き、URL で参照する。
+// QWEN_REVIEW_ASSETS_REPO にその場所を指定する。
+// QWEN_REVIEW_SCRATCH_REPO と同じ利用者指定の方式だが、作業用リポジトリには PR 由来の内容を置けず、挙動を撮ったスクリーンショットはまさにその例なので、変数を分ける。
+// GitHub、ファイルシステム、モックなしで命名・検証を単体テストできるよう、ここは純粋な処理にし、入出力はコマンド側で扱う。
 
 /** The four admitted image formats — the values `EXTENSION_FORMAT` maps to
  * and `sniffImageFormat` returns. */
+// 許可する4種類の画像形式。
+// EXTENSION_FORMAT の値であり、sniffImageFormat の戻り値でもある。
 export type ImageFormat = 'png' | 'jpeg' | 'gif' | 'webp';
 
 /** The container format each allowed extension claims to carry — and the
@@ -32,6 +39,11 @@ export type ImageFormat = 'png' | 'jpeg' | 'gif' | 'webp';
  * An allowlist, not a denylist: SVG is deliberately absent (it is a script
  * container), and anything non-image is refused rather than hosted — this
  * command publishes review evidence, not arbitrary files. */
+// 許可する各拡張子が示すコンテナ形式。
+// ASSET_EXTENSIONS もこのキーから導く。
+// 形式を追加するにはここにキーを加え、下の sniffImageFormat に対応する分岐を足す。
+// 片側だけでは実ファイルがすべて拒否され、assets.test.ts の両検査の一致を確認するテストが該当形式を示して失敗する。
+// 証拠画像だけを公開するため許可する形式を列挙し、スクリプトを含められる SVG や画像以外のファイルは対象にしない。
 const EXTENSION_FORMAT: Record<string, ImageFormat> = {
   png: 'png',
   jpg: 'jpeg',
@@ -41,9 +53,12 @@ const EXTENSION_FORMAT: Record<string, ImageFormat> = {
 };
 
 /** The extensions an evidence image may carry. */
+// 証拠画像として使えるファイル拡張子。
 export const ASSET_EXTENSIONS = new Set(Object.keys(EXTENSION_FORMAT));
 
 /** The lowercased extension a basename claims, or '' when it claims none. */
+// ファイル名の拡張子を小文字にしたもの。
+// なければ空文字列。
 function claimedExtension(basename: string): string {
   return basename.includes('.')
     ? basename.slice(basename.lastIndexOf('.') + 1).toLowerCase()
@@ -54,6 +69,10 @@ function claimedExtension(basename: string): string {
  * admitted signature (WEBP's fourcc ends at byte 15) fits inside. Admitting a
  * format with a longer signature means raising this, or every real file of it
  * false-refuses at publish time while full-header unit tests stay green. */
+// sniffImageFormat の判定に必要な先頭バイト数。
+// 許可形式で最長の WEBP の fourcc はバイト位置15で終わり、この範囲に収まる。
+// より長いシグネチャの形式を許すときは値を増やす。
+// そうしないとヘッダー全体を渡すテストは通っても、公開時に正しいファイルがすべて拒否される。
 export const ASSET_HEADER_BYTES = 16;
 
 /**
@@ -100,6 +119,8 @@ export function sniffImageFormat(header: Uint8Array): ImageFormat | null {
     // offset 8 could still hold anything. Every spec-conformant WebP's
     // first chunk is VP8, VP8L or VP8X at byte 12, and the 16-byte read
     // this gate sniffs always covers it.
+    // コンテナの識別だけでは画像だと確定できない。
+    // WebP 仕様に適合するファイルは、12バイト目からの最初のチャンクが VP8、VP8L、VP8X のいずれかで、この検査が読む16バイトには常に含まれる。
     (ascii(12, 'VP8 ') || ascii(12, 'VP8L') || ascii(12, 'VP8X'))
   ) {
     return 'webp';
@@ -109,6 +130,7 @@ export function sniffImageFormat(header: Uint8Array): ImageFormat | null {
 
 /** The allowlist refusal, built in one place so `validateAssetFile` and
  * `validateAssetContent` cannot drift. */
+// 許可リストによる拒否理由を一か所で作り、validateAssetFile と validateAssetContent の表現のずれを防ぐ。
 function refusedExtension(
   basename: string,
   ext: string,
@@ -126,6 +148,8 @@ function refusedExtension(
  * the caller hands over the first bytes — and fail-closed: an unrecognized
  * signature refuses even when the extension is allowed.
  */
+// 拡張子が示す形式と実際の内容が一致するか判定する。
+// 呼び出し元が渡す先頭バイトだけを使う純粋な処理で、許可された拡張子でもシグネチャを認識できなければ拒否する。
 export function validateAssetContent(
   basename: string,
   header: Uint8Array,
@@ -144,6 +168,8 @@ export function validateAssetContent(
     // No basename prefix, unlike the shared extension refusal: the publish
     // loop refuses with the full quoted path once, and a second name reads
     // as a stutter to the operator.
+    // 共通の拡張子拒否と違ってファイル名を前に付けない。
+    // 公開処理のループが引用符付きの完全なパスを一度示すので、重ねて名前を表示すると読みづらい。
     return {
       ok: false,
       reason:
@@ -158,6 +184,8 @@ export function validateAssetContent(
 /** Per-file and per-run size caps. Evidence screenshots are hundreds of
  * kilobytes; a cap far above that catches the accidental screen-recording or
  * bundled binary without ever bothering a legitimate run. */
+// 1ファイルと1回の実行ごとのサイズ上限。
+// 証拠のスクリーンショットは数百キロバイト程度なので、十分に高くして正当な実行に影響させず、誤って含めた録画やバイナリを検出する。
 export const MAX_ASSET_BYTES = 10 * 1024 * 1024;
 export const MAX_TOTAL_ASSET_BYTES = 40 * 1024 * 1024;
 
@@ -165,6 +193,8 @@ export const MAX_TOTAL_ASSET_BYTES = 40 * 1024 * 1024;
  * convention this feature grew from (`pr-assets/<PR>-verify`), with a
  * `-review` suffix so hand-published and review-published evidence never
  * collide. */
+// 1つの PR のレビュー証拠をすべて置くブランチ。
+// 手動公開で使われていた pr-assets/<PR>-verify の命名に倣い、末尾を -review にして手動分と衝突しないようにする。
 export function assetsBranch(pr: number): string {
   return `pr-assets/${pr}-review`;
 }
@@ -177,6 +207,9 @@ export function assetsBranch(pr: number): string {
  * cannot collide, and the same file published twice lands on the same path —
  * a natural dedupe that makes re-runs idempotent instead of accumulative.
  */
+// アセット用リポジトリ内のパス。
+// 先頭に内容ハッシュを付けると、別々の指摘の before.png など同名の異なるファイルが衝突せず、同じ内容を再度公開すれば同じパスに収まる。
+// 重複が自然に除かれ、再実行のたびに増えない。
 export function remoteAssetPath(
   pr: number,
   basename: string,
@@ -184,6 +217,8 @@ export function remoteAssetPath(
 ): string {
   // The basename is user-controlled input headed into a URL and a git path;
   // keep only a conservative charset and let the hash carry uniqueness.
+  // ファイル名は利用者の入力から URL と Git のパスに入るため、文字種を控えめに限定する。
+  // 一意性はハッシュが担う。
   const safe = basename.replace(/[^A-Za-z0-9._-]/g, '_');
   return `${pr}-review/${sha256Hex.slice(0, 12)}-${safe}`;
 }
@@ -202,6 +237,11 @@ export function remoteAssetPath(
  * (which have no `raw.` subdomain by default) — and on github.com it is a
  * redirect GitHub's own image proxy follows.
  */
+// 公開アセットを PR コメントから参照する URL。
+// 投稿時の証拠を固定するため、プッシュのたびに参照先が変わるブランチでなくコミットを指定する。
+// ブランチ名にはスラッシュがあり、生の URL では同じ接頭辞の参照名と紛らわしいという理由もある。
+// 既定で raw. サブドメインを持たない GitHub Enterprise でも同じ形が使えるよう、Web ホストの /raw/ リダイレクトを使う。
+// github.com 自身の画像プロキシもこのリダイレクトをたどる。
 export function rawAssetUrl(opts: {
   host?: string;
   repo: string;
@@ -214,6 +254,7 @@ export function rawAssetUrl(opts: {
 
 /** `owner/repo`, structurally — the same charset GitHub itself enforces, so a
  * value that parses here is safe to interpolate into an API path. */
+// owner/repo の構造と文字種を GitHub 自身の制約に合わせ、受理した値を API パスに組み込めるようにする。
 export function parseAssetsRepo(
   value: string | undefined,
 ): { repo: string } | { error: string } {
@@ -237,6 +278,8 @@ export function parseAssetsRepo(
   // once they reach a URL path — the same rule submit's isRepo enforces for
   // the repo IT interpolates. `owner/..` here is a typo that would otherwise
   // fail as a confusing 404 three calls later.
+  // ピリオドは使える文字だが、単独または2個だけのパス要素は URL で別の意味を持つ。
+  // submit の isRepo と同じ規則で拒否し、入力ミスが数回先の呼び出しで不可解な404になるのを避ける。
   if (parts.length !== 2 || !parts.every(segmentOk)) {
     return {
       error: `QWEN_REVIEW_ASSETS_REPO must be owner/repo, got ${JSON.stringify(v)}.`,
@@ -246,6 +289,8 @@ export function parseAssetsRepo(
 }
 
 /** One file's admission ruling. `bytes` comes from the command layer's stat. */
+// ファイル1件を受け入れられるかどうかの判定。
+// bytes はコマンド側で stat から得る。
 export function validateAssetFile(
   basename: string,
   bytes: number,
@@ -274,6 +319,8 @@ export function validateAssetFile(
  * Pure, so the 40MB total cap is testable without writing 40MB of fixtures:
  * the command stats the files and hands the sizes here.
  */
+// 各ファイルの条件と合計上限を合わせ、バッチ全体を受け入れられるか判定する。
+// コマンドが stat で調べたサイズを渡す純粋な処理なので、40 MB のファイルを用意せずに合計40 MB の上限を検証できる。
 export function validateAssetBatch(
   files: ReadonlyArray<{ basename: string; bytes: number }>,
 ): { ok: true } | { ok: false; reason: string } {
@@ -293,12 +340,16 @@ export function validateAssetBatch(
 }
 
 /** One published file, as the manifest records it. */
+// マニフェストが記録する公開済みファイル1件。
 export interface PublishedAsset {
   /** The local path the file was read from. */
+  // ファイルを読み込んだローカルのパス。
   file: string;
   /** The path inside the assets repo. */
+  // アセット用リポジトリ内のパス。
   remotePath: string;
   /** The commit-pinned URL a PR comment references. */
+  // PR コメントから参照する、コミットに固定した URL。
   url: string;
   bytes: number;
   sha256: string;
@@ -306,10 +357,15 @@ export interface PublishedAsset {
 
 /** The manifest `publish-assets` writes — the auditable record of the one
  * write this command performed, mirroring how `submit` records what it posted. */
+// publish-assets が書き出すマニフェスト。
+// このコマンドが行った書き込みを後で確認できるよう記録する。
+// submit が投稿内容を記録するのと同じ方式。
 export interface AssetsManifest {
   repo: string;
   branch: string;
   /** The branch head after the last upload; every URL is pinned to it. */
+  // 最後のアップロード後のブランチ先端。
+  // すべての URL をこのコミットに固定する。
   commitSha: string;
   pr: number;
   published: PublishedAsset[];

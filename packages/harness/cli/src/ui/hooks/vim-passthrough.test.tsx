@@ -13,6 +13,7 @@ import type { TextBuffer } from '../components/shared/text-buffer.js';
 import type { Key } from './useKeypress.js';
 
 // Mock the VimModeContext
+// VimModeContext をモックに差し替えます。
 const mockVimContext = {
   vimEnabled: true,
   vimMode: 'INSERT' as VimMode,

@@ -2,6 +2,11 @@
 //!
 //! The daemon, MCP transports, and finite CLI inspection commands all consume
 //! this adapter. Platform registries remain private to `cua-driver-sdk`.
+//!
+//! 公開の Cua Driver SDK の仕様をトランスポート側から利用するためのアダプター。
+//!
+//! デーモン、各 MCP トランスポート、実行後に終了する CLI の照会コマンドは、いずれもこの
+//! アダプターを使用する。プラットフォーム別レジストリは `cua-driver-sdk` の内部に留める。
 
 use std::{
     collections::HashMap,
@@ -49,6 +54,10 @@ pub struct SdkAdapter {
     // resurrection refusal. Core owns the authoritative runtime-private
     // tombstone; keeping this mirror on the adapter preserves the loud
     // transport error without reintroducing process-global public session IDs.
+    // 従来のソケットが終了済みセッションの復活を早い段階で拒否するためにだけ
+    // 使う、ランタイムアダプター内の写し。正式な終了記録はコアがランタイムの
+    // 内部で所有する。写しをアダプターに置くことで、プロセス全体で共有する
+    // 公開セッション ID を再導入せず、トランスポートから明示的にエラーを返せる。
     public_sessions: Arc<Mutex<PublicSessionState>>,
     runtime_prefix: String,
     runtime_scope: String,
@@ -145,6 +154,8 @@ impl SdkAdapter {
     }
 
     /// Legacy daemon inventory shape consumed by released socket clients.
+    ///
+    /// リリース済みのソケットクライアントが読み取る、従来のデーモンの一覧形式。
     pub fn daemon_tools_list(&self) -> Value {
         daemon_tools_list_from(&self.tools_list)
     }
@@ -164,6 +175,10 @@ impl SdkAdapter {
         // its early guard sees. Explicit sessions use their public label;
         // unnamed sessions use the transport-minted lifecycle id. Tracking
         // both shapes lets an explicit start_session revive either episode.
+        // ソケットアダプターの互換用終了記録には、初期の判定が参照する値をキーに
+        // する。明示的に指定したセッションでは公開ラベル、無名のセッションでは
+        // トランスポートが発行したライフサイクル ID を使う。両方の形式を記録する
+        // ことで、明示的な start_session によりどちらのセッションも再開できる。
         let mirror_session = public_session.clone().or_else(|| {
             arguments
                 .get("_session_id")
@@ -185,6 +200,8 @@ impl SdkAdapter {
         let ending_tombstone = ending_session.map(|session| {
             // Mark before dispatch so a concurrently arriving legacy socket
             // call cannot slip through after teardown has begun.
+            // 終了処理の開始後に並行して到着した旧ソケットからの
+            // 呼び出しが判定をすり抜けないよう、配送前に印を付ける。
             let mut sessions = self.public_sessions.lock().unwrap();
             let previous = sessions.ended.get(session).copied();
             let marker = sessions.mark_ended(session);

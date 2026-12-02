@@ -235,6 +235,8 @@ class HostedProcessCrashIT {
             startP4(ingest, retract);
             int readPort = reservePort();
             // B is ready before we hold the ACK. Its sweep must leave initial dispatch to A.
+            // ACK を保留する前に B を準備済みにする。B のスイープは初回ディスパッチを A に委ねなければなら
+            // ない。
             Process survivor = startReplica(readPort, ingest, "5m");
             assertThat(spring.isAlive()).isTrue();
             assertThat(survivor.pid()).isNotEqualTo(spring.pid());
@@ -259,6 +261,7 @@ class HostedProcessCrashIT {
                         }
                         long after = batch.path("afterSequence").asLong();
                         // Send a real suffix from the committed journal ahead of the batch that fills its gap.
+                        // コミット済みジャーナルの実際の後続部分を、間の欠落を埋めるバッチより先に送る。
                         var early = batch.deepCopy();
                         early.put("afterSequence", events.get(0).path("id").asLong());
                         early.withArray("events").remove(0);
@@ -547,6 +550,8 @@ class HostedProcessCrashIT {
             store.backend(URI.create("http://127.0.0.1:" + replicaPort));
             try (var workers = Executors.newVirtualThreadPerTaskExecutor()) {
                 // Warm both replicas and the Harness before recording server-wide DB counters.
+                // サーバー全体のデータベースカウンターを記録する前に、両レプリカと Harness をウォームアップ
+                // する。
                 measureTurn(port, replicaPort, createLoadSession(port, "warm-a"));
                 measureTurn(replicaPort, port, createLoadSession(replicaPort, "warm-b"));
                 int concurrency = 6;
@@ -879,6 +884,10 @@ class HostedProcessCrashIT {
         // exported as history. Return empty for that one response so the caller's
         // await() loop polls again, instead of unwinding on the first lagging read
         // taken right after the coordinator restart.
+        // 射影の追従中に公開の読み取り側が返す 503 message_projection_pending は、契約に従い再試行できる
+        // （#15909）。コミット済みイベントに遅れた射影を履歴としてエクスポートせず、その応答だけ空を返し
+        // て呼び出し元の await() に再度ポーリングさせる。コーディネーター再起動直後の最初の読み取りが
+        // 遅れただけで処理を打ち切らない。
         private java.util.Optional<JsonNode> itemsWhenProjected(String session) {
             try {
                 HttpRequest request = HttpRequest.newBuilder(URI.create(
@@ -981,6 +990,7 @@ class HostedProcessCrashIT {
             Files.createDirectory(root.resolve("runtime"));
             Files.createDirectories(root.resolve("workspace/child"));
             // Keep initialized-root mtime distinct from birth time without relying on sleeps.
+            // sleep に頼らず、初期化済みルートの更新時刻と作成時刻を区別できるようにする。
             Files.setLastModifiedTime(root.resolve("workspace"), FileTime.fromMillis(1));
             springPort = reservePort();
             harnessProxyPort = reservePort();
@@ -1195,6 +1205,7 @@ class HostedProcessCrashIT {
                 assertThat(spring.exitValue()).isEqualTo(137);
                 assertThat(HostedProcessLiveness.running(worker)).as("Spring SIGKILL leaves the real worker alive").isTrue();
                 // Keep the Store down beyond the Harness's five-second writer lease.
+                // Harness の書き込みリースの 5 秒を超えるまで Store を停止したままにする。
                 Thread.sleep(8_000);
                 startSpring();
                 assertThat(spring.children().toList()).as("restart must not spawn a replacement worker").isEmpty();
@@ -1360,6 +1371,9 @@ class HostedProcessCrashIT {
             Object checkpointId = head.get("latest_checkpoint_resource_id");
             // Led by the indexed session scope key, as in HostedGateTestSupport:
             // the raw tenant+session form scans the lane's accumulated ma_resource rows.
+            // HostedGateTestSupport と同様、インデックスのある Session のスコープキーを先頭に使う。
+            // テナントと Session だけを直接指定すると、それまでこの経路が蓄積した ma_resource 行を走査する
+            // ためである。
             byte[] checkpoint = jdbc.queryForObject("SELECT inline_bytes FROM ma_resource"
                     + " WHERE tenant_id = ? AND session_id = ? AND resource_id = ? AND tenant_id = ? AND session_id = ?",
                     byte[].class, tenant, session, checkpointId, tenant, session);

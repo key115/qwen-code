@@ -11,7 +11,7 @@ import { AgentStatus } from '../../runtime/agent-types.js';
 import { DISPLAY_MODE } from '../../backends/types.js';
 import type { AgentSpawnConfig } from '../../backends/types.js';
 
-/** Minimal spawn config for testing. */
+/** Minimal spawn config for testing. （テスト用の最小限の起動設定です。） */
 function spawnConfig(agentId: string, agentName?: string): AgentSpawnConfig {
   return {
     agentId,
@@ -33,6 +33,9 @@ function spawnConfig(agentId: string, agentName?: string): AgentSpawnConfig {
 
 describe('FakeBackend', () => {
   // ─── Construction & init ─────────────────────────────────────
+  //
+  // 日本語
+  // 生成と初期化
 
   it('has IN_PROCESS type', () => {
     const backend = new FakeBackend();
@@ -45,6 +48,9 @@ describe('FakeBackend', () => {
   });
 
   // ─── spawnAgent ──────────────────────────────────────────────
+  //
+  // 日本語
+  // spawnAgent のテスト
 
   it('spawns a FakeAgent and makes it accessible via getAgent', async () => {
     const backend = new FakeBackend();
@@ -85,6 +91,9 @@ describe('FakeBackend', () => {
   });
 
   // ─── getAgentIds ─────────────────────────────────────────────
+  //
+  // 日本語
+  // getAgentIds のテスト
 
   it('returns all spawned agent IDs', async () => {
     const backend = new FakeBackend();
@@ -95,6 +104,9 @@ describe('FakeBackend', () => {
   });
 
   // ─── stopAgent / stopAll ─────────────────────────────────────
+  //
+  // 日本語
+  // stopAgent と stopAll のテスト
 
   it('stopAgent cancels a specific agent', async () => {
     const backend = new FakeBackend();
@@ -119,6 +131,9 @@ describe('FakeBackend', () => {
   });
 
   // ─── cleanup ─────────────────────────────────────────────────
+  //
+  // 日本語
+  // cleanup のテスト
 
   it('cleanup stops all agents and clears state', async () => {
     const backend = new FakeBackend();
@@ -131,6 +146,9 @@ describe('FakeBackend', () => {
   });
 
   // ─── setOnAgentExit ──────────────────────────────────────────
+  //
+  // 日本語
+  // setOnAgentExit のテスト
 
   it('fires exit callback when agent reaches terminal status', async () => {
     const backend = new FakeBackend();
@@ -142,6 +160,9 @@ describe('FakeBackend', () => {
 
     agent.setStatus(AgentStatus.COMPLETED);
     // waitForCompletion().then() is async; give it a tick
+    //
+    // 日本語
+    // waitForCompletion().then() は非同期なので、処理が進むのを待ちます。
     await new Promise((r) => setTimeout(r, 0));
 
     expect(exitCb).toHaveBeenCalledWith('a1', 0, null);
@@ -172,6 +193,9 @@ describe('FakeBackend', () => {
   });
 
   // ─── waitForAll ──────────────────────────────────────────────
+  //
+  // 日本語
+  // waitForAll のテスト
 
   it('waitForAll resolves when all agents complete', async () => {
     const backend = new FakeBackend();
@@ -189,12 +213,18 @@ describe('FakeBackend', () => {
     const backend = new FakeBackend();
     await backend.spawnAgent(spawnConfig('a1'));
     // a1 stays IDLE — never terminal
+    //
+    // 日本語
+    // a1 は IDLE のままで、終了状態になりません。
 
     const result = await backend.waitForAll(50);
     expect(result).toBe(false);
   });
 
   // ─── writeToAgent ────────────────────────────────────────────
+  //
+  // 日本語
+  // writeToAgent のテスト
 
   it('writeToAgent enqueues message on the agent', async () => {
     const backend = new FakeBackend();
@@ -211,6 +241,9 @@ describe('FakeBackend', () => {
   });
 
   // ─── No-op stubs ─────────────────────────────────────────────
+  //
+  // 日本語
+  // 何もしないスタブ
 
   it('navigation stubs do not throw', async () => {
     const backend = new FakeBackend();
@@ -227,6 +260,6 @@ describe('FakeBackend', () => {
     expect(backend.forwardInput('x')).toBe(false);
     expect(backend.getAttachHint()).toBeNull();
 
-    backend.resizeAll(120, 40); // should not throw
+    backend.resizeAll(120, 40); // should not throw（例外を投げないことを確認します。）
   });
 });

@@ -155,6 +155,9 @@ class ToolPublicationLifecycleMySqlIT {
             // Keep the v1 lifecycle witness on external-files: files moved to protocol 2,
             // which requires a WorkspaceProfileLifecycleVerifier this hand-built store
             // cannot inject (setProfiles is package-private to the persistence package).
+            // v1 のライフサイクル検証には external-files を使う。files はプロトコル 2 に移行し、
+            // WorkspaceProfileLifecycleVerifier が必要である。setProfiles は persistence パッケージ内限定
+            // のため、手動で作るこのストアには注入できない。
             jdbc.update("UPDATE ma_session SET tool_profile = ? WHERE tenant_id = ? AND session_id = ?",
                     WorkspaceToolProfiles.EXTERNAL_FILES, "tenant-1", session);
             String operationId = transaction.execute(ignored -> agents.beginWorkspaceLifecycle("tenant-1", session,
@@ -232,6 +235,8 @@ class ToolPublicationLifecycleMySqlIT {
                                         // Session root, not the placement guard
                                         // (#16354), so the receipt parks on the root
                                         // statement its lane actually runs.
+                                        // 通常の公開経路は配置ガードでなくセッションルートから始まる（#16354）。
+                                        // そのため、受領記録はその経路が実際に実行するルートのステートメントで待機する。
                                         if (execute && "receipt".equals(role)
                                                 && sql.startsWith("SELECT tenant_id, session_id FROM ma_session")) {
                                             receiptPlacement.countDown();

@@ -246,6 +246,10 @@ def validate_session_id(value: str, param_name: str) -> None:
     # anything but the canonical 8-4-4-4-12 form produces a malformed id
     # downstream. Case is not part of canonical form: UUID() lowercases, and
     # an all-uppercase spelling is still valid input.
+    # UUID() は中括弧付き、urn:uuid: 付き、ハイフンなしの表記も受け付ける。
+    # 入力値は --session-id または --resume で CLI にそのまま渡すため、
+    # 8-4-4-4-12 桁の形式にそろえる必要がある。UUID() の結果は小文字になるが、
+    # 入力の大文字・小文字は区別せず、すべて大文字でも受け付ける。
     if str(parsed) != value.lower():
         raise ValidationError(
             f"Invalid {param_name}: {value!r}. Must be a UUID in canonical "

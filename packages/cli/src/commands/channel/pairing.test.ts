@@ -28,6 +28,8 @@ type ListArgs = Parameters<
 // The CLI must address the same workspace-scoped store the channel worker
 // uses (#7017): `--cwd` selects the scope, and two workspaces sharing a
 // channel name never see each other's requests through the CLI.
+// CLI もチャネルワーカーと同じワークスペース単位のストアを参照する（#7017）。
+// --cwd で対象を決め、同じチャネル名を使う2つのワークスペースでも相手の要求を CLI から見られないようにする。
 describe('channel pairing CLI (--cwd scoping)', () => {
   let qwenHome: string;
   let wsA: string;
@@ -69,6 +71,7 @@ describe('channel pairing CLI (--cwd scoping)', () => {
 
   it('lists only the requests of the workspace given via --cwd', () => {
     // Seed through the same PairingStore call the channel worker makes.
+    // チャネルワーカーが使うものと同じ PairingStore の呼び出しで初期データを用意する。
     new PairingStore('support-bot', wsA).createRequest('user-alice', 'Alice');
     new PairingStore('support-bot', wsB).createRequest('user-bob', 'Bob');
 

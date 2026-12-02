@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { join } from 'node:path';
 
 // vi.hoisted runs before vi.mock hoisting, so fsStore is available in the factory
+// vi.hoisted は vi.mock の巻き上げより先に実行されるので、ファクトリーで fsStore を参照できる。
 const fsStore = vi.hoisted(() => {
   const store: Record<string, string> = {};
   return store;
@@ -127,6 +128,9 @@ vi.mock('@qwen-code/qwen-code-core', () => {
   // Core builds every token from the boot id, so an unreadable boot id makes
   // each read return null and degrades `isSameProcess` to a plain liveness
   // check (process-liveness.ts). Model that coupling, not a stricter one.
+  // core は各トークンを起動 ID から作る。
+  // 起動 ID を読めないと毎回 null になり、isSameProcess は単なる生存確認に切り替わる（process-liveness.ts）。
+  // テストでも実際より厳しい条件を課さず、この関係を再現する。
   const nextToken = () =>
     processIdentity.localBootId === null
       ? null
@@ -171,6 +175,7 @@ import {
 } from './pidfile.js';
 
 // We need to mock process.kill for isSameProcess / signalService.
+// isSameProcess と signalService のために process.kill をテスト用の実装に置き換える。
 const originalKill = process.kill;
 const originalPlatform = process.platform;
 
@@ -179,6 +184,7 @@ function getPidFilePath() {
 }
 
 /** A serve reservation another machine wrote into this shared home. */
+// 共有ホームに別のマシンから書かれた serve の予約。
 function seedForeignServeReservation(): string {
   const foreign = JSON.stringify({
     owner: 'serve',
@@ -221,6 +227,7 @@ afterEach(() => {
 describe('writeServiceInfo + readServiceInfo', () => {
   it('writes and reads back service info for a live process', () => {
     // Mock process.kill(pid, 0) to indicate alive
+    // process.kill(pid, 0) がプロセスの生存を示すように差し替える。
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     process.kill = vi.fn(() => true) as any;
 
@@ -920,6 +927,7 @@ describe('writeServiceInfo + readServiceInfo', () => {
     const info = readServiceInfo();
     expect(info).toBeNull();
     // File should be cleaned up
+    // ファイルが片付けられたことを確認する。
     expect(filePath in fsStore).toBe(false);
   });
 
@@ -1027,11 +1035,13 @@ describe('writeServiceInfo + readServiceInfo', () => {
 
   it('cleans up and returns null for stale PID (dead process)', () => {
     // First write with alive process
+    // プロセスが生きている状態での最初の書き込み。
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     process.kill = vi.fn(() => true) as any;
     writeServiceInfo(['telegram']);
 
     // Now simulate dead process
+    // 次にプロセスが終了した状態を再現する。
 
     process.kill = vi.fn(() => {
       throw new Error('ESRCH');
@@ -1284,6 +1294,7 @@ describe('waitForExit', () => {
     }) as any;
 
     // Kill after 100ms
+    // 100ミリ秒後に終了させる。
     setTimeout(() => {
       alive = false;
     }, 100);

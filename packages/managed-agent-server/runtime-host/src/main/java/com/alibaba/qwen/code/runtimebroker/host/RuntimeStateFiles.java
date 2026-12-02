@@ -12,7 +12,7 @@ public final class RuntimeStateFiles {
     private RuntimeStateFiles() {
     }
 
-    /** UID-resolved owner, so a numeric UID without a passwd entry never gates startup. */
+    /** UID-resolved owner, so a numeric UID without a passwd entry never gates startup. （所有者を UID で解決するため、passwd にエントリがない数値 UID でも起動を妨げない。） */
     public static UserPrincipal processOwner() throws IOException {
         Path self = Path.of("/proc/self");
         if (Files.exists(self)) {

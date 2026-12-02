@@ -38,7 +38,9 @@ import java.util.Set;
 
 import static com.alibaba.qwen.code.managedagent.contracts.workspace.WorkspaceRecoveryProtocol.*;
 
-/** Offline derived metadata only; no Session writer or authority mutation. */
+/** Offline derived metadata only; no Session writer or authority mutation.
+ * オフラインで派生するメタデータだけを扱う。セッションの書き込み元や権限は変更しない。
+ */
 public final class WorkspaceRecoveryStore implements RecoveryWorker.Session {
     private static final ObjectMapper JSON = new ObjectMapper();
 
@@ -88,6 +90,9 @@ public final class WorkspaceRecoveryStore implements RecoveryWorker.Session {
         // The stream-capture collector fences its byte drop with a locking read over this
         // table; a registration that meets it fails with a lock wait instead of racing
         // silently, and the collector defers and releases quickly, so retry transiently.
+        // ストリームキャプチャの回収処理は、このテーブルのロック読み取りでバイト列の削除を保護する。
+        // 登録処理がそれと重なると、気付かないまま競合する代わりにロック待ちで失敗する。
+        // 回収側は処理を延期して速やかにロックを解放するので、一時的な失敗として再試行する。
         int attempts = 0;
         while (true) {
             try {
@@ -215,6 +220,8 @@ public final class WorkspaceRecoveryStore implements RecoveryWorker.Session {
             if ("source_drift".equals(error.code) || "resource_collected".equals(error.code)) {
                 // The bytes have no other copy: no retry can succeed, so terminate instead
                 // of wedging CAPTURING and pinning this cut's retired Sessions forever.
+                // このバイト列に別のコピーはなく、再試行しても成功しない。CAPTURING のまま進めず、この時点の
+                // 退役済みセッションをいつまでも固定することを防ぐため、終端とする。
                 invalidate(error.code);
             }
             recordFailure(error.code);
@@ -574,6 +581,7 @@ public final class WorkspaceRecoveryStore implements RecoveryWorker.Session {
         fields(source, row, "configRef", "workspace_config_ref", "policyRef", "workspace_policy_ref", "approvalMode", "approval_mode",
                 "selectedApprovalMode", "selected_approval_mode", "approvalRevision", "approval_revision");
         // The pinned definition identity (D8c-1); null for qwen-code.
+        // 固定された定義の識別情報（D8c-1）。qwen-code の場合は null。
         fields(source, row, "agentRevision", "agent_revision",
                 "agentDefinitionDigest", "agent_definition_digest");
         ObjectNode product = source.putObject("publicSession");
@@ -596,6 +604,8 @@ public final class WorkspaceRecoveryStore implements RecoveryWorker.Session {
             }
         }
         // Missing keys gap-lock other tenants; the retention authority lock prevents new writers here.
+        // 存在しないキーをロックすると他のテナントにもギャップロックがかかる。ここでは保持管理の権限
+        // ロックが新しい書き込み元を防ぐ。
         boolean lockHead = lockSources && count(jdbc,
                 "SELECT COUNT(*) FROM ma_session_head WHERE tenant_id = ? AND harness_session_id = ?",
                 tenant, session) != 0;
@@ -612,6 +622,7 @@ public final class WorkspaceRecoveryStore implements RecoveryWorker.Session {
         check(heads.size() <= 1, "source_drift");
         if (heads.isEmpty()) {
             // A head for this pair under another tenant is drift, not absence.
+            // この組のヘッドが別のテナントにある場合は、単なる不在ではなく整合性のずれを示す。
             check(count(jdbc, "SELECT COUNT(*) FROM ma_session_head WHERE harness_session_id = ? AND session_id = ?", session, session) == 0, "source_drift");
             source.putNull("head");
         } else {
@@ -746,6 +757,9 @@ public final class WorkspaceRecoveryStore implements RecoveryWorker.Session {
         // target_id is VARBINARY(512) bound as UTF-8 bytes, so the guard must
         // measure bytes, not UTF-16 units, or a multi-byte key passes here and
         // fails at INSERT as a raw DataAccessException instead of invalid_work_key.
+        // target_id は VARBINARY(512) であり UTF-8 のバイト列としてバインドするので、長さの検査も
+        // UTF-16 のコード単位ではなくバイト数で行う。さもなければマルチバイトのキーがこの検査を通り、
+        // INSERT 時に invalid_work_key ではなく生の DataAccessException が返ってしまう。
         check(key.getBytes(StandardCharsets.UTF_8).length <= 512, "invalid_work_key");
         operations.insertWork(KIND, id, workKind(kind), key, session,
                 WorkspaceOperations.values("metadata_json", metadata.toString()), state);

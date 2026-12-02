@@ -10,7 +10,7 @@ import { AUTO_THEME_SETTING, themeManager } from '../themes/theme-manager.js';
 import type {
   LoadableSettingScope,
   LoadedSettings,
-} from '../../config/settings.js'; // Import LoadedSettings, AppSettings, MergedSetting
+} from '../../config/settings.js'; // Import LoadedSettings, AppSettings, MergedSetting（LoadedSettings、AppSettings、MergedSetting をインポートする。）
 import { MessageType } from '../types.js';
 import process from 'node:process';
 import type { UseHistoryManagerReturn } from './useHistoryManager.js';
@@ -53,6 +53,7 @@ export const useThemeCommand = (
     // Ensure we have an up to date terminal background color when opening the
     // theme dialog as the user may have just changed it before opening the
     // dialog.
+    // ユーザーがダイアログを開く直前に端末の背景を変えた場合もあるため、テーマダイアログを開くときに最新の背景色を取得する。
     await queryTerminalBackground();
 
     setIsThemeDialogOpen(true);
@@ -63,6 +64,8 @@ export const useThemeCommand = (
       // Resolve first: 'auto' is a setting value, never a registered theme, so
       // handing it straight to setActiveTheme would fail here and on the
       // dialog's highlight-preview and cancel-revert paths.
+      // まず設定を実際のテーマに解決する。
+      // auto は登録済みテーマではなく設定値なので、そのまま setActiveTheme に渡すとここだけでなく、候補のプレビューとキャンセル時の復元も失敗する。
       const resolved = themeManager.resolveThemeSetting(
         themeName,
         themeManager.getTerminalBackground(),
@@ -70,10 +73,11 @@ export const useThemeCommand = (
       );
       if (!themeManager.setActiveTheme(resolved)) {
         // If theme is not found, open the theme selection dialog and set error message
+        // テーマが見つからなければ、テーマ選択ダイアログを開いてエラーメッセージを設定する。
         setIsThemeDialogOpen(true);
         setThemeError(`Theme "${resolved}" not found.`);
       } else {
-        setThemeError(null); // Clear any previous theme error on success
+        setThemeError(null); // Clear any previous theme error on success（成功時は以前のテーマエラーを消す。）
       }
     },
     [loadedSettings, setThemeError],
@@ -88,6 +92,7 @@ export const useThemeCommand = (
 
   const closeThemeDialog = useCallback(() => {
     // Re-apply the saved theme to revert any preview changes from highlighting
+    // 保存済みのテーマを再適用し、候補を強調した際のプレビューの変更を取り消す。
     applyTheme(loadedSettings.merged.ui.theme);
     setIsThemeDialogOpen(false);
   }, [applyTheme, loadedSettings]);
@@ -101,6 +106,7 @@ export const useThemeCommand = (
           ...(loadedSettings.project.settings.ui?.customThemes || {}),
         };
         // Only allow selecting themes available in the merged custom themes or built-in themes
+        // 統合したカスタムテーマまたは組み込みテーマの中からだけ選べるようにする。
         const isBuiltIn = themeManager.findThemeByName(themeName);
         const isCustom = themeName && mergedCustomThemes[themeName];
         const isAuto = themeName === AUTO_THEME_SETTING;
@@ -117,7 +123,7 @@ export const useThemeCommand = (
         if (loadedSettings.merged.ui.customThemes) {
           themeManager.loadCustomThemes(loadedSettings.merged.ui.customThemes);
         }
-        applyTheme(loadedSettings.merged.ui.theme); // Apply the current theme
+        applyTheme(loadedSettings.merged.ui.theme); // Apply the current theme（現在のテーマを適用する。）
         requestRender();
         setThemeError(null);
       } finally {

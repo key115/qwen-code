@@ -11,6 +11,11 @@
 // Resume is a LOCAL convenience: the on-disk state was written by the trusted
 // CLI and the developer, so the ruling asks only whether that state is
 // genuinely UNCHANGED and resumable, never whether a field was forged.
+// 再開の可否を条件ごとに確認する。
+// 各テストでは 1 条件だけを満たさないようにし、その条件が理由として返ることを期待する。
+// 利用者は理由に基づいて対処するため、後の判定で早い段階の理由を隠さない。
+// 再開はローカルの便宜機能で、ディスク上の状態は信頼する CLI と開発者が作ったもの。
+// 判定対象は状態が本当に変更されておらず、再開できるかどうかである。
 
 import { describe, it, expect } from 'vitest';
 import { DOCS_NAV_PROFILE } from './docs-nav-profile.js';
@@ -45,6 +50,8 @@ describe('assessResume — the empty-string shapes, named by the FIRST break', (
   // that is actually broken. The suites otherwise pass `undefined`/`null`,
   // which take the `typeof` branches and leave these clauses free to be
   // deleted.
+  // 手作業や外部の処理でレポートが書き換わった場合は、実際に壊れている成果物を指摘する。
+  // 他のテストの undefined や null は typeof の分岐で処理されるため、それらだけではここでの判定を削除しても検出できない。
   it('an empty fetchedSha is a broken REPORT, not a moved worktree', () => {
     expect(assessResume({ ...prev(), fetchedSha: '' }, probes())).toEqual({
       ok: false,
@@ -62,6 +69,7 @@ describe('assessResume — the empty-string shapes, named by the FIRST break', (
   it('an empty recorded effort reads as the default, not as a mismatch', () => {
     // Nothing recorded means nothing to disagree with, so an explicit `high`
     // matches the default a resumed run inherits.
+    // 記録がなければ値の不一致もなく、明示的な high は再開時に継承される既定値と一致する。
     expect(
       assessResume(
         { ...prev(), effort: '' },
@@ -85,6 +93,8 @@ describe('assessResume', () => {
     // A focused run starts fresh by design, but a head that MOVED is the
     // restart case the run-ledger charges — masking it as
     // profile-not-resumable would bypass the restart accounting.
+    // 対象を絞った実行は仕様上、最初から始める。
+    // ただし先端が移動した場合は run-ledger が再開始として計上するので、profile-not-resumable として隠すと計上から漏れる。
     expect(
       assessResume(
         { ...prev(), reviewProfile: DOCS_NAV_PROFILE },
@@ -120,6 +130,8 @@ describe('assessResume', () => {
   it('refuses with effort-mismatch when an explicit effort differs', () => {
     // A different effort is a request for different work; the fresh
     // fall-through honors it instead of silently pinning the old level.
+    // 異なる effort の指定は異なる作業を求めている。
+    // 新規実行として進め、以前のレベルに黙って固定しない。
     expect(
       assessResume(
         { ...prev(), effort: 'medium' },
@@ -133,6 +145,9 @@ describe('assessResume', () => {
     // candidate verbatim, stamped with THAT attempt's identity; resumed under
     // another one, Step 8 promotes an anchor naming a model that never
     // finished the review. A provider change alone changes the digest.
+    // 再開時は中断した試行の識別情報を持つレポートとキャッシュ候補をそのまま再公開する。
+    // 別の識別情報で再開すると、ステップ 8 が、実際にはレビューを完了していないモデル名の起点を昇格させる。
+    // プロバイダーだけを変えた場合もダイジェストは変わる。
     expect(
       assessResume(prev(), probes({ runningModelId: 'model-b@1a2b3c4d' })),
     ).toEqual({ ok: false, reason: 'model-mismatch' });
@@ -140,6 +155,7 @@ describe('assessResume', () => {
       assessResume(prev(), probes({ runningModelId: 'model-a@9f8e7d6c' })),
     ).toEqual({ ok: false, reason: 'model-mismatch' });
     // An identity on one side only is a mismatch too.
+    // 片側にしか識別情報がない場合も不一致である。
     for (const recorded of [undefined, '', 7]) {
       expect(
         assessResume({ ...prev(), reviewModelId: recorded }, probes()),
@@ -156,6 +172,8 @@ describe('assessResume', () => {
     // `fetch-pr` records no `reviewModelId` and withholds the candidate under
     // an empty identity, so the continuation republishes no certificate;
     // refusing would only disable `--resume` on such a runtime.
+    // 識別情報が空なら fetch-pr は reviewModelId を記録せず、候補も用意しないので、継続時に証明は再公開されない。
+    // ここで拒否すると、その実行環境で --resume が使えなくなるだけである。
     expect(
       assessResume(
         { ...prev(), reviewModelId: undefined },
@@ -167,6 +185,8 @@ describe('assessResume', () => {
   it('charges a moved head as head-moved even when the model changed too', () => {
     // `fetch-pr` records a restart only for `head-moved`; a model-mismatch
     // ruled first would lose that accounting.
+    // fetch-pr は head-moved のときだけ再開始を記録する。
+    // モデルの不一致を先に判定すると、この計上が失われる。
     expect(
       assessResume(
         prev(),
@@ -196,6 +216,8 @@ describe('assessResume', () => {
   it('reads an invalid recorded effort as the default high', () => {
     // Locally there is no forger to distinguish a corrupt level from an
     // absent one — both simply select the default roster.
+    // ローカルでは偽造者を想定しておらず、不正なレベルと未指定を区別する必要はない。
+    // どちらも既定の担当者一覧を選ぶ。
     expect(
       assessResume(
         { ...prev(), effort: 'turbo' },
@@ -247,6 +269,8 @@ describe('assessResume', () => {
     // This pipeline's own probe and build/test agents mutate worktrees; a
     // death between an apply and its revert leaves exactly this state, and
     // the HEAD SHA plus the diff hash both still match.
+    // この処理自身の検査担当やビルド・テスト担当もワークツリーを変更する。
+    // 変更を適用して元に戻す前に停止するとこの状態が残り、HEAD の SHA と差分ハッシュの両方は依然として一致する。
     expect(assessResume(prev(), probes({ worktreeClean: false }))).toEqual({
       ok: false,
       reason: 'worktree-dirty',
@@ -262,6 +286,7 @@ describe('assessResume', () => {
 
   it('names a missing diff capture apart from a changed one', () => {
     // Local state loss and upstream input change are different facts.
+    // ローカル状態の消失と上流の入力変更は別々の事象である。
     expect(assessResume(prev(), probes({ diffSha256OnDisk: null }))).toEqual({
       ok: false,
       reason: 'diff-unreadable',
@@ -270,6 +295,7 @@ describe('assessResume', () => {
 
   it('refuses with diff-hash-mismatch when the diff bytes changed', () => {
     // The content key: input that changed re-runs, by construction.
+    // 内容に基づくキーを使うため、入力が変われば必ず再実行する。
     expect(
       assessResume(prev(), probes({ diffSha256OnDisk: 'b'.repeat(64) })),
     ).toEqual({ ok: false, reason: 'diff-hash-mismatch' });
@@ -305,6 +331,8 @@ describe('assessResume', () => {
     // The reason is what an operator acts on, so a later check must not
     // shadow an earlier one — a test that breaks exactly one link is by
     // construction insensitive to that ordering.
+    // 利用者が対処に使う理由なので、後の検査が先の検査結果を隠してはならない。
+    // 1 条件だけを破るテストでは、原理的に検査順の違いを検出できない。
     expect(
       assessResume(
         prev(),

@@ -1,4 +1,6 @@
 //! Session-owned agent cursor controls.
+//!
+//! 各セッションが所有するエージェントカーソルを制御する。
 
 use async_trait::async_trait;
 use cua_driver_core::{
@@ -12,6 +14,9 @@ use super::ToolState;
 
 /// Resolve the cursor identity from the current session. The removed
 /// `cursor_id` alias is intentionally not accepted by the new contract.
+///
+/// 現在のセッションからカーソルを特定する。新しい契約では、
+/// 削除した別名 `cursor_id` を受け付けない。
 pub(crate) fn resolve_cursor_key(args: &Value) -> String {
     use cua_driver_core::tool_args::ArgsExt;
     for key in ["session", "_session_id"] {

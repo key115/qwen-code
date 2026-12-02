@@ -44,6 +44,7 @@ const MAX_ITEMS_TO_SHOW = 8;
 /**
  * Formats a file path for display, truncating if necessary.
  */
+// 表示用にファイルパスを整え、必要なら短縮する。
 function formatFilePath(path: string, maxWidth: number): string {
   if (path.length <= maxWidth) return path;
   return '...' + path.slice(-(maxWidth - 3));
@@ -54,6 +55,8 @@ function formatFilePath(path: string, maxWidth: number): string {
  * Lists changed files and allows opening individual file diffs.
  * Similar to AgentBrowser pattern.
  */
+// Git の変更ファイルを一覧にし、各ファイルの差分を開けるようにする。
+// 画面の構成は AgentBrowser と同様。
 export const DiffBrowser: React.FC<DiffBrowserProps> = ({
   onClose,
   onOpenFile,
@@ -85,6 +88,7 @@ export const DiffBrowser: React.FC<DiffBrowserProps> = ({
   );
 
   // Probe repository metadata asynchronously before loading the diff.
+  // 差分を読み込む前に、リポジトリの情報を非同期で取得する。
   useEffect(() => {
     let active = true;
     void (async () => {
@@ -101,6 +105,8 @@ export const DiffBrowser: React.FC<DiffBrowserProps> = ({
   }, [state]);
 
   // Derive stats from files (includes untracked, unlike fetchGitDiffStats)
+  // ファイル一覧から統計を計算する。
+  // fetchGitDiffStats と違い、未追跡のファイルも集計に入る。
   const gitStats = useMemo(() => {
     if (gitFiles.length === 0) return null;
     let insertions = 0;
@@ -113,11 +119,13 @@ export const DiffBrowser: React.FC<DiffBrowserProps> = ({
   }, [gitFiles]);
 
   // Convert files to SettingsDialogItem[] for SettingsListPanel
+  // SettingsListPanel に渡すため、ファイルを SettingsDialogItem の配列に変換する。
   const fileItems: SettingsDialogItem[] = useMemo(
     () =>
       gitFiles.map((file) => {
         const statusChar = file.isUntracked ? 'U' : file.isNewFile ? 'A' : 'M';
         // Build change stats suffix
+        // 変更量を示す末尾の表示を組み立てる。
         const changeParts: string[] = [];
         if (file.linesAdded > 0) changeParts.push(`+${file.linesAdded}`);
         if (file.linesRemoved > 0) changeParts.push(`-${file.linesRemoved}`);
@@ -145,6 +153,8 @@ export const DiffBrowser: React.FC<DiffBrowserProps> = ({
   }, [fileItems, query]);
 
   // Handle item toggle (Enter key opens file detail)
+  // 項目の選択を処理する。
+  // Enter でファイルの詳細を開く。
   const handleItemToggle = useCallback(
     (key: string, item: SettingsDialogItem) => {
       const file = item.rawValue as DiffFile;
@@ -156,22 +166,29 @@ export const DiffBrowser: React.FC<DiffBrowserProps> = ({
   );
 
   // Handle edit commit (no-op for diff browser)
+  // 編集確定時のコールバック。
+  // 差分の一覧では処理を行わない。
   const handleEditCommit = useCallback(
     (_key: string, _newValue: string, _item: SettingsDialogItem) => {
       // No-op
+      // ここでは処理しない。
     },
     [],
   );
 
   // Handle item clear (no-op for diff browser)
+  // 項目を消去するときのコールバック。
+  // 差分の一覧では処理を行わない。
   const handleItemClear = useCallback(
     (_key: string, _item: SettingsDialogItem) => {
       // No-op
+      // ここでは処理しない。
     },
     [],
   );
 
   // Custom key handler for list view: Enter opens detail
+  // 一覧で Enter を押したらファイルの詳細を開く。
   const handleListKeyPress = useCallback(
     (key: Key, currentItem: SettingsDialogItem | undefined): boolean => {
       if (keyMatchers[Command.RETURN](key) && currentItem) {
@@ -191,6 +208,9 @@ export const DiffBrowser: React.FC<DiffBrowserProps> = ({
   // the escape handler, so we only declare hints not already provided
   // at the BaseTabDialog level (the ↑↓ and Enter handlers live in
   // the SettingsListPanel's own useContainerKeyboard).
+  // 一覧独自の操作ヒントを追加する。
+  // Esc で閉じるヒントは BaseTabDialog の onClose から自動で付くため、ここには追加しない。
+  // 上下キーと Enter は SettingsListPanel の useContainerKeyboard が処理する。
   const listExtraHints = useMemo(
     (): ShortcutHint[] => [
       { label: SHORTCUT_HINTS.ENTER_VIEW_DIFF, order: 30 },
@@ -199,6 +219,7 @@ export const DiffBrowser: React.FC<DiffBrowserProps> = ({
   );
 
   // Stats summary — single line subtitle
+  // 差分の統計を1行の副見出しにする。
   const statsSummary = (
     <Box flexDirection="row" gap={1}>
       <Text color={theme.text.secondary} dimColor>
@@ -217,6 +238,7 @@ export const DiffBrowser: React.FC<DiffBrowserProps> = ({
   );
 
   // Empty state
+  // 項目がないときの表示
   if (gitFiles.length === 0) {
     return (
       <BaseTabDialog
@@ -244,6 +266,7 @@ export const DiffBrowser: React.FC<DiffBrowserProps> = ({
   }
 
   // List view
+  // 一覧画面
   return (
     <BaseTabDialog
       title="Git Diff"

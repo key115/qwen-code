@@ -24,6 +24,8 @@ interface ComposerActivityTrayProps {
  * Composer-owned work horizon. Sections retain their own interaction and
  * lifecycle semantics while sharing one stable location above StatusRow.
  */
+// 入力欄の上に進行中の作業をまとめて表示する。
+// 各欄はそれぞれの操作と表示期間を保ちつつ、StatusRow の上の決まった位置を共有する。
 export const ComposerActivityTray: React.FC<ComposerActivityTrayProps> = ({
   config,
   messageQueue,

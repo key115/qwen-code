@@ -30,6 +30,7 @@ interface AnchoredWindowState<Key> {
  * Keeps an anchored render window stable across appends and resets it when the
  * active conversation or projection identity changes.
  */
+// 末尾への追記でも基準位置を固定した描画範囲を保ち、表示中の会話または表示用データの識別子が変わったら範囲をリセットする。
 export function useAnchoredWindow<Item, Key>(
   items: readonly Item[],
   conversationKey: HistoryConversationKey,
@@ -65,6 +66,8 @@ export function useAnchoredWindow<Item, Key>(
 
   // Publish the anchor only after React commits this render. A concurrent
   // render may be abandoned and must not become the next frame's baseline.
+  // React がこの描画をコミットしてから基準位置を公開する。
+  // 並行描画は破棄されることがあるため、次のフレームの基準にはできない。
   useLayoutEffect(() => {
     stateRef.current = {
       conversationKey,

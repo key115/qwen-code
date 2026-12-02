@@ -15,6 +15,11 @@ import { hostSupportsBackgroundWorkflows } from './workflow-runner.js';
 // A real `Config`, parameterised the way the CLI builds an `--acp` child:
 // `folderTrust` carries the folder-trust feature toggle and `trustedFolder`
 // the resolved workspace decision.
+//
+// 日本語
+// CLI が --acp の子プロセスを作る場合と同じ引数で、実際の Config を作ります。
+// folderTrust はフォルダーの信頼機能を有効にするか、
+// trustedFolder はワークスペースに対する最終的な信頼判定を表します。
 function acpConfig(params: Partial<ConfigParameters> = {}): Config {
   return new Config({
     cwd: '/tmp',

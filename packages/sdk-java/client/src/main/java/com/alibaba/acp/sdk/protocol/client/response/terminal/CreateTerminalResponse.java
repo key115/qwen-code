@@ -9,6 +9,7 @@ public class CreateTerminalResponse extends Response<CreateTerminalResponseResul
         private String terminalId;
 
         // Getters and setters
+        // ゲッターとセッター
         public String getTerminalId() {
             return terminalId;
         }

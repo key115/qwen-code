@@ -80,6 +80,7 @@ export const PendingToolConfirmationQueue: React.FC<
 
   // When the user cancels (Esc / Reject), hide the dialog immediately
   // instead of waiting for the backend round-trip.
+  // Esc または拒否で取り消したら、バックエンドからの応答を待たずにダイアログを閉じる。
   const [dismissedId, setDismissedId] = useState<string | null>(null);
   const handleDismiss = useCallback(() => {
     if (confirmingTool) setDismissedId(confirmingTool.tool.callId);
@@ -111,6 +112,8 @@ export const PendingToolConfirmationQueue: React.FC<
   }, []);
 
   // Lookup function for ToolActionsProvider — resolves item by correlationId
+  // ToolActionsProvider に渡す検索関数。
+  // correlationId で対象の項目を特定する。
   const permissionQueueLookup = useCallback(
     (id: string) => permissionQueueItems.find((i) => i.toolUseId === id),
     [permissionQueueItems],

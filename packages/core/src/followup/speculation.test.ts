@@ -64,6 +64,11 @@ vi.mock('../agents/forkedAgent.js', () => ({
       // The Turn's error path calls this before yielding an Error event; a
       // real LlmChat has it. Without it the error path throws a TypeError and
       // masks whether throwErrors is set.
+      //
+      // 日本語
+      // ターンは Error イベントを返す前に、このメソッドをエラー経路で呼び出します。
+      // 実際の LlmChat はメソッドを持ちます。モックにないとエラー経路が TypeError になり、
+      // throwErrors が設定されているかどうかを判別できません。
       maybeIncludeSchemaDepthContext: async () => {},
     }),
   ),
@@ -85,6 +90,12 @@ afterEach(() => {
 // functionCalls getter is derived from the candidate parts, so a fixture
 // cannot disagree with itself. The Turn reads functionCalls; the raw-chunk
 // round reads the parts.
+//
+// 日本語
+// 実際の GenerateContentResponse が公開する応答チャンクと同じ形です。
+// functionCalls のゲッターは candidate の parts から値を作るため、
+// フィクスチャ内でデータが食い違うことはありません。ターンは functionCalls を読み取り、
+// 生のチャンクを扱うラウンドは parts を読み取ります。
 function responseChunk(parts: Part[]) {
   const functionCalls = parts
     .filter((p) => p.functionCall)
@@ -126,6 +137,10 @@ describe('startSpeculation', () => {
   it('does not log the entry marker when the speculation never starts', async () => {
     // The marker must sit after the early returns: a sandboxed, cache-less or
     // pre-aborted speculation never runs a round, so it must not log a path.
+    //
+    // 日本語
+    // ログのマーカーは早期リターンより後に置きます。サンドボックス内、キャッシュがない場合、
+    // 事前に中断済みの場合にはラウンドを実行しないので、経路をログに残しません。
     const entrySpy = vi.spyOn(agentLoopRollout, 'logAgentLoopEntry');
     const sandboxed = {
       getShellExecutionSandbox: () => ({}),
@@ -142,6 +157,10 @@ describe('startSpeculation', () => {
     );
     // The third early return: a parent signal already aborted at entry resolves
     // to an aborted state without running a round, so it must not log either.
+    //
+    // 日本語
+    // 3つ目の早期リターンです。処理開始時点で親のシグナルが中断済みなら、
+    // ラウンドを実行せずに中断状態で解決するため、ログには残しません。
     forkedAgentMocks.getCacheSafeParams.mockReturnValueOnce(
       {} as CacheSafeParams,
     );
@@ -653,6 +672,11 @@ describe('startSpeculation', () => {
     // A producer that declares a size and then fails: the converter drops the
     // measured body and submits `error` instead, so the parts must not carry a
     // raw size or a truncation verdict about that body (#13652 R4-1).
+    //
+    // 日本語
+    // サイズを宣言した後に失敗する出力の生成元です。変換側はサイズ計測済みの本文を破棄し、
+    // 代わりに error を送ります。その本文についての実サイズや
+    // 切り詰め判定を parts に含めないことを確認します（#13652 R4-1）。
     const execute = vi.fn().mockResolvedValue({
       llmContent: [{ inlineData: { mimeType: 'image/png', data: 'BASE64' } }],
       returnDisplay: 'image',
@@ -961,6 +985,9 @@ describe('ensureToolResultPairing', () => {
       { role: 'user', parts: [{ text: 'do something' }] },
       content('model', { text: 'I will edit the file' }, fnCall('edit', {})),
       // No functionResponse follows — boundary truncation
+      //
+      // 日本語
+      // 境界で切り詰めたため、後続の functionResponse はありません。
     ];
     const result = ensureToolResultPairing(messages);
     expect(result).toHaveLength(2);
@@ -1027,6 +1054,10 @@ describe('acceptSpeculation', () => {
     expect(addHistory.mock.calls.map(([entry]) => entry)).toEqual(messages);
     // The forked chat already reported these results, so the main chat must
     // not emit their injection events a second time.
+    //
+    // 日本語
+    // 分岐したチャットがすでに結果を通知したので、メインのチャットから
+    // 結果を挿入するイベントを重ねて送信しないことを確認します。
     expect(markToolResultsInjected).toHaveBeenCalledWith(result.messages);
   });
 });
@@ -1034,6 +1065,10 @@ describe('acceptSpeculation', () => {
 describe('speculation model round on the shared agent loop', () => {
   // Each scenario is the model's rounds as raw chunk parts; the mock exposes
   // them as a real response does (functionCalls derived from the parts).
+  //
+  // 日本語
+  // 各ケースは、モデルのラウンドを生のチャンクの parts で表しています。
+  // モックも実際の応答と同様に parts から functionCalls を取り出します。
   async function runScenario(
     unified: boolean,
     rounds: Array<{ parts: Part[] }>,
@@ -1126,6 +1161,9 @@ describe('speculation model round on the shared agent loop', () => {
       const on = await runScenario(true, rounds);
       expect(off.status).toBe('completed');
       // Absolute anchors: parity alone would also pass if both arms ran nothing.
+      //
+      // 日本語
+      // 絶対的な期待値を置きます。両経路で何も実行されなくても、一致を確認するだけのテストなら通ってしまいます。
       expect(off.executeCalls).toBe(expectedExecuteCalls);
       expect(off.toolUseCount).toBe(expectedExecuteCalls);
       expect(on.executeCalls).toBe(off.executeCalls);
@@ -1152,6 +1190,11 @@ describe('speculation partial-batch boundary hand-back', () => {
   // A batch that bails mid-way keeps the executed responses and strips the
   // unexecuted calls from the model message by order, not by name. Both arms
   // must hand back the same partial history (the coverage item #17324 names).
+  //
+  // 日本語
+  // 途中で中断したバッチは、実行済みの応答を保持し、
+  // 未実行の呼び出しを、名前ではなく順序に基づいてモデルメッセージから除きます。
+  // 両方の経路が同じ部分履歴を返す必要があります。#17324 で指定された検証項目です。
   type Scenario = {
     parts: Part[];
     isPermissionDeferred?: (name: string) => boolean;
@@ -1334,6 +1377,9 @@ describe('speculation shared-round event semantics', () => {
       })),
       stateSignal: state.abortController?.signal,
       // Captured before abortSpeculation, which cleans up unconditionally.
+      //
+      // 日本語
+      // abortSpeculation は無条件で後片付けするため、実行前に値を取得します。
       overlayCleanups: cleanupSpy.mock.calls.length,
     };
     cleanupSpy.mockRestore();
@@ -1383,6 +1429,9 @@ describe('speculation shared-round event semantics', () => {
       expect(on.status).toBe('completed');
       expect(modelTexts(on.messages)).toEqual(['kept']);
       // The raw round skips non-chunk events, so it keeps both halves.
+      //
+      // 日本語
+      // 生のチャンクを扱うラウンドはチャンク以外のイベントを飛ばすので、両方の断片が残ります。
       const off = await runEventRound(false, events);
       expect(off.status).toBe('completed');
       expect(modelTexts(off.messages)).toEqual(['abandoned', 'kept']);
@@ -1399,6 +1448,9 @@ describe('speculation shared-round event semantics', () => {
     expect(off.status).toBe('aborted');
     expect(on.status).toBe('aborted');
     // The catch's cleanup ran before abortSpeculation's unconditional one.
+    //
+    // 日本語
+    // catch 内の後片付けは、abortSpeculation の無条件の後片付けより先に実行されました。
     expect(off.overlayCleanups).toBeGreaterThanOrEqual(1);
     expect(on.overlayCleanups).toBeGreaterThanOrEqual(1);
   });
@@ -1438,10 +1490,16 @@ describe('speculation shared-round event semantics', () => {
       expect(arm.requests[0].promptId).toBe('speculation');
       expect(arm.requests[1].promptId).toBe('speculation');
       // Round 1 carries the suggestion's parts.
+      //
+      // 日本語
+      // ラウンド1には候補の parts が入ります。
       expect(arm.requests[0].message?.some((p) => p.text === 'read a.ts')).toBe(
         true,
       );
       // Round 2 carries the call's functionResponse, not the original prompt.
+      //
+      // 日本語
+      // ラウンド2には元のプロンプトではなく、呼び出しの functionResponse が入ります。
       expect(arm.requests[1].message?.some((p) => p.functionResponse)).toBe(
         true,
       );
@@ -1455,6 +1513,9 @@ describe('speculation shared-round event semantics', () => {
     const on = await runEventRound(true, [chunk([{ text: 'done' }])]);
     expect(on.requests[0].abortSignal).toBe(on.stateSignal);
     // abortSpeculation ran, so the very signal the request carries is aborted.
+    //
+    // 日本語
+    // abortSpeculation が実行されたので、リクエストに渡されたシグナルそのものが中断済みです。
     expect(on.requests[0].abortSignal?.aborted).toBe(true);
     const off = await runEventRound(false, [chunk([{ text: 'done' }])]);
     expect(off.requests[0].abortSignal).toBeUndefined();
@@ -1471,6 +1532,9 @@ describe('speculation shared-round event semantics', () => {
     expect(calls[0].id).toBeTruthy();
     expect(responseIds(on.messages)).toEqual([calls[0].id]);
     // The raw round keeps no id on the call or its response.
+    //
+    // 日本語
+    // 生のチャンクを扱うラウンドは、呼び出しにも応答にも id を保持しません。
     const off = await runEventRound(false, events);
     expect(off.status).toBe('completed');
     expect(modelCalls(off.messages)[0].id).toBeUndefined();
@@ -1484,6 +1548,9 @@ describe('speculation shared-round event semantics', () => {
     expect(on.status).toBe('completed');
     expect(modelTexts(on.messages)).toEqual(['ab']);
     // The raw round keeps one part per streamed text part.
+    //
+    // 日本語
+    // 生のチャンクを扱うラウンドは、ストリームで届くテキストの断片ごとに1つの part を保持します。
     const off = await runEventRound(false, [
       chunk([{ text: 'a' }, { text: 'b' }]),
     ]);
@@ -1528,6 +1595,9 @@ describe('speculation shared-round event semantics', () => {
     expect(on.toolUseCount).toBe(1);
     expect(responseIds(on.messages)).toEqual(['call-kept']);
     // The raw round skips non-chunk events, so it keeps both calls.
+    //
+    // 日本語
+    // 生のチャンクを扱うラウンドはチャンク以外のイベントを飛ばすので、両方の呼び出しが残ります。
     const off = await runEventRound(false, events);
     expect(off.status).toBe('completed');
     expect(modelCalls(off.messages).map((c) => c.id)).toEqual([

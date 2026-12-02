@@ -217,6 +217,7 @@ describe('registerHostAgents: 注册结果与 applySessionAgent 补偿', () => {
     const error = new Error('configured model is ambiguous');
     const failure = Promise.reject(error);
     // Keep the pre-fix detached promise handled while checking the caller's result.
+    // 呼び出し側の結果を調べる間、修正前に処理から切り離された Promise にもハンドラーを付けておく。
     void failure.catch(() => {});
     harness.applySessionAgent.mockReturnValue(failure);
 

@@ -98,6 +98,8 @@ class ManagedWebShellRenameTest {
         // the display authority, so the mutation still answers 200. The
         // capability advertisement stays conservative, and the best-effort
         // journal notification is skipped while the Harness is unavailable.
+        // Harness がオフラインでも名前変更を拒否しない。表示名の正本は SQL のタイトルなので、更新は 200
+        // を返す。機能の有無は控えめに通知し、Harness を利用できない間は任意のジャーナル通知を省略する。
         harness.setAvailable(false);
         get(tenant, session).andExpect(jsonPath("$.capabilities.rename").value(false));
         rename(tenant, session, "offline", "third title")
@@ -143,6 +145,7 @@ class ManagedWebShellRenameTest {
         harness.failNextRename();
         // The notification is best-effort: its failure is logged and swallowed,
         // and the confirmed SQL title still answers 200.
+        // 通知は可能な範囲で行う。失敗はログに記録して伝播させず、確認済み SQL タイトルを 200 で返す。
         rename(tenant, session, "unknown", "pending title")
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.title").value("pending title"))
@@ -150,6 +153,7 @@ class ManagedWebShellRenameTest {
         assertThat(store.requireSession(tenant, session).title()).isEqualTo("pending title");
         assertThat(harness.renameCount()).isEqualTo(sends + 1);
         // The same-key replay answers the recorded outcome without resending.
+        // 同じキーの再送では再送信せず、記録済みの結果を返す。
         rename(tenant, session, "unknown", "pending title")
                 .andExpect(status().isOk())
                 .andExpect(header().string("X-Qwen-Idempotent-Replay", "true"))
@@ -165,6 +169,9 @@ class ManagedWebShellRenameTest {
         // A pre-upgrade binary left a FAILED RENAME_SESSION receipt. The
         // same-key retry re-settles under a new revision: it reports replayed,
         // but a fresh settlement must still send the journal notification.
+        // アップグレード前のバイナリが FAILED の RENAME_SESSION 受領記録を残した場合、同じキーで再試行
+        // すると新しいリビジョンで確定し直す。応答は replayed と示すが、新規の確定なのでジャーナル通知を
+        // 送る必要がある。
         String digest = new RequestDigests().digest(Map.of(
                 "sessionId", session, "title", "revived title"));
         store.beginSessionMutation(tenant, "RENAME_SESSION", "legacy", digest,
@@ -190,6 +197,8 @@ class ManagedWebShellRenameTest {
         assertThat(second).isGreaterThan(first);
         // A COMPLETED replay settles no new revision and sends no notification,
         // so the recorded revision and the send count both stay put.
+        // COMPLETED の再生時は新しいリビジョンを確定せず通知も送らない。記録済みのリビジョンと送信回数の
+        // 両方が変わらない。
         int sends = harness.renameCount();
         rename(tenant, session, "rev-2", "second title")
                 .andExpect(status().isOk())
@@ -238,6 +247,8 @@ class ManagedWebShellRenameTest {
         String id = response.get("sessionId").asText();
         // Creation requires a trusted actor; these probes read and rename
         // anonymously, so model the historical shared state.
+        // 作成には信頼された実行主体が必要だが、これらのプローブは匿名で読み取りと名前変更を行うため、
+        // 以前の共有状態を再現する。
         jdbc.update("UPDATE ma_session SET owner_only = 0 WHERE tenant_id = ? AND session_id = ?"
                 + " AND memory_store_id IS NULL", tenant, id);
         return id;

@@ -14,6 +14,9 @@
  * has to land somewhere the user can copy it from — not in a session
  * transcript that a model reads back later.
  */
+// qwen sessions controllers は、セッション外のプログラムがこの利用者のセッションを操作するためのトークンを発行、一覧表示、失効させる。
+// トークンの発行は受け取るプログラムの初期設定時に行い、その時点でセッションが起動していない場合も多いので、スラッシュコマンドだけにせず CLI で提供する。
+// 平文のトークンは本人がコピーできる場所に表示し、後からモデルが読み返すセッション履歴には残さない。
 
 import type { Argv, CommandModule } from 'yargs';
 import {
@@ -33,6 +36,8 @@ import {
 import { writeStderrLine, writeStdoutLine } from '../../utils/stdioHelpers.js';
 
 /** A code unit may occupy two display columns; two more separate the fields. */
+// コード単位1つが表示上は2列を占める場合がある。
+// フィールドの間はさらに2列空ける。
 export const ID_COL = 12;
 export const LABEL_COL = MAX_CONTROLLER_LABEL_CHARS * 2 + 2;
 
@@ -44,6 +49,9 @@ export const LABEL_COL = MAX_CONTROLLER_LABEL_CHARS * 2 + 2;
  * from disk: no escape sequence repaints the table, no bidi override
  * makes one grant read as another.
  */
+// フィールドを端末に表示できる形に整える。
+// ラベルは利用者自身が付けるが、手で編集できる JSON ファイルを経由するため、ディスク由来の他の値と同様に扱う。
+// エスケープシーケンスによる表の上書きや、双方向制御文字で別の権限に見える表示を防ぐ。
 function sanitize(value: string): string {
   return sanitizeTerminalText(value).replace(/[\t\n]/g, '');
 }
@@ -79,6 +87,8 @@ async function handleAdd(argv: AddArgs): Promise<void> {
     // unusable registry, or one that kept changing under the write), so it
     // is reported as it stands. Anything else, such as an I/O error or a
     // lock wait that ran out, is reported with the registry's path.
+    // PeerControllerError は、要求の拒否、使用できないレジストリ、書き込み中に繰り返し変更されたレジストリなど、理由がメッセージに含まれるのでそのまま報告する。
+    // I/O エラーやロックの待機時間切れなど、それ以外のエラーにはレジストリのパスを添える。
     writeStderrLine(
       error instanceof PeerControllerError
         ? `Error: ${error.message}`
@@ -145,6 +155,7 @@ async function handleControllerList(argv: ListArgs): Promise<void> {
       // The hash is projected away rather than passed through: it is the
       // one field here that is a credential's shadow, and no consumer of
       // this listing has a use for it.
+      // 一覧を読み取る側にハッシュが必要な用途はなく、ここで唯一の資格情報由来の値なので、出力の項目から除く。
       writeStdoutLine(
         JSON.stringify({
           id: record.id,
@@ -210,6 +221,8 @@ async function handleRemove(argv: RemoveArgs): Promise<void> {
   // Sessions re-read the file per connection, so this is true of running
   // sessions as well as future ones — worth saying, because the natural
   // assumption for a credential file is that it was read at startup.
+  // セッションは接続ごとにファイルを読み直すため、新しいセッションでもすでに動いているセッションでも同じことがいえる。
+  // 資格情報は起動時に読むものだと思われやすいので明記する。
   writeStdoutLine(
     'Running sessions stop accepting its token on the next connection.',
   );

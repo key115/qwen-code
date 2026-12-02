@@ -173,6 +173,7 @@ it.each([undefined, false])(
     );
     if (wrapTabs === false) {
       // All actions can arrive before React renders; the reducer must enforce the bound.
+      // React の描画前にすべてのアクションが届くことがあるため、リデューサーが範囲を守る必要がある。
       act(() => {
         for (let i = 0; i < 4; i++) result.stdin.write('\t');
       });

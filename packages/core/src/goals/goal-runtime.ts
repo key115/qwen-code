@@ -83,17 +83,26 @@ export interface CreateGoalRuntimeOptions {
    * make the bound reachable. A non-finite grant (`Infinity`) opts out:
    * Goals are then created unbounded, exactly like Goals persisted before
    * budgets existed.
+   *
+   * 日本語
+   * ユーザーの1操作で設定する、`tokensUsed` 単位の自律実行の予算です。作成のほか、上限を使い切ったゴールの編集や再開も該当します。既定は `GOAL_DEFAULT_TOKEN_BUDGET` で、テストでは上限に届くよう小さくします。`Infinity` など有限でない値で無効にすると、予算導入前に保存したゴールと同じく、上限なしで作成します。
    */
   tokenBudgetGrant?: number;
   /**
    * The autonomous turn window one user action arms, in finished Goal turns.
    * Defaults to unbounded: a turn budget is a cadence the user asks for, not
    * a guard every Goal needs.
+   *
+   * 日本語
+   * ユーザーの1操作で設定する、自律実行のターン数の予算です。完了したターンを数えます。ターン予算はユーザーが指定する進行の区切りであり、すべてのゴールで必要な上限ではないため、既定では設定しません。
    */
   turnBudgetGrant?: number;
   /**
    * The autonomous active-time window one user action arms, in milliseconds.
    * Defaults to unbounded, for the same reason as `turnBudgetGrant`.
+   *
+   * 日本語
+   * ユーザーの1操作で設定する、自律実行の作業時間予算です。ミリ秒で数えます。`turnBudgetGrant` と同じ理由で、既定では上限を設けません。
    */
   activeTimeBudgetGrantMs?: number;
 }
@@ -104,9 +113,13 @@ export interface CreateGoalRuntimeOptions {
  * Scoped to the turn rather than to the session: the ledger is fed by the
  * records the turn itself produced, so an interleaved user turn or a resumed
  * session's replayed history is never attributed to a Goal.
+ *
+ * 日本語
+ * 完了したゴールターンの消費量と、そのターンが生んだ結果です。
+ * 計測の範囲はセッション全体ではなくターンであり、記録にはそのターン自体が生成したレコードだけが入ります。途中に入ったユーザーターンや、セッション再開時に再生した履歴はゴールの計測に含めません。
  */
 export interface GoalTurnLedger {
-  /** Tokens billed to `turnId`, consumed so a turn is counted once. */
+  /** Tokens billed to `turnId`, consumed so a turn is counted once. （`turnId` に計上したトークンです。取り出した値は消費済みとして、1ターンを一度だけ数えます。） */
   takeGoalTurnTokens(turnId: string): number;
   /**
    * Evidence-bearing tool results `turnId` recorded, consumed the same way.
@@ -114,6 +127,10 @@ export interface GoalTurnLedger {
    * Optional: a ledger that cannot answer leaves the no-progress bound
    * switched off for the whole session rather than reporting every turn as
    * idle. "Nothing measured" is not "nothing happened".
+   *
+   * 日本語
+   * `turnId` が記録した、証拠となるツール結果です。トークンと同様に取り出して消費します。
+   * 任意の機能です。記録側が値を返せない場合は、毎ターンを進捗なしと報告せず、セッション全体で進捗なしの上限を無効にします。「未計測」は「何も起きなかった」とは意味が異なります。
    */
   takeGoalTurnToolResults?(turnId: string): number;
 }
@@ -166,11 +183,17 @@ export interface GoalRuntime {
    * nothing was recovered. Lets a subscriber that attached after restore —
    * the ACP resume path always does — republish the recovered state with the
    * cause the broadcast carried.
+   *
+   * 日本語
+   * 最後に成功した {@link restore} が配信した原因です。復元した内容がなければ undefined です。復元後に購読を開始した処理が、配信時の原因を付けて復元済みの状態を再配信できます。ACP の再開経路では常に復元後に購読します。
    */
   getRecoveryCause?(): GoalStateCause | undefined;
   /**
    * `meta.replayed` is set on the one broadcast `restore()` makes to
    * republish recovered state; every other broadcast passes no `meta`.
+   *
+   * 日本語
+   * 復元済みの状態を再配信する `restore()` の1回のイベントだけで `meta.replayed` を設定します。他の配信では `meta` を渡しません。
    */
   subscribe(
     listener: (
@@ -200,6 +223,10 @@ export interface GoalRuntime {
    * sees the prompt, so acceptance is not delivery. A continuation dropped
    * after this call keeps its announcement; one dropped before it leaves
    * its notice owed to the replacement continuation.
+   *
+   * 日本語
+   * ターンのプロンプトがモデルに届いたことを確認します。
+   * どのホストでも、モデルがプロンプトを受け取る前に、待ち行列へ入れた時点で `startGoalTurn` が完了します。受付と配信は別です。この呼び出しの後で継続ターンを取り消しても、通知は届けた扱いになります。その前で取り消した場合は、代わりの継続ターンで通知が必要なままです。
    */
   markTurnDelivered(turnKey: string): void;
   permitForTurn(turnKey: string): GoalTurnPermit | undefined;
@@ -272,12 +299,19 @@ export function createGoalRuntime(
    * record because the consequence of losing it across a restart is one
    * missing prompt line -- the objective itself still travels in the data
    * block on every turn, and `get_goal` stays authoritative.
+   *
+   * 日本語
+   * モデルが継続プロンプトで最後に受け取った目的のテキストです。
+   * ホストは待ち行列に追加した時点で `startGoalTurn` を完了するため、受理しただけでは確定せず、継続ターンがモデルに届いた（`markTurnDelivered`）か、完了した時点で確定します。モデルが見る前に取り消したターンの通知は、代わりのターンに持ち越します。目的を編集してリビジョンだけが増えても新しいテキストは届かないため、(goalId, revision) ではなく本文で追跡します。ユーザーターンが運ぶのは本人のテキストなので、目的を通知した扱いにも、通知を古くした扱いにもなりません。対象は継続ターンだけです。再起動で失うのはプロンプトの通知1行だけなので、レコードではなくメモリに保持します。目的自体は毎ターンのデータブロックにあり、`get_goal` が正式な情報を返します。
    */
   let announcedObjective: string | undefined;
   /**
    * The announcement the in-flight continuation carries, committed or
    * discarded as a whole when the turn settles: delivered turns commit it,
    * released or invalidated undelivered turns discard it.
+   *
+   * 日本語
+   * 実行中の継続ターンが含む通知です。ターンの確定時に全体を確定するか破棄します。モデルへ届いた場合は確定し、届かずに解放されたり無効になったりした場合は破棄します。
    */
   let currentTurnAnnouncement: string | undefined;
   let currentTurnDelivered = false;
@@ -311,6 +345,9 @@ export function createGoalRuntime(
    * In memory only: a wind-down the host dropped undelivered must be minted
    * again, and only a wind-down turn that finishes delivered stamps the
    * record; one finished under someone else's text leaves the hand-off owed.
+   *
+   * 日本語
+   * 処理中の終了前の引き継ぎターンがあれば、その実行許可のターンです。メモリだけに保持します。ホストがモデルに届けず取り消した場合は引き継ぎをもう一度発行し、モデルに届いて完了した場合だけレコードに印を付けます。別の人のテキストで完了した場合は、引き継ぎが必要なままです。
    */
   let windDownTurnId: string | undefined;
   let restorePreparation: Promise<void> | undefined;
@@ -325,6 +362,9 @@ export function createGoalRuntime(
    * Session well after the Config constructor kicks restore off — and the
    * `migrated -> paused` projection is only correct if the client sees the
    * cause, not just the snapshot.
+   *
+   * 日本語
+   * `restore()` が配信した原因です。購読が始まる前に配信する場合があるため保持します。ACP の再開経路は Config のコンストラクターが復元を開始した後に Session を構築します。`migrated -> paused` が正しく変換されるには、スナップショットに加えて原因もクライアントが読む必要があります。
    */
   let recoveryCause: GoalStateCause | undefined;
   type VerificationAttempt = NonNullable<typeof verificationAttempt>;
@@ -333,6 +373,10 @@ export function createGoalRuntime(
    *
    * Goal accounting is bookkeeping: a ledger that is absent or that throws
    * costs the Goal its spend figure for this turn, never the turn itself.
+   *
+   * 日本語
+   * 完了するターンの消費量です。取得できなければゼロです。
+   * ゴールの消費量の集計は記録のために行います。記録がないか取得時に例外が出た場合も、そのターンの消費量が分からなくなるだけで、ターン自体は失いません。
    */
   const takeTurnTokens = (turnId: string): number => {
     if (!options.ledger) return 0;
@@ -354,6 +398,10 @@ export function createGoalRuntime(
    * one that answers with something that is not a count: reading `NaN` as
    * zero would spend one of the three turns on a measurement that never
    * happened.
+   *
+   * 日本語
+   * 完了するターンの証拠となるツール結果の件数です。取得できなければ `undefined` です。
+   * 消費量におけるゼロとは異なり、ここでの `undefined` は重要です。ターンが何も生成しなかったと判定せず、進捗なしの上限を無効にします。件数の取得で例外が出た場合も、件数ではない値を返した場合も同じです。`NaN` をゼロとして扱うと、計測できていないのに3回のうち1回を消費します。
    */
   const takeTurnToolResults = (turnId: string): number | undefined => {
     const take = options.ledger?.takeGoalTurnToolResults;
@@ -383,6 +431,10 @@ export function createGoalRuntime(
    * ceiling at once the Goal stops with a single reason, and the token budget
    * is the one that is armed by default and so the one a user is likeliest to
    * be asking about.
+   *
+   * 日本語
+   * ゴールが使い切った予算があれば、その予算と対応する停止理由を返します。
+   * すべての上限を一か所で確認するため、継続の判定、終了時の確定、進捗なしの判定で、許可量を使い切ったかどうかが食い違いません。優先順はトークン、ターン数、時間です。同じターンで複数の上限に達しても、停止理由は1つです。トークン予算は既定で設定されるため、ユーザーが最も確認しやすい理由として優先します。
    */
   const spentBudget = (
     goal: NonNullable<GoalSnapshotV2['goal']>,
@@ -414,6 +466,9 @@ export function createGoalRuntime(
    * The snapshot a runtime-driven stop settles on, built once so the
    * journalled record and the in-memory state cannot drift, and shared by
    * every stop class so the settled shape is maintained in one place.
+   *
+   * 日本語
+   * ランタイムが停止するときに確定するスナップショットです。履歴へ書いたレコードとメモリ上の状態が食い違わないよう一度だけ組み立て、すべての停止処理で共用し、確定時の形式を一か所で管理します。
    */
   const settledSnapshot = (
     goal: NonNullable<GoalSnapshotV2['goal']>,
@@ -440,6 +495,9 @@ export function createGoalRuntime(
    * The shared `usage_limited` settle: every stop builds the same limited
    * snapshot, journals it, then commits it in memory and broadcasts. Each
    * settling site keeps its own re-entry guard and flag resets around this.
+   *
+   * 日本語
+   * 共通の `usage_limited` 確定処理です。各停止処理は同じ制限状態のスナップショットを作って履歴に書き、メモリ上の状態として確定し、配信します。各呼び出し箇所で再入防止とフラグのリセットを行います。
    */
   const usageLimitedSnapshot = (
     goal: NonNullable<GoalSnapshotV2['goal']>,
@@ -468,6 +526,10 @@ export function createGoalRuntime(
    * A pause rather than a `usage_limited` stop: nothing was spent and no
    * limit was reached, the Goal simply stopped producing anything to judge.
    * Resuming is the whole remedy, and `/goal resume` is what a pause invites.
+   *
+   * 日本語
+   * 進捗なしの上限に達して停止する場合の、一時停止状態のスナップショットです。
+   * 許可量を使い切ったり予算の上限に達したりしたわけではなく、ゴールが判定対象を出さなくなったため、`usage_limited` ではなく一時停止にします。対処は再開であり、一時停止では `/goal resume` を案内します。
    */
   const noProgressPausedSnapshot = (
     goal: NonNullable<GoalSnapshotV2['goal']>,
@@ -489,6 +551,10 @@ export function createGoalRuntime(
    * at once -- turn cadence, verifier-rejection retries,
    * and families not yet discovered. User-driven turns never pass through
    * here and are never blocked by the budget.
+   *
+   * 日本語
+   * 継続ターンを発行せず、予算を使い切った状態を確定します。
+   * すべての自律継続が通る `queueContinuation` から実行します。通常のターン進行、検証者の拒否後の再試行、まだ把握していない種類の継続を、同じ判定で制限します。ユーザーが進めるターンはここを通らず、予算で拒否しません。
    */
   const stopForSpentBudget = () => {
     void enqueue(async () => {
@@ -512,6 +578,11 @@ export function createGoalRuntime(
         // A lost settle write must not strand an "active" Goal the gate will
         // never continue: the window is spent either way, so show the stop
         // and let the user's next action surface the persistence loss.
+        //
+        // 日本語
+        // 確定の書き込みに失敗しても、継続の判定が先へ進めないゴールを
+        // 「進行中」の状態で取り残してはいけません。書き込みの成否にかかわらず予算は使い切ったため、
+        // 停止を示し、永続化の失敗は次のユーザー操作で伝えます。
         limitedSnapshot = usageLimitedSnapshot(goal, reason, kind);
       }
       if (
@@ -543,6 +614,9 @@ export function createGoalRuntime(
         listener(getSnapshot(), cause, meta);
       } catch {
         // Subscribers cannot roll back a committed runtime transition.
+        //
+        // 日本語
+        // 購読側は、確定したランタイムの状態遷移を取り消せません。
       }
     }
   };
@@ -552,6 +626,9 @@ export function createGoalRuntime(
       target?.preemptGoalTurn(reason);
     } catch {
       // The lifecycle is already committed before host preemption begins.
+      //
+      // 日本語
+      // ホストによる割り込みが始まる前に、ライフサイクルの状態は確定しています。
     }
   };
 
@@ -559,6 +636,9 @@ export function createGoalRuntime(
    * Settles the in-flight continuation's announcement: delivered turns
    * commit it (the model holds that objective now), anything else discards
    * it so a later continuation re-derives the notice it carried.
+   *
+   * 日本語
+   * 実行中の継続ターンの通知を確定する処理です。モデルに届いた場合は、モデルがその目的を知ったので確定します。それ以外は破棄し、後の継続ターンで通知を改めて求めます。
    */
   const settleCurrentTurnAnnouncement = (delivered: boolean) => {
     if (delivered && currentTurnAnnouncement !== undefined) {
@@ -585,6 +665,10 @@ export function createGoalRuntime(
     const continuationContext = snapshot.goal.objective;
     // Read here, before the broadcast below hands listeners a snapshot they
     // may act on: these figures describe the turn being scheduled.
+    //
+    // 日本語
+    // 下の配信がリスナーにスナップショットを渡し、リスナーがそれに応じて動く前に、
+    // ここで数値を読みます。数値はこれから設定するターンを説明するためです。
     const usage: GoalContinuationUsage = {
       tokensUsed: snapshot.goal.tokensUsed,
       ...(snapshot.goal.tokenBudget === undefined
@@ -596,6 +680,10 @@ export function createGoalRuntime(
         : { turnBudget: snapshot.goal.turnBudget }),
       // Elapsed rather than committed: an active Goal's clock is running, and
       // the figure only ships alongside the ceiling it is measured against.
+      //
+      // 日本語
+      // すでに確定した値ではなく、経過値を使います。進行中のゴールでは時計が動いており、
+      // 比較の基準になる上限がある場合だけ数値を送ります。
       ...(snapshot.goal.activeTimeBudgetMs === undefined
         ? {}
         : {
@@ -620,6 +708,14 @@ export function createGoalRuntime(
     // and firing the notice for a change that did not happen would make the
     // model stop work for nothing. No previous announcement means this is
     // the model's first continuation, which supersedes nothing.
+    //
+    // 日本語
+    // モデルが最後に受け取ったものと異なる目的のテキストを、これから渡します。
+    // 判定に使うのは (goalId, revision) の組ではなく本文です。
+    // 内容を変えない編集ではリビジョンだけが進み、モデルに渡す文は変わりません。
+    // 変更がないのに通知すると、
+    // モデルが理由なく作業を停止します。以前の通知がなければ、
+    // モデルにとって最初の継続なので、置き換える前の目的はありません。
     const objectiveUpdated =
       announcedObjective !== undefined &&
       announcedObjective !== continuationContext;
@@ -633,6 +729,10 @@ export function createGoalRuntime(
         if (isCurrentPermit(startedPermit)) {
           // The prompt never reached a host: discard the announcement
           // whole so the retry re-derives the notice it carried.
+          //
+          // 日本語
+          // プロンプトがホストに一度も届いていないため、通知全体を破棄し、
+          // 再試行でその通知を改めて求めます。
           settleCurrentTurnAnnouncement(false);
           const nextTurnKey = queuedTurnKey;
           currentPermit = undefined;
@@ -697,6 +797,12 @@ export function createGoalRuntime(
       // the hand-off that was delivered and finished; until then -- never
       // granted, dropped before the model saw it, or finished under someone
       // else's text -- grant it.
+      //
+      // 日本語
+      // 予算を使い切っても、停止の前に1回の引き継ぎを許可します。
+      // レコードは、モデルに届き完了した引き継ぎを記録します。
+      // まだ許可していない、モデルに届く前に取り消した、
+      // または別の人のテキストで完了した場合は、引き継ぎを許可します。
       if (snapshot.goal.windDownTurnId !== undefined) {
         stopForSpentBudget();
         return;
@@ -836,6 +942,11 @@ export function createGoalRuntime(
           // The reason stays exactly what the verifier wrote: for an accepted
           // infeasible blocker its prompt already spells the next step into the
           // (localized) reason, so the runtime appends nothing of its own.
+          //
+          // 日本語
+          // 理由は、検証者が書いた内容をそのまま維持します。
+          // infeasible の阻害要因を認めた場合は、プロンプトがすでに、
+          // 次の手順を理由と同じ言語で示すよう求めるため、ランタイムは追加しません。
           lastReason: outcome.result.reason,
         };
         const acceptedSnapshot: GoalSnapshotV2 = {
@@ -875,6 +986,14 @@ export function createGoalRuntime(
         // the model already holds, so its announcement stays, exactly as a
         // usage-limited Goal's does -- otherwise blocked -> edit -> resume
         // would send no notice for a real change.
+        //
+        // 日本語
+        // 完了したゴールは、モデルが目的を保持した状態で終了しました。
+        // 完了後の新しいゴールは、新しい作業であって以前の目的の置き換えではありません。
+        // ブロックされたゴールは終了せず一時的に止まり、再開時に
+        // モデルがすでに把握している目的を使うため、予算で停止したゴールと同様に通知の記録を残します。
+        // 残さないと、ブロック後に編集して再開したとき、
+        // 実際に目的が変更されても通知されません。
         if (attempt.proposal.status === 'complete') {
           announcedObjective = undefined;
         }
@@ -902,6 +1021,12 @@ export function createGoalRuntime(
         // proposal and no limit was reached. The Goal pauses with the
         // failure as its reason; a resume continues the work, and the model
         // proposes again once it has something to show.
+        //
+        // 日本語
+        // 検証者が判定を返さなかったため、提案について何も決まらず、
+        // 上限にも達していません。ゴールは失敗を理由に一時停止します。
+        // 再開すると作業を継続し、モデルは証拠を示せるようになった段階で
+        // 再度提案します。
         const pausedSnapshot = settledSnapshot(
           snapshot.goal,
           'paused',
@@ -975,6 +1100,12 @@ export function createGoalRuntime(
       // the reason and the policy are in it, measured on the real payload
       // with the largest omitted count standing in for the real one. The
       // window counts its own turn-id list against the budget.
+      //
+      // 日本語
+      // 目的、理由、ポリシーを入れた後にリクエストに残る容量を、証拠ウィンドウに割り当てます。
+      // 実際に送るデータで測り、
+      // 省略数には実際の値の代わりに最大値を入れて計算します。
+      // ウィンドウ自身が持つターン ID の一覧も予算に含めます。
       const budgetBytes =
         GOAL_VERIFIER_REQUEST_BYTE_LIMIT -
         measureGoalVerifierEnvelopeBytes(
@@ -988,6 +1119,11 @@ export function createGoalRuntime(
         // Not a verifier failure a resume could get past: the objective or
         // the reason leaves no room for even one full record, so every
         // proposal would be rejected for what the window left out.
+        //
+        // 日本語
+        // 再開で解消できる検証の失敗ではありません。目的や理由が大きく、
+        // 完全なレコードを1件も収められないため、
+        // すべての提案が証拠の省略を理由に拒否されます。
         await recordVerificationOutcome(attempt, {
           kind: 'paused',
           reason: GOAL_VERIFIER_ENVELOPE_TOO_LARGE_REASON,
@@ -1012,6 +1148,12 @@ export function createGoalRuntime(
       // is not a verdict has decided nothing: pause, so a resume retries.
       // A transcript the window cannot be anchored in is a different
       // failure, and keeps the stop it has always had.
+      //
+      // 日本語
+      // 検証者がタイムアウトした、失敗した、判定にならない応答を返した場合は
+      // 何も決定していません。一時停止して、再開時に再試行します。
+      // トランスクリプトからウィンドウの起点を確定できない場合は別の失敗で、
+      // 従来の停止方法を維持します。
       outcome = verifierCalled
         ? { kind: 'paused', reason: goalPauseReasonForVerifierFailure(message) }
         : { kind: 'usage_limited', reason: message };
@@ -1048,6 +1190,10 @@ export function createGoalRuntime(
         }
         // Nothing below waits, so the availability checked above holds to
         // the end: a restore reads the transcript and writes nothing.
+        //
+        // 日本語
+        // 以下に待機する処理はないため、上で確認した利用可否は最後まで維持されます。
+        // 復元はトランスクリプトを読み取るだけで、書き込みません。
         let recoveredSnapshot: GoalSnapshotV2 | undefined;
         let recoveredCause: GoalStateCause | undefined;
         if (recovery.kind === 'v2') {
@@ -1117,6 +1263,10 @@ export function createGoalRuntime(
         restoreActivationPending = false;
         // The cause is the recovered record's: the transition it names was
         // published by the session that made it, so mark this one a replay.
+        //
+        // 日本語
+        // 原因には復元元のレコードの値を使います。その遷移は発生時のセッションがすでに配信したため、
+        // 今回の配信には再生であることを示す印を付けます。
         if (preparedRestoreHasSnapshot) {
           broadcast(preparedRestoreCause, { replayed: true });
         }
@@ -1199,6 +1349,14 @@ export function createGoalRuntime(
           // is blocked by the very caller waiting on `queuedTurnKey` -- so
           // scheduling one here strands that caller in `claimGoalTurn`
           // forever.
+          //
+          // 日本語
+          // `finishTurn` と同様に、新しい継続ターンを発行せず、待機中の予約を実行に移します。
+          // 継続ターンがモデルに届くのは、ホストがキューを処理した後です。
+          // その処理を担当するホストは `queuedTurnKey` を待っている呼び出し元に
+          // ブロックされているため、ここで継続ターンを設定すると、
+          // その呼び出し元が `claimGoalTurn` で
+          // 永久に待つことになります。
           const nextTurnKey = queuedTurnKey;
           if (
             nextTurnKey &&
@@ -1259,6 +1417,13 @@ export function createGoalRuntime(
           // query can claim a queued continuation's permit and send its own
           // text instead. Only the host's delivery mark says the model saw
           // the objective; without it the notice stays owed.
+          //
+          // 日本語
+          // ターンの終了は、実行許可を使ったことを示します。ただし継続プロンプトが
+          // その実行許可で送られたことまでは証明しません。システムメッセージやユーザーの直接の問い合わせが、
+          // 待機中の継続ターンの実行許可を取得し、
+          // 独自のテキストを送る場合があります。モデルが目的を受け取ったと確認できるのは、
+          // ホストの配信の印がある場合だけです。印がなければ通知が必要なままです。
           const delivered = currentTurnDelivered;
           settleCurrentTurnAnnouncement(delivered);
           const recordUuid = randomUUID();
@@ -1267,6 +1432,13 @@ export function createGoalRuntime(
           // on it -- so a wind-down permit that finished under someone
           // else's text leaves no marker, and the next continuation grants
           // the hand-off again instead of stopping cold.
+          //
+          // 日本語
+          // 引き継ぎも同じ規則で判断します。レコードの印は
+          // 「ユーザーに引き継ぎが届いた」ことを示し、予算の判定はそれを見てゴールを停止します。
+          // そのため、別のテキストを送って完了した引き継ぎ用の実行許可には
+          // 印を残しません。次の継続ターンではその場で停止せず、
+          // 引き継ぎを再び許可します。
           const heldWindDown = windDownTurnId === permit.turnId;
           const finishedWindDown = heldWindDown && delivered;
           // What this turn produced, and so whether it moved the Goal along.
@@ -1276,6 +1448,15 @@ export function createGoalRuntime(
           // result, and proposed no terminal state. The hand-off turn is
           // exempt: it is asked to hand off, not to work. Send now can cut
           // work short before the host can submit the queued input.
+          //
+          // 日本語
+          // このターンが何を生成し、ゴールを進めたかどうかを判定します。
+          // 進捗なしとするのは、ランタイム自身の継続ターンであり、
+          // ユーザーのテキストで進めたターンではない場合です。ユーザーが指示したターンでは
+          // 連続回数をリセットします。また、証拠となるツール結果を記録せず、
+          // 終端状態も提案していないことが条件です。引き継ぎターンは
+          // 作業ではなく引き継ぎを求めるため対象外です。即時送信では、
+          // ホストが待機中の入力を送信する前に、作業を中断できます。
           const turnToolResults = takeTurnToolResults(permit.turnId);
           let noProgressTurns: number | undefined;
           if (turnToolResults !== undefined && !heldWindDown) {
@@ -1299,6 +1480,16 @@ export function createGoalRuntime(
           // spent budget is an allowance that was used up, and the
           // continuation gate owes that Goal its wind-down hand-off before
           // the matching stop; pausing here would skip both.
+          //
+          // 日本語
+          // 保存済みのレコードから値を読む代わりに、今回のターンで計測します。
+          // 復元した連続回数に達していても、記録側がその回数を解消し得た今回のターンを
+          // 計測できないなら、ゴールを停止してはいけません。
+          //
+          // この上限より、ゴールの状況を的確に表す他の上限を優先します。
+          // 予算を使い切った場合は許可量を消費したため、
+          // 継続の判定は該当する停止の前に、終了前の引き継ぎを許可する必要があります。
+          // ここで一時停止すると、引き継ぎと理由に対応する停止を両方飛ばします。
           const noProgressLimitReached =
             noProgressTurns !== undefined &&
             noProgressTurns >= GOAL_NO_PROGRESS_TURN_LIMIT &&
@@ -1330,6 +1521,12 @@ export function createGoalRuntime(
           // user is steering right now, and that turn restarts the streak
           // anyway. Stopping in front of it would strand the caller waiting
           // on the reservation.
+          //
+          // 日本語
+          // このターンの実行中に予約したユーザーターンは上限より優先します。
+          // ユーザーがその時点で操作しており、そのターンで連続回数がリセットされるためです。
+          // その前で停止すると、予約が実行されるのを待っている
+          // 呼び出し元が取り残されます。
           let noProgressSnapshot: GoalSnapshotV2 | undefined;
           if (noProgressLimitReached && !nextTurnKey) {
             noProgressSnapshot = noProgressPausedSnapshot(nextGoal);
@@ -1344,6 +1541,12 @@ export function createGoalRuntime(
               // nothing will continue: the streak is spent either way, so
               // show the stop and let the user's next action surface the
               // persistence loss.
+              //
+              // 日本語
+              // 確定の書き込みに失敗しても、継続する処理のないゴールを
+              // 「進行中」の状態で取り残してはいけません。書き込みに失敗しても連続回数は上限に達したため、
+              // 停止を示し、永続化の失敗は
+              // 次のユーザー操作で伝えます。
             }
             assertAvailable();
             // `beginTurn` is synchronous and does not queue, so a reservation
@@ -1356,6 +1559,18 @@ export function createGoalRuntime(
             // when its re-validation fails after journalling, and it is the
             // conservative side to land on: a restart recovers a paused Goal
             // with its reason, and resume is the whole remedy.
+            //
+            // 日本語
+            // `beginTurn` は同期処理でキューに入れないため、
+            // 上の書き込みの間に予約が届くことがあります。
+            // `stopForSpentBudget` が書き込み後に再検証するのと同様に、予約を読み直し、
+            // 予約を優先します。一時停止は確定せず、
+            // 書き込み前に来た場合と同じように、以下で予約を処理します。
+            // この場合、履歴にランタイムが採用しなかった `pause` のレコードが残り得ます。
+            // `stopForSpentBudget` が履歴の書き込み後の再検証に失敗した場合と
+            // 同じ形であり、安全側の結果です。
+            // 再起動すると理由付きの一時停止として復元し、
+            // 再開すれば回復できます。
             nextTurnKey = queuedTurnKey;
             if (nextTurnKey) noProgressSnapshot = undefined;
           }
@@ -1408,6 +1623,12 @@ export function createGoalRuntime(
           // card that renders it is keyed to the `pause` cause. Nothing
           // continues a paused Goal, so the continuation gate is skipped
           // rather than left to decline.
+          //
+          // 日本語
+          // 各表示先では一時停止状態のスナップショットを描画します。
+          // そのカードは `pause` の原因に対応します。一時停止中のゴールは
+          // どの処理も継続しないため、継続の判定に拒否させる代わりに
+          // 判定自体を飛ばします。
           broadcast(noProgressSnapshot ? 'pause' : 'turn_finished');
           if (!noProgressSnapshot && !verifying && !currentPermit) {
             queueContinuation();
@@ -1544,6 +1765,14 @@ export function createGoalRuntime(
           // for its migration write, so "this session cannot persist goals"
           // stays one type: `/goal status` and `/goal clear` degrade to the
           // empty snapshot instead of failing the caller's whole request.
+          //
+          // 日本語
+          // セッションの書き込み処理を失った場合は、`SessionWriterUnavailableError` か、
+          // 保存を阻む確定済みの書き込みエラーがそのまま伝わります。呼び出し元は、どちらも
+          // クラスだけでは不具合と区別できません。`restore` が移行時の書き込みで
+          // 使うものと同じエラーを返し、「このセッションではゴールを保存できない」ことを
+          // 1種類のエラーにします。`/goal status` と `/goal clear` は
+          // 要求全体を失敗させず、空のスナップショットを返します。
           throw error instanceof GoalPersistenceUnavailableError
             ? error
             : new GoalPersistenceUnavailableError(

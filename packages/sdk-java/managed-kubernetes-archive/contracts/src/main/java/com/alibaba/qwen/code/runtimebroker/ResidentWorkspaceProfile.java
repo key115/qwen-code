@@ -1,6 +1,6 @@
 package com.alibaba.qwen.code.runtimebroker;
 
-/** A Workspace owns its original runtime; logical Session close never retires it. */
+/** A Workspace owns its original runtime; logical Session close never retires it. （ワークスペースは当初のランタイムを所有する。セッションを論理的に閉じても、このランタイムの廃止は行わない。） */
 public final class ResidentWorkspaceProfile {
     public static final String PROFILE = "resident-workspace-files/1";
     public static final String CAPABILITY_DIGEST =

@@ -19,6 +19,9 @@ import {
 
 // Minimal live-text stub: the hook only reads buffer.text and calls
 // setText; tests mutate .text directly to simulate user edits.
+// テキストを扱う簡単なスタブです。
+// フックは buffer.text の読み取りと setText の呼び出しだけを行います。
+// テストでは .text を直接書き換えてユーザーの編集を再現します。
 function createBufferStub(): TextBuffer {
   const buffer = {
     text: '',
@@ -167,6 +170,7 @@ describe('getModelNextActionSuggestions', () => {
     });
 
     // The submission consumed the accept record: nothing left to revert.
+    // 送信により候補の採用記録が消費され、取り消せるものはありません。
     expect(result.current.revertAccept()).toBe(false);
     unmount();
   });
@@ -188,6 +192,7 @@ describe('getModelNextActionSuggestions', () => {
     await waitFor(() => expect(result.current.suggestions).toHaveLength(1));
 
     // Reverting before any accept is a no-op.
+    // 候補を一度も採用していない状態で取り消しても、何も起きません。
     expect(result.current.revertAccept()).toBe(false);
 
     act(() => {
@@ -195,6 +200,8 @@ describe('getModelNextActionSuggestions', () => {
     });
     rerender();
     // Accept hides the suggestions via the non-empty buffer, not suppression.
+    // 候補を採用するとバッファーにテキストが入るため、候補の表示が消えます。
+    // 表示抑制の状態にはなりません。
     expect(buffer.text).toBe('整理改动说明');
     expect(result.current.isVisible).toBe(false);
 
@@ -203,10 +210,12 @@ describe('getModelNextActionSuggestions', () => {
     });
     rerender();
     // The buffer is cleared and the suggestions become visible again.
+    // バッファーが空になると、候補が再表示されます。
     expect(buffer.text).toBe('');
     expect(result.current.isVisible).toBe(true);
 
     // Re-accepting after a revert is a real user action again.
+    // 取り消した後に同じ候補をもう一度採用する操作も、独立したユーザー操作として扱います。
     act(() => {
       expect(result.current.accept(0)).toBe(true);
     });
@@ -267,10 +276,12 @@ describe('getModelNextActionSuggestions', () => {
     rerender();
 
     // Simulate the user deleting the inserted text with backspace.
+    // Backspace で挿入済みのテキストを削除する操作を再現します。
     buffer.text = '';
     rerender();
 
     // Retyping the exact same text must not be treated as revertable.
+    // 同じテキストを入力し直しても、取り消し可能にならないことを確認します。
     buffer.text = '整理改动说明';
     rerender();
     expect(result.current.revertAccept()).toBe(false);
@@ -299,12 +310,14 @@ describe('getModelNextActionSuggestions', () => {
 
     // Real submit order: the buffer is cleared programmatically, the async
     // onSubmit resolves, then recordSubmission runs.
+    // 実際の送信順序では、まずプログラムがバッファーを空にし、非同期の onSubmit の解決後に recordSubmission を実行します。
     act(() => {
       buffer.setText('');
     });
     rerender();
 
     // ESC after the programmatic clear must not revert.
+    // プログラムがバッファーを空にした後に Esc を押しても、採用を取り消さないことを確認します。
     expect(result.current.revertAccept()).toBe(false);
     act(() => {
       result.current.recordSubmission('整理改动说明');
@@ -334,6 +347,7 @@ describe('getModelNextActionSuggestions', () => {
 
     // Submit of the accepted text: armed → submitting, then the
     // programmatic clear.
+    // 採用したテキストを送信すると armed から submitting に移り、その後プログラムがバッファーを空にします。
     act(() => {
       result.current.beginSubmission();
       buffer.setText('');
@@ -342,6 +356,8 @@ describe('getModelNextActionSuggestions', () => {
 
     // onSubmit rejected: the buffer is restored and the submission resolves
     // back to armed, so a single ESC reverts again.
+    // onSubmit が拒否されるとバッファーが復元され、送信結果に応じて状態が armed に戻ります。
+    // Esc を1回押せば再び取り消せます。
     act(() => {
       buffer.setText('整理改动说明');
       result.current.resolveFailedSubmission('整理改动说明');
@@ -374,12 +390,14 @@ describe('getModelNextActionSuggestions', () => {
     rerender();
 
     // Manual deletion and retyping: armed → pending, never re-armable.
+    // 手動で削除して入力し直すと armed から pending に移り、armed には戻れません。
     buffer.text = '';
     rerender();
     buffer.text = '整理改动说明';
     rerender();
 
     // Submitting the retyped text fails: pending must stay non-revertable.
+    // 入力し直したテキストの送信が失敗しても、pending は取り消し不可のままです。
     act(() => {
       result.current.beginSubmission();
       buffer.setText('');
@@ -416,6 +434,7 @@ describe('getModelNextActionSuggestions', () => {
 
     // Ctrl+C / Backspace empties the buffer without an ESC revert, so the
     // suggestions come back while the accept record is still open.
+    // Ctrl+C や Backspace でバッファーを空にした場合は Esc による取り消しが発生しないため、採用記録が未確定のまま候補が再表示されます。
     act(() => {
       buffer.setText('');
     });
@@ -456,6 +475,8 @@ describe('getModelNextActionSuggestions', () => {
     // The submit consumed the previous accept: re-accepting the same item
     // must open a fresh accept record rather than silently reuse the spent
     // one.
+    // 送信により以前の採用記録が消費されています。
+    // 同じ項目をもう一度採用する場合は、新しい記録を作成する必要があります。
     act(() => {
       expect(result.current.accept(0)).toBe(true);
       result.current.recordSubmission('整理改动说明');
@@ -494,6 +515,9 @@ describe('getModelNextActionSuggestions', () => {
     // recalled from history). The failed submit keeps that draft, so null
     // signals "not restored" and the accept must stay non-revertable even
     // though the text matches.
+    // 送信の保留中にユーザーが同じテキストを復元します。
+    // たとえば履歴から呼び出す場合です。
+    // 送信が失敗してもその下書きは残るため、null で「復元なし」を伝え、テキストが一致していても採用は取り消し不可のままにします。
     act(() => {
       buffer.setText('整理改动说明');
       result.current.resolveFailedSubmission(null);
@@ -524,6 +548,7 @@ describe('getModelNextActionSuggestions', () => {
     rerender();
     // Simulate the user editing the inserted text via the buffer API so the
     // buffer_changed effect (armed → pending) is exercised.
+    // バッファーの API 経由で挿入済みのテキストを編集する操作を再現し、buffer_changed による armed から pending への遷移を検証します。
     act(() => {
       buffer.setText('整理改动说明，补充细节');
     });

@@ -33,6 +33,15 @@ import { type ICommandLoader } from './types.js';
  * `CommandKind.PLUGIN` slash commands routed through the skill fork pipeline
  * (tool execution, allowedTools enforcement, agent selection).
  */
+// プラグインのコマンドをスラッシュコマンドとして読み込む。
+// 有効な全プラグインからコマンド定義（commands/ 内の Markdown、
+// またはマニフェスト内の宣言）を探し、実行できる SlashCommand
+// オブジェクトに変換する。
+// ここで公開するのは、ファイルに定義した `context === 'inline'` のプラグインコマンドだけ。
+// 別セッションで実行するプラグインコマンドは `SkillDefinition` に変換して
+// `SkillManager` に登録する。`SkillCommandLoader` が
+// `CommandKind.PLUGIN` のスラッシュコマンドとして公開し、スキルの別セッションの
+// 実行処理（ツール実行、allowedTools の適用、エージェント選択）に渡す。
 export class PluginCommandLoader implements ICommandLoader {
   constructor(private config: Config | null) {}
 
@@ -42,6 +51,9 @@ export class PluginCommandLoader implements ICommandLoader {
     // Load file-based commands from external plugins. Fork commands are
     // handled by SkillCommandLoader after SkillManager registration, so we
     // filter them out here to avoid duplicate surfaces.
+    // 外部プラグインからファイルベースのコマンドを読み込む。別セッションで実行する
+    // コマンドは SkillManager の登録後に SkillCommandLoader が
+    // 扱うため、ここでは除外して表示の重複を防ぐ。
     if (this.config) {
       const config = this.config;
       const plugins = config.getEnabledPlugins();
@@ -56,6 +68,8 @@ export class PluginCommandLoader implements ICommandLoader {
               )
               // Hide commands explicitly marked user-invocable: false.
               // undefined or true means visible.
+              // user-invocable: false と明示したコマンドを非表示にする。
+              // undefined または true なら表示する。
               .filter((def) => def.userInvocable !== false)
               .map((def) => this.toSlashCommand(def)),
           )),
@@ -94,6 +108,9 @@ export class PluginCommandLoader implements ICommandLoader {
           // Inline execution: submit the substituted command body as a synthetic
           // user prompt; allowedTools / model / effort flow through as a
           // query-scoped overlay.
+          // インライン実行では、置換後のコマンド本文をユーザープロンプトとして送る。
+          // allowedTools / model / effort はこの問い合わせに
+          // 限った上書きとして適用する。
           const content = this.resolveContentWithArgs(
             def,
             trimmedArgs,
@@ -124,6 +141,12 @@ export class PluginCommandLoader implements ICommandLoader {
    * {@link resolveContentWithArgs} so it works even for legacy in-tree
    * commands without a plugin root.
    */
+  // 実行時にプラグインコマンド本文のブランド別ルート・データ
+  // 変数を展開する。上流プラグインの `${CLAUDE_SESSION_ID}` を
+  // 含む `${CLAUDE_*}` の別名にも対応する。
+  // ブランド別のセッション変数は
+  // resolveContentWithArgs で処理するため、
+  // プラグインルートを持たない従来のツリー内コマンドでも使える。
   private resolveContent(def: PluginCommandDefinition): string {
     if (!def.pluginRoot) return def.content;
     return substitutePluginVariables(def.content, {
@@ -139,6 +162,10 @@ export class PluginCommandLoader implements ICommandLoader {
    *   2. argument substitution ($ARGUMENTS, $0, named args)
    *   3. Branded session variable
    */
+  // コマンドを呼び出したときに適用する展開の順序。
+  // 1. プラグインのパスとデータの変数（${CLAUDE_SESSION_ID} を含む）。
+  // 2. 引数の置換（$ARGUMENTS、$0、名前付き引数）。
+  // 3. ブランド別のセッション変数。
   private resolveContentWithArgs(
     def: PluginCommandDefinition,
     args: string,

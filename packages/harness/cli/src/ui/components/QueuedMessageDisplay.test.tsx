@@ -97,6 +97,7 @@ describe('QueuedMessageDisplay', () => {
     const output = lastFrame();
     expect(output).toContain('Ctrl+Enter to send now');
     // The hint closes the panel, after the overflow line.
+    // 表示しきれなかった件数の行の後に、最後の行としてヒントを置く。
     expect(output.indexOf('Ctrl+Enter to send now')).toBeGreaterThan(
       output.indexOf('... (+1 more)'),
     );

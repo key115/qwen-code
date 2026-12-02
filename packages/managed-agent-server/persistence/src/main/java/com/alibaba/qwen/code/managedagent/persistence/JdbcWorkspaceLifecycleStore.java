@@ -80,7 +80,9 @@ public class JdbcWorkspaceLifecycleStore
         });
     }
 
-    /** Bounded variant for hot paths: fails instead of out-waiting the caller (#13800). */
+    /** Bounded variant for hot paths: fails instead of out-waiting the caller (#13800).
+     * 頻繁に呼ばれる経路用の上限付きの版。呼び出し元の待機期限を越えず失敗を返す（#13800）。
+     */
     public static void lockPlacement(JdbcTemplate jdbc, String tenant, int timeoutSeconds) {
         jdbc.execute((ConnectionCallback<Void>) connection -> {
             JdbcRuntimeBindingRepository.lockPlacementDomain(connection, tenant, timeoutSeconds);
@@ -146,6 +148,14 @@ public class JdbcWorkspaceLifecycleStore
      * it also has to settle the close journal it is producing. Every head still
      * short of that point falls through to the lifecycle check, so a genuinely
      * unsettled journal keeps raising the documented refusal.
+     *
+     * Workspace 廃止時にジャーナルがアイドルかを確認する。Session の削除で管理対象ヘッドを完全に回収
+     * 済みなら、それ自体がアイドルの証拠となる。state が DELETED で compacted_through_revision が
+     * journal_revision 以上なら、圧縮済みの全行は削除され、その到達位置がヘッドに残っているため保留
+     * 中リビジョンは存在しない。これは Workspace メンバー削除後の定常状態で、
+     * ManagedRuntimeRetentionGuard も同じ条件で回収済みと判定する。ライフサイクルの閉鎖中は、
+     * 自身が生成中の閉鎖ジャーナルも確定する必要があるので使えない。この段階に達していないヘッドは
+     * ライフサイクル検査へ進み、未確定のジャーナルなら仕様どおり拒否する。
      */
     public static void requireIdleJournalForRetirement(JdbcTemplate jdbc, ObjectMapper json, String tenant, String session) {
         var heads = WorkspaceOperations.rows(jdbc, "SELECT tenant_id, session_id, state, compacted_through_revision, journal_revision"
@@ -188,6 +198,13 @@ public class JdbcWorkspaceLifecycleStore
         // is repeated as a locking read, which reads the journal as committed
         // now and decides on that (#13800 R2-3). Only a journal that still
         // falls short of its own head fails closed.
+        // 上でロックしたヘッド行が Session 単位のフェンスであり、書き込み主体もその先でのみリビジョンを
+        // 追記する。まず順序付き走査をロックなしで行い、Java で全件を解析する間にライフサイクルの確定が
+        // 各リビジョンを拘束しないようにする（#13800）。ただしこの走査はスナップショットを読み、
+        // 外側のトランザクションがヘッドロック取得前の通常読み取りでスナップショットを固定済みの場合が
+        // ある。その間にコミットしたリビジョンは見えないため、走査がロック済みヘッドの位置まで達しない
+        // ときはロック付きで読み直し、現在のコミット済み状態で判断する（#13800 R2-3）。
+        // それでも自身のヘッドに達しないジャーナルだけを拒否する。
         var scan = scanJournal(jdbc, json, tenant, session, v2, false, packs);
         if (scan.maxRevision() < headRevision) {
             scan = scanJournal(jdbc, json, tenant, session, v2, true, packs);
@@ -285,6 +302,8 @@ public class JdbcWorkspaceLifecycleStore
             // A receipt synthesized here is built from the journal and store
             // alone — the Harness was never asked to settle (review round 14,
             // R14-2).
+            // ここで生成する受領記録はジャーナルとストアだけを基にする。Harness には確定を依頼していない
+            // （レビュー第14回 R14-2）。
             receipt.put("storeSynthesized", true);
             JsonNode definitionRef = header.path("definitionRef");
             JsonNode definition = records.readRecordResource(operation.tenantId(), operation.sessionId(), definitionRef);
@@ -415,6 +434,10 @@ public class JdbcWorkspaceLifecycleStore
         // so the named operation may be a terminal-failed same-kind
         // operation on this Session instead of the completing one (review
         // round 13, R13-1).
+        // フック実行の名前空間は受領記録自身の操作 ID である。証明対象の Hook はそれを実行した操作の下に
+        // 記録される。再開した操作は失敗した先行操作が検証した受領記録を引き継ぎ、ストアがフェンスの再
+        // バインド時にそれを移す。したがって名前が載るのは完了する操作自身とは限らず、同じ Session・同じ
+        // 種別の終端失敗した操作でもよい（レビュー第13回 R13-1）。
         String receiptOperation = receipt.path("operationId").asText();
         if (receipt.path("protocolVersion").asInt() != operation.lifecycleProtocolVersion() || !receipt.path("sessionKey").equals(sessionKey(operation))
                 || !receiptOperation.equals(operation.operationId()) && !failedLifecyclePredecessor(operation, receiptOperation)

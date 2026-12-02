@@ -57,6 +57,10 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
  * their public fields, cursor and limit validation, and the Session checks
  * that a read shares with the other Session routes. Turns are written
  * directly, with a dispatch lease no worker can take over.
+ *
+ * 公開ターンの読み取りモデルを確認する。セッションのターンをページ間でも新しい順に返し、
+ * 公開フィールド、カーソルと上限の検証、ほかのセッションルートと共通の読み取り時のセッション検査
+ * を扱う。ターンは直接書き込み、どのワーカーも引き継げないディスパッチリースを持たせる。
  */
 @SpringBootTest(properties = {
         "spring.datasource.url=" + ManagedTurnQueryTest.URL,
@@ -172,11 +176,14 @@ class ManagedTurnQueryTest {
 
         // Normal TASK events have null turn_id. A real Turn reference here deliberately simulates
         // pollution to test join isolation; SESSION with a nonempty stream_id is noncanonical too.
+        // 通常の TASK イベントの turn_id は null である。結合の分離を確かめるため、ここでは実在する
+        // ターン参照を意図的に混ぜる。stream_id が空でない SESSION も正規の形式ではない。
         assertThat(jdbc.update("UPDATE ma_public_event SET turn_id = 'turn_z' WHERE event_id = ?", eventId))
                 .isEqualTo(1);
         mappedRows.clear();
         assertThat(reader.findLatestTurns(tenant, List.of(sessionId))).isEqualTo(Map.of(sessionId, expected));
         // A Map can hide an extra joined Turn by overwriting it in an unspecified SQL row order.
+        // SQL が行を返す順序が未指定で、Map が上書きすると、余計に結合されたターンが隠れることがある。
         assertThat(mappedRows).containsExactly(expected);
     }
 
@@ -187,6 +194,12 @@ class ManagedTurnQueryTest {
      * with the bound values; string-bound identities then fail as VARBINARY
      * rows compared against VARCHAR ones. A fresh session opened right
      * before execution forces that recompile here.
+     *
+     * 最新環境の読み取りでは session_id と turn_id の組を比較する。H2 は行比較のパラメーターを
+     * VARCHAR とみなし、バインドから実行までの間に新しいセッションや SET が入ると、バインド済みの値
+     * でコマンドを再コンパイルする。識別子を文字列としてバインドすると VARBINARY の行と VARCHAR
+     * の行を比較するため失敗する。ここでは実行直前に新しいセッションを開き、再コンパイルを確実に
+     * 起こす。
      */
     @Test
     void latestEnvironmentReadSurvivesARecompileBeforeExecution() throws Exception {
@@ -214,10 +227,14 @@ class ManagedTurnQueryTest {
                 });
         // Without a hit the read ran on a warm statement and proves nothing:
         // the marker no longer matches the production SQL.
+        // 一致しなければ、読み取りは準備済みのステートメントで実行されただけで、目的の検証にならない。
+        // マーカーが本番 SQL と一致しなくなっていることを示す。
         assertThat(freshSession.recompiles).hasPositiveValue();
     }
 
-    /** Opens and closes a new H2 session right before a matching statement executes. */
+    /** Opens and closes a new H2 session right before a matching statement executes.
+     * 条件に一致するステートメントの実行直前に、新しい H2 セッションを開いて閉じる。
+     */
     private static final class FreshSessionBeforeExecute extends DelegatingDataSource {
         private final String marker;
         private final java.util.concurrent.atomic.AtomicInteger recompiles =
@@ -264,6 +281,7 @@ class ManagedTurnQueryTest {
         String tenant = tenant();
         String sessionId = emptySession(tenant);
         // The oldest Turn has the largest ID, so an order by ID alone differs.
+        // 最も古いターンの ID が最も大きいため、ID だけで並べると結果が異なる。
         turn(tenant, sessionId, "turn_z1", "COMPLETED", 500, 900L, null);
         turn(tenant, sessionId, "turn_a1", "COMPLETED", 1_000, 2_000L, null);
         turn(tenant, sessionId, "turn_b1", "CANCELLED", 5_000, 7_000L, null);
@@ -274,12 +292,15 @@ class ManagedTurnQueryTest {
 
         // Every limit puts page boundaries elsewhere, also between two Turns
         // created at the same time.
+        // 上限を変えるたびにページ境界の位置も変わり、同じ時刻に作成された 2 つのターンの間にも境界が
+        // 来る。
         for (int limit = 1; limit <= 6; limit++) {
             List<String> order = new ArrayList<>();
             List<Boolean> hasMore = new ArrayList<>();
             String cursor = null;
             do {
                 // A cursor that repeats a Turn would page for ever.
+                // 同じターンを繰り返すカーソルは、ページングが永久に終わらない原因となる。
                 assertThat(hasMore).as("limit %d", limit).hasSizeLessThan(7);
                 JsonNode page = list(tenant, sessionId, cursor,
                         Integer.toString(limit));
@@ -300,6 +321,7 @@ class ManagedTurnQueryTest {
         }
 
         // A page that ends at the oldest Turn reports no more.
+        // 最も古いターンで終わるページは、続きがないことを示す。
         JsonNode exact = list(tenant, sessionId, null, "6");
         assertThat(exact.get("data")).hasSize(6);
         assertThat(exact.get("has_more").asBoolean()).isFalse();
@@ -312,6 +334,7 @@ class ManagedTurnQueryTest {
         }
 
         // Without a limit a page holds 20 Turns.
+        // 上限を省略すると、1 ページに 20 ターンを含む。
         String longSession = emptySession(tenant);
         for (int index = 0; index < 25; index++) {
             turn(tenant, longSession, "turn_long%02d".formatted(index),
@@ -369,6 +392,8 @@ class ManagedTurnQueryTest {
 
     // The read model never parses a Turn's input, so it serves a Turn whose
     // stored input it could not read.
+    // 読み取りモデルはターンの入力を解析しないため、保存済み入力を読み取れないターンでも返すことが
+    // できる。
     @Test
     void readsTurnsWithoutTheirInput() throws Exception {
         String tenant = tenant();
@@ -397,12 +422,14 @@ class ManagedTurnQueryTest {
         }
         // A limit that is not a 32-bit integer never reaches the range
         // check.
+        // 32 ビット整数でない上限値は、範囲検査に到達する前に拒否される。
         for (String limit : List.of("abc", "2147483648")) {
             error(mvc.perform(get("/v1/agents/sessions/{id}/turns", sessionId)
                     .header(TENANT, tenant).param("limit", limit)), 400,
                     "invalid_request");
         }
         // A request is validated before its Session is looked up.
+        // セッションを検索する前に要求を検証する。
         String unknown = UUID.randomUUID().toString();
         error(mvc.perform(get("/v1/agents/sessions/{id}/turns", unknown)
                 .header(TENANT, tenant).param("limit", "0")), 400,
@@ -432,12 +459,16 @@ class ManagedTurnQueryTest {
         // Cursors that the server accepts though it would not write them:
         // with base64 padding, and with a Turn ID of the full 64 characters.
         // "999:turn_a1" is 11 bytes, so its encoding needs padding.
+        // サーバー自身は生成しないが受理するカーソルを扱う。Base64 のパディング付きのものと、最大の 64
+        // 文字のターン ID を持つものである。「999:turn_a1」は 11 バイトなので、エンコード時にパディング
+        // が必要になる。
         String padded = Base64.getUrlEncoder().encodeToString(
                 "999:turn_a1".getBytes(StandardCharsets.UTF_8));
         assertThat(padded).endsWith("=");
         assertThat(list(tenant, sessionId, padded, null).get("data"))
                 .isEmpty();
         // Older than the only Turn, so an ignored cursor would list it.
+        // 唯一のターンより古い位置を指すため、カーソルを無視した実装ならそのターンを返してしまう。
         assertThat(list(tenant, sessionId, cursor("999:" + "t".repeat(64)),
                 null).get("data")).isEmpty();
     }
@@ -467,6 +498,7 @@ class ManagedTurnQueryTest {
                 "invalid_request");
         // The path schema counts characters: 33 characters outside the
         // Basic Multilingual Plane are 66 UTF-16 units.
+        // パスのスキーマは文字数を数える。基本多言語面外の 33 文字は UTF-16 では 66 コード単位である。
         error(turnRead(tenant, sessionId, "\uD83D\uDE00".repeat(33)), 404,
                 "turn_not_found");
         error(turnRead(tenant, sessionId, "\uD83D\uDE00".repeat(65)), 400,

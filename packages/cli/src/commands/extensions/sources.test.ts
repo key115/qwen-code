@@ -45,6 +45,7 @@ vi.mock('../../utils/stdioHelpers.js', () => ({
 describe('extensions sources command', () => {
   it('should parse the sources subcommands', () => {
     // Benign mock returns: parse() invokes the handlers asynchronously.
+    // parse() はハンドラーを非同期に呼ぶため、テストの代替実装はその後の動作を妨げない値を返す。
     mockAddSource.mockResolvedValue({ name: 'my-marketplace' });
     mockRemoveSource.mockReturnValue(true);
     mockGetSources.mockReturnValue([
@@ -52,6 +53,7 @@ describe('extensions sources command', () => {
     ]);
     mockLoadSource.mockResolvedValue({ name: 'my-marketplace', plugins: [] });
     // A fresh parser per parse: yargs carries validation state across calls.
+    // yargs は呼び出しの間で検証状態を保持するため、解析するたびに新しいパーサーを作る。
     const parse = (command: string) =>
       yargs([]).command(sourcesCommand).fail(false).locale('en').parse(command);
     expect(() => parse('sources add owner/repo')).not.toThrow();

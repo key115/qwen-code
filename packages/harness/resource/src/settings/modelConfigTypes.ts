@@ -12,12 +12,13 @@ export interface ModelConfig {
   model?: string;
   generateContentConfig?: GenerateContentConfig;
   /** Explicit reasoning effort used by internal model aliases. */
+  // 内部モデルのエイリアスが使う、明示的な推論強度。
   reasoningEffort?: ReasoningEffortLevel;
 }
 
 export interface ModelConfigOverride {
   match: {
-    model?: string; // Can be a model name or an alias
+    model?: string; // Can be a model name or an alias （モデル名またはエイリアスを指定できる。）
     overrideScope?: string;
     isRetry?: boolean;
   };

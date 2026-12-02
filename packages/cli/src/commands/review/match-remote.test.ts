@@ -9,6 +9,9 @@
 // the /review skill's Step 1 branches on. A mocked child_process would pass
 // while the real invocation breaks — the class of bug the parse-args suite
 // exists for.
+// 純粋関数の中核は lib/remote-match.test.ts で検証し、ここでは実際の Git を使って、リポジトリとして使えるか、`git remote -v` の結果、および /review の手順1が分岐に使う終了コードを確認する。
+// child_process のモックでは実際の呼び出しが壊れていても通ってしまう。
+// parse-args のテストが防いでいるのと同じ種類の不具合である。
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import type { Argv, CommandModule } from 'yargs';
@@ -78,7 +81,7 @@ describe('runMatchRemote (real git)', () => {
   it('prints none and exits 6 when no remote matches', () => {
     git('remote', 'add', 'wenshao', 'git@github.com:wenshao/qwen-code.git');
     process.chdir(repo);
-    run({ owner: 'shao' }); // the substring-decoy owner: must NOT match `wenshao`
+    run({ owner: 'shao' }); // the substring-decoy owner: must NOT match `wenshao`（部分文字列だけが似た所有者名を `wenshao` と一致させない。）
     expect(stdoutSpy).toHaveBeenCalledWith('none');
     expect(process.exitCode).toBe(6);
   });
@@ -112,6 +115,8 @@ describe('runMatchRemote (real git)', () => {
       // git's own fatal is surfaced, not swallowed behind a fixed guess —
       // container CI's `dubious ownership` refusals must read as what they
       // are.
+      // Git 自身の致命的エラーを固定文で覆い隠さずに表示する。
+      // コンテナ CI の `dubious ownership` などは、実際の拒否理由として読めるようにする。
       expect(stderrSpy).toHaveBeenCalledWith(
         expect.stringContaining('git cannot resolve this repository'),
       );
@@ -125,6 +130,8 @@ describe('runMatchRemote (real git)', () => {
     // The exit-1 contract is "not a git repository / git unavailable"; a
     // bare clone is neither — `git remote -v` and the fetch/worktree steps
     // the flow runs next all succeed inside one.
+    // 終了コード 1 は「Git リポジトリでない」または「Git が使えない」場合。
+    // ベアクローンはどちらでもなく、その中で `git remote -v` も後続のフェッチや作業ツリー操作も成功する。
     const bareRepo = mkdtempSync(join(tmpdir(), 'match-remote-bare-'));
     try {
       execFileSync('git', ['init', '-q', '--bare', bareRepo]);
@@ -147,6 +154,8 @@ describe('runMatchRemote (real git)', () => {
     // Intentional fall-through (resolveGhHost): a templated CI export of
     // GH_HOST= must read as "no host", not route matching at a host named
     // "" and hard-stop.
+    // resolveGhHost の意図したフォールバック。
+    // CI のテンプレートで GH_HOST= と空で設定した場合は「ホスト指定なし」と扱い、空文字列というホストの照合に失敗して停止しない。
     git('remote', 'add', 'origin', 'git@github.com:QwenLM/qwen-code.git');
     process.chdir(repo);
     const savedGhHost = process.env['GH_HOST'];
@@ -167,6 +176,8 @@ describe('runMatchRemote (real git)', () => {
   it('inherits an operator-exported GH_HOST when --host is absent', () => {
     // The bare-PR-number path omits --host; a GHE operator who exports
     // GH_HOST must not be rematched against github.com and hard-stopped.
+    // PR 番号だけを指定する経路では --host を省略する。
+    // GHE の運用者が GH_HOST を設定していれば、github.com と照合し直して処理を停止することがないようにする。
     git('remote', 'add', 'origin', 'git@ghe.example.com:QwenLM/qwen-code.git');
     process.chdir(repo);
     const savedGhHost = process.env['GH_HOST'];
@@ -185,6 +196,8 @@ describe('runMatchRemote (real git)', () => {
     // The skill runs every subcommand from the main checkout; a run that
     // happens to start in a subdirectory must see the same remotes, exactly
     // like `git remote -v` typed there.
+    // スキルは各サブコマンドをメインのチェックアウトから実行する。
+    // そのサブディレクトリで開始しても、そこで `git remote -v` を実行したのと同じリモートが見える必要がある。
     git('remote', 'add', 'origin', 'git@github.com:QwenLM/qwen-code.git');
     const sub = join(repo, 'packages', 'core');
     mkdirSync(sub, { recursive: true });
@@ -199,6 +212,9 @@ describe('matchRemoteCommand builder', () => {
   // The demandOption guards are the misuse stop: without them a missing
   // --owner becomes String(undefined), matches nothing, exits 6 — and the
   // skill reads 6 as "go lightweight", silently degrading the review.
+  // demandOption は誤った呼び出しを停止する。
+  // なければ --owner の欠落が String(undefined) になり、何にも一致せず終了コード 6 を返す。
+  // スキルがそれを「軽量モードに進む」と解釈して、黙ってレビューを簡略化してしまう。
   it('demands --owner and --repo; --host stays optional', () => {
     const opts: Record<string, { demandOption?: boolean }> = {};
     const stub = {

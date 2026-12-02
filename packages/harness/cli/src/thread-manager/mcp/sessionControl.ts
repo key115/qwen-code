@@ -48,6 +48,7 @@ import { McpServerEnablementManager } from '../../config/mcp/mcpServerEnablement
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
+// 型
 
 export interface McpControlModuleDeps {
   config: Config;
@@ -82,6 +83,7 @@ export interface McpControlModule {
 // ---------------------------------------------------------------------------
 // Factory
 // ---------------------------------------------------------------------------
+// 生成関数
 
 export function createMcpControlModule(
   deps: McpControlModuleDeps,
@@ -91,6 +93,7 @@ export function createMcpControlModule(
   // -------------------------------------------------------------------------
   // Handlers
   // -------------------------------------------------------------------------
+  // ハンドラー
 
   /**
    * `mcp_set_servers` — replace the cli's dynamic MCP server bucket and
@@ -100,6 +103,12 @@ export function createMcpControlModule(
    * internally stamps `scope: 'dynamic'`. Disk-backed servers are never
    * touched by this path — see docs/design/mcp-source-model.md.
    */
+  // `mcp_set_servers` は CLI の動的 MCP サーバー集合を
+  // 置換し、すべての接続を再開する。ホストが差分を表示できるよう
+  // `{added, removed, errors}` を結果として返す。フレームの生成は呼び出し側が行う。
+  // CC と同じく、プロセスによる通信設定を受け取り、
+  // 内部で `scope: 'dynamic'` を付ける。ディスク由来のサーバーは変更しない。
+  // docs/design/mcp-source-model.md を参照。
   async function handleMcpSetServers(
     request: Record<string, unknown>,
   ): Promise<McpControlResult> {
@@ -127,6 +136,10 @@ export function createMcpControlModule(
     // by another path and must not be reported as added/removed here. This
     // also makes mcp_status → mcp_set_servers round-trips safe: disk
     // entries are not in the baseline so they can't be reported as missing.
+    // 差分を取るのは動的サーバーの集合だけ。ディスクやプラグイン由来の
+    // サーバーは別経路で管理するため、ここでは追加・削除として報告しない。
+    // ディスク上の項目が比較元にないので、mcp_status の結果を
+    // mcp_set_servers に渡し直しても欠落と誤判定しない。
     const previousNames = new Set(Object.keys(config.getDynamicMcpServers()));
     const nextServers: Record<string, MCPServerConfig> = {};
     const errors: Record<string, string> = {};
@@ -141,6 +154,11 @@ export function createMcpControlModule(
       // side and aren't valid in `mcp_set_servers`. Drop them quietly so
       // hosts that round-trip the full server list don't accidentally
       // wipe their SDK bridges.
+      // SDK がホストするサーバーは SDK プロセスの所有で、
+      // 初期化ハンドシェイクで登録する。CLI からは再起動できず
+      // `mcp_set_servers` の対象外。全サーバーの一覧をそのまま渡した
+      // ホストが SDK ブリッジを消さないよう、この種類の
+      // サーバーは黙って除外する。
       if (rawCfg['type'] === 'sdk') {
         continue;
       }
@@ -150,6 +168,12 @@ export function createMcpControlModule(
       // `scope: 'dynamic'`. Overlay semantics (same-name dynamic entry
       // shadows the disk runtime client) are intentional and governed by
       // enterprise allowlist downstream.
+      // CC と同様、ホストからプロセスによる通信設定を受け取り、
+      // キャッシュキーや通信に影響する受信側の `scope` /
+      // `plugin` メタデータは除外する。
+      // 設定時に `scope: 'dynamic'` を付ける。同名の動的項目が
+      // ディスク由来のクライアントより優先するのは仕様で、
+      // 後段の企業向け許可リストが適用される。
       const {
         plugin: _ignoredPlugin,
         scope: _ignoredScope,
@@ -196,6 +220,7 @@ export function createMcpControlModule(
   }
 
   /** `mcp_reconnect` — restart a single server. */
+  // `mcp_reconnect` は指定したサーバーだけを再起動する。
   async function handleMcpReconnect(
     request: Record<string, unknown>,
   ): Promise<McpControlResult> {
@@ -227,6 +252,8 @@ export function createMcpControlModule(
    * `mcp_toggle` — session-disable (or re-enable) a server without touching
    * persistent settings.
    */
+  // `mcp_toggle` は永続設定を変えず、セッション内でサーバーを
+  // 無効化または再有効化する。
   async function handleMcpToggle(
     request: Record<string, unknown>,
   ): Promise<McpControlResult> {
@@ -281,6 +308,8 @@ export function createMcpControlModule(
    * `mcp_status` — return one entry per configured MCP server with its
    * connection state and discovered tools.
    */
+  // `mcp_status` は設定した MCP サーバーごとに１項目を返し、
+  // 接続状態と検出したツールを含める。
   async function handleMcpStatus(): Promise<McpControlResult> {
     const mcpManager = config.getMcpClientManager?.();
     if (!mcpManager) {
@@ -312,6 +341,8 @@ export function createMcpControlModule(
       const authorization = mcpManager.getAuthorizationOutcome?.(name);
       // All discovered tools, not only the model-injected ones: the app needs
       // app-only tools and their _meta (ui.resourceUri, visibility).
+      // アプリ専用ツールとその _meta（ui.resourceUri、visibility）も
+      // 必要なので、モデルに渡すものに絞らず検出済みツールをすべて含める。
       const discovered = (mcpManager.getAllDiscoveredMcpTools?.() ?? []).filter(
         (entry) => entry.serverName === name,
       );
@@ -364,6 +395,7 @@ export function createMcpControlModule(
   }
 
   /** `mcp_get_server_info` — raw initialize result for one server. */
+  // `mcp_get_server_info` は１サーバーの未加工の initialize 結果を返す。
   async function handleMcpGetServerInfo(
     request: Record<string, unknown>,
   ): Promise<McpControlResult> {
@@ -386,6 +418,7 @@ export function createMcpControlModule(
   }
 
   /** `mcp_get_server_tools` — full discovered tool definitions for one server. */
+  // `mcp_get_server_tools` は１サーバーで検出したツールの完全な定義を返す。
   async function handleMcpGetServerTools(
     request: Record<string, unknown>,
   ): Promise<McpControlResult> {
@@ -409,6 +442,8 @@ export function createMcpControlModule(
    * `mcp_cancel_authorization` — stops a host-brokered authorization or a
    * host-driven pull flow the session started.
    */
+  // `mcp_cancel_authorization` はホストが仲介する認可、
+  // またはセッションが開始してホストが進めるプル型フローを停止する。
   async function handleMcpCancelAuthorization(
     request: Record<string, unknown>,
   ): Promise<McpControlResult> {
@@ -434,6 +469,9 @@ export function createMcpControlModule(
    * is optional and only continues a long catalog; callers that already know
    * the URI call `mcp_read_resource` directly.
    */
+  // `mcp_list_resources` はサーバーのリソース一覧を１ページ返す。
+  // 任意の `cursor` は続きの取得にだけ使う。URI が既知なら
+  // `mcp_read_resource` を直接呼べる。
   async function handleMcpListResources(
     request: Record<string, unknown>,
   ): Promise<McpControlResult> {
@@ -462,6 +500,8 @@ export function createMcpControlModule(
    * `mcp_read_resource` — the host's Apps surface reads a resource from the
    * same server instance the session used.
    */
+  // `mcp_read_resource` はホストの Apps 画面から、セッションが使ったもの
+  // と同じサーバーインスタンスのリソースを読み取る。
   async function handleMcpReadResource(
     request: Record<string, unknown>,
     signal?: AbortSignal,
@@ -494,6 +534,8 @@ export function createMcpControlModule(
    * `mcp_call_tool` — a tool call from the Apps surface, on the session's own
    * connection. Only tools declared visible to apps may be called this way.
    */
+  // `mcp_call_tool` はセッション自身の接続を使って Apps 画面から
+  // ツールを呼ぶ。アプリに公開するよう宣言されたツールだけを呼び出せる。
   async function handleMcpCallTool(
     request: Record<string, unknown>,
     signal?: AbortSignal,
@@ -606,6 +648,9 @@ export function createMcpControlModule(
    * into the cli's token storage, then restart the server so the new
    * credential picks up on next connect.
    */
+  // `mcp_inject_token` はホストが別経路で取得した OAuth
+  // トークンを CLI のトークンストアに保存し、次の接続で新しい認証情報が
+  // 使われるようサーバーを再起動する。
   async function handleMcpInjectToken(
     request: Record<string, unknown>,
   ): Promise<McpControlResult> {
@@ -619,6 +664,7 @@ export function createMcpControlModule(
     const serverConfig = servers[serverName];
     if (!serverConfig) {
       // Without config, the legacy key may hide this token once a server is added.
+      // 設定がなければ、サーバー追加後に旧形式のキーのせいでこのトークンを参照できなくなることがある。
       return { ok: false, error: `unknown MCP server "${serverName}"` };
     }
     const rawToken = request['token'];
@@ -664,6 +710,8 @@ export function createMcpControlModule(
     try {
       // Save the same fields an interactive sign-in does, as far as the
       // server's config knows them, so a later refresh has what it needs.
+      // 将来の更新に必要な情報をそろえるため、サーバーの設定から
+      // 分かる範囲で、対話的なサインインと同じフィールドを保存する。
       const storage = MCPOAuthTokenStorage.forServer(
         serverName,
         serverConfig,
@@ -691,6 +739,8 @@ export function createMcpControlModule(
    * `mcp_authenticate` — host-driven entry point. The session manager owns
    * the pull flow and returns the URL to open, or completes silently.
    */
+  // `mcp_authenticate` はホスト側から開始する入口。セッションマネージャーが
+  // プル型フローを管理し、開くべき URL を返すか、操作を求めずに完了する。
   async function handleMcpAuthenticate(
     request: Record<string, unknown>,
   ): Promise<McpControlResult> {
@@ -729,6 +779,8 @@ export function createMcpControlModule(
    * `mcp_oauth_callback_url` — host submits the pasted callback URL for a
    * flow previously started with `mcp_authenticate`.
    */
+  // `mcp_oauth_callback_url` では、`mcp_authenticate` で
+  // 開始したフローに、貼り付けたコールバック URL をホストから送信する。
   async function handleMcpOAuthCallbackUrl(
     request: Record<string, unknown>,
   ): Promise<McpControlResult> {
@@ -763,6 +815,8 @@ export function createMcpControlModule(
    * `mcp_clear_auth` — delete stored OAuth credentials and force a
    * reconnect. Host equivalent of a "sign out" action.
    */
+  // `mcp_clear_auth` は保存済みの OAuth 認証情報を削除し、
+  // 強制的に再接続する。ホストでのサインアウト操作に相当する。
   async function handleMcpClearAuth(
     request: Record<string, unknown>,
   ): Promise<McpControlResult> {
@@ -806,6 +860,8 @@ export function createMcpControlModule(
       } else {
         // Already removed from the session: its identity is unknown, so
         // everything stored under the name goes.
+        // 既にセッションから削除されて識別情報が不明なので、
+        // その名前で保存された内容をすべて消去する。
         await MCPOAuthTokenStorage.deleteCredentialsByServerName(serverName);
       }
     } catch (err) {
@@ -898,6 +954,7 @@ export function createMcpControlModule(
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+// 補助関数
 
 function isNonNullObject(val: unknown): val is Record<string, unknown> {
   return (
@@ -940,11 +997,20 @@ function asStringArray(val: unknown): string[] | undefined {
  * Needs only the session's Config, so it works before the session's control
  * module exists (that is installed with the query runner, on the first turn).
  */
+// `mcp_reload` はセッションの MCP 定義をユーザー・プロジェクト設定と
+// `.mcp.json` から読み直し、変更分だけを登録する。追加分は接続し、
+// 削除分は解放し、変更のないものはプールの接続を維持する。`plugins: true`
+// ならプラグイン由来のサーバーも追従するようセッションのプラグインを再読み込みする。
+// `/mcp reload` と異なり変更のないものは再接続しない。
+// 未承認のプロジェクトサーバーは `pending` と報告する。
+// セッションの Config だけを使うため、初回ターンで
+// クエリランナーとともに制御モジュールを設定する前から動作する。
 export async function reloadSessionMcpServers(
   config: Config,
   options: {
     readonly plugins?: boolean;
     /** Re-evaluate only these servers; every other server is left untouched. */
+    // 指定のサーバーのみ再評価し、それ以外は維持する。
     readonly serverNames?: readonly string[];
   } = {},
   enterprise?: { targets?: readonly ManagedMcpRefreshTarget[]; assertCurrent: () => void },
@@ -1012,6 +1078,7 @@ function filterServerDiff(
 }
 
 /** Names added, removed or changed between two server maps (`scope` ignored). */
+// ２つのサーバーマップで追加、削除、変更された名前。`scope` は比較に含めない。
 function diffServerConfigs(
   before: Record<string, MCPServerConfig>,
   after: Record<string, MCPServerConfig>,

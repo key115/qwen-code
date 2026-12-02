@@ -85,6 +85,7 @@ class HostedWorkspaceConcurrencyIT {
         try {
             Path root = Files.createDirectory(temporary.resolve("workspace"));
             // Keep initialized-root mtime distinct from birth time without relying on sleeps.
+            // 待機時間に頼らず、初期化済みルートの mtime を作成時刻と異なる値にする。
             Files.setLastModifiedTime(root, FileTime.fromMillis(1));
             Files.createDirectory(temporary.resolve("initial-state"));
             var properties = properties(tenant, root, temporary.resolve("initial-state"));
@@ -295,6 +296,8 @@ class HostedWorkspaceConcurrencyIT {
                 // #13800: unfinished work keeps the mount honestly — the
                 // narrow release refuses while anything is unproven, never
                 // dropping an exclusion live work still needs.
+                // #13800。未完了の作業に必要なマウントはそのまま保持する。限定的な解放は未確認事項がある間は
+                // 拒否し、稼働中の作業に必要な排他制御を手放さない。
                 String pending = broker.prepareWrite(firstSession, holderRuntime, root.resolve("gate.txt"), "gate");
                 String neighborWrite = broker.prepareWrite(secondSession, rival, root.resolve("neighbor.txt"), "neighbor");
                 assertOk(broker.postAsync("/executions/" + neighborWrite + ":start",
@@ -310,6 +313,7 @@ class HostedWorkspaceConcurrencyIT {
                 assertThat(row(jdbc, tenant)).isEqualTo(held);
 
                 // Settle the execution; the recovery-blocked turn's handback now succeeds.
+                // 実行を確定すると、復旧をブロックされたターンの返却が成功する。
                 assertOk(broker.postAsync("/executions/" + pending + ":start",
                         Map.of("harnessSessionId", firstSession, "runtimeSessionId", holderRuntime))
                         .get(20, TimeUnit.SECONDS));
@@ -323,6 +327,7 @@ class HostedWorkspaceConcurrencyIT {
                 }
                 assertThat(Files.readString(root.resolve("gate.txt"))).isEqualTo("gate");
                 // Only the acquire that owes the handback may send it.
+                // 返却を負う取得処理だけが返却を送れる。
                 var stale = broker.postAsync("/tool-sessions/" + holderRuntime + ":release-mount",
                         Map.of("harnessSessionId", firstSession, "mountClaimId", UUID.randomUUID().toString()))
                         .get(20, TimeUnit.SECONDS);
@@ -341,12 +346,15 @@ class HostedWorkspaceConcurrencyIT {
                 }
                 // The Runtime Session is untouched: READY, never RELEASED —
                 // the recovery fleet keeps its adoptable identity.
+                // Runtime セッションは READY のまま変更せず、RELEASED にしない。復旧側のインスタンス群が採用
+                // できる識別情報を維持する。
                 assertThat(jdbc.queryForObject("SELECT session_state FROM ma_runtime_session"
                         + " WHERE runtime_session_id = ?", String.class, holderRuntime)).isEqualTo("READY");
 
                 assertThat(member(jdbc, holderRuntime)).isNull();
                 assertThat(member(jdbc, rival)).isEqualTo(held.get("physical_id"));
                 // The original READY identity rejoins while its neighbor remains acquired.
+                // 隣のメンバーの取得状態を保ったまま、元の READY の識別情報で再参加する。
                 assertOk(broker.acquire(firstSession, holderRuntime, UUID.randomUUID().toString())
                         .get(20, TimeUnit.SECONDS));
                 assertThat(member(jdbc, rival)).isEqualTo(held.get("physical_id"));
@@ -360,6 +368,7 @@ class HostedWorkspaceConcurrencyIT {
                 assertThat(jdbc.queryForObject("SELECT session_state FROM ma_runtime_session"
                         + " WHERE runtime_session_id = ?", String.class, holderRuntime)).isEqualTo("RELEASED");
                 // An unreconciled original identity keeps its member without excluding unrelated work.
+                // 未照合の元の識別情報は無関係な作業を排除せず、自分のメンバーシップを維持する。
                 String unknownRuntime = UUID.randomUUID().toString();
                 assertOk(broker.acquire(firstSession, unknownRuntime).get(20, TimeUnit.SECONDS));
                 String unknownCall = broker.prepareWrite(firstSession, unknownRuntime, root.resolve("unknown.txt"), "unconfirmed");
@@ -391,6 +400,8 @@ class HostedWorkspaceConcurrencyIT {
 
     // Every tenant-scoped table the fixture's two tests must leave empty;
     // a schema migration adds its table HERE once, or no test protects it.
+    // フィクスチャの2テストが空に戻すべき全テナントスコープのテーブル。スキーマ移行で増えたテーブルは
+    // ここに一度追加する。追加しなければどのテストでも守られない。
     private static void cleanupTenant(JdbcTemplate jdbc, String tenant, Server h2, Throwable failure) {
         try {
             jdbc.update("DELETE FROM ma_tool_execution WHERE binding_id IN"
@@ -464,6 +475,8 @@ class HostedWorkspaceConcurrencyIT {
         broker.setDurableLocalProcess(LINUX);
         // Linux brokers run the production-default combination; elsewhere the
         // legacy combination keeps this IT runnable on developer hosts.
+        // Linux の Broker では本番既定の組み合わせを使い、それ以外は従来の組み合わせで開発者の環境でも
+        // この統合テストを実行できるようにする。
         broker.setTrustedLocalRebootRecovery(LINUX);
         broker.setStateDirectory(state.toString());
         broker.setNodeExecutable(System.getProperty("node.executable", "node"));

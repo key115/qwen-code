@@ -12,7 +12,9 @@ import java.nio.charset.StandardCharsets;
 import java.util.HashSet;
 import java.util.Set;
 
-/** The explicit MCP selection, separate from the Session's immutable definition. */
+/** The explicit MCP selection, separate from the Session's immutable definition.
+ * Session の変更不能な定義とは別に管理する、明示的に選択された MCP 設定。
+ */
 public final class ManagedMcpSettings {
     public static final String DOMAIN = "config_install";
     public static final String RECORD_ID = "hosted-mcp-settings";
@@ -84,6 +86,8 @@ public final class ManagedMcpSettings {
                 "Invalid MCP server pin");
         // count() clamps to MAX_COUNT (MAX_REVISION - 1); passing the effective
         // bound keeps the rejection message truthful with what is enforced.
+        // count() は MAX_COUNT（MAX_REVISION - 1）を上限とする。実際に適用する上限を渡し、
+        // 拒否時のメッセージを判定内容に合わせる。
         ManagedExtensionRecords.count(pin.get("serverRevision"), 1, MAX_REVISION - 1, "MCP server revision");
         check(!state || Set.of("enabled", "disabled", "removed").contains(pin.path("state").asText()), "Invalid MCP server state");
     }

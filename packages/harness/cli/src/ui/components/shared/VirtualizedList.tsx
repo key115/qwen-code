@@ -182,6 +182,8 @@ function VirtualizedList<T>(
       // correctly tracking targetScrollIndex instead of initialScrollIndex.
       // We set isInitialScrollSet.current = true inside the second layout effect
       // to avoid it overwriting the targetScrollIndex.
+      // targetScrollIndex がある場合は、initialScrollIndex に代わってそちらを追跡する。
+      // 2つ目のレイアウトエフェクト内で isInitialScrollSet.current を true にし、targetScrollIndex が初期値に上書きされないようにする。
       return {
         index: props.targetScrollIndex,
         offset: 0,
@@ -207,12 +209,16 @@ function VirtualizedList<T>(
   // Phase 2: ref-based height measurement — no ResizeObserver, no cascading setState.
   // yogaNode heights are always fresh by the time useLayoutEffect fires
   // (resetAfterCommit → onComputeLayout() sync Yoga BEFORE commit effects).
+  // フェーズ2は ref による高さの測定。
+  // ResizeObserver を使わず、setState を連鎖させない。
+  // resetAfterCommit から onComputeLayout() でコミットエフェクト前に Yoga を同期計算するため、useLayoutEffect 時には yogaNode の高さが最新になっている。
   const containerHeightRef = useRef(0);
   const containerWidthRef = useRef(0);
   const heightCache = useRef(new Map<string, number>());
   const [measureVersion, setMeasureVersion] = useState(0);
 
   // Phase 3: resize cascade prevention
+  // フェーズ3はサイズ変更の連鎖を防ぐ処理。
   const prevColumnsRef = useRef(0);
   const skipMeasurementRef = useRef(false);
   const freezeRendersRef = useRef(0);
@@ -236,6 +242,7 @@ function VirtualizedList<T>(
     }
     return { totalHeight, offsets };
     // measureVersion ensures recalc when heightCache changes
+    // heightCache の変更後に再計算されるよう、measureVersion を使う。
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [measureVersion, data, estimatedItemHeight, keyExtractor]);
 
@@ -266,6 +273,8 @@ function VirtualizedList<T>(
   // NOTE: If targetScrollIndex is provided, and we haven't rendered items yet (offsets.length <= 1),
   // we do NOT set scrollAnchor yet, because actualScrollTop wouldn't know the real offset!
   // We wait until offsets populate.
+  // targetScrollIndex を渡されてもまだ項目を描いておらず offsets.length が 1 以下なら、実際の位置を actualScrollTop が把握できない。
+  // オフセットがそろうまで scrollAnchor を設定しない。
   if (
     (props.targetScrollIndex !== undefined &&
       props.targetScrollIndex !== prevTargetScrollIndex &&
@@ -298,6 +307,8 @@ function VirtualizedList<T>(
       // fall back to the estimated height instead of 0 to prevent
       // actualScrollTop from computing a large negative value (which gets
       // clamped to 0 and causes the view to jump to the top).
+      // 項目の高さが未測定なら 0 の代わりに推定高を使う。
+      // そうしないと actualScrollTop の計算結果が大きな負数となり、0 に制限されて表示が先頭へ飛んでしまう。
       const itemHeight =
         measuredHeight ?? estimatedItemHeight(scrollAnchor.index);
       return offset + itemHeight - scrollableContainerHeight;
@@ -305,6 +316,7 @@ function VirtualizedList<T>(
 
     return offset + scrollAnchor.offset;
     // measureVersion is intentionally included to recompute when heights change.
+    // 高さが変わったときも再計算するために measureVersion を含める。
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     scrollAnchor,
@@ -329,6 +341,8 @@ function VirtualizedList<T>(
   // them useLayoutEffect dependencies.  The effect below writes both of
   // these — having them as deps caused a self-triggering loop:
   //   effect fires → setScrollAnchor → dep changes → effect fires → …
+  // scrollAnchor と末尾追従の現在値は ref を介して読み、useLayoutEffect の依存値に入れない。
+  // 下のエフェクトは両方を書き換えるため、依存にするとエフェクト実行、setScrollAnchor、依存値の変更、再実行という循環が起きる。
   const scrollAnchorRef = useRef(scrollAnchor);
   scrollAnchorRef.current = scrollAnchor;
   const isStickingToBottomRef = useRef(isStickingToBottom);
@@ -349,6 +363,8 @@ function VirtualizedList<T>(
     // in the container or when new items were added. This prevents false
     // re-engagement when height measurement updates item heights (which would
     // cause the scroll position to jump to the bottom unexpectedly).
+    // 以前は全内容がコンテナーに収まっていた場合か、新しい項目を追加した場合に限り、末尾追従を再開する。
+    // 測定で項目の高さが更新されたときに、誤って追従に戻り表示位置が末尾へ飛ぶのを防ぐ。
     if (
       wasAtBottom &&
       (contentPreviouslyFit || listGrew) &&
@@ -364,6 +380,7 @@ function VirtualizedList<T>(
 
     // If targetScrollIndex is provided, we NEVER auto-snap to the bottom
     // because the parent is explicitly managing the scroll position.
+    // targetScrollIndex が渡された場合は親がスクロール位置を明示的に管理しているので、自動では末尾へ移動しない。
     const shouldAutoScroll = props.targetScrollIndex === undefined;
 
     if (
@@ -390,6 +407,7 @@ function VirtualizedList<T>(
       data.length > 0
     ) {
       // We still clamp the scroll top if it's completely out of bounds
+      // スクロール位置が完全に範囲外なら、引き続き範囲内に収める。
       const newScrollTop = Math.max(0, totalHeight - scrollableContainerHeight);
       const newAnchor = getAnchorForScrollTop(newScrollTop, offsets);
       if (
@@ -415,6 +433,7 @@ function VirtualizedList<T>(
     scrollableContainerHeight,
     // REMOVED: scrollAnchor.index, scrollAnchor.offset, isStickingToBottom
     // — these are read via refs to break the self-triggering loop.
+    // scrollAnchor.index、scrollAnchor.offset、isStickingToBottom は、自己再実行のループを断つため依存配列から外し、ref から読む。
     getAnchorForScrollTop,
     offsets,
     props.targetScrollIndex,
@@ -432,6 +451,7 @@ function VirtualizedList<T>(
 
     if (props.targetScrollIndex !== undefined) {
       // If we are strictly driving from targetScrollIndex, do not apply initialScrollIndex
+      // targetScrollIndex のみで位置を制御する場合は、initialScrollIndex を適用しない。
       isInitialScrollSet.current = true;
       return;
     }
@@ -499,6 +519,8 @@ function VirtualizedList<T>(
 
   // Phase 3: detect column width change and scale cached heights proportionally
   // to prevent massive mount/unmount churn during terminal resize.
+  // フェーズ3では列幅の変化を検出して、キャッシュ内の高さを比例換算する。
+  // 端末のサイズ変更で多数の項目が繰り返しマウント・アンマウントされるのを防ぐ。
   const currentWidth = containerWidthRef.current;
   if (
     prevColumnsRef.current > 0 &&
@@ -521,8 +543,11 @@ function VirtualizedList<T>(
   // Phase 2: every frame in which this list committed — read container +
   // item yogaNode heights directly, right after the frame's Yoga pass.
   // Priority 'items': depends on the container geometry measured before it.
+  // フェーズ2では、この一覧にコミットがあったフレームで、そのフレームの Yoga 計算直後にコンテナーと項目の yogaNode の高さを直接読む。
+  // 先に測定したコンテナーの寸法に依存するため、優先順位は items。
   useAfterLayout(() => {
     // Container measurement
+    // コンテナーの測定。
     const containerNode = containerRef.current;
     let containerChanged = false;
     if (containerNode?.yogaNode) {
@@ -539,6 +564,8 @@ function VirtualizedList<T>(
     }
 
     // Item height measurement (skip if Phase 3 freeze is active)
+    // 項目の高さの測定。
+    // フェーズ3で範囲を固定している間は省く。
     if (skipMeasurementRef.current) {
       skipMeasurementRef.current = false;
       if (containerChanged) {
@@ -585,6 +612,7 @@ function VirtualizedList<T>(
   }, AFTER_LAYOUT_PRIORITY.items);
 
   // Phase 3: freeze mount range for 2 frames after resize to avoid churn
+  // フェーズ3では、サイズ変更後の2フレームはマウント範囲を固定し、項目が頻繁に入れ替わるのを防ぐ。
   if (freezeRendersRef.current > 0) {
     freezeRendersRef.current--;
   }
@@ -595,6 +623,10 @@ function VirtualizedList<T>(
   // BUT the initial render MUST render *something* with a width if width prop is provided to avoid layout shifts.
   // We MUST wait for containerHeight > 0 before rendering, especially if renderStatic is true.
   // If containerHeight is 0, we will misclassify items as isOutsideViewport and permanently print them to StaticRender!
+  // プロパティに既知の幅があれば、shouldBeStatic や幅などを必ず評価する。
+  // コンテナーの高さや幅が 0 なら通常は測定を待つが、幅を指定した初回描画では配置の跳ねを防ぐため、何らかの幅付きの内容を描く必要がある。
+  // 特に renderStatic が true のときは、必ずコンテナーの高さが正になるのを待つ。
+  // 高さ 0 のままだと項目を表示領域の外と誤判定し、StaticRender に永久に出力してしまう。
   const isReady =
     scrollableContainerHeight > 0 ||
     process.env['NODE_ENV'] === 'test' ||
@@ -602,6 +634,7 @@ function VirtualizedList<T>(
 
   const renderedItems = useMemo(() => {
     // renderItem can resolve colors into cached JSX props.
+    // renderItem は色を解決し、キャッシュする JSX の props に含めることがある。
     void themeRevision;
     if (!isReady) {
       return [];

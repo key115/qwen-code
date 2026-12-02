@@ -15,7 +15,10 @@ import java.util.UUID;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/** Fresh-baseline admission replaces the retired upgrade/backfill witnesses. */
+/** Fresh-baseline admission replaces the retired upgrade/backfill witnesses.
+ * 廃止したアップグレード・バックフィル用の確認項目に代えて、新しいベースラインの受け入れを検証
+ * する。
+ */
 class BackfillWitnessesTest {
     @Test
     void brokerAndServerInitializeTheSameBaselineAndReplayWithoutAddingTables() {
@@ -25,6 +28,7 @@ class BackfillWitnessesTest {
         activate(source);
         ManagedSchema.validate(source);
         // The baseline catalog plus the Flyway history table must survive replay unchanged.
+        // ベースラインのカタログと Flyway の履歴テーブルは、再生後もそのまま残る必要がある。
         assertThat(
                         new JdbcTemplate(source)
                                 .queryForObject(

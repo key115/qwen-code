@@ -24,6 +24,8 @@ vi.mock('node:fs', async (importOriginal) => {
 
 // Plenty of disk by default, so this suite behaves the same on a nearly-full
 // machine as on an empty one — the low-disk case below opts in explicitly.
+// 既定ではディスクの空き容量を十分に確保した状態とし、ほぼ満杯のマシンでも空のマシンでも同じテスト結果になるようにする。
+// 空き容量不足は後続の個別テストで明示する。
 beforeEach(() => {
   statfsSyncMock.mockReturnValue({ bavail: 16 * 1024 ** 3, bsize: 1 });
 });
@@ -82,6 +84,8 @@ describe('npm toolchain adapter', () => {
 
     // The applicable list is walked once and returned with the selection, so
     // the caller's ambiguity note does not re-walk the workspace trees.
+    // 適用可能なアダプターは一度だけ列挙し、その一覧を選択結果とともに返す。
+    // 呼び出し元は候補が複数ある旨を表示する際にワークスペースのツリーをたどり直さずに済む。
     expect(selectToolchainAdapter(root, [npmToolchainAdapter, other])).toEqual({
       adapter: null,
       applicable: [npmToolchainAdapter, other],
@@ -170,7 +174,7 @@ describe('npm toolchain adapter', () => {
   });
 
   it('reports insufficient disk space instead of building on a full disk', () => {
-    statfsSyncMock.mockReturnValue({ bavail: 5.4e8, bsize: 1 }); // ~0.5G free
+    statfsSyncMock.mockReturnValue({ bavail: 5.4e8, bsize: 1 }); // ~0.5G free（空き容量は約 0.5 GB。）
     writeFileSync(
       join(root, 'package.json'),
       JSON.stringify({
@@ -198,6 +202,9 @@ describe('npm toolchain adapter', () => {
     // whose root package.json also has build/test scripts (this repo's shape) must
     // still map the diff to its workspace. Forcing the guard on would set
     // singleRoot, scope the build to '.', and silently skip the changed workspace.
+    // 単一ルート用の判定はワークスペースのないリポジトリだけに適用する。
+    // このリポジトリのようにルートの package.json にもビルドとテストのスクリプトがあるモノレポでは、差分を該当ワークスペースに対応付ける必要がある。
+    // 単一ルートと誤判定すると singleRoot が設定され、ビルドが「.」だけを対象にして、変更したワークスペースを見落とす。
     writeFileSync(
       join(root, 'package.json'),
       JSON.stringify({
@@ -226,6 +233,7 @@ describe('npm toolchain adapter', () => {
 
     expect(report.toolchain).toBe('npm');
     // The diff maps to the workspace, NOT the root package.
+    // 差分に対応するのはルートパッケージではなくワークスペースである。
     expect(report.affected).toEqual(['packages/a']);
     expect(report.build.map((b) => b.command)).toEqual([
       'npm run build --workspace="packages/a"',
@@ -260,6 +268,7 @@ describe('lockfileInstaller', () => {
     writeFileSync(join(root, 'package-lock.json'), '{}');
     writeFileSync(join(root, 'pnpm-lock.yaml'), '');
     // No manifest, or one that does not name pnpm: npm, exactly as before.
+    // マニフェストがないときや、そこに pnpm の指定がないときは、これまでどおり npm を使う。
     expect(lockfileInstaller(root)).toBe('npm');
     writeFileSync(
       join(root, 'package.json'),
@@ -278,6 +287,7 @@ describe('lockfileInstaller', () => {
     writeFileSync(join(root, 'node_modules', '.package-lock.json'), '{}');
     writeFileSync(join(root, 'pnpm-lock.yaml'), '');
     // npm's marker says nothing about whether a pnpm install finished.
+    // npm の完了マーカーからは、pnpm のインストールが終わったかどうかは分からない。
     expect(npmInstallComplete(root)).toBe(false);
     writeFileSync(join(root, 'node_modules', '.modules.yaml'), '');
     expect(npmInstallComplete(root)).toBe(true);

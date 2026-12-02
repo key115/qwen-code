@@ -22,6 +22,10 @@ const MAX_FOCUS_STACK = 32;
  * Stored on the root DOMElement so any node can reach it by walking
  * parentNode (like browser's `node.ownerDocument`).
  */
+// Ink の端末 UI 用の DOM に似たフォーカス管理。
+// 状態として activeElement とフォーカス履歴のスタックを保持し、ツリーへの参照は持たない。
+// ツリーをたどるときだけ呼び出し側がルートを渡す。
+// ルートの DOMElement に保存するので、ブラウザーの node.ownerDocument のようにどのノードからでも parentNode をたどって取得できる。
 export class FocusManager {
   activeElement: DOMElement | null = null;
   private dispatchFocusEvent: (
@@ -44,6 +48,7 @@ export class FocusManager {
     const previous = this.activeElement;
     if (previous) {
       // Deduplicate before pushing to prevent unbounded growth from Tab cycling
+      // Tab で巡回するたびにスタックが際限なく増えないよう、追加前に重複を除く。
       const idx = this.focusStack.indexOf(previous);
       if (idx !== -1) this.focusStack.splice(idx, 1);
       this.focusStack.push(previous);
@@ -67,13 +72,17 @@ export class FocusManager {
    * Handles both the exact node and any focused descendant within
    * the removed subtree. Dispatches blur and restores focus from stack.
    */
+  // ノードをツリーから外したとき、リコンサイラーが呼ぶ。
+  // 削除したノード自身とその子孫のフォーカスを扱い、blur を配信してスタックからフォーカスを戻す。
   handleNodeRemoved(node: DOMElement, root: DOMElement): void {
     // Remove the node and any descendants from the stack
+    // ノードとその子孫をスタックから取り除く。
     this.focusStack = this.focusStack.filter(
       (n) => n !== node && isInTree(n, root),
     );
 
     // Check if activeElement is the removed node OR a descendant
+    // activeElement が削除したノード自身またはその子孫か確認する。
     if (!this.activeElement) return;
     if (this.activeElement !== node && isInTree(this.activeElement, root)) {
       return;
@@ -84,6 +93,7 @@ export class FocusManager {
     this.dispatchFocusEvent(removed, new FocusEvent('blur', null));
 
     // Restore focus to the most recent still-mounted element
+    // まだマウントされているうち、直近にフォーカスされた要素へ戻す。
     while (this.focusStack.length > 0) {
       const candidate = this.focusStack.pop()!;
       if (isInTree(candidate, root)) {
@@ -176,6 +186,8 @@ function isInTree(node: DOMElement, root: DOMElement): boolean {
  * Walk up to root and return it. The root is the node that holds
  * the FocusManager — like browser's `node.getRootNode()`.
  */
+// 親をたどってルートを返す。
+// ブラウザーの node.getRootNode() に相当し、ルートが FocusManager を保持する。
 export function getRootNode(node: DOMElement): DOMElement {
   let current: DOMElement | undefined = node;
   while (current) {
@@ -189,6 +201,8 @@ export function getRootNode(node: DOMElement): DOMElement {
  * Walk up to root and return its FocusManager.
  * Like browser's `node.ownerDocument` — focus belongs to the root.
  */
+// 親をたどってルートの FocusManager を返す。
+// ブラウザーの node.ownerDocument と同様、フォーカスはルートに属する。
 export function getFocusManager(node: DOMElement): FocusManager {
   return getRootNode(node).focusManager!;
 }

@@ -17,6 +17,15 @@
 ; PowerShell's CIM client. Any result other than exit code 0 -- including a
 ; lock surviving the wait or nsExec failing to start PowerShell -- stops the
 ; install before the copy stage.
+; アプリ側でランタイムを終了できなかった旧版からの更新では、インストーラーがロックを解除する。
+; 旧版は更新時の on_before_exit フックを登録せず、process::exit(0) では RunEvent::Exit が発火しない。
+; そのためデーモンが同梱 node.exe を使用したままコピーが始まる（#15933）。
+;
+; ユーザーが別の場所から起動した node.exe を残すため、実行ファイルのパスで照合する。
+; 同じインストール先を使う対話型 qwen セッションもロックを保持するので、コピー前に停止する。
+; nsis_tauri_utils は名前でしか列挙できず、最近の Windows は wmic を同梱しないため、
+; PowerShell の CIM クライアントで確認する。ロックが残った場合や PowerShell を起動できない場合など、
+; 終了コード 0 を確認できなければコピー前にインストールを中止する。
 !macro StopBundledRuntime
   StrCpy $R0 "$INSTDIR\runtime\qwen-code\node\node.exe"
   ${If} ${FileExists} "$R0"
@@ -26,6 +35,8 @@
     ; Clearing the lock is the point of this step, and failing here beats
     ; letting the copy stage offer Ignore, which leaves a half-replaced
     ; runtime nobody verifies. A silent install must not block on a dialog.
+    ; ロックが残った場合はここで中止し、コピーの一部だけを「無視」して先に進むのを防ぐ。
+    ; サイレントインストールではダイアログの応答を待たない。
     ${If} $R1 != "0"
       ${If} ${Silent}
         Abort
@@ -38,6 +49,7 @@
 
 !macro NSIS_HOOK_PREINSTALL
   ; Runs before the Tauri installer template's copy stage.
+  ; Tauri のインストーラーテンプレートがファイルをコピーする前に実行する。
   !insertmacro StopBundledRuntime
 
   ReadRegStr $R0 HKCU "${ELECTRON_INSTALL_KEY}" "InstallLocation"

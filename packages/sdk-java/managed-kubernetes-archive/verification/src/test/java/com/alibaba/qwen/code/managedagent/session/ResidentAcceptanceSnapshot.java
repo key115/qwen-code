@@ -20,7 +20,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
-/** Read-only, bounded ownership evidence for the explicitly configured experiment Workspace. */
+/** Read-only, bounded ownership evidence for the explicitly configured experiment Workspace. （実験用に明示的に設定したワークスペースについて、読み取り専用で範囲を限定して所有関係の証拠を取得する。） */
 public final class ResidentAcceptanceSnapshot {
     private final JdbcTemplate jdbc;
     private final TransactionTemplate transaction;

@@ -17,6 +17,8 @@ import { INDENT } from '../../constants/messageLayout.js';
  * Height of the ToolGroupSummary component (single line).
  * Used by staticHeight calculations in ToolGroupMessage.
  */
+// ToolGroupSummary の高さは 1 行。
+// ToolGroupMessage で固定高を計算するために使う。
 export const TOOL_GROUP_SUMMARY_HEIGHT = 1;
 
 interface ToolGroupSummaryProps {
@@ -31,12 +33,15 @@ interface ToolGroupSummaryProps {
  *   ▸ 3 tool calls (Read, Write, Bash) — completed
  *   ▸ 2 tool calls (Read, Bash) — 1 running
  */
+// FoldLevel.GroupCollapsed の ToolGroup を 1 行の概要にする。
+// 呼び出し件数とツール名に続けて、完了状態や実行中の件数を原文の例のように表示する。
 export const ToolGroupSummary: React.FC<ToolGroupSummaryProps> = ({
   toolCalls,
   terminalWidth,
 }) => {
   const summary = useMemo(() => {
     // Deduplicate tool names, preserving order
+    // 元の順序を保ってツール名の重複を除く。
     const uniqueNames: string[] = [];
     const seen = new Set<string>();
     for (const tool of toolCalls) {
@@ -47,6 +52,7 @@ export const ToolGroupSummary: React.FC<ToolGroupSummaryProps> = ({
     }
 
     // Count by status category
+    // 状態の種類ごとに数える。
     let executing = 0;
     let errors = 0;
     let pending = 0;
@@ -65,6 +71,7 @@ export const ToolGroupSummary: React.FC<ToolGroupSummaryProps> = ({
     }
 
     // Build status suffix
+    // 末尾に付ける状態表示を組み立てる。
     let statusText: string;
     let statusColor: string;
     if (executing > 0) {
@@ -82,6 +89,7 @@ export const ToolGroupSummary: React.FC<ToolGroupSummaryProps> = ({
     }
 
     // Truncate tool names to fit terminal width
+    // 端末の幅に収まるようツール名を切り詰める。
     const toolCount = toolCalls.length;
     const prefix = `\u25B8 ${toolCount} tool call${toolCount !== 1 ? 's' : ''} (`;
     const suffix = `) \u2014 ${statusText}`;

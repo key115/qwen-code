@@ -147,6 +147,7 @@ public class ManagedSideQueryService {
             execution.target().cancel(execution.query(), execution.wireClaim());
         } catch (RuntimeException unavailable) {
             // SQL fencing remains authoritative when the process cannot be reached.
+            // プロセスに到達できなくても、所有権の判断には引き続き SQL のフェンスを用いる。
         }
     }
 
@@ -167,6 +168,10 @@ public class ManagedSideQueryService {
             // successful probe or the pool Member leaks for the control plane's
             // lifetime. SQL expiry reconciliation already interrupts the row past
             // its deadline; this only frees the client-side target and count.
+            // 保持期間はクエリ自身の期限と猶予期間の合計に制限する。途中で Harness が停止すると状態照会が
+            // 継続して通信エラーになるので、解放（冪等な close）を照会の成功に依存させると、制御プレーンの
+            // 存続中ずっとプールの Member が残る。期限を過ぎた行は SQL の照合で中断済みとなる。
+            // ここではクライアント側の対象と件数だけを解放する。
             if (System.currentTimeMillis() > execution.deadlineAt() + RELEASE_GRACE_MILLIS) {
                 release(execution);
                 continue;
@@ -180,6 +185,8 @@ public class ManagedSideQueryService {
             } catch (RuntimeException unavailable) {
                 // A transient read failure (deadlock, lock wait, pool timeout) is
                 // not ownership loss; expiry reconciliation remains the backstop.
+                // デッドロック、ロック待ち、プールのタイムアウトなどの一時的な読取障害は所有権の喪失では
+                // ない。期限切れ時の照合が最終的な補完を担う。
                 LOG.warn("Side-query reconcile read failed for {}: {}", execution.query(),
                         unavailable.getClass().getSimpleName());
                 continue;
@@ -198,6 +205,8 @@ public class ManagedSideQueryService {
             } catch (RuntimeException unavailable) {
                 // The connector normalizes genuine loss (unknown generation, 404)
                 // to active:false; what escapes is transport noise, not revocation.
+                // 世代不明や 404 などの実際の喪失はコネクターが active:false に正規化する。
+                // ここまで伝わるものは通信上の失敗で、権限の失効を意味しない。
                 LOG.warn("Side-query status probe failed for {}: {}", execution.query(),
                         unavailable.getClass().getSimpleName());
             }

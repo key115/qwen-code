@@ -29,6 +29,7 @@ export type {
 };
 
 // Only defining the state enum needed by the UI
+// UI が必要とする状態の列挙型だけを定義する。
 export enum StreamingState {
   Idle = 'idle',
   Responding = 'responding',
@@ -47,6 +48,7 @@ export enum ToolCallStatus {
 /**
  * Maps core tool call status to a simplified UI status.
  */
+// コアのツール呼び出しの状態を、UI 用の簡略化した状態に対応付ける。
 export function mapCoreStatusToDisplayStatus(
   coreStatus: CoreToolCallStatus,
 ): ToolCallStatus {
@@ -73,6 +75,7 @@ export function mapCoreStatusToDisplayStatus(
 /**
  * --- TYPE GUARDS ---
  */
+// 型ガード。
 
 export const isTodoList = (res: unknown): res is { todos: unknown[] } =>
   typeof res === 'object' &&
@@ -98,15 +101,19 @@ export interface IndividualToolCallDisplay {
   args?: Record<string, unknown>;
   description: string;
   /** Raw command or concise title (e.g. from getDisplayTitle()). Falls back to description. */
+  // 元のコマンドまたは短い見出し（getDisplayTitle() の戻り値など）。
+  // なければ説明を使う。
   displayTitle?: string;
   resultDisplay: ToolResultDisplay | undefined;
   status: CoreToolCallStatus;
   // True when the tool was initiated directly by the user (slash/@/shell flows).
+  // スラッシュコマンド、@、シェルなどからユーザーが直接開始したツールなら true。
   isClientInitiated?: boolean;
   kind?: Kind;
   confirmationDetails: SerializableConfirmationDetails | undefined;
   renderOutputAsMarkdown?: boolean;
   /** Stable execution start time used to derive live shell elapsed time. */
+  // 実行中のシェルの経過時間を計算するために保持する開始時刻。
   startedAt?: number;
   executionId?: number;
   outputFile?: string;
@@ -117,6 +124,7 @@ export interface IndividualToolCallDisplay {
   progress?: number;
   progressTotal?: number;
   /** Live progress metadata for shell commands (totalLines / totalBytes). */
+  // 実行中のシェルコマンドの進捗情報（totalLines と totalBytes）。
   shellProgress?: { totalLines?: number; totalBytes: number };
   subagentHistory?: SubagentActivityItem[];
 }
@@ -151,16 +159,23 @@ export interface ModelQueueProps {
 }
 
 export interface HistoryItemBase {
-  text?: string; // Text content for user/gemini/info/error messages
+  text?: string; // Text content for user/gemini/info/error messages（ユーザー、gemini、情報、エラーメッセージの本文。）
   /** Stable source identity used by transcript render windows and React keys. */
+  // 履歴の描画範囲と React のキーで使う、元の項目を識別する固定の値。
   renderKey?: string;
   /** Visible in the current UI, but never written to the session transcript. */
+  // 現在の UI には表示するが、セッションの記録には書き込まない。
   omitFromTranscript?: boolean;
   /** Visible in the TUI, but omitted from the context sent with future turns. */
+  // TUI には表示するが、以降のターンで送信するコンテキストには含めない。
   excludedFromContext?: boolean;
   /** Associated tool call ID (maps to IndividualToolCallDisplay.callId). Used to reorder ancillary items next to their tool_group. */
+  // 関連するツール呼び出しの ID。
+  // IndividualToolCallDisplay.callId に対応し、付随項目をその tool_group の隣に並べるために使う。
   toolCallId?: string;
   /** Marks this item as ancillary to a tool execution (e.g. hook warning). Ancillary items can be absorbed by collapsed read-only groups. */
+  // フックの警告など、項目がツール実行に付随することを示す。
+  // 読み取り専用のグループを折りたたむ際には、付随項目もその中にまとめられる。
   isAncillary?: boolean;
 }
 
@@ -201,6 +216,7 @@ export type HistoryItemInfo = HistoryItemBase & {
   type: 'info';
   text: string;
   /** Render an animated activity marker while this pending item is live. */
+  // この保留項目が進行中の間は、動作中を示すアニメーションを表示する。
   activity?: boolean;
   customContent?: ReactNode;
   links?: HistoryItemInlineLink[];
@@ -315,6 +331,7 @@ export interface ToolDefinition {
 }
 
 // Individually exported types extending HistoryItemBase
+// HistoryItemBase を拡張し、個別にエクスポートする型。
 export type HistoryItemWithoutId =
   | HistoryItemUser
   | HistoryItemUserShell
@@ -341,6 +358,8 @@ export type HistoryItemWithoutId =
 export type HistoryItem = HistoryItemWithoutId & { id: number };
 
 // Message types used by internal command feedback (subset of HistoryItem types)
+// 内部コマンドの結果通知に使うメッセージ型。
+// HistoryItem の型の一部。
 export enum MessageType {
   INFO = 'info',
   ERROR = 'error',
@@ -359,10 +378,11 @@ export enum MessageType {
 }
 
 // Simplified message structure for internal feedback
+// 内部の結果通知用に簡略化したメッセージの構造。
 export type FeedbackMessage =
   | {
       type: MessageType.INFO | MessageType.ERROR | MessageType.USER;
-      content: string; // Renamed from text for clarity in this context
+      content: string; // Renamed from text for clarity in this context（この文脈で用途が分かるよう、text から改名した。）
       timestamp: Date;
     }
   | {
@@ -373,12 +393,12 @@ export type FeedbackMessage =
       modelVersion: string;
       selectedAuthType: string;
       userEmail?: string;
-      content?: string; // Optional content, not really used for ABOUT
+      content?: string; // Optional content, not really used for ABOUT（任意の内容。ABOUT ではほとんど使わない。）
     }
   | {
       type: MessageType.HELP;
       timestamp: Date;
-      content?: string; // Optional content, not really used for HELP
+      content?: string; // Optional content, not really used for HELP（任意の内容。HELP ではほとんど使わない。）
     }
   | {
       type: MessageType.STATS;
@@ -418,8 +438,10 @@ export interface ConsoleMessageItem {
  * Result type for a slash command that should immediately result in a prompt
  * being submitted to the model.
  */
+// 直ちにモデルへプロンプトを送るスラッシュコマンドの結果型。
 export type SubmitPromptResult = SubmitPromptActionReturn & {
   /** Prompt slash-command invocation that produced this model query. */
+  // このモデル問い合わせの元になったプロンプト用スラッシュコマンドの呼び出し。
   commandInvocationId?: string;
 };
 
@@ -427,6 +449,7 @@ export type SubmitPromptResult = SubmitPromptActionReturn & {
  * Defines the result of the slash command processor for its consumer in the
  * local TUI session-owner path.
  */
+// ローカル TUI がセッションを所有する経路で、スラッシュコマンドの処理側が利用側に返す結果を定義する。
 export type SlashCommandProcessorResult =
   | {
       type: 'schedule_tool';
@@ -435,7 +458,7 @@ export type SlashCommandProcessorResult =
       postSubmitPrompt?: PartListUnion;
     }
   | {
-      type: 'handled'; // Indicates the command was processed and no further action is needed.
+      type: 'handled'; // Indicates the command was processed and no further action is needed.（コマンドの処理が済み、追加操作が不要であることを示す。）
     }
   | SubmitPromptResult;
 
@@ -450,18 +473,28 @@ export interface ConfirmationRequest {
 }
 
 /** One hook of the batch currently shown in the status row. */
+// 現在、状態行に表示しているバッチ内のフックの一つ。
 export interface ActiveHook {
   eventName: string;
   /** First actual start in this batch, before display debounce. */
+  // 表示の遅延処理が入る前に記録した、このバッチで最初の実際の開始時刻。
   batchStartedAt?: number;
   /** Last actual end in this batch, frozen through UI hold and linger. */
+  // このバッチで最後に実際に終了した時刻。
+  // UI が表示を保持して余韻を残す間もこの値を固定する。
   batchEndedAt?: number;
   /** 1-based position among the batch's user-visible hooks. */
+  // バッチ内のユーザーに表示するフックの中での位置。
+  // 1 から数える。
   index: number;
   /** Number of user-visible hooks in the batch. */
+  // バッチ内でユーザーに表示するフックの数。
   total: number;
   /** Custom status message from hook config, displayed as spinner text */
+  // フックの設定で指定した状態メッセージ。
+  // スピナーのテキストに使う。
   statusMessage?: string;
   /** True once this hook has finished. */
+  // このフックの終了後は true。
   settled: boolean;
 }

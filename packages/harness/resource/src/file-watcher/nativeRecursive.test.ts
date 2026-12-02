@@ -87,7 +87,7 @@ describe('macOS native recursive opt-in', () => {
       const second = watcher.watch(request(), () => {});
       await watcher.start();
       expect(handles.filter((h) => h.recursive).map((h) => h.path)).toEqual([root]);
-      expect(handles).toHaveLength(2); // content root + flat parent guard
+      expect(handles).toHaveLength(2); // content root + flat parent guard （内容の監視起点と、その親の直下の監視。）
       expect(pools(watcher).defaultChokidarBackend.watchers.size).toBe(0);
       expect(pools(watcher).fallbackPollingBackend.watchers.size).toBe(0);
       first();
@@ -230,6 +230,7 @@ describe('macOS native recursive opt-in', () => {
     watcher.watch(request(), (event) => { events.push(event); });
     await watcher.start();
     // Another target in the shared service can still use a Chokidar backend.
+    // 共有サービスの別の監視対象では、引き続き Chokidar バックエンドを利用できる。
     const internals = watcher as unknown as {
       handleChokidarEvent(operation: string, path: string, source: 'default' | 'fallback-polling'): void;
     };

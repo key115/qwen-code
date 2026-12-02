@@ -9,6 +9,7 @@ public class SessionModeState extends Meta {
     private List<SessionMode> availableModes;
 
     // Getters and setters
+    // ゲッターとセッター
     public String getCurrentModeId() {
         return currentModeId;
     }

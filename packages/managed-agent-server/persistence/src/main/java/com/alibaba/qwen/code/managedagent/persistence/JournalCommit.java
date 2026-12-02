@@ -78,6 +78,9 @@ final class JournalCommit {
         // read, so lifecycle and placement cannot change it mid-commit. Cleanup
         // commits already hold placement; lifecycle authority holds both guards
         // (design 2026-11-03-managed-journal-commit-tenant-guard).
+        // 通常の他のコミットは一貫性読み取りの前に自身の Session で順番を待つため、コミットの途中で
+        // ライフサイクルや配置は変化しない。後処理コミットは配置を保持済みで、ライフサイクルの権限では
+        // 両方のガードを保持する（設計 2026-11-03-managed-journal-commit-tenant-guard）。
         fencing.lockSessionFirst(tenantId, sessionId);
         JdbcHarnessPlacementStore.Placement placement = fencing.requirePlacement(tenantId, request.workspaceId(),
                 sessionId, writerToken, request.writerId(), false);
@@ -89,6 +92,8 @@ final class JournalCommit {
             JournalStoreRows.requireTransactionWorkspace(existing, request.workspaceId());
             // A duplicate is fenced like a first attempt: before #13800 the
             // v2 claim check ran ahead of this lookup.
+            // 重複も初回の試行と同じフェンスで検査する。#13800 より前は v2 の処理権検査がこの照会より先に
+            // 行われていた。
             if (authority == null) {
                 fencing.requireNoLifecycleClaim(tenantId, sessionId);
             }
@@ -97,6 +102,8 @@ final class JournalCommit {
         }
         // Physical fencing and migration require stopped writers. Ordinary
         // commits only read storage state and need not block member updates.
+        // 実体へのフェンス設定と移行には、書き込み主体の停止が必要である。通常のコミットはストレージ状態
+        // を読むだけなのでメンバーの更新を妨げる必要はない。
         if (authority == null) {
             fencing.requireSessionStorageOpenForRead(tenantId, request.workspaceId(), sessionId);
         } else {
@@ -248,6 +255,7 @@ final class JournalCommit {
             throw JdbcHarnessPlacementStore.blocked("harness_placement_quiescing");
         }
         // Never certify a skewed activation projection as current.
+        // 不整合な起動投影を最新として認定しない。
         Long activationHeadRevision = head.activationHeadRevision();
         if (activation != null || (activationHeadRevision != null
                 && activationHeadRevision == head.journalRevision())) {
@@ -296,6 +304,9 @@ final class JournalCommit {
     // MQ2b): hands the committed journal record to the transport only after the
     // transaction is durable, and never from a replayed commit (those return
     // before this point). A no-op when no transport is enabled.
+    // 正となるジャーナルから転送する経路（設計 2026-10-04-managed-agent-event-transport、MQ2b）。
+    // トランザクションの永続化後にのみコミット済み記録を転送へ渡す。再生済みコミットはここより前で戻る
+    // ため渡さない。転送が有効でなければ何もしない。
     void publishJournalAfterCommit(byte[] recordBytes) {
         JournalEventTransport transport = journalEventTransport;
         if (transport == null) {
@@ -322,6 +333,8 @@ final class JournalCommit {
         // Encode the command reference at admission, before any lock or INSERT,
         // so an over-budget operation/commandId is a named 400 here rather than
         // a raw overflow on the commit or replay path.
+        // ロックや INSERT の前に受け入れ時点でコマンド参照を符号化する。上限を超える operation／
+        // commandId はコミット・再生時の生のオーバーフローにせず、ここで名前付きの 400 として返す。
         JournalStoreRows.commandKeyHash(request.operation(), request.commandId());
         JournalStoreRows.validateDigest(request.contentDigest(), "contentDigest", false);
         JournalStoreRows.validateDigest(request.eventsDigest(), "eventsDigest", true);
@@ -407,6 +420,9 @@ final class JournalCommit {
             // Over-cap bodies must arrive as external references (bytesBase64 null);
             // admission of the referenced allocation happens in commitResources against
             // the finalized ma_resource row, never from this static validation.
+            // 上限を超える本文は外部参照（bytesBase64 が null）として受け取る必要がある。
+            // 参照先の割り当ての受け入れはこの静的検証ではなく、commitResources で確定済み ma_resource
+            // 行と照合して行う。
             if (resource.byteLength() > maxResourceBytes && resource.bytesBase64() != null) {
                 throw new ManagedAgentException(501,
                         ManagedSessionStoreModels.ERROR_OSS_DISABLED,

@@ -114,10 +114,12 @@ describe('ColorsDisplay', () => {
     const output = lastFrame();
 
     // Check for title and description
+    // 見出しと説明が表示されることを確かめる。
     expect(output).toContain('How do colors get applied?');
     expect(output).toContain('Hex:');
 
     // Check for some color names and values    expect(output).toContain('text.primary');
+    // 代表的な色の名前と値が表示されることを確かめる。
     expect(output).toContain('#ffffff');
     expect(output).toContain('background.diff.added');
     expect(output).toContain('#003300');

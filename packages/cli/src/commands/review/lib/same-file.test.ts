@@ -21,6 +21,8 @@ import { isSameFile } from './same-file.js';
 
 // Lets a test pose as a volume that exposes no inode numbers: statSync
 // reports ino 0 while enabled, everything else delegates to the real thing.
+// inode 番号を返さないボリュームをテストで模擬する。
+// 有効時は statSync の ino を 0 とし、それ以外は実物に委ねる。
 const inoZeroVolume = vi.hoisted(() => ({ enabled: false }));
 // Lets a test pose as a volume whose 64-bit file ids exceed the JS
 // safe-integer range (NTFS): while set, every stat reports the id the pose
@@ -30,6 +32,11 @@ const inoZeroVolume = vi.hoisted(() => ({ enabled: false }));
 // asks for bigint stats, and as the rounded (unsafe) double a number-backed
 // `Stats` would carry. Only `ino` is posed: `dev` stays the real stat's, so
 // the inode comparison below is what decides.
+// 64ビットのファイル ID が JavaScript の安全な整数範囲を超える NTFS のようなボリュームを模擬する。
+// 設定中、各 stat の ID は定数またはパスと実際の ID から求める関数で決める。
+// 後者なら、本来の ID を 2^60 より大きくしつつ、ハードリンクの組は同じ ID のまま、別ファイルは別の ID のままにできる。
+// bigint を要求すれば正確な値を、数値版の Stats なら安全でない丸めを受けた倍精度数を返す。
+// 変えるのは ino だけで dev は元の stat の値を保つため、以下の比較結果を決めるのは inode となる。
 const bigInodeVolume = vi.hoisted(() => ({
   inode: undefined as
     | bigint
@@ -41,6 +48,9 @@ const bigInodeVolume = vi.hoisted(() => ({
 // names. The NATIVE canonicaliser reports the on-disk spelling — that is
 // what GetFinalPathNameByHandleW does on Windows — while the JS walker
 // echoes the caller's own spelling back.
+// FAT、exFAT、SMB のように大小文字を区別しないボリュームを模擬する。
+// 登録した大小文字違いの各表記を、同じファイルとして stat し正規化する。
+// ネイティブの正規化は Windows の GetFinalPathNameByHandleW と同じくディスク上の表記を返すが、JavaScript による探索は呼び出し元の表記をそのまま返す。
 const caseInsensitiveVolume = vi.hoisted(() => ({
   aliases: new Map<string, string>(),
 }));
@@ -55,6 +65,10 @@ vi.mock('node:fs', async (importOriginal) => {
   // `Stats` — posing the unsafe-rounding case even when the code under test
   // asked for the exact id, and letting the bigint cases below pass without
   // exercising the path they name.
+  // stat のオプションをそのまま引き渡す（no-follow-open.test.ts、session-writer-lease.test.ts と同じ方式）。
+  // 実装は `{ bigint: true }` で stat する。
+  // オプションを落とすモックでは数値版 Stats に変わり、正確な ID を求めたのに丸めの起きるケースを演じてしまう。
+  // この状態では以下の bigint のケースが該当経路を検証せず通り得る。
   const statSync = ((filePath: string, options?: { bigint?: boolean }) => {
     const bigint = options?.bigint === true;
     const stats = actual.statSync(resolveAlias(String(filePath)), { bigint });
@@ -98,6 +112,8 @@ describe('isSameFile', () => {
   beforeEach(() => {
     // realpath, so the spellings compared below are physical ones, the same
     // space the helper computes in.
+    // 比較するパスを realpath で物理パスにする。
+    // ヘルパーも同じ物理パス上で計算する。
     dir = realpathSync(mkdtempSync(join(tmpdir(), 'same-file-')));
   });
 
@@ -117,6 +133,10 @@ describe('isSameFile', () => {
     // covers the ino === 0 case alone (FAT/exFAT/SMB), where degrading to
     // canonical spellings is BY DESIGN, pinned by 'decides by canonical
     // spelling when inodes are unverifiable' below.
+    // ハードリンクの同一性は dev/ino で決めるので、このテストにはファイル ID を返すボリュームが必要。
+    // `tryStat` は #11848 で `{ bigint: true }` に切り替え、NTFS の 2^53 を超える64ビットの ID でも正確に dev/ino を比較できる。
+    // 以下で除外するのは FAT/exFAT/SMB などの ino === 0 の場合だけ。
+    // そこで意図的に正規化した表記に切り替えることは、後の「decides by canonical spelling when inodes are unverifiable」で確かめる。
     const inode = statSync(original).ino;
     if (inode <= 0) {
       ctx.skip();
@@ -130,6 +150,8 @@ describe('isSameFile', () => {
     // FAT/exFAT-style volumes report ino 0 for every file; the comparison
     // must fall back to canonical spellings there — never equating distinct
     // files through a shared zero, never missing two spellings of one path.
+    // FAT/exFAT 型のボリュームではすべてのファイルの ino が 0 になるため、正規化後のパスで比較する。
+    // 同じゼロを根拠に異なるファイルを同じとせず、同じパスの表記違いも取りこぼさない。
     const left = join(dir, 'ino-left.json');
     const right = join(dir, 'ino-right.json');
     writeFileSync(left, '{}');
@@ -156,6 +178,9 @@ describe('isSameFile', () => {
     // — GetFinalPathNameByHandleW on Windows), not the JS walker that echoes
     // the caller's spelling: a false `false` silently disables the
     // anti-clobber guards that consume this predicate.
+    // FAT/exFAT/SMB ボリュームは大小文字を区別せず、全ファイルの ino を 0 と報告する。
+    // 同一ファイルのどちらの表記でも stat が成功するため、代替判定には大小文字をそろえる realpathSync.native（Windows の GetFinalPathNameByHandleW）を使う。
+    // 入力時の表記を返す JavaScript 側の探索では誤って false となり、呼び出し元の上書き防止が黙って効かなくなる。
     const real = join(dir, 'Report.md');
     writeFileSync(real, '{}');
     const variant = join(dir, 'report.md');
@@ -165,6 +190,7 @@ describe('isSameFile', () => {
       expect(isSameFile(real, variant)).toBe(true);
       expect(isSameFile(variant, real)).toBe(true);
       // Two genuinely distinct files stay distinct under the same pose.
+      // 同じ模擬環境でも、実際に異なる二つのファイルは別として扱う。
       const other = join(dir, 'other.md');
       writeFileSync(other, '{}');
       expect(isSameFile(real, other)).toBe(false);
@@ -180,6 +206,9 @@ describe('isSameFile', () => {
     // which is exactly why the comparison used to refuse unsafe inodes and
     // degrade to canonical spellings. With bigint stats the ids are exact,
     // and dev/ino alone decides: distinct files stay distinct.
+    // 2^60+1 と 2^60+2 は異なる64ビット NTFS ファイル ID だが、倍精度数では同じ値に丸められる。
+    // 数値版 Stats はこの二つを区別できないため、以前は安全でない inode を使わず、パス表記による比較に戻していた。
+    // bigint 版では ID が正確で、dev/ino だけで別々のファイルを区別できる。
     const left = join(dir, 'unsafe-left.json');
     const right = join(dir, 'unsafe-right.json');
     writeFileSync(left, '{}');
@@ -215,6 +244,15 @@ describe('isSameFile', () => {
     // one double and every pair on the volume would compare equal. A
     // constant pose passes both halves for the wrong reason: it equates
     // unrelated files too, so the hard link it creates is not load-bearing.
+    // #11848 の受け入れ条件。
+    // 64ビットのファイル ID が 2^53 を超える NTFS のようなボリュームでも、一つの inode を指す二つの名前を同じファイルと判定する。
+    // 以前は数値版 Stats の丸めで ID を比較できず、正規化したパスだけを使ったため、異なる二名を持つハードリンクを見分けられなかった。
+    // その結果を使う findings、repo-context、save-artifact の別名検査も効かなかった。
+    // bigint では dev/ino を正確に比較し、パスによる代替は ID をまったく返さない環境に限る。
+    // このテストでは一定値を返すのではなく、standalone-deletion-journal.test.ts と同じ方法で各パスの実際の ID を 2^60 より大きい値に移す。
+    // ハードリンクの組は同じ ID を保ち、無関係のファイルは別のまま。
+    // 再び表記だけを比べると `toBe(true)` が失敗し、`tryStat` から `{ bigint: true }` を削ると、移動後の ID が倍精度で同じ値に丸まり、すべて同じファイルと判定されて `toBe(false)` が失敗する。
+    // 定数を返すだけでは無関係なファイルまで同じになるので、ハードリンク固有の動作を確かめられない。
     const original = join(dir, 'original.json');
     writeFileSync(original, '{}');
     const linked = join(dir, 'linked.json');
@@ -250,6 +288,7 @@ describe('isSameFile', () => {
   it('compares absent paths by their canonical spelling', () => {
     // Neither side has an inode yet; identity is the canonicalised deepest
     // existing ancestor with the missing tail re-appended.
+    // どちらもまだ inode がないので、実在する最も深い親ディレクトリを正規化し、未作成部分のパスをつなぎ直して同一性を判断する。
     expect(isSameFile(join(dir, 'a.json'), join(dir, 'a.json'))).toBe(true);
     expect(isSameFile(join(dir, 'a.json'), join(dir, 'b.json'))).toBe(false);
   });
@@ -262,6 +301,10 @@ describe('isSameFile', () => {
     // spellings and turns this false — the exact mutant the guard's own
     // tests cannot see, because they place collisions one level below an
     // existing directory.
+    // 上方にたどる処理の違いが表れる条件を作る。
+    // `link` と `real` は同じディレクトリで、その下の `a/b/f.json` はどちらにも存在しない。
+    // 最初の存在しない要素で探索を止めると元の表記しか返せず、比較は誤って false になる。
+    // 既存ディレクトリの一段下にだけ衝突を配置する上書き検査自身のテストでは、この違いが見えない。
     mkdirSync(join(dir, 'real'));
     symlinkSync(join(dir, 'real'), join(dir, 'link'));
     const throughLink = join(dir, 'link/a/b/f.json');
@@ -269,6 +312,7 @@ describe('isSameFile', () => {
     expect(isSameFile(throughLink, throughReal)).toBe(true);
     expect(isSameFile(throughReal, throughLink)).toBe(true);
     // Same absent chain, different tail — still two different files.
+    // 未作成の親階層が同じでも、末尾が違えば別のファイル。
     expect(isSameFile(throughLink, join(dir, 'real/a/b/other.json'))).toBe(
       false,
     );

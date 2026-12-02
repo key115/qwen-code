@@ -406,6 +406,11 @@ describe('model API selection', () => {
     // The two wires default differently for a baseUrl-less entry (Chat resolves
     // to DEFAULT_OPENAI_BASE_URL, Responses to ''), but both dial the same
     // origin — the switch must carry the key rather than dropping it.
+    //
+    // 日本語
+    // baseUrl のない項目では通信形式ごとに既定値が異なります。
+    // Chat は DEFAULT_OPENAI_BASE_URL、Responses は '' に解決しますが、
+    // 接続先のオリジンは同じです。切り替え時はキーを削除せず引き継ぎます。
     await config.switchModel(AuthType.USE_OPENAI_RESPONSES, 'shared');
     expect(config.getGenerationConfig().apiKey).toBe('injected-key');
     await config.switchModel(AuthType.USE_OPENAI, 'shared');
@@ -504,6 +509,12 @@ describe('model API selection', () => {
     // the setModel registry check against the session's current wire misses;
     // without the sibling probe the model id would be bound to the current
     // wire's credentials instead of its own entry.
+    //
+    // 日本語
+    // レジストリは `shared` を `wireApi` に従って Responses の通信形式で分類します。
+    // setModel がセッションの現在の通信形式で検索しても見つかりません。
+    // 対応する別の通信形式を検索しないと、モデル ID に自身の項目ではなく、
+    // 現在の通信形式の認証情報が紐付きます。
     await config.setModel('shared');
     expect(config.getCurrentAuthType()).toBe(AuthType.USE_OPENAI_RESPONSES);
     expect(config.getGenerationConfig().model).toBe('shared');

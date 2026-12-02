@@ -40,6 +40,7 @@ type ViewMode =
   | 'pending-plugin-details';
 
 /** Error message for attempting to toggle a flag-loaded (--plugin-dir) plugin. */
+// --plugin-dir で読み込んだプラグインを有効・無効に切り替えようとしたときのエラーメッセージ。
 function flagPluginToggleError(name: string): string {
   return `Cannot toggle '${name}': plugins loaded via --plugin-dir are session-only and cannot be disabled.`;
 }
@@ -100,9 +101,12 @@ export function useInstalledPluginsController(
     return boundaries;
   }, [unifiedItems, presentation]);
   // Selectable items (non-header items)
+  // 選択可能な項目。
+  // 見出しは除く。
   const selectableItems = useMemo(() => unifiedItems, [unifiedItems]);
 
   // Search filter
+  // 検索による絞り込み
   const [searchQuery, setSearchQuery] = useState('');
   const [isSearching, setIsSearching] = useState(false);
 
@@ -118,6 +122,7 @@ export function useInstalledPluginsController(
   }, [selectableItems, searchQuery]);
 
   // View state
+  // 画面の状態
   const [viewMode, setViewMode] = useState<ViewMode>('list');
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [detailItemId, setDetailItemId] = useState<string | null>(null);
@@ -126,6 +131,7 @@ export function useInstalledPluginsController(
   const [processing, setProcessing] = useState(false);
 
   // Derive detailItem and detailPlugin from live unifiedItems
+  // 現在の unifiedItems から detailItem と detailPlugin を求める。
   const detailItem = useMemo(
     () =>
       detailItemId
@@ -140,6 +146,7 @@ export function useInstalledPluginsController(
   );
 
   // Pagination
+  // ページ送り
   const pagination = usePagination<UnifiedInstalledItem>({
     totalItems: filteredItems.length,
     maxVisible: MAX_VISIBLE_ITEMS,
@@ -191,6 +198,7 @@ export function useInstalledPluginsController(
   );
 
   // Auto-execute target action on mount
+  // マウント時に対象の操作を自動実行する。
   const autoExecutedRef = useRef(false);
   useEffect(() => {
     if (targetPlugin && targetAction && !autoExecutedRef.current) {
@@ -227,6 +235,7 @@ export function useInstalledPluginsController(
         void togglePlugin(pluginId, targetPlugin, enabled, scope);
       } else if (targetAction === 'uninstall') {
         // Find the unified item for this plugin to get its id
+        // プラグインに対応する一覧の項目を探し、ID を得る。
         const targetItem = unifiedItems.find(
           (i) => i.type === 'plugin' && i.id === `plugin-${plugin.name}`,
         );
@@ -265,6 +274,7 @@ export function useInstalledPluginsController(
   // ---------------------------------------------------------------------------
   // List operations
   // ---------------------------------------------------------------------------
+  // 一覧の操作
 
   const handleToggle = useCallback(
     (item: UnifiedInstalledItem) => {
@@ -343,6 +353,7 @@ export function useInstalledPluginsController(
   // ---------------------------------------------------------------------------
   // List keyboard handling — new action handler system
   // ---------------------------------------------------------------------------
+  // アクションハンドラーを使った一覧のキー入力処理
 
   const listActionHandlers = useMemo(
     () => ({
@@ -403,6 +414,7 @@ export function useInstalledPluginsController(
     (key: Key): boolean | void => {
       if (isSearching) {
         // Search mode: printable chars
+        // 検索中は表示可能な文字を入力として扱う。
         if (key.insertable && !key.ctrl && !key.alt && !key.cmd) {
           setSearchQuery((prev) => prev + key.sequence);
           setSelectedIndex(0);
@@ -413,6 +425,8 @@ export function useInstalledPluginsController(
 
       // Non-search mode fallbacks
       // Space: toggle enable/disable
+      // 検索中でない場合の予備のキー処理。
+      // Space で有効・無効を切り替える。
       if (key.insertable && key.sequence === ' ') {
         const item = filteredItems[selectedIndex];
         if (item) handleToggle(item);
@@ -420,6 +434,7 @@ export function useInstalledPluginsController(
       }
 
       // '/': activate search
+      // / キーで検索を開始する。
       if (key.insertable && key.sequence === '/') {
         setIsSearching(true);
         return true;
@@ -441,6 +456,7 @@ export function useInstalledPluginsController(
   // ---------------------------------------------------------------------------
   // Plugin details view
   // ---------------------------------------------------------------------------
+  // プラグインの詳細画面
 
   const detailFields = useMemo(
     () => (detailItem ? (presentation.get(detailItem.id)?.fields ?? []) : []),
@@ -510,6 +526,7 @@ export function useInstalledPluginsController(
   // ---------------------------------------------------------------------------
   // Confirm uninstall
   // ---------------------------------------------------------------------------
+  // アンインストールの確認
 
   const handleUninstall = useCallback(
     async (deleteData: boolean) => {
@@ -579,6 +596,7 @@ export function useInstalledPluginsController(
         if (ch === 'y') {
           if (viewMode === 'confirm-uninstall') {
             // Ask about data cleanup
+            // データも削除するか尋ねる。
             setViewMode('confirm-data-cleanup');
           } else if (viewMode === 'confirm-data-cleanup') {
             void handleUninstall(true);
@@ -614,6 +632,7 @@ export function useInstalledPluginsController(
   // ---------------------------------------------------------------------------
   // Shared escape-to-list handler for simple detail views
   // ---------------------------------------------------------------------------
+  // 簡易詳細画面から Esc で一覧に戻る共通ハンドラー
 
   const escapeToListHandlers = useMemo(
     () => ({

@@ -29,11 +29,15 @@ import { useOverflowActions } from '../../contexts/OverflowContext.js';
 
 export interface ScrollableHandle {
   /** Scroll by a number of rows; negative scrolls up. Clamped to the content. */
+  // 指定した行数だけスクロールする。
+  // 負なら上方向。
+  // 内容の範囲に収める。
   scrollBy: (delta: number) => void;
 }
 
 interface ScrollableProps {
   /** Imperative scrolling for bodies that map their own keys to scrolling. */
+  // 独自のキーをスクロールに割り当てる本文から、直接スクロールを行うための操作。
   scrollRef?: React.Ref<ScrollableHandle>;
   children?: React.ReactNode;
   width?: number;
@@ -48,6 +52,7 @@ interface ScrollableProps {
   scrollbar?: boolean;
   stableScrollback?: boolean;
   /** Fires when the content starts or stops overflowing the viewport. */
+  // 内容が表示範囲からあふれ始めたときと、再び収まったときに発火する。
   onOverflowChange?: (overflowing: boolean) => void;
 }
 
@@ -79,6 +84,7 @@ export const Scrollable: React.FC<ScrollableProps> = ({
   const sizeRef = useRef(size);
   const scrollTopRef = useRef(scrollTop);
   // Track scroll-to-bottom intent without nesting setScrollTop inside setSize.
+  // setSize の中から setScrollTop を呼ばず、末尾へのスクロール要求を記録する。
   const needsScrollToBottomRef: MutableRefObject<boolean> = useRef(false);
 
   useLayoutEffect(() => {
@@ -90,6 +96,7 @@ export const Scrollable: React.FC<ScrollableProps> = ({
   }, [scrollTop]);
 
   // Apply deferred scroll-to-bottom after size changes are committed.
+  // サイズ変更が反映された後で、保留していた末尾へのスクロールを行う。
   useLayoutEffect(() => {
     if (needsScrollToBottomRef.current) {
       needsScrollToBottomRef.current = false;
@@ -120,6 +127,8 @@ export const Scrollable: React.FC<ScrollableProps> = ({
 
   // An unmeasured viewport (innerHeight 0) is not overflowing: the content
   // observer can report before the viewport's does.
+  // 表示領域より先に内容の監視結果が届くことがある。
+  // 未計測で innerHeight が 0 のときは、まだあふれているとはみなさない。
   const overflowing =
     size.innerHeight > 0 && size.scrollHeight > size.innerHeight;
   const onOverflowChangeRef = useRef(onOverflowChange);
@@ -210,6 +219,8 @@ export const Scrollable: React.FC<ScrollableProps> = ({
       // Nothing to scroll (or not measured yet): leave scrollTop alone.
       // Without this, the bottom sentinel below would pin an unmeasured
       // viewport to MAX_SAFE_INTEGER on the first key press.
+      // スクロールする余地がないか未計測なら scrollTop に手を付けない。
+      // そうしないと初回のキー入力で後続の末尾用の特別な値が働き、未計測の表示領域が MAX_SAFE_INTEGER に固定される。
       if (maxScroll === 0) return;
       const current = Math.min(getScrollTop(), maxScroll);
       let next = Math.max(0, current + delta);
@@ -228,6 +239,7 @@ export const Scrollable: React.FC<ScrollableProps> = ({
     useAnimatedScrollbar(hasFocus, scrollBy);
 
   // Scroll behaviors - only handle if there's scrollable room
+  // スクロールできる余地があるときだけ操作を扱う。
   const scrollHandlers = useMemo<Record<string, ActionHandler>>(
     () => ({
       'scroll:pageUp': () => {
@@ -319,7 +331,7 @@ export const Scrollable: React.FC<ScrollableProps> = ({
       {/*
         This inner box is necessary to prevent the parent from shrinking
         based on the children's content. It also adds a right padding to
-        make room for the scrollbar.
+        make room for the scrollbar.（内側のボックスによって、子の内容に応じて親が縮むのを防ぐ。スクロールバー用に右側の内余白も設ける。）
       */}
       <Box
         ref={contentRefCallback}

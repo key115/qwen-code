@@ -17,6 +17,7 @@ import { originalHookSettingsPath } from '@qwen-code/resource';
 import type { LoadedSettings } from './config/settings.js';
 
 /** Project existing diagnostics only. This does not read files or run hooks. */
+// すでにある診断情報だけを表示用に変換する。ファイル読み込みやフック実行は行わない。
 export function buildHookDiagnostics(
   config: Config,
   settings: LoadedSettings,
@@ -94,6 +95,8 @@ export function buildHookDiagnostics(
     )) {
       // Recoverable settings validation already supplies the affected field.
       // Never forward raw parser errors, paths, plugin identities or stack traces.
+      // 回復可能な設定の検証エラーには、すでに対象フィールドが含まれている。
+      // 生のパーサーエラー、パス、プラグインの識別情報、スタックトレースを転送しない。
       const match =
         /^Ignored invalid setting "(hooks(?:\.[\w]+|\[\d+\])*)": (.+)$/s.exec(
           error.message,
@@ -144,6 +147,7 @@ export function buildHookDiagnostics(
 }
 
 /** Session-local subscription; initial publication is deferred until SDK init. */
+// セッション内だけで購読する。最初の公開は SDK の初期化まで待つ。
 export function createHookDiagnosticsPublisher(options: {
   config: Config;
   getSettings: () => LoadedSettings;
@@ -160,6 +164,9 @@ export function createHookDiagnosticsPublisher(options: {
     // Yield to the event loop, not a microtask: initialization/reload callers
     // never build, serialize or wait for this optional diagnostic snapshot.
     // Coalesce a burst into the latest state, including successful repairs.
+    // マイクロタスクではなくイベントループに処理を戻す。任意の診断スナップショットの
+    // 組み立てや直列化を、初期化・再読み込みの呼び出し元に実行させたり待たせたりしない。
+    // 連続する通知は、修復に成功した結果も含めて最新の状態にまとめる。
     pending = setImmediate(() => {
       pending = undefined;
       if (disposed) return;
@@ -174,6 +181,8 @@ export function createHookDiagnosticsPublisher(options: {
       } catch {
         // Diagnostics are best-effort. Never fail the session or leak config
         // contents through an exception; the next refresh can try again.
+        // 診断は可能な範囲で行う。失敗してもセッションを止めたり、
+        // 例外から設定内容を漏らしたりせず、次回の更新で再度試みる。
         runLogger.warn(
           '[HookDiagnostics] Background snapshot publication failed',
         );

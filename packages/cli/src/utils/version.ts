@@ -16,6 +16,11 @@ export async function getCliVersion(): Promise<string> {
  * ("v0.19.4"); a non-semver fallback such as "unknown" (from getCliVersion when
  * the package version can't be resolved) is shown as-is so we never render a
  * bogus "vunknown".
+ *
+ * 日本語
+ * 表示用にバージョンを整形する。有効な semver のリリースには "v" を付ける（"v0.19.4"）。
+ * パッケージのバージョンを解決できず getCliVersion が返す "unknown" など、
+ * semver でない代替値はそのまま表示し、"vunknown" などを表示しない。
  */
 export function formatVersionLabel(version: string): string {
   return /^\d/.test(version) ? `v${version}` : version;

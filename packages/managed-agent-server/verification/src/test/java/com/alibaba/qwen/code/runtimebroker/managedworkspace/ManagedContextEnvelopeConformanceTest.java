@@ -25,6 +25,11 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * checks these records once W0c wires the protocol; until then this test
  * fixes the closed key sets, the routes and the constants, and recomputes
  * every installation digest with {@link ContextBinding}.
+ *
+ * managed-context/1 エンベロープ（W0a-2）を TypeScript 実装も使う言語非依存のスキーマと
+ * フィクスチャに照らして検証する。Java がこれらの記録を構築・検証するのは W0c でプロトコルを接続
+ * してからで、それまでこのテストでは許可されたキー集合、ルート、定数を確認し、すべての設定
+ * ダイジェストを ContextBinding で再計算する。
  */
 class ManagedContextEnvelopeConformanceTest {
     private static final ObjectMapper JSON = new ObjectMapper();
@@ -33,6 +38,8 @@ class ManagedContextEnvelopeConformanceTest {
             "managed_runtime_identity_conflict";
     // Statuses and versions compare as whole JSON nodes, so 2.5 or 2^32+2
     // cannot pass for 2.
+    // ステータスとバージョンは JSON ノード全体として比較するため、2.5 や 2^32+2 が 2 とみなされること
+    // はない。
     private static final JsonNode OK = IntNode.valueOf(200);
     private static final JsonNode BAD_REQUEST = IntNode.valueOf(400);
     private static final JsonNode PROTOCOL_VERSION = IntNode.valueOf(3);
@@ -62,7 +69,9 @@ class ManagedContextEnvelopeConformanceTest {
             "managedContext", "operationId", "sessionId", "runtimeInstanceId",
             "runtimeIncarnation", "epoch", "contextDigest", "contextRevision",
             "workspaceGeneration");
-    /** The binding fields that must match the Workspace the Runtime booted. */
+    /** The binding fields that must match the Workspace the Runtime booted.
+     * Runtime が起動した Workspace に一致しなければならないバインディングのフィールド。
+     */
     private static final List<String> WORKSPACE_FIELDS = List.of("tenantId",
             "workspaceId", "workspaceGeneration", "storageId");
 
@@ -81,6 +90,7 @@ class ManagedContextEnvelopeConformanceTest {
                 """);
 
         // Whole JSON nodes, so 2.5 or 2^32+2 cannot pass for 2.
+        // JSON ノード全体を比較するので、2.5 や 2^32+2 が 2 とみなされることはない。
         assertEquals(JSON.readTree("1"), fixtures.required("contractVersion"));
         assertEquals(JSON.readTree("\"managed-context/1\""),
                 fixtures.required("managedContext"));
@@ -247,6 +257,7 @@ class ManagedContextEnvelopeConformanceTest {
             assertTrue(additional.isBoolean() && !additional.booleanValue(),
                     keySet.getKey());
             // No other keyword, such as patternProperties, may reopen it.
+            // patternProperties など、他のキーワードを使って許容範囲を再び広げてはならない。
             assertEquals(Set.of("additionalProperties", "properties",
                     "required", "type"), keys(definition), keySet.getKey());
         }
@@ -299,6 +310,8 @@ class ManagedContextEnvelopeConformanceTest {
                 if (BAD_REQUEST.equals(expected.required("status"))) {
                     // A well-formed binding under a 400 is a digest mismatch
                     // or another field's fault; count the mismatches.
+                    // バインディングが正しい形式でも 400 が返る場合は、ダイジェストの不一致か他のフィールドの
+                    // 誤りである。不一致の件数を数える。
                     if (binding != null && !binding.getContextDigest().equals(
                             request.path("contextDigest").textValue())) {
                         mismatched++;
@@ -351,6 +364,8 @@ class ManagedContextEnvelopeConformanceTest {
 
     /**
      * An accepted request carries protocol version 3 and the protocol token.
+     *
+     * 受付済みのリクエストにはプロトコルバージョン 3 とプロトコルトークンが含まれる。
      */
     private static void checkMarkers(JsonNode fixtures, JsonNode request,
             String id) {
@@ -360,7 +375,7 @@ class ManagedContextEnvelopeConformanceTest {
                 request.required("managedContext"), id);
     }
 
-    /** Asserts that a refusal is in the error table; counts refusals. */
+    /** Asserts that a refusal is in the error table; counts refusals. （拒否の内容がエラー表に含まれることを検証し、拒否の件数を数える。） */
     private static int checkListed(Set<String> listed, JsonNode outcome) {
         JsonNode status = outcome.required("status");
         if (OK.equals(status)) {
@@ -391,7 +406,7 @@ class ManagedContextEnvelopeConformanceTest {
                 id);
     }
 
-    /** The binding a request carries, or null when it is not one. */
+    /** The binding a request carries, or null when it is not one. （要求に含まれるバインディング。対象がその形式でなければ null。） */
     private static ContextBinding buildOrNull(JsonNode binding) {
         if (!binding.isObject() || !keys(binding).equals(
                 new TreeSet<>(BINDING_KEYS))) {
@@ -412,6 +427,8 @@ class ManagedContextEnvelopeConformanceTest {
 
     // Java carries generations and revisions as long, so the wire text is
     // checked for the canonical decimal form where it is parsed.
+    // Java では世代とリビジョンを long で扱うため、通信上の文字列を解析する段階で十進数の正規形を検査
+    // する。
     private static long decimal(String value) {
         if (value == null || !DECIMAL.matcher(value).matches()) {
             throw new IllegalArgumentException("not a canonical decimal");

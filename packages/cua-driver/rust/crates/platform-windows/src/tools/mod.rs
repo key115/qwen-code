@@ -2,6 +2,11 @@
 //!
 //! On Windows, delegates to real win32/uia/input/capture implementations.
 //! On other platforms, returns "not implemented" stubs so the crate still compiles.
+//!
+//! Windows 用ツールの実装。
+//!
+//! Windows 上では win32、uia、input、capture の各実装に委譲する。他の
+//! プラットフォームでもクレートをビルドできるよう、「未実装」を返すスタブを使う。
 
 use cua_driver_core::tool::ToolRegistry;
 

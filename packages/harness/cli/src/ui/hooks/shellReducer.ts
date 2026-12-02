@@ -9,6 +9,8 @@
  * Minimal reducer for foreground shell focus state.
  * Background task tracking has been moved to the unified TaskRegistry system.
  */
+// フォアグラウンドシェルのフォーカス状態を扱う最小限のリデューサー。
+// バックグラウンドタスクの追跡は共通の TaskRegistry に移した。
 
 export interface ShellFocusState {
   activeShellId: number | null;

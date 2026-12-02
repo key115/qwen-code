@@ -6,6 +6,7 @@
  */
 
 /** Connect file transactions to every live process-owned Settings source store. */
+// ファイルトランザクションを、プロセスが管理する稼働中のすべての設定読み込み元ストアに結び付ける。
 export interface SettingsWriteObserver {
   onSettingsFileWritten(
     path: string,
@@ -42,6 +43,7 @@ export function publishSettingsFileWrite(
       observer.onSettingsFileWritten(path, rawJson, changed, writeId);
     } catch {
       // The file was already committed; observer errors cannot fail the write.
+      // ファイルへの書き込みはすでに確定している。オブザーバーのエラーで書き込み失敗にしない。
     }
   }
 }
@@ -57,6 +59,7 @@ export function publishSettingsFileInvalidation(path: string): void {
       observer.onSettingsFileInvalidated?.(path);
     } catch {
       // Invalidation is best-effort and must not replace the persistence error.
+      // 無効化は可能な範囲で行い、その失敗で元の永続化エラーを上書きしない。
     }
   }
 }

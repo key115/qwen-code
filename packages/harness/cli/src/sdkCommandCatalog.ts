@@ -111,6 +111,9 @@ export class SdkCommandCatalogPublisher {
     // Reconcile once after the initialize response has seeded the snapshot.
     // This closes the race where a runtime change lands while initialization
     // is constructing its command catalog, without emitting when unchanged.
+    // 初期化応答でスナップショットが用意されてから、一度だけ最新状態と照合する。
+    // 初期化中にコマンド一覧を作成している間に実行時の変更が
+    // 届いても取りこぼさず、変化がない場合には通知を出さない。
     this.notify();
   }
 

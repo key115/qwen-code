@@ -25,6 +25,10 @@ export interface ActiveTransientMessage {
  * or be cleared by id without disturbing a newer unrelated message. App events
  * and direct callers share the same state and timer.
  */
+// StatusRow のヒント欄に一つだけ表示する一時メッセージを管理する。
+// 既定の表示時間の変更、別のメッセージに置き換えるまでの常時表示、ID を指定した消去に対応する。
+// ID で消去すれば、後から届いた別のメッセージには影響しない。
+// アプリのイベントと直接の呼び出しで同じ状態とタイマーを共有する。
 export function useTransientMessage(defaultDurationMs: number) {
   const [message, setMessage] = useState<ActiveTransientMessage | null>(null);
   const currentRef = useRef<ActiveTransientMessage | null>(null);

@@ -39,6 +39,11 @@ const VALID_DEBUG_SESSION_IDS = new Set([
 // Use utimesSync (not vi.useFakeTimers) for mtime fixtures — fake timers
 // don't affect fs mtime. Day-scale windows avoid Windows FAT 2s resolution
 // flakiness.
+//
+// 日本語
+// mtime のテストデータには vi.useFakeTimers ではなく utimesSync を使う。
+// フェイクタイマーではファイルの mtime は変わらない。日単位の期間を使うことで、
+// Windows の FAT で時刻の分解能が 2 秒しかない場合の不安定さも避けられる。
 function setMtime(dir: string, mtime: Date): void {
   fs.utimesSync(dir, mtime, mtime);
 }
@@ -47,6 +52,9 @@ function mkSessionDir(root: string, sessionId: string, mtime: Date): string {
   const dir = path.join(root, sessionId);
   fs.mkdirSync(dir, { recursive: true });
   // Touch a file inside so the dir survives sweeps that rely on mtime.
+  //
+  // 日本語
+  // 中のファイルを touch し、mtime を見る掃除処理でディレクトリが残るようにする。
   fs.writeFileSync(path.join(dir, 'snapshot'), 'x');
   setMtime(dir, mtime);
   return dir;
@@ -73,12 +81,17 @@ describe('getCutoffDate', () => {
     // Without this clamp, getCutoffDate(-1) would return now + 1day, which
     // is in the future, and EVERY existing dir (mtime < future) would be
     // swept — including the currently active session.
+    //
+    // 日本語
+    // この下限がなければ、getCutoffDate(-1) は現在時刻に 1 日足した未来の時刻を返す。
+    // すべての既存ディレクトリの mtime はその時刻より前なので、
+    // 現在使用中のセッションまで削除されてしまう。
     const before = Date.now();
     const cutoff = getCutoffDate(-1);
     const after = Date.now();
     expect(cutoff.getTime()).toBeGreaterThanOrEqual(before - MS_PER_HOUR);
     expect(cutoff.getTime()).toBeLessThanOrEqual(after - MS_PER_HOUR);
-    expect(cutoff.getTime()).toBeLessThanOrEqual(after); // NOT in future
+    expect(cutoff.getTime()).toBeLessThanOrEqual(after); // NOT in future（未来の時刻ではないことを確認する。）
   });
 
   it('keeps oversized retention values within the valid Date range', () => {
@@ -137,6 +150,9 @@ describe('cleanupOldFileHistoryBackups', () => {
     const r = await cleanupOldFileHistoryBackups({ cutoffDate: cutoff });
     expect(r).toEqual({ removed: 3, errors: 0 });
     // Root is rmdir'd because it became empty.
+    //
+    // 日本語
+    // ルートは空になったため、rmdir で削除される。
     expect(fs.existsSync(fileHistoryRoot)).toBe(false);
   });
 
@@ -174,6 +190,9 @@ describe('cleanupOldFileHistoryBackups', () => {
     const r = await cleanupOldFileHistoryBackups({ cutoffDate: cutoff });
     expect(r).toEqual({ removed: 1, errors: 0 });
     // The stray file survives (and so does the root dir, since not empty).
+    //
+    // 日本語
+    // 無関係なファイルは残る。ルートディレクトリも空ではないため残る。
     expect(fs.readdirSync(fileHistoryRoot)).toEqual(['README.md']);
   });
 
@@ -193,6 +212,13 @@ describe('cleanupOldFileHistoryBackups', () => {
   // CAP_DAC_OVERRIDE ignores the bit, so we can't reliably make a single
   // dir's rm fail without unmount/permission shenanigans. The error-counting
   // path is platform-independent; one OS verifying it is sufficient.
+  //
+  // 日本語
+  // 権限ビットが実際に適用される環境に限る。Windows の chmod は、
+  // 書き込みビットを外すと子を unlink できないという動作が同じではない。
+  // CAP_DAC_OVERRIDE を持つ root もビットを無視するため、マウントや権限を操作せずに
+  // 1 つのディレクトリだけの rm を確実に失敗させることはできない。
+  // エラーを数える処理はプラットフォームに依存しないため、1 つの OS で検証すれば十分。
   it.skipIf(!arePermissionBitsEnforced())(
     'counts errors and continues sweep when one dir cannot be removed',
     async () => {
@@ -207,15 +233,26 @@ describe('cleanupOldFileHistoryBackups', () => {
       // chmod 0o500 (r-x, no write) on the bad dir means rm cannot unlink
       // its child snapshot file, so rm({ recursive: true }) fails for it.
       // Other dirs are unaffected.
+      //
+      // 日本語
+      // 対象ディレクトリを chmod 0o500（r-x、書き込み不可）にすると、rm は
+      // 直下のスナップショットファイルを unlink できず、rm({ recursive: true }) が失敗する。
+      // ほかのディレクトリは影響を受けない。
       fs.chmodSync(badDir, 0o500);
 
       try {
         const r = await cleanupOldFileHistoryBackups({ cutoffDate: cutoff });
         expect(r).toEqual({ removed: 2, errors: 1 });
         // 'bad' survives; the two good ones are gone.
+        //
+        // 日本語
+        // 'bad' は残り、正常な 2 つのディレクトリは削除される。
         expect(fs.readdirSync(fileHistoryRoot)).toEqual(['bad']);
       } finally {
         // Restore so afterEach can rm the temp tree.
+        //
+        // 日本語
+        // afterEach で一時ディレクトリのツリーを削除できるよう、権限を元に戻す。
         fs.chmodSync(badDir, 0o700);
       }
     },
@@ -319,6 +356,10 @@ describe('cleanupOldOpenAILogs', () => {
   it('removes logs whose filename date is older than the cutoff, even with a fresh mtime', async () => {
     // Filename date is authoritative when parseable: the mtime may have been
     // touched long after the log was written.
+    //
+    // 日本語
+    // ファイル名の日付を解析できれば、その日付を優先する。
+    // mtime はログを書いてからずっと後に更新された可能性がある。
     const old = mkLog(
       openAILogName(new Date(Date.now() - 30 * MS_PER_DAY)),
       new Date(),
@@ -327,6 +368,9 @@ describe('cleanupOldOpenAILogs', () => {
     expect(r).toEqual({ removed: 1, errors: 0, completed: true });
     expect(fs.existsSync(old)).toBe(false);
     // The project-local log dir itself is never removed.
+    //
+    // 日本語
+    // プロジェクト内のログディレクトリ自体は削除しない。
     expect(fs.existsSync(logDir)).toBe(true);
   });
 
@@ -517,6 +561,11 @@ describe('cleanupOldDebugLogs', () => {
     // cleanupOldDebugLogs resolves its root via Storage.getGlobalDebugDir(),
     // which prefers QWEN_RUNTIME_DIR — pin it so an ambient value can never
     // redirect the sweep at the real debug dir.
+    //
+    // 日本語
+    // cleanupOldDebugLogs は Storage.getGlobalDebugDir() でルートを解決する。
+    // この関数は QWEN_RUNTIME_DIR を優先するため、テストで値を固定し、
+    // 外部の環境変数によって実際のデバッグディレクトリが掃除対象になるのを防ぐ。
     vi.stubEnv('QWEN_RUNTIME_DIR', qwenHome);
     cutoff = new Date(Date.now() - 30 * MS_PER_DAY);
   });
@@ -536,6 +585,10 @@ describe('cleanupOldDebugLogs', () => {
 
   // Valid-session fixtures go through core's writer-side path builder so the
   // suite goes red if the sweeper's suffix/stem contract drifts from core's.
+  //
+  // 日本語
+  // 有効なセッションのテストデータには、core の書き込み側のパス組み立て処理を使う。
+  // 掃除側が想定する接尾辞や拡張子を除いた名前が core とずれた場合に、テストを失敗させるため。
   function mkSessionLog(sessionId: string, mtime: Date): string {
     const p = Storage.getDebugLogPath(sessionId);
     fs.mkdirSync(path.dirname(p), { recursive: true });
@@ -572,6 +625,9 @@ describe('cleanupOldDebugLogs', () => {
     expect(fs.existsSync(agent)).toBe(false);
     expect(fs.existsSync(fresh)).toBe(true);
     // The debug dir itself is never removed.
+    //
+    // 日本語
+    // デバッグディレクトリ自体は削除しない。
     expect(fs.existsSync(debugRoot)).toBe(true);
   });
 
@@ -594,6 +650,11 @@ describe('cleanupOldDebugLogs', () => {
   // 25 > SWEEP_CONCURRENCY (20): a batch-loop stride regression that only
   // visits the first batch would silently under-delete and still pass every
   // smaller fixture.
+  //
+  // 日本語
+  // 25 > SWEEP_CONCURRENCY (20)。バッチのループ間隔に不具合があって
+  // 最初のバッチしか処理しなければ、削除漏れがあっても
+  // これより小さなテストデータではすべて成功してしまう。
   it('sweeps stale logs spanning multiple concurrency batches', async () => {
     const old = new Date(Date.now() - 60 * MS_PER_DAY);
     const ids = new Set<string>();
@@ -611,6 +672,11 @@ describe('cleanupOldDebugLogs', () => {
     // The debug root itself must survive even when the sweep empties it —
     // debugLogger memoizes its ensure-dir step per path and would silently
     // drop the rest of a session's debug output after an rmdir.
+    //
+    // 日本語
+    // 中身が空になっても、デバッグ用のルート自体は残す必要がある。
+    // debugLogger はディレクトリを作成済みかどうかをパスごとに記憶する。
+    // rmdir で消すと、そのセッションの以降のデバッグ出力が通知なしに失われる。
     expect(fs.existsSync(debugRoot)).toBe(true);
     expect(fs.readdirSync(debugRoot)).toEqual([]);
   });
@@ -620,10 +686,17 @@ describe('cleanupOldDebugLogs', () => {
 
     // `latest` symlink → an old target: it must not be swept even though its
     // target is aged, because it is a symlink, not a `<uuid>.txt` file.
+    //
+    // 日本語
+    // `latest` のシンボリックリンクは古いファイルを参照している。
+    // 古い参照先でも、リンクは `<uuid>.txt` ファイルではないため削除しない。
     const latest = path.join(debugRoot, 'latest');
     fs.symlinkSync(path.basename(old), latest);
 
     // `daemon/` subdir with an old file inside — size-rotated separately.
+    //
+    // 日本語
+    // `daemon/` サブディレクトリに古いファイルがある。サイズによるローテーションは別に行う。
     const daemonDir = path.join(debugRoot, 'daemon');
     fs.mkdirSync(daemonDir);
     const daemonLog = path.join(daemonDir, 'serve-1.log');
@@ -663,6 +736,10 @@ describe('cleanupOldDebugLogs', () => {
 
       // Drop the write bit on the dir so unlink of any child fails (EACCES)
       // while readdir/stat still work.
+      //
+      // 日本語
+      // ディレクトリの書き込みビットを外し、子を unlink すると EACCES になるようにする。
+      // readdir と stat は引き続き使える。
       fs.chmodSync(debugRoot, 0o500);
       try {
         const r = await cleanupDebugLogs({ cutoffDate: cutoff });

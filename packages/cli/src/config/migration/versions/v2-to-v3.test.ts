@@ -55,6 +55,9 @@ describe('V2ToV3Migration', () => {
       };
 
       // V2 settings should always be migrated to V3 to update the version number
+      //
+      // 日本語
+      // V2 の設定はバージョン番号の更新のため、必ず V3 に移行する。
       expect(migration.shouldMigrate(cleanV2Settings)).toBe(true);
     });
 
@@ -162,6 +165,9 @@ describe('V2ToV3Migration', () => {
 
       expect(result['$version']).toBe(3);
       // If ANY disable* is true, enable should be false
+      //
+      // 日本語
+      // disable* が 1 つでも true なら、対応する enable* は false になるはず。
       expect(
         (result['general'] as Record<string, unknown>)['enableAutoUpdate'],
       ).toBe(false);
@@ -497,6 +503,10 @@ describe('V2ToV3Migration', () => {
       expect(result['$version']).toBe(3);
       // Only valid values should contribute to the consolidated result
       // Since disableAutoUpdate is true, enableAutoUpdate should be false
+      //
+      // 日本語
+      // 有効な値だけを統合結果の計算に使う。
+      // disableAutoUpdate が true なので、enableAutoUpdate は false になるはず。
       expect(
         (result['general'] as Record<string, unknown>)['enableAutoUpdate'],
       ).toBe(false);

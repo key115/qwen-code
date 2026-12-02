@@ -37,6 +37,9 @@ export interface SubagentExecutor {
        * Internal: enforce the agent time limit during retry backoff sleeps
        * (see `ReasoningLoopOptions.enforceTimeLimitDuringRetryWait`). Set by
        * workflow dispatches only.
+       *
+       * 日本語
+       * リトライ待機中にもエージェントの実行時間上限を適用する内部設定です。ReasoningLoopOptions.enforceTimeLimitDuringRetryWait を参照してください。ワークフローから起動する場合だけ設定します。
        */
       enforceTimeLimitDuringRetryWait?: boolean;
     },
@@ -55,6 +58,9 @@ export interface SubagentExecutor {
    * even when `getTerminateMode()` is ERROR — not every ERROR route records one
    * — and is never present on external executors (ACP, Codex), which own their
    * own failure reporting and do not implement this.
+   *
+   * 日本語
+   * 実行を終了させた失敗について、取得できた場合のメッセージです。ERROR の経路が常にメッセージを記録するわけではないため、getTerminateMode() が ERROR でも undefined の場合があります。ACP や Codex などの外部の実行装置は独自に失敗を報告し、このメソッドは実装しません。
    */
   getLastError?(): string | undefined;
   getExecutionSummary(): AgentStatsSummary;
@@ -66,7 +72,7 @@ export interface SubagentExecutor {
   ): void;
   setExternalMessageWaitPredicate?(predicate: () => boolean): void;
 
-  /** Resolves after owned resources have been released. */
+  /** Resolves after owned resources have been released. （所有するリソースを解放した後に完了します。） */
   dispose?(): void | Promise<void>;
 }
 

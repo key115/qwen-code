@@ -1,4 +1,6 @@
 //! MCP tool implementations for macOS.
+//!
+//! macOS 用の MCP ツールの実装。
 
 mod bring_to_front;
 mod click;
@@ -26,6 +28,10 @@ mod type_text;
 // path. The capture functions they wrapped (ScreenCaptureKit, CGWindow,
 // etc.) live elsewhere under CuaDriverCore::Capture and are reached
 // through GetWindowStateTool.
+// screenshot と screenshot_compat のモジュールは PR #1692 で削除された。
+// スクリーンショットの標準の取得方法は、get_window_state の capture_mode に "vision" を指定すること。
+// 両モジュールが包んでいた ScreenCaptureKit や CGWindow などのキャプチャ
+// 関数は CuaDriverCore::Capture 側にあり、GetWindowStateTool から呼び出す。
 mod check_permissions;
 mod cursor_tools;
 mod get_accessibility_tree;
@@ -136,18 +142,33 @@ pub use check_permissions::{
 /// Per-process zoom context — stores the padded crop origin and resize scale
 /// from the most recent `zoom` call, so `click(from_zoom=true)` can translate
 /// zoom-image pixel coordinates back to full-window coordinates.
+///
+/// プロセスごとのズーム情報。
+/// 直近の zoom で余白を含めて切り抜いた領域の原点とリサイズ倍率を記録し、
+/// click(from_zoom=true) でズーム画像内のピクセルをウィンドウ全体の座標に戻せるようにする。
 #[derive(Clone, Copy, Debug)]
 pub struct ZoomContext {
     /// Padded crop X origin in full-window pixel space.
+    ///
+    /// 余白を含めた切り抜き領域の原点 X。
+    /// ウィンドウ全体のピクセル座標で表す。
     pub origin_x: f64,
     /// Padded crop Y origin in full-window pixel space.
+    ///
+    /// 余白を含めた切り抜き領域の原点 Y。
+    /// ウィンドウ全体のピクセル座標で表す。
     pub origin_y: f64,
     /// Inverse resize scale: `cw / out_w` (1.0 = no downscale).
+    ///
+    /// リサイズ倍率の逆数（cw / out_w）。
+    /// 1.0 は縮小なし。
     pub scale_inv: f64,
 }
 
 impl ZoomContext {
     /// Translate a zoom-image coordinate `(px, py)` to full-window pixel coordinates.
+    ///
+    /// ズーム画像内の (px, py) をウィンドウ全体のピクセル座標に戻す。
     pub fn zoom_to_window(&self, px: f64, py: f64) -> (f64, f64) {
         (
             self.origin_x + px * self.scale_inv,
@@ -165,6 +186,19 @@ impl ZoomContext {
 ///   agent's vision-driven last resort — and the only way `click` reaches a
 ///   foreground rung. Orthogonal to addressing (`element_index` vs `x/y`, which
 ///   selects AX vs pixel).
+///
+/// 入力を届ける方法。
+/// できる限りバックグラウンドで操作するため、エージェントが呼び出しごとに方法を指定する。
+/// 設定として保存する値ではない。
+///
+/// - Background が既定。
+///   ウィンドウを手前に出さず、指定 PID に合成入力を送る。
+/// - Foreground は対象ウィンドウを一時的に最前面にして
+///   操作し、その後、直前まで最前面にあったウィンドウに戻す。
+///   with_foreground_assist を参照。
+///   これは画面を確認したエージェントが使う最後の手段で、click が前面で動作する唯一の方法。
+///   要素の指定方法とは別で、element_index と x/y のどちらを
+///   使うかによって AX 指定かピクセル指定かが決まる。
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum DeliveryMode {
     #[default]
@@ -176,6 +210,10 @@ impl DeliveryMode {
     /// Parse the per-call `delivery_mode` argument. Anything other than an
     /// explicit case-insensitive `"foreground"` resolves to `Background` — the
     /// correct default, so an omitted/garbage value never silently fronts.
+    ///
+    /// 呼び出しごとの delivery_mode を解釈する。
+    /// 大文字・小文字を区別せず "foreground" と明示されたときだけ前面に出し、それ以外は Background にする。
+    /// 省略や不正な値でウィンドウが勝手に前面に出ることを防ぐ。
     pub fn parse(arg: Option<&str>) -> Self {
         match arg {
             Some(s) if s.eq_ignore_ascii_case("foreground") => Self::Foreground,
@@ -191,6 +229,10 @@ impl DeliveryMode {
 /// Convert a pure background-input refusal into the structured refusal result
 /// shape shared by exact-target tools: `code`, `effect: "refused"`, the
 /// requested target, and the safe next route when one exists. No actuator ran.
+///
+/// バックグラウンド入力が実行前の判定で拒否された場合、対象を厳密に指定するツール共通の形式に変換する。
+/// 拒否コード code、effect の値 "refused"、要求された対象、利用可能であれば次に取れる安全な方法を返す。
+/// この時点では入力操作は実行されていない。
 pub(crate) fn background_refusal_result(
     pid: i32,
     window_id: u32,
@@ -271,6 +313,9 @@ mod ax_dispatch_tests {
 /// Exclusive per-process ownership of one background mutation. Callers must
 /// keep this value alive through actuator dispatch, focus restoration, and
 /// target-bound verification.
+///
+/// バックグラウンドで状態を変える操作一つを、プロセス単位で排他制御する。
+/// 呼び出し元は操作の送信、フォーカスの復元、指定対象での結果確認が終わるまでこの値を保持する。
 pub(crate) struct BackgroundMutationLease {
     pid: i32,
     _guard: tokio::sync::OwnedMutexGuard<()>,
@@ -280,6 +325,10 @@ impl BackgroundMutationLease {
     /// Revalidate another actuator class while retaining the same per-PID
     /// lease. This supports explicit ladders without deadlocking by attempting
     /// to reacquire the coordinator recursively.
+    ///
+    /// 同じ PID の排他的な利用権を保持したまま、別種の操作が可能かを再判定する。
+    /// 段階を踏んで明示的に操作方法を切り替えるとき、
+    /// 同じ制御用ロックを再帰的に取得してデッドロックすることを防ぐ。
     pub(crate) async fn gate_again(
         &self,
         window_id: u32,
@@ -322,6 +371,10 @@ async fn decide_background_window_action(
 /// Acquire the per-PID mutation coordinator, gather fresh exact-target facts,
 /// and ask the pure core for one background decision. `element_ptr` must stay
 /// retained by the caller until the returned lease is dropped.
+///
+/// PID 単位の排他制御を取得し、指定対象の最新情報を集め、コアの
+/// 副作用のない判定処理にバックグラウンド操作の可否を問い合わせる。
+/// 返された利用権を手放すまで、element_ptr の参照は呼び出し元で保持する。
 pub(crate) async fn gate_background_window_action(
     pid: i32,
     window_id: u32,
@@ -341,6 +394,9 @@ pub(crate) async fn acquire_background_mutation(pid: i32) -> BackgroundMutationL
 }
 
 /// Collect immediately available window changes. Bounded settling belongs to observations.
+///
+/// その時点で取得できるウィンドウの変化を集める。
+/// 変化が落ち着くまで期限付きで待つ処理は観測側で行う。
 pub(crate) async fn finish_window_observation(
     snapshot: crate::window_change_detector::Snapshot,
     args: &serde_json::Value,
@@ -379,6 +435,13 @@ mod interactive_observation_tests {
 /// retained; the foreground rung falls back to a real pixel click when needed.
 /// Reuses ClickTool's exact coordinate translation and delivery mode.
 /// `Ok(())` on success; `Err(ToolResult)` short-circuits the caller.
+///
+/// type_text、press_key、hotkey でピクセル位置を指定した場合、
+/// キーを送る前に (x,y) にある要素へフォーカスを合わせる。
+/// 選択範囲を維持できる AX のフォーカス操作を優先し、明示的に
+/// 前面操作を選んだ場合は必要に応じて実際のクリックに切り替える。
+/// 座標変換と入力の届け方は ClickTool と共通。
+/// 成功時は Ok(())、失敗時は Err(ToolResult) で呼び出し元の処理を打ち切る。
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn focus_by_pixel(
     state: &Arc<ToolState>,
@@ -429,6 +492,8 @@ pub(crate) async fn focus_by_pixel(
     if focus.is_error != Some(true) {
         // AXFocused is non-destructive: unlike a second real click, it keeps a
         // Cmd+A selection intact before a follow-up type_text or Cmd+V.
+        // AXFocused なら、Cmd+A で作った選択範囲を保ったまま、続けて type_text や Cmd+V を実行できる。
+        // もう一度実際にクリックすると選択が解除され得る。
         tokio::time::sleep(std::time::Duration::from_millis(120)).await;
         // A background focus-click is `effect:"unverifiable"` by construction:
         // it cannot prove the renderer moved its first responder. Returning on
@@ -436,6 +501,10 @@ pub(crate) async fn focus_by_pixel(
         // whenever the click was a silent no-op — advancing on transport
         // success alone, which is exactly what the ladder forbids. Confirm the
         // focus actually moved before claiming this rung worked.
+        // バックグラウンドでフォーカスを合わせるクリックの結果は、仕組み上 effect が "unverifiable" になる。
+        // レンダラーが入力を最初に受け取る要素を切り替えたか、送信だけでは確認できない。
+        // 以前は送信エラーがなければ成功として戻り、クリックに効果がなくても次の実クリックを省略していた。
+        // この段階で成功と判断する前に、フォーカスが実際に移ったことを確認する。
         if !foreground || pixel_focus_landed(pid, window_id, x, y).await {
             return Ok(());
         }
@@ -447,6 +516,8 @@ pub(crate) async fn focus_by_pixel(
 
     // Some renderer surfaces do not expose a usable AX focus action. The
     // explicit foreground rung retains its real-click fallback for them.
+    // レンダラーによっては AX で使えるフォーカス操作を公開していない。
+    // 明示的に前面操作を選んだ場合には、そうした対象に実際のクリックを使えるようにする。
     let mut click_args = serde_json::json!({
         "pid": pid, "x": x, "y": y,
         "delivery_mode": "foreground",
@@ -473,6 +544,7 @@ pub(crate) async fn focus_by_pixel(
         )));
     }
     // Brief settle so the renderer registers focus before the keystrokes.
+    // キーを送る前に、レンダラーがフォーカスの変更を反映するまで少し待つ。
     tokio::time::sleep(std::time::Duration::from_millis(120)).await;
     Ok(())
 }
@@ -490,6 +562,17 @@ pub(crate) async fn focus_by_pixel(
 /// untranslatable frame, unreadable focused element or rect). That is the
 /// conservative direction: an unprovable focus escalates to the stronger rung
 /// rather than being reported as success.
+///
+/// フォーカスを合わせるためのピクセル指定クリックの後に、
+/// その点を含む要素へ実際にフォーカスが移ったか確かめる。
+///
+/// バックグラウンドでフォーカスを合わせるクリックは effect が "unverifiable" となる。
+/// この読み戻しで focus_by_pixel は最初の方法で目的を達したか、実クリックがなお必要かを判断できる。
+/// ウィンドウ相対ピクセルから画面座標への変換はクリックの際と同じものを使い、同一の座標系で比較する。
+///
+/// ウィンドウ ID がない、矩形を座標変換できない、フォーカス中の
+/// 要素やその矩形を読めないなど、確認できない場合は false を返す。
+/// フォーカスの移動を証明できないときは成功とせず、次の方法を検討する。
 async fn pixel_focus_landed(pid: i32, window_id: Option<u32>, x: f64, y: f64) -> bool {
     let Some(wid) = window_id else {
         return false;
@@ -518,11 +601,17 @@ async fn pixel_focus_landed(pid: i32, window_id: Option<u32>, x: f64, y: f64) ->
 /// Whether `[x, y, width, height]` (screen coordinates, top-left origin)
 /// contains the point. A degenerate rect never contains anything, so an app
 /// reporting a zero-sized focused element escalates rather than false-confirms.
+///
+/// 左上を原点とする画面座標の矩形（x、y、幅、高さ）が、指定点を含むかを判定する。
+/// 面積のない矩形にはどの点も含まれない。
+/// アプリがフォーカス中の要素を大きさゼロとして返しても、フォーカスの移動を成功扱いしない。
 fn point_within_rect([rx, ry, rw, rh]: [f64; 4], x: f64, y: f64) -> bool {
     rw > 0.0 && rh > 0.0 && x >= rx && x < rx + rw && y >= ry && y < ry + rh
 }
 
 /// Thread-safe per-pid zoom context registry.
+///
+/// PID 別のズーム情報を複数スレッドから扱うレジストリ。
 pub struct ZoomRegistry {
     inner: std::sync::Mutex<HashMap<i32, ZoomContext>>,
 }
@@ -560,6 +649,16 @@ impl ZoomRegistry {
 /// registry. A pid-only key leaked the ratio recorded while snapshotting
 /// window A into pixel clicks aimed at window B of the same pid, sending them
 /// off-target (issue #2237).
+///
+/// max_image_dimension による縮小の倍率を、PID と window_id の組ごとに記録する。
+///
+/// ratio は元の寸法を縮小後の寸法で割った値。
+/// 縮小画像上の座標に掛けると、元のウィンドウ内のネイティブピクセル座標に戻る。
+/// Swift の ImageResizeRegistry と同じ計算。
+///
+/// 要素キャッシュや要素トークンのレジストリと同じく、キーをウィンドウ単位にする。
+/// 以前は PID だけをキーにしたため、ウィンドウ A の取得時に保存した倍率が
+/// 同一プロセスのウィンドウ B のクリックにも使われ、対象からずれていた（#2237）。
 pub struct ResizeRegistry {
     inner: std::sync::Mutex<HashMap<(i32, u32), f64>>,
 }
@@ -578,11 +677,15 @@ impl ResizeRegistry {
     }
 
     /// Record that (pid, window_id)'s screenshot was downscaled by `ratio`.
+    ///
+    /// 指定の PID と window_id のスクリーンショットに適用した縮小倍率 ratio を記録する。
     pub fn set_ratio(&self, pid: i32, window_id: u32, ratio: f64) {
         self.inner.lock().unwrap().insert((pid, window_id), ratio);
     }
 
     /// Remove the ratio entry for one window (no active downscale).
+    ///
+    /// そのウィンドウでは縮小していないため、倍率の記録を消す。
     pub fn clear_ratio(&self, pid: i32, window_id: u32) {
         self.inner.lock().unwrap().remove(&(pid, window_id));
     }
@@ -594,6 +697,13 @@ impl ResizeRegistry {
     /// window-less caller can never inherit some other window's scale. That
     /// preserves today's behaviour for the single-window case without guessing
     /// across windows.
+    ///
+    /// ウィンドウの縮小倍率を返す。
+    /// 縮小していなければ None。
+    ///
+    /// window_id が None なら、画面全体を扱う従来の呼び出しとして処理する。
+    /// 指定 PID について記録したすべてのウィンドウの倍率が一致したときだけ値を返す。
+    /// 単一ウィンドウの場合は従来どおりで、複数ある場合にも別のウィンドウの倍率を推測で流用しない。
     pub fn ratio(&self, pid: i32, window_id: Option<u32>) -> Option<f64> {
         let inner = self.inner.lock().unwrap();
         match window_id {
@@ -614,10 +724,17 @@ impl ResizeRegistry {
 }
 
 /// Runtime-mutable driver configuration persisted across calls within a session.
+///
+/// 実行中に変更でき、同じセッション内の呼び出し間で値を保持するドライバー設定。
 pub struct DriverConfig {
     /// Max screenshot dimension (0 = no limit). Applied during screenshot/zoom.
     /// Default 1568 matches Swift's `CuaDriverConfig.defaultMaxImageDimension` —
     /// the long edge is downscaled to this before encoding.
+    ///
+    /// スクリーンショットの最大寸法。
+    /// 0 は無制限。
+    /// 画面のキャプチャやズーム時にはエンコード前に長辺をこの寸法に縮小する。
+    /// 既定値の 1568 は Swift の CuaDriverConfig.defaultMaxImageDimension と同じ。
     pub max_image_dimension: u32,
 }
 
@@ -630,6 +747,8 @@ impl Default for DriverConfig {
 }
 
 /// Path to the persistent JSON config file shared by the CLI and MCP session.
+///
+/// CLI と MCP セッションが共通で使う、永続化用の JSON 設定ファイルのパス。
 pub fn config_file_path() -> std::path::PathBuf {
     let home = std::env::var("HOME").unwrap_or_default();
     std::path::PathBuf::from(format!("{home}/.cua-driver/config.json"))
@@ -639,19 +758,28 @@ pub fn config_file_path() -> std::path::PathBuf {
 /// defaults for any missing or unrecognised keys.  Called at MCP startup so
 /// that `qwen-cua-driver config set capture_mode vision` (CLI) carries over into
 /// the next MCP session without requiring a per-call `set_config`.
+///
+/// ~/.cua-driver/config.json から DriverConfig を読み込み、
+/// 指定がない、または認識できないキーには既定値を使う。
+/// MCP の起動時に読み込むので、CLI で qwen-cua-driver config set capture_mode vision を
+/// 実行すると、呼び出しごとに set_config し直さず次の MCP セッションに設定を引き継げる。
 pub fn load_driver_config() -> DriverConfig {
     let mut cfg = DriverConfig::default();
     let path = config_file_path();
     let text = match std::fs::read_to_string(&path) {
         Ok(t) => t,
         Err(_) => return cfg, // no file yet — use defaults
+                              // ファイルがまだない場合は既定値を使う。
     };
     let json: serde_json::Value = match serde_json::from_str(&text) {
         Ok(v) => v,
         Err(_) => return cfg, // malformed file — use defaults
+                              // ファイルの形式が不正なら既定値を使う。
     };
     // `capture_mode` is per-call now; old on-disk `capture_mode` and
     // `capture_scope` keys are intentionally inert.
+    // 現在の capture_mode は呼び出しごとに指定する。
+    // 旧設定ファイルに残った capture_mode と capture_scope は意図的に読み取らない。
     if let Some(v) = json.get("max_image_dimension").and_then(|v| v.as_u64()) {
         if let Ok(v32) = u32::try_from(v) {
             cfg.max_image_dimension = v32;
@@ -663,6 +791,9 @@ pub fn load_driver_config() -> DriverConfig {
 /// Convert native pixels from `get_desktop_state` into the logical point space
 /// used by CoreGraphics input APIs. Retina scaled modes cannot rely on the
 /// nominal backing factor alone, so derive the ratio from the actual PNG.
+///
+/// get_desktop_state のネイティブピクセル座標を、CoreGraphics の入力 API が使う論理ポイントに変換する。
+/// Retina のスケーリング表示では公称のバッキング倍率だけに頼れないため、実際の PNG から比率を求める。
 pub async fn desktop_screenshot_point(x: f64, y: f64) -> (f64, f64) {
     if cua_driver_core::tool::computer_use_native_dispatch() {
         return (x, y);
@@ -686,6 +817,10 @@ pub async fn desktop_screenshot_point(x: f64, y: f64) -> (f64, f64) {
 /// Persist a single key/value pair to `~/.cua-driver/config.json`.
 /// Merges with any existing file contents so other keys are preserved.
 /// Returns `Err` if the directory cannot be created or the file cannot be written.
+///
+/// ~/.cua-driver/config.json にキーと値を 1 組保存する。
+/// 既存の内容に統合して、ほかのキーの値を保つ。
+/// ディレクトリを作成できない、またはファイルを書き込めない場合は Err を返す。
 pub fn write_driver_config_key(key: &str, value: &serde_json::Value) -> Result<(), String> {
     let path = config_file_path();
     let mut json: serde_json::Value = path
@@ -713,6 +848,17 @@ pub fn write_driver_config_key(key: &str, value: &serde_json::Value) -> Result<(
 /// gets an in-memory, non-persisted override keyed by its `_session_id`; the
 /// anonymous session (CLI / one-shot `call`) still writes the shared global +
 /// disk. `None` fields mean "fall through to the global layer".
+///
+/// グローバルに保存した DriverConfig より優先して使う、セッション別の設定。
+///
+/// qwen-cua-driver デーモンは全セッションで一つのプロセスを共有する。
+/// 各 qwen-cua-driver mcp プロキシがそこに接続し、同じ ToolState を使う。
+/// DriverConfig は全セッションで共有されディスクにも保存されるので、
+/// セッションを区別しないと、セッション A の set_config capture_mode=vision が
+/// セッション B の値を上書きし、全員が使うディスク上の既定値まで変えてしまう。
+/// そこで名前付き MCP セッションの変更は _session_id ごとにメモリに保持してディスクに
+/// 書かず、匿名セッション（CLI や単発の call）は従来どおり共有設定とディスクに書く。
+/// 個々のフィールドが None ならグローバルな設定を使う。
 #[derive(Clone, Default)]
 pub struct ConfigOverrides {
     pub max_image_dimension: Option<u32>,
@@ -720,6 +866,9 @@ pub struct ConfigOverrides {
 
 /// Thread-safe map of `session_id` → `ConfigOverrides`, mirroring
 /// `CursorRegistry`'s registry shape. Cleared per session on `session_end`.
+///
+/// session_id をキーに ConfigOverrides を保持する、スレッドセーフなマップ。
+/// CursorRegistry と同じ構成をとり、session_end の際に対象セッションの項目を消す。
 pub struct SessionConfigRegistry {
     inner: std::sync::Mutex<HashMap<String, ConfigOverrides>>,
 }
@@ -733,6 +882,10 @@ impl SessionConfigRegistry {
 
     /// Merge `delta` into `session`'s overrides (only the `Some` fields of
     /// `delta` overwrite; existing overrides for unset fields are preserved).
+    ///
+    /// セッションの設定に delta を反映する。
+    /// delta のうち Some のフィールドだけが既存値を上書きし、
+    /// 未指定のフィールドに対する以前の設定は保持する。
     pub fn set(&self, session: &str, delta: ConfigOverrides) {
         // Write-boundary resurrection guard: keyed by session_id, so an
         // in-flight set_config that lands AFTER session_end (passed the dispatch
@@ -740,6 +893,12 @@ impl SessionConfigRegistry {
         // overrides) must NOT re-create the entry — it would be invisible and
         // never reaped again. `fire_session_end` marks ENDED_SESSIONS *before*
         // running the config-clear hook, so this check is authoritative.
+        // 書き込み時に終了済みセッションの項目が復活することを防ぐ。
+        // ディスパッチ時の判定を通った set_config が実行中のままプロキシが
+        // 終了し、後始末のフックで設定が消去された場合がある。
+        // その後に書き込みが届いても、再度削除する機会のない項目を作り直してはならない。
+        // fire_session_end は設定消去のフックを呼ぶ前に ENDED_SESSIONS に
+        // 記録するため、ここで終了状態を判断できる。
         if cua_driver_core::session::is_session_ended(session) {
             return;
         }
@@ -753,6 +912,10 @@ impl SessionConfigRegistry {
     /// Resolve the effective `max_image_dimension` for `session`, layering its
     /// override over the global `DriverConfig`. `session = None` (anonymous)
     /// returns the global value verbatim.
+    ///
+    /// この session に適用する max_image_dimension を返す。
+    /// セッションの設定があればグローバルな DriverConfig より優先する。
+    /// 匿名セッションを示す None の場合はグローバルな値をそのまま使う。
     pub fn effective_max_image_dimension(
         &self,
         session: Option<&str>,
@@ -767,6 +930,10 @@ impl SessionConfigRegistry {
 
     /// Drop `session`'s overrides. No-op for an unknown id (so `session_end`
     /// for an anonymous / never-set session is harmless).
+    ///
+    /// セッションの個別設定を取り除く。
+    /// 未知の ID は何もしないので、匿名セッションや一度も
+    /// 設定しなかったセッションの session_end からも呼べる。
     pub fn clear(&self, session: &str) {
         self.inner.lock().unwrap().remove(session);
     }
@@ -779,6 +946,8 @@ impl Default for SessionConfigRegistry {
 }
 
 /// Shared state passed to all tools.
+///
+/// 全ツールに渡す共有状態。
 pub struct ToolState {
     pub element_cache: Arc<ElementCache>,
     pub cursor_registry: Arc<CursorRegistry>,
@@ -790,23 +959,42 @@ pub struct ToolState {
     watcher_started: std::sync::atomic::AtomicBool,
     /// Global, disk-persisted config — the base layer and the only one the
     /// anonymous session / CLI writes.
+    ///
+    /// ディスクに保存するグローバル設定。
+    /// 個別設定の基準になり、匿名セッションと CLI が書き込むのはこの設定だけ。
     pub config: Arc<std::sync::RwLock<DriverConfig>>,
     /// Per-MCP-session in-memory config overrides layered over `config`.
+    ///
+    /// config より優先する、MCP セッションごとのメモリ上の設定。
     pub session_config: Arc<SessionConfigRegistry>,
     /// Open CDP connections, one per port, reused across `insert_text` /
     /// `type_keystrokes` calls instead of reconnecting fresh every time —
     /// see `CdpSessionCache` for why (Chrome's "allow remote debugging"
     /// popup fires on every new connection, not once per session).
+    ///
+    /// 開いている CDP 接続をポートごとに一つ保持し、insert_text
+    /// や type_keystrokes の呼び出しごとに接続し直さず再利用する。
+    /// Chrome のリモートデバッグ許可ダイアログはセッション単位ではなく接続を新しくするたびに表示されるため。
+    /// CdpSessionCache の説明を参照。
     pub cdp_sessions: Arc<crate::browser::CdpSessionCache>,
     /// Whether the runtime owner installed the AppKit main-thread cursor
     /// overlay facility. Imported SDK runtimes deliberately leave this false;
     /// explicit cursor-overlay methods must refuse instead of reporting a
     /// successful no-op.
+    ///
+    /// ランタイムの所有者が AppKit のメインスレッドでカーソルオーバーレイを使えるようにしたかを示す。
+    /// SDK として組み込んだランタイムでは意図的に false にする。
+    /// オーバーレイを明示的に使うメソッドは、何もせず成功を返すのではなく利用不能と返す必要がある。
     pub cursor_overlay_available: bool,
     /// Direct and embedded hosts own TCC request UX. Their runtime may inspect
     /// permission state but must not raise Cua-owned prompts.
+    ///
+    /// 直接実行するホストや組み込みホストでは、TCC の許可を求める UI はホストが担当する。
+    /// ランタイムから状態を確認することはできるが、Cua 自身の許可ダイアログは表示しない。
     pub host_owns_permission_ux: bool,
     /// Advisory host identity for permission diagnostics only.
+    ///
+    /// 権限の診断で参考情報として使うホストの識別情報。
     pub host_bundle_id: Option<String>,
 }
 
@@ -838,6 +1026,8 @@ impl ToolState {
             watcher_started: std::sync::atomic::AtomicBool::new(false),
             // Load persisted config from ~/.cua-driver/config.json so that
             // `qwen-cua-driver config set` changes carry over into MCP sessions.
+            // ~/.cua-driver/config.json の保存済み設定を読み込み、
+            // qwen-cua-driver config set による変更を MCP セッションにも反映する。
             config: Arc::new(std::sync::RwLock::new(load_driver_config())),
             session_config: Arc::new(SessionConfigRegistry::new()),
             cdp_sessions: Arc::new(crate::browser::CdpSessionCache::new()),
@@ -899,6 +1089,8 @@ impl ToolState {
                     .collect::<Vec<_>>();
                 // A live dialog can change compositor layers when activated.
                 // Discovery filters must not turn that into a closed target.
+                // 開いたままのダイアログでも、アクティブになるとコンポジター上のレイヤーが変わることがある。
+                // 検出フィルターの対象から外れただけで、閉じたと判断してはならない。
                 let windows = crate::windows::all_windows_any_layer();
                 for (pid, window_id) in targets {
                     let process_alive = unsafe { libc::kill(pid, 0) } == 0
@@ -949,6 +1141,11 @@ pub(crate) fn cursor_overlay_unavailable() -> cua_driver_core::protocol::ToolRes
 /// regular `screenshot` tool for the Claude Code computer-use compat
 /// variant — same name, stricter args, window-scoped JPEG @ 85% + a text
 /// note telling the caller to use pixel-addressed tools.
+///
+/// macOS の全ツールをレジストリに登録する。
+/// compat=true なら、通常の screenshot ツールを同名の Claude Code computer-use 互換版に入れ替える。
+/// 互換版は引数の制約が厳しく、指定したウィンドウを品質 85% の JPEG で
+/// 返し、ピクセル指定のツールを使うよう案内文を添える。
 pub fn register_all(
     registry: &mut ToolRegistry,
     compat: bool,
@@ -1018,6 +1215,9 @@ pub fn register_all(
     // Drop a disconnecting session's config overrides + owned cursor on
     // `session_end`. The daemon fans the session id out to this hook;
     // recording ownership is handled separately on the core RecordingSession.
+    // 切断したセッションの個別設定と所有するカーソルは session_end で取り除く。
+    // デーモンからこのフックにはセッション ID が渡される。
+    // 録画の所有関係はコアの RecordingSession で別に扱う。
     {
         let session_config = state.session_config.clone();
         let cursor_registry = state.cursor_registry.clone();
@@ -1034,6 +1234,11 @@ pub fn register_all(
                 // session's cursor. Both paths guard "default" so the anonymous /
                 // one-shot cursor survives. Anonymous sessions that never created a
                 // cursor are a harmless no-op.
+                // セッション専用のエージェントカーソル。
+                // 呼び出し元が cursor_id を明示しなければ session_id がカーソルキーになる。
+                // ここで削除するとメタデータのレジストリから消え、オーバーレイもそのカーソルの描画を止める。
+                // どちらも "default" を保護し、匿名または単発実行のカーソルは保持する。
+                // カーソルを一度も作らなかった匿名セッションでは何も起きない。
                 cursor_registry.remove(session_id);
                 crate::cursor::overlay::remove_cursor(session_id.to_owned());
             });
@@ -1123,6 +1328,14 @@ pub fn register_all(
     // `compat` no longer gates a tool swap here — the flag's live purpose is to
     // register the MCP server under the `cua-computer-use` name, which is what
     // triggers Claude Code's computer-use beta-tool injection (see cli.rs).
+    // 単独の screenshot ツールは #1692 で削除された。
+    // Claude Code の computer-use 互換処理でピクセル位置を判断する画像は、
+    // ウィンドウなら get_window_state、画面全体なら get_desktop_state から取得する。
+    // get_window_state はモードにかかわらずツリーと画像をともに
+    // 返し、従来の capture_mode は非推奨で指定は無視する。
+    // 現在の compat はツールの入れ替えに使わず、MCP サーバーを
+    // cua-computer-use という名前で登録するために使う。
+    // Claude Code はその名前で computer-use のベータツールを追加する（cli.rs を参照）。
     let _ = compat;
     registry.register(Box::new(get_screen_size::GetScreenSizeTool));
     registry.register(Box::new(get_desktop_state::GetDesktopStateTool));
@@ -1149,6 +1362,10 @@ pub fn register_all(
     // schema_version="1" contract aimed at downstream consumers who must
     // not have to know qwen-cua-driver internals. Provider is platform-specific; tool plumbing is in
     // `cua_driver_core::health_report`.
+    // health_report は一度の呼び出しで一連の診断を行う。
+    // schema_version が "1" の安定した仕様により、利用側は qwen-cua-driver の内部を知らずに使える。
+    // 診断を実行するプロバイダーはプラットフォームごとに用意し、
+    // ツール共通の処理は cua_driver_core::health_report が担う。
     registry.register(Box::new(
         cua_driver_core::health_report::HealthReportTool::new(Arc::new(
             health_report::MacosHealthProvider,
@@ -1169,10 +1386,18 @@ pub fn register_all(
     // ToolRegistry.swift (`type_text_chars` not in `handlers`) and the
     // platform-windows::build_registry which uses the same convention.
     // Touch the struct so it stays in this crate for the alias resolver.
+    // type_text_chars は意図的に登録しない。
+    // Swift と同じく、非推奨の type_text の別名として
+    // mcp-server の ToolRegistry::invoke が実行時に解決する。
+    // 登録しないため tools/list にも現れず、Swift の ToolRegistry.swift
+    // の handlers に含めない方式や Windows の build_registry と一致する。
+    // 別名の解決に使えるよう、このクレートには構造体への参照を残す。
     let _: &type_text_chars::TypeTextCharsTool =
         &type_text_chars::TypeTextCharsTool::new(state.clone());
     // Cross-platform `page` tool definition lives in mcp-server; macOS plugs in
     // its Apple-Events / CDP / AX-tree backend here.
+    // プラットフォーム共通の page ツール定義は mcp-server にあり、
+    // ここでは macOS 用に Apple Events、CDP、AX ツリーを使うバックエンドを組み込む。
     registry.register(Box::new(cua_driver_core::page::PageTool::new(Arc::new(
         page::MacOsPageBackend::new(state.clone()),
     ))));
@@ -1185,6 +1410,7 @@ pub fn register_all(
     );
     cua_driver_core::browser::register_browser_tools(&browser_engine, registry);
     // Recording / replay + session-lifecycle tools are platform-independent.
+    // 録画・再生とセッションのライフサイクルを扱うツールはプラットフォームに依存しない。
     registry.register_recording_tools();
     registry.register_session_tools();
 }
@@ -1205,6 +1431,10 @@ mod session_config_guard_tests {
         // THE FIX (config side): an ended session id keys the overrides map, so
         // an in-flight set_config after session_end must not re-create the entry
         // the reaper's clear hook removed. effective then falls back to global.
+        // 設定側の回帰テスト。
+        // 個別設定のキーはセッション ID なので、session_end の後に処理中の
+        // set_config が到着しても、終了フックで消した項目を作り直してはならない。
+        // その後の有効値はグローバルな値に戻る。
         let reg = SessionConfigRegistry::new();
         let global = DriverConfig::default();
         let sid = "wb-config-ended-Q9R8S7";
@@ -1238,6 +1468,10 @@ mod resize_registry_tests {
     /// Issue #2237: the registry was keyed by pid alone, so the downscale
     /// ratio recorded while snapshotting one window was applied to pixel
     /// clicks aimed at another window of the same app.
+    ///
+    /// #2237 の回帰テスト。
+    /// レジストリが PID だけをキーにしていたため、あるウィンドウの取得時に記録した
+    /// 縮小倍率が、同じアプリの別のウィンドウのピクセル指定クリックに適用されていた。
     #[test]
     fn resize_ratio_is_keyed_per_window() {
         let reg = ResizeRegistry::new();
@@ -1279,6 +1513,9 @@ mod resize_registry_tests {
 
     /// Screen-scope callers pass no window_id. One window (the common case)
     /// keeps working; disagreeing windows refuse to guess.
+    ///
+    /// 画面全体を対象とする呼び出しには window_id がない。
+    /// 一般的な単一ウィンドウでは倍率を返し、複数のウィンドウで倍率が食い違ったら推測しない。
     #[test]
     fn screen_scope_lookup_only_answers_when_windows_agree() {
         let reg = ResizeRegistry::new();
@@ -1338,6 +1575,10 @@ mod cursor_overlay_facility_tests {
 // macOS cursor sampler (CoreGraphics), so the start-guard test runs here in
 // platform-macos where build.rs links the frameworks — the core crate's test
 // binary has no CoreGraphics linkage.
+// RecordingSession は cua-driver-core にあるが、その start() は
+// CoreGraphics を使う macOS のカーソルサンプラーを呼ぶ。
+// このため開始前の判定を検証するテストは、build.rs でフレームワークをリンクする platform-macos に置く。
+// コアクレートのテストバイナリは CoreGraphics をリンクしない。
 #[cfg(test)]
 mod pixel_focus_readback_tests {
     use super::point_within_rect;
@@ -1357,6 +1598,9 @@ mod pixel_focus_readback_tests {
         // The WhatsApp case: the click targeted the composer but focus stayed on
         // the transcript above it, so the clicked point is not inside the
         // focused element's rect and the caller must escalate.
+        // WhatsApp で起きた例。
+        // メッセージ入力欄をクリックしても、その上の会話履歴にフォーカスが残っていた。
+        // クリック位置はフォーカス中の要素の矩形に含まれないため、呼び出し元は次の方法に切り替える必要がある。
         let transcript = [100.0, 100.0, 640.0, 690.0];
         assert!(!point_within_rect(transcript, 220.0, 812.0));
     }
@@ -1385,6 +1629,10 @@ mod recording_start_guard_tests {
         // THE FIX (recording side): an in-flight start_recording owned by a
         // session that already ended would leak an ffmpeg/SCStream process owned
         // by a dead session that is never reaped. start() must refuse.
+        // 録画側の回帰テスト。
+        // 終了したセッションを所有者とする start_recording が処理中だった場合、
+        // そのまま録画を始めると回収されない ffmpeg プロセスや SCStream が残る。
+        // start() はこの要求を拒否する。
         let rec = RecordingSession::new();
         let sid = "wb-recording-ended-W4X5Y6";
         fire_session_end(sid);
@@ -1406,6 +1654,7 @@ mod recording_start_guard_tests {
         assert!(!cua_driver_core::session::is_session_ended(sid));
         let dir = std::env::temp_dir().join("wb-rec-live");
         // record_video=false avoids spawning ffmpeg in the test.
+        // テストで ffmpeg を起動しないよう、record_video を false にする。
         let ok = rec.start(dir.to_str().unwrap(), false, Some(sid));
         assert!(ok.is_ok(), "start for a live session owner must succeed");
         assert!(rec.current_state().enabled);
@@ -1415,6 +1664,7 @@ mod recording_start_guard_tests {
     #[test]
     fn start_succeeds_for_anonymous_owner() {
         // owner = None (CLI one-shot / legacy shim) is never gated.
+        // owner が None の場合（CLI の単発呼び出しや旧来の互換処理）は、セッション終了の判定で開始を止めない。
         let rec = RecordingSession::new();
         let dir = std::env::temp_dir().join("wb-rec-anon");
         let ok = rec.start(dir.to_str().unwrap(), false, None);

@@ -3,18 +3,23 @@ package com.alibaba.qwen.code.managedagent;
 import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.JdbcTemplate;
 
-/** InnoDB lock-wait and deadlock observations shared by the MySQL witnesses (#13800). */
+/** InnoDB lock-wait and deadlock observations shared by the MySQL witnesses (#13800).
+ * MySQL を用いた各検証で共用する InnoDB のロック待機とデッドロックの観測（#13800）。
+ */
 public final class MySqlLockProbe {
     /**
      * INNODB_TRX is refreshed at most every ~100 ms, so a poll faster than
      * that only re-reads the same snapshot.
+     *
+     * INNODB_TRX の更新は最短でも約 100 ミリ秒間隔で、それより頻繁にポーリングしても同じ
+     * スナップショットを再読するだけである。
      */
     private static final long POLL_MILLIS = 150;
     private static final int POLL_ATTEMPTS = 60;
 
     private MySqlLockProbe() { }
 
-    /** Transactions of {@code schema} currently in LOCK WAIT. */
+    /** Transactions of {@code schema} currently in LOCK WAIT. （指定の schema で現在 LOCK WAIT にあるトランザクション。） */
     public static int lockWaits(JdbcTemplate jdbc, String schema) {
         Integer waits = jdbc.queryForObject("SELECT COUNT(*) FROM information_schema.INNODB_TRX t"
                 + " JOIN information_schema.PROCESSLIST p ON p.ID = t.trx_mysql_thread_id"
@@ -22,7 +27,9 @@ public final class MySqlLockProbe {
         return waits == null ? 0 : waits;
     }
 
-    /** Capture before releasing test holders so a failed witness retains its lock graph. */
+    /** Capture before releasing test holders so a failed witness retains its lock graph.
+     * 検証失敗時にもロックの関係を残すため、テストが保持するロックを解放する前に採取する。
+     */
     public static String describeLockWaits(JdbcTemplate jdbc, String schema) {
         try {
             return "InnoDB lock waits for " + schema + ": " + jdbc.queryForList(
@@ -53,7 +60,9 @@ public final class MySqlLockProbe {
         }
     }
 
-    /** Waits up to ~9 s until at least {@code expected} transactions of {@code schema} queue. */
+    /** Waits up to ~9 s until at least {@code expected} transactions of {@code schema} queue.
+     * schema で少なくとも expected 件のトランザクションが待機するまで、最大約 9 秒待つ。
+     */
     public static void awaitLockWaits(JdbcTemplate jdbc, String schema, int expected, String what)
             throws InterruptedException {
         for (int attempt = 0; attempt < POLL_ATTEMPTS; attempt++) {
@@ -65,13 +74,15 @@ public final class MySqlLockProbe {
         throw new AssertionError("Timed out waiting for " + what + " to queue");
     }
 
-    /** The server-wide InnoDB deadlock count. */
+    /** The server-wide InnoDB deadlock count. （InnoDB のサーバー全体のデッドロック件数。） */
     public static long innodbDeadlocks(JdbcTemplate jdbc) {
         Long value = jdbc.query("SHOW GLOBAL STATUS LIKE 'Innodb_deadlocks'",
                 result -> result.next() ? result.getLong(2) : null);
         if (value == null) {
             // MySQL 8.4 has no Innodb_deadlocks status variable; its InnoDB
             // metrics count the same events.
+            // MySQL 8.4 にはステータス変数 Innodb_deadlocks がない。同じイベント数は InnoDB のメトリクスで
+            // 取得できる。
             value = jdbc.query("SELECT `count` FROM information_schema.INNODB_METRICS"
                             + " WHERE name = 'lock_deadlocks'",
                     result -> result.next() ? result.getLong(1) : null);

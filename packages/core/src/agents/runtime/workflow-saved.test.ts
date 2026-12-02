@@ -42,6 +42,9 @@ import {
  * A Config whose `.storage` points at `projectDir`. The user scope
  * (`~/.qwen`) is sandboxed via QWEN_HOME in beforeEach, so tests never touch
  * the real home directory.
+ *
+ * 日本語
+ * .storage が projectDir を指す Config です。beforeEach で QWEN_HOME を設定してユーザースコープ（~/.qwen）を隔離するため、テストは実際のホームディレクトリに触れません。
  */
 function fakeConfig(projectDir: string): Config {
   return { storage: new Storage(projectDir) } as unknown as Config;
@@ -94,7 +97,7 @@ describe('workflow-saved', () => {
     expectRefused(ref, config(), error);
   const listedNames = async () =>
     (await listSavedWorkflows(config())).map((e) => e.name);
-  /** Saves `script` as `name`, in the project scope unless `opts` say otherwise. */
+  /** Saves `script` as `name`, in the project scope unless `opts` say otherwise. （script を name で保存します。opts で指定しない限り、プロジェクトスコープに保存します。） */
   const save = (
     name: string,
     script: string,
@@ -108,6 +111,10 @@ describe('workflow-saved', () => {
     prevQwenHome = process.env['QWEN_HOME'];
     // Storage.getGlobalQwenDir() reads QWEN_HOME, else ~/.qwen. Point it at
     // `<userHome>/.qwen` so the user scope is sandboxed.
+    //
+    // 日本語
+    // Storage.getGlobalQwenDir() は QWEN_HOME を読み、未設定なら ~/.qwen を使います。
+    // テスト用の <userHome>/.qwen を指すように設定し、ユーザースコープを隔離します。
     process.env['QWEN_HOME'] = path.join(userHome, '.qwen');
   });
 
@@ -123,8 +130,8 @@ describe('workflow-saved', () => {
       ['deep-research', true],
       ['audit2', true],
       ['a', true],
-      ['Deep-Research', false], // upper-case
-      ['1abc', false], // leading digit
+      ['Deep-Research', false], // upper-case（大文字を含みます。）
+      ['1abc', false], // leading digit（数字から始まります。）
       ['has space', false],
       ['has.dot', false],
       ['has/slash', false],
@@ -195,6 +202,10 @@ describe('workflow-saved', () => {
 
     // Security (#2): a scriptPath resolving outside the saved-workflow dirs is
     // refused, even when the file exists.
+    //
+    // 日本語
+    // セキュリティの指摘 2。保存済みワークフローのディレクトリ外に解決される scriptPath は
+    // ファイルが存在していても拒否します。
     it('refuses a scriptPath outside the saved-workflow directories', async () => {
       const outside = path.join(projectDir, 'evil.js');
       await put(outside, `return 'pwned';`);
@@ -235,6 +246,9 @@ describe('workflow-saved', () => {
     it('refuses a sibling of the generated root (no prefix match)', async () => {
       // `<runs>/generated-evil/x.js` shares the string prefix `generated`
       // with the root but is not inside it.
+      //
+      // 日本語
+      // 文字列の先頭がルートと一致しても、そのルート内にあることにはなりません。
       const sibling = path.join(`${generatedDir}-evil`, 'x.js');
       await put(sibling, `return 'pwned';`);
       const attempt = resolveRef({ scriptPath: sibling });
@@ -243,6 +257,10 @@ describe('workflow-saved', () => {
       );
       // The refusal names every root it checked — the generated one lives in
       // the runtime dir, which no debugger would guess from the path alone.
+      //
+      // 日本語
+      // 拒否のメッセージには検査した全てのルートを示します。生成用のルートは
+      // ランタイムディレクトリ内にあり、入力パスだけでは調査時に推測できません。
       await expect(attempt).rejects.toThrow(generatedDir);
     });
 
@@ -265,6 +283,10 @@ describe('workflow-saved', () => {
         await expect(attempt).rejects.toThrow(OUTSIDE_ROOTS);
         // The refused root stays visible in the message: a checked-list it
         // is silently absent from reads as if the loader never considered it.
+        //
+        // 日本語
+        // 拒否したルートもメッセージに残します。検査したルートの一覧から消えると、
+        // ローダーがそのルートを一度も考慮しなかったように見えます。
         await expect(attempt).rejects.toThrow(
           `(checked: ${projectWorkflows()}, ${Storage.getUserWorkflowsDir()}; refused symlinked root: ${generatedDir})`,
         );
@@ -276,6 +298,10 @@ describe('workflow-saved', () => {
       const sessionId = 'wf-contract';
       // Mirror Config at session start: publish the storage project dir
       // under the session id, then read back what a subprocess is handed.
+      //
+      // 日本語
+      // セッション開始時の Config と同様に、セッション ID にひも付けてストレージのプロジェクトディレクトリを公開し、
+      // サブプロセスに渡す値を読み戻します。
       registerSessionProjectDir(
         sessionId,
         new Storage(projectDir).getProjectDir(),
@@ -287,6 +313,10 @@ describe('workflow-saved', () => {
         expect(env['QWEN_CODE_PROJECT_DIR']).toBeDefined();
         // Literal path segments on purpose: this test must fail if EITHER
         // half of the contract moves — the env export or the loader root.
+        //
+        // 日本語
+        // パスの各部分には意図的にリテラル値を使います。
+        // 環境変数での公開かローダーのルートのどちらかが変われば、テストは失敗する必要があります。
         const p = path.join(
           env['QWEN_CODE_PROJECT_DIR'],
           'workflows',
@@ -304,6 +334,9 @@ describe('workflow-saved', () => {
   });
 
   // Security (#2): the string-name form must not escape the saved dirs.
+  //
+  // 日本語
+  // セキュリティの指摘 2。文字列の名前で指定する場合も、保存用ディレクトリの外を参照できないことを確認します。
   describe('resolveSavedWorkflowScript — name traversal', () => {
     it('rejects a traversal name before any path join', async () => {
       await refused('../../outside', /Invalid workflow name|lower-case/);
@@ -323,12 +356,15 @@ describe('workflow-saved', () => {
       const list = await listSavedWorkflows(config());
       expect(list.map((e) => e.name)).toEqual(['alpha', 'shared', 'zeta']);
       const shared = list.find((e) => e.name === 'shared')!;
-      expect(shared.source).toBe('project'); // project shadows user
+      expect(shared.source).toBe('project'); // project shadows user（プロジェクト側の定義がユーザー側の定義より優先されます。）
     });
 
     it('skips files whose stem is not a legal workflow name', async () => {
       await writeWorkflow(projectWorkflows(), 'good-one', `return 1;`);
       // Illegal stem (leading digit): skipped.
+      //
+      // 日本語
+      // ファイル名の拡張子を除いた部分が数字から始まり無効なので、検出時に飛ばします。
       await writeWorkflow(projectWorkflows(), '9bad', `return 1;`);
       expect(await listedNames()).toEqual(['good-one']);
     });
@@ -340,6 +376,10 @@ describe('workflow-saved', () => {
     // Security (#4): a symlinked `<name>.js` could point at an arbitrary file
     // (e.g. credentials); discovery must skip it so it never reaches the
     // snapshot `script` field / telemetry.
+    //
+    // 日本語
+    // セキュリティの指摘 4。ワークフローのファイルを指すシンボリックリンクは検出対象から除きます。
+    // リンク先の内容がスナップショットの script フィールドやテレメトリに出ないようにするためです。
     it('skips symlinked entries', async () => {
       const dir = projectWorkflows();
       await fs.mkdir(dir, { recursive: true });
@@ -358,6 +398,9 @@ describe('workflow-saved', () => {
       if (result.status !== 'saved') throw new Error('expected saved');
       expect(await fs.readFile(result.path, 'utf8')).toBe('return 42;');
       // Round-trips through discovery as a /<name> candidate.
+      //
+      // 日本語
+      // 検出し直すと、/<name> の候補として読み戻せます。
       expect(await listedNames()).toContain('my-flow');
     });
 
@@ -389,6 +432,9 @@ describe('workflow-saved', () => {
       expect(result.status).toBe('exists');
       if (result.status !== 'exists') throw new Error('expected exists');
       // Original is untouched.
+      //
+      // 日本語
+      // 元のファイルは変更されません。
       expect(await fs.readFile(result.path, 'utf8')).toBe('return "original";');
     });
 
@@ -407,6 +453,11 @@ describe('workflow-saved', () => {
   // only guarded symlinked *files*; a symlinked dir exposes regular files, and
   // `readWorkflowFileSecurely` realpaths the root, laundering the link into
   // the allowed boundary. Refuse for discovery, read, and save.
+  //
+  // 日本語
+  // セキュリティレビュー第 3 ラウンド（r3451228756）。保存済みワークフローのルート自体が
+  // シンボリックリンクの場合、外部のリンク先を信頼境界にしてはいけません。
+  // 検出、読み取り、保存のいずれでも拒否します。
   describe('security — symlinked root workflow dir', () => {
     let external: string;
     let projectWorkflowsDir: string;
@@ -447,6 +498,9 @@ describe('workflow-saved', () => {
         /symlinked saved-workflow director/i,
       );
       // Nothing was written through the link.
+      //
+      // 日本語
+      // リンクを経由する書き込みは行っていません。
       await expect(
         fs.access(path.join(external, 'planted.js')),
       ).rejects.toThrow();
@@ -456,6 +510,12 @@ describe('workflow-saved', () => {
   // model its only route back into the run: resuming meant re-sending the
   // source. The copy lands in the generated root so the loader takes it back
   // by path — that round trip is the contract, not just the write.
+  //
+  // 日本語
+  // インラインの Workflow({script}) に対応するファイルがなかったため、
+  // 事後にモデルがその実行へ戻るには、ソースを再送する必要がありました。
+  // 生成用のルートにコピーを保存し、ローダーがパスから再び読み込めるようにします。
+  // 保存から同じ内容の読み戻しまでを検証します。
   describe('persistInlineWorkflowScript', () => {
     const RUN_ID = 'wf_0123456789abcdef';
     const generatedDir = () =>
@@ -472,6 +532,9 @@ describe('workflow-saved', () => {
       expect(written).toBe(path.join(inlineDir(), `${RUN_ID}.js`));
       await expect(fs.readFile(written!, 'utf8')).resolves.toBe(script);
       // The round trip: the loader's realpath boundary accepts it.
+      //
+      // 日本語
+      // 保存後の読み戻しです。ローダーが実パスの境界内にあると判定し、受理します。
       await expect(resolveRef({ scriptPath: written! })).resolves.toMatchObject(
         { script },
       );
@@ -495,6 +558,11 @@ describe('workflow-saved', () => {
     // The run id becomes a path segment, so it is checked before it is
     // joined — the same `wf_<hex>` gate the tool's resumeFromRunId and the
     // snapshot pruner apply.
+    //
+    // 日本語
+    // 実行 ID はパスの一要素になるため、結合前に検証します。
+    // ツールの resumeFromRunId とスナップショットの整理処理でも使う、
+    // wf_<hex> の規則と同じです。
     it.each(['..', '../../etc/evil', 'wf_../escape', 'wf_NOTHEX', 'run1'])(
       'refuses the run id %s',
       async (runId) => {
@@ -503,7 +571,7 @@ describe('workflow-saved', () => {
       },
     );
 
-    /** Links `link(generatedDir)` to an external dir; nothing may land there. */
+    /** Links `link(generatedDir)` to an external dir; nothing may land there. （外部ディレクトリへのシンボリックリンクを用意し、そこに何も書き込まれないことを確認します。） */
     const expectNoWriteThrough = (link: (generated: string) => string) =>
       withTempDir('wf-ext-', async (external) => {
         await symlinkDir(external, link(generatedDir()));
@@ -581,7 +649,7 @@ describe('workflow-saved — extension tier', () => {
 
   const auditScript = () => path.join(extensionRoot, 'workflows', 'audit.js');
 
-  /** Writes gcp's `audit` workflow; returns a config with gcp active. */
+  /** Writes gcp's `audit` workflow; returns a config with gcp active. （gcp の audit ワークフローを書き込み、gcp が有効な設定を返します。） */
   async function auditConfig(): Promise<Config> {
     await put(auditScript(), meta('audit'));
     return configWith(await loadGcp());
@@ -669,6 +737,10 @@ describe('workflow-saved — extension tier', () => {
     const workflows = await loadGcp();
     // Loaded but disabled: listed by getExtensions(), absent from
     // getActiveExtensions(). Only the active list may contribute.
+    //
+    // 日本語
+    // 読み込み済みでも無効なため、getExtensions() にはあり、
+    // getActiveExtensions() にはありません。候補を追加できるのは有効な一覧の項目だけです。
     const inactive = {
       storage: new Storage(projectDir),
       getExtensions: () => [{ name: 'gcp', isActive: false, workflows }],
@@ -695,6 +767,9 @@ describe('workflow-saved — extension tier', () => {
   // The extension directory is not a root: only discovered files are
   // readable, so a manifest pointing `workflows` at the extension root cannot
   // expose its `.env` settings or any other file beside the scripts.
+  //
+  // 日本語
+  // 拡張機能のディレクトリ全体は読み取りルートとして認めず、検出したスクリプトだけを読み取れます。
   it('refuses every other file in the extension, even with "workflows": "."', async () => {
     await put(path.join(extensionRoot, 'audit.js'), meta('audit'));
     await put(path.join(extensionRoot, '.env'), 'SECRET=1\n');
@@ -733,6 +808,10 @@ describe('workflow-saved — extension tier', () => {
       await expectRefused({ scriptPath }, config, OUTSIDE_ROOTS);
       // The name form reports the refusal too, rather than calling a listed
       // name missing.
+      //
+      // 日本語
+      // 名前で指定する場合も、候補に載っている名前を見つからないものとして扱わず、
+      // 拒否の理由を報告します。
       await expectRefused(
         'gcp:audit',
         config,

@@ -19,6 +19,7 @@ describe('themeCommand', () => {
 
   it('should return a dialog action to open the theme dialog', () => {
     // Ensure the command has an action to test.
+    // テスト対象のアクションがコマンドにあることを確認する。
     if (!themeCommand.action) {
       throw new Error('The theme command must have an action.');
     }
@@ -26,6 +27,7 @@ describe('themeCommand', () => {
     const result = themeCommand.action(mockContext, '');
 
     // Assert that the action returns the correct object to trigger the theme dialog.
+    // テーマダイアログを開くための正しいオブジェクトをアクションが返すことを検証する。
     expect(result).toEqual({
       type: 'dialog',
       dialog: 'theme',

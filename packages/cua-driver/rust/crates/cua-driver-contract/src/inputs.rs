@@ -5,6 +5,11 @@
 //!
 //! These types are transport-free. The contract generator derives JSON Schema
 //! from them, and live Rust handlers deserialize the same types before acting.
+//!
+//! 公開 Cua Driver SDK が受け付ける型付きの入力。
+//!
+//! これらの型は通信方式に依存しない。契約ジェネレーターはこの型から JSON Schema を
+//! 生成し、実行時の Rust ハンドラーも操作前に同じ型へデシリアライズする。
 
 use crate::{schema_settings, CursorThemeSelection};
 use schemars::{json_schema, JsonSchema, Schema, SchemaGenerator};
@@ -141,6 +146,8 @@ fn positive_integer_schema(_: &mut SchemaGenerator) -> Schema {
 fn observation_revision_schema(_: &mut SchemaGenerator) -> Schema {
     // Mirrors the live platform subschema so the portable projection stays a
     // provable subset of every runtime `get_window_state` schema.
+    // 各プラットフォームが実行時に使うサブスキーマに合わせ、共通入力が
+    // すべての `get_window_state` スキーマの部分集合であることを検証できるようにする。
     json_schema!({
         "type": "object",
         "required": ["version", "serializer_version", "projection_version"],

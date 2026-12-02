@@ -44,6 +44,22 @@
  * Timing: only setInterval/clearInterval are faked, so the two 500ms polls
  * are stepped explicitly and the real file I/O between them is awaited on a
  * settling condition. No assertion depends on a wall-clock margin.
+ *
+ * 日本語
+ * #13785（M4）の現状の動作を記録するテストです。チームメイト全員が報告を終えて終了したときに、実際の TeamManager がホストの種類ごとに何をするか確認します。
+ * このテストは現在の main で通る動作を固定したもので、意図した仕様を定めるものではありません。ツール登録より下の層で TeamManager を直接作成します。M4 はその手前の登録処理、すなわち config.ts の `registerLazy(TEAM_CREATE)` の下にある `isAgentTeamEnabled()` で条件を設ける仕様です。M4 の取り込みで既存の行の期待値を変えることはありません。通知先のないケースは到達不能になって表から削除され、登録条件は Config を使って別途テストする必要があります。
+ * Issue の A4 にあるホスト分類は 3 つです。
+ * - wired はリーダーへの通知先が接続済みです（TUI、nonInteractiveCli）。この行では nonInteractiveCli が最後に行う drainLeaderInbox() も実行します。
+ * - listener-only は TEAMMATE_APPROVAL_REQUEST のリスナーだけがあり、リーダーへの通知先がありません。
+ * - bare はどちらもなく、承認要求は受け取られずに発行されるだけです。執筆時点では acp-integration、acp-bridge、serve、web-shell が該当します。
+ * 各分類での 4 つの観測項目は次のとおりです。
+ * - delivered はリーダーの通知先に渡した報告数です。通知先のない場合は観測対象がないため `null` とします。0 としても反証できません。
+ * - displayed は通知先のもう一方の経路である画面表示です。TUI はバッチごとに通知を 1 行表示します。通知先がなければ `null` です。
+ * - unread は処理後もリーダーの受信箱に未読で残る報告数です。
+ * - `terminated` は購読中のホストが観測した ALL_TEAMMATES_TERMINATED の件数です。wired では、ポーリングと最後の取り出しがそれぞれ終了時の分岐を通るため 2 件です。
+ * - pollArmed は 500 ms 間隔のリーダー用ポーリングがまだ動作しているかを示します。
+ * `terminated` は全分類で購読して確認します。唯一の発行箇所は pollLeaderInbox が通知先のない場合に戻る処理より後なので、通知先のないホストでは購読しても受け取れません。
+ * 疑似化するのは setInterval と clearInterval だけです。500 ms 間隔の 2 回のポーリングを明示的に進め、間に行われる実際のファイル I/O は完了条件を待ちます。実時間の許容幅に依存する検査はありません。
  */
 
 import { describe, it, expect, vi, afterEach } from 'vitest';
@@ -77,15 +93,15 @@ function setMockDir(dir: string): void {
   ).__setMockGlobalDir(dir);
 }
 
-/** The leader poll period in TeamManager. */
+/** The leader poll period in TeamManager. （TeamManager がリーダーの受信箱をポーリングする間隔です。） */
 const POLL_MS = 500;
-/** Upper bound for real file I/O to settle; only ever reached on failure. */
+/** Upper bound for real file I/O to settle; only ever reached on failure. （実際のファイル I/O の完了を待つ上限です。失敗時にだけ到達します。） */
 const SETTLE_DEADLINE_MS = 10_000;
 
 const REPORTS = ['report one', 'report two'];
 
 interface Observation {
-  /** `null` = no sink attached, nothing to observe. */
+  /** `null` = no sink attached, nothing to observe. （`null` は通知先が接続されておらず、観測対象がないことを表します。） */
   delivered: number | null;
   displayed: string[] | null;
   unread: number;
@@ -100,7 +116,7 @@ interface Row {
   today: Observation;
 }
 
-/** Expectations, one row per host class. */
+/** Expectations, one row per host class. （ホスト分類ごとの期待値です。各分類に 1 行ずつ用意します。） */
 const ROWS: Row[] = [
   {
     host: 'wired',
@@ -143,7 +159,7 @@ describe('host-class characterization of leader delivery and terminal state (#13
     harness = undefined;
   });
 
-  /** Let real file I/O finish; true polling on a condition, not a delay. */
+  /** Let real file I/O finish; true polling on a condition, not a delay. （定時間の遅延を入れず、条件を実際にポーリングしてファイル I/O の完了を待ちます。） */
   async function settle(condition: () => boolean): Promise<void> {
     const deadline = Date.now() + SETTLE_DEADLINE_MS;
     while (!condition() && Date.now() < deadline) {
@@ -159,6 +175,11 @@ describe('host-class characterization of leader delivery and terminal state (#13
     // Pin the redirect through the real resolver: if the mailbox root ever
     // stops flowing through the mocked static, fail here instead of
     // reading and draining a real ~/.qwen/teams inbox.
+    //
+    // 日本語
+    // 実際の解決処理がリダイレクト先を使っていることを確認します。メールボックスのルートの
+    // 解決がモックした静的メソッドを通らなくなった場合は、ここで失敗させ、
+    // 実際の ~/.qwen/teams の受信箱を読み取って未読を消費することを防ぎます。
     expect(getInboxesDir(h.teamName).startsWith(h.tmpDir)).toBe(true);
     const manager = h.teamManager;
 
@@ -193,6 +214,11 @@ describe('host-class characterization of leader delivery and terminal state (#13
     // Poll 1 consumes the reports; poll 2 finds an empty inbox and, with
     // every teammate terminated, emits ALL_TEAMMATES_TERMINATED. A sinkless
     // host returns before any I/O, so stepping its ticks needs no settling.
+    //
+    // 日本語
+    // ポーリングの 1 回目で報告を取り出します。2 回目には受信箱が空で、全チームメイトが
+    // 終了しているため ALL_TEAMMATES_TERMINATED を通知します。通知先のないホストでは
+    // I/O の前に戻るので、タイマーを進めても処理の完了を待つ必要はありません。
     await vi.advanceTimersByTimeAsync(POLL_MS);
     if (host === 'wired') {
       await settle(() => deliveredCount() === REPORTS.length);
@@ -203,10 +229,19 @@ describe('host-class characterization of leader delivery and terminal state (#13
     }
     // One more tick: a sinkless host stays armed, a wired one is already
     // stopped, so this cannot flip any cell in the direction of a pass.
+    //
+    // 日本語
+    // さらに 1 回進めます。通知先のないホストではポーリングが続き、通知先のあるホストでは
+    // すでに止まっているので、この追加の 1 回によって表のどの値も偶然期待どおりにはなりません。
     await vi.advanceTimersByTimeAsync(POLL_MS);
     // nonInteractiveCli awaits a final drain after its termination wait
     // loop (a last report can land between polls). The terminal branch is
     // not guarded by "polling was armed", so this emits a second time.
+    //
+    // 日本語
+    // nonInteractiveCli は終了を待つループの後、最後にもう一度受信箱を読み切ります。
+    // ポーリングの合間にも最後の報告が届くためです。終了時の分岐ではポーリング中だったかを
+    // 条件にしていないので、ここで 2 回目の終了通知が発行されます。
     if (host === 'wired') {
       await manager.drainLeaderInbox();
     }
@@ -215,10 +250,17 @@ describe('host-class characterization of leader delivery and terminal state (#13
       (manager as unknown as { pollingInterval: unknown }).pollingInterval !==
       null;
     // Draining here is the measurement of "left unread"; do it last.
+    //
+    // 日本語
+    // この取り出し自体が「未読で残った件数」の測定なので、最後に行います。
     const unread = (await manager.getLeaderMessages()).length;
 
     // Anything else on the sink is extra traffic the substring filter
     // would hide, e.g. a fireAndForget `<team_error>` envelope.
+    //
+    // 日本語
+    // 通知先にこれ以外のものが届いたなら、部分文字列フィルターでは隠れてしまう余分な通信です。
+    // 例えば fireAndForget が送る `<team_error>` の通知が該当します。
     expect(sinkCalls.filter((c) => c.model.includes('<team_error>'))).toEqual(
       [],
     );

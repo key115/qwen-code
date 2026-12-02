@@ -93,6 +93,7 @@ class LiteTopicPublicEventTransportTest {
             assertEquals(record.createdAt(), envelope.occurredAt());
             assertEquals("w1", envelope.workspaceId());
             // The digest binds the row exactly as the contract derives it.
+            // ダイジェストは、契約が導出する行に正確に結び付く。
             assertEquals(ManagedEventEnvelopes.fromPublicEventRow(
                     ManagedEventEnvelopes.publicEventRow(record, JSON), "w1"),
                     envelope);
@@ -101,6 +102,8 @@ class LiteTopicPublicEventTransportTest {
 
     // A Session's journal may be created after its first public events, so
     // a missing workspace is never cached: the rows wait for it, then flow.
+    // セッションの初期の公開イベントより後にジャーナルを作成する場合があるため、ワークスペース未検出の
+    // 結果はキャッシュしない。行はワークスペースができるまで待機し、以降は配送される。
     @Test
     void aSessionWithoutAWorkspaceYetIsSkippedAndLookedUpAgain()
             throws Exception {

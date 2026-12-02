@@ -131,6 +131,10 @@ describe('scanWorkflowScriptShape — rows', () => {
 
   // No dataflow: the calls stay where they are written, but the fan-out that
   // runs them is still listed, so it is not presented as a sequential step.
+  //
+  // 日本語
+  // データフローは追跡しないため、呼び出しは記述した位置に残ります。
+  // 呼び出しを実行する並列処理も一覧に載せ、逐次処理だけに見えないようにします。
   it('gives a fan-out over functions built elsewhere a row of its own', () => {
     const shape = scanWorkflowScriptShape(
       script(
@@ -289,6 +293,10 @@ describe('describeWorkflowDeterminismViolations', () => {
 // calls invisible → run starts and burns tokens before the sandbox guard
 // rejects it) and emptying the agent-row inventory the approval dialog
 // renders.
+//
+// 日本語
+// #12651 R1-1。maskNonCode は ECMAScript の四種類の LineTerminator 全てで一行コメントを終了します。
+// 実行前の決定性検査に加え、承認ダイアログが表示するエージェント一覧でも、この区切りが必要です。
 describe('scanWorkflowScriptShape — LineTerminator-terminated comments (#12651)', () => {
   it('still reports a clock call after a CR-only leading comment', () => {
     const shape = scanWorkflowScriptShape(
@@ -325,6 +333,11 @@ describe('scanWorkflowScriptShape — LineTerminator-terminated comments (#12651
 // A nested workflow() resolves script bytes the parent's launch block
 // never pinned (a saved workflow from any tier); the hosted profile
 // refuses the script at admission on this signal (#13803 R1-1).
+//
+// 日本語
+// 入れ子の workflow() は、親の起動設定で内容を固定していないスクリプトを読み込みます。
+// 保存済みワークフローのスコープにかかわらず、
+// ホスト型のプロファイルは、この呼び出しがあれば起動前に拒否します（#13803 R1-1）。
 describe('scanWorkflowScriptShape — nested workflow calls', () => {
   it('reports each call on the injected global with its line', () => {
     const shape = scanWorkflowScriptShape(
@@ -367,6 +380,11 @@ describe('scanWorkflowScriptShape — nested workflow calls', () => {
 // The managed workflow child's agents carry no tools and use nothing on
 // the Harness host; the hosted admission refuses a literal host-bound
 // option early on this signal (#13858 R4-4), the runtime refuses the rest.
+//
+// 日本語
+// マネージドワークフローの子プロセスのエージェントはツールを持たず、
+// Harness のホスト上の資源を使いません。ホストの資源を指定するリテラルのオプションがあれば、
+// この検査で早期に拒否し、それ以外の許可できない指定も実行時の検査で拒否します（#13858 R4-4）。
 describe('scanWorkflowScriptShape — host-bound agent options', () => {
   it('reports each literal host-bound option key with its line', () => {
     const shape = scanWorkflowScriptShape(

@@ -13,6 +13,12 @@
  * through the TUI entry module (which would be a circular import for modules that
  * the entry module itself imports).
  */
+// `coreEvents` の Output / ConsoleLog / UserFeedback に
+// 既存のリスナーがなければ、`writeToStdout` / `writeToStderr` につなぐ。
+// ヘッドレスの各入口（非対話、stream-json、
+// リモート制御）が同じ出力処理を設定できるよう切り出す。
+// TUI のエントリーモジュールを経由すると、そこから読み込まれるモジュールとの間で
+// 循環インポートが生じるため。
 
 import {
   coreEvents,

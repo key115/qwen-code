@@ -11,6 +11,8 @@
  * Each function returns `{ question, body }` which the main
  * ToolConfirmationMessage component consumes uniformly.
  */
+// 確認の種類ごとに本文を描く関数。
+// どの関数も question と body を返し、ToolConfirmationMessage が共通の形で受け取る。
 
 import type React from 'react';
 import { Box, Text } from 'ink';
@@ -38,13 +40,17 @@ export interface BodyRenderResult {
 }
 
 // ─── Shared helpers ──────────────────────────────────────────────────────────
+// 共通の補助処理。
 
 /** Border box steals 2 lines (top+bottom); cap at minimum 2 visible lines. */
+// 枠線は上下で 2 行を使う。
+// 本文は少なくとも 2 行見えるようにする。
 function contentHeight(bh: number | undefined): number | undefined {
   return bh !== undefined ? Math.max(bh - 2, 2) : undefined;
 }
 
 /** Inner width after subtracting border + padding. */
+// 枠線と内余白を引いた内側の幅。
 function innerWidth(tw: number, padding: number): number {
   return Math.max(tw, 1) - padding;
 }
@@ -54,6 +60,8 @@ function innerWidth(tw: number, padding: number): number {
  * Uses the full `commands` array when it contains multiple entries,
  * falls back to a single-element array of `command` otherwise.
  */
+// 実行確認に表示するコマンド一覧を返す。
+// commands が複数なら配列全体を使い、そうでなければ command 一つの配列を使う。
 function getExecCommandsToDisplay(
   details: Extract<SerializableConfirmationDetails, { type: 'exec' }>,
 ): string[] {
@@ -63,6 +71,7 @@ function getExecCommandsToDisplay(
 }
 
 // ─── Edit ────────────────────────────────────────────────────────────────────
+// 編集の確認。
 
 export function renderEditBody(
   details: Extract<SerializableConfirmationDetails, { type: 'edit' }>,
@@ -119,12 +128,15 @@ export function renderExecBody(
 }
 
 // ─── Info ────────────────────────────────────────────────────────────────────
+// 情報の確認。
 
 export function renderInfoBody(
   details: Extract<SerializableConfirmationDetails, { type: 'info' }>,
 ): BodyRenderResult {
   // Auto-mode circuit breaker: surface the breaker notice (consecutive-block
   // warning + latest blocked action) so the user sees why they are asked.
+  // 自動モードで連続したブロックにより処理を停止した場合は、その警告と最後に止めた操作を示す。
+  // ユーザーが確認を求められた理由を把握できる。
   if (details.kind === 'auto_mode_breaker') {
     return {
       question: 'Do you want to proceed?',
@@ -162,6 +174,7 @@ export function renderInfoBody(
 }
 
 // ─── File Read ──────────────────────────────────────────────────────────────
+// ファイル読み取りの確認。
 
 export function renderFileReadBody(
   _details: Extract<SerializableConfirmationDetails, { type: 'file_read' }>,
@@ -173,6 +186,7 @@ export function renderFileReadBody(
 }
 
 // ─── Workflow ───────────────────────────────────────────────────────────────
+// ワークフローの確認。
 
 function formatWorkflowArgs(args: unknown): string | undefined {
   if (args === undefined) return undefined;
@@ -354,6 +368,7 @@ export function renderWorkflowBody(
 }
 
 // ─── Repeated Tool Call ─────────────────────────────────────────────────────
+// 繰り返しのツール呼び出しの確認。
 
 export function renderRepeatedToolCallBody(
   details: Extract<
@@ -377,6 +392,7 @@ export function renderRepeatedToolCallBody(
 }
 
 // ─── MCP ─────────────────────────────────────────────────────────────────────
+// MCP の確認。
 
 export function renderMcpBody(
   details: Extract<SerializableConfirmationDetails, { type: 'mcp' }>,
@@ -452,6 +468,7 @@ export function renderMcpBody(
 }
 
 // ─── Video ──────────────────────────────────────────────────────────────────
+// 動画の確認。
 
 export function renderVideoBody(
   details: Extract<SerializableConfirmationDetails, { type: 'video' }>,
@@ -489,6 +506,7 @@ export function renderVideoBody(
 }
 
 // ─── Height helper ───────────────────────────────────────────────────────────
+// 高さを求める補助処理。
 
 /**
  * Returns the number of extra info lines a confirmation type adds
@@ -496,6 +514,8 @@ export function renderVideoBody(
  * redirection warning for exec). The main component subtracts this
  * from the available height to size the body correctly.
  */
+// 権限の詳細やコマンド実行時のリダイレクト警告など、スクロール可能な本文の外に各確認が追加する情報の行数を返す。
+// 主コンポーネントはその分を利用可能な高さから引いて本文の高さを決める。
 export function getExtraInfoLines(
   details: SerializableConfirmationDetails,
   _config: Config,

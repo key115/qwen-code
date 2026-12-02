@@ -14,6 +14,7 @@ import { useKeypress } from '../../hooks/useKeypress.js';
 import { useTextBuffer, type TextBuffer } from './text-buffer.js';
 
 // Mocks
+// モック
 vi.mock('../../hooks/useKeypress.js', () => ({
   useKeypress: vi.fn(),
 }));
@@ -28,6 +29,7 @@ vi.mock('./text-buffer.js', async (importOriginal) => {
     viewportVisualLines: [''],
     handleInput: vi.fn((key) => {
       // Simulate basic input for testing
+      // テスト用に基本的な入力を模擬する。
       if (key.sequence) {
         mockTextBuffer.text += key.sequence;
         mockTextBuffer.viewportVisualLines = [mockTextBuffer.text];
@@ -79,6 +81,7 @@ describe('TextInput', () => {
   beforeEach(() => {
     vi.resetAllMocks();
     // Reset the internal state of the mock buffer for each test
+    // テストごとにモックバッファの内部状態をリセットする。
     const buffer = {
       text: '',
       lines: [''],
@@ -268,13 +271,14 @@ describe('TextInput', () => {
     await waitUntilReady();
 
     // Cursor moves from end to before 't'
+    // カーソルが末尾から「t」の直前に移動する。
     expect(mockBuffer.visualCursor[1]).toBe(3);
     unmount();
   });
 
   it('handles right arrow', async () => {
     mockBuffer.setText('test');
-    mockBuffer.visualCursor[1] = 2; // Set initial cursor for right arrow test
+    mockBuffer.visualCursor[1] = 2; // Set initial cursor for right arrow test（右矢印のテストのためにカーソルの初期位置を設定する。）
     const { waitUntilReady, unmount } = await render(
       <TextInput buffer={mockBuffer} onSubmit={onSubmit} onCancel={onCancel} />,
     );
@@ -387,6 +391,7 @@ describe('TextInput', () => {
       });
     });
     // Escape key has a 50ms timeout in KeypressContext, so we need to wrap waitUntilReady in act
+    // KeypressContext は Escape キーの判別に 50 ミリ秒待つので、waitUntilReady を act で囲む。
     await act(async () => {
       await waitUntilReady();
     });
@@ -417,7 +422,7 @@ describe('TextInput', () => {
         onCancel={onCancel}
       />,
     );
-    expect(lastFrame()).not.toContain('\u001b[7m'); // Inverse video chalk
+    expect(lastFrame()).not.toContain('\u001b[7m'); // Inverse video chalk（chalk による反転表示。）
     unmount();
   });
 

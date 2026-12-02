@@ -30,6 +30,8 @@ class ManagedSnapshotPoolTest {
         // Creating the first connection runs the schema DDL, which can exceed a
         // short lease on a loaded runner and fails setup with
         // "Fresh Managed schema initialization failed".
+        // 最初の接続の作成時にスキーマの DDL が実行される。負荷の高い環境では短いリース期間を超え、
+        // 「Fresh Managed schema initialization failed」でセットアップが失敗しうる。
         source.setMaxWait(3_000L);
         source.setInitialSize(1);
         source.init();

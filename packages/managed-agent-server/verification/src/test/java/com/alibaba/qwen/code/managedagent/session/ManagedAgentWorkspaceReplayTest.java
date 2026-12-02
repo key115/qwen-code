@@ -64,6 +64,9 @@ class ManagedAgentWorkspaceReplayTest {
     // after the replay pre-read: while armed, the first caller to reach it
     // parks until the test lets it through, so a race's pre-read provably
     // precedes the recorder's commit.
+    // 再送時の事前読み取りに続き、両ターン経路が行う Workspace ファイルの可用性確認に、一度限りの待機
+    // を入れる。有効化後に最初に到達した呼び出し元をテストが許すまで止め、競合側の事前読み取りが記録側
+    // のコミットより確実に前になるようにする。
     private static final class RaceGate {
         private final CountDownLatch parked = new CountDownLatch(1);
         private final CountDownLatch through = new CountDownLatch(1);
@@ -72,6 +75,8 @@ class ManagedAgentWorkspaceReplayTest {
 
     // Parks the first caller to reach a gated probe after the gate is
     // armed, so a race's pre-read provably precedes the recorder's commit.
+    // 待機を有効にしてから最初に検査へ到達した呼び出し元を止め、競合側の事前読み取りが記録側のコミット
+    // より確実に前になるようにする。
     private static void park(RaceGate gate) {
         if (gate != null && gate.armed.compareAndSet(true, false)) {
             gate.parked.countDown();
@@ -170,6 +175,8 @@ class ManagedAgentWorkspaceReplayTest {
     // The recorded submit must answer through a Workspace-files outage, like
     // the recorded create does: the availability gate waits below the replay,
     // while the actor gate stays above it.
+    // 記録済みの送信は記録済みの作成と同じく、Workspace のファイル障害中も応答しなければならない。
+    // 再送の判定より後で可用性を調べ、アクターの検査はその前に行う。
     @Test
     void aRecordedSubmitAnswersThroughAWorkspaceFilesOutage() {
         freshDatabase();
@@ -197,10 +204,14 @@ class ManagedAgentWorkspaceReplayTest {
         // The replay answers its recorded 202 but must not re-dispatch the
         // Turn: a client's own retries would otherwise spend the
         // pre-admission budget the files hold charges.
+        // 再送には記録済みの 202 を返し、ターンを再ディスパッチしない。さもないとクライアント自身の再
+        // 試行により、ファイル障害で保留するたびに受付前の回数を消費する。
         verify(coordinator, never()).dispatch(tenant, sessionId, turnId);
         // The same budget claim in durable form: the Turn never deferred,
         // so it stays parked where the availability-gated sweep can
         // re-offer it once the files return.
+        // 永続状態でも同じ回数の扱いを確認する。ターンは一度も延期されず、ファイル復旧後に可用性を確認
+        // する走査が再び処理対象にできる位置にとどまる。
         TurnRecord row = store.findTurn(tenant, sessionId, turnId)
                 .orElseThrow();
         assertThat(row.status()).isEqualTo("ACCEPTED");
@@ -210,6 +221,7 @@ class ManagedAgentWorkspaceReplayTest {
                 .contains(turnId);
         // The outage changes nothing about who the recorded outcome answers
         // to...
+        // 障害があっても、記録済みの結果を受け取れる相手は変わらない。
         transaction.executeWithoutResult(status ->
                 assertThatThrownBy(() -> service.submitTurn(tenant, "actor-b",
                         "submit", sessionId, input))
@@ -217,6 +229,7 @@ class ManagedAgentWorkspaceReplayTest {
                                 assertThat(error.getCode())
                                         .isEqualTo("workspace_unavailable")));
         // ...and a fresh key keeps the honest refusal.
+        // 新しいキーに対しては、引き続き実際の状態どおりに拒否する。
         transaction.executeWithoutResult(status ->
                 assertThatThrownBy(() -> service.submitTurn(tenant, "actor-a",
                         "submit-fresh", sessionId, input))
@@ -229,12 +242,17 @@ class ManagedAgentWorkspaceReplayTest {
     // the capabilities must describe the tombstone: every route they gate
     // reads through requireVisibleSession and answers 404 once deleted_at is
     // set, so a replayed body must not advertise them.
+    // 削除後も許す名前変更の再送は、セッションを最後に見えた状態で返すが、利用可能な操作は削除済みの
+    // 実態を反映する必要がある。該当する全経路は requireVisibleSession を介して読み、deleted_at
+    // 設定後は 404 を返すため、再送の本文でこれらを利用可能と表示しない。
     @Test
     void aDeletedBoundSessionReplaysItsRenameWithoutAdvertisingArtifacts() {
         freshDatabase();
         properties.getArtifacts().setEnabled(true);
         // A non-yolo approval mode keeps the actions capability live before
         // the delete; the store snapshots it at construction.
+        // yolo 以外の承認モードを使い、削除前にはアクションが利用可能な状態にする。ストアは構築時にこの
+        // 設定を取り込む。
         properties.getHarness().setApprovalMode("default");
         store = com.alibaba.qwen.code.managedagent.VerificationFixtures.managedAgentStore(jdbc, new ObjectMapper(),
                 Clock.systemUTC(), events -> {}, registry, properties, new com.alibaba.qwen.code.managedagent.harness.SdkHarnessRules());
@@ -251,6 +269,8 @@ class ManagedAgentWorkspaceReplayTest {
             assertThat(renamed.replayed()).isFalse();
             // The capabilities are live before the delete, so their absence
             // in the replay is measured rather than defaulted.
+            // 削除前には機能が利用可能なので、再送時の機能の欠落が既定値によるものでないことを確かめ
+            // られる。
             assertThat(renamed.body().capabilities().artifacts()).isTrue();
             assertThat(renamed.body().capabilities().actions()).isTrue();
         });
@@ -259,6 +279,8 @@ class ManagedAgentWorkspaceReplayTest {
         // operation row records the last-visible status — CLOSED or
         // ARCHIVED, the two pre-delete states a bound delete admits — and
         // the Session row becomes a tombstone.
+        // 接続済みセッションの削除が永続ストアに残すもの。操作行には最後に見えた状態（削除の受付が可能
+        // な CLOSED または ARCHIVED）が記録され、セッション行は論理削除済みになる。
         recordDelete(tenant, sessionId, "CLOSED");
 
         transaction.executeWithoutResult(status -> {
@@ -277,6 +299,8 @@ class ManagedAgentWorkspaceReplayTest {
 
     // The unbound shape: a legacy Session's delete admits from ACTIVE, its
     // operation row records that status, and the replay answers with it.
+    // 未接続の場合、従来のセッションは ACTIVE から削除を受け付け、操作行にその状態を記録し、
+    // 再送時もそれを返す。
     @Test
     void aDeletedLegacySessionReplaysItsRenameAsLastVisible() {
         freshDatabase();
@@ -301,6 +325,8 @@ class ManagedAgentWorkspaceReplayTest {
             assertThat(replay.body().status()).isEqualTo("active");
             // Every route the lifecycle flags gate answers 404 or 409 on
             // the tombstone, so the replayed body must not advertise them.
+            // ライフサイクルのフラグで案内する全経路は論理削除済みのセッションに 404 または 409
+            // を返すため、再送の本文で利用可能と表示しない。
             assertThat(replay.body().capabilities().sessionLifecycle())
                     .isFalse();
             assertThat(replay.body().capabilities().sessionClose()).isFalse();
@@ -318,6 +344,10 @@ class ManagedAgentWorkspaceReplayTest {
     // the unbound, the bound-creator and the bound readable-non-creator
     // shapes; the 409s the state and availability gates below would answer
     // are reserved for live Sessions.
+    // 分けた受付条件のうち、新しいキーの場合を検証する。削除後も残るのは記録済みの結果だけである。
+    // 論理削除済みのセッションに新しい Idempotency-Key を使うと、両経路ともほかのセッション読み取りと
+    // 同じ 404 を返す。これは未接続、接続済みの作成者、接続済みで閲覧可能な作成者以外に共通する。
+    // 状態または可用性の検査で返す 409 は生きているセッション用である。
     @Test
     void aFreshKeyAgainstADeletedSessionAnswers404() {
         freshDatabase();
@@ -348,6 +378,8 @@ class ManagedAgentWorkspaceReplayTest {
                 "fresh-rename-legacy", legacy, "after delete"));
         // actor-b can read the Workspace but did not create the Session:
         // the tombstone fence must still beat the non-creator 409.
+        // actor-b は Workspace を読めるがセッションの作成者ではない。この場合も作成者以外に対する 409
+        // より先に論理削除を判定する必要がある。
         assertNotFound(() -> service.submitTurn(tenant, "actor-b",
                 "fresh-submit-bound-noncreator", bound, input));
     }
@@ -375,6 +407,7 @@ class ManagedAgentWorkspaceReplayTest {
                 tenant, bound);
 
         // actor-z holds no grant row at all.
+        // actor-z には許可の行が1件もない。
         assertNotFound(() -> service.submitTurn(tenant, "actor-z", "submit",
                 bound, List.of(new InputBlock("text", "other"))));
         assertNotFound(() -> service.submitTurn(tenant, "actor-z",
@@ -393,6 +426,8 @@ class ManagedAgentWorkspaceReplayTest {
     // The other legal bound-delete footprint: an archived-then-deleted
     // bound Session records ARCHIVED as its last-visible status, and the
     // replay answers with it.
+    // 接続済みセッションで許されるもう1つの削除形態。アーカイブしてから削除した場合は、最後に見えた
+    // 状態として ARCHIVED を記録し、再送時にそれを返す。
     @Test
     void aDeletedArchivedBoundSessionReplaysItsRenameAsArchived() {
         freshDatabase();
@@ -418,6 +453,9 @@ class ManagedAgentWorkspaceReplayTest {
     // also answer through a Workspace-files outage — cancelTurn runs the
     // same split gate, the actor check above the replay and the
     // availability refusal below it.
+    // 上の送信再送と対になるキャンセルのケース。記録済みのキャンセルも Workspace のファイル障害中に
+    // 応答する。cancelTurn は同じように検査を分け、再送の前でアクターを確認し、後で可用性による拒否を
+    // 行う。
     @Test
     void aRecordedCancelAnswersThroughAWorkspaceFilesOutage() {
         freshDatabase();
@@ -446,6 +484,9 @@ class ManagedAgentWorkspaceReplayTest {
         // row proves the replay spent nothing: the first cancel's
         // CANCELLING stands, the budget is untouched, and the cancel
         // dispatch is still owed to the sweep.
+        // 送信側と同じ規則。記録済みのキャンセルに応答しても、障害による保留へターンを再ディスパッチ
+        // しない。永続行も、初回キャンセルの CANCELLING、未消費の回数、走査に残るキャンセル配送義務
+        // によって、再送が何も消費しなかったことを示す。
         verify(coordinator, never()).dispatch(tenant, sessionId, turnId);
         TurnRecord row = store.findTurn(tenant, sessionId, turnId)
                 .orElseThrow();
@@ -456,6 +497,7 @@ class ManagedAgentWorkspaceReplayTest {
                 .contains(turnId);
         // The outage changes nothing about who the recorded outcome answers
         // to...
+        // 障害があっても、記録済みの結果を受け取れる相手は変わらない。
         transaction.executeWithoutResult(status ->
                 assertThatThrownBy(() -> service.cancelTurn(tenant, "actor-b",
                         "cancel", sessionId, turnId))
@@ -463,6 +505,7 @@ class ManagedAgentWorkspaceReplayTest {
                                 assertThat(error.getCode())
                                         .isEqualTo("workspace_unavailable")));
         // ...and a fresh key keeps the honest refusal.
+        // 新しいキーに対しては、引き続き実際の状態どおりに拒否する。
         transaction.executeWithoutResult(status ->
                 assertThatThrownBy(() -> service.cancelTurn(tenant, "actor-a",
                         "cancel-fresh", sessionId, turnId))
@@ -475,12 +518,15 @@ class ManagedAgentWorkspaceReplayTest {
     // own recorded key replays the recorded outcome — the retry an
     // idempotency key exists for — while another OPERATOR who never
     // recorded the key keeps the refusal.
+    // 記録者の受付。作成者でない OPERATOR が自分で記録したキーを再送すれば、その記録の結果を返す。
+    // これが冪等キーの目的である。そのキーを記録していない別の OPERATOR は引き続き拒否する。
     @Test
     void aNonCreatorOperatorReplaysHisOwnRecordedCommands() {
         freshDatabase();
         String tenant = UUID.randomUUID().toString();
         String sessionId = boundSession(tenant);
         // A third actor holding OPERATOR who never records a key.
+        // キーを一度も記録していない、OPERATOR の3人目のアクター。
         jdbc.update("INSERT INTO ma_workspace_access (tenant_id,"
                         + " workspace_id, actor_id, role) VALUES (?, 'ws-a',"
                         + " ?, 'OPERATOR')",
@@ -516,6 +562,7 @@ class ManagedAgentWorkspaceReplayTest {
                 service.renameSession(tenant, "actor-b", "rename-b",
                         sessionId, "his title").replayed()).isTrue());
         // Another OPERATOR who never recorded the keys keeps the refusal.
+        // キーを記録していない別の OPERATOR は引き続き拒否される。
         transaction.executeWithoutResult(status ->
                 assertThatThrownBy(() -> service.submitTurn(tenant, "actor-c",
                         "submit-b", sessionId, input))
@@ -532,6 +579,8 @@ class ManagedAgentWorkspaceReplayTest {
 
     // Losing the recorder identity must not grant every OPERATOR access
     // to the recorded outcome; the Session creator gate still applies.
+    // 記録した人の識別情報を失っても、すべての OPERATOR に記録済みの結果へのアクセスを許してはなら
+    // ない。セッション作成者の検査は引き続き適用する。
     @Test
     void unstampedReceiptsRetainTheCreatorGate() {
         freshDatabase();
@@ -624,6 +673,9 @@ class ManagedAgentWorkspaceReplayTest {
     // live-Session 403 or 409 — to a reader with a fresh key and to a
     // non-recorder OPERATOR reusing a recorded key, while the recorder's
     // own retry still answers the recorded outcome.
+    // ロールや再送より先に論理削除を判定する。削除済みの接続セッションでは、新しいキーを使う読み取り者
+    // にも、記録者以外で記録済みキーを再利用する OPERATOR にも、通常の読み取りと同じ 404 を返す。
+    // 生きているセッションの 403 や 409 は返さない。記録者自身の再送には記録済みの結果を返す。
     @Test
     void aDeletedBoundSessionAnswers404AboveTheRoleAndReplayGates() {
         freshDatabase();
@@ -631,6 +683,7 @@ class ManagedAgentWorkspaceReplayTest {
         String sessionId = boundSession(tenant);
         // actor-r can read the Workspace but is below OPERATOR; actor-c
         // holds OPERATOR but never records a key.
+        // actor-r は Workspace を読めるが OPERATOR 未満。actor-c は OPERATOR だがキーを記録しない。
         jdbc.update("INSERT INTO ma_workspace_access (tenant_id,"
                         + " workspace_id, actor_id, role) VALUES (?, 'ws-a',"
                         + " ?, 'READER')",
@@ -648,6 +701,7 @@ class ManagedAgentWorkspaceReplayTest {
                 "actor-a", "cancel", sessionId, turnId));
         // The live-Session refusals, pinned so the tombstone codes below
         // are measured against them.
+        // 生きているセッションの拒否コードを確認し、以下の論理削除後のコードと比較できるようにする。
         transaction.executeWithoutResult(status ->
                 assertThatThrownBy(() -> service.submitTurn(tenant, "actor-r",
                         "reader-live", sessionId, input))
@@ -667,17 +721,20 @@ class ManagedAgentWorkspaceReplayTest {
                 tenant, sessionId);
 
         // A fresh key from the reader meets 404, not the role gate's 403.
+        // 読み取り者の新しいキーには、ロール検査の 403 ではなく 404 を返す。
         assertNotFound(() -> service.submitTurn(tenant, "actor-r",
                 "reader-submit", sessionId, input));
         assertNotFound(() -> service.cancelTurn(tenant, "actor-r",
                 "reader-cancel", sessionId, turnId));
         // A recorded key answers the non-recorder OPERATOR 404, not the
         // creator gate's 409.
+        // 記録者以外の OPERATOR が記録済みキーを使うと、作成者検査の 409 ではなく 404 を返す。
         assertNotFound(() -> service.submitTurn(tenant, "actor-c", "submit",
                 sessionId, input));
         assertNotFound(() -> service.cancelTurn(tenant, "actor-c", "cancel",
                 sessionId, turnId));
         // The recorder's own retries still answer the recorded outcome.
+        // 記録者自身の再送には引き続き記録済みの結果を返す。
         transaction.executeWithoutResult(status -> assertThat(
                 service.submitTurn(tenant, "actor-a", "submit", sessionId,
                         input).replayed()).isTrue());
@@ -708,11 +765,14 @@ class ManagedAgentWorkspaceReplayTest {
         RaceGate cancelGate = new RaceGate();
         // One gate per race: each race's service parks its racer on the
         // gate that race arms.
+        // 競合ケースごとに待機箇所を1つ用意する。各サービスはそのケースで有効化した箇所で、
+        // 競合する呼び出し元を待機させる。
         ManagedAgentService submitService = service(
                 new AtomicBoolean(true), submitGate);
         ManagedAgentService cancelService = service(
                 new AtomicBoolean(true), cancelGate);
         // The submit race's recorded Turn is the cancel race's target.
+        // 送信の競合ケースで記録したターンを、キャンセルの競合ケースの対象とする。
         AtomicReference<String> racedTurn = new AtomicReference<>();
         try {
             Object submitAnswer = raceSecondCaller(threads, submitGate,
@@ -797,6 +857,8 @@ class ManagedAgentWorkspaceReplayTest {
     // The delete flow's durable footprint, as the lifecycle admission
     // writes it: a DELETE operation row naming the last-visible status,
     // then the Session row as a tombstone.
+    // ライフサイクルの受付が削除時に残す永続記録。最後に見えた状態を記した DELETE 操作行を作り、
+    // 続いてセッション行を論理削除済みにする。
     private void recordDelete(String tenant, String sessionId,
             String statusBefore) {
         jdbc.update("INSERT INTO ma_operation (operation_ref, scope_kind, scope_id,"

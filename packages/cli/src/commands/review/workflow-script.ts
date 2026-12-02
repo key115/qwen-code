@@ -33,14 +33,28 @@
 // inside host template literals, so a backtick would end one and a `${` would
 // splice host state into the script. String concatenation instead,
 // deliberately.
+// 全担当者または選んだグループをワークフロースクリプトにする。
+// スクリプトのうち、起動ループ、集計、失敗時の中止判定を持つ FAN_OUT_BODY は固定し、buildReviewWorkflowScript がその前に CLI の算出した担当者一覧、ワークツリー指定、サブエージェントの型という 3 つのリテラルを加える。
+// 変わるのはデータだけなので、実際の不具合が起こりうるロジックをテストで実行できる。
+// Workflow の args は文字列化していないインライン JSON に限られ、vm サンドボックスのグローバルは agent、parallel、pipeline、phase、log、console、args、budget、workflow などで、ファイルを開くものがない。
+// args で一覧を渡すと、モデルがツール呼び出しに全体を書き直す必要がある。
+// スクリプトに入れればパスを 1 つ渡すだけでよい。
+// workflow-sandbox.ts の制約として、meta は最初の文に純粋なリテラルで記述する。
+// 再開時の再現性のため Date.now()、Math.random()、new Date() は例外となる。
+// parallel() は後で呼び出せる関数を受け取り、1 件の失敗を該当要素の null として返す。
+// 本文のソース自体をホスト側のテンプレートリテラルに格納するので、本文中ではバッククォートやホスト側の補間開始を生じさせず、意図的に文字列連結を使う。
 
 import { REVIEW_BUILTIN_SUBAGENT_TYPE } from '@qwen-code/qwen-code-core';
 
 /** One agent, as the generated script's `AGENTS` literal carries it. */
+// 生成スクリプトの AGENTS リテラルに格納する担当者 1 人分。
 export interface WorkflowAgentSpec {
   /** The roster key — `check-coverage` looks the agent up under this. */
+  // 担当者一覧のキー。
+  // check-coverage はこれでエージェントを引く。
   key: string;
   /** The launch prompt, verbatim from `buildLaunch`. Passed, never built. */
+  // buildLaunch が算出した起動プロンプトをそのまま受け渡し、ここでは組み立てない。
   prompt: string;
 }
 
@@ -50,6 +64,8 @@ export interface WorkflowAgentSpec {
  * Exported so its behaviour can be executed and asserted directly, rather
  * than inferred from the text of a generated file.
  */
+// 各リテラルの後に続く、スクリプトの固定部分。
+// 生成ファイルのテキストから動作を推測せず、直接実行して検証できるようエクスポートする。
 export const FAN_OUT_BODY = `
 if (!Array.isArray(AGENTS) || AGENTS.length === 0) {
   // An empty roster is not a clean review, it is a review that dispatched
@@ -165,16 +181,25 @@ return {
  * roster is: the sandbox has no filesystem and the model's call carries one
  * path and no payload, so anything the script needs has to be in the script.
  */
+// 1 回のレビューの完全なスクリプト。
+// meta、担当者一覧、ワークツリー指定、サブエージェントの型、本文の順になる。
+// meta.phases はスキルのステップ名とそろえ、進行表示が実行中の工程を示すようにする。
+// worktreePath は計画のレビュー用ワークツリーで、なければ省略する。
+// サンドボックスにファイルシステムがなく、モデルの呼び出しが持つのはパスだけなので、担当者一覧と同様、スクリプトに必要な値をリテラルとして埋め込む。
 export function buildReviewWorkflowScript(
   agents: readonly WorkflowAgentSpec[],
   worktreePath?: string,
 ): string {
   // Only the two fields the script reads are serialized. A field written here
   // and read nowhere would be a claim the file does not keep.
+  // スクリプトが読む 2 フィールドのみをシリアライズする。
+  // 利用されないフィールドは、実際には守っていない契約を示すことになる。
   const roster = agents.map((a) => ({ key: a.key, prompt: a.prompt }));
   // `null`, not `undefined`: the script branches on truthiness, and a plan
   // that carried an empty string must reach the script as "no worktree"
   // rather than as a pin `agent()` would then refuse.
+  // undefined でなく null を使う。
+  // スクリプトは値の真偽で分岐するため、計画の空文字列は agent() が拒否する固定先ではなく、ワークツリーなしとして渡す。
   const pin =
     typeof worktreePath === 'string' && worktreePath ? worktreePath : null;
   return (

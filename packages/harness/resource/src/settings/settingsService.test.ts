@@ -345,6 +345,7 @@ it.each(['requestDispose', 'dispose'] as const)(
     ).toThrow('disposed');
     expect(() => service.watchFiles([], vi.fn())).toThrow('disposed');
     // Cache registries may still hold a WeakRef to a disposed, live service.
+    // キャッシュのレジストリが、破棄済みだがメモリー上に残っているサービスを WeakRef で参照していることがある。
     expect(() => service.invalidateAll()).not.toThrow();
     expect(() => service.invalidateAll()).not.toThrow();
     expect(settings.setValue('user', 'afterDispose', true)).toBe(true);
@@ -798,6 +799,7 @@ it.each([
       projectPath,
       sources,
       // A flag must not grant env trust to an otherwise untrusted project.
+      // 信頼されていないプロジェクトに、フラグだけで環境変数の読み込みを許可しない。
       flagSettings: { security: { folderTrust: { enabled: false } } },
     });
     expect(environment).toEqual(
@@ -1076,6 +1078,7 @@ it('notifies the host only for successful disk changes across all scopes', () =>
   }
   expect(persisted).toBe(3);
   // A disk change must invalidate host caches even when the runtime value is unchanged.
+  // 実行時の値が変わらなくても、ディスク上に変更があればホストのキャッシュを無効化する。
   write(userFile, { enabledPlugins: { demo: false } });
   expect(settings.setValue('user', ['enabledPlugins', 'demo'], true)).toBe(
     true,

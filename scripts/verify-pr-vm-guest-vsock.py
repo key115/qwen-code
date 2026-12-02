@@ -35,6 +35,7 @@ MAX_BUNDLE_BYTES = DEFAULT_MAX_BUNDLE_BYTES
 MAX_BRIDGE_CONNECTIONS = 64
 CHUNK_SIZE = 64 * 1024
 # Host collector defaults: maxChunkBytes=2048, maxFrameBytes=4096.
+# ホストのコレクターの既定値は maxChunkBytes=2048、maxFrameBytes=4096 である。
 UPLOAD_CHUNK_SIZE = 2048
 
 
@@ -131,6 +132,7 @@ def fetch_framed_item(args, command, max_bytes, out_file=None):
 
 def positive_safe_integer(value):
     # Numeric spellings such as 4.0 and 4e0 are also integers to the Node client.
+    # 4.0 や 4e0 のような数値表記も、Node のクライアントでは整数として扱う。
     return (
         type(value) in (int, float)
         and 0 < value < 2**53
@@ -311,6 +313,8 @@ def validate_input_manifest(manifest, max_bundle_bytes=MAX_BUNDLE_BYTES):
 def cmd_fetch_inputs(args):
     # guest-runner calls this helper with its own Namespace, which omits the
     # CLI-only flag; the default keeps that path on the guest ceiling.
+    # guest-runner は CLI 専用のフラグを含まない独自の Namespace をこのヘルパーに渡す。
+    # 既定値により、この経路でもゲスト側の上限を使う。
     max_bundle_bytes = getattr(args, "max_bundle_bytes", DEFAULT_MAX_BUNDLE_BYTES)
     if max_bundle_bytes <= 0:
         raise ValueError(f"--max-bundle-bytes must be positive (got {max_bundle_bytes})")
@@ -413,6 +417,7 @@ def handle_bridge_client(client, args, on_done):
             t2.join()
         except RuntimeError:
             # A relay which has already started may be blocked on a peer recv.
+            # すでに開始したリレーは、相手側からの受信（recv）を待っている場合がある。
             for sock in (client, upstream):
                 try:
                     sock.shutdown(socket.SHUT_RDWR)
@@ -449,6 +454,8 @@ def cmd_model_bridge(args):
     server.bind((args.listen, args.local_port))
     # Keep the listen backlog above MAX_BRIDGE_CONNECTIONS so bursts are
     # rejected in user space rather than overflowing Linux's SYN-cookie queue.
+    # リッスンのバックログは MAX_BRIDGE_CONNECTIONS より大きく保つ。短時間に接続が集中した
+    # とき、Linux の SYN-cookie キューをあふれさせる前にユーザー空間で拒否するためである。
     server.listen(max(128, MAX_BRIDGE_CONNECTIONS * 2))
     server.settimeout(0.25)
     host, port = server.getsockname()[:2]

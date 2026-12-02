@@ -138,6 +138,8 @@ export function usePluginStartupChecks(opts: {
     // Reconcile first: the jitter can be as short as 0ms, so scheduling before
     // it settles risks an update check writing the install records while the
     // reconcile is still writing them too.
+    // 先にインストール記録の整合を取る。
+    // ランダムな開始遅延は 0 ミリ秒になることもあるため、整合処理の完了前に更新確認をスケジュールすると、両方が同時にインストール記録を書き込みかねない。
     void run()
       .then(scheduleAutoUpdate)
       .catch((e: unknown) => {

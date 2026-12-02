@@ -68,6 +68,8 @@ import {
  * wrap capacity ourselves. Uses the same visual-width helpers the rest of
  * this dialog family relies on for column padding.
  */
+// 表示幅 usableWidth、最大 maxLines 行に収まるように本文を切り、切り詰めた末尾に省略記号を付ける。
+// Ink の truncate-end は複数行に折り返した全体を切り詰められないため、他のダイアログと同じ表示幅計算で収まる量を見積もる。
 function truncateToLines(
   text: string,
   maxLines: number,
@@ -77,6 +79,7 @@ function truncateToLines(
   const capacity = maxLines * usableWidth;
   if (getCachedStringWidth(text) <= capacity) return text;
   // Reserve 1 column for the trailing `…`.
+  // 末尾に省略記号を置くために1桁を残しておく。
   const target = Math.max(0, capacity - 1);
   let acc = 0;
   let out = '';
@@ -104,6 +107,10 @@ interface FzfResult {
  * - a promise: the change is blocked and the promise resolves to a built-in or
  *   host-registered translation key shown in place of the setting description.
  */
+// key の設定を切り替えてよいかを判定する。
+// undefined ならこの設定は判定の対象外で、既存の通知を残す。
+// null なら変更を許可して通知を消す。
+// Promise が返った場合は変更を止め、解決時に得た組み込みまたはホスト登録の翻訳キーの文言を設定の説明に代えて表示する。
 export type SettingChangeGuard = (
   key: string,
 ) => Promise<string> | null | undefined;
@@ -113,6 +120,7 @@ interface SettingsDialogProps {
   onRestartRequest?: () => void;
   availableTerminalHeight?: number;
   /** Product rules that block changing particular settings. */
+  // 特定の設定の変更を制限する、製品固有のルール。
   settingChangeGuard?: SettingChangeGuard;
 }
 
@@ -120,18 +128,25 @@ const MAX_ITEMS_TO_SHOW = 20;
 
 // CC-style height budget: 80% of terminal, clamped to [15, 30] rows so the
 // panel never feels cramped on short terminals nor drowns out huge ones.
+// CC に合わせ、端末の高さの80%を目安に、最小15行、最大30行を割り当てる。
+// 低い端末でも窮屈になりすぎず、高い端末も画面全体を占有しない。
 const PANEL_HEIGHT_RATIO = 0.8;
 const PANEL_HEIGHT_MIN = 15;
 const PANEL_HEIGHT_MAX = 30;
 
 // Bottom detail bar: 1 blank separator line + up to 2 description lines.
 // Long descriptions are truncated to fit via `truncateToLines` (appends `…`).
+// 一覧下部は区切りの空行1行と最大2行の説明欄に使う。
+// 長い説明を truncateToLines で収め、末尾に省略記号を付ける。
 const DESC_FOOTER_HEIGHT = 3;
 const DESC_MAX_LINES = 2;
 // Prompt-only footer (restart / privacy) when there's no description slot.
+// 説明欄を確保できないときは、フッターに再起動やプライバシーに関する案内だけを表示する。
 const PROMPT_FOOTER_HEIGHT = 2;
 // Approximate horizontal chrome around the description text (row indent +
 // container margins). Used to derive the wrap capacity from terminal width.
+// 説明の字下げとコンテナの余白が使う横幅の概算。
+// 端末幅から説明を折り返す位置を求めるのに使う。
 const DESC_HORIZONTAL_PADDING = 4;
 
 // Rows consumed by BaseTabDialog chrome that SettingsListPanel's own height
@@ -139,11 +154,16 @@ const DESC_HORIZONTAL_PADDING = 4;
 // footer-hint line's `marginTop`. SLP only reserves 1 row for that hint while
 // BaseTabDialog actually renders 2. Subtracting these keeps the dialog inside
 // its height budget instead of overflowing the terminal.
+// SettingsListPanel の高さ計算に含まれない BaseTabDialog の分を引く。
+// タブまたは見出しの行、その下の区切り、フッターのヒントの上余白が該当する。
+// パネル側はヒントに1行しか見込まないがダイアログ側では2行使うので、この差も考慮して画面内に収める。
 const BASE_DIALOG_CHROME_HEIGHT = 3;
 
 // Create a snapshot of the initial per-scope state of Restart Required Settings
 // This creates a nested map of the form
 // restartRequiredSetting -> Map { scopeName -> value }
+// 再起動が必要な設定の初期値を設定範囲ごとに保存する。
+// 各設定キーに対し、範囲名と値の対応を持つ入れ子のマップを作る。
 function getActiveRestartRequiredSettings(
   settings: SettingsState,
   definitions: ReturnType<typeof getFlattenedSchema>,
@@ -158,6 +178,8 @@ function getActiveRestartRequiredSettings(
     const scopeMap = new Map<string, string>();
     for (const [scopeName, scopeSettings] of scopes) {
       // Raw per-scope value (undefined if not in file)
+      // この範囲のファイルに実際にある値。
+      // ファイルに設定がなければ undefined。
       const value = isInSettingsScope(key, scopeSettings)
         ? getEffectiveValue(key, scopeSettings, definitions)
         : undefined;
@@ -175,6 +197,7 @@ export function SettingsDialog({
   settingChangeGuard,
 }: SettingsDialogProps): React.JSX.Element {
   // Reactive settings from store (re-renders on any settings change)
+  // ストアから最新の設定を読み、どの設定が変わっても再描画する。
   const { settings, setSetting } = useSettingsStore();
   const config = useConfig();
   const definitions = getFlattenedSchema(
@@ -213,11 +236,13 @@ export function SettingsDialog({
   );
 
   // Snapshot restart-required values at mount time for diff tracking
+  // 再起動が必要な設定の値を初回表示時に記録し、後の変更との比較に使う。
   const [activeRestartRequiredSettings] = useState(() =>
     getActiveRestartRequiredSettings(settings, definitions),
   );
 
   // Search state
+  // 検索の状態
   const [searchQuery, setSearchQuery] = useState('');
   const [filteredKeys, setFilteredKeys] = useState<string[]>(
     () => visibleSettingKeys,
@@ -243,6 +268,7 @@ export function SettingsDialog({
   }, [visibleSettingKeys, definitions, locale, getUiText]);
 
   // Perform search
+  // 検索を実行する。
   useEffect(() => {
     let active = true;
     if (!searchQuery.trim() || !fzfInstance) {
@@ -274,6 +300,8 @@ export function SettingsDialog({
   // Track whether a restart is required to apply the changes in the Settings json file
   // This does not care for inheritance
   // It checks whether a proposed change from this UI to a settings.json file requires a restart to take effect in the app
+  // この画面から settings.json に加えた変更をアプリに反映するために再起動が必要かを追跡する。
+  // 設定の継承関係は判定に含めない。
   const pendingRestartRequiredSettings = useMemo(() => {
     const changed = new Set<string>();
     const scopes: Array<[string, Settings]> = [
@@ -282,6 +310,7 @@ export function SettingsDialog({
     ];
 
     // Iterate through the nested map snapshot in activeRestartRequiredSettings, diff with current settings
+    // activeRestartRequiredSettings に保存した範囲別の初期値をたどり、現在の設定と比較する。
     for (const [key, initialScopeMap] of activeRestartRequiredSettings) {
       for (const [scopeName, scopeSettings] of scopes) {
         const currentValue = isInSettingsScope(key, scopeSettings)
@@ -290,7 +319,7 @@ export function SettingsDialog({
         const initialJson = initialScopeMap.get(scopeName);
         if (JSON.stringify(currentValue) !== initialJson) {
           changed.add(key);
-          break; // one scope changed is enough
+          break; // one scope changed is enough（どれか1つの範囲に変更があればよい。）
         }
       }
     }
@@ -300,6 +329,7 @@ export function SettingsDialog({
   const showRestartPrompt = pendingRestartRequiredSettings.size > 0;
 
   // Calculate max width for the left column (Label/Description) to keep values aligned or close
+  // 値の位置ができるだけそろうように、左側にあるラベルと説明の欄の最大幅を求める。
   const maxLabelOrDescriptionWidth = useMemo(() => {
     let max = 0;
     for (const key of visibleSettingKeys) {
@@ -333,12 +363,14 @@ export function SettingsDialog({
   ]);
 
   // Search input buffer
+  // 検索語の入力バッファ
   const searchBuffer = useSearchBuffer({
     initialText: '',
     onChange: setSearchQuery,
   });
 
   // Generate items for SettingsListPanel
+  // SettingsListPanel に渡す項目を作る。
   const settingKeys = searchQuery ? filteredKeys : visibleSettingKeys;
   const items: SettingsDialogItem[] = useMemo(() => {
     const scopeSettings = settings.forScope(selectedScope).settings;
@@ -349,6 +381,7 @@ export function SettingsDialog({
       const type: SettingsType = getDialogInputType(definition);
 
       // Get the display value (with * indicator if modified)
+      // 変更済みならアスタリスクを添えた表示用の値を取得する。
       const runtimeDefaultValue = getRuntimeDefaultValue(key, config);
       const usesRuntimeDefault =
         runtimeDefaultValue !== undefined &&
@@ -358,6 +391,7 @@ export function SettingsDialog({
         : getDisplayValue(key, scopeSettings, mergedSettings, definitions);
 
       // Get the scope message (e.g., "(Modified in Project)")
+      // 「(Modified in Project)」のように、どの範囲で変更されたかを示す文言を取得する。
       const scopeMessage = getLocalizedScopeMessageForSetting(
         key,
         selectedScope,
@@ -366,13 +400,16 @@ export function SettingsDialog({
       );
 
       // Grey out values that defer to defaults
+      // 既定値に従う項目は薄く表示する。
       const isGreyedOut = !isInSettingsScope(key, scopeSettings);
 
       // Some settings can be edited by an inline editor
+      // 一部の設定は一覧内のエディターで直接編集できる。
       const rawValue = usesRuntimeDefault
         ? runtimeDefaultValue
         : getEffectiveValue(key, scopeSettings, definitions);
       // An unset Code Mode shows the mode the next start resolves to.
+      // Code Mode が未設定なら、次回の起動時に選ばれるモードを表示する。
       const displayedValue =
         key === 'codeMode.mode' && rawValue === undefined
           ? (mergedSettings.codeMode?.mode ?? config.getCodeModeDefaultMode())
@@ -387,6 +424,8 @@ export function SettingsDialog({
         displayValue = `${localizedOption}${isInSettingsScope(key, scopeSettings) ? '*' : ''}`;
       }
       // The inline editor needs a string but non primitive settings like Arrays and Objects exist
+      // 一覧内のエディターには文字列を渡す。
+      // 設定には配列やオブジェクトのように、文字列以外の値もある。
       const editValue = getEditValue(type, rawValue);
 
       const text = getLocalizedSettingText(key, definition, getUiText, locale);
@@ -419,6 +458,7 @@ export function SettingsDialog({
   }, []);
 
   // Toggle handler for boolean/enum settings
+  // 真偽値または列挙型の選択肢を切り替える処理。
   const handleItemToggle = useCallback(
     (key: string, item: SettingsDialogItem) => {
       const definition = getSettingDefinition(key, definitions);
@@ -454,7 +494,7 @@ export function SettingsDialog({
         if (currentIndex !== -1 && currentIndex < options.length - 1) {
           newValue = options[currentIndex + 1].value;
         } else {
-          newValue = options[0].value; // loop back to start.
+          newValue = options[0].value; // loop back to start.（最後の選択肢を越えたら先頭へ戻る。）
         }
       } else {
         return;
@@ -470,6 +510,7 @@ export function SettingsDialog({
   );
 
   // For inline editor
+  // 一覧内のエディターで使う。
   const handleEditCommit = useCallback(
     (key: string, newValue: string, _item: SettingsDialogItem) => {
       const definition = getSettingDefinition(key, definitions);
@@ -486,6 +527,7 @@ export function SettingsDialog({
   );
 
   // Clear/reset handler - removes the value from settings.json so it falls back to default
+  // 設定をリセットすると settings.json から値を取り除き、既定値が使われるようにする。
   const handleItemClear = useCallback(
     (key: string, _item: SettingsDialogItem) => {
       setSetting(selectedScope, key, undefined);
@@ -498,9 +540,11 @@ export function SettingsDialog({
   }, [onSelect, selectedScope]);
 
   // Custom key handler for restart key
+  // 再起動のショートカットを処理する。
   const handleKeyPress = useCallback(
     (key: Key, _currentItem: SettingsDialogItem | undefined): boolean => {
       // 'r' key for restart
+      // r キーで再起動する。
       if (showRestartPrompt && key.sequence === 'r') {
         if (onRestartRequest) onRestartRequest();
         return true;
@@ -511,11 +555,14 @@ export function SettingsDialog({
   );
 
   // Decisions on what features to enable
+  // 有効にする機能を決める。
   const hasProject = settings.project.path !== undefined;
 
   // CC-style effective height: min(terminal budget passed by DialogManager,
   // clamp(rows * 0.8, 15, 30)). This keeps the list tall enough to show many
   // items on tall terminals without swallowing the whole screen.
+  // CC と同じく、端末の行数の80%を15〜30行に収めた値と、DialogManager が渡した利用可能な高さのうち、小さい方を使う。
+  // 高い端末で多くの項目を表示でき、画面全体を占有しない。
   const { stdout } = useStdout();
   const terminalRows = stdout?.rows ?? 40;
   const terminalCols = stdout?.columns ?? 80;
@@ -528,6 +575,7 @@ export function SettingsDialog({
       ? Math.min(availableTerminalHeight, clampedIdealHeight)
       : clampedIdealHeight;
   // The scope blurb above the list is part of this dialog's own chrome.
+  // 一覧上部にある設定範囲の説明も、このダイアログの高さに含める。
   const scopeDescription = getLocalizedScopeDescription(
     selectedScope,
     i18n.get,

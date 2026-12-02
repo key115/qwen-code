@@ -23,11 +23,13 @@ import { renderWithProviders } from '../../test-utils/render.js';
 import { waitFor } from '../../test-utils/async.js';
 
 // Real renderer by default; individual tests can swap in a fake result.
+// 既定は実際のレンダラーで、テストごとに偽の結果に差し替えられる。
 const renderOverride = vi.hoisted(() => ({
   fn: null as null | ((source: string) => unknown),
 }));
 // Holds the dynamic import open until a test releases it, so the
 // not-yet-loaded frame is observable.
+// ロード前のフレームを観測できるよう、テストが解除するまで動的インポートの完了を遅らせる。
 const loadGate = vi.hoisted(() => {
   let release: () => void = () => {};
   const opened = new Promise<void>((resolve) => {
@@ -99,6 +101,7 @@ describe('<MermaidBlock /> via <MarkdownDisplay />', () => {
   });
 
   // Runs first on purpose: the renderer module is loaded once per process.
+  // レンダラーモジュールはプロセスごとに一度だけ読み込むため、意図的にこのテストを最初に実行する。
   it('shows the source until the renderer loads, then the diagram', async () => {
     const result = await renderWithProviders(
       <MarkdownDisplay {...baseProps} text={fence(FLOWCHART)} />,
@@ -269,6 +272,9 @@ describe('<MermaidBlock /> via <MarkdownDisplay />', () => {
 // Colors cannot be asserted from rendered frames: the test terminal strips
 // them (SVG snapshots of colored output are skipped repo-wide for the same
 // reason), so the role mapping is checked directly.
+// テスト端末が色を取り除くため、描画フレームから色は検証できない。
+// 同じ理由でリポジトリ全体で色付き出力の SVG スナップショットをスキップしている。
+// ここでは役割と色の対応を直接確認する。
 describe('mermaidRoleColor', () => {
   it('maps diagram roles onto theme colors', () => {
     expect(mermaidRoleColor('border')).toBe(theme.border.default);

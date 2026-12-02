@@ -54,6 +54,9 @@ import static org.mockito.Mockito.when;
  * H4f delivery: every outcome is read from the task's committed record,
  * never from the wire answer, and an unproven delivery parks after its
  * budget instead of holding the Session's operation slot forever.
+ *
+ * H4f の配送。結果はすべてタスクのコミット済み記録から読み、通信上の応答は使わない。
+ * 配送を証明できない場合は回数上限で保留し、セッションの操作枠を永久に占有しない。
  */
 class TaskCancelCoordinatorTest {
     private static final String TENANT = "tenant";
@@ -130,6 +133,7 @@ class TaskCancelCoordinatorTest {
     @Test
     void aStopAlreadyRecordedCoalescesWithoutDelivery() {
         // The close cascade or another cancel recorded it first.
+        // 終了の連鎖処理または別のキャンセルが先に記録した。
         target.set(childRun("running", true));
         coordinator.dispatch(TENANT, SESSION, OPERATION);
         assertThat(sent).isEmpty();
@@ -138,6 +142,8 @@ class TaskCancelCoordinatorTest {
                 eq(TaskCancelOutcome.completed()), eq(0L));
         // A run that settled after its stop request keeps the request, so
         // the cancel was recorded whatever settled the run after it.
+        // 停止要求後に確定した実行はその要求を保持する。その後何が実行を確定させたとしても、キャンセルは
+        // 記録されている。
         target.set(childRun("completed", true));
         coordinator.dispatch(TENANT, SESSION, OPERATION);
         assertThat(sent).isEmpty();
@@ -165,6 +171,7 @@ class TaskCancelCoordinatorTest {
     void aRefusalIsJudgedByTheRecordNotTheWire() {
         // The authority refused because the run settled meanwhile: a
         // natural completion that won the race keeps its outcome.
+        // その間に実行が確定したため権限主体が拒否した。競合に先んじた自然終了の結果を維持する。
         target.set(childRun("running", false));
         harnessFailure.set(new IllegalStateException("409"));
         doAnswer(args -> {
@@ -177,6 +184,7 @@ class TaskCancelCoordinatorTest {
                 eq(TaskCancelOutcome.failed("task_already_settled")),
                 eq(0L));
         // A lost reply after the commit landed completes it instead.
+        // コミット後に応答だけを失った場合は、代わりに完了として扱う。
         target.set(childRun("running", false));
         doAnswer(args -> {
             target.set(childRun("running", true));
@@ -209,6 +217,8 @@ class TaskCancelCoordinatorTest {
 
     // A claim that outlived its lease never counted a retry, so the
     // budget counts claims: one past it parks on the record alone.
+    // リースより長く保持した操作権では再試行回数が増えていないため、上限の判定では操作権取得を数える。
+    // 上限を1回超えたら記録だけで保留する。
     @Test
     void aClaimPastTheBudgetParksWithoutSending() {
         target.set(childRun("running", false));
@@ -222,6 +232,7 @@ class TaskCancelCoordinatorTest {
                         "task_cancel_unconfirmed")), anyLong());
         // The record still decides first: a stop recorded meanwhile
         // completes it even past the budget.
+        // 最初に判断するのは引き続き記録である。その間に停止が記録されていれば、上限を超えても完了する。
         target.set(childRun("running", true));
         coordinator.dispatch(TENANT, SESSION, OPERATION);
         verify(store).settleTaskCancel(eq(TENANT), eq(SESSION),
@@ -232,6 +243,8 @@ class TaskCancelCoordinatorTest {
 
     // A delivery that outlasts its lease keeps it, so no other worker
     // re-claims the operation underneath the hanging send.
+    // 配送がリース期間を超えてもリースを維持し、送信が応答待ちの間に別のワーカーが操作権を取り直さない
+    // ようにする。
     @Test
     void aSlowDeliveryRenewsItsLease() {
         ManagedAgentProperties properties = new ManagedAgentProperties();
@@ -262,6 +275,10 @@ class TaskCancelCoordinatorTest {
     // hold the claim, renewing its lease, for good: the delivery stops
     // waiting at the attempt deadline, so the claim retries and, at the
     // budget, parks like any other unproven outcome.
+    // 送信が戻らない場合（半開きの Harness ストリームの読み取り待ちでクライアントの終了処理が詰まり、
+    // 割り込みも効かない場合など）、リースを更新しながら操作権を永久に保持してはならない。
+    // 試行の期限で配送の待機を打ち切って再試行可能にし、ほかの結果不明の場合と同様に回数上限で保留
+    // する。
     @Test
     void aSendThatNeverReturnsIsAbandonedAtTheAttemptDeadline()
             throws Exception {
@@ -297,6 +314,8 @@ class TaskCancelCoordinatorTest {
             // The abandoned claim stops renewing its lease: the count
             // settles once the delivery returns, where it renewed every
             // 10 ms while the send ran.
+            // 断念した操作権のリース更新は止まる。送信中は10msごとに更新されていたが、配送処理が戻ると回数
+            // はそれ以上増えない。
             assertThat(renewals()).isPositive();
             long settled = settledRenewals();
             Thread.sleep(150);
@@ -316,6 +335,7 @@ class TaskCancelCoordinatorTest {
             assertThat(sent).hasSize(2);
 
             // Released, each abandoned send says how it ended.
+            // 待機を解除した後、断念された各送信はそれぞれの終了結果を報告する。
             release.countDown();
             ILoggingEvent returned = awaitLog(
                     "Abandoned task cancel send returned");
@@ -329,6 +349,8 @@ class TaskCancelCoordinatorTest {
 
     // A send that fails after it was abandoned logs the failure with its
     // cause chain, where the interrupt that abandoned it shows.
+    // 断念後に失敗した送信は原因連鎖を含めて失敗をログに記録する。そこには断念のきっかけとなった
+    // 割り込みも現れる。
     @Test
     void anAbandonedSendThatFailsLateLogsItsCause() throws Exception {
         ExecutorService executor = Executors.newCachedThreadPool();
@@ -365,6 +387,7 @@ class TaskCancelCoordinatorTest {
 
     // An interrupted delivery abandons its send the same way: the send
     // still logs how it ended.
+    // 配送を中断した場合も同じ方法で送信を断念し、送信は自身の終了結果をログに残す。
     @Test
     void anInterruptedDeliveryAbandonsItsSendToo() throws Exception {
         ExecutorService executor = Executors.newCachedThreadPool();
@@ -408,6 +431,7 @@ class TaskCancelCoordinatorTest {
         while (System.nanoTime() < deadline) {
             List<ILoggingEvent> events;
             // Appends hold the appender's monitor; copy under it too.
+            // 追記時は appender のモニターを保持する。コピーも同じモニターの下で行う。
             synchronized (logged) {
                 events = new java.util.ArrayList<>(logged.list);
             }
@@ -422,18 +446,21 @@ class TaskCancelCoordinatorTest {
     }
 
     // Like the real wedge (a lock wait), the held send ignores interrupts.
+    // 実際に処理が止まる場合（ロック待ち）と同様に、待機させた送信は割り込みを無視する。
     private static void awaitIgnoringInterrupts(CountDownLatch release) {
         while (release.getCount() > 0) {
             try {
                 release.await();
             } catch (InterruptedException ignored) {
                 // keep holding
+                // そのまま待機を続ける。
             }
         }
     }
 
     // A Harness configured with longer requests raises the deadline; it
     // never drops below the floor.
+    // Harness の要求に長めの制限を設定すると期限も延びるが、下限を下回ることはない。
     @Test
     void theAttemptDeadlineCoversFourHarnessRequests() {
         assertThat(coordinator.attemptDeadline())
@@ -564,6 +591,8 @@ class TaskCancelCoordinatorTest {
 
     // H4f-b: a workflow run rides the same record-first delivery — the
     // kind gate admits it and every outcome is read from its record.
+    // H4f-b。ワークフローの実行も同じく記録を優先する配送処理を使う。種別の検査はこれを受け付け、
+    // 結果はすべて自身の記録から読む。
     @Test
     void aLiveWorkflowRunTakesTheStopRequestAndCompletesFromTheRecord() {
         target.set(workflowRun("running", false));
@@ -601,6 +630,8 @@ class TaskCancelCoordinatorTest {
     // H4f-c: a background process is stopped through the Broker, never
     // the child operation route, and the record its stop-marked end
     // settled is the only outcome that counts.
+    // H4f-c。バックグラウンドプロセスの停止には子操作の経路を使わず Broker を経由する。
+    // 停止の印を伴う終了によって確定した記録だけを結果として扱う。
     @Test
     void aLiveBackgroundShellIsStoppedThroughTheBroker() {
         target.set(shellRun("running", false, null));
@@ -615,6 +646,8 @@ class TaskCancelCoordinatorTest {
 
     // A Monitor's record carries no stop request: its stop_requested
     // settlement is the statement that the stop was recorded.
+    // Monitor の記録には停止要求そのものがない。stop_requested という確定結果が、停止要求を記録した
+    // ことを示す。
     @Test
     void aMonitorCompletesFromItsStopRequestedSettlement() {
         target.set(monitorRun("running", null));
@@ -628,6 +661,8 @@ class TaskCancelCoordinatorTest {
 
     // A natural end the stop's own status read found first wins: the
     // record ended without a stop, so the cancel can never land.
+    // 停止処理自身の状態取得が先に自然終了を見つけた場合、その結果を優先する。停止なしで記録が終わって
+    // いるので、キャンセルが成立することはない。
     @Test
     void aBackgroundProcessThatEndedFirstKeepsItsOutcome() {
         target.set(shellRun("running", false, null));
@@ -650,6 +685,8 @@ class TaskCancelCoordinatorTest {
     // An unproven stop (the worker could not prove the end) or a missing
     // Broker proves nothing: the record is read again and the delivery
     // retries on the budget.
+    // 停止をワーカーが証明できない場合も Broker が見つからない場合も、終了の証拠はない。
+    // 記録を読み直し、回数上限に従って配送を再試行する。
     @Test
     void anUnprovenBackgroundStopRetriesFromTheRecord() {
         target.set(monitorRun("running", null));
@@ -675,6 +712,8 @@ class TaskCancelCoordinatorTest {
     // A Broker stop that never settles is abandoned at the attempt
     // deadline like any send: the interrupt reaches the wait on the stage,
     // so the send's thread is given back instead of held until it settles.
+    // Broker の停止要求が完了しなければ、ほかの送信と同様に試行期限で断念する。ステージの待機には
+    // 割り込みが届くため、完了まで送信用のスレッドを保持せず解放できる。
     @Test
     void anAbandonedBackgroundStopGivesItsThreadBack() throws Exception {
         ExecutorService executor = Executors.newCachedThreadPool();
@@ -701,6 +740,8 @@ class TaskCancelCoordinatorTest {
     // #13746 F3: a pending delivery takes its cancel through its route
     // Session's channel operation route; its cancelRequested flag is the
     // request the outcome is read from.
+    // #13746 F3。配送待ちのキャンセルは、配送経路のセッションが持つチャネル操作経路を通る。
+    // その cancelRequested フラグが結果判定の根拠となる要求である。
     @Test
     void aPendingDeliveryTakesItsCancelThroughTheChannelRoute() {
         List<Map<String, Object>> channel = new CopyOnWriteArrayList<>();
@@ -725,6 +766,8 @@ class TaskCancelCoordinatorTest {
     // An adapter that claimed it first keeps sending it: the request is
     // recorded and the delivery keeps its natural outcome; one that was
     // delivered without a request fails the cancel definitively.
+    // 先に取得したアダプターは送信を続ける。要求は記録し、配送自身の結果を維持する。要求記録のないまま
+    // 配送済みのものではキャンセルを最終的な失敗とする。
     @Test
     void aDeliveryClaimedFirstKeepsItsOutcome() {
         when(harness.runChannelOperation(eq(TENANT), eq(SESSION), any()))
@@ -751,6 +794,9 @@ class TaskCancelCoordinatorTest {
     // lacks the execution grant the cancel sends nothing, retries and
     // parks. Parked, it is never sent again, so a delivery an adapter sent
     // after the grant returned fails it from the record.
+    // チャネル経路はキャッシュ済みの接続を含め、操作のたびに経路のセッションの Workspace 権限を再確認
+    // する。作成者に実行許可がなければキャンセルは何も送らず再試行して保留する。保留後は送信し直さない
+    // ため、許可復帰後にアダプターが配送済みなら、記録を根拠にキャンセルを失敗とする。
     @Test
     void aDeliveryCancelTheRouteRefusesParksAndSettlesFromTheRecord() {
         when(harness.runChannelOperation(eq(TENANT), eq(SESSION), any()))
@@ -769,6 +815,7 @@ class TaskCancelCoordinatorTest {
                 eq(1_000 + TaskCancelCoordinator.PARKED_RECHECK.toMillis()));
 
         // Parked, only the reconciler (D7-2) reads it, from the record.
+        // 保留後は照合処理（D7-2）だけが記録から読み取る。
         ParkedOperation parked = new ParkedOperation(TENANT, SESSION,
                 OPERATION, "TASK_CANCEL");
         when(store.findParkedOperations(
@@ -795,6 +842,9 @@ class TaskCancelCoordinatorTest {
     // fresh one before a turn or the close acquires it again) cannot stop
     // the process on any retry: the cancel parks at once, so it stops
     // holding the Session's operation slot and the close goes ahead.
+    // Runtime セッションのコンテキストを持たない Broker プロセス（新規プロセスで、ターンや終了処理
+    // による再取得より前など）は、何度再試行してもそのプロセスを停止できない。そのためキャンセルは
+    // 直ちに保留し、セッションの操作枠を空けて終了処理を進める。
     @Test
     void aStopTheBrokerCannotReachHereParksAtOnce() {
         target.set(shellRun("running", false, null));
@@ -817,6 +867,8 @@ class TaskCancelCoordinatorTest {
 
     // The record is read again before the park: a process that ended
     // while the unreachable stop was tried settles the cancel instead.
+    // 保留する前に記録を読み直す。到達できない停止要求を試す間にプロセスが終了していれば、
+    // 代わりにキャンセルを確定する。
     @Test
     void anUnreachableStopOverAnEndedProcessSettlesFromTheRecord() {
         target.set(shellRun("running", false, null));

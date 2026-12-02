@@ -65,6 +65,13 @@ import static org.mockito.Mockito.when;
  * certifies a completion) — except while a live Harness still holds the
  * journal writer, where the close can still succeed; an action response
  * whose resolution endpoint stays down completes with a failure code.
+ *
+ * #13182 の指摘3の回帰テスト。SessionLifecycleCoordinator と ActionResponseCoordinator は、
+ * RuntimeException のたびに無期限に再登録せず、操作の再試行上限（maxOperationRetries、既定10回）
+ * で終端状態にする。確定できないライフサイクル操作は失敗コードを保ち FAILED で終える。
+ * 完了の証拠はないため、セッションは保留状態を維持する。ただし稼働中の Harness がジャーナル
+ * 書き込み権を持つ間は、まだ終了が成功しうる。アクション応答の解決先が停止し続ければ失敗コード
+ * 付きで完了する。
  */
 class OperationRetryTerminalStateTest {
     private static final ContextBinding BOUND_WORKSPACE =
@@ -83,6 +90,11 @@ class OperationRetryTerminalStateTest {
     // so its charged count stays 0 and a charged-count gate would never
     // publish it — the rows whose exempt count equals the attempt count pin
     // that (review round 4, R4-2).
+    // 稼働中のジャーナル書き込み主体は、上限を理由に打ち切ってはならない唯一の確定阻害要因である。
+    // 書き込みが止まれば終了できるので、失敗を記録せず待機を続ける。上限を過ぎたら通常の再試行に見せ
+    // ず、コード付きの recovery_blocked を公開する。待機は回数に算入せず、終了処理自身の回数枠を温存
+    // する。公開の判定には算入回数でなく総試行回数を使う。待機だけが続くと算入回数は0のままである
+    // ため、例外回数が総試行回数と等しい行でこれを検証する（レビュー第4回、R4-2）。
     @ParameterizedTest(name = "attemptCount = {0}, lifecycleProtocol = {1},"
             + " budgetExemptAttempt = {2}")
     @CsvSource({"10, 0, 0", "40, 0, 0", "10, 1, 0", "40, 1, 0", "10, 0, 10",
@@ -110,6 +122,8 @@ class OperationRetryTerminalStateTest {
         when(harness.closeSession(any(OperationRecord.class))).thenReturn("boot-1");
         // Another live Harness keeps the Session's journal writer, so the
         // close cannot settle yet: settle() throws on every attempt.
+        // 別の稼働中の Harness がセッションのジャーナル書き込み権を保っており、まだ終了を確定できない
+        // ため、試行のたびに settle() が例外を投げる。
         when(sessionStore.hasLiveWriter("tenant", "session"))
                 .thenReturn(true);
 
@@ -155,6 +169,8 @@ class OperationRetryTerminalStateTest {
     // has: an operation that waited out a live writer past the budget is
     // rescheduled after the writer stops, not terminated on its first
     // unblocked failure (review round 6, R6-3).
+    // 書き込み主体を待つ間は、終了処理自身の回数枠を消費しない。上限を超えて待機した操作でも、
+    // 書き込みが止まった後の最初の失敗で打ち切らず再登録する（レビュー第6回、R6-3）。
     @Test
     void aCloseThatWaitedOutALiveWriterKeepsItsFullBudget() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -169,6 +185,7 @@ class OperationRetryTerminalStateTest {
                         "ACTIVE", "boot-1", null, 0, 0, 1, 1, null, 1));
         when(harness.isAvailable()).thenReturn(true);
         // The writer is gone, but the Harness call itself still fails.
+        // 書き込み主体はすでにいないが、Harness の呼び出し自体は失敗し続ける。
         when(harness.closeSession(any(OperationRecord.class)))
                 .thenThrow(new IllegalStateException("harness unreachable"));
         when(sessionStore.hasLiveWriter("tenant", "session"))
@@ -211,6 +228,12 @@ class OperationRetryTerminalStateTest {
     // wait, publication reads the raw attempt count: with every attempt
     // exempt (10 of 10) the charged count is 0 and the wait still publishes
     // (review round 4, R4-2).
+    // Java はクライアント構築時の Harness の起動識別子を固定するため、Harness 再起動後は Java
+    // も再起動するまで全呼び出しが世代エラーになる。これはこのレプリカの見ている状態が古いことによる
+    // もので、終了処理自体の失敗ではない。上限後も復旧不能な終端を記録せず待機する（レビュー第6回、
+    // R6-3）。ただし、再起動が必要な運用者が無期限の待機を通常の再試行と区別できるよう、待機を公開
+    // する。書き込み待ちと同様に総試行回数を使うため、10回中10回が例外で算入回数が0でも公開する
+    // （レビュー第4回、R4-2）。
     @ParameterizedTest(name = "budgetExemptAttempt = {0}")
     @ValueSource(ints = {0, 10})
     void aStaleHarnessViewPublishesItsWaitPastTheBudget(
@@ -251,6 +274,8 @@ class OperationRetryTerminalStateTest {
             // Past the budget the stale-view wait is published like the
             // writer wait: recovery_blocked with its own code, still
             // budget-exempt so the wait itself stays unbounded.
+            // 上限を過ぎた古い状態の待機は書き込み待ち同様に公開する。固有コードを付けた recovery_blocked
+            // とし、待機自体は無制限に続けられるよう、引き続き回数に算入しない。
             verify(store).blockLifecycleOperation(eq("tenant"), eq("session"),
                     eq("op-close"), anyString(), eq(1L),
                     eq("hosted_harness_generation_mismatch"), anyLong(),
@@ -270,6 +295,10 @@ class OperationRetryTerminalStateTest {
     // lease, which the close does not wait on once this replica adopts the
     // new generation — so the published code is the generation mismatch,
     // not the writer wait (review R1-30).
+    // 両条件が重なる場合は、実際に終了を制限している待機を示す。書き込み主体が生きていて世代エラーも出
+    // ているのは、旧起動インスタンスのリースがまだ有効な状態である。このレプリカが新世代を採用すれば
+    // 終了はそのリースを待たないため、書き込み待ちでなく世代不一致のコードを公開する（レビュー
+    // R1-30）。
     @Test
     void aStaleHarnessViewBesideALiveWriterPublishesTheGenerationMismatch() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -286,6 +315,7 @@ class OperationRetryTerminalStateTest {
         when(harness.closeSession(any(OperationRecord.class))).thenThrow(
                 mock(HarnessGenerationFailure.class));
         // The old boot's writer lease has not expired yet.
+        // 旧起動インスタンスの書き込みリースはまだ失効していない。
         when(sessionStore.hasLiveWriter("tenant", "session"))
                 .thenReturn(true);
 
@@ -323,6 +353,8 @@ class OperationRetryTerminalStateTest {
     // Below the budget the same stale view is still a plain budget-exempt
     // reschedule: publication is what spending the budget buys, not the
     // first response to a generation error.
+    // 上限未満なら、同じ古い状態でも回数に算入せず通常どおり再登録する。待機の公開は上限を使い切った
+    // 結果であり、世代エラーの初回から行うものではない。
     @Test
     void aStaleHarnessViewReschedulesExemptlyBelowTheBudget() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -376,6 +408,9 @@ class OperationRetryTerminalStateTest {
     // row reads recovery_blocked with session_close_writer_live instead of
     // staying byte-identical to a healthy pending retry, and the recovery
     // scan re-drives it (review round 6, R6-2).
+    // ACTIVE セッションで受け付けた削除も、終了と同じように稼働中の書き込み主体を待つ。
+    // 上限を過ぎると通常の再試行と同じバイト列のままにせず、session_close_writer_live 付きの
+    // recovery_blocked を公開し、復旧走査が再び駆動する（レビュー第6回、R6-2）。
     @Test
     void anActiveSessionDeletePublishesTheWriterWaitPastTheBudget() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -431,6 +466,8 @@ class OperationRetryTerminalStateTest {
     // writer the settle can never succeed, so the operation terminates as
     // FAILED with the cause recorded — the Session is not flipped and no
     // completion event is appended.
+    // 10は上限を使い切った値、40は大きく超えた値。稼働中の書き込み主体がなく確定が決して成功しない
+    // 場合、原因を記録して FAILED で終了する。セッション状態を切り替えず、完了イベントも追加しない。
     @ParameterizedTest(name = "attemptCount = {0}")
     @ValueSource(ints = {10, 40})
     void lifecycleOperationTerminatesWithAFailureCodeAfterTheBudgetIsSpent(
@@ -449,6 +486,7 @@ class OperationRetryTerminalStateTest {
         when(harness.isAvailable()).thenReturn(true);
         // The writer is already gone and the Harness call itself keeps
         // failing — a settle the operation can never complete.
+        // 書き込み主体はすでにいないが、Harness の呼び出し自身が失敗し続け、操作では確定できない。
         when(harness.closeSession(any(OperationRecord.class)))
                 .thenThrow(new IllegalStateException("harness unreachable"));
         when(sessionStore.hasLiveWriter("tenant", "session"))
@@ -474,6 +512,7 @@ class OperationRetryTerminalStateTest {
             coordinator.dispatch("tenant", "session", "op-close");
 
             // The terminal state still drains the Session's Runtime binding.
+            // 終端状態でもセッションの Runtime バインディングをドレインする。
             verify(runtimeWarmer).drain("session");
             verify(store).failOperation(eq("tenant"), eq("session"),
                     eq("op-close"), anyString(), eq(1L),
@@ -493,6 +532,10 @@ class OperationRetryTerminalStateTest {
     // Runtime binding's release cannot run while the journal writer is
     // still live, and a terminal record would strand both behind a row
     // nothing re-drives (review round 9, R7-3).
+    // Harness に停止を求める前に拒否された終了処理は、元の失敗コードを保持する。終端を記録せず、
+    // 回数に算入しない recovery_blocked の待機として公開する。ジャーナル書き込み主体が生きている間は
+    // Runtime バインディングを解放できず、終端にすると再処理されない行に両方を取り残すためである
+    // （レビュー第9回、R7-3）。
     @ParameterizedTest
     @ValueSource(ints = {0, 1})
     void blockedLifecycleOperationPublishesItsCodeWhileAWriterIsLive(
@@ -514,6 +557,10 @@ class OperationRetryTerminalStateTest {
         // Harness is asked to stop, so the Harness keeps the writer lease —
         // and past the budget the wait is published with the refusal's code
         // instead of terminating (review round 9, R7-3).
+        // 接続済みセッションで、事前準備の担当が元のワーカーの停止を確認できない場合、settle() は
+        // workspace_close_identity_unverified を投げ、どの試行も blocked と判定する。Harness
+        // に停止を求める前の拒否なので書き込みリースは維持され、上限後も終了せず拒否コードで待機を公開
+        // する（レビュー第9回、R7-3）。
         when(store.requireSession("tenant", "session")).thenReturn(
                 new SessionRecord("tenant", "session", "qwen-code", null,
                         null, "ACTIVE", "boot-1", null, 0, 0, 0, 1, 1, null,
@@ -549,6 +596,7 @@ class OperationRetryTerminalStateTest {
             verify(store, never()).retryOperation(anyString(), anyString(),
                     anyString(), anyString(), anyLong(), anyLong());
             // A bound Session is never drained through the unbound path.
+            // 接続済みのセッションを未接続用の経路でドレインすることはない。
             verify(runtimeWarmer, never()).drain(anyString());
         } finally {
             coordinator.stopRenewals();
@@ -563,6 +611,10 @@ class OperationRetryTerminalStateTest {
     // would stand while the Runtime binding's release it owes could never
     // run under the live writer (review round 9, R7-3). Once the writer
     // stops, the same budget terminates the refusal for real.
+    // セッションの書き込みリースを Harness が持つ間に起きる永続的な確定拒否は、書き込み待ちではない。
+    // 停止を求める前に拒否しているため、毎回書き込み主体は生きている。終端にすると、なお必要な
+    // Runtime バインディングの解放が実行できないままになるので、待機を回数に算入せず拒否コード付きで
+    // 公開する（レビュー第9回、R7-3）。書き込みが止まれば同じ上限で実際に拒否を終端とする。
     @Test
     void aPermanentSettleRefusalPublishesTheWaitWhileAWriterIsLive() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -584,6 +636,7 @@ class OperationRetryTerminalStateTest {
                 .when(runtimeWarmer).requestWorkspaceClose("tenant",
                         "session");
         // The Harness was never asked to stop, so it keeps the writer.
+        // Harness に一度も停止を求めていないため、書き込み権を保持する。
         when(sessionStore.hasLiveWriter("tenant", "session"))
                 .thenReturn(true);
 
@@ -616,6 +669,7 @@ class OperationRetryTerminalStateTest {
             verify(store, never()).retryOperation(anyString(), anyString(),
                     anyString(), anyString(), anyLong(), anyLong());
             // The refused close never reached the Harness.
+            // 拒否された終了要求は Harness に届かなかった。
             verify(harness, never()).closeSession(any(OperationRecord.class));
         } finally {
             coordinator.stopRenewals();
@@ -628,6 +682,10 @@ class OperationRetryTerminalStateTest {
     // is published — budget-exempt, with its own code — until the writer
     // stops and the terminal arm can release what it owes (review round 9,
     // R7-3).
+    // デーモン自身の永続的なネゴシエーション拒否も書き込み待ちではない。どちらも Harness
+    // に停止を求める前に発生するので、書き込みリースは毎回生きている。上限後は拒否を固有コード付きで
+    // 公開し、回数に算入しない。書き込みが止まれば終端分岐で残りの解放ができる（レビュー第9回、
+    // R7-3）。
     @Test
     void aCapabilityMismatchPublishesTheWaitWhileAWriterIsLive() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -651,6 +709,7 @@ class OperationRetryTerminalStateTest {
         when(mismatch.getCode()).thenReturn("managed_capability_mismatch");
         when(harness.closeSession(any(OperationRecord.class))).thenThrow(mismatch);
         // The Harness was never asked to stop, so it keeps the writer.
+        // Harness に一度も停止を求めていないため、書き込み権を保持する。
         when(sessionStore.hasLiveWriter("tenant", "session"))
                 .thenReturn(true);
 
@@ -682,6 +741,8 @@ class OperationRetryTerminalStateTest {
             // Under a live writer the Runtime binding is not released: the
             // only requestWorkspaceClose is settle()'s own, and
             // closeWorkspace is never reached (review round 7, R7-3).
+            // 書き込み主体が生きている間は Runtime バインディングを解放しない。requestWorkspaceClose
+            // を呼ぶのは settle() 自身だけで、closeWorkspace には到達しない（レビュー第7回、R7-3）。
             verify(runtimeWarmer).requestWorkspaceClose("tenant", "session");
             verify(runtimeWarmer, never()).closeWorkspace(anyString(),
                     anyString());
@@ -692,6 +753,7 @@ class OperationRetryTerminalStateTest {
 
     // The protocol refusal takes the same published-wait arm with the
     // sibling coordinator's code for it.
+    // プロトコルの拒否も同じ待機公開の分岐に入り、対応する別のコーディネーターのコードを使う。
     @Test
     void aProtocolErrorPublishesTheWaitWhileAWriterIsLive() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -749,6 +811,8 @@ class OperationRetryTerminalStateTest {
     // Below the budget a permanent refusal still retries plainly: the
     // attempts consume the budget — they are never budget-exempt writer
     // waits.
+    // 上限未満なら永続的な拒否も通常どおり再試行する。その試行は回数を消費し、例外の書き込み待ちとして
+    // は扱わない。
     @Test
     void aCapabilityMismatchConsumesTheBudgetBelowTheLimit() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -807,6 +871,10 @@ class OperationRetryTerminalStateTest {
     // settle never happened and the terminal record is honest; with no live
     // writer the binding is released on the way (review round 7,
     // R7-2/R7-3).
+    // 終端分岐でも settle() と同じ接続先への振り分けを行う。接続済みセッションの Runtime
+    // バインディングは Workspace 終了用の一対の操作で解放し、未接続用のドレインは使わない。
+    // このケースでは Harness に到達せず確定は起きていないので、終端の記録は実態どおりである。
+    // 書き込み主体はおらず、その過程でバインディングを解放する（レビュー第7回、R7-2/R7-3）。
     @Test
     void boundSessionExhaustionRoutesThroughTheWorkspaceClose() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -866,6 +934,9 @@ class OperationRetryTerminalStateTest {
     // so the operation waits and retries instead of terminating (review
     // round 7, R7-2). The v1 shape: the durable effects receipt is the
     // settle's evidence.
+    // 確定処理が Harness に届き、Workspace の終了だけに失敗した場合、「確定は行われなかった」と記録し
+    // てはならない。停止要求は配送されたので、操作を終了せず待機して再試行する（レビュー第7回、
+    // R7-2）。v1 では永続化した効果の受領記録が確定の証拠となる。
     @Test
     void aSettleThatReachedTheHarnessIsNotTerminallyRecorded() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -888,6 +959,8 @@ class OperationRetryTerminalStateTest {
                         JdbcWorkspaceLifecycleStore.class);
         // The settle's effects are already durable — saved by a previous
         // attempt — so the Harness did settle the lifecycle.
+        // 以前の試行で確定の効果はすでに永続化されている。したがって Harness はライフサイクルを確定済み
+        // である。
         when(lifecycle.recoverEffects(any(OperationRecord.class)))
                 .thenReturn(new ObjectMapper().createObjectNode()
                         .put("settled", true));
@@ -931,6 +1004,9 @@ class OperationRetryTerminalStateTest {
     // was asked to stop and replied — and only the workspace close failed.
     // A spent budget does not make that a terminal delivery failure (review
     // round 7, R7-2).
+    // 同じ判定の v0 の場合。closeSession が応答しており、Harness に停止を求めて返答を受けた後、
+    // Workspace の終了だけが失敗した。回数上限に達しても、配送の最終失敗にはしない（レビュー第7回、
+    // R7-2）。
     @Test
     void aSettleThatAnsweredTheHarnessReschedulesInsteadOfTerminating() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -982,6 +1058,7 @@ class OperationRetryTerminalStateTest {
                     eq(false));
             // The settle's own workspace-close attempt happened once;
             // nothing terminal re-minted the fence.
+            // 確定処理自身が Workspace の終了を1回試みた。終端処理がフェンスを作り直すことはなかった。
             verify(runtimeWarmer).requestWorkspaceClose("tenant", "session");
             verify(runtimeWarmer).closeWorkspace("tenant", "session");
         } finally {
@@ -994,6 +1071,9 @@ class OperationRetryTerminalStateTest {
     // Session — and only the local effects-receipt write refused. That
     // attempt must not be recorded as "the settle never happened" (review
     // round 9, R7-2).
+    // v1 の印を立てるのは不可逆な段階が実際に完了したときである。settleLifecycle が応答して Harness
+    // はセッションを停止済みで、ローカルで効果の受領記録の書き込みだけが拒否された。この試行を「確定は
+    // 行われなかった」と記録してはならない（レビュー第9回、R7-2）。
     @Test
     void aSettleWhoseReceiptWriteFailsAfterTheHarnessAnsweredIsNotTerminallyRecorded() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -1017,6 +1097,8 @@ class OperationRetryTerminalStateTest {
         when(harness.supportsLifecycle(TOOL_PROFILE)).thenReturn(true);
         // No durable receipt yet: the Harness is asked, and answers — then
         // the receipt write refuses.
+        // 永続化された受領記録はまだない。Harness に要求して応答を受け取った後、受領記録の書き込みが拒否
+        // される。
         when(lifecycle.recoverEffects(any(OperationRecord.class)))
                 .thenReturn(null);
         when(harness.settleLifecycle(any(OperationRecord.class)))
@@ -1060,6 +1142,9 @@ class OperationRetryTerminalStateTest {
     // with the code that says exactly what stayed unsettled — never with
     // the delivery failure that would claim the settle never happened
     // (review round 9, R9-4).
+    // 確定後の回数上限には大きい方の倍率を使う。Harness に届いた後、Workspace の終了がその上限を超えて
+    // も確定しない場合は、何が未確定かを示すコードで終了する。確定自体が起きなかったことを意味する配送
+    // 失敗のコードは使わない（レビュー第9回、R9-4）。
     @Test
     void aSettledCompletionTerminatesUnsettledPastTheSettledBudget() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -1121,6 +1206,9 @@ class OperationRetryTerminalStateTest {
     // budget the operation terminates with the unsettled code instead of
     // retrying forever behind the open-operation barrier (review round 9,
     // R9-4).
+    // 同じ上限を完了記録の書き込みに適用する場合。settle() は完了し、永続的な完了記録の書き込みだけが
+    // 失敗し続ける。確定後の上限を過ぎたら、未完了操作を通さない検査の手前で際限なく再試行せず、
+    // 未確定を示すコードで終了する（レビュー第9回、R9-4）。
     @Test
     void aFailedCompletionWritePastTheSettledBudgetTerminatesUnsettled() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -1184,6 +1272,9 @@ class OperationRetryTerminalStateTest {
     // unsettled code instead of the plain budget and a protocol error
     // (review round 11, R7-2). The cases sit at the plain budget's edge
     // (10) and at the settled budget's edge (10 × 4).
+    // Harness が確定要求に応答し Java が復号に失敗した場合も、要求は届いている。クライアントが 200
+    // の後に投げる応答済みの印でフラグが立ち、通常の上限とプロトコルエラーでなく、確定後の上限と未確定
+    // を示すコードを使う（レビュー第11回、R7-2）。通常の上限10と確定後の上限10×4で検証する。
     @ParameterizedTest(name = "attemptCount = {0}")
     @ValueSource(ints = {10, 40})
     void aSettleAnsweredButUndecodableKeepsTheSettledBudget(int attemptCount) {
@@ -1210,6 +1301,8 @@ class OperationRetryTerminalStateTest {
         // No durable receipt, so the settle calls the Harness; the Harness
         // answered 200 but the receipt failed to decode — the client marks
         // it as answered.
+        // 永続化された受領記録がないので Harness を呼ぶ。Harness は 200 を返したが受領記録を復号できず、
+        // クライアントは応答済みの印を付ける。
         doThrow(new com.alibaba.qwen.code.managedagent.harness.contracts.HarnessSettleAnsweredFailure(
                 "POST /session/:id/lifecycle contains invalid JSON", null))
                 .when(harness).settleLifecycle(any());
@@ -1258,6 +1351,11 @@ class OperationRetryTerminalStateTest {
     // budget and session_close_completion_unsettled (review round 11,
     // R11-2). The cases sit at the plain budget's edge (10) and far past
     // it (40), where a mis-set latch would still be waiting.
+    // neverInitialized の受領記録は、Harness で一度も起動しなかったセッションのためにストア自身が
+    // 生成・保存する。以前の試行が Harness に届いた証拠ではないため、4倍の確定後上限や
+    // session_close_completion_unsettled を使わず、通常の上限と確定処理自身のコードを保つ（レビュー第
+    // 11回、R11-2）。通常の上限10と、それを大きく超えた40で検証する。誤ってフラグを立てると待機が続い
+    // てしまう。
     @ParameterizedTest(name = "attemptCount = {0}")
     @ValueSource(ints = {10, 40})
     void aNeverInitializedReceiptDoesNotReachTheSettledBudget(
@@ -1283,11 +1381,15 @@ class OperationRetryTerminalStateTest {
                         JdbcWorkspaceLifecycleStore.class);
         // The store synthesized and persisted the receipt with zero Harness
         // contact — the Session was never booted there.
+        // このセッションは Harness で一度も起動せず、ストアが Harness と一度も通信せずに受領記録を生成し
+        // 保存した。
         when(lifecycle.recoverEffects(any())).thenReturn(
                 new ObjectMapper().createObjectNode()
                         .put("neverInitialized", true));
         // The settle's next step keeps failing (the detach endpoint is
         // down), which classifies as the lifecycle hooks code.
+        // 確定処理の次の段階が、切断エンドポイントの停止で失敗し続ける。これはライフサイクルフックの
+        // コードに分類される。
         doThrow(mock(com.alibaba.qwen.code.managedagent.harness.contracts.HarnessHttpFailure.class))
                 .when(harness).detachLifecycle(any());
 
@@ -1329,6 +1431,9 @@ class OperationRetryTerminalStateTest {
     // reached the Harness — the latch now keys on the store's own marker too
     // (review round 14, R14-2). Same budget edges as the neverInitialized
     // sibling.
+    // 起動済みのセッションでも定義に hookCatalog がなく、ストアがジャーナルだけから合成した受領記録
+    // は、以前の確定要求が Harness に届いた証拠ではない。このためフラグはストア自身の印も確認する
+    // （レビュー第14回、R14-2）。neverInitialized のケースと同じ回数の境界で検証する。
     @ParameterizedTest(name = "attemptCount = {0}")
     @ValueSource(ints = {10, 40})
     void aStoreSynthesizedReceiptDoesNotReachTheSettledBudget(
@@ -1354,6 +1459,8 @@ class OperationRetryTerminalStateTest {
                         JdbcWorkspaceLifecycleStore.class);
         // The store synthesized and persisted the receipt from the journal
         // alone — no Harness contact — and it carries the store's own marker.
+        // ストアが Harness と通信せずジャーナルだけから受領記録を生成して保存し、記録にはストア自身の印
+        // が付く。
         when(lifecycle.recoverEffects(any())).thenReturn(
                 new ObjectMapper().createObjectNode()
                         .put("storeSynthesized", true));
@@ -1400,6 +1507,10 @@ class OperationRetryTerminalStateTest {
     // not spend the budget. Past the budget the wait is published with the
     // daemon's own code so it stays visible, still re-driven by the recovery
     // scan.
+    // デーモンの復旧中・使用中の拒否は、フックの拒否ではなく待機を表す。ライフサイクルストアは
+    // BLOCKED 行を以後毎回拒否し、復旧可能な状態を永続的な停止にしてしまうので、操作を BLOCKED
+    // として記録せず、試行も回数に算入しない。上限後はデーモン自身のコードで待機を公開し、復旧走査で
+    // 引き続き実行する。
     @ParameterizedTest(name = "code = {0}, attemptCount = {1}, wrapped = {2}")
     @CsvSource({
         "hosted_session_closing, 0, false",
@@ -1448,6 +1559,9 @@ class OperationRetryTerminalStateTest {
         // The SDK wraps the daemon's refusal in HarnessMutationUnknownFailure
         // once the non-idempotent detach may have been delivered, so the wire
         // code lives on the cause chain — the reason daemonRefusalCode walks it.
+        // 冪等でない切断要求が配送済みの可能性があれば、SDK はデーモンの拒否を
+        // HarnessMutationUnknownFailure で包む。通信上のコードは例外の原因連鎖にあるため、
+        // daemonRefusalCode がそこをたどる。
         if (wrapped) {
             com.alibaba.qwen.code.managedagent.harness.contracts.HarnessMutationUnknownFailure outcome =
                     mock(com.alibaba.qwen.code.managedagent.harness.contracts.HarnessMutationUnknownFailure.class);
@@ -1502,6 +1616,9 @@ class OperationRetryTerminalStateTest {
     // same way — budget-exempt, with the refusal's code — rather than
     // terminated while the binding's release cannot run (review round 9,
     // R7-3).
+    // 書き込み主体の検査自体が失敗した場合は稼働中として扱う。そのため Harness に停止を求める前の永続
+    // 的な拒否は、バインディングを解放できない状態で終了せず、同じく回数に算入しない待機として拒否
+    // コードを公開する（レビュー第9回、R7-3）。
     @Test
     void aPermanentRefusalPublishesTheWaitWhenTheWriterCheckFails() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -1560,6 +1677,10 @@ class OperationRetryTerminalStateTest {
     // with the refusal's code — rather than terminated, because the Runtime
     // binding stays bound: closing the workspace now would race a journal
     // writer that is still live (review round 9, R7-3).
+    // 稼働中の書き込み主体を伴う v1 のケース。この Harness はライフサイクルプロトコルに対応せず、
+    // 停止を求める前に永続的な拒否が起きた。上限後は終了せず、回数に算入しない待機として拒否コードを
+    // 公開する。Runtime バインディングはまだ接続中で、ここで Workspace を閉じれば稼働中のジャーナル
+    // 書き込みと競合する（レビュー第9回、R7-3）。
     @Test
     void aV1RefusalSkipsTheWorkspaceCloseWhileAWriterIsLive() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -1579,6 +1700,7 @@ class OperationRetryTerminalStateTest {
         when(harness.supportsLifecycle(TOOL_PROFILE)).thenReturn(false);
         // The refusal fired before the Harness was asked to stop, so the
         // writer lease is still live.
+        // 拒否は Harness に停止を求める前なので、書き込みリースはまだ有効である。
         when(sessionStore.hasLiveWriter("tenant", "session"))
                 .thenReturn(true);
 
@@ -1623,6 +1745,10 @@ class OperationRetryTerminalStateTest {
     // lifecycle store's claim checks. Only the workspace close runs; the
     // claim mirror is released by failOperation's terminal write (review
     // round 5, R5-3).
+    // 終端分岐は settle() と同じプロトコルの振り分けを使う。接続済み v1 の操作は v0 のドレイン経路を使
+    // わない。requestHarnessDrain はライフサイクルストアの操作権検査を経ずにフェンス行を DRAINING
+    // へ変えるためである。Workspace の終了だけを実行し、操作権のミラーは failOperation の終端書き込み
+    // で解放する（レビュー第5回、R5-3）。
     @Test
     void boundV1SessionExhaustionSkipsTheV0DrainRequest() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -1644,6 +1770,8 @@ class OperationRetryTerminalStateTest {
         when(harness.isAvailable()).thenReturn(true);
         // The v1 settle refuses permanently before any effects are saved:
         // this Harness speaks no lifecycle protocol.
+        // この Harness はライフサイクルプロトコルに対応しないため、v1 の確定処理は効果を保存する前に永続
+        // 的に拒否される。
         when(harness.supportsLifecycle(TOOL_PROFILE)).thenReturn(false);
         when(runtimeWarmer.closeWorkspace("tenant", "session"))
                 .thenReturn(CompletableFuture.completedFuture(null));
@@ -1686,6 +1814,10 @@ class OperationRetryTerminalStateTest {
     // operationIsLifecycle covers v1 and v2 alike, so the drain-route guard
     // keys on it rather than on the v1 version alone (review round 14,
     // R14-1).
+    // v2（SHELL/MCP）での対応ケース。接続済み v2 の CLOSE が、稼働中の書き込み主体がない状態で回数を
+    // 使い切った場合も DRAINING のフェンス許可を発行してはならない。operationIsLifecycle は v1 と v2
+    // の両方を含むため、ドレイン経路の判定には v1 のバージョンだけでなくこれを使う（レビュー第14回、
+    // R14-1）。
     @Test
     void boundV2SessionExhaustionSkipsTheV0DrainRequest() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -1743,6 +1875,10 @@ class OperationRetryTerminalStateTest {
     // workspace_lifecycle_writer_active, under its own code. The wait stays
     // budget-exempt and is published past the budget instead of being
     // charged as an ordinary failure (review round 5, R5-2).
+    // 終了済みセッションの削除が completeOperation 内で保持を終了させるとき、ジャーナルの書き込み主体
+    // が生きていると managed_session_writer_active で拒否する。settle() が
+    // workspace_lifecycle_writer_active として返すのと同じ待機の固有コードである。通常の失敗として数え
+    // ず、回数から免除して上限後に公開する（レビュー第5回、R5-2）。
     @Test
     void aClosedSessionDeleteWaitsOnTheRetirementWriterCode() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -1761,6 +1897,7 @@ class OperationRetryTerminalStateTest {
                         null, "DELETING", "boot-1", null, 0, 0, 0, 1, 1, null,
                         1, BOUND_WORKSPACE, "yolo", TOOL_PROFILE));
         // The writer the retirement waits on is still live.
+        // 保持の終了処理が待っている書き込み主体はまだ稼働している。
         when(sessionStore.hasLiveWriter("tenant", "session"))
                 .thenReturn(true);
         doThrow(new ManagedAgentException(409,
@@ -1804,6 +1941,8 @@ class OperationRetryTerminalStateTest {
     // The terminal state is still recorded when the best-effort drain
     // itself fails: the join's CompletionException must not escape past the
     // exhaustion arm, or the operation would never converge.
+    // 可能な範囲で行うドレイン自体が失敗しても終端状態を記録する。join の CompletionException
+    // が回数超過の分岐から漏れると操作は収束しない。
     @Test
     void lifecycleOperationTerminatesWhenTheTerminalDrainFails() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -1855,6 +1994,8 @@ class OperationRetryTerminalStateTest {
     // The terminal record is itself a store write that can fail: the
     // operation must fall back to the retry path rather than escaping the
     // delivery loop past the finally into the executor's uncaught handler.
+    // 終端記録もストアへの書き込みで、失敗しうる。失敗時は finally を抜けて executor の未捕捉例外
+    // ハンドラーに流出させず、配送ループの再試行経路に戻す必要がある。
     @Test
     void lifecycleOperationReschedulesWhenTheTerminalRecordFails() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -1908,6 +2049,9 @@ class OperationRetryTerminalStateTest {
     // waiting past the budget — both because the writer gate keys on the
     // writer itself rather than the admitted status, and because settle()
     // returned for this shape, so the completion write is simply retried.
+    // 終了済みの接続セッションを削除する際、残存する書き込み主体のため保持終了が拒否され続けても、
+    // 上限後も待機する。判定は受付時の状態ではなく書き込み主体自身を見ており、このケースでは settle()
+    // が既に戻っているので、完了記録の書き込みを再試行するためである。
     @Test
     void deleteOfAClosedSessionKeepsWaitingWhileAWriterIsLive() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -1928,6 +2072,7 @@ class OperationRetryTerminalStateTest {
                 .thenReturn(true);
         // completeOperation's retention retirement refuses while the
         // residual writer holds the journal.
+        // 残存する書き込み主体がジャーナルを保持している間、completeOperation の保持終了処理は拒否する。
         when(store.completeOperation(eq("tenant"), eq("session"),
                 eq("op-delete"), anyString(), eq(1L), anyBoolean()))
                 .thenThrow(new IllegalStateException(
@@ -1953,6 +2098,7 @@ class OperationRetryTerminalStateTest {
 
             // Past the budget the writer wait is published, and the shape is
             // one the recovery scan re-drives from BLOCKED.
+            // 上限後に書き込み待ちを公開する。このケースは復旧走査が BLOCKED から再び駆動する。
             verify(store).blockLifecycleOperation(eq("tenant"), eq("session"),
                     eq("op-delete"), anyString(), eq(1L),
                     eq("session_close_writer_live"), anyLong(), eq(true));
@@ -1960,6 +2106,7 @@ class OperationRetryTerminalStateTest {
                     anyString(), anyString(), anyLong(), anyString());
             // The closed-Session delete shape makes zero Runtime calls, in
             // settle() and in the terminal arm alike.
+            // 終了済みセッションの削除では、settle() と終端分岐のどちらも Runtime を一度も呼ばない。
             verify(runtimeWarmer, never()).drain(anyString());
             verify(runtimeWarmer, never()).requestWorkspaceClose(anyString(),
                     anyString());
@@ -1973,6 +2120,9 @@ class OperationRetryTerminalStateTest {
     // returns for this shape — and below the budget a completion-write
     // failure therefore retries instead of terminating. No Runtime call
     // happens on either path.
+    // 終了済みの接続セッションの削除は、完了した CLOSE が後片付けの根拠なので Runtime を呼ばずに確定
+    // する。このケースでは settle は必ず戻るため、上限未満なら完了記録の書き込み失敗時に終了せず再試行
+    // する。どちらの経路も Runtime を呼ばない。
     @Test
     void closedSessionDeleteRetriesACompletionWriteFailureWithoutTouchingTheRuntime() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -1993,9 +2143,11 @@ class OperationRetryTerminalStateTest {
                 .thenReturn(false);
         // This replica could close the workspace — and still must not, for
         // this shape.
+        // このレプリカは Workspace を閉じることが可能だが、このケースでは閉じてはならない。
         when(runtimeWarmer.supportsWorkspaceClose(BOUND_WORKSPACE)).thenReturn(true);
         // A non-writer completion-write failure: the retirement lost its
         // race with another operation.
+        // 書き込み主体以外を原因とする完了記録の失敗。保持の終了処理が他の操作との競合に負けた。
         when(store.completeOperation(eq("tenant"), eq("session"),
                 eq("op-delete"), anyString(), eq(1L), anyBoolean()))
                 .thenThrow(new IllegalStateException(
@@ -2038,6 +2190,10 @@ class OperationRetryTerminalStateTest {
     // not the session_close_completion_unsettled code the contract reserves
     // for a settle that DID reach the Harness (review round 10, R7-2). The
     // terminal arm makes no Runtime call for this shape either.
+    // ただしこのケースの確定処理は Harness に到達していないので、到達したかのように扱ってはならない。
+    // 通常の上限後は完了記録の書き込み失敗を配送失敗コードで終了し、Harness 到達済みのための
+    // session_close_completion_unsettled は使わない（レビュー第10回、R7-2）。終端分岐も Runtime
+    // を呼ばない。
     @Test
     void closedSessionDeleteTerminatesWithTheDeliveryCodePastTheBudget() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -2096,6 +2252,8 @@ class OperationRetryTerminalStateTest {
 
     // A writer check that itself fails is treated as live: the operation
     // keeps waiting rather than recording a failure it cannot verify.
+    // 書き込み主体の検査自体が失敗した場合は稼働中として扱う。確認できない失敗を記録せず、
+    // 待機を続ける。
     @Test
     void lifecycleOperationKeepsWaitingWhenTheWriterCheckFails() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -2133,6 +2291,7 @@ class OperationRetryTerminalStateTest {
 
             // Treated as live, so past the budget the wait is published like
             // any writer wait.
+            // 稼働中として扱うため、上限後はほかの書き込み待ちと同じように公開する。
             verify(store).blockLifecycleOperation(eq("tenant"), eq("session"),
                     eq("op-close"), anyString(), eq(1L),
                     eq("session_close_writer_live"), anyLong(), eq(true));
@@ -2148,6 +2307,9 @@ class OperationRetryTerminalStateTest {
     // failed: that attempt is retried (settle is idempotent), and the
     // recorded terminal never claims a delivery failure for a close that
     // actually settled.
+    // 終端分岐は確定処理が実行されなかったことを記録する。settle() が完了し完了記録の書き込みだけが
+    // 失敗した場合には通らない。確定処理は冪等なのでこの試行をやり直し、実際は確定済みの終了処理を配送
+    // 失敗として記録しない。
     @Test
     void aFailedCompletionWriteAfterASuccessfulSettleRetries() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -2170,6 +2332,7 @@ class OperationRetryTerminalStateTest {
         when(runtimeWarmer.closeWorkspace("tenant", "session"))
                 .thenReturn(CompletableFuture.completedFuture(null));
         // settle() completed; only the durable completion write fails.
+        // settle() は完了済みで、永続的な完了記録の書き込みだけが失敗する。
         when(store.completeOperation(eq("tenant"), eq("session"),
                 eq("op-close"), anyString(), eq(1L), anyBoolean()))
                 .thenThrow(new IllegalStateException(
@@ -2207,6 +2370,9 @@ class OperationRetryTerminalStateTest {
     // code can only come from settle()'s workspace-close path, which the
     // closed-Session delete never enters — so CLOSE is the shape that
     // exercises the fallback.
+    // 終端記録に失敗した場合も、CLOSE ではブロック状態を維持する。復旧走査はブロックされた全
+    // ライフサイクル操作を再び駆動する。ブロックのコードは settle() の Workspace 終了経路だけから出る
+    // が、終了済みセッションの削除はそこに入らないため、CLOSE を使ってこの代替経路を検証する。
     @ParameterizedTest
     @ValueSource(ints = {0, 1, 2})
     void blockedCloseFallsBackToBlockedWhenTheTerminalRecordFails(
@@ -2269,6 +2435,7 @@ class OperationRetryTerminalStateTest {
     }
 
     // 9 is the last retry inside the budget.
+    // 9は上限内で最後の再試行回数である。
     @ParameterizedTest(name = "attemptCount = {0}")
     @ValueSource(ints = {1, 9})
     void lifecycleOperationStillRetriesWhileTheBudgetLasts(int attemptCount) {
@@ -2307,6 +2474,8 @@ class OperationRetryTerminalStateTest {
             // Within the budget the wait stays a plain pending retry, but
             // the attempt is recorded budget-exempt so it never consumes the
             // budget the close itself still has.
+            // 上限内では通常の保留中の再試行として待つが、試行は回数に算入せず、終了処理自身に残された回数
+            // を消費しない。
             verify(store).retryOperation(eq("tenant"), eq("session"),
                     eq("op-close"), anyString(), eq(1L), anyLong(),
                     eq(true));
@@ -2337,6 +2506,8 @@ class OperationRetryTerminalStateTest {
 
         // The Harness never answered, so the terminal record must not claim
         // a harness_confirmed admission.
+        // Harness が一度も応答しなかったため、終端の記録で harness_confirmed の受付を主張してはなら
+        // ない。
         verify(actions).complete(eq(claimed), anyString(),
                 eq("action_response_delivery_failed"), any(), eq(false),
                 anyLong());
@@ -2348,6 +2519,9 @@ class OperationRetryTerminalStateTest {
     // Java's projection lags: the budget must never record that shape as a
     // delivery failure — it keeps retrying until the projection heals or
     // the Action's own end state settles it.
+    // Harness の 200 は意思決定がコミット済みで Java の投影だけが遅れていることを示す。
+    // このケースを回数上限で配送失敗として記録せず、投影が追い付くかアクション自身の終端状態によって
+    // 確定するまで再試行する。
     @ParameterizedTest(name = "attemptCount = {0}")
     @ValueSource(ints = {10, 40})
     void anAnsweredButUnprojectedDecisionNeverTerminatesAsDeliveryFailed(
@@ -2368,6 +2542,7 @@ class OperationRetryTerminalStateTest {
                 Optional.of(new JdbcManagedActionStore.Action("action-1",
                         "requested", body, null, null)));
         // harness.resolveAction returns normally: the Harness answered 200.
+        // harness.resolveAction は正常に戻り、Harness は 200 を返した。
 
         ActionResponseCoordinator coordinator = new ActionResponseCoordinator(
                 sessions, actions, harness,
@@ -2378,6 +2553,7 @@ class OperationRetryTerminalStateTest {
         verify(harness).resolveAction("tenant", "session", "action-1", body);
         // The answer is recorded budget-exempt: the wait is the
         // projection's, so it must not consume the retry budget.
+        // 待っているのは投影なので、応答は回数に算入しない形で記録し、再試行の枠を消費しない。
         verify(sessions).retryOperation(eq("tenant"), eq("session"),
                 eq("op-action"), anyString(), eq(3L), anyLong(), eq(true));
         verify(actions, never()).complete(any(), anyString(),
@@ -2390,6 +2566,9 @@ class OperationRetryTerminalStateTest {
     // post-answer projection read threw, so the budget must keep retrying
     // rather than record action_response_delivery_failed for an answer the
     // Harness received (review round 5, R5-2).
+    // Harness の応答後の失敗は配送失敗でなく、Java 側のストア障害である。resolveAction が 200 を返し、
+    // その後の投影の読み取りだけが例外になった。Harness が受け取った応答に
+    // action_response_delivery_failed を記録せず再試行する（レビュー第5回、R5-2）。
     @ParameterizedTest(name = "attemptCount = {0}")
     @ValueSource(ints = {10, 40})
     void aPostAnswerProjectionFailureNeverTerminatesAsDeliveryFailed(
@@ -2409,6 +2588,8 @@ class OperationRetryTerminalStateTest {
         // The pre-answer projection read shows "requested"; the post-answer
         // read throws once (a store fault after the 200); the catch's
         // re-inspection still reads "requested".
+        // 応答前の投影は requested。応答後の読み取りは1回だけ例外を投げる（200 の後のストア障害）。
+        // catch 内の再確認でもまだ requested を読む。
         when(actions.find("tenant", "session", "action-1")).thenReturn(
                 Optional.of(new JdbcManagedActionStore.Action("action-1",
                         "requested", body, null, null)))
@@ -2416,6 +2597,7 @@ class OperationRetryTerminalStateTest {
                 .thenReturn(Optional.of(new JdbcManagedActionStore.Action(
                         "action-1", "requested", body, null, null)));
         // harness.resolveAction returns normally: the Harness answered 200.
+        // harness.resolveAction は正常に戻り、Harness は 200 を返した。
 
         ActionResponseCoordinator coordinator = new ActionResponseCoordinator(
                 sessions, actions, harness,
@@ -2436,6 +2618,9 @@ class OperationRetryTerminalStateTest {
     // store fault in the catch's re-inspection must not lose it and leave a
     // re-claimed attempt reading budgetExemptAttempt == 0 for a decision the
     // Harness already committed (review round 14, R14-3).
+    // 応答済みのウォーターマークは、catch の最後の再登録時ではなく、復旧用の再読み取りの前に永続化する
+    // 必要がある。再確認自体のストア障害で印を失うと、Harness が決定をコミット済みでも、次に権利を取得
+    // した試行は budgetExemptAttempt == 0 と読んでしまう（レビュー第14回、R14-3）。
     @Test
     void anAnsweredAttemptPersistsTheWatermarkBeforeTheCatchBlocksReads()
             throws Exception {
@@ -2451,6 +2636,8 @@ class OperationRetryTerminalStateTest {
         // The try block's read returns the response; the catch block's
         // recovery re-read throws (a store fault after the Harness answered
         // 200).
+        // try 内では応答を読み取れるが、catch 内で復旧のため読み直したときに例外が起きる（Harness の
+        // 200 応答後のストア障害）。
         when(actions.response("tenant", "session", "op-action")).thenReturn(
                 new JdbcManagedActionStore.Response("action-1", body, null, null))
                 .thenThrow(new IllegalStateException("store blip"));
@@ -2458,6 +2645,7 @@ class OperationRetryTerminalStateTest {
                 Optional.of(new JdbcManagedActionStore.Action("action-1",
                         "requested", body, null, null)));
         // harness.resolveAction returns normally: the Harness answered 200.
+        // harness.resolveAction は正常に戻り、Harness は 200 を返した。
 
         ActionResponseCoordinator coordinator = new ActionResponseCoordinator(
                 sessions, actions, harness,
@@ -2467,10 +2655,12 @@ class OperationRetryTerminalStateTest {
             coordinator.dispatch("tenant", "session", "op-action");
         } catch (RuntimeException expected) {
             // The catch block's recovery read threw; it escapes deliver().
+            // catch 内の復旧用の読み取りが投げた例外は deliver() の外に伝わる。
         }
 
         verify(harness).resolveAction("tenant", "session", "action-1", body);
         // The watermark was persisted before the throwing recovery read.
+        // 例外を投げる復旧用の読み取りより先に、ウォーターマークを永続化していた。
         verify(sessions).markOperationAnswered(eq("tenant"), eq("session"),
                 eq("op-action"), anyString(), eq(3L));
         verify(actions, never()).complete(any(), anyString(),
@@ -2484,6 +2674,9 @@ class OperationRetryTerminalStateTest {
     // so it reschedules budget-exempt instead of recording a delivery
     // failure for a decision the Harness already committed (review round 7,
     // R7-3).
+    // 応答済みという事実は試行ごとのローカル変数ではなく、行の回数免除のウォーターマークに永続化さ
+    // れる。以前の試行で応答済みなら、後の Harness 呼び出しが失敗しても待っているのは投影である。
+    // コミット済みの決定を配送失敗にせず、回数に算入しない形で再登録する（レビュー第7回、R7-3）。
     @Test
     void aLaterFailureAfterAnAnsweredAttemptStaysBudgetExempt()
             throws Exception {
@@ -2493,6 +2686,8 @@ class OperationRetryTerminalStateTest {
         when(harness.isAvailable()).thenReturn(true);
         // attemptCount == budgetExemptAttempt == 10: every attempt so far
         // was budget-exempt, i.e. the Harness already answered.
+        // attemptCount == budgetExemptAttempt == 10。これまでの全試行が回数免除であり、Harness
+        // はすでに応答した。
         OperationRecord claimed = new OperationRecord("tenant", "session",
                 "op-action", OperationKind.ACTION_RESPONSE, "digest",
                 "RUNNING", "JAVA_DURABLE", "LEASED", "ACTIVE", null, "owner",
@@ -2534,6 +2729,11 @@ class OperationRetryTerminalStateTest {
     // rather than action_response_delivery_failed, because the Harness did
     // answer, and as java_durable because no projection lets Java certify
     // what it committed.
+    // 例外の適用期間はアクション自身の寿命まで。requested のまま期限切れになれば、以後の投影ではこの
+    // 配送を観測できず、待ち続けても成功しない。Java に有効期限の走査処理はなく、行を終わらせなければ
+    // 未完了操作の検査でそのセッションの全後続ライフサイクル操作を塞ぐ。Harness は応答済みなので
+    // action_response_delivery_failed でなく固有コードで終了し、Java がコミット内容を証明する投影が
+    // ないため java_durable として扱う。
     @Test
     void anAnsweredResponseTerminatesOnceItsActionExpired() throws Exception {
         AgentStateStore sessions = mock(AgentStateStore.class);
@@ -2542,6 +2742,8 @@ class OperationRetryTerminalStateTest {
         when(harness.isAvailable()).thenReturn(true);
         // attemptCount == budgetExemptAttempt == 10: the Harness answered an
         // earlier attempt, so the row is on the exempt path.
+        // attemptCount == budgetExemptAttempt == 10。以前の試行で Harness が応答済みなので、この行は回数
+        // 免除の経路にある。
         OperationRecord claimed = new OperationRecord("tenant", "session",
                 "op-action", OperationKind.ACTION_RESPONSE, "digest",
                 "RUNNING", "JAVA_DURABLE", "LEASED", "ACTIVE", null, "owner",
@@ -2580,6 +2782,8 @@ class OperationRetryTerminalStateTest {
         // One Action read per inspection — before the delivery, in the
         // refusal arm, and in the catch block — and the expiry check reuses
         // the catch block's read instead of querying the row again (R2-11).
+        // 配送前、拒否分岐、catch 内の各確認でアクションを1回ずつ読む。期限の検査では追加クエリを出さず
+        // catch で読んだ行を再利用する（R2-11）。
         verify(actions, times(3)).find("tenant", "session", "action-1");
     }
 
@@ -2589,6 +2793,10 @@ class OperationRetryTerminalStateTest {
     // rather than returning to the outbox to retry a negotiation that will
     // mismatch again. The catch sits ahead of RuntimeException, so the
     // answered/projection machinery below never sees it.
+    // 機能ダイジェストの不一致はサービス提供の拒否であり、Harness が応答内容を受領したという確認では
+    // ない。再び不一致になるネゴシエーションのため outbox に戻さず、不一致コードで配送を終了し
+    // java_durable（harnessConfirmed = false）を保つ。この catch は RuntimeException より先なので、
+    // 後続の応答済み・投影処理には渡らない。
     @Test
     void aCapabilityMismatchCompletesTerminallyWithoutHarnessConfirmation()
             throws Exception {
@@ -2638,6 +2846,11 @@ class OperationRetryTerminalStateTest {
     // operation to burn another full budget on a refusal that can never
     // succeed (review round 11, R11-1). The cases sit below, at, and above
     // the default budget (10).
+    // 再試行不能の workspace_unavailable では Broker 自身のコードで配送を終了し、java_durable
+    // （harnessConfirmed = false）を保つ。Harness に要求する前に Workspace の権限主体が拒否したので
+    // harness_confirmed の受付と記録してはならない（レビュー第6回、R6-1）。上限時と超過後も拒否コード
+    // を保つ。汎用の配送失敗コードにすると再受付可能となり、成功し得ない拒否にクライアントの再送で再び
+    // 全回数を費やしてしまう（レビュー第11回、R11-1）。既定上限10の前・境界・超過で検証する。
     @ParameterizedTest(name = "attemptCount = {0}")
     @ValueSource(ints = {1, 10, 11})
     void aWorkspaceUnavailableCompletesTerminallyWithoutHarnessConfirmation(
@@ -2700,6 +2913,7 @@ class OperationRetryTerminalStateTest {
     }
 
     // Both coordinators must read the configured budget, not a hardcoded 10.
+    // どちらのコーディネーターも固定値10ではなく設定された回数上限を読む必要がある。
     @ParameterizedTest(name = "attemptCount = {0}, terminates = {1}")
     @CsvSource({"3, true", "2, false"})
     void lifecycleOperationHonoursTheConfiguredBudget(int attemptCount,
@@ -2761,6 +2975,8 @@ class OperationRetryTerminalStateTest {
     // The exempt count is a count, not a high-water mark: ten exempt waits
     // refund none of the ten charged attempts, so the row whose attempts are
     // half waits still has its terminal budget spent (review R2-1).
+    // 免除回数は最高到達値ではなく件数である。免除された待機10回は、算入済みの失敗10回を取り消さない。
+    // 試行の半分が待機の行でも、終了判定に使う回数を使い切っている（レビュー R2-1）。
     @Test
     void exemptWaitsRefundNoAlreadyChargedAttempt() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -2769,6 +2985,7 @@ class OperationRetryTerminalStateTest {
         RuntimeWarmer runtimeWarmer = mock(RuntimeWarmer.class);
         // Ten charged failures and ten exempt waits: the charged count alone
         // reaches the budget.
+        // 算入する失敗10回、免除する待機10回。算入する回数だけで上限に達する。
         OperationRecord claimed = lifecycleOperation(20, 10);
         when(store.claimOperation(eq("tenant"), eq("session"),
                 eq("op-close"), anyString(), any(Duration.class)))
@@ -2846,6 +3063,8 @@ class OperationRetryTerminalStateTest {
 
     // The answered paths claim a harness confirmation: a 400 the Harness
     // returned, and a decision the projection shows it committed.
+    // 応答済みの経路は Harness の確認を記録する。Harness が返した 400 と、決定がコミット済みであること
+    // を投影から確認できる場合が該当する。
     @Test
     void aHarnessRefusalCompletesHarnessConfirmed() throws Exception {
         AgentStateStore sessions = mock(AgentStateStore.class);
@@ -2912,6 +3131,8 @@ class OperationRetryTerminalStateTest {
     // The projection re-check precedes the budget check: a lost answer after
     // a committed decision must still complete with the decision, even when
     // the retry budget is spent.
+    // 回数判定より先に投影を再確認する。決定のコミット後に応答が失われても、回数を使い切った場合を含
+    // め、その決定で完了する必要がある。
     @Test
     void aCommittedDecisionWinsOverTheExhaustedBudget() throws Exception {
         AgentStateStore sessions = mock(AgentStateStore.class);
@@ -2930,6 +3151,9 @@ class OperationRetryTerminalStateTest {
         // decision — the answer was only lost. The projection is still
         // "requested" before the attempt and "decided" at the catch-arm
         // re-read, so the delivery really happens.
+        // Harness が決定をコミットした後で配送の試行が例外となり、失われたのは応答だけである。
+        // 試行前の投影は requested、catch での読み直し時は decided とし、実際に配送が行われるように
+        // する。
         doThrow(new IllegalStateException("connection refused"))
                 .when(harness).resolveAction("tenant", "session", "action-1",
                         body);
@@ -2958,6 +3182,9 @@ class OperationRetryTerminalStateTest {
     // allowed far longer than a steady-state call — so the attempt renews
     // the lease on the dispatch cadence for the call's whole duration, and
     // the answered watermark write still lands afterwards (review R2-5).
+    // コールド状態の引き継ぎ読み込みには定常呼び出しより長い時間が許され、resolveAction が操作権の
+    // リース期間を超えることもある。呼び出し全体でディスパッチの周期に合わせリースを更新し、
+    // その後も応答済みウォーターマークを書き込めるようにする（レビュー R2-5）。
     @Test
     void theOperationLeaseIsRenewedAcrossASlowResolveAction()
             throws Exception {
@@ -2981,6 +3208,8 @@ class OperationRetryTerminalStateTest {
         // Every renewal succeeds, so the renewals counted below are real
         // renewals of a held lease, not ticks of one already lost (review
         // round 1, R1-7).
+        // すべての更新が成功するので、以下で数えるのは、失ったリースの単なる定期処理でなく、
+        // 保持中のリースを実際に更新した回数である（レビュー第1回、R1-7）。
         List<Long> renewedAt = new CopyOnWriteArrayList<>();
         CountDownLatch enoughRenewals = new CountDownLatch(8);
         when(sessions.renewLifecycleOperation(eq("tenant"), eq("session"),
@@ -2992,6 +3221,8 @@ class OperationRetryTerminalStateTest {
                 });
         // The Harness answers 200 once the call has outlasted the 30ms lease
         // by several renewals, however slowly a loaded runner schedules them.
+        // 高負荷の環境で更新の実行がどれほど遅くても、呼び出しが30msのリースより数回分の更新だけ長く続い
+        // た後に Harness が 200 を返す。
         doAnswer(invocation -> {
             assertThat(enoughRenewals.await(30, TimeUnit.SECONDS)).isTrue();
             return null;
@@ -3012,6 +3243,10 @@ class OperationRetryTerminalStateTest {
             // jitter lets the lease lapse mid-call (review round 3, R3-2). Load
             // only stretches a fixed-delay gap, so the shortest one bounds the
             // period (review round 1, R1-7).
+            // 更新周期はリースの3分の1（ここでは10ms）。リースと同じ長さにすると失効の境界で更新することに
+            // なり、スケジューラーの揺らぎで呼び出し中にリースが切れうる（レビュー第3回、R3-2）。
+            // 固定遅延の間隔は負荷で延びる方向にだけ動くため、観測した最短の間隔が設定周期の上限となる
+            // （レビュー第1回、R1-7）。
             long shortestGapNanos = Long.MAX_VALUE;
             for (int index = 1; index < renewedAt.size(); index++) {
                 shortestGapNanos = Math.min(shortestGapNanos,
@@ -3020,6 +3255,7 @@ class OperationRetryTerminalStateTest {
             assertThat(shortestGapNanos)
                     .isLessThan(TimeUnit.MILLISECONDS.toNanos(20));
             // The answer is still recorded budget-exempt afterwards.
+            // その後も応答は回数に算入しない形で記録される。
             verify(sessions).retryOperation(eq("tenant"), eq("session"),
                     eq("op-action"), anyString(), eq(3L), anyLong(),
                     eq(true));
@@ -3073,6 +3309,7 @@ class OperationRetryTerminalStateTest {
                 Optional.of(new JdbcManagedActionStore.Action("action-1",
                         "requested", body, null, null)));
         // The Hosted Harness resolution endpoint stays down.
+        // Hosted Harness の解決用エンドポイントは停止したままである。
         doThrow(new IllegalStateException("connection refused"))
                 .when(harness).resolveAction("tenant", "session", "action-1",
                         body);

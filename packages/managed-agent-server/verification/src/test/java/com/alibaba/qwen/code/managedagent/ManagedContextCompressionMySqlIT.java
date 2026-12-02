@@ -15,7 +15,7 @@ import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-/** Uses only the disposable database selected for this integration invocation. */
+/** Uses only the disposable database selected for this integration invocation. （この統合テストの実行用に選んだ使い捨てデータベースだけを使用する。） */
 class ManagedContextCompressionMySqlIT extends ManagedContextCompressionOperationTest {
     @Override
     protected DataSource testDataSource() {

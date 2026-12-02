@@ -163,6 +163,15 @@ describe('bundled Mem0 settings', () => {
       // and the command it derives is a *different* script (`write-
       // confirmation.js` next to that entry's own args[0]) than the one the MCP
       // approval dialog showed.
+      //
+      // 日本語
+      // 登録済みの `.mcp.json` やワークスペースまたはシステムの設定で、
+      // 同じ環境変数名とツール一覧を指定しただけの項目を `[System]` の設定にしてはいけない。
+      // mergeMem0Hooks は bundledMem0Hooks が返したものをすべて
+      // systemHooks に置くが、これはフォルダーの信頼判定のない唯一のフックの出所。
+      // しかもここで組み立てるコマンドが実行するのは、その項目自身の args[0] の隣にある
+      // `write-confirmation.js` であり、MCP の承認ダイアログに表示したものとは
+      // 別のスクリプトになる。
       expect(
         bundledMem0Hooks({
           command: 'node',
@@ -179,6 +188,11 @@ describe('bundled Mem0 settings', () => {
     // Positive control for the identity check above: the bundled binding rides
     // topTierMcpServers and is never stamped with a provenance scope, so it must
     // keep producing its confirmation hook.
+    //
+    // 日本語
+    // 上の同一性の判定が正しいことを正常系でも確認する。同梱の割り当ては
+    // topTierMcpServers にあり、出所のスコープは付かないため、
+    // 引き続き確認フックを生成する必要がある。
     const server = createBundledMem0Server(
       { baseUrl: 'https://mem0.example', enableWrites: true },
       process.cwd(),
@@ -253,10 +267,22 @@ describe('bundled Mem0 settings', () => {
     // fails to spawn and Mem0 search disappears with no settings error — and
     // the same value gates bundledMem0Hooks and is interpolated as the hook
     // interpreter, so the write-confirmation gate goes with it.
+    //
+    // 日本語
+    // `command` は、パッケージ版または GUI から起動したインストール環境で実際に使えるインタープリター。
+    // その環境では `node` が PATH にないことも多く、サーバーが起動に失敗し、
+    // 設定エラーが出ないまま Mem0 の検索が使えなくなる。同じ値は
+    // bundledMem0Hooks の判定とフックのインタープリターにも使うため、
+    // 書き込み確認も一緒に無効になる。
     expect(server.command).toBe(process.execPath);
     // The MCP-level timeout keeps 5s of slack over the request timeout, so a
     // call at the documented ceiling is not declared failed while its own
     // request is still legitimately in flight.
+    //
+    // 日本語
+    // MCP 側のタイムアウトはリクエストのタイムアウトより 5 秒長くする。
+    // 仕様上の上限までかかる正当なリクエストを、
+    // まだ実行中なのに失敗扱いにしないため。
     expect(JSON.parse(server.env!['QWEN_BUNDLED_MEM0_CONFIG']).timeoutMs).toBe(
       5000,
     );
@@ -300,6 +326,11 @@ describe('bundled Mem0 settings', () => {
     // timeoutMs bounds are declared twice — here (zod, the runtime contract)
     // and in settingsSchema.ts (the settings-dialog/JSON-schema copy, pinned by
     // settingsSchema.test.ts). Both must match docs/users/features/mem0.md.
+    //
+    // 日本語
+    // timeoutMs の範囲は、実行時の要件を定めるここ（Zod）と、
+    // 設定ダイアログと JSON スキーマ用の settingsSchema.ts に定義する。後者は
+    // settingsSchema.test.ts で確認する。両方を docs/users/features/mem0.md とそろえる。
     { baseUrl: 'https://mem0.example', timeoutMs: 0 },
     { baseUrl: 'https://mem0.example', timeoutMs: 30_001 },
     { baseUrl: 'https://mem0.example', timeoutMs: 1.5 },

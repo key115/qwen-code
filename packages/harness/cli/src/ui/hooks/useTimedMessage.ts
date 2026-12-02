@@ -14,6 +14,9 @@ import { useState, useCallback, useRef, useEffect } from 'react';
  * When `persist` is passed as the second argument to `showMessage`, the auto-
  * clear timer is skipped and the message stays visible until explicitly replaced.
  */
+// 指定時間後に自動で null に戻る状態を管理するフック。
+// 一時的な UI メッセージ、ヒント、警告などに使う。
+// showMessage の第 2 引数に persist を渡すと、自動消去のタイマーを開始せず、明示的に置き換えるまで表示を保つ。
 export function useTimedMessage<T>(durationMs: number) {
   const [message, setMessage] = useState<T | null>(null);
   const timeoutRef = useRef<NodeJS.Timeout | null>(null);

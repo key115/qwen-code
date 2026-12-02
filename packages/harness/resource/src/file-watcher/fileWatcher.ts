@@ -45,6 +45,7 @@ interface Registration extends ResolvedWatchTarget {
   request: WatchRequest;
   listener: FileChangeListener;
   /** Native signal watching failed; use the chokidar anchor model instead. */
+  // ネイティブの変更通知を監視できなかったため、chokidar の監視起点を使う。
   nativeSignalDisabled: boolean;
   timers: Map<string, ReturnType<typeof setTimeout>>;
 }
@@ -55,6 +56,7 @@ const DEFAULT_DEBOUNCE_MS = 300;
 const DEFAULT_INTERNAL_WRITE_WINDOW_MS = 5000;
 
 /** Match only descendants, so a target inside an excluded directory still works. */
+// 子孫だけを照合対象にする。これにより、除外対象のディレクトリ内でも、監視対象として直接指定されたパスは機能する。
 function isIgnoredDescendant(
   path: string,
   root: string,
@@ -101,6 +103,25 @@ function isIgnoredDescendant(
  * backend for entry guards. Depth is per-instance, not per-path.
  * Native signal mode mirrors the same narrow anchors on supported platforms.
  */
+// FileWatcher の内部で、ネイティブ通知と Chokidar バックエンドを取りまとめる。
+// 監視対象の登録、バックエンドの切り替え、連続したイベントをまとめた通知を担当する。
+// OS やライブラリの監視ハンドルは各バックエンドが管理する。監視対象がどのリソースに属するかは扱わない。
+// ホームディレクトリ（~）やワークスペースのルート全体を再帰走査しないように、
+// 次の方針で監視起点を決める。
+// - 既存のファイルはそのファイルを直接監視する。unlink を
+// 受けたら親ディレクトリの直下を監視し、再作成を待つ。
+// - 既存のディレクトリはそのディレクトリを直接監視する。unlinkDir を
+// 受けたら親ディレクトリの直下を監視し、再作成を待つ。
+// - 対象が存在しなければ、最も近い既存の祖先を起点とし、
+// 直下（深さ 0）の作成イベントを待つ。
+// - 内容は正規パスを起点に監視し、シンボリックリンク先の変更を検出する。
+// 呼び出し元から見える祖先のシンボリックリンクの削除と再作成は、`logicalRoot`
+// までの各親の直下を監視して検出する。
+// - 特殊ファイル（ソケット、FIFO、デバイス）と .git 配下は無視する。
+// 一部の環境ではこれらを監視すると例外が発生し、走査が止まる。
+// Chokidar バックエンドは深さごとに共有し、エントリー自体の監視には別の
+// 深さ 0 のバックエンドを使う。深さはパス単位ではなくインスタンス単位で決まる。
+// 対応環境では、ネイティブ通知を使う場合も同様に監視起点を狭く保つ。
 export class FileSystemWatcher implements FileWatcher {
   readonly isNoop = false;
 
@@ -176,6 +197,8 @@ export class FileSystemWatcher implements FileWatcher {
     } catch (error) {
       // Release sibling backends too. Do not delay the startup error while
       // waiting for OS handles to close, or leave started=true after failure.
+      // 同時に使っていた他のバックエンドも解放する。OS ハンドルが閉じるのを待って起動
+      // エラーの通知を遅らせたり、失敗後も started=true のままにしたりしない。
       void this.stop().catch((closeError) => this.options.onError?.(closeError));
       throw error;
     }
@@ -211,6 +234,9 @@ export class FileSystemWatcher implements FileWatcher {
    * existing paths watch themselves; missing paths anchor at the nearest
    * existing ancestor (flat) and wait for creation.
    */
+  // 指定されたパスを観測できる最も狭い範囲を監視する。
+  // 既存のパスは直接監視し、存在しないパスは最も
+  // 近い既存の祖先の直下で作成を待つ。
   private refreshWatchTarget(registration: Registration): void {
     Object.assign(
       registration,
@@ -240,6 +266,8 @@ export class FileSystemWatcher implements FileWatcher {
   private attachNativeRegistration(registration: Registration): void {
     // FSEvents does not follow descendant symlinks. Preserve Chokidar's
     // followSymlinks behavior with bounded polling for these targets.
+    // FSEvents は配下のシンボリックリンクをたどらない。こうした対象には範囲を限定した
+    // ポーリングを使い、Chokidar の followSymlinks と同じ動作を保つ。
     if (
       registration.request.preferNativeRecursive &&
       this.hasDescendantSymlink(registration)
@@ -270,6 +298,7 @@ export class FileSystemWatcher implements FileWatcher {
         }
       } catch (error) {
         // A file target or a concurrent deletion needs no subtree traversal.
+        // 対象がファイルの場合や並行して削除された場合は、配下を走査する必要がない。
         const code = (error as NodeJS.ErrnoException).code;
         if (code !== 'ENOENT' && code !== 'ENOTDIR') return true;
       }
@@ -320,6 +349,9 @@ export class FileSystemWatcher implements FileWatcher {
     // One conservative refresh closes the gap while switching backends. Do
     // not retry native watching: persistent OS failures must not cause a
     // periodic full resource reload loop.
+    // バックエンドを切り替える間の取りこぼしを、念のため 1 回だけ再読み込みして補う。
+    // OS の障害が続く間に全リソースの再読み込みを繰り返さないよう、
+    // ネイティブ監視への復帰は試みない。
     this.scheduleNotification(registration, 'change', registration.requested);
   }
 
@@ -331,6 +363,9 @@ export class FileSystemWatcher implements FileWatcher {
     // Native recursion also reports excluded/deep descendants. Reject them
     // before internal-write lookup: canonicalPath() performs synchronous
     // filesystem I/O, which becomes expensive during dependency churn.
+    // ネイティブの再帰監視では除外対象や深すぎる子孫も通知される。
+    // 依存関係が頻繁に入れ替わると canonicalPath() の同期ファイル
+    // I/O が高コストになるため、内部書き込みの照合前に除外する。
     const relevant = [...signal.registrations].some((id) => {
       const registration = this.registrations.get(id);
       return (
@@ -366,6 +401,7 @@ export class FileSystemWatcher implements FileWatcher {
           }
         } catch {
           // Deleted entries are handled by rebinding below.
+          // 削除されたエントリーは、後段で監視先を登録し直すときに処理する。
         }
       }
       this.scheduleNotification(registration, 'change', registration.requested);
@@ -488,6 +524,8 @@ export class FileSystemWatcher implements FileWatcher {
     for (const registration of this.registrations.values()) {
       // Shared services can have native, ordinary Chokidar and fallback
       // polling targets at once. Never feed one backend's events to another.
+      // 共有サービスではネイティブ監視、通常の Chokidar 監視、代替のポーリングを
+      // 同時に使える。あるバックエンドのイベントは、そのバックエンドの対象にだけ届ける。
       if (this.started && this.usesNativeSignals(registration)) continue;
       if (
         (this.getChokidarBackend(registration) === this.fallbackPollingBackend) !==
@@ -510,6 +548,7 @@ export class FileSystemWatcher implements FileWatcher {
   }
 
   /** Shared backends may prune a subtree only when every matching target excludes it. */
+  // 共有バックエンドが配下の走査を省けるのは、該当するすべての監視対象がそこを除外している場合だけ。
   private isIgnoredByChokidarRequests(
     rawPath: string,
     source: ChokidarEventSource,
@@ -527,6 +566,7 @@ export class FileSystemWatcher implements FileWatcher {
         registration.requested,
       ])) {
         // Keep target ancestors observable, including missing targets and symlink guards.
+        // まだ存在しない対象やシンボリックリンクの監視も含め、対象の祖先は観測できる状態を保つ。
         if (path === root || isUnder(root, path)) return false;
         if (!isUnder(path, root)) continue;
         if (
@@ -562,6 +602,10 @@ export class FileSystemWatcher implements FileWatcher {
     // of an ancestor symlink. A flat guard on the symlink parent reports that
     // directory entry change; normalize it into removal of the requested
     // logical target.
+    // 内容の監視には正規パスを使うので、途中のシンボリックリンクが
+    // 削除されたことは分からない。リンクの親を監視して
+    // エントリーの変化を受け取り、要求された論理パスの
+    // 削除として扱う。
     if (
       operation === 'unlink' &&
       registration.entryGuards.some(
@@ -574,6 +618,7 @@ export class FileSystemWatcher implements FileWatcher {
     }
 
     // Flat anchors only observe their direct children.
+    // 再帰しない監視では、起点の直下の子だけを観測する。
     if (
       registration.flat &&
       dirname(canonical) !== registration.anchorMatched &&
@@ -584,6 +629,8 @@ export class FileSystemWatcher implements FileWatcher {
     if (registration.fallback) {
       // Waiting for the missing target to appear: only react to creation
       // events on the path to it.
+      // 存在しない対象が現れるのを待っている間は、対象へ至るパス上の
+      // 作成イベントだけを処理する。
       if (operation !== 'add') return;
       const reachesMatched =
         canonical === matched || isUnder(matched, canonical);
@@ -593,11 +640,14 @@ export class FileSystemWatcher implements FileWatcher {
 
       if (existsSync(requested)) {
         // Target appeared: promote to a direct/parent anchor.
+        // 対象が作成されたので、対象自体またはその親に監視起点を移す。
         this.rebindChokidarRegistration(registration);
         this.scheduleNotification(registration, 'add', requested);
       } else if (existsSync(path)) {
         // Intermediate directory created: move the flat anchor one level
         // deeper so the next segment becomes visible.
+        // 途中のディレクトリが作成された。次のパス要素を観測できるよう、
+        // 直下を監視する起点を 1 階層下に移す。
         this.rebindChokidarRegistration(registration);
       }
       return;
@@ -608,6 +658,11 @@ export class FileSystemWatcher implements FileWatcher {
     // Once a symlink target disappears, canonicalPath(path) can no longer
     // resolve into the namespace captured in `matched`. Chokidar still reports
     // the unlink using the requested alias, so match that namespace as well.
+    // 直接監視していた対象が消えた。削除を通知し、再作成を
+    // 検出できるよう親ディレクトリの直下の監視へ切り替える。
+    // シンボリックリンクの参照先が消えると、canonicalPath(path)
+    // では `matched` が保持する名前空間に解決できない。
+    // Chokidar は要求された別名で削除を通知するので、そちらの名前空間でも照合する。
     if (
       operation === 'unlink' &&
       (canonical === matched || path === requested)
@@ -624,6 +679,9 @@ export class FileSystemWatcher implements FileWatcher {
     // Chokidar follows descendant symlinks and reports their logical path.
     // Their canonical target may be outside `matched`, but still belongs to
     // this registration through the requested namespace.
+    // Chokidar は配下のシンボリックリンクをたどり、論理パスで通知する。
+    // 正規化した参照先が `matched` の外側にあっても、
+    // 要求された名前空間からたどれるので、この登録の対象に含まれる。
     const matches = recursive
       ? isUnder(canonical, matched) || isUnder(path, requested)
       : dirname(canonical) === matched || dirname(path) === requested;
@@ -641,6 +699,9 @@ export class FileSystemWatcher implements FileWatcher {
    * (symlink-resolved) event paths are mapped back onto the requested
    * prefix so consumers never see canonicalization artifacts.
    */
+  // イベントは呼び出し元が要求した名前空間で通知する。
+  // リンク解決後の正規パスを要求時の接頭辞に戻し、
+  // 内部でのパスの正規化を利用者から隠す。
   private toReportedPath(
     registration: Registration,
     canonical: string,
@@ -676,8 +737,10 @@ export class FileSystemWatcher implements FileWatcher {
 }
 
 /** @deprecated Use FileSystemWatcher or createFileWatcher(). */
+// 非推奨：FileSystemWatcher または createFileWatcher() を使う。
 export const ChokidarFileWatcher = FileSystemWatcher;
 /** @deprecated Use FileSystemWatcher. */
+// 非推奨：FileSystemWatcher を使う。
 export type ChokidarFileWatcher = FileSystemWatcher;
 
 export class NoopFileWatcher implements FileWatcher {
@@ -700,6 +763,8 @@ export function createNoopFileWatcher(): FileWatcher {
  * Creates a file watcher, degrading to a no-op watcher when initialization
  * fails so watch unavailability never blocks the caller's main flow.
  */
+// ファイル監視を作成する。初期化に失敗した場合は何も
+// しない監視に切り替え、呼び出し元の主処理を妨げない。
 export function createFileWatcher(options: FileWatcherOptions = {}): FileWatcher {
   try {
     return new FileSystemWatcher(options);

@@ -48,6 +48,7 @@ export interface SessionHooks {
   /** 按会话补一次 SessionEnd。 */
   fireEnd(): Promise<void>;
   /** Cancel an in-flight startup hook without aborting SessionEnd or later turns. */
+  // 実行中の起動フックをキャンセルし、SessionEnd や以降のターンは中止しない。
   cancelStart(): void;
 }
 

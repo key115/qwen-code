@@ -1,4 +1,7 @@
 //! Acting `browser_prepare` implementation for driver-owned Chromium profiles.
+//!
+//! ドライバーが所有する Chromium プロファイルの
+//! ために実際の準備を行う `browser_prepare` の実装。
 
 use std::fs::{self, OpenOptions};
 use std::future::Future;
@@ -241,6 +244,9 @@ impl Drop for ManagedBrowser {
             // The isolated browser is spawned as its own process group. Chrome
             // fans out into renderer/utility descendants, so killing only the
             // root Child can leave profile writers alive after cleanup.
+            // 分離したブラウザーは独立のプロセスグループとして起動する。Chrome が
+            // レンダラーやユーティリティーの子孫プロセスを起動するため、ルートの Child だけを
+            // 終了すると後片付けの後もプロファイルへの書き込みを行うプロセスが残ることがある。
             libc::kill(-(self.child.id() as i32), libc::SIGKILL);
         }
         #[cfg(target_os = "windows")]
@@ -249,6 +255,9 @@ impl Drop for ManagedBrowser {
             // transfer the browser role to a descendant. The listener owner
             // was attested inside that driver-spawned process tree, so reap
             // that exact process tree when its owning session ends.
+            // Windows ARM 版 Edge は短時間だけ動くランチャープロセスを使い、子孫へブラウザーの役割を
+            // 引き継ぐことがある。リスナーの所有者がドライバー自身の起動したプロセスツリー内にあることを
+            // 確認済みなので、所有セッションの終了時にはそのツリーを対象にプロセスを回収する。
             let _ = Command::new("taskkill.exe")
                 .args(["/PID", &self.owned_pid.to_string(), "/T", "/F"])
                 .stdin(Stdio::null())
@@ -529,6 +538,9 @@ async fn wait_for_spawned_endpoint(
                 // descendant and let its launcher exit successfully. Keep
                 // waiting for the driver-owned profile's port file; the live
                 // listener and its descendant ownership are attested below.
+                // Windows ARM 版 Edge は子孫にブラウザーの役割を引き継いだ後、ランチャーが
+                // 正常終了する場合がある。ドライバー所有のプロファイルのポートファイルを待ち続け、
+                // 後続の処理で稼働中のリスナーと、その所有者が子孫であることを確認する。
                 observed_clean_launcher_exit = true;
             } else {
                 return Err(refusal(
@@ -604,6 +616,10 @@ async fn attest_spawned_endpoint(
                         // handoffs remain bindable and reapable. Later Windows
                         // reproof normalizes ownership to this stable pid while
                         // retaining any new exact listener separately.
+                        // プラットフォームは対象のリスナーが child_pid のプロセスツリー内にあることをすでに確認し
+                        // ている。ARM64 ランチャーからの引き継ぎ後にもバインドと回収ができるよう、その稼働中の
+                        // プロセスを準備済みブラウザーの識別情報として採用する。Windows で再検証するときも、
+                        // この安定した PID に所有情報をそろえ、新たに実際のリスナーが見つかれば別に保持する。
                         owner_pid: runtime_pid,
                         listener_pid: live.ownership.listener_pid,
                         detail: Some(if runtime_pid == child_pid {
@@ -877,6 +893,8 @@ impl BrowserEngine {
             // Setup is allowed to interact only with the already-approved
             // process/window generation. Re-prove both before accepting the
             // newly exposed listener.
+            // 設定の操作が許されているのは、すでに承認済みのプロセスとウィンドウの世代だけ
+            // である。新たに公開されたリスナーを受け入れる前に、その両方を確認し直す。
             if let Err(error) = self.native_window_checked(request.pid, window_id).await {
                 return Err(setup_guard
                     .as_mut()
@@ -965,6 +983,9 @@ impl BrowserEngine {
         // native window, browser product, and endpoint owner have all been
         // proven. Bounded capability manifests, launch grants, and unrestricted mode
         // never enter this callback path.
+        // ホストに承認を求めるのは、対象のプロセス、ネイティブウィンドウ、ブラウザー製品、
+        // エンドポイントの所有者のすべてを厳密に確認した後だけである。範囲を限定した
+        // 権限マニフェスト、起動時の許可、無制限モードがこのコールバック経路に入ることはない。
         let protected_consent = if matches!(consent_path, ConsentPath::Protected) {
             let transport_session = request
                 .transport_session
@@ -1081,6 +1102,9 @@ impl BrowserEngine {
                         // The connection future may hold the pool mutex while
                         // awaiting its WebSocket handshake. Cancel it before
                         // revoking the grant, which also needs that mutex.
+                        // 接続の Future は WebSocket のハンドシェイクを待つ間、
+                        // 接続プールのミューテックスを保持することがある。許可の取り消しにも
+                        // 同じミューテックスが必要なため、その前に Future をキャンセルする。
                         drop(claim);
                         self.revoke_existing_profile_grant(
                             &request.session,
@@ -1107,6 +1131,11 @@ impl BrowserEngine {
         // same attested endpoint under the same grant. The driver does not
         // request consent again or broaden the approved target; the browser
         // still owns any transport-level UI for the fresh connection.
+        // Windows の Chrome は、ネイティブのリモートデバッグ同意画面の表示中に
+        // 保留されていた WebSocket ハンドシェイクを拒否する場合がある。明示的な許可を得た後、
+        // 同じ許可のもと、同じ確認済みエンドポイントに対して時間を制限した新しい接続を
+        // 1回だけ試す。ドライバーが再び同意を求めたり承認範囲を広げたりすることはない。
+        // 新しい接続に伴うトランスポート側の画面は、引き続きブラウザーが管理する。
         let (claimed, initial_claim_error) = retry_claim_after_accepted_consent(
             claimed,
             displayed_consent_prompt,

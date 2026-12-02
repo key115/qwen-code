@@ -8,6 +8,7 @@ public class AvailableCommand extends Meta {
     private UnstructuredCommandInput input;
 
     // Getters and setters
+    // ゲッターとセッター
     public String getName() {
         return name;
     }

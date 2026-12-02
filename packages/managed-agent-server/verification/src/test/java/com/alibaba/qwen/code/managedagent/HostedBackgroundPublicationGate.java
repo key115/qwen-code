@@ -120,6 +120,8 @@ public class HostedBackgroundPublicationGate {
         // Runs share this fixed evidence directory; a stale wedged run's
         // artifacts must not survive into a later green run's bundle, so the
         // subtree this invocation owns is wiped before any write.
+        // 複数のテスト実行で同じ証跡ディレクトリを使う。停止した古い実行の成果物が後の成功時の証跡一式に
+        // 混入しないよう、書き込みの前に今回の実行が所有するサブツリーを空にする。
         try (var stale = Files.walk(evidence)) {
             stale.sorted(java.util.Comparator.reverseOrder()).forEach(entry -> {
                 try {

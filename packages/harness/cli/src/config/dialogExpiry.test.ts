@@ -16,6 +16,7 @@ import {
 import type { LoadedSettings } from './settings.js';
 
 /** Settings stand-in; only the scopes the resolver reads are populated. */
+// テスト用の設定。解決処理が実際に読むスコープだけに値を入れる。
 function makeSettings(values: Record<string, string | undefined> = {}) {
   const file = (value: string | undefined, path: string) => ({
     path,
@@ -57,6 +58,8 @@ describe('dialogExpiry', () => {
 
     // NO_TIMEOUT is 0 meaning "no timer", not "expire immediately"; every
     // consumer guards with `> 0`.
+    // NO_TIMEOUT の値 0 は「タイマーなし」であり、「すぐ期限切れ」ではない。
+    // 利用側はいずれも `> 0` で判定する。
     it('[AC9] maps never to no timer at all', () => {
       expect(resolveDialogTimeoutMs(makeSettings({ user: 'never' }))).toBe(
         NO_TIMEOUT,
@@ -72,6 +75,8 @@ describe('dialogExpiry', () => {
 
     // A timeout has no severity order, so there is no safe direction in which
     // a repository could move it. The repo scopes are simply not read.
+    // タイムアウトには厳しい順序がないので、リポジトリ側が安全に
+    // 変更できる方向もない。このためリポジトリのスコープは読まない。
     it('[AC9] ignores project and local project values', () => {
       expect(
         resolveDialogTimeoutMs(makeSettings({ project: '60s', local: '60s' })),
@@ -113,6 +118,8 @@ describe('dialogExpiry', () => {
 
     // One approval is outstanding at a time, so an env override of 0 would
     // otherwise let a single unanswered prompt mute every later one.
+    // 未応答の承認を一度に 1 件だけ扱うため、環境変数で 0 を指定できると、
+    // 1 件の応答待ちで後続の確認が出なくなってしまう。
     it('[AC10] clamps an unbounded env override too', () => {
       process.env[ENV_USER_DIALOG_TIMEOUT_MS] = '0';
       expect(resolvePeerApprovalTimeoutMs(makeSettings())).toBe(

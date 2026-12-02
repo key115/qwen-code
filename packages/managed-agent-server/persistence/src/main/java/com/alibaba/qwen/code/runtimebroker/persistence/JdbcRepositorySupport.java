@@ -55,7 +55,7 @@ public final class JdbcRepositorySupport {
         return normalized;
     }
 
-    /** Prepares a statement bounded by the default 10 second query timeout. */
+    /** Prepares a statement bounded by the default 10 second query timeout. （既定の 10 秒のクエリタイムアウトを設定してステートメントを準備する。） */
     static PreparedStatement statement(Connection connection, String sql) throws SQLException {
         PreparedStatement statement = connection.prepareStatement(sql);
         statement.setQueryTimeout(10);
@@ -173,6 +173,8 @@ public final class JdbcRepositorySupport {
     public static void setIdentity(PreparedStatement statement, int index, String value) throws SQLException {
         // Connector/J does not support ParameterMetaData by default; only H2
         // needs the binary-column probe. MySQL binds text through the driver.
+        // Connector/J は既定では ParameterMetaData に対応しておらず、バイナリ列を調べる必要があるのは
+        // H2 だけである。MySQL はドライバーを通じてテキストをバインドする。
         if ("H2".equals(statement.getConnection().getMetaData().getDatabaseProductName())) {
             int type = statement.getParameterMetaData().getParameterType(index);
             if (type == Types.BINARY

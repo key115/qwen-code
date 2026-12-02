@@ -102,6 +102,13 @@ impl Tool for MoveCursorTool {
         // overlay wouldn't). `animate_cursor_to` seeds the sentinel on-screen
         // then glides in, identical to `click`. No-op for an empty (anonymous)
         // key or when the overlay is disabled for this cursor.
+        // 画面に描画するカーソルを、クリック時のアニメーションと同じ経路で
+        // 動かす。新しいセッションのカーソルに直接 `MoveTo` を送っても
+        // 確実には表示されない。初回クリックで初期化するまで座標が
+        // 画面外の番兵値にあり、報告位置だけが変わってオーバーレイが
+        // 動かないため。`animate_cursor_to` は `click` と同様に
+        // 画面内で初期化してから滑らかに移動する。キーが空（匿名）か、
+        // そのカーソルでオーバーレイが無効な場合は何もしない。
         crate::cursor::overlay::animate_cursor_to(cursor_id.clone(), x, y).await;
         ToolResult::text(format!(
             "Agent cursor '{cursor_id}' moved to ({x:.1}, {y:.1})."

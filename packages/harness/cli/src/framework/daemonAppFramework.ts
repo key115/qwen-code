@@ -130,6 +130,7 @@ export class DaemonAppFramework extends AppFramework {
         await this.queryEventRuntime!.whenReady();
         this.assertStarting();
         // Publish the object for provideHost before awaiting runtime readiness.
+        // 実行環境の準備完了を待つ前に、provideHost に渡すオブジェクトを公開する。
         return new ThreadManager({
           resourceService: this.resources!.get(),
           pluginManagerFactory: this.pluginManagerFactory,
@@ -188,6 +189,7 @@ export class DaemonAppFramework extends AppFramework {
     });
     await this.customProviderManager.whenReady();
     // The source must be available to Client/login before identity-dependent start.
+    // 製品の識別に依存する起動処理の前に、Client/login が読み込み元を利用できる必要がある。
     this.configService ??= new AsyncInitializer({
       create: () => this.createConfigService(),
       dispose: (source) =>
@@ -198,6 +200,7 @@ export class DaemonAppFramework extends AppFramework {
     await this.configService.whenReady();
   }
   // Product services may depend on resources prepared by the derived Framework.
+  // 製品のサービスは、Framework の派生クラスが準備したリソースに依存できる。
   protected async prepareI18nService(): Promise<void> {
     this.i18nService ??= new AsyncInitializer({
       create: () => this.createI18nService(),
@@ -303,6 +306,7 @@ export class DaemonAppFramework extends AppFramework {
     );
   }
   // Commands such as remote-control request MCP only when they actually use it.
+  // remote-control などのコマンドは、実際に使うときだけ MCP を要求する。
   startMcp(): AsyncInitializer<McpManager> {
     this.assertStarting();
     return (this.mcpManager ??= new AsyncInitializer({
@@ -327,6 +331,8 @@ export class DaemonAppFramework extends AppFramework {
    * What the pool was given as user-level servers at startup; empty until MCP
    * starts. A daemon-level reload diffs its first sync against it.
    */
+  // 起動時にユーザー単位のサーバーとしてプールが受け取った内容。MCP の起動までは空。
+  // デーモン全体を再読み込みする際、初回同期との差分を取る基準になる。
   startupUserMcpServers: readonly McpServerRegistration[] = [];
 
   /**
@@ -334,6 +340,9 @@ export class DaemonAppFramework extends AppFramework {
    * MCP of user-level plugins. When plugins cannot be loaded, the user
    * settings servers alone.
    */
+  // デーモン用にプールが準備しておくのは、ユーザー設定のサーバーとユーザー
+  // 単位のプラグインの MCP。プラグインを読み込めない場合は
+  // ユーザー設定のサーバーだけ。
   private async collectStartupUserMcpRegistrations(): Promise<
     McpServerRegistration[]
   > {
@@ -345,6 +354,8 @@ export class DaemonAppFramework extends AppFramework {
         factory: this.pluginManagerFactory,
         // Identity arrives with the SDK handshake; product plugins join on
         // the organization-change reload instead of touching auth here.
+        // 識別情報は SDK のハンドシェイクで届く。製品プラグインは
+        // ここで認証に触れず、組織変更時の再読み込みで加わる。
         skipAdditionalPlugins: true,
       })) ?? collectUserMcpRegistrations(this.input.settings)
     );

@@ -6,6 +6,8 @@
 
 // Parent command for 'qwen autofix-pr': the deterministic helpers behind the
 // /autofix-pr skill, which watches a PR and fixes it in its own worktree.
+// qwen autofix-pr の親コマンド。
+// PR を監視し、専用の作業ツリーで修正する /autofix-pr スキルのために、結果が一意に決まる処理を提供する。
 
 import type { Argv, CommandModule } from 'yargs';
 import { prepareCommand } from './autofix-pr/prepare.js';
@@ -46,5 +48,6 @@ export const autofixPrCommand: CommandModule = {
       .version(false),
   handler: () => {
     // yargs handles this via demandCommand(1) above.
+    // 上の demandCommand(1) によって yargs が処理する。
   },
 };

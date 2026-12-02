@@ -70,6 +70,8 @@ function formatMcpConnectionStatus(
  * Projects resume-time MCP initialization into the foreground status lane.
  * The event subscription only exists while a session is actively resuming.
  */
+// セッション再開時の MCP 初期化状況をフォアグラウンドのステータス欄に表示する。
+// 実際に再開処理を行っている間だけイベントを購読する。
 export function useResumeStatus(active: boolean): string {
   const i18n = useI18nService();
   const [mcpSnapshot, setMcpSnapshot] = useState<McpConnectionSnapshot | null>(

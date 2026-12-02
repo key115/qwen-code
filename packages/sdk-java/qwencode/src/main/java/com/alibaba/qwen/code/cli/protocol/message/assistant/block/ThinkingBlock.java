@@ -6,6 +6,9 @@ import com.alibaba.qwen.code.cli.protocol.data.AssistantContent.ThinkingAssistan
 /**
  * Represents a thinking content block.
  *
+ *
+ * 日本語
+ * 思考内容のコンテンツブロックを表す。
  * @author skyfire
  * @version $Id: 0.0.1
  */
@@ -13,17 +16,28 @@ import com.alibaba.qwen.code.cli.protocol.data.AssistantContent.ThinkingAssistan
 public class ThinkingBlock extends ContentBlock<String> implements ThinkingAssistantContent {
     /**
      * The thinking content.
+     *
+     * 日本語
+     * 思考内容。
      */
     private String thinking;
     /**
      * The signature.
+     *
+     * 日本語
+     * 署名。
      */
     private String signature;
 
     /**
      * Gets the thinking content.
      *
+     *
+     * 日本語
+     * 思考内容を取得する。
      * @return The thinking content
+     *
+     * 思考内容
      */
     public String getThinking() {
         return thinking;
@@ -32,7 +46,12 @@ public class ThinkingBlock extends ContentBlock<String> implements ThinkingAssis
     /**
      * Sets the thinking content.
      *
+     *
+     * 日本語
+     * 思考内容を設定する。
      * @param thinking The thinking content
+     *
+     * 思考内容
      */
     public void setThinking(String thinking) {
         this.thinking = thinking;
@@ -41,7 +60,12 @@ public class ThinkingBlock extends ContentBlock<String> implements ThinkingAssis
     /**
      * Gets the signature.
      *
+     *
+     * 日本語
+     * 署名を取得する。
      * @return The signature
+     *
+     * 署名
      */
     public String getSignature() {
         return signature;
@@ -50,7 +74,12 @@ public class ThinkingBlock extends ContentBlock<String> implements ThinkingAssis
     /**
      * Sets the signature.
      *
+     *
+     * 日本語
+     * 署名を設定する。
      * @param signature The signature
+     *
+     * 署名
      */
     public void setSignature(String signature) {
         this.signature = signature;

@@ -125,6 +125,10 @@ public final class StoreModels {
      * Events at or below the floor may be pruned. Resynchronization reads the
      * message projection through snapshotThroughSequence, a retained wire name.
      * Reads wait when projection rebuild temporarily falls behind the floor.
+     *
+     * 日本語
+     * 下限以下のイベントは削除されうる。再同期時には、通信上の既存名 snapshotThroughSequence が
+     * 示す位置までのメッセージ投影を読む。再構築中に投影が一時的に下限より遅れている間は、読み取りを待つ。
      */
     public record ReplayWindow(long floorSequence,
             long snapshotThroughSequence) {
@@ -150,6 +154,9 @@ public final class StoreModels {
     /**
      * H4b: a child Session's ancestry (V54). v1 children run at depth 1;
      * the tree root for a first-level child is the parent Session itself.
+     *
+     * 日本語
+     * H4b。子 Session の系譜（V54）。v1 の子は深さ 1 で実行し、第 1 階層の子にとってツリーのルートは親 Session 自身。
      */
     public record SessionLineage(String parentSessionId, String rootSessionId,
             String parentChildRunId, int depth) {
@@ -171,6 +178,10 @@ public final class StoreModels {
      * A synchronously settled rename: the public SQL row is the display
      * authority. The revision orders the best-effort journal notification the
      * caller sends after the settlement transaction commits.
+     *
+     * 日本語
+     * 同期的に確定した名前変更。公開表示の正式な情報源は SQL 行。呼び出し元は
+     * 確定トランザクションのコミット後に、リビジョンで順序を保ちながら可能な範囲でジャーナルに通知する。
      */
     public record SyncRename(SessionRecord session, long revision, boolean replayed) {
     }
@@ -199,6 +210,15 @@ public final class StoreModels {
      * an action response, every attempt once the Harness has
      * answered — the decision is committed then and only Java's
      * projection lag remains.
+     *
+     * 日本語
+     * 永続化するライフサイクル操作。{@code sessionStatusBefore} は操作の受理時点の
+     * Session 状態で、アクティブな Session で受理された操作だけが Harness を閉じる。
+     * 作業ディレクトリの各フィールドと {@code taskId}、{@code failureCode} は
+     * 対応する操作種別でのみ設定する。{@code budgetExemptAttempt} は失敗確定までの
+     * 再試行枠を消費しなかった試行の数。稼働中のジャーナル書き手や、再起動した Harness について Java
+     * 側が古い状態を見ているなど、外部条件の解消を待った失敗を数える。Action の応答では Harness が
+     * 返答した後の全試行が該当する。この時点で判断は確定し、残るのは Java 側の投影の遅れだけである。
      */
     public record OperationRecord(String tenantId, String sessionId,
             String operationId, OperationKind kind, String requestDigest,
@@ -265,12 +285,16 @@ public final class StoreModels {
      * acceptance is unknown, due for reconciliation from its kind's evidence.
      * The kind is the stored operation kind; sessionId is null for a kind that
      * belongs to no Session.
+     *
+     * 日本語
+     * D7-2。コマンドの受理結果が不明で recovery_blocked に待機し、種別に応じた根拠との照合時刻を迎えた操作。
+     * 種別は保存された操作種別で、どの Session にも属さない種別では sessionId が null。
      */
     public record ParkedOperation(String tenantId, String sessionId,
             String operationId, String kind) {
     }
 
-    /** What an operation's own keyed evidence proves about its command. */
+    /** What an operation's own keyed evidence proves about its command. （操作自身のキーで取得した根拠により、そのコマンドについて判定できる結果。） */
     public enum Acceptance {
         COMMITTED,
         NOT_COMMITTED,
@@ -280,6 +304,9 @@ public final class StoreModels {
     /**
      * An evidence verdict. A not-committed one names the failure the evidence
      * proves; an unknown one leaves the operation parked.
+     *
+     * 日本語
+     * 根拠に基づく判定。未確定と判明した場合は根拠のある失敗を示し、不明の場合は操作を待機状態に保つ。
      */
     public record AcceptanceVerdict(Acceptance acceptance,
             String failureCode) {
@@ -300,6 +327,10 @@ public final class StoreModels {
     /**
      * {@code operationId} names the durable operation of a Turn input or
      * cancel command (D7-1); it is null for every other command.
+     *
+     * 日本語
+     * {@code operationId} は Turn の入力またはキャンセルの
+     * コマンドに対応する永続操作を識別する（D7-1）。それ以外のコマンドでは null。
      */
     public record Admission(String sessionId, String turnId,
             boolean replayed, boolean commandEffect, String operationId) {
@@ -316,7 +347,7 @@ public final class StoreModels {
         }
     }
 
-    /** The fields of a Turn that its public view shows, without its input. */
+    /** The fields of a Turn that its public view shows, without its input. （Turn の公開ビューに表示するフィールド。入力は含めない。） */
     public record TurnSummary(String sessionId, String turnId, String status,
             long createdAt, Long completedAt, String errorCode) {
     }
@@ -349,11 +380,11 @@ public final class StoreModels {
             long coveredSequence) {
     }
 
-    /** A Session whose Snapshot covers more than its replay floor. */
+    /** A Session whose Snapshot covers more than its replay floor. （スナップショットが再生可能な下限より先までをカバーする Session。） */
     public record ReplayFloorTarget(String tenantId, String sessionId) {
     }
 
-    /** A Session named across tenants. */
+    /** A Session named across tenants. （テナントをまたいで識別する Session。） */
     public record SessionKey(String tenantId, String sessionId) {
     }
 

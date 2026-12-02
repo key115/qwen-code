@@ -51,6 +51,9 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /**
  * Verifies Phase 3b Broker staging transactions, single-puller binding claims,
  * watermark/hard-cap bounds, wake/seal fencing, and Session retirement cleanup.
+ *
+ * フェーズ3bの Broker のステージングトランザクション、単一取得者のバインディング操作権、
+ * ウォーターマークと厳密な上限、起床・封印のフェンス、セッション廃止時の後片付けを検証する。
  */
 class RuntimeStageStoreTest {
     private static final ObjectMapper JSON = new ObjectMapper();
@@ -105,6 +108,7 @@ class RuntimeStageStoreTest {
         PullerClaim claim = stageStore.claimBindingPuller(bindingId, 1L, "broker-1", Duration.ofSeconds(30));
         assertThat(claim).isNotNull();
         // Competing Broker replica cannot steal an unexpired puller claim.
+        // 競合する Broker レプリカは有効期限内の取得者の操作権を奪えない。
         assertThat(stageStore.claimBindingPuller(bindingId, 1L, "broker-2", Duration.ofSeconds(30))).isNull();
 
         Map<String, Object> output = outputEntry(callId, 1L, "seg-1", "page-1", "man-1", "hello\n");
@@ -121,12 +125,15 @@ class RuntimeStageStoreTest {
         assertThat(outcome.wakeMarked()).isTrue();
 
         // Duplicate replay of the same (executionCallId, deliverySeq) is idempotent.
+        // 同じ (executionCallId, deliverySeq) の重複再送は冪等である。
         StageOutcome replay = stageStore.stageBatch(new StageBatchRequest(
                 claim, TENANT, WORKSPACE, session, callId, List.of(output, terminal)));
         assertThat(replay.committed()).isTrue();
         assertThat(stageStore.highestStagedSequence(callId)).isEqualTo(2L);
 
         // Segment is PUBLISHED without RUNTIME_STAGE ref; page + manifests are REFERENCED under RUNTIME_STAGE.
+        // セグメントは RUNTIME_STAGE の参照を持たない PUBLISHED、ページとマニフェストは RUNTIME_STAGE
+        // 配下の REFERENCED である。
         assertThat(jdbc.queryForObject(
                 "SELECT state FROM ma_resource WHERE tenant_id = ? AND session_id = ? AND resource_id = ?",
                 String.class, TENANT, session, "seg-1")).isEqualTo("PUBLISHED");
@@ -138,12 +145,15 @@ class RuntimeStageStoreTest {
                 Integer.class, TENANT, session)).isEqualTo(3);
 
         // Background :process row in ma_tool_execution is settled as completed.
+        // ma_tool_execution のバックグラウンドの :process 行は completed として確定する。
         ToolExecutionRecord settledProcess = executionRepo.findByExecutionCallId(callId + ":process");
         assertThat(settledProcess.isTerminal()).isTrue();
         assertThat(settledProcess.getExecutionStatus()).isEqualTo("success");
         assertThat(settledProcess.getResult()).containsEntry("state", "exited");
 
         // Head is marked wake-pending and due immediately; inline bytes were stripped from entry_json.
+        // 先頭行に起床待ちの印を付け、直ちに処理期限とする。entry_json からインラインのバイト列を除去
+        // した。
         assertThat(headInt("is_wake_pending")).isEqualTo(1);
         assertThat(headLong("wake_retry_at")).isLessThanOrEqualTo(System.currentTimeMillis() + 5_000L);
 
@@ -154,6 +164,8 @@ class RuntimeStageStoreTest {
         assertThat((List<?>) listed.get(0).get("resources")).isEmpty();
 
         // Acknowledge prefix 1..2 deletes staged rows and RUNTIME_STAGE refs, leaving ma_resource intact.
+        // 先頭の 1..2 を確認するとステージング行と RUNTIME_STAGE 参照を削除し、ma_resource 自体は維持
+        // する。
         stageStore.acknowledgeStagedDeliveries(TENANT, session, "writer", writerGeneration, callId, 2L);
         assertThat(stageStore.listStagedDeliveries(TENANT, session, "writer", writerGeneration)).isEmpty();
         assertThat(jdbc.queryForObject(
@@ -250,6 +262,8 @@ class RuntimeStageStoreTest {
         assertThat(outcome.committed()).isTrue();
         // The drain replay parses entry_json against a closed key set: a
         // dropped captureReason null refuses the load forever.
+        // ドレインの再生は entry_json のキーを定義済みの集合と照合する。captureReason が null
+        // のときにキーを落とすと、読み込みが常に拒否される。
         String entryJson = jdbc.queryForObject(
                 "SELECT entry_json FROM ma_runtime_stage WHERE execution_call_id = ? AND delivery_seq = 1",
                 String.class, callId);
@@ -274,6 +288,7 @@ class RuntimeStageStoreTest {
         assertThat(headInt("is_wake_pending")).isZero();
 
         // ~600 bytes crosses the 512-byte soft watermark -> output entry itself marks wake!
+        // 約600バイトで512バイトのソフトしきい値を超えるため、出力エントリ自身が起床の印を付ける。
         String payload600 = "x".repeat(550);
         StageOutcome watermarkOutcome = stageStore.stageBatch(new StageBatchRequest(
                 claim, TENANT, WORKSPACE, session, callId,
@@ -282,6 +297,8 @@ class RuntimeStageStoreTest {
         assertThat(headInt("is_wake_pending")).isEqualTo(1);
 
         // Second ~600 bytes crosses the 1024-byte hard cap -> accepted, then Session is at hard cap.
+        // 次の約600バイトで1024バイトのハード上限を超える。この追加は受け付け、その後セッションは上限に
+        // 達した状態になる。
         StageOutcome capOutcome = stageStore.stageBatch(new StageBatchRequest(
                 claim, TENANT, WORKSPACE, session, callId,
                 List.of(outputEntry(callId, 2L, "seg-w2", "page-w2", "man-w2", payload600),
@@ -291,6 +308,7 @@ class RuntimeStageStoreTest {
         assertThat(stageStore.isSessionAtHardCap(TENANT, session)).isTrue();
 
         // Reserved terminal slot ALWAYS admits terminal even above the Session hard cap!
+        // 予約済みの終端枠によって、セッションのハード上限を超えていても終端エントリは常に受け付ける。
         StageOutcome terminalAtCap = stageStore.stageBatch(new StageBatchRequest(
                 claim, TENANT, WORKSPACE, session, callId,
                 List.of(terminalEntry(callId, 3L, "man-term", "stop_requested", "cancelled", true))));
@@ -306,17 +324,23 @@ class RuntimeStageStoreTest {
         PullerClaim claim = stageStore.claimBindingPuller(bindingId, 1L, "broker-1", Duration.ofSeconds(30));
 
         // Stage a wake-worthy terminal entry WHILE the writer is still ACTIVE (detach -> seal window!).
+        // 書き込み主体がまだ ACTIVE の間、切断から封印までの区間で、起床を必要とする終端エントリを
+        // ステージングする。
         stageStore.stageBatch(new StageBatchRequest(
                 claim, TENANT, WORKSPACE, session, callId,
                 List.of(terminalEntry(callId, 1L, "man-f1", "exited", "success", false))));
 
         // Writer seals with wake.pending = false and a far-future dueAt: seal MUST preserve staged wake!
+        // 書き込み側が wake.pending = false で遠い将来の dueAt を指定して封印しても、ステージング済みの
+        // 起床を維持する必要がある。
         long futureDue = System.currentTimeMillis() + 3_600_000L;
         sealWriter(new WakeStamp(1, false, futureDue));
         assertThat(headInt("is_wake_pending")).isEqualTo(1);
         assertThat(headLong("wake_retry_at")).isLessThanOrEqualTo(System.currentTimeMillis() + 5_000L);
 
         // Unstamped proof skips journal scan and recordPending(false) refuses to clear while staged row exists.
+        // 印のない証明はジャーナルの走査を省略する。ステージング済みの行がある間、recordPending(false)
+        // は起床待ちの解除を拒否する。
         jdbc.update("UPDATE ma_session_head SET wake_seal_revision = NULL WHERE session_id = ?", session);
         JdbcWakeRecoveryStore wakeStore = new JdbcWakeRecoveryStore(jdbc);
         var candidates = wakeStore.findPending(WORKSPACE, 8);
@@ -326,6 +350,8 @@ class RuntimeStageStoreTest {
         assertThat(headInt("is_wake_pending")).isEqualTo(1);
 
         // Once woken Harness drains and acknowledges the staged row, subsequent seal(false) clears wake cleanly!
+        // 起床した Harness がステージング行をドレインし確認した後であれば、次の seal(false) は起床待ちを
+        // 解除できる。
         acquireWriter();
         stageStore.acknowledgeStagedDeliveries(TENANT, session, "writer", writerGeneration, callId, 1L);
         sealWriter(new WakeStamp(1, false, futureDue));
@@ -350,9 +376,11 @@ class RuntimeStageStoreTest {
         assertThat(headInt("is_wake_pending")).isZero();
 
         // Drain all owner batches until false; staged rows and RUNTIME_STAGE refs must be empty.
+        // false を返すまですべての所有者バッチをドレインする。ステージング行と RUNTIME_STAGE 参照は空に
+        // なる必要がある。
         while (Boolean.TRUE.equals(transaction.execute(
                 status -> ManagedSessionRetirementStore.deleteOwnerBatch(jdbc, TENANT, session, 10)))) {
-            /* drain batches */
+            /* drain batches （バッチをドレインする。） */
         }
         String scope = ManagedSessionStore.sessionScopeKey(TENANT, session);
         assertThat(jdbc.queryForObject(
@@ -363,6 +391,7 @@ class RuntimeStageStoreTest {
                 Integer.class, TENANT, session)).isZero();
 
         // A trailing stageBatch arriving after retirement settles :process without re-populating ma_runtime_stage.
+        // 廃止後に遅れて届いた stageBatch は ma_runtime_stage を再び埋めず、:process を確定する。
         StageOutcome trailing = stageStore.stageBatch(new StageBatchRequest(
                 claim, TENANT, WORKSPACE, session, callId,
                 List.of(terminalEntry(callId, 2L, "man-r2", "process_failed", "error", false))));
@@ -374,6 +403,7 @@ class RuntimeStageStoreTest {
         assertThat(executionRepo.findByExecutionCallId(callId + ":process").getExecutionStatus()).isEqualTo("error");
 
         // Stale writer cannot list or acknowledge staged deliveries.
+        // 古い書き込み主体はステージング済みの配送を列挙も確認もできない。
         assertThatThrownBy(() -> stageStore.listStagedDeliveries(TENANT, session, "writer", writerGeneration))
                 .isInstanceOf(RuntimeBrokerException.class);
     }
@@ -387,6 +417,9 @@ class RuntimeStageStoreTest {
     // S2 (#18149): a wake-worthy batch staged while a Turn is Action-parked
     // keeps the certificate but makes it due now, and releases a Turn row
     // the park CAS already parked, so the coordinator redispatches at once.
+    // S2（#18149）。アクション待ちでターンが保留中に起床を要するバッチをステージングすると、証明を維持
+    // して期限を現在時刻にする。保留の CAS が既に止めたターン行も解放し、コーディネーターが直ちに再
+    // ディスパッチできるようにする。
     @Test
     void stagingAWakeMakesAParkDueNowAndUnparksItsTurn() {
         String callId = "call-park";
@@ -478,6 +511,8 @@ class RuntimeStageStoreTest {
         seedPreparedBackgroundProcess("call-bg");
         // Sort the background row last by raw identity, then fill more than
         // the LIMIT budget with foreground PREPARED rows ahead of it.
+        // 生の識別子でバックグラウンド行が末尾になるようにし、その前を LIMIT を超える数の
+        // フォアグラウンドの PREPARED 行で埋める。
         for (int i = 0; i < 257; i++) {
             jdbc.update(
                     "INSERT INTO ma_tool_execution (execution_call_id,"

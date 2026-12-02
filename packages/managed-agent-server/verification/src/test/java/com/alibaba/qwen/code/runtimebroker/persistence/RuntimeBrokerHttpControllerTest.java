@@ -103,6 +103,8 @@ public class RuntimeBrokerHttpControllerTest {
     void mcpInventoryReadsTheSelectedBindingWithoutAcquiringOrReplacingAnOwner() throws Exception {
         // Session isolation is the scope whose Harness admission JDBC fences on
         // drain, so the inventory refusal after requestHarnessDrain is exercised.
+        // ドレイン時に JDBC が Harness の受付をフェンスするのはセッション分離スコープである。そのため
+        // requestHarnessDrain 後の一覧取得の拒否を検証できる。
         var sessionScope = new RuntimeScope("tenant", "workspace", "generation",
                 "/workspace", "capability", "session");
         try (Fixture fixture = new Fixture(false, null, sessionScope)) {
@@ -133,6 +135,8 @@ public class RuntimeBrokerHttpControllerTest {
         for (String capability : List.of("capability", WorkspaceExecutionProfile.MEASURED_CAPABILITY_DIGEST)) {
             // The Workspace arm's admission pins a numeric Workspace generation,
             // so the scope carries one; the isolation class under test is unchanged.
+            // Workspace 側の受付では数値の Workspace 世代を固定するため、スコープにその値を含める。
+            // 検証対象の分離クラスは変更しない。
             var scope = new RuntimeScope("tenant", "workspace", "1", "/workspace", capability,
                     WorkspaceExecutionProfile.MEASURED_CAPABILITY_DIGEST.equals(capability) ? "workspace" : "session");
             try (Fixture fixture = new Fixture(false, null, scope)) {
@@ -398,6 +402,8 @@ public class RuntimeBrokerHttpControllerTest {
     void activeHoldsListsTheHarnessLiveHoldRuntimes() throws Exception {
         // #13930 R1-2: the reloaded Harness restores the close's drain
         // obligation through this read-only route.
+        // #13930 R1-2。再読み込みした Harness は、この読み取り専用ルートからクローズ時のドレイン義務を
+        // 復元する。
         try (Fixture fixture = new Fixture()) {
             RuntimeSessionRecord sessionA = fixture.service
                     .acquire("harness", "runtime-a", "bootstrap")
@@ -434,6 +440,8 @@ public class RuntimeBrokerHttpControllerTest {
         // #13986 R1-8: every sibling resolver call answers the module's
         // mapped code; an unmapped throw here would escape as the generic
         // 500 runtime_broker_internal_error instead.
+        // #13986 R1-8。他のすべてのリゾルバー呼び出しと同じく、モジュールが対応付けたコードを返す。
+        // ここで未変換の例外が伝わると汎用の 500 runtime_broker_internal_error になってしまう。
         try (Fixture fixture = new Fixture(false,
                 id -> {
                     throw new IllegalStateException("scope directory gone");
@@ -453,6 +461,8 @@ public class RuntimeBrokerHttpControllerTest {
         // #13930 R1-19: the close's drain and the routine release differ
         // only by this body flag; a stringified or renamed key must not
         // degrade a drain into the routine arm that answers held.
+        // #13930 R1-19。クローズ時のドレインと通常の解放を区別するのは本文のこのフラグだけである。
+        // 値の文字列化やキー名の変更で、ドレインが保持中を返す通常解放に切り替わってはならない。
         try (Fixture fixture = new Fixture()) {
             RuntimeSessionRecord session = fixture.service
                     .acquire("harness", "runtime-drain", "bootstrap")
@@ -658,6 +668,7 @@ public class RuntimeBrokerHttpControllerTest {
     void refusesAProtocolVersionThatIsNotExactlyOne() throws Exception {
         try (Fixture fixture = new Fixture()) {
             // Each literal would read as version 1.
+            // どのリテラルもバージョン 1 として読まれる。
             for (String version : List.of("1.0000000000000001",
                     "0.10000000000000001E+1", "1.0000000000000001D", "65537S")) {
                 HttpResponse<String> response = fixture.post(
@@ -737,6 +748,7 @@ public class RuntimeBrokerHttpControllerTest {
             assertEquals(5, record.getReference().size());
             assertTrue(!record.getReference().containsKey("input"));
             // The immediate API cannot bypass the durable reservation.
+            // 即時実行 API でも永続予約は必須である。
             assertEquals(409, fixture.post("/executions", Map.of(
                     "protocolVersion", 1, "requestId", "bypass", "idempotencyKey", "key",
                     "harnessSessionId", "harness", "runtimeSessionId", "runtime", "turnId", "turn",
@@ -964,6 +976,7 @@ public class RuntimeBrokerHttpControllerTest {
     @Test
     void providerStartTheWorkerNeverBeganStaysUnknownForTheCaller() throws Exception {
         // Provider references carry a UUID Runtime Session id.
+        // プロバイダー参照には UUID 形式の Runtime セッション ID が含まれる。
         String runtime = "550e8400-e29b-41d4-a716-446655440303";
         try (Fixture fixture = new Fixture()) {
             fixture.service.acquire("harness", runtime, "bootstrap").toCompletableFuture().join();
@@ -975,6 +988,7 @@ public class RuntimeBrokerHttpControllerTest {
             Map<String, Object> start = Map.of("protocolVersion", 1, "requestId", "start",
                     "harnessSessionId", "harness", "runtimeSessionId", runtime);
             // The worker refused the execute: it still holds the call as prepared.
+            // ワーカーは実行を拒否したが、呼び出しは準備済みとして保持している。
             fixture.transport.runtimeStatus = Map.of("state", "prepared");
             for (int attempt = 0; attempt < 2; attempt++) {
                 HttpResponse<String> started = fixture.post("/executions/" + id + ":start", start);
@@ -984,6 +998,8 @@ public class RuntimeBrokerHttpControllerTest {
             }
             // The cancel route shares the envelope: the call never started,
             // but the physical cancellation still reaches the worker.
+            // キャンセルルートもエンベロープを共有する。呼び出しは一度も始まっていないが、実体に対する
+            // キャンセルはワーカーに届く。
             HttpResponse<String> cancelled = fixture.post("/executions/" + id + ":cancel", Map.of(
                     "protocolVersion", 1, "requestId", "cancel", "harnessSessionId", "harness",
                     "runtimeSessionId", runtime));
@@ -1002,6 +1018,7 @@ public class RuntimeBrokerHttpControllerTest {
     @Test
     void providerObservesTheOriginalExecutionAfterResponseLoss() throws Exception {
         // Provider references carry a UUID Runtime Session id.
+        // プロバイダー参照には UUID 形式の Runtime セッション ID が含まれる。
         String runtime = "550e8400-e29b-41d4-a716-446655440302";
         try (Fixture fixture = new Fixture()) {
             fixture.service.acquire("harness", runtime, "bootstrap").toCompletableFuture().join();
@@ -1013,6 +1030,7 @@ public class RuntimeBrokerHttpControllerTest {
             Map<String, Object> start = Map.of("protocolVersion", 1, "requestId", "start",
                     "harnessSessionId", "harness", "runtimeSessionId", runtime);
             // The worker ran the call, but its execute answer is lost.
+            // ワーカーは呼び出しを実行したが、execute の応答は失われた。
             fixture.transport.runtimeStatus = Map.of("state", "executing");
             HttpResponse<String> started = fixture.post("/executions/" + id + ":start", start);
             assertEquals(200, started.statusCode(), started.body());
@@ -1023,6 +1041,7 @@ public class RuntimeBrokerHttpControllerTest {
             assertEquals(200, repeated.statusCode(), repeated.body());
             assertEquals("executing", JSON.parseObject(repeated.body()).getJSONObject("status").getString("state"));
             // Its retained result settles the execution without a second dispatch.
+            // ワーカーが保持する結果を使い、再ディスパッチせずに実行を確定する。
             fixture.transport.runtimeStatus = Map.of("state", "settled",
                     "result", Map.of("executionStatus", "success"));
             awaitObservationCooldown();
@@ -1056,10 +1075,12 @@ public class RuntimeBrokerHttpControllerTest {
                     "requestId", "start", "harnessSessionId", "harness",
                     "runtimeSessionId", runtime);
             // The worker ran the call, but its execute answer is lost.
+            // ワーカーは呼び出しを実行したが、execute の応答は失われた。
             fixture.transport.runtimeStatus = Map.of("state", "executing");
             assertEquals(200, fixture.post("/executions/" + id + ":start",
                     start).statusCode());
             // A cooled GET stamps the "executing" answer.
+            // 再照会の抑制を伴う GET が「executing」の応答を記録する。
             HttpRequest read = HttpRequest.newBuilder(fixture.uri(
                     "/executions/" + id
                             + "?requestId=read&harnessSessionId=harness&runtimeSessionId="
@@ -1072,6 +1093,8 @@ public class RuntimeBrokerHttpControllerTest {
                     .getJSONObject("status").getString("state"));
             // The worker finishes inside the cooldown window; a :start
             // retry must answer from the Runtime, not the cache.
+            // 照会抑制期間内にワーカーが終了する。:start の再試行にはキャッシュではなく Runtime
+            // から応答する必要がある。
             fixture.transport.runtimeStatus = Map.of("state", "settled",
                     "result", Map.of("executionStatus", "success"));
             HttpResponse<String> retried = fixture.post("/executions/" + id
@@ -1086,6 +1109,7 @@ public class RuntimeBrokerHttpControllerTest {
     @Test
     void providerCancelsTheOriginalExecutionAfterResponseLoss() throws Exception {
         // Provider references carry a UUID Runtime Session id.
+        // プロバイダー参照には UUID 形式の Runtime セッション ID が含まれる。
         String runtime = "550e8400-e29b-41d4-a716-446655440303";
         try (Fixture fixture = new Fixture()) {
             fixture.service.acquire("harness", runtime, "bootstrap").toCompletableFuture().join();
@@ -1095,6 +1119,7 @@ public class RuntimeBrokerHttpControllerTest {
             String id = fixture.service.prepareExecution("harness", runtime, "provider", reference)
                     .toCompletableFuture().join().getExecutionCallId();
             // The worker started the call, but its execute answer is lost.
+            // ワーカーは呼び出しを開始したが、execute の応答は失われた。
             fixture.service.startExecution("harness", runtime, id).toCompletableFuture().join();
             assertEquals(ToolExecutionRecord.State.UNKNOWN,
                     fixture.service.getExecution("harness", runtime, id).toCompletableFuture().join().getState());
@@ -1106,6 +1131,7 @@ public class RuntimeBrokerHttpControllerTest {
             assertEquals("cancel_requested",
                     JSON.parseObject(cancelling.body()).getJSONObject("status").getString("state"));
             // The cancellation reached the worker still running the call.
+            // 呼び出しの実行中にキャンセルがワーカーに届いた。
             assertEquals(1, fixture.transport.cancellations.get());
             fixture.transport.runtimeStatus = Map.of("state", "settled",
                     "result", Map.of("executionStatus", "cancelled"));
@@ -1175,6 +1201,8 @@ public class RuntimeBrokerHttpControllerTest {
             fixture.transport.runtimeStatus = Map.of("state", "cancel_requested");
             // A mutation's response never serves the cooldown cache, so no
             // wait is needed before this cancel.
+            // 変更要求への応答には照会抑制用のキャッシュを使わないため、このキャンセルの前に待つ必要は
+            // ない。
             HttpResponse<String> cancelling = fixture.post("/executions/" + id + ":cancel", Map.of(
                     "protocolVersion", 1, "requestId", "cancel", "harnessSessionId", "harness", "runtimeSessionId", "runtime"));
             assertEquals(200, cancelling.statusCode(), cancelling.body());
@@ -1262,6 +1290,8 @@ public class RuntimeBrokerHttpControllerTest {
             // The extra field rides inside the reference, so the request passes the
             // envelope shape and envelope/reference equality checks and is refused by
             // the service's own reference-shape check.
+            // 追加フィールドを参照の内側に置くと、要求はエンベロープの構造とエンベロープ・参照間の一致の
+            // 検査を通り、サービス自身の参照形式の検査で拒否される。
             Map<String, Object> reference = new HashMap<>(Map.of("sessionId", "runtime",
                     "promptId", "turn", "callId", "call", "argsDigest", digest));
             reference.put("input", Map.of());
@@ -1393,6 +1423,9 @@ public class RuntimeBrokerHttpControllerTest {
         // The JDBC admission guard writes the reservation in its own transaction
         // on the binding DataSource, so the write outage is injected there while
         // the gate keeps reading the healthy store. Both share one database.
+        // JDBC の受付ガードはバインディングの DataSource 上の独立したトランザクションで予約を書き込む。
+        // そこで書き込み障害を発生させる一方、ゲートは正常なストアから読み続ける。
+        // どちらも同じデータベースを使う。
         AtomicBoolean writeOutage = new AtomicBoolean();
         javax.sql.DataSource guardedSource = (javax.sql.DataSource) Proxy.newProxyInstance(
                 RuntimeBrokerHttpControllerTest.class.getClassLoader(),
@@ -1439,8 +1472,10 @@ public class RuntimeBrokerHttpControllerTest {
             assertEquals("runtime_broker_store_unavailable", errorBody.getString("code"));
             assertTrue(errorBody.getBooleanValue("retryable"));
             // The outage wrote nothing: no reservation survives a failed prepare.
+            // 障害のため何も書き込まれず、失敗した prepare の予約は残らない。
             assertNull(inner.findByIdempotencyKey("key"));
             // The retry is safe: the same idempotency key lands once the store answers again.
+            // 再試行は安全であり、ストアが再び応答すれば同じ冪等性キーで登録できる。
             failing.set(false);
             Map<String, Object> retryBody = new HashMap<>(body);
             retryBody.put("requestId", "retry");
@@ -1452,6 +1487,8 @@ public class RuntimeBrokerHttpControllerTest {
             // Every route that reads the execution store maps the same outage
             // class the same way: read, start (both variants), cancel, and
             // acknowledge.
+            // 実行ストアを読むすべてのルートはこの種別の障害を同じように変換する。読み取り、開始の両方の
+            // 形式、キャンセル、受領確認が対象である。
             failingMethod.set("findByExecutionCallId");
             failing.set(true);
             HttpRequest read = HttpRequest.newBuilder(fixture.uri("/executions/" + executionCallId
@@ -1496,6 +1533,9 @@ public class RuntimeBrokerHttpControllerTest {
             // neither the reservation a fresh prepare would create nor a
             // cancel request on the landed execution. The JDBC write is the
             // admission transaction, so its connection is what fails here.
+            // 書き込みの失敗も同様に変換し、何も残さない。新しい prepare の予約も、すでに登録された実行
+            // に対するキャンセル要求も残らない。JDBC の書き込みは受付トランザクションなので、ここではその
+            // 接続を失敗させる。
             failing.set(false);
             writeOutage.set(true);
             Map<String, Object> writeBody = new HashMap<>(body);
@@ -1521,6 +1561,8 @@ public class RuntimeBrokerHttpControllerTest {
             assertUnchanged(landed, inner.findByExecutionCallId(executionCallId));
             // A permanent invariant violation is not a store outage: it keeps
             // the non-retryable 500 the HTTP layer gives any other failure.
+            // 恒久的な不変条件違反はストア障害ではなく、その他の失敗に対して HTTP 層が返す再試行不可の
+            // 500 を維持する。
             outage.set(assertThrows(IllegalStateException.class,
                     () -> new AesGcmSecretProtector("ring-closed-2026", new byte[32])
                             .unprotect("context", new ProtectedSecret("legacy", "unused"))));
@@ -1536,6 +1578,8 @@ public class RuntimeBrokerHttpControllerTest {
             assertFalse(invariant.body().contains("ring-closed-2026"));
             // Nothing landed or changed while the store was failing, and the
             // gate intercepted only the intended call on each route.
+            // ストア障害中に書き込みや変更は一切反映されず、各ルートでゲートが捕捉したのは想定した呼び出し
+            // だけである。
             assertUnchanged(landed, inner.findByExecutionCallId(executionCallId));
             assertEquals(List.of("findByIdempotencyKey", "findByExecutionCallId",
                     "findByExecutionCallId", "findByExecutionCallId", "findByExecutionCallId",
@@ -1620,6 +1664,8 @@ public class RuntimeBrokerHttpControllerTest {
             // Settle at sequence 7 the way runtimes carrying progress do —
             // the production settle paths keep the recorded sequence, so the
             // repository is the honest driver for a non-degenerate record.
+            // 進捗を扱う Runtime と同様にシーケンス 7 で確定する。本番の確定経路は記録済みシーケンスを維持
+            // するので、初期値だけでない実際に近い記録を作るにはリポジトリを利用する。
             ToolExecutionRecord claimed = fixture.executions.claimDispatch(
                     prepared.getExecutionCallId(), "broker", Duration.ofSeconds(30));
             ToolExecutionRecord settled = fixture.executions.compareAndSet(claimed,
@@ -1660,6 +1706,7 @@ public class RuntimeBrokerHttpControllerTest {
                 var status = JSON.parseObject(response.body()).getJSONObject("status");
                 // The cursor is validated then ignored: the full settled
                 // status always comes back.
+                // カーソルは検証するが、その後は使わず、常に確定済みステータス全体を返す。
                 assertEquals(Set.of("state", "cancelRequested", "lastSeq", "firstAvailableSeq", "progressGap",
                         "progress", "result"), status.keySet());
                 assertEquals(1, status.getLongValue("lastSeq"));
@@ -1713,6 +1760,8 @@ public class RuntimeBrokerHttpControllerTest {
                 // Headers only — the body is never sent. The server must
                 // reject from Content-Length alone; streaming the 9 MiB body
                 // would race the close and abort the socket on Windows.
+                // 本文は送らずヘッダーだけを送る。サーバーは Content-Length だけで拒否する必要がある。9 MiB
+                // の本文をストリーミングするとクローズと競合し、Windows ではソケットが中断される。
                 byte[] headers = ("POST " + baseUri.getRawPath()
                         + " HTTP/1.1\r\nHost: " + baseUri.getHost() + ":"
                         + baseUri.getPort()
@@ -1725,6 +1774,8 @@ public class RuntimeBrokerHttpControllerTest {
                 socket.getOutputStream().flush();
                 // EOF the write side: the server drains unread request bytes
                 // before closing, so it must not wait for the 9 MiB body.
+                // 書き込み側に EOF を送る。サーバーは未読の要求データを読み切ってから閉じるため、9 MiB
+                // の本文を待たせない。
                 socket.shutdownOutput();
                 socket.setSoTimeout(30_000);
                 String response = new String(
@@ -1766,7 +1817,10 @@ public class RuntimeBrokerHttpControllerTest {
                 "callId", "call", "argsDigest", "digest");
     }
 
-    /** JDBC reads deserialize a fresh record, so "unchanged" is identity+version+state. */
+    /** JDBC reads deserialize a fresh record, so "unchanged" is identity+version+state.
+     * JDBC の読み取りは毎回新しい記録を復元するため、「変更なし」は識別情報、バージョン、
+     * 状態の一致で判断する。
+     */
     private static void assertUnchanged(ToolExecutionRecord expected, ToolExecutionRecord actual) {
         assertTrue(expected.sameIdentity(actual));
         assertEquals(expected.getVersion(), actual.getVersion());
@@ -1781,6 +1835,8 @@ public class RuntimeBrokerHttpControllerTest {
 
     // The HTTP face's automatic observation reuses the freshest answer for
     // a short cooldown; a changed Runtime answer is observed once it lapses.
+    // HTTP 窓口の自動観測は、短い抑制期間中は最新の応答を再利用し、期間が終われば Runtime の応答の変化
+    // を観測する。
     private static void awaitObservationCooldown() throws InterruptedException {
         Thread.sleep(com.alibaba.qwen.code.runtimebroker.service.BrokerServiceTestAccess.UNKNOWN_LOOKUP_COOLDOWN.toMillis()
                 + 100);
@@ -1902,6 +1958,9 @@ public class RuntimeBrokerHttpControllerTest {
      * Reads and ordinary writes stay on the healthy store, while the execution
      * admission guard runs on a same-schema DataSource whose connection can be
      * failed, so a write outage is exercised without touching the read paths.
+     *
+     * 通常の読み書きは引き続き正常なストアを通すが、実行の受付ガードは同じスキーマを使用し接続を意図
+     * 的に失敗させられる DataSource 上で動かす。読み取り経路に影響せず書き込み障害を検証できる。
      */
     private static final class GuardedAdmissionBindings extends DelegatingBindingRepository {
         private final JdbcRuntimeBindingRepository guarded;

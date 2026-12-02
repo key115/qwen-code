@@ -7,6 +7,9 @@
 import { vi } from 'vitest';
 
 // Mock debugLogger
+//
+// 日本語
+// debugLogger をモックに差し替えます。
 const mockDebugLogger = vi.hoisted(() => ({
   debug: vi.fn(),
   info: vi.fn(),
@@ -18,6 +21,9 @@ vi.mock('../utils/debugLogger.js', () => ({
 }));
 
 // Mock dependencies AT THE TOP
+//
+// 日本語
+// 依存先はファイルの先頭でモックに差し替えます。
 const mockOpenBrowserSecurely = vi.hoisted(() => vi.fn());
 vi.mock('../utils/secure-browser-launcher.js', () => ({
   openBrowserSecurely: mockOpenBrowserSecurely,
@@ -56,10 +62,16 @@ import type {
 } from './oauth-utils.js';
 
 // Mock fetch globally
+//
+// 日本語
+// fetch をグローバルにモックへ差し替えます。
 const mockFetch = vi.fn();
 global.fetch = mockFetch;
 
 // Helper function to create mock fetch responses with proper headers
+//
+// 日本語
+// 必要なヘッダーを持つ fetch のモック応答を作る補助関数です。
 const createMockResponse = (options: {
   ok: boolean;
   status?: number;
@@ -113,6 +125,9 @@ const createMockResponse = (options: {
 };
 
 // Define a reusable mock server with .listen, .close, and .on methods
+//
+// 日本語
+// .listen、.close、.on を持つ再利用可能なモックサーバーを定義します。
 const mockHttpServer = {
   listen: vi.fn(),
   close: vi.fn(),
@@ -131,6 +146,9 @@ const jsonResponse = (body: unknown) =>
   });
 
 // Form-encoded token endpoint response; passing a status makes it a failure.
+//
+// 日本語
+// フォームエンコードしたトークンエンドポイントの応答です。ステータスを渡すと失敗の応答になります。
 const formResponse = (text: string, status?: number) =>
   createMockResponse({
     ok: status === undefined,
@@ -144,6 +162,10 @@ const VALID_CALLBACK_URL =
 
 // Makes the local callback server deliver each redirect URL (default: a valid
 // code + state) to its request handler shortly after it starts listening.
+//
+// 日本語
+// ローカルのコールバックサーバーは、待ち受けを始めた直後に各リダイレクト URL を
+// リクエストハンドラーへ渡します。既定では有効な code と state を使います。
 const mockOAuthCallback = (...urls: string[]) => {
   let callbackHandler: unknown;
   vi.mocked(http.createServer).mockImplementation((handler) => {
@@ -164,6 +186,9 @@ const mockOAuthCallback = (...urls: string[]) => {
 };
 
 // Records the authorization URL that would be opened in the browser.
+//
+// 日本語
+// 本来ブラウザーで開く認可 URL を記録します。
 const captureBrowserUrl = () => {
   const captured: { url?: string } = {};
   mockOpenBrowserSecurely.mockImplementation((url: string) => {
@@ -240,6 +265,9 @@ describe('MCPOAuthProvider', () => {
     } as unknown as crypto.Hash);
 
     // Mock randomBytes to return predictable values for state
+    //
+    // 日本語
+    // state に予測できる値を返すよう、randomBytes をモックに差し替えます。
     vi.mocked(crypto.randomBytes).mockImplementation((size) => {
       if (size === 32) {
         return Buffer.from('mock_code_verifier_32_bytes_long_string');
@@ -250,6 +278,9 @@ describe('MCPOAuthProvider', () => {
     });
 
     // Mock token storage
+    //
+    // 日本語
+    // トークンストレージをモックに差し替えます。
     const tokenStorage = new MCPOAuthTokenStorage();
     vi.mocked(tokenStorage.saveToken).mockResolvedValue(undefined);
     vi.mocked(tokenStorage.getCredentials).mockResolvedValue(null);
@@ -315,6 +346,9 @@ describe('MCPOAuthProvider', () => {
 
     it('should handle OAuth discovery when no authorization URL provided', async () => {
       // Use a mutable config object
+      //
+      // 日本語
+      // 変更可能な設定オブジェクトを使います。
       const configWithoutAuth: MCPOAuthConfig = {
         ...mockConfig,
         clientId: 'test-client-id',
@@ -334,6 +368,9 @@ describe('MCPOAuthProvider', () => {
       };
 
       // Mock HEAD request for WWW-Authenticate check
+      //
+      // 日本語
+      // WWW-Authenticate を確認する HEAD リクエストをモックに差し替えます。
       mockFetch
         .mockResolvedValueOnce(createMockResponse({ ok: true, status: 200 }))
         .mockResolvedValueOnce(jsonResponse(mockResourceMetadata))
@@ -342,6 +379,9 @@ describe('MCPOAuthProvider', () => {
       mockOAuthCallback();
 
       // Mock token exchange with discovered endpoint
+      //
+      // 日本語
+      // 検出したエンドポイントでのトークン交換をモックに差し替えます。
       mockFetch.mockResolvedValueOnce(jsonResponse(mockTokenResponse));
 
       const result = await authenticate(
@@ -571,6 +611,10 @@ describe('MCPOAuthProvider', () => {
         token_endpoint: 'https://auth.example.com/token',
         // Deliberately omit registration_endpoint so the configured URL is the
         // only available dynamic registration endpoint.
+        //
+        // 日本語
+        // registration_endpoint は意図的に省略し、設定済みの URL だけを
+        // 動的登録に使えるエンドポイントにします。
       };
       const registrationResponse: OAuthClientRegistrationResponse = {
         client_id: 'dynamic_client_id',
@@ -705,13 +749,22 @@ describe('MCPOAuthProvider', () => {
       mockHttpServer.listen.mockImplementation((port, callback) => {
         callback?.();
         // Don't trigger callback - simulate timeout
+        //
+        // 日本語
+        // コールバックを呼ばずにタイムアウトを再現します。
       });
 
       // Mock setTimeout to trigger timeout immediately
+      //
+      // 日本語
+      // すぐにタイムアウトするよう setTimeout をモックに差し替えます。
       const originalSetTimeout = global.setTimeout;
       global.setTimeout = vi.fn((callback, delay) => {
         if (delay === 5 * 60 * 1000) {
           // 5 minute timeout
+          //
+          // 日本語
+          // タイムアウトは5分です。
           callback();
         }
         return originalSetTimeout(callback, 0);
@@ -819,6 +872,9 @@ describe('MCPOAuthProvider', () => {
     });
 
     // Stores credentials for 'test-server' and sets the expiry check result.
+    //
+    // 日本語
+    // 'test-server' の認証情報を保存し、有効期限の確認結果を設定します。
     const mockStoredToken = (token: OAuthToken, expired: boolean) => {
       const tokenStorage = new MCPOAuthTokenStorage();
       vi.mocked(tokenStorage.getCredentials).mockResolvedValue({
@@ -912,13 +968,17 @@ describe('MCPOAuthProvider', () => {
     it('should generate valid PKCE parameters', async () => {
       // Test is implicit in the authenticate flow tests, but we can verify
       // the crypto mocks are called correctly
+      //
+      // 日本語
+      // 認証フローのテストでも間接的に検証していますが、
+      // 暗号処理のモックが正しく呼ばれることを確認します。
       mockOAuthCallback();
       mockFetch.mockResolvedValueOnce(jsonResponse(mockTokenResponse));
 
       await authenticate();
 
-      expect(crypto.randomBytes).toHaveBeenCalledWith(32); // code verifier
-      expect(crypto.randomBytes).toHaveBeenCalledWith(16); // state
+      expect(crypto.randomBytes).toHaveBeenCalledWith(32); // code verifier（コード検証子）
+      expect(crypto.randomBytes).toHaveBeenCalledWith(16); // state（state パラメーター）
       expect(crypto.createHash).toHaveBeenCalledWith('sha256');
     });
   });
@@ -939,6 +999,9 @@ describe('MCPOAuthProvider', () => {
       expect(capturedUrl!).toContain('code_challenge_method=S256');
       expect(capturedUrl!).toContain('scope=read+write');
       // resource should be the full canonical URI per MCP spec / RFC 8707
+      //
+      // 日本語
+      // MCP の仕様と RFC 8707 に従い、resource には正規 URI 全体を指定します。
       expect(capturedUrl!).toContain('resource=https%3A%2F%2Fauth.example.com');
       expect(capturedUrl!).toContain('audience=https%3A%2F%2Fapi.example.com');
     });
@@ -948,11 +1011,21 @@ describe('MCPOAuthProvider', () => {
     // then authenticates the server from the `/mcp` dialog. Per MCP spec /
     // RFC 8707, the resource param should be the
     // full canonical URI "https://mcp.alibaba-inc.com/yuque/mcp", not just the host.
+    //
+    // 日本語
+    // #1749 の回帰テストです。
+    // ユーザーが上の qwen mcp add コマンドを実行してから、
+    // `/mcp` ダイアログでサーバーを認証するシナリオです。MCP の仕様と
+    // RFC 8707 では、resource パラメーターはホストだけではなく、
+    // 上の例にある、パスも含む正規 URI 全体を指定します。
     it('should use full canonical URI as resource parameter (issue #1749)', async () => {
       const browser = captureBrowserUrl();
       mockOAuthCallback();
 
       // Capture the token exchange request to verify resource param there too
+      //
+      // 日本語
+      // トークン交換のリクエストを取得し、そこでも resource パラメーターを確認します。
       let capturedTokenBody: string | undefined;
       mockFetch.mockImplementation(
         (url: string, options?: { body?: string }) => {
@@ -968,18 +1041,29 @@ describe('MCPOAuthProvider', () => {
       // Simulating what mcpCommand.ts does:
       // serverName = "yuque" (the name the user gave)
       // mcpServerUrl = "https://mcp.alibaba-inc.com/yuque/mcp" (server.httpUrl || server.url)
+      //
+      // 日本語
+      // mcpCommand.ts の挙動を再現します。
+      // serverName はユーザーが指定した "yuque" です。
+      // mcpServerUrl には、server.httpUrl または server.url の値を使用します。
       const serverName = 'yuque';
       const mcpServerUrl = 'https://mcp.alibaba-inc.com/yuque/mcp';
 
       await authProvider.authenticate(serverName, mockConfig, mcpServerUrl);
 
       // Verify the authorization URL contains the full canonical URI as resource
+      //
+      // 日本語
+      // 認可 URL に、resource として正規 URI 全体が含まれることを確認します。
       expect(browser.url).toBeDefined();
       const authUrl = new URL(browser.url!);
       const resourceInAuthUrl = authUrl.searchParams.get('resource');
       expect(resourceInAuthUrl).toBe('https://mcp.alibaba-inc.com/yuque/mcp');
 
       // Verify the token exchange request also uses the full canonical URI
+      //
+      // 日本語
+      // トークン交換のリクエストも正規 URI 全体を使うことを確認します。
       expect(capturedTokenBody).toBeDefined();
       const tokenParams = new URLSearchParams(capturedTokenBody!);
       const resourceInTokenExchange = tokenParams.get('resource');

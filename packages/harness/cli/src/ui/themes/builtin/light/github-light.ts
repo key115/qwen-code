@@ -24,7 +24,7 @@ const githubLightColors: ColorsTheme = {
   Comment: '#998',
   Gray: '#999',
   DarkGray: interpolateColor('#999', '#f8f8f8', 0.5),
-  FocusColor: '#458', // AccentBlue for GitHub branding
+  FocusColor: '#458', // AccentBlue for GitHub branding（GitHub のブランドカラーとして AccentBlue を使う。）
   GradientColors: ['#458', '#008080'],
 };
 

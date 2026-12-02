@@ -338,6 +338,9 @@ async fn call_worker(name: &str, args: Value) -> anyhow::Result<ToolResult> {
 }
 
 /// UIAccess is an explicit optional route. Once selected, failure never falls back.
+///
+/// UIAccess は呼び出し元が明示的に選ぶ任意の経路。
+/// 一度選んだ後は、失敗してもほかの経路には切り替えない。
 pub(crate) async fn forward_required(name: &str, args: Value) -> Option<ToolResult> {
     if is_worker_process() || std::env::var("CUA_DRIVER_USE_UIACCESS").as_deref() != Ok("1") {
         return None;

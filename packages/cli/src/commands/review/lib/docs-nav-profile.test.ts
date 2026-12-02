@@ -157,6 +157,8 @@ describe('static documentation navigation profile', () => {
     // A pure top-level reorder: key order is the sidebar order, and a
     // `type: 'separator'` groups the entries AFTER it, so order is
     // structure, not presentation.
+    // 最上位の項目の並べ替えだけを行ったケース。
+    // キーの順序はサイドバーの順序で、`type: 'separator'` は後ろに続く項目を一つのグループにするため、並び順は構造そのもの。
     `export default {
   examples: {
     display: 'hidden',
@@ -173,6 +175,9 @@ describe('static documentation navigation profile', () => {
     // ascending order, so Object.keys() reads ['2026', 'architecture'] on
     // BOTH sides of this pure reorder and the join compares equal — the
     // classifier must refuse the key shape, not compare the reorder away.
+    // V8 は整数の添字に見えるキーを昇順で他の文字列キーの前に置く。
+    // 並べ替えの前後で Object.keys() がどちらも ['2026', 'architecture'] となり、連結して比較しても同じになる。
+    // この形式のキーは拒否し、並べ替えを見過ごさない。
     const base = `export default {
   '2026': { title: '2026' },
   architecture: 'Architecture',
@@ -193,6 +198,9 @@ describe('static documentation navigation profile', () => {
     // on BOTH sides, and the order-sensitive JSON.stringify(rest) comparison
     // hoists it too, so narrowing the refusal to top-level keys would admit
     // this nested sidebar reorder as presentation-only.
+    // 検査は全トークンを走査するループにあり、すべての深さで働く必要がある。
+    // `release` 内でも Object.keys は '2026' を 'notes' の前に移動させ、順序を比較する JSON.stringify(rest) も同じ結果になる。
+    // 最上位だけを拒否すると、入れ子のサイドバーの並べ替えを見た目だけの変更と誤判定してしまう。
     const base = `export default {
   release: {
     '2026': { title: '2026' },
@@ -306,12 +314,17 @@ describe('automaticReviewRequested', () => {
     // because a child inherits it with an empty provenance registry.
     // environment.test.ts exercises the loader behavior; this pins the
     // membership with both real symbols, mirroring prebuild.test.ts.
+    // 読み込み時の検査（config/environment.ts の canApplyParsedEnvKey）。
+    // 子プロセスは値を取得元の記録なしに引き継ぐので、このキーをリポジトリの内容から process.env に入れないようにする。
+    // ローダーの挙動は environment.test.ts が確かめ、ここでは prebuild.test.ts と同じ方法で二つの実物のシンボルを使い、除外対象に入っていることを検証する。
     expect(PROJECT_ENV_HARDCODED_EXCLUSIONS).toContain('QWEN_REVIEW_AUTOMATIC');
   });
 
   it('accepts a process-sourced value under the production default binding', () => {
     // No injected predicate: the default isFileSourcedEnvKey binding runs,
     // and in this test process nothing file-sourced the key.
+    // 判定関数を差し替えず既定の isFileSourcedEnvKey を使う。
+    // このテストプロセスでは、どのファイルからもこのキーを読み込んでいない。
     expect(automaticReviewRequested({ QWEN_REVIEW_AUTOMATIC: 'true' })).toBe(
       true,
     );

@@ -22,7 +22,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
-/** Durable, exact-holder operator authority. The caller must independently verify quiescence. */
+/** Durable, exact-holder operator authority. The caller must independently verify quiescence.
+ * 永続化した、保持者の完全一致を必要とする運用者権限。処理が静止していることは呼び出し側で別途
+ * 確認する必要がある。
+ */
 public final class WorkspaceOperatorRecoveryStore {
     private final JdbcTemplate jdbc;
     private final TransactionTemplate transaction;
@@ -86,6 +89,10 @@ public final class WorkspaceOperatorRecoveryStore {
             // root without placement, so every move out of READY holds that
             // root; it precedes the storage rows, which Sessions lock after
             // their root (design 2026-11-04-managed-publication-placement).
+            // 公開経路では、配置ロックを取らずにセッションルートの下で session 種別のバインディングを
+            // 読む。そのため READY を離れるすべての遷移がそのルートを保持する。セッションはルートの後に
+            // ストレージ行をロックするので、ここでもルートを先に取る（設計
+            // 2026-11-04-managed-publication-placement）。
             if ("session".equals(saved.getRequest().getScope().getIsolationClass())
                     && saved.getRequest().getIsolationKey() != null) {
                 jdbc.queryForList("SELECT session_id FROM ma_session WHERE tenant_id = ? AND session_id = ? FOR UPDATE",
@@ -234,7 +241,10 @@ public final class WorkspaceOperatorRecoveryStore {
         });
     }
 
-    /** The held Runtime Session's Harness Session: a shared binding's isolation key names no owner. */
+    /** The held Runtime Session's Harness Session: a shared binding's isolation key names no owner.
+     * 保持中の Runtime セッションに対応する Harness セッション。共有バインディングの分離キーからは
+     * 所有者を特定できない。
+     */
     private String sessionOwner(RuntimeBindingRecord binding, String runtimeSessionId) {
         if (!HarnessOwnership.sharesRuntimeSessions(binding.getRequest())) {
             return binding.getRequest().getIsolationKey();
@@ -326,6 +336,8 @@ public final class WorkspaceOperatorRecoveryStore {
                         JsonNode reference = json.readTree(row.getString("reference_json"));
                         JsonNode result = json.readTree(row.getString("result_json"));
                         // Protocol-3 deferred references omit toolName; dispatch admits only Shell.
+                        // プロトコル 3 の遅延参照には toolName が含まれない。ディスパッチが受け付けるのは Shell
+                        // だけである。
                         boolean shell = "run_shell_command".equals(reference.path("toolName").asText())
                                 || reference.path("runtimeProtocol").asInt() == 3
                                         && "deferred".equals(reference.path("dispatchMode").asText());

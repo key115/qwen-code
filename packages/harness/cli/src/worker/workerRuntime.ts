@@ -124,6 +124,7 @@ async function run(
   }
 
   // Worker cwd must be installed before Core consumers capture process paths.
+  // Core を使うモジュールがプロセスのパスを取得する前に、Worker の cwd を設定する必要がある。
   await initializeSessionConfigHome();
   const { traceStartupStepAsync, enableDetachedProcessGuard } = await import(
     '@qwen-code/core'
@@ -137,6 +138,7 @@ async function run(
 }
 
 /** Supports both Node Worker threads and SDK daemon child processes. */
+// Node の Worker スレッドと SDK デーモンの子プロセスに対応する。
 export async function runWorkerCli(
   options: CliOptions = {},
   launch?: WorkerLaunchOverrides,
@@ -167,6 +169,8 @@ export async function runWorkerCli(
       .catch(async (error: unknown) => {
         // The cleanup module itself may have failed to load. Do not create an
         // unobserved rejection or report successful shutdown to the host.
+        // 後片付けのモジュール自体を読み込めなかった可能性がある。
+        // 未処理の Promise 拒否を起こさず、終了成功と誤ってホストに伝えない。
         try {
           const { runLogger } = await import('@qwen-code/core');
           runLogger.error('[worker-runtime] host shutdown failed', {

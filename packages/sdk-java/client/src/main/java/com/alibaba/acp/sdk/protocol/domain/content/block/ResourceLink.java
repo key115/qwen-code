@@ -18,6 +18,7 @@ public class ResourceLink extends ContentBlock {
     }
 
     // Getters and setters
+    // ゲッターとセッター
     public String getName() {
         return name;
     }

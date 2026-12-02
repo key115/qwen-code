@@ -41,6 +41,7 @@ import { useTextBuffer } from '../components/shared/text-buffer.js';
 import { SettingsContext } from './SettingsContext.js';
 
 // Mock the 'ink' module to control stdin
+// 標準入力を制御するため 'ink' モジュールをモックにする。
 vi.mock('ink', async (importOriginal) => {
   const original = await importOriginal<typeof import('ink')>();
   return {
@@ -53,6 +54,8 @@ const { relaunchMock } = vi.hoisted(() => ({ relaunchMock: vi.fn() }));
 
 // Only the relaunch is stubbed; the rest of editorUtils stays real so the
 // provider tree used by other tests in this file still resolves editors.
+// 再起動だけをスタブにする。
+// このファイルの他のテストで使うプロバイダーツリーが引き続きエディターを解決できるよう、editorUtils の残りは本物を使う。
 vi.mock('../utils/editorUtils.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../utils/editorUtils.js')>()),
   relaunchActiveExternalEditor: relaunchMock,
@@ -62,6 +65,7 @@ const PASTE_START = '\x1B[200~';
 const PASTE_END = '\x1B[201~';
 // readline will not emit most incomplete kitty sequences but it will give
 // up on sequences like this where the modifier (135) has more than two digits.
+// readline は未完の Kitty シーケンスの大半を出力しないが、ここでの 135 のように修飾値が 3 桁以上のときは途中で解析を諦める。
 const INCOMPLETE_KITTY_SEQUENCE = '\x1b[97;135';
 
 class MockStdin extends NodeEventEmitter {
@@ -78,6 +82,7 @@ class MockStdin extends NodeEventEmitter {
 }
 
 /** An InputEvent for one ordinary key, shaped as CC Ink's parser emits it. */
+// CC Ink のパーサーが出力する形式で、通常のキー一つを表す InputEvent。
 function createKeyInputEvent(
   sequence: string,
   overrides: Partial<ParsedKey> = {},
@@ -100,6 +105,8 @@ function createKeyInputEvent(
 }
 
 /** Ctrl+<letter>, which is how the two escape hatches arrive. */
+// Ctrl+英字。
+// 二つの例外操作はこの形式で届く。
 function createCtrlKeyInputEvent(letter: string): InputEvent {
   return createKeyInputEvent(String.fromCharCode(letter.charCodeAt(0) - 96), {
     name: letter,
@@ -149,6 +156,7 @@ function createKeypressWrapper(
 }
 
 // Helper function to setup keypress test with standard configuration
+// 標準設定でキー入力のテストを準備する補助関数。
 const setupKeypressTest = async () => {
   const keyHandler = vi.fn();
 
@@ -393,6 +401,7 @@ describe('KeypressContext', () => {
       const { keyHandler } = await setupKeypressTest();
 
       // Send kitty protocol sequence for escape: ESC[27u
+      // Escape の Kitty プロトコルシーケンス ESC[27u を送る。
       act(() => {
         stdin.write('\x1b[27u');
       });
@@ -417,8 +426,8 @@ describe('KeypressContext', () => {
       );
 
       act(() => {
-        result.current.subscribe(higherPriorityHandler); // High
-        result.current.subscribe(lowerPriorityHandler); // Normal
+        result.current.subscribe(higherPriorityHandler); // High（高い優先度。）
+        result.current.subscribe(lowerPriorityHandler); // Normal（通常の優先度。）
       });
 
       act(() => stdin.write('\x1b[27u'));
@@ -438,8 +447,8 @@ describe('KeypressContext', () => {
       );
 
       act(() => {
-        result.current.subscribe(higherPriorityHandler); // High
-        result.current.subscribe(lowerPriorityHandler); // Normal
+        result.current.subscribe(higherPriorityHandler); // High（高い優先度。）
+        result.current.subscribe(lowerPriorityHandler); // Normal（通常の優先度。）
       });
 
       act(() => stdin.write('\x1b[27u'));
@@ -491,6 +500,7 @@ describe('KeypressContext', () => {
     // skip: 现存失败
     it.skip('should handle lone Escape key (keycode 27) with timeout when kitty protocol is enabled', async () => {
       // Use real timers for this test to avoid issues with stream/buffer timing
+      // ストリームやバッファの処理時刻による問題を避けるため、このテストでは実際のタイマーを使う。
       const keyHandler = vi.fn();
       const { result } = await renderHookWithProviders(() =>
         useKeypressContext(),
@@ -498,10 +508,12 @@ describe('KeypressContext', () => {
       act(() => result.current.subscribe(keyHandler));
 
       // Send just ESC
+      // ESC だけを送る。
       act(() => {
         stdin.write('\x1b');
 
         // Should be buffered initially
+        // 最初はバッファに保持すること。
         expect(keyHandler).not.toHaveBeenCalled();
 
         vi.advanceTimersByTime(ESC_TIMEOUT + 10);
@@ -706,6 +718,7 @@ describe('KeypressContext', () => {
       const sequence = `\x1b]52;c;${base64Data}\x07`;
 
       // Split the sequence
+      // シーケンスを分割する。
       const part1 = sequence.slice(0, 5);
       const part2 = sequence.slice(5);
 
@@ -812,6 +825,7 @@ describe('KeypressContext', () => {
       act(() => result.current.subscribe(keyHandler));
 
       // Send a kitty sequence
+      // Kitty のシーケンスを送る。
       act(() => {
         stdin.write('\x1b[27u');
       });
@@ -838,6 +852,7 @@ describe('KeypressContext', () => {
       act(() => result.current.subscribe(keyHandler));
 
       // Send a complete kitty sequence for escape
+      // Escape を表す完全な Kitty シーケンスを送る。
       act(() => stdin.write('\x1b[27u'));
 
       expect(debugLoggerSpy).toHaveBeenCalledWith(
@@ -861,9 +876,11 @@ describe('KeypressContext', () => {
       act(() => result.current.subscribe(keyHandler));
 
       // Send incomplete kitty sequence
+      // 未完の Kitty シーケンスを送る。
       act(() => stdin.write(INCOMPLETE_KITTY_SEQUENCE));
 
       // Verify debug logging for accumulation
+      // バッファへの蓄積がデバッグログに記録されることを確認する。
       expect(debugLoggerSpy).toHaveBeenCalledWith(
         `[DEBUG] Raw StdIn: ${JSON.stringify(INCOMPLETE_KITTY_SEQUENCE)}`,
       );
@@ -874,6 +891,7 @@ describe('KeypressContext', () => {
     // skip: 现存失败
     it.skip.each([
       // CSI-u numeric keys
+      // CSI-u で表す数値キー。
       { sequence: `\x1b[53;5u`, expected: { name: '5', ctrl: true } },
       { sequence: `\x1b[51;2u`, expected: { name: '3', shift: true } },
       // ModifyOtherKeys
@@ -885,6 +903,8 @@ describe('KeypressContext', () => {
         expected: { name: 'tab', shift: true, ctrl: true },
       },
       // Unicode CJK (Kitty/modifyOtherKeys scalar values)
+      // Unicode の CJK 文字。
+      // Kitty または modifyOtherKeys のスカラー値。
       {
         sequence: '\x1b[44032u',
         expected: { name: '가', sequence: '가', insertable: true },
@@ -894,6 +914,7 @@ describe('KeypressContext', () => {
         expected: { name: '가', sequence: '가', insertable: true },
       },
       // XTerm Function Key
+      // XTerm のファンクションキー。
       { sequence: `\x1b[1;129A`, expected: { name: 'up' } },
       { sequence: `\x1b[1;2H`, expected: { name: 'home', shift: true } },
       { sequence: `\x1b[1;5F`, expected: { name: 'end', ctrl: true } },
@@ -903,6 +924,7 @@ describe('KeypressContext', () => {
         expected: { name: 'f2', alt: true, cmd: false },
       },
       // Tilde Function Keys
+      // チルダ形式のファンクションキー。
       { sequence: `\x1b[3~`, expected: { name: 'delete' } },
       { sequence: `\x1b[5~`, expected: { name: 'pageup' } },
       { sequence: `\x1b[6~`, expected: { name: 'pagedown' } },
@@ -916,16 +938,20 @@ describe('KeypressContext', () => {
       { sequence: `\x1b[25~`, expected: { name: 'f13' } },
       { sequence: `\x1b[34~`, expected: { name: 'f20' } },
       // Kitty Extended Function Keys (F13-F35)
+      // Kitty の拡張ファンクションキー（F13～F35）。
       { sequence: `\x1b[302u`, expected: { name: 'f13' } },
       { sequence: `\x1b[324u`, expected: { name: 'f35' } },
       // Modifier / Special Keys (Kitty Protocol)
+      // Kitty プロトコルの修飾キーと特殊キー。
       { sequence: `\x1b[57358u`, expected: { name: 'capslock' } },
       { sequence: `\x1b[57362u`, expected: { name: 'pausebreak' } },
       // Reverse tabs
+      // 逆方向のタブ移動。
       { sequence: `\x1b[Z`, expected: { name: 'tab', shift: true } },
       { sequence: `\x1b[1;2Z`, expected: { name: 'tab', shift: true } },
       { sequence: `\x1bOZ`, expected: { name: 'tab', shift: true } },
       // Legacy Arrows
+      // 従来形式の矢印キー。
       {
         sequence: `\x1b[A`,
         expected: {
@@ -968,6 +994,7 @@ describe('KeypressContext', () => {
       },
 
       // Legacy Home/End
+      // 従来形式の Home と End。
       {
         sequence: `\x1b[H`,
         expected: {
@@ -1026,6 +1053,11 @@ describe('KeypressContext', () => {
     // harness used elsewhere in this file cannot deliver keys at all: it
     // renders a real Ink app wired to its own stdin, so writes to MockStdin
     // land nowhere (see the `renderHookWithProviders` failures on develop).
+    // GUI エディターの使用中も端末はこちらが管理するので、raw モードを保ち、Ink が標準入力を読み続ける。
+    // 二つの例外操作を除くすべてのキーをソフトウェア側で破棄する必要がある。
+    // テストでは実運用で CC Ink のパーサーが使う internal_eventEmitter を通してプロバイダーを動かす。
+    // このファイルの他の箇所で使う stdin.write() とプロバイダーツリーの組み合わせでは、独自の標準入力につながった実際の Ink アプリを描画するため、MockStdin に書き込んでもキーはどこにも届かない。
+    // develop における renderHookWithProviders の失敗を参照。
     const openGuiEditor = () =>
       act(() => {
         coreEvents.emit(CoreEvent.ExternalEditorOpening, {
@@ -1062,12 +1094,15 @@ describe('KeypressContext', () => {
 
     afterEach(() => {
       // Never leave the module-level emitter holding a lock for the next test.
+      // モジュール単位のエミッターがロックを保持したまま次のテストに進まないようにする。
       coreEvents.emit(CoreEvent.ExternalEditorClosed, { isTerminal: false });
     });
 
     // Every swallow case first proves the same input DOES arrive unlocked.
     // Without that, a harness that delivers nothing would make the
     // `not.toHaveBeenCalled()` assertions pass vacuously.
+    // 入力を遮断する各テストでは、まずロックを解除した状態で同じ入力が確実に届くことを示す。
+    // さもないと、何も届けないテスト基盤でも not.toHaveBeenCalled() が無条件に通ってしまう。
     const expectSwallowed = async (event: InputEvent) => {
       const { keyHandler, press } = await setupGatedTest();
 
@@ -1099,6 +1134,7 @@ describe('KeypressContext', () => {
 
     it('lets the interrupt key through so Ctrl+C still gets the user out', async () => {
       // Reversal of the original design's AC4: the gate now has two exits.
+      // 当初の設計の AC4 から変更し、現在は二つの方法でこの制限から抜けられる。
       const { keyHandler, press } = await setupGatedTest();
       openGuiEditor();
 
@@ -1113,6 +1149,8 @@ describe('KeypressContext', () => {
       // Ctrl+X must never reach a subscriber: it is also bound in the Dialog
       // context, where ExitPlanModeDialog / ToolConfirmationMessage would
       // start a second editor session whose Closed event fails this lock open.
+      // Ctrl+X は購読側に渡してはいけない。
+      // Dialog コンテキストにも割り当てられているため、ExitPlanModeDialog や ToolConfirmationMessage が二つ目のエディターセッションを開始し、その Closed イベントが入力ロックを解除してしまう。
       const { keyHandler, press } = await setupGatedTest();
       openGuiEditor();
 
@@ -1163,6 +1201,8 @@ describe('KeypressContext', () => {
 
     it('unlocks on an unpaired Closed event', async () => {
       // Boolean, not a refcount: failing open beats wedging input forever.
+      // 参照カウントではなく真偽値。
+      // 入力を永久に受け付けなくなるより、ロックが外れる方を優先する。
       const { keyHandler, press } = await setupGatedTest();
 
       closeGuiEditor();
@@ -1238,6 +1278,7 @@ describe('KeypressContext', () => {
         expected: { name: '.', sequence: '.', insertable: true },
       },
       // Kitty Numpad Support (CSI-u)
+      // Kitty のテンキー対応（CSI-u）。
       {
         sequence: '\x1b[57404u',
         expected: { name: 'numpad5', sequence: '5', insertable: true },
@@ -1327,9 +1368,12 @@ describe('KeypressContext', () => {
     });
 
     // Terminals to test
+    // 検証対象の端末。
     const terminals = ['iTerm2', 'Ghostty', 'MacTerminal', 'VSCodeTerminal'];
 
     // Key mappings: letter -> [keycode, accented character, shift]
+    // キーの対応表。
+    // 英字から [キーコード、アクセント付き文字、Shift] の組に対応付ける。
     const keys: Record<string, [number, string, boolean]> = {
       b: [98, '\u222B', false],
       f: [102, '\u0192', false],
@@ -1346,6 +1390,8 @@ describe('KeypressContext', () => {
             if (terminal === 'Ghostty') {
               // Ghostty uses kitty protocol sequences
               // Modifier 3 is Alt, 4 is Shift+Alt
+              // Ghostty は Kitty プロトコルのシーケンスを使う。
+              // 修飾値 3 は Alt、4 は Shift+Alt。
               const modifier = shiftValue ? 4 : 3;
               return {
                 terminal,
@@ -1361,6 +1407,7 @@ describe('KeypressContext', () => {
               };
             } else if (terminal === 'MacTerminal') {
               // Mac Terminal sends ESC + letter
+              // Mac のターミナルは ESC に続けて英字を送る。
               const chunk = shiftValue
                 ? `\x1b${key.toUpperCase()}`
                 : `\x1b${key.toLowerCase()}`;
@@ -1380,6 +1427,7 @@ describe('KeypressContext', () => {
               };
             } else {
               // iTerm2 and VSCode send accented characters (å, ø, µ, Ω, ¸)
+              // iTerm2 と VS Code はアクセント付きの文字（å、ø、µ、Ω、¸）を送る。
               return {
                 terminal,
                 key,
@@ -1387,7 +1435,7 @@ describe('KeypressContext', () => {
                 expected: {
                   name: key.toLowerCase(),
                   shift: shiftValue,
-                  alt: true, // Always expect alt:true after conversion
+                  alt: true, // Always expect alt:true after conversion（変換後は常に alt:true を期待する。）
                   ctrl: false,
                   cmd: false,
                   sequence: accentedChar,
@@ -1429,6 +1477,7 @@ describe('KeypressContext', () => {
       act(() => stdin.write('\\'));
 
       // Advance timers to trigger the backslash timeout
+      // タイマーを進めてバックスラッシュの待機時間を満了させる。
       act(() => {
         vi.runAllTimers();
       });
@@ -1457,20 +1506,25 @@ describe('KeypressContext', () => {
     act(() => stdin.write(INCOMPLETE_KITTY_SEQUENCE));
 
     // Should not broadcast immediately
+    // すぐには通知しないこと。
     expect(keyHandler).not.toHaveBeenCalled();
 
     // Advance time just before timeout
+    // タイムアウトの直前まで時間を進める。
     // eslint-disable-next-line @typescript-eslint/no-floating-promises
     act(() => vi.advanceTimersByTime(ESC_TIMEOUT - 5));
 
     // Still shouldn't broadcast
+    // この時点でも通知しないこと。
     expect(keyHandler).not.toHaveBeenCalled();
 
     // Advance past timeout
+    // タイムアウトを過ぎるまで時間を進める。
     // eslint-disable-next-line @typescript-eslint/no-floating-promises
     act(() => vi.advanceTimersByTime(10));
 
     // Should now broadcast the incomplete sequence as regular input
+    // ここで未完のシーケンスが通常の入力として通知されること。
     expect(keyHandler).toHaveBeenCalledWith(
       expect.objectContaining({
         name: 'undefined',
@@ -1494,9 +1548,12 @@ describe('KeypressContext', () => {
 
     // Send a CSI sequence that doesn't match kitty patterns
     // ESC[m is SGR reset, not a kitty sequence
+    // Kitty のパターンに一致しない CSI シーケンスを送る。
+    // ESC[m は SGR のリセットであり、Kitty のシーケンスには該当しない。
     act(() => stdin.write('\x1b[m'));
 
     // Should broadcast immediately as it's not a valid kitty pattern
+    // 有効な Kitty のパターンではないため、すぐに通知すること。
     expect(keyHandler).toHaveBeenCalledWith(
       expect.objectContaining({
         sequence: '\x1b[m',
@@ -1518,9 +1575,11 @@ describe('KeypressContext', () => {
     act(() => result.current.subscribe(keyHandler));
 
     // Send complete kitty sequence for Ctrl+A
+    // Ctrl+A を表す完全な Kitty シーケンスを送る。
     act(() => stdin.write('\x1b[97;5u'));
 
     // Should parse and broadcast immediately
+    // 解析してすぐに通知すること。
     expect(keyHandler).toHaveBeenCalledWith(
       expect.objectContaining({
         name: 'a',
@@ -1539,9 +1598,11 @@ describe('KeypressContext', () => {
     act(() => result.current.subscribe(keyHandler));
 
     // Send Ctrl+a followed by Ctrl+b
+    // Ctrl+a に続いて Ctrl+b を送る。
     act(() => stdin.write('\x1b[97;5u\x1b[98;5u'));
 
     // Should parse both sequences
+    // 両方のシーケンスを解析すること。
     expect(keyHandler).toHaveBeenCalledTimes(2);
     expect(keyHandler).toHaveBeenNthCalledWith(
       1,
@@ -1570,9 +1631,12 @@ describe('KeypressContext', () => {
 
     // Send valid kitty sequence followed by invalid CSI
     // Valid enter, then invalid sequence
+    // 正しい Kitty シーケンスに続いて不正な CSI を送る。
+    // 最初は有効な Enter、次は不正なシーケンス。
     act(() => stdin.write('\x1b[13u\x1b[!'));
 
     // Should parse valid sequence and flush invalid immediately
+    // 正しいシーケンスを解析し、不正な部分はすぐにバッファから送り出すこと。
     expect(keyHandler).toHaveBeenCalledTimes(2);
     expect(keyHandler).toHaveBeenNthCalledWith(
       1,
@@ -1600,13 +1664,16 @@ describe('KeypressContext', () => {
       act(() => result.current.subscribe(keyHandler));
 
       // Send kitty sequence character by character
+      // Kitty シーケンスを 1 文字ずつ送る。
       for (const char of '\x1b[27u') {
         act(() => stdin.write(char));
         // Advance time but not enough to timeout
+        // タイムアウトに達しない範囲で時間を進める。
         vi.advanceTimersByTime(delay);
       }
 
       // Should parse once complete
+      // シーケンスが揃ったら解析すること。
       await waitFor(() => {
         expect(keyHandler).toHaveBeenCalledWith(
           expect.objectContaining({
@@ -1627,26 +1694,33 @@ describe('KeypressContext', () => {
     act(() => result.current.subscribe(keyHandler));
 
     // Start incomplete sequence
+    // 未完のシーケンスを送り始める。
     act(() => stdin.write('\x1b[97;13'));
 
     // Advance time partway
+    // 途中まで時間を進める。
     // eslint-disable-next-line @typescript-eslint/no-floating-promises
     act(() => vi.advanceTimersByTime(30));
 
     // Add more to sequence
+    // シーケンスの続きを追加する。
     act(() => stdin.write('5'));
 
     // Advance time from the first timeout point
+    // 最初のタイムアウトの基準時刻から時間を進める。
     // eslint-disable-next-line @typescript-eslint/no-floating-promises
     act(() => vi.advanceTimersByTime(25));
 
     // Should not have timed out yet (timeout restarted)
+    // 待機時間がリセットされたため、まだタイムアウトしていないこと。
     expect(keyHandler).not.toHaveBeenCalled();
 
     // Complete the sequence
+    // シーケンスの残りを送り、完成させる。
     act(() => stdin.write('u'));
 
     // Should now parse as complete enter key
+    // 完全な Enter キーとして解析されること。
     expect(keyHandler).toHaveBeenCalledWith(
       expect.objectContaining({
         name: 'a',
@@ -1664,14 +1738,16 @@ describe('KeypressContext', () => {
       act(() => result.current.subscribe(keyHandler));
 
       // Send various SGR mouse sequences
+      // さまざまな SGR マウスシーケンスを送る。
       act(() => {
-        stdin.write('\x1b[<0;10;20M'); // Mouse press
-        stdin.write('\x1b[<0;10;20m'); // Mouse release
-        stdin.write('\x1b[<32;30;40M'); // Mouse drag
-        stdin.write('\x1b[<64;5;5M'); // Scroll up
+        stdin.write('\x1b[<0;10;20M'); // Mouse press（マウスボタンを押す。）
+        stdin.write('\x1b[<0;10;20m'); // Mouse release（マウスボタンを放す。）
+        stdin.write('\x1b[<32;30;40M'); // Mouse drag（マウスでドラッグする。）
+        stdin.write('\x1b[<64;5;5M'); // Scroll up（上にスクロールする。）
       });
 
       // Should not broadcast any of these as keystrokes
+      // いずれもキー入力として通知しないこと。
       expect(keyHandler).not.toHaveBeenCalled();
     });
 
@@ -1685,12 +1761,14 @@ describe('KeypressContext', () => {
       act(() => result.current.subscribe(keyHandler));
 
       // Send mouse event then a key press
+      // マウスイベントに続けてキー入力を送る。
       act(() => {
         stdin.write('\x1b[<0;10;20M');
         stdin.write('a');
       });
 
       // Should only broadcast 'a'
+      // 通知されるのは「a」だけ。
       expect(keyHandler).toHaveBeenCalledTimes(1);
       expect(keyHandler).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -1714,11 +1792,16 @@ describe('KeypressContext', () => {
 
       // Send X11 mouse sequence: ESC [ M followed by 3 bytes
       // Space is 32. 32+0=32 (button 0), 32+33=65 ('A', col 33), 32+34=66 ('B', row 34)
+      // X11 のマウスシーケンスを送る。
+      // ESC [ M に 3 バイトが続く。
+      // 空白は 32。
+      // 32+0=32 はボタン 0、32+33=65 は A（列 33）、32+34=66 は B（行 34）を表す。
       const x11Seq = '\x1b[M AB';
 
       act(() => stdin.write(x11Seq));
 
       // Should not broadcast as keystrokes
+      // キー入力としては通知しないこと。
       expect(keyHandler).not.toHaveBeenCalled();
     });
 
@@ -1731,16 +1814,20 @@ describe('KeypressContext', () => {
       act(() => result.current.subscribe(keyHandler));
 
       // Send start of SGR sequence
+      // SGR シーケンスの先頭部分を送る。
       act(() => stdin.write('\x1b[<'));
 
       // Advance time past the normal kitty timeout (50ms)
+      // Kitty の通常のタイムアウト（50 ミリ秒）を過ぎるまで時間を進める。
       // eslint-disable-next-line @typescript-eslint/no-floating-promises
       act(() => vi.advanceTimersByTime(ESC_TIMEOUT + 10));
 
       // Send the rest
+      // 残りを送る。
       act(() => stdin.write('0;37;25M'));
 
       // Should NOT have flushed the prefix as garbage, and should have consumed the whole thing
+      // 先頭部分が不要データとして送り出されず、シーケンス全体が消費されたこと。
       expect(keyHandler).not.toHaveBeenCalled();
     });
 
@@ -1834,11 +1921,11 @@ describe('KeypressContext', () => {
   describe('Individual Character Input', () => {
     // skip: 现存失败
     it.skip.each([
-      'abc', // ASCII character
-      '你好', // Chinese characters
-      'こんにちは', // Japanese characters
-      '안녕하세요', // Korean characters
-      'A你B好C', // Mixed characters
+      'abc', // ASCII character（ASCII 文字。）
+      '你好', // Chinese characters（中国語の文字。）
+      'こんにちは', // Japanese characters（日本語の文字。）
+      '안녕하세요', // Korean characters（韓国語の文字。）
+      'A你B好C', // Mixed characters（複数種類の文字の混在。）
     ])('should correctly handle string "%s"', async (inputString) => {
       const keyHandler = vi.fn();
       const { result } = await renderHookWithProviders(() =>

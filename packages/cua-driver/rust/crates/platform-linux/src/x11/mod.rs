@@ -2,6 +2,11 @@
 //!
 //! Uses _NET_CLIENT_LIST_STACKING to get the list of top-level windows,
 //! then reads WM_NAME/_NET_WM_NAME, _NET_WM_PID, and geometry per window.
+//!
+//! x11rb を使って X11 のウィンドウを列挙する。
+//!
+//! _NET_CLIENT_LIST_STACKING からトップレベルウィンドウの一覧を取得し、
+//! 各ウィンドウの WM_NAME／_NET_WM_NAME、_NET_WM_PID、位置と寸法を読む。
 
 use anyhow::Result;
 use x11rb::connection::Connection;
@@ -12,6 +17,8 @@ use x11rb::rust_connection::RustConnection;
 #[derive(Debug, Clone)]
 pub struct WindowInfo {
     /// X11 Window (XID) cast to u64.
+    ///
+    /// X11 のウィンドウ ID（XID）を u64 に変換した値。
     pub xid: u64,
     pub pid: Option<u32>,
     pub app_name: String,
@@ -25,6 +32,8 @@ pub struct WindowInfo {
 }
 
 /// List top-level windows, optionally filtered by pid.
+///
+/// トップレベルウィンドウを列挙する。PID で絞り込むこともできる。
 pub fn list_windows(filter_pid: Option<u32>) -> Vec<WindowInfo> {
     match try_list_windows(filter_pid) {
         Ok(w) => w,
@@ -37,6 +46,12 @@ pub fn list_windows(filter_pid: Option<u32>) -> Vec<WindowInfo> {
 /// Checking `/proc/<pid>` alone is insufficient because Linux may recycle the
 /// PID after the original application exits. The XID owner binds the two parts
 /// of a `get_window_state` target and fails closed when either is stale.
+///
+/// X11 のウィンドウがまだ存在し、指定されたプロセスに属することを確かめる。
+///
+/// Linux はアプリケーション終了後に PID を再利用することがあるため、
+/// `/proc/<pid>` の存在だけを調べても足りない。XID の所有プロセスを照合し
+/// て `get_window_state` の2つの識別子を結び付け、どちらかが古ければ拒否する。
 pub fn window_belongs_to_pid(xid: u64, pid: u32) -> bool {
     window_owner_matches(window_owner_pid(xid), pid)
 }
@@ -82,6 +97,9 @@ pub(crate) fn wait_for_restored_capture(xid: u64) -> Result<()> {
         // A WM can report active/viewable before moving an iconic window back
         // from its off-screen parking position. Full-window XGetImage needs
         // the restored rectangle inside the screen, not just confirmed focus.
+        // ウィンドウマネージャーは最小化したウィンドウを画面外の待機位置から戻す前に、
+        // アクティブまたは表示可能だと報告することがある。ウィンドウ全体の XGetImage に
+        // はフォーカス確認に加え、復元した矩形が画面内にある必要がある。
         if attributes.map_state == MapState::VIEWABLE
             && geometry.width > 0
             && geometry.height > 0
@@ -122,6 +140,7 @@ fn try_list_windows_inner(
     let root = screen.root;
 
     // Get _NET_CLIENT_LIST_STACKING (or fallback to _NET_CLIENT_LIST).
+    // _NET_CLIENT_LIST_STACKING を取得する。なければ _NET_CLIENT_LIST を使う。
     let (windows, stacking_known) = get_window_list(&conn, root)?;
 
     let owners = OwnerResolver::new(&conn);
@@ -150,6 +169,7 @@ fn try_list_windows_inner(
         let geom = conn.get_geometry(xid)?.reply().ok();
         let (x, y, w, h) = if let Some(g) = geom {
             // Translate to root coordinates.
+            // ルートウィンドウの座標系に変換する。
             let trans = conn.translate_coordinates(xid, root, 0, 0)?.reply().ok();
             let (rx, ry) = trans
                 .map(|t| (t.dst_x as i32, t.dst_y as i32))
@@ -277,6 +297,8 @@ pub(crate) fn select_app_window(windows: &[WindowInfo], active: Option<u64>) -> 
         return Some(visible[0].xid);
     }
     // Only native stacking order can identify the app's last active surface.
+    // アプリで最後にアクティブだった面を識別できるの
+    // は、ネイティブのウィンドウの重なり順だけ。
     let top = visible
         .iter()
         .filter_map(|w| w.z_index.map(|z| (z, w.xid)))
@@ -315,6 +337,10 @@ fn get_window_list(conn: &RustConnection, root: Window) -> Result<(Vec<Window>, 
     // No EWMH client-list property means there may be no window manager. In
     // that case only expose mapped root children; unmapped Electron children
     // can otherwise be reported before a late-starting WM reparents them.
+    // EWMH のクライアント一覧プロパティがなければウィンドウマネージャーがい
+    // ない可能性がある。この場合はマップ済みのルート直下の子だけを
+    // 公開する。マップされていない Electron の子を含めると、遅れて起動した
+    // ウィンドウマネージャーが親を付け替える前に一覧に現れてしまう。
     let tree = conn.query_tree(root)?.reply()?;
     Ok((
         tree.children
@@ -346,6 +372,10 @@ fn get_atom(conn: &RustConnection, name: &str) -> Result<Atom> {
 /// Ask the X11 window manager to set one exact top-level window frame, then
 /// read the window geometry back in the same desktop coordinate space exposed
 /// by `list_windows`. Uses EWMH rather than configuring a client directly.
+///
+/// EWMH を使って X11 のウィンドウマネージャーに対象のトップレベルウィンドウの
+/// 枠を設定させ、`list_windows` が返すデスクトップ座標系で
+/// 位置・寸法を読み直す。クライアントウィンドウを直接変更しない。
 pub fn set_window_frame(
     xid: u64,
     pid: u32,
@@ -366,6 +396,7 @@ pub fn set_window_frame(
     let atom = get_atom(&conn, "_NET_MOVERESIZE_WINDOW")?;
     let fields = (1_u32 << 8) | (1 << 9) | (1 << 10) | (1 << 11);
     let source_indication = 1_u32 << 12; // normal application (EWMH §4.1.5)
+                                         // 通常のアプリケーション（EWMH §4.1.5）。
     let event = ClientMessageEvent::new(
         32,
         xid,
@@ -418,6 +449,8 @@ fn get_window_pid(conn: &RustConnection, window: Window) -> Result<Option<u32>> 
 }
 
 /// Why an X11 toplevel can be listed with no owner pid.
+///
+/// X11 のトップレベルウィンドウに所有者の PID が付かない理由。
 const UNATTRIBUTED_OWNER: &str = "the client publishes no _NET_WM_PID and the X server's \
 X-Resource extension could not attribute it to a local process: XRes 1.2 is unavailable, \
 the client is remote or forwarded, or the server is outside this PID namespace";
@@ -427,6 +460,11 @@ the client is remote or forwarded, or the server is outside this PID namespace";
 /// subject to the fail-closed rules in [`crate::x11_client_pid`]. The XRes
 /// probe runs at most once per connection and only for windows that lack
 /// `_NET_WM_PID`.
+///
+/// クライアント一覧のトップレベルウィンドウの所有 PID には、公開されていれば
+/// `_NET_WM_PID` を使う。なければ [`crate::x11_client_pid`] の拒否条件に従い、
+/// ウィンドウを作った接続について X-Resource の `LocalClientPID` を取得する。XRes の
+/// 検査は接続ごとに最大1回、`_NET_WM_PID` を持たないウィンドウについてだけ行う。
 struct OwnerResolver<'c> {
     conn: &'c RustConnection,
     xres: std::cell::OnceCell<bool>,
@@ -505,12 +543,17 @@ impl<'c> OwnerResolver<'c> {
         // The server keys the query by the client slot in the XID. A window
         // that still exists after the reply proves its creator held that slot
         // when the server answered, so a recycled slot cannot be attributed.
+        // サーバーは XID に含まれるクライアントのスロットをキーに問い合わせに応答する。
+        // 応答後もウィンドウが存在すれば、応答時点で作成元のクライアントがその
+        // スロットを保持していたことが分かり、再利用されたスロットを誤認しない。
         self.conn.get_window_attributes(window).ok()?.reply().ok()?;
         Some(pid)
     }
 }
 
 /// `WM_CLIENT_MACHINE`, `None` when unset. Errors when the window is gone.
+///
+/// `WM_CLIENT_MACHINE` の値。未設定なら `None`、すでにウィンドウが消えていればエラー。
 fn get_client_machine(conn: &RustConnection, window: Window) -> Result<Option<String>> {
     let reply = conn
         .get_property(
@@ -531,6 +574,7 @@ fn get_client_machine(conn: &RustConnection, window: Window) -> Result<Option<St
 
 fn get_window_title(conn: &RustConnection, window: Window) -> Result<String> {
     // Try _NET_WM_NAME (UTF-8) first.
+    // まず UTF-8 の _NET_WM_NAME を試す。
     if let Ok(atom) = get_atom(conn, "_NET_WM_NAME") {
         if let Ok(utf8_atom) = get_atom(conn, "UTF8_STRING") {
             if let Ok(reply) = conn
@@ -544,6 +588,7 @@ fn get_window_title(conn: &RustConnection, window: Window) -> Result<String> {
         }
     }
     // Fallback: WM_NAME (latin-1 / ASCII).
+    // 代替は Latin-1 または ASCII の WM_NAME。
     let reply = conn
         .get_property(false, window, AtomEnum::WM_NAME, AtomEnum::STRING, 0, 1024)?
         .reply()?;
@@ -560,6 +605,16 @@ fn get_window_title(conn: &RustConnection, window: Window) -> Result<String> {
 ///
 /// Returns `None` when no X connection is available, the window has no
 /// WM_CLASS atom set, or the property could not be read.
+///
+/// `xid` の WM_CLASS を `(instance, class)` の組で返す。
+///
+/// X11 の `WM_CLASS` は NUL 区切りの2つの文字列で、先頭がインスタンス名、次が
+/// クラス名。いずれも空になり得る。[`crate::terminal::is_terminal_window`] は、
+/// 別の GUI とプロセスツリーを共有する端末エミュレーター（例として
+/// Ghostty の `WM_CLASS = "ghostty\0Ghostty\0"`）を識別するために使う。
+///
+/// X 接続が利用できない、ウィンドウに WM_CLASS アトムが
+/// ない、またはプロパティを読めない場合は `None` を返す。
 pub fn wm_class_for_window(xid: u64) -> Option<(String, String)> {
     let (conn, _) = RustConnection::connect(None).ok()?;
     get_window_class(&conn, xid as u32)
@@ -708,6 +763,8 @@ pub fn window_info(xid: u64) -> Option<WindowInfo> {
 }
 
 // Parent/child walks must not attribute a window-manager frame to the manager.
+// 親子のウィンドウをたどる際、ウィンドウマネージャーの
+// 枠をマネージャー自身のウィンドウと誤認してはならない。
 pub fn window_pid(xid: u64) -> Option<u32> {
     let xid = u32::try_from(xid).ok()?;
     let (conn, _) = RustConnection::connect(None).ok()?;

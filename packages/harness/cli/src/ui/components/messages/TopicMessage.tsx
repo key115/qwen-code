@@ -41,6 +41,7 @@ export const TopicMessage: React.FC<TopicMessageProps> = ({
   // Expansion is active if either:
   // 1. The individual callId is expanded in the ToolActionsContext
   // 2. The entire turn is expanded (Ctrl+O) which sets availableTerminalHeight to undefined
+  // ToolActionsContext でこの callId を個別に展開した場合、または Ctrl+O でターン全体を展開して availableTerminalHeight が undefined になった場合に展開表示する。
   const isExpanded =
     (isExpandedInContext ? isExpandedInContext(callId) : false) ||
     availableTerminalHeight === undefined;
@@ -60,9 +61,12 @@ export const TopicMessage: React.FC<TopicMessageProps> = ({
   const summary = typeof rawSummary === 'string' ? rawSummary : undefined;
 
   // Top line intent: prefer strategic_intent, fallback to summary
+  // 先頭行に示す意図には strategic_intent を優先し、なければ summary を使う。
   const intent = strategicIntent || summary;
 
   // Extra summary: only if both exist and are different (or just summary if we want to show it below)
+  // 追加の要約は両方の値があって内容が違うときに使う。
+  // 要約だけを下に表示する場合もある。
   const hasExtraSummary = !!(
     strategicIntent &&
     summary &&
@@ -71,6 +75,7 @@ export const TopicMessage: React.FC<TopicMessageProps> = ({
 
   useEffect(() => {
     // Only register if there is more content (summary) and it's currently hidden
+    // 追加の要約が存在し、現在隠れている場合に限って登録する。
     const hasHiddenContent = isExpandable && hasExtraSummary && !isExpanded;
 
     if (hasHiddenContent && overflowActions) {

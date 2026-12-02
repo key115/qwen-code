@@ -64,6 +64,9 @@ describe('cleanup', () => {
   // Any test below that arms fake timers must not leak them into the next
   // one: a failed assertion skips the test-local restore, which would turn a
   // single failure into a cascade of timeouts.
+  // 以下のテストが使う模擬タイマーを次のテストに残さない。
+  // 検証に失敗すると各テスト内の復元処理が飛ばされ、１件の失敗が
+  // 連続したタイムアウトになるため。
   afterEach(() => {
     vi.useRealTimers();
   });
@@ -106,6 +109,8 @@ describe('cleanup', () => {
         expect(await closing).toBe(stopped);
         // A Worker retries process.exit twice when a reaping failure leaves the
         // first attempt unmet, so the exit code is preserved across attempts.
+        // 子プロセスの回収に失敗して最初の終了要求が実行されなかった場合、Worker は
+        // process.exit を２回試みる。どちらでも同じ終了コードを使う。
         expect(exit).toHaveBeenCalledTimes(3);
         expect(exit).toHaveBeenCalledWith(code);
         expect(runLogger.warn).toHaveBeenCalledWith(
@@ -293,6 +298,7 @@ describe('cleanup', () => {
       () =>
         new Promise<void>(() => {
           /* never resolves */
+          // 完了しない Promise
         }),
     );
     const sessionEndCleanup = vi.fn().mockResolvedValue(undefined);
@@ -311,11 +317,13 @@ describe('cleanup', () => {
     const callOrder: string[] = [];
 
     // Cleanup function
+    // 後片付け用の関数。
     registerCleanup(() => {
       callOrder.push('cleanup');
     });
 
     // Sync cleanup function (e.g. setRawMode(false))
+    // 同期的な後片付け関数（例 setRawMode(false)）。
     registerSyncCleanup(() => {
       callOrder.push('sync');
     });
@@ -326,6 +334,7 @@ describe('cleanup', () => {
     );
 
     // Mock stdin.resume to track drainStdin
+    // drainStdin の呼び出しを確認するため stdin.resume をモックにする。
     const originalResume = process.stdin.resume;
     process.stdin.resume = vi.fn().mockImplementation(() => {
       callOrder.push('drain');
@@ -333,6 +342,7 @@ describe('cleanup', () => {
     });
 
     // Mock stdin properties for drainStdin
+    // drainStdin 用に stdin のプロパティをモックにする。
     const originalIsTTY = process.stdin.isTTY;
     Object.defineProperty(process.stdin, 'isTTY', {
       value: true,
@@ -480,6 +490,7 @@ describe('cleanup', () => {
       () =>
         new Promise<void>(() => {
           /* never resolves */
+          // 完了しない Promise
         }),
     );
     registerCleanup(cleanupFn);
@@ -512,6 +523,8 @@ describe('cleanup', () => {
 
     // Losing the race abandons the wait, not the pipeline. Rejoin the in-flight
     // promise and let the dispose settle so the pass cannot outlive this test.
+    // 先にタイムアウトしても、止まるのは待機だけ。進行中の Promise に
+    // 再合流して破棄処理の終了まで待ち、このテストの後に処理を残さない。
     const inFlightCleanup = runExitCleanup();
     finishDispose();
     await inFlightCleanup;
@@ -743,6 +756,7 @@ describe('cleanup', () => {
     });
 
     // Past the short-budget default (2s + 5s + 10s) but within the largest.
+    // 短い待ち時間の既定値（2s + 5s + 10s）を過ぎ、最も長い上限には達していない時点。
     await vi.advanceTimersByTimeAsync(20_000);
     expect(result).toBeUndefined();
 
@@ -770,6 +784,7 @@ describe('cleanup', () => {
 
     resolveSlow();
     // Yield so the for-await loop in runExitCleanup can pick up laterFn.
+    // runExitCleanup の for-await ループが laterFn を受け取れるよう、実行権を一度譲る。
     await new Promise((resolve) => setTimeout(resolve, 10));
     expect(laterFn).toHaveBeenCalledTimes(1);
   });
@@ -824,6 +839,7 @@ describe('signal and TTY handling', () => {
 
     vi.spyOn(process, 'exit').mockImplementation((() => {
       // Don't actually exit
+      // 実際にプロセスを終了させない。
     }) as typeof process.exit);
   });
 
@@ -924,6 +940,7 @@ describe('signal and TTY handling', () => {
         () =>
           new Promise<void>(() => {
             // Deliberately unresolved and creates no event-loop handle.
+            // 意図的に未解決にし、イベントループのハンドルを作らない。
           }),
       );
 
@@ -980,6 +997,7 @@ describe('signal and TTY handling', () => {
         () =>
           new Promise<void>(() => {
             /* never resolves */
+            // 完了しない Promise
           }),
       );
       registerSessionEndCleanup(

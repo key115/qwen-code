@@ -5,6 +5,14 @@
 //!  - `element_window_local_xy` — resolves `element_index` to a click point in
 //!    window-local screenshot-pixel coordinates so `click.png` is also written
 //!    on UIA/MSAA-indexed clicks (not just pixel-addressed ones).
+//!
+//! `cua_driver_core::recording` に公開する録画用のコールバック。
+//!
+//! 次の2つのフックを提供する。
+//!  - `app_state_json_for` はターンのフォルダーに収める `app_state.json` の内容をバイト列で生成する。
+//!  - `element_window_local_xy` は `element_index` からウィンドウ相対の
+//! スクリーンショットのピクセル座標でクリック位置を求める。座標を指定した場合
+//! に加え、UIA／MSAA の添字でクリックした場合にも `click.png` が記録される。
 
 use cua_driver_core::recording::ScreenshotCapture;
 
@@ -23,6 +31,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
 /// live explicit HWND so occluded/background turns capture the exact target.
 /// When an action closes a modal HWND, fall back to another top-level window
 /// owned by the same pid for the post-action application state.
+///
+/// アプリケーション状態を記録するウィンドウを解決する。明示指定の HWND が
+/// 有効なら使い続け、背後にあるウィンドウや隠れたウィンドウもターンの
+/// 対象どおりに記録する。操作でモーダルの HWND が閉じたときは、操作後の
+/// 状態を同じ PID が所有する別のトップレベルウィンドウから取得する。
 #[cfg(target_os = "windows")]
 pub fn resolve_window_for_recording(window_id: Option<u64>, pid: Option<i64>) -> Option<u64> {
     if let Some(window_id) = window_id {
@@ -110,6 +123,7 @@ impl Drop for RecordingTree {
 #[cfg(target_os = "windows")]
 fn recording_tree_json(pid: u32, hwnd: u64) -> Option<Vec<u8>> {
     // Declaration order keeps the apartment alive until raw node references drop.
+    // 宣言の順序により、ノードの生参照をすべて解放するまでアパートメントを存続させる。
     let _apartment = RecordingApartment::new()?;
     let tree = RecordingTree(unsafe { crate::uia::walk_tree_for_recording(hwnd) });
     let result = &tree.0;
@@ -140,6 +154,9 @@ pub fn element_window_local_xy(
     // The cached center is in SCREEN coords. Convert to window-local pixel
     // coords by subtracting the window's screen origin (GetWindowRect-equivalent
     // in WindowInfo). Windows captures at logical pixels so no scale factor.
+    // キャッシュした中心は画面座標なので、ウィンドウの画面上の原点（WindowInfo
+    // 内の GetWindowRect 相当）を引いてウィンドウ相対のピクセル座標にする。
+    // Windows のキャプチャーは論理ピクセル単位であり、倍率を掛ける必要はない。
     let wins = crate::win32::list_windows(Some(pid_u32));
     let win = wins.iter().find(|w| w.hwnd == window_id)?;
     Some(((sx - win.x) as f64, (sy - win.y) as f64))
@@ -194,6 +211,8 @@ mod recording_com_tests {
     fn assert_uninitialized() {
         // Another UIA worker may keep the process MTA alive. That gives this
         // thread an implicit apartment, without a CoInitializeEx reference.
+        // 別の UIA ワーカーによってプロセスの MTA が存続する場合がある。そのとき、
+        // このスレッドは CoInitializeEx の参照を持たずに暗黙のアパートメントに所属する。
         match apartment() {
             Err(error) => assert_eq!(error.code(), CO_E_NOTINITIALIZED),
             Ok((_, qualifier)) => assert_eq!(qualifier, APTTYPEQUALIFIER_IMPLICIT_MTA),
@@ -206,6 +225,8 @@ mod recording_com_tests {
             assert_uninitialized();
             // The unchanged legacy entry demonstrates the old initialization
             // lifetime. HWND 0 exercises native failure without opening a GUI.
+            // 変更していない従来の入口で、以前の初期化の有効期間を確かめる。
+            // HWND に 0 を使うと GUI を開かずにネイティブ呼び出しの失敗を確認できる。
             let mut legacy = crate::uia::walk_tree(0, None);
             crate::uia::settle_node_bindings(&mut legacy.nodes, legacy.backend, false);
             assert_eq!(apartment().unwrap().1, APTTYPEQUALIFIER_NONE);
@@ -220,12 +241,14 @@ mod recording_com_tests {
             let previous = apartment().unwrap();
             assert!(recording_tree_json(0, 0).is_some());
             assert_eq!(apartment().unwrap(), previous); // S_FALSE was paired once.
+                                                        // S_FALSE に対応する後処理は1回行われた。
             CoUninitialize();
             assert_uninitialized();
 
             CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
             let previous = apartment().unwrap();
             assert!(recording_tree_json(0, 0).is_none()); // Changed mode is rejected.
+                                                          // モードが変更されていれば拒否する。
             assert_eq!(apartment().unwrap(), previous);
             CoUninitialize();
             assert_uninitialized();
@@ -301,6 +324,8 @@ mod recording_com_tests {
                     .map(|actionable| {
                         // Only IUnknown::Release is called by the real settlement
                         // path; this owned fake has no UIA provider or desktop data.
+                        // 実際の後処理が呼ぶのは IUnknown::Release だけ。このテスト用の
+                        // 所有オブジェクトには UIA プロバイダーもデスクトップのデータもない。
                         let ptr = Box::into_raw(Box::new(ReleaseProbe {
                             vtable: &VTABLE,
                             releases: releases.clone(),

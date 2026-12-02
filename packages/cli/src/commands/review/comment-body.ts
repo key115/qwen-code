@@ -14,6 +14,12 @@
 //
 // The body prints to stdout verbatim. For a tail too long for one shell
 // preview, `--out` writes it to a file instead and the JSON result says so.
+// `qwen review comment-body` は一件のコメント本文を取得する。
+// pr-context のファイルでは長い本文を省略し、その案内にこのコマンドを示す。
+// 以前はモデルに `gh api repos/…` の経路を直接渡していたため、スキルが GitHub 固有の URL に依存し、説明どおりに GH_HOST を設定し忘れると Enterprise ホストを取りこぼした。
+// kind は ID が属するコレクションを表す。
+// GitHub のレビュー本文は PR ごとに指定するので、`--kind review` には `--pr` も必要。
+// 本文はそのまま標準出力に書き、一度のシェル表示に収まらない場合は `--out` でファイルに保存し、JSON の結果にその旨を示す。
 
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
@@ -36,6 +42,8 @@ interface CommentBodyArgs {
   prNumber?: number;
   out?: string;
   /** The `--host` flag, fed to platform detection (an Aone host selects a1). */
+  // プラットフォーム判定に渡す `--host` フラグ。
+  // Aone のホストなら a1 を選ぶ。
   host?: string;
 }
 
@@ -48,6 +56,10 @@ export function runCommentBody(args: CommentBodyArgs): {
   // Scope: this covers the guards validated HERE. Missing required arguments
   // and an invalid `--kind` choice are rejected by the yargs layer before
   // the handler runs and exit 1 — a known gap in the exit-code contract.
+  // ここで確認する引数の誤りは認証確認より先に報告する。
+  // `gh auth login` で引数は直らず、呼び出し元は終了コード 2 で指定方法を修正すべきだと分かる。
+  // ただし、必須引数の欠落と無効な `--kind` はハンドラーより前に yargs が拒否し、終了コード 1 になる。
+  // これは既知の例外。
   if (args.kind === 'review' && args.prNumber === undefined) {
     throw new TypeError(
       '--kind review needs --pr (review bodies are addressed per-PR)',
@@ -60,6 +72,8 @@ export function runCommentBody(args: CommentBodyArgs): {
   }
   // An empty or directory --out resolves to the cwd or dies EISDIR AFTER the
   // fetch — classify it before fetching.
+  // 空の --out は cwd に解決され、ディレクトリ指定のままではフェッチ後に EISDIR で失敗する。
+  // フェッチの前に判定する。
   if (args.out !== undefined) {
     assertWritableOutPath(args.out);
   }
@@ -68,6 +82,9 @@ export function runCommentBody(args: CommentBodyArgs): {
   // the auth gate (this file's rule: usage errors precede auth; `a1 auth
   // login` can never fix a missing --pr). The GitHub `kind === 'review'`
   // guard above gets the same pre-auth treatment.
+  // Aone ではすべての種類のコメント本文を MR ごとに指定するので、認証前に --pr の有無を確認する。
+  // 引数の誤りを先に示すというこのファイルの規則に従い、`a1 auth login` では --pr の指定忘れが直らないことを反映する。
+  // 上の GitHub の `kind === 'review'` も同じタイミングで確認する。
   if (platform.kind === 'aone' && args.prNumber === undefined) {
     throw new TypeError(
       'aone comment bodies are addressed per-MR — pass `--pr <mr id>`',
@@ -149,6 +166,10 @@ export const commentBodyCommand: CommandModule = {
     // per element, and String() would coerce it to 'review,inline' — slipping
     // past the per-PR guard into the wrong API collection. Validate it is a
     // single admitted token before any platform call.
+    // `--kind` は、yargs が要素ごとに適用する `choices` だけでは不十分な引数。
+    // 同じフラグを二回指定すると、要素単位では許可される配列になる。
+    // String() で 'review,inline' にすれば PR 単位の検査をすり抜け、別の API コレクションに届いてしまう。
+    // プラットフォームの呼び出し前に、許可された値が一つだけ指定されたことを検証する。
     const kindRaw: unknown = argv['kind'];
     const kind =
       typeof kindRaw === 'string' &&
@@ -183,6 +204,9 @@ export const commentBodyCommand: CommandModule = {
         // Byte-exact: writeStdoutLine would append a '\n' the body does not
         // have (an empty body would print exactly '\n') — the same artifact
         // the JSON-parse fix in getCommentBody was written to avoid.
+        // 本文のバイトを正確に保つ。
+        // writeStdoutLine では元の本文にない改行を追加し、空の本文も改行一文字になってしまう。
+        // getCommentBody で JSON から本文を読むように改めたのも、この余分な改行を避けるため。
         process.stdout.write(result.body);
       }
     } catch (err) {

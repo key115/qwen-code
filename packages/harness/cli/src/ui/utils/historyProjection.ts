@@ -57,6 +57,8 @@ export function computeSuppressNarrationFlags(
  * Computes boundary-sensitive display metadata before a render window is cut.
  * The first visible item therefore retains context from its hidden predecessor.
  */
+// 描画範囲を切り出す前に、境界の影響を受ける表示用メタデータを求める。
+// そのため、先頭の表示項目にも範囲の直前に隠れている項目の文脈が残る。
 export function projectHistoryForDisplay<T extends HistoryItemWithoutId>(
   history: readonly T[],
   suppressNarrationFlags: readonly boolean[],
@@ -83,6 +85,7 @@ export function projectHistoryForDisplay<T extends HistoryItemWithoutId>(
 }
 
 /** Builds pending terminal items while preserving display snapshot precedence. */
+// 表示用スナップショットの優先順位を保ちながら、端末に表示する保留中の項目を組み立てる。
 export function buildPendingHistoryItems({
   pendingDisplayHistory,
   pendingAssistantText,

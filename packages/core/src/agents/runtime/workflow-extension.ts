@@ -5,6 +5,11 @@
  */
 
 /**
+ *
+ * 日本語
+ * 拡張機能に同梱されたワークフロースクリプトを検出します。
+ * 拡張機能は <extension>/workflows/ またはマニフェストの workflows が指定するパスから JavaScript のワークフローを提供します。拡張機能のものは保存済みワークフローの第三の種別で、/<name> のスラッシュコマンドや workflow('<name>') では <extension name>:<meta.name> として参照します。その種別は workflow-saved.ts が管理し、このモジュールはファイルの検出だけを行います。
+ * 拡張機能は第三者のファイルを含むため、探索するパスは拡張機能内に限定し、シンボリックリンクは飛ばします。読み込むディレクトリは一階層までで、ファイルサイズに上限を設け、export const meta はスクリプトを実行せずに静的に解析します。問題のあるファイルは警告して飛ばし、拡張機能自体の読み込みは続けます。
  * @fileoverview Discovery of the workflow scripts an extension ships.
  *
  * An extension contributes `.js` workflow scripts from `<extension>/workflows/`
@@ -35,12 +40,15 @@ import {
 
 const debugLogger = createDebugLogger('WORKFLOW_EXTENSION');
 
-/** Default directory an extension's workflows are read from. */
+/** Default directory an extension's workflows are read from. （拡張機能のワークフローを読み込む既定ディレクトリです。） */
 export const EXTENSION_WORKFLOWS_DIR = 'workflows';
 
 /**
  * Per-file size cap for extension workflow scripts. Project and user scripts
  * are the user's own files and have none; extension files are third-party.
+ *
+ * 日本語
+ * 拡張機能のワークフローで、ファイル一つあたりに適用するサイズ上限です。プロジェクトとユーザーのスクリプトはユーザー自身のファイルなので対象外です。拡張機能のファイルは第三者のものです。
  */
 export const MAX_EXTENSION_WORKFLOW_SCRIPT_BYTES = 256 * 1024;
 
@@ -49,20 +57,26 @@ export const MAX_EXTENSION_WORKFLOW_SCRIPT_BYTES = 256 * 1024;
  * workflow. The text is third-party and reaches the install consent prompt,
  * the command list, the model's skill listing and the approval dialog, where
  * an unbounded value would push the path being approved out of view.
+ *
+ * 日本語
+ * 拡張機能のワークフローから保持する meta.description と meta.whenToUse の最大文字数です。第三者の文章をインストールの同意画面、コマンド一覧、モデルに渡すスキル一覧、承認ダイアログに表示するため、長すぎる説明で承認対象のパスが見えなくならないようにします。
  */
 export const MAX_EXTENSION_WORKFLOW_DESCRIPTION_CHARS = 500;
 
-/** One workflow script an active extension ships (metadata only). */
+/** One workflow script an active extension ships (metadata only). （有効な拡張機能に同梱されたワークフローの一つを表すメタデータです。） */
 export interface ExtensionWorkflowDefinition {
-  /** `<extensionName>:<meta.name>` — the slash command name and `workflow()` address. */
+  /** `<extensionName>:<meta.name>` — the slash command name and `workflow()` address. （<extensionName>:<meta.name> は、スラッシュコマンド名と workflow() で指定する名前です。） */
   name: string;
   extensionName: string;
   extensionDisplayName?: string;
-  /** Path of the `.js` file; a real path unless discovered with `followSymlinks`. */
+  /** Path of the `.js` file; a real path unless discovered with `followSymlinks`. （.js ファイルのパスです。followSymlinks で検出した場合を除き、実パスを保持します。） */
   scriptPath: string;
   /**
    * From the statically parsed `export const meta`, shortened to
    * {@link MAX_EXTENSION_WORKFLOW_DESCRIPTION_CHARS}; the script never ran.
+   *
+   * 日本語
+   * export const meta を静的に解析して取得し、MAX_EXTENSION_WORKFLOW_DESCRIPTION_CHARS 以内に短縮した値です。スクリプト自体は実行していません。
    */
   description: string;
   /**
@@ -70,12 +84,18 @@ export interface ExtensionWorkflowDefinition {
    * declares none or only whitespace. Its presence is what lists the workflow
    * for the model to start on its own — an author who writes no condition
    * leaves the workflow to the user and to other workflows.
+   *
+   * 日本語
+   * meta.whenToUse を description と同様に短縮した値です。未宣言か空白だけなら値はありません。この値を持つワークフローは、モデルが自動で起動できる一覧に入ります。条件を書かなければ、ユーザーやほかのワークフローからだけ起動できます。
    */
   whenToUse?: string;
   /**
    * {@link computeWorkflowScriptDigest} of the script as discovered. Install
    * consent compares it, so an update that only changes a script's code
    * still asks.
+   *
+   * 日本語
+   * 検出したスクリプトを computeWorkflowScriptDigest でハッシュ化した値です。インストールの同意確認で比較するため、更新によってコードだけが変わっても確認が必要です。
    */
   contentDigest: string;
 }
@@ -87,13 +107,16 @@ export interface LoadExtensionWorkflowsOptions {
    * with the file it points to. Only install consent sets this, so the prompt
    * lists what the installed extension will load. Runtime discovery never
    * does — it reads the tree that actually loads, where links are refused.
+   *
+   * 日本語
+   * インストール時のコピーと同じようにファイルツリーを評価します。コピーで各リンクを参照先のファイルに置き換えるため、リンクをたどり、記述された表記のパスで対象範囲内か確認します。この指定を使うのはインストールの同意確認だけで、インストール後に読み込む対象を表示できます。実行時は実際に読み込むツリーを調べ、リンクを拒否します。
    */
   followSymlinks?: boolean;
 }
 
 interface WorkflowCandidate {
   candidate: string;
-  /** Declared in the manifest (warn when missing) vs. the default directory. */
+  /** Declared in the manifest (warn when missing) vs. the default directory. （マニフェストが宣言したパスか、既定ディレクトリかを表します。宣言したパスがなければ警告します。） */
   explicit: boolean;
 }
 
@@ -107,6 +130,10 @@ interface DiscoveryContext {
 /**
  * Discover the workflow scripts an extension ships.
  *
+ *
+ * 日本語
+ * 拡張機能に同梱されたワークフロースクリプトを検出します。
+ * extensionRoot は拡張機能の有効なディレクトリです。リンクした拡張機能の場合はソースのディレクトリを指します。owner はマニフェストの name（安定した ID）と、任意の表示名です。declared はマニフェストの workflows です。undefined または null なら既定の workflows/ を調べ、文字列または文字列の配列なら明示されたディレクトリと .js ファイルだけを調べます。
  * @param extensionRoot The extension's effective directory (a linked
  *   extension's source directory).
  * @param owner The extension's manifest `name` (its stable id) and optional
@@ -154,6 +181,10 @@ export async function loadExtensionWorkflows(
   for (const candidate of candidates) {
     // Isolated per declared path: one unreadable directory must not drop the
     // paths declared after it.
+    //
+    // 日本語
+    // 宣言されたパスごとに処理を分けます。一つのディレクトリを読めなくても、
+    // その後に宣言したパスの検出は続けます。
     try {
       await collectCandidate(candidate, context);
     } catch (error) {
@@ -203,6 +234,10 @@ function declaredWorkflowCandidates(
     candidates.push({
       // `${extensionPath}` substitution makes a declared path absolute, so an
       // absolute path is accepted here; containment is checked below.
+      //
+      // 日本語
+      // ${extensionPath} の置換で絶対パスになる指定もあるため、
+      // ここでは絶対パスを受け付け、対象範囲内かどうかは後続で確認します。
       candidate: path.isAbsolute(entry)
         ? entry
         : path.resolve(extensionRoot, entry),
@@ -340,7 +375,7 @@ async function collectFile(
   });
 }
 
-/** Shortens by code point, so a surrogate pair is never split. */
+/** Shortens by code point, so a surrogate pair is never split. （コードポイント単位で短縮し、サロゲートペアを途中で分割しません。） */
 function clampMetaText(text: string): string {
   const chars = Array.from(text);
   return chars.length > MAX_EXTENSION_WORKFLOW_DESCRIPTION_CHARS

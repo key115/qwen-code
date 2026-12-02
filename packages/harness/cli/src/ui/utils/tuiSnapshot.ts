@@ -24,9 +24,13 @@ const MAX_TOOL_ITEMS = 12;
 
 export interface BuildTuiTextSnapshotParams {
   /** Invoking session; model display names come from its model snapshot. */
+  // 呼び出し元のセッション。
+  // モデルの表示名はそのセッションのモデルのスナップショットから取得する。
   config: Config;
   uiState: UIState;
   /** Streaming pending items; they no longer live on UIState. */
+  // ストリーミング中の保留項目。
+  // 現在は UIState の外で管理する。
   pendingHistory?: PendingHistoryValue;
   now?: Date;
 }

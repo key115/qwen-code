@@ -30,6 +30,7 @@ class ChildResultRelayStoreMySqlIT extends ChildResultRelayStoreTest {
         @Override
         public int getOrder() {
             // After-class listeners run in reverse order: stop Spring before dropping its database.
+            // クラス終了後のリスナーは逆順で実行される。データベースを削除する前に Spring を停止する。
             return DirtiesContextTestExecutionListener.ORDER - 1;
         }
 

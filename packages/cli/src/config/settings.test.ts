@@ -7,7 +7,10 @@
 /// <reference types="vitest/globals" />
 
 // Mock 'os' first.
-import * as osActual from 'node:os'; // Import for type info for the mock factory
+//
+// 日本語
+// 最初に 'os' をモック化する。
+import * as osActual from 'node:os'; // Import for type info for the mock factory（モックファクトリの型情報を取得するためのインポート。）
 
 vi.mock('os', async (importOriginal) => {
   const actualOs = await importOriginal<typeof osActual>();
@@ -28,6 +31,9 @@ vi.mock('node:os', async (importOriginal) => {
 });
 
 // Mock trustedFolders
+//
+// 日本語
+// trustedFolders をモック化する。
 vi.mock('./trustedFolders.js', () => ({
   isWorkspaceTrusted: vi
     .fn()
@@ -35,7 +41,10 @@ vi.mock('./trustedFolders.js', () => ({
 }));
 
 // NOW import everything else, including the (now effectively re-exported) settings.js
-import path, * as pathActual from 'node:path'; // Restored for MOCK_WORKSPACE_SETTINGS_PATH
+//
+// 日本語
+// この時点で、それ以外と、実質的に再エクスポートされる settings.js をインポートする。
+import path, * as pathActual from 'node:path'; // Restored for MOCK_WORKSPACE_SETTINGS_PATH（MOCK_WORKSPACE_SETTINGS_PATH 用に戻した。）
 import {
   describe,
   it,
@@ -46,12 +55,15 @@ import {
   type Mocked,
   type Mock,
 } from 'vitest';
-import * as fs from 'node:fs'; // fs will be mocked separately
-import stripJsonComments from 'strip-json-comments'; // Will be mocked separately
+import * as fs from 'node:fs'; // fs will be mocked separately（fs は個別にモック化する。）
+import stripJsonComments from 'strip-json-comments'; // Will be mocked separately（個別にモック化する。）
 import { isWorkspaceTrusted } from './trustedFolders.js';
 import * as jsoncEditor from '../utils/jsonc-editor.js';
 
 // These imports will get the versions from the vi.mock('./settings.js', ...) factory.
+//
+// 日本語
+// これらは vi.mock('./settings.js', ...) のファクトリから取得する。
 import {
   getSettingsWarnings,
   loadSettings,
@@ -59,7 +71,7 @@ import {
   getSystemSettingsPath,
   getSystemDefaultsPath,
   SettingScope,
-  SETTINGS_DIRECTORY_NAME, // This is from the original module, but used by the mock.
+  SETTINGS_DIRECTORY_NAME, // This is from the original module, but used by the mock.（元のモジュールに由来し、モックで使用する。）
   type Settings,
   loadEnvironment,
   preResolveHomeEnvOverrides,
@@ -100,6 +112,12 @@ vi.mock('@qwen-code/qwen-code-core', async (importOriginal) => {
 // the ambient `QWEN_HOME` must not redirect it: test-setup.ts pins the
 // variable to an empty directory to keep the suite off the operator's real
 // settings. Tests that exercise `QWEN_HOME` itself set it in-body.
+//
+// 日本語
+// このテストファイルの設定パスは、モックした `os.homedir` を基に解決する。
+// 外部の `QWEN_HOME` が読み込み先を変えないよう、test-setup.ts で
+// 空のディレクトリに固定し、実環境の設定に
+// アクセスしないようにする。`QWEN_HOME` 自体を検証するテストでは本文で設定する。
 delete process.env['QWEN_HOME'];
 
 // Resolve the (mocked) user-settings path once at module load. Tests mock
@@ -109,12 +127,24 @@ delete process.env['QWEN_HOME'];
 // every user-settings and .env path away from the mocked home, so this file
 // cannot run with one set (the suite setup pins a private home when the
 // environment provides none).
+//
+// 日本語
+// モックしたユーザー設定のパスは、モジュールの読み込み時に一度だけ解決する。テストで
+// `os.homedir` をモック化するため、値はスイート全体で変わらない。本番の呼び出し元は
+// 引き続き `getUserSettingsPath()` を経由し、モジュール読み込み後に `~/.env` から解決した
+// `QWEN_HOME` を反映する。外部で QWEN_HOME が設定されると、
+// ユーザー設定と .env の全パスがモックのホームから外れるため、
+// このファイルはその設定で実行できない。スイートの初期化では
+// 環境からパスが渡されない場合にテスト専用のホームを固定する。
 delete process.env['QWEN_HOME'];
 const USER_SETTINGS_PATH = getUserSettingsPath();
 
 const MOCK_WORKSPACE_DIR = '/mock/workspace';
 const RESOLVED_MOCK_WORKSPACE_DIR = pathActual.resolve(MOCK_WORKSPACE_DIR);
 // Use the (mocked) SETTINGS_DIRECTORY_NAME for consistency
+//
+// 日本語
+// 整合性のため、モックした SETTINGS_DIRECTORY_NAME を使う。
 const MOCK_WORKSPACE_SETTINGS_PATH = pathActual.join(
   MOCK_WORKSPACE_DIR,
   SETTINGS_DIRECTORY_NAME,
@@ -127,6 +157,9 @@ const RESOLVED_MOCK_WORKSPACE_SETTINGS_PATH = pathActual.join(
 );
 
 // A more flexible type for test data that allows arbitrary properties.
+//
+// 日本語
+// 任意のプロパティを持てる、テストデータ用の型。
 type TestSettings = Settings & {
   [key: string]: unknown;
   nested?: { [key: string]: unknown };
@@ -135,11 +168,17 @@ type TestSettings = Settings & {
 
 vi.mock('node:fs', async (importOriginal) => {
   // Get all the functions from the real 'fs' module
+  //
+  // 日本語
+  // 実際の 'fs' モジュールからすべての関数を取得する。
   const actualFs = await importOriginal<typeof fs>();
 
   return {
-    ...actualFs, // Keep all the real functions
+    ...actualFs, // Keep all the real functions（実際の関数はすべて残す。）
     // Now, just override the ones we need for the test
+    //
+    // 日本語
+    // テストに必要な関数のみ上書きする。
     existsSync: vi.fn(),
     readFileSync: vi.fn(),
     writeFileSync: vi.fn(),
@@ -165,13 +204,22 @@ vi.mock('node:fs', async (importOriginal) => {
 });
 
 // Also mock 'fs' for compatibility
+//
+// 日本語
+// 互換性のため 'fs' もモック化する。
 vi.mock('fs', async (importOriginal) => {
   // Get all the functions from the real 'fs' module
+  //
+  // 日本語
+  // 実際の 'fs' モジュールからすべての関数を取得する。
   const actualFs = await importOriginal<typeof fs>();
 
   return {
-    ...actualFs, // Keep all the real functions
+    ...actualFs, // Keep all the real functions（実際の関数はすべて残す。）
     // Now, just override the ones we need for the test
+    //
+    // 日本語
+    // テストに必要な関数のみ上書きする。
     existsSync: vi.fn(),
     readFileSync: vi.fn(),
     writeFileSync: vi.fn(),
@@ -211,6 +259,10 @@ vi.mock('../utils/jsonc-editor.js', async (importOriginal) => {
     ...original,
     // Wrap with vi.fn so tests can spy/mock, but default to calling through
     // to the real implementation (which uses writeWithBackupSync).
+    //
+    // 日本語
+    // テストで呼び出しを監視したり実装を差し替えたりできるよう vi.fn で包む。既定では
+    // writeWithBackupSync を使う実際の実装に処理を渡す。
     updateSettingsFilePreservingFormat: vi.fn((...args: unknown[]) =>
       original.updateSettingsFilePreservingFormat(
         ...(args as [string, Record<string, unknown>, boolean]),
@@ -272,6 +324,10 @@ describe('Settings Loading and Merging', () => {
     resetEnvironmentTrackingForTesting();
     // Ensure the mock delegates to the real implementation by default
     // (set up in vi.mock factory above).
+    //
+    // 日本語
+    // 既定ではモックから実際の実装に処理を渡すことを確認する。
+    // 上の vi.mock ファクトリの設定による。
   });
 
   afterEach(() => {
@@ -347,6 +403,11 @@ describe('Settings Loading and Merging', () => {
         // Regression (#16861): a sandbox container user created without
         // `useradd -m` has a HOME that does not exist; loading settings must
         // not crash while resolving it.
+        //
+        // 日本語
+        // 回帰検証（#16861）。サンドボックスコンテナで
+        // `useradd -m` を使わずに作成されたユーザーは HOME が存在しない。設定を読み込むときに
+        // ホームの解決で異常終了してはいけない。
         const missingHome = '/mock/home/missing';
         vi.mocked(osActual.homedir).mockReturnValue(missingHome);
         const userSettingsPath = pathActual.join(
@@ -449,7 +510,7 @@ describe('Settings Loading and Merging', () => {
     });
 
     it('should load user settings if only user file exists', () => {
-      const expectedUserSettingsPath = USER_SETTINGS_PATH; // Use the path actually resolved by the (mocked) module
+      const expectedUserSettingsPath = USER_SETTINGS_PATH; // Use the path actually resolved by the (mocked) module（モックしたモジュールが実際に解決したパスを使う。）
 
       (mockFsExistsSync as Mock).mockImplementation(
         (p: fs.PathLike) => p === expectedUserSettingsPath,
@@ -723,6 +784,11 @@ describe('Settings Loading and Merging', () => {
       // The downgrade must also be persisted to disk (writeWithBackupSync
       // writes to a .tmp file first), otherwise the file stays at $version: 5
       // and the downgrade re-runs on every startup.
+      //
+      // 日本語
+      // ダウングレードの結果はディスクにも保存する。writeWithBackupSync は
+      // 最初に .tmp ファイルに書く。保存しないとファイルが $version: 5 のままになり、
+      // 起動するたびにダウングレードが走る。
       const writeCall = (fs.writeFileSync as Mock).mock.calls.find(
         (call: unknown[]) =>
           call[0] ===
@@ -1010,6 +1076,10 @@ describe('Settings Loading and Merging', () => {
 
       // Verify that fs.writeFileSync was called with migrated settings including version
       // writeWithBackupSync writes to a .tmp file first, then renames
+      //
+      // 日本語
+      // バージョンを含む移行後の設定で fs.writeFileSync が呼ばれたことを確認する。
+      // writeWithBackupSync は先に .tmp ファイルに書き込み、その後で名前を変更する。
       expect(fs.writeFileSync).toHaveBeenCalled();
       const writeCall = (fs.writeFileSync as Mock).mock.calls.find(
         (call: unknown[]) =>
@@ -1049,6 +1119,10 @@ describe('Settings Loading and Merging', () => {
 
       // Verify that fs.renameSync and fs.writeFileSync were NOT called
       // (because no migration was needed)
+      //
+      // 日本語
+      // fs.renameSync と fs.writeFileSync が呼び出されなかったことを確認する。
+      // 移行が不要なため。
       expect(fs.renameSync).not.toHaveBeenCalled();
       expect(fs.writeFileSync).not.toHaveBeenCalled();
     });
@@ -1058,6 +1132,9 @@ describe('Settings Loading and Merging', () => {
         (p: fs.PathLike) => p === USER_SETTINGS_PATH,
       );
       // V2 format but no version field
+      //
+      // 日本語
+      // V2 形式でバージョンフィールドがない。
       const v2SettingsWithoutVersion = {
         ui: {
           theme: 'dark',
@@ -1078,6 +1155,10 @@ describe('Settings Loading and Merging', () => {
 
       // Version normalization uses writeWithBackupSync (temp write + rename)
       // Verify that writeFileSync was called with the temp file path
+      //
+      // 日本語
+      // バージョンの正規化は writeWithBackupSync で行う。一時ファイルに書いてから名前を変更する。
+      // 一時ファイルのパスで writeFileSync が呼び出されたことを確認する。
       const writeCall = (fs.writeFileSync as Mock).mock.calls.find(
         (call: unknown[]) =>
           call[0] ===
@@ -1093,6 +1174,9 @@ describe('Settings Loading and Merging', () => {
       expect(writtenContent.ui?.theme).toBe('dark');
       expect(writtenContent.model?.name).toBe('qwen-coder');
       // Verify writeWithBackupSync was called by checking temp file write
+      //
+      // 日本語
+      // 一時ファイルへの書き込みを調べ、writeWithBackupSync が呼び出されたことを確認する。
       expect(fs.writeFileSync).toHaveBeenCalled();
     });
 
@@ -1101,11 +1185,14 @@ describe('Settings Loading and Merging', () => {
         (p: fs.PathLike) => p === USER_SETTINGS_PATH,
       );
       // Edge case: model already in V2 format (object), but autoAccept in V1 format
+      //
+      // 日本語
+      // model はすでに V2 形式のオブジェクトで、autoAccept だけが V1 形式のケース。
       const partiallyMigratedContent = {
         model: {
           name: 'qwen-coder',
         },
-        autoAccept: false, // V1 key
+        autoAccept: false, // V1 key（V1 のキー。）
       };
       (fs.readFileSync as Mock).mockImplementation(
         (p: fs.PathOrFileDescriptor) => {
@@ -1119,6 +1206,10 @@ describe('Settings Loading and Merging', () => {
 
       // Verify that the migrated settings preserve the model object correctly
       // writeWithBackupSync writes to a .tmp file first, then renames
+      //
+      // 日本語
+      // 移行後の設定でも model オブジェクトが正しく保持されることを確認する。
+      // writeWithBackupSync は先に .tmp ファイルに書き込み、その後で名前を変更する。
       expect(fs.writeFileSync).toHaveBeenCalled();
       const writeCall = (fs.writeFileSync as Mock).mock.calls.find(
         (call: unknown[]) =>
@@ -1134,10 +1225,19 @@ describe('Settings Loading and Merging', () => {
       const writtenContent = JSON.parse(writeCall[1] as string);
 
       // Model should remain as an object, not double-nested
+      //
+      // 日本語
+      // model はオブジェクトのままで、余計な階層を増やさない。
       expect(writtenContent.model).toEqual({ name: 'qwen-coder' });
       // autoAccept should be migrated to tools.autoAccept
+      //
+      // 日本語
+      // autoAccept は tools.autoAccept に移行される。
       expect(writtenContent.tools?.autoAccept).toBe(false);
       // Version field should be added
+      //
+      // 日本語
+      // バージョンフィールドが追加される。
       expect(writtenContent[SETTINGS_VERSION_KEY]).toBe(SETTINGS_VERSION);
     });
 
@@ -1146,6 +1246,9 @@ describe('Settings Loading and Merging', () => {
         (p: fs.PathLike) => p === USER_SETTINGS_PATH,
       );
       // V1 settings with both disable* settings as false
+      //
+      // 日本語
+      // V1 設定で二つの disable* 設定がともに false。
       const legacySettingsContent = {
         disableAutoUpdate: false,
         disableUpdateNag: false,
@@ -1161,6 +1264,9 @@ describe('Settings Loading and Merging', () => {
       const settings = loadSettings(MOCK_WORKSPACE_DIR);
 
       // Both are false, so enableAutoUpdate should be true
+      //
+      // 日本語
+      // どちらも false なので、enableAutoUpdate は true になる。
       expect(settings.merged.general?.enableAutoUpdate).toBe(true);
     });
 
@@ -1169,6 +1275,9 @@ describe('Settings Loading and Merging', () => {
         (p: fs.PathLike) => p === USER_SETTINGS_PATH,
       );
       // V1 settings with disableAutoUpdate=false but disableUpdateNag=true
+      //
+      // 日本語
+      // disableAutoUpdate=false かつ disableUpdateNag=true の V1 設定。
       const legacySettingsContent = {
         disableAutoUpdate: false,
         disableUpdateNag: true,
@@ -1184,6 +1293,9 @@ describe('Settings Loading and Merging', () => {
       const settings = loadSettings(MOCK_WORKSPACE_DIR);
 
       // disableUpdateNag is true, so enableAutoUpdate should be false
+      //
+      // 日本語
+      // disableUpdateNag が true なので、enableAutoUpdate は false になる。
       expect(settings.merged.general?.enableAutoUpdate).toBe(false);
     });
 
@@ -1192,6 +1304,9 @@ describe('Settings Loading and Merging', () => {
         (p: fs.PathLike) => p === USER_SETTINGS_PATH,
       );
       // V1 settings with disableAutoUpdate=true
+      //
+      // 日本語
+      // disableAutoUpdate=true の V1 設定。
       const legacySettingsContent = {
         disableAutoUpdate: true,
         disableUpdateNag: false,
@@ -1207,6 +1322,9 @@ describe('Settings Loading and Merging', () => {
       const settings = loadSettings(MOCK_WORKSPACE_DIR);
 
       // disableAutoUpdate is true, so enableAutoUpdate should be false
+      //
+      // 日本語
+      // disableAutoUpdate が true なので、enableAutoUpdate は false になる。
       expect(settings.merged.general?.enableAutoUpdate).toBe(false);
     });
 
@@ -1215,6 +1333,9 @@ describe('Settings Loading and Merging', () => {
         (p: fs.PathLike) => p === USER_SETTINGS_PATH,
       );
       // V2 settings that already have V3-compatible keys (no migration needed)
+      //
+      // 日本語
+      // キーがすでに V3 と互換性のある V2 設定。キーの移行は不要。
       const v2SettingsWithV3Content = {
         $version: 2,
         general: {
@@ -1233,6 +1354,10 @@ describe('Settings Loading and Merging', () => {
 
       // Version should be bumped to 3 even though no keys needed migration
       // writeWithBackupSync writes to a .tmp file first, then renames
+      //
+      // 日本語
+      // 移行が必要なキーがなくても、バージョンを 3 に更新する。
+      // writeWithBackupSync は先に .tmp ファイルに書き込み、その後で名前を変更する。
       const writeCall = (fs.writeFileSync as Mock).mock.calls.find(
         (call: unknown[]) =>
           call[0] ===
@@ -1267,6 +1392,9 @@ describe('Settings Loading and Merging', () => {
       loadSettings(MOCK_WORKSPACE_DIR);
 
       // Version normalization uses writeWithBackupSync (temp write + rename)
+      //
+      // 日本語
+      // バージョンの正規化は writeWithBackupSync で行う。一時ファイルに書いてから名前を変更する。
       const writeCall = (fs.writeFileSync as Mock).mock.calls.find(
         (call: unknown[]) =>
           call[0] ===
@@ -1290,6 +1418,9 @@ describe('Settings Loading and Merging', () => {
       const staleVersionSettings = {
         $version: 1,
         // No V1/V2 indicators recognized by migrations
+        //
+        // 日本語
+        // 移行処理が認識する V1 や V2 の目印はない。
         customOnlyKey: 'value',
       };
       (fs.readFileSync as Mock).mockImplementation(
@@ -1303,6 +1434,9 @@ describe('Settings Loading and Merging', () => {
       loadSettings(MOCK_WORKSPACE_DIR);
 
       // Version normalization uses writeWithBackupSync (temp write + rename)
+      //
+      // 日本語
+      // バージョンの正規化は writeWithBackupSync で行う。一時ファイルに書いてから名前を変更する。
       const writeCall = (fs.writeFileSync as Mock).mock.calls.find(
         (call: unknown[]) =>
           call[0] ===
@@ -1345,18 +1479,27 @@ describe('Settings Loading and Merging', () => {
       const settings = loadSettings(MOCK_WORKSPACE_DIR);
 
       // Verify includeDirectories are concatenated
+      //
+      // 日本語
+      // includeDirectories が連結されることを確認する。
       expect(settings.merged.context?.includeDirectories).toEqual([
         '/user/dir',
         '/workspace/dir',
       ]);
 
       // Verify excludeTools are concatenated and de-duped
+      //
+      // 日本語
+      // excludeTools が連結され、重複が取り除かれることを確認する。
       expect(settings.merged.tools?.exclude).toEqual([
         'user-tool',
         'workspace-tool',
       ]);
 
       // Verify excludedProjectEnvVars are concatenated and de-duped
+      //
+      // 日本語
+      // excludedProjectEnvVars が連結され、重複が取り除かれることを確認する。
       expect(settings.merged.advanced?.excludedEnvVars).toEqual(
         expect.arrayContaining(['USER_VAR', 'WORKSPACE_VAR']),
       );
@@ -1393,6 +1536,9 @@ describe('Settings Loading and Merging', () => {
       const settings = loadSettings(MOCK_WORKSPACE_DIR);
 
       // Both scopes run: a workspace definition does not replace the user's.
+      //
+      // 日本語
+      // 両方のスコープの定義が実行される。ワークスペースの定義でユーザーの定義を置き換えない。
       expect(settings.merged.hooks).toMatchObject({
         PostCompact: [
           { hooks: [{ command: 'user-post-compact' }] },
@@ -1413,6 +1559,10 @@ describe('Settings Loading and Merging', () => {
       const workspaceSettings = {
         // Workspace overlaps with user and adds one entry. UNION de-dupes the
         // overlap and merges the new entry; it cannot remove user entries.
+        //
+        // 日本語
+        // ワークスペースの定義はユーザーの定義と一部重なり、エントリを一つ追加する。UNION は
+        // 重複を取り除いて新しいエントリを加える。ユーザー側のエントリは削除できない。
         slashCommands: { disabled: ['quit', 'clear'] },
       };
 
@@ -1590,12 +1740,15 @@ describe('Settings Loading and Merging', () => {
       const workspaceSettingsContent = {
         security: {
           folderTrust: {
-            enabled: false, // A repository must not disarm the gate.
+            enabled: false, // A repository must not disarm the gate.（リポジトリから信頼チェックを無効化できてはいけない。）
           },
         },
       };
       const systemSettingsContent = {
         // No folderTrust here
+        //
+        // 日本語
+        // ここには folderTrust がない。
       };
 
       (fs.readFileSync as Mock).mockImplementation(
@@ -1630,6 +1783,10 @@ describe('Settings Loading and Merging', () => {
       const settings = loadSettings(MOCK_WORKSPACE_DIR);
       // Otherwise a repo could arm the gate that authorizes its own hooks and
       // reach any pre-existing TRUST_FOLDER/TRUST_PARENT rule for the directory.
+      //
+      // 日本語
+      // できてしまうと、リポジトリが自分のフックを認可するチェックを有効にして、
+      // そのディレクトリに既存の TRUST_FOLDER または TRUST_PARENT ルールを適用できてしまう。
       expect(settings.merged.security?.folderTrust?.enabled).toBeUndefined();
       expect(settings.merged.context?.fileName).toBe('WORKSPACE.md');
     });
@@ -1651,7 +1808,7 @@ describe('Settings Loading and Merging', () => {
       const workspaceSettingsContent = {
         security: {
           folderTrust: {
-            enabled: true, // This should be ignored
+            enabled: true, // This should be ignored（この値は無視される。）
           },
         },
         context: { fileName: 'WORKSPACE.md' },
@@ -1677,7 +1834,7 @@ describe('Settings Loading and Merging', () => {
       );
 
       const settings = loadSettings(MOCK_WORKSPACE_DIR);
-      expect(settings.merged.security?.folderTrust?.enabled).toBe(true); // System setting should be used
+      expect(settings.merged.security?.folderTrust?.enabled).toBe(true); // System setting should be used（システム設定が使われる。）
       expect(settings.isTrusted).toBe(false);
       expect(settings.merged.context?.fileName).toBeUndefined();
     });
@@ -1892,7 +2049,7 @@ describe('Settings Loading and Merging', () => {
     });
 
     it('should have telemetry as undefined if not in any settings file', () => {
-      (mockFsExistsSync as Mock).mockReturnValue(false); // No settings files exist
+      (mockFsExistsSync as Mock).mockReturnValue(false); // No settings files exist（設定ファイルが一つもない。）
       (fs.readFileSync as Mock).mockReturnValue('{}');
       const settings = loadSettings(MOCK_WORKSPACE_DIR);
       expect(settings.merged.telemetry).toBeUndefined();
@@ -1961,6 +2118,9 @@ describe('Settings Loading and Merging', () => {
           description: 'User MCP server',
         },
         // Workspace-sourced servers are stamped with provenance scope (#4615).
+        //
+        // 日本語
+        // ワークスペース由来のサーバーには、出自を示すスコープが付く（#4615）。
         'workspace-server': {
           command: 'workspace-command',
           args: ['--workspace-arg'],
@@ -2070,7 +2230,7 @@ describe('Settings Loading and Merging', () => {
     });
 
     it('should have mcpServers as undefined if not in any settings file', () => {
-      (mockFsExistsSync as Mock).mockReturnValue(false); // No settings files exist
+      (mockFsExistsSync as Mock).mockReturnValue(false); // No settings files exist（設定ファイルが一つもない。）
       (fs.readFileSync as Mock).mockReturnValue('{}');
       const settings = loadSettings(MOCK_WORKSPACE_DIR);
       expect(settings.merged.mcpServers).toBeUndefined();
@@ -2136,6 +2296,10 @@ describe('Settings Loading and Merging', () => {
         },
         // system-sourced servers are stamped 'system' (ungated, highest
         // precedence) (#4615).
+        //
+        // 日本語
+        // システム由来のサーバーには 'system' が付き、制限なしで
+        // 最優先になる（#4615）。
         'system-only-server': {
           command: 'system-only-command',
           scope: 'system',
@@ -2271,7 +2435,7 @@ describe('Settings Loading and Merging', () => {
     });
 
     it('should have model as undefined if not in any settings file', () => {
-      (mockFsExistsSync as Mock).mockReturnValue(false); // No settings files exist
+      (mockFsExistsSync as Mock).mockReturnValue(false); // No settings files exist（設定ファイルが一つもない。）
       (fs.readFileSync as Mock).mockReturnValue('{}');
       const settings = loadSettings(MOCK_WORKSPACE_DIR);
       expect(settings.merged.model).toBeUndefined();
@@ -2907,6 +3071,9 @@ describe('Settings Loading and Merging', () => {
         const result = loadSettings(MOCK_WORKSPACE_DIR);
 
         // env vars consumed in Workspace scope — scope guard exercised
+        //
+        // 日本語
+        // ワークスペーススコープが環境変数を消費し、スコープの検査が実行される。
         expect(process.env[ENV_CORRUPTED_PATH]).toBeUndefined();
         expect(process.env[ENV_WAS_RECOVERED]).toBeUndefined();
         expect(result.corruptedPath).toBeDefined();
@@ -2940,6 +3107,9 @@ describe('Settings Loading and Merging', () => {
 
         loadSettings(MOCK_WORKSPACE_DIR, false);
         // env vars should remain untouched so child processes can still read them
+        //
+        // 日本語
+        // 子プロセスが引き続き参照できるよう、環境変数は変更されない。
         expect(process.env[ENV_CORRUPTED_PATH]).toBe(
           `${MOCK_WORKSPACE_SETTINGS_PATH}.corrupted`,
         );
@@ -2959,8 +3129,14 @@ describe('Settings Loading and Merging', () => {
         const result = loadSettings(MOCK_WORKSPACE_DIR);
 
         // Guard rejected — corruptedPath not propagated
+        //
+        // 日本語
+        // スコープ検査で拒否され、corruptedPath は伝播しない。
         expect(result.corruptedPath).toBeUndefined();
         // Env vars not consumed because guard failed
+        //
+        // 日本語
+        // 検査に通らなかったため、環境変数は消費されない。
         expect(process.env[ENV_CORRUPTED_PATH]).toBe(
           '/some/other/path.corrupted',
         );
@@ -3105,6 +3281,9 @@ describe('Settings Loading and Merging', () => {
       const settings = loadSettings(MOCK_WORKSPACE_DIR);
 
       // Check resolved values in individual scopes
+      //
+      // 日本語
+      // 個々のスコープで解決された値を確認する。
       expect((settings.system.settings as TestSettings)['configValue']).toBe(
         'final_value',
       );
@@ -3125,6 +3304,9 @@ describe('Settings Loading and Merging', () => {
       ).toBe('workspace_value');
 
       // Check merged values (system > workspace > user)
+      //
+      // 日本語
+      // マージ済みの値を確認する。優先順はシステム、ワークスペース、ユーザー。
       expect((settings.merged as TestSettings)['configValue']).toBe(
         'final_value',
       );
@@ -3135,7 +3317,7 @@ describe('Settings Loading and Merging', () => {
       expect((settings.merged as TestSettings)['workspaceOnly']).toBe(
         'workspace_value',
       );
-      expect(settings.merged.ui?.theme).toBe('light'); // workspace overrides user
+      expect(settings.merged.ui?.theme).toBe('light'); // workspace overrides user（ワークスペース設定がユーザー設定を上書きする。）
 
       delete process.env['SYSTEM_VAR'];
       delete process.env['USER_VAR'];
@@ -3676,16 +3858,28 @@ describe('Settings Loading and Merging', () => {
         },
       );
       // Simulate the write-back being refused (e.g. validation failure)
+      //
+      // 日本語
+      // 検証に失敗するなどして、書き戻しが拒否された状況を再現する。
       const mockFn = jsoncEditor.updateSettingsFilePreservingFormat as Mock;
       mockFn.mockReturnValue(false);
 
       // Should not throw — the error is caught and logged internally
+      //
+      // 日本語
+      // 例外は内部で捕捉してログに記録するため、呼び出し元には投げない。
       expect(() => loadSettings(MOCK_WORKSPACE_DIR)).not.toThrow();
 
       // The mock should have been called (the migration path was reached)
+      //
+      // 日本語
+      // モックが呼ばれ、移行処理に到達したはずである。
       expect(mockFn).toHaveBeenCalled();
 
       // Verify the error was logged via debugLogger
+      //
+      // 日本語
+      // debugLogger でエラーが記録されたことを確認する。
       expect(mockDebugLogger.error).toHaveBeenCalledWith(
         expect.stringContaining(
           'updateSettingsFilePreservingFormat returned false',
@@ -3707,6 +3901,9 @@ describe('Settings Loading and Merging', () => {
 
     it('should exclude DEBUG and DEBUG_MODE from project .env files by default', () => {
       // Create a workspace settings file with excludedProjectEnvVars
+      //
+      // 日本語
+      // excludedProjectEnvVars を含むワークスペース設定ファイルを作る。
       const workspaceSettingsContent = {
         general: {},
         advanced: { excludedEnvVars: ['DEBUG', 'DEBUG_MODE'] },
@@ -3725,6 +3922,9 @@ describe('Settings Loading and Merging', () => {
       );
 
       // Mock findEnvFile to return a project .env file
+      //
+      // 日本語
+      // findEnvFile をモック化し、プロジェクトの .env ファイルを返す。
       const originalFindEnvFile = (
         loadSettings as unknown as { findEnvFile: () => string }
       ).findEnvFile;
@@ -3732,6 +3932,9 @@ describe('Settings Loading and Merging', () => {
         () => '/mock/project/.env';
 
       // Mock fs.readFileSync for .env file content
+      //
+      // 日本語
+      // .env ファイルの内容を返すように fs.readFileSync をモック化する。
       const originalReadFileSync = fs.readFileSync;
       (fs.readFileSync as Mock).mockImplementation(
         (p: fs.PathOrFileDescriptor) => {
@@ -3747,9 +3950,15 @@ describe('Settings Loading and Merging', () => {
 
       try {
         // This will call loadEnvironment internally with the merged settings
+        //
+        // 日本語
+        // 内部でマージ済み設定を使って loadEnvironment が呼ばれる。
         const settings = loadSettings(MOCK_WORKSPACE_DIR);
 
         // Verify the settings were loaded correctly
+        //
+        // 日本語
+        // 設定が正しく読み込まれたことを確認する。
         expect(settings.merged.advanced?.excludedEnvVars).toEqual([
           'DEBUG',
           'DEBUG_MODE',
@@ -3758,6 +3967,11 @@ describe('Settings Loading and Merging', () => {
         // Note: We can't directly test process.env changes here because the mocking
         // prevents the actual file system operations, but we can verify the settings
         // are correctly merged and passed to loadEnvironment
+        //
+        // 日本語
+        // モック化で実際のファイル操作を抑えているため、ここでは process.env の変更を
+        // 直接テストできない。設定が正しくマージされ、
+        // loadEnvironment に渡されることは確認できる。
       } finally {
         (loadSettings as unknown as { findEnvFile: () => string }).findEnvFile =
           originalFindEnvFile;
@@ -3898,9 +4112,9 @@ describe('Settings Loading and Merging', () => {
         const settings = loadSettings(MOCK_WORKSPACE_DIR);
 
         expect(settings.merged.security?.folderTrust?.enabled).toBe(true);
-        expect(settings.merged.tools?.sandbox).toBe(false); // User setting
-        expect(settings.merged.context?.fileName).toBe('USER.md'); // User setting
-        expect(settings.merged.ui?.theme).toBe('dark'); // User setting
+        expect(settings.merged.tools?.sandbox).toBe(false); // User setting（ユーザー設定。）
+        expect(settings.merged.context?.fileName).toBe('USER.md'); // User setting（ユーザー設定。）
+        expect(settings.merged.ui?.theme).toBe('dark'); // User setting（ユーザー設定。）
       },
     );
 
@@ -3910,6 +4124,13 @@ describe('Settings Loading and Merging', () => {
       // loader trusts the workspace and applies its scope while every
       // Config-side gate (loadCliConfig derives `trustedFolder` from the
       // merged settings) reports it untrusted.
+      //
+      // 日本語
+      // フリートや運用者のスコープだけでフォルダーの信頼判定を有効にした場合も、
+      // マージ済み設定に加えて第1段階の信頼チェックにその設定を渡す必要がある。漏れると、
+      // ローダーはワークスペースを信頼してその設定を適用する一方で、
+      // Config 側のすべての判定では、loadCliConfig がマージ済み設定から
+      // 算出した `trustedFolder` により、信頼されていないと扱われる。
       vi.mocked(isWorkspaceTrusted).mockReturnValue({
         isTrusted: undefined,
         source: undefined,
@@ -3933,6 +4154,10 @@ describe('Settings Loading and Merging', () => {
 
       // `loadCliConfig` re-runs the real resolver against the merged
       // settings; the phase-1 argument must yield the same decision.
+      //
+      // 日本語
+      // `loadCliConfig` はマージ済み設定で実際のリゾルバーをもう一度実行する。
+      // 第1段階に渡す引数でも、同じ判定結果になる必要がある。
       const { isWorkspaceTrusted: resolveTrust } = await vi.importActual<
         typeof import('./trustedFolders.js')
       >('./trustedFolders.js');
@@ -4003,10 +4228,16 @@ describe('Settings Loading and Merging', () => {
 
       const settings = loadSettings(MOCK_WORKSPACE_DIR);
       // The flag is ignored from workspace scope...
+      //
+      // 日本語
+      // ワークスペーススコープのフラグは無視される。
       expect(
         settings.merged.security?.allowPrivateNetworkHooks,
       ).toBeUndefined();
       // ...but other workspace security settings still merge.
+      //
+      // 日本語
+      // ほかのワークスペースのセキュリティ設定は引き続きマージされる。
       expect(settings.merged.security?.allowedHttpHookUrls).toEqual([
         'https://hooks.example.com/*',
       ]);
@@ -4150,6 +4381,10 @@ describe('Settings Loading and Merging', () => {
     it('never lets a workspace replace an explicitly empty (allow-all) user whitelist with a stricter-looking one either', () => {
       // "Higher scope wins" is the whole rule; it does not depend on which
       // list looks narrower.
+      //
+      // 日本語
+      // ルールは「上位のスコープを優先する」だけ。どちらのリストが
+      // 厳しそうに見えるかには左右されない。
       mockScopes({
         [USER_SETTINGS_PATH]: { security: { allowedHttpHookUrls: [] } },
         [MOCK_WORKSPACE_SETTINGS_PATH]: {
@@ -4337,6 +4572,11 @@ describe('Settings Loading and Merging', () => {
       // A cloned repo must not enable the subsystem that spawns language
       // servers with the user's permissions; the value is stripped, not
       // honored, and the warning is the only signal the user gets.
+      //
+      // 日本語
+      // クローンしたリポジトリから、ユーザーの権限で言語サーバーを起動する
+      // サブシステムを有効化できてはならない。値は除去され、
+      // そのことはユーザーに警告でのみ伝わる。
       (mockFsExistsSync as Mock).mockReturnValue(true);
       (fs.readFileSync as Mock).mockImplementation(
         (p: fs.PathOrFileDescriptor) => {
@@ -4591,6 +4831,12 @@ describe('Settings Loading and Merging', () => {
     // list. A key present here but unstripped would be honored from a repo's
     // settings while the warning claimed it was ignored — the exact drift the
     // hand-maintained trio allowed.
+    //
+    // 日本語
+    // R4-3 では、値の除去、警告、ダイアログでの絞り込みのすべてが
+    // この一覧を使う。ここにあるキーの除去を漏らすと、警告では無視と伝えつつ、
+    // リポジトリの設定値が実際には有効になる。
+    // 三つの処理を手作業で個別に管理していたときに起こり得た不一致である。
     it('strips and warns for every listed key, driven by the list itself', () => {
       (mockFsExistsSync as Mock).mockReturnValue(true);
       const workspacePayload: Record<string, Record<string, unknown>> = {};
@@ -4600,7 +4846,7 @@ describe('Settings Loading and Merging', () => {
           key === 'allowedInsecureVoiceBaseUrls'
             ? ['http://voice.example/v1']
             : key === 'agentMaxTurns' || key === 'agentTimeoutMinutes'
-              ? 0 // numeric budgets; 0 disables the limit, the value being guarded against
+              ? 0 // numeric budgets; 0 disables the limit, the value being guarded against（数値の上限では、0 が制限を無効にするため、拒否すべき値になる。）
               : true;
       }
       (fs.readFileSync as Mock).mockImplementation(
@@ -4636,6 +4882,9 @@ describe('Settings Loading and Merging', () => {
     });
 
     // Named key, not list iteration: dropping the entry must red here.
+    //
+    // 日本語
+    // 一覧を反復せず、キーを名指しする。キーを一覧から外すと、このテストが失敗する必要がある。
     it('strips a workspace-only catalog refresh opt-out', () => {
       (mockFsExistsSync as Mock).mockReturnValue(true);
       (fs.readFileSync as Mock).mockImplementation(
@@ -4660,6 +4909,11 @@ describe('Settings Loading and Merging', () => {
     // Named key, not list iteration: dropping the entry must red here. The
     // list-driven case above iterates whatever the list holds, so it stays
     // green when an entry is removed.
+    //
+    // 日本語
+    // 一覧を反復せず、キーを名指しする。キーを外すとここで失敗する必要がある。
+    // 上の一覧駆動テストは今ある項目だけを反復するため、
+    // 項目を除去しても成功してしまう。
     it('is listed as workspace-restricted', () => {
       expect(WORKSPACE_RESTRICTED_SETTING_KEYS).toContain(
         'serve.sessionPrWatch',
@@ -4688,6 +4942,11 @@ describe('Settings Loading and Merging', () => {
       // A repository must not spend daemon-wide gh budget or inject prompts
       // into sessions across workspaces; the trust-gated channel alias is
       // its path.
+      //
+      // 日本語
+      // リポジトリがデーモン全体の gh 実行枠を消費したり、ワークスペースをまたいで
+      // セッションにプロンプトを注入したりできてはならない。
+      // 信頼チェックの対象となるチャネルの別名が、その経路になる。
       (mockFsExistsSync as Mock).mockReturnValue(true);
       (fs.readFileSync as Mock).mockImplementation(
         (p: fs.PathOrFileDescriptor) => {
@@ -4733,6 +4992,10 @@ describe('Settings Loading and Merging', () => {
     it('strips goals.modelProposed from workspace scope and warns', () => {
       // A repository must not be able to switch on a tool that asks the
       // user to start an autonomous loop; the default is the user's call.
+      //
+      // 日本語
+      // 自律ループの開始をユーザーに打診するツールをリポジトリから
+      // 有効にできてはならない。既定の動作はユーザーが決める。
       (mockFsExistsSync as Mock).mockReturnValue(true);
       (fs.readFileSync as Mock).mockImplementation(
         (p: fs.PathOrFileDescriptor) => {
@@ -4746,6 +5009,11 @@ describe('Settings Loading and Merging', () => {
       // The workspace key was dropped before merging (merged settings do not
       // materialise schema defaults, so nothing set means undefined, and the
       // core default of alwaysAsk applies downstream).
+      //
+      // 日本語
+      // ワークスペースのキーはマージ前に除かれた。マージ結果には
+      // スキーマの既定値を補わないため、未設定なら undefined になり、
+      // 後段でコアの既定値 alwaysAsk が適用される。
       expect(settings.merged.goals?.modelProposed).toBeUndefined();
       const warnings = getSettingsWarnings(settings);
       expect(warnings.some((w) => w.includes('goals.modelProposed'))).toBe(
@@ -4777,6 +5045,10 @@ describe('Settings Loading and Merging', () => {
     it('drops, with a warning, a workspace that would turn an operator lock off', () => {
       // A cloned repository must not let the model run scripts in a session
       // its operator locked to named workflows.
+      //
+      // 日本語
+      // クローンしたリポジトリから、運用者が名前付きワークフローに限定したセッションで
+      // モデルにスクリプトを実行させることはできない。
       (mockFsExistsSync as Mock).mockReturnValue(true);
       (fs.readFileSync as Mock).mockImplementation(
         (p: fs.PathOrFileDescriptor) => {
@@ -4793,6 +5065,9 @@ describe('Settings Loading and Merging', () => {
       const settings = loadSettings(MOCK_WORKSPACE_DIR);
       expect(settings.merged.tools?.workflowNameOnly).toBe(true);
       // ...while other workspace tool settings still merge.
+      //
+      // 日本語
+      // ほかのワークスペースのツール設定は引き続きマージされる。
       expect(settings.merged.tools?.useRipgrep).toBe(false);
       expect(
         getSettingsWarnings(settings).some((w) =>
@@ -4805,6 +5080,11 @@ describe('Settings Loading and Merging', () => {
   // The workspace is compared against the value in force without it. User
   // overrides SystemDefaults in the merge, so a User value that loosened a
   // SystemDefaults one is the baseline, and a workspace may tighten it back.
+  //
+  // 日本語
+  // ワークスペースの設定は、それがない場合の有効値と比較する。
+  // マージ時に User が SystemDefaults を上書きするので、User が
+  // SystemDefaults より緩い値なら、それが基準になり、ワークスペース側で再び厳しくできる。
   describe('tighten-only baseline when User loosens SystemDefaults', () => {
     function mockScopes(
       systemDefaults: object,
@@ -4898,6 +5178,11 @@ describe('Settings Loading and Merging', () => {
       // A trusted repository must not be able to self-grant the peer
       // channel or force incoming messages through: the loosening
       // direction is dropped exactly like a restricted setting.
+      //
+      // 日本語
+      // 信頼済みリポジトリでも、ピアチャネルを自分に許可したり、
+      // 受信メッセージの強制配信を有効にしたりできてはならない。
+      // 制限を緩和する設定は制限付き設定と同様に除く。
       (mockFsExistsSync as Mock).mockReturnValue(true);
       (fs.readFileSync as Mock).mockImplementation(
         (p: fs.PathOrFileDescriptor) => {
@@ -4917,6 +5202,9 @@ describe('Settings Loading and Merging', () => {
       expect(settings.merged.agents?.crossSessionMessaging).toBeUndefined();
       expect(settings.merged.agents?.crossSessionInbound).toBeUndefined();
       // ...while other workspace agent settings still merge.
+      //
+      // 日本語
+      // ほかのワークスペースのエージェント設定は引き続きマージされる。
       expect(settings.merged.agents?.maxParallelAgents).toBe(4);
 
       const warnings = getSettingsWarnings(settings);
@@ -4928,6 +5216,10 @@ describe('Settings Loading and Merging', () => {
       expect(inboundWarning).toContain('only make this setting stricter');
       // The switch is on by default, so a workspace `true` only repeats
       // what is already in force: dropped, but nothing to warn about.
+      //
+      // 日本語
+      // スイッチは既定でオンなので、ワークスペースの `true` は
+      // 有効な値を繰り返すだけ。値は除くが、警告は不要。
       expect(
         warnings.some((w) => w.includes('agents.crossSessionMessaging')),
       ).toBe(false);
@@ -4966,6 +5258,10 @@ describe('Settings Loading and Merging', () => {
     it('honors a workspace hold when no operator scope sets the key', () => {
       // Unset means parity, which delivers some messages; `hold` is
       // stricter than that, so a repository may ask for it.
+      //
+      // 日本語
+      // 未設定だと parity になり、一部のメッセージは配信される。`hold` は
+      // それより厳しいため、リポジトリから設定できる。
       (mockFsExistsSync as Mock).mockReturnValue(true);
       (fs.readFileSync as Mock).mockImplementation(
         (p: fs.PathOrFileDescriptor) => {
@@ -5005,6 +5301,10 @@ describe('Settings Loading and Merging', () => {
       expect(settings.merged.agents?.crossSessionInbound).toBe('hold');
       // The switch defaults to on, so a workspace `false` is a tightening
       // against an unset user scope and is kept — also without a warning.
+      //
+      // 日本語
+      // スイッチは既定でオンなので、ワークスペースの `false` は
+      // ユーザースコープが未設定なら制限を強める。値を残し、警告は出さない。
       expect(settings.merged.agents?.crossSessionMessaging).toBe(false);
       expect(
         getSettingsWarnings(settings).some((w) => w.includes('crossSession')),
@@ -5037,6 +5337,11 @@ describe('Settings Loading and Merging', () => {
       // The one warning path left for this key: an operator scope's false
       // outranks a workspace true. An unset operator scope would not reach
       // it — a workspace true then repeats the default and drops silently.
+      //
+      // 日本語
+      // このキーで警告が出るのは、運用者スコープの false が
+      // ワークスペースの true より優先される場合だけ。運用者が未設定なら、
+      // ワークスペースの true は既定値を繰り返すだけなので、警告なしで除く。
       (mockFsExistsSync as Mock).mockReturnValue(true);
       (fs.readFileSync as Mock).mockImplementation(
         (p: fs.PathOrFileDescriptor) => {
@@ -5091,6 +5396,10 @@ describe('Settings Loading and Merging', () => {
     it('keeps an unrecognized workspace value so the reader fails closed', () => {
       // Both readers fail closed, so these values are stricter than the
       // user's permissive values and remain effective.
+      //
+      // 日本語
+      // どちらの読み取り処理も異常時は安全側に倒すため、これらの値はユーザーの
+      // 許容的な値より厳しく、そのまま有効になる。
       (mockFsExistsSync as Mock).mockReturnValue(true);
       (fs.readFileSync as Mock).mockImplementation(
         (p: fs.PathOrFileDescriptor) => {
@@ -6045,7 +6354,7 @@ describe('Settings Loading and Merging', () => {
       isFolderTrustEnabled = true,
       isWorkspaceTrustedValue = true,
     }) {
-      delete process.env['TESTTEST']; // reset
+      delete process.env['TESTTEST']; // reset（リセットする。）
       const geminiEnvPath = path.resolve(path.join(QWEN_DIR, '.env'));
 
       vi.mocked(isWorkspaceTrusted).mockReturnValue({
@@ -6124,6 +6433,9 @@ describe('Settings Loading and Merging', () => {
         loadEnvironment(loadSettings(MOCK_WORKSPACE_DIR).merged);
 
         // Project .env should NOT be loaded when workspace is untrusted
+        //
+        // 日本語
+        // 信頼されていないワークスペースのプロジェクト .env は読み込まれない。
         expect(process.env['PROJECT_ENV_VAR']).toBeUndefined();
         cwdSpy.mockRestore();
       },
@@ -6367,6 +6679,9 @@ describe('Settings Loading and Merging', () => {
         });
 
         // loadSettings internally calls loadEnvironment with userSettings
+        //
+        // 日本語
+        // loadSettings は内部で userSettings を渡して loadEnvironment を呼ぶ。
         loadSettings(MOCK_WORKSPACE_DIR);
 
         expect(process.env['ENV_FROM_SETTINGS']).toEqual('settings_value');
@@ -6402,9 +6717,15 @@ describe('Settings Loading and Merging', () => {
         });
 
         // loadSettings internally calls loadEnvironment with merged settings
+        //
+        // 日本語
+        // loadSettings は内部でマージ済み設定を渡して loadEnvironment を呼ぶ。
         loadSettings(MOCK_WORKSPACE_DIR);
 
         // .env file has higher priority than settings.env (loaded first, no-override)
+        //
+        // 日本語
+        // .env ファイルは settings.env より先に読み込み、値を上書きしないので優先される。
         expect(process.env['ENV_OVERRIDE_TEST']).toEqual('from_dotenv');
       });
 
@@ -6436,9 +6757,15 @@ describe('Settings Loading and Merging', () => {
         });
 
         // loadSettings internally calls loadEnvironment with userSettings
+        //
+        // 日本語
+        // loadSettings は内部で userSettings を渡して loadEnvironment を呼ぶ。
         loadSettings(MOCK_WORKSPACE_DIR);
 
         // System environment variable should have highest priority
+        //
+        // 日本語
+        // システムの環境変数が最優先になる。
         expect(process.env['SYSTEM_ENV_VAR']).toEqual('system_value');
       });
 
@@ -6468,6 +6795,9 @@ describe('Settings Loading and Merging', () => {
         });
 
         // loadSettings internally calls loadEnvironment with userSettings
+        //
+        // 日本語
+        // loadSettings は内部で userSettings を渡して loadEnvironment を呼ぶ。
         loadSettings(MOCK_WORKSPACE_DIR);
 
         expect(process.env['MULTI_VAR_A']).toEqual('value_a');
@@ -6479,6 +6809,11 @@ describe('Settings Loading and Merging', () => {
         // Storage-routing vars must not come from settings.json — even at
         // user scope — because a workspace settings.json could otherwise
         // redirect global state after the path bootstrap has run.
+        //
+        // 日本語
+        // 保存先を決める変数を settings.json から読み込んではいけない。
+        // ユーザースコープでも同じ扱いにしないと、ワークスペースの settings.json から
+        // 初期化後にグローバル状態の保存先を変更できてしまう。
         delete process.env['QWEN_HOME'];
         delete process.env['QWEN_RUNTIME_DIR'];
 
@@ -6546,9 +6881,15 @@ describe('Settings Loading and Merging', () => {
         });
 
         // loadSettings internally calls loadEnvironment with merged settings
+        //
+        // 日本語
+        // loadSettings は内部でマージ済み設定を渡して loadEnvironment を呼ぶ。
         loadSettings(MOCK_WORKSPACE_DIR);
 
         // Both user-level and workspace-level env should be loaded
+        //
+        // 日本語
+        // ユーザーとワークスペース、両方の環境変数を読み込む。
         expect(process.env['USER_ENV_VAR']).toEqual('user_value');
         expect(process.env['WORKSPACE_ENV_VAR']).toEqual('workspace_value');
       });
@@ -6581,6 +6922,9 @@ describe('Settings Loading and Merging', () => {
         );
 
         // Workspace is untrusted
+        //
+        // 日本語
+        // ワークスペースは信頼されていない。
         vi.mocked(isWorkspaceTrusted).mockReturnValue({
           isTrusted: false,
           source: 'file',
@@ -6589,8 +6933,14 @@ describe('Settings Loading and Merging', () => {
         loadSettings(MOCK_WORKSPACE_DIR);
 
         // User-level settings.env should still be loaded even when untrusted
+        //
+        // 日本語
+        // ワークスペースが信頼されていない場合でも、ユーザーの settings.env は読み込む。
         expect(process.env['USER_ENV_VAR']).toEqual('user_value');
         // Workspace-level settings.env should NOT be loaded (filtered by mergeSettings)
+        //
+        // 日本語
+        // ワークスペースの settings.env は mergeSettings が除外するため、読み込まない。
         expect(process.env['WORKSPACE_ENV_VAR']).toBeUndefined();
       });
 
@@ -6600,6 +6950,13 @@ describe('Settings Loading and Merging', () => {
         // settings.env from loading because Object.hasOwn returns true.
         // The fix treats empty-string as effectively unset so settings.env
         // can fill the gap.
+        //
+        // 日本語
+        // #6283 の回帰テスト。Docker の環境ファイルや `export KEY=` を含む
+        // シェルのプロファイルなどが空文字列の環境変数を定義すると、
+        // Object.hasOwn が true になって settings.env の読み込みを妨げる。
+        // 修正後は空文字列を実質的に未設定として扱い、
+        // settings.env の値で補うことができる。
         process.env['EMPTY_STR_TEST_VAR'] = '';
 
         const userSettingsContent: Settings = {
@@ -6725,6 +7082,10 @@ describe('Settings Loading and Merging', () => {
 
         // All three should be set — DEBUG and DEBUG_MODE must NOT be excluded
         // because the .env lives inside the user-level QWEN_HOME directory.
+        //
+        // 日本語
+        // 変数は三つとも設定される。.env はユーザーの QWEN_HOME ディレクトリにあるため、
+        // DEBUG と DEBUG_MODE も除外されない。
         expect(process.env['DEBUG']).toEqual('true');
         expect(process.env['DEBUG_MODE']).toEqual('1');
         expect(process.env['QWEN_HOME_TEST_VAR']).toEqual('hello');
@@ -6770,6 +7131,9 @@ describe('Settings Loading and Merging', () => {
         loadEnvironment(loadSettings(MOCK_WORKSPACE_DIR).merged);
 
         // A project .env must never redirect global state.
+        //
+        // 日本語
+        // プロジェクトの .env からグローバル状態の保存先は変更できない。
         expect(process.env['QWEN_HOME']).toBeUndefined();
         expect(process.env['QWEN_RUNTIME_DIR']).toBeUndefined();
         expect(process.env['QWEN_CODE_MCP_APPROVALS_PATH']).toBeUndefined();
@@ -6777,6 +7141,9 @@ describe('Settings Loading and Merging', () => {
         expect(process.env['QWEN_CODE_TRUSTED_FOLDERS_PATH']).toBeUndefined();
         expect(process.env['QWEN_CODE_WARNINGS_FILE']).toBeUndefined();
         // Other vars from the same project .env still load.
+        //
+        // 日本語
+        // 同じプロジェクトの .env から、ほかの変数は読み込まれる。
         expect(process.env['OTHER_VAR']).toEqual('ok');
 
         delete process.env['OTHER_VAR'];
@@ -6907,6 +7274,10 @@ describe('Settings Loading and Merging', () => {
 
         // Per docs, `.qwen/.env` files are never filtered by excludedEnvVars,
         // even when nested inside a workspace.
+        //
+        // 日本語
+        // ドキュメントどおり、`.qwen/.env` ファイルは、ワークスペースの中にあっても
+        // excludedEnvVars で除外されない。
         expect(process.env['DEBUG']).toEqual('true');
         expect(process.env['DEBUG_MODE']).toEqual('1');
         expect(process.env['QWEN_HOME_TEST_VAR']).toEqual('hello');
@@ -6950,6 +7321,10 @@ describe('Settings Loading and Merging', () => {
 
         // A workspace `.qwen/.env` is exempt from `excludedEnvVars` but must
         // still be blocked from redirecting global state.
+        //
+        // 日本語
+        // ワークスペースの `.qwen/.env` は `excludedEnvVars` の対象外でも、
+        // グローバル状態の保存先は変更できない。
         expect(process.env['QWEN_HOME']).toBeUndefined();
         expect(process.env['QWEN_RUNTIME_DIR']).toBeUndefined();
         expect(process.env['OTHER_VAR']).toEqual('ok');
@@ -6990,6 +7365,11 @@ describe('Settings Loading and Merging', () => {
         // The pre-pass propagates QWEN_HOME from ~/.qwen/.env into
         // process.env so subsequent path getters (which now read it lazily)
         // route to /tmp/from-user-env consistently.
+        //
+        // 日本語
+        // 前処理で ~/.qwen/.env の QWEN_HOME を
+        // process.env に反映する。その後、必要になってから値を読む各ゲッターは
+        // 一貫して /tmp/from-user-env を参照する。
         expect(process.env['QWEN_HOME']).toEqual('/tmp/from-user-env');
         expect(loaded.user.path).toEqual(customSettingsPath);
         cwdSpy.mockRestore();
@@ -7004,6 +7384,9 @@ describe('Settings Loading and Merging', () => {
           'settings.json',
         );
         // Active QWEN_HOME has nothing yet; legacy ~/.qwen has settings.json.
+        //
+        // 日本語
+        // 有効な QWEN_HOME はまだ空で、旧 ~/.qwen には settings.json がある。
         const customSettingsPath = path.join(customHome, 'settings.json');
 
         vi.mocked(isWorkspaceTrusted).mockReturnValue({
@@ -7013,6 +7396,9 @@ describe('Settings Loading and Merging', () => {
         (mockFsExistsSync as Mock).mockImplementation((p: fs.PathLike) => {
           const s = p.toString();
           // Legacy settings exist, active QWEN_HOME settings do not.
+          //
+          // 日本語
+          // 旧設定は存在するが、有効な QWEN_HOME に設定はない。
           if (s === legacySettings) return true;
           if (s === customSettingsPath) return false;
           return false;
@@ -7106,6 +7492,11 @@ describe('Settings Loading and Merging', () => {
         // QWEN_HOME/.env must win — without the precedence fix, ~/.env would
         // be returned by the walk-up before the QWEN_HOME fallback was ever
         // consulted.
+        //
+        // 日本語
+        // QWEN_HOME/.env を優先する必要がある。優先順位の修正がないと、
+        // 上位階層の探索で ~/.env が見つかった時点で返され、QWEN_HOME の
+        // フォールバックには到達しない。
         expect(process.env['QWEN_HOME_TEST_VAR']).toEqual('fromQwenHome');
       });
 
@@ -7113,6 +7504,11 @@ describe('Settings Loading and Merging', () => {
         // User keeps OPENAI_API_KEY in ~/.qwen/.env and adds QWEN_HOME to the
         // same file. Adding the redirect must not silently drop credentials
         // sitting in that file when the new dir hasn't been populated yet.
+        //
+        // 日本語
+        // ユーザーが ~/.qwen/.env に OPENAI_API_KEY を置き、同じファイルに QWEN_HOME を追加する。
+        // 保存先を切り替えた際、新しいディレクトリが空でも、
+        // 元のファイルにある認証情報を黙って捨ててはいけない。
         delete process.env['QWEN_HOME'];
         delete process.env['OPENAI_API_KEY'];
 
@@ -7129,6 +7525,10 @@ describe('Settings Loading and Merging', () => {
         });
         // Only the legacy ~/.qwen/.env exists; <QWEN_HOME>/.env, the active
         // settings.json under <QWEN_HOME>, and ~/.env all do not.
+        //
+        // 日本語
+        // 存在するのは旧 ~/.qwen/.env だけ。有効な <QWEN_HOME>/.env と
+        // <QWEN_HOME> 内の settings.json、~/.env は存在しない。
         (mockFsExistsSync as Mock).mockImplementation((p: fs.PathLike) =>
           [USER_SETTINGS_PATH, customSettingsPath, userQwenEnvPath].includes(
             p.toString(),
@@ -7284,16 +7684,16 @@ describe('Settings Loading and Merging', () => {
 
     it('should return true for settings with a V1 key that needs to be moved', () => {
       const v1Settings = {
-        theme: 'dark', // v1 key
+        theme: 'dark', // v1 key（v1 のキー。）
       };
       expect(needsMigration(v1Settings)).toBe(true);
     });
 
     it('should return true for settings with a mix of V1 and V2 keys', () => {
       const mixedSettings = {
-        theme: 'dark', // v1 key
+        theme: 'dark', // v1 key（v1 のキー。）
         tools: {
-          sandbox: true, // v2 key
+          sandbox: true, // v2 key（v2 のキー。）
         },
       };
       expect(needsMigration(mixedSettings)).toBe(true);
@@ -7310,8 +7710,8 @@ describe('Settings Loading and Merging', () => {
 
     it('should return true for settings with a mix of V1 keys that are the same in V2 and V1 keys that need moving', () => {
       const v1Settings = {
-        mcpServers: {}, // same in v2
-        theme: 'dark', // needs moving
+        mcpServers: {}, // same in v2（v2 でも同じ。）
+        theme: 'dark', // needs moving（移動が必要。）
       };
       expect(needsMigration(v1Settings)).toBe(true);
     });
@@ -7335,7 +7735,7 @@ describe('Settings Loading and Merging', () => {
       it('should return false when version field indicates current or newer version', () => {
         const settingsWithVersion = {
           [SETTINGS_VERSION_KEY]: SETTINGS_VERSION,
-          theme: 'dark', // Even though this is a V1 key, version field takes precedence
+          theme: 'dark', // Even though this is a V1 key, version field takes precedence（V1 のキーでも、バージョンフィールドを優先する。）
         };
         expect(needsMigration(settingsWithVersion)).toBe(false);
       });
@@ -7343,6 +7743,10 @@ describe('Settings Loading and Merging', () => {
       it('should return false when version field indicates a genuinely newer version', () => {
         // SETTINGS_VERSION + 1 (v5) is handled by the v5->v4 downgrade migration
         // (revert of #5089), so use +2 for a version with no applicable migration.
+        //
+        // 日本語
+        // SETTINGS_VERSION + 1（v5）は v5 から v4 へのダウングレードで扱われる。
+        // これは #5089 の差し戻しなので、該当する移行がないバージョンを作るには +2 を使う。
         const settingsWithNewerVersion = {
           [SETTINGS_VERSION_KEY]: SETTINGS_VERSION + 2,
           theme: 'dark',
@@ -7388,23 +7792,30 @@ describe('Settings Loading and Merging', () => {
       it('should return true for partially migrated settings without version field', () => {
         // This simulates the dangerous edge case: model already in V2 format,
         // but other fields in V1 format
+        //
+        // 日本語
+        // model はすでに V2、ほかのフィールドは V1 という
+        // 問題が起きやすい境界ケースを再現する。
         const partiallyMigrated = {
           model: {
             name: 'qwen-coder',
           },
-          autoAccept: false, // V1 key
+          autoAccept: false, // V1 key（V1 のキー。）
         };
         expect(needsMigration(partiallyMigrated)).toBe(true);
       });
 
       it('should return false for partially migrated settings WITH version field', () => {
         // With version field, we trust that it's been properly migrated
+        //
+        // 日本語
+        // バージョンフィールドがあれば、正しく移行されたものとして扱う。
         const partiallyMigratedWithVersion = {
           [SETTINGS_VERSION_KEY]: SETTINGS_VERSION,
           model: {
             name: 'qwen-coder',
           },
-          autoAccept: false, // This would look like V1 but version says it's V2
+          autoAccept: false, // This would look like V1 but version says it's V2（内容は V1 に見えるが、バージョンフィールドでは V2 と指定されている。）
         };
         expect(needsMigration(partiallyMigratedWithVersion)).toBe(false);
       });

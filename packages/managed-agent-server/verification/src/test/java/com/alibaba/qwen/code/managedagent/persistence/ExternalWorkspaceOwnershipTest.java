@@ -79,7 +79,9 @@ class ExternalWorkspaceOwnershipTest {
         prepareBinding("session", "harness", "runtime-session");
     }
 
-    /** The attested binding and its first READY Runtime Session, for either isolation class. */
+    /** The attested binding and its first READY Runtime Session, for either isolation class.
+     * 検証済みのバインディングと、最初の READY な Runtime セッション。どちらの分離種別にも使う。
+     */
     private void prepareBinding(String isolationClass, String isolationKey, String runtimeSessionId) throws Exception {
         var scope = new RuntimeScope("tenant", "workspace", "1", "/remote/workspace",
                 WorkspaceExecutionProfile.CAPABILITY_DIGEST, isolationClass);
@@ -114,7 +116,9 @@ class ExternalWorkspaceOwnershipTest {
         context = new ContextBinding("tenant", "workspace", 1, "workspace", ".", WorkspaceExecutionProfile.CONTEXT_CONFIG_REF, 1);
     }
 
-    /** A second READY Runtime Session on the same binding, under the same Harness Session. */
+    /** A second READY Runtime Session on the same binding, under the same Harness Session.
+     * 同じ Harness セッションの下で、同じバインディングを持つ2つ目の READY な Runtime セッション。
+     */
     private RuntimeSessionRecord readyMember(String runtimeSessionId) {
         var member = sessions.findOrCreate(new RuntimeSessionRecord(new RuntimeSession("harness", runtimeSessionId,
                 "bootstrap", binding.getRequest().getScope()), binding.getBindingId(), binding.getGeneration(),
@@ -190,6 +194,9 @@ class ExternalWorkspaceOwnershipTest {
     // isolation key is null by construction), so the stop receipt comes from
     // the storage fence alone: a drained, drain-requested shared binding with
     // no nonterminal execution stops; one with an in-flight execution waits.
+    // Workspace 単位の共有プロファイルには Harness セッションがない（isolationKey は構造上 null）。
+    // そのため停止の受領記録はストレージのフェンスだけから得る。ドレイン要求済みで処理も済み、
+    // 終端前の実行がない共有バインディングは停止し、処理中の実行があるものは待つ。
     @Test
     void sharedExternalDrainStopsOnTheStorageFenceAlone() throws Exception {
         prepareBinding("workspace", null, "shared-member-1");
@@ -282,6 +289,11 @@ class ExternalWorkspaceOwnershipTest {
      * provider worker forever, because every retry repeats the same non-retryable
      * 409 — and the retirement service's own path never calls this code, so its
      * green suite does not cover it.
+     *
+     * 共有バインディングで解放を受け付けるのはストレージの廃止時だけであり、そこからメンバーの解放
+     * まで到達する必要がある。各セッションは自分のメンバーシップを手放し、最後の1つだけが共有の保持
+     * 者を消す。ここで共有を一律に拒否すると、毎回再試行不能な 409 になり、プロバイダーのワーカーを
+     * 永久に回収できなくなる。廃止サービス自身の経路はここを呼ばず、そのテストだけでは検証できない。
      */
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
@@ -294,6 +306,8 @@ class ExternalWorkspaceOwnershipTest {
         assertThat(jdbc.queryForObject("SELECT runtime_session_id FROM ma_storage_owner", String.class)).isNull();
         // drainBinding and completeStoppedSessionRelease admit a shared binding
         // only once its storage is fenced.
+        // drainBinding と completeStoppedSessionRelease は、ストレージにフェンスを設けた後にだけ共有
+        // バインディングを受け付ける。
         jdbc.update("UPDATE ma_storage SET fence_operation_id = ?", "retire");
         binding = bindings.claimOperation(binding.getBindingId(), "drainer", Duration.ofMinutes(1));
         binding = bindings.compareAndSet(binding, binding.withDrainRequested(true, Instant.now())

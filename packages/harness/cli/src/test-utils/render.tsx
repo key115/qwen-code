@@ -82,6 +82,11 @@ export const persistentStateMock = new FakePersistentState();
 // in tests. That override is removed because Ink's reconciler uses
 // NODE_ENV === 'test' to select the synchronous render path required for
 // lastFrame() / waitUntilReady() to work correctly.
+// NOTE: 以前はアニメーションが NODE_ENV === 'test' で処理を省くため、
+// このファイルで NODE_ENV を 'test' から 'development' に
+// 変更してテスト中にも実行させていた。Ink のリコンサイラーは NODE_ENV
+// === 'test' を基に lastFrame() / waitUntilReady() が
+// 必要とする同期描画を選ぶため、この上書きは取り除いた。
 
 vi.mock('../utils/persistentState.js', () => ({
   get persistentState() {
@@ -99,6 +104,8 @@ vi.mock('../ui/utils/terminalUtils.js', () => ({
 
 // Upper bound for waiting on a render that Ink defers with a timer. Must stay
 // above Ink's 50ms incomplete-escape flush (see App NORMAL_TIMEOUT).
+// Ink がタイマーで遅延させた描画を待つ上限。未完のエスケープシーケンスを確定する
+// までの 50ms（App の NORMAL_TIMEOUT）より長くする。
 const DEFERRED_RENDER_WAIT_MS = 100;
 
 type TerminalState = {
@@ -196,6 +203,10 @@ class XtermStdout extends EventEmitter {
     // strings via onRender stats), use it for raw ANSI output.
     // The engine doesn't provide output strings in onFrame, so lastRenderOutput
     // will be '...' (the fallback). In that case, fall back to the xterm buffer.
+    // Ink から実際の描画出力を取得できる場合は、それを生の ANSI 出力として使う。元の Ink は
+    // onRender の統計で文字列 output/staticOutput を返す。
+    // エンジンの onFrame には出力文字列がなく、lastRenderOutput は
+    // 代替値の '...' になる。その場合は xterm バッファを使う。
     if (
       this.lastRenderOutput !== undefined &&
       this.lastRenderOutput !== '...'
@@ -213,6 +224,7 @@ class XtermStdout extends EventEmitter {
     }
 
     // Engine fallback: read from xterm terminal buffer
+    // エンジン用の代替処理。xterm の端末バッファを読み取る。
     return this.lastFrame(options);
   };
 
@@ -221,6 +233,8 @@ class XtermStdout extends EventEmitter {
     const allLines: string[] = [];
     // Ignore scrollback rows above the active viewport. Ink may clear and
     // redraw by scrolling a full terminal height.
+    // 表示領域より上のスクロールバックは無視する。Ink が端末の高さぶん
+    // スクロールして消去と再描画を行うことがあるため。
     for (let i = buffer.baseY; i < buffer.length; i++) {
       allLines.push(buffer.getLine(i)?.translateToString(true) ?? '');
     }
@@ -246,6 +260,7 @@ class XtermStdout extends EventEmitter {
     const startRenderCount = this.renderCount;
     if (!vi.isFakeTimers()) {
       // Give Ink a chance to start its rendering loop
+      // Ink の描画ループが始まるまで待つ。
       await new Promise((resolve) => setImmediate(resolve));
     }
     await act(async () => {
@@ -257,6 +272,11 @@ class XtermStdout extends EventEmitter {
         // 'render' event will arrive. The one deferred render source is
         // Ink's incomplete-escape flush (App NORMAL_TIMEOUT = 50ms, e.g. a
         // lone ESC keypress), so only wait slightly longer than that.
+        // NODE_ENV=test では Ink は同期描画する。
+        // 安定したコンポーネントはこの時点で描画済みで、通常は次の
+        // 'render' イベントは来ない。例外は未完のエスケープシーケンスの
+        // 確定（単独の ESC など。App の NORMAL_TIMEOUT は
+        // 50ms）なので、それをわずかに超える時間だけ待つ。
         if (this.renderCount === startRenderCount) {
           const renderPromise = new Promise((resolve) =>
             this.once('render', resolve),
@@ -277,6 +297,7 @@ class XtermStdout extends EventEmitter {
 
     while (attempts < maxAttempts) {
       // Ensure all pending writes to the terminal are processed.
+      // 端末への保留中の書き込みがすべて処理されるのを待つ。
       await this.queue.promise;
 
       const currentFrame = stripAnsi(
@@ -298,11 +319,18 @@ class XtermStdout extends EventEmitter {
           // However, if the component rendered null, both would be empty, but our fallback
           // made expectedFrame '...'. In that case, we can't easily know if it's ready,
           // but we can assume if there are no pending writes, it's ready.
+          // 統計に出力がないときの '...' は、Ink が何かを描いたが
+          // その内容は分からないことを表す。端末に内容があれば一致とみなす。
+          // コンポーネントが null を描画した場合は両方とも空になるはずだが、
+          // 代替値により expectedFrame は '...' となる。この場合は準備完了を
+          // 直接判定できないため、書き込み待ちがなければ準備完了とみなす。
           return currentFrame !== '' || this.pendingWrites === 0;
         }
 
         // If Ink expects nothing (no new static content and no dynamic output),
         // we consider it a match because the terminal buffer will just hold the historical static content.
+        // Ink が何も期待していなければ（新しい静的内容も
+        // 動的出力もない）、端末のバッファには以前の静的内容が残るだけなので一致とみなす。
         if (expectedFrame === '') {
           return true;
         }
@@ -312,6 +340,7 @@ class XtermStdout extends EventEmitter {
         }
 
         // If the terminal is empty but Ink expects something, it's not a match.
+        // Ink が何らかの出力を期待していて端末が空なら一致しない。
         if (currentFrame === '') {
           return false;
         }
@@ -319,6 +348,9 @@ class XtermStdout extends EventEmitter {
         // Check if the current frame contains the expected content.
         // We use includes because xterm might have some formatting or
         // extra whitespace that Ink doesn't account for in its raw output measurements.
+        // 現在のフレームに期待した内容が含まれるか確認する。
+        // xterm の装飾や余分な空白が Ink の
+        // 生出力の計測に含まれない場合があるため、includes を使う。
         return currentFrame.includes(expectedFrame);
       };
 
@@ -412,6 +444,11 @@ export type RenderInstance = {
    * commit; in the app the deferred paint delivers them before any input.
    * Unlike `rerender`, the terminal is not cleared.
    */
+  // ResizeObserver に届いていない測定値を配信し、コールバックによる
+  // 状態変更を反映する。このテスト環境では初回描画が ref の接続より早いため、
+  // マウント時に登録したオブザーバーは後でレイアウトに変更のあるコミットが
+  // 来て初めて通知する。実際のアプリでは遅延描画により最初の入力前に通知が届く。
+  // `rerender` と異なり、端末はクリアしない。
   settleLayout: () => Promise<void>;
   unmount: () => void;
   cleanup: () => void;
@@ -451,6 +488,10 @@ export const render = async (
   // value was used (e.g. 40 rows). The alternatives to make things worse are
   // windows unfortunately with odd duplicate content in the backbuffer
   // which does not match actual behavior in xterm.js on windows.
+  // Windows で実際の高さ（例 40 行）を使うと
+  // スナップショットが不正になるため、1000 行を使う。
+  // 他の方法ではバックバッファに不自然な重複が生じ、Windows の
+  // xterm.js の実際の挙動とも一致しない。
   const rows = terminalHeight;
   const terminal = new Terminal({
     cols,
@@ -508,6 +549,11 @@ export const render = async (
       // and a clean tree never re-runs layout. Collect against the layout
       // the paint computed and deliver the callbacks inside act so their
       // setState commits now.
+      // テストモードでは、React が ref を接続する前にエンジンが
+      // resetAfterCommit から描画する。そのため初回のレイアウトで監視対象が
+      // 見つからず、変更のないツリーは再計算されない。その描画で算出済みの
+      // レイアウトから測定値を集め、act 内でコールバックを実行して setState を
+      // この時点で反映する。
       await act(async () => {
         triggerResizeObservers();
         flushResizeObserversSync();
@@ -548,9 +594,10 @@ export const simulateClick = async (
   stdin: XtermStdin,
   col: number,
   row: number,
-  button: 0 | 1 | 2 = 0, // 0 for left, 1 for middle, 2 for right
+  button: 0 | 1 | 2 = 0, // 0 for left, 1 for middle, 2 for right （左ボタンは 0、中央は 1、右は 2。）
 ) => {
   // Terminal mouse events are 1-based, so convert if necessary.
+  // 端末のマウス座標は 1 から始まるため、必要に応じて変換する。
   const mouseEventString = `\x1b[<${button};${col};${row}M`;
   await act(async () => {
     stdin.write(mouseEventString);
@@ -564,6 +611,9 @@ export const mockSettings = createMockSettings();
  * context. Use this for legacy tests that intentionally assemble their other
  * providers by hand and therefore should not inherit the full app harness.
  */
+// 設定に基づく UI の i18n コンテキストだけで個々の
+// コンポーネントをテストする。他のプロバイダーを意図的に手作業で組み立て、
+// アプリ全体のテスト環境を継承すべきでない既存のテストに使う。
 export const renderWithI18n = async (
   tree: React.ReactElement,
   terminalWidth?: number,
@@ -585,6 +635,7 @@ export const renderWithI18n = async (
 };
 
 /** Inert prompt stash for tests that build an InputState literal. */
+// InputState リテラルを組み立てるテスト向けの、何もしないプロンプト一時保存先。
 export const mockPromptStash: PromptStashState = {
   hasStash: false,
   toggleStash: () => 'noop',
@@ -593,6 +644,8 @@ export const mockPromptStash: PromptStashState = {
 
 // A minimal mock UIState to satisfy the context provider.
 // Tests that need specific UIState values should provide their own.
+// コンテキストプロバイダーに渡せる最小限の UIState モック。
+// 特定の UIState 値が必要なテストは独自の値を指定する。
 const baseMockUiState = {
   history: [],
   renderMarkdown: true,
@@ -732,6 +785,14 @@ const ContextCapture: React.FC<{ children: React.ReactNode }> = ({
  * `useRegisterFallbackHandler('Chat', handleInput, ...)`), and tests that
  * exercise basic chat/shell-mode keystrokes silently no-op.
  */
+// テストでコンテキストに基づくキー入力の振り分けを有効化する仲介コンポーネント。
+// useContextRouting を呼び、生のキー入力イベントを KeyboardContextRegistry
+// → ActionHandlerRegistry の順で配信する。
+// AppContainer が通常 useAppFocusContextSync() で有効にする、
+// 常時有効の `Global` と `Chat` コンテキストも登録する。これらがなければキーイベントは
+// コンポーネントの代替ハンドラー（例は InputPrompt の
+// `useRegisterFallbackHandler('Chat', handleInput, ...)`）に
+// 届かず、チャットやシェルモードの基本入力を試すテストが何も処理しなくなる。
 const ContextRoutingBridge: React.FC<{ children: React.ReactNode }> = ({
   children,
 }) => {
@@ -788,6 +849,9 @@ export const renderWithProviders = async (
         // For properties not in the base mock or provided state,
         // we'll check the original proxy to see if it's a defined but
         // unprovided property, and if not, throw.
+        // 基礎モックと指定された状態にないプロパティは元の
+        // プロキシで確認する。定義済みだが値を提供していないプロパティに
+        // 該当しなければ例外を投げる。
         if (prop in baseMockUiState) {
           return baseMockUiState[prop as keyof typeof baseMockUiState];
         }
@@ -811,6 +875,9 @@ export const renderWithProviders = async (
   // Recover the default get/set implementations first — a test's
   // `vi.restoreAllMocks()` in beforeEach strips them, which would leave the
   // fake store unreadable. Custom overrides (below) then apply on top.
+  // まず既定の get/set 実装を復元する。
+  // テストの beforeEach で `vi.restoreAllMocks()` を呼ぶと実装が
+  // 消えて模擬ストアを読めなくなるため。その上に以下の個別の上書きを適用する。
   persistentStateMock.ensureImplementations();
 
   if (persistentState?.get) {
@@ -836,6 +903,9 @@ export const renderWithProviders = async (
   // pendingHistoryItems / pendingGeminiHistoryItems moved out of UIState into
   // PendingHistoryContext. Tests still pass them through the uiState bag, so
   // split them back out here rather than churning every call site.
+  // pendingHistoryItems / pendingGeminiHistoryItems は
+  // UIState から PendingHistoryContext に移った。テストは今も
+  // uiState に入れて渡すので、すべての呼び出し箇所を変えず、ここで取り出す。
   const pendingHistoryValue: PendingHistoryValue = {
     pendingHistoryItems: providedUiState?.pendingHistoryItems ?? [],
     pendingGeminiHistoryItems: providedUiState?.pendingGeminiHistoryItems ?? [],
@@ -1026,6 +1096,7 @@ export async function renderHookWithProviders<Result, Props>(
     initialProps?: Props;
     wrapper?: React.ComponentType<{ children: React.ReactNode }>;
     // Options for renderWithProviders
+    // renderWithProviders のオプション
     settings?: LoadedSettings;
     uiState?: Partial<UIState> & Partial<PendingHistoryValue>;
     width?: number;

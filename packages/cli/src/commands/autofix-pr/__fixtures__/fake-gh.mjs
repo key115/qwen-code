@@ -18,6 +18,13 @@
 // logged as unsupported, and so do a world it cannot read and a crash
 // while answering. The test checks the log: some helpers take a failed
 // call for "no answer" and go on, so the exit code alone would not show it.
+// chain.integration.test.ts が使う GitHub CLI の代替実装。
+// ヘルパーは自分で gh を起動するため、このファイルが FAKE_GH_WORLD の JSON からテスト環境を読み、1回の呼び出しに応答し、書き込みの結果を保存し、全呼び出しを FAKE_GH_LOG に記録する。
+// PR の先端はクローンのプッシュ先のベアリポジトリから読むので、本物の GitHub と同じくプッシュ後の先端が返る。
+// GraphQL は選択されたフィールドだけを返し、問い合わせから落ちたものは応答に含めない。
+// 未知のコマンド、フラグ、パス、jq 式、--json または GraphQL のフィールドや別名、環境定義と異なるホストは終了コード2で未対応としてログに残す。
+// 環境が読めない場合や応答中の異常終了も同様。
+// 一部のヘルパーは呼び出しの失敗を「応答なし」として続行するため、終了コードだけでなくログもテストで確かめる。
 
 import { execFileSync } from 'node:child_process';
 import {
@@ -38,6 +45,7 @@ log({ args, ...(stdin ? { stdin } : {}) });
 
 // Written synchronously: a pipe is asynchronous on macOS, and the exit would
 // cut the message the helper matches on (`(HTTP 404)`).
+// macOS のパイプは非同期なので、ヘルパーが照合する (HTTP 404) が終了時に途切れないよう、同期的に書き込む。
 function fail(message, code = 1) {
   writeSync(2, `${message}\n`);
   process.exit(code);
@@ -50,6 +58,8 @@ function unsupported(what) {
 
 // The world, and the names it gives the repository and the PR: read once
 // the call is logged, so a world that cannot be read is logged too.
+// テスト環境と、それがリポジトリや PR に付けた名前を読む。
+// 環境の読み取り失敗も記録できるよう、呼び出しをログに残した後に読む。
 const worldPath = process.env['FAKE_GH_WORLD'];
 let world, slug, repoUrl, pr, prUrl;
 try {
@@ -74,6 +84,8 @@ function save() {
 
 // A write is saved, then answered: with `loseNextAnswer`, it reaches GitHub
 // and its answer is lost on the way back.
+// 書き込みを保存してから応答する。
+// loseNextAnswer を使うと、変更は GitHub に届いたが帰りの応答だけが失われた状態になる。
 function saveWrite(lostMessage) {
   const lost = world.loseNextAnswer;
   world.loseNextAnswer = false;
@@ -106,14 +118,20 @@ function nextId() {
 }
 
 // --- checks -----------------------------------------------------------------
+// チェック結果。
 
 // The conclusions of a job that failed: a re-run with `--failed` re-runs
 // them. (It re-runs a cancelled job too, a conclusion this file does not
 // model.)
+// ジョブの失敗を示す結論を列挙する。
+// --failed でそれらのジョブを再実行する。
+// 実際にはキャンセル済みも対象だが、このファイルはその結論を扱わない。
 const FAILED_JOB = new Set(['FAILURE', 'TIMED_OUT']);
 const JOB_CONCLUSIONS = new Set(['SUCCESS', ...FAILED_JOB]);
 
 // The latest attempt of each job of a run: a re-run appends new jobs to it.
+// 実行に含まれる各ジョブの最新の試行。
+// 再実行は新しいジョブを末尾に加える。
 function latestJobs(run) {
   const latest = new Map();
   for (const job of run.jobs) {
@@ -139,6 +157,8 @@ function runConclusion(run) {
 // A run with no job is one GitHub could not start, and a job conclusion
 // it does not list is one the helpers read their own way: this file models
 // neither.
+// ジョブのない実行は GitHub が開始できなかった場合で、ここに挙がっていない結論はヘルパーが個別に解釈する。
+// このファイルはどちらも再現しない。
 function modelled(runs) {
   if (runs.some((run) => run.jobs.length === 0)) {
     unsupported('a run with no job');
@@ -209,6 +229,7 @@ function findRun(id) {
 }
 
 // --- comments ---------------------------------------------------------------
+// コメント。
 
 function commentNode(comment, anchor) {
   return {
@@ -256,17 +277,24 @@ function addComment(prefix, body) {
 }
 
 // --- graphql ----------------------------------------------------------------
+// GraphQL の問い合わせ。
 
 // A query's selection set: `{ key, alias, fields }` per field (`key` is its
 // alias, or its name; `alias` the field and arguments behind an alias, as
 // `comments(first:1)`; `fields` null for a leaf), `{ on, fields }` per inline
 // fragment. Variable definitions are skipped, and so are the arguments of a
 // field without an alias.
+// クエリの選択集合を表す。
+// 各フィールドは key、alias、fields を持つ。
+// key は別名または名前、alias は comments(first:1) のように別名が指すフィールドと引数で、末端なら fields は null。
+// インラインフラグメントは on と fields を持つ。
+// 変数定義と、別名を持たないフィールドの引数は読み飛ばす。
 function selection(query) {
   const tokens = query.match(/\.\.\.|\$?\w+|[^\s\w]/g) ?? [];
   let at = tokens.indexOf('{');
   // `execFileSync` waits on this process with no timeout: a query this
   // parser cannot follow must fail, not loop.
+  // execFileSync は制限時間なしでこのプロセスを待つので、パーサーが追えない問い合わせはループせず失敗する必要がある。
   const syntax = () => unsupported('GraphQL syntax');
   if (at === -1) syntax();
   const skipArguments = () => {
@@ -312,9 +340,12 @@ function selection(query) {
 
 // The aliases rendered below, by what they stand for: a thread's root is its
 // first comment.
+// 下で応答に使う別名を本来の意味と対応付ける。
+// スレッドのルートは最初のコメント。
 const ALIASES = new Map([['root', 'comments(first:1)']]);
 
 // What the query asked for, and nothing else.
+// クエリで要求された項目だけを返す。
 function project(value, fields, path) {
   if (value === null) return null;
   if (Array.isArray(value)) return value.map((v) => project(v, fields, path));
@@ -322,6 +353,7 @@ function project(value, fields, path) {
   for (const field of fields) {
     if (field.on) {
       // The commit `object` carries no __typename here.
+      // ここでコミットの object は __typename を含まない。
       if (value.__typename === undefined || value.__typename === field.on) {
         Object.assign(out, project(value, field.fields, path));
       }
@@ -331,6 +363,8 @@ function project(value, fields, path) {
     // An alias is answered only as the field and arguments it renders, and
     // a key rendered for an alias only through that alias: GitHub has no
     // `root` field.
+    // 別名は対応するフィールドと引数としてのみ解釈し、その値を別名のキーだけで返す。
+    // GitHub に root というフィールドはない。
     if ((field.alias ?? null) !== (ALIASES.get(field.key) ?? null)) {
       unsupported(
         `GraphQL alias ${path}${field.key}: ${field.alias ?? 'none'}`,
@@ -339,6 +373,7 @@ function project(value, fields, path) {
     const v = value[field.key] ?? null;
     // GitHub refuses an object field without a selection, and a selection
     // on a scalar.
+    // GitHub はオブジェクト型に選択集合がない場合と、スカラー型に選択集合がある場合を拒否する。
     if (v !== null && (typeof v === 'object') !== Boolean(field.fields)) {
       unsupported(`GraphQL selection of ${path}${field.key}`);
     }
@@ -351,6 +386,8 @@ function project(value, fields, path) {
 
 // `-f` sends a string, `-F` a typed value: GitHub refuses a string for an
 // `Int!` variable.
+// -f は文字列、-F は型付きの値を送る。
+// GitHub は Int! の変数に渡された文字列を拒否する。
 function graphql(fields, typed) {
   const query = fields.query ?? '';
   if (
@@ -385,6 +422,7 @@ function graphql(fields, typed) {
     ?.fields?.some((field) => field.key === 'object');
   // Every list the world holds fits on one page, so no paging query is
   // answered either.
+  // テスト環境の全リストは1ページに収まるので、ページ送りの問い合わせにも応答しない。
   if (!commit && !tree.some((field) => field.key === 'viewer')) {
     unsupported('a query other than the PR query or the commit checks query');
   }
@@ -444,8 +482,10 @@ function graphql(fields, typed) {
 }
 
 // --- jq ---------------------------------------------------------------------
+// jq による抽出。
 
 // The expressions the helpers pass, and nothing else.
+// ヘルパーが渡す式だけを扱う。
 const JQ = {
   '.login': (v) => v.login,
   '.permission': (v) => v.permission,
@@ -471,6 +511,7 @@ function answer(value, jq) {
 }
 
 // --- commands ---------------------------------------------------------------
+// コマンド。
 
 function pickFields(source, fields) {
   const picked = {};
@@ -546,6 +587,8 @@ function api() {
       if (rest[(i += 1)] !== '-') unsupported('--input from a file');
     } else if (arg === '--paginate' || arg === '--allow-escape-sequences') {
       // One page holds everything; escape sequences pass as they are.
+      // すべてを1ページに収める。
+      // エスケープシーケンスはそのまま渡す。
     } else if (arg.startsWith('-')) {
       unsupported(`flag ${arg}`);
     } else if (path === undefined) {
@@ -626,6 +669,7 @@ function api() {
   }
   if (method !== 'GET') unsupported(`method ${method}`);
   // `gh api` sends fields as a POST unless told otherwise.
+  // 方法を明示しなければ、gh api はフィールド付きの要求を POST として送る。
   if (Object.keys(fields).length > 0) unsupported('fields on a GET');
   if ((m = /^collaborators\/([^/]+)\/permission$/.exec(route))) {
     const permission = world.permissions[decodeURIComponent(m[1])];
@@ -667,6 +711,8 @@ function api() {
 // `gh run rerun <id> --failed -R <slug>`: a new attempt of each failed job,
 // queued. gh words an answer other than a 403 as "failed to rerun: <the
 // HTTP error>", and an error page that is not JSON by its status line.
+// gh run rerun <id> --failed -R <slug> は各失敗ジョブの新しい試行をキューに入れる。
+// gh は 403 以外のエラーを failed to rerun: <the HTTP error> と表し、JSON でないエラーページならステータス行を使う。
 function runRerun() {
   const [, , id, failed, r, repo, ...rest] = args;
   if (failed !== '--failed' || r !== '-R' || rest.length > 0) {
@@ -689,6 +735,8 @@ function runRerun() {
 
 // Every call goes to the host the watch was prepared for: one that drops it
 // goes to gh's default host instead.
+// すべての呼び出しは監視を準備したホストに送る。
+// 指定が抜けると代わりに gh の既定ホストへ向かう。
 if (process.env['GH_HOST'] !== world.host) {
   unsupported(`GH_HOST ${process.env['GH_HOST']}`);
 }

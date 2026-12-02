@@ -32,6 +32,7 @@ import {
 } from '@qwen-code/core';
 
 // ── Types ────────────────────────────────────────────────────────────────────
+// ── 型 ────────────────────────────────────────────────────────────────────
 
 type CrontabTab = 'session' | 'persistent' | 'wakeup';
 
@@ -48,21 +49,26 @@ interface CrontabDialogProps {
  * the panel would list, edit, claim and delete whichever session's in-memory
  * tasks and wakeup timer happened to be in the shared slot.
  */
+// この画面を開いたセッションの cron マネージャーを使い、すべての読み書きをそこに通す。
+// 以前のモジュール関数はセッションを指定しないため、1プロセスで2つのセッションを扱うと、共有先に入っていた方のタスクや起動タイマーを一覧表示、編集、取得、削除してしまった。
 function useCronManager(): CronManager {
   return useConfig().getCronManager();
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
+// ── 補助関数 ──────────────────────────────────────────────────────────────────
 
 const SENTINEL_RE =
   /<<(?:loop\.md(?:-dynamic)?|autonomous-loop(?:-dynamic)?)>>[\n]?/g;
 
 /** Strip sentinel markers for display/editing. */
+// 表示や編集のために内部の目印を取り除く。
 function stripSentinels(str: string): string {
   return str.replace(SENTINEL_RE, '').trim();
 }
 
 /** Extract sentinel prefix from a prompt (if any). */
+// プロンプトの先頭に内部の目印があれば取り出す。
 function extractSentinelPrefix(str: string): string {
   const match = str.match(
     /^(<<(?:loop\.md(?:-dynamic)?|autonomous-loop(?:-dynamic)?)>>[\n]?)/,
@@ -76,6 +82,7 @@ function truncate(str: string, max: number): string {
 }
 
 /** Convert human interval (5m, 2h, 30s, 1d) to cron expression. */
+// 5m、2h、30s、1d などの間隔指定を cron 式に変換する。
 function intervalToCron(interval: string): string | null {
   const match = interval.trim().match(/^(\d+)\s*([smhd])$/);
   if (!match) return null;
@@ -116,6 +123,7 @@ function formatRelative(ms: number): string {
 }
 
 // ── Component ────────────────────────────────────────────────────────────────
+// ── コンポーネント ────────────────────────────────────────────────────────────────
 
 export function CrontabDialog({
   onExit,
@@ -132,6 +140,7 @@ export function CrontabDialog({
   const [viewingWakeup, setViewingWakeup] = useState(false);
 
   // Load tasks on mount and after mutations
+  // 画面の初回表示時とデータを変更した後にタスクを読み込む。
   const refreshTasks = useCallback(async () => {
     const session = cronManager.getSessionTasks();
     const persistent = await readCronTasks();
@@ -146,6 +155,7 @@ export function CrontabDialog({
   }, [refreshTasks]);
 
   // Delete a task
+  // タスクを削除する。
   const handleDeleteTask = useCallback(
     async (task: CronTask) => {
       await cronManager.removeTasks([task.id]);
@@ -160,6 +170,7 @@ export function CrontabDialog({
   );
 
   // Cancel wakeup
+  // 予約した起動を取り消す。
   const handleCancelWakeup = useCallback(() => {
     const cancelled = cronManager.cancelWakeup();
     if (cancelled) {
@@ -169,6 +180,7 @@ export function CrontabDialog({
   }, [cronManager]);
 
   // Close handler
+  // 画面を閉じる処理
   const handleClose = useCallback(() => {
     const result =
       changes.length > 0
@@ -178,6 +190,7 @@ export function CrontabDialog({
   }, [changes, onExit]);
 
   // Tab definitions
+  // タブの定義
   const tabs: TabItem[] = useMemo(
     () => [
       { key: 'session', label: `Session (${sessionTasks.length})` },
@@ -188,6 +201,7 @@ export function CrontabDialog({
   );
 
   // Keyboard hints
+  // キー操作のヒント
   const extraHints: ShortcutHint[] = useMemo(
     () => [
       { label: '↑↓ navigate', order: 10 },
@@ -197,6 +211,7 @@ export function CrontabDialog({
   );
 
   // Task detail sub-screen
+  // タスクの詳細画面
   if (selectedTask) {
     return (
       <TaskDetailView
@@ -213,6 +228,7 @@ export function CrontabDialog({
   }
 
   // Wakeup detail sub-screen
+  // 予約した起動の詳細画面
   if (viewingWakeup) {
     return (
       <WakeupDetailView
@@ -266,6 +282,7 @@ export function CrontabDialog({
 }
 
 // ── Sub-components ───────────────────────────────────────────────────────────
+// ── 子コンポーネント ───────────────────────────────────────────────────────────
 
 interface CrontabTabContentProps {
   tasks: CronTask[];
@@ -274,6 +291,8 @@ interface CrontabTabContentProps {
   emptyMessage: string;
   showExpiry?: boolean;
   /** True for the Session tab — suppresses ownership tags and grouping. */
+  // セッションタブでは真になる。
+  // 所有者の表示と所有者別のグループ分けを省く。
   isSessionTab?: boolean;
 }
 
@@ -286,6 +305,7 @@ function getShortExpiry(task: CronTask): string {
     return `${days}d`;
   }
   // Default: 7 days from creation
+  // 既定の有効期限は作成から7日後。
   const remaining = Math.ceil(
     (task.createdAt + 7 * 24 * 60 * 60 * 1000 - Date.now()) /
       (24 * 60 * 60 * 1000),
@@ -302,6 +322,10 @@ function getShortExpiry(task: CronTask): string {
  * fire, and never carry createdBySessionId — classifying them would label
  * every one of them 'unclaimed', which is both wrong and unactionable.
  */
+// 表示用の所有者グループ。
+// 数値の小さい順に、0はこのセッションに属し操作可能、1は未割り当てで引き受けるか判断できるもの、2は別セッションが所有する読み取り専用のもの。
+// セッション限定タスクは専用ストアにあり、常に実行対象で createdBySessionId を持たないため、この分類を行わない。
+// 分類すると全件が誤って「未割り当て」と表示され、引き受ける操作もできない。
 function ownershipRank(
   task: CronTask,
   isSessionTask: boolean,
@@ -314,6 +338,8 @@ function ownershipRank(
 }
 
 /** Next fire time for sorting; tasks that never fire sort last within their group. */
+// 並べ替えに使う次回実行時刻。
+// 今後実行されないタスクは同じグループの末尾に置く。
 function nextFireForSort(task: CronTask): number {
   const anchor = task.lastFiredAt ?? task.createdAt;
   return nextCronRunMs(task.cron, anchor) ?? Number.POSITIVE_INFINITY;
@@ -323,6 +349,8 @@ function nextFireForSort(task: CronTask): number {
  * Shorten a session UUID for list rows. 8 chars matches the width of the
  * task ids shown in the same column layout; the full id is on the detail page.
  */
+// 一覧ではセッションの UUID をタスク ID と同じ8文字に短縮する。
+// 詳細画面では完全な ID を表示する。
 function shortSessionId(id: string): string {
   return id.slice(0, 8);
 }
@@ -336,6 +364,9 @@ function shortSessionId(id: string): string {
  * 48 columns and drag every later column out of line. ink measures display
  * width, so a Box of width N is genuinely N columns wide whatever it contains.
  */
+// タスク一覧の幅は端末の桁数で指定し、固定幅の Ink の Box で列をそろえる。
+// padEnd は JavaScript の文字数で埋めるため、たとえば幅2の文字を24個並べると端末上では48桁になり、後続の列がずれる。
+// Ink は表示幅を測るため、内容にかかわらず幅 N の Box を N 桁に保てる。
 const COL_SCHEDULE = 24;
 const COL_EXPIRY = 8;
 /**
@@ -343,15 +374,21 @@ const COL_EXPIRY = 8;
  * ordinary numbers. Three-digit ceilings run a little longer and truncate, which
  * is the right trade: widening for them would cost the prompt column on every row.
  */
+// 通常の数値なら「3/10 turns · 12.5/50 credits」のような表示が28桁に収まる。
+// 上限が3桁で収まらない場合は末尾を省く。
+// まれなケースのために全行のプロンプト欄を狭めずに済む。
 const COL_USAGE = 30;
 const COL_OWNER = 24;
 /** Prompt never shrinks below this before wider columns start dropping. */
+// プロンプトがこの最小幅に達したら、さらに狭める前に他の広い列を省く。
 const COL_PROMPT_MIN = 20;
 
 /**
  * Widest gutter BaseSelectionList can draw before our content. Used only for
  * the fit calculation below.
  */
+// BaseSelectionList が内容の左に描く余白の最大幅。
+// 下の表示可否の計算にだけ使う。
 const LEFT_GUTTER_MAX = 8;
 
 /**
@@ -366,6 +403,11 @@ const LEFT_GUTTER_MAX = 8;
  * with the process, but so does the task, and while it is running its cost is as
  * worth knowing as any other's.
  */
+// 端末幅に収まる任意の列を選ぶ。
+// タスク固有の内容を示すプロンプト欄の広さを確保するため、右側の列から省く。
+// セッションタブのタスクはこのプロセスに属し、所有者の値が常に空なので、端末幅にかかわらず所有者欄を省く。
+// 使用量は両方のタブに表示する。
+// セッションのカウンターはプロセスとともに失われるが、タスク自体も同様であり、稼働中は他のタスクと同じように費用を確認できる。
 function visibleColumns(
   terminalWidth: number,
   showExpiry: boolean,
@@ -393,6 +435,10 @@ function visibleColumns(
  * saves a few characters at the cost of making the reader decode the unit of the
  * one number here that is money.
  */
+// 消費量を上限と並べて表示し、示す値がなければ空にする。
+// ユーザーが設定した上限は、初回実行前でも一覧で確認できるようにする。
+// どのターンも未計測なら、無料だったように見える「0 credits」の代わりに金額を省く。
+// 列幅に余裕があるので、お金を表す単位は省略せず「credits」と書く。
 function usageCell(task: CronTask): string {
   const parts: string[] = [];
   const fires = task.fireCount ?? 0;
@@ -405,6 +451,8 @@ function usageCell(task: CronTask): string {
     // Em dash, not 0, and the same glyph the detail view uses. A task with a
     // ceiling it has not been metered against has an unknown spend; "0/50" would
     // report it as having cost nothing, which is a different claim.
+    // 上限が設定されていても未計測なら、消費量は不明。
+    // 「0/50」では無料だったように読めるため、詳細画面と同じダッシュを使う。
     const spent =
       task.creditsUsed !== undefined ? formatCredits(task.creditsUsed) : '—';
     parts.push(`${spent}/${task.maxCredits} credits`);
@@ -412,6 +460,8 @@ function usageCell(task: CronTask): string {
     // Compared on the number, not the formatted string: formatCredits(1) is
     // "1.00", which never equals "1", so a string comparison here would spell
     // "1.00 credits" and never reach the singular at all.
+    // 単数形は書式設定前の数値で判定する。
+    // formatCredits(1) が返す「1.00」は文字列の「1」と一致しないため、文字列で比較すると単数でも「1.00 credits」と表示されてしまう。
     const spent = formatCredits(task.creditsUsed);
     parts.push(`${spent} credit${task.creditsUsed === 1 ? '' : 's'}`);
   }
@@ -438,6 +488,8 @@ function CrontabTabContent({
 
   // Display order: ownership group, then soonest fire first. Purely a view
   // concern — the on-disk task order is left untouched.
+  // 所有者のグループごとに、次の実行が早い順に表示する。
+  // この順序は画面上にのみ適用し、ディスク上の並び順は保持する。
   const ordered = [...tasks].sort((a, b) => {
     const rankDiff =
       ownershipRank(a, isSessionTab, ownerSessionId) -
@@ -451,6 +503,8 @@ function CrontabTabContent({
     // Kept as a plain-text digest for accessibility and for any consumer that
     // reads label rather than the rendered tree; the visible row comes from
     // renderTaskRow below.
+    // アクセシビリティと、描画ツリーではなく label を読む利用側のために、プレーンテキストの要約を残す。
+    // 実際の表示行は下の renderTaskRow が作る。
     label: `${t.cron} ${cronToHuman(t.cron)} ${stripSentinels(t.prompt)}`,
     value: t,
   }));
@@ -463,12 +517,18 @@ function CrontabTabContent({
   // trailing dot, so that gutter is numberColWidth + 4. The enclosing panel
   // offsets the header line and the rows equally, so matching this one number
   // is enough. Pinned by the layout test.
+  // 見出しと値をそろえる字下げ。
+  // BaseSelectionList の行には左の空白1桁、選択記号2桁、項目番号、右の余白1桁があり、番号末尾の点は numberColWidth に含まれるので、左の余白は numberColWidth + 4 桁になる。
+  // 外側のパネルは見出しと行に等しく余白を加えるため、この値をそろえればよい。
+  // 配置テストで位置を確認する。
   const gutter = numberColWidth + 4;
   // The task column gets an explicit width rather than flexGrow. The header and
   // the rows live in different flex parents (rows are nested inside
   // BaseSelectionList's own row Box), so a grow factor resolves to different
   // widths in each and the columns drift apart. One computed number used by
   // both keeps them locked together.
+  // タスク欄は flexGrow ではなく見出しと共通の計算済み幅を使う。
+  // データ行は BaseSelectionList の Box の中にあり、見出しと親の要素が異なるので、伸長係数を同じにしても最終的な幅が異なり列がずれる。
   const promptWidth = Math.max(
     COL_PROMPT_MIN,
     terminalWidth -
@@ -489,6 +549,8 @@ function CrontabTabContent({
     // No warning glyph here: U+26A0 has ambiguous width, so ink measures it as
     // one column while many terminals draw it as two. That shifts everything
     // after it and breaks the very column alignment this table exists for.
+    // U+26A0 の警告記号は Ink が1桁と測っても多くの端末で2桁に描画される。
+    // 後の列の位置がずれるため、ここでは使わない。
     const owner =
       rank === 0
         ? 'this session'
@@ -498,15 +560,19 @@ function CrontabTabContent({
     const human = cronToHuman(t.cron);
     // Every expression is phraseable now, but stay defensive: never print the
     // expression twice if cronToHuman ever falls back again.
+    // 現在はすべての式を言葉で表せる。
+    // 将来 cronToHuman が変換できない式をそのまま返しても、同じ式を二度表示しないようにする。
     const humanReads = human !== t.cron ? human : '';
     // The whole row takes the selection colour, the reading line included.
     // Leaving it dim made a selected row look half-highlighted.
+    // 説明文の行にも同じ選択色を付ける。
+    // 薄く表示したままだと、選択行が途中までしか強調されていないように見える。
     const secondary = isSelected ? titleColor : theme.text.secondary;
 
     return (
       <Box flexDirection="column">
         {/* First line: the aligned columns. Only the raw expression sits in the
-            schedule column; the human reading gets its own line below. */}
+            schedule column; the human reading gets its own line below.（1行目に位置をそろえた各列を表示する。予定欄には式だけを置き、言葉による説明は次の行に回す。） */}
         <Box flexDirection="row" overflow="hidden">
           <Box width={COL_SCHEDULE} flexShrink={0}>
             <Text color={titleColor} wrap="truncate">
@@ -517,7 +583,7 @@ function CrontabTabContent({
           {/* Task prompt. An explicit width, shared with the header, is what
               keeps the columns to its right aligned across rows. ink truncates by
               display width, so a CJK prompt fills the column rather than being
-              cut at a character count. */}
+              cut at a character count.（タスクのプロンプト。見出しと同じ固定幅を割り当て、右側の列を各行でそろえる。Ink は表示幅で切り詰めるので、CJK 文字を含んでも文字数で早く打ち切らず、欄の幅まで使える。） */}
           <Box
             width={promptWidth}
             flexShrink={0}
@@ -568,7 +634,7 @@ function CrontabTabContent({
 
         {/* Second line: the human reading, on its own row. Nothing is to its
             right on this line, so it is free to run the full width instead of
-            being clipped to the schedule column. */}
+            being clipped to the schedule column.（2行目は予定の説明文だけに使う。右側には他の列がなく、予定欄の幅に制限されず行全体を使える。） */}
         {humanReads !== '' && (
           <Text color={secondary} wrap="truncate">
             {humanReads}
@@ -585,7 +651,7 @@ function CrontabTabContent({
           problem this feature fixes only arises in the data rows — and a single
           Text sidesteps the flex interactions that made a spacer sibling land
           a column off. Offsets mirror the Box widths used by renderTaskRow, so
-          the titles sit above their values. */}
+          the titles sit above their values.（見出しは Box を並べず、空白で位置をそろえた1行の Text で描く。見出しはすべて ASCII なので padEnd で正確に位置を合わせられ、余白の要素と他の要素の伸縮で1桁ずれることもない。各見出しを renderTaskRow の Box と同じ位置に置き、値の真上にそろえる。） */}
       <Text bold color={theme.text.secondary}>
         {' '.repeat(gutter) +
           'SCHEDULE'.padEnd(COL_SCHEDULE) +
@@ -629,6 +695,8 @@ function WakeupTabContent({
   // A wakeup has no cron expression, but it has the same two ideas: an exact
   // firing point and a reading of it. Rendering them the way the task tabs do
   // keeps all three tabs consistent.
+  // 予約した起動には cron 式がないが、正確な起動時刻と読みやすい説明の両方がある。
+  // タスクのタブと同じ方法で表示し、3つのタブの表記をそろえる。
   const details = cronManager.getWakeupDetails();
   const prompt = details?.prompt ? stripSentinels(details.prompt) : '';
   const gutter = 1 + 4;
@@ -692,6 +760,7 @@ function WakeupTabContent({
 }
 
 // ── Wakeup Detail View ─────────────────────────────────────────────────────
+// 予約した起動の詳細画面
 
 const WAKEUP_DELAY_OPTIONS = [
   { label: '30 seconds', seconds: 30 },
@@ -720,6 +789,7 @@ function WakeupDetailView({
 
   useInput((input, key) => {
     // Delay selection mode
+    // 起動までの待ち時間を選ぶモード
     if (editMode === 'delay') {
       if (key.upArrow) setSelectionIdx((i) => Math.max(0, i - 1));
       else if (key.downArrow)
@@ -735,6 +805,7 @@ function WakeupDetailView({
     }
 
     // Prompt edit mode
+    // プロンプトを編集するモード
     if (editMode === 'prompt') {
       if (key.return) {
         if (editBuffer.trim()) {
@@ -752,6 +823,7 @@ function WakeupDetailView({
     }
 
     // Normal mode
+    // 通常の操作モード
     if (input === 'd' || input === 'D') {
       onCancel();
     } else if (input === 's' || input === 'S') {
@@ -854,10 +926,13 @@ function WakeupDetailView({
 }
 
 // ── Task Detail View (with keyboard handling) ────────────────────────────────
+// キー操作を備えたタスク詳細画面
 
 interface TaskDetailViewProps {
   task: CronTask;
   /** True when the task lives in this process's session store (not on disk). */
+  // タスクがこのプロセスのセッションストアにある場合は真。
+  // ディスクに保存するタスクは対象外。
   isSessionTask?: boolean;
   onDelete: () => void;
   onBack: () => void;
@@ -869,6 +944,7 @@ function getExpiryLabel(task: CronTask): string {
   if (task.expiresAt)
     return `Expires ${formatTime(task.expiresAt)} (in ${formatRelative(task.expiresAt)})`;
   // Default: 7 days from creation
+  // 既定の有効期限は作成から7日後。
   const defaultExpiry = task.createdAt + 7 * 24 * 60 * 60 * 1000;
   return `Default 7d (${formatTime(defaultExpiry)})`;
 }
@@ -876,6 +952,7 @@ function getExpiryLabel(task: CronTask): string {
 const EXPIRY_OPTIONS = ['1d', '7d', '14d', '30d', '90d', 'permanent'] as const;
 
 // Predefined schedule intervals (cron expressions)
+// あらかじめ用意した実行間隔を表す cron 式。
 const SCHEDULE_OPTIONS = [
   { label: 'Every 1 min', cron: '*/1 * * * *' },
   { label: 'Every 2 min', cron: '*/2 * * * *' },
@@ -896,6 +973,8 @@ const SCHEDULE_OPTIONS = [
  * A fractional cost has to stay distinguishable from no cost, so small values
  * keep their decimals; large ones do not need them.
  */
+// 金額の大きさに合わせてクレジットの表示精度を調整する。
+// 少額は無料と区別できるよう小数を残し、大きな額は小数を省く。
 function formatCredits(credits: number): string {
   if (credits === 0) return '0';
   if (credits < 0.01) return '<0.01';
@@ -914,6 +993,9 @@ function formatCredits(credits: number): string {
  * Spend and ceiling are deliberately on the same line per dimension. Showing a
  * total without its limit invites the reader to guess how much room is left.
  */
+// タスクの消費量を、設定されている上限と並べて表示する。
+// 上限がなくても消費量自体に意味があるため、表示できる値が何もない場合だけ行を省く。
+// 項目ごとに消費量と上限を同じ行に置くと、どれだけ余裕が残っているかを確認できる。
 function BudgetRows({ task }: { task: CronTask }): React.JSX.Element | null {
   const fires = task.fireCount ?? 0;
   const credits = task.creditsUsed;
@@ -925,6 +1007,8 @@ function BudgetRows({ task }: { task: CronTask }): React.JSX.Element | null {
     task.maxTurns !== undefined ? `${fires} / ${task.maxTurns}` : `${fires}`;
   // An unmetered task shows a dash rather than 0: nothing was measured, which is
   // a different claim from having cost nothing.
+  // 未計測のタスクにはダッシュを表示する。
+  // ゼロと表示すると、実測した結果、費用がかからなかったように読める。
   const spend = credits !== undefined ? formatCredits(credits) : '—';
   const cost =
     task.maxCredits !== undefined ? `${spend} / ${task.maxCredits}` : spend;
@@ -976,10 +1060,12 @@ function TaskDetailView({
   const [selectionIdx, setSelectionIdx] = useState(0);
   const [editBuffer, setEditBuffer] = useState('');
   // Preserve sentinel prefix for prompt editing
+  // プロンプトの編集時に先頭の内部マーカーを保持する。
   const sentinelPrefix = extractSentinelPrefix(task.prompt);
 
   useInput((input, key) => {
     // Expiry selection mode
+    // 有効期限を選ぶモード
     if (editMode === 'expiry') {
       if (key.upArrow) setSelectionIdx((i) => Math.max(0, i - 1));
       else if (key.downArrow)
@@ -1003,13 +1089,15 @@ function TaskDetailView({
     }
 
     // Schedule selection mode (interactive picker)
+    // 選択肢から実行予定を選ぶモード
     if (editMode === 'schedule') {
       if (key.upArrow) setSelectionIdx((i) => Math.max(0, i - 1));
       else if (key.downArrow)
-        setSelectionIdx((i) => Math.min(SCHEDULE_OPTIONS.length, i + 1)); // +1 for "Custom" option
+        setSelectionIdx((i) => Math.min(SCHEDULE_OPTIONS.length, i + 1)); // +1 for "Custom" option（「Custom」の選択肢を1件分加える。）
       else if (key.return) {
         if (selectionIdx === SCHEDULE_OPTIONS.length) {
           // "Custom" selected → switch to text input
+          // 「Custom」が選ばれたらテキスト入力に切り替える。
           setEditBuffer('');
           setEditMode('schedule-custom');
         } else {
@@ -1024,6 +1112,7 @@ function TaskDetailView({
     }
 
     // Schedule custom input mode (e.g. "5m", "2h", "30s")
+    // 5m、2h、30s などの間隔を直接入力するモード。
     if (editMode === 'schedule-custom') {
       if (key.return) {
         const cron = intervalToCron(editBuffer);
@@ -1032,6 +1121,8 @@ function TaskDetailView({
           setEditMode('none');
         }
         // Invalid input — stay in edit mode (user can Esc to cancel)
+        // 無効な入力なら編集モードにとどまる。
+        // Esc で取り消せる。
       } else if (key.escape) {
         setEditMode('none');
       } else if (key.backspace || key.delete) {
@@ -1044,6 +1135,9 @@ function TaskDetailView({
 
     // Ceiling entry. An empty value clears the ceiling rather than being rejected,
     // which is the only way to undo a limit from here.
+    // 上限を入力する。
+    // 空欄は入力エラーにせず、設定済みの上限を解除する。
+    // この画面で上限を取り消すにはこの操作を使う。
     if (editMode === 'max-turns' || editMode === 'max-credits') {
       if (key.return) {
         const raw = editBuffer.trim();
@@ -1064,6 +1158,8 @@ function TaskDetailView({
           }
           // Anything else leaves the field open rather than silently accepting a
           // ceiling that would retire the task immediately. Esc cancels.
+          // 他の入力が来た場合は項目を開いたままにし、タスクを直ちに終了させるような上限を受理しない。
+          // Esc で取り消せる。
         }
       } else if (key.escape) {
         setEditMode('none');
@@ -1076,10 +1172,12 @@ function TaskDetailView({
     }
 
     // Prompt text edit mode (pre-filled with CLEAN content, sentinel preserved on save)
+    // プロンプトの編集欄には内部マーカーを取り除いた本文を入れ、保存時にマーカーを戻す。
     if (editMode === 'prompt') {
       if (key.return) {
         if (editBuffer.trim()) {
           // Re-prepend sentinel prefix so loop.md injection keeps working
+          // loop.md の内容を引き続き挿入できるよう、先頭の内部マーカーを戻す。
           const newPrompt = sentinelPrefix + editBuffer.trim();
           void cronManager
             .updateTask(task.id, { prompt: newPrompt })
@@ -1097,12 +1195,14 @@ function TaskDetailView({
     }
 
     // Normal mode
+    // 通常の操作モード
     if (input === 'd' || input === 'D') onDelete();
     else if (input === 'e' || input === 'E') {
       setSelectionIdx(0);
       setEditMode('expiry');
     } else if (input === 's' || input === 'S') {
       // Find closest match to current cron
+      // 現在の cron 式に最も近い選択肢を探す。
       const currentIdx = SCHEDULE_OPTIONS.findIndex(
         (o) => o.cron === task.cron,
       );
@@ -1110,6 +1210,7 @@ function TaskDetailView({
       setEditMode('schedule');
     } else if (input === 'p' || input === 'P') {
       // Strip sentinels for editing — user shouldn't see internal markers
+      // 編集中に内部マーカーが見えないよう、取り除いて表示する。
       setEditBuffer(stripSentinels(task.prompt));
       setEditMode('prompt');
     } else if (input === 't' || input === 'T') {
@@ -1123,6 +1224,8 @@ function TaskDetailView({
     } else if (input === 'c' || input === 'C') {
       // Claim this task for the current session. Session-only tasks are
       // already private to this session, so claiming them is meaningless.
+      // このセッションがタスクを引き受ける。
+      // セッション限定のタスクはすでにそのセッション専用なので、引き受ける操作は必要ない。
       if (isSessionTask) return;
       if (task.createdBySessionId !== ownerSessionId) {
         void cronManager.claimTask(task.id).then(onExpiryChanged);
@@ -1140,7 +1243,7 @@ function TaskDetailView({
 
       {/* Schedule follows the same convention as the list: the expression
          first, its reading underneath. The reading is dropped when cronToHuman
-         has nothing to add beyond the expression itself. */}
+         has nothing to add beyond the expression itself.（一覧と同じく、予定には先に式を、その下に説明文を表示する。cronToHuman が式と同じ文字列を返す場合は説明文を省く。） */}
       <Text>
         <Text color="gray">│</Text> <Text bold>Schedule</Text> {task.cron}
       </Text>

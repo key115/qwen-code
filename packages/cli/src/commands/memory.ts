@@ -15,6 +15,9 @@ import { ignoreBrokenPipe } from '../utils/stdioHelpers.js';
 // truncates it on a pipe. A reader that left (EPIPE) must not fail an
 // already-committed import: the write is lost with the reader, so resolve it
 // instead of rejecting.
+// このコマンドは結果を標準出力に書く。
+// 非同期の書き込みを待たずに終了するとパイプ経由の出力が途切れる。
+// 読み手が先に閉じた場合（EPIPE）は、すでに確定したインポートを失敗扱いしないよう、書き込みの失敗をそのまま完了として扱う。
 const writeStdoutLineFlushed = (message: string): Promise<void> =>
   new Promise((resolve, reject) =>
     process.stdout.write(

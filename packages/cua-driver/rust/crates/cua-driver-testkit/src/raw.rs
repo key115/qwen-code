@@ -7,6 +7,16 @@
 //! malformed frames), and read each raw response line in order. `RawDriver`
 //! gives them exactly that, shared across the `protocol_*` test files so they
 //! don't each re-implement `send_request`/`read_response`.
+//!
+//! 生の JSON-RPC を送受信する。要求と応答を一組ずつ扱い、**自動初期化は行わない**。
+//!
+//! [`crate::McpDriver`] は起動時に `initialize` を自動実行し、
+//! `tools/call` だけを公開するので、動作テストに向いている。一方、
+//! MCP の*プロトコル*テストは `initialize` のハンドシェイクを自分で進め、
+//! 任意のメソッド（`tools/list`、`unknown/method`、あるいは不正な形式の
+//! フレーム）を送って未加工の応答を 1 行ずつ順に読み取る必要が
+//! ある。`RawDriver` がこの操作を提供するため、各 `protocol_*`
+//! テストファイルが `send_request` と `read_response` を再実装せずに済む。
 
 use std::io::{BufRead, BufReader, Write};
 use std::process::{ChildStdin, ChildStdout, Command, Stdio};
@@ -19,6 +29,9 @@ use crate::reaper::{spawn_in_job, ChildReaper};
 
 /// A spawned cua-driver with raw stdio access and no handshake performed.
 /// Killed on drop.
+///
+/// 標準入出力に直接アクセスできる起動済みの cua-driver。
+/// ハンドシェイクは行っておらず、破棄時に終了する。
 pub struct RawDriver {
     _reaper: ChildReaper,
     _daemon: Option<TestDaemon>,
@@ -30,6 +43,10 @@ impl RawDriver {
     /// Process id of the daemon that owns platform UI state, when this raw
     /// transport is daemon-backed. Linux lifecycle tests use it to inspect
     /// the daemon's kernel thread accounting without relying on `ps` races.
+    ///
+    /// デーモン経由の通信の場合に、プラットフォームの UI 状態を所有する
+    /// デーモンのプロセス ID。Linux のライフサイクルテストは `ps` の
+    /// 実行タイミングに左右されず、デーモンのカーネルスレッドの数を調べられる。
     pub fn daemon_pid(&self) -> Option<u32> {
         self._daemon.as_ref().map(|daemon| daemon.pid)
     }
@@ -37,6 +54,10 @@ impl RawDriver {
     /// Spawn the driver with piped stdio. Returns `None` (with a skip eprintln)
     /// if the binary isn't built — callers early-return so an un-built binary
     /// skips rather than fails.
+    ///
+    /// 標準入出力をパイプにしてドライバーを起動する。バイナリが
+    /// 未ビルドならスキップを示すメッセージを標準エラーに出し
+    /// て `None` を返す。呼び出し元は早期に戻り、テストをスキップする。
     pub fn spawn() -> Option<Self> {
         Self::spawn_daemon_backed(false, &[])
     }
@@ -45,6 +66,11 @@ impl RawDriver {
     ///
     /// Permission-mode tests use this to model a trusted host's launch-time
     /// configuration without mutating the test process environment.
+    ///
+    /// 明示したテスト環境を使い、デーモン経由のドライバーを起動する。
+    ///
+    /// 権限モードのテストが使う。テストプロセスの環境を
+    /// 変更せず、信頼済みホストによる起動時設定を再現する。
     pub fn spawn_with_env(env: &[(&str, &str)]) -> Option<Self> {
         Self::spawn_daemon_backed(false, env)
     }
@@ -52,11 +78,17 @@ impl RawDriver {
     /// Spawn a daemon-backed raw driver with the certified platform overlay
     /// host enabled. Cursor protocol tests use this deliberately; ordinary
     /// protocol tests keep the no-overlay daemon so they remain headless.
+    ///
+    /// 検証済みのプラットフォーム用オーバーレイホストを有効にし、デーモン経由でプロトコルを
+    /// 直接扱うドライバーを起動する。カーソルのプロトコルテストで明示的に使い、通常の
+    /// プロトコルテストではオーバーレイのないデーモンを使ってヘッドレス動作を維持する。
     pub fn spawn_with_overlay() -> Option<Self> {
         Self::spawn_daemon_backed(true, &[])
     }
 
     /// Spawn an overlay-enabled daemon with explicit trusted launch settings.
+    ///
+    /// 信頼済みの起動設定を明示して、オーバーレイを有効にしたデーモンを起動する。
     pub fn spawn_with_overlay_and_env(env: &[(&str, &str)]) -> Option<Self> {
         Self::spawn_daemon_backed(true, env)
     }
@@ -97,6 +129,11 @@ impl RawDriver {
     ///
     /// Standalone macOS intentionally retains the signed app/service topology,
     /// so this helper is available only where bare `mcp` owns its runtime.
+    ///
+    /// サービスを介さず、そのプラットフォームで既定の直接実行型 MCP ランタイムを起動する。
+    ///
+    /// macOS の単独実行では署名済みアプリ／サービス構成を意図的に維持する。そのため、
+    /// この補助関数を使えるのは単独の `mcp` がランタイムを所有するプラットフォームに限る。
     #[cfg(not(target_os = "macos"))]
     pub fn spawn_direct() -> Option<Self> {
         Self::spawn_direct_with_args(&["mcp"])
@@ -106,6 +143,11 @@ impl RawDriver {
     ///
     /// Unlike [`Self::spawn_direct`], this is available on macOS because the
     /// caller has deliberately opted out of the signed app/service default.
+    ///
+    /// サービスを介さず、明示的に選択した直接実行型 MCP ランタイムを起動する。
+    ///
+    /// [`Self::spawn_direct`] とは異なり、呼び出し元が既定の署名済みアプリ
+    /// ／サービス構成を意図的に使わない選択をしているため、macOS でも利用できる。
     pub fn spawn_explicit_direct() -> Option<Self> {
         Self::spawn_direct_with_args(&["mcp", "--direct"])
     }
@@ -139,6 +181,8 @@ impl RawDriver {
     }
 
     /// Write one JSON-RPC frame (newline-delimited) and flush.
+    ///
+    /// 改行区切りの JSON-RPC フレームを 1 件書き込み、フラッシュする。
     pub fn send(&mut self, req: &Value) {
         writeln!(self.stdin, "{}", serde_json::to_string(req).unwrap()).unwrap();
         let _ = self.stdin.flush();
@@ -146,6 +190,9 @@ impl RawDriver {
 
     /// Read and parse the next response line. Panics on read/parse failure
     /// (a malformed or missing response is a protocol-test failure).
+    ///
+    /// 次の応答行を読み取って解析する。読み取りや解析に失敗すると
+    /// パニックになる。応答の欠落や形式不正はプロトコルテストの失敗である。
     pub fn recv(&mut self) -> Value {
         let mut line = String::new();
         self.stdout

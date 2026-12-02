@@ -146,6 +146,11 @@ function copyMcpServers(
     // Claude keys transport off a `type` field; Qwen keys off which URL field is
     // set. Normalize so a Claude `type: 'http'` server connects over streamable
     // HTTP instead of being mistaken for SSE.
+    //
+    // 日本語
+    // Claude は `type` でトランスポートを選び、Qwen はどの URL フィールドが設定されているかで選ぶ。
+    // Claude の `type: 'http'` のサーバーを SSE と誤認せず、
+    // Streamable HTTP で接続するよう設定を正規化する。
     servers[name] = normalizeClaudeMcpServer(serverConfig as MCPServerConfig);
   }
 }

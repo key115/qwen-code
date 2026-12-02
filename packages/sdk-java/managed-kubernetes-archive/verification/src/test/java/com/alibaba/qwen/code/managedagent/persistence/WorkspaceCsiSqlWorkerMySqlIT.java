@@ -60,7 +60,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
-/** Real MySQL/native HTTP/file chain; placement and mount provenance are explicit fixtures. */
+/** Real MySQL/native HTTP/file chain; placement and mount provenance are explicit fixtures. （実際の MySQL、ネイティブ HTTP、ファイルをつないで検証する。配置とマウントの出所はテストデータで明示する。） */
 class WorkspaceCsiSqlWorkerMySqlIT {
     private static final ObjectMapper JSON = new ObjectMapper().findAndRegisterModules()
             .enable(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS);
@@ -176,6 +176,7 @@ class WorkspaceCsiSqlWorkerMySqlIT {
         var properties = new ManagedAgentProperties();
         properties.setAgentRevision("construction-fixture/1");
         // Wired as in production, so the receipt commits below reach the capture guard.
+        // 本番と同じ接続関係を使い、以下の受領記録のコミットが記録用のガードに届くようにする。
         var toolResults = new JdbcManagedToolResultStore(jdbc, manager,
                 com.alibaba.qwen.code.managedagent.VerificationFixtures.managedAgentStore(jdbc, JSON,
                         java.time.Clock.systemUTC(), ignored -> {}, new JdbcManagedWorkspaceRegistry(jdbc), properties,
@@ -188,6 +189,8 @@ class WorkspaceCsiSqlWorkerMySqlIT {
         var mappedClient = mock(HttpClient.class);
         when(mappedClient.followRedirects()).thenReturn(HttpClient.Redirect.NEVER);
         // Only the destination changes; production transport serializes and verifies every wire envelope.
+        // 変更するのは送信先だけである。通信上の各エンベロープは
+        // 本番のトランスポートが直列化して検証する。
         doAnswer(call -> {
             HttpRequest original = call.getArgument(0);
             assertThat(original.uri().getHost()).isEqualTo("10.4.0.8");
@@ -436,6 +439,9 @@ class WorkspaceCsiSqlWorkerMySqlIT {
                 // The receipts of those executions were committed through the private CSI
                 // lane, which records none for projection. The journal commit component still holds the
                 // result store, so the zero below is the capture guard's, not a missing store's.
+                // それらの実行の受領記録は、投影用に何も記録しない非公開の CSI 経路でコミットされた。
+                // ジャーナルのコミット処理は引き続き結果ストアを保持しているため、以下で確認する
+                // ゼロは、ストアが存在しないからではなく、記録用のガードが働いた結果である。
                 assertThat(journal).extracting("commits.toolResults").isSameAs(toolResults);
                 assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_operation"
                         + " WHERE operation_kind = 'TOOL_RESULT_PROJECTION'", Integer.class)).isZero();
@@ -660,6 +666,9 @@ class WorkspaceCsiSqlWorkerMySqlIT {
         // MySQL 8 reports row-lock waits through performance_schema.data_lock_waits;
         // MariaDB 10.11 kept the older information_schema.INNODB_LOCK_WAITS pair and
         // dropped the performance_schema tables. Both yield the same four columns.
+        // MySQL 8 は行ロック待ちを performance_schema.data_lock_waits で報告する。
+        // MariaDB 10.11 は従来の information_schema.INNODB_LOCK_WAITS を使う組み合わせを残し、
+        // 対応する performance_schema テーブルを廃止した。どちらでも同じ 4 列が得られる。
         private static List<Map<String, Object>> lockWaits(ManagedSchemaJdbcTemplate jdbc) {
             boolean mariaDb = jdbc.queryForObject("SELECT VERSION()", String.class)
                     .contains("MariaDB");

@@ -53,6 +53,13 @@ import java.util.function.Supplier;
  * record in a file-backed H2 database behind a TCP server, so a restarted or
  * second Broker sees the same rows. The gate reads those rows directly.
  * Missing prerequisites fail the gate; nothing is skipped.
+ *
+ * ステージ F の障害ゲートに用いる複数プロセスのテスト環境（FG1）。ゲートは実際の Broker
+ * JVM（FaultGateBroker）を起動し、同梱の本物のワーカー（node dist/cli.js
+ * managed-runtime-worker）をプロビジョニングする。各 Broker とワーカーの間には FaultProxy
+ * を置き、すべての記録を TCP サーバー経由のファイルベース H2 データベースに保存する。
+ * そのため再起動後の Broker や別の Broker から同じ行を参照できる。ゲートはそれらの行を直接読む。
+ * 前提が欠けていればスキップせず失敗する。
  */
 public final class FaultGateRig implements AutoCloseable {
     public static final String CLI_PROPERTY = "qwen.cli.entry";
@@ -68,22 +75,27 @@ public final class FaultGateRig implements AutoCloseable {
                     .getBytes(StandardCharsets.US_ASCII));
 
     public enum Provisioner {
-        /** The production provisioner alone: owns workers in memory. */
+        /** The production provisioner alone: owns workers in memory. （本番のプロビジョナー単体。ワーカーの所有情報をメモリに保持する。） */
         LOCAL_PROCESS,
-        /** Production durable store; test host identity is injected only on non-Linux hosts. */
+        /** Production durable store; test host identity is injected only on non-Linux hosts.
+         * 本番の永続ストア。テスト用のホスト識別情報を注入するのは Linux 以外のホストに限る。
+         */
         DURABLE_LOCAL_PROCESS,
         TRUSTED_LOCAL_PROCESS,
-        /** The production provisioner plus a pid record a restart adopts. */
+        /** The production provisioner plus a pid record a restart adopts. （本番のプロビジョナーに、再起動後に引き継ぐための PID 記録を加えたもの。） */
         RECOVERABLE
     }
 
     public enum Placement {
-        /** Boot v1 and attestation v2: the tool path of FG1-FG4. */
+        /** Boot v1 and attestation v2: the tool path of FG1-FG4. （起動 v1 と実体検証 v2。FG1～FG4 のツール経路に使う。） */
         LEGACY,
         /**
          * managed-context/1 (W0c): boot v2 and attestation v3 for the
          * Workspace execution profile, and a Session context that acquire
          * installs and activates before any tool runs.
+         *
+         * managed-context/1（W0c）。Workspace 実行プロファイル向けの起動 v2、実体検証 v3 に加え、
+         * ツールを実行する前に取得処理が設定して有効化するセッションコンテキストを使う。
          */
         MANAGED
     }
@@ -91,10 +103,12 @@ public final class FaultGateRig implements AutoCloseable {
     public final Path root;
     public final Path workspace;
     public final Placement placement;
-    /** Where the Session's tools run: the Workspace, or its context. */
+    /** Where the Session's tools run: the Workspace, or its context. （セッションのツールの実行先。Workspace またはそのコンテキスト。） */
     public final Path directory;
     public final RuntimeScope scope;
-    /** The Session context a MANAGED acquire installs; null for LEGACY. */
+    /** The Session context a MANAGED acquire installs; null for LEGACY.
+     * MANAGED の取得処理で設定するセッションコンテキスト。LEGACY では null。
+     */
     public final ContextBinding context;
     public final JdbcToolExecutionRepository executions;
     public final JdbcRuntimeBindingRepository bindings;
@@ -124,6 +138,7 @@ public final class FaultGateRig implements AutoCloseable {
                 AesGcmSecretProtector.fromBase64("fault-gate", SECRET_KEY));
         if (placement == Placement.MANAGED) {
             // The Workspace is the mount root; the context names a child.
+            // Workspace はマウントルートで、コンテキストはその子を指定する。
             directory = Files.createDirectories(workspace.resolve("project"));
             scope = new RuntimeScope("tenant-a", "workspace-a", "1",
                     workspace.toString(),
@@ -180,7 +195,7 @@ public final class FaultGateRig implements AutoCloseable {
         return proxy;
     }
 
-    /** A relay a gate can cut to take the database away from a Broker. */
+    /** A relay a gate can cut to take the database away from a Broker. （ゲートが接続を切り、Broker からデータベースを使えなくするための中継。） */
     public TcpRelay databaseRelay() throws IOException {
         TcpRelay relay = new TcpRelay(database.getPort());
         resources.add(relay);
@@ -243,7 +258,9 @@ public final class FaultGateRig implements AutoCloseable {
         return broker;
     }
 
-    /** SIGKILLs a Broker JVM alone and keeps its orphaned workers in view. */
+    /** SIGKILLs a Broker JVM alone and keeps its orphaned workers in view.
+     * Broker の JVM だけを SIGKILL で停止し、親を失ったワーカーは引き続き追跡する。
+     */
     public void killBroker(BrokerProcess broker) throws InterruptedException {
         orphans.addAll(broker.descendants());
         broker.kill();
@@ -254,7 +271,9 @@ public final class FaultGateRig implements AutoCloseable {
         broker.close();
     }
 
-    /** SIGKILLs a Broker's worker together with the tool processes below. */
+    /** SIGKILLs a Broker's worker together with the tool processes below.
+     * Broker のワーカーをその配下のツールプロセスとともに SIGKILL で終了する。
+     */
     public void killWorker(BrokerProcess broker) {
         List<ProcessHandle> workers = broker.workers();
         if (workers.size() != 1) {
@@ -264,7 +283,7 @@ public final class FaultGateRig implements AutoCloseable {
     }
 
     public record ToolCall(Map<String, Object> reference, String payloadJson) {
-        /** The raw reference of the immediate route: identity plus payload. */
+        /** The raw reference of the immediate route: identity plus payload. （即時実行ルートの生の参照。識別情報とペイロードからなる。） */
         public Map<String, Object> immediateReference() {
             Map<String, Object> raw = new LinkedHashMap<>(reference);
             raw.putAll(JSON.parseObject(payloadJson));
@@ -272,12 +291,14 @@ public final class FaultGateRig implements AutoCloseable {
         }
     }
 
-    /** A foreground shell call whose side effects land in the workspace. */
+    /** A foreground shell call whose side effects land in the workspace.
+     * 副作用が Workspace に現れるフォアグラウンドの Shell 呼び出し。
+     */
     public static ToolCall shell(String callId, String command) {
         return shell(SESSION, callId, command);
     }
 
-    /** A foreground shell call of another Runtime Session. */
+    /** A foreground shell call of another Runtime Session. （別の Runtime セッションのフォアグラウンド Shell 呼び出し。） */
     public static ToolCall shell(String session, String callId,
             String command) {
         Map<String, Object> input = new LinkedHashMap<>();
@@ -302,7 +323,7 @@ public final class FaultGateRig implements AutoCloseable {
         return new ToolCall(Map.copyOf(reference), payloadJson);
     }
 
-    /** The lines a tool appended to a marker file in the workspace. */
+    /** The lines a tool appended to a marker file in the workspace. （ツールが Workspace 内のマーカーファイルに追記した各行。） */
     public List<String> marker(String name) {
         return lines(workspace.resolve(name));
     }
@@ -315,7 +336,7 @@ public final class FaultGateRig implements AutoCloseable {
         return "pwd >> '" + root.resolve("runs") + "'";
     }
 
-    /** The working directory of every tool run {@link #recordRun} saw. */
+    /** The working directory of every tool run {@link #recordRun} saw. （recordRun が観測したすべてのツール実行の作業ディレクトリ。） */
     public List<String> runs() {
         return lines(root.resolve("runs"));
     }
@@ -355,13 +376,13 @@ public final class FaultGateRig implements AutoCloseable {
         await(() -> marker(name), expected::equals, name + " = " + expected);
     }
 
-    /** Proves no further side effect reaches a marker for a while. */
+    /** Proves no further side effect reaches a marker for a while. （一定の間、マーカーに追加の副作用が現れないことを確認する。） */
     public void holdMarker(String name, List<String> expected, Duration period)
             throws InterruptedException {
         hold(() -> marker(name), expected::equals, period, name);
     }
 
-    /** Waits until the database clock has passed the dispatch lease. */
+    /** Waits until the database clock has passed the dispatch lease. （データベースの時計がディスパッチリースの期限を過ぎるまで待つ。） */
     public void awaitDispatchLapse(String executionCallId)
             throws InterruptedException {
         await(() -> execution(executionCallId), record -> record
@@ -405,7 +426,7 @@ public final class FaultGateRig implements AutoCloseable {
         return value;
     }
 
-    /** Waits until a value has stopped changing for a quiet period. */
+    /** Waits until a value has stopped changing for a quiet period. （一定の静止期間にわたり値が変化しなくなるまで待つ。） */
     public static <T> T settle(Supplier<T> probe, Duration quiet, String what)
             throws InterruptedException {
         long deadline = System.nanoTime() + WAIT.toNanos();
@@ -426,7 +447,7 @@ public final class FaultGateRig implements AutoCloseable {
         return value;
     }
 
-    /** Proves a condition still holds after a quiet period. */
+    /** Proves a condition still holds after a quiet period. （一定の静止期間の後も条件が成り立つことを確認する。） */
     public static <T> void hold(Supplier<T> probe, Predicate<T> invariant,
             Duration period, String what) throws InterruptedException {
         long deadline = System.nanoTime() + period.toNanos();
@@ -445,6 +466,11 @@ public final class FaultGateRig implements AutoCloseable {
      * live workers. An execution the Broker gave up on reads UNKNOWN
      * whether its execute request timed out or its worker was gone before
      * dispatch, and neither path logs; these tell the two apart.
+     *
+     * 待機の失敗時に Broker のログだけでは分からないものを示す。各プロキシが受けた要求、recordRun
+     * が記録した実行、各 Broker の稼働中のワーカーが対象である。Broker が断念した実行は、execute
+     * の要求がタイムアウトした場合もディスパッチ前にワーカーが消えた場合も UNKNOWN になり、
+     * いずれもログに出ない。これらの情報で両者を区別する。
      */
     public String diagnostics() {
         StringBuilder text = new StringBuilder("\n--- rig ---");
@@ -478,6 +504,8 @@ public final class FaultGateRig implements AutoCloseable {
         }
         // Workers outlive a killed Broker; kill them even when a Broker's
         // graceful close already stopped the ones it owned.
+        // Broker を終了してもワーカーは動き続ける。正常終了によって Broker 自身が所有していた分をすでに
+        // 止めていても、残るワーカーを終了させる。
         ProcessTrees.kill(orphans, WAIT);
         for (AutoCloseable resource : resources) {
             resource.close();
@@ -489,6 +517,7 @@ public final class FaultGateRig implements AutoCloseable {
                     Files.deleteIfExists(path);
                 } catch (IOException ignored) {
                     // Best-effort cleanup of the rig directory.
+                    // テスト環境のディレクトリを可能な範囲で後始末する。
                 }
             });
         }

@@ -7,7 +7,7 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.regex.Pattern;
 
-/** Session-scoped connection metadata for the Hosted Harness durable store. */
+/** Session-scoped connection metadata for the Hosted Harness durable store. （Hosted Harness の永続ストアへの接続に使用する、Session ごとのメタデータ。） */
 public final class ManagedSessionStoreConnection {
     private static final Pattern TENANT_PATTERN = Pattern.compile(
             "^[A-Za-z0-9._:-]{1,128}$");
@@ -135,7 +135,7 @@ public final class ManagedSessionStoreConnection {
             return this;
         }
 
-        /** Opt-in for plaintext http on a trusted network. */
+        /** Opt-in for plaintext http on a trusted network. （信頼できるネットワークで平文の http を明示的に許可する。） */
         public Builder allowInsecureHttp(boolean allowInsecureHttp) {
             this.allowInsecureHttp = allowInsecureHttp;
             return this;

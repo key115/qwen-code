@@ -9,7 +9,9 @@ import org.slf4j.LoggerFactory;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
 
-/** Bounded maintenance of saved local bindings, independent of product Session authorization. */
+/** Bounded maintenance of saved local bindings, independent of product Session authorization.
+ * 製品の Session 認可とは独立して、保存されたローカルバインディングを上限付きで保守する。
+ */
 public final class RuntimeRecoveryCoordinator implements AutoCloseable {
     private static final Logger LOG = LoggerFactory.getLogger(RuntimeRecoveryCoordinator.class);
     private static final int BATCH_SIZE = 8;
@@ -45,6 +47,7 @@ public final class RuntimeRecoveryCoordinator implements AutoCloseable {
             LOG.warn("Saved Runtime recovery scan could not read its next batch", error);
         } catch (Error error) {
             // An Error must never leave the latch stuck; release it, then rethrow.
+            // Error が発生してもラッチを保持したままにしない。解除してから再送出する。
             running.set(false);
             throw error;
         }

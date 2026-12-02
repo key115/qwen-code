@@ -16,7 +16,7 @@ import {
 import { snapshotArgsUnavailable } from '@qwen-code/qwen-code-core/agents/workflow-snapshot.js';
 import { stripAnsiAndControl } from '@qwen-code/qwen-code-core/utils/textUtils.js';
 
-/** Runs named one by one in the notice; the rest are counted. */
+/** Runs named one by one in the notice; the rest are counted. （通知に個別の名前を載せる実行の数。残りは件数だけを表示する。） */
 const MAX_LISTED_RUNS = 3;
 
 /**
@@ -24,6 +24,11 @@ const MAX_LISTED_RUNS = 3;
  * run with how far it got, and the call that resumes it when it can be
  * resumed. For the user, not the model — it is never added to the
  * conversation.
+ *
+ * 日本語
+ * 前のプロセスが未完了のまま残した実行について、起動時に通知する。
+ * 各実行の進み具合と、再開可能な場合は再開する呼び出しを 1 行ずつ表示する。
+ * ユーザー向けの通知なので、モデルとの会話には追加しない。
  */
 export function formatInterruptedWorkflowRunsNotice(
   runs: readonly InterruptedWorkflowRun[],
@@ -60,6 +65,12 @@ export function formatInterruptedWorkflowRunsNotice(
       // the task projection. This notice is a call to paste, and on this
       // path nothing refuses it: a run whose history cannot name its args
       // would resume with none, replay nothing and re-dispatch every agent.
+      //
+      // 日本語
+      // この判定の読み取り箇所は、デーモン側の拒否、タスクへの投影、そしてここ。
+      // 通知はユーザーに貼り付ける呼び出しを案内する。この経路では拒否されないため、
+      // 履歴から引数を特定できない実行を再開すると、引数なしになり、
+      // 何も再生せず全エージェントに処理を再投入する。
       const argsNote =
         snapshotArgsUnavailable(snapshot) || hasUninlinableResumeArgs(target)
           ? ' (pass its original args too)'
@@ -77,6 +88,10 @@ export function formatInterruptedWorkflowRunsNotice(
 /**
  * Claim the runs a previous process left unfinished and describe them.
  * Never throws: a notice is not worth failing startup over.
+ *
+ * 日本語
+ * 前のプロセスが未完了のまま残した実行の処理権を取得し、その情報を返す。
+ * 通知のために起動を失敗させないよう、例外は投げない。
  */
 export async function getInterruptedWorkflowRunsNotice(
   config: Config,

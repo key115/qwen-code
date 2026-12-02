@@ -53,6 +53,7 @@ export async function handleList(
   );
 
   // Initialize to trigger extension loading and skill discovery
+  // 初期化して拡張機能の読み込みとスキルの探索を開始する。
   await config.initialize();
 
   const skillManager = config.getSkillManager();
@@ -61,6 +62,7 @@ export async function handleList(
     : skillManager.getAllSkills().filter((s) => !s.isBuiltin);
 
   // Sort skills: non-built-in first, then alphabetically by name
+  // スキルは組み込み以外を先にし、各グループ内は名前順に並べる。
   skills.sort((a, b) => {
     if (a.isBuiltin === b.isBuiltin) {
       return a.name.localeCompare(b.name);

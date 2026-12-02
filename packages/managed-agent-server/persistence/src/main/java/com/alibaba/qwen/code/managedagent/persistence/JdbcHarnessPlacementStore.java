@@ -24,7 +24,9 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 
-/** Durable ownership; an endpoint disappearing never authorizes another writer. */
+/** Durable ownership; an endpoint disappearing never authorizes another writer.
+ * 所有権は永続化する。エンドポイントが消えただけで別の書き込み主体を許可しない。
+ */
 @Repository
 @Qualifier("managedAgentTransactionManager")
 public class JdbcHarnessPlacementStore
@@ -173,6 +175,7 @@ public class JdbcHarnessPlacementStore
         }
         requireUnambiguous(session);
         // A push assignment answers any claim demand, as a push takeover does.
+        // プッシュによる引き継ぎと同様に、プッシュ割り当ても待機中の処理権の要求を満たす。
         jdbc.update("UPDATE ma_session SET harness_instance_id = ?, harness_owner_boot_id = ?,"
                 + " harness_placement_epoch = 1, harness_placement_state = 'ACTIVE', harness_claim_requested_at = NULL"
                 + " WHERE tenant_id = ? AND session_id = ?", instance, boot, tenant, session);
@@ -233,6 +236,9 @@ public class JdbcHarnessPlacementStore
         requireLimit(limit);
         // Only Sessions takeover would admit, so demand no claim can satisfy never holds a place in the
         // batch: no head, a sealed release, or a lapsed writer whose activation is known and settled.
+        // 引き継ぎ可能な Session だけを対象にし、どの取得でも満たせない需要がバッチの枠を占有しないよう
+        // にする。ヘッドがない、封印済みで解放された、または書き込み主体が失効して起動状況が既知かつ確定
+        // 済み、のいずれかである。
         return jdbc.query("SELECT " + JOIN_COLUMNS + ", CASE WHEN h.session_id IS NULL THEN 0 ELSE 1 END"
                 + " FROM ma_session m LEFT JOIN ma_session_head h"
                 + " ON h.tenant_id = m.tenant_id AND h.session_id = m.session_id AND h.head_kind = 'MANAGED_SESSION'"
@@ -268,7 +274,9 @@ public class JdbcHarnessPlacementStore
                 instance, boot, limit);
     }
 
-    /** Writer acquisition consumes the claim; the caller already holds the placement row lock. */
+    /** Writer acquisition consumes the claim; the caller already holds the placement row lock.
+     * 書き込み権の取得は処理権を消費する。呼び出し元はすでに配置行をロックしている。
+     */
     static void consumeClaim(JdbcTemplate jdbc, String tenant, String session) {
         jdbc.update("UPDATE ma_session SET harness_claim_requested_at = NULL, harness_claim_reserved_until = NULL"
                 + " WHERE tenant_id = ? AND session_id = ?"
@@ -314,6 +322,7 @@ public class JdbcHarnessPlacementStore
             }
             if (released) {
                 // A successor that never acquires a writer must not inherit the released writer's lease.
+                // 書き込み権を一度も取得していない後継主体に、解放済み主体のリースを引き継がせない。
                 jdbc.update("UPDATE ma_session_head SET writer_lease_until = LEAST(writer_lease_until, ?)"
                         + " WHERE tenant_id = ? AND harness_session_id = ? AND head_kind = 'MANAGED_SESSION'",
                         now, tenant, session);
@@ -327,6 +336,8 @@ public class JdbcHarnessPlacementStore
         JdbcHarnessRequestStore.expireThroughEpoch(jdbc, tenant, session, epoch - 1);
         // A claim keeps the demand until its writer acquires; a push takeover answers it.
         // Every takeover writes the marker, so a push takeover or a claim without the channel clears it.
+        // 処理権はその主体が書き込み権を得るまで需要を残し、プッシュによる引き継ぎは需要を満たす。
+        // 引き継ぎのたびに印を書くため、プッシュによる引き継ぎやチャネルを伴わない取得ではその印を消す。
         jdbc.update("UPDATE ma_session SET harness_instance_id = ?, harness_owner_boot_id = ?,"
                 + " harness_placement_epoch = ?, harness_placement_state = 'ACTIVE', harness_claim_reserved_until = ?,"
                 + " is_harness_pull_held = ?" + (reserve ? "" : ", harness_claim_requested_at = NULL")
@@ -375,6 +386,8 @@ public class JdbcHarnessPlacementStore
 
     // The private daemon indexes Sessions by id, independent of tenant.
     // Reject an ambiguous CONTROL id before any handle is exposed.
+    // 非公開デーモンはテナントに関係なく ID で Session の索引を引く。曖昧な CONTROL ID はハンドルを
+    // 公開する前に拒否する。
     private void requireUnambiguous(String session) {
         Integer collisions = jdbc.queryForObject("SELECT COUNT(*) FROM ma_session WHERE session_id = ?",
                 Integer.class, session);
@@ -468,6 +481,8 @@ public class JdbcHarnessPlacementStore
     private static void identity(String id) {
         // The VARCHAR(128) column admits only the pool endpoint charset; a
         // PAD SPACE fold must never alias one instance's ownership to another.
+        // VARCHAR(128) 列はプールエンドポイントの文字集合だけを受け付ける。PAD SPACE によってある
+        // インスタンスの所有権が別のインスタンスのものと同一視されてはならない。
         BrokerValues.requireInstanceId(id, "harnessInstanceId");
     }
 

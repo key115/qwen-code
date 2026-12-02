@@ -17,6 +17,10 @@
  * History is transient. It never enters the transcript and is dropped when
  * the session id changes (/clear, /new, resume, branch).
  */
+// /btw の補足質問をセッション単位で管理するストア。
+// 各質問の runSideQuestion を開始し、逐次受信したテキストと再試行の状態を保持し、完了した回答を一度だけ記録する。
+// BtwDialog は状態を表示するだけなので、別のダイアログに切り替えても要求をキャンセルしたり重複させたりせず、/btw を開き直すと閉じていた間のテキストも表示できる。
+// 履歴は一時的なもので会話記録には含めず、/clear、/new、再開、分岐などでセッション ID が変わると破棄する。
 
 import { randomUUID } from 'node:crypto';
 import {
@@ -28,6 +32,7 @@ import {
 } from '@qwen-code/core';
 
 /** Answered exchanges kept per session, and settled requests kept for display. */
+// セッションごとに保持する回答済みのやり取りと、表示のために残す終了済みの要求。
 export const BTW_HISTORY_LIMIT = 20;
 
 export interface BtwExchange {
@@ -41,6 +46,8 @@ export interface BtwRetryState {
   readonly maxRetries: number;
   readonly status: number | null;
   /** Absolute time of the next attempt, so a panel mounted mid-wait counts down correctly. */
+  // 次回の試行の絶対時刻。
+  // 待機中にパネルを開いても正しい残り時間を表示できる。
   readonly retryAt: number;
 }
 
@@ -57,13 +64,18 @@ export interface BtwRequest {
   readonly streamingText: string;
   readonly retry: BtwRetryState | null;
   /** `null` while the request is running. */
+  // 要求の実行中は null。
   readonly outcome: BtwOutcome | null;
 }
 
 export interface BtwSnapshot {
   /** Answered exchanges in completion order. The id matches the request id. */
+  // 回答済みのやり取りを完了順に保持する。
+  // ID は要求 ID と一致する。
   readonly exchanges: readonly BtwExchange[];
   /** Requests in submission order: every running one plus recent settled ones. */
+  // 要求を送信順に保持する。
+  // 実行中の全件と最近終了した要求を含む。
   readonly requests: readonly BtwRequest[];
 }
 
@@ -84,6 +96,7 @@ export class BtwHistoryStore {
   private readonly listeners = new Set<() => void>();
   private readonly controllers = new Map<string, AbortController>();
   /** Offset in `streamingText` where the request's current model call began. */
+  // streamingText 内で、この要求の現在のモデル呼び出しが始まった位置。
   private readonly requestTextStart = new Map<string, number>();
 
   constructor(
@@ -104,6 +117,8 @@ export class BtwHistoryStore {
    * Associates the store with the active session. Switching to a different
    * session cancels running requests and drops history.
    */
+  // ストアを有効なセッションに関連付ける。
+  // 別のセッションに切り替えると実行中の要求を取り消し、履歴を破棄する。
   bindSession(sessionId: string | undefined): void {
     if (sessionId === undefined || sessionId === this.sessionId) return;
     const previous = this.sessionId;
@@ -114,6 +129,7 @@ export class BtwHistoryStore {
   }
 
   /** The newest running request, else the newest answered exchange. */
+  // 実行中の最新の要求、なければ最新の回答済みのやり取り。
   getReopenTargetId(): string | undefined {
     const running = this.snapshot.requests.findLast(
       (request) => request.outcome === null,
@@ -167,6 +183,8 @@ export class BtwHistoryStore {
   }
 
   /** Cancels a running request. Settled requests and unknown ids are ignored. */
+  // 実行中の要求を取り消す。
+  // 終了済みの要求や未知の ID は無視する。
   abort(id: string): void {
     const request = this.findRequest(id);
     if (!request || request.outcome !== null) return;
@@ -228,6 +246,7 @@ export class BtwHistoryStore {
         const retry = readRetryEvent(event, this.now());
         if (!retry) return;
         // A retried call streams its answer again from the start.
+        // 再試行した呼び出しは回答を先頭から送り直す。
         this.updateRequest(id, {
           streamingText: this.textBeforeCurrentCall(id, request),
           retry,
@@ -347,6 +366,7 @@ function readRetryEvent(event: object, now: number): BtwRetryState | null {
 }
 
 /** Keeps every running request and the newest settled ones. */
+// 実行中のすべての要求と、終了済み要求のうち新しいものを保持する。
 function pruneSettledRequests(
   requests: readonly BtwRequest[],
 ): readonly BtwRequest[] {

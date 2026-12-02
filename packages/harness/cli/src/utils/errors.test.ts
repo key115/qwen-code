@@ -31,6 +31,7 @@ import {
 import { runSyncCleanup } from './cleanup.js';
 
 // Mock the cleanup module
+// 終了処理のモジュールをモックにする。
 describe('Provider failure result', () => {
   it.each(['140', undefined])(
     'preserves the Provider code %s in headless failure output',
@@ -57,6 +58,7 @@ vi.mock('./cleanup.js', () => ({
 }));
 
 // Mock the core modules
+// core のモジュールをモックする。
 vi.mock('@qwen-code/core', async (importOriginal) => {
   const original =
     await importOriginal<typeof import('@qwen-code/core')>();
@@ -111,28 +113,34 @@ describe('errors', () => {
 
   beforeEach(() => {
     // Reset mocks
+    // モックをリセットする。
     vi.clearAllMocks();
 
     // Mock runLogger
+    // runLogger をモックにする。
     debugLoggerErrorSpy = vi
       .spyOn(runLogger, 'error')
       .mockImplementation(() => {});
 
     // Mock coreEvents
+    // coreEvents をモックにする。
     coreEventsEmitFeedbackSpy = vi.mocked(coreEvents.emitFeedback);
 
     // Mock runSyncCleanup
+    // runSyncCleanup をモックにする。
     runSyncCleanupSpy = vi.mocked(runSyncCleanup);
     stdoutWriteSpy = vi
       .spyOn(process.stdout, 'write')
       .mockImplementation(() => true);
 
     // Mock process.exit to throw instead of actually exiting
+    // 実際には終了せず例外を投げるように process.exit をモックする。
     processExitSpy = vi.spyOn(process, 'exit').mockImplementation((code) => {
       throw new Error(`process.exit called with code: ${code}`);
     });
 
     // Create mock config
+    // テスト用の設定を作る。
     mockConfig = {
       getOutputFormat: vi.fn().mockReturnValue(OutputFormat.TEXT),
       getContentGeneratorConfig: vi.fn().mockReturnValue({ authType: 'test' }),
@@ -376,7 +384,7 @@ describe('errors', () => {
 
         expect(() => {
           handleError(errorWithStatus, mockConfig);
-        }).toThrow('process.exit called with code: 1'); // string codes become 1
+        }).toThrow('process.exit called with code: 1'); // string codes become 1 （文字列のコードは 1 にする。）
 
         const payload = JSON.parse(stdoutWriteSpy.mock.calls[0][0]);
         expect(payload.errors).toEqual(['API Error: Error with status']);

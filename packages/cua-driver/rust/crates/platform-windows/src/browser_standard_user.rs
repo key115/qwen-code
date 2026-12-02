@@ -12,6 +12,19 @@
 //! A restricted token from `CreateRestrictedToken` (with or without
 //! `LUA_TOKEN`/`DISABLE_MAX_PRIVILEGE`) is deliberately not used: Chrome's
 //! sandbox cannot launch its GPU and renderer processes under one.
+//!
+//! 隔離ブラウザーを標準ユーザーとして起動する処理の Win32 側の実装。
+//!
+//! 昇格した Driver は、自身のプロセストークンと SAFER の「Normal User」レベル
+//! （`runas /trustlevel:0x20000` と同じレベル）から標準ユーザートークンを作る。
+//! `BUILTIN\Administrators` などの管理者グループは拒否専用になり、管理者特権は
+//! 取り除かれる。続いて整合性レベルを中に下げ、標準ユーザーが持たない特権が
+//! 残っていれば除去し、結果を検証してからこのトークンでアプリを起動する。Driver 自身の
+//! 昇格トークンを代わりに使わない。判断規則は `browser_launch_token` にある。
+//!
+//! `CreateRestrictedToken` が生成する制限トークンは、`LUA_TOKEN` や `DISABLE_MAX_PRIVILEGE` の
+//! 有無にかかわらず意図的に使わない。この種のトークンでは Chrome の
+//! サンドボックスが GPU プロセスやレンダラープロセスを起動できないため。
 
 use crate::browser_launch_token::{
     browser_launch_token, privileges_beyond_standard_user, standard_user_token_unavailable_message,
@@ -39,20 +52,27 @@ use windows::Win32::Security::{
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 // `SE_GROUP_*` attribute bits from winnt.h.
+// winnt.h に定義された `SE_GROUP_*` 属性のビット。
 const SE_GROUP_ENABLED: u32 = 0x0000_0004;
 const SE_GROUP_USE_FOR_DENY_ONLY: u32 = 0x0000_0010;
 const SE_GROUP_INTEGRITY: u32 = 0x0000_0020;
 
 /// An owned kernel handle closed on drop.
+///
+/// 所有権を持つカーネルハンドル。破棄時に閉じる。
 pub(crate) struct OwnedHandle(HANDLE);
 
 // SAFETY: a kernel handle value is process-wide and may be used and closed
 // from any thread. The wrapper never hands out the handle for closing.
+// 安全性の前提。カーネルハンドルはプロセス全体で有効であり、どのスレッドでも
+// 使用し、閉じることができる。このラッパーはハンドルを閉じる権限を外へ渡さない。
 unsafe impl Send for OwnedHandle {}
 unsafe impl Sync for OwnedHandle {}
 
 impl OwnedHandle {
     /// Take ownership of `handle`, which is closed on drop.
+    ///
+    /// `handle` の所有権を引き取り、破棄時に閉じる。
     pub(crate) fn new(handle: HANDLE) -> Self {
         Self(handle)
     }
@@ -62,6 +82,8 @@ impl OwnedHandle {
     }
 
     /// Release ownership without closing the handle.
+    ///
+    /// ハンドルを閉じずに所有権を手放す。
     pub(crate) fn into_raw(self) -> HANDLE {
         let handle = self.0;
         std::mem::forget(self);
@@ -78,16 +100,25 @@ impl Drop for OwnedHandle {
 }
 
 /// The token that will run the isolated browser.
+///
+/// 隔離ブラウザーの実行に使うトークン。
 #[derive(Clone)]
 pub(crate) enum BrowserLaunchContext {
     /// The Driver is not elevated; the browser runs with the Driver's token.
+    ///
+    /// Driver は昇格していないため、ブラウザーを Driver 自身のトークンで動かす。
     Driver,
     /// A verified standard-user token derived from the elevated Driver token.
+    ///
+    /// 昇格した Driver のトークンから派生させ、検証を済ませた標準ユーザートークン。
     StandardUser(Arc<OwnedHandle>),
 }
 
 /// A process token cannot change after process start, so one verified
 /// standard-user token serves every isolated launch. Failures are not cached.
+///
+/// プロセストークンはプロセスの開始後に変化しないため、一度検証した
+/// 標準ユーザートークンをすべての隔離起動に使える。失敗した場合はキャッシュしない。
 static STANDARD_USER_TOKEN: Mutex<Option<Arc<OwnedHandle>>> = Mutex::new(None);
 
 fn refusal(message: impl Into<String>) -> BrowserRefusal {
@@ -97,6 +128,9 @@ fn refusal(message: impl Into<String>) -> BrowserRefusal {
 /// Decide which token runs the isolated browser and, for an elevated Driver,
 /// produce the verified standard-user token. Never returns the Driver's
 /// elevated token for the browser.
+///
+/// 隔離ブラウザーに使うトークンを決め、Driver が昇格していれば検証済みの
+/// 標準ユーザートークンを作る。ブラウザー用として Driver の昇格トークンを返すことはない。
 pub(crate) fn browser_launch_context() -> Result<BrowserLaunchContext, BrowserRefusal> {
     let driver_token = current_process_token(TOKEN_QUERY)
         .map_err(|error| refusal(format!("could not open the Driver process token: {error}")))?;
@@ -129,6 +163,8 @@ fn current_process_token(access: TOKEN_ACCESS_MASK) -> Result<OwnedHandle, Strin
 }
 
 /// Derive, harden, and verify the standard-user token for `driver`.
+///
+/// `driver` に対応する標準ユーザートークンを派生させ、不要な権限を除き、結果を検証する。
 fn derive_verified_standard_user_token(driver: &TokenFacts) -> Result<OwnedHandle, String> {
     let driver_token = current_process_token(TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY)?;
     let derived = safer_normal_user_token(driver_token.raw())?;
@@ -178,6 +214,7 @@ fn safer_normal_user_token(driver_token: HANDLE) -> Result<OwnedHandle, String> 
 
 fn set_medium_integrity(token: HANDLE) -> Result<(), String> {
     // SECURITY_MAX_SID_SIZE is 68 bytes; use u64 storage for alignment.
+    // SECURITY_MAX_SID_SIZE は68バイト。整列要件を満たすため u64 の領域を使う。
     let mut sid_buffer = [0u64; 12];
     let mut sid_size = std::mem::size_of_val(&sid_buffer) as u32;
     let sid = PSID(sid_buffer.as_mut_ptr().cast());
@@ -229,6 +266,8 @@ fn remove_privileges(token: HANDLE, facts: &TokenFacts) -> Result<(), String> {
 }
 
 /// Read one variable-length token information class into aligned storage.
+///
+/// 可変長のトークン情報を一種類、適切に整列した領域に読み込む。
 fn token_information(token: HANDLE, class: TOKEN_INFORMATION_CLASS) -> Result<Vec<u64>, String> {
     let mut needed = 0u32;
     let _ = unsafe { GetTokenInformation(token, class, None, 0, &mut needed) };
@@ -275,6 +314,8 @@ fn token_privileges(token: HANDLE) -> Result<Vec<(String, LUID)>, String> {
         };
         // An unresolvable privilege keeps a synthetic name, which is never on
         // the standard-user allow list, so validation fails closed.
+        // 解決できない特権には仮の名前を残す。その名前が標準ユーザーの
+        // 許可リストに載ることはないため、検証は確実に拒否する。
         let name = match resolved {
             Ok(()) => String::from_utf16_lossy(&name[..length as usize]),
             Err(_) => format!("LUID({:#x}:{:#x})", luid.HighPart, luid.LowPart),
@@ -312,6 +353,8 @@ fn administrators_membership(token: HANDLE) -> Result<AdministratorsMembership, 
             } else {
                 // A present, disabled, allow-capable group can be re-enabled
                 // by the token holder, so treat it as enabled.
+                // トークンに存在し、許可判定に使えるグループは、現在無効でも
+                // トークンの所有者が再び有効にできる。したがって有効として扱う。
                 AdministratorsMembership::Enabled
             });
         }
@@ -320,6 +363,8 @@ fn administrators_membership(token: HANDLE) -> Result<AdministratorsMembership, 
 }
 
 /// Gather the security-relevant facts of `token`.
+///
+/// `token` のうち、セキュリティー判定に関係する情報を集める。
 pub(crate) fn token_facts(token: HANDLE) -> Result<TokenFacts, String> {
     let mut elevation = TOKEN_ELEVATION::default();
     let mut returned = 0u32;

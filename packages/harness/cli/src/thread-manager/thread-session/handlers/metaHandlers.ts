@@ -124,6 +124,8 @@ export async function generateSessionTitle(
  * 该能力 initialize 之后即时可用，不必等 turn 结束；title 为空抛 `missing title`
  * （code `SESSION_TITLE_INVALID_REQUEST`）。
  */
+// エラー文 `daemon_worker.set_session_title is reserved for daemon control`、エラーコード `SESSION_TITLE_RESERVED`。
+// （エラーコード `SESSION_TITLE_INVALID_REQUEST`）。
 export async function setSessionTitle(
   session: ThreadSessionInternals,
   _ctx: ThreadCallContext,
@@ -145,6 +147,7 @@ export async function setSessionTitle(
  * `daemon_worker.get_session_identity is reserved for daemon control`、code
  * `SESSION_IDENTITY_RESERVED`。Config 由会话以自己的 sessionId 装配，故直接读 `session.sessionId`。
  */
+// エラー文 `daemon_worker.get_session_identity is reserved for daemon control`、エラーコード
 export async function getSessionIdentity(
   session: ThreadSessionInternals,
   _ctx: ThreadCallContext,

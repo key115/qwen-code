@@ -46,6 +46,51 @@
 //!
 //! The LRU is **per runtime and pid**, not global. Two snapshots in different
 //! lanes never collide even when their numeric counters match.
+//!
+//! スナップショットごとに発行する、内部形式に依存せず利用できる要素トークン（Surface 6）。
+//!
+//! ## 導入の背景
+//!
+//! 現在、Hermes ラッパー、Codex、Claude Code は、
+//! `get_window_state` が返す 1 始まりの `element_index` を
+//! 次のスナップショットまで有効とみなす。有効期間の
+//! 正式な取り決めはなく、cua-driver が内部の添字を
+//! 変えても、整数も AX パスも解決できるため、
+//! 誤って別のボタンをクリックしてしまう。
+//!
+//! Surface 6 では整数の添字とともに、不透明なトークンを返す。
+//! **有効期間が明確**で、同じ (pid, window_id) の次のスナップショットが
+//! 前のものを置き換えた時点で、**低コストで失効**させられる。
+//!
+//! ## トークンの形式
+//!
+//! Surface 6 の計画に従い、実装が最も簡単な形式を採用した。
+//!
+//! - `snapshot_id_hex` はプロセス全体の u32 スナップショットカウンター
+//! （`AtomicU32`）を小文字の16進数8桁で表す。32 ビットすべてを
+//! 保持するため、わずか 65,536 回の呼び出しで有効なトークンが
+//! 新しいスナップショットと衝突することはない。
+//! - `element_index` は `structuredContent.elements[].element_index` が
+//! 返しているものと同じ `usize` である。トークンから添字を
+//! そのまま読み取れるので、`element_token=s00007a3f:42` の
+//! ようなサーバーログを対応表なしで grep できる。
+//!
+//! トークンは最短で11文字（`"s00000001:0"`）。残りの
+//! 長さは、要素の添字を10進数で表したときの桁数で決まる。
+//!
+//! ## 有効期間の取り決め
+//!
+//! - ネイティブのスナップショットは、`register_snapshot_payload` で ID と自身が所有する
+//! ペイロードを同時に公開する。トークンを解決すると、そのペイロード自体が保持される。
+//! - スナップショットは、LRU から追い出されるか、
+//! 同じ `pid` の新しいスナップショットが加わって LRU の
+//! 上限 [`LRU_CAP_PER_PID`] から外れるまで有効。
+//! - 失効したトークンを解決すると、エラー文字列 [`STALE_TOKEN_ERROR`] が
+//! 返る。利用側はこのエラーを受けたらスナップショットを取り直し
+//! て再試行する必要がある。クリックの失敗として扱ってはならない。
+//!
+//! LRU は**ランタイムと PID の組ごと**に独立している。別の
+//! 区画のスナップショットはカウンターの値が同じでも衝突しない。
 
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
@@ -61,26 +106,50 @@ use std::sync::{Arc, Mutex};
 /// a multi-window session (open Slack, open Safari, swap to Cursor, …)
 /// before recycling; small enough that memory pressure is irrelevant.
 /// Matches the "e.g. 8 most recent" suggestion in the Surface 6 plan.
+///
+/// PID ごとに LRU に保持する有効なスナップショットの上限。
+/// 各 `(pid, window_id)` で有効なのは最新のものだけであり、同じプロセスが
+/// 所有するほかのウィンドウのスナップショットもこの上限に含める。
+///
+/// 上限の 8 は、エージェントが複数のウィンドウ（Slack、
+/// Safari、Cursor など）を行き来して毎ターン撮り直しても
+/// すぐには追い出されず、メモリを圧迫しない値として選んだ。
+/// Surface 6 計画の「たとえば最新の8件」という提案に沿う。
 pub const LRU_CAP_PER_PID: usize = 8;
 
 /// Sentinel string returned by [`TokenRegistry::resolve`] when the token
 /// parses but the snapshot it references has been invalidated. Consumers
 /// (Hermes/Codex/Claude Code) MUST surface this as a re-snapshot-and-retry
 /// signal, not a silent misclick.
+///
+/// トークンの形式は正しくても参照先が失効している場合に、
+/// [`TokenRegistry::resolve`] が返す識別用の文字列。Hermes、
+/// Codex、Claude Code はこれを利用側に伝え、スナップショットの
+/// 再取得と再試行を促す必要がある。失効を見逃すと誤クリックになる。
 pub const STALE_TOKEN_ERROR: &str =
     "element_token is stale; call get_window_state again to refresh";
 
 /// One valid snapshot retained in the per-pid LRU.
+///
+/// PID ごとの LRU に保持する、有効なスナップショット1件。
 #[derive(Debug, Clone)]
 struct SnapshotEntry {
     /// Monotonic, process-global id assigned by [`mint_snapshot_id`].
+    ///
+    /// [`mint_snapshot_id`] が発行する、プロセス全体で単調に増加する ID。
     snapshot_id: u32,
     /// The window the snapshot was taken against. Resolution returns
     /// this so tools can verify the caller's `window_id` arg matches —
     /// a token-only call doesn't have to pass window_id at all.
+    ///
+    /// スナップショットを取得したウィンドウ。解決時にこれを返すので、
+    /// ツールは呼び出し元の `window_id` 引数との一致を検証できる。
+    /// トークンだけを使うときは window_id を省略できる。
     window_id: u32,
     element_count: usize,
     /// Linux window captures retain application-wide indices, including gaps.
+    ///
+    /// Linux のウィンドウキャプチャーは、途中の欠番も含めてアプリケーション全体の添字を保持する。
     element_indices: Option<HashSet<usize>>,
     binding: Option<SnapshotBinding>,
     owner_session: Option<String>,
@@ -88,6 +157,9 @@ struct SnapshotEntry {
 
 /// An immutable native snapshot retained at the token-resolution boundary.
 /// Type erasure keeps the core independent of platform native handle types.
+///
+/// トークンの解決時に保持する、不変のネイティブスナップショット。型を
+/// 消去し、コアがプラットフォーム固有のハンドル型に依存しないようにする。
 #[derive(Clone)]
 pub struct SnapshotBinding {
     pid: i32,
@@ -124,6 +196,13 @@ impl SnapshotBinding {
 /// The data model is a `HashMap<pid, Vec<SnapshotEntry>>` where each
 /// pid's vec is the LRU (newest at the back). Vec instead of VecDeque
 /// because the cap is tiny (8) and walks are linear either way.
+///
+/// プロセス全体のトークンレジストリ。スレッドセーフで、ツールはどの
+/// タスクからでも共通のアクセサー [`global`] を介して解決できる。
+///
+/// データ構造は `HashMap<pid, Vec<SnapshotEntry>>`。PID ごと
+/// の Vec が LRU で、最新項目を末尾に置く。上限が 8 と小さく、
+/// 走査はどちらでも線形なので VecDeque の代わりに Vec を使う。
 pub struct TokenRegistry {
     by_runtime_and_pid: Mutex<HashMap<(String, i32), Vec<SnapshotEntry>>>,
 }
@@ -147,6 +226,19 @@ impl TokenRegistry {
     /// Side effect: if this pid already has [`LRU_CAP_PER_PID`] snapshots
     /// in its lane, the oldest is evicted and any token that referenced
     /// it becomes stale — that's the contract.
+    ///
+    /// `pid` と `window_id` の新しいスナップショットを
+    /// 登録する。発行した ID を返すので、呼び出し元は
+    /// 構造化された `elements` 配列内で、`element_index` と
+    /// 一緒に返す各要素のトークン文字列にこの ID を含められる。
+    ///
+    /// `element_count` はスナップショット内の操作可能な要素の
+    /// 数（`element_index` を割り当てたノードの数）。
+    /// `resolve` で添字の範囲を先に調べるために使う。
+    ///
+    /// この PID の区画にすでに [`LRU_CAP_PER_PID`] 件ある場合、
+    /// 最も古いスナップショットを追い出し、それを参照する
+    /// トークンをすべて失効させるのが登録時の取り決め。
     pub fn register_snapshot(&self, pid: i32, window_id: u32, element_count: usize) -> u32 {
         self.register(pid, window_id, element_count, None, None, None)
     }
@@ -207,12 +299,18 @@ impl TokenRegistry {
         // every 65,536 process-global snapshots. A long-lived daemon can then
         // mint an id that still exists in another runtime/pid lane, allowing a
         // stale token to resolve to the wrong snapshot instead of failing.
+        // カウンターは 32 ビットすべてを保持する。16 ビットに切り詰めると
+        // プロセス全体で 65,536 回ごとに ID が繰り返される。長時間稼働する
+        // デーモンでは、別のランタイムや PID の区画に残る ID を再発行し、
+        // 失効したトークンを誤ったスナップショットに解決するおそれがある。
         let id = mint_snapshot_id();
         let runtime_scope = current_runtime_scope();
         let mut entries = self.by_runtime_and_pid.lock().unwrap();
         let lane = entries.entry((runtime_scope, pid)).or_default();
         // Publication invalidates future resolutions of the preceding window
         // snapshot. Already-resolved actions retain their original payload.
+        // 新しいスナップショットを公開すると、そのウィンドウの直前のスナップショットを
+        // 新たに解決することはできなくなる。解決済みの操作は元のペイロードを保持する。
         lane.retain(|entry| entry.window_id != window_id);
         lane.push(SnapshotEntry {
             snapshot_id: id,
@@ -225,6 +323,9 @@ impl TokenRegistry {
         // Evict oldest. The loop guards against pre-existing over-cap
         // state from a previous version of the binary; in steady state
         // this fires exactly once per call.
+        // 古い順に追い出す。旧バージョンから上限超過の
+        // 状態を引き継いだ場合にも対応するためループにし
+        // ている。通常は呼び出しごとに1回だけ実行する。
         while lane.len() > LRU_CAP_PER_PID {
             lane.remove(0);
         }
@@ -242,6 +343,18 @@ impl TokenRegistry {
     ///   longer in the pid's LRU (either evicted or never registered).
     /// - `"element_token element_index out of range"` — the index in
     ///   the token is past the max recorded for the snapshot.
+    ///
+    /// `pid` の LRU で `token` を解決する。
+    /// 成功時は `(window_id, element_index)` を返す。これは
+    /// 呼び出し元が整数で指定する `(window_id, element_index)` と
+    /// 同じ組である。失敗時に返すエラーは次のいずれか。
+    ///
+    /// - `"element_token has invalid format"` は、
+    /// `s{hex}:{idx}` の形式として解析できなかったことを示す。
+    /// - [`STALE_TOKEN_ERROR`] は、形式は正しいが、スナップショット ID が PID の LRU に
+    /// 存在しないことを示す。追い出された場合と、一度も登録されていない場合がある。
+    /// - `"element_token element_index out of range"` は、トークン内の
+    /// 添字が、スナップショットに記録された上限を超えていることを示す。
     pub fn resolve(&self, pid: i32, token: &str) -> Result<(u32, usize), String> {
         self.resolve_bound(pid, token)
             .map(|(window, index, _)| (window, index))
@@ -310,6 +423,10 @@ impl TokenRegistry {
     /// Invalidate every snapshot owned by a process across runtime lanes.
     /// Platform target-lifecycle watchers call this only after the process is
     /// confirmed exited, so PID-wide cleanup cannot revoke a live peer.
+    ///
+    /// すべてのランタイムの区画から、このプロセスが所有するスナップショットを
+    /// 失効させる。プラットフォームの監視処理はプロセスの終了を確認して
+    /// から呼ぶので、PID 全体の掃除で稼働中の対象を失効させることはない。
     pub fn clear_pid(&self, pid: i32) -> usize {
         let mut entries = self.by_runtime_and_pid.lock().unwrap();
         let before = entries.len();
@@ -319,6 +436,9 @@ impl TokenRegistry {
 
     /// Invalidate one observation target in the calling runtime only. A failed
     /// observation is not proof that another runtime's target has disappeared.
+    ///
+    /// 呼び出したランタイム内だけで、観測対象を1つ失効させる。
+    /// ある観測が失敗しても、別のランタイムの対象まで消えたとは限らない。
     pub fn clear_current_target(&self, pid: i32, window_id: u32) -> usize {
         let mut entries = self.by_runtime_and_pid.lock().unwrap();
         let Some(snapshots) = entries.get_mut(&(current_runtime_scope(), pid)) else {
@@ -331,6 +451,9 @@ impl TokenRegistry {
 
     /// Invalidate snapshots for one exact process/window target across runtime
     /// lanes while preserving snapshots for the process's other live windows.
+    ///
+    /// ランタイムの区画をまたいで、指定したプロセスとウィンドウの組の
+    /// スナップショットを失効させる。同じプロセスのほかの稼働中ウィンドウは保持する。
     pub fn clear_target(&self, pid: i32, window_id: u32) -> usize {
         let mut entries = self.by_runtime_and_pid.lock().unwrap();
         let before = entries.values().map(Vec::len).sum::<usize>();
@@ -346,6 +469,10 @@ impl TokenRegistry {
     /// Build the canonical token string for `snapshot_id` / `element_index`.
     /// Pure helper, mirrors [`format_token`] but lives on the registry so
     /// callers don't have to import the free function.
+    ///
+    /// `snapshot_id` と `element_index` から標準のトークン文字列を作る。
+    /// 副作用のない [`format_token`] と同じ処理をレジストリからも
+    /// 利用でき、呼び出し元で単独の関数をインポートする必要がない。
     #[allow(dead_code)]
     pub fn format(snapshot_id: u32, element_index: usize) -> String {
         format_token(snapshot_id, element_index)
@@ -353,6 +480,9 @@ impl TokenRegistry {
 
     /// Test-only: snapshot count for a pid. Used by the LRU-eviction
     /// unit test to assert the cap was honoured.
+    ///
+    /// テスト専用。指定 PID のスナップショット数を返す。
+    /// LRU が上限を守ることを追い出しの単体テストで確かめる。
     #[cfg(test)]
     fn snapshot_count(&self, pid: i32) -> usize {
         self.by_runtime_and_pid
@@ -366,6 +496,9 @@ impl TokenRegistry {
 
     /// Test-only: clear all state. Lets parallel unit tests start clean
     /// without relying on the global counter being at a specific value.
+    ///
+    /// テスト専用。状態をすべて消去する。並列に実行する単体テストが、
+    /// グローバルカウンターの値を仮定せずに初期状態から開始できる。
     #[cfg(test)]
     fn clear(&self) {
         self.by_runtime_and_pid.lock().unwrap().clear();
@@ -385,16 +518,28 @@ impl Default for TokenRegistry {
 /// Process-global counter for snapshot ids. Monotonically increasing —
 /// even after eviction we never reuse an id during the process lifetime
 /// (u32 wraps after 4 billion calls, well past any realistic agent run).
+///
+/// プロセス全体で共有する、スナップショット ID の単調増加カウンター。
+/// 追い出した ID も再利用しない。u32 が一周するのは約40億回の
+/// 呼び出し後で、実際のエージェントの稼働回数を大きく上回る。
 static SNAPSHOT_COUNTER: AtomicU32 = AtomicU32::new(1);
 
 /// Mint a fresh snapshot id. `1`-based so `"s00000000:..."` is never a
 /// legitimate token — makes "uninitialised default" bugs in client code
 /// pop on the first call instead of accidentally aliasing a real
 /// snapshot.
+///
+/// 新しいスナップショット ID を発行する。`1` から
+/// 始めるため `"s00000000:..."` は有効にならない。
+/// クライアントが誤って未初期化時の既定値を使った場合、実在する
+/// スナップショットを指さず、最初の呼び出しで誤りが分かる。
 fn mint_snapshot_id() -> u32 {
     // `Relaxed` is fine: the only invariant we need is uniqueness of the
     // returned value, which `fetch_add` provides on its own. No happens-
     // before edge with the Mutex below — the lock provides that.
+    // 必要なのは返す値の一意性だけで、`fetch_add` 単独で
+    // 保証できるため `Relaxed` でよい。後続の Mutex と
+    // の happens-before 関係はロック自体が保証する。
     SNAPSHOT_COUNTER.fetch_add(1, Ordering::Relaxed)
 }
 
@@ -407,6 +552,16 @@ fn mint_snapshot_id() -> u32 {
 /// stated 8-16 character budget and still greppable in logs without a
 /// side table. The registry treats the `(pid, snapshot_id)` pair as the
 /// lookup key, so a same-bits collision across pids never aliases.
+///
+/// `(snapshot_id, element_index)` を標準の
+/// トークン文字列に変換する。接頭辞が16進数4桁なら、
+/// 添字が4桁でもトークンは12文字未満に収まる。
+///
+/// スナップショット ID は全 32 ビットを保持する。
+/// 16進数8桁の接頭辞を持つ `s0a1b2c3d:12` は、
+/// Surface 6 の規定（8～16文字）に収まり、対応表なしで
+/// ログを検索できる。レジストリは `(pid, snapshot_id)` を
+/// キーにするため、別 PID の ID が同じ値でも取り違えない。
 pub fn format_token(snapshot_id: u32, element_index: usize) -> String {
     format!("s{snapshot_id:08x}:{element_index}")
 }
@@ -416,6 +571,12 @@ pub fn format_token(snapshot_id: u32, element_index: usize) -> String {
 /// non-hex, non-decimal). The token strings are produced by
 /// [`format_token`] only — consumers MUST treat the format as opaque
 /// and never construct one by hand.
+///
+/// 標準のトークン文字列を `(snapshot_id, element_index)` に
+/// 分解する。接頭辞が不明、コロンがない、16進数や10進数が
+/// 不正など、形式に誤りがあれば `None` を返す。
+/// トークンを作るのは [`format_token`] のみで、利用側は
+/// 形式に依存したり手動で組み立てたりしてはならない。
 fn parse_token(token: &str) -> Option<(u32, usize)> {
     let body = token.strip_prefix('s')?;
     let (hex, idx) = body.split_once(':')?;
@@ -438,6 +599,10 @@ fn parse_snapshot_handle(snapshot_id: &str) -> Option<u32> {
 /// Process-global handle to the token registry. Used by every platform's
 /// `get_window_state` (to register a fresh snapshot) and every element-
 /// targeting tool (to resolve a passed-in token).
+///
+/// プロセス全体で共有するトークンレジストリのハンドル。
+/// 各プラットフォームの `get_window_state` が新しいスナップショットを
+/// 登録し、要素を対象とするツールが渡されたトークンを解決する。
 pub fn global() -> &'static TokenRegistry {
     static REG: OnceLock<TokenRegistry> = OnceLock::new();
     REG.get_or_init(TokenRegistry::new)
@@ -452,27 +617,52 @@ pub fn global() -> &'static TokenRegistry {
 /// for the current `get_window_state` call. Pass the same id for every
 /// element in one snapshot — the token registry already tracks them as
 /// a group keyed by that id.
+///
+/// 現在のグローバル状態から両方の値を取得し、
+/// `(snapshot_id, element_index)` のトークンを組み立てる。
+/// プラットフォームごとの `build_elements_array` で
+/// 操作可能なノードを走査し、各行のトークンを作るための補助関数。
+///
+/// `snapshot_id` は、現在の `get_window_state` の呼び出し
+/// に対して [`TokenRegistry::register_snapshot`] が返した値。
+/// 同じスナップショットのすべての要素に同じ ID を渡す。
+/// レジストリはその ID をキーに要素をまとめて管理する。
 pub fn token_for(snapshot_id: u32, element_index: usize) -> String {
     format_token(snapshot_id, element_index)
 }
 
 /// Result of validating an `element_token` or snapshot-bound `element_index`
 /// on a tool call's args. Returned by [`resolve_element_args`].
+///
+/// ツール引数の `element_token` またはスナップショットに結び付いた
+/// `element_index` を検証した結果。[`resolve_element_args`] が返す。
 #[derive(Debug, Clone)]
 pub enum ResolvedElement {
     /// Neither `element_token` nor `element_index` was supplied — the
     /// tool should fall through to its non-element addressing mode
     /// (typically pixel `x, y`) or error.
+    ///
+    /// `element_token` と `element_index` のどちらも
+    /// 指定されていない。ツールは要素以外の指定方法（通常は
+    /// ピクセル座標 `x, y`）に進むか、エラーを返す。
     None,
     /// Resolved to `(window_id, element_index)`. Element targets always resolve
     /// through the snapshot registry, so `window_id` is always present. The
     /// optional shape remains temporarily to avoid duplicating tool plumbing.
+    ///
+    /// `(window_id, element_index)` に解決できた。要素を指定した場合は
+    /// 必ずスナップショットレジストリを経由するため、`window_id` は常に存在する。
+    /// ツール側の共通処理が重複しないよう、型は当面オプショナルのままにする。
     Element {
         window_id: Option<u32>,
         element_index: usize,
         /// True when the caller supplied a token and we resolved
         /// through the registry — informational, used by tools that
         /// want to log "via token" in the success summary.
+        ///
+        /// 呼び出し元がトークンを渡し、レジストリで
+        /// 解決した場合に真。成功時のログに
+        /// 「via token」と記録したいツール向けの情報。
         via_token: bool,
         binding: Option<SnapshotBinding>,
     },
@@ -507,6 +697,27 @@ impl ResolvedElement {
 /// off the JSON via the existing `args.opt_u64("window_id")`. Passing
 /// it in here lets the helper keep that lookup in one place per tool
 /// rather than duplicating it.
+///
+/// `element_index`、`snapshot_id`、`element_token` を
+/// 受け取るツールの引数を検証し、構造化された拒否理由か、
+/// 解決した `(window_id, element_index)` を返す。
+///
+/// 適用する規則
+/// - **両方省略**した場合は [`ResolvedElement::None`] を返す。
+/// エラーにするか、ピクセル座標の処理に進むかはツールが決める。
+/// - **`element_index` のみ**の場合は `snapshot_id_required` で拒否する。
+/// - **`element_index` と `snapshot_id`** を指定した場合は、その
+/// 登録済みスナップショットを解決する。すでに失効していれば操作を拒否する。
+/// - **`element_token` のみ**の場合はレジストリで解決する。
+/// 失効しているか形式が不正ならエラー、成功時は
+/// `Element { window_id: Some(<from snapshot>), element_index, via_token: true }` を返す。
+/// - **トークンとほかの対象指定を併用**する場合、指定されたすべてのフィールドが
+/// 同じスナップショット、ウィンドウ、要素を指す必要がある。食い違いがあれば操作を拒否する。
+///
+/// `args_window_id` は呼び出し元が
+/// 既存の `args.opt_u64("window_id")` で JSON から
+/// 取り出した `window_id` 引数。その値を渡せば、
+/// 各ツールで値を取り出す処理を1か所にまとめられる。
 pub fn resolve_element_args(
     pid: i32,
     args_element_index: Option<usize>,
@@ -617,6 +828,7 @@ pub fn resolve_element_args(
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────
+// ── テスト ─────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
@@ -726,6 +938,7 @@ mod tests {
             assert!(registry.resolve(42, &super::token_for(peer, 0)).is_ok());
         });
         // A confirmed target close still revokes every runtime lane.
+        // 対象が閉じたことを確認できた場合は、すべてのランタイムの区画で失効させる。
         assert_eq!(registry.clear_target(42, 7), 1);
         with_runtime_scope("invalidation-peer".into(), || {
             assert!(registry.resolve(42, &super::token_for(peer, 0)).is_err());
@@ -777,6 +990,8 @@ mod tests {
     fn token_round_trips_through_format_then_parse() {
         // The full 32-bit id survives the round trip now that neither the
         // registry nor format_token truncates.
+        // レジストリも format_token も値を切り詰めないため、
+        // 変換して元に戻しても 32 ビットの ID を完全に保持できる。
         let token = format_token(0x1234, 42);
         assert_eq!(token, "s00001234:42");
         let (sid, idx) = parse_token(&token).expect("parse_token should accept its own output");
@@ -789,12 +1004,17 @@ mod tests {
         // Small ids must still pad to the full 8-char prefix so the parser's
         // length check passes. Surface 6's stated format is "8-16 chars";
         // `s0a1b2c3d:12` is 12, comfortably inside that.
+        // 小さな ID でも、パーサーの長さ検査を通るように8桁まで
+        // ゼロで埋める必要がある。Surface 6 が定める形式は
+        // 「8～16文字」で、`s0a1b2c3d:12` は12文字なので範囲内に収まる。
         let token = format_token(1, 0);
         assert_eq!(token, "s00000001:0");
         let token2 = format_token(0, 999);
         assert_eq!(token2, "s00000000:999");
         // Ids above the old 16-bit ceiling now survive the round trip
         // instead of aliasing onto a low id.
+        // 以前の 16 ビットの上限を超える ID も、
+        // 小さな ID と取り違えずに変換して元に戻せる。
         let wide = format_token(0x0001_0001, 3);
         assert_eq!(wide, "s00010001:3");
         assert_eq!(parse_token(&wide), Some((0x0001_0001, 3)));
@@ -825,6 +1045,7 @@ mod tests {
     #[test]
     fn resolve_with_unknown_pid_returns_stale_error() {
         // `STALE_TOKEN_ERROR` is the contract string consumers grep for.
+        // `STALE_TOKEN_ERROR` は利用側が検索に使う、取り決め済みのエラー文字列。
         let reg = fresh_registry();
         let token = format_token(0x1234, 0);
         let err = reg.resolve(/* pid = */ 999, &token).unwrap_err();
@@ -837,6 +1058,9 @@ mod tests {
         // Pre-register a snapshot so we know the failure isn't from an
         // empty registry — the format check must run before the lane
         // lookup so callers get the more useful error.
+        // あらかじめスナップショットを登録し、レジストリが空なのが
+        // 失敗の原因ではないことを保証する。利用側に原因の分かるエラーを
+        // 返すには、区画を検索する前に形式を検証する必要がある。
         reg.register_snapshot(10, 1, 1);
         let err = reg.resolve(10, "garbage").unwrap_err();
         assert!(err.contains("invalid format"), "got: {err}");
@@ -848,6 +1072,7 @@ mod tests {
         let pid = 11;
         let snapshot_id = reg.register_snapshot(pid, 1, /* element_count */ 3);
         // Snapshot has indices 0..2 — 7 is past the end.
+        // スナップショットの添字は 0..2 にあるため、7 は範囲外。
         let token = format_token(snapshot_id, 7);
         let err = reg.resolve(pid, &token).unwrap_err();
         assert!(err.contains("out of range"), "got: {err}");
@@ -881,14 +1106,18 @@ mod tests {
         let reg = fresh_registry();
         let pid = 13;
         // Fill the LRU.
+        // LRU を上限まで埋める。
         let oldest = reg.register_snapshot(pid, 1, 5);
         for window_id in 2..=(LRU_CAP_PER_PID as u32 + 1) {
             // Push LRU_CAP_PER_PID more, which evicts `oldest`.
+            // さらに LRU_CAP_PER_PID 件加えて `oldest` を追い出す。
             let _ = reg.register_snapshot(pid, window_id, 5);
         }
         // Lane size must respect the cap.
+        // 区画の項目数が上限を守ることを確かめる。
         assert_eq!(reg.snapshot_count(pid), LRU_CAP_PER_PID);
         // Oldest must be stale now.
+        // この時点で最も古い項目は失効しているはず。
         let err = reg.resolve(pid, &format_token(oldest, 0)).unwrap_err();
         assert_eq!(err, STALE_TOKEN_ERROR);
     }
@@ -898,15 +1127,20 @@ mod tests {
         // Same snapshot counter values across pids must resolve back to
         // each pid's own window_id, never the other's. This is the
         // per-pid lane property the registry promises.
+        // PID 間でスナップショットカウンターの値が一致しても、
+        // それぞれ自身の window_id に解決されなければならない。
+        // これがレジストリの PID 別の区画が保証する性質である。
         let reg = fresh_registry();
         let s_a = reg.register_snapshot(/* pid = */ 100, /* window_id = */ 11, 3);
         let s_b = reg.register_snapshot(/* pid = */ 200, /* window_id = */ 22, 3);
         let token_a = format_token(s_a, 0);
         let token_b = format_token(s_b, 0);
         // Cross-pid attempts must NOT resolve to the other pid's window.
+        // 異なる PID を指定しても、もう一方の PID のウィンドウを解決できてはならない。
         assert_eq!(reg.resolve(100, &token_a).unwrap().0, 11);
         assert_eq!(reg.resolve(200, &token_b).unwrap().0, 22);
         // Attempting to use pid A's token under pid B must fail stale.
+        // PID A のトークンを PID B の下で使うと、失効エラーになる必要がある。
         let err = reg.resolve(200, &token_a).unwrap_err();
         assert_eq!(err, STALE_TOKEN_ERROR);
     }
@@ -916,6 +1150,9 @@ mod tests {
         // Smoke test that `global()` returns the same instance every
         // call. We don't depend on cross-test isolation here — the
         // assertion is structural, not value-based.
+        // `global()` が呼ぶたびに同じインスタンスを返すことを
+        // 確かめる簡単なテスト。値には依存せず構造を調べるので、
+        // ほかのテストから状態を分離する必要はない。
         let reg_a = global();
         let reg_b = global();
         assert!(std::ptr::eq(reg_a, reg_b));
@@ -926,10 +1163,14 @@ mod tests {
         // Surface 6 hard constraint: we must NEVER silently re-map a
         // stale token to "some index" — the consumer has to see the
         // error string and re-snapshot.
+        // Surface 6 の必須条件。失効したトークンを何らかの添字に
+        // 黙って割り当て直してはならない。利用側がエラー文字列を
+        // 受け取り、スナップショットを取り直す必要がある。
         let reg = fresh_registry();
         let pid = 14;
         let s1 = reg.register_snapshot(pid, 1, 5);
         // Evict by pushing LRU_CAP_PER_PID newer snapshots.
+        // LRU_CAP_PER_PID 件の新しいスナップショットを登録して追い出す。
         for _ in 0..LRU_CAP_PER_PID {
             let _ = reg.register_snapshot(pid, 1, 5);
         }
@@ -982,6 +1223,13 @@ mod tests {
     // The "stale" and "different pids" surfaces are already covered by
     // the registry-level tests above; resolve_element_args is just the
     // thin precedence layer on top.
+    // ── resolve_element_args の優先規則 ─────────────────────────
+    //
+    // Surface 6 で決めた操作の振り分け規則を以下のテストで確かめる。
+    //
+    // 失効した場合と PID が異なる場合は上のレジストリ
+    // 単体テストで確認している。resolve_element_args は
+    // その上で引数の優先順位を扱うだけである。
 
     #[test]
     fn bare_element_index_is_refused() {
@@ -1001,8 +1249,12 @@ mod tests {
         // Register a snapshot in the GLOBAL registry (resolve_element_args
         // uses `global()`), then resolve the token through the same path
         // the tool would use.
+        // グローバルレジストリにスナップショットを
+        // 登録し、ツールと同じ経路でトークンを解決する。
+        // resolve_element_args は `global()` を使う。
         let reg = global();
         // Use a pid unlikely to collide with other tests.
+        // ほかのテストと衝突しにくい PID を使う。
         let pid = 0x7fff_0001_i32;
         let snapshot_id = reg.register_snapshot(pid, /* window_id = */ 555, 4);
         let token = format_token(snapshot_id, 2);
@@ -1012,6 +1264,7 @@ mod tests {
             Some(&token),
             None,
             // window_id arg intentionally omitted — the token carries it.
+            // トークンに含まれるので、window_id 引数は意図的に省略する。
             None,
             "click",
         )
@@ -1064,13 +1317,18 @@ mod tests {
     fn token_only_stale_returns_error_not_silent_fallback_to_integer() {
         // Surface 6 hard constraint: a stale token MUST NOT fall back
         // to the integer — that would silently misclick.
+        // Surface 6 の必須条件。失効時に整数の添字にフォールバックすると
+        // 誤クリックが起きるので、決してそうしてはならない。
         let pid = 0x7fff_0003_i32;
         // Token references a snapshot that was never registered → stale.
+        // トークンが参照するスナップショットは一度も登録されていないため、失効扱いとなる。
         let token = format_token(0xdead, 0);
         let err =
             resolve_element_args(pid, Some(0), Some(&token), None, Some(1), "click").unwrap_err();
         // ToolResult::error wraps the message in a Content::Text — the
         // assertion uses the protocol-level error_text accessor.
+        // ToolResult::error はメッセージを Content::Text で包むため、
+        // アサーションではプロトコル層の error_text アクセサーを使う。
         assert!(
             err.is_error.unwrap_or(false),
             "stale token must return an error ToolResult"

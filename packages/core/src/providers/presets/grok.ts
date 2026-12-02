@@ -21,6 +21,12 @@ export const grokProvider: ProviderConfig = {
   // default (grok-4.5 exposes an optional reasoning_effort knob, default
   // high) and have no Qwen-style enable_thinking toggle, so the preset
   // carries only each model's context window.
+  //
+  // 日本語
+  // xAI の API は標準の OpenAI 形式に従います。Grok のモデルは
+  // 既定で推論を行います。grok-4.5 では任意の reasoning_effort があり、既定は high です。
+  // Qwen のような enable_thinking の切り替えはないため、
+  // プリセットに含めるのは各モデルのコンテキストウィンドウだけです。
   models: [
     { id: 'grok-4.5', contextWindowSize: 500000 },
     { id: 'grok-4.3', contextWindowSize: 1000000 },

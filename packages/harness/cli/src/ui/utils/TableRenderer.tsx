@@ -37,6 +37,8 @@ const TABLE_MARGIN = 2;
  * This ensures character counts are accurate (markdown markers are removed
  * and styles are applied to the character's internal style object).
  */
+// Markdown をいったん ANSI に変換してから StyledLine にする。
+// Markdown の記号を取り除き、各文字の内部スタイルに書式を適用するため、文字数を正確に数えられる。
 const parseMarkdownToStyledLine = (
   text: string,
   defaultColor?: string,
@@ -55,6 +57,7 @@ const calculateWidths = (styledLine: StyledLine) => {
 };
 
 // Used to reduce redundant parsing and cache the widths for each line
+// 同じ内容の解析を減らし、各行の幅をキャッシュするために使う。
 interface ProcessedLine {
   text: string;
   width: number;
@@ -64,6 +67,8 @@ interface ProcessedLine {
  * Custom table renderer for markdown tables
  * We implement our own instead of using ink-table due to module compatibility issues
  */
+// Markdown の表を描く独自の処理。
+// モジュールの互換性の問題があるため、ink-table を使わずに実装する。
 export const TableRenderer: React.FC<TableRendererProps> = ({
   headers,
   rows,
@@ -72,6 +77,7 @@ export const TableRenderer: React.FC<TableRendererProps> = ({
   const themeRevision = useThemeRevision();
   const styledHeaders = useMemo<StyledLine[]>(() => {
     // Inline formatting also reads semantic tokens besides the default color.
+    // インラインの書式は既定色に加えて、用途別のトークンも参照する。
     void themeRevision;
     return headers.map((header) =>
       parseMarkdownToStyledLine(
@@ -100,6 +106,7 @@ export const TableRenderer: React.FC<TableRendererProps> = ({
     );
 
     // --- Define Constraints per Column ---
+    // 列ごとの制約を定める。
     const constraints = Array.from({ length: numColumns }).map(
       (_, colIndex) => {
         const headerStyledLine = styledHeaders[colIndex] || StyledLine.empty(0);
@@ -124,6 +131,8 @@ export const TableRenderer: React.FC<TableRendererProps> = ({
 
     // --- Calculate Available Space ---
     // Fixed overhead: borders (n+1) + padding (2n)
+    // 利用できる幅を計算する。
+    // 列数 n に対して、枠線が n+1、左右の内余白が 2n の固定幅を占める。
     const fixedOverhead = numColumns + 1 + numColumns * COLUMN_PADDING;
     const availableWidth = Math.max(
       0,
@@ -131,11 +140,13 @@ export const TableRenderer: React.FC<TableRendererProps> = ({
     );
 
     // --- Allocation Algorithm ---
+    // 列幅の割り当て方法。
     const totalMinWidth = constraints.reduce((sum, c) => sum + c.minWidth, 0);
     let finalContentWidths: number[];
 
     if (totalMinWidth > availableWidth) {
       // We must scale all the columns except the ones that are very short(<=5 characters)
+      // 非常に短い列（5 文字以下）を除き、全列の幅を調整する。
       const shortColumns = constraints.filter(
         (c) => c.maxWidth <= MIN_COLUMN_WIDTH,
       );
@@ -176,11 +187,13 @@ export const TableRenderer: React.FC<TableRendererProps> = ({
     }
 
     // --- Pre-wrap and Optimize Widths ---
+    // 先に折り返し、列幅を最適化する。
     const actualColumnWidths = new Array(numColumns).fill(0);
 
     const wrapAndProcessRow = (row: StyledLine[]) => {
       const rowResult: ProcessedLine[][] = [];
       // Ensure we iterate up to numColumns, filling with empty cells if needed
+      // numColumns 列まで必ず処理し、足りない箇所には空のセルを補う。
       for (let colIndex = 0; colIndex < numColumns; colIndex++) {
         const cellStyledLine = row[colIndex] || StyledLine.empty(0);
         const allocatedWidth = finalContentWidths[colIndex];
@@ -210,6 +223,7 @@ export const TableRenderer: React.FC<TableRendererProps> = ({
     const wrappedRows = styledRows.map((row) => wrapAndProcessRow(row));
 
     // Use the TIGHTEST widths that fit the wrapped content + padding
+    // 折り返し後の内容と内余白を収められる最小の列幅を使う。
     const adjustedWidths = actualColumnWidths.map(
       (w) =>
         // eslint-disable-next-line @typescript-eslint/no-unsafe-return
@@ -220,6 +234,7 @@ export const TableRenderer: React.FC<TableRendererProps> = ({
   }, [styledHeaders, styledRows, terminalWidth]);
 
   // Helper function to render a cell with proper width
+  // 適切な幅でセルを描画する補助関数。
   const renderCell = (
     content: ProcessedLine,
     width: number,
@@ -227,6 +242,7 @@ export const TableRenderer: React.FC<TableRendererProps> = ({
   ): React.ReactNode => {
     const contentWidth = Math.max(0, width - COLUMN_PADDING);
     // Use pre-calculated width to avoid re-parsing
+    // 計算済みの幅を使い、再解析を避ける。
     const displayWidth = content.width;
     const paddingNeeded = Math.max(0, contentWidth - displayWidth);
 
@@ -245,6 +261,7 @@ export const TableRenderer: React.FC<TableRendererProps> = ({
   };
 
   // Helper function to render border
+  // 枠線を描画する補助関数。
   const renderBorder = (type: 'top' | 'middle' | 'bottom'): React.ReactNode => {
     const chars = {
       top: { left: '┌', middle: '┬', right: '┐', horizontal: '─' },
@@ -260,6 +277,7 @@ export const TableRenderer: React.FC<TableRendererProps> = ({
   };
 
   // Helper function to render a single visual line of a row
+  // 表の行を構成する表示上の 1 行を描く補助関数。
   const renderVisualRow = (
     cells: ProcessedLine[],
     isHeader = false,
@@ -286,6 +304,7 @@ export const TableRenderer: React.FC<TableRendererProps> = ({
   };
 
   // Handles the wrapping logic for a logical data row
+  // 論理的なデータの 1 行を折り返して表示する。
   const renderDataRow = (
     wrappedCells: ProcessedLine[][],
     rowIndex?: number,
@@ -311,19 +330,19 @@ export const TableRenderer: React.FC<TableRendererProps> = ({
 
   return (
     <Box flexDirection="column">
-      {/* Top border */}
+      {/* Top border（表の上の枠線。） */}
       {renderBorder('top')}
 
       {/* 
       Header row
-      Keep the rowIndex as -1 to differentiate from data rows
+      Keep the rowIndex as -1 to differentiate from data rows（見出し行。データ行と区別するため rowIndex を -1 に保つ。）
       */}
       {renderDataRow(wrappedHeaders, -1, true)}
 
-      {/* Middle border */}
+      {/* Middle border（表の中間の区切り線。） */}
       {renderBorder('middle')}
 
-      {/* Data rows */}
+      {/* Data rows（表のデータ行。） */}
       {wrappedRows.map((row, index) => (
         <React.Fragment key={`data-row-${index}`}>
           {renderDataRow(row, index)}
@@ -331,7 +350,7 @@ export const TableRenderer: React.FC<TableRendererProps> = ({
         </React.Fragment>
       ))}
 
-      {/* Bottom border */}
+      {/* Bottom border（表の下枠。） */}
       {renderBorder('bottom')}
     </Box>
   );

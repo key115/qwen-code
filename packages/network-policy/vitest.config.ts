@@ -14,6 +14,9 @@ export default defineConfig({
       junit: 'junit.xml',
     },
     // RPC-timeout exemption; see scripts/tests/unit-vitest-configs.test.ts.
+    //
+    // 日本語
+    // RPC のタイムアウトに関する例外。対象と条件は scripts/tests/unit-vitest-configs.test.ts を参照。
     dangerouslyIgnoreUnhandledErrors: process.platform !== 'linux',
     testTimeout: process.env['RUNNER_NAME']?.startsWith('ecs-qwen-')
       ? 60_000

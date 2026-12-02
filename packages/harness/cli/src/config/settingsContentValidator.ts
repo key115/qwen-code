@@ -20,6 +20,13 @@ import type { SettingsDefinition } from '@qwen-code/resource';
  *  3. Validates the parsed object against the settings Zod schema.
  *  4. Returns a human-readable error string on failure, or null if OK.
  */
+// `Config.setSettingsContentValidator()` に
+// 渡せる、設定内容の検証用コールバックを作る。
+// 返す関数は次の処理を行う。
+// 1. 対象ファイルが設定ファイルのパスであるかを調べる。
+// 2. 変更予定の内容を JSON として解析する。
+// 3. 解析したオブジェクトを設定の Zod スキーマで検証する。
+// 4. 失敗時は人が読めるエラー文字列、成功時は null を返す。
 export function createSettingsContentValidator(
   validation: SettingsDefinition['validation'],
 ): (filePath: string, content: string) => string | null {
@@ -29,6 +36,7 @@ export function createSettingsContentValidator(
     }
 
     // Parse JSON
+    // JSON を解析する。
     let parsed: unknown;
     try {
       parsed = JSON.parse(content);
@@ -37,6 +45,7 @@ export function createSettingsContentValidator(
     }
 
     // Must be an object
+    // オブジェクトでなければならない。
     if (
       typeof parsed !== 'object' ||
       parsed === null ||
@@ -47,6 +56,7 @@ export function createSettingsContentValidator(
     normalizeLegacySettingsShape(parsed as Record<string, unknown>);
 
     // Validate against schema
+    // スキーマに照らして検証する。
     const result = validation.safeParse(parsed);
     if (!result.success && result.error) {
       return formatValidationError(result.error, filePath, parsed);

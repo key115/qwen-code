@@ -26,6 +26,7 @@ import {
 import type { Suggestion } from '../components/SuggestionsDisplay.js';
 
 // Test harness to capture the state from the hook's callbacks.
+// フックのコールバックから状態を取得するためのテスト基盤です。
 function useTestHarnessForAtCompletion(
   enabled: boolean,
   pattern: string,
@@ -244,6 +245,7 @@ describe('useAtCompletion', () => {
 
       let deferredInit: { resolve: (value?: unknown) => void };
       // Mock FileSearch to control when initialization finishes
+      // 初期化の完了時点を制御するため、FileSearch をモックに差し替えます。
       const mockFileSearch = {
         initialize: vi.fn().mockImplementation(
           () =>
@@ -262,14 +264,17 @@ describe('useAtCompletion', () => {
       );
 
       // It's true because the promise hasn't resolved yet
+      // Promise がまだ解決していないため true です。
       expect(result.current.isLoadingSuggestions).toBe(true);
 
       // Resolve the initialization
+      // 初期化を完了させます。
       await act(async () => {
         deferredInit.resolve();
       });
 
       // Wait for the loading to complete.
+      // 読み込みが完了するまで待ちます。
       await waitFor(() => {
         expect(result.current.isLoadingSuggestions).toBe(false);
       });
@@ -295,6 +300,7 @@ describe('useAtCompletion', () => {
       rerender({ pattern: 'b' });
 
       // Wait for the final result
+      // 最終結果を待ちます。
       await waitFor(() => {
         expect(result.current.suggestions.map((s) => s.value)).toEqual([
           'b.txt',
@@ -323,6 +329,8 @@ describe('useAtCompletion', () => {
       await realFileSearch.initialize();
 
       // Mock that returns results immediately but we'll control timing with fake timers
+      // すぐに結果を返すモックです。
+      // タイミングは偽のタイマーで制御します。
       let deferredInit: {
         resolve: (value?: unknown) => void;
         reject: (e: Error) => void;
@@ -353,6 +361,7 @@ describe('useAtCompletion', () => {
       });
 
       // Wait for the initial search to complete (using real timers)
+      // 実際のタイマーを使い、最初の検索が完了するまで待ちます。
       await waitFor(() => {
         expect(result.current.suggestions.map((s) => s.value)).toEqual([
           'a.txt',
@@ -360,29 +369,36 @@ describe('useAtCompletion', () => {
       });
 
       // Now switch to fake timers for precise control of the loading behavior
+      // 読み込みの挙動を細かく制御するため、ここで偽のタイマーに切り替えます。
       vi.useFakeTimers();
 
       // Trigger the second search
+      // 2回目の検索を開始します。
       act(() => {
         rerender({ pattern: 'b' });
       });
 
       // Initially, loading should be false (before 200ms timer)
+      // 最初は200ミリ秒のタイマーが動く前なので、loading は false のはずです。
       expect(result.current.isLoadingSuggestions).toBe(false);
 
       // Advance time by exactly 200ms to trigger the loading state
+      // 時刻をちょうど200ミリ秒進め、読み込み中の状態に切り替えます。
       act(() => {
         vi.advanceTimersByTime(200);
       });
 
       // Now loading should be true and suggestions should be cleared
+      // この時点で loading が true になり、候補は消去されているはずです。
       expect(result.current.isLoadingSuggestions).toBe(true);
       expect(result.current.suggestions).toEqual([]);
 
       // Switch back to real timers for the final waitFor
+      // 最後の waitFor に備え、実際のタイマーへ戻します。
       vi.useRealTimers();
 
       // Wait for the search results to be processed
+      // 検索結果が処理されるまで待ちます。
       await waitFor(() => {
         expect(result.current.suggestions.map((s) => s.value)).toEqual([
           'b.txt',
@@ -427,6 +443,7 @@ describe('useAtCompletion', () => {
       });
 
       // Wait for the hook to be ready (initialization is complete)
+      // 初期化が終わり、フックの準備ができるまで待ちます。
       await waitFor(() => {
         expect(mockFileSearch.search).toHaveBeenCalledWith(
           'a',
@@ -435,14 +452,18 @@ describe('useAtCompletion', () => {
       });
 
       // Now that the first search is in-flight, trigger the second one.
+      // 最初の検索が進行中になったので、2回目を開始します。
       act(() => {
         rerender({ pattern: 'b' });
       });
 
       // The abort should have been called for the first search.
+      // 最初の検索に対し、中断が呼ばれているはずです。
       expect(abortSpy).toHaveBeenCalledTimes(1);
 
       // Wait for the final result, which should be from the second, faster search.
+      // 最終結果を待ちます。
+      // より速い2回目の検索の結果になるはずです。
       await waitFor(
         () => {
           expect(result.current.suggestions.map((s) => s.value)).toEqual(['b']);
@@ -451,6 +472,7 @@ describe('useAtCompletion', () => {
       );
 
       // The search spy should have been called for both patterns.
+      // どちらのパターンでも、検索のスパイが呼び出されているはずです。
       expect(mockFileSearch.search).toHaveBeenCalledWith(
         'b',
         expect.any(Object),
@@ -528,6 +550,7 @@ describe('useAtCompletion', () => {
       );
 
       // Wait for the hook to be ready and have suggestions
+      // フックの準備ができ、候補が揃うまで待ちます。
       await waitFor(() => {
         expect(result.current.suggestions.map((s) => s.value)).toEqual([
           'a.txt',
@@ -535,9 +558,11 @@ describe('useAtCompletion', () => {
       });
 
       // Now, disable the hook
+      // ここでフックを無効にします。
       rerender({ enabled: false });
 
       // The suggestions should be cleared immediately because of the RESET action
+      // RESET アクションにより、候補は即座に消去されるはずです。
       expect(result.current.suggestions).toEqual([]);
     });
 
@@ -549,6 +574,7 @@ describe('useAtCompletion', () => {
         reject: (e: Error) => void;
       };
       // Force an error during initialization
+      // 初期化中に意図的にエラーを起こします。
       const mockFileSearch: FileSearch = {
         initialize: vi.fn().mockImplementation(
           () =>
@@ -571,17 +597,21 @@ describe('useAtCompletion', () => {
       });
 
       // Wait for the hook to enter the error state
+      // フックがエラー状態になるまで待ちます。
       await waitFor(() => {
         expect(result.current.isLoadingSuggestions).toBe(false);
       });
-      expect(result.current.suggestions).toEqual([]); // No suggestions on error
+      expect(result.current.suggestions).toEqual([]); // No suggestions on error（エラー時には候補がありません。）
 
       // Now, disable the hook
+      // ここでフックを無効にします。
       rerender({ enabled: false });
 
       // The state should still be reset (though visually it's the same)
       // We can't directly inspect the internal state, but we can ensure it doesn't crash
       // and the suggestions remain empty.
+      // 表示は同じでも、状態はリセットされる必要があります。
+      // 内部状態は直接確認できませんが、異常終了せず候補が空のままであることを確認できます。
       expect(result.current.suggestions).toEqual([]);
     });
   });
@@ -651,6 +681,7 @@ describe('useAtCompletion', () => {
       );
 
       // Wait for initial suggestions from the first directory
+      // 最初のディレクトリから初回の候補が届くまで待ちます。
       await waitFor(() => {
         expect(result.current.suggestions.map((s) => s.value)).toEqual([
           'file1.txt',
@@ -658,17 +689,20 @@ describe('useAtCompletion', () => {
       });
 
       // Change the CWD
+      // 現在の作業ディレクトリを変更します。
       act(() => {
         rerender({ cwd: rootDir2, pattern: 'file' });
       });
 
       // After CWD changes, suggestions should be cleared and it should load again.
+      // 作業ディレクトリの変更後は候補を消し、再度読み込みを始める必要があります。
       await waitFor(() => {
         expect(result.current.isLoadingSuggestions).toBe(true);
         expect(result.current.suggestions).toEqual([]);
       });
 
       // Wait for the new suggestions from the second directory
+      // 2つ目のディレクトリから新しい候補が届くまで待ちます。
       await waitFor(() => {
         expect(result.current.suggestions.map((s) => s.value)).toEqual([
           'file2.txt',
@@ -730,6 +764,7 @@ describe('useAtCompletion', () => {
       });
 
       // Should only contain top-level items
+      // 最上位の項目だけを含むはずです。
       expect(result.current.suggestions.map((s) => s.value)).toEqual([
         'src/',
         'file.txt',

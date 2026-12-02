@@ -66,6 +66,9 @@ export async function resolveReviewWorkflowLimits(
     path.basename(canonicalScript),
   )?.[1];
   // Hash the source already loaded for execution, not a second filesystem read.
+  //
+  // 日本語
+  // 実行用に読み込んだソースをそのままハッシュ化します。ファイルを読み直す必要はありません。
   if (
     !digest ||
     createHash('sha256').update(scriptContent).digest('hex') !== digest

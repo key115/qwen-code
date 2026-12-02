@@ -23,6 +23,7 @@ function truncateExportSlug(
 }
 
 // Re-export the React-based renderer as the primary renderMessagesToPlainText
+// React を使ったレンダラーを主となる renderMessagesToPlainText として再エクスポートする。
 export { renderMessagesToPlainText } from './exportRenderer.js';
 
 export function formatExportTimestamp(date: Date): string {

@@ -20,10 +20,33 @@
 // AX identifiers (via `setAccessibilityIdentifier(_:)`) match the IDs in
 // scenarios.json. Window title is set to "CuaTestHarness AppKit" so the
 // Rust tests can find it via NSWorkspace / accessibility queries.
+// CuaTestHarness.AppKit は、cua-driver-rs のテストを再現可能にする
+// Cocoa AppKit ホストアプリ。Windows 側の CuaTestHarness.Wpf と同じ役割を担う。
+//
+// ソースは Swift ファイル 1 本で、swiftc から AppKit をリンクする。AX と TCC が通常のアプリと
+// 同じように動作するよう、build.sh が最小構成の .app バンドルにまとめる。
+//
+// 対象シナリオ（../scenarios/scenarios.json の `appkit` を参照）。
+// counter        — NSButton で NSTextField のカウンターを 1 増やす
+// text_body      — 共通の目印 HARNESS_TEXT_MARKER_v1 を含む NSTextField
+// text_input     — NSTextField と入力内容を写すラベルで type_text / set_value を検証する
+//                  任意で、制御された子プロセスを使ってコマンドの結果も独立に確認できる
+// click_target   — AX から指定できる NSButton が click/double_click/right_click を記録する
+// slider         — NSSlider で drag / set_value を検証する（slider_value=）
+// checkable_controls — NSButton のチェックボックスで状態を示す（agreed=）
+// context_menu   — NSButton の NSMenu で Cut/Copy/Paste を選ぶ（menu_action=）
+// scroll_target  — 縦長の本文とオフセット表示を持つ NSScrollView
+// ns_menubar     — あらかじめタイトルを決めたメインメニュー項目（Mac 固有）
+// exit           — NSButton でアプリを終了する
+//
+// `setAccessibilityIdentifier(_:)` で設定する AX 識別子は scenarios.json の ID に合わせる。
+// ウィンドウのタイトルを「CuaTestHarness AppKit」に固定することで、Rust のテストが
+// NSWorkspace やアクセシビリティの問い合わせから見つけられるようにする。
 
 import AppKit
 
 // MARK: - Constants (must match ../scenarios/scenarios.json `appkit`)
+// 定数（../scenarios/scenarios.json の `appkit` と一致させる）
 let kWindowTitle = "CuaTestHarness AppKit"
 let kWindowAID = "wnd-main"
 let kIncrementButtonAID = "btn-increment"
@@ -56,6 +79,7 @@ let kSheetWindowTitle = "CuaTestHarness AppKit Sheet"
 let kFloatingWindowTitle = "CuaTestHarness AppKit Floating"
 
 // MARK: - Controller
+// コントローラー
 
 final class HarnessWindowController: NSObject, NSTextFieldDelegate, NSTableViewDataSource, NSTableViewDelegate, NSMenuItemValidation {
     let window: NSWindow
@@ -81,12 +105,17 @@ final class HarnessWindowController: NSObject, NSTextFieldDelegate, NSTableViewD
     // Pinned content size — every launch MUST produce a byte-identical window
     // so screenshot dimensions (and the hardcoded pixel coords the harness tests
     // rely on) never drift.
+    // コンテンツのサイズを固定する。毎回の起動でまったく同じウィンドウを作り、
+    // スクリーンショットの寸法と、ハーネスのテストが前提にしている
+    // 固定のピクセル座標がずれないようにする。
     static let kContentSize = NSSize(width: 720, height: 860)
 
     override init() {
         let rect = NSRect(origin: NSPoint(x: 100, y: 100), size: HarnessWindowController.kContentSize)
         // No `.resizable`: a resizable window can be left at a different size,
         // and macOS would persist/restore that drifted frame on the next launch.
+        // `.resizable` は付けない。変更可能にすると、利用者が変えた大きさを
+        // macOS が保存し、次回の起動時にも復元してしまう。
         let mask: NSWindow.StyleMask = [.titled, .closable, .miniaturizable]
         window = NSWindow(contentRect: rect, styleMask: mask, backing: .buffered, defer: false)
         window.title = kWindowTitle
@@ -99,6 +128,13 @@ final class HarnessWindowController: NSObject, NSTextFieldDelegate, NSTableViewD
         // shifting screenshot dimensions and breaking tests that assume fixed
         // pixel coords. Opt out of restoration entirely and re-pin the content
         // size on every launch so each run is identical.
+        // 起動するたびに同じ位置・寸法を再現する。macOS は標準で Cocoa の状態復元と
+        // フレーム自動保存を行う。このため、以前に少し移動・リサイズしたウィンドウや、
+        // わずかに異なるレイアウトになったウィンドウが、その高さで再び開くことがある。
+        // 実際に 832 pt と 858 pt の差が観測された。これではスクリーンショットの寸法が変わり、
+        // 固定のピクセル座標を使うテストが失敗する。状態復元を完全に無効にし、
+        // 起動するたびにコンテンツのサイズを設定し直して、
+        // 毎回同じ条件でテストできるようにする。
         window.isRestorable = false
         window.setFrameAutosaveName("")
         window.setContentSize(HarnessWindowController.kContentSize)
@@ -113,6 +149,7 @@ final class HarnessWindowController: NSObject, NSTextFieldDelegate, NSTableViewD
     }
 
     // MARK: - Layout
+    // レイアウト
 
     private func buildContent() {
         let content = NSStackView()
@@ -173,6 +210,10 @@ final class HarnessWindowController: NSObject, NSTextFieldDelegate, NSTableViewD
         // by element_index (AppKit NSButton ignores synthetic pixel clicks, but
         // AXPress works). AXPress / single mouse → click; pixel double → double_click;
         // right-click → right_click. (matches WPF btn-clicktarget contract.)
+        // click_target には実際の NSButton を使い、AX ツリー上で element_index を指定できるようにする。
+        // AppKit の NSButton は合成したピクセルクリックに反応しないが、AXPress は受け付ける。
+        // AXPress または単一のマウスクリックは click、画面上のダブルクリックは double_click、
+        // 右クリックは right_click を記録する。WPF の btn-clicktarget と同じ契約である。
         content.addArrangedSubview(sectionLabel("click_target"))
         let clickTarget = ClickTargetButton(title: "Click target (left / right / double)",
                                              target: self, action: #selector(onClickTarget))
@@ -194,6 +235,7 @@ final class HarnessWindowController: NSObject, NSTextFieldDelegate, NSTableViewD
         content.addArrangedSubview(clickRow)
 
         // slider — NSSlider drives the `drag` / `set_value` tools (AXValue).
+        // slider は NSSlider で `drag` / `set_value` ツールを検証する（AXValue）。
         content.addArrangedSubview(sectionLabel("slider"))
         let slider = NSSlider(value: 0, minValue: 0, maxValue: 100,
                               target: self, action: #selector(onSlider))
@@ -211,6 +253,7 @@ final class HarnessWindowController: NSObject, NSTextFieldDelegate, NSTableViewD
         content.addArrangedSubview(sliderRow)
 
         // checkable_controls — NSButton checkbox toggles AXValue.
+        // checkable_controls は NSButton のチェックボックスで AXValue を切り替える。
         content.addArrangedSubview(sectionLabel("checkable_controls"))
         let checkbox = NSButton(checkboxWithTitle: "I agree",
                                 target: self, action: #selector(onCheckbox(_:)))
@@ -247,6 +290,8 @@ final class HarnessWindowController: NSObject, NSTextFieldDelegate, NSTableViewD
 
         // context_menu — NSButton with an attached NSMenu. Right-click opens the
         // native contextual menu; selecting an item updates menu_action=.
+        // context_menu は NSButton に NSMenu を関連付ける。右クリックでネイティブの
+        // コンテキストメニューが開き、項目を選ぶと menu_action= が更新される。
         content.addArrangedSubview(sectionLabel("context_menu"))
         let contextButton = NSButton(title: "Right-click for context menu",
                                      target: nil, action: nil)
@@ -282,10 +327,16 @@ final class HarnessWindowController: NSObject, NSTextFieldDelegate, NSTableViewD
         // The NSScrollView's AXScrollArea is NOT surfaced by get_window_state — only
         // the document AXTextArea is. Put scroll-tall on the document view so the
         // scroller_aid contract resolves to the actual scrollable AX node.
+        // get_window_state に現れるのは文書の AXTextArea だけで、NSScrollView の AXScrollArea は表示されない。
+        // scroller_aid の契約が実際にスクロールできる AX ノードを指すように、
+        // 文書ビューに scroll-tall を付ける。
         bodyText.setAccessibilityIdentifier(kScrollerAID)
         // Keep this small (one AX node per line on macOS) so the get_window_state
         // tree walk doesn't exhaust its element budget before reaching the rest
         // of the scenarios. 30 lines is plenty for verifying scroll offset.
+        // macOS では 1 行が 1 個の AX ノードになる。get_window_state が他のシナリオにたどり着く前に
+        // ツリー走査の要素数上限を使い切らないよう、本文を短くする。
+        // スクロール位置を検証するには 30 行で十分である。
         var bigBody = kScrollTopMarker + "\n"
         for i in 0..<30 {
             bigBody += "Line \(i)\n"
@@ -318,6 +369,11 @@ final class HarnessWindowController: NSObject, NSTextFieldDelegate, NSTableViewD
         // Otherwise scroll events delivered at window-local coords get
         // consumed by the outer scroll view before reaching the inner one,
         // and `scroll` tool tests can't deterministically move the inner offset.
+        // 外側を別のスクロールビューで包まず、内容をウィンドウに収める。これで
+        // スクロール可能な領域は内側の scroll_target の NSScrollView だけになる。
+        // 外側で包むと、ウィンドウ内のローカル座標に送ったスクロールイベントを
+        // 外側のビューが先に消費してしまい、`scroll` ツールのテストが
+        // 内側のオフセットを確実に変更できなくなる。
         let container = NSView(frame: window.contentLayoutRect)
         container.autoresizingMask = [.width, .height]
         content.translatesAutoresizingMaskIntoConstraints = false
@@ -364,6 +420,7 @@ final class HarnessWindowController: NSObject, NSTextFieldDelegate, NSTableViewD
     }
 
     // MARK: - Actions
+    // アクション
 
     @objc private func onIncrement() {
         counterValue += 1
@@ -426,6 +483,10 @@ final class HarnessWindowController: NSObject, NSTextFieldDelegate, NSTableViewD
             // being active is insufficient when the requested window is not
             // key. Keep this fixture honest so invoke_menu must establish the
             // exact window context before resolving the final item.
+            // 実際の macOS の「ウィンドウ」メニューでは、コマンドは対象のウィンドウに依存する。
+            // アプリがアクティブでも、要求対象がキーウィンドウでなければ実行条件を満たさない。
+            // テストでもこの条件を再現し、invoke_menu が最終項目を特定する前に
+            // 対象ウィンドウを厳密に確定する必要があるようにする。
             return NSApp.isActive && window.isKeyWindow
         }
         return true
@@ -449,6 +510,9 @@ final class HarnessWindowController: NSObject, NSTextFieldDelegate, NSTableViewD
     /// Test-only terminal-like command seam. It accepts exactly one harmless
     /// synthetic command and has a child process create the external oracle;
     /// arbitrary field contents are never executed.
+    /// テスト専用の端末風コマンド入力。無害なテストコマンドを 1 種類だけ
+    /// 受け付け、子プロセスが結果を独立に確認するための目印を作成する。
+    /// フィールドに入力された任意の内容を実行することはない。
     private func runControlledCommand(_ command: String) {
         guard command == "printf cua-press-key",
               let oraclePath = ProcessInfo.processInfo.environment["CUA_APPKIT_COMMAND_ORACLE"]
@@ -470,6 +534,7 @@ final class HarnessWindowController: NSObject, NSTextFieldDelegate, NSTableViewD
     }
 
     // Click target — single source of truth for all three actions.
+    // クリックの対象。3 種類の操作をここでまとめて処理する。
     @objc func onClickTarget() { recordClick("click") }
     func clickTargetSawDouble() { recordClick("double_click") }
     func clickTargetSawRight() { recordClick("right_click") }
@@ -481,11 +546,16 @@ final class HarnessWindowController: NSObject, NSTextFieldDelegate, NSTableViewD
 }
 
 // MARK: - Click target button
+// クリック対象のボタン
 
 // A real NSButton (so it shows up in the AX tree and is element_index-addressable
 // via AXPress) that additionally reports double-click and right-click. AXPress and
 // single mouse-up fire the target/action (→ click); a pixel double-click is caught
 // here before super so it reports double_click; right-click reports right_click.
+// 実際の NSButton なので AX ツリーに現れ、element_index で指定して AXPress を送れる。
+// 加えてダブルクリックと右クリックも報告する。AXPress と単一のマウスアップは
+// 通常のターゲット／アクションを呼んで click を記録する。画面上のダブルクリックは
+// super より前に捕捉して double_click を、右クリックでは right_click を記録する。
 final class ClickTargetButton: NSButton {
     weak var harness: HarnessWindowController?
 
@@ -504,6 +574,8 @@ final class ClickTargetButton: NSButton {
 
 // Opt-in windows for the persistent exact-window activation certification.
 // Ordinary harness launches remain byte-for-byte and behaviorally unchanged.
+// 特定のウィンドウを継続的にアクティブ化できるか検証する際だけ、これらのウィンドウを使う。
+// 通常起動時のハーネスは、バイト単位の出力も挙動も従来と同じである。
 final class BringToFrontMatrixWindows {
     let secondary: NSWindow
     var sheet: NSWindow?
@@ -567,6 +639,7 @@ func writeBringToFrontWindowReport(
 }
 
 // MARK: - Menu bar (Mac-specific scenario: ns_menubar)
+// メニューバー（Mac 固有の ns_menubar シナリオ）
 
 func installMenuBar(target: HarnessWindowController) {
     let main = NSMenu()
@@ -603,6 +676,7 @@ func installMenuBar(target: HarnessWindowController) {
 }
 
 // MARK: - Entry
+// エントリーポイント
 
 @main
 struct CuaAppKitHarness {

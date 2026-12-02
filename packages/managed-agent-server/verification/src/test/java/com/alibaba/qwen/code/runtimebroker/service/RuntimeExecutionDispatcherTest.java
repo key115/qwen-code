@@ -201,6 +201,10 @@ class RuntimeExecutionDispatcherTest {
         // session-equality arm for shared bindings (ownership still rests on
         // belongsTo + bindingId + generation + scope) instead of throwing an
         // NPE before acknowledgeV2 ever runs.
+        // R1-25。Workspace 単位で分離されたバインディングは、構造上 isolationKey が null になる。
+        // 確認応答の識別子検査では共有バインディングの場合にセッション等価判定を省き、acknowledgeV2
+        // に入る前の NPE を防ぐ。所有権の判定には引き続き belongsTo、bindingId、generation、scope
+        // を使う。
         var fixture = new Fixture();
         var scope = new RuntimeScope("tenant", "workspace", "1", "/workspace",
                 WorkspaceExecutionProfile.CAPABILITY_DIGEST, "workspace");
@@ -238,6 +242,8 @@ class RuntimeExecutionDispatcherTest {
     // R5-1/R1-10 second half: the drain's acknowledgement judged the Shell
     // placement by its publication type alone, so a deferred file Tool that
     // settled through the file arm could never be acknowledged or released.
+    // R5-1/R1-10 の後半。ドレイン時の確認応答は Shell の配置を公開種別だけで判定していたため、
+    // ファイル処理で確定した遅延ファイルツールは確認も解放もできなかった。
     @Test
     void deferredFileToolAcknowledgementOnTheExternalShellPlacementReachesV2() {
         var fixture = new Fixture();
@@ -343,6 +349,8 @@ class RuntimeExecutionDispatcherTest {
 
         // The occupant never settles: the wait must back off instead of
         // hammering the coordination thread at a fixed interval.
+        // スロットの占有者は確定しない。待機側は固定間隔で調整用スレッドに負荷を掛け続けず、再試行間隔を
+        // 延ばす必要がある。
         for (int index = 0; index < 8; index++) {
             assertFalse(queued.isDone());
             ticks.get(ticks.size() - 1).run();
@@ -356,6 +364,7 @@ class RuntimeExecutionDispatcherTest {
 
         // Past the deadline the next tick answers a conflict instead of
         // rescheduling forever.
+        // 期限を過ぎた後の次の定期処理は、再登録を続けず競合を返す。
         now.set(now.get().plus(Duration.ofSeconds(11)));
         int scheduled = ticks.size();
         ticks.get(ticks.size() - 1).run();
@@ -370,6 +379,10 @@ class RuntimeExecutionDispatcherTest {
         // record: the stranded PREPARED execution is settled not_started with a
         // dispatch_timeout error, so the record the caller polls carries the
         // refusal instead of hanging PREPARED with no dispatch owner.
+        // ディスパッチの future は cancelPendingOperations だけが使う書き込み専用のため、上記の競合は
+        // それだけでは呼び出し元に届かない。拒否はレコードにも記録する。取り残された PREPARED の実行を
+        // dispatch_timeout エラー付きの not_started で確定し、呼び出し元がポーリングするレコードに拒否を
+        // 残す。配送担当のない PREPARED のままにはしない。
         verify(executions).settlePrepared(eq(prepared), argThat(result ->
                 "not_started".equals(result.get("executionStatus"))
                         && result.get("error") instanceof Map<?, ?> refusal
@@ -422,6 +435,8 @@ class RuntimeExecutionDispatcherTest {
         assertNotNull(queued);
         // The admission gate passes at beginDispatch and fails inside the
         // wait, so the exceptional exit under test is the tick's own.
+        // 受付の検査は beginDispatch では通るが待機中に失敗するため、ここで検証する例外終了は定期処理
+        // 自身から発生する。
         org.mockito.Mockito.doThrow(new RuntimeBrokerException(409,
                 "runtime_binding_not_ready", "Binding is not ready.", false))
                 .when(bindings).requireHarnessAdmission(eq(request), eq(scope),
@@ -434,6 +449,8 @@ class RuntimeExecutionDispatcherTest {
         // The write-only future never surfaces this refusal to the caller, so
         // the stranded PREPARED row must settle here — otherwise it hangs the
         // caller's poll and fences the binding's release forever.
+        // 書き込み専用の future からは拒否が呼び出し元に届かないので、取り残された PREPARED 行をここで
+        // 確定する必要がある。さもないとポーリングもバインディングの解放も永遠に進まない。
         verify(executions).settlePrepared(eq(prepared), argThat(result ->
                 "not_started".equals(result.get("executionStatus"))
                         && result.get("error") instanceof Map<?, ?> refusal
@@ -445,6 +462,8 @@ class RuntimeExecutionDispatcherTest {
     // the claim is retried under the same deadline instead of settling the
     // PREPARED row, which would fail a dispatch another attempt can still
     // drive.
+    // 共有ディスパッチの待機中にストアの読み取りが失敗しても一時的な障害として扱い、同じ期限内で操作権
+    // の取得を再試行する。PREPARED 行を確定すると、別の試行でまだ配送できるものまで失敗させてしまう。
     @Test
     void aRetryableStoreFailureReschedulesTheWaitInsteadOfSettlingTheRecord()
             throws Exception {
@@ -516,6 +535,7 @@ class RuntimeExecutionDispatcherTest {
         assertEquals(2, ticks.size());
         // Still inside the same deadline: the next attempt retries too rather
         // than answering the caller a terminal failure.
+        // まだ同じ期限内なので、次の試行でも終端エラーを呼び出し元に返さず再試行する。
         ticks.get(1).run();
         verify(executions, never()).settlePrepared(any(), any(), any());
         assertFalse(queued.isDone());
@@ -523,6 +543,8 @@ class RuntimeExecutionDispatcherTest {
         // The deadline is the retry's ceiling too: once the window closes the
         // next tick stops retrying and answers the same timeout refusal the
         // occupied-slot path uses, settling the row it can no longer dispatch.
+        // この期限は再試行の上限でもある。時間切れ後の次の定期処理は再試行を止め、スロットが占有されてい
+        // た場合と同じタイムアウトによる拒否を返し、配送できなくなった行を確定する。
         now.set(now.get().plus(Duration.ofSeconds(11)));
         ticks.get(2).run();
         assertEquals(3, ticks.size());
@@ -544,6 +566,9 @@ class RuntimeExecutionDispatcherTest {
     // the row out of PREPARED, so the wait completes instead of rescheduling
     // and deregisters its awaiting entry. Without it the caller's request
     // would hang until the deadline even though the slot is free.
+    // 待機が成功して終わる場合。次の定期処理までに別の試行が行を PREPARED から進めているため、
+    // 再登録せずに待機を完了し、待機中の登録を解除する。これがなければスロットが空いても呼び出し元は
+    // 期限まで待つことになる。
     @Test
     @Timeout(15)
     @SuppressWarnings("unchecked")
@@ -599,6 +624,7 @@ class RuntimeExecutionDispatcherTest {
 
         // Still occupied: another tick is scheduled and the caller keeps
         // waiting.
+        // まだ占有されているので、次の定期処理を登録し、呼び出し元は待機を続ける。
         ticks.getFirst().run();
         assertFalse(queued.isDone());
         assertTrue(awaiting.containsKey("execution"));
@@ -606,6 +632,8 @@ class RuntimeExecutionDispatcherTest {
 
         // The occupant finishes elsewhere; the row is no longer PREPARED, so
         // this tick is the wait's successful exit.
+        // 占有していた処理は別の場所で完了した。行はもう PREPARED ではないため、今回の定期処理で待機が
+        // 成功して終わる。
         var released = mock(ToolExecutionRecord.class);
         when(released.getState()).thenReturn(ToolExecutionRecord.State.EXECUTING);
         when(executions.findByExecutionCallId("execution")).thenReturn(released);
@@ -620,6 +648,9 @@ class RuntimeExecutionDispatcherTest {
     // before the row reached EXECUTING, leaves a DISPATCHING row owned by this
     // broker. The next tick must re-drive it: completing the wait there would
     // report a call that never ran as successful.
+    // R5-2。この待機が操作権を確定した後、EXECUTING に進む前に再試行可能なディスパッチ障害が起きると、
+    // この Broker が所有する DISPATCHING 行が残る。次の定期処理でこれを再実行する。
+    // ここで待機を完了すると、実際には動かなかった呼び出しを成功と報告してしまう。
     @Test
     @Timeout(15)
     @SuppressWarnings("unchecked")
@@ -670,6 +701,8 @@ class RuntimeExecutionDispatcherTest {
         when(executing.getReference()).thenReturn(Map.of("sessionId", "runtime"));
         // First the slot is occupied; the first tick takes it and its dispatch
         // fails retryably; the next tick re-reads the DISPATCHING row.
+        // 最初はスロットが占有されている。初回の定期処理が取得するが、ディスパッチは再試行可能な失敗に
+        // 終わる。次の定期処理が DISPATCHING 行を読み直す。
         when(executions.findByExecutionCallId("execution")).thenReturn(prepared, claimed);
         when(executions.claimValidatedDispatch(eq("execution"), eq("broker"), any(Duration.class), any()))
                 .thenReturn(null, claimed);
@@ -678,6 +711,8 @@ class RuntimeExecutionDispatcherTest {
         // The first dispatch cannot even read the provisioner: a transient
         // store failure after the claim committed. The second tick, re-driving
         // the same claim, succeeds.
+        // 操作権の確定直後にストアの一時障害が起き、初回のディスパッチではプロビジョナーの読み取りにも
+        // 失敗する。2回目の定期処理は同じ操作権で再実行して成功する。
         org.mockito.Mockito.doThrow(new com.alibaba.qwen.code.runtimebroker.StoreFailureException(
                         "connection reset", new java.sql.SQLException("reset")))
                 .doReturn(true).when(provisioner).isUsable(any());
@@ -708,12 +743,16 @@ class RuntimeExecutionDispatcherTest {
 
         // Tick 1 claims, then the dispatch fails retryably: the row stays
         // DISPATCHING under this broker and the wait reschedules.
+        // 1回目で操作権を取得した後、ディスパッチが再試行可能な失敗に終わる。行はこの Broker が所有する
+        // DISPATCHING のままで、待機処理が次回を登録する。
         ticks.getFirst().run();
         assertFalse(queued.isDone());
         assertEquals(2, ticks.size());
 
         // Tick 2 re-reads the claim this wait owns and drives it, instead of
         // treating "not PREPARED" as another attempt's success.
+        // 2回目はこの待機自身が持つ操作権を読み直し、その処理を進める。PREPARED でないというだけで別の
+        // 試行の成功とはみなさない。
         ticks.get(1).run();
         queued.get(1, TimeUnit.SECONDS);
         verify(transport).execute(any(), any(), any(), eq(payload));
@@ -779,6 +818,9 @@ class RuntimeExecutionDispatcherTest {
     // R4-6 second exit: the schedule is accepted, then close() shuts the
     // executor down and discards the queued tick. The wait must still settle
     // its PREPARED row and end, or the row stays active forever.
+    // R4-6 の2つ目の終了経路。登録は受理されたが、close() で executor が終了し、キュー内の定期処理は
+    // 破棄される。それでも待機側で PREPARED 行を確定して終了しなければならない。さもないと行は有効な
+    // まま残り続ける。
     @Test
     void aShutdownAfterTheInitialScheduleSettlesTheStrandedPreparedRecord() throws Exception {
         var registry = mock(RuntimeBindingRegistry.class);
@@ -816,6 +858,7 @@ class RuntimeExecutionDispatcherTest {
                 com.alibaba.qwen.code.runtimebroker.VerifiedDispatchPayload.of("digest", "read_file"));
         // close(): the dispatch wait is settled and ended before the executor
         // discards the queued tick.
+        // close() では executor がキュー内の定期処理を破棄する前に、ディスパッチの待機を確定して終える。
         dispatcher.cancelPendingOperations();
         scheduler.shutdownNow();
         verify(executions).settlePrepared(eq(prepared), argThat(result ->
@@ -833,6 +876,9 @@ class RuntimeExecutionDispatcherTest {
     // executor down. A wait that registers after that sweep would have its
     // first tick discarded unrun, so it must refuse and settle its PREPARED
     // row itself.
+    // R5-1 の3つ目の終了経路。close() は closed を設定し、待機中の処理を走査して executor を終了する。
+    // 走査後に登録された待機は初回の定期処理を実行前に破棄されるため、自ら拒否して PREPARED
+    // 行を確定する必要がある。
     @Test
     void aWaitRegisteredAfterTheCloseSweepSettlesItsPreparedRecord() throws Exception {
         var registry = mock(RuntimeBindingRegistry.class);
@@ -869,6 +915,8 @@ class RuntimeExecutionDispatcherTest {
                 scheduler, mock(ScheduledExecutorService.class), closed);
         // close(): the flag is set, the sweep finds nothing registered, and the
         // executor goes down - all before this dispatch registers its wait.
+        // close() はフラグを設定する。走査時には何も登録されておらず、executor も終了する。
+        // これらはすべて、このディスパッチが待機を登録する前に起きる。
         closed.set(true);
         dispatcher.cancelPendingOperations();
         scheduler.shutdownNow();
@@ -962,6 +1010,9 @@ class RuntimeExecutionDispatcherTest {
         // the key, so a foreground command can carry an explicit `false`.
         // Judging the key's presence settled a runnable command as
         // workspace_tool_unsupported instead of dispatching it.
+        // 制御プレーンでは is_background が真偽値なら受け付け、キーを保持するので、
+        // フォアグラウンドコマンドにも false を明示できる。キーの有無で判定していた際は、実行可能な
+        // コマンドがディスパッチされず workspace_tool_unsupported で確定していた。
         dispatchExternalShell(Map.of("command", "pwd", "is_background", false));
     }
 
@@ -969,6 +1020,8 @@ class RuntimeExecutionDispatcherTest {
         var fixture = new Fixture();
         // Bind the external Shell placement: same provisioner, session
         // isolation and storage identity as files, but the Shell digest.
+        // 外部 Shell の配置をバインドする。プロビジョナー、セッション分離、ストレージの識別情報は
+        // ファイルと共通で、ダイジェストは Shell のものを使う。
         var scope = new RuntimeScope("tenant", "workspace", "1", "/workspace",
                 WorkspaceExecutionProfile.EXTERNAL_SHELL_CAPABILITY_DIGEST, "session");
         var request = new RuntimeProvisionRequest(scope, "harness", "external-workspace", "workspace");
@@ -977,12 +1030,15 @@ class RuntimeExecutionDispatcherTest {
         when(fixture.binding.getGeneration()).thenReturn(1L);
         when(fixture.prepared.isCancelRequested()).thenReturn(false);
         // The test premise: the placement is admitted as an external Shell.
+        // テストの前提として、この配置は外部 Shell として受け付けられる。
         assertTrue(WorkspaceExecutionProfile.isExternalWorkspaceRequest(request),
                 "The request must be an external Workspace");
         assertTrue(WorkspaceExecutionProfile.isExternalShellRequest(request),
                 "The request must be an external Shell");
         // A Tool v3 Shell dispatch carries the publication grant and names
         // run_shell_command — the exact shape the files gate used to refuse.
+        // Tool v3 の Shell ディスパッチには公開許可があり、run_shell_command を指定する。
+        // これは以前ファイル用の検査で拒否されていた形式そのものである。
         Map<String, Object> reference = Map.of("sessionId", "runtime", "promptId", "turn",
                 "callId", "call", "argsDigest", "sha256:" + "a".repeat(64),
                 "dispatchMode", "deferred_v3");
@@ -990,6 +1046,7 @@ class RuntimeExecutionDispatcherTest {
         Map<String, Object> payload = Map.of("toolName", "run_shell_command",
                 "input", input);
         // The capture map the dispatcher derives from the grant's binding.
+        // ディスパッチャーが公開許可のバインディングから導くキャプチャ用のマップ。
         var grant = new com.alibaba.qwen.code.runtimebroker.RuntimePublicationGrant(
                 "pub-1", "token", "http://127.0.0.1:1",
                 Map.of("sessionKey", Map.of("tenantId", "tenant", "sessionId", "runtime"),
@@ -999,12 +1056,17 @@ class RuntimeExecutionDispatcherTest {
         // missing producer is refused before the dispatch, so the fixture must
         // answer one. The channel ID feeds the drain, which this not-started
         // settle never reaches.
+        // Broker はこのレーン用にワーカー自身のキャプチャチャネルを開く。生成元がなければ配送前に拒否さ
+        // れるため、フィクスチャはそれを1つ返す必要がある。チャネル ID はドレインで使うが、ここでは開始
+        // 前に確定するためそこまで進まない。
         var producer = mock(com.alibaba.qwen.code.runtimebroker.spi.ExternalShellPublication.class);
         when(fixture.verifier.externalShell()).thenReturn(producer);
         when(producer.begin(eq(fixture.lease), eq(fixture.binding), eq(fixture.executing), eq(grant)))
                 .thenReturn(CompletableFuture.completedFuture("shell-channel"));
         // The executing record carries the Shell dispatch's own reference;
         // settle synchronously so the dispatch never reaches result polling.
+        // 実行中の記録は Shell ディスパッチ自身の参照を持つ。同期的に確定して、ディスパッチが結果の
+        // ポーリングに進まないようにする。
         when(fixture.executing.getReference()).thenReturn(reference);
         Map<String, Object> settled = Map.of("state", "settled",
                 "result", Map.of("executionStatus", "not_started"));
@@ -1014,11 +1076,14 @@ class RuntimeExecutionDispatcherTest {
         try {
             fixture.dispatcher.beginDispatch(fixture.context, fixture.prepared, payload, grant);
             // The dispatch reached the transport, not the files-gate refusal.
+            // ディスパッチはファイル用の検査で拒否されず、トランスポートに届いた。
             verify(fixture.transport).executeV3(eq(fixture.lease), eq(fixture.session), eq(reference),
                     eq(payload), any());
             // The synchronous settle completes the dispatch before
             // beginDispatch returns, so the outcome — not the membership —
             // is the assertion.
+            // 同期的な確定によって beginDispatch が戻る前にディスパッチが完了するため、登録の有無ではなく
+            // 結果を検証する。
             verify(fixture.state).settleExecution(fixture.executing,
                     Map.of("executionStatus", "not_started"));
         } catch (RuntimeException failure) {
@@ -1031,6 +1096,9 @@ class RuntimeExecutionDispatcherTest {
     // as the foreground Shell. Those calls are ordinary Tool v2 reservations
     // (deferred, no grant), so the Shell lane must not demand a publication
     // for them; refusing here made every advertised file Tool unusable.
+    // R5-1/R1-10。外部 Shell のプロファイルはフォアグラウンド Shell とファイルツールを公開する。
+    // ファイル呼び出しは通常の Tool v2 の遅延予約で許可情報を持たないため、Shell レーンで公開を要求し
+    // てはならない。以前はここで拒否されたため、公開済みのファイルツールを一つも使用できなかった。
     @Test
     @Timeout(15)
     void aDeferredFileToolDispatchesOnTheExternalShellPlacement() {

@@ -21,6 +21,27 @@
 //! and exits. A process that embeds the Driver runtime without the Driver's
 //! entry point (for example an SDK host) cannot run the helper, so an elevated
 //! host of that kind refuses shell launches instead of starting them elevated.
+//!
+//! 昇格した Windows Driver からアプリを標準ユーザーとして起動する（#3607）。
+//!
+//! 作成されたプロセスは作成元のプライマリトークンを引き継ぐ。このため
+//! 昇格した Driver（既定の自動起動デーモンは `RunLevel=Highest` で実行する）が普通に
+//! 起動すると、`launch_app` の対象はすべて昇格した管理者として始まる。ユーザーの
+//! 通常のツールで対象を閉じたり自動操作したりできず、Explorer から同じアプリを
+//! 開いたときとも動作が異なる。そこで昇格した Driver は、隔離ブラウザーですでに
+//! 使っている検証済みの標準ユーザートークン（#4234）を使う。ユーザーとデスクトップは
+//! 同じで、`BUILTIN\Administrators` は拒否専用、整合性レベルは中。高い整合性レベルの
+//! プロセスから低い側へ入力を送り、自動操作できるため、Driver は制御を維持できる。
+//!
+//! 実行ファイルを直接起動するには、このトークンで `CreateProcessAsUserW` を使う。
+//! `ShellExecuteExW`（PATH や App Paths の検索、ファイルの関連付け、`shell:AppsFolder` の
+//! 登録、URL）は必ず呼び出し元のプライマリトークンでプロセスを作る。そこで
+//! シェル経由の起動には、標準ユーザートークンをすでに持つ短命のヘルパーとして、
+//! この Driver の実行ファイルを [`SHELL_LAUNCH_HELPER_FLAG`] 付きで起動する。
+//! ヘルパーは `ShellExecuteExW` を一度呼び、起動した PID またはシェルのエラーを
+//! 標準出力に返して終了する。Driver のエントリーポイントを持たずランタイムだけを
+//! 組み込んだプロセス（SDK ホストなど）はヘルパーを実行できない。そのようなホストが
+//! 昇格している場合は、昇格状態でアプリを起動せず、シェル経由の要求を拒否する。
 
 use std::ffi::{c_void, OsStr, OsString};
 use std::io::Read as _;
@@ -49,23 +70,38 @@ use crate::browser_standard_user::{browser_launch_context, BrowserLaunchContext,
 
 /// First argument that turns this Driver executable into the shell launch
 /// helper. Never a public command.
+///
+/// この Driver の実行ファイルをシェル起動用ヘルパーとして
+/// 動かす第1引数。公開コマンドではない。
 pub const SHELL_LAUNCH_HELPER_FLAG: &str = "--cua-driver-standard-user-shell-launch";
 
 /// Set once the Driver's own entry point has checked for the helper flag,
 /// which proves this executable can serve as the helper.
+///
+/// Driver 自身のエントリーポイントがヘルパーのフラグを確認した時点で設定する。
+/// これがあれば、この実行ファイルをヘルパーとして使えることが分かる。
 static SHELL_LAUNCH_HELPER_AVAILABLE: AtomicBool = AtomicBool::new(false);
 
 /// The token that runs apps started by `launch_app`.
+///
+/// `launch_app` が開始するアプリの実行に使うトークン。
 #[derive(Clone)]
 pub(crate) enum AppLaunchToken {
     /// The Driver is not elevated; apps start with the Driver's own token.
+    ///
+    /// Driver は昇格していないため、アプリを Driver 自身のトークンで開始する。
     Driver,
     /// A verified standard-user token derived from the elevated Driver token.
+    ///
+    /// 昇格した Driver のトークンから派生させ、検証を済ませた標準ユーザートークン。
     StandardUser(Arc<OwnedHandle>),
 }
 
 /// Choose the launch token. An elevated Driver that cannot derive a verified
 /// standard-user token refuses rather than starting the app elevated.
+///
+/// 起動用トークンを選ぶ。昇格した Driver が検証済みの標準ユーザートークンを
+/// 作れない場合は、アプリの昇格起動を避けるため要求を拒否する。
 pub(crate) fn app_launch_token() -> Result<AppLaunchToken, String> {
     match browser_launch_context() {
         Ok(BrowserLaunchContext::Driver) => Ok(AppLaunchToken::Driver),
@@ -89,6 +125,9 @@ fn nul_terminated(mut value: Vec<u16>) -> Vec<u16> {
 
 /// Create `application` with `command_line` under `token`, showing its first
 /// window with `n_show`. The child inherits no handles.
+///
+/// `token` の下で `application` を `command_line` 付きで作成し、最初の
+/// ウィンドウを `n_show` で表示する。子プロセスはハンドルを一切継承しない。
 pub(crate) fn create_process(
     token: &OwnedHandle,
     application: &str,
@@ -129,6 +168,11 @@ pub(crate) fn create_process(
 /// `token`. Returns the launched process ID, or 0 when the shell handed the
 /// request to an existing process (for example a URL opened in a running
 /// browser). The helper is terminated if it does not finish within `timeout`.
+///
+/// `token` を持つヘルパーで、`file` と `parameters` に対して `ShellExecuteExW` を
+/// 実行する。起動したプロセスの ID を返す。すでに開いているブラウザーに URL を
+/// 渡す場合など、既存のプロセスにシェルが要求を渡したときは 0 を
+/// 返す。`timeout` 以内に終了しなければヘルパーを終了させる。
 pub(crate) fn shell_execute(
     token: &OwnedHandle,
     file: &str,
@@ -157,6 +201,7 @@ pub(crate) fn shell_execute(
     let application = nul_terminated(program);
 
     // Only the write end of this pipe crosses into the helper.
+    // ヘルパーに引き継ぐのは、このパイプの書き込み側だけ。
     let mut read = HANDLE::default();
     let mut write = HANDLE::default();
     unsafe { CreatePipe(&mut read, &mut write, None, 0) }
@@ -244,6 +289,8 @@ pub(crate) fn shell_execute(
 
     // The helper has exited, so its end of the pipe is closed and the read
     // ends at the helper's last write.
+    // ヘルパーの終了に伴ってその側のパイプも閉じたので、
+    // ヘルパーが最後に書き込んだところで読み取りは終わる。
     let mut output = String::new();
     let mut pipe = unsafe { std::fs::File::from_raw_handle(read.into_raw().0) };
     let _ = pipe.read_to_string(&mut output);
@@ -251,6 +298,8 @@ pub(crate) fn shell_execute(
 }
 
 /// Interpret the helper's single result line.
+///
+/// ヘルパーが1行で返した結果を解釈する。
 fn parse_helper_output(output: &str, exit_code: u32) -> Result<u32, String> {
     let line = output.lines().next().unwrap_or("").trim();
     if let Some(pid) = line.strip_prefix("ok ") {
@@ -269,6 +318,9 @@ fn parse_helper_output(output: &str, exit_code: u32) -> Result<u32, String> {
 
 /// Entry point for the helper. The Driver's `main` calls this first; it
 /// returns `None` for every ordinary invocation.
+///
+/// ヘルパーのエントリーポイント。Driver の `main` は最初に
+/// これを呼ぶ。通常の呼び出しではすべて `None` を返す。
 pub fn run_shell_launch_helper_if_requested() -> Option<i32> {
     SHELL_LAUNCH_HELPER_AVAILABLE.store(true, Ordering::Relaxed);
     let mut args = std::env::args_os().skip(1);
@@ -306,6 +358,7 @@ fn helper_shell_execute(file: &OsStr, parameters: &OsStr, n_show: i32) -> Result
     };
 
     // Shell verbs may be implemented by COM handlers.
+    // シェルの verb は COM ハンドラーが実装していることがある。
     let _ = unsafe {
         CoInitializeEx(
             None,

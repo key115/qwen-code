@@ -49,6 +49,7 @@ export function getCanUseToolClassifierApprovable(
 ): boolean | undefined {
   // Only a safety objection carries this: it says whether Auto's classifier is
   // allowed to approve the call despite the objection.
+  // これは安全性を理由とする異議だけが持ち、異議があっても Auto の分類器が呼び出しを承認してよいかどうかを示す。
   if (reason?.attribution.type === 'safetyCheck') {
     return reason.attribution.classifierApprovable;
   }
@@ -63,6 +64,8 @@ export function serializeCanUseToolDecisionReason(
   }
   // A rule or a mode speaks for itself — naming it is the whole explanation,
   // and the free-text field would only repeat the type. The rest carry prose.
+  // 規則やモードについては、その名前自体が説明になる。
+  // 自由記述に同じ内容を繰り返さず、それ以外の理由には説明文を持たせる。
   switch (reason.attribution.type) {
     case 'managedRule':
       return reason.message;

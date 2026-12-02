@@ -18,6 +18,11 @@
 // `node:fs` is a sealed ESM namespace under the runner (vi.mock does not
 // reach the module under test and vi.spyOn cannot redefine the export), so
 // the faults go through the module's own `ledgerIoForTests` seam.
+// 障害を注入して、台帳の書き手が一度だけ読むことを検証する。
+// 以前はエントリ構築時に読み、存在するファイルを保全するかを決める際にも読み直していた。
+// 一時的な EMFILE やウイルス対策スキャナーによる EPERM がその間に解消すると、初回が失敗して確認時には成功し、空の代替値から台帳を書き直して全セッションを消してしまった。
+// 障害を注入するテストはこのファイルに分け、他の run-ledger テストは実際のファイルシステムを使う。
+// 実行環境では node:fs は封印された ESM 名前空間で、vi.mock が対象モジュールに届かず vi.spyOn でもエクスポートを再定義できないので、モジュール自身の ledgerIoForTests を介して障害を発生させる。
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import {
@@ -65,6 +70,8 @@ describe('single-read ledger writers', () => {
     // Structural pin: with one read there is no between-reads window for a
     // transient fault to clear in. A reintroduced guard read turns this red
     // before any race does.
+    // 読み取りが一度だけなら、二つの読み取りの間で一時障害が消える余地はない。
+    // 確認用の再読が復活すれば、実際の競合が起きる前にこのテストで検出する。
     appendRunSession(plan, envOf('S1'));
     const spy = vi.spyOn(ledgerIoForTests, 'readFileSync');
     appendRunSession(plan, envOf('S2'));
@@ -84,6 +91,8 @@ describe('single-read ledger writers', () => {
     appendRunSession(plan, envOf('S2'));
     // S2's append was skipped — one entry lost — but S1 survives: the
     // failure direction is "skip one", never "erase all".
+    // S2 の追記は省かれて1件失うが、S1 は残る。
+    // 失敗しても失うのは1件で、全件を消すことはない。
     expect(readFileSync(runSessionsPath(plan), 'utf8')).toBe(before);
     expect(sessionEntryCount(plan)).toBe(1);
   });
@@ -106,6 +115,9 @@ describe('single-read ledger writers', () => {
     // path: a transient failure there dropped every entry while the
     // writer's own stat succeeded, and the append rewrote the intact file
     // from the empty list. One stat now serves the fence and the new entry.
+    // 以前は読み取り側が別の stat で時刻の境界を計算していた。
+    // その一時的な失敗で全エントリが落ちても、書き手の stat は成功し得るため、空の一覧から正常なファイルを書き直してしまった。
+    // 今は同じ1回の stat を境界と新規エントリに使う。
     appendRunSession(plan, envOf('S1'));
     const before = readFileSync(runSessionsPath(plan), 'utf8');
     vi.spyOn(ledgerIoForTests, 'statSync').mockImplementationOnce(() => {

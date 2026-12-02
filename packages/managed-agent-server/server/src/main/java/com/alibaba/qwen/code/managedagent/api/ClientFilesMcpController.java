@@ -20,6 +20,11 @@ import java.util.concurrent.CompletableFuture;
  * Internal surface only: the routing filter keeps it on the internal
  * listener, and the session relay credential issued at registration is the
  * only admission. The payload is opaque JSON-RPC forwarded to the browser.
+ *
+ * 日本語
+ * クライアントファイル中継の Runtime 向け Streamable HTTP MCP エンドポイント。
+ * ルーティングフィルターによって内部リスナーにのみ公開し、登録時に発行したセッションの中継認証情報だけで
+ * 受け付けを判定する。ペイロードは解釈せず、JSON-RPC のままブラウザーへ転送する。
  */
 @RestController
 @ConditionalOnProperty(prefix = "qwen.managed-agent.client-files", name = "enabled", havingValue = "true")
@@ -44,6 +49,13 @@ public class ClientFilesMcpController {
         // handler. The timeout is a safety net derived from the request TTL so
         // it always outlives the TTL that settles the future, even when the
         // operator raises request-ttl.
+        //
+        // 日本語
+        // 待機はサーブレットのスレッドを使わず、サービスの共有ポーラーで行う。
+        // 検証で拒否した場合の例外は同期的に例外ハンドラーへ渡す。
+        // タイムアウトは保険としてリクエストの TTL から計算し、
+        // 運用者が request-ttl を延ばしても、
+        // Future を確定させる TTL より常に長くする。
         CompletableFuture<String> pending = service.mcpSession(sessionId, token, body);
         DeferredResult<ResponseEntity<String>> result =
                 new DeferredResult<>(service.mcpAsyncTimeoutMillis());

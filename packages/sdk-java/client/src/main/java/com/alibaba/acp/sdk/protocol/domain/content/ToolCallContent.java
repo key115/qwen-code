@@ -10,6 +10,7 @@ public class ToolCallContent extends Meta {
     private String terminalId;
 
     // Getters and setters
+    // ゲッターとセッター
     public String getType() {
         return type;
     }

@@ -19,6 +19,8 @@ export type TerminalFocusEventType = 'terminalfocus' | 'terminalblur';
  * - CSI I (\x1b[I) when the terminal gains focus
  * - CSI O (\x1b[O) when the terminal loses focus
  */
+// 端末ウィンドウがフォーカスを得たり失ったりすると発火する。
+// DECSET 1004 の通知により、獲得時は CSI I、喪失時は CSI O を端末が送る。
 export class TerminalFocusEvent extends Event {
   readonly type: TerminalFocusEventType;
 

@@ -128,6 +128,8 @@ final class ActionJournal {
                             // The authority assigns action.changed event ids
                             // as action:<requestId>:<state>; the extension
                             // journal's <domain>:<n> shape is reserved.
+                            // 権限を持つ側が action.changed イベントの ID を action:<requestId>:<state>
+                            // の形式で割り当てる。<domain>:<n> は拡張ジャーナルに予約された形式である。
                             event.put("eventId", "action:" + id + ":" + state);
                             if ("requested".equals(state)) {
                                 event.putObject("subject")

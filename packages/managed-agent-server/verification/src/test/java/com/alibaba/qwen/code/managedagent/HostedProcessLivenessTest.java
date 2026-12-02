@@ -22,6 +22,8 @@ import static org.mockito.Mockito.when;
 
 // #15065 R1-2: every caller is a Hosted MySQL IT or probe, so these pins keep
 // a wrong edit red in the default surefire lane.
+// #15065 R1-2。呼び出し元はすべて MySQL を使う Hosted 統合テストか検査なので、ここで確認を固定し、
+// 誤った変更を既定の Surefire テストで検出する。
 class HostedProcessLivenessTest {
     @TempDir
     private Path temporary;
@@ -37,6 +39,8 @@ class HostedProcessLivenessTest {
     @EnabledOnOs(OS.LINUX)
     void treatsAnUnreapedZombieAsStopped() throws Exception {
         // The shell backgrounds a child, then execs into a sleep that never reaps it.
+        // Shell が子プロセスをバックグラウンドで起動した後、自身を sleep に置き換える。sleep は子を回収
+        // しない。
         Process parent = new ProcessBuilder("/bin/sh", "-c", "/bin/sleep 0 & exec /bin/sleep 60").start();
         try {
             ProcessHandle zombie = null;
@@ -92,6 +96,7 @@ class HostedProcessLivenessTest {
         when(alive.isAlive()).thenReturn(true);
         Path stat = temporary.resolve("stat");
         // Recorded kernel lines.
+        // 記録されたカーネルの出力行。
         Files.writeString(stat, "677557 (sleep) Z 677555 677555 677554 0 -1 4227084 98 0 0 0 0 0 0 0 20 0 1 0"
                 + " 45649481 0 0 18446744073709551615 0 0 0 0 0 0 0 6 0 1 0 0 17 5 0 0 0 0 0 0 0 0 0 0 0 0 0\n");
         assertThat(statRunning(alive, stat)).as("zombie").isFalse();
@@ -121,6 +126,8 @@ class HostedProcessLivenessTest {
         when(alive.isAlive()).thenReturn(true);
         when(alive.pid()).thenReturn(4242L);
         // A directory where the stat file belongs fails the read for a reason other than reaping.
+        // stat ファイルがあるべき場所にディレクトリを置き、プロセスの回収とは別の理由で読み取りを失敗
+        // させる。
         Files.createDirectories(temporary.resolve("proc/4242/stat"));
         assertThatThrownBy(() -> running(alive, temporary.resolve("proc")))
                 .isInstanceOf(UncheckedIOException.class).hasCauseInstanceOf(IOException.class);

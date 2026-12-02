@@ -5,6 +5,9 @@
  */
 
 // Portuguese translations for Qwen Code CLI (pt-BR)
+//
+// 日本語
+// Qwen Code CLI のブラジルポルトガル語（pt-BR）訳
 
 export default {
   user: 'usuário',
@@ -61,6 +64,9 @@ export default {
   // ============================================================================
   // Help / UI Components
   // ============================================================================
+  //
+  // 日本語
+  // ヘルプと UI コンポーネント
   'Basics:': 'Noções básicas:',
   'Add context': 'Adicionar contexto',
   'Use {{symbol}} to specify files for context (e.g., {{example}}) to target specific files or folders.':
@@ -94,6 +100,9 @@ export default {
   'Reverse search history': 'Pesquisa reversa no histórico',
   'Press ? again to close': 'Pressione ? novamente para fechar',
   // Keyboard shortcuts panel descriptions
+  //
+  // 日本語
+  // キーボードショートカット画面の説明
   'for shell mode': 'para modo shell',
   'for commands': 'para comandos',
   'for file paths': 'para caminhos de arquivo',
@@ -137,6 +146,9 @@ export default {
   // ============================================================================
   // System Information Fields
   // ============================================================================
+  //
+  // 日本語
+  // システム情報の項目
   'Qwen Code': 'Qwen Code',
   OS: 'SO',
   Auth: 'Autenticação',
@@ -153,6 +165,9 @@ export default {
   // ============================================================================
   // Commands - General
   // ============================================================================
+  //
+  // 日本語
+  // 一般コマンド
   'Analyzes the project and creates a tailored QWEN.md file.':
     'Analisa o projeto e cria um arquivo QWEN.md personalizado.',
   'List available Qwen Code tools. Usage: /tools [desc]':
@@ -282,6 +297,9 @@ export default {
   // ============================================================================
   // Commands - Agents
   // ============================================================================
+  //
+  // 日本語
+  // エージェントのコマンド
   'Manage subagents for specialized task delegation.':
     'Gerenciar subagentes para delegação de tarefas especializadas.',
   'Manage existing subagents (view, edit, delete).':
@@ -292,6 +310,9 @@ export default {
   // ============================================================================
   // Agents - Management Dialog
   // ============================================================================
+  //
+  // 日本語
+  // エージェントの管理画面
   Agents: 'Agentes',
   'Choose Action': 'Escolher Ação',
   'Edit {{name}}': 'Editar {{name}}',
@@ -372,6 +393,9 @@ export default {
   // ============================================================================
   // Agents - Creation Wizard
   // ============================================================================
+  //
+  // 日本語
+  // エージェントの作成ウィザード
   'Project Level (.qwen/agents/)': 'Nível de Projeto (.qwen/agents/)',
   'User Level (~/.qwen/agents/)': 'Nível de Usuário (~/.qwen/agents/)',
   '✓ Subagent Created Successfully!': '✓ Subagente criado com sucesso!',
@@ -395,6 +419,9 @@ export default {
   // ============================================================================
   // Agents - Creation Wizard Steps
   // ============================================================================
+  //
+  // 日本語
+  // エージェントの作成手順
   'Step {{n}}: Choose Location': 'Etapa {{n}}: Escolher Localização',
   'Step {{n}}: Choose Generation Method':
     'Etapa {{n}}: Escolher Método de Geração',
@@ -416,6 +443,9 @@ export default {
   // ============================================================================
   // Agents - Tool Selection
   // ============================================================================
+  //
+  // 日本語
+  // エージェントで使うツールの選択
   'Step {{n}}: Select Tools': 'Etapa {{n}}: Selecionar Ferramentas',
   'All Tools (Default)': 'Todas as Ferramentas (Padrão)',
   'All Tools': 'Todas as Ferramentas',
@@ -434,6 +464,9 @@ export default {
   // ============================================================================
   // Agents - Navigation & Instructions
   // ============================================================================
+  //
+  // 日本語
+  // エージェント画面の操作と案内
   'Esc to cancel': 'Esc para cancelar',
   'Press Enter to save, e to save and edit, Esc to go back':
     'Pressione Enter para salvar, e para salvar e editar, Esc para voltar',
@@ -463,6 +496,9 @@ export default {
   // ============================================================================
   // Commands - General (continued)
   // ============================================================================
+  //
+  // 日本語
+  // 一般コマンド（続き）
   'View and edit Qwen Code settings': 'Ver e editar configurações do Qwen Code',
   Settings: 'Configurações',
   'To see changes, Qwen Code must be restarted. Press r to exit and apply changes now.':
@@ -470,6 +506,9 @@ export default {
   // ============================================================================
   // Settings Labels
   // ============================================================================
+  //
+  // 日本語
+  // 設定のラベル
   'Vim Mode': 'Modo Vim',
   'Attribution: commit': 'Atribuição: commit',
   'Terminal Bell Notification': 'Notificação Sonora do Terminal',
@@ -524,6 +563,9 @@ export default {
   Unset: 'Não definido',
 
   // Settings enum options
+  //
+  // 日本語
+  // 設定項目の選択肢
   'Auto (detect from system)': 'Automático (detectar do sistema)',
   'Auto (follow user input)': 'Automático (seguir entrada do usuário)',
   'Auto (detect terminal theme)': 'Automático (detectar tema do terminal)',
@@ -719,6 +761,9 @@ export default {
   // ============================================================================
   // Plugin Choice / Marketplace
   // ============================================================================
+  //
+  // 日本語
+  // プラグイン選択とマーケットプレイス
   'No plugins available in this marketplace.':
     'Nenhum plugin disponível neste marketplace.',
   'Select a plugin to install from marketplace "{{name}}":':
@@ -770,9 +815,15 @@ export default {
   // ============================================================================
   // Commands - Hooks
   // ============================================================================
+  //
+  // 日本語
+  // フックのコマンド
   'Manage Qwen Code hooks': 'Gerenciar hooks do Qwen Code',
   'List all configured hooks': 'Listar todos os hooks configurados',
   // Hooks - Dialog
+  //
+  // 日本語
+  // フックのダイアログ
   Hooks: 'Hooks',
   'A hook stopped the turn: {{reason}}':
     'Um hook interrompeu o turno: {{reason}}',
@@ -785,6 +836,9 @@ export default {
     'Pressione Space, Enter ou Escape para dispensar',
   'No hook selected': 'Nenhum hook selecionado',
   // Hooks - List Step
+  //
+  // 日本語
+  // フック一覧を表示する手順
   'No hook events found.': 'Nenhum evento de hook encontrado.',
   '{{count}} hook configured': '{{count}} hook configurado',
   '{{count}} hooks configured': '{{count}} hooks configurados',
@@ -799,6 +853,9 @@ export default {
   'Enter to select · Esc to cancel':
     'Enter para selecionar · Esc para cancelar',
   // Hooks - Detail Step
+  //
+  // 日本語
+  // フックの詳細を表示する手順
   'Exit codes:': 'Códigos de saída:',
   'Configured hooks:': 'Hooks configurados:',
   'No hooks configured for this event.':
@@ -807,6 +864,9 @@ export default {
     'Para adicionar hooks, edite settings.json diretamente ou pergunte ao Qwen.',
   'Enter to select · Esc to go back': 'Enter para selecionar · Esc para voltar',
   // Hooks - Config Detail Step
+  //
+  // 日本語
+  // フックの設定詳細を表示する手順
   'Hook details': 'Detalhes do Hook',
   'Event:': 'Evento:',
   'Extension:': 'Extensão:',
@@ -815,6 +875,9 @@ export default {
   'To modify or remove this hook, edit settings.json directly or ask Qwen to help.':
     'Para modificar ou remover este hook, edite settings.json diretamente ou pergunte ao Qwen.',
   // Hooks - Disabled Step
+  //
+  // 日本語
+  // 無効なフックを扱う手順
   'Hook Configuration - Disabled': 'Configuração de Hook - Desativado',
   'All hooks are currently disabled. You have {{count}} that are not running.':
     'Todos os hooks estão desativados. Você tem {{count}} que não estão em execução.',
@@ -828,6 +891,9 @@ export default {
   'To re-enable hooks, remove "disableAllHooks" from settings.json or ask Qwen Code.':
     'Para reativar os hooks, remova "disableAllHooks" do settings.json ou pergunte ao Qwen Code.',
   // Hooks - Source
+  //
+  // 日本語
+  // フックの定義元
   Project: 'Projeto',
   User: 'Usuário',
   Skill: 'Habilidade',
@@ -839,6 +905,9 @@ export default {
   Extensions: 'Extensões',
   'Session (temporary)': 'Sessão (temporário)',
   // Hooks - Event Descriptions (short)
+  //
+  // 日本語
+  // フックイベントの短い説明
   'Before tool execution': 'Antes da execução da ferramenta',
   'After tool execution': 'Após a execução da ferramenta',
   'After tool execution fails': 'Após a falha da execução da ferramenta',
@@ -861,6 +930,9 @@ export default {
   'When a todo item is marked as completed':
     'Quando um item todo é marcado como concluído',
   // Hooks - Event Descriptions (detailed)
+  //
+  // 日本語
+  // フックイベントの詳しい説明
   'Input to command is JSON of tool call arguments.':
     'A entrada para o comando é JSON dos argumentos da chamada da ferramenta.',
   'Input to command is JSON with fields "inputs" (tool call arguments) and "response" (tool call response).':
@@ -890,6 +962,9 @@ export default {
   'Input to command is JSON with todo_id, todo_content, previous_status, all_todos, and phase. In validation, output JSON with decision (allow/block/deny) and reason. In postWrite, block/deny is ignored.':
     'A entrada para o comando é JSON com todo_id, todo_content, previous_status, all_todos e phase. Em validation, saída é JSON com decision (allow/block/deny) e reason. Em postWrite, block/deny é ignorado.',
   // Hooks - Exit Code Descriptions
+  //
+  // 日本語
+  // フックの終了コードの説明
   'stdout/stderr not shown': 'stdout/stderr não exibido',
   'show stderr to model and continue conversation':
     'mostrar stderr ao modelo e continuar conversa',
@@ -923,12 +998,18 @@ export default {
   'block todo completion and show reason to model':
     'bloquear conclusão de todo e mostrar motivo ao modelo',
   // Hooks - Messages
+  //
+  // 日本語
+  // フックに関するメッセージ
   'Config not loaded.': 'Configuração não carregada.',
   'Hooks are not enabled. Enable hooks in settings to use this feature.':
     'Hooks não estão ativados. Ative hooks nas configurações para usar este recurso.',
   // ============================================================================
   // Commands - Session Export
   // ============================================================================
+  //
+  // 日本語
+  // セッションのエクスポートコマンド
   'Export current session message history to a file':
     'Exportar o histórico de mensagens da sessão atual para um arquivo',
   'Export session to HTML format': 'Exportar a sessão para o formato HTML',
@@ -941,12 +1022,18 @@ export default {
   // ============================================================================
   // Commands - Insights
   // ============================================================================
+  //
+  // 日本語
+  // インサイトのコマンド
   'generate personalized programming insights from your chat history':
     'Gerar insights personalizados de programação a partir do seu histórico de chat',
 
   // ============================================================================
   // Commands - Session History
   // ============================================================================
+  //
+  // 日本語
+  // セッション履歴のコマンド
   'Resume a previous session': 'Retomar uma sessão anterior',
   'Fork the current conversation into a new session':
     'Ramificar a conversa atual em uma nova sessão',
@@ -978,6 +1065,9 @@ export default {
   // ============================================================================
   // Commands - Language
   // ============================================================================
+  //
+  // 日本語
+  // 言語設定のコマンド
   'Invalid language. Available: {{options}}':
     'Idioma inválido. Disponíveis: {{options}}',
   'Language subcommands do not accept additional arguments.':
@@ -1011,6 +1101,9 @@ export default {
   // ============================================================================
   // Commands - Approval Mode
   // ============================================================================
+  //
+  // 日本語
+  // 承認モードのコマンド
   'Tool Approval Mode': 'Modo de Aprovação de Ferramenta',
   'Analyze only, do not modify files or execute commands':
     'Apenas analisar, não modificar arquivos nem executar comandos',
@@ -1076,6 +1169,9 @@ export default {
   // =========================================================
   // Commands - Summary
   // ============================================================================
+  //
+  // 日本語
+  // セッション要約のコマンド
   'Generate a project summary and save it to .qwen/PROJECT_SUMMARY.md':
     'Gerar um resumo do projeto e salvá-lo em .qwen/PROJECT_SUMMARY.md',
   'No chat client available to generate summary.':
@@ -1109,6 +1205,9 @@ export default {
   // ============================================================================
   // Commands - Model
   // ============================================================================
+  //
+  // 日本語
+  // モデルのコマンド
   'Switch the model for this session (--fast for suggestion model, [model-id] to switch immediately).':
     'Trocar o modelo para esta sessão (--fast para modelo de sugestões)',
   'Set a lighter model for prompt suggestions and speculative execution':
@@ -1119,11 +1218,17 @@ export default {
   'No models available for the current authentication type ({{authType}}).':
     'Nenhum modelo disponível para o tipo de autenticação atual ({{authType}}).',
   // Needs translation
+  //
+  // 日本語
+  // 要翻訳
   ' (not in model registry)': ' (not in model registry)',
 
   // ============================================================================
   // Commands - Clear
   // ============================================================================
+  //
+  // 日本語
+  // 会話履歴をクリアするコマンド
   'Starting a new session, resetting chat, and clearing terminal.':
     'Iniciando uma nova sessão, resetando o chat e limpando o terminal.',
   'Starting a new session and clearing.':
@@ -1132,6 +1237,9 @@ export default {
   // ============================================================================
   // Commands - Compress
   // ============================================================================
+  //
+  // 日本語
+  // 会話履歴を圧縮するコマンド
   'Already compressing, wait for previous request to complete':
     'Já comprimindo, aguarde a conclusão da solicitação anterior',
   'Failed to compress chat history.': 'Falha ao comprimir histórico do chat.',
@@ -1157,6 +1265,9 @@ export default {
   // ============================================================================
   // Commands - Directory
   // ============================================================================
+  //
+  // 日本語
+  // ディレクトリを管理するコマンド
   'Configuration is not available.': 'A configuração não está disponível.',
   'Please provide at least one path to add.':
     'Forneça pelo menos um caminho para adicionar.',
@@ -1175,6 +1286,9 @@ export default {
   // ============================================================================
   // Commands - Docs
   // ============================================================================
+  //
+  // 日本語
+  // ドキュメントのコマンド
   'Please open the following URL in your browser to view the documentation:\n{{url}}':
     'Abra a seguinte URL no seu navegador para ver a documentação:\n{{url}}',
   'Opening documentation in your browser: {{url}}':
@@ -1183,6 +1297,9 @@ export default {
   // ============================================================================
   // Dialogs - Tool Confirmation
   // ============================================================================
+  //
+  // 日本語
+  // ツール実行の確認ダイアログ
   'Do you want to proceed?': 'Você deseja prosseguir?',
   'Yes, allow once': 'Sim, permitir uma vez',
   'Allow always': 'Permitir sempre',
@@ -1190,6 +1307,9 @@ export default {
   No: 'Não',
   'No (esc)': 'Não (esc)',
   // MCP Management - Core translations
+  //
+  // 日本語
+  // MCP 管理画面の主な用語
   'Manage MCP servers': 'Gerenciar MCP servers',
   'Server Detail': 'Detalhes do servidor',
   Tools: 'Ferramentas',
@@ -1242,6 +1362,9 @@ export default {
   error: 'erro',
 
   // MCP Server List
+  //
+  // 日本語
+  // MCP サーバー一覧
   'User MCPs': 'MCPs do usuário',
   'Project MCPs': 'MCPs do projeto',
   'Extension MCPs': 'MCPs de extensão',
@@ -1253,10 +1376,16 @@ export default {
     'Execute qwen --debug para ver os logs de erro',
 
   // MCP OAuth Authentication
+  //
+  // 日本語
+  // MCP の OAuth 認証
   'OAuth Authentication': 'Autenticação OAuth',
   'Authenticating... Please complete the login in your browser.':
     'Autenticando... Por favor, conclua o login no seu navegador.',
   // MCP Tool List
+  //
+  // 日本語
+  // MCP のツール一覧
   'No tools available for this server.':
     'Nenhuma ferramenta disponível para este servidor.',
   destructive: 'destrutivo',
@@ -1267,12 +1396,18 @@ export default {
   '{{current}}/{{total}}': '{{current}}/{{total}}',
 
   // MCP Tool Detail
+  //
+  // 日本語
+  // MCP ツールの詳細
   required: 'obrigatório',
   Parameters: 'Parâmetros',
   'No tool selected': 'Nenhuma ferramenta selecionada',
   Server: 'Servidor',
 
   // Invalid tool related translations
+  //
+  // 日本語
+  // 無効なツールに関する文言
   '{{count}} invalid tools': '{{count}} ferramentas inválidas',
   invalid: 'inválido',
   'invalid: {{reason}}': 'inválido: {{reason}}',
@@ -1312,12 +1447,18 @@ export default {
   // ============================================================================
   // Dialogs - Shell Confirmation
   // ============================================================================
+  //
+  // 日本語
+  // シェルコマンドの実行確認ダイアログ
   'Shell Command Execution': 'Execução de Comando Shell',
   'A custom command wants to run the following shell commands:':
     'Um comando personalizado deseja executar os seguintes comandos shell:',
   // ============================================================================
   // Dialogs - Welcome Back
   // ============================================================================
+  //
+  // 日本語
+  // 再開時の案内ダイアログ
   'Current Plan:': 'Plano Atual:',
   'Progress: {{done}}/{{total}} tasks completed':
     'Progresso: {{done}}/{{total}} tarefas concluídas',
@@ -1392,6 +1533,9 @@ export default {
   // ============================================================================
   // Dialogs - Model
   // ============================================================================
+  //
+  // 日本語
+  // モデルの設定ダイアログ
   'Select Model': 'Selecionar Modelo',
   'API Key': 'API Key',
   '(default)': '(padrão)',
@@ -1410,6 +1554,9 @@ export default {
   // ============================================================================
   // Dialogs - Permissions
   // ============================================================================
+  //
+  // 日本語
+  // 権限の設定ダイアログ
   'Manage folder trust settings':
     'Gerenciar configurações de confiança de pasta',
   'Manage permission rules': 'Gerenciar permission rules',
@@ -1455,6 +1602,9 @@ export default {
     '↑↓ para navegar · Enter para selecionar · Digite para pesquisar · Esc para cancelar',
   'Search…': 'Pesquisar…',
   // Workspace directory management
+  //
+  // 日本語
+  // ワークスペースのディレクトリ管理
   'Add directory…': 'Adicionar diretório…',
   'Add directory to workspace': 'Adicionar diretório à área de trabalho',
   'Qwen Code can read files in the workspace, and make edits when auto-accept edits is on.':
@@ -1480,6 +1630,9 @@ export default {
   // ============================================================================
   // Status Bar
   // ============================================================================
+  //
+  // 日本語
+  // ステータスバー
   'Using:': 'Usando:',
   '{{count}} open file': '{{count}} arquivo aberto',
   '{{count}} open files': '{{count}} arquivos abertos',
@@ -1500,6 +1653,9 @@ export default {
   // ============================================================================
   // MCP Status
   // ============================================================================
+  //
+  // 日本語
+  // MCP の状態
   'No MCP servers configured.': 'Nenhum MCP servers configurado.',
   '◌ MCP servers are starting up ({{count}} initializing)...':
     '◌ MCP servers estão iniciando ({{count}} inicializando)...',
@@ -1541,6 +1697,9 @@ export default {
   // ============================================================================
   // Startup Tips
   // ============================================================================
+  //
+  // 日本語
+  // 起動時のヒント
   'Tips:': 'Dicas:',
   'Use /compress when the conversation gets long to summarize history and free up context.':
     'Use /compress quando a conversa ficar longa para resumir o histórico e liberar contexto.',
@@ -1574,6 +1733,9 @@ export default {
   // ============================================================================
   // Exit Screen / Stats
   // ============================================================================
+  //
+  // 日本語
+  // 終了画面と統計
   'Agent powering down. Goodbye!': 'Agente desligando. Adeus!',
   'To continue this session, run': 'Para continuar esta sessão, execute',
   'Interaction Summary': 'Resumo da Interação',
@@ -1652,6 +1814,9 @@ export default {
   // ============================================================================
   // Command Format Migration
   // ============================================================================
+  //
+  // 日本語
+  // コマンドの形式の移行
   'Command Format Migration': 'Migração de Formato de Comando',
   'Found {{count}} TOML command file:':
     'Encontrado {{count}} arquivo de comando TOML:',
@@ -1705,11 +1870,17 @@ export default {
   // ============================================================================
   // Loading Phrases
   // ============================================================================
+  //
+  // 日本語
+  // 読み込み中の表示
   'Waiting for user confirmation...': 'Aguardando confirmação do usuário...',
 
   // ============================================================================
   // Extension Settings Input
   // ============================================================================
+  //
+  // 日本語
+  // 拡張機能の設定入力
   'Enter value...': 'Digite o valor...',
   'Enter sensitive value...': 'Digite o valor sensível...',
   'Press Enter to submit, Escape to cancel':
@@ -1718,6 +1889,9 @@ export default {
   // ============================================================================
   // Command Migration Tool
   // ============================================================================
+  //
+  // 日本語
+  // コマンドの移行ツール
   'Markdown file already exists: {{filename}}':
     'Arquivo Markdown já existe: {{filename}}',
   'TOML Command Format Deprecation Notice':
@@ -1746,6 +1920,9 @@ export default {
   // ============================================================================
   // Extensions - Explore Command
   // ============================================================================
+  //
+  // 日本語
+  // 拡張機能を探すコマンド
   'Open extensions page in your browser':
     'Abrir página de extensões no seu navegador',
   'Unknown extensions source: {{source}}.':
@@ -1762,6 +1939,9 @@ export default {
   // ============================================================================
   // Custom API Key Configuration
   // ============================================================================
+  //
+  // 日本語
+  // カスタム API キーの設定
   'You can configure your API key and models in settings.json':
     'Você pode configurar sua API Key e modelos em settings.json',
   'Refer to the documentation for setup instructions':
@@ -1770,6 +1950,9 @@ export default {
   // ============================================================================
   // Coding Plan Authentication
   // ============================================================================
+  //
+  // 日本語
+  // Coding Plan の認証
   'API key cannot be empty.': 'A API Key não pode estar vazia.',
   'You can get your Coding Plan API key here':
     'Você pode obter sua API Key do Coding Plan aqui',
@@ -1779,6 +1962,9 @@ export default {
   // ============================================================================
   // Auth Dialog - View Titles and Labels
   // ============================================================================
+  //
+  // 日本語
+  // 認証画面の見出しとラベル
   'Coding Plan': 'Coding Plan',
   Custom: 'Personalizado',
   'Select Region for Coding Plan': 'Selecionar região do Coding Plan',
@@ -1789,6 +1975,9 @@ export default {
   // ============================================================================
   // Coding Plan International Updates
   // ============================================================================
+  //
+  // 日本語
+  // Coding Plan 国際版の更新
   'New model configurations are available for {{region}}. Update now?':
     'Novas configurações de modelo estão disponíveis para o {{region}}. Atualizar agora?',
   '{{region}} configuration updated successfully. Model switched to "{{model}}".':
@@ -1796,6 +1985,9 @@ export default {
   // ============================================================================
   // Context Usage Component
   // ============================================================================
+  //
+  // 日本語
+  // コンテキスト使用量の表示
   'Context Usage': 'Uso do Contexto',
   '% used': '% usado',
   '% context used': '% contexto usado',
@@ -1928,6 +2120,9 @@ export default {
     'Configurar a interface da barra de status do Qwen Code',
 
   // === Core: added from PR #3328 ===
+  //
+  // 日本語
+  // === PR #3328 で追加したコアの項目 ===
   'Open the memory manager.': 'Abrir o gerenciador de memória.',
   'Save a durable memory to the memory system.':
     'Salvar uma memória durável no sistema de memória.',
@@ -2040,6 +2235,9 @@ export default {
     'Mostrar o detalhamento do uso de contexto por item.',
 
   // === Missing key backfill ===
+  //
+  // 日本語
+  // === 不足していたキーの追加 ===
   '↑ to manage attachments': '↑ para gerenciar anexos',
   '← → select, Delete to remove, ↓ to exit':
     '← → selecionar, Delete para remover, ↓ para sair',
@@ -2089,6 +2287,9 @@ export default {
   "The scheduler gate did not see this dream's timestamp; the next dream cycle may re-fire sooner than usual.":
     'O gate do agendador não viu o timestamp deste dream; o próximo ciclo de dream pode disparar novamente antes do normal.',
   // === History collapse/expand commands ===
+  //
+  // 日本語
+  // === 履歴を折りたたむ・展開するコマンド ===
   'Set history to collapse by default when resuming a session':
     'Set history to collapse by default when resuming a session',
   'Set history to expand by default when resuming a session':
@@ -2109,6 +2310,9 @@ export default {
     'Histórico recolhido: {{n}} mensagens ocultas. Use /history expand-now para mostrar.',
 
   // === Same-as-English optimization ===
+  //
+  // 日本語
+  // === 英語と同じ文言の重複を省く ===
   '(workspace)': '(espaço de trabalho)',
   'Ref:': 'Referência:',
   Runtime: 'Tempo de execução',
@@ -2119,6 +2323,9 @@ export default {
   '中国 (China) - 阿里云百炼': 'China - 阿里云百炼',
 
   // Stats Dashboard — Category 2
+  //
+  // 日本語
+  // 統計ダッシュボードのカテゴリ 2
   'Activity Heatmap': 'Mapa de Atividade',
   Less: 'Menos',
   More: 'Mais',
@@ -2138,12 +2345,18 @@ export default {
   'Show usage statistics dashboard.': 'Exibir painel de estatísticas de uso.',
 
   // Stats Dashboard — keyboard hints (not translated)
+  //
+  // 日本語
+  // 統計ダッシュボードのキーボード案内（翻訳対象外）
   'tab \xB7 esc': 'tab \xB7 esc',
   'tab \xB7 r dates \xB7 \u2190\u2192 month \xB7 esc':
     'tab \xB7 r dates \xB7 \u2190\u2192 month \xB7 esc',
   'tab \xB7 r dates \xB7 esc': 'tab \xB7 r dates \xB7 esc',
 
   // Stats Dashboard — missing labels
+  //
+  // 日本語
+  // 統計ダッシュボードで不足していたラベル
   'API Requests': 'Requisições API',
   'Tool Calls': 'Chamadas de Ferramenta',
   'Success rate': 'Taxa de sucesso',
@@ -2154,6 +2367,9 @@ export default {
   out: 'saída',
   'In/Out': 'Ent/Saída',
   // Update command
+  //
+  // 日本語
+  // アップデートのコマンド
   'Exact-version updates require a standalone installation. Install version {{version}} manually using your installation method.':
     'Atualizações para uma versão específica exigem uma instalação independente. Instale a versão {{version}} manualmente usando seu método de instalação.',
   'Check for Qwen Code updates and install if available':
@@ -2222,6 +2438,9 @@ export default {
   // ============================================================================
   // reload-plugins command
   // ============================================================================
+  //
+  // 日本語
+  // reload-plugins コマンド
   '{{count}} extension': '{{count}} extension',
   '{{count}} extensions': '{{count}} extensions',
   '{{count}} command': '{{count}} command',
@@ -2258,6 +2477,9 @@ export default {
   // ==========================================================================
   // Auto-skill curator (/curator command)
   // ==========================================================================
+  //
+  // 日本語
+  // スキルの自動整理（/curator コマンド）
   'Maintain project auto-skills based on recent use.':
     'Gerenciar as habilidades automáticas do projeto com base no uso recente.',
   'Show project auto-skill lifecycle status.':

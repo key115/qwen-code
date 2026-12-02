@@ -86,6 +86,9 @@ export function createQwenInstallation() {
       // Windows may activate by copying qwen.exe, so realpath cannot identify
       // its version. Read the managed entry instead of trusting version.txt,
       // which is not updated by offline rollback. A failed probe aborts changes.
+      // Windows では qwen.exe をコピーして有効化する場合があり、realpath
+      // だけではバージョンが分からない。オフラインのロールバックで更新されない version.txt に
+      // 頼らず、管理対象の起動用エントリーを読む。確認に失敗した場合は変更を中止する。
       if (dirname(entry).toLowerCase() !== versionDir.toLowerCase())
         throw new Error(
           'The Qwen entry is outside its managed version directory.',
@@ -101,12 +104,14 @@ export function createQwenInstallation() {
       .replace(/^qwen-/, '')
       .replace(/\.exe$/, '');
     // An older running session must not undo an update by another invocation.
+    // 古いバージョンで動作中のセッションが、別の呼び出しによる更新を元に戻さないようにする。
     if (dirname(entry) === versionDir) {
       try {
         qwenVersion(active);
         if (compareVersions(active, running) > 0) return active;
       } catch {
         // Only the known versioned layout contributes an active version.
+        // 使用中のバージョンを特定するのは、既知のバージョン別配置の場合だけ。
       }
     }
     return running;
@@ -133,6 +138,7 @@ export function createQwenInstallation() {
   }) {
     return withLock(async () => {
       // Do not overwrite an entry owned by a package manager.
+      // パッケージマネージャーが所有する起動用エントリーは上書きしない。
       const existing = await realpath(paths.linkPath).catch(() => '');
       if (/[/\\](?:node_modules|Cellar|Caskroom)[/\\]/.test(existing))
         throw new Error(
@@ -170,6 +176,8 @@ export function createQwenInstallation() {
       const current = await currentVersion();
       // Recheck after acquiring the lock: rollback may have completed while
       // this background update was waiting. Manual updates remain explicit.
+      // ロック取得後に再確認する。バックグラウンド更新が待機している間に
+      // ロールバックが終わっている可能性がある。手動更新は明示的な要求として扱う。
       if (options.automatic && (await isPaused()))
         return { version: current, changed: false };
       const version = options.version

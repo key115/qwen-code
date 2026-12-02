@@ -5,6 +5,9 @@
  */
 
 // Types
+//
+// 日本語
+// 型の定義
 export type {
   BaseUrlOption,
   ModelSpec,
@@ -19,6 +22,9 @@ export type {
 } from './types.js';
 
 // Provider config utilities
+//
+// 日本語
+// プロバイダー設定の補助処理
 export {
   buildInstallPlan,
   buildProviderTemplate,
@@ -38,6 +44,9 @@ export {
 export { discoverProviderModels } from './model-discovery.js';
 
 // Provider registry
+//
+// 日本語
+// プロバイダーのレジストリ
 export {
   ALL_PROVIDERS,
   ALIBABA_PROVIDERS,
@@ -66,6 +75,9 @@ export {
 } from './all-providers.js';
 
 // Preset constants
+//
+// 日本語
+// プリセットの定数
 export {
   CODING_PLAN_CHINA_BASE_URL,
   CODING_PLAN_ENV_KEY,
@@ -100,6 +112,9 @@ export {
 export { REQUESTY_BASE_URL, REQUESTY_ENV_KEY } from './presets/requesty.js';
 
 // Install logic
+//
+// 日本語
+// インストール処理
 export {
   applyProviderInstallPlan,
   ProviderInstallError,

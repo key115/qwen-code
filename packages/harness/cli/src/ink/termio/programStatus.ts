@@ -16,6 +16,10 @@
  * Always terminated with ST (ESC \) — the clear sequences included — so every
  * report uses the same terminator regardless of terminal.
  */
+// OSC 7501 のプログラム状態プロトコルのエンコーダー。
+// キーと値の組をコロンで区切る。
+// title と msg の自由記述は UTF-8 を Base64 化し、コロンやセミコロンで組が崩れないようにする。
+// 消去シーケンスも含め、すべての報告を共通の ST で終端する。
 
 import { BRAND_CLI_BIN } from '@qwen-code/core';
 import { OSC, OSC_PREFIX, ST } from './osc.js';
@@ -26,10 +30,15 @@ export type BlockedKind = 'permission' | 'question' | 'auth';
 export interface ProgramStatus {
   state: ProgramState;
   /** Child record id. Omitted for the root record. */
+  // 子レコードの ID。
+  // ルートレコードでは省略する。
   id?: string;
   /** Only sent with `blocked`. */
+  // blocked の場合にだけ送る。
   kind?: BlockedKind;
   /** 0..100, only sent with `working` / `blocked`. */
+  // 0～100 の値。
+  // working または blocked の場合にだけ送る。
   progress?: number;
   title?: string;
   msg?: string;
@@ -38,6 +47,8 @@ export interface ProgramStatus {
 export const PROGRAM_STATUS_APP = BRAND_CLI_BIN;
 
 /** Decoded byte limits from the spec (encoded: 256 / 2732). */
+// 仕様で定めたデコード後のバイト数の制限。
+// エンコード後は 256 と 2732。
 export const PROGRAM_STATUS_TITLE_MAX_BYTES = 192;
 export const PROGRAM_STATUS_MSG_MAX_BYTES = 2048;
 const ID_MAX_LENGTH = 32;
@@ -47,31 +58,40 @@ function sequence(body: string): string {
 }
 
 /** Feature probe. A supporting terminal replies `OSC 7501 ; ? ... ST`. */
+// 端末の対応状況を調べる問い合わせ。
+// 対応端末は OSC 7501 の疑問符付きの応答を返す。
 export const PROGRAM_STATUS_QUERY = sequence('?');
 
 /** Remove every record this program reported. */
+// このプログラムが報告したレコードをすべて取り除く。
 export const CLEAR_PROGRAM_STATUS = sequence('state=clear');
 
 /**
  * Normalizes an id segment to `[A-Za-z0-9_.+-]{1,32}`. Returns undefined when
  * nothing usable is left.
  */
+// ID の一区間を、英数字、アンダースコア、ピリオド、プラス、ハイフンの 1～32 文字に正規化する。
+// 使用できる文字が残らなければ undefined。
 export function sanitizeProgramStatusId(id: string): string | undefined {
   const cleaned = id.replace(/[^A-Za-z0-9_.+-]/g, '-').slice(0, ID_MAX_LENGTH);
   return /[A-Za-z0-9]/.test(cleaned) ? cleaned : undefined;
 }
 
 /** Remove one child record (and its descendants). */
+// 子レコード一つと、その配下のレコードを取り除く。
 export function clearProgramStatusRecord(id: string): string {
   return sequence(`state=clear:id=${id}`);
 }
 
 /** Cuts `text` to at most `maxBytes` of UTF-8 without splitting a code point. */
+// text を UTF-8 で maxBytes バイト以内に切り詰める。
+// コードポイントは途中で分割しない。
 export function truncateUtf8(text: string, maxBytes: number): string {
   const bytes = Buffer.from(text, 'utf8');
   if (bytes.length <= maxBytes) return text;
   let end = maxBytes;
   // Step back over continuation bytes (10xxxxxx) to a code point boundary.
+  // 継続バイト（10xxxxxx）を後方にたどり、コードポイントの境界まで戻る。
   while (end > 0 && (bytes[end]! & 0xc0) === 0x80) end--;
   return bytes.subarray(0, end).toString('utf8');
 }
@@ -81,6 +101,9 @@ export function truncateUtf8(text: string, maxBytes: number): string {
  * spaces, whitespace collapses to one line, then it is cut to `maxBytes`.
  * Returns undefined for text that ends up empty.
  */
+// 自由記述を送信用に整える。
+// C0、DEL、C1 の制御文字は空白に置き換え、空白類をまとめて 1 行にし、maxBytes で切り詰める。
+// 結果が空なら undefined を返す。
 export function encodeProgramStatusText(
   text: string,
   maxBytes: number,
@@ -97,6 +120,8 @@ export function encodeProgramStatusText(
 }
 
 /** Encodes a full report. Every report replaces its record entirely. */
+// 完全な報告をエンコードする。
+// 各報告は対象のレコード全体を置き換える。
 export function formatProgramStatus(status: ProgramStatus): string {
   const pairs = [`state=${status.state}`];
   if (status.id !== undefined) pairs.push(`id=${status.id}`);

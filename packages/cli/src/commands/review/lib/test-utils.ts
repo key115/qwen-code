@@ -32,6 +32,12 @@ import { DIGEST_FILE } from './stale-bundle.js';
  * polluted ~/.gitconfig failed suites the branch never touched. The home
  * path is realpath'd so suites can compare it against paths git reports.
  */
+// このプロセスと子が起動するすべての Git をホストの実設定から分離する。
+// 一時的な HOME と GIT_CONFIG_GLOBAL を使い、システム設定は GIT_CONFIG_NOSYSTEM=1 で無効にする。
+// beforeEach で呼び、afterEach で dispose() する。
+// さもないとグローバルの commit.gpgsign=true に必要な鍵がなくテスト用コミットが失敗したり、core.hooksPath が実際のフックを毎回起動したり、diff.external が通常の git diff を失敗させたりする。
+// 実行 31516789251 では再利用するCIランナーの ~/.gitconfig の影響で、ブランチが触れていないテストも失敗した。
+// Git が報告するパスと比較できるよう、ホームは実パスに解決する。
 export function isolateHostGitConfig(): {
   home: string;
   dispose: () => void;
@@ -65,6 +71,11 @@ export function isolateHostGitConfig(): {
  *
  * Call in beforeEach and `dispose()` in afterEach.
  */
+// 段階ごとの実行判定が読むレビュー設定を、isolateHostGitConfig と同じ理由で利用者の設定から分離する。
+// メンテナーが自身のレビュー用に review.sandbox を required にすると、分離されない実行を拒むのが意図した動作である。
+// 一方、テストがその設定を引き継ぐと、このディレクトリの101件が対象の動作を測れず、利用者の設定を反映するだけになる。
+// ポリシーは設定と環境のうち厳しい方を採るため、環境値で明示設定を弱めることはできず、QWEN_HOME で参照先を変える。
+// beforeEach で呼び、afterEach で dispose() する。
 export function isolateOperatorReviewSettings(): {
   home: string;
   dispose: () => void;
@@ -83,6 +94,7 @@ export function isolateOperatorReviewSettings(): {
 }
 
 /** Seed the report `parse-args --out` writes, so the effort fallback has something to read. */
+// parse-args --out が書くレポートを用意し、作業量の代替取得処理が読めるようにする。
 export function seedParseArgs(dir: string, effort: unknown): void {
   mkdirSync(join(dir, dirname(PARSE_ARGS_REPORT)), { recursive: true });
   writeFileSync(
@@ -96,6 +108,8 @@ export function seedParseArgs(dir: string, effort: unknown): void {
  * A diff adding `n` lines to a new file, shaped like real source: top-level
  * declarations separated by blank lines, so the planner has somewhere to cut.
  */
+// 新規ファイルに n 行を追加する差分。
+// 計画処理が分割できるよう、実際のコードと同じくトップレベルの宣言の間に空行を置く。
 export function makeDiff(path: string, n: number): string {
   const body: string[] = [];
   while (body.length < n) {
@@ -122,6 +136,8 @@ export function makeDiff(path: string, n: number): string {
  * bindings this module imported itself would write into the mock instead of
  * the tree the check under test reads.
  */
+// テスト環境を組み立てる関数が使うファイルシステム操作は、呼び出し元から受け取る。
+// parse-args のテストはファイル全体で node:fs をモックするため、このモジュール自身がインポートした関数では、検査対象が読むツリーではなくモックに書き込んでしまう。
 export type FixtureFs = Pick<
   typeof import('node:fs'),
   'mkdtempSync' | 'mkdirSync' | 'writeFileSync'
@@ -132,6 +148,8 @@ export type FixtureFs = Pick<
  * bundle — what the staleness check needs to reach a verdict. With only some
  * of the roots present the check answers 'could not check' instead.
  */
+// レビュー対象のルートをすべて含み、dist/cli.js バンドルを備えたチェックアウト相当のツリー。
+// 鮮度検査が判定を出すのに必要で、一部のルートしかなければ「確認できなかった」となる。
 export function makeStaleBundleFixture(
   fs: FixtureFs,
   prefix: string,
@@ -174,9 +192,13 @@ export function makeStaleBundleFixture(
  * Well-formed (64 hex) but matching no real tree: a malformed stamp is
  * unmeasured, not stale, so the mismatch branch needs a plausible digest.
  */
+// 64桁の16進数として有効だが実在のツリーには一致しない値。
+// 不正形式の印は古いのではなく未測定になるため、不一致の分岐には妥当な形式のダイジェストが必要。
 export const FOREIGN_DIGEST = 'ab'.repeat(32);
 
 /** Write (or overwrite) the stamp beside the fixture's bundle. */
+// テスト用バンドルの隣に印を書き込む。
+// すでにあれば上書きする。
 export function stampDigest(fs: FixtureFs, repo: string, digest: string): void {
   fs.writeFileSync(join(repo, 'dist', DIGEST_FILE), digest);
 }
@@ -187,6 +209,8 @@ export function stampDigest(fs: FixtureFs, repo: string, digest: string): void {
  * Read rather than derived: the gates ask git where the repository is, so a
  * fixture that guesses the entry's path can build a plant git never resolves.
  */
+// ツリー直下の .git が指す管理用エントリを Git が書いたとおりに読む。
+// 実行判定は所在を Git に問い合わせるため、テスト側がパスを推測すると、Git が参照しないエントリを用意してしまう。
 export function adminEntryOf(tree: string): string {
   return readFileSync(join(tree, '.git'), 'utf8')
     .trim()
@@ -263,6 +287,9 @@ export function plantAdminEntry(
  * carrying NO anchor state. The invariant the old "withheld" assertions
  * protected is the absence of an anchor, and that is what this checks.
  */
+// 指定したパスにあるキャッシュ候補が、台帳だけを持つ形式かを確認する（#12657）。
+// ローカルラウンドでは台帳の保存先が他にないので候補自体は残すが、アンカーの状態を一切含めない。
+// 以前の withheld の検査が守っていたのはアンカーがないことで、それをここで確かめる。
 export function isLedgerOnlyCandidate(path: string): boolean {
   if (!existsSync(path)) return false;
   const c = JSON.parse(readFileSync(path, 'utf8')) as Record<string, unknown>;

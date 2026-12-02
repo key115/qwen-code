@@ -20,6 +20,7 @@ import { useKeypress } from '../hooks/useKeypress.js';
 import { RadioButtonSelect } from './shared/RadioButtonSelect.js';
 
 // Mocks
+// モック
 vi.mock('../hooks/useKeypress.js');
 vi.mock('../utils/directoryUtils.js');
 vi.mock('./shared/RadioButtonSelect.js');

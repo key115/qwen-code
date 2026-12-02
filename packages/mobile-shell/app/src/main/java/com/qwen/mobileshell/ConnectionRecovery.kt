@@ -3,6 +3,7 @@ package com.qwen.mobileshell
 import android.os.Bundle
 
 /** Contains neither credentials nor an origin; both must come from a fresh vault read. */
+// ここには認証情報とオリジンを保存しない。復旧時に、どちらも保管先から読み直す。
 internal data class ConnectionRecovery(
     val profileId: String,
     val browserId: String,

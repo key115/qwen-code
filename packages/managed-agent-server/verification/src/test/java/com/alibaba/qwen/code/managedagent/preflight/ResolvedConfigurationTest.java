@@ -36,7 +36,7 @@ class ResolvedConfigurationTest {
     @TempDir
     Path directory;
 
-    /** Resolves with these process variables and no system properties. */
+    /** Resolves with these process variables and no system properties. （指定のプロセス環境変数を使い、システムプロパティなしで解決する。） */
     private static Map<String, String> resolve(Map<String, Object> variables,
             String... args) {
         ConfigurableEnvironment environment = ApplicationContextFactory.DEFAULT
@@ -62,7 +62,7 @@ class ResolvedConfigurationTest {
         return file;
     }
 
-    /** The launcher's way of naming config/application.yml. */
+    /** The launcher's way of naming config/application.yml. （ランチャーが config/application.yml を指定する方法。） */
     private static Map<String, Object> additional(Path location) {
         Map<String, Object> variables = new HashMap<>();
         variables.put("SPRING_CONFIG_ADDITIONAL_LOCATION", "file:" + location
@@ -98,6 +98,8 @@ class ResolvedConfigurationTest {
 
     // The reviewer's case: a flow mapping whose sibling keys a line reader
     // took for one path.
+    // レビューで挙がった例。フロー形式のマッピングの兄弟キーを、行単位の読み取りが1本のパスと誤認し
+    // ていた。
     @Test
     void readsAFlowMappingWithSiblingKeys() throws IOException {
         Path imported = write("etc/runtime.yml",
@@ -130,6 +132,8 @@ class ResolvedConfigurationTest {
                 "qwen.managed-agent.runtime-broker.state-directory=/srv/edge\n");
         // A directory location reads the profile's file beside it, and the
         // packaged application.yml still supplies everything else.
+        // ディレクトリを指定するとその場所のプロファイル用ファイルを読み、ほかの値は引き続き同梱の
+        // application.yml が提供する。
         Map<String, String> resolved =
                 resolve(additional(config.getParent()));
         assertEquals("/srv/edge", resolved.get(STATE));
@@ -190,12 +194,14 @@ class ResolvedConfigurationTest {
                 defaults.get("healthUrl"));
         assertEquals("http://127.0.0.1:4170", defaults.get("harnessBaseUrl"));
         // The Harness is disabled by default, so the server never reads it.
+        // 既定では Harness が無効なので、サーバーはこの値を読まない。
         assertEquals("skip", defaults.get("harnessOrigin"));
         assertEquals("true", resolve(Map.of(
                 "QWEN_MANAGED_AGENT_HARNESS_ENABLED", "true"))
                 .get("harnessOrigin"));
 
         // The port in the launcher's file, where server.env cannot see it.
+        // ランチャーのファイル内にあるポート。server.env からは見えない。
         Path config = write("config/application.yml", """
                 server:
                   port: 9090
@@ -205,6 +211,7 @@ class ResolvedConfigurationTest {
         Map<String, String> file = resolve(additional(config));
         assertEquals("http://127.0.0.1:9090", file.get("serverUrl"));
         // As the server parses it, untrimmed, which the preflight fails.
+        // サーバーは前後の空白を除かずに解析するので、事前検査でも失敗とする。
         assertEquals(" http://127.0.0.1:4171 ", file.get("harnessBaseUrl"));
         assertEquals("false", file.get("harnessOrigin"));
         assertEquals("http://127.0.0.1:9091",
@@ -216,6 +223,9 @@ class ResolvedConfigurationTest {
         // relaxed SERVER_ADDRESS outranks the packaged default too. A
         // link-local address keeps its zone, which the upgrade command
         // refuses, since no URL carries one.
+        // ワイルドカードは同じアドレスファミリーのループバックも提供し、緩やかな名前の照合で得られる
+        // SERVER_ADDRESS も同梱の既定値より優先する。リンクローカルアドレスはゾーンを保持するが、
+        // それを含む URL を使えないためアップグレードコマンドは拒否する。
         Map<String, String> addresses = Map.of(
                 "0.0.0.0", "http://127.0.0.1:8080",
                 "::", "http://[::1]:8080",
@@ -236,6 +246,7 @@ class ResolvedConfigurationTest {
                 "--server.ssl.enabled=false").get("serverUrl"));
 
         // 0 picks a port at start, and a negative one opens none.
+        // 0なら起動時にポートを選び、負の値ならポートを開かない。
         for (String port : new String[] {"0", "-1"}) {
             Map<String, String> resolved =
                     resolve(Map.of(), "--server.port=" + port);
@@ -249,6 +260,9 @@ class ResolvedConfigurationTest {
         // With the single Harness enabled, the preflight's harness row fails
         // each false one on its setting alone; the upgrade command refuses
         // start over them before it restarts the Harness.
+        // 単一 Harness を有効にすると、事前検査の Harness 行は false になっている各設定について、
+        // その設定自体を理由に失敗する。アップグレードコマンドも Harness を再起動する前にそれらの設定で
+        // の起動を拒否する。
         Map<String, String> verdicts = new LinkedHashMap<>();
         verdicts.put("http://127.0.0.1:4170", "true");
         verdicts.put("https://harness.internal:4170/base", "true");
@@ -269,6 +283,7 @@ class ResolvedConfigurationTest {
 
         // Disabled, nothing reads the value: the Harness row skips before it
         // does, and the server never dials it.
+        // 無効時にはその値を読むものはない。Harness 行は読む前にスキップし、サーバーもそこへ接続しない。
         for (String url : new String[] {"http://qwen_harness:4170",
                 " http://127.0.0.1:4170 ", "http://127.0.0.1:4170"}) {
             assertEquals("skip", resolve(Map.of(),
@@ -280,6 +295,7 @@ class ResolvedConfigurationTest {
                     .get("harnessOrigin"), url);
         }
         // Pooled, the row skips too, but each member's connector reads it.
+        // プール構成でも行はスキップするが、各メンバーのコネクターはこの値を読む。
         verdicts.forEach((url, verdict) -> assertEquals(verdict, resolve(
                 Map.of("QWEN_MANAGED_AGENT_HARNESS_POOL_ENABLED", "true"),
                 "--qwen.managed-agent.harness.enabled=true",
@@ -292,6 +308,8 @@ class ResolvedConfigurationTest {
         // The connector is built from the one base-url and refuses it by the
         // preflight's rule; a pool builds each member's connector from the
         // same value, as HarnessConfigurationTest pins.
+        // コネクターは1つの base-url から組み立て、事前検査と同じ規則で拒否する。プールの場合も同じ値
+        // から各メンバーのコネクターを作ることを HarnessConfigurationTest で検証する。
         for (String url : new String[] {"http://127.0.0.1:4170",
                 "https://harness.internal:4170/base", "http://[::1]:4170",
                 "http://qwen_harness:4170", "http://@127.0.0.1:4170",
@@ -323,6 +341,8 @@ class ResolvedConfigurationTest {
     void readsTheHealthEndpointAsSpringBootPlacesIt() {
         // A management port of its own binds every interface unless told
         // otherwise, whatever server.address says.
+        // 管理用のポートを別に指定した場合、明示的に変更しなければ server.address に関係なく全
+        // インターフェースにバインドする。
         Map<String, String> own = resolve(Map.of(
                 "QWEN_MANAGED_AGENT_SERVER_ADDRESS", "10.1.2.3"),
                 "--management.server.port=9091");
@@ -331,6 +351,7 @@ class ResolvedConfigurationTest {
                 own.get("healthUrl"));
         // The server's own port, given again, shares its listener, where
         // the management base path does not apply.
+        // サーバー自身のポートを再度指定すると同じリスナーを共有し、管理用のベースパスは適用されない。
         assertEquals("http://127.0.0.1:9090/actuator/health", resolve(Map.of(),
                 "--server.port=9090", "--management.server.port=9090",
                 "--management.server.base-path=/manage").get("healthUrl"));
@@ -350,6 +371,8 @@ class ResolvedConfigurationTest {
         assertEquals("http://127.0.0.1:8080/health", resolve(Map.of(),
                 "--management.endpoints.web.base-path=/").get("healthUrl"));
         // A blank mapping, such as an unset ${HEALTH_PATH:}, keeps the name.
+        // 未設定の ${HEALTH_PATH:} が空文字列に展開される場合など、空のマッピングでは元の名前を維持
+        // する。
         for (String mapping : new String[] {"", "   "}) {
             assertEquals("http://127.0.0.1:8080/actuator/health",
                     resolve(Map.of(),
@@ -360,6 +383,7 @@ class ResolvedConfigurationTest {
 
         // The server's TLS carries over unless management.server.ssl
         // replaces it.
+        // management.server.ssl で置き換えない限り、サーバー側の TLS 設定を引き継ぐ。
         assertEquals("https://127.0.0.1:9091/actuator/health", resolve(Map.of(),
                 "--server.ssl.bundle=web", "--management.server.port=9091")
                 .get("healthUrl"));

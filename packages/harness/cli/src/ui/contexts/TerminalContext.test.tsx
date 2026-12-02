@@ -18,11 +18,13 @@ const mockFlush = vi.fn();
 const mockStdin = new EventEmitter() as unknown as NodeJS.ReadStream &
   EventEmitter;
 // Add required properties for Ink's StdinProps
+// Ink の StdinProps で必須のプロパティを追加する。
 (mockStdin as unknown as { write: Mock }).write = vi.fn();
 (mockStdin as unknown as { setEncoding: Mock }).setEncoding = vi.fn();
 (mockStdin as unknown as { setRawMode: Mock }).setRawMode = vi.fn();
 (mockStdin as unknown as { isTTY: boolean }).isTTY = true;
 // Mock removeListener specifically as it is used in cleanup
+// 後始末で使われる removeListener を明示的にモックにする。
 (mockStdin as unknown as { removeListener: Mock }).removeListener = vi.fn(
   (event: string, listener: (...args: unknown[]) => void) => {
     mockStdin.off(event, listener);

@@ -30,7 +30,7 @@ describe('ToolGroupMessage Compact Rendering', () => {
       role: 'assistant',
       content: '',
       timestamp: new Date(),
-      type: 'help' as const, // Adding type property to satisfy HistoryItem type
+      type: 'help' as const, // Adding type property to satisfy HistoryItem type（HistoryItem 型の条件を満たすよう type プロパティを加える。）
     },
     terminalWidth: 80,
   };
@@ -193,7 +193,7 @@ describe('ToolGroupMessage Compact Rendering', () => {
         callId: 'call2',
         name: READ_FILE_DISPLAY_NAME,
         status: CoreToolCallStatus.Success,
-        resultDisplay: 'file content', // Dense payload
+        resultDisplay: 'file content', // Dense payload（情報量の多いペイロード。）
         description: 'Reading file',
         confirmationDetails: undefined,
         isClientInitiated: true,

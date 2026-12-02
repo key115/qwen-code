@@ -220,6 +220,8 @@ class SshWorkspaceStoreTest {
     void sshLaneAdmitsTheLoopShellRevisionExactlyLikeShell1() {
         // D3: shell/3 is a public shell whose journal-based loop_wakeup/cron
         // union is runtime-agnostic, so the SSH lane admits it like shell/1.
+        // D3。shell/3 は公開 Shell で、ジャーナルに基づく loop_wakeup と cron の組み合わせは Runtime
+        // の種類に依存しない。SSH のレーンでは shell/1 と同様に受け付ける。
         AgentSessionPolicies.requireSshToolProfile(WorkspaceToolProfiles.FILES);
         AgentSessionPolicies.requireSshToolProfile(WorkspaceToolProfiles.SHELL);
         AgentSessionPolicies.requireSshToolProfile(WorkspaceToolProfiles.SHELL_V3);
@@ -324,6 +326,8 @@ class SshWorkspaceStoreTest {
 
     // D7-2: register-storage runs after reserve, so an unreserved
     // registration never reached its node and its refusal is final.
+    // D7-2。register-storage は予約後に動く。予約のない登録はノードに一度も届いていないため、
+    // その拒否は最終結果である。
     @Test
     void anUnreservedRegistrationFailsOutrightAndIsNeverParked() {
         var operation = store.begin("tenant", "actor", "key", "mac", "/work/project", "Project");
@@ -339,6 +343,8 @@ class SshWorkspaceStoreTest {
 
     // A reserved one may have reached its node: it parks for one delay, so
     // a register-storage still running when its caller gave up ends first.
+    // 予約済みならノードに届いた可能性がある。呼び出し元が断念してもまだ動いている register-storage
+    // が先に終了できるよう、1回の遅延時間だけ保留する。
     @Test
     void aReservedRegistrationParksForTheDelayThenReadsAsReserved() {
         var intent = parkedReservation();
@@ -359,6 +365,7 @@ class SshWorkspaceStoreTest {
 
     // Committed evidence finishes the registration as the original attempt
     // would have, exactly once.
+    // コミット済みの証拠があれば、元の試行がそうするはずだったとおり、登録をちょうど1回完了する。
     @Test
     void aParkedRegistrationWhoseMarkerLandedCompletesOnce() {
         var intent = parkedReservation();
@@ -375,6 +382,7 @@ class SshWorkspaceStoreTest {
 
     // Evidence that the registration cannot land fails it and releases the
     // physical directory, so another registration can take it.
+    // 登録が成立し得ない証拠があれば失敗とし、別の登録が利用できるよう物理ディレクトリを解放する。
     @Test
     void aParkedRegistrationThatCannotLandFailsAndReleasesItsDirectory() {
         var intent = parkedReservation();
@@ -416,6 +424,7 @@ class SshWorkspaceStoreTest {
 
     // A release never takes what another registration finished: it deletes
     // only this registration's unfinished reservation.
+    // 他の登録が完了したものは解放せず、この登録自身の未完了の予約だけを削除する。
     @Test
     void aReleaseLeavesAFinishedOwnerAlone() {
         var intent = parkedReservation();

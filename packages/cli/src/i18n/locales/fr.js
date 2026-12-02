@@ -1234,6 +1234,9 @@ export default {
   'No models available for the current authentication type ({{authType}}).':
     "Aucun modèle disponible pour le type d'authentification actuel ({{authType}}).",
   // Needs translation
+  //
+  // 日本語
+  // 要翻訳
   ' (not in model registry)': ' (not in model registry)',
 
   // ============================================================================
@@ -2045,6 +2048,9 @@ export default {
     'Afficher le détail de l’utilisation du contexte par élément.',
 
   // === Missing key backfill ===
+  //
+  // 日本語
+  // === 不足していたキーの追加 ===
   'to expand details': 'pour développer les détails',
   'The name of the extension to update.':
     "Le nom de l'extension à mettre à jour.",
@@ -2108,6 +2114,9 @@ export default {
   'Context exceeds limit! Use /compress or /clear to reduce.':
     'Le contexte dépasse la limite ! Utilisez /compress ou /clear pour le réduire.',
   // === History collapse/expand commands ===
+  //
+  // 日本語
+  // === 履歴を折りたたむ・展開するコマンド ===
   'Set history to collapse by default when resuming a session':
     'Set history to collapse by default when resuming a session',
   'Set history to expand by default when resuming a session':
@@ -2128,6 +2137,9 @@ export default {
     'Historique réduit : {{n}} messages masqués. Utilisez /history expand-now pour afficher.',
 
   // === Same-as-English optimization ===
+  //
+  // 日本語
+  // === 英語と同じ文言の重複を省く ===
   Auth: 'Authentification',
   Auto: 'Automatique',
   Tokens: 'Jetons',
@@ -2135,6 +2147,9 @@ export default {
   '中国 (China)': 'Chine',
 
   // Stats Dashboard — Category 2
+  //
+  // 日本語
+  // 統計ダッシュボードのカテゴリ 2
   'Activity Heatmap': "Carte d'activité",
   Less: 'Moins',
   More: 'Plus',
@@ -2155,12 +2170,18 @@ export default {
     "Afficher le tableau de bord des statistiques d'utilisation.",
 
   // Stats Dashboard — keyboard hints (not translated)
+  //
+  // 日本語
+  // 統計ダッシュボードのキーボード案内（翻訳対象外）
   'tab \xB7 esc': 'tab \xB7 esc',
   'tab \xB7 r dates \xB7 \u2190\u2192 month \xB7 esc':
     'tab \xB7 r dates \xB7 \u2190\u2192 month \xB7 esc',
   'tab \xB7 r dates \xB7 esc': 'tab \xB7 r dates \xB7 esc',
 
   // Stats Dashboard — missing labels
+  //
+  // 日本語
+  // 統計ダッシュボードで不足していたラベル
   'API Requests': 'Requêtes API',
   'Tool Calls': "Appels d'outils",
   'Success rate': 'Taux de réussite',
@@ -2171,6 +2192,9 @@ export default {
   out: 'sort.',
   'In/Out': 'Ent/Sort',
   // Update command
+  //
+  // 日本語
+  // アップデートのコマンド
   'Exact-version updates require a standalone installation. Install version {{version}} manually using your installation method.':
     'La mise à jour vers une version précise nécessite une installation autonome. Installez manuellement la version {{version}} avec votre méthode d’installation.',
   'Check for Qwen Code updates and install if available':
@@ -2240,6 +2264,9 @@ export default {
   // ============================================================================
   // reload-plugins command
   // ============================================================================
+  //
+  // 日本語
+  // reload-plugins コマンド
   '{{count}} extension': '{{count}} extension',
   '{{count}} extensions': '{{count}} extensions',
   '{{count}} command': '{{count}} command',
@@ -2276,6 +2303,9 @@ export default {
   // ==========================================================================
   // Auto-skill curator (/curator command)
   // ==========================================================================
+  //
+  // 日本語
+  // スキルの自動整理（/curator コマンド）
   'Maintain project auto-skills based on recent use.':
     'Gérer les compétences automatiques du projet selon leur utilisation récente.',
   'Show project auto-skill lifecycle status.':

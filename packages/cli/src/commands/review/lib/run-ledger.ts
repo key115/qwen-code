@@ -29,6 +29,16 @@
 // The same file's sibling, `resume.json`, is the resume/restart bookkeeping the
 // skill used to hold only in transcript memory: how many times this review has
 // resumed, and whether it already restarted once for head movement.
+// レビューがどの CLI セッションで動いたかを、実行した側自身が記録する。
+// 途中で中断したレビューを --resume すると新しい CLI セッションになる。
+// ハーネスはサブエージェントの実行記録を QWEN_CODE_SESSION_ID ごとに置くため、前回の証拠があるディレクトリは新セッションの環境変数からは分からない。
+// 網羅性・担当終了・復旧の各処理が以前の場所を知る必要があるが、プロンプト記録のパスと同じく、都合のよい記録をモデルに選ばせないためオーケストレーターには指定させない。
+// そこで fetch-pr が自身のセッションIDをここに追記し、後からディスク上の記録を読む。
+// 項目が示すのは場所だけで、判定を表さない。
+// 担当の仕事を認定する側では、仮にIDが偽でも参照できるのはハーネスの subagents/ 配下だけであり、起動指示がそのまま届いたか、指示書を開いたか、差分を読んだかを実際の内容で照合する必要がある。
+// 例外としてIDは chats/<id>.jsonl の場所も示し、費用台帳はこうした照合なしで利用量を合算する。
+// 偽IDで膨らみ得るのはレビュー自身について報告する利用量で、コードについての判定ではない。
+// 同じ場所にある resume.json には、従来スキルが実行記録内だけで覚えていた再開回数と、head の移動により一度再始動したかを保存する。
 
 import { lstatSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { join } from 'node:path';
@@ -46,6 +56,8 @@ const RESUME_FILE = 'resume.json';
  * single retry (MAX_ATTEMPTS=2), so 2 leaves headroom for a manual rerun
  * without permitting an unbounded resume chain on a review that keeps dying.
  */
+// 一つのレビューを再開できる回数の上限。
+// ワークフロー自身は1回の再試行（MAX_ATTEMPTS=2）を許すため、上限2なら手動のやり直しの余地を残し、繰り返し停止するレビューの再開が無限に連なるのを防げる。
 export const RESUME_MAX = 2;
 
 /**
@@ -54,6 +66,9 @@ export const RESUME_MAX = 2;
  * smuggle separators fails the whole entry. Mirrors the shape the harness
  * actually generates (UUIDs) with room for prefixed variants.
  */
+// セッションIDはハーネスの subagents/ 配下のパスを作るので、使える文字を限定する。
+// 階層を移動し得る文字や区切りを含む項目は全体を拒否する。
+// ハーネスが実際に生成する UUID に合わせつつ、接頭辞付きにも対応する。
 const SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
 /**
@@ -64,6 +79,9 @@ const SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
  * comparisons anywhere in this module must fold the same way, or a planted
  * alias reads as a second session with the first one's evidence.
  */
+// 二つのIDが同じセッションを指すかは、最終的に得られるパス要素で決める。
+// ファイルシステムによっては大小文字が区別されず、Win32 は末尾のピリオドを取り除き、ハーネスもディレクトリ生成時に英数字・下線・ハイフン以外を下線に変える。
+// このモジュールのID比較でも同じ変換を使い、別名で同じ証拠が二つのセッションとして扱われないようにする。
 function sessionPathKey(id: string): string {
   return sanitizeFilenameComponent(id).toLowerCase();
 }
@@ -77,6 +95,10 @@ function sessionPathKey(id: string): string {
  * and its position in the attempt ordering, since nothing legitimate ever
  * writes the future.
  */
+// 記録の時刻が現在よりどれだけ先まで許容されるか。
+// 別の実行を除くのはこの上限でなく、計画の更新時刻を照合する境界である。
+// 計画を書き直すと以前の記録は自身の時刻にかかわらず外れる。
+// 上限は、正規の書き手が未来を記録しないにもかかわらず、一つの実行内で未来の atMs により利用量を数える時間帯や試行の順序が変わるのを防ぐ。
 const FUTURE_SLACK_MS = 2000;
 
 /**
@@ -97,6 +119,12 @@ const FUTURE_SLACK_MS = 2000;
  * the same PR rewrites the plan seconds or minutes later, never inside the
  * same millisecond.
  */
+// 記録時と現在の計画の更新時刻を同一とみなす差。
+// 実行の時間窓に余裕を設ける意味ではなく、時刻表現の丸め誤差を吸収する。
+// ext4 と APFS の更新時刻はナノ秒単位だが mtimeMs は倍精度で、さらに秒の倍精度で受け取る utimesSync で戻すと最下位桁がずれる。
+// 例では 1786717283911.999 が 1786717283911.998 になる。
+// repo-context は計画を更新するたびにこれを行うため、厳密な一致を要求すると同じ計画を別実行と誤認し、再開台帳が空になる。
+// 1ミリ秒はこの誤差より十分大きく、同じPRの新規取得が数秒～数分後に計画を書き直す間隔より十分小さい。
 const PLAN_MTIME_TOLERANCE_MS = 1;
 
 /**
@@ -117,6 +145,13 @@ const PLAN_MTIME_TOLERANCE_MS = 1;
  * `utimesSync` round trip on every content-changing enrichment, and that round
  * trip costs a unit in the last place. See that constant.
  */
+// 各項目が書かれた際の計画の更新時刻。
+// 新規実行と再開を分ける基準である。
+// 時刻の範囲だけではその許容幅内に記録された前回の項目が残り、そこから遅れて届いた実行記録を今回に付けてしまう。
+// 新規実行では計画を書き直し、再開時には書き直さないため、各項目がこの計画の更新時刻を見ていたかで区別する。
+// 更新時刻の項目は台帳と同時に導入され、欠けた旧版は実際に存在しないので、どの計画だったか分からなければ除く。
+// 以前あった時間窓への代替は不正確なので除去し、説明だけが1ラウンド長く残っていた。
+// 内容を補足するたびに utimesSync で時刻を復元すると最下位桁がずれるため、比較には定数 PLAN_MTIME_TOLERANCE_MS の許容差を用いる。
 /**
  * The one indirection the fault-injection probes need. `node:fs` arrives as
  * a sealed ESM namespace under the test runner, so a transient EMFILE/EPERM
@@ -124,6 +159,9 @@ const PLAN_MTIME_TOLERANCE_MS = 1;
  * injected by mocking the module. Same idea as `contained-read`'s injectable
  * read seam; production code never reassigns these.
  */
+// 障害注入テストに必要な唯一の間接呼び出し。
+// テスト環境の node:fs は封印された ESM 名前空間で、一度の読み取りにまとめることで耐えるべき一時的な EMFILE や EPERM をモジュールのモックで注入できない。
+// contained-read の読み取りを差し替えられる箇所と同じ考え方で、本番コードは再代入しない。
 export const ledgerIoForTests = { readFileSync, statSync };
 
 function planMtimeMs(planPath: string): number | null {
@@ -135,6 +173,8 @@ function planMtimeMs(planPath: string): number | null {
 }
 
 /** Entries stamped past this are not this run's; nothing writes the future. */
+// この上限より未来の項目は今回の実行に属さない。
+// 正規の書き手は未来の時刻を書かない。
 function runCeilingMs(nowMs: number = Date.now()): number {
   return nowMs + FUTURE_SLACK_MS;
 }
@@ -143,10 +183,14 @@ interface SessionEntry {
   sessionId: string;
   atMs: number;
   /** The plan mtime this entry was written against. Required on read. */
+  // この項目の記録時に参照した計画の更新時刻。
+  // 読み取り時は必須。
   planMtimeMs?: number;
 }
 
 /** Where the session ledger lives — derived from the plan path, never passed. */
+// セッション台帳の場所。
+// 外から受け取らず、計画のパスから導く。
 export function runSessionsPath(planPath: string): string {
   return join(promptRecordDir(planPath), SESSIONS_FILE);
 }
@@ -158,6 +202,9 @@ export function runSessionsPath(planPath: string): string {
  * planted symlink redirects the read and a planted FIFO blocks it forever —
  * a hang, not an error, in a command a review is waiting on.
  */
+// 台帳ファイルを一つ読み、通常ファイル以外は拒否する。
+// 書き込み側の noFollow と読み取り側の条件をそろえる。
+// リンクで読み先が変わったり FIFO でいつまでも待ち続けたりすると、レビューが待機するコマンドはエラーを返すことさえできない。
 const MAX_LEDGER_BYTES = 256 * 1024;
 const MAX_LEDGER_ENTRIES = 64;
 
@@ -185,6 +232,14 @@ const MAX_LEDGER_ENTRIES = 64;
  *               recorded entry, so writers must preserve it: skipping one
  *               append loses one entry, a rewrite loses them all.
  */
+// 台帳のパスを一度の読み取りで分類し、その結果だけで書き手が判断できるようにする。
+// 以前は読み取り失敗の有無と通常ファイルの存在を別々に調べ、一時障害が途中で解消すると空の代替値から全体を書き直し、過去のセッションを消していた。
+// ok はサイズ上限内の通常ファイルで内容を取得済み、absent は何もなく初回の空台帳に相当する。
+// plant はこのモジュールが書かないリンク・FIFO・ディレクトリ、または MAX_LEDGER_BYTES を超える通常ファイル。
+// 正常な台帳は最大64項目で数KBである。
+// ディレクトリへの noFollow の rename は毎回 EISDIR になり、過大なファイルを残しても計画の間ずっと記録不能になるので、書き手が修復し、読み手には空として見える。
+// refused は正常な形式・大きさの通常ファイルが存在するが、EMFILE やウイルス対策ソフトによる EPERM などで読めなかった状態。
+// 以前の全項目を含み得るので保存し、全体を書き直さず今回の追記1件だけを見送る。
 type LedgerOccupant =
   | { kind: 'ok'; text: string }
   | { kind: 'absent' }
@@ -201,10 +256,14 @@ function ledgerOccupant(path: string): LedgerOccupant {
   if (st.isDirectory()) return { kind: 'plant', shape: 'directory' };
   // A symlink would redirect the read and a FIFO would block it forever — a
   // hang, not an error, in a command a review waits on.
+  // リンクは読み先を変え、FIFO はいつまでも読み取りを待たせる。
+  // レビューが待っているコマンドはエラー終了せずに止まる。
   if (!st.isFile()) return { kind: 'plant', shape: 'special' };
   // Bounded before the read: these files are bookkeeping (a handful of
   // small entries), and a planted multi-gigabyte one would otherwise stall
   // or exhaust every command that touches them.
+  // 読み取り前にサイズを制限する。
+  // 少数の小さな項目を記録するだけのファイルなので、数GBのファイルで参照するすべてのコマンドが停止したり資源を使い尽くしたりしないようにする。
   if (st.size > MAX_LEDGER_BYTES) return { kind: 'plant', shape: 'oversize' };
   try {
     return { kind: 'ok', text: ledgerIoForTests.readFileSync(path, 'utf8') };
@@ -218,6 +277,8 @@ function ledgerOccupant(path: string): LedgerOccupant {
  * rename already replaces a symlink, FIFO or regular file; only a DIRECTORY
  * survives it (EISDIR on every attempt), so only a directory needs removing.
  */
+// 通常と異なる占有物を取り除き、アトミックな書き込みを可能にする。
+// シンボリックリンク・FIFO・通常ファイルは noFollow の rename で上書きできるため、毎回 EISDIR となって残るディレクトリだけを明示的に除く。
 function healPlant(path: string, occ: LedgerOccupant): void {
   if (occ.kind === 'plant' && occ.shape === 'directory') {
     rmSync(path, { recursive: true, force: true });
@@ -234,6 +295,9 @@ function readLedgerFile(path: string): string | null {
  * the failure direction is "earlier evidence invisible", which coverage answers
  * by requiring the work again — never the reverse.
  */
+// この実行のセッションを古い順に返す。
+// 読めないか形式が不正なら空にする。
+// この場合、以前の証拠が見えないため網羅性検査が同じ作業を再度求める方向にだけ失敗する。
 function readSessions(planPath: string): SessionEntry[] {
   return parseSessions(
     readLedgerFile(runSessionsPath(planPath)),
@@ -249,6 +313,9 @@ function readSessions(planPath: string): SessionEntry[] {
  * every existing entry while the writer's own stat succeeds — which would
  * hand the append an empty list to rewrite the intact file from.
  */
+// 読み取り済みの台帳テキストを解析し、今回の計画に属するものに絞る。
+// 計画の更新時刻は再度 stat せず引数で受け取る。
+// 新規項目に付けるのと同じ値を検査にも使えば、検査側だけの一時的な stat の失敗で既存全項目が消え、書き手が空リストから正常なファイルを書き直す事態を避けられる。
 function parseSessions(
   raw: string | null,
   planPath: string,
@@ -283,6 +350,9 @@ function parseSessions(
         // previous run that appended within its slack survives it — and the
         // field ships in the same change as the ledger itself, so there are
         // no older files to be lenient toward.
+        // 代替手段を設けず計画との対応を厳密に調べる。
+        // 別計画を見て書いた項目は時間窓内にあっても別実行のものであり、どの計画を見たか不明なら割り当てようがない。
+        // 時間窓には前回の記録が許容幅内に残る曖昧さがあり、この項目は台帳と同時に登場したので旧形式に配慮する必要もない。
         typeof (e as SessionEntry).planMtimeMs === 'number' &&
         planMtime !== null &&
         Math.abs((e as SessionEntry).planMtimeMs! - planMtime) <=
@@ -309,6 +379,13 @@ function parseSessions(
     // Win32 strips trailing dots, and the harness's own sanitizer maps
     // everything outside [A-Za-z0-9_-] to '_'. Folding on the raw id left
     // every one of those aliases open as a second identity.
+    // 追記時だけでなく読み取り時にも重複を除く。
+    // 台帳はオーケストレーターが触れられる場所にあり、手で加えた重複を利用量台帳などが順に読むと、同じセッションを二重計上してしまう。
+    // ファイルの並びではなく時刻順にして最も早い記録を採る。
+    // 後の atMs を持つ行が先に書かれても、本来の開始時刻との間の利用分が各集計から消えないようにする。
+    // 等価性には、小文字化し、パス用に正規化したIDを使う。
+    // 大小文字を区別しないファイルシステム、末尾のピリオドを取り除く Win32、英数字・下線・ハイフン以外を下線にするハーネスの規則のどれでも、同じディレクトリに着くIDは同じセッションである。
+    // 元の文字列だけで比べると別名がそれぞれ別セッションになっていた。
     const seen = new Set<string>();
     return (
       capped
@@ -337,6 +414,10 @@ function parseSessions(
  * for the same reason `stampRound` swallows them — a read-only tmp dir must
  * not stop a review being built; it only costs a later resume its evidence.
  */
+// この計画に現在のセッションを記録する。
+// ID は引数から取らず CLI 自身が設定した環境変数から得る。
+// stampRound と同じく書き込みエラーを外へ返さない。
+// 読み取り専用の一時ディレクトリでもレビューを生成でき、後で再開した際に証拠の場所が分からなくなるだけである。
 export function appendRunSession(
   planPath: string,
   env: NodeJS.ProcessEnv = process.env,
@@ -352,6 +433,9 @@ export function appendRunSession(
     // field-less entry is not a degraded record but a GUARANTEED-dead write
     // that silently loses the id. Refusing up front is honest and identical
     // in effect, minus the false success.
+    // 計画の更新時刻なしでは項目を作らない。
+    // readSessions はこの項目を必須とするため、記録しても毎回の読み取りで除かれ、次の追記が一覧を書き直す際にIDも消える。
+    // 劣化して使える記録ではなく、確実に失われる書き込みなので、最初から拒否して成功と誤認させない。
     if (mtime === null) return;
     const path = runSessionsPath(planPath);
     // ONE read decides everything below. This append rewrites the whole file
@@ -363,6 +447,11 @@ export function appendRunSession(
     // a SECOND read opened a race: a fault clearing between the two reads
     // made the guard see a healthy file while `entries` held the empty
     // fallback.
+    // これ以降の判断には1回の読み取りを使う。
+    // 追記は読んだ内容から全体を書き直すので、存在するが一時的な EMFILE やスキャナーによる EPERM で読めなかった台帳への追記は見送る。
+    // さもないと再開で必要な最初の試行の場所を含む全記録を消してしまう。
+    // 追記を省く損失は1件だけ。
+    // 別の読み取りで判断すると、障害がその間に消え、entries は空の代替値なのに上書き防止側だけが正常なファイルを見る競合が起きていた。
     const occ = ledgerOccupant(path);
     if (occ.kind === 'refused') return;
     const entries = parseSessions(
@@ -373,6 +462,8 @@ export function appendRunSession(
     // Same equivalence as the read side: a pre-planted case- or alias-variant
     // otherwise passes this check, and first-write-wins hands it the
     // session's identity.
+    // 読み取り側と同じ規則で等価性を判定する。
+    // さもないと大小文字や別名の異なる既存の記録が検査を通り、先に書いた方が優先されるため本来のセッションの識別を取ってしまう。
     if (entries.some((e) => sessionPathKey(e.sessionId) === sessionPathKey(id)))
       return;
     healPlant(path, occ);
@@ -384,6 +475,8 @@ export function appendRunSession(
     });
   } catch {
     // Bookkeeping only; the review itself must not fail on it.
+    // 記帳だけの処理。
+    // この失敗でレビュー本体を失敗させない。
   }
 }
 
@@ -413,6 +506,9 @@ export function sessionEntryCount(
      * either term refuses the retry — whose fresh fall-through then destroys
      * the very state being resumed.
      */
+    // 指定IDのセッションを、パス用に正規化したキーで除外する。
+    // 再開上限は他の試行を数える。
+    // 許された最後の再開を同一セッションで再試行しても同じ再開であり、どちらかの項で自身を数えると再試行が拒否され、新規開始に回って再開したかった状態を失ってしまう。
     excludeSessionId?: string;
   } = {},
 ): number {
@@ -432,6 +528,11 @@ export function sessionEntryCount(
  * and admitted a resume past the cap through the exact backstop path
  * (deleted marker, original session resuming) this term exists to hold.
  */
+// この実行の台帳にある再開回数、つまり最初の実行より後の項目数。
+// 最初の項目は元のセッションで、再開ではない。
+// excludeSessionId で再開中のセッション自身を残りから除く。
+// 元のセッション自身が再開した場合はすでに最初の項目が除かれたことになるので、もう一度1を引かない。
+// 二重に引くと上限が1回分ずれ、マーカーが消えて元のセッションが再開するという、この補完の項が守るべき場合に上限超過を許してしまう。
 export function ledgerResumeCount(
   planPath: string,
   opts: { excludeSessionId?: string } = {},
@@ -447,6 +548,9 @@ export function ledgerResumeCount(
  * excluded, order preserved, deduplicated by the ledger's own append guard.
  * These are addresses for `subagents/<id>` lookups, nothing more.
  */
+// 同じ実行の過去の試行のセッションID。
+// 現在のセッションを除き、順序を保ち、台帳の追記時の検査で重複を除く。
+// subagents/<id> の参照先を表すだけである。
 export function priorSessionIds(
   planPath: string,
   env: NodeJS.ProcessEnv = process.env,
@@ -462,6 +566,10 @@ export function priorSessionIds(
  * plan floor alone cannot tell them apart. No authorization gate here — a
  * session reading its own entry is not reading anyone else's evidence.
  */
+// 現在のセッションが自身の台帳項目を書いていればそれを返す。
+// 利用量の集計開始点に必要で、すでに使われていた CLI セッション内でレビューを始めた場合に、それ以前の無関係なやり取りを請求に含めない。
+// 計画の開始時刻だけでは区別できない。
+// 自身の項目は他の試行の証拠ではないので、ここには参照許可の検査を設けない。
 export function currentSessionEntry(
   planPath: string,
   env: NodeJS.ProcessEnv = process.env,
@@ -487,6 +595,11 @@ export function currentSessionEntry(
  * the fetched SHA and clean, diff bytes unchanged, live head unmoved), so
  * the marker naming this session IS that proof, written by the CLI.
  */
+// 現在のセッションが過去の証拠を読める条件を実際に満たしたかを確かめる。
+// 台帳は住所録で、再開の許可を証明しない。
+// この検査なしでは、古い計画を指定しただけで前の試行の記録と網羅性を引き継ぎ、head が変わった後の未確認のコードまで確認済みと扱い得る。
+// fetch-pr --resume は、作業ツリーが取得済み SHA を指しクリーンであること、差分のバイトが同じこと、現在の head が動いていないことを確かめてから再開を記録する。
+// CLI がこのセッション名で書いたマーカーがその証明になる。
 function resumeAuthorized(
   planPath: string,
   env: NodeJS.ProcessEnv = process.env,
@@ -512,6 +625,12 @@ function resumeAuthorized(
  * `fetch-pr` appends unconditionally, so the newest prior is clamped to
  * THIS session's start.
  */
+// 同じ過去セッションと、各試行を区切る時刻を返す。
+// endsAtMs は次の台帳項目の atMs、つまり次の試行の開始時刻で、この実行に記録する唯一の終了境界である。
+// 利用量台帳は以前のチャットの利用をそこまでに絞る。
+// 中断後の CLI でレビューに無関係な会話を続けても、その分までレビュー費用に上乗せしない。
+// 現セッションが台帳に自身の項目を持たず、直前の試行の時間枠を閉じられないときだけ null。
+// 通常 fetch-pr は無条件に追記するため、直前の試行は現在のセッションの開始時刻で区切る。
 export function priorSessionEntries(
   planPath: string,
   env: NodeJS.ProcessEnv = process.env,
@@ -521,6 +640,8 @@ export function priorSessionEntries(
   // reading it as a prior session double-reads every record this run wrote —
   // minting `recoveredAgents` and a resumed disclosure on a run that never
   // resumed, and folding the current chat into the prior totals.
+  // 重複除去と同じ理由で大小文字を区別しない。
+  // 現在のセッションIDの大小文字だけ違う値は同じディレクトリを参照するため、過去セッションとして読むと今回の全記録を二度読み、再開していないのに recoveredAgents と再開済みの表示が生じ、現チャットの利用量まで過去分に加わってしまう。
   if (!resumeAuthorized(planPath, env)) return [];
   const current0 = env['QWEN_CODE_SESSION_ID']?.trim();
   const current = current0 ? sessionPathKey(current0) : undefined;
@@ -528,6 +649,9 @@ export function priorSessionEntries(
   // out-of-order (hand-written) ledger or a backwards wall-clock step
   // between attempts would otherwise invert it — a null or negative window
   // silently unbounds or empties a prior session's bill.
+  // ファイル順でなく時刻順にソートする。
+  // endsAtMs は費用の集計境界であり、手動で順序が前後した台帳や試行間で時計が戻った場合にも時間窓を逆転させない。
+  // 終了が null や負の長さだと、以前の請求範囲の制限が黙って消えたり空になったりする。
   const all = [...readSessions(planPath)].sort((a, b) => a.atMs - b.atMs);
   // PRIOR means "started before this session", not "is not this session".
   // A twice-resumed run read as the MIDDLE attempt otherwise receives its
@@ -536,6 +660,10 @@ export function priorSessionEntries(
   // bill unclamped, and its stamped records enter the evidence pool with no
   // upper window. Only the prefix strictly before this session's own entry
   // is prior; its last window closes at THIS session's start.
+  // 過去とは現セッションより前に開始したものを指す。
+  // 他のすべてのセッションを含めると、2回再開した実行を中間の試行として読んだとき、後続セッションが endsAtMs: null の過去分として渡る。
+  // するとその後の無関係な活動まで上限なしに費用に入り、時刻付きの記録も上限なしに証拠へ加わる。
+  // 現セッション自身の項目の直前までだけを過去とし、最後の時間枠は現在の開始時刻で閉じる。
   const ownIdx =
     current === undefined
       ? -1
@@ -552,17 +680,23 @@ export function priorSessionEntries(
 }
 
 /** Resume/restart bookkeeping for one review run. */
+// 一回のレビューの再開と再始動を記録する。
 export interface ResumeMarker {
   schemaVersion: 1;
   /** Each successful `--resume` continuation, in order. */
+  // 成功した --resume による継続を順番に記録する。
   resumes: Array<{ sessionId: string; atMs: number; planMtimeMs?: number }>;
   /** Each restart-for-head-movement, in order. The skill's cap is one. */
+  // head が移動したことによる再始動を順番に記録する。
+  // スキルで許されるのは1回。
   restarts: Array<{ atMs: number; reason: string; planMtimeMs?: number }>;
 }
 
 // A fresh object every time: callers mutate the arrays (`recordResume`
 // pushes into them), so a shared constant would accumulate history across
 // reads.
+// 毎回新しいオブジェクトを返す。
+// recordResume が配列に push するなど呼び出し側で変更するため、定数を共有すると以前の読み取りの履歴が蓄積する。
 const emptyMarker = (): ResumeMarker => ({
   schemaVersion: 1,
   resumes: [],
@@ -570,6 +704,8 @@ const emptyMarker = (): ResumeMarker => ({
 });
 
 /** Where the resume marker lives — derived from the plan path, never passed. */
+// 再開マーカーの保存場所。
+// 外からは受け取らず計画のパスから導く。
 export function resumeMarkerPath(planPath: string): string {
   return join(promptRecordDir(planPath), RESUME_FILE);
 }
@@ -581,6 +717,10 @@ export function resumeMarkerPath(planPath: string): string {
  * history", which the caps then treat most permissively — the hard bound on
  * abuse is the session ledger's entry count and the workflow's MAX_ATTEMPTS).
  */
+// マーカーはセッション台帳と同様に実行の開始時点で区切る。
+// 同じPRの前回レビューの項目は除くので、新規実行は再開・再始動ともに0から始まる。
+// 形式が不正なら履歴なしの空マーカーとし、上限判定では最も緩い側に倒す。
+// 最終的な上限はセッション台帳の項目数とワークフローの MAX_ATTEMPTS で定める。
 export function readResumeMarker(planPath: string): ResumeMarker {
   return parseMarker(
     readLedgerFile(resumeMarkerPath(planPath)),
@@ -596,6 +736,9 @@ export function readResumeMarker(planPath: string): ResumeMarker {
  * both, and a transient stat fault inside a second stat cannot fence-drop
  * every recorded resume while the writer proceeds to rewrite the file.
  */
+// 読み取り済みのマーカーテキストを解析し、今回の実行に属するものに絞る。
+// parseSessions と同じく計画の更新時刻は引数で受け、新規項目の時刻と境界に1回の stat を共用する。
+// 別の stat の一時障害で既存の再開をすべて除いたまま、書き手がファイルを書き直すことを防ぐ。
 function parseMarker(
   text: string | null,
   planPath: string,
@@ -626,6 +769,8 @@ function parseMarker(
               // Same closed charset as the session ledger: these ids have the
               // same address semantics, and one read path applying the gate
               // while the other does not is how a threat model rots.
+              // ID はセッション台帳と同じ許可文字に限る。
+              // どちらのIDも同じく場所を指すため、読み取り経路によって入力条件が違うと想定する保護が崩れる。
               SESSION_ID_RE.test(e.sessionId) &&
               typeof e.atMs === 'number' &&
               e.atMs >= epoch &&
@@ -635,11 +780,15 @@ function parseMarker(
               // and a previous run's resumes surviving into a fresh run
               // arrive with the cap already spent — this reader's own doc
               // promises "a fresh run always starts at zero".
+              // セッション台帳と同じ理由で、計画の更新時刻を照合する。
+              // 時間窓だけでは許容幅内に前回の再開が残り、新規実行がすでに上限を消費した状態で始まってしまう。
+              // この読み取り側の説明どおり、新規は常にゼロからとする。
               typeof e.planMtimeMs === 'number' &&
               planMtime !== null &&
               Math.abs(e.planMtimeMs - planMtime) <= PLAN_MTIME_TOLERANCE_MS &&
               // Duplicates would each consume a RESUME_MAX slot and refuse a
               // legitimate continuation.
+              // 重複をそれぞれ RESUME_MAX の1枠として数えて正当な継続を拒否しないようにする。
               !seenResume.has(sessionPathKey(e.sessionId)) &&
               (seenResume.add(sessionPathKey(e.sessionId)), true),
           )
@@ -660,12 +809,16 @@ function parseMarker(
               Math.abs(e.planMtimeMs - planMtime) <= PLAN_MTIME_TOLERANCE_MS &&
               // Dedup for the same reason resumes dedup: each duplicate
               // spends the once-per-review restart bound again.
+              // 再開と同じ理由で重複を除く。
+              // 重複の件数だけ、レビューにつき1回の再始動枠を消費してしまう。
               !seenRestart.has(`${e.reason}@${e.atMs}`) &&
               (seenRestart.add(`${e.reason}@${e.atMs}`), true),
           )
           // Validated first, like the ledger and the resumes above: sliced
           // raw, junk at the front hides the real restart and the
           // once-per-review bound resets.
+          // 台帳と再開と同じく先に検証する。
+          // 生の並びで上限を切ると先頭の無効項目が実際の再始動を隠し、レビュー1回ごとの上限がリセットされてしまう。
           .slice(0, MAX_LEDGER_ENTRIES)
       : [];
     return { schemaVersion: 1, resumes, restarts };
@@ -683,6 +836,7 @@ function writeMarker(planPath: string, marker: ResumeMarker): void {
     });
   } catch {
     // Bookkeeping only.
+    // 記帳のみ。
   }
 }
 
@@ -692,6 +846,9 @@ function writeMarker(planPath: string, marker: ResumeMarker): void {
  * resumes a run at most once, so a repeated call is a caller-side retry and
  * must not spend the resume cap twice.
  */
+// 成功した --resume による継続を現在のセッションで記録する。
+// セッション台帳と同様、1セッションにつき1項目。
+// 同一セッションが一つの実行を再開するのは1回までで、同じ呼び出しの繰り返しは呼び出し側の再試行なので、再開回数を重複消費しない。
 export function recordResume(
   planPath: string,
   env: NodeJS.ProcessEnv = process.env,
@@ -702,12 +859,17 @@ export function recordResume(
   const mtime = planMtimeMs(planPath);
   // Same refusal as the session ledger: an entry that cannot say which plan
   // it saw is dropped on every read, so writing it would be a dead write.
+  // セッション台帳と同じ理由で拒否する。
+  // どの計画を参照したか分からない項目は毎回読み取りで除くため、書き込んでも記録としては使えない。
   if (mtime === null) return;
   // Same single-read decision as `appendRunSession`: the guard and the
   // parse consume ONE read, so a transient fault clearing between two reads
   // cannot make the guard see a healthy marker while the parse holds the
   // empty fallback — which `writeMarker` would then commit, erasing every
   // recorded resume and restart.
+  // appendRunSession と同じく、一度の読み取りで判断する。
+  // 検査と解析で同じ結果を共有し、読み取りの間に一時障害が解消して検査側は正常なマーカー、解析側は空の代替値を持つ事態を防ぐ。
+  // 後者が writeMarker に渡ると、記録済みの再開と再始動をすべて消してしまう。
   const markerPath = resumeMarkerPath(planPath);
   const occ = ledgerOccupant(markerPath);
   if (occ.kind === 'refused') return;
@@ -732,6 +894,8 @@ export function recordResume(
  * Deduplicated by reason: the event is at-most-once by rule, so a repeated
  * identical call is a caller-side retry, not a second restart.
  */
+// head の移動による再始動を記録する。
+// スキルではレビューごとに1回だけであり、同じ理由の複数回の呼び出しは呼び出し側の再試行として重複を除き、2回目の再始動とは数えない。
 export function recordRestart(
   planPath: string,
   reason: string,
@@ -740,6 +904,8 @@ export function recordRestart(
   const mtime = planMtimeMs(planPath);
   if (mtime === null) return;
   // Single-read decision; see `recordResume`.
+  // 一度の読み取りで判断する。
+  // recordResume を参照。
   const markerPath = resumeMarkerPath(planPath);
   const occ = ledgerOccupant(markerPath);
   if (occ.kind === 'refused') return;

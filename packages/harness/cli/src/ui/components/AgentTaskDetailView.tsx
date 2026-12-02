@@ -74,6 +74,8 @@ function currentStatusText(task: AgentUnifiedTask): string {
  * Detail view for a running/completed agent task in the UnifiedTaskPanel.
  * Shows the prompt and current execution status only.
  */
+// タスクパネルで実行中または完了したエージェントのタスクを表示する詳細画面。
+// プロンプトと現在の実行状態を示す。
 export const AgentTaskDetailView: React.FC<AgentTaskDetailViewProps> = ({
   task,
   onBack,

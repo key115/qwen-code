@@ -8,6 +8,9 @@
 // state file go away together, unless the worktree or the branch still holds
 // work the PR does not have, or another checkout has the branch; then all
 // three stay so the user can pick it up.
+// qwen autofix-pr cleanup は監視を終了する。
+// 作業ツリー、監視用ブランチ、状態ファイルはまとめて削除する。
+// ただし作業ツリーやブランチに PR に含まれない作業があるか、別のチェックアウトがブランチを使っていれば、利用者が引き継げるよう3つとも残す。
 
 import type { CommandModule } from 'yargs';
 import {
@@ -55,6 +58,8 @@ import {
  * Work pushed from the worktree without the push helper is already on the
  * PR, although the recorded head never moved.
  */
+// 接続できるリモートで PR の先端を調べ、そのコミットがローカルにあれば使う。
+// push ヘルパーを通さず作業ツリーからプッシュした内容は、記録上の先端が変わっていなくても PR に含まれている。
 function livePrHead(state: AutofixPrState, prNumber: number): string | null {
   const sha = remoteRef(state.remote, `refs/pull/${prNumber}/head`) ?? '';
   if (!/^[0-9a-f]{40,64}$/.test(sha)) return null;
@@ -69,6 +74,10 @@ function livePrHead(state: AutofixPrState, prNumber: number): string | null {
  * it asks the remote — `liveHead`. Without a recorded head they cannot be
  * ruled out.
  */
+// 監視を残す必要がある理由を返し、失われるものがなければ null。
+// 作業ツリーの HEAD、またはそれがなければブランチのコミットを調べる。
+// 監視が記録した先端、プッシュ済みの先端のどちらにもなく、さらに必要な場合だけリモートの liveHead を確認しても含まれないものを数える。
+// 記録された先端がなければ未反映のコミットを否定できない。
 export function unsavedWork(
   paths: AutofixPrPaths,
   prHeads: string[] | null,
@@ -81,15 +90,19 @@ export function unsavedWork(
     // Trust is anchored to the genuine clone, never to the watch's root
     // worktree: a sibling checkout's `.git` can be rewritten by code that ran
     // inside it, so it must not vouch for a watch nested in it.
+    // 信頼の基準は元のクローンであり、監視のルートにした作業ツリーではない。
+    // 別のチェックアウトの .git はそこで動くコードに書き換えられるので、その下の監視の正当性を裏付けるものとして使わない。
     const untrusted =
       (inPlace
         ? untrustedCheckoutGit(paths.worktreePath, trustRoot)
         : untrustedGitfile(paths.worktreePath, trustRoot)) ??
       untrustedSubmodules(paths.worktreePath, trustRoot);
     // Not read: git would take the config of a git directory the tree holds.
+    // 中の Git ディレクトリの設定を git が読み込んでしまうため、ここでは参照しない。
     if (untrusted !== null) return untrusted;
     // Inside a directory that is not a worktree of its own, git finds the
     // enclosing clone and would judge that instead.
+    // 独立した作業ツリーではないディレクトリで git を実行すると、外側のクローンを見つけ、その状態を判定してしまう。
     const top = gitOpt(
       '-C',
       paths.worktreePath,
@@ -107,6 +120,9 @@ export function unsavedWork(
     // there, and a refreshed index would take its index.lock.
     // An in-place checkout holds the watch's own files under .qwen/tmp:
     // checkoutHoldsWork does not count them as the user's work.
+    // 未追跡ファイルやサブモジュール内部の変更が status.showUntrackedFiles=no、Git 設定、.gitmodules の ignore 指定で隠れないよう、条件を明示する。
+    // 周期処理のエージェントがコミットする可能性があるため、status のインデックス更新で index.lock を奪わないよう任意のロックを取らない。
+    // in-place のチェックアウトの .qwen/tmp にある監視自身のファイルは checkoutHoldsWork が利用者の作業から除く。
     const holds = inPlace
       ? checkoutHoldsWork(paths.worktreePath)
       : gitOpt(
@@ -130,6 +146,8 @@ export function unsavedWork(
   // Cleanup removes the checkout and the branch, so each one that exists is
   // compared with the PR head: a worktree parked on an older commit says
   // nothing about the branch it was cut from.
+  // cleanup はチェックアウトとブランチの両方を削除するので、存在するものをそれぞれ PR の先端と比較する。
+  // 作業ツリーが古いコミットにあっても、そこを切り出したブランチの現在の状態は分からない。
   const compared: Array<[string, string[]]> = [];
   if (hasWorktree) {
     compared.push([
@@ -168,6 +186,9 @@ export function runCleanup(
   // With --force too, and before the state is read: a state file it cannot
   // read would otherwise send the user to --force, which then refuses the
   // same. The worktree is the one a fix agent works in now.
+  // --force の場合も状態を読むより前に確認する。
+  // 状態ファイルを読めず --force を案内したのに、その指定も同じ理由で拒否されるのを防ぐ。
+  // ここにある作業ツリーは修正エージェントが現在使っているもの。
   assertNoFixInFlight(paths, prNumber);
   let state: AutofixPrState | null;
   try {
@@ -180,6 +201,8 @@ export function runCleanup(
   } catch (err) {
     // An unreadable or PR-mismatched state file must not pin the watch:
     // --force removes only this PR's watch files without reading the state.
+    // 状態ファイルが読めないか PR 番号が一致しなくても監視を残し続けない。
+    // --force なら状態を読まず、この PR 自身の監視ファイルだけを除く。
     if (!force) throw err;
     state = null;
   }
@@ -188,11 +211,16 @@ export function runCleanup(
   // the work its worktree holds is still kept. The watch moves only as it
   // ends, under the lock below: moved before a step that fails, it would be
   // left owned by no running session, and its owner's gate would stop it.
+  // セッションが終了したか gate が PR の終了を確認した監視を別のセッションが止める場合、所有を引き継ぐ。
+  // --force と異なり作業ツリー内の成果は残す。
+  // 所有権を移すのは後のロックを取得して実際に終了するときだけ。
+  // それより前の手順が失敗しても、実行中の所有者がいなくなって元の gate が監視を止める状態を作らない。
   const takenFrom =
     state && !force && takeOver && state.sessionId !== currentSessionId()
       ? state.sessionId
       : null;
   // Taken by a third session meanwhile, the watch is that one's.
+  // その間に3番目のセッションが引き継いでいれば、監視はそのセッションに属する。
   const assertStoppable = (current: AutofixPrState) => {
     if (takenFrom === null || current.sessionId !== takenFrom) {
       assertOwnedBySession(current);
@@ -203,6 +231,9 @@ export function runCleanup(
   // everything else this PR's watch wrote beside it (CI logs, briefs) go;
   // the gate cursor belongs to the scheduled task, which outlives a watch
   // and would report everything again without it.
+  // 投稿・対応済みの記録は監視より長く保持し、後で同じ PR を監視しても同じコメントに再返信しない。
+  // 状態ファイルと CI ログ、依頼文など同じ場所に書いた監視のファイルは削除する。
+  // gate のカーソルは監視より長く存続する定期タスクのもので、消せばすべてを再報告するため残す。
   const removeWatchFiles = (watch: AutofixPrState | null): string | null => {
     const kept = watch ? keepHistory(paths, watch) : null;
     const tmp = dirname(paths.statePath);
@@ -216,6 +247,7 @@ export function runCleanup(
       ) {
         // Recursive: a directory planted under one of these names would
         // otherwise outlive the --force meant to discard it.
+        // --force で破棄する対象の名前にディレクトリがあっても残らないよう、再帰的に削除する。
         rmSync(path, { force: true, recursive: true });
       }
     }
@@ -223,6 +255,7 @@ export function runCleanup(
   };
   // Named, so a later watch of another repository's PR of this number
   // knows which file its gate refuses.
+  // 後で別のリポジトリの同じ番号の PR を監視したときに、gate がどのファイルを拒否したのか分かるよう名前を示す。
   const reportRemoved = (history: string | null, inPlace: boolean): void => {
     const kept = {
       ...(existsSync(paths.gatePath) ? { gateCursor: paths.gatePath } : {}),
@@ -240,6 +273,8 @@ export function runCleanup(
   if (state?.inPlace) {
     // An in-place watch ends by removing only its files: the checkout and
     // the branch are the user's, and no --force touches them.
+    // in-place の監視を終える際に削除するのは監視用ファイルだけ。
+    // チェックアウトとブランチは利用者のものなので、--force でも手を付けない。
     paths = statePaths(root, state);
     assertNoFixInFlight(paths, prNumber);
     if (!force) {
@@ -250,6 +285,7 @@ export function runCleanup(
         assertNoFixInFlight(paths, prNumber);
         const history = removeWatchFiles(current);
         // The private ref the in-place prepare fetched the PR head into.
+        // in-place の prepare が PR の先端を取得した非公開の参照。
         gitOpt('update-ref', '-d', paths.headRef);
         reportRemoved(history, true);
       });
@@ -258,6 +294,7 @@ export function runCleanup(
       gitOpt('update-ref', '-d', paths.headRef);
       // A lock a killed helper left behind would otherwise outlive the
       // watch; so would a cursor that is no regular file.
+      // 強制終了されたヘルパーが残したロックや、通常ファイルでないカーソルを監視終了後まで残さない。
       rmSync(paths.lockPath, { force: true, recursive: true });
       rmSync(`${paths.lockPath}.break`, { force: true, recursive: true });
       if (
@@ -284,16 +321,21 @@ export function runCleanup(
   // that still runs — a fire queued before its task was deleted, a second
   // process of the session — is refused by its helpers, or it would discard
   // what is kept; and `resume` does not start its task again. A start does.
+  // 3つとも保持する場合でも、監視自体は終了する。
+  // タスクの削除より前にキューに入った実行や、同じセッションの別プロセスがまだ動いていても、保持した作業を破棄しないようヘルパーが拒否する。
+  // resume でそのタスクを再開せず、開始処理で改めて動かす。
   const endKept = (reason: string) => {
     if (!state) return;
     withWatchLock(paths, prNumber, () => {
       const current = readState(paths.statePath);
       if (!current) return;
       // Taken over meanwhile: the watch is the new owner's, and goes on.
+      // その間に引継ぎがあった場合は新しい所有者の監視として続行する。
       if (!force) assertStoppable(current);
       assertNoFixInFlight(paths, prNumber);
       const { watch: _ended, ...rest } = current;
       // Ended under this session, as a stop of its own would.
+      // このセッション自身が監視を停止した場合と同じ状態で終了した。
       writeState(paths.statePath, {
         ...rest,
         sessionId: currentSessionId(),
@@ -301,6 +343,7 @@ export function runCleanup(
       });
       // Its gate answers `watch_ended` from now on and checks nothing,
       // so no check of it may look recent.
+      // 以後 gate は watch_ended を返して何も確認しないため、チェックが最近行われたように見える記録を残さない。
       rmSync(paths.checkedPath, { force: true });
     });
   };
@@ -308,6 +351,8 @@ export function runCleanup(
   // A branch another checkout has is one git refuses to delete, --force or
   // not, and the worktree would be gone before git said so: all three stay
   // until that checkout lets the branch go.
+  // 別のチェックアウトで使われているブランチは --force でも git が削除を拒否する。
+  // 作業ツリーを先に消してからそれが分からないよう、相手がブランチを解放するまで3つとも残す。
   const holder = branchHolder(root, paths.worktreePath, paths.branch);
   if (holder) {
     const reason = `${paths.branch} is checked out in ${holder.path}`;
@@ -353,6 +398,8 @@ export function runCleanup(
     // `git`, not `gitOpt`: a branch that survives must keep its state file,
     // or the next `prepare` finds a leftover branch with nothing to compare
     // it to.
+    // エラーを隠す gitOpt でなく git を使う。
+    // ブランチが残るなら状態ファイルも残さないと、次の prepare が比較対象のない取り残されたブランチを見つけてしまう。
     if (refExists(`refs/heads/${paths.branch}`)) {
       git('branch', '-D', paths.branch);
     }
@@ -365,6 +412,9 @@ export function runCleanup(
   // checks above asked the remote, the watch is the new owner's, and no
   // helper of it can start between the check and the removal.
   // Removed without the lock: checked once more just before.
+  // ロックを取って所有権を再確認する。
+  // リモートへの問い合わせ中に引き継がれた監視は新しい所有者のものであり、確認して削除するまでの間にその所有者のヘルパーが開始しないようにする。
+  // ロックなしで削除する場合も直前にもう一度確認する。
   if (!state || force) assertNoFixInFlight(paths, prNumber);
   const history =
     state && !force
@@ -377,9 +427,11 @@ export function runCleanup(
       : remove(state);
   if (force) {
     // A lock a killed helper left behind would otherwise outlive the watch.
+    // 強制終了したヘルパーが残したロックが監視より長く残らないようにする。
     rmSync(paths.lockPath, { force: true, recursive: true });
     rmSync(`${paths.lockPath}.break`, { force: true, recursive: true });
     // So would a cursor that is no regular file, which fails every gate.
+    // 通常ファイルでないカーソルも、残せば毎回 gate に失敗するため同じ扱いにする。
     if (
       lstatSync(paths.gatePath, { throwIfNoEntry: false }) &&
       !isRegularFile(paths.gatePath)

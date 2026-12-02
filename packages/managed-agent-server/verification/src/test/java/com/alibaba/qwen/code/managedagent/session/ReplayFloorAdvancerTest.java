@@ -32,6 +32,11 @@ import static org.mockito.Mockito.when;
  * {@code replay-floor-enabled} is false, a converged Session is never
  * selected again, one failing Session does not stop the rest, and a backlog
  * beyond one batch is drained within the pass without retrying the failure.
+ *
+ * 保持期間の走査は、有効なときだけ、セッションの再生下限をメッセージ投影が処理済みの位置まで
+ * 進める。replay-floor-enabled が false の間はストアに触れず、追い付いたセッションを再選択
+ * しない。1セッションの失敗で残りを止めず、1バッチを超える未処理分も同じ走査内で処理し、
+ * 失敗したものはその走査内で再試行しない。
  */
 @SpringBootTest(properties = {
         "spring.datasource.url=jdbc:h2:mem:managed-replay-floor;MODE=MySQL;"
@@ -134,6 +139,8 @@ class ReplayFloorAdvancerTest {
         }
         // The failed advance leaves session-0 a candidate, so the next fetch
         // returns the same full batch; the pass must skip what it tried.
+        // 更新に失敗した session-0 は候補に残るため、次の取得でも同じ満杯のバッチを返す。
+        // この走査で既に試したものは飛ばす必要がある。
         when(mockStore.findReplayFloorTargets(anyInt())).thenReturn(batch);
         doThrow(new IllegalStateException("locked")).when(mockStore)
                 .advanceReplayFloor("tenant-a", "session-0", Long.MAX_VALUE);

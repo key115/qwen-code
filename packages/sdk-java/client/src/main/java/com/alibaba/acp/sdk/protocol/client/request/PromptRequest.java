@@ -31,6 +31,7 @@ public class PromptRequest extends Request<PromptRequestParams> {
         }
 
         // Getters and setters
+        // ゲッターとセッター
         public String getSessionId() {
             return sessionId;
         }

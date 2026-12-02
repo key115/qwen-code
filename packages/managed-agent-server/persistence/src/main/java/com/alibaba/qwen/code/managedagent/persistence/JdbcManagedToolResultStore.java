@@ -153,6 +153,9 @@ public class JdbcManagedToolResultStore
                                 // No tenant publication guard: an ordinary Session
                                 // orders on its root and head before the operation row,
                                 // as collection does (design 2026-11-04-managed-publication-tenant-guards, C2).
+                                // テナントの公開ガードは使わない。通常の Session は回収処理と同じく、ルートとヘッド
+                                // を操作行より前にロックする（設計 2026-11-04-managed-publication-tenant-guards の
+                                // C2）。
                                 ToolPublicationRetentionStore.lockSessionHeadWithoutGuard(jdbc, tenant, session);
                                 var current =
                                         jdbc.queryForList(
@@ -244,6 +247,7 @@ public class JdbcManagedToolResultStore
                             String tenant = (String) rows.getFirst().get("tenant_id");
                             String session = (String) rows.getFirst().get("session_id");
                             // As in claim: no tenant publication guard.
+                            // 処理権の取得時と同じくテナントの公開ガードは使わない。
                             ToolPublicationRetentionStore.lockSessionHeadWithoutGuard(jdbc, tenant, session);
                             var row =
                                     jdbc.queryForMap(
@@ -597,6 +601,7 @@ public class JdbcManagedToolResultStore
                         (row, index) -> new WorkspaceRow(artifact(row, index), row.getLong("id")),
                         args.toArray());
         // The watermark bounds row ids; visibility is re-evaluated on every page.
+        // 処理済み位置は行 ID の範囲を制限する。可視性はページごとに再評価する。
         long through = watermark == null ? (rows.isEmpty() ? 0 : rows.getFirst().id()) : watermark;
         List<WorkspaceRow> page = rows.subList(0, Math.min(rows.size(), limit));
         List<Artifact> artifacts = page.stream().map(WorkspaceRow::artifact).toList();

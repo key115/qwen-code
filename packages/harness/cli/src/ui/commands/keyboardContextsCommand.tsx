@@ -18,6 +18,9 @@ import { KeyboardDebugPanel } from '../components/KeyboardDebugPanel.js';
  *
  * Only available in development builds.
  */
+// /keyboard-contexts は開発ビルド専用のデバッグコマンド（フェーズ 3、ステップ 3.4）。
+// 15 個のキー入力コンテキストの有効・無効とレイヤーの優先順位を簡潔に表示する。
+// 状態だけを確認する場合は /keyboard-debug より表示量が少ない。
 export const keyboardContextsCommand: SlashCommand | null = isDevelopment
   ? {
       name: 'keyboard-contexts',

@@ -1,4 +1,6 @@
 //! Win32 API wrappers for window/process enumeration.
+//!
+//! ウィンドウとプロセスの列挙に使う Win32 API のラッパー。
 
 pub mod apps;
 pub mod installed_apps;

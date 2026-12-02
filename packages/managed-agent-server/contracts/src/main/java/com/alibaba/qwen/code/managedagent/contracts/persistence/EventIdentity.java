@@ -13,6 +13,13 @@ import java.util.UUID;
  *
  * <p>Stored events and the V15 backfill use this rule as version 1. A
  * different rule needs a new projection version, not a change to this one.
+ *
+ * 日本語
+ * イベントが変更する Item とコンテンツの Part を、Items の表示用データと同じ規則で命名する。
+ * バージョン 1 は当該イベントとその直前のイベントから両方を導くため、イベントの受理時点で値が固定される。
+ *
+ * <p>保存済みイベントと V15 の既存データ補完ではこの規則をバージョン 1 と
+ * して使う。別の規則を導入する場合は、この規則を変更せず投影のバージョンを上げる。
  */
 public final class EventIdentity {
     public static final int SCHEMA_VERSION = 1;
@@ -24,8 +31,13 @@ public final class EventIdentity {
     /**
      * Returns the identity of an event.
      *
+     *
+     * 日本語
+     * イベントの識別情報を返す。
      * @param previous the identity of the Session's event at
      *     {@code sequence - 1}, or null for the first event
+     *
+     * 当該 Session の {@code sequence - 1} のイベント識別情報。最初のイベントの場合は null
      */
     public static Identity of(String type, String turnId, long sequence,
             Map<String, Object> data, Identity previous) {
@@ -42,7 +54,7 @@ public final class EventIdentity {
         };
     }
 
-    /** Whether the identity of an event of this type depends on the last. */
+    /** Whether the identity of an event of this type depends on the last. （この種類のイベントの識別情報が、直前のイベントに依存するかを判定する。） */
     public static boolean continuesPrevious(String type) {
         return "item.output_text.delta".equals(type)
                 || "item.reasoning.delta".equals(type);
@@ -82,6 +94,10 @@ public final class EventIdentity {
      * The Item a tool call with this callId belongs to. The Harness event
      * projector names the stored tool_call event's Item with this same rule,
      * so the published tool result lands on the same Item.
+     *
+     * 日本語
+     * この callId のツール呼び出しが属する Item を返す。Harness のイベント投影でも同じ規則で
+     * 保存済み tool_call イベントの Item を決めるため、公開したツール結果が同じ Item に入る。
      */
     public static String toolCallItemId(String turnId, String callId) {
         return "item_tool_" + UUID.nameUUIDFromBytes(
@@ -90,6 +106,10 @@ public final class EventIdentity {
 
     // A text delta continues the Part of the delta right before it when both
     // belong to the same Item and Part type; the projection skips empty text.
+    //
+    // 日本語
+    // 直前の差分と Item および Part の型が一致する場合、
+    // テキスト差分を直前と同じ Part に追加する。投影では空のテキストを読み飛ばす。
     private static Identity textIdentity(String type, String turnId,
             long sequence, Map<String, Object> data, Identity previous) {
         String text = string(data.get("text"));
@@ -119,6 +139,12 @@ public final class EventIdentity {
     // PAD SPACE collations fold trailing spaces, so two distinct ids would
     // compare equal; the boundary refuses them rather than relying on the
     // column to preserve exactness. Absent (non-string) values name nothing.
+    //
+    // 日本語
+    // Harness が指定する Item と Part の ID は
+    // VARCHAR(128) 列に保存する。PAD SPACE 照合順序では末尾の
+    // 空白を区別せず、異なる ID が等しいと判定されうるため、入力を受け付ける段階で
+    // 末尾に空白がある ID を拒否する。文字列以外の値は未指定として扱う。
     private static void requireHarnessId(Object value, String label) {
         if (!(value instanceof String id)) {
             return;

@@ -68,6 +68,7 @@ vi.mock('./useShellCompletion', () => ({
 }));
 
 // Helper to set up mocks in a consistent way for both child hooks
+// 両方の子フックに対し、同じ方法でモックを設定する補助関数です。
 const setupMocks = ({
   atSuggestions = [],
   slashSuggestions = [],
@@ -106,6 +107,7 @@ const setupMocks = ({
   };
 }) => {
   // Mock for @-completions
+  // @ 補完のモックです。
   (useAtCompletion as Mock).mockImplementation(
     ({
       enabled,
@@ -122,6 +124,7 @@ const setupMocks = ({
   );
 
   // Mock for /-completions
+  // / 補完のモックです。
   (useSlashCompletion as Mock).mockImplementation(
     ({
       enabled,
@@ -137,11 +140,13 @@ const setupMocks = ({
         }
       }, [enabled, setSuggestions, setIsLoadingSuggestions, setIsPerfectMatch]);
       // The hook returns a range, which we can mock simply
+      // フックは範囲を返すので、単純なモックで表せます。
       return slashCompletionRange;
     },
   );
 
   // Mock for shell completions
+  // シェル補完のモックです。
   (useShellCompletion as Mock).mockImplementation(
     ({ enabled, setSuggestions, setIsLoadingSuggestions }) => {
       useEffect(() => {
@@ -166,6 +171,7 @@ describe('useCommandCompletion', () => {
   const testRootDir = '/';
 
   // Helper to create real TextBuffer objects within renderHook
+  // renderHook 内で実物の TextBuffer を作る補助関数です。
   function useTextBufferForTest(text: string, cursorOffset?: number) {
     return useTextBuffer({
       initialText: text,
@@ -232,6 +238,7 @@ describe('useCommandCompletion', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     // Reset to default mocks before each test
+    // 各テストの前にモックを既定の状態へ戻します。
     setupMocks({});
   });
 
@@ -563,7 +570,7 @@ describe('useCommandCompletion', () => {
         slashCompletionRange: {
           completionStart: 1,
           completionEnd: 5,
-          getCommandFromSuggestion: () => ({}) as unknown as SlashCommand, // No action
+          getCommandFromSuggestion: () => ({}) as unknown as SlashCommand, // No action（何もしません。）
         },
       });
 
@@ -634,7 +641,7 @@ describe('useCommandCompletion', () => {
 
     it('should complete a file path when cursor is not at the end of the line', async () => {
       const text = '@src/fi is a good file';
-      const cursorOffset = 7; // after "i"
+      const cursorOffset = 7; // after "i"（"i" の直後です。）
 
       setupMocks({
         atSuggestions: [{ label: 'src/file1.txt', value: 'src/file1.txt' }],
@@ -711,6 +718,7 @@ describe('useCommandCompletion', () => {
     it('should ADD a space for AT completion even if name matches a command with an action', async () => {
       // Setup a mock where getCommandFromSuggestion WOULD return a command with an action
       // if it were in SLASH mode.
+      // SLASH モードなら、getCommandFromSuggestion がアクション付きのコマンドを返すよう、モックを設定します。
       setupMocks({
         atSuggestions: [{ label: 'memory', value: 'memory' }],
         slashCompletionRange: {
@@ -732,6 +740,7 @@ describe('useCommandCompletion', () => {
       });
 
       // Should have a space because it's AT mode, not SLASH mode
+      // AT モードなので、SLASH モードと異なり空白が付くはずです。
       expect(result.current.textBuffer.text).toBe('@memory ');
     });
 
@@ -758,6 +767,7 @@ describe('useCommandCompletion', () => {
       });
 
       // Should show "ls " as ghost text (including trailing space)
+      // 末尾の空白を含む "ls " を、補完のプレビューとして表示するはずです。
       expect(result.current.promptCompletion.text).toBe('ls ');
     });
 
@@ -765,6 +775,8 @@ describe('useCommandCompletion', () => {
       // Trailing text makes the rewritten line a non-prefix of the buffer, so
       // no ghost is drawn — a truthy `text` here would let Tab silently accept
       // something the user never saw.
+      // 後ろにテキストがあると、書き換え後の行はバッファーの接頭辞にならないため、補完のプレビューを表示しません。
+      // ここで `text` が真と評価されると、ユーザーに見えなかった内容を Tab で気付かず確定できます。
       const text = 'l foo';
       setupMocks({
         shellSuggestions: [{ label: 'ls', value: 'ls' }],
@@ -778,7 +790,7 @@ describe('useCommandCompletion', () => {
 
       const { result } = await renderCommandCompletionHook(
         text,
-        1, // cursor sits right after the 'l'
+        1, // cursor sits right after the 'l'（カーソルは 'l' の直後です。）
         true, // shellModeActive
       );
 
@@ -819,6 +831,7 @@ describe('useCommandCompletion', () => {
 
     it('should not show ghost text if the typed text extends past the completion', async () => {
       // "ls " is already typed.
+      // "ls " はすでに入力済みです。
       const text = 'ls ';
       const cursorOffset = text.length;
 
@@ -859,18 +872,21 @@ describe('useCommandCompletion', () => {
       });
 
       // Initially no ghost text because "ls" perfectly matches "ls"
+      // 最初は "ls" と "ls" が完全に一致するため、補完のプレビューは表示されません。
       expect(result.current.promptCompletion.text).toBe('');
 
       // Now simulate typing a space.
       // In the real app, shellCompletionRange.completionStart would change immediately to 3,
       // but suggestions (and activeStart) would still be from the previous token for a few ms.
+      // ここで空白の入力を再現します。
+      // 実際のアプリでは shellCompletionRange.completionStart がすぐに3へ変わりますが、候補と activeStart は数ミリ秒ほど以前のトークンの値のままです。
       setupMocks({
-        shellSuggestions: [{ label: 'ls', value: 'ls' }], // Stale suggestions
+        shellSuggestions: [{ label: 'ls', value: 'ls' }], // Stale suggestions（古い補完候補）
         shellCompletionRange: {
-          completionStart: 3, // New token position
+          completionStart: 3, // New token position（新しいトークンの位置）
           completionEnd: 3,
           query: '',
-          activeStart: 0, // Stale active start
+          activeStart: 0, // Stale active start（古い activeStart）
         },
       });
 
@@ -883,6 +899,7 @@ describe('useCommandCompletion', () => {
       });
 
       // Should STILL be empty because completionStart (3) !== activeStart (0)
+      // completionStart（3）と activeStart（0）が違うため、まだ空のはずです。
       expect(result.current.promptCompletion.text).toBe('');
     });
   });
@@ -915,6 +932,7 @@ describe('useCommandCompletion', () => {
       await renderWithProviders(<TestComponent />);
 
       // Should not trigger prompt completion for comments
+      // コメント部分ではプロンプト補完を起動しません。
       await waitFor(() => {
         expect(hookResult!.suggestions.length).toBe(0);
       });
@@ -949,6 +967,7 @@ describe('useCommandCompletion', () => {
       await renderWithProviders(<TestComponent />);
 
       // Should not trigger prompt completion for comments
+      // コメント部分ではプロンプト補完を起動しません。
       await waitFor(() => {
         expect(hookResult!.suggestions.length).toBe(0);
       });
@@ -983,6 +1002,7 @@ describe('useCommandCompletion', () => {
       await renderWithProviders(<TestComponent />);
 
       // This test verifies that comments are filtered out while regular text is not
+      // コメントは除外し、通常のテキストは除外しないことを確認します。
       await waitFor(() => {
         expect(hookResult!.textBuffer.text).toBe(
           'This is regular text that should trigger completion',
@@ -1116,8 +1136,11 @@ describe('useCommandCompletion — inline command ghost', () => {
     { name: 'extract-approach', description: 'extract', kind: 'skill' },
     { name: 'exit', description: 'exit', kind: 'built-in' },
     // A line-start command that owns no argument list — the reported shape.
+    // 行頭にあり、引数リストを持たないコマンドです。
+    // 報告されたケースに対応します。
     { name: 'note', description: 'note', kind: 'skill' },
     // A line-start command whose arguments are supplied by the dropdown.
+    // 行頭にあり、ドロップダウンから引数を取得するコマンドです。
     {
       name: 'add-dir',
       description: 'add dir',
@@ -1125,6 +1148,7 @@ describe('useCommandCompletion — inline command ghost', () => {
       completion: () => [],
     },
     // Same-prefix siblings, the catalog shape from the bug report.
+    // 接頭辞が同じコマンドを複数用意し、不具合報告と同じカタログにします。
     { name: 'wcs-engine', description: 'engine', kind: 'skill' },
     { name: 'wcs-engine-mock', description: 'mock', kind: 'skill' },
   ] as unknown as SlashCommand[];
@@ -1186,6 +1210,7 @@ describe('useCommandCompletion — inline command ghost', () => {
   };
 
   /** The ghost suffix as InputPrompt derives it for rendering. */
+  // InputPrompt が描画用に求める、補完プレビューの接尾部分です。
   const ghostSuffix = (
     result: ReturnType<typeof useCommandCompletion> & {
       textBuffer: ReturnType<typeof useTextBuffer>;
@@ -1250,6 +1275,8 @@ describe('useCommandCompletion — inline command ghost', () => {
   it('shows no ghost while the dropdown still has rows on screen', async () => {
     // Suggestions land through effects, so last keystroke's rows outlive the
     // synchronous ghost by a render. The dropdown owns Tab in that window.
+    // 候補は副作用を通じて更新するため、前のキー入力の候補行は、同期的に更新するプレビューより1回分長く残ります。
+    // その間はドロップダウンが Tab を受け取ります。
     setupMocks({
       slashSuggestions: [{ label: '/note copy', value: 'copy' }],
     });
@@ -1268,6 +1295,7 @@ describe('useCommandCompletion — inline command ghost', () => {
 
   it('accepts a shared prefix without a trailing space', async () => {
     // wcs-engine-mock still shares the prefix, so the token is not finished.
+    // wcs-engine-mock も同じ接頭辞を持つので、トークンはまだ終わっていません。
     const result = await renderGhost('hello /wcs-e');
     expect(ghostSuffix(result.current)).toBe('ngine');
 
@@ -1359,6 +1387,7 @@ describe('useCommandCompletion — inline command ghost', () => {
 
   it('shows no ghost when the cursor is not at the end of the line', async () => {
     // Cursor sits between "extra" and " world".
+    // カーソルは "extra" と " world" の間です。
     const result = await renderGhost('hello /extra world', {
       cursorOffset: 'hello /extra'.length,
     });

@@ -28,6 +28,7 @@ public class CreateTerminalRequest extends Request<CreateTerminalRequestParams> 
         private Long outputByteLimit;
 
         // Getters and setters
+        // ゲッターとセッター
         public String getSessionId() {
             return sessionId;
         }

@@ -10,7 +10,7 @@ import org.springframework.context.annotation.FilterType;
 import org.springframework.context.annotation.Import;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 
-/** The standalone server's public and internal servlet surfaces. */
+/** The standalone server's public and internal servlet surfaces. （スタンドアロンサーバーの公開用および内部用サーブレット経路。） */
 @Configuration(proxyBeanMethods = false)
 @ComponentScan(basePackages = "com.alibaba.qwen.code.managedagent.api", excludeFilters = {
         @ComponentScan.Filter(type = FilterType.CUSTOM,

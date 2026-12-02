@@ -32,6 +32,10 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * Real MySQL evidence for S1a/S1b SQL: allocation idempotency, finalize verification, pack
  * publish watermark CAS, range resolution and grace deletion. Requires
  * -Dmysql.url and -Dmysql.user pointing at a disposable MySQL 8.4 instance.
+ *
+ * S1a/S1b の SQL を実際の MySQL で検証する。対象は割り当ての冪等性、確定時の検証、パック公開の
+ * ウォーターマークの CAS、範囲解決、猶予後の削除。使い捨ての MySQL 8.4 を指定する -Dmysql.url
+ * と -Dmysql.user が必要である。
  */
 @Timeout(120)
 class SessionOssStorageMySqlIT {
@@ -212,6 +216,8 @@ class SessionOssStorageMySqlIT {
                         await(publisherRoot);
                         await(collectorRoot);
                         // Neither contender may hold the pack while waiting on our root/head.
+                        // 2つの競合する処理はどちらも、こちらのルート・先頭行を待つ間にパックを保持してはなら
+                        // ない。
                         jdbc.queryForList("SELECT pack_id FROM ma_journal_pack WHERE pack_id = ? FOR UPDATE",
                                 "racing");
                         return new PackRace(publish, collect);

@@ -1,4 +1,6 @@
 //! Exact, product-specific anchors for approved existing-profile setup.
+//!
+//! 承認済みの既存プロファイルを設定する際、対象を厳密に特定する製品別の目印。
 
 use std::time::Duration;
 
@@ -7,11 +9,19 @@ use super::types::BrowserProduct;
 /// Cold browser profiles can spend several seconds initializing their internal
 /// DevTools page. Keep one bounded timeout across platform adapters so a slow
 /// first render does not become platform-specific behavior.
+///
+/// 初めて起動したブラウザープロファイルでは、内部の DevTools ページの
+/// 初期化に数秒かかることがある。初回の描画が遅いときにプラットフォームごと
+/// の差が生じないよう、各アダプターで共通の上限時間を使う。
 pub const EXISTING_PROFILE_SETUP_READY_TIMEOUT: Duration = Duration::from_secs(12);
 
 /// Accessibility-visible anchors for a Chromium product's internal remote
 /// debugging page. Adapters still require an exact native window and exact
 /// control matches; these values only describe the product surface.
+///
+/// Chromium 製品の内部リモートデバッグページで、アクセシビリティから確認できる目印。
+/// これらの値で分かるのは製品の画面の特徴だけで、アダプターは引き続き、
+/// ネイティブウィンドウと各コントロールが厳密に一致することを確認しなければならない。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BrowserSetupDescriptor {
     pub product: BrowserProduct,

@@ -1367,11 +1367,17 @@ describe('useSlashCommandProcessor', () => {
       // It should be true immediately after starting
       expect(mockSetIsProcessing).toHaveBeenNthCalledWith(1, true);
       // It should not have been called with false yet
+      //
+      // 日本語
+      // この時点では false を渡して呼び出されていないことを確認します。
       expect(mockSetIsProcessing).not.toHaveBeenCalledWith(false);
 
       await executionPromise;
 
       // After the promise resolves, it should be called with false
+      //
+      // 日本語
+      // Promise の解決後は false を渡して呼び出す必要があります。
       expect(mockSetIsProcessing).toHaveBeenNthCalledWith(2, false);
       expect(mockSetIsProcessing).toHaveBeenCalledTimes(2);
     });
@@ -3323,6 +3329,9 @@ describe('useSlashCommandProcessor', () => {
 
       await act(async () => {
         // Use uppercase when command is lowercase
+        //
+        // 日本語
+        // コマンド名が小文字の場合に、大文字で入力します。
         await result.current.handleSlashCommand('/Test');
       });
 
@@ -3449,8 +3458,14 @@ describe('useSlashCommandProcessor', () => {
       });
 
       // The action for the command whose primary name is 'exit' should be called.
+      //
+      // 日本語
+      // 正式名が 'exit' のコマンドのアクションを呼び出します。
       expect(exitAction).toHaveBeenCalledTimes(1);
       // The action for the command that has 'exit' as an alias should NOT be called.
+      //
+      // 日本語
+      // 別名に 'exit' を持つコマンドのアクションは呼び出しません。
       expect(quitAction).not.toHaveBeenCalled();
     });
 
@@ -3473,6 +3488,9 @@ describe('useSlashCommandProcessor', () => {
       });
 
       // It should be added to the history.
+      //
+      // 日本語
+      // 履歴に追加する必要があります。
       expect(mockAddItem).toHaveBeenCalledWith(
         { type: MessageType.USER, text: '/exit', sentToModel: false },
         expect.any(Number),

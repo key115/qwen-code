@@ -26,7 +26,9 @@ import java.util.UUID;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/** Business stores run directly against the canonical schema, with no old-table fixtures. */
+/** Business stores run directly against the canonical schema, with no old-table fixtures.
+ * 業務ストアは旧テーブルのフィクスチャを使わず正規のスキーマ上で直接動作させる。
+ */
 public class ManagedSchemaBusinessStoreTest {
     protected JdbcTemplate jdbc;
     protected DataSourceTransactionManager manager;
@@ -74,6 +76,8 @@ public class ManagedSchemaBusinessStoreTest {
         // A trailing-space twin folds to the same uk_ma_resource_id key under
         // the schema's PAD SPACE collation (MySQL 1062), so the second session
         // is a genuinely distinct id rather than session + " ".
+        // 末尾に空白を加えただけの値はスキーマの PAD SPACE 照合で同じ uk_ma_resource_id キーになり、
+        // MySQL 1062 となる。2つ目には session に空白を加えたものではなく、実際に異なる ID を使う。
         for (String ownerSession : List.of(session, session + "-twin")) {
             byte[] bytes = ownerSession.getBytes(java.nio.charset.StandardCharsets.UTF_8);
             references.put(ownerSession, new ObjectMapper().createObjectNode()

@@ -29,8 +29,8 @@ describe('ShowMoreLines', () => {
   });
 
   it.each([
-    [new Set(), StreamingState.Idle, true], // No overflow
-    [new Set(['1']), StreamingState.Idle, false], // Not constraining height
+    [new Set(), StreamingState.Idle, true], // No overflow（内容が表示範囲に収まる場合。）
+    [new Set(['1']), StreamingState.Idle, false], // Not constraining height（表示領域の高さを制限しない場合。）
   ])(
     'renders nothing when: overflow=%s, streaming=%s, constrain=%s',
     async (overflowingIds, streamingState, constrainHeight) => {

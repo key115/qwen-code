@@ -1,9 +1,16 @@
 //! Local window-preview configuration and platform backend compatibility.
+//!
+//! ローカルのウィンドウプレビューの設定と、各プラットフォームのバックエンドの互換処理。
 
 /// Canonical `~/.cua-driver/config.json` path matching what the per-platform
 /// `set_config` tools write to. Resolves `$HOME` first (Unix/macOS) and falls
 /// back to `%USERPROFILE%` (Windows, where `HOME` is usually unset). Returns
 /// `None` when neither is set (sandboxed CI).
+///
+/// プラットフォーム別の `set_config` ツールが書き込む設定ファイル
+/// `~/.cua-driver/config.json` の正規パス。まず Unix／macOS の `$HOME` を調べ、
+/// なければ Windows の `%USERPROFILE%` を試す（Windows では通常 `HOME` は
+/// 未設定）。サンドボックス内の CI など、どちらもない環境では `None` を返す。
 pub fn default_config_path() -> Option<std::path::PathBuf> {
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
@@ -19,6 +26,12 @@ pub fn default_config_path() -> Option<std::path::PathBuf> {
 /// Used by the per-platform `load_driver_config` helpers to rehydrate the
 /// in-memory `DriverConfig` at process startup so `set_config` writes survive
 /// across stateless `cua-driver call` invocations.
+///
+/// `~/.cua-driver/config.json` から指定キーの値を生の JSON として一つ読み取る。
+/// ファイルがない、形式不正、またはキーがない場合は `None` を返す。
+/// 各プラットフォームの `load_driver_config` は起動時にこれを使い、
+/// メモリ上の `DriverConfig` を復元する。こうして `set_config` の設定が、
+/// 状態を共有しない複数回の `cua-driver call` にも引き継がれる。
 pub fn read_config_value(key: &str) -> Option<serde_json::Value> {
     let path = default_config_path()?;
     let text = std::fs::read_to_string(&path).ok()?;
@@ -30,6 +43,11 @@ pub fn read_config_value(key: &str) -> Option<serde_json::Value> {
 /// preserving any other keys that are already there. Used by the
 /// per-platform `set_config` tools to persist `experimental_pip` /
 /// `experimental_pip_geometry` so the next daemon restart picks them up.
+///
+/// `~/.cua-driver/config.json` に `key` と `value` の組を
+/// 一つ書き込み、既存の他のキーは保持する。プラットフォーム別の
+/// `set_config` が `experimental_pip` と `experimental_pip_geometry` を
+/// 保存し、デーモンの次回起動時に反映させるために使う。
 pub fn write_config_key(key: &str, value: serde_json::Value) -> Result<(), String> {
     let path = default_config_path().ok_or_else(|| "$HOME is not set".to_string())?;
     let mut json: serde_json::Value = path
@@ -51,6 +69,11 @@ pub fn write_config_key(key: &str, value: serde_json::Value) -> Result<(), Strin
 /// config file, falling back to defaults when missing or malformed.
 /// Surfaced by the per-platform `get_config` tools alongside the
 /// in-memory `DriverConfig` fields.
+///
+/// 設定ファイルから `experimental_pip` と `experimental_pip_geometry` を
+/// 読み取り、欠落または形式不正なら既定値を使う。
+/// 各プラットフォームの `get_config` は、これらを
+/// メモリ上の `DriverConfig` のフィールドとともに公開する。
 pub fn read_pip_keys_from_file() -> (bool, Option<String>) {
     let path = match default_config_path() {
         Some(p) => p,
@@ -80,6 +103,12 @@ pub fn read_pip_keys_from_file() -> (bool, Option<String>) {
 /// Parsed from `--experimental-pip-geometry WxH+X+Y`. `x` / `y` are
 /// optional; when `None` the floating window starts near the lower-right.
 /// Width/height bound each card; the window also reserves its stack and controls.
+///
+/// PiP ウィンドウの位置とサイズ。左上を原点に画面ポイントで指定する。
+///
+/// `--experimental-pip-geometry WxH+X+Y` から読み取る。`x` と `y` は省略可能で、
+/// `None` のときはフローティングウィンドウを右下付近に配置する。幅と高さは各カードの
+/// 上限とし、ウィンドウにはカードの積み重ねとコントロール用の領域も確保する。
 #[derive(Debug, Clone, Copy)]
 pub struct PipGeometry {
     pub width: u32,
@@ -103,9 +132,15 @@ impl PipGeometry {
     /// Parse `WxH` or `WxH+X+Y` (matching the common X11 geometry form).
     /// Returns `None` on any parse failure so the caller can fall back
     /// to defaults without panicking.
+    ///
+    /// 一般的な X11 の位置・寸法表記に合わせ `WxH` または
+    /// `WxH+X+Y` を解析する。失敗したら `None` を返し、
+    /// 呼び出し元がパニックを起こさず既定値を使えるようにする。
     pub fn parse(s: &str) -> Option<Self> {
         // Split off the optional `+X+Y` tail first so the leading
         // `WxH` parses cleanly even when no position is provided.
+        // 任意の末尾 `+X+Y` を先に切り分け、位置指定を省略した
+        // 場合でも先頭の `WxH` をそのまま解析できるようにする。
         let (size, pos): (&str, Option<(i32, i32)>) = match s.find('+') {
             Some(i) => {
                 let tail = &s[i + 1..];
@@ -135,12 +170,18 @@ impl PipGeometry {
 }
 
 /// Local preview defaults, with explicit per-host disabling.
+///
+/// ローカルプレビューの既定値。ホストごとに明示的に無効化できる。
 #[derive(Debug, Clone)]
 pub struct PipConfig {
     /// Enabled by default on macOS; unsupported platforms keep their stub.
+    ///
+    /// macOS では既定で有効。未対応のプラットフォームはスタブを維持する。
     pub enabled: bool,
     pub geometry: PipGeometry,
     /// Local window title.
+    ///
+    /// ローカルのウィンドウタイトル。
     pub title: String,
 }
 
@@ -165,6 +206,11 @@ impl PipConfig {
     /// ```
     /// Unknown flags are ignored so this never conflicts with the
     /// other arg-parser passes (CursorConfig, the subcommand router).
+    ///
+    /// `std::env::args()` から PiP に関する CLI フラグを
+    /// 読み取る。以下のフラグを受け付ける。
+    /// 他の引数解析処理（CursorConfig やサブコマンドの
+    /// 振り分け）と競合しないよう、未知のフラグは無視する。
     pub fn from_args() -> Self {
         let args: Vec<String> = std::env::args().collect();
         Self::parse(&args[1..])
@@ -204,6 +250,13 @@ impl PipConfig {
     /// editing `~/.cua-driver/config.json` once, instead of re-running
     /// `claude mcp add` with the flag baked into the args list.
     /// Malformed or missing file falls back to the next layer silently.
+    ///
+    /// 優先度の低い順に次の設定を重ね、最終的な値を決める。
+    ///
+    /// `~/.cua-driver/config.json` を一度編集すれば、引数リストに
+    /// フラグを組み込んで `claude mcp add` をやり直さなくても、デーモンの
+    /// 再起動後も `--experimental-pip` を有効にできる。設定ファイルが
+    /// ないか形式不正なら、メッセージを出さず次の設定層を使う。
     pub fn from_args_and_file(config_path: &std::path::Path) -> Self {
         let mut cfg = PipConfig::default();
         if let Ok(text) = std::fs::read_to_string(config_path) {

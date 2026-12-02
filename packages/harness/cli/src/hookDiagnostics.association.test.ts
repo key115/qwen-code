@@ -164,6 +164,7 @@ describe('Hook diagnostic original configuration associations', () => {
         snapshot.diagnostics.some((issue) => issue.hook_ref === expectedRef(2)),
       ).toBe(false);
       // Existing recovery still removes the same two groups; no validation rules change.
+      // 従来の回復処理が取り除く 2 グループは同じで、検証規則は変わらない。
       expect(settings[source].settings.hooks?.PermissionRequest).toHaveLength(
         4,
       );

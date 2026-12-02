@@ -78,10 +78,12 @@ const COMPACT_OUTPUT_ALLOWLIST = new Set([
 // ---------------------------------------------------------------------------
 // ToolSlot variant system (Phase 4)
 // ---------------------------------------------------------------------------
+// ツール表示枠 ToolSlot の種類（第 4 段階）。
 
 /**
  * The five visual variants a tool call can render as.
  */
+// ツール呼び出しに使える五つの表示形式。
 export enum ToolVariant {
   Agent = 'agent',
   Topic = 'topic',
@@ -94,6 +96,8 @@ export enum ToolVariant {
  * Classify a grouped entry into its ToolVariant.
  * Agent groups are arrays; the rest are classified by tool properties.
  */
+// グループ内の項目を ToolVariant に分類する。
+// エージェント群は配列で識別し、それ以外はツールのプロパティで判定する。
 export function classifyToolVariant(
   group: IndividualToolCallDisplay | IndividualToolCallDisplay[],
   isCompactModeEnabled: boolean,
@@ -108,6 +112,7 @@ export function classifyToolVariant(
 /**
  * Compute the static height contribution of a single tool slot.
  */
+// 一つのツール表示枠が占める固定の高さを計算する。
 export function getVariantStaticHeight(
   variant: ToolVariant,
   opts: {
@@ -120,18 +125,23 @@ export function getVariantStaticHeight(
   switch (variant) {
     case ToolVariant.Agent:
       // Top Boundary (0|1) + Header(1) + Agent list(N) + Bottom Boundary(1)
+      // 上の境界（0 または 1 行）、見出し（1 行）、エージェント一覧（N 行）、下の境界（1 行）の合計。
       return (opts.isFirstProp ? 1 : 0) + 1 + (opts.agentCount ?? 0) + 1;
     case ToolVariant.Topic:
       // Top Margin (0|1) + Content(1) + Bottom Margin(1)
+      // 上余白（0 または 1 行）、内容（1 行）、下余白（1 行）の合計。
       return (opts.hasTopMargin ? 1 : 0) + 1 + 1;
     case ToolVariant.Dense:
       // Single dense line
+      // 内容を 1 行に詰めて表示する。
       return 1;
     case ToolVariant.Shell:
       // Header(1) + Output lines(4) + optional output file(1)
+      // 見出し（1 行）、出力（4 行）、必要なら出力ファイル（1 行）の合計。
       return 1 + 4 + (opts.hasOutputFile ? 1 : 0);
     case ToolVariant.Standard:
       // Reserved lines + header + optional output file
+      // 確保した行数に、見出しと任意の出力ファイルの行を加える。
       return (
         TOOL_RESULT_STANDARD_RESERVED_LINE_COUNT -
         1 +
@@ -144,6 +154,7 @@ export function getVariantStaticHeight(
 }
 
 // Helper to identify if a tool should use the compact view
+// ツールに簡易表示を使うか判定する。
 export const isCompactTool = (
   tool: IndividualToolCallDisplay,
   isCompactModeEnabled: boolean,
@@ -181,12 +192,15 @@ export function hasRenderableToolGroup(item: {
 }
 
 // Helper to identify if a compact tool has a payload (diff, list, etc.)
+// 簡易表示のツールに差分や一覧などの結果本文があるか判定する。
 export const hasDensePayload = (tool: IndividualToolCallDisplay): boolean => {
   if (tool.outputFile) return true;
   const res = tool.resultDisplay;
   if (!res) return false;
 
   // TODO(24053): Usage of type guards makes this class too aware of internals
+  // 課題 24053。
+  // 型ガードを使うことで、このクラスが内部の詳細を知りすぎている。
   if (isFileDiff(res)) return true;
   if (tool.confirmationDetails?.type === 'edit') return true;
   if (isGlobResult(res) && (res.filenames?.length ?? 0) > 0) {
@@ -197,6 +211,7 @@ export const hasDensePayload = (tool: IndividualToolCallDisplay): boolean => {
   }
 
   // Generic summary/payload pattern
+  // 概要と結果本文を組み合わせる共通の表示形式。
   if (
     typeof res === 'object' &&
     res !== null &&
@@ -221,6 +236,7 @@ interface ToolGroupMessageProps {
 }
 
 // Main component renders the border and maps the tools using ToolMessage
+// 本体のコンポーネントが枠線を描き、各ツールを ToolMessage で表示する。
 
 export const ToolGroupMessage: React.FC<ToolGroupMessageProps> = ({
   item,
@@ -237,12 +253,15 @@ export const ToolGroupMessage: React.FC<ToolGroupMessageProps> = ({
   const isCompactModeEnabled = settings.merged.ui?.compactToolOutput === true;
 
   // Fold state: determine effective fold level for this group
+  // このグループに実際に適用する折りたたみ段階を決める。
   const { getEffectiveFoldLevel } = useFoldState();
   // Use the first tool's callId as a stable group identifier
+  // 最初のツールの callId を、グループの変わらない識別子に使う。
   const groupId = allToolCalls[0]?.callId ?? '';
   const foldLevel = getEffectiveFoldLevel(groupId);
 
   // Filter out tool calls that should be hidden (e.g. in-progress Ask User, or Plan Mode operations).
+  // 質問を表示中の Ask User やプランモードの操作など、隠すべきツール呼び出しを一覧から外す。
   const visibleToolCalls = useMemo(
     () => allToolCalls.filter(isVisibleToolCall),
     [allToolCalls],
@@ -280,12 +299,15 @@ export const ToolGroupMessage: React.FC<ToolGroupMessageProps> = ({
 
   const staticHeight = useMemo(() => {
     // When group is fully collapsed, it's just a single summary line
+    // グループ全体を折りたたむと概要 1 行だけになる。
     if (foldLevel === FoldLevel.GroupCollapsed) {
       return TOOL_GROUP_SUMMARY_HEIGHT;
     }
 
     // Both GroupExpandedToolCollapsed and FullyExpanded render full tool components.
     // The difference is output truncation (handled at render time), not structural height.
+    // GroupExpandedToolCollapsed と FullyExpanded はどちらもツールのコンポーネント全体を描く。
+    // 構造上の高さは同じで、出力を省略するかどうかは描画時に決める。
 
     let height = 0;
 
@@ -301,6 +323,7 @@ export const ToolGroupMessage: React.FC<ToolGroupMessageProps> = ({
       const variant = classifyToolVariant(group, isCompactModeEnabled);
 
       // Align isFirst logic with rendering
+      // isFirst の判定を実際の描画とそろえる。
       let isFirst = i === 0;
       if (!isFirst) {
         let allPreviousTopics = true;
@@ -370,6 +393,8 @@ export const ToolGroupMessage: React.FC<ToolGroupMessageProps> = ({
   // border fragments. The only case where an empty group should render is the
   // explicit "closing slice" (tools: []) used to bridge static/pending sections,
   // and only if it's actually continuing an open box from above.
+  // 処理中の AskUser、詳細度の低い設定での内部エラー、プランモードで隠す書き込みや編集など、全ツールが除外された場合は枠線の断片だけを出さない。
+  // 空のグループを描くのは、確定済みの部分と保留中の部分をつなぐ明示的な終了区間（tools が空配列）で、実際に上に開いた枠が続いているときだけ。
   const isExplicitClosingSlice = allToolCalls.length === 0;
   const shouldShowGroup =
     visibleToolCalls.length > 0 ||
@@ -382,6 +407,8 @@ export const ToolGroupMessage: React.FC<ToolGroupMessageProps> = ({
   // Determine max output lines based on fold level:
   // - GroupExpandedToolCollapsed → truncate to TOOL_OUTPUT_COMPACT_MAX_LINES (3 lines)
   // - FullyExpanded → no truncation (undefined)
+  // 折りたたみ段階に応じて出力の最大行数を決める。
+  // GroupExpandedToolCollapsed は TOOL_OUTPUT_COMPACT_MAX_LINES（3 行）で省略し、FullyExpanded は undefined として制限しない。
   const maxOutputLines =
     foldLevel === FoldLevel.GroupExpandedToolCollapsed
       ? TOOL_OUTPUT_COMPACT_MAX_LINES
@@ -392,6 +419,7 @@ export const ToolGroupMessage: React.FC<ToolGroupMessageProps> = ({
       let isFirst = index === 0;
       if (!isFirst) {
         // Check if all previous tools were topics
+        // 先行するツールがすべてトピックか確認する。
         let allPreviousWereTopics = true;
         for (let i = 0; i < index; i++) {
           const prevGroup = groupedTools[i];
@@ -513,11 +541,13 @@ export const ToolGroupMessage: React.FC<ToolGroupMessageProps> = ({
       Ink to render the border of the box incorrectly and span multiple lines and even
       cause tearing.
     */
+      // この幅の制限は Ink の描画不具合を防ぐために重要。
+      // ToolGroup の状態が頻繁に変化すると、ボックスの枠線が複数行にまたがって崩れ、画面がずれて見えることもある。
       width={terminalWidth}
       paddingRight={INDENT.TOOL_GROUP_PADDING_RIGHT}
       marginBottom={0}
     >
-      {/* GroupCollapsed: single summary line */}
+      {/* GroupCollapsed: single summary line（GroupCollapsed は概要 1 行を表示する。） */}
       {foldLevel === FoldLevel.GroupCollapsed ? (
         <ToolGroupSummary
           toolCalls={visibleToolCalls}
@@ -525,6 +555,7 @@ export const ToolGroupMessage: React.FC<ToolGroupMessageProps> = ({
         />
       ) : (
         /* GroupExpandedToolCollapsed & FullyExpanded: render tools with/without truncation */
+        // GroupExpandedToolCollapsed では出力を省略して、FullyExpanded では省略せずにツールを表示する。
         renderToolGroups()
       )}
     </Box>

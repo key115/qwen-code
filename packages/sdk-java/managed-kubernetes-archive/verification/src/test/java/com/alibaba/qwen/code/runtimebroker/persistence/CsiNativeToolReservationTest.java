@@ -30,7 +30,7 @@ import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
-/** Tuple-validation units only; the supplied prefix does not prove native SQL admission. */
+/** Tuple-validation units only; the supplied prefix does not prove native SQL admission. （組の検証だけを扱う単体テスト。渡された先頭部分で、ネイティブ SQL 側の受け入れを証明することはできない。） */
 class CsiNativeToolReservationTest {
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final String SESSION = "550e8400-e29b-41d4-a716-446655440001";

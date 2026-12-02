@@ -62,7 +62,7 @@ import static com.alibaba.qwen.code.runtimebroker.WorkspaceCsiRuntimeIdentity.sa
 import static com.alibaba.qwen.code.runtimebroker.WorkspaceCsiRuntimeIdentity.text;
 import static com.alibaba.qwen.code.runtimebroker.WorkspaceCsiRuntimeIdentity.uuid;
 
-/** Private CSI placement; ambiguous creation never authorizes adoption or replacement. */
+/** Private CSI placement; ambiguous creation never authorizes adoption or replacement. （非公開 CSI の配置を扱う。作成されたかどうかが不明なだけでは、既存リソースの引き受けや置き換えを許可しない。） */
 public final class WorkspaceCsiRuntimeProvisioner implements RuntimeProvisioner {
     private static final String BOOT_PATH = "/var/run/qwen-runtime/boot.json";
     private final WorkspaceCsiReservations storage;

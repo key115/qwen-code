@@ -12,6 +12,8 @@
  * Errors Tab and other error surfaces. No React components — just
  * string formatters.
  */
+// エラータブなどに表示する PluginError のメッセージと対処法を整形する。
+// React のコンポーネントは含まず、文字列を返す純粋関数だけを提供する。
 
 import {
   type PluginError,
@@ -22,12 +24,15 @@ import {
 // ---------------------------------------------------------------------------
 // Formatting
 // ---------------------------------------------------------------------------
+// エラーの整形
 
 /**
  * Format a PluginError into a concise, user-friendly one-line message.
  * Delegates to getPluginErrorMessage for the base message but adds
  * source context when available.
  */
+// PluginError を簡潔で読みやすい１行のメッセージにする。
+// 本文は getPluginErrorMessage を使い、取得元が分かる場合はその情報を添える。
 export function formatErrorMessage(error: PluginError): string {
   const base = getPluginErrorMessage(error);
   const source = error.source ? ` [${error.source}]` : '';
@@ -39,11 +44,14 @@ export function formatErrorMessage(error: PluginError): string {
 // ---------------------------------------------------------------------------
 // Error guidance — actionable hints for each error type
 // ---------------------------------------------------------------------------
+// エラーの種類ごとの対処法
 
 /**
  * Returns user-actionable guidance for a given error, or null if no
  * specific guidance is available.
  */
+// エラーに対してユーザーが実行できる対処法を返す。
+// 特定の対処法がなければ null。
 export function getErrorGuidance(error: PluginError): string | null {
   switch (error.type) {
     case 'path-not-found':
@@ -89,12 +97,14 @@ export function getErrorGuidance(error: PluginError): string | null {
 // ---------------------------------------------------------------------------
 // Error categorization
 // ---------------------------------------------------------------------------
+// エラーの分類
 
 export type ErrorCategory = 'transient' | 'marketplace' | 'plugin' | 'config';
 
 /**
  * Categorize an error for grouping in the Errors Tab UI.
  */
+// エラータブ内でグループにまとめるため、エラーの種類を判定する。
 export function categorizeError(error: PluginError): ErrorCategory {
   switch (error.type) {
     case 'git-auth-failed':
@@ -118,6 +128,7 @@ export function categorizeError(error: PluginError): ErrorCategory {
 /**
  * Human-readable label for each error category.
  */
+// エラーの分類ごとに表示する、読みやすいラベル。
 export const CATEGORY_LABELS: Record<ErrorCategory, string> = {
   transient: 'Transient Errors (retry may fix)',
   marketplace: 'Marketplace Errors',

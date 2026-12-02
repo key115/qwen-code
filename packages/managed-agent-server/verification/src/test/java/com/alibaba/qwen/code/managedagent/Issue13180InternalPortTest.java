@@ -23,6 +23,10 @@ import static org.assertj.core.api.Assertions.assertThat;
  * loopback connector and answers 404 for the wrong surface on either port,
  * while the writer credential is broker-provisioned - a self-minted token
  * cannot acquire a Session even during a free lease window.
+ *
+ * #13180 の確認項目 2、3 の修正後の動作。内部インターフェースは専用のループバックコネクターで
+ * 待ち受け、どちらのポートでも担当外のインターフェースには 404 を返す。書き込み用の認証情報は
+ * ブローカーが発行し、自己発行トークンではリースが空いている間もセッションを取得できない。
  */
 @SpringBootTest(
         webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
@@ -88,6 +92,8 @@ class Issue13180InternalPortTest {
 
         // The charset in Content-Type must not give the surface classifier a
         // different view than the router's fixed UTF-8 decoding.
+        // Content-Type の文字セットによってインターフェース分類器の解釈が変わり、UTF-8 固定でデコード
+        // するルーターの解釈と異なることがあってはならない。
         String encodedAcquire = "/%69%6Eternal/managed-session-store/v1/sessions/"
                 + session + "/writers:acquire";
         HttpResponse<String> charsetProbe = http.send(

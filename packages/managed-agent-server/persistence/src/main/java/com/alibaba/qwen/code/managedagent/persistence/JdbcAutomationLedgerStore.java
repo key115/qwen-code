@@ -38,25 +38,37 @@ import java.util.Set;
  * Neither checks the lease's expiry: a writer whose lease lapsed can still write until another
  * claims the definition, and that claim moves the fence, so from then on the earlier holder cannot
  * record or settle a decision.
+ *
+ * H6b の自動処理ランタイムの JDBC 側。V57 の各台帳（リースと処理済み位置を持つ定義ミラー、
+ * 実行枠ごとの判定、公開コマンドの再生）と、スキャナーおよびサービスが Session ストアから必要と
+ * する小規模な読み取りを扱う。ここにある行自体はジャーナル上の事実ではなく、Session ジャーナル
+ * の schedule と automation_run の系列が正である。スケジュール定義は対応するジャーナルのコミット
+ * と同じトランザクションで投影する。各実行枠への書き込みでは、書き込み主体の持つリースを明示
+ * する。挿入は所有者がリースを保持している定義行から選び、確定には同じ所有者とフェンスを要求
+ * する。いずれもリースの期限そのものは確認しない。期限が過ぎても別の主体が定義を取得するまでは
+ * 書き込める。その取得でフェンスが進んだ時点から、旧所有者は判定を記録・確定できなくなる。
  */
 @Repository
 public class JdbcAutomationLedgerStore
         implements AutomationLedgerStore {
-    /** A claim whose Harness answer stayed unobtainable past the bound. */
+    /** A claim whose Harness answer stayed unobtainable past the bound. （上限を超えても Harness の応答を取得できなかった処理。） */
 
-    /** How a gate probe decided a fire, as the Harness answers it. */
+    /** How a gate probe decided a fire, as the Harness answers it. （起動に対するゲートのプローブ判定を Harness が返したもの。） */
 
     /**
      * One definition as the scanner reads it. The gate columns mirror the
      * definition's gate and its recent outcomes
      * (docs/design/2026-10-22-managed-automation-gate.md).
+     *
+     * スキャナーが読み取る1件の定義。ゲート列は定義のゲートと最近の判定結果を反映する
+     * （docs/design/2026-10-22-managed-automation-gate.md）。
      */
 
-    /** One occurrence decision. */
+    /** One occurrence decision. （1回分の実行枠についての判定。） */
 
-    /** An occurrence with the task state of its run, when one committed. */
+    /** An occurrence with the task state of its run, when one committed. （1回分の実行枠と、その実行がコミット済みならタスクの状態。） */
 
-    /** The mirror's terminal task states, as the projection maps them. */
+    /** The mirror's terminal task states, as the projection maps them. （投影によってミラーに対応付けられるタスクの終端状態。） */
     private static final Set<String> TERMINAL_MIRROR_STATES = Set.of(
             "completed", "failed", "cancelled");
     private static final int RUN_READ_BATCH_SIZE = 256;
@@ -79,11 +91,17 @@ public class JdbcAutomationLedgerStore
      * The run identity of one occurrence of one definition — the derivation {@code
      * managed-automation-operations.ts} makes, so both sides name the same record (design decision
      * 2).
+     *
+     * 1つの定義の1回分の実行を識別する値。managed-automation-operations.ts と同じ方法で導出し、
+     * 両側から同じ記録を参照する（設計の決定事項2）。
      */
 
     /**
      * Each run's mirror task_state by its exact projection PK, in bounded batches keyed to the pair
      * every index on the mirror table leads with.
+     *
+     * 各実行について投影の主キーを完全一致させ、ミラーの task_state を読む。ミラー表のすべての索引で
+     * 先頭となる2列をキーにして、件数を制限したバッチで取得する。
      */
     private Map<RunIdentity, String> readTaskStates(String tenantId,
             List<RunIdentity> identities) {
@@ -120,6 +138,7 @@ public class JdbcAutomationLedgerStore
     }
 
     // --- definition mirror ---
+    // 定義のミラー
 
     public Optional<ScheduleRow> findSchedule(String tenantId,
             String scheduleId) {
@@ -128,7 +147,9 @@ public class JdbcAutomationLedgerStore
                 tenantId, scheduleId).stream().findFirst();
     }
 
-    /** Called only by the authoritative record commit, within its SQL transaction. */
+    /** Called only by the authoritative record commit, within its SQL transaction.
+     * 正となる記録をコミットする処理から、その SQL トランザクションの中でだけ呼ぶ。
+     */
     public void projectSchedule(String tenantId, String workspaceId,
             String sessionId, long recordRevision, JsonNode record, long now) {
         if (!TransactionSynchronizationManager.isActualTransactionActive()) {
@@ -218,6 +239,8 @@ public class JdbcAutomationLedgerStore
                 : current.armedAt();
         // A changed or cleared gate starts its status over: the summary
         // described another command.
+        // ゲートの変更または解除で状態を初期化する。それまでの集計は別のコマンドに関するものだからで
+        // ある。
         boolean gateChanged = !Objects.equals(current.gate(), next.gate());
         jdbc.update("UPDATE ma_schedule SET"
                         + " record_revision = ?, definition_revision = ?,"
@@ -248,6 +271,10 @@ public class JdbcAutomationLedgerStore
      * the writer's lease: a delivery clears the counts, a quiet fire counts
      * toward the next delivery, and a failed, blocked or unknown probe grows
      * the failure streak and keeps its detail.
+     *
+     * 書き込み主体のリース下で、1回の起動に対するゲートの判定を定義行に記録する。配送があれば件数を
+     * リセットし、通知なしの起動は次回配送までの件数に加える。プローブの失敗・阻止・不明は連続失敗数
+     * に加えて詳細を残す。
      */
     public boolean recordGateOutcome(ScheduleRow row, long definitionRevision,
             String owner, long fence, String outcome, String detail, long now) {
@@ -256,6 +283,8 @@ public class JdbcAutomationLedgerStore
         // The counters move from the row as stored, not from `row`: one scan
         // hands the same snapshot to every due slot, so counting from it
         // would let each slot's update overwrite the one before.
+        // カウンターは引数 row ではなく保存済みの行の値から進める。1回の走査はすべての期限到来枠に同じ
+        // スナップショットを渡すので、そこから数えると前の枠の更新を次の枠が上書きしてしまう。
         String quietSinceDelivery = delivered ? "0"
                 : quiet ? "gate_quiet_since_delivery + 1"
                 : "gate_quiet_since_delivery";
@@ -274,6 +303,9 @@ public class JdbcAutomationLedgerStore
                         // reset the status for its own command, and a
                         // replayed answer of an earlier revision's run is
                         // not this one's.
+                        // 実行枠が固定されたリビジョンにだけ適用する。プローブが調べたゲートはそのリビジョンの
+                        // ものだからである。その後のリビジョンは自身のコマンド向けに状態を初期化しており、
+                        // 前のリビジョンの実行から再生された応答は今回のものではない。
                         + " AND definition_revision = ?",
                 outcome, now, error, now,
                 row.tenantId(), row.scheduleId(), owner, fence,
@@ -283,6 +315,9 @@ public class JdbcAutomationLedgerStore
     /**
      * The tenant's definitions in Workspaces the actor may read, newest first: the page is cut
      * after the grant, so no cursor names a definition the caller cannot see.
+     *
+     * このテナントの定義のうち操作主体が読める Workspace のものを、新しい順で返す。
+     * 権限で絞った後にページを区切り、呼び出し元が見られない定義を指すカーソルが出ないようにする。
      */
     public SchedulePage listReadableSchedules(String tenantId, String actorId,
             ScheduleCursor cursor, int limit) {
@@ -299,8 +334,9 @@ public class JdbcAutomationLedgerStore
     }
 
     // --- lease, fence, watermark ---
+    // リース、フェンス、処理済み位置
 
-    /** Live, enabled, unblocked definitions whose lease is free or expired. */
+    /** Live, enabled, unblocked definitions whose lease is free or expired. （存続中で有効かつ処理を妨げられておらず、リースが空きまたは期限切れの定義。） */
     public List<ScheduleRow> findArmed(long now, int limit) {
         return AutomationScheduleQueries.findArmed(jdbc, AutomationLedgerRows.SCHEDULE, STATE_LIVE, now, limit);
     }
@@ -308,6 +344,9 @@ public class JdbcAutomationLedgerStore
     /**
      * Definitions in any state that hold a claim due for re-drive and whose lease is free or
      * expired: a disabled or retired definition's lost answer is still obtained.
+     *
+     * 再試行の時期を迎えた処理権を持ち、リースが空きまたは期限切れの定義。状態は問わず、無効化または
+     * 廃止済みの定義でも失われた応答を回収する。
      */
     public List<ScheduleRow> findFiringSchedules(long now, int limit) {
         return jdbc.query("SELECT " + ManagedSchemaProjection.SCHEDULE.columns("s") + " FROM ma_schedule s"
@@ -325,6 +364,10 @@ public class JdbcAutomationLedgerStore
      * Claims one definition for a scanner: the lease must be free or expired, and the fence moves
      * so the scanner it was taken from can prove nothing about the row any more. Answers the fence
      * held, or -1.
+     *
+     * スキャナーが定義1件の処理権を取る。リースは空きまたは期限切れである必要がある。
+     * フェンスを進めるため、それまでのスキャナーは以後その行について何も証明できない。
+     * 取得したフェンス、または -1 を返す。
      */
     public long claim(String tenantId, String scheduleId, String owner,
             long leaseUntil, long now) {
@@ -356,6 +399,9 @@ public class JdbcAutomationLedgerStore
     /**
      * True when the fenced write landed; false once another claim has moved the fence, or when the
      * watermark already covers the slot.
+     *
+     * フェンス付きの書き込みが成立すれば true。別の取得によりフェンスが進んだか、該当枠をすでに処理
+     * 済み位置が覆っていれば false。
      */
     public boolean advanceWatermark(String tenantId, String scheduleId,
             String owner, long fence, long slot, long now) {
@@ -385,6 +431,7 @@ public class JdbcAutomationLedgerStore
     }
 
     // --- occurrences ---
+    // 実行枠ごとの記録
 
     /**
      * Records one occurrence decision under the writer's lease unless one exists: the row is
@@ -392,6 +439,11 @@ public class JdbcAutomationLedgerStore
      * taken inserts nothing, and the unique business key keeps the first decision of a slot. Answers the row
      * now held — the one written, or the earlier decision — or empty when another claim has taken
      * the lease and no decision exists.
+     *
+     * 既存の判定がなければ書き込み主体のリース下で1枠の判定を記録する。所有者が保持する定義行から選
+     * んで挿入するため、すでに別の主体がリースを取得した場合は何も挿入しない。業務上の一意キーでその
+     * 枠の最初の判定を保つ。新規行または以前の判定という現在の行を返し、他者がすでにリースを取得して
+     * 判定もなければ空を返す。
      */
     public Optional<OccurrenceRow> recordOccurrence(OccurrenceRow row,
             String owner) {
@@ -430,6 +482,9 @@ public class JdbcAutomationLedgerStore
      * A firing row settles into its outcome once the Harness answered; only the holder of the
      * latest claim's owner and fence settles, whether or not its lease has lapsed. True when the
      * write landed.
+     *
+     * Harness が応答した後に firing 行を結果へ確定する。リース期限が過ぎていても、最後に取得した
+     * 所有者とフェンスが一致する主体だけが確定できる。書き込みが成立すれば true。
      */
     public boolean settleOccurrence(String tenantId, String scheduleId,
             String occurrenceKey, String outcome, String reason, String owner,
@@ -438,7 +493,7 @@ public class JdbcAutomationLedgerStore
                 null, false, owner, fence, now);
     }
 
-    /** A firing row settled with the detail that decided it, in `last_error`. */
+    /** A firing row settled with the detail that decided it, in `last_error`. （firing 行を確定させた判定の詳細を last_error に保存する。） */
     public boolean settleOccurrence(String tenantId, String scheduleId,
             String occurrenceKey, String outcome, String reason,
             String lastError, String owner, long fence, long now) {
@@ -451,6 +506,7 @@ public class JdbcAutomationLedgerStore
             boolean replaceError, String owner, long fence, long now) {
         return Boolean.TRUE.equals(commands.execute(status -> {
             // Discover immutable identity without locking the occurrence before the Session root.
+            // Session ルートより先に実行枠をロックせず、不変の識別情報を特定する。
             Optional<RunIdentity> identity = jdbc.query("SELECT session_id, run_id"
                             + " FROM ma_schedule_occurrence WHERE tenant_id = ? AND schedule_id = ?"
                             + " AND occurrence_key = ?",
@@ -474,6 +530,8 @@ public class JdbcAutomationLedgerStore
             args.addAll(List.of(tenantId, scheduleId, occurrenceKey, OUTCOME_FIRING,
                     run.sessionId(), run.runId(), tenantId, scheduleId, owner, fence));
             // UPDATE rechecks identity, decision and fence against current rows, not an outer RR snapshot.
+            // UPDATE は外側の REPEATABLE READ のスナップショットでなく、現在の行に対して識別情報・判定・
+            // フェンスを再検査する。
             return jdbc.update("UPDATE ma_schedule_occurrence o"
                             + " SET o.outcome = ?, o.reason = ?, o.gmt_modified = ?, o.is_run_terminal = ?"
                             + (replaceError ? ", o.last_error = ?" : "")
@@ -493,7 +551,7 @@ public class JdbcAutomationLedgerStore
                 .stream().anyMatch(state -> state != null && TERMINAL_MIRROR_STATES.contains(state));
     }
 
-    /** A firing claim re-pinned to the definition revision now live. */
+    /** A firing claim re-pinned to the definition revision now live. （起動処理中の実行枠を、現在有効な定義リビジョンに固定し直したもの。） */
     public boolean repinOccurrence(String tenantId, String scheduleId,
             String occurrenceKey, long definitionRevision, String owner,
             long fence, long now) {
@@ -505,7 +563,7 @@ public class JdbcAutomationLedgerStore
                 OUTCOME_FIRING, tenantId, scheduleId, owner, fence) == 1;
     }
 
-    /** A firing claim whose answer was not obtained: re-driven later. */
+    /** A firing claim whose answer was not obtained: re-driven later. （起動の応答を取得できなかった処理権。後で再試行する。） */
     public boolean deferOccurrence(String tenantId, String scheduleId,
             String occurrenceKey, int attempts, long nextRetryAt,
             String lastError, String owner, long fence, long now) {
@@ -520,7 +578,7 @@ public class JdbcAutomationLedgerStore
                 fence) == 1;
     }
 
-    /** The definition's claims due for re-drive at {@code now}. */
+    /** The definition's claims due for re-drive at {@code now}. （時刻 now で再試行の時期を迎えた、この定義の処理権。） */
     public List<OccurrenceRow> findFiring(String tenantId, String scheduleId,
             long now) {
         return jdbc.query("SELECT " + ManagedSchemaProjection.SCHEDULE_OCCURRENCE.columns() + " FROM ma_schedule_occurrence"
@@ -535,6 +593,11 @@ public class JdbcAutomationLedgerStore
      * record is still pending or running (a fired row with no visible record counts, so a lag never
      * admits an overlap). Both index ranges are counted in one SQL snapshot; terminal history
      * and the run mirrors are not read.
+     *
+     * まだ終端に達していない、この定義の実行枠。firing 行に加え、実行記録が pending または running
+     * の fired 行を数える。記録がまだ見えない fired 行も加え、反映の遅れを理由に重複実行を許可
+     * しない。両方の索引範囲を1つの SQL スナップショットで数え、終端履歴や実行のミラーは読み取ら
+     * ない。
      */
     public int countActive(String tenantId, String scheduleId) {
         return jdbc.queryForObject("SELECT"
@@ -552,6 +615,12 @@ public class JdbcAutomationLedgerStore
      * can ask the Harness to reconcile the ones its wake turn died on (oldest first, bounded, so
      * one decision's reconcile fan-out stays small). Only active candidates are paged oldest-first;
      * their mirror states are read in bounded batches of exact PK point lookups.
+     *
+     * 起動済みのうち、重複実行の受け入れを阻んでいる実行枠。countActive が firing の処理権と併せて
+     * 数えるのと同じ集合で、各実行 ID を添え、ウェイク用 Turn が異常終了したものをスキャナーが
+     * Harness と照合できるようにする。1回の判定から派生する照合数を制限するため、アクティブな候補
+     * だけを古い順に件数を区切って取得する。ミラーの状態は主キーの完全一致でバッチの件数を制限して
+     * 個別取得する。
      */
     public List<OccurrenceView> findBlockingRuns(String tenantId,
             String scheduleId, int limit) {
@@ -596,7 +665,7 @@ public class JdbcAutomationLedgerStore
         return blocking;
     }
 
-    /** Whether a public Turn of the Session has not ended yet. */
+    /** Whether a public Turn of the Session has not ended yet. （この Session にまだ終了していない公開 Turn があるかどうか。） */
     public boolean hasOpenTurn(String tenantId, String sessionId) {
         return !jdbc.queryForList("SELECT 1 FROM ma_turn"
                         + " WHERE tenant_id = ? AND session_id = ?"
@@ -605,7 +674,7 @@ public class JdbcAutomationLedgerStore
                 .isEmpty();
     }
 
-    /** One occurrence with its run's task state, when one committed. */
+    /** One occurrence with its run's task state, when one committed. （1つの実行枠と、その実行がコミットされていれば対応するタスク状態。） */
     public Optional<OccurrenceView> findOccurrenceView(String tenantId,
             String scheduleId, String occurrenceKey) {
         return jdbc.query(AutomationLedgerRows.OCCURRENCE_SELECT + " AND o.occurrence_key = ?",
@@ -642,6 +711,7 @@ public class JdbcAutomationLedgerStore
     }
 
     // --- public command replay ---
+    // 公開コマンドの再生
 
     public Optional<CommandRow> findCommand(String tenantId,
             String idempotencyKey) {
@@ -672,6 +742,10 @@ public class JdbcAutomationLedgerStore
      * only one concurrent or retried caller owns the identity; the row's empty result marks it
      * unanswered. A claim whose requester dies mid-flight stays durable, which is what lets a
      * different request under the same key conflict instead of repeating the side effect.
+     *
+     * 副作用が生じる前に1つの要求に (tenant, key) を割り当てる。業務上の一意キーで同時要求と再試行を
+     * 調停し、識別情報の所有者を1つに絞る。行の結果が空なら未応答である。要求元が処理中に停止しても
+     * 処理権が永続化されるので、同じキーの別要求が副作用を繰り返す代わりに競合となる。
      */
     public boolean claimCommand(String sessionId, CommandRow command, long now) {
         return Boolean.TRUE.equals(
@@ -682,6 +756,9 @@ public class JdbcAutomationLedgerStore
      * Fills in the answer of a claim, guarded both ways: only the row's own request writes its
      * answer, and only while it stays unanswered — a late re-driven mutation can neither steal
      * another request's row nor overwrite a completed result.
+     *
+     * 処理権の行に応答を記録する。行自身の要求であり、かつまだ未応答である場合だけ書き込む。
+     * 変更の再試行が遅れて到着しても、別要求の行を奪ったり、完了済み結果を上書きしたりしない。
      */
     public boolean settleCommand(String tenantId, String idempotencyKey,
             String requestDigest, String actorId, String resultJson) {
@@ -703,6 +780,10 @@ public class JdbcAutomationLedgerStore
      * Releases a claim whose operation the Harness definitively refused: a 4xx answer commits
      * nothing, so the key goes back to its owner rather than burning it — guarded the same way, so
      * only the claim's own unanswered row is ever removed.
+     *
+     * Harness が確定的に拒否した操作の処理権を解放する。4xx の応答では何もコミットされないので、
+     * キーを使い切らず所有者へ返す。同じ保護条件により、削除できるのは今回の処理権に属する未応答行
+     * だけである。
      */
     public boolean releaseCommand(String tenantId, String idempotencyKey,
             String requestDigest, String actorId) {
@@ -742,6 +823,7 @@ public class JdbcAutomationLedgerStore
     }
 
     // --- Session store reads ---
+    // Session ストアからの読み取り
 
     public String sessionStatus(String tenantId, String sessionId) {
         return jdbc.query("SELECT status FROM ma_session"

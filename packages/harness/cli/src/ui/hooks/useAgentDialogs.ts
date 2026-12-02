@@ -28,6 +28,8 @@ export interface UseAgentDialogsReturn {
  * (name, definition) so the dialog body can render without extra plumbing
  * through the parent.
  */
+// エージェント別の設定ダイアログとエージェントブラウザーの状態を管理する。
+// 設定ダイアログは選択中のエージェントの名前と定義を保持し、親を経由して追加の値を渡さずに本文を描画できるようにする。
 export function useAgentDialogs(): UseAgentDialogsReturn {
   const [isAgentConfigDialogOpen, setIsAgentConfigDialogOpen] = useState(false);
   const [isAgentBrowserOpen, setIsAgentBrowserOpen] = useState(false);

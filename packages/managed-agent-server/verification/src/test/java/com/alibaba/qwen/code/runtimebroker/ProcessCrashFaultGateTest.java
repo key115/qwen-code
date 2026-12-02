@@ -27,19 +27,22 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * FG3: a worker or a Broker JVM dies with a tool call in flight. A killed
  * Broker leaves its worker running, as a crashed JVM does; a host crash
  * takes both.
+ *
+ * FG3。ツール呼び出しの進行中にワーカーまたは Broker JVM が終了する。JVM がクラッシュした場合と
+ * 同様、Broker だけを終了するとワーカーは動き続け、ホストのクラッシュでは両方が停止する。
  */
 @Tag("fault-gate")
 class ProcessCrashFaultGateTest {
     private static final String SLOW =
             "echo start >> marker; sleep 3; echo end >> marker";
 
-    /** Where the Broker JVM dies relative to the one execute exchange. */
+    /** Where the Broker JVM dies relative to the one execute exchange. （一度の execute 通信のどの時点で Broker JVM が終了するか。） */
     enum Window {
-        /** Claimed and sent, but the worker never received it. */
+        /** Claimed and sent, but the worker never received it. （操作権を取得して送信したが、ワーカーには届かなかった。） */
         AFTER_CLAIM,
-        /** The worker is running the command. */
+        /** The worker is running the command. （ワーカーはコマンドを実行中である。） */
         AFTER_SEND,
-        /** The worker settled; its answer has not reached the Broker. */
+        /** The worker settled; its answer has not reached the Broker. （ワーカーでは決着したが、応答は Broker に届いていない。） */
         BEFORE_COMMIT
     }
 
@@ -122,10 +125,14 @@ class ProcessCrashFaultGateTest {
         second.acquire(HARNESS, SESSION).requireOk();
         // Before reuse, the restarted Broker re-proves the worker's identity:
         // once as the provisioner observes it, once as the service adopts it.
+        // 再起動した Broker は再利用前にワーカーの識別情報を改めて確認する。プロビジョナーでの観測時と
+        // サービスでの引き継ぎ時の 2 回である。
         assertEquals(2, secondProxy.count("attest"));
 
         // Adopted, not replaced: the same generation and lease, and the
         // second Broker started no worker of its own.
+        // ワーカーは引き継がれた。同じ世代とリースを維持し、二つ目の Broker は自身のワーカーを起動してい
+        // ない。
         RuntimeBindingRecord adopted = rig.activeBinding();
         assertEquals(before.getBindingId(), adopted.getBindingId());
         assertEquals(before.getGeneration(), adopted.getGeneration());
@@ -142,6 +149,7 @@ class ProcessCrashFaultGateTest {
             assertEquals(beforeTakeover.getDispatchGeneration(), afterTakeover.getDispatchGeneration());
         }
         // A retry returns the scan's receipt or fences an unresolved lapsed claim.
+        // 再試行は走査で得た受領記録を返すか、未解決の失効済み操作権をフェンスする。
         JSONObject retried = second.create(HARNESS, SESSION, "key-1",
                 FaultGateRig.shell("call-1", SLOW)).object();
         assertEquals(execution, retried.getString("executionCallId"));
@@ -149,6 +157,7 @@ class ProcessCrashFaultGateTest {
 
         if (window == Window.AFTER_CLAIM) {
             // The worker never saw the call, so it has no evidence to give.
+            // ワーカーは呼び出しを受け取っていないので、提示できる証拠はない。
             JSONObject lookup = second.reconcile(HARNESS, SESSION, execution)
                     .object();
             assertEquals("UNRESOLVED", lookup.getString("outcome"));
@@ -182,6 +191,11 @@ class ProcessCrashFaultGateTest {
      * worker as UNKNOWN until the reconciliation deadline: the binding is
      * neither adopted nor retired, and the orphaned worker keeps running.
      * DurableLocalRuntimeFaultGateTest covers the explicitly enabled durable mode.
+     *
+     * 既定の一時的な動作を検証する。LocalProcessRuntimeProvisioner はワーカーの所有関係をメモリ内に
+     * 保存するため、再起動後の Broker は照合期限までワーカーを UNKNOWN と観測する。
+     * バインディングは引き継がれず退役もせず、親を失ったワーカーは動き続ける。明示的に有効化する永続
+     * モードは DurableLocalRuntimeFaultGateTest で検証する。
      */
     @Test
     void theProductionProvisionerCannotAdoptAfterARestart()
@@ -211,6 +225,8 @@ class ProcessCrashFaultGateTest {
         assertTrue(second.workers().isEmpty());
         // The orphan finishes the call on its own; nothing runs it again,
         // and without a Session nothing fences or settles the record.
+        // 親を失ったワーカーは自力で呼び出しを完了し、何も再実行しない。セッションがなければ、その記録を
+        // フェンスするものも確定するものもない。
         rig.awaitMarker("marker", List.of("start", "end"));
         assertEquals("IN_FLIGHT", second.reconcile(HARNESS, SESSION,
                 execution).object().getString("outcome"));
@@ -222,6 +238,9 @@ class ProcessCrashFaultGateTest {
     /**
      * A test provisioner can prove the old journal gone after a restart.
      * Process exit alone cannot prove every writer in its domain stopped.
+     *
+     * テスト用プロビジョナーは再起動後に古いジャーナルの消失を証明できる。プロセスの終了だけでは、
+     * その領域のすべての書き込み元が停止したとは証明できない。
      */
     @Test
     void aLostJournalEndsPollingWithoutReleasingTheWriterDomain()

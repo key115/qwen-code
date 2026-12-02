@@ -61,7 +61,7 @@ export { resolveExtensionChannelEntrySpecifier } from './runtime.js';
 export { resolveProxy } from './proxy.js';
 
 const MAX_CRASH_RESTARTS = 3;
-const CRASH_WINDOW_MS = 5 * 60 * 1000; // 5-minute window for counting crashes
+const CRASH_WINDOW_MS = 5 * 60 * 1000; // 5-minute window for counting crashes（クラッシュ回数を集計する5分間の範囲。）
 const RESTART_DELAY_MS = 3000;
 export const CHANNEL_DISCONNECT_DRAIN_MS = 4_000;
 export const BRIDGE_SESSION_RESTORE_TIMEOUT_MS = 60 * 1000;
@@ -136,6 +136,7 @@ async function writeServiceInfoOrExit(
     if (isUnverifiablePidfileError(err)) {
       // Retrying cannot clear a record this side can never verify, so the
       // pidfile's own recovery step replaces the concurrent-startup advice.
+      // この側で確認できない記録は再試行しても消せないため、並行起動の案内の代わりに PID ファイル固有の復旧手順を示す。
       writeStderrLine(`Error: ${err.message}`);
       process.exit(1);
     }
@@ -143,6 +144,9 @@ async function writeServiceInfoOrExit(
     // identity refusals below are code-less and thrown by module-private
     // helpers, so each is recognised here and reported as one operator-facing
     // line instead of falling through to a yargs usage dump and a raw stack.
+    // PID ファイルのロックを取得できない場合、メッセージ自体に復旧までの時間がある。
+    // 後の2種類の識別エラーはモジュール内専用ヘルパーがコードなしで投げる。
+    // それぞれをここで判別し、yargs の使い方や生のスタックを出さず、運用者向けの1行にまとめる。
     if (
       err instanceof Error &&
       ((err as NodeJS.ErrnoException).code === 'ELOCKED' ||
@@ -166,11 +170,13 @@ async function cleanupStartedChannels(
     bridge.stop();
   } catch {
     // best-effort
+    // 可能な範囲で処理する。
   }
   try {
     router.clearAll();
   } catch {
     // best-effort
+    // 可能な範囲で処理する。
   }
 }
 
@@ -238,6 +244,8 @@ interface BridgeRecoveryOptions {
  * connected. Shared by the standalone and all-channel start paths; the only
  * per-path state comes in through the accessors.
  */
+// チャネルアダプターを接続したまま、切断した ACP ブリッジを再構築する。
+// 単独起動と全チャネル起動で共有し、経路固有の状態だけをアクセサーで受け取る。
 function createBridgeRecovery(options: BridgeRecoveryOptions): {
   attachDisconnectHandler: (bridge: AcpBridge) => void;
 } {
@@ -262,6 +270,8 @@ function createBridgeRecovery(options: BridgeRecoveryOptions): {
       // A dead bridge never settles its in-flight turns; let every channel
       // clear turn-scoped transient state. Crash recovery restores the
       // sessions, so routing state must stay.
+      // 停止したブリッジは進行中のターンを完了させられないため、全チャネルにターン単位の一時状態を片付けさせる。
+      // クラッシュ復旧でセッションを戻すので、経路の状態は保持する。
       for (const channel of channels.values()) {
         channel.onBridgeDisconnected();
       }
@@ -362,6 +372,7 @@ function createBridgeRecovery(options: BridgeRecoveryOptions): {
 }
 
 /** Check for duplicate instance and abort if one is already running. */
+// 同じインスタンスが稼働しているか調べ、すでにあれば起動を中止する。
 function checkDuplicateInstance(): void {
   const existing = readServiceInfo();
   if (existing) {
@@ -381,6 +392,7 @@ function checkDuplicateInstance(): void {
 }
 
 /** Start a single channel with its own bridge + crash recovery. */
+// 専用のブリッジとクラッシュ復旧処理を用意して、1つのチャネルを起動する。
 async function startSingle(
   name: string,
   proxy: string | undefined,
@@ -516,6 +528,8 @@ async function startSingle(
     throw error;
   }
   // Keep scheduled loops active; their prompt paths wait on bridgeReadiness.
+  // 定期実行ループは動かしたままにする。
+  // プロンプトを送る経路が bridgeReadiness を待つ。
   scheduler?.start();
   writeStdoutLine(`[Channel] "${name}" is running. Press Ctrl+C to stop.`);
 
@@ -542,6 +556,7 @@ async function startSingle(
 }
 
 /** Start all configured channels with a shared bridge + crash recovery. */
+// 共有のブリッジとクラッシュ復旧処理で、設定済みの全チャネルを起動する。
 async function startAll(
   proxy: string | undefined,
   cronEnabled: boolean,
@@ -561,6 +576,7 @@ async function startAll(
   }
 
   // Parse all configs upfront — fail fast on bad config
+  // 不正な設定を早期に検出するため、先にすべての設定を解析する。
   let parsed;
   try {
     parsed = await parseConfiguredChannels(
@@ -599,6 +615,7 @@ async function startAll(
     ? createChannelLoopController(loopStore)
     : undefined;
   // Register per-channel routing overrides.
+  // チャネルごとの経路の上書き設定を登録する。
   for (const { name, config } of parsed) {
     router.setChannelScope(name, config.sessionScope);
     router.setChannelApprovalMode(name, config.approvalMode);
@@ -667,6 +684,7 @@ async function startAll(
   process.on('SIGTERM', shutdown);
 
   // Connect all channels
+  // すべてのチャネルに接続する。
   let connectedCount = 0;
   for (const [name, channel] of channels) {
     if (shuttingDown) return shutdownTask;
@@ -704,6 +722,8 @@ async function startAll(
     throw error;
   }
   // Keep scheduled loops active; their prompt paths wait on bridgeReadiness.
+  // 定期実行ループは動かしたままにする。
+  // プロンプトを送る経路が bridgeReadiness を待つ。
   scheduler?.start();
   writeStdoutLine(
     `[Channel] Running ${connectedCount} channel(s). Press Ctrl+C to stop.`,

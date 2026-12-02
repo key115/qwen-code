@@ -85,6 +85,7 @@ function renderPlainLine(line: string, linkUrls: boolean): React.ReactNode {
 }
 
 // Configure theming and parsing utilities.
+// テーマと解析用の補助処理を設定する。
 const lowlight = createLowlight(common);
 
 function renderHastNode(
@@ -95,17 +96,20 @@ function renderHastNode(
 ): React.ReactNode {
   if (node.type === 'text') {
     // Use the color passed down from parent element, or the theme's default.
+    // 親要素から受け継いだ色、またはテーマの既定色を使う。
     const color = inheritedColor ?? theme.defaultColor;
     return renderLinkedText(node.value, color, linkState);
   }
 
   // Handle Element Nodes: Determine color and pass it down, don't wrap
+  // 要素ノードでは色を決めて子に渡すだけで、別の要素で囲まない。
   if (node.type === 'element') {
     const nodeClasses: string[] =
       (node.properties?.['className'] as string[]) || [];
     let elementColor: string | undefined = undefined;
 
     // Find color defined specifically for this element's class
+    // この要素のクラスに対して明示された色を探す。
     for (let i = nodeClasses.length - 1; i >= 0; i--) {
       const color = theme.getInkColor(nodeClasses[i]);
       if (color !== undefined) {
@@ -116,10 +120,14 @@ function renderHastNode(
 
     // Determine the color to pass down: Use this element's specific color
     // if found; otherwise, continue passing down the already inherited color.
+    // 子に渡す色を決める。
+    // この要素固有の色が見つかればそれを使い、なければ引き継いでいる色をそのまま渡す。
     const colorToPassDown = elementColor ?? inheritedColor;
 
     // Recursively render children, passing the determined color down
     // Ensure child type matches expected HAST structure (ElementContent is common)
+    // 決めた色を渡しながら子を再帰的に描画する。
+    // 子の型が想定する HAST の構造（通常は ElementContent）と一致するようにする。
     const children = node.children?.map(
       (child: ElementContent, index: number) => (
         <React.Fragment key={index}>
@@ -130,18 +138,25 @@ function renderHastNode(
 
     // Element nodes now only group children; color is applied by Text nodes.
     // Use a React Fragment to avoid adding unnecessary elements.
+    // 要素ノードは子をまとめるだけで、色はテキストノードが適用する。
+    // 不要な要素を増やさないよう React Fragment を使う。
     return <React.Fragment>{children}</React.Fragment>;
   }
 
   // Handle Root Node: Start recursion with initially inherited color
+  // ルートノードでは、最初に受け継いだ色を使って再帰を始める。
   if (node.type === 'root') {
     // Check if children array is empty - this happens when lowlight can't detect language – fall back to plain text
+    // 子配列が空かを調べる。
+    // lowlight が言語を判定できないとこの状態になるので、プレーンテキストに切り替える。
     if (!node.children || node.children.length === 0) {
       return null;
     }
 
     // Pass down the initial inheritedColor (likely undefined from the top call)
     // Ensure child type matches expected HAST structure (RootContent is common)
+    // 最初に受け継いだ色（最上位の呼び出しでは通常 undefined）を下に渡す。
+    // 子の型は想定する HAST の構造（通常は RootContent）に合わせる。
     return node.children?.map((child: RootContent, index: number) => (
       <React.Fragment key={index}>
         {renderHastNode(child, theme, inheritedColor, linkState)}
@@ -150,6 +165,7 @@ function renderHastNode(
   }
 
   // Handle unknown or unsupported node types
+  // 未知または未対応のノード型を扱う。
   return null;
 }
 
@@ -203,6 +219,8 @@ export interface ColorizeCodeOptions {
  * @param options The options for colorizing the code.
  * @returns A React.ReactNode containing Ink <Text> elements for the highlighted code.
  */
+// 選択したテーマで構文を強調したコードを Ink アプリに描画する。
+// options に配色の設定を受け取り、強調したコードを Ink の Text 要素で表す React.ReactNode を返す。
 export function colorizeCode(
   options: ColorizeCodeOptions & { returnLines: true },
 ): React.ReactNode[];
@@ -230,6 +248,7 @@ export function colorizeCode({
 
   // We force MaxSizedBox if availableHeight is provided, even if alternate buffer is enabled,
   // because this might be rendered in a constrained UI box (like tool confirmation).
+  // ツールの確認画面など高さ制限のあるボックス内に描画する場合があるため、availableHeight の指定があれば、代替バッファー使用時でも MaxSizedBox を使う。
   const useMaxSizedBox =
     (!settings.merged.ui.useAlternateBuffer || availableHeight !== undefined) &&
     !returnLines;
@@ -239,6 +258,7 @@ export function colorizeCode({
 
   try {
     // Optimization to avoid highlighting lines that cannot possibly be displayed.
+    // 表示される可能性のない行の構文強調を省くための最適化。
     if (availableHeight !== undefined && useMaxSizedBox) {
       availableHeight = Math.max(availableHeight, MINIMUM_MAX_HEIGHT);
       if (finalLines.length > availableHeight) {
@@ -309,6 +329,7 @@ export function colorizeCode({
       error,
     );
     // Fall back to plain text with default color on error
+    // エラー時は既定色のプレーンテキストに切り替える。
     const padWidth = String(finalLines.length + hiddenLinesCount).length;
     const fallbackLines = finalLines.map((line, index) => (
       <Box key={index} minHeight={1}>

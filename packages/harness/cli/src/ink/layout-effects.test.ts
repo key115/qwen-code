@@ -18,10 +18,12 @@ describe('createAfterLayoutRegistry', () => {
     registry.register(callback, 0);
 
     // Registration arms it, so the first layout picks it up.
+    // 登録時に実行待ちになるため、初回のレイアウトで処理される。
     registry.runPending();
     expect(callback).toHaveBeenCalledTimes(1);
 
     // Nothing committed since, so it must not run again.
+    // 以後は何もコミットしていないので、再実行してはならない。
     registry.runPending();
     expect(callback).toHaveBeenCalledTimes(1);
 
@@ -47,6 +49,8 @@ describe('createAfterLayoutRegistry', () => {
     const registry = createAfterLayoutRegistry();
     const order: string[] = [];
     // Registered child-first, which is the order React runs layout effects in.
+    // 子を先に登録する。
+    // React がレイアウトエフェクトを実行する順序に合わせる。
     registry.register(() => order.push('items'), 1);
     registry.register(() => order.push('diagnostics'), 9);
     registry.register(() => order.push('container'), 0);
@@ -66,6 +70,7 @@ describe('createAfterLayoutRegistry', () => {
     expect(registry.hasPending()).toBe(false);
 
     // markPending on a gone entry is a no-op, not a crash.
+    // 削除済みの項目に対する markPending は、何もせずに終わる。
     registry.markPending(callback);
     expect(registry.hasPending()).toBe(false);
   });
@@ -73,6 +78,7 @@ describe('createAfterLayoutRegistry', () => {
   it('does not run callbacks armed by a callback in the same pass', () => {
     // Otherwise a callback that re-arms itself would spin forever inside one
     // pass instead of yielding to the settle loop's cap.
+    // そうしないと、自分を再登録するコールバックが一度の処理内で無限に回り、収束を待つループ側で回数を制限できない。
     const registry = createAfterLayoutRegistry();
     let runs = 0;
     const callback = () => {

@@ -9,6 +9,18 @@
 //! The daemon may mirror an explicit `session` arg into reserved transport
 //! fields, but lifecycle and policy tools accept only the public `session`
 //! name. Transport metadata can never mint or alter capture policy.
+//!
+//! セッションのライフサイクルとセッション別のキャプチャスコープを扱うツール。
+//!
+//! セッションはエージェントの一回の実行のライフサイクルを識別し
+//! （[`crate::session`] 参照）、カーソル、実行ごとの設定、記録、後始末、
+//! テレメトリを所有する。セッションが必要な呼び出しで公開ラベルを
+//! 省略した場合、信頼済み通信リースには暗黙のセッションを一つ割り当てる。
+//! 同じ信頼済み名前空間の中で処理を調整したい場合は、任意でラベルを明示できる。
+//!
+//! デーモンは明示された `session` 引数を通信層の予約フィールドに写す場合があるが、
+//! ライフサイクルやポリシーのツールが受け付けるのは公開の `session` 名だけである。
+//! 通信メタデータからキャプチャポリシーを新規作成したり変更したりはできない。
 
 use crate::capture_scope::{bind_session, escalate_session, get_session, BindError, EscalateError};
 use crate::protocol::ToolResult;
@@ -26,6 +38,10 @@ use std::sync::OnceLock;
 /// Resolve the runtime-private lifecycle id injected at the trusted registry
 /// boundary. An explicit public label wins; otherwise the transport lease's
 /// implicit id is used.
+///
+/// 信頼済みのレジストリ境界で追加されたランタイム専用の
+/// ライフサイクル ID を解決する。明示した公開ラベルを
+/// 優先し、それがなければ通信リースの暗黙の ID を使う。
 fn session_id_of(args: &Value) -> Option<String> {
     let args = args.as_object()?;
     ["session", "_session_id"].into_iter().find_map(|key| {
@@ -54,6 +70,8 @@ fn response_session_label(args: &Value, session_id: &str) -> String {
         } else {
             // Never expose a transport UUID or runtime-private key merely
             // because the caller used its unnamed implicit session.
+            // 名前のない暗黙のセッションを使ったという理由だけで、
+            // 通信 UUID やランタイムの非公開キーを露出してはならない。
             "implicit".to_owned()
         }
     })
@@ -166,6 +184,9 @@ impl Tool for StartSessionTool {
         // Tombstone removal and owner binding are one atomic lifecycle
         // transition. A guessed public label cannot be claimed in the gap
         // between revival and activation.
+        // 削除印の解除と所有者への紐付けを、ライフサイクルの
+        // 一つの不可分な遷移として扱う。推測した公開ラベルを、
+        // 再開と有効化の隙間で別の接続が取得することはできない。
         let revived = match crate::session::activate_or_revive_session_for_owner(
             &id,
             public_label.as_deref(),
@@ -211,6 +232,9 @@ impl Tool for StartSessionTool {
         // Platform overlays keep their own late-command tombstones. Clear
         // those only after core revival and capture-policy binding both
         // succeeded, so a failed declaration cannot revive render state.
+        // 各プラットフォームのオーバーレイには、遅れて届いたコマンドに備えた独自の
+        // 削除印がある。コアの再開とキャプチャポリシーの紐付けが両方成功して
+        // からこれらを解除し、失敗した宣言で描画状態が復活しないようにする。
         if revived {
             crate::session::fire_session_revive_for_owner(&id, &owner);
         }
@@ -491,6 +515,9 @@ impl Tool for EndSessionTool {
                     // Hook names are stable, non-sensitive categories. Keep
                     // implementation errors private because adapters may
                     // include local paths or platform details in them.
+                    // フック名は安定した非機密の区分である。アダプターの
+                    // エラーにはローカルパスやプラットフォームの詳細が
+                    // 入る可能性があるため、その文面は非公開にする。
                     "failed_hooks": cleanup.failures.into_iter().map(|failure| json!({
                         "hook": failure.hook,
                         "error": "cleanup failed",

@@ -47,6 +47,7 @@ export interface SettingsWriteResult {
   originalSettings: Record<string, unknown>;
   rawJson: string;
   /** Identifies the Resource event emitted for this successful write. */
+  // この書き込みの成功時に Resource が発行したイベントを識別する。
   writeId?: string;
 }
 
@@ -77,6 +78,7 @@ function reportInfrastructureFailure(
     options.onInfrastructureError?.(stage, logicalPath, error);
   } catch {
     // Diagnostics cannot turn a committed write into a reported failure.
+    // 書き込み確定後に診断処理が失敗しても、書き込み失敗として報告しない。
   }
 }
 
@@ -279,6 +281,7 @@ function writeFileAtomicSync(
         fs.closeSync(descriptor);
       } catch {
         // Preserve the original write error; cleanup continues below.
+        // 元の書き込みエラーを保持する。後続の後片付けは続ける。
       }
     }
     if (!committed) {
@@ -286,6 +289,7 @@ function writeFileAtomicSync(
         fs.unlinkSync(temporaryPath);
       } catch {
         // Cleanup is best-effort and cannot replace the persistence error.
+        // 後片付けは可能な範囲で行い、その失敗で元の永続化エラーを上書きしない。
       }
     }
   }

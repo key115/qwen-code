@@ -24,6 +24,9 @@ class ManagedAgentStoreLocaleTest {
     // Under a Turkish/Azeri default locale the default-locale fold turns
     // "FAILED" into "faıled", missing the switch arms and persisting the
     // item as still in_progress. Protocol tokens must fold with Locale.ROOT.
+    // デフォルトロケールがトルコ語やアゼルバイジャン語だと、そのロケールで小文字化した FAILED は
+    // faıled となる。switch のどの分岐にも一致せず、項目が in_progress のまま保存される。
+    // プロトコルトークンの大小文字変換には Locale.ROOT を使う必要がある。
     @Test
     void foldsHarnessStatusesWithTheRootLocaleUnderATurkishDefault() {
         JdbcDataSource source = new JdbcDataSource();

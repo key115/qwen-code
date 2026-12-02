@@ -10,6 +10,9 @@ import type { ProviderConfig, ModelSpec } from '../types.js';
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------
+//
+// 日本語
+// 定数の定義
 
 export const CODING_PLAN_ENV_KEY = 'BAILIAN_CODING_PLAN_API_KEY';
 export const CODING_PLAN_CHINA_BASE_URL =
@@ -92,6 +95,9 @@ const MODELSTUDIO_MODELS: ModelSpec[] = [
 // ---------------------------------------------------------------------------
 // Provider config
 // ---------------------------------------------------------------------------
+//
+// 日本語
+// プロバイダー設定
 
 export const codingPlanProvider: ProviderConfig = {
   id: 'coding-plan',

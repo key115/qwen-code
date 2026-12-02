@@ -1108,6 +1108,9 @@ describe('channel registry', () => {
     // sibling's `<=` one line above would refuse a field with exactly one
     // legal value and drop that channel's whole management surface — and
     // every other new case here is a rejection, so nothing else notices.
+    // 境界を含む方の条件では厳密な < を使う。
+    // 上の境界を含まない欄の <= を転記すると、有効な値がちょうど1つのフィールドを拒否し、チャネルの管理機能全体が使えなくなる。
+    // 他の追加ケースはすべて拒否を検証するので、この違いを検出できない。
     const plugin: ChannelPlugin = {
       channelType: 'valid-single-value-interval',
       displayName: 'valid-single-value-interval',
@@ -1199,6 +1202,8 @@ describe('channel registry', () => {
     // must offer nothing else. Without this the shared four-option descriptor
     // would silently come back and let an operator enable a mode the adapter
     // can never reach.
+    // WeChat の iLink Bot はダイレクトメッセージだけを受け取るので、グループポリシーにも他の選択肢を表示しない。
+    // 共通の4択に戻って、アダプターが処理できないモードを運用者が有効にできてしまうのを防ぐ。
     expect(
       builtinCatalog
         .find((entry) => entry.type === 'weixin')
@@ -1212,6 +1217,8 @@ describe('channel registry', () => {
     // No API-root knob: `connect()` replaces the configured root with the one
     // stored at login, and both login paths always store one, so the field
     // would promise an override that can never reach a request.
+    // API のルートを設定する項目は用意しない。
+    // どちらのログイン経路もルートを保存し、connect() が設定上のルートをその値で置き換えるので、入力してもリクエストには反映されない。
     expect(
       builtinCatalog
         .find((entry) => entry.type === 'weixin')
@@ -1228,6 +1235,11 @@ describe('channel registry', () => {
     // (ChannelEditorDialog.test.tsx): fieldDescription resolves
     // `${labelKey}.description` and falls back to this literal only when that
     // i18n key is missing.
+    // 独自に instructions を宣言するチャネルには共通のフィールドを補わない。
+    // そのため管理可能な受信チャネルの種類ごとに、フィールドが1つで複数行表示のヒントを持つことを確かめる。
+    // ヒントが欠けるとエディターは1行入力に戻り、最初の編集で保存済みの指示の改行をなくしてしまう。
+    // 独自の instructions には用途に合わせた中立な説明があり得るため、文面の検証は自動補完した記述子に限る。
+    // 運用者が実際に読む場所の ChannelEditorDialog.test.tsx で、fieldDescription がラベルキーの description を参照し、対訳がないときだけこの文字列を使う経路を確かめる。
     for (const entry of builtinCatalog.filter(
       (item) => item.manageable && !item.outboundOnly,
     )) {

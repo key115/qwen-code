@@ -28,7 +28,7 @@ describe('createFollowupController', () => {
     vi.useRealTimers();
   });
 
-  /** A controller with an onStateChange spy, cleaned up after the case. */
+  /** A controller with an onStateChange spy, cleaned up after the case. （onStateChange のスパイを付けたコントローラーです。テストケースの終了時に後片付けします。） */
   function setup(
     options: Omit<FollowupControllerOptions, 'onStateChange'> = {},
   ) {
@@ -38,7 +38,7 @@ describe('createFollowupController', () => {
     return { onStateChange, ctrl };
   }
 
-  /** Sets a suggestion and lets the 300ms display delay elapse. */
+  /** Sets a suggestion and lets the 300ms display delay elapse. （候補を設定し、表示までの300ミリ秒を進めます。） */
   function show(ctrl: FollowupControllerActions, text: string): void {
     ctrl.setSuggestion(text);
     vi.advanceTimersByTime(300);
@@ -50,6 +50,9 @@ describe('createFollowupController', () => {
     ctrl.setSuggestion('commit this');
 
     // Not yet — delay hasn't elapsed
+    //
+    // 日本語
+    // 表示までの時間がまだ経過していません。
     expect(onStateChange).not.toHaveBeenCalled();
 
     vi.advanceTimersByTime(300);
@@ -89,6 +92,9 @@ describe('createFollowupController', () => {
     expect(onStateChange).toHaveBeenCalledWith(INITIAL_FOLLOWUP_STATE);
 
     // Callback fires via microtask — flush it
+    //
+    // 日本語
+    // コールバックはマイクロタスクで発火するため、待ち行列を処理します。
     await Promise.resolve();
 
     expect(onAccept).toHaveBeenCalledTimes(1);
@@ -123,6 +129,9 @@ describe('createFollowupController', () => {
     show(ctrl, 'commit this');
 
     // First accept — callback throws, but lock should still be released
+    //
+    // 日本語
+    // 最初の採用ではコールバックが例外を投げますが、ロックは解除されるはずです。
     ctrl.accept();
     await Promise.resolve();
 
@@ -132,11 +141,17 @@ describe('createFollowupController', () => {
     );
 
     // Advance past debounce timer to release the accepting lock
+    //
+    // 日本語
+    // デバウンスのタイマーが切れるまで時間を進め、採用時のロックを解除します。
     vi.advanceTimersByTime(100);
 
     show(ctrl, 'run tests');
 
     // Second accept — should NOT be blocked
+    //
+    // 日本語
+    // 2回目の採用はブロックされないはずです。
     ctrl.accept();
     await Promise.resolve();
 
@@ -184,6 +199,11 @@ describe('createFollowupController', () => {
     // No setSuggestion + advance, so currentState.suggestion stays null —
     // mirrors the InputPrompt type-then-delete / pre-delay fallback where the
     // placeholder text only lives in the `promptSuggestion` prop.
+    //
+    // 日本語
+    // setSuggestion を呼び出さず、タイマーも進めないので、currentState.suggestion は null のままです。
+    // InputPrompt で入力後に消去した場合や、表示の待ち時間中のフォールバックに相当し、
+    // プレースホルダーのテキストは promptSuggestion プロパティーにだけ存在します。
     ctrl.accept('right', { fallbackText: 'commit this' });
 
     expect(onOutcome).toHaveBeenCalledTimes(1);
@@ -197,6 +217,9 @@ describe('createFollowupController', () => {
     );
 
     // onAccept still fires via microtask with the fallback text
+    //
+    // 日本語
+    // フォールバックのテキストでも、マイクロタスクで onAccept が発火します。
     await Promise.resolve();
     expect(onAccept).toHaveBeenCalledTimes(1);
     expect(onAccept).toHaveBeenCalledWith('commit this');
@@ -212,6 +235,11 @@ describe('createFollowupController', () => {
     // A live suggestion is present; fallbackText must be ignored. Guards the
     // `currentState.suggestion ?? options.fallbackText` ordering — a flip would
     // silently corrupt the accepted text and telemetry length.
+    //
+    // 日本語
+    // 現在有効な候補があるため、fallbackText は使わないことを確認します。
+    // 現在の候補を優先する currentState.suggestion ?? options.fallbackText の順序を検証します。
+    // 逆にすると、採用したテキストとテレメトリーに記録する長さが気づかないうちに変わります。
     ctrl.accept('tab', { fallbackText: 'fallback text' });
 
     expect(onOutcome).toHaveBeenCalledWith(
@@ -268,6 +296,9 @@ describe('createFollowupController', () => {
     ctrl.accept('enter');
 
     // State should still be cleared despite onOutcome throwing
+    //
+    // 日本語
+    // onOutcome が例外を投げても、状態は消去されるはずです。
     expect(onStateChange).toHaveBeenCalledWith(INITIAL_FOLLOWUP_STATE);
     expect(consoleErrorSpy).toHaveBeenCalled();
 
@@ -279,6 +310,9 @@ describe('createFollowupController', () => {
     const { ctrl } = setup({ onOutcome });
 
     // No suggestion set — dismiss should be a no-op
+    //
+    // 日本語
+    // 候補が設定されていなければ、非表示にする操作は何もしないはずです。
     ctrl.dismiss();
 
     expect(onOutcome).not.toHaveBeenCalled();
@@ -292,9 +326,15 @@ describe('createFollowupController', () => {
 
     ctrl.accept();
     // clear before debounce timeout releases lock
+    //
+    // 日本語
+    // デバウンスのタイマーが切れる前に消去するとロックが解除されます。
     ctrl.clear();
 
     // Set new suggestion and accept again — should work
+    //
+    // 日本語
+    // 新しい候補を設定し、もう一度採用できることを確認します。
     show(ctrl, 'second');
     ctrl.accept();
     await Promise.resolve();
@@ -309,7 +349,7 @@ describe('createFollowupController', () => {
     show(ctrl, 'text');
 
     ctrl.accept();
-    ctrl.accept(); // second call should be blocked
+    ctrl.accept(); // second call should be blocked（2回目の呼び出しはブロックされるはずです。）
     await Promise.resolve();
 
     expect(onAccept).toHaveBeenCalledTimes(1);
@@ -330,11 +370,17 @@ describe('createFollowupController', () => {
 
     expect(onStateChange).toHaveBeenCalledWith(INITIAL_FOLLOWUP_STATE);
     // Telemetry should still fire
+    //
+    // 日本語
+    // テレメトリーは引き続き送信されるはずです。
     expect(onOutcome).toHaveBeenCalledWith(
       expect.objectContaining({ outcome: 'accepted', accept_method: 'enter' }),
     );
 
     // Flush microtask — onAccept should NOT be called
+    //
+    // 日本語
+    // マイクロタスクの待ち行列を処理します。onAccept は呼ばれないはずです。
     await Promise.resolve();
     expect(onAccept).not.toHaveBeenCalled();
   });
@@ -343,11 +389,14 @@ describe('createFollowupController', () => {
     const { onStateChange, ctrl } = setup();
 
     ctrl.setSuggestion('first');
-    vi.advanceTimersByTime(150); // halfway through delay
-    ctrl.setSuggestion('second'); // replace
+    vi.advanceTimersByTime(150); // halfway through delay（表示までの待ち時間の半分を進めます。）
+    ctrl.setSuggestion('second'); // replace（候補を置き換えます。）
     vi.advanceTimersByTime(300);
 
     // Only 'second' should have fired
+    //
+    // 日本語
+    // 'second' だけが発火したはずです。
     expect(onStateChange).toHaveBeenCalledTimes(1);
     expect(onStateChange.mock.calls[0][0].suggestion).toBe('second');
   });

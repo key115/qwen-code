@@ -17,6 +17,9 @@ class ManagedAutomationServiceTest {
     // retryable 503 the channel routes already answer. The inputs are a
     // fixed list rather than the production set, so dropping a member from
     // that set fails this test.
+    // 止まった書き込み元のリースは自然に失効する。409 は競合が確定的だと伝えてしまうので、公開ルート
+    // ではチャネルルートと同じく再試行可能な 503 に変換する。本番の集合とは独立した固定リストを入力に
+    // 使い、本番の集合から要素を落とした場合にテストが失敗するようにする。
     @ParameterizedTest
     @ValueSource(strings = {"managed_session_writer_conflict",
             "workspace_busy", "workspace_unavailable",
@@ -30,6 +33,7 @@ class ManagedAutomationServiceTest {
     }
 
     // A refusal a retry cannot change keeps its class.
+    // 再試行で結果が変わらない拒否は元の分類を維持する。
     @Test
     void keepsADeterministicHarnessConflictAsConflict() {
         ManagedAgentException conflict = ManagedAutomationService.translate(
@@ -41,6 +45,8 @@ class ManagedAutomationServiceTest {
 
     // A recovery block can lift, but a cleanup block may never: the route
     // does not promise a retry for this code.
+    // 復旧によるブロックは解除され得るが、クリーンアップのブロックは永久に続く場合がある。
+    // このコードについてルートは再試行可能とは約束しない。
     @Test
     void keepsHostedSessionBlockedAsConflict() {
         ManagedAgentException conflict = ManagedAutomationService.translate(
@@ -51,6 +57,8 @@ class ManagedAutomationServiceTest {
 
     // A wedged teardown only an operator reconciles is a refusal, not a
     // wait: the route keeps it a conflict under its own code.
+    // オペレーターの照合が必要な終了処理の停滞は、待機ではなく拒否である。ルートは固有のコードを持つ
+    // 競合として返す。
     @Test
     void keepsHostedSessionTeardownBlockedAsConflict() {
         ManagedAgentException conflict = ManagedAutomationService.translate(
@@ -61,6 +69,7 @@ class ManagedAutomationServiceTest {
     }
 
     // A 409 whose body names no code is not a self-healing conflict.
+    // 本文にコードのない 409 は、自然に回復する競合とは扱わない。
     @Test
     void keepsACodeLessHarnessConflictAsConflict() {
         HarnessHttpFailure error = mock(HarnessHttpFailure.class);

@@ -16,12 +16,17 @@
  * `permission_mode_transient` SystemSubtype ensures the transcript-writer
  * skips them structurally (no content matching needed).
  */
+// 権限モードの一時的な警告文をまとめる。
+// Shift+Tab で潜在的に危険な権限モードに切り替えたとき、showTransientMessage で警告を表示し、一定時間後に自動で消す。
+// 警告はセッション記録には一切保存しない。
+// 例外的な経路で誤って messages 配列に入っても、SystemSubtype の permission_mode_transient を見て記録側が除外できるため、本文を照合する必要はない。
 
 import { SHIFT_TAB_DISPLAY } from './shortcuts.js';
 
 // ---------------------------------------------------------------------------
 // Message templates
 // ---------------------------------------------------------------------------
+// メッセージのテンプレート。
 
 export function getBypassPermissionsWarning(): string {
   return `⚠ YOLO mode — every tool call auto-approved, including destructive operations. ${SHIFT_TAB_DISPLAY} to switch back.`;

@@ -26,7 +26,7 @@ export const quitCommand: SlashCommand = {
       messages: [
         {
           type: 'user',
-          text: `/quit`, // Keep it consistent, even if /exit was used
+          text: `/quit`, // Keep it consistent, even if /exit was used（/exit が使われた場合も同じ動作にそろえる。）
           id: now - 1,
         },
         {

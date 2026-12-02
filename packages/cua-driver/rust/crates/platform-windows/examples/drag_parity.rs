@@ -1,4 +1,6 @@
 //! Parity check for `drag` error wording + text format.
+//!
+//! `drag` のエラー文言とテキスト形式を参照実装と照合する。
 
 use std::io::{Read, Write};
 use std::time::{Duration, Instant};
@@ -67,6 +69,7 @@ fn main() {
         .unwrap();
 
     // 1. Missing coordinates.
+    // 1. 座標がない場合。
     let r1 = req(
         &mut pipe,
         &format!(
@@ -81,6 +84,7 @@ fn main() {
     println!("Missing-coords err OK");
 
     // 2. Real drag — short, won't break Chrome.
+    // 2. Chrome の状態を壊さない短いドラッグを実際に行う。
     let r2 = req(
         &mut pipe,
         &format!(

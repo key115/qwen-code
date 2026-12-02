@@ -139,6 +139,9 @@ describe('bridgeAgentViewTerminal', () => {
 
       resize?.({ columns: 120, rows: 40 });
       // Let the rejected resize promise settle before ending the bridge.
+      //
+      // 日本語
+      // ブリッジを終了する前に、失敗したリサイズ処理の Promise が確定するまで待つ。
       await new Promise((resolve) => setTimeout(resolve, 0));
       releaseInput?.();
 
@@ -320,9 +323,16 @@ describe('bridgeAgentViewTerminal', () => {
 
     // Let microtasks settle: the output write reaches DeferredWritable._write
     // (which defers the callback) and the pump failure reaches the finally.
+    //
+    // 日本語
+    // マイクロタスクが落ち着くまで待つ。出力の書き込みが DeferredWritable._write に到達し、
+    // そこでコールバックが保留される一方、転送処理の失敗は finally に到達する。
     await new Promise((resolve) => setTimeout(resolve, 0));
 
     // The bridge must not settle while the write callback is deferred.
+    //
+    // 日本語
+    // 書き込みコールバックが保留中の間は、ブリッジの処理が確定してはいけない。
     let settled = false;
     void done.then(
       () => {
@@ -355,10 +365,16 @@ describe('bridgeAgentViewTerminal', () => {
     pty.emitData('x'.repeat(64));
 
     // Let the chained write execute: stdout.write returns false, bridge pauses.
+    //
+    // 日本語
+    // 連結された書き込みを実行させる。stdout.write が false を返すと、ブリッジは一時停止する。
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(pty.paused).toBe(true);
 
     // Flush stdout so the internal buffer drains and 'drain' fires.
+    //
+    // 日本語
+    // 標準出力をフラッシュし、内部バッファーを空にして 'drain' を発生させる。
     stdout.flush();
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(pty.paused).toBe(false);
@@ -387,10 +403,16 @@ describe('bridgeAgentViewTerminal', () => {
     expect(pty.paused).toBe(true);
 
     // Abort while the write callback is still deferred.
+    //
+    // 日本語
+    // 書き込みコールバックがまだ保留中に中断する。
     controller.abort();
     releaseInput?.();
 
     // The bridge drains pending writes before settling, so flush the callback.
+    //
+    // 日本語
+    // ブリッジは残りの書き込みを終えてから確定するので、保留中のコールバックを実行させる。
     stdout.flush();
     await expect(done).resolves.toEqual({ reason: 'detached' });
     expect(pty.paused).toBe(false);

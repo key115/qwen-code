@@ -89,6 +89,9 @@ export function deriveAgentViewPresentation(
   input: AgentViewPresentationInput | AgentViewSessionSnapshot,
 ): AgentViewPresentation {
   // Keep UI grouping capability-driven while the persisted state remains split.
+  //
+  // 日本語
+  // 保存する状態は分けたまま、UI では利用可能な機能に応じてグループ化する。
   const state = input.state;
   const activity = input.activity;
   const now = 'now' in input ? input.now : undefined;
@@ -117,6 +120,9 @@ export function deriveAgentViewPresentation(
     title: deriveTitle(input.rosterEntry, input.launch, activity),
     subtitle: deriveSubtitle(activity, taskState),
     // An unparseable createdAt must not surface as a ~56-year duration.
+    //
+    // 日本語
+    // createdAt を解析できない場合に、経過時間として約 56 年を表示しない。
     ageLabel: Number.isNaN(createdAt)
       ? ''
       : formatDuration(Math.max(0, toTime(now ?? new Date()) - createdAt)),
@@ -195,6 +201,11 @@ function deriveInputState(
   // The explicit structured kind a worker reported is authoritative; the
   // waitingFor text rules only infer a kind the worker did not state. A
   // soft question without a waitingFor phrase must stay answerable.
+  //
+  // 日本語
+  // ワーカーが構造化データで明示した種別を優先する。
+  // waitingFor の文言から種別を推定するのは、ワーカーが種別を指定していない場合に限る。
+  // inputKind が 'soft' の質問には、waitingFor の文言がなくても回答できるようにする。
   const inputKind = activity?.inputKind;
   if (inputKind === 'soft') {
     return 'soft_question';

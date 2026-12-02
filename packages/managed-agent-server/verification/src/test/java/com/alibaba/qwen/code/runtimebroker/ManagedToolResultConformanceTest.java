@@ -31,6 +31,11 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * segment store or Tool v3 client yet, so this test fixes the constants,
  * routes, error table and closed key sets, and recomputes every segment,
  * seal and prefix digest from the bytes the fixtures publish.
+ *
+ * managed-tool-result/1 契約（O1a）を、TypeScript モジュールも使う言語非依存のスキーマと
+ * フィクスチャに照らして検証する。Java にはまだセグメントストアも Tool v3 クライアントもない
+ * ため、定数、ルート、エラー表、許可されたキーの集合を確認し、各セグメント、シール、
+ * プレフィックスのダイジェストをフィクスチャの公開バイト列から再計算する。
  */
 class ManagedToolResultConformanceTest {
     private static final ObjectMapper JSON = new ObjectMapper();
@@ -121,6 +126,7 @@ class ManagedToolResultConformanceTest {
         }
 
         // Whole JSON nodes, so 1.0 or 2^32+1 cannot pass for 1.
+        // JSON ノード全体を比較するので、1.0 や 2^32+1 が 1 とみなされることはない。
         assertEquals(JSON.readTree("1"), fixtures.required("contractVersion"));
         assertEquals(JSON.readTree("\"managed-tool-result/1\""),
                 fixtures.required("toolResult"));
@@ -197,6 +203,7 @@ class ManagedToolResultConformanceTest {
             assertTrue(additional.isBoolean() && !additional.booleanValue(),
                     name);
             // Conditions may narrow a record, but nothing may reopen it.
+            // 条件によって記録の形式を狭めることはできるが、いったん閉じた形式を再び広げてはならない。
             Set<String> keywords = keys(definition);
             keywords.remove("allOf");
             assertEquals(Set.of("additionalProperties", "properties",

@@ -20,6 +20,7 @@ import { buildSdkCommandSnapshot } from '../../../sdkCommandCatalog.js';
 import type { ThreadInitializeSnapshot } from '../contract/threadSessionTypes.js';
 
 /** Use the same effective restrictions as execution, including unavailable policy. */
+// 利用できないときの方針も含め、実行時と同じ実効制限を使う。
 export function buildSessionPermissionPolicy(
   config: Pick<Config, 'getPermissionModeRestriction'>,
 ): PermissionPolicySnapshot {

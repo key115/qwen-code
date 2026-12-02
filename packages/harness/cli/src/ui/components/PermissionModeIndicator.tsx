@@ -39,6 +39,8 @@ interface PermissionModeIndicatorProps {
  * coreEvents does not cross process boundaries, so this poll is the only
  * cross-process sync path.
  */
+// 目標バッジが保存先を読み直す間隔。
+// 外部での削除や、同じセッションを別プロセスが再開した場合は coreEvents がプロセス境界を越えないため、この定期確認で変更を取り込む。
 const GOAL_BADGE_POLL_INTERVAL_MS = 3000;
 
 export const PermissionModeIndicator: React.FC<
@@ -47,6 +49,8 @@ export const PermissionModeIndicator: React.FC<
   const i18n = useI18nService();
   // Tolerant read (not `useConfig()`, which throws): this indicator also renders
   // in hosts that provide no Config, and every read below already defaults.
+  // Config を渡さないホストでも表示するため、設定が見つからないと例外を投げる useConfig() は使わない。
+  // 以下の各参照にはすでに既定値がある。
   const config = useContext(ConfigContext);
   const cycleHint = formatCommand(Command.CYCLE_PERMISSION_MODE);
 
@@ -59,6 +63,7 @@ export const PermissionModeIndicator: React.FC<
   let targetMode: PermissionMode;
   const yoloDisabled = config?.isYoloModeDisabled() ?? false;
   // Cycle order: dontAsk → default → acceptEdits → yolo → auto → dontAsk
+  // dontAsk、default、acceptEdits、yolo、auto の順に切り替え、最後は dontAsk に戻る。
   switch (permissionMode) {
     case 'dontAsk':
       targetMode = 'default';
@@ -88,12 +93,16 @@ export const PermissionModeIndicator: React.FC<
         });
 
   // Plan/goal state badges — shown AFTER the cycle hint, separated by |
+  // 計画と目標の状態を示すバッジは、モード切り替えのヒントの後に縦線で区切って表示する。
   const isPlanActive = config?.isPlanMode() ?? false;
   // Badge is bound to the actual goal lifecycle: an owned goal stays visible
   // (active or paused) until the user clears it or the goal completes.
   // The badge value is read from the GoalManager at render time — the truth
   // source — so a missed event can never leave a stale badge; goal events
   // only trigger a re-render.
+  // 所有する目標のバッジは、実行中でも一時停止中でも、ユーザーが解除するか目標が完了するまで表示する。
+  // 描画時に状態の管理元である GoalManager から値を読む。
+  // イベントは再描画を促すだけなので、取り逃がしたイベントの古い値に依存しない。
   const [, setIndicatorVersion] = useState(0);
 
   useEffect(() => {
@@ -116,6 +125,8 @@ export const PermissionModeIndicator: React.FC<
   // SAME session (or removed by external cleanup) emits nothing here and would
   // leave a stale badge (the goal file is the source of truth). Poll it back
   // into sync.
+  // coreEvents は同じプロセス内にしか届かない。
+  // 同じセッションを別のプロセスから更新したり、外部から目標を削除したりした場合にも古いバッジが残らないよう、状態の保存元である目標ファイルを定期的に読み直す。
   useEffect(() => {
     const timer = setInterval(() => {
       const mgr = config?.getGoalManager();
@@ -133,6 +144,8 @@ export const PermissionModeIndicator: React.FC<
   const goalBadge = goalManager?.getBadgeStatus();
   // Turn progress rendered next to the badge, e.g. "goal on 3/20". Read at
   // render time like the badge itself so it stays current as turns accrue.
+  // 「goal on 3/20」のように、バッジの横にターンの進捗を表示する。
+  // ターンが進むたびに最新値を表示できるよう、バッジと同じく描画時に読み取る。
   const badgeGoal = goalBadge ? goalManager?.getGoal() : null;
   const goalTurns = badgeGoal
     ? ` ${badgeGoal.turnsUsed}${badgeGoal.maxTurns ? `/${isUnlimitedGoalTurns(badgeGoal.maxTurns) ? 'unlimited' : badgeGoal.maxTurns}` : ''}`

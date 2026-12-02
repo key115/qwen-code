@@ -93,6 +93,8 @@ class InternalSurfaceConfigurationTest {
     void theClassifierIgnoresTheRequestContentCharset() throws Exception {
         // The router decodes the URI as UTF-8; a Content-Type charset must
         // not give the classifier a different view.
+        // ルーターは URI を UTF-8 でデコードする。Content-Type の文字セットによって分類器の解釈がそれと
+        // 異なってはならない。
         RoutingFilter filter = new RoutingFilter(properties(INTERNAL),
                 new ObjectMapper());
         MockHttpServletRequest encoded = request(

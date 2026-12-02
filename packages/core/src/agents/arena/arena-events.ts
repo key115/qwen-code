@@ -14,23 +14,26 @@ import type { AgentStatus } from '../runtime/agent-types.js';
 
 /**
  * Arena event types.
+ *
+ * 日本語
+ * Arena のイベント種別です。
  */
 export enum ArenaEventType {
-  /** Arena session started */
+  /** Arena session started （Arena セッションを開始しました。） */
   SESSION_START = 'session_start',
-  /** Informational or warning update during session lifecycle */
+  /** Informational or warning update during session lifecycle （セッションの進行中に通知する情報または警告です。） */
   SESSION_UPDATE = 'session_update',
-  /** Arena session completed */
+  /** Arena session completed （Arena セッションが完了しました。） */
   SESSION_COMPLETE = 'session_complete',
-  /** Arena session failed */
+  /** Arena session failed （Arena セッションが失敗しました。） */
   SESSION_ERROR = 'session_error',
-  /** Agent started */
+  /** Agent started （エージェントが起動しました。） */
   AGENT_START = 'agent_start',
-  /** Agent status changed */
+  /** Agent status changed （エージェントの状態が変わりました。） */
   AGENT_STATUS_CHANGE = 'agent_status_change',
-  /** Agent completed */
+  /** Agent completed （エージェントが完了しました。） */
   AGENT_COMPLETE = 'agent_complete',
-  /** Agent error */
+  /** Agent error （エージェントでエラーが発生しました。） */
   AGENT_ERROR = 'agent_error',
 }
 
@@ -46,6 +49,9 @@ export type ArenaEvent =
 
 /**
  * Event payload for session start.
+ *
+ * 日本語
+ * セッション開始イベントのデータです。
  */
 export interface ArenaSessionStartEvent {
   sessionId: string;
@@ -56,6 +62,9 @@ export interface ArenaSessionStartEvent {
 
 /**
  * Event payload for session complete.
+ *
+ * 日本語
+ * セッション完了イベントのデータです。
  */
 export interface ArenaSessionCompleteEvent {
   sessionId: string;
@@ -65,6 +74,9 @@ export interface ArenaSessionCompleteEvent {
 
 /**
  * Event payload for session error.
+ *
+ * 日本語
+ * セッションのエラーイベントのデータです。
  */
 export interface ArenaSessionErrorEvent {
   sessionId: string;
@@ -74,6 +86,9 @@ export interface ArenaSessionErrorEvent {
 
 /**
  * Event payload for agent start.
+ *
+ * 日本語
+ * エージェントの開始イベントのデータです。
  */
 export interface ArenaAgentStartEvent {
   sessionId: string;
@@ -85,6 +100,9 @@ export interface ArenaAgentStartEvent {
 
 /**
  * Event payload for agent error.
+ *
+ * 日本語
+ * エージェントのエラーイベントのデータです。
  */
 export interface ArenaAgentErrorEvent {
   sessionId: string;
@@ -95,6 +113,9 @@ export interface ArenaAgentErrorEvent {
 
 /**
  * Event payload for agent complete.
+ *
+ * 日本語
+ * エージェントの完了イベントのデータです。
  */
 export interface ArenaAgentCompleteEvent {
   sessionId: string;
@@ -105,6 +126,9 @@ export interface ArenaAgentCompleteEvent {
 
 /**
  * Event payload for agent status change.
+ *
+ * 日本語
+ * エージェントの状態変更イベントのデータです。
  */
 export interface ArenaAgentStatusChangeEvent {
   sessionId: string;
@@ -116,6 +140,9 @@ export interface ArenaAgentStatusChangeEvent {
 
 /**
  * Event payload for session update (informational or warning).
+ *
+ * 日本語
+ * セッションの更新イベントのデータです。情報または警告を含みます。
  */
 export type ArenaSessionUpdateType = 'info' | 'warning' | 'success';
 
@@ -128,6 +155,9 @@ export interface ArenaSessionUpdateEvent {
 
 /**
  * Type map for arena events.
+ *
+ * 日本語
+ * Arena イベントの型の対応表です。
  */
 export interface ArenaEventMap {
   [ArenaEventType.SESSION_START]: ArenaSessionStartEvent;
@@ -142,6 +172,9 @@ export interface ArenaEventMap {
 
 /**
  * Event emitter for Arena events.
+ *
+ * 日本語
+ * Arena イベントの送信元です。
  */
 export class ArenaEventEmitter {
   private ee = new EventEmitter();

@@ -37,6 +37,9 @@ import org.slf4j.LoggerFactory;
 /**
  * Simple implementation of SessionEventConsumers that provides basic implementations for all methods.
  *
+ *
+ * 日本語
+ * 全メソッドの基本的な動作を提供する SessionEventConsumers の実装。
  * @author skyfire
  * @version $Id: 0.0.1
  */
@@ -91,8 +94,15 @@ public class SessionEventSimpleConsumers implements SessionEventConsumers {
     /**
      * <p>consumeAssistantContent.</p>
      *
+     *
+     * 日本語
+     * <p>アシスタントの出力を処理する。</p>
      * @param session a {@link com.alibaba.qwen.code.cli.session.Session} object.
+     *
+     * {@link com.alibaba.qwen.code.cli.session.Session} オブジェクト。
      * @param assistantContent a {@link com.alibaba.qwen.code.cli.protocol.data.AssistantContent} object.
+     *
+     * {@link com.alibaba.qwen.code.cli.protocol.data.AssistantContent} オブジェクト。
      */
     protected void consumeAssistantContent(Session session, AssistantContent<?> assistantContent) {
         if (assistantContent instanceof TextAssistantContent) {
@@ -270,7 +280,12 @@ public class SessionEventSimpleConsumers implements SessionEventConsumers {
     /**
      * Gets the default event timeout.
      *
+     *
+     * 日本語
+     * イベント処理の既定のタイムアウトを取得する。
      * @return The default event timeout
+     *
+     * イベント処理の既定のタイムアウト
      */
     protected Timeout getDefaultEventTimeout() {
         return defaultEventTimeout;
@@ -279,8 +294,15 @@ public class SessionEventSimpleConsumers implements SessionEventConsumers {
     /**
      * Sets the default event timeout.
      *
+     *
+     * 日本語
+     * イベント処理の既定のタイムアウトを設定する。
      * @param defaultEventTimeout The default event timeout
+     *
+     * イベント処理の既定のタイムアウト
      * @return This instance for method chaining
+     *
+     * 続けてメソッドを呼び出せるよう、このインスタンスを返す
      */
     public SessionEventSimpleConsumers setDefaultEventTimeout(Timeout defaultEventTimeout) {
         this.defaultEventTimeout = defaultEventTimeout;
@@ -289,6 +311,9 @@ public class SessionEventSimpleConsumers implements SessionEventConsumers {
 
     /**
      * Creates a new SessionEventSimpleConsumers instance with default values.
+     *
+     * 日本語
+     * 既定値で SessionEventSimpleConsumers インスタンスを作成する。
      */
     public SessionEventSimpleConsumers() {
     }
@@ -296,8 +321,15 @@ public class SessionEventSimpleConsumers implements SessionEventConsumers {
     /**
      * Creates a new SessionEventSimpleConsumers instance with the specified parameters.
      *
+     *
+     * 日本語
+     * 指定のパラメーターで SessionEventSimpleConsumers インスタンスを作成する。
      * @param defaultEventTimeout The default event timeout
+     *
+     * イベント処理の既定のタイムアウト
      * @param assistantContentConsumers The assistant content consumers
+     *
+     * アシスタントの出力を処理するハンドラー
      */
     public SessionEventSimpleConsumers(Timeout defaultEventTimeout, AssistantContentConsumers assistantContentConsumers) {
         Validate.notNull(defaultEventTimeout, "defaultEventTimeout can't be null");
@@ -308,10 +340,16 @@ public class SessionEventSimpleConsumers implements SessionEventConsumers {
 
     /**
      * The default event timeout.
+     *
+     * 日本語
+     * イベント処理の既定のタイムアウト。
      */
     protected Timeout defaultEventTimeout = Timeout.TIMEOUT_180_SECONDS;
     /**
      * The assistant content consumers.
+     *
+     * 日本語
+     * アシスタントの出力を処理するハンドラー。
      */
     protected AssistantContentConsumers assistantContentConsumers = new AssistantContentSimpleConsumers();
     private static final Logger log = LoggerFactory.getLogger(SessionEventSimpleConsumers.class);
@@ -319,8 +357,15 @@ public class SessionEventSimpleConsumers implements SessionEventConsumers {
     /**
      * Sets the assistant content consumers.
      *
+     *
+     * 日本語
+     * アシスタントの出力を処理するハンドラーを設定する。
      * @param assistantContentConsumers The assistant content consumers
+     *
+     * アシスタントの出力を処理するハンドラー
      * @return This instance for method chaining
+     *
+     * 続けてメソッドを呼び出せるよう、このインスタンスを返す
      */
     public SessionEventSimpleConsumers setAssistantContentConsumer(AssistantContentConsumers assistantContentConsumers) {
         Validate.notNull(assistantContentConsumers, "assistantContentConsumers can't be null");
@@ -331,7 +376,12 @@ public class SessionEventSimpleConsumers implements SessionEventConsumers {
     /**
      * Gets the assistant content consumers.
      *
+     *
+     * 日本語
+     * アシスタントの出力を処理するハンドラーを取得する。
      * @return The assistant content consumers
+     *
+     * アシスタントの出力を処理するハンドラー
      */
     public AssistantContentConsumers getAssistantContentConsumers() {
         return assistantContentConsumers;

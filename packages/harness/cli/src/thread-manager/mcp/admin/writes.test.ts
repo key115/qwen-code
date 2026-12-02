@@ -21,6 +21,9 @@ import {
  * a copy of "disk" and commits only when the editor changed something, like
  * the real locked transaction.
  */
+// 設定ファイルをメモリ内で模擬する。`mutateScope` は擬似ディスクの
+// コピーを変更し、ロックを使う実際のトランザクションと同様、編集で変化が
+// あった場合にだけ確定する。
 function setup(initial: Record<string, unknown>) {
   let disk: Record<string, unknown> = { mcpServers: structuredClone(initial) };
   let writes = 0;

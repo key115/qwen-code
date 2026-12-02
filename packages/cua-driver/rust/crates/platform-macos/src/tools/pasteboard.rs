@@ -29,6 +29,7 @@ type Snapshot = Vec<Representations>;
 
 pub(super) fn general_pasteboard() -> anyhow::Result<Retained<NSPasteboard>> {
     // AppKit can return nil while the logged-in GUI session is unavailable.
+    // ログイン中の GUI セッションが利用できないと、AppKit が nil を返す場合がある。
     let board: Option<Retained<NSPasteboard>> =
         unsafe { msg_send_id![NSPasteboard::class(), generalPasteboard] };
     board.ok_or_else(|| {
@@ -155,6 +156,8 @@ extern "C" {}
 
 // AppKit's HTML importer uses WebKit and must execute on its main thread.
 // Nothing in this conversion path reads or modifies the pasteboard.
+// AppKit の HTML インポーターは WebKit を使うため、そのメインスレッドで実行する
+// 必要がある。この変換経路からペーストボードを読み取ったり変更したりすることはない。
 unsafe fn rich_representations(html: String) -> anyhow::Result<Representations> {
     let blocker = ResourceLoadBlocker::new();
     let preferences: Retained<AnyObject> = msg_send_id![class!(WebPreferences), new];
@@ -362,6 +365,8 @@ impl NativeTransaction {
         unsafe {
             // All item/type writes were checked while constructing `restored`,
             // before clearing. changeCount is the system's non-atomic ownership check.
+            // 各項目・型の書き込みはクリア前に `restored` を構築する際に
+            // 確認済み。changeCount はシステムの非アトミックな所有権確認を表す。
             self.board.clearContents();
             if !self.restored.is_empty() && !self.board.writeObjects(&self.restored) {
                 bail!("could not restore the original clipboard");
@@ -440,6 +445,8 @@ fn receive_main_call<T>(
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 // Taking the pending closure prevents a late clipboard write
                 // even if this host starts servicing its main queue later.
+                // 保留中のクロージャを取り出すことで、ホストが後からメインキューの
+                // 処理を始めても、遅れてクリップボードに書き込むことを防ぐ。
                 if work.lock().unwrap().take().is_some() {
                     bail!("clipboard_main_thread_unavailable: the main-thread host did not start the paste operation; clipboard was not modified");
                 }
@@ -448,6 +455,8 @@ fn receive_main_call<T>(
     }
     // Once work has started, keep the clipboard/mutation leases until it
     // finishes. Cleanup must not race a still-running clipboard operation.
+    // 処理開始後は終了するまでクリップボードと変更操作のリースを保持する。
+    // 後片付けが、まだ実行中のクリップボード操作と競合してはならない。
     receiver
         .recv()
         .context("pasteboard main-thread operation stopped")?

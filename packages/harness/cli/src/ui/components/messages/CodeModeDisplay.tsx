@@ -35,6 +35,7 @@ const isFailed = (status: CoreToolCallStatus) =>
   status === CoreToolCallStatus.Cancelled;
 
 // The hidden-lines label takes one of the maxLines rows.
+// 非表示の行数を示すラベルも、maxLines のうち 1 行を使う。
 const COLLAPSED_OUTPUT_LINES = TOOL_OUTPUT_COMPACT_MAX_LINES + 1;
 
 function projectChild(
@@ -45,6 +46,7 @@ function projectChild(
     toolUse: { id: child.callId, name: child.name, input: child.args },
     runtime: {
       // Historical poll receipts retain their state without running animations.
+      // 過去のポーリングの受領記録は状態を維持し、アニメーションを動かさない。
       status:
         !live && child.status === CoreToolCallStatus.Executing
           ? CoreToolCallStatus.Scheduled
@@ -61,11 +63,13 @@ function projectChild(
       .filter(Boolean)
       .join(' '),
     // Only failed calls carry an error, and it explains them better than their display.
+    // エラーを持つのは失敗した呼び出しだけで、失敗理由は通常の表示よりそのエラーの方がよく伝わる。
     resultDisplay: child.error ?? child.resultDisplay,
   };
 }
 
 /** Script child calls as compact tool rows; failures start expanded. */
+// スクリプトの子呼び出しを簡易なツール行として表示し、失敗したものは最初から展開する。
 export const CodeModeDisplayView: React.FC<CodeModeDisplayViewProps> = ({
   display,
   terminalWidth,

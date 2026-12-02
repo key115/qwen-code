@@ -61,6 +61,9 @@ vi.mock('../themes/theme-manager.js', async (importOriginal) => {
       // Stand-in for the real resolver: 'auto'/unset follow the background,
       // anything else passes through. Hysteresis is covered in
       // theme-manager.test.ts against the real implementation.
+      // 本来のリゾルバーの代わりです。
+      // 'auto' または未設定は背景に合わせ、他の設定値はそのまま返します。
+      // ヒステリシスは theme-manager.test.ts で実装本体を使って検証します。
       resolveThemeSetting: (
         setting: string | undefined,
         background: string | undefined,
@@ -211,11 +214,13 @@ describe('useTerminalTheme', () => {
     const handler = mockSubscribe.mock.calls[0][0];
 
     // The background flips to light; a pinned theme must survive it.
+    // 背景が明るい色に切り替わっても、固定テーマが維持されることを確認します。
     handler('rgb:ffff/ffff/ffff');
 
     expect(config.setTerminalBackground).toHaveBeenCalledWith('#ffffff');
     expect(themeManager.setActiveTheme).not.toHaveBeenCalled();
     // Static UI still needs a repaint for the new background.
+    // 静的な UI も新しい背景に合わせて再描画が必要です。
     expect(requestRender).toHaveBeenCalled();
     unmount();
   });

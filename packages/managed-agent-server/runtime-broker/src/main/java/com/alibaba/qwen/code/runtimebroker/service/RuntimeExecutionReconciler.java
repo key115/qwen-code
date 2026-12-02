@@ -156,6 +156,11 @@ final class RuntimeExecutionReconciler {
      * or re-claims the dispatch, and it never retries: polling belongs to
      * the caller. A record that is not {@code UNKNOWN} is answered from the
      * repository before any Session or liveness check.
+     *
+     * UNKNOWN の実行が決着したかを元の Runtime に一度だけ問い合わせ、その証拠があるときに限り記録を
+     * 確定する。それ以外の応答や失敗なら UNKNOWN のままとする。ディスパッチの実行も操作権の再取得も
+     * 行わず、ここでは再試行しない。ポーリングは呼び出し側が担う。すでに UNKNOWN 以外の記録なら、
+     * セッションや生存状態を検査する前にリポジトリから応答する。
      */
     CompletionStage<ExecutionReconciliation> reconcileExecution(
             String harnessSessionId, String runtimeSessionId,
@@ -179,6 +184,11 @@ final class RuntimeExecutionReconciler {
      * rapid polling shares the one answer instead of fanning every request
      * through to the worker (issue #13183 saw hundreds of status calls per
      * execution this way).
+     *
+     * HTTP 経由で UNKNOWN の実行を自動観測する。reconcileExecution と同様、証拠だけに基づく照会
+     * だが、直近で照会した実行は短時間再照会を抑制する。短い間隔でポーリングしてもワーカーへ要求を
+     * すべて転送せず一つの答えを共有する。issue #13183 では転送によって 1 実行当たり数百回の状態
+     * 呼び出しが発生していた。
      */
     CompletionStage<ExecutionReconciliation> observeExecution(
             String harnessSessionId, String runtimeSessionId,
@@ -223,12 +233,16 @@ final class RuntimeExecutionReconciler {
                 runtimeSessionId);
         // Process-local Sessions are keyed by Runtime Session id alone, so a
         // Session another Harness holds under the same id is not a route.
+        // プロセス内のセッションには Runtime セッション ID だけをキーにするため、同じ ID を別の Harness
+        // が保持している場合、そのセッションを通信経路には使えない。
         SessionContext context = local == null || !local.isDone()
                 || local.isCompletedExceptionally() ? null : local.join();
         if (context == null || !context.session().getHarnessSessionId()
                 .equals(harnessSessionId)) {
             // No attested route in this process yet: ask for adoption only
             // while the original generation could still answer.
+            // このプロセスにはまだ実体確認済みの経路がない。元の世代が引き続き応答できる可能性があるときに
+            // 限り、引き継ぎを求める。
             return bindingRegistry.persistedSession(harnessSessionId, runtimeSessionId)
                     .thenApply(ignored -> {
                         bindingRegistry.requireAnswerableBinding(unknown);
@@ -260,9 +274,13 @@ final class RuntimeExecutionReconciler {
         }
         // Only the binding generation the execution was dispatched to,
         // reached through this process's attested lease, may answer.
+        // 応答を受け入れるのは、このプロセスで実体を確認したリース経由で到達した、元のディスパッチ先の
+        // バインディング世代だけである。
         bindingRegistry.requireAnswerableBinding(unknown);
         // A Session keeps its binding generation for life, so a mismatch
         // means inconsistent records rather than something a retry fixes.
+        // セッションは存続期間中ずっと同じバインディング世代を保持する。不一致は記録間の矛盾を意味し、
+        // 再試行では修復できない。
         if (!unknown.getBindingId().equals(context.binding().getBindingId())
                 || unknown.getRuntimeGeneration()
                         != context.binding().getGeneration()) {
@@ -273,11 +291,15 @@ final class RuntimeExecutionReconciler {
         if (!bindingRegistry.hasBinding(context.binding().getBindingId())) {
             // Local invalidation revokes this route even if its persistent
             // fence failed. A new observation must establish recovery evidence.
+            // 永続フェンスの設定に失敗しても、ローカルで無効化すればこの経路は失効する。次の観測時には回復
+            // の証拠を改めて確立する必要がある。
             throw evidenceUnavailable();
         }
         if (!provisioner.isUsable(context.lease())) {
             // Same retirement as every other operation on a dead lease; the
             // original Runtime is gone, so no answer can come.
+            // 失効したリースに対する他のすべての操作と同様に破棄する。元の Runtime はすでに消えており、
+            // 応答は得られない。
             bindingRegistry.invalidateBinding(context.binding());
             throw evidenceUnavailable();
         }
@@ -290,6 +312,9 @@ final class RuntimeExecutionReconciler {
                 // The drain already finished but its settle did not land. That
                 // envelope is the outcome, and it needs no worker: this arm
                 // runs precisely when the original worker may be gone.
+                // ドレインはすでに終了しているが、確定の書き込みが反映されていない。そのエンベロープが結果を
+                // 表しており、ワーカーは必要ない。まさに元のワーカーがすでに消えているかもしれないときに通る
+                // 分岐である。
                 return CompletableFuture.completedFuture(absorbRuntimeStatus(unknown,
                         requireRuntimeStatus(Map.of("state", "settled", "result", durable)), takeover));
             }
@@ -299,6 +324,8 @@ final class RuntimeExecutionReconciler {
         // Adoption can re-register the binding at a different endpoint than
         // the one this Session was acquired with; that stale route must not be
         // used, so the lookup fails as runtime_reconciliation_required.
+        // 引き継ぎによって、セッション取得時とは異なるエンドポイントでバインディングが再登録される場合が
+        // ある。古い経路は使えないため、照会は runtime_reconciliation_required で失敗する。
         bindingRegistry.requireLiveBinding(context.binding());
         return lookupOnce(context, unknown, takeover, cooled, false);
     }
@@ -325,6 +352,10 @@ final class RuntimeExecutionReconciler {
         // returns or throws can leave the in-flight slot claimed, and bound
         // it so a hung transport call cannot hold the slot and every later
         // poll. Repository work afterwards relies on its own timeouts.
+        // このサービスが所有する Future につなぎ、通信層が何を返すか、何を投げるかにかかわらず、
+        // 進行中の照会枠が占有されたままにならないようにする。さらに時間制限を設け、応答しない通信が枠と
+        // すべての後続ポーリングを止めないようにする。その後のリポジトリ処理にはリポジトリ自身の
+        // タイムアウトを使う。
         CompletableFuture<Map<String, Object>> lookup =
                 new CompletableFuture<>();
         try {
@@ -353,6 +384,8 @@ final class RuntimeExecutionReconciler {
         lookup.orTimeout(operationLeaseDuration.toMillis(),
                 TimeUnit.MILLISECONDS);
         // Every caller, joined or not, maps failures in reconcileExecution.
+        // 既存の照会に参加したかどうかにかかわらず、すべての呼び出し元が reconcileExecution で失敗を変換
+        // する。
         lookup.handle((status, error) -> {
             if (takeover) {
                 requireOpen(closed);
@@ -377,6 +410,8 @@ final class RuntimeExecutionReconciler {
                 .whenComplete((reconciled, error) -> {
                     // An Error is not a lookup answer: both paths above
                     // refuse to downgrade one, so the cache must not either.
+                    // Error は照会への応答ではない。上のどちらの経路も軽い失敗に読み替えないので、キャッシュも
+                    // 同じように扱う。
                     if (cooled && (error == null
                             || !(unwrap(error) instanceof Error))) {
                         // Stamp before dropping the in-flight slot, so no
@@ -384,6 +419,9 @@ final class RuntimeExecutionReconciler {
                         // through to the worker. A failed lookup cools as
                         // UNRESOLVED: the Runtime was just unreachable, and
                         // hammering it changes nothing.
+                        // 進行中の照会枠を手放す前に時刻を記録し、その間に次の観測が入ってワーカーへ重ねて照会
+                        // することを防ぐ。照会に失敗した実行は UNRESOLVED として一時的に再照会を抑制する。
+                        // いま到達できなかった Runtime を立て続けに呼び出しても結果は変わらない。
                         observationCooldown.stamp(executionId,
                                 error == null ? reconciled
                                         : new ExecutionReconciliation(unknown,
@@ -438,6 +476,8 @@ final class RuntimeExecutionReconciler {
         Map<String, Object> result = status.result();
         // A worker's settled envelope only identifies local bytes. Only a
         // durable Broker publication or a no-start receipt can settle this lane.
+        // ワーカーが確定したエンベロープで特定できるのはローカルのバイト列だけである。
+        // この経路を確定できるのは、Broker に永続化された公開結果または未起動の受領記録だけである。
         if (drainProofLane && !externalShellNoStartAnswer(result)) {
             if (takeover) {
                 return new ExecutionReconciliation(unknown,
@@ -451,6 +491,9 @@ final class RuntimeExecutionReconciler {
             // the Runtime's fault rather than as a repository failure. A
             // not_started status is accepted only as the Runtime's own
             // terminal answer; the Broker never derives it.
+            // 書き込み前に検証し、不正な結果はリポジトリ障害ではなく Runtime 側の障害として報告する。
+            // not_started は Runtime 自身による終端応答のときだけ受け入れ、Broker が推測して生成することは
+            // ない。
             unknown.resolveUnsettled(result, clock.instant());
         } catch (IllegalArgumentException | RuntimeBrokerException exception) {
             throw invalidStatus(exception);
@@ -472,6 +515,7 @@ final class RuntimeExecutionReconciler {
                 throw conflict("runtime_execution_conflict", "Execution identity changed while reconciling");
             }
             // A racing cancel advances the version; re-read and retry.
+            // 並行するキャンセルによってバージョンが進んだため、読み直して再試行する。
             ToolExecutionRecord resolved = takeover
                     ? executionRepository.resolveUnsettled(current, result, clock.instant())
                     : executionRepository.resolveUnknown(current, result, clock.instant());
@@ -486,6 +530,7 @@ final class RuntimeExecutionReconciler {
                     unknown.getExecutionCallId());
         }
         // The record is still UNKNOWN, so the next poll can try again.
+        // 記録はまだ UNKNOWN なので、次のポーリングで再試行できる。
         throw unavailable("runtime_execution_reconcile_failed",
                 "Runtime execution changed while reconciling");
     }

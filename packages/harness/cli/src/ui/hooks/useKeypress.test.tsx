@@ -13,6 +13,7 @@ import { EventEmitter } from 'node:events';
 import type { Mock } from 'vitest';
 
 // Mock the 'ink' module to control stdin
+// 標準入力を操作できるように 'ink' モジュールをモックに差し替えます。
 vi.mock('ink', async (importOriginal) => {
   const original = await importOriginal<typeof import('ink')>();
   return {

@@ -1,4 +1,6 @@
 //! Reversible filtering for text crossing the model-facing MCP boundary.
+//!
+//! モデル向けの MCP 境界を通るテキストに対する可逆フィルター。
 
 use std::borrow::Cow;
 use std::ffi::OsStr;
@@ -73,6 +75,10 @@ const SEPARATOR_PATTERNS: &[(&str, &str)] = &[
 /// Encode filtered substrings without hiding the surrounding text. The token
 /// contains only a reserved prefix plus hexadecimal UTF-8 bytes, so it can be
 /// returned as a later tool argument and decoded without process-local state.
+///
+/// 周囲のテキストを隠さず、フィルター対象の部分文字列を符号化する。トークンに
+/// は予約済みの接頭辞と UTF-8 バイトの 16 進表記だけを含める。このため後続の
+/// ツール引数として送り返した際に、プロセス内の状態に依存せず復号できる。
 pub(crate) fn encode_text(input: &str) -> Cow<'_, str> {
     let mut output: Option<String> = None;
     let mut offset = 0;
@@ -112,6 +118,10 @@ pub(crate) fn encode_text(input: &str) -> Cow<'_, str> {
 /// Decode aliases previously produced by [`encode_text`]. Malformed tokens
 /// remain literal text. Decoding is deliberately one pass: an escaped literal
 /// token prefix must be restored as data, not interpreted a second time.
+///
+/// [`encode_text`] が生成した別名を復号する。不正な形式のトークンは
+/// テキストのまま残す。意図的に一度だけ復号し、文字列としてエスケープされた
+/// トークンの接頭辞はデータとして復元する。復元した内容は再解釈しない。
 pub(crate) fn decode_text(input: &str) -> Cow<'_, str> {
     let mut output: Option<String> = None;
     let mut copied_through = 0;
@@ -149,6 +159,9 @@ pub(crate) fn decode_text(input: &str) -> Cow<'_, str> {
 
 /// Encode every textual key and value in an MCP result. Base64 media data is
 /// opaque and must stay byte-for-byte identical.
+///
+/// MCP の結果にあるテキストのキーと値をすべて符号化する。Base64 の
+/// メディアデータは意味を解釈せず、すべてのバイトを元のまま保持する。
 pub(crate) fn encode_value(value: &mut Value) {
     transform_value(value, Direction::Encode).expect("encoding is infallible");
 }
@@ -156,6 +169,10 @@ pub(crate) fn encode_value(value: &mut Value) {
 /// Decode aliases in a tool name/argument value before schema validation and
 /// dispatch. A hostile payload can manufacture aliases that collapse two keys;
 /// reject that input instead of silently discarding one value.
+///
+/// ツール名や引数値に含まれる別名を、スキーマ検証とディスパッチの
+/// 前に復号する。細工された入力で二つのキーが同じ値に戻る場合
+/// は、値の一つを黙って失わないよう、その入力を拒否する。
 pub(crate) fn decode_value(value: &mut Value) -> Result<(), String> {
     transform_value(value, Direction::Decode)
 }

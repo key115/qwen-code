@@ -22,6 +22,10 @@ final class ManagedLegacySessionGuard {
         // locked by its primary key. Behind a tenant guard that read can
         // close a cycle with a pinned CSI Session's continuation, so a
         // deadlock victim here is named like the guard side (#13800 R1-1).
+        // 固定済みのルート、またはこのスナップショットに含まれないルートは、現在の状態を
+        // 主キーで読み取ってロックする。テナントガードの取得後にこの読み取りを行うと、
+        // CSI に固定されたセッションの継続処理と循環待ちになる場合がある。このため、ここで
+        // デッドロックの解消対象に選ばれた場合は、ガード側と同じ名前で扱う（#13800 R1-1）。
         return JdbcManagedSessionStore.namedRootDeadlock(() ->
                 Boolean.TRUE.equals(pin(jdbc, tenantId, sessionId, true)));
     }
@@ -40,7 +44,7 @@ final class ManagedLegacySessionGuard {
                 Boolean.TRUE.equals(pin(jdbc, tenantId, sessionId, true)));
     }
 
-    /** The root's pin, or null without a root. */
+    /** The root's pin, or null without a root. （ルートの固定状態を返す。ルートがなければ null。） */
     private static Boolean pin(JdbcTemplate jdbc, String tenantId, String sessionId, boolean locking) {
         return jdbc.execute((ConnectionCallback<Boolean>) connection -> {
             try (var statement = connection.prepareStatement(

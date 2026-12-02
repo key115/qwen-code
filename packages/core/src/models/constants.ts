@@ -22,6 +22,10 @@ type ContentGeneratorConfig =
  *
  * `k3-256k` shares the prefix but not the window: it serves 262,144 tokens,
  * so it is excluded here and named by its own row in the curated table.
+ *
+ * 日本語
+ * Kimi K3 世代の100万トークンのウィンドウを、提供されているすべてのモデル ID の形式で照合します。Moonshot の `kimi-k3` と `kimi-k3.1-pro`、Kimi Code の接頭辞なしの別名（`k3.1-pro`、`k3.1-pro-highspeed`）が対象です。手動管理のウィンドウ表とカタログの補正処理が同じパターンを参照するので、新しい小バージョンが出ても表の別行は不要です。
+ * `k3-256k` は接頭辞が共通ですが、262,144トークンでウィンドウが異なるため対象外にし、手動管理の表に専用の行を設けます。
  */
 export const KIMI_K3_GENERATION = /^(?:kimi-)?k3(?!-256k)/;
 
@@ -30,6 +34,9 @@ export const KIMI_K3_GENERATION = /^(?:kimi-)?k3(?!-256k)/;
  *
  * Kept in a small standalone module to avoid circular deps. The `import('...')`
  * usage is type-only and does not emit runtime imports.
+ *
+ * 日本語
+ * モデル単位の生成設定のフィールド名です。循環依存を避けるため、独立した小さなモジュールに置きます。`import('...')` は型の参照に限り、実行時のインポートを生成しません。
  */
 export const MODEL_GENERATION_CONFIG_FIELDS = [
   'samplingParams',
@@ -59,6 +66,9 @@ export const MODEL_GENERATION_CONFIG_FIELDS = [
 /**
  * Credential-related fields that are part of ContentGeneratorConfig
  * but not ModelGenerationConfig.
+ *
+ * 日本語
+ * ContentGeneratorConfig に含まれ、ModelGenerationConfig には含まれない認証情報関連フィールドです。
  */
 export const CREDENTIAL_FIELDS = [
   'model',
@@ -70,6 +80,9 @@ export const CREDENTIAL_FIELDS = [
 /**
  * All provider-sourced fields that need to be tracked for source attribution
  * and cleared when switching from provider to manual credentials.
+ *
+ * 日本語
+ * プロバイダー由来として出所を記録し、プロバイダーの認証情報から手動指定の認証情報に切り替えた際に消去するすべてのフィールドです。
  */
 export const PROVIDER_SOURCED_FIELDS = [
   ...CREDENTIAL_FIELDS,
@@ -78,6 +91,9 @@ export const PROVIDER_SOURCED_FIELDS = [
 
 /**
  * Environment variable mappings per authType.
+ *
+ * 日本語
+ * authType ごとの環境変数の対応表です。
  */
 export interface AuthEnvMapping {
   apiKey: string[];
@@ -132,6 +148,9 @@ export const DEFAULT_MODELS = {
 /**
  * Hard-coded Qwen OAuth models that are always available.
  * These cannot be overridden by user configuration.
+ *
+ * 日本語
+ * 常に利用できる Qwen OAuth モデルの固定リストです。ユーザー設定による上書きはできません。
  */
 export const QWEN_OAUTH_MODELS: ModelConfig[] = [
   {
@@ -146,6 +165,9 @@ export const QWEN_OAUTH_MODELS: ModelConfig[] = [
 /**
  * Derive allowed models from QWEN_OAUTH_MODELS for authorization.
  * This ensures single source of truth (SSOT).
+ *
+ * 日本語
+ * 認可に使用する許可モデルを QWEN_OAUTH_MODELS から取得し、定義を一か所に保ちます。
  */
 export const QWEN_OAUTH_ALLOWED_MODELS = QWEN_OAUTH_MODELS.map(
   (model) => model.id,

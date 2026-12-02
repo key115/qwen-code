@@ -34,6 +34,10 @@ interface DispatchOptions {
 
 // activity.json is re-read on every list() poll; keep the summary a
 // display-sized preview, matching the queued-prompt preview cap.
+//
+// 日本語
+// list() のポーリングのたびに activity.json を読み直す。
+// 要約は、キュー内のプロンプトのプレビューと同じ上限に収める。
 const MAX_ACTIVITY_SUMMARY_CHARS = 500;
 const MAX_ARGV_PROMPT_BYTES = 16 * 1024;
 
@@ -170,6 +174,9 @@ async function cleanupFailedDispatchCreation(
     );
   } catch {
     // Best-effort rollback only.
+    //
+    // 日本語
+    // 可能な範囲でロールバックする。
   }
 
   try {
@@ -178,6 +185,9 @@ async function cleanupFailedDispatchCreation(
     }
   } catch {
     // Best-effort rollback only.
+    //
+    // 日本語
+    // 可能な範囲でロールバックする。
   }
 
   try {
@@ -187,6 +197,9 @@ async function cleanupFailedDispatchCreation(
     });
   } catch {
     // Best-effort rollback only.
+    //
+    // 日本語
+    // 可能な範囲でロールバックする。
   }
 }
 
@@ -197,6 +210,11 @@ function buildNativeWorkerArgv(sessionId: string, prompt?: string): string[] {
     // Attached-value form: a bare token after the flag would be re-parsed
     // by yargs when the prompt starts with '-', turning e.g. '-y' into
     // flags instead of prompt text.
+    //
+    // 日本語
+    // フラグと値を連結する。プロンプトが '-' で始まるときに値を別の引数で渡すと、
+    // yargs がその引数を再解釈し、たとえば '-y' を
+    // プロンプト本文ではなくフラグとして扱ってしまう。
     ...(prompt ? [`--prompt-interactive=${prompt}`] : []),
   ]);
 }

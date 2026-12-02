@@ -22,6 +22,10 @@ import static org.assertj.core.api.Assertions.assertThat;
  * target scan reads: {@code gmt_modified} moves so the target rotates behind
  * fresher rows, {@code covered_sequence} stays put so the gap guard in
  * materializeNextBatch still freezes on a failure.
+ *
+ * H2 の MySQL モードで、対象走査が読む 2 列に対する延期時の SQL を確認する。gmt_modified
+ * を更新して対象をより新しい行の後ろに回す一方、covered_sequence は進めない。これにより、
+ * 失敗時も materializeNextBatch の欠落検査は同じ位置にとどまる。
  */
 class ManagedMaterializationDeferTest {
     @Test
@@ -66,6 +70,10 @@ class ManagedMaterializationDeferTest {
      * {@code findMaterializationTargets}' {@code ORDER BY p.gmt_modified ASC}
      * — flipping it to DESC inverts the deferral and starves the sessions
      * outside the window.
+     *
+     * 延期は、失敗が続く対象を新しい行の後ろに回し、選択範囲から外すために行う。
+     * findMaterializationTargets の ORDER BY p.gmt_modified ASC との組み合わせを確認する。DESC
+     * に変えると延期が逆に働き、範囲外のセッションがいつまでも処理されない。
      */
     @Test
     void deferralRotatesTheTargetBehindFresherRows() {
@@ -85,6 +93,8 @@ class ManagedMaterializationDeferTest {
                     "tenant", session, "qwen-code", "ACTIVE", 1L, 1L);
             // gmt_modified 1000/2000/3000, all below the fixed clock:
             // session-0 is the stalest row and heads the selection window.
+            // gmt_modified は 1000、2000、3000 ですべて固定時計より前である。最も古い session-0 が選択範囲
+            // の先頭になる。
             jdbc.update("INSERT INTO ma_event_stream"
                             + " (tenant_id, session_id, stream_kind, stream_id, last_sequence,"
                             + " covered_sequence, gmt_modified) VALUES"

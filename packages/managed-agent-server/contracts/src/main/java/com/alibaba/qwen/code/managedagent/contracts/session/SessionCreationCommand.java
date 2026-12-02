@@ -22,6 +22,15 @@ import java.util.Set;
  * that closes that misordering risk. Adding a component changes the
  * canonical constructor signature, so every construction call site must
  * be updated in the same change.
+ *
+ * 日本語
+ * Workspace に紐付く Session の作成コマンド。
+ * 以前の {@code insertWorkspaceSessionCommand} の多段オーバーロードを
+ * 置き換え、ストア API のシグネチャを 1 つに保ちながら、名前付きの構成要素として機能を追加できる。
+ *
+ * <p>呼び出し元では {@link #builder()} を優先する。正規コンストラクターの引数は位置指定で、
+ * 同じ型の引数を取り違えてもコンパイルできる。ビルダーでは各要素を名前で指定して取り違えを避ける。
+ * 構成要素を追加すると正規コンストラクターのシグネチャが変わるため、生成箇所はすべて同じ変更で更新する。
  */
 public record SessionCreationCommand(
         String tenantId, String actorId, String idempotencyKey,
@@ -40,7 +49,7 @@ public record SessionCreationCommand(
         return new Builder();
     }
 
-    /** Named construction; unset components keep the former chain's defaults. */
+    /** Named construction; unset components keep the former chain's defaults. （各要素を名前で指定して生成する。未指定の要素には従来のオーバーロードと同じ既定値を使う。） */
     public static final class Builder {
         private String tenantId;
         private String actorId;
@@ -192,6 +201,10 @@ public record SessionCreationCommand(
          * The Hosted tool profile the caller asks for. Unset means the
          * placement's default profile; the admission decides whether the
          * requested profile is negotiated, so this is a request, never a grant.
+         *
+         * 日本語
+         * 呼び出し元が希望する Hosted ツールプロファイル。未指定なら配置の既定値を使う。
+         * 実際の利用可否は受理時のネゴシエーションで決まり、ここでの指定は要求にとどまる。
          */
         public Builder requestedToolProfile(String value) {
             this.requestedToolProfile = value;

@@ -61,7 +61,7 @@ const findScrollableCandidates = (
 
     const isInside =
       mouseEvent.col >= x &&
-      mouseEvent.col < x + width + 1 && // Intentionally add one to width to include scrollbar.
+      mouseEvent.col < x + width + 1 && // Intentionally add one to width to include scrollbar.（スクロールバーを範囲に含めるため、意図的に幅に 1 を足す。）
       mouseEvent.row >= y &&
       mouseEvent.row < y + height;
 
@@ -71,6 +71,7 @@ const findScrollableCandidates = (
   }
 
   // Sort by smallest area first
+  // 面積が小さい順に並べる。
   candidates.sort((a, b) => a.area - b.area);
   return candidates;
 };
@@ -150,10 +151,13 @@ export const ScrollProvider: React.FC<{ children: React.ReactNode }> = ({
     if (!terminalCapabilityManager.isGhosttyTerminal()) {
       const timeSinceLastScroll = now - scrollMomentumRef.current.lastTime;
       // 50ms threshold to consider scrolls consecutive
+      // 連続したスクロールとみなす間隔のしきい値は 50 ミリ秒。
       if (timeSinceLastScroll < 50) {
         scrollMomentumRef.current.count += 1;
         // Accelerate up to 3x, starting after 5 consecutive scrolls.
         // Each consecutive scroll increases the multiplier by 0.1.
+        // スクロールが 5 回続いた後から加速し、以降は連続するたび倍率を 0.1 ずつ上げる。
+        // 上限は 3 倍。
         multiplier = Math.min(
           3,
           1 + Math.max(0, scrollMomentumRef.current.count - 5) * 0.1,
@@ -177,6 +181,7 @@ export const ScrollProvider: React.FC<{ children: React.ReactNode }> = ({
       const effectiveScrollTop = scrollTop + pendingDelta;
 
       // Epsilon to handle floating point inaccuracies.
+      // 浮動小数点数の誤差を吸収するための許容差。
       const canScrollUp = effectiveScrollTop > 0.001;
       const canScrollDown =
         effectiveScrollTop < scrollHeight - innerHeight - 0.001;
@@ -206,6 +211,7 @@ export const ScrollProvider: React.FC<{ children: React.ReactNode }> = ({
 
   const handleLeftPress = (mouseEvent: MouseEvent) => {
     // Check for scrollbar interaction first
+    // 先にスクロールバーに対する操作か調べる。
     for (const entry of scrollablesRef.current.values()) {
       if (!entry.ref.current || !entry.hasFocus()) {
         continue;
@@ -218,6 +224,8 @@ export const ScrollProvider: React.FC<{ children: React.ReactNode }> = ({
 
       // Check if click is on the scrollbar column (x + width)
       // The findScrollableCandidates logic implies scrollbar is at x + width.
+      // x + width の列にクリックがあるか調べる。
+      // findScrollableCandidates の計算上、スクロールバーはこの列にある。
       if (
         mouseEvent.col === x + width &&
         mouseEvent.row >= y &&
@@ -262,6 +270,7 @@ export const ScrollProvider: React.FC<{ children: React.ReactNode }> = ({
         } else {
           // Track click - Jump to position
           // Center the thumb on the mouse click
+          // トラックのクリックでその位置に移動し、つまみの中央をクリック位置に合わせる。
           const targetThumbY = Math.max(
             0,
             Math.min(maxThumbY, relativeMouseY - Math.floor(thumbHeight / 2)),
@@ -281,6 +290,7 @@ export const ScrollProvider: React.FC<{ children: React.ReactNode }> = ({
         }
 
         // Start drag (for both thumb and track clicks)
+        // つまみとトラックのどちらを押した場合もドラッグを開始する。
         dragStateRef.current = {
           active: true,
           id: entry.id,
@@ -297,11 +307,14 @@ export const ScrollProvider: React.FC<{ children: React.ReactNode }> = ({
 
     if (candidates.length > 0) {
       // The first candidate is the innermost one.
+      // 先頭の候補が最も内側にある。
       candidates[0].flashScrollbar();
       // We don't consider just flashing the scrollbar as handling the event
       // in a way that should prevent other handlers (like drag warning)
       // from checking it, although for left-press it doesn't matter much.
       // But returning false is safer.
+      // スクロールバーを一瞬表示しただけでは、ドラッグ警告など他のハンドラーによる確認を止めるほどイベントを処理したとはみなさない。
+      // 左ボタンを押した場合には大差はないが、false を返す方が安全。
       return false;
     }
     return false;
@@ -335,6 +348,7 @@ export const ScrollProvider: React.FC<{ children: React.ReactNode }> = ({
     const relativeMouseY = mouseEvent.row - y;
     // Calculate the target thumb position based on the mouse position and the offset.
     // We clamp it to the valid range [0, maxThumbY].
+    // マウスの位置とオフセットからつまみの移動先を求め、0 から maxThumbY の有効範囲に収める。
     const targetThumbY = Math.max(
       0,
       Math.min(maxThumbY, relativeMouseY - state.offset),

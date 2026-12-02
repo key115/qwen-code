@@ -47,6 +47,12 @@ export const SUBAGENT_PLAN_LIFECYCLE_TOOLS: ReadonlySet<string> = new Set([
  *   should return its plan to the caller instead of entering or exiting mode.
  * - Todo state is also parent-owned because subagents share the session's
  *   persisted Todo sidecar.
+ *
+ * 日本語
+ * チーム外のサブエージェントに公開してはいけないツールです。Agent ツールで起動する分岐も含まれます。tool_call の取り次ぎ（tools/tool-call.ts）も循環インポートなしで同じ除外を適用できるよう、agent-core からここに移しました。agent-core は coreToolScheduler を読み込み、そこから tool-call を読み込みます。
+ * AgentTool は入れ子の深さによって許可を決めます。prepareTools() は子を起動できる深さの間だけこのツールを許可し、それ以外のツールにはこの集合の判定を使います。集合を直接参照する側では、AgentTool も既定で拒否されます。
+ * Cron ツールはセッション単位で、メインセッションからだけ動かします。TaskStop と SendMessage は、親がバックグラウンドサブエージェントを管理するためのツールなので、サブエージェントへ公開せずエージェント間の干渉を防ぎます。
+ * チームの管理（team_create、team_delete）とタスクの調整（task_create、task_update、task_list）はリーダーやチームメンバーのツールです。チーム外のエージェントからこれらを使えないようにします。計画モードの開始と終了は呼び出し元のメインセッションが担当し、サブエージェントは計画を親へ返します。永続化する Todo の補助ファイルを共有するので、Todo の状態も親が管理します。
  */
 export const EXCLUDED_TOOLS_FOR_SUBAGENTS: ReadonlySet<string> = new Set([
   ToolNames.AGENT,
@@ -68,17 +74,32 @@ export const EXCLUDED_TOOLS_FOR_SUBAGENTS: ReadonlySet<string> = new Set([
   ...SUBAGENT_PLAN_LIFECYCLE_TOOLS,
   // Worktree management belongs to the parent session — a subagent must
   // never enter or exit the user's worktree state independently.
+  //
+  // 日本語
+  // ワークツリーの管理は親セッションが担当します。
+  // サブエージェントがユーザーのワークツリー状態に独自に入ったり抜けたりしてはいけません。
   ToolNames.ENTER_WORKTREE,
   ToolNames.EXIT_WORKTREE,
   // V1 session artifacts and sources are owned by the parent daemon session.
+  //
+  // 日本語
+  // V1 のセッション成果物とソースは、親のデーモンセッションが所有します。
   ToolNames.ARTIFACT,
   ToolNames.RECORD_ARTIFACT,
   ToolNames.RECORD_SOURCE,
   // FIX-8 (SEC-I1): WORKFLOW is excluded to prevent unbounded recursive
   // fan-out: a subagent spawned by Workflow that calls Workflow would create
   // O(k^n) subagents.
+  //
+  // 日本語
+  // FIX-8（SEC-I1）の対応です。ワークフローの起動が
+  // 再帰的に増え続けないよう、WORKFLOW を除外します。
+  // 入れ子が増えるとサブエージェント数は O(k^n) になります。
   ToolNames.WORKFLOW,
   // Recall state and shared memory writes belong to the parent session.
+  //
+  // 日本語
+  // 想起の状態と共有メモリへの書き込みは親セッションが管理します。
   ToolNames.SEARCH_MEMORY,
   ToolNames.MANAGE_MEMORY,
 ]);
@@ -125,6 +146,16 @@ export const EXCLUDED_TOOLS_FOR_SUBAGENTS: ReadonlySet<string> = new Set([
  * `AgentCore.willHaveSkillTool()` additionally an `<available_skills>` block in
  * the cached prompt prefix listing skills the agent cannot load; a wrong `false`
  * takes skills away from an agent that could load them.
+ *
+ * 日本語
+ * toolConfig で実行するエージェントに Skill を宣言するかどうかを判定します。
+ * AgentCore.prepareTools() が Direct モードで Skill に適用する宣言の絞り込みと同じ判断を、ToolConfig だけで行います。宣言処理自体は再実行しないので、あちらに条件を足したときはここも更新します。
+ * AgentCore.willHaveSkillTool() は <available_skills> の一覧を示すか決めるために使います。SubagentManager.createAgentHeadless() は Config に SkillManager を持たせ、同梱の資料を参照として渡すか本文へ埋め込むかを決めます。判定を共有して、一覧にあるスキルや参照先をエージェントが読み込めるかについて、#12424 のような不一致を防ぎます。
+ * ツールモードを入力にし、レジストリは参照しません。permissions.deny と excludeTools はレジストリ側の設定で、resolveBundledReferenceRoute が利用経路を決めるときに参照します。エージェントごとのポリシーだけは、そちらの処理から見えません（#12424）。
+ * CodeModeOnly では、構成に応じて exec の取り次ぎから Skill を利用できる場合もあるため、呼び出し元はツールモードを渡します。渡さないと利用できないと判断し、SkillManager が付かず config.ts の登録判定で Skill 自体も登録されません。
+ * tools.eager によって skill が遅延公開になった場合も、コードモードでの利用経路は維持します（#12898）。tool_search で検出できるため、ここで許可した参照先をたどれます（#12809）。
+ * prepareTools() と同様、名前は完全一致で照合します。SubagentManager が、ToolConfig に渡す前に設定の名前を正式なツール名へ変換します。
+ * 判定できない場合は true を返します。誤って true を返すと SubagentManager が利用できない参照を渡し、AgentCore.willHaveSkillTool() では利用できないスキルの一覧をキャッシュ対象の先頭へ追加します。誤って false を返すと、本来使えるスキルを利用できなくなります。
  */
 export function toolConfigAllowsSkill(
   toolConfig: ToolConfig | undefined,
@@ -134,6 +165,9 @@ export function toolConfigAllowsSkill(
     return false;
   }
   // No per-agent config inherits the whole registry.
+  //
+  // 日本語
+  // エージェント専用の設定がなければ、レジストリ全体を継承します。
   if (!toolConfig) {
     return true;
   }
@@ -147,9 +181,19 @@ export function toolConfigAllowsSkill(
   // Neither an explicit empty list (the documented deny-all contract) nor a
   // list holding only inline declarations inherits: both take the explicit
   // branch there, which declares no registry tool.
+  //
+  // 日本語
+  // prepareTools() と同様、ワイルドカードだけがレジストリを継承します。
+  // 明示された空のリストは仕様上すべて拒否します。インライン宣言だけのリストも
+  // レジストリを継承しません。どちらも明示指定の経路を通り、
+  // レジストリにあるツールは宣言しません。
   const inheritsRegistry = names.includes('*');
   // Under CodeModeOnly, naming `exec` inherits every code-mode-callable
   // binding (`prepareTools()`), and `skill` is one of them.
+  //
+  // 日本語
+  // CodeModeOnly の prepareTools() は、exec を指定した場合にコードモードで呼べるツールを継承します。
+  // skill もこの条件に当てはまります。
   const reachesThroughExec = codeModeOnly && names.includes(ToolNames.EXEC);
   return (
     inheritsRegistry || names.includes(ToolNames.SKILL) || reachesThroughExec
@@ -161,6 +205,9 @@ export function toolConfigAllowsSkill(
  * task_* coordination tools to do their job, but they must not be able
  * to create or destroy the team itself — only the leader can do that.
  * Plan lifecycle tools remain caller-owned for teammates too.
+ *
+ * 日本語
+ * チームメンバーから除外するツールです。send_message と task_* の調整用ツールは作業に必要ですが、チームの作成と削除はリーダーだけが行います。計画モードの開始と終了も、チームメンバーの呼び出し元が担当します。
  */
 export const EXCLUDED_TOOLS_FOR_TEAMMATES: ReadonlySet<string> = new Set([
   ToolNames.AGENT,
@@ -177,6 +224,9 @@ export const EXCLUDED_TOOLS_FOR_TEAMMATES: ReadonlySet<string> = new Set([
   ToolNames.TODO_WRITE,
   ...SUBAGENT_PLAN_LIFECYCLE_TOOLS,
   // Worktree management belongs to the parent session.
+  //
+  // 日本語
+  // ワークツリーの管理は親セッションが担当します。
   ToolNames.ENTER_WORKTREE,
   ToolNames.EXIT_WORKTREE,
   ToolNames.RECORD_SOURCE,
@@ -185,8 +235,18 @@ export const EXCLUDED_TOOLS_FOR_TEAMMATES: ReadonlySet<string> = new Set([
   // spawns, so prepareTools() would keep choosing THIS exclusion set
   // for nested agents — without WORKFLOW here, a teammate-launched
   // workflow re-arms the O(k^n) fan-out the subagent set prevents.
+  //
+  // 日本語
+  // EXCLUDED_TOOLS_FOR_SUBAGENTS と同じ再帰の防止処理です。
+  // チームメンバーの識別情報は AsyncLocalStorage を通じて
+  // 起動した各エージェントへ引き継がれます。そのため prepareTools() は入れ子でも
+  // この除外リストを選びます。WORKFLOW をここでも除外し、
+  // チームメンバーから始まる O(k^n) の並行起動を防ぎます。
   ToolNames.WORKFLOW,
   // Teammates also share the leader's memory state.
+  //
+  // 日本語
+  // チームメンバーもリーダーのメモリの状態を共有します。
   ToolNames.SEARCH_MEMORY,
   ToolNames.MANAGE_MEMORY,
 ]);
@@ -197,6 +257,9 @@ export const EXCLUDED_TOOLS_FOR_TEAMMATES: ReadonlySet<string> = new Set([
  * (with EXIT_PLAN_MODE re-admitted for plan-required teammates). Shared by
  * prepareTools (declaration-level) and the tool_call bridge
  * (resolveDeferredToolCall, invocation-level) so both enforce the same set.
+ *
+ * 日本語
+ * 現在の実行コンテキストで除外するツールです。サブエージェントには EXCLUDED_TOOLS_FOR_SUBAGENTS、チームメンバーには EXCLUDED_TOOLS_FOR_TEAMMATES を適用します。計画提出が必須のメンバーには EXIT_PLAN_MODE を許可します。prepareTools の宣言時と、tool_call の resolveDeferredToolCall による呼び出し時の両方で同じ集合を使います。
  */
 export function getExcludedToolsForCurrentContext(): ReadonlySet<string> {
   if (!isTeammate()) {
@@ -250,6 +313,10 @@ export function isSubagentLikeExecutionContext(): boolean {
  *
  * `toolAliases` is the tool's own advertised `permissionAliases`; deny lists
  * are fail-open on a lost match, so callers resolve them from the registry.
+ *
+ * 日本語
+ * toolName がエージェントごとの disallowedTools の拒否に該当するか確認します。AgentCore.prepareTools() の宣言時と同じ一致条件を matchesToolPattern に委譲します。MCP 以外の名前は完全一致で、MCP のパターンは呼び出し元が解決した別名を使って matchesMcpPattern で照合します。分岐が継承する許可リスト（tools/agent/agent.ts）でも共有し、親の宣言と呼び出し時の判定からずれないようにします。
+ * toolAliases はツール自身が公開する permissionAliases です。別名を取得できないと拒否ルールの一致を見落とすため、呼び出し元がレジストリから解決します。
  */
 export function matchesAgentToolBlocklist(
   blocklist: readonly string[] | undefined,
@@ -282,6 +349,11 @@ export function matchesAgentToolBlocklist(
  * floor: when `maxSubagentDepth` is unknown (undefined) AgentTool stays
  * excluded, as do teammate and fork contexts (spawnBlockReason reports
  * 'teammate'/'fork' for them).
+ *
+ * 日本語
+ * 実際にツールを除外するかを判定します。prepareTools() による宣言時と、tool_call の resolveDeferredToolCall による呼び出し時で共有し、判定のずれを防ぎます。
+ * prepareTools() が扱うのはエージェントのための宣言で、エージェントのコンテキストがなければ安全側に倒してツールを除きます。下の isTopLevelSession() を参照してください。取り次ぎ側は別途コンテキストを確認し、最上位のリーダーセッションに影響させません。
+ * AgentTool は深さの上限で許可を決めます。実際のエージェントのコンテキストで spawnBlockReason() がさらに一段の起動を認める場合に、除外集合に含まれていても利用できます。maxSubagentDepth が undefined で上限が分からない場合や、チームメンバーや分岐のコンテキストでは、集合の内容に従い除外します。spawnBlockReason は後者の理由を 'teammate' または 'fork' として返します。
  */
 export function isToolExcludedForCurrentContext(
   toolName: string,
@@ -302,6 +374,9 @@ export function isToolExcludedForCurrentContext(
  * The model-facing denial message for a tool refused by the exclusion set.
  * Shared by the tool_call bridge and tool_search's discovery-side filter so
  * both halves of the bridge report the same wording.
+ *
+ * 日本語
+ * 除外ルールでツールを拒否した場合に、モデルに返すメッセージです。tool_call での呼び出しと tool_search での検出が共有し、取り次ぎの両側で同じ文言を返します。
  */
 export function getExcludedToolUnavailableMessage(toolName: string): string {
   return `Tool "${toolName}" is not available to this agent.`;

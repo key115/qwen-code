@@ -11,8 +11,9 @@ import { loadSettings } from '../test-utils/resolveSettings.js';
 /// <reference types="vitest/globals" />
 
 // Mock 'os' first.
+// 最初に 'os' をモックにする。
 import { createLoadedSettings } from './settings.js';
-import * as osActual from 'node:os'; // Import for type info for the mock factory
+import * as osActual from 'node:os'; // Import for type info for the mock factory （モックファクトリーで使う型を読み込む。）
 
 vi.mock('os', async (importOriginal) => {
   const actualOs = await importOriginal<typeof osActual>();
@@ -24,16 +25,19 @@ vi.mock('os', async (importOriginal) => {
 });
 
 // Mock './settings.js' to ensure it uses the mocked 'os.homedir()' for its internal constants.
+// './settings.js' をモックに置き換え、内部の定数がモックの 'os.homedir()' を使うようにする。
 vi.mock('./settings.js', async (importActual) => {
   const originalModule = await importActual<typeof import('../test-utils/resolveSettings.js')>();
   return {
-    __esModule: true, // Ensure correct module shape
-    ...originalModule, // Re-export all original members
+    __esModule: true, // Ensure correct module shape （モジュールの構造を元の形にそろえる。）
+    ...originalModule, // Re-export all original members （元のメンバーをすべて再エクスポートする。）
     // We are relying on originalModule's USER_SETTINGS_PATH being constructed with mocked os.homedir()
+    // originalModule の USER_SETTINGS_PATH がモックの os.homedir() で組み立てられることを前提とする。
   };
 });
 
 // Mock trustedFolders
+// trustedFolders をモックにする。
 import * as trustedFolders from './trustedFolders.js';
 vi.mock('./trustedFolders.js', () => ({
   isWorkspaceTrusted: vi.fn(),
@@ -42,7 +46,8 @@ vi.mock('./trustedFolders.js', () => ({
 }));
 
 // NOW import everything else, including the (now effectively re-exported) settings.js
-import * as path from 'node:path'; // Restored for MOCK_WORKSPACE_SETTINGS_PATH
+// ここで初めて、実質的に再エクスポートした settings.js を含む残りのモジュールを読み込む。
+import * as path from 'node:path'; // Restored for MOCK_WORKSPACE_SETTINGS_PATH （MOCK_WORKSPACE_SETTINGS_PATH に使うため元に戻した。）
 import {
   describe,
   it,
@@ -53,13 +58,14 @@ import {
   type Mocked,
   type Mock,
 } from 'vitest';
-import * as fs from 'node:fs'; // fs will be mocked separately
-import stripJsonComments from 'strip-json-comments'; // Will be mocked separately
+import * as fs from 'node:fs'; // fs will be mocked separately （fs は個別にモックにする。）
+import stripJsonComments from 'strip-json-comments'; // Will be mocked separately （個別にモックにする。）
 import { isWorkspaceTrusted } from './trustedFolders.js';
 
 // These imports will get the versions from the vi.mock('./settings.js', ...) factory.
+// これらのインポートは vi.mock('./settings.js', ...) のファクトリーが返す値を受け取る。
 import {
-  USER_SETTINGS_PATH, // This IS the mocked path.
+  USER_SETTINGS_PATH, // This IS the mocked path. （これがモックで設定したパス。）
   type Settings,
   type SettingsFile,
   getDefaultsFromSchema,
@@ -85,6 +91,7 @@ import { SettingsFileSource, SettingsService } from '@qwen-code/resource';
 
 const MOCK_WORKSPACE_DIR = path.resolve(path.resolve('/mock/workspace'));
 // Use the (mocked) CONFIG_DIR for consistency
+// 他のテスト設定とそろえるため、モックの CONFIG_DIR を使う。
 const MOCK_WORKSPACE_SETTINGS_PATH = path.join(
   MOCK_WORKSPACE_DIR,
   CONFIG_DIR,
@@ -92,22 +99,27 @@ const MOCK_WORKSPACE_SETTINGS_PATH = path.join(
 );
 
 // A more flexible type for test data that allows arbitrary properties.
+// 任意のプロパティを許容する、テストデータ用の型。
 type TestSettings = Settings & { [key: string]: unknown };
 
 // Helper to normalize paths for test assertions, making them OS-agnostic
+// OS を問わず同じアサーションを使えるようパスを正規化する。
 const normalizePath = (p: string | fs.PathOrFileDescriptor) =>
   path.normalize(p.toString());
 
 // Reload Resource so its package-local persistence import uses the mock below.
+// Resource を読み込み直し、パッケージ内部の永続化処理にも以下のモックを適用する。
 vi.hoisted(() => vi.resetModules());
 
 vi.mock('fs', async (importOriginal) => {
   // Get all the functions from the real 'fs' module
+  // 実際の 'fs' モジュールの関数をすべて取得する。
   const actualFs = await importOriginal<typeof fs>();
 
   return {
-    ...actualFs, // Keep all the real functions
+    ...actualFs, // Keep all the real functions （実際の関数をすべて残す。）
     // Now, just override the ones we need for the test
+    // このテストで必要な関数だけを上書きする。
     existsSync: vi.fn(),
     readFileSync: vi.fn(),
     writeFileSync: vi.fn(),
@@ -133,10 +145,12 @@ vi.mock('@qwen-code/core', async (importOriginal) => {
   const fsMod = await import('node:fs');
 
   // Helper to resolve paths using the test's mocked environment
+  // テスト用の模擬環境でパスを解決する補助関数。
   const testResolve = (p: string | undefined) => {
     if (!p) return '';
     try {
       // Use the mocked fs.realpathSync if available, otherwise fallback
+      // モックの fs.realpathSync があれば使い、なければ代替処理を使う。
       return fsMod.realpathSync(pathMod.resolve(p));
     } catch {
       return pathMod.resolve(p);
@@ -144,10 +158,12 @@ vi.mock('@qwen-code/core', async (importOriginal) => {
   };
 
   // Create a smarter mock for isWorkspaceHomeDir
+  // 環境に応じて判定する isWorkspaceHomeDir のモックを作る。
   vi.spyOn(actual.Storage.prototype, 'isWorkspaceHomeDir').mockImplementation(
     function (this: Storage) {
       const target = testResolve(pathMod.dirname(this.getConfigDir()));
       // Pick up the mocked home directory specifically from the 'os' mock
+      // テスト用のホームディレクトリは 'os' のモックから取得する。
       const home = testResolve(os.homedir());
       return actual.normalizePath(target) === actual.normalizePath(home);
     },
@@ -189,6 +205,7 @@ vi.mock(
             if (typeof raw === 'string') rawJson = raw;
           } catch {
             // The production helper treats a missing file as an empty object.
+            // 本番の補助関数は、存在しないファイルを空のオブジェクトとして扱う。
           }
           const latest = commentJson.parse(rawJson) as unknown as Record<
             string | symbol,
@@ -236,7 +253,7 @@ describe('Settings Loading and Merging', () => {
       (jsonString: string) => jsonString,
     );
     (mockFsExistsSync as Mock).mockReturnValue(false);
-    (fs.readFileSync as Mock).mockReturnValue('{}'); // Return valid empty JSON
+    (fs.readFileSync as Mock).mockReturnValue('{}'); // Return valid empty JSON （有効な空の JSON を返す。）
     (mockFsMkdirSync as Mock).mockImplementation(() => undefined);
     vi.mocked(Core.loadInstalledPluginsFromDisk).mockReturnValue({
       version: 2,
@@ -551,6 +568,7 @@ describe('Settings Loading and Merging', () => {
       expect(settings.merged.language).toBe('flag-language');
       expect(settings.merged.ui.theme).toBe('Default');
       // Service initialization primes the user file once, but it is excluded from the projection.
+      // ユーザー設定のファイルはサービス初期化時に一度だけ読むが、このビューには含まれない。
       expect(settings.user.readOnly).toBe(true);
       expect(fs.readFileSync).not.toHaveBeenCalledWith(
         localSettingsPath,
@@ -600,6 +618,7 @@ describe('Settings Loading and Merging', () => {
 
     it('should merge all settings files with the correct precedence', () => {
       // Mock schema to test defaults application
+      // 既定値の適用を調べるため、スキーマをモックにする。
       const mockSchema = {
         ui: { type: 'object', default: {}, properties: {} },
         tools: { type: 'object', default: {}, properties: {} },
@@ -671,7 +690,7 @@ describe('Settings Loading and Merging', () => {
       const projectSettingsContent = {
         security: {
           folderTrust: {
-            enabled: false, // This should be used
+            enabled: false, // This should be used （この値が使われる想定。）
           },
         },
       };
@@ -687,7 +706,7 @@ describe('Settings Loading and Merging', () => {
       );
 
       const settings = loadSettings(MOCK_WORKSPACE_DIR);
-      expect(settings.merged.security?.folderTrust?.enabled).toBe(false); // Workspace setting should be used
+      expect(settings.merged.security?.folderTrust?.enabled).toBe(false); // Workspace setting should be used （ワークスペースの設定が使われる想定。）
     });
 
     it.each([
@@ -939,7 +958,7 @@ describe('Settings Loading and Merging', () => {
     );
 
     it('should have mcpServers as undefined if not in any settings file', () => {
-      (mockFsExistsSync as Mock).mockReturnValue(false); // No settings files exist
+      (mockFsExistsSync as Mock).mockReturnValue(false); // No settings files exist （設定ファイルはどれも存在しない。）
       (fs.readFileSync as Mock).mockReturnValue('{}');
       const settings = loadSettings(MOCK_WORKSPACE_DIR);
       expect(settings.merged.mcpServers).toEqual({});
@@ -1034,7 +1053,7 @@ describe('Settings Loading and Merging', () => {
     });
 
     it('should warn and discard settings files with JSON parsing errors', () => {
-      (mockFsExistsSync as Mock).mockReturnValue(true); // Both files "exist"
+      (mockFsExistsSync as Mock).mockReturnValue(true); // Both files "exist" （両方のファイルが存在するものとして扱う。）
       const invalidJsonContent = 'invalid json';
       const userReadError = new SyntaxError(
         "Expected ',' or '}' after property value in JSON at position 10",
@@ -1047,21 +1066,23 @@ describe('Settings Loading and Merging', () => {
         (p: fs.PathOrFileDescriptor) => {
           if (normalizePath(p) === normalizePath(USER_SETTINGS_PATH)) {
             // Simulate JSON.parse throwing for user settings
+            // ユーザー設定の JSON.parse が例外を投げた場合を模擬する。
             vi.spyOn(JSON, 'parse').mockImplementationOnce(() => {
               throw userReadError;
             });
-            return invalidJsonContent; // Content that would cause JSON.parse to throw
+            return invalidJsonContent; // Content that would cause JSON.parse to throw （JSON.parse が例外を投げる内容。）
           }
           if (
             normalizePath(p) === normalizePath(MOCK_WORKSPACE_SETTINGS_PATH)
           ) {
             // Simulate JSON.parse throwing for workspace settings
+            // ワークスペース設定の JSON.parse が例外を投げた場合を模擬する。
             vi.spyOn(JSON, 'parse').mockImplementationOnce(() => {
               throw workspaceReadError;
             });
             return invalidJsonContent;
           }
-          return '{}'; // Default for other reads
+          return '{}'; // Default for other reads （その他の読み込みで返す既定値。）
         },
       );
 
@@ -1084,7 +1105,8 @@ describe('Settings Loading and Merging', () => {
       expect(settings.isUserSettingsLoadRejected()).toBe(true);
 
       // Restore JSON.parse mock if it was spied on specifically for this test
-      vi.restoreAllMocks(); // Or more targeted restore if needed
+      // このテストのために JSON.parse を監視した場合はモックを戻す。
+      vi.restoreAllMocks(); // Or more targeted restore if needed （必要なら対象を絞って元に戻す。）
     });
 
     it('should resolve environment variables in user settings', () => {
@@ -1188,6 +1210,7 @@ describe('Settings Loading and Merging', () => {
       const settings = loadSettings(MOCK_WORKSPACE_DIR);
 
       // Check resolved values in individual scopes
+      // 各スコープで解決された値を確認する。
       expect((settings.user.settings as TestSettings)['configValue']).toBe(
         'final_value',
       );
@@ -1202,6 +1225,7 @@ describe('Settings Loading and Merging', () => {
       ).toBe('workspace_value');
 
       // Check merged values (workspace > user)
+      // マージした値を確認する（workspace が user より優先）。
       expect((settings.merged as TestSettings)['configValue']).toBe(
         'final_value',
       );
@@ -1209,7 +1233,7 @@ describe('Settings Loading and Merging', () => {
       expect((settings.merged as TestSettings)['workspaceOnly']).toBe(
         'workspace_value',
       );
-      expect(settings.merged.ui?.theme).toBe('light'); // workspace overrides user
+      expect(settings.merged.ui?.theme).toBe('light'); // workspace overrides user （workspace が user を上書きする。）
 
       delete process.env['USER_VAR'];
       delete process.env['WORKSPACE_VAR'];
@@ -1444,6 +1468,7 @@ describe('Settings Loading and Merging', () => {
       });
 
       // Force the storage check to return true for this specific test
+      // このテストに限り、ストレージの確認結果を true に固定する。
       const isWorkspaceHomeDirSpy = vi
         .spyOn(Storage.prototype, 'isWorkspaceHomeDir')
         .mockReturnValue(true);
@@ -1451,6 +1476,7 @@ describe('Settings Loading and Merging', () => {
       (mockFsExistsSync as Mock).mockImplementation(
         (p: string) =>
           // Only return true for workspace settings path to see if it gets loaded
+          // ワークスペース設定のパスだけ true を返し、実際に読み込まれるか確認する。
           p === mockWorkspaceSettingsPath ||
           p === mockSymlinkDir ||
           p === mockHomeDir,
@@ -1460,6 +1486,7 @@ describe('Settings Loading and Merging', () => {
         const settings = loadSettings(mockSymlinkDir);
 
         // Verify that even though the file exists, it was NOT loaded because realpath matched home
+        // ファイルは存在するが、realpath がホームと一致するので読み込まれないことを確かめる。
         expect(fs.readFileSync).not.toHaveBeenCalledWith(
           mockWorkspaceSettingsPath,
           'utf-8',
@@ -1736,8 +1763,8 @@ describe('Settings Loading and Merging', () => {
 
       const settings = loadSettings(MOCK_WORKSPACE_DIR);
 
-      expect(settings.merged.context?.fileName).toBe('USER.md'); // User setting
-      expect(settings.merged.ui?.theme).toBe('dark'); // User setting
+      expect(settings.merged.context?.fileName).toBe('USER.md'); // User setting （ユーザー設定）
+      expect(settings.merged.ui?.theme).toBe('dark'); // User setting （ユーザー設定）
     });
 
     it('should NOT merge workspace settings when workspace trust is undefined', () => {
@@ -1766,7 +1793,7 @@ describe('Settings Loading and Merging', () => {
 
       const settings = loadSettings(MOCK_WORKSPACE_DIR);
 
-      expect(settings.merged.context?.fileName).toBe('USER.md'); // User setting
+      expect(settings.merged.context?.fileName).toBe('USER.md'); // User setting （ユーザー設定）
     });
   });
 
@@ -1775,8 +1802,8 @@ describe('Settings Loading and Merging', () => {
       isFolderTrustEnabled = true,
       isWorkspaceTrustedValue = true as boolean | undefined,
     }) {
-      delete process.env['TEST_API_KEY']; // reset
-      delete process.env['TESTTEST']; // reset
+      delete process.env['TEST_API_KEY']; // reset （初期化）
+      delete process.env['TESTTEST']; // reset （初期化）
       const geminiEnvPath = path.resolve(
         path.join(MOCK_WORKSPACE_DIR, CONFIG_DIR, '.env'),
       );
@@ -1879,6 +1906,8 @@ describe('Settings Loading and Merging', () => {
 
     // Convenience: build an fs.existsSync + readFileSync mock pair from a
     // {pathStr -> JSON content} table.
+    // fs.existsSync と readFileSync のモックをまとめて作る。入力には
+    // {pathStr -> JSON の内容} という対応表を使う。
     function mockFilesystem(files: Record<string, unknown>) {
       const normalized: Record<string, string> = {};
       for (const [p, content] of Object.entries(files)) {
@@ -1895,6 +1924,7 @@ describe('Settings Loading and Merging', () => {
 
     afterEach(() => {
       // Reset --settings flag so other tests in this file aren't affected.
+      // このファイルの他のテストに影響しないよう、--settings フラグをリセットする。
       setFlagSettingsPath(undefined);
     });
 
@@ -2190,6 +2220,7 @@ describe('Settings Loading and Merging', () => {
       const settings = loadSettings(MOCK_WORKSPACE_DIR);
 
       // No write for flag source — it's readOnly.
+      // フラグ由来の設定は読み取り専用なので書き込まない。
       expect(mockUpdateSettings).not.toHaveBeenCalled();
       expect(settings.flag?.settings.mcpServers).toEqual({});
       expect(
@@ -2281,6 +2312,8 @@ describe('Settings Loading and Merging', () => {
 
     // Mutable filesystem: tests swap `files` to simulate an external process
     // rewriting settings on disk between the initial load and the reload.
+    // 変更可能な模擬ファイルシステム。初回読み込み後、再読み込みまでに別プロセスが
+    // ディスクを書き換えた状況を、`files` の差し替えで模擬する。
     let files: Record<string, string>;
     function setFiles(next: Record<string, unknown>) {
       files = {};
@@ -2311,6 +2344,7 @@ describe('Settings Loading and Merging', () => {
       expect(settings.merged.enabledPlugins).toEqual({ 'plugin-a': true });
 
       // External process appends a new plugin to the same file.
+      // 別のプロセスが同じファイルに新しいプラグインを追記する。
       setFiles({
         [USER_SETTINGS_PATH]: {
           enabledPlugins: { 'plugin-a': true, 'plugin-b': true },
@@ -2399,6 +2433,8 @@ describe('Settings Loading and Merging', () => {
 
       // Flag file is deleted from disk; flag scope lives only in memory and
       // must survive the re-read.
+      // フラグで指定したファイルはディスクから消えている。フラグ層はメモリー内だけにあり、
+      // 再読み込み後も維持する。
       setFiles({
         [USER_SETTINGS_PATH]: { enabledPlugins: { 'plugin-a': true } },
       });
@@ -2460,6 +2496,7 @@ describe('Settings Loading and Merging', () => {
       });
       const settings = loadSettings(MOCK_WORKSPACE_DIR);
       // Untrusted: workspace projection is empty, so ws-p is not merged.
+      // 未信頼なのでワークスペースのビューは空になり、ws-p はマージされない。
       expect(settings.merged.enabledPlugins).toEqual({ 'user-p': true });
 
       setFiles({
@@ -2471,6 +2508,7 @@ describe('Settings Loading and Merging', () => {
       settings.reload();
 
       // Still untrusted after reload: workspace stays projected-empty.
+      // 再読み込み後も未信頼なので、ワークスペースのビューは空のまま。
       expect(settings.merged.enabledPlugins).toEqual({ 'user-p': true });
     });
 
@@ -2495,6 +2533,8 @@ describe('Settings Loading and Merging', () => {
 
       // External process corrupts the file into a non-object JSON shape; under
       // PERSISTABLE_DISK_LOAD_OPTIONS this is a non-fatal warning.
+      // 別のプロセスがファイルをオブジェクト以外の JSON に書き換えた。
+      // PERSISTABLE_DISK_LOAD_OPTIONS では、処理を継続できる警告として扱う。
       setFiles({ [USER_SETTINGS_PATH]: [1, 2, 3] });
       const warnSpy = vi
         .spyOn(Core.runLogger, 'warn')
@@ -2608,6 +2648,7 @@ describe('Settings Loading and Merging', () => {
       originalArgv = [...process.argv];
       originalEnv = { ...process.env };
       // Clear relevant env vars
+      // 関係する環境変数を消去する。
       delete process.env['TEST_API_KEY'];
       delete process.env['GOOGLE_API_KEY'];
       delete process.env['GOOGLE_CLOUD_PROJECT'];
@@ -2735,6 +2776,7 @@ describe('Settings Loading and Merging', () => {
               else process.env[key] = inherited;
             }
             // Repeated settings/auth loads must not seed the env inherited by workers.
+            // 設定や認証を繰り返し読み込んでも、ワーカーに継承される環境に値を注入しない。
             loadEnvironment(createMockSettings().merged, MOCK_WORKSPACE_DIR);
             loadEnvironment(createMockSettings().merged, MOCK_WORKSPACE_DIR);
             for (const key of keys) expect(process.env[key]).toBe(inherited);
@@ -3219,6 +3261,7 @@ ${ENV_GIT_BASH_PATH}=/project/git-bash
           expect(process.env[ENV_GIT_BASH_PATH]).toBeUndefined();
 
           // Startup invokes environment loading again during auth validation.
+          // 起動処理は認証の検証中にも環境変数を再度読み込む。
           loadEnvironment(settings, MOCK_WORKSPACE_DIR);
           expect(process.env[ENV_SHELL_PREFIX]).toBeUndefined();
           expect(process.env[ENV_GIT_BASH_PATH]).toBeUndefined();
@@ -3269,6 +3312,7 @@ ${ENV_GIT_BASH_PATH}=/project/git-bash
         );
 
         // Trusted source, no sanitization
+        // 信頼済みの読み込み元なので、値を無害化しない。
         expect(process.env['FOO']).toBe('$(bar)');
       });
 
@@ -3319,6 +3363,7 @@ describe('LoadedSettings Isolation and Serializability', () => {
     vi.resetAllMocks();
 
     // Create a minimal LoadedSettings instance
+    // 最小構成の LoadedSettings インスタンスを作る。
     const emptyScope = {
       path: '',
       settings: {},
@@ -3326,9 +3371,9 @@ describe('LoadedSettings Isolation and Serializability', () => {
     } as unknown as SettingsFile;
 
     loadedSettings = createLoadedSettings(
-      { ...emptyScope }, // user
-      emptyScope, // workspace
-      emptyScope, // local
+      { ...emptyScope }, // user （ユーザー）
+      emptyScope, // workspace （ワークスペース）
+      emptyScope, // local （ローカル）
       true, // isTrusted
     );
   });
@@ -3371,6 +3416,7 @@ describe('LoadedSettings Isolation and Serializability', () => {
       )['test'] as TestData;
 
       // Verify they are equal but different references
+      // 内容は等しく、参照は異なることを確認する。
       expect(settingsValue).toEqual(complexValue);
       expect(originalValue).toEqual(complexValue);
       expect(settingsValue).not.toBe(complexValue);
@@ -3378,9 +3424,11 @@ describe('LoadedSettings Isolation and Serializability', () => {
       expect(settingsValue).not.toBe(originalValue);
 
       // Modify the in-memory setting object
+      // メモリー上の設定オブジェクトを変更する。
       settingsValue.a.b = 2;
 
       // originalSettings should NOT be affected
+      // originalSettings には影響しない。
       expect(originalValue.a.b).toBe(1);
     });
 
@@ -3392,9 +3440,11 @@ describe('LoadedSettings Isolation and Serializability', () => {
       loadedSettings.setValue(SettingScope.User, 'mcpServers', mcpServers);
 
       // Modify the original object
+      // 元のオブジェクトを変更する。
       delete (mcpServers as Record<string, unknown>)['test-server'];
 
       // The settings in LoadedSettings should still have the server
+      // LoadedSettings の設定には引き続きサーバーが存在する。
       const userSettings = loadedSettings.forScope(SettingScope.User);
       expect(
         (userSettings.settings.mcpServers as Record<string, unknown>)[
@@ -3408,6 +3458,7 @@ describe('LoadedSettings Isolation and Serializability', () => {
       ).toBeDefined();
 
       // They should also be different objects from each other
+      // これらも互いに異なるオブジェクトである必要がある。
       expect(userSettings.settings.mcpServers).not.toBe(
         userSettings.originalSettings.mcpServers,
       );

@@ -367,6 +367,8 @@ class WorkspaceStorageGuardTest {
         verify(client).resolveAction(attached, "action", "allow", 1L, "policy");
         // Positive control: the probe-only retry leaves the shared acquire
         // path's verdict untouched — a settled mount still authorizes.
+        // 正の対照。検査だけを再試行しても共有の取得経路の判定は変化せず、確定済みのマウントを引き続き
+        // 認可する。
         guard.verify(binding);
     }
 
@@ -379,6 +381,7 @@ class WorkspaceStorageGuardTest {
         guard.register("tenant", "storage", UUID.randomUUID().toString());
         // The action-response authority is derived from the real grant rows,
         // not injected.
+        // アクション応答の権限は注入せず、本物の許可行から導く。
         var execution = spy(com.alibaba.qwen.code.managedagent.VerificationFixtures.configure(new JdbcWorkspaceExecutionStore(jdbc, manager, guard)));
         var bound = new ContextBinding("tenant", "workspace", 1, "storage", "child",
                 WorkspaceExecutionProfile.CONTEXT_CONFIG_REF, 1);
@@ -435,6 +438,8 @@ class WorkspaceStorageGuardTest {
                 });
         // A revoked creation grant is operator-reversible: the refusal must
         // stay retryable so a restored grant still delivers the answer.
+        // 取り消された作成許可は運用者が戻せる。許可を戻したときに応答を配送できるよう、拒否を再試行可能
+        // に保つ必要がある。
         jdbc.update("UPDATE ma_workspace_access SET role = 'READER'"
                 + " WHERE tenant_id = 'tenant' AND workspace_id = 'workspace'");
         assertThatThrownBy(() -> connector.resolveAction("tenant", sessionId, "action", response))
@@ -443,6 +448,7 @@ class WorkspaceStorageGuardTest {
                     assertThat(error.isRetryable()).isTrue();
                 });
         // So is a registry that left ACTIVE.
+        // レジストリが ACTIVE でなくなった場合も同様である。
         jdbc.update("UPDATE ma_workspace_access SET role = 'OPERATOR'"
                 + " WHERE tenant_id = 'tenant' AND workspace_id = 'workspace'");
         jdbc.update("UPDATE ma_workspace SET state = 'DRAINING'"
@@ -454,12 +460,14 @@ class WorkspaceStorageGuardTest {
                 });
         verify(client, never()).resolveAction(any(), any(), any(), anyLong(), any());
         // Restored, the committed decision reaches the Harness.
+        // 許可を元に戻すと、コミット済みの決定が Harness に届く。
         jdbc.update("UPDATE ma_workspace SET state = 'ACTIVE'"
                 + " WHERE tenant_id = 'tenant' AND workspace_id = 'workspace'");
         connector.resolveAction("tenant", sessionId, "action", response);
         verify(client).resolveAction(attached, "action", "allow", 1L, "policy");
         // Generation drift after a re-registration stays structural: the
         // terminal exit keeps its verdict.
+        // 再登録後の世代の食い違いは引き続き構造上の問題なので、終端の分岐ではその判定を維持する。
         jdbc.update("UPDATE ma_workspace SET workspace_generation = 2"
                 + " WHERE tenant_id = 'tenant' AND workspace_id = 'workspace'");
         assertThatThrownBy(() -> connector.resolveAction("tenant", sessionId, "action", response))

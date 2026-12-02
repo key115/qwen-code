@@ -17,6 +17,8 @@ import { KeyboardDebugPanel } from '../components/KeyboardDebugPanel.js';
  *
  * Only available in development builds.
  */
+// /keyboard-debug は開発ビルド専用のデバッグコマンド（フェーズ 3、ステップ 3.4）。
+// 有効なコンテキスト、登録済みのアクションハンドラーと代替ハンドラー、および全有効コンテキストのキー割り当てをパネルに表示する。
 export const keyboardDebugCommand: SlashCommand | null = isDevelopment
   ? {
       name: 'keyboard-debug',

@@ -14,6 +14,13 @@
  * Protocol-neutral: a host translates its wire format to these methods and
  * maps `DaemonMcpError.code` to its error encoding.
  */
+// デーモンが把握する MCP サーバー、その設定、現在の状態、
+// 認可をセッションなしで管理する。プロセス共通のプールと
+// ユーザー設定を使う。サーバーに影響する変更のたびに
+// 開いている全セッションを更新し、次のツール呼び出しから
+// 新設定を使えるようにする。
+// プロトコルに依存しない。ホストが自らの通信形式をこれらのメソッドに変換し、
+// `DaemonMcpError.code` を自らのエラー形式に対応付ける。
 
 import {
   MCPOAuthTokenStorage,
@@ -83,6 +90,8 @@ import {
  * How long a call waits for the pool to connect what changed, and for open
  * sessions to follow. Past it the call returns and the work carries on.
  */
+// 変更した接続がプールと実行中のセッションに反映されるの
+// を待つ上限。過ぎれば呼び出しは戻り、裏で処理が続く。
 export const DAEMON_MCP_WAIT_MS = 10_000;
 
 export type DaemonMcpEvent = {
@@ -97,10 +106,13 @@ export interface DaemonMcpServiceDeps {
   getManagedResourcesProvider?(): Promise<ManagedResourcesProvider | undefined>;
   getSettingsService(): SettingsService;
   /** Optional fallback when the pool cannot report what it was given. */
+  // プールが受け取った内容を報告できないときに使う任意の代替値。
   startupUserServers?(): readonly McpServerRegistration[];
   /** The product's plugin manager factory, for user-level plugin servers. */
+  // ユーザースコープのプラグインサーバーに使う、製品のプラグインマネージャー生成関数。
   getPluginManagerFactory?(): PluginManagerFactory | undefined;
   /** Re-reads MCP in every open session, reporting each session's outcome. */
+  // 開いているセッションごとに MCP を再読み込みし、結果を報告する。
   refreshSessions(options: {
     readonly plugins: boolean;
     readonly serverNames?: readonly string[];
@@ -112,10 +124,13 @@ export interface DaemonMcpServiceDeps {
 }
 
 /** How the open sessions followed a change. */
+// 開いているセッションに変更がどう反映されたか。
 export interface DaemonMcpSessionSync {
   /** Each open session's refresh; empty when they did not all finish in time. */
+  // 開いている各セッションの更新結果。制限時間内に全件が終わらなければ空。
   readonly sessions: readonly ThreadMcpReloadOutcome[];
   /** False when the refresh failed or ran past the wait bound. */
+  // 更新に失敗した場合や待ち時間の上限を超えた場合は false。
   readonly sessionsSettled: boolean;
 }
 
@@ -151,6 +166,7 @@ export type DaemonMcpAuthResult =
   | McpClearAuthResult;
 
 /** One item of a `daemon.mcp.edit_servers` batch. */
+// `daemon.mcp.edit_servers` のバッチ内の１項目。
 export type DaemonMcpEditItem =
   | {
       readonly op: 'create';
@@ -219,6 +235,7 @@ export class DaemonMcpService {
     const readUserSettings = () => {
       const settingsService = deps.getSettingsService();
       // Another process may have just edited the file; do not serve a cache.
+      // 他のプロセスが直前にファイルを編集した可能性があるため、キャッシュの内容は返さない。
       settingsService.peekUserSettingsSource()?.invalidate();
       return settingsService.resolve(
         getSettingsResolveOptions(process.cwd(), ['user']),
@@ -248,6 +265,8 @@ export class DaemonMcpService {
         if (config) {
           // The server's own identity, plus the keys it may have been stored
           // under before; another server of the same name is left alone.
+          // サーバー自身の識別情報と、以前の保存先になり得るキー。
+          // 同名の別サーバーの情報は残す。
           const storage = MCPOAuthTokenStorage.forServer(serverName, config);
           if ((await storage.getCredentials(serverName)) === null) return false;
           try {
@@ -259,6 +278,8 @@ export class DaemonMcpService {
         }
         // Config already gone: everything under the name that is not a
         // plugin's (the old management target had no plugin owner).
+        // 設定が既に削除されていれば、その名前に属するうちプラグイン以外の
+        // ものが対象。以前の管理対象には所有プラグインがなかった。
         const existing = await new MCPOAuthTokenStorage()
           .getAllCredentials()
           .catch(() => new Map());
@@ -280,7 +301,7 @@ export class DaemonMcpService {
         try {
           stored = await storage.getCredentials(serverName);
         } catch {
-          return; // unreadable counts as present: never drop on a read failure
+          return; // unreadable counts as present: never drop on a read failure （読み取れない場合は存在するとみなし、読み取り失敗だけで削除しない。）
         }
         if (stored?.token.accessToken !== token.accessToken) return;
         await storage.deleteCredentials(serverName).catch(() => {});
@@ -292,6 +313,7 @@ export class DaemonMcpService {
   }
 
   // ── events ───────────────────────────────────────────────────────────────
+  // ── イベント ───────────────────────────────────────────────────────────────
 
   onEvent(listener: (event: DaemonMcpEvent) => void): () => void {
     this.eventListeners.add(listener);
@@ -308,6 +330,7 @@ export class DaemonMcpService {
   }
 
   /** Subscribes to the process-wide pool once the manager exists. */
+  // マネージャーの作成後、プロセス共通のプールを購読する。
   ensureEventSubscription(): void {
     if (this.managerUnsubscribe) return;
     const manager = this.deps.getMcpManager();
@@ -316,6 +339,7 @@ export class DaemonMcpService {
       if (event.type !== 'tools' && event.type !== 'status') return;
       const serverId = this.enterprise.serverId(key) ?? serverIdForKey(key);
       // The pool also holds session-owned servers; they have no daemon id.
+      // プールにはセッションが所有するサーバーもあり、それらにデーモン ID はない。
       if (
         !serverId.startsWith('user:') &&
         !serverId.startsWith('plugin:') &&
@@ -338,8 +362,10 @@ export class DaemonMcpService {
   }
 
   // ── queries ──────────────────────────────────────────────────────────────
+  // ── 問い合わせ ──────────────────────────────────────────────────────────────
 
   /** `cwds` is reserved for project-level servers, which are not supported yet. */
+  // `cwds` は、現時点で未対応のプロジェクト単位のサーバー用に予約している。
   async list(
     options: { readonly cwds?: readonly string[] } = {},
   ): Promise<McpServerList> {
@@ -361,6 +387,7 @@ export class DaemonMcpService {
   }
 
   /** Summary, protocol facts and current tool catalog of one server. */
+  // １つのサーバーの概要、プロトコルの情報、現在のツール一覧。
   async getServer(serverId: string): Promise<DaemonMcpServerDetail> {
     if (parseServerId(serverId)?.kind === 'enterprise') {
       const identity = await this.ensureEnterpriseRuntime();
@@ -442,6 +469,7 @@ export class DaemonMcpService {
   }
 
   // ── writes ───────────────────────────────────────────────────────────────
+  // ── 書き込み ───────────────────────────────────────────────────────────────
 
   /**
    * `daemon.mcp.edit_servers`: a single validate pass, or a batch applied in
@@ -451,6 +479,12 @@ export class DaemonMcpService {
    * and the open sessions' refresh continue in the background (callers read
    * readiness from `list_servers`).
    */
+  // `daemon.mcp.edit_servers` は検証を１回行うか、
+  // 開始時点のバージョンに対してバッチを順に適用する。
+  // 各書き込みで設定ファイルをロックし直し、直前に返されたバージョンを次に渡すため、
+  // バッチ内で競合しない。永続化したバッチを返した後も、
+  // 接続と開いているセッションの更新は裏で続く。
+  // 準備状態は `list_servers` で取得する。
   async edit(request: {
     readonly mode: 'validate' | 'apply';
     readonly expectedVersion?: string;
@@ -469,6 +503,10 @@ export class DaemonMcpService {
     // `editCoordinated` returns. Connecting and refreshing sessions must not
     // hold the write reply; their failures are logged and visible through the
     // server listing instead.
+    // `editCoordinated` から戻る時点でバッチは保存され、
+    // プールにも所有情報が送られている。接続やセッションの更新を
+    // 待って書き込みへの応答を遅らせない。後続の失敗はログに記録し、
+    // サーバーの一覧で確認できる。
     for (const task of coordinated.poolTasks ?? []) {
       void task.catch((error: unknown) => {
         runLogger.warn('[daemon-mcp] pool task failed after edit', error);
@@ -703,6 +741,7 @@ export class DaemonMcpService {
         }
         sync = this.sessionSync(false, [...changedOrdinary], {
           // These names were verified by the edit, including newly created ordinary servers.
+          // 新しく作成した通常のサーバーも含め、これらの名前は編集時に検証済み。
           targets: selection?.targets ?? [],
           assertCurrent: identity.assertCurrent,
         });
@@ -726,6 +765,9 @@ export class DaemonMcpService {
    * what was added or changed, then every open session follows (reloading its
    * plugins too when a plugin server changed).
    */
+  // ユーザー設定とユーザースコープのプラグインを読み直し、プールは追加または変更され
+  // たサーバーだけを接続する。その後、開いている各セッションが追従し、プラグインの
+  // サーバーに変更があればプラグインも再読み込みする。
   reload(options?: {
     readonly serverIds?: readonly string[];
   }): Promise<DaemonMcpReloadResult> {
@@ -832,6 +874,7 @@ export class DaemonMcpService {
   }
 
   // ── authorization ────────────────────────────────────────────────────────
+  // ── 認可 ────────────────────────────────────────────────────────
 
   async auth(request: DaemonMcpAuthRequest): Promise<DaemonMcpAuthResult> {
     const enterprise = parseServerId(request.serverId)?.kind === 'enterprise';
@@ -884,6 +927,7 @@ export class DaemonMcpService {
   }
 
   // ── internals ────────────────────────────────────────────────────────────
+  // ── 内部実装 ────────────────────────────────────────────────────────────
 
   private readonly onEnterpriseChanged = () => {
     if (this.disposed) return;
@@ -944,6 +988,7 @@ export class DaemonMcpService {
           listener({ kind: 'status', serverId: id });
         } catch {
           // An observer cannot roll back the already committed management view.
+          // オブザーバーの処理で、既に確定した管理情報を巻き戻すことはできない。
         }
       }
     }
@@ -986,6 +1031,7 @@ export class DaemonMcpService {
   }
 
   /** Refreshes every open session, waiting at most the bound. */
+  // 開いているすべてのセッションを更新し、上限まで待つ。
   private async sessionSync(
     plugins: boolean,
     serverNames?: readonly string[],

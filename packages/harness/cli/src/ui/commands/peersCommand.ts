@@ -12,6 +12,9 @@
  * approves or denies them. Held messages are otherwise unreachable: the gate
  * deliberately keeps them out of the model's context until a human decides.
  */
+// /peers はセッション間のピア通信を確認するコマンド。
+// 到達できるピアと受信判定で保留したメッセージを列挙し、承認または拒否できる。
+// 人が判断するまでは保留メッセージをモデルのコンテキストに入れないため、ここで確認する必要がある。
 
 import {
   assignPeerLabels,
@@ -71,6 +74,10 @@ const SCOPE_LABELS: Record<CrossSessionInboundScope, string> = {
  * that contradicted the peers listed directly beneath it — announcing `hold`
  * above a list of peers that would every one of them be accepted.
  */
+// 実際に適用する受信方針とその設定元を、常に１行で表示する。
+// 設計上リポジトリの設定がユーザーの設定より優先される場合があり、refuse では保留項目も残らないため、キューが空のときこそこの行が重要になる。
+// 未設定なら規則そのものを示す。
+// 仮の１件の判定を見出しに使うと、一覧のピアはすべて受け入れられるのに hold と表示することがあった。
 function describePolicy(context: CommandContext): string {
   const configured = resolveCrossSessionInbound(context.services.settings);
   if (configured) {
@@ -93,6 +100,9 @@ function describePolicy(context: CommandContext): string {
  * closed: while the gate is off nobody declares a class, so mode matching
  * cannot happen and saying otherwise would describe an unreachable outcome.
  */
+// このセッションで現在適用するモード照合の規則。
+// モードを通知するゲートが無効なら、どの送信者もモードの分類を宣言せず、照合は成立しない。
+// 実際に起こり得る判定だけを説明する。
 function describeParityRule(): string {
   const effective = describeEffectiveInboundPolicy();
 
@@ -105,6 +115,8 @@ function describeParityRule(): string {
 
   // Holds whatever this session's mode is, so it is said wherever a message
   // could otherwise be accepted — not where every message is held anyway.
+  // この条件ではセッションのモードを問わず保留になる。
+  // 通常なら受け入れる可能性がある場合にだけこの条件に言及し、すべて保留になる場合には重ねて説明しない。
   const unregistered =
     '; messages from an address that matches no registered session are held for your approval';
 
@@ -125,6 +137,8 @@ function describeParityRule(): string {
  * with several terminals open actually has: which of these rows am I, and what
  * do I tell a peer to address me as.
  */
+// 他のピアの一覧から見たこのセッションの表記。
+// ピアが使うものと同じ命名規則に従い、複数の端末を開いていても、自分の行と相手に伝える宛先が分かるようにする。
 function describeSelf(context: CommandContext): string | undefined {
   const identity = boundPeerIdentity();
   if (!identity) return undefined;
@@ -155,6 +169,11 @@ function describeSelf(context: CommandContext): string | undefined {
  * dialogs are made of. Sanitizing an address is a no-op — none of those
  * characters are legal in one — so the handle is derived from the same value.
  */
+// 保留メッセージの送信元表示。
+// ハンドルは名乗った名前でなく、送信者が応答先に指定したアドレスから得る。
+// どちらも認証済みの身元ではないが、そのハンドルが直上のピア一覧にあるかは確認できるので、結果を示す。
+// 送信者が指定した２つの文字列を端末に出す際は、エスケープ、双方向テキスト制御文字、ダイアログの罫線文字を取り除いた要約を使う。
+// それらの文字はアドレスでは元から使えず、整形してもハンドルの元の値は変わらない。
 function describeSender(
   summary: HeldMessageSummary,
   peers: readonly PeerEntry[],
@@ -201,6 +220,7 @@ async function renderOverview(context: CommandContext): Promise<void> {
     for (const entry of held) {
       // The same summary the approval dialog renders, so neither surface can
       // show the body while omitting what came with it.
+      // 承認ダイアログと同じ要約を使い、どちらの画面でも添付情報を省いて本文だけを表示しないようにする。
       const summary = summarizeHeldMessage(entry);
       lines.push(
         `  [${entry.id}] from ${describeSender(summary, peers)} · ${entry.cause} · ` +

@@ -14,6 +14,7 @@ export interface OutputStyleProviderContribution {
 }
 
 /** Flat user/project Markdown discovery; no watcher or runtime policy. */
+// ユーザーまたはプロジェクトディレクトリの直下から Markdown を探す。監視や実行時の方針は扱わない。
 export class OutputStyleProvider {
   constructor(
     private readonly directory: string,

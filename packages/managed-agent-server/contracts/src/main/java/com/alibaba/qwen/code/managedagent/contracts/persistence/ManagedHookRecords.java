@@ -8,14 +8,14 @@ import java.util.List;
 import java.util.Set;
 import java.util.function.BooleanSupplier;
 
-/** Closed Hook domain bodies; TypeScript replays the same fixtures. */
+/** Closed Hook domain bodies; TypeScript replays the same fixtures. （Hook ドメインのレコード本体に許可する形式。TypeScript でも同じフィクスチャを検証する。） */
 public final class ManagedHookRecords {
     private static final Set<String> REGISTRATION_KEYS = Set.of("registrationId",
             "catalogId", "catalogRevision", "catalogRef", "run");
     private static final Set<String> EXECUTION_KEYS = Set.of("hookExecutionId",
             "occurrenceId", "runtimeSessionId", "registrationId", "eventName", "ordinal", "hookId",
             "planRef", "inputRef", "resultRef", "onceKey", "cancelRequested", "run");
-    /** The raw Hook identities project into VARCHAR(128) columns. */
+    /** The raw Hook identities project into VARCHAR(128) columns. （生の Hook ID は VARCHAR(128) 列に格納する。） */
     private static final int MAXIMUM_HOOK_ID_LENGTH = 128;
 
     private ManagedHookRecords() {
@@ -25,6 +25,10 @@ public final class ManagedHookRecords {
      * A Hook identity projected into an indexed VARCHAR(128) column: the
      * shared id rules plus the column's length bound. MySQL counts code
      * points and H2 counts UTF-16 units, so the UTF-16 length bounds both.
+     *
+     * 日本語
+     * インデックス付き VARCHAR(128) 列に格納する Hook ID。共通の ID 規則と列の長さ制限を適用する。
+     * MySQL はコードポイント数、H2 は UTF-16 コード単位数を数えるため、UTF-16 の長さを制限すれば両方に収まる。
      */
     private static String hookId(JsonNode node, String label) {
         String value = ManagedExtensionRecords.id(node, label);

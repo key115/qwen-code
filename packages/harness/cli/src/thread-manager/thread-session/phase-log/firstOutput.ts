@@ -8,6 +8,7 @@
 import type { SDKMessage } from '@qwen-code/core';
 
 /** Main-agent visible answer text; thinking, tool calls and subagent output do not count. */
+// メインエージェントの表示用の回答テキスト。思考、ツール呼び出し、サブエージェントの出力は数えない。
 export function isFirstTextMessage(message: SDKMessage): boolean {
   if (message.type === 'stream_event') {
     if (message.parent_tool_use_id !== null) return false;

@@ -10,8 +10,11 @@ import React from 'react';
 // Hook to return state, state setter, and ref to most up-to-date value of state.
 // We need this in order to setState and reference the updated state multiple
 // times in the same function.
+// 状態、状態の setter、常に最新の状態を指す ref を返すフック。
+// 同じ関数内で setState と更新後の状態の参照を複数回行うために必要。
 export const useStateAndRef = <
   // Everything but function.
+  // 関数以外のすべての値。
   T extends object | null | undefined | number | string | boolean,
 >(
   initialValue: T,

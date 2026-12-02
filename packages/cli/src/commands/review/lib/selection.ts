@@ -39,6 +39,17 @@
 //     `buildDiffPlan` chunked, and the question here is whether the chunk
 //     boundaries still describe their input. For a UTF-8 diff the two agree;
 //     where they diverge, each is right about its own question.
+// レビューに選んだ範囲、すなわち確認率の分母を、それを求めた差分に結び付けて識別する。
+// 計画の `chunks[]` は差分ファイル内の行範囲であり、エージェントの実行後に計画を読み直して確認範囲を検査する。
+// 従来、起動時と確認時の計画を結んでいたのは計画ファイルの mtime（`runEpochMs`）だけで、プロンプト記録を区切ることはできても差分の中身は分からなかった。
+// 再取得、並行セッション、作業ツリーでの `git diff` 再実行などで差分が変われば、区画 ID は同じでも行の内容が移動し、実際に読んだ区画7とは別の区画7を確認済みとする恐れがある。
+// そこで `sourceArtifactSha256` に差分テキストのダイジェスト、`selectionSha256` に区画の境界のダイジェストを記録する。
+// 後者は総量が変わらず区画を分割し直した場合も識別する。
+// fetch-pr の `diffSha256` との違いは三つある。
+// まず、そちらを書くのは fetch-pr だけだが、変化し続ける作業ツリーに差分を置くローカルやファイル指定のレビューは capture-local や plan-diff を通るため、従来は内容を識別する値がなかった。
+// 次に、そちらを読むのは --resume で前回の結果を採用できるか決める assessResume であり、同一実行中の変化を確認範囲の検査では検出しない。
+// 最後に、diffSha256 は latin1 やバイナリに近い差分も識別するために Git の生のバイトを対象とするが、ここでは buildDiffPlan が分割したデコード済みテキストと境界の対応を確かめる。
+// UTF-8 の差分なら一致し、異なる場合もそれぞれが確かめたいものを適切に表す。
 
 import { createHash } from 'node:crypto';
 import type { DiffChunk } from './diff-plan.js';
@@ -48,14 +59,18 @@ import type { DiffChunk } from './diff-plan.js';
  * purpose: the coverage reader holds the plan as parsed JSON, not as the
  * planner's type, and the digest reads nothing else.
  */
+// 選択した区画を表す三つのフィールド。
+// 確認範囲を読む側が扱うのは計画作成側の型ではなく解析済みの JSON で、ダイジェストにも他の値は不要なので、意図的に `DiffChunk` より狭く定義する。
 export type SelectionChunk = Pick<DiffChunk, 'id' | 'startLine' | 'endLine'>;
 
 /** Bumped when a field's meaning changes, so a reader can refuse what it cannot read. */
+// フィールドの意味が変わったらバージョンを上げ、解釈できない読み取り側が拒否できるようにする。
 export const SELECTION_SCHEMA_VERSION = 'qwen.review-selection/v1';
 
 export interface SelectionIdentity {
   schemaVersion: typeof SELECTION_SCHEMA_VERSION;
   /** sha256 of the diff text the chunk line-ranges index into. */
+  // 区画の行範囲が指す差分テキストの SHA-256。
   sourceArtifactSha256: string;
   /**
    * sha256 over the canonical `[id, startLine, endLine]` triples, in id order
@@ -68,10 +83,16 @@ export interface SelectionIdentity {
    * plan's own `diffLines` without anything checking it. A field nothing
    * reads is a field that can only ever be wrong.
    */
+  // ID 順に正規化した `[id, startLine, endLine]` の組の SHA-256（`selectionDigest` 参照）。
+  // 識別情報が持つ区画一覧の情報はこれだけ。
+  // 正規形式では異なる組の一覧が同じ表現にならないため、一致すれば一覧も件数も等しく、区画数の別記録は不要。
+  // 行数も計画の `diffLines` と重複し、誰も検査しない値を増やすと不整合の原因になる。
   selectionSha256: string;
 }
 
 /** What `sha256` below writes: 64 lower-case hex digits, and nothing else. */
+// 以下の `sha256` が出力する形式。
+// 小文字の16進数64桁のみ。
 const isSha256 = (v: unknown): v is string =>
   typeof v === 'string' && /^[0-9a-f]{64}$/.test(v);
 
@@ -98,6 +119,14 @@ const sha256 = (s: string): string =>
  * golden vector in the test, and a change to it owes a new
  * `SELECTION_SCHEMA_VERSION`.
  */
+// 区画一覧のダイジェスト。
+// 対象は範囲の集合なので ID 順に並べてハッシュを取り、同じ区画の出力順だけが違う計画は一致する。
+// 境界、ID、件数を変えれば結果も変わる。
+// 手作業で区切りを付けた文字列では数値でない項目に区切りを入れて二つの区画を一つの表記にできるので、正規形式は JSON を使う。
+// 実際の入力に対して対応は一意。
+// 書き込み側は計画の整数を渡し、読み取り側の `selectionDrift` は有限な数ではない境界をハッシュ前に拒否する。
+// ID は `readPlan` が重複のない整数であることを確かめる。
+// この形式を変えると古い計画が「記録後に編集された」と扱われるため、テストに既知の入力・出力を固定し、変更するなら `SELECTION_SCHEMA_VERSION` も更新する。
 export function selectionDigest(chunks: readonly SelectionChunk[]): string {
   const canonical = JSON.stringify(
     [...chunks]
@@ -133,6 +162,13 @@ export function buildSelectionIdentity(
  * The reasons are worded for an operator, because the repair is an operator's:
  * re-capture the diff and re-plan. Nothing an agent does can fix it.
  */
+// 計画の識別情報と実物を照合した結果を説明する文字列。
+// 一致なら `null`。
+// 現段階では例外にしない。
+// この不一致は構造上起き得ると判断したもので、実運用で観測したものではなく、誤検知率が分からない。
+// すぐ強制停止にすると正しい入力でもレビューが失敗しかねないため、検出を報告して呼び出し元が開示するだけとし、判定を制限しない。
+// 強制停止にするかは実際の頻度を見て決める。
+// 修復は運用者が差分を再取得して計画を作り直す必要があり、エージェントには直せないので、メッセージも運用者向けに書く。
 export type SelectionDrift = string | null;
 
 /**
@@ -145,6 +181,10 @@ export type SelectionDrift = string | null;
  * rather than skip it silently: silently ignoring a future schema is how a
  * check stops running without anyone noticing it stopped.
  */
+// 記録済みの計画の識別情報を、現在のディスク上の差分と比較する。
+// `identity` がなければ、このフィールドを持たない古い CLI の計画かもしれず、そのたびに不具合として報告しない。
+// 値があってスキーマを認識できない場合は必ず知らせる。
+// 将来のスキーマを無視して検査自体が黙って行われなくなるのを防ぐため。
 export function selectionDrift(
   identity: unknown,
   actualDiffText: string,
@@ -163,6 +203,9 @@ export function selectionDrift(
     // write — and this string is printed to a terminal and relayed by an
     // orchestrator. `JSON.stringify` would stop a newline, not a bidi
     // override or five megabytes.
+    // 読み取った値はそのまま出力しない。
+    // 任意の内容を書ける計画の JSON が出所で、文字列は端末に表示され、オーケストレーターにも伝わる。
+    // JSON.stringify で改行はエスケープできても、双方向制御文字や5メガバイトの出力までは防げない。
     return (
       'the plan\u2019s selection identity is of a schema this build cannot ' +
       `read (it knows ${SELECTION_SCHEMA_VERSION}) — re-plan with this build`
@@ -175,6 +218,9 @@ export function selectionDrift(
     // half-written — and comparing `undefined` against the actual hash
     // reported it as "the diff file has changed", sending the operator to
     // re-capture a diff that never moved.
+    // ダイジェストが欠落、文字列以外、または SHA-256 の形式でない場合（空、途中まで、大小文字違いなど）は、このビルドで識別情報を読めないと報告する。
+    // 手編集や書き込み途中の値であり、差分の変化を示すものではない。
+    // 従来は undefined と実ハッシュを比較して、変わっていない差分を再取得するよう促していた。
     return (
       'the plan\u2019s selection identity is missing its digests or carries ' +
       'one that is not a sha256, so this ' +
@@ -186,6 +232,9 @@ export function selectionDrift(
   // worth comparing — JSON folds a missing one, `null` and `Infinity`
   // together, and a deeply nested object overflows the serialiser — so it is
   // named as what it is rather than digested.
+  // 読み取り側が渡すのは解析した区画で、この時点で確認済みなのは ID だけ。
+  // 境界が有限な数でなければ比較すべきダイジェストはない。
+  // JSON は欠落、null、Infinity を区別できず、深く入り組んだオブジェクトならシリアライズも失敗し得るため、ハッシュを取らず境界の異常をそのまま報告する。
   if (
     !actualChunks.every(
       (c) => Number.isFinite(c.startLine) && Number.isFinite(c.endLine),

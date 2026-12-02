@@ -18,6 +18,7 @@ describe('mouse utils', () => {
   describe('parseSGRMouseEvent', () => {
     it('parses a valid SGR mouse press', () => {
       // Button 0 (left), col 37, row 25, press (M)
+      // ボタン 0（左）、列 37、行 25、押下（M）。
       const input = `${ESC}[<0;37;25M`;
       const result = parseSGRMouseEvent(input);
       expect(result).not.toBeNull();
@@ -35,6 +36,7 @@ describe('mouse utils', () => {
 
     it('parses a valid SGR mouse release', () => {
       // Button 0 (left), col 37, row 25, release (m)
+      // ボタン 0（左）、列 37、行 25、解放（m）。
       const input = `${ESC}[<0;37;25m`;
       const result = parseSGRMouseEvent(input);
       expect(result).not.toBeNull();
@@ -51,6 +53,7 @@ describe('mouse utils', () => {
 
     it('parses SGR with modifiers', () => {
       // Button 0 + Shift(4) + Meta(8) + Ctrl(16) = 0 + 4 + 8 + 16 = 28
+      // ボタン 0 に Shift(4)、Meta(8)、Ctrl(16) を加えると、0 + 4 + 8 + 16 = 28。
       const input = `${ESC}[<28;10;20M`;
       const result = parseSGRMouseEvent(input);
       expect(result).not.toBeNull();
@@ -67,6 +70,7 @@ describe('mouse utils', () => {
 
     it('parses SGR move event', () => {
       // Button 0 + Move(32) = 32
+      // ボタン 0 に移動を表す 32 を加えると 32。
       const input = `${ESC}[<32;10;20M`;
       const result = parseSGRMouseEvent(input);
       expect(result).not.toBeNull();
@@ -95,6 +99,8 @@ describe('mouse utils', () => {
       // Button 0 (left) + 32 = ' ' (space)
       // Col 1 + 32 = '!'
       // Row 1 + 32 = '!'
+      // ボタン 0（左）に 32 を加えると空白。
+      // 列 1、行 1 にそれぞれ 32 を加えると、どちらも「!」。
       const input = `${ESC}[M !!`;
       const result = parseX11MouseEvent(input);
       expect(result).not.toBeNull();
@@ -142,7 +148,7 @@ describe('mouse utils', () => {
 
     it('returns false for non-mouse sequences', () => {
       expect(isIncompleteMouseSequence('a')).toBe(false);
-      expect(isIncompleteMouseSequence(`${ESC}[A`)).toBe(false); // Arrow up
+      expect(isIncompleteMouseSequence(`${ESC}[A`)).toBe(false); // Arrow up（上矢印。）
     });
 
     it('returns false for garbage that started like a mouse sequence but got too long (SGR)', () => {

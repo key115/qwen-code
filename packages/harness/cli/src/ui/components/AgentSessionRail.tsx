@@ -258,6 +258,7 @@ function truncateRailText(text: string, maxWidth: number): string {
 }
 
 // ── Row components ──
+// 各行の表示コンポーネント
 
 function LeaderRow({
   isSelected,
@@ -479,6 +480,7 @@ function WorkflowRow({
 }
 
 // ── Compact single-line ──
+// 1行に収めた簡易表示
 
 function CompactRail({
   items,
@@ -597,6 +599,7 @@ function CompactRail({
 }
 
 // ── Main component ──
+// ── メインコンポーネント ──
 
 export type AgentSessionRailSelectionMode =
   | 'sessions'
@@ -766,6 +769,10 @@ export const AgentSessionRail: React.FC<AgentSessionRailProps> = ({
    * (esc, up past the first row, typing a printable character) closes the
    * session view first.
    */
+  // サイドバーを離れるときは、開いているセッションを先に閉じる。
+  // viewAgentSession と viewWorkflowSession はタスクに retainReason を設定し、TaskRegistry.evictTerminal による除去を抑えている。
+  // フォーカスを外すだけでは、30秒の猶予を過ぎても完了行が残り、入力を始めてもメイン領域にはサブエージェントの履歴が表示され続ける。
+  // Esc、先頭行からさらに上への移動、表示可能な文字の入力のどの経路でも先にセッションを閉じる。
   const leaveRail = useCallback(() => {
     if (
       uiState.viewedAgentTaskId ||

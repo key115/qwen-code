@@ -33,6 +33,9 @@ const debugLoggerSpy = vi.hoisted(() => ({
 }));
 
 // Mock the core modules
+//
+// 日本語
+// core のモジュールをモックする。
 vi.mock('@qwen-code/qwen-code-core', async (importOriginal) => {
   const original =
     await importOriginal<typeof import('@qwen-code/qwen-code-core')>();
@@ -98,6 +101,9 @@ describe('errors', () => {
 
   beforeEach(() => {
     // Reset mocks
+    //
+    // 日本語
+    // モックをリセットする。
     vi.clearAllMocks();
     mockWriteStderrLine.mockClear();
     debugLoggerSpy.debug.mockClear();
@@ -108,16 +114,25 @@ describe('errors', () => {
     _resetExitLatchForTest();
 
     // Mock process.stderr.write
+    //
+    // 日本語
+    // process.stderr.write をモックする。
     processStderrWriteSpy = vi
       .spyOn(process.stderr, 'write')
       .mockImplementation(() => true);
 
     // Mock process.exit to throw instead of actually exiting
+    //
+    // 日本語
+    // 実際には終了せず例外を投げるように process.exit をモックする。
     processExitSpy = vi.spyOn(process, 'exit').mockImplementation((code) => {
       throw new Error(`process.exit called with code: ${code}`);
     });
 
     // Create mock config
+    //
+    // 日本語
+    // 設定のモックを作る。
     mockConfig = {
       getOutputFormat: vi.fn().mockReturnValue(OutputFormat.TEXT),
       getContentGeneratorConfig: vi.fn().mockReturnValue({ authType: 'test' }),
@@ -227,6 +242,14 @@ describe('errors', () => {
         // (the bug this fix targets) or running parseAndFormatApiError on
         // the already-formatted message (which would yield
         // "[API Error: [API Error: ...]]").
+        //
+        // 日本語
+        // 非対話実行では、実行処理自体が API エラーの整形と出力を行った後、
+        // 報告済みの目印として AlreadyReportedError を投げる。handleError は
+        // 同じエラーを伝播させ、標準エラーに 2 行目を出してはいけない。
+        // （この修正はそのバグに対処する。）整形済みのメッセージを
+        // parseAndFormatApiError に再度渡してもいけない。
+        // 渡すと "[API Error: [API Error: ...]]" が生成される。
         const reported = new AlreadyReportedError(
           '[API Error: 402 Model X is not available for billing.]',
         );
@@ -355,7 +378,7 @@ describe('errors', () => {
         errorWithStatus.status = 'TIMEOUT';
 
         await expect(handleError(errorWithStatus, mockConfig)).rejects.toThrow(
-          'process.exit called with code: 1', // string codes become 1
+          'process.exit called with code: 1', // string codes become 1（文字列のコードは 1 にする。）
         );
 
         expect(mockWriteStderrLine).toHaveBeenCalledWith(
@@ -427,6 +450,9 @@ describe('errors', () => {
           handleToolError(toolName, toolError, mockConfig);
 
           // In JSON mode, should not exit (just log to stderr when debug mode is on)
+          //
+          // 日本語
+          // JSON モードでは終了しない。デバッグモードの場合だけ標準エラーに記録する。
           expect(debugLoggerSpy.error).toHaveBeenCalledWith(
             'Error executing tool test-tool: Tool failed',
           );
@@ -437,6 +463,9 @@ describe('errors', () => {
           handleToolError(toolName, toolError, mockConfig, 'CUSTOM_TOOL_ERROR');
 
           // In JSON mode, should not exit (just log to stderr when debug mode is on)
+          //
+          // 日本語
+          // JSON モードでは終了しない。デバッグモードの場合だけ標準エラーに記録する。
           expect(debugLoggerSpy.error).toHaveBeenCalledWith(
             'Error executing tool test-tool: Tool failed',
           );
@@ -447,6 +476,9 @@ describe('errors', () => {
           handleToolError(toolName, toolError, mockConfig, 500);
 
           // In JSON mode, should not exit (just log to stderr when debug mode is on)
+          //
+          // 日本語
+          // JSON モードでは終了しない。デバッグモードの場合だけ標準エラーに記録する。
           expect(debugLoggerSpy.error).toHaveBeenCalledWith(
             'Error executing tool test-tool: Tool failed',
           );
@@ -463,6 +495,9 @@ describe('errors', () => {
           );
 
           // In JSON mode, should not exit (just log to stderr when debug mode is on)
+          //
+          // 日本語
+          // JSON モードでは終了しない。デバッグモードの場合だけ標準エラーに記録する。
           expect(debugLoggerSpy.error).toHaveBeenCalledWith(
             'Error executing tool test-tool: Display message',
           );
@@ -481,6 +516,9 @@ describe('errors', () => {
           handleToolError(toolName, toolError, mockConfig);
 
           // Should not exit in STREAM_JSON mode (just log to stderr when debug mode is on)
+          //
+          // 日本語
+          // STREAM_JSON モードでは終了しない。デバッグモードの場合だけ標準エラーに記録する。
           expect(debugLoggerSpy.error).toHaveBeenCalledWith(
             'Error executing tool test-tool: Tool failed',
           );
@@ -541,6 +579,9 @@ describe('errors', () => {
 
       it('should never exit regardless of output format', () => {
         // Test in TEXT mode
+        //
+        // 日本語
+        // TEXT モードで検証する。
         (
           mockConfig.getOutputFormat as ReturnType<typeof vi.fn>
         ).mockReturnValue(OutputFormat.TEXT);
@@ -548,6 +589,9 @@ describe('errors', () => {
         expect(processExitSpy).not.toHaveBeenCalled();
 
         // Test in JSON mode
+        //
+        // 日本語
+        // JSON モードで検証する。
         (
           mockConfig.getOutputFormat as ReturnType<typeof vi.fn>
         ).mockReturnValue(OutputFormat.JSON);
@@ -555,6 +599,9 @@ describe('errors', () => {
         expect(processExitSpy).not.toHaveBeenCalled();
 
         // Test in STREAM_JSON mode
+        //
+        // 日本語
+        // STREAM_JSON モードで検証する。
         (
           mockConfig.getOutputFormat as ReturnType<typeof vi.fn>
         ).mockReturnValue(OutputFormat.STREAM_JSON);
@@ -828,6 +875,14 @@ describe('errors', () => {
       // by permissions, unsatisfiable schema, prompt didn't instruct the
       // model). Append a contextual hint so users debugging a stuck
       // --json-schema run know where to look.
+      //
+      // 日本語
+      // 構造化出力の実行が maxSessionTurns に達したときに、単に
+      // maxSessionTurns を増やすよう促すと、原因が伝わらない場合がある。
+      // 実際には structured_output が呼ばれていないことが多い。
+      // 権限で拒否された、スキーマに適合する値を作れない、モデルへの指示がない、などが原因になる。
+      // --json-schema を指定した実行が止まったときに調べるべき箇所が分かるよう、
+      // 状況に応じたヒントを追加する。
       beforeEach(() => {
         (mockConfig as unknown as { getJsonSchema: Mock }).getJsonSchema = vi
           .fn()
@@ -974,6 +1029,12 @@ describe('errors', () => {
     // bypassing the caller's runExitCleanup → flush() chain on SIGINT, max-
     // turn, and fatal-error paths. Same family as the EPIPE/process.exit
     // bug fixed for stdout in nonInteractiveCli.
+    //
+    // 日本語
+    // 回帰テスト。以前は、これらのハンドラーが process.exit を同期的に呼び出していたため、
+    // SIGINT、ターン上限、致命的エラーの経路で、呼び出し元の runExitCleanup から
+    // flush() につながる処理が飛ばされていた。nonInteractiveCli の標準出力で修正した
+    // EPIPE と process.exit の問題と同じ種類の不具合。
     it('handleCancellationError drains registered cleanups before exit', async () => {
       const cleanupOrder: string[] = [];
       registerCleanup(() => {
@@ -1035,6 +1096,14 @@ describe('errors', () => {
       // duplicate process.exit calls + interleaved stderr writes.
       // (Text-mode handleError throws instead of exiting, so it isn't part
       // of the race — the latch lives on the exit path.)
+      //
+      // 日本語
+      // 実際の並行実行を再現する。SIGINT によって handleCancellationError が
+      // 始まる間に、ストリームの拒否が catch に届いて handleError(JSON) が実行される。
+      // 終了を一度に制限しないと、後片付けと process.exit がそれぞれ重複し、
+      // 標準エラーへの書き込みが入り交じる。
+      // TEXT モードの handleError は終了せず例外を投げるので、
+      // この競合に関与しない。一度に制限する仕組みは終了経路にある。
       (mockConfig.getOutputFormat as ReturnType<typeof vi.fn>).mockReturnValue(
         OutputFormat.JSON,
       );
@@ -1051,6 +1120,9 @@ describe('errors', () => {
       await expect(first).rejects.toThrow('process.exit called with code: 130');
 
       // The second handler is parked in the latch's unresolved promise.
+      //
+      // 日本語
+      // 2 番目のハンドラーは、終了を一度に制限する未解決の Promise で待機している。
       let secondSettled = false;
       void second.then(
         () => {
@@ -1069,6 +1141,10 @@ describe('errors', () => {
     it('handleError drains registered cleanups before re-throw (text mode)', async () => {
       // Text mode re-throws to the caller; we still want the queue drained
       // first so the unhandled-rejection path doesn't lose records.
+      //
+      // 日本語
+      // TEXT モードでは呼び出し元に例外を投げ直す。その前にキューを空にして、
+      // 未処理の拒否が起きても記録が失われないようにする。
       (mockConfig.getOutputFormat as ReturnType<typeof vi.fn>).mockReturnValue(
         OutputFormat.TEXT,
       );

@@ -167,6 +167,7 @@ describe('skills list command', () => {
       mockLoadCliConfig.mockResolvedValue(mockConfig as unknown as Config);
 
       // Default
+      // 既定値
       await handleList({ all: false });
       expect(stdoutWriteSpy).toHaveBeenCalledWith(
         expect.stringContaining('regular'),
@@ -178,6 +179,7 @@ describe('skills list command', () => {
       vi.clearAllMocks();
 
       // With all: true
+      // all: true を指定した場合
       await handleList({ all: true });
       expect(stdoutWriteSpy).toHaveBeenCalledWith(
         expect.stringContaining('regular'),

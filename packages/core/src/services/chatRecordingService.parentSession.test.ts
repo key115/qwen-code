@@ -84,6 +84,9 @@ describe('ChatRecordingService - recordParentSession', () => {
     vi.spyOn(fs, 'existsSync').mockReturnValue(false);
 
     // writeLine is async; mockResolvedValue lets the writeChain settle on flush.
+    //
+    // 日本語
+    // writeLine は非同期です。mockResolvedValue を使うと、flush 時に writeChain が完了します。
     vi.mocked(jsonl.writeLine).mockResolvedValue(undefined);
     mockLease = {
       sessionId: 'test-session-id',
@@ -187,6 +190,11 @@ describe('ChatRecordingService - recordParentSession', () => {
     // The lineage is immutable and written once. A bridge retry (the write
     // landed but its response was lost) calls this again with the SAME id — it
     // must report success without appending a duplicate parent_session record.
+    //
+    // 日本語
+    // 親セッションの情報は不変で、一度だけ書き込みます。書き込みは成功したものの
+    // 応答が失われ、ブリッジが再試行すると、同じ ID で再び呼ばれます。
+    // parent_session のレコードを重ねて追記せず、成功を返す必要があります。
     const first = await chatRecordingService.recordParentSession('parent-abc');
     const second = await chatRecordingService.recordParentSession('parent-abc');
     await chatRecordingService.flush();
@@ -194,6 +202,9 @@ describe('ChatRecordingService - recordParentSession', () => {
     expect(first).toBe(true);
     expect(second).toBe(true);
     // Only the first call ever wrote — the second short-circuited.
+    //
+    // 日本語
+    // 書き込んだのは最初の呼び出しだけで、二回目は途中で処理を終えました。
     expect(jsonl.writeLine).toHaveBeenCalledOnce();
 
     const parentRecords = vi

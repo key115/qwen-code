@@ -8,6 +8,7 @@
 import { useEffect, useReducer } from 'react';
 
 /** Updates only the displayed running batch; completed UI frames keep their end time. */
+// 表示中の実行バッチだけを更新し、完了した UI フレームでは終了時刻を保つ。
 export function useHookElapsedTime(
   startedAt: number | undefined,
   endedAt: number | undefined,

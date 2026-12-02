@@ -4,7 +4,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 
-/** A daemon permission request observed during a prompt. */
+/** A daemon permission request observed during a prompt. （プロンプトの処理中にデーモンから受け取った権限要求。） */
 public final class PermissionRequest {
     private final String requestId;
     private final Map<String, Object> toolCall;

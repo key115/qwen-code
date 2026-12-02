@@ -12,6 +12,7 @@
  *   - "Context Window": progress bar + per-category token breakdown + session stats
  *   - "Skills": per-skill frontmatter token breakdown grouped by source
  */
+// ２つのタブ。
 
 import type React from 'react';
 import { useState } from 'react';
@@ -42,6 +43,7 @@ import { useTerminalSize } from '../hooks/useTerminalSize.js';
 // ---------------------------------------------------------------------------
 // Public types (re-exported for contextCommand.tsx)
 // ---------------------------------------------------------------------------
+// contextCommand.tsx 向けに再エクスポートする公開型
 
 export interface SkillDetail {
   name: string;
@@ -52,6 +54,7 @@ export interface SkillDetail {
 // ---------------------------------------------------------------------------
 // Props
 // ---------------------------------------------------------------------------
+// プロパティ
 
 interface ContextWindowPanelProps {
   model: string;
@@ -60,6 +63,8 @@ interface ContextWindowPanelProps {
    * resolve this itself — it has no `Config` — and the core threshold helpers
    * no longer read one from a process global.
    */
+  // セッションで model に設定されたコンテキストウィンドウ。
+  // パネルは Config を持たず、コアのしきい値計算もプロセス全体の設定を参照しなくなったため、ここに渡す必要がある。
   contextWindowSize?: number;
   tokenUsage: number;
   messageCount: number;
@@ -69,6 +74,7 @@ interface ContextWindowPanelProps {
   skillDetails: SkillDetail[];
   skillFrontmatterTokens: number;
   /** Undefined until the first turn has built a prompt. */
+  // 最初のターンでプロンプトを組み立てるまでは未定義。
   promptBuild?: PromptBuildResult;
   sessionStats: SessionStatsState;
   onClose: () => void;
@@ -77,6 +83,7 @@ interface ContextWindowPanelProps {
 // ---------------------------------------------------------------------------
 // Formatting helpers
 // ---------------------------------------------------------------------------
+// 表示形式を整える補助関数
 
 function calcPct(numerator: number, denominator: number): number {
   if (denominator <= 0) return 0;
@@ -96,6 +103,7 @@ function shortPath(filePath: string): string {
 // ---------------------------------------------------------------------------
 // Sub-components
 // ---------------------------------------------------------------------------
+// 子コンポーネント
 
 function StatRow({
   label,
@@ -138,6 +146,7 @@ function SectionHeader({ title }: { title: string }): React.JSX.Element {
 // ---------------------------------------------------------------------------
 // Module-level constants
 // ---------------------------------------------------------------------------
+// モジュールレベルの定数
 
 const DOT_FILLED = '⊙';
 const DOT_EMPTY = figures.circle;
@@ -153,6 +162,7 @@ const DOT_AUTOCOMPACT = { char: DOT_BLOCKED, color: '' };
 // ---------------------------------------------------------------------------
 // Skills grouping
 // ---------------------------------------------------------------------------
+// スキルのグループ分け
 
 const SOURCE_DISPLAY_ORDER = ['Project', 'User', 'Built-in', 'Plugin'];
 
@@ -160,6 +170,8 @@ const SOURCE_DISPLAY_ORDER = ['Project', 'User', 'Built-in', 'Plugin'];
  * Group skills by source display name, returning groups in canonical order.
  * Expects `skills` to be pre-sorted by tokens desc (contextCommand guarantees this).
  */
+// スキルを提供元の表示名でまとめ、決められた順にグループを返す。
+// スキル自体は contextCommand がトークン数の多い順に並べて渡す。
 function groupSkillsBySource(
   skills: SkillDetail[],
 ): Map<string, SkillDetail[]> {
@@ -181,6 +193,7 @@ function groupSkillsBySource(
 // ---------------------------------------------------------------------------
 // Tabs
 // ---------------------------------------------------------------------------
+// タブ
 
 const TABS = [
   { key: 'context', label: 'Context Window' },
@@ -190,6 +203,7 @@ const TABS = [
 // ---------------------------------------------------------------------------
 // Main component
 // ---------------------------------------------------------------------------
+// メインコンポーネント
 
 export function ContextWindowPanel({
   model,
@@ -232,6 +246,7 @@ export function ContextWindowPanel({
       : 0;
 
   // Reserved zone derived from the same auto-compact threshold core uses.
+  // コアが自動圧縮に使うのと同じしきい値から、予約領域を算出する。
   const autoCompactBufferTokens = Math.max(
     0,
     contextWindowSize - autoCompactThreshold,
@@ -244,6 +259,7 @@ export function ContextWindowPanel({
   const freeTokens = remainingContextTokens - displayedAutoCompactBufferTokens;
 
   // Progress bar
+  // 使用量の進捗バー
   const BAR_WIDTH = 36;
   const filledCount = Math.round((usedPercent / 100) * BAR_WIDTH);
   const bar = '▓'.repeat(filledCount) + '░'.repeat(BAR_WIDTH - filledCount);
@@ -258,6 +274,8 @@ export function ContextWindowPanel({
   // tokens are already counted inside Messages (humanMessages /
   // assistantMessages), where "System tools" only covers tool-schema
   // definitions.
+  // toolRequests と toolResults のマップはコンテキスト使用量の内訳に使う。
+  // そのトークンはすでにメッセージの humanMessages と assistantMessages に含まれており、「System tools」にはツールのスキーマ定義だけを計上する。
 
   const totalMessageTokens = getModelMessageTokens(tokenStats);
 
@@ -284,11 +302,15 @@ export function ContextWindowPanel({
   // list can push the stable transcript into native scrollback; closing it
   // would then leave only the composer visible until a terminal resize.
   // Reserve rows for DialogSurface, tab chrome, and the footer.
+  // 一時的なダイアログは端末の表示領域に収める。
+  // スキル一覧が際限なく伸びると、履歴が端末のスクロールバックに押し出され、ダイアログを閉じた後も端末をリサイズするまで入力欄しか見えなくなる。
+  // DialogSurface、タブ周辺、フッターの行数を先に確保する。
   const skillsViewportHeight = Math.max(4, terminalRows - 6);
 
   // -------------------------------------------------------------------------
   // Context Window tab
   // -------------------------------------------------------------------------
+  // コンテキストウィンドウのタブ
   const contextTab = (
     <Box flexDirection="column" paddingBottom={1}>
       <Box flexDirection="column" paddingLeft={1} marginBottom={1}>
@@ -427,6 +449,7 @@ export function ContextWindowPanel({
   // -------------------------------------------------------------------------
   // Skills tab
   // -------------------------------------------------------------------------
+  // スキルタブ
   const skillsTab = (
     <Box flexDirection="column" paddingBottom={1}>
       {skillGroups.size === 0 ? (
@@ -464,6 +487,7 @@ export function ContextWindowPanel({
   // -------------------------------------------------------------------------
   // Render
   // -------------------------------------------------------------------------
+  // 描画
   return (
     <BaseTabDialog
       title="Context"

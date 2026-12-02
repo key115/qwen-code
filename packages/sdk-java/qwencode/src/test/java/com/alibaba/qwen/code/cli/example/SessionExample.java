@@ -70,6 +70,8 @@ public class SessionExample {
 
     /**
      * Example showing how to set different permission modes
+     *
+     * 権限モードを切り替える例。
      */
     public static void runPermissionModeExample(Session session) {
         try {
@@ -82,6 +84,8 @@ public class SessionExample {
 
     /**
      * Example showing how to interrupt a running prompt
+     *
+     * 実行中のプロンプトを中断する例。
      */
     public static void runInterruptExample(Session session) {
         try {
@@ -96,6 +100,7 @@ public class SessionExample {
                     logger.info("Received: {}", message);
 
                     // Interrupt the session after receiving the first message
+                    // 最初のメッセージを受信した時点でセッションを中断する。
                     try {
                         Optional<Boolean> interruptResult = session.interrupt();
                         logger.info("{}", interruptResult.map(s -> s ? "Interrupt successful" : "Interrupt error")
@@ -112,23 +117,29 @@ public class SessionExample {
 
     /**
      * Example showing how to dynamically change the AI model during a session
+     *
+     * セッション中に AI モデルを動的に切り替える例。
      */
     public static void runSetModelExample(Session session) {
         try {
             // Switch to a specific model
+            // 指定したモデルに切り替える。
             Optional<Boolean> modelChangeResult = session.setModel("qwen3-coder-flash");
             logger.info("{}", modelChangeResult.map(s -> s ? "setModel success" : "setModel error")
                     .orElse("setModel unknown"));
 
             // Use the model for a prompt
+            // このモデルでプロンプトを実行する。
             session.sendPrompt("hello world", new SessionEventSimpleConsumers());
 
             // Switch to another model
+            // 別のモデルに切り替える。
             Optional<Boolean> modelChangeResult2 = session.setModel("qwen3-coder-plus");
             logger.info("{}", modelChangeResult2.map(s -> s ? "setModel success" : "setModel error")
                     .orElse("setModel unknown"));
 
             // Use the new model for another prompt
+            // 新しいモデルで別のプロンプトを実行する。
             session.sendPrompt("list files in the current directory", new SessionEventSimpleConsumers());
         } catch (Exception e) {
             logger.error("An error occurred while changing model or sending prompt", e);
@@ -137,23 +148,29 @@ public class SessionExample {
 
     /**
      * Example showing how to dynamically change permission mode during a session
+     *
+     * セッション中に権限モードを動的に切り替える例。
      */
     public static void runSetPermissionModeExample(Session session) {
         try {
             // Switch to a permissive mode
+            // 制限の少ない権限モードに切り替える。
             Optional<Boolean> permissionChangeResult = session.setPermissionMode(PermissionMode.YOLO);
             logger.info("{}", permissionChangeResult.map(s -> s ? "setPermissionMode success" : "setPermissionMode error")
                     .orElse("setPermissionMode unknown"));
 
             // Use the session with the new permission mode
+            // 新しい権限モードでセッションを利用する。
             session.sendPrompt("in the dir src/test/temp/, create file empty file test.touch", new SessionEventSimpleConsumers());
 
             // Switch to another permission mode
+            // 別の権限モードに切り替える。
             Optional<Boolean> permissionChangeResult2 = session.setPermissionMode(PermissionMode.PLAN);
             logger.info("{}", permissionChangeResult2.map(s -> s ? "setPermissionMode success" : "setPermissionMode error")
                     .orElse("setPermissionMode unknown"));
 
             // Use the session with the new permission mode
+            // 新しい権限モードでセッションを利用する。
             session.sendPrompt("rename test.touch to test_rename.touch", new SessionEventSimpleConsumers());
         } catch (Exception e) {
             logger.error("An error occurred while changing permission mode or sending prompt", e);

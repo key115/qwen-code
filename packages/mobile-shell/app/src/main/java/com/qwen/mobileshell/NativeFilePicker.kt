@@ -66,6 +66,7 @@ internal class NativeFilePicker(
         val request = pending
         pending = null
         // The OS result still belongs to this request, even after its callback is cancelled.
+        // コールバックを取り消した後も、OS から返る結果は元のリクエストに属する。
         request?.callback?.onReceiveValue(null)
     }
 

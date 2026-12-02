@@ -15,6 +15,10 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * The D8c-1 compile: accepted shapes map to the approval mode and tool
  * profile a Session pins; every other shape refuses admission with
  * {@code 409 agent_definition_unsupported} and names its field.
+ *
+ * D8c-1 のコンパイル。対応する形式をセッションに固定する承認モードとツールプロファイルに
+ * 対応付ける。そのほかの形式はすべて、該当するフィールドを示して 409
+ * agent_definition_unsupported で受付を拒否する。
  */
 class AgentDefinitionCompilerTest {
     private static final List<String> FILES_ONLY = List.of(

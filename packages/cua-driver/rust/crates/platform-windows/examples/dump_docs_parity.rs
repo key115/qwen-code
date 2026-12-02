@@ -1,4 +1,6 @@
 //! Parity check for `cua-driver dump-docs`.
+//!
+//! `cua-driver dump-docs` の動作を参照実装と照合する。
 
 use std::process::Command;
 
@@ -12,6 +14,7 @@ fn main() {
         .join("target/debug/qwen-cua-driver.exe");
 
     // 1. Default: --type=all → {cli, mcp}.
+    // 1. 既定の --type=all は {cli, mcp} を返す。
     let out = Command::new(&exe).arg("dump-docs").output().expect("run");
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -27,6 +30,7 @@ fn main() {
     println!("dump-docs (default) OK — {} tools", tools.len());
 
     // 2. --type=mcp → just {version, tools: [...]}.
+    // 2. --type=mcp は {version, tools: [...]} だけを返す。
     let out2 = Command::new(&exe)
         .args(["dump-docs", "--type", "mcp"])
         .output()
@@ -48,6 +52,7 @@ fn main() {
     println!("dump-docs --type=mcp OK");
 
     // 3. --type=cli → CLI section only (stub on Rust).
+    // 3. --type=cli は CLI のセクションだけを返す。Rust 版ではスタブ。
     let out3 = Command::new(&exe)
         .args(["dump-docs", "--type", "cli"])
         .output()
@@ -65,6 +70,7 @@ fn main() {
     println!("dump-docs --type=cli OK");
 
     // 4. --pretty: should have multi-line output.
+    // 4. --pretty は複数行に整形して出力する。
     let out4 = Command::new(&exe)
         .args(["dump-docs", "--pretty"])
         .output()

@@ -22,24 +22,27 @@ public final class ManagedSessionStoreModels {
     public static final int MAX_INLINE_RESOURCE_BASE64_CHARS = ((MAX_MODEL_REQUEST_BYTES + 2) / 3) * 4;
     public static final int MAX_INLINE_TRANSACTION_BYTES = 40 * 1024 * 1024;
     /** The agent-instructions bound the publisher and both verifiers
+     *
+     * 日本語
+     * エージェント指示の上限。受理、公開、検証、復旧時の読み取りで、公開元と 2 つの検証処理が同じ値を使う必要がある。
      * must agree on (admission, publish, verify, recovery read). */
     public static final int MAX_AGENT_INSTRUCTIONS_BYTES = 64 * 1024;
     public static final int MAX_AGENT_SKILLS_BYTES = 2 * 1024 * 1024;
     public static final int MAX_RESOURCES_PER_TRANSACTION = 1024;
     public static final int MAX_TRANSACTION_BYTES = 8 * 1024 * 1024;
     public static final int MAX_TRANSACTION_EVENTS = 256;
-    /** The deepest record line the Session authority's reader accepts. */
+    /** The deepest record line the Session authority's reader accepts. （Session の正式な読み取り処理がレコード 1 行に許す最大のネストの深さ。） */
     public static final int MAX_JSON_DEPTH = 64;
-    /** The largest record line the authority's reader parses. */
+    /** The largest record line the authority's reader parses. （正式な読み取り処理が解析できるレコード 1 行の最大サイズ。） */
     public static final int MAX_EVENT_BYTES = 1024 * 1024;
-    /** The largest commit marker the authority's reader derives a digest of. */
+    /** The largest commit marker the authority's reader derives a digest of. （正式な読み取り処理がダイジェストを計算できるコミットマーカーの最大サイズ。） */
     public static final int MAX_COMMIT_MARKER_BYTES = 64 * 1024;
     public static final int MIN_WRITER_TOKEN_LENGTH = 32;
     public static final int MAX_WRITER_TOKEN_LENGTH = 512;
     public static final long MIN_LEASE_MILLIS = 1_000;
     public static final long MAX_LEASE_MILLIS = 300_000;
     public static final long MAX_SAFE_COUNTER = 9_007_199_254_740_990L;
-    /** Commit-side character limits keep activation payloads representable in the head. */
+    /** Commit-side character limits keep activation payloads representable in the head. （確定時に文字数を制限し、有効化のペイロードが先頭行の列に収まるようにする。） */
     public static final int MAX_ACTIVATION_ID_CHARS = 512;
     public static final int MAX_ACTIVATION_PHASE_CHARS = 32;
     public static final String ERROR_WRITER_CONFLICT =
@@ -93,6 +96,10 @@ public final class ManagedSessionStoreModels {
     /** The extension-package kinds a package child inherits from its
      * parent's active configuration. {@code publishInheritedExtensionResource}
      * copies exactly these into the child Session, reusing the parent's
+     *
+     * 日本語
+     * パッケージの子が親の有効な設定から継承する拡張パッケージの種類。{@code publishInheritedExtensionResource} は
+     * ここに含まれる種類だけを子 Session にコピーし、親のリソース ID を再利用する。
      * resource ids. */
     public static final Set<String> INHERITED_EXTENSION_KINDS = Set.of(
             "managed-extension-config-bundle",
@@ -115,6 +122,18 @@ public final class ManagedSessionStoreModels {
      * <p>Null for every other kind: those still have to reach REFERENCED, and
      * the tool-result kinds keep their own separate bounds in
      * {@code JournalStoreRows.toolResultLimit}.
+     *
+     * 日本語
+     * PUBLISHED 行がすでにこの Session で確定済みの最終リソースか、およびその判定を適用する種類別の最大バイト数を返す。
+     *
+     * <p>エージェント設定と継承された拡張パッケージは一度だけ公開し、Session が存続する間は
+     * PUBLISHED に保つ。{@code JournalResourceWrites.publishAgentResource} が
+     * この状態を書き込み、これらの種類を REFERENCED に進める書き手はない。
+     * 確定済みリソースを読むすべての処理で、同じ上限と条件を使う必要がある。トランザクションの検証器、
+     * レコード読み取りの SQL、所有者による読み取りは、許可対象を個別に列挙せずこの判定を共有する。
+     *
+     * <p>それ以外の種類では null を返し、引き続き REFERENCED への到達が必要。ツール結果の
+     * 種類には {@code JournalStoreRows.toolResultLimit} に固有の上限がある。
      */
     public static Integer publishedConfigurationByteLimit(String kind) {
         if (kind == null) {
@@ -123,12 +142,21 @@ public final class ManagedSessionStoreModels {
         // One copy of the inherited whitelist: restating the three names in
         // the switch below let the two drift apart, which is the defect
         // INHERITED_EXTENSION_KINDS exists to prevent.
+        //
+        // 日本語
+        // 継承を許す種類の一覧を一元化する。下の switch にも
+        // 3 つの名前を列挙すると一覧が食い違いうるため、
+        // INHERITED_EXTENSION_KINDS を設けている。
         if (INHERITED_EXTENSION_KINDS.contains(kind)) {
             return MAX_INLINE_RESOURCE_BYTES;
         }
         return switch (kind) {
             // Instructions may legitimately be empty; the publisher writes
             // whatever the definition carries, including no bytes at all.
+            //
+            // 日本語
+            // 指示は空でも正当。公開元は定義が保持する内容を
+            // そのまま書き込み、0 バイトの場合も受け付ける。
             case "managed-agent-instructions" -> MAX_AGENT_INSTRUCTIONS_BYTES;
             case "managed-agent-skills" -> MAX_AGENT_SKILLS_BYTES;
             default -> null;
@@ -177,6 +205,10 @@ public final class ManagedSessionStoreModels {
      * A recoverable Action wait certified by a clean suspension. A null owner
      * is a coordinator Turn row; {@code wake} is a wake-started Turn, which
      * only the wake-recovery scan can resume.
+     *
+     * 日本語
+     * 正常な一時停止によって復旧可能と確認できた Action の待機。所有者が null ならコーディネーターの Turn 行。
+     * {@code wake} は wake が開始した Turn で、wake 復旧の走査だけが再開できる。
      */
     public record ParkedTurn(@NotBlank @Size(max = 128) String promptId,
             @Min(0) @Max(MAX_SAFE_COUNTER) long wakeAt,
@@ -196,6 +228,14 @@ public final class ManagedSessionStoreModels {
      * and owed cleanup of this prefix is a verified background hold. Only the
      * writer can run that per-run evidence check, so the control plane reads the
      * certificate instead of re-deriving it.
+     *
+     * 日本語
+     * 正常な一時停止時に、{@code revision} までの確定済み範囲から導いた起動予定。
+     * 配信可能な起動入力が残っているかと、最も早い入力の期限を示す（今すぐ配信可能なら 0）。
+     *
+     * <p>{@code backgroundHeld} はさらに、その範囲にある未確定の全 run と
+     * 必要な後処理が、検証済みのバックグラウンド保持の対象であることを示す。run ごとの根拠を
+     * 確認できるのは書き手だけなので、コントロールプレーンはこの記録を読み、独自に判定し直さない。
      */
     public record WakeStamp(@Min(0) @Max(MAX_SAFE_COUNTER) long revision, boolean pending,
             @Min(0) @Max(MAX_SAFE_COUNTER) long dueAt, boolean backgroundHeld,
@@ -276,14 +316,14 @@ public final class ManagedSessionStoreModels {
                     activationEpoch, replayed, activationLeaseRenewal, activationLease, false, false, false,
                     false, false, false);
         }
-        /** Advertises that this control plane consumes seal-time wake stamps. */
+        /** Advertises that this control plane consumes seal-time wake stamps. （このコントロールプレーンが封印時に記録した起動情報を使用できることを通知する。） */
         public WriterGrant withWakeDispatch() {
             return new WriterGrant(writerGeneration, leaseUntil, journalRevision, committedSequence,
                     lastCommitDigest, activationEpoch, replayed, activationLeaseRenewal, activationLease,
                     true, runtimeObservation, actionParking, backgroundActionParking, wakeActionParking,
                     suspensionPlacementRelease);
         }
-        /** Advertises that a background Session may suspend behind the pull. */
+        /** Advertises that a background Session may suspend behind the pull. （プル待ちのバックグラウンド Session を一時停止できることを通知する。） */
         public WriterGrant withRuntimeObservation() {
             return new WriterGrant(writerGeneration, leaseUntil, journalRevision, committedSequence,
                     lastCommitDigest, activationEpoch, replayed, activationLeaseRenewal, activationLease,
@@ -294,13 +334,17 @@ public final class ManagedSessionStoreModels {
          * Advertises Action parking, including a park sealed beside a
          * background hold and a wake-started Turn's park; a Harness sends
          * each of those shapes only on its own bit.
+         *
+         * 日本語
+         * Action を待機状態に移せることを通知する。バックグラウンド保持とともに封印する待機、wake が開始した
+         * Turn の待機も対象。それぞれに対応するビットが立っている場合だけ、Harness はその形式を送る。
          */
         public WriterGrant withActionParking() {
             return new WriterGrant(writerGeneration, leaseUntil, journalRevision, committedSequence,
                     lastCommitDigest, activationEpoch, replayed, activationLeaseRenewal, activationLease,
                     wakeDispatch, runtimeObservation, true, true, true, suspensionPlacementRelease);
         }
-        /** Advertises that a wake-stamped sealed writer can release its placement. */
+        /** Advertises that a wake-stamped sealed writer can release its placement. （起動情報を記録して書き込みを封印した書き手が、その配置を解放できることを通知する。） */
         public WriterGrant withSuspensionPlacementRelease() {
             return new WriterGrant(writerGeneration, leaseUntil, journalRevision, committedSequence,
                     lastCommitDigest, activationEpoch, replayed, activationLeaseRenewal, activationLease,
@@ -327,6 +371,10 @@ public final class ManagedSessionStoreModels {
                     String recoveryStatus,
             // Must stay within the recovery_detail_code VARCHAR(128) column;
             // a wider cap turns the one-way recovery block into a 500.
+            //
+            // 日本語
+            // recovery_detail_code 列の VARCHAR(128) に
+            // 収まる必要がある。上限を広げると、一方向の復旧ブロックが 500 エラーになる。
             @NotBlank @Size(max = 128) String recoveryDetailCode) {
     }
 
@@ -339,6 +387,11 @@ public final class ManagedSessionStoreModels {
      * Committed event envelopes of one Harness-owned Turn, in journal order,
      * covering {@code (afterSequence, throughSequence]}. The writer ID is the
      * Harness boot that owns the Turn.
+     *
+     * 日本語
+     * Harness が所有する 1 つの Turn の確定済みイベントを、
+     * {@code (afterSequence, throughSequence]} の範囲でジャーナル順に
+     * 並べたもの。書き手 ID はその Turn を所有する Harness の起動インスタンスを指す。
      */
     public record IngestEventsRequest(
             @NotBlank @Size(max = 512) String workspaceId,
@@ -353,7 +406,7 @@ public final class ManagedSessionStoreModels {
             @Pattern(regexp = INGEST_END_PARKED + "|" + INGEST_END_RECOVERY_BLOCKED) String end) {
     }
 
-    /** {@code terminal} means the request recorded the Turn's terminal event. */
+    /** {@code terminal} means the request recorded the Turn's terminal event. （{@code terminal} は、このリクエストが Turn の終端イベントを記録したことを示す。） */
     public record IngestReceipt(long cursor, long leaseRenewAfterMillis, boolean terminal) {
     }
 

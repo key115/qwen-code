@@ -16,6 +16,10 @@ import java.util.List;
  * H5b/H5c: the shapes of the trusted channel adapter surface
  * (/internal/managed-channels/v1). Internal, so outside the public
  * contract; kept beside ApiModels, never inside it.
+ *
+ * 日本語
+ * H5b/H5c の信頼済みチャネルアダプター経路（/internal/managed-channels/v1）の
+ * データ形式。内部用で公開契約には含めないため、ApiModels の中には置かず同じ場所に別型として定義する。
  */
 public final class ChannelAdapterModels {
     private ChannelAdapterModels() {
@@ -118,6 +122,10 @@ public final class ChannelAdapterModels {
 
     /** PR-watch binding create: the target Session is caller-chosen here,
      * validated against the channel instance's Workspace; injection later
+     *
+     * 日本語
+     * PR 監視の紐付けの作成時は、呼び出し元が選んだ Session をチャネルインスタンスの Workspace と照合する。
+     * その後の入力は必ず紐付け済みの Session に送る。上限は TypeScript のエンベロープ契約とそろえる。
      * forces the bound Session. Bounds mirror the TS envelope contract. */
     public record PrWatchCreateRequest(
             @NotBlank @Size(max = 512) String sessionId,

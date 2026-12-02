@@ -42,6 +42,12 @@ import {
 // is the only consumer of getCachedGitBranch in this file's import graph.
 // vi.hoisted so the attach tests can also pin WHICH directory the builder
 // hands to the lookup (project root, not the storage dir).
+//
+// 日本語
+// Git を起動せず、ブランチ名の注記を検証します。
+// このファイルが読み込む範囲で getCachedGitBranch を使うのは、buildAgentTranscriptAttach だけです。
+// vi.hoisted を使って、取り付けのテストで検索に渡すディレクトリも検証します。
+// 保存先のディレクトリではなくプロジェクトのルートを渡します。
 const { getCachedGitBranchMock } = vi.hoisted(() => ({
   getCachedGitBranchMock: vi.fn(() => 'test-branch'),
 }));
@@ -135,6 +141,11 @@ describe('agent-transcript', () => {
       // The branch lookup is anchored at the project root — the storage dir
       // is never inside a git repo, so a swap would silently drop gitBranch
       // from every transcript.
+      //
+      // 日本語
+      // プロジェクトのルートを基準にブランチを検索します。
+      // 保存先のディレクトリは Git リポジトリの中にないので、検索先を取り違えると
+      // すべての会話記録から gitBranch が通知なしに消えてしまいます。
       expect(getCachedGitBranchMock).toHaveBeenCalledWith('/proj/root');
     });
 
@@ -304,6 +315,9 @@ describe('agent-transcript', () => {
           ...more,
         });
     // One finalized response whose single functionResponse part answers callId.
+    //
+    // 日本語
+    // 一つの functionResponse 要素で callId に応答する、確定済みの応答です。
     const finalized =
       (
         callId: string,
@@ -325,6 +339,9 @@ describe('agent-transcript', () => {
           timestamp,
         });
     // `kind` omitted means the key is absent (legacy events).
+    //
+    // 日本語
+    // kind を省略すると、従来のイベントと同様にキー自体がありません。
     const external =
       (
         text: string,
@@ -346,6 +363,9 @@ describe('agent-transcript', () => {
     });
 
     // Required attach options only; `named` adds the display fields.
+    //
+    // 日本語
+    // 取り付けに必要なオプションだけを使います。named を指定すると表示用のフィールドも追加します。
     const bare = {
       agentId: 'agent-x',
       sessionId: 'session-1',
@@ -354,7 +374,7 @@ describe('agent-transcript', () => {
     };
     const named = { ...bare, agentName: 'explore', agentColor: 'blue' };
 
-    /** Attaches a writer (`opts` + `extra`) and runs `events` through it. */
+    /** Attaches a writer (`opts` + `extra`) and runs `events` through it. （opts と extra で記録処理を取り付け、events をその処理へ流します。） */
     function start(
       events: Emit[] = [],
       extra: Partial<AttachJsonlOptions> = {},
@@ -369,7 +389,7 @@ describe('agent-transcript', () => {
       return { emitter, cleanup };
     }
 
-    /** start() + cleanup(); returns the records on disk ([] when no file). */
+    /** start() + cleanup(); returns the records on disk ([] when no file). （start() と cleanup() を呼び、ディスク上の記録を返します。ファイルがなければ [] です。） */
     function write(...args: Parameters<typeof start>): ChatRecord[] {
       start(...args).cleanup();
       return exists() ? readJsonl() : [];
@@ -876,6 +896,11 @@ describe('agent-transcript', () => {
       // A negative depth would make canSpawnNestedAgent() pass for every
       // cap; clamping down to 0 would likewise fail open by granting full
       // spawn capacity. Anything invalid pins to the ceiling instead.
+      //
+      // 日本語
+      // 不正な深さを許容すると、入れ子の起動数の制限を守れません。
+      // 不正な値で子を起動できないよう、
+      // 無効な値には深さの上限を適用します。
       expect(normalizeResumedAgentDepth(-50)).toBe(100);
       // JSON `-1e309` parses to -Infinity.
       expect(normalizeResumedAgentDepth(-Infinity)).toBe(100);
@@ -904,6 +929,10 @@ describe('agent-transcript', () => {
       const sessionId = 'session-1';
       // [agentId, agentType, description, parentAgentId, status?]; createdAt
       // ticks one second per row, and rows without a status omit the key.
+      //
+      // 日本語
+      // agentId、agentType、description、parentAgentId、任意の status を順に渡します。
+      // createdAt は行ごとに 1 秒進み、status がない行ではキーを省略します。
       const rows: Array<
         [string, string, string, string | null, AgentMeta['status']?]
       > = [

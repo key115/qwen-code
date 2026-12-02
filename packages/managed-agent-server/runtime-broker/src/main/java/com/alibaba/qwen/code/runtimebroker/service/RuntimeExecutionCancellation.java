@@ -92,6 +92,9 @@ final class RuntimeExecutionCancellation {
                 // the worker's preparation; anywhere else the terminal receipt
                 // stands alone, the same rule that lets Broker HTTP read
                 // terminal receipts without a READY Session.
+                // ワーカーがまだ準備状態を保持している可能性があるのは、READY でバインディングが引き続き応答
+                // 可能なセッションだけである。それ以外では終端の受領記録だけで確定できる。Broker HTTP が
+                // READY のセッションなしで終端の受領記録を読めるのと同じ規則である。
                 if (owned.session().getState() != RuntimeSessionRecord.State.READY
                         || binding.getState() != RuntimeBindingRecord.State.READY
                                 && binding.getState() != RuntimeBindingRecord.State.DRAINING) {
@@ -103,6 +106,10 @@ final class RuntimeExecutionCancellation {
                 // acquire still adopting) asks for adoption, as reconciliation
                 // does; another Harness's Session under the same id stays a
                 // conflict below.
+                // そのワーカーがまだ準備状態を保持している可能性があるため、ワーカーからの証拠がなければ
+                // キャンセルを確認済みにしない。Broker の交代後や取得処理がまだ引き継ぎ中の場合など、
+                // プロセスが稼働中のセッションを持たなければ、照合時と同様に引き継ぎを求める。同じ ID
+                // のセッションが他の Harness に属する場合は、下の判定で引き続き競合とする。
                 CompletableFuture<SessionContext> local = bindingRegistry.session(runtimeSessionId);
                 if (local == null || !local.isDone() || local.isCompletedExceptionally()) {
                     throw unavailable("runtime_reconciliation_required",
@@ -126,6 +133,9 @@ final class RuntimeExecutionCancellation {
                             // provably runs. It settles only on the owner's
                             // stop evidence; stop goes through the
                             // maintenance route.
+                            // 保持行はディスパッチされないため、通常のキャンセルでは、実際のプロセスが動いている
+                            // ことが分かっているのに行を即座に確定してしまう。保持行を確定する根拠は所有者からの
+                            // 停止の証拠だけで、停止は保守ルートを通して行う。
                             if (ManagedHoldFamily.of(current) != null) {
                                 throw conflict("runtime_execution_conflict",
                                         "A background process settles only on stop evidence");
@@ -144,6 +154,9 @@ final class RuntimeExecutionCancellation {
                             // Runtime can still answer for; it gets the
                             // physical cancel below but is never settled from
                             // here.
+                            // UNKNOWN の記録に対応する呼び出しがこのプロセスでまだ動いていたり、元の Runtime
+                            // がその呼び出しについてまだ応答できたりすることがある。下の実体に対するキャンセルは
+                            // 実行するが、ここでは記録を確定しない。
                             if (requested.isTerminal()
                                     || (requested.getState()
                                             == ToolExecutionRecord.State.UNKNOWN
@@ -173,6 +186,9 @@ final class RuntimeExecutionCancellation {
                             // claim the repository still holds live falls
                             // through to the physical cancel, as does an
                             // invocation still running in this process.
+                            // このプロセスで対応する呼び出しが動いていない失効済みの操作権はフェンスする。
+                            // リポジトリ上で操作権がまだ有効な場合や、このプロセスで呼び出しが続いている場合は、
+                            // 実体に対するキャンセルに進む。
                             ToolExecutionRecord fenced;
                             try {
                                 fenced = executionState.fenceLapsedClaim(requested);
@@ -275,6 +291,9 @@ final class RuntimeExecutionCancellation {
                     // become the confirmation, so a retry cannot converge;
                     // fail non-retryably rather than loop the same round
                     // trip. unknown never becomes not_started evidence.
+                    // unknown や想定外の終端応答は確認の証拠にならず、再試行しても収束しない。
+                    // 同じ通信を繰り返さず、再試行不可の失敗とする。unknown は not_started の証拠にはなら
+                    // ない。
                     Object state = status == null ? null : status.get("state");
                     throw new RuntimeBrokerException(409,
                             "runtime_execution_cancel_unconfirmed",
@@ -325,6 +344,15 @@ final class RuntimeExecutionCancellation {
      * publication is unfinished. Only the drain's own finished publication may
      * settle it, so the record keeps its CANCEL_REQUESTED claim and the
      * dispatcher's move is what finishes the turn.
+     *
+     * キャンセルの応答を実行結果として取り込む。上の実体に対するキャンセルは必ず実行し、確定処理だけ
+     * をフェンスする。外部のフォアグラウンド Shell 経路でワーカーが確定したエンベロープは、
+     * ワーカー自身のローカルマニフェストを指す。キャンセルされた呼び出しも例外ではなく、
+     * 中止前にプロセスがすでに出力していた可能性がある。この応答から確定すると、コントロールプレーン
+     * に届いていないバイト列を結果として記録し、公開結果を以後生成できなくなり、クローズがストレージ
+     * を解放してしまう。この経路で公開未完了の間、照合を拒否する理由も同じである。
+     * 確定できるのはドレイン自身が公開を完了した場合だけなので、記録は CANCEL_REQUESTED の操作権を
+     * 維持し、ディスパッチャーによる転送がターンを完了させる。
      */
     private void absorbCancellationStatus(ToolExecutionRecord requested,
             Map<String, Object> status, boolean drainProofLane) {
@@ -348,6 +376,8 @@ final class RuntimeExecutionCancellation {
             // The drain finished on its own between the cancel and this
             // answer. The worker's copy still names its local manifest, so the
             // durable envelope is what this record settles with.
+            // キャンセルとこの応答の間にドレインが自力で完了した。ワーカー側のコピーはまだその
+            // ローカルマニフェストを指すため、永続化されたエンベロープでこの記録を確定する。
             result = durable;
         }
         try {
@@ -365,6 +395,9 @@ final class RuntimeExecutionCancellation {
             // for reconciliation instead of reporting a state conflict. The
             // conflict stands only while the repository still holds the
             // claim live; a record another writer settled is returned.
+            // この操作権が失効した後に Runtime が呼び出しを確定した場合は、状態競合を返さず、照合のために
+            // フェンスする。競合とするのはリポジトリで操作権がまだ有効な間だけであり、別の書き込み元が
+            // すでに確定した記録があればその記録を返す。
             ToolExecutionRecord latest = executionState.fenceLapsedClaim(
                     executionRepository.findByExecutionCallId(
                             requested.getExecutionCallId()));

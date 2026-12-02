@@ -24,6 +24,9 @@ import java.util.function.UnaryOperator;
 /**
  * Commits journal transactions to the Session store in the record format the
  * Session authority writes, each carrying one Stage H record revision.
+ *
+ * Session の権限を持つ側が書く形式でジャーナルトランザクションを Session ストアにコミットする。
+ * 各トランザクションは Stage H のレコードリビジョンを一つ含む。
  */
 public final class ExtensionRecordJournal {
     private static final ObjectMapper JSON = new ObjectMapper();
@@ -48,7 +51,7 @@ public final class ExtensionRecordJournal {
         this.sessionId = sessionId;
     }
 
-    /** Acquires the writer and commits the Session's genesis. */
+    /** Acquires the writer and commits the Session's genesis. （書き込み権を取得し、Session の初期トランザクションをコミットする。） */
     public ExtensionRecordJournal open() {
         acquire().commit(genesis(
                 "{\"subtype\":\"session_execution_engine\"}\n"
@@ -58,7 +61,7 @@ public final class ExtensionRecordJournal {
         return this;
     }
 
-    /** Acquires the writer and leaves the genesis to the test. */
+    /** Acquires the writer and leaves the genesis to the test. （書き込み権だけを取得し、初期トランザクションの作成はテストに任せる。） */
     public ExtensionRecordJournal acquire() {
         writerGeneration = store.acquireWriter(tenantId, sessionId, TOKEN,
                 new AcquireWriterRequest(workspaceId, WRITER, 60_000L))
@@ -66,7 +69,7 @@ public final class ExtensionRecordJournal {
         return this;
     }
 
-    /** The genesis transaction with two record lines. */
+    /** The genesis transaction with two record lines. （レコード行を 2 件含む初期トランザクション。） */
     public CommitTransactionRequest genesis(String records,
             List<CommitResource> resources) {
         return new CommitTransactionRequest(workspaceId, WRITER,
@@ -92,6 +95,8 @@ public final class ExtensionRecordJournal {
     /**
      * The commit request for one revision; committing the same request again
      * replays it.
+     *
+     * 一つのリビジョンをコミットする要求。同じ要求を再度コミットすると元の操作を再生する。
      */
     public CommitTransactionRequest request(String commandId, JsonNode monitor,
             long occurredAt) {
@@ -103,6 +108,9 @@ public final class ExtensionRecordJournal {
      * A commit request of an operation whose body bytes, event or record
      * lines a test may change, as a writer that does not follow the contract
      * would.
+     *
+     * 契約に従わない書き込み側を模擬するため、本体のバイト列、イベント、レコード行をテストから変更
+     * できる操作のコミット要求。
      */
     public CommitTransactionRequest request(String operation, String commandId,
             byte[] body, long occurredAt, Consumer<ObjectNode> editEvent,
@@ -114,6 +122,9 @@ public final class ExtensionRecordJournal {
     /**
      * A commit request that declares {@code extraEvents} more events after
      * the Stage H one, whose lines {@code editRecords} supplies.
+     *
+     * Stage H のイベントに続いて extraEvents 件の追加イベントを宣言するコミット要求。対応する行は
+     * editRecords が用意する。
      */
     public CommitTransactionRequest request(String operation, String commandId,
             byte[] body, long occurredAt, Consumer<ObjectNode> editEvent,
@@ -132,6 +143,10 @@ public final class ExtensionRecordJournal {
      * A Stage H commit that carries an input and its generated wake after
      * the record's event, as the authority bundles them. Its content and
      * admission refs name {@code input}, which the transaction holds.
+     *
+     * 権限を持つ側と同じく、レコードのイベントに続けて入力とそこから生成されるウェイクをまとめる
+     * Stage H コミット。内容の参照と受け入れ時の参照はいずれも、このトランザクションが保持する
+     * input を指す。
      */
     public CommitTransactionRequest requestDomainWithInput(String commandId,
             String domain, JsonNode body, List<CommitResource> resources,
@@ -151,6 +166,9 @@ public final class ExtensionRecordJournal {
      * The same commit carrying one input and wake per id, as a writer that
      * does not follow the contract might bundle more than one. A repeated
      * id still gets its own event and turn.
+     *
+     * 各 ID について一つずつ入力とウェイクを持つ同じコミット。契約に従わない書き込み側が複数件を
+     * まとめた場合を表す。ID が重複しても、それぞれ個別のイベントと Turn を持つ。
      */
     public CommitTransactionRequest requestDomainWithInputs(String commandId,
             String domain, JsonNode body, List<CommitResource> resources,
@@ -216,6 +234,9 @@ public final class ExtensionRecordJournal {
     /**
      * An ordinary body-less domain commit, open to the same edits as a
      * Stage H one, as a writer that does not follow the contract would.
+     *
+     * 本体を持たない通常のドメインコミット。契約に従わない書き込み側の動作を模擬するため、Stage H
+     * コミットと同じ変更を加えられる。
      */
     public CommitTransactionRequest requestOrdinary(String commandId, String domain,
             JsonNode body, Consumer<ObjectNode> editEvent,
@@ -268,6 +289,7 @@ public final class ExtensionRecordJournal {
                 }
             } catch (Exception notAMonitor) {
                 // Not a JSON monitor body: the generic request path handles it.
+                // モニター用の JSON 本体ではないため、汎用リクエスト経路が扱う。
             }
         }
         String resourceId = resourceId(body);
@@ -306,7 +328,7 @@ public final class ExtensionRecordJournal {
                 sha256(records), closure);
     }
 
-    /** Advances past a request the store committed. */
+    /** Advances past a request the store committed. （ストアがコミットした要求を越えて先に進む。） */
     public void committed(CommitTransactionRequest request) {
         journalRevision++;
         sequence = request.lastSequence();
@@ -318,7 +340,7 @@ public final class ExtensionRecordJournal {
         return sequence;
     }
 
-    /** The resource that holds a body; equal bodies share one. */
+    /** The resource that holds a body; equal bodies share one. （本体を格納するリソース。同じ内容の本体は一つのリソースを共有する。） */
     public static String resourceId(byte[] body) {
         return UUID.nameUUIDFromBytes(body).toString();
     }
@@ -332,6 +354,9 @@ public final class ExtensionRecordJournal {
     }
 
     /** One record line in the envelope the authority writes; shared by
+     *
+     * 権限を持つ側が書き込むエンベロープ内のレコード 1 行。行を組み立てるすべてのテストがこれを共有
+     * し、ヘルパーごとに形式がずれるのを防ぐ。
      * every test that composes a line, so helpers cannot drift apart. */
     public static String line(String sessionId, String subtype, JsonNode body) {
         ObjectNode record = JSON.createObjectNode()

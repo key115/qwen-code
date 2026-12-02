@@ -57,6 +57,9 @@ import java.util.regex.Pattern;
 /**
  * Starts the merged attestation worker over stdin and returns a lease only
  * after that process attests as the same identity.
+ *
+ * 日本語
+ * 統合アテステーションワーカーを標準入力から起動し、そのプロセスが同じ識別情報を証明できた後でのみリースを返す。
  */
 public final class LocalProcessRuntimeProvisioner
         implements OperatorRuntimeRecovery {
@@ -74,6 +77,12 @@ public final class LocalProcessRuntimeProvisioner
     // its credentials among them, stay out of their environment, and so does
     // the Hosted Harness's Broker URL and token; Spring also binds lower-case
     // variable names.
+    //
+    // 日本語
+    // ワーカーはモデルの指示でツールを実行するため、
+    // コントロールプレーン自身の認証情報を含む設定と、Hosted
+    // Harness の Broker URL・トークンはワーカーの
+    // 環境変数に渡さない。Spring は小文字の変数名もバインドする。
     private static final List<String> CONTROL_PLANE_ENV_PREFIXES = List.of("QWEN_MANAGED_AGENT_",
             "QWEN_MANAGEDAGENT_", "QWEN_MANAGED_RUNTIME_BROKER_", "SPRING_", "OSS_");
 
@@ -93,10 +102,19 @@ public final class LocalProcessRuntimeProvisioner
             new ConcurrentHashMap<>();
     // Tombstones need only equality: store the SHA-256 of the canonical
     // identity encoding rather than the lease material itself.
+    //
+    // 日本語
+    // 削除済み記録で必要なのは等値判定だけなので、リースの実データの
+    // 代わりに識別情報の正規エンコードの SHA-256 を保存する。
     private final Set<String> issued = ConcurrentHashMap.newKeySet();
     // A reaped worker's facts (pid), keyed by the same digest so no lease
     // material is retained: observe() is a read callers may discard, so the
     // NOT_FOUND verdict must stay reproducible after the entry is gone.
+    //
+    // 日本語
+    // 回収済みワーカーの情報（pid）を、同じダイジェストをキーとして保持し、
+    // リースの実データは残さない。observe() は呼び出し側が結果を捨ててもよい読み取り操作なので、
+    // エントリ消失後も NOT_FOUND の判定を再現できる必要がある。
     private final ConcurrentMap<String, Long> reaped =
             new ConcurrentHashMap<>();
     // Workers the exit hook and close() must see that `owned` does not
@@ -104,10 +122,22 @@ public final class LocalProcessRuntimeProvisioner
     // that can take READY_TIMEOUT), and one already released but inside its
     // grace window (no longer owned, its escalation running on a daemon
     // thread that dies with the JVM).
+    //
+    // 日本語
+    // 終了フックと close() が把握すべきだが `owned` が
+    // カバーしないワーカー。1 つ目は生成済みでまだ払い出しておらず、
+    // READY_TIMEOUT までかかり得る準備完了ハンドシェイクの途中に
+    // あるもの。もう 1 つは解放済みで猶予期間中のもの。後者はすでに所有対象外で、
+    // 必要なら強制終了するスレッドも JVM とともに終了するデーモンスレッドである。
     private final Set<OwnedProcess> starting = ConcurrentHashMap.newKeySet();
     // Serialize spawn-and-register, and the release-side move out of
     // `owned`, against the exit snapshot, so a worker can never exist unseen
     // by terminateAll.
+    //
+    // 日本語
+    // 生成と登録、および解放時に `owned` から取り出す操作を、
+    // 終了時のスナップショット取得と直列化する。存在しているワーカーを
+    // terminateAll が見落とす状態を作らない。
     private final ReentrantLock lifecycle = new ReentrantLock();
     private volatile boolean terminated;
     private final Thread exitHook;
@@ -132,7 +162,7 @@ public final class LocalProcessRuntimeProvisioner
         this(command, workingDirectory, transport, null);
     }
 
-    /** The optional resolver must come from trusted storage configuration. */
+    /** The optional resolver must come from trusted storage configuration. （任意のリゾルバーは信頼されたストレージ設定から取得する必要がある。） */
     public LocalProcessRuntimeProvisioner(List<String> command,
             Path workingDirectory, HttpRuntimeTransport transport,
             Function<RuntimeScope, String> storageResolver) {
@@ -172,6 +202,10 @@ public final class LocalProcessRuntimeProvisioner
         this.trustedRebootRecovery = trustedRebootRecovery;
         // Non-durable workers have no recovery path, so a Broker exit must
         // not strand them.
+        //
+        // 日本語
+        // 永続化されないワーカーには復旧経路がないため、
+        // Broker の終了後に取り残さない。
         exitHook = store == null ? registerExitHook() : null;
     }
 
@@ -269,7 +303,7 @@ public final class LocalProcessRuntimeProvisioner
         return store != null && LocalRuntimeStore.supported(handle);
     }
 
-    /** Local operator attestation requires the exact registered worker to be gone. */
+    /** Local operator attestation requires the exact registered worker to be gone. （ローカル運用者によるアテステーションでは、登録された当該ワーカーそのものの消失を確認する必要がある。） */
     @Override
     public RuntimeObservation attestOperatorStop(RuntimeBindingRecord binding, String recoveryId) {
         if (store == null || binding == null || !binding.getRequest().isManagedContext()
@@ -304,7 +338,7 @@ public final class LocalProcessRuntimeProvisioner
                 });
     }
 
-    /** Read-only preflight of the original durable registration. */
+    /** Read-only preflight of the original durable registration. （永続化された元の登録に対する読み取り専用の事前チェック。） */
     @Override
     public void verifyOperatorRegistration(RuntimeBindingRecord binding) {
         if (store == null || binding == null || !binding.getRequest().isManagedContext()
@@ -368,6 +402,9 @@ public final class LocalProcessRuntimeProvisioner
             return OperatorRuntimeRecovery.super.stopDrained(binding);
         }
         // The Broker commits the handle before launch; its drain claim fences late startup.
+        //
+        // 日本語
+        // Broker は起動前にハンドルをコミットする。Broker のドレインの処理権で、遅れて起動するプロセスにもフェンスを適用する。
         boolean createIntent = binding.getResourceHandle() == null && binding.getLease() == null
                 && binding.getAttestationGeneration() == 0;
         return submit(() -> store.locked(binding.getRequest(),
@@ -450,6 +487,14 @@ public final class LocalProcessRuntimeProvisioner
             // Like spawn-and-register in start(), this is structural: the
             // window it closes is inside the lock, so no test can reach the
             // interleaving from outside it.
+            //
+            // 日本語
+            // terminateAll() がスナップショットを取るのと
+            // 同じロックでワーカーを owned から starting に移す。
+            // 終了時にどちらにも属さない瞬間を作らず、すでに終了処理に
+            // 入っていればそのスナップショットが対象を含む。start() の
+            // 生成・登録と同様に、この保証はロックの構造による。
+            // 問題となる区間はロック内にあり、外からのテストではその割り込み順を作れない。
             process = owned.remove(ownershipKey(lease));
             reaped.remove(tombstone(ownershipKey(lease)));
             if (process != null && !terminated) {
@@ -464,6 +509,12 @@ public final class LocalProcessRuntimeProvisioner
             // escalate after the grace window without blocking the caller.
             // That escalation runs on a daemon thread which dies with the
             // JVM, so the worker stays in `starting` until it finishes.
+            //
+            // 日本語
+            // SIGTERM を無視するワーカーが解放後も動き続けないよう、
+            // 呼び出し側をブロックせず、猶予期間後に強制終了へ進む。
+            // この処理のデーモンスレッドは JVM とともに終了するため、
+            // 完了するまでワーカーを `starting` に残す。
             try {
                 stops.execute(() -> {
                     try {
@@ -494,6 +545,9 @@ public final class LocalProcessRuntimeProvisioner
     /**
      * All destroys are already sent; the grace windows overlap, so the total
      * wait is one bounded window — and zero when nothing ignores it.
+     *
+     * 日本語
+     * 終了要求はすべて送信済みで、各猶予期間は重なる。総待ち時間は最大でも 1 回の猶予期間で、すべてが要求に従えば待機は不要である。
      */
     private static void forceAllAfterGrace(Iterable<Process> processes) {
         long deadline = System.nanoTime() + GRACE_BEFORE_FORCE.toNanos();
@@ -536,6 +590,9 @@ public final class LocalProcessRuntimeProvisioner
                 Runtime.getRuntime().removeShutdownHook(exitHook);
             } catch (IllegalStateException ignored) {
                 // The VM is already shutting down and the hook is running.
+                //
+                // 日本語
+                // VM はすでにシャットダウン中で、フックも実行中である。
             }
         }
     }
@@ -553,6 +610,9 @@ public final class LocalProcessRuntimeProvisioner
         CompletableFuture<String> ready = new CompletableFuture<>();
         try {
             // Reserve the lifetime reader before spawn; readers must never queue behind live workers.
+            //
+            // 日本語
+            // 生成前にワーカーの存続期間を通して使う読み取り枠を確保する。読み取り側を稼働中ワーカーの後ろで待たせてはならない。
             readers.execute(() -> readOutput(readerProcess, ready));
         } catch (RejectedExecutionException rejected) {
             throw capacity("Managed Runtime readers are at capacity or closed.", rejected);
@@ -589,6 +649,10 @@ public final class LocalProcessRuntimeProvisioner
             List<Object> key = ownershipKey(lease);
             // A dead worker's port can be reused, but its old lease may still
             // arrive for release. Never issue that identity again.
+            //
+            // 日本語
+            // 終了したワーカーのポートが再利用された後も、
+            // 古いリースの解放要求が届き得る。その識別情報は再発行しない。
             if (!issued.add(tombstone(key))) {
                 throw new RuntimeBrokerException(409,
                         "runtime_broker_resource_conflict",
@@ -607,6 +671,14 @@ public final class LocalProcessRuntimeProvisioner
                 // provision directly. Through RuntimeBrokerOperations a
                 // managed-context provision failure blocks recovery either
                 // way, so this changes the surfaced error, not that outcome.
+                //
+                // 日本語
+                // プロビジョナーが閉じたことは managed-context の
+                // 起動失敗ではなく、復旧を妨げる理由にもならない。
+                // 直接プロビジョニングする呼び出し元には元の拒否メッセージと再試行可否を返す。
+                // RuntimeBrokerOperations 経由では
+                // managed-context のプロビジョニング失敗はいずれにせよ復旧を
+                // 止めるので、変わるのは公開されるエラーであり、その結果は変わらない。
                 throw closedRefusal;
             }
             if (request.isManagedContext()) {
@@ -682,6 +754,10 @@ public final class LocalProcessRuntimeProvisioner
             } catch (IllegalArgumentException exception) {
                 // A rejected record is a provision failure in both store
                 // modes; the durable store would retype it as a 409.
+                //
+                // 日本語
+                // レコードが拒否された場合は、どちらのストアモードでもプロビジョニングが
+                // 失敗したことを示す。永続ストアはこれを 409 に変換する。
                 throw new RuntimeBrokerException(503, "runtime_provision_failed",
                         "Managed context startup failed; recovery is blocked.",
                         false, exception);
@@ -715,6 +791,13 @@ public final class LocalProcessRuntimeProvisioner
         // directory. Ensure it here, immediately before spawn, so create()
         // stays side-effect-free while a deployment that never pre-created
         // the directory can still start a Runtime.
+        //
+        // 日本語
+        // 一時プロビジョナーには状態ディレクトリを作る永続ストアがなく、
+        // 作業ディレクトリが存在しなければ ProcessBuilder.start が
+        // 失敗する。create() には副作用を持たせず、
+        // ディレクトリを事前作成していない環境でも Runtime を
+        // 起動できるよう、ここで生成の直前に用意する。
         try {
             // Create a missing directory owner-private (rwx------), matching
             // the durable store's convention; an existing directory is not
@@ -722,6 +805,14 @@ public final class LocalProcessRuntimeProvisioner
             // the workspace-upload bootstrap requires the state directory to
             // be canonical and owner-private. Fall back to default attributes
             // where POSIX is unsupported.
+            //
+            // 日本語
+            // 不足するディレクトリは永続ストアと同じく所有者だけが
+            // アクセスできるモード（rwx------）で作る。
+            // 既存ディレクトリのモードは変えない。アテステーションワーカーは
+            // 自身の cwd を調べないが、ワークスペースへのアップロードの
+            // 初期化では正規の状態ディレクトリと所有者専用の権限を要求する。
+            // POSIX 非対応の環境では既定の属性を使う。
             if (workingDirectory.getFileSystem().supportedFileAttributeViews().contains("posix")) {
                 Files.createDirectories(workingDirectory, PosixFilePermissions.asFileAttribute(
                         PosixFilePermissions.fromString("rwx------")));
@@ -766,6 +857,9 @@ public final class LocalProcessRuntimeProvisioner
                     resource.save(registration);
                 } catch (IOException | RuntimeException error) {
                     // No boot byte was sent; this process cannot have accepted work.
+                    //
+                    // 日本語
+                    // 起動データを 1 バイトも送っていないので、このプロセスが作業を受理した可能性はない。
                     process.destroyForcibly();
                     throw error;
                 }
@@ -819,6 +913,11 @@ public final class LocalProcessRuntimeProvisioner
                 // A definitive rejection recurs on every retry and
                 // reconcile, so retire the binding and reap the worker
                 // instead of wedging both.
+                //
+                // 日本語
+                // 確定した拒否は再試行や照合をしても変わらない。
+                // 紐付けとワーカーが処理不能なまま残るのを防ぐため、
+                // 紐付けを廃止してワーカーを回収する。
                 ProcessHandle worker = registration.process();
                 if (worker != null) {
                     worker.destroyForcibly();
@@ -942,6 +1041,14 @@ public final class LocalProcessRuntimeProvisioner
             // under stop()'s lock, and only when the remove lands: a
             // release that already moved the entry out also cleared the
             // tombstone, and re-putting one here would outlive that clear.
+            //
+            // 日本語
+            // ワーカーの消失は確認済みである。エントリを保持し続けると
+            // Broker の存続中ずっと所有記録が残り、
+            // 消失の事実まで捨てると NOT_FOUND を一度しか返せない。
+            // stop() のロック下で、エントリの削除に成功した場合だけ回収する。
+            // 先に解放がエントリを取り除いていれば削除済み記録も
+            // 消去されており、ここで再登録すると意図せず残る。
             lifecycle.lock();
             try {
                 if (owned.remove(ownershipKey(lastLease), process)) {
@@ -1003,6 +1110,10 @@ public final class LocalProcessRuntimeProvisioner
     private static List<Object> ownershipKey(RuntimeLease lease) {
         // A binding id survives generations; even the same seed can start
         // distinct workers. The attested endpoint distinguishes those attempts.
+        //
+        // 日本語
+        // 紐付け ID は世代をまたいで維持され、同じシードから異なるワーカーが起動することもある。
+        // アテステーションで確認したエンドポイントによって各試行を区別する。
         return List.of(lease.getRuntimeInstanceId(), lease.getEndpoint(),
                 lease.getLeaseId(), lease.getEpoch(), lease.getToken());
     }
@@ -1037,8 +1148,15 @@ public final class LocalProcessRuntimeProvisioner
             line.complete(readLine(input, true));
             // The worker treats a closed stdout pipe as fatal, so keep the
             // pipe open and drained for the worker's lifetime.
+            //
+            // 日本語
+            // ワーカーは stdout パイプの切断を致命的エラーと
+            // するため、ワーカーの存続中は開いたまま読み取り続ける。
             while (readLine(input, false) != null) {
                 // Discard everything the worker prints after ready.
+                //
+                // 日本語
+                // 準備完了の後にワーカーが出力したものはすべて破棄する。
             }
         } catch (Throwable failure) {
             line.completeExceptionally(failure);

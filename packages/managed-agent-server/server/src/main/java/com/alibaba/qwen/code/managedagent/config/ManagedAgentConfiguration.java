@@ -48,6 +48,9 @@ import java.util.ArrayList;
 /**
  * Explicitly imports the control plane into the caller's application context, without servlet
  * endpoints.
+ *
+ * 日本語
+ * サーブレットのエンドポイントを含めず、コントロールプレーンを呼び出し側のアプリケーションコンテキストへ明示的にインポートする。
  */
 @Configuration(proxyBeanMethods = false)
 @EnableConfigurationProperties(ManagedAgentProperties.class)

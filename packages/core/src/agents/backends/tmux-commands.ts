@@ -5,6 +5,10 @@
  */
 
 /**
+ *
+ * 日本語
+ * tmux CLI のコマンドを型安全に呼ぶ非同期ラッパーです。
+ * すべての関数は shell-utils の `execCommand('tmux', [...args])` を使います。execFile に引数を配列で渡し、シェルインジェクションを防ぎます。
  * @fileoverview Type-safe async wrappers for tmux CLI commands.
  *
  * All functions use `execCommand('tmux', [...args])` from shell-utils,
@@ -18,32 +22,44 @@ const debugLogger = createDebugLogger('TMUX_CMD');
 
 /**
  * Information about a tmux pane, parsed from `list-panes`.
+ *
+ * 日本語
+ * `list-panes` の出力から解析した tmux ペインの情報です。
  */
 export interface TmuxPaneInfo {
-  /** Pane ID (e.g., '%0', '%1') */
+  /** Pane ID (e.g., '%0', '%1') （ペインの ID（例 '%0'、'%1'）です。） */
   paneId: string;
-  /** Whether the pane's process has exited */
+  /** Whether the pane's process has exited （ペインのプロセスが終了したかどうかを示します。） */
   dead: boolean;
-  /** Exit status of the pane's process (only valid when dead=true) */
+  /** Exit status of the pane's process (only valid when dead=true) （ペインのプロセスの終了ステータスです。dead=true の場合だけ有効です。） */
   deadStatus: number;
 }
 
 /**
  * Information about a tmux window.
+ *
+ * 日本語
+ * tmux ウィンドウの情報です。
  */
 export interface TmuxWindowInfo {
-  /** Window name */
+  /** Window name （ウィンドウ名です。） */
   name: string;
-  /** Window ID (e.g., '@1') */
+  /** Window ID (e.g., '@1') （ウィンドウの ID（例 '@1'）です。） */
   id: string;
 }
 
 /**
  * Minimum tmux version required for split-pane support.
+ *
+ * 日本語
+ * 分割ペインに対応するために必要な tmux の最小バージョンです。
  */
 const MIN_TMUX_VERSION = '3.0';
 
 // ─── Helpers ────────────────────────────────────────────────────
+//
+// 日本語
+// ─── 補助関数 ───
 
 async function tmuxResult(
   args: string[],
@@ -85,9 +101,15 @@ function isVersionAtLeast(current: string, minimum: string): boolean {
 }
 
 // ─── Public API ─────────────────────────────────────────────────
+//
+// 日本語
+// ─── 公開 API ───
 
 /**
  * Check if tmux is available on the system.
+ *
+ * 日本語
+ * システムで tmux を利用できるか確認します。
  */
 export function isTmuxAvailable(): boolean {
   return isCommandAvailable('tmux').available;
@@ -95,6 +117,9 @@ export function isTmuxAvailable(): boolean {
 
 /**
  * Get tmux version string (e.g., "tmux 3.4").
+ *
+ * 日本語
+ * tmux のバージョン文字列を取得します（例 "tmux 3.4"）。
  */
 export async function tmuxVersion(): Promise<string> {
   const output = await tmux(['-V']);
@@ -104,6 +129,9 @@ export async function tmuxVersion(): Promise<string> {
 /**
  * Verify tmux is available and meets minimum version requirement.
  *
+ *
+ * 日本語
+ * tmux が利用でき、必要な最小バージョンを満たすか確認します。利用できない場合やバージョンが古すぎる場合は Error を送出します。
  * @throws Error if tmux is not available or version is too old.
  */
 export async function verifyTmux(): Promise<void> {
@@ -123,6 +151,9 @@ export async function verifyTmux(): Promise<void> {
 
 /**
  * Get the current tmux session name (when running inside tmux).
+ *
+ * 日本語
+ * tmux 内で実行している現在のセッション名を取得します。
  */
 export async function tmuxCurrentSession(): Promise<string> {
   const output = await tmux(['display-message', '-p', '#{session_name}']);
@@ -131,6 +162,9 @@ export async function tmuxCurrentSession(): Promise<string> {
 
 /**
  * Get the current tmux pane ID (when running inside tmux).
+ *
+ * 日本語
+ * tmux 内で実行している現在のペイン ID を取得します。
  */
 export async function tmuxCurrentPaneId(): Promise<string> {
   const output = await tmux(['display-message', '-p', '#{pane_id}']);
@@ -139,6 +173,9 @@ export async function tmuxCurrentPaneId(): Promise<string> {
 
 /**
  * Get the current tmux window target (session:window_index).
+ *
+ * 日本語
+ * 現在の tmux ウィンドウの指定先を session:window_index の形式で取得します。
  */
 export async function tmuxCurrentWindowTarget(): Promise<string> {
   const output = await tmux([
@@ -151,6 +188,9 @@ export async function tmuxCurrentWindowTarget(): Promise<string> {
 
 /**
  * Check if a tmux session exists.
+ *
+ * 日本語
+ * 指定した tmux セッションが存在するか確認します。
  */
 export async function tmuxHasSession(
   name: string,
@@ -162,6 +202,9 @@ export async function tmuxHasSession(
 
 /**
  * List windows in a session.
+ *
+ * 日本語
+ * セッション内のウィンドウを列挙します。
  */
 export async function tmuxListWindows(
   sessionName: string,
@@ -183,6 +226,9 @@ export async function tmuxListWindows(
 
 /**
  * Check if a tmux window exists within a session.
+ *
+ * 日本語
+ * 指定した tmux ウィンドウがセッション内に存在するか確認します。
  */
 export async function tmuxHasWindow(
   sessionName: string,
@@ -195,6 +241,9 @@ export async function tmuxHasWindow(
 
 /**
  * Create a new detached tmux session.
+ *
+ * 日本語
+ * デタッチした状態で新しい tmux セッションを作成します。
  */
 export async function tmuxNewSession(
   name: string,
@@ -210,6 +259,9 @@ export async function tmuxNewSession(
 
 /**
  * Create a new window in an existing session.
+ *
+ * 日本語
+ * 既存セッションの中に新しいウィンドウを作成します。
  */
 export async function tmuxNewWindow(
   targetSession: string,
@@ -218,6 +270,10 @@ export async function tmuxNewWindow(
 ): Promise<void> {
   // -t session: (with trailing colon) means "create window in this session"
   // -t session (without colon) means "create at window index = session", which fails if index exists
+  //
+  // 日本語
+  // 末尾にコロンのある -t session: は「このセッションの中にウィンドウを作る」という意味です。
+  // コロンのない -t session は session をウィンドウのインデックスとしてその位置に作成する指定になるため、すでにそのインデックスが使われていれば失敗します。
   await tmux(
     ['new-window', '-t', `${targetSession}:`, '-n', windowName],
     serverName,
@@ -227,6 +283,10 @@ export async function tmuxNewWindow(
 /**
  * Split a window/pane and return the new pane ID.
  *
+ *
+ * 日本語
+ * ウィンドウまたはペインを分割し、新しいペインの ID を返します。
+ * target は対象のペインまたはウィンドウ（session:window やペイン ID など）です。opts.horizontal が true なら左右に、false なら上下に分割します。opts.percent は新しいペインに割り当てる割合です（70 は 70%）。opts.command を指定すると新しいペインでコマンドを直接実行し、そのコマンド自体がペインのプロセスとなるため、終了時に `#{pane_dead}` が設定されます。戻り値は作成したペインの ID（例 '%5'）です。
  * @param target - Target pane/window (e.g., session:window or pane ID)
  * @param opts.horizontal - Split horizontally (left/right) if true, vertically (top/bottom) if false
  * @param opts.percent - Size of the new pane as a percentage (e.g., 70 for 70%)
@@ -248,6 +308,9 @@ export async function tmuxSplitWindow(
     args.push('-l', `${opts.percent}%`);
   }
   // -P -F: print new pane info in the specified format
+  //
+  // 日本語
+  // -P -F は、新しいペインの情報を指定した書式で出力するオプションです。
   args.push('-P', '-F', '#{pane_id}');
   if (opts?.command) {
     args.push(opts.command);
@@ -259,6 +322,10 @@ export async function tmuxSplitWindow(
 /**
  * Send keys to a tmux pane.
  *
+ *
+ * 日本語
+ * tmux のペインにキー入力を送ります。
+ * paneId は対象のペイン ID、keys は送信するキーです。opts.literal を true にすると -l フラグを使い、キー名として解釈せず、指定した文字列をそのまま送ります。
  * @param paneId - Target pane ID
  * @param keys - Keys to send
  * @param opts.literal - If true, use -l flag (send keys literally, don't interpret)
@@ -282,6 +349,9 @@ export async function tmuxSendKeys(
 
 /**
  * Select (focus) a tmux pane.
+ *
+ * 日本語
+ * tmux ペインを選択し、そこにフォーカスを移します。
  */
 export async function tmuxSelectPane(
   paneId: string,
@@ -292,6 +362,9 @@ export async function tmuxSelectPane(
 
 /**
  * Set a pane title.
+ *
+ * 日本語
+ * ペインのタイトルを設定します。
  */
 export async function tmuxSelectPaneTitle(
   paneId: string,
@@ -303,6 +376,9 @@ export async function tmuxSelectPaneTitle(
 
 /**
  * Set a pane border style via select-pane -P.
+ *
+ * 日本語
+ * select-pane -P でペインの枠のスタイルを設定します。
  */
 export async function tmuxSelectPaneStyle(
   paneId: string,
@@ -315,6 +391,10 @@ export async function tmuxSelectPaneStyle(
 /**
  * Set the layout for a target window.
  *
+ *
+ * 日本語
+ * 指定したウィンドウのレイアウトを設定します。
+ * target は対象ウィンドウ（session:window など）、layout は 'tiled'、'even-horizontal'、'even-vertical' などのレイアウト名です。
  * @param target - Target window (e.g., session:window)
  * @param layout - Layout name: 'tiled', 'even-horizontal', 'even-vertical', etc.
  */
@@ -329,6 +409,9 @@ export async function tmuxSelectLayout(
 /**
  * Capture the content of a pane (including ANSI escape codes).
  *
+ *
+ * 日本語
+ * ANSI エスケープコードも含めてペインの内容を取得し、文字列として返します。
  * @returns The captured pane content as a string.
  */
 export async function tmuxCapturePaneContent(
@@ -336,12 +419,18 @@ export async function tmuxCapturePaneContent(
   serverName?: string,
 ): Promise<string> {
   // -p: output to stdout, -e: include escape sequences
+  //
+  // 日本語
+  // -p は標準出力への出力、-e はエスケープシーケンスも含める指定です。
   return await tmux(['capture-pane', '-t', paneId, '-p', '-e'], serverName);
 }
 
 /**
  * List panes in a target window/session and return parsed info.
  *
+ *
+ * 日本語
+ * 指定したウィンドウまたはセッション内のペインを列挙し、解析した情報を返します。target は対象ウィンドウ（session:window など）、戻り値はペイン情報の配列です。
  * @param target - Target window (e.g., session:window)
  * @returns Array of pane information.
  */
@@ -364,6 +453,9 @@ export async function tmuxListPanes(
 
 /**
  * Parse the output of `tmux list-panes -F '#{pane_id} #{pane_dead} #{pane_dead_status}'`.
+ *
+ * 日本語
+ * `tmux list-panes -F '#{pane_id} #{pane_dead} #{pane_dead_status}'` の出力を解析します。
  */
 export function parseTmuxListPanes(output: string): TmuxPaneInfo[] {
   const panes: TmuxPaneInfo[] = [];
@@ -382,6 +474,9 @@ export function parseTmuxListPanes(output: string): TmuxPaneInfo[] {
 
 /**
  * Set a tmux option on a target pane/window.
+ *
+ * 日本語
+ * 対象のペインまたはウィンドウに tmux のオプションを設定します。
  */
 export async function tmuxSetOption(
   target: string,
@@ -399,6 +494,10 @@ export async function tmuxSetOption(
  * The command becomes the pane's direct process, so `#{pane_dead}`
  * is set when the command exits.
  *
+ *
+ * 日本語
+ * 新しいコマンドでペインのプロセスを再起動します。
+ * 現在のプロセスを終了して新しいコマンドを直接ペインのプロセスとして実行するため、コマンドの終了時に `#{pane_dead}` が設定されます。paneId は対象のペイン ID、command は実行するシェルコマンドです。
  * @param paneId - Target pane ID
  * @param command - Shell command to execute
  */
@@ -412,6 +511,9 @@ export async function tmuxRespawnPane(
 
 /**
  * Break a pane into a target session (detaches from current window).
+ *
+ * 日本語
+ * ペインを現在のウィンドウから切り離し、指定したセッションに移します。
  */
 export async function tmuxBreakPane(
   paneId: string,
@@ -423,6 +525,9 @@ export async function tmuxBreakPane(
 
 /**
  * Join a pane into a target window.
+ *
+ * 日本語
+ * ペインを指定したウィンドウに組み込みます。
  */
 export async function tmuxJoinPane(
   paneId: string,
@@ -434,6 +539,9 @@ export async function tmuxJoinPane(
 
 /**
  * Kill a tmux pane.
+ *
+ * 日本語
+ * tmux ペインを閉じます。
  */
 export async function tmuxKillPane(
   paneId: string,
@@ -445,6 +553,10 @@ export async function tmuxKillPane(
 /**
  * Resize a tmux pane.
  *
+ *
+ * 日本語
+ * tmux ペインのサイズを変更します。
+ * paneId は対象のペイン ID です。opts.height は高さを行数または '50%' のような文字列で、opts.width は幅を列数または '50%' のような文字列で指定します。
  * @param paneId - Target pane ID
  * @param opts.height - Height (number for lines, or string like '50%')
  * @param opts.width - Width (number for columns, or string like '50%')
@@ -466,6 +578,9 @@ export async function tmuxResizePane(
 
 /**
  * Kill a tmux session.
+ *
+ * 日本語
+ * tmux セッションを終了します。
  */
 export async function tmuxKillSession(
   name: string,
@@ -476,6 +591,9 @@ export async function tmuxKillSession(
 
 /**
  * Kill a tmux window.
+ *
+ * 日本語
+ * tmux ウィンドウを閉じます。
  */
 export async function tmuxKillWindow(
   target: string,
@@ -486,6 +604,9 @@ export async function tmuxKillWindow(
 
 /**
  * Get the first pane ID of a target window.
+ *
+ * 日本語
+ * 対象ウィンドウ内の最初のペイン ID を取得します。
  */
 export async function tmuxGetFirstPaneId(
   target: string,

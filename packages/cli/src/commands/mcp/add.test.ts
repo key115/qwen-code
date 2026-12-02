@@ -192,6 +192,7 @@ describe('mcp add command', () => {
   it('should keep dash-prefixed server args in the add tail', async () => {
     // `unknown-options-as-args` means the server command's own flags belong in
     // `args` rather than being claimed by this command's options.
+    // unknown-options-as-args により、サーバーのコマンドが受け取るフラグは、このコマンド自身のオプションとして消費されず args に渡る。
     await parser.parseAsync('add my-server node server.js --inspect');
 
     expect(mockSetValue).toHaveBeenCalledWith(SettingScope.User, 'mcpServers', {
@@ -208,6 +209,9 @@ describe('mcp add command', () => {
     // token before `--` and prints the version instead (base parity — see the
     // version intercept in cli.ts and its cli.test.ts coverage). Pinned so the
     // tail's behavior is already known if that intercept is ever narrowed.
+    // ここで調べるのはパーサー単体の動作。
+    // 実際に qwen mcp add my-server node server.js -v を実行すると、resolveBootstrapRoute が -- より前にあるバージョン指定と完全一致する引数を先に処理し、バージョンを表示する。
+    // cli.ts と cli.test.ts にある従来の動作を踏まえ、将来その先取りの対象が狭まっても残りの引数の扱いが分かるようにしておく。
     await parser.parseAsync('add my-server node server.js -v');
 
     expect(mockSetValue).toHaveBeenCalledWith(SettingScope.User, 'mcpServers', {
@@ -450,12 +454,15 @@ describe('mcp add command', () => {
         await parser.parseAsync(`add my-new-server echo`);
 
         // We expect setValue to be called once.
+        // setValue が1回だけ呼ばれることを確認する。
         expect(mockSetValue).toHaveBeenCalledTimes(1);
 
         // We get the scope that setValue was called with.
+        // setValue の呼び出しに渡されたスコープを取り出す。
         const calledScope = mockSetValue.mock.calls[0][0];
 
         // We assert that the scope was User by default.
+        // 既定のスコープが User であることを確認する。
         expect(calledScope).toBe(SettingScope.User);
       });
     });

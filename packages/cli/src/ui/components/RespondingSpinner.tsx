@@ -24,6 +24,9 @@ interface RespondingSpinnerProps {
   /**
    * Optional string to display when not in Responding state.
    * If not provided and not Responding, renders null.
+   *
+   * 日本語
+   * 応答中以外に表示する任意の文字列。指定がなく応答中でもない場合は、何も描画しない。
    */
   nonRespondingDisplay?: string;
   spinnerType?: SpinnerName;

@@ -177,6 +177,7 @@ public class JdbcPhysicalStorageReleaseTest {
             });
             assertTrue(observing.ownerRequested.await(5, TimeUnit.SECONDS));
             // Another tenant holding this physical owner must still be able to scan its members.
+            // この物理的な所有者を保持する別のテナントも、引き続き自分のメンバーを走査できる必要がある。
             try (var scan = holder.prepareStatement("SELECT execution_storage_id FROM ma_runtime_session WHERE binding_id = ?"
                     + " AND runtime_generation = ? AND runtime_session_id = ? FOR UPDATE NOWAIT")) {
                 scan.setBytes(1, original.getBindingId().getBytes(StandardCharsets.UTF_8));

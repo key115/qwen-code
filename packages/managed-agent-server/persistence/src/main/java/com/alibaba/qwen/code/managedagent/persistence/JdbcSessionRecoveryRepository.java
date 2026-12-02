@@ -49,6 +49,11 @@ public class JdbcSessionRecoveryRepository implements SessionRecoveryRepository 
         // The record and ref arms lead with (tenant_id, session_id), the prefix
         // of every index on those tables, and inspect() projects this onto
         // every ordinary read of a suspended Session.
+        // 後処理の判定は未処理項目のスキャナーと同じ条件を使う。REFERENCED の HOSTED_CLEANUP 参照は、
+        // 誰が書き込み権を持つかに関係なく未処理の解放を示す。runtime_state は投影された実行の Runtime
+        // 処理が稼働中に限り非 null なので、本文を読まずに未確定の MCP、Hook、拡張機能、子、Monitor
+        // の作業を見つけられる。記録・参照の両分岐で、各テーブルの全索引の先頭にある (tenant_id,
+        // session_id) を使う。inspect() は中断した Session の通常の読み取りすべてにこの結果を投影する。
         String turns = "SELECT EXISTS(SELECT 1 FROM ma_turn WHERE tenant_id = ? AND session_id = ?"
                 + " AND status IN ('ACCEPTED', 'RUNNING', 'CANCELLING'))";
         if (backgroundCertified) {

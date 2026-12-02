@@ -5,6 +5,10 @@
  */
 
 /**
+ *
+ * 日本語
+ * FakeAgent は AgentInteractive のテスト用の代替実装です。
+ * TeamManager が使う AgentInteractive の公開 API の一部を実装し、LLM の推論ループの代わりに、決まった手順で動くスクリプトで制御します。状態が変わると実際の AgentEventEmitter を通して実際の STATUS_CHANGE イベントを通知します。
  * @fileoverview FakeAgent — test double for AgentInteractive.
  *
  * Implements the subset of AgentInteractive's public surface that
@@ -24,6 +28,9 @@ import type { AgentStatsSummary } from '../../runtime/agent-statistics.js';
 
 /**
  * Script that controls how a FakeAgent responds to lifecycle events.
+ *
+ * 日本語
+ * FakeAgent のライフサイクルイベントへの応答を決めるスクリプトです。
  */
 export interface FakeAgentScript {
   /**
@@ -32,6 +39,9 @@ export interface FakeAgentScript {
    * - undefined: agent goes IDLE immediately (default)
    * - 'stay_running': agent stays RUNNING (test must manually idle)
    * - Promise: agent stays RUNNING until promise resolves, then IDLE
+   *
+   * 日本語
+   * エージェントが enqueueMessage でメッセージを受け取ったときに呼びます。戻り値が undefined なら、既定どおり直ちに IDLE になります。'stay_running' なら RUNNING のままなので、テストで手動で IDLE にします。Promise なら解決までは RUNNING で、解決後に IDLE になります。
    */
   onMessage?: (
     message: string,
@@ -40,6 +50,9 @@ export interface FakeAgentScript {
 
   /**
    * Called when the agent starts (via start()).
+   *
+   * 日本語
+   * エージェントが start() で起動したときに呼びます。
    */
   onStart?: (agent: FakeAgent) => void | Promise<void>;
 }
@@ -51,6 +64,10 @@ export interface FakeAgentScript {
  * getEventEmitter(), getError(), getLastRoundError(), getStats(),
  * enqueueMessage(), waitForCompletion(), abort(), shutdown(),
  * cancelCurrentRound().
+ *
+ * 日本語
+ * FakeAgent は AgentInteractive と同じ動作を再現できるテスト用の代替実装です。
+ * TeamManager が使う公開 API に合わせ、getStatus()、getEventEmitter()、getError()、getLastRoundError()、getStats()、enqueueMessage()、waitForCompletion()、abort()、shutdown()、cancelCurrentRound() を実装します。
  */
 export class FakeAgent {
   readonly agentId: string;
@@ -67,19 +84,19 @@ export class FakeAgent {
   private lastRoundError: string | undefined;
   private readonly messages: AgentMessage[] = [];
 
-  /** Resolvers waiting for a specific message count. */
+  /** Resolvers waiting for a specific message count. （指定件数のメッセージが届くまで待つ Promise の解決関数です。） */
   private messageWaiters: Array<{
     count: number;
     resolve: () => void;
   }> = [];
 
-  /** Resolvers waiting for a specific status. */
+  /** Resolvers waiting for a specific status. （指定状態になるまで待つ Promise の解決関数です。） */
   private statusWaiters: Array<{
     target: AgentStatus;
     resolve: () => void;
   }> = [];
 
-  /** Resolves when status reaches a terminal state. */
+  /** Resolves when status reaches a terminal state. （状態が終了状態に達すると解決します。） */
   private completionResolve: (() => void) | undefined;
   private completionPromise: Promise<void>;
 
@@ -101,6 +118,13 @@ export class FakeAgent {
     // reads getMessages() to recover round text emitted before its
     // event bridge attached, so the fake must keep the same record
     // the real runtime does.
+    //
+    // 日本語
+    // AgentCore.setupStateListeners に合わせ、ROUND_TEXT が発生するたびに
+    // 表示用のテキストをメッセージ履歴に加えます。TeamManager は
+    // イベントブリッジを接続する前に通知されたラウンドのテキストを復元するため、getMessages() を読みます。
+    // そのため、この代替実装も
+    // 実際のランタイムと同じ記録を保持する必要があります。
     this.emitter.on(AgentEventType.ROUND_TEXT, (event: AgentRoundTextEvent) => {
       if (event.thoughtText) {
         this.messages.push({
@@ -121,10 +145,16 @@ export class FakeAgent {
   }
 
   // ─── Lifecycle ──────────────────────────────────────────────
+  //
+  // 日本語
+  // ライフサイクル
 
   /**
    * Start the agent. Transitions INITIALIZING → IDLE (or runs
    * onStart script first).
+   *
+   * 日本語
+   * エージェントを起動します。INITIALIZING から IDLE に遷移するか、先に onStart のスクリプトを実行します。
    */
   async start(): Promise<void> {
     if (this.script.onStart) {
@@ -139,6 +169,9 @@ export class FakeAgent {
   }
 
   // ─── AgentInteractive-compatible surface ────────────────────
+  //
+  // 日本語
+  // AgentInteractive 互換の API
 
   getStatus(): AgentStatus {
     return this.status;
@@ -152,7 +185,7 @@ export class FakeAgent {
     return this.error;
   }
 
-  /** Conversation message history (mirrors AgentInteractive). */
+  /** Conversation message history (mirrors AgentInteractive). （会話のメッセージ履歴です。AgentInteractive と同じ形です。） */
   getMessages(): readonly AgentMessage[] {
     return this.messages;
   }
@@ -184,6 +217,9 @@ export class FakeAgent {
    * settles — it must NOT spin up a concurrent inline round. Messages
    * after abort()/shutdown() are silently dropped (drained queue), and
    * a terminal agent is never resurrected via setStatus(RUNNING).
+   *
+   * 日本語
+   * AgentInteractive と同じキューの動作を再現します。ラウンドの実行中に届いたメッセージはキューに入れ、ラウンドが終わってから処理します。その場で新しいラウンドを並行起動してはいけません。abort() や shutdown() の後に届くメッセージは通知せず破棄し、残ったキューも処理しません。終了済みのエージェントを setStatus(RUNNING) で再開することもありません。
    */
   enqueueMessage(message: string): void {
     if (this.drained || isTerminalStatus(this.status)) return;
@@ -208,6 +244,11 @@ export class FakeAgent {
         // Test controls when to go idle via goIdle(); `processing`
         // stays armed so queued messages wait for it, like the real
         // run loop mid-round.
+        //
+        // 日本語
+        // テストは goIdle() でアイドルになる時点を制御します。
+        // 実際のループがラウンドを処理しているときと同じように processing は有効なままで、
+        // キュー内のメッセージはその解除を待ちます。
         return;
       }
       if (result instanceof Promise) {
@@ -224,6 +265,9 @@ export class FakeAgent {
    * messages are processed before the agent settles to IDLE. A
    * terminal status (abort, or a script that moved to COMPLETED)
    * stops the drain — the real loop never resurrects.
+   *
+   * 日本語
+   * 実際のループと同じ順に処理します。キュー内のメッセージを先に処理してから IDLE に移ります。中断やスクリプトによる COMPLETED などで終了状態になると、キューの処理を止めます。実際のループと同じく、終了済みのエージェントを再開しません。
    */
   private settleAfterRound(): void {
     this.processing = false;
@@ -264,8 +308,11 @@ export class FakeAgent {
   }
 
   // ─── Test control ───────────────────────────────────────────
+  //
+  // 日本語
+  // テストからの制御
 
-  /** Manually transition to a status (emits STATUS_CHANGE). */
+  /** Manually transition to a status (emits STATUS_CHANGE). （手動で状態を遷移させ、STATUS_CHANGE を通知します。） */
   setStatus(newStatus: AgentStatus): void {
     const previousStatus = this.status;
     if (previousStatus === newStatus) return;
@@ -290,6 +337,9 @@ export class FakeAgent {
    * Manually end the current round (RUNNING → IDLE). Messages queued
    * while the round was held open are processed first, mirroring the
    * real run loop.
+   *
+   * 日本語
+   * 実行中のラウンドを手動で終え、RUNNING から IDLE に移します。実際のループと同様、ラウンドを保留している間にキューへ入ったメッセージを先に処理します。
    */
   goIdle(): void {
     if (this.status === AgentStatus.RUNNING) {
@@ -297,12 +347,12 @@ export class FakeAgent {
     }
   }
 
-  /** All messages received via enqueueMessage(). */
+  /** All messages received via enqueueMessage(). （enqueueMessage() で受け取った全メッセージです。） */
   getReceivedMessages(): readonly string[] {
     return this.receivedMessages;
   }
 
-  /** Wait until the agent has received N messages total. */
+  /** Wait until the agent has received N messages total. （エージェントが合計 N 件のメッセージを受け取るまで待ちます。） */
   waitForMessageCount(n: number): Promise<void> {
     if (this.receivedMessages.length >= n) {
       return Promise.resolve();
@@ -312,7 +362,7 @@ export class FakeAgent {
     });
   }
 
-  /** Wait until status reaches the given value. */
+  /** Wait until status reaches the given value. （指定の状態になるまで待ちます。） */
   waitForStatus(target: AgentStatus): Promise<void> {
     if (this.status === target) {
       return Promise.resolve();
@@ -322,17 +372,20 @@ export class FakeAgent {
     });
   }
 
-  /** Set the error string (test control). */
+  /** Set the error string (test control). （テストからエラーの文字列を設定します。） */
   setError(error: string | undefined): void {
     this.error = error;
   }
 
-  /** Set the lastRoundError string (test control). */
+  /** Set the lastRoundError string (test control). （テストから lastRoundError の文字列を設定します。） */
   setLastRoundError(error: string | undefined): void {
     this.lastRoundError = error;
   }
 
   // ─── Private ────────────────────────────────────────────────
+  //
+  // 日本語
+  // 非公開の処理
 
   private flushMessageWaiters(): void {
     const pending = this.messageWaiters;

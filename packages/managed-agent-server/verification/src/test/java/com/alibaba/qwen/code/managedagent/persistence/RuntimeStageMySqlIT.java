@@ -46,6 +46,10 @@ import static org.assertj.core.api.Assertions.assertThat;
  * execution-row settlement, the wake/seal fences and Session retirement must
  * behave as they do on H2, including the unsigned columns and the strict-mode
  * boolean CHECKs the production schema relies on.
+ *
+ * 実際の MySQL 8.4 でのフェーズ3bの受け入れ検証（§10）。ステージングトランザクションとその実行
+ * 行の確定、起床・封印のフェンス、セッション廃止は H2 と同様に動作する必要がある。
+ * 本番スキーマが使う符号なし列と厳密モードの真偽値 CHECK も対象とする。
  */
 class RuntimeStageMySqlIT {
     private static final ObjectMapper JSON = new ObjectMapper();
@@ -120,6 +124,7 @@ class RuntimeStageMySqlIT {
         assertThat(outcome.wakeMarked()).isTrue();
 
         // A replay of the same (executionCallId, deliverySeq) changes nothing.
+        // 同じ (executionCallId, deliverySeq) を再送しても何も変わらない。
         assertThat(stageStore.stageBatch(new StageBatchRequest(
                 claim, TENANT, WORKSPACE, session, callId,
                 List.of(outputEntry(callId, 1L, "my-seg-1", "my-page-1", "my-man-1", "hello\n"),
@@ -163,6 +168,8 @@ class RuntimeStageMySqlIT {
 
         // The detach->seal window: a stamp that claims no pending wake must not
         // clear the staged one, and must keep the retry due now.
+        // 切断から封印までの間。保留中の起床なしと示す印でステージング済みの起床を消してはならず、
+        // 再試行の期限も現在時刻のままにする。
         long future = System.currentTimeMillis() + 3_600_000L;
         sealWriter(new WakeStamp(1, false, future));
         assertThat(headInt("is_wake_pending")).isEqualTo(1);
@@ -233,7 +240,7 @@ class RuntimeStageMySqlIT {
         assertThat(headInt("is_wake_pending")).isZero();
         while (Boolean.TRUE.equals(tx.execute(status ->
                 ManagedSessionRetirementStore.deleteOwnerBatch(jdbc, TENANT, session, 10)))) {
-            /* drain every owner batch */
+            /* drain every owner batch （すべての所有者のバッチを処理し切る。） */
         }
         String scope = ManagedSessionStore.sessionScopeKey(TENANT, session);
         assertThat(jdbc.queryForObject(
@@ -244,6 +251,7 @@ class RuntimeStageMySqlIT {
                         + " AND owner_kind = 'RUNTIME_STAGE'", Integer.class, TENANT, session)).isZero();
 
         // A trailing batch after retirement settles the row without re-staging.
+        // 廃止後に遅れて届いたバッチはステージングし直さず行を確定する。
         StageOutcome trailing = stageStore.stageBatch(new StageBatchRequest(
                 claim, TENANT, WORKSPACE, session, callId,
                 List.of(terminalEntry(callId, 2L, "ret-m2", "error", false))));

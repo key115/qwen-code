@@ -36,7 +36,10 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 
-/** A shared Workspace binding answers each Runtime Session for its own Harness Session. */
+/** A shared Workspace binding answers each Runtime Session for its own Harness Session.
+ * 共有 Workspace バインディングは、各 Runtime セッションについてそのセッション自身が属する
+ * Harness セッションを返す。
+ */
 class SharedHarnessOwnershipTest {
     private static final RuntimeScope SCOPE = new RuntimeScope("tenant", "workspace", "1", "/workspace",
             WorkspaceExecutionProfile.CAPABILITY_DIGEST, "workspace");
@@ -73,6 +76,8 @@ class SharedHarnessOwnershipTest {
         bindings.requireHarnessAdmission(SHARED, SCOPE, "harness-b", null);
 
         // Unbound and private external Workspace placements keep today's unfenced Workspace isolation.
+        // バインディングがない外部 Workspace 配置と非公開の外部 Workspace 配置は、従来どおりフェンスの
+        // ない Workspace 分離を維持する。
         bindings.requireHarnessAdmission(new RuntimeProvisionRequest(SCOPE, null, "legacy", null), SCOPE, "harness-a", null);
         bindings.requireHarnessAdmission(new RuntimeProvisionRequest(SCOPE, null, "external-workspace", "storage"),
                 SCOPE, "harness-a", null);
@@ -164,6 +169,8 @@ class SharedHarnessOwnershipTest {
         var authority = new RuntimeLifecycleAuthority("close", 1);
         // The scope-only admission used by authorizeLifecycle and findOrCreate no longer
         // refuses a bound Workspace scope outright; the Harness claim fences it.
+        // authorizeLifecycle と findOrCreate が使うスコープだけの受付は、バインディング付き Workspace
+        // スコープを一律に拒否せず、Harness の操作権でフェンスする。
         assertClosed(() -> bindings.requireHarnessAdmission(SCOPE, "harness-a", authority));
         JdbcRepositorySupport.transaction(source, connection -> {
             RuntimeAdmissionFences.beginHarnessLifecycle(connection, "tenant", "harness-a", "close");

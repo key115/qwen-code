@@ -39,6 +39,10 @@ describe('resolveMaxTokensPerWorkflow', () => {
     ],
     // Number('0x2BF20')=180000, Number('1e6')=1000000, Number('5.0')=5 all
     // pass Number.isInteger; only plain decimal integers should set a cap.
+    //
+    // 日本語
+    // Number('0x2BF20') は 180000、Number('1e6') は 1000000、Number('5.0') は 5 となり、
+    // いずれも Number.isInteger を通ります。上限の指定に使えるのは十進の整数表記だけです。
     [
       'returns null on hex / scientific / non-decimal-integer overrides',
       ['0x2BF20', '1e6', '5.0'],
@@ -81,7 +85,7 @@ describe('WorkflowBudgetImpl', () => {
 
   it('remaining() never goes negative — clamps at 0', () => {
     const b = new WorkflowBudgetImpl(1_000);
-    b.recordSpent(2_500); // overshoot
+    b.recordSpent(2_500); // overshoot（予算の超過）
     expect(b.spent()).toBe(2_500);
     expect(b.remaining()).toBe(0);
   });
@@ -136,6 +140,10 @@ describe('WorkflowBudgetExceededError', () => {
     const err = new WorkflowBudgetExceededError('wf_abc123', 10_000, 12_500);
     // The error reaches the LLM via `tool_result`; an advisory tail would
     // coach the model to tell the user how to disable the operator's budget.
+    //
+    // 日本語
+    // エラーは tool_result 経由で LLM に届きます。
+    // 運用者が設定した上限の無効化を促す案内は含めません。
     expect(err.message).not.toMatch(/Increase /i);
     expect(err.message).not.toMatch(/remove the cap/i);
     expect(err.message).not.toContain(MAX_TOKENS_PER_WORKFLOW_ENV);
@@ -202,6 +210,10 @@ describe('WorkflowBudgetImpl sources', () => {
 describe('WorkflowBudgetImpl.fromConfig', () => {
   // The session's real token ledger, fed the way LoggingContentGenerator
   // feeds it, under a session id no other test shares.
+  //
+  // 日本語
+  // 実際のセッショントークン台帳を使い、LoggingContentGenerator と同じ方法で
+  // 他のテストと重ならないセッション ID に記録します。
   function session() {
     const sessionId = `budget-${randomUUID()}`;
     const turns = new TurnBudget();
@@ -268,6 +280,10 @@ describe('WorkflowBudgetImpl.fromConfig', () => {
 
   // A run reads the turn once, at launch: a later turn starting while the run
   // is still going does not move its starting point or drop its target.
+  //
+  // 日本語
+  // ワークフロー実行は起動時に一度だけターンを読みます。
+  // 実行中に次のターンが始まっても、集計の開始地点や予算の目標は変わりません。
   it('keeps the turn it launched in when the next turn begins', () => {
     const { config, charge, beginTurn } = session();
     beginTurn(300_000);

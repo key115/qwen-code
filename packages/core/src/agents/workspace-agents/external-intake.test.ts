@@ -46,7 +46,7 @@ const submission: ExternalSubmission = {
   text: 'Why is the build slow?',
 };
 
-/** Reserve → session → run, as an accepted submission goes through. */
+/** Reserve → session → run, as an accepted submission goes through. （受け付けた依頼は、予約、セッション、実行の順に記録します。） */
 async function accept(
   input: ExternalSubmission,
   taskId: string,
@@ -83,6 +83,10 @@ describe('external intake', () => {
   it('resumes a reservation whose run was never recorded', async () => {
     // A crash after the session was made but before the run was recorded:
     // the retry must continue in that session, not create another.
+    //
+    // 日本語
+    // セッションの作成後、実行を記録する前にクラッシュした場合、
+    // 再試行は新しいセッションを作らず、同じセッションで続行する必要があります。
     const first = await reserveExternalSubmission(PROJECT_ROOT, submission);
     await attachExternalSession(
       PROJECT_ROOT,
@@ -121,6 +125,11 @@ describe('external intake', () => {
     // The reservation itself stays — its key is what makes a retry the same
     // request — but it no longer names a session that is gone, and the
     // context goes with it so the removed session is not continuable.
+    //
+    // 日本語
+    // 再試行を同じ依頼と認識するためのキーがあるので、予約自体は残します。
+    // ただし削除したセッションへの参照は外し、対応するコンテキストも取り除いて、
+    // 存在しないセッションを続行できないようにします。
     expect(file.tasks).toHaveLength(1);
     expect(file.tasks[0]?.sessionId).toBeUndefined();
     expect(file.contexts).toEqual([]);
@@ -165,6 +174,9 @@ describe('external intake', () => {
     await expect(reused).rejects.toBeInstanceOf(ExternalIntakeConflictError);
     await expect(reused).rejects.toMatchObject({ existingTaskId: 'sr_1' });
     // The same message id into another session is different content too.
+    //
+    // 日本語
+    // 同じメッセージ ID でも、別のセッション宛てなら内容が異なる依頼です。
     await expect(
       reserveExternalSubmission(PROJECT_ROOT, {
         ...submission,
@@ -267,10 +279,16 @@ describe('external intake', () => {
 
     await fs.writeFile(filePath, '{"schemaVersion":1,"callerId":"share_1"}');
     // Treating it as empty would forget every idempotency key in it.
+    //
+    // 日本語
+    // 空のファイルとして扱ってしまうと、記録済みの冪等性キーをすべて失います。
     await expect(
       reserveExternalSubmission(PROJECT_ROOT, submission),
     ).rejects.toThrow('Malformed A2A caller file');
     // A future schema fails closed instead of being read as this one.
+    //
+    // 日本語
+    // 将来のスキーマは現行のものとして読まず、安全のため拒否します。
     await fs.writeFile(
       filePath,
       JSON.stringify({
@@ -284,6 +302,9 @@ describe('external intake', () => {
       reserveExternalSubmission(PROJECT_ROOT, submission),
     ).rejects.toThrow('Unsupported A2A caller file schema version');
     // Another caller's file under this name is not this caller's.
+    //
+    // 日本語
+    // 同じファイル名であっても、別の呼び出し元のファイルをこの呼び出し元のものとして扱いません。
     await fs.writeFile(
       filePath,
       JSON.stringify({

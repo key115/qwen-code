@@ -28,7 +28,9 @@ import static com.alibaba.qwen.code.runtimebroker.service.RuntimeBrokerSupport.m
 import static com.alibaba.qwen.code.runtimebroker.service.RuntimeBrokerSupport.notFound;
 import static com.alibaba.qwen.code.runtimebroker.service.RuntimeBrokerSupport.safeStage;
 
-/** Process-local Binding and Session ownership; repositories remain authoritative. */
+/** Process-local Binding and Session ownership; repositories remain authoritative.
+ * プロセス内のバインディングとセッションの所有関係を扱う。正本は引き続き各リポジトリにある。
+ */
 final class RuntimeBindingRegistry {
     private final ConcurrentMap<String, LiveBinding> liveBindings = new ConcurrentHashMap<>();
     private final ConcurrentMap<String, CompletableFuture<BindingContext>> bindingOperations = new ConcurrentHashMap<>();
@@ -179,6 +181,9 @@ final class RuntimeBindingRegistry {
      * An execution permanently points at the binding generation it was
      * dispatched to. Once that generation is retired, replaced, or gone, no
      * Runtime can answer for it, so polling must stop rather than retry.
+     *
+     * 実行は、ディスパッチ先のバインディング世代を以後も参照し続ける。その世代が廃止、置換または削除
+     * されると、どの Runtime も代わって応答できないため、再試行をやめてポーリングを終了する。
      */
     void requireAnswerableBinding(ToolExecutionRecord record) {
         RuntimeBindingRecord binding = bindingRepository.findById(
@@ -223,6 +228,7 @@ final class RuntimeBindingRegistry {
                     operationGeneration);
         } catch (RuntimeException ignored) {
             // The claim lapses on its own when the release cannot be written.
+            // 解放を書き込めなかった場合は、操作権が自然に失効する。
         }
     }
 
@@ -260,21 +266,31 @@ final class RuntimeBindingRegistry {
         // when a repository call inside the guard blocks (JDK 21). Getters
         // are called only inside a caller's lock() region; the writers also
         // run from completion callbacks, so they take the guard themselves.
+        // 以下の状態と呼び出し側のすべての context.lock() 区間を同じロックで保護する。他の区間と同様、
+        // JDK 21 で区間内のリポジトリ呼び出しが待機しても仮想スレッドのキャリアを固定してはならない。
+        // getter は呼び出し側の lock() 区間内だけから呼ばれるが、書き込み処理は完了コールバックからも
+        // 実行されるため自らロックを取る。
         private final ReentrantLock guard = new ReentrantLock();
         private final RuntimeSession session;
         private final RuntimeBindingRecord binding;
         private final RuntimeLease lease;
         // The background process rows this Broker admitted for the Session,
         // until each settles — the release sweep asks exactly these owners.
+        // この Broker がセッションに対して受け付けたバックグラウンドプロセスの行を、それぞれが決着する
+        // まで保持する。解放時の走査はここにある所有者だけに問い合わせる。
         private final Set<String> backgroundProcesses = new LinkedHashSet<>();
         private int activeControls;
         private CompletableFuture<Boolean> release;
         // One release attempt at a time per context: the sweep's controls
         // belong to whoever holds this, so a concurrent caller joins it
         // instead of sweeping against it and reading its own attempts busy.
+        // コンテキストごとに同時に走らせる解放試行は一つ。走査の制御操作はその試行の所有者に帰属する
+        // ため、並行する呼び出しは既存の試行に参加する。互いに走査を行い、自分自身の試行を使用中と誤認
+        // することを防ぐ。
         private CompletableFuture<Boolean> releaseAttempt;
         // The latest acquire's mount claim: only that acquirer may hand the
         // mount back (#13800).
+        // 直近の取得で得たマウントの操作権。マウントを返却できるのはその取得者だけである（#13800）。
         private String mountClaim;
 
         SessionContext(RuntimeSession session, RuntimeBindingRecord binding,

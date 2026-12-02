@@ -8,6 +8,9 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 /**
  * Pins persisted key digests to values computed outside Java (length-prefixed
  * SHA-256), so helper consolidation cannot silently change stored keys.
+ *
+ * 永続キーのダイジェストを、Java の外で計算した長さ接頭辞付き SHA-256 の値と照合し、ヘルパーの
+ * 統合で保存済みキーが知らないうちに変わらないようにする。
  */
 class StorageKeyDigestCompatibilityTest {
     private static final String ALIAS =

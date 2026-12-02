@@ -75,6 +75,9 @@ describe('parseMentions', () => {
 
   it('leaves prose `@words` out of routing', () => {
     // Recorded as unknown, each of these used to suppress the assignee.
+    //
+    // 日本語
+    // 以前は、これらのどの表記も未知のメンションとして記録され、担当者の自動起動を抑止していました。
     const scope = `@${'a'.repeat(60)}/plugin`;
     const text = `add @Override, see @media and @pytest.mark, or ${scope}`;
     expect(parseMentions(text, agents)).toEqual({ ids: [], unknown: [] });

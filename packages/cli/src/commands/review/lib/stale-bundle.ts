@@ -45,6 +45,21 @@
 // returning to the branch you built from re-stamps those files and the bundle
 // reads as stale while being byte-for-byte correct. A digest has no margin to
 // tune, no clock to trust, and no answer but the true one.
+// これからレビューを実行するバンドルは、隣にあるレビュー用ソースからビルドしたものか。
+// 各サブコマンドは QWEN_CODE_CLI が指すビルド済みバンドルから動く。
+// 以前は PATH 上の別版 v0.19.10 を呼び、agent-prompt が --role に対応せず失敗した。
+// 実行ファイルを指定しても、正しいプログラムを変更前にビルドした場合は古い挙動のまま動作し、結果は以前のビルドについてのものになる。
+// 2026年8月2日に #8368 を実際にレビューした際、14時間前のバンドルにはその朝に入った drive と mock-provider がなく、エージェントが使わなかったという観測は意味を持たなかった。
+// #8345 で、変異版自身のテストが失敗する場合の判定も修正済みだったが、古いバンドルは修正前の問題を再現し、現在のコードでは判定不能となる3件を指摘した。
+// 結局ラウンド全体を破棄し、再ビルドして実行し直した。
+// 確認対象はレビュー用コマンド、その登録ファイル、services/ のレビュー専用リース、utils/ の2ヘルパー、同梱スキル。
+// これらの依存先まではたどらない。
+// バリデーター本体は commands/review/ に戻ったのでそのルートに含まれる。
+// 共通の stdioHelpers.ts や core のヘルパーだけを変えても警告は出ない。
+// 警告がないときに保証できるのは対象のコードの一致まで。
+// 初期版は最新ソースとバンドルの更新時刻を比べたが、git checkout でビルド元のブランチに戻ると、正しい内容まで新しい時刻になり誤警告が出た。
+// これでは利用者が警告を読まなくなる。
+// 内容のダイジェストなら時刻や調整幅に頼らず比較できる。
 
 import { createHash } from 'node:crypto';
 import {
@@ -66,6 +81,7 @@ import {
 } from 'node:path';
 
 /** Where the build stamps the digest of the sources it bundled. */
+// ビルドに取り込んだソースのダイジェストを記録する場所。
 export const DIGEST_FILE = 'review-sources.sha256';
 
 /**
@@ -76,6 +92,9 @@ export const DIGEST_FILE = 'review-sources.sha256';
  * to a file the bundle cannot contain. That is the false positive this
  * module already rejected once, in the timestamp version.
  */
+// バンドルに含まれず、変更しても古さに影響し得ないファイル。
+// esbuild は CLI エントリーポイントから import をたどるので、到達できないテストを含めれば誤警告になる。
+// 以前の時刻ベースの検査で排除したのと同じ問題。
 export const NOT_BUNDLED_RE = /\.(?:test|spec)\.(?:d\.)?[cm]?[jt]sx?$/;
 
 /**
@@ -85,6 +104,10 @@ export const NOT_BUNDLED_RE = /\.(?:test|spec)\.(?:d\.)?[cm]?[jt]sx?$/;
  * bundler follows — measured, none of the four under `review/__fixtures__` is
  * in `dist`. Editing one is the same nothing-changed warning a test file was.
  */
+// テストだけが使うディレクトリ。
+// フィクスチャは実行時に読み込まれ、バンドラーの import からは到達できない。
+// review/__fixtures__ の4ファイルが dist にないことを実測した。
+// テストファイルと同じく変更で警告を出さない。
 export const NOT_BUNDLED_DIR = new Set(['__fixtures__', '__snapshots__']);
 
 /**
@@ -97,6 +120,10 @@ export const NOT_BUNDLED_DIR = new Set(['__fixtures__', '__snapshots__']);
  * policed, not remembered: `review-digest-covers-only-bundled.test.ts` fails
  * when any file in the digest is imported by tests alone.
  */
+// 本番ファイル風の名前でも、本番の import から到達できないコードルートのファイル。
+// lib/test-utils.ts はテストだけが使い、拡張子だけでは識別できない。
+// エディターが残すファイルは対象拡張子を持たないので列挙不要。
+// 人が覚えて足すことに頼らず、テストだけから参照されるファイルをハッシュすれば review-digest-covers-only-bundled.test.ts が失敗する。
 export const NOT_BUNDLED_FILE = new Set(['test-utils.ts']);
 
 /**
@@ -107,9 +134,13 @@ export const NOT_BUNDLED_FILE = new Set(['test-utils.ts']);
  * change a byte of the bundle, so digesting it would fire the same
  * nothing-changed warning a test file once did.
  */
+// コピー処理が意図的に出荷対象外にしているスキルルートのファイル。
+// 保守者向けの設計を述べる DESIGN.md は copy_bundle_assets.js が除外する。
+// 編集でバンドルが変わらないので、テストファイルと同じくダイジェストに含めない。
 export const NOT_BUNDLED_SKILL_FILE = new Set(['DESIGN.md']);
 
 /** Which half of the build carries a root into the bundle. */
+// 各ルートを、ビルドのどの処理がバンドルに取り込むか。
 export type ReviewSourceKind = 'code' | 'skill';
 
 export interface ReviewSourceRoot {
@@ -128,6 +159,11 @@ export interface ReviewSourceRoot {
  * graph; the skill root is the markdown the asset copier ships, so extend its
  * set the day the skill grows a file the copier would carry.
  */
+// 各種ルートからバンドルに入れ得る拡張子を限定する。
+// リベースで残った drive.ts.orig、スワップファイル、メモなどはバンドルに到達できず、ダイジェストも変えるべきでない。
+// 同じ理由で4回補った拒否リストを許可リストに替えて追加修正を不要にする。
+// コードは esbuild の import、スキルはコピー処理が出荷する Markdown が対象。
+// スキルで新しい形式を同梱するときに許可リストを広げる。
 export const DIGESTED_EXTENSIONS: Record<
   ReviewSourceKind,
   ReadonlySet<string>
@@ -153,6 +189,9 @@ export const DIGESTED_EXTENSIONS: Record<
  * code roots additionally drop the files and names the bundler cannot reach
  * from the CLI entry.
  */
+// 指定したルートのファイルをダイジェストに含めるか。
+// スキルはインポート可能なコードを含まないので、許可リストからコピー処理の意図的な除外を引く。
+// コードルートではさらに CLI エントリーポイントから到達できないファイルや名前を除く。
 function isDigestedFile(kind: ReviewSourceKind, name: string): boolean {
   if (!DIGESTED_EXTENSIONS[kind].has(extname(name))) return false;
   if (kind !== 'code') return !NOT_BUNDLED_SKILL_FILE.has(name);
@@ -161,8 +200,11 @@ function isDigestedFile(kind: ReviewSourceKind, name: string): boolean {
 
 export interface BundleStaleness {
   /** `true` only when both digests are known and differ. */
+  // 両方のダイジェストが分かり、かつ異なる場合だけ true。
   stale: boolean;
   /** Why no comparison was made. Absent when one was. */
+  // 比較しなかった理由。
+  // 比較できた場合は省略する。
   unmeasured?: string;
 }
 
@@ -174,6 +216,9 @@ export interface BundleStaleness {
  * folded in sorted order, because `readdir` order is a property of the
  * filesystem and not of the source.
  */
+// マシンやチェックアウト先に左右されない、全レビュー用ソースのダイジェスト。
+// パスは repoRoot からの相対表記にして区切り文字を統一し、Windows や異なる親ディレクトリでも同じ結果にする。
+// readdir の順序はファイルシステム次第なので、ファイルを整列してから取り込む。
 export function reviewSourcesDigest(
   repoRoot: string,
   roots: readonly ReviewSourceRoot[],
@@ -182,10 +227,14 @@ export function reviewSourcesDigest(
 }
 
 /** What one walk over the roots found out. */
+// 対象ルートを1回探索して分かったこと。
 interface SourceMeasurement {
   /** The digest, or `undefined` when nothing was measured. */
+  // ダイジェスト。
+  // 何も測定できなかった場合は undefined。
   digest: string | undefined;
   /** A file could not be read, or a directory could not be listed. */
+  // ファイルを読めないか、ディレクトリを列挙できなかった。
   incomplete: boolean;
   /**
    * Some roots were measured and others were never there — a partial tree,
@@ -195,6 +244,10 @@ interface SourceMeasurement {
    * only, where the stamp was made from every root, so comparing them would
    * accuse a build that may be exactly correct.
    */
+  // 一部のルートのみ測定でき、残りは初めから存在しない。
+  // 全ルートを展開していないスパースチェックアウトなどが該当する。
+  // 存在するが読めない incomplete とも、全ルートがないインストール済みパッケージとも異なる。
+  // 全ルートから作ったスタンプと部分的な測定値を比較すると、正しいビルドを古いと誤認してしまう。
   partial: boolean;
 }
 
@@ -204,6 +257,9 @@ interface SourceMeasurement {
  * count says there was nothing to read. `bundleStalenessNotices` needs the
  * difference to name the case it reports; the digest alone cannot carry it.
  */
+// 探索とハッシュ計算を一体にし、測定結果が空の理由を区別する。
+// incomplete はソースを読めなかった場合、件数ゼロはそもそも読む対象がなかった場合。
+// この違いをダイジェストだけでは表せず、bundleStalenessNotices が理由を伝えるために必要。
 function measureReviewSources(
   repoRoot: string,
   roots: readonly ReviewSourceRoot[],
@@ -214,6 +270,9 @@ function measureReviewSources(
   // Some-but-not-all: every root absent is an installed package with nothing
   // to say, and every root present is the tree the stamp was made from —
   // only between the two does a comparison measure less than it claims.
+  // 一部があるがすべてはない場合を検出する。
+  // ルートが全くなければインストール済みパッケージで通知不要、すべてあればスタンプの元のツリー。
+  // 比較範囲が想定より狭いのはこの2つの間だけ。
   const partial = state.absentRoots > 0 && state.absentRoots < roots.length;
   if (state.incomplete || files.length === 0) {
     return { digest: undefined, incomplete: state.incomplete, partial };
@@ -227,6 +286,8 @@ function measureReviewSources(
     } catch {
       // Vanished between listing and reading. Nothing can be said about a tree
       // that is changing underneath the check.
+      // 列挙してから読むまでに消えた。
+      // 確認の最中に変わっているツリーについては判定できない。
       return { digest: undefined, incomplete: true, partial };
     }
     hash.update(relative(repoRoot, file).split(sep).join('/'));
@@ -248,6 +309,10 @@ function measureReviewSources(
  * either way. Each such case names itself in `unmeasured` rather than passing
  * silently, for the same reason a probe does.
  */
+// ビルド時にバンドルの隣に記録したダイジェストと現在のソースを比較する。
+// スタンプなし、ソースなし、ツリーが読めないなどで比較できなければ stale: false とする。
+// 片側が見えないだけで古いと断定せず、レビューを続けられるようにする。
+// プローブと同じく、黙って通す代わりに unmeasured に各理由を示す。
 export function bundleStaleness(
   stampedDigest: string | undefined,
   currentDigest: string | undefined,
@@ -276,6 +341,11 @@ export function bundleStaleness(
  * the measurement is incomplete, where a root that was never there (an
  * installed package) has simply nothing to say.
  */
+// root のファイル、またはその配下の全ファイルを再帰的に列挙する。
+// シンボリックリンクは isFile() と isDirectory() の両方が false で除外される。
+// 外部のファイルをソースに混ぜず、ディレクトリの循環でレビューの検査が止まらないようにする。
+// listed が true なら親は直前にディレクトリとして確認済みなので、今読めなければ探索中に変化して測定は不完全。
+// 最初からないルートならインストール済みパッケージなどと同じで測定対象がない。
 function* sourceFilesUnder(
   root: ReviewSourceRoot,
   state: { incomplete: boolean; absentRoots: number },
@@ -296,6 +366,9 @@ function* sourceFilesUnder(
       // arbitrarily stale bundle with no line at all. The ENOENT count is how
       // `measureReviewSources` tells a partial checkout from an installed
       // package.
+      // 初めからルートがなかったと扱うのは ENOENT の場合だけ。
+      // EACCES や EPERM は存在するのに権限の問題で測定できないチェックアウトであり、黙って通すとバンドルがどれほど古くても通知されない。
+      // measureReviewSources は ENOENT の件数で部分チェックアウトとインストール済みパッケージを区別する。
       if (listed || (err as NodeJS.ErrnoException).code !== 'ENOENT')
         state.incomplete = true;
       else state.absentRoots += 1;
@@ -306,6 +379,9 @@ function* sourceFilesUnder(
       // expected. Hashing the survivors would differ from the stamp and accuse
       // a bundle that is merely unreadable: the exact false positive the
       // file-level read avoids by measuring nothing.
+      // 存在はするが、ENOTDIR の想定に対して EACCES で列挙できなかった。
+      // 読めた分だけをハッシュすればスタンプと違い、読めないだけの正しいバンドルを古いと誤認する。
+      // ファイル読取失敗時と同じく測定しない。
       state.incomplete = true;
       return;
     }
@@ -313,6 +389,9 @@ function* sourceFilesUnder(
     // inferring it from `ENOTDIR` assumed every platform's libuv maps the case
     // the same way — and the one root that is a file is `review.ts`, which is
     // exactly where "a new subcommand was registered" lives.
+    // ディレクトリではないので、ファイルかどうかを直接確認する。
+    // ENOTDIR からの推論では各環境の libuv が同じエラーを返すという仮定が要る。
+    // 単一ファイルのルートはまさに新規コマンドの登録場所である review.ts。
     if (stats.isFile() && isDigestedFile(kind, basename(root.path)))
       yield root.path;
     return;
@@ -323,6 +402,8 @@ function* sourceFilesUnder(
       // Fixtures are a code-root concern: they sit beside importable modules
       // but are loaded by tests at runtime. Nothing under the skill root is
       // reachable by import in the first place; the allowlist already decides.
+      // フィクスチャはインポートできるモジュールの隣にあるがテストの実行時だけに読むため、コードルートで考慮する。
+      // スキル配下はもともと import の対象外であり、許可リストで決まる。
       if (kind !== 'code' || !NOT_BUNDLED_DIR.has(e.name))
         yield* sourceFilesUnder({ path: full, kind }, state, true);
     } else if (e.isFile() && isDigestedFile(kind, e.name)) {
@@ -338,6 +419,8 @@ function* sourceFilesUnder(
  * finds no files and reports that it could not measure — the right answer for
  * a user who never had sources to differ from.
  */
+// repoRoot のチェックアウトにあるレビュー用ソース。
+// インストール済みパッケージはバンドルの隣に packages/ がないため何も見つからず、比較するソースを持たない利用者には測定不能が正しい結果になる。
 export function reviewSourceRoots(repoRoot: string): ReviewSourceRoot[] {
   const cli = join(repoRoot, 'packages', 'cli', 'src', 'commands');
   return [
@@ -345,12 +428,18 @@ export function reviewSourceRoots(repoRoot: string): ReviewSourceRoot[] {
     // The parent file, which is where every subcommand is registered — a new
     // command, or a changed dispatch, lives here and nowhere under `review/`.
     // A root may be a single file for exactly this reason.
+    // すべてのサブコマンドを登録する親ファイル。
+    // 新しいコマンドや振り分けの変更はここだけに現れ、review/ 配下には現れない。
+    // そのため単一ファイルもルートとして扱う。
     { path: join(cli, 'review.ts'), kind: 'code' },
     // The worktree lease is review-only code that lives outside `review/`:
     // `fetch-pr` and `cleanup` import it from `services/`, so an edit to it
     // with a skipped rebuild is the same silent failure this check exists
     // for. The two shared files the closure also reaches (`stdioHelpers.ts`,
     // `skill-args-file.ts`) stay out for the reason SCOPE gives.
+    // 作業ツリーのリースは review/ の外の services/ にあるが、fetch-pr と cleanup が使うレビュー専用コード。
+    // 変更後に再ビルドしない場合も検出する。
+    // 依存先の共有ファイル stdioHelpers.ts と skill-args-file.ts は冒頭で示した対象範囲に従って除外する。
     {
       path: join(
         repoRoot,
@@ -367,6 +456,9 @@ export function reviewSourceRoots(repoRoot: string): ReviewSourceRoot[] {
     // both digest copies equal while a skipped rebuild silently runs the
     // bundle's old validator. The validator itself moved back into
     // `commands/review/` (#9146), which the directory root covers.
+    // 指摘のバリデーターの2ヘルパーは review/ ルート外の utils/ にある。
+    // ルート一覧から漏れると両側のダイジェストが同じまま、古いバリデーターを実行してしまう。
+    // 本体は #9146 で commands/review/ に戻り、そのディレクトリルートに含まれる。
     {
       path: join(repoRoot, 'packages', 'cli', 'src', 'utils', 'shell-args.ts'),
       kind: 'code',
@@ -406,6 +498,11 @@ export function reviewSourceRoots(repoRoot: string): ReviewSourceRoot[] {
  * already printed in full at the start of the review, and a repeated
  * paragraph becomes wallpaper the reader learns to skip.
  */
+// エントリーポイントのパスから、必要なら表示する行を求めるまでをまとめる。
+// 引数解析を扱う parse-args に置かず、エージェントが長い処理を始める drive でも約50行を複製せず1行で呼べるようにする。
+// 通知がなければ undefined。
+// ファイルシステムから判定するだけで表示先は呼び出し元に任せる。
+// drive は冒頭で出した説明の繰り返しなので、brief で読み飛ばされにくい1行形式を選ぶ。
 export function bundleStalenessNotices(
   entryPath: string | undefined,
   brief?: boolean,
@@ -414,6 +511,8 @@ export function bundleStalenessNotices(
   // that must never cost the run anything, and a guard inside the function is
   // a property of the module, where a call-site `try` belongs to its two call
   // sites.
+  // 各呼び出し元ではなくここで例外を捕捉する。
+  // この確認のためにレビューを止めないという契約を、2つの呼び出し元の try に委ねずモジュール自身が保証する。
   try {
     if (!entryPath) return undefined;
     // `realpath` before deriving anything: node hands a symlinked entry over
@@ -423,14 +522,21 @@ export function bundleStalenessNotices(
     // away. A real file resolves to itself, so installed layouts behave
     // exactly as before; a vanished entry keeps the unresolved path and the
     // layout check below decides the case.
+    // パスを導く前に realpath で解決する。
+    // Node はエントリーポイントのシンボリックリンクを未解決で渡すため、別名を使うとスタンプが見えず検査が無効になり得る。
+    // 実際のファイルは自分自身に解決されるのでインストール済みの配置は従来どおり。
+    // 消えたエントリーは未解決のままにし、下で配置を判定する。
     let entry = entryPath;
     try {
       entry = realpathSync(entryPath);
     } catch {
       // Leave the path unresolved; `resolve` below still makes it absolute.
+      // パスは未解決のままにする。
+      // 下の resolve で絶対パスにはなる。
     }
     // `resolve`, because `argv[1]` can be relative (`node dist/cli.js`), and a
     // `repoRoot` derived from it must stay printable and absolute.
+    // argv[1] は node dist/cli.js のように相対パスの場合があるので resolve し、そこから導く repoRoot を表示可能な絶対パスにする。
     const distDir = dirname(resolve(entry));
     // Only a `<root>/dist/cli.js` layout carries a stamp. A dev launcher runs
     // `node <root>/packages/cli`, where node sets argv[1] to the DIRECTORY —
@@ -438,6 +544,10 @@ export function bundleStalenessNotices(
     // stamp beside them, and say "could not check" on every review forever, with
     // advice its reader can never act on. A layout with no stamp to grow is not
     // half-measured; it is not measured.
+    // スタンプがあるのはルート直下の dist/cli.js という配置だけ。
+    // 開発用ランチャーでは実測上 argv[1] が packages/cli ディレクトリになり、ソースはあるがスタンプがない状態に見える。
+    // ここまで検査すれば利用者が対処できない「確認できない」通知を毎回出してしまう。
+    // スタンプを作らない配置は検査対象にしない。
     if (basename(distDir) !== 'dist') return undefined;
 
     const repoRoot = dirname(distDir);
@@ -448,15 +558,22 @@ export function bundleStalenessNotices(
       // beside a current build; compared as-is it would accuse the build on
       // every review until the next one, where an unmeasurable stamp owes
       // the same 'could not check' as a missing one.
+      // バンドル作成が書き込み途中で中断すると、現行ビルドの隣に途切れた値や十六進数でないスタンプが残る。
+      // そのまま比較して次のビルドまで毎回古いと誤認するのを避け、欠落時と同じく確認不能とする。
       if (/^[0-9a-f]{64}$/.test(raw)) stamped = raw;
     } catch {
       // No stamp: an installed package, or a bundle from before the build wrote
       // one. Which of those it is depends on whether sources exist, below.
+      // スタンプがない。
+      // インストール済みパッケージなのか、スタンプ導入前のバンドルなのかは下でソースの有無を見て判定する。
     }
     // Always hashed, even with no stamp to compare against: the branch below
     // needs this value to tell a pre-stamp checkout apart from an installed
     // package. Gating the walk on `stamped` would make that branch dead and
     // silence the one unmeasured case worth saying out loud.
+    // 比較用のスタンプがなくてもソースをハッシュする。
+    // 下で、スタンプ導入前のチェックアウトとインストール済みパッケージを区別するために必要。
+    // stamped がある場合だけ探索するとこの分岐に到達できず、伝えるべき測定不能の通知が消える。
     const roots = reviewSourceRoots(repoRoot);
     const measured = measureReviewSources(repoRoot, roots);
     const current = measured.digest;
@@ -465,6 +582,8 @@ export function bundleStalenessNotices(
       // was made from, so the digest computed here covers less than the
       // stamped tree — a mismatch would accuse a build that may be
       // byte-for-byte correct. Name the case; accuse nothing.
+      // 部分的なチェックアウトにはスタンプの元になったルートの一部しかなく、バイト単位で正しいビルドでもダイジェストは食い違い得る。
+      // その状態を示し、古いとは断定しない。
       return (
         `review: could not check whether the bundle is current — ` +
         `only some of the review sources are present` +
@@ -482,6 +601,9 @@ export function bundleStalenessNotices(
     // comes up empty each name themselves: a file or directory that could not
     // be read is a tree mid-change, where a root holding nothing the digest
     // admits (tests only, say) is a tree with nothing to compare.
+    // ソースはあるのにダイジェストがない場合、理由を分けて示す。
+    // ファイルやディレクトリが読めなければ変更中のツリー。
+    // テストしかないなど対象がないルートなら比較するものがない。
     if (
       stamped &&
       !current &&
@@ -497,6 +619,8 @@ export function bundleStalenessNotices(
     // be measured — the state of every existing tree until its next rebuild. An
     // installed package has no sources either and gets nothing, so a user who
     // could do nothing about it is not told anything.
+    // スタンプの導入前に dist/ を作ったチェックアウトは、次に再ビルドするまで古さを測れない。
+    // インストール済みパッケージには比較するソースもなく、利用者が対処できないので通知しない。
     if (!stamped && current) {
       return (
         `review: could not check whether the bundle is current — ${staleness.unmeasured}. ` +
@@ -521,6 +645,9 @@ export function bundleStalenessNotices(
  * the line is that the run they are about to trust may not be running their
  * code — so it says what runs from the bundle and what to do about it.
  */
+// 古いバンドルを検出したときの警告。
+// 伝える内容がなければ undefined。
+// 「再ビルド」だけでは何が影響を受けるか読者に分からないので、バンドルから動く処理と、現在のコードに対する結果を得るための対処を示す。
 export function staleBundleWarning(
   s: BundleStaleness,
   brief?: boolean,

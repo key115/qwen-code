@@ -37,6 +37,20 @@
 //
 // Everything here is pure but for one injected reader, so the whole decision
 // is unit-testable without a repository.
+// ラウンドで変更されたファイルからインポート関係を 1 段たどる。
+// narrow-diff.ts は PR 全体の差分から、増分ラウンドで変更されたセクションだけを選び、各セクションを丸ごと公開する。
+// 40 ファイルのうち 2 件が変われば 2 件だけをレビューできるが、それだけでは見逃しが生じる。
+// 前回確認済みという判定が保証するのは当時のコードであり、呼び出し先だけを修正すると、変更のない利用側と新しい呼び出し先の組み合わせを確認できない。
+// 次のラウンドで問題なしとして起点が進むと、その不具合は以後も検出されない。
+// 未変更の利用側は増分差分には出ないので、対象を広げて見つける必要がある。
+// そこで変更ファイルを直接インポートする確認済みのソースを、元の全範囲のハンクとともに戻し、理由を incremental.scope.interaction[] に記録する。
+// 各担当者には以前の指摘を一から繰り返すのではなく、変更部分の使い方が引き続き妥当かを確認するよう伝える。
+// 追加は利用側のソースの 1 段目まで。
+// 呼び出し先側は変更ファイルの担当者がワークツリーを読み、テストは build-test が担当する。
+// 再エクスポートを経由する依存関係は見逃すが、それでも拡張前の確認範囲は確保される。
+// 指定子の走査には意図的に正規表現を使う。
+// 誤検出ではレビューが 1 回増え、未検出でも拡張前を下回らない。
+// 読み取り関数だけを外部から渡すため、判断全体をリポジトリなしで単体テストできる。
 
 import type { NarrowSelection } from './narrow-diff.js';
 import {
@@ -45,6 +59,7 @@ import {
 } from './import-graph.js';
 
 /** A still-clean file pulled in because it imports a changed one. */
+// 変更ファイルをインポートするため再び対象になった、確認済みのファイル。
 export interface InteractionFile {
   path: string;
   importsChanged: string[];
@@ -52,28 +67,40 @@ export interface InteractionFile {
 
 export interface IncrementalScope {
   /** The anchor this scope was computed against, full sha. */
+  // この範囲を計算する基準にした起点の完全な SHA。
   anchor: string;
   /** Touched since the anchor, and carrying a section of the PR's own diff. */
+  // 起点以降に変更され、PR 自身の差分にセクションがあるファイル。
   deltaFiles: string[];
   /** Still-clean files the widening pulled in, with the edges that did it. */
+  // 範囲拡張で再び対象にした確認済みのファイルと、追加理由となった依存関係。
   interaction: InteractionFile[];
   /** Clean source files the widening considered and did NOT pull in. */
+  // 範囲拡張で候補にしたものの、追加しなかった確認済みのソースファイル。
   contextFileCount: number;
 }
 
 export interface WidenedScope {
   /** Every path to publish: what the delta touched, plus what imports it. */
+  // 公開対象の全パス。
+  // 増分差分で変更されたものと、それをインポートするものを含む。
   paths: Set<string>;
   /** The record the plan carries and the chunk briefs read. */
+  // 計画に記録し、各担当者への指示を作る際に参照する情報。
   scope: IncrementalScope;
 }
 
 export interface WidenInput {
   /** Full sha of the anchor, for the report. */
+  // レポート用の、起点を示す完全な SHA。
   anchor: string;
   /** What `selectNarrowing` decided — its guards have already passed. */
+  // selectNarrowing が選んだ結果。
+  // そこでの前提条件はすでに満たしている。
   selection: NarrowSelection;
   /** Read a repo-relative file from the worktree; null when unreadable. */
+  // リポジトリ相対パスでワークツリーのファイルを読む。
+  // 読めなければ null。
   readWorktree: (repoRelPath: string) => string | null;
 }
 
@@ -84,12 +111,17 @@ export interface WidenInput {
  * exactly the paths the narrowing selected, so the unwidened round is the
  * floor rather than a separate path that could disagree with it.
  */
+// 絞り込んだ範囲をインポート関係の 1 段分だけ広げる。
+// 処理を取りやめたり、対象をさらに減らしたりはしない。
+// 追加するものがなければ元のパスをそのまま返すので、拡張前の範囲が常に下限となる。
 export function widenScope(input: WidenInput): WidenedScope {
   const { anchor, selection, readWorktree } = input;
   const touched = new Set(selection.touched);
 
   // Test and docs dependents stay out: re-running tests is `build-test`'s job,
   // and prose does not call functions.
+  // 利用側がテストや文書であれば追加しない。
+  // テストの再実行は build-test が担当し、文書の文章が関数を呼び出すことはない。
   const candidates = selection.sections
     .filter((f) => f.kind === 'source' && !f.binary && !touched.has(f.path))
     .map((f) => f.path);

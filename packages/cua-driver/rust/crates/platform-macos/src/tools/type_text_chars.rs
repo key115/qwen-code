@@ -66,10 +66,13 @@ impl Tool for TypeTextCharsTool {
         };
         // Same trailing-protocol-tag scrub as TypeTextTool — see
         // cua_driver_core::text_sanitize for rationale.
+        // 末尾に残るプロトコルタグを TypeTextTool と同様に除去する。
+        // その理由は cua_driver_core::text_sanitize を参照。
         let text = cua_driver_core::text_sanitize::strip_trailing_agent_protocol_tags(&text_raw)
             .into_owned();
         let delay_ms = args.u64_or("delay_ms", 30);
         // Surface 6: element_token / element_index precedence resolution.
+        // Surface 6 における element_token と element_index の優先順位の解決。
         let element_token_arg = args.opt_str("element_token");
         let window_id_arg = args.opt_u64("window_id").map(|v| v as u32);
         let element_index_arg = args.opt_u64("element_index").map(|v| v as usize);
@@ -99,6 +102,9 @@ impl Tool for TypeTextCharsTool {
         // Retain the addressed element (if any) so a concurrent
         // get_window_state can't free it during the gate/focus below
         // (use-after-free → daemon crash). Guard lives past the focus call.
+        // 対象要素があれば参照を保持する。後続の確認やフォーカス処理中に
+        // 並行する get_window_state が要素を解放すると、解放済みメモリの
+        // 参照によりデーモンがクラッシュする。ガードはフォーカス呼び出しの後まで保持する。
         let element_guard = if let (Some(idx), Some(wid)) = (element_index, window_id) {
             match element_cache.get_element_retained(pid, wid, idx) {
                 Some(guard) => Some(guard),
@@ -118,6 +124,11 @@ impl Tool for TypeTextCharsTool {
         // transport with no semantic AX rung. A window-addressed request must
         // prove exact delivery before any event is posted; there is no
         // semantic fallback here, so a refusal is final.
+        // バックグラウンド入力で配送先を確認する（macOS バックグラウンド入力 v1）。
+        // このツールは常にバックグラウンドの CGEvent のキー入力を使い、プロセス単位で
+        // 送信する。対象の AX アクションを直接呼ぶ経路はない。ウィンドウを
+        // 指定した要求では、イベントを送る前に配送先が正しいことを確かめる。
+        // AX 操作への代替経路もないため、ここで拒否した場合は処理を終了する。
         let _mutation_lease = if let Some(wid) = window_id {
             match super::gate_background_window_action(
                 pid,
@@ -135,6 +146,7 @@ impl Tool for TypeTextCharsTool {
         };
 
         // Pre-focus element if requested.
+        // 要求があれば、事前に要素へフォーカスを移す。
         if !type_chars_only {
             if let Some(element_ptr) = element_ptr {
                 let _ = tokio::task::spawn_blocking(move || {

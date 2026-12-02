@@ -20,6 +20,9 @@ import type { GoalTerminalProposal } from './goal-protocol.js';
  * One fixed ceiling, sized for a full window: the request can carry a
  * quarter of a megabyte of transcript, and thirty seconds was not enough for
  * every model to read that.
+ *
+ * 日本語
+ * 満杯のウィンドウを処理できるようにした、単一の固定上限です。要求には約4分の1メガバイトのトランスクリプトを含めることがあり、30秒では読み終えられないモデルがありました。
  */
 const GOAL_VERIFIER_TIMEOUT_MS = 120_000;
 export const GOAL_VERIFIER_REQUEST_BYTE_LIMIT = 256_000;
@@ -64,11 +67,11 @@ interface GoalVerifierInputBase {
     objective: string;
   };
   currentTurnId?: string;
-  /** Newest record first; see `GoalVerifierEvidenceWindow`. */
+  /** Newest record first; see `GoalVerifierEvidenceWindow`. （新しいレコードから順に並べます。`GoalVerifierEvidenceWindow` を参照してください。） */
   evidence: readonly GoalVerifierEvidenceRecord[];
-  /** The Goal turns the records in `evidence` belong to, oldest first. */
+  /** The Goal turns the records in `evidence` belong to, oldest first. （`evidence` 内のレコードが属するゴールターンを、古い順に並べます。） */
   evidenceTurnIds?: readonly string[];
-  /** Older records the byte budget left out. */
+  /** Older records the byte budget left out. （バイト予算に収まらず省略した古いレコードです。） */
   omitted?: number;
 }
 
@@ -101,6 +104,9 @@ export interface CreateGoalVerifierOptions {
 /**
  * Why a Goal pauses when the verifier request has no room for evidence: the
  * objective or the proposal reason, not the evidence, is what has to shrink.
+ *
+ * 日本語
+ * 検証の要求に証拠の余地がないため、ゴールを一時停止する理由です。短くする必要があるのは証拠ではなく、目的または提案の理由です。
  */
 export const GOAL_VERIFIER_ENVELOPE_TOO_LARGE_REASON =
   'The Goal objective and proposal reason leave the verifier request no room for evidence. Shorten the objective with /goal edit, then run /goal resume.';
@@ -119,6 +125,9 @@ export class GoalVerifierInputTooLargeError extends Error {
  * the runtime can size the evidence window to what is actually left of
  * {@link GOAL_VERIFIER_REQUEST_BYTE_LIMIT}. Measured on the real payload,
  * escaping included, with the evidence array empty.
+ *
+ * 日本語
+ * 証拠以外の内容が占める、シリアライズ後の要求のバイト数です。ランタイムはこの値を使い、{@link GOAL_VERIFIER_REQUEST_BYTE_LIMIT} の残りに証拠ウィンドウを収めます。証拠配列を空にした実際のデータを、エスケープ後の長さで測ります。
  */
 export function measureGoalVerifierEnvelopeBytes(
   input: GoalVerifierInput,
@@ -199,6 +208,11 @@ export function parseGoalVerifierText(text: string): GoalVerificationResult {
   // Count code points, like the schema's maxLength and the proposal-reason
   // bound do: a localized reason in a non-BMP script is longer in UTF-16
   // units than in code points.
+  //
+  // 日本語
+  // スキーマの maxLength と提案理由の長さの上限と同様に、コードポイントを数えます。
+  // 基本多言語面の外の文字を使う言語に翻訳した理由は、
+  // コードポイント数より UTF-16 のコード単位数が多いためです。
   if ([...record['reason']].length > MAX_VERIFIER_REASON_LENGTH) {
     throw new Error('Goal verifier reason is too long');
   }
@@ -227,6 +241,9 @@ export function validateGoalVerifierText(text: string): string | null {
  * the file's text: the verifier is the prompt that must treat everything
  * else as untrusted data, and raw prose appended at system priority would be
  * an instruction channel the working tree controls.
+ *
+ * 日本語
+ * 出力言語のルールファイルは、作業ツリー内のリポジトリが記述できる自由形式のテキストです。検証者への指示に含められるのは、機械可読な印から取り出した1行の言語トークンだけです。検証用のプロンプトは他の内容を信頼されないデータとして扱う必要があり、本文をそのままシステム権限で追加すると、作業ツリーが指示を出せる経路になります。
  */
 const OUTPUT_LANGUAGE_TOKEN_MAX_LENGTH = 64;
 
@@ -241,6 +258,9 @@ const OUTPUT_LANGUAGE_TOKEN_MAX_LENGTH = 64;
  * tag. Anything else is dropped: an unknown designation merely does not
  * localize the verdict, and it is never handed to the verifier as
  * instruction material.
+ *
+ * 日本語
+ * 文字集合ではなく、限定した値の集合だけを受け入れます。作業ツリーのリポジトリがファイルを作成できるため、同じ文字体系で書いた言語名と指示を、文字集合で区別できません。短い中国語、日本語、韓国語の文にはスペースや句読点がなくてもよく、以前の文字集合の検査を言語名のように通り抜けていました。このためトークンは `auto`、共通の出力言語表にある製品自身の表記、または正しい形式の BCP-47 タグに限定します。それ以外は破棄し、未知の指定では判定結果を翻訳することも、指示として検証者へ渡すこともしません。
  */
 function parseOutputLanguageToken(content: string): string | undefined {
   const token = parseOutputLanguageMarker(content);
@@ -323,6 +343,13 @@ export function createGoalVerifier(
         // output-language preference. The preference file is free-form prose
         // a repository could author, so its raw text is skipped here and
         // only its validated marker token is appended above.
+        //
+        // 日本語
+        // 判定の理由はユーザーに表示する説明なので、セッションの出力言語を尊重します。
+        // 判定の列挙値は言語に関係なくスキーマの制約に従います。
+        // 言語設定ファイルはリポジトリが記述できる自由形式のテキストなので、
+        // ここでは本文そのものを使わず、
+        // 上の処理で検証したマーカーのトークンだけを追加します。
         skipOutputLanguagePreference: true,
         config: {
           temperature: 0,

@@ -37,6 +37,7 @@ const backgroundKey = formatCommand(Command.TOGGLE_BACKGROUND_SHELL);
 const expandKey = formatCommand(Command.SHOW_MORE_LINES);
 
 /** Truncate text by line count and character length, appending '…' if truncated. */
+// 行数と文字数でテキストを切り詰め、省略した場合は末尾に「…」を付ける。
 function truncateHeaderText(text: string): string {
   const lines = text.split('\n');
   const needsLineTruncation = lines.length > DESCRIPTION_MAX_LINES;
@@ -60,6 +61,7 @@ function getResultColor(status: CoreToolCallStatus): string {
 }
 
 /** True when the tool is still in-flight or awaiting user action. */
+// ツールが実行中またはユーザーの操作待ちなら true。
 function isActiveStatus(status: CoreToolCallStatus): boolean {
   return (
     status === CoreToolCallStatus.Executing ||
@@ -183,6 +185,8 @@ export const ShellToolMessage: React.FC<ShellToolMessageProps> = ({
         // Keep a four-line completed result intact. Longer results use the
         // three-line preview, with the final result as the source of truth for
         // the hidden count rather than potentially stale live progress.
+        // 完了した出力が 4 行なら全行を残し、それより長ければ 3 行のプレビューを使う。
+        // 非表示の行数は、古い値の可能性がある実行中の進捗ではなく最終結果から求める。
         const shouldCollapse =
           allLines.length > SHELL_COMPACT_FOLD_THRESHOLD_COMPLETED;
         return {
@@ -197,6 +201,7 @@ export const ShellToolMessage: React.FC<ShellToolMessageProps> = ({
 
       // A running result only contains a bounded tail window, so progress is
       // the authoritative source for the total line count in this state.
+      // 実行中の結果には末尾の限られた範囲しか入らないので、この状態では総行数を進捗から取得する。
       const effectiveTotal = Math.max(
         allLines.length,
         shellProgress?.totalLines ?? 0,
@@ -222,6 +227,7 @@ export const ShellToolMessage: React.FC<ShellToolMessageProps> = ({
   const hasCompactOutput =
     outputInfo.lines !== null && outputInfo.lines.length > 0;
   // Exclude empty string — that case is handled by the no-output indicator
+  // 空文字列は「出力なし」の表示が扱うため除く。
   const useToolResultFallback =
     !isExpanded &&
     resultDisplay != null &&
@@ -268,7 +274,7 @@ export const ShellToolMessage: React.FC<ShellToolMessageProps> = ({
 
   const content = (
     <>
-      {/* ── Compact output (default view) ── */}
+      {/* ── Compact output (default view) ──（既定の簡易表示の出力。） */}
       {!isExpanded && hasCompactOutput && !showRunningOnly && (
         <Box flexDirection="column">
           {outputInfo.lines.map((line: string, i: number) => (
@@ -289,7 +295,7 @@ export const ShellToolMessage: React.FC<ShellToolMessageProps> = ({
         </Box>
       )}
 
-      {/* ── Compact fallback for structured results ── */}
+      {/* ── Compact fallback for structured results ──（構造化された結果の簡易表示用の代替処理。） */}
       {useToolResultFallback && !showRunningOnly && (
         <ToolResultDisplay
           resultDisplay={resultDisplay}
@@ -301,7 +307,7 @@ export const ShellToolMessage: React.FC<ShellToolMessageProps> = ({
         />
       )}
 
-      {/* ── Expanded output (ctrl+o) ── */}
+      {/* ── Expanded output (ctrl+o) ──（Ctrl+O で展開した出力。） */}
       {isExpanded && !hasNoOutput && (
         <>
           <ToolResultDisplay
@@ -326,7 +332,7 @@ export const ShellToolMessage: React.FC<ShellToolMessageProps> = ({
         />
       )}
 
-      {/* ── No output indicator (both views) ── */}
+      {/* ── No output indicator (both views) ──（どちらの表示でも使う「出力なし」の印。） */}
       {hasNoOutput && !inFlight && (
         <Text color={resultColor}>(no output)</Text>
       )}

@@ -1,6 +1,9 @@
 // Portions adapted from trycua/cua 0.35.4, Copyright (c) 2025 Cua AI. MIT license.
 //! Incarnation-aware ownership encoded atomically in XIAddMaster's name.
 //! No separate property-write window can leave an unmarked new master after SIGKILL.
+//!
+//! プロセスの起動ごとの所有者情報を、XIAddMaster の名前に一度に記録する。別途プロパティを
+//! 書き込むまでの隙間がなく、SIGKILL で終了しても新規マスターが所有者不明のまま残らない。
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use sha2::{Digest, Sha256};
 use std::{fs, io};
@@ -36,6 +39,8 @@ impl Owner {
         let start_ticks = start_ticks(&own_stat)?;
         // A procfs mounted from another PID namespace cannot be used to
         // identify peers through namespace-local PIDs.
+        // 別の PID 名前空間からマウントされた procfs を使い、名前空間内で
+        // だけ有効な PID から他のプロセスを特定することはできない。
         if process_start(pid)? != start_ticks {
             return Err(io::Error::other(
                 "procfs does not identify this PID namespace",
@@ -107,6 +112,8 @@ impl Owner {
         self.stale_with(current, process_start, |pid| {
             // hidepid and permission failures can look like absent procfs
             // entries. Require the kernel to independently report ESRCH.
+            // hidepid や権限不足のせいで、procfs のエントリが存在しないように見える場合
+            // がある。カーネルからも独立して ESRCH が報告されることを必須とする。
             (unsafe { libc::kill(pid as i32, 0) }) == -1
                 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
         })

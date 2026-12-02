@@ -23,6 +23,11 @@ class CsiRuntimeMarkerProbeTest {
      * reads still wait on metadata locks, so both carry the guard class's
      * statement timeout instead of the server's year-long default; neither
      * may take the fence's {@code FOR UPDATE} range locks.
+     *
+     * 通常の書き込みを受け付けるたびに、マーカーの有無を調べる。ロックを明示しない二つの
+     * 読み取りでもメタデータロックを待つことがあるため、サーバー既定の 1 年の
+     * 待機時間ではなく、ガード用クラスのステートメントタイムアウトを使う。
+     * どちらも保護処理で使う FOR UPDATE の範囲ロックを取得してはならない。
      */
     @Test
     void bothMarkerReadsAreLockFreeAndCarryTheQueryTimeout() throws Exception {

@@ -99,6 +99,9 @@ describe('readConfigFile', () => {
     const file = path.join(root, 'settings.json');
     fs.writeFileSync(file, '{"a":1}');
     // Builtin named exports follow the module object only after a sync.
+    //
+    // 日本語
+    // 組み込みモジュールの名前付きエクスポートには、同期後にだけモジュールオブジェクトの変更が反映される。
     const readFileSync = nodeFs.readFileSync;
     nodeFs.readFileSync = ((...args: Parameters<typeof readFileSync>) => {
       const content = readFileSync(...args);

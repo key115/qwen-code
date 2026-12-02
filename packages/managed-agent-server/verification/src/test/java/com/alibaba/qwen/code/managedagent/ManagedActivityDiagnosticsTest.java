@@ -416,6 +416,7 @@ class ManagedActivityDiagnosticsTest {
 
     private void addBudgetReference(String tenant, String ownerKind, String ownerRef, long revision, String id, long bytes) {
         // Size-only external resources are not diagnostic evidence and must never be fetched by the reducer.
+        // サイズしか示さない外部リソースは診断の証拠ではなく、リデューサーが取得してはならない。
         jdbc.update("INSERT INTO ma_resource (tenant_id, workspace_id, session_id, resource_id,"
                         + " kind, schema_version, byte_length, sha256, storage_kind, object_key, state, gmt_create)"
                         + " VALUES (?, 'w1', ?, ?, 'managed-tool-outcome', 1, ?, ?, 'OBJECT_STORE', ?, 'REFERENCED', 1)",

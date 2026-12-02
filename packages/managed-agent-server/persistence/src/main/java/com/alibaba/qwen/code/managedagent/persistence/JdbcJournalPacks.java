@@ -37,12 +37,23 @@ import java.util.zip.GZIPOutputStream;
  * <p>The OSS object build and PUT happen here, outside any SQL transaction. All transactional
  * catalog/watermark writes are delegated to {@link JournalPackTransactions}, a separate bean whose
  * programmatic commit boundary is immune to the self-invocation in {@link #sweep()}.
+ *
+ * 不変のジャーナルパック（S1b）。record_bytes の連続したコミット済み先頭部分をトランザクション
+ * ごとに圧縮し、上書きしない単一のオブジェクトとして検証してから、ヘッドの処理済み位置と
+ * アトミックに公開する。トランザクション単位で圧縮するため索引から各圧縮断片を指定して範囲
+ * 読み取りできる。収録済みの SQL BLOB は猶予期間後に削除する。廃止時にパックを廃止し、走査がその
+ * オブジェクトを回収する。SQL のメタデータ（ダイジェスト・シーケンス）は削除せず、SQL とパックの
+ * バイト列からダイジェスト連鎖を検証できる。ここでの OSS オブジェクトの構築と PUT は SQL
+ * トランザクション外で行う。カタログと処理済み位置のトランザクション書き込みは別 Bean の
+ * JournalPackTransactions に委譲する。プログラムでコミット境界を定めているため、sweep()
+ * 内の自己呼び出しにも影響されない。
  */
 @Service
 public class JdbcJournalPacks {
     private static final Logger LOG = LoggerFactory.getLogger(JdbcJournalPacks.class);
     private static final byte[] MAGIC = {'Q', 'J', 'P', 'K'};
     // Expiry only retires the attempt; it does not prove its PUT has stopped.
+    // 期限切れにより廃止するのは試行だけで、PUT の停止を証明するものではない。
     private static final long BUILDING_LEASE_MILLIS = 10L * 60L * 1000L;
     private final JdbcTemplate jdbc;
     private final ToolPublicationObjectStore objects;
@@ -91,12 +102,18 @@ public class JdbcJournalPacks {
      * Whether an object store is configured to supply evicted pack bytes. Read-only callers use
      * this to stay fail-closed with a null result (and raise their own admission exception) rather
      * than invoking {@link #resolveBytes}, whose {@code store()} throws when no store is present.
+     *
+     * SQL から取り除いたパックのバイト列を供給するオブジェクトストアが設定済みかを示す。
+     * ストアがない状態で resolveBytes を呼ぶと store() が例外を出す。読み取り専用の呼び出し元はこの
+     * 判定を使い、null を取得して自身の受け入れ例外を出すことで安全側に拒否する。
      */
     public boolean hasObjectStore() {
         return objects != null;
     }
 
-    /** Builds, verifies and atomically publishes one pack; returns false when nothing to do. */
+    /** Builds, verifies and atomically publishes one pack; returns false when nothing to do.
+     * パック1つを構築・検証し、アトミックに公開する。作業がなければ false。
+     */
     public boolean compactOnce(String tenant, String workspace, String session) {
         if (TransactionSynchronizationManager.isActualTransactionActive()) {
             throw new IllegalStateException("Pack compaction requires no ambient transaction");
@@ -117,6 +134,9 @@ public class JdbcJournalPacks {
         // S2: pre-estimate the uncompressed prefix and shrink the range so the build never
         // loads more than ~target bytes into memory. A single transaction (<= 8 MiB) always
         // fits the default target, so the shrink always leaves a packable, progressing range.
+        // S2。未圧縮の先頭部分のサイズを見積もって範囲を狭め、構築時に目標バイト数を大きく超えてメモリへ
+        // 読み込まないようにする。1トランザクションは最大 8 MiB で既定の目標内なので、縮小後も必ずパック
+        // でき、先へ進める範囲が残る。
         while (through > from && estimateBytes(tenant, session, from, through) > target) {
             through = from + (through - from) / 2;
         }
@@ -147,7 +167,9 @@ public class JdbcJournalPacks {
             long uncompressedBytes, long txCount) {
     }
 
-    /** Streams the range, compressing each transaction incrementally into a bounded buffer. */
+    /** Streams the range, compressing each transaction incrementally into a bounded buffer.
+     * 範囲をストリームで読み、各トランザクションを上限付きのバッファへ逐次圧縮する。
+     */
     private Built buildPack(String tenant, String session, long from, long through) {
         return jdbc.query("SELECT journal_revision, record_bytes, record_digest, byte_length FROM"
                         + " ma_session_journal_tx WHERE tenant_id = ? AND session_id = ? AND"
@@ -163,6 +185,8 @@ public class JdbcJournalPacks {
                         byte[] bytes = rs.getBytes("record_bytes");
                         // Fail closed: never pack a record whose bytes do not match the SQL
                         // length and digest, so a corrupt blob cannot be externalized.
+                        // 記録のバイト列が SQL にある長さ・ダイジェストと一致しなければパックしない。破損した
+                        // BLOB を外部ストレージへ移さないようにする。
                         if (revision != expected++ || bytes == null
                                 || bytes.length != rs.getLong("byte_length")
                                 || !JournalStoreRows.sha256(bytes).equals(rs.getString("record_digest"))) {
@@ -206,11 +230,16 @@ public class JdbcJournalPacks {
         // build that rolls back or crashes still leaves a row collectOrphans can reclaim. Only
         // BUILDING rows past the lease are reclaimable, so a live concurrent builder on another
         // replica is never displaced; a same-range collision aborts on the unique key instead.
+        // S1。オブジェクトの PUT より前に BUILDING のカタログ行を独立してコミットする。
+        // 構築のロールバックや異常終了後も collectOrphans が回収できる記録が残る。回収対象はリース期限を
+        // 過ぎた BUILDING 行だけで、別レプリカで稼働中の構築処理を追い出さない。同じ範囲の競合は一意キー
+        // で中止する。
         transactions.insertBuilding(packId, tenant, workspace, session, from, through,
                 objectKey, objectBytes.length, objectSha, now, builderId,
                 now - BUILDING_LEASE_MILLIS);
         try {
             // Exactly one invocation for this UUID, even if PUT or the closed receipt fails.
+            // PUT やクローズ済みの受領記録で失敗しても、この UUID に対して呼ぶのは一度だけである。
             store().putIfAbsent(objectKey, objectBytes);
             transactions.markPutClosed(packId, tenant, session, objectKey);
             byte[] readBack = readFully(store().open(objectKey, () -> {}));
@@ -236,7 +265,9 @@ public class JdbcJournalPacks {
         }
     }
 
-    /** Returns pack bytes for a covered revision, or null when the revision is SQL-hot. */
+    /** Returns pack bytes for a covered revision, or null when the revision is SQL-hot.
+     * 収録済みリビジョンならパックのバイト列を返す。まだ SQL にあるリビジョンなら null。
+     */
     public byte[] resolveBytes(String tenant, String session, long revision, String digest,
             long byteLength) {
         Map<String, Object> head = headSnapshot(tenant, session);
@@ -276,7 +307,9 @@ public class JdbcJournalPacks {
         return bytes;
     }
 
-    /** Deletes covered SQL blobs for packs past the grace window; idempotent and batched. */
+    /** Deletes covered SQL blobs for packs past the grace window; idempotent and batched.
+     * 猶予期間を過ぎたパックの収録済み SQL BLOB を、冪等にバッチ削除する。
+     */
     public int deleteCoveredBlobs() {
         ManagedAgentSettings.SessionResources config = config();
         if (!config.isDeletionEnabled()) {
@@ -286,13 +319,17 @@ public class JdbcJournalPacks {
         return transactions.deleteCoveredBlobs(cutoff);
     }
 
-    /** Collects retired and orphaned pack objects; never touches published live packs. */
+    /** Collects retired and orphaned pack objects; never touches published live packs.
+     * 廃止済みまたは孤立したパックオブジェクトを回収する。公開中で有効なパックには触れない。
+     */
     public int collectOrphans() {
         config();
         return transactions.collectOrphans(System.currentTimeMillis() - BUILDING_LEASE_MILLIS);
     }
 
-    /** One sweeper pass: compact candidates, then grace deletion, then orphan collection. */
+    /** One sweeper pass: compact candidates, then grace deletion, then orphan collection.
+     * 1回の走査で、候補の圧縮、猶予期間経過分の削除、孤立オブジェクトの回収の順に行う。
+     */
     public void sweep() {
         ManagedAgentSettings.SessionResources config = settings.getSessionResources();
         if (config == null || !config.isEnabled()) {
@@ -311,6 +348,7 @@ public class JdbcJournalPacks {
                                 text(candidate.get("session_id")));
                     } catch (RuntimeException error) {
                         // A failed pack must never block other sessions; the next sweep retries.
+                        // あるパックの失敗で他の Session を止めない。次の走査で再試行する。
                         LOG.warn("Journal pack compaction failed for session {}; the next sweep"
                                 + " retries", candidate.get("session_id"), error);
                     }

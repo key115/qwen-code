@@ -48,6 +48,9 @@ export {
 } from './constants.js';
 
 // Model configuration resolver
+//
+// 日本語
+// モデル設定の解決処理
 export {
   resolveModelConfig,
   validateModelConfig,

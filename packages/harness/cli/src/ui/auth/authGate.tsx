@@ -39,6 +39,8 @@ type GatePhase = 'checking' | 'applying' | 'required' | 'ready';
  * produced. A rejected refresh removes the credentials here, so the settings
  * provider entry stops counting and the gate falls back to sign-in.
  */
+// 保存済みの会員ログインは、引き続きトークンを取得できる場合だけ有効とみなす。
+// 更新が拒否されたらここで認証情報を削除し、設定にあるプロバイダーを有効と数えず、サインイン画面に戻す。
 async function subscriptionSessionUsable(
   settings: LoadedSettings,
 ): Promise<boolean> {
@@ -67,6 +69,9 @@ async function subscriptionSessionUsable(
  * connect-provider flow takes over until a provider or the Qoder account is
  * connected. It never reads the commercial Qoder auth manager.
  */
+// オープンソース版のセッション開始条件。
+// 利用できるモデル提供元がない場合は、プロバイダーまたは Qoder アカウントを接続するまで接続画面を表示する。
+// 商用版の Qoder 認証マネージャーは参照しない。
 export function createAuthGate(): SessionGate {
   function AuthGate({ onStateChange }: SessionGateProps): React.JSX.Element | null {
     const config = useConfig();
@@ -86,6 +91,8 @@ export function createAuthGate(): SessionGate {
         const ready = models.length > 0 && subscriptionUsable;
         // Keep Esc available when another provider can still serve the
         // session; a broken subscription alone keeps the gate mandatory.
+        // 他のプロバイダーでセッションを続けられる場合は Esc を使えるようにする。
+        // 利用できないサブスクリプションしかない場合は確認画面を必須にする。
         const foreignModels = models.filter(
           (model) => model.source !== QWEN_SUBSCRIPTION_PROVIDER_ID,
         );
@@ -103,6 +110,7 @@ export function createAuthGate(): SessionGate {
     }, [config, settings]);
 
     // /auth reopens the flow; /logout only asks for a re-check.
+    // /auth は接続画面を開き直し、/logout は再確認だけを依頼する。
     useEffect(() => {
       if (!request || request.id === handledRequest.current) return;
       handledRequest.current = request.id;
@@ -127,6 +135,7 @@ export function createAuthGate(): SessionGate {
               : 'awaiting',
         // Keep the composer unmounted while the new provider is being
         // applied; a settings reload must not race a live input.
+        // 設定の再読み込みと入力が競合しないよう、新しいプロバイダーの適用中は入力欄をアンマウントしておく。
         visible: phase === 'applying' || phase === 'required',
       });
     }, [onStateChange, phase]);
@@ -148,6 +157,7 @@ export function createAuthGate(): SessionGate {
         onDone={(selection) => {
           // Unmount the dialog first; the registry reload and the persisted
           // model switch run before the composer comes back.
+          // 先にダイアログを閉じ、レジストリーの再読み込みと保存済みモデルの切り替えを行ってから入力欄を戻す。
           setPhase(selection ? 'applying' : 'checking');
           void (async () => {
             if (selection) {
@@ -170,6 +180,7 @@ export function createAuthGate(): SessionGate {
               }
               // The local switch is complete; mount the composer before the
               // catalog check (which may hit the network) settles.
+              // ローカル側の切り替えは完了したので、ネットワークにアクセスする可能性のあるカタログの確認を待たずに入力欄をマウントする。
               setPhase('ready');
             }
             await check();

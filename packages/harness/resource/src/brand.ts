@@ -6,5 +6,7 @@
 
 // Resource is a lower layer than Core. Read the same build-time brand field
 // here without importing Core or adding a second public package entrypoint.
+// Resource は Core より下位の層にある。Core をインポートした
+// り公開エントリーポイントを増やしたりせず、ここで同じビルド時のブランド設定を読む。
 export const BRAND_FIXED_ENV_PREFIX =
   process.env['BRAND_FIXED_ENV_PREFIX'] || 'QWEN_';

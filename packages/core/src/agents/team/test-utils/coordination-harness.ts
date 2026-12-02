@@ -5,6 +5,10 @@
  */
 
 /**
+ *
+ * 日本語
+ * 実際の TeamManager と FakeBackend をつなぐ、テスト用の入り口 TeamCoordinationHarness です。
+ * 台本どおりに動くエージェントを起動し、メッセージや状態を待ち、終了時に後片付けするための補助メソッドを提供します。
  * @fileoverview TeamCoordinationHarness — top-level test helper
  * that wires a real TeamManager with a FakeBackend.
  *
@@ -25,6 +29,9 @@ import { formatAgentId, sanitizeName } from '../teamHelpers.js';
 
 /**
  * Options for creating a harness.
+ *
+ * 日本語
+ * ハーネスを作成する際のオプションです。
  */
 export interface HarnessOptions {
   teamName?: string;
@@ -34,6 +41,9 @@ export interface HarnessOptions {
 /**
  * TeamCoordinationHarness — wires real TeamManager + FakeBackend
  * for deterministic integration testing.
+ *
+ * 日本語
+ * TeamCoordinationHarness は実際の TeamManager と FakeBackend をつなぎ、結果を再現できる統合テストを行います。
  */
 export class TeamCoordinationHarness {
   readonly teamManager: TeamManager;
@@ -43,6 +53,9 @@ export class TeamCoordinationHarness {
   /**
    * Temp dir used as the global qwen dir for this harness.
    * Team files, task files, and mailboxes live under here.
+   *
+   * 日本語
+   * このハーネス用の一時ディレクトリを、グローバルの qwen ディレクトリとして使います。チームファイル、タスクファイル、受信箱をここに置きます。
    */
   readonly tmpDir: string;
 
@@ -61,6 +74,9 @@ export class TeamCoordinationHarness {
   /**
    * Create a new harness with a fresh temp directory, backend,
    * team file, and TeamManager.
+   *
+   * 日本語
+   * 新しい一時ディレクトリ、バックエンド、チームファイル、TeamManager を用意してハーネスを作ります。
    */
   static async create(
     options?: HarnessOptions,
@@ -70,6 +86,9 @@ export class TeamCoordinationHarness {
     const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'team-harness-'));
 
     // Create team directory structure.
+    //
+    // 日本語
+    // チームのディレクトリ構造を作ります。
     const teamDir = path.join(tmpDir, 'teams', teamName);
     const tasksDir = path.join(tmpDir, 'tasks', teamName);
     const inboxesDir = path.join(teamDir, 'inboxes');
@@ -85,6 +104,9 @@ export class TeamCoordinationHarness {
     };
 
     // Write initial team file.
+    //
+    // 日本語
+    // 最初のチームファイルを書き込みます。
     await fs.writeFile(
       path.join(teamDir, 'config.json'),
       JSON.stringify(teamFile, null, 2) + '\n',
@@ -100,11 +122,17 @@ export class TeamCoordinationHarness {
   }
 
   // ─── Agent management ─────────────────────────────────
+  //
+  // 日本語
+  // エージェントの管理
 
   /**
    * Spawn a teammate with an optional script.
    * Returns after the agent is spawned and the event bridge
    * is wired.
+   *
+   * 日本語
+   * 必要に応じて動作を指定するスクリプトを渡し、チームメンバーを起動します。メンバーを起動し、イベントブリッジを接続した後で戻ります。
    */
   async spawnTeammate(
     name: string,
@@ -114,6 +142,9 @@ export class TeamCoordinationHarness {
     const agentId = formatAgentId(sanitized, this.teamName);
 
     // Pre-register the script so FakeBackend uses it.
+    //
+    // 日本語
+    // FakeBackend が使えるよう、スクリプトを事前に登録します。
     if (script) {
       this.backend.setScript(agentId, script);
     }
@@ -132,6 +163,9 @@ export class TeamCoordinationHarness {
 
   /**
    * Get a FakeAgent by teammate name.
+   *
+   * 日本語
+   * チームメンバー名で FakeAgent を取得します。
    */
   getAgent(name: string): FakeAgent {
     const sanitized = sanitizeName(name);
@@ -144,9 +178,15 @@ export class TeamCoordinationHarness {
   }
 
   // ─── Assertions / waiters ─────────────────────────────
+  //
+  // 日本語
+  // 検証と待機の補助処理
 
   /**
    * Wait until agent has received at least n messages.
+   *
+   * 日本語
+   * エージェントが少なくとも n 件のメッセージを受け取るまで待ちます。
    */
   async waitForMessages(name: string, n: number): Promise<void> {
     const agent = this.getAgent(name);
@@ -156,6 +196,9 @@ export class TeamCoordinationHarness {
   /**
    * Wait until agent reaches the given status.
    * Rejects after timeoutMs (default 5000).
+   *
+   * 日本語
+   * エージェントが指定の状態になるまで待ちます。timeoutMs（既定で 5000 ms）を過ぎると拒否します。
    */
   async waitForStatus(
     name: string,
@@ -183,6 +226,9 @@ export class TeamCoordinationHarness {
   }
 
   // ─── Cleanup ──────────────────────────────────────────
+  //
+  // 日本語
+  // 後片付け
 
   async cleanup(): Promise<void> {
     await this.teamManager.cleanup();

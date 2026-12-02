@@ -167,6 +167,8 @@ class ManagedSchemaJournalAtomicityTest {
 
         // A legacy admission did not maintain the hint; an unrelated modern
         // commit must not mark that unexamined prefix as current.
+        // 従来の受付ではヒントを更新していなかった。無関係の現行コミットが、未検査の接頭部分を最新とみ
+        // なしてはならない。
         jdbc.update("UPDATE ma_session_head SET is_wake_pending = FALSE, wake_head_revision = 1");
         var next = ManagedExtensionProjectionContractTest.fixtures()
                 .required("monitorChainCases").get(0).required("revisions").get(1);

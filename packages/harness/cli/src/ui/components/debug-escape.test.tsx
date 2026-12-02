@@ -24,7 +24,7 @@ function DebugKeyListener({
       console.log(
         `[${label}@${priority}] got key: name=${key.name} ctrl=${key.ctrl} seq=${JSON.stringify(key.sequence)}`,
       );
-      return undefined; // don't consume
+      return undefined; // don't consume（キー入力をここでは消費しない。）
     },
     { isActive: true },
   );
@@ -60,12 +60,13 @@ describe('debug escape in BaseTabDialog', () => {
     console.log('BEFORE:', lastFrame()?.substring(0, 100));
 
     await act(async () => {
-      stdin.write('\u001b[27u'); // kitty escape
+      stdin.write('\u001b[27u'); // kitty escape（kitty プロトコルの Esc キー入力）
     });
     await act(async () => {
       await waitUntilReady();
     });
     // Extra wait
+    // 追加の待ち時間
     await act(async () => {
       await new Promise((r) => setTimeout(r, 200));
     });

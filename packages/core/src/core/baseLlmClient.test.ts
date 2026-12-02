@@ -98,12 +98,19 @@ const mockConfig = {
   getEmbeddingModel: vi.fn().mockReturnValue('test-embedding-model'),
   // Matches `defaultOptions.model`, so resolveForModel returns the
   // constructor-injected ContentGenerator without building a per-model one.
+  //
+  // 日本語
+  // defaultOptions.model に一致するため、resolveForModel は
+  // モデル専用の ContentGenerator を作らず、コンストラクターで渡されたものを返します。
   getModel: vi.fn().mockReturnValue('test-model'),
   getModelsConfig: vi.fn().mockReturnValue(undefined),
   getChatCompression: vi.fn().mockReturnValue(undefined),
 } as unknown as Mocked<Config>;
 
 // A single-candidate model response carrying `part`.
+//
+// 日本語
+// part を含む候補が1つだけのモデル応答です。
 const createMockResponse = (part: Part): GenerateContentResponse =>
   ({
     candidates: [{ content: content('model', part), index: 0 }],
@@ -114,6 +121,10 @@ const createMockTextResponse = (text: string) => createMockResponse({ text });
 
 // Yields one response per text delta, then an optional usage-only chunk, as
 // the streaming pipeline emits them.
+//
+// 日本語
+// ストリーミング処理と同じように、テキストの差分1つにつき応答1件を返します。
+// 必要であれば最後に、使用量のみのチャンクを返します。
 async function* mockTextStream(
   chunks: string[],
   usage?: GenerateContentResponse['usageMetadata'],
@@ -127,6 +138,9 @@ async function* mockTextStream(
 }
 
 // The model answers through a respond_in_schema function call carrying `args`.
+//
+// 日本語
+// モデルは args を載せた respond_in_schema の関数呼び出しで回答します。
 function answerWithJson(
   args: Record<string, unknown>,
   generator = mockGenerateContent,
@@ -154,6 +168,9 @@ describe('BaseLlmClient', () => {
   let defaultOptions: GenerateJsonOptions;
 
   // A plain 'hi' text request with promptId 'p'.
+  //
+  // 日本語
+  // promptId が 'p' の、単純な 'hi' のテキスト要求です。
   const askHi = (extra: Partial<GenerateTextOptions> = {}, c = client) =>
     c.generateText({
       contents: [userText('hi')],
@@ -174,6 +191,9 @@ describe('BaseLlmClient', () => {
       authType: AuthType.USE_GEMINI,
     });
     // Reset getErrorMessage so error message assertions are accurate
+    //
+    // 日本語
+    // エラーメッセージを正しく検証できるよう、getErrorMessage をリセットします。
     vi.mocked(getErrorMessage).mockImplementation((e) =>
       e instanceof Error ? e.message : String(e),
     );
@@ -194,6 +214,9 @@ describe('BaseLlmClient', () => {
 
   describe('generateJson - Success Scenarios', () => {
     // Answers with `args`, then runs generateJson on defaultOptions + overrides.
+    //
+    // 日本語
+    // args で応答し、defaultOptions に overrides を適用して generateJson を実行します。
     const generateJsonWith = (
       args: Record<string, unknown>,
       overrides: Partial<GenerateJsonOptions> = {},
@@ -207,6 +230,9 @@ describe('BaseLlmClient', () => {
 
       expect(result).toEqual({ color: 'blue' });
       // Ensure the retry mechanism was engaged
+      //
+      // 日本語
+      // 再試行処理が実際に動いたことを確認します。
       expect(retryWithBackoff).toHaveBeenCalledTimes(1);
       expectRetriedWith({ maxAttempts: 7 });
       expect(mockGenerateContent).toHaveBeenCalledTimes(1);
@@ -299,7 +325,7 @@ describe('BaseLlmClient', () => {
     });
 
     it('should call retryWithBackoff with default maxAttempts when not provided', async () => {
-      await generateJsonWith({ color: 'indigo' }); // no maxAttempts given
+      await generateJsonWith({ color: 'indigo' }); // no maxAttempts given（maxAttempts は指定していません。）
 
       expectRetriedWith({ maxAttempts: 7 });
     });
@@ -366,16 +392,25 @@ describe('BaseLlmClient', () => {
     it('should throw immediately without reporting if aborted', async () => {
       const abortError = new DOMException('Aborted', 'AbortError');
       // Abort during the API call, so the signal is aborted when checked
+      //
+      // 日本語
+      // API 呼び出し中に中断し、シグナルを確認する時点では中断済みにします。
       mockGenerateContent.mockImplementation(() => {
         abortController.abort();
         throw abortError;
       });
 
       // defaultOptions carries abortController.signal
+      //
+      // 日本語
+      // defaultOptions に abortController.signal が入ります。
       await expect(client.generateJson(defaultOptions)).rejects.toThrow(
         abortError,
       );
       // A cancellation is not an application error to report
+      //
+      // 日本語
+      // キャンセルはアプリケーションエラーとして報告しません。
       expect(reportError).not.toHaveBeenCalled();
     });
 
@@ -388,6 +423,9 @@ describe('BaseLlmClient', () => {
         'API returned an empty response for generateJson.',
       );
       // Should not double-report this specific error
+      //
+      // 日本語
+      // このエラーを重複して報告しないことを確認します。
       expect(reportError).not.toHaveBeenCalled();
     });
   });
@@ -502,6 +540,9 @@ describe('BaseLlmClient', () => {
 
   describe('generateText - streaming', () => {
     // A streamed 'summarize' request (no promptId) answered with 'summary'.
+    //
+    // 日本語
+    // promptId のない 'summarize' のストリーミング要求に 'summary' で応答します。
     const summarize = (extra: Partial<GenerateTextOptions>) => {
       streamYields(mockTextStream(['summary']));
       return client.generateText({
@@ -533,6 +574,10 @@ describe('BaseLlmClient', () => {
       expect(mockGenerateContentStream).toHaveBeenCalledTimes(1);
       // Same request object as the non-stream path: resolved model, contents,
       // and a config carrying the abortSignal.
+      //
+      // 日本語
+      // 非ストリーミングの場合と同じ要求オブジェクトです。解決済みのモデルと contents、
+      // abortSignal を含む config を渡します。
       expect(mockGenerateContentStream).toHaveBeenCalledWith(
         expect.objectContaining({
           model: 'test-model',
@@ -545,6 +590,9 @@ describe('BaseLlmClient', () => {
       );
       expect(mockGenerateContent).not.toHaveBeenCalled();
       // Deltas are concatenated, then trimmed once at the end.
+      //
+      // 日本語
+      // テキスト差分を順に連結し、最後に一度だけ前後の空白を取り除きます。
       expect(result.text).toBe('Hello, world');
       expect(result.usage).toEqual(usage);
       expect(result.hadToolCall).toBe(false);
@@ -646,6 +694,12 @@ describe('BaseLlmClient', () => {
       // never surfaces as a success) and, the signal not being aborted, is
       // reported like the non-streaming path. This is the
       // gateway-timeout-mid-inference scenario the PR targets.
+      //
+      // 日本語
+      // 途中までテキストの差分が届いてから失敗した場合、呼び出し全体を拒否します。
+      // 部分的なテキストが成功として返ることはありません。
+      // シグナルが中断されていないため、非ストリーミングの場合と同じようにエラーを報告します。
+      // この PR が対象とする、推論中にゲートウェイがタイムアウトするケースです。
       await expect(streamHi(failingStream())).rejects.toThrow(
         'connection reset',
       );
@@ -662,6 +716,11 @@ describe('BaseLlmClient', () => {
       // The catch block's `abortSignal.aborted` guard rethrows the original
       // error unwrapped and skips reportError, so a user cancellation
       // mid-stream surfaces verbatim and is not logged as an API failure.
+      //
+      // 日本語
+      // catch は abortSignal.aborted を確認し、中断済みなら元のエラーをそのまま投げ直します。
+      // reportError は呼ばないので、ストリーミング中のユーザーのキャンセルは元の値で伝わり、
+      // API の失敗としては記録されません。
       await expect(streamHi(abortingStream())).rejects.toThrow(
         'The operation was aborted.',
       );
@@ -672,6 +731,11 @@ describe('BaseLlmClient', () => {
       // A stream that closes immediately (no content, no usage) must resolve
       // to an empty string rather than throw: the boundary the streaming
       // branch introduces.
+      //
+      // 日本語
+      // 内容も使用量も返さず、すぐ終了するストリームを用意します。
+      // このストリーミング固有の境界条件では、
+      // 例外を投げず空文字列で解決するはずです。
       const result = await streamHi(mockTextStream([]));
 
       expect(result.text).toBe('');
@@ -682,6 +746,11 @@ describe('BaseLlmClient', () => {
       // Realistic Gemini/OpenAI shape: usageMetadata arrives on the last chunk
       // that *also* carries a text delta. Text and usage are read
       // independently per chunk, so reading usage must not drop that text.
+      //
+      // 日本語
+      // Gemini や OpenAI の実際の形式に合わせ、最後のチャンクには usageMetadata とテキスト差分の両方を含めます。
+      // 各チャンクのテキストと使用量は別々に読み取ります。
+      // 使用量を読み取っても、そのチャンクのテキストを落とさないことを確認します。
       const usage = {
         promptTokenCount: 5,
         candidatesTokenCount: 3,
@@ -727,6 +796,10 @@ describe('BaseLlmClient', () => {
       }) as unknown as Mocked<ContentGenerator>;
     // The registry knows only `entry`, under (authType, model) and, when
     // given, baseUrl.
+    //
+    // 日本語
+    // レジストリにあるのは entry だけです。authType と model の組で識別し、
+    // baseUrl が指定された場合はそれも使います。
     const registerOnly = (
       authType: AuthType,
       model: string,
@@ -746,6 +819,9 @@ describe('BaseLlmClient', () => {
       ...extra,
     });
     // Registers 'qwen3.7-plus' under `authType` at the token-plan baseUrl only.
+    //
+    // 日本語
+    // 'qwen3.7-plus' を authType で登録します。baseUrl はトークンプラン用だけです。
     const registerTokenPlan = (authType: AuthType) =>
       registerOnly(
         authType,
@@ -759,6 +835,9 @@ describe('BaseLlmClient', () => {
         tokenPlanUrl,
       );
     // generateJson for a 'go' prompt on `model`, answered by the fast generator.
+    //
+    // 日本語
+    // model 上の 'go' プロンプトで generateJson を実行し、高速モデルのジェネレーターが応答します。
     const generateJsonOn = (model: string) => {
       answerWithJson({ ok: true }, fastGenerateContent);
       return perModelClient().generateJson({
@@ -771,6 +850,10 @@ describe('BaseLlmClient', () => {
     };
     // `model` must be looked up, built and sent as the bare openai
     // 'shared-model' id.
+    //
+    // 日本語
+    // model は、プロバイダー指定を外した OpenAI の
+    // 'shared-model' の ID で検索・構築・送信される必要があります。
     const expectRoutedToSharedModel = async (model: string) => {
       registerOnly(AuthType.USE_OPENAI, 'shared-model', {
         id: 'shared-model',
@@ -1093,6 +1176,9 @@ describe('BaseLlmClient', () => {
 
     it('builds a per-model generator when model differs and is registered under another authType', async () => {
       // Main authType is QWEN_OAUTH; fast model only resolves under USE_ANTHROPIC.
+      //
+      // 日本語
+      // メインの authType は QWEN_OAUTH ですが、高速モデルは USE_ANTHROPIC でだけ解決できます。
       registerOnly(
         AuthType.USE_ANTHROPIC,
         fastModel,
@@ -1212,7 +1298,7 @@ describe('BaseLlmClient', () => {
     });
 
     it('fails closed (throws) for an unregistered model when failClosed is set', async () => {
-      getResolvedModel.mockReturnValue(undefined); // not registered anywhere
+      getResolvedModel.mockReturnValue(undefined); // not registered anywhere（どこにも登録されていません。）
 
       await expect(
         resolve('ghost-model', { failClosed: true }),
@@ -1261,6 +1347,11 @@ describe('BaseLlmClient', () => {
       // chatCompressionService passes both `model` and `stream: true`, so the
       // streaming branch must run on the resolveForModel-selected generator,
       // not the constructor-injected default.
+      //
+      // 日本語
+      // chatCompressionService は model と stream: true の両方を渡します。
+      // ストリーミングの経路も、resolveForModel が選んだジェネレーターを使う必要があります。
+      // コンストラクターから渡された既定のジェネレーターは使いません。
       getResolvedModel.mockReturnValue(anthropicKey());
       const usage = {
         promptTokenCount: 2,
@@ -1279,6 +1370,9 @@ describe('BaseLlmClient', () => {
 
       expect(fastGenerateContentStream).toHaveBeenCalledTimes(1);
       // Streamed against the resolved per-model identity, not the main model.
+      //
+      // 日本語
+      // メインモデルではなく、解決したモデル固有の識別情報でストリーミングします。
       expect(fastGenerateContentStream).toHaveBeenCalledWith(
         expect.objectContaining({
           model: fastModel,
@@ -1290,6 +1384,9 @@ describe('BaseLlmClient', () => {
         'p',
       );
       // The constructor-injected default generator must not be touched.
+      //
+      // 日本語
+      // コンストラクターから渡された既定のジェネレーターには触れないことを確認します。
       expect(mockGenerateContentStream).not.toHaveBeenCalled();
       expect(result.text).toBe('fast stream');
       expect(result.usage).toEqual(usage);
@@ -1430,6 +1527,9 @@ describe('BaseLlmClient', () => {
 
       expect(resolved.contentGenerator).toBe(mockContentGenerator);
       // Falls back to main authType for retry classification.
+      //
+      // 日本語
+      // 再試行の分類には、メインの authType をフォールバックとして使います。
       expect(resolved.retryAuthType).toBe(AuthType.QWEN_OAUTH);
       expect(mockCreateContentGenerator).not.toHaveBeenCalled();
     });
@@ -1439,6 +1539,12 @@ describe('BaseLlmClient', () => {
       // and the runtime view changes between calls: caching would pin the
       // first call's generator under the selector key and return it after the
       // view has unwound.
+      //
+      // 日本語
+      // 未登録のモデル指定は getCurrentContentGenerator() へフォールバックします。
+      // このテストでは呼び出しの間にランタイムビューが変わります。
+      // キャッシュすると最初のジェネレーターがモデル指定のキーに紐づき、
+      // 元のビューを抜けた後にも返ることになります。
       getResolvedModel.mockReturnValue(undefined);
       const firstRuntimeGenerator = bareGenerator();
       const secondRuntimeGenerator = bareGenerator();
@@ -1469,6 +1575,10 @@ describe('BaseLlmClient', () => {
       expect(resolved.contentGenerator).toBe(mockContentGenerator);
       // retryAuthType still reflects the target provider: failing to build the
       // generator does not change which provider's retry policy applies.
+      //
+      // 日本語
+      // retryAuthType は対象プロバイダーを引き続き表します。
+      // ジェネレーターの構築に失敗しても、どのプロバイダーの再試行ポリシーを使うかは変わりません。
       expect(resolved.retryAuthType).toBe(AuthType.USE_ANTHROPIC);
     });
 
@@ -1517,6 +1627,10 @@ describe('BaseLlmClient', () => {
   describe('output budget is window-aware (issue #13208)', () => {
     // `estimateContentTokens` counts chars/4 for ASCII text, so a prompt of
     // `tokens` tokens is `tokens * 4` characters.
+    //
+    // 日本語
+    // estimateContentTokens は ASCII テキストの文字数を4で割ります。
+    // tokens トークン分のプロンプトは tokens * 4 文字です。
     const promptOfTokens = (tokens: number) => [
       userText('x'.repeat(tokens * 4)),
     ];
@@ -1525,6 +1639,12 @@ describe('BaseLlmClient', () => {
     // same-model path and hands this window back. Omitting
     // `contextWindowSize` leaves it unconfigured, which is how the budget
     // falls back to `tokenLimit(model, 'input')`.
+    //
+    // 日本語
+    // セッションのモデルを model に固定し、resolveForModel が同じモデルの経路で
+    // このウィンドウサイズを返すようにします。
+    // contextWindowSize を省くと未設定になり、
+    // 予算は tokenLimit(model, 'input') にフォールバックします。
     function useWindow(model: string, contextWindowSize?: number) {
       mockConfig.getModel.mockReturnValue(model);
       mockConfig.getContentGeneratorConfig.mockReturnValue({
@@ -1535,6 +1655,9 @@ describe('BaseLlmClient', () => {
     }
 
     // `maxOutputTokens` on the config actually handed to the generator.
+    //
+    // 日本語
+    // 実際にジェネレーターへ渡した config の maxOutputTokens です。
     const sentBudget = (generator = mockGenerateContent) =>
       (
         generator.mock.calls.at(-1)?.[0] as
@@ -1545,6 +1668,11 @@ describe('BaseLlmClient', () => {
     // `thinkingConfig` on that same config: its `thinkingBudget` is the
     // request-local cap `anthropicContentGenerator` clamps `budget_tokens`
     // against, so an emitted budget is only usable if this comes down with it.
+    //
+    // 日本語
+    // 同じ config の thinkingConfig です。thinkingBudget は、
+    // anthropicContentGenerator が budget_tokens を制限する際の、リクエスト固有の上限です。
+    // 送信する予算を小さくするには、この上限も合わせて下げる必要があります。
     const sentThinking = () =>
       (
         mockGenerateContent.mock.calls.at(-1)?.[0] as
@@ -1563,6 +1691,12 @@ describe('BaseLlmClient', () => {
     // carried, priced the way the budget prices it: the declaration is read
     // back off the mock rather than rebuilt so the assertion measures the
     // production shape, not a copy that could drift from it.
+    //
+    // 日本語
+    // 最後の要求で実際に送信した tools のペイロードの推定サイズです。
+    // 予算計算と同じ方法で見積もり、宣言はモックから読み戻します。
+    // テストで宣言を組み直すと実装と食い違う可能性があるため、
+    // アサーションでは実際に送る形式を測ります。
     const sentToolsTokens = (generator = mockGenerateContent) => {
       const tools = (
         generator.mock.calls.at(-1)?.[0] as
@@ -1592,6 +1726,13 @@ describe('BaseLlmClient', () => {
     // `resolveSlimmingConfig`, where env outranks the mocked settings — so an
     // ambient value in a dev shell or a CI job decides these cases instead of
     // the mocks. Clear them per case and put back whatever was there.
+    //
+    // 日本語
+    // どちらの環境変数もテスト対象の処理が読みます。QWEN_CODE_MAX_OUTPUT_TOKENS は明示的な上限です。
+    // QWEN_IMAGE_TOKEN_ESTIMATE は resolveSlimmingConfig を通して読みます。
+    // ここでは環境変数がモックの設定より優先するため、
+    // 開発シェルや CI に値があると、モックに代わってテストの結果を左右します。
+    // 各ケースで値を消去し、終わったら元に戻します。
     beforeEach(() => {
       vi.stubEnv('QWEN_CODE_MAX_OUTPUT_TOKENS', undefined);
       vi.stubEnv('QWEN_IMAGE_TOKEN_ESTIMATE', undefined);
@@ -1599,6 +1740,10 @@ describe('BaseLlmClient', () => {
 
     // `useWindow` replaces these implementations for good (`clearAllMocks`
     // keeps implementations), so the rest of the file needs them back.
+    //
+    // 日本語
+    // useWindow は実装を差し替え、clearAllMocks でも差し替えた実装は残ります。
+    // このファイルの残りのテストのため、元の実装へ戻します。
     afterEach(() => {
       vi.unstubAllEnvs();
       mockConfig.getModel.mockReturnValue('test-model');
@@ -1618,6 +1763,11 @@ describe('BaseLlmClient', () => {
       // 131_072 − 100_000 = 31_072 of room, under the model's 64_000 output
       // ceiling: the budget is the room actually left, so
       // prompt + max_tokens == window.
+      //
+      // 日本語
+      // 131_072 − 100_000 = 31_072 の余裕があり、モデルの出力上限64_000を下回ります。
+      // 予算は実際の残りに等しく、
+      // prompt + max_tokens == window になります。
       expect(sentBudget()).toBe(31_072);
       expect(100_000 + 31_072).toBeLessThanOrEqual(131_072);
     });
@@ -1639,6 +1789,14 @@ describe('BaseLlmClient', () => {
       // not going to, so the value passes through even when it exceeds the
       // configured one. The fixed-constant callers are not window-budgeted —
       // see the caveat on `budgetOutputTokensForWindow`.
+      //
+      // 日本語
+      // 圧縮の computeCompactionOutputBudget（#7960）など、受信側のウィンドウを基準に
+      // 呼び出し元が予算を設定した値を、ここで再び制限してはいけません。
+      // 実際に送信しない先のウィンドウに合わせてリクエストを縮めることになるためです。
+      // その値がここで設定されたウィンドウを超えても、そのまま通します。
+      // 固定の定数を渡す呼び出し元は、ウィンドウに応じて予算を計算しません。
+      // budgetOutputTokensForWindow の注意書きを参照してください。
       useWindow('qwen3-coder-plus', 131_072);
 
       await askText('qwen3-coder-plus', 100_000, {
@@ -1663,6 +1821,11 @@ describe('BaseLlmClient', () => {
       // The room is priced against the `respond_in_schema` declaration too,
       // so the emitted cap sits below the plain `window − prompt` by the
       // schema's wire size; prompt + cap + schema still fit the window.
+      //
+      // 日本語
+      // respond_in_schema の宣言サイズも考慮して残りを見積もります。
+      // 送信する上限は、単純な window − prompt から伝送時の
+      // スキーマサイズを引いた値になり、プロンプト・出力・スキーマがウィンドウに収まります。
       const budget = sentBudget();
       const schemaTokens = sentToolsTokens();
       expect(schemaTokens).toBeGreaterThan(0);
@@ -1679,6 +1842,14 @@ describe('BaseLlmClient', () => {
       // 100_000-token prompt sends ~141_072 against a 131_072 window and
       // comes back an unretried 400 — exactly the regression the budget
       // exists to prevent.
+      //
+      // 日本語
+      // このテストが検出するのは、残りの見積もりにプロンプトだけを入れた場合の失敗です。
+      // window − prompt の31_072を出力し、送信時に宣言のサイズが加わります。
+      // 約10_000トークンのスキーマを100_000トークンのプロンプトに加えると、
+      // 131_072のウィンドウに対して約141_072を送ることになります。
+      // 再試行されない400応答になり、
+      // この予算計算が防ぐ回帰に当たります。
       const schema = {
         type: 'object',
         properties: Object.fromEntries(
@@ -1717,6 +1888,16 @@ describe('BaseLlmClient', () => {
       // emits `window − prompt`, so the wire adds the schema on top and
       // overshoots by exactly its size — the unretried 400 the budget exists
       // to prevent, on a caller that sets `maxAttempts: 1`.
+      //
+      // 日本語
+      // 実際の呼び出し元で起こる失敗を検証します。goals/goal-verifier.ts は、
+      // responseMimeType と responseJsonSchema を
+      // テキストモードの runSideQuery に渡し、独自の maxOutputTokens は指定しません。
+      // openaiContentGenerator/pipeline.ts はスキーマを
+      // response_format.json_schema として送信します。
+      // プロンプトだけを考慮して window − prompt を出力すると、
+      // 送信時のスキーマのサイズだけウィンドウを超え、400になって再試行されません。
+      // maxAttempts: 1 の呼び出し側で、この失敗を予算計算が防ぎます。
       const schema = {
         type: 'object',
         properties: Object.fromEntries(
@@ -1758,6 +1939,10 @@ describe('BaseLlmClient', () => {
     it('falls back to the model input limit when no window is configured', async () => {
       // `deepseek-r1` is not in the catalog, so the curated tables apply:
       // input 131_072, output 65_536 → `defaultOutputCeiling` 64_000.
+      //
+      // 日本語
+      // deepseek-r1 はカタログにないので、個別に用意した対応表を使います。
+      // 入力131_072、出力65_536から、defaultOutputCeiling は64_000になります。
       useWindow('deepseek-r1');
 
       await askText('deepseek-r1', 100_000);
@@ -1773,6 +1958,11 @@ describe('BaseLlmClient', () => {
       // 200_000 − 100_000 = 100_000 of room, above the 64_000 ceiling: the
       // window is not what binds, so the budget emits nothing and the wire
       // keeps applying its own output limit as it did before this change.
+      //
+      // 日本語
+      // 200_000 − 100_000 = 100_000 の余裕があり、64_000の上限を超えます。
+      // ウィンドウの残りが制限になるわけではないので、予算から出力上限を指定せず、
+      // 送信先固有の上限が従来どおり使われます。
       expect(sentBudget()).toBeUndefined();
     });
 
@@ -1784,6 +1974,15 @@ describe('BaseLlmClient', () => {
       // (`OUTPUT_PATTERNS`'s `[/^gemini-/, LIMITS['8k']]` row) against a
       // 65_536 backend default — `/summary`, web-fetch extraction and the
       // vision bridge truncated with no `finishReason` to reveal it.
+      //
+      // 日本語
+      // Gemini と Vertex の送信処理（llm-content-generator.ts）と、
+      // OpenAI Responses の送信処理（responses-pipeline.ts）は、
+      // defaultOutputCeiling を参照せず、出力上限を送っていませんでした。
+      // 無条件に指定すると、gemini-2.5-* の補助クエリすべてを
+      // OUTPUT_PATTERNS の [/^gemini-/, LIMITS['8k']] により8_192へ制限します。
+      // バックエンドの既定値は65_536です。/summary、web-fetch の抽出、画像を扱う橋渡しでは、
+      // finishReason が返らないまま出力が切り詰められていました。
       useWindow('gemini-2.5-pro', 1_000_000);
 
       await askText('gemini-2.5-pro', 100);
@@ -1796,6 +1995,11 @@ describe('BaseLlmClient', () => {
       // The `deepseek-r1-distill-llama-8b` shape from the issue: a 32_768
       // window against a 64_000 output ceiling. Without a window term the
       // whole ceiling went on the wire, so any non-empty prompt overflowed.
+      //
+      // 日本語
+      // issue にある deepseek-r1-distill-llama-8b の例です。
+      // ウィンドウは32_768で、出力上限は64_000です。
+      // ウィンドウを考慮しないと上限をそのまま送るので、空でないプロンプトはすべて枠を超えました。
       useWindow('deepseek-r1', 32_768);
 
       await askText('deepseek-r1', 100);
@@ -1809,6 +2013,13 @@ describe('BaseLlmClient', () => {
       // MIN_CLAMPED_OUTPUT_TOKENS (4_000) and still requests 9_000 total. The
       // side-query budget emits the room itself instead, so the invariant
       // holds.
+      //
+      // 日本語
+      // issue の2つ目の例です。8_192のウィンドウに5_000トークンのプロンプトを送ります。
+      // clampOutputTokensToWindow は残りを
+      // MIN_CLAMPED_OUTPUT_TOKENS の4_000まで引き上げるため、合計9_000を要求します。
+      // 補助クエリの予算では実際の残りをそのまま上限に設定し、
+      // ウィンドウの制約を守ります。
       useWindow('deepseek-r1', 8_192);
 
       await askText('deepseek-r1', 5_000);
@@ -1827,6 +2038,17 @@ describe('BaseLlmClient', () => {
       // as a normal success — `generateText` returns no `finishReason`, so
       // `tools/web-fetch.ts` stores that body as the page extract. Base sent
       // no output limit and a validating backend rejected the overflow loudly.
+      //
+      // 日本語
+      // プロンプトが実際には大きすぎない場合にも到達します。
+      // 推定値は実際の値より小さくも大きくもなります。2バイトの PNG に
+      // 運用者の固定 imageTokenEstimate を適用し、5_300トークンのテキストを加えると、
+      // 8_192のウィンドウに対して見積もりは8_300で、room が負になります。
+      // 実際のペイロードは収まる可能性があります。計算上の残りを出力上限にすると、
+      // 短い断片しか返せない要求を送り、それを成功として報告してしまいます。
+      // generateText は finishReason を返さないため、
+      // tools/web-fetch.ts は断片をページの抽出結果として保存します。
+      // 基点では出力上限を送らず、検証するバックエンドは超過を明示的に拒否しました。
       useWindow('deepseek-r1', 8_192);
 
       await askText('deepseek-r1', 9_000);
@@ -1841,6 +2063,14 @@ describe('BaseLlmClient', () => {
       // raw page on a throw, and its sole empty-body guard cannot see a
       // non-empty one. Base put the 64 000 ceiling on the wire, so
       // `8_180 + 64_000 > 8_192` was rejected loudly and that fallback fired.
+      //
+      // 日本語
+      // 上と隣り合う境界のケースです。残り12トークンは正の値でも、
+      // max_tokens: 12 で返るのは短い断片で、完全な結果に見えます。
+      // tools/web-fetch.ts がフォールバックを選ぶ条件も、この挙動に関わります。
+      // 例外が起きたときだけページの原文へフォールバックします。空の本文を検出する判定では、
+      // 空でない短い断片は検出できません。基点では64_000の出力上限をそのまま送っていたため、
+      // 8_180 + 64_000 > 8_192 が明示的に拒否され、フォールバックが動きました。
       useWindow('deepseek-r1', 8_192);
 
       await askText('deepseek-r1', 8_180);
@@ -1854,6 +2084,13 @@ describe('BaseLlmClient', () => {
       // exactly the instruction's size: a 2_000-token instruction on an 8_192
       // window leaves 6_092, not 8_092. The sibling side-query budget counts
       // this term (services/chatCompressionService.ts `getColdInputEstimate`).
+      //
+      // 日本語
+      // systemInstruction は要求と一緒に送られますが contents には含まれません。
+      // contents だけで残りを計算すると、システム指示のサイズ分だけ出力予算を過大に設定します。
+      // 8_192のウィンドウで2_000トークンの指示を使う場合、残りは8_092ではなく6_092です。
+      // 別の補助クエリの予算計算では、この項目も見積もりに入れます。
+      // services/chatCompressionService.ts の getColdInputEstimate を参照してください。
       useWindow('qwen3-coder-plus', 8_192);
 
       await askText('qwen3-coder-plus', 100, {
@@ -1868,6 +2105,12 @@ describe('BaseLlmClient', () => {
     // `appendSystemInstruction` in utils/sideQuery.ts produces every one of
     // those. Pin the three non-string branches: collapsing the shape-narrowing
     // to `parts = [value]` must redden the Content and Part[] cases.
+    //
+    // 日本語
+    // 宣言上の型は string | Part | Part[] | Content です。
+    // utils/sideQuery.ts の appendSystemInstruction は、これらすべての形式を生成します。
+    // 文字列以外の3種類も検証します。
+    // 型の絞り込みを parts = [value] だけにすると、Content と Part[] のケースが失敗するはずです。
     it.each<[string, NonNullable<GenerateTextOptions['systemInstruction']>]>([
       ['Content', { role: 'user', parts: [{ text: 'y'.repeat(2_000 * 4) }] }],
       ['Part[]', [{ text: 'y'.repeat(2_000 * 4) }]],
@@ -1885,6 +2128,12 @@ describe('BaseLlmClient', () => {
       // `resolveSlimmingConfig(...).imageTokenEstimate`; the 1_600 default here
       // would under-price each image, over-state the room by the difference
       // and grant a `max_tokens` the window cannot hold.
+      //
+      // 日本語
+      // 送信経路の他の推定処理は、すべて resolveSlimmingConfig(...).imageTokenEstimate を使います。
+      // この場所だけ既定の1_600を使うと、
+      // 画像ごとに推定値が小さくなり、その差だけウィンドウの残りを過大に見積もります。
+      // その結果、ウィンドウに収まらない max_tokens を設定します。
       mockConfig.getModel.mockReturnValue('deepseek-r1');
       mockConfig.getContentGeneratorConfig.mockReturnValue({
         model: 'deepseek-r1',
@@ -1892,6 +2141,10 @@ describe('BaseLlmClient', () => {
         contextWindowSize: 32_768,
         // `slimCompactionInput` keeps an `inlineData` part only for a target
         // that declares the modality.
+        //
+        // 日本語
+        // slimCompactionInput は、対象モデルがそのモダリティに対応する場合だけ
+        // inlineData の part を残します。
         modalities: { image: true },
       });
       mockConfig.getChatCompression.mockReturnValue({
@@ -1920,6 +2173,13 @@ describe('BaseLlmClient', () => {
       // `[image: image/png]` placeholder — 5 estimated tokens, not the 1_600
       // the raw `inlineData` part is charged. Feeding the pre-slimming
       // `contents` to the budget instead would emit 8_192 - 1_600 = 6_592.
+      //
+      // 日本語
+      // 予算を計算するのは slimCompactionInput の後です。この対象モデルは image に対応しないため、
+      // リクエストが実際に送るのは18文字の
+      // [image: image/png] のプレースホルダーです。推定は5トークンで、
+      // 生の inlineData に対する1_600トークンは使いません。
+      // 縮小前の contents で計算すると、出力上限は 8_192 - 1_600 = 6_592 になります。
       useWindow('deepseek-r1', 8_192);
       mockGenerateContent.mockResolvedValue(createMockTextResponse('ok'));
 
@@ -1946,6 +2206,15 @@ describe('BaseLlmClient', () => {
       // 25 536 goes out beside `budget_tokens: 25 535` — one visible token,
       // no `respond_in_schema` call, `generateJson` returns `{}`, and the
       // session silently disappears from the report.
+      //
+      // 日本語
+      // /insight はセッション全体のトランスクリプトを、
+      // thinkingConfig: { includeThoughts: true } を付け、maxOutputTokens を設定せずに送ります。
+      // services/insight/generators/DataProcessor.ts を参照してください。
+      // Anthropic の手動推論設定を使う経路は budget_tokens を max_tokens - 1 に制限します。
+      // 予算を一方にしか指定しないと、出力25_536に対して budget_tokens: 25_535 となり、可視出力は1トークン分です。
+      // respond_in_schema は呼び出されず、generateJson は {} を返します。
+      // その結果、セッションがレポートから通知なく抜け落ちます。
       useWindow('qwen3-coder-plus', 65_536);
 
       await askText('qwen3-coder-plus', 40_000, {
@@ -1955,6 +2224,10 @@ describe('BaseLlmClient', () => {
       const budget = sentBudget() ?? 0;
       // `?? budget` is the unpaired arm: without the pairing the whole emitted
       // budget is what reasoning would take, which is the starvation itself.
+      //
+      // 日本語
+      // ?? budget の経路は推論用の予算を組にして渡さない場合です。
+      // 推論が送信した予算のすべてを使うことになり、可視出力の余裕がなくなります。
       const thinkingBudget = sentThinking()?.thinkingBudget ?? budget;
 
       expect(budget).toBe(25_536);
@@ -1968,6 +2241,13 @@ describe('BaseLlmClient', () => {
       // capping anyway would answer with a stub, and forcing the 1 024 floor
       // would silently discard the reasoning the caller asked for. Uncapped
       // keeps `includeThoughts` and fails loudly, as base did.
+      //
+      // 日本語
+      // 8_192 − 7_000 = 1_192 の余裕があります。手動推論設定の経路では、
+      // budget_tokens が1_024未満なら思考を無効にするので、可視出力も確保できる有効な配分がありません。
+      // 出力を制限しても短い断片しか返らず、推論の下限1_024を強制しても
+      // 要求した推論を損ないます。
+      // 出力上限を指定しなければ、基点と同様、includeThoughts を保持しつつ失敗を明示できます。
       useWindow('deepseek-r1', 8_192);
 
       await askText('deepseek-r1', 7_000, {
@@ -1990,6 +2270,19 @@ describe('BaseLlmClient', () => {
       // `if (!thinking)` routes this into the split instead, where
       // `Math.floor(1_192 / 2)` = 596 falls below the 1 024 floor and the
       // request goes out with no budget at all - the #13208 overflow itself.
+      //
+      // 日本語
+      // utils/sideQuery.ts の applyThinkingDefault が、
+      // 独自の設定を持たない補助クエリすべてに thinkingConfig: { includeThoughts: false } を設定します。
+      // runSideQuery は maxOutputTokens を追加しないので、
+      // 実装ではこの経路が既定です。12の呼び出し元がすべてここを通り、
+      // tools/web-fetch.ts の609行目は config 自体を渡しません。
+      // 上と同じく、残りは 8_192 - 7_000 = 1_192 です。
+      // 推論を配分する場合は上限を設定できませんでしたが、推論を無効にした場合は
+      // 残りすべてを可視出力として送信できます。
+      // ガードを if (!thinking) だけにすると、誤って配分する経路に入ります。
+      // Math.floor(1_192 / 2) の596が下限1_024を下回り、
+      // 予算なしで送信することになります。#13208 の超過が再発するケースです。
       useWindow('deepseek-r1', 8_192);
 
       await askText('deepseek-r1', 7_000, {
@@ -2000,6 +2293,10 @@ describe('BaseLlmClient', () => {
       expect(7_000 + 1_192).toBeLessThanOrEqual(8_192);
       // Apart from the budget the request is returned as built: no
       // `thinkingBudget` is invented for a caller that asked for no reasoning.
+      //
+      // 日本語
+      // 予算以外の部分は、組み立てた要求をそのまま返します。
+      // 推論を要求していない呼び出し元に thinkingBudget を追加しません。
       expect(sentThinking()).toEqual({ includeThoughts: false });
     });
 
@@ -2010,6 +2307,14 @@ describe('BaseLlmClient', () => {
       // before the split, so the emitted budget is the same but no
       // `thinkingBudget` key may appear: `if (!thinking)` alone would pair
       // 12 768 here, and `sentBudget()` cannot tell the two apart.
+      //
+      // 日本語
+      // 推論予算と組み合わせて送るテストと同じウィンドウおよびプロンプトです。
+      // 残り25_536は配分可能で、includeThoughts: true の場合は実際に配分します。
+      // 思考が無効ならガードで配分前に戻ります。
+      // 送信する出力予算は同じでも、
+      // thinkingBudget キーがあってはいけません。if (!thinking) だけでは
+      // 12_768を一緒に設定しますが、sentBudget() では違いを検出できません。
       useWindow('qwen3-coder-plus', 65_536);
 
       await askText('qwen3-coder-plus', 40_000, {
@@ -2033,6 +2338,20 @@ describe('BaseLlmClient', () => {
       // nothing either way). Deleting `contextWindowSize` from
       // `ResolvedGeneratorForModel`, or the `?? tokenLimit(...)` arm that
       // supplies it here, must redden it.
+      //
+      // 日本語
+      // 補助クエリは既定で高速モデルを使います。
+      // 同じプロバイダーの対象モデルのレジストリ項目にウィンドウ指定がなければ、
+      // { ...parentConfig } からセッションモデルの値を継承します。
+      // その値が数値なので、?? tokenLimit(targetModel, 'input') の分岐を経なければ、
+      // ウィンドウがセッションモデルの値のままになります。
+      // セッションの test-model は8_192で、指定のない対象 deepseek-r1 は対応表で131_072です。
+      // 継承した値で予算を計算すると余裕がまったくありません。
+      // 下のアサーションが通るには、対象モデルのウィンドウを使い、
+      // そのウィンドウが出力予算を実際に制限する必要があります。
+      // 十分な余裕があれば、どちらの経路でも上限を指定しません。
+      // ResolvedGeneratorForModel から contextWindowSize を削除するか、
+      // ここで値を補う ?? tokenLimit(...) の分岐を削除すると、テストは失敗するはずです。
       useWindow('test-model', 8_192);
       mockConfig.getModelsConfig.mockReturnValue({
         getResolvedModel: vi.fn().mockReturnValue({
@@ -2046,6 +2365,10 @@ describe('BaseLlmClient', () => {
         authType: AuthType.USE_GEMINI,
         // what the real builder hands back for a same-provider target that
         // declares no window of its own: the session's, inherited
+        //
+        // 日本語
+        // 同じプロバイダーの対象モデルで固有のウィンドウを宣言していない場合に、
+        // 実際のビルダーが返す、セッションから継承した値です。
         contextWindowSize: 8_192,
       });
       const targetGenerateContent = vi
@@ -2072,6 +2395,15 @@ describe('BaseLlmClient', () => {
       // target (`qwen3-coder-plus`, 64_000) — the budget still fits the
       // window it was handed. The generator-error fallback returns the same
       // config object, so it budgets identically.
+      //
+      // 日本語
+      // 仕様上の注意です。対象モデルが登録されていない場合、
+      // createRuntimeViewForModel はメインのジェネレーターにフォールバックし、
+      // model は解決した対象モデルのままで、config はセッションのものを返します。
+      // ウィンドウはセッションモデルの8_192で、出力上限は
+      // 対象モデルの qwen3-coder-plus の64_000です。
+      // 予算は渡されたウィンドウに収まります。ジェネレーターの構築エラー時のフォールバックも
+      // 同じ config オブジェクトを返すため、予算計算は同じです。
       useWindow('test-model', 8_192);
 
       await askText('qwen3-coder-plus', 100);
@@ -2088,6 +2420,12 @@ describe('BaseLlmClient', () => {
       // cleared settings value falls through to `tokenLimit(model, 'input')`
       // (131_072, as the unconfigured-window case above) instead of becoming
       // the window term and flooring the request to `max_tokens: 1`.
+      //
+      // 日本語
+      // config.ts は contextWindowSize <= 0 を未設定として扱います。
+      // 設定値を消去すると tokenLimit(model, 'input') へフォールバックします。
+      // 上の未設定時と同じ131_072になり、消去した値で
+      // ウィンドウを計算して max_tokens: 1 へ切り詰めることはありません。
       useWindow('deepseek-r1', 0);
 
       await askText('deepseek-r1', 100_000);
@@ -2102,6 +2440,14 @@ describe('BaseLlmClient', () => {
       // that ignores the env var silently displaces the documented override —
       // and can even raise the wire value. The override therefore has to be
       // the term the room is compared against, not a value this layer emits.
+      //
+      // 日本語
+      // 両プロバイダーが上書きを読むのは、要求に固有の出力上限がない場合だけです。
+      // provider/default.ts の applyOutputTokenLimit と、
+      // anthropicContentGenerator.ts の buildSamplingParameters を参照してください。
+      // 環境変数を無視する予算計算は、仕様上の上書きを暗黙に無効にし、
+      // 実際に送る値を増やしてしまう場合もあります。
+      // 上書きは残りと比較するための上限として使い、この層から値自体を送信する必要はありません。
       const ENV_KEY = 'QWEN_CODE_MAX_OUTPUT_TOKENS';
 
       it('caps the budget at the override instead of raising it', async () => {
@@ -2113,6 +2459,13 @@ describe('BaseLlmClient', () => {
         // the provider applies 2_000 itself. An env-blind budget would compare
         // against the model's own 32_768 ceiling instead, find the window
         // binding, and put 5_000 on the wire — 2.5x what was asked for.
+        //
+        // 日本語
+        // 5_100 − 100 = 5_000 の残りは、運用者の上限2_000より大きい値です。
+        // ここでは上書きが制限になるため予算計算は要求を変更せず、
+        // プロバイダーが2_000を適用します。環境変数を見ない場合はモデル固有の
+        // 32_768と比較して、ウィンドウが制限だと判断し、
+        // 指定の2.5倍に当たる5_000を送ってしまいます。
         await askText('qwen3-coder-plus', 100);
 
         expect(sentBudget()).toBeUndefined();
@@ -2126,6 +2479,10 @@ describe('BaseLlmClient', () => {
 
         // The room left in the window still binds: the override must not lift
         // the budget back over it.
+        //
+        // 日本語
+        // ウィンドウの残りが引き続き制限になるので、
+        // 上書きによって予算が残りを超えないようにします。
         expect(sentBudget()).toBe(32_668);
       });
 
@@ -2145,6 +2502,14 @@ describe('BaseLlmClient', () => {
         // with a value below it, an implementation doing the opposite
         // (`Math.min(callerValue, envOverride)`, override winning) returns the
         // same number and this case cannot tell the two apart.
+        //
+        // 日本語
+        // 仕様上、要求の明示的な値が環境変数による上書きより優先します。
+        // 補助クエリに予算計算を加える前も同じでした。
+        // その優先順位を確認するには、呼び出し側の値を上書き値より大きくする必要があります。
+        // 上書きより小さい値を使うと、優先順位を逆にした
+        // Math.min(callerValue, envOverride) でも同じ値になるため、
+        // このテストでは違いが分かりません。
         process.env[ENV_KEY] = '2000';
         useWindow('qwen3-coder-plus', 131_072);
 
@@ -2169,6 +2534,21 @@ describe('BaseLlmClient', () => {
         // `hasExplicitOutputLimit` is true for it, so `applyOutputTokenLimit`
         // and Anthropic's `buildSamplingParameters` both clamp 60_000 and
         // 100_000 to the same 32_768.
+        //
+        // 日本語
+        // 上書きはモデル上限の既定値を置き換えます。
+        // 運用者が指定した値が defaultOutputCeiling を超えても、
+        // メインターンと同じように補助クエリで送信されます。
+        // この差を観測するには、ウィンドウの制限を両方の値の間に置きます。60_100では残り60_000で、
+        // モデルの自動上限32_000より大きく運用者の上書きより小さい値です。
+        // 両方の上限を組み合わせて計算してしまうと、ここで32_000を送ります。
+        //
+        // プロバイダーで切り詰めないモデルを使う必要があります。
+        // test-model はカタログや OUTPUT_PATTERNS にないため、
+        // この層が出した値がそのまま送られます。qwen3-coder-plus では、この違いを検証できません。
+        // hasExplicitOutputLimit が true で、applyOutputTokenLimit と
+        // Anthropic の buildSamplingParameters がそれぞれ60_000と100_000を
+        // 同じ32_768に制限するためです。
         process.env[ENV_KEY] = '100000';
         useWindow('test-model', 60_100);
 
@@ -2183,6 +2563,13 @@ describe('BaseLlmClient', () => {
         // sit above the override to pin that direction, and the window has to
         // bind between them: at 40_100 the room is 40_000, so a budget that
         // compared against the 2_000 override would emit nothing at all.
+        //
+        // 日本語
+        // 仕様上、この上書きは設定の samplingParams.max_tokens があれば、
+        // そちらに置き換わります。
+        // 優先順位を確認するにはサンプリング値を上書きより大きくし、
+        // ウィンドウの残りをその中間にします。40_100のウィンドウなら残り40_000なので、
+        // 上書きの2_000と比較する誤った予算計算では値を送らないことになります。
         process.env[ENV_KEY] = '2000';
         mockConfig.getModel.mockReturnValue('qwen3-coder-plus');
         mockConfig.getContentGeneratorConfig.mockReturnValue({
@@ -2215,6 +2602,25 @@ describe('BaseLlmClient', () => {
         // resolves to `DEFAULT_OUTPUT_TOKEN_LIMIT`, and `tokenLimits.ts` states
         // that catalog-only limits "must not clamp a user's endpoint-specific
         // override" — the `test-model` case above is what pins that.
+        //
+        // 日本語
+        // 上書きは運用者による上限であり、モデル自身の出力上限を超える値は送れません。
+        // Gemini と Vertex、および OpenAI Responses の2系統の送信処理は、
+        // それぞれの側では出力上限を切り詰めません。
+        // Responses は要求の値をそのまま max_output_tokens に入れます。
+        // responses-pipeline.ts の reconcileMaxTokens を参照してください。
+        // 対応するチャットの経路は provider/default.ts の applyOutputTokenLimit で、
+        // API エラーを避けるためモデルの制限まで切り詰めます。
+        // 他の2系統では、出力上限131_072のモデルに172_000を指定すると、そのまま送られます。
+        // サーバーは400を返し、utils/retry.ts では再試行しません。
+        // 補助クエリの予算計算以前は、同じリクエストに
+        // max_tokens が存在せず成功していました。
+        //
+        // 切り詰めの条件には hasExplicitOutputLimit を使います。
+        // tokenLimit(model, 'output') を無条件に使うと、どちらの表にもない ID が
+        // DEFAULT_OUTPUT_TOKEN_LIMIT へ解決されます。tokenLimits.ts では、
+        // カタログだけにある上限でエンドポイント固有のユーザーの上書きを制限しないと定めています。
+        // 上の test-model のケースでこの挙動を検証します。
         process.env[ENV_KEY] = '200000';
         useWindow('gpt-5', 272_000);
 
@@ -2222,6 +2628,12 @@ describe('BaseLlmClient', () => {
         // an output-blind comparison emits it, but above `gpt-5`'s 131_072 output
         // maximum, so the override cannot authorize it and the wire keeps its
         // pre-budget behaviour of sending nothing.
+        //
+        // 日本語
+        // 272_000 − 100_000 = 172_000 の余裕は運用者の200_000を下回るため、
+        // 出力上限を見ない計算では、そのまま送信します。
+        // gpt-5 の131_072の出力上限を超えるので、上書きがあっても送信できません。
+        // 送信処理は、予算計算を加える前と同様に値を指定しません。
         await askText('gpt-5', 100_000);
 
         expect(sentBudget()).toBeUndefined();

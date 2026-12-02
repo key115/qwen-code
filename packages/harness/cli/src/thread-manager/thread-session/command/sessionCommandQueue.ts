@@ -58,6 +58,8 @@ export class SessionCommandQueue {
       isMeta: msg.isMeta ?? msg.isSynthetic,
       // A stream-json connection is bound to exactly one session. The wire field
       // is output metadata, not an input routing selector.
+      // stream-json の接続は必ず１セッションに対応する。通信のこのフィールドは
+      // 出力用メタデータであり、入力の振り分けには使わない。
       sessionId: this.sessionId,
       stopHookActive: msg.stopHookActive,
       // 用户随本轮输入选中的 Skill；mid-turn 注入走 core 的 drainMidTurnQueue。

@@ -50,6 +50,17 @@ import java.util.function.Supplier;
  * requires a live, non-draining binding and an unsettled execution. A failure
  * anywhere leaves the worker channel unacknowledged, so the close keeps
  * refusing rather than releasing storage whose bytes never arrived.
+ *
+ * 日本語
+ * 外部ワーカーがフォアグラウンド Shell の出力を収録するとき、Broker はコントロールプレーン側のプロデューサーを務める（#15512 段階 C）。
+ *
+ * <p>外部ワーカーはコントロールプレーンの認証情報を持たない。自身の収録用ストアを保持し、読み取り専用で公開する。
+ * このクラスはワーカーのチャネルを開き、プロデューサーとしてバイト列を元の公開先へ移し、公開済みのセグメントから結果マニフェストと
+ * ページを組み立て直して公開を完了させる。それから各ストリームの空の EOF も含め、ワーカーのシーケンスを確認応答する。
+ * EOF の確認がないとワーカーは {@code undrained} を報告し、検査付き停止に失敗する。
+ *
+ * <p>プロデューサー経路には稼働中でドレインに入っていない紐付けと未確定の実行が必要なため、すべてのステップを実行の確定前に行う。
+ * 途中で失敗するとワーカーのチャネルは未確認のままなので、バイト列が届かなかったストレージを解放せず、クローズは引き続き拒否される。
  */
 public final class ExternalShellPublicationProducer
         implements ExternalShellPublication, AutoCloseable {
@@ -60,6 +71,12 @@ public final class ExternalShellPublicationProducer
      * {@code captureBytes} for the whole execution, and the store refuses the
      * first segment beyond it. A capture too large for either bound refuses
      * the drain rather than losing bytes, and the close then keeps refusing.
+     *
+     * 日本語
+     * ワーカーから読む各ブロックをコントロールプレーンの 1 セグメントとする。結果の契約で 1 ページ当たり 1024
+     * セグメント、1 ストリーム当たり 64 ページまでと定めている。これらは構造上の上限であり、使用枠は別にある。
+     * 公開用の紐付けが実行全体の {@code captureBytes} を予約し、ストアは超過する最初のセグメントを
+     * 拒否する。収録がいずれかの上限を超える場合は、バイト列を失う代わりにドレインを拒否し、以後もクローズは拒否される。
      */
     private static final int SEGMENTS_PER_PAGE = 1024;
     private static final int MAX_PAGES_PER_STREAM = 64;
@@ -76,6 +93,10 @@ public final class ExternalShellPublicationProducer
      * operation row is written: capacity in the publish and finish claims,
      * storage denial while verifying an accepted operation. Without this the
      * drain would spin against them until its deadline.
+     *
+     * 日本語
+     * 操作レコードを書き込む前に返る、再送しても結果が変わらない応答。公開・完了の処理権取得時の容量不足と、
+     * 受理済み操作の検証中のストレージ拒否が該当する。これらを区別しないと、ドレインが期限まで同じ拒否に対して再試行を続ける。
      */
     private static final Set<String> PERMANENT = Set.of(
             "managed_tool_publication_storage_denied",
@@ -86,6 +107,10 @@ public final class ExternalShellPublicationProducer
     private final ExternalStorageRegistrationStore registrations;
     // Same virtual-thread rule as the other guarded repository lanes: a JDBC
     // call must not pin the carrier of the stage that scheduled it.
+    //
+    // 日本語
+    // ほかの検査付きリポジトリ経路と同じ仮想スレッドの規則を使う。JDBC 呼び出しが、
+    // それをスケジュールしたステージのキャリアスレッドを占有しないようにする。
     private final ExecutorService worker =
             Executors.newThreadPerTaskExecutor(
                     Thread.ofVirtual().name("external-shell-publication-", 0).factory());
@@ -109,10 +134,21 @@ public final class ExternalShellPublicationProducer
             // grant's own horizon is the only honest expiry to offer it. The
             // dispatch renewal pushes each renewed horizon on `renew`, because
             // a foreground Shell may outlive one writer lease.
+            //
+            // 日本語
+            // ワーカーは有効期限が過ぎたチャネルを拒否するので、
+            // 通知できる期限は許可自体の期限に限られる。フォアグラウンド
+            // Shell が 1 回の書き手リースより長く動くことがあるため、
+            // ディスパッチの更新ごとに `renew` で新しい期限を通知する。
             long expiresAt = expiry(grant);
             // The reserved binding fixed this token before dispatch, and the
             // control plane compares every finished manifest against it, so
             // the worker adopts it rather than minting its own.
+            //
+            // 日本語
+            // 予約済みの紐付けでディスパッチ前にこのトークンを確定し、
+            // コントロールプレーンが完了時の各マニフェストをそれと照合する。
+            // したがってワーカーは独自に発行せず、既存の値を使う。
             String captureId = requireCaptureId(grant.binding().get("captureId"));
             return transport.externalPublicationBegin(lease, binding.getRequest(),
                     binding.getProvisionSeed(), revision, reference, capture, expiresAt, captureId);
@@ -140,6 +176,10 @@ public final class ExternalShellPublicationProducer
             JsonNode envelope = JSON.valueToTree(result);
             // The envelope alone decides whether this capture can ever finish,
             // so a doomed drain refuses before any block is moved or published.
+            //
+            // 日本語
+            // 収録を完了できるかはエンベロープだけで判断できる。
+            // 完了不能なドレインは、ブロックを転送または公開する前に拒否する。
             requireCompleteCapture(envelope);
             long revision = revision(binding);
             JsonNode key = key(grant);
@@ -150,6 +190,10 @@ public final class ExternalShellPublicationProducer
                     CompletableFuture.completedFuture(new LinkedHashMap<>());
             // Both streams report the same process outcome, and the copy chain
             // visits them one at a time.
+            //
+            // 日本語
+            // 両方のストリームが同じプロセスの終了結果を返し、
+            // コピー処理は一方ずつ扱う。
             Map<String, JsonNode> facts = new LinkedHashMap<>();
             for (String stream : STREAMS) {
                 moved = moved.thenCompose(counts -> move(lease, binding, revision, key,
@@ -181,6 +225,10 @@ public final class ExternalShellPublicationProducer
      * Copies one stream block by block, sealing it once the worker's EOF
      * arrives. The empty EOF block is not published as a segment; it only
      * bounds the stream, exactly as the worker's own capture does.
+     *
+     * 日本語
+     * 1 本のストリームをブロック単位でコピーし、ワーカーから EOF が届いたら封印する。
+     * 空の EOF ブロックはセグメントとして公開しない。ワーカーの収録と同じく、ストリームの境界を示すだけである。
      */
     private CompletionStage<Long> move(RuntimeLease lease, RuntimeBindingRecord binding,
             long revision, JsonNode key, String publicationId, String token,
@@ -220,6 +268,12 @@ public final class ExternalShellPublicationProducer
                             // process ends; until then the stream has no final
                             // manifest to read against. Yield the carrier so a
                             // long-running process cannot spin this executor.
+                            //
+                            // 日本語
+                            // ワーカーが収録を確定するのはプロセス終了後であり、
+                            // それまでは読み取りの基準にできる最終マニフェストがない。
+                            // 長時間動くプロセスのためにエグゼキューターが
+                            // 空回りしないよう、キャリアを譲る。
                             pause();
                             copy(lease, binding, revision, key, publicationId, token,
                                     channelId, stream, sequence, acknowledged, facts, done);
@@ -256,12 +310,21 @@ public final class ExternalShellPublicationProducer
      * whose blocks did not divide evenly into whole segments has a short tail
      * block, so the segment count is the number of published blocks and the
      * byte length and digest come from those same bytes.
+     *
+     * 日本語
+     * ブロックから生成したセグメントだけでストリームを封印する。セグメントの整数倍にならないストリームでは末尾が
+     * 短いブロックとなるため、公開したブロック数をセグメント数とし、同じバイト列から長さとダイジェストを得る。
      */
     private void seal(JsonNode key, String publicationId, String token, String stream,
             long endSequence) {
         // The store re-reads every segment during the seal, so the aggregate
         // digest and length must come from the same published bytes, not from
         // the worker's own stream, whose block boundaries need not match.
+        //
+        // 日本語
+        // 封印時にストアは全セグメントを読み直す。合計の長さと
+        // ダイジェストは公開したものと同じバイト列から求める。
+        // ワーカー自身のストリームはブロック境界が一致するとは限らない。
         MessageDigest aggregate = DigestUtils.getSha256Digest();
         long total = 0;
         for (long sequence = 0; sequence < endSequence; sequence++) {
@@ -291,6 +354,11 @@ public final class ExternalShellPublicationProducer
      * The manifest identity is the publication binding's, so the control
      * plane's own {@code validateFinished} is the check that this rebuild is
      * faithful — a mismatch refuses instead of finishing.
+     *
+     * 日本語
+     * 公開済みセグメントから結果マニフェストとページを組み立て直し、ワーカー自身の終端エンベロープで公開を
+     * 完了させる。マニフェストの識別情報は公開用の紐付けに属するので、コントロールプレーンの
+     * {@code validateFinished} が再構成の正しさの検査となる。不一致なら完了させず拒否する。
      */
     private void publishResult(JsonNode key, String publicationId, String token,
             JsonNode identity, JsonNode envelope, Map<String, JsonNode> facts,
@@ -338,6 +406,10 @@ public final class ExternalShellPublicationProducer
         MessageDigest aggregate = DigestUtils.getSha256Digest();
         // The count is the one the copy loop published and sealed, so a missing
         // or extra segment is a conflict here, never a silent short stream.
+        //
+        // 日本語
+        // コピー処理が公開して封印した数を使う。セグメントの過不足は
+        // ここで競合とし、不完全なストリームを黙って返さない。
         for (long ordinal = 0; ordinal < segments; ordinal++) {
             byte[] bytes = publications.readSegment(key, publicationId, stream,
                     Math.toIntExact(ordinal));
@@ -410,6 +482,9 @@ public final class ExternalShellPublicationProducer
      * Acknowledges every delivered sequence, the empty EOF included. Only after
      * this does the worker consider the channel drained, which is the evidence
      * the guarded stop requires.
+     *
+     * 日本語
+     * 空の EOF を含め、配信されたすべてのシーケンスを確認応答する。これで初めてワーカーはチャネルをドレイン済みとみなし、検査付き停止に必要な証拠がそろう。
      */
     private CompletionStage<Void> acknowledge(RuntimeLease lease, RuntimeBindingRecord binding,
             long revision, String channelId, Map<String, Long> segments) {
@@ -425,6 +500,10 @@ public final class ExternalShellPublicationProducer
      * The copy loop already acknowledged every block as it advanced, so only
      * the EOF sequence is still owed. Re-reading the whole stream here would
      * double the traffic for no additional evidence.
+     *
+     * 日本語
+     * 各ブロックはコピー時にすでに確認応答しているため、残るのは EOF のシーケンスだけである。
+     * ここでストリーム全体を読み直しても確かめられることは増えず、通信量だけが倍になる。
      */
     private CompletionStage<Void> confirm(RuntimeLease lease, RuntimeBindingRecord binding,
             long revision, String channelId, String stream, long sequence) {
@@ -444,6 +523,11 @@ public final class ExternalShellPublicationProducer
      * operation and recovers an expired claim rather than publishing the bytes
      * twice under a new id. The operation id is derived from the bytes and the
      * slot, so a resubmission after a lost answer meets the same row.
+     *
+     * 日本語
+     * 1 つの公開操作を終端状態まで進める。ストアの検証プールは最初に PENDING を返すため、
+     * プロデューサーは同じ操作をポーリングして期限切れの処理権を回収し、新しい ID で同じバイト列を二重公開しない。
+     * 操作 ID はバイト列とスロットから導くので、応答を失った後の再送も同じレコードに対応する。
      */
     private JsonNode operation(JsonNode key, String publicationId, String token,
             String operationId, Supplier<JsonNode> submit) {
@@ -465,6 +549,13 @@ public final class ExternalShellPublicationProducer
                     // slot). A retryable refusal is resubmitted; a terminal one
                     // is the store's real answer and must not be retried into a
                     // 30-minute spin.
+                    //
+                    // 日本語
+                    // レコードが一度も存在しなかったなら、
+                    // 拒否は書き込む前に起きた（処理中のスロット取得時の
+                    // `busy` はロールバックする）。
+                    // 再試行可能な拒否だけを再送する。終端の拒否はストアの
+                    // 確定した応答なので、30 分間の再試行を繰り返さない。
                     if (!retryable(refused)) {
                         throw refused;
                     }
@@ -490,6 +581,11 @@ public final class ExternalShellPublicationProducer
                 // A permanently expired operation is terminal once the recovery
                 // budget is spent; looping would spin to the observation
                 // deadline and report a timeout instead of the real failure.
+                //
+                // 日本語
+                // 永久に失効した操作は、復旧を試みられる回数を
+                // 使い切れば終端となる。繰り返しても観測期限まで空回りし、
+                // 本来の失敗ではなくタイムアウトを報告してしまう。
                 if (recoveries >= 3) {
                     throw new ManagedAgentException(409,
                             "managed_tool_publication_operation_expired",
@@ -523,7 +619,7 @@ public final class ExternalShellPublicationProducer
                 "Publication operation exceeded its observation deadline");
     }
 
-    /** The saved operation, or null when the store never created that row. */
+    /** The saved operation, or null when the store never created that row. （保存済みの操作。ストアがそのレコードを一度も作成していなければ null。） */
     private JsonNode observe(JsonNode key, String publicationId, String token,
             String operationId, long deadline) {
         while (System.nanoTime() < deadline) {
@@ -589,6 +685,11 @@ public final class ExternalShellPublicationProducer
         // The worker replays the dispatch reference's own prefixed digest, and
         // the manifest identity is that same value; a stripped digest here
         // would make every finished capture conflict.
+        //
+        // 日本語
+        // ワーカーはディスパッチ参照にある接頭辞付きのダイジェストを再生し、
+        // マニフェストの識別情報も同じ値を使う。
+        // ここで接頭辞を取り除くと、完了したすべての収録が競合する。
         reference.put("argsDigest", execution.getReference().get("argsDigest"));
         require(saved.get("sessionId").equals(reference.get("sessionId"))
                 && saved.get("promptId").equals(reference.get("promptId"))
@@ -659,6 +760,10 @@ public final class ExternalShellPublicationProducer
      * A signal kill leaves the exit code null, and an ordinary exit leaves the
      * signal null. Both keys are required by the result contract, so a null
      * answer has to stay an explicit JSON null rather than a missing field.
+     *
+     * 日本語
+     * シグナルによる終了では終了コードが null、通常終了ではシグナルが null。結果の契約は両方の
+     * キーを必須とするため、値がない場合もフィールドを省略せず、明示的な JSON の null を保つ。
      */
     private static JsonNode fact(Object value) {
         return value == null ? NullNode.getInstance() : JSON.valueToTree(value);

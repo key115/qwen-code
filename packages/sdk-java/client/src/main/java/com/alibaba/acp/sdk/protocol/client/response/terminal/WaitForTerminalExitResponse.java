@@ -10,6 +10,7 @@ public class WaitForTerminalExitResponse extends Response<WaitForTerminalExitRes
         private String signal;
 
         // Getters and setters
+        // ゲッターとセッター
         public Long getExitCode() {
             return exitCode;
         }

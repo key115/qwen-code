@@ -27,7 +27,10 @@ import static com.alibaba.qwen.code.managedagent.persistence.JdbcManagedExtensio
 import static com.alibaba.qwen.code.managedagent.persistence.JdbcManagedExtensionRecordStore.require;
 import static com.alibaba.qwen.code.managedagent.persistence.JdbcManagedExtensionRecordStore.requireReference;
 
-/** Two bounded projections updated under the native journal's existing Session fence. */
+/** Two bounded projections updated under the native journal's existing Session fence.
+ * ネイティブジャーナルがすでに持つ Session の書き込み制御のもとで、サイズに上限のある二つの
+ * 射影を更新する。
+ */
 final class ManagedModelDiagnosticProjection {
     private static final long MAX_SAFE_INTEGER = 9_007_199_254_740_991L;
     private static final String MODEL_CONTEXT_DOMAIN = ManagedModelDiagnostics.CONTEXT_DOMAIN;

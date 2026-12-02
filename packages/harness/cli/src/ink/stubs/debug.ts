@@ -19,6 +19,8 @@ export function logForDebugging(
   // warn/error always go to the log file so render-tree crashes
   // are never silently lost. Lower severities only under DEBUG
   // to avoid inflating log size.
+  // 描画ツリーの異常終了が黙って失われないよう、warn と error は常にログファイルに書く。
+  // 低い重要度のログは肥大化を避けるため DEBUG 時だけ書く。
   if (level === 'error' || level === 'warn') {
     diagnosticLogger.debugMessage(level, [`[ink] ${message}`]);
   }

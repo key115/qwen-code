@@ -23,6 +23,13 @@ import { WorkflowBudgetImpl } from './workflow-budget.js';
 // subagent's per-agent view is built with — and checks that a main-loop call
 // and a subagent call both land in the session's total that a `+500k` workflow
 // budget is measured against. Nothing on the telemetry path is mocked.
+//
+// 日本語
+// ターン予算の正確さは、参照する台帳に依存します。このテストは
+// 全てのプロバイダーを包み、サブエージェントごとの集計にも使われる
+// 実際のログ付き生成器を通します。メインループの呼び出しと
+// サブエージェントの呼び出しが両方、+500k のワークフロー予算の基準になる
+// セッション合計に加わるか確認します。テレメトリの経路はモックしません。
 describe('workflow turn budget ledger', () => {
   it("counts the main loop's and a subagent's output tokens against the turn", async () => {
     const sessionId = `ledger-${randomUUID()}`;
@@ -90,6 +97,9 @@ describe('workflow turn budget ledger', () => {
     };
 
     // Spent before the turn: not this turn's.
+    //
+    // 日本語
+    // ターン開始前の使用量であり、今回のターンには計上しません。
     await call(1_000, 'earlier-turn');
     turns.beginTurn({
       promptId: 'turn',
@@ -109,6 +119,10 @@ describe('workflow turn budget ledger', () => {
     expect(budget.remaining()).toBe(499_000);
     // The run's own agents reported nothing through `recordSpent`: the whole
     // 1000 is turn spend, and none of it is mistaken for this run's.
+    //
+    // 日本語
+    // この実行のエージェントは recordSpent から使用量を報告していません。
+    // 1000 トークンの全てがターンの使用量であり、今回の実行の使用量には含まりません。
     expect(budget.runSpent()).toBe(0);
   });
 });

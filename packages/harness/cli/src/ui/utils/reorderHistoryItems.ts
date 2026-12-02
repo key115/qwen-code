@@ -19,6 +19,10 @@ import type { HistoryItem } from '../types.js';
  * @returns A new array with ancillary items relocated. Returns the original
  *          array by reference if no reordering was needed.
  */
+// フックの警告や権限の決定など、履歴の関連項目をイベントの到着順に散在させず、対応する tool_group の直後に並べ直す。
+// toolCallId がない項目や、対応する tool_group が配列内で後ろにある（まだ確定していない）項目は元の位置に残す。
+// history は履歴全体の配列。
+// 移動した場合は新しい配列を返し、並べ替えが不要なら元の配列を同じ参照で返す。
 export function reorderHistoryItems(history: HistoryItem[]): HistoryItem[] {
   if (history.length === 0) return history;
 

@@ -6,6 +6,12 @@
 //! The dispatch boundary emits these events after authorization and scope
 //! validation. Platform overlays may subscribe, but failures and missing
 //! subscribers are intentionally invisible to the tool result.
+//!
+//! 意味付きカーソルイベントを各購読先にベストエフォートで配信する。
+//!
+//! ディスパッチ境界で認可とスコープの検証が済んだ後にこれらのイベントを
+//! 送る。プラットフォームのオーバーレイは任意で購読できる。購読先が
+//! ない場合や通知に失敗した場合も、ツールの結果には影響させない。
 
 use cua_driver_contract::{
     classify_cursor_semantics, CursorAction, CursorSemantics, CursorThemeSelection,
@@ -56,6 +62,9 @@ fn sink_slot() -> &'static RwLock<Option<Arc<dyn CursorEventSink>>> {
 
 /// Install the process-owned overlay sink. Reinstalling replaces a stale sink
 /// from an embedded runtime that has already shut down.
+///
+/// プロセスが所有するオーバーレイの送信先を登録する。再登録すると、
+/// すでに終了した埋め込みランタイムの古い送信先を置き換える。
 pub fn install_cursor_event_sink(sink: Arc<dyn CursorEventSink>) {
     *sink_slot()
         .write()

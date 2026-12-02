@@ -17,6 +17,7 @@ import {
 import { useI18nService } from '../ui/i18n/I18nServiceContext.js';
 
 /** Subscribe to the process-wide changelog snapshot. */
+// プロセス全体で共有する変更履歴のスナップショットを購読する。
 export function useChangelog(
   localeOverride?: UiLocale,
   getUrl: typeof getChangelogUrl = getChangelogUrl,

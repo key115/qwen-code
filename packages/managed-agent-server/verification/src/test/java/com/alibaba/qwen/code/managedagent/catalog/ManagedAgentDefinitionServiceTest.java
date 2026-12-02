@@ -29,6 +29,9 @@ import static org.mockito.Mockito.when;
  * A write that loses a race to a concurrent request: the same request
  * replays the committed result, and only a different or unrecorded request
  * keeps its conflict.
+ *
+ * 並行する要求との競合に負けた書き込みの扱い。同じ要求ならコミット済みの結果を再生し、異なる要求
+ * または記録がない要求だけが競合のままになる。
  */
 class ManagedAgentDefinitionServiceTest {
     private static final String AGENT_ID = "agent_" + "1".repeat(32);

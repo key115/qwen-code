@@ -15,6 +15,8 @@ export interface Logger {
 
 // Hosts own the terminal: a console.warn during early startup lands as raw red
 // text before the TUI mounts, so both levels stay opt-in.
+// 端末の表示はホストが管理する。起動直後の console.warn は TUI の描画前に
+// 赤い文字で直接出てしまうため、どちらのレベルも明示的な有効化が必要。
 export const logger: Logger = {
   debug(...args: unknown[]): void {
     if (process.env[`${BRAND_FIXED_ENV_PREFIX}RESOURCES_DEBUG`]) {

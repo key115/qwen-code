@@ -69,6 +69,9 @@ class ExternalRuntimeConfigurationTest {
         // Every external scope carries this digest (EmbeddedRuntimeBroker
         // resolves it from the Harness properties); a malformed one only
         // fails later, per warm, as a provider-blaming permanent 409.
+        // すべての外部スコープがこのダイジェストを持つ。EmbeddedRuntimeBroker は Harness の設定から解決
+        // する。不正な形式でもエラーになるのは後の各事前準備時で、そのたびにプロバイダーが原因に見える
+        // 永続的な 409 になる。
         properties.getHarness().setCapabilityDigest("SHA256:" + "A".repeat(64));
         var error = assertThrows(IllegalStateException.class, properties::validateForPreflight);
         assertTrue(error.getMessage().contains("capability digest"), error.getMessage());
@@ -78,6 +81,8 @@ class ExternalRuntimeConfigurationTest {
     void acceptsABlankHarnessCapabilityDigestDuringStartupValidation() {
         // The digest is still optional at this gate: the Broker's
         // construction refuses a blank one with its own named message.
+        // この検査ではダイジェストは引き続き任意である。空の値は Broker の構築時に専用のメッセージで拒否
+        // される。
         var properties = scratchProperties();
         assertEquals("", properties.getHarness().getCapabilityDigest());
         assertEquals(ManagedAgentPreflight.Status.PASS,
@@ -90,6 +95,8 @@ class ExternalRuntimeConfigurationTest {
         // Matches the Harness token precedent: the placeholder satisfies the
         // token format, so it needs its own refusal to not boot as a live
         // bearer credential anyone can read in the distribution.
+        // Harness トークンの扱いにそろえる。プレースホルダーもトークンの書式を満たしてしまうため、
+        // 配布物から誰でも読める値で実際の Bearer 認証を開始しないよう、個別に拒否する必要がある。
         properties.getRuntimeBroker().setExternalProviderToken("replace-with-a-long-random-token");
         var error = assertThrows(IllegalStateException.class, properties::validateForPreflight);
         assertTrue(error.getMessage().contains("template placeholder"), error.getMessage());
@@ -213,6 +220,7 @@ class ExternalRuntimeConfigurationTest {
                 + " worker attestation and storage registration are checked on first use",
                 scratch.detail());
         // Configurable is not usable: the prerequisite WARN must say so.
+        // 設定できても利用できるとは限らない。前提条件の WARN にその点を明記する。
         var warn = ManagedAgentPreflight.brokerChecks(properties(
                         com.alibaba.qwen.code.runtimebroker.protocol.RuntimeProviderKinds.EXTERNAL_WORKSPACE))
                 .stream().filter(check -> check.name().equals("external-prerequisite"))

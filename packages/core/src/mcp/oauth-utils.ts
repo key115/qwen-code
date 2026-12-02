@@ -88,6 +88,9 @@ function parseResourceMetadataParam(rawParam: string): string | null {
 
 /**
  * OAuth authorization server metadata as per RFC 8414.
+ *
+ * 日本語
+ * RFC 8414 に準拠した OAuth 認可サーバーのメタデータです。
  */
 export interface OAuthAuthorizationServerMetadata {
   issuer: string;
@@ -105,6 +108,9 @@ export interface OAuthAuthorizationServerMetadata {
 
 /**
  * OAuth protected resource metadata as per RFC 9728.
+ *
+ * 日本語
+ * RFC 9728 に準拠した OAuth 保護リソースのメタデータです。
  */
 export interface OAuthProtectedResourceMetadata {
   resource: string;
@@ -119,12 +125,18 @@ export interface OAuthProtectedResourceMetadata {
 
 /**
  * Utility class for common OAuth operations.
+ *
+ * 日本語
+ * OAuth の共通処理のための補助クラスです。
  */
 export class OAuthUtils {
   /**
    * Construct well-known OAuth endpoint URLs.
    * By default, uses standard root-based well-known URLs.
    * If includePathSuffix is true, appends any path from the base URL to the well-known endpoints.
+   *
+   * 日本語
+   * well-known の OAuth エンドポイントの URL を組み立てます。既定ではルートを基準にした標準の well-known URL を使います。includePathSuffix が true で、ベース URL にパスがある場合は、そのパスを well-known エンドポイントの末尾に追加します。
    */
   static buildWellKnownUrls(baseUrl: string, includePathSuffix = false) {
     const serverUrl = new URL(baseUrl);
@@ -132,6 +144,9 @@ export class OAuthUtils {
 
     if (!includePathSuffix) {
       // Standard discovery: use root-based well-known URLs
+      //
+      // 日本語
+      // 標準の検出では、ルートを基準にした well-known URL を使います。
       return {
         protectedResource: new URL(
           '/.well-known/oauth-protected-resource',
@@ -145,7 +160,10 @@ export class OAuthUtils {
     }
 
     // Path-based discovery: append path suffix to well-known URLs
-    const pathSuffix = serverUrl.pathname.replace(/\/$/, ''); // Remove trailing slash
+    //
+    // 日本語
+    // パスに基づく検出では、well-known URL の末尾にパスを追加します。
+    const pathSuffix = serverUrl.pathname.replace(/\/$/, ''); // Remove trailing slash（末尾のスラッシュを除きます。）
     return {
       protectedResource: new URL(
         `/.well-known/oauth-protected-resource${pathSuffix}`,
@@ -161,8 +179,15 @@ export class OAuthUtils {
   /**
    * Fetch OAuth protected resource metadata.
    *
+   *
+   * 日本語
+   * OAuth の保護されたリソースのメタデータを取得します。
    * @param resourceMetadataUrl The protected resource metadata URL
+   *
+   * 保護されたリソースのメタデータの URL
    * @returns The protected resource metadata or null if not available
+   *
+   * 保護されたリソースのメタデータ。得られなければ null
    */
   static async fetchProtectedResourceMetadata(
     resourceMetadataUrl: string,
@@ -184,8 +209,15 @@ export class OAuthUtils {
   /**
    * Fetch OAuth authorization server metadata.
    *
+   *
+   * 日本語
+   * OAuth 認可サーバーのメタデータを取得します。
    * @param authServerMetadataUrl The authorization server metadata URL
+   *
+   * 認可サーバーのメタデータの URL
    * @returns The authorization server metadata or null if not available
+   *
+   * 認可サーバーのメタデータ。得られなければ null
    */
   static async fetchAuthorizationServerMetadata(
     authServerMetadataUrl: string,
@@ -207,8 +239,15 @@ export class OAuthUtils {
   /**
    * Convert authorization server metadata to OAuth configuration.
    *
+   *
+   * 日本語
+   * 認可サーバーのメタデータを OAuth 設定に変換します。
    * @param metadata The authorization server metadata
+   *
+   * 認可サーバーのメタデータ
    * @returns The OAuth configuration
+   *
+   * OAuth の設定
    */
   static metadataToOAuthConfig(
     metadata: OAuthAuthorizationServerMetadata,
@@ -225,8 +264,15 @@ export class OAuthUtils {
    * Discover Oauth Authorization server metadata given an Auth server URL, by
    * trying the standard well-known endpoints.
    *
+   *
+   * 日本語
+   * 認可サーバーの URL に対して標準の well-known エンドポイントを試し、OAuth 認可サーバーのメタデータを検出します。
    * @param authServerUrl The authorization server URL
+   *
+   * 認可サーバーの URL
    * @returns The authorization server metadata or null if not found
+   *
+   * 認可サーバーのメタデータ。見つからなければ null
    */
   static async discoverAuthorizationServerMetadata(
     authServerUrl: string,
@@ -238,8 +284,15 @@ export class OAuthUtils {
 
     // With issuer URLs with path components, try the following well-known
     // endpoints in order:
+    //
+    // 日本語
+    // 発行者の URL にパスがある場合は、
+    // 次の順番で well-known エンドポイントを試します。
     if (authServerUrlObj.pathname !== '/') {
       // 1. OAuth 2.0 Authorization Server Metadata with path insertion
+      //
+      // 日本語
+      // 1. パスを挿入した OAuth 2.0 認可サーバーのメタデータ
       endpointsToTry.push(
         new URL(
           `/.well-known/oauth-authorization-server${authServerUrlObj.pathname}`,
@@ -248,6 +301,9 @@ export class OAuthUtils {
       );
 
       // 2. OpenID Connect Discovery 1.0 with path insertion
+      //
+      // 日本語
+      // 2. パスを挿入した OpenID Connect Discovery 1.0
       endpointsToTry.push(
         new URL(
           `/.well-known/openid-configuration${authServerUrlObj.pathname}`,
@@ -256,6 +312,9 @@ export class OAuthUtils {
       );
 
       // 3. OpenID Connect Discovery 1.0 with path appending
+      //
+      // 日本語
+      // 3. パスを末尾に追加した OpenID Connect Discovery 1.0
       endpointsToTry.push(
         new URL(
           `${authServerUrlObj.pathname}/.well-known/openid-configuration`,
@@ -266,13 +325,23 @@ export class OAuthUtils {
 
     // With issuer URLs without path components, and those that failed previous
     // discoveries, try the following well-known endpoints in order:
+    //
+    // 日本語
+    // 発行者の URL にパスがない場合や、前の検出に失敗した場合は、
+    // 以下の順に well-known エンドポイントを試します。
 
     // 1. OAuth 2.0 Authorization Server Metadata
+    //
+    // 日本語
+    // 1. OAuth 2.0 認可サーバーのメタデータ
     endpointsToTry.push(
       new URL('/.well-known/oauth-authorization-server', base).toString(),
     );
 
     // 2. OpenID Connect Discovery 1.0
+    //
+    // 日本語
+    // 2. OpenID Connect Discovery 1.0 のエンドポイント
     endpointsToTry.push(
       new URL('/.well-known/openid-configuration', base).toString(),
     );
@@ -294,22 +363,38 @@ export class OAuthUtils {
   /**
    * Discover OAuth configuration using the standard well-known endpoints.
    *
+   *
+   * 日本語
+   * 標準の well-known エンドポイントを使って OAuth 設定を検出します。
    * @param serverUrl The base URL of the server
+   *
+   * サーバーのベース URL
    * @returns The discovered OAuth configuration or null if not available
+   *
+   * 検出した OAuth 設定。利用できなければ null
    */
   static async discoverOAuthConfig(
     serverUrl: string,
   ): Promise<MCPOAuthConfig | null> {
     try {
       // First try standard root-based discovery
+      //
+      // 日本語
+      // 先に、ルートを基準にした標準の検出手順を試します。
       const wellKnownUrls = this.buildWellKnownUrls(serverUrl, false);
 
       // Try to get the protected resource metadata at root
+      //
+      // 日本語
+      // ルートで保護されたリソースのメタデータの取得を試みます。
       let resourceMetadata = await this.fetchProtectedResourceMetadata(
         wellKnownUrls.protectedResource,
       );
 
       // If root discovery fails and we have a path, try path-based discovery
+      //
+      // 日本語
+      // ルートで検出できず、URL にパスがある場合は、そのパスを使った検出を試みます。
       if (!resourceMetadata) {
         const url = new URL(serverUrl);
         if (url.pathname && url.pathname !== '/') {
@@ -322,6 +407,9 @@ export class OAuthUtils {
 
       if (resourceMetadata?.authorization_servers?.length) {
         // Use the first authorization server
+        //
+        // 日本語
+        // 最初の認可サーバーを使用します。
         const authServerUrl = resourceMetadata.authorization_servers[0];
         const authServerMetadata =
           await this.discoverAuthorizationServerMetadata(authServerUrl);
@@ -330,6 +418,10 @@ export class OAuthUtils {
           const config = this.metadataToOAuthConfig(authServerMetadata);
           // Merge scopes from protected resource metadata (RFC 9728)
           // Protected resource scopes take precedence as they define the specific access requirements
+          //
+          // 日本語
+          // 保護されたリソースのメタデータからスコープをマージします（RFC 9728）。
+          // 具体的なアクセス要件を定めるのは保護されたリソースなので、そのスコープを優先します。
           if (resourceMetadata.scopes_supported?.length) {
             config.scopes = resourceMetadata.scopes_supported;
           }
@@ -343,6 +435,9 @@ export class OAuthUtils {
       }
 
       // Fallback: try well-known endpoints at the base URL
+      //
+      // 日本語
+      // フォールバックとして、ベース URL の well-known エンドポイントを試します。
       debugLogger.debug(`Trying OAuth discovery fallback at ${serverUrl}`);
       const authServerMetadata =
         await this.discoverAuthorizationServerMetadata(serverUrl);
@@ -369,8 +464,15 @@ export class OAuthUtils {
   /**
    * Parse WWW-Authenticate header to extract OAuth information.
    *
+   *
+   * 日本語
+   * WWW-Authenticate ヘッダーを解析し、OAuth の情報を取り出します。
    * @param header The WWW-Authenticate header value
+   *
+   * WWW-Authenticate ヘッダーの値
    * @returns The resource metadata URI if found
+   *
+   * 見つかった場合はリソースメタデータの URI
    */
   static parseWWWAuthenticateHeader(header: string): string | null {
     for (const rawParam of splitAuthParams(header)) {
@@ -385,8 +487,15 @@ export class OAuthUtils {
   /**
    * Discover OAuth configuration from WWW-Authenticate header.
    *
+   *
+   * 日本語
+   * WWW-Authenticate ヘッダーから OAuth の設定を検出します。
    * @param wwwAuthenticate The WWW-Authenticate header value
+   *
+   * WWW-Authenticate ヘッダーの値
    * @returns The discovered OAuth configuration or null if not available
+   *
+   * 検出した OAuth 設定。利用できなければ null
    */
   static async discoverOAuthFromWWWAuthenticate(
     wwwAuthenticate: string,
@@ -411,6 +520,10 @@ export class OAuthUtils {
       const config = this.metadataToOAuthConfig(authServerMetadata);
       // Merge scopes from protected resource metadata (RFC 9728)
       // Protected resource scopes take precedence as they define the specific access requirements
+      //
+      // 日本語
+      // 保護されたリソースのメタデータからスコープをマージします（RFC 9728）。
+      // 具体的なアクセス要件を定めるのは保護されたリソースなので、そのスコープを優先します。
       if (resourceMetadata.scopes_supported?.length) {
         config.scopes = resourceMetadata.scopes_supported;
       }
@@ -423,8 +536,15 @@ export class OAuthUtils {
   /**
    * Extract base URL from an MCP server URL.
    *
+   *
+   * 日本語
+   * MCP サーバーの URL からベース URL を取り出します。
    * @param mcpServerUrl The MCP server URL
+   *
+   * MCP サーバーの URL
    * @returns The base URL
+   *
+   * ベース URL
    */
   static extractBaseUrl(mcpServerUrl: string): string {
     const serverUrl = new URL(mcpServerUrl);
@@ -434,8 +554,15 @@ export class OAuthUtils {
   /**
    * Check if a URL is an SSE endpoint.
    *
+   *
+   * 日本語
+   * URL が SSE エンドポイントかを確認します。
    * @param url The URL to check
+   *
+   * 確認する URL
    * @returns True if the URL appears to be an SSE endpoint
+   *
+   * SSE エンドポイントと判断した場合は true
    */
   static isSSEEndpoint(url: string): boolean {
     return url.includes('/sse') || !url.includes('/mcp');
@@ -449,17 +576,33 @@ export class OAuthUtils {
    * specific URI they can. The URI MUST NOT include a fragment and
    * SHOULD NOT include a query component.
    *
+   *
+   * 日本語
+   * OAuth リクエスト用の resource パラメーターを組み立てます。
+   * MCP の仕様と RFC 8707 では、resource は MCP サーバーの正規 URI である必要があります。クライアントは可能な限り具体的な URI を指定します。URI にフラグメントを含めてはいけません。クエリも含めないことが推奨されます。
    * @param endpointUrl The MCP server endpoint URL
+   *
+   * MCP サーバーのエンドポイントの URL
    * @returns The canonical resource URI
+   *
+   * 正規化されたリソースの URI
    */
   static buildResourceParameter(endpointUrl: string): string {
     const url = new URL(endpointUrl);
     // Build canonical URI: scheme + host + path (no query, no fragment)
     // per RFC 8707 Section 2 and MCP spec Resource Parameter Implementation
+    //
+    // 日本語
+    // スキーム、ホスト、パスから正規 URI を組み立てます。クエリとフラグメントは含めません。
+    // RFC 8707 の第2節と MCP 仕様の Resource Parameter Implementation に従います。
     const path = url.pathname === '/' ? '' : url.pathname;
     let canonical = `${url.protocol}//${url.host}${path}`;
     // Remove trailing slash from non-root paths for consistency
     // (MCP spec recommends form without trailing slash)
+    //
+    // 日本語
+    // 表記を揃えるため、ルート以外のパスでは末尾のスラッシュを取り除きます。
+    // MCP の仕様は、末尾にスラッシュを付けない形式を推奨しています。
     if (canonical.endsWith('/') && path !== '') {
       canonical = canonical.slice(0, -1);
     }

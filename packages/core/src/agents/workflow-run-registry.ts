@@ -20,6 +20,11 @@
  * dedicated model-completion callback. That slot is separate from the
  * terminal-bell callback so the CLI can subscribe to both without either
  * consumer replacing the other.
+ *
+ * 日本語
+ * Workflow ツールから起動した、実行中と終了直後のワークフローを追跡します。エージェント用の BackgroundTaskRegistry、シェル用の BackgroundShellRegistry、モニター用の MonitorRegistry に対応するレジストリです。フッターのステータス表示、/workflows スラッシュコマンド、バックグラウンドタスクのダイアログは、各項目のメタデータを使ってワークフローの照会、監視、キャンセルを行います。
+ * 実行状態は running、pausing、paused、running の順に遷移します。実行中のどの状態からも completed、failed、cancelled で終了できます。
+ * モデルが開始したフォアグラウンド実行は、ツール結果の経路で応答します。バックグラウンド実行とクライアントが開始したフォアグラウンド実行は、モデル向けの専用の完了コールバックから <task-notification> を通知します。端末ベル用のコールバックとは別なので、CLI が両方を購読しても一方で他方を上書きしません。
  */
 
 import {
@@ -86,6 +91,10 @@ const debugLogger = createDebugLogger('WORKFLOW_REGISTRY');
 
 // Match the default tool-output budget without allowing configuration to
 // disable the notification bound. Count XML-escaped characters on the wire.
+//
+// 日本語
+// ツール出力の既定の予算に合わせつつ、設定で
+// 通知の上限を無効にできないようにします。通信時の XML エスケープ後の文字数を数えます。
 const MAX_COMPLETION_RESULT_CHARS = 25_000;
 
 const mutatingWorkflowTasks = new Map<string, symbol>();
@@ -181,6 +190,9 @@ export function isWorkflowRunPersistenceActive(
  * than `MAX_RETAINED_TERMINAL_AGENTS` (32) because workflow rows carry
  * the heavier label (workflow name + phase tree) and because users
  * typically run far fewer workflows than agents per session.
+ *
+ * 日本語
+ * ダイアログの履歴に残す終了済み項目の上限です。ワークフローの行には名前とフェーズのツリーがあり、一行あたりの情報が多く、通常は一セッションで実行するワークフローの数もエージェント数より少ないため、MAX_RETAINED_TERMINAL_AGENTS（32）より小さくします。
  */
 export const MAX_RETAINED_TERMINAL_WORKFLOWS = 10;
 
@@ -207,6 +219,11 @@ export function isTerminalWorkflowStatus(
   // Explicit positive match rather than `!isActiveWorkflowStatus(status)`:
   // a status later added to WorkflowStatus must not silently classify as
   // terminal and flow into WorkflowSnapshot.status (typed to this union).
+  //
+  // 日本語
+  // !isActiveWorkflowStatus(status) ではなく、終了状態を明示的に列挙して判定します。
+  // WorkflowStatus に追加した状態を気付かず終了状態に分類し、
+  // この共用体型に限定した WorkflowSnapshot.status に渡さないためです。
   return (
     status === 'completed' || status === 'failed' || status === 'cancelled'
   );
@@ -313,7 +330,7 @@ type WorkflowEventPayload =
       error: string;
     });
 
-/** Ordered, JSON-safe facts captured while a workflow runs. */
+/** Ordered, JSON-safe facts captured while a workflow runs. （ワークフローの実行中に集めた、出現順の JSON にシリアライズできる記録です。） */
 export type WorkflowEvent = WorkflowEventPayload & { id: string };
 
 /**
@@ -323,59 +340,68 @@ export type WorkflowEvent = WorkflowEventPayload & { id: string };
  * `BackgroundTaskRegistry` when backgrounded). The `phases` array is
  * the sandbox's `getPhases()` snapshot; `currentPhase` is the head of
  * the most recent `phase()` call.
+ *
+ * 日本語
+ * TaskState のワークフロー型です。オーケストレーターの一回の実行、つまり最上位の Workflow ツール呼び出しを追跡します。内部のサブエージェントは通常のサブエージェント経路を通り、バックグラウンドの場合は BackgroundTaskRegistry が記録します。phases 配列はサンドボックスの getPhases() のスナップショットで、currentPhase は直近の phase() 呼び出しの現在のフェーズです。
  */
 export interface WorkflowTask extends TaskBase<WorkflowStatus> {
-  /** Turn that registered this workflow run. */
+  /** Turn that registered this workflow run. （このワークフローを登録したターンです。） */
   sourceTurnId?: string;
-  /** Live daemon client that originated the workflow's prompt, when known. */
+  /** Live daemon client that originated the workflow's prompt, when known. （分かる場合に記録する、ワークフローのプロンプトを発行した接続中のデーモンクライアントです。） */
   sourceOriginatorClientId?: string;
   channelWorkflowOrigin?: ChannelWorkflowOrigin;
   sourceRef?: WorkflowSourceRef;
   workflowCalls?: WorkflowCallTrace[];
   workflowCallsTruncated?: boolean;
   kind: 'workflow';
-  /** Run identifier (e.g. `wf_<8hex>`); aliased to `TaskBase.id`. */
+  /** Run identifier (e.g. `wf_<8hex>`); aliased to `TaskBase.id`. （wf_<8hex> などの実行識別子です。TaskBase.id と同じ値です。） */
   runId: string;
-  /** Tool call in the parent session that launched this workflow. */
+  /** Tool call in the parent session that launched this workflow. （このワークフローを起動した、親セッションのツール呼び出しです。） */
   toolUseId?: string;
-  /** Chat that owns the dispatch transcripts, including project-wide history. */
+  /** Chat that owns the dispatch transcripts, including project-wide history. （各エージェントの会話記録を所有するチャットです。プロジェクト全体の履歴も含みます。） */
   parentSessionId?: string;
-  /** Saved workflow definition name, when this run came from one. */
+  /** Saved workflow definition name, when this run came from one. （保存済みの定義から実行を始めた場合の、ワークフロー定義名です。） */
   workflowName?: string;
-  /** Run whose result or journal led to this attempt. */
+  /** Run whose result or journal led to this attempt. （この試行のきっかけになった結果またはジャーナルを持つ実行です。） */
   sourceRunId?: string;
-  /** Whether this attempt reused the journal or started from scratch. */
+  /** Whether this attempt reused the journal or started from scratch. （この試行がジャーナルを再利用したか、最初から開始したかを示します。） */
   startMode?: WorkflowRunStartMode;
   /**
    * Parsed `export const meta = {...}` from the workflow script, or
    * `null` if the script had no meta declaration. The pill / dialog
    * row label falls back to `runId` when meta is null.
+   *
+   * 日本語
+   * スクリプトの export const meta = {...} を解析した値です。宣言がなければ null になり、ステータス表示とダイアログの行ラベルには runId を使います。
    */
   meta: WorkflowMeta | null;
   status: WorkflowStatus;
-  /** Whether the tool returned before this run reached a terminal state. */
+  /** Whether the tool returned before this run reached a terminal state. （ワークフローが終了状態に達する前に、ツールが戻ったかを示します。） */
   isBackgrounded?: boolean;
-  /** Deliver client-started foreground results through the notification queue. */
+  /** Deliver client-started foreground results through the notification queue. （クライアントが開始したフォアグラウンド実行の結果を、通知キュー経由で届けます。） */
   notifyOnCompletion?: boolean;
-  /** Whether a model-visible resume may preserve background execution. */
+  /** Whether a model-visible resume may preserve background execution. （モデルに提示する再開方法で、バックグラウンド実行を引き継げるかを示します。） */
   resumeInBackground?: boolean;
-  /** Title of the most recent `phase(...)` call, or `null` before the first phase. */
+  /** Title of the most recent `phase(...)` call, or `null` before the first phase. （直近の phase(...) のタイトルです。最初のフェーズより前は null です。） */
   currentPhase: string | null;
   /**
    * All phase titles seen so far (deduplicated against the previous
    * entry — matches the sandbox's `safePhase` collapse). Capped at
    * `MAX_PHASE_ENTRIES` (10_000) by the sandbox.
+   *
+   * 日本語
+   * これまでに見た全てのフェーズのタイトルです。サンドボックスの safePhase と同様に直前の項目との重複を除き、サンドボックスが MAX_PHASE_ENTRIES（10_000）を上限とします。
    */
   phases: string[];
-  /** Chronological phase entries; unlike `phases`, each revisit has a stable id. */
+  /** Chronological phase entries; unlike `phases`, each revisit has a stable id. （時系列順のフェーズ項目です。phases と異なり、同じフェーズを再訪しても、各訪問に固有で変わらない ID があります。） */
   phaseVisits: WorkflowPhaseVisit[];
-  /** Current phase visit used to associate newly-issued dispatches. */
+  /** Current phase visit used to associate newly-issued dispatches. （これから発行する実行要求と対応付ける、現在のフェーズの訪問です。） */
   currentPhaseVisitId: string | null;
-  /** Dispatch-level execution graph for live UI consumers. */
+  /** Dispatch-level execution graph for live UI consumers. （実行中の状態を表示する UI が使う、呼び出し単位の実行グラフです。） */
   dispatches: WorkflowDispatchTrace[];
-  /** Cumulative `agent()` dispatches issued by this run. */
+  /** Cumulative `agent()` dispatches issued by this run. （このワークフローが発行した agent() の累積件数です。） */
   agentsDispatched: number;
-  /** Cumulative `agent()` dispatches that have resolved (success or thrown). */
+  /** Cumulative `agent()` dispatches that have resolved (success or thrown). （成功または例外で終了した agent() の累積件数です。） */
   agentsCompleted: number;
   /**
    * Journaled `agent()` calls this resume ran live again — because the
@@ -386,17 +412,24 @@ export interface WorkflowTask extends TaskBase<WorkflowStatus> {
    * Optional on read: a snapshot written before this field existed has no
    * value for it, and an old run's history is worth more than a uniform
    * shape. Treat `undefined` as `0`.
+   *
+   * 日本語
+   * 再開時に、ジャーナルにあるものの実際に実行し直した agent() の件数です。以前の実行で失敗したか、実行中に中断した場合が該当します。新規実行では 0 です。全てを実行し直したように見える再開と、本当に再生できるものがなかった再開を区別するために報告します。
+   * このフィールドの導入前のスナップショットも読み込めるよう、読み取り時には省略を許します。undefined は 0 として扱います。
    */
   agentsRespawned?: number;
   /**
    * The large-run flag, recorded the first time this run scheduled more agents
    * or projected more output tokens than its thresholds. At most one per run;
    * absent while the run stays within bounds.
+   *
+   * 日本語
+   * 実行が初めて、エージェントの予定件数か出力トークンの推定値で閾値を超えたときに記録する大規模実行の印です。各実行に最大一つで、閾値内ならありません。
    */
   sizeWarning?: WorkflowSizeWarning;
-  /** Most recent log lines from the sandbox's `getLogs()`. Capped at 100 for the UI. */
+  /** Most recent log lines from the sandbox's `getLogs()`. Capped at 100 for the UI. （サンドボックスの getLogs() が返す最近のログ行です。UI 用に 100 行まで保持します。） */
   recentLogs: string[];
-  /** Ordered runtime facts used to replay this run after it settles. */
+  /** Ordered runtime facts used to replay this run after it settles. （実行が完了した後に再現するため、順序を保った実行時の記録です。） */
   events: WorkflowEvent[];
   /**
    * P5: cumulative output tokens spent by this run's `agent()` dispatches.
@@ -404,6 +437,9 @@ export interface WorkflowTask extends TaskBase<WorkflowStatus> {
    * the `budgetUpdated` emitter event. Stays at `0` for runs without a
    * budget (legacy callers) and for the period between register and the
    * first dispatch settling.
+   *
+   * 日本語
+   * P5。この実行の agent() が消費した出力トークンの累計です。成功した実行が完了するたびに budgetUpdated イベントを通して予算の runSpent() を反映します。従来のように予算を渡さない呼び出し元では 0 のままです。登録から最初の実行が完了するまでの間も 0 です。
    */
   tokensSpent: number;
   /**
@@ -412,6 +448,9 @@ export interface WorkflowTask extends TaskBase<WorkflowStatus> {
    * case rather than the `M / N` form. Set at register time from
    * `budget.total` and re-affirmed by every `budgetUpdated` fire (the
    * budget's `total` is immutable so the value never changes mid-run).
+   *
+   * 日本語
+   * P5。QWEN_CODE_MAX_TOKENS_PER_WORKFLOW による実行ごとのトークン上限です。未設定なら null で、ダイアログは M / N の形式ではなく tokensSpent だけを表示します。登録時に budget.total から設定し、budgetUpdated が発生するたびに同じ値を確認します。予算の total は不変なので実行中には変わりません。
    */
   tokenBudgetTotal: number | null;
   /**
@@ -421,6 +460,9 @@ export interface WorkflowTask extends TaskBase<WorkflowStatus> {
    * accumulates that agent's tokens under a sentinel `null` phase, which
    * the UI surfaces as `(no phase)` so the share is observable rather
    * than hidden.
+   *
+   * 日本語
+   * P5。フェーズごとのトークン集計です。増加分は budgetUpdated が発生した時点の currentPhase に加えます。最初の phase() の前に起動したエージェントのトークンは、フェーズなしを表す null に加算します。UI は見えるように (no phase) と表示します。
    */
   perPhaseTokens: Map<string | null, number>;
   /**
@@ -429,13 +471,19 @@ export interface WorkflowTask extends TaskBase<WorkflowStatus> {
    * script) and the save-to-disk dialog (so a completed run can be saved
    * to `.qwen/workflows/<name>.js`). Empty string for legacy callers that
    * don't supply it.
+   *
+   * 日本語
+   * P7b。ツールが受け取ったとおりのワークフロースクリプトのソースです。スナップショットの書き出し処理が、永続化する実行にスクリプトを含めるために使います。保存ダイアログも、完了した実行を .qwen/workflows/<name>.js に保存するために使います。ソースを渡さない従来の呼び出し元では空文字です。
    */
   script: string;
-  /** Original structured arguments, retained so a failed run can resume the same journal prefix. */
+  /** Original structured arguments, retained so a failed run can resume the same journal prefix. （元の構造化引数です。失敗した実行を、ジャーナルの同じ先頭部分から再開できるよう残します。） */
   args?: unknown;
   /**
    * The loaded saved-workflow path or the persisted copy of an inline script.
    * `undefined` only when an inline script could not be persisted.
+   *
+   * 日本語
+   * 読み込んだ保存済みワークフローのパス、または保存したインラインスクリプトのコピーのパスです。インラインスクリプトを保存できなかった場合だけ undefined です。
    */
   scriptPath?: string;
   /**
@@ -443,15 +491,21 @@ export interface WorkflowTask extends TaskBase<WorkflowStatus> {
    * when the config had a `storage` to hold one. Recorded so the terminal
    * notification can point the model at the per-agent results without
    * reconstructing the path from a storage handle it does not have.
+   *
+   * 日本語
+   * config に storage があれば、この実行の再開用ジャーナル（<projectDir>/workflows/<runId>/journal.jsonl）を記録します。終了通知はストレージのハンドルを持たなくても、パスを組み立て直さずにモデルをエージェントごとの結果へ案内できます。
    */
   journalPath?: string;
-  /** Snapshot destination; the runner persists it after emitting completion. */
+  /** Snapshot destination; the runner persists it after emitting completion. （スナップショットの保存先です。ランナーが完了を通知した後で保存します。） */
   snapshotPath?: string;
   /**
    * Failure hint naming where the authoring reference is in this session, for
    * a script the model authored. The foreground tool result carries it in the
    * run trailer; a backgrounded run has only its completion notification, so
    * it rides here. Process-local, like the notification it feeds.
+   *
+   * 日本語
+   * モデルが書いたスクリプトの場合に、作成時の参考情報がセッションのどこにあるかを示す失敗時のヒントです。フォアグラウンドではツール結果の末尾に付き、バックグラウンドでは完了通知だけを受け取るため、ここに保持します。通知と同じくプロセス内だけで使います。
    */
   authoringHint?: string;
   /**
@@ -461,13 +515,16 @@ export interface WorkflowTask extends TaskBase<WorkflowStatus> {
    * one a same-named project workflow shadows, or one a retry carried over to
    * an inline copy would lead a resume to a different script. Process-local,
    * like the notification it feeds.
+   *
+   * 日本語
+   * 名前だけを許可するセッションで再開に使う名前です。ワークフローの起動時に、その名前が実行したスクリプトそのものを指した場合だけランナーが設定します。サブディレクトリのパスから取った名前、同名のプロジェクト側のワークフローが優先される名前、再試行時にインラインのコピーへ持ち越した名前では、再開時に別のスクリプトを指します。通知と同じくプロセス内だけで使います。
    */
   resumeName?: string;
-  /** Process-local approval requests; omitted from persisted snapshots. */
+  /** Process-local approval requests; omitted from persisted snapshots. （プロセス内だけで使う承認要求です。永続化するスナップショットには含めません。） */
   pendingApprovals: readonly WorkflowApproval[];
-  /** Final script return value once the run completes (success path). */
+  /** Final script return value once the run completes (success path). （成功して完了した後のスクリプトの最終戻り値です。） */
   result?: unknown;
-  /** Error message on `failed` (terminal). */
+  /** Error message on `failed` (terminal). （終了状態 failed のエラーメッセージです。） */
   error?: string;
 }
 
@@ -479,6 +536,9 @@ export interface WorkflowTask extends TaskBase<WorkflowStatus> {
  * `agentsCompleted` / `recentLogs` all default to their empty
  * counterparts at register time and become observable via subsequent
  * `onPhaseStarted` / `onAgentDispatched` / etc.
+ *
+ * 日本語
+ * register() の引数の形です。レジストリが求める TaskBase の四つのフィールド（id、kind、outputOffset、notified）は省き、outputFile を含む残りの値は呼び出し元が渡します。currentPhase、phases、agentsDispatched、agentsCompleted、recentLogs は登録時にそれぞれの空の値になり、後続の onPhaseStarted や onAgentDispatched などを通して変化を観測できます。
  */
 export type WorkflowTaskRegistration = Omit<
   TaskRegistration<WorkflowTask>,
@@ -504,23 +564,34 @@ export type WorkflowTaskRegistration = Omit<
   // Allow the caller to omit `description` — we synthesize it from
   // `meta?.name ?? runId` for symmetry with shell registry's `command`
   // synthesis.
+  //
+  // 日本語
+  // 呼び出し元は description を省略できます。
+  // シェルレジストリが command を組み立てるのと同じように、
+  // meta?.name ?? runId から組み立てます。
   description?: string;
   /**
    * P5: optional per-run token cap at register time. Defaults to `null`
    * (no cap). Persists for the life of the entry — `onBudgetUpdated`
    * does NOT re-write it because the budget's `total` is immutable.
+   *
+   * 日本語
+   * P5。登録時に指定できる実行単位のトークン上限です。既定値は上限なしを示す null です。項目がある間は保持し、予算の total は不変なので onBudgetUpdated では書き換えません。
    */
   tokenBudgetTotal?: number | null;
   /**
    * P7b: the workflow script source. Defaults to `''` when omitted (legacy
    * callers / tests). Needed for run snapshots + the save-to-disk dialog.
+   *
+   * 日本語
+   * P7b。ワークフロースクリプトのソースです。従来の呼び出し元やテストで省いた場合は、既定で空文字です。実行のスナップショットと保存ダイアログが使います。
    */
   script?: string;
-  /** Defaults to false for legacy and foreground callers. */
+  /** Defaults to false for legacy and foreground callers. （従来の呼び出し元とフォアグラウンドの呼び出し元では、既定で false です。） */
   isBackgrounded?: boolean;
 };
 
-/** Fires when a new entry is registered. */
+/** Fires when a new entry is registered. （新しい項目が登録されると通知します。） */
 export type WorkflowRunRegisterCallback = (entry: WorkflowTask) => void;
 
 /**
@@ -528,6 +599,9 @@ export type WorkflowRunRegisterCallback = (entry: WorkflowTask) => void;
  * counts change. Symmetric with the other registries' `statusChange`
  * callback so the unified `useBackgroundTaskView` hook can subscribe
  * to all four with the same shape.
+ *
+ * 日本語
+ * 項目の status、currentPhase、実行件数が変わるたびに通知します。ほかのレジストリの statusChange コールバックと同じ形にそろえ、共通の useBackgroundTaskView フックが四種類全てを同じ方法で購読できるようにします。
  */
 export type WorkflowRunStatusChangeCallback = (entry?: WorkflowTask) => void;
 
@@ -537,6 +611,9 @@ export type WorkflowRunStatusChangeCallback = (entry?: WorkflowTask) => void;
  * user already knows). The CLI wires this to the terminal-bell notification
  * service. A separate slot from `statusChangeCallback` (which the dialog's
  * `useBackgroundTaskView` owns), so the two never clobber each other.
+ *
+ * 日本語
+ * P-notif。実行がユーザーに知らせるべき終了状態（completed または failed）に達したとき、一回だけ通知します。ユーザー自身による cancel は本人が把握しているので通知しません。CLI では端末ベルの通知サービスにつなぎます。ダイアログの useBackgroundTaskView が使う statusChangeCallback と別枠なので、互いを上書きしません。
  */
 export type WorkflowRunNotificationCallback = (entry: WorkflowTask) => void;
 export interface WorkflowRunCompletionMeta {
@@ -564,6 +641,9 @@ export type WorkflowApprovalRequestCallback = (
  * the shared store. The owning session uses this to retire its
  * unpersisted history cache: once the run exists on disk, absence from
  * the store means a deletion happened, not "not written yet".
+ *
+ * 日本語
+ * ランナーが終了済みの実行のスナップショットを共有ストレージに保存し終えたときに通知します。所有するセッションは、未保存分の履歴キャッシュをここで片付けます。ディスクに保存した後にストレージから見つからなければ、まだ書いていないのではなく削除されたことになります。
  */
 export type WorkflowSnapshotPersistedCallback = (runId: string) => void;
 
@@ -578,6 +658,9 @@ export class WorkflowRunRegistry {
    * The session runs named workflows only (`tools.workflowNameOnly`). Set by
    * the owning Config, which holds the lock; read when a notification offers
    * a resume call.
+   *
+   * 日本語
+   * セッションを名前付きワークフローのみに制限します（tools.workflowNameOnly）。制限を保持する所有側の Config が設定し、通知が再開の呼び出しを案内するときに参照します。
    */
   private nameOnly = false;
 
@@ -588,7 +671,7 @@ export class WorkflowRunRegistry {
   private readonly entries = new Map<string, WorkflowTask>();
   private readonly handles = new Map<string, WorkflowRunHandle>();
   private readonly starting = new Map<string, AbortController>();
-  /** Reserved controllers of runs that start in the background. */
+  /** Reserved controllers of runs that start in the background. （バックグラウンドで開始処理中の実行に予約したコントローラーです。） */
   private readonly backgroundStarts = new WeakSet<AbortController>();
 
   private registerCallback: WorkflowRunRegisterCallback | undefined;
@@ -613,6 +696,9 @@ export class WorkflowRunRegistry {
    * suppress (`skipWorkflowUsageWarning` setting). The latch flips on
    * the same call so subsequent runs are quiet. Survives `reset()` —
    * the warning is per-session, not per-clear.
+   *
+   * 日本語
+   * P5 T7。一度だけ使用量の警告を表示します。セッション最初の Workflow ツールの呼び出しで shouldShowUsageWarning() を確認します。true なら、トークン予算の QWEN_CODE_MAX_TOKENS_PER_WORKFLOW と、表示を抑える skipWorkflowUsageWarning 設定を示す一行を結果の先頭に加えます。同じ呼び出しで表示済みにするので、二回目以降は表示しません。警告はセッション単位で、一回のクリアごとに出すものではないため、reset() 後も表示済みを維持します。
    */
   private usageWarningShown = false;
 
@@ -622,6 +708,9 @@ export class WorkflowRunRegistry {
    * suppression (`skipWorkflowUsageWarning`) is enforced upstream by
    * the caller (`WorkflowTool`) before invoking — the registry only
    * tracks session-scoped freshness.
+   *
+   * 日本語
+   * P5 T7。使用量の警告を表示するかを判定します。セッションごとに一度だけ true を返し、そのとき表示済みにします。設定の skipWorkflowUsageWarning による抑制は、呼び出し元の WorkflowTool がこの関数より前に適用します。レジストリはセッションで初回かどうかだけを記録します。
    */
   shouldShowUsageWarning(): boolean {
     if (this.usageWarningShown) return false;
@@ -675,7 +764,7 @@ export class WorkflowRunRegistry {
     this.snapshotPersistedCallback = cb;
   }
 
-  /** Called by the runner once a terminal run's snapshot is persisted. */
+  /** Called by the runner once a terminal run's snapshot is persisted. （ランナーが終了済みの実行のスナップショットを保存した後に呼び出します。） */
   notifySnapshotPersisted(runId: string): void {
     if (!this.snapshotPersistedCallback) return;
     try {
@@ -685,7 +774,7 @@ export class WorkflowRunRegistry {
     }
   }
 
-  /** Fire the terminal-completion notification (best-effort). */
+  /** Fire the terminal-completion notification (best-effort). （可能な範囲で、実行が終了状態になったことを通知します。） */
   private emitNotification(entry: WorkflowTask): void {
     if (!this.notificationCallback) return;
     try {
@@ -757,12 +846,24 @@ export class WorkflowRunRegistry {
     // What the run cost, so the model can size the next fan-out against a
     // number instead of a guess. `agents_cached` is the resume-relevant half:
     // a resumed run whose agents all replayed spent nothing and proves it here.
+    //
+    // 日本語
+    // 実行の消費量です。モデルが次の並列処理の規模を
+    // 推測せず、実際の値で判断できます。再開に関わるのは agents_cached です。
+    // 全エージェントの結果を再生できた再開では、消費量がなかったことがここで分かります。
     modelParts.push(`<usage>${escapeXml(buildUsageLine(entry))}</usage>`);
     // Which agents were lost, not just how many. A run can complete with a
     // third of its fan-out missing — the script simply saw `null` for those
     // slots — and the count alone gives the reader no way to judge whether
     // the result is thin because the work was thin or because the agents
     // failed. These are the errors the registry already recorded.
+    //
+    // 日本語
+    // 失敗したエージェントの件数だけでなく、どのエージェントだったかも示します。
+    // 並列実行の三分の一を失っても、スクリプトがそれらの枠で null を受け取り、
+    // ワークフロー自体は完了する場合があります。件数だけでは、
+    // 結果が少ない理由が依頼の規模かエージェントの
+    // 失敗か分かりません。ここにはレジストリが記録したエラーを載せます。
     if (failures.length > 0) {
       modelParts.push(
         `<failures>${escapeXmlElementText(failures.join('\n'))}</failures>`,
@@ -778,6 +879,13 @@ export class WorkflowRunRegistry {
     // the retry); a success needs the journal, because an empty-looking result
     // is far more often a script that dropped its values than a fan-out that
     // produced none.
+    //
+    // 日本語
+    // バックグラウンド実行側では組み立て直せない二種類の復旧手掛かりです。
+    // 失敗なら再開の呼び出しが必要です。スクリプトはディスクにあり、再試行前に編集できます。
+    // 成功なら、結果が空に見える場合に調べるジャーナルが必要です。
+    // 並列処理が何も返さなかった場合よりも、スクリプトが受け取った値を
+    // 返さなかった場合の方がはるかに多いためです。
     const recovery =
       entry.status === 'failed'
         ? buildRecoveryLines(entry, this.nameOnly)
@@ -816,6 +924,9 @@ export class WorkflowRunRegistry {
    * and only `register`s once both succeeded. The reservation is what
    * makes the id visible to liveness and cancel checks during that
    * window; the returned controller is the run's own.
+   *
+   * 日本語
+   * 開始処理が進行中のワークフローの実行 ID を予約します。ランナーは、スクリプトの読み込みとジャーナルの再生より前に予約し、両方が成功した時点で register します。この間も、プロセスの稼働確認やキャンセルの処理から ID が見えるのは予約があるためです。返すコントローラーは実行自身のものです。
    */
   reserveStart(
     runId: string,
@@ -835,6 +946,9 @@ export class WorkflowRunRegistry {
    * second start under a live id would run two copies of its agents against
    * one journal, so each case says what to do instead of only that it is
    * taken.
+   *
+   * 日本語
+   * 実行 ID をまだ再利用できない理由を返します。再利用できるなら undefined です。実行中の ID で二回目の開始を許すと、同じジャーナルで二組のエージェントが動きます。各ケースで、単に使用中と示すだけでなく、どう対処するかを伝えます。
    */
   private describeLiveRun(runId: string): string | undefined {
     const twoCopies =
@@ -846,6 +960,10 @@ export class WorkflowRunRegistry {
     if (existing && isActiveWorkflowStatus(existing.status)) {
       // Only a run that has finished pausing can be resumed (`resume()`
       // wants `paused`), so a run still on its way there is told to wait.
+      //
+      // 日本語
+      // 再開できるのは一時停止が完了した実行だけです。resume() は paused を要求するため、
+      // 一時停止に移行中の実行には、完了まで待つよう伝えます。
       if (existing.status === 'pausing') {
         return `Workflow run ${runId} is pausing, not finished. ${twoCopies}: wait for it to pause and resume it from /workflows, or cancel it there and wait for it to exit.`;
       }
@@ -873,6 +991,9 @@ export class WorkflowRunRegistry {
    * starting window, and a daemon that judged the session idle from
    * `list()` alone would close it and abort the start under the client
    * that just asked for it.
+   *
+   * 日本語
+   * reserveStart で予約し、まだ登録していない実行 ID です。セッションは、これらを処理中として報告します。開始中は list() に項目がないため、デーモンが list() だけからアイドルと判定すると、クライアントが開始を要求した直後にセッションを閉じ、その処理を中断してしまいます。
    */
   listStartingRunIds(): string[] {
     return [...this.starting.keys()];
@@ -884,6 +1005,9 @@ export class WorkflowRunRegistry {
    * runner's to release, in its start-failure path, exactly as after
    * `abortAll`. Returns `false` when nothing is starting under `runId`,
    * so a caller can fall through to the registered-entry route.
+   *
+   * 日本語
+   * 予約済みで未登録の実行をキャンセルします。予約したコントローラーだけを中断します。予約自体は、abortAll の後と同じくランナーが開始失敗の経路で解除します。runId で開始中の処理がなければ false を返し、呼び出し元は登録済みの項目を扱う経路に進めます。
    */
   cancelStarting(runId: string): boolean {
     const controller = this.starting.get(runId);
@@ -901,6 +1025,9 @@ export class WorkflowRunRegistry {
    * it to a `WorkflowTask` (sets `id`, `kind`, derived counters), so
    * callers can keep using their local reference post-register and
    * observers see updates without an extra `get()`.
+   *
+   * 日本語
+   * 新しい実行を登録します。id、kind、派生するカウンターを設定し、登録情報をその場で WorkflowTask にします。呼び出し元は登録後も手元の参照を使え、監視側も get() を追加で呼ばずに更新を受け取れます。
    */
   register(
     registration: WorkflowTaskRegistration,
@@ -953,6 +1080,12 @@ export class WorkflowRunRegistry {
     // Note: the registration's optional `tokenBudgetTotal` shape is the
     // sole way to seed this — `onBudgetUpdated` only mirrors mid-run
     // updates, never the initial value.
+    //
+    // 日本語
+    // 呼び出し元が指定した上限を保持します。指定がなければ上限なしにします。
+    // 初期値を指定できるのは、登録情報の省略可能な tokenBudgetTotal だけです。
+    // onBudgetUpdated は実行途中の更新だけを反映し、
+    // 初期値は設定しません。
     if (entry.tokenBudgetTotal === undefined) {
       entry.tokenBudgetTotal = null;
     }
@@ -960,6 +1093,10 @@ export class WorkflowRunRegistry {
     entry.pendingApprovals = [];
     // P7b: default the script source so the snapshot writer + save dialog
     // always have a (possibly empty) string to work with.
+    //
+    // 日本語
+    // P7b。スクリプトのソースに既定値を用意し、
+    // スナップショットの書き出しと保存ダイアログが、空の場合も文字列を受け取れるようにします。
     if (entry.script === undefined) entry.script = '';
     if (!entry.description) {
       entry.description = entry.meta?.name ?? entry.runId;
@@ -1173,6 +1310,11 @@ export class WorkflowRunRegistry {
     // A change callback only repaints the "needs approval" badge; it cannot
     // answer the request. Requiring a real responder is what keeps a parked
     // approval from waiting forever on a badge-only host.
+    //
+    // 日本語
+    // 変更コールバックは「needs approval」の表示を更新するだけで、
+    // 要求には応答できません。実際に応答できる経路を必須にすることで、
+    // 表示だけを行うホストで保留した承認が待ち続けることを防ぎます。
     if (
       !entry ||
       !isActiveWorkflowStatus(entry.status) ||
@@ -1278,6 +1420,10 @@ export class WorkflowRunRegistry {
    * a phase identical to the most recent entry is treated as the same
    * phase and not re-appended. `currentPhase` is set unconditionally.
    *
+   *
+   * 日本語
+   * フェーズのタイトルを追記します。サンドボックスの safePhase と同様に、直前の項目と同じタイトルは同一フェーズとみなし、再度追記しません。currentPhase はこの判定にかかわらず設定します。
+   * runId は更新する実行、rawTitle はサンドボックスの phase() に渡されたタイトルです。
    * @param runId    the run to update
    * @param rawTitle the phase title from the sandbox `phase()` call
    */
@@ -1286,6 +1432,10 @@ export class WorkflowRunRegistry {
     if (!entry || !isActiveWorkflowStatus(entry.status)) return;
     // Script-derived titles reach persisted snapshots and TUI rendering:
     // normalize at this registry boundary like every sibling string.
+    //
+    // 日本語
+    // スクリプトに由来するタイトルは、永続化するスナップショットと TUI の表示に使います。
+    // ほかの文字列と同じように、このレジストリの境界で正規化します。
     const title = stripAnsiAndControl(rawTitle).slice(0, 200) || 'phase';
     entry.currentPhase = title;
     const last = entry.phases[entry.phases.length - 1];
@@ -1442,12 +1592,17 @@ export class WorkflowRunRegistry {
     this.emitStatusChange(entry);
   }
 
-  /** Record one sandbox log line without forcing a TUI redraw per line. */
+  /** Record one sandbox log line without forcing a TUI redraw per line. （サンドボックスのログを一行記録します。一行ごとには TUI を再描画しません。） */
   onLogAppended(runId: string, line: string, at = Date.now()): void {
     const entry = this.entries.get(runId);
     // Mirrors setRecentLogs's 'cancelled' allowance: a dialog cancel flips
     // the status before the sandbox's run-end flush fires its last mirror
     // lines, and the two persisted log projections must keep agreeing.
+    //
+    // 日本語
+    // setRecentLogs が 'cancelled' を受け入れるのと同じ扱いです。
+    // ダイアログからキャンセルすると、サンドボックスが終了時に残りのログを反映する前に状態が切り替わります。
+    // 状態が切り替わった後も、永続化する二種類のログ表示の内容を一致させます。
     if (
       !entry ||
       (!isActiveWorkflowStatus(entry.status) && entry.status !== 'cancelled')
@@ -1463,7 +1618,7 @@ export class WorkflowRunRegistry {
     this.appendEvent(entry, { type: 'log', at, message });
   }
 
-  /** Cumulative dispatch counter — incremented before each `agent()` call resolves. */
+  /** Cumulative dispatch counter — incremented before each `agent()` call resolves. （実行要求の累積カウンターです。各 agent() の呼び出しが解決する前に増やします。） */
   onAgentDispatched(runId: string): void {
     const entry = this.entries.get(runId);
     if (!entry || !isActiveWorkflowStatus(entry.status)) return;
@@ -1471,7 +1626,7 @@ export class WorkflowRunRegistry {
     this.emitStatusChange(entry);
   }
 
-  /** Cumulative completion counter — incremented after each `agent()` call settles. */
+  /** Cumulative completion counter — incremented after each `agent()` call settles. （完了の累積カウンターです。各 agent() の呼び出しが確定してから増やします。） */
   onAgentCompleted(runId: string): void {
     const entry = this.entries.get(runId);
     // No status gate: the runner's `finally` aborts the controller after
@@ -1481,6 +1636,15 @@ export class WorkflowRunRegistry {
     // drain to `cancelled` alone froze completed / failed counters
     // mid-drain (e.g. a run that fire-and-forget'd 2 of 5 dispatches
     // permanently showing 3/5 agents). The cap is the only guard needed.
+    //
+    // 日本語
+    // 状態では制限しません。ランナーの finally は、実行が終了した後でコントローラーを中断します。
+    // completed、failed、cancelled のどの場合も同じです。
+    // その時点で進行中の処理は、終了状態の種類にかかわらず、
+    // 終了状態を設定した後に完了します。
+    // この完了処理を cancelled に限定すると、completed と failed の件数が途中で止まります。
+    // たとえば五件のうち二件の結果を待たなかった実行が、
+    // いつまでも 3/5 件と表示されます。件数の上限を確認するだけで十分です。
     if (!entry || entry.agentsCompleted >= entry.agentsDispatched) return;
     entry.agentsCompleted++;
     this.emitStatusChange(entry);
@@ -1491,6 +1655,9 @@ export class WorkflowRunRegistry {
    * usage line and written to the log the user reads in `/workflows`, because
    * "why is it running that agent again?" is the first question a resume
    * raises and the journal alone cannot answer it out loud.
+   *
+   * 日本語
+   * 再開時に、ジャーナルがすでに記録している呼び出しを実行し直したことを記録します。使用量の表示用に件数に加え、ユーザーが /workflows で読むログにも書きます。再開時に最初に生じる「なぜそのエージェントをもう一度実行するのか」という疑問には、ジャーナルだけでは答えが表示されないためです。
    */
   onResumeRespawn(runId: string, line: string): void {
     const entry = this.entries.get(runId);
@@ -1507,6 +1674,9 @@ export class WorkflowRunRegistry {
    * Record the large-run flag. Returns whether it was recorded: a run is
    * flagged at most once, and only while it is still active — a warning for a
    * run that already settled would ask the user to stop something stopped.
+   *
+   * 日本語
+   * 大規模な実行の印を記録し、実際に記録したかを返します。印を付けるのは、一回の実行につき一度だけで、実行が有効な間に限ります。すでに終了したものに警告を出すと、止まった実行を停止するよう求めることになります。
    */
   onSizeWarning(runId: string, warning: WorkflowSizeWarning): boolean {
     const entry = this.entries.get(runId);
@@ -1536,6 +1706,9 @@ export class WorkflowRunRegistry {
    * the orchestrator fires immediately after `agentCompleted`, so the
    * race window is bounded but not zero. Tasks before the first
    * `phase()` call attribute to the sentinel `null` key.
+   *
+   * 日本語
+   * P5。budgetUpdated イベントを項目に反映します。累積値の差分 spent - entry.tokensSpent を currentPhase に加えます。フェーズ別の値は概算です。スクリプトが新たに phase() を呼んだときに実行中だったエージェントのトークンは、budgetUpdated の時点でのフェーズに入ります。オーケストレーターは agentCompleted の直後に budgetUpdated を送るので、競合の時間は限定されますが、ゼロではありません。最初の phase() より前の処理は、フェーズなしを示す null のキーに割り当てます。
    */
   onBudgetUpdated(runId: string, spent: number, total: number | null): void {
     const entry = this.entries.get(runId);
@@ -1549,6 +1722,18 @@ export class WorkflowRunRegistry {
     // projection frozen at settlement — the runner captures both
     // before its first await, ahead of the in-flight drain — so they
     // may read lower than this entry.
+    //
+    // 日本語
+    // onAgentCompleted と同様に、実行状態が確定した時点で動いていたエージェントは、
+    // どの終了状態でも、その後に処理を終えます。
+    // ランナーは終了後に必ず finally でコントローラーを中断し、
+    // 本番のエージェント実行は finally でトークン数を報告します。
+    // 追加の消費を tokensSpent に反映し続け、
+    // 現在の項目の完了件数とトークン総数の整合性を保ちます。
+    // 保存済みスナップショットとテレメトリイベントは、完了時点の状態を
+    // 可能な範囲で記録したものです。ランナーは最初の await より前で、
+    // 進行中のエージェントの片付けを待たずに両方を取得するため、
+    // 現在のレジストリ項目より小さい値になる場合があります。
     if (!entry) return;
     const delta = spent - entry.tokensSpent;
     const totalChanged = entry.tokenBudgetTotal !== total;
@@ -1558,6 +1743,14 @@ export class WorkflowRunRegistry {
     // reported `outputTokens === 0` (early failures, fast no-op
     // responses). Those produce a no-delta call here; firing the
     // UI re-render anyway burns frames for no visible effect.
+    //
+    // 日本語
+    // P5 R1（指摘 8）。観測できる変化がなければ statusChange を通知しません。
+    // オーケストレーターは実行が成功して終了するたびに budgetUpdated を送ります。
+    // サブエージェントが outputTokens === 0 を報告するケースも含みます。
+    // 早期の失敗や、何もしないまますぐに完了する応答が該当します。
+    // その場合、この関数に渡る差分は 0 です。それでも UI を再描画すると、
+    // 表示が変わらないのに描画の処理時間を使います。
     if (delta <= 0 && !totalChanged) return;
     if (delta > 0) {
       const key = entry.currentPhase;
@@ -1568,6 +1761,11 @@ export class WorkflowRunRegistry {
     // `total` is immutable on the budget, but mirror it defensively so
     // a stale register-time value can't drift if the caller wires a
     // budget without seeding `tokenBudgetTotal`.
+    //
+    // 日本語
+    // 予算の total は不変ですが、念のため現在の値を反映します。
+    // 呼び出し元が tokenBudgetTotal の初期値を渡さず予算だけを接続した場合も、
+    // 登録時の古い値とのずれを防ぎます。
     entry.tokenBudgetTotal = total;
     this.emitStatusChange(entry);
   }
@@ -1585,6 +1783,10 @@ export class WorkflowRunRegistry {
    * Without this, dialog-cancelled runs always showed an empty Logs
    * section. `'completed'` / `'failed'` are still rejected — those
    * terminal states ARE final (no late-arriving logs to absorb).
+   *
+   * 日本語
+   * 最近のログの末尾を置き換えます。正本はサンドボックスの getLogs() 配列です。ダイアログがサンドボックスへの参照を受け渡さずに済むよう、UI 向けにここで反映します。ログが多いワークフローでレジストリが膨らまないよう、末尾 100 件に制限します。
+   * R7（wenshao）。'cancelled' に遷移した後も受け入れます。ダイアログからキャンセルすると、先に registry.cancel() が呼ばれ、状態が同期的に 'cancelled' に切り替わります。次に中断がツールの catch まで伝わり、setRecentLogs が呼ばれます。キャンセル後を受け入れなければ、ダイアログからキャンセルした実行の Logs 欄は常に空になります。'completed' と 'failed' の状態では引き続き拒否します。この二つは確定済みで、後から取り込むログはありません。
    */
   setRecentLogs(runId: string, logs: readonly string[]): void {
     const entry = this.entries.get(runId);
@@ -1600,6 +1802,13 @@ export class WorkflowRunRegistry {
     // can be pushed without emission, so the live-mirrored 'log' window can
     // disagree with it in membership AND order. Rebuild the window from the
     // same tail so the two persisted log projections keep agreeing.
+    //
+    // 日本語
+    // サンドボックスのバッファの末尾が実行の最終ログです。入れ子のログは再通知せず appendLog で結合し、
+    // 上限超過を示す行も通知なしで追加されることがあります。
+    // このため、実行中に反映した 'log' の保持範囲は、項目の有無と順序の両方で
+    // 末尾のログと食い違う場合があります。同じ末尾を使って作り直し、
+    // 永続化する二種類のログ表示をそろえます。
     entry.events = entry.events.filter((event) => event.type !== 'log');
     for (const message of entry.recentLogs) {
       this.appendEvent(entry, { type: 'log', at: Date.now(), message });
@@ -1637,6 +1846,11 @@ export class WorkflowRunRegistry {
     // Script-derived failure text rides into the snapshot, the /workflows
     // render, and the completion-notification XML: normalize it once at
     // this boundary and persist the same string in both projections.
+    //
+    // 日本語
+    // スクリプトに由来する失敗のテキストは、スナップショット、/workflows の表示、
+    // 完了通知の XML に入ります。この境界で一度だけ正規化し、
+    // 二つの保存用データに同じ文字列を使います。
     entry.error = sanitizeWorkflowText(stripAnsiAndControl(message)).slice(
       0,
       4_096,
@@ -1657,6 +1871,9 @@ export class WorkflowRunRegistry {
    * Mark an active entry as cancelled and abort its controller. No-op
    * if the entry has already settled — protects against an explicit
    * dialog cancel racing with the natural complete/fail path.
+   *
+   * 日本語
+   * 実行中の項目をキャンセル済みにし、コントローラーを中断します。すでに終了していれば何もしません。ダイアログからの明示的なキャンセルと、自然な完了や失敗の処理が競合する場合に備えます。
    */
   cancel(runId: string, endTime: number): void {
     const entry = this.entries.get(runId);
@@ -1717,6 +1934,9 @@ export class WorkflowRunRegistry {
    * background run has no turn the user could cancel, so once the controls
    * are gone it could be neither seen nor stopped. Foreground runs belong
    * to a turn and are left alone.
+   *
+   * 日本語
+   * running、pausing、paused のバックグラウンド実行と、バックグラウンドで開始中の全ての実行をキャンセルし、ID を返します。対象は、このような実行がある間にホスト側でワークフローの操作を無効にする場合です。バックグラウンド実行には、ユーザーがキャンセルできるターンがないため、操作を無効にすると実行が見えず停止もできません。フォアグラウンド実行はターンに属するため、そのままにします。
    */
   cancelBackgroundRuns(endTime: number): string[] {
     const cancelled: string[] = [];
@@ -1735,7 +1955,7 @@ export class WorkflowRunRegistry {
     return cancelled;
   }
 
-  /** All entries (active + terminal, no filter). Iteration order = registration order. */
+  /** All entries (active + terminal, no filter). Iteration order = registration order. （実行中と終了済みの全項目です。絞り込みは行わず、登録順に反復します。） */
   list(): WorkflowTask[] {
     return Array.from(this.entries.values());
   }
@@ -1757,6 +1977,10 @@ export class WorkflowRunRegistry {
    * `running` (a paused background agent does not block a switch).
    * Session-switch teardown cancels paused runs via `abortAll()` before
    * `reset()` so they settle terminal instead of leaking.
+   *
+   * 日本語
+   * R7（wenshao）。現在も処理中の項目があれば true です。ほかの三つのレジストリの hasUnfinalizedTasks()、hasRunningEntries()、getRunning().length > 0 にそろえます。/clear やセッションの再開が、動作中の処理がある場合に切り替えを拒否する共通の hasBlockingBackgroundWork() で、ワークフローも同じように判定できます。
+   * R12（doudouOUC）。paused は意図的に数えません。一時停止した実行は、進行中の処理を終えて何も実行しておらず、実時間を測る監視タイマーも止めています。これを数えると、解除されないまま放置された実行が /clear やセッション切り替えを無期限に妨げます。BackgroundTaskRegistry.hasRunningTasks() と同様に、実際に稼働中の running を数え、一時停止中のバックグラウンドエージェントでは切り替えを妨げません。セッションの切り替えでは、reset() より前に abortAll() で一時停止中の実行をキャンセルし、終了状態にしてから片付けます。
    */
   hasRunningEntries(): boolean {
     if (this.starting.size > 0) return true;
@@ -1775,6 +1999,9 @@ export class WorkflowRunRegistry {
    * MUST verify via `hasRunningEntries()` first that no active
    * work exists before invoking. The companion path that aborts
    * controllers is `abortAll()`.
+   *
+   * 日本語
+   * R7（wenshao）。メモリ上の全項目を消去します。コントローラーには触れません。BackgroundShellRegistry.reset() などほかのレジストリと同じ規則です。/clear やセッションの再開などの呼び出し元は、先に hasRunningEntries() で実行中の処理がないことを確認してから呼ぶ必要があります。コントローラーを中断する処理は abortAll() です。
    */
   reset(): void {
     if (this.entries.size === 0) return;
@@ -1782,6 +2009,12 @@ export class WorkflowRunRegistry {
     // subscriber notify is enough — the only consumer
     // (`useBackgroundTaskView`) ignores the entry arg and re-pulls
     // `list()` on every fire.
+    //
+    // 日本語
+    // statusChange コールバックに渡す代表の項目を確保し、
+    // 購読側への通知を一回で済ませます。唯一の利用側の
+    // useBackgroundTaskView はその引数を参照せず、
+    // 通知のたびに list() を取り直します。
     const sample = this.entries.values().next().value as
       | WorkflowTask
       | undefined;
@@ -1807,6 +2040,10 @@ export class WorkflowRunRegistry {
    * controller) and fires the status-change callback exactly once
    * after the loop — the per-entry `cancel()` path would have fired
    * the callback for every active entry, wasteful on shutdown.
+   *
+   * 日本語
+   * R7（wenshao）。実行中の全項目をキャンセルします。セッションや Config の終了時に呼び、CLI プロセスが終わった後にエージェントの処理が残らないようにします。BackgroundShellRegistry.abortAll() と BackgroundTaskRegistry.abortAll() と同じ動作です。
+   * 各項目をその場で 'cancelled' にし、コントローラーを中断します。全項目の処理後、状態変更コールバックを一度だけ呼びます。項目ごとに cancel() を呼ぶと全ての実行中の項目で通知し、終了時に無駄が生じます。
    */
   abortAll(): void {
     const endTime = Date.now();
@@ -1906,6 +2143,9 @@ export class WorkflowRunRegistry {
    * Sweep terminal entries when they exceed `MAX_RETAINED_TERMINAL_WORKFLOWS`.
    * Active entries are always retained. Oldest terminal entries
    * (by `endTime`) are evicted first.
+   *
+   * 日本語
+   * 終了済み項目が MAX_RETAINED_TERMINAL_WORKFLOWS を超えたら整理します。実行中の項目は必ず残し、終了済み項目は endTime の古いものから削除します。
    */
   private evictTerminal(): void {
     const terminal = this.list().filter(
@@ -1933,6 +2173,19 @@ export class WorkflowRunRegistry {
     // once here, after the sweep, so every eviction converges on its
     // own — and so a future eviction site inherits the guarantee
     // instead of having to remember it.
+    //
+    // 日本語
+    // 保持上限による削除も、ほかの更新と同様に表示する行を減らします。
+    // タスクダイアログや /workflows の一覧など、行を描画する利用側は、
+    // 状態変更の通知を受けたときにだけレジストリを読み直します。
+    // 二つの経路では、この時点までに利用できる通知がありません。
+    // releaseHandle 自体は何も通知せず、complete、fail、
+    // cancel、abortAll は整理の前に通知するため、同期的に読み直す利用側は
+    // 削除前の一覧を受け取ります。どちらの場合も、無関係な状態変更が起こるまで、
+    // 一覧に削除済みの行を表示し続けていました。
+    // 整理した直後に一度通知し、削除のたびに表示を同期させます。
+    // 将来、整理を呼ぶ箇所を追加しても、
+    // 呼び出し元が別途通知を実装する必要はありません。
     this.emitStatusChange();
   }
 
@@ -2064,12 +2317,16 @@ function restrictWorkflowConfirmationDetails(
   }
 }
 
-/** Flat `key=value` usage line for the terminal notification. */
+/** Flat `key=value` usage line for the terminal notification. （終了通知用の、平坦な key=value 形式の使用量の行です。） */
 function buildUsageLine(entry: WorkflowTask): string {
   const countByStatus = (status: WorkflowDispatchTraceStatus): number =>
     entry.dispatches.reduce((n, d) => (d.status === status ? n + 1 : n), 0);
   // A run that never settled its end time reads as zero elapsed rather than
   // as a negative duration computed against `Date.now()`.
+  //
+  // 日本語
+  // 終了時刻が確定していない実行の経過時間は 0 として表示します。
+  // Date.now() との計算で負の時間を出しません。
   const durationMs = Math.max(
     0,
     (entry.endTime ?? entry.startTime) - entry.startTime,
@@ -2086,18 +2343,27 @@ function buildUsageLine(entry: WorkflowTask): string {
   ].join(' ');
 }
 
-/** `<recovery>` body for a failed run. */
+/** `<recovery>` body for a failed run. （失敗した実行に付ける <recovery> の本文です。） */
 function buildRecoveryLines(entry: WorkflowTask, nameOnly: boolean): string[] {
   const lines: string[] = [];
   const resume = buildResumeCall({ ...entry, nameOnly });
   // A resume replays the run's journal, so a run that wrote none is not
   // offered one: the call would be refused.
+  //
+  // 日本語
+  // 再開は実行のジャーナルを再生します。ジャーナルを書かなかった実行では、
+  // 呼び出しても拒否されるので案内しません。
   if (resume && !entry.journalPath) {
     lines.push(NO_JOURNAL_NO_RESUME_NOTE);
   } else if (resume) {
     // Only an extension workflow's name carries `<extension>:`. Its file is
     // third-party and an extension update replaces it, so the copy has to
     // land somewhere the user owns.
+    //
+    // 日本語
+    // 名前に <extension>: が付くのは、拡張機能のワークフローだけです。
+    // ファイルは第三者が提供し、拡張機能の更新で置き換わるため、
+    // コピーはユーザーが所有する場所に置く必要があります。
     const extension = entry.workflowName
       ? parseExtensionWorkflowName(entry.workflowName)
       : null;
@@ -2116,6 +2382,11 @@ function buildRecoveryLines(entry: WorkflowTask, nameOnly: boolean): string[] {
     // The model may not pass a script here, and this run has no name that
     // leads back to the one it ran — a host's script, or a name that now
     // resolves elsewhere — so the resume is not the model's to make.
+    //
+    // 日本語
+    // ここではモデルがスクリプトを指定できず、この実行には元のスクリプトを指す名前もありません。
+    // ホスト自身のスクリプトが元の場合や、その名前の解決先が
+    // 今は別のものになっている場合は、モデルから再開できません。
     lines.push(
       'This session runs named workflows only, and this run cannot be resumed by name, so only whoever started it can retry it.',
     );
@@ -2129,7 +2400,7 @@ function buildRecoveryLines(entry: WorkflowTask, nameOnly: boolean): string[] {
   return lines;
 }
 
-/** `<diagnostics>` body for a completed run. */
+/** `<diagnostics>` body for a completed run. （完了した実行に付ける <diagnostics> の本文です。） */
 function buildDiagnosticsLines(
   entry: WorkflowTask,
   nameOnly: boolean,
@@ -2141,6 +2412,9 @@ function buildDiagnosticsLines(
     );
   }
   // Offered only beside a journal: without one the call would be refused.
+  //
+  // 日本語
+  // ジャーナルがある場合だけ案内します。ジャーナルがなければ、呼び出しを拒否します。
   const resume = entry.journalPath
     ? buildResumeCall({ ...entry, nameOnly })
     : null;

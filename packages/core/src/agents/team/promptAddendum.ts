@@ -5,6 +5,10 @@
  */
 
 /**
+ *
+ * 日本語
+ * チームメンバーのシステムプロンプトに加える指示です。
+ * チーム内での連絡や連携方法を、プロンプトの末尾に追加します。リーダーにはチーム用の指示を与えず、どのツールが使えるかを基に判断させます。
  * @fileoverview System prompt addendum for teammates.
  *
  * Appended to a teammate's system prompt to instruct it about
@@ -21,6 +25,10 @@ const FINAL_ANSWER_FORWARDING_NOTE = [
 /**
  * Build the system prompt addendum for a teammate.
  *
+ *
+ * 日本語
+ * チームメンバー用のシステムプロンプトへの追記を組み立てます。
+ * teammateName はメンバーの表示名、teamName はチーム名、leaderName はリーダーの表示名です。
  * @param teammateName - The teammate's display name.
  * @param teamName - The team name.
  * @param leaderName - The leader's display name.

@@ -16,6 +16,11 @@
  *
  * Selection state controls pointer prefix and color highlighting.
  */
+// インストール済みタブの各行を描画する。
+// UnifiedInstalledItem の４種類に対応し、plugin は状態アイコン（✓/○/✖/→）とマーケットプレイス、failed-plugin は ✖ とエラー件数とマーケットプレイス、mcp-server は接続状態を表示する。
+// 子のサーバーは必要に応じて └ で字下げする。
+// pending-plugin はインストール済みで読み込み待ちの項目。
+// 選択中の行には先頭の印と強調色を付ける。
 
 import type React from 'react';
 import { useMemo } from 'react';
@@ -27,6 +32,7 @@ import { SCOPE_LABELS } from './pluginDetailsHelpers.js';
 // ---------------------------------------------------------------------------
 // Props
 // ---------------------------------------------------------------------------
+// プロパティ
 
 export interface UnifiedInstalledCellProps {
   item: UnifiedInstalledItem;
@@ -38,6 +44,7 @@ export interface UnifiedInstalledCellProps {
 // ---------------------------------------------------------------------------
 // Status resolution helpers
 // ---------------------------------------------------------------------------
+// 状態を判定する補助関数
 
 interface StatusInfo {
   icon: string;
@@ -105,6 +112,7 @@ function getMcpStatus(
 // ---------------------------------------------------------------------------
 // Shared shadowed row renderer
 // ---------------------------------------------------------------------------
+// 同名の項目に隠されている行の共通の描画処理
 
 function ShadowedRow({
   pointer,
@@ -132,6 +140,7 @@ function ShadowedRow({
 // ---------------------------------------------------------------------------
 // Component
 // ---------------------------------------------------------------------------
+// コンポーネント
 
 export const UnifiedInstalledCell: React.FC<UnifiedInstalledCellProps> = ({
   item,
@@ -145,6 +154,7 @@ export const UnifiedInstalledCell: React.FC<UnifiedInstalledCellProps> = ({
   const rendered = useMemo(() => {
     switch (item.type) {
       // ----- Plugin -----
+      // プラグイン
       case 'plugin': {
         const status = getPluginStatus(item);
         const scopeLabel =
@@ -201,6 +211,7 @@ export const UnifiedInstalledCell: React.FC<UnifiedInstalledCellProps> = ({
       }
 
       // ----- Failed Plugin -----
+      // 読み込みに失敗したプラグイン
       case 'failed-plugin': {
         const errText = `failed to load · ${item.errorCount} error${item.errorCount !== 1 ? 's' : ''}`;
         return (
@@ -228,6 +239,7 @@ export const UnifiedInstalledCell: React.FC<UnifiedInstalledCellProps> = ({
       }
 
       // ----- MCP Server -----
+      // MCP サーバー
       case 'mcp-server': {
         const status = getMcpStatus(item);
         return (
@@ -256,6 +268,7 @@ export const UnifiedInstalledCell: React.FC<UnifiedInstalledCellProps> = ({
       }
 
       // ----- Pending Plugin (installed but not yet loaded) -----
+      // インストール済みでまだ読み込まれていないプラグイン
       case 'pending-plugin': {
         if (item.shadowed) {
           return (

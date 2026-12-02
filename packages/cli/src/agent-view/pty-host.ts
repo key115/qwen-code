@@ -154,6 +154,10 @@ export class BoundedOutputRing {
     if (chunk.byteLength >= this.maxBytes) {
       // Copy instead of retaining a subarray view: a view would pin the
       // entire backing ArrayBuffer of the (potentially huge) source chunk.
+      //
+      // 日本語
+      // subarray のビューは元チャンクの ArrayBuffer 全体をメモリに留めるため、
+      // 元のバッファーが大きい場合に備えて必要な範囲だけをコピーする。
       const retained = trimUtf8Start(
         Buffer.from(chunk.subarray(chunk.byteLength - this.maxBytes)),
       );
@@ -200,6 +204,10 @@ export class BoundedOutputRing {
     }
     // Only a size trim can leave continuation bytes at the window start;
     // without one, dropping them would discard data with room still free.
+    //
+    // 日本語
+    // ウィンドウの先頭に UTF-8 の継続バイトが残るのは、サイズ制限で先頭を切り詰めた場合だけ。
+    // 切り詰めていない場合に削除すると、空きがあるのにデータを失う。
     if (trimmed) this.trimLeadingUtf8ContinuationBytes();
   }
 
@@ -330,6 +338,11 @@ export async function launchAgentViewPtyHost(
   // Strip the outer session's sideband identity from the inherited env so a
   // nested host cannot leak its token/endpoint into the inner worker; the
   // launch env intentionally carries the inner worker's own sideband keys.
+  //
+  // 日本語
+  // 継承した環境変数から外側のセッションのサイドバンド識別情報を削除する。
+  // これで入れ子のホストから内側のワーカーに外側のトークンやエンドポイントが漏れない。
+  // 起動用の環境変数には、内側のワーカー自身のサイドバンド設定を意図的に渡す。
   const inheritedEnv = stringProcessEnv(process.env);
   for (const key of AGENT_VIEW_WORKER_ENV_KEYS) {
     delete inheritedEnv[key];
@@ -353,6 +366,11 @@ export async function launchAgentViewPtyHost(
     // Windows: the inbox ConPTY backend orphans a `conhost.exe --headless`
     // per natural worker exit (microsoft/node-pty#965); the bundled backend
     // releases its host reference right after spawn. Mirrors #11497 / #11352.
+    //
+    // 日本語
+    // Windows 標準の ConPTY バックエンドでは、ワーカーが自然終了するたびに
+    // `conhost.exe --headless` が残る（microsoft/node-pty#965）。
+    // 同梱バックエンドは起動直後にホストへの参照を解放する。#11497 と #11352 も参照。
     useConptyDll: process.platform === 'win32',
   });
   let inputDecoder = new StringDecoder('utf8');
@@ -400,6 +418,10 @@ export async function launchAgentViewPtyHost(
     kill(signal?: string): void {
       // WindowsTerminal.kill throws for any signal string; the argument-less
       // kill terminates the conpty process tree instead.
+      //
+      // 日本語
+      // WindowsTerminal.kill はシグナルを文字列で指定すると常に例外を投げる。
+      // 引数なしで kill を呼ぶと ConPTY のプロセスツリーが終了する。
       ptyProcess.kill(process.platform === 'win32' ? undefined : signal);
     },
     pause(): void {
@@ -417,6 +439,10 @@ export async function launchAgentViewPtyHost(
     dispose(): void {
       // Match shutdown(): node-pty's signal-less kill falls back to SIGHUP on
       // POSIX, which nohup-style workers ignore.
+      //
+      // 日本語
+      // shutdown() と同じ扱いにする。POSIX では node-pty の kill にシグナルを指定しないと
+      // SIGHUP が送られ、nohup で動くワーカーには無視される。
       ptyProcess.kill(process.platform === 'win32' ? undefined : 'SIGTERM');
       resolveExitOnce({ kind: 'unreachable' });
       for (const disposable of disposables.splice(0)) {

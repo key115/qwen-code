@@ -28,6 +28,8 @@ import { useAnimatedScrollbar } from '../hooks/useAnimatedScrollbar.js';
 
 // The shared Vitest alias is a plain-character stub that discards styling.
 // Load the real tokenizer for color regressions; do not mock the renderer.
+// 共通の Vitest エイリアスが指すスタブは文字だけを返し、装飾を落とす。
+// 色の不具合を検出できるよう、本物のトークナイザーと描画処理を使う。
 vi.mock('@alcalzone/ansi-tokenize', async () => {
   const { createRequire } = await import('node:module');
   const { pathToFileURL } = await import('node:url');
@@ -39,6 +41,7 @@ vi.mock('@alcalzone/ansi-tokenize', async () => {
 
 // Match MainContent's actual static-history bailout, rather than forcing a
 // rerender through props or mocking Ink's requestRender.
+// props の変更で再描画を強制したり Ink の requestRender を置き換えたりせず、MainContent が実際に固定済みの履歴の再描画を省く動きを再現する。
 const MemoizedHistoryItemDisplay = memo(
   HistoryItemDisplay,
   areHistoryItemPropsEqual,
@@ -153,6 +156,7 @@ describe('live theme boundaries', () => {
       expect(theme.text.primary).not.toBe(darkNameColor);
       expect(result.generateSvg()).toContain(theme.text.primary.toLowerCase());
       // A keyed remount would restart ToolStatusPulseFrames at the hollow frame.
+      // キーを変えてマウントし直すと、ToolStatusPulseFrames は中抜きのフレームから再開してしまう。
       expect(result.lastFrame()).toContain('▪');
       expect(result.lastFrame()).toContain('RetainedTool');
       await expect(result).toMatchSvgSnapshot({ name: 'tool-light' });
@@ -282,6 +286,7 @@ describe('live theme boundaries', () => {
     const result = await renderWithProviders(<Scrollbar />);
     try {
       // Exercise the actual animation, not the hook's zero-duration test branch.
+      // フックがテスト時に使う長さゼロの分岐を通らず、実際のアニメーションを動かす。
       vi.stubEnv('NODE_ENV', 'development');
       await act(async () => {
         scrollbar.scrollByWithAnimation(3);

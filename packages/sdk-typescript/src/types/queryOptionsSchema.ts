@@ -65,6 +65,9 @@ const RESERVED_CLI_FLAGS = new Set([
 
 /**
  * OAuth configuration for MCP servers
+ *
+ * 日本語
+ * MCP サーバーの OAuth 設定。
  */
 export const McpOAuthConfigSchema = z
   .object({
@@ -92,32 +95,60 @@ export const McpOAuthConfigSchema = z
  * - SSE: url
  * - Streamable HTTP: httpUrl, headers
  * - WebSocket: tcp
+ *
+ * 日本語
+ * CLI の MCP サーバー設定のスキーマ。通信方式ごとに次の項目を使う。
+ * - 標準入出力（stdio）では command、args、env、cwd。
+ * - SSE では url。
+ * - Streamable HTTP では httpUrl、headers。
+ * - WebSocket では tcp。
  */
 export const CLIMcpServerConfigSchema = z.object({
   // For stdio transport
+  //
+  // 日本語
+  // 標準入出力（stdio）の設定
   command: z.string().optional(),
   args: z.array(z.string()).optional(),
   env: z.record(z.string(), z.string()).optional(),
   cwd: z.string().optional(),
   // For SSE transport
+  //
+  // 日本語
+  // SSE の設定
   url: z.string().optional(),
   // For streamable HTTP transport
+  //
+  // 日本語
+  // Streamable HTTP の設定
   httpUrl: z.string().optional(),
   headers: z.record(z.string(), z.string()).optional(),
   // For WebSocket transport
+  //
+  // 日本語
+  // WebSocket の設定
   tcp: z.string().optional(),
   // Common
+  //
+  // 日本語
+  // 各方式に共通する設定
   timeout: z.number().optional(),
   versionNegotiation: z.enum(['auto', 'legacy']).optional(),
   appResourceMaxBytes: z.number().optional(),
   appResourceTimeoutMs: z.number().optional(),
   trust: z.boolean().optional(),
   // Metadata
+  //
+  // 日本語
+  // メタデータ
   description: z.string().optional(),
   includeTools: z.array(z.string()).optional(),
   excludeTools: z.array(z.string()).optional(),
   extensionName: z.string().optional(),
   // OAuth configuration
+  //
+  // 日本語
+  // OAuth の設定
   oauth: McpOAuthConfigSchema.optional(),
   authProviderType: z
     .enum([
@@ -127,12 +158,18 @@ export const CLIMcpServerConfigSchema = z.object({
     ])
     .optional(),
   // Service Account Configuration
+  //
+  // 日本語
+  // サービスアカウントの設定
   targetAudience: z.string().optional(),
   targetServiceAccount: z.string().optional(),
 });
 
 /**
  * SDK MCP Server configuration schema
+ *
+ * 日本語
+ * SDK に組み込んだ MCP サーバーの設定スキーマ。
  */
 export const SdkMcpServerConfigSchema = z.object({
   type: z.literal('sdk'),
@@ -152,6 +189,9 @@ export const SdkMcpServerConfigSchema = z.object({
 
 /**
  * Unified MCP Server configuration schema
+ *
+ * 日本語
+ * MCP サーバーの共通設定スキーマ。
  */
 export const McpServerConfigSchema = z.union([
   CLIMcpServerConfigSchema,

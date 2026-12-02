@@ -18,12 +18,15 @@ interface PersistentStateData {
   optionAsMetaKeyInstalled?: boolean;
   tipsShown?: number;
   /** Times /btw was asked with a question; hides the /btw spinner tip once non-zero. */
+  // 質問付きで /btw が呼ばれた回数。１回でもあれば /btw のスピナーのヒントを隠す。
   btwUseCount?: number;
   /** Set once the user has stashed a prompt or been shown the ctrl+s hint. */
+  // ユーザーがプロンプトを一時保存したか、ctrl+s のヒントを表示した時点で設定する。
   promptStashHintShown?: boolean;
   focusUiEnabled?: boolean;
   startupWarningCounts?: Record<string, number>;
   // Add other persistent state keys here as needed
+  // 必要に応じて他の永続状態のキーをここに追加する。
 }
 
 interface PersistentStateUpdate<T, R> {
@@ -86,6 +89,10 @@ export class PersistentState {
    * Lock contention and I/O failures are best-effort: no mutation is applied
    * and `undefined` is returned.
    */
+  // どの CLI プロセスが書いた場合でもその最新状態を基に、１つのキーを
+  // 不可分に更新する。コールバックとディスク書き込みを同じプロセス間ロックの下で行う。
+  // ロック競合や入出力の失敗時は変更を適用せず、
+  // `undefined` を返す。
   update<K extends keyof PersistentStateData, R>(
     key: K,
     updater: (

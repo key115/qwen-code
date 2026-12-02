@@ -55,6 +55,12 @@ import static org.mockito.Mockito.when;
  * makes the publication permanently unproducible, and lets the close release
  * storage — so both must refuse while the publication is unfinished, and both
  * must accept it once the drain has finished.
+ *
+ * 外部フォアグラウンド Shell 経路でドレイン以外から確定しうる二つのルートを扱う（#15512、区分
+ * C）。実行中の Shell のキャンセルと、成否不明になった Shell の照合である。どちらもワーカーの
+ * ローカルマニフェストを指す確定済み応答を受ける。これを取り込むとデータがコントロールプレーンに
+ * 届いていない結果を記録し、その後は公開を完了できなくなり、クローズがストレージを解放して
+ * しまう。そのため両方とも公開未完了の間は拒否し、ドレインが完了すれば受け入れなければならない。
  */
 class ExternalShellDrainProofTest {
     @Test
@@ -68,6 +74,8 @@ class ExternalShellDrainProofTest {
 
         // The physical abort is not gated: leaving the process running would
         // be worse. Only the settle is fenced.
+        // プロセスを動かし続ける方が問題なので、実体に対する中止は妨げない。フェンスするのは確定処理だけ
+        // である。
         assertTrue(fixture.events.contains("cancel"));
         assertNull(fixture.settled.get(), "An undrained capture must not settle from a cancel answer");
         assertTrue(cancelled.isCancelRequested());
@@ -87,6 +95,9 @@ class ExternalShellDrainProofTest {
         // Even here the settled result is the control plane's rebuilt envelope:
         // the Harness compares it against `/finished` verbatim, and the
         // worker's copy names its own private manifest.
+        // この場合も確定結果はコントロールプレーンが再構築したエンベロープとする。Harness はそれを
+        // /finished とそのまま比較し、ワーカー側のコピーは自身の非公開マニフェストを指しているためで
+        // ある。
         assertEquals(fixture.publishedEnvelope(), fixture.settled.get());
         assertEquals("control-plane-manifest", capture(fixture.settled.get()).get("manifest"));
     }
@@ -98,6 +109,8 @@ class ExternalShellDrainProofTest {
         // No process ran, so no channel holds bytes and the publication stays
         // unfinished forever. The not-started answer is the turn's real
         // outcome and must not be fenced.
+        // プロセスは一度も動いていないため、チャネルにはデータがなく、公開は以後も未完了のままである。
+        // 未起動という応答がそのターンの実際の結果であり、フェンスしてはならない。
         var unstarted = new java.util.LinkedHashMap<String, Object>();
         unstarted.put("executionStatus", "not_started");
         unstarted.put("responseParts", List.of());
@@ -118,6 +131,9 @@ class ExternalShellDrainProofTest {
         // `when(...).thenReturn(...)` would trigger on a mock already stubbed
         // with `thenAnswer`, so the events list reflects the production call
         // order.
+        // すでに thenAnswer を設定したモックに when(...).thenReturn(...) でスタブを追加すると、
+        // 設定時に以前の thenAnswer が実行される。doAnswer でそれを避け、イベント一覧に本番の呼び出し順
+        // だけが現れるようにする。
         doAnswer(call -> {
             fixture.events.add("status");
             return CompletableFuture.completedFuture(
@@ -143,6 +159,8 @@ class ExternalShellDrainProofTest {
         // The finished publication already is the outcome, so the settle needs
         // no worker lookup at all: the worker's status could only name its own
         // local manifest, which is not what this record may settle with.
+        // 完了済みの公開がすでに結果を表すため、確定にワーカーへの照会は不要である。
+        // ワーカーの状態が示せるのはローカルマニフェストだけで、この記録の確定には使えない。
         assertEquals(ExecutionReconciliation.Outcome.RESOLVED, reconciled.getOutcome());
         assertEquals(fixture.publishedEnvelope(), reconciled.getRecord().getResult());
         assertEquals(List.of("finished"), fixture.events);
@@ -156,6 +174,9 @@ class ExternalShellDrainProofTest {
         // worker's own not-started answer carries no capture and no bytes, so
         // fencing it would strand the record UNKNOWN for ever and the close
         // could never be proven either way.
+        // 一度も始まっていないドレインには公開結果がなく、将来も生成されない。ワーカー自身が返す未起動の
+        // 応答にはキャプチャもバイト列もない。これをフェンスすると記録は永遠に UNKNOWN のままとなり、
+        // クローズの可否も証明できない。
         var unstarted = new java.util.LinkedHashMap<String, Object>();
         unstarted.put("executionStatus", "not_started");
         unstarted.put("responseParts", List.of());
@@ -182,6 +203,10 @@ class ExternalShellDrainProofTest {
      * to both the cancellation and the reconciliation route. The publication
      * verifier is the only collaborator these cases vary: whether the drain has
      * finished is exactly what decides the outcome.
+     *
+     * 有効な操作権と READY のセッションを持つ EXECUTING の外部 Shell を一つ用意し、キャンセルと照合
+     * の両ルートにつなぐ。ケースごとに変える協調先は公開の検証処理だけである。ドレインの完了有無が
+     * 結果を決めるためである。
      */
     private static final class Fixture {
         private static final Duration LEASE = Duration.ofSeconds(60);
@@ -224,6 +249,8 @@ class ExternalShellDrainProofTest {
             var closed = new AtomicBoolean();
             // A claim this process still holds, so the cancel falls through to
             // the physical abort instead of fencing a lapsed claim.
+            // このプロセスが引き続き操作権を保持しているため、キャンセル処理は失効した操作権をフェンスする
+            // 経路に入らず、実体に対する中止へ進む。
             requested = row("execution", "key", "binding", 1,
                     rowState, rowState == ToolExecutionRecord.State.EXECUTING);
             var cancelled = row("execution", "key", "binding", 1,
@@ -255,6 +282,8 @@ class ExternalShellDrainProofTest {
             // The repository still holds this broker's live claim, so the
             // fence hands the CANCEL_REQUESTED row back and the cancel falls
             // through to the physical abort instead of settling from here.
+            // リポジトリがまだこの Broker の有効な操作権を保持しているので、フェンスは CANCEL_REQUESTED
+            // 行を返す。キャンセル処理はここで確定せず、実体に対する中止に進む。
             when(state.fenceLapsedClaim(any())).thenReturn(cancelled);
             when(state.requireOwnership("harness", "runtime", "execution"))
                     .thenReturn(new RuntimeExecutionState.OwnedExecution(requested, null, null));
@@ -294,13 +323,15 @@ class ExternalShellDrainProofTest {
                     unknown ? null : 7L, unknown ? null : 2L);
         }
 
-        /** The worker's own settled envelope: its manifest ref is worker-local. */
+        /** The worker's own settled envelope: its manifest ref is worker-local.
+         * ワーカー自身が確定したエンベロープ。マニフェスト参照はワーカーのローカルを指す。
+         */
         private Map<String, Object> workerEnvelope() {
             return Map.of("executionStatus", "cancelled", "responseParts", List.of(),
                     "capture", Map.of("captureStatus", "complete", "manifest", "worker-manifest"));
         }
 
-        /** The control plane's rebuilt envelope, which the drain finished with. */
+        /** The control plane's rebuilt envelope, which the drain finished with. （ドレインの完了時に使った、コントロールプレーンが再構築したエンベロープ。） */
         private Map<String, Object> publishedEnvelope() {
             return Map.of("executionStatus", "cancelled", "responseParts", List.of(),
                     "capture", Map.of("captureStatus", "complete",

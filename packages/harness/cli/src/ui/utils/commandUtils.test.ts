@@ -16,11 +16,13 @@ import {
 import type { Settings } from '../../config/settingsSchema.js';
 
 // Constants used by OSC-52 tests
+// OSC-52 のテストで使う定数。
 const ESC = '\u001B';
 const BEL = '\u0007';
 const ST = '\u001B\\';
 
 // Mock clipboardy
+// clipboardy をモックにする。
 vi.mock('clipboardy', () => ({
   default: {
     write: vi.fn(),
@@ -28,9 +30,11 @@ vi.mock('clipboardy', () => ({
 }));
 
 // Mock child_process
+// child_process をモックにする。
 vi.mock('child_process');
 
 // fs (for /dev/tty)
+// /dev/tty 用の fs。
 const mockFs = vi.hoisted(() => ({
   createWriteStream: vi.fn(),
   writeSync: vi.fn(),
@@ -49,6 +53,7 @@ vi.mock('node:fs', async (importOriginal) => {
 });
 
 // Mock process.platform for platform-specific tests
+// プラットフォーム別のテスト用に process.platform をモックにする。
 const mockProcess = vi.hoisted(() => ({
   platform: 'darwin',
 }));
@@ -58,7 +63,7 @@ vi.stubGlobal(
   Object.create(process, {
     platform: {
       get: () => mockProcess.platform,
-      configurable: true, // Allows the property to be changed later if needed
+      configurable: true, // Allows the property to be changed later if needed（必要なら後からプロパティを変更できるようにする。）
     },
   }),
 );
@@ -112,13 +117,16 @@ describe('commandUtils', () => {
   beforeEach(async () => {
     vi.clearAllMocks();
     // Reset platform to default for test isolation
+    // テスト間の状態を隔離するため、プラットフォームを既定値に戻す。
     mockProcess.platform = 'darwin';
 
     // Dynamically import and set up spawn mock
+    // 動的にインポートし、spawn のモックを準備する。
     const { spawn } = await import('node:child_process');
     mockSpawn = spawn as Mock;
 
     // Create mock child process with stdout/stderr emitters
+    // 標準出力と標準エラーのエミッターを備えたモックの子プロセスを作る。
     mockChild = Object.assign(new EventEmitter(), {
       stdin: Object.assign(new EventEmitter(), {
         write: vi.fn(),
@@ -136,9 +144,11 @@ describe('commandUtils', () => {
     mockSpawn.mockReturnValue(mockChild as unknown as ReturnType<typeof spawn>);
 
     // Setup clipboardy mock
+    // clipboardy のモックを準備する。
     mockClipboardyWrite = clipboardy.write as Mock;
 
     // default: /dev/tty creation succeeds and emits 'open'
+    // 既定では /dev/tty の作成に成功し、'open' を発行する。
     mockFs.createWriteStream.mockImplementation(() => {
       const tty = makeWritable({ isTTY: true });
       setTimeout(() => tty.emit('open'), 0);
@@ -146,6 +156,7 @@ describe('commandUtils', () => {
     });
 
     // default: stdio are not TTY for tests unless explicitly set
+    // テストで明示しない限り、標準入出力は TTY ではない。
     Object.defineProperty(process, 'stderr', {
       value: makeWritable({ isTTY: false }),
       configurable: true,
@@ -197,6 +208,7 @@ describe('commandUtils', () => {
       mockClipboardyWrite.mockResolvedValue(undefined);
 
       // even if stderr/stdout are TTY, without the env signals we fallback
+      // 標準エラー出力と標準出力が TTY でも、環境変数の手掛かりがなければ代替経路を使う。
       Object.defineProperty(process, 'stderr', {
         value: makeWritable({ isTTY: true }),
         configurable: true,
@@ -228,7 +240,7 @@ describe('commandUtils', () => {
 
       expect(tty.write).toHaveBeenCalledTimes(1);
       expect(tty.write.mock.calls[0][0]).toBe(expected);
-      expect(tty.end).toHaveBeenCalledTimes(1); // /dev/tty closed after write
+      expect(tty.end).toHaveBeenCalledTimes(1); // /dev/tty closed after write（書き込み後に /dev/tty が閉じた状態。）
       expect(mockClipboardyWrite).not.toHaveBeenCalled();
     });
 
@@ -241,6 +253,7 @@ describe('commandUtils', () => {
       });
 
       // NO environment signals for SSH/WSL/etc.
+      // SSH や WSL などを示す環境変数はない。
       const settings = {
         experimental: { useOSC52Copy: true },
       } as unknown as Settings;
@@ -270,15 +283,18 @@ describe('commandUtils', () => {
 
       const written = tty.write.mock.calls[0][0] as string;
       // Starts with tmux DCS wrapper and ends with ST
+      // tmux の DCS ラッパーで始まり、ST で終わる。
       expect(written.startsWith(`${ESC}Ptmux;`)).toBe(true);
       expect(written.endsWith(ST)).toBe(true);
       // ESC bytes in payload are doubled
+      // ペイロード内の ESC バイトは二重にする。
       expect(written).toContain(`${ESC}${ESC}]52;c;`);
       expect(mockClipboardyWrite).not.toHaveBeenCalled();
     });
 
     it('wraps OSC-52 for GNU screen with chunked DCS when in SSH', async () => {
       // ensure payload > chunk size (240) so there are multiple chunks
+      // ペイロードをチャンクサイズの 240 より大きくし、複数のチャンクに分かれるようにする。
       const testText = 'x'.repeat(1200);
       const tty = makeWritable({ isTTY: true });
       mockFs.createWriteStream.mockImplementation(() => {
@@ -298,7 +314,7 @@ describe('commandUtils', () => {
 
       expect(chunkStarts).toBeGreaterThan(1);
       expect(chunkStarts).toBe(chunkEnds);
-      expect(written).toContain(']52;c;'); // contains base OSC-52 marker
+      expect(written).toContain(']52;c;'); // contains base OSC-52 marker（基本の OSC-52 マーカーが含まれる。）
       expect(mockClipboardyWrite).not.toHaveBeenCalled();
     });
 
@@ -313,6 +329,7 @@ describe('commandUtils', () => {
       process.env['SSH_TTY'] = '/dev/pts/1';
 
       // Simulate /dev/tty access failure
+      // /dev/tty へのアクセス失敗を模擬する。
       mockFs.createWriteStream.mockImplementation(() => {
         const tty = makeWritable({ isTTY: true });
         setTimeout(() => tty.emit('error', new Error('EACCES')), 0);
@@ -333,6 +350,7 @@ describe('commandUtils', () => {
       mockClipboardyWrite.mockResolvedValue(undefined);
 
       // /dev/tty throws or errors
+      // /dev/tty が例外またはエラーを発生させる。
       mockFs.createWriteStream.mockImplementation(() => {
         throw new Error('ENOENT');
       });
@@ -380,6 +398,7 @@ describe('commandUtils', () => {
       await copyToClipboard('');
       expect(mockClipboardyWrite).not.toHaveBeenCalled();
       // ensure no accidental writes to stdio either
+      // 標準入出力への意図しない書き込みも発生しないことを確認する。
       const stderrStream = process.stderr as unknown as { write: Mock };
       const stdoutStream = process.stdout as unknown as { write: Mock };
       expect(stderrStream.write).not.toHaveBeenCalled();
@@ -404,16 +423,18 @@ describe('commandUtils', () => {
 
     it('falls back if /dev/tty emits error (e.g. sandbox)', async () => {
       const testText = 'access-denied-fallback';
-      process.env['SSH_CONNECTION'] = '1'; // normally would trigger OSC52 on TTY
+      process.env['SSH_CONNECTION'] = '1'; // normally would trigger OSC52 on TTY（通常なら TTY 上で OSC52 を発動する条件。）
 
       mockFs.createWriteStream.mockImplementation(() => {
         const stream = makeWritable({ isTTY: true });
         // Emit error instead of open
+        // open の代わりに error を発行する。
         setTimeout(() => stream.emit('error', new Error('EACCES')), 0);
         return stream;
       });
 
       // Fallback to clipboardy since stdio isn't configured as TTY in this test (default from beforeEach)
+      // このテストでは beforeEach の既定値により標準入出力が TTY ではないため、clipboardy に切り替える。
       mockClipboardyWrite.mockResolvedValue(undefined);
 
       await copyToClipboard(testText);
@@ -445,12 +466,14 @@ describe('commandUtils', () => {
 
       mockFs.createWriteStream.mockImplementation(() =>
         // Stream that never emits open or error
+        // open も error も発行しないストリーム。
         makeWritable({ isTTY: true }),
       );
 
       mockClipboardyWrite.mockResolvedValue(undefined);
 
       // Should complete even though stream hangs
+      // ストリームが停止したままでも処理が完了すること。
       await copyToClipboard(testText);
 
       expect(mockFs.createWriteStream).toHaveBeenCalled();
@@ -466,6 +489,7 @@ describe('commandUtils', () => {
       });
 
       // Set SSH environment to trigger OSC-52 path
+      // SSH 環境を設定し、OSC-52 の経路を通す。
       process.env['SSH_CONNECTION'] = '1';
 
       await copyToClipboard('windows-ssh-test');
@@ -482,6 +506,7 @@ describe('commandUtils', () => {
       await copyToClipboard('windows-native-test');
 
       // Fallback to clipboardy and not /dev/tty
+      // /dev/tty の代わりに clipboardy を使う。
       expect(mockClipboardyWrite).toHaveBeenCalledWith('windows-native-test');
       expect(mockFs.createWriteStream).not.toHaveBeenCalled();
     });
@@ -516,6 +541,7 @@ describe('commandUtils', () => {
       mockProcess.platform = 'win32';
       const stdoutStream = makeWritable({ isTTY: true });
       // Simulate FD
+      // ファイル記述子を模擬する。
       (stdoutStream as unknown as { fd: number }).fd = 1;
 
       Object.defineProperty(process, 'stdout', {
@@ -541,6 +567,7 @@ describe('commandUtils', () => {
       const stdoutStream = makeWritable({ isTTY: false });
       const stderrStream = makeWritable({ isTTY: true });
       // Simulate FD
+      // ファイル記述子を模擬する。
       (stderrStream as unknown as { fd: number }).fd = 2;
 
       Object.defineProperty(process, 'stdout', {

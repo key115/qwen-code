@@ -29,6 +29,11 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
  * stream thread on one sequence so a test can overflow the hub behind it —
  * plus the stream-service factory with poll and heartbeat pinned past the
  * test, so frames come only from the opening read or a live publish.
+ *
+ * イベント読み取りのテストで共用する仕組み。RecordingEmitter がイベント ID、再同期フレーム、
+ * 失敗、完了を記録し、指定のシーケンスでストリームのスレッドを一時停止して、その間にハブをあふれ
+ * させられる。ストリームサービスの生成時にポーリングとハートビートをテスト終了後に設定するため、
+ * フレームは開始時の読み取りかライブ配信からだけ届く。
  */
 final class EventStreams {
     private EventStreams() {
@@ -37,6 +42,9 @@ final class EventStreams {
     /**
      * An idle stream re-reads the store on a poll or heartbeat; pin both
      * past the test so the frames come only from the opening read.
+     *
+     * アイドル状態のストリームはポーリングまたはハートビートでストアを読み直す。フレームが開始時の
+     * 読み取りからだけ届くよう、どちらもテスト終了後に設定する。
      */
     static ManagedAgentProperties pinnedProperties() {
         ManagedAgentProperties properties = new ManagedAgentProperties();
@@ -80,7 +88,7 @@ final class EventStreams {
         return LongStream.rangeClosed(first, last).boxed().toList();
     }
 
-    /** Records the sequences and resync frames a stream delivers. */
+    /** Records the sequences and resync frames a stream delivers. （ストリームが配送したシーケンス番号と再同期フレームを記録する。） */
     static final class RecordingEmitter extends SseEmitter {
         private static final Pattern ID = Pattern.compile("(?m)^id:(\\d+)$");
         final List<Long> ids = new CopyOnWriteArrayList<>();
@@ -100,7 +108,7 @@ final class EventStreams {
             this.blockOn = blockOn;
         }
 
-        /** An emitter that stalls the stream thread on {@code blockOn}. */
+        /** An emitter that stalls the stream thread on {@code blockOn}. （blockOn でストリームのスレッドを一時停止するエミッター。） */
         static RecordingEmitter blockingOn(long blockOn) {
             return new RecordingEmitter(null, blockOn);
         }

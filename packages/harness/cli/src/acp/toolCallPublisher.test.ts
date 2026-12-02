@@ -112,6 +112,7 @@ describe('AcpToolCallPublisher', () => {
       }),
     ]);
     // The assistant and SDK results can arrive after physical completion.
+    // 実際の処理が終わった後に、アシスタントと SDK の結果が届く場合がある。
     await publisher.declare(declaration('fast'), 'test_tool');
     await publisher.result({ toolCallId: 'fast', content: 'fast output' });
     publish(call('slow', Status.Executing), call('fast', Status.Success));
@@ -221,6 +222,8 @@ describe('AcpToolCallPublisher', () => {
       expect(JSON.stringify(updates())).not.toContain('aW1hZ2U=');
       // Uploaded URLs and the existing upload-failure/custom-provider fallback
       // both remain available through the final SDK result.
+      // アップロードした URL も、アップロード失敗時やカスタムプロバイダー用の
+      // 従来の代替経路も、最終的な SDK の結果で利用できる。
       const content = [
         { type: 'text', text: 'Screenshot captured' },
         {

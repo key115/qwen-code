@@ -43,7 +43,7 @@ describe('KeyboardContextRegistry', () => {
     expect(listener).toHaveBeenCalledTimes(1);
 
     registry.registerContext('Chat');
-    expect(listener).toHaveBeenCalledTimes(1); // No extra call
+    expect(listener).toHaveBeenCalledTimes(1); // No extra call（追加の呼び出しはない。）
   });
 
   it('does not notify on unregister of non-active context', () => {
@@ -74,7 +74,7 @@ describe('KeyboardContextRegistry', () => {
 
     unsub();
     registry.registerContext('Autocomplete');
-    expect(listener).toHaveBeenCalledTimes(1); // No more calls
+    expect(listener).toHaveBeenCalledTimes(1); // No more calls（これ以上は呼び出さない。）
   });
 
   it('supports multiple active contexts', () => {

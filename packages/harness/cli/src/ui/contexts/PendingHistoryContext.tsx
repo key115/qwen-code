@@ -17,10 +17,15 @@ import type { HistoryItemWithoutId } from '../types.js';
  * changed its identity on every delta, so all ~50 `useUIState()` consumers
  * re-rendered even though only a handful read them.
  */
+// ストリーミングの差分ごとの状態は意図的に UIState の外に置く。
+// アシスタントの差分が届くたびに両方の配列を作り直し、思考の差分が届くたびに thought を再解析する。
+// 以前は大きな uiState のメモ化対象に含まれ、差分のたびにその参照が変わったため、実際に値を読む箇所はわずかでも useUIState() を使う約 50 箇所すべてが再描画されていた。
 export interface PendingHistoryValue {
   pendingHistoryItems: HistoryItemWithoutId[];
   pendingGeminiHistoryItems: HistoryItemWithoutId[];
   /** Current model thought while streaming; null outside thinking phases. */
+  // ストリーミング中のモデルの思考。
+  // 思考段階以外では null。
   thought: ThoughtSummary | null;
 }
 

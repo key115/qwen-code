@@ -13,11 +13,11 @@ import { KIMI_K3_GENERATION } from './constants.js';
 import bundledCatalog from './generated/model-registry.json' with { type: 'json' };
 
 export interface ModelCatalogEntry {
-  /** Context window: models.dev `limit.input`, else `limit.context`. */
+  /** Context window: models.dev `limit.input`, else `limit.context`. （コンテキストウィンドウです。models.dev の `limit.input` を使い、なければ `limit.context` を使います。） */
   context?: number;
-  /** Maximum output tokens: models.dev `limit.output`. */
+  /** Maximum output tokens: models.dev `limit.output`. （出力トークンの最大数です。models.dev の `limit.output` に対応します。） */
   output?: number;
-  /** Non-text input modalities the model accepts. */
+  /** Non-text input modalities the model accepts. （モデルが受け付ける、テキスト以外の入力モダリティーです。） */
   modalities?: InputModalities;
 }
 
@@ -34,12 +34,19 @@ export interface ModelCatalog {
 //    (`qwen2-5-72b-instruct` <-> `qwen2.5-72b-instruct`), so a projection-1
 //    cache must not keep winning and silently drop the aliases (#13209).
 // 3: minor versions with a trailing vision `v` receive aliases too (#13414).
+//
+// 日本語
+// 変換規則を変えたときに値を上げ、古いキャッシュを再取得して変換できるようにします。
+// 2では、同じバージョンを表すもう一方の表記でも項目を登録します。
+// 上の Qwen の例が該当します。変換バージョン1のキャッシュが優先され続けると、
+// 別名が気付かれず落ちるため、古いキャッシュを使い続けないようにします（#13209）。
+// 3では、末尾に vision の `v` が付いたマイナーバージョンにも別名を追加します（#13414）。
 export const MODEL_CATALOG_PROJECTION_VERSION = 3;
 
-/** `QWEN_CODE_MODELS_DEV=off` restores the regex-only model tables. */
+/** `QWEN_CODE_MODELS_DEV=off` restores the regex-only model tables. （`QWEN_CODE_MODELS_DEV=off` で、正規表現だけのモデル表に戻します。） */
 export const MODEL_CATALOG_ENV = 'QWEN_CODE_MODELS_DEV';
 export const MODELS_DEV_URL = 'https://models.dev/api.json';
-/** Replaces the models.dev URL, e.g. with a corporate mirror. */
+/** Replaces the models.dev URL, e.g. with a corporate mirror. （models.dev の URL を、社内ミラーなどに差し替えます。） */
 export const MODEL_CATALOG_URL_ENV = 'QWEN_CODE_MODELS_DEV_URL';
 
 const GENERIC_MODEL_KEYS = new Set([
@@ -74,6 +81,9 @@ export function getModelCatalogCachePath(): string {
  * refresh projection writes exactly these (`toModalities`), so a new
  * `InputModalities` key fails tsc here at declaration time rather than
  * silently discarding entries at parse time.
+ *
+ * 日本語
+ * カタログが対応するモダリティーのキーです。更新時の変換（`toModalities`）が、この一覧のキーだけを書き込みます。新しい `InputModalities` のキーが増えた場合は、解析時に項目を気付かれず落とす前に、ここで宣言時に tsc が失敗するようにします。
  */
 export const CATALOG_MODALITIES: ReadonlyArray<keyof InputModalities> = [
   'image',
@@ -86,6 +96,9 @@ export const CATALOG_MODALITIES: ReadonlyArray<keyof InputModalities> = [
  * Narrows a raw object key to one the catalog understands. Widening to
  * `readonly string[]` is what lets `includes` accept an arbitrary key, but it
  * also stops the result from narrowing — hence the predicate.
+ *
+ * 日本語
+ * オブジェクトのキーを、カタログが対応するキーに型で絞り込みます。`readonly string[]` に型を広げると `includes` が任意のキーを受け取れますが、結果の型は絞り込まれなくなるため、この型述語を使います。
  */
 function isCatalogModality(key: string): key is keyof InputModalities {
   return (CATALOG_MODALITIES as readonly string[]).includes(key);
@@ -97,6 +110,9 @@ function isCatalogModality(key: string): key is keyof InputModalities {
  * that knows more modalities) degrades that one field rather than taking the
  * model's context window and output limit down with it. Context/output stay
  * strict — a corrupt limit is worse than no limit.
+ *
+ * 日本語
+ * 一部のフィールドが不正でも、項目全体を破棄せず有効な値を維持します。新しいビルドが対応モダリティーを追加した場合など、未知のモダリティーキーはそのフィールドに限って無視し、モデルのコンテキストウィンドウや出力上限は失われません。上限は破損値を使うより未指定の方が適切なので、引き続き厳密に検査します。
  */
 function sanitizeEntry(value: unknown): ModelCatalogEntry | undefined {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
@@ -147,6 +163,11 @@ export function parseModelCatalog(raw: unknown): ModelCatalog | undefined {
     // '__proto__' would invoke the prototype setter instead of creating an
     // own property — the refresh path can legitimately write that key
     // (Object.fromEntries uses [[DefineOwnProperty]]), so tolerate it here.
+    //
+    // 日本語
+    // '__proto__' への代入では、独自プロパティを作らずプロトタイプのセッターが呼ばれます。
+    // 更新処理では正当にそのキーを書き込めます。Object.fromEntries は
+    // [[DefineOwnProperty]] を使うため、ここでも対応します。
     if (id === '__proto__') {
       continue;
     }
@@ -183,6 +204,9 @@ function readCache(cachePath: string): ModelCatalog | undefined {
  * date. Respelling that boundary commits a spelling no vendor or mirror
  * publishes, so a date fails closed instead. A leading zero is not part of the
  * test — `doubao-seed-2.0-code` is a real dotted minor.
+ *
+ * 日本語
+ * マイナーバージョンは最大2桁のため、3桁以上の連続した数字はバージョンではなくリリース日として扱います。たとえば models.dev の `grok-4.20-0309-non-reasoning` では、最後のハイフンと数字の組は日付です。その区切りを書き換えるとベンダーやミラーが公開していない別名を登録するため、日付の場合は別名を作りません。先頭がゼロであること自体は判定に使いません。`doubao-seed-2.0-code` のドット以降は正当なマイナーバージョンです。
  */
 function isMinorVersionRun(run: string): boolean {
   return run.length <= 2;
@@ -206,11 +230,20 @@ function isMinorVersionRun(run: string): boolean {
  * to be a minor version, so neither a size suffix (`gemma-4-26b-a4b-it`) nor a
  * release date (`grok-4.20-0309-non-reasoning`, `gpt-4o-2024-11-20`) gets an
  * alias. Returns undefined when the key carries no version to respell.
+ *
+ * 日本語
+ * 上の例のように、同じバージョンのマイナー番号の区切り文字だけを変えた表記です。ベンダーとその前段のプロキシは両方の表記を受け付けます。`normalize()` がドットをハイフンに揃えるのは Claude だけなので、他の系列ではユーザーが入力した表記でカタログを検索します。models.dev が各プロバイダーで公開する表記は1つだけです。たとえば `alibaba` は `qwen2-5-72b-instruct`、`zai` は `glm-5.3-flash` を掲載します。`normalize(model.id)` だけをキーにすると、もう一方の表記は系列別の正規表現にフォールバックしていました（#13209）。`tokenLimit('qwen2.5-72b-instruct')` はカタログの131,072に対して262,144を返し、画像対応モデルの別表記はテキスト専用になりました。
+ * 書き換えるのはバージョンの区切りだけです。キー末尾がリリース日の形式ではなく、区切りの前の数字列が接頭部分で最後に現れる数字列で、後の数字列が1区間全体を占め、マイナーバージョンとして短い必要があります。例のようなサイズを表す接尾辞やリリース日には別名を付けません。書き換えられるバージョンがキーに含まれなければ undefined を返します。
  */
 export function versionSpellingAlias(key: string): string | undefined {
   // A full `-YYYY-MM-DD` date ends in a one- or two-digit day, which the
   // run-length test below reads as a minor version. Respelling it would commit
   // a key no vendor publishes, so a dated id keeps its regex answer.
+  //
+  // 日本語
+  // `-YYYY-MM-DD` 形式の日付は、1桁または2桁の日で終わります。
+  // 下の桁数による判定は日をマイナーバージョンと解釈します。書き換えると
+  // ベンダーが公開しないキーを登録するため、日付付き ID には正規表現の結果を使います。
   if (/-\d{4}-\d{1,2}-\d{1,2}$/.test(key)) {
     return undefined;
   }
@@ -221,6 +254,12 @@ export function versionSpellingAlias(key: string): string | undefined {
     // falling through would commit a second key no vendor publishes
     // (`grok-4.20-0309-non-reasoning` -> `grok-4-20-0309-non-reasoning`). A
     // dated id keeps its regex answer under both spellings.
+    //
+    // 日本語
+    // 日付の数字列ではここで処理を終え、下のハイフン表記の分岐に進みません。
+    // そちらの分岐は同じ ID のもう一方の境界を書き換えるため、
+    // 処理を続けると、ベンダーの公開していない2つ目のキーまで登録します。
+    // 日付付き ID は、両方の表記で正規表現による結果を維持します。
     return isMinorVersionRun(dotted[2])
       ? `${dotted[1]}.${dotted[2]}${key.slice(dotted[0].length)}`
       : undefined;
@@ -237,6 +276,9 @@ export function versionSpellingAlias(key: string): string | undefined {
  * adjustments have to walk this list rather than the single id they are
  * written against, or they reach one spelling and leave its twin answering
  * models.dev's unadjusted numbers.
+ *
+ * 日本語
+ * 変換時に同じバージョンの各表記で項目を登録するため、モデルが格納され得るカタログキーは2つあります。キーごとの補正は、記述した ID だけでなくこの一覧全体を対象にする必要があります。1つだけ補正すると、もう一方が models.dev の未補正の値を返します。
  */
 function versionSpellings(key: string): string[] {
   const alias = versionSpellingAlias(key);
@@ -249,19 +291,36 @@ function versionSpellings(key: string): string[] {
  * the curated table in `tokenLimits.ts` *and* the provider presets declare,
  * so the declared window wins. Only ids the resolved catalog actually
  * carries are corrected.
+ *
+ * 日本語
+ * クライアント側で決めるコンテキストウィンドウです。通常は models.dev の `limit.input` を入力上限の基準にします。ここに挙げる ID では `tokenLimits.ts` の手動管理の表とプロバイダーのプリセットが示す値より大きい区分に丸められているため、宣言されたウィンドウを優先します。実際に解決済みのカタログに含まれる ID のみ補正します。
  */
 const CATALOG_CONTEXT_CORRECTIONS: Readonly<Record<string, number>> = {
   // Sonnet 4.5's retired 1M beta must not override the default API limit.
   // https://platform.claude.com/docs/en/build-with-claude/context-windows
+  //
+  // 日本語
+  // Sonnet 4.5 で終了済みの100万トークンのベータ版で、既定の API 上限を上書きしてはいけません。
   'claude-sonnet-4-5': 200_000,
   // models.dev rounds the vendor-declared window of these ids up to the next
   // binary size: 1,048,576 for the 1M ids, 204,800 for the MiniMax-M2.5 and
   // GLM-4.7 rounds. The over-stated window is larger than anything the
   // curated row or the presets declare, so compaction thresholds computed
   // from it fire too late and the request 400s at the vendor.
+  //
+  // 日本語
+  // models.dev は、これらの ID のベンダー宣言のウィンドウを
+  // 次の2進単位へ切り上げます。100万トークンの ID では1,048,576、MiniMax-M2.5 と
+  // GLM-4.7 の系列では204,800です。その値は手動管理の表やプリセットの
+  // 宣言より大きいため、そこから計算したコンテキスト圧縮のしきい値への到達が遅れ、
+  // ベンダーへのリクエストで400エラーが発生します。
   'qwen3-coder-plus': 1_000_000,
   // The K3 generation's 256K variant is catalogued beside the 1M tiers; it
   // must keep its own window under both a missing and an over-stated entry.
+  //
+  // 日本語
+  // K3 世代の256K版は1Mの各レベルと並んでカタログに登録されます。
+  // カタログの項目がなくても過大でも、このモデル自身のウィンドウを保持します。
   'k3-256k': 262_144,
   'minimax-m2.5': 196_608,
   'minimax-m2.5-highspeed': 196_608,
@@ -275,6 +334,9 @@ const CATALOG_CONTEXT_CORRECTIONS: Readonly<Record<string, number>> = {
  * adding tiers, so an id-by-id table would leave the next one over-stated.
  * The shared pattern excludes `k3-256k`, which keeps the window corrected
  * for it in the table above.
+ *
+ * 日本語
+ * ID を列挙せずパターンで照合し、世代全体に同じ補正を適用します。models.dev は Kimi K3 の各小バージョンをドットとハイフンの両表記（`kimi-k3.1-pro-highspeed`、`kimi-k3-1-pro-highspeed`）で掲載し、新しいレベルも追加し続けます。ID ごとの表では次の追加を補正できません。共通パターンから `k3-256k` を除き、上の表で補正したウィンドウを保持します。
  */
 const CATALOG_CONTEXT_GENERATION_CORRECTIONS: ReadonlyArray<[RegExp, number]> =
   [[KIMI_K3_GENERATION, 1_000_000]];
@@ -282,6 +344,9 @@ const CATALOG_CONTEXT_GENERATION_CORRECTIONS: ReadonlyArray<[RegExp, number]> =
 /**
  * The refreshed cache wins only when it is newer than the snapshot bundled
  * with this build, so upgrading the CLI never serves stale cached data.
+ *
+ * 日本語
+ * 更新したキャッシュは、このビルドに同梱したスナップショットより新しい場合にだけ優先します。CLI の更新後も、古いキャッシュを使い続けません。
  */
 export function loadModelCatalog(): ModelCatalog {
   if (!loaded) {
@@ -291,6 +356,11 @@ export function loadModelCatalog(): ModelCatalog {
     // A cache written before the projection's guards can hold keys no
     // normalized spelling reaches (deepseek-v3 did) or no usable entries at
     // all; neither may displace the bundled snapshot.
+    //
+    // 日本語
+    // 変換処理の検査が導入される前のキャッシュには、どの正規化済み表記からも到達できないキー
+    // （以前の deepseek-v3 など）が含まれたり、利用できる項目が1つもなかったりします。
+    // どちらも同梱スナップショットを置き換えてはいけません。
     const usableEntries = Object.entries(cached?.models ?? {}).filter(([key]) =>
       isModelCatalogKey(key),
     );
@@ -334,7 +404,7 @@ export function invalidateModelCatalog(): void {
   loaded = undefined;
 }
 
-/** DashScope's pdf carve-out binds the model, so it binds both spellings. */
+/** DashScope's pdf carve-out binds the model, so it binds both spellings. （DashScope の PDF の例外はモデル単位なので、両方の表記に適用します。） */
 const PDF_CARVE_OUT_IDS = new Set([
   ...versionSpellings('qwen3.8-max'),
   ...versionSpellings('qwen4-max'),
@@ -343,6 +413,9 @@ const PDF_CARVE_OUT_IDS = new Set([
 /**
  * `model` must already be normalized (`normalize()` in tokenLimits.ts) so
  * the catalog keys and the regex tables see the same id.
+ *
+ * 日本語
+ * カタログのキーと正規表現の表で同じ ID を使うため、`model` は tokenLimits.ts の `normalize()` で正規化済みである必要があります。
  */
 export function lookupModelCatalog(
   model: string,
@@ -353,6 +426,10 @@ export function lookupModelCatalog(
   const entry = loadModelCatalog().models[model];
   // DashScope PDF support depends on endpoint and protocol (not Responses).
   // Keep it opt-in through explicit model configuration until scoped lookup.
+  //
+  // 日本語
+  // DashScope の PDF 対応はエンドポイントとプロトコルによって異なり、Responses には適用されません。
+  // 適用範囲に応じて検索できるまでは、モデル設定で明示的に有効化する方式にします。
   if (PDF_CARVE_OUT_IDS.has(model) && entry?.modalities?.pdf) {
     const modalities = { ...entry.modalities };
     delete modalities.pdf;

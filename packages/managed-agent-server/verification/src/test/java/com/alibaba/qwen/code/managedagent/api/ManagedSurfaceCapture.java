@@ -14,6 +14,10 @@ import java.util.TreeMap;
  * </pre>
  *
  * which rewrites {@code src/test/resources/capability-parity/managed-surface.txt}.
+ *
+ * TypeScript の機能対応表が読み取る SurfaceRegistry のルート一覧を出力し、列挙型とコミット済み
+ * ファイルの間に差があれば直ちに失敗する。意図してレジストリを変更したときは、上のコマンドで一覧
+ * を再取得し、src/test/resources/capability-parity/managed-surface.txt を書き直す。
  */
 final class ManagedSurfaceCapture {
     static final String FILE =
@@ -25,6 +29,9 @@ final class ManagedSurfaceCapture {
     /**
      * One line per route: {@code label method template surface}, sorted by
      * {@code method template}, after the header that records the digest.
+     *
+     * ダイジェストを記録したヘッダーの後に、各ルートを label method template surface の形式で 1
+     * 行ずつ出力する。並び順は method template で決める。
      */
     static String render() {
         Map<String, String> lines = new TreeMap<>();
@@ -48,7 +55,9 @@ final class ManagedSurfaceCapture {
         return entry.capabilities().iterator().next().name();
     }
 
-    /** Sorted {@code method template} lines, so the digest is enum-order free. */
+    /** Sorted {@code method template} lines, so the digest is enum-order free.
+     * method template を並べ替えた行を使うため、ダイジェストは列挙定数の宣言順に依存しない。
+     */
     static Iterable<String> routeLines() {
         Map<String, String> lines = new TreeMap<>();
         for (SurfaceRegistry entry : SurfaceRegistry.values()) {
@@ -60,6 +69,9 @@ final class ManagedSurfaceCapture {
     /**
      * The digest the TypeScript side computes: sha256 over the sorted
      * {@code method template} lines, each with a trailing newline.
+     *
+     * TypeScript 側と同じダイジェスト。method template の各行を並べ替え、それぞれの末尾に改行を付け
+     * た内容から sha256 を求める。
      */
     static String digest(Iterable<String> routeLines) {
         StringBuilder text = new StringBuilder();

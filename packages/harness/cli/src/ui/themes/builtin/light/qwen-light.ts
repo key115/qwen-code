@@ -30,6 +30,7 @@ const qwenLightColors: ColorsTheme = {
 };
 
 /** Qwen Code's light chrome palette, matching the client's default tone. */
+// クライアントの既定の色調に合わせた、Qwen Code の画面枠用の明色パレット。
 const qwenLightSemanticColors: SemanticColors = {
   text: {
     primary: '#5c6166',

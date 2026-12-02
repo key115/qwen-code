@@ -10,7 +10,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.regex.Pattern;
 
-/** The portable, Session-scoped permission-rules/1 contract. */
+/** The portable, Session-scoped permission-rules/1 contract. （移植可能で Session に適用される permission-rules/1 の契約。） */
 public final class HostedPermissionRules {
     private static final Set<String> KEYS = Set.of("allow", "ask", "deny");
     private static final Set<String> SHELL = Set.of("Bash", "Shell", "ShellTool", "run_shell_command", "monitor", "Monitor", "MonitorTool");
@@ -22,7 +22,7 @@ public final class HostedPermissionRules {
     private HostedPermissionRules() {
     }
 
-    /** Validate and snapshot rules without changing their spelling or order. */
+    /** Validate and snapshot rules without changing their spelling or order. （規則の表記と順序を保ったまま検証し、スナップショットを取る。） */
     public static Map<String, List<String>> copyOf(Map<?, ?> rules) {
         if (rules == null) {
             return null;
@@ -54,7 +54,7 @@ public final class HostedPermissionRules {
         return Collections.unmodifiableMap(result);
     }
 
-    /** Empty rules are omitted from admission payloads and read responses. */
+    /** Empty rules are omitted from admission payloads and read responses. （規則が空なら、受付時のペイロードと読み取り応答で省略する。） */
     public static Map<String, List<String>> nonEmpty(Map<String, List<String>> rules) {
         return rules == null || rules.values().stream().allMatch(List::isEmpty) ? null : rules;
     }

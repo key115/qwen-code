@@ -7,6 +7,9 @@
 // Real filesystem. The bug this locks down lives in the kernel's path
 // resolution, and a mocked `fs` would happily "pass" against a fiction —
 // which is exactly how the lexically-inside form got through the first gate.
+// 実際のファイルシステムを使う。
+// この不具合はカーネルによるパス解決で現れ、fs をモックすると架空の挙動でも合格してしまう。
+// 以前、文字列上は範囲内にあるパスが最初の検査を通ったのもそのため。
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import {
@@ -53,6 +56,7 @@ describe('containedWorktreeReader', () => {
 
     expect(read('lnk/victim.ts')).toBeNull();
     // …and the final-component form stays refused too.
+    // パスの末尾要素に対するケースも従来どおり拒否する。
     symlinkSync(join(outside, 'victim.ts'), join(wt, 'direct.ts'));
     expect(read('direct.ts')).toBeNull();
   });
@@ -67,6 +71,8 @@ describe('containedWorktreeReader', () => {
   it('refuses anything that is not a regular file', () => {
     // A fifo would block the synchronous read forever and a device would grow
     // the buffer until SIGKILL — neither throws, so the lease is never freed.
+    // FIFO は同期読み取りを際限なく待たせ、デバイスでは SIGKILL されるまでバッファが膨らみ得る。
+    // いずれも例外にならず、リースは解放されない。
     mkdirSync(join(wt, 'adir'));
     const read = containedWorktreeReader(wt);
     expect(read('adir')).toBeNull();
@@ -82,6 +88,8 @@ describe('containedWorktreeReader', () => {
     // Containment is against the root's OWN real location, so a worktree
     // reached through a symlink (a `/tmp` that is really `/private/tmp`, a
     // linked checkout) is not mistaken for an escape.
+    // ツリー内かの判定にはルート自体の実パスを使う。
+    // 実体が /private/tmp の /tmp やシンボリックリンク経由のチェックアウトでも、範囲外と誤認しない。
     writeFileSync(join(wt, 'a.ts'), 'inside\n');
     const alias = join(root, 'alias');
     symlinkSync(wt, alias);

@@ -172,6 +172,8 @@ final class HostedShellOutputProbe implements AutoCloseable {
 
     // Led by the indexed session scope key, as in HostedGateTestSupport: the
     // raw tenant+session form scans the lane's accumulated ma_resource rows.
+    // HostedGateTestSupport と同様、インデックスのある Session のスコープキーを先頭に使う。テナントと
+    // Session だけの指定はこの経路で蓄積した ma_resource 行を走査するためである。
     private List<Map<String, Object>> resources(String id, String kind) {
         return jdbc.queryForList("SELECT " + ManagedSchemaProjection.RESOURCE.columns() + " FROM ma_resource WHERE tenant_id = ? AND session_id = ? AND kind = ? AND tenant_id = ? AND session_id = ?",
                 tenant, id, kind, tenant, id);
@@ -316,6 +318,7 @@ final class HostedShellOutputProbe implements AutoCloseable {
             return;
         }
         // Cold load reads the journal before recording its own activation and release.
+        // コールドロードは、自身のアクティベーションと解放を記録する前にジャーナルを読む。
         assertThat(journal.subList(journal.size() - 2, journal.size()).stream().map(row -> row.get("operation")))
                 .containsExactly("installActivation", "releaseActivation");
         assertThat(report.path("restoreTransactions").size()).isEqualTo(journal.size() - 2);

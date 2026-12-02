@@ -25,6 +25,11 @@ class WorkspaceToolProfilesTest {
      * files may hold the live classifier's `auto`, which no profile publishes as
      * a creation choice, so gating every profile here would refuse a Turn the
      * Session was admitted to run.
+     *
+     * 保存済みモードの検査範囲は、作成時の選択肢として公開する範囲より狭い。セッションがすでに持つ
+     * モードを制限するのは外部 Shell の経路だけである。外部ファイルは実行時の分類器の auto
+     * を保持できるが、作成時にこれを公開するプロファイルはない。全プロファイルにこの検査を課すと、
+     * 受付時に実行を許したターンまで拒否してしまう。
      */
     @Test
     void theStoredModeGateRefusesOnlyTheExternalShellLane() {

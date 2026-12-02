@@ -61,6 +61,11 @@ async function makeTempRepo(): Promise<string> {
   // macOS resolves /var → /private/var; pwd -P is the cheapest way to
   // normalise. Use realpath so subsequent string comparisons against
   // process.cwd() match exactly.
+  //
+  // 日本語
+  // macOS は /var を /private/var に解決する。pwd -P なら少ない手間で正規化できる。
+  // 実際のパスを使うことで、後から process.cwd() と文字列で比較した際に
+  // 完全に一致するようにする。
   const resolved = await fs.realpath(dir);
   await exec('git', ['init', '-q', '-b', 'main'], { cwd: resolved });
   await exec('git', ['config', 'user.email', 't@e.com'], { cwd: resolved });
@@ -70,6 +75,12 @@ async function makeTempRepo(): Promise<string> {
   // test compare byte-for-byte on Windows runners (where the default
   // `core.autocrlf=true` checks files out with `\r\n`, breaking
   // assertions like `expect(content).toBe('foo\n')`).
+  //
+  // 日本語
+  // autocrlf を無効にし、コミットしたファイルとテストで読み戻した内容が
+  // Windows のランナーでもバイト単位で一致するようにする。
+  // 既定で `core.autocrlf=true` の場合は `\r\n` で書き出されるため、
+  // `expect(content).toBe('foo\n')` のような検証が失敗する。
   await exec('git', ['config', 'core.autocrlf', 'false'], { cwd: resolved });
   await exec('git', ['config', 'core.eol', 'lf'], { cwd: resolved });
   await fs.writeFile(path.join(resolved, 'README.md'), 'hello\n');
@@ -84,6 +95,11 @@ describe('setupStartupWorktree', () => {
   // Real git operations + fetch through a local bare remote can take
   // 10–15s on slower runners; bump the per-test ceiling so the PR-ref
   // happy-path test doesn't flake.
+  //
+  // 日本語
+  // 実際の Git 操作とローカルのベアリモートからの取得には、
+  // 遅いランナーだと 10～15 秒かかることがある。テスト単位の制限時間を延ばし、
+  // PR 参照が正常に処理されるテストが時間切れで失敗しないようにする。
   const timeoutMs = process.env['RUNNER_NAME']?.startsWith('ecs-qwen-')
     ? 60_000
     : 30_000;
@@ -98,6 +114,9 @@ describe('setupStartupWorktree', () => {
 
   afterEach(async () => {
     // Restore cwd before cleanup so the test process can rm -rf the temp dir.
+    //
+    // 日本語
+    // テストプロセスが一時ディレクトリを rm -rf で削除できるよう、先に cwd を戻す。
     process.chdir(prevCwd);
     if (tempRepo) {
       await fs.rm(tempRepo, { recursive: true, force: true });
@@ -133,6 +152,10 @@ describe('setupStartupWorktree', () => {
     if (res!.ok) {
       // adj-noun-XXXXXX pattern from GitWorktreeService.generateAutoSlug
       // (3 random bytes → 6 hex chars).
+      //
+      // 日本語
+      // GitWorktreeService.generateAutoSlug が使う adj-noun-XXXXXX の形式。
+      // 乱数 3 バイトを 16 進数 6 桁で表す。
       expect(res!.context.slug).toMatch(/^[a-z]+-[a-z]+-[0-9a-f]{6}$/);
       expect(res!.context.branch).toBe(`worktree-${res!.context.slug}`);
       expect(res!.context.worktreePath).toContain(
@@ -141,13 +164,22 @@ describe('setupStartupWorktree', () => {
       expect(res!.context.repoRoot).toBe(tempRepo);
       expect(res!.context.originalBranch).toBe('main');
       // 40-char SHA
+      //
+      // 日本語
+      // 40 桁の SHA。
       expect(res!.context.originalHeadCommit).toMatch(/^[0-9a-f]{40}$/);
       expect(res!.context.isPullRequest).toBe(false);
 
       // process.cwd() was switched into the worktree.
+      //
+      // 日本語
+      // process.cwd() がワークツリーに切り替わった。
       expect(process.cwd()).toBe(res!.context.worktreePath);
 
       // The worktree directory exists on disk and is a real dir.
+      //
+      // 日本語
+      // ワークツリーのディレクトリがディスク上にあり、実体のあるディレクトリである。
       const stat = await fs.stat(res!.context.worktreePath);
       expect(stat.isDirectory()).toBe(true);
     }
@@ -186,6 +218,9 @@ describe('setupStartupWorktree', () => {
     }
 
     // Launching nested --worktree from inside the custom-root worktree is rejected.
+    //
+    // 日本語
+    // カスタムのルートにあるワークツリー内で、さらに --worktree を付けた起動は拒否される。
     const nested = await setupStartupWorktree('nested-slug', {
       worktreeRoot: '.worktrees',
     });
@@ -198,6 +233,11 @@ describe('setupStartupWorktree', () => {
     // Launching from a plain unregistered directory under `<repo>/.worktrees/scratch`
     // (not a linked git worktree, so `isLinkedWorktree()` is false) must still
     // be refused by the anchored `isPathInsideWorktreeRoot` guard (R2-23).
+    //
+    // 日本語
+    // `<repo>/.worktrees/scratch` 配下に作った、ワークツリーとして登録されていない場所からの起動。
+    // リンクされた Git ワークツリーではなく `isLinkedWorktree()` は false になるが、
+    // 基準パスを使う `isPathInsideWorktreeRoot` の判定により、ここからの作成も拒否する（R2-23）。
     const plainScratch = path.join(tempRepo, '.worktrees', 'scratch');
     await fs.mkdir(plainScratch, { recursive: true });
     process.chdir(plainScratch);
@@ -211,6 +251,9 @@ describe('setupStartupWorktree', () => {
     }
 
     // Re-attach from the main checkout finds the custom-root worktree.
+    //
+    // 日本語
+    // メインのチェックアウトから再接続しても、カスタムルート上のワークツリーが見つかる。
     process.chdir(tempRepo);
     const reattached = await setupStartupWorktree('custom-slug', {
       worktreeRoot: '.worktrees',
@@ -254,6 +297,9 @@ describe('setupStartupWorktree', () => {
     }
 
     // No worktree directory was created.
+    //
+    // 日本語
+    // ワークツリーのディレクトリは作られていない。
     const exists = await fs
       .stat(path.join(tempRepo, '.qwen', 'worktrees'))
       .then(() => true)
@@ -261,6 +307,9 @@ describe('setupStartupWorktree', () => {
     expect(exists).toBe(false);
 
     // cwd was not changed.
+    //
+    // 日本語
+    // cwd は切り替わっていない。
     expect(process.cwd()).toBe(tempRepo);
   });
 
@@ -270,6 +319,10 @@ describe('setupStartupWorktree', () => {
 
     // Temp repo has no `origin` remote — fetch should fail-close with a
     // clear hint about adding origin.
+    //
+    // 日本語
+    // 一時リポジトリには `origin` がない。fetch の失敗時は処理を続けず、
+    // origin の追加が必要だと分かる案内を出す。
     const res = await setupStartupWorktree('#123');
     expect(res).not.toBeNull();
     expect(res!.ok).toBe(false);
@@ -279,6 +332,9 @@ describe('setupStartupWorktree', () => {
     }
 
     // No worktree directory was created — fail-close means no side effect.
+    //
+    // 日本語
+    // ワークツリーのディレクトリは作られていない。失敗しても副作用を残さない。
     const exists = await fs
       .stat(path.join(tempRepo, '.qwen', 'worktrees'))
       .then(() => true)
@@ -306,6 +362,12 @@ describe('setupStartupWorktree', () => {
     // fetch only cares that the refspec exists on the remote, not that
     // the remote is github.com. update-ref lets us materialise the ref
     // locally without an actual GitHub round-trip.
+    //
+    // 日本語
+    // refs/pull/<N>/head を持つよう、テスト用の origin リポジトリを用意する。
+    // Git の fetch では、リモートに refspec があればよく、
+    // リモートが github.com である必要はない。update-ref を使って
+    // 外部の GitHub へ通信せずにローカルへ参照を作る。
     const upstream = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-wt-pr-upstream-'),
     );
@@ -323,6 +385,10 @@ describe('setupStartupWorktree', () => {
 
     // Author a "PR commit" on a feature branch in the local repo, push
     // it to the upstream as refs/pull/42/head.
+    //
+    // 日本語
+    // ローカルの機能ブランチに「PR のコミット」を作り、
+    // refs/pull/42/head として上流へ push する。
     await exec('git', ['checkout', '-q', '-b', 'pr-source'], { cwd: tempRepo });
     await fs.writeFile(path.join(tempRepo, 'pr-file.txt'), 'from PR 42\n');
     await exec('git', ['add', 'pr-file.txt'], { cwd: tempRepo });
@@ -335,6 +401,10 @@ describe('setupStartupWorktree', () => {
     await exec('git', ['checkout', '-q', 'main'], { cwd: tempRepo });
     // Drop the local pr-source branch so the worktree branch isn't
     // confused with it.
+    //
+    // 日本語
+    // ワークツリー用のブランチと区別できるよう、
+    // ローカルの pr-source ブランチは削除する。
     await exec('git', ['branch', '-q', '-D', 'pr-source'], { cwd: tempRepo });
 
     try {
@@ -351,6 +421,10 @@ describe('setupStartupWorktree', () => {
 
         // The PR file lives inside the worktree (proving FETCH_HEAD was
         // the base, not main).
+        //
+        // 日本語
+        // ワークツリーに PR のファイルがある。
+        // これにより、main ではなく FETCH_HEAD を基点にしたことが分かる。
         const prFile = await fs.readFile(
           path.join(res!.context.worktreePath, 'pr-file.txt'),
           'utf8',
@@ -362,8 +436,18 @@ describe('setupStartupWorktree', () => {
         // repo's HEAD. `WorktreeExitDialog`'s `rev-list <head>..HEAD`
         // later relies on this to count only the user's own commits in
         // the worktree, not the entire PR's history.
+        //
+        // 日本語
+        // フェーズ D-3 の第 4 ラウンド。PR 用ワークツリーの `originalHeadCommit` には、
+        // 親リポジトリの HEAD ではなく、解決済みの FETCH_HEAD の SHA（PR の先端）を保存する。
+        // `WorktreeExitDialog` は後から `rev-list <head>..HEAD` を使い、
+        // この基点より後のコミットのうち、ワークツリーで利用者が作った
+        // コミットだけを数える。PR が元から持つ履歴は数えない。
         expect(res!.context.originalHeadCommit).toMatch(/^[0-9a-f]{40}$/);
         // Resolve the PR ref directly and compare: must match.
+        //
+        // 日本語
+        // PR の参照を直接解決し、値が一致することを確かめる。
         const expectedSha = (
           await exec('git', ['rev-parse', 'refs/pull/42/head'], {
             cwd: upstreamResolved,
@@ -371,6 +455,9 @@ describe('setupStartupWorktree', () => {
         ).stdout.trim();
         expect(res!.context.originalHeadCommit).toBe(expectedSha);
         // Sanity: must NOT equal the parent repo's main HEAD.
+        //
+        // 日本語
+        // 念のため、親リポジトリの main の HEAD とは異なることも確かめる。
         const parentHead = (
           await exec('git', ['rev-parse', 'HEAD'], { cwd: tempRepo })
         ).stdout.trim();
@@ -378,6 +465,9 @@ describe('setupStartupWorktree', () => {
       }
     } finally {
       // Restore cwd before rm so the upstream cleanup doesn't hit EBUSY.
+      //
+      // 日本語
+      // 上流の一時リポジトリを rm で削除する際に EBUSY にならないよう、先に cwd を戻す。
       process.chdir(prevCwd);
       await fs.rm(upstreamResolved, { recursive: true, force: true });
     }
@@ -388,6 +478,12 @@ describe('setupStartupWorktree', () => {
     // `qwen --resume <sid> --worktree pr-42` names that same worktree by
     // its slug. The reserved shape must not lock the user out of it:
     // re-attach creates no slug and binds nothing.
+    //
+    // 日本語
+    // `qwen --worktree=#42` で `.qwen/worktrees/pr-42` が作られる。後から
+    // `qwen --resume <sid> --worktree pr-42` で、同じワークツリーを識別名で指定できる。
+    // 予約済みの形式でも、この再接続は許可する。
+    // 再接続では識別名を新たに作らず、PR も紐付けない。
     const upstream = await fs.mkdtemp(
       path.join(os.tmpdir(), 'qwen-wt-pr-reattach-upstream-'),
     );
@@ -429,6 +525,10 @@ describe('setupStartupWorktree', () => {
   it('rejects a literal pr-<N> slug when no such worktree exists', async () => {
     // Creating a worktree in the reserved shape would bind the session to
     // PR N it never touched — only the `#N` form may create one.
+    //
+    // 日本語
+    // 予約済みの形式で新規作成を認めると、扱っていない PR N にセッションが紐付く。
+    // 作成時は `#N` の形式だけを使える。
     tempRepo = await makeTempRepo();
     process.chdir(tempRepo);
 
@@ -448,6 +548,9 @@ describe('setupStartupWorktree', () => {
     process.chdir(tempRepo);
 
     // First call creates the worktree.
+    //
+    // 日本語
+    // 最初の呼び出しではワークツリーを新規作成する。
     const first = await setupStartupWorktree('reattach-test');
     expect(first).not.toBeNull();
     expect(first!.ok).toBe(true);
@@ -456,9 +559,16 @@ describe('setupStartupWorktree', () => {
 
     // Restore cwd so the second call starts from launch cwd, mirroring
     // the real `qwen --resume <sid> --worktree foo` invocation flow.
+    //
+    // 日本語
+    // 2 回目も起動時の cwd から始めるよう、いったん元に戻す。
+    // 実際の `qwen --resume <sid> --worktree foo` と同じ流れにするためである。
     process.chdir(tempRepo);
 
     // Second call with the same slug now re-attaches, doesn't create.
+    //
+    // 日本語
+    // 2 回目は同じ識別名を指定し、新規作成せずに再接続する。
     const second = await setupStartupWorktree('reattach-test');
     expect(second).not.toBeNull();
     expect(second!.ok).toBe(true);
@@ -476,6 +586,10 @@ describe('setupStartupWorktree', () => {
 
     // Manually create a directory at the would-be worktree path that
     // is NOT a git worktree (just a plain dir with a file in it).
+    //
+    // 日本語
+    // ワークツリーの予定パスに、手作業でディレクトリを作る。
+    // 中にファイルはあるが、Git ワークツリーではない。
     const slotPath = path.join(
       tempRepo,
       '.qwen',
@@ -489,18 +603,31 @@ describe('setupStartupWorktree', () => {
     // not a registered worktree). It also should NOT error — instead,
     // it falls through to createUserWorktree which fails with the
     // "already exists" branch.
+    //
+    // 日本語
+    // 登録済みのワークツリーではないため、setupStartupWorktree は暗黙に再接続しない。
+    // その場でエラーを返すのでもなく、
+    // createUserWorktree に進む。その関数が
+    // 既存ディレクトリを検出する分岐で失敗する。
     const res = await setupStartupWorktree('plain-dir-conflict');
     expect(res).not.toBeNull();
     expect(res!.ok).toBe(false);
     if (!res!.ok) {
       // Either the re-attach branch error or createUserWorktree's
       // "already exists" message is acceptable — both prevent clobbering.
+      //
+      // 日本語
+      // 再接続の分岐でエラーになるか、createUserWorktree が既存ディレクトリを
+      // 報告すればよい。どちらも既存のディレクトリを上書きしない。
       expect(res!.error.toLowerCase()).toMatch(
         /already exists|registered git worktree|expected/,
       );
     }
 
     // Unexpected file survived.
+    //
+    // 日本語
+    // 既存のファイルがそのまま残った。
     const survived = await fs.readFile(
       path.join(slotPath, 'unexpected-content.txt'),
       'utf8',
@@ -512,6 +639,10 @@ describe('setupStartupWorktree', () => {
     tempRepo = await makeTempRepo();
     // Pre-create a fake worktree path and chdir into it. We don't need a
     // real git worktree — the guard fires on path shape, not git state.
+    //
+    // 日本語
+    // ワークツリーに見えるパスを作り、そこへ cwd を移す。
+    // ガードは Git の状態ではなくパスの形で判定するため、実物のワークツリーは不要である。
     const nestedPath = path.join(tempRepo, '.qwen', 'worktrees', 'outer');
     await fs.mkdir(nestedPath, { recursive: true });
     process.chdir(nestedPath);
@@ -623,6 +754,10 @@ describe('persistStartupWorktreeSidecar', () => {
     const config = makeConfig(setup.context.worktreePath, 'new-session');
     // The resumed session was previously bound to a DIFFERENT worktree;
     // that binding is stale the moment the process runs in this one.
+    //
+    // 日本語
+    // 再開したセッションは以前、別のワークツリーに紐付いていた。
+    // 今のワークツリーで実行を始めた時点で、その紐付けは古い。
     await writeWorktreeSession(
       config.getSessionService().getWorktreeSessionPath('new-session'),
       {
@@ -642,12 +777,20 @@ describe('persistStartupWorktreeSidecar', () => {
 
     expect(result.overrodeResumedWorktree).toBe(false);
     // Ownership of the worktree stays with the unverifiable owner...
+    //
+    // 日本語
+    // 状態を確認できない元の所有者に、ワークツリーの所有を残す。
     expect(await readWorktreeSessionMarker(setup.context.worktreePath)).toBe(
       'old-session',
     );
     // ...but the stale binding to the other worktree must not survive — a
     // later --resume would otherwise restore a worktree this session is
     // not running in.
+    //
+    // 日本語
+    // ただし、別のワークツリーへの古い紐付けは取り除く。
+    // 残っていると、後の --resume でこのセッションが実行されていない
+    // ワークツリーを復元してしまう。
     await expect(readWorktreeSession(result.sidecarPath)).resolves.toBeNull();
   });
 
@@ -838,6 +981,12 @@ describe('persistStartupWorktreeSidecar', () => {
     // reader only trims — so a tracked or attacker-written marker can
     // carry terminal escapes, and this error reaches stderr unsanitized
     // via handleCriticalError's fall-through.
+    //
+    // 日本語
+    // 所有者 ID は `.qwen-session` マーカーの未加工の内容である。
+    // 読み取り時には空白を除くだけなので、追跡対象や第三者が書いたマーカーには
+    // 端末の制御シーケンスが含まれ得る。このエラーは handleCriticalError の既定経路から
+    // 無害化を経ずに stderr へ届く。
     const hostileOwner = '\x1b]0;pwned\x07';
     await writeWorktreeSessionMarker(setup.context.worktreePath, hostileOwner);
     await writeRuntimeStatus(
@@ -857,17 +1006,30 @@ describe('persistStartupWorktreeSidecar', () => {
     ).catch((e: unknown) => e);
     expect(error).toBeInstanceOf(WorktreeOwnershipConflictError);
     // The raw value stays on the field for the ownership compare-and-swap…
+    //
+    // 日本語
+    // 所有権を比較して入れ替える処理のため、フィールドには未加工の値を保持する。
     expect((error as WorktreeOwnershipConflictError).ownerSessionId).toBe(
       hostileOwner,
     );
     // …but the message that reaches the terminal is sanitized.
+    //
+    // 日本語
+    // 端末に届くメッセージには無害化した値を使う。
     const message = (error as Error).message;
     expect(message).not.toContain('\x1b');
     expect(message).not.toContain('\x07');
     // The OSC sequence is stripped wholesale, payload included — what
     // remains is the plain sentence frame.
+    //
+    // 日本語
+    // OSC シーケンスはペイロードごと取り除く。
+    // 残るのはメッセージの通常の文面だけである。
     expect(message).toMatch(/^Worktree is owned by active session\s*$/);
     // Sanitization is message-only: the marker keeps the raw owner.
+    //
+    // 日本語
+    // 無害化するのは表示用の値だけ。マーカーに記録した所有者は未加工のまま扱う。
     expect(await readWorktreeSessionMarker(setup.context.worktreePath)).toBe(
       hostileOwner,
     );
@@ -911,6 +1073,11 @@ describe('buildStartupWorktreeNotice', () => {
   // Only the four fields the function actually consumes — the `Pick<>`
   // signature lets us keep the fixture minimal so adding new
   // StartupWorktreeContext fields doesn't churn this file.
+  //
+  // 日本語
+  // 検証データには関数が実際に読む 4 フィールドだけを用意する。
+  // `Pick<>` を使うことで、StartupWorktreeContext にフィールドを追加しても、
+  // このファイルの検証データを更新する必要はない。
   const baseContext = {
     worktreePath: '/repo/.qwen/worktrees/foo',
     slug: 'foo',

@@ -24,7 +24,7 @@ import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-/** Identity joins keep their full index key once a Session's history grows. */
+/** Identity joins keep their full index key once a Session's history grows. （セッション履歴が長くなっても、識別情報を結合する際に索引キーの全体を使う。） */
 class IdentityJoinScaleMySqlIT {
     @Test
     void recordResourceJoinUsesTheWholeResourceKey() {

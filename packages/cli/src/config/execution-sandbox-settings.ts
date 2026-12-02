@@ -63,11 +63,11 @@ type SandboxSettingsInput = {
 };
 
 type OperatorSettingsScope = SandboxSettingsInput & {
-  /** Settings format version, used to date the legacy usage-statistics key. */
+  /** Settings format version, used to date the legacy usage-statistics key. （設定形式のバージョン。旧形式の利用統計キーの世代を判定するために使う。） */
   $version?: unknown;
   privacy?: { usageStatisticsEnabled?: unknown };
   model?: { catalogRefresh?: unknown };
-  /** Pre-v2 location, migrated to `privacy.*` by a normal settings load. */
+  /** Pre-v2 location, migrated to `privacy.*` by a normal settings load. （v2 より前の場所。通常の設定読み込みで `privacy.*` に移行する。） */
   usageStatisticsEnabled?: unknown;
 };
 
@@ -77,6 +77,12 @@ type OperatorSettingsScope = SandboxSettingsInput & {
  * normal load only warns about. Mirrors the `$version >= 2` short-circuit in
  * `migration/versions/v1-to-v2.ts`; kept as a literal because `settings.ts`
  * already value-imports this module.
+ *
+ * 日本語
+ * 通常の読み込みで v1 からの移行が不要になる最初のバージョン。これ以降のバージョンで
+ * トップレベルに `usageStatisticsEnabled` が残っていても、通常の読み込みでは警告するだけ。
+ * `migration/versions/v1-to-v2.ts` の `$version >= 2` と同じ。
+ * `settings.ts` がこのモジュールから値をすでにインポートしているため、この値は直接記述する。
  */
 const FIRST_NON_V1_SETTINGS_VERSION = 2;
 
@@ -98,7 +104,7 @@ export function selectOperatorExecutionSandbox(
   return selected;
 }
 
-/** Operator scopes resolve like a normal load: system over user over defaults. */
+/** Operator scopes resolve like a normal load: system over user over defaults. （運用者の設定スコープは通常の読み込みと同じ優先順位で解決する。システム、ユーザー、既定値の順。） */
 export function selectOperatorCatalogRefresh(
   ...scopes: OperatorSettingsScope[]
 ): boolean | undefined {
@@ -111,7 +117,7 @@ export function selectOperatorCatalogRefresh(
   return selected;
 }
 
-/** Bare mode still honors operator confinement without loading project/env data. */
+/** Bare mode still honors operator confinement without loading project/env data. （ベアモードはプロジェクトや環境変数のデータを読み込まず、運用者の隔離設定には引き続き従う。） */
 export function readOperatorSandboxSettings(): SandboxSettingsInput {
   return sandboxSettingsFromScopes(readOperatorSettingsScopes());
 }
@@ -121,6 +127,12 @@ export function readOperatorSandboxSettings(): SandboxSettingsInput {
  * usage-statistics choice so `--bare` cannot turn a privacy opt-out back on,
  * and the models.dev refresh choice.
  * Scopes resolve like a normal load (system over user over system defaults).
+ *
+ * 日本語
+ * ベアモードでも保持する運用者の設定。サンドボックスの隔離、利用統計の選択、
+ * models.dev の更新の選択を保持する。利用統計の選択を残すのは、`--bare` によって
+ * 無効化した統計が再び有効になるのを防ぐため。
+ * スコープの優先順位は通常の読み込みと同じで、システム、ユーザー、システム既定値の順。
  */
 export function readBareModeOperatorSettings(): SandboxSettingsInput & {
   privacy?: { usageStatisticsEnabled: boolean };
@@ -137,6 +149,11 @@ export function readBareModeOperatorSettings(): SandboxSettingsInput & {
       // A normal load coerces with `?? true` (`config.ts`), which keeps any
       // falsy value as an opt-out; truthy junk is ignored rather than read as
       // an opt-in, so `--bare` decides the same way.
+      //
+      // 日本語
+      // 通常の読み込みでは `?? true`（`config.ts`）で値を補う。
+      // 偽とみなされる値は無効化として維持し、真とみなされる不正値を有効化として扱わず無視する。
+      // `--bare` でも同じように判断する。
       return value ? current : false;
     },
     undefined,

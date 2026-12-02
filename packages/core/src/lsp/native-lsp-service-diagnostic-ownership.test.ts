@@ -664,6 +664,10 @@ describe('diagnostic ownership from explicit declarations', () => {
     ]);
     // The explicit mapping makes this extension attributable, but the other
     // server's matching language ID alone is not evidence that it owns the file.
+    //
+    // 日本語
+    // 明示的なマッピングでこの拡張子の担当サーバーを特定できます。
+    // もう一方のサーバーは言語 ID が一致するだけでは、このファイルの担当とは判断できません。
     const filePath = path.join(directory, 'main.custom');
     fs.writeFileSync(filePath, 'fixture');
     await expect(

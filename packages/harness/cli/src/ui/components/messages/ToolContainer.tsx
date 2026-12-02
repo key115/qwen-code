@@ -20,18 +20,27 @@ export interface ToolContainerStickyProps {
 
 export interface ToolContainerProps {
   /** Tool header (status indicator + tool info) — rendered at INDENT.TOOL_HEADER */
+  // ツール見出し（状態記号とツール情報）を INDENT.TOOL_HEADER に描画する。
   header: React.ReactNode;
   /** Tool content (result/output) — rendered at INDENT.TOOL_CONTENT. Pass null to skip. */
+  // ツールの結果・出力を INDENT.TOOL_CONTENT に描画する。
+  // null なら省く。
   children: React.ReactNode | null;
   /** Optional payload (diff/grep etc.) — rendered at INDENT.TOOL_PAYLOAD */
+  // 差分や grep 結果などの任意の本文を INDENT.TOOL_PAYLOAD に描画する。
   payload?: React.ReactNode;
   /** Optional footer status information. */
+  // フッターに表示する任意の状態情報。
   footer?: React.ReactNode;
   /** Width control */
+  // 幅の設定。
   terminalWidth: number;
   /** Whether to use StickyHeader for the header slot */
+  // 見出しの領域に StickyHeader を使うか。
   sticky?: boolean;
   /** StickyHeader related props (required when sticky=true) */
+  // StickyHeader に渡すプロパティ。
+  // sticky が true なら必須。
   stickyProps?: ToolContainerStickyProps;
 }
 
@@ -45,6 +54,9 @@ export interface ToolContainerProps {
  *
  * Rule M4: Tool header/content must use ToolContainer.
  */
+// ToolContainer はツール表示を統一する基本コンポーネント。
+// 用途別の INDENT 定数で、見出しを TOOL_HEADER（0）、結果の接続線を TOOL_CONTENT（2）、本文を TOOL_PAYLOAD（4）に配置する。
+// 規則 M4 に従い、ツールの見出しと結果には ToolContainer を使う。
 export const ToolContainer: React.FC<ToolContainerProps> = ({
   header,
   children,

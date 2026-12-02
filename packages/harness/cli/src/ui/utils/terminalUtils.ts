@@ -15,6 +15,7 @@ function isGnuScreenCompatibilityLayer(): boolean {
 
   // tmux often reports TERM=screen-256color, but it has separate passthrough
   // behavior and is handled by the tmux-specific color clamp.
+  // tmux は TERM を screen-256color とすることが多いが、端末への通過動作は別なので、色数の制限は tmux 専用の処理で扱う。
   if (process.env['TMUX']) {
     return false;
   }
@@ -44,11 +45,15 @@ function shouldUseGnuScreenColorFallback(): boolean {
  * environments because the WriteStream may not recognize COLORTERM or TERM
  * environment variables. We check those explicitly as overrides.
  */
+// 現在の端末の色深度を返す。
+// 不明な場合や TTY でない場合は24ビット（TrueColor）。
+// 代替画面や CC Ink では WriteStream が COLORTERM や TERM を認識せず、process.stdout.getColorDepth() が実際より少ない色数を返すことがあるため、環境変数も明示的に確認する。
 export function getColorDepth(): number {
   const useGnuScreenColorFallback = shouldUseGnuScreenColorFallback();
 
   // COLORTERM=truecolor is the de-facto standard signal for 24-bit support.
   // Many terminals set this (iTerm2, GNOME Terminal, VS Code, etc.).
+  // COLORTERM=truecolor は24ビット色対応を表す事実上の標準で、iTerm2、GNOME Terminal、VS Code など多くの端末が設定する。
   if (
     !useGnuScreenColorFallback &&
     (process.env['COLORTERM'] === 'truecolor' ||
@@ -57,6 +62,7 @@ export function getColorDepth(): number {
     return 24;
   }
   // TERM containing 256color signals at least 8-bit (256-color) support.
+  // TERM に 256color が含まれれば、少なくとも8ビット（256色）に対応する。
   const term = process.env['TERM'] ?? '';
   if (term.includes('256color')) {
     if (useGnuScreenColorFallback) {
@@ -64,6 +70,8 @@ export function getColorDepth(): number {
     }
     // 256-color is 8-bit, but most 256-color terminals also support truecolor.
     // Return 24 to avoid falsely triggering low-color fallbacks.
+    // 256色は8ビットだが、それに対応する端末の多くは TrueColor も扱える。
+    // 少ない色数向けの代替表示に誤って切り替えないよう 24 を返す。
     return 24;
   }
   const stdoutDepth = process.stdout.getColorDepth
@@ -75,6 +83,7 @@ export function getColorDepth(): number {
 /**
  * Returns true if the terminal has low color depth (less than 24-bit).
  */
+// 端末の色深度が24ビット未満なら true を返す。
 export function isLowColorDepth(): boolean {
   return getColorDepth() < 24;
 }
@@ -85,6 +94,8 @@ let cachedIsAppleTerminal: boolean | undefined;
  * Returns true if the current terminal is macOS Terminal.app.
  * Used for terminal-specific keyboard modifier handling.
  */
+// 現在の端末が macOS のターミナル.app なら true を返す。
+// 端末固有の修飾キー処理で使う。
 export function isAppleTerminal(): boolean {
   if (cachedIsAppleTerminal !== undefined) {
     return cachedIsAppleTerminal;
@@ -97,6 +108,8 @@ export function isAppleTerminal(): boolean {
  * Resets the cached Apple Terminal detection value.
  * Primarily used for testing.
  */
+// Apple のターミナルの判定キャッシュをリセットする。
+// 主にテスト用。
 export function resetAppleTerminalCache(): void {
   cachedIsAppleTerminal = undefined;
 }
@@ -109,6 +122,8 @@ let cachedIsSSH: boolean | undefined;
  * may produce a bare \r instead of the expected escape sequence, and modifier
  * keys on Enter may not be distinguishable.
  */
+// SSH 経由のセッションなら true を返す。
+// SSH では利用できる端末プロトコルが限られることが多く、たとえば Alt+Enter が本来のエスケープシーケンスではなく CR だけで届き、修飾付き Enter を識別できない場合がある。
 export function isSSH(): boolean {
   if (cachedIsSSH !== undefined) {
     return cachedIsSSH;
@@ -125,6 +140,8 @@ export function isSSH(): boolean {
  * Resets the cached SSH detection value.
  * Primarily used for testing.
  */
+// SSH 判定のキャッシュをリセットする。
+// 主にテスト用。
 export function resetSSHCache(): void {
   cachedIsSSH = undefined;
 }
@@ -145,6 +162,11 @@ let cachedIsUnicodeSupported: boolean | undefined;
  * This follows the detection logic from the `is-unicode-supported` npm
  * package with additional checks for common terminal emulators.
  */
+// ASCII や CP437 の基本的な範囲を超える Unicode の罫線や記号を描ける端末なら true を返す。
+// Windows 以外では、TERM=linux の Linux 仮想コンソールを除き対応しているとみなす。
+// Windows では Unicode に対応する新しい端末エミュレーターかを調べる。
+// ラスターフォントを使う従来の CMD や conhost は原文の例の罫線や記号を表示できず、文字化けする。
+// npm の is-unicode-supported の判定を基に、よく使う端末の確認を追加している。
 export function isUnicodeSupported(): boolean {
   if (cachedIsUnicodeSupported !== undefined) {
     return cachedIsUnicodeSupported;
@@ -153,26 +175,34 @@ export function isUnicodeSupported(): boolean {
   if (process.platform !== 'win32') {
     // The Linux virtual console (not a terminal emulator) has limited glyph
     // support. Everything else on macOS / Linux is assumed Unicode-capable.
+    // 端末エミュレーターとは異なり、Linux の仮想コンソールで描ける字形は限られる。
+    // macOS と Linux のほかの環境は Unicode 対応とみなす。
     cachedIsUnicodeSupported = process.env['TERM'] !== 'linux';
     return cachedIsUnicodeSupported;
   }
 
   // --- Windows-specific detection ---
+  // Windows 固有の判定。
 
   cachedIsUnicodeSupported =
     // Windows Terminal (modern, full Unicode)
+    // Unicode を全面的に扱える新しい Windows Terminal。
     Boolean(process.env['WT_SESSION']) ||
     // VS Code integrated terminal
+    // VS Code の統合端末。
     process.env['TERM_PROGRAM'] === 'vscode' ||
     // ConEmu / Cmder
     process.env['ConEmuANSI'] === 'ON' ||
     Boolean(process.env['ConEmuTask']) ||
     // Terminus (Sublime Text plugin)
+    // Sublime Text プラグインの Terminus。
     Boolean(process.env['TERMINUS_SUBLIME']) ||
     process.env['TERM_PROGRAM'] === 'Terminus-Sublime' ||
     // JetBrains terminal
+    // JetBrains の端末。
     process.env['TERMINAL_EMULATOR'] === 'JetBrains-JediTerm' ||
     // mintty (Git for Windows default), MSYS2, Cygwin — these set TERM
+    // Git for Windows で既定の mintty、MSYS2、Cygwin は TERM を設定する。
     process.env['TERM'] === 'xterm-256color' ||
     process.env['TERM'] === 'xterm' ||
     // Alacritty
@@ -180,8 +210,10 @@ export function isUnicodeSupported(): boolean {
     // WezTerm
     process.env['TERM_PROGRAM'] === 'WezTerm' ||
     // Hyper terminal
+    // Hyper の端末。
     process.env['TERM_PROGRAM'] === 'Hyper' ||
     // Tabby terminal
+    // Tabby の端末。
     process.env['TERM_PROGRAM'] === 'Tabby';
 
   return cachedIsUnicodeSupported;
@@ -191,6 +223,8 @@ export function isUnicodeSupported(): boolean {
  * Resets the cached Unicode support detection value.
  * Primarily used for testing.
  */
+// Unicode 対応判定のキャッシュをリセットする。
+// 主にテスト用。
 export function resetUnicodeSupportCache(): void {
   cachedIsUnicodeSupported = undefined;
 }

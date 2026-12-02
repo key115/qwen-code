@@ -30,19 +30,23 @@ import { useConfig } from '../contexts/ConfigContext.js';
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
+// 型
 
 export type WorktreeExitChoice = 'keep' | 'remove';
 
 interface WorktreeExitDialogProps {
   /** Current worktree session settings from config. */
+  // 設定から取得した、現在のワークツリーセッションの設定。
   worktreeSettings: WorktreeSettings;
   /** Called when the dialog finishes (after cleanup is done). */
+  // 後始末が終わり、ダイアログの処理を完了したときに呼ぶ。
   onDone: (choice: WorktreeExitChoice, message: string) => void;
 }
 
 // ---------------------------------------------------------------------------
 // Component
 // ---------------------------------------------------------------------------
+// コンポーネント
 
 export function WorktreeExitDialog({
   worktreeSettings,
@@ -77,6 +81,7 @@ export function WorktreeExitDialog({
   }
 
   // ── Load change counts on mount ──
+  // 初回表示時に変更件数を取得する。
   useEffect(() => {
     let cancelled = false;
 
@@ -130,6 +135,9 @@ export function WorktreeExitDialog({
         // Git probe cannot establish a change summary. The owner still gets an
         // explicit Keep/Remove choice; the configured WorktreeRemove hook owns
         // the final safety policy. Git-managed worktrees remain fail-closed.
+        // フックが管理するワークツリーは Git 以外のバージョン管理システムを使う場合があり、組み込みの Git による確認では変更内容を確定できない。
+        // 所有者には保持と削除の選択肢を明示し、最終的な削除可否は設定済みの WorktreeRemove フックに委ねる。
+        // Git が管理するワークツリーは安全を確認できなければ削除しない。
         if (worktreeSettings.hookBased) {
           setChangeSummaryKnown(false);
           setStatus('asking');
@@ -147,6 +155,8 @@ export function WorktreeExitDialog({
       setCommitCount(inspection.commits);
       // Owner sessions are prompted even when clean. Process exit is not an
       // automatic lifecycle cleanup trigger.
+      // 所有者のセッションでは変更のないワークツリーでも確認する。
+      // プロセスが終了しただけでは自動で後始末を始めない。
       setStatus('asking');
     }
 
@@ -158,10 +168,12 @@ export function WorktreeExitDialog({
   }, [worktreePath, baseSha, originalHeadCommit]);
 
   // ── Escape handler ──
+  // Esc キーの処理
   const escapeHandlers = useMemo(
     (): Record<string, ActionHandler> => ({
       'dialog:escape': () => {
         // ESC defaults to "keep"
+        // Esc を押した場合は、既定でワークツリーを保持する。
         void doKeep();
         return true;
       },
@@ -173,6 +185,7 @@ export function WorktreeExitDialog({
   useRegisterActionHandlers('Dialog', escapeHandlers, true);
 
   // ── Keep handler ──
+  // ワークツリーを保持する処理
   async function doKeep() {
     setStatus('keeping');
     try {
@@ -189,6 +202,7 @@ export function WorktreeExitDialog({
   }
 
   // ── Remove handler ──
+  // ワークツリーを削除する処理
   async function doRemove() {
     setStatus('removing');
     let result: Awaited<ReturnType<typeof worktreeSessionService.finalize>>;
@@ -241,6 +255,7 @@ export function WorktreeExitDialog({
   }
 
   // ── Select handler ──
+  // 選択結果を処理する。
   function handleSelect(choice: WorktreeExitChoice) {
     if (choice === 'remove') {
       void doRemove();
@@ -250,6 +265,7 @@ export function WorktreeExitDialog({
   }
 
   // ── Render ──
+  // ── 描画 ──
 
   if (status === 'loading' || status === 'removing' || status === 'keeping') {
     const label =
@@ -267,8 +283,10 @@ export function WorktreeExitDialog({
   }
 
   // status === 'asking'
+  // 確認待ちの状態
 
   // Build subtitle
+  // 補足の見出しを組み立てる。
   const branchName = worktreeSettings.worktreeBranch ?? 'unknown';
   const hasUncommitted = changedFileCount > 0;
   const hasCommits = commitCount > 0;

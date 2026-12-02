@@ -153,6 +153,9 @@ describe('useVim hook', () => {
       vimInsertAtCursor: vi.fn(),
       vimAppendAtCursor: vi.fn().mockImplementation(() => {
         // Append moves cursor right (vim 'a' behavior - position after current char)
+        //
+        // 日本語
+        // 追記では Vim の 'a' と同様に、カーソルを右の文字直後に移動します。
         const [row, col] = cursorState.pos;
         // In vim, 'a' moves cursor to position after current character
         // This allows inserting at the end of the line
@@ -191,6 +194,9 @@ describe('useVim hook', () => {
       }),
       vimEscapeInsertMode: vi.fn().mockImplementation(() => {
         // Escape moves cursor left unless at beginning of line
+        //
+        // 日本語
+        // 行頭以外で Esc を押すと、カーソルは左へ移動します。
         const [row, col] = cursorState.pos;
         if (col > 0) {
           cursorState.pos = [row, col - 1];
@@ -219,6 +225,9 @@ describe('useVim hook', () => {
     mockHandleFinalSubmit = vi.fn();
     mockBuffer = createMockBuffer();
     // Reset mock context to default state
+    //
+    // 日本語
+    // モックのコンテキストを既定の状態へ戻します。
     mockVimContext.vimEnabled = true;
     mockVimContext.vimMode = 'NORMAL';
     mockVimContext.toggleVimEnabled.mockClear();
@@ -750,6 +759,9 @@ describe('useVim hook', () => {
   });
 
   // These tests are no longer applicable at the hook level
+  //
+  // 日本語
+  // これらのテストはフック単体では適用できなくなりました。
 
   describe('Command repeat system', () => {
     it('should repeat x command from current cursor position', () => {
@@ -872,7 +884,7 @@ describe('useVim hook', () => {
       expect(testBuffer.vimDeleteToEndOfLine).toHaveBeenCalledTimes(1);
 
       testBuffer.cursor = [0, 2];
-      vi.clearAllMocks(); // Clear all mocks instead of just one method
+      vi.clearAllMocks(); // Clear all mocks instead of just one method（1つのメソッドだけでなく、すべてのモックを消去します。）
 
       act(() => {
         result.current.handleInput(makeKey('.'));
@@ -1009,6 +1021,9 @@ describe('useVim hook', () => {
 
       it('should actually delete the complete word including trailing space', () => {
         // This test uses the real text-buffer reducer instead of mocks
+        //
+        // 日本語
+        // このテストでは実際の text-buffer リデューサーを使います。
         const initialState = {
           lines: ['hello world test'],
           cursorRow: 0,
@@ -1033,6 +1048,9 @@ describe('useVim hook', () => {
         });
 
         // Should delete "hello " (word + space), leaving "world test"
+        //
+        // 日本語
+        // 単語と空白の "hello " が削除され、"world test" が残るはずです。
         expect(result.lines).toEqual(['world test']);
         expect(result.cursorRow).toBe(0);
         expect(result.cursorCol).toBe(0);
@@ -1063,6 +1081,9 @@ describe('useVim hook', () => {
         });
 
         // Should delete "llo " (rest of word + space), leaving "he world test"
+        //
+        // 日本語
+        // 単語の残りと空白の "llo " が削除され、"he world test" が残るはずです。
         expect(result.lines).toEqual(['heworld test']);
         expect(result.cursorRow).toBe(0);
         expect(result.cursorCol).toBe(2);
@@ -1408,6 +1429,9 @@ describe('useVim hook', () => {
         const { result } = renderVimHook(testBuffer);
 
         // Press 'd' to enter pending delete state
+        //
+        // 日本語
+        // 'd' を押して削除操作の続きを待つ状態にします。
         act(() => {
           result.current.handleInput(makeKey('d'));
         });
@@ -1418,11 +1442,17 @@ describe('useVim hook', () => {
         });
 
         // Next 'd' should start a new pending state, not continue the previous one
+        //
+        // 日本語
+        // 次の 'd' では新たに続きの入力を待つはずです。前回の続きにはなりません。
         act(() => {
           result.current.handleInput(makeKey('d'));
         });
 
         // This should trigger dd (delete line), not an error
+        //
+        // 日本語
+        // エラーになることなく dd（行の削除）が実行されるはずです。
         act(() => {
           result.current.handleInput(makeKey('d'));
         });
@@ -1446,6 +1476,9 @@ describe('useVim hook', () => {
         exitInsertMode(result);
 
         // Next 'c' should start a new pending state
+        //
+        // 日本語
+        // 次の 'c' では新たに続きの入力を待つはずです。
         act(() => {
           result.current.handleInput(makeKey('c'));
         });
@@ -1466,17 +1499,26 @@ describe('useVim hook', () => {
         });
 
         // Press escape to clear pending state
+        //
+        // 日本語
+        // Esc を押して保留中の状態を解除します。
         act(() => {
           result.current.handleInput(makeKey('\u001b', 'escape'));
         });
 
         // Now 'w' should just move cursor, not delete
+        //
+        // 日本語
+        // この時点で 'w' はカーソルを移動するだけで、削除は行わないはずです。
         act(() => {
           result.current.handleInput(makeKey('w'));
         });
 
         expect(testBuffer.vimDeleteWordForward).not.toHaveBeenCalled();
         // w should move to next word after clearing pending state
+        //
+        // 日本語
+        // 保留状態を解除した後の w では、次の単語に移動するはずです。
         expect(testBuffer.vimMoveWordForward).toHaveBeenCalledWith(1);
       });
     });
@@ -1549,6 +1591,9 @@ describe('useVim hook', () => {
   });
 
   // Line operations (dd, cc) are tested in text-buffer.test.ts
+  //
+  // 日本語
+  // 行単位の操作（dd、cc）は text-buffer.test.ts で検証しています。
 
   describe('Reducer-based integration tests', () => {
     describe('de (delete word end)', () => {
@@ -1701,6 +1746,9 @@ describe('useVim hook', () => {
         });
 
         // Should delete "hello " (word + space), leaving "world test"
+        //
+        // 日本語
+        // 単語と空白の "hello " が削除され、"world test" が残るはずです。
         expect(result.lines).toEqual(['world test']);
         expect(result.cursorRow).toBe(0);
         expect(result.cursorCol).toBe(0);

@@ -75,6 +75,9 @@ final class JournalStoreRows {
     }
 
     /** The RESOURCE projection's row, shared by every reader of ma_resource so
+     *
+     * RESOURCE 射影が返す行。ma_resource のすべての読み取り側で共有し、コミット済み状態の判定に使う
+     * 列をそろえる。
      * the committed-state predicate sees the same columns everywhere. */
     static ResourceRow resourceRow(ResultSet result)
             throws SQLException {
@@ -131,7 +134,9 @@ final class JournalStoreRows {
         return source != null && jdbc.getDataSource() == source;
     }
 
-    /** The Session's creator actor id; empty when the row or its key is absent. */
+    /** The Session's creator actor id; empty when the row or its key is absent.
+     * Session の作成者のアクター ID。該当行またはそのキーが存在しなければ空になる。
+     */
     String creatorActor(String tenantId, String sessionId) {
         return jdbc.query("SELECT creator_actor_key FROM ma_session"
                         + " WHERE tenant_id = ? AND session_id = ?",
@@ -163,6 +168,10 @@ final class JournalStoreRows {
         // resident Session. Renewals update the activation row in place, so
         // without idx_ma_session_journal_tx_activation the lookup walked back
         // over every transaction the activation had committed.
+        // 常駐する Session ごとに、アクティベーションの更新が毎分 3 回この行を読み取る。
+        // 更新はアクティベーション行をその場で書き換えるため、idx_ma_session_journal_tx_activation
+        // がないと、そのアクティベーションがコミットしたすべてのトランザクションをさかのぼって検索してい
+        // た。
         var rows = jdbc.query("SELECT journal_revision, record_bytes, record_digest, byte_length, activation_lease_until,"
                         + " activation_renewal_seq FROM ma_session_journal_tx WHERE tenant_id = ? AND session_id = ?"
                         + " AND activation_epoch = ? AND is_activation_record = TRUE"
@@ -230,7 +239,9 @@ final class JournalStoreRows {
         };
     }
 
-    /** A committed resource of this transaction's Session, verified. */
+    /** A committed resource of this transaction's Session, verified.
+     * このトランザクションの Session に属し、コミット済みであることを検証したリソース。
+     */
     StoredResource storedResource(String tenantId,
             String workspaceId, String sessionId, String resourceId) {
         ResourceRow resource = findResource(tenantId, sessionId, resourceId);
@@ -239,6 +250,9 @@ final class JournalStoreRows {
             // moved, and requireResourceScope refused it as a foreign Session.
             // The raw key cannot find it; the same Session's resource id under a
             // foreign tenant is still a scope violation, not a missing body.
+            // 以前は識別用ハッシュで、後からテナント列が移された行まで見つかり、requireResourceScope が別
+            // Session のものとして拒否していた。生のキーではその行を検索できない。同じ Session のリソース
+            // ID が別テナントにある場合は、やはりスコープ違反であり、本体の欠落としては扱わない。
             Integer elsewhere = jdbc.queryForObject(
                     "SELECT COUNT(*) FROM ma_resource WHERE resource_id = ?"
                             + " AND session_id = ? AND tenant_id <> ?",
@@ -269,6 +283,10 @@ final class JournalStoreRows {
      * {@link ManagedSessionStoreModels#publishedConfigurationByteLimit} names
      * for its kind. Empty bytes stay legal only for the kinds whose publisher
      * may write them: instructions can be empty, every other one cannot.
+     *
+     * 行が、コミット後の終端状態 PUBLISHED にある設定または継承拡張のリソースで、
+     * publishedConfigurationByteLimit がその種別に定める範囲内かどうかを判定する。空のバイト列が有効
+     * なのは公開側が空を許す種別に限る。指示は空でもよいが、他の種別は空にできない。
      */
     static boolean settledPublishedConfiguration(ResourceRow resource) {
         Integer limit = ManagedSessionStoreModels
@@ -291,6 +309,12 @@ final class JournalStoreRows {
      * accept these kinds at PUBLISHED just as the reader and
      * {@link #verifyStoredResource} already do; the storage-kind integrity
      * rules there still apply (TOOL_PUBLICATION outcomes stay fail-closed).
+     *
+     * 実行中のバックグラウンドキャプチャーが公開したツール結果は、受け入れ時に昇格するまで
+     * PUBLISHED のままとなる。昇格にはキャプチャーの完了と VERIFIED が必要である。子実行のジャーナル
+     * はプロセスの実行中からマニフェストを参照するため、コミット時も読み取り側や
+     * verifyStoredResource と同じく、これらの種別を PUBLISHED の段階で受け入れる。ストレージ種別ごと
+     * の整合性規則は引き続き適用し、TOOL_PUBLICATION の結果は検証できなければ拒否する。
      */
     static boolean publishedToolResult(ResourceRow resource) {
         return "PUBLISHED".equals(resource.state())
@@ -305,6 +329,11 @@ final class JournalStoreRows {
         // requireLive below reads after the waits end. The tenant-wide CAS
         // row stays with explicit publication paths so ordinary writes never
         // queue on it (#13800).
+        // 通常の書き込みを直列化するのは自身の Session の行だけであり、ルート、ヘッドの順で取得する。
+        // これは廃止処理がテナントガードの内側で使う Session 単位の順序と同じである。
+        // どちらもロック読み取りなのでトランザクションの REPEATABLE READ スナップショットは固定されず、
+        // 後続の requireLive は待機が終わってから読み取る。テナント全体の CAS 行を使うのは明示的な公開
+        // 経路だけで、通常の書き込みはこの行で順番待ちしない（#13800）。
         ToolPublicationRetentionStore.lockSessionRoot(jdbc, tenantId, sessionId);
         return findHeadWithRootLocked(tenantId, sessionId);
     }
@@ -329,6 +358,7 @@ final class JournalStoreRows {
 
     HeadRow requireHeartbeatHead(String tenantId, String sessionId) {
         // Preserve the standalone ordinary heartbeat's head-only locking contract.
+        // 単独で実行する通常のハートビートでは、従来どおりヘッドだけをロックする。
         return requireHeadWithRootLocked(tenantId, sessionId);
     }
 
@@ -455,6 +485,9 @@ final class JournalStoreRows {
         // sessionId the byte validator admits can still overflow the column
         // budget. Refuse it at admission rather than at the resource-ref INSERT
         // every commit performs.
+        // JOURNAL の所有者参照はテナントと Session の組をパーセントエンコードする。バイト数の検証を通っ
+        // た sessionId でも列の上限を超え得る。コミットのたびに実行するリソース参照の INSERT
+        // まで待たず、受け入れ時に拒否する。
         try {
             ManagedIdentityRefs.ref(ManagedIdentityRefs.OWNER_REF_BYTES, tenantId, sessionId);
         } catch (IllegalArgumentException overflow) {
@@ -476,6 +509,8 @@ final class JournalStoreRows {
         // PAD SPACE collations fold trailing spaces, so two distinct stable ids
         // would compare equal; the boundary refuses them rather than relying on
         // the column to preserve exactness.
+        // PAD SPACE 照合順序では末尾の空白を区別せず、異なる二つの安定 ID が等しいと判定される。
+        // 列が厳密な一致を保つことに頼らず、境界でそのような ID を拒否する。
         if (value.endsWith(" ")) {
             throw invalid(label + " must not end with a space.");
         }
@@ -484,6 +519,9 @@ final class JournalStoreRows {
     /**
      * A stable id bounded by its column's VARCHAR width. MySQL counts code
      * points and H2 counts UTF-16 units, so the UTF-16 length bounds both.
+     *
+     * 列の VARCHAR 幅に収まる安定 ID。MySQL はコードポイント、H2 は UTF-16 コード単位を数えるため、
+     * UTF-16 で長さを制限すれば両方に収まる。
      */
     static void validateStableId(String value, String label, int maxChars) {
         validateStableId(value, label);
@@ -723,6 +761,8 @@ final class JournalStoreRows {
         // Take the root row exclusively first: ordinary writers lock it
         // without a tenant guard (#13800); keep that order before
         // initializing the session event stream.
+        // まずルート行を排他ロックする。通常の書き込み側はテナントガードを取らずにこの行をロックする
+        // （#13800）。Session のイベントストリームを初期化する前も同じ順序を守る。
         ToolPublicationRetentionStore.lockSessionRoot(jdbc, tenantId, sessionId);
         long now = epochMillis(databaseNow());
         jdbc.update(
@@ -735,6 +775,8 @@ final class JournalStoreRows {
 
     // Kept name: JdbcManagedSessionStore.commandKeyHash delegates here; the value is now the
     // canonical command reference, not a hash.
+    // JdbcManagedSessionStore.commandKeyHash が委譲するため名前を維持している。
+    // 現在の値は正規のコマンド参照であり、ハッシュではない。
     static String commandKeyHash(String operation,
             String commandId) {
         try {
@@ -757,6 +799,8 @@ final class JournalStoreRows {
 
     // Package-private: ToolPublicationStore's evidence reads answer a
     // damaged journal with the same fault the session store raises.
+    // パッケージ内から利用できる。ToolPublicationStore が証跡を読むときも、ジャーナルの破損に対し
+    // Session ストアと同じエラーを返す。
     static ManagedAgentException journalCorrupt() {
         return new ManagedAgentException(500,
                 ManagedSessionStoreModels.ERROR_JOURNAL_CORRUPT,
@@ -822,6 +866,10 @@ final class JournalStoreRows {
      * Converts the last activation.changed payload of a committed transaction, so the head row can
      * answer authorization reads without rescanning the journal. The payload was already parsed by
      * the extension record pass of this commit.
+     *
+     * コミット済みトランザクションの最後の activation.changed ペイロードを変換し、再びジャーナルを
+     * 走査せずにヘッド行から認可の問い合わせに応答できるようにする。このペイロードは同じコミットで
+     * 拡張レコードを処理した際に解析済みである。
      */
     static ActivationChange activationChange(JsonNode payload) {
         if (payload == null) {

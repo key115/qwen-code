@@ -331,9 +331,11 @@ describe('SettingsSchema', () => {
       const categories = new Set();
 
       // Collect categories from top-level settings
+      // 最上位の設定からカテゴリーを収集する。
       Object.values(getSettingsSchema()).forEach((definition) => {
         categories.add(definition.category);
         // Also collect from nested properties
+        // 入れ子のプロパティからも収集する。
         const defWithProps = definition as typeof definition & {
           properties?: Record<string, unknown>;
         };
@@ -361,6 +363,7 @@ describe('SettingsSchema', () => {
           const def = definition;
           if (def.type === 'boolean') {
             // Boolean settings can have boolean or undefined defaults (for optional settings)
+            // 真偽値の設定の既定値は、真偽値か、省略可能な設定では undefined にできる。
             expect(['boolean', 'undefined']).toContain(typeof def.default);
           }
           if (def.properties) {
@@ -374,6 +377,7 @@ describe('SettingsSchema', () => {
 
     it('should have showInDialog property configured', () => {
       // Check that user-facing settings are marked for dialog display
+      // 利用者向けの設定にはダイアログで表示する指定があることを調べる。
       expect(
         getSettingsSchema().ui.properties.showMemoryUsage.showInDialog,
       ).toBe(false);
@@ -401,6 +405,7 @@ describe('SettingsSchema', () => {
       );
 
       // Check that advanced settings are hidden from dialog
+      // 詳細設定がダイアログに表示されないことを調べる。
       expect(getSettingsSchema().security.properties.auth.showInDialog).toBe(
         false,
       );
@@ -410,22 +415,23 @@ describe('SettingsSchema', () => {
       expect(getSettingsSchema().mcpServers.showInDialog).toBe(false);
 
       // Check that some settings are appropriately hidden
-      expect(getSettingsSchema().ui.properties.theme.showInDialog).toBe(false); // Changed to false
+      // 非表示にすべき設定が意図どおり隠れていることを調べる。
+      expect(getSettingsSchema().ui.properties.theme.showInDialog).toBe(false); // Changed to false （false に変更）
       expect(getSettingsSchema().ui.properties.customThemes.showInDialog).toBe(
         false,
-      ); // Managed via theme editor
+      ); // Managed via theme editor （テーマエディターで管理する。）
       expect(
         getSettingsSchema().general.properties.fileCheckpointing.showInDialog,
-      ).toBe(false); // Experimental feature
+      ).toBe(false); // Experimental feature （試験的な機能。）
       expect(getSettingsSchema().ui.properties.accessibility.showInDialog).toBe(
         false,
-      ); // Changed to false
+      ); // Changed to false （false に変更）
       expect(
         getSettingsSchema().context.properties.fileFiltering.showInDialog,
-      ).toBe(false); // Changed to false
+      ).toBe(false); // Changed to false （false に変更）
       expect(
         getSettingsSchema().general.properties.preferredEditor.showInDialog,
-      ).toBe(false); // Changed to false
+      ).toBe(false); // Changed to false （false に変更）
       expect(
         getSettingsSchema().advanced.properties.autoConfigureMemory
           .showInDialog,
@@ -451,6 +457,7 @@ describe('SettingsSchema', () => {
 
     it('should infer Settings type correctly', () => {
       // This test ensures that the Settings type is properly inferred from the schema
+      // Settings 型がスキーマから正しく推論されるか確認するテスト。
       const settings: Settings = {
         ui: {
           theme: 'dark',
@@ -461,6 +468,7 @@ describe('SettingsSchema', () => {
       };
 
       // TypeScript should not complain about these properties
+      // これらのプロパティについて TypeScript がエラーを出さない想定。
       expect(settings.ui?.theme).toBe('dark');
       expect(settings.context?.loadMemoryFromIncludeDirectories).toBe(true);
     });
@@ -729,6 +737,8 @@ describe('SettingsSchema', () => {
 
     // A definition may be reachable only through another definition, so the
     // $defs bodies are walked too before anything is called unreferenced.
+    // 別の定義経由でしか参照されない定義もあるため、
+    // 未参照と判断する前に $defs の各本体もたどる。
     const visitJsonSchema = (jsonSchema: Record<string, unknown>) => {
       const ref = jsonSchema['ref'];
       if (typeof ref === 'string') {
@@ -762,6 +772,7 @@ describe('SettingsSchema', () => {
     Object.values(SETTINGS_SCHEMA_DEFINITIONS).forEach(visitJsonSchema);
 
     // Ensure definitions map doesn't accumulate stale entries.
+    // 定義の対応表に古い項目が蓄積しないようにする。
     Object.keys(SETTINGS_SCHEMA_DEFINITIONS).forEach((key) => {
       if (!referenced.has(key)) {
         throw new Error(

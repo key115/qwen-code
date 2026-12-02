@@ -3,7 +3,7 @@ package com.alibaba.qwen.code.daemon;
 import java.util.Map;
 import java.util.Objects;
 
-/** One durable Runtime execution observed while loading a Hosted Harness. */
+/** One durable Runtime execution observed while loading a Hosted Harness. （Hosted Harness の読み込み中に観測した、永続化された Runtime 実行 1 件。） */
 public final class HarnessRuntimeExecutionRecovery {
     private final String functionCallId;
     private final String toolName;

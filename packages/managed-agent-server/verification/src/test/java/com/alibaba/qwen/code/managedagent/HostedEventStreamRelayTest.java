@@ -18,6 +18,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 // TCP may split a request or a keepalive at any byte, or join pieces into
 // one read. Each send below goes out on its own, so the relay mostly reads
 // the pieces apart, and every assertion holds however the reads fall.
+// TCP はリクエストやキープアライブをどのバイトでも分割したり、複数の断片を一度の読み取りにまとめたり
+// する。以下では各送信を別々に行うため、通常リレーの読み取りも分かれるが、どの区切り方でも
+// アサーションは成り立つ。
 class HostedEventStreamRelayTest {
     @Test
     @Timeout(15)
@@ -30,6 +33,7 @@ class HostedEventStreamRelayTest {
             String harnessHost = "Host: 127.0.0.1:" + harness.getLocalPort();
 
             // A body that names the events route is a body, not a stream.
+            // 本体の中にイベントルートの名前があっても、それは本体であり、イベントストリームではない。
             String body = "GET /session/decoy/events HTTP/1.1\r\n";
             try (Socket client = connect(relay);
                     Socket upstream = harness.accept()) {
@@ -43,6 +47,7 @@ class HostedEventStreamRelayTest {
             }
 
             // The request line and the Host port each split mid-token.
+            // リクエスト行と Host のポート番号の両方を、トークンの途中で区切る。
             try (Socket client = connect(relay);
                     Socket upstream = harness.accept()) {
                 send(client, "GET /session/demo/");
@@ -78,6 +83,7 @@ class HostedEventStreamRelayTest {
                     + "Host: 127.0.0.1:" + relay.port() + "\r\n\r\n");
             receive(upstream, "\r\n\r\n");
             // One write, so both keepalives reach the relay in one read.
+            // キープアライブを二つまとめて一度に書き、リレーにも一度の読み取りで届くようにする。
             send(upstream, "HTTP/1.1 200 OK\r\n\r\n"
                     + ": keepalive\n\n: keepalive\n\n");
             receive(client, ": keepalive\n\n: keepalive\n\n");
@@ -124,6 +130,7 @@ class HostedEventStreamRelayTest {
         output.write(text.getBytes(StandardCharsets.ISO_8859_1));
         output.flush();
         // Long enough for the relay to read this piece on its own.
+        // リレーがこの断片を単独で読み取れるだけの時間を置く。
         Thread.sleep(100);
     }
 

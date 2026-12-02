@@ -104,6 +104,8 @@ export async function resolveStartupWorkspace(
       resourceRoot;
     // HeadlessSession owns a fresh resume read. Discovery must not retain its
     // admission lease or replay payload while that session is running.
+    // 再開情報は HeadlessSession が改めて読み込む。
+    // セッションの動作中、検出処理は利用許可のリースや再生用データを保持しない。
     if (isHeadlessMode(argv)) {
       value.resumeAttempt?.finish();
       return {

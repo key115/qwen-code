@@ -62,6 +62,7 @@ describe('TableRenderer', () => {
     const output = lastFrame();
     // Since terminalWidth is 80 and headers are long, they might be truncated.
     // We just check for some of the content.
+    // terminalWidth は 80 で見出しが長く、一部が切り詰められる可能性があるため、内容の一部だけを確認する。
     expect(output).toContain('Data 1.1');
     expect(output).toContain('Data 3.4');
     await expect(renderResult).toMatchSvgSnapshot();
@@ -162,6 +163,7 @@ describe('TableRenderer', () => {
   });
 
   // The snapshot looks weird but checked on VS Code terminal and it looks fine
+  // スナップショットは不自然に見えるが、VS Code の端末で正常に見えることを確認した。
   it('wraps columns with punctuation correctly', async () => {
     const headers = ['Punctuation 1', 'Punctuation 2', 'Punctuation 3'];
     const rows = [
@@ -202,6 +204,7 @@ describe('TableRenderer', () => {
     const { lastFrame, unmount } = renderResult;
     const output = lastFrame();
     // The output should NOT contain the literal '**'
+    // 出力には文字列「**」がそのまま残らないこと。
     expect(output).not.toContain('**Bold Header**');
     expect(output).toContain('Bold Header');
     await expect(renderResult).toMatchSvgSnapshot();
@@ -227,6 +230,7 @@ describe('TableRenderer', () => {
     const { lastFrame, unmount } = renderResult;
     const output = lastFrame();
     // Markers should be gone
+    // マーカーが消えていること。
     expect(output).not.toContain('**');
     expect(output).toContain('Very Long');
     await expect(renderResult).toMatchSvgSnapshot();
@@ -278,6 +282,7 @@ describe('TableRenderer', () => {
     expect(output).toContain('Active');
     expect(output).toContain('v2.4');
     // "J. Doe" might wrap due to column width constraints
+    // 列幅の制限により「J. Doe」が折り返されることがある。
     expect(output).toContain('J.');
     expect(output).toContain('Doe');
 

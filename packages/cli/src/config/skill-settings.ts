@@ -110,6 +110,10 @@ export function resolveSkillSettings(
  * toggle that appears to do nothing. `skillRestrictionNames` already returns
  * both spellings normalized and registry-first, so there is nothing to
  * re-normalize here and the registry-name entry wins a tie.
+ *
+ * 日本語
+ * 設定項目名で引けるマップから、スキルが制限された理由として画面に示す項目を探す。
+ * 制限はどちらの名前でもスキルに適用する。`name` は拡張機能の接頭辞を含むレジストリ上の識別子、`authoredName` はその接頭辞の導入前に設定項目に残っている可能性がある名前。一方だけを検索すると「制限なし」と誤って返し、すでに制限された行に原因を表示できなかったり、効かないトグルを表示したりする。`skillRestrictionNames` は両方を正規化し、レジストリ名を先に返す。ここで再度正規化する必要はなく、同条件ならレジストリ名の項目を優先する。
  */
 export function lookupSkillSetting<T>(
   entries: ReadonlyMap<string, T>,
@@ -131,6 +135,13 @@ export function lookupSkillDisablement(
   // mixed-spelling states. Among hard entries, one carrying lockedScope
   // names the scope the user has to edit, so it wins over an unlocked
   // hard entry either spelling holds.
+  //
+  // 日本語
+  // 強制ブロックは、どちらの名前に指定されていても既定のブロックより優先する。
+  // 単にレジストリ名から順に探索すると、名前の表記が混在する場合に
+  // 弱い方の項目を返してしまう。強制ブロックどうしでは、lockedScope があれば
+  // ユーザーが編集すべきスコープを示せるため、
+  // どちらの名前にあってもスコープ情報のない強制ブロックより優先する。
   let fallback: SkillDisablement | undefined;
   let hard: SkillDisablement | undefined;
   for (const name of skillRestrictionNames(skill)) {
@@ -168,6 +179,10 @@ export interface SkillToggleBlock {
  * settings and must answer with more than a label. Workspace entries join
  * the inputs only while the workspace is trusted — the merge drops it
  * otherwise, so an untrusted repo's stale entries disable nothing.
+ *
+ * 日本語
+ * ワークスペースのトグルでスキルの状態を変更できるか判定し、できない場合は制限している項目を示す。
+ * レジストリ上の識別子は拡張機能の接頭辞を含むが、接頭辞が導入される前の項目は定義時の名前を使う。この両方を確認しないと、ロック中のスキルにトグルを表示したり、設定への書き込み側で実際には禁止された有効化を成功と扱ったりする。トグルで取り消せない項目は、上位スコープと同じように行をロックする。無条件の無効化はどちらの名前でも有効で、`defaultDisabled` と全く同じ名前の `enabled` 項目だけが解決時にその既定の無効化を取り消す。`lockedIn` はピッカーの行に制限の理由を出し、`blockIn` は設定を永続化する側がラベル以上の情報を返せるよう、同じ判定を構造化して返す。ワークスペースの項目は信頼されているときだけ入力に加える。信頼されていなければマージ時に除かれるため、そのリポジトリの古い項目では何も無効にならない。
  */
 export function buildHigherDisabled(settings: LoadedSettings): {
   lockedIn: (skill: { name: string; authoredName?: string }) => string | null;
@@ -179,6 +194,11 @@ export function buildHigherDisabled(settings: LoadedSettings): {
   // Inserted lowest-precedence first so the highest scope that names an
   // entry wins. SystemDefaults < User < Workspace < System matches the
   // merge order in `settings.ts`.
+  //
+  // 日本語
+  // 優先度の低いスコープから追加し、項目を指定する最上位のスコープを優先する。
+  // SystemDefaults、User、Workspace、System の順で、
+  // `settings.ts` のマージ順に合わせる。
   const scopeOfEntry = new Map<string, SkillToggleBlock['scope']>();
   for (const [scope, label] of [
     [SettingScope.SystemDefaults, 'SystemDefaults'],
@@ -238,6 +258,10 @@ export function buildHigherDisabled(settings: LoadedSettings): {
     const spellings = skillRestrictionNames(skill);
     // A higher-scope hard entry wins the blame before any nearer one:
     // deleting the workspace file's copy cannot unlock while it stands.
+    //
+    // 日本語
+    // 上位スコープの強制ブロックが身近なスコープより優先して理由になる。
+    // 上位の項目が残る限り、ワークスペースの項目を削除しても解除できない。
     for (const spelling of spellings) {
       const scope = scopeOfEntry.get(spelling);
       if (scope) {
@@ -248,6 +272,9 @@ export function buildHigherDisabled(settings: LoadedSettings): {
       const hard = hardEntries.get(spelling);
       if (hard) {
         // The toggle removes an exact-spelling workspace entry itself.
+        //
+        // 日本語
+        // トグルがワークスペースから直接取り除くのは、名前が完全に一致する項目。
         if (spelling === registry && workspaceDisabled.has(spelling)) {
           continue;
         }
@@ -262,6 +289,10 @@ export function buildHigherDisabled(settings: LoadedSettings): {
       if (def) {
         // A grant identical to the entry cancels it at resolve time — the
         // persisted qualified one, or any identical-spelling bare one.
+        //
+        // 日本語
+        // 許可項目の名前が制限項目と一致すれば、解決時に制限を取り消す。
+        // 保存済みの修飾名でも、同一表記の修飾なしの名前でもよい。
         if (spelling === registry || enabledEntries.has(spelling)) continue;
         return {
           reason: 'default',
@@ -280,6 +311,10 @@ export function buildHigherDisabled(settings: LoadedSettings): {
       if (!block) return null;
       // A higher-scope hard block labels as the scope alone: the entry
       // name adds nothing the user can act on in another file's list.
+      //
+      // 日本語
+      // 上位スコープの強制ブロックでは、理由のラベルにスコープ名だけを表示する。
+      // 別ファイルの一覧にある項目名を表示しても、ユーザーがここで取れる操作は増えない。
       if (block.reason === 'hard' && block.scope !== 'Workspace') {
         return block.scope;
       }
@@ -379,6 +414,10 @@ export interface WorkspaceSkillListUpdates {
  * The seed lists are the workspace's current entries. Orphaned entries and
  * declarations duplicated at a higher scope are preserved verbatim: only the
  * toggled, currently-loaded skills passed in `toggles` mutate the lists.
+ *
+ * 日本語
+ * 一連のトグル操作の後、スキルピッカーがワークスペースへ保存する `skills.disabled` と `skills.enabled` の一覧を作る。
+ * ワークスペースの現在の項目を初期値にする。対応するスキルがない項目や上位スコープと重複する宣言はそのまま保持する。`toggles` に含まれ、現在読み込まれているスキルだけを一覧上で変更する。
  */
 export function computeWorkspaceSkillListUpdates(
   workspaceDisabled: readonly string[],

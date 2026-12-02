@@ -29,6 +29,7 @@ public class RequestPermissionResponse extends Response<RequestPermissionRespons
         }
 
         // Getters and setters
+        // ゲッターとセッター
         public RequestPermissionOutcome getOutcome() {
             return outcome;
         }

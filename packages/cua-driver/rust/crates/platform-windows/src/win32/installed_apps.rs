@@ -13,6 +13,20 @@
 //!    callers can hand it to `launch_app`; `{AppId}` falls back to `App`
 //!    when the package manifest does not surface a specific
 //!    Application.Id.
+//!
+//! Windows のインストール済みアプリを列挙する。
+//!
+//! 次の2種類の情報を使う。
+//!
+//! 1. **スタートメニューのショートカット**。`[CSIDL_COMMON_PROGRAMS]\`
+//! と `[CSIDL_PROGRAMS]\` を再帰的に走査し、各 `.lnk` を
+//! `IShellLinkW::GetPath` で解決して、対象の `.exe` ごとに1件返す。
+//!
+//! 2. **UWP などのパッケージアプリ**。WinRT の
+//! `PackageManager::FindPackagesByUserSecurityIdWithPackageTypes("", Main)` で、
+//! 現在のユーザーにインストールされたすべての `Main` パッケージを調べる。`launch_app` に
+//! 渡せる起動トークン `shell:appsFolder\{PackageFamilyName}!{AppId}` を組み立てる。
+//! マニフェストに個別の Application.Id がなければ、`{AppId}` には `App` を使う。
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -28,16 +42,27 @@ use windows::Win32::System::Com::{
 use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
 
 /// Parsed metadata for an installed Windows application.
+///
+/// インストール済み Windows アプリについて読み取ったメタデータ。
 #[derive(Debug, Clone)]
 pub struct InstalledApp {
     /// Display name. For Start-Menu apps: the `.lnk` basename (sans extension).
     /// For UWP apps: the package `DisplayName` from the manifest, falling back
     /// to the package family name when not surfaced.
+    ///
+    /// 表示名。スタートメニューのアプリでは `.lnk` の拡張子を
+    /// 除いた名前、UWP アプリではマニフェストの `DisplayName` を使う。
+    /// マニフェストから取得できなければパッケージファミリ名を使う。
     pub name: String,
     /// Stable identifier. For Start-Menu apps: the resolved `.exe` path.
     /// For UWP apps: the package family name (e.g. `Microsoft.WindowsCalculator_8wekyb3d8bbwe`).
+    ///
+    /// 安定した識別子。スタートメニューのアプリでは解決済みの `.exe` のパス、UWP アプリでは
+    /// パッケージファミリ名（例 `Microsoft.WindowsCalculator_8wekyb3d8bbwe`）。
     pub bundle_id: String,
     /// `"desktop"` for `.lnk`-backed apps, `"uwp"` for packaged apps.
+    ///
+    /// `.lnk` から得たアプリには `"desktop"`、パッケージアプリには `"uwp"` を設定する。
     pub kind: String,
     /// What `launch_app(path=...)` would consume.
     ///   - Desktop: absolute `.exe` path, plus any commandline arguments the
@@ -47,9 +72,19 @@ pub struct InstalledApp {
     ///   - UWP: `shell:appsFolder\{PackageFamilyName}!{AppId}` — `{AppId}`
     ///     falls back to `App` when the package manifest doesn't surface a
     ///     specific `Application.Id`.
+    ///
+    /// `launch_app(path=...)` にそのまま渡せる値。
+    /// - デスクトップアプリでは `.exe` の絶対パスに、元の `.lnk` にあるコマンドライン引数を
+    /// 続ける（例 `"C:\\Path\\chrome.exe" --profile-directory="Profile 2"`）。
+    /// 実行ファイルのパスに空白を含む場合は引用符で囲む。
+    /// - UWP では `shell:appsFolder\{PackageFamilyName}!{AppId}`。マニフェストに
+    /// 明示的な `Application.Id` がなければ、`{AppId}` には `App` を使う。
     pub launch_path: String,
     /// RFC3339 mtime of the launcher (`.lnk` for desktop, package install
     /// path for UWP), when readable; `None` otherwise.
+    ///
+    /// ランチャーの最終更新時刻を RFC3339 形式で返す。デスクトップアプリでは `.lnk`、
+    /// UWP ではパッケージのインストール先から取得する。読み取れない場合は `None`。
     pub last_used: Option<String>,
 }
 
@@ -57,6 +92,11 @@ pub struct InstalledApp {
 ///
 /// Errors from either source are swallowed — the goal is best-effort
 /// enumeration, not a guaranteed-complete catalog.
+///
+/// スタートメニューのショートカットと UWP パッケージを1つの一覧にまとめる。
+///
+/// 取得できる範囲の列挙を目的にしているため、いずれの情報源の
+/// エラーも無視する。一覧が完全であることは保証しない。
 pub fn list_installed_apps() -> Vec<InstalledApp> {
     let mut out = Vec::new();
     let t0 = std::time::Instant::now();
@@ -70,6 +110,8 @@ pub fn list_installed_apps() -> Vec<InstalledApp> {
 
     // Dedupe by (kind, bundle_id) — Start Menu may list both a per-user and a
     // machine-wide shortcut for the same .exe target.
+    // 同じ .exe にシステム共通とユーザー別のショートカットが
+    // 存在する場合があるため、(kind, bundle_id) の組で重複を除く。
     let mut seen = std::collections::HashSet::new();
     out.retain(|a| seen.insert((a.kind.clone(), a.bundle_id.clone())));
     out.sort_by(app_sort_key);
@@ -80,6 +122,8 @@ fn app_sort_key(a: &InstalledApp, b: &InstalledApp) -> std::cmp::Ordering {
     // Keep recently-used apps near the top when we can infer usage recency.
     // Interface-Agent's Windows adapter sorts by LastAccessTime; mirror that
     // behavior here, with deterministic name-based fallback.
+    // 使用時期を推定できる場合は最近使ったアプリを上位にする。Interface-Agent の Windows
+    // アダプターの LastAccessTime 順に合わせ、判定できない場合は名前による一定の順序を使う。
     match (a.last_used.as_deref(), b.last_used.as_deref()) {
         (Some(ax), Some(bx)) => bx
             .cmp(ax)
@@ -91,6 +135,7 @@ fn app_sort_key(a: &InstalledApp, b: &InstalledApp) -> std::cmp::Ordering {
 }
 
 // ── Start Menu (.lnk) scan ───────────────────────────────────────────────────
+// ── スタートメニューの .lnk を検索 ──
 
 fn scan_start_menu() -> Vec<InstalledApp> {
     let mut out = Vec::new();
@@ -98,6 +143,9 @@ fn scan_start_menu() -> Vec<InstalledApp> {
     // COM init for IShellLinkW. Best-effort — if Apartment-threaded init
     // fails (already-initialized as MTA on this thread), the calls below
     // still succeed because IShellLinkW is registered for both apartments.
+    // IShellLinkW 用に COM を初期化する。このスレッドが MTA として初期化済みで
+    // アパートメントスレッド方式の初期化に失敗しても、IShellLinkW は
+    // 両方のアパートメントで登録されているので以下の呼び出しは成功する。
     let init = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
     for root in roots {
         let _ = walk_for_lnks(&root, &mut out);
@@ -112,12 +160,14 @@ fn start_menu_roots() -> Vec<PathBuf> {
     let mut out = Vec::new();
     if let Ok(p) = std::env::var("ProgramData") {
         // CSIDL_COMMON_PROGRAMS — machine-wide Start Menu.
+        // CSIDL_COMMON_PROGRAMS はコンピューター全体のスタートメニュー。
         out.push(PathBuf::from(format!(
             "{p}\\Microsoft\\Windows\\Start Menu\\Programs"
         )));
     }
     if let Ok(p) = std::env::var("APPDATA") {
         // CSIDL_PROGRAMS — per-user Start Menu.
+        // CSIDL_PROGRAMS はユーザー別のスタートメニュー。
         out.push(PathBuf::from(format!(
             "{p}\\Microsoft\\Windows\\Start Menu\\Programs"
         )));
@@ -157,6 +207,15 @@ fn walk_for_lnks(dir: &Path, sink: &mut Vec<InstalledApp>) -> std::io::Result<()
 /// per-workspace VS Code shortcuts), so dropping the args would break
 /// `launch_app(path=...)` round-trips. The `bundle_id` stays as the exe
 /// path alone so the by-basename merge logic in list_apps still works.
+///
+/// IShellLinkW で `.lnk` のリンク先を求める。対象が `.exe` では
+/// ない場合や解決に失敗した場合は `None` を返す。
+///
+/// `launch_path` は解決した実行ファイルのパスに、`IShellLinkW::GetArguments` で
+/// 取得した引数があれば続けたコマンドライン全体。Chrome のプロファイル別ランチャーや
+/// ワークスペース別の VS Code ショートカットのように、引数が動作を決めるものがある。
+/// 引数を捨てると `launch_app(path=...)` で元のとおりに起動できない。一方、`bundle_id` は
+/// 実行ファイルのパスだけにして、list_apps でファイル名による統合を維持する。
 fn resolve_lnk(lnk_path: &Path) -> Option<InstalledApp> {
     let (target, args) = unsafe { read_lnk_target(lnk_path) }.ok()?;
     if !target.to_ascii_lowercase().ends_with(".exe") {
@@ -183,6 +242,9 @@ fn resolve_lnk(lnk_path: &Path) -> Option<InstalledApp> {
         // Quote the exe path if it contains whitespace so a shell-style
         // parse round-trips correctly. Arguments are passed through as
         // received from the shortcut — Windows preserves their own quoting.
+        // 実行ファイルのパスに空白があれば引用符で囲み、シェル形式で
+        // 再解析しても同じパスになるようにする。引数の引用符は Windows が
+        // 保存しているので、ショートカットから取得したとおりに渡す。
         let exe_token = if target.contains(' ') {
             format!("\"{target}\"")
         } else {
@@ -203,6 +265,10 @@ fn resolve_lnk(lnk_path: &Path) -> Option<InstalledApp> {
 /// COM-call into IShellLinkW / IPersistFile to read the target `.exe` path and
 /// any commandline arguments encoded in the shortcut. Returns `(target, args)`
 /// — `args` is the empty string when the shortcut carries no arguments.
+///
+/// COM の IShellLinkW と IPersistFile を呼び、対象の `.exe` のパスと
+/// 記録済みのコマンドライン引数を読み取る。返す値は `(target, args)`。
+/// ショートカットに引数がなければ `args` は空文字列。
 unsafe fn read_lnk_target(lnk_path: &Path) -> windows::core::Result<(String, String)> {
     let shell_link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
     let persist: IPersistFile = shell_link.cast()?;
@@ -215,9 +281,13 @@ unsafe fn read_lnk_target(lnk_path: &Path) -> windows::core::Result<(String, Str
 
     // INFOTIPSIZE (1024) is the documented upper bound for the LNK
     // arguments field; allocate one extra slot for the NUL terminator.
+    // LNK の引数フィールドの仕様上の上限は INFOTIPSIZE
+    // （1024）。終端の NUL のためにもう1要素確保する。
     let mut args_buf = vec![0u16; 1025];
     // GetArguments succeeds with an empty string when no args are set —
     // we don't need to special-case that case.
+    // 引数が設定されていないと GetArguments は空文字列を
+    // 返して成功するので、特別な処理は要らない。
     let args_res = shell_link.GetArguments(&mut args_buf);
     let args = if args_res.is_ok() {
         decode_wstr(&args_buf)
@@ -240,6 +310,7 @@ fn decode_wstr(buf: &[u16]) -> String {
 }
 
 // ── UWP / packaged-app enumeration via WinRT PackageManager ──────────────────
+// ── WinRT PackageManager による UWP・パッケージアプリの列挙 ──
 
 const UWP_SCAN_TIMEOUT: Duration = Duration::from_secs(4);
 const UWP_SCAN_RECOVERY_COOLDOWN: Duration = Duration::from_secs(30);
@@ -258,6 +329,13 @@ enum UwpScanDeadlineError {
 /// retries fail fast instead of accumulating one blocked thread per
 /// `list_apps` call. Once a late worker returns, a short cooldown prevents a
 /// hot retry loop against a broken package repository or token context.
+///
+/// 任意で実行する WinRT パッケージ検索の同時実行数を、プロセス全体で制限する。
+///
+/// PackageManager の呼び出しは WinRT に入ると安全にキャンセルできない。タイムアウトした
+/// ワーカーも実際に戻るまで実行枠を保持し、後続要求は直ちに失敗するため、
+/// `list_apps` を呼ぶたびに待機スレッドが増えることはない。遅れて返った後も少し
+/// 待ち、パッケージリポジトリやトークンの状態に問題がある場合の連続再試行を防ぐ。
 struct UwpScanSingleFlight {
     in_flight: AtomicBool,
     cooldown_until_ms: AtomicU64,
@@ -320,6 +398,9 @@ impl UwpScanSingleFlight {
                 // `recv_timeout` expiring and observing `timed_out`; recording
                 // it on the caller side ensures that race cannot immediately
                 // launch another package query.
+                // ワーカー側のガードに加えて、ここでも再試行の待機時間を設定する。
+                // `recv_timeout` が期限切れになってからワーカーが `timed_out` を見るまでの
+                // わずかな間に戻る場合でも、呼び出し側で記録することで次の検索をすぐに開始しない。
                 self.cooldown_until_ms.store(
                     uwp_scan_now_ms().saturating_add(self.cooldown_ms),
                     Ordering::Release,
@@ -395,6 +476,8 @@ fn scan_uwp_packages() -> Vec<InstalledApp> {
 fn scan_uwp_packages_unbounded() -> Vec<InstalledApp> {
     // Wrapped in catch_unwind because the WinRT activation path can panic on
     // very old Windows builds (pre-1809) that lack PackageManager altogether.
+    // PackageManager 自体のない古い Windows（1809 より前）では WinRT の
+    // 起動処理がパニックになる場合があるため、catch_unwind で囲む。
     let result = std::panic::catch_unwind(|| -> windows::core::Result<Vec<InstalledApp>> {
         use windows::ApplicationModel::Package;
         use windows::Management::Deployment::{PackageManager, PackageTypes};
@@ -404,6 +487,10 @@ fn scan_uwp_packages_unbounded() -> Vec<InstalledApp> {
         // require privileges a normal per-user daemon does not have. Microsoft
         // documents an empty SID here as the current user, which matches both
         // list_apps semantics and Get-AppxPackage's default scope.
+        // ユーザーを指定しないオーバーロードはコンピューター全体のパッケージリポジトリを
+        // 調べるため、通常のユーザー単位デーモンが持たない権限を必要とする場合
+        // がある。Microsoft の仕様ではここに空の SID を渡すと現在のユーザーに
+        // なり、list_apps の意味と Get-AppxPackage の既定の対象範囲に一致する。
         let packages = pm.FindPackagesByUserSecurityIdWithPackageTypes(
             &windows::core::HSTRING::new(),
             PackageTypes::Main,
@@ -413,6 +500,8 @@ fn scan_uwp_packages_unbounded() -> Vec<InstalledApp> {
         for pkg in packages {
             // `pkg: Package` — annotate locally to satisfy the type
             // inference paths through `id.FamilyName()` and friends.
+            // `pkg: Package` を明示して、`id.FamilyName()` などの
+            // 呼び出しで型推論が成立するようにする。
             let pkg: Package = pkg;
             let id = match pkg.Id() {
                 Ok(v) => v,
@@ -432,6 +521,10 @@ fn scan_uwp_packages_unbounded() -> Vec<InstalledApp> {
             // to hang in Session 0 on some Win11 SKUs. Skipping for now;
             // the opaque-family-name filter below catches most of the
             // noise these would have contributed.
+            // Visual C++ ランタイム、.NET の共有アセンブリ、言語パックなどのフレームワークは、
+            // 本来 `pkg.IsFramework()` で絞り込みたい。しかし Windows 11 の一部の
+            // エディションでは、セッション 0 でこの WinRT 呼び出しが停止する事例がある。
+            // 今は呼ばず、下の判別しにくいファミリ名を除く処理で、大半の不要な項目を除外する。
 
             let raw_display = pkg.DisplayName().ok().map(|h| h.to_string());
             let display = normalize_uwp_display_name(raw_display, &pkg, &family_name);
@@ -443,6 +536,11 @@ fn scan_uwp_packages_unbounded() -> Vec<InstalledApp> {
             // list_apps and are typically unactivatable system pieces
             // the agent should never invoke. Real user-facing apps
             // almost always have a meaningful DisplayName.
+            // 表示名がそのままファミリ名になったパッケージを除く。たとえばマニフェストに
+            // `<Properties><DisplayName>` を持たない内部システムコンポーネントは
+            // `1527c705-839a-4832-...!App` のような名前になる。list_apps の一覧で判別し
+            // にくく、通常は起動できないため、エージェントが実行すべき項目ではない。
+            // 実際にユーザーが使うアプリにはほとんどの場合、意味のある DisplayName がある。
             if display == family_name && looks_like_opaque_system_family(&family_name) {
                 continue;
             }
@@ -450,6 +548,9 @@ fn scan_uwp_packages_unbounded() -> Vec<InstalledApp> {
             // Resolve manifest Application.Id when available so launch_path
             // works for multi-entry packages too; fallback to "App" for
             // compatibility with single-entry packages.
+            // マニフェストに Application.Id があれば使い、エントリーを
+            // 複数持つパッケージでも launch_path から起動できるようにする。
+            // なければ従来の単一エントリーのパッケージとの互換性のため「App」を使う。
             let app_id = read_uwp_application_id(&pkg).unwrap_or_else(|| "App".to_owned());
             let launch_path = format!("shell:appsFolder\\{family_name}!{app_id}");
             let last_used = read_install_mtime(&pkg);
@@ -478,6 +579,14 @@ fn scan_uwp_packages_unbounded() -> Vec<InstalledApp> {
             // truly empty package set. Surfacing this in tracing lets users
             // and triage agents (#1636) diagnose without an extra Win32 round-
             // trip. Set RUST_LOG=installed_apps=warn to see the message.
+            // #1636。scan_uwp_packages が 0 件なら警告を記録する。
+            // list_apps に電卓が現れない場合、単に空の結果を返さず、原因を
+            // 調べる手掛かりをすぐに示す。Windows では一度でも対話ログオンしたユーザーには
+            // 通常 Microsoft.WindowsCalculator など OS 同梱の UWP アプリが登録されている。
+            // 0 件の場合はパッケージが本当に空なのではなく、一時的な COM の障害やロケールの
+            // 問題などで PackageManager.FindPackagesByUserSecurityIdWithPackageTypes が明示的なエラーを
+            // 返さず失敗した可能性が高い。tracing に記録すればユーザーや調査担当者は Win32 を余分に
+            // 呼ばずに調査できる（#1636）。メッセージは RUST_LOG=installed_apps=warn で表示できる。
             if v.is_empty() {
                 tracing::warn!(
                     target: "installed_apps",
@@ -502,6 +611,8 @@ fn scan_uwp_packages_unbounded() -> Vec<InstalledApp> {
 }
 
 /// Best-effort parse of AppxManifest.xml to extract the first Application Id.
+///
+/// AppxManifest.xml を可能な範囲で解析し、最初の Application の Id を取り出す。
 fn read_uwp_application_id(pkg: &windows::ApplicationModel::Package) -> Option<String> {
     let base = pkg.InstalledPath().ok()?.to_string();
     if base.is_empty() {
@@ -511,6 +622,7 @@ fn read_uwp_application_id(pkg: &windows::ApplicationModel::Package) -> Option<S
     let xml = std::fs::read_to_string(manifest).ok()?;
 
     // Look for the first <Application ... Id="..."> start tag.
+    // Id 属性を持つ最初の Application 開始タグを探す。
     let app_pos = xml.find("<Application")?;
     let tail = &xml[app_pos..];
     let tag_end = tail.find('>')?;
@@ -545,6 +657,9 @@ fn normalize_uwp_display_name(
     // Many packaged apps expose an unresolved "ms-resource:" token via
     // Package.DisplayName(). When that happens, prefer manifest
     // Properties/DisplayName if it is a concrete user-facing string.
+    // パッケージアプリの Package.DisplayName() は未解決の「ms-resource:」トークンを
+    // 返すことがある。その場合、マニフェストの Properties/DisplayName が
+    // ユーザー向けの実際の文字列なら、そちらを優先する。
     if trimmed.starts_with("ms-resource:") {
         if let Some(manifest_name) = read_uwp_manifest_display_name(pkg) {
             return manifest_name;
@@ -563,18 +678,29 @@ fn normalize_uwp_display_name(
 /// `normalize_uwp_display_name`'s fallbacks to the family name itself.
 /// Reporting that in `list_apps` is just noise — agents can't usefully
 /// launch them and they crowd out actual installed apps.
+///
+/// UWP のファミリ名がユーザー向けアプリではなく内部コンポーネントを示す場合に真。GUID で
+/// 始まるパッケージ（`{8-4-4-4-12}_pubid`）か、`Windows.Internal` で始まる名前が該当する。
+///
+/// `CredentialDialogHost`、`CloudExperienceHost`、言語対応の内部部品などでは、意味の
+/// ある `DisplayName` や `Properties/DisplayName` がないことが多い。`normalize_uwp_display_name` の
+/// 代替値を順にたどってもファミリ名だけが残る。`list_apps` に出してもエージェントが
+/// 実用的に起動できず、本当にインストールされているアプリを見つけにくくする。
 fn looks_like_opaque_system_family(family_name: &str) -> bool {
     // Strip the publisher suffix (`_pubid`) before testing the
     // package-name half — that's where the GUID lives.
+    // 発行者の接尾辞 `_pubid` を先に除き、GUID が現れるパッケージ名の部分を調べる。
     let pkg_name = family_name.split('_').next().unwrap_or(family_name);
 
     // `Windows.Internal.*` is Microsoft's own conventional namespace
     // for internal-only packages.
+    // `Windows.Internal.*` は Microsoft が内部限定のパッケージに使う名前空間。
     if pkg_name.starts_with("Windows.Internal") {
         return true;
     }
 
     // GUID pattern: 8-4-4-4-12 hex with `-` separators.
+    // GUID は `-` で区切った 8-4-4-4-12 桁の16進数の並び。
     let mut parts = pkg_name.splitn(5, '-');
     let segs = [
         parts.next().unwrap_or(""),
@@ -592,6 +718,8 @@ fn looks_like_opaque_system_family(family_name: &str) -> bool {
 }
 
 /// Best-effort parse of AppxManifest.xml to extract `<Properties><DisplayName>`.
+///
+/// AppxManifest.xml を可能な範囲で解析し、`<Properties><DisplayName>` を取り出す。
 fn read_uwp_manifest_display_name(pkg: &windows::ApplicationModel::Package) -> Option<String> {
     let base = pkg.InstalledPath().ok()?.to_string();
     if base.is_empty() {
@@ -611,6 +739,8 @@ fn read_uwp_manifest_display_name(pkg: &windows::ApplicationModel::Package) -> O
     }
 }
 /// Resolve a UWP package's install-path mtime to an RFC3339 string.
+///
+/// UWP パッケージのインストール先の最終更新時刻を RFC3339 形式の文字列にする。
 fn read_install_mtime(pkg: &windows::ApplicationModel::Package) -> Option<String> {
     let path_hstring = pkg.InstalledPath().ok()?;
     let path = path_hstring.to_string();
@@ -624,8 +754,11 @@ fn read_install_mtime(pkg: &windows::ApplicationModel::Package) -> Option<String
 }
 
 // ── Date helper ──────────────────────────────────────────────────────────────
+// ── 日付の補助関数 ──
 
 /// Format Unix epoch seconds as `YYYY-MM-DDTHH:MM:SSZ` (UTC).
+///
+/// Unix エポックからの秒数を UTC の `YYYY-MM-DDTHH:MM:SSZ` 形式に変換する。
 fn unix_secs_to_rfc3339(secs: i64) -> String {
     let days = secs.div_euclid(86_400);
     let seconds_of_day = secs.rem_euclid(86_400);
@@ -780,6 +913,9 @@ mod tests {
         // Both real-world examples seen on a stock Win11 image where
         // Package.DisplayName resolved to an unresolved ms-resource:
         // token and AppxManifest.xml didn't have a Properties/DisplayName.
+        // どちらも標準構成の Windows 11 イメージで実際に観測した例。
+        // Package.DisplayName は未解決の ms-resource: トークンとなり、
+        // AppxManifest.xml に Properties/DisplayName もなかった。
         assert!(looks_like_opaque_system_family(
             "1527c705-839a-4832-9118-54d4Bd6a0c89_cw5n1h2txyewy"
         ));
@@ -803,6 +939,8 @@ mod tests {
         // Familiar packaged apps must NOT be filtered out — their family
         // names don't look like GUIDs and don't start with the internal
         // prefix.
+        // よく使われるパッケージアプリは除外してはならない。これらの
+        // ファミリ名は GUID のような形ではなく、内部用の接頭辞でも始まらない。
         assert!(!looks_like_opaque_system_family(
             "Microsoft.WindowsNotepad_8wekyb3d8bbwe"
         ));
@@ -821,6 +959,8 @@ mod tests {
     fn opaque_system_family_handles_missing_publisher_suffix() {
         // No underscore = no publisher half. Still examine the whole
         // string for the GUID / internal-namespace shape.
+        // アンダースコアがなければ発行者の部分もない。その場合も
+        // 文字列全体を調べ、GUID や内部の名前空間に当たるかを判定する。
         assert!(looks_like_opaque_system_family(
             "1527c705-839a-4832-9118-54d4Bd6a0c89"
         ));

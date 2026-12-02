@@ -24,6 +24,10 @@ import { parseSlashCommand } from '../../utils/commands.js';
 // on the next read/write/edit, and trust-change events trigger
 // MemoryContextManager.refresh() internally. Auto-memory MEMORY.md is
 // fork-maintained — there is no human-edited state for reload to surface.
+// /memory reload は廃止された。
+// AGENTS.md の変更はターンごとに添付の SHA-1 の差分で検出する。
+// 新規の AGENTS.md は次の読み取り・書き込み・編集時に検出し、信頼状態が変われば内部で MemoryContextManager.refresh() が呼ばれる。
+// 自動メモリの MEMORY.md はフォーク側で管理しており、再読み込みで取り込むユーザー編集はない。
 
 const manageCommand: SlashCommand = {
   name: 'manage',
@@ -47,6 +51,7 @@ const manageCommand: SlashCommand = {
     }
 
     // One independently enabled root or both USER + PROJECT roots.
+    // 個別に有効化したルート１つ、または USER と PROJECT の両ルート。
     const roots = await Promise.all(
       getScopedAutoMemoryDirs(config).map(async ({ scope, dir }) => ({
         scope,
@@ -83,6 +88,7 @@ export const memoryCommand: SlashCommand = {
     }
 
     // Default action: open the interactive Memory Overview dialog.
+    // 既定では対話型のメモリ概要ダイアログを開く。
     const config = context.services.agentContext?.config;
     if (!config) return;
 

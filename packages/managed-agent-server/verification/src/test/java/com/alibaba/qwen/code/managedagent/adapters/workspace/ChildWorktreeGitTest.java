@@ -36,6 +36,10 @@ import static org.mockito.Mockito.mockStatic;
  * The physical steps of a child Workspace against real repositories (#13753 I1,
  * docs/design/2026-10-09-managed-child-workspace.md). Every assertion reads the disk through a
  * separate plain Git, never through the runner under test.
+ *
+ * 実際のリポジトリ上で子ワークスペースの物理的な操作を検証する（#13753 I1、
+ * docs/design/2026-10-09-managed-child-workspace.md）。各アサーションではテスト対象のランナーを
+ * 使わず、独立した通常の Git でディスクから読む。
  */
 @DisabledOnOs(
         value = OS.WINDOWS,
@@ -60,6 +64,10 @@ public class ChildWorktreeGitTest {
      * when the host has no Git 2.40. A runner refusing a Git the host's own
      * plain Git reports as 2.40 or later fails instead: a broken probe must
      * not pass for an absent Git.
+     *
+     * ランナーがホストの Git を受け付けたら null、ホストに Git 2.40 がなければスキップ理由を返す。
+     * ホストの通常の Git が 2.40 以上と報告するのにランナーが拒否する場合は失敗とし、プローブの
+     * 不具合を Git 未導入として見逃さない。
      */
     public static String unusableGit(ChildWorktreeGit runner) {
         try {
@@ -91,6 +99,8 @@ public class ChildWorktreeGitTest {
     public void repository() throws Exception {
         // Per test, so a host without a usable Git reports every case
         // skipped instead of an empty class.
+        // 使用できる Git がないホストでも空のクラスと表示されず、各ケースがスキップとして報告される
+        // よう、テストごとに判定する。
         assumeTrue(unavailable == null, () -> "Git 2.40 or later is unavailable: " + unavailable);
         root = Files.createDirectory(temp.toRealPath().resolve("root"));
         project = Files.createDirectory(root.resolve("project"));
@@ -144,6 +154,8 @@ public class ChildWorktreeGitTest {
 
         // The private index starts from HEAD, never from the parent's index
         // and its bits, so the snapshot holds what is on disk.
+        // 非公開のインデックスは HEAD から作成する。親のインデックスやそのフラグを引き継がないため、
+        // スナップショットには実際にディスク上にある内容が入る。
         assertThat(plain(project, "show", snapshot + ":hidden.txt")).isEqualTo("h1");
         assertThat(plain(project, "show", snapshot + ":assumed.txt")).isEqualTo("a1");
         assertThat(plain(project, "show", snapshot + ":f.txt")).isEqualTo("worktree");
@@ -178,6 +190,7 @@ public class ChildWorktreeGitTest {
         assertCode(() -> git.layout(root, "project"), ChildWorkspaceException.LAYOUT);
         plain(project, "config", "--unset", "core.sparseCheckout");
         // Git reads a valueless key as true and an empty value as false.
+        // Git は値を省略したキーを真、空の値を偽と解釈する。
         Files.writeString(project.resolve(".git/config"), "[core]\n\tsparseCheckout\n", StandardOpenOption.APPEND);
         assertCode(() -> git.layout(root, "project"), ChildWorkspaceException.LAYOUT);
         plain(project, "config", "--unset", "core.sparseCheckout");
@@ -217,6 +230,8 @@ public class ChildWorktreeGitTest {
 
         // A worktree config switched on by any spelling Git reads as true
         // is read too: an integer, or a key with no value at all.
+        // Git が真とみなすどの表記で有効にした場合も、worktree の設定を読み取る。整数値や、値そのものを
+        // 指定しないキーも含む。
         plain(project, "config", "core.repositoryFormatVersion", "1");
         Files.writeString(project.resolve(".git/config.worktree"), "[filter \"evil\"]\n\tclean = touch "
                 + marker + "; cat\n");
@@ -266,6 +281,7 @@ public class ChildWorktreeGitTest {
             }
         }
         // The shell adds its own bookkeeping; everything else is the runner's.
+        // シェル自身の処理用に追加されるものを除けば、すべてランナーが設定したものである。
         env.keySet().removeAll(Set.of("PWD", "OLDPWD", "SHLVL", "_"));
         assertThat(env.keySet()).containsExactlyInAnyOrder("PATH", "HOME", "XDG_CONFIG_HOME",
                 "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL", "GIT_ATTR_NOSYSTEM", "GIT_TERMINAL_PROMPT",
@@ -291,6 +307,7 @@ public class ChildWorktreeGitTest {
         plain(project, "config", "remote.origin.url", remote.toString());
         plain(project, "config", "remote.origin.uploadpack", "touch " + marker + "; git-upload-pack");
         // A missing tree makes the snapshot's read of HEAD fetch it lazily.
+        // ツリーが欠けていると、スナップショットで HEAD を読む際に遅延取得が起きる。
         write(project, "sub/x.txt", "x\n");
         plain(project, "add", "-A");
         plain(project, "commit", "-q", "-m", "sub");
@@ -358,6 +375,8 @@ public class ChildWorktreeGitTest {
         }
         // A Git directory inside the parent's that shares another
         // repository's objects and refs is not a worktree of the parent.
+        // 親のディレクトリ内にある Git ディレクトリでも、別のリポジトリのオブジェクトと参照を共有して
+        // いるなら親の worktree ではない。
         Path fake = Files.createDirectories(project.resolve(".git/worktrees/fake"));
         Files.writeString(fake.resolve("commondir"), temp.toRealPath().resolve("outside/.git") + "\n");
         Files.writeString(fake.resolve("HEAD"), base + "\n");
@@ -381,6 +400,8 @@ public class ChildWorktreeGitTest {
 
         // The default hooks directory needs no config key at all, and
         // every ref update fires reference-transaction.
+        // 既定の hooks ディレクトリには設定キーが不要で、参照を更新するたびに reference-transaction
+        // が発火する。
         Path defaults = project.resolve(".git/hooks");
         Files.createDirectories(defaults);
         for (String name : List.of("post-checkout", "reference-transaction")) {
@@ -443,6 +464,7 @@ public class ChildWorktreeGitTest {
         assertThat(git.pinned(root, repository, "c1", "base")).isNull();
         assertThat(git.pinned(root, repository, "c1", "result")).isNull();
         // The child's refs go with its worktree; the parent's stay.
+        // 子の参照はその worktree と一緒に取り除かれ、親の参照は残る。
         assertThat(plain(project, "for-each-ref", "--format=%(refname)").lines().toList())
                 .containsExactlyInAnyOrder("refs/heads/main", "refs/heads/before-the-child",
                         "refs/heads/during-the-child");
@@ -461,14 +483,18 @@ public class ChildWorktreeGitTest {
         String result = git.result(root, repository, "c1", base);
         git.pin(root, repository, "c1", "result", result);
         // One stash ref holds the parent's stashes and the child's alike.
+        // 1 つの stash 参照が親と子の両方の stash を保持する。
         write(project, "keep.txt", "parent wip\n");
         plain(project, "stash", "-q");
         write(child, "f.txt", "child wip\n");
         plain(child, "stash", "-q");
         // Even with the child's HEAD on the stash commit, the stash stays.
+        // 子の HEAD が stash のコミットを指していても、その stash は残る。
         plain(child, "checkout", "-q", "--detach", "refs/stash");
         // Symbolic refs go themselves, never their targets: one at the pin,
         // one at a branch the sweep deletes too.
+        // シンボリック参照では参照自身を削除し、参照先には触れない。1 つは固定位置、もう 1 つは一括整理
+        // で一緒に削除されるブランチを指す。
         plain(child, "symbolic-ref", "refs/heads/at-the-pin", ChildWorktreeGit.PIN_PREFIX + "c1/result");
         plain(child, "branch", "feature", "HEAD");
         plain(child, "symbolic-ref", "refs/heads/at-feature", "refs/heads/feature");
@@ -476,6 +502,7 @@ public class ChildWorktreeGitTest {
         git.discard(root, "project", "c1", true);
 
         // The symbolic ref at the pin is off the child's line, so it stays.
+        // 固定位置のシンボリック参照は子の履歴線上にないため残る。
         assertThat(plain(project, "for-each-ref", "--format=%(refname)").lines().toList())
                 .contains(ChildWorktreeGit.PIN_PREFIX + "c1/result", "refs/stash", "refs/heads/at-the-pin")
                 .doesNotContain("refs/heads/feature", "refs/heads/at-feature");
@@ -575,11 +602,13 @@ public class ChildWorktreeGitTest {
         git.discard(root, "project", "c1", true);
 
         // The side branch's commit is in no result: it stays.
+        // 脇のブランチのコミットはどの結果にも含まれないため残る。
         assertThat(plain(project, "for-each-ref", "--format=%(refname)").lines().toList())
                 .contains("refs/heads/side").doesNotContain("refs/heads/line");
         assertThat(plain(project, "rev-parse", "refs/heads/side")).isEqualTo(side);
 
         // No result holds the work, or the worktree is gone: nothing goes.
+        // 作業内容を含む結果がない場合や、worktree がすでにない場合は何も削除しない。
         for (String id : List.of("c2", "c3")) {
             String own = git.base(root, repository, id);
             git.create(root, repository, id, own);
@@ -633,6 +662,7 @@ public class ChildWorktreeGitTest {
         git.pin(root, repository, "c1", "result", git.result(root, repository, "c1", base));
         Path record = root.resolve(ChildWorktreeGit.CONTAINER + "/c1.refs");
         // Sparse: no disk, but no array could hold it.
+        // スパースなデータはディスク領域を使わないが、配列には収められない大きさである。
         try (var file = new java.io.RandomAccessFile(record.toFile(), "rw")) {
             file.setLength(3L * 1024 * 1024 * 1024);
         }
@@ -663,6 +693,7 @@ public class ChildWorktreeGitTest {
         Path child = root.resolve(ChildWorktreeGit.CONTAINER + "/c1");
         write(child, "gen/x.txt", "child generated\n");
         // The parent starts ignoring that directory while the child runs.
+        // 子の実行中に親がそのディレクトリを無視するようになる。
         write(project, ".gitignore", "ignored/\ngen/\n");
         String index = plain(project, "ls-files", "-s");
         String result = git.result(root, repository, "c1", base);
@@ -750,6 +781,8 @@ public class ChildWorktreeGitTest {
     public void aChildDeletingAFileTheParentOnlyStagedIsAConflict() throws Exception {
         // The index alone does not keep it: the parent's next `git add -A`
         // would stage the deletion and drop the only entry.
+        // インデックスだけでは保持を保証できない。次の親側の git add -A で削除がステージされ、唯一の項目
+        // が失われる。
         write(project, "staged.txt", "staged\n");
         plain(project, "add", "staged.txt");
         var repository = git.open(root, "project");
@@ -768,8 +801,10 @@ public class ChildWorktreeGitTest {
     @Test
     public void aDeletionLandsWhereTheParentKeepsTheContentElsewhere() throws Exception {
         // Taken out of the index, still committed: HEAD keeps it.
+        // インデックスから除いた後もコミットに含まれるため、HEAD によって保持される。
         plain(project, "rm", "-q", "--cached", "keep.txt");
         // Never tracked, moved by the child: the merge writes it back.
+        // 一度も追跡されていなかったものを子が移動したため、マージで書き戻す。
         write(project, "notes.txt", "notes\n");
         var repository = git.open(root, "project");
         String base = git.snapshot(root, repository, project, null);
@@ -800,6 +835,7 @@ public class ChildWorktreeGitTest {
         assertThat(merge.clean()).isTrue();
         // Between two write attempts a tool turn stops tracking the file
         // and keeps it on disk.
+        // 2 回の書き込み試行の間に、ツールのターンがファイルの追跡をやめ、ディスク上には残す。
         plain(project, "rm", "-q", "--cached", "keep.txt");
         plain(project, "commit", "-qm", "untrack keep.txt");
 
@@ -822,6 +858,7 @@ public class ChildWorktreeGitTest {
         git.apply(root, repository, merge.parentTree(), merge.mergedTree());
         // The parent untracks the deleted content, and the resume owes
         // nothing: a probe against HEAD is never owed either.
+        // 親が削除済み内容の追跡をやめたため、再開時に必要な作業はなく、HEAD の確認も不要である。
         plain(project, "rm", "-q", "--cached", "-f", "keep.txt");
         plain(project, "commit", "-qm", "untrack keep.txt");
         String head = plain(project, "rev-parse", "HEAD");
@@ -855,6 +892,8 @@ public class ChildWorktreeGitTest {
         // The deletion landed before the attempt stopped, and the parent
         // then untracked the content the merge relied on HEAD for; the
         // resume owes only the edit and must not diverge on the deletion.
+        // 試行が停止する前に削除は反映され、その後、マージが HEAD に依存していた内容を親が追跡対象から外
+        // した。再開時に必要なのは編集だけで、削除のために不一致と判定してはならない。
         Files.delete(project.resolve("keep.txt"));
         plain(project, "rm", "-q", "--cached", "-f", "keep.txt");
         plain(project, "commit", "-qm", "untrack keep.txt");
@@ -875,6 +914,7 @@ public class ChildWorktreeGitTest {
         var merge = git.merge(root, repository, base, git.result(root, repository, "c1", base));
         assertThat(merge.clean()).isTrue();
         // HEAD still keeps the content; only the mode at the path moved.
+        // HEAD は引き続き内容を保持しており、パスのモードだけが変わっている。
         plain(project, "update-index", "--chmod=+x", "keep.txt");
         plain(project, "commit", "-qm", "chmod +x keep.txt");
 
@@ -998,6 +1038,7 @@ public class ChildWorktreeGitTest {
         assertThat(merge.conflicts()).containsExactly("sub");
         assertThat(project.resolve("f.txt")).hasContent("a\nb\nc\nd\ne");
         // The write refuses a recorded gitlink change too, writing nothing.
+        // 記録済みの gitlink 変更も書き込み時に拒否し、何も書かない。
         String baseTree = plain(project, "rev-parse", base + "^{tree}");
         String resultTree = plain(project, "rev-parse", result + "^{tree}");
         assertCode(() -> git.apply(root, repository, baseTree, resultTree), ChildWorkspaceException.DIVERGED);
@@ -1248,6 +1289,7 @@ public class ChildWorktreeGitTest {
         git.create(root, repository, "c1", git.base(root, repository, "c1"));
         Path child = root.resolve(ChildWorktreeGit.CONTAINER + "/c1");
         // The model removed its directory, so Git cannot remove it itself.
+        // モデルが自身のディレクトリを削除したため、Git 自身では削除できない。
         deleteTree(child);
 
         git.discard(root, "project", "c1", false);
@@ -1333,6 +1375,8 @@ public class ChildWorktreeGitTest {
         Path kid = temp.resolve("slow-kid");
         // The command runs a child of its own, as worktree add runs a
         // checkout: both must stop.
+        // worktree add が checkout を実行するのと同様に、コマンドが子プロセスを起動する。
+        // 両方のプロセスを停止しなければならない。
         Path slow = script("slow-git", "echo $$ > '" + pid + "'\nsleep 30 &\necho $! > '" + kid + "'\nwait\n"
                 + "exec git \"$@\"");
         var slowGit = new ChildWorktreeGit(slow.toString(), Duration.ofSeconds(60));
@@ -1435,6 +1479,8 @@ public class ChildWorktreeGitTest {
     public void outputPastItsBoundIsRefusedWhileTheCommandRuns() throws Exception {
         // A slow, endless writer: it never exits, so only the bound checked
         // while it runs can stop it before the time bound does.
+        // 時間をかけて書き続け、自分では終了しない書き込み元。実行時間の上限に達する前に停止させられるの
+        // は、実行中に確認する制限だけである。
         for (String stream : List.of("", " >&2")) {
             Path flood = script("flood-git" + stream.length(), "while :; do echo flood" + stream + "; done");
             var bounded = new ChildWorktreeGit(flood.toString(), Duration.ofSeconds(30), 64 * 1024);
@@ -1493,6 +1539,9 @@ public class ChildWorktreeGitTest {
     /**
      * The process whose pid the file names was killed, not left running
      * beside the step that gave up on it. No file means it never started.
+     *
+     * ファイルの PID に対応するプロセスが、処理を断念したステップの横で動き続けず、実際に終了した
+     * ことを確認する。ファイルがなければプロセスは開始していない。
      */
     private static void assertStopped(Path pidFile) throws Exception {
         if (Files.exists(pidFile)) {
@@ -1530,7 +1579,7 @@ public class ChildWorktreeGitTest {
         }
     }
 
-    /** A plain Git of the test's own, independent of the runner under test. */
+    /** A plain Git of the test's own, independent of the runner under test. （テスト対象のランナーから独立した、テスト専用の通常の Git。） */
     public static String plain(Path directory, String... args) throws Exception {
         List<String> command = new ArrayList<>(List.of("git", "-C", directory.toString()));
         command.addAll(List.of(args));

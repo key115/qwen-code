@@ -38,7 +38,7 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.TimeUnit;
 
-/** Bounded core-v1 API calls with rotating service-account tokens and explicit CA trust. */
+/** Bounded core-v1 API calls with rotating service-account tokens and explicit CA trust. （定期的に更新されるサービスアカウントのトークンと明示的に信頼する CA を使い、core-v1 API を上限付きで呼び出す。） */
 public final class KubernetesHttpRuntimeClient implements KubernetesMaintenanceClient {
     private static final int RESPONSE_LIMIT = 1024 * 1024;
     private static final int CONFIG_MAP_RESPONSE_LIMIT = RESPONSE_LIMIT + 64 * 1024;

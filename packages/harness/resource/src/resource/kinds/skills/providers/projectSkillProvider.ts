@@ -17,6 +17,9 @@ import {
  * Additional roots intentionally remain source=project; they are not a third
  * Skill source or provider type.
  */
+// プロジェクトのスキルは、主ワークスペース、--add-dir で追加したルートの順に読み込む。
+// 追加ルートも意図的に source=project として扱う。別のスキルの読み込み
+// 元やプロバイダー種別は増やさない。
 export class ProjectSkillProvider implements SkillProvider {
   readonly id = 'project' as const;
 

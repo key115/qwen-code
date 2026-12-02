@@ -5,6 +5,7 @@
  */
 
 // File for 'gemini mcp' command
+// gemini mcp コマンドの定義。
 import { commandMetadata } from './command-metadata.js';
 import type { CommandModule, Argv } from 'yargs';
 import { addCommand } from './mcp/add.js';
@@ -28,5 +29,6 @@ export const mcpCommand: CommandModule = {
   handler: () => {
     // yargs will automatically show help if no subcommand is provided
     // thanks to demandCommand(1) in the builder.
+    // ビルダーの demandCommand(1) により、サブコマンドを省略すると yargs が自動でヘルプを表示する。
   },
 };

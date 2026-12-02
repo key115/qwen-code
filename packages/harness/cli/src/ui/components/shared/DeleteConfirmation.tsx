@@ -12,6 +12,8 @@ import { RadioButtonSelect } from './RadioButtonSelect.js';
 
 export interface DeleteConfirmationProps {
   /** e.g. 'agent "my-agent"' or 'hook "on-save"' */
+  // 対象の種類と名前の例。
+  // agent の my-agent や hook の on-save など。
   itemLabel: string;
   onConfirm: () => void;
   onCancel: () => void;
@@ -20,6 +22,7 @@ export interface DeleteConfirmationProps {
 /**
  * Inline delete confirmation prompt with Yes/No radio buttons.
  */
+// 「はい」「いいえ」のラジオボタンで削除を確認する行内プロンプト。
 export function DeleteConfirmation({
   itemLabel,
   onConfirm,

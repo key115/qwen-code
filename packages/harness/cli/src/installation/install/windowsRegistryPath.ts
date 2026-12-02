@@ -23,6 +23,10 @@ export interface RegistryPathEntry {
  * Keep this reader independent of the CLI so npm postinstall uses it too.
  * The caller supplies reg execution (and any timeout/retry policy).
  */
+// reg query は現在のコードページで出力するため、UTF-8 とは限らない。
+// エクスポートは BOM 付き UTF-16LE のファイルを使い、未展開の変数と値の型も保持する。
+// npm の postinstall でも使えるよう、この読み取り処理は CLI に依存させない。
+// reg の実行方法と、必要なタイムアウト・再試行の方針は呼び出し元が渡す。
 export function readWindowsRegistryPath(
   runReg: (args: string[]) => unknown,
 ): RegistryPathEntry | null {
@@ -33,6 +37,7 @@ export function readWindowsRegistryPath(
     return parseRegistryPathExport(readFileSync(file));
   } finally {
     // The export may include other user environment variables. Never retain it.
+    // エクスポートにはほかのユーザー環境変数が含まれ得るため、決して残さない。
     rmSync(directory, { recursive: true, force: true });
   }
 }
@@ -83,6 +88,7 @@ function parseRegistryPathExport(bytes: Buffer): RegistryPathEntry | null {
       throw new Error('Invalid registry PATH string terminator');
     }
     // Do not consume a leading U+FEFF in a value as an encoding marker.
+    // 値の先頭にある U+FEFF を、符号化方式を示す印として取り除かない。
     const value = new TextDecoder('utf-16le', {
       fatal: true,
       ignoreBOM: true,

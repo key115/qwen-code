@@ -105,6 +105,9 @@ describe('tryGenerateSessionTitle', () => {
         generateJsonResult: { title: 'Repair parser regression' },
       });
       // Plain ACP recording has no display payload; its hook is appended later.
+      //
+      // 日本語
+      // 通常の ACP の記録には表示用データがなく、フックの内容は後から追記されます。
       const outcome = await tryGenerateSessionTitle(
         config,
         new AbortController().signal,
@@ -152,6 +155,9 @@ describe('tryGenerateSessionTitle', () => {
         generateJsonResult: { title: 'Repair parser regression' },
       });
       // No recorded display text: the title falls back to filterToDialog.
+      //
+      // 日本語
+      // 表示テキストが記録されていないので、タイトル生成には filterToDialog を使います。
       const outcome = await tryGenerateSessionTitle(
         config,
         new AbortController().signal,
@@ -347,6 +353,10 @@ describe('tryGenerateSessionTitle', () => {
   it('returns {ok:true, title, modelUsed} on success', async () => {
     // Not one of the TITLE_SYSTEM_PROMPT "Good examples" — those are
     // rejected as prompt echoes (see the #9706 tests below).
+    //
+    // 日本語
+    // TITLE_SYSTEM_PROMPT の "Good examples" にないタイトルを使います。例にあるタイトルは
+    // プロンプトをそのまま返したものとして拒否されます（後続の #9706 のテストを参照）。
     const { config, generateJson } = makeConfig({
       fastModel: 'qwen-turbo',
       history: DIALOG_HISTORY,
@@ -363,6 +373,10 @@ describe('tryGenerateSessionTitle', () => {
     });
     // Schema call must use the fast model (not the main model) and the
     // canonical title schema with required:['title'] and maxAttempts:1.
+    //
+    // 日本語
+    // スキーマに従って生成する呼び出しではメインモデルではなく高速モデルを使い、正式な
+    // タイトルスキーマで required:['title']、maxAttempts:1 を指定する必要があります。
     expect(generateJson).toHaveBeenCalledOnce();
     const callOpts = generateJson.mock.calls[0][0] as {
       model: string;
@@ -385,6 +399,13 @@ describe('tryGenerateSessionTitle', () => {
   // schema-valid answer and parrots a TITLE_SYSTEM_PROMPT "Good example"
   // back verbatim. Such canned titles say nothing about the session, so
   // they must be treated like an empty result and let the caller fall back.
+  //
+  // 日本語
+  // #9706。直近の会話から話題の手掛かりを得にくいとき
+  // （定型文が多いチャネルセッションなど）、タイトル生成モデルはスキーマを最も簡単に
+  // 満たす答えとして、TITLE_SYSTEM_PROMPT の "Good example" の一つを
+  // そのまま繰り返します。そのような定型タイトルはセッション内容を示さないので、
+  // 空の結果と同じ扱いにし、呼び出し側が代替手段を使えるようにします。
   it('rejects a verbatim echo of a TITLE_SYSTEM_PROMPT example (#9706)', async () => {
     const { config } = makeConfig({
       fastModel: 'qwen-turbo',
@@ -401,13 +422,23 @@ describe('tryGenerateSessionTitle', () => {
   it('rejects case/punctuation variants of every prompt example (#9706)', async () => {
     const echoes = [
       // Case variants (incl. the prompt's own "Bad (wrong case)" example).
+      //
+      // 日本語
+      // 大文字と小文字だけが異なる表記（プロンプト自身にある "Bad (wrong case)" の例も含みます）。
       'Fix Login Button On Mobile',
       'fix LOGIN button on mobile',
       // Whitespace / residual punctuation that sanitizeTitle strips down to
       // the bare example.
+      //
+      // 日本語
+      // 余白や残った句読点を sanitizeTitle で取り除くと
+      // 元の例の文言だけになるケースです。
       '  Add OAuth authentication flow  ',
       'Debug failing CI pipeline tests.',
       // The CJK example.
+      //
+      // 日本語
+      // 日中韓の文字を含む例。
       '重构用户鉴权中间件',
     ];
     for (const title of echoes) {
@@ -431,6 +462,11 @@ describe('tryGenerateSessionTitle', () => {
     // sanitizeTitle keeps ASCII/full-width brackets (legitimate in titles
     // like "(WIP) Fix build"), so the guard itself must see through a
     // bracket wrapper around a canned example.
+    //
+    // 日本語
+    // sanitizeTitle は "(WIP) Fix build" のような正当なタイトル用に、ASCII と全角の
+    // 括弧を保持します。そのため例文を括弧で囲んだ場合も、
+    // 例文の繰り返しかどうかの判定処理自体で識別する必要があります。
     const wrapped = [
       '(Fix login button on mobile)',
       '[Add OAuth authentication flow]',
@@ -438,6 +474,10 @@ describe('tryGenerateSessionTitle', () => {
       '（重构用户鉴权中间件）',
       // Wrappers that survive sanitizeTitle with inner punctuation intact —
       // the guard must not depend on an enumerated bracket family.
+      //
+      // 日本語
+      // 内側の句読点を保ったまま sanitizeTitle を通過する囲み記号の例。
+      // 判定で特定の括弧の種類を列挙する方法には依存できません。
       '["Fix login button on mobile"]',
       '<Add OAuth authentication flow>',
       '«Debug failing CI pipeline tests»',
@@ -463,6 +503,11 @@ describe('tryGenerateSessionTitle', () => {
     // The wrapper strip is comparison-only: a real title that happens to
     // carry brackets must pass through unchanged, not be corrupted or
     // rejected.
+    //
+    // 日本語
+    // 囲み記号を取り除くのは比較時だけです。たまたま括弧を含む本物のタイトルは
+    // そのまま通し、内容が壊れたり、
+    // 拒否されたりしないようにします。
     const { config } = makeConfig({
       fastModel: 'qwen-turbo',
       history: DIALOG_HISTORY,
@@ -482,6 +527,10 @@ describe('tryGenerateSessionTitle', () => {
   it('still accepts a topical title that merely resembles an example (#9706)', async () => {
     // The guard must be an exact (normalized) match, not fuzzy: a session
     // genuinely about a login button still gets a real, non-canned title.
+    //
+    // 日本語
+    // 判定は正規化後の完全一致とし、あいまい一致にはしません。実際にログインボタンのことを
+    // 扱うセッションなら、話題に沿った定型文以外のタイトルを付けられます。
     const { config } = makeConfig({
       fastModel: 'qwen-turbo',
       history: DIALOG_HISTORY,
@@ -564,6 +613,11 @@ describe('tryGenerateSessionTitle', () => {
     // `''` entries mean "projection recorded, user-authored text empty" —
     // stay in projection mode (`empty_history`) instead of falling back to
     // the raw history, which carries the hidden model context.
+    //
+    // 日本語
+    // `''` は「表示用データは記録したが、ユーザー自身が書いたテキストは空」という値です。
+    // この場合も表示用データを使うモード（`empty_history`）を保ち、モデル用の非表示コンテキストを
+    // 含んだ生の履歴には戻りません。
     expect(outcome).toEqual({ ok: false, reason: 'empty_history' });
     expect(generateJson).not.toHaveBeenCalled();
   });
@@ -573,6 +627,10 @@ describe('tryGenerateSessionTitle', () => {
       '<qwen:mod-prompt mod="lint">\nRun the linter\n</qwen:mod-prompt>';
     // As recorded, and as history holds it: a reminder part ahead, IDE context
     // prepended to the text, the hooks' context after.
+    //
+    // 日本語
+    // 記録された内容を履歴に保持したとおりの順に並べます。前にリマインダーの部分、
+    // 本文の先頭に IDE のコンテキスト、後ろにフックのコンテキストがあります。
     const modParts = [
       { text: framed },
       { text: wrapUserPromptSubmitContext('MOD_CONTEXT') },
@@ -598,6 +656,11 @@ describe('tryGenerateSessionTitle', () => {
     // The person's prompt recorded no display text; the Mod's turn offers
     // nothing and must not switch the title to an empty projection, nor reach
     // it through the conversation.
+    //
+    // 日本語
+    // ユーザーのプロンプトには表示テキストが記録されず、Mod のターンにもタイトルの材料は
+    // ありません。Mod のターンを理由に空の表示用データに切り替えたり、
+    // 会話履歴を通じてその内容がタイトル生成に渡ったりしてはいけません。
     const outcome = await tryGenerateSessionTitle(
       config,
       new AbortController().signal,
@@ -674,6 +737,10 @@ describe('tryGenerateSessionTitle', () => {
 
     // Resumed sessions replay `undefined` for every user turn recorded before
     // display-projection tracking existed; only the newest turn projects.
+    //
+    // 日本語
+    // 再開時、表示用データを追跡する前に記録した各ユーザーターンは `undefined` として再生され、
+    // 最新のターンだけに表示用テキストがあります。
     await tryGenerateSessionTitle(config, new AbortController().signal, [
       undefined,
       undefined,
@@ -705,6 +772,11 @@ describe('tryGenerateSessionTitle', () => {
     // Users' tool invocations can carry 10K-token payloads (file dumps, grep
     // output). Those must never reach the title LLM — both for cost and
     // because they dilute the "what is this session about" signal.
+    //
+    // 日本語
+    // ユーザーによるツール呼び出しにはファイルの全内容や grep の出力など、1 万（10K）トークンの
+    // ペイロードが含まれることがあります。コストが増え、セッションの話題を示す情報も
+    // 埋もれるため、タイトル生成用 LLM には一切渡しません。
     const history: Content[] = [
       { role: 'user', parts: [{ text: 'scan the auth module' }] },
       {
@@ -749,6 +821,9 @@ describe('tryGenerateSessionTitle', () => {
     expect(outcome).toMatchObject({ ok: true, title: 'Audit auth middleware' });
 
     // The tool-response payload must NOT have leaked into the prompt.
+    //
+    // 日本語
+    // ツール応答のペイロードがプロンプトに混入していないことを確認します。
     expect(capturedContents).not.toBeNull();
     const serialized = JSON.stringify(capturedContents);
     expect(serialized).not.toContain('TEN_THOUSAND_TOKENS_OF_FILE_DUMP');
@@ -887,6 +962,11 @@ describe('tryGenerateSessionTitle', () => {
     // A session that pivots mid-conversation — the final topic is what the
     // title should reflect. Feeding the head risks titling the session by
     // what the user opened with rather than what they ended up doing.
+    //
+    // 日本語
+    // 会話の途中で話題が変わったセッションでは、最終的な話題をタイトルに
+    // 反映させます。先頭からの内容を与えると、ユーザーが最終的に行った作業よりも
+    // 初めに取り上げた内容に基づくタイトルが付くおそれがあります。
     const longUserText = 'BEGIN_HEAD ' + 'x'.repeat(3000);
     const history: Content[] = [
       userText(longUserText),
@@ -1131,24 +1211,43 @@ describe('sanitizeTitle', () => {
 
   it('strips terminal escape sequences (ANSI, OSC-8, BEL)', () => {
     // SECURITY: title renders directly to terminal; escapes must not survive.
+    //
+    // 日本語
+    // タイトルはターミナルに直接描画されるため、エスケープシーケンスを残してはいけません。
     expect(sanitizeTitle('\x1b[2J\x1b[HHello world')).toBe('Hello world');
     expect(sanitizeTitle('before\x07after')).toBe('before after');
     // OSC-8 hyperlink injection — opens a clickable link in supporting terminals.
+    //
+    // 日本語
+    // 対応ターミナルでタイトル内にクリック可能なリンクが表示されないよう、OSC-8 のハイパーリンク制御を除去します。
     expect(sanitizeTitle('\x1b]8;;http://evil\x1b\\click\x1b]8;;\x1b\\')).toBe(
       'click',
     );
     // Null byte in value would otherwise corrupt the JSONL writer on some runtimes.
+    //
+    // 日本語
+    // 値にヌルバイトが残ると、一部のランタイムで JSONL の書き込みが壊れます。
     expect(sanitizeTitle('a\x00b')).toBe('a b');
   });
 
   it('drops orphaned surrogates after max-length truncation', () => {
     // Build a title that lands a surrogate pair exactly at the truncation boundary.
+    //
+    // 日本語
+    // 打ち切り位置にちょうどサロゲートペアがまたがるタイトルを作ります。
     const base = 'x'.repeat(199);
     // `"😀"` is a single emoji (two UTF-16 code units). After
     // slice(0, 200) we'd keep only the high surrogate.
+    //
+    // 日本語
+    // `"😀"` は一つの絵文字で、UTF-16 では 2 コード単位です。
+    // slice(0, 200) の直後は上位サロゲートだけが残る位置になります。
     const title = base + '😀!';
     const sanitized = sanitizeTitle(title);
     // High surrogate must not linger on its own.
+    //
+    // 日本語
+    // 上位サロゲートが単独で残ってはいけません。
     expect(sanitized).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/);
     expect(sanitized.length).toBeLessThanOrEqual(200);
   });
@@ -1159,6 +1258,11 @@ describe('normalizeForEchoCompare', () => {
     // An example with edge punctuation must compare equal to the echo that
     // sanitizeTitle strips that punctuation off — otherwise the guard
     // silently misses it.
+    //
+    // 日本語
+    // 端に句読点のある例も、sanitizeTitle がその句読点を取り除いた後の
+    // 繰り返しと一致する必要があります。ここで一致しないと、
+    // 判定が気付かないまま見落とします。
     expect(normalizeForEchoCompare('Fix CI!')).toBe(
       normalizeForEchoCompare('Fix CI'),
     );

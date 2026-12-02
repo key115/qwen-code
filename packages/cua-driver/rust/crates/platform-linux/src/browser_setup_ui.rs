@@ -1,4 +1,7 @@
 //! Exact Linux AT-SPI setup for Chromium existing-profile attachment.
+//!
+//! Chromium の既存プロファイルへの接続に向けて、
+//! Linux の AT-SPI で対象を厳密に特定してセットアップする。
 
 use std::time::{Duration, Instant};
 use std::{
@@ -126,6 +129,10 @@ fn close_tab(pid: u32, window_id: u64) -> anyhow::Result<()> {
 /// the freshly created tab has not exposed one yet. More than one is refused:
 /// the field is where the setup URL is about to be written, so the wrong pick
 /// navigates a surface the caller never approved.
+///
+/// 承認されたウィンドウに属する正確なアドレス兼検索欄。作成直後のタブがまだ欄を
+/// 公開していない間は `None`。複数見つかったら拒否する。ここに設定ページの URL を
+/// 書くため、誤って選ぶと呼び出し元が承認していない画面を移動させてしまう。
 fn exact_omnibox<'a>(
     nodes: &'a [AtspiNode],
     descriptor: &BrowserSetupDescriptor,
@@ -152,6 +159,8 @@ fn exact_omnibox<'a>(
 }
 
 /// Whether the omnibox currently holds exactly the fixed setup URL.
+///
+/// アドレスバーの現在の値が、設定ページの固定 URL と完全に一致するかどうか。
 fn omnibox_holds_setup_url(node: &AtspiNode, descriptor: &BrowserSetupDescriptor) -> bool {
     node.value
         .as_deref()
@@ -176,6 +185,8 @@ fn omnibox_holds_setup_url(node: &AtspiNode, descriptor: &BrowserSetupDescriptor
 /// on someone else's website. Writing the value whole removes the layout
 /// dependency, and the read-back turns any residual mangling into an immediate,
 /// accurate refusal.
+///
+/// 承認済みのウィンドウで所定の設定ページへ移動する。
 fn trusted_setup_navigation(
     pid: u32,
     window_id: u64,
@@ -201,6 +212,7 @@ fn trusted_setup_navigation(
     focus_omnibox()?;
 
     // Wait for the new tab to publish its address field before writing to it.
+    // 新しいタブからアドレス欄を取得できるようになるまで待ってから、そこに書き込む。
     let deadline = Instant::now() + EXISTING_PROFILE_SETUP_READY_TIMEOUT;
     loop {
         let tree =
@@ -241,6 +253,7 @@ fn trusted_setup_navigation(
         crate::input::send_key_xtest("v", &["ctrl"])
     });
     // The user's clipboard is theirs; put it back whether or not the paste took.
+    // 貼り付けが成功したかどうかにかかわらず、ユーザーのクリップボードを元に戻す。
     std::thread::sleep(Duration::from_millis(120));
     if let Some(previous) = restore {
         let _ = clipboard.write_text(previous);
@@ -303,6 +316,9 @@ fn trusted_setup_navigation(
 /// control by label across that tree can therefore find a control the caller did
 /// not name. Requiring proven window scope is what makes the exact-window
 /// contract real rather than assumed.
+///
+/// 対象ウィンドウのアクセシビリティーツリーをたどる。スナップショットがその
+/// 一つのウィンドウだけに限られていると確認できない場合は、処理を拒否する。
 fn window_scoped_tree(
     pid: u32,
     window_id: u64,
@@ -733,6 +749,8 @@ mod tests {
 
         // Two address fields means two candidate destinations; writing the
         // setup URL into a guess could navigate a surface nobody approved.
+        // アドレス欄が二つあれば、移動先の候補も二つある。推測で設定 URL を
+        // 書けば、誰も承認していない画面を別ページに移動させかねない。
         let mut ambiguous = nodes;
         ambiguous.push(omnibox(None));
         assert!(exact_omnibox(&ambiguous, descriptor()).is_err());
@@ -767,6 +785,8 @@ mod tests {
         ));
         // Chromium reports the omnibox value with surrounding whitespace on
         // some toolkit versions, and case is not significant in a scheme.
+        // ツールキットの一部の版では、Chromium が報告するアドレスバーの
+        // 値の両端に空白が付く。スキームの大文字小文字は区別しない。
         assert!(omnibox_holds_setup_url(
             &omnibox(Some("  CHROME://inspect/#remote-debugging  ")),
             descriptor()

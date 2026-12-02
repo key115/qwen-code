@@ -8,6 +8,9 @@
 // `gh` invocation through lib/gh.ts (retry, pagination, GH_HOST routing) —
 // this module owns the GitHub API *shapes* so the subcommands and the skill
 // prose never name an endpoint.
+// レビュープラットフォームの読み取りインターフェースを実装する GitHub 用プロバイダー。
+// すべての問い合わせは lib/gh.ts を介した `gh` 呼び出しで、再試行、ページ取得、GH_HOST によるルーティングを共用する。
+// GitHub API 固有のデータ形式はこのモジュールで扱うので、サブコマンドやスキルの説明がエンドポイントを指定する必要はない。
 
 import {
   currentUser,
@@ -48,12 +51,15 @@ function ghJson<T>(...args: string[]): T {
 }
 
 /** Shape of `gh repo view --json owner,name,url,parent` (fields we read). */
+// `gh repo view --json owner,name,url,parent` の応答のうち読み取るフィールド。
 interface GhRepoView {
   owner: { login: string };
   name: string;
   url: string;
   /** Present only when the resolved repo is a fork; carries id/name/owner —
    *  NO `url` (gh does not emit one there), so never read `parent.url`. */
+  // 解決したリポジトリがフォークの場合だけ存在する。
+  // id、name、owner はあるが、gh はここで URL を返さないため、`parent.url` を読まない。
   parent?: {
     owner: { login: string };
     name: string;
@@ -61,12 +67,14 @@ interface GhRepoView {
 }
 
 /** Shape of `gh pr view --json headRefOid,url`. */
+// `gh pr view --json headRefOid,url` の応答の形式。
 interface GhPrMetaView {
   headRefOid: string;
   url: string;
 }
 
 /** Shape of one `closingIssuesReferences` entry. */
+// `closingIssuesReferences` に含まれる一件分の参照の形式。
 interface GhClosingIssueRef {
   number: number;
   repository?: {
@@ -76,6 +84,7 @@ interface GhClosingIssueRef {
 }
 
 /** Shape of `gh issue view --json title,body,comments` (fields we read). */
+// `gh issue view --json title,body,comments` の応答のうち読み取るフィールド。
 interface GhIssueView {
   title?: string;
   body?: string;
@@ -87,18 +96,22 @@ interface GhIssueView {
 }
 
 /** One entry of `pulls/<n>/comments` or `issues/<n>/comments` (REST). */
+// REST の `pulls/<n>/comments` または `issues/<n>/comments` の一件分。
 interface GhComment {
   id: number;
   user?: { login?: string };
   body?: string;
   created_at?: string;
   /** Inline-only fields (issue comments never carry them). */
+  // インラインコメント専用のフィールド。
+  // Issue コメントには存在しない。
   path?: string;
   line?: number;
   in_reply_to_id?: number | null;
 }
 
 /** One entry of `pulls/<n>/reviews` (REST). */
+// REST の `pulls/<n>/reviews` の一件分。
 interface GhReview {
   id: number;
   user?: { login?: string };
@@ -112,6 +125,9 @@ interface GhReview {
  * The host a `gh repo view` URL points at: scheme stripped, authority kept
  * (an explicit port survives — it is part of the host the matcher compares).
  */
+// `gh repo view` が返した URL のホスト。
+// スキームは取り除き、authority は保持する。
+// 明示ポートはホスト照合の一部なので残す。
 function hostOfRepoUrl(url: string): string {
   return url
     .replace(/^[a-z]+:\/\//i, '')
@@ -133,6 +149,11 @@ export const githubReader: ReviewPlatformReader = {
     // when the resolved repo is a fork, so a bare PR number always targets
     // the repo that actually hosts PRs (the measured "guessed fork repo"
     // incident the deleted prose recorded).
+    // `gh repo view` は gh の既定リポジトリに従う。
+    // `upstream` という名前のリモートがあればそれを優先するが、API でフォーク元を確認するわけではない。
+    // origin しかないフォークのクローンではフォーク先に解決され、対象の PR がそこになくても、同じ番号の別の PR の先端 SHA をレビューに渡しかねない。
+    // `parent` を取得してフォークなら親を優先し、番号だけの PR でも実際にその PR があるリポジトリを選ぶ。
+    // 以前の説明に記録されていた、フォーク先を誤って推定した事例への対処である。
     const view = ghJson<GhRepoView>(
       'repo',
       'view',
@@ -143,10 +164,12 @@ export const githubReader: ReviewPlatformReader = {
     return {
       // A fork and its parent share one host, and `parent` carries no `url` —
       // so the host comes from the resolved repo's own url, always.
+      // フォークとその親は同じホストにあり、`parent` には `url` がないため、ホストは常に解決済みリポジトリ自身の URL から取る。
       host: hostOfRepoUrl(view.url),
       owner: target.owner.login,
       repo: target.name,
       // GitHub repos are always exactly two segments.
+      // GitHub のリポジトリパスは常にちょうど二つの要素からなる。
       groupPath: `${target.owner.login}/${target.name}`.toLowerCase(),
     };
   },
@@ -184,6 +207,8 @@ export const githubReader: ReviewPlatformReader = {
       // `closingIssuesReferences` is a --json field only since gh v2.72.0
       // (cli/cli#10544); older gh answers "Unknown JSON field" with no hint
       // that the remedy is an upgrade.
+      // `closingIssuesReferences` を --json で取得できるのは gh v2.72.0 以降（cli/cli#10544）。
+      // 古い gh は「Unknown JSON field」とだけ応答し、アップグレードで解消することを案内しない。
       if (/Unknown JSON field/.test((err as Error).message)) {
         throw new Error(
           'gh >= 2.72.0 is required for closing-issue references ' +
@@ -197,6 +222,8 @@ export const githubReader: ReviewPlatformReader = {
       // A PR can close an issue in a DIFFERENT repo — take the repository
       // each reference carries; only a malformed payload falls back to the
       // PR's own repo.
+      // PR は別のリポジトリの Issue もクローズできるため、各参照に含まれるリポジトリを使う。
+      // 応答形式が不正な場合だけ PR 自身のリポジトリに戻す。
       ownerRepo: ref.repository?.owner?.login
         ? `${ref.repository.owner.login}/${ref.repository.name}`
         : ownerRepo,
@@ -233,6 +260,9 @@ export const githubReader: ReviewPlatformReader = {
     // ghRaw: a diff's edges are content — a trailing whitespace-only context
     // line is part of the last hunk, and trimming it silently alters what the
     // chunk agents review.
+    // ghRaw を使う。
+    // 差分の先頭と末尾も内容の一部で、末尾に空白しかないコンテキスト行があっても最後のハンクに属する。
+    // 取り除くと、分割単位を担当するエージェントに渡すレビュー対象が黙って変わってしまう。
     return ghRaw('pr', 'diff', String(prNumber), '--repo', ownerRepo);
   },
 
@@ -259,6 +289,9 @@ export const githubReader: ReviewPlatformReader = {
     // gains a byte, and an empty body becomes "\n" (witnessed). gh's JSON
     // output parses exactly (string content is escape-encoded, so the
     // transport's trim/CRLF-normalise never touches the body bytes).
+    // JSON オブジェクトを取得して `.body` を読む。
+    // `--jq '.body // ""'` は本文に改行を付けて出力するため、改行で終わらない本文には一バイトが追加され、空本文は改行一つになったことを確認している。
+    // gh の JSON では文字列の内容をエスケープして転送するので、転送層の前後空白除去や CRLF 正規化で本文のバイトは変わらず、正確に復元できる。
     const obj = ghApi(path) as { body?: unknown } | null;
     return typeof obj?.body === 'string' ? obj.body : '';
   },
@@ -331,6 +364,9 @@ export const githubReader: ReviewPlatformReader = {
     // each of these endpoints, and the latest entries (which carry the most
     // recent reviewer summaries / replies) end up on later pages we'd
     // otherwise miss.
+    // ページごとに取得する。
+    // 活発な PR はいずれのエンドポイントでも一ページ30件の既定上限をよく超える。
+    // 後ろのページにある直近のレビュー要約や返信を取りこぼさないため。
     const inline = ghApiAll(
       `repos/${owner}/${repo}/pulls/${prNumber}/comments`,
     ) as GhComment[];
@@ -373,6 +409,7 @@ export const githubReader: ReviewPlatformReader = {
       comments,
       verdicts,
       // GitHub's ledger markers ride in the review bodies.
+      // GitHub では台帳のマーカーをレビューの本文に含める。
       ledgerCarriers: verdicts,
     };
   },
@@ -399,6 +436,15 @@ export const githubReader: ReviewPlatformReader = {
     // compose-review's comment anchors apply, so one run cannot print two
     // textual spellings of the same page (`--host GHE.Corp:443` lands on
     // `https://ghe.corp/…` in both).
+    // PR ページの URL は決まった形式で、API を呼ばずに組み立てる。
+    // ホストは現在の gh 呼び出しのルーティング先（サブコマンドの setGhHost）、次に gh の子プロセスが継承する運用者設定の GH_HOST の順で選ぶ。
+    // これでレビューの実行先とリンク先が一致する。
+    // 両方なければ空文字列を返す。
+    // gh 自身が最後に使うのは hosts.yml の認証済みの既定ホスト（一件だけならそのホスト。
+    // go-gh の defaultHost）で、このプロセスからは見えない。
+    // ここで github.com を仮定すると、実際には GHE に投稿したレビューのリンクが github.com 上の同名リポジトリの別の PR を指す恐れがある。
+    // 空文字列なら submit は受領記録の URL を省き、スキルが代わりに対象を特定する情報を伝える。
+    // URL 表記は compose-review のコメントリンクと同じ PR ページ用ヘルパーで正規化するため、`--host GHE.Corp:443` なら両方が `https://ghe.corp/…` になる。
     const routed = getGhHost() ?? resolveGhHost(undefined);
     if (!routed) return '';
     const host = normalizeGhHostForUrl(routed);

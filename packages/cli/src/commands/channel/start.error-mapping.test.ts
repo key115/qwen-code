@@ -186,10 +186,13 @@ const mockChannel = {
 
 interface ObservedStart {
   /** Everything the handler wrote to the real stderr sink. */
+  // ハンドラーが実際の標準エラーに書いた内容すべて。
   stderr: string;
   /** Everything the handler wrote to the real stdout sink. */
+  // ハンドラーが実際の標準出力に書いた内容すべて。
   stdout: string;
   /** What escaped the handler, if anything. */
+  // ハンドラーの外へ伝わった例外などがあれば、その値。
   thrown: unknown;
 }
 
@@ -201,6 +204,9 @@ interface ObservedStart {
  * "exactly one operator-facing line, no usage dump, no stack trace" contract
  * observable: anything extra the handler prints lands in `stderr`/`stdout`.
  */
+// PID ファイルへの書き込みで failure が出るチャネル起動を1回実行し、プロセスの実際の標準出力・標準エラーを捕捉し、process.exit を例外に置き換える。
+// モジュールの代替ではなく実際の出力先を見ることで、運用者向けに1行だけ出し、使い方やスタックトレースを出さない仕様を検証できる。
+// 余計な表示は必ず stderr または stdout に現れる。
 const startWithPidfileFailure = async (
   failure: unknown,
 ): Promise<ObservedStart> => {
@@ -255,6 +261,7 @@ const startWithPidfileFailure = async (
 };
 
 /** Non-empty lines, which is the operator-visible surface. */
+// 運用者が実際に見る、空行以外の行。
 const linesOf = (text: string): string[] =>
   text
     .split('\n')
@@ -266,6 +273,8 @@ const linesOf = (text: string): string[] =>
  * stderr line carrying `Error: <reason>`, nothing on stdout, no yargs usage
  * dump and no stack frames.
  */
+// 対応済みの失敗1件につき仕様全体を確認する。
+// 終了コード1、標準エラーは Error: <reason> の1行だけ、標準出力は空、yargs の使い方とスタックフレームは表示しない。
 const expectSingleOperatorLine = (
   observed: ObservedStart,
   reason: string,
@@ -317,6 +326,8 @@ describe('writeServiceInfoOrExit error mapping', () => {
   it('maps a held pidfile lock to one line naming the lock and its stale recovery', async () => {
     // Mirrors pidfile-lock.ts: `code: 'ELOCKED'` plus a message that already
     // states the automatic stale-lock recovery window.
+    // pidfile-lock.ts と同じ形式。
+    // code は ELOCKED で、メッセージ自体に古いロックが自動回収されるまでの時間を含む。
     const reason =
       'Channel pidfile lock /home/u/.qwen/channels/service.pid.lock is held; an abandoned lock recovers automatically after 30 seconds.';
     const failure = Object.assign(new Error(reason), { code: 'ELOCKED' });
@@ -331,6 +342,7 @@ describe('writeServiceInfoOrExit error mapping', () => {
   it('maps the process start token refusal to one line carrying the reason', async () => {
     // pidfile.ts throws this code-less, from a module-private helper, so a
     // `code`-based predicate structurally cannot catch it.
+    // pidfile.ts のモジュール内専用ヘルパーがコードなしで投げるため、code だけを見る条件では判別できない。
     const reason =
       'Unable to read the process start token for PID 4242; refusing to write an impersonable Channel pidfile.';
     const failure = new Error(reason);
@@ -375,6 +387,7 @@ describe('writeServiceInfoOrExit error mapping', () => {
   it('does not swallow an unrelated pidfile write failure', async () => {
     // The widening must stay a widening: an unmapped I/O failure still has to
     // reach the caller as-is instead of being disguised as an operator line.
+    // 対応範囲を広げても、対象外の I/O エラーを運用者向けの定型文に変えず、呼び出し元にそのまま伝える。
     const failure = new Error(
       'ENOSPC: no space left on device',
     ) as NodeJS.ErrnoException;

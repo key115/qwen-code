@@ -1247,6 +1247,9 @@ export default {
   'No models available for the current authentication type ({{authType}}).':
     "No hi ha models disponibles per al tipus d'autenticació actual ({{authType}}).",
   // Needs translation
+  //
+  // 日本語
+  // 要翻訳
   ' (not in model registry)': ' (not in model registry)',
 
   // ============================================================================
@@ -1978,6 +1981,9 @@ export default {
     "Configura la interfície de la barra d'estat de Qwen Code",
 
   // === Core: added from PR #3328 ===
+  //
+  // 日本語
+  // === PR #3328 で追加したコアの項目 ===
   'Open the memory manager.': 'Obre el gestor de memòria.',
   'Save a durable memory to the memory system.':
     'Desa una memòria duradora al sistema de memòria.',
@@ -2065,6 +2071,9 @@ export default {
   '中国 (China) - 阿里云百炼': 'Xina - 阿里云百炼',
 
   // Stats Dashboard — Category 2
+  //
+  // 日本語
+  // 統計ダッシュボードのカテゴリ 2
   'Activity Heatmap': "Mapa d'activitat",
   Less: 'Menys',
   More: 'Més',
@@ -2084,12 +2093,18 @@ export default {
   'Show usage statistics dashboard.': "Mostra el tauler d'estadístiques d'ús.",
 
   // Stats Dashboard — keyboard hints (not translated)
+  //
+  // 日本語
+  // 統計ダッシュボードのキーボード案内（翻訳対象外）
   'tab \xB7 esc': 'tab \xB7 esc',
   'tab \xB7 r dates \xB7 \u2190\u2192 month \xB7 esc':
     'tab \xB7 r dates \xB7 \u2190\u2192 month \xB7 esc',
   'tab \xB7 r dates \xB7 esc': 'tab \xB7 r dates \xB7 esc',
 
   // Stats Dashboard — missing labels
+  //
+  // 日本語
+  // 統計ダッシュボードで不足していたラベル
   'API Requests': "Sol·licituds d'API",
   'Tool Calls': "Crides d'eines",
   'Success rate': "Taxa d'èxit",
@@ -2101,6 +2116,9 @@ export default {
   'In/Out': 'Ent/Sort',
 
   // === History collapse/expand commands ===
+  //
+  // 日本語
+  // === 履歴を折りたたむ・展開するコマンド ===
   'Set history to collapse by default when resuming a session':
     'Establir la història per reduir-se per defecte en reprendre una sessió',
   'Set history to expand by default when resuming a session':
@@ -2120,6 +2138,9 @@ export default {
   'History collapsed: {{n}} messages hidden. Use /history expand-now to show.':
     'Història reduïda: {{n}} missatges ocults. Utilitzeu /history expand-now per mostrar.',
   // Update command
+  //
+  // 日本語
+  // アップデートのコマンド
   'Exact-version updates require a standalone installation. Install version {{version}} manually using your installation method.':
     'Les actualitzacions a una versió concreta requereixen una instal·lació independent. Instal·leu manualment la versió {{version}} amb el vostre mètode d’instal·lació.',
   'Check for Qwen Code updates and install if available':
@@ -2189,6 +2210,9 @@ export default {
   // ============================================================================
   // reload-plugins command
   // ============================================================================
+  //
+  // 日本語
+  // reload-plugins コマンド
   '{{count}} extension': '{{count}} extension',
   '{{count}} extensions': '{{count}} extensions',
   '{{count}} command': '{{count}} command',
@@ -2677,6 +2701,9 @@ export default {
   // ============================================================================
   // Token Plan / Coding Plan
   // ============================================================================
+  //
+  // 日本語
+  // Token Plan と Coding Plan
   'You can get your Token Plan API key here':
     'Podeu obtenir la vostra clau API del Token Plan aquí',
   'API key is stored in settings.env. You can migrate it to a .env file for better security.':
@@ -2797,6 +2824,9 @@ export default {
   // ==========================================================================
   // Auto-skill curator (/curator command)
   // ==========================================================================
+  //
+  // 日本語
+  // スキルの自動整理（/curator コマンド）
   'Maintain project auto-skills based on recent use.':
     "Gestiona les habilitats automàtiques del projecte segons l'ús recent.",
   'Show project auto-skill lifecycle status.':

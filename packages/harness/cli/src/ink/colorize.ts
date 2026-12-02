@@ -28,6 +28,12 @@ import type { Color, TextStyles } from './styles.js';
  * Must run BEFORE the tmux clamp — if tmux is running inside a VS Code
  * terminal, tmux's passthrough limitation wins and we want level 2.
  */
+// VS Code、Cursor、code-server、Coder が使う xterm.js は 2017 年から True Color に対応しているが、コンテナでは COLORTERM=truecolor が未設定の場合がある。
+// chalk の supports-color は TERM_PROGRAM=vscode を認識せず、256 色の判定でレベル 2 になる。
+// このとき RGB 色は 6×6×6 色に近似され、例のオレンジが淡いサーモン色になる。
+// NO_COLOR や FORCE_COLOR=0 による明示的な無色指定を尊重し、引き上げはレベル 2 の場合だけ行う。
+// デスクトップ版 VS Code は自ら変数を設定してレベル 3 なので影響しない。
+// tmux 内ではその中継制約を優先してレベル 2 に戻すため、ここは tmux の制限より先に実行する。
 function boostChalkLevelForXtermJs(): boolean {
   if (process.env['TERM_PROGRAM'] === 'vscode' && chalk.level === 2) {
     chalk.level = 3;
@@ -55,10 +61,19 @@ function boostChalkLevelForXtermJs(): boolean {
  * globalSettings.env, so reading it here is correct. chalk is a singleton, so
  * this clamps ALL truecolor output (fg+bg+hex) across the entire app.
  */
+// tmux は True Color の SGR をセルに保持するが、外側の端末が terminal-overrides で Tc/RGB を宣言する場合だけその色を再出力する。
+// 既定設定では背景のシーケンスが渡らず、iTerm2 などの暗いプロファイルでは既定背景の黒になる。
+// レベル 2 に制限すると chalk が 256 色を出力し、tmux はそのまま中継できる。
+// grey93（255）は rgb(240,240,240) と見た目が同じ。
+// Tc を設定した環境でも制限は不要ながら差はほぼ見えず、検出のため起動時に tmux の子プロセスを増やす利点は乏しい。
+// TMUX は tmux 自身が疑似端末に設定し globalSettings.env からは来ないためここで読める。
+// chalk は単一の共有インスタンスなので、制限はアプリ全体の前景色・背景色・16 進色に及ぶ。
 function clampChalkLevelForTmux(): boolean {
   // bg.ts sets terminal-overrides :Tc before attach, so truecolor passes
   // through — skip the clamp. General escape hatch for anyone who's
   // configured their tmux correctly.
+  // bg.ts は接続前に terminal-overrides の :Tc を設定して True Color を中継できるため制限を省く。
+  // 適切に tmux を設定している場合にも、この方法で制限を外せる。
   if (process.env['QODEER_TMUX_TRUECOLOR']) return false;
   if (process.env['TMUX'] && chalk.level > 2) {
     chalk.level = 2;
@@ -88,6 +103,8 @@ function isGnuScreenCompatibilityLayer(): boolean {
  * SGR, especially when users force COLORTERM=truecolor. Keep screen at 256
  * colors unless a power user explicitly opts into truecolor.
  */
+// GNU screen の疑似端末は screen-256color を宣言しても、特に COLORTERM=truecolor を強制した場合、24 ビットの SGR が壊れることがある。
+// 明示的に True Color を選んだ場合を除き、screen は 256 色に保つ。
 function clampChalkLevelForGnuScreen(): boolean {
   if (process.env[`${BRAND_FIXED_ENV_PREFIX}SCREEN_TRUECOLOR`] === '1') return false;
   if (isGnuScreenCompatibilityLayer() && chalk.level > 2) {
@@ -100,6 +117,9 @@ function clampChalkLevelForGnuScreen(): boolean {
 // Computed once at module load — terminal/tmux environment doesn't change mid-session.
 // Order matters: boost first so terminal multiplexers can re-clamp afterwards.
 // Exported for debugging — tree-shaken if unused.
+// 端末と tmux の環境はセッションの途中で変わらないので、モジュール読み込み時に一度だけ計算する。
+// 先に色数を上げ、後から多重化端末が制限を掛け直せる順序にする。
+// デバッグ用にエクスポートするが、未使用ならビルド時に除かれる。
 export const CHALK_BOOSTED_FOR_XTERMJS = boostChalkLevelForXtermJs();
 export const CHALK_CLAMPED_FOR_TMUX = clampChalkLevelForTmux();
 export const CHALK_CLAMPED_FOR_GNU_SCREEN = clampChalkLevelForGnuScreen();
@@ -119,6 +139,7 @@ export const colorize = (
   }
 
   // Theme tokens may use bare ANSI names, while raw Ink styles use ansi:name.
+  // テーマのトークンには ANSI の色名だけを指定する場合があり、Ink の生のスタイルでは ansi:name の形式を使う。
   if (/^(?:ansi:)?[a-z]+$/i.test(color)) {
     const value = color.toLowerCase().replace(/^ansi:/, '');
     switch (value) {
@@ -221,6 +242,9 @@ export const colorize = (
  * This is the inverse of parsing ANSI codes - we generate them from structured styles.
  * Theme resolution happens at component layer, not here.
  */
+// chalk で文字列に TextStyles を適用する。
+// ANSI を解析する処理の逆で、構造化されたスタイルからコードを生成する。
+// テーマの解決はコンポーネント側で行う。
 export function applyTextStyles(text: string, styles: TextStyles): string {
   let result = text;
 
@@ -229,6 +253,8 @@ export function applyTextStyles(text: string, styles: TextStyles): string {
   // Desired order (outermost to innermost):
   //   background > foreground > text modifiers
   // So we apply: text modifiers first, then foreground, then background last.
+  // chalk は後の呼び出しほど外側を囲むため、入れ子にしたい順序の逆で適用する。
+  // 外側から背景、前景、文字装飾の順になるよう、まず文字装飾、次に前景、最後に背景を付ける。
 
   if (styles.inverse) {
     result = chalk.inverse(result);
@@ -256,11 +282,14 @@ export function applyTextStyles(text: string, styles: TextStyles): string {
 
   if (styles.color) {
     // Color is now always a raw color value (theme resolution happens at component layer)
+    // 色は常に実際の色の値を受け取る。
+    // テーマはコンポーネント層で解決する。
     result = colorize(result, styles.color, 'foreground');
   }
 
   if (styles.backgroundColor) {
     // backgroundColor is now always a raw color value
+    // backgroundColor は常に色の値そのものを持つ。
     result = colorize(result, styles.backgroundColor, 'background');
   }
 
@@ -271,6 +300,8 @@ export function applyTextStyles(text: string, styles: TextStyles): string {
  * Apply a raw color value to text.
  * Theme resolution should happen at component layer, not here.
  */
+// 生の色の値をテキストに適用する。
+// テーマの解決はこの処理に入る前にコンポーネント層で行う。
 export function applyColor(text: string, color: Color | undefined): string {
   if (!color) {
     return text;

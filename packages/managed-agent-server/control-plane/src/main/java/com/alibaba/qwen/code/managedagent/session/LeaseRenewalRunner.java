@@ -20,6 +20,9 @@ import java.util.function.Consumer;
 /**
  * Shared in-process dispatch deduplication and daemon lease-renewal scheduler
  * for control-plane coordinators and workspace services.
+ *
+ * 制御プレーンのコーディネーターと Workspace サービスで共有する、プロセス内のディスパッチ重複
+ * 排除とデーモンのリース更新スケジューラー。
  */
 public final class LeaseRenewalRunner implements AutoCloseable {
     private final String owner;
@@ -33,6 +36,8 @@ public final class LeaseRenewalRunner implements AutoCloseable {
     public LeaseRenewalRunner(String owner, String threadName) {
         // The owner lands in VARCHAR(128) claim/dispatch columns; refuse a
         // PAD SPACE fold of another holder's identity at the boundary.
+        // 保有者は処理権・ディスパッチの VARCHAR(128) 列に保存する。PAD SPACE により別の保有者の識別子と
+        // 同一視される値は入口で拒否する。
         this.owner = BrokerValues
                 .requireWorkerOwner(owner, "owner");
         Objects.requireNonNull(threadName, "threadName");
@@ -55,6 +60,9 @@ public final class LeaseRenewalRunner implements AutoCloseable {
      * Submits {@code work} to {@code executor} if {@code key} is not already
      * active in this instance, always clearing the active guard once {@code work}
      * finishes or submission fails.
+     *
+     * このインスタンスで key がまだアクティブでなければ work を executor に投入する。
+     * 完了時や投入失敗時には必ずアクティブ状態のガードを解除する。
      */
     public boolean dispatchOnce(ExecutorService executor, String key, Runnable work) {
         if (!active.add(key)) {

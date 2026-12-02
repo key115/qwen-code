@@ -5,6 +5,14 @@
 //! - CGEvent / SkyLight SPI for background mouse and keyboard injection
 //! - NSRunningApplication / NSWorkspace for app enumeration and lifecycle
 //! - CGWindow / ScreenCaptureKit for window enumeration and screenshots
+//!
+//! cua-driver-rs の macOS 用バックエンド。
+//!
+//! macOS でバックグラウンド操作を提供するため、以下の API を使う。
+//! - UI ツリーの走査と要素の操作にはアクセシビリティ（AX）API を使う。
+//! - バックグラウンドでのマウス・キーボード入力には CGEvent と SkyLight SPI を使う。
+//! - アプリの列挙とライフサイクル管理には NSRunningApplication と NSWorkspace を使う。
+//! - ウィンドウの列挙とスクリーンショットには CGWindow と ScreenCaptureKit を使う。
 
 #[cfg(target_os = "macos")]
 pub mod apps;
@@ -49,6 +57,9 @@ use cua_driver_core::tool::ToolRegistry;
 
 /// Register all macOS tools.  For programs that don't restructure `main`
 /// (e.g. test harnesses), the overlay is skipped.
+///
+/// macOS のすべてのツールを登録する。テストハーネスなど `main` の
+/// 構造を変更しないプログラムでは、オーバーレイを省略する。
 pub fn register_tools() -> ToolRegistry {
     register_tools_with_compat(false)
 }
@@ -57,6 +68,11 @@ pub fn register_tools() -> ToolRegistry {
 /// computer-use compat mode. `compat=true` swaps the regular `screenshot`
 /// tool for the window-scoped variant (pid + window_id required,
 /// JPEG @ 85%, text note pointing at pixel tools).
+///
+/// `register_tools` と同じ登録処理で、呼び出し元が Claude Code の
+/// コンピューター操作互換モードを選べる。`compat=true` のときは
+/// 通常の `screenshot` をウィンドウ単位のツールに置き換える。pid と window_id が
+/// 必須で、品質 85% の JPEG と、ピクセル操作ツールの案内を返す。
 pub fn register_tools_with_compat(compat: bool) -> ToolRegistry {
     #[cfg(target_os = "macos")]
     {
@@ -81,6 +97,17 @@ pub fn register_tools_with_compat(compat: bool) -> ToolRegistry {
 /// the regular `screenshot` tool is replaced by a window-scoped variant
 /// (pid + window_id required, JPEG @ 85%, text note pointing at pixel
 /// tools). See `tools::screenshot_compat`.
+///
+/// macOS の全ツールを登録し、カーソルオーバーレイ用のチャネルを初期化する。
+///
+/// オーバーレイを実際に表示するには、この関数の
+/// 後で `main()` が OS のメインスレッドから
+/// `platform_macos::cursor::overlay::run_on_main_thread()` を呼ぶ必要がある。
+///
+/// `compat=true` は Claude Code のコンピューター操作互換モードを
+/// 有効にし、通常の `screenshot` をウィンドウ単位のツールに
+/// 置き換える。pid と window_id が必須で、品質 85% の JPEG と、
+/// ピクセル操作ツールの案内を返す。`tools::screenshot_compat` を参照。
 pub fn register_tools_with_cursor(
     cfg: cursor_overlay::CursorConfig,
     compat: bool,
@@ -100,6 +127,11 @@ pub fn register_tools_with_cursor(
 ///
 /// This is used by the canonical SDK runtime. The original public constructor
 /// remains unchanged for callers that do not host protected consent.
+///
+/// コンストラクターで設定した保護対象ホストを使い、macOS の全ツールを登録する。
+///
+/// 標準の SDK ランタイムが使う。保護された同意処理をホストしない
+/// 利用側には、元の公開コンストラクターを引き続き提供する。
 pub fn register_tools_with_cursor_and_provider(
     provider: Option<std::sync::Arc<dyn cua_driver_core::consent::ProtectedConsentProvider>>,
     cfg: cursor_overlay::CursorConfig,

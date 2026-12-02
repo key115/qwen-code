@@ -7,6 +7,8 @@ const RETRY_DELAYS_MS = [10, 20, 30, 40, 50] as const;
 // it during a synchronous hold, so an operation outlasting this window lets a
 // second process take the lock over mid-operation. Every locked pidfile
 // operation must stay a bounded handful of local syscalls.
+// proper-lockfile は取得時に1回だけロックの更新時刻を記録し、同期的に保持する間は更新しない。
+// 処理がこの期間を超えると実行途中でも別のプロセスがロックを引き継げてしまうので、ロックを取る PID ファイルの操作は少数のローカルシステムコールで終わる範囲に限る。
 const STALE_LOCK_MS = 10_000;
 const sleepState = new Int32Array(new SharedArrayBuffer(4));
 
@@ -19,6 +21,8 @@ function sleepSync(ms: number): void {
  * stale-recoverable lock directory. The dependency's sync API rejects its own
  * retries option, so brief contention is retried explicitly here.
  */
+// proper-lockfile の不可分に作成できるロックディレクトリを使い、放置されたロックを回収できる状態で短い同期処理を実行する。
+// 依存先の同期 API は自身の retries オプションを拒否するため、一時的な競合はこちらで明示的に再試行する。
 export function withChannelPidfileLock<T>(
   filePath: string,
   operation: () => T,

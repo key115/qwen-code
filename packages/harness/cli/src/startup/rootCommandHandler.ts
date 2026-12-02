@@ -145,6 +145,7 @@ const DEFAULT_MAX_OLD_SPACE_SIZE_MB = 8192;
 const MAX_OLD_SPACE_SIZE_FLAG = /--max[-_]old[-_]space[-_]size(?:=|\s|$)/;
 
 /** Writes the trace once the mode's last startup milestone is reached; exit always writes. */
+// モードの起動で最後の節目に達するとトレースを書き出す。終了時は常に書き出す。
 function startupTraceOptions(
   mode: 'interactive' | 'headless' | 'daemon' | 'acp',
 ): StartupTraceRecorderOptions {
@@ -189,6 +190,9 @@ export function getNodeMemoryArgs(isDebugMode: boolean): string[] {
   // Single-process startup cannot change the current process' V8 heap limit
   // after Node has already started. Return the default args for launch paths
   // that still create a child CLI process.
+  // 単一プロセスで起動すると、Node の起動後にそのプロセスの
+  // V8 ヒープ上限は変更できない。CLI の子プロセスを
+  // 作る起動経路向けに既定の引数を返す。
   return [`--max-old-space-size=${DEFAULT_MAX_OLD_SPACE_SIZE_MB}`];
 }
 
@@ -215,6 +219,9 @@ function shouldRunEarlyTerminalCapabilityDetection(
   // Windows cmd/PowerShell/ConPTY can deliver probe responses and user Enter
   // bytes through the same raw-mode stdin window. Keep the module preload, but
   // avoid attaching an early data listener before Ink owns stdin.
+  // Windows の cmd/PowerShell/ConPTY では、端末調査への応答と
+  // ユーザーの Enter が同じ raw モードの標準入力に届く場合がある。モジュールの
+  // 先読みは維持し、Ink が標準入力を管理するまでデータリスナーを接続しない。
   return process.platform !== 'win32';
 }
 
@@ -266,6 +273,8 @@ async function buildStartupWarnings(
   try {
     // Captured before the first await: Config.initialize() consumes and clears
     // this list, and this function runs as a floating promise.
+    // 最初の await の前に取得する。Config.initialize() はこの一覧を
+    // 消費して消去し、この関数を呼ぶ側は Promise の完了を待たない。
     const pendingDirectories = config.getPendingIncludeDirectories();
     const useAlternateBuffer = isAlternateBufferEnabled(config);
     const [rawStartupWarnings, userStartupWarnings] = await Promise.all([
@@ -295,6 +304,10 @@ async function buildStartupWarnings(
  * root command's action in commands/index.ts, so main() only owns the
  * process-level setup that must happen before any command runs.
  */
+// argv 確定後にルートコマンドが必要とする、起動方針、設定読み込み、
+// 認証、３本の起動処理を実行する。commands/index.ts の
+// ルートコマンドのアクションから呼ぶため、main() が
+// 担当するのは各コマンドに先立つプロセス全体の初期化だけ。
 export async function handleRootCommand(
   argv: CliArgs,
   preparedWorkspace: StartupWorkspace | undefined,
@@ -477,6 +490,10 @@ export async function handleRootCommand(
   // runs AFTER all async cleanup handlers (SessionEnd hooks, WorktreeRemove, etc.).
   // If consolePatcher.cleanup ran earlier, those handlers' runLogger calls would
   // bypass the patcher and leak to the terminal in non-debug mode.
+  // consolePatcher の後片付けを registerCleanup ではなくプロセスの 'exit' に登録し、
+  // 非同期の終了処理（SessionEnd フック、WorktreeRemove など）がすべて終わった後に実行する。
+  // consolePatcher.cleanup を先に実行すると、終了処理内の runLogger
+  // 呼び出しがパッチを通らず、デバッグモード以外でも端末に出てしまう。
   process.on('exit', consolePatcher.cleanup);
 
   dns.setDefaultResultOrder(
@@ -550,6 +567,8 @@ export async function handleRootCommand(
 
   // We are now past pre-config handling. It is safe to perform expensive
   // initialization that may have side effects.
+  // 設定読み込み前の処理は完了した。ここからは副作用を
+  // 伴い得る重い初期化を行える。
   const userResourcesDone = beginStartupStep('user_resources');
   const sharedRuntime = usesSharedRuntime(argv);
   const daemonEntry = startupMode.kind === 'daemon';
@@ -648,6 +667,8 @@ export async function handleRootCommand(
 
   // Storage must be initialized before session operations (listing,
   // resuming) so they see the project identifier.
+  // セッションの列挙や再開でプロジェクト識別子を使えるよう、
+  // それらの操作より先にストレージを初期化する。
   const storageInitializeStartedAt = Date.now();
   await config.storage.initialize();
   logStartupPhase('storage_initialize', storageInitializeStartedAt);
@@ -657,6 +678,8 @@ export async function handleRootCommand(
 
   // SessionEnd has its own shutdown phase so unrelated cleanup cannot consume
   // the hook's timeout budget before it runs.
+  // 他の後片付け処理がフック開始前にタイムアウト時間を使い切らないよう、
+  // SessionEnd 専用の終了段階を設ける。
   registerSessionEndCleanup(async (reason) => {
     await flushPendingAsyncRewakeHooks();
     await activeInteractiveConfig.getHookSystem()?.fireSessionEndEvent(reason);
@@ -678,6 +701,9 @@ export async function handleRootCommand(
   // Builtin exit options win over headless: --list-sessions etc. run under a
   // 'command' framework, and CI/piped environments are detected as headless,
   // so the headless branch must not claim them.
+  // --list-sessions などの組み込みの即時終了オプションはヘッドレスより優先する。
+  // これらは 'command' 用の Framework で動作し、CI やパイプ接続環境は
+  // ヘッドレスと判定されるため、ヘッドレス側で処理してはならない。
   switch (selectBuiltinExitOption(argv)) {
     case 'listExtensions': {
       const { runListExtensionsOption } = await import(
@@ -725,6 +751,9 @@ export async function handleRootCommand(
     // Windows-only: drop stdin bytes the previous CLI invocation left in
     // libuv's pipeline so a stale "↓ Enter" doesn't auto-dismiss the next
     // dialog. See flushStaleStdinOnStartup for details.
+    // Windows のみ、前回の CLI が libuv のパイプラインに残した標準入力を
+    // 破棄し、古い "↓ Enter" が次のダイアログを意図せず閉じるのを防ぐ。
+    // 詳細は flushStaleStdinOnStartup を参照。
     await flushStaleStdinOnStartup();
     startTerminalCapabilitiesDetectionForInteractive(startupPolicy, settings);
 
@@ -753,6 +782,8 @@ export async function handleRootCommand(
 
   // Cross-session peer messaging. Never fatal: a session that cannot bind
   // simply has no peers.
+  // セッション間のピアメッセージング。バインドできなくても致命的なエラーにはせず、
+  // ピアなしで継続する。
   let stopCrossSessionMessaging: (() => Promise<void>) | undefined;
   registerCleanup(async () => {
     await stopCrossSessionMessaging?.();
@@ -826,6 +857,7 @@ export async function handleRootCommand(
   const startupWarnings = await startupWarningsPromise;
 
   // Handle session resume flags.
+  // セッション再開のフラグを処理する。
   let resumedSessionData: SessionResumeData | undefined = undefined;
   let session: SessionHandle | undefined;
   let sessionUi: SessionUiBinding | undefined;

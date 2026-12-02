@@ -1,4 +1,6 @@
 //! Parity check for `double_click` text format + error wording.
+//!
+//! `double_click` のテキスト形式とエラー文言を参照実装と照合する。
 
 use std::io::{Read, Write};
 use std::time::{Duration, Instant};
@@ -41,6 +43,7 @@ fn main() {
     }
 
     // Find a Chrome window to click on (same approach as click_parity).
+    // click_parity と同様に、クリック先となる Chrome のウィンドウを探す。
     let lw = req(
         &mut pipe,
         r#"{"method":"call","name":"list_windows","args":{}}"#,
@@ -68,6 +71,7 @@ fn main() {
         .unwrap();
 
     // 1. Missing target with valid pid+window_id.
+    // 1. 有効な pid と window_id を渡し、対象を省略する。
     let r1 = req(
         &mut pipe,
         &format!(
@@ -83,6 +87,7 @@ fn main() {
     println!("Missing-target err OK");
 
     // 2. Partial xy: x without y.
+    // 2. 座標のうち x のみを指定し、y を省く。
     let r2 = req(
         &mut pipe,
         &format!(
@@ -98,6 +103,7 @@ fn main() {
     println!("Partial-xy err OK");
 
     // 3. Both element_index AND xy.
+    // 3. element_index と xy の両方を指定する。
     let r3 = req(
         &mut pipe,
         &format!(
@@ -113,6 +119,7 @@ fn main() {
     println!("Both-modes err OK");
 
     // 4. element_index without window_id.
+    // 4. window_id を省き、element_index を指定する。
     let r4 = req(
         &mut pipe,
         &format!(
@@ -128,6 +135,7 @@ fn main() {
     println!("Element-without-window err OK");
 
     // 5. Real pixel double-click.
+    // 5. ピクセル座標で実際にダブルクリックする。
     let dc_req = format!(
         r#"{{"method":"call","name":"double_click","args":{{"pid":{pid},"window_id":{wid},"x":300,"y":300}}}}"#
     );

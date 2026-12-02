@@ -49,6 +49,10 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * SQL — one operation per command, saved with the command and resolved by a
  * replay of its key, settled only from the Turn's own committed facts, and
  * never a Session barrier.
+ *
+ * D7-1。ターン入力とキャンセルを永続化したコマンド操作として実際の SQL で検証する。
+ * コマンドごとに操作は 1 つで、コマンドとともに保存し、キーの再送で同じ操作を取得する。
+ * 確定の根拠はターン自身のコミット済みの事実に限り、セッションの受付を妨げない。
  */
 class ManagedTurnCommandOperationTest {
     static final String TENANT = "turn-command-tenant";
@@ -120,6 +124,7 @@ class ManagedTurnCommandOperationTest {
         assertThat(replay.turnId()).isEqualTo(admitted.turnId());
         assertThat(replay.operationId()).isEqualTo(admitted.operationId());
         // An in-store replay probe answers the same original operation.
+        // ストア内の再生確認は元と同じ操作を返す。
         assertThat(submit("submit-1", "digest-1").operationId())
                 .isEqualTo(admitted.operationId());
         refused(() -> store.replayCommand(TENANT, "SUBMIT_TURN", "submit-1",
@@ -142,6 +147,7 @@ class ManagedTurnCommandOperationTest {
 
         // Completion is admission, not the Turn's outcome: a later Turn
         // failure leaves the completed operation as it was.
+        // 完了が示すのは入力の受付である。後からターンが失敗しても、完了済みの操作は変わらない。
         store.failTurn(TENANT, sessionId, admitted.turnId(), OWNER,
                 "hosted_harness_unavailable", "gone");
         assertThat(operation(admitted.operationId()))
@@ -158,6 +164,8 @@ class ManagedTurnCommandOperationTest {
                 OWNER);
         // The Harness already held the prompt (its reply was lost): the
         // dispatcher adopts the attachment's epoch instead of a receipt.
+        // Harness はすでにプロンプトを保持しているが応答を失った。ディスパッチャーは受領記録の代わりに
+        // 接続のエポックを採用する。
         store.recordRecoveryAdmission(TENANT, sessionId, admitted.turnId(),
                 OWNER, null, null, "epoch-recovered", 0);
         OperationRecord operation = operation(admitted.operationId());
@@ -184,6 +192,9 @@ class ManagedTurnCommandOperationTest {
     // D7-2: a null epoch does not prove non-admission (R10-4). An input
     // whose submit no Harness answered parks, and only the Session journal
     // decides it: the prompt's submitInput commit completes it.
+    // D7-2。エポックが null でも未受理とは断定できない（R10-4）。どの Harness からも送信の応答がなかっ
+    // た入力は保留され、セッションジャーナルだけで判定する。プロンプトの submitInput コミットがあれば
+    // 完了とする。
     @Test
     void anInputWhoseSubmitNoHarnessAnsweredParksUntilTheJournalDecides() {
         Admission admitted = attemptedThenFailed("submit-1");
@@ -198,10 +209,14 @@ class ManagedTurnCommandOperationTest {
         assertThat(store.findParkedOperations(50)).containsExactly(due);
         // No managed journal, then a live one without the commit: a writer
         // may still commit the admission, so nothing is proven.
+        // 管理ジャーナルがなく、その後に稼働中のジャーナルが見つかっても該当コミットがない場合、
+        // 書き込み元が今後受理をコミットする可能性がある。どちらの結果も確定できない。
         assertThat(acceptance(admitted)).isEqualTo(AcceptanceVerdict.unknown());
         managedHead("ACTIVE", 0);
         assertThat(acceptance(admitted)).isEqualTo(AcceptanceVerdict.unknown());
         // A sealed journal takes a new writer, which may still commit it.
+        // 封印済みのジャーナルが新しい書き込み元を受け入れれば、その書き込み元がまだコミットできる場合が
+        // ある。
         jdbc.update("UPDATE ma_session_head SET state = 'SEALED'");
         assertThat(acceptance(admitted)).isEqualTo(AcceptanceVerdict.unknown());
         journalAdmission(admitted, "c".repeat(64));
@@ -217,6 +232,7 @@ class ManagedTurnCommandOperationTest {
         assertThat(completed.failureCode()).isNull();
         assertThat(store.findParkedOperations(50)).isEmpty();
         // A settled outcome is never rewritten.
+        // 一度確定した結果を書き換えることはない。
         assertThat(store.settleParkedOperation(due,
                 AcceptanceVerdict.notCommitted("hosted_harness_unavailable"),
                 0)).isFalse();
@@ -225,18 +241,23 @@ class ManagedTurnCommandOperationTest {
     // A journal that no writer can extend any more, and that compaction has
     // not touched, is complete: its missing commit proves the input never
     // landed, and it fails with its Turn's code.
+    // どの書き込み元も延長できず、コンパクションも受けていないジャーナルは完全である。
+    // そこにコミットがなければ入力が届かなかったことが確定し、ターンのコードで失敗する。
     @Test
     void anInputFailsOnceItsCompleteJournalLacksTheAdmission() {
         Admission admitted = attemptedThenFailed("submit-1");
         managedHead("DELETING", 0);
         // A commit under the same prompt with another payload is not this
         // input's admission: nothing is proven either way.
+        // 同じプロンプトでもペイロードの異なるコミットは、この入力の受理を示さない。受理・未受理のどちら
+        // も確定できない。
         journalAdmission(admitted, "d".repeat(64));
         assertThat(acceptance(admitted)).isEqualTo(AcceptanceVerdict.unknown());
         jdbc.update("DELETE FROM ma_session_journal_tx");
         assertThat(acceptance(admitted)).isEqualTo(
                 AcceptanceVerdict.notCommitted("hosted_harness_unavailable"));
         // Once compaction starts the journal may have lost the commit.
+        // コンパクションが始まった後は、ジャーナルから当該コミットが失われた可能性がある。
         jdbc.update("UPDATE ma_session_head SET state = 'DELETED',"
                 + " compacted_through_revision = 1");
         assertThat(acceptance(admitted)).isEqualTo(AcceptanceVerdict.unknown());
@@ -260,6 +281,10 @@ class ManagedTurnCommandOperationTest {
     // a complete journal while the first had missed the admission. Here every
     // statement autocommits, weaker than READ COMMITTED, and that race lands
     // right after the first statement that reads the journal.
+    // #14443 のレビュー。ジャーナル行と先頭を 1 つのステートメントで読む。2 回に分けると、その間に受付
+    // と削除がコミットされ、READ COMMITTED では 2 回目の読み取りで完全なジャーナルに見えても 1
+    // 回目は受付を見逃し得る。ここでは各ステートメントが自動コミットとなり、READ COMMITTED
+    // より弱い条件で、最初にジャーナルを読んだ直後にこの競合を起こす。
     @Test
     void anAdmissionCommittedBetweenTheEvidenceReadsIsNeverReadAsMissing() {
         Admission admitted = attemptedThenFailed("submit-1");
@@ -504,6 +529,8 @@ class ManagedTurnCommandOperationTest {
         assertThat(store.findParkedOperations(50)).isEmpty();
         // The open Turn still refuses the close, as before D7-1; its pending
         // cancel is not a Session operation.
+        // D7-1 の導入前と同様に、ターンが開いていればクローズは拒否する。そのターンの保留中のキャンセル
+        // はセッション操作には当たらない。
         refused(() -> store.beginOperation(TENANT, sessionId,
                 OperationKind.CLOSE, "actor", "close-1", "close-digest"),
                 HttpStatus.CONFLICT, "turn_active");
@@ -692,6 +719,8 @@ class ManagedTurnCommandOperationTest {
 
     // S2 (#18149): a wake staged before the CAS leaves the certificate due
     // now, so the park still succeeds, spends no retry, and redispatches at once.
+    // S2（#18149）。CAS 前に起床を用意すると証明上の期限は現在時刻となる。保留に成功し、再試行回数を
+    // 消費せず、直ちに再ディスパッチする。
     @Test
     void anActionParkWhoseCertificateIsDueReleasesTheTurnForImmediateDispatch() {
         Admission turn = actionParkableTurn();
@@ -778,6 +807,7 @@ class ManagedTurnCommandOperationTest {
                         + " wake_seal_parked_approval_revision = 0 WHERE session_id = ?",
                 prompt, now.get() + 1000, sessionId);
         // Only the columns JdbcManagedActionStore.apply writes for an Action.
+        // Action に対して JdbcManagedActionStore.apply が書き込む列だけを用意する。
         jdbc.update("INSERT INTO ma_session_record (tenant_id,session_id,"
                         + "domain,record_id,revision,gmt_create,record_kind,state,action_id,action_version,"
                         + "options_json,prompt_id) VALUES (?,?,'action','action',1,1,"
@@ -806,6 +836,7 @@ class ManagedTurnCommandOperationTest {
     }
 
     // The parking producer is the separately reviewed #14700 dependency.
+    // 保留を生成する処理は、別途レビュー済みの依存変更 #14700 に含まれる。
     private void seedParkedCancel(Admission cancel) {
         jdbc.update("UPDATE ma_operation SET state = 'RECOVERY_BLOCKED', phase = 'RECOVERY_BLOCKED',"
                         + " admission_stage = 'JAVA_DURABLE', delivery_state = 'BLOCKED',"
@@ -871,6 +902,7 @@ class ManagedTurnCommandOperationTest {
     }
 
     // A Turn a Harness has admitted, released by its dispatcher.
+    // Harness が受理し、ディスパッチャーが解放したターン。
     Admission admit(String key) {
         Admission admitted = submit(key, "digest-" + key);
         claim(admitted);
@@ -882,6 +914,8 @@ class ManagedTurnCommandOperationTest {
 
     // A Turn whose dispatcher sent the submit and then failed it without
     // any Harness answer: no event epoch, but the submission mark is set.
+    // ディスパッチャーが送信後、どの Harness からも回答がないまま失敗としたターン。イベントのエポック
+    // はないが、送信済みのマークは設定されている。
     Admission attemptedThenFailed(String key) {
         Admission admitted = submit(key, "digest-" + key);
         claim(admitted);
@@ -910,6 +944,8 @@ class ManagedTurnCommandOperationTest {
 
     // The row the Harness's submitInput commit leaves: keyed by operation
     // and prompt, carrying the payload digest without its prefix.
+    // Harness の submitInput コミットで残る行。操作とプロンプトをキーとし、接頭辞を除いた
+    // ペイロードダイジェストを持つ。
     void journalAdmission(Admission turn, String contentDigest) {
         String promptId = store.findTurn(TENANT, sessionId, turn.turnId())
                 .orElseThrow().promptId();

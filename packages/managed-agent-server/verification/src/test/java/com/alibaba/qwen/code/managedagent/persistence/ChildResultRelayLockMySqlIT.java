@@ -27,6 +27,11 @@ import static org.assertj.core.api.Assertions.assertThat;
  * matches the session scope without the record's primary key takes next-key
  * locks across the Session, so an unrelated child run's commit waits behind a
  * classification that has nothing to do with it.
+ *
+ * 実際の InnoDB で、分類時にロックを伴う読み取りを検証する。H2 ではミラーの状態遷移を確認できる
+ * が、ロック範囲を確認できるのは MySQL だけである。レコードの主キーを使わずセッションのスコープ
+ * だけで照合すると、セッションにまたがるネクストキーロックを取得し、無関係な子の実行のコミット
+ * まで分類待ちになる。
  */
 class ChildResultRelayLockMySqlIT {
     private static final String TENANT = "tenant-relay-lock";

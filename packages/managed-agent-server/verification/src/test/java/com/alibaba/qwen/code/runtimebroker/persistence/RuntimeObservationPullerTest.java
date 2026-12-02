@@ -62,6 +62,10 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * End-to-end H2 + loopback HTTP verification for Phase 3b observation-pull,
  * single-puller binding claims across Broker replicas, publisher detach,
  * staged delivery list/acknowledge, and post-restart durable adoption.
+ *
+ * フェーズ 3b の観測データの取得、Broker レプリカ間でバインディングの取得担当を一つに絞る操作
+ * 権、公開側のデタッチ、準備済み配信の一覧と受領確認、再起動後の永続状態の引き継ぎを、H2
+ * とループバック HTTP で一貫して検証する。
  */
 class RuntimeObservationPullerTest {
     private static final ObjectMapper MAPPER = new ObjectMapper();
@@ -143,6 +147,7 @@ class RuntimeObservationPullerTest {
         RuntimeBrokerService brokerB = newBroker("broker-b");
 
         // Acquire Runtime Session on brokerA and seed unsettled background run call-1.
+        // brokerA で Runtime セッションを取得し、未確定のバックグラウンド実行 call-1 を準備する。
         HttpResponse<String> acquired = postBroker(serverA, "/tool-sessions:acquire", Map.of(
                 "protocolVersion", 1,
                 "requestId", "acq-1",
@@ -155,11 +160,15 @@ class RuntimeObservationPullerTest {
         seedBackgroundRun(binding.getBindingId(), binding.getGeneration(), "call-1");
 
         // While attached, scanning both brokerA and brokerB stages nothing (worker answers status=attached).
+        // アタッチ中は、brokerA と brokerB の両方で走査しても配信用データは作られない。ワーカーは
+        // status=attached と返す。
         brokerA.runObservationScanOnce().toCompletableFuture().join();
         brokerB.runObservationScanOnce().toCompletableFuture().join();
         assertThat(stageStore.highestStagedSequence("call-1")).isZero();
 
         // Populate worker outbox (output seq 1 + terminal seq 2), then detach publisher via HTTP!
+        // ワーカーの outbox に出力（シーケンス 1）と終端（シーケンス 2）を入れ、HTTP で公開側をデタッチ
+        // する。
         workerOutbox.add(outputEntry("call-1", 1L, "seg-1", "page-1", "man-1", "bg-out\n"));
         workerOutbox.add(terminalEntry("call-1", 2L, "man-2"));
         sealWriter();
@@ -176,6 +185,8 @@ class RuntimeObservationPullerTest {
         assertThat(workerAttached.get()).isFalse();
 
         // Both brokers scan concurrently; single-puller claim ensures clean staging + terminal ackThrough=2!
+        // 両 Broker が同時に走査する。取得担当を一つに絞る操作権によって正しく配信が準備され、終端の
+        // ackThrough は 2 になる。
         brokerA.runObservationScanOnce().toCompletableFuture().join();
         brokerB.runObservationScanOnce().toCompletableFuture().join();
         waitUntil(() -> stageStore.highestStagedSequence("call-1") == 2L && observedAckThroughs.contains(2L));
@@ -188,6 +199,8 @@ class RuntimeObservationPullerTest {
                 Integer.class, harnessSessionId)).isEqualTo(1);
 
         // Seed a second active background run call-2, then close brokerA & brokerB to simulate full Broker restart!
+        // 二つ目のアクティブなバックグラウンド実行 call-2 を用意してから brokerA と brokerB を閉じ、
+        // Broker 全体の再起動を模擬する。
         seedBackgroundRun(binding.getBindingId(), binding.getGeneration(), "call-2");
         serverA.close();
         brokerA.close();
@@ -196,11 +209,14 @@ class RuntimeObservationPullerTest {
         openServices.clear();
 
         // Start a brand-new Broker instance (brokerC) with empty in-memory maps — NO acquire call!
+        // メモリ内マップが空の新しい Broker インスタンス brokerC を起動する。acquire は呼ばない。
         RuntimeBrokerService brokerC = newBroker("broker-c");
         RuntimeBrokerHttpControllerTestFixture serverC = newHttpServer(brokerC);
 
         acquireWriter();
         // 1. Publisher re-attach adopts durable binding + Runtime Session and returns observedRuns!
+        // 1. 公開側の再アタッチが永続化済みのバインディングと Runtime セッションを引き継ぎ、
+        // observedRuns を返す。
         HttpResponse<String> reattached = postBroker(
                 serverC,
                 "/tool-sessions/" + runtimeSessionId + ":publisher",
@@ -219,6 +235,7 @@ class RuntimeObservationPullerTest {
         assertThat(reattachedJson.getJSONObject("observedRuns").getLongValue("call-1")).isEqualTo(2L);
 
         // 2. Staged deliveries list & acknowledge succeed over HTTP under active writer lease!
+        // 2. 有効な書き込みリースの下で、準備済み配信の一覧取得と受領確認が HTTP 経由で成功する。
         HttpResponse<String> listed = postBroker(
                 serverC,
                 "/harness-sessions/" + harnessSessionId + "/staged-deliveries/list",
@@ -246,6 +263,8 @@ class RuntimeObservationPullerTest {
         assertThat(stageStore.highestStagedSequence("call-1")).isZero();
 
         // 3. Public task cancel (stopBackgroundProcess) on restarted brokerC adopts durable session and settles call-2!
+        // 3. 再起動後の brokerC の公開タスクキャンセル（stopBackgroundProcess）が永続化済みセッションを
+        // 引き継ぎ、call-2 を確定する。
         ToolExecutionRecord stopped = brokerC.stopBackgroundProcess(TENANT, harnessSessionId, "call-2")
                 .toCompletableFuture().join();
         assertThat(stopped.isTerminal()).isTrue();
@@ -269,6 +288,9 @@ class RuntimeObservationPullerTest {
         // Full Broker restart: brokerC has empty in-memory maps, and no
         // publisher re-attach precedes the cancel, so stop must adopt the
         // durable Session itself rather than 404 on the raw registry.
+        // Broker 全体の再起動後は brokerC のメモリ内マップが空で、キャンセルの前に公開側の再アタッチも
+        // ない。そのため停止処理自身が永続化済みセッションを引き継ぐ必要があり、メモリ内レジストリに記録
+        // がないだけで 404 にしてはならない。
         serverA.close();
         brokerA.close();
         openServers.clear();
@@ -306,6 +328,8 @@ class RuntimeObservationPullerTest {
 
         // A mismatched caller tenant on the empty-registry Broker must 404
         // before adoption: no binding recovery, no control RPC, no settlement.
+        // レジストリが空の Broker で呼び出し側のテナントが一致しなければ、引き継ぎ前に 404 を返す。
+        // バインディング回復、制御 RPC、結果の確定はいずれも行わない。
         assertThatThrownBy(() -> brokerC.stopBackgroundProcess(
                 "other-tenant", harnessSessionId, "call-xtenant")
                 .toCompletableFuture().join())
@@ -320,6 +344,7 @@ class RuntimeObservationPullerTest {
         RuntimeBrokerHttpControllerTestFixture server = newHttpServer(owner);
         RuntimeBrokerService blind = newBroker("broker-blind", false);
         // Scan by hand only, the blind replica first.
+        // 自動走査を止めて手動でのみ走査し、状態を把握していないレプリカから始める。
         for (RuntimeBrokerService broker : List.of(owner, blind)) {
             broker.configureStageStore(stageStore, Duration.ofSeconds(30), Duration.ofHours(1), 50, 100L);
         }

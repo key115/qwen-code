@@ -39,12 +39,16 @@ type Props = {
    *
    * @default dots
    */
+  // スピナーの種類。
+  // 利用できる種類は cli-spinners の一覧を参照。
+  // 既定は dots。
   type?: SpinnerName;
 };
 
 /**
  * Spinner.
  */
+// スピナー
 function Spinner({ type = 'dots' }: Props) {
   const [frame, setFrame] = useState(0);
   const spinner = spinners[type];

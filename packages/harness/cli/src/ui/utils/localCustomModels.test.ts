@@ -88,6 +88,7 @@ function createHarness(initial: SettingsRoot = {}) {
   } as unknown as SettingsService;
   const manager = new CustomProviderManager(settingsService);
   // CRUD tests isolate the upstream; cancellation tests below restore the real check.
+  // 作成・取得・更新・削除のテストは上流を分離し、後続のキャンセルのテストでは実際のチェックに戻す。
   vi.spyOn(manager, 'check').mockResolvedValue(undefined);
   const registry = new CustomProviderRegistry();
   registry.replace(loaded.merged.providers);

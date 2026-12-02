@@ -14,6 +14,8 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 
 // Mock setFlagSettingsInput from settings.js to avoid touching the real
 // module state / cache during tests.
+// テストで実際のモジュール状態やキャッシュを変更しないよう、settings.js の
+// setFlagSettingsInput をモックに置き換える。
 vi.mock('./settings.js', () => ({
   setFlagSettingsInput: vi.fn(),
 }));
@@ -191,13 +193,17 @@ describe('loadSettingsFromFlag', () => {
   it('exits when inline JSON is not an object literal', () => {
     // Starts with { and ends with } but the content is an array
     // (NB: [] wouldn't trigger the json branch so we keep the detection on braces)
-    const bad = '{}'; // Empty object is actually valid — use a non-object-looking literal instead
+    // 先頭と末尾は波括弧だが、中身は配列になっている。
+    // [] だけでは JSON 用の分岐を通らないため、判定に使われる波括弧を残す。
+    const bad = '{}'; // Empty object is actually valid — use a non-object-looking literal instead （空のオブジェクト自体は有効なので、代わりにオブジェクトに見えないリテラルを使う。）
     // Need something like: `{"foo"}` — starts/ends with braces but invalid
+    // `{"foo"}` のように波括弧で始まり波括弧で終わる、不正な JSON が必要。
     const bad2 = '{"foo"}';
     expect(() => loadSettingsFromFlag(bad2)).toThrow('process.exit called');
     expect(exitSpy).toHaveBeenCalledWith(1);
 
     // The simple `{}` case should succeed (empty object is valid)
+    // `{}` は有効な空のオブジェクトなので成功する。
     loadSettingsFromFlag(bad);
     expect(setFlagInputMock).toHaveBeenCalledExactlyOnceWith({});
   });

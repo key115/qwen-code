@@ -103,7 +103,7 @@ export const ToolStatsDisplay: React.FC = () => {
       activeKey=""
       onTabChange={() => {}}
     >
-      {/* Header */}
+      {/* Header（ヘッダー） */}
       <Box>
         <Box width={TOOL_NAME_COL_WIDTH}>
           <Text bold color={theme.text.primary}>
@@ -127,7 +127,7 @@ export const ToolStatsDisplay: React.FC = () => {
         </Box>
       </Box>
 
-      {/* Divider */}
+      {/* Divider（区切り線） */}
       <Box
         borderStyle={getBorderStyle('panel')}
         borderBottom={true}
@@ -138,14 +138,14 @@ export const ToolStatsDisplay: React.FC = () => {
         width="100%"
       />
 
-      {/* Tool Rows */}
+      {/* Tool Rows（ツールごとの行） */}
       {activeTools.map(([name, stats]) => (
         <StatRow key={name} name={name} stats={stats} />
       ))}
 
       <Box height={1} />
 
-      {/* User Decision Summary */}
+      {/* User Decision Summary（ユーザーが選んだ操作の集計） */}
       <Text bold color={theme.text.primary}>
         User Decision Summary
       </Text>
@@ -190,7 +190,7 @@ export const ToolStatsDisplay: React.FC = () => {
         </Box>
       </Box>
 
-      {/* Divider */}
+      {/* Divider（区切り線） */}
       <Box
         borderStyle={getBorderStyle('panel')}
         borderBottom={true}

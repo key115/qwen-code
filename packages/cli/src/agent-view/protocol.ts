@@ -73,6 +73,11 @@ export interface AgentViewLaunchFile {
    * sessionIds for directory naming, but the native session store keeps the
    * original spelling; resuming with a rewritten id fails on
    * case-sensitive filesystems.
+   *
+   * 日本語
+   * --resume に渡す、元の表記を保持した ID。ストアはディレクトリ名に使う
+   * sessionId を正規化するが、ネイティブのセッションストアは元の表記を保持する。
+   * 大文字と小文字を区別するファイルシステムでは、表記を書き換えた ID で再開すると失敗する。
    */
   resumeSessionId?: string;
   argv: string[];

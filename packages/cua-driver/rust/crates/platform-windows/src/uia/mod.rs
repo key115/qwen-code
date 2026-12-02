@@ -8,6 +8,16 @@
 //! Uses one element-scoped IUIAutomationCacheRequest per visited node. Child
 //! discovery is incremental, so the caller's depth/element limits are checked
 //! before asking an out-of-process provider for more work.
+//!
+//! Windows の UI Automation（UIA）ツリーを走査する。
+//!
+//! macOS の AX ツリーと同じ Markdown 形式で出力する。上の1行目は
+//! インデックス付きの要素、2行目はインデックスのない読み取り専用要素を示す。
+//!
+//! Windows 7 以降で利用できる IUIAutomation COM インターフェースを使う。
+//! 訪問したノードごとに、その要素に限定した IUIAutomationCacheRequest を
+//! 1つ使う。子を段階的に探索し、他プロセスのプロバイダーに追加処理を
+//! 依頼する前に、呼び出し元が指定した深さと要素数の上限を確認する。
 
 use windows::core::{Interface, BSTR};
 use windows::Win32::Foundation::S_OK;
@@ -36,13 +46,20 @@ pub use cache::ElementCache;
 pub use windows_enum::enumerate_top_level_windows;
 
 /// Default cap; callers can override via [`walk_tree_bounded`].
+///
+/// 既定の上限。[`walk_tree_bounded`] を呼ぶときに変更できる。
 pub const DEFAULT_MAX_DEPTH: usize = 25;
 /// Default cap; callers can override via [`walk_tree_bounded`].
+///
+/// 既定の上限。[`walk_tree_bounded`] を呼ぶときに変更できる。
 pub const DEFAULT_MAX_TOTAL_ELEMENTS: usize = 5000;
 
 // Historical aliases — referenced by the thin `walk_cached` shim that
 // keeps the pre-#22865 call signature compiling. `walk_tree_bounded`
 // reads from the caller-supplied caps instead.
+// 以前の別名。#22865 より前のシグネチャの呼び出しを引き続き
+// コンパイルできるよう、薄い `walk_cached` ラッパーが参照する。
+// `walk_tree_bounded` は代わりに呼び出し元の指定する上限を使う。
 #[allow(dead_code)]
 const MAX_DEPTH: usize = DEFAULT_MAX_DEPTH;
 #[allow(dead_code)]
@@ -53,6 +70,12 @@ const MAX_TOTAL_ELEMENTS: usize = DEFAULT_MAX_TOTAL_ELEMENTS;
 /// Same shape for the UIA primary path AND the MSAA fallback (used for
 /// SAL/VCL window classes — see `msaa.rs`). MSAA-only fields use the
 /// `_ptr is IAccessible` / `msaa_role = Some(...)` discriminator.
+///
+/// アクセシビリティツリーの1つのノード。
+///
+/// 通常の UIA 経路と、SAL／VCL ウィンドウクラス用の MSAA 代替経路
+/// （`msaa.rs` を参照）は同じ形式を使う。MSAA 固有のフィールドは
+/// `_ptr is IAccessible` と `msaa_role = Some(...)` で識別する。
 #[derive(Clone)]
 pub struct UiaNode {
     pub element_index: Option<usize>,
@@ -64,37 +87,67 @@ pub struct UiaNode {
     pub actions: Vec<String>,
     /// UIA RuntimeId candidate. It becomes stable only after the revision
     /// manager confirms continuity with `IUIAutomation::CompareElements`.
+    ///
+    /// UIA RuntimeId の候補値。リビジョン管理側が `IUIAutomation::CompareElements` で
+    /// 要素の同一性が継続していることを確認して初めて安定した ID になる。
     pub runtime_id: Option<Vec<i32>>,
     /// Enabled state reported by UIA. `None` is reserved for fallback
     /// backends that cannot establish it.
+    ///
+    /// UIA が報告した有効／無効の状態。`None` はこの
+    /// 状態を確認できない代替バックエンド用に予約する。
     pub enabled: Option<bool>,
     /// Toggle/selection state when the element exposes one of those patterns.
+    ///
+    /// 要素がトグルまたは選択のパターンを公開している場合の、その状態。
     pub selected: Option<bool>,
     /// Raw COM pointer (IUIAutomationElement for UIA path, IAccessible for
     /// MSAA path) as usize. Retained — `ElementCache` Drop releases it via
     /// the `kind`-appropriate vtable.
+    ///
+    /// COM の生ポインターを usize として保持する。UIA 経路では
+    /// IUIAutomationElement、MSAA 経路では IAccessible。`ElementCache`
+    /// の Drop が `kind` に対応する仮想関数テーブルで参照を解放する。
     pub element_ptr: usize,
     /// Screen-coordinate center, captured at walk time to avoid later COM calls.
+    ///
+    /// 以後の COM 呼び出しを省くため、走査時に取得しておいた画面座標系の中心。
     pub center_x: i32,
     pub center_y: i32,
     /// Full screen-coord rect (left, top, right, bottom). Available for
     /// elements that report a meaningful bounding box. Used by the click
     /// tool when `action:"expand"` needs the right-edge offset.
+    ///
+    /// 画面座標系の境界矩形（左、上、右、下）。意味のある境界を返す要素で利用できる。
+    /// クリックツールが `action:"expand"` で右端からのオフセットを必要とする場合に使う。
     pub rect: Option<(i32, i32, i32, i32)>,
     /// MSAA role code (e.g. 0x38 = `ROLE_SYSTEM_BUTTONDROPDOWN`). `Some`
     /// iff this node came from the MSAA walker — the click tool checks
     /// this to route `action:"expand"` to a right-edge SendInput click
     /// instead of an unsupported UIA pattern lookup.
+    ///
+    /// MSAA のロールコード（例として 0x38 は `ROLE_SYSTEM_BUTTONDROPDOWN`）。MSAA の走査で
+    /// 得たノードの場合だけ `Some` になる。クリックツールはこの値を見て、`action:"expand"` を
+    /// 未対応の UIA パターン検索に渡さず、右端への SendInput クリックに振り分ける。
     pub msaa_role: Option<i32>,
     /// Depth in the rendered markdown tree (matches the `lines` indent
     /// level). Defaults to 0 when the node came from a builder that
     /// doesn't track depth.
+    ///
+    /// Markdown 表示ツリー内の深さ。`lines` のインデント段数に
+    /// 一致する。深さを追跡しないビルダーで作ったノードの既定値は 0。
     pub depth: usize,
     /// `element_index` of the nearest actionable ancestor, if any.
     /// Mirrors the markdown's parent-of-this-row.
+    ///
+    /// 操作可能な最も近い祖先がある場合、その `element_index`。
+    /// Markdown 表示におけるこの行の親に対応する。
     pub parent_element_index: Option<usize>,
     /// True when this node is below a UIA Document control. Browser-owned
     /// consent chrome must never match renderer-controlled descendants.
+    ///
+    /// UIA の Document コントロールの子孫なら true。ブラウザー自身が表示する
+    /// 同意 UI と、レンダラーが制御する子孫要素を取り違えてはならない。
     pub in_web_content: bool,
 }
 
@@ -136,6 +189,9 @@ pub(crate) fn partial_tree_result(
     // A timed-out worker generation is retired immediately after this result.
     // Its COM pointers and element indices therefore cannot be action bindings.
     // Keep the completed accessibility facts as display-only evidence.
+    // タイムアウトした世代のワーカーは、この結果を返した直後に退役する。
+    // したがって COM ポインターや要素インデックスは操作対象への参照に
+    // 使えない。取得済みのアクセシビリティ情報は表示専用として残す。
     for node in &mut nodes {
         node.element_ptr = 0;
         node.element_index = None;
@@ -160,6 +216,10 @@ pub(crate) fn partial_tree_result(
 /// Settle every COM reference retained by a completed walk. Actionable
 /// pointers may be transferred into ElementCache; every other pointer must be
 /// released here because UiaNode stores them as raw integers and has no Drop.
+///
+/// 完了した走査で保持したすべての COM 参照の所有権を処理する。
+/// 操作可能なポインターは ElementCache に移せる。それ以外はここで必ず解放する。
+/// UiaNode はポインターを生の整数として格納し、Drop を実装していないため。
 pub(crate) fn settle_node_bindings(
     nodes: &mut [UiaNode],
     backend: UiaBackend,
@@ -216,6 +276,8 @@ impl WalkStatus {
 }
 
 /// Walk the UIA tree for the window with the given HWND.
+///
+/// 指定された HWND のウィンドウの UIA ツリーを走査する。
 pub fn walk_tree(hwnd: u64, query: Option<&str>) -> UiaTreeResult {
     walk_tree_bounded(hwnd, query, DEFAULT_MAX_TOTAL_ELEMENTS, DEFAULT_MAX_DEPTH)
 }
@@ -310,6 +372,9 @@ unsafe fn invoke_menu_element(element_ptr: usize, final_segment: bool) -> Result
 
 /// Resolve and invoke an exact application menu path from fresh UIA state at
 /// every hop. No cached element index survives a menu mutation.
+///
+/// アプリのメニュー階層を1段たどるたびに新しい UIA 状態から対象を正確に
+/// 解決し、実行する。メニューが変更される前の要素インデックスは再利用しない。
 pub fn invoke_menu_path(hwnd: u64, path: &[String]) -> Result<(), String> {
     for depth in 0..path.len() {
         let result = walk_tree(hwnd, None);
@@ -350,6 +415,11 @@ pub fn invoke_menu_path(hwnd: u64, path: &[String]) -> Result<(), String> {
 /// truncate the walk and the rendered markdown identically. Issue #22865:
 /// caps protect against Electron / large web apps that produce 10k+
 /// element trees and blow context windows.
+///
+/// 呼び出し元の指定した上限で UIA ツリーを走査する。`max_elements` と
+/// `max_depth` の制限は走査と Markdown 表示の両方に同じように適用する。
+/// issue #22865。Electron や大規模 Web アプリでは要素が1万件を超えることが
+/// あるので、コンテキストウィンドウを使い切らないように上限を設ける。
 pub fn walk_tree_bounded(
     hwnd: u64,
     query: Option<&str>,
@@ -381,6 +451,10 @@ pub fn walk_tree_bounded_with_runtime_ids(
 /// Incremental variant used by the process-isolated Windows observation
 /// worker. Every callback node is display-only (`element_ptr == 0`), so a
 /// timed-out partial tree can be returned without exposing invalid bindings.
+///
+/// 別プロセスで動く Windows の観測ワーカー向けの逐次版。
+/// 各コールバックのノードは表示専用（`element_ptr == 0`）とする。
+/// タイムアウトで部分ツリーを返す場合も無効な操作対象を公開せずに済む。
 pub fn walk_tree_bounded_with_progress(
     hwnd: u64,
     query: Option<&str>,
@@ -422,6 +496,9 @@ unsafe fn walk_tree_unsafe(
 
 /// The recording caller owns COM initialization through serialization and
 /// release of every retained node binding.
+///
+/// 記録側の呼び出し元が COM の初期化を管理し、シリアライズと、
+/// 保持した各ノードの参照の解放が済むまで維持する。
 pub(crate) unsafe fn walk_tree_for_recording(hwnd: u64) -> UiaTreeResult {
     walk_tree_initialized(
         hwnd,
@@ -459,6 +536,8 @@ unsafe fn walk_tree_initialized(
     // Fetch one visited element at a time. TreeScope_Subtree is deliberately
     // forbidden here: a provider may materialize an unbounded subtree before
     // our max_elements/max_depth guards ever run.
+    // 訪問対象の要素を1つずつ取得する。ここでは意図的に TreeScope_Subtree を使わない。使うと、
+    // max_elements／max_depth を確認する前にプロバイダーが無制限の部分ツリーを生成し得る。
     let cache_req: IUIAutomationCacheRequest = match automation.CreateCacheRequest() {
         Ok(r) => r,
         Err(e) => {
@@ -474,6 +553,7 @@ unsafe fn walk_tree_initialized(
     };
 
     // Properties to pre-fetch.
+    // 先読みするプロパティ。
     for prop in &[
         UIA_ControlTypePropertyId,
         UIA_NamePropertyId,
@@ -490,6 +570,7 @@ unsafe fn walk_tree_initialized(
     }
 
     // Patterns to pre-fetch (for action detection).
+    // 操作可否の判定用に先読みするパターン。
     for pat in &[
         UIA_InvokePatternId,
         UIA_TogglePatternId,
@@ -506,6 +587,7 @@ unsafe fn walk_tree_initialized(
     let _ = cache_req.SetTreeScope(TreeScope_Element);
 
     // Apply control-view filter (same as ControlViewWalker).
+    // ControlViewWalker と同じコントロールビューのフィルターを適用する。
     if let Ok(ctrl_cond) = automation.ControlViewCondition() {
         let _ = cache_req.SetTreeFilter(&ctrl_cond);
     }
@@ -531,6 +613,22 @@ unsafe fn walk_tree_initialized(
     // The UIA pattern dispatches we lose for SALFRAME (Toggle / Select /
     // ExpandCollapse) only matter for WinUI3 controls, which VCL doesn't
     // host. Net win.
+    // LibreOffice／OpenOffice 用の SAL 代替経路。
+    // SAL クラスのウィンドウはすべて MSAA の走査を使う。
+    //
+    // 理由は次の2つ。
+    // 1. SALSUBFRAME、SALMENU、SALTMPSUBFRAME で応答が止まるのを避ける。デーモンの
+    // MTA プールで VCL の UIA プロバイダーが `BuildUpdatedCache(TreeScope.Subtree)` で
+    // 停止し、外側の4秒のタイムアウトを毎回費やしてしまうため。
+    // 2. メインの文書ウィンドウや「回復」ダイアログで使う SALFRAME のロールを
+    // 正確に保つ。UIA でも走査はできるが、組み込みの MSAA→UIA プロキシは
+    // `ROLE_SYSTEM_BUTTONDROPDOWN`（0x38）を、ドロップダウン側だけを指定でき
+    // ない `SplitButton` に変換する。oleacc.dll 経由の MSAA はロールを保持する。
+    // クリックツールは `action:"expand"` を右端への SendInput クリックに振り分け、
+    // たとえば LibreOffice Writer の「Font Color」から SALTMPSUBFRAME の色選択画面を開ける。
+    //
+    // SALFRAME で使えなくなる UIA の Toggle、Select、ExpandCollapse 各パターンが必要なの
+    // は WinUI3 コントロールだけ。VCL はそれをホストしないので、MSAA を使う利点の方が大きい。
     let sal_class: bool = {
         use windows::Win32::UI::WindowsAndMessaging::GetClassNameW;
         let mut buf = [0u16; 64];
@@ -543,6 +641,8 @@ unsafe fn walk_tree_initialized(
 
     // Resolve only the root here. Each visited node is refreshed separately
     // below, after the caller's limits have been checked.
+    // ここで解決するのはルートだけ。各訪問ノードは、
+    // 呼び出し元の上限を確認してから個別に状態を取り直す。
     let uncached = match automation.ElementFromHandle(hwnd_win) {
         Ok(e) => e,
         Err(e) => {
@@ -610,9 +710,24 @@ unsafe fn walk_tree_initialized(
     // wrapper-only node from the primary walk stays the result — better than
     // erasing it AND leaving the consumed `MAX_TOTAL_ELEMENTS` budget intact
     // for the fallback (which would then truncate large trees prematurely).
+    // 電卓、設定、以前の UWP など CoreWindow クラスのアプリ向けの代替処理。
+    // `Windows.UI.Core.CoreWindow` の HWND に `ElementFromHandle(hwnd)` を呼ぶと、
+    // 中身のないラッパーが返る。本来の XAML ツリーはその子ではなく、同じ ProcessId の
+    // 独立した UIA 要素としてデスクトップのルートに登録される。inspect.exe と
+    // 同様、通常の経路で操作できる要素が見つからなければ、ルートから走査する。
+    //
+    // 操作可能なノードが 0 個だった場合にこの処理を行う。通常の経路がラッパーだけの
+    // ノードを追加している場合があるので、`element_index.is_some()` によって判定する。
+    //
+    // 代替の走査には新しい集計バッファを使い、操作可能な要素が実際に見つかったとき
+    // だけ結果を入れ替える。見つからなければ、通常の走査が取得したラッパーを
+    // 結果として残す。結果を消しながら使用済みの `MAX_TOTAL_ELEMENTS` の
+    // 枠を引き継ぐと、大きなツリーを必要以上に早く打ち切ってしまう。
     if nodes.iter().filter(|n| n.element_index.is_some()).count() == 0 {
         // SAL targets use the MSAA path above. Keep this guard as a strict
         // defense against ever re-entering their known-hanging UIA provider.
+        // SAL 系が通るのは上の MSAA 経路。応答が止まることが分かって
+        // いる UIA プロバイダーに再び入らないよう、この判定も厳密に残す。
         let is_sal = {
             use windows::Win32::UI::WindowsAndMessaging::GetClassNameW;
             let mut buf = [0u16; 64];
@@ -658,6 +773,8 @@ unsafe fn walk_tree_initialized(
                     // counter/total aren't read after this point — they're
                     // only used by walk_cached's &mut params for element
                     // indexing inside that call.
+                    // ここでの走査以降、counter と total は読まない。この呼び出し中に walk_cached の
+                    // 可変参照パラメーターで要素インデックスを付けるためだけの値。
                 }
             }
         } else {
@@ -673,6 +790,9 @@ unsafe fn walk_tree_initialized(
             // the 4 s outer timeout (because we skipped the hang-prone
             // fallback). Without this the caller sees an empty tree
             // and no error, which is less actionable.
+            // get_window_state のタイムアウト診断に合わせた tree_markdown を返す。応答が
+            // 止まりやすい代替経路を省いたために外側の4秒のタイムアウトに達しなかった場合でも、
+            // 利用側は同じ対処方法を得られる。これがないとエラーの説明もなく空のツリーが返るだけになる。
             let stub = format!(
                 "- Window <SAL class — empty primary UIA tree>\n\
                  (SAL providers don't expose modal-dialog children via \
@@ -712,6 +832,9 @@ unsafe fn walk_tree_initialized(
 
 /// Resolve the owning process id of `hwnd` via `GetWindowThreadProcessId`.
 /// Returns `None` if the API fails or the HWND is invalid.
+///
+/// `GetWindowThreadProcessId` を使って `hwnd` の所有プロセス ID を取得する。
+/// API 呼び出しに失敗した場合や HWND が無効な場合は `None` を返す。
 unsafe fn pid_from_hwnd(hwnd: windows::Win32::Foundation::HWND) -> Option<u32> {
     use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
     let mut pid: u32 = 0;
@@ -732,6 +855,15 @@ unsafe fn pid_from_hwnd(hwnd: windows::Win32::Foundation::HWND) -> Option<u32> {
 /// (filtered by `ProcessId == target_pid`) and walk descendants from there,
 /// reusing the caller's `cache_req` so the same properties + patterns get
 /// pre-fetched as the primary path.
+///
+/// トップレベルウィンドウのクラスが `Windows.UI.Core.CoreWindow` であるアプリ（電卓、
+/// 設定、従来の UWP など）向けに、UIA ルートから走査する代替経路。
+///
+/// これらのウィンドウに対する `ElementFromHandle(CoreWindow_hwnd)` は空の
+/// ラッパーを返す。本来の XAML ツリーは同じ `ProcessId` を持つ兄弟要素として
+/// デスクトップルートに登録されている。ルートの子を `ProcessId == target_pid` で
+/// 絞り込んで列挙してから子孫を走査する。呼び出し元の `cache_req` を
+/// 再利用し、通常の経路と同じプロパティとパターンを先読みする。
 #[allow(clippy::too_many_arguments)]
 unsafe fn walk_root_by_pid(
     automation: &IUIAutomation,
@@ -768,12 +900,17 @@ unsafe fn walk_root_by_pid(
     // Desktop root discovery is separate from the caller's target-subtree
     // budget, but it is still bounded so a broken desktop provider cannot
     // make an unbounded number of cross-process calls.
+    // デスクトップルートの探索は対象部分ツリーの走査枠と別に扱うが、こちらにも上限を設ける。
+    // 不調なデスクトッププロバイダーへのプロセス間呼び出しが無制限に増えることを防ぐ。
     for _ in 0..512 {
         let Some(current) = elem.take() else { break };
         // Read ProcessId without a cache — root.FindAll didn't use one.
         // VARIANT for VT_I4 (UIA's ProcessId type) puts the int at
         // Anonymous.Anonymous.Anonymous.lVal; mirrors the read_cached_bool
         // pattern below for VT_BOOL.
+        // ルートの FindAll はキャッシュを使わなかったため、ProcessId をキャッシュなしで読む。
+        // UIA の ProcessId は VT_I4 で、VARIANT 内の Anonymous.Anonymous.Anonymous.lVal に
+        // 整数値が入る。下の VT_BOOL 用 read_cached_bool と同様の読み取り方法。
         let pid: u32 = match current.GetCurrentPropertyValue(UIA_ProcessIdPropertyId) {
             Ok(v) => {
                 let raw = v.as_raw();
@@ -851,6 +988,8 @@ unsafe fn walk_incremental_bounded(
 ) {
     // These checks happen before BuildUpdatedCache/GetFirstChildElement. The
     // limits therefore bound provider work, not merely the returned vector.
+    // BuildUpdatedCache や GetFirstChildElement を呼ぶ前に確認し、
+    // 返すベクターの大きさだけでなく、プロバイダーが実行する作業自体を制限する。
     if depth > max_depth {
         status.truncate("uia_max_depth_reached");
         return;
@@ -878,6 +1017,8 @@ unsafe fn walk_incremental_bounded(
     let enabled = read_cached_bool(&element, UIA_IsEnabledPropertyId);
     // Missing UIA state must remain unknown on the structured observation
     // surface. Action discovery keeps its historical best-effort assumption.
+    // 欠けた UIA の状態は、構造化観測の応答でも不明のままにする。アクションの
+    // 検出で使う従来の、得られた情報で可能な限り判定する挙動は保つ。
     let is_enabled = enabled.unwrap_or(true);
     let selected = read_cached_selected(&element);
     let actions = detect_cached_actions(&element, &control_type, is_enabled);
@@ -1111,6 +1252,9 @@ fn read_cached_bool(
 /// Read bounding rect as (center_x, center_y, Some((l,t,r,b))). Returns
 /// rect=None when the element has no meaningful BoundingRectangle (offscreen
 /// containers, structure-only elements).
+///
+/// 境界矩形を (center_x, center_y, Some((l,t,r,b))) として読み取る。画面外のコンテナや構造だけ
+/// を表す要素など、有効な BoundingRectangle を持たないものは rect=None を返す。
 fn read_cached_bounding_rect_full(
     element: &IUIAutomationElement,
 ) -> (i32, i32, Option<(i32, i32, i32, i32)>) {
@@ -1158,6 +1302,9 @@ fn detect_cached_actions(
         // numeric-range controls. Without this entry the slider parent
         // gets actions=[] → marked non-actionable → no `[N]` index in the
         // flat tree, making the slider unaddressable by AutomationId.
+        // RangeValuePattern はスライダー、プログレスバーなど数値範囲を持つコントロールが
+        // 公開する。この項目がないとスライダーの親は actions=[] で操作不能と判定され、
+        // 平坦化されたツリーに `[N]` が付かず、AutomationId で指定できなくなる。
         if element.GetCachedPattern(UIA_RangeValuePatternId).is_ok() {
             actions.push("set_value".into());
         }
@@ -1173,6 +1320,10 @@ fn detect_cached_actions(
         // and bounding rectangle, but without cached Invoke/ExpandCollapse
         // patterns. Index them anyway so click can retry live patterns and then
         // fall back to the coordinate injector if UIA still reports no pattern.
+        // 一部の WPF MenuItem のピアは、名前と有効な境界矩形を持つが、キャッシュ
+        // した Invoke／ExpandCollapse パターンを持たない状態で ControlView に出る。
+        // それでもインデックスを付けておく。クリック時に現在のパターンを調べ直し、
+        // それでも UIA が未対応と返した場合は座標指定に切り替えられるため。
         actions.push("invoke".into());
     }
     actions

@@ -40,6 +40,10 @@ export function getTrustedFoldersPath(): string {
   }
   // Resolve lazily on every call: see settings.ts:getUserSettingsPath for why
   // a top-level const would be stale after `preResolveHomeEnvOverrides()`.
+  //
+  // 日本語
+  // 呼び出しのたびに必要時に解決する。トップレベルの const が
+  // `preResolveHomeEnvOverrides()` の後に古くなる理由は settings.ts の getUserSettingsPath を参照。
   return path.join(Storage.getGlobalQwenDir(), TRUSTED_FOLDERS_FILENAME);
 }
 
@@ -117,7 +121,12 @@ export class LoadedTrustedFolders {
    * Returns true or false if the path should be "trusted". This function
    * should only be invoked when the folder trust setting is active.
    *
+   *
+   * 日本語
+   * パスを信頼するかを true または false で返す。フォルダーの信頼設定が有効な場合だけ呼び出す。
    * @param location path
+   *
+   * 判定するパス。
    * @returns
    */
   isPathTrusted(location: string): boolean | undefined {
@@ -156,6 +165,9 @@ let loadedTrustedFolders: LoadedTrustedFolders | undefined;
 /**
  * FOR TESTING PURPOSES ONLY.
  * Resets the in-memory cache of the trusted folders configuration.
+ *
+ * 日本語
+ * テスト専用。信頼フォルダー設定のメモリ内キャッシュをリセットする。
  */
 export function resetTrustedFoldersForTesting(): void {
   loadedTrustedFolders = undefined;
@@ -177,6 +189,9 @@ function readTrustedFoldersFile(validateRules: boolean): LoadedTrustedFolders {
   const userPath = getTrustedFoldersPath();
 
   // Load user trusted folders
+  //
+  // 日本語
+  // ユーザーの信頼フォルダーを読み込む。
   try {
     if (fs.existsSync(userPath)) {
       const content = fs.readFileSync(userPath, 'utf-8');
@@ -309,6 +324,14 @@ function writeTrustedFolders(
       // real config silently stale. Matches the credential write
       // sites' security posture (sharedTokenManager, oauth-token-storage,
       // file-token-storage all use noFollow:true).
+      //
+      // 日本語
+      // noFollow で、設定パスにあらかじめ置かれたシンボリックリンクをたどらない。
+      // 書き込み先を変えられると、信頼フォルダーの一覧が
+      // 攻撃者の指定先に漏れるか、ユーザーの本来の設定が
+      // 知らされずに古いまま残る。認証情報の保存と同じ防御で、
+      // 認証情報を保存する sharedTokenManager、oauth-token-storage、
+      // file-token-storage はいずれも noFollow:true を使う。
       { encoding: 'utf-8', mode: 0o600, forceMode: true, noFollow: true },
     );
     return nextConfig;
@@ -317,11 +340,14 @@ function writeTrustedFolders(
       release();
     } catch {
       // The atomic write is authoritative; stale-lock cleanup is retryable.
+      //
+      // 日本語
+      // 設定として採用されるのはアトミックな書き込み結果。古いロックの片付けは再試行できる。
     }
   }
 }
 
-/** Is folder trust feature enabled per the current applied settings */
+/** Is folder trust feature enabled per the current applied settings （現在適用中の設定で、フォルダーの信頼機能が有効かどうか。） */
 export function isFolderTrustEnabled(settings: Settings): boolean {
   const folderTrustSetting = settings.security?.folderTrust?.enabled ?? false;
   return folderTrustSetting;
@@ -364,6 +390,14 @@ function loadTrustedFoldersWithOverrides(
     // new trust status without writing"). Mutating the cached singleton here
     // would leak that unconfirmed config into every later loadTrustedFolders()
     // read and persist it on the next setValue().
+    //
+    // 日本語
+    // キャッシュ済みの単一インスタンスを変更せず、新しいインスタンスを返す。
+    // 呼び出し元は仮の設定で信頼状態をプレビューするために上書きを渡す。
+    // 例として useTrustModify の updateTrustLevel は、書かずに新しい信頼状態を確認するために
+    // 設定を組み立てる。ここでキャッシュ済みインスタンスを変更すると、
+    // 暫定設定が以降の loadTrustedFolders() すべてに現れ、
+    // 次の setValue() で永続化されてしまう。
     return new LoadedTrustedFolders(
       { ...folders.user, config: trustConfig },
       folders.errors,
@@ -396,6 +430,9 @@ function trustStatusToResult(status: WorkspaceTrustStatus): TrustResult {
  * strictly inside the IDE workspace root `root`. The IDE decides for its
  * whole workspace; a rule set on a folder below it is more specific and
  * wins, as the most specific rule does within the file.
+ *
+ * 日本語
+ * 信頼設定ファイルで `location` の判定に使うルールが、IDE のワークスペースルート `root` より下のフォルダーにあるかを調べる。IDE はワークスペース全体を判定するが、下位フォルダーのルールの方が具体的なので優先する。これはファイル内で最も具体的なルールを優先するのと同じ。
  */
 function hasTrustRuleBelowRoot(
   trustConfig: Record<string, TrustLevel> | undefined,
@@ -404,6 +441,10 @@ function hasTrustRuleBelowRoot(
 ): boolean {
   // The root itself (or the cwd the IDE answered for) is the IDE's to decide;
   // only a nested location reads the trust file.
+  //
+  // 日本語
+  // ルート自体、または IDE が回答した作業ディレクトリは、IDE が判定する。
+  // より下の場所の場合だけ信頼設定ファイルを参照する。
   if (root === undefined || arePathsEquivalent(location, root)) return false;
   const folders = loadTrustedFoldersWithOverrides(trustConfig);
   const rule = resolveTrustRule(
@@ -424,6 +465,9 @@ function hasTrustRuleBelowRoot(
  * The trust file's decision for `location` when its deciding rule sits
  * strictly inside the IDE workspace root `root`, which then wins over the
  * IDE's answer; `undefined` leaves the decision to the IDE.
+ *
+ * 日本語
+ * 信頼設定ファイルで `location` の判定に使うルールが IDE のワークスペースルート `root` の下にあるとき、その判定を返して IDE の回答より優先する。`undefined` の場合は IDE に判定を委ねる。
  */
 export function getTrustFileDecisionBelowIdeRoot(
   settings: Settings,

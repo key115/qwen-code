@@ -22,6 +22,11 @@ import {
  * only the batch slot, then reports `tool.settled`. Conversation publishes
  * `tool.request` only after it has fired `onRoundEnd`, so the boundary
  * callback order matches the procedural loop.
+ *
+ * 日本語
+ * tool.request ごとに、既存の runToolBatch を呼び出し、ツールのバッチを1回実行します。
+ * ホストの onToolResult と選択・起動・出力のコールバックは、手続き型ループと同様にこの呼び出し内で発火します。
+ * バッチ用の状態だけを書き込み、tool.settled を通知します。Conversation は onRoundEnd の発火後に tool.request を発行するため、境界のコールバックの順序が手続き型ループと一致します。
  */
 export class ToolHandler {
   constructor(

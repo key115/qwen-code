@@ -53,6 +53,7 @@ import {
 /**
  * Error codes for session-related errors.
  */
+// セッション関連のエラーコード。
 export type SessionErrorCode =
   | 'NO_SESSIONS_FOUND'
   | 'INVALID_SESSION_IDENTIFIER';
@@ -61,6 +62,8 @@ export type SessionErrorCode =
  * Error thrown for session-related failures.
  * Uses a code field to differentiate between error types.
  */
+// セッション関連の処理失敗で投げるエラー。
+// code フィールドでエラーの種類を識別する。
 export class SessionError extends Error {
   constructor(
     readonly code: SessionErrorCode,
@@ -73,6 +76,7 @@ export class SessionError extends Error {
   /**
    * Creates an error for when no sessions exist for the current project.
    */
+  // 現在のプロジェクトにセッションがない場合のエラーを作る。
   static noSessionsFound(): SessionError {
     return new SessionError(
       'NO_SESSIONS_FOUND',
@@ -83,6 +87,7 @@ export class SessionError extends Error {
   /**
    * Creates an error for when a session identifier is invalid.
    */
+  // セッション識別子が不正な場合のエラーを作る。
   static invalidSessionIdentifier(
     identifier: string,
     searchDir?: string,
@@ -98,88 +103,125 @@ export class SessionError extends Error {
 /**
  * Represents a text match found during search with surrounding context.
  */
+// 検索で一致したテキストと、その前後の文脈を表す。
 export interface TextMatch {
   /** Text content before the match (with ellipsis if truncated) */
+  // 一致箇所より前のテキスト（省略した場合は省略記号付き）。
   before: string;
   /** The exact matched text */
+  // 一致したテキストそのもの。
   match: string;
   /** Text content after the match (with ellipsis if truncated) */
+  // 一致箇所より後のテキスト（省略した場合は省略記号付き）。
   after: string;
   /** Role of the message author where the match was found */
+  // 一致したメッセージの作成者のロール。
   role: 'user' | 'assistant';
 }
 
 /**
  * Session information for display and selection purposes.
  */
+// 表示や選択に使うセッション情報。
 export interface SessionInfo {
   /** Unique session identifier (transcript filename without .jsonl) */
+  // セッション固有の識別子。トランスクリプトのファイル名から .jsonl を除いたもの。
   id: string;
   /** Transcript filename without extension */
+  // 拡張子を除いたトランスクリプトのファイル名。
   file: string;
   /** Full filename including .jsonl extension */
+  // .jsonl 拡張子を含む完全なファイル名。
   fileName: string;
   /** Absolute transcript path */
+  // トランスクリプトの絶対パス。
   sessionPath?: string;
   /** ISO timestamp when session started */
+  // セッション開始時の ISO 形式のタイムスタンプ。
   startTime: string;
   /** Total number of messages in the session */
+  // セッション内のメッセージ総数。
   messageCount: number;
   /** Number of user-authored messages when projected by the transcript loader. */
+  // トランスクリプトローダーによる変換後の、ユーザーが書いたメッセージ数。
   userMessageCount?: number;
   /** ISO timestamp when session was last updated */
+  // セッションの最終更新時の ISO 形式のタイムスタンプ。
   lastUpdated: string;
   /** Display name for the session (typically first user message) */
+  // セッションの表示名。通常はユーザーの最初のメッセージ。
   displayName: string;
   /** Cleaned first user message content */
+  // 整形済みの最初のユーザーメッセージ。
   firstUserMessage: string;
   /** Whether this is the currently active session */
+  // 現在使用中のセッションかどうか。
   isCurrentSession: boolean;
   /** Display index in the list */
+  // 一覧に表示する番号。
   index: number;
   /** Leaf summary for the session, when one has been generated */
+  // セッションの末端の要約。生成済みの場合に設定する。
   summary?: string;
   /** User-set session title (highest priority for display) */
+  // ユーザーが設定したセッション名。表示時の優先度は最も高い。
   customTitle?: string;
   /** AI-generated session title */
+  // AI が生成したセッションタイトル。
   aiTitle?: string;
   /** Most recent meaningful user prompt */
+  // 直近の意味のあるユーザープロンプト。
   lastPrompt?: string;
   /** Full concatenated content (only loaded when needed for search) */
+  // 全内容を連結したテキスト。検索に必要なときだけ読み込む。
   fullContent?: string;
   /** Processed messages with normalized roles (only loaded when needed) */
+  // ロールを正規化した処理済みメッセージ。必要なときだけ読み込む。
   messages?: Array<{ role: 'user' | 'assistant'; content: string }>;
   /** Search result snippets when filtering */
+  // 絞り込み中に表示する検索結果の抜粋。
   matchSnippets?: TextMatch[];
   /** Total number of matches found in this session */
+  // このセッション内で一致した箇所の合計数。
   matchCount?: number;
   /** Workspace directories recorded in session state */
+  // セッション状態に記録されたワークスペースディレクトリ。
   directories?: string[];
   /** The project root that owns this transcript bucket (for writer rebinding on resume). */
+  // このトランスクリプトの保管先を所有するプロジェクトルート。再開時に書き込み先を結び直すために使う。
   transcriptProjectRoot?: string;
   /** 从既有 Worktree 记录推导的逻辑项目根，与物理 bucket 分离。 */
   originalCwd?: string;
   /** Absolute path to the transcript project directory. */
+  // トランスクリプトを保存するプロジェクトディレクトリの絶対パス。
   transcriptProjectDir?: string;
   /** The worktree path this session came from (for scope attribution). */
+  // セッションを開始したワークツリーのパス。スコープの判定に使う。
   sourceWorktreePath?: string;
   /** Logical project path shown in session pickers, independent of transcript storage. */
+  // セッション選択画面に出す論理上のプロジェクトパス。トランスクリプトの保存場所には依存しない。
   displayProjectPath?: string;
   /** Most recently recorded git branch in the active transcript chain. */
+  // 現在のトランスクリプトの履歴に最後に記録された Git ブランチ。
   gitBranch?: string;
   /** Latest worktree lifecycle state folded from the transcript. */
+  // トランスクリプトを順に集計して得たワークツリーの最新状態。
   worktreeSession?: import('@qwen-code/core').TranscriptWorktreeSession | null;
   /** Transcript file size in bytes. */
+  // トランスクリプトのファイルサイズ（バイト）。
   fileSize?: number;
   /** Whether this session contains /loop command usage. */
+  // このセッションで /loop コマンドを使ったかどうか。
   isLoopSession?: boolean;
   /** True when only bounded picker metadata has been loaded. */
+  // 選択画面に必要な範囲のメタデータだけを読み込んだ場合に true。
   isMetadataOnly?: boolean;
 }
 
 /**
  * Result of resolving a session selection argument.
  */
+// セッション選択用の引数を解決した結果。
 export interface SessionSelectionResult {
   sessionPath: string;
   messages: Message[];
@@ -202,16 +244,24 @@ export interface SessionSelectionResult {
  * @param message - The raw message content to clean
  * @returns Sanitized message suitable for display
  */
+// メッセージを安全に表示できるよう、次の処理を行う。
+// - 改行を空白に置き換える。
+// - 連続した空白を１個にまとめる。
+// - 表示できない文字を除去し、ASCII の 32～126 だけを残す。
+// - 先頭と末尾の空白を除く。
+// 引数：message：整形する前のメッセージ内容。
+// 戻り値：表示用に整形したメッセージ。
 export const cleanMessage = (message: string): string =>
   message
     .replace(/\n+/g, ' ')
     .replace(/\s+/g, ' ')
-    .replace(/[^\x20-\x7E]+/g, '') // Non-printable.
+    .replace(/[^\x20-\x7E]+/g, '') // Non-printable. （表示できない文字。）
     .trim();
 
 /**
  * Extracts the first meaningful user message from conversation messages.
  */
+// 会話メッセージから最初の意味のあるユーザーメッセージを取り出す。
 export const extractFirstUserMessage = (
   messages: readonly Message[],
 ): string => {
@@ -234,6 +284,9 @@ export const extractFirstUserMessage = (
  * @param timestamp - The timestamp to format
  * @param style - 'long' (e.g. "2 hours ago") or 'short' (e.g. "2h")
  */
+// タイムスタンプを相対時間の表記に整える。
+// 引数：timestamp：書式を整えるタイムスタンプ。
+// 引数：style：'long'（例 "2 hours ago"）または 'short'（例 "2h"）。
 export const formatRelativeTime = (
   timestamp: string,
   style: 'long' | 'short' = 'long',
@@ -299,6 +352,7 @@ export const formatRelativeTime = (
 
 export interface GetSessionOptions {
   /** Whether to load full message content (needed for search) */
+  // 検索に必要なメッセージの全文を読み込むかどうか。
   includeFullContent?: boolean;
 }
 
@@ -327,6 +381,7 @@ function toSessionSelectionResult(
 /**
  * Utility class for session discovery and selection.
  */
+// セッションの検出と選択を行うユーティリティクラス。
 export class SessionSelector {
   constructor(private config: Config) {}
 
@@ -334,6 +389,8 @@ export class SessionSelector {
    * Lists independently deduplicated current-worktree and same-repo sessions.
    * Intended for the interactive session picker.
    */
+  // 現在のワークツリーのセッションと同じリポジトリのセッションを、それぞれ重複を除いて列挙する。
+  // 対話型のセッション選択画面で使う。
   async listSessionScopes(
     options: GetSessionOptions = {},
   ): Promise<SessionScopes> {
@@ -353,6 +410,7 @@ export class SessionSelector {
   /**
    * Lists all available sessions for the current project.
    */
+  // 現在のプロジェクトで利用できるセッションをすべて列挙する。
   async listSessions(options: GetSessionOptions = {}): Promise<SessionInfo[]> {
     const sessions = await listSameRepoTranscriptSessions({
       currentProjectRoot: this.config.getSessionArtifactProjectRoot(),
@@ -364,6 +422,7 @@ export class SessionSelector {
   }
 
   /** Lists sessions from every transcript project bucket on demand. */
+  // 要求時に、トランスクリプトの全プロジェクトの保存場所からセッションを列挙する。
   async listAllProjectSessions(
     options: GetSessionOptions = {},
   ): Promise<SessionInfo[]> {
@@ -376,6 +435,7 @@ export class SessionSelector {
   }
 
   /** Resolves the exact session selected in the browser by transcript path. */
+  // 選択画面で指定したセッションをトランスクリプトのパスから特定する。
   async resolveSelectedSession(
     session: SessionInfo,
     signal?: AbortSignal,
@@ -408,6 +468,10 @@ export class SessionSelector {
    * @returns Promise resolving to the found SessionInfo
    * @throws Error if the session is not found or identifier is invalid
    */
+  // 識別子（UUID または数値インデックス）でセッションを検索する。
+  // 引数：identifier：完全な UUID または 1 から始まる番号を指定できる。
+  // 戻り値：見つかった SessionInfo に解決する Promise。
+  // 例外：Error：セッションが見つからない場合、または識別子が不正な場合。
   async findSession(identifier: string): Promise<SessionInfo> {
     const trimmedIdentifier = identifier.trim();
     const sessions = await this.listSessions();
@@ -417,6 +481,7 @@ export class SessionSelector {
     }
 
     // Try to find by UUID first
+    // まず UUID で検索する。
     const sessionByUuid = sessions.find(
       (session) => session.id === trimmedIdentifier,
     );
@@ -425,6 +490,7 @@ export class SessionSelector {
     }
 
     // Parse as index number (1-based) - only allow numeric indexes
+    // 数字だけを、1 から始まる一覧番号として解析する。
     const index = parseInt(trimmedIdentifier, 10);
     if (
       !isNaN(index) &&
@@ -447,6 +513,9 @@ export class SessionSelector {
    * @param resumeArg - Can be a full UUID or an index number (1-based)
    * @returns Promise resolving to session selection result
    */
+  // 再開の引数から対象のセッションを特定する。
+  // 引数：resumeArg：完全な UUID または 1 から始まる番号を指定できる。
+  // 戻り値：セッションの選択結果に解決する Promise。
   async resolveSession(resumeArg: string): Promise<SessionSelectionResult> {
     const trimmedResumeArg = resumeArg.trim();
     try {
@@ -459,6 +528,7 @@ export class SessionSelector {
     } catch (error) {
       if (error instanceof TranscriptSessionError) {
         // Preserve the detailed error message from core (includes searched buckets/worktrees).
+        // どの保存場所やワークツリーを検索したかも含め、コアの詳細なエラーメッセージを維持する。
         throw new SessionError(error.code, error.message);
       }
 
@@ -580,6 +650,7 @@ function asNonEmptyString(value: unknown): string | undefined {
 }
 
 /** Raw concatenated text of a user message, untrimmed. */
+// 前後の空白を取り除かず、ユーザーメッセージからそのまま連結したテキスト。
 function userMessageText(message: Extract<Message, { type: 'user' }>): string {
   const content = message.message.content;
   if (typeof content === 'string') return content;
@@ -606,6 +677,11 @@ function userMessageText(message: Extract<Message, { type: 'user' }>): string {
  * distinguishes these from in-process teammate messages, which are not
  * projected here at all.
  */
+// セッション間メッセージの送信元のピア。それ以外なら undefined。
+// 保存済みの送信元情報は `{ kind: 'human' | string }` 型なので、
+// ピア用のフィールドを読むにはキャストが必要。同一プロセスのチームメイトのメッセージと
+// 区別するのは `kind` ではなく `transport` で、チームメイトの
+// メッセージはここで変換しない。
 function crossSessionOrigin(
   origin: { kind: string } | undefined,
 ): PeerOriginLike | undefined {
@@ -636,12 +712,15 @@ function convertMessageToHistoryItems(
       const rawText = userMessageText(message);
       const peerOrigin = crossSessionOrigin(message.origin);
       // Idle task-notifications are isMeta but should render as ⏺ summary
+      // アイドル中のタスク通知には isMeta が付くが、⏺ の要約として描画する。
       if (rawText && message.origin?.kind === 'task-notification') {
         const item = buildTaskNotificationHistoryItem(rawText);
         if (item) uiHistory.push(item);
       } else if (rawText && peerOrigin) {
         // Peer messages are isMeta too, and without this a row that appeared
         // when the message arrived would vanish the moment the session resumed.
+        // ピアのメッセージにも isMeta が付く。この処理がないと、
+        // 受信時に見えていた行がセッションを再開した瞬間に消えてしまう。
         uiHistory.push(
           buildPeerMessageHistoryItem({ text: rawText, origin: peerOrigin }),
         );
@@ -656,6 +735,9 @@ function convertMessageToHistoryItems(
         // Match the transcript resume projector's extraction exactly: both feed
         // the same resolvePersistedApiErrorDisplay + legacy dedup string-match,
         // so divergent text here would break that comparison.
+        // トランスクリプトの再開用の変換処理と同じ方法でテキストを取り出す。
+        // どちらも resolvePersistedApiErrorDisplay と旧形式の文字列比較による
+        // 重複判定に渡すため、テキストが違うと比較できなくなる。
         const rawError = getAssistantTextBlocks(message).join('').trim();
         if (rawError) {
           uiHistory.push({
@@ -741,6 +823,13 @@ function convertMessageToHistoryItems(
       // generic info-line fallback would just print "Conversation compacted"
       // verbatim, which loses the trigger / token deltas the UI normally
       // shows.
+      // 圧縮の直後に `system/compact_boundary` の印を書き、
+      // 再開時に JSONL トランスクリプトだけで圧縮の境界が分かるようにする。
+      // 構造化した `compactMetadata` を使い、ライブ実行と
+      // 同じ `MessageType.COMPRESSION` 項目に戻して表示する。
+      // 汎用の情報行では "Conversation compacted" と
+      // だけ表示され、普段の UI に出る圧縮のきっかけやトークン数の増減が
+      // 失われる。
       if (message.subtype === 'compact_boundary') {
         const meta = message.compactMetadata;
         uiHistory.push({
@@ -761,6 +850,11 @@ function convertMessageToHistoryItems(
       // same model-visible context as meta user messages. On resume, render the
       // legacy record back as the user-typed `/command args` line so raw XML tags
       // do not leak into the scrollback.
+      // 旧形式の `system/local_command` には、スラッシュコマンドが
+      // <command-name>/foo</command-name>... のような
+      // XML として入る。現在は同じモデル向け情報をメタ属性付きユーザーメッセージで保存する。
+      // 再開時は旧レコードをユーザーが入力した `/command args` 形式に戻し、
+      // スクロールバックに XML を出さない。
       if (message.subtype === 'local_command') {
         const parsed = getDisplayablePromptText(message.content);
         if (parsed) {
@@ -775,6 +869,9 @@ function convertMessageToHistoryItems(
       // Legacy `system/local_command_output` is wrapped in
       // `<local-command-stdout>...`; strip the wrapper so the resumed scrollback
       // shows the same plain output the user originally saw.
+      // 旧形式の `system/local_command_output` は
+      // `<local-command-stdout>...` に包まれている。
+      // この外枠を除き、再開後の履歴に元の出力をそのまま表示する。
       if (message.subtype === 'local_command_output') {
         const stripped = getDisplayablePromptText(message.content);
         if (stripped) {
@@ -815,6 +912,7 @@ function convertMessageToHistoryItems(
 
     case 'attachment':
       // Render queued_command attachments as user messages on resume
+      // 再開時に queued_command の添付をユーザーメッセージとして描画する。
       if (message.attachment?.type === 'queued_command') {
         const prompt = message.attachment['prompt'];
         const text =
@@ -840,6 +938,10 @@ function convertMessageToHistoryItems(
           // user message, so it resumes through here. Without the peer branch it
           // fell to the plain-user case below and redrew the raw
           // `<cross-session-message>` envelope as though the user had typed it.
+          // ターン途中のピアメッセージはユーザーメッセージではなく、この種の
+          // 添付として保存されるため、ここから復元する。ピア用の分岐がないと通常の
+          // ユーザーメッセージになり、
+          // 生の `<cross-session-message>` がユーザーの入力のように表示されていた。
           const peerOrigin = crossSessionOrigin(
             message.attachment['origin'] as { kind: string } | undefined,
           );
@@ -921,6 +1023,8 @@ export type IdentifiedHistoryItemWithoutId = HistoryItemWithoutId & {
  * Projects protocol messages while retaining their stable source UUID for
  * transcript React identity and anchored-window lookup.
  */
+// プロトコルメッセージを表示用に変換する。トランスクリプトにおける React の項目識別と
+// アンカー位置の検索のため、発生元の安定した UUID を維持する。
 export function convertMessagesToIdentifiedHistoryFormats(
   messages: Message[],
 ): { uiHistory: IdentifiedHistoryItemWithoutId[] } {

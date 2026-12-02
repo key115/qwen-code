@@ -77,7 +77,7 @@ describe('reorderHistoryItems', () => {
     const result = reorderHistoryItems(history);
     expect(result.length).toBe(3);
     expect(result[0].type).toBe('tool_group');
-    expect(result[1].id).toBe(3); // ancillary moved here
+    expect(result[1].id).toBe(3); // ancillary moved here（関連項目がここへ移る。）
     expect(result[2].type).toBe('gemini');
   });
 
@@ -88,6 +88,7 @@ describe('reorderHistoryItems', () => {
     ];
 
     // groupIndex (1) is not < item index (0), so no move
+    // groupIndex（1）が項目のインデックス（0）より小さくないため、移動しない。
     expect(reorderHistoryItems(history)).toBe(history);
   });
 
@@ -102,8 +103,8 @@ describe('reorderHistoryItems', () => {
     const result = reorderHistoryItems(history);
     expect(result.length).toBe(4);
     expect(result[0].type).toBe('tool_group');
-    expect(result[1].id).toBe(3); // first ancillary
-    expect(result[2].id).toBe(4); // second ancillary
+    expect(result[1].id).toBe(3); // first ancillary（一つ目の関連項目。）
+    expect(result[2].id).toBe(4); // second ancillary（二つ目の関連項目。）
     expect(result[3].type).toBe('gemini');
   });
 
@@ -115,6 +116,7 @@ describe('reorderHistoryItems', () => {
     ];
 
     // isAncillary is not set, so no relocation
+    // isAncillary が設定されていないため、位置を変えない。
     expect(reorderHistoryItems(history)).toBe(history);
   });
 });

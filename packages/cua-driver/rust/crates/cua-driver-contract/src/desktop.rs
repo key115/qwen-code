@@ -6,6 +6,12 @@
 //! These schemas intentionally expose only the intersection accepted by the
 //! macOS, Linux, and Windows backends. They generate safe client methods but
 //! do not replace the richer platform-owned runtime schemas.
+//!
+//! 各プラットフォームで共通に使うデスクトップ操作ループの契約。
+//!
+//! このスキーマが公開するのは、macOS・Linux・Windows のすべてのバックエンドが
+//! 受け付ける範囲だけである。ここから安全なクライアントメソッドを生成する。
+//! 各プラットフォームが実行時に提供する、より広いスキーマは引き続き個別に管理する。
 
 use crate::{
     ActionResult, ClickInput, ClipboardReadInput, ClipboardReadOutput, ClipboardWriteInput,
@@ -49,6 +55,10 @@ const Z_INDEX_DESCRIPTION: &str = "Higher values are closer to the front. Null m
 // fields and are still converging, while z_index has one portable meaning that
 // consumers need in order to sort safely. This runtime schema intentionally
 // stays outside the typed SDK manifest until that broader shape converges.
+// このスキーマは対象を絞っている。各プラットフォームのウィンドウ情報は
+// フィールドが追加され、共通化の途中だが、利用側が安全に並べ替えるの
+// に必要な z_index の意味は共通である。全体の形式がそろうまで、
+// この実行時スキーマは型付き SDK のマニフェストには含めない。
 pub(crate) fn list_windows_success_output_schema() -> serde_json::Value {
     serde_json::json!({
             "type": "object",
@@ -168,6 +178,11 @@ fn get_desktop_state() -> ToolContract {
 // portable input projection and the versioned observation-revision envelope;
 // the remaining output fields stay additive extensions — the same stance
 // `list_windows` takes above.
+// ウィンドウのスナップショットのペイロードはプラットフォームが
+// 管理する。Markdown 表示と構造化要素の形式はまだ統一されていない。
+// 上の `list_windows` と同じく、共通入力とバージョン付きの
+// 観測リビジョンのエンベロープだけを契約に含め、
+// 残りの出力フィールドは追加可能な拡張として扱う。
 fn get_window_state() -> ToolContract {
     contract::<GetWindowStateInput, WindowStateOutput>(
         "get_window_state",

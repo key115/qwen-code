@@ -64,6 +64,9 @@ PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 # Only pixel/rendering chunks are preserved in evidence PNGs; text/metadata
 # ancillary chunks (tEXt, zTXt, iTXt, iCCP, private chunks) and post-IEND
 # trailing bytes are stripped so per-round tokens cannot leak via screenshots.
+# 証拠用の PNG に残すのは画素と描画に必要なチャンクだけとする。テキストやメタデータの補助
+# チャンク（tEXt、zTXt、iTXt、iCCP、非公開チャンク）と IEND 後の余分なバイトを取り除き、
+# スクリーンショット経由で各ラウンドのトークンが漏れるのを防ぐ。
 PNG_SAFE_CHUNKS = frozenset(
     {
         b"IHDR",
@@ -598,6 +601,7 @@ def collect_round_tokens(manifest, env=None):
     if m and m.group(1):
         tokens.append(m.group(1))
     # Deduplicate and include URL-encoded forms, sorted longest-first.
+    # 重複を除き、URL エンコードした表記も含めて長い順に並べる。
     expanded = set()
     for tok in tokens:
         if len(tok) >= 4:
@@ -690,6 +694,8 @@ def _read_tail_sanitized(file_path, max_bytes, redact_tokens=()):
         return None
     # Read an extra 256-byte overlap before redacting so a per-round token
     # straddling the truncation boundary is still redacted cleanly.
+    # 出力を伏せ字にする前に、切り詰める境界の先まで 256 バイト余分に読む。
+    # ラウンドのトークンがその境界をまたいでも全体を伏せられるようにする。
     overlap = 256
     with open(file_path, "rb") as fp:
         truncated = size > max_bytes
@@ -847,6 +853,8 @@ def collect_and_sanitize_artifacts(
         try_stage(name, candidate, "text")
 
     # 1b. Scan remaining top-level entries up to the DoS cap for audit diagnostics
+    # 手順 1b。監査時の診断に使うため、残りの最上位項目をサービス妨害対策の上限まで走査
+    # する。
     top_entries, top_trunc = _bounded_scandir(src)
     if top_trunc:
         record_drop(f".:directory-scan-truncated-at-{MAX_SCANDIR_ENTRIES}")
@@ -875,6 +883,7 @@ def collect_and_sanitize_artifacts(
         record_drop(f"{name}:disallowed-filename")
 
     # 2. evidence/<NN>-<kebab>.png
+    # 手順 2。evidence 内で連番とケバブケースの名前を持つ PNG を扱う。
     ev_dir = src / "evidence"
     try:
         ev_st = os.lstat(ev_dir)
@@ -900,6 +909,7 @@ def collect_and_sanitize_artifacts(
             try_stage(rel, Path(entry.path), "image")
 
     # 3. logs/<flat>.{log,txt,json}
+    # 手順 3。logs の直下にある .log、.txt、.json ファイルを扱う。
     logs_dir = src / "logs"
     try:
         logs_st = os.lstat(logs_dir)
@@ -1237,6 +1247,10 @@ def run_workload():
         # Return 0 so guest-runner uploads our trusted inconclusive fallback and
         # agent diagnostic logs instead of discarding artifacts_dir on rc != 0;
         # unhandled workload crashes still exit 1 and hit guest-runner's in-memory demotion.
+        # 0 を返して、guest-runner が信頼できる「判定不能」の代替結果とエージェントの診断ログ
+        # をアップロードできるようにする。ゼロ以外を返して artifacts_dir 全体が破棄されるのを
+        # 防ぐ。未処理のワークロードクラッシュ時には従来どおり 1 で終了し、guest-runner
+        # がメモリー内で判定を引き下げる。
         return 0
 
     if not base_url.startswith("http://127.0.0.1:") or not api_key:
@@ -1260,9 +1274,11 @@ def run_workload():
     output_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
 
     # 1. Render read-only PR metadata context
+    # 手順 1。読み取り専用の PR メタデータをコンテキストとして出力する。
     pr_json_path, prev_report_path = write_verify_context_files(context_dir, manifest)
 
     # 2. Base-pin `.qwen/` from baseRefOid
+    # 手順 2。baseRefOid を基準に .qwen/ を固定する。
     try:
         pin_info = pin_base_qwen_dir(workspace_dir, manifest["baseRefOid"], work_root)
     except Exception as exc:
@@ -1271,6 +1287,8 @@ def run_workload():
     summary["skillSha256"] = pin_info["skillSha256"]
 
     # 3. Write clean agent-home settings.json and drop guest root when available
+    # 手順 3。初期状態のエージェント用ホームに settings.json を書き、可能な環境ではゲストの
+    # root 権限を手放す。
     qwen_home, _ = write_agent_settings(agent_home, model=model, base_url=base_url)
     drop_user = resolve_drop_user()
     popen_user_kwargs = {}
@@ -1282,6 +1300,9 @@ def run_workload():
         # Allow the non-root agent to traverse work_root (and its 0700 /work
         # parent) without listing or writing them, while keeping inputs/ and
         # artifacts/ strictly 0700 root:root and context/.qwen read-only.
+        # root 以外のエージェントに、work_root とアクセスモード 0700 の親 /work の通過だけを
+        # 許可し、一覧の取得と書き込みは許可しない。inputs/ と artifacts/ は root:root
+        # 所有で厳密に 0700 のまま、context/.qwen は読み取り専用に保つ。
         ensure_traverse_ancestors(work_root)
         os.chmod(inputs_dir, 0o700)
         os.chmod(artifacts_dir, 0o700)
@@ -1296,6 +1317,7 @@ def run_workload():
         popen_user_kwargs = {"user": uid, "group": gid, "extra_groups": []}
 
     # 4. Build stripped agent environment and detect CLI version
+    # 手順 4。不要な値を取り除いたエージェント環境を構築し、CLI のバージョンを確認する。
     agent_env = {
         "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
         "HOME": str(agent_home),
@@ -1348,6 +1370,7 @@ def run_workload():
     )
 
     # 5. Launch released qwen CLI in its own session under bounded timeout
+    # 手順 5。リリース済みの qwen CLI を独立したセッションで起動し、実行時間に上限を設ける。
     prompt, system_prompt = build_agent_prompts(
         manifest=manifest,
         workspace_dir=workspace_dir,
@@ -1396,6 +1419,8 @@ def run_workload():
         finally:
             # Always reap the entire agent process group (even after exit 0)
             # so background PR subprocesses cannot race artifact collection.
+            # 終了コードが 0 でもエージェントのプロセスグループ全体を必ず回収し、
+            # バックグラウンドの PR サブプロセスが成果物の収集と競合するのを防ぐ。
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
             except OSError:
@@ -1413,6 +1438,7 @@ def run_workload():
     summary["agentTimedOut"] = timed_out
 
     # 6. Collect, sanitize, and validate artifacts fail-closed
+    # 手順 6。成果物を収集して不要な内容を除去し、検証に失敗した場合は受け入れない。
     source_dir = find_agent_round_dir(workspace_dir, output_dir=output_dir)
     if source_dir is not None:
         summary["sourceArtifactDir"] = str(source_dir)
@@ -1421,6 +1447,7 @@ def run_workload():
         source_dir,
         artifacts_dir,
         reserved_log_slots=3,  # workload-summary.json + stdout + stderr
+        # workload-summary.json と標準出力、標準エラー出力。
         redact_tokens=round_tokens,
     )
     summary["collectedFiles"] = stage_info["collected"]

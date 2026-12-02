@@ -12,6 +12,9 @@ export type SandboxStatus =
        * True when backend evidence proves the payload exited. False proves
        * setup failed before exec. Absence remains unknown and must not be
        * interpreted as proof that the payload did not run.
+       *
+       * 日本語
+       * バックエンドの記録で実行対象の終了を確認できた場合は true です。false は、exec の前にセットアップが失敗した証拠です。値がなければ不明のままで、実行対象が動かなかった証拠と見なしてはいけません。
        */
       payloadExitObserved?: boolean;
     }

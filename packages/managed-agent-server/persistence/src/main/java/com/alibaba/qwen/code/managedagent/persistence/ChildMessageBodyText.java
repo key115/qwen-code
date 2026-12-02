@@ -5,7 +5,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 
 import java.nio.charset.StandardCharsets;
 
-/** The child relay's message body read, split from the store's execution logic. */
+/** The child relay's message body read, split from the store's execution logic. （子の中継がメッセージ本文を読み取る処理。ストアの実行ロジックから切り出した。） */
 final class ChildMessageBodyText {
     private ChildMessageBodyText() {}
 

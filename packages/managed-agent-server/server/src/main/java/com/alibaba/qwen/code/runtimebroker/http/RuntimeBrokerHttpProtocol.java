@@ -42,6 +42,14 @@ import java.util.function.Function;
  * parameter is validated but never honored, and every status answers an empty
  * {@code progress} list with {@code firstAvailableSeq} equal to
  * {@code lastSeq}.
+ *
+ * 日本語
+ * 統合 Runtime Broker が Hosted Harness に提供する非公開 HTTP インターフェース。
+ *
+ * <p>raw ツールの即時ディスパッチと、raw ツールまたはプロバイダーの永続化を伴うディスパッチは、
+ * 元の実行ジャーナルを共有する。運用者による結果の確定は利用できない。進捗のストリーミングにも対応せず、実行を取得する GET の
+ * {@code afterSeq} は検証するが結果には反映しない。すべての状態応答で {@code progress} は
+ * 空のリストとし、{@code firstAvailableSeq} は {@code lastSeq} と等しくする。
  */
 final class RuntimeBrokerHttpProtocol implements AutoCloseable {
     static final String ROUTE_PREFIX = "/internal/runtime-broker/v1";
@@ -263,6 +271,11 @@ final class RuntimeBrokerHttpProtocol implements AutoCloseable {
             // Read-only: a reloaded Harness asks which of this Session's
             // Runtime Sessions a live hold row still pins, to restore the
             // close's drain obligation after a restart (#13930 R1-2).
+            //
+            // 日本語
+            // 読み取り専用。再読み込みされた Harness が、この Session の配下で、
+            // 有効な保持レコードがまだ固定している Runtime Session を確認する。
+            // 再起動後にクローズ処理のドレイン義務を復元するためである（#13930 R1-2）。
             if ("POST".equals(exchange.getRequestMethod())
                     && "/tool-sessions:active-holds".equals(relative)) {
                 Map<String, Object> body = requestBody(exchange, "active holds request");
@@ -585,6 +598,9 @@ final class RuntimeBrokerHttpProtocol implements AutoCloseable {
             if (body.containsKey("payloadJson")) {
                 fields.add("payloadJson");
                 // A publication grant travels only with a raw-tool payload.
+                //
+                // 日本語
+                // 公開用の許可情報を渡すのは raw ツールのペイロードだけである。
                 if (body.containsKey("publicationId")) {
                     fields.add("publicationId");
                 }
@@ -663,6 +679,10 @@ final class RuntimeBrokerHttpProtocol implements AutoCloseable {
             boolean reconcile, boolean coolable) {
         // A lost dispatch is asked of the original Runtime when it can answer;
         // a tool v2 reference keeps its UNKNOWN unless reconciliation is requested.
+        //
+        // 日本語
+        // ディスパッチの応答が失われた場合は、応答可能なら元の Runtime に照会する。
+        // ツール v2 の参照は、照合を要求しない限り UNKNOWN のままにする。
         if (record.getState() != ToolExecutionRecord.State.UNKNOWN
                 || (!reconcile && !record.observableAfterLoss())) {
             return CompletableFuture.completedFuture(new ExecutionReconciliation(record,
@@ -671,6 +691,11 @@ final class RuntimeBrokerHttpProtocol implements AutoCloseable {
         // An explicit reconcile asks the Runtime every time, and a mutation's
         // own response never serves the cooldown cache; only pure polling
         // reuses a cooled answer.
+        //
+        // 日本語
+        // 照合を明示的に要求すると、毎回 Runtime に照会する。
+        // 変更操作への応答にはクールダウン期間中のキャッシュを返さない。
+        // 直近の応答を再利用するのは純粋なポーリングだけである。
         CompletionStage<ExecutionReconciliation> observation =
                 reconcile || !coolable
                         ? service.reconcileExecution(harnessSessionId,
@@ -683,6 +708,11 @@ final class RuntimeBrokerHttpProtocol implements AutoCloseable {
         // The automatic ask is best-effort: when the original Runtime cannot be asked
         // or cannot answer, whatever the reason, the record's own UNKNOWN
         // stands rather than the error of the attempt.
+        //
+        // 日本語
+        // 自動照会は可能な範囲で行う。理由を問わず元の Runtime
+        // への照会や応答の取得ができなければ、照会時のエラーで置き換えず、
+        // レコード自体の UNKNOWN を維持する。
         return observation.handle((reconciled, error) -> {
             if (error == null) {
                 return reconciled;
@@ -703,6 +733,11 @@ final class RuntimeBrokerHttpProtocol implements AutoCloseable {
         // A provider call the worker still holds as prepared was never
         // started, and nothing dispatches it a second time: it stays UNKNOWN
         // for the caller, who would otherwise wait for it for ever.
+        //
+        // 日本語
+        // プロバイダー呼び出しがワーカーにまだ準備済みとして残っていれば実行は
+        // 開始されておらず、再度ディスパッチするものもない。
+        // 呼び出し側が永久に完了を待たないよう、UNKNOWN のまま返す。
         boolean neverStarted = "prepared".equals(state)
                 && ProviderRuntimeProtocol.isReference(record.getReference());
         if (record.getState() == ToolExecutionRecord.State.UNKNOWN && !neverStarted
@@ -917,6 +952,10 @@ final class RuntimeBrokerHttpProtocol implements AutoCloseable {
 
     // Package-private for the H0c contract test, which pins this mapping to
     // the wire statuses the Harness replays.
+    //
+    // 日本語
+    // Harness が再生する通信上の状態とこの対応付けを照合する
+    // H0c の契約テストから使えるよう、パッケージプライベートとする。
     static String wireState(ToolExecutionRecord.State state) {
         switch (state) {
             case PREPARED:

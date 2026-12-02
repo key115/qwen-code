@@ -56,6 +56,9 @@ final class AgentTurnExecution {
         // Workflow/Runtime parks have separate settlement paths. A due
         // Harness park enters only the coordinator's read-only observation
         // branch; cancellation still uses the normal dispatch lane.
+        // ワークフローと Runtime の保留にはそれぞれの確定経路がある。期限を迎えた Harness
+        // の保留はコーディネーターの読み取り専用の観測分岐だけに渡し、取消には通常のディスパッチ経路を
+        // 使う。
         return jdbc.query(
                 "SELECT tenant_id, session_id, turn_id FROM ma_turn WHERE status IN ('ACCEPTED', 'RUNNING', 'CANCELLING') AND (dispatch_lease_until IS NULL OR dispatch_lease_until < ? OR " + AgentTurnHandOff.HARNESS_HELD_CANCEL + ") AND (retry_after IS NULL OR retry_after <= ? OR " + AgentTurnHandOff.HARNESS_HELD_CANCEL + ") AND (status = 'CANCELLING' OR error_code IS NULL OR error_code NOT IN ('" + AgentStateStore.WORKFLOW_RECOVERY_BLOCKED + "', '" + AgentStateStore.RUNTIME_RECOVERY_BLOCKED + "')) AND (status = 'CANCELLING' OR NOT EXISTS (SELECT 1 FROM ma_session_worktree w WHERE w.tenant_id = ma_turn.tenant_id AND w.session_id = ma_turn.session_id AND w.state <> 'READY')) ORDER BY gmt_modified ASC LIMIT ?",
                 (result, row) -> new DispatchTarget(
@@ -68,6 +71,8 @@ final class AgentTurnExecution {
         // D7-2: a Turn whose parked Runtime execution still cannot be proved
         // either way waits for its recheck, never for a dispatch. A cancel
         // is not scanned here: the normal sweep owns that lane.
+        // D7-2。保留中の Runtime 実行についてどちらの結果も確認できなければ、Turn は再検査を待ち、
+        // ディスパッチは待たない。取消はここで走査せず、通常の走査が扱う。
         return jdbc.query(
                 "SELECT tenant_id, session_id, turn_id FROM ma_turn WHERE status IN ('ACCEPTED', 'RUNNING') AND error_code = '"
                         + AgentStateStore.RUNTIME_RECOVERY_BLOCKED
@@ -120,6 +125,8 @@ final class AgentTurnExecution {
                 ? now + 15_000L : null;
         // A sampled Harness block can lift. Retain the unsettled outcome
         // and back off its read-only recheck without consuming retry budget.
+        // 観測時に存在した Harness の阻害条件は解消することがある。未確定の結果を維持し、試行予算を消費
+        // せず、読み取り専用の再検査をバックオフする。
         return jdbc.update("UPDATE ma_turn SET error_code = ?,"
                         + " error_message = ?, retry_after = ?, dispatch_owner = NULL,"
                         + " dispatch_lease_until = NULL, gmt_modified = ?,"
@@ -170,6 +177,8 @@ final class AgentTurnExecution {
         long now = clock.millis();
         // D7-2: the park keeps the Turn active so its input stays unsettled.
         // Only a proven cancel may settle it; the recheck drives that cancel.
+        // D7-2。保留に入った Turn はアクティブに保ち、入力を未確定のままにする。確定できるのは取消が証明
+        // された場合だけで、その取消を再検査が進める。
         return jdbc.update("UPDATE ma_turn SET error_code = ?,"
                         + " error_message = ?, retry_after = ?,"
                         + " dispatch_owner = NULL, dispatch_lease_until = NULL,"
@@ -280,6 +289,13 @@ final class AgentTurnExecution {
      * Turn re-submits, while one still unsettled answers the resubmit with the coded
      * duplicate-admission 409 — the caller adopts the attach's epoch and streams instead of
      * withdrawing again (R10-4). Refuses under the same lease guards as the mark.
+     *
+     * G3。試行にイベント epoch がない送信の印を取り消し、新しい Harness 世代で結び直して再送できる
+     * ようにする。epoch が null という事実が証明するのは、受理の応答が届いていないことだけである。
+     * 旧世代で受理が確定済みなら、Turn が再送するとジャーナルの commandId によって冪等に再生する。
+     * まだ確定していなければ、重複受理を示すコード付きの 409 を返す。呼び出し元は再度印を取り消さ
+     * ず、接続の epoch を採用してストリーミングへ移る（R10-4）。印を付けるときと同じリースの条件で
+     * 拒否する。
      */
     boolean withdrawSubmissionAttempted(String tenantId, String sessionId, String turnId, String owner) {
         long now = clock.millis();
@@ -301,6 +317,8 @@ final class AgentTurnExecution {
         // Lock the session row before the turn row: every writer must take
         // the two in this order or InnoDB deadlocks against the
         // session-first paths (e.g. insertCancelCommand).
+        // Turn 行より先に Session 行をロックする。すべての書き込み主体がこの順序を守り、
+        // insertCancelCommand など Session 優先の経路と InnoDB でデッドロックしないようにする。
         storeRows.requireSessionForUpdate(tenantId, sessionId);
         long now = clock.millis();
         // The admission proves coordination made progress, so the retry
@@ -308,6 +326,9 @@ final class AgentTurnExecution {
         // retry_count is not reset — it paces the backoff, which must keep
         // growing across a crash loop that keeps making progress (review
         // round 8, R8-3).
+        // 受理は調整処理が前進した証拠なので、進捗なしの連続失敗を数える試行予算をリセットする。
+        // 一方 retry_count はバックオフの間隔を決めるのでリセットしない。毎回いくらか進んでも異常終了を
+        // 繰り返す場合は間隔を延ばし続ける必要がある（レビュー第8回 R8-3）。
         int updated = jdbc.update("UPDATE ma_turn SET status ="
                         + " CASE WHEN status = 'CANCELLING' THEN status ELSE"
                         + " 'RUNNING' END, harness_event_epoch = ?,"
@@ -369,6 +390,8 @@ final class AgentTurnExecution {
         // retry budget restarts: it counts consecutive failures without
         // progress. retry_count is not reset — it paces the backoff (review
         // round 8, R8-3).
+        // 復旧の受理は調整処理が前進した証拠なので、進捗なしの連続失敗を数える試行予算をリセットする。
+        // バックオフの間隔を決める retry_count はリセットしない（レビュー第8回 R8-3）。
         int updated = jdbc.update("UPDATE ma_turn SET status ="
                         + " CASE WHEN status = 'CANCELLING' THEN status ELSE"
                         + " 'RUNNING' END, harness_event_epoch = ?,"
@@ -467,6 +490,12 @@ final class AgentTurnExecution {
      * fromSourceId}; only deltas of the current in-flight message carry source ids at or after it,
      * so earlier committed rounds stay. The cursor advances past the retraction event in the same
      * transaction whether or not the retraction applied, so a crash cannot re-deliver it.
+     *
+     * retractContinuationOutput と対になるインバンド処理（#13319）。稼働中の Harness でモデル試行を
+     * やり直したとき、置き換えるメッセージの公開済み先頭部分を撤回する。範囲の起点は最初の差分の
+     * ジャーナルシーケンスで、Harness が fromSourceId で報告する。それ以降のソース ID を持つのは現在
+     * 処理中のメッセージの差分だけなので、以前にコミットされたラウンドは残る。撤回の適用有無によらず
+     * 同じトランザクションでカーソルを撤回イベントの先に進めるため、異常終了しても再配送されない。
      */
     void retractHarnessTurnOutput(String tenantId, String sessionId,
             String turnId, String owner, String eventEpoch,
@@ -556,6 +585,8 @@ final class AgentTurnExecution {
     // A Harness source key ends in the journal sequence of its journal event;
     // the boot and epoch prefixes are colon-free by construction but the
     // suffix is what the range compares.
+    // Harness のソースキーは対応するジャーナルイベントのシーケンスで終わる。起動世代と epoch
+    // の接頭辞には構造上コロンが入らず、範囲の比較には末尾のシーケンスを使う。
     static long sourceIdOf(String sourceKey) {
         try {
             return Long.parseLong(
@@ -634,6 +665,9 @@ final class AgentTurnExecution {
         // retry budget restarts: it counts consecutive failures without
         // progress. retry_count is not reset — it paces the backoff (review
         // round 8, R8-3).
+        // 新しいイベントをジャーナルに記録したことは調整処理の前進を証明する。進捗なしの連続失敗を数える
+        // 試行予算はリセットするが、バックオフの間隔を決める retry_count はリセットしない（レビュー第8
+        // 回 R8-3）。
         return jdbc.update("UPDATE ma_turn SET"
                         + " harness_event_epoch = ?,"
                         + " harness_last_event_id = ?, consecutive_failures = 0,"
@@ -693,6 +727,9 @@ final class AgentTurnExecution {
         // idle journal may contain this prompt's completed admission: replay
         // its real result instead of replacing it with cancellation. Owed
         // cleanup stays protected and does not prevent cancelling an unadmitted turn.
+        // ロックとフェンスを適用された書き込み主体は、遅れて来た HTTP 要求を受理できない。
+        // 現在アイドルのジャーナルにも、このプロンプトの完了済み受理記録があり得るので、取消で置き換えず
+        // 実際の結果を再生する。未完了の後処理は保護しつつ、受理されていない Turn の取消は妨げない。
         Set<String> accepted;
         try {
             accepted = JdbcWorkspaceLifecycleStore.requireIdleJournal(jdbc, objectMapper,
@@ -710,6 +747,7 @@ final class AgentTurnExecution {
 
     void cancelBeforeAdmission(String tenantId, String sessionId, String turnId, String owner) {
         // Session-row lock first; see recordAdmission.
+        // 先に Session 行をロックする。recordAdmission を参照。
         storeRows.requireSessionForUpdate(tenantId, sessionId);
         TurnRecord turn = storeRows.requireTurn(tenantId, sessionId, turnId);
         if (!owner.equals(turn.dispatchOwner())
@@ -767,6 +805,7 @@ final class AgentTurnExecution {
 
     boolean settleFailedTurn(String tenantId, String sessionId, String turnId, String owner, String code, String message, boolean allowCancelling) {
         // Session-row lock first; see recordAdmission.
+        // 先に Session 行をロックする。recordAdmission を参照。
         storeRows.requireSessionForUpdate(tenantId, sessionId);
         TurnRecord turn = storeRows.requireTurn(tenantId, sessionId, turnId);
         if (!owner.equals(turn.dispatchOwner())

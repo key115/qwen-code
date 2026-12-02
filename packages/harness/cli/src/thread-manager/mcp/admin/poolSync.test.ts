@@ -98,6 +98,7 @@ describe('UserPoolSync.sync', () => {
 
     const sync = pool.sync().then(() => (settled = true));
     // vi.waitFor would advance the fake clock itself; step it by hand.
+    // vi.waitFor は模擬時計を自ら進めるため、ここでは手で進める。
     await vi.advanceTimersByTimeAsync(999);
     expect(manager.reloadUserMcpServers).toHaveBeenCalledTimes(1);
     expect(settled).toBe(false);

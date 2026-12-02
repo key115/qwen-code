@@ -173,6 +173,7 @@ describe('buildSnapshot', () => {
       ],
     });
     // Once handled, it is not offered again on the head.
+    // 対処済みの項目は、同じ先端では候補に再表示しない。
     expect(
       buildSnapshot(
         data,
@@ -195,8 +196,10 @@ describe('buildSnapshot', () => {
     expect(Array.isArray(pieces)).toBe(true);
     expect(pieces.join('')).toBe(long);
     // The emoji is whole in one piece.
+    // 絵文字は分断されず、一つの断片に丸ごと収まる。
     expect(pieces.some((piece) => piece.includes(emoji))).toBe(true);
     // Two bodies that differ by a line break stay apart.
+    // 改行の有無が異なる二つの本文を区別できる。
     expect(bodyLines(`${'a'.repeat(2_000)}b`)).not.toEqual(
       bodyLines(`${'a'.repeat(2_000)}\nb`),
     );
@@ -221,15 +224,19 @@ describe('buildSnapshot', () => {
     });
     const data = pr();
     // The only workflow cannot start: no check run, no status, no rollup.
+    // 唯一のワークフローが開始できない。
+    // チェック実行、ステータス、集計のいずれもない。
     data.commits.nodes[0]!.commit.statusCheckRollup = null;
     data.commits.nodes[0]!.commit.checkSuites = {
       nodes: [
         suite(1, 'STARTUP_FAILURE', 'pull_request'),
         suite(2, 'STARTUP_FAILURE', 'pull_request'),
         // Superseded by a later run of the same workflow that started.
+        // 同じワークフローの後続の実行が開始したため、そちらの結果に置き換わる。
         suite(3, 'STARTUP_FAILURE', 'push', 7),
         suite(4, 'SUCCESS', 'push', 7),
         // A run for a review comment says nothing of the code.
+        // レビューコメントで開始した実行からはコードの状態が分からない。
         suite(5, 'STARTUP_FAILURE', 'pull_request_review_comment', 8),
       ],
     };
@@ -250,6 +257,7 @@ describe('buildSnapshot', () => {
   it("takes a bot's comment that answers another for a reply, even as a thread's first", () => {
     // `replyTo` as GraphQL gives it while the parent exists, or as
     // `fetchPrData` sets it from REST once the parent is deleted.
+    // 親コメントがある間は GraphQL が返す `replyTo` を、削除後は `fetchPrData` が REST の結果から設定した値を使う。
     const reply = {
       ...comment('PRRC_9', 'review-bot', 'NONE', { bot: true, databaseId: 9 }),
       replyTo: { id: 'PRRC_gone' },
@@ -267,6 +275,7 @@ describe('buildSnapshot', () => {
       pr(
         threads(
           // The viewer's draft of a review not submitted yet.
+          // 現在の認証ユーザーがまだ提出していないレビューの下書き。
           thread('T1', [
             comment('PRRC_1', 'me', 'OWNER', {
               databaseId: 1,
@@ -274,6 +283,7 @@ describe('buildSnapshot', () => {
             }),
           ]),
           // A review bot that answers every reply in its threads.
+          // 自分のスレッドの返信すべてに応答するレビューボット。
           thread('T2', [
             comment('PRRC_3', 'review-bot', 'NONE', {
               bot: true,
@@ -286,6 +296,7 @@ describe('buildSnapshot', () => {
             }),
           ]),
           // An untrusted commenter asking the bot to speak for them.
+          // 信頼されていない投稿者が、自分の代わりにボットに発言を求めている。
           thread('T3', [
             comment('PRRC_5', 'stranger', 'NONE', { databaseId: 5 }),
             comment('PRRC_6', 'review-bot', 'NONE', {
@@ -307,6 +318,8 @@ describe('buildSnapshot', () => {
     expect(ids).toEqual(['PRRC_5']);
     // A bot's reply answers someone, even a person; only the comment that
     // opens a thread asks.
+    // 人に対するものも含め、ボットの返信は誰かへの応答。
+    // 依頼になるのはスレッドを開始したコメントだけ。
     const followUp = buildSnapshot(
       pr(
         threads(
@@ -409,6 +422,7 @@ describe('buildSnapshot', () => {
       events: [{ type: 'ci_failed', key }],
     });
     // Handled; a stranger's review then starts it again.
+    // 対処済みになった後、第三者のレビューによってワークフローが再び開始する。
     const handled = state({ handledChecks: [key] });
     expect(
       buildSnapshot(
@@ -421,6 +435,8 @@ describe('buildSnapshot', () => {
     ).toBe('wait');
     // Re-run on this head from run 101: a failure of a later run is the
     // re-run's answer, reported once more, then quiet like the first.
+    // この先端で実行 101 を対象に再実行した。
+    // 後続の実行の失敗は再実行の結果なので、もう一度報告し、以後は最初の失敗と同様に再報告しない。
     const reran = [`run:15368:9:pull_request_review:Gate@${HEAD}@101`];
     const again = `Gate@${HEAD}@#rerun:9:pull_request_review`;
     const rerun = state({ handledChecks: [key], rerunChecks: reran });
@@ -435,11 +451,14 @@ describe('buildSnapshot', () => {
     ).toBe('wait');
     // The run re-run keeps its key until GitHub lists the re-run: it is
     // neither reported again nor taken for the re-run's answer.
+    // GitHub が再実行を一覧に出すまで元の実行は自身のキーを保つ。
+    // 再報告も、再実行の結果としての扱いもしない。
     expect(
       buildSnapshot(pr({}, [run(101, 'pull_request_review')]), rerun).action,
     ).toBe('wait');
     // A re-run whose answer was lost leaves it unhandled, under the key
     // the round answers it by.
+    // 再実行の応答が失われた場合は、ラウンドが対処するときのキーのまま、未対処として残す。
     expect(
       buildSnapshot(
         pr({}, [run(101, 'pull_request_review')]),
@@ -447,6 +466,7 @@ describe('buildSnapshot', () => {
       ).events,
     ).toMatchObject([{ type: 'ci_failed', key }]);
     // A run the code started is still a new attempt each time.
+    // コードに起因して始まった実行は、毎回新しい試行になる。
     expect(
       buildSnapshot(
         pr({}, [run(200, 'pull_request')]),
@@ -479,6 +499,7 @@ describe('buildSnapshot', () => {
       pr({}, [
         check('https://github.com/o/r/actions/runs/1/job/9', true, 1),
         // Another app's check, another repository's run, a lookalike.
+        // 別アプリのチェック、別リポジトリの実行、似ているだけのもの。
         check('https://github.com/o/r/actions/runs/2/job/9', false, 2),
         check('https://github.com/x/r/actions/runs/3/job/9', true, 3),
         check('https://ci.example/o/r/actions/runs/4/job/9', true, 4),
@@ -598,6 +619,7 @@ describe('buildSnapshot', () => {
       events: [{ type: 'ci_failed', runId: 6, key: `Test ubuntu@${HEAD}@#6` }],
     });
     // The same attempt key on another head says nothing about this one.
+    // 同じ試行キーでも、別の先端での結果はこの先端の結果を示さない。
     const otherHead = state({
       handledChecks: [`Test ubuntu@${'b'.repeat(40)}@#5`],
     });
@@ -626,6 +648,8 @@ describe('buildSnapshot', () => {
     });
     // A comment review started the workflow again; the job runs on
     // approvals only, so it skipped: the failure before it stands.
+    // コメント付きレビューによってワークフローが再び起動したが、ジョブは承認時だけ動くのでスキップされた。
+    // 以前の失敗が引き続き有効。
     expect(
       buildSnapshot(
         pr({}, [gate(100, 'FAILURE'), gate(101, 'SKIPPED')]),
@@ -633,6 +657,7 @@ describe('buildSnapshot', () => {
       ).events,
     ).toMatchObject([{ type: 'ci_failed', check: 'Gate', runId: 100 }]);
     // Whatever order the rollup lists them in.
+    // 集計に並ぶ順序にかかわらず同じ。
     expect(
       buildSnapshot(
         pr({}, [gate(101, 'SKIPPED'), gate(100, 'FAILURE')]),
@@ -640,6 +665,7 @@ describe('buildSnapshot', () => {
       ).events,
     ).toMatchObject([{ type: 'ci_failed', check: 'Gate', runId: 100 }]);
     // A run that did run answers it.
+    // 実際にジョブが動いた実行からは結果が分かる。
     expect(
       buildSnapshot(
         pr({}, [
@@ -667,6 +693,7 @@ describe('buildSnapshot', () => {
       },
     });
     // `rerun` deferred it, holding Lint's run 5.
+    // `rerun` が再実行を保留し、Lint のチェック実行 5 を保持した。
     const deferred = state({
       deferredRuns: [123],
       heldChecks: [`123:run:1:2:pull_request:Lint@${HEAD}@5`],
@@ -675,6 +702,7 @@ describe('buildSnapshot', () => {
       buildSnapshot(pr({}, [lint('IN_PROGRESS')]), deferred),
     ).toMatchObject({ action: 'wait', events: [] });
     // A job of the run that failed after the deferral is the round's now.
+    // 保留後に同じワークフロー実行で失敗したジョブは、現在のラウンドで扱う。
     expect(
       buildSnapshot(
         pr({}, [
@@ -711,6 +739,8 @@ describe('buildSnapshot', () => {
       detailsUrl: 'https://github.com/o/r/actions/runs/5/job/1',
     };
     // The watch pushed (or synced to) `pushed`; the API still shows HEAD.
+    // 監視が `pushed` をプッシュしたか、そこへ同期した。
+    // API はまだ HEAD を返す。
     const watch = state({ lastKnownHeadSha: pushed, pushedShas: [pushed] });
     const stale = pr(
       {
@@ -729,8 +759,10 @@ describe('buildSnapshot', () => {
       events: [{ type: 'issue_comment', id: 'IC_1' }],
     });
     // The branch did move since: someone else pushed.
+    // その後、別の人がプッシュしたので、ブランチは実際に移動した。
     expect(buildSnapshot(stale, watch, 'c'.repeat(40)).action).toBe('resync');
     // Even back to a head the watch once pushed: the author rolled back.
+    // 作者が履歴を戻したため、以前に監視がプッシュした先端に戻った場合も含む。
     const rolledBack = state({
       lastKnownHeadSha: pushed,
       pushedShas: [HEAD, pushed],
@@ -775,16 +807,21 @@ describe('buildSnapshot', () => {
         .events.filter((e) => e.type === 'ci_failed')
         .map((e) => (e.type === 'ci_failed' ? e.runId : null));
     // A failure that a re-run turned green, in either order of the rollup.
+    // 再実行で成功に転じた失敗。
+    // 集計内の順序はどちらでも同じ。
     expect(failures([run(1, 'FAILURE'), run(2, 'SUCCESS')])).toEqual([]);
     expect(failures([run(2, 'SUCCESS'), run(1, 'FAILURE')])).toEqual([]);
     // A green run that a re-run turned red.
+    // 成功していたが再実行で失敗に転じた実行。
     expect(failures([run(1, 'SUCCESS'), run(2, 'FAILURE')])).toEqual([2]);
     // A re-run still going: pending, not failed.
+    // 再実行はまだ進行中なので、失敗ではなく保留中と扱う。
     expect(
       buildSnapshot(pr({}, [run(1, 'FAILURE'), run(2, null)]), state()).events,
     ).toEqual([{ type: 'ci_pending', checks: ['Test ubuntu'] }]);
     // The same job name in another workflow (even one with the same display
     // name), or on another trigger, is another check.
+    // 同じジョブ名でも別のワークフロー（表示名が同じ場合も含む）や別のトリガーなら別のチェック。
     expect(failures([run(1, 'FAILURE'), run(2, 'SUCCESS', 2)])).toEqual([1]);
     expect(
       failures([
@@ -823,6 +860,7 @@ describe('buildSnapshot', () => {
       },
     ]);
     // A later run of the same app's check does replace it.
+    // 同じアプリの同じチェックの後続の実行は、前の結果を置き換える。
     expect(
       buildSnapshot(
         pr({}, [external(101, 1, 'FAILURE'), external(103, 1, 'SUCCESS')]),
@@ -968,6 +1006,7 @@ describe('buildSnapshot', () => {
 
   it('trusts the PR author GitHub names now, not the login recorded at prepare', () => {
     // The author renamed their account, and someone took the old login.
+    // 作者がアカウント名を変更し、別の人が以前のログイン名を取得した。
     const comments = {
       pageInfo: { hasPreviousPage: false },
       nodes: [comment('I1', 'old-login'), comment('I2', 'new-login')],
@@ -1015,6 +1054,7 @@ describe('buildSnapshot', () => {
 
   it('takes a comment quoting a reply for a new comment', () => {
     // GitHub's quote-reply carries the quoted body, marker included.
+    // GitHub の引用返信には、マーカーを含む引用元の本文が入る。
     const quoted = `> Fixed in abc\n> ${REPLY_MARKER}\n\nnot fixed yet`;
     const snap = buildSnapshot(
       pr({
@@ -1023,6 +1063,7 @@ describe('buildSnapshot', () => {
           nodes: [
             comment('I1', 'alice', 'MEMBER', { body: quoted }),
             // Only the viewer posts replies, so the marker alone proves nothing.
+            // 返信は認証ユーザーとして投稿するので、マーカーだけではツールの返信と判定できない。
             comment('I2', 'bob', 'MEMBER', { body: `ok\n${REPLY_MARKER}` }),
           ],
         },
@@ -1071,6 +1112,7 @@ describe('buildSnapshot', () => {
 
   it("takes the viewer's own quote of a reply for a new comment", () => {
     // The viewer quote-replies the tool's reply and adds a request after it.
+    // 認証ユーザーがツールの返信を引用して、その後に依頼を書き足す。
     const quoted = `> Fixed in abc\n> ${REPLY_MARKER}\n\nstill fails`;
     const snap = buildSnapshot(
       pr({
@@ -1310,6 +1352,7 @@ describe('buildSnapshot', () => {
     ]);
 
     // Plain approvals alone stay quiet (`wait`).
+    // 単なる承認だけなら何も報告しない（`wait`）。
     const plainOnly = buildSnapshot(
       pr({
         reviews: {
@@ -1421,17 +1464,21 @@ describe('buildSnapshot', () => {
     });
 
     // Gate wakes once and advances its cursor past both the failure and comment.
+    // ゲートが一度起動し、失敗とコメントの両方を報告済みにしてカーソルを進める。
     const firstGate = buildGateSnapshot(firstPr, initialCursor);
     expect(firstGate.snapshot).toMatchObject({ action: 'fix' });
     expect(firstGate.cursor.reportedCommentIds).toContain('IC_deferred');
     expect(firstGate.cursor.reportedChecks.length).toBeGreaterThan(0);
 
     // Next tick while the user has not answered or chose "Not now": gate stays quiet.
+    // ユーザーが未回答または「Not now」を選んだ状態で次回の起動時刻になっても、ゲートは何も報告しない。
     const quietGate = buildGateSnapshot(firstPr, firstGate.cursor);
     expect(quietGate.snapshot).toBeNull();
 
     // Prepared buildSnapshot reads state.json (not the gate cursor), so "Not now"
     // leaves both items unhandled and ready to re-propose.
+    // 準備済みモードの buildSnapshot はゲートのカーソルではなく state.json を読む。
+    // そのため「Not now」を選ぶと両方とも未対処のまま残り、改めて提示できる。
     const snap = buildSnapshot(firstPr, inPlaceState);
     expect(snap.action).toBe('fix');
     expect(snap.events).toContainEqual(
@@ -1443,6 +1490,8 @@ describe('buildSnapshot', () => {
 
     // When a later comment arrives, gate wakes on the new comment and buildSnapshot
     // surfaces both the earlier deferred items and the new comment together.
+    // 後からコメントが届くと、その新着に反応してゲートがセッションを起こす。
+    // buildSnapshot は以前に保留した項目と新着コメントを一緒に表示する。
     const nextPr = pr(
       {
         comments: {

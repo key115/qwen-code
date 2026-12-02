@@ -20,15 +20,20 @@ import java.util.Optional;
  * connections, the scope → Session route catalog, the dispatcher's claim ledger, and the bounded
  * reads the channel service needs over the Session store's extension-record projection. Every row
  * here is located or settled by a journal commit; none is a second copy of one.
+ *
+ * H5b/H5c。V47 の提供用テーブルを補う制御プレーンのチャネル索引。登録済み接続、スコープから
+ * Session への経路カタログ、ディスパッチャーの処理権台帳、およびチャネルサービスが Session
+ * ストアの拡張記録の投影に対して行う上限付きの読み取りを扱う。各行はジャーナルのコミットで特定・
+ * 確定するもので、コミットの複製ではない。
  */
 @Repository
 public class JdbcChannelInstanceStore
         implements ChannelInstanceStore {
-    /** The states a registered connection reports. */
+    /** The states a registered connection reports. （登録済み接続が報告する状態。） */
 
-    /** One delivery record row the projection still shows as owed. */
+    /** One delivery record row the projection still shows as owed. （投影上でまだ未配送になっている配送記録の1行。） */
 
-    /** The projection's mirror of one committed delivery, any state. */
+    /** The projection's mirror of one committed delivery, any state. （状態を問わず、コミット済みの1配送を投影したミラー。） */
 
     private static final RowMapper<ChannelInstance> INSTANCE = (row, index) ->
             new ChannelInstance(row.getString("tenant_id"),
@@ -56,7 +61,7 @@ public class JdbcChannelInstanceStore
         this.jdbc = jdbc;
     }
 
-    /** Registers or refreshes a connection; the generation never moves back. */
+    /** Registers or refreshes a connection; the generation never moves back. （接続を登録または更新する。世代を後戻りさせない。） */
     public ChannelInstance register(ChannelInstance candidate) {
         long now = databaseNow();
         Optional<ChannelInstance> existing = findInstance(candidate.tenantId(),
@@ -89,6 +94,10 @@ public class JdbcChannelInstanceStore
             // classes count — channel route bindings and PR-watch bindings.
             // Re-registering a fresh connection with no bindings keeps the
             // history.
+            // 所有権の移動時に旧所有者向けの可視性を引き継がない。保持中のバインディングは旧 Workspace の
+            // Session を指しており、残すと新接続の読み取り権限下で経路や受領記録に応答するためである。
+            // チャネル経路と PR 監視の両方のバインディングを数える。バインディングのない新しい接続の再登録
+            // では履歴を維持する。
             boolean ownershipMoves = !current.actorId()
                     .equals(candidate.actorId())
                     || !current.workspaceId().equals(candidate.workspaceId())
@@ -110,6 +119,10 @@ public class JdbcChannelInstanceStore
             // a racing bind committed between the pre-check and now makes
             // the subquery flatten the write to zero rows (R10 P2). Both
             // binding classes count, so a racing PR-watch bind is caught too.
+            // 世代が単調に進むことを書き込み自身で検証し、事前の SELECT から UPDATE までに並行登録で行が進
+            // んだ場合も検出する。所有権移動時のバインディング件数も同じ文で判定する。事前検査の後に別の
+            // バインドがコミットされていれば、サブクエリにより更新対象は0行となる（R10 P2）。
+            // 2種類のバインディングを共に数えるため、並行する PR 監視のバインドも対象となる。
             if (ownershipMoves) {
                 int rows = jdbc.update("UPDATE ma_channel_instance"
                                 + " SET account_generation = ?, state = ?,"
@@ -176,7 +189,9 @@ public class JdbcChannelInstanceStore
                 INSTANCE, tenantId, channelId).stream().findFirst();
     }
 
-    /** Newest first by (createdAt, channelId); {@code before} is exclusive. */
+    /** Newest first by (createdAt, channelId); {@code before} is exclusive.
+     * (createdAt, channelId) の新しい順。before 自身は含めない。
+     */
     public InstancePage listInstances(String tenantId, InstanceCursor before,
             int limit) {
         List<Object> arguments = new ArrayList<>();
@@ -208,7 +223,9 @@ public class JdbcChannelInstanceStore
                 BINDING, tenantId, channelId, routeId).stream().findFirst();
     }
 
-    /** Inserts the binding, or keeps the first one a racing admission won. */
+    /** Inserts the binding, or keeps the first one a racing admission won.
+     * バインディングを挿入する。並行する受け入れが先に成功していれば最初のものを残す。
+     */
     public ChannelBinding bind(ChannelBinding candidate) {
         jdbc.update("INSERT IGNORE INTO ma_channel_binding"
                         + " (tenant_id, channel_id, route_id, session_id,"
@@ -227,6 +244,10 @@ public class JdbcChannelInstanceStore
      * oldest owed first. Scoping on the store's delivery projection — not
      * on a window of the newest bindings — lets a claim reach a delivery
      * owed by any binding, however many the channel has.
+     *
+     * ディスパッチャーに渡すべき配送が1件以上残る、このチャネルの Session を、未配送の古いものから
+     * 返す。新着バインディングの一部だけに限らずストアの配送投影で絞るので、チャネルのバインディング
+     * 数によらずどのバインディングの未配送分にも到達できる。
      */
     public List<String> listSessionsWithPendingDeliveries(String tenantId,
             String channelId, int limit) {
@@ -235,6 +256,10 @@ public class JdbcChannelInstanceStore
         // any root a journal lock registers, PUBLIC Sessions included. The
         // record join must therefore stay on the raw tenant/session identity,
         // not the marker, which a PUBLIC Session acquires on its first commit.
+        // ma_session.is_publication_retention_registered は保持期間管理への登録を表す印であり、Session
+        // のスコープではない。lockSessionRoot は PUBLIC を含めジャーナルのロックで登録するすべてのルート
+        // にこの印を付ける。PUBLIC の Session も初回コミットで印を持つので、記録の結合にはこれを使わず元
+        // のテナント／Session の識別情報を使う。
         return jdbc.query("SELECT r.session_id, MIN(r.gmt_create) AS"
                         + " oldest_due"
                         + " FROM ma_session_record r"
@@ -254,7 +279,7 @@ public class JdbcChannelInstanceStore
                 limit);
     }
 
-    /** One delivery's committed mirror state and record resource. */
+    /** One delivery's committed mirror state and record resource. （1つの配送のコミット済みミラー状態と記録リソース。） */
     public Optional<DeliveryRecordState> findDeliveryRecord(String tenantId,
             String sessionId, String deliveryId) {
         return jdbc.query("SELECT delivery_state, record_resource_id"
@@ -271,10 +296,14 @@ public class JdbcChannelInstanceStore
     /**
      * The channel_delivery rows of one Session whose delivery line is still
      * owed to a dispatcher, oldest first.
+     *
+     * 1つの Session でディスパッチャーによる配送処理がまだ必要な channel_delivery 行を古い順に取得
+     * する。
      */
     public List<PendingDelivery> findPendingDeliveries(String tenantId,
             String sessionId, int limit) {
         // The ordering index can scan all completed deliveries before finding a due row.
+        // 並べ替え用の索引では、期限の来た1行が見つかるまでに完了済み配送をすべて走査する可能性がある。
         return jdbc.query("SELECT session_id, record_id, revision,"
                         + " delivery_state, record_resource_id"
                         + " FROM ma_session_record USE INDEX (idx_ma_record_session_delivery)"
@@ -290,7 +319,7 @@ public class JdbcChannelInstanceStore
                 limit);
     }
 
-    /** One inline resource's text, or null when it is not inline-held. */
+    /** One inline resource's text, or null when it is not inline-held. （インラインリソース1件のテキスト。インラインで保持していなければ null。） */
     public String readResource(String tenantId, String sessionId, String resourceId) {
         List<byte[]> rows = jdbc.query(
                 "SELECT inline_bytes FROM ma_resource"
@@ -321,7 +350,7 @@ public class JdbcChannelInstanceStore
         return claim;
     }
 
-    /** A re-claim of a partial delivery restarts its lease with a new fence. */
+    /** A re-claim of a partial delivery restarts its lease with a new fence. （部分配送の処理権を再取得すると、新しいフェンスでリースを開始し直す。） */
     public ChannelClaim touchClaim(String tenantId, String channelId,
             String deliveryId) {
         long now = databaseNow();
@@ -364,7 +393,9 @@ public class JdbcChannelInstanceStore
         }
     }
 
-    /** Expired open CHANNEL rows, with the claim and transport authority in one row. */
+    /** Expired open CHANNEL rows, with the claim and transport authority in one row.
+     * 期限切れで未完了の CHANNEL 行。処理権と転送の権限情報を1つの行で得る。
+     */
     public List<ChannelClaim> findExpiredClaims(long before, int limit) {
         return jdbc.query("SELECT tenant_id, channel_id, delivery_id, source_session_id AS session_id, claimed_at, claim_generation"
                         + " FROM ma_delivery WHERE delivery_kind = 'CHANNEL' AND claimed_at < ?"

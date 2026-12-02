@@ -15,6 +15,8 @@
  *  - Adding new marketplace sources
  *  - Toggling auto-update
  */
+// プラグイン一覧のマーケットプレイスタブ。
+// 設定済みの取得元と状態を一覧にし、プラグインの件数や最終更新日時の確認、更新、削除、取得元の追加、自動更新の切り替えを提供する。
 
 import type React from 'react';
 import { useState, useCallback, useMemo, useEffect, useRef } from 'react';
@@ -55,6 +57,7 @@ import {
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
+// 型
 
 type InternalView = 'list' | 'details' | 'confirm-remove' | 'add';
 
@@ -70,18 +73,21 @@ const noop = () => {};
 // ---------------------------------------------------------------------------
 // Props
 // ---------------------------------------------------------------------------
+// プロパティ
 
 export interface ManageMarketplacesProps {
   config?: Config | null;
   settings: LoadedSettings;
   onClose: () => void;
   /** Pre-filled source for the add-marketplace form. */
+  // マーケットプレイス追加フォームにあらかじめ入力する取得元。
   addSource?: string;
 }
 
 // ---------------------------------------------------------------------------
 // Main Component
 // ---------------------------------------------------------------------------
+// メインコンポーネント
 
 export function ManageMarketplaces({
   config,
@@ -119,6 +125,7 @@ export function ManageMarketplaces({
   // ---------------------------------------------------------------------------
   // Load marketplaces
   // ---------------------------------------------------------------------------
+  // マーケットプレイスを読み込む。
 
   const loadMarketplaces = useCallback(async () => {
     setLoading(true);
@@ -139,6 +146,7 @@ export function ManageMarketplaces({
       }));
 
       // Sort: official marketplace first, then alphabetical
+      // 公式のマーケットプレイスを先頭に置き、残りは名前のアルファベット順に並べる。
       states.sort((a, b) => {
         const aOfficial = a.name.includes('plugin-directory') ? 0 : 1;
         const bOfficial = b.name.includes('plugin-directory') ? 0 : 1;
@@ -167,6 +175,7 @@ export function ManageMarketplaces({
   // ---------------------------------------------------------------------------
   // Convert to SettingsDialogItem for list view
   // ---------------------------------------------------------------------------
+  // 一覧表示用の SettingsDialogItem に変換する。
 
   const listItems: SettingsDialogItem[] = useMemo(
     () => [
@@ -203,6 +212,7 @@ export function ManageMarketplaces({
   // ---------------------------------------------------------------------------
   // List actions
   // ---------------------------------------------------------------------------
+  // 一覧での操作
 
   const openDetails = useCallback(
     (name: string) => {
@@ -320,6 +330,7 @@ export function ManageMarketplaces({
   // ---------------------------------------------------------------------------
   // Details view fields
   // ---------------------------------------------------------------------------
+  // 詳細画面のフィールド
 
   interface DetailField {
     label: string;
@@ -375,12 +386,14 @@ export function ManageMarketplaces({
   }, [selectedMarketplace, selectedInstalledPluginIds.length]);
 
   // Detail keyboard
+  // 詳細画面のキー入力
   const detailActionHandlers = useMemo(
     () => ({
       'dialog:navigate:up': () => {
         setDetailFieldIndex((i) => {
           let next = i - 1;
           // Skip separator
+          // 区切り行は飛ばす。
           while (next >= 0 && detailFields[next]?.label.startsWith('──')) {
             next--;
           }
@@ -444,6 +457,7 @@ export function ManageMarketplaces({
   // ---------------------------------------------------------------------------
   // Confirm-remove keyboard — handles y/n character input
   // ---------------------------------------------------------------------------
+  // 削除の確認画面で y/n の入力を処理する。
 
   const confirmRemoveActionHandlers = useMemo(
     () => ({
@@ -486,6 +500,7 @@ export function ManageMarketplaces({
   );
 
   // List view fallback: handle 'a' key when SettingsListPanel is not rendered
+  // 一覧に SettingsListPanel を描画していない場合も、代替ハンドラーで a キーを受け付ける。
   const listFallbackHandler = useCallback(
     (key: Key): boolean | void => {
       if (
@@ -512,6 +527,7 @@ export function ManageMarketplaces({
   // ---------------------------------------------------------------------------
   // Render
   // ---------------------------------------------------------------------------
+  // 描画
 
   if (loading) {
     return (
@@ -522,6 +538,7 @@ export function ManageMarketplaces({
   }
 
   // --- Add View ---
+  // 追加画面
   if (view === 'add') {
     return (
       <AddMarketplace
@@ -540,6 +557,7 @@ export function ManageMarketplaces({
   }
 
   // --- Confirm Remove ---
+  // 削除の確認
   if (view === 'confirm-remove' && selectedMarketplace) {
     const installedPreview = selectedInstalledPluginIds.slice(0, 3).join(', ');
     const remainingInstalled = selectedInstalledPluginIds.length - 3;
@@ -582,6 +600,7 @@ export function ManageMarketplaces({
   }
 
   // --- Details View ---
+  // 詳細画面
   if (view === 'details' && selectedMarketplace) {
     return (
       <Box flexDirection="column" paddingX={1}>
@@ -644,6 +663,7 @@ export function ManageMarketplaces({
   }
 
   // --- List View ---
+  // --- 一覧表示 ---
   return (
     <Box flexDirection="column">
       <SettingsListPanel

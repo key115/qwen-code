@@ -22,6 +22,8 @@ describe('ToolOverflowConsistencyChecks: ToolGroupMessage and ToolResultDisplay 
      * 1. availableTerminalHeight(13) - staticHeight(1) - ASB Reserved(6) = 6 lines per tool.
      * 2. 10 lines of output > 6 lines budget => hasOverflow should be TRUE.
      */
+    // availableTerminalHeight（13）から staticHeight（1）と ASB の予約分（6）を引くと、ツール 1 件あたり 6 行。
+    // 出力の 10 行がこの 6 行を超えるため、hasOverflow は true となる。
 
     const lines = Array.from({ length: 10 }, (_, i) => `line ${i + 1}`);
     const resultDisplay = lines.join('\n');
@@ -67,6 +69,7 @@ describe('ToolOverflowConsistencyChecks: ToolGroupMessage and ToolResultDisplay 
     await waitUntilReady();
 
     // To verify that the overflow state was indeed updated by the Scrollable component.
+    // Scrollable が実際にオーバーフロー状態を更新したことを確認するため。
     await waitFor(() => {
       expect(latestOverflowState?.overflowingIds.size).toBeGreaterThan(0);
     });
@@ -83,6 +86,10 @@ describe('ToolOverflowConsistencyChecks: ToolGroupMessage and ToolResultDisplay 
      * 3. ToolResultDisplay gets 11 lines, subtracts static height (1) and Standard Reserved (2) => 8 lines.
      * 4. 15 lines of output > 8 lines budget => hasOverflow should be TRUE.
      */
+    // ToolGroupMessage に availableTerminalHeight として 13 を渡す。
+    // 自身の固定部分 2 行を引くとツールに 11 行を使える。
+    // ToolResultDisplay は受け取った 11 行から固定部分 1 行と標準モードの予約分 2 行を引き、8 行を使える。
+    // 出力 15 行が 8 行を超えるため、hasOverflow は true となる。
 
     const lines = Array.from({ length: 15 }, (_, i) => `line ${i + 1}`);
     const resultDisplay = lines.join('\n');
@@ -119,6 +126,8 @@ describe('ToolOverflowConsistencyChecks: ToolGroupMessage and ToolResultDisplay 
     await waitUntilReady();
 
     // Verify truncation is occurring (standard mode uses MaxSizedBox)
+    // 表示が切り詰められることを確認する。
+    // 標準モードでは MaxSizedBox を使う。
     await waitFor(() => expect(lastFrame()).not.toContain('line 1\n'));
 
     unmount();

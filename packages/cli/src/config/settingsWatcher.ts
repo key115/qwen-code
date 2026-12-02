@@ -20,6 +20,9 @@ const debugLogger = createDebugLogger('SETTINGS_WATCHER');
  * whole (via `JSON.stringify`), matching the granularity of schema array keys
  * such as `permissions.allow`. Added/removed keys surface as changed leaves too,
  * so this also covers file creation/deletion.
+ *
+ * 日本語
+ * 二つの設定スナップショットを比較し、値が異なる末端のキーをドット区切りで集める。プレーンオブジェクトは再帰的にたどる。配列と基本型は全体を `JSON.stringify` で比較し、`permissions.allow` のような配列キーの単位に合わせる。追加や削除されたキーも変更として扱うため、ファイルの作成と削除も検出する。
  */
 function collectChangedKeys(
   before: Record<string, unknown>,
@@ -52,6 +55,9 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
  * change to `env.FOO` resolves to the `env` definition. Unknown keys default to
  * NOT restart-required, so a change we cannot classify is never silently
  * suppressed.
+ *
+ * 日本語
+ * 変更されたドット区切りパスが再起動必須の設定に当たるか判断する。パスと一致するか、先頭に一致する最長のスキーマキーを使う。`env` や `modelProviders` のような任意のキーを持つオブジェクトはスキーマの末端なので、`env.FOO` の変更は `env` の定義に対応する。不明なキーは再起動不要として扱い、分類できない変更を黙って抑制しない。
  */
 function isRestartRequiredKey(changedPath: string): boolean {
   const flattened = getFlattenedSchema();
@@ -94,6 +100,12 @@ export type SettingsChangeListener = (
  * startup it bootstrap-watches the parent (depth: 0, `.qwen`-only filter) and
  * promotes to watching `.qwen` once it appears — so a `settings.json` added
  * later in the session is still detected without recursing the project tree.
+ *
+ * 日本語
+ * ユーザーおよびワークスペースの settings.json を監視し、解決後の設定がメモリ上の状態と異なる場合に変更イベントを送る。
+ * chokidar で `.qwen` を深さ 0 で監視し、ファイルのベース名で厳密に絞る。`LoadedSettings.setValue()` はディスクに書く前にメモリを更新するため、書き込み前後の設定を比較しても `reloadScopeFromDisk()` に差分が出ず、自身による書き込みは通知されない。
+ * 通知前に再起動必須の変更を除く。認証情報、`env`、プロバイダー、MCP サーバーなど、変更された全キーがスキーマで `requiresRestart` ならイベントを送らない。そのような値は起動時に一度だけ読み込み、再起動なしでは反映できない。
+ * ウォッチャー自身は `.qwen` を作らない。起動時に存在しなければ親を深さ 0 で監視し、`.qwen` だけを検出する。現れたら `.qwen` 自体の監視に切り替える。プロジェクトツリーを再帰的に走査せず、セッション途中に追加した `settings.json` も検出できる。
  */
 export class SettingsWatcher {
   private readonly settings: LoadedSettings;
@@ -101,6 +113,9 @@ export class SettingsWatcher {
   /**
    * Per-scope watch stage. `bootstrap` watches the parent directory waiting
    * for the missing `.qwen` dir to appear; `target` watches `.qwen` itself.
+   *
+   * 日本語
+   * スコープごとの監視段階。`bootstrap` はまだない `.qwen` が現れるまで親ディレクトリを監視し、`target` は `.qwen` 自体を監視する。
    */
   private readonly watchStage: Map<SettingScope, 'bootstrap' | 'target'> =
     new Map();
@@ -108,6 +123,9 @@ export class SettingsWatcher {
    * Per-scope generation token. Bumped on every promote/demote so that a
    * stale `'all'` callback from a watcher being torn down (chokidar `close()`
    * is async) becomes a no-op instead of stacking watchers.
+   *
+   * 日本語
+   * スコープごとの世代トークン。監視対象を切り替えるたびに進める。chokidar の `close()` は非同期なので、終了中のウォッチャーから遅れて届く `'all'` コールバックを無効にし、監視が積み重ならないようにする。
    */
   private readonly watchGeneration: Map<SettingScope, number> = new Map();
   private readonly changeListeners: Set<SettingsChangeListener> = new Set();
@@ -135,6 +153,12 @@ export class SettingsWatcher {
       // the parent and promote once `.qwen` appears. We never create the
       // directory ourselves — settings persistence (`saveSettings`) does that
       // when the user actually writes settings.
+      //
+      // 日本語
+      // `.qwen` がすでにあれば直接監視し、なければ親の監視から始めて、
+      // `.qwen` が現れたら切り替える。監視側はディレクトリを作らない。
+      // ユーザーが実際に設定を書き込むときに、
+      // 永続化を担当する `saveSettings` が作る。
       if (fs.existsSync(dir)) {
         this.watchTargetDir(scope, settingsPath);
       } else {
@@ -147,6 +171,9 @@ export class SettingsWatcher {
    * Watches the resolved `.qwen` directory for changes to `settings.json`.
    * If `.qwen` itself is removed, demotes back to a parent bootstrap watcher
    * so a later re-creation is still caught.
+   *
+   * 日本語
+   * 解決した `.qwen` で `settings.json` の変更を監視する。`.qwen` 自体が削除されたら親の初期監視に戻し、その後の再作成も検出する。
    */
   private watchTargetDir(scope: SettingScope, settingsPath: string): void {
     const dir = path.dirname(settingsPath);
@@ -172,6 +199,10 @@ export class SettingsWatcher {
           if (this.watchGeneration.get(scope) !== gen) return;
           // The `.qwen` directory itself was removed — demote so we can catch
           // a later re-create instead of holding a stale watcher.
+          //
+          // 日本語
+          // `.qwen` 自体が削除された。古いウォッチャーを保持せず、
+          // 再作成を検出できるよう親の監視に戻す。
           if (event === 'unlinkDir' && changedPath === dir) {
             void this.demoteScope(scope, settingsPath);
             return;
@@ -198,6 +229,9 @@ export class SettingsWatcher {
    * predicate that only allows the `.qwen` entry through, so unrelated
    * top-level churn is suppressed and the project tree is never recursed.
    * Promotes to a target watcher once `.qwen` appears.
+   *
+   * 日本語
+   * 初期ウォッチャーは親ディレクトリを深さ 0 で監視し、`.qwen` 項目だけを通す厳密な判定を行う。無関係なトップレベルの変更は無視し、プロジェクトツリーも再帰的に探索しない。`.qwen` が現れたら直接監視に切り替える。
    */
   private watchParentForDir(scope: SettingScope, settingsPath: string): void {
     const dir = path.dirname(settingsPath);
@@ -236,12 +270,16 @@ export class SettingsWatcher {
 
     // Close the TOCTOU gap: `.qwen` may have been created between the
     // existence check and the watcher arming (bootstrap uses ignoreInitial).
+    //
+    // 日本語
+    // TOCTOU の隙間を埋める。存在確認と監視開始の間に
+    // `.qwen` が作られる場合がある。初期監視では ignoreInitial を使う。
     if (fs.existsSync(dir)) {
       void this.promoteScope(scope, settingsPath);
     }
   }
 
-  /** Swaps a scope's bootstrap watcher for a target watcher on `.qwen`. */
+  /** Swaps a scope's bootstrap watcher for a target watcher on `.qwen`. （スコープの親監視を閉じ、`.qwen` を直接監視する。） */
   private async promoteScope(
     scope: SettingScope,
     settingsPath: string,
@@ -251,10 +289,13 @@ export class SettingsWatcher {
     if (!this.started) return;
     this.watchTargetDir(scope, settingsPath);
     // Pick up a settings.json that already exists inside the new `.qwen`.
+    //
+    // 日本語
+    // 新しい `.qwen` にすでに存在する settings.json を検出する。
     this.scheduleRefresh(scope);
   }
 
-  /** Swaps a scope's target watcher back to a parent bootstrap watcher. */
+  /** Swaps a scope's target watcher back to a parent bootstrap watcher. （スコープの直接監視を閉じ、親ディレクトリの初期監視に戻す。） */
   private async demoteScope(
     scope: SettingScope,
     settingsPath: string,
@@ -264,6 +305,9 @@ export class SettingsWatcher {
     if (!this.started) return;
     this.watchParentForDir(scope, settingsPath);
     // Surface the deletion (rawJson goes undefined) to listeners.
+    //
+    // 日本語
+    // rawJson が undefined になった削除を、リスナーに通知する。
     this.scheduleRefresh(scope);
   }
 
@@ -271,6 +315,9 @@ export class SettingsWatcher {
    * Bumps the scope generation and closes its current watcher, clearing the
    * map entries before the caller opens the next watcher. Bumping first makes
    * any in-flight callback from the closing watcher a no-op.
+   *
+   * 日本語
+   * スコープの世代を進め、現在のウォッチャーを閉じる。呼び出し元が次の監視を開く前に、マップの項目を消す。世代を先に進めるので、終了中のウォッチャーから届いたコールバックは何もしない。
    */
   private async replaceWatcher(scope: SettingScope): Promise<void> {
     this.bumpGeneration(scope);
@@ -303,6 +350,9 @@ export class SettingsWatcher {
     this.watchers.clear();
     this.watchStage.clear();
     // Bump every scope so any in-flight promote/demote becomes a no-op.
+    //
+    // 日本語
+    // 全スコープの世代を進め、処理中の監視切り替えを無効にする。
     for (const scope of this.watchGeneration.keys()) {
       this.bumpGeneration(scope);
     }
@@ -377,6 +427,10 @@ export class SettingsWatcher {
 
       // Snapshot the in-memory state before reload (already includes any
       // setValue() self-write, so self-writes diff to nothing below).
+      //
+      // 日本語
+      // 再読み込み前にメモリ上の状態を記録する。自身の setValue() による
+      // 書き込みはすでに含まれるので、後の比較では差分が出ない。
       const before = structuredClone(file.settings ?? {}) as Record<
         string,
         unknown
@@ -390,6 +444,10 @@ export class SettingsWatcher {
 
       // Which leaf keys actually changed. Empty => self-write, no-op, or a
       // parse failure that preserved the old state — nothing to notify.
+      //
+      // 日本語
+      // 実際に変更された末端のキー。空なら、自身による書き込み、変更なし、
+      // または解析に失敗して旧状態を保持した場合なので、通知は不要。
       const changedKeys = collectChangedKeys(before, after);
       if (changedKeys.length === 0) {
         continue;
@@ -401,6 +459,14 @@ export class SettingsWatcher {
       // a value that cannot actually take effect without a restart. We reuse the
       // schema's `requiresRestart` flag as the single source of truth — notify
       // only when at least one changed key is genuinely hot-reloadable.
+      //
+      // 日本語
+      // すべての変更に再起動が必要ならホットリロードを抑制する。
+      // 認証情報、`env`、プロバイダー、MCP サーバーなどは起動時に一度だけ読む。
+      // イベントを送ると、再起動まで反映できない値をリスナーが
+      // 更新できるように見えてしまう。スキーマの `requiresRestart` を
+      // 唯一の判定基準にし、少なくとも一つの変更キーが
+      // 本当にホットリロード可能な場合だけ通知する。
       const hasHotReloadableChange = changedKeys.some(
         (key) => !isRestartRequiredKey(key),
       );

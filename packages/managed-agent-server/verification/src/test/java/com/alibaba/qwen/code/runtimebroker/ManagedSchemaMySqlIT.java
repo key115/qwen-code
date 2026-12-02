@@ -21,7 +21,9 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-/** Destructive schema checks use their own database; system catalogs remain untouched. */
+/** Destructive schema checks use their own database; system catalogs remain untouched.
+ * 変更を伴うスキーマ検査には専用のデータベースを使い、システムカタログには手を加えない。
+ */
 class ManagedSchemaMySqlIT {
     @Test
     void refusesSystemCatalogsBeforeChangingAnyTables() throws Exception {
@@ -210,6 +212,8 @@ class ManagedSchemaMySqlIT {
             // utf8mb4_bin is PAD SPACE, so a trailing-space variant of an
             // existing session_id is the same primary key: the insert folds
             // to a duplicate-key error rather than storing a second row.
+            // utf8mb4_bin は PAD SPACE なので、既存の session_id の末尾に空白を加えても同じ主キーとして
+            // 扱う。2 行目を保存せず、挿入時にキー重複エラーになる。
             assertThrows(SQLException.class,
                     () -> statement.execute(
                             "INSERT INTO ma_session (tenant_id,session_id,agent_id,gmt_create,gmt_modified)"
@@ -455,6 +459,8 @@ class ManagedSchemaMySqlIT {
             throws Exception {
         // Opaque identities padded to each column's budget: the probe exercises
         // indexed access at maximum width, not reference shape.
+        // 各列の長さ上限まで埋めた不透明な識別子。参照形式の検査ではなく、最大幅でのインデックスアクセス
+        // を検証する。
         String tenant = prefix.substring(0, 36);
         String session = prefix + "s".repeat(64 - prefix.length());
         String storage = "v".repeat(256);
@@ -529,6 +535,9 @@ class ManagedSchemaMySqlIT {
             // pinning 128 as the ceiling rather than the old 2048-byte budget.
             // A distinct physical_id keeps the unconditional unique key out of
             // the way, so the refusal can only come from the column width.
+            // binding_id は VARCHAR(128) である。129 バイトの値を拒否することにより、以前の 2048
+            // バイトではなく 128 が上限であることを検証する。無条件の一意キーの影響を避けるため
+            // physical_id は別の値にし、列幅だけが拒否の原因になるようにする。
             try (var overflow =
                     connection.prepareStatement(
                             "INSERT INTO ma_storage_owner(physical_id,binding_id,runtime_generation)"

@@ -10,6 +10,8 @@ esac
 
 # Tauri 2.11.4 downloads an older linuxdeploy that ignores the exclusion
 # environment variable. Seed its cache for this invocation only.
+# Tauri 2.11.4 が取得する古い linuxdeploy はライブラリ除外用の環境変数を読み取らないため、
+# この実行で使うキャッシュに対応版をあらかじめ配置する。
 XDG_CACHE_HOME="$(mktemp -d)"
 export XDG_CACHE_HOME
 trap 'rm -rf -- "$XDG_CACHE_HOME"' EXIT
@@ -21,5 +23,6 @@ printf '%s  %s\n' "$sha256" "$tool" | sha256sum --check -
 chmod +x "$tool"
 
 # Keep the Wayland family on the host so its EGL driver uses a matching client.
+# ホストの EGL ドライバーが対応するクライアントを使えるよう、Wayland ライブラリはホストから読み込む。
 export LINUXDEPLOY_EXCLUDED_LIBRARIES='libwayland-client.so*;libwayland-cursor.so*;libwayland-egl.so*;libwayland-server.so*'
 "$@"

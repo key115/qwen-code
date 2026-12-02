@@ -10,6 +10,7 @@ public class LoadSessionResponse extends Response<LoadSessionResponseResult> {
         private SessionModeState modes;
 
         // Getters and setters
+        // ゲッターとセッター
         public SessionModeState getModes() {
             return modes;
         }

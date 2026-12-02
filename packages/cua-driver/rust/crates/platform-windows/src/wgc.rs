@@ -17,6 +17,23 @@
 //!   COM activation factory lookup. Subsequent calls don't cache the
 //!   device — could be optimized later, but a single-shot screenshot
 //!   tool isn't the place to fight that.
+//!
+//! ウィンドウのスクリーンショット用の Windows.Graphics.Capture（WGC）バックエンド。
+//!
+//! PrintWindow が黒い画像を返す UWP や DirectComposition のウィンドウ、または
+//! 別のウィンドウに隠れた対象に使用する。WGC は重なり順にかかわらず、DWM が
+//! 合成したそのウィンドウ自身のフレームを取得する。利用者のターミナルの背後に
+//! ある電卓などの UWP アプリを正しくキャプチャするには、この方法が必要である。
+//!
+//! 制約は次のとおり。
+//! 対応する最も古い OS は Windows 10 バージョン 1903（2019年4月ごろ）。
+//! 現在の利用者のほぼ全員が対象で、これより古いビルドでは構造化エラーを返す。
+//! 最小化されたウィンドウには描画済みの内容がないため、キャプチャできない。
+//! `get_window_state` は最小化された対象でも UIA ツリーを返し、スクリーンショットは
+//! 利用できないことを示す。推奨する代替手段を含むエラーとして報告する。
+//! プロセス内で最初に呼び出すと、D3D11 デバイスの作成と COM のアクティベーションファクトリーの
+//! 検索に約50ミリ秒かかる。その後の呼び出しでもデバイスはキャッシュしない。
+//! 将来の最適化は可能だが、単発のスクリーンショットツールで扱う課題ではない。
 
 use anyhow::{bail, Context, Result};
 use std::time::Duration;
@@ -49,6 +66,10 @@ use windows::{
 /// Capture a window via WGC, returning BGRA pixels + (width, height).
 /// Caller is responsible for encoding to PNG (or whatever format) via
 /// `cua_driver_core::image_utils::encode_bgra_to_png`.
+///
+/// WGC でウィンドウをキャプチャし、BGRA ピクセルと（幅、高さ）を
+/// 返す。`cua_driver_core::image_utils::encode_bgra_to_png` を
+/// 使って PNG などにエンコードする処理は呼び出し元が担当する。
 pub fn screenshot_window_via_wgc(hwnd: u64) -> Result<(Vec<u8>, u32, u32)> {
     unsafe { wgc_capture_impl(HWND(hwnd as *mut _)) }
 }
@@ -65,6 +86,7 @@ unsafe fn wgc_capture_impl(hwnd: HWND) -> Result<(Vec<u8>, u32, u32)> {
     }
 
     // 1. D3D11 device — feature level 11.0 + BGRA support (required by WGC).
+    // 1. D3D11 デバイスを作成する。WGC に必要な機能レベル 11.0 と BGRA を有効にする。
     let mut d3d_device: Option<ID3D11Device> = None;
     let mut d3d_context: Option<ID3D11DeviceContext> = None;
     D3D11CreateDevice(
@@ -84,6 +106,8 @@ unsafe fn wgc_capture_impl(hwnd: HWND) -> Result<(Vec<u8>, u32, u32)> {
 
     // 2. DXGI device interface for the D3D11 device, then the WinRT
     //    IDirect3DDevice wrapper that GraphicsCaptureFramePool needs.
+    // 2. D3D11 デバイスの DXGI デバイスインターフェースを取得し、WinRT の
+    // IDirect3DDevice で包む。GraphicsCaptureFramePool がこの型を必要とする。
     let dxgi_device: IDXGIDevice = d3d_device
         .cast()
         .context("ID3D11Device → IDXGIDevice cast")?;
@@ -94,6 +118,7 @@ unsafe fn wgc_capture_impl(hwnd: HWND) -> Result<(Vec<u8>, u32, u32)> {
         .context("CreateDirect3D11DeviceFromDXGIDevice → IDirect3DDevice cast")?;
 
     // 3. GraphicsCaptureItem for our target HWND.
+    // 3. 対象 HWND の GraphicsCaptureItem を取得する。
     let interop_factory: IGraphicsCaptureItemInterop =
         windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
             .context("IGraphicsCaptureItemInterop activation factory")?;
@@ -124,6 +149,16 @@ unsafe fn wgc_capture_impl(hwnd: HWND) -> Result<(Vec<u8>, u32, u32)> {
     //    Frame count 2 — WGC docs recommend ≥2 to avoid GPU stalls
     //    while the consumer reads the previous frame. We only consume
     //    one but the GPU side is happier with breathing room.
+    // 4. フレームプールとキャプチャセッションを用意する。`CreateFreeThreaded` を使い、`Create` は
+    // 使わない。`Create` で FrameArrived を受け取るには呼び出しスレッドで CoreDispatcher または
+    // イベントループが動いている必要があるが、デーモンの spawn_blocking スレッドにはない。
+    // `CreateFreeThreaded` はシステムのスレッドプールで FrameArrived を配送するため、
+    // mpsc チャネルのハンドラーが期待する条件に合う。これを使わないと FrameArrived は
+    // 何の通知もなく発生せず、1500ミリ秒の待機が必ずタイムアウトする。
+    //
+    // フレーム数は2。直前のフレームを読み取る間の GPU の停止を
+    // 避けるため、WGC のドキュメントは2以上を推奨している。ここで
+    // 使うのは1フレームだけだが、GPU 側には余裕があった方がよい。
     let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
         &direct3d_device,
         DirectXPixelFormat::B8G8R8A8UIntNormalized,
@@ -152,6 +187,13 @@ unsafe fn wgc_capture_impl(hwnd: HWND) -> Result<(Vec<u8>, u32, u32)> {
     //    NULL until one's available. 50 ms polling interval keeps the
     //    "frame finally arrived" detection latency low without burning
     //    CPU on a tight spin.
+    // 6. キャプチャを開始し、フレームが取得できるかタイムアウトするまで TryGetNextFrame を
+    // ポーリングする。当初は `Create` と `CreateFreeThreaded` の両方式で FrameArrived を
+    // 試したが、デーモンのスレッド環境ではイベントが一度も発生しなかった。
+    // STA と COM アパートメントの不整合が疑われるものの、原因の特定には至っていない。単発の
+    // キャプチャでは windows-capture や OBS 系の実装もポーリングを使う。DWM が合成するたびに WGC が
+    // プールにフレームを入れ、準備が整うまでは TryGetNextFrame が Ok(None) または NULL を返す。
+    // 50ミリ秒間隔で確認し、ビジーループで CPU を消費せずに新着フレームを速やかに検出する。
     session
         .StartCapture()
         .context("GraphicsCaptureSession::StartCapture")?;
@@ -167,6 +209,7 @@ unsafe fn wgc_capture_impl(hwnd: HWND) -> Result<(Vec<u8>, u32, u32)> {
             Err(_) => {
                 // TryGetNextFrame returns an error when no frame is
                 // available yet. Wait briefly, retry.
+                // まだフレームがなければ TryGetNextFrame はエラーを返す。少し待ってから再試行する。
                 std::thread::sleep(Duration::from_millis(50));
             }
         }
@@ -181,6 +224,8 @@ unsafe fn wgc_capture_impl(hwnd: HWND) -> Result<(Vec<u8>, u32, u32)> {
 
     // 8. Pull the underlying ID3D11Texture2D out of the WinRT frame
     //    surface via the IDirect3DDxgiInterfaceAccess shim.
+    // 8. IDirect3DDxgiInterfaceAccess を介し、WinRT のフレームの
+    // サーフェスから実体の ID3D11Texture2D を取り出す。
     let surface = frame.Surface().context("frame.Surface")?;
     let access: IDirect3DDxgiInterfaceAccess = surface
         .cast()
@@ -190,6 +235,8 @@ unsafe fn wgc_capture_impl(hwnd: HWND) -> Result<(Vec<u8>, u32, u32)> {
         .context("IDirect3DDxgiInterfaceAccess::GetInterface(ID3D11Texture2D)")?;
 
     // 9. Create a staging texture we can map for CPU read, copy frame in.
+    // 9. CPU での読み取り用にマップできる
+    // ステージングテクスチャを作り、フレームをコピーする。
     let mut desc = D3D11_TEXTURE2D_DESC::default();
     frame_texture.GetDesc(&mut desc);
     desc.Usage = D3D11_USAGE_STAGING;
@@ -205,6 +252,9 @@ unsafe fn wgc_capture_impl(hwnd: HWND) -> Result<(Vec<u8>, u32, u32)> {
 
     // 10. Map the staging texture, copy BGRA out row-by-row (RowPitch may
     //     be padded — can't just copy `Width * 4 * Height` straight).
+    // 10. ステージングテクスチャをマップし、BGRA データを
+    // 1行ずつコピーする。RowPitch にはパディングが入る場合があるため、
+    // `Width * 4 * Height` バイトをそのまま連続してコピーすることはできない。
     let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
     d3d_context
         .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
@@ -226,6 +276,9 @@ unsafe fn wgc_capture_impl(hwnd: HWND) -> Result<(Vec<u8>, u32, u32)> {
     // 11. Cleanup: close the session and pool explicitly. RAII would
     //     handle this but being explicit makes the lifetimes easier to
     //     audit. (No FrameArrived to unhook — we polled instead.)
+    // 11. 後片付けとしてセッションとプールを明示的に閉じる。RAII に
+    // 任せてもよいが、明示すれば寿命を確認しやすい。ポーリングを
+    // 使ったので解除すべき FrameArrived のハンドラーはない。
     let _ = session.Close();
     let _ = pool.Close();
 

@@ -23,6 +23,10 @@ import static org.assertj.core.api.Assertions.assertThat;
  * The pools reach Connector/J with its parse cache on, so a statement prepared
  * again on one connection reuses the first parse, and a URL that turns the
  * cache off keeps it off.
+ *
+ * 各プールは Connector/J の解析キャッシュを有効にした状態で接続する。
+ * 同じ接続で同じステートメントを再度準備したときは初回の解析結果を再利用し、URL でキャッシュを
+ * 無効にした場合は無効を維持する。
  */
 class MySqlStatementCacheMySqlIT {
     @Test
@@ -96,7 +100,7 @@ class MySqlStatementCacheMySqlIT {
         return connection.unwrap(JdbcConnection.class).getPropertySet();
     }
 
-    /** Whether preparing the same SQL twice on the connection parses it once. */
+    /** Whether preparing the same SQL twice on the connection parses it once. （同じ SQL を同一接続で 2 回準備したとき、解析が 1 回だけかどうか。） */
     private static boolean reusesParse(Connection connection) throws SQLException {
         String sql = "SELECT ? FROM DUAL";
         try (var first = connection.prepareStatement(sql); var second = connection.prepareStatement(sql)) {

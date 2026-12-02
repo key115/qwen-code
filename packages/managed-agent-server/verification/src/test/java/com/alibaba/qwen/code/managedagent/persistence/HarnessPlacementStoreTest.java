@@ -168,6 +168,7 @@ public class HarnessPlacementStoreTest {
         assertThat(placements.holdsPullHeld("pod-a", "boot-a")).isFalse();
 
         // A claim by a poller without the channel leaves the next placement served by push.
+        // チャネルを持たないポーラーが操作権を取得しても、次の配置は引き続きプッシュで提供される。
         jdbc.update("UPDATE ma_session SET harness_claim_reserved_until = 1 WHERE tenant_id = ? AND session_id = ?",
                 TENANT, SESSION);
         var plain = tx.execute(status -> placements.claim(TENANT, SESSION, claim.placement(), "pod-c", "boot-c",
@@ -181,6 +182,7 @@ public class HarnessPlacementStoreTest {
                 true));
         assertThat(placements.holdsPullHeld("pod-b", "boot-b")).isTrue();
         // A released placement keeps the marker but is no longer held.
+        // 解放済みの配置には印が残るが、すでに保持されてはいない。
         jdbc.update("UPDATE ma_session SET harness_placement_state = 'RELEASED' WHERE tenant_id = ? AND session_id = ?",
                 TENANT, SESSION);
         assertThat(placements.holdsPullHeld("pod-b", "boot-b")).isFalse();
@@ -640,6 +642,7 @@ public class HarnessPlacementStoreTest {
         assertThatThrownBy(() -> tx.execute(status -> placements.claim(TENANT, SESSION, unplaced, "pod-c", "boot-c", true)))
                 .isInstanceOf(ManagedAgentException.class).extracting("code").isEqualTo("harness_placement_changed");
         // A push fallback that loses the race gets the claimer's placement.
+        // 代替のプッシュ処理が競合に負けると、操作権を取得した側の配置を受け取る。
         JdbcHarnessPlacementStore.Placement assigned = tx.execute(status -> placements.assign(TENANT, SESSION, "pod-a", "boot-a"));
         assertThat(assigned).isEqualTo(claim.placement());
 

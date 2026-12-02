@@ -53,6 +53,7 @@ class ManagedEventStreamServiceTest {
     }
 
     // A zero recheck window re-verifies the grant before every event.
+    // 再確認の時間枠をゼロにすると、イベントごとに配送前に許可を再確認する。
     @ParameterizedTest
     @CsvSource({"true,true", "true,false", "false,true", "false,false"})
     void revocationStopsBeforeNextEvent(boolean webShell, boolean reconcile)
@@ -124,6 +125,8 @@ class ManagedEventStreamServiceTest {
 
     // Within the recheck window the stream reuses the verified grant, so a
     // revocation lands at the window's end instead of before the next event.
+    // 再確認の時間枠内では確認済みの許可を再利用するため、取り消しが反映されるのは次のイベントの直前で
+    // なく時間枠の終了時である。
     @ParameterizedTest
     @CsvSource({"true,true", "true,false", "false,true", "false,false"})
     void readGrantIsRecheckedOnAWindow(boolean webShell, boolean reconcile)
@@ -190,9 +193,12 @@ class ManagedEventStreamServiceTest {
             assertThat(stopped.await(2, TimeUnit.SECONDS)).isTrue();
             // Both events arrive: the window defers the revocation, and the
             // terminal event still ends the stream.
+            // 両方のイベントが届く。時間枠が取り消しの反映を遅らせ、終端イベントで通常どおりストリームが
+            // 終わる。
             assertThat(sent.get()).isEqualTo(2);
             assertThat(failed).isFalse();
             // Admission plus the first in-loop check; the window covers the rest.
+            // 受付とループ内の初回検査のみを行い、残りはその時間枠に収まる。
             assertThat(grantChecks.get()).isEqualTo(2);
         } finally {
             executor.shutdownNow();
@@ -202,6 +208,7 @@ class ManagedEventStreamServiceTest {
 
     // A revocation lands once the recheck window expires: the event after
     // the window is no longer delivered and the stream completes.
+    // 再確認の時間枠が終わると取り消しが反映され、その後のイベントは配送されずストリームが完了する。
     @ParameterizedTest
     @CsvSource({"true", "false"})
     void revocationTakesEffectWhenTheWindowExpires(boolean webShell)
@@ -265,6 +272,7 @@ class ManagedEventStreamServiceTest {
             revoked.set(true);
             // Let the window lapse, then publish: the recheck must observe
             // the revocation instead of delivering the event.
+            // 時間枠が終わってから公開する。再確認で取り消しを検出し、イベントを配送しないことを確認する。
             Thread.sleep(1000);
             hub.publish(List.of(event(2, false)));
             assertThat(stopped.await(2, TimeUnit.SECONDS)).isTrue();
@@ -274,6 +282,8 @@ class ManagedEventStreamServiceTest {
             // count is what distinguishes the window from per-event checks;
             // it assumes no >500ms stall inside one event's microsecond-scale
             // processing gap.
+            // 受付、ループ内の初回検査、再確認の3回。この正確な回数によりイベントごとの検査と区別する。
+            // 通常はマイクロ秒単位である1イベント内の処理間隔で、500ms超の停止が起きないことを前提とする。
             assertThat(grantChecks.get()).isEqualTo(3);
         } finally {
             executor.shutdownNow();
@@ -285,6 +295,9 @@ class ManagedEventStreamServiceTest {
     // nothing is published, and the stream completes at its first wake past
     // the window — closure within the interval plus one poll interval, as
     // the ReadGrant javadoc states.
+    // アイドル中の取り消しはループ先頭の再確認で検出する。イベントを一切公開しなくても、時間枠を過ぎて
+    // 最初に起きた時にストリームは完了する。ReadGrant の JavaDoc どおり、閉じるまでの上限は再確認間隔
+    // とポーリング1周期の和である。
     @ParameterizedTest
     @CsvSource({"true", "false"})
     void idleStreamClosesAfterRevocationAtTheNextWake(boolean webShell)
@@ -350,6 +363,8 @@ class ManagedEventStreamServiceTest {
             }
             // Admission plus the first in-loop check arm the window; revoke
             // only after both, so closure must come from a LATER recheck.
+            // 受付とループ内の初回検査で時間枠が有効になる。両方の後で取り消し、終了が後の再確認によって起
+            // きたことを確認する。
             org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(2))
                     .until(() -> grantChecks.get() == 2);
             revoked.set(true);
@@ -366,6 +381,8 @@ class ManagedEventStreamServiceTest {
 
     // A successful recheck re-anchors the window: the steady-state grant
     // check rate stays bounded for the stream's whole life.
+    // 再確認に成功するとその時点から時間枠を取り直す。これによりストリームの存続中、定常時の許可検査の
+    // 頻度に上限を保てる。
     @Test
     void readGrantRecheckReanchorsAfterEachSuccess() throws Exception {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -422,6 +439,8 @@ class ManagedEventStreamServiceTest {
             // Let the first window lapse; the next event's recheck must
             // re-anchor the window over the remaining events. The sleep
             // stays below the 5s poll interval cap on Subscription.await.
+            // 最初の時間枠を過ぎてから、次のイベントの再確認で残りのイベントを覆う時間枠が更新されることを
+            // 確認する。待機は Subscription.await のポーリング間隔の最大5秒より短くする。
             Thread.sleep(1000);
             hub.publish(List.of(event(2, false), event(3, false),
                     event(4, true)));
@@ -430,6 +449,8 @@ class ManagedEventStreamServiceTest {
             assertThat(failed).isFalse();
             // Admission, the first in-loop check, and the one re-anchoring
             // recheck; an anchor-once window would check before each event.
+            // 受付、ループ内の初回検査、時間枠を更新する再確認1回。最初の一度しか基準時点を設定しなけれ
+            // ば、以降はイベントごとに検査してしまう。
             assertThat(grantChecks.get()).isEqualTo(3);
         } finally {
             executor.shutdownNow();
@@ -441,6 +462,8 @@ class ManagedEventStreamServiceTest {
     // second event arrives under the first check's window. A zero default
     // would recheck per event; the value itself is pinned in
     // ManagedAgentPropertiesTest.
+    // 配布時の既定値5秒なら、すぐに配送する2件目は初回検査の時間枠に収まる。既定値がゼロならイベント
+    // ごとに再確認になる。値自体は ManagedAgentPropertiesTest で検証する。
     @Test
     void readGrantRechecksOnTheDefaultWindow() throws Exception {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -499,6 +522,7 @@ class ManagedEventStreamServiceTest {
             assertThat(failed).isFalse();
             // Admission plus the first in-loop check; the default window
             // covers the second event.
+            // 受付とループ内の初回検査を行い、2件目は既定の時間枠に収まる。
             assertThat(grantChecks.get()).isEqualTo(2);
         } finally {
             executor.shutdownNow();

@@ -38,6 +38,7 @@ interface DialogManagerProps {
 }
 
 // Props for DialogManager
+// DialogManager に渡すプロパティ。
 export const DialogManager = ({ terminalWidth }: DialogManagerProps) => {
   const config = useConfig();
   const settings = useSettings();
@@ -53,6 +54,8 @@ export const DialogManager = ({ terminalWidth }: DialogManagerProps) => {
 
   // ─── Keyboard Context Registration (Phase 1) ───
   // Compute whether any dialog is open (mirrors the if/else chain below).
+  // キーボードコンテキストの登録（第1段階）。
+  // 下の分岐と同じ条件を使い、いずれかのダイアログが開いているかを判定する。
   const isDialogOpen = !!(
     uiState.adminSettingsChanged ||
     uiState.isFolderTrustDialogOpen ||
@@ -124,6 +127,7 @@ export const DialogManager = ({ terminalWidth }: DialogManagerProps) => {
   // commandConfirmationRequest and authConsentRequest are kept separate
   // to avoid focus deadlocks and state race conditions between the
   // synchronous command loop and the asynchronous auth flow.
+  // 同期的なコマンドループと非同期の認証処理の間で、フォーカスが戻らなくなったり状態が競合したりしないよう、commandConfirmationRequest と authConsentRequest を別々に保持する。
   if (uiState.commandConfirmationRequest) {
     return (
       <ConsentPrompt
@@ -207,6 +211,7 @@ export const DialogManager = ({ terminalWidth }: DialogManagerProps) => {
         onClose={uiActions.closeAgentConfigDialog}
         onSave={async () => {
           // Reload agent registry to pick up changes
+          // エージェントのレジストリを読み直して変更を反映する。
           const agentRegistry = config?.getAgentRegistry();
           if (agentRegistry) {
             await agentRegistry.reload();
@@ -231,6 +236,7 @@ export const DialogManager = ({ terminalWidth }: DialogManagerProps) => {
   }
   if (uiState.isSkillDetailViewOpen && uiState.selectedSkillInfo) {
     // Look up any tolerated-load warning for this skill (e.g. YAML fallback)
+    // YAML の代替読み込みなど、読み込みは成功したものの警告が付いた場合に、そのスキルの警告を探す。
     const skillWarning = config
       ?.getSkillManager()
       ?.getLoadErrors()
@@ -378,6 +384,9 @@ export const DialogManager = ({ terminalWidth }: DialogManagerProps) => {
   // rather than displacing a prompt they are mid-answer on. The hook declines to
   // take the question at all while another surface owns the screen, so a message
   // that would render nowhere stays queued for `/peers` instead.
+  // 受信したピアのメッセージだけはユーザーが自分で開いていないため、全分岐の最後に置く。
+  // 回答中の確認画面を置き換えず、その操作が終わるのを待つ。
+  // 別の画面が表示を占有しているときはフックも要求を引き取らず、表示先のないメッセージは /peers で確認できるようキューに残す。
   if (uiState.peerInboundApprovalRequest) {
     return (
       <PeerInboundApprovalDialog

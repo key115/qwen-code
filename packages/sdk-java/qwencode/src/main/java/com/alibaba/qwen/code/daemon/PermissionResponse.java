@@ -4,7 +4,7 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
-/** A selected or cancelled response to a permission request. */
+/** A selected or cancelled response to a permission request. （権限要求に対する選択結果またはキャンセルを表す応答。） */
 public final class PermissionResponse {
     private final Map<String, Object> outcome;
     private final Map<String, String> answers;

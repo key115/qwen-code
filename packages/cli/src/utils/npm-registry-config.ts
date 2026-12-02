@@ -86,6 +86,9 @@ export function getGlobalNpmRegistryConfig(packageName: string): {
     return path.resolve(value);
   };
   // Use only the npm shipped beside this interpreter, as the old npm view did.
+  //
+  // 日本語
+  // 以前の npm view と同様に、このインタープリターと同梱されている npm だけを使う。
   const builtin = readNpmrc(
     path.join(
       path.dirname(process.execPath),
@@ -123,6 +126,9 @@ export function getGlobalNpmRegistryConfig(packageName: string): {
     ),
   );
   // Match the previous `npm view --global`: project .npmrc is not loaded.
+  //
+  // 日本語
+  // 以前の `npm view --global` と同様に、プロジェクトの .npmrc は読み込まない。
   const config = new Map([...builtin, ...global, ...user, ...env]);
   const scope = packageName.startsWith('@')
     ? packageName.split('/')[0]

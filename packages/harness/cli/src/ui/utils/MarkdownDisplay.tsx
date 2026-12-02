@@ -15,6 +15,9 @@
  *     ├─ table tokens → <TableRenderer>   (Ink component, box-drawing layout)
  *     └─ other tokens → formatToken()     → ANSI string → <Text>
  */
+// MarkdownDisplay は Ink で端末に Markdown を描画する。
+// 移行後は marked.lexer() でトークン列を作り、コードは RenderCodeBlock で構文を強調し、閉じた Mermaid フェンスは MermaidBlock で罫線の図にする。
+// 表は TableRenderer で罫線付きに整え、それ以外は formatToken() の ANSI 文字列を Text に渡す。
 
 import React, { useContext, useRef } from 'react';
 import { Text, Box } from 'ink';
@@ -46,6 +49,7 @@ interface MarkdownDisplayProps {
   terminalWidth: number;
   renderMarkdown?: boolean;
   /** Let a preview frame shrink to its content within terminalWidth. */
+  // プレビューの枠を terminalWidth の範囲で内容に合わせて縮められるようにする。
   shrinkToContent?: boolean;
 }
 
@@ -66,6 +70,8 @@ const MarkdownDisplayInternal: React.FC<MarkdownDisplayProps> = ({
   // Box-drawing art is noise to assistive tech. Config folds in the
   // --screen-reader flag; many hosts (and test harnesses) render markdown
   // under a partial config, so fall back to the setting when it is absent.
+  // 罫線文字の図は支援技術では読みづらい。
+  // Config には --screen-reader が反映されるが、ホストやテストによっては Markdown の描画に一部だけの設定を渡すので、Config 側の値がなければ設定値を参照する。
   const config = useContext(ConfigContext);
   const screenReaderEnabled =
     typeof config?.getScreenReader === 'function'
@@ -79,6 +85,8 @@ const MarkdownDisplayInternal: React.FC<MarkdownDisplayProps> = ({
   if (!text) return <></>;
 
   // Raw markdown mode - display syntax-highlighted markdown without rendering
+  // 生の Markdown を表示するモード。
+  // 内容を組版せず、Markdown 自体の構文を強調して表示する。
   if (!renderMarkdown) {
     const colorizedMarkdown = colorizeCode({
       code: text,
@@ -96,6 +104,7 @@ const MarkdownDisplayInternal: React.FC<MarkdownDisplayProps> = ({
   }
 
   // Parse markdown into AST tokens
+  // Markdown を構文木のトークンに解析する。
   const tokens = isPending
     ? lexStreamingMarkdown(text, streamingLexerState.current)
     : lexMarkdown(text);
@@ -103,6 +112,8 @@ const MarkdownDisplayInternal: React.FC<MarkdownDisplayProps> = ({
   // Keys are derived from token position, never from a running element
   // counter: a run that gains a chunk mid-stream would otherwise shift every
   // later key by one and remount the code blocks below it.
+  // キーはトークン位置から求める。
+  // 順に増やす要素番号を使うと、受信中にチャンクが増えたとき後続の全キーが一つずつずれ、下にあるコードブロックが再マウントされる。
   let runTokens: Token[] = [];
   let runStartIndex = 0;
 
@@ -123,12 +134,15 @@ const MarkdownDisplayInternal: React.FC<MarkdownDisplayProps> = ({
     const token = tokens[index];
     if (token.type === 'code') {
       // Code blocks are rendered as Ink components for syntax highlighting
+      // コードブロックは構文を強調するため Ink コンポーネントとして描画する。
       flushRun();
       const codeToken = token as Tokens.Code;
       const lang = codeToken.lang || null;
       // Mermaid switches to a diagram only once its fence closes. An
       // unclosed fence swallows every later line into this token, so drawing
       // it would hide the rest of the message.
+      // Mermaid はフェンスが閉じた後にだけ図に切り替える。
+      // 閉じない間は後続の全行が同じトークンに入るので、そこで図を描くとメッセージの残りが隠れる。
       const drawMermaid =
         renderMermaid && isMermaidLang(lang) && isFencedCodeClosed(codeToken);
       elements.push(
@@ -152,11 +166,14 @@ const MarkdownDisplayInternal: React.FC<MarkdownDisplayProps> = ({
       );
     } else if (token.type === 'table') {
       // Tables are rendered as Ink components for box-drawing layout
+      // 表は Ink コンポーネントで罫線付きに配置する。
       flushRun();
       const tableToken = token as Tokens.Table;
       // Pass raw text to TableRenderer — it handles inline formatting
       // via parseMarkdownToANSI internally. Passing pre-formatted ANSI
       // strings would cause double-processing.
+      // TableRenderer 内で parseMarkdownToANSI が行内書式を処理するので、生のテキストを渡す。
+      // 整形済みの ANSI 文字列を渡すと二重に処理してしまう。
       const headers = tableToken.header.map((cell) => cell.text);
       const rows = tableToken.rows.map((row) => row.map((cell) => cell.text));
       elements.push(
@@ -169,6 +186,7 @@ const MarkdownDisplayInternal: React.FC<MarkdownDisplayProps> = ({
       );
     } else {
       // Everything else → one or more ANSI chunks via buildMarkdownChunks
+      // その他は buildMarkdownChunks を通じ、一つ以上の ANSI チャンクにする。
       if (runTokens.length === 0) runStartIndex = index;
       runTokens.push(token);
     }
@@ -181,6 +199,10 @@ const MarkdownDisplayInternal: React.FC<MarkdownDisplayProps> = ({
   // so k chunks would each lose interior rows and overpaint each other where
   // one <Text> merely lost its tail. Pinning the whole message as a single
   // non-shrinking unit matches what RenderCodeBlock already declares.
+  // flexShrink を 0 にするのは表示を維持するため。
+  // 折り返す Text の flexShrink は 1 で、列方向では縦が主軸になる。
+  // 祖先の高さに制約があると Yoga が縮小量を全兄弟に分配するため、単独の Text なら末尾が欠けるだけの場所で、複数のチャンクはそれぞれの内部の行が消えて描画が重なる。
+  // RenderCodeBlock と同様、メッセージ全体を一つの縮まない単位に固定する。
   return (
     <Box
       flexDirection="column"
@@ -196,6 +218,7 @@ const MarkdownDisplayInternal: React.FC<MarkdownDisplayProps> = ({
 // ---------------------------------------------------------------------------
 // Table wrapper (delegates to TableRenderer)
 // ---------------------------------------------------------------------------
+// 表の処理を TableRenderer に委ねるラッパー。
 
 interface RenderTableProps {
   headers: string[];

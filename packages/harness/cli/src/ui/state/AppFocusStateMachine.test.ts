@@ -11,6 +11,7 @@ import { AppFocusStateMachine } from './AppFocusStateMachine.js';
 
 describe('AppFocusStateMachine', () => {
   // ── Construction ──────────────────────────────────────────────────
+  // 初期化。
 
   describe('construction', () => {
     it('defaults to Chat base focus with no overlays', () => {
@@ -22,6 +23,7 @@ describe('AppFocusStateMachine', () => {
   });
 
   // ── Base focus transitions ────────────────────────────────────────
+  // 基底のフォーカス状態の遷移。
 
   describe('base focus transitions', () => {
     it('FOCUS_CHAT is idempotent when already Chat', () => {
@@ -29,12 +31,13 @@ describe('AppFocusStateMachine', () => {
       const listener = vi.fn();
       sm.subscribe(listener);
 
-      sm.send({ type: 'FOCUS_CHAT' }); // already Chat
+      sm.send({ type: 'FOCUS_CHAT' }); // already Chat（既に Chat にいる。）
       expect(listener).not.toHaveBeenCalled();
     });
   });
 
   // ── Overlay push/pop ──────────────────────────────────────────────
+  // オーバーレイを積む操作と取り除く操作。
 
   describe('overlay stack', () => {
     it('pushes Fullscreen overlay', () => {
@@ -70,13 +73,13 @@ describe('AppFocusStateMachine', () => {
 
       sm.popFullscreen();
       expect(sm.overlayStack).toEqual([]);
-      expect(sm.effectiveFocus).toBe('Chat'); // back to base
+      expect(sm.effectiveFocus).toBe('Chat'); // back to base（基底の状態に戻る。）
     });
 
     it('deduplicates overlays', () => {
       const sm = new AppFocusStateMachine();
       sm.pushDialog();
-      sm.pushDialog(); // no-op
+      sm.pushDialog(); // no-op （何もしない）
       expect(sm.overlayStack).toEqual(['Dialog']);
     });
 
@@ -85,7 +88,7 @@ describe('AppFocusStateMachine', () => {
       const listener = vi.fn();
       sm.subscribe(listener);
 
-      sm.popDialog(); // Dialog not in stack
+      sm.popDialog(); // Dialog not in stack（スタックに Dialog はない。）
       expect(listener).not.toHaveBeenCalled();
     });
 
@@ -101,6 +104,7 @@ describe('AppFocusStateMachine', () => {
   });
 
   // ── Base focus + overlay interaction ──────────────────────────────
+  // 基底のフォーカスとオーバーレイの関係。
 
   describe('base focus with overlays', () => {
     it('overlay remains when FOCUS_CHAT is sent', () => {
@@ -110,7 +114,7 @@ describe('AppFocusStateMachine', () => {
 
       expect(sm.baseFocus).toBe('Chat');
       expect(sm.overlayStack).toEqual(['Dialog']);
-      expect(sm.effectiveFocus).toBe('Dialog'); // overlay still on top
+      expect(sm.effectiveFocus).toBe('Dialog'); // overlay still on top（オーバーレイが引き続き最前面にある。）
     });
 
     it('popping last overlay reveals base focus', () => {
@@ -144,12 +148,15 @@ describe('AppFocusStateMachine', () => {
       sm.pushFullscreen();
       const contexts = sm.getActiveContexts();
       // Fullscreen is non-blocking — Chat remains active for scroll etc.
+      // Fullscreen は下の操作を妨げない。
+      // スクロールなどのために Chat が有効なままになる。
       expect(contexts).toEqual(new Set(['Global', 'Chat', 'Fullscreen']));
     });
 
   });
 
   // ── Convenience queries ───────────────────────────────────────────
+  // 状態を簡単に調べるための問い合わせ。
 
   describe('queries', () => {
     it('isEffective checks topmost focus', () => {
@@ -181,6 +188,7 @@ describe('AppFocusStateMachine', () => {
       const s2 = sm.getSnapshot();
 
       // s1 is NOT mutated
+      // s1 自体は変更されない。
       expect(s1.baseFocus).toBe('Chat');
       expect(s1.overlayStack).toEqual([]);
       expect(s2.overlayStack).toEqual(['Dialog']);
@@ -192,12 +200,14 @@ describe('AppFocusStateMachine', () => {
       const snap = sm.getSnapshot();
 
       // Mutating the snapshot should not affect the machine
+      // スナップショットを書き換えても状態機械に影響しないこと。
       (snap.overlayStack as string[]).push('Dialog');
       expect(sm.overlayStack).toEqual(['Fullscreen']);
     });
   });
 
   // ── Subscription ──────────────────────────────────────────────────
+  // 状態変化の購読。
 
   describe('subscription', () => {
     it('notifies on state change', () => {
@@ -218,7 +228,7 @@ describe('AppFocusStateMachine', () => {
       const listener = vi.fn();
       sm.subscribe(listener);
 
-      sm.focusChat(); // already Chat
+      sm.focusChat(); // already Chat（既に Chat にいる。）
       expect(listener).not.toHaveBeenCalled();
     });
 
@@ -246,22 +256,26 @@ describe('AppFocusStateMachine', () => {
   });
 
   // ── Integration: full focus lifecycle ─────────────────────────────
+  // フォーカスのライフサイクル全体の統合テスト。
 
   describe('full lifecycle', () => {
     it('simulates typical user session', () => {
       const sm = new AppFocusStateMachine();
 
       // User starts in Chat
+      // ユーザーは Chat から始める。
       expect(sm.effectiveFocus).toBe('Chat');
 
       // Dialog opens
+      // Dialog が開く。
       sm.pushDialog();
       expect(sm.effectiveFocus).toBe('Dialog');
-      expect(sm.baseFocus).toBe('Chat'); // base preserved
+      expect(sm.baseFocus).toBe('Chat'); // base preserved（基底の状態を保持する。）
 
       // Dialog closes
+      // Dialog が閉じる。
       sm.popDialog();
-      expect(sm.effectiveFocus).toBe('Chat'); // returns to chat
+      expect(sm.effectiveFocus).toBe('Chat'); // returns to chat（Chat に戻る。）
 
     });
   });

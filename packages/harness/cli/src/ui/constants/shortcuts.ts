@@ -17,6 +17,10 @@ import { gte } from '../../ink/stubs/semver.js';
 // Modifier-only chords (like shift+tab) may fail on Windows Terminal without VT mode.
 // See: https://github.com/microsoft/terminal/issues/879#issuecomment-618801651
 // Node enabled VT mode in 24.2.0 / 22.17.0: https://github.com/nodejs/node/pull/58358
+// Windows の Shift+Tab 用の VT モード判定。
+// Windows Terminal では VT モードが無効だと Shift+Tab などの修飾キーを使う組み合わせが動かない場合がある。
+// Node が VT モードを有効にしたのは 24.2.0 と 22.17.0。
+// 詳細は原文のリンクを参照。
 export const SUPPORTS_TERMINAL_VT_MODE =
   env.platform !== 'win32' ||
   (env.isRunningWithBun()
@@ -31,12 +35,16 @@ export const SUPPORTS_TERMINAL_VT_MODE =
  * Platform-specific key pattern for shift+tab.
  * On Windows without VT mode, falls back to alt+q (shift+tab doesn't work reliably).
  */
+// Shift+Tab のプラットフォーム別のキー割り当て。
+// Windows で VT モードが無効だと安定して動かないため、代わりに Alt+Q を使う。
 export const SHIFT_TAB_KEY = SUPPORTS_TERMINAL_VT_MODE ? 'shift+tab' : 'alt+q';
 
 /**
  * Platform-aware display name for the shift+tab key.
  * On Windows without VT mode, this shows 'Alt+Q' (the fallback binding).
  */
+// Shift+Tab の環境別の表示名。
+// VT モードが無効の Windows では、代替の割り当てに合わせて Alt+Q と表示する。
 export const SHIFT_TAB_DISPLAY = SUPPORTS_TERMINAL_VT_MODE
   ? 'Shift+Tab'
   : 'Alt+Q';
@@ -51,8 +59,13 @@ export const SHIFT_TAB_DISPLAY = SUPPORTS_TERMINAL_VT_MODE
  * Convention: "{key} {action}" format. Add new entries as needed
  * by command pages — never hand-write hint strings in components.
  */
+// キーボードショートカットの案内をここに集約する。
+// すべての対話コンポーネントからこの定数を参照し、CLI 全体で同じ説明を使う。
+// 翻訳や文言の変更も一つのファイルで済む。
+// キーの後に操作名を記す形式で、各コマンドの画面に必要な項目を追加し、コンポーネントに文言を直書きしない。
 export const SHORTCUT_HINTS = {
   // Navigation — tab/arrow switching
+  // タブキーや矢印キーによる切り替え。
   TAB_SWITCH: 'Tab/←→ switch',
   TAB_ONLY_SWITCH: 'Tab switch',
   ARROW_SWITCH: '←→ switch',
@@ -61,10 +74,12 @@ export const SHORTCUT_HINTS = {
   TAB_SWITCH_MODE: 'Tab switch mode',
 
   // Navigation — list / scroll
+  // 一覧の移動とスクロール。
   NAVIGATE: '↑↓ navigate',
   SCROLL: '↑↓ scroll',
 
   // Confirm / submit actions
+  // 確定・送信の操作。
   SELECT: 'Enter select',
   CONFIRM: 'Enter confirm',
   SUBMIT: 'Enter submit',
@@ -83,12 +98,14 @@ export const SHORTCUT_HINTS = {
   ENTER_NEXT_CONFIRM: 'Enter next/confirm',
 
   // Escape / cancel actions
+  // Escape とキャンセルの操作。
   CANCEL: 'Esc cancel',
   CLOSE: 'Esc close',
   GO_BACK: 'Esc back',
   ESC_CANCEL_SEARCH: 'Esc cancel search',
 
   // Single-key shortcuts
+  // 1 キーで実行するショートカット。
   TOGGLE: 'c toggle',
   DELETE: 'd delete',
   S_SESSION_ONLY: 's session only',
@@ -121,6 +138,7 @@ export const SHORTCUT_HINTS = {
   K_KILL: 'k kill',
 
   // Action labels — Enter-based contextual actions
+  // Enter で実行する、状況に応じた操作のラベル。
   ENTER_DELETE_ITEM: 'Enter delete',
   ENTER_AUTHENTICATE: 'Enter authenticate',
   ENTER_VIEW_TOOLS: 'Enter view tools',
@@ -129,6 +147,7 @@ export const SHORTCUT_HINTS = {
   ENTER_RUN: 'Enter run',
 
   // Instruction / contextual hints
+  // 手順や状況に応じた案内。
   TAB_TOGGLE: 'Tab toggle',
   SHIFT_TAB_UNFOCUS: `${SHIFT_TAB_DISPLAY} to unfocus`,
   CTRL_O_KEY: 'Ctrl+O',
@@ -152,6 +171,8 @@ export const SHORTCUT_HINTS = {
  * formatShortcutHint('TAB_SWITCH', 'NAVIGATE', 'SELECT', 'CLOSE')
  * // => "Tab/←→ switch · ↑↓ navigate · Enter select · Esc close"
  */
+// 複数のショートカットの案内を中点で区切って連結する。
+// 使用例と出力は上記のとおり。
 export function formatShortcutHint(
   ...keys: Array<keyof typeof SHORTCUT_HINTS>
 ): string {
@@ -178,23 +199,32 @@ export function formatShortcutHint(
  *
  * @returns A user-facing string describing how to insert a newline.
  */
+// 現在の端末で確実に改行する方法を、ユーザー向けの文言で返す。
+// Kitty や modifyOtherKeys に対応する iTerm2、WezTerm、Ghostty などでは修飾キーと Enter の組み合わせを区別できるため、分かりやすい Shift+Enter を案内する。
+// macOS の Apple Terminal では Shift+Enter と Enter が同じバイトを送るが、同梱のネイティブバインディングで物理 Shift キーを検出できるため、Shift+Enter と確実な代替の Ctrl+J を案内する。
+// 修飾キーに対応しない Linux コンソールなどでは、0x0a を送る Ctrl+J とバックスラッシュに続く Enter の二つを案内する。
 export function getNewlineShortcut(): string {
   const isMac = process.platform === 'darwin';
 
   // Best case: terminal can distinguish modifier+Enter natively via
   // Kitty keyboard protocol or modifyOtherKeys
+  // Kitty キーボードプロトコルまたは modifyOtherKeys により、端末自身が修飾キー付きの Enter を区別できる場合。
   if (terminalCapabilityManager.canDistinguishModifiedEnter()) {
     return isMac ? 'Shift+⏎' : 'Shift+Enter';
   }
 
   // Apple Terminal: only advertise Shift+Enter when the bundled native binding
   // is loadable. Ctrl+J remains available as the protocol-level fallback.
+  // Apple Terminal では同梱のネイティブバインディングを読み込める場合だけ Shift+Enter を案内する。
+  // プロトコル上で使える代替手段として Ctrl+J も残す。
   if (isMac && isAppleTerminal() && isNativeModifierDetectionAvailable()) {
     return 'Shift+⏎ or Ctrl+J';
   }
 
   // Fallback: Ctrl+J always works (it sends 0x0a = line feed)
   // Also mention backslash+Enter as a visual fallback
+  // 代替の Ctrl+J は改行コード 0x0a を送るので常に使える。
+  // 目で確認できる代替手段としてバックスラッシュと Enter も案内する。
   return isMac ? 'Ctrl+J or \\⏎' : 'Ctrl+J or \\+Enter';
 }
 

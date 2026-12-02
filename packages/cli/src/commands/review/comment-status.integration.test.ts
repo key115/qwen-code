@@ -11,6 +11,11 @@
 // subdirectory of the worktree returned empty output with exit 0 and every
 // thread read as "untouched since the comment". A mocked child_process would
 // have passed that bug happily.
+// 実際の Git で検証する。
+// 純粋な判定は comment-status.test.ts で調査関数を差し替えて確認している。
+// ここでは関数自身のキャッシュ、コミット不明時の判定、件数上限、とくに作業ディレクトリの扱いを確かめる。
+// 以前は現在のディレクトリから pathspec を解決し、ワークツリー内のサブディレクトリで実行すると終了値 0 の空出力になり、すべてのスレッドが「コメント後の変更なし」と見なされた。
+// child_process のモックではこの不具合は分からない。
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { execFileSync } from 'node:child_process';
@@ -52,6 +57,8 @@ beforeEach(() => {
   // `commit.gpgsign=true` fails every commitFile for want of a key, and a
   // global `core.hooksPath` executes host-state hooks on each fixture
   // commit.
+  // 共通ヘルパー isolateHostGitConfig により、フィクスチャを利用者の Git 環境から切り離す。
+  // グローバルに commit.gpgsign=true があれば鍵がないためすべての commitFile が失敗し、core.hooksPath があればテストのコミットごとにホストのフックが実行されてしまう。
   gitIsolation = isolateHostGitConfig();
 
   execFileSync('git', ['init', '-q', repo]);
@@ -70,6 +77,8 @@ describe('fixture git-config isolation', () => {
     // beforeEach isolation is ever removed, the sentinel below becomes
     // unreadable through a child git and this goes red on every host —
     // not only on hosts whose real config happens to be hostile.
+    // test-efficacy.integration.test.ts と同じ確認方法。
+    // beforeEach の分離を外すと子の Git から下の確認値を読めず、実際の設定に問題があるホストだけでなく、どのホストでもテストが失敗する。
     writeFileSync(
       join(gitIsolation.home, '.gitconfig'),
       '[qwen]\n\tisolation = sentinel\n',
@@ -98,6 +107,9 @@ describe('makeGitProbe (real git)', () => {
     // read the worktree. Driving from an unrelated CWD proves it is `-C
     // <worktree>`, not the ambient directory, that git sees. (Also the
     // regression guard for the old CWD-relative pathspec.)
+    // コマンド自体は信頼するメインのチェックアウトから実行するが、調査対象は指定されたワークツリーである。
+    // 無関係の作業ディレクトリから起動し、Git が現在地でなく -C <worktree> を使うことを確かめる。
+    // 以前の作業ディレクトリ相対の pathspec の退行も検出できる。
     const base = commitFile('pkg/src/a.ts', 'v1\n', 'base');
     commitFile('pkg/src/a.ts', 'v2\n', 'fix');
 
@@ -132,6 +144,8 @@ describe('makeGitProbe (real git)', () => {
     // A change lives on an orphaned branch that is a real commit but not an
     // ancestor of HEAD. `sinceSha..HEAD` would be empty and wrongly read as
     // "unchanged"; the ancestry gate must return unknown instead.
+    // 変更は HEAD の祖先ではない独立したブランチの実コミットにある。
+    // sinceSha..HEAD だけを調べると空になり、変更なしと誤判定するので、祖先関係の検査で不明と返す。
     commitFile('pkg/src/a.ts', 'v1\n', 'base');
     git('checkout', '-q', '-b', 'orphan');
     const orphan = commitFile('pkg/src/a.ts', 'ORPHAN CHANGE\n', 'orphan edit');
@@ -154,6 +168,8 @@ describe('makeGitProbe (real git)', () => {
     expect(magic.changed).toBe(false);
     // Control: the same file under its plain path IS seen as changed, proving
     // the false above is the literal-vs-magic distinction, not a dead probe.
+    // 対照として同じファイルを通常のパスで指定すれば変更ありとなる。
+    // 上の false が調査処理の故障ではなく、リテラルのパスとパターンの違いによるものと確かめる。
     const plain = makeGitProbe(repo)('pkg/src/a.ts', base);
     expect(plain.changed).toBe(true);
   });

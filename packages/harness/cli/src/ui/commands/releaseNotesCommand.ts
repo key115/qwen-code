@@ -19,6 +19,7 @@ export interface ReleaseNotesCommandOptions {
 }
 
 /** A local information dialog; command input must not enter model history. */
+// ローカルの情報ダイアログなので、コマンドの入力はモデルの履歴に含めない。
 export function createReleaseNotesCommand(
   options: ReleaseNotesCommandOptions = {},
 ): SlashCommand {

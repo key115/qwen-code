@@ -14,19 +14,25 @@ import { useKeypress, type Key } from '../../hooks/useKeypress.js';
 import { useRegisterKeyboardContext } from '../../contexts/KeyboardContextRegistry.js';
 
 // ── Types ────────────────────────────────────────────────────────────────────
+// ── 型 ────────────────────────────────────────────────────────────────────
 
 interface RemoveWorkspaceDirectoryProps {
   /** Directory path that the user is about to remove. */
+  // ユーザーが削除しようとしているディレクトリのパス。
   directory: string;
   /** Whether this directory will also be stripped from settings.local.json. */
+  // settings.local.json からもこのディレクトリを取り除くかどうか。
   isPersisted: boolean;
   /** Confirm removal. */
+  // 削除を確定する。
   onConfirm: () => void;
   /** Cancel and return to the workspace list. */
+  // 取り消してワークスペースの一覧に戻る。
   onCancel: () => void;
 }
 
 // ── Component ────────────────────────────────────────────────────────────────
+// ── コンポーネント ────────────────────────────────────────────────────────────────
 
 /**
  * Confirmation sub-screen rendered when the user presses `x` on a workspace
@@ -34,6 +40,9 @@ interface RemoveWorkspaceDirectoryProps {
  * prevents accidental loss of trusted directories — especially persisted
  * ones whose removal also touches settings.local.json on disk.
  */
+// /permissions の信頼タブで選択中のディレクトリに対して x を押したときの確認画面。
+// 「はい」か「いいえ」を明示的に選んでもらい、信頼済みのディレクトリを誤って削除するのを防ぐ。
+// 次回以降も信頼する設定では、削除するとディスクの settings.local.json も変更される。
 export function RemoveWorkspaceDirectory({
   directory,
   isPersisted,

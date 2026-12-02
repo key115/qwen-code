@@ -105,6 +105,7 @@ describe('ACP concurrent prompt lifecycle', () => {
       } as unknown as SDKMessage,
     });
     // Core emits these before the runner creates the result frame.
+    // 実行側が結果フレームを作る前に、Core がこれらを発行する。
     lifecycle('injected-1', 'completed', true);
     lifecycle('injected-2', 'completed', true);
     await state.eventChain;

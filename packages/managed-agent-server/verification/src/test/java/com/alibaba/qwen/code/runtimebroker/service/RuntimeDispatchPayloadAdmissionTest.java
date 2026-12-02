@@ -44,6 +44,9 @@ class RuntimeDispatchPayloadAdmissionTest {
         // the key, so a foreground command may carry an explicit `false`.
         // Judging the key's presence settled a runnable command as
         // workspace_tool_unsupported instead of dispatching it.
+        // 制御プレーンでは is_background が真偽値なら受け付け、キーを保持するので、
+        // フォアグラウンドコマンドにも false を明示できる。キーの有無で判定していた際は、実行可能な
+        // コマンドがディスパッチされず workspace_tool_unsupported で確定していた。
         String payload = "{\"toolName\":\"run_shell_command\",\"input\":{\"command\":\"pwd\",\"is_background\":false}}";
         var admitted = admission.admit(context(), record(payload), true, payload);
         assertEquals("run_shell_command", admitted.payload().get("toolName"));
@@ -72,6 +75,9 @@ class RuntimeDispatchPayloadAdmissionTest {
         // non-v3 deferred file payload therefore takes the files arm, never
         // the Shell arm's Tool-v3 requirement; settling it not_started made
         // an advertised tool permanently undeliverable.
+        // R1-10。このレーンはフォアグラウンド Shell とともに read_file、write_file、edit、glob
+        // を公開し、外部ワーカーが実行する。v3 以外の遅延ファイル要求はファイル処理に進み、Shell 処理の
+        // Tool v3 要件は適用されない。not_started で確定すると、公開済みツールを一度も配送できなくなる。
         String payload = "{\"toolName\":\"read_file\",\"input\":{\"file_path\":\"file.txt\"}}";
         var admitted = admission.admit(context(), record(payload, Map.of("dispatchMode", "deferred")),
                 false, payload);
@@ -83,6 +89,8 @@ class RuntimeDispatchPayloadAdmissionTest {
     void aShellCallWithoutTheV3MarkerStaysRefusedOnTheExternalShellLane() {
         // The widened files arm must not relax the lane's one Tool v3 rule:
         // a legacy run_shell_command has no capture-channel reservation.
+        // ファイル処理の対象を広げても、レーンの Tool v3 に関する規則は緩めない。
+        // 従来の run_shell_command にはキャプチャチャネルの予約がない。
         String payload = "{\"toolName\":\"run_shell_command\",\"input\":{\"command\":\"pwd\"}}";
         var record = record(payload, Map.of("dispatchMode", "deferred"));
         RuntimeBrokerException refusal = assertThrows(RuntimeBrokerException.class,
@@ -97,6 +105,9 @@ class RuntimeDispatchPayloadAdmissionTest {
         // foreground Tool v3 Shell observable after admission. A broker with
         // no verifier cannot prove that channel, so the row must settle as
         // unsupported instead of dispatching an unaccountable command.
+        // 外部レーンのキャプチャチャネルは、受付後のフォアグラウンド Tool v3 Shell を観測する唯一の手段
+        // である。検証器のない Broker はそのチャネルを確認できないので、追跡不能なコマンドを配送せず、
+        // 未対応として行を確定する必要がある。
         var unverified = new RuntimeDispatchPayloadAdmission(null, executions, Clock.fixed(
                 Instant.parse("2026-11-20T00:00:00Z"), java.time.ZoneOffset.UTC));
         String payload = "{\"toolName\":\"run_shell_command\",\"input\":{\"command\":\"pwd\",\"is_background\":false}}";
@@ -111,6 +122,7 @@ class RuntimeDispatchPayloadAdmissionTest {
     void aShellPayloadWithoutAnExternalShellChannelIsRefused() {
         // A verifier that does not publish an external Shell channel is the
         // same absence seen through the verifier seam.
+        // 外部 Shell のチャネルを公開しない検証器を介した場合も、同じチャネル不在を観測する。
         var context = context();
         when(verifier.externalShell()).thenReturn(null);
         String payload = "{\"toolName\":\"run_shell_command\",\"input\":{\"command\":\"pwd\",\"is_background\":false}}";

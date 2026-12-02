@@ -11,6 +11,9 @@ import * as path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 // Mock cleanup.ts to avoid pulling in @qwen-code/qwen-code-core dependency chain
+//
+// 日本語
+// @qwen-code/qwen-code-core の依存関係を読み込まないように cleanup.ts をモックする。
 vi.mock('./cleanup.js', () => ({
   registerCleanup: vi.fn(),
 }));
@@ -80,6 +83,9 @@ describe('cpuProfiler', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     } catch {
       // ignore
+      //
+      // 日本語
+      // 無視する。
     }
   });
 
@@ -190,10 +196,13 @@ describe('cpuProfiler', () => {
       expect(first.ok).toBe(true);
 
       // Second write within rate limit window
+      //
+      // 日本語
+      // 頻度制限の時間枠内で 2 回目の書き込み。
       await startCpuProfile();
       const second = await stopCpuProfile({
         outputDir: tmpDir,
-        now: new Date(now.getTime() + 5000), // 5s later, within 30s limit
+        now: new Date(now.getTime() + 5000), // 5s later, within 30s limit（5 秒後。30 秒の制限内。）
       });
       expect(second.ok).toBe(false);
       if (!second.ok) {
@@ -208,10 +217,13 @@ describe('cpuProfiler', () => {
       await stopCpuProfile({ outputDir: tmpDir, now });
 
       // After rate limit window
+      //
+      // 日本語
+      // 頻度制限の時間枠を過ぎてから。
       await startCpuProfile();
       const result = await stopCpuProfile({
         outputDir: tmpDir,
-        now: new Date(now.getTime() + 31000), // 31s later
+        now: new Date(now.getTime() + 31000), // 31s later（31 秒後。）
       });
       expect(result.ok).toBe(true);
     });
@@ -223,6 +235,9 @@ describe('cpuProfiler', () => {
       await stopCpuProfile({ outputDir: tmpDir, now });
 
       // Start a new recording, then try to stop within rate limit window
+      //
+      // 日本語
+      // 新規の記録を開始し、頻度制限の時間枠内に停止を試みる。
       await startCpuProfile();
       const rateLimited = await stopCpuProfile({
         outputDir: tmpDir,
@@ -231,6 +246,9 @@ describe('cpuProfiler', () => {
       expect(rateLimited.ok).toBe(false);
 
       // State should be reset — a new startCpuProfile() must succeed
+      //
+      // 日本語
+      // 状態がリセットされるので、新たな startCpuProfile() が成功する必要がある。
       const restart = await startCpuProfile();
       expect(restart.ok).toBe(true);
     });
@@ -239,10 +257,16 @@ describe('cpuProfiler', () => {
   describe('old profile cleanup', () => {
     it('removes old profiles beyond max count', async () => {
       // Create 5 existing profiles
+      //
+      // 日本語
+      // 既存のプロファイルを 5 つ作る。
       for (let i = 0; i < 5; i++) {
         const name = `qwen-code-cpu-99999-2026-05-29T0${i}-00-00-000Z.cpuprofile`;
         fs.writeFileSync(path.join(tmpDir, name), '{}');
         // Stagger mtime so sort is deterministic
+        //
+        // 日本語
+        // 並び順を確定させるため、mtime を少しずつずらす。
         const mtime = new Date(Date.now() - (5 - i) * 1000);
         fs.utimesSync(path.join(tmpDir, name), mtime, mtime);
       }
@@ -259,6 +283,9 @@ describe('cpuProfiler', () => {
         .readdirSync(tmpDir)
         .filter((f) => f.endsWith('.cpuprofile'));
       // Should have at most 5 files (new one replaces oldest)
+      //
+      // 日本語
+      // ファイルは最大 5 つ。新しいファイルが最も古いものに取って代わる。
       expect(files.length).toBeLessThanOrEqual(5);
     });
   });
@@ -289,10 +316,19 @@ describe('cpuProfiler', () => {
     it('is idempotent — calling twice does not error', async () => {
       const { initCpuProfiler } = await import('./cpuProfiler.js');
       // First call
+      //
+      // 日本語
+      // 最初の呼び出し。
       initCpuProfiler();
       // Second call should be a no-op
+      //
+      // 日本語
+      // 2 回目は何もしない。
       initCpuProfiler();
       // No error thrown means success
+      //
+      // 日本語
+      // 例外が発生しなければ成功。
     });
 
     it('does not start recording when env var is unset', async () => {
@@ -308,14 +344,23 @@ describe('cpuProfiler', () => {
   describe('SIGUSR1 toggle (via start/stop cycle)', () => {
     it('simulates signal toggle: start then stop', async () => {
       // Simulate what handleSigusr1 does internally
+      //
+      // 日本語
+      // handleSigusr1 の内部動作を再現する。
       expect(isCpuProfileRecording()).toBe(false);
 
       // First signal: start
+      //
+      // 日本語
+      // 最初のシグナルで開始。
       const startResult = await startCpuProfile();
       expect(startResult.ok).toBe(true);
       expect(isCpuProfileRecording()).toBe(true);
 
       // Second signal: stop
+      //
+      // 日本語
+      // 2 回目のシグナルで停止。
       const stopResult = await stopCpuProfile({ outputDir: tmpDir });
       expect(stopResult.ok).toBe(true);
       expect(isCpuProfileRecording()).toBe(false);

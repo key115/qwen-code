@@ -6,7 +6,7 @@ import com.alibaba.fastjson2.annotation.JSONType;
 
 @JSONType(typeKey = "type", typeName = "resource")
 public class EmbeddedResource extends ContentBlock {
-    private ResourceContent resource;  // This could be TextResourceContents or BlobResourceContents
+    private ResourceContent resource;  // This could be TextResourceContents or BlobResourceContents（TextResourceContents または BlobResourceContents のいずれか。）
     private Annotations annotations;
 
     public EmbeddedResource() {

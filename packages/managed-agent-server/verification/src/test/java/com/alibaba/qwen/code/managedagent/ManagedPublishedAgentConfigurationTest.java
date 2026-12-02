@@ -49,6 +49,25 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * readers now consult one predicate,
  * {@code ManagedSessionStoreModels.publishedConfigurationByteLimit}, so the whitelist cannot drift
  * between the SQL reader, the transaction reader and the owner read again.
+ *
+ * エージェント設定の各種別はセッション作成時に一度だけ公開され、セッションが存在する間は
+ * PUBLISHED のままとなる。JournalResourceWrites.publishAgentResource がこの状態を書き、
+ * REFERENCED に昇格する実装はない。トランザクション内の読み取りでは
+ * JournalStoreRows.storedResource と verifyStoredResource がすでに PUBLISHED をコミット済みの
+ * 最終状態としていた。しかしパッケージの子を起動する際のレコード読み取りは、
+ * JdbcManagedSessionSkills.fromLaunchReference から readCommittedResource を通る経路で
+ * REFERENCED のみを許可していた。コンテンツのみのスイート起動はすべて ChildResultRelay
+ * で「Missing committed MCP resource.」となり、親ターンは作成できない子を待ち続けた。
+ * ここで検証する例外の範囲は種別、スキーマバージョン、トランザクション読み取り自身のバイト上限で
+ * 決まる。ほかの種別、ストレージモード、整合性の条件は従来と同じ厳しさを保つことを異常系の各
+ * ケースで確認する。REFERENCED の経路とキャプチャのガードも検証する。キャプチャ済みの受領記録を
+ * 受け付けると REFERENCED 行の capture_state は VERIFIED のままで、トランザクション読み取りが
+ * 受理するため、こちらも受理する必要がある。#17207 が修正した範囲はエージェント定義の 2
+ * 種別のみだった。コンテンツのみの子が親からコピーする 3 種類の拡張パッケージ
+ * （ManagedSessionStoreModels.INHERITED_EXTENSION_KINDS）は拒否されたままで、別の層に残った同じ
+ * 不具合を ManagedInheritedExtensionConfigurationTest が検証する。現在はすべての読み取り元が
+ * ManagedSessionStoreModels.publishedConfigurationByteLimit を参照し、SQL、トランザクション、
+ * 所有者による読み取りで許可リストが食い違わないようにしている。
  */
 @SpringBootTest(properties = {
         "spring.datasource.url=jdbc:h2:mem:published-agent-configuration;"
@@ -94,6 +113,7 @@ class ManagedPublishedAgentConfigurationTest {
         assertThat(records.readCommittedResource(TENANT, sessionId, ref(publishedInstructions)).bytes())
                 .isEqualTo(new byte[0]);
         // The exact call the package child launch makes for the parent's pinned catalog.
+        // パッケージの子の起動時に、親に固定されたカタログを取得する実際の呼び出し。
         assertThat(sessionSkills.fromLaunchReference(TENANT, sessionId, ref(publishedSkills)))
                 .isEqualTo(AgentDefinitionExtensions.sessionSkills(skills));
         assertThatThrownBy(() -> records.readCommittedResource("other-tenant", sessionId, ref(publishedSkills)))
@@ -126,6 +146,10 @@ class ManagedPublishedAgentConfigurationTest {
         // The three inherited extension kinds are NOT in this list: they are published
         // configuration too, and refusing them here is exactly what wedged every content-only
         // child launch (#17261). ManagedInheritedExtensionConfigurationTest pins them readable.
+        // 例外の対象外の種別では、PUBLISHED 行はその種別のバイト上限内でも読み取れない。継承した拡張の
+        // 3 種別も公開済み設定であるため、この拒否一覧には含めない。ここで拒否したことがコンテンツのみの
+        // 子の起動をすべて止めていた（#17261）。読み取り可能であることは
+        // ManagedInheritedExtensionConfigurationTest で検証する。
         byte[] body = "{}".getBytes(StandardCharsets.UTF_8);
         for (String kind : List.of("managed-tool-result-content", "managed-tool-result-page",
                 "managed-tool-result-manifest", "managed-child_run", "managed-input",
@@ -138,6 +162,7 @@ class ManagedPublishedAgentConfigurationTest {
                     .as(kind).hasMessageContaining("Missing committed MCP resource");
         }
         // The same two kinds leave the exemption as soon as any other predicate stops holding.
+        // 同じ 2 種別でも、ほかの条件が 1 つでも満たされなくなれば例外の対象から外れる。
         for (String update : List.of(
                 "storage_kind = 'OSS_OBJECT', inline_bytes = NULL, object_key = X'6b'",
                 "byte_length = " + (ManagedSessionStoreModels.MAX_AGENT_SKILLS_BYTES + 1L),
@@ -156,6 +181,7 @@ class ManagedPublishedAgentConfigurationTest {
                     .as(update).isEqualTo(publishedSkills.digest());
         }
         // The instructions ceiling is its own, not the Skills one.
+        // instructions には Skills の上限と別に専用の上限がある。
         var instructions = sessionStore.publishAgentInstructions(TENANT, WORKSPACE, sessionId, "keep");
         jdbc.update("UPDATE ma_resource SET byte_length = ? WHERE tenant_id = ? AND session_id = ?"
                         + " AND resource_id = ?", ManagedSessionStoreModels.MAX_AGENT_INSTRUCTIONS_BYTES + 1L,
@@ -173,6 +199,7 @@ class ManagedPublishedAgentConfigurationTest {
                 1, bytes.length, ExtensionRecordJournal.sha256(bytes)));
         assertThat(records.readCommittedResource(TENANT, sessionId, ref).bytes()).isEqualTo(bytes);
         // The state every other kind still has to reach keeps resolving for these two as well.
+        // ほかの種別に必要な状態まで進んだ場合には、この 2 種別でも引き続き参照を解決できる。
         jdbc.update("UPDATE ma_resource SET state = 'REFERENCED' WHERE tenant_id = ? AND session_id = ?"
                 + " AND resource_id = ?", TENANT, sessionId, "resource-referenced");
         assertThat(state(sessionId, "resource-referenced")).isEqualTo("REFERENCED");
@@ -189,6 +216,12 @@ class ManagedPublishedAgentConfigurationTest {
         // a kind outside the PUBLISHED exemption, which pins that the REFERENCED branch carries no
         // kind whitelist. Quarantine later flips the same row without touching state, and both
         // readers refuse every capture_state that is not VERIFIED.
+        // ToolPublicationAdmissionStore.referenceCapturedResource は VERIFIED のキャプチャ行を
+        // REFERENCED かつ MYSQL_INLINE に昇格し、capture_state は設定したままとする。この読み取り元も
+        // JournalStoreRows.verifyStoredResource と同じくその形を受け付ける必要がある。種別は PUBLISHED
+        // の例外の対象外なので、REFERENCED 分岐には種別の許可リストがないことも確認できる。
+        // 後から隔離しても同じ行の state は変えず、どちらの読み取り元も VERIFIED 以外の capture_state
+        // を拒否する。
         String sessionId = session();
         byte[] bytes = "{\"outcome\":\"delivered\"}".getBytes(StandardCharsets.UTF_8);
         insertCapturedReceipt(sessionId, "resource-outcome", bytes);
@@ -205,7 +238,7 @@ class ManagedPublishedAgentConfigurationTest {
         }
     }
 
-    /** A public Session with the writer lease the production publishers require. */
+    /** A public Session with the writer lease the production publishers require. （本番の公開処理が必要とする書き込みリースを持つ公開セッション。） */
     private String session() {
         String sessionId = agents.createSession(TENANT, TENANT, "published-config-" + UUID.randomUUID(),
                 "qwen-code", null, "published-config", Map.of(), List.of()).sessionId();
@@ -219,14 +252,18 @@ class ManagedPublishedAgentConfigurationTest {
                 TENANT, sessionId, resourceId);
     }
 
-    /** The closed durable reference shape the production publisher's receipt travels in. */
+    /** The closed durable reference shape the production publisher's receipt travels in.
+     * 本番の公開処理が返す受領記録で使う、参照先のそろった永続参照の形式。
+     */
     private static ObjectNode ref(ToolResultResourceRef resource) {
         return JSON.createObjectNode().put("resourceId", resource.resourceId()).put("kind", resource.kind())
                 .put("schemaVersion", resource.schemaVersion()).put("byteLength", resource.byteLength())
                 .put("digest", resource.digest());
     }
 
-    /** Restores a published Skills row byte for byte, whatever an earlier arm mutated. */
+    /** Restores a published Skills row byte for byte, whatever an earlier arm mutated.
+     * 以前のケースでどこを変更していても、公開済み Skills の行をバイト単位で元に戻す。
+     */
     private void restore(String sessionId, ToolResultResourceRef ref, List<Map<String, Object>> skills) {
         jdbc.update("DELETE FROM ma_resource WHERE tenant_id = ? AND session_id = ? AND resource_id = ?",
                 TENANT, sessionId, ref.resourceId());
@@ -234,7 +271,10 @@ class ManagedPublishedAgentConfigurationTest {
                 AgentDefinitionExtensions.skillsBytes(skills));
     }
 
-    /** One inline PUBLISHED row exactly as JournalResourceWrites.publishAgentResource writes it. */
+    /** One inline PUBLISHED row exactly as JournalResourceWrites.publishAgentResource writes it.
+     * JournalResourceWrites.publishAgentResource が書き込む形式どおりの、インラインの PUBLISHED
+     * 行 1 件。
+     */
     private void insertPublished(String sessionId, String resourceId, String kind,
             int schemaVersion, byte[] bytes) {
         jdbc.update("INSERT INTO ma_resource (tenant_id, workspace_id,"
@@ -246,10 +286,15 @@ class ManagedPublishedAgentConfigurationTest {
                 resourceId, 1_000L, 1_000L);
     }
 
-    /** One admitted receipt row as ToolPublicationAdmissionStore.referenceCapturedResource leaves it. */
+    /** One admitted receipt row as ToolPublicationAdmissionStore.referenceCapturedResource leaves it.
+     * ToolPublicationAdmissionStore.referenceCapturedResource が残す形式の、受理済み受領記録の行
+     * 1 件。
+     */
     private void insertCapturedReceipt(String sessionId, String resourceId, byte[] bytes) {
         // ck_ma_resource_capture ties capture_state to the capture identity tuple: those four columns
         // are NULL together or NOT NULL together, and uk_ma_capture_slot keeps the tuple unique.
+        // ck_ma_resource_capture は capture_state とキャプチャの識別情報の組を結び付ける。この 4
+        // 列はすべて同時に NULL または NOT NULL となり、uk_ma_capture_slot が組の一意性を保証する。
         jdbc.update("INSERT INTO ma_resource (tenant_id, workspace_id,"
                         + " session_id, resource_id, kind, schema_version, byte_length, sha256, storage_kind,"
                         + " inline_bytes, publish_command_id, state, scope_ref, publication_id, slot_key,"

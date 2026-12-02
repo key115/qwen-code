@@ -31,7 +31,9 @@ import org.junit.Assume.assumeTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 
-/** Exercises the real Connect path without an external daemon or erasing app data. */
+/** Exercises the real Connect path without an external daemon or erasing app data.
+ * 外部デーモンを使わず、アプリのデータも消去せずに、実際の Connect 操作を検証する。
+ */
 @RunWith(AndroidJUnit4::class)
 class ProfileInitializationDeviceTest {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()

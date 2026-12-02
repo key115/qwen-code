@@ -61,6 +61,10 @@ describe('terminateReasonMessage', () => {
     (reason) => {
       // Inherited keys answer `in` but not `hasOwn`; only the latter
       // matches what the token check claims to test.
+      //
+      // 日本語
+      // 継承したキーは in で検出されますが、hasOwn では検出されません。
+      // 内部トークンの判定が意図する挙動を確認できるのは後者です。
       expect(terminateReasonMessage(reason, 'Dream agent failed')).toBe(reason);
     },
   );

@@ -120,6 +120,9 @@ const declarations = [
 // Parsing a matched command runs it, and for the root command that means the
 // whole startup tail. These tests only exercise argv parsing, so the root
 // command's body is stubbed out.
+// コマンドの解析は一致したコマンドの実行まで行う。ルートでは残りの
+// 起動処理がすべて走るため、引数の解析だけを調べるこのテストではルートコマンドの
+// 本体をスタブにする。
 vi.mock('../startup/rootCommandHandler.js', () => ({
   handleRootCommand: vi.fn(),
 }));
@@ -137,6 +140,7 @@ const rootOptionContributions: Array<Option | BuiltinRootOptionContribution> =
 const pluginSubcommandAction = vi.fn();
 
 // Exercise injected command contributions without depending on a product package.
+// 製品パッケージに依存せず、注入したコマンドの定義を検証する。
 registerAppPlugins([
   {
     apiVersion: 1,
@@ -145,6 +149,7 @@ registerAppPlugins([
     dispose: async () => {},
     getRootOptions: () => [
       // Product-owned declarations are injected without loading the product package.
+      // 製品パッケージをロードせず、製品が提供する宣言を注入する。
       new Option('--remote [task]')
         .preset('')
         .argParser((value: string) => value.trim()),
@@ -177,6 +182,10 @@ registerAppPlugins([
  * as the very error that would reach it: a StartupInputError for argv this CLI
  * refuses, or a CommanderError for commander's own help/version/usage exits.
  */
+// main() と同じく、実際のコマンドツリーで process.argv を解析する。
+// 失敗時の後処理（エラーから終了コードへの変換）は main() が担当するため、ここではそこに届く例外を確認する。
+// この CLI が引数を拒否した場合は StartupInputError、Commander
+// 自身のヘルプ・バージョン表示や用法エラーによる終了は CommanderError になる。
 async function runCommandTree(): Promise<void> {
   const program = await createCommand(
     parserFramework.getSettingsService(),
@@ -191,6 +200,9 @@ async function runCommandTree(): Promise<void> {
  * command tree hands the parsed argv to the matched command's action, so the
  * stubbed root command is where tests read it back from.
  */
+// process.argv を解析し、ルートコマンドが受け取った argv を返す。
+// コマンドツリーは一致したコマンドのアクションに解析結果を渡すため、
+// テストはスタブにしたルートコマンドから結果を取り出す。
 async function parseArgsForRootCommand(): Promise<CliArgs> {
   vi.mocked(handleRootCommand).mockClear();
   await runCommandTree();
@@ -206,7 +218,7 @@ const { writeToStderrMock } = vi.hoisted(() => ({
 }));
 
 vi.mock('./trustedFolders.js', () => ({
-  isWorkspaceTrusted: vi.fn(() => ({ isTrusted: true, source: 'file' })), // Default to trusted
+  isWorkspaceTrusted: vi.fn(() => ({ isTrusted: true, source: 'file' })), // Default to trusted （既定では信頼済みとする。）
 }));
 
 vi.mock('../utils/exitCli.js', () => ({
@@ -264,6 +276,7 @@ vi.mock('read-package-up', () => ({
 }));
 
 // Keep source provenance in fixtures, including omission of schema defaults.
+// スキーマの既定値を省略したことも含め、テストデータで各値の出所を保つ。
 function createLoadedSettings(
   overrides: Partial<Settings> = {},
   isTrusted: boolean = true,
@@ -418,6 +431,7 @@ vi.mock('@qwen-code/core', async (importOriginal) => {
 });
 
 // Global setup to ensure clean environment for all tests in this file
+// このファイルの全テストが同じ初期状態から実行できるようにする共通の準備。
 const originalArgv = process.argv;
 const startupEnvKeys = [
   ENV_APPEND_SYSTEM_PROMPT,
@@ -456,6 +470,7 @@ beforeEach(() => {
   loadSessionPluginsMock.mockResolvedValue({ plugins: [], errors: [] });
 
   // Default to interactive mode for tests unless otherwise specified
+  // 個別に指定しない限り、テストでは対話モードを使う。
   Object.defineProperty(process.stdout, 'isTTY', {
     value: true,
     configurable: true,
@@ -1014,6 +1029,8 @@ describe('argv parsing', () => {
    * Runs argv that must fail parsing and reports what main()'s epilogue would
    * have received, plus whatever commander printed to stdout.
    */
+  // 解析に失敗するはずの引数を渡し、main() の後処理に届くエラーと、
+  // Commander が標準出力に書いた内容を返す。
   async function captureParseFailure(args: string[]) {
     process.argv = ['node', 'script.js', ...args];
     const mockStdoutWrite = vi
@@ -1029,6 +1046,7 @@ describe('argv parsing', () => {
       return {
         error,
         // Set only for commander's own exits (help, version, usage errors).
+        // Commander 自身が終了させた場合（ヘルプ、バージョン、用法エラー）だけ設定する。
         code: error instanceof CommanderError ? error.code : undefined,
         stdout: mockStdoutWrite.mock.calls
           .map((call) => String(call[0]))
@@ -1042,6 +1060,9 @@ describe('argv parsing', () => {
   // Regression: pre-init argv errors must reach the user's terminal via
   // writeToStderr, not only the (pre-init unattached) runLogger sink.
   // See docs/designs/2026-07-21-parseargs-errors-visible-on-stderr.md.
+  // 回帰テスト。初期化前の引数エラーは、出力先をまだ接続していない runLogger だけで
+  // なく、writeToStderr を通じて利用者の端末に必ず届く必要がある。
+  // docs/designs/2026-07-21-parseargs-errors-visible-on-stderr.md を参照。
   describe('startup error visibility (stderr)', () => {
     it('rejects the removed --devtools option', async () => {
       const result = await captureParseFailure(['--devtools']);
@@ -1059,12 +1080,15 @@ describe('argv parsing', () => {
 
       expect(result.error).toBeInstanceOf(StartupInputError);
       // Aligns with cc: `error: unknown option '--foo'`, single-quoted flag.
+      // cc と表示をそろえる。`error: unknown option '--foo'` のフラグ名は単一引用符で囲む。
       expect(writeToStderrMock).toHaveBeenCalledWith(
         "error: unknown option '--frobnicate'\n",
       );
       // Single visible line, no double-print.
+      // 端末には 1 行だけ表示し、同じメッセージを重複して出さない。
       expect(writeToStderrMock).toHaveBeenCalledTimes(1);
       // No help dump on the unknown-option path.
+      // 未知のオプションのエラーではヘルプ全文を表示しない。
       expect(result.stdout).toBe('');
     });
 
@@ -1086,10 +1110,12 @@ describe('argv parsing', () => {
 
       expect(result.error).toBeInstanceOf(StartupInputError);
       // Embedded newline preserved + single trailing newline.
+      // 文中の改行を保ち、末尾の改行は 1 つにする。
       expect(writeToStderrMock).toHaveBeenCalledWith(
         'Invalid values:\n  Argument: output-format, Given: "bogus", Choices: "text", "json", "stream-json"\n',
       );
       // No help dump on this path either.
+      // この経路でもヘルプ全文を表示しない。
       expect(result.stdout).toBe('');
     });
 
@@ -1106,6 +1132,7 @@ describe('argv parsing', () => {
         'Cannot use both --prompt and --prompt-interactive (-i) together\n',
       );
       // AC6: this site does not dump help — stdout stays empty.
+      // AC6：ここではヘルプを表示せず、標準出力は空のまま。
       expect(result.stdout).toBe('');
     });
   });
@@ -1166,6 +1193,7 @@ describe('argv parsing', () => {
       mutate?.();
       try {
         // Resolving at all means the argv was accepted — no suggestion path.
+        // Promise が解決した時点で argv を受け付けており、候補を提案する処理は通っていない。
         await runCommandTree();
         expect(eventSpy).not.toHaveBeenCalledWith(
           expect.objectContaining({ type: SUGGESTION_TYPE }),
@@ -1215,6 +1243,7 @@ describe('argv parsing', () => {
       );
       if (extraCommandName) {
         // Mirrors how an external command module gets mounted on the root.
+        // 外部のコマンドモジュールをルートに登録する方法を再現する。
         program.addCommand(new Command(extraCommandName));
       }
       return buildSuggestionCandidates(program).flatMap((entry) => [
@@ -1227,7 +1256,7 @@ describe('argv parsing', () => {
       const pool = await poolNames();
       expect(pool).toContain('update');
       expect(pool).toContain('plugins');
-      expect(pool).toContain('plugin'); // alias
+      expect(pool).toContain('plugin'); // alias （別名）
       expect(pool).toContain('sample-plugin');
       expect(pool).toContain('help');
       expect(pool).not.toContain('external');
@@ -1263,6 +1292,8 @@ describe('argv parsing', () => {
     it('accepts an unknown style name without failing argv parsing', async () => {
       // Validation of style names happens in loadCliConfig (unknown →
       // debug log + default fallback). The argv layer must not reject.
+      // スタイル名を検証するのは loadCliConfig。未知の名前は
+      // デバッグログに残して既定値を使うため、引数の解析段階では拒否しない。
       process.argv = ['node', 'script.js', '--output-style', 'does-not-exist'];
       const argv = await parseArgsForRootCommand();
       expect(argv.outputStyle).toBe('does-not-exist');
@@ -1663,6 +1694,7 @@ describe('argv parsing', () => {
     ];
     const parsedArgs = await parseArgsForRootCommand();
     // Raw strings are preserved — splitting is done by parseToolListFromCLI downstream
+    // 文字列はそのまま渡し、分割は後段の parseToolListFromCLI に任せる。
     expect(parsedArgs.allowedTools).toEqual(['Bash, Edit']);
     expect(parsedArgs.disallowedTools).toEqual(['Agent ReadFile']);
   });
@@ -1677,6 +1709,7 @@ describe('argv parsing', () => {
     process.argv = ['node', 'script.js', '--tools', 'Bash(git:*,npm:*)'];
     const parsedArgs = await parseArgsForRootCommand();
     // Without coerce, the raw string is preserved for downstream paren-aware parsing
+    // 型変換を行わないと元の文字列が保たれ、後段で括弧の対応を考慮して解析できる。
     expect(parsedArgs.tools).toEqual(['Bash(git:*,npm:*)']);
   });
 
@@ -1705,6 +1738,7 @@ describe('argv parsing', () => {
   describe('positional arguments and @commands', () => {
     beforeEach(() => {
       // Default to headless mode for these tests as they mostly expect one-shot behavior
+      // これらのテストでは主に単発実行を想定しているため、既定をヘッドレスモードにする。
       process.stdin.isTTY = false;
       Object.defineProperty(process.stdout, 'isTTY', {
         value: false,
@@ -1858,6 +1892,7 @@ describe('argv parsing', () => {
         );
       } finally {
         // beforeEach handles resetting
+        // リセットは beforeEach が行う。
       }
     });
   });
@@ -1933,7 +1968,7 @@ describe('argv parsing', () => {
 
   it('should preserve an empty string when --resume is passed without a value', async () => {
     const originalIsTTY = process.stdin.isTTY;
-    process.stdin.isTTY = true; // Make it interactive to avoid validation error
+    process.stdin.isTTY = true; // Make it interactive to avoid validation error （検証エラーを避けるため、対話モードにする。）
     process.argv = ['node', 'script.js', '--resume'];
 
     try {
@@ -2076,6 +2111,7 @@ describe('argv parsing', () => {
     ];
     const argv = await parseArgsForRootCommand();
     // Raw string preserved — splitting is done by parseToolListFromCLI downstream
+    // 元の文字列を保ち、分割は後段の parseToolListFromCLI で行う。
     expect(argv.tools).toEqual(['read_file,ShellTool(git status)']);
   });
 
@@ -2581,6 +2617,8 @@ describe('loadCliConfig', () => {
         );
         // Preserve the existing local source handoff; trust enforcement belongs
         // to the runtime hook registry rather than this extraction step.
+        // 従来どおりローカルの読み込み元を引き渡す。信頼の判定はこの
+        // 抽出処理ではなく、実行時のフックレジストリが行う。
         expect(config.getLocalHooks()).toEqual(
           loadedSettings.local.settings.hooks,
         );
@@ -2893,6 +2931,8 @@ describe('loadCliConfig', () => {
         expect(config.getMcpLazyLoad()).toBe(false);
         // Passing source-aware settings must preserve ACP's existing disk
         // MCP policy, including pending and rejected project entries.
+        // 読み込み元を区別した設定を渡しても、ACP がディスク上の MCP 設定に
+        // 適用してきた方針を保つ。保留中・却下済みのプロジェクト設定も同じ扱いにする。
         expect(Object.keys(config.getMcpServers() ?? {}).sort()).toEqual([
           'pending',
           'rejected',
@@ -2941,6 +2981,7 @@ describe('loadCliConfig', () => {
     'keeps persisted permission policy separate from session sources for acp=%s',
     async (acp) => {
       // beforeEach resets the shared fs mock; this case exercises real files.
+      // beforeEach は共有の fs モックを初期化する。このケースでは実際のファイルを使う。
       const realFs = await vi.importActual<typeof fs>('fs');
       vi.mocked(fs.existsSync).mockImplementation(realFs.existsSync);
       const cwd = fs.mkdtempSync(
@@ -3301,6 +3342,7 @@ describe('loadCliConfig', () => {
         startupMode === 'sdk' ? 'sdk' : 'local',
       );
       // Minimal startup has not acquired account access yet.
+      // 最小構成の起動では、まだアカウントへのアクセス権を取得していない。
       expect(config.canUseCustomProviders()).toBe(false);
       expect(
         config.isConfiguredCustomProviderModelKey('gateway/test-model'),
@@ -3510,6 +3552,8 @@ describe('loadCliConfig', () => {
       }
       // Project is projected-empty by LoadedSettings; local remains raw and
       // must be filtered by the resolver's explicit trust check.
+      // LoadedSettings はプロジェクト層を空として公開する。一方でローカル層に
+      // は元の値が残るため、解決処理で明示的に信頼状態を確認して除外する。
       expect(loadedSettings.project.settings).toEqual({});
       expect(
         loadedSettings.local.settings.skills?.loadFromAgentsDirectory,
@@ -3803,6 +3847,9 @@ describe('loadCliConfig', () => {
     // loadCliConfig is shared by headless, ACP, SDK and remote-worker entry
     // points. Plugin auto-update belongs to the interactive TUI only, so it is
     // wired up in usePluginStartupChecks instead of here.
+    // loadCliConfig はヘッドレス、ACP、SDK、リモートワーカーの
+    // 各起動経路で共有する。プラグインの自動更新は対話 TUI 専用なので、ここでは
+    // なく usePluginStartupChecks で組み込む。
     startAutoUpdateSchedulerMock.mockClear();
 
     process.argv = ['node', 'script.js'];
@@ -4011,6 +4058,7 @@ describe('loadCliConfig', () => {
     const argv = await parseArgsForRootCommand();
 
     // reset tty for this test
+    // このテスト用に tty の状態を戻す。
     process.stdin.isTTY = true;
 
     const settings = createLoadedSettings();
@@ -4095,7 +4143,7 @@ describe('Permission mode tool exclusion logic', () => {
   const originalIsTTY = process.stdin.isTTY;
 
   beforeEach(() => {
-    process.stdin.isTTY = false; // Ensure non-interactive mode
+    process.stdin.isTTY = false; // Ensure non-interactive mode （非対話モードになっていることを確かめる。）
     vi.mocked(isWorkspaceTrusted).mockReturnValue({
       isTrusted: true,
       source: undefined,
@@ -4208,10 +4256,10 @@ describe('Permission mode tool exclusion logic', () => {
   });
 
   it('should not exclude interactive tools in interactive mode regardless of permission mode', async () => {
-    process.stdin.isTTY = true; // Interactive mode
+    process.stdin.isTTY = true; // Interactive mode （対話モード）
 
     const testCases = [
-      { args: ['node', 'script.js'] }, // default
+      { args: ['node', 'script.js'] }, // default （既定値）
       { args: ['node', 'script.js', '--permission-mode', 'default'] },
       { args: ['node', 'script.js', '--permission-mode', 'accept_edits'] },
       {
@@ -4251,10 +4299,10 @@ describe('Permission mode tool exclusion logic', () => {
     const config = await loadCliConfig(settings, 'test-session', argv, {});
 
     const excludedTools = config.getExcludeTools();
-    expect(excludedTools).toContain('custom_tool'); // From settings
-    expect(excludedTools).not.toContain(SHELL_TOOL_NAME); // No longer from permission mode
-    expect(excludedTools).not.toContain(EDIT_TOOL_NAME); // Should be allowed in acceptEdits
-    expect(excludedTools).not.toContain(WRITE_FILE_TOOL_NAME); // Should be allowed in acceptEdits
+    expect(excludedTools).toContain('custom_tool'); // From settings （設定から取得）
+    expect(excludedTools).not.toContain(SHELL_TOOL_NAME); // No longer from permission mode （権限モードからは取得しない。）
+    expect(excludedTools).not.toContain(EDIT_TOOL_NAME); // Should be allowed in acceptEdits （acceptEdits で許可される想定。）
+    expect(excludedTools).not.toContain(WRITE_FILE_TOOL_NAME); // Should be allowed in acceptEdits （acceptEdits で許可される想定。）
     expect(excludedTools).toContain(ASK_USER_TOOL_NAME);
   });
 
@@ -4280,6 +4328,7 @@ describe('Permission mode tool exclusion logic', () => {
 
   it('should throw an error for invalid permission mode values in loadCliConfig', async () => {
     // Create a mock argv with an invalid permission mode that bypasses argument parsing validation
+    // 引数の解析時の検証を通さず、無効な権限モードを入れたテスト用 argv を作る。
     const invalidArgv: Partial<CliArgs> & { permissionMode: string } = {
       permissionMode: 'invalid_mode',
       promptInteractive: '',
@@ -4536,8 +4585,8 @@ describe('loadCliConfig with allowed-mcp-server-names', () => {
     const settings = createLoadedSettings({
       ...baseSettings.user.settings,
       mcp: {
-        allowed: ['server1', 'server2'], // Should be ignored
-        excluded: ['server3'], // Should be ignored
+        allowed: ['server1', 'server2'], // Should be ignored （無視される想定。）
+        excluded: ['server3'], // Should be ignored （無視される想定。）
       },
     });
     const config = await loadCliConfig(settings, 'test-session', argv, {});
@@ -4572,11 +4621,12 @@ describe('loadCliConfig model selection', () => {
   });
 
   it('leaves the model unset if nothing is configured', async () => {
-    process.argv = ['node', 'script.js']; // No model set.
+    process.argv = ['node', 'script.js']; // No model set. （モデルは未設定。）
     const argv = await parseArgsForRootCommand();
     const config = await loadCliConfig(
       createLoadedSettings({
         // No model set.
+        // モデルは未設定。
       }),
       'test-session',
       argv,
@@ -4628,6 +4678,7 @@ describe('loadCliConfig model selection', () => {
     const config = await loadCliConfig(
       createLoadedSettings({
         // No model provided via settings.
+        // 設定にはモデル指定がない。
       }),
       'test-session',
       argv,
@@ -4643,6 +4694,7 @@ describe('loadCliConfig model selection', () => {
     const config = await loadCliConfig(
       createLoadedSettings({
         // No model provided via settings.
+        // 設定にはモデル指定がない。
       }),
       'test-session',
       argv,
@@ -4889,6 +4941,8 @@ describe('loadCliConfig context management', () => {
       },
       // Numeric defaults are inferred as literals, so custom values require a
       // narrow cast at the test boundary.
+      // 数値の既定値がリテラル型として推論されるため、独自の値を試すときだけ
+      // テスト境界で限定的にキャストする。
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       contextManagement: contextManagement as any,
     });
@@ -5223,6 +5277,7 @@ describe('loadCliConfig interactive', () => {
     );
     expect(config.isInteractive()).toBe(true);
     // Verify the question is preserved for one-shot execution
+    // 単発実行でも質問の内容が保持されることを確認する。
     expect(argv.prompt).toBeUndefined();
     expect(argv.promptInteractive).toBe('Hello world');
   });
@@ -5485,7 +5540,7 @@ describe('loadCliConfig permission mode', () => {
     vi.resetAllMocks();
     vi.mocked(os.homedir).mockReturnValue('/mock/home/user');
     vi.stubEnv('GEMINI_API_KEY', 'test-api-key');
-    process.argv = ['node', 'script.js']; // Reset argv for each test
+    process.argv = ['node', 'script.js']; // Reset argv for each test （テストごとに argv を初期化する。）
     vi.mocked(isWorkspaceTrusted).mockReturnValue({
       isTrusted: true,
       source: undefined,
@@ -5683,6 +5738,7 @@ describe('loadCliConfig permission mode', () => {
   });
 
   // --- Untrusted Folder Scenarios ---
+  // --- 未信頼フォルダーのケース ---
   describe('when folder is NOT trusted', () => {
     beforeEach(() => {
       vi.mocked(isWorkspaceTrusted).mockReturnValue({
@@ -5726,6 +5782,9 @@ describe('loadCliConfig permission mode', () => {
       // `sessionBaseMode` and `isBypassPermissionsModeAvailable` are gone: the
       // first was replaced by the subagent override supplier, and the second was
       // a second gate on a question the mode resolution already answers.
+      // `sessionBaseMode` と `isBypassPermissionsModeAvailable` は
+      // 廃止済み。前者はサブエージェント用の上書き設定を渡す関数に
+      // 置き換えた。後者はモードの解決ですでに判定した条件を二重に確認していた。
       expect(config.getPermissionMode()).toBe('yolo');
       expect(config.initPermission()?.getPermissionMode()).toBe('yolo');
     });
@@ -5841,6 +5900,7 @@ describe('loadCliConfig permission mode', () => {
     it.each([
       ['acceptEdits', 'acceptEdits'],
       // The flag spelling is unchanged; only the mode it maps to was renamed.
+      // フラグの表記は同じで、対応するモードの名前だけが変わった。
       ['bypassPermissions', 'yolo'],
       ['dontAsk', 'dontAsk'],
     ] as const)(
@@ -5966,7 +6026,7 @@ describe('loadCliConfig fileFiltering', () => {
     vi.resetAllMocks();
     vi.mocked(os.homedir).mockReturnValue('/mock/home/user');
     vi.stubEnv('GEMINI_API_KEY', 'test-api-key');
-    process.argv = ['node', 'script.js']; // Reset argv for each test
+    process.argv = ['node', 'script.js']; // Reset argv for each test （テストごとに argv を初期化する。）
   });
 
   afterEach(() => {
@@ -6120,6 +6180,7 @@ describe('argv parsing with positional prompt', () => {
 
   beforeEach(() => {
     // Default to headless mode for these tests as they mostly expect one-shot behavior
+    // これらのテストでは主に単発実行を想定しているため、既定をヘッドレスモードにする。
     process.stdin.isTTY = false;
     Object.defineProperty(process.stdout, 'isTTY', {
       value: false,
@@ -6166,6 +6227,7 @@ describe('argv parsing with positional prompt', () => {
     const argv = await parseArgsForRootCommand();
     expect(argv.query).toBe('positional prompt');
     // Since no explicit prompt flags are set and query doesn't start with @, should map to prompt (one-shot)
+    // 明示的なプロンプトフラグがなく、クエリが @ から始まらないので、prompt（単発実行）に対応付ける。
     expect(argv.prompt).toBe('positional prompt');
     expect(argv.promptInteractive).toBeUndefined();
   });
@@ -6174,6 +6236,8 @@ describe('argv parsing with positional prompt', () => {
     // Test that the positional argument has the expected description
     // This test verifies that the positional 'query' argument is properly configured
     // with the description: "Positional prompt. Defaults to one-shot; use -i/--prompt-interactive for interactive."
+    // 位置引数 'query' の説明が "Positional
+    // -i/--prompt-interactive for interactive." であることを検証する。
     process.argv = ['node', 'script.js', 'test', 'query'];
     const argv = await parseArgsForRootCommand();
     expect(argv.query).toBe('test query');
@@ -6394,6 +6458,7 @@ describe('loadCliConfig mcpEnabled', () => {
       const argv = await parseArgsForRootCommand();
 
       // No extensions providing plan directory
+      // プラン用ディレクトリを提供する拡張機能はない。
 
       const config = await loadCliConfig(settings, 'test-session', argv, {});
       expect(config.storage.getPlansDir()).toBe(
@@ -6416,7 +6481,7 @@ describe('loadCliConfig acpMode and clientName', () => {
 
   it('should set acpMode to true and use the vscode clientName placeholder when --acp flag is used', async () => {
     process.argv = ['node', 'script.js', '--acp'];
-    vi.stubEnv('TERM_PROGRAM', 'iTerm.app'); // Placeholder is terminal-independent
+    vi.stubEnv('TERM_PROGRAM', 'iTerm.app'); // Placeholder is terminal-independent （プレースホルダーは端末に依存しない。）
     const argv = await parseArgsForRootCommand();
     const config = await loadCliConfig(
       createLoadedSettings(),
@@ -6647,6 +6712,7 @@ describe('argv parsing missing option coverage', () => {
         process.argv = ['node', 'script.js', '--max-turns', value];
 
         // Rejected by the option's own parser, so commander reports it.
+        // このオプション自身のパーサーが拒否するため、Commander がエラーを報告する。
         await expect(runCommandTree()).rejects.toThrow(CommanderError);
       },
     );

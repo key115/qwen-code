@@ -12,11 +12,14 @@ export interface ToolInvocationGuardContext {
   toolName: string;
   args: Readonly<Record<string, unknown>>;
   signal: AbortSignal;
-  /** Runtime permission flow admitted this call; absent for speculation. */
+  /** Runtime permission flow admitted this call; absent for speculation. （ランタイムの権限判定がこの呼び出しを受け付けたことを示します。先読みでは値がありません。） */
   permissionChecked?: boolean;
   /**
    * Runtime-owned managed invocation identity. Ordinary CLI/SDK calls may not
    * have one; a host that requires it must fail closed when it is absent.
+   *
+   * 日本語
+   * ランタイムが管理する呼び出しの識別情報です。通常の CLI や SDK の呼び出しではない場合があります。この値が必須のホストは、値がなければ安全側に倒して拒否します。
    */
   invocationContext?: Readonly<InvocationContextV1>;
   /**
@@ -24,6 +27,9 @@ export interface ToolInvocationGuardContext {
    * {@link invocationContext} is absent (subagents, cron turns, and resumed
    * background agents run without one); a host whose policy only needs
    * session scope may fall back to it instead of failing closed.
+   *
+   * 日本語
+   * スケジューラーのセッション設定にある所有元のセッション ID です。サブエージェント、cron のターン、再開したバックグラウンドエージェントなど、invocationContext を持たない実行でも設定します。セッションの単位だけで判断するホストは、値がないために拒否する代わりに、この ID を参照できます。
    */
   sessionId?: string;
   /**
@@ -32,6 +38,9 @@ export interface ToolInvocationGuardContext {
    * or `isolation`, which rebinds the child Config's cwd surfaces) runs there
    * while still reporting the parent's {@link sessionId}, so a host that
    * reasons about paths cannot assume the session's own directory.
+   *
+   * 日本語
+   * 呼び出しが実際に動くディレクトリです。スケジューラーの config.getTargetDir() で取得します。working_dir または isolation で作業先を変えたサブエージェントは、そのワークツリー内で動きますが、sessionId は親の値を報告します。パスを扱うホストは、セッション自身のディレクトリだと決めつけず、この値を参照します。
    */
   cwd?: string;
 }
@@ -40,7 +49,7 @@ export type ToolInvocationGuardDecision =
   | { allowed: true }
   | {
       allowed: false;
-      /** User-visible denial reason. It must not contain secrets. */
+      /** User-visible denial reason. It must not contain secrets. （ユーザーに表示する拒否理由です。秘密情報を含めてはいけません。） */
       reason?: string;
     };
 
@@ -64,6 +73,9 @@ const FAILED_MESSAGE = 'Tool invocation guard failed';
  * Because an aborted signal is reported in the same shape as a policy failure,
  * callers must re-derive cancellation from `context.signal` instead of reading
  * it off the returned decision.
+ *
+ * 日本語
+ * 実行待ちのツール呼び出しに、ホストが指定した判定を適用します。シグナルの中止、判定中の例外、不正な判断結果、複製の失敗はいずれも、安全側に倒して { allowed: false, reason: FAILED_MESSAGE } を返します。中止もポリシー違反と同じ形で報告するため、呼び出し元は戻り値ではなく context.signal からキャンセルかどうかを判断します。
  */
 export async function evaluateToolInvocationGuard(
   guard: ToolInvocationGuard,
@@ -111,6 +123,9 @@ export async function evaluateToolInvocationGuard(
   } catch (error) {
     // A configured guard is an enforcement boundary. Provider and cloning
     // failures must deny the call instead of falling back to execution.
+    //
+    // 日本語
+    // 設定された判定は実行の可否を決める境界です。プロバイダーや複製で失敗した場合は、実行に切り替えず呼び出しを拒否します。
     debugLogger.debug('Tool invocation guard evaluation failed', error);
   }
 

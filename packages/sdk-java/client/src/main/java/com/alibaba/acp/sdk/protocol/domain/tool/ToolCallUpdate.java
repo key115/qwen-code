@@ -16,6 +16,7 @@ public class ToolCallUpdate extends Meta {
     private List<ToolCallContent> content;
 
     // Getters and setters
+    // ゲッターとセッター
     public String getToolCallId() {
         return toolCallId;
     }

@@ -95,6 +95,7 @@ beforeAll(async () => {
   // test-setup 已经加载 core；重载后 runner 才会绑定到脚本化的 query。
   vi.resetModules();
   // Load the Core mock first to avoid binding its consumer to unmocked exports.
+  // 利用側が未モックのエクスポートを参照しないよう、Core のモックを先に読み込む。
   const pkg = await import('@qwen-code/core');
   const [messages, usage, resolution] = await Promise.all([
     import('../../../../../core/src/protocol/transcript/conversions.js'),
@@ -387,6 +388,7 @@ describe('SessionQueryRunner SDK prompt suggestion delivery', () => {
           state: 'idle',
         });
         // Cleanup and the supplementary flush must happen before idle delivery.
+        // アイドル状態を通知する前に後片付けと追加のフラッシュを終える。
         expectSubscriptionCleaned();
         expect(flush).toHaveBeenCalledTimes(2);
         expect(await stream.next()).toEqual({ done: true, value: undefined });
@@ -602,6 +604,7 @@ describe('SessionQueryRunner SDK prompt suggestion delivery', () => {
       let abortedBeforeChange: boolean | undefined;
       promptSuggestionMocks.generate.mockImplementation((request) => {
         // The configuration changes after Core settles but before SDK delivery.
+        // Core での処理が決着してから SDK が配信するまでの間に設定が変わる。
         const completed = Promise.resolve(candidate);
         queueMicrotask(() => {
           listenerCountInDeliveryWindow =

@@ -50,6 +50,7 @@ class EventTransportConsumerTest {
         when(messageId.toString()).thenReturn("test-message");
         when(view.getMessageId()).thenReturn(messageId);
         // A read-only view: the listener must not depend on a fresh buffer.
+        // 読み取り専用のビューを使い、リスナーが新しく割り当てたバッファに依存しないことを確認する。
         when(view.getBody()).thenReturn(ByteBuffer.wrap(
                 body.getBytes(StandardCharsets.UTF_8)).asReadOnlyBuffer());
         return view;
@@ -113,6 +114,9 @@ class EventTransportConsumerTest {
     // A streaming Turn's notices must not cost one locking batch each: while
     // a batch is queued, later notices fold into it; once it starts, the
     // next notice queues one more, which reads the rows that came after.
+    // ストリーム配信中のターンでは、通知1件につきロック付きのバッチ処理を1回ずつ起動してはならない。
+    // バッチがキューにある間は後続通知をまとめ、実行開始後の次の通知で追加のバッチを1つ登録する。
+    // これが後から追加された行を読む。
     @Test
     void publicNoticesCoalescePerSession() {
         when(store.materializedThrough("t1", "s1"))
@@ -147,6 +151,7 @@ class EventTransportConsumerTest {
         assertEquals(MaterializeOutcome.DROPPED, saturated.materialize(
                 envelope("public_event", "turn.started", 2)));
         // The drop did not leave the Session marked as queued.
+        // 破棄後も、そのセッションにキュー登録済みの印は残っていない。
         assertEquals(MaterializeOutcome.DROPPED, saturated.materialize(
                 envelope("public_event", "turn.started", 3)));
 
@@ -160,6 +165,8 @@ class EventTransportConsumerTest {
     void everyMessageIsAcknowledgedWhateverItComesTo() {
         // Not JSON, not an envelope, a forbidden field: dropped, never
         // retried — a FAILURE would stall the ordered LiteTopic behind it.
+        // JSON でない、エンベロープでない、禁止フィールドを含む場合は破棄し、再試行しない。FAILURE
+        // を返すと、順序を保つ LiteTopic の後続配送が止まってしまう。
         for (String body : List.of("not json", "{\"v\":1}",
                 ManagedEventEnvelopes.toJson(envelope("public_event",
                         "turn.started", 2)).replace("{\"eventId\"",
@@ -171,6 +178,7 @@ class EventTransportConsumerTest {
         verify(store, never()).materializedThrough(anyString(), anyString());
 
         // A role that throws is acknowledged too.
+        // 役割を担う処理が例外を投げても、通知には確認応答する。
         ManagedEventEnvelope wake = envelope("authoritative_journal",
                 "wake.requested", 3);
         when(wakes.onWake(wake)).thenThrow(

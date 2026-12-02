@@ -36,6 +36,9 @@ import java.util.Set;
  * JDBC implementation of {@link RuntimeStageStore}. Commits carried resources,
  * {@code ma_runtime_stage} rows, wake hints on {@code ma_session_head}, and
  * terminal {@code ma_tool_execution} settlements in one atomic transaction.
+ *
+ * RuntimeStageStore の JDBC 実装。関連リソース、ma_runtime_stage 行、ma_session_head のウェイク
+ * の手掛かり、ma_tool_execution の終端状態を1つのアトミックなトランザクションでコミットする。
  */
 @Service
 public class JdbcRuntimeStageStore implements RuntimeStageStore {
@@ -45,6 +48,8 @@ public class JdbcRuntimeStageStore implements RuntimeStageStore {
     private static final String PROCESS_SUFFIX = ":process";
     // Design §4.5: segment bytes carry the managed-tool-result-content kind
     // (the shape publishToolResult writes), not a separate segment kind.
+    // 設計4.5節。セグメントのバイト列は独自のセグメント種別を持たず、publishToolResult が使う
+    // managed-tool-result-content 種別を持つ。
     private static final String SEGMENT_KIND = "managed-tool-result-content";
     private static final Set<String> ALLOWED_REFERENCED_KINDS = Set.of(
             "managed-tool-result-page",
@@ -98,6 +103,9 @@ public class JdbcRuntimeStageStore implements RuntimeStageStore {
                         // background runs only: filtering in the row mapper
                         // let 256 foreground PREPARED rows starve every
                         // background run sorting past the cutoff.
+                        // 接尾辞の条件は LIMIT の件数をバックグラウンド実行だけに使うために必要である。
+                        // 行マッパーで後から絞る方式では、先に並んだ256件のフォアグラウンドの PREPARED
+                        // 行が後続のバックグラウンド実行をすべて隠していた。
                         + " AND e.execution_call_id LIKE '%:process'"
                         + " ORDER BY e.binding_id, e.execution_call_id LIMIT 256",
                 (rs, index) -> {
@@ -313,6 +321,8 @@ public class JdbcRuntimeStageStore implements RuntimeStageStore {
                 // Delivery envelopes are closed key sets: a required null
                 // (capture.captureReason on a complete capture) must survive
                 // the round trip, or the drain replay refuses the entry.
+                // 配送エンベロープに含めるキーの集合は固定である。必須の null（完全なキャプチャにおける
+                // capture.captureReason）も往復で維持しないと、排出処理の再生がその項目を拒否する。
                 String entryJson = JSON.toJSONString(stripped, JSONWriter.Feature.WriteNulls);
 
                 boolean inserted = insertStageRow(
@@ -350,6 +360,8 @@ public class JdbcRuntimeStageStore implements RuntimeStageStore {
             if (batchWakeWorthy && headState.headPresent()) {
                 // A park certificate stays, but falls due now, so a park CAS
                 // still to come releases the Turn for immediate dispatch.
+                // 保留の証明は残すが、期限を現在にする。保留を確定する CAS がこの後に実行されても、
+                // ただちにディスパッチできるよう Turn を解放する。
                 jdbc.update(
                         "UPDATE ma_session_head SET is_wake_pending = 1,"
                                 + " wake_retry_at = CASE WHEN wake_retry_at IS NULL OR wake_retry_at > ?"
@@ -648,7 +660,7 @@ public class JdbcRuntimeStageStore implements RuntimeStageStore {
                             bytes(resourceId),
                             nowMs);
                 } catch (DuplicateKeyException duplicate) {
-                    /* duplicate replay */
+                    /* duplicate replay （重複した再生。） */
                 }
             }
         }

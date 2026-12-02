@@ -73,6 +73,12 @@ import static org.awaitility.Awaitility.await;
  * the Shell profile in the same transaction, because no public route
  * creates a Shell-laned Session; everything after that goes through the
  * public Session, Action and operation routes.
+ *
+ * H4e-b1。リーダー側のチーム Runtime の結合検証。MySQL 上の Spring サーバーが、自身の
+ * HarnessConnector、組み込み Runtime Broker、子の結果を渡すリレーを使って同梱 Hosted Harness
+ * を実行する。モデルだけはスクリプトで動かす。Shell 用 Session を作成する公開ルートはないため、
+ * リーダーをストア経由で作成し、同じトランザクション内で Shell プロファイルへ移す。
+ * 以降はすべて公開の Session、Action、操作のルートを使用する。
  */
 class HostedTeamLeadMySqlIT {
     private static final String TOKEN = "h4eb1-fixture";
@@ -89,6 +95,7 @@ class HostedTeamLeadMySqlIT {
     private final List<JsonNode> modelRequests = new CopyOnWriteArrayList<>();
     private final AtomicReference<Throwable> modelFailure = new AtomicReference<>();
     // WAIT replies after release; HOLD ends after cancellation without replying.
+    // WAIT は解放後に応答する。HOLD はキャンセル後、応答せずに終了する。
     private final Map<String, CountDownLatch> releases = new ConcurrentHashMap<>();
     @TempDir(cleanup = CleanupMode.ON_SUCCESS)
     private Path temporary;
@@ -97,6 +104,7 @@ class HostedTeamLeadMySqlIT {
     private ExecutorService modelThreads;
     private volatile String leadSession;
     // The team_state revision the lead saw when its first team_delete was refused.
+    // 最初の team_delete が拒否されたときリーダーに見えていた team_state のリビジョン。
     private volatile long revisionAtRefusal = -1;
     private Process harness;
     private volatile JdbcTemplate jdbc;
@@ -105,6 +113,8 @@ class HostedTeamLeadMySqlIT {
 
     // Wake Turns leave no ma_turn row, so the Harness log is the
     // only place a failed one shows; CI keeps a failed case's output.
+    // ウェイク Turn は ma_turn 行を残さないので、その失敗が現れるのは Harness ログだけである。
+    // CI は失敗したケースの出力を保管する。
     @RegisterExtension
     final AfterTestExecutionCallback harnessLogOnFailure = context -> {
         Path log = temporary == null ? null : temporary.resolve("harness.log");
@@ -119,6 +129,10 @@ class HostedTeamLeadMySqlIT {
      * reads the roster, is refused team_delete while the members run, takes
      * both labeled reports, completes the tasks (one owner kept, one set
      * only once its member finished) and deletes the team.
+     *
+     * リーダーがチームを作成し、名前付きメンバーを二人起動し、ボードを管理しながら名簿を読む。
+     * メンバーの実行中は team_delete を拒否する。名前の付いた両者の報告を受けた後にタスクを完了し
+     * （一方は所有者を維持し、他方はメンバー完了後にだけ所有者を設定）、最後にチームを削除する。
      */
     @Test
     @Timeout(80)
@@ -130,6 +144,8 @@ class HostedTeamLeadMySqlIT {
         assertLeadDeclaresTeamTools("H4EB1_LEAD_LIFECYCLE", lead);
         // The model reads the final delete's answer once the Harness has
         // committed it, after the team_state revision lands.
+        // team_state のリビジョンが反映され、Harness が最終削除をコミットした後にモデルがその応答を
+        // 読む。
         waiting().atMost(Duration.ofSeconds(60)).pollInterval(Duration.ofSeconds(1)).untilAsserted(() -> {
             assertNoModelFailure();
             assertNoFailedTurn(lead);
@@ -144,6 +160,8 @@ class HostedTeamLeadMySqlIT {
             // H4e-b3: members now read and write the same board the lead
             // does; the three board verbs ride the lineage lane, while
             // the team-level creational names stay lead-only.
+            // H4e-b3。メンバーもリーダーと同じボードを読み書きする。三つのボード操作は系譜に基づく経路で
+            // 実行し、チーム自体の作成系操作は引き続きリーダー専用とする。
             assertThat(tools).contains("read_file")
                     .containsAll(List.of("task_create", "task_list",
                             "task_update"))
@@ -161,6 +179,7 @@ class HostedTeamLeadMySqlIT {
                 .contains("#2 [completed] @bob — Audit B").contains("alice: completed").contains("bob: completed");
         assertThat(toolAnswer("lead-delete-final")).contains("Team \"review\" deleted.");
         // Each report arrives as its own input, labeled with its member's name.
+        // 各メンバーの報告は、その名前をラベルに付けた個別の入力として届く。
         List<String> reports = leadUserMessages("H4EB1_LEAD_LIFECYCLE").stream()
                 .filter(text -> !teammates(text).isEmpty()).toList();
         assertThat(reports).hasSize(2);
@@ -173,6 +192,8 @@ class HostedTeamLeadMySqlIT {
 
         // The refused delete wrote nothing: the opening and two joins, then
         // the final delete's closing and deleted.
+        // 拒否された削除による書き込みはない。開設と 2 件の参加に続き、最終削除の closing と deleted
+        // だけが記録される。
         assertThat(revisionAtRefusal).isEqualTo(3);
         assertThat(revision(lead, "team_state")).isEqualTo(5);
         assertThat(team(lead).path("members")).hasSize(2);
@@ -183,6 +204,8 @@ class HostedTeamLeadMySqlIT {
         assertThat(tasks).allSatisfy(row -> assertThat(body(row).path("status").asText()).isEqualTo("completed"));
         // Task #1: opened, assigned, completed. Task #2: opened, then owned
         // as completed; the refused open ownership wrote nothing.
+        // タスク #1 は作成・割り当て・完了の順。タスク #2 は作成後、完了と同時に所有者が定まる。
+        // 作成時に拒否された所有指定は何も記録しない。
         assertThat(((Number) tasks.get(0).get("revision")).longValue()).isEqualTo(3);
         assertThat(((Number) tasks.get(1).get("revision")).longValue()).isEqualTo(2);
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_session WHERE tenant_id = ?"
@@ -197,6 +220,9 @@ class HostedTeamLeadMySqlIT {
      * Closing the lead cancels its running member through the H4b cascade.
      * The close cancels the member's Turn while its model response is held,
      * leaves the team's records as they were and never revives the lead.
+     *
+     * リーダーのクローズは H4b の連鎖処理で実行中のメンバーをキャンセルする。モデルの応答を保留した
+     * ままメンバーの Turn をキャンセルし、チームの記録はそのまま保ち、リーダーを再び起動しない。
      */
     @Test
     @Timeout(80)
@@ -224,6 +250,8 @@ class HostedTeamLeadMySqlIT {
         } catch (AssertionError failure) {
             // Without workspace execution no close operation can bind, and
             // the cascade this case watches lives behind it — abort there.
+            // Workspace 実行が使えないとクローズ操作を紐付けられず、このケースの対象の連鎖処理に到達
+            // しない。その条件ではここで打ち切る。
             org.junit.jupiter.api.Assumptions.assumeTrue(
                     !String.valueOf(failure.getMessage()).contains("workspace_unavailable"),
                     "workspace execution unavailable under the runtime broker's opt-out");
@@ -234,6 +262,8 @@ class HostedTeamLeadMySqlIT {
                 assertThat(body(rows(lead, "child_run").get(0)).path("stopRequested").asBoolean()).isTrue());
         // The close must cancel the in-flight Turn without waiting for the
         // model's held response to finish naturally.
+        // クローズは保留中のモデルの応答が自然に完了するまで待たず、進行中の Turn をキャンセルする必要が
+        // ある。
         waiting().atMost(Duration.ofSeconds(45)).pollInterval(Duration.ofMillis(500)).untilAsserted(() -> {
             assertNoModelFailure();
             String status = operationStatus(lead, closeOperation);
@@ -257,6 +287,8 @@ class HostedTeamLeadMySqlIT {
         // Never revived: once the relay has finished with the member, the
         // lead holds no acceptance of its result and made no request since
         // its own Turn ended.
+        // リーダーの再起動がないことを確認する。リレーがメンバーの処理を終えてもリーダーにはその結果の
+        // 受け入れ記録がなく、自身の Turn の完了以降に新しい要求も送っていない。
         assertThat(rows(lead, "child_acceptance")).isEmpty();
         assertThat(requestsOf("H4EB1_LEAD_CLOSE")).hasSize(leadRequests);
         assertThat(leadUserMessages("H4EB1_LEAD_CLOSE"))
@@ -267,6 +299,9 @@ class HostedTeamLeadMySqlIT {
     /**
      * In default approval mode the team writes and a named launch ask with
      * their input on the card, and task_list runs without asking.
+     *
+     * 既定の承認モードではチームへの書き込みと名前指定の起動は、それぞれの入力をカードに示して承認を
+     * 求める。task_list は確認なしで実行する。
      */
     @Test
     @Timeout(80)
@@ -289,6 +324,7 @@ class HostedTeamLeadMySqlIT {
                 }
                 // The id is the idempotency key, so a response retried after
                 // a failed attempt is the same response.
+                // ID が冪等性キーであるため、失敗した試行の後に応答を再送しても同じ応答として扱う。
                 request("POST", "/v1/agents/sessions/" + lead + "/actions/" + id + "/responses", Map.of(
                         "kind", "permission", "option_id", "allow",
                         "input_revision", action.path("input_revision").asLong(),
@@ -298,9 +334,11 @@ class HostedTeamLeadMySqlIT {
             }
             assertThat(toolAnswerOrNull("appr-agent")).isNotNull();
             // The member's report has reached the lead.
+            // メンバーの報告がリーダーに到着した。
             assertThat(leadUserMessages("H4EB1_LEAD_APPROVAL")).anyMatch(text -> text.contains("DANA_REPORT"));
         });
         // One card per asking tool, each previewing its own input; task_list asks nothing.
+        // 承認を求めるツールごとに一枚のカードで固有の入力をプレビューする。task_list は承認を求めない。
         Map<String, String> previews = new LinkedHashMap<>();
         for (JsonNode card : cards) {
             previews.put(card.path("tool_name").asText(), card.at("/input_preview/text").asText());
@@ -317,6 +355,7 @@ class HostedTeamLeadMySqlIT {
     }
 
     // ------------------------------------------------------------ the model
+    // モデル
 
     private void modelReply(HttpExchange exchange) throws IOException {
         try {
@@ -347,6 +386,7 @@ class HostedTeamLeadMySqlIT {
                 reply(exchange, List.of(), "MODEL_FIXTURE_FAILURE");
             } catch (Exception ignored) {
                 // the request may already be gone
+                // 要求元がすでに切断されている場合がある。
             }
         } finally {
             exchange.close();
@@ -368,11 +408,12 @@ class HostedTeamLeadMySqlIT {
         return Map.of("id", id, "name", name, "args", args);
     }
 
-    /** The lead's next move, from the tool results of its current Turn. */
+    /** The lead's next move, from the tool results of its current Turn. （現在の Turn のツール結果からリーダーの次の動作を決める。） */
     private Step leadStep(String kind, JsonNode body) {
         List<JsonNode> messages = new ArrayList<>();
         body.path("messages").forEach(messages::add);
         // The current Turn starts after the last assistant reply that called no tool.
+        // どのツールも呼び出さなかった最後のアシスタント応答の次からが、現在の Turn である。
         int start = 0;
         for (int index = 0; index < messages.size(); index++) {
             JsonNode message = messages.get(index);
@@ -400,6 +441,8 @@ class HostedTeamLeadMySqlIT {
                 && message.toString().contains("task-notification"));
         // Every report here is a member's, so a wake without a label is a
         // lost label, not a plan to wait out.
+        // ここでの報告はすべてメンバーに属する。ウェイクにラベルがないのはラベルの欠落であり、計画の到着
+        // を待って解決する状況ではない。
         if (wake && reportedNow.isEmpty()) {
             throw new AssertionError("A member's report arrived without its label");
         }
@@ -424,11 +467,14 @@ class HostedTeamLeadMySqlIT {
                     for (String mate : reportedNow) {
                         if (mate.equals("alice")) {
                             // The owner it already has stays when its task completes.
+                            // タスクの完了時に、すでに設定されている所有者を維持する。
                             plan.add(Step.calls(call("lead-done-alice", "task_update",
                                     Map.of("taskId", "1", "status", "completed"))));
                         } else {
                             // A member that finished, and was given no work in this
                             // turn, may own its task only as completed (H4e-b2).
+                            // すでに完了し、このターンで作業を割り当てられていないメンバーは、完了済みのタスクに
+                            // 限り所有者となれる（H4e-b2）。
                             plan.add(Step.calls(call("lead-own-bob-open", "task_update",
                                     Map.of("taskId", "2", "owner", "bob", "status", "in_progress"))));
                             plan.add(Step.calls(call("lead-own-bob-done", "task_update",
@@ -471,6 +517,7 @@ class HostedTeamLeadMySqlIT {
         }
         if (kind.equals("LIFECYCLE") && !wake) {
             // The first Turn's last call was the refused team_delete.
+            // 最初の Turn で最後に呼んだのは、拒否された team_delete である。
             revisionAtRefusal = revision(leadSession, "team_state");
             releases.get("alice").countDown();
             releases.get("bob").countDown();
@@ -506,6 +553,7 @@ class HostedTeamLeadMySqlIT {
     }
 
     // ------------------------------------------------------------- queries
+    // 状態の照会
 
     private static Set<String> teammates(String text) {
         Set<String> names = new LinkedHashSet<>();
@@ -564,7 +612,9 @@ class HostedTeamLeadMySqlIT {
         return texts;
     }
 
-    /** What the model read as the answer to one tool call, in the latest request carrying it. */
+    /** What the model read as the answer to one tool call, in the latest request carrying it.
+     * 指定のツール呼び出しの結果を含む最新のリクエストで、モデルが応答として読んだ内容。
+     */
     private String toolAnswerOrNull(String callId) {
         for (int index = modelRequests.size() - 1; index >= 0; index--) {
             for (JsonNode message : modelRequests.get(index).path("messages")) {
@@ -583,7 +633,9 @@ class HostedTeamLeadMySqlIT {
         return answer;
     }
 
-    /** A tool answer as plain text, whatever JSON escaping carried it. */
+    /** A tool answer as plain text, whatever JSON escaping carried it.
+     * JSON でのエスケープ形式にかかわらず、ツールの応答をプレーンテキストとして取得する。
+     */
     private static String plain(String text) {
         String out = text;
         for (int pass = 0; pass < 4; pass++) {
@@ -635,6 +687,8 @@ class HostedTeamLeadMySqlIT {
 
     // Not AssertionErrors: an await retries those until it times out, and
     // a few stalled awaits would outlast the Hosted fork's shared timeout.
+    // AssertionError は使わない。待機処理が期限まで再試行するため、複数の待機が停止すると Hosted
+    // テストが共有するフォークの期限を超えてしまう。
     private void assertNoModelFailure() {
         Throwable failure = modelFailure.get();
         if (failure != null) {
@@ -659,7 +713,10 @@ class HostedTeamLeadMySqlIT {
         }
     }
 
-    /** The lead's first request must declare the team tools; nothing later can pass without them. */
+    /** The lead's first request must declare the team tools; nothing later can pass without them.
+     * リーダーの最初の要求にチームツールが宣言されている必要がある。なければ以後のどの検査も成功
+     * できない。
+     */
     private void assertLeadDeclaresTeamTools(String marker, String lead) {
         waiting().atMost(Duration.ofSeconds(30)).pollInterval(Duration.ofMillis(200)).untilAsserted(() -> {
             assertNoModelFailure();
@@ -672,6 +729,7 @@ class HostedTeamLeadMySqlIT {
     }
 
     // ------------------------------------------------------------ the stack
+    // 検証用の構成
 
     private String createLead(String marker) throws Exception {
         TransactionTemplate transaction = new TransactionTemplate(spring.getBean(PlatformTransactionManager.class));
@@ -687,7 +745,9 @@ class HostedTeamLeadMySqlIT {
         return session;
     }
 
-    /** The Session's API Turns have ended; wake Turns leave no row to wait on. */
+    /** The Session's API Turns have ended; wake Turns leave no row to wait on.
+     * Session の API Turn はすべて終了している。ウェイク Turn は待機対象の行を残さない。
+     */
     private void awaitIdle(String session) {
         waiting().atMost(Duration.ofSeconds(30)).pollInterval(Duration.ofSeconds(1)).untilAsserted(() -> {
             assertNoModelFailure();
@@ -705,6 +765,11 @@ class HostedTeamLeadMySqlIT {
      * A workspace Session's close operation needs the runtime broker's
      * workspace execution, unavailable under this fixture's opt-out —
      * tolerate the 202 only when it binds an operation to wait on.
+     *
+     * リーダーを閉じ、テナントに未完了の操作や子の結果が残らなくなるまで待つ。リレーと操作復旧は全
+     * テナントを走査するため、残作業があれば次の Spring コンテキストが拾ってしまう。Workspace
+     * Session のクローズには Runtime Broker の Workspace 実行が必要だが、無効にしたフィクスチャー
+     * では利用できない。202 は待機可能な操作に紐付いた場合だけ許容する。
      */
     private void closeAndSettle(String lead) throws Exception {
         String operation = null;
@@ -732,6 +797,7 @@ class HostedTeamLeadMySqlIT {
                     + " AND tenant_id = ? AND state NOT IN ('done', 'orphaned', 'unknown', 'close_debt')",
                     tenant)).isEmpty();
             // A child run the relay has not yet picked up has no ledger row.
+            // リレーがまだ取得していない子実行には台帳行がない。
             assertThat(jdbc.queryForList("SELECT r.record_id FROM ma_session_record r"
                     + " LEFT JOIN ma_operation l ON l.session_id = r.session_id AND l.tenant_id = r.tenant_id"
                     + " AND l.operation_kind = 'CHILD_SESSION_START' AND l.operation_id = r.record_id WHERE r.tenant_id = ? AND r.domain = 'child_run'"
@@ -746,10 +812,15 @@ class HostedTeamLeadMySqlIT {
      * Every wait goes through here: Awaitility ignores the interrupt a
      * case's @Timeout sends, so without this a stalled case would run on to
      * the sum of its waits instead of stopping at its ceiling.
+     *
+     * すべての待機はここを通す。Awaitility はケースの @Timeout による割り込みを無視するため、
+     * そのままでは停止したケースが自身の上限を越えて全待機時間の合計まで動き続ける。
      */
     private static ConditionFactory waiting() {
         // Awaitility also observes sibling delivery threads; a rolled-back
         // deadlock remains lease-recoverable, so await this case's durable facts.
+        // Awaitility は関連する別の配送スレッドも監視する。デッドロックでロールバックされてもリースで
+        // 復旧できるため、このケースで永続化される事実を待って判定する。
         return await().ignoreExceptionsInstanceOf(CannotAcquireLockException.class)
                 .failFast("The case's @Timeout interrupted it", () -> Thread.currentThread().isInterrupted());
     }
@@ -763,15 +834,18 @@ class HostedTeamLeadMySqlIT {
         temporary = temporary.toRealPath();
         Path decoy = Files.createDirectory(temporary.resolve("harness-decoy"));
         // The production default: durable local-process mode, owner-private.
+        // 出荷時の既定構成である、所有者だけがアクセスできる永続ローカルプロセス方式。
         Files.createDirectory(temporary.resolve("broker"),
                 PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
         Path workspace = Files.createDirectory(temporary.resolve("workspace-a"));
         Files.createDirectory(workspace.resolve("child"));
         // Keep initialized-root mtime distinct from birth time without relying on sleeps.
+        // sleep に頼らず、初期化済みルートの更新時刻と作成時刻を区別できるようにする。
         Files.setLastModifiedTime(workspace, FileTime.fromMillis(1));
         int harnessPort;
         model = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         // Held member replies must not block the lead's requests.
+        // メンバーの保留中の応答がリーダーのリクエストを妨げてはいけない。
         modelThreads = Executors.newCachedThreadPool();
         model.setExecutor(modelThreads);
         model.createContext("/v1/chat/completions", this::modelReply);
@@ -782,6 +856,11 @@ class HostedTeamLeadMySqlIT {
         // port instead of moving, so startHarness reports that exit as the
         // same conflict. A retry re-runs storage registration, which only
         // replays idempotently for a stable operationId.
+        // 予約したポート番号は利用側がバインドする前に取られる場合がある
+        // （HostedGateTestSupport#bootWithFreshPorts 参照）。その場合は新しいポートで試行全体を
+        // やり直す。Harness は使用中のポートから移動せず終了するため、startHarness はその終了も同じ競合
+        // として報告する。ストレージ登録も再実行され、同じ operationId を維持して初めて冪等に再生
+        // できる。
         String storageOperation = UUID.randomUUID().toString();
         for (int attempt = 0; ; attempt++) {
             port = reservePort();
@@ -846,6 +925,9 @@ class HostedTeamLeadMySqlIT {
         // elsewhere it must be opted out, which starts the broker without
         // workspace execution (workspace closes then keep answering the
         // tolerated 409). Linux CI keeps the mode and its workspace.
+        // Broker の永続ローカルプロセス方式が使えるのは Linux だけである。他の環境ではこの方式を無効
+        // にし、Workspace 実行なしで起動する。その場合の Workspace クローズは想定どおり 409
+        // を返し続ける。Linux の CI ではこの方式と Workspace を有効なまま使う。
         if (!System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT).contains("linux")) {
             arguments.add("--qwen.managed-agent.runtime-broker.durable-local-process=false");
         }
@@ -893,6 +975,7 @@ class HostedTeamLeadMySqlIT {
         }
         harness = builder.start();
         // --profile hosted-harness prints this and exits rather than moving.
+        // --profile hosted-harness はこのメッセージを表示して終了し、別のポートには移らない。
         Pattern taken = Pattern.compile("port " + harnessPort + " is in use; ");
         waiting().atMost(Duration.ofSeconds(30)).untilAsserted(() -> {
             boolean alive = harness.isAlive();
@@ -982,11 +1065,12 @@ class HostedTeamLeadMySqlIT {
             }
         } finally {
             // Each Session's Broker worker is durable and outlives Spring.
+            // 各 Session の Broker ワーカーは永続的で、Spring の終了後も存続する。
             HostedDurableWorkers.stop(temporary.resolve("broker"), json);
         }
     }
 
-    /** Stops a failed boot attempt before retrying with fresh ports. */
+    /** Stops a failed boot attempt before retrying with fresh ports. （起動に失敗した試行を停止してから、新しいポートで再試行する。） */
     private void abortBoot() throws Exception {
         try {
             destroyHarness();
@@ -1000,6 +1084,7 @@ class HostedTeamLeadMySqlIT {
                         settleTenantWork();
                     } catch (RuntimeException unsettled) {
                         // The rows below must still go before the next attempt.
+                        // 下の行は、次の試行の前に削除しておく必要がある。
                         System.out.println("boot cleanup could not settle tenant work: " + unsettled);
                     }
                     jdbc.update("DELETE FROM ma_workspace_access WHERE tenant_id = ?", tenant);
@@ -1007,6 +1092,7 @@ class HostedTeamLeadMySqlIT {
                 }
             } catch (RuntimeException cleanup) {
                 // The next attempt re-creates the rows; keep the boot error.
+                // 次の試行で行を作り直す。元の起動エラーを保持する。
                 System.out.println("boot cleanup could not delete the attempt's rows: " + cleanup);
             }
             try {
@@ -1022,6 +1108,9 @@ class HostedTeamLeadMySqlIT {
      * A failed case leaves its tenant's work owed, and the next Spring
      * context in the fork scans every tenant; end that work here (a settled
      * case matches nothing).
+     *
+     * 失敗したケースのテナントには未完了の作業が残り得る。フォーク内の次の Spring コンテキストが全
+     * テナントを走査するため、ここでその作業を終了させる。確定済みのケースには該当する対象がない。
      */
     private void settleTenantWork() {
         jdbc.update("UPDATE ma_operation SET delivery_state = 'CONFIRMED' WHERE operation_kind IN ('CLOSE', 'ARCHIVE', 'DELETE', 'CWD_CHANGE', 'ACTION_RESPONSE', 'TASK_CANCEL') AND tenant_id = ?"

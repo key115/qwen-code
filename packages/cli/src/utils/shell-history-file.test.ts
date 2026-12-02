@@ -128,6 +128,9 @@ describe('shell-history-file', () => {
       expect(ticks).toBeGreaterThan(0);
 
       // A different producer replaced its state while this append waited.
+      //
+      // 日本語
+      // 追記を待っている間に、別の書き込み側が状態を置き換えた。
       await fs.writeFile(historyPath, JSON.stringify(['from-tui']));
       await release();
       await pending;

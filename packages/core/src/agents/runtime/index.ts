@@ -5,6 +5,9 @@
  */
 
 /**
+ *
+ * 日本語
+ * エージェントの実行用の共通機能を再エクスポートする、ランタイムの入口です。
  * @fileoverview Runtime barrel — re-exports agent execution primitives.
  */
 

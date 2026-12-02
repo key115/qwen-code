@@ -14,6 +14,8 @@
  * - usePermissionQueue: React hook for subscribing to queue changes
  * - PermissionQueueProvider: React context provider
  */
+// 権限要求キューを UI に組み込む。
+// コアの権限ハンドラー群と React UI をつなぐのは、PermissionQueueOps を実装し変更を監視できるキュー PermissionQueueStore、変更を購読する React フック usePermissionQueue、React コンテキストを提供する PermissionQueueProvider の三つ。
 
 export type {
   QueueChangeListener,

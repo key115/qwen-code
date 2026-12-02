@@ -45,6 +45,7 @@ export function createCompactCommand(
     }
 
     // In TUI, agentContext IS the Config object (Config implements AgentLoopContext)
+    // TUI では Config が AgentLoopContext を実装しているため、agentContext は Config オブジェクトそのもの。
     const config = context.services.agentContext as Config | null;
     if (!config || !context.messages || !context.setMessages) {
       ui.addItem(
@@ -69,6 +70,7 @@ export function createCompactCommand(
     }
 
     // Only refuse when there are truly no messages to compress
+    // 圧縮できるメッセージが１件もない場合だけ拒否する。
     if (context.messages.length === 0) {
       ui.addItem(
         {
@@ -102,6 +104,11 @@ export function createCompactCommand(
       // identical post-compact state. The pending item is an internal command
       // lock/input-availability marker; AppContainer excludes it from visible
       // history because lifecycle events drive the progress panel.
+      // runManualCompress は圧縮処理を実行し、圧縮後の復元用の添付情報（ファイル、計画、呼び出したスキル、plan_mode、MCP とエージェント一覧の変更通知）を反映する。
+      // 要約と添付の連鎖をトランスクリプトに保存し、実行時のメッセージをこの履歴に差し替える。
+      // エージェントループの onCompressionCompleted フックと同様に処理することで、/compact と自動圧縮の後の状態を一致させる。
+      // 保留項目はコマンドのロックと入力可否を示す内部用の印。
+      // 進捗パネルはライフサイクルイベントで更新するため、AppContainer はこの印を表示履歴に含めない。
       const customInstructions = (args ?? '').trim() || undefined;
       const result = await context.runManualCompress(customInstructions);
 
@@ -122,6 +129,8 @@ export function createCompactCommand(
         // Success path: the orchestrator's `onCompactionPersisted` callback
         // has already pushed the final `Conversation compacted …` row after
         // the JSONL write succeeded. We just sync the React messages state.
+        // 正常時は、JSONL への書き込み後に onCompactionPersisted が最終行「Conversation compacted …」を追加済み。
+        // ここでは React 側のメッセージ状態だけを同期する。
         const newHistory = result.newHistory;
         context.setMessages(() => newHistory);
       } else {

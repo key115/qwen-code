@@ -31,6 +31,7 @@ async function execute(
 }
 
 /** Only declarations are constructed; local commands never initialize runtime plugins. */
+// ここで用意するのは宣言だけ。ローカルコマンドは実行時プラグインを初期化しない。
 export function qwenInstallationCommands(): readonly AppTerminalCommandContribution[] {
   const instance = async () =>
     (await import('./operations.js')).createQwenInstallation();

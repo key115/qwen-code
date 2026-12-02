@@ -138,6 +138,10 @@ export async function startInteractiveUI(
   // as there is no benefit of alternate buffer mode when using a screen reader
   // and the Ink alternate buffer mode requires line wrapping harmful to
   // screen readers.
+  // スクリーンリーダーモードでは Ink の
+  // 代替画面バッファーを使わない。読み上げでは利点がなく、
+  // 代替画面のための行折り返しが読み上げを
+  // 妨げるため。
   const useAlternateBuffer = shouldEnterAlternateScreen(
     config.getUseAlternateBuffer(),
     config.getScreenReader(),
@@ -172,6 +176,9 @@ export async function startInteractiveUI(
   // Use process 'exit' event instead of registerCleanup so consolePatcher stays
   // active throughout all async cleanup (hooks, et al.) and only restores
   // console at the very end — preventing debug/warn leaks to terminal on exit.
+  // registerCleanup の代わりに process の 'exit' イベントに登録する。
+  // フックなどの非同期終了処理の間も consolePatcher を有効に保ち、
+  // 最後にだけ console を戻すことで、終了時に debug や warn の出力が端末に漏れないようにする。
   process.on('exit', consolePatcher.cleanup);
 
   const { stdout: inkStdout, stderr: inkStderr } = createWorkingStdio();
@@ -188,6 +195,7 @@ export async function startInteractiveUI(
   registerCleanup(bindUiLocale(i18nService));
 
   // Create wrapper component to use hooks inside render
+  // render の中でフックを使えるよう、ラッパーコンポーネントを作る。
   const AppWrapper = () => {
     useKittyKeyboardProtocol();
     const project = useInteractiveProject(
@@ -329,6 +337,7 @@ export async function startInteractiveUI(
 
   if (isShpool) {
     // Wait a moment for shpool to stabilize terminal size and state.
+    // shpool 側で端末のサイズと状態が落ち着くまで少し待つ。
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
 
@@ -363,6 +372,10 @@ export async function startInteractiveUI(
       // incrementalRendering, standardReactLayoutTiming are no longer needed —
       // the engine uses in-process double buffering, cell-level diffing, and
       // microtask-deferred rendering by default.
+      // CC Ink では terminalBuffer、renderProcess、
+      // incrementalRendering、standardReactLayoutTiming は
+      // 不要になった。プロセス内のダブルバッファー、セル単位の差分、
+      // マイクロタスクに遅延した描画を標準で使うため。
       patchConsole: false,
       alternateBuffer: useAlternateBuffer,
     },
@@ -371,6 +384,8 @@ export async function startInteractiveUI(
   startupCoordinator?.startAfterFirstRenderCleanup(config, {
     // The session browser may still need any historical transcript. Avoid
     // recording project cleanup as complete until a later normal startup.
+    // セッション一覧から過去のどの記録を開く可能性もある。
+    // 次の通常起動までは、プロジェクトの片付けが完了したと記録しない。
     includeProjectCleanup: initialSessionBrowserOptions === undefined,
   });
 
@@ -389,6 +404,7 @@ export async function startInteractiveUI(
 function setWindowTitle(title: string, settings: LoadedSettings) {
   if (!settings.merged.ui.hideWindowTitle) {
     // Initial state before React loop starts
+    // React の処理ループ開始前の初期状態。
     const windowTitle = computeTerminalTitle({
       streamingState: StreamingState.Idle,
       isConfirming: false,

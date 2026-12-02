@@ -23,6 +23,10 @@ import static org.mockito.Mockito.when;
  * the durable hold inventory. The integrated behavior stays covered by
  * RuntimeBrokerServiceTest, BindingExecutionInventoryTest and
  * ExecutionTakeoverContract.
+ *
+ * RuntimeBrokerService から取り出したツール保持処理のうち、永続化された保持の一覧を単体で検証
+ * する。統合時の挙動は引き続き RuntimeBrokerServiceTest、BindingExecutionInventoryTest、
+ * ExecutionTakeoverContract で検証する。
  */
 class RuntimeHoldInventoryTest {
     private final ToolExecutionRepository executionRepository = mock(ToolExecutionRepository.class);
@@ -64,6 +68,7 @@ class RuntimeHoldInventoryTest {
         when(executionRepository.findHoldRowsByHarnessSession(eq("hs"), isNull(), eq(100)))
                 .thenReturn(List.of(row("e1", "sA"), row("e2", "sB")));
         // Only sA has a historical record; sB's release was never recorded.
+        // 過去の記録があるのは sA だけであり、sB の解放は一度も記録されていない。
         RuntimeSessionRecord released = session("sA", RuntimeSessionRecord.State.RELEASED);
         when(sessionRepository.findHistoricalByIds(eq("tenant"), eq("hs"), anyList()))
                 .thenReturn(List.of(released));
@@ -88,6 +93,8 @@ class RuntimeHoldInventoryTest {
                 .thenReturn(List.of(row("e1", "sA")));
         // RELEASING is not a durable release: only RELEASED discharges the
         // drain obligation, so a widened discharge filter must fail here.
+        // RELEASING は永続化された解放ではない。ドレインが不要になるのは RELEASED の場合だけなので、
+        // 解除済みとみなす条件を広げるとここで失敗する必要がある。
         RuntimeSessionRecord releasing = session("sA", RuntimeSessionRecord.State.RELEASING);
         when(sessionRepository.findHistoricalByIds(eq("tenant"), eq("hs"), anyList()))
                 .thenReturn(List.of(releasing));

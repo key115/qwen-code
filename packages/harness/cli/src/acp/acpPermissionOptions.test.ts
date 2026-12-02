@@ -24,6 +24,7 @@ describe('toPermissionOptions', () => {
     const options = toPermissionOptions(details);
 
     // Should include session-allow option + basic options (allow once, reject)
+    // セッション中の許可に加え、基本の選択肢（今回だけ許可、拒否）も含む。
     const sessionOption = options.find(
       (o) => o.optionId === ToolConfirmationOutcome.ProceedSession,
     );

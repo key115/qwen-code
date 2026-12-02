@@ -64,6 +64,10 @@ public class RuntimeBrokerConfiguration {
             ObjectProvider<ManagedAgentSettings> settings) {
         // Same bundle construction as JdbcManagedSessionStore: without session-resource
         // settings the bundle stays null and CSI admission keeps its fail-closed behavior.
+        //
+        // 日本語
+        // JdbcManagedSessionStore と同じ方法でバンドルを作成する。Session リソースの
+        // 設定がなければ null のままとし、CSI の受け入れは従来どおり安全を確認できない場合に拒否する。
         var sessionResourceSettings = settings.getIfAvailable();
         return new JdbcRuntimeBindingRepository(dataSource, secretProtector,
                 sessionResourceSettings == null ? null
@@ -117,6 +121,12 @@ public class RuntimeBrokerConfiguration {
     // this Broker: it must be a bean, but its lifecycle stays with the
     // owning EmbeddedRuntimeBroker — destroyMethod "" keeps Spring from
     // closing the same service a second time.
+    //
+    // 日本語
+    // 子の結果の中継とクローズの連鎖処理がこの Broker を介して紐付けを
+    // 調べるため、Bean として公開する。ライフサイクルは所有者の
+    // EmbeddedRuntimeBroker が管理し、destroyMethod を
+    // "" にして Spring が同じサービスをもう一度閉じるのを防ぐ。
     @Bean(destroyMethod = "")
     @ConditionalOnProperty(prefix = "qwen.managed-agent.runtime-broker",
             name = "enabled", havingValue = "true")
@@ -130,6 +140,13 @@ public class RuntimeBrokerConfiguration {
     // (null when there is no workspace execution store) so the ObjectProvider
     // in ManagedAgentService finds it instead of always yielding null and
     // pinning capabilities.terminal to false.
+    //
+    // 日本語
+    // 端末機能のヒントは、Broker と同じ判断元を使って配置を解決する必要がある。
+    // Broker が構築済みのリゾルバー（ワークスペース実行ストアがなければ
+    // null）を公開し、ManagedAgentService の ObjectProvider
+    // から取得できるようにする。これがなければ常に null が返り、
+    // capabilities.terminal が false に固定されてしまう。
     @Bean
     @ConditionalOnProperty(prefix = "qwen.managed-agent.runtime-broker",
             name = "enabled", havingValue = "true")

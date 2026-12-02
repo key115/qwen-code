@@ -58,6 +58,8 @@ import { REFUSED_MODEL_TEXT_EXCLUDED_NOTICE } from '../constants/contextExclusio
  * Error boundary that catches render failures in individual history items
  * and replaces them with an inline warning instead of crashing the entire app.
  */
+// 履歴の項目ごとに描画エラーを受け止め、その場に警告を表示する。
+// 1件の失敗でもアプリ全体を終了させない。
 class HistoryItemErrorBoundary extends Component<
   { children: ReactNode },
   { error: Error | null }
@@ -150,6 +152,7 @@ export const HistoryItemDisplay: React.FC<HistoryItemDisplayProps> = ({
   prevCategory,
 }) => {
   // Subscribe inside the history memo boundary without remounting messages.
+  // メッセージをマウントし直すことなく更新を受け取れるよう、履歴の描画をメモ化する境界の内側で購読する。
   const themeRevision = useThemeRevision();
   const settings = useSettings();
   const inlineThinkingMode = getInlineThinkingMode(settings);
@@ -163,6 +166,7 @@ export const HistoryItemDisplay: React.FC<HistoryItemDisplayProps> = ({
           ? itemForDisplay.customContent
           : undefined;
     // Refresh retained command JSX without changing keys or the history cache.
+    // キーや履歴キャッシュを変えずに、保持しているコマンドの JSX 表示を更新する。
     return Children.map(content, (child) =>
       isValidElement(child) ? cloneElement(child) : child,
     );
@@ -170,6 +174,8 @@ export const HistoryItemDisplay: React.FC<HistoryItemDisplayProps> = ({
 
   // If there's a topic update in this turn, we suppress the regular narration
   // and thoughts as they are being "replaced" by the update_topic tool.
+  // このターンに話題の更新があれば、通常の説明や思考表示は省く。
+  // 代わりに update_topic ツールの表示を使うため。
   if (
     suppressNarration &&
     (itemForDisplay.type === 'thinking' ||
@@ -204,7 +210,7 @@ export const HistoryItemDisplay: React.FC<HistoryItemDisplayProps> = ({
 
   const content = (
     <>
-      {/* Render standard message types */}
+      {/* Render standard message types（通常の種類のメッセージを描画する。） */}
       {itemForDisplay.type === 'thinking' && inlineThinkingMode !== 'off' && (
         <ThinkingMessage
           thought={itemForDisplay.thought}

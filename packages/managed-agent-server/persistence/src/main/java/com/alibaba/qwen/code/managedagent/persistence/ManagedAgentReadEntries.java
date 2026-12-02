@@ -29,6 +29,9 @@ import java.util.Set;
 /**
  * Read-only Session, Turn, Workspace, event, message-projection and dispatch-scan delegates. Transactional
  * entries stay on the facade.
+ *
+ * Session、Turn、Workspace、イベント、メッセージ射影、ディスパッチ走査の読み取り専用処理を委譲
+ * する。トランザクションが必要な入口はファサードに残す。
  */
 class ManagedAgentReadEntries {
     private final AgentSessionCommands sessionCommands;

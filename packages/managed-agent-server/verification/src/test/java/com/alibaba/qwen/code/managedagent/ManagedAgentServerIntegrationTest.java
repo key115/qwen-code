@@ -133,6 +133,10 @@ class ManagedAgentServerIntegrationTest {
         // would otherwise be claimed once its dispatch lease expires and
         // poison the counter-sensitive tests that run later in this shared
         // context.
+        // スキャナーを再開する前に、テストが非終端状態のまま残したすべての Turn を確定する。この H2
+        // データベースを使うのはこのクラスだけである。ACCEPTED、RUNNING、CANCELLING の Turn が残ると、
+        // ディスパッチリースの期限後に findDispatchable が検出して取得し、同じコンテキストで後から走る
+        // カウンターの検査に影響する。
         jdbc.update("UPDATE ma_turn SET status = 'FAILED',"
                 + " error_code = 'test_cleanup', completed_at = ?,"
                 + " dispatch_owner = NULL, dispatch_lease_until = NULL,"
@@ -141,6 +145,8 @@ class ManagedAgentServerIntegrationTest {
         // A hold leaks past the test that set it: the gate map outlives
         // the test, and a stale latch would satisfy a later test's
         // sweep witness for a Turn it never parked.
+        // 保留は設定したテストの終了後も残る。ゲート用マップはテスト間で共有されるため、古いラッチが残
+        // っていると、後続テストは自分が保留したことのない Turn を根拠にスイープの実行を確認してしまう。
         harness.releaseHeldTurns();
         harness.setAvailable(true);
     }
@@ -150,11 +156,16 @@ class ManagedAgentServerIntegrationTest {
     // deployment that never runs the tick should not pay for an idle
     // scheduler thread. The enabled side is pinned by
     // RuntimeBrokerConfigurationIntegrationTest.
+    // このコンテキストでは出荷時の既定値と同じく Runtime Broker を無効にするため、専用の復旧
+    // スケジューラーは存在してはいけない。定期処理を一度も動かさない構成で待機用スレッドを消費しない
+    // ためである。有効な構成は RuntimeBrokerConfigurationIntegrationTest で確認する。
     @Test
     void disabledBrokerDoesNotCreateTheRecoveryScheduler() {
         // The ungated sibling proves this context really loads the
         // configuration that declares both schedulers, so the absence below
         // cannot pass for the wrong reason.
+        // ゲートに依存しないもう一方のスケジューラーが存在すれば、両方を宣言する設定が読み込まれたと
+        // 分かる。これで後続の不在確認が別の理由で成功することを防ぐ。
         assertThat(applicationContext.containsBean("managedArtifactScheduler")).isTrue();
         assertThat(applicationContext.containsBean("runtimeRecoveryScheduler")).isFalse();
         assertThat(applicationContext.getBeanNamesForType(
@@ -165,6 +176,8 @@ class ManagedAgentServerIntegrationTest {
     // Keeps the dispatch recovery scanner from claiming a Turn that the
     // test drives directly through the store: the scanner backs off while
     // the Harness is unavailable.
+    // ストア経由でテストが直接操作する Turn を、ディスパッチ復旧スキャナーに取得させない。Harness
+    // が利用できない間、スキャナーは再試行を控える。
     private void pauseRecoveryScanning() {
         harness.setAvailable(false);
     }
@@ -290,6 +303,8 @@ class ManagedAgentServerIntegrationTest {
         // A NBSP-only title must coerce to untitled on create, matching the
         // rename route's blankness predicate; otherwise the server stores a
         // value it later refuses to accept back on PATCH (validRenameTitle).
+        // 改名ルートの空白判定とそろえ、NBSP だけのタイトルは作成時にタイトルなしへ正規化する。
+        // そうしないと、保存できた値が後で PATCH の validRenameTitle に拒否される。
         mvc.perform(post("/v1/agents/sessions").principal(tenantActor("tenant-nbsp-create"))
                         .header(TenantContextFilter.HEADER, "tenant-nbsp-create")
                         .header("Authorization", "Bearer ignored-by-design")
@@ -305,6 +320,8 @@ class ManagedAgentServerIntegrationTest {
     void metadataTitleLongerThan256AnswersInvalidTitle() throws Exception {
         // The metadata-wide 512 value cap must not preempt the unified
         // title policy: an over-long title entry answers the title code.
+        // メタデータ全体に適用する値の上限 512 が、共通のタイトルポリシーより先にエラーを返してはいけ
+        // ない。長すぎるタイトルにはタイトル固有のコードを返す。
         mvc.perform(post("/v1/agents/sessions").principal(tenantActor("tenant-meta-long-title"))
                         .header(TenantContextFilter.HEADER, "tenant-meta-long-title")
                         .header("Authorization", "Bearer ignored-by-design")
@@ -533,6 +550,8 @@ class ManagedAgentServerIntegrationTest {
         // The synchronous rename no longer attaches the Harness, so this
         // empty-input Session was never held: the Harness is asked to close
         // anyway, but its answer confirms nothing.
+        // 同期的な改名は Harness に接続しないため、入力が空のこの Session は一度も保持されていない。
+        // それでも Harness にクローズを要求するが、その応答からは何も確認できない。
         assertThat(closed.get("admission_stage").asText())
                 .isEqualTo("java_durable");
         assertThat(closed.get("delivery_state").asText())
@@ -747,6 +766,8 @@ class ManagedAgentServerIntegrationTest {
 
         // The lost journal notification never fails the request: the SQL
         // title is already durable, so the rename answers 200.
+        // ジャーナル通知を失ってもリクエストを失敗させない。この時点でタイトルは SQL に永続化済み
+        // なので、改名は 200 を返す。
         mvc.perform(patch("/v1/agents/sessions/{id}", sessionId)
                         .header(TenantContextFilter.HEADER, tenant)
                         .header("Idempotency-Key", "rename-retry")
@@ -759,6 +780,7 @@ class ManagedAgentServerIntegrationTest {
         assertThat(harness.renameCount()).isEqualTo(sends + 1);
 
         // The completed command never wedges a later rename on a fresh key.
+        // 完了済みのコマンドは、新しいキーによる後続の改名を妨げない。
         mvc.perform(patch("/v1/agents/sessions/{id}", sessionId)
                         .header(TenantContextFilter.HEADER, tenant)
                         .header("Idempotency-Key", "another-rename")
@@ -769,6 +791,8 @@ class ManagedAgentServerIntegrationTest {
 
         // The same-key retry replays the recorded outcome — the current
         // persisted title — and sends no further notification.
+        // 同じキーで再試行すると記録済みの結果、すなわち現在永続化されているタイトルを返し、追加の通知は
+        // 送らない。
         mvc.perform(patch("/v1/agents/sessions/{id}", sessionId)
                         .header(TenantContextFilter.HEADER, tenant)
                         .header("Idempotency-Key", "rename-retry")
@@ -849,6 +873,9 @@ class ManagedAgentServerIntegrationTest {
                 // Session's title surface: pinned positively here because
                 // @JsonInclude(NON_NULL) would otherwise make a dropped
                 // title indistinguishable from an ignored one.
+                // Session のタイトルは metadata.title ではなく、同じ階層の title フィールドで返す。
+                // @JsonInclude(NON_NULL) では削除されたタイトルと無視されたタイトルを見分けられないため、
+                // そのフィールドに値が入ることを明示的に確認する。
                 .andExpect(jsonPath("$.title").value("web"))
                 .andExpect(jsonPath("$.activeTurn.status")
                         .value("completed"))
@@ -1144,6 +1171,9 @@ class ManagedAgentServerIntegrationTest {
         // `workflow_launch` block with no text key; the projected user
         // message names its pin exactly as the daemon journal does
         // (`workflowLaunchSummaryText`), never an empty parts list.
+        // #13803 K1。ワークフローの子の最初のターン入力は、text キーを持たない workflow_launch
+        // ブロック一つである。ユーザーメッセージの射影は、Daemon のジャーナルと同じく固定した対象を
+        // workflowLaunchSummaryText で示し、parts が空の一覧にはならない。
         String tenant = UUID.randomUUID().toString();
         Admission session = store.insertSessionCommand(tenant,
                 "CREATE_SESSION", "workflow-input-create", "digest-create",
@@ -1201,6 +1231,7 @@ class ManagedAgentServerIntegrationTest {
         store.recordAdmission(tenant, sessionId, turn.turnId(), owner,
                 "identity-epoch", 0);
         // The reasoning stream continues across the two batches.
+        // 推論ストリームは二つのバッチにまたがって続く。
         store.recordHarnessEvents(tenant, sessionId, turn.turnId(), owner,
                 "identity-epoch", List.of(
                         harnessText(1, "item.output_text.delta", "a"),
@@ -1290,6 +1321,7 @@ class ManagedAgentServerIntegrationTest {
         store.recordAdmission(tenant, sessionId, turn.turnId(), owner,
                 "epoch_old", 1);
         // The kept delta continues the Part of the one that is retracted.
+        // 保持された差分は、取り消す差分と同じ Part の続きを表している。
         store.recordHarnessEvents(tenant, sessionId, turn.turnId(), owner,
                 "epoch_old", List.of(
                         new HarnessEvent(2, "boot_old:epoch_old:2",
@@ -1330,6 +1362,7 @@ class ManagedAgentServerIntegrationTest {
     }
 
     // Every event that names an Item or a Part names one of the projected messages.
+    // Item や Part を指定するイベントはいずれも、射影済みメッセージの対象を指す。
     private List<EventRecord> assertEventsNameTheMessages(String tenant,
             String sessionId) {
         List<EventRecord> events = store.findEvents(tenant, sessionId, 0,
@@ -1443,6 +1476,8 @@ class ManagedAgentServerIntegrationTest {
 
     // An Action park is dispatch bookkeeping: public and Web Shell reads
     // still see the running Turn without an error code.
+    // Action 待ちの保留はディスパッチの内部管理上の状態である。公開 API と Web Shell の読み取りでは、
+    // エラーコードのない実行中の Turn が引き続き見える。
     @Test
     void hidesTheActionParkMarkFromTurnReads() throws Exception {
         pauseRecoveryScanning();
@@ -1477,6 +1512,8 @@ class ManagedAgentServerIntegrationTest {
     // #14387: the recovery-blocked mark is durable on the still-active
     // row — the status the claim saw stands, no retry counter moves, the
     // lease releases — and a stale owner never re-marks.
+    // #14387。復旧ブロックの印は、まだアクティブな行に永続化される。取得時に観測した状態を保ち、
+    // 再試行カウンターは動かさず、リースを解放する。古い所有者は再度印を付けられない。
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(strings = {"hosted_workflow_recovery_blocked", "hosted_harness_recovery_blocked"})
     void marksATurnRecoveryBlockedWithoutSettlingIt(String recoveryCode) throws Exception {
@@ -1560,6 +1597,8 @@ class ManagedAgentServerIntegrationTest {
 
         // The mark is lease-fenced: an owner whose lease already expired
         // parks nothing — the CAS misses and the row stays unmarked.
+        // 印の書き込みはリースで保護する。期限が切れた所有者は保留できず、CAS が一致しないため行に印は付
+        // かない。
         Admission session2 = store.insertSessionCommand(tenant,
                 "CREATE_SESSION", "blocked-create-2",
                 "sha256:" + "5".repeat(64), "qwen-code", null, null,
@@ -1619,6 +1658,11 @@ class ManagedAgentServerIntegrationTest {
     // feeds the dispatch backoff, and a crash loop that keeps making
     // progress must still see growing delays and still converge to the
     // terminal arm (review round 8, R8-3).
+    // 終端失敗までの再試行枠が数えるのは、ジャーナル上の進展を伴わない連続失敗である。
+    // 所有権を確認して行うカーソル更新（受け入れ、復旧時の受け入れ、記録済みイベントのカーソル）は
+    // いずれもこの枠をリセットする（レビュー第 6 回、R6-1）。待機間隔用のカウンターはリセットしない。
+    // retry_count はディスパッチのバックオフに使うため、進展しながら異常終了を繰り返す場合にも遅延を伸
+    // ばし、最終処理に到達できるようにする（レビュー第 8 回、R8-3）。
     @Test
     void journaledProgressRestartsTheRetryBudget() {
         pauseRecoveryScanning();
@@ -1653,8 +1697,10 @@ class ManagedAgentServerIntegrationTest {
         assertThat(store.findTurn(tenant, session.sessionId(), turn.turnId()))
                 .get().satisfies(record -> {
                     // The budget restarts on journaled progress...
+                    // ジャーナルに進展を記録すると、再試行枠を最初から数え直す。
                     assertThat(record.consecutiveFailures()).isZero();
                     // ...but the pacing counter never rewinds.
+                    // 再試行の待機間隔を決めるカウンターは巻き戻さない。
                     assertThat(record.retryCount()).isEqualTo(2);
                 });
 
@@ -1691,6 +1737,12 @@ class ManagedAgentServerIntegrationTest {
         // in for the scanner firing once the backoff has elapsed — the
         // growth assertion reads the pacing the coordinator WOULD compute
         // from retryCount, so the schedule is written as immediately due.
+        // 異常終了のサイクルをさらに 3 回繰り返す。再試行を予定し、その処理権を取得して、新たな起動
+        // エポックで復旧を受け入れる。再試行枠のカウンターは毎回リセットされる一方、コーディネーターが
+        // 書く retry_after は伸び続ける。待機間隔は既定設定の retryDelay と同じ（初回 1 秒、上限 1
+        // 分）である。ここでの取得は、バックオフ後にスキャナーが起動する状況に相当する。
+        // 待機間隔の増加は retryCount からコーディネーターが算出する値で確認するので、テストの予定時刻は
+        // 即時として書き込む。
         long previousDelay = 0;
         String epoch = "epoch-2";
         for (int round = 0; round < 3; round++) {
@@ -1721,6 +1773,9 @@ class ManagedAgentServerIntegrationTest {
     // the terminal retry budget: after a full pre-admission budget of exempt
     // waits the first real transient failure still reschedules instead of
     // terminally failing the Turn (review round 10, R10-2).
+    // 先行処理のリース期間で解消する 409 は除外対象であり、終端失敗までの再試行枠を消費しない。
+    // 受け入れ前の枠と同じ回数だけこの待機を繰り返した後も、最初の実際の一時障害では Turn を終端失敗に
+    // せず再スケジュールする（レビュー第 10 回、R10-2）。
     @Test
     void exemptWaitsDoNotConsumeTheTurnRetryBudget() {
         pauseRecoveryScanning();
@@ -1729,6 +1784,7 @@ class ManagedAgentServerIntegrationTest {
                 "CREATE_SESSION", "exempt-create", "sha256:" + "7".repeat(64),
                 "qwen-code", null, null, List.of(), null);
         // The recovery attach is what makes the 409 lease-bounded.
+        // この 409 の待機がリース期間内に限られるのは、復旧時に接続するためである。
         jdbc.update("UPDATE ma_session SET harness_boot_id ="
                         + " 'boot-old' WHERE tenant_id = ? AND session_id = ?",
                 tenant, session.sessionId());
@@ -1756,6 +1812,8 @@ class ManagedAgentServerIntegrationTest {
                 // Dispatch only while no pass is in flight, so a trailing
                 // evaluation cannot launch a pass with an empty failure
                 // queue.
+                // 処理中の巡回がない間だけディスパッチする。遅れて実行された評価が、失敗キューの空の状態で
+                // 新たな巡回を起動することを防ぐ。
                 if (record.dispatchOwner() == null) {
                     jdbc.update("UPDATE ma_turn SET retry_after ="
                                     + " NULL WHERE tenant_id = ? AND"
@@ -1794,6 +1852,8 @@ class ManagedAgentServerIntegrationTest {
 
         // The exempt waits bought nothing against the budget: one real
         // failure reschedules, with the watermark intact.
+        // 除外対象の待機は再試行枠をまったく消費していない。実際の失敗が一度発生すると再スケジュールし、
+        // ウォーターマークも保たれる。
         var settled = store.findTurn(tenant, session.sessionId(),
                 turn.turnId()).orElseThrow();
         assertThat(settled.status()).isNotEqualTo("FAILED");
@@ -1851,11 +1911,14 @@ class ManagedAgentServerIntegrationTest {
                 List.of(), null);
         // An automation verb's create of a never-attached Session binds
         // the boot id with no Turn to hang bindHarness on (#14548).
+        // #14548。自動処理の操作が一度も接続していない Session を作成するときには、bindHarness
+        // の対象となる Turn がなくても起動 ID を紐付ける。
         store.bindSessionHarness(tenant, session.sessionId(), "boot-a");
         assertThat(store.requireSession(tenant, session.sessionId())
                 .harnessBootId()).isEqualTo("boot-a");
         // A racing bind never overwrites a concurrent binding of another
         // generation.
+        // バインドが競合しても、別の世代が同時に確立したバインディングを上書きしない。
         store.bindSessionHarness(tenant, session.sessionId(), "boot-b");
         assertThat(store.requireSession(tenant, session.sessionId())
                 .harnessBootId()).isEqualTo("boot-a");
@@ -1935,6 +1998,11 @@ class ManagedAgentServerIntegrationTest {
     // through either bind call — and a terminal Turn cannot be claimed or
     // bound again. The frozen control-plane E2E arm shows a woken owner never
     // gets this far; this pins the guards it would meet if it did.
+    // #12952 Q2 のバインディング側をストアで確認する。旧所有者の取得権が失効して後継が Session の
+    // Harness 世代を引き継いだ後、どちらのバインド呼び出しも古い取得権でバインディングやエポックを変更
+    // できない。終端状態の Turn は再取得も再バインドもできない。コントロールプレーンを一時停止する
+    // E2E ケースでは、再開した旧所有者がここまで到達しないことを確認する。このテストは到達したとしても
+    // 働くガードを検証する。
     @Test
     void aFormerOwnerCannotRebindAfterItsClaimLapsed() {
         pauseRecoveryScanning();
@@ -1960,6 +2028,8 @@ class ManagedAgentServerIntegrationTest {
                 "epoch-former", 1);
         // The former owner stops renewing: its lease ends now, and the
         // successor's claim waits for it to lapse as a scan would.
+        // 旧所有者が更新を停止したため、リースはここで終了する。後継はスキャン時と同様に失効を待ってから
+        // 取得する。
         assertThat(store.renewTurn(tenant, sessionId, turnId, former,
                 Duration.ZERO)).isTrue();
         await().atMost(Duration.ofSeconds(5)).until(() -> store.claimTurn(
@@ -1984,6 +2054,8 @@ class ManagedAgentServerIntegrationTest {
                 .hasMessageContaining("Turn dispatch lease was lost");
         // The epochs it expects are the ones that stand now, so only the
         // owner check can refuse this recovery admission.
+        // 期待するエポックには現在の値を使うため、今回の復旧受け入れを拒否できる理由は所有者の検査だけで
+        // ある。
         assertThatThrownBy(() -> store.recordRecoveryAdmission(tenant,
                 sessionId, turnId, former, "epoch-successor",
                 "epoch-successor", "epoch-former-retry", 2))
@@ -1998,6 +2070,7 @@ class ManagedAgentServerIntegrationTest {
                 });
 
         // A code unique to this run keys the row below in the shared H2.
+        // 共有 H2 上で後続の行を識別するため、この実行固有のコードをキーにする。
         String settledCode = "test_done_" + UUID.randomUUID();
         store.failTurn(tenant, sessionId, turnId, successor, settledCode,
                 "The successor settled the Turn.");
@@ -2005,12 +2078,15 @@ class ManagedAgentServerIntegrationTest {
                 Duration.ofMinutes(1))).isEmpty();
         // Settling clears the owner, which alone would refuse a bind; put a
         // live claim back so only the terminal status stands in the way.
+        // 確定によって所有者が消去されると、それだけでもバインドは拒否される。有効な取得状態を戻して、
+        // 拒否の理由が終端状態だけになるようにする。
         assertThat(jdbc.update("UPDATE ma_turn SET dispatch_owner = ?,"
                 + " dispatch_lease_until = ? WHERE status = 'FAILED' AND"
                 + " error_code = ? AND dispatch_owner IS NULL", successor,
                 System.currentTimeMillis() + 60_000, settledCode))
                 .isEqualTo(1);
         // The current boot too: binding to it is otherwise an early yes.
+        // 現在の起動も検査する。通常、その起動へのバインドなら最初の判定で成功する。
         assertThat(store.bindHarness(tenant, sessionId, turnId, successor,
                 "boot-successor")).isFalse();
         assertThat(store.bindHarness(tenant, sessionId, turnId, successor,
@@ -2026,6 +2102,10 @@ class ManagedAgentServerIntegrationTest {
     // each as it stands (R10-4). The epoch predicates are null-safe, not
     // `= NULL` (which never matches), so this must succeed against the
     // real store where the Mockito suite can only mock it away.
+    // 受け入れの応答を失うと Turn のエポックは NULL のまま、Session には以前の世代の値が残る。
+    // 引き継ぎの CAS はそれぞれの現値を期待値とする必要がある（R10-4）。エポックの述語は NULL
+    // を正しく比較する。一致することのない = NULL ではない。Mockito のテストで模擬するだけでは分から
+    // ないので、実際のストアで成功することを確認する。
     @Test
     void adoptsRecoveryAdmissionOntoANullTurnEpoch() {
         pauseRecoveryScanning();
@@ -2063,6 +2143,7 @@ class ManagedAgentServerIntegrationTest {
         store.markSubmissionAttempted(tenant, session.sessionId(),
                 turn.turnId(), owner);
         // Turn epoch NULL (the reply was lost), Session epoch epoch-0.
+        // 応答が失われたため Turn のエポックは NULL、Session のエポックは epoch-0 である。
         store.recordRecoveryAdmission(tenant, session.sessionId(),
                 turn.turnId(), owner, null, "epoch-0", "epoch-new", 4);
         assertThat(store.findTurn(tenant, session.sessionId(), turn.turnId()))
@@ -2075,6 +2156,8 @@ class ManagedAgentServerIntegrationTest {
                 .harnessEventEpoch()).isEqualTo("epoch-new");
         // A wrong expected Session epoch is still refused, null-safe or
         // not: the CAS keeps proving the row it moves.
+        // Session の期待エポックが間違っていれば、NULL を扱える比較でも拒否される。CAS は更新対象の行が
+        // 期待どおりかを引き続き確認する。
         assertThatThrownBy(() -> store.recordRecoveryAdmission(tenant,
                 session.sessionId(), turn.turnId(), owner, null,
                 "epoch-wrong", "epoch-later", 4))
@@ -2165,6 +2248,9 @@ class ManagedAgentServerIntegrationTest {
     // message it replaces. Deltas of earlier committed rounds carry smaller
     // source ids and stay; the retraction is idempotent and advances the
     // Harness cursor either way.
+    // #13319。モデルの生成を再試行する際は、置き換えるメッセージの公開済み部分を取り消す。
+    // 以前のコミット済みラウンドの差分はソース ID が小さいので残る。取り消しは冪等で、初回でも再配送
+    // でも Harness カーソルを進める。
     @Test
     void retractsInBandRetryOutputFromItsFirstDelta() {
         pauseRecoveryScanning();
@@ -2247,6 +2333,7 @@ class ManagedAgentServerIntegrationTest {
 
         // A redelivered retraction does not retract again, but the cursor
         // still advances past it.
+        // 再配送された取り消しは重ねて適用しないが、カーソルはそのイベントの先へ進む。
         store.retractHarnessTurnOutput(tenant, session.sessionId(),
                 turn.turnId(), owner, "epoch_1", 3, 6);
         assertThat(store.findEvents(tenant, session.sessionId(), 0, 20))
@@ -2432,6 +2519,7 @@ class ManagedAgentServerIntegrationTest {
                                 """.formatted(sessionId, turnId)))
                 .andExpect(status().isAccepted());
         // Nothing may cancel the Turn while its submit is unresolved.
+        // 送信の結果が確定していない間は、どの経路も Turn をキャンセルしてはいけない。
         await().during(Duration.ofMillis(200)).atMost(Duration.ofSeconds(2))
                 .untilAsserted(() -> assertThat(harness.cancelCount())
                         .isEqualTo(cancellations));
@@ -2440,6 +2528,8 @@ class ManagedAgentServerIntegrationTest {
         // Once the Turn is admitted, the dispatch that resolved the submit
         // and the queued cancellation can each deliver the cancel; the
         // Hosted Harness treats a repeat as a no-op.
+        // Turn が受け入れられた後は、送信を確定したディスパッチと待機中だったキャンセルの両方から
+        // キャンセルを配送し得る。Hosted Harness は重複を何もしない操作として扱う。
         await().atMost(Duration.ofSeconds(3)).untilAsserted(() ->
                 assertThat(harness.cancelCount())
                         .isGreaterThan(cancellations));
@@ -2490,6 +2580,10 @@ class ManagedAgentServerIntegrationTest {
         // The mint must follow the immutable created_at. The move has to
         // precede the mint — nextCursor runs while page 1 is assembled — so
         // page 1 is re-read for the cursor.
+        // 1 ページ目でまだ返していない行を移動する。改名によってその updated_at が返却済みの全行より新
+        // しくなるため、変更可能な時刻からカーソルを作ると、2 ページ目はこの行を飛ばしてしまう。
+        // カーソルには不変の created_at を使う。nextCursor は 1 ページ目を構築する際に実行されるので、
+        // 移動後に 1 ページ目を読み直してカーソルを取得する。
         lifecycle(patch("/v1/agents/sessions/{id}", leftover)
                 .contentType(MediaType.APPLICATION_JSON)
                 .content("{\"title\":\"paging-renamed\"}"), tenant,
@@ -2540,6 +2634,8 @@ class ManagedAgentServerIntegrationTest {
         // Record the submit directly with the outage already in effect, so
         // the Turn is parked unadmitted and no dispatch can race the
         // replays.
+        // 障害がすでに起きている状態で送信を直接記録する。こうして Turn を未受け入れのまま保留し、
+        // 再生とディスパッチの競合をなくす。
         harness.setAvailable(false);
         String turnId;
         try {
@@ -2555,6 +2651,9 @@ class ManagedAgentServerIntegrationTest {
             // must answer the recorded 202, and none may re-dispatch — each
             // replay-driven deferral would spend a retry and terminally fail
             // the Turn while its client kept reading 202s.
+            // 受け入れ前の再試行枠よりも多く再生する。すべて記録済みの 202 を返し、再ディスパッチしない
+            // ことを確認する。再生のたびにディスパッチを延期すると再試行を一回ずつ消費し、クライアントが
+            // 202 を受け取っているのに Turn が終端失敗になるためである。
             int replays = applicationContext.getBean(
                     ManagedAgentProperties.class).getDispatch()
                     .getMaxPreAdmissionRetries() + 1;
@@ -2580,6 +2679,7 @@ class ManagedAgentServerIntegrationTest {
                                 .intValue()).isZero();
                     });
             // A genuinely new submission still fails fast while down.
+            // 障害中でもまったく新しい送信には直ちに失敗を返す。
             mvc.perform(post("/api/agent/web-shell/v1/turns/submit")
                             .header(TenantContextFilter.HEADER, tenant)
                             .contentType(MediaType.APPLICATION_JSON)
@@ -2600,6 +2700,9 @@ class ManagedAgentServerIntegrationTest {
         // parked state: the fixture's gate map is shared by the whole
         // context, so a latch a sibling leaked would satisfy hasHeldTurn()
         // with the sweep dead.
+        // Harness が復帰すると、可用性を確認するスイープが保留中の Turn を再び提示する。観測するのは、
+        // このテスト自身の Turn が保留を抜けること。ゲートのマップはコンテキスト全体で共有するため、
+        // 他のテストのラッチが残っていると、スイープが停止していても hasHeldTurn() が真になってしまう。
         await().atMost(Duration.ofSeconds(5)).untilAsserted(() ->
                 assertThat(store.findTurn(tenant, sessionId, turnId)
                         .orElseThrow().status()).isEqualTo("RUNNING"));
@@ -2669,6 +2772,9 @@ class ManagedAgentServerIntegrationTest {
         // 404 just because the Session was deleted in between — and the body
         // serializes the Session as it was last visible, keeping "deleted"
         // out of the closed status enum.
+        // 記録済みの成功は元の本体とともに再生する。その間に Session が削除されたことだけを理由に 404
+        // にしてはいけない。本体は最後に参照できた時点の Session をシリアライズし、許可値を限定した状態
+        // 列挙に deleted を加えない。
         lifecycle(patch("/v1/agents/sessions/{id}", sessionId)
                 .contentType(MediaType.APPLICATION_JSON)
                 .content("{\"title\":\"before delete\"}"), tenant,
@@ -2687,6 +2793,8 @@ class ManagedAgentServerIntegrationTest {
         // Driven through the real DispatcherServlet so the @ExceptionHandler
         // mappings are exercised reflectively — a deleted or mistyped
         // annotation would fall through to the 500 catch-all here.
+        // 実際の DispatcherServlet を通して @ExceptionHandler のマッピングをリフレクション経由で検証
+        // する。アノテーションを消したり書き間違えたりすると、ここで汎用の 500 処理に落ちる。
         mvc.perform(post("/v1/agents/sessions/{id}", "session-405")
                         .header(TenantContextFilter.HEADER, "tenant-405"))
                 .andExpect(status().isMethodNotAllowed())
@@ -2696,6 +2804,8 @@ class ManagedAgentServerIntegrationTest {
         // Without the required Idempotency-Key header the request fails
         // binding before the body is read: the parameter advice answers 400
         // invalid_request.
+        // 必須の Idempotency-Key ヘッダーがなければ、本体の読み取り前にリクエストのバインドが失敗し、
+        // パラメーター用の例外処理が 400 invalid_request を返す。
         mvc.perform(post("/v1/agents/sessions").principal(tenantActor("tenant-415"))
                         .header(TenantContextFilter.HEADER, "tenant-415")
                         .contentType(MediaType.TEXT_PLAIN)
@@ -2705,6 +2815,9 @@ class ManagedAgentServerIntegrationTest {
         // With the header present, dispatch reaches the body read and the
         // text/plain payload raises HttpMediaTypeNotSupportedException: the
         // dedicated handler answers 415, never the 500 catch-all.
+        // ヘッダーがあればディスパッチは本体の読み取りに進み、text/plain のペイロードに対して
+        // HttpMediaTypeNotSupportedException が発生する。専用ハンドラーが 415 を返し、汎用の 500
+        // 処理には落ちない。
         mvc.perform(post("/v1/agents/sessions").principal(tenantActor("tenant-415"))
                         .header(TenantContextFilter.HEADER, "tenant-415")
                         .header("Idempotency-Key", "media-415")
@@ -2789,6 +2902,9 @@ class ManagedAgentServerIntegrationTest {
         // re-reads the Session before responding, so a create replay after
         // delete answers 404 — the shared replay header scopes its
         // last-visible promise to those two routes.
+        // 改名とアーカイブ解除の再生とは異なり、作成ルートは応答前に Session を読み直す。
+        // そのため削除後の作成の再生は 404 になる。共通の再生ヘッダーが最後に参照できた状態を保証するの
+        // は改名・アーカイブ解除の 2 ルートに限られる。
         mvc.perform(post("/v1/agents/sessions").principal(tenantActor(tenant))
                         .header(TenantContextFilter.HEADER, tenant)
                         .header("Idempotency-Key", "replay-create")
@@ -2830,6 +2946,8 @@ class ManagedAgentServerIntegrationTest {
         // route re-reads the Session and answers 404, while the WebShell
         // route answers the recorded 202 admission carrying the tombstoned
         // sessionId.
+        // 作成操作の再生時の契約はインターフェースごとに異なる。公開ルートは Session を読み直して 404
+        // を返し、WebShell ルートは削除記録にある sessionId を含む当初の受け入れ応答 202 を返す。
         mvc.perform(post("/api/agent/web-shell/v1/sessions/create").principal(tenantActor(tenant))
                         .header(TenantContextFilter.HEADER, tenant)
                         .contentType(MediaType.APPLICATION_JSON)
@@ -2854,6 +2972,8 @@ class ManagedAgentServerIntegrationTest {
         // 128 astral characters are exactly 256 UTF-16 code units — the
         // boundary where the schema's code-point count and the server's
         // unit count still agree.
+        // 補助平面の文字 128 個はちょうど UTF-16 の 256 コード単位であり、スキーマのコードポイント数と
+        // サーバーのコード単位数による判定がともに許す境界である。
         String boundary = "\uD83D\uDE00".repeat(128);
         assertThat(boundary.codePointCount(0, boundary.length()))
                 .isEqualTo(128);
@@ -2868,6 +2988,8 @@ class ManagedAgentServerIntegrationTest {
         // 129 astral characters stay inside the schema's maxLength (129
         // code points) but occupy 258 units, so the server refuses them —
         // and the schema's description names the unit the server counts.
+        // 補助平面の文字 129 個はスキーマの maxLength 内（129 コードポイント）だが、UTF-16 では 258
+        // コード単位になり、サーバーが拒否する。スキーマの説明にはサーバーが数える単位を明記する。
         String overJson = "\\ud83d\\ude00".repeat(129);
         String over = objectMapper.readTree("{\"title\":\"" + overJson
                 + "\"}").get("title").asText();
@@ -2886,6 +3008,8 @@ class ManagedAgentServerIntegrationTest {
         assertThat(title.get("description").asText()).contains("UTF-16");
         // The one create route carrying a title publishes the same bound:
         // the contract must not advertise a request the server rejects.
+        // タイトルを受け取る唯一の作成ルートも同じ上限を公開し、サーバーが拒否するリクエストを契約で許可
+        // しない。
         JsonNode webShellTitle = OpenApiContract.load()
                 .node("/components/schemas/WebShellCreateRequest/properties"
                         + "/title");
@@ -2907,6 +3031,8 @@ class ManagedAgentServerIntegrationTest {
         String tenant = UUID.randomUUID().toString();
         // 256 — the Harness client's own cap, so every accepted title stays
         // writable through every path end to end.
+        // 上限の 256 は Harness クライアント自身の上限でもあり、受け入れたタイトルはどの経路を通っても
+        // 最後まで書き込める。
         String fullTitle = "t".repeat(256);
         String sessionId = objectMapper.readTree(mvc.perform(
                         post("/v1/agents/sessions").principal(tenantActor(tenant))
@@ -2942,6 +3068,8 @@ class ManagedAgentServerIntegrationTest {
                 .andExpect(jsonPath("$.error.code").value("invalid_title"));
         // A JSON-escaped newline parses to a raw control character in the
         // value; the policy (not the JSON parser) must answer.
+        // JSON でエスケープされた改行は値の中で実際の制御文字になる。この拒否を返すのは JSON
+        // パーサーではなくポリシーである。
         lifecycle(patch("/v1/agents/sessions/{id}", sessionId)
                 .contentType(MediaType.APPLICATION_JSON)
                 .content("{\"title\":\"bad\\ntitle\"}"), tenant,
@@ -2958,6 +3086,8 @@ class ManagedAgentServerIntegrationTest {
                 .andExpect(jsonPath("$.error.code").value("invalid_title"));
         // Blank is the rename policy's own arm: the specific invalid_title
         // code, never the catch-all a null title would fall into.
+        // 空白だけの値は改名ポリシー固有の分岐で拒否し、専用の invalid_title を返す。null タイトルが入る
+        // 汎用エラーにはしない。
         lifecycle(patch("/v1/agents/sessions/{id}", sessionId)
                 .contentType(MediaType.APPLICATION_JSON)
                 .content("{\"title\":\"\"}"), tenant, "title-blank")
@@ -2970,6 +3100,7 @@ class ManagedAgentServerIntegrationTest {
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.error.code").value("invalid_title"));
         // On create a blank title normalizes to absent, never stored.
+        // 作成時は空白だけのタイトルを未指定として正規化し、保存しない。
         mvc.perform(post("/v1/agents/sessions").principal(tenantActor(tenant))
                         .header(TenantContextFilter.HEADER, tenant)
                         .header("Idempotency-Key", "title-create-blank")
@@ -3002,6 +3133,8 @@ class ManagedAgentServerIntegrationTest {
         try {
             // "running" and "active" both carry ASCII I; the Turkish fold
             // would corrupt them into dotless-ı protocol tokens.
+            // running と active にはどちらも ASCII の I が含まれる。トルコ語ロケールの大文字小文字変換を
+            // 適用すると、点のない ı を含む不正なプロトコルトークンになる。
             mvc.perform(get("/v1/agents/sessions/{id}/turns", sessionId)
                             .header(TenantContextFilter.HEADER, tenant))
                     .andExpect(status().isOk())
@@ -3046,6 +3179,8 @@ class ManagedAgentServerIntegrationTest {
         try {
             // The Turkish fold turns "ACTIVE" into "actıve"; protocol
             // tokens must stay ASCII-folded.
+            // トルコ語ロケールでは ACTIVE は actıve に変換される。プロトコルトークンには ASCII
+            // の大文字小文字変換を適用する必要がある。
             mvc.perform(get("/v1/agents/sessions/{id}", sessionId)
                             .header(TenantContextFilter.HEADER, tenant))
                     .andExpect(status().isOk())
@@ -3097,6 +3232,8 @@ class ManagedAgentServerIntegrationTest {
 
         // 5 × 1M chars passes the per-block caps yet must fail the
         // aggregate budget; 4 × 1M remains admitted.
+        // 100 万文字を 5 ブロックに分ければブロック単位の上限は通るが、合計上限で拒否されなければなら
+        // ない。100 万文字の 4 ブロックは受け入れる。
         mvc.perform(post("/api/agent/web-shell/v1/turns/submit")
                         .header(TenantContextFilter.HEADER, tenant)
                         .contentType(MediaType.APPLICATION_JSON)
@@ -3118,6 +3255,9 @@ class ManagedAgentServerIntegrationTest {
         // passes null), so anything a client sends here is accepted and
         // ignored — neither validated and dropped, nor persisted: a
         // metadata title does not become the Session's title.
+        // WebShell のハンドラーはメタデータを一切転送しない。コントローラーが null を渡すため、
+        // クライアントがここに送った内容は受け入れたうえで無視する。検証して除去することも永続化すること
+        // もなく、メタデータのタイトルは Session のタイトルにならない。
         MvcResult created = mvc.perform(
                 post("/api/agent/web-shell/v1/sessions/create").principal(tenantActor(tenant))
                         .header(TenantContextFilter.HEADER, tenant)
@@ -3146,6 +3286,10 @@ class ManagedAgentServerIntegrationTest {
         // the request fails later, on the unknown Session lookup. The body
         // is otherwise exactly what the published WebShellSubmitRequest
         // schema allows — ManagedAgentApiContractTest pins that shape.
+        // 送信ハンドラーでも同様に受け入れ範囲を広げる。clientId 以外を含むメタデータを、削除済みの検証
+        // 処理で拒否してはいけない。このリクエストはその後、未知の Session の検索で失敗する。
+        // 本体のその他の形は公開中の WebShellSubmitRequest スキーマどおりで、
+        // ManagedAgentApiContractTest がこれを確認する。
         mvc.perform(post("/api/agent/web-shell/v1/turns/submit")
                         .header(TenantContextFilter.HEADER, tenant)
                         .contentType(MediaType.APPLICATION_JSON)
@@ -3167,14 +3311,21 @@ class ManagedAgentServerIntegrationTest {
         // Hosted Harness's 64 KiB durable-record limit is accepted and
         // persisted, then fails the Turn when the Harness refuses it
         // (413 -> hosted_harness_rejected).
+        // 合計 400 万という上限は受け入れ時の制約だけである。シリアライズ後のプロンプトまたは Session
+        // ストアの永続レコードが Hosted Harness の 64 KiB 上限を超えるコマンドも、受け入れて永続化する。
+        // その後に Harness が拒否し（413 → hosted_harness_rejected）、Turn が失敗する。
         String tenant = UUID.randomUUID().toString();
         // Prompt arm: the serialized prompt itself is over the limit.
+        // プロンプト側のケース。シリアライズしたプロンプト自体が上限を超えている。
         assertHarnessRejectsOversizedCommand(tenant, "prompt",
                 "x".repeat(100_000));
         // Record arm: the serialized prompt stays under the limit (the
         // single-block wrapper adds 27 bytes), but the durable record's
         // envelope pushes it over, so the Turn still fails. A fake
         // checking only the serialized prompt admits this command.
+        // レコード側のケース。単一ブロックのラッパーが 27 バイト増やしてもシリアライズ済みプロンプトは
+        // 上限内だが、永続レコードの外枠を加えると超過して Turn が失敗する。プロンプトだけをチェックする
+        // 疑似実装ならこのコマンドを通してしまう。
         assertHarnessRejectsOversizedCommand(tenant, "record",
                 "x".repeat(ManagedSessionStoreModels.MAX_INLINE_RESOURCE_BYTES
                         - 100));
@@ -3291,7 +3442,7 @@ class ManagedAgentServerIntegrationTest {
                 tenantRecoveries = new ConcurrentHashMap<>();
         private final Map<String, Queue<RuntimeException>> recoverFailures =
                 new ConcurrentHashMap<>();
-        /** H6b: the automation funnel this fixture answers for. */
+        /** H6b: the automation funnel this fixture answers for. （H6b。このフィクスチャーが応答を返す自動処理経路。） */
         final AutomationHarnessFake automations;
 
         FixtureHarness(JdbcTemplate jdbc) {
@@ -3320,11 +3471,15 @@ class ManagedAgentServerIntegrationTest {
             sessions.add(sessionId);
             // Keyed by tenant: a shared-scope fixture consumes its own arm;
             // another test's background claim can never steal it.
+            // テナントをキーにし、スコープを共有するフィクスチャーは自分用に用意した分岐を消費する。
+            // 別テストのバックグラウンド処理に取られることはない。
             return new Attachment(BOOT_ID,
                     tenantRecoveries.remove(tenantId));
         }
 
-        /** Queues failures recoverManagedRuntime throws, one per call. */
+        /** Queues failures recoverManagedRuntime throws, one per call.
+         * recoverManagedRuntime が呼び出しごとに一つずつ投げる失敗をキューに入れる。
+         */
         void failRecoveries(String sessionId, RuntimeException... failures) {
             recoverFailures.put(sessionId,
                     new ConcurrentLinkedQueue<>(List.of(failures)));
@@ -3354,6 +3509,11 @@ class ManagedAgentServerIntegrationTest {
             // the joined block texts in the envelope the real record()
             // adds; the fields the fake cannot know (uuid, parentUuid,
             // timestamp, cwd) take fixed-size stand-ins.
+            // 実際の Hosted Harness は、シリアライズ済みのプロンプトまたは対応する Session ストアの永続
+            // レコードのどちらかがインラインの上限を超えると 413 で拒否する。受け入れと配送で結果が異なる
+            // ことを観測できるよう両条件を再現する。レコード側は結合したブロックのテキストを実際の
+            // record() と同じ外枠に包み、疑似実装が知り得ない uuid、parentUuid、timestamp、cwd
+            // には固定サイズの代替値を使う。
             var mapper = new ObjectMapper();
             String text = input.stream()
                     .map(block -> String.valueOf(block.get("text")))
@@ -3375,6 +3535,9 @@ class ManagedAgentServerIntegrationTest {
                 // fired: the record arm only discriminates while the
                 // prompt stays under the limit, and nothing else would
                 // notice the prompt arm shadowing it.
+                // 実際の Harness と同じく、シリアライズ済みプロンプト、永続レコードの順に確認し、
+                // どちらが拒否したかを記録する。レコード上限の検査が意味を持つのはプロンプトが上限内の場合
+                // だけで、プロンプトの判定がこれを隠しても他の検査では気付けない。
                 boolean promptOversized = mapper.writeValueAsBytes(input)
                         .length
                         > ManagedSessionStoreModels.MAX_INLINE_RESOURCE_BYTES;
@@ -3487,6 +3650,8 @@ class ManagedAgentServerIntegrationTest {
             // An unavailable Harness cannot fence titles, exactly like the
             // real UnavailableHarnessConnector: the synchronous rename still
             // succeeds, but its best-effort journal notification is skipped.
+            // 実際の UnavailableHarnessConnector と同様、利用できない Harness はタイトルの書き込み権限を
+            // 確認できない。同期的な改名は成功するが、ベストエフォートのジャーナル通知は見送る。
             return available;
         }
 
@@ -3559,12 +3724,15 @@ class ManagedAgentServerIntegrationTest {
 
         // Every close fails while the count lasts, as with an unreachable
         // Harness.
+        // Harness に到達できない場合と同様に、指定した回数を消費するまではクローズをすべて失敗させる。
         void failCloses(int count) {
             closeFailures.set(count);
         }
 
         // Closes are answered by another boot, as by a restarted Harness;
         // null restores the boot that attaches Sessions.
+        // 再起動した Harness のように、別の起動インスタンスがクローズに応答する。null を指定すると、
+        // Session に接続する側の起動インスタンスに戻る。
         void answerClosesAs(String bootId) {
             closeAnswer = bootId == null ? BOOT_ID : bootId;
         }

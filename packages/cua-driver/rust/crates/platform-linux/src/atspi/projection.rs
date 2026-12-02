@@ -55,6 +55,8 @@ fn context(node: &AtspiNode) -> bool {
 }
 
 /// Project presentation only: native actionable indices and identities never change.
+///
+/// 表示だけを絞り込む。ネイティブの操作用インデックスや要素の識別情報は維持する。
 pub(crate) fn compact(nodes: Vec<AtspiNode>) -> Vec<AtspiNode> {
     let mut ends = vec![nodes.len(); nodes.len()];
     let mut ancestry: Vec<usize> = Vec::new();

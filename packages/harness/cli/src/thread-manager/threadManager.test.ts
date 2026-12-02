@@ -332,6 +332,7 @@ describe('open：装配即建会话', () => {
       const service = h.factory.mock.calls[0]![0].settingsService as SettingsService;
       expect(service.peekUserSettingsSource()?.path).toBe(Storage.getGlobalSettingsPath());
       // Exercise the real resolver used by ThreadSession, not only its factory stub.
+      // ファクトリーのスタブに加えて、ThreadSession が実際に使うリゾルバーも検証する。
       const resolved = service.resolve({
         projectPath: '/proj',
         sources: [],

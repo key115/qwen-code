@@ -16,6 +16,9 @@ unsafe fn read(element: AXUIElementRef, name: &str) -> (AXError, Option<CFType>)
 // AppKit's Help search can retain an empty, roleless decoration. It is already
 // omitted from the rendered tree; do not let it invalidate every real token.
 // Any missing proof leaves the ordinary incomplete-capture path in control.
+// AppKit のヘルプ検索は、ロールのない空の装飾要素を保持する場合がある。
+// 表示ツリーではもともと省く要素なので、それが原因で実際のトークンをすべて無効に
+// しない。必要な条件を確認できなければ、従来どおり取得不完全として扱う。
 pub(super) unsafe fn is_empty_search_field_leaf(element: AXUIElementRef) -> bool {
     let (status, role) = read(element, "AXRole");
     if status != kAXErrorNoValue || role.is_some() {

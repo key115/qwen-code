@@ -12,6 +12,9 @@
  * index moves outside the visible window. Used by ManagePlugins and
  * BrowseMarketplace for smooth list scrolling.
  */
+// 連続スクロールでページを切り替えるフック。
+// 選択した項目が表示領域を外れるとスクロール位置を自動で調整する。
+// ManagePlugins と BrowseMarketplace が一覧を滑らかにスクロールするために使う。
 
 import { useCallback, useMemo, useRef } from 'react';
 
@@ -29,17 +32,22 @@ export interface UsePaginationResult<T> {
   needsPagination: boolean;
   pageSize: number;
   /** Slice the full item array to the currently visible window. */
+  // 項目配列から現在の表示領域に対応する部分を取り出す。
   getVisibleItems: (items: T[]) => T[];
   /** Convert a visible-window index to the actual array index. */
+  // 表示領域内の位置を、配列全体でのインデックスに変換する。
   toActualIndex: (visibleIndex: number) => number;
   /** Whether the given actual index is currently visible. */
+  // 指定した配列上のインデックスが現在見えているかどうか。
   isVisible: (actualIndex: number) => boolean;
   /** Clamp and apply a new selection index. */
+  // 新しい選択位置を範囲内に収めて適用する。
   handleSelectionChange: (
     newIndex: number,
     setSelectedIndex: (index: number) => void,
   ) => void;
   /** Scroll position info for rendering scroll indicators. */
+  // スクロール可能な方向の印を描画するための現在位置の情報。
   scrollPosition: {
     current: number;
     total: number;
@@ -57,18 +65,21 @@ export function usePagination<T>({
   const scrollOffsetRef = useRef(0);
 
   // Compute scroll offset to keep selectedIndex visible
+  // selectedIndex が見えるようにスクロール位置を求める。
   const scrollOffset = useMemo(() => {
     if (!needsPagination) return 0;
 
     const prevOffset = scrollOffsetRef.current;
 
     // Selected above visible window → scroll up
+    // 選択項目が表示領域より上なら上にスクロールする。
     if (selectedIndex < prevOffset) {
       scrollOffsetRef.current = selectedIndex;
       return selectedIndex;
     }
 
     // Selected below visible window → scroll down
+    // 選択項目が表示領域より下なら下にスクロールする。
     if (selectedIndex >= prevOffset + maxVisible) {
       const newOffset = selectedIndex - maxVisible + 1;
       scrollOffsetRef.current = newOffset;
@@ -76,6 +87,7 @@ export function usePagination<T>({
     }
 
     // Within window — keep current offset, but clamp to valid range
+    // 選択項目が表示範囲内なら現在の位置を維持し、有効な範囲内に収める。
     const maxOffset = Math.max(0, totalItems - maxVisible);
     const clamped = Math.min(prevOffset, maxOffset);
     scrollOffsetRef.current = clamped;

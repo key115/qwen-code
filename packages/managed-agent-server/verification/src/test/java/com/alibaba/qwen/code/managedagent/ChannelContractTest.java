@@ -18,6 +18,12 @@ import static org.assertj.core.api.Assertions.assertThat;
  * merge that discarded them stayed green. This gate refuses that regression
  * directly, and since H5b/H5c pins the three resources as partial: served,
  * with their H5-owned shapes, by the channel controller.
+ *
+ * まず Stage H5 のチャネル契約そのものが OpenAPI リソースに存在する必要がある。
+ * ルートの検査が証明するのは、マッピング済みのルートが計画段階の扱いでないことだけだった。
+ * チャネル定義の存在は検査されず、それを消したマージも通過していた。この検査でその回帰を直接検出
+ * する。H5b/H5c 以降、三つのリソースは partial とし、H5 で定めた形式でチャネルコントローラーが
+ * 提供していることを確認する。
  */
 class ChannelContractTest {
     private static final JsonNode CONTRACT = loadSpec();

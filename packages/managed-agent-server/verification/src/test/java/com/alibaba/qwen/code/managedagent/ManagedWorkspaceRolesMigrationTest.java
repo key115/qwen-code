@@ -58,6 +58,8 @@ class ManagedWorkspaceRolesMigrationTest {
                 .isInstanceOf(DataIntegrityViolationException.class);
         // role carries no default: an INSERT omitting it must fail loudly,
         // as omitting a boolean did under the old NOT NULL columns.
+        // role にデフォルト値はない。以前の NOT NULL の真偽値列を省略した場合と同じく、role を省いた
+        // INSERT は明確に失敗する必要がある。
         assertThatThrownBy(() -> jdbc.update("INSERT INTO"
                 + " ma_workspace_access (tenant_id, workspace_id,"
                 + " actor_id) VALUES ('tenant', 'workspace', ?)",
@@ -66,6 +68,8 @@ class ManagedWorkspaceRolesMigrationTest {
         // PAD SPACE comparisons accept a padded value into an IN-list
         // CHECK; the length-guarded CHECK stores only byte-exact enum
         // names.
+        // PAD SPACE の比較では IN リストの CHECK が末尾空白付きの値も認める。長さも検査する CHECK
+        // により、バイト単位で正確に一致する列挙名だけを保存できる。
         assertThatThrownBy(() -> jdbc.update("INSERT INTO"
                 + " ma_workspace_access (tenant_id, workspace_id,"
                 + " actor_id, role) VALUES ('tenant', 'workspace', ?,"
@@ -76,6 +80,8 @@ class ManagedWorkspaceRolesMigrationTest {
         // A creation written after V53 keeps owner = creator on the store
         // path too; the two columns now only diverge through the handover
         // command that a later slice adds.
+        // V53 以降に作成したものはストア経由でも owner と creator が等しい。両列が異なり得るのは、
+        // 後の段階で追加する引き継ぎコマンドを通した場合だけである。
         jdbc.update("INSERT INTO ma_workspace_access (tenant_id,"
                 + " workspace_id, actor_id, role) VALUES ('tenant',"
                 + " 'workspace', ?, 'OPERATOR')", CREATOR);

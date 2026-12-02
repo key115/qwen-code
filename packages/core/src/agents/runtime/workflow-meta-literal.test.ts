@@ -10,7 +10,7 @@ import {
   WorkflowMetaSyntaxError,
 } from './workflow-meta-literal.js';
 
-/** Strip null prototypes so `toEqual` compares against plain object literals. */
+/** Strip null prototypes so `toEqual` compares against plain object literals. （null プロトタイプを外し、toEqual で通常のオブジェクトリテラルと比較できるようにします。） */
 function plain(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(plain);
   if (value && typeof value === 'object') {
@@ -21,12 +21,12 @@ function plain(value: unknown): unknown {
   return value;
 }
 
-/** The parse of every `{ name: 'w', description: 'd' ... }` source. */
+/** The parse of every `{ name: 'w', description: 'd' ... }` source. （{ name: 'w', description: 'd' ... } 形式の各ソースを解析した結果です。） */
 const minimal = { name: 'w', description: 'd' };
 const parsed = (src: string) => plain(parseWorkflowMetaLiteral(src));
 const nameOf = (src: string) =>
   (parseWorkflowMetaLiteral(src) as { name: string }).name;
-/** A meta with the required fields plus `rest` members. */
+/** A meta with the required fields plus `rest` members. （必須フィールドに加えて rest のメンバーを持つ meta です。） */
 const withExtra = (rest: string) => `{ name: 'x', description: 'd', ${rest} }`;
 
 describe('parseWorkflowMetaLiteral', () => {
@@ -111,6 +111,11 @@ describe('parseWorkflowMetaLiteral', () => {
   // The hand-rolled escape handling is the fiddliest part of the parser, so
   // each form is pinned against the equivalent JS string literal rather than
   // against a hand-written expectation.
+  //
+  // 日本語
+  // 独自実装したエスケープ処理は構文解析で特に間違えやすいため、
+  // 各表記について手書きの期待値を用意せず、
+  // 同じ意味の JavaScript 文字列リテラルの値と比較します。
   describe('string escapes', () => {
     it.each([
       ['\\n', '\n'],
@@ -206,6 +211,10 @@ describe('parseWorkflowMetaLiteral', () => {
 
   // Each of these drove at least one review finding while meta was evaluated.
   // They are not "bounded" now — they are unrepresentable.
+  //
+  // 日本語
+  // meta を評価していた頃のレビューで、これらはいずれも指摘のきっかけになりました。
+  // 今は実行に制限をかける必要がありません。構文上記述できないためです。
   describe('everything that would mean "evaluate something"', () => {
     it.each([
       ['an identifier', `{ name: someVar, description: 'd' }`],
@@ -320,6 +329,11 @@ describe('parseWorkflowMetaLiteral', () => {
   // A `__proto__` key in JSON.parse is an own property; in an object literal it
   // would set the prototype. The parser builds null-prototype objects so the
   // key is inert either way.
+  //
+  // 日本語
+  // JSON.parse では __proto__ はオブジェクト自身のプロパティになりますが、
+  // オブジェクトリテラルではプロトタイプを設定します。パーサーで null プロトタイプの
+  // オブジェクトを構築するため、このキーに特別な効果はありません。
   describe('prototype safety', () => {
     it('treats __proto__ as an ordinary own key and does not pollute', () => {
       const value = parseWorkflowMetaLiteral(

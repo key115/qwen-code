@@ -51,6 +51,9 @@ function event(
       // (thoughts a sibling of candidates, total = prompt + candidates +
       // thoughts) is real too — the both-conventions derivation test writes
       // those records raw, where the two formulas actually diverge.
+      // このヘルパーは、total = prompt + candidates で thinking が candidates に含まれる方式を表す。
+      // 一方、思考を独立して数え total = prompt + candidates + thoughts とする実装もある。
+      // 両方式の計算式に差が出るテストでは、その形式の記録を直接書く。
       totalTokenCount: (usage.input ?? 0) + (usage.output ?? 0),
     },
     ...extra,
@@ -83,10 +86,14 @@ describe('cost-ledger — the spend, from the records already on disk', () => {
     // Recording on, no above-floor records yet. Tests that need calls
     // overwrite this; tests for a missing chat file remove it; tests for
     // the empty-window refusal use it as-is.
+    // 記録は有効だが、集計開始以降のレコードはまだない。
+    // 呼び出しを必要とするテストはこれを上書きし、チャットファイル欠落のテストは削除し、集計区間が空の場合のテストはそのまま使う。
     writeFileSync(join(project, 'chats', `${SESSION}.jsonl`), '');
     const plan = join(project, 'plan.json');
     // A real plan, shape-wise: the ledger validates it before trusting its
     // mtime as the billing floor.
+    // 実際の形式に沿った計画。
+    // 台帳は更新時刻を集計開始時刻として信頼する前に形式を検証する。
     writeFileSync(
       plan,
       JSON.stringify({
@@ -96,6 +103,8 @@ describe('cost-ledger — the spend, from the records already on disk', () => {
       }),
     );
     // The review "started" at 10:00; the plan's mtime is the billing floor.
+    // レビューの開始は 10:00 とする。
+    // 計画ファイルの更新時刻が集計の下限である。
     const start = new Date('2026-08-03T10:00:00Z');
     utimesSync(plan, start, start);
     return {
@@ -117,6 +126,8 @@ describe('cost-ledger — the spend, from the records already on disk', () => {
    * main-loop call are refused as an unreadable chat transcript, so every
    * agent-focused fixture writes the main call its agents' launch implies.
    */
+  // 実際のメインループ呼び出しを 1 件記録する。
+  // 集計開始以降にエージェント側の記録しかなければチャット記録が読めない場合として拒否するため、エージェントを使う各テストは、それを起動したメインループ側の呼び出しも書く。
   function writeMainCall(project: string): void {
     writeFileSync(
       chatFile(project),
@@ -130,6 +141,7 @@ describe('cost-ledger — the spend, from the records already on disk', () => {
       chatFile(project),
       [
         // Before the plan: the session's earlier, unrelated conversation.
+        // 計画の作成前に同じセッションで行われた、今回のレビューと関係のない会話。
         event('2026-08-03T09:00:00Z', { input: 500_000, output: 9_000 }),
         event('2026-08-03T10:01:00Z', {
           input: 100_000,
@@ -143,6 +155,7 @@ describe('cost-ledger — the spend, from the records already on disk', () => {
           output: 2_000,
         }),
         // Non-assistant and usage-less lines are not model calls.
+        // アシスタント以外のレコードと使用量のない行はモデル呼び出しに数えない。
         JSON.stringify({ type: 'user', timestamp: '2026-08-03T10:02:00Z' }),
         JSON.stringify({
           type: 'assistant',
@@ -151,6 +164,8 @@ describe('cost-ledger — the spend, from the records already on disk', () => {
         // Nor is a non-assistant record CARRYING usage — a `}{`-glued
         // corruption fragment can leave a stray usageMetadata attached to
         // the wrong half. The type filter, not the usage check, excludes it.
+        // 使用量が付いていてもアシスタント以外のレコードは数えない。
+        // 書き込みの破損でレコードが }{ と連結され、別の側に usageMetadata が付く場合があるため、使用量の有無に加えてレコードの型で除外する。
         JSON.stringify({
           type: 'user',
           timestamp: '2026-08-03T10:04:00Z',
@@ -199,6 +214,8 @@ describe('cost-ledger — the spend, from the records already on disk', () => {
     // The block is archived verbatim, so pin the per-stream values too — not
     // just the totals line — and the seconds→minutes wall conversion, whose
     // only other non-zero fixture asserts the raw field.
+    // 表示ブロックはそのまま保存されるので、合計行だけでなく各ストリームの値と実時間の秒から分への換算も確かめる。
+    // ほかにゼロ以外を使うテストは元のフィールドしか検査しない。
     const text = renderLedger(ledger);
     expect(text).toContain('7 min wall');
     expect(text).toContain('main loop: 2 calls · 210k in · 3k out');
@@ -213,6 +230,8 @@ describe('cost-ledger — the spend, from the records already on disk', () => {
         // The disjoint convention: thoughts a sibling of candidates, so
         // total = prompt + candidates + thoughts. Output must be
         // total − prompt = 500 — bare candidates would drop the thinking.
+        // 思考を候補と別に数える方式では total = prompt + candidates + thoughts となる。
+        // 出力は total − prompt = 500 で、candidates だけでは思考分が抜ける。
         JSON.stringify({
           type: 'assistant',
           timestamp: '2026-08-03T10:01:00Z',
@@ -225,6 +244,8 @@ describe('cost-ledger — the spend, from the records already on disk', () => {
         }),
         // No total reported at all: candidates is the only number there is,
         // and the subset convention keeps it correct.
+        // 合計値が報告されない場合、使えるのは candidates だけ。
+        // 思考がその一部である方式ではこれで正しい。
         JSON.stringify({
           type: 'assistant',
           timestamp: '2026-08-03T10:02:00Z',
@@ -237,6 +258,7 @@ describe('cost-ledger — the spend, from the records already on disk', () => {
     );
     const ledger = computeLedger(plan, env);
     // 500 (total − prompt) + 400 (candidates fallback).
+    // 500（total − prompt）と 400（代わりに candidates を使う場合）の合計。
     expect(ledger.main?.outputTokens).toBe(900);
     expect(ledger.main?.thoughtsTokens).toBe(100);
   });
@@ -254,6 +276,9 @@ describe('cost-ledger — the spend, from the records already on disk', () => {
         // A broken OpenAI-compat proxy: the agent path records provider
         // usage uncoerced, so negative counts reach the ledger. Summed, they
         // would render >100% cached shares and negative rows in the archive.
+        // OpenAI 互換プロキシの異常な値を扱う。
+        // エージェント側はプロバイダーの使用量を補正せず記録するので負数も台帳に届く。
+        // 単純に足すと、保存した結果でキャッシュ率が 100% を超えたり、負の値を持つ行が生じたりする。
         JSON.stringify({
           type: 'assistant',
           timestamp: '2026-08-03T10:02:00Z',
@@ -267,6 +292,9 @@ describe('cost-ledger — the spend, from the records already on disk', () => {
         // Positive but INVERTED: cached above prompt passes the ≥ 0 check
         // and would render a 500% share. It is clamped to its own prompt,
         // so the rendered share and the archived JSON both stay ≤ 100%.
+        // 正数同士でも大小が逆の場合。
+        // cached が prompt を超えていても非負の検査は通り、そのままだと 500% と表示される。
+        // その呼び出しの prompt を上限として、表示と保存 JSON の両方で 100% 以下にする。
         JSON.stringify({
           type: 'assistant',
           timestamp: '2026-08-03T10:03:00Z',
@@ -280,6 +308,8 @@ describe('cost-ledger — the spend, from the records already on disk', () => {
         // Mixed-sign: prompt negative, total positive. Deriving output as
         // total − coerced-prompt would bill the call's whole total as
         // output; it falls back to candidates instead.
+        // prompt は負、total は正という符号の混在。
+        // 補正後の prompt を total から引くと呼び出し全体を出力として計上してしまうので、代わりに candidates を使う。
         JSON.stringify({
           type: 'assistant',
           timestamp: '2026-08-03T10:04:00Z',
@@ -298,9 +328,11 @@ describe('cost-ledger — the spend, from the records already on disk', () => {
     // 500 + 0 + min(5_000, 100) + 0.
     expect(ledger.totals.cachedTokens).toBe(600);
     // 100 + 0 + (150 − 100) + 100 (candidates fallback).
+    // 100 + 0 + (150 − 100) に、candidates の代替値 100 を加える。
     expect(ledger.totals.outputTokens).toBe(250);
     // The clamp keeps the archived share sane: 600 / 1_100 → 55%, never
     // the 500% the raw counts would render.
+    // 上限を適用すると、保存時のキャッシュ率は 600 / 1,100 で 55% となり、元の値のまま計算した 500% にはならない。
     expect(renderLedger(ledger)).toContain('(55% cached)');
   });
 
@@ -320,6 +352,8 @@ describe('cost-ledger — the spend, from the records already on disk', () => {
     expect(text).toContain('1.2M input (50% cached)');
     // Thinking is a subset of output: the total reports output once, with the
     // thinking inside it — never output + thinking.
+    // 思考トークンは出力の一部。
+    // 合計には思考を含む出力を 1 回だけ計上し、思考の分をさらに足さない。
     expect(text).toContain('10k output (5k thinking)');
     expect(text).toContain('main loop: 1 call · 1.2M in · 10k out');
   });
@@ -331,6 +365,9 @@ describe('cost-ledger — the spend, from the records already on disk', () => {
     // above-floor main-loop record — the plan itself is a main-loop write.
     // A zero window is therefore the degraded-recorder fact, with or
     // without agents — never a cheaper "empty review".
+    // レコーダーはチャットファイルを先に作り、最初の追記に失敗すると以降の記録を失う。
+    // 一方、進行中のレビューでは計画自体をメインループが書くので、期間内に少なくとも 1 件のメインループ記録がある。
+    // したがって期間内が空なら、エージェントの有無を問わず記録障害であり、費用の安い「空のレビュー」とは扱わない。
     expect(() => computeLedger(plan, env)).toThrow(
       /no main-loop usage records at or after the plan/,
     );
@@ -355,6 +392,8 @@ describe('cost-ledger — the spend, from the records already on disk', () => {
     // The mtime alone defines the billing window; a wrong-but-existing file
     // (the findings JSON, the report) must say so, not silently move the
     // floor.
+    // 集計区間は更新時刻だけで決まる。
+    // 指摘 JSON やレポートなど、存在する別のファイルを渡したときはそれを知らせ、開始時刻を黙って変えない。
     const notPlan = join(project, 'findings.json');
     writeFileSync(notPlan, '{}');
     expect(() => computeLedger(notPlan, env)).toThrow(
@@ -366,6 +405,8 @@ describe('cost-ledger — the spend, from the records already on disk', () => {
     );
     // Each validated field independently: a fixture per condition, each
     // satisfying the other, so relaxing either one alone turns a test red.
+    // 検証する各フィールドに専用のフィクスチャを用意し、もう一方の条件は満たすようにする。
+    // これでどちらか片方の条件を緩めただけでもテストに失敗する。
     writeFileSync(notPlan, JSON.stringify({ chunks: [{ id: 1 }] }));
     expect(() => computeLedger(notPlan, env)).toThrow(
       /not a review plan report/,
@@ -381,6 +422,8 @@ describe('cost-ledger — the spend, from the records already on disk', () => {
     // fetch-pr writes diffPathAbsolute: null with chunks: [] on two real
     // paths (unresolvable merge base, the tiling fallback). That file IS the
     // Step 1 plan report, and the ledger needs only its mtime.
+    // 共通祖先を特定できない場合と差分の範囲分割を断念した場合、fetch-pr は実際に diffPathAbsolute: null と chunks: [] を書く。
+    // このファイルもステップ 1 の計画レポートであり、台帳が使うのは更新時刻だけである。
     writeFileSync(
       plan,
       JSON.stringify({ diffPathAbsolute: null, diffLines: 0, chunks: [] }),
@@ -397,6 +440,8 @@ describe('cost-ledger — the spend, from the records already on disk', () => {
     // recording off). The plan proves the main loop made calls, so the
     // agents-only sum is not the review's cost — say the ledger is
     // unavailable instead of printing it as the total.
+    // エージェントの記録はあるが、チャット記録が無効でファイル自体が存在しない場合。
+    // 計画があることからメインループの呼び出しもあったと分かるため、エージェント分の合計をレビュー総額として表示せず、台帳を算出できないと知らせる。
     rmSync(chatFile(project));
     writeFileSync(
       join(project, 'subagents', SESSION, 'agent-role-1.jsonl'),
@@ -416,6 +461,8 @@ describe('cost-ledger — the spend, from the records already on disk', () => {
     // it permanently, leaving the file present with zero records while
     // agents run. That must not slip past the missing-file refusal and
     // present agents-only totals as the review's whole cost.
+    // レコーダーがファイルだけ先に作り、最初の追記に失敗すると、エージェントが走っていてもチャットファイルは 0 件のままになる。
+    // ファイルが存在するというだけで検査を通過し、エージェント分だけを全使用量として表示してはならない。
     writeFileSync(
       join(project, 'subagents', SESSION, 'agent-role-1.jsonl'),
       [
@@ -428,6 +475,8 @@ describe('cost-ledger — the spend, from the records already on disk', () => {
     );
     // Same refusal when every main-loop record predates the plan: an
     // above-floor agent with no above-floor main call is the same state.
+    // すべてのメインループ記録が計画より古い場合も同じ扱い。
+    // 期間内にエージェント側しかない状態に変わりはない。
     writeFileSync(
       chatFile(project),
       event('2026-08-03T09:00:00Z', { input: 1_000, output: 100 }),
@@ -442,6 +491,8 @@ describe('cost-ledger — the spend, from the records already on disk', () => {
     writeMainCall(project);
     // EISDIR on read: a listed transcript that cannot be opened. One corrupt
     // agent record must cost that agent's row, never the ledger.
+    // 一覧にはあるものの、開くと EISDIR になる記録。
+    // 1 エージェントの記録が壊れても、その行だけを外し、台帳全体は取得できるようにする。
     mkdirSync(join(project, 'subagents', SESSION, 'agent-bad.jsonl'));
     writeFileSync(
       join(project, 'subagents', SESSION, 'agent-role-ok.jsonl'),
@@ -471,6 +522,9 @@ describe('cost-ledger — the spend, from the records already on disk', () => {
     // `.jsonl.stream`. Both readers of this dir share one filter
     // (listAgentTranscriptFiles); admitted here, the meta's `agentId` would
     // surface as a phantom row and break (×N) folding.
+    // Harness は agent-transcript.ts で各エージェントの記録の隣に、agentId を持つ .meta.json と一時的な .jsonl.stream を作る。
+    // このディレクトリを読む 2 箇所は listAgentTranscriptFiles の同じフィルターを使う。
+    // メタデータまで受理すると agentId が架空の行となり、再起動の集約（×N）が壊れる。
     writeFileSync(
       join(project, 'subagents', SESSION, 'agent-role-1.meta.json'),
       JSON.stringify({
@@ -496,7 +550,7 @@ describe('cost-ledger — the spend, from the records already on disk', () => {
   it('surfaces a fault reading the chat file, not a zero ledger', () => {
     const { plan, env, project } = fixture();
     rmSync(chatFile(project), { recursive: true, force: true });
-    mkdirSync(chatFile(project)); // EISDIR where the file should be
+    mkdirSync(chatFile(project)); // EISDIR where the file should be（ファイルがあるはずの場所で EISDIR が返る。）
     expect(() => computeLedger(plan, env)).toThrow(
       /could not read the chat transcript/,
     );
@@ -513,6 +567,8 @@ describe('cost-ledger — the spend, from the records already on disk', () => {
       force: true,
     });
     // ENOTDIR where the directory should be: not ENOENT, so not "no agents".
+    // ディレクトリがあるはずの場所で ENOTDIR が返る。
+    // ENOENT ではないので「エージェントなし」と扱わない。
     writeFileSync(join(project, 'subagents', SESSION), 'in the way');
     expect(() => computeLedger(plan, env)).toThrow(
       /could not list the subagent transcripts/,
@@ -526,6 +582,8 @@ describe('cost-ledger — the spend, from the records already on disk', () => {
       [
         // Lexically "…:00.500Z" < "…:00Z" ('.' < 'Z'), but it is the later
         // instant. String comparison would swap first and last.
+        // 辞書順ではピリオドが Z より先なので「…:00.500Z」は「…:00Z」より前だが、実時刻では後である。
+        // 文字列として比較すると最初と最後が逆転する。
         event('2026-08-03T10:01:00Z', { input: 1_000, output: 100 }),
         event('2026-08-03T10:01:00.500Z', { input: 1_000, output: 100 }),
       ].join('\n'),
@@ -565,6 +623,8 @@ describe('cost-ledger — the spend, from the records already on disk', () => {
     );
     // 45_600 → "46k" (the docstring's own example, not "45k"), and
     // 5_700 / 45_600 = 12.5% → "13% cached".
+    // 45,600 は元の説明にあるとおり 46k に丸め、45k には切り捨てない。
+    // 5,700 / 45,600 = 12.5% は「13% cached」と表示する。
     expect(renderLedger(computeLedger(plan, env))).toContain(
       '46k input (13% cached)',
     );
@@ -576,6 +636,8 @@ describe('cost-ledger — the spend, from the records already on disk', () => {
     const b = event('2026-08-03T10:02:00Z', { input: 2_000, output: 200 });
     // No newline between them: the documented corruption shape of these
     // incrementally flushed files. A bare JSON.parse drops both records.
+    // 増分書き込みの中断で記録間の改行がない、既知の破損形式。
+    // 単純に JSON.parse すると両方のレコードを失う。
     writeFileSync(chatFile(project), `${a}${b}\n`);
     const ledger = computeLedger(plan, env);
     expect(ledger.totals.calls).toBe(2);
@@ -589,6 +651,8 @@ describe('cost-ledger — the spend, from the records already on disk', () => {
       [
         // JSON.parse('null') succeeds, so the parse guard alone would not
         // catch it; "usageMetadata": null passes an === undefined guard.
+        // JSON.parse('null') は成功するため、解析失敗の検査だけでは検出できない。
+        // usageMetadata が null の場合も、undefined との厳密比較だけでは通ってしまう。
         'null',
         JSON.stringify({
           type: 'assistant',
@@ -597,6 +661,8 @@ describe('cost-ledger — the spend, from the records already on disk', () => {
         }),
         // Arrays are objects to typeof: without its own guard this would
         // count as a phantom zero-token call.
+        // 配列も typeof では object。
+        // 個別に除かないと、存在しない 0 トークンの呼び出しとして数えてしまう。
         JSON.stringify({
           type: 'assistant',
           timestamp: '2026-08-03T10:01:30Z',
@@ -634,6 +700,9 @@ describe('cost-ledger — the spend, from the records already on disk', () => {
     // review never launched. Its free text names a chunk, but parsing free
     // text for labels folds it into the real chunk-3 agent's row as a
     // phantom (×2) relaunch. The file's own id is the one label it owns.
+    // 冒頭に識別行がない記録は、旧 Harness のものか、このレビューが起動していないエージェントのもの。
+    // 自由文中のチャンク名をラベルに使うと、実際の chunk-3 とまとめられ、架空の再起動（×2）になる。
+    // この記録に確実に対応するのはファイル自身の ID だけである。
     writeFileSync(
       join(project, 'subagents', SESSION, 'agent-general-purpose-b7.jsonl'),
       [
@@ -667,6 +736,9 @@ describe('cost-ledger — the spend, from the records already on disk', () => {
     // bare role — or by basename — renders one (×2) row, the marker
     // reserved for relaunches, and erases the per-file breakdown the
     // distinguisher exists to keep.
+    // ステップ 3B は heavy のファイルごとに invariant-a を起動する。
+    // モノレポでは異なるパッケージに同名のファイルが普通にあるので、役割名やベース名だけで集約すると 1 行の（×2）になる。
+    // 再起動の印と混同してファイルごとの内訳を失わないようにする。
     for (const [file, owned] of [
       ['agent-invariant-x1.jsonl', 'packages/cli/src/config/storage.ts'],
       ['agent-invariant-x2.jsonl', 'packages/core/src/config/storage.ts'],
@@ -702,6 +774,9 @@ describe('cost-ledger — the spend, from the records already on disk', () => {
         // agent_bootstrap system record that quotes another agent's identity
         // line and can outgrow any fixed head slice. The launch prompt is the
         // first USER record, after it.
+        // 分岐したエージェントの先頭レコードは、継承した会話を含む agent_bootstrap のシステム記録。
+        // 別のエージェントの識別行を引用することもあり、長さが固定の先頭部分を超えうる。
+        // 起動プロンプトはその後の最初のユーザーレコードにある。
         JSON.stringify({
           type: 'system',
           subtype: 'agent_bootstrap',
@@ -731,6 +806,8 @@ describe('cost-ledger — the spend, from the records already on disk', () => {
     // The small agent gets the lexically EARLIER name and is written FIRST:
     // a write-order filesystem and a lexical readdir both list [small, big],
     // so only the sort can produce [big, small].
+    // 使用量の小さいエージェントに辞書順で先の名前を付け、先に書き込む。
+    // 書き込み順でも辞書順でも一覧は [small, big] になるため、ソート処理だけが [big, small] にできる。
     writeFileSync(
       join(project, 'subagents', SESSION, 'agent-role-a.jsonl'),
       [
@@ -758,6 +835,8 @@ describe('cost-ledger — the spend, from the records already on disk', () => {
     // An earlier review in the same session: the dir is session-scoped and
     // never pruned, so its files are still listed — the mtime pre-filter is
     // what keeps them out.
+    // 同じセッションの以前のレビュー。
+    // 記録ディレクトリはセッション単位で古いファイルも残るため、更新時刻による事前選別で今回の集計から外す。
     const stale = join(project, 'subagents', SESSION, 'agent-role-old.jsonl');
     writeFileSync(
       stale,
@@ -780,6 +859,9 @@ describe('cost-ledger — the spend, from the records already on disk', () => {
     // lands: the file's mtime crosses the new floor (the pre-filter keeps
     // it), so the event-level floor is the only thing keeping the earlier
     // review's spend out of this ledger.
+    // 2 回目のレビューの計画ができた後も、1 回目のエージェントが追記する場合。
+    // 更新時刻は新しい下限より後なので事前選別では残る。
+    // 前回の使用量を除外できるのはイベント単位の開始時刻判定だけである。
     const straddling = join(
       project,
       'subagents',
@@ -805,6 +887,8 @@ describe('cost-ledger — the spend, from the records already on disk', () => {
     writeMainCall(project);
     // Only the launch prompt, no usage event: the harness wrote the record,
     // the agent never got a model response.
+    // 起動プロンプトだけあり使用量イベントがない。
+    // Harness は記録を書いたが、エージェントはモデルの応答を受け取らなかった。
     writeFileSync(
       join(project, 'subagents', SESSION, 'agent-role-dead.jsonl'),
       userRecord('You are review agent `dead` — killed at launch.'),
@@ -820,6 +904,7 @@ describe('cost-ledger — the spend, from the records already on disk', () => {
     expect(ledger.agents).toHaveLength(1);
     expect(ledger.agents[0].label).toBe('agent live');
     // The phantom must not inflate the run count the fold math feeds on.
+    // このような架空の行で、集約に使う実行回数を増やしてはならない。
     expect(renderLedger(ledger)).toContain('agent runs: 1');
   });
 
@@ -840,6 +925,7 @@ describe('cost-ledger — the spend, from the records already on disk', () => {
     }
     const text = renderLedger(computeLedger(plan, env));
     // The doubled run reads as one marked row, not two rows named alike.
+    // 二度の実行は、同名の 2 行ではなく回数の印付きの 1 行にまとめる。
     expect(text).toContain('agent 2 (×2)');
     expect(text).toContain('22k in');
     expect(text).toContain('agent runs: 2');
@@ -851,6 +937,8 @@ describe('cost-ledger — the spend, from the records already on disk', () => {
     // Two relaunches at 5.0M each must outrank a solo 6.0M agent once
     // folded, or the doubled run this ledger exists to surface is truncated
     // away by the half that sorted lower.
+    // 5.0M の実行 2 回をまとめれば、単独の 6.0M より上位になるべきである。
+    // 集計前の片方だけで並べると、把握すべき再起動分が表示件数の下限で切り捨てられてしまう。
     for (const file of ['agent-role-p1.jsonl', 'agent-role-p2.jsonl']) {
       writeFileSync(
         join(project, 'subagents', SESSION, file),
@@ -890,6 +978,8 @@ describe('cost-ledger — the spend, from the records already on disk', () => {
     expect(text).toContain('agent runs: 9');
     // Membership, not just the footnote: the cut keeps the top spenders and
     // truncates the smallest — never the other way around.
+    // 脚注の有無だけでなく、表示に残る対象を確認する。
+    // 消費量の大きいものを残し、小さいものから省く。
     expect(text).toContain('agent 9:');
     expect(text).not.toContain('agent 1:');
     expect(text).toContain('…and 1 more agent · 10k in combined');
@@ -900,6 +990,7 @@ describe('cost-ledger — the spend, from the records already on disk', () => {
     writeMainCall(project);
     // The common full-roster shape (5 chunk + 3 dimension agents) lands
     // exactly on the cut: no "…and 0 more agents" nonsense line.
+    // 全担当者を使う一般的な構成（チャンク担当 5 人、観点別担当 3 人）はちょうど表示上限なので、「残り 0 人」のような脚注は付けない。
     for (let i = 1; i <= 8; i++) {
       writeFileSync(
         join(project, 'subagents', SESSION, `agent-role-${i}.jsonl`),
@@ -922,6 +1013,8 @@ describe('cost-ledger — the spend, from the records already on disk', () => {
     // footnote must count its RUNS (2), not its rows (1) — a repair-round
     // doubling hidden under the cut is exactly what the ledger exists to
     // surface.
+    // 単独の上位 8 行で、まとめた 2 回分が表示から外れるようにする。
+    // 脚注は行数の 1 でなく実行回数の 2 を示し、修正ラウンドの二重の使用量が表示範囲外でも分かるようにする。
     for (let i = 1; i <= 8; i++) {
       writeFileSync(
         join(project, 'subagents', SESSION, `agent-role-${i}.jsonl`),
@@ -982,6 +1075,10 @@ describe('cost-ledger — the spend, from the records already on disk', () => {
     // paths — bare and in read_file shape alike. The label must come from
     // the agent's OWN brief line, the last brief-shaped read_file in the
     // launch: the folds always sit above it.
+    // 第 2 ラウンド以降、監査者への起動指示では、その人自身の指示書の行より上に以前の指摘をまとめる。
+    // そこには過去の指示書のパスが単独で、あるいは read_file とともに引用される。
+    // 対応するラベルは起動指示で最後に現れる、自身の指示書を読む read_file 行から取る。
+    // 以前の指摘は必ずその上にある。
     writeFileSync(
       join(project, 'subagents', SESSION, 'agent-ra4.jsonl'),
       [
@@ -1051,6 +1148,10 @@ describe('cost-ledger — the spend, from the records already on disk', () => {
     // quote other agents' identity lines; a scan would label this row by
     // the quote and fold two agents' costs into one. Switching `labelOf` to
     // `labelFromLaunchPrompt` must fail this test.
+    // ここでは agent-identity の 2 つの入り口を置き換えられない。
+    // cost-ledger に先頭行だけを渡すのは、下の本文が他のエージェントの識別行を引用しうるからである。
+    // 全体を走査するとその引用でラベルを付け、2 人の使用量を 1 つにまとめてしまう。
+    // labelOf を labelFromLaunchPrompt に変えればこのテストが失敗する。
     const { plan, env, project } = fixture();
     writeMainCall(project);
     writeFileSync(
@@ -1068,6 +1169,7 @@ describe('cost-ledger — the spend, from the records already on disk', () => {
     expect(text).not.toContain('agent verify (round 4)');
     // The row keeps this transcript's own id — the caller's fallback — not a
     // label lifted from the text below line one.
+    // 行のラベルには、2 行目以降の文章から取った名前ではなく、呼び出し側が代替に使う記録自身の ID が残る。
     expect(text).toContain('q0:');
   });
 
@@ -1130,6 +1232,7 @@ describe('cost-ledger command boundary — informational, never a failure', () =
   }
 
   /** Drive the real yargs handler, as `qwen review cost-ledger` does. */
+  // qwen review cost-ledger と同じく実際の yargs ハンドラーを呼び出す。
   function run(args: Record<string, unknown>): {
     stdout: string;
     stderr: string;
@@ -1157,6 +1260,9 @@ describe('cost-ledger command boundary — informational, never a failure', () =
     // The describe's whole contract, asserted on every path: the ledger is
     // informational, and a review must never fail on its own accounting —
     // "exits 0" in each title is this line, not a hope.
+    // このテスト群の契約はすべての経路で同じ。
+    // 台帳は参考情報であり、それ自体の集計によってレビューを失敗させない。
+    // 各テスト名にある「終了コード 0」をここで実際に確認する。
     expect(process.exitCode ?? 0).toBe(0);
     return { stdout: stdout.join(''), stderr: stderr.join('') };
   }
@@ -1179,6 +1285,8 @@ describe('cost-ledger command boundary — informational, never a failure', () =
     // The path, contiguous with OUR message: the relayed line is all a
     // maintainer gets in headless CI, and the errno text happening to carry
     // the path must not stand in for the message naming it.
+    // パスは実装側のメッセージに連続して含める。
+    // ヘッドレス CI では転送された 1 行だけを保守者が見るので、偶然 errno の文言にパスが含まれていても、メッセージ自身がパスを示したことにはしない。
     expect(stderr).toContain(
       'could not read the plan report /nonexistent/plan.json',
     );
@@ -1195,6 +1303,7 @@ describe('cost-ledger command boundary — informational, never a failure', () =
     expect(stderr).toContain('cost-ledger unavailable');
     // Contiguous, so the errno text carrying the path cannot mask a message
     // that stopped naming it.
+    // エラー番号の文言に含まれるパスによって、実装のメッセージからパスが消えた不具合を見逃さないよう、連続した形で検査する。
     expect(stderr).toContain(
       `could not read the chat transcript ${join(project, 'chats', `${SESSION}.jsonl`)}`,
     );
@@ -1214,6 +1323,8 @@ describe('cost-ledger command boundary — informational, never a failure', () =
     // warning, and the ledger block — must absorb it; the review must never
     // fail on its own accounting, including the accounting of a reader that
     // left.
+    // qwen … | head のようにパイプの読み手が終了すれば、書き込みに失敗する。
+    // 台帳利用不能の警告、書き込み不能の警告、台帳本文の 3 箇所ともその例外を吸収し、読み手がいなくなった場合も集計が原因でレビューを失敗させない。
     const pipeGone = (): boolean => {
       throw Object.assign(new Error('write EPIPE'), { code: 'EPIPE' });
     };
@@ -1233,8 +1344,10 @@ describe('cost-ledger command boundary — informational, never a failure', () =
       expect(process.exitCode ?? 0).toBe(0);
     };
     // The unavailable-warning arm: no above-floor records.
+    // 集計開始以降にレコードがなく、利用不能の警告を出す分岐。
     runWithBrokenPipes({ plan });
     // The ledger-block arm: a real spend.
+    // 実際の使用量があり、台帳本文を出す分岐。
     writeFileSync(
       join(project, 'chats', `${SESSION}.jsonl`),
       JSON.stringify({
@@ -1255,6 +1368,9 @@ describe('cost-ledger command boundary — informational, never a failure', () =
     // A real spend, so the archive contract is observable: SKILL.md promises
     // the --out JSON keeps every stream — totals alone cannot answer the
     // "which agent doubled" question the archive exists for.
+    // 実際の使用量を用意し、保存の契約を確認できるようにする。
+    // SKILL.md は --out の JSON に全ストリームを保存するとしている。
+    // 合計だけでは「どのエージェントが二重に実行されたか」を調べられない。
     const start = new Date('2026-08-03T10:00:00Z');
     utimesSync(plan, start, start);
     writeFileSync(
@@ -1384,6 +1500,8 @@ describe('cost-ledger — a resumed run bills the whole review', () => {
   }
 
   /** The ledger `fetch-pr` writes, naming the interrupted attempt S0. */
+  // fetch-pr が書いた台帳。
+  // 中断した試行を S0 とする。
   function runLedger(plan: string): void {
     appendRunSession(
       plan,
@@ -1409,14 +1527,20 @@ describe('cost-ledger — a resumed run bills the whole review', () => {
     // 10:05 sits between the two candidate floors — the only place the
     // difference is observable, and every other fixture here puts its events
     // above both.
+    // 長時間継続した CLI セッション内で /review を起動しても、それ以前のターンは集計しない。
+    // 計画の更新時刻を 10:00、今回のセッションの台帳項目を 10:09、無関係の会話を 10:05 に置く。
+    // 2 つの開始時刻の違いが結果に現れるのはその間だけで、他のテストではイベントが両方より後にある。
     const { plan, project, env } = fixture();
     writeFileSync(
       join(project, 'chats', `${SESSION}.jsonl`),
       [
         // After the plan, before this attempt began: the operator's own
         // conversation, which the review did not cause.
+        // 計画作成後だが、この試行が始まる前の利用者自身の会話。
+        // レビューに起因する使用ではない。
         event('2026-08-03T10:05:00Z', { input: 900_000, output: 40_000 }),
         // The review itself.
+        // レビュー自体の使用量。
         event('2026-08-03T10:10:00Z', { input: 500, output: 50 }),
       ].join(''),
     );
@@ -1435,6 +1559,10 @@ describe('cost-ledger — a resumed run bills the whole review', () => {
     // fold — or testing the folded set — would ship green while a resumed run
     // whose new session's recorder degraded rendered a ledger that looks
     // complete.
+    // 期間内に記録がないことを検査する理由。
+    // 過去のイベントが現セッションのチャット記録障害を覆い隠してはならない。
+    // 従来の拒否テストには過去のセッションがなく、集約後に空判定を移しても成功してしまう。
+    // その場合、再開後のレコーダーが故障していても、一見完全な台帳が表示される。
     const { plan, project, env } = fixture();
     writeFileSync(join(project, 'chats', `${SESSION}.jsonl`), '');
     writeFileSync(
@@ -1446,6 +1574,8 @@ describe('cost-ledger — a resumed run bills the whole review', () => {
     expect(() => computeLedger(plan, env)).toThrow(
       // The message names the boundary that actually filtered — on a
       // resumed run that is this attempt's ledger entry, not the plan.
+      // メッセージには実際にフィルターに使った境界時刻を示す。
+      // 再開した場合は計画の時刻でなく、今回の試行の台帳項目の時刻になる。
       /no main-loop usage records at or after this attempt's start/,
     );
   });
@@ -1454,6 +1584,8 @@ describe('cost-ledger — a resumed run bills the whole review', () => {
     // The only user-visible statement that the totals cover more than this
     // session. Asserted on the rendered text because that is where it can be
     // deleted or crash at print time with every return-value test still green.
+    // 合計が今回のセッション以外も含むことを利用者に伝える唯一の表示。
+    // 戻り値だけを調べるテストでは、出力時の欠落や例外を検出できないため、描画結果を確かめる。
     const { plan, project, env } = fixture();
     writeFileSync(
       join(project, 'chats', 'S0.jsonl'),
@@ -1470,6 +1602,9 @@ describe('cost-ledger — a resumed run bills the whole review', () => {
     // neither a chat nor an agent dir. An unconditional increment renders
     // "totals include 1 earlier session" over a session whose contribution
     // is zero — and no fixture asserted the 0.
+    // contributed > 0 の条件を検証する。
+    // S0 は台帳に記録され対象として認められているが、チャットもエージェントディレクトリもない。
+    // 無条件に加算すると寄与が 0 なのに「以前の 1 セッションを含む」と表示され、従来のテストは 0 を検査していなかった。
     const { plan, env } = fixture();
     runLedger(plan);
     const ledger = computeLedger(plan, env);
@@ -1480,6 +1615,8 @@ describe('cost-ledger — a resumed run bills the whole review', () => {
     // RESUME_MAX leaves headroom for a twice-resumed run, and nothing below
     // hand-built render fixtures exercised N >= 2: the spans accumulation,
     // the counting past 1, and the per-prior ceiling pairing.
+    // RESUME_MAX の範囲では 2 回再開することもある。
+    // 手作りの表示用データ以外では、過去のセッションが 2 件以上のときの時間の累計、件数、セッションごとの終了時刻の対応を検証できていなかった。
     const { plan, project, env } = fixture();
     writeFileSync(
       join(project, 'chats', 'S0.jsonl'),
@@ -1518,6 +1655,8 @@ describe('cost-ledger — a resumed run bills the whole review', () => {
   it('clamps each prior session at ITS OWN successor, and sums both spans', () => {
     // The intermediate per-session ceiling and multi-span wall time: events
     // far inside any window discriminate neither.
+    // 中間のセッションごとの終了境界と複数区間の実時間を確認する。
+    // 境界から十分離れたイベントだけでは、どちらの違いも判別できない。
     const { plan, project, env } = fixture();
     writeFileSync(
       join(project, 'chats', 'S0.jsonl'),
@@ -1525,6 +1664,8 @@ describe('cost-ledger — a resumed run bills the whole review', () => {
         event('2026-08-03T10:01:00Z', { input: 1000, output: 100 }),
         // Past S0b's start: the NEXT entry's ceiling, not the global one,
         // must exclude it from S0's leg.
+        // S0b の開始後。
+        // S0 分から除外するために使うべき上限は全体の上限でなく次の項目の開始時刻である。
         event('2026-08-03T10:06:30Z', { input: 4444, output: 1 }),
       ].join(''),
     );
@@ -1556,11 +1697,15 @@ describe('cost-ledger — a resumed run bills the whole review', () => {
     const ledger = computeLedger(plan, env);
     // 1000 (S0, inside its window) + 200 (S0b) + 500 (current); the 4444
     // stamped after S0b began belongs to no leg of S0's bill.
+    // 1000（S0 の期間内）+ 200（S0b）+ 500（現在）。
+    // S0b の開始後に記録された 4444 は、S0 の集計に含めない。
     expect(ledger.totals.inputTokens).toBe(1700);
     // Wall time accumulates across BOTH prior spans (each span here is a
     // single event, so the sum is 0 — the assertion is that it is a number
     // derived from two spans, not one, which the priorSessions count plus
     // the totals above jointly pin).
+    // 両方の過去のセッションの区間から実時間を加算する。
+    // ここでは各区間が 1 イベントなので合計 0 だが、過去の件数と上の合計の両方を確かめることで、1 区間だけでなく 2 区間の結果として算出したことを検証する。
     expect(ledger.priorSessions).toBe(2);
   });
 
@@ -1569,6 +1714,8 @@ describe('cost-ledger — a resumed run bills the whole review', () => {
     // both candidate floors; in production a prior stream's mtime always
     // predates the resumed attempt's floor, so a current-floor prefilter
     // skips every prior agent silently.
+    // 他のテストでは前の記録も現在時刻に書いたため、2 つの開始時刻のどちらよりも新しかった。
+    // 実際には前のストリームの更新時刻は再開時の開始時刻より古いので、現在の下限で事前選別すると前回のエージェントがすべて黙って除かれる。
     const { plan, project, env } = fixture();
     writeFileSync(
       join(project, 'chats', 'S0.jsonl'),
@@ -1583,6 +1730,8 @@ describe('cost-ledger — a resumed run bills the whole review', () => {
     );
     // The stream's mtime: after the PRIOR attempt began, before the CURRENT
     // one — the discriminating window.
+    // ストリームの更新時刻を前の試行の開始後、現在の試行の開始前に置く。
+    // 両者の違いが出る区間である。
     const at = new Date('2026-08-03T10:02:30Z');
     utimesSync(stream, at, at);
     runLedger(plan);
@@ -1595,11 +1744,15 @@ describe('cost-ledger — a resumed run bills the whole review', () => {
     // The Math.max(planMs, entry.atMs) floor on the prior leg: an event in
     // [planMs, entry.atMs) — the operator's unrelated turns before the
     // attempt started — must not bill. Every fixture left that window empty.
+    // 以前の試行の開始時刻は Math.max(planMs, entry.atMs)。
+    // 計画作成後で試行開始前の区間 [planMs, entry.atMs) にある無関係のターンを計上しない。
+    // 従来のテストではこの区間にイベントがなかった。
     const { plan, project, env } = fixture();
     writeFileSync(
       join(project, 'chats', 'S0.jsonl'),
       [
         // After the plan (10:00:00), BEFORE S0's entry (10:00:30).
+        // 計画の作成時刻 10:00:00 の後、S0 の台帳への記録時刻 10:00:30 の前。
         event('2026-08-03T10:00:10Z', { input: 9999, output: 1 }),
         event('2026-08-03T10:01:00Z', { input: 1000, output: 100 }),
       ].join(''),
@@ -1615,6 +1768,9 @@ describe('cost-ledger — a resumed run bills the whole review', () => {
     // to the NEXT attempt (>= excludes), and an event AT the current floor
     // belongs to the current one (>= includes). Both mutations shipped green
     // with every fixture 40s-8h away from a boundary.
+    // 引き継ぎの境界で使う比較演算子を検証する。
+    // 前の上限ちょうどのイベントは次の試行に属して前の集計から除き、現在の下限ちょうどのイベントは現在のものとして含める。
+    // 従来は全テストの時刻が境界から 40 秒～8 時間離れ、どちらの比較に誤りがあっても通っていた。
     const { plan, project, env } = fixture();
     const handoff = '2026-08-03T10:09:00.000Z';
     writeFileSync(
@@ -1622,12 +1778,15 @@ describe('cost-ledger — a resumed run bills the whole review', () => {
       [
         event('2026-08-03T10:01:00Z', { input: 1000, output: 100 }),
         // Exactly at the ceiling: the next attempt's, not this one's.
+        // 上限のちょうどの時刻。
+        // 次の試行に属する。
         event(handoff, { input: 7777, output: 1 }),
       ].join(''),
     );
     writeFileSync(
       join(project, 'chats', `${SESSION}.jsonl`),
       // Exactly at the current floor: included.
+      // 現在の下限のちょうどの時刻なので含める。
       event(handoff, { input: 500, output: 50 }),
     );
     runLedger(plan);
@@ -1635,6 +1794,8 @@ describe('cost-ledger — a resumed run bills the whole review', () => {
     const ledger = computeLedger(plan, env);
     // 1000 (prior, below the ceiling) + 500 (current, at the floor); the
     // 7777 at the prior ceiling is excluded from the prior leg.
+    // 1000（以前の試行で上限より前）+ 500（現在の下限ちょうど）。
+    // 以前の上限ちょうどにある 7777 は以前の試行から除く。
     expect(ledger.totals.inputTokens).toBe(1500);
   });
 
@@ -1735,6 +1896,7 @@ describe('cost-ledger — prior-session bounds, faults and wall time', () => {
   }
 
   /** The ledger fetch-pr writes: S0 interrupted, the current session resumed. */
+  // fetch-pr の台帳には、S0 で中断し、現在のセッションで再開したことが記録されている。
   function runLedger(
     project: string,
     resumedAt = '2026-08-03T10:09:00Z',
@@ -1845,6 +2007,8 @@ describe('cost-ledger — prior-session bounds, faults and wall time', () => {
     // The interrupted CLI session went on serving unrelated turns after the
     // review died; billing those as review cost is the mirror of the
     // omission that folding prior cost exists to fix.
+    // 中断後も元の CLI セッションは無関係の会話を続けた。
+    // その使用量をレビューに計上すると、以前の使用量の見落としを防ぐための集約が、逆方向の過剰計上を生む。
     const { plan, env, project } = fixture();
     runLedger(project);
     mkdirSync(join(project, 'subagents', 'S0'), { recursive: true });
@@ -1853,6 +2017,7 @@ describe('cost-ledger — prior-session bounds, faults and wall time', () => {
       [
         event('2026-08-03T10:01:00Z', { input: 1_000, output: 100 }),
         // After the resume began: another conversation, not this review.
+        // 再開後にあった、今回のレビューとは別の会話。
         event('2026-08-03T18:00:00Z', { input: 9_000, output: 900 }),
       ].join('\n'),
     );
@@ -1865,6 +2030,8 @@ describe('cost-ledger — prior-session bounds, faults and wall time', () => {
   // chmod 0o000 is a POSIX-only fault: on Windows it toggles the read-only
   // attribute and readdir still succeeds, and root with its DAC capabilities
   // bypasses the mode entirely.
+  // chmod 0o000 で読み取り障害を作れるのは POSIX の一部環境に限られる。
+  // Windows では読み取り専用属性が変わるだけで readdir は通り、DAC 権限を持つ root はモード自体を無視できる。
   it.skipIf(!arePermissionBitsEnforced())(
     'discloses an unreadable prior agent dir instead of silently flooring it',
     () => {
@@ -1923,6 +2090,8 @@ describe('cost-ledger — prior-session bounds, faults and wall time', () => {
   it('counts a prior session ONCE when it had both chat and agents', () => {
     // The agent window is nested inside the session's own; pushing both a
     // chat span and an agent span billed the nested minutes twice.
+    // エージェントの稼働区間はセッション全体の中に収まる。
+    // チャットとエージェントの両区間を別々に加算すると、重なる分を二重計上する。
     const { plan, env, project } = fixture();
     runLedger(project);
     writeFileSync(
@@ -1947,6 +2116,8 @@ describe('cost-ledger — prior-session bounds, faults and wall time', () => {
     );
 
     // Prior session spans 10:00:40 → 10:02:40 = 120s, not 120 + a nested 60.
+    // 前のセッションは 10:00:40 から 10:02:40 までの 120 秒。
+    // この中の 60 秒をさらに足さない。
     expect(computeLedger(plan, env).totals.wallSeconds).toBe(120);
   });
 
@@ -1954,6 +2125,8 @@ describe('cost-ledger — prior-session bounds, faults and wall time', () => {
     // The operator kept using the interrupted CLI session and its later
     // subagents wrote into the same dir — the mirror harm the chat ceiling
     // already forbids.
+    // 利用者が中断した CLI セッションを使い続ければ、後のサブエージェントも同じディレクトリに記録する。
+    // チャットと同様、終了時刻の上限でそれらを今回の使用量から除く。
     const { plan, env, project } = fixture();
     runLedger(project);
     mkdirSync(join(project, 'subagents', 'S0'), { recursive: true });
@@ -1990,6 +2163,8 @@ describe('cost-ledger — prior-session bounds, faults and wall time', () => {
 
     const ledger = computeLedger(plan, env);
     // 60s (prior) + 180s (current) — not the 720s envelope.
+    // 以前の 60 秒と現在の 180 秒を加える。
+    // 間の空白を含めた 720 秒ではない。
     expect(ledger.totals.wallSeconds).toBe(240);
   });
 });

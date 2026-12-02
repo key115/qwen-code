@@ -49,7 +49,7 @@ describe('useLoadingIndicator', () => {
   });
 
   afterEach(() => {
-    vi.useRealTimers(); // Restore real timers after each test
+    vi.useRealTimers(); // Restore real timers after each test（各テストの終了後に実際のタイマーへ戻します。）
     // eslint-disable-next-line @typescript-eslint/no-floating-promises
     act(() => vi.runOnlyPendingTimers);
     vi.restoreAllMocks();
@@ -130,14 +130,14 @@ describe('useLoadingIndicator', () => {
   };
 
   it('should initialize with default values when Idle', async () => {
-    vi.spyOn(Math, 'random').mockImplementation(() => 0.5); // Always witty
+    vi.spyOn(Math, 'random').mockImplementation(() => 0.5); // Always witty （常にユーモアのある文を使う。）
     const { result } = await renderLoadingIndicatorHook(StreamingState.Idle);
     expect(result.current.elapsedTime).toBe(0);
     expect(result.current.currentLoadingPhrase).toBeUndefined();
   });
 
   it('should reflect values when Responding', async () => {
-    vi.spyOn(Math, 'random').mockImplementation(() => 0.5); // Always witty for subsequent phrases
+    vi.spyOn(Math, 'random').mockImplementation(() => 0.5); // Always witty for subsequent phrases（以降の表示には常に気の利いたフレーズを使います。）
     const { result } = await renderLoadingIndicatorHook(
       StreamingState.Responding,
     );
@@ -149,6 +149,7 @@ describe('useLoadingIndicator', () => {
     });
 
     // Both tip and witty phrase are available in the currentLoadingPhrase because it defaults to tip if present
+    // currentLoadingPhrase にはヒントと気の利いたフレーズの両方があり、ヒントがある場合には既定でヒントを使います。
     expect([...WITTY_LOADING_PHRASES, ...EN_INFORMATIVE_TIPS]).toContain(
       result.current.currentLoadingPhrase,
     );
@@ -189,9 +190,10 @@ describe('useLoadingIndicator', () => {
     expect(result.current.currentLoadingPhrase).toBe(
       'Waiting for user confirmation...',
     );
-    expect(result.current.elapsedTime).toBe(60); // Elapsed time should be retained
+    expect(result.current.elapsedTime).toBe(60); // Elapsed time should be retained（経過時間が保持されるはずです。）
 
     // Timer should not advance further
+    // タイマーはそれ以上進まないはずです。
     await act(async () => {
       await vi.advanceTimersByTimeAsync(2000);
     });
@@ -199,7 +201,7 @@ describe('useLoadingIndicator', () => {
   });
 
   it('should resume elapsedTime and cycle phrases when transitioning from WaitingForConfirmation to Responding', async () => {
-    vi.spyOn(Math, 'random').mockImplementation(() => 0.5); // Always witty
+    vi.spyOn(Math, 'random').mockImplementation(() => 0.5); // Always witty （常にユーモアのある文を使う。）
     const { result, rerender } = await renderLoadingIndicatorHook(
       StreamingState.Responding,
     );
@@ -232,7 +234,7 @@ describe('useLoadingIndicator', () => {
   });
 
   it('should reset timer and phrase when streamingState changes from Responding to Idle', async () => {
-    vi.spyOn(Math, 'random').mockImplementation(() => 0.5); // Always witty
+    vi.spyOn(Math, 'random').mockImplementation(() => 0.5); // Always witty （常にユーモアのある文を使う。）
     const { result, rerender } = await renderLoadingIndicatorHook(
       StreamingState.Responding,
     );

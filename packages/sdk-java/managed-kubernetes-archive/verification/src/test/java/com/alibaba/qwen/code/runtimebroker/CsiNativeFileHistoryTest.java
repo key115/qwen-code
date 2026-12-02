@@ -18,7 +18,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
-/** Structural transition units; manual prefixes do not qualify a SQL owner or physical preimage. */
+/** Structural transition units; manual prefixes do not qualify a SQL owner or physical preimage. （構造上の状態遷移を対象とする単体テスト。手作業で作った先頭部分では、SQL 上の所有者や物理的な変更前の状態は裏付けられない。） */
 class CsiNativeFileHistoryTest {
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final String OWNER = "550e8400-e29b-41d4-a716-446655440001";

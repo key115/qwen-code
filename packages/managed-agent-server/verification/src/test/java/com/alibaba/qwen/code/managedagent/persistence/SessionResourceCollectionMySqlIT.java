@@ -42,6 +42,10 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  * One schema serves the whole class: a per-test database re-ran every Flyway migration for each
  * inherited test, and that bootstrap dominated the MariaDB CI job's timeout budget. Truncating
  * every table after each test keeps the same isolation.
+ *
+ * ロックの取得順を実際に観測できる InnoDB で回収処理を検証する。クラス全体でスキーマを1つ共用
+ * する。テストごとにデータベースを作ると継承した各テストで全 Flyway 移行を再実行し、その初期化
+ * が MariaDB の CI の制限時間の大部分を占めていた。各テスト後に全表を空にして同等の分離を保つ。
  */
 class SessionResourceCollectionMySqlIT extends SessionResourceCollectionCollectorTest {
     private static JdbcTemplate admin;
@@ -245,6 +249,8 @@ class SessionResourceCollectionMySqlIT extends SessionResourceCollectionCollecto
     void truncateTables() {
         // FOREIGN_KEY_CHECKS is session-scoped and a DriverManagerDataSource hands out a fresh
         // connection per call, so the toggle and the truncates must share one connection.
+        // FOREIGN_KEY_CHECKS はセッション単位で、DriverManagerDataSource は呼び出しごとに新しい接続を
+        // 返す。そのため設定の切り替えとテーブルを空にする処理には同じ接続を使う必要がある。
         admin.execute((ConnectionCallback<Void>) connection -> {
             try (var statement = connection.createStatement()) {
                 var found = statement.executeQuery("SELECT TABLE_NAME FROM information_schema.TABLES"

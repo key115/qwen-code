@@ -19,6 +19,13 @@
 // subcommand answers all of them in one call. Bodies are NOT here: they stay
 // in the pr-context file, which renders them under its untrusted-data
 // preamble with per-comment fetch refs for anything it truncated.
+// qwen review comment-status は PR の既存の行内コメントを一度の処理で調べ、スレッドごとに状態をまとめる。
+// 現在の先端でも行位置が有効か、投稿時からレビューワークツリーの対象ファイルが変わったか、どのコミットが変更したか、誰が返信したか、作業を妨げる問題が指摘されているかを記録する。
+// 以前は取りまとめ役のモデルが gh api を何度も呼んで調べていた。
+// 行内コメントが 72 件あった PR #7632 では、コメントの期限切れ、コードの変更、返信の有無を確かめるだけで、個別のコメント取得を 20 回以上、毎回モデルの 1 ターンを使って行った。
+// これらは判断を要しない事実なので、サブコマンドの 1 回の呼び出しで取得する。
+// 本文はこの索引には含めず、信頼できないデータであることを明記した pr-context ファイルに置く。
+// そこで省略した部分には、コメント単位の取得先も載せる。
 
 import type { CommandModule } from 'yargs';
 import { mkdirSync, writeFileSync } from 'node:fs';
@@ -51,6 +58,7 @@ import {
 } from './lib/platform/aone.js';
 
 /** Inline review comment, as listed by `GET /pulls/{n}/comments`. */
+// GET /pulls/{n}/comments が返す行内レビューコメント。
 export interface RawStatusComment {
   id: number;
   user?: { login: string } | null;
@@ -58,15 +66,21 @@ export interface RawStatusComment {
   path?: string;
   /** Line in the PR's LATEST diff; null when GitHub cannot map the comment
    * to it (the anchor is outdated). File-level comments are always null. */
+  // PR の最新差分における行番号。
+  // GitHub が現在の差分に対応付けられない場合（以前の位置が無効になった場合）は null。
+  // ファイル全体へのコメントでは常に null。
   line?: number | null;
   original_line?: number | null;
   /** SHA GitHub currently anchors the comment to. */
+  // GitHub が現在このコメントの基準にしているコミットの SHA。
   commit_id?: string;
   /** SHA the comment was filed against. */
+  // コメント投稿時点の基準コミットの SHA。
   original_commit_id?: string;
   in_reply_to_id?: number | null;
   created_at?: string;
   /** 'line' for ordinary comments, 'file' for file-level ones. */
+  // 通常の行コメントは line、ファイル全体へのコメントは file。
   subject_type?: string;
 }
 
@@ -82,6 +96,11 @@ export interface RawStatusComment {
  * errs fail-safe (it can over-report `changed: true`, never hide a change),
  * so it is accepted rather than special-cased.
  */
+// sinceSha からワークツリーの HEAD までに path が変わったか、どのコミットが触れたかを返す。
+// 分類の本体を純粋関数に保つため外部から渡す。
+// ワークツリーがない、コミットがオブジェクトストアにない、パスがリポジトリ外など、答えられない場合は unknown。
+// 強制プッシュの前のコミットがメインクローンと共有するオブジェクトデータベースに残っている場合、想定期間でなくプッシュし直したブランチ全体が対象になることがある。
+// 変更の見落としはなく、changed: true を余分に出す方向なので、個別の例外扱いをしない方針である。
 export type CodeChangeProbe = (
   path: string,
   sinceSha: string | undefined,
@@ -98,38 +117,55 @@ export interface ThreadStatus {
   createdAt: string;
   /** The root body asserts a blocking defect (same semantic test pr-context
    * uses to build its "Blockers to re-check" section). */
+  // ルートコメントの本文が作業を妨げる不具合を指摘しているか。
+  // pr-context が「Blockers to re-check」節を作るときと同じ意味判定を使う。
   isBlocker: boolean;
   anchor: {
     /** Current-diff line at the LIVE head; null = not mappable. */
+    // 現在の PR 先端の差分における行番号。
+    // null は位置を対応付けられないことを示す。
     line: number | null;
     originalLine: number | null;
     /** line === null on a line-scoped comment: the anchor no longer maps to
      * the latest diff. File-level comments are never outdated. */
+    // 行単位コメントで line が null なら、位置を最新差分に対応付けられなくなったことを示す。
+    // ファイル全体へのコメントは期限切れにしない。
     outdated: boolean;
     isFileLevel: boolean;
     /** SHA the comment was filed against (falls back to the current anchor
      * SHA when the API omits original_commit_id). */
+    // コメントの投稿時点の SHA。
+    // API が original_commit_id を返さなければ、現在の位置の SHA に戻る。
     commitId: string;
   };
   code: {
     /** Did the anchored file change between the comment's commit and the
      * WORKTREE head (the code this review is ruling on)? */
+    // コメントのコミットと、このレビューが判断対象とするワークツリーの先端の間に、対象ファイルが変更されたか。
     changedSinceComment: boolean | 'unknown';
     /** Short SHAs of commits in that range touching the file, newest first,
      * capped — the candidate "fixed by" commits for the re-check. */
+    // その範囲でファイルに触れたコミットの短い SHA を新しい順に件数上限まで載せる。
+    // 指摘の再確認時に「どのコミットで直ったか」を調べる候補となる。
     touchedBy: string[];
     /** Real count before the cap — when it exceeds `touchedBy.length`, the
      * list was cut and a fix commit may be among the ones not shown. */
+    // 上限を適用する前の実件数。
+    // touchedBy.length を超えていれば一覧は省略されており、表示されないコミットの中に修正がある可能性がある。
     touchedByTotal: number;
     /** True when the worktree HEAD no longer matches the live PR head: the
      * code facts above describe a superseded checkout. Denormalized onto
      * every thread so a `jq` filter over `threads[]` cannot skip the
      * top-level drift flag by construction. */
+    // ワークツリーの HEAD が現在の PR 先端と一致しなくなり、上のコード情報が古いチェックアウトのものなら true。
+    // threads[] を jq で抽出した場合でも最上位のずれフラグを見落とさないよう、各スレッドにも持たせる。
     staleWorktree: boolean;
   };
   replies: Array<{ id: number; author: string; createdAt: string }>;
   /** The PR author replied somewhere in this thread — the strongest cheap
    * signal that the concern has been seen (NOT that it is fixed). */
+  // PR の著者がこのスレッドのどこかで返信したか。
+  // 低コストで得られる中では指摘が認識されたことを示す最も強い手掛かりだが、修正済みという意味ではない。
   authorReplied: boolean;
   participants: string[];
 }
@@ -142,6 +178,9 @@ const TOUCHED_BY_CAP = 10;
  * longer appears in the list) are dropped, matching pr-context's rendering
  * of the same data.
  */
+// 純粋な分類処理。
+// 平坦なコメント一覧をスレッドにまとめ、各スレッドの状態を求める。
+// ルートが削除され、その ID が一覧にない返信は、同じデータを描画する pr-context と同じく除外する。
 export function buildThreadStatuses(
   comments: RawStatusComment[],
   prAuthor: string,
@@ -188,6 +227,11 @@ export function buildThreadStatuses(
     // roots from blocker promotion. Path-bearing own findings stay
     // re-checkable and keep theirs, and another account's pathless blocker
     // keeps its promotion through the ungated channel.
+    // 処理自身が投稿したレビュー要約は、Aone の平坦なコメント一覧にはパスのない全体コメントとして入る。
+    // GitHub のレビュー本文は行内コメントではないので、このケースが現れるのは Aone だけ。
+    // 本文中の Critical には **[Critical]** が付き、通常はブロッカーを示すが、このスレッドに期限切れはなく、ステップ 6 で修正の有無を読み直す位置もない。
+    // 昇格させると自分で作った永続的なブロッカーが毎回残るため、レビュー実行アカウント自身が書いたパスなしのルートコメントは対象外とする。
+    // 同じアカウントでもパス付きの指摘は再確認できるので残し、他のアカウントのパスなしのブロッカーも通常どおり扱う。
     const ownPathlessRoot =
       meLc !== '' &&
       (root.path ?? '') === '' &&
@@ -221,6 +265,8 @@ export function buildThreadStatuses(
       })),
       // Guard the empty-author case: a deleted PR-author account and a
       // deleted reply account would otherwise match as '' === ''.
+      // 著者が空の場合を除外する。
+      // 削除された PR 著者と削除された返信者が、空文字列どうしで一致するのを防ぐ。
       authorReplied:
         authorLc !== '' &&
         replies.some((r) => (r.user?.login ?? '').toLowerCase() === authorLc),
@@ -272,6 +318,10 @@ export function summarizeThreads(threads: ThreadStatus[]): ThreadSummary {
  * worktree. Memoized per (path, sinceSha): several threads routinely anchor
  * to the same file at the same commit.
  */
+// Git で調べる実装。
+// コマンド自体は出力先を信頼できるメインのチェックアウトから使う一方、コードの事実はレビュー対象のワークツリーから取得する。
+// そのためどの呼び出しでもプロセスの現在地に頼らず git -C で worktree を指定する。
+// 複数のスレッドが同一コミットの同じファイルを指すことが多いため、(path, sinceSha) ごとに結果をキャッシュする。
 export function makeGitProbe(
   worktree: string,
   // The trust verdict, asked ONCE by the report and handed down so the probe
@@ -281,6 +331,9 @@ export function makeGitProbe(
   // `worktreeUntrusted` string beside measured code facts, or a clean verdict
   // beside all-`unknown` ones. Defaulted rather than required so standalone
   // callers (the integration suite, the canary) keep self-gating.
+  // レポートで一度だけ確かめた信頼判定を受け取り、調査側とレポート側の見解を一致させる。
+  // 別々に判定すると間に状態が変わったり片方だけ時間切れになったりして、worktreeUntrusted があるのに各スレッドのコード情報が測定済み、あるいは正常判定なのに全件 unknown といった矛盾が生じる。
+  // 統合テストや動作監視などで単独使用するときは自分で検査できるよう、必須引数にはしない。
   untrusted: string | null = untrustedGitfile(worktree),
 ): CodeChangeProbe {
   // The pointer this probe reads THROUGH is inside the directory the review
@@ -301,6 +354,8 @@ export function makeGitProbe(
   // Ancestry depends on the SHA alone (HEAD is fixed for the run); memoizing
   // it apart from the (path, sha) results roughly halves the git spawns on a
   // thread-heavy PR where many threads share one anchor commit.
+  // HEAD は今回の実行中固定なので、祖先関係は SHA だけで決まる。
+  // (path, sha) の結果とは別にキャッシュすると、同じ起点のコミットを持つスレッドが多い PR では Git プロセスの起動をおよそ半分にできる。
   const isAncestor = new Map<string, boolean>();
   return (path, sinceSha) => {
     if (!inRepo || !sinceSha || !path) {
@@ -318,6 +373,10 @@ export function makeGitProbe(
     // never fail in. `merge-base --is-ancestor` is exit 0 for an ancestor,
     // non-zero for a non-ancestor OR a missing commit (both → `null` here),
     // so this one call replaces the old existence check and closes that hole.
+    // sinceSha..HEAD が意図した意味を持つのは、sinceSha がワークツリー HEAD の祖先にあたる場合だけ。
+    // 強制プッシュ後もコメントのコミットが共有オブジェクトデータベースに残ることがある。
+    // 履歴がつながらなければツリーが異なっても範囲が空になり、変更ファイルを変更なしと誤判定してしまう。
+    // merge-base --is-ancestor は祖先なら終了値 0、祖先でない場合とコミットが見つからない場合は非 0（ここではいずれも null）なので、従来の存在検査をこの 1 回の呼び出しに置き換える。
     let ancestor = isAncestor.get(sinceSha);
     if (ancestor === undefined) {
       ancestor =
@@ -372,6 +431,9 @@ interface CommentStatusArgs {
   // the full contract is visible at the type level: if a future cleanup moves
   // the setGhHost call inside runCommentStatus, dropping host becomes a type
   // error rather than a silent runtime regression.
+  // ハンドラーが runCommentStatus を呼ぶ前に setGhHost に渡して読む。
+  // ここに宣言することで全体の契約を型に示す。
+  // 将来 setGhHost の呼び出しを runCommentStatus 内に移しても、host の渡し忘れを型エラーで検出できる。
   host?: string;
 }
 
@@ -379,6 +441,9 @@ interface CommentStatusArgs {
  *  `resolveMe` is the identity lookup the blocker-marker gate calls (and
  *  only calls) when a comment exists — a throw and an empty answer both
  *  count as unknown there. */
+// 両プラットフォームが共通のレポート仕上げ処理の前に集める情報。
+// resolveMe はコメントが存在する場合にだけ、ブロッカーの印を確認する処理が呼ぶ本人確認関数である。
+// 照会が例外になる場合も、空の応答も、識別情報不明として扱う。
 interface StatusRunFacts {
   prAuthor: string;
   liveHeadBefore: string;
@@ -400,6 +465,12 @@ interface StatusRunFacts {
  * from a null line on non-file-level threads, so letting it ride `line`
  * would fabricate a rewrite the platform never reported.
  */
+// a1 repo mr comment list の 1 件を、共通の分類処理が受け付ける GitHub 形式に対応付ける。
+// 主な違いは、a1 のコメントにはコミット位置がなく、SHA を調査に渡さずコード情報は unknown になることと、a1 の明示的な outdated が GitHub で最新差分に位置を対応付けられない line: null に相当すること。
+// パスなしは MR 全体へのコメントで、要約も同じ平坦な一覧に載る。
+// レポートではファイル全体向けとして扱い、期限切れにはしない。
+// パスはあっても行がなく、プラットフォームが outdated としていないものも同様。
+// これを行単位とすると共通処理が null の行から期限切れを導き、報告されていない変更を作り出してしまう。
 export function aoneCommentToStatusComment(c: AoneMrComment): RawStatusComment {
   const line = typeof c.line === 'number' ? c.line : null;
   return {
@@ -426,6 +497,9 @@ export function aoneCommentToStatusComment(c: AoneMrComment): RawStatusComment {
 /** Shared report tail: worktree/drift facts, the identity gate, thread
  *  classification, and the write + warnings. Both platform runners feed it
  *  the same shape, so the report contract has one implementation. */
+// 共通のレポート仕上げ処理。
+// ワークツリーと先端のずれ、識別情報の確認、スレッドの分類、書き込みと警告を扱う。
+// 両プラットフォームが同じ形式を渡し、1 つの実装で契約を保つ。
 function writeCommentStatusReport(
   args: { pr_number: string; owner_repo: string; out: string },
   facts: StatusRunFacts,
@@ -441,6 +515,10 @@ function writeCommentStatusReport(
   // superseded checkout. Asked twice, the two answers can diverge between
   // calls, and the report would certify a trust state its `threads[]`
   // contradicts.
+  // レポート全体で一度だけ判定して調査処理に渡す。
+  // 正しいワークツリーへの参照か確かめられなければ、そこから読む HEAD およびそれを使う worktreeStale の判定も信頼できない。
+  // このフラグはコード情報が過去のチェックアウトによるものかを伝える。
+  // 二度別々に調べると結果が変わり、レポートと threads[] の情報が矛盾しうる。
   const worktreeUntrusted = untrustedGitfile(worktree);
   const worktreeHeadSha =
     worktreeUntrusted === null
@@ -450,6 +528,8 @@ function writeCommentStatusReport(
   // fetch-pr, or after cleanup) or unusable — every thread's code facts then
   // degrade to 'unknown', which must not pass silently as if the files were
   // unchanged.
+  // HEAD が null なら、fetch-pr より前または片付けた後でワークツリーがないか、使用できない。
+  // 全スレッドのコード情報を unknown として、ファイルが変わっていないと誤解されないよう知らせる。
   const worktreeMissing = worktreeHeadSha === null;
   // Anchor facts (`line`, outdated) describe the LIVE head — the platform
   // maps comments against the latest diff it serves. Code facts
@@ -461,6 +541,11 @@ function writeCommentStatusReport(
   //  - headMovedDuringFetch: the head moved between the two samples, so the
   //    anchor facts may be mixed across commits even if the worktree happens
   //    to match the final head; that is a separate warning, not staleness.
+  // アンカー情報（line、outdated）はプラットフォームが提供する最新差分、すなわち現在の PR 先端に対するもの。
+  // コード情報（touchedBy、changedSinceComment）はレビュー対象のワークツリー先端に対するもの。
+  // worktreeStale はチェックアウトしたコードが PR 先端より古いことを示し、スレッドの staleWorktree もこの条件だけを指す。
+  // headMovedDuringFetch は 2 回の照会の間に先端が動き、行位置の情報が異なるコミットのものを含みうることを示す。
+  // ワークツリーが最後の先端と一致する場合にも起こるので、古さとは別の警告にする。
   const headMovedDuringFetch =
     liveHeadBefore !== '' &&
     liveHeadAfter !== '' &&
@@ -479,6 +564,9 @@ function writeCommentStatusReport(
   // carries a critical marker: an index that silently undercounts
   // blockers reads as complete, while the report's degradation contract
   // is an `error` a consumer sees.
+  // コメントの印からブロッカーに昇格させるときは、pr-context と同じくレビュー実行アカウントを確認し、レポートとコンテキストファイルの判定をそろえる。
+  // 投稿済みのルートに重大な指摘の印があり、識別照会が例外または空のログイン名（スタブやプロキシが終了値 0、出力なし）を返した場合は、ともに利用側に分かる error とする。
+  // ブロッカーが実際より少ない索引を完全な結果として返さないためである。
   let me = '';
   if (comments.length) {
     let lookupError: unknown = null;
@@ -508,6 +596,8 @@ function writeCommentStatusReport(
     // time here would let the two answers diverge (a timeout on one side, a
     // pointer swapped between them), and the report would certify a trust
     // state its own thread facts contradict.
+    // レポート全体で直前に得た判断を再利用する。
+    // 片方だけのタイムアウトや照会の間の参照先の変化で見解が分かれ、レポートと各スレッドの情報が矛盾するのを防ぐ。
     makeGitProbe(worktree, worktreeUntrusted),
     me,
   );
@@ -517,6 +607,9 @@ function writeCommentStatusReport(
     // top-level flag to see that. Keyed on worktreeStale specifically — a
     // head that merely moved mid-fetch while the worktree matches the final
     // head is NOT a superseded checkout.
+    // ワークツリーが古いという事実は、threads[] を jq で処理する利用側が最上位のフラグを覚えていなくても見えるよう、各スレッドにも記録する。
+    // 条件は worktreeStale のみ。
+    // 取得中に先端が動いても、ワークツリーが最後の先端と一致すれば古いチェックアウトではない。
     for (const t of threads) t.code.staleWorktree = true;
   }
   const summary = summarizeThreads(threads);
@@ -550,6 +643,8 @@ function writeCommentStatusReport(
     // Distinct from the missing-worktree warning below: the tree IS there, and
     // saying "run fetch-pr first" would send a reader to re-create a worktree
     // when what happened is that its pointer stopped being trustworthy.
+    // 下にあるワークツリー欠落の警告とは区別する。
+    // ここではツリー自体があり、信頼できなくなったのは参照先であるため、「先に fetch-pr を実行」と知らせてワークツリーの再作成に誘導しない。
     writeStdoutLine(
       `warning: the worktree at ${worktree} was not read — ${worktreeUntrusted}. ` +
         `Every thread's code facts (changedSinceComment, touchedBy) are \`unknown\`; ` +
@@ -580,6 +675,10 @@ function writeCommentStatusReport(
   // alphabetically-later files WHOLESALE (measured on a 71-thread PR: one
   // read showed 35 threads and lost 24 blocker-flagged ones), and cut JSON
   // is not merely incomplete but unparseable.
+  // 末尾の読み落としは pr-context も警告するが、ここではさらに影響が大きい。
+  // threads はパス順なので、途中で切れるとアルファベット順で後のファイルが丸ごと欠ける。
+  // 実測では 71 スレッドの PR が 1 回の読み取りで 35 件しか見えず、ブロッカーの印がある 24 件を失った。
+  // しかも途中で切れた JSON は解析もできない。
   if (json.length > DEFAULT_TRUNCATE_TOOL_OUTPUT_THRESHOLD) {
     writeStdoutLine(
       `warning: ${out} is ${json.length} chars; read_file returns the first ` +
@@ -590,6 +689,7 @@ function writeCommentStatusReport(
 }
 
 /** The degraded report both runners fall back to. */
+// 両プラットフォームが処理に失敗したときに使うレポート。
 function writeDegradedCommentStatusReport(
   args: { pr_number: string; owner_repo: string; out: string },
   msg: string,
@@ -606,6 +706,9 @@ function writeDegradedCommentStatusReport(
   // failure for a clean "nothing moved". Safe defaults + `error` let a
   // consumer that checks `error` see the failure and one that reads a fact
   // get a neutral value, never a misleading one.
+  // 成功時と同じフィールドに error を加えて返す。
+  // 簡略化して headDrift を省くと undefined が偽として読まれ、索引全体の失敗が「何も動いていない」という正常な結果に見えてしまう。
+  // 安全な既定値と error により、エラー確認側には失敗を、個別の事実を読む側には誤解を招かない中立値を返す。
   writeFileSync(
     out,
     JSON.stringify(
@@ -618,6 +721,9 @@ function writeDegradedCommentStatusReport(
         // the author, so a structural null (matching worktreeHeadSha below)
         // keeps a consumer that displays the author name from rendering a
         // blank as if it were a real empty value.
+        // 空文字列ではなく null。
+        // 成功時の空文字列はアカウント削除などにより著者が実際に存在しない状態を表す。
+        // 取得失敗では著者について何も分からないので、下の worktreeHeadSha と同様に null として、表示側が本当の空の名前のように扱わないようにする。
         prAuthor: null,
         liveHeadSha: '',
         liveHeadBefore: '',
@@ -626,6 +732,8 @@ function writeDegradedCommentStatusReport(
         // worktreeMissing from exactly that) and fail-safe: a degraded run
         // has no usable worktree, so `true` reads code facts as unavailable
         // rather than falsely asserting the worktree is present.
+        // 成功時も worktreeHeadSha が null なら worktreeMissing となるので、それに合わせる。
+        // 取得失敗時は使用可能なワークツリーがないため、true として、ワークツリーが存在すると誤って示す代わりにコード情報を利用不能と扱う。
         worktreeMissing: true,
         headDrift: false,
         headMovedDuringFetch: false,
@@ -634,6 +742,9 @@ function writeDegradedCommentStatusReport(
         // refuse", which is honest here — a degraded run never got as far as
         // asking. The absent-worktree flag above already carries the
         // unavailability.
+        // 成功レポートと同じ形式。
+        // null は検査で拒否された事実がないことを示し、ここでは判定に到達していないので正しい。
+        // 利用不能であることは上のワークツリー欠落フラグがすでに示す。
         worktreeUntrusted: null,
         summary: summarizeThreads([]),
         threads: [],
@@ -657,6 +768,9 @@ async function runCommentStatus(args: CommentStatusArgs): Promise<void> {
   // review. On any throw, write a minimal empty report so downstream jq
   // still parses, warn, and exit 0; Step 6 then re-derives statuses per
   // comment.
+  // SKILL.md に従い、索引の取得失敗がレビューを止めないようにする。
+  // 認証、ネットワーク、gh などで例外が出たら、後続の jq が読める最低限の空レポートを書き、警告して終了値 0 を返す。
+  // 証拠そのものは別にあるため、ステップ 6 で各コメントの状態を調べ直せる。
   try {
     ensureAuthenticated();
 
@@ -665,6 +779,9 @@ async function runCommentStatus(args: CommentStatusArgs): Promise<void> {
     // served, so a push landing mid-fetch would pair anchor facts from a newer
     // head with a stale drift comparison. If the two samples disagree the PR is
     // moving right now — treat it as drift.
+    // コメント取得前後に PR の現在の先端を照会する。
+    // GitHub は一覧を返す時点の差分にコメント行を対応付けるため、途中でプッシュされると、新しい先端のアンカー情報と古い先端によるずれの判定が組み合わさる。
+    // 2 つの結果が違うなら PR が動いていると判定する。
     const meta = JSON.parse(
       gh(
         'pr',
@@ -690,6 +807,9 @@ async function runCommentStatus(args: CommentStatusArgs): Promise<void> {
     // fallback, headMovedDuringFetch reads false — the safe default (assume the
     // head did not move) — and worktreeStale still compares the worktree against
     // liveHeadBefore, so a usable drift signal survives.
+    // 取得中の先端移動（headMovedDuringFetch）を検出するための 2 回目の照会。
+    // 補助情報なので、コメント取得後に一時的に失敗しても、すでにあるコメントとアンカー情報を捨てず liveHeadBefore に戻す。
+    // その場合 headMovedDuringFetch は false とし、worktreeStale は引き続き最初の先端とワークツリーを比較するので、使えるずれの情報が残る。
     let liveHeadAfter = liveHeadBefore;
     try {
       liveHeadAfter =
@@ -708,6 +828,7 @@ async function runCommentStatus(args: CommentStatusArgs): Promise<void> {
         ).headRefOid ?? liveHeadBefore;
     } catch {
       // Race-detection sample unavailable; liveHeadBefore is a usable fallback.
+      // 照会間の変化を確認する値が取れない場合は、取得前の liveHeadBefore を使える。
     }
 
     writeCommentStatusReport(args, {
@@ -727,6 +848,8 @@ async function runCommentStatus(args: CommentStatusArgs): Promise<void> {
  *  GitHub path; the platform differences are the data source (a1), the
  *  comment mapping (no commit anchors, explicit `outdated`), and the
  *  identity lookup (`a1 auth whoami`). */
+// Aone 側の実行処理。
+// レポート形式と失敗時の扱いは GitHub と同じで、データを a1 から取得すること、コメントにコミット位置がなく明示的な outdated を使うこと、本人確認に a1 auth whoami を使うことが異なる。
 async function runCommentStatusAone(args: CommentStatusArgs): Promise<void> {
   const { pr_number: prNumber, owner_repo: ownerRepo } = args;
   if (ownerRepo.indexOf('/') < 0) {
@@ -737,6 +860,9 @@ async function runCommentStatusAone(args: CommentStatusArgs): Promise<void> {
   // different MR than the caller's label (and the worktree path) carries.
   // The skill path rides parse-args' digit grammar; this is the direct-CLI
   // surface.
+  // 数値化の前に、fetch-pr と同じ構文で元の文字列を検証する。
+  // Number() だけでは先頭ゼロ、指数表記、先頭空白、小数点を含む表記も通り、問い合わせる MR と呼び出し側の表記やワークツリーのパスが異なるものを指しうる。
+  // スキル経由では parse-args が数字の構文を検証するが、ここでは CLI を直接呼ぶ場合も扱う。
   if (!/^[1-9]\d*$/.test(prNumber)) {
     throw new Error(
       'pr_number must be a positive integer (the Aone global MR id)',
@@ -751,11 +877,17 @@ async function runCommentStatusAone(args: CommentStatusArgs): Promise<void> {
     // throws and discards a fully fetched index over a query already
     // answered. The truthy form keeps the gate's legitimate empty-string
     // answer falling back to a fresh whoami.
+    // 入口の検査で得たアカウントを本人確認にも使う。
+    // presubmit の同じ処理もこの方法を取る。
+    // MR を取得した後に whoami をもう一度呼ぶと、一時障害のために、すでに答えが分かった問い合わせを理由として取得済みの索引全体を失う。
+    // 最初の答えが正当に空文字列なら、真偽で判定することで改めて whoami を呼ぶ。
     const gateAccount = ensureAoneAuthenticated();
 
     // The same two-sample race detection as the GitHub path: `sourceBranch`
     // IS the head under AGit-Flow, and an amend landing between the sample
     // and the comment list pairs anchor facts with a stale drift comparison.
+    // GitHub と同じく 2 回の照会で途中の変化を検出する。
+    // AGit-Flow では sourceBranch が先端なので、照会後、コメント一覧の取得までに amend されると、アンカー情報と古い先端による比較が食い違う。
     const before = getMrAuthorAndHead(mrId, ownerRepo);
     const prAuthor = before.author;
     const liveHeadBefore = before.headSha;
@@ -770,6 +902,7 @@ async function runCommentStatusAone(args: CommentStatusArgs): Promise<void> {
         getMrAuthorAndHead(mrId, ownerRepo).headSha || liveHeadBefore;
     } catch {
       // Race-detection sample unavailable; liveHeadBefore is a usable fallback.
+      // 照会間の変化を確認する値が取れない場合は、取得前の liveHeadBefore を使える。
     }
 
     writeCommentStatusReport(args, {

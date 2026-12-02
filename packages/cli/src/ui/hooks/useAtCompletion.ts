@@ -248,6 +248,9 @@ function atCompletionReducer(
       return { ...state, status: AtCompletionStatus.READY, isLoading: false };
     case 'SEARCH':
       // Keep old suggestions, don't set loading immediately
+      //
+      // 日本語
+      // 以前の候補を残し、すぐには読み込み中に切り替えない。
       return {
         ...state,
         status: AtCompletionStatus.SEARCHING,
@@ -262,6 +265,9 @@ function atCompletionReducer(
       };
     case 'SET_LOADING':
       // Only show loading if we are still in a searching state
+      //
+      // 日本語
+      // 読み込み中の表示を出すのは、まだ検索中の場合だけ。
       if (state.status === AtCompletionStatus.SEARCHING) {
         return { ...state, isLoading: action.payload, suggestions: [] };
       }
@@ -320,9 +326,15 @@ export function useAtCompletion(props: UseAtCompletionProps): void {
   }, [cwd, config]);
 
   // Reacts to user input (`pattern`) ONLY.
+  //
+  // 日本語
+  // ユーザー入力の pattern の変化だけに反応する。
   useEffect(() => {
     if (!enabled) {
       // reset when first getting out of completion suggestions
+      //
+      // 日本語
+      // 補完候補の表示を抜けた時点でリセットする。
       if (
         state.status === AtCompletionStatus.READY ||
         state.status === AtCompletionStatus.ERROR
@@ -341,13 +353,16 @@ export function useAtCompletion(props: UseAtCompletionProps): void {
     } else if (
       (state.status === AtCompletionStatus.READY ||
         state.status === AtCompletionStatus.SEARCHING) &&
-      pattern !== state.pattern // Only search if the pattern has changed
+      pattern !== state.pattern // Only search if the pattern has changed（パターンが変わった場合にだけ検索する。）
     ) {
       dispatch({ type: 'SEARCH', payload: pattern });
     }
   }, [enabled, pattern, state.status, state.pattern]);
 
   // The "Worker" that performs async operations based on status.
+  //
+  // 日本語
+  // 状態に応じて非同期処理を実行する部分。
   useEffect(() => {
     let cancelled = false;
 

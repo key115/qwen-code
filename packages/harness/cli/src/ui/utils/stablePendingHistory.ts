@@ -36,6 +36,8 @@ type MatchCandidate = {
  * that move because a sibling was inserted or committed retain their key and
  * synthetic numeric id.
  */
+// 実行中の履歴は、配列の位置ではなく項目の意味上の同一性に基づいて照合する。
+// 兄弟項目の挿入や確定で移動した項目でも、キーと合成した数値 ID を維持する。
 export function reconcileStablePendingHistory(
   previousState: StablePendingHistoryState,
   currentItems: readonly HistoryItemWithoutId[],
@@ -170,6 +172,7 @@ function pendingItemMatchScore(
     );
     // parseThought can move text from description to subject as soon as a
     // closing delimiter arrives, even though it is still the same live block.
+    // 終了区切りが到着すると、parseThought は同じ処理中のブロックであっても、テキストを description から subject に移すことがある。
     return progressiveScore || 600;
   }
 

@@ -11,20 +11,28 @@ import java.util.List;
  * same sha256 over the same NUL-joined identity tuple, byte for byte, so a
  * transition derives one input id across the control plane and the Harness.
  * The shared fixture pins the parity (PrWatchOperationsParityTest).
+ *
+ * TypeScript の PR 監視用生成契約を Java で再現する。同じ識別情報を同じ順番で NUL 区切りにし、
+ * 同一バイト列の SHA-256 を求めるため、制御プレーンと Harness で1回の遷移から同じ入力 ID
+ * を導出できる。共有フィクスチャを使う PrWatchOperationsParityTest で一致を固定する。
  */
 public final class PrWatchOperations {
-    /** The source of every PR-watch input, as the wake scheduler admits it. */
+    /** The source of every PR-watch input, as the wake scheduler admits it. （ウェイクスケジューラーが受理するすべての PR 監視入力のソース。） */
     public static final String PR_EVENT_INPUT_SOURCE = "pr_event";
 
-    /** The minimal slice-1 transition set (state_change is deferred). */
+    /** The minimal slice-1 transition set (state_change is deferred). （段階1で扱う最小限の遷移集合。state_change は後の段階に見送る。） */
     public static final List<String> PR_WATCH_TRANSITIONS =
             List.of("ci_failure", "merge_conflict", "head_change");
 
-    /** Number.MAX_SAFE_INTEGER: the TS contract's positive-integer bound. */
+    /** Number.MAX_SAFE_INTEGER: the TS contract's positive-integer bound.
+     * TypeScript 契約の正整数の上限 Number.MAX_SAFE_INTEGER。
+     */
     private static final long MAX_SAFE_INTEGER = 9007199254740991L;
     private static final String SEPARATOR = Character.toString((char) 0);
 
-    /** The TS envelope bounds (MANAGED_PR_WATCH_LIMITS), mirrored. */
+    /** The TS envelope bounds (MANAGED_PR_WATCH_LIMITS), mirrored.
+     * TypeScript のエンベロープの上限 MANAGED_PR_WATCH_LIMITS と同じ値。
+     */
     public static final int MAX_TEXT_CHARS = 32_000;
     public static final int MAX_ENVELOPE_BYTES = 64 * 1024;
     public static final int MAX_EVIDENCE_CHARS = 4_000;
@@ -49,6 +57,11 @@ public final class PrWatchOperations {
      * (not the raw wire text), so a request the route accepts is a request the
      * Harness can admit; otherwise the row would stage permanently and every
      * redelivery would replay the same un-admittable payload.
+     *
+     * TypeScript の prWatchInputText とバイト単位で一致する、Harness が生の本文を包んでモデルに提示
+     * するプロンプト。入口で制限するのは生の転送テキストでなくラップ後のプロンプトである。
+     * これで経路が受理した要求を Harness も受け付けられる。さもないと行が仮登録されたまま残り、
+     * 再配送のたびに同じ受理不能なペイロードを再生してしまう。
      */
     public static String prWatchInputText(String owner, String repo,
             long prNumber, String transition, String headSha, String evidence,
@@ -76,6 +89,11 @@ public final class PrWatchOperations {
      * durable per-PR occurrence counter and joins LAST: a legitimate
      * recurrence (dirty-clean-dirty on one head, head A-B-A) is a new episode
      * and must derive a new input id, never dedupe into the first admission.
+     *
+     * 監視中の PR の1回の遷移を識別し、同じ発生分を再配信したときは同じ ID を導出する。episode
+     * はアダプターが永続化する PR 単位の発生カウンターで、識別情報の最後に連結する。同じ head の
+     * dirty → clean → dirty や head の A → B → A は正当な別の発生であり、新しい入力 ID を取り、
+     * 初回の受理と重複扱いしない。
      */
     public static String prWatchInputId(String tenantId,
             String channelInstanceId, String owner, String repo,
@@ -92,7 +110,7 @@ public final class PrWatchOperations {
                 .getBytes(StandardCharsets.UTF_8)) + ":input";
     }
 
-    /** The stable identity of a PR-watch binding (one per PR per channel). */
+    /** The stable identity of a PR-watch binding (one per PR per channel). （PR 監視バインディングの安定した識別子。チャネルと PR の組ごとに1つ。） */
     public static String prWatchBindingId(String tenantId,
             String channelInstanceId, String owner, String repo,
             long prNumber) {

@@ -6,6 +6,9 @@ import com.fasterxml.jackson.databind.JsonNode;
 /**
  * Producer calls that admit an operation, drain the verifier and return the verified receipt.
  * A recorded failure is thrown with its safe status and code, as the HTTP adapter reports it.
+ *
+ * 操作を受け付け、検証処理を消化して検証済みの受領記録を返す生成側の呼び出し。
+ * 失敗の記録があれば、HTTP アダプターと同じく安全に公開できるステータスとコードで例外を投げる。
  */
 public final class PublicationVerification {
     private final ToolPublicationDataStore data;
@@ -54,6 +57,7 @@ public final class PublicationVerification {
         if ("PENDING".equals(status.path("state").asText())) {
             while (data.verifyNextOperation()) {
                 // Run every due verification, including this operation's.
+                // 今回の操作を含め、実行時刻に達した検証をすべて処理する。
             }
             status = data.operationStatus(key, publicationId, token, operationId);
         }

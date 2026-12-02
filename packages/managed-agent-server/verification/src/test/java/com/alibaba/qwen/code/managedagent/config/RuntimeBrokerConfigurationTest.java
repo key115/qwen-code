@@ -11,6 +11,10 @@ import static org.assertj.core.api.Assertions.assertThat;
 /** The real F1 rig could not be darker: the relay never ran in the real
  * Spring app because nothing registered this bean. A deletion of the
  * bean must fail this test even when every mock-injected suite stays
+ *
+ * 実際の F1 の検証環境ではこの Bean が登録されず、実際の Spring アプリでリレーが一度も動作してい
+ * なかった。モックを注入するすべてのテストが通っても、Bean を削除すればこのテストは失敗する必要
+ * がある。
  * green. */
 class RuntimeBrokerConfigurationTest {
     @Test

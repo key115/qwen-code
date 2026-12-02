@@ -2,7 +2,7 @@ package com.alibaba.qwen.code.daemon;
 
 import java.util.Map;
 
-/** The control plane's durable assignment of one Session to a process incarnation. */
+/** The control plane's durable assignment of one Session to a process incarnation. （制御プレーンが永続化する、1 つの Session と特定のプロセス実体との割り当て。） */
 public final class HostedHarnessPlacement {
     private final String instanceId;
     private final String bootId;

@@ -48,6 +48,8 @@ vi.mock('node:fs', async (importOriginal) => {
     // assertWritableOutPath must not consult AMBIENT filesystem state through
     // the partial mock: a stray directory at the shared /tmp path would fail
     // the suite for a reason invisible in the repo.
+    // 部分モックを通じて assertWritableOutPath が実際のファイルシステムを参照しないようにする。
+    // 共有の /tmp の該当パスにたまたまディレクトリがあるだけで、リポジトリからは分からない理由でテストが失敗してしまう。
     existsSync: () => false,
     statSync: () => {
       throw new Error('statSync: path does not exist (mocked)');
@@ -91,6 +93,9 @@ describe('runFetchDiff', () => {
     });
     // resolve()d on both sides: a literal '/tmp/...' fails on Windows.
     // latin1 write preserves ghRaw's byte fidelity (Latin-1/Shift-JIS diffs).
+    // 比較の両側で resolve() する。
+    // '/tmp/...' の文字列をそのまま使うと Windows で失敗する。
+    // latin1 で書き込むことで ghRaw が返した Latin-1 や Shift-JIS の差分のバイトもそのまま保つ。
     expect(writeFileSyncMock).toHaveBeenCalledWith(
       resolve(OUT),
       'diff --git a/x b/x\n+one\n+two\n',
@@ -124,6 +129,8 @@ describe('runFetchDiff', () => {
     expect(result.chars).toBe(0);
     // Never '\n': plan-diff parses a one-blank-line file as 1 line with zero
     // files and dies with a coverage error instead of the empty-plan branch.
+    // 改行だけのファイルにはしない。
+    // plan-diff は空行一つを「一行あるがファイルはゼロ」と解析し、空の計画を扱う経路を通らずカバレッジ不足のエラーになってしまう。
     expect(writeFileSyncMock).toHaveBeenCalledWith(resolve(OUT), '', 'latin1');
   });
 });
@@ -172,10 +179,14 @@ describe('fetchDiffCommand handler', () => {
     // ensureAuthenticated spawns the first real gh process (`gh auth
     // status`), so the ordering must hold against it too, not just the
     // data call.
+    // ensureAuthenticated が最初の実際の gh プロセス（`gh auth status`）を起動する。
+    // データの取得だけでなく、その起動に対しても呼び出し順を確認する。
     expect(hostOrder).toBeLessThan(Math.min(authOrder, ghOrder));
     // The other half of the invariant (#9194): the data fetch must not
     // precede authentication — a gh call that beats `gh auth status` races
     // the very credential it depends on.
+    // 条件のもう一方（#9194）は、認証より先にデータを取得しないこと。
+    // `gh auth status` を追い越して gh を呼ぶと、自身が必要とする認証の確認と競合する。
     expect(authOrder).toBeLessThan(ghOrder);
   });
 
@@ -205,12 +216,16 @@ describe('fetchDiffCommand handler', () => {
     expect(ghRawMock).not.toHaveBeenCalled();
     // The usage error must preempt the auth gate — `gh auth login` can
     // never repair the invocation.
+    // 引数の誤りは認証確認より先に報告する。
+    // `gh auth login` を実行しても引数の誤りは解消しない。
     expect(ensureAuthenticatedMock).not.toHaveBeenCalled();
   });
 
   it('a repeated --out is a usage error before anything is fetched', () => {
     // yargs hands a repeated flag over as an array; joined with String() it
     // became the single path "a,b" and the output was written there.
+    // yargs は重複指定したフラグを配列で渡す。
+    // 以前は String() で一つのパス「a,b」に連結し、そこに出力を書き込んでいた。
     (fetchDiffCommand.handler as (a: unknown) => void)({
       _: [],
       $0: 'qwen',
@@ -237,6 +252,7 @@ describe('fetchDiffCommand handler', () => {
     expect(process.exitCode).toBe(2);
     // Reset so the second assertion verifies the guard assigns the code,
     // not that it rides the first invocation's residue.
+    // 二度目の検証で、前の呼び出しが残した終了コードではなく、検査自身が設定した値を確認できるようリセットする。
     process.exitCode = undefined;
     (fetchDiffCommand.handler as (a: unknown) => void)({
       _: [],
@@ -298,6 +314,8 @@ describe('fetch-diff — the scratch directory guard', () => {
   it('guards an --out under .qwen/tmp, and only there', () => {
     // Lightweight mode's first writer into `.qwen/tmp`: the shared entry
     // guard refuses a workspace-planted link before the diff lands.
+    // 軽量モードで最初に `.qwen/tmp` へ出力する処理。
+    // 差分を書き込む前に、共通の入口検査でワークスペースに置かれたリンクを拒否する。
     ghRawMock.mockReturnValue('d');
     ensureReviewTmpDirMock.mockClear();
     writeFileSyncMock.mockClear();
@@ -313,11 +331,15 @@ describe('fetch-diff — the scratch directory guard', () => {
     ).toThrow(/symbolic link/);
     expect(ensureReviewTmpDirMock).toHaveBeenCalledWith('fetch-diff');
     // …and the refusal came BEFORE the write, or the guard is decoration.
+    // 検査が実際に保護として機能するには、拒否が書き込みより前でなければならない。
     expect(writeFileSyncMock).not.toHaveBeenCalled();
     // The scratch directory ITSELF is equal to the guard's path, not under
     // it, and still has to reach the guard. (The write that follows would
     // then die EISDIR — this pins which paths are GUARDED, not which are
     // usable.)
+    // 作業用ディレクトリ自体は検査対象パスの下ではなく同じパスだが、これも検査に通す必要がある。
+    // その後の書き込みは EISDIR になる。
+    // ここで確かめるのは、利用可能なパスではなく、どのパスを検査するかという点。
     ensureReviewTmpDirMock.mockClear();
     runFetchDiff({
       prNumber: 1,

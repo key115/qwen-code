@@ -8,6 +8,7 @@ public class SessionMode extends Meta {
     private String description;
 
     // Getters and setters
+    // ゲッターとセッター
     public String getId() {
         return id;
     }

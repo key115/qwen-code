@@ -9,7 +9,7 @@ import { promises as fs } from 'node:fs';
 import * as path from 'node:path';
 import { getTaskOutputDir, isNodeError, runLogger } from '@qwen-code/core';
 
-const RETENTION_PERIOD_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
+const RETENTION_PERIOD_MS = 7 * 24 * 60 * 60 * 1000; // 7 days （7 日間）
 
 export interface BackgroundLogCleanupResult {
   scanned: number;
@@ -23,6 +23,9 @@ export interface BackgroundLogCleanupResult {
  *
  * @param debugMode Whether to log detailed debug information.
  */
+// 7 日より古いタスク出力ファイルを削除する。
+// TaskOutput ディレクトリで .output ファイルを探す。
+// 引数：debugMode：詳細なデバッグ情報を記録するかどうか。
 export async function cleanupBackgroundLogs(
   debugMode: boolean = false,
 ): Promise<BackgroundLogCleanupResult> {
@@ -39,6 +42,7 @@ export async function cleanupBackgroundLogs(
       entries = await fs.readdir(outputDir, { withFileTypes: true });
     } catch (error) {
       // Directory doesn't exist, nothing to clean up
+      // ディレクトリがないので削除対象もない。
       if (!(isNodeError(error) && error.code === 'ENOENT')) {
         result.failed++;
       }
@@ -77,6 +81,7 @@ export async function cleanupBackgroundLogs(
   } catch (error) {
     result.failed++;
     // Best-effort cleanup, don't let it crash the CLI
+    // 後片付けは可能な範囲で行い、失敗しても CLI を異常終了させない。
     if (debugMode) {
       runLogger.warn('Task output cleanup failed:', error);
     }

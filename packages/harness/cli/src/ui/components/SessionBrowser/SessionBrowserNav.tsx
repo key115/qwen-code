@@ -15,6 +15,7 @@ import { useI18nService } from '../../i18n/index.js';
 /**
  * Search input display component.
  */
+// 検索入力欄を表示するコンポーネント。
 export const SearchModeDisplay = ({
   state,
 }: {
@@ -33,6 +34,7 @@ export const SearchModeDisplay = ({
 /**
  * No results display component for empty search results.
  */
+// 検索結果が0件のときの表示。
 export const NoResultsDisplay = ({
   state,
 }: {

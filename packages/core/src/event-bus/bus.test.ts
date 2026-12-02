@@ -280,6 +280,9 @@ describe('LoopEventBus', () => {
     );
     await flush();
     // The shared chain is held by the first listener; the second cannot overtake.
+    //
+    // 日本語
+    // 共有チェーンは最初のリスナーが実行中なので、2番目のリスナーは先に進めません。
     expect(seen).toEqual(['first-start']);
     gate.resolve();
     await flush();

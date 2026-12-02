@@ -7,5 +7,6 @@ import static com.alibaba.acp.sdk.protocol.client.response.terminal.KillTerminal
 public class KillTerminalCommandResponse extends Response<KillTerminalCommandResponseResult> {
     public static class KillTerminalCommandResponseResult {
         // Empty result class as per schema
+        // スキーマでフィールドが定義されていない結果を表すクラス。
     }
 }

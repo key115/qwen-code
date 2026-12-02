@@ -8,6 +8,9 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import type { AgentSpawnConfig } from './types.js';
 
 // ─── Hoisted mocks for iterm-it2 ────────────────────────────────
+//
+// 日本語
+// ─── iterm-it2 用に巻き上げて登録するモック ───
 const hoistedVerifyITerm = vi.hoisted(() => vi.fn());
 const hoistedItermSplitPane = vi.hoisted(() => vi.fn());
 const hoistedItermRunCommand = vi.hoisted(() => vi.fn());
@@ -25,6 +28,9 @@ vi.mock('./iterm-it2.js', () => ({
 }));
 
 // ─── Hoisted mocks for node:fs/promises ─────────────────────────
+//
+// 日本語
+// ─── node:fs/promises 用に巻き上げて登録するモック ───
 const hoistedFsMkdir = vi.hoisted(() => vi.fn());
 const hoistedFsReadFile = vi.hoisted(() => vi.fn());
 const hoistedFsRm = vi.hoisted(() => vi.fn());
@@ -36,6 +42,9 @@ vi.mock('node:fs/promises', () => ({
 }));
 
 // Mock debug logger
+//
+// 日本語
+// デバッグロガーをモックします。
 vi.mock('../../utils/debugLogger.js', () => ({
   createDebugLogger: () => ({
     info: vi.fn(),
@@ -68,6 +77,9 @@ function setupDefaultMocks(): void {
   hoistedItermCloseSession.mockResolvedValue(undefined);
   hoistedFsMkdir.mockResolvedValue(undefined);
   // Default: marker file doesn't exist yet (agent still running)
+  //
+  // 日本語
+  // 既定ではマーカーファイルはまだ存在せず、エージェントは実行中です。
   hoistedFsReadFile.mockRejectedValue(new Error('ENOENT'));
   hoistedFsRm.mockResolvedValue(undefined);
 }
@@ -95,7 +107,7 @@ describe('ITermBackend', () => {
     }
   });
 
-  /** init(), then spawn each agent; `[id, sessionId]` queues split's result. */
+  /** init(), then spawn each agent; `[id, sessionId]` queues split's result. （init() の後、各エージェントを起動します。`[id, sessionId]` の組で、ペイン分割の戻り値を順に設定します。） */
   async function start(...agents: Array<string | [string, string]>) {
     await backend.init();
     for (const agent of agents) {
@@ -111,7 +123,7 @@ describe('ITermBackend', () => {
   }
   const runCommandArg = () =>
     hoistedItermRunCommand.mock.calls[0]![1] as string;
-  /** Spawns 'a', then makes its exit marker read `marker` and polls once. */
+  /** Spawns 'a', then makes its exit marker read `marker` and polls once. （'a' を起動し、終了マーカーの読み取り結果を `marker` に設定して、1 回ポーリングします。） */
   async function exitWithMarker(marker: string) {
     await start('a');
     const exitCallback = onExit();
@@ -169,6 +181,9 @@ describe('ITermBackend', () => {
     await start(['agent-1', 'sess-1'], ['agent-2', 'sess-2']);
 
     // Second split should use the first agent's session as source
+    //
+    // 日本語
+    // 2 回目の分割は、最初のエージェントのセッションを分割元にする必要があります。
     expect(hoistedItermSplitPane).toHaveBeenLastCalledWith('sess-1');
   });
 
@@ -191,6 +206,9 @@ describe('ITermBackend', () => {
   });
 
   // ─── buildShellCommand (env key validation) ────────────────
+  //
+  // 日本語
+  // ─── buildShellCommand の環境変数名の検証 ───
 
   it.each([
     ['rejects invalid environment variable names', 'FOO BAR'],
@@ -216,11 +234,17 @@ describe('ITermBackend', () => {
   });
 
   // ─── buildShellCommand (atomic marker write) ──────────────
+  //
+  // 日本語
+  // ─── buildShellCommand の終了マーカーのアトミックな書き込み ───
 
   it('builds command with atomic exit marker write', async () => {
     await start('a');
 
     // Should contain write-then-rename pattern
+    //
+    // 日本語
+    // 書き込んでから名前を変更する処理が含まれていることを確認します。
     expect(runCommandArg()).toMatch(/echo \$\? > .+\.tmp.+ && mv .+\.tmp/);
   });
 
@@ -364,6 +388,9 @@ describe('ITermBackend', () => {
     await vi.advanceTimersByTimeAsync(600);
 
     // Reset to track future reads; advancing further should not poll anymore
+    //
+    // 日本語
+    // 以後の読み取りだけを追跡するためにリセットします。さらに時間を進めてもポーリングは再開しません。
     hoistedFsReadFile.mockClear();
     await vi.advanceTimersByTimeAsync(2000);
     expect(hoistedFsReadFile).not.toHaveBeenCalled();
@@ -388,6 +415,9 @@ describe('ITermBackend', () => {
     await start('a');
 
     // Marker never appears (readFile keeps throwing)
+    //
+    // 日本語
+    // マーカーは一度も現れません。readFile は引き続き例外を送出します。
     const waitPromise = backend.waitForAll(1000);
     await vi.advanceTimersByTimeAsync(1100);
 
@@ -450,6 +480,9 @@ describe('ITermBackend', () => {
   it('resizeAll is a no-op', async () => {
     await backend.init();
     // Should not throw
+    //
+    // 日本語
+    // 例外を送出しないことを確認します。
     backend.resizeAll(80, 24);
   });
 

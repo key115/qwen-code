@@ -76,6 +76,8 @@ public class ManagedSessionResourcesService {
             // Bundle commands share the skill item list but are not Skills;
             // admitting them here would show them as Skills and count them
             // against the Session Skill catalog limit.
+            // バンドルコマンドはスキルと項目一覧を共有するが、スキルそのものではない。
+            // ここで許可するとスキルとして表示され、Session のスキルカタログの上限にも計上される。
             if ("skill".equals(skill.path("kind").asText()) && skill.path("userInvocable").asBoolean()) {
                 visible.add(new WebShellSkill(skill.get("name").textValue(), skill.get("description").textValue()));
             }

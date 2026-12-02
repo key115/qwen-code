@@ -74,6 +74,8 @@ class ManagedChildRunRecordContractTest {
             // The kind the merged record carries decides the task kind, so
             // each valid case pins its own mapping: a Shell projects
             // background_shell, a child Session kind its own name.
+            // 統合したレコードの種別がタスク種別を決めるため、有効ケースごとに対応を確認する。Shell は
+            // background_shell、子セッションの各種別は自身の名前に投影される。
             if (fixture.get("valid").booleanValue()) {
                 String kind = record.get("kind").textValue();
                 assertEquals("shell".equals(kind) ? "background_shell" : kind,
@@ -86,6 +88,8 @@ class ManagedChildRunRecordContractTest {
                         () -> body.require().accept(record), id);
                 // Every invalid case names the clause that must refuse it,
                 // so a masked guard can never slip a fixture green.
+                // 各無効ケースは拒否すべき検査項目を指定する。別の検査が先に拒否して、本来のガードの不備を
+                // 見逃すことを防ぐ。
                 assertTrue(refused.getMessage().contains(fixture.get("error").textValue()),
                         id + ": " + refused.getMessage());
             }
@@ -123,6 +127,8 @@ class ManagedChildRunRecordContractTest {
         // The validator refuses any other kind before these run; past it, an
         // unlisted kind still joins no child Session rule and projects no
         // task kind by default.
+        // これらの処理より先に、バリデーターがほかの種別をすべて拒否する。それでも一覧にない種別が通った
+        // 場合は該当する子セッション規則がなく、デフォルトではタスク種別を投影しない。
         ObjectNode unlisted = templates.get("child_agent").deepCopy();
         unlisted.put("kind", "unregistered");
         assertFalse(ManagedExtensionRecords.isChildSessionRun(unlisted));

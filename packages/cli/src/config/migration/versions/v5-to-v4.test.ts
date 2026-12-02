@@ -116,6 +116,9 @@ describe('V5ToV4Migration', () => {
         anthropic: [{ id: 'claude-3' }],
       });
       // vertex-ai -> gemini is the key-derived protocol, so no warning.
+      //
+      // 日本語
+      // vertex-ai -> gemini はキーから導くプロトコルなので、警告しない。
       expect(warnings).toEqual([]);
     });
 

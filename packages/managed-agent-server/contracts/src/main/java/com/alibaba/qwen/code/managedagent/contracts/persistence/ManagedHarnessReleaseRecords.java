@@ -5,7 +5,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import java.util.List;
 import java.util.Set;
 
-/** A private control receipt, not a task, run, or business Session boundary. */
+/** A private control receipt, not a task, run, or business Session boundary. （内部制御用の受領記録。タスク、run、業務上の Session の境界を表すものではない。） */
 public final class ManagedHarnessReleaseRecords {
     private ManagedHarnessReleaseRecords() {
     }

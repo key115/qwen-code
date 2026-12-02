@@ -35,6 +35,8 @@ export interface SkillProvider {
  * Load one scope in compatibility precedence order:
  * commands < .agents/skills < .qwen/skills.
  */
+// 1 つのスコープを互換性の優先順位（commands < .agents/skills
+// < .qwen/skills）に従って読み込む。
 export async function loadSkillDirectorySet(
   directories: SkillDirectorySet,
 ): Promise<{ skills: SkillDefinition[]; loadErrors: SkillLoadError[] }> {

@@ -11,6 +11,7 @@ import {
   type CommandSettings,
 } from '../../config/createCliSettingsService.js';
 // File for 'qwen mcp remove' command
+// 'qwen mcp remove' コマンドの実装。
 import { Command, Option } from '@commander-js/extra-typings';
 import {
   BRAND_CLI_BIN,
@@ -23,6 +24,7 @@ type Scope = 'user' | 'local' | 'project';
 
 export interface RemoveMcpServerCommandOptions extends McpCommandOptions {
   /** Supply runtime auth ownership for the removed configuration. */
+  // 削除した設定に対応する実行時の認証の所有者情報を渡す。
   prepareServerConfig?: (config: MCPServerConfig) => MCPServerConfig;
 }
 
@@ -48,12 +50,14 @@ async function describeScopeLocation(
 }
 
 // Cleanup uses the removed entry; historical environment values are unknown.
+// 後片付けには削除したエントリーを使う。当時の環境変数の値は分からない。
 async function cleanupOauthCredentials(
   name: string,
   config: MCPServerConfig,
   prepareServerConfig?: RemoveMcpServerCommandOptions['prepareServerConfig'],
 ): Promise<void> {
   // Preserve the configured transport's existing cleanup eligibility.
+  // 設定された通信方式について、後片付けの対象にする従来の条件を保つ。
   if (config.type !== 'http' && config.type !== 'sse') return;
   try {
     const runtimeConfig = prepareServerConfig?.(config) ?? config;
@@ -62,6 +66,7 @@ async function cleanupOauthCredentials(
     );
   } catch (err) {
     // Credential cleanup must not fail an already completed config removal.
+    // 認証情報の後片付けに失敗しても、すでに完了した設定の削除を失敗扱いしない。
     const message = err instanceof Error ? err.message : String(err);
     process.stderr.write(
       `Warning: failed to remove stored OAuth credentials for "${name}": ${message}\n`,
@@ -83,6 +88,7 @@ async function removeMcpServerCommand(
     await import('../../config/localSettings.js');
 
   // Explicit scope: remove only from that scope, error if not present.
+  // スコープを明示した場合はそのスコープだけから削除し、存在しなければエラーにする。
   if (scope) {
     const typedScope = scope as Scope;
     const mcpServers = getMcpServersByScope(
@@ -125,6 +131,7 @@ async function removeMcpServerCommand(
   }
 
   // No scope specified: resolve by searching all scopes.
+  // スコープを省略した場合は、すべてのスコープから探す。
   const scopes = findMcpServerScopes(
     name,
     cwd,
@@ -175,6 +182,7 @@ async function removeMcpServerCommand(
   }
 
   // Multiple scopes: list them and require the user to specify.
+  // 複数のスコープで見つかったら一覧を表示し、利用者にスコープの指定を求める。
   const lines: string[] = [
     `Error: MCP server "${name}" exists in multiple scopes:`,
   ];

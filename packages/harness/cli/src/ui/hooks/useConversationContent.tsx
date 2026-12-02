@@ -66,6 +66,10 @@ const getProjectedHistoryItemKey = (entry: ProjectedHistoryItem) =>
 // per streamed token batch — otherwise every token batch rebuilds the whole
 // static-history projection and element array (O(history) per frame on long
 // sessions, the streaming CPU spikes reported as "CPU 占用动不动 80%").
+// ナレーションが無効なことを示すフラグを一定に保つ。
+// 新しい配列を都度作らず共有定数を返せば、ストリーミングのトークン群が届くたびに保留中の項目が変わっても、後段の augmentedHistory、historyItems、virtualizedData のメモ化結果を使い続けられる。
+// そうでないと毎回、静的な履歴の表示用データと要素配列の全体を作り直す。
+// 長いセッションではフレームごとに O(history) かかり、「CPU 占用动不动 80%」と報告されたようにストリーミング中の CPU 使用率が急増する。
 const EMPTY_SUPPRESS_NARRATION_FLAGS: readonly boolean[] = [];
 
 export function useConversationContent() {
@@ -115,6 +119,7 @@ export function useConversationContent() {
 
   // Collapse consecutive read-only tool groups into single merged groups
   // to reduce visual clutter during exploration sequences.
+  // 探索中の表示が煩雑にならないよう、連続する読み取り専用のツールグループを一つにまとめる。
   const collapsedHistory = useMemo(
     () =>
       collapseReadOnlyGroups(
@@ -178,6 +183,7 @@ export function useConversationContent() {
     [pendingHistoryItems, uiState.conversationKey],
   );
   // Do not let an abandoned concurrent render advance pending item identities.
+  // 破棄された並行描画によって保留中の項目の識別子が先に進まないようにする。
   useLayoutEffect(() => {
     pendingHistoryStateRef.current = pendingHistoryState;
   }, [pendingHistoryState]);
@@ -332,16 +338,21 @@ export function useConversationContent() {
   // TODO(jacobr): we should return true for all messages that are not
   // interactive. Assistant messages and Tool results that are not scrollable,
   // collapsible, or clickable should also be tagged as static in the future.
+  // jacobr の TODO。
+  // 操作できないメッセージはすべて true を返すようにしたい。
+  // スクロール、折りたたみ、クリックのいずれもできないアシスタントのメッセージやツール結果は、将来は静的と指定する。
   const isStaticItem = useCallback(
     (item: (typeof virtualizedData)[number]) => item.type === 'header',
     [],
   );
 
   // Agent transcript view: when viewing a subagent, replace main content
+  // サブエージェントの記録を表示するときは、メインの内容を差し替える。
   const registry = useTaskRegistry();
   const registryVersion = useTaskRegistryVersion(registry);
   const viewedAgentTask = useMemo(() => {
     // `registryVersion` intentionally invalidates this memo when TaskRegistry emits.
+    // TaskRegistry からの通知でこのメモ化結果を作り直すため、registryVersion を依存値に含める。
     void registryVersion;
     if (!uiState.viewedAgentTaskId || !registry) return undefined;
     const task = registry.get(uiState.viewedAgentTaskId);

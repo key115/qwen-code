@@ -16,6 +16,9 @@ vi.mock('chokidar', () => ({ watch: mocks.watch }));
 // Some assertions are captured without `await` on purpose: the handler must
 // attach before fake timers advance, so the rejection is never unhandled. The
 // captured promise is awaited further down in each of those cases.
+// 一部のアサーションでは意図的に `await` を後に回す。
+// 疑似タイマーを進める前にハンドラーを登録しておくと、拒否が未処理にならない。
+// 保持した Promise は各ケースの後段で待つ。
 afterEach(() => vi.useRealTimers());
 
 function createPool() {

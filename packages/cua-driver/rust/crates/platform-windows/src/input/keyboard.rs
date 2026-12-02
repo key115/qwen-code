@@ -14,6 +14,21 @@
 //! `ValuePattern.SetValue` injection lives in the tools layer alongside
 //! the existing `set_value` tool; this module deliberately stays
 //! Win32-only so the unit tests don't depend on UIA initialisation.
+//!
+//! PostMessage による、バックグラウンドへのキー入力。
+//!
+//! WM_CHAR は文字コードを送り、テキスト入力には単純で信頼性が高い。WM_KEYDOWN と WM_KEYUP は
+//! Enter、Tab、矢印、ファンクションキーなど、表示可能な文字に対応しないキーに使う。
+//!
+//! メッセージはすべて PostMessageW で非同期に送るため、フォーカスを奪わない。
+//!
+//! 現行の XAML、WinUI3、UWP は CoreInput ディスパッチャーがシステム入力キューのイベントだけ
+//! を処理し、ポストされたメッセージは処理しないため、PostMessage によるキー入力を
+//! 受け付けない。そこで [`is_xaml_host_hwnd`] を公開し、`type_text` などの
+//! 呼び出し元がこうした対象に別の入力経路を選べるようにする。振り分けは CUA-543
+//! と `tools::impl_::TypeTextTool` を参照。UIA の `ValuePattern.SetValue` を
+//! 実際に使う処理は、既存の `set_value` と同じツール層にある。このモジュールは
+//! 意図的に Win32 だけを使い、単体テストが UIA の初期化に依存しないようにする。
 
 use anyhow::{bail, Result};
 use std::thread::sleep;
@@ -43,6 +58,17 @@ use windows::Win32::UI::WindowsAndMessaging::{
 // underneath. Diagnostic data captured by `tools::DebugWindowInfoTool`
 // (see CUA-543) confirms `notepad.exe` is the reliable signal for modern
 // Notepad; class name is not.
+// XAML または UWP のホストの検出。
+//
+// 経路選択では、次の二条件の少なくとも一方が成立するかを調べる。
+// 1. トップレベルウィンドウのクラス名が既知の XAML ホストクラスと一致する。
+// 2. 所有プロセスの .exe のベース名が、XAML をホストする既知の .exe と一致する。
+//
+// 二つのうち、より信頼できるのは EXE のベース名である。セッションをまたぐと `GetClassNameW` が
+// 何も返さないことがあるうえ、Windows 11 のメモ帳のような新しいアプリは、
+// 描画に XAML を使っていても従来の `"Notepad"` ウィンドウクラスを保持している。
+// `tools::DebugWindowInfoTool` が取得した診断データ（CUA-543 参照）から、
+// 新しいメモ帳の判定にはクラス名より `notepad.exe` が信頼できると確認した。
 
 const XAML_HOST_CLASSES: &[&str] = &[
     "ApplicationFrameWindow",
@@ -59,6 +85,12 @@ const XAML_HOST_EXES: &[&str] = &[
     "photos.exe",               // UWP Photos
     "systemsettings.exe",       // modern Settings
 ];
+// notepad.exe は Windows 11 の新しいメモ帳（UWP パッケージ）。
+// calculatorapp.exe は UWP 版の電卓。
+// calc.exe は Windows 11 の一部のビルドが直接公開するスタブ。
+// applicationframehost.exe は UWP 共通のフレームホスト。
+// photos.exe は UWP 版のフォト。
+// systemsettings.exe は新しい「設定」アプリ。
 
 fn class_name(hwnd: HWND) -> Option<String> {
     let mut buf = [0u16; 256];
@@ -109,6 +141,9 @@ fn owning_exe_basename(hwnd: HWND) -> Option<String> {
 /// `true` iff the given HWND should bypass the PostMessage keyboard
 /// path and route through UIA patterns (or another non-PostMessage
 /// mechanism). See module docs + CUA-543 for the routing rationale.
+///
+/// 指定の HWND で、PostMessage のキー入力経路の代わりに UIA パターンなどを
+/// 使うべき場合に限り `true`。経路選択の理由はモジュール文書と CUA-543 を参照。
 pub fn is_xaml_host_hwnd(hwnd: u64) -> bool {
     let h = HWND(hwnd as *mut _);
     if let Some(cls) = class_name(h) {
@@ -140,6 +175,19 @@ const KEY_DELAY_MS: u64 = 4;
 /// message successfully but leaves the renderer untouched. More than one of
 /// those threads can retain a focused HWND, so choose the deepest focused
 /// descendant rather than whichever thread happens to enumerate first.
+///
+/// 対象配下の UI スレッドのいずれかで、`parent` の子孫に当たる子ウィンドウがフォーカスを
+/// 持っていれば、そのウィンドウを返す。なければ `None`。`PostMessage(WM_CHAR/WM_KEYDOWN)` の
+/// 送信先をトップレベルのフレームから、Notepad++ の Scintilla や WordPad の RichEdit など、
+/// 実際の編集コントロールに変更するために使う。通常のトップレベル WindowProc は
+/// キーのメッセージを編集用の子ウィンドウに自動転送しないため、この探索がないと
+/// テキスト部分が子 HWND にあるアプリでは `type_text` が何も入力しないまま終わる。
+///
+/// WebView2 などの埋め込みレンダラーでは、フォーカス中の子ウィンドウがネイティブの
+/// トップレベルフレームと別の UI スレッドにある場合がある。したがって子孫の
+/// スレッド ID を列挙する必要がある。フレームのスレッドだけを見ると、メッセージは
+/// キューに入ってもレンダラーに届かない。複数のスレッドがそれぞれフォーカス中の HWND を
+/// 持ち得るので、列挙順の先頭ではなく、子孫のうちフォーカス中で最も深いものを選ぶ。
 fn focused_descendant(parent: HWND) -> Option<HWND> {
     if parent.0.is_null() {
         return None;
@@ -206,6 +254,10 @@ fn focused_descendant(parent: HWND) -> Option<HWND> {
 /// UIA SetFocus can complete before WebView2 updates GUITHREADINFO; polling the
 /// observable focus target avoids posting the key to the native frame in that
 /// short interval.
+///
+/// 要素にフォーカスを移した埋め込みレンダラーが、子 HWND を公開するまで待つ。
+/// UIA の SetFocus は WebView2 が GUITHREADINFO を更新するより先に完了し得るので、実際に
+/// 観測できるフォーカス先を一定間隔で調べ、その短い間にネイティブのフレームへキーを送るのを防ぐ。
 pub fn wait_for_focused_descendant(hwnd: u64, timeout: Duration) -> Option<u64> {
     let parent = HWND(hwnd as *mut _);
     let deadline = Instant::now() + timeout;
@@ -221,12 +273,16 @@ pub fn wait_for_focused_descendant(hwnd: u64, timeout: Duration) -> Option<u64> 
 }
 
 /// Post a Unicode character as WM_CHAR.
+///
+/// Unicode の1文字を WM_CHAR として送る。
 pub fn post_char(hwnd: u64, ch: char) -> Result<()> {
     if let Some(msg) = crate::input::post_message_blocked_by_uipi(hwnd) {
         anyhow::bail!(msg);
     }
     // Retarget to the focused child if any — top-level WindowProcs typically
     // don't forward WM_CHAR to embedded editor children (Scintilla, RichEdit).
+    // フォーカス中の子があればそこへ送り直す。通常、トップレベル WindowProc は
+    // Scintilla や RichEdit などの埋め込みエディターの子に WM_CHAR を転送しない。
     let h_parent = HWND(hwnd as *mut _);
     let h = focused_descendant(h_parent).unwrap_or(h_parent);
     let code = ch as u32 as usize;
@@ -249,6 +305,18 @@ pub fn post_char(hwnd: u64, ch: char) -> Result<()> {
 /// The previous `WM_CHAR(0x0A)`-as-newline path silently joined every
 /// line of multi-line `type_text` input into a single run (visible in the
 /// LibreOffice Writer ode-to-a-background-cursor screenshot).
+///
+/// `\n`、`\r`、`\r\n` の改行を、フォーカス中の子 `h` に対する
+/// 実際の Enter の組（WM_KEYDOWN と WM_KEYUP の VK_RETURN）として送る。
+///
+/// WM_CHAR(0x0A) や WM_CHAR(0x0D) でなくキー操作を使う理由。標準の Win32 入力コントロールは
+/// `WM_CHAR(0x0D)`（復帰）を受け付け改行を挿入するが、LibreOffice の VCL エディター、
+/// 現在の WPF や WinForms、Scintilla といった高機能なコントロールは `0x0A` を一切受け付けず、
+/// `0x0D` も一部の場合しか受け付けない。実際の `WM_KEYDOWN(VK_RETURN)` なら Enter が
+/// 押されたことを広く認識でき、ワープロでは改段落、ダイアログでは既定ボタンの実行、
+/// ブラウザーではフォーム送信になる。従来は改行に `WM_CHAR(0x0A)` を使ったため、
+/// 複数行の `type_text` 入力が暗黙に1行につながっていた。LibreOffice Writer の
+/// 「ode-to-a-background-cursor」のスクリーンショットで確認できる。
 unsafe fn post_enter_keystroke(h: HWND) -> Result<()> {
     let vk = windows::Win32::UI::Input::KeyboardAndMouse::VK_RETURN;
     let scan = MapVirtualKeyW(vk.0 as u32, MAPVK_VK_TO_VSC);
@@ -267,6 +335,11 @@ unsafe fn post_enter_keystroke(h: HWND) -> Result<()> {
     // intermittently produced a double paragraph break AND dropped the
     // next character — visible in the "ABC\nDEF\nGHI" repro as "ABC / DEF /
     // (gap) / HI".
+    // KEYDOWN と KEYUP の間でキーを押したままにする時間は `post_key` と同じ。先に
+    // 対象のメッセージループが KEYDOWN を TranslateMessage で処理して WM_CHAR(0x0D) を
+    // 生成し、DispatchMessage で改段落を届けてから KEYUP が到着できるようにする。
+    // この間隔がないと、LibreOffice Writer はときどき二重に改段落し、その次の
+    // 文字まで落としていた。原文の3行の例では G が消え、空の段落が入っている。
     sleep(Duration::from_millis(KEY_DELAY_MS));
     PostMessageW(h, WM_KEYUP, WPARAM(vk.0 as usize), LPARAM(lp_up as isize))?;
     Ok(())
@@ -277,6 +350,12 @@ unsafe fn post_enter_keystroke(h: HWND) -> Result<()> {
 /// Line breaks (`\n`, `\r`, or `\r\n`) are emitted as Enter keystrokes
 /// (see [`post_enter_keystroke`]) instead of literal `WM_CHAR(0x0A/0x0D)`,
 /// which most rich-text Win32 controls drop.
+///
+/// 文字列の各文字を、キーの間に待機時間を挟みながら WM_CHAR メッセージとして送る。
+///
+/// 改行（`\n`、`\r`、`\r\n`）は Enter のキー操作として送る
+/// （[`post_enter_keystroke`] を参照）。多くの Win32 のリッチテキストコントロールが
+/// 破棄する `WM_CHAR(0x0A/0x0D)` をそのまま送ることはしない。
 pub fn post_type_text(hwnd: u64, text: &str) -> Result<()> {
     post_type_text_with_delay(hwnd, text, 0)
 }
@@ -287,6 +366,13 @@ pub fn post_type_text(hwnd: u64, text: &str) -> Result<()> {
 /// Line breaks (`\n`, `\r`, or `\r\n`) are emitted as Enter keystrokes
 /// (see [`post_enter_keystroke`]) — see the LibreOffice screenshot in
 /// the PR description for the bug this fixes.
+///
+/// `text` のすべての文字を WM_CHAR で送る。既定の KEY_DELAY_MS の
+/// 間隔に加えて、文字ごとの待機時間を設定できる。
+///
+/// 改行（`\n`、`\r`、`\r\n`）は Enter のキー操作として
+/// 送る（[`post_enter_keystroke`] を参照）。これで解消する不具合は PR の
+/// 説明にある LibreOffice のスクリーンショットで確認できる。
 pub fn post_type_text_with_delay(hwnd: u64, text: &str, inter_char_ms: u64) -> Result<()> {
     if let Some(msg) = crate::input::post_message_blocked_by_uipi(hwnd) {
         anyhow::bail!(msg);
@@ -294,6 +380,8 @@ pub fn post_type_text_with_delay(hwnd: u64, text: &str, inter_char_ms: u64) -> R
     let h_parent = HWND(hwnd as *mut _);
     // Resolve focused-child once at entry — re-querying per-character would
     // race with text-insertion side effects on the focus.
+    // 処理の最初に一度だけフォーカス中の子を解決する。1文字ごとに
+    // 再度調べると、テキスト挿入に伴うフォーカスの変化と競合してしまう。
     let h = focused_descendant(h_parent).unwrap_or(h_parent);
 
     let mut prev_was_cr = false;
@@ -301,6 +389,8 @@ pub fn post_type_text_with_delay(hwnd: u64, text: &str, inter_char_ms: u64) -> R
         match ch {
             // `\r\n` (Windows-style line ending) → single Enter. The `\r`
             // does the Enter; the following `\n` is consumed silently.
+            // Windows 形式の改行 `\r\n` は Enter 1回に対応させる。
+            // `\r` で Enter を送り、後続の `\n` は何も送らずに読み飛ばす。
             '\n' if prev_was_cr => {
                 prev_was_cr = false;
             }
@@ -315,6 +405,9 @@ pub fn post_type_text_with_delay(hwnd: u64, text: &str, inter_char_ms: u64) -> R
                 // inter_char_ms is not enough on slower hosts. The extra
                 // 20 ms covers the queue drain without noticeably slowing
                 // multi-line typing.
+                // Enter の後はさらに待つ。VCL Writer、Scintilla、RichEdit のようなエディターの段落作成は
+                // 1文字の挿入より負荷が高く、遅いホストでは通常の KEY_DELAY_MS と inter_char_ms の合計では
+                // 足りない。20ミリ秒足すとキューを処理し終えられ、複数行の入力速度も目立って落ちない。
                 sleep(Duration::from_millis(KEY_DELAY_MS + inter_char_ms + 20));
             }
             _ => {
@@ -331,6 +424,8 @@ pub fn post_type_text_with_delay(hwnd: u64, text: &str, inter_char_ms: u64) -> R
 }
 
 /// Press a named key (and optional modifiers) via WM_KEYDOWN/WM_KEYUP.
+///
+/// WM_KEYDOWN と WM_KEYUP で、名前を指定したキーと、必要に応じて修飾キーを押す。
 pub fn post_key(hwnd: u64, key: &str, modifiers: &[&str]) -> Result<()> {
     if let Some(msg) = crate::input::post_message_blocked_by_uipi(hwnd) {
         anyhow::bail!(msg);
@@ -340,6 +435,9 @@ pub fn post_key(hwnd: u64, key: &str, modifiers: &[&str]) -> Result<()> {
     // Posting only to the top-level frame reports success but never reaches
     // the renderer; mirror the WM_CHAR path and retarget to that child when
     // the target thread exposes one.
+    // WebView2 や Tauri の編集用レンダラーはフォーカス中の子 HWND にある。
+    // トップレベルフレームへだけ送ると成功は返ってもレンダラーに届かない。WM_CHAR の
+    // 経路と同じく、対象スレッドがフォーカス中の子を公開していれば、そこを宛先にする。
     let target = focused_descendant(hwnd_win).unwrap_or(hwnd_win);
     let vk = key_name_to_vk(key)?;
     let has_alt = modifiers.iter().any(|m| *m == "alt" || *m == "menu");
@@ -347,6 +445,7 @@ pub fn post_key(hwnd: u64, key: &str, modifiers: &[&str]) -> Result<()> {
     let scan = unsafe { MapVirtualKeyW(vk.0 as u32, MAPVK_VK_TO_VSC) };
     let repeat_lp = |scan: u32, extended: bool, key_up: bool| {
         let mut lp: u32 = 1; // repeat count
+                             // キーの反復回数。
         lp |= scan << 16;
         if extended {
             lp |= 1 << 24;
@@ -367,6 +466,7 @@ pub fn post_key(hwnd: u64, key: &str, modifiers: &[&str]) -> Result<()> {
 
     unsafe {
         // Press modifiers.
+        // 修飾キーを押す。
         for mvk in &mod_vks {
             let ms = MapVirtualKeyW(mvk.0 as u32, MAPVK_VK_TO_VSC);
             PostMessageW(
@@ -377,6 +477,7 @@ pub fn post_key(hwnd: u64, key: &str, modifiers: &[&str]) -> Result<()> {
             )?;
         }
         // Press key.
+        // 対象のキーを押す。
         PostMessageW(
             target,
             down_msg,
@@ -385,6 +486,7 @@ pub fn post_key(hwnd: u64, key: &str, modifiers: &[&str]) -> Result<()> {
         )?;
         sleep(Duration::from_millis(KEY_DELAY_MS));
         // Release key.
+        // 対象のキーを離す。
         PostMessageW(
             target,
             up_msg,
@@ -392,6 +494,7 @@ pub fn post_key(hwnd: u64, key: &str, modifiers: &[&str]) -> Result<()> {
             repeat_lp(scan, is_extended(vk), true),
         )?;
         // Release modifiers (reverse order).
+        // 修飾キーを逆の順番で離す。
         for mvk in mod_vks.iter().rev() {
             let ms = MapVirtualKeyW(mvk.0 as u32, MAPVK_VK_TO_VSC);
             PostMessageW(
@@ -426,6 +529,20 @@ pub fn post_key(hwnd: u64, key: &str, modifiers: &[&str]) -> Result<()> {
 /// at UIAccess integrity precisely so this restriction is lifted; outside the
 /// worker, the foreground swap may silently fail and SendInput land on the
 /// wrong window. Callers should funnel hotkey calls through the uia worker.
+///
+/// `SendInput` でシステム入力キューに `key`（必要なら `modifiers` も）を送る。
+/// キー入力を `hwnd` に届けるため、そのウィンドウに一時的にフォーカスを移す。
+///
+/// `post_key` と別にこの経路が必要な理由。`PostMessage(WM_KEYDOWN, VK_CONTROL)` は
+/// 対象のキューにメッセージを入れるが、アプリが `GetKeyState` や `GetAsyncKeyState` で
+/// 調べるシステム全体の修飾キーの状態は更新しない。`TranslateAccelerator` で
+/// アクセラレーターを処理する Win32 アプリ、たとえば LibreOffice、FAR、従来のメモ帳など大半の
+/// ネイティブアプリでは、ショートカットが実行されず `s` が通常の文字として入力される。
+///
+/// `SendInput` は合成したイベントを、`GetKeyState` が読むのと
+/// 同じシステム入力キューへ入れるため、`Ctrl+S` をアクセラレーターとして
+/// 正しく認識できる。その代わり最前面を一時的に切り替える必要がある。影響を
+/// 抑えるため、元の最前面の HWND を保存し、キーイベントを処理してから戻す。
 pub fn send_key_synthesized(hwnd: u64, key: &str, modifiers: &[&str]) -> Result<()> {
     send_key_synthesized_after_focus(hwnd, key, modifiers, || Ok(()))
 }
@@ -437,6 +554,14 @@ pub fn send_key_synthesized(hwnd: u64, key: &str, modifiers: &[&str]) -> Result<
 /// UIA `SetFocus` before `SetForegroundWindow` can be overwritten by the
 /// ensuing activation. The callback may establish and verify child focus; no
 /// input is inserted when either foreground or child-focus confirmation fails.
+///
+/// トップレベルの HWND が指定どおり最前面であることを Windows が確認してから、
+/// 対象に合わせたフォーカス処理を行ってキーを送るフォアグラウンド経路。
+///
+/// 要素を指定する呼び出し元は、アクティブ化とフォーカスの競合を避けるために
+/// 使う。`SetForegroundWindow` より前に行った UIA の `SetFocus` は、その後の
+/// アクティブ化で上書きされる場合がある。コールバックで子へのフォーカス移動とその
+/// 確認を行える。最前面または子のフォーカスを確認できなければ、入力は挿入しない。
 pub fn send_key_synthesized_after_focus(
     hwnd: u64,
     key: &str,
@@ -456,6 +581,9 @@ pub fn send_key_synthesized_after_focus(
     // Build the INPUT sequence: modifiers down, key down, key up, modifiers up
     // (reverse order). Each event sends the scancode + EXTENDEDKEY flag where
     // appropriate so apps that read scancodes (not virtual keys) work too.
+    // INPUT の列を、修飾キーの押下、対象キーの押下、対象キーの解放、修飾キーの
+    // 逆順での解放の順に組み立てる。各イベントにはスキャンコードと、該当する場合
+    // は EXTENDEDKEY フラグを付ける。仮想キーではなくスキャンコードを読むアプリにも対応できる。
     let mut events: Vec<INPUT> = Vec::with_capacity(mod_vks.len() * 2 + 2);
     for mvk in &mod_vks {
         events.push(key_input(*mvk, false));
@@ -501,6 +629,9 @@ pub fn send_text_synthesized(hwnd: u64, text: &str) -> Result<()> {
 
 /// Foreground Unicode delivery with child focus established after exact
 /// top-level activation and before `SendInput`.
+///
+/// フォアグラウンドへの Unicode 入力。指定したトップレベルの
+/// アクティブ化を確認してから、`SendInput` の前に子へフォーカスを移す。
 pub fn send_text_synthesized_after_focus(
     hwnd: u64,
     text: &str,
@@ -563,6 +694,12 @@ fn wait_for_exact_foreground(target: HWND, timeout: Duration) -> bool {
 /// external Win32/UIA state instead of inferred from API return values or a
 /// fixed settle delay. The prior foreground is restored on every body/focus
 /// result after activation succeeds.
+///
+/// `target`、または同じプロセスで所有者の連鎖が `target` まで続く表示中の
+/// 有効なウィンドウが最前面にある間、一連の入力をシステムキューに送る。
+/// 最前面と、必要に応じて子のフォーカスを外部から見える Win32 や UIA の状態で
+/// 確かめ、API の戻り値や固定の待機時間から推測しない。アクティブ化に成功した
+/// 後は、処理本体やフォーカス確認の結果にかかわらず、元の最前面を復元する。
 static FOREGROUND_TRANSACTION: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 pub(crate) fn with_confirmed_foreground<T>(
@@ -653,6 +790,9 @@ pub(crate) fn with_confirmed_foreground<T>(
 /// Build a single Unicode keyboard INPUT struct for one UTF-16 code unit,
 /// either down (`up = false`) or up (`up = true`). Used by
 /// [`send_text_synthesized`].
+///
+/// 一つの UTF-16 コード単位について、押下（`up = false`）または解放（`up = true`）の
+/// Unicode キーボード INPUT 構造体を一つ作る。[`send_text_synthesized`] が使用する。
 fn unicode_key_input(unit: u16, up: bool) -> INPUT {
     let mut flags = KEYEVENTF_UNICODE;
     if up {
@@ -675,11 +815,17 @@ fn unicode_key_input(unit: u16, up: bool) -> INPUT {
 /// Build a single keyboard INPUT struct for `vk`, either down (`up = false`)
 /// or up (`up = true`). Uses scancode + EXTENDEDKEY where applicable so the
 /// target sees a hardware-like keystroke.
+///
+/// `vk` のキーボード INPUT 構造体を一つ、押下（`up = false`）または
+/// 解放（`up = true`）として構築する。該当する場合はスキャンコード
+/// と EXTENDEDKEY を使い、対象からは物理キーに近い操作として見える。
 fn key_input(vk: VIRTUAL_KEY, up: bool) -> INPUT {
     let scan = unsafe { MapVirtualKeyW(vk.0 as u32, MAPVK_VK_TO_VSC) } as u16;
     let mut flags: KEYBD_EVENT_FLAGS = KEYBD_EVENT_FLAGS(0);
     // Scancode is more reliable than VK for some apps. EXTENDEDKEY flag
     // makes arrow / nav / right-side modifier keys work correctly.
+    // 一部のアプリでは仮想キーよりスキャンコードの方が確実である。矢印キー、
+    // 移動キー、右側の修飾キーが正しく働くよう EXTENDEDKEY フラグを使う。
     if scan != 0 {
         flags |= KEYEVENTF_SCANCODE;
     }
@@ -720,6 +866,13 @@ fn modifier_vk(name: &str) -> Option<VIRTUAL_KEY> {
 /// the click, then emits `ups`. Unknown modifier names are skipped. Empty input
 /// → two empty vecs (no-op). Lets the mouse SendInput path hold cmd/shift/alt/
 /// ctrl exactly like `send_key_synthesized` does for keystrokes.
+///
+/// ポインター操作中に名前を指定した修飾キーを押し続けるための SendInput の
+/// `INPUT` イベントを、`(downs, ups)` の組で構築する。`downs` は各キーを順に押し、
+/// `ups` は逆順で離す。ポインターの経路は `downs` を送ってからクリックし、
+/// その後 `ups` を送る。不明な修飾キー名は無視し、入力が空なら空のベクターが
+/// 二つで何もしない。マウスの SendInput 経路でも、`send_key_synthesized` が
+/// キー操作を行うときと同様に cmd、shift、alt、ctrl を押し続けられる。
 pub fn modifier_hold_inputs(modifiers: &[&str]) -> (Vec<INPUT>, Vec<INPUT>) {
     let mod_vks: Vec<VIRTUAL_KEY> = modifiers.iter().filter_map(|m| modifier_vk(m)).collect();
     let downs: Vec<INPUT> = mod_vks.iter().map(|v| key_input(*v, false)).collect();
@@ -756,6 +909,9 @@ fn key_name_to_vk(key: &str) -> Result<VIRTUAL_KEY> {
     // for A-Z and 0-9. Resolve the documented alphanumeric vocabulary
     // directly so it does not depend on the daemon thread having a current
     // keyboard layout, which VkKeyScanW requires.
+    // Windows では A～Z と 0～9 の仮想キーコードに ASCII 値そのものを予約している。
+    // 仕様にある英数字のキー名は直接解決し、VkKeyScanW が必要とする、デーモンの
+    // スレッドに現在のキーボード配列が設定されているという条件に依存しないようにする。
     if let Some(vk) = crate::keycodes::ascii_alphanumeric_virtual_key_code(key) {
         return Ok(VIRTUAL_KEY(vk));
     }
@@ -796,11 +952,13 @@ fn key_name_to_vk(key: &str) -> Result<VIRTUAL_KEY> {
         "numlock" => VK_NUMLOCK,
         _ => {
             // Single printable character.
+            // 表示可能な単一の文字。
             let ch = key
                 .chars()
                 .next()
                 .ok_or_else(|| anyhow::anyhow!("Empty key name"))?;
             // VkKeyScanW returns VK in low byte.
+            // VkKeyScanW は下位バイトに仮想キーコードを返す。
             let vk_scan =
                 unsafe { windows::Win32::UI::Input::KeyboardAndMouse::VkKeyScanW(ch as u16) };
             if vk_scan == -1i16 as u16 as i16 {
@@ -815,6 +973,10 @@ fn key_name_to_vk(key: &str) -> Result<VIRTUAL_KEY> {
 /// Unassigned virtual key used as a harmless input-drain sentinel (the same
 /// "mask key" convention AutoHotkey uses): applications do not bind it and it
 /// produces no character.
+///
+/// 送った入力がキューから取り出されたことを知るための、無害な目印に
+/// 使う未割り当ての仮想キー。AutoHotkey の「mask key」と同じ慣例で、
+/// アプリはこのキーに動作を割り当てず、文字も生成されない。
 const DRAIN_SENTINEL_VK: VIRTUAL_KEY = VIRTUAL_KEY(0xE8);
 
 enum UnitRead {
@@ -825,6 +987,9 @@ enum UnitRead {
 
 /// The caller's thread attached to the foreground thread's input queue for
 /// the duration of one foreground input transaction; detaches on drop.
+///
+/// 一回の前面入力処理の間、呼び出し元のスレッドが前面スレッドの
+/// 入力キューに接続する。破棄時にその接続を解除する。
 pub(crate) struct InputQueueAttachment {
     own_thread: u32,
     target_thread: u32,
@@ -851,6 +1016,11 @@ impl InputQueueAttachment {
     /// caller's events; while attached, `GetKeyState` reflects the shared
     /// queue's synchronous key state, whose toggle bit flips only when the
     /// target thread reads the sentinel key-down.
+    ///
+    /// 前面のスレッドがここまでに挿入した入力をすべて取得するまで、`timeout` を
+    /// 上限に待つ。呼び出し元の入力の後ろに確認用キーの押下を追加する。
+    /// 接続中、`GetKeyState` は共有キューの同期的なキー状態を反映し、
+    /// 対象スレッドが確認用キーの押下を読み取って初めてトグルビットが反転する。
     fn wait_for_drain(&self, timeout: Duration) -> bool {
         use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
         let toggled = || unsafe { GetKeyState(DRAIN_SENTINEL_VK.0 as i32) } & 1;
@@ -884,6 +1054,9 @@ impl InputQueueAttachment {
     }
 
     /// Insert `events`, then yield until the sentinel key-up is read or `timeout`.
+    ///
+    /// `events` を挿入し、確認用キーの解放が読み取られる
+    /// か `timeout` に達するまで、ほかの処理に実行を譲る。
     fn send_and_await_read(&self, events: &[INPUT], timeout: Duration) -> UnitRead {
         use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
         let before = unsafe { GetKeyState(DRAIN_SENTINEL_VK.0 as i32) } & 1;
@@ -937,6 +1110,9 @@ enum TextUnit {
 }
 
 /// One readable VK_PACKET, or one Return. A supplementary scalar is two Packets (high, low).
+///
+/// 一つの読み取り可能な VK_PACKET、または一つの Return。
+/// 補助平面のスカラー値は上位、下位の二つのパケットになる。
 fn text_units(text: &str) -> Vec<TextUnit> {
     let mut units = Vec::with_capacity(text.len());
     let mut prev_was_cr = false;
@@ -962,6 +1138,8 @@ fn text_units(text: &str) -> Vec<TextUnit> {
 }
 
 /// The unit's key events followed by the drain sentinel, inserted by one SendInput.
+///
+/// 対象の単位のキーイベントと、その後に続くキュー処理の目印を1回の SendInput で挿入する。
 fn unit_events(unit: &TextUnit) -> [INPUT; 4] {
     use windows::Win32::UI::Input::KeyboardAndMouse::VK_RETURN;
     let (d, u) = match unit {

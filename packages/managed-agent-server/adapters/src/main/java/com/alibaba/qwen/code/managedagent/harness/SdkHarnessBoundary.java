@@ -11,7 +11,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.function.Supplier;
 
-/** Converts SDK failures at the adapter boundary, including deferred stream reads. */
+/** Converts SDK failures at the adapter boundary, including deferred stream reads. （遅延して読み取るストリームも含め、アダプター境界で SDK の失敗を変換する。） */
 public final class SdkHarnessBoundary implements HarnessConnector {
     private final HarnessConnector delegate;
 

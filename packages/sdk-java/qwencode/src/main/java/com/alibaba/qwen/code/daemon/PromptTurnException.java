@@ -1,6 +1,6 @@
 package com.alibaba.qwen.code.daemon;
 
-/** The daemon emitted a reliable matching turn_error terminal. */
+/** The daemon emitted a reliable matching turn_error terminal. （デーモンがこのプロンプトに対応する確実な turn_error 終了イベントを発行した。） */
 public final class PromptTurnException extends DaemonException {
     private final PromptTerminal terminal;
     private final String partialText;

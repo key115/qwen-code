@@ -83,6 +83,7 @@ import { InputField } from './shared/InputField.js';
 import { useTextBuffer } from './shared/text-buffer.js';
 
 // ─── Types ───────────────────────────────────────────────────────────────────
+// ─── 型 ───────────────────────────────────────────────────────────────────
 
 type ServerOrigin =
   | 'user'
@@ -99,6 +100,8 @@ interface McpServerDisplayInfo {
   config: MCPServerConfig;
   origin: ServerOrigin;
   /** Scopes (in localSettings.ts terms) where this server is persisted. */
+  // このサーバーの設定を保存している範囲。
+  // 区分は localSettings.ts に従う。
   scopes: McpScope[];
   sourcePaths: string[];
   enabled: boolean;
@@ -119,6 +122,7 @@ export interface McpBrowserProps {
 }
 
 // ─── View Mode ───────────────────────────────────────────────────────────────
+// 表示モード
 
 type ViewMode = 'list' | 'detail' | 'tools' | 'toolDetail';
 
@@ -126,6 +130,8 @@ const MAX_ITEMS_TO_SHOW = 8;
 
 // Bottom detail bar: 1 blank separator row + 1 line carrying either a transient
 // status message or the focused server's description/endpoint.
+// 一覧下部の詳細欄は2行を使う。
+// 1行目は区切りの空行、2行目は一時的な状態メッセージか、選択中のサーバーの説明または接続先を表示する。
 const LIST_FOOTER_HEIGHT = 2;
 
 const ORIGIN_LABELS: Record<ServerOrigin, string> = {
@@ -142,6 +148,7 @@ const MCP_CONFIG_COMMAND = '/mcp-config';
 const CREATE_MCP_KEY = '__create_new_mcp__';
 
 /** Tabs where the user can persist a new MCP server via this dialog. */
+// この画面から新しい MCP サーバーを追加して設定を保存できるタブ。
 type CreatableOrigin = 'user' | 'local' | 'project';
 
 function isCreatableOrigin(origin: ServerOrigin): origin is CreatableOrigin {
@@ -173,11 +180,14 @@ const CREATE_SCOPE_META: Record<
 };
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
+// ─── 補助関数 ─────────────────────────────────────────────────────────────────
 
 /**
  * Parse `--strict-mcp-config` and `--mcp-config` from process.argv.
  * Returns null when strict mode is not active.
  */
+// process.argv から --strict-mcp-config と --mcp-config を読み取る。
+// 厳格モードが無効なら null を返す。
 function getStrictMcpConfigPaths(): string[] | null {
   const argv = process.argv;
   let isStrict = false;
@@ -187,7 +197,7 @@ function getStrictMcpConfigPaths(): string[] | null {
       isStrict = true;
     } else if (argv[i] === '--mcp-config' && i + 1 < argv.length) {
       mcpConfigPaths.push(argv[i + 1]);
-      i++; // skip value
+      i++; // skip value（引数の値を読み飛ばす。）
     }
   }
   return isStrict ? mcpConfigPaths : null;
@@ -204,6 +214,8 @@ function getServerOrigin(
   // Runtime-injected servers (ACP session/new, mcp_set_servers) carry an
   // explicit scope marker. Honour it before any disk classification so
   // they always render under the Dynamic tab regardless of strict mode.
+  // ACP の session/new や mcp_set_servers で実行時に渡されたサーバーには、提供元が明記されている。
+  // ディスク上のファイルを調べる前にこの値を優先し、厳格モードの有無にかかわらず「Dynamic」タブに表示する。
   if (serverConfig.scope === 'dynamic') {
     return { origin: 'dynamic', scopes: [], sourcePaths: [] };
   }
@@ -213,6 +225,7 @@ function getServerOrigin(
 
   // In strict mode, skip disk scanning — only show the --mcp-config paths
   // as the source, since those are the only files the server was loaded from.
+  // 厳格モードのサーバーは --mcp-config で指定したファイルからだけ読み込まれるため、ディスクを走査せず、そのパスだけを定義元として表示する。
   if (strictMcpConfigPaths !== null) {
     return {
       origin: 'flag',
@@ -230,6 +243,8 @@ function getServerOrigin(
   if (scopes.includes('project')) {
     // project scope may span .mcp.json and/or legacy project settings.json;
     // show the actual file(s) where this server is defined.
+    // プロジェクトの設定先は .mcp.json と旧形式の settings.json のいずれか一方、または両方にまたがる。
+    // 実際にサーバーを定義しているファイルを表示する。
     sourcePaths.push(...getProjectSourcePaths(name, cwd, settings, validator));
   }
   if (scopes.includes('local')) {
@@ -241,6 +256,9 @@ function getServerOrigin(
   // so file scanning answers "where is it also defined", not "which definition
   // is active". Prefer the explicit scope; fall back to scanning only for
   // legacy configs without a scope tag.
+  // 有効な設定には元の読み込み範囲が記録されている。
+  // 同じ名前を複数のファイルで定義でき、優先順位で有効な定義が決まるため、ファイルを調べて分かるのは他の定義場所まで。
+  // 明示された範囲を優先し、記録がない旧設定に限ってファイルから推定する。
   if (serverConfig.scope === 'flag') {
     return { origin: 'flag', scopes: [], sourcePaths: [] };
   }
@@ -265,6 +283,8 @@ function getServerOrigin(
   }
   // Fallback: configured but not found in any known scope
   // (e.g. injected via CLI --mcp-server flag). Treat as flag for display.
+  // サーバーは設定済みでも既知の保存先には見つからない場合がある。
+  // CLI の --mcp-server などで渡されたものとして、引数由来のタブに表示する。
   return { origin: 'flag', scopes: [], sourcePaths: [] };
 }
 
@@ -293,6 +313,7 @@ function loadServerDisplayInfo(
   const servers = manager.getMcpServers();
   // Browse the discovered catalog independently of model schema registration
   // and lazy loading, which can leave tools out of the model's registry.
+  // モデルへのスキーマ登録や遅延読み込みの進み具合によって未登録のツールがあっても閲覧できるよう、検出済みのカタログから直接一覧を作る。
   const discoveredTools = manager
     .getAllDiscoveredMcpTools()
     .map((entry) => entry.tool)
@@ -305,6 +326,8 @@ function loadServerDisplayInfo(
 
   // The dialog's "enabled" badge tracks effective state — both the
   // settings.json `disabled` field and any in-memory session disable.
+  // 「enabled」表示には実際の有効状態を使う。
+  // settings.json の disabled と、メモリ上のセッション単位の無効化を両方考慮する。
   const enablementManager = McpServerEnablementManager.getInstance();
   const displayStates = enablementManager.getAllDisplayStates(
     Object.keys(servers),
@@ -331,6 +354,8 @@ function loadServerDisplayInfo(
       const displayState = displayStates[normalizeServerId(name)];
       // Dynamic-source servers don't participate in the on-disk disable
       // list — they are host-owned. Only the session-disable flag applies.
+      // 動的に追加されたサーバーはホストが管理するため、ディスク上の無効化リストの対象外。
+      // セッション単位の無効化だけが適用される。
       const enabled = managed
         ? manager.isServerEnabled(name)
         : origin === 'dynamic'
@@ -339,6 +364,8 @@ function loadServerDisplayInfo(
       const tools = allTools.filter((tool) => tool.serverName === name);
       // The gate records why a server was blocked; the wording belongs to the
       // host policy that produced it, not to this UI.
+      // サーバーを遮断した理由は判定時に記録される。
+      // 表示する文言は、判定を行ったホスト側のポリシーに従う。
       const hostPolicyBlocked = manager.isMcpServerBlockedByHostPolicy(name);
       const hostPolicyMessage =
         manager.getMcpServerDenyMessage(name) ?? MCP_POLICY_BLOCKED_MESSAGE;
@@ -392,6 +419,7 @@ function serverNeedsAuthentication(server: McpServerDisplayInfo): boolean {
 }
 
 // ─── Auth row formatting ────────────────────────────────────────────────────
+// 認証状態の行に表示する文言
 
 function renderAuthRowValue(
   credentialState: CredentialState,
@@ -407,6 +435,7 @@ function renderAuthRowValue(
     return `✗ Failed · ⏎ ${SHORTCUT_HINTS.ENTER_AUTHENTICATE}`;
   }
   // No live session — show stored credential state.
+  // 実行中の認証セッションがないため、保存済みの認証情報の状態を表示する。
   switch (credentialState) {
     case 'authenticated':
       return '✓ Authenticated';
@@ -421,6 +450,7 @@ function renderAuthRowValue(
 }
 
 // ─── Detail Field Row ────────────────────────────────────────────────────────
+// 詳細項目の行
 
 interface DetailRowProps {
   label: string;
@@ -466,6 +496,7 @@ const DetailRow = ({
 };
 
 // ─── Main Component ──────────────────────────────────────────────────────────
+// ─── メインコンポーネント ──────────────────────────────────────────────────────────
 
 export function McpBrowser({
   config,
@@ -480,6 +511,7 @@ export function McpBrowser({
   const cwd = config.getSessionArtifactProjectRoot();
 
   // Create-server input mode (mirrors HooksBrowser / SkillBrowser).
+  // HooksBrowser や SkillBrowser と同じ形式で新しいサーバーを入力するモード。
   const [isCreateMode, setIsCreateMode] = useState(false);
   const createQueryBuffer = useTextBuffer({
     initialText: '',
@@ -488,12 +520,15 @@ export function McpBrowser({
   });
 
   // Global state
+  // グローバル状態
   const [servers, setServers] = useState<McpServerDisplayInfo[]>([]);
   const [serversLoaded, setServersLoaded] = useState(false);
   const [refreshNonce, setRefreshNonce] = useState(0);
 
   // Restore detail-view state if we were unmounted by a consent prompt
   // mid-flow and are now remounting. See `mcpAuthSession.ts` for context.
+  // 同意の確認中に画面がいったん閉じられて再表示された場合は、元の詳細画面を復元する。
+  // 背景は mcpAuthSession.ts を参照。
   const initialDetailServer = getPreservedDetailServer();
   const [viewMode, setViewMode] = useState<ViewMode>(
     initialDetailServer ? 'detail' : 'list',
@@ -501,22 +536,27 @@ export function McpBrowser({
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
 
   // Detail mode state
+  // 詳細画面の状態
   const [detailServerName, setDetailServerName] = useState<string | null>(
     initialDetailServer,
   );
   const [detailFieldIndex, setDetailFieldIndex] = useState(0);
 
   // Tool navigation state
+  // ツール一覧での選択状態
   const [selectedTool, setSelectedTool] = useState<AnyDeclarativeTool | null>(
     null,
   );
 
   // OAuth credential state for the current detail server (async lookup).
+  // 詳細を表示しているサーバーの OAuth 認証情報の状態。
+  // 非同期で取得する。
   const [credentialState, setCredentialState] =
     useState<CredentialState>('not-configured');
 
   // Subscribe to the module-level OAuth session store so we re-render when
   // the in-flight session emits new progress messages or finishes.
+  // モジュール単位の OAuth セッションストアを購読し、認証処理の進捗メッセージが届いたときや処理が終わったときに画面を更新する。
   const [authSessionNonce, setAuthSessionNonce] = useState(0);
   useEffect(() => {
     const unsubscribe = subscribeMcpAuthSession(() => {
@@ -526,9 +566,11 @@ export function McpBrowser({
   }, []);
 
   // Source tab state
+  // ソースタブの状態
   const [activeOriginTab, setActiveOriginTab] = useState<ServerOrigin>('local');
 
   // Load servers
+  // サーバーを読み込む。
   useEffect(() => {
     setServers(loadServerDisplayInfo(config, cwd, settings));
     setServersLoaded(true);
@@ -536,6 +578,7 @@ export function McpBrowser({
 
   // Debounced refresh to avoid rapid-fire loadServerDisplayInfo calls when
   // multiple MCP servers emit status changes in quick succession.
+  // 複数の MCP サーバーから状態変更が立て続けに届いても loadServerDisplayInfo を何度も呼ばずに済むよう、更新をひとまとめにする。
   const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const debouncedRefresh = useCallback(() => {
     if (refreshTimerRef.current !== null) {
@@ -560,6 +603,9 @@ export function McpBrowser({
   // transport status transition (for example, a disconnected server becomes
   // enterprise-blocked). Listen to the manager-level update as well so an
   // already-open browser reflects polling changes immediately.
+  // ポリシーを再適用すると、通信状態の遷移がなくても MCP の実効状態が変わる。
+  // たとえば切断中のサーバーが組織のポリシーで遮断されることがある。
+  // 開いている一覧にもポーリングの結果がすぐ反映されるよう、マネージャーの更新通知も受け取る。
   useEffect(() => {
     coreEvents.on(CoreEvent.McpClientUpdate, debouncedRefresh);
     return () => {
@@ -569,6 +615,7 @@ export function McpBrowser({
 
   // Subscribe to session enablement changes (e.g. structuredIOMcpControl
   // toggling a server, or `/mcp enable --session` from another code path).
+  // structuredIOMcpControl での切り替えや別経路からの /mcp enable --session など、セッション単位の有効状態の変更を購読する。
   useEffect(() => {
     const manager = McpServerEnablementManager.getInstance();
     return manager.subscribe(debouncedRefresh);
@@ -618,6 +665,8 @@ export function McpBrowser({
   // If the active tab disappears (e.g. the only flag server was removed,
   // or the tab was never present to begin with) fall back to the first
   // available tab so the BaseTabDialog's active indicator never dangles.
+  // 引数由来の最後のサーバーが削除されるなどして、選択中のタブが消えたり初めから存在しなかったりする場合は、利用できる最初のタブに切り替える。
+  // これで BaseTabDialog の選択表示が実在するタブを指す。
   useEffect(() => {
     if (originTabs.length === 0) return;
     if (!originTabs.some((t) => t.key === activeOriginTab)) {
@@ -641,12 +690,15 @@ export function McpBrowser({
   }, []);
 
   // Filter by tab (search filtering is handled internally by SLP)
+  // 選んだタブで絞り込む。
+  // 検索による絞り込みは SettingsListPanel が行う。
   const filteredServers = useMemo(
     () => servers.filter((s) => s.origin === activeOriginTab),
     [servers, activeOriginTab],
   );
 
   // Stable cross-tab item slot count for layout height stabilization.
+  // タブを切り替えても一覧の高さが変わらないよう、共通の表示枠数を使う。
   const maxServerItemsAcrossTabs = useMemo(() => {
     let userCount = 0;
     let localCount = 0;
@@ -665,6 +717,7 @@ export function McpBrowser({
       else pluginCount++;
     }
     // Creatable tabs prepend a synthetic "New MCP Server" item.
+    // サーバーを作成できるタブでは、一覧の先頭に「New MCP Server」という操作用の項目を加える。
     return Math.max(
       userCount + 1,
       localCount + 1,
@@ -677,6 +730,7 @@ export function McpBrowser({
   }, [servers]);
 
   // ─── Hot reload of mcp client manager ──────────────────────────────────────
+  // MCP クライアントマネージャーの再読み込み
 
   const reloadMcp = useCallback(async () => {
     const manager = config.getMcpClientManager();
@@ -685,17 +739,21 @@ export function McpBrowser({
         await manager.restart();
       } catch {
         // ignore — UI will still show new persisted state
+        // 再読み込みの失敗はここでは扱わない。
+        // 画面には保存済みの新しい状態が表示される。
       }
     }
     try {
       await config.refreshMcpContext();
     } catch {
       // ignore
+      // 無視する
     }
     setRefreshNonce((n) => n + 1);
   }, [config]);
 
   // ─── List Operations ────────────────────────────────────────────────────────
+  // ─── 一覧の操作 ────────────────────────────────────────────────────────
 
   const openDetail = useCallback(
     (serverName: string) => {
@@ -735,12 +793,15 @@ export function McpBrowser({
 
   // Wrap onExit so we drop preserved detail state when the whole dialog
   // closes — otherwise re-opening /mcp would jump straight back to detail.
+  // 画面全体を閉じたときに詳細画面の保存状態も破棄するよう、onExit を包む。
+  // 次に /mcp を開いたとき、直前の詳細画面に直接戻るのを防ぐ。
   const handleExit = useCallback(() => {
     setPreservedDetailServer(null);
     onExit();
   }, [onExit]);
 
   // Custom key handler for list view: Enter opens detail or create mode
+  // 一覧で Enter を押すと、選んだ項目に応じて詳細画面か作成画面を開く。
   const handleListKeyPress = useCallback(
     (key: Key, currentItem: SettingsDialogItem | undefined): boolean => {
       if (keyMatchers[Command.RETURN](key) && currentItem) {
@@ -765,6 +826,7 @@ export function McpBrowser({
   }, [createQueryBuffer]);
 
   // Convert filtered servers to dialog items
+  // 絞り込み済みのサーバーを画面の一覧項目に変換する。
   const serverItems: SettingsDialogItem[] = useMemo(() => {
     const items: SettingsDialogItem[] = filteredServers.map((server) => {
       let statusStr: string;
@@ -830,6 +892,7 @@ export function McpBrowser({
   }, [filteredServers, activeOriginTab, getUiText]);
 
   // ─── Detail Operations ─────────────────────────────────────────────────────
+  // ─── 詳細画面の操作 ─────────────────────────────────────────────────────
 
   const detailServer = useMemo(() => {
     if (!detailServerName) return null;
@@ -837,6 +900,7 @@ export function McpBrowser({
   }, [servers, detailServerName]);
 
   // OAuth capability + live session state for the current detail server.
+  // 詳細を表示しているサーバーの OAuth 対応状況と実行中の認証セッションの状態。
   const oauthCapable = useMemo(
     () =>
       detailServer && !detailServer.configurationError
@@ -850,6 +914,7 @@ export function McpBrowser({
   );
 
   // `authSessionNonce` is read so this re-evaluates when the singleton fires.
+  // 共有ストアから通知があったときに再評価されるよう、authSessionNonce を参照する。
   const authSession: McpAuthSessionState = useMemo(
     () =>
       detailServer ? getMcpAuthSession(detailServer.name) : { state: 'idle' },
@@ -859,6 +924,8 @@ export function McpBrowser({
 
   // Async credential lookup, refreshed when the server changes, when an
   // auth session finishes, or when the user toggles the server.
+  // 認証情報を非同期で調べる。
+  // 表示中のサーバーが変わったとき、認証セッションが終わったとき、サーバーの有効状態を切り替えたときに調べ直す。
   useEffect(() => {
     if (!detailServer) {
       setCredentialState('not-configured');
@@ -867,6 +934,8 @@ export function McpBrowser({
     // Reset to a neutral value while the async lookup is in flight so the
     // auth row doesn't briefly show the *previous* server's indicator when
     // the user navigates between detail views quickly.
+    // 非同期の照会中は認証表示をいったん未確定にする。
+    // 詳細画面を素早く切り替えても、前のサーバーの認証状態が一瞬表示されるのを防ぐ。
     setCredentialState('not-configured');
     let cancelled = false;
     void getMcpCredentialState(
@@ -880,6 +949,7 @@ export function McpBrowser({
       cancelled = true;
     };
     // Re-run on auth session changes so the indicator updates after success.
+    // 認証に成功したら表示が更新されるよう、セッションの状態が変わったら照会し直す。
   }, [detailServer, refreshNonce, authSessionNonce, config]);
 
   // After OAuth succeeds, `startMcpAuth` already restarted the server and
@@ -889,6 +959,10 @@ export function McpBrowser({
   // 'disconnected' badge until the user reopens /mcp. Piggyback on the
   // detail-view auth session; errors also bump so a retry path picks up
   // any partial status change.
+  // OAuth に成功すると、startMcpAuth がサーバーを再起動して MCP のコンテキストを更新するため、コアの状態マップにはすでに CONNECTED と記録されている。
+  // 一方、一覧が保持する servers は refreshNonce が変わるまで読み直されない。
+  // 詳細画面の認証処理に合わせてこの値を更新し、/mcp を開き直すまで認証前の切断表示が残るのを防ぐ。
+  // 途中まで状態が変わった場合も再試行で反映するよう、エラー時も更新する。
   useEffect(() => {
     if (authSession.state === 'success' || authSession.state === 'error') {
       setRefreshNonce((n) => n + 1);
@@ -903,6 +977,9 @@ export function McpBrowser({
   // Detail field definitions: built dynamically based on server.
   // First field is always the toggle. If the server supports OAuth, the
   // next field is an "Authenticate" action. Last is delete.
+  // 詳細項目はサーバーに応じて組み立てる。
+  // 先頭には有効状態の切り替えを置き、OAuth 対応ならその次に認証操作を置く。
+  // 削除操作は末尾に置く。
   type DetailField =
     | { kind: 'toggle' }
     | { kind: 'auth' }
@@ -917,6 +994,7 @@ export function McpBrowser({
       fields.push({ kind: 'auth' });
     }
     // Browse tools only makes sense when the server can serve them.
+    // ツール一覧を開く操作は、サーバーがツールを提供できるときだけ表示する。
     if (detailServerTools.length > 0) {
       fields.push({ kind: 'tools' });
     }
@@ -1071,6 +1149,7 @@ export function McpBrowser({
         `Failed: ${err instanceof Error ? err.message : String(err)}`,
       );
       // Re-sync after a partial failure (write succeeded, refresh failed).
+      // 書き込みが成功して再読み込みに失敗した場合も、状態を同期し直す。
       await reloadMcp();
       return;
     }
@@ -1080,6 +1159,8 @@ export function McpBrowser({
   // Re-auth is only meaningful when there is no live session AND the stored
   // credentials aren't already good. Keeps Enter a no-op (rather than silently
   // re-launching the browser) on servers the user has just signed into.
+  // 再認証できるのは、進行中のセッションがなく、保存済みの認証情報も有効でないときだけ。
+  // ログイン直後のサーバーで Enter を押してもブラウザーを再度開かない。
   const canAuthenticate =
     oauthCapable &&
     authSession.state !== 'running' &&
@@ -1095,6 +1176,8 @@ export function McpBrowser({
     if (!canAuthenticate) return;
     setStatusMessage(null);
     // Fire and forget — the session store will notify us as it progresses.
+    // 完了を待たずに認証を開始する。
+    // 進捗はセッションストアから通知される。
     void startMcpAuth(detailServer.name, detailServer.config, config);
   }, [detailServer, oauthCapable, canAuthenticate, config]);
 
@@ -1161,6 +1244,10 @@ export function McpBrowser({
       // from allServerConfigs. Without this, the ghost entry survives and
       // its origin falls through to the "Plugin" tab (since findMcpServerScopes
       // now returns []). Dynamic entries are owned by the host and untouched.
+      // ディスクから読み込んだ Config 内の設定も、削除後の実ファイルと同期する。
+      // 続く manager.restart() が削除を認識し、allServerConfigs から取り除けるようにするため。
+      // 同期しないと、削除済みの項目が残り、findMcpServerScopes が空の配列を返すため「Plugin」タブに表示される。
+      // 動的な項目はホストが管理する。
       const current = config.getDiskMcpServers() ?? {};
       if (detailServer.name in current) {
         const { [detailServer.name]: _removed, ...rest } = current;
@@ -1178,6 +1265,7 @@ export function McpBrowser({
   }, [detailServer, cwd, config, reloadMcp, closeDetail, settings]);
 
   // ─── Detail Keyboard Handler ───────────────────────────────────────────────
+  // 詳細画面のキー操作
 
   const isDetailActive = viewMode === 'detail';
 
@@ -1226,6 +1314,7 @@ export function McpBrowser({
   const detailFallbackHandler = useCallback(
     (key: { name?: string; sequence?: string }): boolean | void => {
       // Space to toggle
+      // スペースキーで切り替える。
       if (key.name === 'space' || key.sequence === ' ') {
         const field = detailFields[detailFieldIndex];
         if (field?.kind === 'toggle') {
@@ -1234,6 +1323,7 @@ export function McpBrowser({
         }
       }
       // Backspace on auth row to dismiss session
+      // 認証の行で Backspace を押すと、セッションの表示を閉じる。
       if (key.name === 'backspace' || key.name === 'delete') {
         const field = detailFields[detailFieldIndex];
         if (
@@ -1245,6 +1335,7 @@ export function McpBrowser({
         }
       }
       // 'q' to close
+      // q キーで閉じる。
       if (key.sequence === 'q') {
         closeDetail();
         return true;
@@ -1264,20 +1355,24 @@ export function McpBrowser({
   useRegisterFallbackHandler('Dialog', detailFallbackHandler, isDetailActive);
 
   // Hints from the old behavior packs, now merged into extraHints for detail view
+  // 以前の操作設定にあったヒントは、詳細画面の extraHints にまとめる。
   const detailBehaviorHints = useMemo(
     (): ShortcutHint[] => [{ label: SHORTCUT_HINTS.GO_BACK, order: 100 }],
     [],
   );
 
   // ─── Render ─────────────────────────────────────────────────────────────────
+  // ─── 描画 ─────────────────────────────────────────────────────────────────
 
   // Extra hints for SettingsListPanel capabilities
+  // SettingsListPanel が扱う操作の追加ヒント
   const mcpListExtraHints = useMemo(
     (): ShortcutHint[] => [{ label: SHORTCUT_HINTS.ENTER_DETAILS, order: 30 }],
     [],
   );
 
   // ─── Create Mode (input MCP description) ───────────────────────────────────
+  // 作成画面で MCP サーバーの説明を入力する。
   if (isCreateMode && isCreatableOrigin(activeOriginTab)) {
     const {
       label,
@@ -1347,6 +1442,7 @@ export function McpBrowser({
   }
 
   // ─── Tool Detail View ───────────────────────────────────────────────────────
+  // ツールの詳細画面
   if (viewMode === 'toolDetail' && detailServer && selectedTool) {
     return (
       <McpToolDetailView
@@ -1359,6 +1455,7 @@ export function McpBrowser({
   }
 
   // ─── Tool List View ─────────────────────────────────────────────────────────
+  // ツールの一覧画面
   if (viewMode === 'tools' && detailServer) {
     return (
       <McpToolListView
@@ -1372,6 +1469,7 @@ export function McpBrowser({
   }
 
   // ─── Detail View ────────────────────────────────────────────────────────────
+  // サーバーの詳細画面
   if (viewMode === 'detail' && detailServer) {
     const detailTitle = `MCP > ${ORIGIN_LABELS[detailServer.origin]} > ${detailServer.name}`;
     const isNonEditable =
@@ -1400,7 +1498,7 @@ export function McpBrowser({
         ]}
         onClose={closeDetail}
       >
-        {/* Description */}
+        {/* Description（説明） */}
         {detailServer.config.description ? (
           <Box marginBottom={1}>
             <Text color={theme.text.secondary}>
@@ -1409,7 +1507,7 @@ export function McpBrowser({
           </Box>
         ) : null}
 
-        {/* Status line */}
+        {/* Status line（状態を示す行） */}
         <Box marginBottom={1}>
           <Text color={theme.text.secondary}>
             Status:{' '}
@@ -1452,7 +1550,7 @@ export function McpBrowser({
           </Box>
         )}
 
-        {/* Fields */}
+        {/* Fields（詳細項目） */}
         <Box flexDirection="column">
           {detailFields.map((field, idx) => {
             const isActive = idx === detailFieldIndex;
@@ -1527,7 +1625,7 @@ export function McpBrowser({
           })}
         </Box>
 
-        {/* Auth progress / result panel */}
+        {/* Auth progress / result panel（認証の進捗と結果を表示する欄） */}
         {oauthCapable && authSession.state !== 'idle' && (
           <Box flexDirection="column" marginTop={1}>
             <Text color={Colors.Gray}>
@@ -1573,6 +1671,7 @@ export function McpBrowser({
   }
 
   // ─── List View ──────────────────────────────────────────────────────────────
+  // サーバーの一覧画面
   return (
     <BaseTabDialog
       title="MCP Servers"

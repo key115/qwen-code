@@ -91,6 +91,8 @@ impl Tool for SelectTextTool {
         let _cancel = CancelOnDrop(Arc::clone(&cancelled));
         tokio::task::spawn_blocking(move || {
             // Ownership follows the native worker even if its async caller drops.
+            // 非同期の呼び出し元が破棄されても、対象の
+            // 所有権はネイティブのワーカーとともに維持される。
             let (_lease, element) = (lease, element);
             let pointer = element.as_ptr() as AXUIElementRef;
             let prepared = match gate(pid, window_id, pointer, BackgroundAction::AxSemantic)
@@ -190,6 +192,9 @@ fn selection_result(verified: bool) -> ToolResult {
 
 /// Foundation searches use UTF-16 and canonical Unicode matching. Advancing
 /// one code unit counts overlapping occurrences instead of silently picking one.
+///
+/// Foundation は UTF-16 を用い、Unicode の正規等価性に基づいて検索する。コード単位で
+/// 1つずつ進め、重複して現れる候補をすべて数える。最初の1つを無条件に選ばないため。
 fn unique_range(
     source: &str,
     text: &str,

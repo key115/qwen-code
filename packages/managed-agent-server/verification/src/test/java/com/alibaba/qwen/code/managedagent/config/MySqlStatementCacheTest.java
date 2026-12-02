@@ -28,9 +28,11 @@ class MySqlStatementCacheTest {
         assertThat(filled("jdbc:mysql://address=(host=db)(port=3306)(prepstmtcachesize=64)/qwen", new Properties()))
                 .isEqualTo(Map.of("cachePrepStmts", "true", "prepStmtCacheSqlLimit", "8192"));
         // Connector/J decodes percent escapes in names before it reads them.
+        // Connector/J は名前を読む前に、その名前のパーセントエスケープをデコードする。
         assertThat(filled("jdbc:mysql://db/qwen?%63achePrepStmts=false", new Properties())).isEqualTo(Map.of(
                 "prepStmtCacheSize", "512", "prepStmtCacheSqlLimit", "8192"));
         // A fragment is not decoded, so a stray escape in it does not hide the name.
+        // フラグメントはデコードしないため、その中に余分なエスケープがあっても名前は隠れない。
         assertThat(filled("jdbc:mysql://db/qwen?prepStmt%43acheSize=16#50%", new Properties())).isEqualTo(Map.of(
                 "cachePrepStmts", "true", "prepStmtCacheSqlLimit", "8192"));
     }
@@ -44,6 +46,7 @@ class MySqlStatementCacheTest {
                 "connectTimeout", "5000", "PREPSTMTCACHESQLLIMIT", "2048",
                 "cachePrepStmts", "true", "prepStmtCacheSize", "512"));
         // Druid keeps the space after a separator in the name.
+        // Druid は区切り記号の直後の空白を名前に残す。
         var source = new DruidDataSource();
         source.setUrl("jdbc:mysql://db/qwen");
         source.setConnectionProperties("connectTimeout=5000; cachePrepStmts=false");
@@ -60,6 +63,7 @@ class MySqlStatementCacheTest {
         properties.setProperty("useServerPrepStmts", "false");
         assertThat(filled("jdbc:mysql://db/qwen", properties)).isEqualTo(Map.of("useServerPrepStmts", "false"));
         // A cursor fetch turns server-side statements on.
+        // カーソルで取得するとサーバー側ステートメントが有効になる。
         assertThat(filled("jdbc:mysql://db/qwen?useCursorFetch=true", new Properties())).isEmpty();
         var cursor = new Properties();
         cursor.setProperty("useCursorFetch", "true");

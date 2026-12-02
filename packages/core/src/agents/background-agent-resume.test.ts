@@ -56,7 +56,7 @@ import {
 type ExecuteContext = { get: (key: string) => unknown };
 
 const T0 = '2026-04-20T00:00:00.000Z';
-/** A timestamp `s` seconds into 2026-04-20T00:00, e.g. at('01.000'). */
+/** A timestamp `s` seconds into 2026-04-20T00:00, e.g. at('01.000'). （2026-04-20T00:00 から s 秒進めたタイムスタンプです。たとえば at('01.000') です。） */
 const at = (s: string) => `2026-04-20T00:00:${s}Z`;
 const FORK = {
   agentType: FORK_SUBAGENT_TYPE,
@@ -99,7 +99,7 @@ const rec = (
   fields: object,
 ) => ({ uuid, parentUuid, sessionId, timestamp, type, ...fields });
 
-/** The opening `u1` user record of a seeded transcript. */
+/** The opening `u1` user record of a seeded transcript. （テスト用の会話記録の先頭にある、u1 のユーザー記録です。） */
 const userRec = (sessionId: string, text: string) =>
   rec('u1', null, sessionId, T0, 'user', { message: userText(text) });
 
@@ -113,6 +113,10 @@ function writeJsonl(file: string, ...records: object[]) {
 
 // Headless subagent stub ending GOAL/'done'; overrides replace or add members.
 // Optional ones (executeExternalInputs, setExternalMessage*) stay absent.
+//
+// 日本語
+// GOAL で終わり、'done' を結果にするヘッドレスサブエージェントのスタブです。上書きでメンバーを置き換えたり追加したりできます。
+// executeExternalInputs と setExternalMessage 系などの任意のメンバーは省略します。
 function stubSubagent<T extends object = object>(overrides = {} as T) {
   const base = {
     execute: vi.fn(async (_context: ExecuteContext) => undefined),
@@ -129,7 +133,7 @@ function stubSubagent<T extends object = object>(overrides = {} as T) {
   return { ...base, ...overrides } as Omit<typeof base, keyof T> & T;
 }
 
-/** An execute mock whose run stays pending until `release()`. */
+/** An execute mock whose run stays pending until `release()`. （release() を呼ぶまで実行が完了しない execute のモックです。） */
 function gatedExecute() {
   let release: (() => void) | undefined;
   const execute = vi.fn(
@@ -170,6 +174,11 @@ describe('BackgroundAgentResumeService', () => {
       // Capability context for the non-empty branches of
       // buildForkResumeCapabilityReminder (MCP instructions, skills, deferred
       // tools); the defaults keep the reminder minimal.
+      //
+      // 日本語
+      // buildForkResumeCapabilityReminder が空でない値を返す経路の機能情報です。
+      // MCP の指示、スキル、遅延ツールを用意します。
+      // 既定のままなら、リマインダーは最小限になります。
       mcpServerInstructions?: Map<string, string>;
       overrideMcpServerInstructions?: Map<string, string>;
       deferredToolSummary?: Array<{
@@ -187,6 +196,9 @@ describe('BackgroundAgentResumeService', () => {
        * say the Skill tool is registered. Without it every row answers "no
        * listing" for the registry's reason rather than the predicate's, and the
        * negative rows pass vacuously.
+       *
+       * 日本語
+       * スタブのレジストリが currentForkRuntime の宣言に加えて登録済みと報告するツール名です。getInitialChatHistory は呼び出し元の includeAvailableSkillsReminder と、toolRegistry.getAllToolNames().includes(ToolNames.SKILL) の両方を確認します（#12838）。initialMessages にスキル一覧が含まれると検証するには、Skill が登録済みと設定する必要があります。未登録なら全ケースがレジストリ側の理由で一覧なしとなり、条件分岐を確かめなくても否定側のケースが成功してしまいます。
        */
       registeredToolNames?: string[];
       toolMode?: ToolMode;
@@ -196,7 +208,7 @@ describe('BackgroundAgentResumeService', () => {
             fireSubagentStopEvent: ReturnType<typeof vi.fn>;
           }
         | undefined;
-      /** When set, createAgentHeadless resolves to `{ subagent, dispose }`. */
+      /** When set, createAgentHeadless resolves to `{ subagent, dispose }`. （設定した場合、createAgentHeadless は { subagent, dispose } を返します。） */
       subagent?: object;
     } = {},
   ) {
@@ -234,6 +246,11 @@ describe('BackgroundAgentResumeService', () => {
     // Exposed on both `parent.getToolRegistry()` and the override that
     // createApprovalModeOverride rebuilds on the resumed agent's Config so
     // bound tools resolve to it (PR #3873); without it every resume throws.
+    //
+    // 日本語
+    // parent.getToolRegistry() と、再開するエージェントの Config に対して
+    // createApprovalModeOverride が再構築する上書きの双方で利用できます。
+    // 結び付けたツールは同じものに解決します（PR #3873）。なければ再開のたびに例外が発生します。
     const stubToolRegistry = {
       copyDiscoveredToolsFrom: vi.fn(),
       registerFactory: vi.fn(),
@@ -353,6 +370,10 @@ describe('BackgroundAgentResumeService', () => {
 
   // Meta sidecar with the fixture defaults. A field set to `undefined` is
   // dropped by JSON serialization, reproducing a sidecar without that key.
+  //
+  // 日本語
+  // フィクスチャの既定値を持つ補助メタデータです。
+  // フィールドを undefined にすると、JSON へのシリアライズ時に省略され、そのキーがないファイルを再現できます。
   function seedMeta(
     sessionId: string,
     agentId: string,
@@ -391,7 +412,7 @@ describe('BackgroundAgentResumeService', () => {
     } as AgentTaskRegistration);
   }
 
-  /** An interrupted run's sidecar (mode 'default') and one-record transcript. */
+  /** An interrupted run's sidecar (mode 'default') and one-record transcript. （中断した実行の補助ファイル（モード 'default'）と、一件だけの会話記録です。） */
   function seedSidecar(
     sessionId: string,
     agentId: string,
@@ -408,7 +429,7 @@ describe('BackgroundAgentResumeService', () => {
     return paths;
   }
 
-  /** seedSidecar plus the paused registry entry discovery would create. */
+  /** seedSidecar plus the paused registry entry discovery would create. （seedSidecar に加え、検出処理が作るはずの一時停止中のレジストリ項目を登録します。） */
   function seedPaused(
     sessionId: string,
     agentId: string,
@@ -427,6 +448,10 @@ describe('BackgroundAgentResumeService', () => {
 
   // A paused fork whose transcript holds the agent_bootstrap history, the
   // launch prompt and its display record, and optionally a model reply.
+  //
+  // 日本語
+  // 一時停止中の分岐です。会話記録は agent_bootstrap の履歴、
+  // 起動プロンプトとその表示用の記録、任意でモデル応答を含みます。
   function seedPausedFork(
     sessionId: string,
     agentId: string,
@@ -477,6 +502,11 @@ describe('BackgroundAgentResumeService', () => {
   // Seeds a resumable fork task with a complete bootstrap transcript so
   // resumeBackgroundAgent reaches resolveCurrentForkRuntime — the branch under
   // test — rather than short-circuiting earlier on a missing transcript.
+  //
+  // 日本語
+  // 完全な初期化用の会話記録を持つ再開可能な分岐タスクを用意します。
+  // resumeBackgroundAgent が検証対象の resolveCurrentForkRuntime に達し、
+  // 会話記録がないために手前で終了するのを避けます。
   const seedResumableForkTask = (sessionId: string, agentId: string) =>
     seedPausedFork(
       sessionId,
@@ -488,6 +518,10 @@ describe('BackgroundAgentResumeService', () => {
 
   // Completed sidecar + transcript (optional 'All done' reply), then the real
   // terminal lifecycle: register running, then complete (sets notified=true).
+  //
+  // 日本語
+  // 完了済みの補助ファイルと会話記録を用意します。必要なら 'All done' の応答も加えます。
+  // 続けて、実際の終了時の処理と同じく running で登録し、complete で notified=true にします。
   function seedCompleted(
     sessionId: string,
     agentId: string,
@@ -532,6 +566,10 @@ describe('BackgroundAgentResumeService', () => {
 
   // Spies AgentHeadless.create so the real subagent's execute records its
   // context and the error processFunctionCalls reports for `deniedTool`.
+  //
+  // 日本語
+  // AgentHeadless.create にスパイを設定し、実際のサブエージェントが execute で用いた
+  // コンテキストと、deniedTool に対して processFunctionCalls が報告したエラーを記録します。
   function spyForkCreate(
     deniedTool: string,
     promptId: string,
@@ -570,6 +608,10 @@ describe('BackgroundAgentResumeService', () => {
 
   // Resuming must leave the fork paused with `reason` (and, when
   // `checkError`, no error) without building a subagent.
+  //
+  // 日本語
+  // 再開を試みた後も、サブエージェントを構築せず分岐を reason 付きの一時停止状態に保ちます。
+  // checkError を指定した場合はエラーがないことも確認します。
   async function expectForkResumeRefused(
     service: BackgroundAgentResumeService,
     agentId: string,
@@ -590,6 +632,10 @@ describe('BackgroundAgentResumeService', () => {
 
   // Resumes a paused agent whose run stays open, applies `stop`, then lets
   // the run end CANCELLED; returns the meta path to inspect.
+  //
+  // 日本語
+  // 一時停止中のエージェントを再開し、実行を保留したまま stop を適用します。
+  // その後 CANCELLED で終了させ、調べるメタデータファイルのパスを返します。
   async function resumeThenStop(
     sessionId: string,
     agentId: string,
@@ -844,6 +890,9 @@ describe('BackgroundAgentResumeService', () => {
       await service.reviveCompletedBackgroundAgent('blocked-done', 'go on'),
     ).toBeUndefined();
     // Registered in this process without the reason: the record still holds.
+    //
+    // 日本語
+    // このプロセスでは理由なしで登録しても、記録自体には理由が残ります。
     const live = 'blocked-live';
     seedMeta(sessionId, live, live, {
       status: 'completed',
@@ -974,6 +1023,9 @@ describe('BackgroundAgentResumeService', () => {
       );
       expect(await service.resumeBackgroundAgent(agentId)).toBeUndefined();
       // Recheck provenance at execution time, not only during discovery.
+      //
+      // 日本語
+      // 検出時に加えて、実行直前にも起動元の情報を再確認します。
       recovered[0]!.resumeBlockedReason = undefined;
       expect(await service.resumeBackgroundAgent(agentId)).toBeUndefined();
       expect(registry.get(agentId)?.resumeBlockedReason).toContain(
@@ -1077,6 +1129,14 @@ describe('BackgroundAgentResumeService', () => {
     // resumeBlockedReason; otherwise the per-sidecar catch swallows it into a
     // debug-only warning and the row vanishes from /tasks. Removing the
     // try/catch turns this red (recovered is empty).
+    //
+    // 日本語
+    // R10-2 と R11 の実行拒否では、同名の設定ファイルを読み込めなかったときに
+    // loadSubagent が例外を投げます。resolveResumeTarget がこれを
+    // 利用不可の結果に変換すると、検出処理は resumeBlockedReason を添えて
+    // 一覧に行を残します。変換しなければ、補助ファイルごとの catch が
+    // デバッグ警告にするだけで、/tasks から行が消えます。
+    // try と catch を取り除くと、recovered が空になり、このテストが失敗します。
     subagentManager.loadSubagent.mockRejectedValue(
       new SubagentError(
         'Agent file /test/project/.qwen/agents/researcher.md has an invalid executor block: it declares an executor but failed to load.',
@@ -1136,6 +1196,12 @@ describe('BackgroundAgentResumeService', () => {
     // (the createToolRegistry receiver), not on a wrapper above it, so a
     // nested AgentTool launched by the resumed agent inherits it through its
     // own config prototype chain. Mirrors the launch path in agent.ts.
+    //
+    // 日本語
+    // ポリシーは、再構築したツールレジストリが結び付く設定に置きます。
+    // createToolRegistry のレシーバー自体に設定することで、上のラッパーを経由しない場合も、
+    // 再開したエージェントが起動する子の AgentTool が、自身の設定の
+    // プロトタイプチェーンを通じて継承します。agent.ts の起動経路と同じです。
     const agentId = 'agent-policy';
     seedPaused('session-policy', agentId, 'Resume policy stamp', {
       resolvedApprovalMode: 'auto-edit',
@@ -1153,9 +1219,17 @@ describe('BackgroundAgentResumeService', () => {
     const contexts = vi.mocked(bgConfig.createToolRegistry).mock.contexts;
     // The runtime config IS the createToolRegistry receiver; a wrapper-only
     // stamp would leave these two distinct objects.
+    //
+    // 日本語
+    // ランタイム設定は createToolRegistry のレシーバーそのものです。
+    // ラッパーにだけポリシーを設定すると、二つが別のオブジェクトになります。
     expect(contexts[contexts.length - 1]).toBe(bgConfig);
     // Non-interactive harness → auto-deny, on the tool-bound config itself
     // and through any derived config's prototype chain.
+    //
+    // 日本語
+    // 非対話のハーネスでは、ツールに結び付く設定自体が自動拒否を適用し、
+    // 派生設定にもプロトタイプチェーン経由で伝わります。
     expect(bgConfig.getShouldAvoidPermissionPrompts()).toBe(true);
     expect(
       (Object.create(bgConfig) as Config).getShouldAvoidPermissionPrompts(),
@@ -1169,6 +1243,12 @@ describe('BackgroundAgentResumeService', () => {
     // agent in an INTERACTIVE session surfaces confirmations to the
     // Background-tasks dialog instead of auto-denying them, and nested
     // launches must inherit that policy through their prototype chains.
+    //
+    // 日本語
+    // agent.ts の起動時の bubble のテストに対応します。
+    // 対話セッションで再開した bubble のエージェントは確認を自動拒否せず、
+    // バックグラウンドタスクのダイアログへ表示します。
+    // 入れ子の起動もプロトタイプチェーンから同じポリシーを継承する必要があります。
     const agentId = 'agent-bubble';
     seedPaused('session-bubble', agentId, 'Resume bubble policy', {
       resolvedApprovalMode: 'auto-edit',
@@ -1192,6 +1272,10 @@ describe('BackgroundAgentResumeService', () => {
     const bgConfig = createCall![1] as Config;
     // Bubbling: prompts stay allowed (they park on the entry), and nested
     // launches inherit the same policy through the prototype chain.
+    //
+    // 日本語
+    // 確認要求を上位へ渡す場合、要求は許可され、レジストリ項目に保留します。
+    // 入れ子の起動もプロトタイプチェーンから同じポリシーを継承します。
     expect(bgConfig.getShouldAvoidPermissionPrompts()).toBe(false);
     expect(
       (Object.create(bgConfig) as Config).getShouldAvoidPermissionPrompts(),
@@ -1274,6 +1358,10 @@ describe('BackgroundAgentResumeService', () => {
 
   // #12424: the resumed agent is shown the skill listing exactly when
   // createAgentHeadless leaves its Config a SkillManager.
+  //
+  // 日本語
+  // #12424 の検証です。再開するエージェントへスキルの一覧を表示するのは、
+  // createAgentHeadless がその Config に SkillManager を残す場合に限ります。
   it.each<
     [
       string,
@@ -1294,26 +1382,50 @@ describe('BackgroundAgentResumeService', () => {
     ['lists tools without skill', { tools: ['read_file'] }, false],
     // `tools: []` means "inherit everything" at the definition layer, so the
     // launch keeps the SkillManager and the resume must keep the listing.
+    //
+    // 日本語
+    // 定義層の tools: [] は全ツールの継承を意味するので、
+    // 起動時に SkillManager を保持し、再開時にもスキル一覧を表示します。
     ['declares an empty tools list', { tools: [] }, true],
     // Launch reads `config.tools?.length`, which is falsy for `null` too, so
     // `null` is the wildcard and not the malformed case below.
+    //
+    // 日本語
+    // 起動時の config.tools?.length は null でも偽です。
+    // null は全ツールの継承として扱い、後続の不正な値とは区別します。
     ['declares a null tools value', { tools: null }, true],
     // Launch hands `"*"` to `resolveToolNames`, whose `for...of` walks it per
     // character and preserves the `*`, so the launched agent keeps the
     // wildcard: resume must keep the listing, as base did through
     // `String.prototype.includes('*')`.
+    //
+    // 日本語
+    // 従来の起動時と同じツール名の正規化を行い、
+    // ワイルドカードで起動したエージェントが
+    // 再開時にも同じスキル一覧を保持することを確かめます。
     ['declares a wildcard tools string', { tools: '*' }, true],
     // `''` is falsy in launch's `config.tools?.length` test, so `toolConfig`
     // stays unset and `createAgentHeadless` defaults it to `['*']`.
+    //
+    // 日本語
+    // config.tools?.length で長さが 0 と判断された場合、起動時は toolConfig を指定しません。
+    // createAgentHeadless は既定の ['*'] を使います。
     ['declares an empty tools string', { tools: '' }, true],
     // Only unvalidated SDK `initialize.agents` JSON produces this. Launch walks
     // the string per character into nine entries naming no tool, so resume must
     // neither throw nor list.
+    //
+    // 日本語
+    // 不正な許可リストから再開する際は、例外を投げず、スキル一覧も表示しません。
     ['declares a non-array tools value', { tools: 'read_file' }, false],
     // Same ingress, sibling field. Launch resolves a scalar blocklist one
     // character at a time (`"skill"` → `['s','k','i','l','l']`), so it denies
     // nothing and the agent keeps the Skill tool: resume must neither throw
     // (`blocklist.some is not a function`) nor drop the listing.
+    //
+    // 日本語
+    // 不正な形の拒否リストを受け取っても、起動時と再開時でスキル一覧の扱いを一致させ、
+    // 型の不一致による例外を発生させません。
     [
       'declares a non-array disallowedTools value',
       { disallowedTools: ToolNames.SKILL },
@@ -1323,6 +1435,12 @@ describe('BackgroundAgentResumeService', () => {
     // the code-mode gateway, so launch keeps the manager and resume must keep
     // the listing. Dropping the tool-mode argument at the resume call site —
     // the parent Config here reports CodeModeOnly — turns this row red.
+    //
+    // 日本語
+    // CodeModeOnly で起動時にスキルを利用できる場合は、
+    // 起動時に SkillManager を保持するので、
+    // 再開時にもスキル一覧を表示します。
+    // ここでは親の Config が CodeModeOnly を返します。再開時にツールモードを渡さなくなると、このケースが失敗します。
     [
       'names exec without skill under CodeModeOnly',
       { tools: [ToolNames.EXEC] },
@@ -1331,6 +1449,10 @@ describe('BackgroundAgentResumeService', () => {
     ],
     // Same definition, Direct mode: no gateway, so no listing. Pins that the
     // row above is the tool mode and not the `exec` name doing the work.
+    //
+    // 日本語
+    // 同じ定義でも Direct モードでは取り次ぐ処理がなく、一覧を表示しません。
+    // 上のケースで結果を決めている条件が exec という名前だけでなく、ツールモードであることを検証します。
     [
       'names exec without skill under Direct',
       { tools: [ToolNames.EXEC] },
@@ -1398,6 +1520,12 @@ describe('BackgroundAgentResumeService', () => {
         // below are about `subagentWillHaveSkillTool`, not about #12838's
         // registry gate. Omitting this made every row answer "no listing" for
         // the registry's reason and the two negative rows pass vacuously.
+        //
+        // 日本語
+        // この再開先のセッションには Skill ツールがあります。
+        // 後続のケースが検証するのは subagentWillHaveSkillTool であり、
+        // #12838 のレジストリ側の条件ではありません。
+        // ここで登録しないとレジストリの条件だけで全ケースが一覧なしになり、二つの否定側のケースが意図した判定を検証せずに成功します。
         registeredToolNames: [ToolNames.SKILL],
         skillManager: {
           listSkills: vi.fn().mockResolvedValue([
@@ -1427,6 +1555,10 @@ describe('BackgroundAgentResumeService', () => {
 
       // Without this the two negative rows pass vacuously: a resume that never
       // reached createAgentHeadless renders no listing either.
+      //
+      // 日本語
+      // この確認がなければ、否定側の二つのケースは検証になりません。
+      // createAgentHeadless に届かず再開が止まってもスキル一覧は表示されないためです。
       expect(subagentManager.createAgentHeadless).toHaveBeenCalledTimes(1);
 
       const options = subagentManager.createAgentHeadless.mock.calls[0]?.[2] as
@@ -1647,6 +1779,11 @@ describe('BackgroundAgentResumeService', () => {
   // Windows-24 GitHub Actions runners can take 10s+ on this fs-heavy setup
   // (meta + transcript writes + promise chain), past vitest's 5s default, so
   // the resume-config tests below raise the per-test timeout.
+  //
+  // 日本語
+  // Windows-24 の GitHub Actions ランナーではファイル操作の多い準備処理に 10 秒以上かかることがあります。
+  // メタデータと会話記録の書き込みや Promise の連鎖が Vitest の既定の 5 秒を超えるため、
+  // 下の再開時の設定テストは個別にタイムアウトを延ばします。
   it('downgrades persisted privileged approval modes when folder trust is revoked', async () => {
     const agentId = 'agent-untrusted';
     seedPaused('session-untrusted', agentId, 'Resume after trust revoked', {
@@ -1690,6 +1827,11 @@ describe('BackgroundAgentResumeService', () => {
           // Deliberately out of range: resume must re-normalize persisted
           // values with Config semantics (clamp to 1–100), so a malformed or
           // tampered sidecar cannot bypass the nesting cap.
+          //
+          // 日本語
+          // 意図的に範囲外の値を設定します。再開時には保存済みの値を
+          // Config と同じく 1～100 に丸め直し、
+          // 補助ファイルが破損していても入れ子の上限を守ります。
           maxSubagentDepth: 5000,
         },
       },
@@ -1734,10 +1876,18 @@ describe('BackgroundAgentResumeService', () => {
 
   it.each([
     // Out-of-range values clamp with Config semantics.
+    //
+    // 日本語
+    // 範囲外の値は Config と同じ規則で上限内に丸めます。
     { persisted: 5000, expected: 100 },
     // This codebase never writes null, but a malformed or hand-edited JSON
     // sidecar can carry it; it must fall back to the default, not leak
     // through the getter override.
+    //
+    // 日本語
+    // このコードは null を書き込みませんが、不正な JSON や
+    // 手作業で変更された補助ファイルにはあり得ます。その場合は既定値へ戻し、
+    // 上書きしたゲッターから null を返さないようにします。
     { persisted: null as unknown as number, expected: 5 },
   ])(
     'normalizes persisted maxSubagentDepth $persisted to $expected on resume',
@@ -1772,10 +1922,19 @@ describe('BackgroundAgentResumeService', () => {
     // Resume runs from a top-level frame (depth would recompute to 0); the
     // persisted meta.depth must be pinned via the runWithAgentContext
     // depthOverride, or a resumed nested agent would regain spawn capacity.
+    //
+    // 日本語
+    // 再開は最上位のコンテキストで動きます。そのままでは深さが 0 に再計算されるので、
+    // 保存した meta.depth を runWithAgentContext の depthOverride で固定します。
+    // 再開した子エージェントの起動権限が増えないようにするためです。
     { persisted: 2, expected: 2 },
     // The sidecar is untrusted input: a tampered negative depth must fail
     // closed to the depth ceiling (no spawn capacity), not pin the frame at
     // a level that passes canSpawnNestedAgent() for every cap.
+    //
+    // 日本語
+    // 補助ファイルは信頼できない入力です。不正な深さの場合は、
+    // 深さの上限を適用し、子エージェントを起動できないことを確認します。
     { persisted: -50, expected: 100 },
   ])(
     'restores persisted launch depth $persisted as $expected on resume',
@@ -2037,6 +2196,10 @@ describe('BackgroundAgentResumeService', () => {
       };
       // The advertised and registered surfaces differ only in descriptions
       // and in their last (MCP) entry.
+      //
+      // 日本語
+      // モデルへ案内したツール群と登録したツール群では、説明と
+      // 最後の MCP の項目だけが異なります。
       const surface = (kind: string) => [
         { name: 'Read', description: `${kind} current schema` },
         {
@@ -2150,6 +2313,11 @@ describe('BackgroundAgentResumeService', () => {
     // Mutation check: dropping the disallowedTools restore in
     // createResumedForkSubagent turns this red (the mcp__* allowlist then
     // admits the call and deniedError stays undefined).
+    //
+    // 日本語
+    // R29-1 の確認です。起動時の補助ファイルから分岐を再開する際、
+    // ツールの許可リストだけでなく disallowedTools の拒否リストも復元し、
+    // 起動時に使えなかったツールは再開後も使えないことを確かめます。
     const agentId = 'agent-fork-blocklist';
     const launchPrompt = 'Investigate the retry loop and patch it';
     seedPausedFork(
@@ -2187,6 +2355,10 @@ describe('BackgroundAgentResumeService', () => {
     // The allowlist's mcp__* pattern resolves through the registry's raw
     // server/tool identity, so the stub must supply it; otherwise the
     // mutation probe could not admit the call even with the blocklist lost.
+    //
+    // 日本語
+    // スタブはレジストリと同じく MCP のサーバーとツールの識別情報を提供します。
+    // 許可ルールの解決が実運用と同じ経路を通るようにするためです。
     stubToolRegistry.getTool.mockReturnValue({
       name: 'mcp__slack__post_message',
       serverName: 'slack',
@@ -2282,6 +2454,11 @@ describe('BackgroundAgentResumeService', () => {
         // Every advertised tool is in EXCLUDED_TOOLS_FOR_SUBAGENTS, so the
         // filtered advertised-name set collapses to empty and the fork must
         // stay paused instead of resuming with no tools.
+        //
+        // 日本語
+        // モデルへ案内した全ツールが EXCLUDED_TOOLS_FOR_SUBAGENTS に含まれるため、
+        // 案内した名前を絞ると空になります。
+        // 分岐はツールなしで再開せず、一時停止のままにします。
         advertisedTools: [
           { name: ToolNames.WORKFLOW },
           { name: ToolNames.AGENT },
@@ -2301,6 +2478,10 @@ describe('BackgroundAgentResumeService', () => {
         advertisedTools: [{ name: 'mcp__removed__search' }],
         // The advertised tool is gone from the live registry, so the
         // registry filter resolves no tool and the fork stays paused.
+        //
+        // 日本語
+        // 案内したツールが稼働中のレジストリからなくなったので、
+        // 絞り込みでツールを解決できず、分岐は一時停止のままです。
         registeredTools: [],
       },
     });
@@ -2321,6 +2502,10 @@ describe('BackgroundAgentResumeService', () => {
         systemInstruction: 'current parent system instruction',
         // SKILL must be in the resolved tool surface so the skills branch of
         // buildForkResumeCapabilityReminder runs.
+        //
+        // 日本語
+        // 解決したツール群に SKILL を含め、
+        // buildForkResumeCapabilityReminder のスキル用の分岐が動くようにします。
         advertisedTools: [{ name: ToolNames.SKILL }, { name: 'Read' }],
         registeredTools: [{ name: ToolNames.SKILL }, { name: 'Read' }],
       },
@@ -2330,6 +2515,11 @@ describe('BackgroundAgentResumeService', () => {
       // The resumed fork override owns a fresh registry whose MCP client
       // manager has no connected clients; capability reminders must still
       // read instructions from the live parent registry above.
+      //
+      // 日本語
+      // 再開した分岐の上書き設定は独自のレジストリを持ち、
+      // その MCP クライアントマネージャーには接続中のクライアントがありません。
+      // 機能のリマインダーは、上の稼働中の親レジストリから引き続き指示を取得します。
       overrideMcpServerInstructions: new Map(),
       deferredToolSummary: [
         { name: 'web_search', description: 'Search the web.' },
@@ -2350,6 +2540,11 @@ describe('BackgroundAgentResumeService', () => {
     // The deferred-tools reminder says "invoke it with tool_call", so model a
     // session where the bridge is registered: buildDeferredToolsReminder
     // suppresses the reminder when either bridge half is absent.
+    //
+    // 日本語
+    // 遅延ツールのリマインダーは tool_call で呼び出すよう伝えるため、
+    // 二つの取り次ぎツールが登録済みのセッションを再現します。
+    // 片方でもなければ、buildDeferredToolsReminder はリマインダーを省略します。
     stubToolRegistry.getTool.mockImplementation((name: string) =>
       name === ToolNames.TOOL_SEARCH || name === ToolNames.TOOL_CALL
         ? ({ name } as never)
@@ -2368,15 +2563,24 @@ describe('BackgroundAgentResumeService', () => {
     const taskPrompt = String(contextArg.get('task_prompt'));
 
     // MCP server-instructions reminder branch.
+    //
+    // 日本語
+    // MCP サーバーの指示をリマインダーに加える分岐です。
     expect(taskPrompt).toContain('The text below was supplied by the MCP');
     expect(taskPrompt).toContain('docs-server');
     expect(taskPrompt).toContain('Use ISO-8601 dates when calling docs tools.');
     // Skills reminder branch (gated on ToolNames.SKILL being present).
+    //
+    // 日本語
+    // スキルのリマインダーの分岐です。ToolNames.SKILL がある場合に通ります。
     expect(taskPrompt).toContain(
       'The following skills are available for use with the Skill tool',
     );
     expect(taskPrompt).toContain('auto-skill-demo');
     // Deferred-tools reminder branch.
+    //
+    // 日本語
+    // 遅延ツールのリマインダーの分岐です。
     expect(taskPrompt).toContain('web_search');
     expect(taskPrompt).toContain(ToolNames.TOOL_SEARCH);
 
@@ -2448,6 +2652,10 @@ describe('BackgroundAgentResumeService', () => {
     );
     // With `nested`, an unfinished nested call hangs off `u2` and becomes the
     // leaf, so the `a2`/`u3` branch is not on the resumed chain.
+    //
+    // 日本語
+    // nested を指定すると、u2 から分かれる未完了の入れ子の呼び出しが末端になります。
+    // そのため、a2 と u3 の分岐は再開する記録の連鎖に入りません。
     writeJsonl(
       outputFile,
       userRec(sessionId, 'original task'),
@@ -2597,6 +2805,10 @@ describe('BackgroundAgentResumeService', () => {
 
     // Hold the first continuation turn open so the restarted run's
     // intermediate meta is observable.
+    //
+    // 日本語
+    // 最初の続行ターンを保留し、
+    // 再開した実行の途中のメタデータを観測できるようにします。
     let releaseTurn: () => void = () => {};
     const turnGate = new Promise<void>((resolve) => {
       releaseTurn = resolve;
@@ -2616,6 +2828,11 @@ describe('BackgroundAgentResumeService', () => {
     // The restarted run must not carry the completed run's terminal summary:
     // a crash in this window would otherwise let discovery restore run N-1's
     // stats/activities as the interrupted run's live state.
+    //
+    // 日本語
+    // 再開した実行に、完了した前の実行の要約を持ち越してはいけません。
+    // この間にプロセスが終了すると、前回（N−1 回目）の統計や操作を
+    // 中断した今回の実行の状態として検出する可能性があるためです。
     await vi.waitFor(() => {
       expect(readAgentMeta(metaPath)?.status).toBe('running');
     });
@@ -2635,13 +2852,26 @@ describe('BackgroundAgentResumeService', () => {
   // send-message revive). The registered outputFile is a decoy seeded with
   // the same chain, so a regression back to attaching it would land the
   // resumed record in the decoy and fail here.
+  //
+  // 日本語
+  // 記録処理を再開するときは、登録済みの outputFile を使わずパスを計算し直します。
+  // 現在のセッションではなく meta.parentSessionId に従い、
+  // CLI の再起動でセッションが異なる場合も、元のセッションへ保存します。
+  // この差は send-message による復帰でも生じます。
+  // 登録済みの outputFile には比較用に同じ記録の連鎖を用意しています。
+  // 誤ってそちらに取り付けると、再開時の記録が比較用ファイルに入りテストが失敗します。
   it('appends resumed records to the launch-session transcript when the current session differs', async () => {
-    const launchSessionId = 'session-launch'; // config.getSessionId() is 'session-1'
+    const launchSessionId = 'session-launch'; // config.getSessionId() is 'session-1'（config.getSessionId() は 'session-1' を返します。）
     const agentId = 'agent-cross-session';
     const { metaPath, outputFile } = agentPaths(launchSessionId, agentId);
     // Diverges from the recomputed path the way a future registration path
     // could when it builds outputFile under a session dir other than
     // meta.parentSessionId.
+    //
+    // 日本語
+    // 将来、登録時の処理が outputFile を
+    // meta.parentSessionId と異なるセッションのディレクトリに作った場合と同じように、
+    // 再計算したパスとは異なります。
     const decoyOutputFile = getAgentJsonlPath(
       tempDir,
       'session-registry-decoy',
@@ -2660,6 +2890,10 @@ describe('BackgroundAgentResumeService', () => {
     writeJsonl(outputFile, ...seedRecords);
     // The revive gate and the recovery read the registered outputFile, so
     // the decoy carries the same seed chain.
+    //
+    // 日本語
+    // 復帰の可否判定と復旧処理は登録済みの outputFile を読むため、
+    // 比較用ファイルにも同じ初期の記録の連鎖を用意します。
     fs.mkdirSync(path.dirname(decoyOutputFile), { recursive: true });
     writeJsonl(decoyOutputFile, ...seedRecords);
     register(agentId, 'Cross-session resume', {
@@ -2681,6 +2915,11 @@ describe('BackgroundAgentResumeService', () => {
     // Resumed records land in the LAUNCH session's transcript, chained onto
     // its last stable record; the current session's dir stays untouched and
     // the decoy keeps exactly its seed records.
+    //
+    // 日本語
+    // 再開後の記録は、起動元セッションの会話記録にある最後に確定した記録に連結されます。
+    // 現在のセッションのディレクトリには何も書かれず、
+    // 比較用ファイルには初期の記録だけが残ります。
     const records = fs
       .readFileSync(outputFile, 'utf8')
       .split('\n')
@@ -2750,6 +2989,9 @@ describe('BackgroundAgentResumeService', () => {
       service.reviveCompletedBackgroundAgent(agentId, 'go');
 
     // Still running → not revivable.
+    //
+    // 日本語
+    // 実行中のため復帰できません。
     register('still-running', 'r', {
       status: 'running',
       outputFile: '/tmp/x.jsonl',
@@ -2758,6 +3000,9 @@ describe('BackgroundAgentResumeService', () => {
     await expect(revive('still-running')).resolves.toBeUndefined();
 
     // Completed but no metaPath → not revivable.
+    //
+    // 日本語
+    // 完了済みでも metaPath がなければ復帰できません。
     register('completed-bare', 'c', {
       status: 'running',
       outputFile: '/tmp/y.jsonl',
@@ -2766,6 +3011,9 @@ describe('BackgroundAgentResumeService', () => {
     await expect(revive('completed-bare')).resolves.toBeUndefined();
 
     // Failed (terminal but not completed) → not revivable.
+    //
+    // 日本語
+    // 失敗は終了状態ですが完了ではないため、復帰できません。
     register('failed-agent', 'f', {
       status: 'running',
       outputFile: '/tmp/z.jsonl',
@@ -2775,6 +3023,9 @@ describe('BackgroundAgentResumeService', () => {
     await expect(revive('failed-agent')).resolves.toBeUndefined();
 
     // Unknown id → not revivable.
+    //
+    // 日本語
+    // 不明な ID からは復帰できません。
     await expect(revive('nope')).resolves.toBeUndefined();
 
     expect(subagentManager.createAgentHeadless).not.toHaveBeenCalled();
@@ -2784,6 +3035,10 @@ describe('BackgroundAgentResumeService', () => {
     const { service, subagentManager } = createService();
     // [agentId, file stem, description]: no meta file at all, a meta without
     // its transcript, and a meta whose transcript is not JSON.
+    //
+    // 日本語
+    // agentId、拡張子を除いたファイル名、説明を渡します。メタデータファイル自体がない場合、
+    // 対応する会話記録がない場合、会話記録が JSON でない場合を検証します。
     const cases = [
       ['completed-missing-meta', 'missing-meta', 'missing meta'],
       ['completed-missing-output', 'missing-output', 'missing output'],
@@ -2888,6 +3143,10 @@ describe('BackgroundAgentResumeService', () => {
 
     // Attach the callback only AFTER the initial completion so the assertion
     // counts the revived run's terminal notification in isolation.
+    //
+    // 日本語
+    // 最初の完了の後にだけコールバックを取り付けます。
+    // 復帰した実行自身の終了通知だけを数えるためです。
     const notifications: string[] = [];
     registry.setNotificationCallback((_display, _model, meta) => {
       notifications.push(meta.status);
@@ -2912,6 +3171,10 @@ describe('BackgroundAgentResumeService', () => {
     const agentId = 'agent-revive-cap';
     // Complete the target first (so it doesn't count toward the running cap),
     // then fill the single slot with a live agent.
+    //
+    // 日本語
+    // まず対象を完了させ、実行中の上限に数えないようにします。
+    // 続けて、唯一の枠を実行中のエージェントで埋めます。
     seedCompleted('session-revive-cap', agentId);
     register('blocker', 'blocker', {
       status: 'running',
@@ -2926,6 +3189,10 @@ describe('BackgroundAgentResumeService', () => {
 
     // At-capacity revive fails cleanly: the finished entry is NOT stranded as
     // paused, and no agent run is started.
+    //
+    // 日本語
+    // 実行枠が満杯なら復帰は失敗し、完了済みの項目が一時停止で残ることはありません。
+    // 新たなエージェントの実行も始まりません。
     expect(revived).toBeUndefined();
     expect(registry.get(agentId)?.status).toBe('completed');
     expect(subagentManager.createAgentHeadless).not.toHaveBeenCalled();
@@ -2940,12 +3207,19 @@ describe('BackgroundAgentResumeService', () => {
       { stats },
     );
     // Populate the pre-revive UI state that must survive a failed revive.
+    //
+    // 日本語
+    // 復帰に失敗しても保存する必要がある、復帰前の UI の状態を設定します。
     const activities = makeActivities();
     registry.get(agentId)!.recentActivities = activities;
 
     const { service, subagentManager } = createService();
     // Force the revive to fail after the entry has been transitioned to paused
     // (which resets `recentActivities` to []), exercising the rollback path.
+    //
+    // 日本語
+    // 項目を一時停止へ移して recentActivities を [] に戻した後に
+    // 復帰を失敗させ、ロールバックの経路を検証します。
     subagentManager.createAgentHeadless.mockRejectedValue(
       new Error('setup failed'),
     );
@@ -2959,6 +3233,11 @@ describe('BackgroundAgentResumeService', () => {
     // Regression guard: a `??` fallback would keep the paused entry's empty
     // `recentActivities`, silently dropping the retained activities. The
     // completed snapshot must be restored instead.
+    //
+    // 日本語
+    // ?? を使うと一時停止の項目の空の recentActivities が優先され、
+    // 保持すべき操作が通知なしに消えてしまいます。
+    // 完了済みのスナップショットを復元することを確認します。
     expect(restored?.recentActivities).toEqual(activities);
     expect(restored?.stats).toEqual(stats);
     const restoredMeta = readAgentMeta(metaPath);
@@ -2976,6 +3255,10 @@ describe('BackgroundAgentResumeService', () => {
       ids.push(agentId);
       // Higher index → newer recovery timestamp, so the newest `cap` entries
       // (by `lastUpdatedAt`) are the ones that must survive the cap.
+      //
+      // 日本語
+      // インデックスが大きいほど復旧時刻が新しいので、
+      // lastUpdatedAt が新しい順の cap 件だけが上限内に残る必要があります。
       seedMeta(sessionId, agentId, agentId, {
         status: 'completed',
         isBackgrounded: true,
@@ -2993,10 +3276,17 @@ describe('BackgroundAgentResumeService', () => {
     const recovered = await service.loadPausedBackgroundAgents(sessionId);
 
     // Only the cap's worth of completed agents are admitted...
+    //
+    // 日本語
+    // 完了済みエージェントは上限の件数まで受け付けます。
     expect(recovered).toHaveLength(MAX_RETAINED_TERMINAL_AGENTS);
     expect(registry.getAll()).toHaveLength(MAX_RETAINED_TERMINAL_AGENTS);
     // ...and they are the most recent by recovery timestamp; the oldest
     // `extra` sidecars are dropped rather than admitted over the cap.
+    //
+    // 日本語
+    // 対象は復旧時刻の新しい順です。
+    // 最も古い extra 件の補助ファイルは、上限を超えて受け付けずに除きます。
     for (const id of ids.slice(extra)) {
       expect(registry.get(id)?.status).toBe('completed');
     }

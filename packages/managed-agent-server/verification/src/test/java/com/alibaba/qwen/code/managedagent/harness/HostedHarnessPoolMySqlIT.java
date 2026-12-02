@@ -92,6 +92,8 @@ class HostedHarnessPoolMySqlIT {
         var placements = spring.getBean(JdbcHarnessPlacementStore.class);
         // The wired bean is the SdkHarnessBoundary decorator, so asking Spring
         // for the concrete pool type finds nothing; resolve the owner instead.
+        // 組み込まれた Bean は SdkHarnessBoundary デコレーターであり、Spring から具体的なプール型を検索
+        // しても見つからない。代わりにそれを所有する側を解決する。
         pool = (HarnessPoolConnector) HostedGateTestSupport.connectorOwning(
                 spring.getBean(HarnessConnector.class));
         pool.refresh();
@@ -153,6 +155,9 @@ class HostedHarnessPoolMySqlIT {
                 Integer.class, tenantA, tenantB)).isZero();
         // With no member accepting, a Session the last owner released has no holder: the pool answers its
         // own 503, never the drained owner's not-found that the scanner retired definitions on (#15795).
+        // 受付可能なメンバーがいなければ、最後の所有者が解放したセッションに保持者はいない。
+        // プール自体の 503 を返す。スキャナーが定義廃止の根拠とする、ドレイン済み所有者の「見つから
+        // ない」は返さない（#15795）。
         HostedHarnessClient secondClient = client(second);
         pool.drainInstance("pool-b", UUID.randomUUID().toString());
         await(() -> "DRAINED".equals(secondClient.readInstance().get("state")), 30);
@@ -286,6 +291,8 @@ class HostedHarnessPoolMySqlIT {
         assertThat(original.instanceId()).isEqualTo("pool-a");
         // Draining releases the idle Session, and a draining Harness has no
         // free slot, so it stops polling: only pool-b can claim.
+        // ドレインでアイドルセッションが解放される。ドレイン中の Harness に空き枠はなくポーリングを
+        // やめるため、取得できるのは pool-b だけである。
         HostedHarnessClient firstClient = client(first);
         pool.drainInstance("pool-a", UUID.randomUUID().toString());
         await(() -> "DRAINED".equals(firstClient.readInstance().get("state")), 30);
@@ -293,12 +300,16 @@ class HostedHarnessPoolMySqlIT {
 
         // The pool advertises work-pull/1, so the push path records demand
         // instead of taking the released placement over.
+        // プールが work-pull/1 を公開する場合、プッシュ経路は解放された配置を引き継がず、需要を記録
+        // する。
         assertThatThrownBy(() -> pool.createOrLoad(tenant, session, true))
                 .isInstanceOfSatisfying(ManagedAgentException.class,
                         refusal -> assertThat(refusal.getCode()).isEqualTo("harness_placement_released"));
         // Nothing else retries this Session, so only a poller can place it
         // before the 30-second push fallback; its load's writer acquisition
         // clears both the demand and the reservation.
+        // このセッションをほかに再試行するものはない。30秒後の代替プッシュより先に配置できるのはポーラー
+        // だけで、読み込みに伴う書き込み権の取得により需要と予約の両方が消える。
         await(() -> placements.get(tenant, session).epoch() == original.epoch() + 1
                 && jdbc.queryForObject("SELECT COUNT(*) FROM ma_session WHERE tenant_id = ? AND session_id = ?"
                         + " AND harness_claim_requested_at IS NULL AND harness_claim_reserved_until IS NULL",

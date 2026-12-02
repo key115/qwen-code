@@ -13,6 +13,22 @@
 //!
 //! Run explicitly:
 //!   cargo test -p cua-driver --test capture_contract_test -- --ignored --nocapture --test-threads=1
+//!
+//! 制御下にある各 OS のネイティブテストアプリで、
+//! `get_window_state` が返す観測結果の取り決めを検証する。
+//!
+//! 現在の get_window_state は観測モードによらず、要素ツリーとスクリーンショットの
+//! 両方を常に返す。両方を判断に使うことで、ときに実際と異なるツリーの内容を
+//! 照合できる。`capture_mode` は非推奨で無視する。スクリーンショットを
+//! 省く方法は、性能向上のための `include_screenshot:false` の指定だけ。
+//!
+//! テスト用ウィンドウについて、次の条件を正解とする。
+//!
+//! このテストは上記のコマンドで明示的に実行する。
+//! * 既定では、`btn-increment` を含むツリーと `image` のコンテンツ項目の両方を返す。
+//! * `include_screenshot:false` を指定するとツリーを
+//! 含み、`image` は返さない。負荷を抑えるための指定。
+//! * 非推奨の `capture_mode:"vision"` は無視し、両方を引き続き返す。
 
 #![cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 
@@ -33,6 +49,9 @@ use cua_driver_testkit::{harness_app, Driver, McpDriver, ToolResponse};
 
 /// The aid every harness exposes on its increment button — the tree marker
 /// (WPF AutomationId / AppKit AX identifier / GTK3 AT-SPI accessible name).
+///
+/// すべてのハーネスの加算ボタンに設定した aid をツリー内の目印にする。WPF では
+/// AutomationId、AppKit では AX の識別子、GTK3 では AT-SPI のアクセシブル名に当たる。
 const TREE_MARKER: &str = "btn-increment";
 
 fn strict() -> bool {
@@ -76,6 +95,10 @@ fn capture_toolkit() -> &'static str {
 /// Does the response carry a screenshot? Checks both the MCP `image` content
 /// entry and the canonical `screenshot_png_b64` structured field (the CLI path
 /// surfaces only the latter), so the oracle is transport-agnostic.
+///
+/// 応答にスクリーンショットがあるかを調べる。MCP の `image` コンテンツ項目と、
+/// 正式な構造化フィールド `screenshot_png_b64` の両方を確認する。
+/// CLI では後者だけが見えるので、この判定は通信手段を問わず使える。
 fn has_image(resp: &ToolResponse) -> bool {
     let mcp_image = resp.raw["result"]["content"]
         .as_array()
@@ -92,6 +115,11 @@ fn has_image(resp: &ToolResponse) -> bool {
 /// Checks the canonical `tree_markdown` structured field — `som` puts a short
 /// summary in the MCP text block but the full tree only in `tree_markdown`, so
 /// asserting on `text()` would under-report the tree in `som` mode.
+///
+/// 加算ボタンの目印が描画され、アクセシビリティーツリーが存在しているかを
+/// 調べる。正式な構造化フィールド `tree_markdown` を確認する。`som` は MCP の
+/// テキストブロックには短い要約を、`tree_markdown` にだけツリー全体を入れるため、
+/// `text()` だけで判定すると `som` モードでツリーの有無を正しく捉えられない。
 fn tree_has_marker(resp: &ToolResponse) -> bool {
     resp.structured()["tree_markdown"]
         .as_str()
@@ -114,6 +142,12 @@ fn snapshot(driver: &mut McpDriver, pid: u32, wid: u64, mode: &str) -> ToolRespo
 /// to register on the a11y bus, which on a cold bus (CI cold boot) can take a
 /// few seconds. The budget is ~8s so the tree-bearing modes (`ax`, `som`)
 /// reliably exercise their assertions instead of degrading to a cold-start skip.
+///
+/// ツリーの目印が現れるまで、または試行上限に達するまでスナップショットを取り直す。
+/// アプリを新たに起動すると、AX や AT-SPI のツリーはウィンドウより数秒遅れる場合がある。
+/// macOS の AX 登録は数百 ms だが、GTK3 のハーネスは atk-bridge をアクセシビリティーバスに
+/// 登録する必要があり、CI のコールドスタートなどでは数秒かかる。ツリーを含むモード（`ax`
+/// と `som`）で起動直後のスキップに終わらず実際に判定できるよう、待ち時間を約8秒とする。
 fn snapshot_settled(driver: &mut McpDriver, pid: u32, wid: u64, mode: &str) -> ToolResponse {
     let mut resp = snapshot(driver, pid, wid, mode);
     for _ in 0..16 {
@@ -128,6 +162,9 @@ fn snapshot_settled(driver: &mut McpDriver, pid: u32, wid: u64, mode: &str) -> T
 
 /// Snapshot with NO capture_mode / no extra args (the default path), retrying
 /// until the tree settles.
+///
+/// capture_mode や追加の引数を指定せず、既定の経路で
+/// スナップショットを取る。ツリーが安定するまで再試行する。
 fn snapshot_settled_default(driver: &mut McpDriver, pid: u32, wid: u64) -> ToolResponse {
     let args = serde_json::json!({ "pid": pid as i64, "window_id": wid });
     let mut resp = driver.call("get_window_state", args.clone());
@@ -143,6 +180,9 @@ fn snapshot_settled_default(driver: &mut McpDriver, pid: u32, wid: u64) -> ToolR
 
 /// Snapshot with `include_screenshot:false` (the perf opt-out), retrying until
 /// the tree settles.
+///
+/// 性能のためスクリーンショットを省く `include_screenshot:false` を
+/// 指定し、ツリーが安定するまでスナップショットを取り直す。
 fn snapshot_settled_tree_only(driver: &mut McpDriver, pid: u32, wid: u64) -> ToolResponse {
     let args =
         serde_json::json!({ "pid": pid as i64, "window_id": wid, "include_screenshot": false });
@@ -164,6 +204,12 @@ fn snapshot_settled_tree_only(driver: &mut McpDriver, pid: u32, wid: u64) -> Too
 // tests deterministic when run back-to-back (`--test-threads=1`): a prior test's
 // window can linger past its driver's teardown, and resolving by title alone
 // would race onto that stale instance.
+// ── OS ごとにハーネスを起動し、PID と window_id を得る ──
+//
+// 各 `launch` は既存のハーネスのウィンドウの PID を記録してから自分用のインスタンスを
+// 起動し、新しい PID のウィンドウを選ぶ。これにより、3件のテストを続けて実行
+// （`--test-threads=1`）しても対象が確定する。前のテストのウィンドウがドライバーの
+// 終了後も残ることがあり、タイトルだけで解決するとその古いウィンドウを選びかねないため。
 
 #[cfg(target_os = "windows")]
 fn launch(driver: &mut McpDriver) -> Option<(u32, u64)> {
@@ -189,12 +235,16 @@ fn launch(driver: &mut McpDriver) -> Option<(u32, u64)> {
         .filter(|p| p.exists())
         .unwrap_or_else(|| harness_app("harness-appkit", "CuaTestHarness.AppKit.app"));
     // Launch the binary inside the `.app` directly so the reaper owns the pid.
+    // 終了処理で PID を管理できるよう、`.app` 内の実行ファイルを直接起動する。
     let exe = app.join("Contents/MacOS/CuaTestHarness.AppKit");
     launch_new_instance(driver, &exe, "CuaTestHarness AppKit")
 }
 
 /// Spawn `exe` under the driver's reaper and resolve the window of the *new*
 /// instance (its pid was not among the harness windows before the spawn).
+///
+/// 終了処理の管理下で `exe` を起動し、起動前のハーネスの
+/// ウィンドウ群に PID がなかった新しいインスタンスのウィンドウを特定する。
 fn launch_new_instance(
     driver: &mut McpDriver,
     exe: &std::path::Path,
@@ -223,6 +273,8 @@ fn launch_new_instance(
 }
 
 /// The pids of all currently-open windows whose title contains `title`.
+///
+/// 現在開いているウィンドウのうち、タイトルに `title` を含むものすべての PID。
 fn harness_pids(driver: &mut McpDriver, title: &str) -> std::collections::HashSet<u32> {
     let mut pids = std::collections::HashSet::new();
     let r = driver.call("list_windows", serde_json::json!({}));
@@ -240,6 +292,9 @@ fn harness_pids(driver: &mut McpDriver, title: &str) -> std::collections::HashSe
 
 /// Poll `list_windows` until a `title` window whose pid is NOT in `before`
 /// appears; returns (pid, window_id) and tracks the pid with the reaper.
+///
+/// `list_windows` を繰り返し調べ、`before` に含まれていない PID を持つ `title` の
+/// ウィンドウが現れるまで待つ。(pid, window_id) を返し、終了処理でその PID を追跡する。
 fn resolve_new_window(
     driver: &mut McpDriver,
     title: &str,
@@ -294,9 +349,13 @@ fn run_capture_case(
 }
 
 // ── tests ───────────────────────────────────────────────────────────────────────
+// ── テスト ──
 
 /// DEFAULT: get_window_state returns BOTH the tree AND a screenshot — grounding
 /// on both is the whole point.
+///
+/// 既定では get_window_state がツリーとスクリーンショットの
+/// 両方を返す。両方を観測の根拠にするのがこのテストの目的。
 #[test]
 #[ignore]
 fn default_returns_tree_and_screenshot() {
@@ -326,6 +385,9 @@ fn default_returns_tree_and_screenshot() {
 
 /// `include_screenshot:false` is the perf opt-out: tree present, NO image. This
 /// is the only way to suppress the screenshot now (capture_mode no longer does).
+///
+/// `include_screenshot:false` は性能のための省略指定。ツリーは含まれ、画像は
+/// ない。現在、画像を除く方法はこれだけで、capture_mode はもう作用しない。
 #[test]
 #[ignore]
 fn include_screenshot_false_returns_tree_only() {
@@ -355,6 +417,9 @@ fn include_screenshot_false_returns_tree_only() {
 
 /// `capture_mode` is DEPRECATED and ignored: passing `vision` (which used to
 /// suppress the tree) must STILL return both — proving the arg has no effect.
+///
+/// 非推奨の `capture_mode` は無視する。以前はツリーを除いていた `vision` を
+/// 渡しても両方が引き続き返ることから、引数に効果がないと確認する。
 #[test]
 #[ignore]
 fn deprecated_capture_mode_is_ignored() {
@@ -383,6 +448,9 @@ fn deprecated_capture_mode_is_ignored() {
 
 /// Capturing an occluded background window is a read-only operation: it must
 /// return pixels without disturbing the user's foreground desktop.
+///
+/// ほかのウィンドウに覆われたバックグラウンドウィンドウのキャプチャーは読み取り専用の
+/// 操作。ユーザーの前面デスクトップの状態を乱さずにピクセルを返す必要がある。
 #[cfg(target_os = "windows")]
 #[test]
 #[ignore]

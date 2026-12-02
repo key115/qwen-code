@@ -166,6 +166,8 @@ class SyncQuery:
 
         # Wait for _consume() to put _STOP before stopping the loop,
         # otherwise consumers blocked on queue.get() will deadlock.
+        # ループを止める前に _consume() が _STOP をキューに入れるのを待つ。
+        # 先に止めると queue.get() を待っている処理が再開できなくなる。
         if self._consumer_task is not None:
             try:
                 asyncio.run_coroutine_threadsafe(

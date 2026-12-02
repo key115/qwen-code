@@ -17,6 +17,9 @@ class StoreModelsTest {
     // dropped component between two same-typed neighbours still compiles and
     // silently shifts every later argument. Build a record with a distinct
     // value per component and pin each one through the projection.
+    // withStatus は標準コンストラクターを位置引数で呼び直す。同じ型の要素が並ぶ箇所で1つ落とすと、
+    // その後の引数がすべてずれてもコンパイルが通りうるため、各要素に異なる値を設定し、投影後にそれぞれ
+    // 確認する。
     @Test
     void withStatusCarriesEveryComponent() {
         ContextBinding workspace = new ContextBinding("tenant-carry",
@@ -55,6 +58,9 @@ class StoreModelsTest {
     // answers only its recorder; the UNATTRIBUTED stamp answers nobody, so
     // a server-keyed command stays on the creator gate. A missing stamp
     // cannot identify a recorder.
+    // すべてのコマンド再送判定に共通する記録者の条件。印のある受領記録は自身の記録者だけに応答する。
+    // UNATTRIBUTED なら誰にも応答せず、サーバーがキーを付けたコマンドは作成者の判定を使う。
+    // 印がなければ記録者を識別できない。
     @Test
     void admitsReplayByFollowsTheRecorderStamp() {
         byte[] recorder = ManagedWorkspaceRegistry.actorKey("tenant", "actor-a");
@@ -75,6 +81,8 @@ class StoreModelsTest {
 
     // Every command receipt this build writes carries a recorder column: an
     // actor-less insert stores the zero-byte UNATTRIBUTED stamp.
+    // このビルドが書く全コマンド受領記録には記録者の列がある。アクターのない挿入は0バイトの
+    // UNATTRIBUTED の印を保存する。
     @Test
     void anActorlessCommandReceiptIsStampedUnattributed() {
         var data = new DriverManagerDataSource("jdbc:h2:mem:receipt-" + UUID.randomUUID()

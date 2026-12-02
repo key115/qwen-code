@@ -59,6 +59,9 @@ export class WorkflowDispatchScheduler {
    * The constructor callback (when given) is registered as the first
    * listener; this method lets additional observers — e.g. the sandbox's
    * pause-aware wall-clock watchdog — hook the same transitions.
+   *
+   * 日本語
+   * 状態遷移を購読します。購読解除の関数を返します。コンストラクターからコールバックを渡した場合は最初のリスナーとして登録します。サンドボックスの一時停止を考慮した経過時間の監視など、追加の監視処理もこのメソッドから同じ遷移を購読できます。
    */
   onStateChange(
     listener: (snapshot: WorkflowDispatchSnapshot) => void,

@@ -25,6 +25,8 @@ const realPathCache = new Map<string, string>();
  * FOR TESTING PURPOSES ONLY.
  * Clears the real path cache.
  */
+// テスト専用。
+// 実パスのキャッシュを消去する。
 export function clearRealPathCacheForTesting(): void {
   realPathCache.clear();
 }
@@ -40,6 +42,11 @@ function getRealPath(location: string): string {
   // or a mapped drive to a different UNC host, so the isWithinRoot comparison
   // below would miss and trust would silently not apply. It also performs an
   // SMB/NTLM handshake, so do not probe these shapes at all.
+  // ネットワーク上の場所は利用者が指定した表記で登録する。
+  // realpathSync は DFS の別名やマップドドライブを別の UNC ホストに
+  // 解決し得るため、後段の isWithinRoot と一致せず
+  // 信頼設定が適用されなくなる。SMB/NTLM のハンドシェイクも発生する
+  // ため、こうしたパスへの問い合わせ自体を行わない。
   if (isFsTouchUnsafePath(location)) {
     realPathCache.set(location, location);
     return location;
@@ -56,6 +63,7 @@ function getRealPath(location: string): string {
 }
 
 /** Is folder trust feature enabled per the current applied settings */
+// 現在適用中の設定でフォルダーの信頼機能が有効かどうか。
 export function isFolderTrustEnabled(settings: Settings): boolean {
   const folderTrustSetting = settings.security?.folderTrust?.enabled ?? true;
   return folderTrustSetting;

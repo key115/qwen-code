@@ -24,6 +24,10 @@ import static org.assertj.core.api.Assertions.assertThat;
 // stream into the store's public projection (the production projector and
 // append path; the loop is test-owned, like FG6e) across as many turns as
 // the case drives, and answers the driver's ground-truth probes over JDBC.
+// FG8（#14054）。monitor_run とバックグラウンド Shell の障害検査を受け持つテスト側の処理。
+// ケースが実行するすべてのターンで、Harness Session の実際のイベントストリームをストアの公開射影に
+// 中継する。射影と追記は本番経路を使い、FG6e と同様にループだけをテストが制御する。
+// ドライバーが状態を確認するときは JDBC で確定状態を返す。
 final class HostedMonitorRunProbe implements AutoCloseable {
     private static final ObjectMapper JSON = new ObjectMapper();
     private final JdbcTemplate jdbc;
@@ -33,6 +37,8 @@ final class HostedMonitorRunProbe implements AutoCloseable {
     // One relay per case: the latch and the failure record rebuild per
     // relay-start, and relay-stop hands the completed future back to null so
     // the next case's relay-start never reads it as still active.
+    // リレーは各ケースに一つ。relay-start ごとにラッチと失敗記録を作り直し、relay-stop は完了した
+    // Future を null に戻す。次のケースの relay-start が前のリレーを稼働中と誤認しないようにする。
     private volatile CountDownLatch stopRelay = new CountDownLatch(1);
     private final AtomicReference<Throwable> failure = new AtomicReference<>();
     private final AtomicReference<HarnessEventStream> activeStream =
@@ -57,6 +63,7 @@ final class HostedMonitorRunProbe implements AutoCloseable {
                     case "relay-start" -> {
                         // A completed relay from an earlier case is fine —
                         // it is reaped, not active. An in-flight one is not.
+                        // 前のケースで完了したリレーは回収してもよい。まだ進行中のリレーは許容しない。
                         assertThat(relay == null || relay.isDone())
                                 .as("one active relay").isTrue();
                         stopRelay = new CountDownLatch(1);
@@ -105,6 +112,9 @@ final class HostedMonitorRunProbe implements AutoCloseable {
     // observation or exit notification turns — projecting each event with
     // the turn it belongs to. relay-stop closes the stream; the blocked
     // read then ends the loop.
+    // リレーは起動ターン、観測ターン、終了通知ターンなど Session のすべてのターンをたどり、各イベント
+    // を所属するターンと一緒に射影する。relay-stop がストリームを閉じると、待機中の読み取りが戻って
+    // ループを終了する。
     private void relay(String sessionId, JsonNode request) {
         try (var relayStream = HostedGateTestSupport.openRelayStream(request,
                 sessionId, "FG8 actual POST /session response")) {
@@ -154,6 +164,8 @@ final class HostedMonitorRunProbe implements AutoCloseable {
                 // FG8f sequences on the committed tool-result resources:
                 // the driver watches full segments land before it kills or
                 // arms the store-proxy faults.
+                // FG8f はコミット済みのツール結果リソースを基準に進行する。ドライバーは完全なセグメントの
+                // 到着を確認してから、プロセスを終了するかストアプロキシの障害を有効にする。
                 "resources", jdbc.queryForList(
                         "SELECT resource_id, kind, byte_length, sha256 FROM"
                                 + " ma_resource WHERE"
@@ -170,6 +182,9 @@ final class HostedMonitorRunProbe implements AutoCloseable {
     // as a direct child of this JVM, so the live worker set is exactly the
     // JVM's children carrying the worker argument. The driver diffs it
     // around a case's first dispatch to name the one worker it signals.
+    // FG8c。JVM 内の組み込み Broker は、各バインディングの管理対象ワーカーを JVM の直下の子プロセス
+    // として起動する。稼働中ワーカーの集合は、この JVM の子のうちワーカー引数を持つものに一致する。
+    // ドライバーは各ケースの初回ディスパッチ前後でその差を取り、シグナルの送信対象を一つに特定する。
     private List<Long> workers() {
         return ProcessHandle.current().children()
                 .filter(ProcessHandle::isAlive)
@@ -182,6 +197,8 @@ final class HostedMonitorRunProbe implements AutoCloseable {
     // FG8c's generation ground truth: the Session's bindings (isolation is
     // per Harness Session), their slots and Runtime Sessions, and the full
     // loss fields of its execution rows.
+    // FG8c で世代について確認する状態。Session のバインディング（Harness Session ごとに分離）、
+    // 対応するスロットと Runtime Session、実行行の喪失に関する全フィールドを読む。
     private Map<String, Object> runtime(String sessionId) {
         var bindings = jdbc.queryForList(
                 "SELECT CAST(binding_id AS CHAR) AS binding_id, request_id,"
@@ -227,6 +244,9 @@ final class HostedMonitorRunProbe implements AutoCloseable {
         // state_changed audit rows share the sequence space but are never
         // streamed, so the gate's ground truth filters them out exactly
         // the way findEvents does.
+        // 各インターフェースが配信するのは SESSION ストリームだけである。子タスクの state_changed
+        // 監査行は同じシーケンス空間にあるが配信されないため、findEvents と同じ条件で検証用の状態からも
+        // 除外する。
         return jdbc.queryForList(
                 "SELECT * FROM ma_public_event WHERE stream_kind = 'SESSION'"
                         + " AND stream_id = '' AND tenant_id = ? AND"

@@ -33,26 +33,31 @@ import java.util.stream.Collectors;
  * scheduled for that operation. Every request is logged when it arrives, so
  * a gate can count the transport calls a Broker made, including those whose
  * answer never came back.
+ *
+ * 一つの Broker プロセスと、その Runtime ワーカーの間に置く HTTP フォワードプロキシ。Broker の
+ * HttpClient はすべての要求を絶対形式でここに送り、プロキシは転送した後にその操作に予定されて
+ * いる次の障害を適用する。受信時に各要求を記録するため、ゲートは応答が戻らなかったものも含めて
+ * Broker の通信呼び出しを数えられる。
  */
 public final class FaultProxy implements AutoCloseable {
     private static final int HEAD_LIMIT = 64 * 1024;
 
     public enum Action {
-        /** Forward the request and deliver the response. */
+        /** Forward the request and deliver the response. （要求を転送して応答を返す。） */
         PASS,
-        /** Forward the request, read the response, then close silently. */
+        /** Forward the request, read the response, then close silently. （要求を転送して応答を読み、何も返さずに接続を閉じる。） */
         DROP,
-        /** Forward the request, read the response, then reset the socket. */
+        /** Forward the request, read the response, then reset the socket. （要求を転送して応答を読み、ソケットをリセットする。） */
         RESET,
-        /** Forward the request and deliver the response late. */
+        /** Forward the request and deliver the response late. （要求を転送し、遅れてから応答を返す。） */
         DELAY,
-        /** Hold the request before forwarding until released. */
+        /** Hold the request before forwarding until released. （解放されるまで、要求を転送する前に待機させる。） */
         HOLD_REQUEST,
-        /** Forward the request and hold the response until released. */
+        /** Forward the request and hold the response until released. （要求を転送し、解放されるまで応答を保留する。） */
         HOLD_RESPONSE
     }
 
-    /** One scheduled fault; hold faults report when they caught a request. */
+    /** One scheduled fault; hold faults report when they caught a request. （予約した障害一つ。待機させる障害は対象の要求が来た時点を通知する。） */
     public static final class Fault {
         private final Action action;
         private final Duration delay;
@@ -88,7 +93,9 @@ public final class FaultProxy implements AutoCloseable {
             }
         }
 
-        /** PASS delivers the held exchange; DROP or RESET ends it. */
+        /** PASS delivers the held exchange; DROP or RESET ends it.
+         * PASS は保留中の通信を届け、DROP または RESET は通信を終了する。
+         */
         public void release(Action outcome) {
             release.complete(outcome);
         }
@@ -114,7 +121,7 @@ public final class FaultProxy implements AutoCloseable {
         return server.getLocalPort();
     }
 
-    /** Queues a fault for the next request of {@code operation}. */
+    /** Queues a fault for the next request of {@code operation}. （operation について次の要求に適用する障害をキューに入れる。） */
     public Fault schedule(String operation, Fault fault) {
         faults.computeIfAbsent(operation,
                 ignored -> new ConcurrentLinkedQueue<>()).add(fault);
@@ -142,7 +149,7 @@ public final class FaultProxy implements AutoCloseable {
         return List.copyOf(exchanges);
     }
 
-    /** How many requests of each operation arrived, first arrival first. */
+    /** How many requests of each operation arrived, first arrival first. （各操作の要求の到着数。最初に到着した操作から順に並ぶ。） */
     public Map<String, Long> counts() {
         return exchanges.stream().collect(Collectors.groupingBy(
                 Exchange::operation, LinkedHashMap::new,
@@ -155,6 +162,7 @@ public final class FaultProxy implements AutoCloseable {
             server.close();
         } catch (IOException ignored) {
             // Nothing left to accept.
+            // これ以上受け付けるものはない。
         }
         scheduled.forEach(fault -> fault.release(Action.RESET));
         open.forEach(FaultProxy::reset);
@@ -199,6 +207,7 @@ public final class FaultProxy implements AutoCloseable {
                 response = forward(request);
             } catch (IOException unreachable) {
                 // A dead worker refuses the connection; so does the proxy.
+                // 終了したワーカーに接続しようとすると拒否されるため、プロキシも拒否する。
                 reset(client);
                 return;
             }
@@ -224,6 +233,7 @@ public final class FaultProxy implements AutoCloseable {
             fault.delivered.countDown();
         } catch (IOException | InterruptedException ignored) {
             // The Broker gave up on this exchange; nothing to deliver.
+            // Broker がこの通信を断念したため、届けるものはない。
         } finally {
             open.remove(client);
         }
@@ -234,6 +244,7 @@ public final class FaultProxy implements AutoCloseable {
             reset(client);
         }
         // DROP: the enclosing try closes the socket without a response.
+        // DROP の場合、外側の try が応答を返さずソケットを閉じる。
     }
 
     private static void reset(Socket socket) {
@@ -242,6 +253,7 @@ public final class FaultProxy implements AutoCloseable {
             socket.close();
         } catch (IOException ignored) {
             // Already closed.
+            // すでに閉じている。
         }
     }
 
@@ -269,6 +281,8 @@ public final class FaultProxy implements AutoCloseable {
             output.flush();
             // The worker closes after its response, so the whole exchange
             // is what arrives before end of stream.
+            // ワーカーは応答後に接続を閉じるため、ストリーム終端までに届いたデータが通信内容のすべてで
+            // ある。
             return upstream.getInputStream().readAllBytes();
         } finally {
             open.remove(upstream);

@@ -26,7 +26,10 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
 
-/** EXTERNAL physical ownership under the caller's transaction; never contacts a worker. */
+/** EXTERNAL physical ownership under the caller's transaction; never contacts a worker.
+ * 呼び出し元のトランザクション内で EXTERNAL の物理的所有権を扱う。ワーカーに通信することは
+ * ない。
+ */
 public final class JdbcExternalWorkspaceOwnership {
     private JdbcExternalWorkspaceOwnership() {
     }
@@ -146,6 +149,10 @@ public final class JdbcExternalWorkspaceOwnership {
      * merely because another owner took the claim meanwhile: the same release
      * against the current claim can settle. Only the claim is compared here;
      * every other identity check stays with {@link #requireCurrent}.
+     *
+     * 再試行可能な呼び出し元には、途中で別の所有者が操作権を取得しただけで、記録が回復不能なほど古い
+     * とは伝えない。現在の操作権に対して同じ解放を行えば確定できる。ここで比較するのは操作権だけで、
+     * 他の識別情報の検査はすべて requireCurrent が引き続き担う。
      */
     public static void requireUnchangedClaimOrRetry(Connection connection, JdbcRuntimeBindingRepository repository,
             RuntimeBindingRecord original) throws SQLException {
@@ -371,6 +378,9 @@ public final class JdbcExternalWorkspaceOwnership {
         // A shared holder outlives each member: only the last release clears it,
         // and its row carries no Session id. A sole owner has exactly one member
         // (requireDrainMembers), so for it this is the same unconditional clear.
+        // 共有の保持者は個々のメンバーよりも長く存続する。最後のメンバーの解放でのみ解除し、その行には
+        // セッション ID がない。単独の所有者にはメンバーがちょうど一つ（requireDrainMembers）なので、
+        // 従来どおり無条件の解除と同じになる。
         if (!owner.empty() && (!shared || !hasMembers(connection, owner))) {
             try (var statement = connection.prepareStatement("UPDATE ma_storage_owner SET holder_id = NULL, binding_id = NULL,"
                     + " runtime_generation = NULL, runtime_session_id = NULL WHERE physical_id = ? AND holder_id = ?"
@@ -391,7 +401,10 @@ public final class JdbcExternalWorkspaceOwnership {
         requireStopped(connection, current, claim, session);
     }
 
-    /** Stopped-release prelude: owner lock, saved-context proof, harness admission, in that order. */
+    /** Stopped-release prelude: owner lock, saved-context proof, harness admission, in that order.
+     * 停止後の解放の前処理。所有者のロック、保存済みコンテキストの確認、Harness の受付をこの順に
+     * 行う。
+     */
     public static Owner lockStoppedRelease(Connection connection, RuntimeBindingRecord claim,
             String harnessSessionId) throws SQLException {
         Owner owner = lockOwner(connection, claim);
@@ -400,7 +413,10 @@ public final class JdbcExternalWorkspaceOwnership {
         return owner;
     }
 
-    /** Stopped-release member dispatch: the EXTERNAL receipt-backed release or the local member clear. */
+    /** Stopped-release member dispatch: the EXTERNAL receipt-backed release or the local member clear.
+     * 停止後の解放でメンバーを処理する際は、受領記録に基づく EXTERNAL の解放とローカルメンバーの
+     * 解除に振り分ける。
+     */
     public static void releaseStoppedMember(Connection connection, boolean external, Owner externalOwner,
             RuntimeBindingRecord binding, RuntimeBindingRecord claim, RuntimeSessionRecord expected, String physical) throws SQLException {
         if (external) {
@@ -426,6 +442,9 @@ public final class JdbcExternalWorkspaceOwnership {
     /**
      * The single read of "is this storage routed through the external provider?";
      * admission and authorization must not drift apart on this answer.
+     *
+     * このストレージが外部プロバイダー経由かどうかを判定する唯一の読み取り。受付と認可で答えが食い違
+     * ってはならない。
      */
     public static boolean externalStorage(JdbcTemplate jdbc,
             ContextBinding binding) {
@@ -481,6 +500,12 @@ public final class JdbcExternalWorkspaceOwnership {
         // legitimately has several. Retirement is gated upstream (drainBinding
         // and completeStoppedSessionRelease both require the storage fence), so
         // refusing every shared binding here also refused the retirement itself.
+        // 共有の保持者行にはセッション ID がないため、共有キーを使う hasHolder の確認で保持者の検査は
+        // 完了する。保持者のセッションを再読できるのは単独所有者だけである。この走査は
+        // requireSoleMember の共有版で、全メンバーがこのバインディング世代に属することを要求する。
+        // 共有ストレージに複数メンバーがいること自体は正常である。退役の可否は手前で検査し、
+        // drainBinding と completeStoppedSessionRelease はどちらもストレージのフェンスを要求する。
+        // ここですべての共有バインディングを拒否すると、退役自体も拒否してしまう。
         if (hasHolder(connection, owner, binding) && !shared) {
             var session = JdbcRuntimeSessionRepository.selectSession(connection, binding.getRequest().getScope(), owner.sessionId(), true);
             if (session == null) {
@@ -503,7 +528,7 @@ public final class JdbcExternalWorkspaceOwnership {
         }
     }
 
-    /** Whether the logical storage row carries a retirement/drain fence. */
+    /** Whether the logical storage row carries a retirement/drain fence. （論理ストレージ行に退役またはドレインのフェンスがあるかどうか。） */
     public static boolean storageFenced(Connection connection, RuntimeProvisionRequest request) throws SQLException {
         try (var statement = connection.prepareStatement("SELECT fence_operation_id FROM ma_storage"
                 + " WHERE tenant_id = ? AND storage_id = ?")) {
@@ -515,7 +540,7 @@ public final class JdbcExternalWorkspaceOwnership {
         }
     }
 
-    /** Whether any Session still holds membership of this physical storage. */
+    /** Whether any Session still holds membership of this physical storage. （いずれかのセッションがこの物理ストレージへの所属をまだ保持しているかどうか。） */
     private static boolean hasMembers(Connection connection, Owner owner) throws SQLException {
         try (var statement = connection.prepareStatement("SELECT binding_id FROM ma_runtime_session"
                 + " WHERE execution_storage_id = ? FOR UPDATE")) {

@@ -49,6 +49,10 @@ describe('resolveHookSettingsForConfig', () => {
   it('does not fill a scope without hooks from the merged hooks', () => {
     // The merged hooks contain the system and user scopes too; reading them
     // as user hooks mislabelled system hooks and registered them twice.
+    //
+    // 日本語
+    // マージ済みのフックはシステムとユーザーのスコープも含む。
+    // すべてをユーザー由来と扱うと、システムフックの出所が誤表示され、二重に登録された。
     const resolved = resolveHookSettingsForConfig(
       merged,
       { systemHooks: undefined, userHooks: undefined, projectHooks: project },

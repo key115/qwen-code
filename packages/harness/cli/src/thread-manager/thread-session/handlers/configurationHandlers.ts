@@ -237,6 +237,8 @@ export async function reloadPlugins(
     });
     // A targeted plugin refresh already restarted those MCPs; re-reading the
     // managed set would retry unrelated servers the caller did not ask for.
+    // 対象を絞ったプラグイン更新で該当する MCP は既に再起動済み。
+    // 管理対象全体を読み直すと、要求と無関係なサーバーまで再試行してしまう。
     if (pluginIds === undefined) {
       await config.reloadManagedMcpServers();
     }

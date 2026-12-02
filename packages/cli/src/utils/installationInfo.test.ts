@@ -86,6 +86,9 @@ describe('getInstallationInfo', () => {
     originalArgv = [...process.argv];
     originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform');
     // Mock process.cwd() for isGitRepository
+    //
+    // 日本語
+    // isGitRepository が使う process.cwd() をモックする。
     vi.spyOn(process, 'cwd').mockReturnValue(projectRoot);
   });
 
@@ -226,6 +229,11 @@ describe('getInstallationInfo', () => {
     // Compose the real detector output with the real formatter: the guidance
     // must survive as a standalone translatable line, not just as fixtures
     // transcribed by hand.
+    //
+    // 日本語
+    // 実際の環境検出結果を実際のフォーマッターに渡す。
+    // 手で転記したテストデータだけでなく、実際の出力でも
+    // 案内が翻訳可能な単独の行として残ることを確認する。
     expect(formatUpdateInstructions(disabledInfo, '1.2.3')).toEqual([
       'Standalone install detected. Please rerun the standalone installer to update:',
       ' curl -fsSL https://qwen-code-assets.oss-cn-hangzhou.aliyuncs.com/installation/install-qwen-standalone.sh | bash',
@@ -450,7 +458,7 @@ describe('getInstallationInfo', () => {
     const cliPath = '/usr/local/bin/gemini';
     process.argv[1] = cliPath;
     mockedRealPathSync.mockReturnValue(cliPath);
-    mockedExecSync.mockReturnValue(Buffer.from('gemini-cli')); // Simulate successful command
+    mockedExecSync.mockReturnValue(Buffer.from('gemini-cli')); // Simulate successful command（コマンドの成功を再現する。）
 
     const info = getInstallationInfo(projectRoot, false);
 
@@ -479,6 +487,9 @@ describe('getInstallationInfo', () => {
       { stdio: 'ignore' },
     );
     // Should fall back to default global npm
+    //
+    // 日本語
+    // 既定のグローバル npm を代わりに使うはず。
     expect(info.packageManager).toBe(PackageManager.NPM);
     expect(info.isGlobal).toBe(true);
   });
@@ -492,6 +503,9 @@ describe('getInstallationInfo', () => {
     });
 
     // isAutoUpdateEnabled = true -> "Attempting to automatically update"
+    //
+    // 日本語
+    // isAutoUpdateEnabled = true の場合は "Attempting to automatically update"
     const info = getInstallationInfo(projectRoot, true);
     expect(info.packageManager).toBe(PackageManager.PNPM);
     expect(info.isGlobal).toBe(true);
@@ -499,6 +513,9 @@ describe('getInstallationInfo', () => {
     expect(info.updateMessage).toContain('Attempting to automatically update');
 
     // isAutoUpdateEnabled = false -> "Please run..."
+    //
+    // 日本語
+    // isAutoUpdateEnabled = false の場合は "Please run..."
     const infoDisabled = getInstallationInfo(projectRoot, false);
     expect(infoDisabled.updateMessage).toContain('Please run pnpm add');
   });
@@ -512,6 +529,9 @@ describe('getInstallationInfo', () => {
     });
 
     // isAutoUpdateEnabled = true -> "Attempting to automatically update"
+    //
+    // 日本語
+    // isAutoUpdateEnabled = true の場合は "Attempting to automatically update"
     const info = getInstallationInfo(projectRoot, true);
     expect(info.packageManager).toBe(PackageManager.YARN);
     expect(info.isGlobal).toBe(true);
@@ -521,6 +541,9 @@ describe('getInstallationInfo', () => {
     expect(info.updateMessage).toContain('Attempting to automatically update');
 
     // isAutoUpdateEnabled = false -> "Please run..."
+    //
+    // 日本語
+    // isAutoUpdateEnabled = false の場合は "Please run..."
     const infoDisabled = getInstallationInfo(projectRoot, false);
     expect(infoDisabled.updateMessage).toContain('Please run yarn global add');
   });
@@ -534,6 +557,9 @@ describe('getInstallationInfo', () => {
     });
 
     // isAutoUpdateEnabled = true -> "Attempting to automatically update"
+    //
+    // 日本語
+    // isAutoUpdateEnabled = true の場合は "Attempting to automatically update"
     const info = getInstallationInfo(projectRoot, true);
     expect(info.packageManager).toBe(PackageManager.BUN);
     expect(info.isGlobal).toBe(true);
@@ -541,6 +567,9 @@ describe('getInstallationInfo', () => {
     expect(info.updateMessage).toContain('Attempting to automatically update');
 
     // isAutoUpdateEnabled = false -> "Please run..."
+    //
+    // 日本語
+    // isAutoUpdateEnabled = false の場合は "Please run..."
     const infoDisabled = getInstallationInfo(projectRoot, false);
     expect(infoDisabled.updateMessage).toContain('Please run bun add');
   });
@@ -604,7 +633,7 @@ describe('getInstallationInfo', () => {
     mockedExecSync.mockImplementation(() => {
       throw new Error('Command failed');
     });
-    mockedExistsSync.mockReturnValue(false); // No lockfiles
+    mockedExistsSync.mockReturnValue(false); // No lockfiles（ロックファイルなし。）
 
     const info = getInstallationInfo(projectRoot, false);
 
@@ -666,6 +695,9 @@ describe('getInstallationInfo', () => {
     });
 
     // isAutoUpdateEnabled = true -> "Attempting to automatically update"
+    //
+    // 日本語
+    // isAutoUpdateEnabled = true の場合は "Attempting to automatically update"
     const info = getInstallationInfo(projectRoot, true);
     expect(info.packageManager).toBe(PackageManager.NPM);
     expect(info.isGlobal).toBe(true);
@@ -675,6 +707,9 @@ describe('getInstallationInfo', () => {
     expect(info.updateMessage).toContain('Attempting to automatically update');
 
     // isAutoUpdateEnabled = false -> "Please run..."
+    //
+    // 日本語
+    // isAutoUpdateEnabled = false の場合は "Please run..."
     const infoDisabled = getInstallationInfo(projectRoot, false);
     expect(infoDisabled.updateMessage).toContain('Please run npm install');
   });
@@ -687,6 +722,9 @@ describe('getInstallationInfo', () => {
       throw new Error('Command failed');
     });
     // npm global package dir is not writable -> `npm install -g` would need sudo.
+    //
+    // 日本語
+    // npm のグローバルパッケージディレクトリに書き込めないため、`npm install -g` には sudo が必要。
     vi.mocked(fs.accessSync).mockImplementation(() => {
       throw Object.assign(new Error('EACCES: permission denied'), {
         code: 'EACCES',
@@ -699,9 +737,16 @@ describe('getInstallationInfo', () => {
     expect(info.isGlobal).toBe(true);
     // Must NOT silently migrate to the standalone installer (bundled Node can be
     // incompatible with the host, e.g. an older glibc).
+    //
+    // 日本語
+    // 通知なしにスタンドアロンインストーラーへ切り替えてはいけない。同梱の Node.js は
+    // 古い glibc など、ホスト環境と互換性がない可能性がある。
     expect(info.isStandalone).toBeUndefined();
     expect(info.standaloneDir).toBeUndefined();
     // No updateCommand -> the auto-updater won't attempt an unattended sudo.
+    //
+    // 日本語
+    // updateCommand がなければ、自動アップデーターは無人で sudo を試みない。
     expect(info.updateCommand).toBeUndefined();
     expect(info.updateMessage).toContain('sudo');
   });
@@ -818,6 +863,11 @@ describe('getNpmCliPath', () => {
     // mise installs node to ~/.local/share/mise/installs/node/<version>/ on
     // both Intel and Apple Silicon Macs (and Linux). Its npm shim is a bash
     // script, not a symlink to npm-cli.js.
+    //
+    // 日本語
+    // mise は Intel と Apple Silicon の Mac、および Linux で、
+    // Node.js を ~/.local/share/mise/installs/node/<version>/ にインストールする。
+    // npm のシムは npm-cli.js へのシンボリックリンクではなく Bash スクリプト。
     const nodePath =
       '/Users/dev/.local/share/mise/installs/node/26.5.0/bin/node';
     mockedRealPathSync.mockReturnValue(

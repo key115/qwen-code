@@ -72,6 +72,7 @@ async function start(
   await plugin.initialize(context.value);
   context.ready();
   // Let readiness and the lazy release-configuration import settle before the timer.
+  // タイマーを進める前に、準備処理とリリース設定の遅延インポートが完了するのを待つ。
   await vi.waitFor(() => expect(vi.getTimerCount()).toBe(1));
 }
 describe('Qwen installation plugin', () => {

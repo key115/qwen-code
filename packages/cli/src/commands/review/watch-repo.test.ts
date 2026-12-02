@@ -182,6 +182,7 @@ describe('diffRepoWatch', () => {
       ['pr_opened', 11],
     ]);
     // A dropped PR that comes back is new to the cursor.
+    // 追跡から外れた PR が再び現れれば、カーソルにとっては新規となる。
     const back = diffRepoWatch([pr(2), pr(10)], after.cursor, NO_FILTERS, true);
     expect(back.events.map((e) => [e.type, e.number])).toEqual([
       ['pr_opened', 2],
@@ -212,9 +213,11 @@ describe('diffRepoWatch', () => {
     expect(run({ reviewRequested: true })).toEqual([5]);
     expect(run({ authors: ['bob'] })).toEqual([6]);
     // Logins and labels compare without case, as on GitHub.
+    // ログイン名とラベルは GitHub と同じく大文字と小文字を区別せず比較する。
     expect(run({ authors: ['Bob'] })).toEqual([6]);
     expect(run({ labels: ['Area/CLI'] })).toEqual([4]);
     // Every PR is in the cursor even when the filters hid it.
+    // フィルターに表示されなかった PR もすべてカーソルに記録する。
     const filtered = diffRepoWatch(
       prs,
       cursor(),
@@ -379,6 +382,8 @@ describe('runWatchRepo', () => {
     runWatchRepo(requested);
     const pushed = pr(7, { headRefOid: 'f'.repeat(40), requested: ['me'] });
     // The labelled task sees the push first; the PR is not labelled.
+    // ラベルを指定したタスクが先にプッシュを観測する。
+    // この PR にはラベルが付いていない。
     answer('me', [pushed], false);
     runWatchRepo(labelled);
     answer('me', [pushed], false);
@@ -479,10 +484,13 @@ describe('runWatchRepo', () => {
     expect(Object.keys(onDisk().heads)).toEqual(['1', '2']);
 
     // #2 closed, #3 opened: still two PRs, the whole list.
+    // #2 が閉じ、#3 が開いた。
+    // 依然として 2 件で、これが一覧全体である。
     answer('me', [pr(1), pr(3)], false);
     runWatchRepo(args);
     expect(Object.keys(onDisk().heads)).toEqual(['1', '3']);
     // #2 reopened: new to the cursor again.
+    // #2 が再度開いたので、カーソルでは再び新規として扱う。
     answer('me', [pr(2), pr(3)], false);
     runWatchRepo(args);
     const printed = mocks.stdout.mock.calls.map(

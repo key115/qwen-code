@@ -128,6 +128,10 @@ describe('agent versioned store', () => {
   it('reads a workspace record written by the thread-era store', async () => {
     // Those records also carried a run counter and a host-session claim; both
     // are ignored now, and the grants beside them still load.
+    //
+    // 日本語
+    // これらのレコードには以前、実行回数とホストセッションの確保情報もありました。
+    // 現在はどちらも無視しますが、同じレコードにある権限付与は引き続き読み込みます。
     await writeRaw(getWorkspaceFilePath(PROJECT_ROOT), {
       schemaVersion: AGENTS_SCHEMA_VERSION,
       workspaceId: 'ws_legacy',
@@ -156,6 +160,9 @@ describe('agent versioned store', () => {
       AgentSchemaVersionError,
     );
     // Left as it was: it is the only copy of that roster.
+    //
+    // 日本語
+    // この名簿の唯一のコピーなので、元のまま残します。
     expect(
       JSON.parse(await fs.readFile(getAgentsFilePath(PROJECT_ROOT), 'utf8')),
     ).toEqual([ALICE]);
@@ -230,6 +237,9 @@ describe('agent versioned store', () => {
 
     // The answer was lost and the Host sends the same enrollment again,
     // with the spent token or a fresh one.
+    //
+    // 日本語
+    // 応答が失われたため、Host が同じ登録要求を再送します。
     const repeat = { host: { id: enrolled.host.id }, secret: proposed };
     await expect(enrollAgentHost(PROJECT_ROOT, input)).resolves.toMatchObject(
       repeat,
@@ -243,6 +253,9 @@ describe('agent versioned store', () => {
     );
 
     // The fresh token stays unspent for another Host.
+    //
+    // 日本語
+    // 新しいトークンは未使用のまま、別の Host に使えます。
     await expect(
       enrollAgentHost(PROJECT_ROOT, {
         token: fresh.token,
@@ -293,6 +306,9 @@ describe('agent versioned store', () => {
         'Invalid or expired Agent Host enrollment token.',
       );
       // A refusal, so the Host drops a secret that enrolled nothing.
+      //
+      // 日本語
+      // 登録が拒否されたので、Host はどの登録にも使われなかった秘密値を破棄します。
       expect(isAgentHostEnrollmentRefusal(error)).toBe(true);
     } finally {
       vi.useRealTimers();
@@ -301,6 +317,9 @@ describe('agent versioned store', () => {
 
   it('answers a repeat even when the rest of the request would be refused', async () => {
     // A retry with another name must not lose the answer to the first.
+    //
+    // 日本語
+    // 別の名前で再試行しても、最初の要求に対する応答が失われてはいけません。
     const secret = 'p'.repeat(43);
     const input = {
       token: (await issueAgentHostEnrollment(PROJECT_ROOT)).token,
@@ -364,6 +383,10 @@ describe('agent versioned store', () => {
   it('refuses an invalid request without a secret before touching the store', async () => {
     // Without a secret it cannot be a repeat, and the route is
     // unauthenticated: no lock taken, no store created.
+    //
+    // 日本語
+    // 秘密値がなければ既存の登録の再試行とは判断できません。この経路は
+    // 未認証なので、ロックを取らず、ストアも作成しません。
     const error = await enrollAgentHost(PROJECT_ROOT, {
       token: 'any',
       name: '',
@@ -554,6 +577,9 @@ describe('removing and replacing an Agent Host', () => {
     const replacement = await enroll('new', old.host.id);
 
     // Only the replaced Host's binding moves; the agent keeps its others.
+    //
+    // 日本語
+    // 置き換える Host の割り当てだけを移します。エージェントが持つほかの割り当ては維持します。
     const [alice] = await readWorkspaceAgents(PROJECT_ROOT);
     expect(alice.execution).toEqual({
       mode: 'managed-host',
@@ -851,6 +877,9 @@ describe('removing and replacing an Agent Host', () => {
       providers: ['Qwen Code ACP'],
     };
     // The new identity is saved, then moving the bindings fails.
+    //
+    // 日本語
+    // 新しい ID の保存には成功しましたが、その後の割り当ての移動が失敗した状態です。
     renameFailure.path = getAgentsFilePath(PROJECT_ROOT);
     try {
       await expect(enrollAgentHost(PROJECT_ROOT, input)).rejects.toThrow(
@@ -864,6 +893,9 @@ describe('removing and replacing an Agent Host', () => {
     )!;
 
     // Neither a fresh enrollment nor removing either side may drop it.
+    //
+    // 日本語
+    // 新たな登録でも、どちらか一方の削除でも、この保留中の状態を失ってはいけません。
     await expect(issueAgentHostEnrollment(PROJECT_ROOT)).rejects.toThrow(
       'Retry the pending Agent Host replacement',
     );
@@ -875,6 +907,9 @@ describe('removing and replacing an Agent Host', () => {
     );
 
     // The retry finishes it under the staged identity.
+    //
+    // 日本語
+    // 再試行では準備済みの ID を使って処理を完了します。
     const refreshed = await issueAgentHostEnrollment(PROJECT_ROOT, old.host.id);
     expect(refreshed.replacementHostId).toBe(staged.id);
     const replacement = await enrollAgentHost(PROJECT_ROOT, {
@@ -918,6 +953,10 @@ describe('removing and replacing an Agent Host', () => {
 
     // That failure was not a refusal: an earlier attempt may have gone
     // through, so the Host keeps its secret.
+    //
+    // 日本語
+    // この失敗は登録の拒否ではありません。以前の試行が成功している可能性があるため、
+    // Host は自分の秘密値を保持します。
     renameFailure.path = getAgentsFilePath(PROJECT_ROOT);
     try {
       const failure = await enrollAgentHost(PROJECT_ROOT, input).catch(
@@ -931,6 +970,10 @@ describe('removing and replacing an Agent Host', () => {
 
     // The secret alone does not hand out the staged identity: the bindings
     // are still on the old Host.
+    //
+    // 日本語
+    // 秘密値だけで準備中の ID を引き渡しません。
+    // 割り当てはまだ古い Host に残っているためです。
     await expect(
       enrollAgentHost(PROJECT_ROOT, { ...input, token: 'spent' }),
     ).rejects.toThrow('Invalid or expired Agent Host enrollment token.');
@@ -948,6 +991,9 @@ describe('removing and replacing an Agent Host', () => {
       hostIds: [staged.id],
     });
     // Finished, a repeat is answered as it was.
+    //
+    // 日本語
+    // 処理が完了した後の再送には、最初と同じ結果を返します。
     await expect(enrollAgentHost(PROJECT_ROOT, input)).resolves.toEqual(
       replacement,
     );
@@ -960,6 +1006,9 @@ describe('removing and replacing an Agent Host', () => {
     'refuses a Replace sent with the secret of %s, leaving its capability unspent',
     async (_label, holder) => {
       // A join whose answer was lost left this machine's secret enrolled.
+      //
+      // 日本語
+      // 応答が失われても、最初の参加要求でこのマシンの秘密値は登録済みです。
       const secret = 'u'.repeat(43);
       const stranded = await enrollAgentHost(PROJECT_ROOT, {
         token: (await issueAgentHostEnrollment(PROJECT_ROOT)).token,
@@ -998,6 +1047,9 @@ describe('removing and replacing an Agent Host', () => {
       }).catch((failure: unknown) => failure);
       expect(error).toHaveProperty('message', AGENT_HOST_ALREADY_ENROLLED);
       // Not a refusal: the Host keeps that secret for the join it enrolled.
+      //
+      // 日本語
+      // 登録が拒否されたわけではないので、Host はその参加時に登録した秘密値を保持します。
       expect(isAgentHostEnrollmentRefusal(error)).toBe(false);
       expect((await readWorkspaceAgents(PROJECT_ROOT))[0]?.execution).toEqual({
         mode: 'managed-host',
@@ -1114,6 +1166,9 @@ describe('removing and replacing an Agent Host', () => {
     }).catch((error: unknown) => error);
     expect((refusal as Error).message).toBe('Agent Host to replace not found.');
     // Refused, so a Host that replaced its saved secret puts it back.
+    //
+    // 日本語
+    // 拒否された場合は、Host が保存済みの秘密値を置き換えていれば元に戻します。
     expect(isAgentHostEnrollmentRefusal(refusal)).toBe(true);
   });
 });
@@ -1138,6 +1193,11 @@ describe('retiring an agent', () => {
     // The whole point: a chat session is read long after an agent stops
     // working, and removing the row would turn its side of the conversation
     // into an author nobody can look up.
+    //
+    // 日本語
+    // エージェントが作業を終えてから長い時間がたっても、チャットセッションは読み返されます。
+    // 名簿の行を削除すると、そのエージェントが書いた発言の
+    // 著者を誰も確認できなくなってしまいます。
     await seed([ALICE, BOB]);
 
     await expect(retireWorkspaceAgent(PROJECT_ROOT, ALICE.id)).resolves.toBe(
@@ -1154,6 +1214,10 @@ describe('retiring an agent', () => {
   it('stops the identity taking new work without disabling it', async () => {
     // Retired and disabled are different refusals. `enabled` is untouched, so
     // a reader can tell which one happened.
+    //
+    // 日本語
+    // 引退と無効化は別の拒否理由です。`enabled` は変更せず、
+    // どちらが適用されたかを読み手が区別できるようにします。
     await seed([ALICE]);
     await retireWorkspaceAgent(PROJECT_ROOT, ALICE.id);
 
@@ -1177,6 +1241,10 @@ describe('retiring an agent', () => {
   it('refuses to enable a retired identity instead of reporting success', async () => {
     // Enabling one would change nothing a caller can observe, since
     // `isAgentAddressable` still refuses it. Saying so beats a hollow 200.
+    //
+    // 日本語
+    // 引退したエージェントは有効化しても isAgentAddressable が拒否し続けるため、
+    // 呼び出し元から見た動作は変わりません。形だけの 200 を返さず、その旨を知らせます。
     await seed([ALICE]);
     await retireWorkspaceAgent(PROJECT_ROOT, ALICE.id);
 

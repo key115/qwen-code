@@ -31,7 +31,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
 
-/** Private persistence only; a reservation does not authorize a mount. */
+/** Private persistence only; a reservation does not authorize a mount. （非公開の永続化だけを扱う。予約を取得してもマウントは許可されない。） */
 public final class WorkspaceCsiReservationStore implements com.alibaba.qwen.code.managedagent.repository.WorkspaceCsiReservations {
     public static final String PROVISIONER_KIND = "kubernetes-workspace";
     private final JdbcTemplate jdbc;

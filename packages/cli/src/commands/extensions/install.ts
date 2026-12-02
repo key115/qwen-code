@@ -36,6 +36,7 @@ interface InstallArgs {
 }
 
 // "workspace" is accepted as an alias of "project" to match enable/disable.
+// enable や disable と合わせ、workspace を project の別名として受け付ける。
 function normalizeScope(scope: string | undefined): ExtensionScope {
   return scope === 'project' || scope === 'workspace' ? 'project' : 'user';
 }

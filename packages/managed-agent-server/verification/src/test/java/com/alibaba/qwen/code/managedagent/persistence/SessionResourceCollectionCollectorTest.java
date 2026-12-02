@@ -433,12 +433,17 @@ public class SessionResourceCollectionCollectorTest extends ToolPublicationReten
         // waits on the head lock must not let it lease the operation. A live
         // Session is fenced by blocker()'s first check (session_not_retired), so
         // the lease probe is never reached and the early read view is harmless.
+        // MySQL 限定の検証（R2-1 の対になる検査）。claim() が先頭行のロックを待つ間にコミットされた
+        // リースがある場合、操作を貸し出してはならない。生きているセッションは blocker() の最初の条件
+        // session_not_retired で止まり、リースの検査に到達しないため、早く固定した読み取りビューによる
+        // 影響はない。
         assumeTrue(isMySql());
         initSession();
         head(session);
         publish("segment", CONTENT, new byte[64]);
         try (var seed = retention.read(key)) {
             // create the live root, then drop the seed lease
+            // 稼働中のルートを作り、その後、初期化に使ったリースを外す。
         }
         seedLedger();
         jdbc.update("UPDATE ma_operation SET available_at = 0 WHERE operation_kind ="
@@ -473,6 +478,10 @@ public class SessionResourceCollectionCollectorTest extends ToolPublicationReten
         // (reader_active) even though the view was fixed before the head lock.
         // Retired Sessions admit no new or renewed lease, so none can appear in the
         // wait window — the fence that distinguishes claim() from collect().
+        // MySQL 限定の検証。廃止済みセッションのリースは廃止以前から存在し、一貫性のある読み取りが固定
+        // するビューよりも古い。そのためビューを先頭行ロック前に固定しても blocker() は reader_active
+        // を検出する。廃止後は新規リースも更新も受け付けず、待機中にリースは新たに現れない。
+        // このフェンスが claim() と collect() の違いである。
         assumeTrue(isMySql());
         initSession();
         head(session);
@@ -568,6 +577,8 @@ public class SessionResourceCollectionCollectorTest extends ToolPublicationReten
         // Every classification is terminal: an `unknown` walk (#14165 FG10d) is never rewritten,
         // so it releases the parent as `done` does, even beside a close a host without close
         // capability still owes on its own row.
+        // どの分類も終端である。unknown となった走査（#14165 FG10d）は書き換えないため、done と同様に親
+        // を解放する。終了機能のないホストが自身の行に終了義務を残す場合も同じである。
         jdbc.update("UPDATE ma_operation SET state = ? WHERE operation_kind = 'CHILD_SESSION_START'"
                 + " AND tenant_id = ? AND session_id = ?", classification, tenant, session);
         if (!"orphaned".equals(classification)) {
@@ -590,6 +601,7 @@ public class SessionResourceCollectionCollectorTest extends ToolPublicationReten
         var claim = collector.claim();
         assertThat(claim).isNotNull();
         // The registration commits after claim()'s transaction and before page().
+        // 登録は claim() のトランザクションの後、page() の前にコミットする。
         recovery("op-late", "CAPTURING");
         assertThat(collector.collect(claim)).isFalse();
         assertThat(rows().getFirst().get("state")).isEqualTo("PUBLISHED");
@@ -614,6 +626,8 @@ public class SessionResourceCollectionCollectorTest extends ToolPublicationReten
         }
         // Only InnoDB has the next-key and record locks this pins; H2 neither blocks nor sees the
         // insert.
+        // この検査が対象とするネクストキーロックとレコードロックがあるのは InnoDB だけである。
+        // H2 では待機せず、挿入も見えない。
         org.junit.jupiter.api.Assumptions.assumeTrue(product.equals("MySQL") || product.equals("MariaDB"));
         initSession();
         head(session);
@@ -626,6 +640,7 @@ public class SessionResourceCollectionCollectorTest extends ToolPublicationReten
                 var pages = java.util.concurrent.Executors.newSingleThreadExecutor()) {
             // A registration in flight: its pin row is inserted but not committed when the page
             // runs.
+            // 処理中の登録。ページ処理が動く時点で固定用の行は挿入済みだが未コミットである。
             registrar.setAutoCommit(false);
             recovery(new ManagedSchemaJdbcTemplate(new org.springframework.jdbc.datasource.SingleConnectionDataSource(registrar, true)),
                     "op-inflight", "CAPTURING");
@@ -633,6 +648,8 @@ public class SessionResourceCollectionCollectorTest extends ToolPublicationReten
             Thread.sleep(1000);
             // The locking re-check waits on the uncommitted pin; a plain read would not see it and
             // collect.
+            // ロックを伴う再確認は未コミットの固定行を待つ。通常の読み取りではそれが見えず、
+            // 回収してしまう。
             assertThat(page.isDone()).isFalse();
             registrar.commit();
             assertThat(page.get(30, java.util.concurrent.TimeUnit.SECONDS)).isFalse();
@@ -649,12 +666,14 @@ public class SessionResourceCollectionCollectorTest extends ToolPublicationReten
             product = connection.getMetaData().getDatabaseProductName();
         }
         // Gap locks exist only on InnoDB, and only under REPEATABLE READ.
+        // ギャップロックは InnoDB を REPEATABLE READ で使ったときだけ機能する。
         org.junit.jupiter.api.Assumptions.assumeTrue(product.equals("MySQL") || product.equals("MariaDB"));
         initSession();
         head(session);
         publish("segment", CONTENT, new byte[64]);
         retire();
         // A pool whose connections default to READ COMMITTED, as many managed MySQL services ship.
+        // 多くのマネージド MySQL サービスと同様に、接続の既定値が READ COMMITTED のプール。
         var readCommitted = new org.springframework.jdbc.datasource.DelegatingDataSource(jdbc.getDataSource()) {
             @Override public java.sql.Connection getConnection() throws java.sql.SQLException {
                 var connection = super.getConnection();
@@ -686,6 +705,7 @@ public class SessionResourceCollectionCollectorTest extends ToolPublicationReten
         try (var pages = java.util.concurrent.Executors.newSingleThreadExecutor()) {
             // The page passes its re-check first and holds its transaction just before the byte
             // drop.
+            // ページ側が先に再確認を通り、バイト列を削除する直前でトランザクションを開いたままにする。
             var page = pages.submit(() -> collector.collect(claim));
             assertThat(dropReached.await(30, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
             long started = System.nanoTime();
@@ -694,6 +714,8 @@ public class SessionResourceCollectionCollectorTest extends ToolPublicationReten
             // The pin could not be written until the page committed its byte drop: the page's gap
             // lock
             // serialized it, so no registration can pin bytes that are being dropped.
+            // ページ側のギャップロックが直列化するため、バイト列の削除をコミットするまで固定行は書けなかっ
+            // た。削除中のバイト列を登録によって固定することはできない。
             assertThat(page.get(30, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
             assertThat(waitedMillis).isGreaterThanOrEqualTo(1000);
         }
@@ -717,6 +739,8 @@ public class SessionResourceCollectionCollectorTest extends ToolPublicationReten
         new SessionResourceCollectionCollector(jdbc, recording, props).claim();
         // H2 cannot observe the gap locks this pin enables, so assert the requested isolation
         // directly; the InnoDB-observable half is the MySQL-only pair above.
+        // この分離レベルの指定で有効になるギャップロックを H2 では観測できないため、要求した分離レベルを
+        // 直接検証する。InnoDB の挙動を観測するのは上の MySQL 限定の2ケースである。
         assertThat(isolations).isNotEmpty().allSatisfy(level -> assertThat(level)
                 .isEqualTo(org.springframework.transaction.TransactionDefinition.ISOLATION_REPEATABLE_READ));
     }
@@ -1010,6 +1034,8 @@ public class SessionResourceCollectionCollectorTest extends ToolPublicationReten
         publish("eligible", CONTENT, new byte[500]);
         publish("freed", CONTENT, new byte[1000]);
         // The shape a byte-freeing writer leaves behind: bytes nulled, state and byte_length kept.
+        // バイト列を解放する書き込み側が残す状態。バイト列は null になり、状態と byte_length
+        // は維持する。
         jdbc.update("UPDATE ma_resource SET inline_bytes = NULL"
                 + " WHERE tenant_id = ? AND session_id = ? AND resource_id = 'freed'", tenant, session);
         retire();
@@ -1048,9 +1074,11 @@ public class SessionResourceCollectionCollectorTest extends ToolPublicationReten
             assertThat(ledger.get("gc_cursor")).isEqualTo(rows().stream().map(row -> (String) row.get("resource_id")).sorted().toList().get(99));
             assertThat(ledger.get("collected_at")).isNull();
             // A second instance cannot take over while the claim is alive.
+            // 操作権が有効な間は2つ目のインスタンスが引き継げない。
             assertThat(collector(true, Duration.ZERO).runOnce()).isFalse();
             assertThat(((Number) ledger().get("collected_bytes")).longValue()).isEqualTo(1000);
             // An expired claim is handed off and finishes exactly once.
+            // 失効した操作権は引き継がれ、処理はちょうど1回完了する。
             jdbc.update(
                     "UPDATE ma_operation SET claim_until = 0 WHERE operation_kind = 'SESSION_RESOURCE_GC' AND tenant_id = ? AND session_id = ?", tenant, session);
             assertThat(collector(true, Duration.ZERO).runOnce()).isTrue();
@@ -1060,6 +1088,8 @@ public class SessionResourceCollectionCollectorTest extends ToolPublicationReten
             assertThat(((Number) finished.get("gc_generation")).longValue()).isEqualTo(2);
             assertThat(rows()).allSatisfy(row -> assertThat(row.get("inline_bytes")).isNull());
             // Only the completing page logs, and it logs the Session total, not its own bytes.
+            // 完了に達したページだけがログを出す。記録するのはそのページ自身のバイト数でなくセッションの
+            // 合計である。
             assertThat(appender.list).singleElement().satisfies(event -> assertThat(
                     event.getFormattedMessage()).endsWith("bytes=1050"));
         } finally {
@@ -1098,6 +1128,7 @@ public class SessionResourceCollectionCollectorTest extends ToolPublicationReten
         retire();
         assertThat(collector(true, Duration.ZERO).runOnce()).isTrue();
         // Hold the claim alive while a competing instance retries; nothing may move.
+        // 別のインスタンスの再試行中も操作権を有効に保つ。その間は何も移ってはならない。
         assertThat(collector(true, Duration.ZERO).runOnce()).isFalse();
         var ledger = ledger();
         assertThat(((Number) ledger.get("collected_bytes")).longValue()).isEqualTo(1000);
@@ -1347,6 +1378,8 @@ public class SessionResourceCollectionCollectorTest extends ToolPublicationReten
         assertThat(collector.runOnce()).isTrue();
         // Referencing the BLOB in the page SELECT makes InnoDB materialize up to PAGE_ROWS + 1
         // MEDIUMBLOBs per scan just to NULL-test them; the byte drop stays a primary-key lookup.
+        // ページの SELECT で BLOB を参照すると、InnoDB は null 判定だけのために各走査で最大 PAGE_ROWS +
+        // 1 個の MEDIUMBLOB を実体化する。バイト列の削除は主キーでの取得にとどめる。
         assertThat(recording.statements)
                 .filteredOn(sql -> sql.startsWith("SELECT") && sql.contains("byte_length") && sql.contains("FROM ma_resource"))
                 .isNotEmpty()
@@ -1411,7 +1444,7 @@ public class SessionResourceCollectionCollectorTest extends ToolPublicationReten
         });
     }
 
-    /** Records the SQL of every prepared statement the code under it creates. */
+    /** Records the SQL of every prepared statement the code under it creates. （対象のコードが作成したすべてのプリペアドステートメントの SQL を記録する。） */
     private static final class SqlRecordingDataSource
             extends org.springframework.jdbc.datasource.AbstractDataSource {
         private final javax.sql.DataSource delegate;
@@ -1460,6 +1493,8 @@ public class SessionResourceCollectionCollectorTest extends ToolPublicationReten
         reference("freed");
         // The shape ToolPublicationCollector.confirm() leaves: bytes nulled, state untouched,
         // and the cataloged publication object marked COLLECTED in the same transaction.
+        // ToolPublicationCollector.confirm() が残す状態。バイト列を null にし、状態は変えず、
+        // 同一トランザクションでカタログ内の公開オブジェクトを COLLECTED にする。
         jdbc.update("UPDATE ma_resource SET inline_bytes = NULL"
                 + " WHERE tenant_id = ? AND session_id = ? AND resource_id = 'freed'", tenant, session);
         jdbc.update(
@@ -1487,6 +1522,8 @@ public class SessionResourceCollectionCollectorTest extends ToolPublicationReten
                 + " WHERE tenant_id = ? AND session_id = ? AND resource_id = 'lost'", tenant, session);
         // Neither marker is evidence for this row: one names another resource of the same
         // Session, the other names this resource id under another Session's scope.
+        // どちらの印もこの行の証拠ではない。一方は同じセッションの別リソースを指し、もう一方はこの
+        // リソース ID を別のセッションのスコープで指定している。
         addCaptureObject(ToolPublicationDataStore.scope(tenant, "workspace-1", session), "pub-sibling", session, "segment:stdout:0", "sibling", null, new byte[64], "COLLECTED");
         addCaptureObject(ToolPublicationDataStore.scope(tenant, "workspace-1", "another-session"), "pub-elsewhere", "another-session", "segment:stdout:0", "lost", null, new byte[64], "COLLECTED");
         var reader = new WorkspaceRecoveryReader(jdbc, null);
@@ -1507,6 +1544,8 @@ public class SessionResourceCollectionCollectorTest extends ToolPublicationReten
         reference("lost");
         // The same byteless shape with no collected publication cataloging the resource:
         // nothing proves collection, so the read stays on the fail-closed path.
+        // 同じようにバイト列がなくても、そのリソースをカタログに含む回収済みの公開がなければ、回収の証明
+        // はないので読み取りは安全側で失敗する。
         jdbc.update("UPDATE ma_resource SET inline_bytes = NULL"
                 + " WHERE tenant_id = ? AND session_id = ? AND resource_id = 'lost'", tenant, session);
         var reader = new WorkspaceRecoveryReader(jdbc, null);
@@ -1527,6 +1566,8 @@ public class SessionResourceCollectionCollectorTest extends ToolPublicationReten
         reference("inflight");
         // A cataloged publication object in a state the admission path actually leaves
         // behind (VERIFIED) is not evidence of collection: the byte loss stays fail-closed.
+        // 受付経路が実際に残す状態 VERIFIED にある公開オブジェクトがカタログにあっても、回収の証拠には
+        // ならない。バイト列が消えていれば引き続き安全側で失敗する。
         jdbc.update("UPDATE ma_resource SET inline_bytes = NULL"
                 + " WHERE tenant_id = ? AND session_id = ? AND resource_id = 'inflight'", tenant, session);
         jdbc.update(
@@ -1560,10 +1601,12 @@ public class SessionResourceCollectionCollectorTest extends ToolPublicationReten
         String laterScope = later;
         tombstone(later, "purge-later", ToolPublicationRetentionStore.now(jdbc) - 1000);
         // Inside the 60-second window the same instance does not re-scan.
+        // 60秒の時間枠内には同じインスタンスが再走査しない。
         nanos.addAndGet(Duration.ofSeconds(30).toNanos());
         collector.runOnce();
         assertThat(ledgerCount(laterScope)).isZero();
         // Once the cadence elapses, the same instance re-scans and creates the ledger.
+        // 規定の間隔が過ぎると同じインスタンスが再走査し、台帳を作成する。
         nanos.addAndGet(Duration.ofSeconds(31).toNanos());
         collector.runOnce();
         assertThat(ledgerCount(laterScope)).isEqualTo(1);
@@ -1573,6 +1616,8 @@ public class SessionResourceCollectionCollectorTest extends ToolPublicationReten
         tombstone(third, "purge-third", ToolPublicationRetentionStore.now(jdbc) - 1000);
         // A backward host-clock step (NTP, VM resume) reads as "within the window", not as a
         // permanent stall: scanning resumes as soon as the monotonic clock catches up.
+        // NTP や VM の再開でホスト時計が過去に戻っても、時間枠内と判断するだけで永久に停止しない。
+        // 単調時計が追い付けば再び走査する。
         nanos.addAndGet(-Duration.ofHours(6).toNanos());
         collector.runOnce();
         assertThat(ledgerCount(thirdScope)).isZero();
@@ -1698,6 +1743,8 @@ public class SessionResourceCollectionCollectorTest extends ToolPublicationReten
         // Protection is session-scoped: the RECOVERY ref under "media-other"
         // keeps that Session's copy but cannot protect the retiring Session's
         // identical bytes, so the retiring Session is collected in full.
+        // 保護はセッション単位である。media-other 配下の RECOVERY 参照はそのセッションのコピーだけを保護
+        // し、同じバイト列でも廃止側のセッションには及ばないため、廃止側はすべて回収する。
         long expectedBytes = jdbc.queryForObject("SELECT SUM(byte_length) FROM ma_resource WHERE"
                 + " tenant_id = ? AND session_id = ?", Long.class, tenant, session);
         jdbc.update("INSERT INTO ma_resource_ref (owner_kind, owner_ref,"
@@ -1714,6 +1761,8 @@ public class SessionResourceCollectionCollectorTest extends ToolPublicationReten
                 + " AND session_id = 'media-other' AND resource_id = 'media-outcome'", byte[].class, tenant)).isEqualTo(mediaBytes(original));
         // The other Session keeps its own JOURNAL ref plus the inserted RECOVERY
         // ref; the retiring Session's copy is collected, not protected.
+        // 別のセッションには自身の JOURNAL 参照と追加した RECOVERY 参照が残る。廃止するセッションの
+        // コピーは保護せず回収する。
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_resource_ref WHERE resource_id ="
                 + " 'media-outcome' AND tenant_id = ? AND session_id = ?", Long.class, tenant, "media-other")).isEqualTo(2);
         assertThat(jdbc.queryForObject("SELECT inline_bytes FROM ma_resource WHERE tenant_id = ?"
@@ -1878,6 +1927,7 @@ public class SessionResourceCollectionCollectorTest extends ToolPublicationReten
                 + " tenant_id = ? AND session_id = ?", Long.class, tenant, session)).isEqualTo(refCount);
 
         // Put this isolated tombstone beyond MySQL's timestamp-rounding boundary.
+        // この単独の論理削除行を、MySQL のタイムスタンプの丸めの境界より先に置く。
         jdbc.update("UPDATE ma_session SET retired_at = retired_at - 60000 WHERE tenant_id = ?"
                 + " AND session_id = ?", tenant, session);
         var collector = collector(true, Duration.ZERO);

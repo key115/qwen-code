@@ -15,6 +15,9 @@
  * longer needs to emit `await` in the module initializer for DebugProfiler,
  * eliminating a known esbuild TLA codegen bug (non-async arrow with await).
  */
+// Ink の App.tsx から DebugProfiler.tsx を経由して Ink の Text に戻る循環依存を解消するため、プロファイラーの状態を独立させた。
+// App.tsx が使う profiler を Ink に依存しないこのモジュールに置くことで循環がなくなる。
+// esbuild が DebugProfiler の初期化時に await を生成する必要もなくなり、非同期でないアロー関数に await が入る既知のトップレベル await のコード生成不具合を避けられる。
 
 import { FixedDeque } from 'mnemonist';
 import { debugState } from '../debug.js';
@@ -23,12 +26,14 @@ import { runLogger } from '@qwen-code/core';
 
 // Frames that render at least this far before or after an action are considered
 // idle frames.
+// 操作の前後に指定した時間以上離れて描画されたフレームを、待機中のフレームとみなす。
 const MIN_TIME_FROM_ACTION_TO_BE_IDLE = 500;
 
 export const ACTION_TIMESTAMP_CAPACITY = 2048;
 export const FRAME_TIMESTAMP_CAPACITY = 2048;
 
 // Exported for testing purposes.
+// テストで使うためにエクスポートする。
 export const profiler = {
   profilersActive: 0,
   numFrames: 0,
@@ -72,6 +77,7 @@ export const profiler = {
       // If a spinner is present, consider this an action that both prevents
       // this frame from being idle and also should prevent a follow on frame
       // from being considered idle.
+      // スピナーが表示されているときは操作中とみなし、このフレームとそれに続くフレームが待機中と数えられないようにする。
       if (this.actionTimestamps.size >= ACTION_TIMESTAMP_CAPACITY) {
         this.actionTimestamps.shift();
       }
@@ -130,6 +136,7 @@ export const profiler = {
     const flickerHandler = () => {
       // If we are not constraining the height, we are intentionally
       // overflowing the screen.
+      // 高さを制限していない場合、内容が画面の高さを超えるのは意図した動作。
       if (!constrainHeight) {
         return;
       }

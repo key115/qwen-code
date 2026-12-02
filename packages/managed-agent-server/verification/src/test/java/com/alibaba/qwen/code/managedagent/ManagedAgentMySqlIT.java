@@ -594,6 +594,8 @@ class ManagedAgentMySqlIT {
         // The sub-second precision is pinned by assertLeaseDeadline's exact
         // stored-vs-app deadline equality; a bare isPositive cannot detect
         // fraction truncation.
+        // 秒未満の精度は assertLeaseDeadline で保存済み期限とアプリ側の期限の厳密一致を調べる。
+        // 単に isPositive を検査するだけでは端数の切り捨てを検出できない。
         assertLeaseDeadline(jdbc, tenant, session, grant);
 
         WriterGrant reacquired =
@@ -729,6 +731,9 @@ class ManagedAgentMySqlIT {
         // Per-run tenant ids keep reruns on a shared database isolated with
         // no cleanup; the pair differs only by case, the property under
         // test (tenant_id is utf8mb4_bin).
+        // 実行ごとに異なるテナント ID で共有データベースを分離し、後片付けなしで再実行できるようにする。
+        // この 2 つの ID は検証対象である大文字と小文字だけが異なる。tenant_id の照合順序は utf8mb4_bin
+        // である。
         String lowerTenant = "case-" + UUID.randomUUID().toString().substring(0, 8);
         String upperTenant = lowerTenant.toUpperCase(java.util.Locale.ROOT);
         ManagedAgentStore store =
@@ -861,6 +866,7 @@ class ManagedAgentMySqlIT {
                     .isEqualTo(1);
         } finally {
             // The isolated test database is dropped after the test.
+            // テスト終了後、このテスト専用のデータベースを削除する。
         }
     }
 
@@ -984,6 +990,7 @@ class ManagedAgentMySqlIT {
                     .isEqualTo(created.sessionId());
         } finally {
             // The isolated test database is dropped after the test.
+            // テスト終了後、このテスト専用のデータベースを削除する。
         }
     }
 
@@ -999,6 +1006,8 @@ class ManagedAgentMySqlIT {
         // The contract derives tenants up to prefix + 28 chars
         // ("-recovery-history-ids-tenant"), which must fit the raw
         // VARCHAR(36) tenant column, so the prefix stays at 8 characters.
+        // 契約テストで生成するテナント名には、接頭辞に最大 28 文字（-recovery-history-ids-tenant）を
+        // 足す。テナントの実列 VARCHAR(36) に収めるため接頭辞は 8 文字に固定する。
         JdbcRepositoryContract.verify(dataSource,
                 "f-" + UUID.randomUUID().toString().replace("-", "").substring(0, 6));
     }
@@ -1052,6 +1061,8 @@ class ManagedAgentMySqlIT {
 
         // A body no revision committed, so its resource and its reference
         // are new rows that only a rollback removes.
+        // どのリビジョンにもコミットされていない本文を使う。リソースと参照はどちらも新規行で、
+        // ロールバックした場合だけ消える。
         JsonNode refused =
                 ((ObjectNode) chain.get(chain.size() - 2).required("monitorRun").deepCopy())
                         .put("maxEvents", 50);
@@ -1083,6 +1094,8 @@ class ManagedAgentMySqlIT {
         // command id commit a new body as new, not as a replay of the
         // refused call; the rollback of its resource rows is pinned by the
         // counts above.
+        // 拒否後にコマンド行は残らない。同じ操作とコマンド ID で別の本文をコミットすると、拒否された
+        // 呼び出しの再生ではなく新規として処理される。リソース行のロールバックは上の件数で確認する。
         JsonNode retry =
                 ((ObjectNode) chain.get(0).required("monitorRun").deepCopy())
                         .put("monitorId", "monitor-retry");
@@ -1101,6 +1114,8 @@ class ManagedAgentMySqlIT {
         // A first revision checks its opening command through an index, not
         // by reading every record of its Session. The plan is asked of a
         // Session with enough records for the choice to matter.
+        // 初回リビジョンはインデックスを使って開始コマンドを確認し、セッションの全レコードを読み出すこと
+        // はない。この選択が実際に意味を持つだけのレコードがあるセッションで実行計画を取得する。
         jdbc.batchUpdate(
                 "INSERT INTO ma_session_record"
                         + " (tenant_id,"
@@ -1193,6 +1208,8 @@ class ManagedAgentMySqlIT {
         // Begin the delete mid-life: it stays pending while this journal's
         // writer holds the Session, so the Session is DELETING when the next
         // revision lands.
+        // 使用中に削除を開始する。このジャーナルの書き込み元がセッションを保持する間、削除は保留される
+        // ため、次のリビジョンが届くときセッションは DELETING である。
         OperationRecord deletion =
                 agents.beginOperation(
                                 tenant,
@@ -1221,8 +1238,11 @@ class ManagedAgentMySqlIT {
         // The record committed, but the journal above sees no second row —
         // the guard reads the latest committed status and a deleting Session
         // journals no further.
+        // レコードはコミットされたが、上のジャーナルに 2 行目は現れない。ガードは最新のコミット済み状態
+        // を読み、削除中のセッションではそれ以降ジャーナルに記録しない。
         assertThat(count(jdbc, "ma_public_event", tenant, session)).isEqualTo(1);
         // Same record key: one row, second revision landed on it.
+        // レコードキーは同じで、行は 1 件のまま。その行に 2 番目のリビジョンが反映された。
         assertThat(
                         jdbc.queryForObject(
                                 "SELECT revision FROM"
@@ -1374,6 +1394,8 @@ class ManagedAgentMySqlIT {
         // A second connection holds the record row, so the next commit
         // blocks at its UPDATE while retaining the Session row it locked
         // first, which deletion admission also needs.
+        // 別の接続がレコード行を保持するため、次のコミットは UPDATE で待つ。その間も先にロックした
+        // セッション行を保持し、削除受付にもその行が必要である。
         try (java.sql.Connection holder = dataSource.getConnection()) {
             holder.setAutoCommit(false);
             try (var lock =
@@ -1405,6 +1427,11 @@ class ManagedAgentMySqlIT {
             // keeps information_schema.innodb_lock_waits empty in this
             // exact condition while SHOW ENGINE INNODB STATUS shows the
             // wait — so the poll reads the process list instead.
+            // 保持中の行を待ってレコードのコミットが実際に停止したことを確認する。このテスト専用のスキーマ
+            // では、このテーブルで実行中のステートメントは待機中の 1 件だけで、経過時間が増えていく。
+            // ロック調査用テーブルの動作は製品間で共通でない。MariaDB ではこの状況を SHOW ENGINE INNODB
+            // STATUS で確認できても information_schema.innodb_lock_waits は空になるため、ポーリングでは
+            // プロセス一覧を読む。
             String blocked =
                     "SELECT COUNT(*) FROM"
                             + " information_schema.PROCESSLIST WHERE DB = DATABASE()"
@@ -1529,6 +1556,8 @@ class ManagedAgentMySqlIT {
                         });
         // Keys stay case-sensitive, and another actor's key is another
         // request; both meet the open close.
+        // キーは大文字と小文字を区別し、実行主体が異なれば同じキーでも別の要求である。
+        // どちらも進行中のクローズ処理に出会う。
         for (String[] request :
                 List.of(
                         new String[] {actor, "key"},
@@ -1643,6 +1672,8 @@ class ManagedAgentMySqlIT {
                 "qwen-code", null, null, List.of(), null).sessionId();
         // A writer holds the journal until it is sealed or database time
         // passes its lease; the lifecycle worker waits for that.
+        // 書き込み元はジャーナルが封印されるか、データベースの時刻がリース期限を過ぎるまで保持する。
+        // ライフサイクルワーカーはそれを待つ。
         long generation =
                 inTransaction(
                                 transactions,
@@ -1711,6 +1742,8 @@ class ManagedAgentMySqlIT {
                         .sessionId();
         // Turn IDs that differ only by case compare by their bytes, as the
         // binary collation stores them. The oldest Turn has the largest ID.
+        // 大文字と小文字だけが異なるターン ID は、バイナリ照合順序での保存と同じくバイト列で比較する。
+        // 最も古いターンの ID が最も大きい。
         for (String[] turn :
                 List.of(
                         new String[] {"turn_z", "500"},
@@ -1751,6 +1784,8 @@ class ManagedAgentMySqlIT {
         assertThat(store.findTurnSummary(tenant, sessionId, "TURN_B")).isEmpty();
         // utf8mb4_bin is PAD SPACE, so raw SQL folds the trailing-space
         // variant to turn_B; the API's Java identity check still rejects it.
+        // utf8mb4_bin は PAD SPACE なので、SQL では末尾に空白を付けた値を turn_B と同一視する。API の
+        // Java 側の同一性検査ではこの値を拒否する。
         assertThat(
                         jdbc.queryForObject(
                                 "SELECT COUNT(*) FROM"
@@ -1943,6 +1978,7 @@ class ManagedAgentMySqlIT {
                 new HookAdmissionHistory(
                         dataSource, "mysql-hook-index", "mysql-hook-workspace", session);
         // Equal modulo 4, so both admissions run the same checks.
+        // 4 で割った余りが等しいため、両方の受付で同じ検査が行われる。
         HookAdmissionHistory.Admission early = history.admitUntil(18);
         HookAdmissionHistory.Admission late = history.admitUntil(2002);
         System.out.printf(
@@ -1969,6 +2005,8 @@ class ManagedAgentMySqlIT {
         // Each admission lookup is an index lookup, not a scan of the
         // Session's Hook records. The lookups are the statements the store
         // ran above.
+        // 受付時の各検索ではインデックスを使い、セッションの Hook レコードを走査しない。
+        // 検査する検索は上でストアが実行したステートメントである。
         JdbcTemplate jdbc =
                 new com.alibaba.qwen.code.managedagent.persistence.ManagedSchemaJdbcTemplate(dataSource);
         jdbc.queryForList("ANALYZE TABLE ma_session_record");
@@ -2005,6 +2043,8 @@ class ManagedAgentMySqlIT {
             assertThat(history.sql()).as((String) lookup[1]).contains(query);
             // MySQL may intersect the index with the primary key; either way
             // the lookup reads the index, never every row of the table.
+            // MySQL は対象インデックスと主キーの積集合を取ることもある。どちらの場合もインデックスを読み、
+            // テーブルの全行走査にはならない。
             assertThat(jdbc.queryForList("EXPLAIN " + query, arguments))
                     .as((String) lookup[1])
                     .singleElement()
@@ -2159,6 +2199,7 @@ class ManagedAgentMySqlIT {
                         if (sql.contains("ORDER BY revision DESC LIMIT 1")
                                 && raced.compareAndSet(false, true)) {
                             // A separate connection commits after this transaction read revision 1.
+                            // このトランザクションがリビジョン 1 を読んだ後に、別の接続がコミットする。
                             inTransaction(
                                     winnerTransactions,
                                     () ->

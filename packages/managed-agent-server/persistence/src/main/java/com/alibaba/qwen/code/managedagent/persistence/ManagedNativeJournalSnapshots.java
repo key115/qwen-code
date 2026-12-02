@@ -43,7 +43,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 
-/** Immutable native replay images, independent of public message snapshots. */
+/** Immutable native replay images, independent of public message snapshots. （公開メッセージのスナップショットから独立した、ネイティブ再生用の不変イメージ。） */
 @Repository
 public class ManagedNativeJournalSnapshots {
     static final String MANIFEST_KIND = "managed-native-journal-snapshot";
@@ -52,7 +52,9 @@ public class ManagedNativeJournalSnapshots {
     static final String PAYLOAD_FORMAT = "committed-prefix-v1";
     static final int MAX_PAGE_BYTES = 16 * 1024 * 1024;
     private static final String OWNER = "NATIVE_SNAPSHOT";
-    /** Claim attempts for one publication: the initial try plus deadlock retries. */
+    /** Claim attempts for one publication: the initial try plus deadlock retries.
+     * 1 回の公開で取得を試みる回数。初回の試行とデッドロック時の再試行を含む。
+     */
     private static final int CLAIM_ATTEMPTS = 3;
     private final JdbcTemplate jdbc;
     private final JdbcManagedSessionStore sessions;
@@ -104,6 +106,10 @@ public class ManagedNativeJournalSnapshots {
             // where they can still meet (see claim); the retry's locking read
             // then waits for the winner's row and answers the replay
             // descriptor, unless the winner rolled back too.
+            // 構築のどの段階でも、InnoDB がデッドロックの解消対象としてロールバックした場合は構築を再試行
+            // する。同じスナップショットを公開する二者がともにマニフェスト行の不在を確認しても、取得時の
+            // upsert で競合し得る（claim 参照）。再試行のロック読み取りは先に取得した側の行を待ち、
+            // その側もロールバックした場合を除き、再生用の記述子を返す。
             for (int attempt = 1; ; attempt++) {
                 try {
                     return isolated.execute(status -> build(tenant, session, token, request, basis));
@@ -210,6 +216,7 @@ public class ManagedNativeJournalSnapshots {
                 + " AND owner_ref = ? AND owner_revision = journal_revision AND journal_revision <= ?"
                 + " GROUP BY resource_id";
         // This setter bypasses schema coercion; binary identities are bound explicitly.
+        // このセッターはスキーマに基づく型変換を経由しない。バイナリの識別子は明示的にバインドする。
         var arguments = new ArgumentPreparedStatementSetter(new Object[] {
                 ManagedSchemaKeys.identity(owner), revision, tenant, request.workspaceId(),
                 session, tenant, session,
@@ -547,6 +554,19 @@ public class ManagedNativeJournalSnapshots {
      * missing row is upserted. Two publications that both pass the read
      * before either row exists can still meet in the upsert; publish retries
      * the one rolled back.
+     *
+     * マニフェスト行を取得する。同じスナップショットの 2 回目の公開は、最初の公開がコミットするまで
+     * ここで待ってその結果を再生する。最初の公開がロールバックすれば行が存在しないため、自身で取得
+     * する。待機時間の上限は順番待ちに入ってから innodb_lock_wait_timeout である。構築がそれを超えて
+     * 行を保持すると、待機側の公開はロック待ちタイムアウト（MySQL エラー 1205）で失敗する。publish
+     * が再試行するのはデッドロックでロールバックされた場合（1213）だけである。生のリソース識別子は
+     * セカンダリの一意インデックスなので、upsert が最初の公開の未コミット行に当たると、
+     * ネクストキーロックの取得待ちになる。最初の構築がページを挿入する位置がそのギャップに入ることが
+     * あり、その場合は待機中の公開が挿入のたびに InnoDB にロールバックされ得る。このため取得処理は
+     * まずキーで行をロックする。公開が使用する READ COMMITTED では、行があればコミット済みかどうかに
+     * かかわらずレコードロックを取り、別トランザクションが保持していれば待つ。行がなければロックは取
+     * らず、その場合だけ upsert する。二つの公開がどちらも行の作成前に読み取りを終えれば upsert
+     * で競合し得るが、publish がロールバックされた側を再試行する。
      */
     private void claim(String tenant, String workspace, String session, String snapshotId) {
         String id = manifestId(tenant, session, snapshotId);
@@ -579,6 +599,8 @@ public class ManagedNativeJournalSnapshots {
 
     // The manifest resource id keeps its pre-dehash derivation: a generated identity suffix,
     // not an index key.
+    // マニフェストのリソース ID は、ハッシュを廃止する前と同じ方法で導出する。生成する識別子の末尾で
+    // あって、インデックスのキーではない。
     private static String manifestId(String tenant, String session, String id) {
         return MANIFEST_KIND + ":" + ManagedSchemaKeys.key(ManagedSchemaKeys.key(tenant, session), id);
     }

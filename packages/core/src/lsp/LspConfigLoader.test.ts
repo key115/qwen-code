@@ -13,11 +13,11 @@ import type { Extension } from '../extension/extensionManager.js';
 const workspaceRoot = '/workspace';
 const loader = () => new LspConfigLoader(workspaceRoot);
 
-/** Mocks `/workspace/.lsp.json` holding `servers` as JSON. */
+/** Mocks `/workspace/.lsp.json` holding `servers` as JSON. （`servers` を JSON で定義する `/workspace/.lsp.json` をモックに差し替えます。） */
 const mockLspJson = (servers: unknown) =>
   mock({ [workspaceRoot]: { '.lsp.json': JSON.stringify(servers) } });
 
-/** A resolved stdio server config for the workspace. */
+/** A resolved stdio server config for the workspace. （ワークスペース用に解決済みの、標準入出力で接続するサーバー設定です。） */
 const stdioServer = (fields: {
   name: string;
   languages: string[];
@@ -39,6 +39,9 @@ describe('LspConfigLoader config-driven behavior', () => {
 
   it('does not generate any presets when no user or extension config provided', () => {
     // Even if languages are detected, no built-in presets are generated.
+    //
+    // 日本語
+    // 言語が検出されても組み込みのプリセットは生成しません。
     const configs = loader().mergeConfigs(
       ['java', 'cpp', 'typescript'],
       [],
@@ -217,7 +220,7 @@ describe('LspConfigLoader config-driven behavior', () => {
 describe('LspConfigLoader extension configs', () => {
   const extensionPath = '/extensions/ts-plugin';
 
-  /** An active `ts-plugin` extension declaring `lspServers`. */
+  /** An active `ts-plugin` extension declaring `lspServers`. （`lspServers` を宣言した、有効な `ts-plugin` 拡張機能です。） */
   const tsPlugin = (lspServers: unknown) =>
     ({
       id: 'ts-plugin',

@@ -16,6 +16,7 @@ vi.mock('@qwen-code/core', () => ({
 }));
 
 // Mock process.stdin
+// process.stdin をモックにする。
 const mockStdin = {
   setEncoding: vi.fn(),
   read: vi.fn(),
@@ -37,6 +38,7 @@ describe('readStdin', () => {
     originalStdin = process.stdin;
 
     // Replace process.stdin with our mock
+    // process.stdin をモックに置き換える。
     Object.defineProperty(process, 'stdin', {
       value: mockStdin,
       writable: true,
@@ -44,6 +46,7 @@ describe('readStdin', () => {
     });
 
     // Capture event handlers
+    // イベントハンドラーを取得する。
     mockStdin.on.mockImplementation(
       (event: string, handler: (...args: unknown[]) => void) => {
         if (event === 'readable') onReadableHandler = handler as () => void;
@@ -73,9 +76,11 @@ describe('readStdin', () => {
     const promise = readStdin();
 
     // Trigger readable event
+    // readable イベントを発生させる。
     onReadableHandler();
 
     // Trigger end to resolve
+    // end イベントを発生させて Promise を解決する。
     onEndHandler();
 
     await expect(promise).resolves.toBe('I love Gemini!');
@@ -87,18 +92,21 @@ describe('readStdin', () => {
     const promise = readStdin();
 
     // Trigger end immediately
+    // 直ちに end を発生させる。
     onEndHandler();
 
     await expect(promise).resolves.toBe('');
   });
 
   // Emulate terminals where stdin is not TTY (eg: git bash)
+  // Git Bash など、stdin が TTY ではない端末を再現する。
   it('should timeout and resolve with empty string when no input is available', async () => {
     vi.useFakeTimers();
 
     const promise = readStdin();
 
     // Fast-forward past the timeout (to run test faster)
+    // テストを短縮するため、タイムアウトを過ぎるまで時計を進める。
     vi.advanceTimersByTime(500);
 
     await expect(promise).resolves.toBe('');
@@ -116,11 +124,13 @@ describe('readStdin', () => {
     const promise = readStdin();
 
     // Trigger readable event
+    // readable イベントを発生させる。
     onReadableHandler();
 
     expect(clearTimeoutSpy).toHaveBeenCalledOnce();
 
     // Trigger end to resolve
+    // end イベントを発生させて Promise を解決する。
     onEndHandler();
 
     await expect(promise).resolves.toBe('chunk1chunk2');

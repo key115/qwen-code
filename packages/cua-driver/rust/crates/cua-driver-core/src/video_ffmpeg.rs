@@ -12,6 +12,21 @@
 //! Encoder is `libx264 -preset ultrafast -pix_fmt yuv420p` everywhere.
 //! Lifecycle: spawn → caller stays alive → send `q\n` on stdin for a
 //! clean shutdown that finalizes the moov atom (force-kill on stall).
+//!
+//! ffmpeg を子プロセスとして使う Windows／Linux 用映像バックエンド。
+//!
+//! macOS は `platform_macos::video_sckit` がネイティブの
+//! ScreenCaptureKit を使う。ffmpeg は不要で、子プロセスの
+//! バイナリごとに TCC の許可が必要になる問題もない。このファイルは、
+//! 子プロセスを使う構成で配布する他の OS 向けの共通代替処理である。
+//!
+//! OS ごとの映像入力。
+//! - **Windows** は `gdigrab` で仮想デスクトップ全体を取得する。
+//! - **Linux** は `x11grab` を使う（環境変数 `$DISPLAY` でディスプレイを指定し、既定は `:0.0`）。
+//!
+//! エンコーダーはすべて `libx264 -preset ultrafast -pix_fmt yuv420p`。子プロセスを
+//! 起動し、呼び出し元が存続する間は録画を続ける。終了時は標準入力に `q\n` を送り、
+//! moov アトムを書き終えてから正常終了させる。停止したままなら強制終了する。
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -35,6 +50,10 @@ pub struct FfmpegVideoBackend {
     /// Drains ffmpeg's stderr so its pipe doesn't fill up and block the
     /// encoder. The collected tail is read in `stop()` for diagnostics
     /// when ffmpeg exits non-zero.
+    ///
+    /// ffmpeg の標準エラーを読み続け、パイプが満杯に
+    /// なってエンコーダーが止まるのを防ぐ。ゼロ以外の
+    /// 終了コードなら、`stop()` が収集済みの末尾を診断に使う。
     stderr_thread: Option<std::thread::JoinHandle<Vec<u8>>>,
 }
 
@@ -67,6 +86,8 @@ impl FfmpegVideoBackend {
 
         // yuv420p needs even dimensions; pad rather than crop so the full
         // display stays in frame on odd resolutions (e.g. 1512×949 Win11).
+        // yuv420p には偶数の寸法が必要。1512×949 の Win11 など奇数の
+        // 解像度でも画面全体が映るよう、切り抜かず余白を追加する。
         cmd.arg("-vf").arg("pad=ceil(iw/2)*2:ceil(ih/2)*2");
 
         cmd.arg("-c:v")
@@ -105,6 +126,9 @@ impl FfmpegVideoBackend {
         // Fast-fail probe — surface stderr immediately when ffmpeg dies
         // on startup (bad input device, missing codec). Without this the
         // recording session would record a useless empty mp4.
+        // 入力デバイスの誤りやコーデック不足で ffmpeg が
+        // 起動直後に終了したら、ただちに検出して標準エラーを
+        // 示す。空の mp4 を記録したままにしないためである。
         let probe_deadline = Instant::now() + Duration::from_millis(1500);
         loop {
             match child.try_wait() {
@@ -186,6 +210,10 @@ impl VideoBackend for FfmpegVideoBackend {
 /// Locate `ffprobe` next to the resolved `ffmpeg`. Used by the recording
 /// renderer to probe mp4 duration. ffprobe ships next to ffmpeg in every
 /// distro I've seen.
+///
+/// 特定した `ffmpeg` と同じディレクトリで `ffprobe` を探す。
+/// 録画レンダラーが mp4 の長さを調べるために使う。原著者が確認した
+/// すべてのディストリビューションでは ffprobe は ffmpeg に同梱される。
 pub fn find_ffprobe() -> Option<PathBuf> {
     let ffmpeg = find_ffmpeg()?;
     if ffmpeg
@@ -270,6 +298,9 @@ pub(crate) fn find_ffmpeg() -> Option<PathBuf> {
         // ffmpeg backend isn't wired on macOS, but recording_render still
         // calls find_ffprobe to inspect existing mp4s. Keep the macOS
         // probe so that path keeps working when ffmpeg is installed.
+        // macOS の録画は ffmpeg バックエンドを使わないが、recording_render は
+        // 既存の mp4 を調べるために find_ffprobe を呼ぶ。ffmpeg を
+        // インストール済みならこの経路が動くよう、macOS 用の検出処理を保つ。
         for p in &[
             "/opt/homebrew/bin/ffmpeg",
             "/usr/local/bin/ffmpeg",
@@ -307,6 +338,10 @@ fn platform_input_args(cmd: &mut Command) {
         // cursor is the actor (the usual case for a recorded run), the real
         // pointer is just noise — set CUA_DRIVER_RS_DRAW_SYSTEM_CURSOR=0 to
         // suppress it so only the agent cursor appears.
+        // x11grab は既定で実際の X ポインターも描く。記録時に
+        // 一般的な合成エージェントカーソルの操作では、実ポインターは
+        // 映像の妨げになる。CUA_DRIVER_RS_DRAW_SYSTEM_CURSOR=0 を
+        // 指定すると実ポインターを隠し、エージェントカーソルだけを映せる。
         let draw_mouse = match std::env::var("CUA_DRIVER_RS_DRAW_SYSTEM_CURSOR").as_deref() {
             Ok("0") => "0",
             _ => "1",
@@ -323,6 +358,8 @@ fn platform_input_args(cmd: &mut Command) {
 
     // macOS not wired here — the macOS factory is `SckitVideoBackendFactory`
     // in platform-macos and the ffmpeg backend is never registered.
+    // macOS はこの経路を使わない。platform-macos 内の `SckitVideoBackendFactory` が
+    // ファクトリーとなり、ffmpeg バックエンドは登録しない。
     #[cfg(target_os = "macos")]
     {
         let _ = framerate;

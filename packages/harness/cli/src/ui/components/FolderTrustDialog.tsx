@@ -55,6 +55,7 @@ export const FolderTrustDialog: React.FC<FolderTrustDialogProps> = ({
     exitStartedRef.current = true;
     setExiting(true);
     // Give time for the UI to render the exiting message
+    // 終了を知らせるメッセージを描画する時間を確保する。
     setTimeout(async () => {
       sessionLogger.setExitContext({
         reason: 'cancelled',
@@ -115,6 +116,8 @@ export const FolderTrustDialog: React.FC<FolderTrustDialogProps> = ({
   // Footer: 1 line
   // Border: 2 lines (top + bottom when borderColor is set)
   // Safety margin: 2 lines
+  // 見出しはタイトル、区切り、余白に各1行、選択肢は項目数に上下の余白2行を加え、フッターは1行を使う。
+  // borderColor を指定した場合は上下の枠線に2行、さらに余裕を2行確保する。
   const overhead = 3 + options.length + 2 + 1 + 2 + 2;
   const scrollableHeight = Math.max(4, terminalHeight - overhead);
 

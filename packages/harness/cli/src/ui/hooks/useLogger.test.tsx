@@ -21,6 +21,7 @@ import type React from 'react';
 let deferredInit: { resolve: (val?: unknown) => void };
 
 // Mock Logger
+// Logger をモックに差し替えます。
 vi.mock('@qwen-code/core', async (importOriginal) => {
   const actual =
     await importOriginal<typeof import('@qwen-code/core')>();

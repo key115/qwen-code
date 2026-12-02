@@ -3,7 +3,7 @@ package com.alibaba.qwen.code.daemon;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
-/** Cancellation request for a recovered Managed Runtime turn. */
+/** Cancellation request for a recovered Managed Runtime turn. （復旧した Managed Runtime のターンをキャンセルする要求。） */
 public final class CancelManagedRuntime {
     private final HarnessSessionRef session;
     private final String promptId;

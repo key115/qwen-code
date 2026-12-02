@@ -53,6 +53,8 @@ export interface GetGoalToolParams {
    * @deprecated `get_goal` no longer returns an evidence catalog, so there is
    * nothing for a view to select. Accepted and ignored so a model still
    * following the older contract is not refused.
+   *
+   * `get_goal` は証拠カタログを返さなくなったため、表示で選択する対象はありません。以前の仕様に従うモデルを拒否しないよう、受け取って無視します。
    */
   view?: 'summary' | 'full';
 }
@@ -63,6 +65,8 @@ export interface UpdateGoalToolParams {
   /**
    * @deprecated The verifier judges a proposal from the tail of the Goal's
    * transcript, not from references the model cites. Accepted and ignored.
+   *
+   * 検証者は、モデルが挙げた参照先ではなくゴールのトランスクリプトの末尾から提案を判断します。受け取って無視します。
    */
   evidenceRefs?: string[];
   blockerKind?: GoalBlockerKind;
@@ -75,12 +79,18 @@ export type GoalToolResult = ToolResult;
  * that learnt the older contract, or that sees its own earlier calls in the
  * conversation, may still send them; they are dropped before the schema is
  * checked, so the call is served rather than refused for an unknown key.
+ *
+ * 日本語
+ * ゴールのツールが以前は受け取り、現在は公開していないパラメーターです。古い仕様で学習したモデルや、会話内の以前の呼び出しを見たモデルは引き続き送ることがあります。スキーマの確認前に取り除き、未知のキーで拒否することなく呼び出しを処理します。
  */
 function withoutDeprecatedParams<T extends object>(
   params: T,
   names: readonly string[],
 ): T {
   // Anything that is not an object is left for the schema check to describe.
+  //
+  // 日本語
+  // オブジェクトでない値は、スキーマの検証がエラーの内容を説明できるようそのまま渡します。
   if (typeof params !== 'object' || params === null) return params;
   if (!names.some((name) => name in params)) return params;
   return Object.fromEntries(
@@ -181,6 +191,13 @@ export class GetGoalTool extends BaseDeclarativeTool<
   // place (a number where a string is expected, say), and a repair made on
   // a copy would be thrown away. `validateToolParams` strips too, for a
   // caller that only validates; on a stripped object it is a no-op.
+  //
+  // 日本語
+  // 取り除く処理は、`build` で行います。そのオブジェクトはスキーマ検証を通って呼び出しに渡ります。
+  // 検証処理は、文字列が必要な箇所の数値などをその場で補正するため、
+  // コピー上で補正すると、
+  // 結果が失われます。検証だけを利用する呼び出し元のため、`validateToolParams` も取り除きます。
+  // すでに処理済みのオブジェクトでは何もしません。
   override build(params: GetGoalToolParams) {
     return super.build(withoutDeprecatedParams(params, ['view']));
   }
@@ -212,6 +229,10 @@ export class GetGoalTool extends BaseDeclarativeTool<
    * someone wanted them. The runtime still holds that record and reading it
    * needs no permit, so report it. Scalars only: the objective and the
    * evidence checkpoint stay behind the permit.
+   *
+   * 日本語
+   * ゴールの実行許可を持たないターン向けの、セッションの最新のゴールです。
+   * 終端状態に達すると実行許可の発行が止まるため、その後の `get_goal` はすべて `{ active: false }` を返していました。最も知りたい時点で、ターン数、経過時間、停止理由を読めなくなっていました。ランタイムはレコードを保持しており、読み取りには実行許可も不要なので、その値を報告します。対象はスカラーの値だけで、目的と証拠のチェックポイントは実行許可で保護します。
    */
   private lastGoal(): LastGoalSummary | undefined {
     let runtime: GoalRuntime;
@@ -219,6 +240,9 @@ export class GetGoalTool extends BaseDeclarativeTool<
       runtime = this.config.getGoalRuntime();
     } catch {
       // A session with no reachable Goal persistence has no Goal to summarise.
+      //
+      // 日本語
+      // ゴールの永続化に到達できないセッションには、要約するゴールがありません。
       return undefined;
     }
     if (typeof runtime?.getSnapshot !== 'function') return undefined;
@@ -373,6 +397,9 @@ export class UpdateGoalTool extends BaseDeclarativeTool<
   }
 
   // See GetGoalTool.build for why the strip happens here as well.
+  //
+  // 日本語
+  // ここでも旧パラメーターを取り除く理由は GetGoalTool.build を参照してください。
   override build(params: UpdateGoalToolParams) {
     return super.build(withoutDeprecatedParams(params, ['evidenceRefs']));
   }
@@ -475,12 +502,18 @@ function projectWorkerView(view: GoalWorkerView, snapshot: GoalSnapshotV2) {
 }
 
 // ── propose_goal ────────────────────────────────────────────────────────────
+//
+// 日本語
+// propose_goal の実装
 
 /**
  * Upper bound on a proposed objective. The whole text is shown in the
  * approval dialog, so it has to stay readable there; the /goal-draft contract
  * (Outcome / Done when / Must not / Budget / On block / Context) fits in
  * well under this.
+ *
+ * 日本語
+ * 提案する目的の長さの上限です。承認ダイアログは全文を表示するため、そこで読める長さに収めます。/goal-draft が定める Outcome、Done when、Must not、Budget、On block、Context は十分に収まります。
  */
 export const PROPOSE_GOAL_OBJECTIVE_MAX_CHARACTERS = 1500;
 
@@ -500,16 +533,22 @@ export interface ProposeGoalToolParams {
  * that turn without a Goal permit (see `client.ts`, "An active Goal requires
  * an exact turn permit"), so the tool only parks it here and the client
  * applies it at the same boundary a typed `/goal set` takes effect.
+ *
+ * 日本語
+ * `propose_goal` のダイアログでユーザーが承認し、提案元のターンの終了を待っているゴールです。ターンの途中で設定すると、その残りにゴールの実行許可がなくなります（`client.ts` の "An active Goal requires an exact turn permit" を参照）。このツールは承認だけを保持し、クライアントが、入力された `/goal set` と同じ境界で適用します。
  */
 export interface PendingGoalProposal {
   objective: string;
   reviewedGoal: Pick<GoalRecord, 'goalId' | 'revision'> | null;
-  /** Plan mode revokes approval even after the host takes the proposal. */
+  /** Plan mode revokes approval even after the host takes the proposal. （ホストが提案を引き取った後でも、Plan モードに入ると承認を取り消します。） */
   approvalSignal?: AbortSignal;
   /**
    * The `prompt_id` of the turn whose dialog approved it. Only that turn's
    * terminal boundary may set or discard the Goal; unrelated frames leave it
    * parked for its owner. A new real user query clears any stale approval.
+   *
+   * 日本語
+   * ダイアログで承認されたターンの `prompt_id` です。そのターンの終了時だけゴールを設定または破棄できます。無関係なフレームが届いても、承認は元のターンのために保持します。ユーザーから実際に新しい問い合わせが来たら、古い承認を消去します。
    */
   turnKey: string;
 }
@@ -535,6 +574,10 @@ export type ApplyPendingGoalProposalResult =
  * Re-reads the snapshot because `/goal` may have changed the session since
  * the dialog: only the reviewed Goal can be replaced, through its expected
  * version, and a reviewed empty session can only create a new Goal.
+ *
+ * 日本語
+ * 承認された提案をセッションのゴールに設定します。クライアントは提案元のターンが終了してから呼び出し、ターンの途中では呼びません。
+ * ダイアログの表示後に `/goal` がセッションを変更した可能性があるため、スナップショットを読み直します。確認済みのゴールには、期待するバージョンを使う場合だけ置き換えを認めます。確認時にゴールがなかったセッションでは、新規作成だけが可能です。
  */
 export async function applyPendingGoalProposal(
   runtime: ProposeGoalRuntime,
@@ -620,6 +663,10 @@ export const PROPOSE_GOAL_UNAVAILABLE_MESSAGE =
  * through to parking an approval. It is deliberately not exported: nothing
  * outside this module should assert on a string the model cannot receive.
  * What actually keeps the model from re-proposing is the tool description.
+ *
+ * 日本語
+ * 念のための対処です。モデルはこの文を読みません。
+ * ダイアログを拒否すると `ToolConfirmationOutcome.Cancel` で完了し、スケジューラーは `execute()` に入らず、呼び出しを `cancelled` として確定します。モデルに渡すのはスケジューラー自身のキャンセル通知です。将来、確認がキャンセルされた後にも `execute()` を実行するホストがあった場合に備え、下の判定で、拒否したのに承認を保持することを防ぎます。モデルが受け取れない文字列を他のモジュールが検証しないよう、エクスポートしません。モデルによる再提案を実際に抑止するのは、ツールの説明です。
  */
 const PROPOSE_GOAL_NOT_APPROVED_MESSAGE =
   'The Goal was not set: the user did not approve it. Do not ask why and do not propose the same or a reworded objective again.';
@@ -668,6 +715,9 @@ class ProposeGoalInvocation extends BaseToolInvocation<
 
   /**
    * Include the objective for hosts that show only the tool description.
+   *
+   * 日本語
+   * ツールの説明だけを表示するホストのため、目的も含めます。
    */
   getDescription(): string {
     return `Propose Goal: ${this.params.objective.trim()}`;
@@ -678,6 +728,9 @@ class ProposeGoalInvocation extends BaseToolInvocation<
    * approval mode: a bare `propose_goal` allow rule, YOLO, or AUTO_EDIT
    * (which auto-approves `info` confirmations) would otherwise set a Goal
    * the user never saw.
+   *
+   * 日本語
+   * 自律ループを実行する同意は、権限ルールや承認モードでは得られません。そうしなければ `propose_goal` を無条件で許可するルールや、YOLO、`info` の確認を自動承認する AUTO_EDIT によって、ユーザーが確認していないゴールが設定されます。
    */
   override requiresUserInteraction(): boolean {
     return true;
@@ -692,6 +745,9 @@ class ProposeGoalInvocation extends BaseToolInvocation<
    * Checked before the dialog so the user is never asked to approve a Goal
    * that could not be set, and again in `execute()` because `/goal` can
    * change the session while the dialog is open.
+   *
+   * 日本語
+   * 今は提案を表示できない理由です。表示できる場合は `undefined` です。設定できないゴールを承認するよう求めないため、ダイアログの前に確認します。表示中に `/goal` がセッションを変更し得るので、`execute()` でも確認します。
    */
   private async blocker(): Promise<
     { message: string; type: ToolErrorType } | undefined
@@ -781,6 +837,12 @@ class ProposeGoalInvocation extends BaseToolInvocation<
     // it here would strip the rest of the turn of its Goal permit. The
     // approval is bound to this turn's prompt id so no other frame can
     // apply it.
+    //
+    // 日本語
+    // 承認を保持し、すぐには適用しません。このターンの終了時にクライアントが設定します。
+    // ここで設定すると、ターンの残りにゴールの実行許可がなくなります。
+    // 承認をこのターンのプロンプト ID に結び付け、
+    // 別のフレームによる適用を防ぎます。
     const turnKey = promptIdContext.getStore();
     if (!turnKey) {
       return this.errorResult(

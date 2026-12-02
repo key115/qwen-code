@@ -27,6 +27,7 @@ type WrapAnsiFunction = (
 ) => string;
 
 // Use globalThis to avoid TS2868 (Cannot find name 'Bun')
+// Bun という名前を解決できない TS2868 を避けるため globalThis を使う。
 const globalWithOptionalBun = globalThis as typeof globalThis & {
   Bun?: { wrapAnsi?: WrapAnsiFunction };
 };
@@ -72,6 +73,10 @@ function trimLeadingVisibleWhitespace(value: string): string {
  * emoji or combining sequence cannot force the whole line back to the quadratic
  * legacy path or be split across output lines.
  */
+// ANSI を含まない行を線形時間で折り返す。
+// 従来の区間の選び方、単語境界、空白の取り除き方を維持し、行ごとに残りを切り出して測り直す代わりに、書記素幅を足しながら一度だけ走査する。
+// ASCII だけなら簡単なコード単位のループを使い、Unicode では Intl.Segmenter を使う。
+// 絵文字や結合列が一つあっても行全体を二次時間の処理に戻さず、表示行の境界で文字を分割しない。
 function fastWrapPlainLine(
   line: string,
   columns: number,
@@ -87,6 +92,8 @@ function fastWrapPlainLine(
 
   // Grapheme layout: raw start and cumulative display width. Keep pure ASCII
   // on a tight loop because giant JSON payloads are overwhelmingly ASCII.
+  // 各書記素の元の開始位置と累積表示幅。
+  // 巨大な JSON は大半が ASCII なので、ASCII だけの場合は簡単なループを使う。
   const starts: number[] = [];
   const cumulative: number[] = [0];
   let totalWidth = 0;
@@ -141,6 +148,7 @@ function fastWrapPlainLine(
 
   while (pos < graphemeCount) {
     // Whole remainder fits: emit it as the final line.
+    // 残りがすべて収まれば、最後の 1 行として出力する。
     if (totalWidth - cumulative[pos]! <= columns) {
       const chunk = rawSlice(pos, graphemeCount);
       wrappedLines.push(trim ? trimWrappedLine(chunk) : chunk);
@@ -148,6 +156,7 @@ function fastWrapPlainLine(
     }
 
     // Longest prefix (capped at `columns` graphemes) with width <= columns.
+    // 書記素数は最大 columns、表示幅も columns 以下となる最長の先頭部分。
     let count = 0;
     while (
       count < columns &&
@@ -159,6 +168,7 @@ function fastWrapPlainLine(
 
     if (count === 0) {
       // First grapheme alone exceeds the width: emit it unsplit.
+      // 最初の書記素だけで幅を超える場合も分割せずに出力する。
       wrappedLines.push(rawSlice(pos, pos + 1));
       pos = pos + 1;
       if (trim || wordWrap) {
@@ -193,6 +203,8 @@ function fastWrapPlainLine(
         // disabled (Ink's `wrap`), matching npm wrap-ansi's `trim: false`
         // output — see the legacy path's comment on continuation-column
         // alignment for the rationale.
+        // 空白の切り詰めが無効な Ink の wrap では、npm の wrap-ansi の trim: false と同じく折り返し位置の空白をその行の末尾に残す。
+        // 理由は従来経路の後続行の列合わせに関するコメントを参照。
         chunk = rawSlice(pos, pos + lastSpace + 1);
         next = pos + lastSpace + 1;
         keptWhitespace = true;
@@ -274,6 +286,10 @@ function selectVisibleChunk(
   // its first character outside the OSC 8 range, showing `ttps://…` as the
   // clickable text. The whitespace is part of `best`, so the extended chunk
   // still fits within `columns`.
+  // 空白の切り詰めをしない Ink の wrap では、npm の wrap-ansi の trim: false と同様、折り返し位置の空白をその行の末尾に残す。
+  // 捨てると結果が入力より 1 文字短くなり、applyStylesToWrappedText の位置対応が続く行で 1 列ずれる。
+  // そのため折り返したリンクの先頭文字が OSC 8 の範囲から外れ、ttps://… だけがクリック可能になっていた。
+  // 空白は best に含まれているため、残しても columns には収まる。
   if (keepWhitespace) {
     return {
       chunk: sliceAnsi(best, 0, nextStart),
@@ -366,6 +382,8 @@ function loadWrapAnsiFromNpm(): WrapAnsiFunction | null {
     // Some installs resolve wrap-ansi@7 to string-width@7+, which makes the
     // CommonJS implementation throw at runtime. Probe once and fall back to the
     // local implementation when the dependency graph is incompatible.
+    // インストール環境によっては wrap-ansi@7 が string-width@7 以降を解決し、CommonJS 実装が実行時に例外を送出する。
+    // 一度だけ動作を調べ、依存関係に互換性がなければローカル実装を使う。
     const probe = candidate('wrap ansi probe', 8, {
       hard: true,
       trim: false,

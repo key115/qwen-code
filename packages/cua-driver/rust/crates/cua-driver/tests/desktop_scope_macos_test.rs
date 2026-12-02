@@ -17,6 +17,16 @@
 //! #[ignore] (needs a real desktop session + TCC Accessibility + the AppKit
 //! harness). Run:
 //!   cargo test -p cua-driver --test desktop_scope_macos_test -- --ignored --nocapture --test-threads=1
+//!
+//! 実際のコントロールをクリック対象とする。ウィンドウスコープの AX スナップショットから
+//! 加算ボタンの画面絶対座標 `frame` を読み取る。これはエージェントが `get_desktop_state` の
+//! 画像から位置を特定することに相当する。ウィンドウを指定せずにその画面座標を
+//! クリックし、ハーネスのカウンターが増えることを検証する。もう一つの
+//! テストでは、Windows と同じ契約に従い、`window` スコープでウィンドウ指定の
+//! ないクリックが `desktop_scope_disabled` として拒否されることを確かめる。
+//!
+//! このテストには #[ignore] が付いている。実行には実際のデスクトップセッション、
+//! TCC のアクセシビリティ許可、AppKit ハーネスが必要である。
 
 #![cfg(target_os = "macos")]
 
@@ -40,6 +50,9 @@ fn harness_exe() -> std::path::PathBuf {
 
 /// Launch the AppKit harness under the driver's reaper; resolve its (pid,
 /// window_id) by title. Returns None (skip) if the harness isn't built.
+///
+/// ドライバーの子プロセス回収処理の管理下で AppKit ハーネスを起動し、タイトルから (pid,
+/// window_id) を特定する。ハーネスがビルドされていなければ None を返してスキップする。
 fn launch(driver: &mut McpDriver) -> Option<(u32, u64)> {
     let exe = harness_exe();
     if !exe.exists() {
@@ -110,6 +123,10 @@ fn ax_snapshot(driver: &mut McpDriver, session: &str, pid: u32, wid: u64) -> ser
 /// Screen-absolute center (points) of the increment button, read from the AX
 /// snapshot's `elements[].frame`. The frame is screen-absolute on macOS (its x
 /// exceeds the window width), matching CGEvent click coordinates.
+///
+/// AX スナップショットの `elements[].frame` から、加算ボタンの中心を
+/// 画面絶対座標（ポイント）で読み取る。macOS のフレームは画面絶対座標で、
+/// x がウィンドウ幅を超えることもあり、CGEvent のクリック座標と一致する。
 fn increment_center(snap: &serde_json::Value) -> Option<(i64, i64)> {
     let els = snap["elements"].as_array()?;
     let btn = els.iter().find(|e| {
@@ -147,6 +164,10 @@ fn element_center_labeled(snap: &serde_json::Value, label: &str) -> Option<(i64,
 /// Its geometric center may be below the visible NSScrollView viewport (and
 /// under the Dock on compact CI displays), so target a point near its visible
 /// top edge instead of the document's off-screen center.
+///
+/// AppKit のテスト用アプリは、スクロール対象の文書全体を縦長の AXTextArea 一つとして公開する。
+/// その中心が NSScrollView の表示領域より下に来ることがあり、小さい CI 画面では Dock の
+/// 下に入ることもあるため、画面外の文書の中心を避け、見えている上端付近を対象にする。
 fn visible_scroll_point(snap: &serde_json::Value, marker: &str) -> Option<(i64, i64)> {
     let element = snap["elements"].as_array()?.iter().find(|element| {
         element["label"]
@@ -174,6 +195,10 @@ fn marker_value(snap: &serde_json::Value, marker: &str) -> Option<u64> {
 /// The current counter value parsed from the snapshot's `tree_markdown`
 /// (`counter=N`). The AppKit AXStaticText label doesn't propagate to
 /// `elements[].label`, so the value lives in the rendered tree text.
+///
+/// スナップショットの `tree_markdown` から現在のカウンター値（`counter=N`）を
+/// 読み取る。AppKit の AXStaticText のラベルは `elements[].label` に
+/// 反映されないため、値はテキスト化されたツリーに含まれる。
 fn counter(snap: &serde_json::Value) -> Option<u64> {
     let tree = snap["tree_markdown"].as_str()?;
     let idx = tree.find("counter=")? + "counter=".len();
@@ -202,6 +227,12 @@ fn start_scope(driver: &mut McpDriver, session: &str, capture_scope: &str) {
 /// in for "the app the user is looking at"). A binary launched directly from the
 /// test process is not activated by LaunchServices, unlike Linux's GTK3 harness
 /// which grabs focus on map.
+///
+/// ハーネスのプロセスを前面に出す。デスクトップスコープの操作は前面に対して行い、
+/// 画面絶対座標のクリックはその位置で実際に一番上に見えているものに届く。
+/// このため、利用者が見ているアプリに相当するハーネスを最初にそこへ置く。
+/// Linux の GTK3 ハーネスは表示時にフォーカスを得るが、テストプロセスから
+/// 直接起動した実行ファイルを LaunchServices が自動でアクティブにすることはない。
 fn activate_pid(pid: u32) {
     let _ = std::process::Command::new("osascript")
         .arg("-e")
@@ -215,11 +246,17 @@ fn activate_pid(pid: u32) {
 
 // scope is a per-call param on `click` now (was a config setting) — passed
 // directly on each click below, no set_config step.
+// 以前は設定項目だった scope は、現在は `click` を呼び出すたびに
+// 渡す引数である。以下では各クリックで直接渡すため、set_config は不要である。
 
 // ── tests ───────────────────────────────────────────────────────────────────────
+// テスト
 
 /// In desktop scope, a window-less screen-absolute click (no pid/window_id)
 /// lands on a real control: the increment button's counter advances.
+///
+/// デスクトップスコープでウィンドウを指定せずに画面絶対座標をクリックする。
+/// pid も window_id も渡さずに実際の加算ボタンに届き、カウンターが増えることを確かめる。
 #[test]
 #[ignore]
 fn desktop_scope_windowless_click_lands_on_control() {
@@ -258,6 +295,7 @@ fn desktop_scope_windowless_click_lands_on_control() {
         let (pid, wid) = launch(&mut driver).expect("required AppKit harness did not launch");
 
         // Settle for the AppKit AX tree to register the button + its frame.
+        // AppKit の AX ツリーにボタンとそのフレームが登録されるまで待つ。
         let mut snap = ax_snapshot(&mut driver, &window_session, pid, wid);
         let mut center = increment_center(&snap);
         let deadline = Instant::now() + Duration::from_secs(8);
@@ -273,10 +311,14 @@ fn desktop_scope_windowless_click_lands_on_control() {
         println!("[desktop-mac] increment button screen-center=({cx},{cy}) pre-counter={pre}");
 
         // Desktop scope clicks the frontmost window at the point — put the harness there.
+        // デスクトップスコープでは指定点の最前面のウィンドウに
+        // クリックが届くため、ハーネスをその位置で前面に出す。
         activate_pid(pid);
         driver.start_behavior_recording();
 
         // Window-less screen-absolute click — no pid, no window_id; scope per-call.
+        // ウィンドウを指定しない画面絶対座標のクリック。
+        // pid も window_id も渡さず、スコープは呼び出しごとに指定する。
         let clicked = driver.call(
             "click",
             serde_json::json!({ "session": desktop_session, "x": cx, "y": cy, "scope": "desktop" }),
@@ -305,6 +347,9 @@ fn desktop_scope_windowless_click_lands_on_control() {
 
 /// A desktop wheel must move the AppKit scroll view, not merely report that a
 /// CGEvent was posted.
+///
+/// デスクトップでホイールを操作したら、AppKit のスクロールビューが実際に
+/// 動く必要がある。CGEvent を送出したという報告だけでは判定できない。
 #[test]
 #[ignore]
 fn desktop_scope_windowless_scroll_lands_on_control() {
@@ -384,6 +429,11 @@ fn desktop_scope_windowless_scroll_lands_on_control() {
 /// A desktop chord must reach the foreground app and release every modifier.
 /// The immediate ordinary click catches macOS control-click leakage; the exact
 /// unmodified F5 binding catches any remaining Ctrl/Shift state.
+///
+/// デスクトップで押したキーの組み合わせが前面のアプリに届き、すべての修飾キーが
+/// 解放されることを確認する。直後の通常クリックで macOS の Control キーが
+/// 残って Control クリックになる場合を検出し、修飾キーなしの F5 だけに
+/// 反応する割り当てで、Ctrl や Shift が押されたままの状態も検出する。
 #[test]
 #[ignore]
 fn desktop_scope_hotkey_releases_modifiers() {
@@ -502,6 +552,10 @@ fn desktop_scope_hotkey_releases_modifiers() {
 /// Negative gate: a window-less screen-absolute click while `capture_scope=window`
 /// must be rejected (`desktop_scope_disabled`), not silently treated as
 /// window-local pixels. Mirrors the Windows contract.
+///
+/// 拒否の検証。`capture_scope=window` でウィンドウを指定せずに画面絶対座標を
+/// クリックした場合、その値を暗黙にウィンドウ内のピクセル座標として扱わず、
+/// Windows と同様に `desktop_scope_disabled` で拒否する必要がある。
 #[test]
 #[ignore]
 fn window_scope_rejects_windowless_click() {

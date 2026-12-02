@@ -17,6 +17,11 @@ import java.util.regex.Pattern;
  * Models provider absence at the loaders discovery actually consults: application classes are
  * defined by the isolated loader itself, and the factory service descriptors are hidden from it,
  * so it must serve as both the defining loader and the thread context loader.
+ *
+ * 発見処理が実際に使うローダーでプロバイダーが存在しない状況を再現する。分離したローダー自身が
+ * アプリケーションクラスを定義し、ファクトリーのサービス記述子はそこから見えないようにする。
+ * このため、定義元のローダーとスレッドのコンテキストローダーの両方にこのローダーを使う必要が
+ * ある。
  */
 public final class RuntimeProviderLoaders {
     private static final String FACTORY_SERVICES =

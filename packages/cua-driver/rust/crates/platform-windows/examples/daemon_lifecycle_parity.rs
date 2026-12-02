@@ -1,4 +1,6 @@
 //! Parity check for `cua-driver status` + `cua-driver stop` CLI subcommands.
+//!
+//! CLI サブコマンド `cua-driver status` と `cua-driver stop` の動作を参照実装と照合する。
 
 use std::process::Command;
 
@@ -12,8 +14,10 @@ fn main() {
         .join("target/debug/qwen-cua-driver.exe");
 
     // Assume a daemon is running for these tests.
+    // これらのテストはデーモンが起動済みであることを前提とする。
 
     // 1. status — should match Swift's 3-line output format.
+    // 1. status の出力は Swift 版の3行形式と一致するはず。
     let out = Command::new(&exe).arg("status").output().expect("status");
     assert!(
         out.status.success(),
@@ -45,6 +49,7 @@ fn main() {
     println!("status OK");
 
     // 2. stop — should produce silent stdout on success (Swift parity).
+    // 2. stop が成功すると Swift 版と同じく標準出力には何も書かない。
     let out2 = Command::new(&exe).arg("stop").output().expect("stop");
     assert!(
         out2.status.success(),
@@ -58,6 +63,7 @@ fn main() {
     println!("stop OK (silent stdout, matches Swift)");
 
     // 3. status after stop — exit code 1, stderr "not running".
+    // 3. 停止後の status は終了コード 1、標準エラーに「not running」。
     let out3 = Command::new(&exe).arg("status").output().expect("status2");
     assert_eq!(
         out3.status.code(),
@@ -72,6 +78,7 @@ fn main() {
     println!("status-not-running OK");
 
     // 4. stop on dead daemon — exit 1, stderr "not running".
+    // 4. すでに終了したデーモンへの stop は終了コード 1、標準エラーに「not running」。
     let out4 = Command::new(&exe).arg("stop").output().expect("stop2");
     assert_eq!(
         out4.status.code(),

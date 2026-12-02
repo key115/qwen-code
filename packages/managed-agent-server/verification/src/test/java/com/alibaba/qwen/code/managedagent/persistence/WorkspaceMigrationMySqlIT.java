@@ -200,6 +200,7 @@ class WorkspaceMigrationMySqlIT {
         var otherClaim = cwd ? transaction.execute(status -> store.claimOperation("unrelated", other.sessionId(),
                 otherCwd.operation().operationId(), "owner", Duration.ofSeconds(60)).orElseThrow()) : null;
         // Keep the unrelated probe outside the uncommitted fence insert's index gap.
+        // 無関係な検査を、未コミットのフェンス挿入が保持する索引のギャップの外に置く。
         jdbc.update("INSERT INTO ma_storage (tenant_id, storage_id)"
                         + " VALUES ('unrelated', 'storage')");
         var binding = store.findSession("migrating", original.sessionId()).orElseThrow().workspace();

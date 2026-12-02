@@ -21,7 +21,7 @@ interface Snowflake {
 }
 
 const SNOW_CHARS = ['*', '.', '·', '+'];
-const FRAME_RATE = 150; // ms
+const FRAME_RATE = 150; // ms（ミリ秒。）
 
 const addHolidayTrees = (art: string): string => {
   const holidayTree = `
@@ -37,6 +37,7 @@ const addHolidayTrees = (art: string): string => {
   const logoWidth = getAsciiArtWidth(art);
 
   // Create three trees side by side
+  // 三本の木を横に並べる。
   const treeSpacing = '        ';
   const tripleTreeLines = treeLines.map((line) => {
     const paddedLine = line.padEnd(treeWidth, ' ');
@@ -55,6 +56,7 @@ const addHolidayTrees = (art: string): string => {
     .join('\n');
 
   // Add vertical padding and the trees below the logo
+  // ロゴの下に縦方向の余白と木を追加する。
   return `\n\n${art}\n${centeredTripleTrees}\n\n`;
 };
 
@@ -98,6 +100,8 @@ export const useSnowfall = (displayTitle: string): string => {
   const [snowflakes, setSnowflakes] = useState<Snowflake[]>([]);
   // We don't need 'frame' state if we just use functional updates for snowflakes,
   // but we need a trigger. A simple interval is fine.
+  // 雪片を関数形式で更新すれば frame 状態は不要だが、更新のきっかけは必要。
+  // 単純な定期タイマーで足りる。
 
   const lines = displayArt.split('\n');
   const height = lines.length;
@@ -113,17 +117,21 @@ export const useSnowfall = (displayTitle: string): string => {
     const timer = setInterval(() => {
       setSnowflakes((prev) => {
         // Move existing flakes
+        // 既存の雪片を移動する。
         const moved = prev
           .map((flake) => ({ ...flake, y: flake.y + 1 }))
           .filter((flake) => flake.y < height);
 
         // Spawn new flakes
         // Adjust spawn rate based on width to keep density consistent
+        // 新たな雪片を発生させる。
+        // 密度が一定になるよう幅に合わせて発生頻度を調整する。
         const spawnChance = 0.3;
         const newFlakes: Snowflake[] = [];
 
         if (Math.random() < spawnChance) {
           // Spawn 1 to 2 flakes
+          // 雪片を 1～2 個発生させる。
           const count = Math.floor(Math.random() * 2) + 1;
           for (let i = 0; i < count; i++) {
             newFlakes.push({
@@ -146,6 +154,7 @@ export const useSnowfall = (displayTitle: string): string => {
   if (!showAnimation) return displayTitle;
 
   // Render current frame
+  // 現在のフレームを描画する。
   if (snowflakes.length === 0) return displayArt;
   const grid = lines.map((line) => line.padEnd(width, ' ').split(''));
 
@@ -153,6 +162,7 @@ export const useSnowfall = (displayTitle: string): string => {
     if (flake.y >= 0 && flake.y < height && flake.x >= 0 && flake.x < width) {
       // Overwrite with snow character
       // We check if the row exists just in case
+      // 行が存在することを念のため確認してから、雪を表す文字で上書きする。
       if (grid[flake.y]) {
         grid[flake.y][flake.x] = flake.char;
       }

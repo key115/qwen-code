@@ -1,6 +1,6 @@
 package com.alibaba.qwen.code.daemon;
 
-/** The validated 202 admission watermark for one Hosted Harness turn. */
+/** The validated 202 admission watermark for one Hosted Harness turn. （Hosted Harness の 1 回のターンを受け付けた際に 202 で返された、検証済みのウォーターマーク。） */
 public final class PromptReceipt {
     private final String promptId;
     private final long lastEventId;

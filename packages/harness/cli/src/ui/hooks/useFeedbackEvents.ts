@@ -32,6 +32,10 @@ export interface UseFeedbackEventsParams {
  * `coreEvents.drainBacklogs()` flushes any events that fired before this
  * component mounted (e.g. during startup).
  */
+// コアの UserFeedback イベントを履歴マネージャーに渡す。
+// 各イベントは重大度に応じた履歴項目 1 件になり、error オブジェクトを伴うエラーはデバッグログにも記録する。
+// フックの開始、終了、システムメッセージの通知は現在、useLocalTuiSessionOrchestrator の添付データ処理を経由して表示する。
+// coreEvents.drainBacklogs() は起動中など、このコンポーネントのマウント前に発生したイベントを送り出す。
 export function useFeedbackEvents({ addItem }: UseFeedbackEventsParams): void {
   useEffect(() => {
     const handleUserFeedback = (payload: UserFeedbackPayload) => {
@@ -75,6 +79,7 @@ export function useFeedbackEvents({ addItem }: UseFeedbackEventsParams): void {
 
     // Flush any messages that happened during startup before this component
     // mounted.
+    // このコンポーネントのマウント前に起動処理で発生したメッセージを送り出す。
     coreEvents.drainBacklogs();
 
     return () => {

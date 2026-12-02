@@ -7,6 +7,9 @@
 import { describe, it, expect } from 'vitest';
 import {
   // Schema utilities
+  //
+  // 日本語
+  // スキーマ関連のユーティリティ。
   getSettingDefinition,
   requiresRestart,
   getDefaultValue,
@@ -18,6 +21,9 @@ import {
   WORKSPACE_RESTRICTED_ROOT_SETTINGS,
   WORKSPACE_TIGHTEN_ONLY_SETTINGS,
   // Business logic utilities
+  //
+  // 日本語
+  // 業務ロジックのユーティリティ。
   TEST_ONLY,
   settingExistsInScope,
   setPendingSettingValue,
@@ -264,6 +270,12 @@ describe('SettingsUtils', () => {
         // definition straight from the module. The setting is deprecated and
         // ignored, but its declared bounds stay so the /config write path
         // keeps refusing a value that was never valid.
+        //
+        // 日本語
+        // このファイルは getSettingsSchema をモック化するので、
+        // 本番向けの定義はモジュールから直接読む。この設定は非推奨で無視されるが、
+        // 宣言した範囲は残し、/config からの書き込みで
+        // 一度も有効だったことのない値を引き続き拒否する。
         const { getSettingsSchema: getRealSettingsSchema } =
           await vi.importActual<typeof import('./settingsSchema.js')>(
             './settingsSchema.js',
@@ -297,6 +309,12 @@ describe('SettingsUtils', () => {
           // `-0e0`, and `JSON.stringify` writes it as `0`. Letting it through
           // persists the excluded value and aborts every later startup in that
           // scope, with `/config` unreachable to repair it.
+          //
+          // 日本語
+          // `-0`、`-0.0`、`-.0`、`-0e0` に対して `Number()` は `-0` を返し、
+          // `JSON.stringify` はそれを `0` と書き出す。これを通すと
+          // 除外値が保存され、そのスコープでの後続の起動が毎回失敗する。
+          // 修復に使うはずの `/config` にも到達できなくなる。
           expect(validateSettingValue(definition, -0)).toBe(
             'Value must not be 0',
           );
@@ -377,7 +395,7 @@ describe('SettingsUtils', () => {
           settings,
           mergedSettings,
         );
-        expect(value).toBe(false); // default value
+        expect(value).toBe(false); // default value（既定値。）
       });
 
       it('should handle nested settings correctly', () => {
@@ -421,6 +439,11 @@ describe('SettingsUtils', () => {
       // R4-2: Workspace scope strips these before the merge, so listing them
       // there lets a user toggle a setting that silently never takes effect
       // and writes a dead entry into the repo's .qwen/settings.json.
+      //
+      // 日本語
+      // R4-2 ではマージ前に Workspace スコープからこれらを除外する。
+      // そこに表示すると、ユーザーが実際には効かない設定を切り替え、
+      // リポジトリの .qwen/settings.json に使われない項目を書けてしまう。
       describe('workspace-restricted filtering', () => {
         const restrictedKey = WORKSPACE_RESTRICTED_SETTING_KEYS[0]!;
         const [section, leaf] = restrictedKey.split('.') as [string, string];
@@ -461,6 +484,9 @@ describe('SettingsUtils', () => {
 
         it('drops the restricted key when asked to, and nothing else', () => {
           // Guard against a vacuous pass: it must be dialog-visible first.
+          //
+          // 日本語
+          // 形だけの成功を避けるため、先にダイアログに表示される設定であることを確かめる。
           expect(getDialogSettingKeys()).toContain(restrictedKey);
 
           const workspaceKeys = getDialogSettingKeys({
@@ -519,13 +545,22 @@ describe('SettingsUtils', () => {
         const dialogKeys = getDialogSettingKeys();
 
         // Should include settings marked for dialog
+        //
+        // 日本語
+        // ダイアログ表示の印が付いた設定を含める。
         expect(dialogKeys).toContain('ui.requiresRestart');
 
         // Should include nested settings marked for dialog
+        //
+        // 日本語
+        // ダイアログ表示の印が付いた入れ子の設定も含める。
         expect(dialogKeys).toContain('ui.accessibility.enableLoadingPhrases');
 
         // Should NOT include settings marked as hidden
-        expect(dialogKeys).not.toContain('ui.theme'); // Hidden
+        //
+        // 日本語
+        // 非表示指定の設定は含めない。
+        expect(dialogKeys).not.toContain('ui.theme'); // Hidden（非表示。）
       });
 
       it('should return fewer keys than getAllSettingKeys', () => {
@@ -572,11 +607,17 @@ describe('SettingsUtils', () => {
         } as unknown as SettingsSchemaType);
 
         // Test the specific issue with fileFiltering.respectGitIgnore
+        //
+        // 日本語
+        // fileFiltering.respectGitIgnore 固有の問題をテストする。
         const key = 'context.fileFiltering.respectGitIgnore';
         const initialSettings = makeMockSettings({});
         const pendingSettings = makeMockSettings({});
 
         // Set the nested setting to true
+        //
+        // 日本語
+        // 入れ子の設定を true にする。
         const updatedPendingSettings = setPendingSettingValue(
           key,
           true,
@@ -584,6 +625,9 @@ describe('SettingsUtils', () => {
         );
 
         // Check if the setting exists in pending settings
+        //
+        // 日本語
+        // 保留中の設定に項目があるか確認する。
         const existsInPending = settingExistsInScope(
           key,
           updatedPendingSettings,
@@ -591,6 +635,9 @@ describe('SettingsUtils', () => {
         expect(existsInPending).toBe(true);
 
         // Get the value from pending settings
+        //
+        // 日本語
+        // 保留中の設定から値を取得する。
         const valueFromPending = getEffectiveValue(
           key,
           updatedPendingSettings,
@@ -599,6 +646,9 @@ describe('SettingsUtils', () => {
         expect(valueFromPending).toBe(true);
 
         // Test getDisplayValue should show the pending change
+        //
+        // 日本語
+        // getDisplayValue が未保存の変更を表示することを確かめる。
         const displayValue = getDisplayValue(
           key,
           initialSettings,
@@ -606,9 +656,12 @@ describe('SettingsUtils', () => {
           new Set(),
           updatedPendingSettings,
         );
-        expect(displayValue).toBe('true'); // Should show true (no * since value matches default)
+        expect(displayValue).toBe('true'); // Should show true (no * since value matches default)（値が既定と一致するため、アスタリスクなしで true を表示する。）
 
         // Test that modified settings also show the * indicator
+        //
+        // 日本語
+        // 変更済みの設定にもアスタリスクが表示されることを確認する。
         const modifiedSettings = new Set([key]);
         const displayValueWithModified = getDisplayValue(
           key,
@@ -617,7 +670,7 @@ describe('SettingsUtils', () => {
           modifiedSettings,
           {},
         );
-        expect(displayValueWithModified).toBe('true*'); // Should show true* because it's in modified settings and default is true
+        expect(displayValueWithModified).toBe('true*'); // Should show true* because it's in modified settings and default is true（変更済みの設定に含まれ、既定値が true なので、true* と表示する。）
       });
     });
   });
@@ -1026,7 +1079,7 @@ describe('SettingsUtils', () => {
       it('should show value without * when setting matches default', () => {
         const settings = makeMockSettings({
           ui: { requiresRestart: false },
-        }); // false matches default, so no *
+        }); // false matches default, so no *（false は既定値と一致するので、アスタリスクは付かない。）
         const mergedSettings = makeMockSettings({
           ui: { requiresRestart: false },
         });
@@ -1042,7 +1095,7 @@ describe('SettingsUtils', () => {
       });
 
       it('should show default value when setting is not in scope', () => {
-        const settings = makeMockSettings({}); // no setting in scope
+        const settings = makeMockSettings({}); // no setting in scope（このスコープに設定がない。）
         const mergedSettings = makeMockSettings({
           ui: { requiresRestart: false },
         });
@@ -1054,11 +1107,11 @@ describe('SettingsUtils', () => {
           mergedSettings,
           modifiedSettings,
         );
-        expect(result).toBe('false'); // shows default value
+        expect(result).toBe('false'); // shows default value（既定値を表示する。）
       });
 
       it('should show value with * when changed from default', () => {
-        const settings = makeMockSettings({ ui: { requiresRestart: true } }); // true is different from default (false)
+        const settings = makeMockSettings({ ui: { requiresRestart: true } }); // true is different from default (false)（true は既定値の false とは異なる。）
         const mergedSettings = makeMockSettings({
           ui: { requiresRestart: true },
         });
@@ -1074,7 +1127,7 @@ describe('SettingsUtils', () => {
       });
 
       it('should show default value without * when setting does not exist in scope', () => {
-        const settings = makeMockSettings({}); // setting doesn't exist in scope, show default
+        const settings = makeMockSettings({}); // setting doesn't exist in scope, show default（このスコープに設定がないので、既定値を表示する。）
         const mergedSettings = makeMockSettings({
           ui: { requiresRestart: false },
         });
@@ -1086,18 +1139,18 @@ describe('SettingsUtils', () => {
           mergedSettings,
           modifiedSettings,
         );
-        expect(result).toBe('false'); // default value (false) without *
+        expect(result).toBe('false'); // default value (false) without *（アスタリスクなしの既定値（false）。）
       });
 
       it('should show value with * when user changes from default', () => {
-        const settings = makeMockSettings({}); // setting doesn't exist in scope originally
+        const settings = makeMockSettings({}); // setting doesn't exist in scope originally（当初、このスコープに設定がなかった。）
         const mergedSettings = makeMockSettings({
           ui: { requiresRestart: false },
         });
         const modifiedSettings = new Set<string>(['ui.requiresRestart']);
         const pendingSettings = makeMockSettings({
           ui: { requiresRestart: true },
-        }); // user changed to true
+        }); // user changed to true（ユーザーが true に変更した。）
 
         const result = getDisplayValue(
           'ui.requiresRestart',
@@ -1106,7 +1159,7 @@ describe('SettingsUtils', () => {
           modifiedSettings,
           pendingSettings,
         );
-        expect(result).toBe('true*'); // changed from default (false) to true
+        expect(result).toBe('true*'); // changed from default (false) to true（既定値の false から true に変えた。）
       });
 
       it('should display auto output language as following user input', () => {
@@ -1184,6 +1237,11 @@ describe('SettingsUtils', () => {
         // Unset must stay distinct from false: with a `false` default the
         // dialogs would show the row as off while headless and the Ink TUI
         // run the kernel, and an explicit opt-out would not be saved.
+        //
+        // 日本語
+        // 未設定と false は区別する必要がある。既定値を `false` にすると、
+        // ダイアログではオフと表示する一方、ヘッドレスと Ink TUI では
+        // カーネルが動き、明示的に無効にした設定が保存されなくなる。
         expect(definition.default).toBeUndefined();
         expect(definition.unsetToggleValue).toBe(true);
         expect(
@@ -1223,21 +1281,21 @@ describe('SettingsUtils', () => {
 
     describe('isDefaultValue', () => {
       it('should return true when setting does not exist in scope', () => {
-        const settings = makeMockSettings({}); // setting doesn't exist
+        const settings = makeMockSettings({}); // setting doesn't exist（設定が存在しない。）
 
         const result = isDefaultValue('ui.requiresRestart', settings);
         expect(result).toBe(true);
       });
 
       it('should return false when setting exists in scope', () => {
-        const settings = makeMockSettings({ ui: { requiresRestart: true } }); // setting exists
+        const settings = makeMockSettings({ ui: { requiresRestart: true } }); // setting exists（設定が存在する。）
 
         const result = isDefaultValue('ui.requiresRestart', settings);
         expect(result).toBe(false);
       });
 
       it('should return true when nested setting does not exist in scope', () => {
-        const settings = makeMockSettings({}); // nested setting doesn't exist
+        const settings = makeMockSettings({}); // nested setting doesn't exist（入れ子の設定が存在しない。）
 
         const result = isDefaultValue(
           'ui.accessibility.enableLoadingPhrases',
@@ -1249,7 +1307,7 @@ describe('SettingsUtils', () => {
       it('should return false when nested setting exists in scope', () => {
         const settings = makeMockSettings({
           ui: { accessibility: { enableLoadingPhrases: true } },
-        }); // nested setting exists
+        }); // nested setting exists（入れ子の設定が存在する。）
 
         const result = isDefaultValue(
           'ui.accessibility.enableLoadingPhrases',
@@ -1263,6 +1321,9 @@ describe('SettingsUtils', () => {
 
 describe('setNestedProperty prototype-pollution guards', () => {
   // After each test, assert global Object.prototype was not polluted.
+  //
+  // 日本語
+  // 各テスト後に、グローバルの Object.prototype が汚染されていないことを検証する。
   const assertNoPollution = () => {
     expect(({} as Record<string, unknown>)['polluted']).toBeUndefined();
     expect(
@@ -1354,6 +1415,10 @@ describe('WORKSPACE_TIGHTEN_ONLY_SETTINGS', () => {
 
   // A repository may turn the name-only lock on for itself, never off: only
   // `true` locks, so anything else ranks with the unlocked default.
+  //
+  // 日本語
+  // リポジトリは、自身を名前付きワークフローに限定する制限を有効にできるが、解除はできない。
+  // 制限を有効にするのは `true` だけで、それ以外は無効の既定値と同じ順位になる。
   it('ranks the name-only lock on as stricter than off, unset or garbage', () => {
     const lock = WORKSPACE_TIGHTEN_ONLY_SETTINGS.find(
       ({ key }) => key === 'workflowNameOnly',
@@ -1366,6 +1431,10 @@ describe('WORKSPACE_TIGHTEN_ONLY_SETTINGS', () => {
   it('ranks the switch off as stricter than on, and unset as on', () => {
     // The switch defaults to on, so a workspace `false` must outrank an
     // unset user scope or a repository could never turn messaging off.
+    //
+    // 日本語
+    // この機能は既定でオンなので、ワークスペースの `false` はユーザーの未設定値より
+    // 優先しないと、リポジトリからメッセージ機能を停止する方法がなくなる。
     const messaging = WORKSPACE_TIGHTEN_ONLY_SETTINGS.find(
       ({ key }) => key === 'crossSessionMessaging',
     )!;

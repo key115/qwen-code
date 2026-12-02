@@ -69,12 +69,20 @@ export async function handleList(
   // to the parent during parsing, so `agents list --setting-sources x` arrives
   // here empty. Fall back to the raw-argv scan the settings loader already
   // uses, which sees the flag wherever it was written.
+  // 親と同名のフラグをサブコマンドでも定義すると、解析時に親が値を受け取るため、
+  // `agents list --setting-sources x` の
+  // 値はここでは空になる。設定ローダーでも使う生の引数の走査を
+  // 利用し、フラグがどこに書かれていても見つける。
   const settingSources = args.settingSources ?? eagerParseSettingSourcesFlag();
   const service = await createCliSettingsService({ sessionProjection: true });
   // Load every settings layer: folder trust is recorded in user settings
   // (`permissions.trustDirectories`), so filtering the projection here makes a
   // trusted workspace look untrusted and silently drops its project agents.
   // The flag only selects which agent sources are listed.
+  // 設定層はすべて読み込む。フォルダーの信頼状態はユーザー設定（
+  // `permissions.trustDirectories`）にあるため、ここで層を絞ると信頼済みの
+  // ワークスペースが未信頼とみなされ、プロジェクトのエージェントが通知なく除外される。
+  // このフラグで選ぶのは、一覧に載せるエージェントの読み込み元だけ。
   const settings = service.resolve({
     projectPath: workspaceDir,
     flagSettings: getFlagSettingsInput(),
@@ -100,6 +108,7 @@ export async function handleList(
   );
 
   // Initialize to trigger agent loading
+  // 初期化してエージェントの読み込みを開始する。
   await config.initialize();
 
   const registry = config.getAgentRegistry();
@@ -127,6 +136,7 @@ export async function handleList(
     if (!group || group.length === 0) continue;
 
     // Sort alphabetically within group
+    // グループ内は名前順に並べる。
     group.sort((a, b) => a.name.localeCompare(b.name));
 
     lines.push(`${AGENT_SOURCE_LABELS[source]}:`);
@@ -140,6 +150,10 @@ export async function handleList(
       // settings.agents.overrides (e.g. modelConfig.model) are reflected in
       // the listing. Shadowed agents keep their original definition because
       // overrides only apply to the active agent of that name.
+      // 有効なエージェントの一覧には、settings.agents.overrides（例：
+      // modelConfig.model）を反映した
+      // マージ済みの定義を使う。上書きは同名の有効なエージェントにだけ適用されるため、
+      // 他の定義に隠れたエージェントは元の定義を表示する。
       const displayAgent = !isShadowed && activeAgent ? activeAgent : agent;
       const formatted = await formatAgent(config, displayAgent);
 

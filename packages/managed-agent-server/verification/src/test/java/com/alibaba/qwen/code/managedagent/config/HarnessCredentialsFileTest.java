@@ -41,6 +41,7 @@ class HarnessCredentialsFileTest {
         assertThat(properties.getHarness().getCapabilityDigest()).isEqualTo(DIGEST);
         assertThat(properties.harnessCredentialsApplied()).isTrue();
         // Validation may run again, as preflight's public entry allows.
+        // preflight の公開エントリーポイントの仕様どおり、検証は繰り返し実行できる。
         properties.validateWorkspaceFiles();
         assertThat(properties.getHarness().getToken()).isEqualTo(TOKEN);
     }
@@ -82,10 +83,13 @@ class HarnessCredentialsFileTest {
             {"QWEN_SERVER_TOKEN\t=" + secret, "whitespace around `=` in QWEN_SERVER_TOKEN"},
             {"QWEN_SERVER_TOKEN= " + secret, "whitespace around `=` in QWEN_SERVER_TOKEN"},
             // systemd ignores an `export` line that a shell assigns, and a shell runs the second as a command.
+            // シェルでは代入として扱う export の行を systemd は無視する。また、シェルは 2 つ目をコマンド
+            // として実行する。
             {"export QWEN_SERVER_TOKEN=" + secret, "a key that is not a bare variable name"},
             {"export HTTPS_PROXY=" + secret, "a key that is not a bare variable name"},
             {"NODE_OPTIONS HTTPS_PROXY=" + secret, "a key that is not a bare variable name"},
             // The Harness row probes only the token, so a digest line must not slip through either.
+            // Harness の行が調べるのはトークンだけなので、ダイジェストの行が誤って受理されることも防ぐ。
             {"QWEN_HOSTED_HARNESS_CAPABILITY_DIGEST =sha256:" + secret,
                 "whitespace around `=` in QWEN_HOSTED_HARNESS_CAPABILITY_DIGEST"},
             {"QWEN_SERVER_TOKEN=$SHARED_" + secret, plain},
@@ -106,12 +110,15 @@ class HarnessCredentialsFileTest {
                     .message().doesNotContain(secret);
         }
         // A file saved with CRLF endings stops at its first line, comments included.
+        // CRLF 改行で保存したファイルは、最初の行がコメントでもその行で処理を停止する。
         Path crlf = Files.writeString(directory.resolve("crlf.env"),
                 "# Generated\r\nQWEN_SERVER_TOKEN=" + TOKEN + "\r\n" + digest + "\r\n");
         assertThatThrownBy(withFile(crlf)::validateWorkspaceFiles)
                 .hasMessageStartingWith("Hosted Harness credentials file " + crlf + " line 1 uses a carriage return;");
         // A shell stops at a `;` comment and loses every later line, so it is refused above both
         // keys, between them and after them.
+        // セミコロンで始まるコメントでシェルの処理が止まり、以降の行がすべて失われる。2 つのキーの前、
+        // 間、後のいずれに置かれていても拒否する。
         String[] semicolons = {
             "; rotated\nQWEN_SERVER_TOKEN=" + TOKEN + "\n" + digest + "\n",
             "QWEN_SERVER_TOKEN=" + TOKEN + "\n; rotated\n" + digest + "\n",
@@ -125,6 +132,7 @@ class HarnessCredentialsFileTest {
                     .message().doesNotContain(TOKEN);
         }
         // An ignored key may use anything that keeps to a single line.
+        // 無視するキーの値は 1 行に収まる範囲で任意である。
         Path ignored = Files.writeString(directory.resolve("ignored.env"), "QWEN_SERVER_TOKEN=" + TOKEN + "\n"
                 + digest + "\nQWEN_HOSTED_HARNESS_BROKER_ARGS = --a $B --c;~\n");
         ManagedAgentProperties properties = withFile(ignored);
@@ -136,6 +144,7 @@ class HarnessCredentialsFileTest {
     void refusesAFileThatCannotBeRead(@TempDir Path directory) {
         Path missing = directory.resolve("missing.env");
         // The type, not a chained cause, reaches preflight's innermost-message row.
+        // preflight が最も内側のメッセージを表示する行には、連鎖した原因ではなく例外の型が届く。
         assertThatThrownBy(withFile(missing)::validateWorkspaceFiles)
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessage("Hosted Harness credentials file " + missing + " cannot be read (NoSuchFileException)")
@@ -159,6 +168,7 @@ class HarnessCredentialsFileTest {
                 .hasMessage("Hosted Harness credentials file " + noDigest
                         + " does not set QWEN_HOSTED_HARNESS_CAPABILITY_DIGEST");
         // A refused file binds neither credential.
+        // ファイルが拒否されると、2 つの認証情報はいずれもバインドされない。
         assertThat(tokenOnly.getHarness().getToken()).isEmpty();
         assertThat(tokenOnly.harnessCredentialsApplied()).isFalse();
         Path blankToken = Files.writeString(directory.resolve("blank.env"),
@@ -194,8 +204,10 @@ class HarnessCredentialsFileTest {
         fromFile.validateWorkspaceFiles();
         assertThat(fromFile.getRuntimeBroker().getToken()).isEqualTo("broker-token");
         // Preflight compares the URL with the address the Broker binds.
+        // preflight は URL を Broker が実際にバインドするアドレスと比較する。
         assertThat(fromFile.harnessBrokerUrl()).isEqualTo("http://127.0.0.1:4182");
         // Both readers take the brackets of an IPv6 literal as they are.
+        // どちらの読み取り側も IPv6 リテラルの角括弧をそのまま扱う。
         Path ipv6 = Files.writeString(directory.resolve("ipv6.env"), credentials
                 + "QWEN_MANAGED_RUNTIME_BROKER_URL=http://[::1]:4182\n"
                 + "QWEN_MANAGED_RUNTIME_BROKER_TOKEN=broker-token\n");
@@ -204,6 +216,7 @@ class HarnessCredentialsFileTest {
         assertThat(bracketed.harnessBrokerUrl()).isEqualTo("http://[::1]:4182");
 
         // The Harness takes the URL and token together, so one without the other binds nothing.
+        // Harness は URL とトークンを組として扱う。片方しかなければどちらもバインドしない。
         String[] halves = {"QWEN_MANAGED_RUNTIME_BROKER_TOKEN=broker-token",
             "QWEN_MANAGED_RUNTIME_BROKER_URL=http://127.0.0.1:4182"};
         for (String half : halves) {
@@ -219,6 +232,8 @@ class HarnessCredentialsFileTest {
         }
         // The Harness takes an empty value as set, and then refuses to start
         // without the other half, so the file cannot pass as setting neither.
+        // Harness にとって空値は設定済みであり、もう片方がないと起動を拒否する。そのためこのファイルを
+        // 両方未設定として通すことはできない。
         for (String empty : new String[] {
                 "QWEN_MANAGED_RUNTIME_BROKER_URL=", "QWEN_MANAGED_RUNTIME_BROKER_TOKEN=''"}) {
             String key = empty.substring(0, empty.indexOf('='));
@@ -243,6 +258,7 @@ class HarnessCredentialsFileTest {
         assertThat(twice.harnessCredentialsApplied()).isFalse();
 
         // Without the key, for example on a text-only deployment, the direct value stays in charge.
+        // テキストのみのデプロイなどでキーがなければ、直接指定した値が引き続き優先される。
         Path textOnly = Files.writeString(directory.resolve("text-only.env"), credentials);
         ManagedAgentProperties direct = withFile(textOnly);
         direct.getRuntimeBroker().setToken("direct-token");
@@ -250,6 +266,7 @@ class HarnessCredentialsFileTest {
         assertThat(direct.getRuntimeBroker().getToken()).isEqualTo("direct-token");
 
         // The Harness reads these lines too, so they are held to the same rules as the other two.
+        // これらの行も Harness が読むため、ほかの 2 行と同じ規則を適用する。
         for (String[] refused : new String[][] {
             {"QWEN_MANAGED_RUNTIME_BROKER_TOKEN =broker-token",
                 "whitespace around `=` in QWEN_MANAGED_RUNTIME_BROKER_TOKEN"},

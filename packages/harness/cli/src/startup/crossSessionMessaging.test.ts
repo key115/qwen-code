@@ -56,6 +56,10 @@ const settings = { user: { settings: {} } } as unknown as LoadedSettings;
  * shutting down" have to leave core in the same state; anything else strands a
  * closure over this session's settings with no receipt sink behind it.
  */
+// プロセス全体に設定した４つのゲートフックが元の状態に戻ったことを検証する。
+// フックはバインド前に設定するため、バインドせずに戻る場合と終了処理を
+// 行う場合とでコアを同じ状態に戻す。さもないと、このセッションの設定を参照し
+// 続けるクロージャーが、受領通知の送信先を失ったまま残ってしまう。
 function expectInboundGateUnwired(): void {
   expect(mocks.setCrossSessionInboundResolver).toHaveBeenLastCalledWith(
     undefined,
@@ -67,6 +71,7 @@ function expectInboundGateUnwired(): void {
 describe('startCrossSessionMessaging', () => {
   beforeEach(() => {
     // `runLogger` is a bag of spies rather than a spy, so reset by shape.
+    // `runLogger` はスパイを集めたオブジェクトなので、各要素の形に合わせてリセットする。
     for (const mock of Object.values(mocks)) {
       if (typeof mock === 'function' && 'mockReset' in mock) mock.mockReset();
     }
@@ -90,6 +95,9 @@ describe('startCrossSessionMessaging', () => {
     // `coreEvents` is a process singleton, and a test that never calls its stop
     // function leaves its listener attached. Without this the counts asserted
     // below accumulate across the file.
+    // `coreEvents` はプロセスに１つだけあり、停止関数を呼ばない
+    // テストのリスナーが残る。ここで消さないと、後で検証する呼び出し回数が
+    // テストファイルを通して累積する。
     coreEvents.removeAllListeners(CoreEvent.SessionTitleChanged);
     coreEvents.removeAllListeners(CoreEvent.PermissionModeChanged);
     coreEvents.removeAllListeners(CoreEvent.SettingsChanged);
@@ -146,6 +154,8 @@ describe('startCrossSessionMessaging', () => {
 
   // The gate is installed before the bind, so a path that returns without a stop
   // function has to take it back down itself: nothing else ever will.
+  // ゲートはバインド前に設定される。停止関数を返さず終了する
+  // 経路では、他に解除する側がないため自ら解除する。
   it('[RA17] unwires the gate when an explicit path is already live', async () => {
     mocks.probeSocket.mockResolvedValue(true);
     await startCrossSessionMessaging({
@@ -239,6 +249,7 @@ describe('startCrossSessionMessaging', () => {
     await stop?.();
 
     // Reversed, a peer's reply address would already be unreachable.
+    // 順序が逆だと、応答を送り返す時には相手のアドレスにもう届かない。
     expect(order).toEqual(['settle', 'close']);
   });
 
@@ -274,6 +285,8 @@ describe('startCrossSessionMessaging', () => {
     it('[AC2] carries a title set after bind, which is the usual case', async () => {
       // At bind time the topic is normally still unset: `--name`, a resumed
       // title and the model's own `SetTopic` all land later in startup.
+      // 通常、バインド時にはまだトピックがない。`--name`、再開したセッションのタイトル、
+      // モデル自身による `SetTopic` はいずれもその後で反映される。
       await startCrossSessionMessaging({
         config: makeConfig(),
         settings,
@@ -339,6 +352,9 @@ describe('startCrossSessionMessaging', () => {
     // A non-interactive bypass session with no explicit setting refuses every
     // inbound message. That is the intended fail-closed behaviour, but it is
     // silent enough to look like a transport failure, so it says so once.
+    // 明示的な設定のない非対話のバイパスセッションはすべての
+    // 受信メッセージを拒否する。この安全側の挙動は黙っていると
+    // 通信障害のように見えるため、一度だけその旨を伝える。
     it('warns when this session will refuse everything', async () => {
       mocks.currentModeClass.mockReturnValue('bypass');
       const stop = await startCrossSessionMessaging({

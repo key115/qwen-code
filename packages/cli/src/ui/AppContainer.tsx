@@ -1056,6 +1056,9 @@ export const AppContainer = (props: AppContainerProps) => {
   );
 
   // Additional hooks moved from App.tsx
+  //
+  // 日本語
+  // App.tsx から移した追加のフック
   const {
     stats: sessionStats,
     startNewSession,
@@ -1569,6 +1572,9 @@ export const AppContainer = (props: AppContainerProps) => {
   }, [historyManager.addItem]);
 
   // Derive widths for InputPrompt using shared helper
+  //
+  // 日本語
+  // 共通の補助関数を使って InputPrompt の各部分の幅を求める。
   const { inputWidth, suggestionsWidth } = useMemo(() => {
     const { inputWidth, suggestionsWidth } =
       calculatePromptWidths(terminalWidth);

@@ -87,24 +87,25 @@ export const DetailedMessagesDisplay: React.FC<
           data={messages}
           renderItem={({ item: msg }: { item: ConsoleMessageItem }) => {
             let textColor = theme.text.primary;
-            let icon = 'ℹ'; // Information source (ℹ)
+            let icon = 'ℹ'; // Information source (ℹ)（情報を示す記号）
 
             switch (msg.type) {
               case 'warn':
                 textColor = theme.status.warning;
-                icon = '⚠'; // Warning sign (⚠)
+                icon = '⚠'; // Warning sign (⚠)（警告を示す記号）
                 break;
               case 'error':
                 textColor = theme.status.error;
-                icon = '✖'; // Heavy multiplication x (✖)
+                icon = '✖'; // Heavy multiplication x (✖)（太い乗算記号）
                 break;
               case 'debug':
-                textColor = theme.text.secondary; // Or theme.text.secondary
-                icon = '🔍'; // Left-pointing magnifying glass (🔍)
+                textColor = theme.text.secondary; // Or theme.text.secondary（theme.text.secondary も候補。）
+                icon = '🔍'; // Left-pointing magnifying glass (🔍)（左向きの虫眼鏡）
                 break;
               case 'log':
               default:
                 // Default textColor and icon are already set
+                // 既定の文字色とアイコンはすでに設定してある。
                 break;
             }
 

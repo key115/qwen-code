@@ -12,6 +12,12 @@ import java.util.regex.Pattern;
  * same canonical rules as {@code managed-runtime-broker-url.ts}. Non-canonical
  * WHATWG spellings ({@code inet_aton} shorthand/octal/hex IPv4, missing or
  * extra scheme slashes, dot-segment paths, empty ports) are rejected directly.
+ *
+ * 日本語
+ * {@code managed-runtime-broker-url.ts} と同じ正規化規則で、
+ * 正規形の {@code http(s)://host[:port][/]} の Broker URL を検証する。
+ * WHATWG が許容する非正規表記（{@code inet_aton} の IPv4 の短縮・8 進・16 進表記、
+ * スキームに続くスラッシュの過不足、ドットを含むパスセグメント、空のポート）はそのまま拒否する。
  */
 final class HarnessBrokerUrl {
     enum Verdict {
@@ -150,6 +156,9 @@ final class HarnessBrokerUrl {
             return null;
         }
         // Reject leading zeros in embedded IPv4 octets (e.g. ::127.0.0.01) as WHATWG does.
+        //
+        // 日本語
+        // WHATWG と同様に、埋め込まれた IPv4 の各オクテットの先頭に 0 が付いた表記（例：::127.0.0.01）は拒否する。
         int dot = inner.indexOf('.');
         if (dot >= 0) {
             int lastColon = inner.lastIndexOf(':', dot);
@@ -173,6 +182,9 @@ final class HarnessBrokerUrl {
                 bytes = v6.getAddress();
             } else {
                 // Java collapses ::ffff:a.b.c.d to Inet4Address; reconstruct the 16-byte IPv4-mapped form.
+                //
+                // 日本語
+                // Java は ::ffff:a.b.c.d を Inet4Address に変換してしまうため、16 バイトの IPv4 マップ形式を再構成する。
                 byte[] v4 = parsed.getAddress();
                 bytes = new byte[16];
                 bytes[10] = (byte) 0xff;

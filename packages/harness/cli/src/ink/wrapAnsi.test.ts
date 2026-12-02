@@ -25,6 +25,8 @@ describe('wrapAnsi', () => {
     // The resolved implementation may be the host's, npm wrap-ansi, or the
     // local fallback; they differ on where a lone break-point space lands, so
     // only assert that no visible character is lost.
+    // 実際に選ばれるのはホストの実装、npm の wrap-ansi、またはローカルの代替実装。
+    // 折り返し位置の単一の空白を置く場所が異なるため、見える文字が欠けないことだけを検証する。
     expect(wrapAnsi('hello world', 5, options).replace(/[\n ]/g, '')).toBe(
       'helloworld',
     );
@@ -45,6 +47,8 @@ describe('wrapAnsi', () => {
     // shorter than the input, which shifted per-segment styles and OSC 8
     // hyperlinks one column on the continuation line — a soft-wrapped session
     // URL was rendered (and made clickable) as `ttps://…`.
+    // この空白を落とすと折り返し後の文字列が元の入力より 1 文字短くなり、続きの行で区間ごとのスタイルと OSC 8 のリンクが 1 列ずれた。
+    // 画面幅で折り返したセッション URL の表示とクリック範囲が「ttps://…」になった不具合の回帰テスト。
     const wrapped = fallbackWrapAnsi(BANNER_LINE, 87, {
       hard: true,
       trim: false,
@@ -105,6 +109,8 @@ describe('wrapAnsi', () => {
     // Regression: resuming a session whose first user message is a ~400 KB
     // single-line JSON payload starved the event loop for minutes because
     // every output line re-measured the whole remaining string (O(n²)).
+    // 最初のユーザーメッセージに約 400 KB の 1 行 JSON があるセッションを再開したときの回帰テスト。
+    // 出力行ごとに残りの文字列全体を測り直す O(n²) の処理で、イベントループが数分間先に進まなくなっていた。
     const giant = JSON.stringify({
       codesec_review: 'x'.repeat(409_000),
       note: '日本語のテキストと家族の絵文字 👨‍👩‍👧‍👦 も含まれる',
@@ -119,6 +125,8 @@ describe('wrapAnsi', () => {
     expect(stripAnsi(wrapped).replace(/\n/g, '')).toBe(giant);
     // The quadratic implementation took ~80s at this size; a generous bound
     // keeps the test stable on slow CI while still catching regressions.
+    // 二乗時間の実装ではこのサイズで約 80 秒かかった。
+    // 遅い CI でもテストが安定し、かつ不具合の再発を検出できるよう、制限時間には十分な余裕を持たせる。
     expect(elapsedMs).toBeLessThan(2_000);
     for (const line of wrapped.split('\n')) {
       expect(stringWidth(line)).toBeLessThanOrEqual(118);

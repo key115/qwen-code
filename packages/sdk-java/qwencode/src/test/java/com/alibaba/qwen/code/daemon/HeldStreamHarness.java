@@ -14,6 +14,10 @@ import java.util.concurrent.Executors;
 // model stream, and from the client the shape of a half-open connection.
 // Shared by the stream tests so the capability handshake they speak lives
 // in one place.
+// イベントストリームのヘッダーに応答した後、解放されるまでイベントを
+// 送らず本文を開いたままにする Hosted Harness の模擬実装。モデルのストリームが
+// 滞留している状態を表し、クライアントからは半開きの接続に見える。機能の
+// ネゴシエーションを一か所にまとめるため、各ストリームテストで共有する。
 final class HeldStreamHarness {
     static final String BOOT_ID = "11111111-1111-4111-8111-111111111111";
     static final String SESSION_ID = "33333333-3333-4333-8333-333333333333";
@@ -107,12 +111,15 @@ final class HeldStreamHarness {
     }
 
     // Ends every held body; a reader blocked on one then sees its end.
+    // 保持中の本文をすべて終了する。そのいずれかで
+    // 待機中の読み取り側は本文の終端を受け取る。
     void releaseBodies() {
         holdStream.countDown();
     }
 
     // Releases the bodies before stopping the server, which waits for
     // open exchanges.
+    // サーバーは進行中の通信の終了を待つため、停止する前に本文を解放する。
     void stop() {
         releaseBodies();
         server.stop(0);

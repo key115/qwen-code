@@ -24,6 +24,13 @@ fn is_screen_sharing_bundle_id(bundle_id: &str) -> bool {
 /// physical virtual-key transitions to the guest and ignores the Unicode string
 /// attached to a synthetic keycode-0 event. Keep that special case explicit so
 /// ordinary PID-routed text input retains its layout-independent Unicode path.
+///
+/// `pid` が Apple の「画面共有」クライアントかどうか。
+///
+/// 「画面共有」はテキストの受け手ではなく入力の転送役で、物理的な仮想キーの
+/// 押下と解放をゲストへ送り、合成したキーコード 0 のイベントに
+/// 添えた Unicode 文字列は無視する。この例外を明示して、通常の PID 宛て
+/// テキスト入力では引き続きキーボード配列に依存しない Unicode の経路を使う。
 pub fn is_screen_sharing_pid(pid: i32) -> bool {
     crate::apps::bundle_id_for_pid(pid)
         .as_deref()
@@ -32,12 +39,16 @@ pub fn is_screen_sharing_pid(pid: i32) -> bool {
 
 pub(crate) fn uses_application_keyboard_target(foreground: bool, modifiers: &[&str]) -> bool {
     // Command equivalents are dispatched through the application's menu chain.
+    // コマンドに対応するキーショートカットは、アプリのメニューの処理経路を通じて実行する。
     foreground || modifier_flags(modifiers).contains(CGEventFlags::CGEventFlagCommand)
 }
 
 /// Press and release a single key, delivered to `pid` without stealing focus.
+///
+/// フォーカスを奪わず、単一キーの押下と解放を `pid` に送る。
 pub fn press_key(pid: i32, key: &str, modifiers: &[&str]) -> anyhow::Result<()> {
     // Handle "+" / "plus" → Shift+= (US keyboard layout).
+    // US キーボード配列で「+」と「plus」を Shift と「=」の組み合わせとして扱う。
     if key == "+" || key.to_lowercase() == "plus" {
         let flags = modifier_flags(&["shift"]);
         let eq_code = key_name_to_code("=")?;
@@ -72,6 +83,8 @@ fn text_characters(text: &str) -> impl Iterator<Item = char> + '_ {
 fn text_event(source: &CGEventSource, ch: char, down: bool) -> anyhow::Result<CGEvent> {
     // A Unicode LF on keycode 0 inserts a line inside an Excel cell. Text
     // synthesis promises Return semantics, so use the actual Return keycode.
+    // キーコード 0 に Unicode の LF を指定すると Excel のセル内に改行が入る。テキスト入力の
+    // 合成では Return と同じ動作を提供するため、実際の Return のキーコードを使う。
     let code = if ch == '\n' { 36 } else { 0 };
     let event = CGEvent::new_keyboard_event(source.clone(), code, down)
         .map_err(|_| anyhow::anyhow!("CGEvent text keyboard event failed"))?;
@@ -79,11 +92,14 @@ fn text_event(source: &CGEventSource, ch: char, down: bool) -> anyhow::Result<CG
         event.set_string(&ch.to_string());
     }
     // Avoid leaking inferred Shift state from an uppercase Unicode payload.
+    // 大文字の Unicode 入力から推定した Shift の状態が、後に残らないようにする。
     event.set_flags(CGEventFlags::CGEventFlagNull);
     Ok(event)
 }
 
 /// Type a string character-by-character to `pid`, with line breaks as Return.
+///
+/// `pid` に文字列を1文字ずつ入力し、改行は Return として送る。
 pub fn type_text(pid: i32, text: &str) -> anyhow::Result<()> {
     let source = crate::input::new_event_source()
         .map_err(|_| anyhow::anyhow!("CGEventSource::new failed"))?;
@@ -102,6 +118,9 @@ pub fn type_text(pid: i32, text: &str) -> anyhow::Result<()> {
 
 /// Type a string character-by-character with an extra `inter_char_delay_ms`
 /// pause after each character (on top of the internal 8 ms down/up gap).
+///
+/// 文字列を1文字ずつ入力し、各文字の後に、内部の押下と解放の
+/// 間隔8ミリ秒に加えて `inter_char_delay_ms` の待機を入れる。
 pub fn type_text_with_delay(pid: i32, text: &str, inter_char_delay_ms: u64) -> anyhow::Result<()> {
     let source = crate::input::new_event_source()
         .map_err(|_| anyhow::anyhow!("CGEventSource::new failed"))?;
@@ -115,6 +134,7 @@ pub fn type_text_with_delay(pid: i32, text: &str, inter_char_delay_ms: u64) -> a
         post_keyboard_event(pid, &up);
 
         // Additional inter-character delay on top of the 8 ms internal gap.
+        // 内部の8ミリ秒の間隔に加える、文字間の待機時間。
         if inter_char_delay_ms > 0 {
             std::thread::sleep(std::time::Duration::from_millis(inter_char_delay_ms));
         } else {
@@ -125,6 +145,8 @@ pub fn type_text_with_delay(pid: i32, text: &str, inter_char_delay_ms: u64) -> a
 }
 
 /// Send a key combination (hotkey) to `pid`.
+///
+/// キーの組み合わせ（ホットキー）を `pid` に送る。
 pub fn hotkey(pid: i32, key: &str, modifiers: &[&str]) -> anyhow::Result<()> {
     press_key(pid, key, modifiers)
 }
@@ -161,6 +183,12 @@ pub fn press_key_no_auth(pid: i32, key: &str, modifiers: &[&str]) -> anyhow::Res
 /// Callers must prove and temporarily activate the exact target window before
 /// invoking it; unlike the PID-routed helpers above, the HID queue itself has
 /// no process addressing.
+///
+/// グローバル HID キューでキーを一つ押し、離す。
+///
+/// 呼び出し元が明示的に承認した範囲限定のフォアグラウンド補助処理だけで使う。
+/// HID キュー自体は、前述の PID 宛ての補助関数のようには相手プロセスを指定できないため、
+/// 呼ぶ前に対象ウィンドウを厳密に確認し、一時的にアクティブにする必要がある。
 pub fn press_key_global(key: &str, modifiers: &[&str]) -> anyhow::Result<()> {
     use core_graphics::event::CGEventTapLocation;
 
@@ -174,6 +202,10 @@ pub fn press_key_global(key: &str, modifiers: &[&str]) -> anyhow::Result<()> {
     // macOS. Model a physical chord instead: modifier downs in caller order,
     // base down/up, then modifier ups in reverse order. This also matches the
     // Windows SendInput and Linux XTest implementations.
+    // フラグだけで修飾を表した基本キーのイベントでは、macOS の HID 修飾キーの
+    // 状態が押したままになる場合がある。物理的なキーの組み合わせを再現し、
+    // 呼び出し元の順序で修飾キーを押して基本キーを押下・解放し、逆順で修飾キーを
+    // 離す。Windows の SendInput と Linux の XTest の実装にも一致する。
     for modifier in modifiers {
         let Some((modifier_code, modifier_flag)) = modifier_key_code_and_flag(modifier) else {
             continue;
@@ -237,6 +269,13 @@ pub fn press_key_global(key: &str, modifiers: &[&str]) -> anyhow::Result<()> {
 /// This is only safe inside an exact-window foreground activation guard. The
 /// caller receives the live modifier flags so every mouse event in the gesture
 /// carries the same state as the physical key transitions.
+///
+/// 一つのポインタージェスチャーの間、グローバル HID キューで
+/// 物理的な修飾キーを押し続け、ジェスチャーの成否にかかわらず逆順で解放する。
+///
+/// 指定したウィンドウが最前面にあることを保証するガードの内側でだけ
+/// 安全に使える。呼び出し元には現在の修飾フラグが渡り、ジェスチャー内の
+/// 各マウスイベントが物理的なキーの押下・解放と同じ状態を示す。
 pub(super) fn with_global_modifier_keys<T>(
     modifiers: &[&str],
     gesture: impl FnOnce(CGEventFlags) -> anyhow::Result<T>,
@@ -295,6 +334,8 @@ fn post_global_key(
 fn key_event_flags(key_code: u16, modifiers: CGEventFlags) -> CGEventFlags {
     // Preserve key structure without inheriting physical modifiers from the
     // event source. Fn (63) is a modifier, not an intrinsically marked key.
+    // イベントソースにある物理的な修飾状態を引き継がずに、キーの構造を保つ。
+    // Fn（63）は修飾キーであり、本質的に特殊な印を持つキーではない。
     let intrinsic = match key_code {
         123..=126 => CGEventFlags::CGEventFlagSecondaryFn | CGEventFlags::CGEventFlagNumericPad,
         64 | 71 | 79 | 80 | 96..=101 | 103 | 105..=107 | 109 | 111 | 113..=122 => {
@@ -341,6 +382,14 @@ fn modifier_key_code_and_flag(modifier: &str) -> Option<(u16, CGEventFlags)> {
 /// the flagged mouse events with real modifier down/up transitions gives the
 /// target the same ordered state it receives for a keyboard chord without
 /// putting those transitions on the global HID queue.
+///
+/// 一つのポインタージェスチャーの間、PID 宛ての修飾キーを
+/// 押し続け、ジェスチャーが失敗しても逆順で解放する。
+///
+/// マウスイベントのフラグビットだけではすべての AppKit ホストで物理的な修飾キーを
+/// 十分に表現できない。Finder のコレクションビューなどが該当する。フラグ付きの
+/// マウスイベントと実際の修飾キーの押下・解放を組にすれば、それらのキー変化を
+/// グローバル HID キューへ入れずに、対象はキーの組み合わせと同じ順序の状態変化を受け取れる。
 pub(super) fn with_pid_modifier_keys<T>(
     pid: i32,
     modifiers: &[&str],
@@ -387,6 +436,10 @@ fn release_pid_modifiers(
 /// Type Unicode text into the frontmost application through the global HID
 /// queue. This is the desktop-scope counterpart to PID-routed `type_text` and
 /// mirrors computer-server's frontmost pynput typing behavior.
+///
+/// グローバル HID キューで最前面のアプリに Unicode テキストを入力する。
+/// デスクトップを対象とする、PID 宛ての `type_text` に相当する操作で、
+/// computer-server が pynput で最前面のアプリに入力する動作に合わせる。
 pub fn type_text_global(text: &str, inter_char_delay_ms: u64) -> anyhow::Result<()> {
     use core_graphics::event::CGEventTapLocation;
 
@@ -411,11 +464,21 @@ pub fn type_text_global(text: &str, inter_char_delay_ms: u64) -> anyhow::Result<
 /// Sharing forward virtual keycodes and modifier transitions, not the Unicode
 /// payload carried by keycode 0, so the ordinary text synthesis path cannot be
 /// used for them.
+///
+/// グローバル HID キューで US キーボードの
+/// 物理的な押下・解放として ASCII テキストを入力する。
+///
+/// `with_foreground_hid_activation` で正確な対象をガードした
+/// 呼び出し元だけが使える。「画面共有」などのリモート入力クライアントは、
+/// キーコード 0 に添えた Unicode 文字列ではなく仮想キーコードと修飾キーの
+/// 変化を転送するため、通常のテキスト入力を合成する経路は使用できない。
 pub fn type_text_physical_global(text: &str, inter_char_delay_ms: u64) -> anyhow::Result<()> {
     use core_graphics::event::CGEventTapLocation;
 
     // Validate the complete payload before posting its first event. A string
     // containing an unsupported character must fail without partially typing.
+    // 最初のイベントを送る前に入力全体を検証する。対応していない文字を
+    // 含む文字列は、一部だけ入力した状態を残さずに失敗させる。
     let event_groups = text
         .chars()
         .map(physical_text_events)
@@ -441,6 +504,11 @@ pub fn type_text_physical_global(text: &str, inter_char_delay_ms: u64) -> anyhow
 /// down/up, then modifier ups in reverse order. No flags, Unicode payload, or
 /// event-type overrides are applied; CoreGraphics derives those from the
 /// virtual key transitions and its default source state.
+///
+/// `CGEventCreateKeyboardEvent` について Apple が文書化した、加工していないイベントの
+/// 順序どおりに物理的なキーの組み合わせを送る。イベントソースは NULL とし、修飾キーの押下、
+/// 基本キーの押下・解放、修飾キーの逆順の解放と続ける。フラグ、Unicode ペイロード、
+/// イベント型の上書きは使わず、CoreGraphics が仮想キーの変化と既定のソース状態から決める。
 pub fn press_key_bare_global(key: &str, modifiers: &[&str]) -> anyhow::Result<()> {
     use core_graphics::event::CGEventTapLocation;
 
@@ -556,6 +624,9 @@ fn physical_text_events(ch: char) -> anyhow::Result<Vec<PhysicalTextEvent>> {
 /// Map printable ASCII to the physical key that produces it on the standard US
 /// layout. The Screen Sharing path intentionally sends only the returned
 /// keycode and the required bare Shift transitions.
+///
+/// 表示可能な ASCII 文字を、標準 US 配列でその文字を生成する物理キーに対応付ける。
+/// 「画面共有」の経路は、得られたキーコードと必要な Shift の押下・解放だけをそのまま送る。
 fn physical_key_for_char(ch: char) -> Option<(u16, bool)> {
     let lower = ch.to_ascii_lowercase();
     if ch.is_ascii_alphabetic() {
@@ -774,6 +845,7 @@ mod tests {
             let down = CGEvent::new_keyboard_event(source.clone(), code, true).unwrap();
             let up = CGEvent::new_keyboard_event(source.clone(), code, false).unwrap();
             // A modifier's down-only bit is state, not key structure.
+            // 修飾キーの押下時だけ立つビットは、そのキー自体の構造ではなく状態を表す。
             let intrinsic = down.get_flags() & up.get_flags() & structural;
             for owned in [
                 CGEventFlags::CGEventFlagNull,

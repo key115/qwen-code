@@ -15,6 +15,10 @@ import type {
  * `qwen --help` fast-path and the real argument parser in config.ts.
  *
  * These options are valid at the top level, before any subcommand.
+ *
+ * 日本語
+ * 起動時に `qwen --help` を処理する高速経路と、config.ts の実際の引数パーサーが共有するトップレベル（グローバル）のオプション定義。
+ * これらのオプションは、サブコマンドより前のトップレベルで指定できる。
  */
 
 // The bootstrap entry evaluates this module in-process on every fast path
@@ -25,6 +29,16 @@ import type {
 // and AuthType enums; the `satisfies` checks reject any value core does
 // not declare, and the Record witnesses below reject a member core adds
 // that is missing here, so the copies cannot silently diverge.
+//
+// 日本語
+// 起動エントリーポイントは高速経路のたびに同じプロセス内でこのモジュールを評価する。
+// 対象は `qwen --help` や `qwen mcp` などで、
+// 実行時に @qwen-code/qwen-code-core をインポートしてはいけない。コアの一括エクスポートにより
+// エージェントランタイム全体が起動時の静的依存関係に入り、
+// 実測で約 10 MB 増え、高速経路が約6倍遅くなった。以下のリテラルはコアの ApprovalMode と
+// AuthType の列挙に合わせる。`satisfies` はコアにない値を拒否し、
+// 以下の Record はコアにだけ存在する追加項目を検出するので、
+// 両者の定義が気付かないうちに食い違うことはない。
 const APPROVAL_MODES = [
   'plan',
   'default',
@@ -36,6 +50,11 @@ const APPROVAL_MODES = [
 // Doubles as the ApprovalMode drift witness: the Record annotation is a
 // compile error if core adds a member missing here or if a key here is
 // not a member core declares.
+//
+// 日本語
+// ApprovalMode の定義との不一致チェックも兼ねる。Record の型指定により、
+// コアが追加した項目がここにない場合や、ここのキーが
+// コアにない場合にコンパイルエラーになる。
 const APPROVAL_MODE_DESCRIPTIONS: Record<`${ApprovalMode}`, string> = {
   plan: 'Analyze only, do not modify files or execute commands',
   default: 'Require approval for file edits or shell commands',
@@ -58,6 +77,12 @@ const AUTH_TYPE_CHOICES = [
 // rejects values core does not declare, not missing ones): adding a member
 // to core's enum without adding it here is a compile error. Never read at
 // runtime; exported only so noUnusedLocals preserves the witness.
+//
+// 日本語
+// AuthType との不一致チェック。選択肢配列の `satisfies` は
+// コアにない値を拒否できるが、不足は検出できない。
+// コアの列挙に追加された項目をここに加えないとコンパイルエラーになる。
+// 実行時には参照せず、noUnusedLocals の検査対象から外すためだけにエクスポートする。
 export const AUTH_TYPE_PARITY_WITNESS: Record<`${CoreAuthType}`, true> = {
   openai: true,
   'openai-responses': true,
@@ -68,7 +93,7 @@ export const AUTH_TYPE_PARITY_WITNESS: Record<`${CoreAuthType}`, true> = {
   'vertex-ai': true,
 };
 
-/** Usage banner shared by both help builders, kept here with the options. */
+/** Usage banner shared by both help builders, kept here with the options. （両方のヘルプ組み立て処理が共有する使い方の表示。オプションと同じ場所で管理する。） */
 export const TOP_LEVEL_USAGE =
   'Usage: qwen [options] [command]\n\nQwen Code - Launch an interactive CLI, use -p/--prompt for non-interactive mode';
 
@@ -79,6 +104,10 @@ export const TOP_LEVEL_USAGE =
  * prompt form. It is the form `--prompt`'s own deprecation notice points at
  * ("Use the positional prompt instead"), so omitting it from help output left
  * the documented migration target undiscoverable.
+ *
+ * 日本語
+ * 既定コマンドの yargs シグネチャ、説明、位置引数。
+ * 両方のヘルプ組み立て処理で登録し、`qwen --help` に位置引数でプロンプトを渡す方法を表示する。これは `--prompt` の非推奨通知が案内する形式なので、ヘルプから除くと推奨される移行先をユーザーが見つけられない。
  */
 export const DEFAULT_COMMAND = '$0 [query..]';
 
@@ -182,6 +211,10 @@ export const TOP_LEVEL_DEPRECATED_OPTIONS = {
  * In the bootstrap `--help` fast-path these are rendered as top-level options
  * for display purposes (since `qwen --help` shows all valid flags together).
  * The real parser nests them inside the positional-query subcommand.
+ *
+ * 日本語
+ * 既定コマンド `$0 [query..]` の内側で登録するオプション。
+ * 起動時の `--help` の高速経路では、`qwen --help` が使えるフラグをまとめて表示するため、表示上はトップレベルに置く。実際のパーサーは位置引数のクエリを受けるサブコマンドの内側に置く。
  */
 export const DEFAULT_COMMAND_OPTIONS = {
   model: {
@@ -309,6 +342,11 @@ export const DEFAULT_COMMAND_OPTIONS = {
     // Pre-PR the default-command builder registered this option twice and
     // yargs rendered the LAST registration's description; keep that wording
     // so the consolidated help output is unchanged.
+    //
+    // 日本語
+    // この変更以前は、既定コマンドの組み立て処理がオプションを二重に登録し、
+    // yargs は最後の登録の説明を表示していた。
+    // 統合後もヘルプ出力が変わらないよう、その文言を使う。
     description: 'Tools to allow, will bypass confirmation',
   },
   extensions: {
@@ -472,6 +510,9 @@ export const DEFAULT_COMMAND_OPTIONS = {
 /**
  * All non-hidden CLI options for top-level help display.
  * Flattened for the `qwen --help` fast-path.
+ *
+ * 日本語
+ * トップレベルのヘルプに表示する、非表示でない CLI オプションのすべて。`qwen --help` の高速経路のために平坦化している。
  */
 export const TOP_LEVEL_HELP_OPTIONS: ReadonlyArray<readonly [string, Options]> =
   Object.freeze([

@@ -12,13 +12,23 @@ import { resolveModelId } from '../utils/modelId.js';
 /**
  * Validates subagent configurations to ensure they are well-formed
  * and compatible with the runtime system.
+ *
+ * 日本語
+ * サブエージェントの設定に必要な形式を満たし、ランタイムと互換性があるか検証します。
  */
 export class SubagentValidator {
   /**
    * Validates a complete subagent configuration.
    *
+   *
+   * 日本語
+   * サブエージェントの設定全体を検証します。
    * @param config - The subagent configuration to validate
+   *
+   * 検証するサブエージェント設定です。
    * @returns ValidationResult with errors and warnings
+   *
+   * エラーと警告を含む ValidationResult です。
    */
   validateConfig(config: SubagentConfig): ValidationResult {
     const errors: string[] = [];
@@ -93,8 +103,16 @@ export class SubagentValidator {
    * Validates a subagent name.
    * Names must be valid identifiers that can be used in file paths and tool calls.
    *
+   *
+   * 日本語
+   * サブエージェントの名前を検証します。
+   * ファイルパスやツール呼び出しで使える識別子である必要があります。
    * @param name - The name to validate
+   *
+   * 検証する名前です。
    * @returns ValidationResult
+   *
+   * ValidationResult です。
    */
   validateName(name: string): ValidationResult {
     const errors: string[] = [];
@@ -134,6 +152,12 @@ export class SubagentValidator {
     // attribution pipeline to label the main (non-subagent) conversation;
     // a subagent named `main` would collide with that sentinel and be
     // silently merged into the main bucket.
+    //
+    // 日本語
+    // 予約名を確認します。/stats は main を、
+    // サブエージェント以外のメイン会話を示す特別な値として使います。
+    // サブエージェントに main と名付けるとこの値と衝突し、
+    // メイン会話の集計へ通知なく混ざります。
     const reservedNames = [
       'self',
       'system',
@@ -149,6 +173,9 @@ export class SubagentValidator {
     }
 
     // Only warn about naming conventions for names that contain case distinctions
+    //
+    // 日本語
+    // 大文字と小文字を区別する文字が名前に含まれる場合だけ、命名規則について警告します。
     if (
       trimmedName !== trimmedName.toLowerCase() &&
       /[a-zA-Z]/.test(trimmedName)
@@ -172,8 +199,15 @@ export class SubagentValidator {
   /**
    * Validates a system prompt.
    *
+   *
+   * 日本語
+   * システムプロンプトを検証します。
    * @param prompt - The system prompt to validate
+   *
+   * 検証するシステムプロンプトです。
    * @returns ValidationResult
+   *
+   * ValidationResult です。
    */
   validateSystemPrompt(prompt: string): ValidationResult {
     const errors: string[] = [];
@@ -206,8 +240,15 @@ export class SubagentValidator {
   /**
    * Validates a list of tool names.
    *
+   *
+   * 日本語
+   * ツール名の一覧を検証します。
    * @param tools - Array of tool names to validate
+   *
+   * 検証するツール名の配列です。
    * @returns ValidationResult
+   *
+   * ValidationResult です。
    */
   validateTools(tools: string[]): ValidationResult {
     const errors: string[] = [];
@@ -252,8 +293,15 @@ export class SubagentValidator {
   /**
    * Validates a subagent model selector.
    *
+   *
+   * 日本語
+   * サブエージェントのモデル指定を検証します。
    * @param model - Model selector to validate
+   *
+   * 検証するモデル指定です。
    * @returns ValidationResult
+   *
+   * ValidationResult です。
    */
   validateModel(model: string): ValidationResult {
     const errors: string[] = [];
@@ -290,8 +338,15 @@ export class SubagentValidator {
   /**
    * Validates runtime configuration.
    *
+   *
+   * 日本語
+   * 実行時の設定を検証します。
    * @param runConfig - Partial run configuration to validate
+   *
+   * 検証する部分的な実行設定です。
    * @returns ValidationResult
+   *
+   * ValidationResult です。
    */
   validateRunConfig(runConfig: RunConfig): ValidationResult {
     const errors: string[] = [];
@@ -333,9 +388,18 @@ export class SubagentValidator {
   /**
    * Throws a SubagentError if validation fails.
    *
+   *
+   * 日本語
+   * 検証に失敗した場合に SubagentError を投げます。
    * @param config - Configuration to validate
+   *
+   * 検証する設定です。
    * @param subagentName - Name for error context
+   *
+   * エラーの文脈に使う名前です。
    * @throws SubagentError if validation fails
+   *
+   * 検証に失敗した場合は SubagentError を投げます。
    */
   validateOrThrow(config: SubagentConfig, subagentName?: string): void {
     const result = this.validateConfig(config);

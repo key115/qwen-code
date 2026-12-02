@@ -178,6 +178,7 @@ describe('useRotatingGroups', () => {
     expect(readIndex(lastFrame())).toBe(0);
 
     // One custom interval elapses well before the 4000ms default would.
+    // カスタムの表示間隔は、既定の4000ミリ秒を待つよりも早く経過します。
     await act(async () => {
       await vi.advanceTimersByTimeAsync(1000 + 100);
     });
@@ -193,6 +194,7 @@ describe('useRotatingGroups', () => {
     await waitUntilReady();
 
     // Advance one interval at a time so each tick is observed reliably.
+    // 各タイマー発火を確実に観測できるよう、1周期ずつ進めます。
     await act(async () => {
       await vi.advanceTimersByTimeAsync(ROTATING_GROUPS_INTERVAL_MS + 100);
     });
@@ -210,6 +212,8 @@ describe('useRotatingGroups', () => {
     });
     await waitUntilReady();
     // index 2 is out of range for 2 groups; the hook clamps it back via modulo.
+    // 2グループに対してインデックス2は範囲外です。
+    // フックは剰余を使って範囲内に戻します。
     expect(readIndex(lastFrame())).toBeLessThan(2);
     expect(readIndex(lastFrame())).toBe(0);
     unmount();
@@ -247,6 +251,7 @@ describe('useCrossfadeRotation', () => {
     expect(readIndex(lastFrame())).toBe(0);
 
     // Group 0 dwells 1000ms.
+    // グループ0は1000ミリ秒表示されます。
     await act(async () => {
       await vi.advanceTimersByTimeAsync(1000 + 50);
     });
@@ -254,6 +259,7 @@ describe('useCrossfadeRotation', () => {
     expect(readIndex(lastFrame())).toBe(1);
 
     // Group 1 dwells 2000ms — not enough time at 1000ms.
+    // グループ1は2000ミリ秒表示されるため、1000ミリ秒では切り替わりません。
     await act(async () => {
       await vi.advanceTimersByTimeAsync(1000);
     });
@@ -267,6 +273,7 @@ describe('useCrossfadeRotation', () => {
     expect(readIndex(lastFrame())).toBe(2);
 
     // Group 2 dwells 3000ms, then wraps to 0.
+    // グループ2は3000ミリ秒表示され、その後グループ0に戻ります。
     await act(async () => {
       await vi.advanceTimersByTimeAsync(3000 + 50);
     });
@@ -286,6 +293,8 @@ describe('useCrossfadeRotation', () => {
     expect(readIndex(lastFrame())).toBe(0);
 
     // Mismatched length → every group uses intervalMs (1000ms), not 500ms.
+    // 配列の長さが一致しない場合は、すべてのグループに intervalMs の1000ミリ秒を使用します。
+    // 500ミリ秒は使用しません。
     await act(async () => {
       await vi.advanceTimersByTimeAsync(500 + 50);
     });

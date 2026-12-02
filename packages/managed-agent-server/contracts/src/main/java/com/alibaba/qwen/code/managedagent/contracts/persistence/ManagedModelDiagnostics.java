@@ -13,7 +13,7 @@ import static com.alibaba.qwen.code.managedagent.contracts.persistence.ManagedEx
 import static com.alibaba.qwen.code.managedagent.contracts.persistence.ManagedExtensionRecords.id;
 import static com.alibaba.qwen.code.managedagent.contracts.persistence.ManagedExtensionRecords.oneOf;
 
-/** Bounded observations carried by existing native model and turn transitions. */
+/** Bounded observations carried by existing native model and turn transitions. （既存のネイティブなモデル遷移とターン遷移に付随する、サイズ制限付きの観測情報。） */
 public final class ManagedModelDiagnostics {
     public static final String MAIN_KIND = "managed-hosted-model-usage-v2";
     public static final String HOOK_KIND = "managed-hook-model-usage-v2";
@@ -223,6 +223,9 @@ public final class ManagedModelDiagnostics {
     }
 
     // Diagnostic counters include MAX_SAFE, unlike the extension-record count contract.
+    //
+    // 日本語
+    // 診断カウンターでは、拡張レコードの件数の契約と異なり MAX_SAFE 自体も含める。
     private static void count(JsonNode node, long min, long max, String field) {
         BigDecimal value = node != null && node.isNumber() && Double.isFinite(node.doubleValue())
                 ? node.decimalValue() : null;

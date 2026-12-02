@@ -21,6 +21,10 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  * executables only. It lives apart from the suites that need a real Git,
  * because those skip when the floor refuses the host's Git: a broken
  * comparison would otherwise hide its own witness.
+ *
+ * 決定12（#13753 I1）で定めた Git バージョンの下限を、スタブの実行ファイルだけで検証する。
+ * 本物の Git を必要とするテストはホストの Git が下限を満たさなければスキップするため、比較自体の
+ * 不具合を見逃さないよう、これらと別にしている。
  */
 @DisabledOnOs(value = OS.WINDOWS, disabledReason = "Child Workspaces are not supported on Windows")
 class ChildWorktreeGitVersionTest {

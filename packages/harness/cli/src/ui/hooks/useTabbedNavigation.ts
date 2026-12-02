@@ -12,40 +12,60 @@ import { useRegisterActionHandlers } from '../contexts/ActionHandlerRegistry.js'
 /**
  * Options for the useTabbedNavigation hook.
  */
+// useTabbedNavigation フックのオプション。
 export interface UseTabbedNavigationOptions {
   /** Total number of tabs */
+  // タブの総数。
   tabCount: number;
   /** Initial tab index (default: 0) */
+  // 初期タブのインデックス。
+  // 既定は 0。
   initialIndex?: number;
   /** Allow wrapping from last to first and vice versa (default: false) */
+  // 末尾から先頭、先頭から末尾への折り返しを許可するか。
+  // 既定は false。
   wrapAround?: boolean;
   /** Whether left/right arrows navigate tabs (default: true) */
+  // 左右の矢印キーでタブを移動するか。
+  // 既定は true。
   enableArrowNavigation?: boolean;
   /** Whether Tab key advances to next tab (default: true) */
+  // Tab キーで次のタブに移動するか。
+  // 既定は true。
   enableTabKey?: boolean;
   /** Callback to determine if navigation is blocked (e.g., during text input) */
+  // テキストの入力中など、タブ移動を禁止するか判定するコールバック。
   isNavigationBlocked?: () => boolean;
   /** Whether the hook is active and should respond to keyboard input */
+  // フックが有効で、キー入力に応答するかを示す。
   isActive?: boolean;
   /** Callback when the active tab changes */
+  // 選択中のタブが変わったときに呼ぶコールバック。
   onTabChange?: (index: number) => void;
 }
 
 /**
  * Result of the useTabbedNavigation hook.
  */
+// useTabbedNavigation フックが返す値。
 export interface UseTabbedNavigationResult {
   /** Current tab index */
+  // 現在のタブのインデックス。
   currentIndex: number;
   /** Set the current tab index directly */
+  // 現在のタブのインデックスを直接指定する。
   setCurrentIndex: (index: number) => void;
   /** Move to the next tab (respecting bounds) */
+  // 範囲内で次のタブへ移動する。
   goToNextTab: () => void;
   /** Move to the previous tab (respecting bounds) */
+  // 範囲内で前のタブへ移動する。
   goToPrevTab: () => void;
   /** Whether currently at first tab */
+  // 現在のタブが先頭かを示す。
   isFirstTab: boolean;
   /** Whether currently at last tab */
+  // 現在のタブが末尾かを示す。
   isLastTab: boolean;
 }
 
@@ -138,6 +158,7 @@ function tabbedNavigationReducer(
  * - Optional wrap-around navigation
  * - Navigation blocking callback (for text input scenarios)
  */
+// 主な機能
 export function useTabbedNavigation({
   tabCount,
   initialIndex = 0,
@@ -204,6 +225,9 @@ export function useTabbedNavigation({
   // Only register the Tabs context when at least one keyboard navigation
   // mode is enabled. Otherwise the Tabs context would shadow keys
   // (left/right/tab) in other active contexts without actually handling them.
+  // キーボードコンテキストの登録（第 1 段階）。
+  // 何らかのキー操作によるタブ移動が有効な場合だけ Tabs コンテキストを登録する。
+  // 無条件に登録すると、自身では処理しない左右矢印や Tab キーを他の有効なコンテキストから奪ってしまう。
   const hasKeyboardNav = enableArrowNavigation || enableTabKey;
   useRegisterKeyboardContext(
     'Tabs',
@@ -211,6 +235,7 @@ export function useTabbedNavigation({
   );
 
   // ─── Tabs Action Handlers (Phase 2, Step 2.9) ───
+  // Tabs のアクションハンドラー（第 2 段階、手順 2.9）。
   useRegisterActionHandlers(
     'Tabs',
     {

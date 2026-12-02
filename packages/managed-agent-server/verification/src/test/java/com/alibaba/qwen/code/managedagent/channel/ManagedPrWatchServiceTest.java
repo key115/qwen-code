@@ -48,6 +48,10 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
  * recording Harness that answers submit_pr_event_input the way the hosted
  * funnel commits it: one admission per derived input id, replay answered
  * from the committed input.
+ *
+ * H2 の本物のストアと記録用 Harness で、セッションを関連付けた PR-watch サービスを検証する。
+ * Harness はホスト型の共通処理のコミットに合わせ、submit_pr_event_input で導出済み入力 ID
+ * ごとに 1 回受理し、再送時にはコミット済み入力から応答する。
  */
 @SpringBootTest(properties = {
         "spring.datasource.url=jdbc:h2:mem:managed-pr-watch-service;"
@@ -67,6 +71,9 @@ class ManagedPrWatchServiceTest {
     private static final long PR = 42;
     private static final String HEAD = "a".repeat(40);
     /** Byte-for-byte the Harness gate regex (hosted-file-history-protocol.ts
+     *
+     * Harness のゲートの正規表現（hosted-file-history-protocol.ts の HOSTED_UUID）とバイト単位で同じ
+     * ものを使用する。バージョン 1～5、RFC 4122 のバリアントの UUID を表す。
      * HOSTED_UUID): a version 1-5, RFC 4122 variant UUID. */
     private static final String HOSTED_UUID_REGEX =
             "[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}";
@@ -177,6 +184,7 @@ class ManagedPrWatchServiceTest {
                     assertThat(error.getCode()).isEqualTo("session_not_found");
                 });
         // A Session of another Workspace is invisible to this channel.
+        // 別ワークスペースに属するセッションは、このチャネルからは見えない。
         String foreign = createSession(OTHER_WORKSPACE);
         assertThatThrownBy(() -> bind(foreign))
                 .isInstanceOfSatisfying(ManagedAgentException.class, error -> {
@@ -271,6 +279,7 @@ class ManagedPrWatchServiceTest {
         assertThat(admission.bindingId()).isEqualTo(binding.bindingId());
         assertThat(admission.replayed()).isFalse();
         // The Harness saw exactly the bound Session, never a caller-chosen one.
+        // Harness に届くのは関連付け済みのセッションだけで、呼び出し元が選んだセッションではない。
         assertThat(harness.calls).hasSize(1);
         assertThat(harness.calls.getFirst().sessionId()).isEqualTo(sessionId);
         Map<String, Object> body = harness.calls.getFirst().body();
@@ -279,6 +288,9 @@ class ManagedPrWatchServiceTest {
         // (hosted-harness-session.ts HOSTED_UUID), never the prw-… input id.
         // Pin the exact regex the Harness enforces so a non-UUID transport
         // token (which the recording Harness would silently accept) fails here.
+        // Harness のチャネル操作ガードは UUID 形式の operationId だけを受け付け、prw-… の入力 ID
+        // は認めない（hosted-harness-session.ts の HOSTED_UUID）。記録用 Harness だけでは UUID
+        // でないトランスポートトークンも通るため、実際の Harness と同じ正規表現で検出する。
         assertThat(String.valueOf(body.get("operationId")))
                 .matches(HOSTED_UUID_REGEX);
         assertThat(body.get("operationId")).isEqualTo(UUID.nameUUIDFromBytes(
@@ -300,6 +312,7 @@ class ManagedPrWatchServiceTest {
                     assertThat(row.get("session_id")).isEqualTo(sessionId);
                 });
         // Private-only: a pr_event input plans no channel delivery.
+        // 非公開の入力だけを扱う。pr_event 入力がチャネル配送を計画することはない。
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_delivery"
                 + " WHERE tenant_id = ? AND channel_id = ?", Long.class,
                 TENANT, channel)).isZero();
@@ -318,6 +331,7 @@ class ManagedPrWatchServiceTest {
         assertThat(again.replayed()).isTrue();
         assertThat(ledgerRows(sessionId)).hasSize(1);
         // The Harness deduped the redelivery onto the one committed input.
+        // Harness は再配送を重複排除し、すでにコミット済みの 1 件の入力に対応付けた。
         assertThat(harness.inputs).hasSize(1);
     }
 
@@ -330,11 +344,14 @@ class ManagedPrWatchServiceTest {
                 inject("ci_failure", HEAD, "the build went red")))
                 .isInstanceOf(IllegalStateException.class);
         // The Harness committed; the ledger never saw the answer.
+        // Harness のコミットは成立したが、台帳は応答を受け取っていない。
         assertThat(harness.inputs).hasSize(1);
         assertThat(ledgerRows(sessionId)).singleElement()
                 .extracting(row -> row.get("state")).isEqualTo("staged");
         // The adapter retries with a different presentation text: the replay
         // must send the pinned envelope, not the new request's.
+        // アダプターが表示用テキストを変えて再試行しても、再生で送信するのは新しい要求のエンベロープで
+        // なく、固定済みのエンベロープである。
         PrWatchAdmission replay = service.inject(TENANT, channel,
                 inject("ci_failure", HEAD, "another wording"));
         assertThat(replay.replayed()).isTrue();
@@ -400,6 +417,10 @@ class ManagedPrWatchServiceTest {
         // replay cannot answer), and the staged row is released and re-staged
         // for B — not refused as a conflict that would reserve the identity
         // for a dead binding forever.
+        // Harness の一時障害で、行はセッション A 用に準備されたが未受理である。退役してセッション B
+        // に関連付け直した後、アダプターは同一の発生を再送する。解放前に固定済みの A で再生を試みると A
+        // はクローズ済みで応答できず、未コミットと確認できる。準備行を解放して B 用に準備し直す。
+        // 競合として拒否して停止済みの関連付けに識別情報を占有させ続けることはない。
         String first = createSession(WORKSPACE);
         bind(first);
         harness.failTransientOnce = true;
@@ -412,6 +433,8 @@ class ManagedPrWatchServiceTest {
         service.retire(TENANT, channel, new PrWatchRetireRequest(OWNER, REPO, PR));
         // CLOSED is terminal: the pinned Session can never accept the input,
         // so the replay against it fails and the receipt is releasable.
+        // CLOSED は終端であり、固定されたセッションは二度と入力を受理しない。このセッションでの再生は
+        // 失敗し、受領記録を解放できる。
         jdbc.update("UPDATE ma_session SET status = 'CLOSED'"
                 + " WHERE tenant_id = ? AND session_id = ?", TENANT, first);
         String second = createSession(WORKSPACE);
@@ -433,6 +456,10 @@ class ManagedPrWatchServiceTest {
         // stays alive), the re-inject must replay against the pinned
         // Session, admit its row and return the original admission — never
         // release and re-deliver the occurrence to B as a fresh turn.
+        // Harness はセッション A に入力をコミットしたが、admit() 前に応答を失った。行は staged
+        // のままでも、A はすでにその発生を処理した。A が生存したまま退役して B に再関連付けした後、
+        // 再入力は固定済みの A で再生し、その行を受理済みにして元の受付を返す。行を解放して B
+        // に新しいターンとして再配送してはならない。
         String first = createSession(WORKSPACE);
         bind(first);
         harness.loseAnswerOnce = true;
@@ -448,6 +475,7 @@ class ManagedPrWatchServiceTest {
         PrWatchAdmission admission = service.inject(TENANT, channel,
                 inject("ci_failure", HEAD, "text"));
         // B received no input: the only commit is A's original one.
+        // B に届いた入力はなく、コミットは A の最初の 1 件だけである。
         assertThat(harness.commits).singleElement()
                 .satisfies(commit -> assertThat(commit.sessionId())
                         .isEqualTo(first));
@@ -467,6 +495,11 @@ class ManagedPrWatchServiceTest {
         // to B instead, never landing PR-watch content outside the owner's
         // grant. The Harness resolves a Session by id and would answer A, so
         // only the Workspace revalidation can refuse the replay.
+        // A 用に準備した受領記録が退役後も残り、ACTIVE のまま A がインスタンスの Workspace から離れた
+        // 場合を扱う。B に再関連付けした後の再入力では、固定済みの A が現在の Workspace に属すかを再検証
+        // する。A への再生を拒否して行を解放し、代わりに B に届け、所有者が許可されていない場所には
+        // PR-watch の内容を送らない。Harness は ID でセッションを解決して A に応答し得るため、この再生を
+        // 拒否できるのは Workspace の再検証だけである。
         String first = createSession(WORKSPACE);
         bind(first);
         harness.failTransientOnce = true;
@@ -501,6 +534,9 @@ class ManagedPrWatchServiceTest {
         // transport error: it may have committed. The row must stay pinned to
         // A (retryable), never released and re-delivered to B. Once the replay
         // can answer, A's original admission is returned.
+        // 固定済みセッションへの再生が結果不明の通信エラーで失敗した場合、すでにコミットした可能性が
+        // ある。行は再試行可能なまま A に固定し、解放して B に再配送しない。再生が応答できるようになれ
+        // ば、A の最初の受付結果を返す。
         String first = createSession(WORKSPACE);
         bind(first);
         harness.failTransientOnce = true;
@@ -542,6 +578,8 @@ class ManagedPrWatchServiceTest {
                         error -> assertThat(error.getStatus()).isEqualTo(400));
         // A refusal verdict proves non-commit: the staged receipt is released,
         // not orphaned for a binding the adapter will poison and unsubscribe.
+        // 拒否の判定は未コミットを証明する。アダプターが無効とみなして購読解除する関連付けに準備済みの
+        // 受領記録を残さず、解放する。
         String inputId = PrWatchOperations.prWatchInputId(TENANT, channel,
                 OWNER, REPO, PR, "ci_failure", HEAD, 1);
         assertThat(injections.find(TENANT, inputId)).isEmpty();
@@ -554,6 +592,9 @@ class ManagedPrWatchServiceTest {
         // to this Session between submit and admit: admit() matches no staged
         // row, but the re-read shows the same-Session admission — return it,
         // not a false 409.
+        // 送信から admit の間に別の同一発生の入力がこのセッションの行を受理済みにした場合、admit()
+        // に一致する準備行はない。再読して同じセッションへの受付を確認できるので、不正な 409
+        // を返さずその結果を返す。
         String sessionId = createSession(WORKSPACE);
         bind(sessionId);
         final boolean[] swallowOnce = {true};
@@ -607,6 +648,8 @@ class ManagedPrWatchServiceTest {
                 OWNER, REPO, PR, "ci_failure", HEAD, 1);
         // Ingress only ever stages: admission is recorded by admit() after
         // the Harness commits, never claimed by the candidate itself.
+        // 受信経路は準備だけを行う。受理を記録するのは Harness のコミット後の admit() で、候補自身が受理
+        // 済みと申告することはない。
         PrWatchInjection candidate = new PrWatchInjection(TENANT, inputId,
                 channel, binding.bindingId(), sessionId, OWNER, REPO, PR,
                 "ci_failure", HEAD, 1, "checks: build / test", "text",
@@ -630,6 +673,8 @@ class ManagedPrWatchServiceTest {
         // A concurrent rebind must not let admit() flip another Session's
         // row: the identity predicate matches no staged row, so the result
         // is null and the row keeps its owner.
+        // 並行した再関連付けで admit() が別セッションの行を切り替えてはならない。同一性条件が準備行に
+        // 一致しなければ結果は null で、行は元の所有者を維持する。
         assertThat(injections.admit(TENANT, inputId, "session-other")).isNull();
         assertThat(injections.find(TENANT, inputId)).get()
                 .extracting(PrWatchInjection::state).isEqualTo("staged");
@@ -662,12 +707,15 @@ class ManagedPrWatchServiceTest {
                 inject("merge_conflict", HEAD, 1, "dirty"));
         // dirty -> clean -> dirty on the SAME head: a legitimate recurrence
         // is a new episode and must not dedupe into the first admission.
+        // 同じ HEAD で dirty、clean、再び dirty と遷移した場合、正当な再発は新たなエピソードである。
+        // 最初の受付と重複排除してはならない。
         PrWatchAdmission recurrence = service.inject(TENANT, channel,
                 inject("merge_conflict", HEAD, 2, "dirty again"));
         assertThat(recurrence.inputId()).isNotEqualTo(first.inputId());
         assertThat(recurrence.replayed()).isFalse();
         assertThat(ledgerRows(sessionId)).hasSize(2);
         // A redelivery of the SAME occurrence still replays its admission.
+        // 同じ発生そのものを再配送した場合は、引き続き元の受付を再生する。
         assertThat(service.inject(TENANT, channel,
                 inject("merge_conflict", HEAD, 2, "dirty again")).replayed())
                 .isTrue();
@@ -694,11 +742,14 @@ class ManagedPrWatchServiceTest {
     @Test
     void ownershipMoveRefusedWhilePrWatchBindingsRetained() {
         String sessionId = createSession(WORKSPACE);
-        bind(sessionId); // a PR-watch binding, zero channel route bindings
+        bind(sessionId); // a PR-watch binding, zero channel route bindings（PR-watch のバインディングが 1 件あり、チャネルルートのバインディングは 0 件である。）
         // Re-registering the same channel into another Workspace must be
         // refused: the retained PR-watch binding still names a Session of the
         // old Workspace. Counting only ma_channel_binding would let the move
         // through and inject into a Session the new owner's grant never covered.
+        // 同じチャネルを別の Workspace に再登録することは拒否する。保持済みの PR-watch バインディングが
+        // 元の Workspace のセッションを示すためである。ma_channel_binding だけを数えると移動を認め、
+        // 新しい所有者の許可範囲外のセッションに入力を送ってしまう。
         assertThatThrownBy(() -> channels.register(TENANT, channel,
                 new RegisterChannelRequest("github", "bot-account", 2, ACTOR,
                         OTHER_WORKSPACE, ".",
@@ -779,6 +830,9 @@ class ManagedPrWatchServiceTest {
         // The pre-check saw zero bindings: the refusal came from the
         // UPDATE's own PR-watch count, not from the earlier SELECT. The
         // stored connection keeps its owner and the raced-in binding stays.
+        // 事前検査ではバインディングが 0 件だったため、拒否したのは先の SELECT ではなく UPDATE
+        // 自身が数えた PR-watch の件数である。保存済み接続は所有者を維持し、途中で追加された
+        // バインディングも残る。
         assertThat(preCheck.get()).isZero();
         assertThat(instances.findInstance(TENANT, channel)).get()
                 .extracting(JdbcChannelInstanceStore.ChannelInstance::actorId)
@@ -795,12 +849,15 @@ class ManagedPrWatchServiceTest {
                 + " WHERE tenant_id = ? AND session_id = ?", TENANT, sessionId);
         // inject re-validates the bound Session's Workspace/liveness and fails
         // closed instead of starting a turn in a Session that is gone.
+        // inject は関連付け済みセッションの Workspace と生存状態を再検証し、なくなったセッションでターン
+        // を開始せず拒否する。
         assertThatThrownBy(() -> service.inject(TENANT, channel,
                 inject("ci_failure", HEAD, "text")))
                 .isInstanceOfSatisfying(ManagedAgentException.class,
                         error -> assertThat(error.getCode())
                                 .isEqualTo("session_not_found"));
         // The dead binding is lazily retired so the PR can be rebound.
+        // 無効になった関連付けを必要時に退役させ、PR を再び関連付けられるようにする。
         assertThat(bindings.findBinding(TENANT, channel, OWNER, REPO, PR))
                 .isEmpty();
         String fresh = createSession(WORKSPACE);
@@ -817,6 +874,9 @@ class ManagedPrWatchServiceTest {
         // inject fails closed with the liveness refusal, and the lazy-retire
         // fires on session_not_active too, so the PR can be rebound instead
         // of being blocked by the dead binding forever.
+        // CLOSED は終端で、そのセッションは二度と入力を受け付けない。inject は生存条件によって拒否し、
+        // session_not_active でも必要時の退役を行う。停止済みの関連付けが永久に PR の再関連付けを妨げる
+        // ことを防ぐ。
         assertThatThrownBy(() -> service.inject(TENANT, channel,
                 inject("ci_failure", HEAD, "text")))
                 .isInstanceOfSatisfying(ManagedAgentException.class, error -> {
@@ -852,6 +912,7 @@ class ManagedPrWatchServiceTest {
         bind(sessionId);
         // Defence in depth beside the @Size wire bound: the service itself
         // refuses evidence past the contract's character cap.
+        // 通信時の @Size 上限に加え、サービス本体でも契約の文字数上限を超えた証拠を拒否する。
         assertThatThrownBy(() -> service.inject(TENANT, channel,
                 new PrWatchInjectRequest(OWNER, REPO, PR, "ci_failure", HEAD,
                         1, "x".repeat(4_001), "text")))
@@ -893,9 +954,13 @@ class ManagedPrWatchServiceTest {
         final List<Call> calls = new ArrayList<>();
         /** Committed inputs keyed by Session + input id: each Session has
          * its own journal, so the same input id committed into two Sessions
+         *
+         * コミット済みの入力はセッションと入力 ID の組で識別する。セッションごとに独立したジャーナルを
+         * 持つため、同じ入力 ID を 2 つのセッションにコミットすれば、ホスト型の共通処理が記録するとおり
+         * 2 コミットとなる。
          * is two commits, exactly as the hosted funnel records them. */
         final Map<String, Map<String, Object>> inputs = new LinkedHashMap<>();
-        /** First-time commits, each naming the Session that received it. */
+        /** First-time commits, each naming the Session that received it. （各入力の初回コミットと、それを受け取ったセッション。） */
         final List<Call> commits = new ArrayList<>();
         boolean loseAnswerOnce;
         boolean failTransientOnce;
@@ -952,6 +1017,8 @@ class ManagedPrWatchServiceTest {
             // A non-ACTIVE Session can never accept an input again, as the
             // hosted funnel refuses it: a replay against a dead binding
             // fails instead of answering.
+            // ACTIVE でなくなったセッションは、ホスト型の共通処理で拒否されるため再び入力を受理できない。
+            // 無効な関連付けに再生しても、応答することなく失敗する。
             SessionRecord session = sessions.findSession(tenantId, sessionId)
                     .orElse(null);
             if (session == null || !"ACTIVE".equals(session.status())) {

@@ -634,6 +634,7 @@ describe('mcp_reload', () => {
     disk.next = {
       keep: { command: 'a' },
       // A different `scope` alone is not a change.
+      // `scope` の違いだけなら変更とはみなさない。
       edit: { url: 'https://new', scope: 'project' },
       fresh: { command: 'c' },
     };

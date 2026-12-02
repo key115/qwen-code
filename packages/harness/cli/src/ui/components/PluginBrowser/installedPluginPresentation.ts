@@ -20,6 +20,8 @@ import {
 } from './unifiedTypes.js';
 
 /** Complete display data for an installed row. Product rules are resolved before rendering. */
+// インストール済みの行の描画に必要なデータ一式。
+// 製品ごとの規則は描画前に適用する。
 export interface InstalledPluginPresentation {
   groupLabel: string;
   groupOrder: number;

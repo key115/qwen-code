@@ -42,6 +42,9 @@ import static org.mockito.Mockito.when;
  * The startup send probe tells a broker that cannot accept writes apart
  * from a topic whose message type is wrong. Only the second is a
  * deployment misconfiguration, so only it may name the mqadmin remedy.
+ *
+ * 起動時の送信プローブは、書き込みを受け付けられないブローカーと、メッセージ種別を誤ったトピック
+ * を区別する。デプロイ設定の誤りは後者だけなので、mqadmin による対処を示すのも後者に限る。
  */
 public class RocketMqEventClientsTest {
     private static final String TOPIC = "qwen-managed-events";
@@ -59,6 +62,7 @@ public class RocketMqEventClientsTest {
         when(producerBuilder.build()).thenReturn(producer);
         when(provider.newProducerBuilder()).thenReturn(producerBuilder);
         // Messages are plain values: build them for real.
+        // メッセージは単純な値なので、テストでも実際に構築する。
         ClientServiceProvider real = ClientServiceProvider.loadService();
         when(provider.newMessageBuilder()).thenAnswer(
                 invocation -> real.newMessageBuilder());
@@ -78,6 +82,8 @@ public class RocketMqEventClientsTest {
 
     // #15892: the broker's disk filled on the runner, so it answered the
     // probe with 50001 and refused the write. The topic was already LITE.
+    // #15892。ランナー上でブローカーのディスクが満杯となり、プローブに 50001 を返して書き込みを拒否
+    // した。トピックはすでに LITE だった。
     @Test
     public void aBrokerThatCannotWriteNamesItselfNotTheTopicType()
             throws Exception {
@@ -112,6 +118,10 @@ public class RocketMqEventClientsTest {
     // persist. The client reports it as ProxyTimeoutException, a sibling of
     // InternalErrorException rather than a subclass, so the arm has to name
     // both or the stopped-store case keeps the topic remedy.
+    // マスターまたはスレーブのストアがプローブの書き込みでタイムアウトするのはディスク満杯と同じ種類の
+    // 失敗で、ブローカーは応答したが永続化できなかった。クライアントが返す ProxyTimeoutException は
+    // InternalErrorException のサブクラスでなく同列の型なので、分岐は両方を指定する必要がある。
+    // 片方だけだとストア停止時にもトピック設定の対処を提示してしまう。
     @Test
     public void aPersistenceTimeoutNamesTheBrokerNotTheTopicType()
             throws Exception {
@@ -138,6 +148,10 @@ public class RocketMqEventClientsTest {
     // each is its own ClientException sibling. The sharpest is 42901: the
     // probe writes into a lite topic that already exists, so "create it as a
     // LITE topic" is a no-op remedy for an exhausted quota.
+    // スロットリング、LiteTopic のクォータ、ACL による拒否でも、トピックの型は正しくブローカーが
+    // 書き込みを拒否したという点は共通である。各例外は ClientException の別々のサブタイプである。
+    // 特に 42901 では既存の LiteTopic に書き込んでおり、クォータ超過に対して LITE トピックの作成を勧め
+    // ても何も解決しない。
     @Test
     public void throttlingQuotaAndAclRefusalsNameTheBrokersLimits()
             throws Exception {
@@ -171,6 +185,9 @@ public class RocketMqEventClientsTest {
     // 50400 PROXY_TIMEOUT is the proxy failing to get an answer from the
     // broker, so the message must not claim the broker is reachable, and the
     // hint has to name the proxy-to-broker path rather than only the store.
+    // 50400 PROXY_TIMEOUT はプロキシがブローカーから応答を得られなかった状態である。
+    // ブローカーに到達できたとメッセージに記さず、ヒントではストアだけでなくプロキシからブローカーまで
+    // の経路を示す必要がある。
     @Test
     public void aProxyTimeoutDoesNotClaimTheBrokerIsReachable()
             throws Exception {
@@ -196,6 +213,8 @@ public class RocketMqEventClientsTest {
     // A NORMAL topic refuses the LITE message with 40014, which the client
     // maps to BadRequestException. That one really is a misconfiguration
     // and keeps the fail-fast remedy.
+    // NORMAL トピックは LITE メッセージを 40014 で拒否し、クライアントでは BadRequestException
+    // に対応する。これは実際の設定誤りなので、直ちに停止して設定の修正を促す。
     @Test
     public void aTopicTypeConflictStillNamesTheMqadminRemedy()
             throws Exception {
@@ -222,6 +241,10 @@ public class RocketMqEventClientsTest {
     // selection depends on. Drive the real StatusChecker so a client upgrade
     // that remapped a type conflict onto InternalErrorException fails here,
     // at unit speed, instead of only at the real-broker gate.
+    // 上の 2 つの分岐テストは例外を直接作るので、プローブ側の分岐選択は検証できるが、選択の前提となる
+    // クライアントのコードと型の対応は検証できない。実際の StatusChecker を使い、クライアント更新で型
+    // の競合が InternalErrorException に割り当てられた場合、実ブローカーによる検証まで待たず、
+    // この単体テストで検出する。
     @Test
     public void theClientKeepsTypeConflictsAndWriteRefusalsOnDistinctTypes() {
         RpcFuture<?, ?> future = mock(RpcFuture.class);

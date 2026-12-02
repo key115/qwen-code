@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 // Ported from upstream #4943, #4955, #4976, #5091 and #5129.
+// 上流の #4943、#4955、#4976、#5091、#5129 から移植した。
 //! Keep the user's key window while a background target opens a menu.
 //!
 //! When an app that is not active opens a menu (a popup button, a `<select>`,
@@ -40,6 +41,17 @@
 //! menu is open, that it lost key focus, and AppKit ends menu tracking on that
 //! notice. So the guard also taps each guarded target and drops the notices
 //! whose thief is the driver itself; the menu stays open through the lookup.
+//!
+//! バックグラウンドの対象アプリがメニューを開いている間も、ユーザーのウィンドウをキーウィンドウに保つ。
+//!
+//! メニューを開くと、WindowServer はメニューのウィンドウグループを前面に
+//! 移すため、対象アプリの親ウィンドウがユーザーのウィンドウを覆うことがある。
+//! ガードはメニューが表示された後に親ウィンドウの重なり順を
+//! 戻すので、常に途切れず見えることまでは保証しない。
+//! メニューの表示時と操作の終了時に、対象ウィンドウがユーザーの最前面ウィンドウより手前に
+//! あれば、最前面アプリに対して、現在フォーカスのあるウィンドウを手前に戻すよう求める。
+//! 実際に表示されているウィンドウを確認し、直近のユーザーによる機器操作には干渉しない。
+//! キーウィンドウは変わらず、対象のメニューも開いたままになる。
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -57,19 +69,30 @@ const LOOKUP_WINDOW: Duration = Duration::from_millis(500);
 /// How long a target stays guarded after the action that armed it ends.
 /// AppKit opens a pressed popup's menu from a delayed perform that runs just
 /// after the accessibility call returns.
+///
+/// 保護を開始した操作が終了してからも、対象を保護し続ける時間。
+/// AppKit は、押されたポップアップのメニューを、
+/// アクセシビリティ API の呼び出しから戻った直後に遅延実行で開く。
 const TAIL: Duration = Duration::from_secs(3);
 /// Older ids tried after the newest one when another app stole in between.
 const ID_SLACK: i32 = 3;
 /// Longest wait for the thief's menu window before releasing the theft.
 const MENU_WAIT: Duration = Duration::from_millis(150);
 /// CGWindowLevel of popup menus (`kCGPopUpMenuWindowLevel`).
+///
+/// ポップアップメニューの CGWindowLevel（`kCGPopUpMenuWindowLevel`）。
 const POPUP_MENU_LAYER: i32 = 101;
 
 /// Whether a normal-level window of `target` sits above the frontmost
 /// normal-level window of `front` in the on-screen order.
+///
+/// 画面上の重なり順で、通常レベルの `target` のウィンドウが、
+/// `front` の通常レベルの最前面ウィンドウよりも手前にあるかどうか。
 fn target_above_front(target: i32, front: i32) -> bool {
     // Every layer, without the Space queries of `visible_windows`: this runs
     // while the raise is on screen, so it has to be quick.
+    // 全レイヤーを対象とし、`visible_windows` が行う操作スペースの照会は省く。
+    // ウィンドウが前に出て見えている間に実行するため、迅速に判定する必要がある。
     let windows = crate::windows::visible_windows_any_layer();
     target_above_front_in(&windows, target, front)
 }
@@ -91,12 +114,17 @@ fn target_above_front_in(windows: &[crate::windows::WindowInfo], target: i32, fr
 
 /// Ask `front` to raise its current focused window if `target` was
 /// lifted over it (see [`restore_front_if_raised`]).
+///
+/// `target` が `front` より手前に上がった場合に、`front` に対して、現在フォーカスの
+/// あるウィンドウを手前に戻すよう求める（`restore_front_if_raised` を参照）。
 pub fn restore_order_now(target: i32, front: i32) -> bool {
     raise_front_window_if_covered(target, front) == Some(crate::ax::bindings::kAXErrorSuccess)
 }
 
 /// Whether a normal-level window of `target` sits above `front`'s frontmost
 /// normal-level window.
+///
+/// `target` の通常レベルのウィンドウが、`front` の通常レベルの最前面ウィンドウより手前にあるかどうか。
 pub fn target_window_above_front(target: i32, front: i32) -> bool {
     target_above_front(target, front)
 }
@@ -169,6 +197,12 @@ fn raise_front_window_if_covered(target: i32, front: i32) -> Option<crate::ax::b
 /// activated itself (`activateIgnoringOtherApps:`) in answer to the action,
 /// such as Chrome focusing its omnibox on cmd+L or GnuCash opening a register
 /// on a double-click. No client can stop an app from activating itself.
+///
+/// WindowServer 上で最前面のプロセスがバックグラウンド操作の対象かを確認する。
+/// そうであれば、対象アプリが操作に反応して自らアクティブになった（`activateIgnoringOtherApps:`）。
+/// たとえば Chrome では cmd+L でアドレスバーにフォーカスが
+/// 移り、GnuCash ではダブルクリックで取引記録簿が開く。
+/// クライアントからアプリ自身のアクティブ化を止めることはできない。
 fn target_self_activated(front_process: Option<i32>, target: i32, front: i32) -> bool {
     target != front && front_process == Some(target)
 }
@@ -189,6 +223,8 @@ fn revert_self_activation(target: i32, front: i32) -> bool {
     }
     // The user may have switched to the target themselves (a click on its
     // window, or Cmd-Tab). Leave that alone.
+    // ウィンドウのクリックや Cmd-Tab によって、ユーザー自身が対象に切り替えた可能性がある。
+    // その場合はフォーカスを戻さない。
     if user_switched_recently() {
         return false;
     }
@@ -223,6 +259,9 @@ fn revert_self_activation(target: i32, front: i32) -> bool {
 
 /// A hardware mouse-down or modifier change within this long before an
 /// activation means the user may have caused it.
+///
+/// アクティブ化の直前、この時間内に実機のマウスボタンが押されたり修飾キーの
+/// 状態が変わったりしていたら、ユーザー自身の操作でアクティブ化した可能性がある。
 const USER_SWITCH_WINDOW_S: f64 = 1.0;
 
 #[link(name = "ApplicationServices", kind = "framework")]
@@ -232,6 +271,9 @@ extern "C" {
 
 /// Whether the user pressed a mouse button or a modifier key on the real
 /// hardware just now. Events the driver posts to a pid do not count.
+///
+/// ユーザーが実際のマウスのボタンやキーボードの修飾キーを押した直後かどうか。
+/// ドライバーが PID を指定して送ったイベントは数えない。
 pub(crate) fn user_switched_recently() -> bool {
     const HID_SYSTEM_STATE: i32 = 1;
     const LEFT_MOUSE_DOWN: u32 = 1;
@@ -248,25 +290,40 @@ pub(crate) fn user_switched_recently() -> bool {
 /// How long the order stays watched after a guarded action ends. A target
 /// can raise a window a moment after the call that caused it returns (a
 /// banner, a sheet, or a menu that a renderer process opens later).
+///
+/// 保護対象の操作が終了してから、ウィンドウの重なり順を監視し続ける時間。
+/// 原因となった呼び出しから戻った少し後に、対象のウィンドウが前面に出ることがある。
+/// バナーやシート、レンダラープロセスが後から開くメニューなどが該当する。
 const ORDER_WATCH: Duration = Duration::from_millis(2500);
 const ORDER_POLL: Duration = Duration::from_millis(20);
 const MAX_RESTORES_PER_WATCH: u32 = 3;
 
 /// One target's watch after a guarded action.
+///
+/// 保護対象の操作が終わった後に行う、対象一つ分の監視。
 #[derive(Clone, Copy)]
 struct Watch {
     until: Instant,
     front: i32,
     /// Also restore the window order (off when the user had put the target
     /// above their window before the action).
+    ///
+    /// ウィンドウの重なり順も戻すかどうか。
+    /// 操作前にユーザー自身が対象を自分のウィンドウより手前に置いていた場合は無効にする。
     order: bool,
     /// [`crate::window_change_detector::intentional_epoch`] when armed.
+    ///
+    /// 監視を開始した時点の `crate::window_change_detector::intentional_epoch`。
     epoch: u64,
 }
 
 /// Keep restoring the user's window above `target`, and undoing the target's
 /// self-activation, for a short while after the action. One watcher per
 /// target; a later action extends it.
+///
+/// 操作が終わってからもしばらくの間、ユーザーのウィンドウを `target`
+/// より手前に戻し、対象が自らアクティブになった場合は元に戻す。
+/// 監視は対象ごとに一つで、後続の操作があればその期間を延長する。
 fn watch_order_after_action(target: i32, front: i32, order: bool, epoch: u64) {
     static WATCHING: OnceLock<Mutex<HashMap<i32, Watch>>> = OnceLock::new();
     let watching = WATCHING.get_or_init(|| Mutex::new(HashMap::new()));
@@ -292,6 +349,8 @@ fn watch_order_after_action(target: i32, front: i32, order: bool, epoch: u64) {
             // Some apps re-raise right after each restore (a Chromium popup
             // that stays open); cap the restores so the user's app is not
             // re-activated in a loop.
+            // 復元のたびにすぐ前面に戻ってくるアプリもある（開いたままの Chromium のポップアップなど）。
+            // ユーザーのアプリを繰り返しアクティブ化し続けないよう、復元回数に上限を設ける。
             let mut restores = 0;
             let mut reverts = 0;
             loop {
@@ -304,6 +363,8 @@ fn watch_order_after_action(target: i32, front: i32, order: bool, epoch: u64) {
                 let Some(current) = current else { return };
                 // An activation the driver asked for since (bring_to_front,
                 // foreground delivery) is not reverted.
+                // それ以降にドライバー自身が要求したアクティブ化
+                // （bring_to_front やフォアグラウンドでの操作）は元に戻さない。
                 if reverts < MAX_RESTORES_PER_WATCH
                     && current.epoch == crate::window_change_detector::intentional_epoch()
                     && revert_self_activation(target, current.front)
@@ -337,10 +398,14 @@ fn watch_order_after_action(target: i32, front: i32, order: bool, epoch: u64) {
 }
 
 /// Wait until `pid` shows a menu-level window, or `budget` runs out.
+///
+/// `pid` がメニューレベルのウィンドウを表示するか、待ち時間 `budget` を使い切るまで待つ。
 fn wait_for_menu_window(pid: i32, budget: Duration) {
     let deadline = Instant::now() + budget;
     while Instant::now() < deadline {
         // `visible_windows` lists layer 0 only; a menu is at layer 101.
+        // `visible_windows` が列挙するのはレイヤー 0 だけ。
+        // メニューはレイヤー 101 にある。
         if crate::windows::all_windows_any_layer()
             .iter()
             .any(|w| w.pid == pid && w.layer >= POPUP_MENU_LAYER && w.is_on_screen)
@@ -369,16 +434,24 @@ extern "C" {
 }
 
 /// What the guard did, for tool results and tests.
+///
+/// ツールの結果やテストに使う、ガードの処理結果。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Stats {
     /// Thefts by a guarded target that were released.
+    ///
+    /// 保護対象のアプリが奪ったキーフォーカスを解放できた件数。
     pub released: u64,
     /// Thefts by a guarded target that could not be released.
+    ///
+    /// 保護対象のアプリが奪ったキーフォーカスを解放できなかった件数。
     pub missed: u64,
 }
 
 struct Tap {
     /// The process the tap sits on.
+    ///
+    /// イベントタップを設置しているプロセス。
     pid: i32,
     _lease: crate::input::app_focus::FocusLease,
 }
@@ -391,6 +464,9 @@ struct State {
     target_taps: HashMap<i32, Tap>,
     /// Guarded pid -> (live leases, end of the tail after the last lease,
     /// intentional-activation epoch when last armed).
+    ///
+    /// 保護対象の PID を、有効なリース数、最後のリースの終了後に続く保護期間の期限、
+    /// 最後に保護を開始したときの意図的なアクティブ化の世代番号の組に対応付ける。
     guarded: HashMap<i32, (usize, Instant, u64)>,
     /// End of the window in which target taps drop the driver's own theft
     /// notice (see [`release_target_theft`]).
@@ -414,6 +490,8 @@ static RESTORED: AtomicU64 = AtomicU64::new(0);
 static REVERTED: AtomicU64 = AtomicU64::new(0);
 
 /// Counters since the daemon started.
+///
+/// デーモンの起動時点からの累計。
 pub fn stats() -> Stats {
     Stats {
         released: RELEASED.load(Ordering::Relaxed),
@@ -423,15 +501,24 @@ pub fn stats() -> Stats {
 
 /// While alive, key-focus thefts by the guarded pid are handed back to the
 /// user's frontmost app. Dropping it starts a short tail (see [`TAIL`]).
+///
+/// このリースが有効な間に、保護対象の PID がキーフォーカスを奪った場合は、ユーザーの最前面アプリに戻す。
+/// リースを破棄すると、短い延長保護期間が始まる（`TAIL` 参照）。
 pub struct Lease {
     pid: i32,
     front: i32,
     /// A target window already sat above the user's window when the action
     /// started (the user arranged it so); then nothing is restored.
+    ///
+    /// 操作を開始した時点で、ユーザーの配置により対象ウィンドウが既に
+    /// ユーザーのウィンドウより手前にあった場合は、何も復元しない。
     above_before: bool,
     /// [`crate::window_change_detector::intentional_epoch`] when armed. If
     /// the driver activated an app itself since, the target's activation is
     /// not reverted.
+    ///
+    /// 保護を開始した時点の `crate::window_change_detector::intentional_epoch`。
+    /// その後にドライバー自身がアプリをアクティブにしていれば、対象のアクティブ化を元に戻さない。
     epoch: u64,
 }
 
@@ -462,6 +549,11 @@ fn release_guard(pid: i32) {
 /// background. Returns `None` (no guard) when the target is the frontmost app,
 /// when there is no other frontmost app, or when the SPIs or the event tap are
 /// unavailable; the action then runs exactly as before.
+///
+/// ドライバーが `target_pid` をバックグラウンドで操作している間、ユーザーのキーフォーカスを保つ。
+/// 対象が既に最前面のアプリである場合、ほかに最前面アプリがない場合、
+/// または SPI やイベントタップが利用できない場合は、ガードを用意せず `None` を返す。
+/// このとき操作は従来どおり実行する。
 pub fn protect(target_pid: i32) -> Option<Lease> {
     let own = std::process::id() as i32;
     if !skylight::key_focus_theft_available() {
@@ -478,6 +570,7 @@ pub fn protect(target_pid: i32) -> Option<Lease> {
     }
     // Register first, so an idle teardown cannot remove the tap right after
     // ensure_tap.
+    // アイドル時の後片付けで ensure_tap の直後にタップが削除されないように、先に登録を済ませる。
     {
         let mut st = lock();
         let epoch = crate::window_change_detector::intentional_epoch();
@@ -494,9 +587,15 @@ pub fn protect(target_pid: i32) -> Option<Lease> {
     // Do not touch key focus here. This runs before every background action
     // while the user may be typing, and any key event that reaches
     // WindowServer while focus is away from their app is lost.
+    // ここではキーフォーカスに触れない。
+    // バックグラウンド操作のたびに、その開始前に実行する処理であり、ユーザーは入力中かもしれない。
+    // ユーザーのアプリからフォーカスが外れている間に WindowServer に届いたキーイベントは失われる。
     if !ensure_tap(front) {
         // No action ran: roll back registration without the Lease's focus
         // restoration, whose hardware-state query can block in SkyLight.
+        // 操作は実行されていないため登録を取り消す。
+        // Lease によるフォーカスの復元は行わない。
+        // 機器の状態を照会する際に SkyLight 内でブロックすることがあるため。
         release_guard(target_pid);
         return None;
     }
@@ -529,6 +628,8 @@ fn is_guarded(pid: i32) -> bool {
 }
 
 /// Pure part of [`is_guarded`], for tests.
+///
+/// `is_guarded` のうち、副作用を伴わずテストできる部分。
 fn guard_applies(leases: usize, until: Instant, armed: u64, now: Instant, epoch: u64) -> bool {
     armed == epoch && (leases > 0 || now < until)
 }
@@ -556,6 +657,9 @@ fn release_newest_theft_below(own: i32, mut release: impl FnMut(i32) -> i32) -> 
 }
 
 /// What the tap does with one focus notice. Pure, for tests.
+///
+/// フォーカス通知 1 件に対してイベントタップがどの処理を行うかを表す。
+/// テスト用の副作用のない判定。
 #[derive(Debug, PartialEq, Eq)]
 enum NoticeAction {
     Pass,
@@ -762,6 +866,9 @@ pub(crate) fn observe_event(pid: i32, event_type: u32, event: *mut c_void) -> *m
 
 /// Remove the tap once nothing has been guarded for a while, so the driver
 /// does not keep a tap on the user's app between tasks.
+///
+/// しばらく保護対象がない場合はタップを削除し、タスクとタスクの
+/// 間にドライバーがユーザーのアプリにタップを残さないようにする。
 fn schedule_idle_teardown() {
     let _ = std::thread::Builder::new()
         .name("cua-key-focus-guard-idle".into())
@@ -857,27 +964,35 @@ mod tests {
     #[test]
     fn only_the_targets_own_activation_is_reverted() {
         // The target is WindowServer's front process: it activated itself.
+        // WindowServer の最前面プロセスが対象アプリなので、対象が自らアクティブになった。
         assert!(super::target_self_activated(Some(7), 7, OWN));
         // The user's app is still in front, or a third app took it (not ours
         // to undo), or nothing is known.
+        // ユーザーのアプリが引き続き前面にあるか、別のアプリが前面に出たか、状態が不明。
+        // 別のアプリのアクティブ化はここで戻す対象ではない。
         assert!(!super::target_self_activated(Some(OWN), 7, OWN));
         assert!(!super::target_self_activated(Some(9), 7, OWN));
         assert!(!super::target_self_activated(None, 7, OWN));
         // A target that is the user's app is never reverted.
+        // 対象がユーザーのアプリであれば、アクティブ化を取り消すことはない。
         assert!(!super::target_self_activated(Some(7), 7, 7));
     }
 
     #[test]
     fn a_target_window_above_the_users_window_is_detected() {
         // z_index: higher is closer to the front.
+        // z_index は値が大きいほど手前にある。
         let raised = [win(7, 0, 3), win(42, 0, 5), win(7, 0, 4)];
         assert!(target_above_front_in(&raised, 42, 7));
         let below = [win(7, 0, 5), win(42, 0, 3)];
         assert!(!target_above_front_in(&below, 42, 7));
         // A menu-level window does not count; only normal windows are raised.
+        // メニューレベルのウィンドウは数えない。
+        // 手前に戻す対象は通常のウィンドウだけ。
         let menu_only = [win(7, 0, 4), win(42, 101, 9), win(42, 0, 2)];
         assert!(!target_above_front_in(&menu_only, 42, 7));
         // Without a window of either app there is nothing to restore.
+        // どちらかのアプリのウィンドウがなければ、復元するものがない。
         assert!(!target_above_front_in(&[win(42, 0, 9)], 42, 7));
     }
 
@@ -888,8 +1003,10 @@ mod tests {
     fn the_target_tap_drops_only_the_drivers_own_theft_notice() {
         assert!(is_own_theft_notice(21, 0x4000, OWN as i64, OWN));
         // Another app taking key focus still closes the menu, as it should.
+        // 別のアプリにキーフォーカスが移ったときは、通常どおりメニューが閉じる。
         assert!(!is_own_theft_notice(21, 0x4000, 42, OWN));
         // Other notices and event types pass.
+        // それ以外の通知や種類のイベントはそのまま通す。
         assert!(!is_own_theft_notice(21, 0x2000, OWN as i64, OWN));
         assert!(!is_own_theft_notice(10, 0x4000, OWN as i64, OWN));
     }
@@ -899,13 +1016,17 @@ mod tests {
         let now = Instant::now();
         let later = now + Duration::from_secs(3);
         // Live lease or tail, same epoch: guarded.
+        // リースが有効か延長保護期間中で、世代が同じなら、保護の対象。
         assert!(guard_applies(1, now, 5, now, 5));
         assert!(guard_applies(0, later, 5, now, 5));
         // The driver activated an app since (bring_to_front in the tail):
         // the target's key-focus change is that activation, not a menu.
+        // 保護の開始後にドライバーがアプリをアクティブにした（延長保護期間中の bring_to_front）。
+        // 対象のキーフォーカスの変化はこのアクティブ化によるもので、メニューが原因ではない。
         assert!(!guard_applies(0, later, 5, now, 6));
         assert!(!guard_applies(1, later, 5, now, 6));
         // Tail over.
+        // 延長保護期間が終了した。
         assert!(!guard_applies(0, now, 5, later, 5));
     }
 
@@ -920,21 +1041,25 @@ mod tests {
     #[test]
     fn other_apps_and_other_notices_pass_through() {
         // An app the driver is not acting on keeps normal macOS behaviour.
+        // ドライバーが操作していないアプリは macOS 標準の挙動を保つ。
         assert_eq!(
             classify_notice(21, 0x4000, 7, OWN, |pid| pid == 42),
             NoticeAction::Pass
         );
         // "Key focus returned" and other subtypes are never touched.
+        // 「キーフォーカスが戻った」という通知や、それ以外のサブタイプには手を加えない。
         assert_eq!(
             classify_notice(21, 0x8000, 42, OWN, |_| true),
             NoticeAction::Pass
         );
         // Other event types are never touched.
+        // ほかの種類のイベントにも手を加えない。
         assert_eq!(
             classify_notice(13, 0x4000, 42, OWN, |_| true),
             NoticeAction::Pass
         );
         // A malformed pid passes.
+        // 不正な形式の PID もそのまま通す。
         assert_eq!(
             classify_notice(21, 0x4000, i64::MAX, OWN, |_| true),
             NoticeAction::Pass
@@ -985,6 +1110,12 @@ mod tests {
     /// may be typing. It must not steal key focus: a key event that reached
     /// WindowServer in that instant went to the driver and was lost (0.35.2,
     /// one keystroke in about 600 to 2500 during an agent run).
+    ///
+    /// ガードを準備する処理は、バックグラウンド操作を行うたびに、
+    /// ユーザーが入力中かもしれない時点で実行される。
+    /// この処理でキーフォーカスを奪ってはいけない。
+    /// その瞬間に WindowServer に届いたキーイベントがドライバーに渡って失われていたため。
+    /// バージョン 0.35.2 では、エージェントの動作中におよそ 600～2500 打鍵につき 1 打鍵が失われた。
     #[test]
     fn arming_the_guard_never_steals_key_focus() {
         let source = include_str!("key_focus_guard.rs");

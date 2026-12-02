@@ -136,6 +136,10 @@ const CONTAINER_EXECUTION_BLOCKED_REASON =
  * launch path also resolves display names through `convertToRuntimeConfig` and
  * this helper does not, so a definition that uses one can still drift.
  * Pre-existing, and outside #12424's measured scope.
+ *
+ * 日本語
+ * サブエージェントが実際に利用できるツールに Skill が含まれる場合に true を返します。SubagentManager.createAgentHeadless() と同じ判断をし、再開したエージェントの Config が SkillManager を持つ場合にだけスキル一覧を表示します（#12424）。
+ * 定義の tools: [] は全ツールを継承する指定であり、実行時の ToolConfig で空の許可リストが全てを拒否する意味とは違います。不正な型の古い設定も、起動時の挙動と再開時の一覧表示をそろえるように処理します。通常のツール名は記述どおりに照合します。起動側は convertToRuntimeConfig で表示名も解決しますが、この処理では解決しないため、定義に表示名を使う場合は差が残ります。#12424 の計測範囲より前からある違いです。
  */
 function subagentWillHaveSkillTool(
   subagentConfig: SubagentConfig | undefined,
@@ -163,6 +167,10 @@ function subagentWillHaveSkillTool(
       // which denies nothing. Dropping the scalar here mirrors that, and keeps
       // `matchesAgentToolBlocklist` off a value whose `.length` passes its
       // guard but which has no `.some`.
+      //
+      // 日本語
+      // 不正な型の拒否リストはそのまま扱わず、起動時と再開時の判定をそろえます。
+      // matchesAgentToolBlocklist が想定する配列の操作を持たない入力を渡さないためです。
       disallowedTools: Array.isArray(disallowedTools)
         ? disallowedTools
         : undefined,
@@ -291,6 +299,10 @@ function reconstructHistory(
 
   // First record per uuid (preserves the historical `?.[0]` selection — this
   // path does not aggregate duplicate-uuid records).
+  //
+  // 日本語
+  // UUID ごとに最初の記録を選び、従来の ?.[0] による選択を維持します。
+  // この経路では、同じ UUID の記録を集約しません。
   const firstByUuid = new Map<string, ChatRecord>();
   for (const record of records) {
     if (!firstByUuid.has(record.uuid)) firstByUuid.set(record.uuid, record);
@@ -301,6 +313,13 @@ function reconstructHistory(
   // transcript recovery has no surface to render a gap marker on, so detecting
   // gaps only to drop them would be an inconsistent half-measure. The walk
   // truncates at a broken parent link either way; here it just truncates.
+  //
+  // 日本語
+  // このバックグラウンドの会話記録の復旧では、欠損を検出しません。
+  // 対話の /resume（sessionService）や ACP の再生（HistoryReplayer）と異なり、
+  // 欠損の印を表示する場所がないためです。
+  // 検出しても結果を捨てることになるので、検出は行いません。
+  // 親へのリンクが切れていたら、どちらの方式でもそこで走査を止めます。
   const { uuids } = buildOrderedUuidChain(records, { leafUuid });
 
   return uuids
@@ -450,6 +469,10 @@ function buildRecoveredModelNotice(
   const restored = `${count} background agent${count === 1 ? ' was' : 's were'} restored from this session.`;
   // Without list_agents the model has no way to learn the restored agents'
   // ids, so offer no instruction it cannot follow.
+  //
+  // 日本語
+  // list_agents がなければ、モデルは復元したエージェントの ID を知る手段がなく、
+  // 実行できない指示は示しません。
   if (!listAgentsAvailable) return restored;
   return (
     `${restored} Use list_agents to inspect ${count === 1 ? 'it' : 'them'} ` +
@@ -639,6 +662,12 @@ export class BackgroundAgentResumeService {
           // nested agent keeps its place in the tree display. parentName is
           // not persisted (the parent is usually gone after a restart); the
           // UI falls back to its generic orphan annotation.
+          //
+          // 日本語
+          // 補助ファイルから親子関係を復元し、再起動後も
+          // 入れ子のエージェントがツリーの元の位置に表示されるようにします。
+          // parentName は永続化せず、再起動後は通常親がいないため、
+          // UI は親が不明な場合の共通表示を使います。
           parentAgentId: meta.parentAgentId,
           depth: meta.depth,
           model: meta.model ?? meta.persistedCliFlags?.model,
@@ -709,6 +738,10 @@ export class BackgroundAgentResumeService {
    * in-registry, finished background agent with a persisted transcript, or the
    * background-agent concurrency cap is full. Completed agents restored from
    * the same parent session use this path after process restart.
+   *
+   * 日本語
+   * 完了済みのバックグラウンドサブエージェントを復帰させ、モデルが send_message で作業を続けられるようにします。再開処理は paused の項目だけを受け付けるので、完了済みの項目を再開可能な paused に戻してから resumeBackgroundAgent へ渡します。この変更は以前の結果と統計を消し、notified をリセットして、復帰した実行が自身の終了通知を送れるようにします。
+   * レジストリにない、完了済みのバックグラウンドエージェントでない、永続化した会話記録がない、または同時実行の枠が満杯の場合は undefined を返し、理由をログに記録します。同じ親セッションの完了済みエージェントを再起動後に復元した場合も、この経路を使います。
    */
   async reviveCompletedBackgroundAgent(
     agentId: string,
@@ -717,6 +750,11 @@ export class BackgroundAgentResumeService {
     // A resume/revive already in flight for this id owns the lifecycle — fold
     // into it. (The status flip below is await-free, so this guards a genuinely
     // concurrent in-flight operation, not a same-tick re-entry.)
+    //
+    // 日本語
+    // この ID の再開または復帰が進行中なら、その処理がライフサイクルを担当しているので共有します。
+    // 後続の状態変更には await がないため、この判定の対象は
+    // 同じタイミングでの再入ではなく、すでに進行中の別の処理です。
     if (this.resumeOperations.has(agentId)) {
       return this.resumeBackgroundAgent(agentId, initialInput);
     }
@@ -742,6 +780,11 @@ export class BackgroundAgentResumeService {
     // Honor the background-agent concurrency cap before flipping the finished
     // entry back to paused, so an at-capacity revive fails cleanly instead of
     // stranding the entry as paused.
+    //
+    // 日本語
+    // 完了済み項目を一時停止に戻す前に、バックグラウンドエージェントの同時実行枠を確認します。
+    // 枠が満杯ならその時点で復帰を失敗させ、
+    // 項目が一時停止のまま取り残されないようにします。
     try {
       registry.assertCanStartBackgroundAgent(entry.model);
     } catch (error) {
@@ -822,6 +865,13 @@ export class BackgroundAgentResumeService {
       // (e.g. the UI Progress section would render empty instead of the
       // retained activities). Prefer the failed entry's state only when it
       // actually carries items; otherwise fall back to the completed snapshot.
+      //
+      // 日本語
+      // ?? は null または undefined の場合だけ代替値を使います。
+      // 復帰に失敗して項目に空の配列が残った場合には、
+      // 復帰前のスナップショットを上書きして UI の進捗欄から
+      // 保持していた操作が消えます。失敗した項目に実際の操作が
+      // ある場合だけそれを使い、なければ完了時のスナップショットに戻します。
       const preferNonEmpty = <T>(
         next: readonly T[] | undefined,
         fallback: readonly T[],
@@ -885,6 +935,9 @@ export class BackgroundAgentResumeService {
         ...existing,
         status: 'running',
         // The replacement runtime uses the session's current workspace.
+        //
+        // 日本語
+        // 差し替えたランタイムは、セッションの現在のワークスペースを使います。
         workspacePinned: false,
         abortController: bgAbortController,
         endTime: undefined,
@@ -991,6 +1044,16 @@ export class BackgroundAgentResumeService {
       // continuing to read the parent's. Reusing `this.config`
       // directly here would short-circuit that isolation. See the
       // matching wrapper in `agent.ts:createApprovalModeOverride`.
+      //
+      // 日本語
+      // 解決した承認モードが親と同じ場合も、必ずラッパーを作ります。
+      // 上書きの Config にツールレジストリを再構築するので、
+      // 結び付けた EditTool、WriteFileTool、ReadFileTool は
+      // this.config を再開したエージェントの設定に解決し、
+      // 親の FileReadCache ではなく再開したエージェント自身のものを使います。
+      // ラッパーを介さずに this.config を使うと、
+      // この分離が保たれません。
+      // 対応するラッパーは agent.ts の createApprovalModeOverride を参照してください。
       const approvalOverride = await createApprovalModeOverride(
         this.config,
         resolvedApprovalMode as ApprovalMode,
@@ -1011,6 +1074,13 @@ export class BackgroundAgentResumeService {
       // confirmations to the parent UI instead of auto-denying, in
       // interactive sessions. Without this, a resumed agent of the SAME
       // definition would silently auto-deny calls the fresh launch bubbles.
+      //
+      // 日本語
+      // agent.ts の起動経路と同じように、権限の確認要求を親へ渡せるか判定します。
+      // 定義に approvalMode: bubble があるエージェントは、
+      // 対話セッションなら要求を自動拒否せず、
+      // 親の UI へ確認を表示します。この判定がなければ、定義が同じでも、
+      // 最初の起動では親に届く要求を再開後は通知なしに拒否します。
       const shouldBubble = Boolean(
         target.subagentConfig?.approvalMode === BUBBLE_APPROVAL_MODE &&
           this.config.isInteractive(),
@@ -1130,6 +1200,13 @@ export class BackgroundAgentResumeService {
         // the force-rebuilt ToolRegistry don't leak across the resume
         // boundary. Stays undefined on the fork-resume path (forks share
         // the parent's registry + hook lifecycle).
+        //
+        // 日本語
+        // SubagentManager.createAgentHeadless が返す、起動ごとの後片付けです。
+        // 再開側の finally で呼び、エージェント固有のフックと
+        // 強制的に再構築した ToolRegistry が再開の完了後に残らないようにします。
+        // 分岐を再開する場合は、親のレジストリとフックのライフサイクルを共有するため、
+        // この値は undefined のままです。
         subagentDispose = result.dispose;
       }
 
@@ -1160,6 +1237,11 @@ export class BackgroundAgentResumeService {
         // The previous incarnation's terminal summary must not survive into the
         // restarted run: a crash mid-resume would otherwise leave discovery
         // restoring run N-1's stats/activities as the interrupted run's state.
+        //
+        // 日本語
+        // 前の実行の終了時の要約を、再開した実行に持ち越してはいけません。
+        // 再開の途中でプロセスが終了すると、前回（N−1 回目）の統計や操作を
+        // 中断した今回の実行の状態として検出する可能性があるためです。
         stats: undefined,
         recentActivities: undefined,
       });
@@ -1266,6 +1348,10 @@ export class BackgroundAgentResumeService {
 
       // Bridge permission prompts to the parent's Background tasks UI when
       // bubbling is enabled — same wiring as the launch path in agent.ts.
+      //
+      // 日本語
+      // 確認要求を上位へ渡す設定なら、親のバックグラウンドタスク UI へ取り次ぎます。
+      // agent.ts の起動経路と同じ接続です。
       const cleanupApprovalBridge = shouldBubble
         ? registry.bridgeApprovalEvents(meta.agentId, bgEmitter)
         : undefined;
@@ -1487,6 +1573,11 @@ export class BackgroundAgentResumeService {
         // Restore the persisted launch depth so a resumed nested agent keeps
         // its original nesting level (and spawn eligibility) instead of
         // recomputing to depth 0 from this top-level resume frame.
+        //
+        // 日本語
+        // 保存した起動時の深さを復元します。再開する入れ子のエージェントに、
+        // 当初の深さと子を起動できるかどうかの条件を引き継ぎます。
+        // ここは最上位の再開コンテキストですが、深さを 0 に再計算することはありません。
         const body = () =>
           runBody(turnContextState, turnAbortController, fireStartHook);
         const framedRunBody = () =>
@@ -1561,6 +1652,10 @@ export class BackgroundAgentResumeService {
             resumeCount: hotResumeCount,
             // See the cold-resume patch: the completed run's summary must not
             // describe the continuation that is starting here.
+            //
+            // 日本語
+            // プロセス再起動後の再開処理と同様、先に完了した実行の要約を
+            // ここから始まる続行の要約として使ってはいけません。
             stats: undefined,
             recentActivities: undefined,
           });
@@ -1667,6 +1762,10 @@ export class BackgroundAgentResumeService {
     }
     // Older external runs wrote a synthetic model label instead of provenance.
     // It can deny replay, but never authorizes selecting an executor.
+    //
+    // 日本語
+    // 古い外部実行は、起動元を示す情報の代わりにモデルの仮のラベルを保存していました。
+    // これを根拠に再生を拒否することはできますが、実行環境の選択を許可する根拠にはしません。
     if (
       executor !== undefined ||
       legacyModels.some((model) => model?.startsWith('external-acp:'))
@@ -1708,6 +1807,13 @@ export class BackgroundAgentResumeService {
       // dispatch, so surface it as the existing "unavailable" shape — the row
       // stays listed with a resumeBlockedReason — instead of letting the throw
       // escape into the per-sidecar catch, which would drop the row entirely.
+      //
+      // 日本語
+      // 同名の定義を読み込めなかった場合、loadSubagent は記録された実行環境の拒否
+      // （R10-2、R11）を例外として投げます。ここでは起動せず、再開可能かを検出するため、
+      // 既存の利用不可の形式に変換します。
+      // resumeBlockedReason を示して行を一覧に残します。
+      // 例外を補助ファイルごとの catch に渡すと、行が一覧から消えます。
       return {
         agentName: subagentName,
         isFork: false,
@@ -1842,6 +1948,10 @@ export class BackgroundAgentResumeService {
           toolRegistry.getAllToolNames(),
           // Forks launch only from the main session; the wake-up caller's
           // ambient allowlist is unrelated to the persisted fork policy.
+          //
+          // 日本語
+          // 分岐を起動できるのはメインセッションだけです。
+          // 再開を呼び出した側の許可リストは、保存済みの分岐のポリシーには影響しません。
           undefined,
         ),
       };
@@ -1903,6 +2013,12 @@ export class BackgroundAgentResumeService {
       // with the display_image restriction (resolveForkExecutionAllowedTools):
       // a resumed fork keeps the parent's display_image declaration for cache
       // parity but must not execute it.
+      //
+      // 日本語
+      // ask_user_question の制限（buildForkExecutionAllowlist）と、
+      // display_image の制限（resolveForkExecutionAllowedTools）を合わせます。
+      // 再開した分岐はキャッシュの条件を親とそろえるために display_image の宣言を維持しますが、
+      // 実行は許可しません。
       executionAllowedTools: resolveForkExecutionAllowedTools(
         runtime.toolNames,
         buildForkExecutionAllowlist(
@@ -1914,6 +2030,11 @@ export class BackgroundAgentResumeService {
       // Restore the persisted blocklist beside the allowlist: the
       // invocation-level re-check is the only enforcement a wildcard
       // allowlist entry (e.g. mcp__*) cannot provide on its own.
+      //
+      // 日本語
+      // 許可リストと一緒に、保存した拒否リストも復元します。
+      // ワイルドカードの許可だけでは個別ツールへの拒否を表せないため、
+      // 呼び出し時に拒否ルールを再検査します。
       ...(disallowedTools?.length
         ? { disallowedTools: [...disallowedTools] }
         : {}),
@@ -1946,6 +2067,10 @@ export class BackgroundAgentResumeService {
     const hookSystem = this.config.getHookSystem();
     // Always set hook_context so ${hook_context} in systemPrompt does not
     // throw when no hook is configured or the hook returns no additional context.
+    //
+    // 日本語
+    // hook_context は必ず設定します。フックがない、または追加コンテキストを返さない場合に、
+    // systemPrompt 内の ${hook_context} の展開が例外にならないようにします。
     contextState.set('hook_context', '');
     if (!hookSystem) return;
 

@@ -84,6 +84,9 @@ describe('runThrottledOnce', () => {
     const task1 = vi.fn(async () => {});
     await runThrottledOnce({ name: 'test', markerPath, lockPath }, task1);
     // Backdate marker to 25 hours ago (default interval is 24h).
+    //
+    // 日本語
+    // マーカーを 25 時間前にさかのぼらせる。既定の間隔は 24 時間。
     const past = new Date(Date.now() - 25 * MS_PER_HOUR);
     fs.utimesSync(markerPath, past, past);
 
@@ -129,6 +132,9 @@ describe('runThrottledOnce', () => {
 
   it('skips when a fresh lock exists (lock held by another process)', async () => {
     // Simulate another process holding the lock.
+    //
+    // 日本語
+    // 別のプロセスがロックを持っている状態を再現する。
     fs.writeFileSync(lockPath, '');
     const task = vi.fn(async () => {});
     const ran = await runThrottledOnce(
@@ -138,12 +144,18 @@ describe('runThrottledOnce', () => {
     expect(ran).toEqual({ status: 'locked' });
     expect(task).not.toHaveBeenCalled();
     // We did not own the lock, so we must not remove it.
+    //
+    // 日本語
+    // このプロセスが所有していないロックは削除してはいけない。
     expect(fs.existsSync(lockPath)).toBe(true);
   });
 
   it('self-heals when a stale lock exists (older than staleLockMs)', async () => {
     fs.writeFileSync(lockPath, '');
     // Backdate lock to 2 hours ago.
+    //
+    // 日本語
+    // ロックを 2 時間前にさかのぼらせる。
     const past = new Date(Date.now() - 2 * MS_PER_HOUR);
     fs.utimesSync(lockPath, past, past);
 
@@ -218,6 +230,12 @@ describe('runThrottledOnce', () => {
     // absence of those bits rather than an exact mode keeps this umask-proof.
     // On Windows mkdir's mode is a no-op and libuv duplicates owner bits to
     // group/other, so only POSIX platforms can pin the 0o700 convention.
+    //
+    // 日本語
+    // ~/.qwen/ の規約に従い、グループとその他のユーザーにアクセスを許さない。
+    // モード全体ではなく該当ビットの不在を確認すれば、umask の違いに影響されない。
+    // Windows では mkdir のモード指定に効果がなく、libuv は所有者のビットを
+    // グループとその他にもコピーするため、0o700 の規約を検証できるのは POSIX 環境だけ。
     if (process.platform !== 'win32') {
       expect(stat.mode & 0o077).toBe(0);
     }
@@ -228,6 +246,13 @@ describe('runThrottledOnce', () => {
   // directory but rejects creates with ENOENT, and Node's recursive mkdir
   // retries the parent forever without ever settling its promise — wedging the
   // housekeeping chain and spinning a core per orphaned CI sandbox container.
+  //
+  // 日本語
+  // 回帰テスト。以前はこの mkdir に `recursive: true` を渡していた。
+  // バインドマウントの元ディレクトリを削除すると、stat ではマウントポイントが
+  // ディレクトリに見えても、子の作成は ENOENT で拒否される。Node.js の再帰 mkdir は
+  // 親の作成を繰り返し、その Promise が確定しない。
+  // 掃除の処理が止まり、孤立した CI サンドボックスのコンテナごとに CPU コアが 1 つ占有される。
   it('never asks for a recursive mkdir', async () => {
     const task = vi.fn(async () => {});
 
@@ -244,6 +269,13 @@ describe('runThrottledOnce', () => {
   // create a directory whose own parent is missing, and the lock open must
   // surface that ENOENT on the first attempt — not settle as 'locked'
   // (misread as contention by the scheduler), and never bootstrap the parent.
+  //
+  // 日本語
+  // 上のオプション指定の回帰テストに加え、ここではその結果を検証する。
+  // マウント元を削除した状態で実際に起きる動作を確認する。再帰しない mkdir では
+  // 親ディレクトリのないディレクトリを作れないため、ロックを開く処理は
+  // 最初の試行で ENOENT を返す必要がある。'locked' を返すとスケジューラーがロックの競合と誤認する。
+  // 親ディレクトリも作成しない。
   it('surfaces ENOENT instead of bootstrapping a missing parent', async () => {
     const missingDir = path.join(tempDir, 'nope', 'nested');
     const task = vi.fn(async () => {});

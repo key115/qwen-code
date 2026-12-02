@@ -137,6 +137,7 @@ describe('buildSessionModelList', () => {
           tags: [],
           is_free: true,
           // Unknown credential-bearing fields MUST never reach the DTO.
+          // 認証情報を含む未知のフィールドも DTO に渡してはならない。
           connection_parameters: { api_key: 'sk-secret' },
         },
       ]);
@@ -154,6 +155,7 @@ describe('buildSessionModelList', () => {
       expect(entry).not.toHaveProperty('priceFactor');
       expect(entry).not.toHaveProperty('isFree');
       // Structural guarantee — credentials never leak via the DTO.
+      // 構造によって DTO 経由の認証情報漏えいを防ぐ。
       expect(JSON.stringify(entry)).not.toContain('sk-secret');
       expect(entry).not.toHaveProperty('connection_parameters');
       const liveList = await buildLiveSessionModelList(
@@ -399,6 +401,7 @@ describe('buildSessionModelList', () => {
     expect(entry.defaultEffort).toBe('high');
     expect(entry).not.toHaveProperty('function_switches');
     // Credentials must still be stripped.
+    // この場合も認証情報を取り除く。
     expect(JSON.stringify(entry)).not.toContain('sk-secret');
     expect(entry).not.toHaveProperty('connection_parameters');
   });

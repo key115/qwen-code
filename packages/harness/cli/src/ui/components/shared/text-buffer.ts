@@ -48,10 +48,12 @@ export const LARGE_PASTE_LINE_THRESHOLD = 5;
 export const LARGE_PASTE_CHAR_THRESHOLD = 500;
 
 // Regex to match paste placeholders like [Pasted Text: 6 lines] or [Pasted Text: 501 chars #2]
+// [Pasted Text: 6 lines] や [Pasted Text: 501 chars #2] のように、貼り付けた行数や文字数、必要に応じて番号を含むプレースホルダーを検出する正規表現。
 export const PASTED_TEXT_PLACEHOLDER_REGEX =
   /\[Pasted Text: \d+ (?:lines|chars)(?: #\d+)?\]/g;
 
 // Replace paste placeholder strings with their actual pasted content.
+// 貼り付けの仮表示を、元の貼り付け内容に置き換える。
 export function expandPastePlaceholders(
   text: string,
   pastedContent: Record<string, string>,
@@ -73,22 +75,27 @@ export type Direction =
   | 'end';
 
 // Helper functions for line-based word navigation
+// 行内で単語単位のカーソル移動を扱う補助関数
 export const isWordCharStrict = (char: string): boolean =>
-  /[\w\p{L}\p{N}]/u.test(char); // Matches a single character that is any Unicode letter, any Unicode number, or an underscore
+  /[\w\p{L}\p{N}]/u.test(char); // Matches a single character that is any Unicode letter, any Unicode number, or an underscore（Unicode の字母、Unicode の数、またはアンダースコアのいずれか 1 文字に一致する。）
 
 export const isWhitespace = (char: string): boolean => /\s/.test(char);
 
 // Check if a character is a combining mark (only diacritics for now)
+// 結合文字かを調べる。
+// 現在の対象は発音区別符号のみ。
 export const isCombiningMark = (char: string): boolean => /\p{M}/u.test(char);
 
 // Check if a character should be considered part of a word (including combining marks)
+// 結合文字を含め、単語の一部として扱う文字かを調べる。
 export const isWordCharWithCombining = (char: string): boolean =>
   isWordCharStrict(char) || isCombiningMark(char);
 
 // Get the script of a character (simplified for common scripts)
+// 一般的な文字体系について、文字がどの体系に属するかを簡易判定する。
 export const getCharScript = (char: string): string => {
-  if (/[\p{Script=Latin}]/u.test(char)) return 'latin'; // All Latin script chars including diacritics
-  if (/[\p{Script=Han}]/u.test(char)) return 'han'; // Chinese
+  if (/[\p{Script=Latin}]/u.test(char)) return 'latin'; // All Latin script chars including diacritics（発音区別符号を伴うものも含め、ラテン文字を対象にする。）
+  if (/[\p{Script=Han}]/u.test(char)) return 'han'; // Chinese（漢字）
   if (/[\p{Script=Arabic}]/u.test(char)) return 'arabic';
   if (/[\p{Script=Hiragana}]/u.test(char)) return 'hiragana';
   if (/[\p{Script=Katakana}]/u.test(char)) return 'katakana';
@@ -97,12 +104,14 @@ export const getCharScript = (char: string): string => {
 };
 
 // Check if two characters are from different scripts (indicating word boundary)
+// 2つの文字が異なる文字体系に属するかを調べ、切り替わる位置を語の境界とする。
 export const isDifferentScript = (char1: string, char2: string): boolean => {
   if (!isWordCharStrict(char1) || !isWordCharStrict(char2)) return false;
   return getCharScript(char1) !== getCharScript(char2);
 };
 
 // Find next word start within a line, starting from col
+// 行内の col から探し、次の単語の開始位置を求める。
 export const findNextWordStartInLine = (
   line: string,
   col: number,
@@ -115,16 +124,18 @@ export const findNextWordStartInLine = (
   const currentChar = chars[i];
 
   // Skip current word/sequence based on character type
+  // 文字の種類に応じて現在の単語または記号の列を読み飛ばす。
   if (isWordCharStrict(currentChar)) {
     while (i < chars.length && isWordCharWithCombining(chars[i])) {
       // Check for script boundary - if next character is from different script, stop here
+      // 次の文字が異なる文字体系なら、単語の境界としてここで止まる。
       if (
         i + 1 < chars.length &&
         isWordCharStrict(chars[i + 1]) &&
         isDifferentScript(chars[i], chars[i + 1])
       ) {
-        i++; // Include current character
-        break; // Stop at script boundary
+        i++; // Include current character（現在の文字を対象に含める。）
+        break; // Stop at script boundary（文字体系の境界で止まる。）
       }
       i++;
     }
@@ -139,6 +150,7 @@ export const findNextWordStartInLine = (
   }
 
   // Skip whitespace
+  // 空白を読み飛ばす。
   while (i < chars.length && isWhitespace(chars[i])) {
     i++;
   }
@@ -147,6 +159,7 @@ export const findNextWordStartInLine = (
 };
 
 // Find previous word start within a line
+// 同じ行にある前の単語の開始位置を探す。
 export const findPrevWordStartInLine = (
   line: string,
   col: number,
@@ -159,6 +172,7 @@ export const findPrevWordStartInLine = (
   i--;
 
   // Skip whitespace moving backwards
+  // 後方に移動しながら空白を飛ばす。
   while (i >= 0 && isWhitespace(chars[i])) {
     i--;
   }
@@ -167,20 +181,23 @@ export const findPrevWordStartInLine = (
 
   if (isWordCharStrict(chars[i])) {
     // We're in a word, move to its beginning
+    // 単語の途中なので、その先頭に移動する。
     while (i >= 0 && isWordCharStrict(chars[i])) {
       // Check for script boundary - if previous character is from different script, stop here
+      // 直前の文字が別の文字体系なら、その境界で止まる。
       if (
         i - 1 >= 0 &&
         isWordCharStrict(chars[i - 1]) &&
         isDifferentScript(chars[i], chars[i - 1])
       ) {
-        return i; // Return current position at script boundary
+        return i; // Return current position at script boundary（文字体系の境界では現在の位置を返す。）
       }
       i--;
     }
     return i + 1;
   } else {
     // We're in punctuation, move to its beginning
+    // 句読点や記号の列の途中なので、その先頭へ移る。
     while (i >= 0 && !isWordCharStrict(chars[i]) && !isWhitespace(chars[i])) {
       i--;
     }
@@ -189,12 +206,15 @@ export const findPrevWordStartInLine = (
 };
 
 // Find word end within a line
+// 行内の単語の末尾を探す。
 export const findWordEndInLine = (line: string, col: number): number | null => {
   const chars = toCodePoints(line);
   let i = col;
 
   // If we're already at the end of a word (including punctuation sequences), advance to next word
   // This includes both regular word endings and script boundaries
+  // 単語や記号の列の末尾にいる場合は次の単語に進む。
+  // 通常の語末だけでなく、文字体系が切り替わる境界も含む。
   let nextBaseCharIdx = i + 1;
   while (
     nextBaseCharIdx < chars.length &&
@@ -221,56 +241,67 @@ export const findWordEndInLine = (line: string, col: number): number | null => {
 
   if (atEndOfWordChar || atEndOfPunctuation) {
     // We're at the end of a word or punctuation sequence, move forward to find next word
+    // 単語または記号の列の末尾なので、先に進んで次の単語を探す。
     i++;
     // Skip any combining marks that belong to the word we just finished
+    // 直前の単語に付く結合文字は読み飛ばす。
     while (i < chars.length && isCombiningMark(chars[i])) {
       i++;
     }
     // Skip whitespace to find next word or punctuation
+    // 空白を飛ばして次の単語や記号を探す。
     while (i < chars.length && isWhitespace(chars[i])) {
       i++;
     }
   }
 
   // If we're not on a word character, find the next word or punctuation sequence
+  // 単語を構成する文字の上にいなければ、次の単語または記号の列を探す。
   if (i < chars.length && !isWordCharWithCombining(chars[i])) {
     // Skip whitespace to find next word or punctuation
+    // 空白を飛ばして次の単語や記号を探す。
     while (i < chars.length && isWhitespace(chars[i])) {
       i++;
     }
   }
 
   // Move to end of current word (including combining marks, but stop at script boundaries)
+  // 現在の単語の末尾に移動する。
+  // 結合文字は含めるが、文字体系が変わったらそこで止まる。
   let foundWord = false;
   let lastBaseCharPos = -1;
 
   if (i < chars.length && isWordCharWithCombining(chars[i])) {
     // Handle word characters
+    // 単語を構成する文字を処理する。
     while (i < chars.length && isWordCharWithCombining(chars[i])) {
       foundWord = true;
 
       // Track the position of the last base character (not combining mark)
+      // 結合文字を除いた最後の基底文字の位置を記録する。
       if (isWordCharStrict(chars[i])) {
         lastBaseCharPos = i;
       }
 
       // Check if next character is from a different script (word boundary)
+      // 次の文字の文字体系が変わる位置を単語の境界として調べる。
       if (
         i + 1 < chars.length &&
         isWordCharStrict(chars[i + 1]) &&
         isDifferentScript(chars[i], chars[i + 1])
       ) {
-        i++; // Include current character
+        i++; // Include current character（現在の文字を対象に含める。）
         if (isWordCharStrict(chars[i - 1])) {
           lastBaseCharPos = i - 1;
         }
-        break; // Stop at script boundary
+        break; // Stop at script boundary（文字体系の境界で止まる。）
       }
 
       i++;
     }
   } else if (i < chars.length && !isWhitespace(chars[i])) {
     // Handle punctuation sequences (like ████)
+    // 連続するブロック記号のような、記号のまとまりを扱う。
     while (
       i < chars.length &&
       !isWordCharStrict(chars[i]) &&
@@ -284,6 +315,7 @@ export const findWordEndInLine = (line: string, col: number): number | null => {
 
   // Only return a position if we actually found a word
   // Return the position of the last base character, not combining marks
+  // 実際に単語が見つかった場合だけ、末尾の結合文字を除いた最後の基底文字の位置を返す。
   if (foundWord && lastBaseCharPos >= col) {
     return lastBaseCharPos;
   }
@@ -292,6 +324,7 @@ export const findWordEndInLine = (line: string, col: number): number | null => {
 };
 
 // Find next big word start within a line (W)
+// Vim の W が移動する、空白区切りの次の単語の先頭を同じ行で探す。
 export const findNextBigWordStartInLine = (
   line: string,
   col: number,
@@ -302,6 +335,7 @@ export const findNextBigWordStartInLine = (
   if (i >= chars.length) return null;
 
   // If currently on non-whitespace, skip it
+  // 現在の位置が空白以外なら、そのまとまりを読み飛ばす。
   if (!isWhitespace(chars[i])) {
     while (i < chars.length && !isWhitespace(chars[i])) {
       i++;
@@ -309,6 +343,7 @@ export const findNextBigWordStartInLine = (
   }
 
   // Skip whitespace
+  // 空白を読み飛ばす。
   while (i < chars.length && isWhitespace(chars[i])) {
     i++;
   }
@@ -317,6 +352,7 @@ export const findNextBigWordStartInLine = (
 };
 
 // Find previous big word start within a line (B)
+// Vim の B が移動する、空白区切りの前の単語の先頭を同じ行で探す。
 export const findPrevBigWordStartInLine = (
   line: string,
   col: number,
@@ -329,6 +365,7 @@ export const findPrevBigWordStartInLine = (
   i--;
 
   // Skip whitespace moving backwards
+  // 後方に移動しながら空白を飛ばす。
   while (i >= 0 && isWhitespace(chars[i])) {
     i--;
   }
@@ -336,6 +373,7 @@ export const findPrevBigWordStartInLine = (
   if (i < 0) return null;
 
   // We're in a big word, move to its beginning
+  // 空白区切りの単語の中にいるので、その先頭に移動する。
   while (i >= 0 && !isWhitespace(chars[i])) {
     i--;
   }
@@ -343,6 +381,7 @@ export const findPrevBigWordStartInLine = (
 };
 
 // Find big word end within a line (E)
+// Vim の E が移動する、空白区切りの単語の末尾を同じ行で探す。
 export const findBigWordEndInLine = (
   line: string,
   col: number,
@@ -351,6 +390,7 @@ export const findBigWordEndInLine = (
   let i = col;
 
   // If we're already at the end of a big word, advance to next
+  // すでに空白区切りの単語の末尾にいれば、次の単語へ進む。
   const atEndOfBigWord =
     i < chars.length &&
     !isWhitespace(chars[i]) &&
@@ -361,11 +401,13 @@ export const findBigWordEndInLine = (
   }
 
   // Skip whitespace
+  // 空白を読み飛ばす。
   while (i < chars.length && isWhitespace(chars[i])) {
     i++;
   }
 
   // Move to end of current big word
+  // 現在の空白区切りの単語の末尾に移動する。
   if (i < chars.length && !isWhitespace(chars[i])) {
     while (i < chars.length && !isWhitespace(chars[i])) {
       i++;
@@ -377,11 +419,13 @@ export const findBigWordEndInLine = (
 };
 
 // Initialize segmenter for word boundary detection
+// 語の境界を検出するための分割器を初期化する。
 const segmenter = new Intl.Segmenter(undefined, { granularity: 'word' });
 
 function findPrevWordBoundary(line: string, cursorCol: number): number {
   const codePoints = toCodePoints(line);
   // Convert cursorCol (CP index) to string index
+  // コードポイント単位の cursorCol を、JavaScript 文字列のインデックスに変換する。
   const prefix = codePoints.slice(0, cursorCol).join('');
   const cursorIdx = prefix.length;
 
@@ -390,6 +434,8 @@ function findPrevWordBoundary(line: string, cursorCol: number): number {
   for (const seg of segmenter.segment(line)) {
     // We want the last word start strictly before the cursor.
     // If we've reached or passed the cursor, we stop.
+    // カーソルより手前にある最後の単語の先頭を探す。
+    // カーソル位置に達するか、それを越えたら止まる。
     if (seg.index >= cursorIdx) break;
 
     if (seg.isWordLike) {
@@ -422,6 +468,7 @@ function findNextWordBoundary(line: string, cursorCol: number): number {
 }
 
 // Find next word across lines
+// 行をまたいで次の単語を探す。
 export const findNextWordAcrossLines = (
   lines: string[],
   cursorRow: number,
@@ -429,6 +476,7 @@ export const findNextWordAcrossLines = (
   searchForWordStart: boolean,
 ): { row: number; col: number } | null => {
   // First try current line
+  // まず現在の行を調べる。
   const currentLine = lines[cursorRow] || '';
   const colInCurrentLine = searchForWordStart
     ? findNextWordStartInLine(currentLine, cursorCol)
@@ -441,11 +489,13 @@ export const findNextWordAcrossLines = (
   let firstEmptyRow: number | null = null;
 
   // Search subsequent lines
+  // 後続の行を調べる。
   for (let row = cursorRow + 1; row < lines.length; row++) {
     const line = lines[row] || '';
     const chars = toCodePoints(line);
 
     // For empty lines, if we haven't found any words yet, remember the first empty line
+    // まだ単語が見つかっていなければ、最初に見つけた空行を覚えておく。
     if (chars.length === 0) {
       if (firstEmptyRow === null) {
         firstEmptyRow = row;
@@ -454,6 +504,7 @@ export const findNextWordAcrossLines = (
     }
 
     // Find first non-whitespace
+    // 最初の空白以外の文字を探す。
     let firstNonWhitespace = 0;
     while (
       firstNonWhitespace < chars.length &&
@@ -467,6 +518,7 @@ export const findNextWordAcrossLines = (
         return { row, col: firstNonWhitespace };
       } else {
         // For word end, find the end of the first word
+        // 単語の末尾への移動では、最初に見つかった単語の最後を探す。
         const endCol = findWordEndInLine(line, firstNonWhitespace);
         if (endCol !== null) {
           return { row, col: endCol };
@@ -476,6 +528,7 @@ export const findNextWordAcrossLines = (
   }
 
   // If no words in later lines, return the first empty line we found
+  // 後続の行に単語がなければ、最初に見つけた空行を返す。
   if (firstEmptyRow !== null) {
     return { row: firstEmptyRow, col: 0 };
   }
@@ -484,12 +537,14 @@ export const findNextWordAcrossLines = (
 };
 
 // Find previous word across lines
+// 行をまたいで前の単語を探す。
 export const findPrevWordAcrossLines = (
   lines: string[],
   cursorRow: number,
   cursorCol: number,
 ): { row: number; col: number } | null => {
   // First try current line
+  // まず現在の行を調べる。
   const currentLine = lines[cursorRow] || '';
   const colInCurrentLine = findPrevWordStartInLine(currentLine, cursorCol);
 
@@ -498,6 +553,7 @@ export const findPrevWordAcrossLines = (
   }
 
   // Search previous lines
+  // それより前の行を調べる。
   for (let row = cursorRow - 1; row >= 0; row--) {
     const line = lines[row] || '';
     const chars = toCodePoints(line);
@@ -505,6 +561,7 @@ export const findPrevWordAcrossLines = (
     if (chars.length === 0) continue;
 
     // Find last word start
+    // 最後の単語の先頭を探す。
     let lastWordStart = chars.length;
     while (lastWordStart > 0 && isWhitespace(chars[lastWordStart - 1])) {
       lastWordStart--;
@@ -512,6 +569,7 @@ export const findPrevWordAcrossLines = (
 
     if (lastWordStart > 0) {
       // Find start of this word
+      // この単語が始まる位置を探す。
       const wordStart = findPrevWordStartInLine(line, lastWordStart);
       if (wordStart !== null) {
         return { row, col: wordStart };
@@ -523,6 +581,7 @@ export const findPrevWordAcrossLines = (
 };
 
 // Find next big word across lines
+// 行をまたいで、空白区切りの次の単語を探す。
 export const findNextBigWordAcrossLines = (
   lines: string[],
   cursorRow: number,
@@ -530,6 +589,7 @@ export const findNextBigWordAcrossLines = (
   searchForWordStart: boolean,
 ): { row: number; col: number } | null => {
   // First try current line
+  // まず現在の行を調べる。
   const currentLine = lines[cursorRow] || '';
   const colInCurrentLine = searchForWordStart
     ? findNextBigWordStartInLine(currentLine, cursorCol)
@@ -542,11 +602,13 @@ export const findNextBigWordAcrossLines = (
   let firstEmptyRow: number | null = null;
 
   // Search subsequent lines
+  // 後続の行を調べる。
   for (let row = cursorRow + 1; row < lines.length; row++) {
     const line = lines[row] || '';
     const chars = toCodePoints(line);
 
     // For empty lines, if we haven't found any words yet, remember the first empty line
+    // まだ単語が見つかっていなければ、最初に見つけた空行を覚えておく。
     if (chars.length === 0) {
       if (firstEmptyRow === null) {
         firstEmptyRow = row;
@@ -555,6 +617,7 @@ export const findNextBigWordAcrossLines = (
     }
 
     // Find first non-whitespace
+    // 最初の空白以外の文字を探す。
     let firstNonWhitespace = 0;
     while (
       firstNonWhitespace < chars.length &&
@@ -565,6 +628,7 @@ export const findNextBigWordAcrossLines = (
 
     if (firstNonWhitespace < chars.length) {
       // Found a non-whitespace character (start of a big word)
+      // 空白以外の文字が見つかったので、ここが空白区切りの単語の先頭になる。
       if (searchForWordStart) {
         return { row, col: firstNonWhitespace };
       } else {
@@ -577,6 +641,7 @@ export const findNextBigWordAcrossLines = (
   }
 
   // If no words in later lines, return the first empty line we found
+  // 後続の行に単語がなければ、最初に見つけた空行を返す。
   if (firstEmptyRow !== null) {
     return { row: firstEmptyRow, col: 0 };
   }
@@ -585,12 +650,14 @@ export const findNextBigWordAcrossLines = (
 };
 
 // Find previous big word across lines
+// 行をまたいで、空白区切りの前の単語を探す。
 export const findPrevBigWordAcrossLines = (
   lines: string[],
   cursorRow: number,
   cursorCol: number,
 ): { row: number; col: number } | null => {
   // First try current line
+  // まず現在の行を調べる。
   const currentLine = lines[cursorRow] || '';
   const colInCurrentLine = findPrevBigWordStartInLine(currentLine, cursorCol);
 
@@ -599,6 +666,7 @@ export const findPrevBigWordAcrossLines = (
   }
 
   // Search previous lines
+  // それより前の行を調べる。
   for (let row = cursorRow - 1; row >= 0; row--) {
     const line = lines[row] || '';
     const chars = toCodePoints(line);
@@ -606,6 +674,7 @@ export const findPrevBigWordAcrossLines = (
     if (chars.length === 0) continue;
 
     // Find last big word start
+    // 最後の空白区切りの単語の先頭を探す。
     let lastWordStart = chars.length;
     while (lastWordStart > 0 && isWhitespace(chars[lastWordStart - 1])) {
       lastWordStart--;
@@ -623,6 +692,7 @@ export const findPrevBigWordAcrossLines = (
 };
 
 // Helper functions for vim line operations
+// Vim の行単位の操作を扱う補助関数
 export const getPositionFromOffsets = (
   startOffset: number,
   endOffset: number,
@@ -635,8 +705,9 @@ export const getPositionFromOffsets = (
   let endCol = 0;
 
   // Find start position
+  // 開始位置を探す。
   for (let i = 0; i < lines.length; i++) {
-    const lineLength = lines[i].length + 1; // +1 for newline
+    const lineLength = lines[i].length + 1; // +1 for newline （改行の分を 1 加える。）
     if (offset + lineLength > startOffset) {
       startRow = i;
       startCol = startOffset - offset;
@@ -646,9 +717,10 @@ export const getPositionFromOffsets = (
   }
 
   // Find end position
+  // 終了位置を探す。
   offset = 0;
   for (let i = 0; i < lines.length; i++) {
-    const lineLength = lines[i].length + (i < lines.length - 1 ? 1 : 0); // +1 for newline except last line
+    const lineLength = lines[i].length + (i < lines.length - 1 ? 1 : 0); // +1 for newline except last line（最終行以外では改行の1文字分を加える。）
     if (offset + lineLength >= endOffset) {
       endRow = i;
       endCol = endOffset - offset;
@@ -668,18 +740,20 @@ export const getLineRangeOffsets = (
   let startOffset = 0;
 
   // Calculate start offset
+  // 開始位置のオフセットを計算する。
   for (let i = 0; i < startRow; i++) {
-    startOffset += lines[i].length + 1; // +1 for newline
+    startOffset += lines[i].length + 1; // +1 for newline （改行の分を 1 加える。）
   }
 
   // Calculate end offset
+  // 終了位置のオフセットを計算する。
   let endOffset = startOffset;
   for (let i = 0; i < lineCount; i++) {
     const lineIndex = startRow + i;
     if (lineIndex < lines.length) {
       endOffset += lines[lineIndex].length;
       if (lineIndex < lines.length - 1) {
-        endOffset += 1; // +1 for newline
+        endOffset += 1; // +1 for newline （改行の分を 1 加える。）
       }
     }
   }
@@ -708,7 +782,7 @@ export const replaceRangeInternal = (
     endRow >= state.lines.length ||
     (endRow < state.lines.length && endCol > currentLineLen(endRow))
   ) {
-    return state; // Invalid range
+    return state; // Invalid range（範囲指定が無効な場合。）
   }
 
   const newLines = [...state.lines];
@@ -725,13 +799,16 @@ export const replaceRangeInternal = (
   const replacementParts = normalisedReplacement.split('\n');
 
   // The combined first line of the new text
+  // 新しいテキストの先頭部分をつないだ1行。
   const firstLine = prefix + replacementParts[0];
 
   if (replacementParts.length === 1) {
     // No newlines in replacement: combine prefix, replacement, and suffix on one line.
+    // 置換する文字列に改行がなければ、手前の文字列、置換内容、後ろの文字列を1行につなぐ。
     newLines.splice(startRow, endRow - startRow + 1, firstLine + suffix);
   } else {
     // Newlines in replacement: create new lines.
+    // 置換する文字列に改行が含まれる場合は、複数の行を作る。
     const lastLine = replacementParts[replacementParts.length - 1] + suffix;
     const middleLines = replacementParts.slice(1, -1);
     newLines.splice(
@@ -774,13 +851,13 @@ function clamp(v: number, min: number, max: number): number {
 interface UseTextBufferProps {
   initialText?: string;
   initialCursorOffset?: number;
-  viewport: Viewport; // Viewport dimensions needed for scrolling
-  stdin?: NodeJS.ReadStream | null; // For external editor
-  setRawMode?: (mode: boolean) => void; // For external editor
-  onChange?: (text: string) => void; // Callback for when text changes
+  viewport: Viewport; // Viewport dimensions needed for scrolling（スクロールの計算に使う表示領域の寸法。）
+  stdin?: NodeJS.ReadStream | null; // For external editor（外部エディターとの連携に使う。）
+  setRawMode?: (mode: boolean) => void; // For external editor（外部エディターとの連携に使う。）
+  onChange?: (text: string) => void; // Callback for when text changes（テキストが変わったときに呼ぶコールバック。）
   escapePastedPaths?: boolean;
-  shellModeActive?: boolean; // Whether the text buffer is in shell mode
-  inputFilter?: (text: string) => string; // Optional filter for input text
+  shellModeActive?: boolean; // Whether the text buffer is in shell mode（テキストバッファがシェルモードかどうか。）
+  inputFilter?: (text: string) => string; // Optional filter for input text（入力するテキストに適用する任意のフィルター。）
   singleLine?: boolean;
   getPreferredEditor?: () => EditorType | undefined;
 }
@@ -800,6 +877,9 @@ export interface UndoHistoryEntry {
  * with the undo stack entry: both need text, cursor, paste expansion state and
  * both paste maps to restore a buffer without losing pasted content.
  */
+// 下書きの一時保管と復元で保持する入力欄の状態。
+// 元に戻す操作の履歴と同じ形式を使う。
+// どちらも貼り付けの内容を失わず復元するために、本文、カーソル位置、貼り付けの展開状態、および貼り付けに関する2つのマップが必要。
 export type TextBufferSnapshot = UndoHistoryEntry;
 
 function calculateInitialCursorPosition(
@@ -811,22 +891,25 @@ function calculateInitialCursorPosition(
   while (row < initialLines.length) {
     const lineLength = cpLen(initialLines[row]);
     // Add 1 for the newline character (except for the last line)
+    // 最終行を除き、改行1文字分を加える。
     const totalCharsInLineAndNewline =
       lineLength + (row < initialLines.length - 1 ? 1 : 0);
 
     if (remainingChars <= lineLength) {
       // Cursor is on this line
+      // カーソルはこの行にある。
       return [row, remainingChars];
     }
     remainingChars -= totalCharsInLineAndNewline;
     row++;
   }
   // Offset is beyond the text, place cursor at the end of the last line
+  // 指定位置が本文の末尾を越えているので、カーソルを最終行の末尾に置く。
   if (initialLines.length > 0) {
     const lastRow = initialLines.length - 1;
     return [lastRow, cpLen(initialLines[lastRow])];
   }
-  return [0, 0]; // Default for empty text
+  return [0, 0]; // Default for empty text（本文が空の場合の既定位置。）
 }
 
 export function offsetToLogicalPos(
@@ -847,27 +930,32 @@ export function offsetToLogicalPos(
 
     if (offset <= currentOffset + lineLength) {
       // Check against lineLength first
+      // まず、その行の長さと比較する。
       row = i;
       col = offset - currentOffset;
       return [row, col];
     } else if (offset <= currentOffset + lineLengthWithNewline) {
       // Check if offset is the newline itself
+      // 指定位置が改行自体を指しているか調べる。
       row = i;
-      col = lineLength; // Position cursor at the end of the current line content
+      col = lineLength; // Position cursor at the end of the current line content（カーソルを現在の行の本文末尾に置く。）
       // If the offset IS the newline, and it's not the last line, advance to next line, col 0
+      // 指定位置が改行で、次の行がある場合は、次の行の先頭に移す。
       if (
         offset === currentOffset + lineLengthWithNewline &&
         i < lines.length - 1
       ) {
         return [i + 1, 0];
       }
-      return [row, col]; // Otherwise, it's at the end of the current line content
+      return [row, col]; // Otherwise, it's at the end of the current line content（それ以外の場合は、現在の行の本文末尾に当たる。）
     }
     currentOffset += lineLengthWithNewline;
   }
 
   // If offset is beyond the text length, place cursor at the end of the last line
   // or [0,0] if text is empty
+  // 本文を越えた位置が指定されたら最終行の末尾に置く。
+  // 空の本文なら行0、列0に置く。
   if (lines.length > 0) {
     row = lines.length - 1;
     col = cpLen(lines[row]);
@@ -882,6 +970,8 @@ export function offsetToLogicalPos(
  * Converts logical row/col position to absolute text offset
  * Inverse operation of offsetToLogicalPos
  */
+// 論理上の行と列から、本文の先頭からのオフセットを求める。
+// offsetToLogicalPos の逆変換。
 export function logicalPosToOffset(
   lines: string[],
   row: number,
@@ -890,14 +980,17 @@ export function logicalPosToOffset(
   let offset = 0;
 
   // Clamp row to valid range
+  // 行番号を存在する行の範囲に収める。
   const actualRow = Math.min(row, lines.length - 1);
 
   // Add lengths of all lines before the target row
+  // 対象の行より前のすべての行の長さを加える。
   for (let i = 0; i < actualRow; i++) {
-    offset += cpLen(lines[i]) + 1; // +1 for newline
+    offset += cpLen(lines[i]) + 1; // +1 for newline （改行の分を 1 加える。）
   }
 
   // Add column offset within the target row
+  // 対象の行の先頭からの列位置を加える。
   if (actualRow >= 0 && actualRow < lines.length) {
     offset += Math.min(col, cpLen(lines[actualRow]));
   }
@@ -910,13 +1003,15 @@ export function logicalPosToOffset(
  * When the cursor enters a transformed representation, it expands to reveal the logical representation.
  * (e.g., "[Image image.png]" to "@some/path/to/an/image.png")
  */
+// 表示の変換により、画像ファイルのフルパスなどを短いラベルで表せる。
+// カーソルがその部分に入ると、元のパスのような論理上の内容に展開する。
 export interface Transformation {
   logStart: number;
   logEnd: number;
   logicalText: string;
   collapsedText: string;
   type: 'image' | 'paste';
-  id?: string; // For paste placeholders and inline image placeholders
+  id?: string; // For paste placeholders and inline image placeholders（貼り付けたテキストとインライン画像の仮表示に使う。）
 }
 
 const IMAGE_EXTENSION_PATTERN = '(?:png|jpg|jpeg|gif|webp)';
@@ -933,11 +1028,15 @@ export function getTransformedImagePath(filePath: string): string {
   const raw = filePath;
 
   // Ignore leading @ when stripping directories, but keep it for simple '@file.png'
+  // ディレクトリ部分を取り除くときは先頭の @ を除く。
+  // ただし、ファイル名だけの @file.png では残す。
   let withoutAt = raw.startsWith('@') ? raw.slice(1) : raw;
 
   // At-command syntax allows quoted paths (`@"C:\path with spaces\image.png"`).
   // Strip those wrapper quotes before deriving the display filename on every
   // platform; otherwise the closing quote can render as a dangling text token.
+  // @ 参照では空白を含むパスを引用符で囲める。
+  // 表示用のファイル名を取り出す前にどの OS でも外側の引用符を外し、閉じ引用符だけが余分に表示されるのを防ぐ。
   if (
     withoutAt.length >= 2 &&
     withoutAt.startsWith('"') &&
@@ -948,16 +1047,20 @@ export function getTransformedImagePath(filePath: string): string {
 
   // Unescape POSIX-style escaped paths, but keep Windows separators intact even
   // when this code is exercised by tests on non-Windows hosts.
+  // POSIX 形式のパスのエスケープを解除する。
+  // Windows 形式の区切りは、Windows 以外でテストしている場合もそのまま残す。
   const looksLikeWindowsPath = /^[a-zA-Z]:\\|^\\\\/.test(withoutAt);
   const unescaped = looksLikeWindowsPath ? withoutAt : unescapePath(withoutAt);
 
   // Find last directory separator, supporting both POSIX and Windows styles
+  // POSIX と Windows の両方に対応し、最後のディレクトリ区切りを探す。
   const lastSepIndex = Math.max(
     unescaped.lastIndexOf('/'),
     unescaped.lastIndexOf('\\'),
   );
 
   // If we saw a separator, take the segment after it; otherwise fall back to the unescaped string
+  // 区切りがあればその後の名前を取り、なければエスケープを解除した文字列を使う。
   const fileName =
     lastSepIndex >= 0 ? unescaped.slice(lastSepIndex + 1) : unescaped;
 
@@ -988,6 +1091,7 @@ export function calculateTransformationsForLine(
   const transformations: Transformation[] = [];
 
   // 1. Detect image paths
+  // 画像のパスを検出する。
   imagePathRegex.lastIndex = 0;
   let match: RegExpExecArray | null;
   while ((match = imagePathRegex.exec(line)) !== null) {
@@ -1005,6 +1109,7 @@ export function calculateTransformationsForLine(
   }
 
   // 2. Detect inline image paste placeholders
+  // 貼り付けたインライン画像の仮表示を検出する。
   const imagePasteRegex = new RegExp(IMAGE_PASTE_PLACEHOLDER_REGEX.source, 'g');
   while ((match = imagePasteRegex.exec(line)) !== null) {
     const logicalText = match[0];
@@ -1022,6 +1127,7 @@ export function calculateTransformationsForLine(
   }
 
   // 3. Detect paste placeholders
+  // 貼り付けたテキストの仮表示を検出する。
   const pasteRegex = new RegExp(PASTED_TEXT_PLACEHOLDER_REGEX.source, 'g');
   while ((match = pasteRegex.exec(line)) !== null) {
     const logicalText = match[0];
@@ -1039,6 +1145,7 @@ export function calculateTransformationsForLine(
   }
 
   // Sort transformations by logStart to maintain consistency
+  // 変換対象を論理上の開始位置 logStart の順に並べ、順序を一貫させる。
   transformations.sort((a, b) => a.logStart - b.logStart);
 
   transformationsCache.set(line, transformations);
@@ -1082,6 +1189,8 @@ export interface ExpandedPasteInfo {
  * Check if a line index falls within an expanded paste region.
  * Returns the paste placeholder ID if found, null otherwise.
  */
+// 指定行が展開済みの貼り付け範囲に含まれるかを調べる。
+// 含まれていれば対応する仮表示の ID、なければ null を返す。
 export function getExpandedPasteAtLine(
   lineIndex: number,
   expandedPaste: ExpandedPasteInfo | null,
@@ -1100,11 +1209,13 @@ export function getExpandedPasteAtLine(
  * Surgery for expanded paste regions when lines are added or removed.
  * Adjusts startLine indices and detaches any region that is partially or fully deleted.
  */
+// 行の追加や削除に合わせ、展開済みの貼り付け範囲を更新する。
+// 開始行をずらし、一部または全部を削除された範囲は貼り付けとの対応を外す。
 export function shiftExpandedRegions(
   expandedPaste: ExpandedPasteInfo | null,
   changeStartLine: number,
   lineDelta: number,
-  changeEndLine?: number, // Inclusive
+  changeEndLine?: number, // Inclusive（端の値を含む。）
 ): {
   newInfo: ExpandedPasteInfo | null;
   isDetached: boolean;
@@ -1115,6 +1226,7 @@ export function shiftExpandedRegions(
   const infoEndLine = expandedPaste.startLine + expandedPaste.lineCount - 1;
 
   // 1. Check for overlap/intersection with the changed range
+  // 編集範囲と貼り付け範囲に重なりがあるかを確認する。
   const isOverlapping =
     changeStartLine <= infoEndLine &&
     effectiveEndLine >= expandedPaste.startLine;
@@ -1124,6 +1236,9 @@ export function shiftExpandedRegions(
     // If it's an insertion, we only detach if it's a multi-line insertion (lineDelta > 0)
     // that isn't at the very start of the region (which would shift it).
     // Regular character typing (lineDelta === 0) does NOT detach.
+    // 行の削除が範囲にかかったら、貼り付けとの対応を外す。
+    // 行を増やす挿入は、範囲の先頭なら範囲全体をずらし、途中なら対応を外す。
+    // 行数が変わらない通常の文字入力では対応を保つ。
     if (
       lineDelta < 0 ||
       (lineDelta > 0 &&
@@ -1135,6 +1250,7 @@ export function shiftExpandedRegions(
   }
 
   // 2. Shift regions that start at or after the change point
+  // 変更箇所以降から始まる範囲の開始位置をずらす。
   if (expandedPaste.startLine >= changeStartLine) {
     return {
       newInfo: {
@@ -1153,6 +1269,8 @@ export function shiftExpandedRegions(
  * This converts the expanded content to regular text that can no longer be collapsed.
  * Returns the state unchanged if cursor is not in an expanded region.
  */
+// カーソルが展開済みの貼り付け範囲にあれば、貼り付けとの対応を外して通常のテキストにし、再び折りたためないようにする。
+// 範囲外なら状態をそのまま返す。
 export function detachExpandedPaste(state: TextBufferState): TextBufferState {
   const expandedId = getExpandedPasteAtLine(
     state.cursorRow,
@@ -1172,17 +1290,21 @@ export function detachExpandedPaste(state: TextBufferState): TextBufferState {
  * Represents an atomic placeholder that should be deleted as a unit.
  * Extensible to support future placeholder types.
  */
+// 全体をひとまとまりとして削除する仮表示を表す。
+// 別の種類の仮表示も追加できる。
 interface AtomicPlaceholder {
-  start: number; // Start position in logical text
-  end: number; // End position in logical text
-  type: 'paste' | 'image'; // Type for cleanup logic
-  id?: string; // For paste placeholders: the pastedContent key
+  start: number; // Start position in logical text（論理テキスト内の開始位置。）
+  end: number; // End position in logical text（論理テキスト内の終了位置。）
+  type: 'paste' | 'image'; // Type for cleanup logic（後始末の方法を選ぶための種類。）
+  id?: string; // For paste placeholders: the pastedContent key（貼り付けの仮表示の場合は pastedContent のキー。）
 }
 
 /**
  * Find atomic placeholder at cursor for backspace (cursor at end).
  * Checks all placeholder types in priority order.
  */
+// Backspace で一括削除するため、カーソルの直前で終わる仮表示を探す。
+// すべての種類を優先順に調べる。
 function findAtomicPlaceholderForBackspace(
   line: string,
   cursorCol: number,
@@ -1205,6 +1327,7 @@ function findAtomicPlaceholderForBackspace(
 /**
  * Find atomic placeholder at cursor for delete (cursor at start).
  */
+// Delete で一括削除するため、カーソル位置から始まる仮表示を探す。
 function findAtomicPlaceholderForDelete(
   line: string,
   cursorCol: number,
@@ -1259,6 +1382,7 @@ export function calculateTransformedLine(
     transformedLine += transformedText;
 
     // Map transformed characters back to logical characters
+    // 表示変換後の文字を元の論理テキストの文字に対応付ける。
     const transformedLen = cpLen(transformedText);
     if (isExpanded) {
       for (let i = 0; i < transformedLen; i++) {
@@ -1268,9 +1392,12 @@ export function calculateTransformedLine(
       // Collapsed: distribute transformed positions monotonically across the raw span.
       // This preserves ordering across wrapped slices so logicalToVisualMap has
       // increasing startColInLogical and visual cursor mapping remains consistent.
+      // 折りたたみ表示では、変換後の各位置を元の範囲に順序を保って割り当てる。
+      // 折り返した各区間でも logicalToVisualMap の startColInLogical が増加する順を保ち、論理位置と表示カーソルの対応が崩れないようにする。
       const logicalLength = Math.max(0, transform.logEnd - transform.logStart);
       for (let i = 0; i < transformedLen; i++) {
         // Map the i-th transformed code point into [logStart, logEnd)
+        // 変換後の i 番目のコードポイントを、logStart 以上 logEnd 未満の位置に対応付ける。
         const transformationToLogicalOffset =
           logicalLength === 0
             ? 0
@@ -1288,6 +1415,7 @@ export function calculateTransformedLine(
   }
 
   // Append text after last transform
+  // 最後の変換箇所より後ろのテキストを追加する。
   const remainingUntransformedText = cpSlice(logLine, lastLogPos);
   transformedLine += remainingUntransformedText;
   for (let i = 0; i < cpLen(remainingUntransformedText); i++) {
@@ -1295,6 +1423,7 @@ export function calculateTransformedLine(
   }
 
   // For a cursor at the very end of the transformed line
+  // 変換後の行の末尾にカーソルがある場合の対応。
   transformedToLogMap.push(cpLen(logLine));
 
   return { transformedLine, transformedToLogMap };
@@ -1303,17 +1432,23 @@ export function calculateTransformedLine(
 export interface VisualLayout {
   visualLines: string[];
   // For each logical line, an array of [visualLineIndex, startColInLogical]
+  // 各論理行について、[visualLineIndex, startColInLogical] の配列を保持する。
   logicalToVisualMap: Array<Array<[number, number]>>;
   // For each visual line, its [logicalLineIndex, startColInLogical]
+  // 各表示行に対応する [logicalLineIndex, startColInLogical]。
   visualToLogicalMap: Array<[number, number]>;
   // Image paths are transformed (e.g., "@some/path/to/an/image.png" to "[Image image.png]")
   // For each logical line, an array that maps each transformedCol to a logicalCol
+  // 画像のパスなどを短いラベルに変換して表示する。
+  // 各論理行について、変換後の各列と元の論理列の対応を配列で保持する。
   transformedToLogicalMaps: number[][];
   // For each visual line, its [startColInTransformed]
+  // 各表示行の先頭が、表示変換後の行のどの列に当たるかを保持する。
   visualToTransformedMap: number[];
 }
 
 // Caches for layout calculation
+// レイアウトの計算結果を保持するキャッシュ
 interface LineLayoutResult {
   visualLines: string[];
   logicalToVisualMap: Array<[number, number]>;
@@ -1334,6 +1469,8 @@ function getLineLayoutCacheKey(
 ): string {
   // Most lines (99.9% in a large buffer) are not cursor lines.
   // We use a simpler key for them to reduce string allocation overhead.
+  // 大きなバッファではほぼすべての行（99.9%）にカーソルがない。
+  // そうした行のキーを簡単にし、文字列の割り当てにかかる負担を減らす。
   if (!isCursorOnLine) {
     return `${viewportWidth}:N:${line}`;
   }
@@ -1342,6 +1479,8 @@ function getLineLayoutCacheKey(
 
 // Calculates the visual wrapping of lines and the mapping between logical and visual coordinates.
 // This is an expensive operation and should be memoized.
+// 表示上の折り返しと、論理座標・表示座標の対応を計算する。
+// 負荷の高い操作なので、結果をメモ化する。
 function calculateLayout(
   logicalLines: string[],
   viewportWidth: number,
@@ -1383,6 +1522,7 @@ function calculateLayout(
     }
 
     // Not in cache, calculate
+    // キャッシュにないので計算する。
     const transformations = calculateTransformationsForLine(logLine);
     const { transformedLine, transformedToLogMap } = calculateTransformedLine(
       logLine,
@@ -1398,35 +1538,40 @@ function calculateLayout(
 
     if (transformedLine.length === 0) {
       // Handle empty logical line
+      // 空の論理行を処理する。
       lineLogicalToVisualMap.push([0, 0]);
       lineVisualToLogicalMap.push([logIndex, 0]);
       lineVisualToTransformedMap.push(0);
       lineVisualLines.push('');
     } else {
       // Non-empty logical line
-      let currentPosInLogLine = 0; // Tracks position within the current logical line (code point index)
+      // 内容がある論理行。
+      let currentPosInLogLine = 0; // Tracks position within the current logical line (code point index)（現在の論理行の中の位置を、コードポイントのインデックスで記録する。）
       const codePointsInLogLine = toCodePoints(transformedLine);
 
       while (currentPosInLogLine < codePointsInLogLine.length) {
         let currentChunk = '';
         let currentChunkVisualWidth = 0;
         let numCodePointsInChunk = 0;
-        let lastWordBreakPoint = -1; // Index in codePointsInLogLine for word break
+        let lastWordBreakPoint = -1; // Index in codePointsInLogLine for word break（語の区切りとなる codePointsInLogLine 内の位置。）
         let numCodePointsAtLastWordBreak = 0;
 
         // Iterate through code points to build the current visual line (chunk)
+        // コードポイントを順に読み、現在の表示行に入る部分を作る。
         for (let i = currentPosInLogLine; i < codePointsInLogLine.length; i++) {
           const char = codePointsInLogLine[i];
           const charVisualWidth = getCachedStringWidth(char);
 
           if (currentChunkVisualWidth + charVisualWidth > viewportWidth) {
             // Character would exceed viewport width
+            // この文字を加えると表示領域の幅を超える。
             if (
               lastWordBreakPoint !== -1 &&
               numCodePointsAtLastWordBreak > 0 &&
               currentPosInLogLine + numCodePointsAtLastWordBreak < i
             ) {
               // We have a valid word break point to use, and it's not the start of the current segment
+              // 現在の区間の先頭以外に、折り返しに使える語の区切りが見つかっている。
               currentChunk = codePointsInLogLine
                 .slice(
                   currentPosInLogLine,
@@ -1437,16 +1582,19 @@ function calculateLayout(
             } else {
               // No word break, or word break is at the start of this potential chunk, or word break leads to empty chunk.
               // Hard break: take characters up to viewportWidth, or just the current char if it alone is too wide.
+              // 語の区切りがないか、そこを使うと空行になる場合は、表示領域に収まる文字までで折り返す。
+              // 1文字だけで幅を超えるなら、その文字を1行として扱う。
               if (
                 numCodePointsInChunk === 0 &&
                 charVisualWidth > viewportWidth
               ) {
                 // Single character is wider than viewport, take it anyway
+                // 1文字だけで表示領域より広い場合でも、その文字を取り込む。
                 currentChunk = char;
                 numCodePointsInChunk = 1;
               }
             }
-            break; // Break from inner loop to finalize this chunk
+            break; // Break from inner loop to finalize this chunk（内側のループを抜けて、この表示行を確定する。）
           }
 
           currentChunk += char;
@@ -1454,10 +1602,12 @@ function calculateLayout(
           numCodePointsInChunk++;
 
           // Check for word break opportunity (space)
+          // 空白で語を区切って折り返せるか調べる。
           if (char === ' ') {
-            lastWordBreakPoint = i; // Store code point index of the space
+            lastWordBreakPoint = i; // Store code point index of the space（空白のコードポイントの位置を記録する。）
             // Store the state *before* adding the space, if we decide to break here.
-            numCodePointsAtLastWordBreak = numCodePointsInChunk - 1; // Chars *before* the space
+            // ここで折り返す場合に備え、空白を加える前の状態を保存する。
+            numCodePointsAtLastWordBreak = numCodePointsInChunk - 1; // Chars *before* the space（空白より前にある文字数。）
           }
         }
 
@@ -1491,6 +1641,7 @@ function calculateLayout(
     }
 
     // Cache the result for this line
+    // この行の計算結果をキャッシュに保存する。
     lineLayoutCache.set(cacheKey, {
       visualLines: lineVisualLines,
       logicalToVisualMap: lineLogicalToVisualMap,
@@ -1515,6 +1666,7 @@ function calculateLayout(
   });
 
   // If the entire logical text was empty, ensure there's one empty visual line.
+  // 論理テキスト全体が空でも、空の表示行を1つ用意する。
   if (
     logicalLines.length === 0 ||
     (logicalLines.length === 1 && logicalLines[0] === '')
@@ -1539,6 +1691,8 @@ function calculateLayout(
 
 // Calculates the visual cursor position based on a pre-calculated layout.
 // This is a lightweight operation.
+// 計算済みのレイアウトから、表示上のカーソル位置を求める。
+// この処理の負荷は小さい。
 function calculateVisualCursorFromLayout(
   layout: VisualLayout,
   logicalCursor: [number, number],
@@ -1550,11 +1704,14 @@ function calculateVisualCursorFromLayout(
 
   if (!segmentsForLogicalLine || segmentsForLogicalLine.length === 0) {
     // This can happen for an empty document.
+    // 文書が空の場合に起こり得る。
     return [0, 0];
   }
 
   // Find the segment where the logical column fits.
   // The segments are sorted by startColInLogical.
+  // 論理列が入る区間を探す。
+  // 区間は論理上の開始列 startColInLogical の順に並んでいる。
   let targetSegmentIndex = segmentsForLogicalLine.findIndex(
     ([, startColInLogical], index) => {
       const nextStartColInLogical =
@@ -1568,6 +1725,7 @@ function calculateVisualCursorFromLayout(
   );
 
   // If not found, it means the cursor is at the end of the logical line.
+  // 見つからなければ、カーソルは論理行の末尾にある。
   if (targetSegmentIndex === -1) {
     if (logicalCol === 0) {
       targetSegmentIndex = 0;
@@ -1580,6 +1738,7 @@ function calculateVisualCursorFromLayout(
     segmentsForLogicalLine[targetSegmentIndex];
 
   // Find the coordinates in transformed space in order to conver to visual
+  // 表示座標に変換するため、まず表示変換後の座標を求める。
   const transformedToLogicalMap = transformedToLogicalMaps[logicalRow] ?? [];
   let transformedCol = 0;
   for (let i = 0; i < transformedToLogicalMap.length; i++) {
@@ -1611,13 +1770,14 @@ function calculateVisualCursorFromLayout(
 }
 
 // --- Start of reducer logic ---
+// 状態を更新する reducer の処理
 
 export interface TextBufferState {
   lines: string[];
   cursorRow: number;
   cursorCol: number;
   transformationsByLine: Transformation[][];
-  preferredCol: number | null; // This is the logical character offset in the visual line
+  preferredCol: number | null; // This is the logical character offset in the visual line（この表示行における論理上の文字位置。）
   undoStack: UndoHistoryEntry[];
   redoStack: UndoHistoryEntry[];
   clipboard: string | null;
@@ -1629,8 +1789,10 @@ export interface TextBufferState {
   expandedPaste: ExpandedPasteInfo | null;
   yankRegister: { text: string; linewise: boolean } | null;
   /** Inline image PastedContent entries, keyed by numeric ID (from [Image #N] placeholders). */
+  // インライン画像の PastedContent を、仮表示 [Image #N] の数値 ID をキーに保持する。
   imagePastedContent: Record<number, PastedContent>;
   /** Monotonically-increasing counter for the next image paste ID. */
+  // 次の画像貼り付け ID に使う、単調に増加するカウンター。
   nextImagePasteId: number;
 }
 
@@ -1805,6 +1967,7 @@ export type TextBufferAction =
       payload: { movement: 'h' | 'j' | 'k' | 'l'; count: number };
     }
   // New vim actions for stateless command handling
+  // 状態を持たずにコマンドを処理するための新しい Vim 操作。
   | { type: 'vim_move_left'; payload: { count: number } }
   | { type: 'vim_move_right'; payload: { count: number } }
   | { type: 'vim_move_up'; payload: { count: number } }
@@ -1916,6 +2079,7 @@ function textBufferReducerLogic(
         newCursorCol = 0;
       } else {
         // Default to 'end'
+        // 既定は end。
         newCursorRow = lines.length - 1;
         newCursorCol = cpLen(lines[newCursorRow] ?? '');
       }
@@ -1948,6 +2112,7 @@ function textBufferReducerLogic(
 
       if (action.isPaste) {
         // Normalize line endings for pastes
+        // 貼り付けるテキストの改行形式をそろえる。
         payload = payload.replace(/\r\n|\r/g, '\n');
         const lineCount = payload.split('\n').length;
         if (
@@ -2040,6 +2205,8 @@ function textBufferReducerLogic(
         ...snapshot,
         // Monotonic, like undo/redo: image ids handed out after the snapshot
         // was taken must not be reissued.
+        // 元に戻す・やり直す操作と同じく、画像 ID は増え続ける。
+        // スナップショット取得後に割り当てた ID を再利用しないため。
         nextImagePasteId: Math.max(
           state.nextImagePasteId,
           snapshot.nextImagePasteId,
@@ -2087,9 +2254,11 @@ function textBufferReducerLogic(
         currentState;
 
       // Early return if at start of buffer
+      // バッファの先頭ならここで処理を終える。
       if (cursorCol === 0 && cursorRow === 0) return currentState;
 
       // Check if cursor is at end of an atomic placeholder
+      // カーソルがひとまとまりに扱う仮表示の末尾にあるか調べる。
       const transformations = transformationsByLine[cursorRow] ?? [];
       const placeholder = findAtomicPlaceholderForBackspace(
         lines[cursorRow],
@@ -2105,6 +2274,7 @@ function textBufferReducerLogic(
           cpSlice(newLines[cursorRow], placeholder.end);
 
         // Recalculate transformations for the modified line
+        // 変更した行の表示変換を計算し直す。
         const newTransformations = [...nextState.transformationsByLine];
         newTransformations[cursorRow] = calculateTransformationsForLine(
           newLines[cursorRow],
@@ -2125,6 +2295,7 @@ function textBufferReducerLogic(
       }
 
       // Standard backspace logic
+      // 通常の Backspace の処理。
       const nextState = currentState;
       const newLines = [...nextState.lines];
       let newCursorRow = nextState.cursorRow;
@@ -2152,7 +2323,7 @@ function textBufferReducerLogic(
 
       const { newInfo: newExpandedPaste, isDetached } = shiftExpandedRegions(
         nextState.expandedPaste,
-        nextState.cursorRow + lineDelta, // shift based on the line that was removed
+        nextState.cursorRow + lineDelta, // shift based on the line that was removed（削除した行を基準に、行位置をずらす。）
         lineDelta,
         nextState.cursorRow,
       );
@@ -2190,6 +2361,7 @@ function textBufferReducerLogic(
       const { cursorRow, cursorCol, lines, visualLayout, preferredCol } = state;
 
       // Visual movements
+      // 表示上の行や列に沿った移動
       if (
         dir === 'left' ||
         dir === 'right' ||
@@ -2290,6 +2462,8 @@ function textBufferReducerLogic(
           // resulting transformed column can map to the same logical position
           // as the start of the next visual line — causing a stuck cursor.
           // Clamp to one position before the next segment's start to resolve.
+          // 左または上に移動したとき、折り返した表示行の末尾と次の行の先頭が同じ論理位置に対応すると、カーソルが動かなくなる。
+          // 次の区間の開始位置より1つ手前に収め、この折り返し境界での曖昧さを解消する。
           if (
             (dir === 'left' || dir === 'up' || dir === 'end') &&
             newVisualRow + 1 < visualToLogicalMap.length &&
@@ -2326,6 +2500,7 @@ function textBufferReducerLogic(
       }
 
       // Logical movements
+      // 論理上の行や列に沿った移動
       switch (dir) {
         case 'wordLeft': {
           if (cursorCol === 0 && cursorRow === 0) return state;
@@ -2392,6 +2567,7 @@ function textBufferReducerLogic(
         currentState;
 
       // Check if cursor is at start of an atomic placeholder
+      // カーソルがひとまとまりに扱う仮表示の先頭にあるか調べる。
       const transformations = transformationsByLine[cursorRow] ?? [];
       const placeholder = findAtomicPlaceholderForDelete(
         lines[cursorRow],
@@ -2407,6 +2583,7 @@ function textBufferReducerLogic(
           cpSlice(newLines[cursorRow], placeholder.end);
 
         // Recalculate transformations for the modified line
+        // 変更した行の表示変換を計算し直す。
         const newTransformations = [...nextState.transformationsByLine];
         newTransformations[cursorRow] = calculateTransformationsForLine(
           newLines[cursorRow],
@@ -2419,6 +2596,7 @@ function textBufferReducerLogic(
           ...nextState,
           lines: newLines,
           // cursorCol stays the same
+          // cursorCol は同じ位置を保つ。
           preferredCol: null,
           transformationsByLine: newTransformations,
           pastedContent,
@@ -2427,6 +2605,7 @@ function textBufferReducerLogic(
       }
 
       // Standard delete logic
+      // 通常の Delete の処理。
       const lineContent = currentLine(cursorRow);
       let lineDelta = 0;
       const nextState = currentState;
@@ -2469,6 +2648,8 @@ function textBufferReducerLogic(
     case 'delete_word_left': {
       // No-op guard: cursor at start of buffer. Return the original state
       // without pushing undo (see kill_line_right above).
+      // バッファの先頭では削除するものがない。
+      // 上の kill_line_right と同様、取り消し履歴を追加せず元の状態を返す。
       if (state.cursorCol === 0 && state.cursorRow === 0) {
         return state;
       }
@@ -2496,6 +2677,7 @@ function textBufferReducerLogic(
         newCursorCol = start;
       } else {
         // Act as a backspace
+        // Backspace と同じ動作にする。
         const prevLineContent = currentLine(cursorRow - 1);
         const currentLineContentVal = currentLine(cursorRow);
         beforeChangedLines = [prevLineContent, currentLineContentVal];
@@ -2540,6 +2722,7 @@ function textBufferReducerLogic(
 
       if (cursorCol >= lineLen) {
         // Act as a delete, joining with the next line
+        // Delete と同じく、次の行を現在の行につなげる。
         const nextLineContent = currentLine(cursorRow + 1);
         beforeChangedLines = [lineContent, nextLineContent];
         newLines[cursorRow] = lineContent + nextLineContent;
@@ -2571,6 +2754,8 @@ function textBufferReducerLogic(
       // No-op guard: cursor at end of the last line. Return the original state
       // WITHOUT pushing undo, so a no-op kill does not pad the undo stack or
       // clear the redo stack (pushUndo clears redo).
+      // 最終行の末尾では変更できないため、元の状態をそのまま返す。
+      // 何も削除していないのに取り消し履歴を増やしたり、pushUndo でやり直し履歴を消したりしない。
       if (
         state.cursorCol >= currentLineLen(state.cursorRow) &&
         state.cursorRow >= state.lines.length - 1
@@ -2600,6 +2785,7 @@ function textBufferReducerLogic(
         };
       } else if (cursorRow < lines.length - 1) {
         // Act as a delete
+        // Delete と同じ動作にする。
         const nextState = currentState;
         const nextLineContent = currentLine(cursorRow + 1);
         const newLines = [...nextState.lines];
@@ -2625,6 +2811,8 @@ function textBufferReducerLogic(
     case 'kill_line_left': {
       // No-op guard: cursor at column 0. Return the original state without
       // pushing undo (see kill_line_right above).
+      // カーソルが列0なら何も削除しない。
+      // 上の kill_line_right と同様、取り消し履歴を追加せず元の状態を返す。
       if (state.cursorCol === 0) {
         return state;
       }
@@ -2759,6 +2947,7 @@ function textBufferReducerLogic(
     }
 
     // Vim-specific operations
+    // Vim 固有の操作
     case 'vim_delete_word_forward':
     case 'vim_delete_word_backward':
     case 'vim_delete_word_end':
@@ -2830,6 +3019,7 @@ function textBufferReducerLogic(
       if (expandedPaste && expandedPaste.id === id) {
         const nextState = pushUndoLocal(state);
         // COLLAPSE: Restore original line with placeholder
+        // 折りたたむときは、仮表示が入った元の行に戻す。
         const newLines = [...nextState.lines];
         newLines.splice(
           expandedPaste.startLine,
@@ -2838,6 +3028,7 @@ function textBufferReducerLogic(
         );
 
         // Move cursor to end of collapsed placeholder
+        // 折りたたんだ仮表示の末尾にカーソルを移す。
         const newCursorRow = expandedPaste.startLine;
         const newCursorCol = cpLen(expandedPaste.prefix) + cpLen(id);
 
@@ -2851,8 +3042,10 @@ function textBufferReducerLogic(
         };
       } else {
         // EXPAND: Replace placeholder with content
+        // 展開するときは仮表示を実際の貼り付け内容に置き換える。
 
         // Collapse any existing expanded paste first
+        // すでに展開されている貼り付け範囲があれば、先に折りたたむ。
         let currentState = state;
         let targetRow = row;
         if (state.expandedPaste) {
@@ -2861,6 +3054,7 @@ function textBufferReducerLogic(
 
           if (targetRow !== undefined && targetRow > existingInfo.startLine) {
             // If we collapsed something above our target, our target row shifted up
+            // 対象の上にある範囲を折りたたむと、その分だけ対象行の位置が上がる。
             targetRow += lineDelta;
           }
 
@@ -2873,6 +3067,7 @@ function textBufferReducerLogic(
             },
           });
           // Update transformations because they are needed for finding the next placeholder
+          // 次の仮表示を探すために、表示変換の情報を更新する。
           currentState.transformationsByLine = calculateTransformations(
             currentState.lines,
           );
@@ -2882,6 +3077,7 @@ function textBufferReducerLogic(
         if (!content) return currentState;
 
         // Find line and position containing exactly this placeholder
+        // 対象とする仮表示がある行と位置を正確に探す。
         let lineIndex = -1;
         let placeholderStart = -1;
 
@@ -2889,6 +3085,7 @@ function textBufferReducerLogic(
           const transforms = currentState.transformationsByLine[idx] ?? [];
 
           // Precise match by col
+          // 列位置が一致するものを探す。
           let transform = transforms.find(
             (t) =>
               t.type === 'paste' &&
@@ -2899,6 +3096,7 @@ function textBufferReducerLogic(
 
           if (!transform) {
             // Fallback to first match on line
+            // 見つからない場合は、その行で最初に一致したものを使う。
             transform = transforms.find(
               (t) => t.type === 'paste' && t.id === id,
             );
@@ -2913,6 +3111,7 @@ function textBufferReducerLogic(
         };
 
         // Try provided row first for precise targeting
+        // 対象を正確に見つけるため、まず指定された行を調べる。
         if (targetRow >= 0 && targetRow < currentState.lines.length) {
           tryFindOnLine(targetRow);
         }
@@ -2932,15 +3131,18 @@ function textBufferReducerLogic(
         const suffix = cpSlice(line, placeholderStart + cpLen(id));
 
         // Split content into lines
+        // 貼り付けた内容を行に分ける。
         const contentLines = content.split('\n');
         const newLines = [...nextState.lines];
 
         let expandedLines: string[];
         if (contentLines.length === 1) {
           // Single-line content
+          // 1行の内容。
           expandedLines = [prefix + contentLines[0] + suffix];
         } else {
           // Multi-line content
+          // 複数行の内容。
           expandedLines = [
             prefix + contentLines[0],
             ...contentLines.slice(1, -1),
@@ -2951,6 +3153,7 @@ function textBufferReducerLogic(
         newLines.splice(lineIndex, 1, ...expandedLines);
 
         // Move cursor to end of expanded content (before suffix)
+        // カーソルを、後続の文字列の直前にある展開内容の末尾に移す。
         const newCursorRow = lineIndex + expandedLines.length - 1;
         const lastExpandedLine = expandedLines[expandedLines.length - 1];
         const newCursorCol = cpLen(lastExpandedLine) - cpLen(suffix);
@@ -3032,6 +3235,7 @@ export function textBufferReducer(
 }
 
 // --- End of reducer logic ---
+// reducer による状態更新はここまで。
 
 export function useTextBuffer({
   initialText = '',
@@ -3130,6 +3334,8 @@ export function useTextBuffer({
   // Guard: when viewport height is 0 (e.g. during ConPTY layout transition),
   // skip scroll computation entirely to prevent infinite oscillation between
   // scroll positions 0 and 1 that freezes the event loop.
+  // ConPTY のレイアウト切り替え中などで表示領域の高さが0なら、スクロール位置を計算しない。
+  // 位置0と1の間を際限なく行き来してイベントループが止まるのを防ぐ。
   if (height > 0) {
     if (visualCursor[0] < scrollRowState) {
       newVisualScrollRow = visualCursor[0];
@@ -3196,6 +3402,9 @@ export function useTextBuffer({
         // mount (SMB, mapped Windows drive, FUSE) blocks the Node event loop
         // and freezes the whole TUI, swallowing even ESC and Ctrl+C. Probe
         // asynchronously and insert once the answer is known.
+        // ドロップされたパスの確認にはファイルシステムへのアクセスが必要。
+        // 応答しないネットワークマウントなどに同期的な stat を実行すると、Node のイベントループが止まり、Esc も Ctrl+C も受け付けなくなる。
+        // SMB、Windows の割り当てドライブ、FUSE なども想定し、非同期で調べ、結果が分かった時点で挿入する。
         void parsePastedPaths(ch.trim())
           .then((processed) => {
             dispatchInsert(processed ?? ch, paste);
@@ -3306,6 +3515,7 @@ export function useTextBuffer({
   }, []);
 
   // Vim-specific operations
+  // Vim 固有の操作
   const vimDeleteWordForward = useCallback((count: number): void => {
     dispatch({ type: 'vim_delete_word_forward', payload: { count } });
   }, []);
@@ -3402,6 +3612,7 @@ export function useTextBuffer({
   );
 
   // New vim navigation and operation methods
+  // 新たに加えた Vim の移動・編集操作。
   const vimMoveLeft = useCallback((count: number): void => {
     dispatch({ type: 'vim_move_left', payload: { count } });
   }, []);
@@ -3587,8 +3798,10 @@ export function useTextBuffer({
       pathMod.join(os.tmpdir(), `${BRAND_CLI_SLUG}-edit-`),
     );
     // .md so GUI editors syntax-highlight the prompt.
+    // GUI エディターでプロンプトを Markdown として色分けできるよう、拡張子に .md を使う。
     const filePath = pathMod.join(tmpDir, 'buffer.md');
     // Expand paste placeholders so user sees full content in editor
+    // 外部エディターで全文を読めるよう、貼り付けの仮表示を展開する。
     const expandedText = expandPastePlaceholders(text, pastedContent);
     fs.writeFileSync(filePath, expandedText, 'utf8');
 
@@ -3606,6 +3819,7 @@ export function useTextBuffer({
       newText = newText.replace(/\r\n?/g, '\n');
 
       // Attempt to re-collapse unchanged pasted content back into placeholders
+      // 変更されていない貼り付け内容は、可能なら仮表示に折りたたみ直す。
       const sortedPlaceholders = Object.entries(pastedContent).sort(
         (a, b) => b[1].length - a[1].length,
       );
@@ -3619,22 +3833,28 @@ export function useTextBuffer({
       // every round trip through the editor adds another blank line. This has
       // to run *after* re-collapsing: a pasted block that already ends in \n
       // would no longer match its placeholder if we trimmed first.
+      // 多くのエディターがファイル末尾に付ける改行を1つだけ取り除き、開き直すたびに空行が増えるのを防ぐ。
+      // もともと改行で終わる貼り付け内容を先に切ると照合できなくなるため、仮表示へ折りたたみ直してから行う。
       newText = newText.replace(/\n$/, '');
 
       dispatch({ type: 'set_text', payload: newText, pushToUndo: false });
     } catch {
       // openFileInEditor already surfaced this to the user; reporting again
       // here is what produced the duplicate "external editor error" pair.
+      // エラーは openFileInEditor がすでに通知している。
+      // ここでも報告すると外部エディターのエラーが二重に表示される。
     } finally {
       try {
         fs.unlinkSync(filePath);
       } catch {
         /* ignore */
+        // 無視する
       }
       try {
         fs.rmdirSync(tmpDir);
       } catch {
         /* ignore */
+        // 無視する
       }
     }
   }, [text, pastedContent, stdin, setRawMode, getPreferredEditor]);
@@ -3709,6 +3929,7 @@ export function useTextBuffer({
         }
         // Always return false so the event propagates to AppContainer's
         // QUIT handler, which tracks the "press Ctrl+C twice to exit" count.
+        // 常に false を返し、Ctrl+C を2回押したら終了する回数を数える AppContainer の終了ハンドラーにもイベントを渡す。
         return false;
       }
       if (keyMatchers[Command.KILL_LINE_RIGHT](key)) {
@@ -3831,6 +4052,7 @@ export function useTextBuffer({
         visualToTransformedMap,
       } = visualLayout;
       // Clamp visRow to valid range
+      // visRow を有効な行の範囲に収める。
       const clampedVisRow = Math.max(
         0,
         Math.min(visRow, visualLines.length - 1),
@@ -3843,10 +4065,12 @@ export function useTextBuffer({
           transformedToLogicalMaps?.[logRow] ?? [];
 
         // Where does this visual line begin within the transformed line?
+        // この表示行の開始位置が、表示変換後の行のどの列に当たるかを求める。
         const startColInTransformed =
           visualToTransformedMap?.[clampedVisRow] ?? 0;
 
         // Handle wide characters: convert visual X position to character offset
+        // 幅の広い文字も考慮し、画面上の横位置を文字のオフセットに変換する。
         const codePoints = toCodePoints(visualLine);
         let currentVisX = 0;
         let charOffset = 0;
@@ -3854,8 +4078,10 @@ export function useTextBuffer({
         for (const char of codePoints) {
           const charWidth = getCachedStringWidth(char);
           // If the click is within this character
+          // クリック位置がこの文字の表示範囲に入っている場合。
           if (visCol < currentVisX + charWidth) {
             // Check if we clicked the second half of a wide character
+            // 幅の広い文字のうち、後半のセルがクリックされたかを調べる。
             if (charWidth > 1 && visCol >= currentVisX + charWidth / 2) {
               charOffset++;
             }
@@ -3866,9 +4092,11 @@ export function useTextBuffer({
         }
 
         // Clamp charOffset to length
+        // 文字のオフセットを文字列の長さの範囲に収める。
         charOffset = Math.min(charOffset, codePoints.length);
 
         // Map character offset through transformations to get logical position
+        // 表示変換の対応表をたどり、文字のオフセットから論理位置を求める。
         const transformedCol = Math.min(
           startColInTransformed + charOffset,
           Math.max(0, transformedToLogicalMap.length - 1),
@@ -3901,6 +4129,7 @@ export function useTextBuffer({
       } = visualLayout;
 
       // Clamp visRow to valid range
+      // visRow を有効な行の範囲に収める。
       const clampedVisRow = Math.max(
         0,
         Math.min(visRow, visualLines.length - 1),
@@ -3915,10 +4144,12 @@ export function useTextBuffer({
       const transformedToLogicalMap = transformedToLogicalMaps?.[logRow] ?? [];
 
       // Where does this visual line begin within the transformed line?
+      // この表示行の開始位置が、表示変換後の行のどの列に当たるかを求める。
       const startColInTransformed =
         visualToTransformedMap?.[clampedVisRow] ?? 0;
 
       // Handle wide characters: convert visual X position to character offset
+      // 幅の広い文字も考慮し、画面上の横位置を文字のオフセットに変換する。
       const codePoints = toCodePoints(visualLine);
       let currentVisX = 0;
       let charOffset = 0;
@@ -4045,6 +4276,7 @@ export function useTextBuffer({
       handleInput,
       openInExternalEditor,
       // Vim-specific operations
+      // Vim 固有の操作
       vimDeleteWordForward,
       vimDeleteWordBackward,
       vimDeleteWordEnd,
@@ -4225,27 +4457,36 @@ export function useTextBuffer({
 
 export interface TextBuffer {
   // State
-  lines: string[]; // Logical lines
+  // バッファの状態
+  lines: string[]; // Logical lines（論理行の一覧。）
   text: string;
-  cursor: [number, number]; // Logical cursor [row, col]
+  cursor: [number, number]; // Logical cursor [row, col]（カーソルの論理位置を示す行と列。）
   /**
    * When the user moves the caret vertically we try to keep their original
    * horizontal column even when passing through shorter lines.  We remember
    * that *preferred* column in this field while the user is still travelling
    * vertically.  Any explicit horizontal movement resets the preference.
    */
-  preferredCol: number | null; // Preferred visual column
-  selectionAnchor: [number, number] | null; // Logical selection anchor
+  // カーソルを上下に動かす間は、途中に短い行があっても元の横位置をできるだけ保つ。
+  // この項目に移動先として優先する列を記録し、明示的に左右へ動かしたらリセットする。
+  preferredCol: number | null; // Preferred visual column（上下移動で優先する表示上の列。）
+  selectionAnchor: [number, number] | null; // Logical selection anchor（論理座標で表した選択範囲の起点。）
   pastedContent: Record<string, string>;
   /** Inline image PastedContent entries keyed by numeric ID ([Image #N]). */
+  // 仮表示 [Image #N] に対応する数値 ID をキーにした、インライン画像の PastedContent。
   imagePastedContent: Record<number, PastedContent>;
   /** Next image paste ID (monotonically increasing). */
+  // 次の画像貼り付けに使う、単調に増加する ID。
   nextImagePasteId: number;
   /** Atomically reserve image paste IDs before React publishes reducer state. */
+  // React が reducer の状態を反映する前に、画像貼り付け用の ID を重ならないよう確保する。
   reserveImagePasteIds: (count: number) => number[];
   /** Register an inline image paste. Inserts it into the tracking map; the caller inserts the placeholder separately. */
+  // インライン画像の貼り付け情報を追跡用のマップに登録する。
+  // 対応する仮表示は呼び出し側が別途挿入する。
   addImagePaste: (id: number, content: PastedContent) => void;
   /** Replace a deferred image only if the same preparation is still registered. */
+  // 準備中の画像は、同じ準備処理がまだ登録されている場合だけ置き換える。
   resolveImagePaste: (
     id: number,
     preparationId: string,
@@ -4253,32 +4494,39 @@ export interface TextBuffer {
   ) => void;
 
   // Visual state (handles wrapping)
-  allVisualLines: string[]; // All visual lines for the current text and viewport width.
-  viewportVisualLines: string[]; // The subset of visual lines to be rendered based on visualScrollRow and viewport.height
-  visualCursor: [number, number]; // Visual cursor [row, col] relative to the start of all visualLines
-  visualScrollRow: number; // Scroll position for visual lines (index of the first visible visual line)
-  viewportHeight: number; // The maximum height of the viewport
+  // 折り返しを考慮した表示状態
+  allVisualLines: string[]; // All visual lines for the current text and viewport width.（現在の本文を現在の表示幅で折り返したすべての行。）
+  viewportVisualLines: string[]; // The subset of visual lines to be rendered based on visualScrollRow and viewport.height（visualScrollRow と viewport.height に従い、表示行のうち描画する部分を取り出したもの。）
+  visualCursor: [number, number]; // Visual cursor [row, col] relative to the start of all visualLines（visualLines 全体の先頭を基準とした表示カーソルの位置 [row, col]。）
+  visualScrollRow: number; // Scroll position for visual lines (index of the first visible visual line)（スクロール後、画面の先頭に表示する表示行のインデックス。）
+  viewportHeight: number; // The maximum height of the viewport（表示領域の最大の高さ。）
   /**
    * For each visual line (by absolute index in allVisualLines) provides a tuple
    * [logicalLineIndex, startColInLogical] that maps where that visual line
    * begins within the logical buffer. Indices are code-point based.
    */
+  // allVisualLines 内の絶対インデックスで指定した各表示行について、開始位置を論理バッファー上の [logicalLineIndex, startColInLogical] で表す。
+  // 位置はコードポイント単位。
   visualToLogicalMap: Array<[number, number]>;
   /**
    * For each logical line, an array mapping transformed positions (in the transformed
    * line) back to logical column indices.
    */
+  // 論理行ごとに、変換後の行内の位置から元の論理列を引く対応表。
   transformedToLogicalMaps: number[][];
   /**
    * For each visual line (absolute index across all visual lines), the start index
    * within that logical line's transformed content.
    */
+  // 全表示行を通した番号を使い、各表示行が、対応する論理行の変換後の文字列のどこから始まるかを示す。
   visualToTransformedMap: number[];
   /** Cached transformations per logical line */
+  // 論理行ごとにキャッシュした表示変換の情報。
   transformationsByLine: Transformation[][];
   visualLayout: VisualLayout;
 
   // Actions
+  // バッファに対する操作
 
   /**
    * Replaces the entire buffer content with the provided text.
@@ -4286,6 +4534,9 @@ export interface TextBuffer {
    * skip adding the previous state to the undo stack (e.g. when restoring
    * text after a rewind where the previous empty state is not meaningful).
    */
+  // バッファ全体を指定の本文で置き換える。
+  // 既定では元に戻せる。
+  // 巻き戻し後に本文を復元する際、直前の空欄を履歴に残す意味がない場合などは、pushToUndo を false にして以前の状態を取り消し履歴に加えないようにする。
   setText: (
     text: string,
     cursorPosition?: 'start' | 'end' | number,
@@ -4294,6 +4545,7 @@ export interface TextBuffer {
   /**
    * Insert a single character or string without newlines.
    */
+  // 改行を含まない文字または文字列を挿入する。
   insert: (ch: string, opts?: { paste?: boolean }) => void;
   newline: () => void;
   backspace: () => void;
@@ -4312,6 +4564,10 @@ export interface TextBuffer {
    * @param text The new text to insert.
    * @returns True if the buffer was modified, false otherwise.
    */
+  // 指定範囲を text で置き換える。
+  // 単一行にも複数行にも対応する。
+  // startRow と endRow はどちらも範囲に含み、コードポイント単位の列では startCol を含めて endCol を含めない。
+  // バッファに変更があれば true、それ以外は false を返す。
   replaceRange: (
     startRow: number,
     startCol: number,
@@ -4325,25 +4581,33 @@ export interface TextBuffer {
    * whitespace *and* the word characters immediately preceding the caret are
    * removed.  If the caret is already at column‑0 this becomes a no-op.
    */
+  // 一般的なエディターや端末の Ctrl または Alt と Backspace の組み合わせと同じく、カーソルの左にある単語を削除する。
+  // 隣の空白とその手前に続く単語の文字を取り除く。
+  // すでに列0なら何もしない。
   deleteWordLeft: () => void;
   /**
    * Delete the word to the *right* of the caret, akin to many editors'
    * Ctrl/Alt+Delete shortcut.  Removes any whitespace/punctuation that
    * follows the caret and the next contiguous run of word characters.
    */
+  // 多くのエディターの Ctrl または Alt と Delete の組み合わせと同じく、カーソルの右にある単語を削除する。
+  // 直後の空白や句読点に続いて、その次に連続する単語の文字も取り除く。
   deleteWordRight: () => void;
 
   /**
    * Deletes text from the cursor to the end of the current line.
    */
+  // カーソルから現在の行の末尾までを削除する。
   killLineRight: () => void;
   /**
    * Deletes text from the start of the current line to the cursor.
    */
+  // 現在の行の先頭からカーソルまでを削除する。
   killLineLeft: () => void;
   /**
    * High level "handleInput" – receives what Ink gives us.
    */
+  // Ink が渡す入力をまとめて受け取る handleInput。
   handleInput: (key: Key) => boolean;
   /**
    * Opens the current buffer contents in the user's preferred terminal text
@@ -4360,6 +4624,11 @@ export interface TextBuffer {
    * continuing.  This mirrors Git's behaviour and simplifies downstream
    * control‑flow (callers can simply `await` the Promise).
    */
+  // 現在の本文をユーザーの優先エディターで開く。
+  // VISUAL または EDITOR の設定に従い、どちらもなければ vi を使う。
+  // エディターの終了を待って保存内容を読み直し、メモリ上のバッファを置き換える。
+  // 起動前に1回だけ状態を記録するため、一連の変更は1回の undo() で戻せる。
+  // Git と同様に呼び出し側がエディター終了まで待つことを保証するため、同期的なプロセス起動を使い、呼び出し側は Promise を待てばよい。
   openInExternalEditor: () => Promise<void>;
 
   replaceRangeByOffset: (
@@ -4369,11 +4638,14 @@ export interface TextBuffer {
   ) => void;
   getOffset: () => number;
   /** Capture the composer state for a stash / restore round trip. */
+  // 下書きの一時保管と復元のため、入力欄の現在の状態を記録する。
   getSnapshot: () => TextBufferSnapshot;
   /**
    * Replace the buffer with a previously captured snapshot. Not undoable: the
    * empty state a stash leaves behind is not meaningful history.
    */
+  // 保存済みのスナップショットでバッファを置き換える。
+  // 一時保管後の空欄を履歴に残す意味がないため、この操作自体は取り消し履歴に入れない。
   restoreSnapshot: (snapshot: TextBufferSnapshot) => void;
   moveToOffset(offset: number): void;
   moveToVisualPosition(visualRow: number, visualCol: number): void;
@@ -4381,6 +4653,8 @@ export interface TextBuffer {
    * Convert visual coordinates to logical position without moving cursor.
    * Returns null if the position is out of bounds.
    */
+  // カーソルを移動せず、表示上の座標を論理位置に変換する。
+  // 範囲外なら null を返す。
   getLogicalPositionFromVisual(
     visualRow: number,
     visualCol: number,
@@ -4389,237 +4663,313 @@ export interface TextBuffer {
    * Check if a line index falls within an expanded paste region.
    * Returns the paste placeholder ID if found, null otherwise.
    */
+  // 指定した行が展開中の貼り付け範囲に含まれていれば、そのプレースホルダーの ID を返す。
+  // 該当しなければ null を返す。
   getExpandedPasteAtLine(lineIndex: number): string | null;
   /**
    * Toggle expansion state for a paste placeholder.
    * If collapsed, expands to show full content inline.
    * If expanded, collapses back to placeholder.
    */
+  // 貼り付け内容の表示を切り替える。
+  // 折りたたまれていればその場に全文を表示し、展開されていればプレースホルダーに戻す。
   togglePasteExpansion(id: string, row: number, col: number): void;
   /**
    * The current expanded paste info (read-only).
    */
+  // 現在展開している貼り付け内容の情報。
+  // 読み取り専用。
   expandedPaste: ExpandedPasteInfo | null;
 
   // Vim-specific operations
+  // Vim 固有の操作
   /**
    * Delete N words forward from cursor position (vim 'dw' command)
    */
+  // カーソルから先へ N 単語分を削除する（Vim の dw）。
   vimDeleteWordForward: (count: number) => void;
   /**
    * Delete N words backward from cursor position (vim 'db' command)
    */
+  // カーソルから手前へ N 単語分を削除する（Vim の db）。
   vimDeleteWordBackward: (count: number) => void;
   /**
    * Delete to end of N words from cursor position (vim 'de' command)
    */
+  // カーソルから N 番目の単語の末尾までを削除する（Vim の de）。
   vimDeleteWordEnd: (count: number) => void;
   /**
    * Delete N big words forward from cursor position (vim 'dW' command)
    */
+  // カーソルから先へ、空白区切りで N 語分を削除する（Vim の dW）。
   vimDeleteBigWordForward: (count: number) => void;
   /**
    * Delete N big words backward from cursor position (vim 'dB' command)
    */
+  // カーソルから手前へ、空白区切りで N 語分を削除する（Vim の dB）。
   vimDeleteBigWordBackward: (count: number) => void;
   /**
    * Delete to end of N big words from cursor position (vim 'dE' command)
    */
+  // カーソルから、空白区切りで N 番目の語の末尾までを削除する（Vim の dE）。
   vimDeleteBigWordEnd: (count: number) => void;
   /**
    * Change N words forward from cursor position (vim 'cw' command)
    */
+  // カーソルから先へ N 単語分を変更する（Vim の cw）。
   vimChangeWordForward: (count: number) => void;
   /**
    * Change N words backward from cursor position (vim 'cb' command)
    */
+  // カーソルから手前へ N 単語分を変更する（Vim の cb）。
   vimChangeWordBackward: (count: number) => void;
   /**
    * Change to end of N words from cursor position (vim 'ce' command)
    */
+  // カーソルから N 番目の単語の末尾までを変更する（Vim の ce）。
   vimChangeWordEnd: (count: number) => void;
   /**
    * Change N big words forward from cursor position (vim 'cW' command)
    */
+  // カーソルから先へ、空白区切りで N 語分を変更する（Vim の cW）。
   vimChangeBigWordForward: (count: number) => void;
   /**
    * Change N big words backward from cursor position (vim 'cB' command)
    */
+  // カーソルから手前へ、空白区切りで N 語分を変更する（Vim の cB）。
   vimChangeBigWordBackward: (count: number) => void;
   /**
    * Change to end of N big words from cursor position (vim 'cE' command)
    */
+  // カーソルから、空白区切りで N 番目の語の末尾までを変更する（Vim の cE）。
   vimChangeBigWordEnd: (count: number) => void;
   /**
    * Delete N lines from cursor position (vim 'dd' command)
    */
+  // 現在の行から N 行を削除する（Vim の dd）。
   vimDeleteLine: (count: number) => void;
   /**
    * Change N lines from cursor position (vim 'cc' command)
    */
+  // 現在の行から N 行を変更する（Vim の cc）。
   vimChangeLine: (count: number) => void;
   /**
    * Delete from cursor to end of line (vim 'D' command)
    * With count > 1, deletes to end of current line plus (count-1) additional lines
    */
+  // カーソルから行末までを削除する（Vim の D）。
+  // 回数が 1 より大きい場合は、さらに後続の count − 1 行を削除する。
   vimDeleteToEndOfLine: (count?: number) => void;
   /**
    * Delete from start of line to cursor (vim 'd0' command)
    */
+  // 行頭からカーソルまでを削除する（Vim の d0）。
   vimDeleteToStartOfLine: () => void;
   /**
    * Change from cursor to end of line (vim 'C' command)
    * With count > 1, changes to end of current line plus (count-1) additional lines
    */
+  // カーソルから行末までを変更する（Vim の C）。
+  // 回数が 1 より大きい場合は、さらに後続の count − 1 行を変更する。
   vimChangeToEndOfLine: (count?: number) => void;
   /**
    * Delete from cursor to first non-whitespace character (vim 'd^' command)
    */
+  // カーソルから行頭側の最初の空白以外の文字までを削除する（Vim の d^）。
   vimDeleteToFirstNonWhitespace: () => void;
   /**
    * Change from cursor to start of line (vim 'c0' command)
    */
+  // カーソルから行頭までを変更する（Vim の c0）。
   vimChangeToStartOfLine: () => void;
   /**
    * Change from cursor to first non-whitespace character (vim 'c^' command)
    */
+  // カーソルから行頭側の最初の空白以外の文字までを変更する（Vim の c^）。
   vimChangeToFirstNonWhitespace: () => void;
   /**
    * Delete from current line to first line (vim 'dgg' command)
    */
+  // 現在の行から先頭行までを削除する（Vim の dgg）。
   vimDeleteToFirstLine: (count: number) => void;
   /**
    * Delete from current line to last line (vim 'dG' command)
    */
+  // 現在の行から最終行までを削除する（Vim の dG）。
   vimDeleteToLastLine: (count: number) => void;
   /**
    * Change movement operations (vim 'ch', 'cj', 'ck', 'cl' commands)
    */
+  // カーソルの移動方向に応じた範囲を変更する（Vim の ch、cj、ck、cl）。
   vimChangeMovement: (movement: 'h' | 'j' | 'k' | 'l', count: number) => void;
   /**
    * Move cursor left N times (vim 'h' command)
    */
+  // カーソルを左へ N 回移動する（Vim の h）。
   vimMoveLeft: (count: number) => void;
   /**
    * Move cursor right N times (vim 'l' command)
    */
+  // カーソルを右へ N 回移動する（Vim の l）。
   vimMoveRight: (count: number) => void;
   /**
    * Move cursor up N times (vim 'k' command)
    */
+  // カーソルを上へ N 回移動する（Vim の k）。
   vimMoveUp: (count: number) => void;
   /**
    * Move cursor down N times (vim 'j' command)
    */
+  // カーソルを下へ N 回移動する（Vim の j）。
   vimMoveDown: (count: number) => void;
   /**
    * Move cursor forward N words (vim 'w' command)
    */
+  // カーソルを N 単語分先へ移動する（Vim の w）。
   vimMoveWordForward: (count: number) => void;
   /**
    * Move cursor backward N words (vim 'b' command)
    */
+  // カーソルを N 単語分手前へ移動する（Vim の b）。
   vimMoveWordBackward: (count: number) => void;
   /**
    * Move cursor to end of Nth word (vim 'e' command)
    */
+  // カーソルを N 番目の単語の末尾へ移動する（Vim の e）。
   vimMoveWordEnd: (count: number) => void;
   /**
    * Move cursor forward N big words (vim 'W' command)
    */
+  // カーソルを、空白区切りで N 語分先へ移動する（Vim の W）。
   vimMoveBigWordForward: (count: number) => void;
   /**
    * Move cursor backward N big words (vim 'B' command)
    */
+  // カーソルを、空白区切りで N 語分手前へ移動する（Vim の B）。
   vimMoveBigWordBackward: (count: number) => void;
   /**
    * Move cursor to end of Nth big word (vim 'E' command)
    */
+  // カーソルを、空白区切りで N 番目の語の末尾へ移動する（Vim の E）。
   vimMoveBigWordEnd: (count: number) => void;
   /**
    * Delete N characters at cursor (vim 'x' command)
    */
+  // カーソル位置から N 文字を削除する（Vim の x）。
   vimDeleteChar: (count: number) => void;
   /** Delete N characters before cursor (vim 'X') */
+  // カーソルの手前の N 文字を削除する（Vim の X）。
   vimDeleteCharBefore: (count: number) => void;
   /** Toggle case of N characters at cursor (vim '~') */
+  // カーソル位置から N 文字の大文字と小文字を入れ替える（Vim の ~）。
   vimToggleCase: (count: number) => void;
   /** Replace N characters at cursor with char, stay in NORMAL mode (vim 'r') */
+  // カーソル位置から N 文字を指定文字で置き換え、ノーマルモードを保つ（Vim の r）。
   vimReplaceChar: (char: string, count: number) => void;
   /** Move to Nth occurrence of char forward on line; till=true stops before it (vim 'f'/'t') */
+  // 同じ行を先へ検索し、指定文字が N 回目に現れる位置へ移動する。
+  // till が true ならその直前で止まる（Vim の f と t）。
   vimFindCharForward: (char: string, count: number, till: boolean) => void;
   /** Move to Nth occurrence of char backward on line; till=true stops after it (vim 'F'/'T') */
+  // 同じ行を手前へ検索し、指定文字が N 回目に現れる位置へ移動する。
+  // till が true ならその直後で止まる（Vim の F と T）。
   vimFindCharBackward: (char: string, count: number, till: boolean) => void;
   /** Delete from cursor to Nth occurrence of char forward; till=true excludes the char (vim 'df'/'dt') */
+  // カーソルから先へ検索し、指定文字が N 回目に現れる位置までを削除する。
+  // till が true ならその文字を残す（Vim の df と dt）。
   vimDeleteToCharForward: (char: string, count: number, till: boolean) => void;
   /** Delete from Nth occurrence of char backward to cursor; till=true excludes the char (vim 'dF'/'dT') */
+  // カーソルから手前へ検索し、指定文字が N 回目に現れる位置からカーソルまでを削除する。
+  // till が true ならその文字を残す（Vim の dF と dT）。
   vimDeleteToCharBackward: (char: string, count: number, till: boolean) => void;
   /**
    * Enter insert mode at cursor (vim 'i' command)
    */
+  // カーソル位置で挿入モードに入る（Vim の i）。
   vimInsertAtCursor: () => void;
   /**
    * Enter insert mode after cursor (vim 'a' command)
    */
+  // カーソルの直後で挿入モードに入る（Vim の a）。
   vimAppendAtCursor: () => void;
   /**
    * Open new line below and enter insert mode (vim 'o' command)
    */
+  // 下に新しい行を開いて挿入モードに入る（Vim の o）。
   vimOpenLineBelow: () => void;
   /**
    * Open new line above and enter insert mode (vim 'O' command)
    */
+  // 上に新しい行を開いて挿入モードに入る（Vim の O）。
   vimOpenLineAbove: () => void;
   /**
    * Move to end of line and enter insert mode (vim 'A' command)
    */
+  // 行末に移動して挿入モードに入る（Vim の A）。
   vimAppendAtLineEnd: () => void;
   /**
    * Move to first non-whitespace and enter insert mode (vim 'I' command)
    */
+  // 行頭側の最初の空白以外の文字に移動して挿入モードに入る（Vim の I）。
   vimInsertAtLineStart: () => void;
   /**
    * Move cursor to beginning of line (vim '0' command)
    */
+  // カーソルを行頭へ移動する（Vim の 0）。
   vimMoveToLineStart: () => void;
   /**
    * Move cursor to end of line (vim '$' command)
    */
+  // カーソルを行末へ移動する（Vim の $）。
   vimMoveToLineEnd: () => void;
   /**
    * Move cursor to first non-whitespace character (vim '^' command)
    */
+  // カーソルを行頭側の最初の空白以外の文字へ移動する（Vim の ^）。
   vimMoveToFirstNonWhitespace: () => void;
   /**
    * Move cursor to first line (vim 'gg' command)
    */
+  // カーソルを先頭行へ移動する（Vim の gg）。
   vimMoveToFirstLine: () => void;
   /**
    * Move cursor to last line (vim 'G' command)
    */
+  // カーソルを最終行へ移動する（Vim の G）。
   vimMoveToLastLine: () => void;
   /**
    * Move cursor to specific line number (vim '[N]G' command)
    */
+  // カーソルを指定した行番号へ移動する（Vim の [N]G）。
   vimMoveToLine: (lineNumber: number) => void;
   /**
    * Handle escape from insert mode (moves cursor left if not at line start)
    */
+  // Esc で挿入モードを抜ける。
+  // 行頭以外ではカーソルを左へ移動する。
   vimEscapeInsertMode: () => void;
   /** Yank N lines into the unnamed register (vim 'yy' / 'Nyy') */
+  // 現在の行から N 行を無名レジスターへコピーする（Vim の yy または Nyy）。
   vimYankLine: (count: number) => void;
   /** Yank forward N words into the unnamed register (vim 'yw') */
+  // カーソルから先へ N 単語分を無名レジスターへコピーする（Vim の yw）。
   vimYankWordForward: (count: number) => void;
   /** Yank forward N big words into the unnamed register (vim 'yW') */
+  // カーソルから先へ、空白区切りで N 語分を無名レジスターへコピーする（Vim の yW）。
   vimYankBigWordForward: (count: number) => void;
   /** Yank to end of N words into the unnamed register (vim 'ye') */
+  // カーソルから N 番目の単語の末尾までを無名レジスターへコピーする（Vim の ye）。
   vimYankWordEnd: (count: number) => void;
   /** Yank to end of N big words into the unnamed register (vim 'yE') */
+  // カーソルから、空白区切りで N 番目の語の末尾までを無名レジスターへコピーする（Vim の yE）。
   vimYankBigWordEnd: (count: number) => void;
   /** Yank from cursor to end of line into the unnamed register (vim 'y$') */
+  // カーソルから行末までを無名レジスターへコピーする（Vim の y$）。
   vimYankToEndOfLine: (count: number) => void;
   /** Paste the unnamed register after cursor (vim 'p') */
+  // 無名レジスターの内容をカーソルの直後に貼り付ける（Vim の p）。
   vimPasteAfter: (count: number) => void;
   /** Paste the unnamed register before cursor (vim 'P') */
+  // 無名レジスターの内容をカーソルの直前に貼り付ける（Vim の P）。
   vimPasteBefore: (count: number) => void;
 }

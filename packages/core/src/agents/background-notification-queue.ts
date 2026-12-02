@@ -5,6 +5,11 @@
  */
 
 /**
+ *
+ * 日本語
+ * 待機中のバックグラウンド通知に上限を設ける、対話 TUI と ACP Session が共有する受け付けルールです。ヘッドレス CLI のローカルキューには、ここでは上限を適用しません。
+ * どちらのフロントエンドも、セッションが待機状態に入るとキューの通知をモデルのターンにします。上限がなければ、ポーリングのたびに通知するモニターや、同時に完了する 10 個のバックグラウンドエージェントでキューが際限なく増え、滞留分を一度に一ターンへ渡します。通知の件数を制限し、置き換えられない結果を残しながら繰り返しの多い通知を先に除きます。
+ * 上限超過による破棄は通知します。呼び出し元が各破棄を DroppedNotificationTally に記録し、次の対応する通知ターンへ要約を一行追加します。通常の取り出しでも配信せず除く、キャンセル済みモニターの途中経過は記録を省略できます。
  * @fileoverview Admission rule shared by the two front ends that cap queued
  * background notifications: the interactive TUI and the ACP `Session`.
  * The headless CLI's local queue is not capped here.
@@ -30,38 +35,48 @@
  * `QWEN_CODE_MAX_BACKGROUND_AGENTS` can raise fan-out past this cap, at which
  * point protected agent results are dropped rather than evicted and the loss
  * is reported.
+ *
+ * 日本語
+ * TUI と ACP セッションで待機中のバックグラウンド通知に適用する絶対上限です。
+ * 既定のバックグラウンドエージェントの同時実行枠 10 件より大きく設定しています。QWEN_CODE_MAX_BACKGROUND_AGENTS で同時実行数をこの上限より大きくすると、すでに入っている保護済みの結果を押し出さず、新しく届いた結果を破棄してその事実を報告します。
  */
 export const MAX_BACKGROUND_NOTIFICATION_QUEUE = 20;
 
-/** Producer that queued a notification. */
+/** Producer that queued a notification. （通知をキューへ追加した処理です。） */
 export type BackgroundNotificationKind =
   | 'agent'
   | 'shell'
   | 'monitor'
   | 'workflow'
   | 'cron'
-  /** A message from another session, accepted by this one's inbound gate. */
+  /** A message from another session, accepted by this one's inbound gate. （このセッションの受信判定を通った、別セッションからのメッセージです。） */
   | 'peer';
 
-/** The slice of a queued notification the admission rule looks at. */
+/** The slice of a queued notification the admission rule looks at. （受け付けの判定が参照する、待機中の通知の一部分です。） */
 export interface AdmissibleNotification {
   kind: BackgroundNotificationKind;
   /**
    * Registry id (agent / shell / monitor / workflow) or cron job id. Used
    * only to name what was lost in the dropped summary.
+   *
+   * 日本語
+   * エージェント、シェル、モニター、ワークフローのレジストリ ID、または cron のジョブ ID です。破棄した対象を要約で示す場合だけ使います。
    */
   taskId?: string;
   /**
    * A monitor's interim pulse (`status: 'running'`). Interim pulses are
    * repetitive by nature — the next poll supersedes this one — so they are
    * evicted before anything else.
+   *
+   * 日本語
+   * モニターの途中経過（status: 'running'）です。次のポーリングで置き換わる情報なので、ほかの内容より先に除去します。
    */
   interim?: boolean;
-  /** The result was durably recorded before live delivery was attempted. */
+  /** The result was durably recorded before live delivery was attempted. （リアルタイムの配信を試す前に、結果を永続化しました。） */
   persisted?: boolean;
 }
 
-/** What the caller should do with an incoming notification. */
+/** What the caller should do with an incoming notification. （新しく通知が届いたときに呼び出し元が行う処理です。） */
 export type NotificationAdmission<T> =
   | { action: 'push' }
   | { action: 'evict'; index: number; evicted: T }
@@ -73,6 +88,9 @@ export interface NotificationAdmissionOptions<T> {
    * Items the rule may never evict, by queue index. Defaults to "nothing is
    * protected". The index lets a caller consult state that lives outside the
    * queued item itself (the ACP session's todo-stop-guard work chain, say).
+   *
+   * 日本語
+   * 除去対象にしてはいけない項目を、キュー上のインデックスで指定します。既定ではすべて除去候補です。インデックスがあるため、ACP セッションの todo-stop-guard の作業の連鎖など、通知自体の外にある状態も参照できます。
    */
   isProtected?: (item: T, index: number) => boolean;
 }
@@ -91,6 +109,13 @@ export interface NotificationAdmissionOptions<T> {
  *   irreplaceable result for another.
  *
  * Never mutates `queue`.
+ *
+ * 日本語
+ * incoming が queue に届いたときの扱いを決めます。
+ * 件数が max 未満なら追加します。
+ * 満杯なら、保護されていない最も古いモニターの途中経過を除きます。該当する項目がなく、新着が途中経過なら新着を破棄します。次のポーリングで繰り返される通知のために、終了した処理の結果の唯一のコピーを除かないためです。それ以外なら、保護されていない最も古い項目を除きます。
+ * すべての項目が保護されている場合は、新着も保護対象であっても破棄します。キューにある保護済みの項目を除くと、別の取り替えのきかない結果が失われます。
+ * queue は変更しません。
  */
 export function decideNotificationAdmission<T extends AdmissibleNotification>(
   queue: readonly T[],
@@ -111,6 +136,10 @@ export function decideNotificationAdmission<T extends AdmissibleNotification>(
 
   // Oldest interim pulse first — the queue is append-ordered, so the first
   // matching index is the oldest.
+  //
+  // 日本語
+  // 最も古い途中経過を先に選びます。キューには到着順に追加するため、
+  // 該当する最初のインデックスが最も古い項目です。
   const interimIndex = unprotected.find((index) => queue[index]!.interim);
   if (interimIndex === undefined && incoming.interim) {
     return { action: 'drop', reason: 'superseded-pulse' };
@@ -123,7 +152,7 @@ export function decideNotificationAdmission<T extends AdmissibleNotification>(
   };
 }
 
-/** Plural-aware noun for each producer, used in the dropped summary. */
+/** Plural-aware noun for each producer, used in the dropped summary. （破棄した通知の要約に使う、通知元ごとの単数形と複数形の名詞です。） */
 function droppedNoun(
   kind: BackgroundNotificationKind,
   interim: boolean,
@@ -146,7 +175,7 @@ function droppedNoun(
   return count === 1 ? singular : `${singular}s`;
 }
 
-/** Ordering of the per-kind clauses in the summary; stable across drains. */
+/** Ordering of the per-kind clauses in the summary; stable across drains. （要約に含める種類別の節の順序です。キューを取り出すたびに変わらないよう固定します。） */
 const GROUP_ORDER = {
   agent: [false],
   workflow: [false],
@@ -156,7 +185,7 @@ const GROUP_ORDER = {
   peer: [false],
 } as const satisfies Record<BackgroundNotificationKind, readonly boolean[]>;
 
-/** At most this many task ids are named per group before eliding the rest. */
+/** At most this many task ids are named per group before eliding the rest. （グループごとに、この件数までタスク ID を個別に表示し、残りは省略します。） */
 const MAX_NAMED_IDS_PER_GROUP = 3;
 
 interface DroppedGroup {
@@ -175,6 +204,10 @@ function groupKey(item: AdmissibleNotification): string {
  * Overflow arrives in bursts, so per-loss lines would reproduce the very
  * flooding the cap exists to stop. The tally instead accumulates and hands
  * the caller one summary to fold into the next turn.
+ *
+ * 日本語
+ * キューの上限を超えたため失われた通知を、次にキューを取り出して報告するまで数えます。
+ * 上限超過が立て続けに起きたときに一件ずつ報告すると、上限で防ぐはずの通知の急増が起こります。呼び出し元が次のターンに加える要約を一つだけ返すよう、件数を蓄積します。
  */
 export class DroppedNotificationTally {
   private readonly groups = new Map<string, DroppedGroup>();
@@ -199,7 +232,7 @@ export class DroppedNotificationTally {
     return this.total;
   }
 
-  /** Discards everything recorded so far without producing a summary. */
+  /** Discards everything recorded so far without producing a summary. （これまで記録した件数をすべて破棄し、要約を返しません。） */
   clear(): void {
     this.groups.clear();
     this.total = 0;
@@ -208,6 +241,9 @@ export class DroppedNotificationTally {
   /**
    * Returns the summary for everything recorded since the last call and
    * resets. `undefined` when there is nothing to report.
+   *
+   * 日本語
+   * 前回の呼び出しから記録した内容の要約を返し、件数をリセットします。報告する内容がなければ undefined です。
    */
   take():
     | {
@@ -249,6 +285,10 @@ export class DroppedNotificationTally {
             clauses.push(`${group.count} ${noun}${names}`);
             // A cron prompt and a peer message are not tasks: neither has
             // an entry in the task registry for the model to go and read.
+            //
+            // 日本語
+            // cron のプロンプトと別セッションからのメッセージは、タスクとして扱いません。
+            // どちらにも、モデルが読み出せるタスクレジストリの項目がありません。
             hasInspectableLoss ||= kind !== 'cron' && kind !== 'peer';
             hasCronLoss ||= kind === 'cron';
             hasPeerLoss ||= kind === 'peer';

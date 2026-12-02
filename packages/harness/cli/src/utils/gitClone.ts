@@ -16,6 +16,9 @@ import {
  * @param installMetadata The repository source and optional ref to check out.
  * @param destination The destination path to clone the repository to.
  */
+// Git リポジトリを指定したローカルパスにクローンする。
+// 引数：installMetadata：リポジトリの取得元と、任意のチェックアウト対象 ref。
+// 引数：destination：リポジトリをクローンする先のパス。
 export async function cloneFromGit(
   installMetadata: ExtensionInstallMetadata,
   destination: string,
@@ -37,6 +40,7 @@ export async function cloneFromGit(
         }
       } catch {
         // If source is not a valid URL, we don't inject the token.
+        // 取得元が有効な URL でなければトークンを挿入しない。
       }
     }
     await execInternalGit(
@@ -59,6 +63,7 @@ export async function cloneFromGit(
     await execInternalGit(['fetch', '--', remotes[0], refToFetch], destination);
 
     // After fetching, checkout FETCH_HEAD to get the content of the fetched ref.
+    // フェッチ後は FETCH_HEAD をチェックアウトして、取得した参照の内容を取り出す。
     await execInternalGit(['checkout', 'FETCH_HEAD'], destination);
   } catch (error) {
     throw new Error(

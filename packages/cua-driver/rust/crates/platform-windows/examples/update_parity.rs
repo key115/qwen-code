@@ -1,4 +1,7 @@
 //! Parity check for `cua-driver update` (no --apply, network-dependent).
+//!
+//! `cua-driver update` の動作を参照実装と照合する。
+//! --apply は指定せず、ネットワークに依存する。
 
 use std::process::Command;
 
@@ -20,6 +23,7 @@ fn main() {
     println!("{}", stdout.chars().take(500).collect::<String>());
 
     // Always-present lines.
+    // 常に表示される行。
     assert!(
         stdout.contains("Current version:"),
         "missing 'Current version:' header"
@@ -33,6 +37,10 @@ fn main() {
     //   - "Already up to date." (current ≥ latest published)
     //   - "New version available:" (current < latest published)
     //   - "Could not reach GitHub" (network failure)
+    // 結果はいずれか一つ。
+    // - 「Already up to date.」。現在のバージョンが最新の公開版以上。
+    // - 「New version available:」。現在のバージョンが最新の公開版より古い。
+    // - 「Could not reach GitHub」。ネットワークエラー。
     let outcome_present = stdout.contains("Already up to date")
         || stdout.contains("New version available:")
         || stdout.contains("Could not reach GitHub");
@@ -44,6 +52,9 @@ fn main() {
     // Critical: if a new version IS reported, the tag prefix must be the Rust-
     // port one (`cua-driver-rs-v*`) — otherwise we'd be recommending the
     // Swift binary's version which would be a real-user bug.
+    // 新しいバージョンが報告された場合、タグの接頭辞は Rust 移植
+    // 版の `cua-driver-rs-v*` でなければならない。そうでないと
+    // Swift バイナリのバージョンをユーザーに誤って勧めてしまう。
     if stdout.contains("New version available:") {
         let line = stdout
             .lines()
@@ -53,6 +64,9 @@ fn main() {
         // Swift-style version that exists on the same repo but is for a
         // different binary.  We can't directly tell from the output, but
         // we can run with --apply mocked off (which we already are: no flag).
+        // 表示するバージョンは「0.1.2」のような数値形式。同じリポジトリの別のバイナリ用に
+        // 存在する Swift 形式のバージョンではない。出力だけでは直接判別できないが、
+        // --apply を無効にした条件で実行できる。ここではそのフラグを付けていない。
         println!("Found new version line: {line}");
     }
 

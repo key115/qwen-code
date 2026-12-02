@@ -77,6 +77,7 @@ describe('session-send-mcp', () => {
 
   it('loads the MCP server only when the command runs', async () => {
     // config.ts registers this command on every `qwen` start.
+    // config.ts は qwen の起動ごとにこのコマンドを登録する。
     const source = readFileSync(
       path.join(
         path.dirname(fileURLToPath(import.meta.url)),

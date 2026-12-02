@@ -106,6 +106,10 @@ describe('board ask records', () => {
     });
     // The on-disk record keeps its original shape; the transition is a read
     // projection, and listings expose it too (exit-code-3 depends on it).
+    //
+    // 日本語
+    // ディスク上のレコードは元の形式のままです。状態の遷移は読み取り側で反映し、
+    // 一覧にも反映します。終了コード 3 の判定がその状態を使います。
     await expect(listAsks('demo')).resolves.toMatchObject([
       { state: 'timeout' },
     ]);
@@ -123,6 +127,9 @@ describe('board ask records', () => {
       state: 'timeout',
     });
     // A settled ask is final for every mutation.
+    //
+    // 日本語
+    // 確定した質問は、どの更新操作でも変更できません。
     await expect(
       answerAsk('demo', VALID_ASK_ID, 'web', 'late'),
     ).rejects.toThrow('already timeout');

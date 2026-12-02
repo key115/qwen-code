@@ -46,6 +46,8 @@ const { StatusLineDataContext } = await import(
 // Read the setup agent's promised field list straight from core so the two
 // cannot drift: a field documented there but not wired up here is exactly the
 // defect this test exists to prevent.
+// セットアップ用エージェントが利用できると説明する項目名をコアから直接読む。
+// そこで案内する項目が実際には渡されていない、という実装と説明のずれを検出するテスト。
 const { StatusLineSetupAgent } = await import(
   '../../../../core/src/agents/builtin/statusline-setup-agent.js'
 );
@@ -82,6 +84,7 @@ function assistantMessage(id: number): HistoryItem {
 }
 
 /** `renderWithProviders`' base UI state carries no session stats. */
+// renderWithProviders の初期の UI 状態にはセッションの統計がない。
 const SESSION_STATS = {
   sessionId: 'sess-1',
   sessionStartTime: new Date(0),
@@ -100,6 +103,8 @@ const SESSION_STATS = {
  * identities — `renderWithProviders`' own `rerender` reuses the UIState it
  * captured on first render.
  */
+// StatusLine をテスト独自の UIState プロバイダーで囲み、新しい UIState を渡して描画し直せるようにする。
+// renderWithProviders 自身の rerender は初回描画時の UIState を使い続ける。
 const Harness: React.FC<{ patch: Partial<UIState> }> = ({ patch }) => {
   const base = useUIState();
   const value = useMemo(
@@ -120,6 +125,7 @@ const Harness: React.FC<{ patch: Partial<UIState> }> = ({ patch }) => {
 };
 
 /** The payload of the most recent status line execution. */
+// 直近にステータス行のコマンドへ渡したデータ。
 function lastInput(): StatusLineCommandInput {
   const calls = executeStatusLineCommand.mock.calls as unknown as Array<
     [unknown, StatusLineCommandInput]
@@ -129,6 +135,7 @@ function lastInput(): StatusLineCommandInput {
 }
 
 /** Recursively collect every key present in an emitted payload. */
+// 出力されたデータに含まれるキーを再帰的にすべて集める。
 function keysOf(value: unknown, into = new Set<string>()): Set<string> {
   if (Array.isArray(value)) {
     for (const child of value) keysOf(child, into);
@@ -143,6 +150,7 @@ function keysOf(value: unknown, into = new Set<string>()): Set<string> {
 }
 
 /** Every field name the `/statusline` setup agent promises to scripts. */
+// /statusline のセットアップ用エージェントがスクリプトで使えると案内する、すべての項目名。
 function promisedFieldNames(): string[] {
   const prompt = (
     StatusLineSetupAgent as (context: unknown) => {
@@ -201,11 +209,13 @@ describe('StatusLine', () => {
       executeStatusLineCommand.mockClear();
 
       // A polling result with the same values must not spawn another process.
+      // ポーリングの結果が前回と同じ値なら、別のプロセスを起動しない。
       rerender(view('first', 1));
       await new Promise((resolve) => setTimeout(resolve, 400));
       expect(executeStatusLineCommand).not.toHaveBeenCalled();
 
       // Product data can change without another assistant message.
+      // アシスタントの新しいメッセージがなくても、製品固有の情報は変わり得る。
       rerender(view('next', 1));
       await vi.waitFor(() =>
         expect(executeStatusLineCommand).toHaveBeenCalledTimes(1),
@@ -221,6 +231,7 @@ describe('StatusLine', () => {
       executeStatusLineCommand.mockClear();
 
       // Removing the transformation restores the public input.
+      // 変換を取り外すと公開仕様の入力形式に戻る。
       rerender(
         <StatusLineDataContext.Provider value={undefined}>
           <Harness patch={{ history: [] }} />
@@ -237,6 +248,9 @@ describe('StatusLine', () => {
       // object, which changes at least once a second. That gave the effect
       // watching `doUpdate` a new identity every render and spawned the user's
       // shell command per render, bypassing the 300ms debounce entirely.
+      // 以前の doUpdate は毎秒1回以上変わる uiState オブジェクト全体に依存し、描画のたびに別の関数になっていた。
+      // そのため監視側の effect が毎回シェルコマンドを起動し、300ミリ秒の待ち合わせが働かなくなっていた。
+      // この再発を防ぐ。
       const settings = createMockSettings({
         merged: { statusLine: { type: 'command', command: COMMAND } },
       });
@@ -260,6 +274,8 @@ describe('StatusLine', () => {
       // The payload carries permission_mode so scripts can show "you are in
       // bypassPermissions". Without a trigger of its own it would keep showing
       // the previous mode until the next assistant message.
+      // スクリプトは permission_mode から bypassPermissions などの現在のモードを表示できる。
+      // モード変更自体を更新のきっかけにしなければ、次のアシスタントメッセージまで前のモードが残る。
       const settings = createMockSettings({
         merged: { statusLine: { type: 'command', command: COMMAND } },
       });
@@ -291,6 +307,7 @@ describe('StatusLine', () => {
       rerender(<Harness patch={{ history }} />);
       // Re-render a few more times with the same history — the debounce must
       // collapse these into the single update the new message earned.
+      // 履歴を変えずにさらに数回描画し、新しいメッセージに対する1回の更新にまとめられることを確かめる。
       for (let tick = 1; tick <= 5; tick++) {
         rerender(<Harness patch={{ history, elapsedTime: tick }} />);
       }
@@ -305,6 +322,8 @@ describe('StatusLine', () => {
       // Ink's `truncate` wrap measures the whole string as a single line, so
       // rendering multi-line output through one <Text> collapsed everything
       // into one truncated row and line 2+ was never visible.
+      // Ink の truncate は文字列全体を1行として測る。
+      // 複数行を1つの Text に入れるとすべてが1行に切り詰められ、2行目以降が見えなかった。
       executeStatusLineCommand.mockResolvedValueOnce('first line\nsecond line');
       const settings = createMockSettings({
         merged: { statusLine: { type: 'command', command: COMMAND } },
@@ -329,6 +348,8 @@ describe('StatusLine', () => {
       // out — an empty status line rather than the intended fallback. Config's
       // `isAllHooksDisabled()` is a broader flag that is also true when the
       // hooks subsystem is off, so it must NOT be what gates the status line.
+      // 描画の判定と実行の判定が食い違うと、表示側はカスタム表示を選んでも doUpdate が何も実行せず、代わりの表示もない空行になる。
+      // Config の isAllHooksDisabled() はフック機能全体が無効なだけでも真になるため、ステータス行の判定には使わない。
       const settings = createMockSettings({
         merged: { statusLine: { type: 'command', command: COMMAND } },
       });
@@ -371,6 +392,8 @@ describe('StatusLine', () => {
       // Falling back to the built-in bar keeps a working status line with no
       // subprocess, rather than leaving a blank row — so the rendered output
       // must match a session that has no statusLine configured at all.
+      // 代わりに組み込み表示を使えば、サブプロセスを起動せずにステータス行を表示できる。
+      // その結果は statusLine 自体を設定していないセッションと同じになる。
       const { lastFrame: unconfiguredFrame } = await renderWithProviders(
         <Harness patch={{ history: [] }} />,
         {
@@ -404,6 +427,8 @@ describe('StatusLine', () => {
       // module-level `sessionId` constant is fixed at import time and goes
       // stale after a resume or /clear, which would hand scripts a payload
       // whose two session identifiers disagree.
+      // session_id は transcript_path と同じ情報源から取得する。
+      // コアのモジュール定数 sessionId はインポート時の値に固定されるため、再開や /clear 後も使うとスクリプトに渡す2つのセッション識別情報が食い違う。
       expect(input.session_id).toBe('sess-1');
       expect(input.transcript_path).toContain('sess-1');
       expect(input.session_name).toBe('Refactor the parser');
@@ -414,6 +439,8 @@ describe('StatusLine', () => {
       // `total_input_tokens` is the current context occupancy, not a session
       // total, so it tracks lastPromptTokenCount rather than the cumulative
       // per-model stats. `total_output_tokens` is intentionally not emitted.
+      // total_input_tokens は現在のコンテキストの使用量なので、モデル別の累計値ではなく lastPromptTokenCount に従う。
+      // total_output_tokens は出力しない。
       expect(input.context_window?.total_input_tokens).toBe(100);
       expect(input.context_window?.total_output_tokens).toBeUndefined();
     });
@@ -468,6 +495,9 @@ describe('StatusLine', () => {
       // it has to be checked against what this component sends. This is also
       // what keeps `total_output_tokens` out of the prompt now that it is no
       // longer emitted.
+      // 以前はセットアップ用エージェントが session_name、added_dirs、version、agent、worktree を案内し、入力の組み立て処理も対応していたのに、この呼び出し元で値が渡されず、生成したスクリプトに空欄が生じた。
+      // 再発を防ぐには組み立て処理だけでなく、このコンポーネントが実際に送るデータと説明を比較する。
+      // この照合で、現在は出力しない total_output_tokens も案内の対象外に保てる。
       c4RepoStatus = {
         tags: ['C4'],
         status: 'STILLA_ENABLED',

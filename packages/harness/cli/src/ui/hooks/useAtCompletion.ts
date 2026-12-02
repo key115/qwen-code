@@ -79,6 +79,7 @@ function atCompletionReducer(
       return { ...state, status: AtCompletionStatus.READY, isLoading: false };
     case 'SEARCH':
       // Keep old suggestions, don't set loading immediately
+      // 以前の候補を残し、すぐには読み込み中に切り替えない。
       return {
         ...state,
         status: AtCompletionStatus.SEARCHING,
@@ -106,6 +107,7 @@ function atCompletionReducer(
       return state;
     case 'SET_LOADING':
       // Only show loading if we are still in a searching state
+      // 読み込み中の表示を出すのは、まだ検索中の場合だけ。
       if (state.status === AtCompletionStatus.SEARCHING) {
         return { ...state, isLoading: action.payload, suggestions: [] };
       }
@@ -130,6 +132,8 @@ export interface UseAtCompletionProps {
   config: Config | undefined;
   cwd: string;
   /** Whether peer-session rows may be offered. See `useCommandCompletion`. */
+  // ほかのセッションを候補の行に含めてよいか。
+  // useCommandCompletion を参照。
   peerMentionsEnabled?: boolean;
   setSuggestions: (suggestions: Suggestion[]) => void;
   setIsLoadingSuggestions: (isLoading: boolean) => void;
@@ -151,9 +155,11 @@ function buildResourceCandidates(
 
   return resources.map((resource) => {
     // Use serverName:uri format to disambiguate resources from different MCP servers
+    // 別の MCP サーバーのリソースと区別できるよう、サーバー名と URI をコロンでつないだ形式にする。
     const prefixedUri = `${resource.serverName}:${resource.uri}`;
     return {
       // Include prefixedUri in searchKey so users can search by the displayed format
+      // 表示されている形式でも検索できるよう、searchKey に prefixedUri を含める。
       searchKey: `${prefixedUri} ${resource.name ?? ''}`.toLowerCase(),
       suggestion: {
         label: prefixedUri,
@@ -239,6 +245,8 @@ export function useAtCompletion(props: UseAtCompletionProps): void {
   // The roster subscriber runs outside React's render, so it cannot read
   // `state` — the callback closes over the render that created it. These two
   // refs are how it learns the current status and hands work back.
+  // 一覧の購読者は React の描画の外で動き、コールバックが保持するのは作成時の描画状態なので、そこから現在の state を読めない。
+  // 2つの ref を介して現在の状態を調べ、処理を引き渡す。
   const statusRef = useRef(state.status);
   const patternRef = useRef(state.pattern);
   const pendingRosterReplay = useRef(false);
@@ -263,6 +271,8 @@ export function useAtCompletion(props: UseAtCompletionProps): void {
    *
    * Only from `READY`: re-dispatching mid-search would restart a live one.
    */
+  // 画面にあるパターンで補完を再実行する。
+  // 検索中に再度通知すると進行中の検索が最初からやり直しになるため、READY の状態からだけ実行する。
   const replayForRoster = useCallback(() => {
     const pattern = patternRef.current;
     if (pattern === null || pattern === '') return;
@@ -283,6 +293,10 @@ export function useAtCompletion(props: UseAtCompletionProps): void {
   // so a notification that arrives too early is latched here and drained on the
   // next transition into `READY`. A ref write triggers no render, which is why
   // this needs both a latch and a status-keyed effect rather than either alone.
+  // 一覧の初回読み込みは search() の中から始まり、SEARCH_SUCCESS より先にも後にも完了しうる。
+  // 未使用のワークスペースでは SEARCHING 中、すでに使ったものでは READY の時点で届く。
+  // 検索中に通知を処理すると検索がやり直しになり、捨てると次の打鍵まで候補に反映されないので、早く届いた通知を保留し、次に READY へ移ったときに処理する。
+  // ref を更新しても描画は発生しないため、保留フラグと状態を監視するエフェクトの両方が必要。
   useEffect(() => {
     const unsubscribe = subscribeToPeerRoster(() => {
       if (statusRef.current === AtCompletionStatus.READY) {
@@ -315,9 +329,11 @@ export function useAtCompletion(props: UseAtCompletionProps): void {
   }, [config]);
 
   // Reacts to user input (`pattern`) ONLY.
+  // ユーザー入力の pattern の変化だけに反応する。
   useEffect(() => {
     if (!enabled) {
       // reset when first getting out of completion suggestions
+      // 補完候補の表示を抜けた時点でリセットする。
       if (
         state.status === AtCompletionStatus.READY ||
         state.status === AtCompletionStatus.ERROR
@@ -336,13 +352,14 @@ export function useAtCompletion(props: UseAtCompletionProps): void {
     } else if (
       (state.status === AtCompletionStatus.READY ||
         state.status === AtCompletionStatus.SEARCHING) &&
-      pattern !== state.pattern // Only search if the pattern has changed
+      pattern !== state.pattern // Only search if the pattern has changed（パターンが変わった場合にだけ検索する。）
     ) {
       dispatch({ type: 'SEARCH', payload: pattern });
     }
   }, [enabled, pattern, state.status, state.pattern]);
 
   // The "Worker" that performs async operations based on status.
+  // 状態に応じて非同期処理を実行する部分。
   useEffect(() => {
     const initialize = async () => {
       const currentEpoch = initEpoch.current;
@@ -443,6 +460,7 @@ export function useAtCompletion(props: UseAtCompletionProps): void {
           controller.abort();
         } catch {
           // ignore
+          // 無視する
         }
       })();
 
@@ -502,6 +520,11 @@ export function useAtCompletion(props: UseAtCompletionProps): void {
         // fire-and-forget — throttled and in-flight-deduped inside, so a cold
         // roster never delays the rows already in hand; it arrives through the
         // subscription above.
+        // ほかのセッションの一覧を探すのは、@ の後に文字があるときだけ。
+        // @ 単体では一覧取得のコストを負わない。
+        // 候補はまずキャッシュから取り、更新は完了を待たずに開始する。
+        // 内部で実行頻度を抑えて処理中の重複も防ぐので、初回読み込みのために取得済みの候補を待たせない。
+        // 結果は上の購読経由で届く。
         let peerSuggestions: Suggestion[] = [];
         if (
           peerMentionsEnabled &&
@@ -516,12 +539,14 @@ export function useAtCompletion(props: UseAtCompletionProps): void {
         }
 
         // Re-check after resource/agent searches which are not abort-aware
+        // 中止シグナルを扱えないリソースやエージェントの検索後に、改めて状態を確認する。
         if (controller.signal.aborted) {
           return;
         }
 
         // Peers sit with agents: both name an identity, so they belong above
         // path results.
+        // ほかのセッションもエージェントも相手を指す名前なので、同じグループとしてパスの候補より上に置く。
         const combinedSuggestions = [
           ...agentSuggestions,
           ...peerSuggestions,

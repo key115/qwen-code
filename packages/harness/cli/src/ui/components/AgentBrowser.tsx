@@ -46,17 +46,19 @@ import {
 } from './shared/configErrorItems.js';
 
 // ─── Types ───────────────────────────────────────────────────────────────────
+// ─── 型 ───────────────────────────────────────────────────────────────────
 
 export interface AgentDisplayInfo {
   name: string;
   description: string;
   enabled: boolean;
   experimental: boolean;
-  filePath?: string; // only set for file-based agents (deletable)
+  filePath?: string; // only set for file-based agents (deletable)（ファイルで定義された、削除可能なエージェントにだけ設定する。）
   source?: AgentSource;
   modelId?: string;
   modelLabel?: string;
   /** When set, this agent is shadowed by a higher-priority agent from the given source. */
+  // 値が設定されている場合、その提供元にある優先順位の高い同名エージェントが使われる。
   shadowedBy?: AgentSource;
 }
 
@@ -74,6 +76,7 @@ export interface AgentBrowserProps {
 }
 
 // ─── Constants ──────────────────────────────────────────────────────────────
+// ─── 定数 ──────────────────────────────────────────────────────────────
 
 export type SourceTabKey = 'project' | 'user' | 'built-in' | 'plugin' | 'flag';
 
@@ -81,6 +84,7 @@ const MAX_ITEMS_TO_SHOW = 8;
 const CREATE_AGENT_KEY = '__create_new_agent__';
 
 /** Scope metadata for agent creation */
+// エージェント作成時に使うスコープのメタデータ。
 const SCOPE_META: Record<'project' | 'user', { label: string; path: string }> =
   {
     project: { label: 'project', path: `${CONFIG_DIR}/agents/` },
@@ -88,6 +92,7 @@ const SCOPE_META: Record<'project' | 'user', { label: string; path: string }> =
   };
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
+// ─── 補助関数 ─────────────────────────────────────────────────────────────────
 
 function loadAgentDisplayInfo(
   config: Config,
@@ -102,6 +107,7 @@ function loadAgentDisplayInfo(
   return allDefs.map((def) => {
     const source = def.metadata?.source;
     // Check if this definition is shadowed by a higher-priority same-name agent
+    // 同名のエージェントのうち、この定義より優先されるものがあるか調べる。
     const activeAgent = agentRegistry.getDefinition(def.name);
     const isShadowed =
       activeAgent != null && activeAgent.metadata?.source !== source;
@@ -123,6 +129,7 @@ function loadAgentDisplayInfo(
 }
 
 // ─── Main Component ─────────────────────────────────────────────────────────
+// ─── メインコンポーネント ─────────────────────────────────────────────────────────
 
 export function AgentBrowser({
   config,
@@ -138,12 +145,14 @@ export function AgentBrowser({
   const { openConfigErrorDetail } = useUIActions();
 
   // Global state
+  // グローバル状態
   const [agents, setAgents] = useState<AgentDisplayInfo[]>([]);
   const [settingsNonce, setSettingsNonce] = useState(0);
 
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
 
   // Create agent input mode
+  // 新しいエージェントの入力モード
   const [isCreateMode, setIsCreateMode] = useState(false);
   const createQueryBuffer = useTextBuffer({
     initialText: '',
@@ -155,6 +164,7 @@ export function AgentBrowser({
   const sessionId = config.getSessionId();
   const currentModel = config.getModel();
   // Load agents
+  // エージェントを読み込む。
   useEffect(() => {
     let disposed = false;
     let revision = 0;
@@ -201,6 +211,7 @@ export function AgentBrowser({
   }, [config, settings, settingsNonce, identity, sessionId, currentModel]);
 
   // Collect agent load errors from the registry (must be above sourceTabs so counts include errors)
+  // タブの件数にエラーも含めるため、sourceTabs を作る前にレジストリからエージェントの読み込みエラーを集める。
   /* eslint-disable react-hooks/exhaustive-deps -- settingsNonce intentionally triggers re-read */
   const agentErrors: readonly ConfigLoadError[] = useMemo(
     () => config.getAgentRegistry()?.getLoadErrors() ?? [],
@@ -218,6 +229,8 @@ export function AgentBrowser({
       flag: agents.filter((a) => a.source === 'flag').length,
     };
     // Include fatal error items in tab counts (not warnings — those attach to normal items)
+    // タブの件数には致命的なエラーの項目も含める。
+    // 警告は通常の項目に付けて表示する。
     for (const err of agentErrors) {
       if (err.severity === 'warning') continue;
       const errSource = (err.source ?? 'built-in') as keyof typeof counts;
@@ -245,6 +258,8 @@ export function AgentBrowser({
   }, [sourceTabs, activeSourceTab, onSourceTabChange]);
 
   // Filter by source tab (search filtering is handled internally by SLP)
+  // 提供元のタブで絞り込む。
+  // 検索による絞り込みは SettingsListPanel が行う。
   const filteredAgents = useMemo(
     () =>
       agents.filter((a) => {
@@ -259,6 +274,8 @@ export function AgentBrowser({
   // Stable cross-tab item slot count for layout height stabilization.
   // This is the max number of agents in any single source tab, so the
   // container height stays constant when switching between tabs.
+  // 提供元ごとのエージェント数の最大値を、全タブで共通の表示枠数にする。
+  // タブを切り替えても一覧の高さが変わらない。
   const maxAgentsAcrossTabs = useMemo(() => {
     let projectCount = 0;
     let userCount = 0;
@@ -282,6 +299,7 @@ export function AgentBrowser({
   }, [agents]);
 
   // Convert agents to SettingsDialogItem[] for SettingsListPanel
+  // SettingsListPanel に渡すため、エージェントを SettingsDialogItem の配列に変換する。
   const agentItems: SettingsDialogItem[] = useMemo(() => {
     const warningsByName = buildWarningsByName(agentErrors);
 
@@ -318,6 +336,8 @@ export function AgentBrowser({
     });
 
     // Append fatal load-error items (not warnings) for the active source tab
+    // 選択中の提供元で読み込みに失敗した項目を末尾に加える。
+    // 警告は通常の項目に表示する。
     items.push(
       ...buildErrorListItems(agentErrors, activeSourceTab, (source) => {
         const s = source ?? 'built-in';
@@ -326,6 +346,7 @@ export function AgentBrowser({
     );
 
     // Add "+ New Agent" entry for project and user tabs
+    // プロジェクトとユーザーのタブには「+ New Agent」を追加する。
     if (activeSourceTab === 'project' || activeSourceTab === 'user') {
       const scopeMeta = SCOPE_META[activeSourceTab];
       const scopeLabel =
@@ -348,8 +369,10 @@ export function AgentBrowser({
   }, [filteredAgents, activeSourceTab, agentErrors]);
 
   // ─── List Operations (via SettingsListPanel callbacks) ────────────────────
+  // SettingsListPanel のコールバックを使った一覧操作
 
   /** Extract agent name from composite key `name:source`. */
+  // 名前と提供元を組み合わせたキー name:source から、エージェント名を取り出す。
   const findAgentByKey = useCallback(
     (key: string) =>
       filteredAgents.find((a) => `${a.name}:${a.source ?? 'built-in'}` === key),
@@ -360,6 +383,7 @@ export function AgentBrowser({
     async (key: string, _item: SettingsDialogItem) => {
       if (key === CREATE_AGENT_KEY) return;
       // Plugin and --agents definitions are runtime-owned and read-only.
+      // プラグインや --agents が提供する定義は実行環境が管理するため、読み取り専用。
       if (activeSourceTab === 'plugin' || activeSourceTab === 'flag') {
         setStatusMessage(
           activeSourceTab === 'flag'
@@ -386,6 +410,7 @@ export function AgentBrowser({
   const handleItemClear = useCallback(
     (_key: string, _item: SettingsDialogItem) => {
       // No-op for agent list - agents don't have a "clear/reset" concept
+      // エージェント一覧には消去やリセットの操作がないため、ここでは何もしない。
     },
     [],
   );
@@ -393,11 +418,13 @@ export function AgentBrowser({
   const handleEditCommit = useCallback(
     (_key: string, _newValue: string, _item: SettingsDialogItem) => {
       // No-op for agent list - boolean items use toggle, not edit
+      // エージェント一覧の真偽値は切り替え操作で変更するため、編集操作では何もしない。
     },
     [],
   );
 
   // Open agent config dialog via parent callback
+  // 親のコールバックを呼んでエージェントの設定画面を開く。
   const openAgentConfig = useCallback(
     (key: string) => {
       const agent = findAgentByKey(key);
@@ -406,6 +433,8 @@ export function AgentBrowser({
       if (!reg) return;
       // Look up by name + source to avoid returning a same-name definition
       // from a different source (e.g., project overwriting built-in in the Map).
+      // 名前と提供元の両方で検索する。
+      // 名前だけでマップを引くと、たとえば組み込み定義の代わりに同名のプロジェクト定義を返してしまう。
       const allDefs = reg.getAllDiscoveredDefinitions();
       const definition =
         allDefs.find(
@@ -418,6 +447,7 @@ export function AgentBrowser({
   );
 
   // Custom key handler for list view: Enter opens config dialog or create mode
+  // 一覧で Enter を押すと、選んだ項目に応じて設定画面か作成画面を開く。
   const handleListKeyPress = useCallback(
     (key: Key, currentItem: SettingsDialogItem | undefined): boolean => {
       if (keyMatchers[Command.RETURN](key) && currentItem) {
@@ -426,6 +456,7 @@ export function AgentBrowser({
           return true;
         }
         // Open error detail view for load-error items
+        // 読み込みに失敗した項目ならエラーの詳細を開く。
         if (
           handleErrorItemKeyPress(
             currentItem.key,
@@ -446,6 +477,8 @@ export function AgentBrowser({
 
   // Extra hints for capabilities handled by the SettingsListPanel
   // that are not auto-registered (↑↓ navigate is auto-registered by SLP).
+  // SettingsListPanel が処理する操作のうち、ヒントが自動登録されないものを追加する。
+  // 上下キーでの移動はパネルが自動登録する。
   const listExtraHints = useMemo(
     (): ShortcutHint[] => [{ label: SHORTCUT_HINTS.ENTER_DETAILS, order: 30 }],
     [],
@@ -457,6 +490,7 @@ export function AgentBrowser({
   }, [createQueryBuffer]);
 
   // ─── Render ───────────────────────────────────────────────────────────────
+  // ─── 描画 ───────────────────────────────────────────────────────────────
 
   if (agents.length === 0) {
     return (
@@ -467,6 +501,7 @@ export function AgentBrowser({
   }
 
   // ─── Create Mode (input agent description) ─────────────────────────────────
+  // 作成画面でエージェントの説明を入力する。
 
   if (isCreateMode) {
     const scopeKey = activeSourceTab === 'project' ? 'project' : 'user';
@@ -508,6 +543,7 @@ export function AgentBrowser({
   }
 
   // ─── List View (SettingsListPanel with source tabs) ────────────────────────
+  // 提供元のタブを備えた SettingsListPanel の一覧画面。
   return (
     <BaseTabDialog
       title="Agents"

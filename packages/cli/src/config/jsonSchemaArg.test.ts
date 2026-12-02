@@ -63,6 +63,12 @@ describe('resolveJsonSchemaArg', () => {
     // pointing at a directory would surface a less-specific Node EISDIR
     // error from the readFileSync call (or worse, on systems where
     // readFileSync on a directory does not error).
+    //
+    // 日本語
+    // stat で通常ファイルだけを許可する。これがなければ、ディレクトリを指すパスを
+    // readFileSync に渡して、より具体性のない Node.js の EISDIR が発生する。
+    // 環境によっては、ディレクトリに対する readFileSync が
+    // エラーにならない場合もある。
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'qwen-schema-dir-'));
     try {
       expect(() => resolveJsonSchemaArg(`@${tmp}`)).toThrow(
@@ -78,9 +84,18 @@ describe('resolveJsonSchemaArg', () => {
     // `qwen --json-schema "$X"` where X is e.g. `@/dev/zero` or any
     // pathologically large file. We pre-check size via fs.statSync so the
     // huge buffer never gets allocated.
+    //
+    // 日本語
+    // ユーザー指定のパスを転送するラッパーに備えた確認。
+    // `qwen --json-schema "$X"` の X が `@/dev/zero` や
+    // 極端に大きいファイルを指す場合を想定し、先に fs.statSync でサイズを確認する。
+    // これで巨大なバッファーを確保せずに済む。
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'qwen-schema-big-'));
     const file = path.join(tmp, 'huge.json');
     // Cap is 4 MiB; write 4 MiB + 1 byte to trip it.
+    //
+    // 日本語
+    // 上限は 4 MiB。4 MiB に 1 バイト足して上限を超えさせる。
     fs.writeFileSync(file, Buffer.alloc(4 * 1024 * 1024 + 1, 0x20));
     try {
       expect(() => resolveJsonSchemaArg(`@${file}`)).toThrow(
@@ -98,6 +113,14 @@ describe('resolveJsonSchemaArg', () => {
     // a prefix of the referenced file through stderr to any wrapper
     // that surfaces qwen's error output. Sanitise by emitting a generic
     // "content of <path> is not valid JSON" instead.
+    //
+    // 日本語
+    // Node.js 18 以降では、`JSON.parse('hello world…')` の SyntaxError に
+    // 入力の先頭約 10 文字が含まれる。インライン JSON は利用者自身が入力したため問題ないが、
+    // @path の場合は参照先のファイルの一部が標準エラーを通じて、
+    // Qwen のエラー出力を表示するラッパーに漏れる。
+    // 代わりに "content of <path> is not valid JSON" のような
+    // 一般的なメッセージを出して、ファイルの内容を伏せる。
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'qwen-schema-bad-'));
     const file = path.join(tmp, 'leaky.txt');
     const secretContent = 'SECRET_TOKEN_PREFIX hello world';
@@ -112,6 +135,9 @@ describe('resolveJsonSchemaArg', () => {
       expect(caught).toBeDefined();
       expect(caught!.message).toMatch(/is not valid JSON/);
       // The file's contents must NOT appear in the error message.
+      //
+      // 日本語
+      // エラーメッセージにファイルの内容が出てはいけない。
       expect(caught!.message).not.toContain('SECRET_TOKEN_PREFIX');
       expect(caught!.message).not.toContain('hello worl');
     } finally {
@@ -123,6 +149,11 @@ describe('resolveJsonSchemaArg', () => {
     // Inline JSON is the user's own input — keeping the SyntaxError detail
     // is helpful for debugging typos, and there's no third-party file
     // content to leak.
+    //
+    // 日本語
+    // インライン JSON はユーザー自身の入力。SyntaxError の詳細は、
+    // タイプミスの調査に役立つうえ、
+    // 漏えいの対象となる第三者のファイル内容はない。
     let caught: Error | undefined;
     try {
       resolveJsonSchemaArg('{"foo":}');
@@ -132,12 +163,19 @@ describe('resolveJsonSchemaArg', () => {
     expect(caught).toBeDefined();
     expect(caught!.message).toMatch(/--json-schema is not valid JSON/);
     // Should mention the JSON parser detail (echoes SyntaxError text).
+    //
+    // 日本語
+    // JSON パーサーの詳細を出すはず。SyntaxError の文言を含める。
     expect(caught!.message).not.toBe('--json-schema is not valid JSON: ');
   });
 
   it('throws when schema is syntactically JSON but invalid as a JSON Schema', () => {
     // The root-type check fires first for an integer `type`; drop type
     // entirely to exercise the Ajv compile-path rejection instead.
+    //
+    // 日本語
+    // 整数型の `type` では先にルート型の検証が働く。
+    // Ajv のコンパイルでの拒否を検証するため、type 自体を省く。
     expect(() =>
       resolveJsonSchemaArg('{"properties":{"foo":{"type":42}}}'),
     ).toThrow(/not a valid JSON Schema/);
@@ -145,6 +183,9 @@ describe('resolveJsonSchemaArg', () => {
 
   it('accepts a minimal empty-object schema', () => {
     // `{}` is a valid schema that accepts anything.
+    //
+    // 日本語
+    // `{}` はすべての値を受け付ける有効なスキーマ。
     expect(resolveJsonSchemaArg('{}')).toEqual({});
   });
 
@@ -166,6 +207,9 @@ describe('resolveJsonSchemaArg', () => {
 
   it('accepts a schema whose type array includes "object"', () => {
     // Rare but valid; don't over-restrict nullable object roots.
+    //
+    // 日本語
+    // まれだが有効な形式。null を許可するオブジェクトのルートを過度に制限しない。
     const schema = resolveJsonSchemaArg('{"type":["object","null"]}');
     expect(schema).toEqual({ type: ['object', 'null'] });
   });
@@ -173,6 +217,10 @@ describe('resolveJsonSchemaArg', () => {
   it('accepts a schema without an explicit root type', () => {
     // Absent type is tolerated — Ajv treats it as "anything" which covers
     // the object case the model will actually submit.
+    //
+    // 日本語
+    // type はなくてもよい。Ajv はどんな値も許可するとみなすため、
+    // モデルが実際に送るオブジェクトにも対応できる。
     const schema = resolveJsonSchemaArg('{"properties":{"foo":{}}}');
     expect(schema).toBeDefined();
   });
@@ -198,6 +246,9 @@ describe('resolveJsonSchemaArg', () => {
 
   it('accepts nested anyOf/oneOf chains where a deep branch accepts object', () => {
     // The recursion should see through one level of nesting.
+    //
+    // 日本語
+    // 再帰処理は入れ子を 1 階層たどれる必要がある。
     const schema = resolveJsonSchemaArg(
       '{"anyOf":[{"oneOf":[{"type":"object"}]},{"type":"string"}]}',
     );
@@ -208,6 +259,11 @@ describe('resolveJsonSchemaArg', () => {
     // type and anyOf are AND'd at the same level — type:"object" alone is
     // not enough if a sibling anyOf forbids every object branch. Without
     // this check the synthetic tool would register an unsatisfiable schema.
+    //
+    // 日本語
+    // 同じ階層の type と anyOf は AND で結ばれる。
+    // すべてのオブジェクトを同じ階層の anyOf が拒否するなら、type:"object" だけでは足りない。
+    // このチェックがなければ、合成ツールは満たせないスキーマを登録してしまう。
     expect(() =>
       resolveJsonSchemaArg(
         '{"type":"object","anyOf":[{"type":"string"},{"type":"number"}]}',
@@ -229,6 +285,14 @@ describe('resolveJsonSchemaArg', () => {
     // unsatisfiable at runtime. We reject root `$ref` outright rather than
     // following the reference ourselves (local-only resolution would still
     // have to handle remote / recursive refs).
+    //
+    // 日本語
+    // Ajv は `$ref` と同じ階層のキーワードをすべて適用する。
+    // 参照先がオブジェクト以外のサブスキーマなら、`type:"object"` を並べても
+    // 両条件を実行時に満たせる値はない。
+    // ルートの `$ref` は、参照を独自にたどらず一律に拒否する。
+    // ローカル参照だけを解決する場合も、
+    // リモート参照や再帰参照の扱いが必要になるため。
     expect(() =>
       resolveJsonSchemaArg(
         '{"$ref":"#/$defs/Foo","$defs":{"Foo":{"type":"array"}}}',
@@ -243,6 +307,12 @@ describe('resolveJsonSchemaArg', () => {
     // the contract for `--json-schema` is "the root schema describes the
     // tool args directly", not "follow these refs". Users wanting
     // composition should inline at the root or use `allOf`.
+    //
+    // 日本語
+    // 参照先のスキーマがオブジェクトを表す場合も拒否する。
+    // `--json-schema` の要件は、ルートスキーマがツール引数を直接記述すること。
+    // 参照をたどる形で組み合わせたい場合は、
+    // ルートに直接記述するか `allOf` を使う。
     expect(() =>
       resolveJsonSchemaArg(
         '{"type":"object","$ref":"#/$defs/Foo","$defs":{"Foo":{"type":"object","properties":{"a":{"type":"string"}}}}}',
@@ -253,6 +323,10 @@ describe('resolveJsonSchemaArg', () => {
   it('rejects allOf where any branch forbids object at the root', () => {
     // allOf is conjunctive — every branch must accept object. A schema
     // like `allOf:[{type:"object"}, {type:"string"}]` is unsatisfiable.
+    //
+    // 日本語
+    // allOf ではすべての分岐がオブジェクトを受け入れる必要がある。
+    // `allOf:[{type:"object"}, {type:"string"}]` のようなスキーマは満たせない。
     expect(() =>
       resolveJsonSchemaArg('{"allOf":[{"type":"object"},{"type":"string"}]}'),
     ).toThrow(/must accept object-typed values/);
@@ -269,6 +343,11 @@ describe('resolveJsonSchemaArg', () => {
     // `not:{type:"object"}` excludes every object value, so the schema is
     // unsatisfiable for tool-call args. Best-effort check — only inspects
     // `not.type`; deeper negated patterns fall through to Ajv at runtime.
+    //
+    // 日本語
+    // `not:{type:"object"}` はすべてのオブジェクトを除外するため、
+    // ツール呼び出しの引数では満たせない。判定するのは `not.type` だけで、
+    // 深い否定のパターンは実行時の Ajv に任せる。
     expect(() => resolveJsonSchemaArg('{"not":{"type":"object"}}')).toThrow(
       /must accept object-typed values/,
     );
@@ -279,6 +358,9 @@ describe('resolveJsonSchemaArg', () => {
 
   it('accepts a root `not` whose negated type does not exclude object', () => {
     // `not:{type:"string"}` only forbids strings — objects are still fine.
+    //
+    // 日本語
+    // `not:{type:"string"}` は文字列だけを禁止するため、オブジェクトは許可される。
     const schema = resolveJsonSchemaArg('{"not":{"type":"string"}}');
     expect(schema).toBeDefined();
   });
@@ -294,6 +376,18 @@ describe('resolveJsonSchemaArg', () => {
     // positive. The fix: only reject when `not` is exactly
     // `{type: ...}` with no narrowing siblings; otherwise defer to
     // Ajv at runtime.
+    //
+    // 日本語
+    // `not:{type:"object",required:["error"]}` は
+    // `error` キーを持つオブジェクトだけを除外する。
+    // `{}` のようなオブジェクトは `required` に一致しないため除外されず、
+    // スキーマを満たすオブジェクトが少なくとも 1 つある。
+    //
+    // 以前は解析時に `not.type` だけを確認したため、
+    // オブジェクト型を受け付ける必要があるというエラーで誤って
+    // 拒否していた。修正後は、`not` が条件を絞るキーワードを持たず
+    // `{type: ...}` だけの場合に拒否する。それ以外は
+    // 実行時の Ajv に任せる。
     expect(
       resolveJsonSchemaArg('{"not":{"type":"object","required":["error"]}}'),
     ).toBeDefined();
@@ -331,6 +425,9 @@ describe('resolveJsonSchemaArg', () => {
       /must accept object-typed values/,
     );
     // Empty enum admits nothing — also reject.
+    //
+    // 日本語
+    // 空の enum はどの値も許可しないため拒否する。
     expect(() => resolveJsonSchemaArg('{"enum":[]}')).toThrow(
       /must accept object-typed values/,
     );
@@ -355,6 +452,10 @@ describe('resolveJsonSchemaArg', () => {
   it('accepts boolean subschemas in anyOf where any branch is true', () => {
     // `true` matches every value (per JSON Schema 2019-09+), so it admits
     // objects. `{anyOf:[true]}` should pass.
+    //
+    // 日本語
+    // JSON Schema 2019-09 以降では、`true` はすべての値に一致し、オブジェクトも許可する。
+    // `{anyOf:[true]}` は受け入れられるはず。
     const a = resolveJsonSchemaArg('{"anyOf":[true]}');
     expect(a).toBeDefined();
     const b = resolveJsonSchemaArg('{"anyOf":[false,true]}');
@@ -365,6 +466,9 @@ describe('resolveJsonSchemaArg', () => {
 
   it('rejects anyOf where every branch is `false`', () => {
     // `false` matches nothing, so an anyOf of all-false is unsatisfiable.
+    //
+    // 日本語
+    // `false` はどの値にも一致しないため、全分岐が false の anyOf は満たせない。
     expect(() => resolveJsonSchemaArg('{"anyOf":[false]}')).toThrow(
       /must accept object-typed values/,
     );
@@ -378,6 +482,12 @@ describe('resolveJsonSchemaArg', () => {
     // with siblings), but $ref *inside* a composition branch is opaque
     // at parse time — Ajv will resolve it at runtime. Refusing nested
     // refs would block common $defs/$ref composition shapes.
+    //
+    // 日本語
+    // ルートの $ref は常に拒否する。Ajv は同じ階層のキーワードをすべて適用するため。
+    // 一方、組み合わせの分岐*内*にある $ref は、
+    // 解析時には中身を調べず、実行時に Ajv が解決する。
+    // 入れ子の参照も拒否すると、一般的な $defs と $ref の組み合わせが使えなくなる。
     const a = resolveJsonSchemaArg(
       '{"anyOf":[{"$ref":"#/$defs/Foo"},{"type":"string"}],"$defs":{"Foo":{"type":"object"}}}',
     );
@@ -394,6 +504,9 @@ describe('resolveJsonSchemaArg', () => {
 
   it('handles boolean subschemas in allOf', () => {
     // `true` is neutral in allOf, `false` makes the whole schema unsatisfiable.
+    //
+    // 日本語
+    // allOf 内の `true` は追加の制約をかけず、`false` はスキーマ全体を満たせなくする。
     const ok = resolveJsonSchemaArg('{"allOf":[true,{"type":"object"}]}');
     expect(ok).toBeDefined();
     expect(() =>
@@ -408,6 +521,11 @@ describe('resolveJsonSchemaArg', () => {
     // `if: true` reduces root acceptance to `then`'s acceptance.
     // `if: false` reduces it to `else`'s acceptance. Object schemas in
     // `if` are runtime-decidable only and fall through to Ajv.
+    //
+    // 日本語
+    // `if: true` の場合、ルートで許可する値は `then` で決まる。
+    // `if: false` の場合は `else` で決まる。`if` がオブジェクト型のスキーマなら、
+    // 実行時にしか判定できないので Ajv に任せる。
     expect(() =>
       resolveJsonSchemaArg('{"if":true,"then":{"type":"string"}}'),
     ).toThrow(/must accept object-typed values/);
@@ -425,16 +543,28 @@ describe('resolveJsonSchemaArg', () => {
   it('accepts if/then/else when the decidable branch admits objects', () => {
     // `if: true` + object-compatible `then` passes (parse-time
     // schemaRootAcceptsObject reduces to checking `then`).
+    //
+    // 日本語
+    // `if: true` と、オブジェクトを受け付ける `then` の組み合わせは成功する。
+    // 解析時の schemaRootAcceptsObject は `then` のチェックだけになる。
     expect(
       resolveJsonSchemaArg('{"if":true,"then":{"type":"object"}}'),
     ).toBeDefined();
     // `if: false` + object-compatible `else`.
+    //
+    // 日本語
+    // `if: false` と、オブジェクトを受け付ける `else` の組み合わせ。
     expect(
       resolveJsonSchemaArg('{"if":false,"else":{"type":"object"}}'),
     ).toBeDefined();
     // Object schema for `if` — runtime-decidable; defer to Ajv. We
     // accept at parse time even when `then` excludes object, because
     // an object value may not match `if` and so isn't bound by `then`.
+    //
+    // 日本語
+    // `if` がオブジェクトのスキーマなら、実行時しか判断できないため Ajv に任せる。
+    // `then` がオブジェクトを拒否しても、解析時には受け付ける。
+    // オブジェクトの値が `if` に一致せず、`then` の制約を受けない場合があるため。
     expect(
       resolveJsonSchemaArg(
         '{"if":{"type":"object","properties":{"k":{"const":"x"}}},"then":{"type":"object","properties":{"v":{"type":"string"}}}}',
@@ -443,5 +573,10 @@ describe('resolveJsonSchemaArg', () => {
     // (The degenerate `{if:true}` / `{if:false}` shapes — no `then` and
     // no `else` — are rejected by Ajv strict mode as meaningless rather
     // than by schemaRootAcceptsObject; that's fine.)
+    //
+    // 日本語
+    // `{if:true}` と `{if:false}` のように `then` も
+    // `else` もない形式は意味を持たないため、Ajv の厳格モードで拒否される。
+    // schemaRootAcceptsObject で拒否する必要はない。
   });
 });

@@ -117,7 +117,7 @@ vi.mock('./workflow-saved.js', async (importOriginal) => {
 
 type StartOptions = Parameters<typeof WorkflowRunner.start>[0];
 
-/** `WorkflowRunner.start`, with a fresh signal and no args unless given. */
+/** `WorkflowRunner.start`, with a fresh signal and no args unless given. （新しいシグナルを渡して WorkflowRunner.start を呼びます。引数は指定がなければ渡しません。） */
 function startRun(config: Config, options: Partial<StartOptions>) {
   return WorkflowRunner.start({
     config,
@@ -129,21 +129,21 @@ function startRun(config: Config, options: Partial<StartOptions>) {
 
 const unused = async () => 'unused';
 
-/** Starts a run and waits for it to settle; returns the handle. */
+/** Starts a run and waits for it to settle; returns the handle. （ワークフローを開始して完了まで待ち、ハンドルを返します。） */
 async function runSettled(config: Config, options: Partial<StartOptions>) {
   const handle = await startRun(config, options);
   await handle.completion;
   return handle;
 }
 
-/** Starts a run and expects it to settle ok; returns the handle. */
+/** Starts a run and expects it to settle ok; returns the handle. （ワークフローを開始し、正常に完了することを確認してハンドルを返します。） */
 async function runOk(config: Config, options: Partial<StartOptions>) {
   const handle = await startRun(config, options);
   await expect(handle.completion).resolves.toMatchObject({ ok: true });
   return handle;
 }
 
-/** A resolved saved workflow saved under its own name. */
+/** A resolved saved workflow saved under its own name. （固有の名前で保存し、その名前を解決した保存済みワークフローです。） */
 const savedWorkflow = (name: string, scriptPath: string, script: string) => ({
   name,
   scriptPath,
@@ -151,7 +151,7 @@ const savedWorkflow = (name: string, scriptPath: string, script: string) => ({
   savedWorkflowName: name,
 });
 
-/** The per-agent counts a run's telemetry event reports. */
+/** The per-agent counts a run's telemetry event reports. （ワークフローのテレメトリイベントが報告する、エージェント単位の件数です。） */
 const agentCounts = (
   completed: number,
   failed: number,
@@ -178,7 +178,7 @@ function configWithRegistry(): {
 
 const storageRoots: string[] = [];
 
-/** A fresh runtime dir for one test; removed after it. */
+/** A fresh runtime dir for one test; removed after it. （テストごとに新しいランタイムディレクトリを作り、終了後に削除します。） */
 async function makeStorageRoot(): Promise<string> {
   const root = await fs.mkdtemp(
     path.join(os.tmpdir(), 'qwen-workflow-runner-'),
@@ -191,6 +191,9 @@ async function makeStorageRoot(): Promise<string> {
  * Storage stub over a real temp dir. The persisted-script path is a real
  * location on purpose: this is the surface that writes a file, and a mocked
  * `fs` would prove nothing about where the bytes land or what mode they get.
+ *
+ * 日本語
+ * 実際の一時ディレクトリを使うストレージのスタブです。永続化するスクリプトの保存先は、意図的に実在のパスにします。ここでファイルを書き出すため、fs をモックすると内容が保存される場所やファイルのモードを検証できません。
  */
 function stubStorage(config: Config, root: string): void {
   Object.assign(config, {
@@ -235,7 +238,7 @@ const EMPTY_LOADED_JOURNAL: JournalLoadResult = {
   replay: { results: new Map(), started: new Map(), failed: new Set() },
 };
 
-/** A loaded journal replaying `replay` over otherwise empty records. */
+/** A loaded journal replaying `replay` over otherwise empty records. （ほかの記録が空の状態で replay を再現する、読み込み済みのジャーナルです。） */
 const loadedJournal = (
   replay: Partial<Extract<JournalLoadResult, { kind: 'loaded' }>['replay']>,
 ): JournalLoadResult => ({
@@ -248,7 +251,7 @@ const loadedJournal = (
   },
 });
 
-/** A config over a fresh storage root (see stubStorage). */
+/** A config over a fresh storage root (see stubStorage). （新しいストレージルートを使う設定です。stubStorage を参照してください。） */
 async function storedConfig() {
   const { config, registry } = configWithRegistry();
   const root = await makeStorageRoot();
@@ -258,7 +261,7 @@ async function storedConfig() {
 
 const inlineDir = (root: string) => path.join(root, 'generated', 'inline');
 
-/** A dispatch whose calls stay pending until the test settles the latest. */
+/** A dispatch whose calls stay pending until the test settles the latest. （テストが直近の呼び出しを完了させるまで、実行結果を保留します。） */
 function heldDispatch() {
   const held: {
     dispatch: () => Promise<string>;
@@ -277,6 +280,11 @@ function heldDispatch() {
 // Whether `promise` settles within all microtasks plus a timer tick, so a
 // negative check tells a pause gate from a gate-less resolve (which settles in
 // a few microtasks without one).
+//
+// 日本語
+// 全てのマイクロタスクとタイマー一回を進める間に、promise が確定するかを調べます。
+// 確定しなければ一時停止による待機が働いていると分かります。
+// 待機を通らず解決する場合は、数回のマイクロタスクで確定します。
 async function settlesWithinATick(promise: Promise<unknown>) {
   let settled = false;
   void promise.then(() => {
@@ -286,7 +294,7 @@ async function settlesWithinATick(promise: Promise<unknown>) {
   return settled;
 }
 
-/** Holds the next inline-script persist until `release`, then writes it. */
+/** Holds the next inline-script persist until `release`, then writes it. （次のインラインスクリプトの保存を release まで保留し、その後に書き出します。） */
 function holdNextPersist(root: string, mkdir = false) {
   const persist: { release?: () => void } = {};
   persistInlineWorkflowScriptMock.mockImplementationOnce(
@@ -306,7 +314,7 @@ function holdNextPersist(root: string, mkdir = false) {
 type CheckpointWrite =
   typeof import('../workflow-checkpoint.js').writeWorkflowCheckpoint;
 
-/** Routes the next checkpoint write through `wrap`, handing it the real write. */
+/** Routes the next checkpoint write through `wrap`, handing it the real write. （次のチェックポイントの書き込みを wrap 経由にし、実際の書き込み関数を渡します。） */
 async function wrapNextCheckpointWrite(
   wrap: (
     write: () => ReturnType<CheckpointWrite>,
@@ -321,7 +329,7 @@ async function wrapNextCheckpointWrite(
   );
 }
 
-/** Starts a (one-agent) run with a held dispatch; waits for the dispatch. */
+/** Starts a (one-agent) run with a held dispatch; waits for the dispatch. （一つのエージェントを使うワークフローを起動し、その実行結果を保留します。呼び出しが始まるまで待ちます。） */
 async function startHeld(config: Config, options: Partial<StartOptions> = {}) {
   const held = heldDispatch();
   const handle = await startRun(config, {
@@ -333,7 +341,7 @@ async function startHeld(config: Config, options: Partial<StartOptions> = {}) {
   return { held, handle };
 }
 
-/** Resumes `runId` with a one-agent script. */
+/** Resumes `runId` with a one-agent script. （一つのエージェントを使うスクリプトで runId を再開します。） */
 const resumeRun = (
   config: Config,
   runId: string,
@@ -372,6 +380,11 @@ describe('WorkflowRunner', () => {
           // The launch record is appended fire-and-forget, so a run that
           // settled just before this hook can still be flushing its journal.
           // The recursive rm then races that write and fails with ENOTEMPTY.
+          //
+          // 日本語
+          // 起動レコードは書き込みの完了を待たずに追記します。
+          // そのため、このフックの直前に実行が完了しても、ジャーナルへの書き出しが続いている場合があります。
+          // 再帰的な rm がその書き込みと競合すると ENOTEMPTY で失敗します。
           maxRetries: 10,
           retryDelay: 100,
         }),
@@ -382,6 +395,11 @@ describe('WorkflowRunner', () => {
   // The only path from the Workflow tool's authoring hint to a backgrounded
   // run's notification goes through the runner's registration. A backgrounded
   // run has no trailer; without this the hint would never reach it.
+  //
+  // 日本語
+  // Workflow ツールの作成時のヒントをバックグラウンド実行の通知へ渡す唯一の経路は、
+  // ランナーでの登録です。バックグラウンド実行には末尾に表示する情報がないため、
+  // 登録しなければヒントが通知へ届きません。
   it('carries the authoring hint into a failed background run notification', async () => {
     const { config, registry } = configWithRegistry();
     const completion = vi.fn();
@@ -408,6 +426,10 @@ describe('WorkflowRunner', () => {
 
   // Clients draw the declared phases from the start of a run, so the entry
   // carries the script's meta before the script reaches any phase.
+  //
+  // 日本語
+  // クライアントは開始時から宣言済みのフェーズを表示するので、
+  // スクリプトがどのフェーズにも到達していない時点から、記録にその meta を含めます。
   it('registers the script meta before the first phase starts', async () => {
     const { config, registry } = await storedConfig();
     let release: ((value: string) => void) | undefined;
@@ -432,6 +454,11 @@ describe('WorkflowRunner', () => {
   // The Workflow tool shows the user the file a `scriptPath` or `name` call
   // loads, then hands that same read to the runner. Reading the path again
   // here would run whatever the file holds by then, not what was approved.
+  //
+  // 日本語
+  // Workflow ツールは scriptPath または name で読み込んだファイルをユーザーに表示し、
+  // そのときに読み込んだ内容をランナーに渡します。
+  // ランナーがパスから読み直すと、承認した内容から変わっていないことを保証できません。
   it('runs the script a caller already loaded instead of reading scriptPath again', async () => {
     const { config, registry } = await storedConfig();
     resolveSavedWorkflowScriptMock.mockClear();
@@ -452,6 +479,11 @@ describe('WorkflowRunner', () => {
   // A model call in a name-only session refuses nesting by path; the Workflow
   // tool asks for that per call, so a host's own run — same session, no flag —
   // nests freely. Any other malformed ref reaches the resolver untouched.
+  //
+  // 日本語
+  // 名前だけを許可するセッションでモデルから呼ぶと、パスによる入れ子を拒否します。
+  // Workflow ツールは呼び出しごとにこの制限を指定するため、同じセッションでも
+  // フラグのないホスト自身の実行では入れ子を許可します。ほかの不正な参照はそのまま解決処理へ渡します。
   it('refuses a nested workflow({scriptPath}) only for a call that asks it to', async () => {
     const nested = savedWorkflow(
       'audit',
@@ -461,6 +493,9 @@ describe('WorkflowRunner', () => {
     for (const restrict of [true, false]) {
       const { config, registry } = configWithRegistry();
       // Locked either way: the flag, not the session, decides.
+      //
+      // 日本語
+      // どちらも制限付きのセッションで、挙動の違いは呼び出しのフラグで決まります。
       Object.assign(config, { isWorkflowNameOnly: () => true });
       stubStorage(config, await makeStorageRoot());
       resolveSavedWorkflowScriptMock.mockReset();
@@ -502,6 +537,11 @@ describe('WorkflowRunner', () => {
   // The pinned-script host (the managed workflow child) runs only the bytes
   // its pin examined: every nested resolution is refused — by name, through
   // an alias, or through the global — whatever the lexical scan missed.
+  //
+  // 日本語
+  // スクリプトを固定するホストであるマネージドワークフローの子プロセスは、
+  // 固定時に検査した内容だけを実行します。入れ子の解決は経路を問わず全て拒否します。
+  // 名前、別名、グローバル関数のいずれでも拒否し、字句検査だけでは見つからない場合も制限します。
   it('refuses every nested resolution for a launch that pinned its script', async () => {
     const nested = savedWorkflow(
       'audit',
@@ -560,6 +600,10 @@ describe('WorkflowRunner', () => {
 
   // The name a locked session resumes by must lead back to the script that
   // ran. The runner checks once, as the run starts.
+  //
+  // 日本語
+  // 制限付きセッションで名前を使って再開する際、その名前が元のスクリプトを指す必要があります。
+  // ランナーは開始時に一回だけ確認します。
   it('records a resume name only when the name resolves to the script that ran', async () => {
     const root = await makeStorageRoot();
     const ran = path.join(root, 'audit.js');
@@ -953,6 +997,13 @@ describe('WorkflowRunner', () => {
   // and removes the journal; the removal has to wait for that append, or the
   // append lands afterwards and leaves a run id that never registered with a
   // non-empty journal, which a later resume would accept.
+  //
+  // 日本語
+  // 新しい実行の launched レコードは、完了を待たずにキューに入れます。
+  // その書き込み中に開始をキャンセルすると、次の同期的な検査で開始に失敗し、
+  // ジャーナルを削除します。削除は追記を待つ必要があります。
+  // 待たないと追記が後から完了し、レジストリに登録しなかった実行 ID に
+  // 空でないジャーナルが残り、後の再開時に受理されてしまいます。
   it('leaves no journal behind when a start is cancelled with its launch record in flight', async () => {
     const { config, registry, root } = await storedConfig();
     resolveSavedWorkflowScriptMock.mockResolvedValueOnce(
@@ -960,6 +1011,10 @@ describe('WorkflowRunner', () => {
     );
     // The real append, a beat late, so it is still in flight when the start
     // fails and cleans up.
+    //
+    // 日本語
+    // 実際の追記をわずかに遅らせ、開始の失敗で後片付けする時点でも
+    // 書き込みが進行中になるようにします。
     const { writeLine } = await vi.importActual<
       typeof import('../../utils/jsonl-utils.js')
     >('../../utils/jsonl-utils.js');
@@ -977,6 +1032,10 @@ describe('WorkflowRunner', () => {
     });
     // The cancel lands while the journal is being created, so the launch
     // record is queued and the very next check fails the start.
+    //
+    // 日本語
+    // ジャーナルを作成中にキャンセルするため、起動レコードはキューに入り、
+    // 直後の検査で開始に失敗します。
     const ensureExists = WorkflowJournal.prototype.ensureExists;
     vi.spyOn(WorkflowJournal.prototype, 'ensureExists').mockImplementationOnce(
       async function (this: WorkflowJournal) {
@@ -998,6 +1057,10 @@ describe('WorkflowRunner', () => {
 
     // The launch record was really written; it just must not outlive the
     // cleanup.
+    //
+    // 日本語
+    // 起動レコードを実際に書き込みます。ただし、後片付けが完了した後まで
+    // 残ってはいけません。
     expect(writeLineMock).toHaveBeenCalledTimes(1);
     expect(writeLineMock.mock.calls[0][1]).toEqual({
       type: 'launched',
@@ -1036,6 +1099,10 @@ describe('WorkflowRunner', () => {
 
   // Starts a background resume of `runId`, cancels it while its inline script
   // is being persisted, and expects the start to reject as cancelled.
+  //
+  // 日本語
+  // runId をバックグラウンドで再開し、インラインスクリプトを保存中にキャンセルします。
+  // キャンセルによって開始が失敗することを確認します。
   async function cancelResumeWhilePersisting(
     config: Config,
     registry: WorkflowRunRegistry,
@@ -1076,6 +1143,12 @@ describe('WorkflowRunner', () => {
   // the run's snapshot is what still holds it. Without reading it, a resume
   // that failed to start left the original run's copy overwritten by the
   // script of the attempt that never ran.
+  //
+  // 日本語
+  // 再起動後はレジストリにスクリプトを復元できる項目がなく、
+  // 実行のスナップショットにだけ残ります。これを読み込まなければ、
+  // 開始に失敗した再開処理が、元の実行のスクリプトを
+  // 一度も実行されなかった試行のスクリプトで上書きしたままになります。
   it('restores the original inline script from its snapshot when a resume fails to start after a restart', async () => {
     const root = await makeStorageRoot();
     const first = configWithRegistry();
@@ -1087,6 +1160,9 @@ describe('WorkflowRunner', () => {
     const scriptPath = initial.scriptPath!;
 
     // A second process: fresh registry, same storage, the run in a snapshot.
+    //
+    // 日本語
+    // 二つ目のプロセスです。新規のレジストリで同じストレージを使い、実行はスナップショットに残っています。
     const { config, registry } = configWithRegistry();
     stubStorage(config, root);
     readWorkflowSnapshotMock.mockResolvedValueOnce({
@@ -1106,6 +1182,11 @@ describe('WorkflowRunner', () => {
     // A headless run waits for a background run's completion, and an ACP
     // session (Web Shell, IDE clients) delivers it too: both report
     // non-interactive and still resume in the background.
+    //
+    // 日本語
+    // ヘッドレス実行はバックグラウンド実行の完了を待ちます。Web Shell や IDE クライアントの ACP セッションでも
+    // 完了の通知を届けます。どちらも非対話として報告しますが、
+    // バックグラウンドでの再開に対応します。
     [true, false, false, true],
     [true, false, true, true],
     [true, true, true, true],
@@ -1168,6 +1249,11 @@ describe('WorkflowRunner', () => {
       // Typed, not a bare Error: the tool maps this to its "cancelled
       // before it could start" result even when the caller's own signal
       // is still live.
+      //
+      // 日本語
+      // 専用の型を持つエラーです。呼び出し元のシグナルが中断されていなくても、
+      // ツールはこの型を「cancelled before it could start」の結果に変換します。
+      // 呼び出し元の中断とは別に、ワークフロー自身の開始前キャンセルを伝えられます。
       await expect(start).rejects.toBeInstanceOf(WorkflowStartCancelledError);
       expect(registry.hasRunningEntries()).toBe(false);
       expect(registry.list()).toEqual([]);
@@ -1230,6 +1316,13 @@ describe('WorkflowRunner', () => {
         // (it drains the journal and the checkpoint write) before afterEach
         // removes the storage root, or the recursive rm races the late write
         // and fails with ENOTEMPTY under load.
+        //
+        // 日本語
+        // background=false の分岐は実際にワークフローを開始します。
+        // start が解決しても、チェックポイントの書き込みは進行中です。
+        // afterEach がストレージルートを消す前に、ジャーナルとチェックポイントを書き出す完了処理を待ちます。
+        // 待たないと再帰的な rm が遅れている書き込みと競合し、
+        // 負荷がかかった際に ENOTEMPTY で失敗します。
         await handle?.completion.catch(() => undefined);
       }
     },
@@ -1515,6 +1608,10 @@ describe('WorkflowRunner', () => {
     const { config, registry } = await storedConfig();
     // The run's `launched` record is let through; every write after it is
     // held, so the one held write is the agent's `started` line.
+    //
+    // 日本語
+    // ワークフローの launched レコードの書き込みは通し、それより後の書き込みを全て保留します。
+    // 保留される一件は、エージェントの started の行です。
     writeLineMock.mockResolvedValueOnce(undefined);
     writeLineMock.mockImplementation(
       () =>
@@ -1678,6 +1775,12 @@ describe('WorkflowRunner', () => {
     // cancelled run's script can still finish normally. The settlement
     // must report the cancellation, not a success that contradicts the
     // registry entry, telemetry, and snapshot.
+    //
+    // 日本語
+    // 中断時も、成功側の分岐は保留中の成功結果を返します。
+    // そのため、キャンセルしたワークフローでもスクリプト自体は正常終了する場合があります。
+    // 完了処理ではキャンセルを報告し、レジストリの項目、テレメトリ、
+    // スナップショットと矛盾する成功を返してはいけません。
     const { config, registry } = configWithRegistry();
     const observed = observeSettlement(registry);
     const { held, handle } = await startHeld(config, { runInBackground: true });
@@ -1697,6 +1800,11 @@ describe('WorkflowRunner', () => {
     // cancel() fires the terminal statusChange; setRecentLogs then
     // mirrors the final logs onto the already-cancelled entry and
     // re-emits it — both fires are 'cancelled', never a success state.
+    //
+    // 日本語
+    // cancel() は終了状態の statusChange を通知します。続いて setRecentLogs が
+    // キャンセル済みの項目に最後のログを反映し、
+    // もう一度通知します。どちらも 'cancelled' の状態です。
     expect(observed.terminalStatuses).toEqual(['cancelled', 'cancelled']);
   });
 
@@ -1705,6 +1813,12 @@ describe('WorkflowRunner', () => {
     // not only cancel-from-paused: a never-paused run whose script
     // absorbs the abort and still returns normally must not settle ok
     // while the registry entry, telemetry, and snapshot say cancelled.
+    //
+    // 日本語
+    // キャンセル時の完了処理は、一時停止中と実行中の両方を扱う必要があります。
+    // 一度も一時停止しなかった場合も、スクリプトが中断を吸収して
+    // 正常に戻ることがあります。その場合でも、レジストリの項目、テレメトリ、
+    // スナップショットが示すキャンセルと一致するよう、成功を返しません。
     const { config, registry } = configWithRegistry();
     const { held, handle } = await startHeld(config, {
       script:
@@ -1730,6 +1844,14 @@ describe('WorkflowRunner', () => {
     // successful dispatches on abort — so the script can finish
     // normally while the registry entry, snapshot, and telemetry say
     // 'failed'. The handle must not report ok: true.
+    //
+    // 日本語
+    // 完了時の判定は全ての終了状態を扱う必要があります。
+    // resolvePendingApproval の異常時の処理は項目を失敗にし、
+    // ハンドルを中断します。成功側の分岐は中断時も保留中の結果を届けるため、
+    // スクリプト自体はそのまま正常に
+    // 終わる場合があります。レジストリの項目、スナップショット、テレメトリは
+    // 'failed' なので、ハンドルも ok: true を報告してはいけません。
     const { config, registry } = configWithRegistry();
     const { held, handle } = await startHeld(config, { runInBackground: true });
     registry.fail(
@@ -1750,6 +1872,10 @@ describe('WorkflowRunner', () => {
   describe('resuming across a restart', () => {
     // A resume replays a journal. With none on disk it used to dispatch every
     // agent again under the old id while reading as a continuation.
+    //
+    // 日本語
+    // 再開時はジャーナルを再生します。ディスクに存在しない場合、以前は続行と表示しながら
+    // 以前の ID で全てのエージェントを実行し直していました。
     it('refuses a resume whose journal is not on disk, before anything is spent or written', async () => {
       const { config, registry, root } = await storedConfig();
       const dispatch = vi.fn(async () => 'live');
@@ -1760,6 +1886,10 @@ describe('WorkflowRunner', () => {
       );
       // Typed, so a host resuming on a caller's behalf can answer it as the
       // run's state rather than as its own fault.
+      //
+      // 日本語
+      // 専用の型を使うと、呼び出し元に代わって再開するホストは、
+      // これをホスト自身の異常ではなく、ワークフローの状態として返せます。
       await expect(start).rejects.toBeInstanceOf(
         WorkflowJournalUnavailableError,
       );
@@ -1774,6 +1904,9 @@ describe('WorkflowRunner', () => {
       expect(writeWorkflowSnapshotMock).not.toHaveBeenCalled();
       expect(persistInlineWorkflowScriptMock).not.toHaveBeenCalled();
       // The refusal must not leave behind the journal it found missing.
+      //
+      // 日本語
+      // ジャーナルが存在しないために再開を拒否した場合、新しくジャーナルを作って残してはいけません。
       await expect(fs.readdir(root)).resolves.toEqual([]);
     });
 
@@ -1822,6 +1955,9 @@ describe('WorkflowRunner', () => {
     it('refuses a resume whose journal cannot be read, and says why', async () => {
       const { config, registry, root } = await storedConfig();
       // A directory where the journal file should be.
+      //
+      // 日本語
+      // ジャーナルファイルがあるべき場所にディレクトリがあります。
       await fs.mkdir(path.join(root, 'wf_1234abcd', 'journal.jsonl'), {
         recursive: true,
       });
@@ -1842,6 +1978,10 @@ describe('WorkflowRunner', () => {
 
     // Journals written before the `launched` record exist as empty files for
     // runs that had cached nothing yet; those run ids must stay resumable.
+    //
+    // 日本語
+    // launched レコードの導入前は、キャッシュした内容がまだない実行のジャーナルは空ファイルでした。
+    // このような実行 ID も引き続き再開できる必要があります。
     it('resumes a run whose journal exists and holds nothing', async () => {
       const { config, root } = await storedConfig();
       await fs.mkdir(path.join(root, 'wf_1234abcd'), { recursive: true });
@@ -1900,6 +2040,11 @@ describe('WorkflowRunner', () => {
     // The registry does not outlive the process. After a restart the snapshot
     // is what still says the run carried a reference; without reading it the
     // resumed run would settle unattributed and overwrite that snapshot.
+    //
+    // 日本語
+    // レジストリはプロセスが終わると失われます。再起動後に参照情報が残るのは
+    // スナップショットだけです。それを読まなければ、再開した実行は参照先がない状態で完了し、
+    // 既存のスナップショットを上書きします。
     it('refuses a resume whose snapshot carries a source reference its journal lacks', async () => {
       const { config, registry } = await storedConfig();
       vi.spyOn(WorkflowJournal.prototype, 'load').mockResolvedValueOnce(
@@ -1947,6 +2092,9 @@ describe('WorkflowRunner', () => {
         dispatch: async () => 'live',
       });
       // A stale snapshot must not overrule the entry the process still holds.
+      //
+      // 日本語
+      // 古いスナップショットで、プロセスが現在保持しているレジストリの項目を上書きしてはいけません。
       readWorkflowSnapshotMock.mockResolvedValue({
         runId: first.runId,
         sourceRef: { id: 'definition-7', revision: 'rev-3' },
@@ -1983,6 +2131,9 @@ describe('WorkflowRunner', () => {
         }),
       );
       // This process still has the run, whatever the pid check would say.
+      //
+      // 日本語
+      // PID の検査結果にかかわらず、現在のプロセスには、まだこの実行の情報があります。
       await expect(
         claimInterruptedWorkflowRuns(config, { isProcessRunning: () => false }),
       ).resolves.toEqual([]);
@@ -1995,6 +2146,10 @@ describe('WorkflowRunner', () => {
 
     // The write is not awaited at start; settlement must wait for it, or a run
     // that ends before the write lands removes nothing and leaves the file.
+    //
+    // 日本語
+    // 開始時には書き込みを待たないため、完了処理が書き込みを待つ必要があります。
+    // 書き込みに先立って実行が終わると、その時点では何も削除できず、後からファイルが残ります。
     it('does not outlive a run that settles before its write lands', async () => {
       const { config, root } = await storedConfig();
       await wrapNextCheckpointWrite(async (write) => {
@@ -2017,6 +2172,12 @@ describe('WorkflowRunner', () => {
     // been seen to exit, and refuses. So a resume that registers before its
     // own checkpoint lands leaves another process free to start a second
     // runner on the same journal -- the one thing the refusal exists to stop.
+    //
+    // 日本語
+    // 履歴からの再試行では、残っているチェックポイントを、まだ終了を確認できていないプロセスのものとして
+    // 扱い、再開を拒否します。再開時のチェックポイントが書き上がる前に登録すると、
+    // 別のプロセスが同じジャーナルで二つ目のランナーを起動できてしまいます。
+    // 同じジャーナルでの重複実行を防ぐために、この拒否処理があります。
     describe('a resume waits for its own', () => {
       const settledRun = async (config: Config) => {
         const first = await runSettled(config, {
@@ -2044,6 +2205,9 @@ describe('WorkflowRunner', () => {
         await vi.waitFor(() => expect(release).toBeDefined());
 
         // Still the settled run, not this one: nothing has replaced it.
+        //
+        // 日本語
+        // まだ以前に完了した実行を指します。今回の実行では置き換わっていません。
         expect(registry.get(first.runId)?.status).toBe('completed');
         expect(registry.get(first.runId)?.startMode).toBeUndefined();
 
@@ -2071,6 +2235,10 @@ describe('WorkflowRunner', () => {
         expect(dispatch).not.toHaveBeenCalled();
         // The very entry the settled run left, not a replacement: the run is
         // exactly as resumable as it was before this start was attempted.
+        //
+        // 日本語
+        // 以前の実行の完了時に残した項目そのものです。置き換えていないため、
+        // 今回の開始を試す前と変わらず再開できます。
         expect(registry.get(first.runId)).toBe(settled);
         expect(registry.get(first.runId)?.status).toBe('completed');
         await expect(fs.readFile(first.journalPath!, 'utf8')).resolves.toBe(
@@ -2097,6 +2265,12 @@ describe('WorkflowRunner', () => {
       // `register`, and `register` does not read the controller. Without a
       // second check the run registers anyway and settles `failed`, under a
       // caller that was handed `{cancelled: true}`.
+      //
+      // 日本語
+      // 書き込みは、最後のキャンセル検査と register の間にある唯一の await です。
+      // register 自体はコントローラーを参照しません。
+      // 二回目の検査がなければ、実行を登録して 'failed' で完了する一方、
+      // 呼び出し元には {cancelled: true} を返してしまいます。
       it('reports a cancellation that lands while the checkpoint is being written', async () => {
         const { config, registry, root } = await storedConfig();
         const first = await settledRun(config);
@@ -2105,6 +2279,9 @@ describe('WorkflowRunner', () => {
         await wrapNextCheckpointWrite(async (write) => {
           const outcome = await write();
           // The file is on disk; the cancel arrives before `register`.
+          //
+          // 日本語
+          // ファイルがディスクに書き出された後、register の前にキャンセルが届きます。
           expect(registry.cancelStarting(first.runId)).toBe(true);
           wrote = true;
           return outcome;
@@ -2119,6 +2296,10 @@ describe('WorkflowRunner', () => {
         expect(dispatch).not.toHaveBeenCalled();
         // Not replaced by a run that never started, and no record left
         // claiming a process still has it.
+        //
+        // 日本語
+        // 一度も開始しなかった実行で既存の項目を置き換えず、
+        // プロセスが稼働中であることを示すレコードも残しません。
         expect(registry.get(first.runId)).toBe(settled);
         expect(registry.get(first.runId)?.status).toBe('completed');
         await expect(
@@ -2140,6 +2321,10 @@ describe('WorkflowRunner', () => {
 
         // Left behind, it would read as a live run in another process and
         // refuse every later retry until that pid is gone.
+        //
+        // 日本語
+        // 残すと、別プロセスで実行中であるかのように読み取られ、
+        // その PID がなくなるまで以降の再試行を全て拒否します。
         await expect(fs.access(file)).rejects.toThrow();
       });
 
@@ -2162,6 +2347,10 @@ describe('WorkflowRunner', () => {
 
         // A fresh run has no history entry for anyone to retry, so its
         // checkpoint only matters if this process dies first.
+        //
+        // 日本語
+        // 新しい実行には再試行に使える履歴項目がありません。
+        // このチェックポイントが必要になるのは、現在のプロセスが先に終了した場合だけです。
         expect(landed).toBe(false);
         release!();
         await expect(handle.completion).resolves.toMatchObject({ ok: true });
@@ -2353,6 +2542,13 @@ describe('WorkflowRunner', () => {
   // before a byte was parsed, so one TypeScript annotation produced a
   // registered, failed run: a phantom row in `/workflows`, a snapshot on
   // disk, and a telemetry event, for a workflow that never began.
+  //
+  // 日本語
+  // 起動前のコンパイル判定
+  // 以前の start() は、コードを一文字も解析する前に runId を発行し、
+  // ジャーナルを開いて実行を登録していました。そのため、TypeScript の型注釈一つで
+  // 実行が失敗扱いで登録され、開始していないのに /workflows の行、
+  // ディスク上のスナップショット、テレメトリイベントが残りました。
   describe('pre-launch compile gate', () => {
     const TS_ANNOTATION = "const target: string = 'x';\nawait agent(target);";
 
@@ -2366,6 +2562,11 @@ describe('WorkflowRunner', () => {
     // The point of the gate is not the message, it is that nothing survives
     // the refusal. Each of these is a side effect the old ordering produced
     // for a script that never ran.
+    //
+    // 日本語
+    // 判定で重要なのは、拒否した場合に何も残さないことです。
+    // これらはすべて、以前の処理順序では
+    // 一度も実行しなかったスクリプトに対して発生した副作用です。
     it('leaves no run, no snapshot, no journal and no telemetry behind', async () => {
       const { config, registry } = configWithRegistry();
       logWorkflowRunMock.mockClear();
@@ -2394,6 +2595,9 @@ describe('WorkflowRunner', () => {
       );
 
       // Line 2 of the script, not line 3 of the wrapped source the vm sees.
+      //
+      // 日本語
+      // VM に渡すラップ後のソースの 3 行目ではなく、スクリプトの 2 行目です。
       expect(error.message).toContain('line 2');
       expect(error.message).toContain('^');
       expect(error.message).toContain('plain JavaScript');
@@ -2420,6 +2624,10 @@ describe('WorkflowRunner', () => {
 
     // A dynamic import() fails only when V8 reaches it, after the agents
     // before it have been spent. Refused here with its own cause instead.
+    //
+    // 日本語
+    // 動的 import() は V8 がその箇所に到達した時点で失敗し、
+    // 先行するエージェントの予算はすでに消費されています。事前に固有の理由を付けて拒否します。
     it('refuses a dynamic import before any agent runs, without the syntax hint', async () => {
       const { config, registry, root } = await storedConfig();
       const dispatch = vi.fn(async () => 'ok');
@@ -2447,6 +2655,10 @@ describe('WorkflowRunner', () => {
 
     // A malformed `export const meta` cannot start a run either, and it
     // reaches the same refusal rather than becoming a registered failure.
+    //
+    // 日本語
+    // 正しくない export const meta でもワークフローを開始できません。
+    // 登録後の失敗にせず、同じ起動前の判定で拒否します。
     it.each([
       [
         'export const meta = { name: someIdentifier }\nawait x();',
@@ -2474,12 +2686,18 @@ describe('WorkflowRunner', () => {
     // compile through one exported function, so a script cannot pass the gate
     // and then fail to compile inside the run. Drive both sides from one
     // fixture list — if they ever diverge, one of these rows flips.
+    //
+    // 日本語
+    // 事前判定と実行は、どちらも同じエクスポート済み関数でコンパイルします。
+    // そのため、スクリプトが事前判定を通過してから
+    // 実行中にコンパイルだけで失敗することはありません。両方を同じフィクスチャー一覧で検証します。
+    // 動作が分かれれば、いずれかの行で期待結果と一致しなくなります。
     it('accepts exactly what the shared compile step accepts', async () => {
       const fixtures = [
         "await agent('plain');",
         "export const meta = { name: 'n', description: 'd' }\nawait agent('x');",
         '',
-        "const s = 'a: string = 1';\nawait agent(s);", // looks like TS, is a string
+        "const s = 'a: string = 1';\nawait agent(s);", // looks like TS, is a string（TypeScript のコードのように見えますが、文字列です。）
         TS_ANNOTATION,
         'await agent(',
         'export const meta = { name: someIdentifier }',
@@ -2520,6 +2738,14 @@ describe('WorkflowRunner', () => {
   // and a user had no file to read. The runner now writes it under the
   // generated root — the same root `{scriptPath}` already trusts — so the
   // path it hands back is one the loader will take back.
+  //
+  // 日本語
+  // インラインスクリプトの永続化
+  // 以前、インラインスクリプトはメモリと終了時のスナップショットにしか残りませんでした。
+  // 再開したいモデルはソース全体を再送する必要があり、
+  // ユーザーが読めるファイルもありませんでした。ランナーは現在、生成用のルートに書き込みます。
+  // このルートは {scriptPath} の読み込みでも許可する場所のため、
+  // 返したパスをローダーに渡し直して読み込めます。
   describe('persisted inline script', () => {
     it('writes the inline script under the generated root and hands back both paths', async () => {
       const { config, registry, root } = await storedConfig();
@@ -2539,6 +2765,10 @@ describe('WorkflowRunner', () => {
       }
       // The registry entry carries both too: the terminal notification is
       // built from the entry, long after the handle is out of scope.
+      //
+      // 日本語
+      // レジストリの項目にも両方の値を持たせます。
+      // ハンドルのスコープを抜けた後、終了通知をこの項目から組み立てるためです。
       const entry = registry.get(handle.runId);
       expect(entry?.scriptPath).toBe(expected);
       expect(entry?.journalPath).toBe(handle.journalPath);
@@ -2588,6 +2818,11 @@ describe('WorkflowRunner', () => {
     // it would persist a script nothing can read back — and it is the shape a
     // planted link would use to place model-authored source outside the
     // runtime dir. Degrade, never fail the run over it.
+    //
+    // 日本語
+    // シンボリックリンクを使った生成用ルートは、ローダーが拒否します。
+    // そこに書き込んでも、スクリプトを再び読み込めなくなります。
+    // 保存を見送り、ワークフロー自体はこの理由で失敗させません。
     it('refuses a symlinked generated root without failing the run', async () => {
       const { config, root } = await storedConfig();
       const outside = path.join(root, 'outside');
@@ -2606,6 +2841,11 @@ describe('WorkflowRunner', () => {
     // The resume contract the description states: edit that file, pass the
     // path back. The second run must land on the same file rather than
     // accumulating a copy per attempt.
+    //
+    // 日本語
+    // 説明に記載した再開手順を検証します。返されたファイルを編集し、そのパスを渡し直します。
+    // 二回目の実行も同じファイルを使い、
+    // 試行のたびにコピーを増やしません。
     it('overwrites the same file when an inline run is resumed', async () => {
       const { config, root } = await storedConfig();
 
@@ -2632,6 +2872,11 @@ describe('WorkflowRunner', () => {
   // A `+250k` turn target belongs to the turn, not to this run: the run's
   // budget measures the turn, while the registry — what `/workflows` and the
   // snapshot show — keeps this run's own figures and records no cap for it.
+  //
+  // 日本語
+  // +250k の目標は個々のワークフロー実行ではなく、ターン全体に対するものです。
+  // 予算はターン全体を測りますが、/workflows とスナップショットが参照するレジストリには
+  // この実行自身の使用量だけを記録し、実行単位の上限は記録しません。
   it('builds a directive budget from the turn and registers no per-run cap', async () => {
     const { config, registry } = configWithRegistry();
     const turns = new TurnBudget();
@@ -2669,6 +2914,13 @@ describe('WorkflowRunner', () => {
 // guideline once, checks on every scheduled agent and every spend update, and
 // hands the first warning to the registry. The thresholds themselves are
 // covered in workflow-size.test.ts; these pin the wiring.
+//
+// 日本語
+// ワークフローの規模
+// 実行の規模を評価するのはランナーだけです。目安を一度読み込み、
+// エージェントを予定に入れるたび、また使用量を更新するたびに検査して、
+// 最初の警告をレジストリへ渡します。
+// 閾値自体は workflow-size.test.ts で検証します。ここでは処理間の受け渡しを検証します。
 describe('WorkflowRunner — workflow size', () => {
   beforeEach(() => {
     logWorkflowSizeWarningMock.mockClear();
@@ -2717,6 +2969,10 @@ describe('WorkflowRunner — workflow size', () => {
       const handle = await runSettled(config, {
         // Past the default guideline, under the env threshold, and under the
         // token projection (20 × 70k < 1.5M).
+        //
+        // 日本語
+        // 既定の目安を超えていますが、環境変数による閾値と
+        // トークンの推定上限（20 × 70k < 1.5M）は下回ります。
         script: fanOut(20),
         dispatch: async () => 'ok',
       });
@@ -2731,6 +2987,11 @@ describe('WorkflowRunner — workflow size', () => {
   // A resume replays agents by call sequence; a clock or a random draw changes
   // the sequence. Refused before launch, with its own cause rather than the
   // syntax hint a compile failure carries.
+  //
+  // 日本語
+  // 再開では、呼び出し順にエージェントの結果を再生します。時刻や乱数でその順序が変わり得る処理は、
+  // 起動前に固有の理由を付けて拒否します。
+  // コンパイル失敗の場合に出す構文の案内とは区別します。
   it('refuses a script that reads the clock before any agent runs', async () => {
     const { config } = configWithRegistry();
     const dispatch = vi.fn(async () => 'ok');

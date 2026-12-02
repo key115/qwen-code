@@ -157,6 +157,7 @@ impl Tool for LaunchAppTool {
         }
 
         // Build env dict for webkit inspector.
+        // WebKit インスペクター用の環境変数の辞書を組み立てる。
         let mut env: std::collections::HashMap<String, String> = std::collections::HashMap::new();
         if let Some(port) = webkit_inspector_port {
             env.insert(
@@ -190,6 +191,18 @@ impl Tool for LaunchAppTool {
         // re-activates the prior frontmost if the target is still
         // frontmost — handles the intra-`open()` synchronous activation
         // that fired before we could arm with the real pid.
+        // 第3層のフォーカス移動の抑制（3段階の処理）。
+        //
+        // 直前に最前面にあったアプリの PID を記録する。起動前に対象を限定しない抑制を
+        // 有効にし、対象が `open()` 内で同期的に自分をアクティブにする場合も捉える。
+        // その後、実際に起動した PID だけを対象とする抑制に切り替える。両方の
+        // リースを一時的に保持して切り替えの隙間でのアクティブ化も捉える。この
+        // 競合は hoang17 の Swift 版 PR #1521 で明示的に修正されており、ここでも再発させない。
+        //
+        // 500ミリ秒後に両方のリースを解放する。この間に `applicationDidFinishLaunching` が
+        // 完了し、それに伴う `NSApp.activate(...)` の呼び出しも抑制できる。念のため、最後の
+        // 時点で対象がまだ最前面なら元のアプリをもう一度アクティブにする。実際の PID を指定し
+        // て抑制を有効にする前に、`open()` の中で同期的にアクティブ化された場合にも対応する。
         let prior_frontmost = crate::apps::frontmost_pid();
         let finder_folder_handoff = response_bundle_id.as_deref().is_some_and(|bundle_id| {
             additional_arguments.is_empty()
@@ -201,6 +214,8 @@ impl Tool for LaunchAppTool {
         // Finder's synchronous folder-open selector must be allowed to activate
         // long enough to perform the request. Use the ordinary targeted
         // post-launch guard to restore the prior foreground app immediately.
+        // Finder の同期的なフォルダーを開くセレクターには、要求を実行できるだけの間、
+        // アクティブ化を許す。その直後、通常の起動後の対象別ガードで元の最前面のアプリに戻す。
         let wildcard_lease = prior_frontmost
             .filter(|_| !finder_folder_handoff)
             .map(|prior| {
@@ -217,6 +232,10 @@ impl Tool for LaunchAppTool {
         // the spawn returns to size the suppression window — the slow
         // path triggers a SECOND activation when the file-open delivers,
         // which lands AFTER the bundle-only-launch activation window.
+        // 入力を spawn_blocking に移す前に条件を保存する。単純な `openApplicationAtURL:` では
+        // なく `openURLs:withApplicationAtURL:` の一連の処理を選ぶときと同じ条件である。起動処理が
+        // 戻った後、抑制期間を決めるのに使う。時間のかかる経路では、ファイルを開く要求の配送時に
+        // 2回目のアクティブ化が起き、バンドルだけを起動する場合の抑制期間より後に届くためである。
         let slow_launch_path = !urls.is_empty()
             || !additional_arguments.is_empty()
             || !env.is_empty()
@@ -226,6 +245,9 @@ impl Tool for LaunchAppTool {
         // blocking task returns (pid, app_info, windows). Suppression
         // upgrade happens AFTER the blocking call returns (back on the
         // async runtime), then we sleep holding the targeted lease.
+        // 起動用クロージャーの入力を spawn_blocking に移す。ブロッキングタスクは
+        // (pid, app_info, windows) を返す。呼び出しから戻り非同期ランタイムに
+        // 復帰してから、抑制を対象別に切り替え、そのリースを保持したまま待機する。
         let launch_result = tokio::task::spawn_blocking(move || {
             let pid = if let Some(ref bid) = bundle_id {
                 if urls.is_empty()
@@ -264,6 +286,8 @@ impl Tool for LaunchAppTool {
 
             // Retry loop: LaunchServices returns before WindowServer has
             // registered the new windows. Poll up to 5x100ms.
+            // LaunchServices は WindowServer が新しいウィンドウを
+            // 登録する前に戻るため、100ミリ秒間隔で最大5回確認する。
             let windows = resolve_windows_for_pid(pid);
 
             let app_info: Option<crate::apps::AppInfo> = {
@@ -287,6 +311,14 @@ impl Tool for LaunchAppTool {
         // re-demote failed and the target is still stealing focus.
         // Surfaced in the structured response so callers can observe
         // whether focus-steal prevention actually held.
+        // 実際の PID が分かったので、対象別の抑制に切り替える。対象別の抑制を有効にした直後まで、
+        // 対象を限定しないリースも保持する。これが PR #1521 で導入した重複期間である。
+        //
+        // `self_activation_suppressed` は、念のため対象を再び背面に戻す確認の結果。直前の
+        // 最前面が不明、起動失敗、PID が直前の最前面と同じなどの理由で確認しなければ `None`。
+        // 抑制期間後に対象が最前面になかった場合や、再び背面に戻せた場合は `Some(true)`。
+        // 元に戻せず対象が引き続きフォーカスを奪っている場合は `Some(false)`。フォーカスの
+        // 移動を実際に防げたかを呼び出し元が確認できるよう、構造化した応答に含める。
         let mut self_activation_suppressed: Option<bool> = None;
         if let Ok(Ok((pid, _, _))) = &launch_result {
             if let Some(prior) = prior_frontmost {
@@ -297,6 +329,7 @@ impl Tool for LaunchAppTool {
                         "LaunchAppTool.post",
                     );
                     // Now safe to drop the wildcard — targeted is armed.
+                    // 対象別の抑制が有効になったので、対象を限定しない方のリースを解放できる。
                     drop(wildcard_lease);
                     // Hold the targeted lease long enough to cover the
                     // ENTIRE post-launch activation window.
@@ -320,6 +353,20 @@ impl Tool for LaunchAppTool {
                     //   WHILE held, so widening the window converts the
                     //   late activation from a contract violation into
                     //   another auto-demote.
+                    // 起動後にアクティブ化が起き得る期間全体を
+                    // カバーできるよう、対象別のリースを十分な時間保持する。
+                    //
+                    // 高速な経路はバンドルだけを起動し、URL、引数、環境変数の指定がない。
+                    // 500ミリ秒で `applicationDidFinishLaunching` と、それに伴う `NSApp.activate(...)` を
+                    // カバーする。Swift の LaunchAppTool.swift と完全に一致する。
+                    //
+                    // 時間のかかる経路（urls、additional_arguments、env、creates_new_instance）では
+                    // 2500ミリ秒待つ。`openURLs:withApplicationAtURL:` 経由では起動したアプリにファイルを
+                    // 開く要求が届いたときに2回目のアクティブ化が発生する。VSCode、Cursor、Slack などの
+                    // Electron アプリは JavaScript の `open-file` ハンドラーで `app.focus()` を再度呼ぶため、
+                    // 500ミリ秒の抑制では間に合わない。実測では VSCode の遅延アクティブ化は openURLs が
+                    // 戻ってから約700～2000ミリ秒後に起きる。監視用のリースは保持中のアクティブ化を検出する
+                    // ので、期間を延ばすことで、遅れて起きた場合も契約違反にならず自動的に背面へ戻せる。
                     let window_ms: u64 = if slow_launch_path { 2500 } else { 500 };
                     tokio::time::sleep(std::time::Duration::from_millis(window_ms)).await;
                     drop(targeted_lease);
@@ -333,11 +380,17 @@ impl Tool for LaunchAppTool {
                     // iteration is cheap (one frontmost_pid + maybe one
                     // activate_pid call) so this stays well under the
                     // RPC budget even when the demote keeps working.
+                    // 念のためループで確認し、リースの解放後に対象が最前面に戻ったら背面へ戻す。
+                    // 監視機構が抑制期間中のイベントを捉えるのでまれだが、tokio の同じ反復で解放と
+                    // アクティブ化が重なる場合がある。200ミリ秒ごとに5回、抑制期間後の1秒間を
+                    // カバーする。各反復は frontmost_pid 1回と、必要な場合の activate_pid 1回だけ
+                    // なので、毎回対象を背面に戻しても RPC の制限時間に十分収まる。
                     let mut demotion_succeeded = true;
                     for _ in 0..5 {
                         let frontmost_now = crate::apps::frontmost_pid();
                         if frontmost_now != Some(*pid) {
                             // Not frontmost — nothing to do this tick.
+                            // 対象は最前面にないため、この反復では何もしない。
                             continue;
                         }
                         let activated = crate::apps::activate_pid(prior);
@@ -359,6 +412,7 @@ impl Tool for LaunchAppTool {
                         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                     }
                     // Final in-call state determines the structured response.
+                    // 呼び出し内で最後に確認した状態に基づいて構造化した応答を決める。
                     let final_frontmost = crate::apps::frontmost_pid();
                     self_activation_suppressed =
                         Some(final_frontmost != Some(*pid) && demotion_succeeded);
@@ -403,6 +457,33 @@ impl Tool for LaunchAppTool {
                     //   case ~10s of "I clicked Code and it didn't come
                     //   forward" — acceptable trade for an automation
                     //   scenario where the agent just launched it.
+                    // 遅れて起きるアクティブ化を、呼び出し元から切り離し
+                    // て監視する。時間のかかる経路だけで使用する。
+                    //
+                    // ファイル URL で新規起動した VSCode、Cursor、Slack など、ワークスペースを
+                    // 開いていない Electron アプリは、ようこそ画面の読み込み完了時にもう一度アクティブになる。
+                    // 実測では `openURLs:withApplicationAtURL:` から戻って4～8秒後である。呼び出し内の
+                    // 抑制期間を大きく超え、エージェントが許容できる応答時間の範囲で延長しても対応できない。
+                    //
+                    // バックグラウンドで新たな監視用リースを約8秒間保持し、起動した PID が再び最前面に
+                    // なったら背面に戻す。呼び出し元は待たず、ツールはすでに呼び出し期間内の実際の
+                    // 結果を `self_activation_ suppressed` として返している。切り離したタスクは、
+                    // フォアグラウンドを奪わないという取り決めを RPC の終了後も維持する。
+                    //
+                    // プロセスの寿命に関する注意。この監視は tokio ランタイムが動き続ける
+                    // `qwen-cua-driver mcp` や `qwen-cua-driver serve` のような常駐デーモンモードでのみ続く。
+                    // 単発の `qwen-cua-driver call` はツールから戻った時点で終了し、切り離したタスクも終了する。
+                    // 「エージェントが操作しているセッション中にフォアグラウンドを奪わない」という取り決めに対し、
+                    // `qwen-cua-driver call` では呼び出しの終了後まで存続するセッションがないので問題ない。
+                    //
+                    // この方式の利点と制約。
+                    // 呼び出し元の待ち時間は変わらない。時間のかかる経路では約2.5秒。
+                    // 起動後に監視が続く合計時間は約10.5秒。
+                    // 監視機構はポーリングごとではなく、アクティブ化イベントごとに呼ばれる。
+                    // 250ミリ秒間隔の処理は、念のため手動で背面に戻す目的だけなので CPU 負荷は小さい。
+                    // 監視中に利用者自身が Code をクリックしてアクティブにしても、背面に戻し
+                    // てしまう。最悪の場合、約10秒間は Code をクリックしても前面に出てこない。
+                    // エージェントが今起動したばかりのアプリを操作するシナリオでは許容する。
                     if slow_launch_path {
                         let launched_pid = *pid;
                         let prior_pid = prior;
@@ -415,6 +496,7 @@ impl Tool for LaunchAppTool {
                             let mut late_activations = 0u32;
                             for _ in 0..32 {
                                 // 32 × 250ms = 8s
+                                // 250ミリ秒を32回で8秒。
                                 tokio::time::sleep(std::time::Duration::from_millis(250)).await;
                                 if crate::apps::frontmost_pid() == Some(launched_pid) {
                                     late_activations += 1;
@@ -436,11 +518,14 @@ impl Tool for LaunchAppTool {
                 } else {
                     // pid == prior frontmost (re-launch of an already-
                     // frontmost app). Just drop the wildcard.
+                    // PID が直前の最前面と一致するのは、すでに最前面のアプリを
+                    // 再度起動した場合。対象を限定しないリースを解放するだけでよい。
                     drop(wildcard_lease);
                 }
             }
         } else {
             // Launch failed; just drop the lease.
+            // 起動に失敗したため、リースを解放するだけでよい。
             drop(wildcard_lease);
         }
 
@@ -487,6 +572,9 @@ impl Tool for LaunchAppTool {
                 // means the launch didn't enter the focus-steal path
                 // (no prior frontmost, or pid == prior) — surfacing
                 // a stale `false` would be misleading.
+                // 念のため背面に戻す確認を実際に行ったときだけ `self_activation_suppressed` を
+                // 返す。`None` は直前の最前面が不明か、対象の PID と同じで、フォーカス移動の
+                // 抑制経路に入らなかったことを表す。ここで古い `false` を返すと誤解を招く。
                 if let Some(suppressed) = self_activation_suppressed {
                     structured["self_activation_suppressed"] = serde_json::Value::Bool(suppressed);
                 }
@@ -519,9 +607,13 @@ fn protected_host_launch_refusal() -> ToolResult {
 }
 
 // ── Blocking helpers ──────────────────────────────────────────────────────────
+// ブロッキング処理用の補助関数。
 
 /// Poll for the pid's layer-0 windows, retrying up to 5x100ms to absorb
 /// LaunchServices → WindowServer latency (mirrors the Swift reference).
+///
+/// 対象 PID のレイヤー0のウィンドウを、100ミリ秒間隔で最大5回確認する。Swift の
+/// 参照実装と同じく、LaunchServices と WindowServer の間の遅延を吸収する。
 fn resolve_windows_for_pid(pid: i32) -> Vec<crate::windows::WindowInfo> {
     for attempt in 0..5 {
         let found: Vec<_> = crate::windows::all_windows()

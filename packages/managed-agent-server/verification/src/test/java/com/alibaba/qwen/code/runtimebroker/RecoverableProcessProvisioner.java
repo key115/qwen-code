@@ -37,6 +37,13 @@ import java.util.concurrent.TimeUnit;
  * Durable local adoption is follow-up work in production; this stands in for
  * it so the gates can drive the service's adoption and takeover paths
  * against real workers.
+ *
+ * 本番の LocalProcessRuntimeProvisioner に、Broker 再起動時に必要な機能を一つ補う。
+ * 後続の Broker プロセスが観測できるよう各ワーカーの PID とエンドポイントを記録する。
+ * すべてのワーカーを起動、検証、所有するのは本番のプロビジョナーのままである。このプロセスが所有
+ * しないリースについて、記録したプロセスが生存し再検証できれば READY、消えていれば NOT_FOUND
+ * とし、記録自体の欠落は証拠にならない。本番でのローカルワーカーの永続的な引き継ぎは今後の課題で
+ * ある。ここでそれを模擬し、サービスの引き継ぎと所有権の交代を実際のワーカーで検証する。
  */
 public final class RecoverableProcessProvisioner implements RuntimeProvisioner {
     private static final Duration TIMEOUT = Duration.ofSeconds(60);
@@ -137,6 +144,7 @@ public final class RecoverableProcessProvisioner implements RuntimeProvisioner {
             Files.deleteIfExists(file(lease));
         } catch (IOException ignored) {
             // A stale record only ever observes a dead process.
+            // 古い記録から観測できるのは、すでに終了したプロセスだけである。
         }
         return CompletableFuture.completedFuture(null);
     }
@@ -158,6 +166,8 @@ public final class RecoverableProcessProvisioner implements RuntimeProvisioner {
         RuntimeLease lease = await(local.provision(request, seed));
         // This lock is the only way this JVM starts a child, so the one new
         // child is the worker the production provisioner just adopted.
+        // この JVM が子プロセスを起動するのはこのロック内に限られる。新しく増えた唯一の子プロセスが、
+        // 本番のプロビジョナーが引き継いだ直後のワーカーである。
         List<ProcessHandle> started = ProcessHandle.current().children()
                 .filter(process -> !before.contains(process.pid())
                         && ProcessTrees.running(process))

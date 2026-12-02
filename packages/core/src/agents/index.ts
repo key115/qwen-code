@@ -5,6 +5,10 @@
  */
 
 /**
+ *
+ * 日本語
+ * Arena、Team、Swarm の各モードが共有するマルチエージェントの基盤です。
+ * 並行に動く複数のエージェント子プロセスを管理する共通機能を提供します。Backend は tmux や iTerm2 などの表示方法を抽象化し、エージェントの起動とライフサイクルには共通の型を使います。
  * @fileoverview Multi-agent infrastructure shared across Arena, Team, and Swarm modes.
  *
  * This module provides the common building blocks for managing multiple concurrent
@@ -34,6 +38,9 @@ export {
   resolveAgentPersona,
 } from './workspace-agents/persona.js';
 // A2A inbound: a task is one agent run in a chat session (a2a-contract.ts).
+//
+// 日本語
+// A2A の受信では、一つのタスクがチャットセッション内の一回のエージェント実行に相当します。a2a-contract.ts を参照してください。
 export type {
   A2ATaskView,
   A2AAgentCard,

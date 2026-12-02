@@ -31,6 +31,13 @@ import static com.alibaba.qwen.code.managedagent.contracts.persistence.Workspace
  * <p>The historical read repeats the live retirement's own proofs against a REPEATABLE READ
  * snapshot: the retirement seal, the terminal journal history, the Session-scoped executions and
  * resources, and the saved Worker observation and receipt. It reads only this Session's rows.
+ *
+ * 元の保持者が DRAINING のまま予約されている間に、
+ * 読み取り専用でアプリケーションの状態を解釈する。
+ * 過去の状態を読み取る際は、REPEATABLE READ のスナップショットに対し、
+ * 実際の廃止処理で行う検証を繰り返す。対象は廃止処理の封印、終端までの
+ * ジャーナル履歴、このセッションに属する実行とリソース、保存済みのワーカーの
+ * 観測結果と受領記録である。読み取るのはこのセッションに属する行だけである。
  */
 final class WorkspaceCsiApplicationHistory {
     private final JdbcTemplate jdbc;
@@ -54,7 +61,7 @@ final class WorkspaceCsiApplicationHistory {
         transaction.setTimeout(10);
     }
 
-    /** Reads the closed application while its original binding and holder remain DRAINING. */
+    /** Reads the closed application while its original binding and holder remain DRAINING. （元のバインディングと保持者が DRAINING のままの間に、終了済みのアプリケーションを読み取る。） */
     void readApplication(String tenant, String workspace, String session, String retirement, String token) {
         require(!TransactionSynchronizationManager.isActualTransactionActive());
         long started = System.nanoTime();

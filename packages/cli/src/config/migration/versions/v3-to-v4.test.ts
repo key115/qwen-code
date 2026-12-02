@@ -22,6 +22,9 @@ describe('V3ToV4Migration', () => {
 
     it('returns true for V3 settings without gitCoAuthor', () => {
       // Even without the relevant key, the version must still bump.
+      //
+      // 日本語
+      // 該当するキーがなくても、バージョン番号は進める必要がある。
       expect(migration.shouldMigrate({ $version: 3 })).toBe(true);
     });
 
@@ -46,6 +49,14 @@ describe('V3ToV4Migration', () => {
     // migration. The v3→v4 step must catch it directly so the dialog
     // doesn't silently overwrite the user's stored opt-out with the
     // schema defaults on next save.
+    //
+    // 日本語
+    // `gitCoAuthor` は V1 の目印の一覧より後に追加されたため、
+    // この旧形式の真偽値しかなく `$version` や
+    // ほかの移行の目印もない設定では、以前の移行は行われない。
+    // v3 → v4 の処理が直接検出する必要がある。
+    // そうしないとダイアログは、ユーザーが保存した無効化の設定を、
+    // 次回の保存時にスキーマの既定値で通知なしに上書きする。
     it('returns true for versionless settings with legacy boolean gitCoAuthor', () => {
       expect(
         migration.shouldMigrate({
@@ -62,6 +73,10 @@ describe('V3ToV4Migration', () => {
     it('returns false for versionless settings with already-object gitCoAuthor', () => {
       // User who hand-edited to the v4 shape — let the loader's
       // version normalization handle it without rewriting.
+      //
+      // 日本語
+      // ユーザーが手で v4 の形に編集した場合は、
+      // 設定ローダーにバージョンの正規化を任せ、値は書き換えない。
       expect(
         migration.shouldMigrate({
           general: { gitCoAuthor: { commit: false, pr: true } },
@@ -74,6 +89,13 @@ describe('V3ToV4Migration', () => {
     // on disk, and runtime normalization would silently re-enable
     // attribution. The migrate() body's drop-and-warn handles these
     // — shouldMigrate has to fire so it gets a chance to run.
+    //
+    // 日本語
+    // バージョンがなく値も不正な場合に移行が実行されなければ、
+    // ローダーは `"off"` や `[]` などをディスクに残したまま、$version: 4 を設定する。
+    // すると実行時の正規化で、クレジットの付与が通知なしに
+    // 再有効化される。migrate() はこれらを除去して警告するので、
+    // shouldMigrate は migrate() が実行されるように移行を選ぶ必要がある。
     it.each([
       ['"off"', 'off'],
       ['empty array', []],
@@ -152,6 +174,12 @@ describe('V3ToV4Migration', () => {
     // disable-intent forms map to {commit: false, pr: false}; an
     // unrecognised string also defaults to disabled (safer-by-default
     // — same contract as the runtime `pickBool`) but emits a warning.
+    //
+    // 日本語
+    // 有効化を意図する文字列は {commit: true, pr: true} に変換する。
+    // 無効化を意図する文字列は {commit: false, pr: false} にする。
+    // 認識できない文字列も、安全側の既定動作として無効にするが、
+    // 実行時の `pickBool` と同じ取り決めに従い警告を出す。
     it.each([
       ['"true"', 'true', { commit: true, pr: true }, false],
       ['"yes"', 'yes', { commit: true, pr: true }, false],
@@ -186,6 +214,10 @@ describe('V3ToV4Migration', () => {
 
     // Non-string invalid values (null/array/number) get the
     // safer-by-default disabled state with a warning.
+    //
+    // 日本語
+    // null、配列、数値などの文字列でない不正な値も、
+    // 安全のため無効にし、警告を出す。
     it.each([
       ['null', null],
       ['array', []],
@@ -209,6 +241,10 @@ describe('V3ToV4Migration', () => {
     it('leaves a partially-specified object unchanged', () => {
       // Downstream normalizeGitCoAuthor fills missing sub-keys with defaults;
       // the migration only reshapes, it does not paternalistically fill defaults.
+      //
+      // 日本語
+      // 後続の normalizeGitCoAuthor が欠けたサブキーを既定値で補う。
+      // 移行処理はオブジェクトの形を変えるだけで、既定値は補わない。
       const input = {
         $version: 3,
         general: { gitCoAuthor: { commit: false } },

@@ -2,6 +2,11 @@
 //!
 //! On Linux: delegates to real x11/atspi/input/capture implementations.
 //! On other platforms: returns "not implemented" stubs so the crate compiles.
+//!
+//! Linux 用ツールの実装。
+//!
+//! Linux 上では x11、atspi、input、capture の各実装に委譲する。他の
+//! プラットフォームでもクレートをビルドできるよう、「未実装」を返すスタブを使う。
 
 use cua_driver_core::tool::ToolRegistry;
 
@@ -33,6 +38,7 @@ pub fn build_registry_with_provider(
 }
 
 // Keep register_all as alias for backwards compat.
+// 後方互換性のため register_all を別名として残す。
 pub fn register_all() -> ToolRegistry {
     build_registry(false)
 }

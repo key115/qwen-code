@@ -43,6 +43,8 @@ import {
 import type { RefusalCode } from './refusal.js';
 
 /** A refusal with its code: what the skill acts on. */
+// 拒否の内容とコード。
+// スキルはこのコードに従って動く。
 const refused = (code: RefusalCode, message: RegExp) =>
   expect.objectContaining({ code, message: expect.stringMatching(message) });
 
@@ -89,6 +91,8 @@ describe('vouchedScanRoots', () => {
   it('vouches genuine worktrees of a bare clone, not a foreign repository', () => {
     // A bare clone's main entry has no `.git` child; the anchor must resolve
     // to the bare dir itself, and a foreign repo at a stale path is not read.
+    // ベアクローンのメインの項目には .git の子ディレクトリがなく、基準のパスはベアリポジトリ自身になる。
+    // 古いパスにある別のリポジトリは読まない。
     const vouched = vouchedScanRoots([bare, wt, foreign]);
     expect(vouched).toContain(bare);
     expect(vouched).toContain(wt);
@@ -345,15 +349,19 @@ describe('withWatchLock', () => {
 
   it('takes over a lock whose holder is gone, judging its pid only in its own namespace', () => {
     // A dead pid in this namespace.
+    // この名前空間で終了済みの PID。
     plant({ pid: 2 ** 22 + 1, ns, at: Date.now(), id: 'x' });
     expect(withWatchLock(paths, 7, () => 'ran')).toBe('ran');
     // A pid of another namespace (a sandboxed command) means nothing here:
     // a fresh lock from there is held, even if the pid is free here.
+    // サンドボックス内のコマンドなど別の名前空間の PID から、こちらでその状態は判定できない。
+    // ここで番号が空いていても、そこから来た新しいロックは保持中とする。
     plant({ pid: 2 ** 22 + 1, ns: 'pid:[1]', at: Date.now(), id: 'x' });
     expect(() => withWatchLock(paths, 7, () => 'ran')).toThrow(
       /another autofix-pr helper/,
     );
     // Until it is older than any helper runs.
+    // どのヘルパーの実行時間をも超える古さになるまで待つ。
     plant({ pid: 1, ns: 'pid:[1]', at: Date.now() - 16 * 60_000, id: 'x' });
     expect(withWatchLock(paths, 7, () => 'ran')).toBe('ran');
   });
@@ -361,6 +369,7 @@ describe('withWatchLock', () => {
   it('leaves a lock alone that is no longer its own', () => {
     withWatchLock(paths, 7, () => {
       // Taken over meanwhile (it looked stale to another helper).
+      // ロックが古いと別のヘルパーに判断され、その間に引き継がれた。
       plant({ pid: 1, ns: 'pid:[1]', at: Date.now(), id: 'other' });
     });
     expect(JSON.parse(readFileSync(paths.lockPath, 'utf8'))).toMatchObject({
@@ -379,6 +388,7 @@ describe('withWatchLock', () => {
     });
     writeFileSync(paths.lockPath, stale);
     // Another helper is breaking it: this one stands back.
+    // 別のヘルパーがロック解除を処理中なので、このヘルパーは手を出さない。
     const breaker = `${paths.lockPath}.break`;
     writeFileSync(breaker, '1');
     writeFileSync(pending, mine);
@@ -387,6 +397,8 @@ describe('withWatchLock', () => {
     // One left by a killed helper is cleared once a minute old — either
     // way, for a clock that is off — and the lock is taken in that call:
     // the stale token is replaced by this helper's, never removed first.
+    // 強制終了されたヘルパーが残したロックは、時計の進み・遅れのどちらでも1分の差があれば回収する。
+    // その呼び出しの中で古いトークンをこのヘルパーのものに置き換えてロックを取得し、先に削除することはない。
     const hourAgo = new Date(Date.now() - 3_600_000);
     utimesSync(breaker, hourAgo, hourAgo);
     expect(breakStaleLock(paths.lockPath, stale, pending)).toBe(true);
@@ -400,6 +412,7 @@ describe('withWatchLock', () => {
     expect(breakStaleLock(paths.lockPath, stale, pending)).toBe(true);
     expect(readFileSync(paths.lockPath, 'utf8')).toBe(mine);
     // A lock that is no longer the stale one is left alone.
+    // すでに当初の古いロックから別のロックに変わっていれば何もしない。
     const fresh = JSON.stringify({ pid: 3, ns: 'x', at: Date.now(), id: 'f' });
     writeFileSync(paths.lockPath, fresh);
     writeFileSync(pending, mine);
@@ -513,12 +526,14 @@ describe('history', () => {
         handledConflictSha: 'a'.repeat(40),
         // A reply whose answer was lost is still recognized by the next
         // watch of the PR.
+        // 応答が失われた投稿も、同じ PR の次の監視が認識できる。
         pendingPosts: [{ where: 101, handled: ['U1'] }],
         deferredRuns: [50],
       });
       expect(readHistory(fork)).toMatchObject({ handledCommentIds: ['F1'] });
       // Names that `_` would have joined alike stay apart, and no name ends
       // like a file the skill may write.
+      // アンダースコアで連結すると同じになる名前を区別し、どの名前もスキルが書くファイルと同じ末尾にならないようにする。
       expect(
         historyPath(paths, { host: 'ghe.corp:8443', owner: 'o', repo: 'r_x' }),
       ).not.toBe(
@@ -538,6 +553,8 @@ describe('history', () => {
       ).toMatch(/\.history\.json$/);
       // The watch's own lists are kept as they are: settled intents do not
       // come back, and repeated cycles do not pile them up.
+      // 監視自身の一覧はそのまま使う。
+      // 処理済みの予定は復活せず、周期を繰り返しても重複しない。
       const settled = {
         ...watch('upstream', ['U1']),
         pendingPosts: [],
@@ -554,6 +571,7 @@ describe('history', () => {
       keepHistory(paths, again);
       expect(readHistory(upstream)?.pendingPosts).toHaveLength(1);
       // Spellings of one repository share a file.
+      // 同じリポジトリを指す異なる表記は1つのファイルを共有する。
       expect(
         historyPath(paths, {
           host: 'GitHub.com',
@@ -590,6 +608,7 @@ describe('readRegularFile', () => {
       expect(() => readRegularFile(join(dir, 'link'))).toThrow();
       execFileSync('mkfifo', [join(dir, 'fifo')]);
       // No writer ever opens it: a blocking open would never return.
+      // どの書き手も開かないため、待機する形で開くと戻らない。
       expect(() => readRegularFile(join(dir, 'fifo'))).toThrow(
         /is not a regular file/,
       );

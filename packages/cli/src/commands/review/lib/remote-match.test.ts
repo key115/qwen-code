@@ -150,6 +150,8 @@ describe('normalizeSegment', () => {
     expect(normalizeSegment('qwen-code.git')).toBe('qwen-code');
     // Uppercase .GIT pins the lowercase-THEN-strip order: strip-before-
     // lowercase would leave the suffix behind and fail every comparison.
+    // 大文字の .GIT を使い、小文字化してから接尾辞を外す順序を検証する。
+    // 先に接尾辞を外そうとすると大文字の部分が残り、比較に失敗する。
     expect(normalizeSegment('QWEN-CODE.GIT')).toBe('qwen-code');
     expect(normalizeSegment('qwen-code.git.git')).toBe('qwen-code.git');
   });
@@ -198,6 +200,8 @@ describe('matchRemotes', () => {
   // The regression row: a substring comparison matched `shao/qwen-code`
   // against the `wenshao` remote and one review read one repository while
   // posting to another. Exact segment equality must not.
+  // 以前は部分一致で shao/qwen-code が wenshao のリモートと一致し、レビューしたリポジトリと投稿先が食い違った。
+  // パス要素単位の完全一致でこの退行を防ぐ。
   it('does not substring-match an owner contained in another', () => {
     const { matched } = matchRemotes(FORK_LAYOUT, {
       owner: 'shao',
@@ -211,6 +215,8 @@ describe('matchRemotes', () => {
     // HOSTNAME_RE accepts it, but a parsed remote URL never carries a port —
     // without the strip, a port-bearing GHE review could never match its own
     // remote and would be demoted to lightweight mode.
+    // parse-args の PR_URL_RE は host:port を結果に含め、lib/gh.ts の HOSTNAME_RE もそれを認める。
+    // 一方、リモート URL の解析結果にはポートがないので、比較前に取り除かないとポート付きの GHE レビューは自分のリモートを認識できず軽量モードになる。
     const remotes = [
       'origin\thttps://ghe.example.com/team/repo.git (fetch)',
       'origin\thttps://ghe.example.com/team/repo.git (push)',
@@ -270,6 +276,8 @@ describe('matchRemotes', () => {
     // pushurl differs from the fetch URL; only the fetch side serves
     // `git fetch <remote> pull/<n>/head`, so only it can match — and the
     // push line must not add a duplicate.
+    // pushurl とフェッチ用 URL が異なる場合。
+    // git fetch <remote> pull/<n>/head に使うのはフェッチ側なので、その行だけを照合し、プッシュ側の行で重複を加えない。
     const remotes = [
       'origin\thttps://github.com/QwenLM/qwen-code.git (fetch)',
       'origin\thttps://github.com/someone-else/push-target.git (push)',
@@ -298,6 +306,8 @@ describe('matchRemotes', () => {
     // `<name>\t<url> (fetch) [blob:none]` — the annotation sits after the
     // marker and must not lose the remote (a silent exit-6 demotion for
     // every partial clone).
+    // git clone --filter=blob:none で作ったクローンの git remote -v は、(fetch) の後に [blob:none] を表示する。
+    // この注記のためにリモートを見落として、すべての部分クローンが終了値 6 で黙って軽量モードに移行することを防ぐ。
     const remotes = [
       'origin\thttps://github.com/QwenLM/qwen-code.git (fetch) [blob:none]',
       'origin\thttps://github.com/QwenLM/qwen-code.git (push)',
@@ -334,6 +344,8 @@ describe('matchRemotes', () => {
   it('matches an Aone CR-URL web host against a git-host remote', () => {
     // A CR URL uses code.alibaba-inc.com (web); the clone's remote uses
     // gitlab.alibaba-inc.com (git). They are the same platform.
+    // CR の URL は Web 用の code.alibaba-inc.com、クローンのリモートは Git 用の gitlab.alibaba-inc.com を使う。
+    // 同じプラットフォームである。
     const { matched } = matchRemotes(
       'origin\tgit@gitlab.alibaba-inc.com:maxcompute/odps_src.git (fetch)\n',
       { owner: 'maxcompute', repo: 'odps_src', host: 'code.alibaba-inc.com' },
@@ -346,6 +358,8 @@ describe('matchRemotes', () => {
     // groupB/frontend/app share their last two segments. With the full
     // group path carried, the match compares every segment and refuses the
     // wrong group — the review-one-repo-post-to-another hazard.
+    // groupA/frontend/app と groupB/frontend/app は末尾 2 要素が同じなので owner/repo に縮めると区別できない。
+    // グループの完全なパスがある場合は全要素を比較し、別のグループのリポジトリをレビューまたは投稿の対象にしない。
     const remoteV =
       'origin\tgit@gitlab.alibaba-inc.com:groupB/frontend/app.git (fetch)\n';
     const { matched } = matchRemotes(remoteV, {
@@ -373,6 +387,7 @@ describe('matchRemotes', () => {
     // GitHub targets and bare numbers carry no nested path — the collapse
     // comparison remains, so a nested-group remote still matches its last
     // two segments.
+    // GitHub の指定や番号だけの指定には入れ子のパスがないため、従来どおり末尾 2 要素で比較し、入れ子のグループに属するリモートでも末尾が合えば一致とする。
     const remoteV =
       'origin\tgit@gitlab.alibaba-inc.com:groupB/frontend/app.git (fetch)\n';
     const { matched } = matchRemotes(remoteV, {
@@ -387,6 +402,8 @@ describe('matchRemotes', () => {
     // A two-segment remote can never BE the nested target's repo — the
     // fallback must not lend it the match (reverse direction of the
     // same-tail hazard).
+    // 2 要素しかないリモートは、完全なパスが入れ子になっている対象と同じリポジトリではない。
+    // 逆向きに比較したときも、末尾が同じために代替の判定で一致させてはならない。
     const remoteV =
       'origin\tgit@gitlab.alibaba-inc.com:frontend/app.git (fetch)\n';
     const { matched } = matchRemotes(remoteV, {
@@ -401,6 +418,7 @@ describe('matchRemotes', () => {
   it('a two-segment target path does NOT match a nested remote', () => {
     // The CR URL pins an exact two-segment repo; a nested remote sharing
     // its tail is a different project.
+    // CR の URL が正確に 2 要素のリポジトリを指す場合、その末尾を共有する入れ子のリモートは別プロジェクトである。
     const remoteV =
       'origin\tgit@gitlab.alibaba-inc.com:groupB/frontend/app.git (fetch)\n';
     const { matched } = matchRemotes(remoteV, {
@@ -437,6 +455,9 @@ describe('hostsEquivalent', () => {
     // review recorded from `code.alibaba-inc.com:443` must still bind a
     // submission carrying the skill-mandated `gitlab.alibaba-inc.com` —
     // raw spelling equality died at the gate after the whole review ran.
+    // CR の URL を解析する構文はポートもホストとして取り出す。
+    // code.alibaba-inc.com:443 で記録したレビューでも、スキルが指定する gitlab.alibaba-inc.com に対する投稿と対応付ける。
+    // 表記の生の一致を求めると、全レビュー完了後の判定で失敗していた。
     expect(
       hostsEquivalent('code.alibaba-inc.com:443', 'gitlab.alibaba-inc.com'),
     ).toBe(true);
@@ -444,6 +465,7 @@ describe('hostsEquivalent', () => {
       hostsEquivalent('CODE.ALIBABA-INC.COM', 'gitlab.alibaba-inc.com.'),
     ).toBe(true);
     // Same-host spellings with variants are identical too.
+    // 同じホスト同士であっても、表記の揺れは同一として扱う。
     expect(hostsEquivalent('github.com:443', 'GITHUB.COM')).toBe(true);
   });
 });
@@ -463,6 +485,8 @@ describe('isAoneCanonicalHost', () => {
   it('REJECTS the family wildcard — a GHE host is not Aone', () => {
     // The `.alibaba-inc.com` suffix also names GitHub Enterprise
     // instances; a write must not select a1 on a family resemblance.
+    // .alibaba-inc.com で終わる GitHub Enterprise インスタンスもある。
+    // ドメイン末尾が似ているだけで書き込みに a1 を選ばない。
     expect(isAoneCanonicalHost('ghe.alibaba-inc.com')).toBe(false);
     expect(isAoneCanonicalHost('github.alibaba-inc.com')).toBe(false);
   });
@@ -484,6 +508,8 @@ describe('isAoneHostFamily', () => {
     // Same three spellings `hostsEquivalent` and `isAoneCanonicalHost`
     // admit: case, a port kept inside the CR-URL host capture, and the
     // FQDN trailing dot.
+    // hostsEquivalent と isAoneCanonicalHost が認めるものと同じ 3 つの表記違い。
+    // 大文字小文字、CR の URL から抽出したホストに含まれるポート、FQDN 末尾のドットを扱う。
     expect(isAoneHostFamily('CODE.ALIBABA-INC.COM')).toBe(true);
     expect(isAoneHostFamily('code.alibaba-inc.com:443')).toBe(true);
     expect(isAoneHostFamily('code.alibaba-inc.com.')).toBe(true);
@@ -492,6 +518,7 @@ describe('isAoneHostFamily', () => {
   it('accepts the wider .alibaba-inc.com family', () => {
     // Family detection is deliberately wider than the write router: a GHE
     // instance must still be recognised as Aone here.
+    // プラットフォーム系列の検出範囲は書き込み先の選択より意図して広く、この判定では GHE インスタンスも Aone 系として認識する。
     expect(isAoneHostFamily('ghe.alibaba-inc.com')).toBe(true);
   });
 

@@ -20,7 +20,9 @@ import java.sql.SQLException;
 import java.util.List;
 import java.util.Optional;
 
-/** The ingress receipt fixes the PR-event envelope; its operation owns admission. */
+/** The ingress receipt fixes the PR-event envelope; its operation owns admission.
+ * 受信の受領記録が PR イベントのエンベロープを固定し、その操作が受け入れを担う。
+ */
 public final class JdbcPrWatchInjectionRepository implements PrWatchInjectionRepository {
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final String SELECT = "SELECT " + ManagedSchemaProjection.OPERATION.columns("o") + " FROM ma_request_receipt r JOIN ma_operation o"
@@ -109,6 +111,8 @@ public final class JdbcPrWatchInjectionRepository implements PrWatchInjectionRep
         // The identity predicate keeps a concurrent rebind from being
         // admitted under the caller's identity: if the staged row was
         // released and re-staged for another Session, no row matches.
+        // 識別情報の条件により、並行する再バインドを今回の呼び出し元の名義で受理しない。
+        // 仮登録行を解放して別の Session に登録し直した後は、条件に合う行がなくなる。
         int updated = jdbc.update("UPDATE ma_operation SET state = 'admitted', phase = 'ADMITTED', result_json = ?,"
                         + " gmt_modified = ? WHERE operation_ref = ? AND operation_kind = 'PR_WATCH_INJECT' AND state = 'staged' AND session_id = ?",
                 JSON.createObjectNode().put("inputId", inputId).toString(), databaseNow(), ManagedSchemaKeys.identity(operation), sessionId);
@@ -133,6 +137,8 @@ public final class JdbcPrWatchInjectionRepository implements PrWatchInjectionRep
         Boolean released = transactions.execute(status -> {
             // The state guard keeps a concurrent admission from being released:
             // if the row slipped to admitted, leave both rows untouched.
+            // 状態条件により、並行する受け入れを誤って解放しない。すでに admitted に進んでいれば両方の行を
+            // 変更しない。
             int ops = jdbc.update("DELETE FROM ma_operation WHERE operation_ref = ?"
                     + " AND operation_kind = 'PR_WATCH_INJECT' AND state = 'staged'", ManagedSchemaKeys.identity(operation));
             if (ops != 1) {
@@ -178,6 +184,8 @@ public final class JdbcPrWatchInjectionRepository implements PrWatchInjectionRep
         }
         // Ingress only ever stages: admission is recorded by admit() after
         // the Harness commits, so a candidate must not claim it up front.
+        // 入口では仮登録のみを行う。受理を記録するのは Harness のコミット後の admit() なので、候補が事前
+        // に受理済みを名乗ってはならない。
         if (!"staged".equals(candidate.state())) {
             throw new IllegalArgumentException("injection candidates must be staged");
         }

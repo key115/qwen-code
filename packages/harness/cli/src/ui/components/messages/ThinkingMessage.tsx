@@ -25,26 +25,37 @@ interface ThinkingMessageProps {
 }
 
 /** Aligns the thinking rail with tool/subagent container borders. */
+// 思考表示の縦線をツールやサブエージェントの枠線にそろえる。
 const THINKING_LEFT_OFFSET = INDENT.FEED_LEFT_OFFSET;
 /** Total horizontal chrome consumed before thinking text starts. */
+// 思考本文の開始位置より前に、枠と余白が使う幅の合計。
 const THINKING_CHROME_WIDTH =
   THINKING_LEFT_OFFSET + FEED_MARKER.thinkingRail.length;
 
 /** Visual rows to show at the top when collapsed */
+// 折りたたんだときに先頭に残す表示行。
 const THINKING_HEAD_ROWS = 2;
 /** Visual rows to show at the bottom when collapsed */
+// 折りたたんだときに末尾に残す表示行。
 const THINKING_TAIL_ROWS = 3;
 const FOLD_THRESHOLD = THINKING_HEAD_ROWS + THINKING_TAIL_ROWS;
 const EXPAND_KEY = formatCommand(Command.SHOW_MORE_LINES);
 
 interface VisualWrapResult {
   /** All visual rows after wrapping */
+  // 折り返し後のすべての表示行。
   allRows: string[];
   /** Head rows to show when folded, or null if no fold needed */
+  // 折りたたみ表示の先頭部分。
+  // 折りたたみが不要なら null。
   headRows: string[] | null;
   /** Tail rows to show when folded, or null if no fold needed */
+  // 折りたたみ表示の末尾部分。
+  // 折りたたみが不要なら null。
   tailRows: string[] | null;
   /** Number of hidden visual rows, 0 if no fold */
+  // 隠れている表示行の数。
+  // 折りたたんでいなければ0。
   foldedRows: number;
 }
 
@@ -53,6 +64,8 @@ interface VisualWrapResult {
  * slices for folding. The allRows field is used for both folded and unfolded
  * rendering to ensure consistent wrapping.
  */
+// 先に wrapAnsi で実際の表示行を求め、折りたたむときに残す先頭と末尾の範囲を決める。
+// 展開時も折りたたみ時も allRows を使い、両方で同じ位置に折り返す。
 function computeVisualWrap(
   lines: string[],
   contentWidth: number,
@@ -111,6 +124,7 @@ export function hasRenderableThought(thought: ThoughtSummary): boolean {
 /**
  * Renders a model's thought as a quiet side-channel rail.
  */
+// モデルの思考を、主な応答と見分けやすい控えめな縦線付きの欄に表示する。
 export const ThinkingMessage: React.FC<ThinkingMessageProps> = ({
   thought,
   terminalWidth,

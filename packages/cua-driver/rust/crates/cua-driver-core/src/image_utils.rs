@@ -15,6 +15,24 @@
 //!
 //! No public API removed: the platform `capture.rs` modules re-export
 //! the same function names so existing callers keep compiling.
+//!
+//! PNG、JPEG、照準マーク、リサイズ用のプラットフォーム共通処理。
+//!
+//! いずれも [`image`] クレートを利用するだけで OS 固有の依存関係が
+//! ないため、重複を整理して共通化できた。2026 年 5 月まで
+//! は `platform-{macos,windows,linux}/src/capture.rs` に
+//! ほぼ同じ実装が存在した。調査の全記録は
+//! [`CUA_DRIVER_RS_DEDUP_AUDIT.md`] を参照。
+//!
+//! スクリーンショット取得用の `screenshot_window_bytes` と
+//! `screenshot_display_bytes` は引き続き各プラットフォームの `capture.rs` が
+//! 担当する（macOS は CGImage、Windows は BitBlt+PrintWindow、
+//! Linux は XGetImage または ImageMagick の `import`）。RGBA の
+//! 取得後に行う PNG／JPEG のエンコード、長辺の上限による縮小、
+//! 照準マークの描画、IHDR からの寸法取得はここにまとめる。
+//!
+//! 公開 API はすべて維持する。各プラットフォームの `capture.rs` が同じ名前の
+//! 関数を再エクスポートするため、既存の呼び出し元もそのままコンパイルできる。
 
 use anyhow::{anyhow, bail, Result};
 use image::{ColorType, DynamicImage, ImageBuffer, ImageDecoder, ImageFormat};
@@ -26,6 +44,12 @@ use image::{ColorType, DynamicImage, ImageBuffer, ImageDecoder, ImageFormat};
 /// Strips alpha (RGBA → RGB) since JPEG doesn't carry alpha. Quality is
 /// clamped to the encoder's accepted range by the underlying `image`
 /// crate.
+///
+/// PNG の生バイト列を、指定の品質（1～95）の JPEG に変換する。
+///
+/// JPEG にはアルファチャンネルがないため、
+/// RGBA から RGB に変換する。品質は `image`
+/// クレートがエンコーダーの許容範囲に収める。
 pub fn png_bytes_to_jpeg(png_bytes: &[u8], quality: u8) -> Result<Vec<u8>> {
     let cursor = std::io::Cursor::new(png_bytes);
     let decoder = image::codecs::png::PngDecoder::new(cursor)?;
@@ -35,6 +59,7 @@ pub fn png_bytes_to_jpeg(png_bytes: &[u8], quality: u8) -> Result<Vec<u8>> {
     decoder.read_image(&mut buf)?;
 
     // RGBA → RGB if needed (drop the alpha channel — JPEG can't store it).
+    // 必要なら RGBA を RGB に変換する。JPEG に格納できないアルファチャンネルは取り除く。
     let rgb_buf: Vec<u8> = if color == ColorType::Rgba8 {
         buf.chunks_exact(4)
             .flat_map(|px| [px[0], px[1], px[2]])
@@ -50,12 +75,19 @@ pub fn png_bytes_to_jpeg(png_bytes: &[u8], quality: u8) -> Result<Vec<u8>> {
 }
 
 // ── Downscale ─────────────────────────────────────────────────────────────
+// ── 縮小 ──
 
 /// Downscale `png_bytes` so neither dimension exceeds `max_dim`.
 ///
 /// `max_dim == 0` is treated as "no cap"; the original bytes are
 /// returned unchanged. Aspect ratio is preserved. The resampler is
 /// Lanczos3 — same choice the platform crates made before extraction.
+///
+/// 幅も高さも `max_dim` 以下に収まるように `png_bytes` を縮小する。
+///
+/// `max_dim == 0` は上限なしとして、元のバイト列を
+/// そのまま返す。縮小する場合も縦横比を保つ。共通化する前の
+/// 各 OS 実装と同じ Lanczos3 を使って再サンプリングする。
 pub fn resize_png_if_needed(png_bytes: &[u8], max_dim: u32) -> Result<Vec<u8>> {
     if max_dim == 0 {
         return Ok(png_bytes.to_vec());
@@ -91,6 +123,7 @@ pub fn resize_png_if_needed(png_bytes: &[u8], max_dim: u32) -> Result<Vec<u8>> {
 }
 
 // ── Crosshair ─────────────────────────────────────────────────────────────
+// ── 照準マーク ──
 
 /// Draw a red crosshair at pixel (cx, cy) on a PNG and write it to `path`.
 /// Used by `click`'s `debug_image_out` param to verify coordinate spaces.
@@ -99,6 +132,14 @@ pub fn resize_png_if_needed(png_bytes: &[u8], max_dim: u32) -> Result<Vec<u8>> {
 ///
 /// Tilde-expands `~` in `path` to `$HOME` (or `%USERPROFILE%` via the same
 /// env-var name on Windows).
+///
+/// PNG のピクセル (cx, cy) に赤い照準マークを描き、
+/// `path` に書き込む。`click` の `debug_image_out`
+/// パラメーターが座標系の確認に使う。照準の
+/// 座標はクリックツールと同じ左上原点である。
+///
+/// `path` の `~` を `$HOME` にチルダ展開する。
+/// Windows では同様に `%USERPROFILE%` の環境変数を使う。
 pub fn write_crosshair_png(png_bytes: &[u8], cx: f64, cy: f64, path: &str) -> Result<()> {
     let mut img = decode_png_to_rgba8(png_bytes)?;
     draw_crosshair(&mut img, cx, cy);
@@ -125,6 +166,10 @@ pub fn write_crosshair_png(png_bytes: &[u8], cx: f64, cy: f64, path: &str) -> Re
 /// Draw a red crosshair at pixel (cx, cy) and return the modified PNG bytes.
 /// Used by the recording subsystem's click-marker callback to produce
 /// `click.png` without a temp file.
+///
+/// ピクセル (cx, cy) に赤い照準マークを描き、変更後の PNG バイト列を
+/// 返す。録画処理のクリックマーカー用コールバックが、
+/// 一時ファイルを作らず `click.png` を生成するために使う。
 pub fn crosshair_png_bytes(png_bytes: &[u8], cx: f64, cy: f64) -> Result<Vec<u8>> {
     let mut img = decode_png_to_rgba8(png_bytes)?;
     draw_crosshair(&mut img, cx, cy);
@@ -136,6 +181,8 @@ pub fn crosshair_png_bytes(png_bytes: &[u8], cx: f64, cy: f64) -> Result<Vec<u8>
 }
 
 /// Internal: decode PNG to a mutable RGBA8 image buffer.
+///
+/// 内部用。PNG を書き換え可能な RGBA8 の画像バッファーにデコードする。
 fn decode_png_to_rgba8(png_bytes: &[u8]) -> Result<ImageBuffer<image::Rgba<u8>, Vec<u8>>> {
     let cursor = std::io::Cursor::new(png_bytes);
     let decoder = image::codecs::png::PngDecoder::new(cursor)?;
@@ -157,6 +204,8 @@ fn decode_png_to_rgba8(png_bytes: &[u8]) -> Result<ImageBuffer<image::Rgba<u8>, 
 }
 
 /// Internal: draw the red ring + horizontal + vertical arms in place.
+///
+/// 内部用。赤い円と水平・垂直の線をバッファー上で直接描く。
 fn draw_crosshair(img: &mut ImageBuffer<image::Rgba<u8>, Vec<u8>>, cx: f64, cy: f64) {
     let w = img.width();
     let h = img.height();
@@ -169,6 +218,7 @@ fn draw_crosshair(img: &mut ImageBuffer<image::Rgba<u8>, Vec<u8>>, cx: f64, cy: 
     let cy = cy as i32;
 
     // Horizontal + vertical arms.
+    // 照準の横線と縦線。
     for lw in 0..=line_w {
         let off = lw - line_w / 2;
         for dx in -arm_len..=arm_len {
@@ -190,6 +240,7 @@ fn draw_crosshair(img: &mut ImageBuffer<image::Rgba<u8>, Vec<u8>>, cx: f64, cy: 
     }
 
     // Stroked ring.
+    // 円の輪郭線。
     let steps = (ring_r * 12).max(48) as usize;
     for i in 0..steps {
         let theta = 2.0 * std::f64::consts::PI * i as f64 / steps as f64;
@@ -207,14 +258,22 @@ fn draw_crosshair(img: &mut ImageBuffer<image::Rgba<u8>, Vec<u8>>, cx: f64, cy: 
 }
 
 // ── PNG dimensions ────────────────────────────────────────────────────────
+// ── PNG の寸法 ──
 
 /// Parse width and height from a PNG file's IHDR chunk.
 ///
 /// Pure byte-slice parsing — does not depend on the `image` crate's
 /// decoder. Used by `resize_png_if_needed`'s fast-path size check.
+///
+/// PNG ファイルの IHDR チャンクから幅と高さを読み取る。
+///
+/// バイトスライスを直接解析し、`image` クレートのデコーダーには依存しない。
+/// `resize_png_if_needed` で寸法だけをすばやく確認する際に使う。
 pub fn png_dimensions(data: &[u8]) -> Result<(u32, u32)> {
     // PNG signature: 8 bytes.
     // Then IHDR chunk: 4-byte length, 4-byte "IHDR", 4-byte width, 4-byte height.
+    // PNG のシグネチャは 8 バイト。続く IHDR チャンクは 4 バイトの
+    // 長さ、4 バイトの「IHDR」、4 バイトの幅、4 バイトの高さが並ぶ。
     if data.len() < 24 {
         bail!("PNG data too small");
     }
@@ -231,6 +290,7 @@ pub fn png_dimensions(data: &[u8]) -> Result<(u32, u32)> {
 }
 
 // ── Raw RGBA → PNG (used by Windows + Linux capture paths) ────────────────
+// ── 生の RGBA から PNG への変換（Windows／Linux のキャプチャ経路で使用） ──
 
 /// Encode raw RGBA bytes (top-down, row-major) as a PNG.
 ///
@@ -242,6 +302,17 @@ pub fn png_dimensions(data: &[u8]) -> Result<(u32, u32)> {
 /// the smaller output saves more bytes downstream than the encode cost.
 ///
 /// Caller guarantees `rgba.len() == w * h * 4`.
+///
+/// 上から下へ行優先で並んだ RGBA バイト列を PNG にエンコードする。
+///
+/// Windows／Linux が以前持っていた自作の無圧縮 PNG 処理ではなく、
+/// `image` クレートのエンコーダーを使う。従来の実装はコード量を
+/// 減らす代わりに出力が約 5 倍になるワークスペース内の最適化だった。
+/// `image` のエンコーダーは十分に速く、すでに `image` を使うすべての
+/// 利用先に同梱されるため、新たな処理経路は増えない。後続処理で
+/// 節約できるデータ量のメリットがエンコードのコストを上回る。
+///
+/// `rgba.len() == w * h * 4` が成り立つことは呼び出し元が保証する。
 pub fn encode_rgba_to_png(rgba: &[u8], w: u32, h: u32) -> Result<Vec<u8>> {
     if rgba.len() as u64 != (w as u64) * (h as u64) * 4 {
         bail!(
@@ -261,6 +332,11 @@ pub fn encode_rgba_to_png(rgba: &[u8], w: u32, h: u32) -> Result<Vec<u8>> {
 ///
 /// Windows GDI gives us BGRA; we swap channels in-place then defer to
 /// [`encode_rgba_to_png`]. Caller guarantees the buffer's size invariant.
+///
+/// 上から下へ行優先で並んだ BGRA バイト列を PNG にエンコードする。
+///
+/// Windows GDI の出力は BGRA なので、バッファー内でチャンネルを入れ替えた後に
+/// [`encode_rgba_to_png`] を呼ぶ。バッファーの寸法に関する制約は呼び出し元が保証する。
 pub fn encode_bgra_to_png(bgra: &[u8], w: u32, h: u32) -> Result<Vec<u8>> {
     let mut rgba = bgra.to_vec();
     for px in rgba.chunks_exact_mut(4) {
@@ -270,6 +346,7 @@ pub fn encode_bgra_to_png(bgra: &[u8], w: u32, h: u32) -> Result<Vec<u8>> {
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────
+// ── テスト ──
 
 #[cfg(test)]
 mod tests {
@@ -278,6 +355,7 @@ mod tests {
     #[test]
     fn png_dimensions_round_trip() {
         // Build a tiny 3x2 RGBA image then read its dimensions back.
+        // 3x2 の小さな RGBA 画像を作り、寸法を読み戻す。
         let rgba = vec![0xFFu8; 3 * 2 * 4];
         let png = encode_rgba_to_png(&rgba, 3, 2).expect("encode");
         let (w, h) = png_dimensions(&png).expect("dimensions");
@@ -297,6 +375,7 @@ mod tests {
         let png = encode_rgba_to_png(&rgba, 10, 10).unwrap();
         let resized = resize_png_if_needed(&png, 100).unwrap();
         // Returned bytes should match the input exactly (no re-encode).
+        // 再エンコードせずに返したバイト列は入力と完全に一致する。
         assert_eq!(resized, png);
     }
 
@@ -311,6 +390,7 @@ mod tests {
     #[test]
     fn resize_downscales_to_long_edge() {
         // 200x100 → max_dim=50 → 50x25 (long edge dictates).
+        // 長辺を基準に縮小するため、200x100 の画像で max_dim=50 なら結果は 50x25。
         let rgba = vec![0u8; 200 * 100 * 4];
         let png = encode_rgba_to_png(&rgba, 200, 100).unwrap();
         let resized = resize_png_if_needed(&png, 50).unwrap();
@@ -325,6 +405,7 @@ mod tests {
         let png = encode_rgba_to_png(&rgba, 4, 4).unwrap();
         let jpeg = png_bytes_to_jpeg(&png, 80).unwrap();
         // JPEG file signature: FF D8 FF.
+        // JPEG ファイルのシグネチャは FF D8 FF。
         assert_eq!(&jpeg[..3], &[0xFF, 0xD8, 0xFF]);
     }
 
@@ -340,9 +421,11 @@ mod tests {
     #[test]
     fn bgra_to_png_swaps_channels() {
         // 1x1 BGRA pixel: B=10, G=20, R=30, A=40.
+        // BGRA の 1x1 ピクセル。B=10, G=20, R=30, A=40。
         let bgra = vec![10u8, 20, 30, 40];
         let png = encode_bgra_to_png(&bgra, 1, 1).unwrap();
         // Decode and check the RGBA bytes have R↔B swapped.
+        // デコードした RGBA バイト列で R と B が入れ替わったことを確認する。
         let decoder = image::codecs::png::PngDecoder::new(std::io::Cursor::new(&png)).unwrap();
         let mut decoded = vec![0u8; decoder.total_bytes() as usize];
         decoder.read_image(&mut decoded).unwrap();

@@ -59,12 +59,19 @@ import static org.awaitility.Awaitility.await;
 // WebShell route with afterSequence; a cursor that is ignored replays and
 // reddens the union, it does not time out. The FG12e cell replaces the
 // Runtime MCP connection itself while the call is held.
+// FG12f（#14447）。Hosted MCP のストリーム切断からの継続を検査する。クライアントが Session
+// ストリームを読む間、stdio フィクスチャー内で MCP のツール呼び出しを一つ保留し、呼び出しの途中で
+// 接続を切る。再開後は同じ台帳を重複なく読み続ける必要がある。公開ルートは Last-Event-ID、WebShell
+// は afterSequence で再開する。カーソルが無視されれば、読み取り結果を合わせたときに重複を検出して
+// 失敗する。FG12e のケースでは呼び出しを保留したまま Runtime の MCP 接続自体を置き換える。
 class HostedMcpStreamGapIT {
     private static final String PROFILE = "hosted-workspace-mcp/1";
     private static final String TOKEN = "extension-process-fixture-token";
     private static final String CAPABILITY = "sha256:" + "a".repeat(64);
     // The only prompt sent after the Runtime replacement, so the only call
     // revision 2 answers.
+    // Runtime 置換後に送るプロンプトはこれだけなので、リビジョン 2 が応答する呼び出しもこれだけで
+    // ある。
     private static final String REPLACED = "EXT_REPLACED";
     private final ObjectMapper json = new ObjectMapper();
     private final HttpClient http = HttpClient.newBuilder()
@@ -209,6 +216,9 @@ class HostedMcpStreamGapIT {
         // revision is committed to the Agent, while the running Session
         // stays pinned to revision 1 and the stream it is reading must not
         // gain, lose or reorder a frame.
+        // 呼び出し保留中に置換を反映する。新しい MCP サーバーリビジョンを Agent にコミットしても、
+        // 実行中の Session はリビジョン 1 に固定されたままで、読み取り中のストリームのフレーム数と順序を
+        // 保つ。
         assertThat(api("POST", "/v1/agents/" + agent, definition(2),
                 "revision-two", 202).path("revision").asText())
                 .isEqualTo("2");
@@ -243,6 +253,12 @@ class HostedMcpStreamGapIT {
      * revision 1 only once its held call drains: both streams resume with
      * no gap and no duplicate, the held call is answered once by the
      * connection it started on, and the next call runs on the replacement.
+     *
+     * FG12e（#14447）。呼び出しを保留し両ストリームを切断した間に Runtime の MCP 接続自体を
+     * 置き換える。Spring は明示的な置換を送らないため、自身の Session に保持する接続を使い、
+     * テストから Harness 内部の設定コマンドを送る。Runtime はリビジョン 1 と並行して 2 を開き、
+     * 保留中の呼び出しを完了してから 1 を廃止する。両ストリームは欠落・重複なく再開し、
+     * 保留した呼び出しには開始時の接続が一度だけ応答し、次の呼び出しは後継の接続で実行される。
      */
     @Test
     @Timeout(240)
@@ -338,7 +354,7 @@ class HostedMcpStreamGapIT {
         return ProcessHandle.of(pid).map(ProcessHandle::isAlive).orElse(false);
     }
 
-    /** The Session's MCP configuration records by revision. */
+    /** The Session's MCP configuration records by revision. （リビジョン別に並べた Session の MCP 設定レコード。） */
     private List<JsonNode> configurations(String session) {
         return HostedGateTestSupport.extensionRecords(jdbc, tenant, session,
                 "mcp_configuration").stream()
@@ -350,6 +366,9 @@ class HostedMcpStreamGapIT {
     /**
      * A Harness-private command under Spring's attachment to the Session:
      * the client id its attach minted and the boot it attached to.
+     *
+     * Spring の Session 接続を使って発行する Harness 内部のコマンド。接続時に発行したクライアント
+     * ID と接続先の起動インスタンスで識別する。
      */
     private JsonNode harness(String method, String path, Object body,
             String session, int expected) throws Exception {
@@ -374,7 +393,7 @@ class HostedMcpStreamGapIT {
         return json.readTree(response.body());
     }
 
-    /** All four cases pin the physical side effect, not only the frame. */
+    /** All four cases pin the physical side effect, not only the frame. （4 ケースすべてで、受け取ったフレームに加え実際の副作用も確認する。） */
     private void assertOneEffect() throws Exception {
         List<JsonNode> effects = events("mcp.effect");
         assertThat(effects).as("the held call appends exactly once")
@@ -398,7 +417,7 @@ class HostedMcpStreamGapIT {
         Files.writeString(workspace.resolve("EXT_HOLD.release"), "release");
     }
 
-    /** A Turn that fails reddens here at once instead of at the timeout. */
+    /** A Turn that fails reddens here at once instead of at the timeout. （Turn が失敗すれば、タイムアウトを待たずここで直ちにテストを失敗させる。） */
     private void awaitCompleted(String session, String turn) {
         waitFor(() -> assertThat(turnStatus(session, turn)).isIn("COMPLETED",
                 "FAILED", "CANCELLED"));
@@ -410,6 +429,10 @@ class HostedMcpStreamGapIT {
      * The union carries the tool result once. The MCP tool call is the only
      * tool of this turn, so its completion frame is the one the cut client
      * may have missed and the resumed client must deliver exactly once.
+     *
+     * 切断前後のフレームを合わせた結果にツール結果が一度だけ含まれる。このターンで呼ぶツールは MCP
+     * ツール一つだけなので、切断したクライアントが見逃し得る完了フレームを、再開したクライアントが
+     * 一度だけ届ける必要がある。
      */
     private void assertOneToolResult(List<JsonNode> union) {
         List<JsonNode> completed = union.stream()
@@ -647,7 +670,7 @@ class HostedMcpStreamGapIT {
         return result;
     }
 
-    /** The Session stream's committed public events, in sequence. */
+    /** The Session stream's committed public events, in sequence. （Session ストリームのコミット済み公開イベントをシーケンス順に並べる。） */
     private List<Map<String, Object>> ledger(String session) {
         return jdbc.queryForList("SELECT schema_version, projection_version,"
                 + " sequence_id, CAST(event_id AS CHAR) AS event_id,"
@@ -661,7 +684,7 @@ class HostedMcpStreamGapIT {
                 + " stream_id = '' ORDER BY sequence_id", tenant, session);
     }
 
-    /** One ledger row exactly as the surface serves it. */
+    /** One ledger row exactly as the surface serves it. （公開インターフェースの返却形式どおりの台帳行一件。） */
     private JsonNode served(Map<String, Object> row, String surface)
             throws IOException {
         boolean web = "webshell".equals(surface);
@@ -731,6 +754,10 @@ class HostedMcpStreamGapIT {
      * One client of a Session's public or WebShell event stream. It owns its
      * HttpClient, so {@link #abort} cuts the connection mid-stream the way a
      * lost client does; {@link #frames} is everything it read.
+     *
+     * Session の公開イベントストリームまたは WebShell イベントストリームを読むクライアント一つ。
+     * 自身の HttpClient を持つため、abort はクライアントを失った場合と同じようにストリームの途中で
+     * 接続を切る。frames は読み取った内容すべてを保持する。
      */
     private final class Observer {
         private final List<JsonNode> frames = new CopyOnWriteArrayList<>();
@@ -818,7 +845,7 @@ class HostedMcpStreamGapIT {
                     : frames.get(frames.size() - 1).path("sequence").asLong();
         }
 
-        /** The stream has delivered the frame that starts the tool call. */
+        /** The stream has delivered the frame that starts the tool call. （ツール呼び出しの開始フレームがストリームに届いた。） */
         void awaitToolCall() {
             await().atMost(Duration.ofSeconds(60))
                     .pollInterval(Duration.ofMillis(250)).untilAsserted(() -> {
@@ -842,6 +869,11 @@ class HostedMcpStreamGapIT {
          * duplicate, each frame exactly its committed row. A cursor the
          * server ignores replays the cut client's frames and reddens this on
          * the duplicate, not on a timeout.
+         *
+         * 再開したクライアントが台帳の末尾まで読んだ後、そのフレームを切断前のフレームに続ける。
+         * 全体は 1 から始まる連続したシーケンスで、欠落も重複もなく、各フレームが対応するコミット済み行
+         * に完全一致する必要がある。サーバーがカーソルを無視すれば切断前の内容が再生され、待ち時間の満了
+         * 前に重複で検査が失敗する。
          */
         List<JsonNode> continueFrom(Observer cut, String session)
                 throws Exception {
@@ -877,6 +909,7 @@ class HostedMcpStreamGapIT {
                 observer.client.shutdownNow();
             } catch (RuntimeException ignored) {
                 // The client is already closed.
+                // クライアントはすでに閉じている。
             }
         }
         saveEvidence();
@@ -901,6 +934,7 @@ class HostedMcpStreamGapIT {
             HostedDurableWorkers.stop(temporary.resolve("broker"), json);
         } catch (Exception stopped) {
             // The worker directory is already gone.
+            // ワーカーのディレクトリはすでに存在しない。
         }
         http.close();
     }
@@ -927,6 +961,7 @@ class HostedMcpStreamGapIT {
                     .toFile(), modelRequests);
         } catch (IOException ignored) {
             // Evidence is best effort; the assertions already reported.
+            // 証跡の収集は可能な範囲にとどめる。アサーションの結果はすでに報告されている。
         }
     }
 }

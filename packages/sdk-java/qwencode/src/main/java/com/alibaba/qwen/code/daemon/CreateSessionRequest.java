@@ -3,7 +3,7 @@ package com.alibaba.qwen.code.daemon;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
-/** Options for creating a daemon session. */
+/** Options for creating a daemon session. （デーモンのセッション作成オプション。） */
 public final class CreateSessionRequest {
     private final String workspaceCwd;
     private final String approvalMode;

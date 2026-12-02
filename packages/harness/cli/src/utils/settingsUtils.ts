@@ -18,6 +18,9 @@ import {
 // The schema is now nested, but many parts of the UI and logic work better
 // with a flattened structure and dot-notation keys. This section flattens the
 // schema into a map for easier lookups.
+// スキーマは入れ子だが、UI やロジックではフラットな構造と
+// ドット区切りのキーが扱いやすい箇所が多い。
+// ここでフラットなマップにして検索しやすくする。
 
 type FlattenedSchema = Record<string, SettingDefinition & { key: string }>;
 
@@ -37,6 +40,7 @@ function flattenSchema(schema: SettingsSchema, prefix = ''): FlattenedSchema {
 let flattenedSchemas = new WeakMap<SettingsSchema, FlattenedSchema>();
 
 /** Cache the flattened definitions for each configured schema. */
+// 設定したスキーマごとに、フラットにした定義をキャッシュする。
 export function getFlattenedSchema(
   schema: SettingsSchema = getSettingsSchema(),
 ) {
@@ -85,6 +89,9 @@ export function getSettingDefinition(
  * A string setting may intentionally remain permissive for configuration-file
  * compatibility while exposing canonical choices in the dialog.
  */
+// 設定ダイアログで使う操作の種類を返す。
+// 設定ファイルとの互換性のため文字列の値を広く受け付けながら、
+// ダイアログでは標準の選択肢を示す場合がある。
 export function getDialogInputType(
   definition: SettingDefinition | undefined,
 ): SettingsType {
@@ -100,6 +107,7 @@ export interface DialogSettingOption {
 }
 
 /** Dialog-only unset choices stay out of persisted enum values and validation. */
+// ダイアログでのみ使う「未設定」の選択肢は、永続化する列挙値にもその検証にも加えない。
 export function getDialogSettingOptions(
   definition: SettingDefinition | undefined,
 ): readonly DialogSettingOption[] {
@@ -138,6 +146,9 @@ export function getRestartRequiredSettings(): string[] {
  * Non-dialog restart keys (e.g. parent container objects like mcpServers, tools)
  * are excluded because users cannot change them through the dialog.
  */
+// ダイアログに表示される設定のうち、変更後に再起動が必要なキーを取得する。
+// mcpServers や tools のような親オブジェクトなど、ダイアログに表示され
+// ないキーはユーザーがそこで変更できないため、再起動対象の一覧から除く。
 export function getDialogRestartRequiredSettings(
   definitions = getFlattenedSchema(),
 ): string[] {
@@ -168,6 +179,7 @@ function isSettingsValue(value: unknown): value is SettingsValue {
 /**
  * Gets a value from a nested object using a key path array iteratively.
  */
+// キーのパスを表す配列を順にたどり、入れ子のオブジェクトから値を取得する。
 export function getNestedValue(obj: unknown, path: string[]): unknown {
   let current = obj;
   for (const key of path) {
@@ -182,6 +194,7 @@ export function getNestedValue(obj: unknown, path: string[]): unknown {
 /**
  * Get the effective value for a setting falling back to the default value
  */
+// 設定の実効値を取得し、値がなければ既定値を使う。
 export function getEffectiveValue(
   key: string,
   settings: Settings,
@@ -195,12 +208,14 @@ export function getEffectiveValue(
   const path = key.split('.');
 
   // Check the current scope's settings first
+  // まず現在のスコープの設定を調べる。
   const value = getNestedValue(settings, path);
   if (value !== undefined && isSettingsValue(value)) {
     return value;
   }
 
   // Return default value if no value is set anywhere
+  // どこにも値がなければ既定値を返す。
   return definition.default;
 }
 
@@ -229,6 +244,7 @@ export function getSettingsRequiringRestart(): Array<
 /**
  * Validate if a setting key exists in the schema
  */
+// 設定キーがスキーマに存在するか検証する。
 export function isValidSettingKey(key: string): boolean {
   return key in getFlattenedSchema();
 }
@@ -238,7 +254,7 @@ export function getSettingCategory(key: string): string | undefined {
 }
 
 export function shouldShowInDialog(key: string): boolean {
-  return getFlattenedSchema()[key]?.showInDialog ?? true; // Default to true for backward compatibility
+  return getFlattenedSchema()[key]?.showInDialog ?? true; // Default to true for backward compatibility （後方互換性のため、既定値を true にする。）
 }
 
 export function getDialogSettingKeys(
@@ -252,6 +268,7 @@ export function getDialogSettingKeys(
 /**
  * Get all settings that should be shown in the dialog, grouped by category like "Advanced", "General", etc.
  */
+// ダイアログに表示するすべての設定を「詳細」「一般」などの分類別に取得する。
 export function getDialogSettingsByCategory(): Record<
   string,
   Array<SettingDefinition & { key: string }>
@@ -295,6 +312,7 @@ export function isInSettingsScope(
 /**
  * Appends a star (*) to settings that exist in the scope
  */
+// そのスコープに存在する設定には星印（*）を添える。
 export function getDisplayValue(
   key: string,
   scopeSettings: Settings,
@@ -314,6 +332,7 @@ export function getDisplayValue(
   let valueString = String(value);
 
   // Handle object types by stringifying them
+  // オブジェクト型は文字列化して扱う。
   if (
     definition?.type === 'object' &&
     value !== null &&
@@ -338,6 +357,7 @@ export function getDisplayValue(
 }
 
 /**Utilities for parsing Settings that can be inline edited by the user typing out values */
+// ユーザーが値を入力してその場で編集できる設定を解析するユーティリティ。
 function tryParseJsonStringArray(input: string): string[] | null {
   try {
     const parsed: unknown = JSON.parse(input);

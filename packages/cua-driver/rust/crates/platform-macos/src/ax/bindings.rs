@@ -2,6 +2,11 @@
 //!
 //! We call the C-level AX API directly rather than using a crate wrapper,
 //! because most available crates are incomplete or unmaintained.
+//!
+//! macOS のアクセシビリティ API（AXUIElement）を直接呼び出す FFI バインディング。
+//!
+//! 利用できるラッパークレートの多くは未実装の部分があるか保守が
+//! 止まっているため、C レベルの AX API を直接呼び出す。
 
 #![allow(
     non_upper_case_globals,
@@ -20,6 +25,7 @@ use std::os::raw::{c_int, c_void};
 use std::time::{Duration, Instant};
 
 // ── AXUIElement opaque type ──────────────────────────────────────────────────
+// AXUIElement の不透明型。
 
 #[repr(C)]
 pub struct __AXUIElement(c_void);
@@ -36,6 +42,7 @@ pub const kAXErrorNoValue: AXError = -25212;
 pub const kAXErrorAPIDisabled: AXError = -25211;
 
 // ── AXValue opaque type ──────────────────────────────────────────────────────
+// AXValue の不透明型。
 
 #[repr(C)]
 pub struct __AXValue(c_void);
@@ -49,6 +56,7 @@ pub const kAXValueCFRangeType: AXValueType = 4;
 pub const kAXValueIllegalType: AXValueType = 1_000;
 
 // ── Link to AXUIElement functions ────────────────────────────────────────────
+// AXUIElement 関数へのリンク。
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
     pub fn AXUIElementCreateApplication(pid: i32) -> AXUIElementRef;
@@ -91,12 +99,20 @@ extern "C" {
     /// `{kAXTrustedCheckOptionPrompt: true}` raises the system Accessibility
     /// prompt if the process isn't already trusted.  Returns the post-prompt
     /// trust state (may still be false if the user dismissed the prompt).
+    ///
+    /// `AXIsProcessTrustedWithOptions(options)` に `{kAXTrustedCheckOptionPrompt: true}` を
+    /// 渡すと、プロセスがまだ信頼されていない場合にシステムの
+    /// アクセシビリティ許可ダイアログを表示する。戻り値は表示後の許可状態。
+    /// 利用者がダイアログを閉じただけなら false のままの場合がある。
     pub fn AXIsProcessTrustedWithOptions(
         options: core_foundation::dictionary::CFDictionaryRef,
     ) -> bool;
 
     /// Private SPI: maps an AX window element to its CGWindowID.
     /// Stable since macOS 10.9; used by yabai, Hammerspoon, Accessibility Inspector.
+    ///
+    /// AX ウィンドウ要素を CGWindowID に対応付ける非公開 SPI。macOS 10.9 以降で
+    /// 安定しており、yabai、Hammerspoon、Accessibility Inspector でも使われている。
     pub fn _AXUIElementGetWindow(element: AXUIElementRef, window_id: *mut u32) -> AXError;
 }
 
@@ -106,6 +122,11 @@ extern "C" {
 /// # Safety
 ///
 /// The caller must release any returned element exactly once with `CFRelease`.
+///
+/// 指定プロセスのアクセシビリティツリー内で、画面上の点に
+/// ある要素を探す。保持した要素を返すので、呼び出し元が解放する。
+///
+/// 返された各要素は、呼び出し元が `CFRelease` で必ず1回だけ解放する。
 pub unsafe fn element_at_screen_position(pid: i32, x: f64, y: f64) -> Option<AXUIElementRef> {
     let application = AXUIElementCreateApplication(pid);
     if application.is_null() {
@@ -118,6 +139,7 @@ pub unsafe fn element_at_screen_position(pid: i32, x: f64, y: f64) -> Option<AXU
 }
 
 // ── AXValue functions ────────────────────────────────────────────────────────
+// AXValue を扱う関数。
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
     pub fn AXValueCreate(the_type: AXValueType, value_ptr: *const c_void) -> AXValueRef;
@@ -143,6 +165,7 @@ struct CGSizeValue {
 }
 
 // ── Helper functions ──────────────────────────────────────────────────────────
+// 補助関数。
 
 use core_foundation::{array::CFArray, base::TCFType, string::CFString as CFStr};
 
@@ -156,6 +179,10 @@ pub struct CopiedAXAttribute<T> {
 // incomplete. `walk_tree_bounded` clears it before every walk and drains it
 // afterwards so a forced-full observation revision can explain itself instead
 // of reporting an opaque `capture_incomplete`.
+// 現在の AX キャプチャが不完全と判断された理由を記録する、長さに上限の
+// あるスレッドローカルトレース。`walk_tree_bounded` が走査の前に消去し、
+// 走査後に内容を取り出す。これにより、完全観測を強制したリビジョンの
+// 応答に、`capture_incomplete` だけでなく具体的な理由を載せられる。
 thread_local! {
     static INCOMPLETE_NOTES: std::cell::RefCell<Vec<String>> =
         const { std::cell::RefCell::new(Vec::new()) };
@@ -186,6 +213,10 @@ fn missing_attribute_is_complete(error: AXError) -> bool {
     // element consistently answers "no", so it carries no evidence of a
     // mid-capture mutation. Transient busy signals (kAXErrorCannotComplete)
     // still mark the capture incomplete.
+    // kAXErrorFailure は、アプリが一貫して要求を拒否している状態。
+    // TextEdit の AXDescription や SwiftUI の AXSlider への書き込みで確認されており、
+    // キャプチャ途中で状態が変化したことを示すものではない。一時的にビジーであることを
+    // 示す kAXErrorCannotComplete の場合は、従来どおり取得不完全とする。
     matches!(
         error,
         kAXErrorNoValue | kAXErrorAttributeUnsupported | kAXErrorFailure
@@ -193,6 +224,8 @@ fn missing_attribute_is_complete(error: AXError) -> bool {
 }
 
 /// Classify a failed attribute read, recording every transient verdict.
+///
+/// 属性の読み取り失敗を分類し、一時的な失敗という判定をすべて記録する。
 fn attribute_error_is_complete(attr_name: &str, error: AXError) -> bool {
     if missing_attribute_is_complete(error) {
         return true;
@@ -202,6 +235,8 @@ fn attribute_error_is_complete(attr_name: &str, error: AXError) -> bool {
 }
 
 /// Record a success-but-null read, which is treated as transient.
+///
+/// 成功しても戻り値が null だった読み取りを記録する。一時的な失敗として扱う。
 fn null_value_incomplete(attr_name: &str) -> bool {
     note_incomplete(attr_name, "null value");
     false
@@ -212,6 +247,11 @@ fn null_value_incomplete(attr_name: &str) -> bool {
 /// # Safety
 ///
 /// `element` must be a valid, live `AXUIElementRef` for the duration of the call.
+///
+/// この要素の AX 属性に現在書き込めるかどうか。
+///
+/// 呼び出し中、`element` は有効な `AXUIElementRef` で
+/// あり、その参照が解放されていないこと。
 pub unsafe fn is_attribute_settable(element: AXUIElementRef, attr_name: &str) -> bool {
     is_attribute_settable_with_status(element, attr_name)
         .value
@@ -242,6 +282,11 @@ pub unsafe fn is_attribute_settable_with_status(
 /// # Safety
 ///
 /// `element` must be a valid, live `AXUIElementRef` for the duration of the call.
+///
+/// AX 要素の文字列属性をコピーする。エラー時は `None` を返す。
+///
+/// 呼び出し中、`element` は有効な `AXUIElementRef` で
+/// あり、その参照が解放されていないこと。
 pub unsafe fn copy_string_attr(element: AXUIElementRef, attr_name: &str) -> Option<String> {
     copy_string_attr_with_status(element, attr_name).value
 }
@@ -288,6 +333,13 @@ pub unsafe fn copy_string_attr_with_status(
 /// # Safety
 ///
 /// `element` must be a valid, live `AXUIElementRef` for the duration of the call.
+///
+/// AX 要素の数値属性を `f64` としてコピーする。エラー時、または属性が `CFNumber` でない場合
+/// は `None` を返す。SwiftUI のスライダーは、値を直接設定できなくても数値の `AXValue` を
+/// 読み取れる。段階的に値を増減させる代替経路で現在位置を確認するために使う。
+///
+/// 呼び出し中、`element` は有効な `AXUIElementRef` で
+/// あり、その参照が解放されていないこと。
 pub unsafe fn copy_number_attr(element: AXUIElementRef, attr_name: &str) -> Option<f64> {
     copy_number_attr_with_status(element, attr_name).value
 }
@@ -335,6 +387,12 @@ pub unsafe fn copy_number_attr_with_status(
 ///
 /// `element` must be a valid Accessibility object reference for the duration
 /// of this call.
+///
+/// AX 要素の真偽値属性をコピーする。エラー時、または属性が `CFBoolean` と
+/// `CFNumber` のいずれでもない場合は `None` を返す。一部のアプリは AXEnabled
+/// や AXSelected を CFBoolean でなく、0 または 1 の CFNumber として公開する。
+///
+/// 呼び出し中、`element` は有効なアクセシビリティオブジェクトへの参照でなければならない。
 pub unsafe fn copy_bool_attr(element: AXUIElementRef, attr_name: &str) -> Option<bool> {
     copy_bool_attr_with_status(element, attr_name).value
 }
@@ -384,15 +442,25 @@ pub unsafe fn copy_bool_attr_with_status(
 
 /// A copied AX attribute represented for both existing string-only consumers
 /// and the wider structured control-state response.
+///
+/// 既存の文字列専用の利用側と、より多くの型を扱う構造化
+/// 制御状態の応答の両方で使える、コピー済みの AX 属性。
 #[derive(Debug, PartialEq, Eq)]
 pub struct StringishAttrValue {
     /// Present only when the source value was a CFString.
+    ///
+    /// 元の値が CFString の場合だけ格納する。
     pub string_value: Option<String>,
     /// CFString as-is, CFNumber as text, or CFBoolean as `"1"` / `"0"`.
+    ///
+    /// CFString はそのまま、CFNumber は文字列化し、
+    /// CFBoolean は `"1"` または `"0"` として返す。
     pub state_value: String,
 }
 
 /// Convert a borrowed CF value without taking ownership of it.
+///
+/// 借用した CF 値の所有権を引き受けずに変換する。
 unsafe fn coerce_stringish_value(value: CFTypeRef) -> Option<StringishAttrValue> {
     use core_foundation::boolean::CFBoolean;
     use core_foundation::number::CFNumber;
@@ -442,6 +510,14 @@ unsafe fn coerce_stringish_value(value: CFTypeRef) -> Option<StringishAttrValue>
 ///
 /// `element` must be a valid Accessibility object reference for the duration
 /// of this call.
+///
+/// `CFString`、`CFNumber`、`CFBoolean` のいずれかの値を持つ属性をコピーする。
+///
+/// 2種類の値を返すことで、走査側は従来の CFString 専用 Markdown を保ちつつ、同じ1回の
+/// AX 読み取りで構造化された状態も取得できる。数値が整数なら末尾の `.0` を省き、`8.0` で
+/// なく `8` と表示する。真偽値は AppKit の2状態コントロールに合わせて `1` と `0` で表す。
+///
+/// 呼び出し中、`element` は有効なアクセシビリティオブジェクトへの参照でなければならない。
 pub unsafe fn copy_stringish_attr(
     element: AXUIElementRef,
     attr_name: &str,
@@ -481,6 +557,11 @@ pub unsafe fn copy_stringish_attr_with_status(
 /// # Safety
 ///
 /// `element` must be a valid, live `AXUIElementRef` for the duration of the call.
+///
+/// AX 要素で利用可能なアクションの名前を取得する。
+///
+/// 呼び出し中、`element` は有効な `AXUIElementRef` で
+/// あり、その参照が解放されていないこと。
 pub unsafe fn copy_action_names(element: AXUIElementRef) -> Vec<String> {
     copy_action_names_with_status(element).actions
 }
@@ -506,6 +587,7 @@ pub unsafe fn copy_action_names_with_status(element: AXUIElementRef) -> CopiedAX
         };
     }
     // Use CFArray<CFStr> (the typed wrapper) to satisfy FromVoid bound.
+    // FromVoid の型境界を満たすように、型付きのラッパー CFArray<CFStr> を使う。
     let arr = CFArray::<CFStr>::wrap_under_create_rule(names);
     let mut actions = Vec::with_capacity(usize::try_from(arr.len()).unwrap_or_default());
     let mut complete = true;
@@ -528,6 +610,12 @@ pub unsafe fn copy_action_names_with_status(element: AXUIElementRef) -> CopiedAX
 /// # Safety
 ///
 /// `element` must be a valid, live `AXUIElementRef` for the duration of the call.
+///
+/// AXPosition と AXSize から AX 要素の中心を求め、画面座標系の `(cx, cy)` を返す。
+/// どちらかの属性が取得できないか、要素サイズが 0 の場合は `None` を返す。
+///
+/// 呼び出し中、`element` は有効な `AXUIElementRef` で
+/// あり、その参照が解放されていないこと。
 pub unsafe fn element_screen_center(element: AXUIElementRef) -> Option<(f64, f64)> {
     element_screen_rect(element).map(|[x, y, width, height]| (x + width / 2.0, y + height / 2.0))
 }
@@ -538,6 +626,12 @@ pub unsafe fn element_screen_center(element: AXUIElementRef) -> Option<(f64, f64
 /// # Safety
 ///
 /// `element` must be a valid, live `AXUIElementRef` for the duration of the call.
+///
+/// AX 要素の画面上の境界矩形を読み、左上を原点とする
+/// 画面座標系の `[x, y, width, height]`、または `None` を返す。
+///
+/// 呼び出し中、`element` は有効な `AXUIElementRef` で
+/// あり、その参照が解放されていないこと。
 pub unsafe fn element_screen_rect(element: AXUIElementRef) -> Option<[f64; 4]> {
     element_screen_rect_with_status(element).value
 }
@@ -549,10 +643,18 @@ pub unsafe fn element_screen_rect(element: AXUIElementRef) -> Option<[f64; 4]> {
 /// # Safety
 ///
 /// `element` must be a valid, live `AXUIElementRef` for the duration of the call.
+///
+/// 境界矩形を読み取る際、属性が恒常的に存在しない／未対応の場合と、
+/// 一時的なネイティブ読み取りの失敗を区別する。リビジョンを記録するとき、
+/// 一時的な失敗をフレームがなくなったこととして保存してはならない。
+///
+/// 呼び出し中、`element` は有効な `AXUIElementRef` で
+/// あり、その参照が解放されていないこと。
 pub unsafe fn element_screen_rect_with_status(
     element: AXUIElementRef,
 ) -> CopiedAXAttribute<[f64; 4]> {
     // AXPosition → CGPoint
+    // AXPosition を CGPoint として読み取る。
     let pos_attr = CFStr::new("AXPosition");
     let mut pos_ref: CFTypeRef = std::ptr::null();
     let err = AXUIElementCopyAttributeValue(element, pos_attr.as_concrete_TypeRef(), &mut pos_ref);
@@ -598,6 +700,7 @@ pub unsafe fn element_screen_rect_with_status(
     }
 
     // AXSize → CGSize
+    // AXSize を CGSize として読み取る。
     let sz_attr = CFStr::new("AXSize");
     let mut sz_ref: CFTypeRef = std::ptr::null();
     let err2 = AXUIElementCopyAttributeValue(element, sz_attr.as_concrete_TypeRef(), &mut sz_ref);
@@ -663,6 +766,11 @@ pub unsafe fn element_screen_rect_with_status(
 /// # Safety
 ///
 /// The caller must release any returned element exactly once with `CFRelease`.
+///
+/// 指定 PID のアプリケーションでフォーカス中の UI 要素を取得する。参照を
+/// 保持した `AXUIElementRef`、または `None` を返す。返された要素は呼び出し元が解放する。
+///
+/// 返された各要素は、呼び出し元が `CFRelease` で必ず1回だけ解放する。
 pub unsafe fn focused_element_of_pid(pid: i32) -> Option<AXUIElementRef> {
     let app = AXUIElementCreateApplication(pid);
     if app.is_null() {
@@ -682,10 +790,14 @@ pub unsafe fn focused_element_of_pid(pid: i32) -> Option<AXUIElementRef> {
         return None;
     }
     // Already retained by CopyAttributeValue — hand the raw pointer to the caller.
+    // CopyAttributeValue がすでに参照を保持しているため、
+    // 生ポインターをそのまま呼び出し元へ渡す。
     Some(value as AXUIElementRef)
 }
 
 /// The process implementing an AX proxy, which can differ from its public owner.
+///
+/// AX プロキシを実装しているプロセス。公開されている所有プロセスと異なる場合がある。
 pub(crate) unsafe fn actual_pid_of_element(
     element: AXUIElementRef,
 ) -> Result<Option<i32>, AXError> {
@@ -713,6 +825,12 @@ pub(crate) unsafe fn actual_pid_of_element(
 /// This is a narrow read-only proof used before global keyboard delivery: an
 /// already focused exact window must not be re-activated, because doing so can
 /// make a focus-proxy renderer drop its current key target.
+///
+/// アプリケーション内でフォーカスされた AX ウィンドウの CGWindowID を返す。
+///
+/// グローバルなキーボード入力の前に対象を確認するための、限定された読み取り専用の
+/// 照合。指定したウィンドウがすでにフォーカスされていれば、再度アクティブにしない。
+/// 再アクティブ化すると、フォーカスを代理するレンダラーが現在のキー入力先を失うことがある。
 pub fn focused_window_id_of_pid(pid: i32) -> Option<u32> {
     unsafe {
         let app = AXUIElementCreateApplication(pid);
@@ -845,6 +963,10 @@ unsafe fn set_remote_probe_timeout(element: AXUIElementRef, deadline: Instant) -
 
 /// Recover one omitted AXWindow with exact process and SPI window identity.
 /// The caller owns the returned retain and must restore its normal AX timeout.
+///
+/// 対象プロセスと SPI のウィンドウ識別情報が正確に一致する、一覧から
+/// 欠落した1つの AXWindow を復元する。参照の所有権は呼び出し元に
+/// 移り、呼び出し元が通常の AX タイムアウトに戻す必要がある。
 pub(crate) unsafe fn copy_remote_window_for_id(
     pid: i32,
     window_id: u32,
@@ -902,6 +1024,10 @@ pub(crate) unsafe fn copy_remote_window_for_id(
 /// The returned menu-bar item owns its retain. Only an explicitly selected
 /// item with a visible submenu establishes menu context; cached children of a
 /// closed menu do not.
+///
+/// 返されるメニューバーの項目は自身の参照を所有する。明示的に選択され、
+/// サブメニューが表示されている項目だけを、現在のメニューと判定する。
+/// 閉じたメニューのキャッシュ済みの子要素では、この判定を満たさない。
 pub unsafe fn copy_open_menu_context(app: AXUIElementRef) -> (Option<AXUIElementRef>, bool) {
     let (bar, complete) = copy_selected_menu_bar_item(app);
     if bar.is_some() || !complete {
@@ -992,6 +1118,10 @@ unsafe fn menu_visibility(menu: AXUIElementRef) -> (bool, bool) {
 /// # Safety
 ///
 /// `element` must be valid, and the caller must release every returned element.
+///
+/// AX 要素の子要素を取得する。
+///
+/// `element` が有効であること。返された要素はすべて呼び出し元が解放する。
 pub struct CopiedAXElements {
     pub elements: Vec<AXUIElementRef>,
     pub complete: bool,
@@ -1075,6 +1205,11 @@ pub unsafe fn copy_children(element: AXUIElementRef) -> Vec<AXUIElementRef> {
 /// # Safety
 ///
 /// `element` must be valid, and the caller must release any returned element.
+///
+/// 値が AX 要素である属性をコピーする。参照保持済みの
+/// 要素を返すため、呼び出し元が解放する。
+///
+/// `element` が有効であること。要素が返された場合、その参照は呼び出し元が解放する。
 pub unsafe fn copy_element_attr(
     element: AXUIElementRef,
     attr_name: &str,
@@ -1130,6 +1265,11 @@ pub unsafe fn copy_element_attr_with_status(
 /// # Safety
 ///
 /// `element` must be a valid, live `AXUIElementRef` for the duration of the call.
+///
+/// 文字列の属性名を使って AX アクションを実行する。
+///
+/// 呼び出し中、`element` は有効な `AXUIElementRef` で
+/// あり、その参照が解放されていないこと。
 pub unsafe fn perform_action(element: AXUIElementRef, action_name: &str) -> AXError {
     let action = CFStr::new(action_name);
     AXUIElementPerformAction(element, action.as_concrete_TypeRef())
@@ -1140,6 +1280,11 @@ pub unsafe fn perform_action(element: AXUIElementRef, action_name: &str) -> AXEr
 /// # Safety
 ///
 /// `element` must be a valid, live `AXUIElementRef` for the duration of the call.
+///
+/// AX 属性に CFString 値を設定する。
+///
+/// 呼び出し中、`element` は有効な `AXUIElementRef` で
+/// あり、その参照が解放されていないこと。
 pub unsafe fn set_string_attr(element: AXUIElementRef, attr_name: &str, value: &str) -> AXError {
     let attr = CFStr::new(attr_name);
     let cf_value = CFStr::new(value);
@@ -1155,6 +1300,15 @@ pub unsafe fn set_string_attr(element: AXUIElementRef, attr_name: &str, value: &
 /// # Safety
 ///
 /// `element` must be a valid, live `AXUIElementRef` for the duration of the call.
+///
+/// AX 属性に倍精度浮動小数点の CFNumber を設定する。`AXSlider`（NSSlider）や
+/// `AXStepper` などの数値コントロールは数値の `AXValue` を公開し、`CFString` の
+/// 書き込みを拒否する。SwiftUI の `AXSlider` では `-25200`（kAXErrorFailure）の
+/// 実例があり、`-25201`（kAXErrorIllegalArgument）もある。受け付けるの
+/// は `CFNumber` のみ。テキストフィールドは `CFString` を受け付ける。
+///
+/// 呼び出し中、`element` は有効な `AXUIElementRef` で
+/// あり、その参照が解放されていないこと。
 pub unsafe fn set_number_attr(element: AXUIElementRef, attr_name: &str, value: f64) -> AXError {
     use core_foundation::number::CFNumber;
     let attr = CFStr::new(attr_name);
@@ -1167,6 +1321,11 @@ pub unsafe fn set_number_attr(element: AXUIElementRef, attr_name: &str, value: f
 /// # Safety
 ///
 /// `element` must be a valid, live `AXUIElementRef` for the duration of the call.
+///
+/// `AXPosition` など、CGPoint 型の AX 属性に値を設定する。
+///
+/// 呼び出し中、`element` は有効な `AXUIElementRef` で
+/// あり、その参照が解放されていないこと。
 pub unsafe fn set_point_attr(element: AXUIElementRef, attr_name: &str, x: f64, y: f64) -> AXError {
     let attr = CFStr::new(attr_name);
     let point = CGPointValue { x, y };
@@ -1188,6 +1347,11 @@ pub unsafe fn set_point_attr(element: AXUIElementRef, attr_name: &str, x: f64, y
 /// # Safety
 ///
 /// `element` must be a valid, live `AXUIElementRef` for the duration of the call.
+///
+/// `AXSize` など、CGSize 型の AX 属性に値を設定する。
+///
+/// 呼び出し中、`element` は有効な `AXUIElementRef` で
+/// あり、その参照が解放されていないこと。
 pub unsafe fn set_size_attr(
     element: AXUIElementRef,
     attr_name: &str,
@@ -1214,6 +1378,11 @@ pub unsafe fn set_size_attr(
 /// # Safety
 ///
 /// `element` must be a valid, live `AXUIElementRef` for the duration of the call.
+///
+/// AX 属性に CFBoolean の true を設定する。
+///
+/// 呼び出し中、`element` は有効な `AXUIElementRef` で
+/// あり、その参照が解放されていないこと。
 pub unsafe fn set_bool_attr_true(element: AXUIElementRef, attr_name: &str) -> AXError {
     use core_foundation::boolean::CFBoolean;
     let attr = CFStr::new(attr_name);
@@ -1243,6 +1412,20 @@ pub(crate) enum AccessibilityOptIn {
 /// # Safety
 ///
 /// `app_element` must be a valid, live application `AXUIElementRef`.
+///
+/// Chromium／Electron のアプリケーションルートに支援技術クライアントの
+/// 存在を知らせ、Web コンテンツのアクセシビリティツリー全体を生成させる。
+///
+/// 現行 Chromium の有効化経路と旧方式の代替経路を区別する。書き込みが受理されても
+/// Web コンテンツが読み取れる状態とは限らず、観測に使える時間内で待つかどうかは
+/// 呼び出し元が決める。通常のネイティブアプリはどちらも拒否することが多い。
+///
+/// `AXManualAccessibility` はスクリーンリーダーの動作に影響を与えない現行の
+/// 有効化方法。Electron の一部のビルドは代わりに旧方式の `AXEnhancedUserInterface` を
+/// 公開し、現行の属性に `kAXErrorAttributeUnsupported` を返す。
+///
+/// `app_element` は有効で、参照が解放されていない
+/// アプリケーションの `AXUIElementRef` であること。
 pub(crate) unsafe fn enable_chromium_accessibility(
     app_element: AXUIElementRef,
 ) -> AccessibilityOptIn {
@@ -1254,6 +1437,8 @@ pub(crate) unsafe fn enable_chromium_accessibility(
         // A transient error (e.g. timeout / app busy) rather than a hard
         // "this app has no such attribute" — don't bother with the legacy
         // fallback, and don't claim enablement happened.
+        // タイムアウトやアプリのビジー状態などの一時的な失敗は、属性が存在しないことを
+        // 意味しない。この場合、旧方式を試さず、有効化が完了したとも報告しない。
         return AccessibilityOptIn::NotAccepted;
     }
     if set_bool_attr_true(app_element, "AXEnhancedUserInterface") == kAXErrorSuccess {
@@ -1273,6 +1458,15 @@ pub(crate) unsafe fn enable_chromium_accessibility(
 /// # Safety
 ///
 /// `element` must be a valid, live window `AXUIElementRef`.
+///
+/// AX ウィンドウ要素から CGWindowID を取得する。
+///
+/// まず非公開 SPI を使う。有効な AX ウィンドウが取得できても SPI を
+/// 拒否するネイティブアプリがあるため、その場合は同じプロセスで AX 境界と
+/// 一致する唯一の WindowServer ウィンドウを使う。境界が同じ候補はタイトルの
+/// 一致で特定できる場合がある。それでも一意に決まらなければ推測しない。
+///
+/// `element` は有効で、参照が解放されていないウィンドウの `AXUIElementRef` であること。
 pub unsafe fn ax_get_window_id(element: AXUIElementRef) -> Option<u32> {
     let mut wid: u32 = 0;
     let err = _AXUIElementGetWindow(element, &mut wid);
@@ -1301,6 +1495,12 @@ pub unsafe fn ax_get_window_id(element: AXUIElementRef) -> Option<u32> {
 /// # Safety
 ///
 /// `element` must be valid, and the caller must release every returned element.
+///
+/// アプリケーション要素の `AXWindows` 属性を読む。`AXChildren` と
+/// 異なり、アプリが最前面にあるかどうかに関係なくウィンドウ一覧を
+/// 返す。結果は参照を保持した AXUIElementRef のベクター。
+///
+/// `element` が有効であること。返された要素はすべて呼び出し元が解放する。
 pub unsafe fn copy_ax_windows(element: AXUIElementRef) -> Vec<AXUIElementRef> {
     copy_ax_windows_with_status(element).elements
 }
@@ -1389,11 +1589,14 @@ mod tests {
         ));
         // Observed live: TextEdit's AXDescription and SwiftUI slider value
         // writes refuse with -25200 consistently; not a mid-capture mutation.
+        // 実機で確認した TextEdit の AXDescription と SwiftUI スライダーへの値の書き込みは、
+        // 一貫して -25200 で拒否された。キャプチャの途中で状態が変化したことを示すものではない。
         assert!(attribute_error_is_complete(
             "AXDescription",
             kAXErrorFailure
         ));
         // -25204 kAXErrorCannotComplete: the app was busy mid-walk.
+        // -25204 は kAXErrorCannotComplete。走査中にアプリがビジーだったことを示す。
         assert!(!attribute_error_is_complete("AXTitle", -25204));
     }
 }

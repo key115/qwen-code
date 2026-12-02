@@ -301,6 +301,11 @@ public final class SessionWorktreeGit implements SessionWorktreeOperations {
             // A PREPARING checkout interrupted across the upgrade keeps its legacy
             // plan but already captured a stable completion; verify those anchors
             // in place instead of requiring the legacy shape.
+            //
+            // 日本語
+            // アップグレードをまたいで中断した PREPARING の
+            // チェックアウトは旧形式の計画を保つが、安定した完了情報は取得済みである。
+            // 旧形式の構造を必須にせず、その場所にある基準情報を検証する。
             requireAttestedAnchor(target, saved.path("target").asText(), volumeUuid);
             requireAttestedAnchor(target.resolve(".git"), saved.path("gitfile").asText(), volumeUuid);
             requireAttestedAnchor(Path.of(saved.path("gitdir").asText()), saved.path("gitdirIdentity").asText(), volumeUuid);

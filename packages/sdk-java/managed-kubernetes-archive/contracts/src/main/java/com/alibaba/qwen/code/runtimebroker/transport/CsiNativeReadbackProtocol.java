@@ -18,7 +18,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 
-/** Current original evidence, never a reusable execution capability. */
+/** Current original evidence, never a reusable execution capability. （現時点での元の状態を裏付ける証拠。繰り返し使用できる実行権限にはならない。） */
 public final class CsiNativeReadbackProtocol {
     public static final int EXECUTION_RESULT_LIMIT = 1024 * 1024;
     public static final int EXECUTION_RESPONSE_LIMIT = EXECUTION_RESULT_LIMIT + 16 * 1024;

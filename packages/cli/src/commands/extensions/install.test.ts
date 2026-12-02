@@ -21,6 +21,8 @@ const mockWriteStderrLine = vi.hoisted(() => vi.fn());
 // Recording pass-throughs rather than inline arrows: the stub keeps the
 // settings term as the whole story for this file, so the assertions below pin
 // that `install.ts` still routes through the resolvers at all.
+// その場で作ったアロー関数の代わりに、呼び出しを記録して値をそのまま返す代替実装を使う。
+// ここでは設定値だけが結果を決めるので、後のアサーションで install.ts が実際に値の決定用の関数を経由していることを確かめる。
 const mockResolveUsageStatisticsEnabled = vi.hoisted(() =>
   vi.fn((settingsValue?: boolean) => settingsValue ?? true),
 );
@@ -152,6 +154,9 @@ describe('handleInstall', () => {
     // reads must red here. The env-vs-settings precedence each resolver
     // implements is pinned where the real ones run (core's `config.test.ts`,
     // and `uninstall.test.ts` / `utils.test.ts` for the call-site env term).
+    // 代替実装では設定値だけが結果を決めるため、ここで確認するのは関数の呼び出し経路。
+    // install.ts の2つの呼び出しを settings.privacy?.usageStatisticsEnabled ?? true と settings.proxy の直接参照に変えたら失敗する必要がある。
+    // 環境変数と設定の優先順位は実装を使う core の config.test.ts で、呼び出し元の環境変数の扱いは uninstall.test.ts と utils.test.ts で確認する。
     expect(mockResolveUsageStatisticsEnabled).toHaveBeenCalledWith(false);
     expect(mockResolveExtensionTelemetryProxy).toHaveBeenCalledWith(
       'http://settings-proxy:8080',

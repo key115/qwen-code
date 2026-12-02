@@ -52,6 +52,8 @@ class WorkspaceRecoveryApplicationTest {
                         assertThat(discoveries).hasValue(0);
                     });
             // Absence must hold at the loaders discovery consults, not only at the context loader.
+            // コンテキストのクラスローダーだけでなく、検出処理が実際に参照する各ローダーでも対象が見つから
+            // ないことを確認する。
             try (var loader = RuntimeProviderLoaders.withoutFactoryServices()) {
                 var registry = loader.loadClass(RuntimeProviderRegistry.class.getName())
                         .getConstructor().newInstance();

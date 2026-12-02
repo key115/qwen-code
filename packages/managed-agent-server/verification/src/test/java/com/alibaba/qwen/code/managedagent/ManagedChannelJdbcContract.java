@@ -31,6 +31,10 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * (ma_request_receipt/ma_operation, ma_delivery), run against
  * the Flyway schema. It is public so a MySQL gate can run the same checks;
  * ManagedChannelJdbcContractTest runs it on H2 in MySQL mode.
+ *
+ * H5 のチャネルルートと配送リポジトリ（ma_request_receipt、ma_operation、ma_delivery）の契約を
+ * Flyway スキーマ上で検証する。MySQL のゲートでも同じ検査を実行できるよう公開している。
+ * ManagedChannelJdbcContractTest は H2 の MySQL モードでこれを実行する。
  */
 public final class ManagedChannelJdbcContract {
     private static final String SESSION =
@@ -42,6 +46,9 @@ public final class ManagedChannelJdbcContract {
     /**
      * Runs the contract. {@code prefix} namespaces every row it writes, so a
      * shared database needs a prefix that no earlier run used.
+     *
+     * 契約テストを実行する。書き込むすべての行を prefix で区別するため、共有データベースでは以前の
+     * 実行で未使用の接頭辞が必要である。
      */
     public static void verify(DataSource dataSource, String prefix) {
         JdbcTemplate jdbc = new JdbcTemplate(dataSource);
@@ -72,12 +79,15 @@ public final class ManagedChannelJdbcContract {
         assertNull(created.threadId());
 
         // Ingress redelivery of one platform event keeps the first row.
+        // 同じプラットフォームイベントを再配送しても、受信側には最初の行が残る。
         ChannelRoute redelivered = routes.findOrCreate(candidate);
         assertEquals(created.routeKey(), redelivered.routeKey());
         assertEquals(1, count(jdbc, "ma_request_receipt", tenant));
 
         // An edited message binds a new revision; a re-authenticated account
         // starts a new generation. Each stays its own binding.
+        // メッセージの編集は新しいリビジョンに結び付き、アカウントの再認証は新しい世代を開始する。
+        // それぞれ独立したバインディングとして維持する。
         routes.findOrCreate(route(tenant, channel, 1, "event-1", 2, null,
                 List.of()));
         routes.findOrCreate(route(tenant, channel, 2, "event-1", 1, null,
@@ -120,6 +130,7 @@ public final class ManagedChannelJdbcContract {
                         "event-bad", 1, null, overBound)));
 
         // Admission records the input; the original input id stays queryable.
+        // 受付時に入力を記録し、元の入力 ID を後からも照会できる。
         ChannelRoute admitted = routes.admit(tenant, created.routeKey(),
                 "input-1");
         assertNotNull(admitted);
@@ -187,6 +198,8 @@ public final class ManagedChannelJdbcContract {
 
         // Equal created times stay a stable total order through the key
         // tiebreak; written directly, as the repository never inserts them.
+        // 作成時刻が同じ行も、キーで同順位を解消して安定した全順序を保つ。リポジトリ自身はこのような行を
+        // 挿入しないため、直接書き込む。
         String tieChannel = "channel-ties";
         long tieTime = 4_000_000_000_000L;
         List<String> tieKeys = new ArrayList<>();
@@ -248,6 +261,7 @@ public final class ManagedChannelJdbcContract {
         assertEquals("receipt-1", delivered.providerReceipt());
 
         // One step at a time, channel states only, terminal states stay.
+        // チャネル用の状態を 1 段階ずつ遷移し、終端状態に達したらそのままにする。
         deliveries.findOrCreate(delivery(tenant, channel, "delivery-2",
                 "segment-1", 0));
         assertThrows(IllegalArgumentException.class, () -> deliveries
@@ -261,6 +275,7 @@ public final class ManagedChannelJdbcContract {
                         "sending", null));
 
         // A state mismatch refuses; the exact replay returns the stored row.
+        // 状態が一致しなければ拒否し、完全に同じ再実行なら保存済みの行を返す。
         assertNull(deliveries.transition(tenant, channel, "delivery-1",
                 "sending", "delivered", "receipt-other"));
         ChannelDelivery replayed = deliveries.transition(tenant, channel,
@@ -272,6 +287,7 @@ public final class ManagedChannelJdbcContract {
 
         // delivery_unknown: the connection dropped after sending; recovery
         // reconciles without resending.
+        // delivery_unknown は、送信後に接続が切れたことを表す。復旧時は再送せず状態を照合する。
         deliveries.transition(tenant, channel, "delivery-2", "planned",
                 "sending", null);
         assertEquals("unknown", deliveries.transition(tenant, channel,
@@ -282,6 +298,7 @@ public final class ManagedChannelJdbcContract {
         assertEquals("receipt-2", reconciled.providerReceipt());
 
         // An explicit resend is a new deliveryId of the same segment.
+        // 明示的な再送では、同じセグメントに新しい deliveryId を割り当てる。
         deliveries.findOrCreate(delivery(tenant, channel, "delivery-3",
                 "segment-1", 0));
         assertEquals("cancelled", deliveries.transition(tenant, channel,
@@ -350,6 +367,8 @@ public final class ManagedChannelJdbcContract {
 
         // Equal created times stay a stable total order through the id
         // tiebreak; written directly, as the repository never inserts them.
+        // 作成時刻が同じ行も、ID で同順位を解消して安定した全順序を保つ。リポジトリ自身はこのような行を
+        // 挿入しないため、直接書き込む。
         String tieChannel = "channel-ties";
         long tieTime = 4_000_000_000_000L;
         List<String> tieIds = new ArrayList<>();

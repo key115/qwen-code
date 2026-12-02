@@ -10,6 +10,9 @@ export const MAX_TRUSTED_USER_ANSWERS_TOTAL_CHARS = 32_000;
  * Cap on the projected question text. The question is model-authored, so it
  * is bounded like a classifier user hint (`MAX_USER_HINT_LENGTH`) rather than
  * like the user's own answer.
+ *
+ * 日本語
+ * 抽出した質問テキストの長さの上限です。質問はモデルが作るため、ユーザー自身の回答と区別し、分類器に渡すユーザー向けヒントと同じ上限（`MAX_USER_HINT_LENGTH`）で制限します。
  */
 export const MAX_TRUSTED_USER_ANSWER_QUESTION_CHARS = 200;
 const MAX_TRUSTED_USER_ANSWER_RECORD_CHARS = 8_000;

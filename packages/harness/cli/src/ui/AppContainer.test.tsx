@@ -94,6 +94,7 @@ import {
 import { appEvents, AppEvent, TransientMessageType } from '../utils/events.js';
 
 // Mock coreEvents
+// coreEvents をモックにする。
 const mockCoreEvents = vi.hoisted(() => ({
   on: vi.fn(),
   off: vi.fn(),
@@ -111,6 +112,7 @@ const mockAutoMemoryService = vi.hoisted(() => ({
 }));
 
 // Mock stdout
+// 標準出力をモックにする。
 const mocks = vi.hoisted(() => ({
   mockStdout: { write: vi.fn() },
 }));
@@ -206,6 +208,7 @@ import { useToolActions } from './contexts/ToolActionsContext.js';
 import { FoldLevel } from './constants/messageLayout.js';
 
 // Mock useStdout to capture terminal title writes
+// 端末タイトルの書き込みを記録するために useStdout をモックにする。
 vi.mock('ink', async (importOriginal) => {
   const actual = await importOriginal<typeof import('ink')>();
   return {
@@ -219,6 +222,7 @@ import { InputContext, type InputState } from './contexts/InputContext.js';
 
 // Helper component will read the context values provided by AppContainer
 // so we can assert against them in our tests.
+// AppContainer が提供するコンテキストの値を補助コンポーネントで読み、テストから検証できるようにする。
 let capturedUIState: UIState;
 let capturedConfig: Config | undefined;
 let capturedPendingHistory: PendingHistoryValue;
@@ -369,6 +373,7 @@ import { useTerminalTheme } from './hooks/useTerminalTheme.js';
 import { useFocus } from './hooks/useFocus.js';
 
 // Mock external utilities
+// 外部のユーティリティをモックにする。
 vi.mock('../utils/events.js');
 vi.mock('../utils/handleAutoUpdate.js');
 vi.mock('./utils/ConsolePatcher.js');
@@ -479,6 +484,7 @@ describe('AppContainer State Management', () => {
   };
 
   // Helper to generate the AppContainer JSX for render and rerender
+  // 初回描画と再描画のために AppContainer の JSX を生成する補助関数。
   const getAppContainer = ({
     settings = mockSettings,
     config = mockConfig,
@@ -546,6 +552,7 @@ describe('AppContainer State Management', () => {
   };
 
   // Helper to render the AppContainer
+  // AppContainer を描画する補助関数。
   const renderAppContainer = async (props?: AppContainerProps) =>
     render(getAppContainer(props));
 
@@ -997,6 +1004,8 @@ describe('AppContainer State Management', () => {
       expect(projectionOptions.config).toBe(mockConfig);
       expect(projectionOptions.settings).toBe(mockSettings);
       // Projection owns its tool scheduler; execution no longer injects one.
+      // ツールスケジューラーは表示用の変換処理が管理する。
+      // 実行側からは注入しない。
       expect(projectionOptions).not.toHaveProperty('scheduler');
     } finally {
       rendered.unmount();
@@ -1118,6 +1127,7 @@ describe('AppContainer State Management', () => {
   }
 
   // Create typed mocks for all hooks
+  // すべてのフックについて型付きのモックを作る。
 
   const mockedUseHistory = useHistory as Mock;
   const mockedUseMcpAuthHeaderNotice = useMcpAuthHeaderNotice as Mock;
@@ -1285,6 +1295,8 @@ describe('AppContainer State Management', () => {
     },
   });
   // Mock only execution. Keep the native handle/adapter boundary real for UI tests.
+  // 実行だけをモックにする。
+  // UI テストではネイティブのハンドルとアダプターとの接続を本物のままにする。
   function useMockNativeOwner(
     value: RunLoopMockShape,
     options: Parameters<typeof useLocalTuiSessionOrchestrator>[0],
@@ -1372,6 +1384,7 @@ describe('AppContainer State Management', () => {
     );
 
     // Initialize mock stdout for terminal title tests
+    // 端末タイトルのテスト用に標準出力のモックを初期化する。
 
     mocks.mockStdout.write.mockClear();
     (disableMouseEvents as import('vitest').Mock).mockClear();
@@ -1380,6 +1393,7 @@ describe('AppContainer State Management', () => {
     capturedPendingHistory = null!;
 
     // **Provide a default return value for EVERY mocked hook.**
+    // モックにするすべてのフックに必ず既定の戻り値を設定する。
     mockedUseQuotaAndFallback.mockReturnValue({
       proQuotaRequest: null,
       handleProQuotaChoice: vi.fn(),
@@ -1476,6 +1490,7 @@ describe('AppContainer State Management', () => {
     });
 
     // Mock Config
+    // Config をモックにする。
     mockConfig = makeFakeConfig();
     vi.spyOn(ModelProviderManager.prototype, 'getModelConfig').mockReturnValue(
       undefined,
@@ -1483,6 +1498,7 @@ describe('AppContainer State Management', () => {
     vi.spyOn(mockConfig, 'getUseRenderProcess').mockReturnValue(false);
 
     // Mock config's getTargetDir to return consistent workspace directory
+    // config の getTargetDir をモックにし、毎回同じワークスペースディレクトリを返すようにする。
     vi.spyOn(mockConfig, 'getTargetDir').mockReturnValue('/test/workspace');
     vi.spyOn(mockConfig, 'initialize').mockResolvedValue(undefined);
     (
@@ -1498,6 +1514,7 @@ describe('AppContainer State Management', () => {
     vi.spyOn(mockConfig, 'getDebugMode').mockReturnValue(false);
 
     // Mock LoadedSettings
+    // LoadedSettings をモックにする。
     mockSettings = createMockSettings({
       hideBanner: false,
       hideTips: false,
@@ -1511,6 +1528,7 @@ describe('AppContainer State Management', () => {
     });
 
     // Mock theme validation result
+    // テーマ検証の結果をモックにする。
     mockThemeError = null;
   });
 
@@ -1518,6 +1536,7 @@ describe('AppContainer State Management', () => {
     cleanup();
     vi.restoreAllMocks();
     // Reset the unified command queue to avoid state leaking between tests
+    // テスト間で状態が引き継がれないよう、共通のコマンドキューをリセットする。
     _resetQueueForTest();
   });
 
@@ -2847,6 +2866,7 @@ describe('AppContainer State Management', () => {
         expect.objectContaining({ locale: 'en' }),
       );
       // Plugins (e.g. the changelog refresh) follow the relayed UI locale.
+      // 更新履歴を再取得するものなど、プラグインは伝達された UI の言語に従う。
       expect(getUiLocale()).toBe('en');
       unmount();
     });
@@ -2970,6 +2990,7 @@ describe('AppContainer State Management', () => {
         DEFAULT_RUN_LOOP_MOCK.refreshContextTokenCount,
       ).toHaveBeenCalledOnce();
       // The initial startup resume has no live outgoing session to end.
+      // 起動直後のセッション再開では、切り替えに伴って終了する実行中のセッションはない。
       expect(fireSessionEndEvent).not.toHaveBeenCalled();
       unmount();
     });
@@ -3001,6 +3022,7 @@ describe('AppContainer State Management', () => {
 
       // The initial startup SessionStart settles before the mid-session
       // resume happens.
+      // セッション途中で再開操作をする前に、初回起動の SessionStart は終了する。
       await waitFor(() => {
         expect(fireSessionStartEvent).toHaveBeenCalledTimes(1);
       });
@@ -3040,6 +3062,7 @@ describe('AppContainer State Management', () => {
 
       // The outgoing session ends with reason 'resume' while it is still
       // the active session, before the resumed session's SessionStart.
+      // 再開するセッションの SessionStart の前に、切り替え元のセッションを、まだアクティブな状態で理由 'resume' により終了する。
       expect(fireSessionEndEvent).toHaveBeenCalledTimes(1);
       expect(fireSessionEndEvent).toHaveBeenCalledWith(SessionEndReason.Resume);
       expect(sessionEndSessionIds[0]).toMatch(/^resume:(?!resumed-session)/);
@@ -3150,6 +3173,7 @@ describe('AppContainer State Management', () => {
         expect(closeHandler).toBeTypeOf('function');
         // Terminal editors are the branch that hands the whole terminal over
         // and therefore has to restore it.
+        // 端末エディターに切り替える経路では端末全体を引き渡すので、後で元の状態に戻す必要がある。
         act(() => closeHandler?.({ isTerminal: true }));
 
         await waitFor(() => {
@@ -3653,6 +3677,7 @@ describe('AppContainer State Management', () => {
       expect(capturedUIState).toBeTruthy();
 
       // Should render and unmount cleanly
+      // 正常に描画してアンマウントできること。
       unmount();
     });
 
@@ -3826,6 +3851,7 @@ describe('AppContainer State Management', () => {
     it('establishes correct provider nesting order', async () => {
       // This tests that all the context providers are properly nested
       // and that the component tree can be built without circular dependencies
+      // すべてのコンテキストプロバイダーが正しく入れ子になり、循環依存を生じずにコンポーネントツリーを組み立てられることを検証する。
       const { unmount } = await act(async () => renderAppContainer());
 
       unmount();
@@ -3939,6 +3965,7 @@ describe('AppContainer State Management', () => {
   describe('Terminal Title Update Feature', () => {
     beforeEach(() => {
       // Reset mock stdout for each test
+      // テストごとに標準出力のモックをリセットする。
       mocks.mockStdout.write.mockClear();
       (disableMouseEvents as import('vitest').Mock).mockClear();
     });
@@ -3957,6 +3984,7 @@ describe('AppContainer State Management', () => {
       });
 
       // Mock the streaming state as Active
+      // ストリーミングの状態をモックで Active にする。
       mockedUseRunLoop.mockReturnValue({
         ...DEFAULT_RUN_LOOP_MOCK,
         streamingState: 'responding',
@@ -3964,6 +3992,7 @@ describe('AppContainer State Management', () => {
       });
 
       // Act: Render the container
+      // 操作：コンテナーを描画する
       const { unmount } = await act(async () =>
         renderAppContainer({
           settings,
@@ -3971,6 +4000,7 @@ describe('AppContainer State Management', () => {
       );
 
       // Assert: Check that title was updated with "Working…"
+      // 「Working…」を使ってタイトルが更新されたことを確認する。
       const titleWrites = mocks.mockStdout.write.mock.calls.filter((call) =>
         call[0].includes('\x1b]0;'),
       );
@@ -4035,6 +4065,8 @@ describe('AppContainer State Management', () => {
     // through any title callback, so the terminal title used to keep naming
     // the previous session until the next user message. A session-id
     // rotation must drop the stale title back to the brand name.
+    // /clear と /new はタイトル用のコールバックを通さずに設定のセッション ID を切り替えるため、以前は次のユーザーメッセージまで、端末タイトルに前のセッション名が残っていた。
+    // ID が変わったら古いタイトルを消してブランド名に戻すことを検証する。
     it('should reset the terminal title to the brand name when the session id rotates', async () => {
       const settings = createMockSettings({
         ui: {
@@ -4068,6 +4100,8 @@ describe('AppContainer State Management', () => {
 
       // Simulate /clear or /new: the session id rotates and the session
       // reset re-renders AppContainer without any title callback firing.
+      // /clear または /new を模擬する。
+      // セッション ID を変えてセッションをリセットすると、タイトル用のコールバックが呼ばれないまま AppContainer が再描画される。
       vi.spyOn(mockConfig, 'getSessionId').mockReturnValue('reset-session-id');
       await act(async () => {
         orchestratorOptions?.onStartupWaitingChange?.(true);
@@ -4078,6 +4112,7 @@ describe('AppContainer State Management', () => {
       );
 
       // The rotated session can still earn its own title.
+      // 切り替え後のセッションにも、独自のタイトルを付けられる。
       await act(async () => {
         orchestratorOptions?.onProvisionalSessionTitle?.('新会话标题');
       });
@@ -4134,6 +4169,7 @@ describe('AppContainer State Management', () => {
 
         // A title that is empty once control characters are removed keeps the
         // current name instead of clearing it.
+        // 制御文字の除去後にタイトルが空になる場合は、現在の名前を消さずに保持する。
         await act(async () => {
           getOrchestratorOptions()?.onLocalSessionTitle?.('\x1b');
         });
@@ -4196,6 +4232,7 @@ describe('AppContainer State Management', () => {
           expect(capturedUIState.sessionName).toBe('hello-world'),
         );
         // A later AI title must not replace the restored custom name.
+        // 後から生成された AI タイトルで、復元されたカスタム名を上書きしてはいけない。
         await act(async () => {
           getOrchestratorOptions()?.onLocalAiTitle?.('AI title', 'fresh-ai');
         });
@@ -4280,6 +4317,7 @@ describe('AppContainer State Management', () => {
 
     it.skip('should use legacy terminal title when dynamicWindowTitle is false', async () => {
       // Arrange: Set up mock settings with dynamicWindowTitle disabled
+      // 準備として、dynamicWindowTitle を無効にした設定をモックに用意する。
       const mockSettingsWithDynamicTitleFalse = createMockSettings({
         ui: {
           dynamicWindowTitle: false,
@@ -4288,6 +4326,7 @@ describe('AppContainer State Management', () => {
       });
 
       // Mock the streaming state
+      // ストリーミングの状態をモックにする。
       mockedUseRunLoop.mockReturnValue({
         ...DEFAULT_RUN_LOOP_MOCK,
         streamingState: 'responding',
@@ -4295,6 +4334,7 @@ describe('AppContainer State Management', () => {
       });
 
       // Act: Render the container
+      // 操作：コンテナーを描画する
       const { unmount } = await act(async () =>
         renderAppContainer({
           settings: mockSettingsWithDynamicTitleFalse,
@@ -4302,6 +4342,7 @@ describe('AppContainer State Management', () => {
       );
 
       // Assert: Check that legacy title was used
+      // 従来のタイトルが使われたことを確認する。
       const titleWrites = mocks.mockStdout.write.mock.calls.filter((call) =>
         call[0].includes('\x1b]0;'),
       );
@@ -4315,6 +4356,7 @@ describe('AppContainer State Management', () => {
 
     it('should not update terminal title when hideWindowTitle is true', async () => {
       // Arrange: Set up mock settings with hideWindowTitle enabled
+      // 準備として、hideWindowTitle を有効にした設定をモックに用意する。
       const mockSettingsWithHideTitleTrue = createMockSettings({
         ui: {
           hideWindowTitle: true,
@@ -4322,6 +4364,7 @@ describe('AppContainer State Management', () => {
       });
 
       // Act: Render the container
+      // 操作：コンテナーを描画する
       const { unmount } = await act(async () =>
         renderAppContainer({
           settings: mockSettingsWithHideTitleTrue,
@@ -4329,6 +4372,7 @@ describe('AppContainer State Management', () => {
       );
 
       // Assert: Check that no title-related writes occurred
+      // タイトルに関する書き込みがなかったことを確認する。
       const titleWrites = mocks.mockStdout.write.mock.calls.filter((call) =>
         call[0].includes('\x1b]0;'),
       );
@@ -4352,6 +4396,7 @@ describe('AppContainer State Management', () => {
       });
 
       // Act: Render the container
+      // 操作：コンテナーを描画する
       const { unmount } = await act(async () =>
         renderAppContainer({
           settings,
@@ -4378,9 +4423,11 @@ describe('AppContainer State Management', () => {
       });
 
       // Mock the streaming state as Idle with no thought
+      // ストリーミングの状態を、思考内容のない Idle に設定する。
       mockedUseRunLoop.mockReturnValue(DEFAULT_RUN_LOOP_MOCK);
 
       // Act: Render the container
+      // 操作：コンテナーを描画する
       const { unmount } = await act(async () =>
         renderAppContainer({
           settings,
@@ -4388,6 +4435,7 @@ describe('AppContainer State Management', () => {
       );
 
       // Assert: Check that title was updated with default Idle text
+      // Idle の既定の文言でタイトルが更新されたことを確認する。
       const titleWrites = mocks.mockStdout.write.mock.calls.filter((call) =>
         call[0].includes('\x1b]0;'),
       );
@@ -4416,6 +4464,7 @@ describe('AppContainer State Management', () => {
       });
 
       // Act: Render the container
+      // 操作：コンテナーを描画する
       const { unmount } = await act(async () =>
         renderAppContainer({
           settings,
@@ -4423,6 +4472,7 @@ describe('AppContainer State Management', () => {
       );
 
       // Assert: Check that title was updated with confirmation text
+      // 確認を求める文言でタイトルが更新されたことを確認する。
       const titleWrites = mocks.mockStdout.write.mock.calls.filter((call) =>
         call[0].includes('\x1b]0;'),
       );
@@ -4607,6 +4657,7 @@ describe('AppContainer State Management', () => {
       });
 
       // Act: Render the container
+      // 操作：コンテナーを描画する
       const { unmount } = await act(async () =>
         renderAppContainer({
           settings,
@@ -4614,6 +4665,7 @@ describe('AppContainer State Management', () => {
       );
 
       // Assert: Check that title is padded to exactly 80 characters
+      // 空白で埋めたタイトルがちょうど 80 文字であることを確認する。
       const titleWrites = mocks.mockStdout.write.mock.calls.filter((call) =>
         call[0].includes('\x1b]0;'),
       );
@@ -4639,6 +4691,7 @@ describe('AppContainer State Management', () => {
       });
 
       // Act: Render the container
+      // 操作：コンテナーを描画する
       const { unmount } = await act(async () =>
         renderAppContainer({
           settings,
@@ -4646,6 +4699,7 @@ describe('AppContainer State Management', () => {
       );
 
       // Assert: Check that the correct ANSI escape sequence is used
+      // 正しい ANSI エスケープシーケンスを使ったことを確認する。
       const titleWrites = mocks.mockStdout.write.mock.calls.filter((call) =>
         call[0].includes('\x1b]0;'),
       );
@@ -4664,15 +4718,18 @@ describe('AppContainer State Management', () => {
       });
 
       // Mock CLI_TITLE environment variable
+      // CLI_TITLE 環境変数をモックにする。
       vi.stubEnv('CLI_TITLE', 'Custom Gemini Title');
 
       // Mock the streaming state
+      // ストリーミングの状態をモックにする。
       mockedUseRunLoop.mockReturnValue({
         ...DEFAULT_RUN_LOOP_MOCK,
         streamingState: 'responding',
       });
 
       // Act: Render the container
+      // 操作：コンテナーを描画する
       const { unmount } = await act(async () =>
         renderAppContainer({
           settings,
@@ -4680,6 +4737,7 @@ describe('AppContainer State Management', () => {
       );
 
       // Assert: Check that title was updated with CLI_TITLE value
+      // CLI_TITLE の値でタイトルが更新されたことを確認する。
       const titleWrites = mocks.mockStdout.write.mock.calls.filter((call) =>
         call[0].includes('\x1b]0;'),
       );
@@ -4753,6 +4811,7 @@ describe('AppContainer State Management', () => {
       expect(capturedUIState.queueErrorMessage).toBe('Second error');
 
       // 5. Advance time past the 3 second timeout from the second message
+      // ⑤ 2 番目のメッセージから 3 秒のタイムアウトを過ぎるまで時間を進める。
       act(() => {
         vi.advanceTimersByTime(1000);
       });
@@ -4801,6 +4860,7 @@ describe('AppContainer State Management', () => {
       cancelOngoingRequest = vi.fn();
       // Responding keeps the queue processor from draining what the test
       // enqueues.
+      // 応答中にして、テストが追加する項目をキューの処理が先に取り出さないようにする。
       mockedUseRunLoop.mockReturnValue({
         ...DEFAULT_RUN_LOOP_MOCK,
         streamingState: StreamingState.Responding,
@@ -4812,6 +4872,8 @@ describe('AppContainer State Management', () => {
       const { unmount } = await act(async () => renderAppContainer());
       // Enqueue and send in the same tick, as InputPrompt does: the live
       // queue must be read, not the render-time projection.
+      // InputPrompt と同じく、同じティック内でキューへの追加と送信を行う。
+      // 描画時の表示用データではなく、現在のキューを読む必要がある。
       act(() => {
         enqueue({
           prompt: 'follow-up',
@@ -4857,6 +4919,7 @@ describe('AppContainer State Management', () => {
     let stdin: Awaited<ReturnType<typeof render>>['stdin'];
 
     // Helper function to reduce boilerplate in tests
+    // テストで繰り返す定型処理をまとめた補助関数。
     const setupKeypressTest = async () => {
       const renderResult = await act(async () => renderAppContainer());
       stdin = renderResult.stdin;
@@ -4881,6 +4944,7 @@ describe('AppContainer State Management', () => {
 
     beforeEach(() => {
       // Mock slash command handler
+      // スラッシュコマンドのハンドラーをモックにする。
       mockHandleSlashCommand = vi.fn();
       mockedUseSlashCommandProcessor.mockReturnValue({
         handleSlashCommand: mockHandleSlashCommand,
@@ -4892,6 +4956,7 @@ describe('AppContainer State Management', () => {
       });
 
       // Mock request cancellation
+      // リクエストのキャンセルをモックにする。
       mockCancelOngoingRequest = vi.fn();
       mockedUseRunLoop.mockReturnValue({
         ...DEFAULT_RUN_LOOP_MOCK,
@@ -4899,6 +4964,7 @@ describe('AppContainer State Management', () => {
       });
 
       // Default empty text buffer
+      // 既定ではテキストバッファを空にする。
       mockedUseTextBuffer.mockReturnValue({
         text: '',
         setText: vi.fn(),
@@ -4958,6 +5024,7 @@ describe('AppContainer State Management', () => {
         expect(mockHandleSlashCommand).not.toHaveBeenCalled();
 
         // Advance timer past the reset threshold
+        // リセットのしきい値を過ぎるまでタイマーを進める。
         act(() => {
           vi.advanceTimersByTime(WARNING_PROMPT_DURATION_MS + 1);
         });
@@ -4992,7 +5059,7 @@ describe('AppContainer State Management', () => {
           text: 'some text',
           setText: vi.fn(),
           lines: ['some text'],
-          cursor: [0, 9], // At the end
+          cursor: [0, 9], // At the end（末尾にある。）
           handleInput: vi.fn().mockReturnValue(false),
         });
         await setupKeypressTest();
@@ -5000,10 +5067,13 @@ describe('AppContainer State Management', () => {
         pressKey('\x04'); // Ctrl+D
 
         // Should only be called once, so count is 1, not quitting yet.
+        // 呼び出しは一度だけなのでカウントは 1。
+        // まだ終了しない。
         expect(mockHandleSlashCommand).not.toHaveBeenCalled();
 
         pressKey('\x04'); // Ctrl+D
         // It should still not quit because buffer is non-empty.
+        // バッファが空ではないため、引き続き終了しない。
         expect(mockHandleSlashCommand).not.toHaveBeenCalled();
         unmount();
       });
@@ -5015,6 +5085,7 @@ describe('AppContainer State Management', () => {
         expect(mockHandleSlashCommand).not.toHaveBeenCalled();
 
         // Advance timer past the reset threshold
+        // リセットのしきい値を過ぎるまでタイマーを進める。
         act(() => {
           vi.advanceTimersByTime(WARNING_PROMPT_DURATION_MS + 1);
         });
@@ -5148,9 +5219,10 @@ describe('AppContainer State Management', () => {
       expect(capturedUIState.shortcutsHelpVisible).toBe(true);
 
       act(() => {
-        stdin.write('\x1b'); // Escape
+        stdin.write('\x1b'); // Escape （エスケープ）
       });
       // Allow ESC_TIMEOUT to fire so escape is dispatched
+      // ESC_TIMEOUT を満了させて Escape が通知されるようにする。
       act(() => {
         vi.advanceTimersByTime(100);
       });
@@ -5213,10 +5285,12 @@ describe('AppContainer State Management', () => {
   });
 
   // Agent dialog state coverage: see useAgentDialogs.test.tsx.
+  // エージェントのダイアログ状態のテストは useAgentDialogs.test.tsx を参照。
 
   describe('CoreEvents Integration', () => {
     // UserFeedback / Hook lifecycle event coverage: see useFeedbackEvents.test.tsx.
     // ModelChanged / QuotaChanged listener coverage: see useQuotaState.test.tsx.
+    // UserFeedback とフックのライフサイクルイベントのテストは useFeedbackEvents.test.tsx を、ModelChanged と QuotaChanged のリスナーのテストは useQuotaState.test.tsx を参照。
 
     it('provides activeHooks from useHookDisplayState', async () => {
       const mockHooks = [
@@ -5252,6 +5326,7 @@ describe('AppContainer State Management', () => {
 
       // StatusRow only forwards currentLoadingPhrase while this flag is set,
       // so both must change together for the wait text to render.
+      // StatusRow はこのフラグが有効なときだけ currentLoadingPhrase を転送するため、待機中の文言を描画するには両方を一緒に変える必要がある。
       expect(capturedUIState.isCommandProgressActive).toBe(true);
       expect(capturedUIState.currentLoadingPhrase).toBe(
         'Preparing project context…',
@@ -5759,6 +5834,7 @@ describe('AppContainer State Management', () => {
     let mockSetText: Mock;
 
     // Helper to extract arguments from the local orchestrator hook call
+    // ローカルのオーケストレーター用フックに渡した引数を取り出す補助関数。
     const extractUseRunLoopArgs = () => {
       const args = mockedUseRunLoop.mock.lastCall![0] as {
         onCancelSubmit: (shouldRestorePrompt?: boolean) => void;
@@ -5784,6 +5860,8 @@ describe('AppContainer State Management', () => {
       });
 
       // Should NOT modify buffer when cancelling - user is in control
+      // キャンセル時にバッファを変更しない。
+      // 入力内容はユーザーが管理する。
       expect(mockSetText).not.toHaveBeenCalled();
 
       unmount();
@@ -5791,6 +5869,8 @@ describe('AppContainer State Management', () => {
 
     it('preserves prompt text when cancelling streaming, even if same as last message (regression test for issue #13387)', async () => {
       // Mock buffer with text that user typed while streaming (same as last message)
+      // ストリーミング中にユーザーが入力したテキストをバッファのモックに入れる。
+      // 最後のメッセージと同じ内容を使う。
       const promptText = 'What is Python?';
       mockedUseTextBuffer.mockReturnValue({
         text: promptText,
@@ -5798,6 +5878,7 @@ describe('AppContainer State Management', () => {
       });
 
       // Mock input history with same message
+      // 入力履歴にも同じメッセージを設定する。
       mockedUseInputHistoryStore.mockReturnValue({
         inputHistory: [promptText],
         addInput: vi.fn(),
@@ -5810,10 +5891,13 @@ describe('AppContainer State Management', () => {
 
       act(() => {
         // Simulate Escape key cancelling streaming (shouldRestorePrompt=false)
+        // Escape キーでストリーミングを取り消す場合を模擬する（shouldRestorePrompt=false）。
         onCancelSubmit(false);
       });
 
       // Should NOT call setText - prompt should be preserved regardless of content
+      // setText を呼んではいけない。
+      // 内容にかかわらずプロンプトを保持する。
       expect(mockSetText).not.toHaveBeenCalled();
 
       unmount();
@@ -5859,6 +5943,7 @@ describe('AppContainer State Management', () => {
 
     it('restores the prompt when onCancelSubmit is called with shouldRestorePrompt=true (or undefined)', async () => {
       // Mock useInputHistoryStore to provide input history
+      // 入力履歴を提供する useInputHistoryStore をモックにする。
       mockedUseInputHistoryStore.mockReturnValue({
         inputHistory: ['previous message'],
         addInput: vi.fn(),
@@ -5882,6 +5967,7 @@ describe('AppContainer State Management', () => {
     it('input history is independent from conversation history (survives /clear)', async () => {
       // This test verifies that input history (used for up-arrow navigation) is maintained
       // separately from conversation history and survives /clear operations.
+      // 上矢印で遡るための入力履歴は会話履歴とは別に保持され、/clear を実行しても残ることを検証する。
       const mockAddInput = vi.fn();
       mockedUseInputHistoryStore.mockReturnValue({
         inputHistory: ['first prompt', 'second prompt'],
@@ -5892,10 +5978,12 @@ describe('AppContainer State Management', () => {
       const { rerender, unmount } = await act(async () => renderAppContainer());
 
       // Verify userMessages is populated from inputHistory
+      // inputHistory から userMessages に値が入ることを確認する。
       expect(capturedInputState.userMessages).toContain('first prompt');
       expect(capturedInputState.userMessages).toContain('second prompt');
 
       // Clear the conversation history (simulating /clear command)
+      // /clear コマンドを模擬して会話履歴を消去する。
       const mockClearItems = vi.fn();
       mockedUseHistory.mockReturnValue({
         history: [],
@@ -5907,11 +5995,14 @@ describe('AppContainer State Management', () => {
 
       await act(async () => {
         // Rerender to apply the new mock.
+        // 再描画して新しいモックを反映する。
         rerender(getAppContainer());
       });
 
       // Verify that userMessages still contains the input history
       // (it should not be affected by clearing conversation history)
+      // userMessages に引き続き入力履歴が含まれることを確認する。
+      // 会話履歴の消去は入力履歴に影響しない。
       expect(capturedInputState.userMessages).toContain('first prompt');
       expect(capturedInputState.userMessages).toContain('second prompt');
 
@@ -5949,17 +6040,21 @@ describe('AppContainer State Management', () => {
       expect(capturedUIActions).toBeTruthy();
 
       // Expand first
+      // まず展開する。
       act(() => capturedUIActions.setConstrainHeight(false));
       expect(capturedUIState.constrainHeight).toBe(false);
 
       // Reset mock stdout to clear any initial writes
+      // 標準出力のモックをリセットし、初期描画による書き込みを消去する。
       mocks.mockStdout.write.mockClear();
       (disableMouseEvents as import('vitest').Mock).mockClear();
 
       // Submit
+      // 送信する。
       await act(async () => capturedUIActions.handleFinalSubmit('test prompt'));
 
       // Should be reset
+      // リセットされることを確認する。
       expect(capturedUIState.constrainHeight).toBe(true);
       expect(mocks.mockStdout.write).not.toHaveBeenCalledWith(
         ansiEscapes.clearTerminal,
@@ -5981,19 +6076,24 @@ describe('AppContainer State Management', () => {
       expect(capturedUIActions).toBeTruthy();
 
       // Expand first
+      // まず展開する。
       act(() => capturedUIActions.setConstrainHeight(false));
       expect(capturedUIState.constrainHeight).toBe(false);
 
       // Reset mock stdout
+      // 標準出力のモックをリセットする。
       mocks.mockStdout.write.mockClear();
       (disableMouseEvents as import('vitest').Mock).mockClear();
 
       // Submit
+      // 送信する。
       await act(async () => capturedUIActions.handleFinalSubmit('test prompt'));
 
       // Should be reset
+      // リセットされることを確認する。
       expect(capturedUIState.constrainHeight).toBe(true);
       // Should NOT refresh static's clearTerminal in alternate buffer
+      // 代替画面バッファでは、static の clearTerminal による更新を行わない。
       expect(mocks.mockStdout.write).not.toHaveBeenCalledWith(
         ansiEscapes.clearTerminal,
       );
@@ -6170,22 +6270,26 @@ describe('AppContainer State Management', () => {
       await waitFor(() => expect(capturedOverflowActions).toBeTruthy());
 
       // Trigger overflow
+      // オーバーフローを発生させる。
       act(() => {
         capturedOverflowActions.addOverflowingId('test-id');
       });
 
       await waitFor(() => {
         // Should show hint because we are in Standard Mode (default settings) and have overflow
+        // 既定設定の標準モードでオーバーフローしているので、ヒントを表示する。
         expect(capturedUIState.showIsExpandableHint).toBe(true);
       });
 
       // Advance just before the timeout
+      // タイムアウトの直前まで時間を進める。
       act(() => {
         vi.advanceTimersByTime(EXPAND_HINT_DURATION_MS - 100);
       });
       expect(capturedUIState.showIsExpandableHint).toBe(true);
 
       // Advance to hit the timeout mark
+      // タイムアウトに達するまで時間を進める。
       act(() => {
         vi.advanceTimersByTime(100);
       });
@@ -6201,6 +6305,7 @@ describe('AppContainer State Management', () => {
       await waitFor(() => expect(capturedOverflowActions).toBeTruthy());
 
       // 1. Trigger first overflow
+      // ① 最初のオーバーフローを発生させる。
       act(() => {
         capturedOverflowActions.addOverflowingId('test-id-1');
       });
@@ -6210,18 +6315,23 @@ describe('AppContainer State Management', () => {
       });
 
       // 2. Advance half the duration
+      // ② 表示時間の半分だけ時間を進める。
       act(() => {
         vi.advanceTimersByTime(EXPAND_HINT_DURATION_MS / 2);
       });
       expect(capturedUIState.showIsExpandableHint).toBe(true);
 
       // 3. Trigger second overflow (this should reset the timer)
+      // ③ 二度目のオーバーフローを発生させる。
+      // これによりタイマーがリセットされる。
       act(() => {
         capturedOverflowActions.addOverflowingId('test-id-2');
       });
 
       // Advance by 1ms to allow the OverflowProvider's 0ms batching timeout to fire
       // and flush the state update to AppContainer, triggering the reset.
+      // 1 ミリ秒進め、OverflowProvider の一括更新用の 0 ミリ秒タイマーを発火させる。
+      // 状態の更新が AppContainer に伝わり、リセットされる。
       act(() => {
         vi.advanceTimersByTime(1);
       });
@@ -6232,13 +6342,17 @@ describe('AppContainer State Management', () => {
 
       // 4. Advance enough that the ORIGINAL timer would have expired
       // Subtracting 1ms since we advanced it above to flush the state.
+      // ④ 最初のタイマーなら満了していた時刻まで進める。
+      // 状態を反映するために先ほど進めた 1 ミリ秒分を引く。
       act(() => {
         vi.advanceTimersByTime(EXPAND_HINT_DURATION_MS / 2 + 100 - 1);
       });
       // The hint should STILL be visible because the timer reset at step 3
+      // 手順 3 でタイマーがリセットされたため、ヒントはまだ表示されている。
       expect(capturedUIState.showIsExpandableHint).toBe(true);
 
       // 5. Advance to the end of the NEW timer
+      // ⑤ 新しいタイマーが満了するまで時間を進める。
       act(() => {
         vi.advanceTimersByTime(EXPAND_HINT_DURATION_MS / 2 - 100);
       });
@@ -6337,11 +6451,13 @@ describe('AppContainer State Management', () => {
       await waitFor(() => expect(capturedOverflowActions).toBeTruthy());
 
       // Trigger overflow
+      // オーバーフローを発生させる。
       act(() => {
         capturedOverflowActions.addOverflowingId('test-id');
       });
 
       // Should NOW show hint because we are in Alternate Buffer Mode
+      // 今は代替画面バッファを使うモードなので、ヒントが表示される。
       await waitFor(() => {
         expect(capturedUIState.showIsExpandableHint).toBe(true);
       });
@@ -6624,6 +6740,10 @@ describe('AppContainer State Management', () => {
   // approval hook is gated on. A surface missing from the list does not fail
   // loudly: the hook claims the message, pins it, starts its expiry timer, and
   // the dialog is never drawn because something else owns the screen.
+  // canPrompt は !otherDialogsVisible に等しく、未処理のピア要求がなければ dialogsVisible も同じ値になる。
+  // ここではピア承認のフックの動作条件であるこのフラグを読む。
+  // 一覧から別の画面が漏れても、明らかなエラーにはならない。
+  // フックはメッセージを引き受けて固定し、有効期限のタイマーを始めるが、他の画面が表示を占めていてダイアログは一度も描画されない。
   describe('Screen ownership for peer approval prompts', () => {
     it('counts a tool awaiting confirmation as owning the screen', async () => {
       mockedUseRunLoop.mockReturnValue({

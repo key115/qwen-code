@@ -156,9 +156,11 @@ class ManagedRuntimeRetentionGuardTest {
             assertThat(guard.bindingReferenced(connection, binding("binding", 5))).isFalse();
             assertThat(guard.bindingReferenced(connection, binding("absent", 4))).isFalse();
             // No other operation kind retains a Runtime binding.
+            // これ以外の種別の操作は Runtime バインディングを保持しない。
             jdbc.update("UPDATE ma_operation SET operation_kind = 'WORKSPACE_OPERATOR_RECOVERY'");
             assertThat(guard.bindingReferenced(connection, binding("binding", 4))).isFalse();
             // The fence follows the recorded target revision, not the binding alone.
+            // フェンスはバインディングだけでなく、記録された対象リビジョンに従う。
             jdbc.update("UPDATE ma_operation SET operation_kind = 'WORKSPACE_RETIREMENT',"
                     + " target_revision = 5");
             assertThat(guard.bindingReferenced(connection, binding("binding", 4))).isFalse();
@@ -366,6 +368,10 @@ class ManagedRuntimeRetentionGuardTest {
      * contract's own schema, for a dialect test that must widen the column on
      * the same tables it seeds. Must run after {@link #setup()}, which migrates
      * the schema.
+     *
+     * 契約自身のスキーマで ma_session_record の識別子の定義を DB 方言ごとに変更する。
+     * データを用意するのと同じテーブルの列を広げる必要がある方言別テスト用で、スキーマを移行する
+     * setup() の後に実行する。
      */
     void configureSessionRecordIdentity(String ddl) {
         jdbc.execute(ddl);
@@ -377,6 +383,9 @@ class ManagedRuntimeRetentionGuardTest {
         // The raw session is part of the record unique key, so the
         // case-variant owner also needs a distinct record id to survive the
         // collation fold; the guard still faces folded session joins.
+        // 生のセッション識別子はレコードの一意キーの一部なので、大文字小文字だけ異なる所有者には別の
+        // レコード ID も必要である。こうすれば照合で行が同一視されて消えず、保護処理は引き続き大文字
+        // 小文字が同一視されるセッションの結合を扱う。
         projection("tenant", "HARNESS", "background_shell", "run-upper");
         new JdbcToolExecutionRepository(source)
                 .findOrCreate(
@@ -402,6 +411,8 @@ class ManagedRuntimeRetentionGuardTest {
         try (var connection = source.getConnection()) {
             // ma_session_record's composite key exceeds InnoDB's limit at 512,
             // so MySQL applies the collation at its declared VARCHAR(64).
+            // 長さ512では ma_session_record の複合キーが InnoDB の制限を超えるため、MySQL では宣言されて
+            // いる VARCHAR(64) のまま照合順序を適用する。
             String ddl =
                     connection.getMetaData().getDatabaseProductName().equals("H2")
                             ? "ALTER TABLE %s ALTER COLUMN %s VARCHAR_IGNORECASE(512)"

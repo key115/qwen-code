@@ -425,6 +425,16 @@ describe('acpModelUtils', () => {
       // the secret into the committable `.qwen/settings.json`. Enumerating
       // join characters does not converge: the slash case involves no folding
       // at all, and the brace case only differed by percent-encoding luck.
+      //
+      // 日本語
+      // username、password、search、hash を消しても `pathname` は変わらない。
+      // そのため、これら 4 項目がいずれも空でも、認証情報は
+      // `url.href` が返す文字列に残る。戻り値が定義されているだけで
+      // 公開できると判断する呼び出し元（ワークスペース設定の保存時に
+      // `shareableAuxSelector` が行う同一性チェックなど）は、その接尾部を残し、
+      // コミット可能な `.qwen/settings.json` に秘密情報を書き込んでしまう。
+      // 区切り文字の列挙では問題を解決できない。スラッシュの場合は変換が
+      // 一切不要で、波括弧の場合もたまたまパーセントエンコーディングの結果が違うだけ。
       expect(publicProviderBaseUrl(input)).toBeUndefined();
     });
 

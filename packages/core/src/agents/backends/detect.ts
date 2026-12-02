@@ -28,6 +28,13 @@ export interface DetectBackendResult {
  *    - other terminals: tmux external session mode when tmux is available
  *    - fallback to InProcessBackend
  *
+ *
+ * 日本語
+ * 適切な Backend を検出して作成します。
+ * 検出の優先順は次のとおりです。
+ * 1. ユーザーの明示的な指定（--display=in-process|tmux|iterm2）を優先します。
+ * 2. 自動検出の場合、tmux 内では TmuxBackend を使い、ほかの端末でも tmux を利用できれば外部セッションモードを使います。それ以外は InProcessBackend にフォールバックします。
+ * preference は任意の表示モード指定、runtimeContext はプロセス内実行にフォールバックするための実行時設定です。
  * @param preference - Optional display mode preference
  * @param runtimeContext - Runtime config for in-process fallback
  */
@@ -37,6 +44,10 @@ export async function detectBackend(
 ): Promise<DetectBackendResult> {
   // Currently only in-process mode is supported. Other backends (tmux,
   // iterm2) are kept in the codebase but not wired up as entry points.
+  //
+  // 日本語
+  // 現在対応しているのはプロセス内モードだけです。tmux や
+  // iTerm2 のバックエンドはコードベースに残していますが、選択可能な入口には接続していません。
   const warning =
     preference && preference !== DISPLAY_MODE.IN_PROCESS
       ? `Display mode "${preference}" is not currently supported. Using in-process mode instead.`
@@ -85,4 +96,16 @@ export async function detectBackend(
   //   warning:
   //     'tmux is not available. Using in-process mode (no split-pane terminal view).',
   // };
+  //
+  // 日本語
+  // ─── 無効化しているバックエンド（将来の利用に備えて保持） ───
+  // // 1. ユーザーが明示した表示モードの指定です。
+  //
+  //
+  //
+  // // 2. 表示モードを自動検出します。
+  //
+  // // iTerm2 を含むほかの端末では、tmux が利用可能なら外部セッションモードを使います。
+  //
+  // // フォールバック先は InProcessBackend です。
 }

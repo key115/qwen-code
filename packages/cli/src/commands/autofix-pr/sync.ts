@@ -17,6 +17,12 @@
 // put back what the author removed, and an unpushed attempt is dropped.
 // `--discard` returns the worktree to the PR head whatever it holds, to end
 // a round whose work was not pushed.
+// qwen autofix-pr sync は他の人がプッシュした PR の先端を取り込み、次のプッシュの起点として記録する。
+// 即座には更新されない refs/pull/<n>/head でなく、リースが保護する実際のプッシュ先ブランチから先端を読む。
+// 既知の先端に新しいコミットが積まれていれば作業ツリーを早送りし、周期の未プッシュのコミットがあればリベースせず先にマージする。
+// 既知の先端を含まないなら、作成者がリベース、強制プッシュ、巻き戻しなどで履歴を書き換えた。
+// 古い履歴で作業を続けて削除済みの内容を復活させないよう、新しい履歴に置き換え未プッシュの試行を破棄する。
+// --discard は未プッシュの周期を終了するため、作業ツリーの内容によらず PR の先端に戻す。
 
 import type { CommandModule } from 'yargs';
 import { execFileSync } from 'node:child_process';
@@ -58,20 +64,28 @@ export interface SyncOutcome {
   synced: boolean;
   headSha: string;
   /** Whether the PR head differs from the one the watch knew. */
+  // PR の先端が監視の把握していたものと異なるかどうか。
   moved: boolean;
   /** When not synced: what the worktree must do first. */
+  // 同期できていない場合に、作業ツリーで先に必要な操作。
   action?: 'merge';
   reason?: string;
   /** Unpushed commits dropped: the author rewrote the history they were
    * made on, or `--discard` asked for it. */
+  // 作成者が基になった履歴を書き換えたか --discard が指定されたため、破棄した未プッシュのコミット数。
   dropped?: number;
   /** `--discard` threw away uncommitted changes as well. */
+  // --discard が未コミットの変更も破棄したことを示す。
   discardedChanges?: true;
   /** Commits the worktree holds that the PR does not: a round's work not
    * pushed yet — or left behind by a round that never ended. */
+  // 作業ツリーにあって PR にないコミット。
+  // まだプッシュしていない周期の作業か、終了しなかった周期が置き去りにした作業。
   unpushed?: number;
   /** A background fix whose session ended before its round went on: its
    * marker is gone, and the round discards what the worktree holds. */
+  // 周期が続行する前にセッションが終了したバックグラウンド修正。
+  // マーカーを取り除き、周期が作業ツリーの内容を破棄する。
   abandonedFix?: { startedAt: string | null };
 }
 
@@ -79,6 +93,8 @@ export interface SyncOutcome {
  * `task` is the scheduled task that woke the round: a round starts with
  * `sync`, so one a replaced task's queued fire began goes no further.
  */
+// task はこの周期を起動した定期タスク。
+// 周期は sync から始まるため、登録し直す前のタスクの実行がキューに残っていてもここから先には進まない。
 export function runSync(
   prNumber: number,
   discard = false,
@@ -90,9 +106,13 @@ export function runSync(
     // Before anything moves: the attempt's agent may be working in the
     // worktree. Only the session that owns the watch removes a marker its
     // session left behind (Section 6.14): `syncLocked` checks it first.
+    // 何か動かす前に、作業ツリーで試行のエージェントがまだ作業中でないか確認する。
+    // セッションが放置したマーカーを消せるのは監視を所有するセッションだけなので、syncLocked はこれを最初に調べる（第6.14節）。
     assertNoFixInFlight(paths, prNumber);
     // Removed once the sync answered: one that fails keeps it for the
     // next, which then reports it.
+    // 同期結果を返してから取り除く。
+    // 失敗した場合は次回に残して、そのとき報告する。
     const outcome = syncLocked(paths, prNumber, discard, root, task);
     const abandonedFix = clearAbandonedFix(paths);
     return abandonedFix ? { ...outcome, abandonedFix } : outcome;
@@ -110,6 +130,8 @@ function syncLocked(
   assertWatching(state, task);
   // An in-place watch works in the checkout the state names, not the
   // worktree path the PR number alone derives.
+  // in-place の監視は状態に記録されたチェックアウトで作業する。
+  // PR 番号だけで導いた作業ツリーのパスは使わない。
   paths = statePaths(root, state);
   const worktree = paths.worktreePath;
   const inPlace = state.inPlace === true;
@@ -130,6 +152,7 @@ function syncLocked(
   } catch (err) {
     // Git refused to take the worktree back to the watch's branch: it
     // cannot be cleaned, as one still dirty after discarding is not.
+    // git が監視用のブランチに戻すのを拒否した場合は、変更を破棄してもまだ汚れが残る場合と同様に、作業ツリーを片付けられない。
     if (err instanceof SwitchBackRefused) {
       return {
         synced: false,
@@ -143,12 +166,16 @@ function syncLocked(
 
   const known = state.lastKnownHeadSha;
   // The state with the PR's base as GitHub names it now.
+  // GitHub が現在示している PR のベースを反映した状態。
   let current = state;
   // FETCH_HEAD is per worktree, so in the worktree mode this leaves the
   // user's checkout alone. An in-place watch IS the user's checkout, where
   // a concurrent fetch (an IDE's autofetch, another terminal) rewrites
   // FETCH_HEAD between the fetch and the read: fetch and read the watch's
   // private ref instead, as prepare does.
+  // FETCH_HEAD は作業ツリーごとにあるので、専用作業ツリー方式では利用者のチェックアウトに影響しない。
+  // in-place では作業場所自体が利用者のチェックアウトで、IDE や別端末のフェッチが取得と読み取りの間に FETCH_HEAD を書き換えることがある。
+  // prepare と同じく監視用の非公開参照に取得し、そこから読む。
   const fetchPrHead = (): string => {
     const live = liveDestination(state, prNumber);
     if (live.state !== 'OPEN') {
@@ -160,6 +187,8 @@ function syncLocked(
     current = withLiveBase(state, live, prNumber);
     // Submodules are fetched by `alignSubmodules`, as each one needs it: a
     // submodule commit that cannot be fetched must not fail the PR's own.
+    // サブモジュールは必要なものを alignSubmodules が取得する。
+    // 取得できないサブモジュールのコミットがあっても PR 自身のフェッチは失敗させない。
     networkGit([
       '-C',
       worktree,
@@ -183,6 +212,8 @@ function syncLocked(
     // Ending a round must not depend on the PR still having a branch: a
     // closed PR, a deleted branch or a lost connection leave the worktree
     // at the head the watch last knew.
+    // 周期を終えるのに PR のブランチがまだ存在することを必須としない。
+    // PR が閉じた、ブランチが消えた、接続が切れた場合は監視が最後に把握した先端に作業ツリーを戻す。
     try {
       prHead = fetchPrHead();
     } catch {
@@ -195,6 +226,8 @@ function syncLocked(
   // the user may have switched branches while they waited. Revalidate
   // immediately before reading HEAD and moving the checkout — advancing the
   // branch the user switched to is exactly the mid-round switch refusal.
+  // requireWorktree でのブランチ確認はネットワークへの問い合わせ前なので、その間に利用者が切り替えた可能性がある。
+  // 利用者の移動先のブランチを進めないよう、HEAD を読んでチェックアウトを動かす直前に再検証する。
   if (inPlace) {
     const nowBranch = gitOpt('-C', worktree, 'symbolic-ref', '-q', 'HEAD');
     if (nowBranch !== `refs/heads/${state.branch}`) {
@@ -208,6 +241,8 @@ function syncLocked(
   const moved = prHead !== known;
   // Commits of a round that are not on the PR: the worktree's own work.
   // Not the PR head's either: a round that merged it holds its commits.
+  // PR にはない、その周期の作業ツリー独自のコミット。
+  // 周期が PR の先端をマージしていればその先端のコミットも手元にあるため、これらは独自分から除く。
   const own = Number(
     gitOpt(
       '-C',
@@ -229,6 +264,8 @@ function syncLocked(
   if (discard) {
     // Whatever git can still read of it: a worktree it cannot read is
     // reset all the same, and judged again below.
+    // この時点で git が読める範囲を使う。
+    // 読めない作業ツリーもリセットした後に改めて判定する。
     discardedChanges = dirtyOrUnreadable(worktree);
     git(
       '-C',
@@ -241,6 +278,8 @@ function syncLocked(
     );
     // `-ff`: an untracked nested repository would survive one `-f`, and
     // keep the worktree from ever being clean again.
+    // -ff を使う。
+    // -f が1つだけでは未追跡の入れ子リポジトリが残り、作業ツリーを変更のない状態に戻せない。
     git('-C', worktree, 'clean', '-ffdq');
     alignSubmodules(worktree);
     if (own > 0) dropped = own;
@@ -257,8 +296,10 @@ function syncLocked(
     }
   } else if (!isAncestor(worktree, known, prHead)) {
     // The author rewrote the history the watch knew.
+    // 作成者が監視の知っていた履歴を書き換えた。
     if (inPlace) {
       // The user's branch is theirs to reconcile: no reset, ever.
+      // 利用者自身のブランチの履歴を調整するのは本人に任せ、リセットは行わない。
       return {
         synced: false,
         headSha: prHead,
@@ -297,6 +338,7 @@ function syncLocked(
     }
     // The checkout holds the watch's own files under .qwen/tmp: they are
     // not the user's work.
+    // チェックアウトの .qwen/tmp 下にある監視自身のファイルは利用者の作業に数えない。
     const dirty = inPlace
       ? (checkoutHoldsWork(worktree) ?? true)
       : hasUncommittedChanges(worktree);
@@ -321,6 +363,9 @@ function syncLocked(
       // overwrite them when the PR head starts tracking the same path.
       // --no-overwrite-ignore refuses instead, and the collision is the
       // user's to resolve — an in-place watch never destroys their files.
+      // 変更確認では無視対象のファイルを意図的に飛ばす。
+      // PR が同じパスの追跡を始めてもそれらをマージで上書きしないよう、--no-overwrite-ignore を使って拒否する。
+      // in-place の監視は利用者のファイルを消さず、衝突の解決は本人に委ねる。
       try {
         git(
           '-c',
@@ -371,6 +416,8 @@ function syncLocked(
     }
     // In the user's checkout a submodule holding work is left alone, and
     // one whose target commit would overwrite an ignored file is reported.
+    // 利用者のチェックアウトでは、未反映の作業を持つサブモジュールに手を加えない。
+    // 移動先のコミットが無視対象のファイルを上書きしかねない場合はそのサブモジュールを報告する。
     const collisions: string[] = [];
     alignSubmodules(worktree, inPlace, inPlace ? collisions : undefined);
     if (collisions.length > 0) {
@@ -388,6 +435,8 @@ function syncLocked(
     // merge moves the gitlinks, not the checked-out submodules. Nothing was
     // checked for uncommitted changes on this path, so a submodule holding
     // work of its own is left for the check below.
+    // 作業ツリーが PR の先端を含む場合、上位ツリーの gitlink が移動してもチェックアウト済みのサブモジュール自体は動かない。
+    // この経路では未コミット変更をまだ調べていないので、独自の作業を持つサブモジュールは後の確認に任せる。
     const collisions: string[] = [];
     alignSubmodules(worktree, true, inPlace ? collisions : undefined);
     if (collisions.length > 0) {
@@ -404,6 +453,7 @@ function syncLocked(
   }
   // A submodule the new head moved, which git could not check out, would
   // otherwise be committed back to its old commit by the next fix.
+  // 新しい先端が指定するサブモジュールのコミットを git がチェックアウトできなかった場合、その状態を放置すると次の修正で古いコミットへ戻す変更を誤ってコミットしてしまう。
   const stillDirty = inPlace
     ? (checkoutHoldsWork(worktree) ?? true)
     : dirtyOrUnreadable(worktree);
@@ -429,17 +479,21 @@ function syncLocked(
 }
 
 /** A submodule fetch gets less than the helper's own time. */
+// サブモジュールを1件フェッチする時間は、ヘルパー全体の制限時間より短くする。
 const SUBMODULE_FETCH_TIMEOUT_MS = 60_000;
 /** All the submodule fetches of one `sync` together. */
+// sync 1回ですべてのサブモジュールをフェッチする合計時間。
 const SUBMODULE_FETCH_BUDGET_MS = 180_000;
 
 interface Alignment {
   root: string;
   /** Leave a submodule that holds work a reset would lose. */
+  // リセットすると作業を失うサブモジュールはそのまま残す。
   keepWork: boolean;
   deadline: number;
   /** When present (an in-place watch), ignored-file collisions are
    * collected here and the submodule is left untouched instead of reset. */
+  // in-place の監視では、無視対象ファイルとの衝突をここに集め、そのサブモジュールをリセットせず残す。
   collisions?: string[];
 }
 
@@ -452,6 +506,11 @@ interface Alignment {
  * after the helper returned. A commit a submodule lacks is fetched from its
  * own remote, under the protocol policy git applies to submodules.
  */
+// チェックアウト済みのサブモジュールを、上位作業ツリーの先端が記録したコミットにそろえて片付ける。
+// 未展開のものまで処理すると参照先のない gitfile ができ、作業ツリーを読めなくなるため対象外。
+// foreach は一覧取得だけに使う。
+// そこで子プロセスを起動すると最上位の git が時間切れで終了した後もサブモジュールを変更し続けてしまう。
+// 不足するコミットは git のサブモジュール用プロトコルポリシーの下で、自身のリモートからフェッチする。
 function alignSubmodules(
   repository: string,
   keepWork = false,
@@ -476,9 +535,13 @@ function alignLevel(
 ): void {
   // One level at a time: a nested submodule's commit is the one its parent
   // records once the parent has moved, so it is listed only then.
+  // 1階層ずつ処理する。
+  // 入れ子のサブモジュールが使うコミットは親が移動した後の記録で決まるので、その時点で初めて列挙する。
   if (depth > 8) return;
   // NUL-terminated: a path the PR names may hold a newline, and read by
   // lines, what follows it would pass for another submodule.
+  // PR が指定するパスには改行を含められるため NUL で終端する。
+  // 行単位で読むと改行より後を別のサブモジュールと取り違える。
   const listed = gitOpt(
     '-C',
     repository,
@@ -501,6 +564,7 @@ function alignLevel(
       ownModules = realpathSync(resolve(repository, modules));
   } catch {
     // No submodule git directory here yet.
+    // ここにはサブモジュールの Git ディレクトリがまだない。
   }
   for (const record of listed.split('\0')) {
     const match = /^([0-9a-f]{40,64}) (.+)$/s.exec(record);
@@ -517,6 +581,8 @@ function alignLevel(
       // overwrite one the target commit tracks, at the same path or across
       // a file/directory transition. An unreadable listing is a refusal
       // too — never an assumption that there is nothing to lose.
+      // 変更確認では無視対象のファイルを敢えて数えないが、リセット先が同じパスを追跡していたりファイルとディレクトリが入れ替わったりすると上書きされる。
+      // パス一覧を読めない場合も拒否し、失われるものがないと推測しない。
       const collided = ignoredCollisions(dir, sha);
       const rel = relative(alignment.root, dir);
       if (collided === null) {
@@ -552,6 +618,8 @@ function alignLevel(
  * a `core.worktree` naming another tree — a reset would move that
  * repository's branch, or write to that tree.
  */
+// dir が作業ツリー内にチェックアウトされた独自のリポジトリを持つサブモジュールかを確かめる。
+// 通常のディレクトリで git -C を使うと親リポジトリを見つけるし、Git の参照や core.worktree が別の場所を指せばリセットが別のブランチやツリーを変更してしまう。
 function isOwnSubmodule(
   dir: string,
   root: string,
@@ -566,6 +634,7 @@ function isOwnSubmodule(
       return false;
     }
     // Where `git submodule` puts it, or embedded in the submodule itself.
+    // git submodule が配置する場所、またはサブモジュール自身に埋め込まれた場所。
     const realGitDir = realpathSync(gitDir);
     return (
       isWithinRoot(realGitDir, real) ||
@@ -578,6 +647,7 @@ function isOwnSubmodule(
 
 /** The refusal naming the submodules whose reset would overwrite an
  * ignored file of the user's, or whose path listings could not be read. */
+// リセットすると利用者の無視対象ファイルを上書きするか、パス一覧を読めなかったサブモジュールを名前付きで示す拒否理由。
 function submoduleCollisionReason(collisions: string[]): string {
   return `in-place sync refused to reset submodule(s): the PR head's tracked paths collide with ignored files in your checkout, or a path listing could not be read (${collisions.join('; ')}); resolve them, then sync again — an in-place watch never overwrites your files`;
 }
@@ -593,6 +663,11 @@ function submoduleCollisionReason(collisions: string[]): string {
  * listing cannot be read — the caller must then refuse the reset, not
  * assume there is nothing to lose.
  */
+// サブモジュールの無視対象のうち、移動先の追跡パスで上書きされるものを調べる。
+// 同一パスに加え、無視したディレクトリがファイルになる場合や、無視したファイルの下をディレクトリとして追跡する場合も含む。
+// 両方の一覧を NUL 区切りで読み、C 形式の引用で照合結果が変わらないようにする。
+// 比較にはサブモジュールの core.ignorecase を反映する。
+// どちらかの一覧を読めなければ null を返し、呼び出し側は失われるものがないと推測せずリセットを拒否する。
 function ignoredCollisions(dir: string, sha: string): string[] | null {
   const decode = (buf: Buffer): string | null => {
     try {
@@ -607,6 +682,9 @@ function ignoredCollisions(dir: string, sha: string): string[] | null {
     // gitRaw, not gitOpt: a large ignored dependency tree runs past the
     // 1 MiB default buffer, and a failed read must not read as "no ignored
     // files". A failure throws and refuses the reset below.
+    // gitOpt でなく gitRaw を使う。
+    // 無視した依存関係のディレクトリが大きいと既定の1 MiB のバッファーを超える。
+    // 読み取り失敗を「無視対象なし」とせず、例外にして後のリセットを拒否する。
     const ignoredDecoded = decode(
       gitRaw(
         '-C',
@@ -630,6 +708,8 @@ function ignoredCollisions(dir: string, sha: string): string[] | null {
   // Git's own view of the filesystem: core.ignorecase is set where
   // differently cased names identify the same path. Folding more than git
   // does (Unicode case) only over-refuses, which is the safe direction.
+  // git のファイルシステムの扱いに合わせ、名前の大文字・小文字を同じパスとみなす環境では core.ignorecase を使う。
+  // Unicode のケース変換で git より多くのものを同一視しても、余分に拒否する安全側の誤判定にとどまる。
   const ignoreCase =
     gitOpt('-C', dir, 'config', '--bool', 'core.ignorecase') === 'true';
   const norm = (p: string): string => (ignoreCase ? p.toLowerCase() : p);
@@ -638,6 +718,7 @@ function ignoredCollisions(dir: string, sha: string): string[] | null {
   for (const raw of ignoredRaw.split('\0')) {
     if (raw === '') continue;
     // An entirely ignored directory is listed with a trailing slash.
+    // ディレクトリ全体が無視対象なら、一覧に末尾のスラッシュが付く。
     const p = norm(raw.endsWith('/') ? raw.slice(0, -1) : raw);
     ignoredSet.add(p);
     const parts = p.split('/');
@@ -651,11 +732,13 @@ function ignoredCollisions(dir: string, sha: string): string[] | null {
     if (raw === '') continue;
     const t = norm(raw);
     // The target tracks an ignored path itself, or a path under it.
+    // 移動先が無視されたパス自体か、その下のパスを追跡している。
     if (ignoredSet.has(t) || ignoredAncestors.has(t)) {
       collisions.push(raw);
       continue;
     }
     // The target tracks a directory where an ignored file sits.
+    // 無視対象のファイルがある位置を、移動先ではディレクトリとして追跡する。
     const parts = t.split('/');
     for (let i = 1; i < parts.length; i++) {
       if (ignoredSet.has(parts.slice(0, i).join('/'))) {
@@ -671,6 +754,7 @@ function ignoredCollisions(dir: string, sha: string): string[] | null {
  * Whether a reset would lose work held in a submodule: uncommitted
  * changes, or commits the recorded one does not contain.
  */
+// リセットによりサブモジュールの未コミット変更や、記録したコミットに含まれない独自コミットを失うか調べる。
 function holdsWork(dir: string, sha: string): boolean {
   try {
     return hasUncommittedChanges(dir) || !isAncestor(dir, 'HEAD', sha);
@@ -680,6 +764,7 @@ function holdsWork(dir: string, sha: string): boolean {
 }
 
 /** A worktree git cannot read counts as not clean. */
+// git が状態を読み取れない作業ツリーはクリーンとしない。
 function dirtyOrUnreadable(worktree: string): boolean {
   try {
     return hasUncommittedChanges(worktree);
@@ -706,11 +791,13 @@ function fetchSubmoduleCommit(
         // As in `git submodule` itself: transports a submodule's URL may
         // use only with the user's own consent (`file://` among them) stay
         // refused.
+        // git submodule 自身と同じく、明示的な利用者の同意を要する通信方式（file:// など）のサブモジュール URL は拒否したままにする。
         env: { ...networkGitEnv(), GIT_PROTOCOL_FROM_USER: '0' },
       },
     );
   } catch {
     // Not fetched: the reset fails, and sync answers synced:false.
+    // フェッチできなかった場合はリセットが失敗し、sync は synced:false を返す。
   }
 }
 

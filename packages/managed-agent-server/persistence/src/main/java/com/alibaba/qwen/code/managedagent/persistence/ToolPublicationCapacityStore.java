@@ -10,7 +10,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 
 import java.util.Map;
 
-/** Checks publication capacity inside the caller's Session-root transaction. */
+/** Checks publication capacity inside the caller's Session-root transaction. （呼び出し元のセッションルートのトランザクション内で公開容量を確認する。） */
 final class ToolPublicationCapacityStore {
     private static final Logger LOG = LoggerFactory.getLogger(ToolPublicationStore.class);
     private final JdbcTemplate jdbc;
@@ -55,6 +55,11 @@ final class ToolPublicationCapacityStore {
         // and its output to be collected. A byte limit that used bytes
         // alone fill cannot clear while the batch waits, so it is a 409
         // whichever limit failed first; any other refusal is a 429.
+        // テナントまたはセッションの容量が一杯でも、要求の形式が不正なわけではない。専用のコードと、
+        // どの上限で拒否されたかを返す。キャプチャは完了、フェンシング、失効、または参照されるまで、
+        // 使用量より多くの領域を確保する。セッション退役後の出力回収まで戻らないのは使用済みバイトだけで
+        // ある。使用済みバイトだけでバイト上限に達しているときは、バッチが待機しても空きは生じないため、
+        // どの上限が先に引っ掛かったかによらず 409 とする。それ以外の拒否は 429 とする。
         boolean tenantFull = reserved > capacity.tenantBytes() - allocation;
         boolean sessionFull = sessionReserved > capacity.sessionBytes() - allocation;
         if (tenantFull || sessionFull) {
@@ -85,6 +90,9 @@ final class ToolPublicationCapacityStore {
     // details also say how many reservations of this size the Session could
     // ever hold at once, so the Harness can tell a batch that never fits
     // (#14518).
+    // Harness はメッセージだけをログに残すため、上限の名前をメッセージにも含める。詳細には、このサイズ
+    // の予約をセッションが同時に最大でいくつ保持できるかも記載し、待っても収まらないバッチを Harness
+    // が判別できるようにする（#14518）。
     private static ManagedAgentException reservationRefused(String limit, boolean retained, String tenant,
             String scope, long held, long used, long requested, long allowed, long admits) {
         LOG.warn("Tool publication reservation refused limit={} retained={} tenant={} scope={} held={}"
@@ -105,6 +113,10 @@ final class ToolPublicationCapacityStore {
     // pending finish can still give its terminal back, an open capture
     // gives back what it holds beyond its used bytes, and other Sessions
     // retire, so none of those comes off.
+    // すべての上限を考慮したときに、このサイズの予約をセッションが同時に保持できる最大数。
+    // 使用済みバイトはセッションが退役して出力が回収されるまで計上されるため、両方のバイト上限から
+    // 差し引く。保留中の完了処理は終端用の予約を返せる可能性があり、開いているキャプチャは使用済み
+    // バイトを超えて確保した分を返し、他のセッションはいずれ退役する。これらは差し引かない。
     private long admits(long retained, long allocation) {
         long bytes = Math.min(capacity.tenantBytes(), capacity.sessionBytes()) - retained;
         return Math.min(capacity.activeCaptures(), Math.max(0, bytes) / allocation);

@@ -25,6 +25,11 @@ import static org.assertj.core.api.Assertions.assertThat;
  * one upgrade, and concurrent issuers, each sweeping expired rows through the
  * expiry index, must never deadlock on its gap locks. H2 cannot reproduce
  * either race.
+ *
+ * コントロールプレーンの複数インスタンスが一つのデータベースを共有する状況で、端末チケットを実際
+ * の InnoDB 上で検証する。一つのチケットを複数インスタンスが同時に受け取っても、許可される
+ * アップグレードは一つだけである。複数の発行処理が期限のインデックスを使って期限切れ行を掃除して
+ * も、そのギャップロックでデッドロックしてはいけない。H2 ではどちらの競合も再現できない。
  */
 class TerminalTicketStoreMySqlIT {
     private static final int THREADS = 12;

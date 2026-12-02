@@ -42,6 +42,8 @@ describe('resolve', () => {
       // With ctrl+c as non-penetrating Global, it resolves to Global:app:interrupt
       // only when no higher-priority context has a ctrl+c binding.
       // Fullscreen has no ctrl+c binding, so Global's non-penetrating binding matches.
+      // ctrl+c が下位のコンテキストを貫通しない Global の割り当てになったため、それより優先度の高いコンテキストに割り当てがない場合だけ Global:app:interrupt に解決する。
+      // Fullscreen には ctrl+c の割り当てがなく、Global のこの割り当てが一致する。
       const result = resolve(
         makeKey({ name: 'c', ctrl: true }),
         activeSet('Global', 'Fullscreen'),
@@ -51,6 +53,7 @@ describe('resolve', () => {
       expect(result!.action).toBe('app:interrupt');
       expect(result!.context).toBe('Global');
       // Non-penetrating now — not checked in step 1
+      // 現在は貫通しない割り当てなので手順 1 では調べない。
       expect(result!.penetrated).toBe(false);
     });
 
@@ -58,6 +61,8 @@ describe('resolve', () => {
       // With ctrl+c moved to non-penetrating Global, Chat:edit:clear takes priority
       // because Chat (priority 10) is checked before Global non-penetrating (step 4).
       // This allows InputPrompt to clear the buffer + reset completion state.
+      // ctrl+c が貫通しない Global の割り当てになり、Chat（優先度 10）は非貫通の Global（手順 4）より先に調べるため、Chat:edit:clear が優先される。
+      // これにより InputPrompt でバッファを消去し、補完状態もリセットできる。
       const result = resolve(
         makeKey({ name: 'c', ctrl: true }),
         activeSet('Global', 'Chat', 'Dialog'),
@@ -173,6 +178,7 @@ describe('mergeBindingIndex', () => {
     const merged = mergeBindingIndex(userBindings);
     const chatBindings = merged.get('Chat')!;
     // The enter binding should now map to the override
+    // Enter の割り当ては上書きしたアクションに対応すること。
     const enterBinding = chatBindings.find((b) =>
       b.keyBinding.matches(makeKey({ name: 'enter' })),
     );

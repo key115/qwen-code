@@ -33,6 +33,9 @@ export const ContextUsageDisplay = ({
   // The core helpers read model limits from this session's Config, never a
   // process global. The two paths without a caller-resolved window also use it
   // as the window source; without that they would drop to the listed limit.
+  // コアの補助関数は、このセッションの Config からモデルの上限を読む。
+  // 呼び出し側でウィンドウサイズを求めていない2つの経路でも、同じ Config からウィンドウサイズを取得する。
+  // これがないと、モデル一覧に記載された上限に戻ってしまう。
   const config = useConfig();
   const listed = useModel(config, model);
   const resolvedContextWindow =

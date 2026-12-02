@@ -2,29 +2,51 @@
 //!
 //! All three platform crates depend on cursor-overlay, so this is the natural
 //! home for a pure-Rust crop + JPEG-encode helper.
+//!
+//! `zoom` ツールで共用する画像処理。
+//!
+//! 三つのプラットフォームのクレートはいずれも cursor-overlay に依存する
+//! ため、Rust だけで画像を切り抜いて JPEG に変換する共通処理をここに置く。
 
 use image::{imageops::FilterType, DynamicImage, GenericImageView};
 
 /// Result of a crop-and-encode operation; carries coordinate metadata so callers
 /// can translate zoom-image pixel coordinates back to full-window pixel coordinates.
+///
+/// 切り抜きとエンコードの結果。呼び出し元が拡大画像上のピクセル座標を
+/// ウィンドウ全体のピクセル座標に戻せるよう、座標のメタデータも含める。
 pub struct CropResult {
     pub jpeg_bytes: Vec<u8>,
     /// Output image width in pixels.
+    ///
+    /// 出力画像の幅（ピクセル）。
     pub out_w: u32,
     /// Output image height in pixels.
+    ///
+    /// 出力画像の高さ（ピクセル）。
     pub out_h: u32,
     /// X of the padded crop origin in full-window pixel space.
+    ///
+    /// 余白を含む切り抜きの原点を、ウィンドウ全体のピクセル座標で表した X 値。
     pub origin_x: f64,
     /// Y of the padded crop origin in full-window pixel space.
+    ///
+    /// 余白を含む切り抜きの原点を、ウィンドウ全体のピクセル座標で表した Y 値。
     pub origin_y: f64,
     /// Inverse of the resize scale: `cw / out_w`.
     /// Multiply a zoom-image X coordinate by this to get the full-window offset from origin.
     /// Equal to 1.0 when no downscale was applied.
+    ///
+    /// リサイズ倍率の逆数 `cw / out_w`。拡大画像の X 座標に
+    /// 掛けると、ウィンドウ全体の座標系での原点から
+    /// の移動量が得られる。縮小していなければ 1.0。
     pub scale_inv: f64,
 }
 
 impl CropResult {
     /// Convert a zoom-image coordinate `(px, py)` back to full-window pixel coordinates.
+    ///
+    /// 拡大画像の座標 `(px, py)` を、ウィンドウ全体のピクセル座標に戻す。
     pub fn zoom_to_window(&self, px: f64, py: f64) -> (f64, f64) {
         (
             self.origin_x + px * self.scale_inv,
@@ -35,6 +57,9 @@ impl CropResult {
 
 /// Decode a PNG, crop to the given region with 20% padding on all sides,
 /// optionally scale down to `max_width`, and re-encode as JPEG.
+///
+/// PNG をデコードし、各辺に 20% の余白を足して指定領域を切り抜く。
+/// 必要なら `max_width` まで縮小し、JPEG にエンコードし直す。
 pub fn crop_png_to_jpeg(
     png_bytes: &[u8],
     x1: f64,
@@ -47,10 +72,12 @@ pub fn crop_png_to_jpeg(
     let (img_w, img_h) = img.dimensions();
 
     // Region dimensions (at least 1px to avoid divide-by-zero).
+    // 領域の寸法。ゼロ除算を防ぐため、最小値は 1 px。
     let rw = (x2 - x1).max(1.0);
     let rh = (y2 - y1).max(1.0);
 
     // 20% outward padding on each side.
+    // 各辺の外側に 20% ずつ余白を付ける。
     let pad_x = rw * 0.20;
     let pad_y = rh * 0.20;
 
@@ -65,6 +92,7 @@ pub fn crop_png_to_jpeg(
     let cropped = img.crop_imm(cx1, cy1, cw, ch);
 
     // Scale down if the crop is wider than max_width.
+    // 切り抜いた領域が max_width より広ければ縮小する。
     let out: DynamicImage = if cw > max_width {
         let scale = max_width as f64 / cw as f64;
         let new_h = ((ch as f64) * scale).round().max(1.0) as u32;
@@ -75,8 +103,10 @@ pub fn crop_png_to_jpeg(
 
     let (out_w, out_h) = out.dimensions();
     let scale_inv = cw as f64 / out_w as f64; // 1.0 if no resize
+                                              // リサイズしない場合は 1.0。
 
     // Encode as JPEG.
+    // JPEG にエンコードする。
     let mut buf = Vec::new();
     out.write_to(
         &mut std::io::Cursor::new(&mut buf),

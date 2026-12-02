@@ -244,9 +244,17 @@ describe('subagent plan tool policy', () => {
       ],
       // prepareTools declares exactly the inline entries here; nothing is
       // inherited from the registry.
+      //
+      // 日本語
+      // prepareTools はここでインラインに指定した項目だけを宣言し、
+      // レジストリからは何も継承しません。
       ['an inline-only declaration set', { tools: [{ name: 'custom' }] }],
       // An explicit empty list is the documented deny-all contract, so it
       // inherits nothing — no tools at all, and no skill tool.
+      //
+      // 日本語
+      // 明示的な空のリストは、仕様上すべて拒否する指定です。
+      // レジストリから何も継承せず、Skill を含め使えるツールはありません。
       ['an empty list', { tools: [] }],
     ])('withholds skills for %s', (_label, toolConfig) => {
       expect(toolConfigAllowsSkill(toolConfig)).toBe(false);

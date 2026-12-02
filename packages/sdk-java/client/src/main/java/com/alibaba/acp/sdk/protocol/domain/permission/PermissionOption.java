@@ -8,6 +8,7 @@ public class PermissionOption extends Meta {
     private PermissionOptionKind kind;
 
     // Getters and setters
+    // ゲッターとセッター
     public String getOptionId() {
         return optionId;
     }

@@ -141,6 +141,9 @@ describe('Trusted Folders Loading', () => {
       expect(folders.isPathTrusted('/trustedparent/trustme')).toBe(true);
 
       // No explicit rule covers this file
+      //
+      // 日本語
+      // このファイルには明示的なルールが一致しない。
       expect(folders.isPathTrusted('/secret/bankaccounts.json')).toBe(false);
       expect(folders.isPathTrusted('/secret/mine/privatekey.pem')).toBe(false);
       expect(folders.isPathTrusted('/user/someotherfolder')).toBe(undefined);
@@ -232,6 +235,11 @@ describe('Trusted Folders Loading', () => {
       // noFollow:true mirrors the credential write sites' security
       // posture - a pre-placed symlink at the config path could leak
       // the trusted-folder list or leave the user's real config stale.
+      //
+      // 日本語
+      // noFollow:true は認証情報の書き込み時と同じ防御。
+      // 設定パスにあらかじめシンボリックリンクが置かれていると、
+      // 信頼フォルダー一覧が漏れたり、ユーザーの本来の設定が古いまま残ったりし得る。
       {
         encoding: 'utf-8',
         mode: 0o600,
@@ -487,15 +495,21 @@ describe('isWorkspaceTrusted', () => {
   afterEach(() => {
     vi.restoreAllMocks();
     // Clear the object
+    //
+    // 日本語
+    // オブジェクトの内容を消去する。
     Object.keys(mockRules).forEach((key) => delete mockRules[key]);
   });
 
   it('should throw a fatal error if the config is malformed', () => {
     mockCwd = '/home/user/projectA';
     // This mock needs to be specific to this test to override the one in beforeEach
+    //
+    // 日本語
+    // beforeEach のモックを上書きするため、このテスト専用のモックにする。
     vi.spyOn(fs, 'readFileSync').mockImplementation((p) => {
       if (p === getTrustedFoldersPath()) {
-        return '{"foo":'; // Incomplete JSONC document
+        return '{"foo":'; // Incomplete JSONC document（途中までしかない JSONC ドキュメント。）
       }
       return '{}';
     });
@@ -789,10 +803,17 @@ describe('getWorkspaceTrustStatus', () => {
     mockRules['/home/user/projectA'] = TrustLevel.TRUST_FOLDER;
 
     // Prime the module cache from disk, then snapshot the loaded config.
+    //
+    // 日本語
+    // ディスクからモジュールのキャッシュを初期化し、読み込んだ設定を記録する。
     const before = { ...loadTrustedFolders().user.config };
 
     // A read-only "preview" check with a tentative override config that adds a
     // folder not present on disk.
+    //
+    // 日本語
+    // ディスクにないフォルダーを追加する暫定設定を渡して、
+    // 読み取り専用のプレビューを確認する。
     const overrideConfig = {
       ...before,
       '/home/user/preview': TrustLevel.DO_NOT_TRUST,
@@ -801,6 +822,10 @@ describe('getWorkspaceTrustStatus', () => {
 
     // The cached config must be unchanged — the tentative preview must not leak
     // into subsequent reads.
+    //
+    // 日本語
+    // 暫定プレビューの設定が後の読み込みに漏れないよう、
+    // キャッシュ済み設定は変化してはいけない。
     expect(loadTrustedFolders().user.config).toEqual(before);
     expect(
       loadTrustedFolders().user.config['/home/user/preview'],
@@ -826,6 +851,9 @@ describe('isWorkspaceTrusted with IDE override', () => {
   it('should return true when ideTrust is true, ignoring config', () => {
     ideContextStore.set({ workspaceState: { isTrusted: true } });
     // Even if config says don't trust, ideTrust should win.
+    //
+    // 日本語
+    // 設定が不信頼としても、ideTrust が優先する。
     vi.spyOn(fs, 'readFileSync').mockReturnValue(
       JSON.stringify({ [process.cwd()]: TrustLevel.DO_NOT_TRUST }),
     );
@@ -838,6 +866,9 @@ describe('isWorkspaceTrusted with IDE override', () => {
   it('should return false when ideTrust is false, ignoring config', () => {
     ideContextStore.set({ workspaceState: { isTrusted: false } });
     // Even if config says trust, ideTrust should win.
+    //
+    // 日本語
+    // 設定が信頼するとしても、ideTrust が優先する。
     vi.spyOn(fs, 'readFileSync').mockReturnValue(
       JSON.stringify({ [process.cwd()]: TrustLevel.TRUST_FOLDER }),
     );
@@ -907,17 +938,29 @@ describe('Trusted Folders Caching', () => {
     const readSpy = vi.spyOn(fs, 'readFileSync');
 
     // First call should read the file
+    //
+    // 日本語
+    // 初回の呼び出しではファイルを読み込む。
     loadTrustedFolders();
     expect(readSpy).toHaveBeenCalledTimes(1);
 
     // Second call should use the cache
+    //
+    // 日本語
+    // 二回目の呼び出しではキャッシュを使う。
     loadTrustedFolders();
     expect(readSpy).toHaveBeenCalledTimes(1);
 
     // Resetting should clear the cache
+    //
+    // 日本語
+    // リセットでキャッシュが消える。
     resetTrustedFoldersForTesting();
 
     // Third call should read the file again
+    //
+    // 日本語
+    // 三回目の呼び出しではファイルを読み直す。
     loadTrustedFolders();
     expect(readSpy).toHaveBeenCalledTimes(2);
   });

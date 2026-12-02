@@ -1,4 +1,6 @@
 //! Shared MCP request dispatch and privacy-bounded observations.
+//!
+//! MCP 要求の振り分けと、プライバシー上の範囲を限定した観測の共通処理。
 
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
@@ -14,6 +16,13 @@ use crate::tool::ToolRegistry;
 /// `ToolRegistry` implementation remains for core-level tests and embedders.
 /// Keeping the protocol dependent on this small contract prevents transports
 /// from reaching through the SDK into its private platform registry.
+///
+/// MCP などのプロトコルアダプターが使うランタイムの契約。
+///
+/// 単体サーバーでは公開 Cua Driver SDK でこの契約を実装する。
+/// `ToolRegistry` による実装はコアのテストと組み込み用途向けに
+/// 残す。通信層の依存先をこの小さな契約に絞り、SDK の
+/// 非公開のプラットフォームレジストリに直接アクセスさせない。
 #[async_trait::async_trait]
 pub trait ToolProvider: Send + Sync {
     fn tools_list(&self) -> serde_json::Value;
@@ -46,6 +55,13 @@ impl ToolProvider for ToolRegistry {
 /// bodies, arbitrary MCP metadata, or raw errors. HTTP dispatch reuses the
 /// bounded tool timer directly; HTTP session-start telemetry remains deferred
 /// until the transport has explicit session semantics.
+///
+/// 標準入出力の MCP 通信から、プライバシー上の範囲を限定した観測情報を受け取る。
+///
+/// ツール引数、テキスト・画像の内容、応答本文、任意の MCP メタデータ、
+/// 生のエラーは観測側に渡さない。HTTP のディスパッチでは、収集項目を
+/// 限定したツール計時処理を直接共用する。HTTP のセッション開始テレメトリは、
+/// 通信層でセッションの意味を明示できるようになるまで保留する。
 pub trait StdioObserver: Send + Sync + 'static {
     fn on_session_started(&self, metadata: InitializeMetadata);
     fn on_tool_completed(&self, outcome: ToolCompletionObservation);
@@ -55,11 +71,16 @@ static STDIO_OBSERVER: OnceLock<Arc<dyn StdioObserver>> = OnceLock::new();
 
 /// Register the process-wide stdio observer. Registration is intentionally
 /// one-shot so a second subsystem cannot replace the privacy policy at runtime.
+///
+/// プロセス全体で使う標準入出力の観測処理を登録する。実行中に別の
+/// サブシステムがプライバシーポリシーを差し替えないよう、登録は一度限りとする。
 pub fn set_stdio_observer(observer: Arc<dyn StdioObserver>) -> bool {
     STDIO_OBSERVER.set(observer).is_ok()
 }
 
 /// Coarse duration buckets used by tool-completion observations.
+///
+/// ツール完了時の観測で使う、おおまかな時間区分。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DurationBucket {
     Under10Ms,
@@ -84,6 +105,8 @@ impl DurationBucket {
 }
 
 /// Content shape only. No content bytes or strings cross the observer seam.
+///
+/// コンテンツの構成だけを表す。コンテンツのバイト列や文字列は観測側へ渡さない。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputType {
     Empty,
@@ -107,6 +130,9 @@ impl OutputType {
 
 /// Coarse serialized-result size buckets. The serialized value is measured in
 /// place and immediately discarded; only this enum reaches the observer.
+///
+/// シリアライズした結果のおおまかなサイズ区分。値はその場で
+/// 測定して直ちに破棄し、観測側にはこの列挙値だけを渡す。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputSizeBucket {
     Empty,
@@ -132,6 +158,9 @@ impl OutputSizeBucket {
 
 /// Fixed tool failure classes. Arbitrary error messages are never inspected or
 /// forwarded.
+///
+/// ツールの失敗を表す固定の区分。任意の
+/// エラーメッセージの内容を調べたり転送したりはしない。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolErrorClass {
     None,
@@ -162,6 +191,12 @@ impl ToolErrorClass {
 /// This vocabulary deliberately mirrors only reviewed, content-free browser
 /// refusal codes. Unknown future wire values become [`Self::Other`] until they
 /// are explicitly adopted here; refusal messages and details are never read.
+///
+/// テレメトリの観測側に渡すことを許可した、構造化された拒否理由の固定コード。
+///
+/// ブラウザーの拒否コードのうち、レビュー済みでコンテンツを含まないもの
+/// だけを採用する。将来追加された未知の通信値は、ここで明示的に
+/// 扱うまで [`Self::Other`] とする。拒否メッセージや詳細は読み取らない。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolRefusalCode {
     None,
@@ -260,15 +295,24 @@ impl From<crate::browser::refusal::BrowserRefusalCode> for ToolRefusalCode {
 }
 
 /// Privacy-bounded completion record for a known tool call on any transport.
+///
+/// 通信方式によらず、既知のツール呼び出しの完了について、プライバシー上の範囲を限定して記録する。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolCompletionObservation {
     /// Still self-reported input at this layer. The telemetry consumer must map
     /// this through the registry allowlist and use an `unknown` fallback.
+    ///
+    /// この層ではまだ自己申告の入力。テレメトリの利用側でレジストリの
+    /// 許可リストに照らして対応付け、該当しなければ `unknown` とする。
     pub tool_name: String,
     pub operation: ToolOperation,
     /// Whether the fixed tool/operation category can change computer state.
     /// This is derived before argument content is discarded; no argument
     /// value is retained in the observation.
+    ///
+    /// 固定されたツール・操作の区分がコンピューターの
+    /// 状態を変更し得るかどうか。引数の内容を捨てる前に
+    /// 判定し、観測結果には引数の値を保持しない。
     pub computer_action: bool,
     pub success: bool,
     pub error_class: ToolErrorClass,
@@ -281,6 +325,10 @@ pub struct ToolCompletionObservation {
 /// Closed sub-operation vocabulary for compound tools. This enum is derived
 /// at the dispatch boundary and cannot retain selectors, scripts, typed text,
 /// or any other argument content.
+///
+/// 複合ツールに属する個別操作を表す固定の列挙値。
+/// ディスパッチ境界で決定するため、セレクター、
+/// スクリプト、入力テキストなどの引数の内容を保持できない。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolOperation {
     NotApplicable,
@@ -452,6 +500,12 @@ pub fn tool_operation(tool_name: &str, args: Option<&serde_json::Value>) -> Tool
 /// Keeping this at the dispatch boundary gives session aggregates and
 /// per-call telemetry one definition without retaining selectors, text, URLs,
 /// or any other tool argument.
+///
+/// ツールと、すでに範囲を限定したその操作がコンピューターへの操作に当たるかを判定する。
+///
+/// ディスパッチ境界で判定することで、セッション集計と
+/// 呼び出しごとのテレメトリが同じ定義を使え、セレクター、
+/// テキスト、URL などのツール引数を保持せずに済む。
 pub fn is_computer_action(tool_name: &str, operation: ToolOperation) -> bool {
     if tool_name == "page" {
         return matches!(
@@ -494,6 +548,9 @@ pub fn is_computer_action(tool_name: &str, operation: ToolOperation) -> bool {
 
 /// Which daemon transport path produced a response. This only affects the
 /// classification of JSON-RPC internal errors and is not emitted directly.
+///
+/// 応答を返したデーモンの通信経路。JSON-RPC の
+/// 内部エラーの分類にだけ使い、この値自体は送信しない。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StdioExecutionPath {
     DirectDaemon,
@@ -502,6 +559,9 @@ pub enum StdioExecutionPath {
 
 /// Start-state for one tool call. Public so direct daemon and daemon-proxy
 /// transports use exactly the same privacy and bucketing logic.
+///
+/// 一つのツール呼び出しの開始時の状態。デーモンへの直接接続とプロキシ経由の
+/// 接続で、プライバシー保護と区分の処理を共用できるよう公開する。
 pub struct ToolObservationTimer {
     tool_name: String,
     operation: ToolOperation,
@@ -550,11 +610,15 @@ impl ToolObservationTimer {
 }
 
 /// Notify the registered observer about a proxy-path initialize request.
+///
+/// プロキシ経由の初期化要求を登録済みの観測側に通知する。
 pub fn observe_proxy_session_started(metadata: InitializeMetadata) {
     notify_session_started(metadata);
 }
 
 /// Notify the registered observer about a proxy-path tool result.
+///
+/// プロキシ経由のツール結果を登録済みの観測側に通知する。
 pub fn observe_proxy_tool_completed(outcome: ToolCompletionObservation) {
     notify_tool_completed(outcome);
 }
@@ -562,6 +626,10 @@ pub fn observe_proxy_tool_completed(outcome: ToolCompletionObservation) {
 /// Build a completion timer from a `tools/call` request while extracting only
 /// the declared tool name and validity/allowlist booleans. Tool arguments are
 /// neither cloned nor retained.
+///
+/// `tools/call` 要求から完了時の計時に必要な状態を作る。
+/// 取得するのは宣言済みのツール名、有効性と許可リストの
+/// 該当有無を表す真偽値だけで、ツール引数の複製も保持もしない。
 pub fn tool_observation_timer(
     req: &Request,
     is_known_tool: impl FnOnce(&str) -> bool,
@@ -602,6 +670,10 @@ pub fn tool_observation_timer(
 /// Build a private aggregate-session context from a valid, known tool call.
 /// Only the public `session` argument is considered; reserved fallback keys
 /// and all other arguments remain outside the observer seam.
+///
+/// 有効な既知のツール呼び出しから、セッション集計用の
+/// 非公開コンテキストを作る。対象は公開引数 `session` だけ
+/// であり、予約済みの代替キーや他の引数を観測側に渡さない。
 pub fn session_tool_context(
     req: &Request,
     is_known_tool: impl Fn(&str) -> bool,
@@ -751,6 +823,10 @@ fn structured_refusal_code(tool_name: &str, result: Option<&serde_json::Value>) 
     // structured contract. The original bounded text is preserved at the MCP
     // boundary, so recover only the closed wire code from its stable prefix;
     // refusal prose and details never cross the observer seam.
+    // ActionResult の限られた構造化契約には、意図的に拒否の
+    // 詳細を含めない。MCP 境界には元の長さ制限付きテキストが
+    // 残るため、安定した接頭辞から定義済みの通信コードだけ
+    // を復元する。拒否の文面や詳細は観測側へ渡さない。
     let wire_code = result
         .and_then(|value| value.get("content"))
         .and_then(serde_json::Value::as_array)
@@ -847,6 +923,11 @@ fn size_bucket(size: usize) -> OutputSizeBucket {
 /// tools/list / tools/call). Shared by the stdio loop above and the
 /// daemon's HTTP transport (`cua-driver`'s `mcp_http`) so both speak the
 /// exact same MCP semantics.
+///
+/// MCP の JSON-RPC 要求（initialize / tools/list / tools/call）を
+/// レジストリに振り分ける。上の標準入出力ループと
+/// デーモンの HTTP 通信（`cua-driver` の `mcp_http`）で
+/// 共用し、どちらでも MCP の挙動を揃える。
 pub async fn handle_request(
     req: Request,
     id: serde_json::Value,
@@ -864,6 +945,16 @@ pub async fn handle_request(
 /// request. The inner boundary sanitizes caller claims first and then stamps
 /// this trusted owner onto both implicit and explicitly named lifecycle
 /// sessions.
+///
+/// MCP クライアントの自己申告ではなく、ローカルアダプターが
+/// 確認した通信の識別情報で MCP 要求を一つ振り分ける。
+///
+/// 上の一般公開の入口は、信頼できない要求からすべての
+/// 予約引数を除く。直接の標準入出力と認証済み HTTP は
+/// それぞれ通信リースを所有し、アダプターは要求を解析し
+/// てからここにリースを渡す。内側の境界では呼び出し元が
+/// 申告した値を先に整え、暗黙のセッションにも、名前を
+/// 明示したセッションにも、信頼済みの所有者を設定する。
 pub async fn handle_request_with_transport_session(
     req: Request,
     id: serde_json::Value,

@@ -38,6 +38,8 @@ vi.mock('@qwen-code/core', async () => {
 });
 
 /** Pretend only these editors are installed. `raw` covers vi/nano, which have no EditorType. */
+// 指定したエディターだけがインストール済みであると仮定する。
+// 対応する EditorType がない vi と nano は raw で扱う。
 function installed(editors: EditorType[] = [], raw: string[] = []) {
   const set = new Set<string>(editors);
   const rawSet = new Set(raw);
@@ -98,6 +100,7 @@ describe('resolveExternalEditor', () => {
 
     it('falls through when the preferred editor is not installed', () => {
       // zed configured but absent; code is what is actually on the machine.
+      // 設定された zed は存在せず、このマシンに実際に入っているのは code。
       installed(['vscode']);
       expect(resolveExternalEditor('zed')).toMatchObject({
         executable: 'code',
@@ -116,6 +119,8 @@ describe('resolveExternalEditor', () => {
     it('does not mistake a path containing "code" for a GUI editor', () => {
       // The substring-matching bug: /home/me/code/bin/nvim contains "code",
       // gets --wait, and exits immediately.
+      // 部分文字列で照合していた不具合。
+      // /home/me/code/bin/nvim に「code」が含まれるため --wait が渡され、すぐに終了していた。
       process.env['EDITOR'] = '/home/me/code/bin/nvim';
       expect(resolveExternalEditor()).toEqual({
         executable: '/home/me/code/bin/nvim',
@@ -127,6 +132,8 @@ describe('resolveExternalEditor', () => {
 
     it('does not pass -i NONE to a nano living under a "vi" directory', () => {
       // nano's -i is autoindent and NONE would become a second file to open.
+      // nano の -i は自動インデントを指定する。
+      // NONE は、新たに開く 2 番目のファイルとして扱われてしまう。
       process.env['EDITOR'] = '/home/vi/bin/nano';
       expect(resolveExternalEditor()).toEqual({
         executable: '/home/vi/bin/nano',
@@ -159,6 +166,8 @@ describe('resolveExternalEditor', () => {
     it('does not inject --wait into editors that do not support it', () => {
       // notepad/gedit are GUI apps but reject --wait, which would turn a launch
       // into an instant non-zero exit — the same failure this issue is about.
+      // notepad と gedit は GUI アプリだが --wait は受け付けない。
+      // 渡すと起動直後に非ゼロのコードで終了し、この問題と同じ失敗が起きる。
       for (const name of ['notepad', 'notepad++', 'gedit']) {
         process.env['EDITOR'] = name;
         expect(resolveExternalEditor()).toMatchObject({ args: [] });
@@ -184,6 +193,7 @@ describe('resolveExternalEditor', () => {
     it('prefers the host IDE reported by the askpass path over VS Code', () => {
       // Cursor's integrated terminal: TERM_PROGRAM is 'vscode' and
       // CURSOR_TRACE_ID is unset, so only the askpass path identifies it.
+      // Cursor の統合端末では TERM_PROGRAM が 'vscode' で CURSOR_TRACE_ID は未設定になるため、askpass のパスだけが識別の手掛かりになる。
       process.env['VSCODE_GIT_ASKPASS_NODE'] =
         '/Applications/Cursor.app/Contents/Frameworks/Cursor Helper.app/Contents/MacOS/Cursor Helper';
       installed(['vscode','cursor','vim']);
@@ -207,6 +217,8 @@ describe('resolveExternalEditor', () => {
     it('picks a GUI editor over vim when both are installed', () => {
       // The bug: falling back to vi forces the terminal handoff, which is the
       // path that breaks. A GUI editor needs no handoff at all.
+      // vi に切り替えると、不具合のある端末の引き渡し経路を強制してしまう。
+      // GUI エディターには端末を引き渡す必要がない。
       installed(['vscode','vim']);
       expect(resolveExternalEditor()).toMatchObject({
         executable: 'code',
@@ -228,6 +240,8 @@ describe('resolveExternalEditor', () => {
       // editorCommands.vim only lists 'vim', so the EditorType probe misses a
       // minimal SSH target that ships vi. Without this tail it reports "no
       // editor available" while a usable one sits on PATH.
+      // editorCommands.vim には 'vim' しかなく、EditorType の検出では vi だけが入った最小限の SSH 環境を見落とす。
+      // 末尾の照合がなければ、PATH 上に使えるエディターがあっても「no editor available」と報告する。
       installed([], ['vi']);
       expect(resolveExternalEditor()).toEqual({
         executable: 'vi',
@@ -272,6 +286,7 @@ describe('resolveExternalEditor', () => {
 });
 
 /** A stand-in for a spawned editor whose lifecycle the test drives. */
+// テストから起動・終了を制御できる、起動済みエディターの代替実装。
 function fakeChild() {
   const handlers = new Map<string, (arg: never) => void>();
   return {
@@ -303,6 +318,7 @@ describe('relaunchActiveExternalEditor', () => {
   });
 
   /** Starts a GUI session and hands back the control to end it. */
+  // GUI セッションを開始し、それを終了するための手段を返す。
   function startGuiSession() {
     const editor = fakeChild();
     spawnMock.mockReturnValueOnce(
@@ -310,6 +326,7 @@ describe('relaunchActiveExternalEditor', () => {
     );
     // Synchronous up to its internal await, so the session slot is populated
     // and the editor spawned by the time this returns.
+    // 内部の await に到達するまでは同期的に動くため、呼び出しから戻る時点でセッションの枠には値が入り、エディターも起動している。
     const finished = openFileInEditor('/tmp/buffer.md', null, undefined, 'cursor');
     return { editor, finished };
   }
@@ -337,6 +354,9 @@ describe('relaunchActiveExternalEditor', () => {
     // The gate unlocks on ANY Closed event. A relaunch that emitted its own
     // pair would release it while the first editor is still on screen, which
     // is the echo bug the gate exists to prevent.
+    // Closed イベントはどれを受け取っても入力ロックを解除する。
+    // 再起動時にも独立した開始・終了のイベントを発行すると、最初のエディターが画面に残ったままロックが外れ、入力が重複して現れる。
+    // ロックはこの不具合を防ぐためにある。
     const { editor, finished } = startGuiSession();
     const emitSpy = vi.spyOn(coreEvents, 'emit');
     spawnMock.mockReturnValueOnce(
@@ -370,6 +390,8 @@ describe('relaunchActiveExternalEditor', () => {
   it('surfaces a failed relaunch once, without rejecting', async () => {
     // Nothing awaits this call — it runs inside the keypress pipeline — so a
     // launch failure has to be reported, never thrown.
+    // この呼び出しはキー入力の処理内で実行され、完了を待つ処理がない。
+    // 起動失敗は例外を投げずに報告する必要がある。
     const feedbackSpy = vi
       .spyOn(coreEvents, 'emitFeedback')
       .mockImplementation(() => {});
@@ -396,6 +418,8 @@ describe('relaunchActiveExternalEditor', () => {
   it('only logs when the reopened window exits non-zero', async () => {
     // That just means this extra window was dismissed; the session's own child
     // is what reports real failures.
+    // 単に追加のウィンドウが閉じられたことを示す。
+    // 実際の失敗を報告するのはセッション自身の子プロセス。
     const feedbackSpy = vi
       .spyOn(coreEvents, 'emitFeedback')
       .mockImplementation(() => {});
@@ -419,6 +443,9 @@ describe('relaunchActiveExternalEditor', () => {
     // re-throws listener exceptions — an uncaught crash in exactly the state
     // this feature exists to make survivable. spawn throws synchronously on a
     // malformed executable, which $EDITOR can supply.
+    // この処理は internal_eventEmitter.emit('input', ...) の内側で実行され、リスナーの例外は再送出される。
+    // 例外を捕捉しないと、まさにこの機能が継続できるようにした状態で異常終了してしまう。
+    // $EDITOR に不正な実行ファイルが指定された場合、spawn は同期的に例外を投げる。
     const { editor, finished } = startGuiSession();
     spawnMock.mockImplementationOnce(() => {
       throw new TypeError('ERR_INVALID_ARG_TYPE');
@@ -432,6 +459,7 @@ describe('relaunchActiveExternalEditor', () => {
 
   it('records no session for a terminal editor, so there is nothing to reopen', async () => {
     // The terminal path suspends stdin outright; no key can reach the gate.
+    // 端末エディターの経路では標準入力を完全に一時停止するため、入力制限の判定までキーが届かない。
     await openFileInEditor('/tmp/buffer.md', null, undefined, 'vim');
     spawnMock.mockClear();
 

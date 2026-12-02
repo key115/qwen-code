@@ -19,13 +19,17 @@ import type { Color } from './styles.js';
 import { isUnicodeSupported } from '../ui/utils/terminalUtils.js';
 
 export type BorderTextOptions = {
-  content: string; // Pre-rendered string with ANSI color codes
+  content: string; // Pre-rendered string with ANSI color codes（ANSI カラーコードを含む描画済みの文字列。）
   position: 'top' | 'bottom';
   align: 'start' | 'end' | 'center';
-  offset?: number; // Only used with 'start' or 'end' alignment. Number of characters from the edge.
+  offset?: number; // Only used with 'start' or 'end' alignment. Number of characters from the edge.（start または end の配置でだけ使う、端からの文字数。）
   /** Spaces added on each side of `content`. Default 0. */
+  // content の両側に加える空白数。
+  // 既定は 0。
   padding?: number;
   /** Color for the text; when set, the border's dim flag applies to it too. */
+  // テキストの色。
+  // 指定した場合は、枠線の淡色フラグもテキストに適用される。
   color?: Color;
 };
 
@@ -34,6 +38,8 @@ export type BorderTextOptions = {
  * The dashed style uses Unicode box-drawing characters when supported,
  * and falls back to basic ASCII on legacy terminals (e.g. Windows CMD).
  */
+// cli-boxes にない独自の枠線スタイル。
+// 破線には対応端末で Unicode の罫線文字を使い、従来の Windows CMD などでは基本的な ASCII に置き換える。
 const DASHED_UNICODE = {
   top: '╌',
   left: '╎',
@@ -78,6 +84,7 @@ function embedTextInBorder(
   const borderLength = borderLine.length;
   const pad = ' '.repeat(Math.max(0, padding));
   // Keep at least one border cell visible on each side of the text.
+  // テキストの両側に少なくとも 1 セルずつ枠線を残す。
   const budget = borderLength - 2 - pad.length * 2;
   if (budget < 1) {
     return [borderLine, '', ''];
@@ -90,13 +97,15 @@ function embedTextInBorder(
   if (align === 'center') {
     position = Math.floor((borderLength - textLength) / 2);
   } else if (align === 'start') {
-    position = offset + 1; // +1 to account for corner character
+    position = offset + 1; // +1 to account for corner character（角の文字の分を 1 加える。）
   } else {
     // align === 'end'
-    position = borderLength - textLength - offset - 1; // -1 for corner character
+    // 末端にそろえる場合。
+    position = borderLength - textLength - offset - 1; // -1 for corner character（角の文字の分を 1 引く。）
   }
 
   // Ensure position is valid
+  // 位置が有効であることを確かめる。
   position = Math.max(1, Math.min(position, borderLength - textLength - 1));
 
   const before = borderLine.substring(0, 1) + borderChar.repeat(position - 1);
@@ -156,6 +165,7 @@ const renderBorder = (
     const height = Math.floor(node.yogaNode!.getComputedHeight());
 
     // Yoga can produce non-finite dimensions during certain layout passes.
+    // Yoga のレイアウト計算中に、寸法が有限の値にならないことがある。
     if (
       !Number.isFinite(width) ||
       !Number.isFinite(height) ||
@@ -208,6 +218,7 @@ const renderBorder = (
       : '';
 
     // Handle text in top border
+    // 上枠に置くテキストを処理する。
     let topBorder: string | undefined;
     if (showTopBorder && node.style.borderText?.position === 'top') {
       topBorder = renderBorderLineWithText(
@@ -260,6 +271,7 @@ const renderBorder = (
       : '';
 
     // Handle text in bottom border
+    // 下枠に置くテキストを処理する。
     let bottomBorder: string | undefined;
     if (showBottomBorder && node.style.borderText?.position === 'bottom') {
       bottomBorder = renderBorderLineWithText(

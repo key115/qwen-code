@@ -24,6 +24,9 @@ import { SETTINGS_VERSION, SETTINGS_VERSION_KEY } from './settings.js';
 export const server = setupServer();
 
 // TODO(richieforeman): Consider moving this to test setup globally.
+//
+// 日本語
+// TODO(richieforeman): 全テスト共通のセットアップに移すことを検討する。
 beforeAll(() => {
   server.listen({});
 });
@@ -45,6 +48,9 @@ const TEST_CONTENT_GENERATOR_CONFIG: ContentGeneratorConfig = {
 };
 
 // Mock file discovery service and tool registry
+//
+// 日本語
+// ファイル探索サービスとツールレジストリをモックする。
 vi.mock('@qwen-code/qwen-code-core', async () => {
   const actual = await vi.importActual('@qwen-code/qwen-code-core');
   return {
@@ -200,6 +206,9 @@ describe('Configuration Integration Tests', () => {
       const config = new Config(configParams);
 
       // Specified settings should be applied
+      //
+      // 日本語
+      // 指定した設定値が適用されるはず。
       expect(config.getFileFilteringRespectGitIgnore()).toBe(false);
     });
 
@@ -215,6 +224,9 @@ describe('Configuration Integration Tests', () => {
       const config = new Config(configParams);
 
       // All settings should use defaults
+      //
+      // 日本語
+      // すべての設定が既定値を使うはず。
       expect(config.getFileFilteringRespectGitIgnore()).toBe(true);
     });
 
@@ -226,11 +238,17 @@ describe('Configuration Integration Tests', () => {
         targetDir: tempDir,
         debugMode: false,
         // Missing fileFiltering configuration
+        //
+        // 日本語
+        // fileFiltering の設定がない場合。
       };
 
       const config = new Config(configParams);
 
       // All git-aware settings should use defaults
+      //
+      // 日本語
+      // Git を考慮する設定がすべて既定値を使うはず。
       expect(config.getFileFilteringRespectGitIgnore()).toBe(true);
     });
   });
@@ -259,7 +277,7 @@ describe('Configuration Integration Tests', () => {
         debugMode: false,
         fileFiltering: {
           respectGitIgnore: false,
-        }, // CI might need to see all files
+        }, // CI might need to see all files（CI ではすべてのファイルを参照する必要があるかもしれない。）
       };
 
       const config = new Config(configParams);
@@ -293,6 +311,9 @@ describe('Configuration Integration Tests', () => {
       };
       const config = new Config(configParams);
       // outputLanguageFilePath should be included in extension context file paths
+      //
+      // 日本語
+      // 拡張機能が使うコンテキストファイルのパスに outputLanguageFilePath が含まれるはず。
       expect(config.getExtensionContextFilePaths()).toContain(
         outputLanguageFilePath,
       );
@@ -304,6 +325,9 @@ describe('Configuration Integration Tests', () => {
 
     beforeEach(async () => {
       // Import the argument parsing function for integration testing
+      //
+      // 日本語
+      // 結合テスト用に引数を解析する関数をインポートする。
       const { parseArguments: parseArgs } = await import('./config.js');
       parseArguments = parseArgs;
     });
@@ -324,6 +348,9 @@ describe('Configuration Integration Tests', () => {
         const argv = await parseArguments();
 
         // Verify that the argument was parsed correctly
+        //
+        // 日本語
+        // 引数が正しく解析されたか確認する。
         expect(argv.approvalMode).toBe('auto-edit');
         expect(argv.prompt).toBe('test');
         expect(argv.yolo).toBe(false);
@@ -372,7 +399,7 @@ describe('Configuration Integration Tests', () => {
 
         expect(argv.approvalMode).toBe('yolo');
         expect(argv.prompt).toBe('test');
-        expect(argv.yolo).toBe(false); // Should NOT be set when using --approval-mode
+        expect(argv.yolo).toBe(false); // Should NOT be set when using --approval-mode（--approval-mode を使った場合は設定されないはず。）
       } finally {
         process.argv = originalArgv;
       }
@@ -410,7 +437,7 @@ describe('Configuration Integration Tests', () => {
         const argv = await parseArguments();
 
         expect(argv.yolo).toBe(true);
-        expect(argv.approvalMode).toBeUndefined(); // Should NOT be set when using --yolo
+        expect(argv.approvalMode).toBeUndefined(); // Should NOT be set when using --yolo（--yolo を使った場合は設定されないはず。）
         expect(argv.prompt).toBe('test');
       } finally {
         process.argv = originalArgv;
@@ -424,6 +451,9 @@ describe('Configuration Integration Tests', () => {
         process.argv = ['node', 'script.js', '--approval-mode', 'invalid_mode'];
 
         // Should throw during argument parsing due to yargs validation
+        //
+        // 日本語
+        // yargs の検証により、引数の解析中に例外が発生するはず。
         await expect(parseArguments()).rejects.toThrow();
       } finally {
         process.argv = originalArgv;
@@ -443,6 +473,9 @@ describe('Configuration Integration Tests', () => {
         ];
 
         // Should throw during argument parsing due to conflict validation
+        //
+        // 日本語
+        // 競合の検証により、引数の解析中に例外が発生するはず。
         await expect(parseArguments()).rejects.toThrow();
       } finally {
         process.argv = originalArgv;
@@ -454,6 +487,9 @@ describe('Configuration Integration Tests', () => {
 
       try {
         // Test that no approval mode arguments defaults to no flags set
+        //
+        // 日本語
+        // 承認モードの引数を指定しなければ、どのフラグも設定されないことを確認する。
         process.argv = ['node', 'script.js', '-p', 'test'];
 
         const argv = await parseArguments();

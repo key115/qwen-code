@@ -5,6 +5,9 @@
  */
 
 // Patch: Unset NO_COLOR at the very top before any imports
+//
+// 日本語
+// 修正。すべてのインポートより前、ファイルの先頭で NO_COLOR を解除する。
 if (process.env['NO_COLOR'] !== undefined) {
   delete process.env['NO_COLOR'];
 }

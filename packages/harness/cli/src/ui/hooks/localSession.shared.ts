@@ -37,6 +37,7 @@ import type {
 
 export interface SubmitQueryOptions {
   /** Internal attribution for a new query woken by a background result. */
+  // バックグラウンドの結果によって起動された新しいクエリの、内部用の発生元情報。
   backgroundWakeBusinessId?: string;
   hideFromDisplay?: boolean;
   emitInputEvent?: boolean;
@@ -44,6 +45,8 @@ export interface SubmitQueryOptions {
    * Marks a real user-authored prompt that should advance the ai-title
    * generation cadence. Internal/system follow-up prompts must leave this off.
    */
+  // AI によるタイトル生成の間隔を数える対象となる、ユーザー本人のプロンプトを示す。
+  // 内部処理やシステムが送る追加のプロンプトには設定しない。
   countTowardsAiTitleCadence?: boolean;
   pastedContents?: Record<number, PastedContent>;
   userMessage?: {
@@ -51,20 +54,29 @@ export interface SubmitQueryOptions {
     timestamp?: string;
   };
   /** Marks a synthetic prompt injected by the system (e.g. a slash command), not real user input. */
+  // スラッシュコマンドなど、ユーザー自身の入力ではなくシステムが挿入したプロンプトを示す。
   isMeta?: boolean;
   /** Rich content blocks (e.g. image blocks supplied by a session client). When present, used as the agent-loop prompt. */
+  // セッションクライアントが渡す画像などのリッチコンテンツのブロック。
+  // 存在する場合はエージェントループのプロンプトとして使う。
   contentBlocks?: readonly ModelInputContentBlock[];
   /** Route normal user input through the shared processUserInput/executeUserInput chain. */
+  // 通常のユーザー入力を、共通の processUserInput から executeUserInput に続く経路に渡す。
   useInputProcessor?: boolean;
   /** Reuse a prompt id when processUserInput has already fired lifecycle hooks. */
+  // processUserInput がすでにライフサイクルフックを実行した場合、そのプロンプト ID を再利用する。
   promptId?: string;
   /** Interpret this prompt as a specific queued command mode. */
+  // このプロンプトを、指定したキュー内コマンドのモードとして解釈する。
   commandMode?: CommandMode;
   /** Full queued command batch to preserve queue metadata and per-command modes. */
+  // キューのメタデータとコマンドごとのモードを保てるよう、キューに入れたコマンド一式を渡す。
   queuedCommands?: QueuedCommand[];
   /** Per-prompt opt-out from the local TUI UltraCode keyword trigger. */
+  // このプロンプトについて、ローカル TUI の UltraCode キーワードによる起動を無効にする。
   suppressWorkflowKeyword?: boolean;
   /** When true, the query starts with stopHookActive=true (asyncRewake rewake turn). */
+  // true の場合、asyncRewake による再開ターンとして、stopHookActive を true にして問い合わせを開始する。
   stopHookActive?: boolean;
 }
 
@@ -76,8 +88,10 @@ export interface SubmitUserInputOptions
   pastedContents?: Record<number, PastedContent>;
   commandMode?: CommandMode;
   /** Full queued command batch to preserve queue metadata. */
+  // キューのメタデータを保てるよう、キューに入れたコマンド一式を渡す。
   queuedCommands?: QueuedCommand[];
   /** Per-prompt opt-out from the local TUI UltraCode keyword trigger. */
+  // このプロンプトについて、ローカル TUI の UltraCode キーワードによる起動を無効にする。
   suppressWorkflowKeyword?: boolean;
 }
 
@@ -115,10 +129,13 @@ export const EMPTY_EXTERNAL_IMPORT_STATE: ExternalImportApprovalState = {
  * How the last turn ended. `null` before any turn and for turns the model
  * never took part in (e.g. a local slash command).
  */
+// 直前のターンの終了理由。
+// 最初のターンの前や、ローカルのスラッシュコマンドなどモデルが参加しなかったターンでは null。
 export type TurnEnd = 'completed' | 'cancelled' | { error: string } | null;
 
 export interface RuntimeProjectionController {
   /** Read the original native projection, without rebuilding it in the container. */
+  // コンテナー内で作り直さず、元のネイティブの投影結果を読み取る。
   getSnapshot(): RuntimeProjectionSnapshot;
   startTurn(options?: { modelTurnActive?: boolean }): void;
   handleInputResolved(shouldQuery: boolean): void;
@@ -138,6 +155,8 @@ export interface RuntimeProjectionController {
    * Records how the current turn ended, committed by finishTurn(). Only the
    * last call before finishTurn() counts; cancelTurn() always wins.
    */
+  // 現在のターンの終了理由を記録し、finishTurn() で確定する。
+  // finishTurn() より前の最後の指定だけが有効で、cancelTurn() があれば必ずそちらを優先する。
   recordTurnEnd(outcome: Exclude<TurnEnd, 'completed' | null>): void;
   finishTurn(): void;
   cancelTurn(): void;
@@ -148,6 +167,7 @@ export interface RuntimeProjectionController {
 }
 
 /** No-op implementation for use as a ref initial value before the real controller is available. */
+// 実際のコントローラーを取得できる前に、ref の初期値として使う何もしない実装。
 export const NOOP_RUNTIME_PROJECTION: RuntimeProjectionController = {
   getSnapshot: () => ({
     streamingState: StreamingState.Idle,
@@ -178,6 +198,7 @@ export const NOOP_RUNTIME_PROJECTION: RuntimeProjectionController = {
 export interface RuntimeProjectionSnapshot {
   streamingState: StreamingState;
   /** True once input is known to require the model and until its turn ends. */
+  // 入力がモデルを必要とすると判明してから、そのターンが終わるまで true。
   isModelTurnActive: boolean;
   thought: import('@qwen-code/core').ThoughtSummary | null;
   pendingHistoryItems: HistoryItemWithoutId[];
@@ -186,6 +207,7 @@ export interface RuntimeProjectionSnapshot {
 }
 
 /** Terminal outcome of a user-initiated shell mode command. */
+// ユーザーがシェルモードから起動したコマンドの最終結果。
 export type BashCommandOutcome = UserShellCommandOutcome;
 
 export interface ReplaceMessagesOptions {
@@ -198,8 +220,11 @@ export interface ReplaceMessagesOptions {
    * Override the resume-time file-history persistence decision. Fork handlers
    * pass false because the new transcript already carries every snapshot.
    */
+  // 再開時のファイル履歴を永続化するかの判定を上書きする。
+  // 分岐先の会話記録には全スナップショットがすでに含まれるため、フォークのハンドラーは false を渡す。
   persistFileHistoryToTranscript?: boolean;
   /** Fork creation already copied every checkpoint blob; resume only restores memory. */
+  // 分岐を作成したときにすべてのチェックポイントのデータをコピー済みなので、再開時はメモリ上の状態だけを復元する。
   copyFileHistoryBackups?: boolean;
   sessionPath?: string;
   setConfigSessionId?: boolean;
@@ -231,6 +256,8 @@ export type RewindConversationFn = (
 
 export interface LocalTuiSessionOrchestratorResult {
   /** Lazily expose this existing executor; the native owner releases the handle. */
+  // 既存の実行器を必要になってから公開する。
+  // ハンドルの解放はネイティブ側の所有者が行う。
   getSession(): import('../../session/localSession.js').LocalSessionHandle;
   /** 项目重建前等待 Writer、用量和后台请求收尾，不删除会话或 Worktree。 */
   dispose: () => Promise<void>;

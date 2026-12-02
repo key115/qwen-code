@@ -19,6 +19,8 @@ import type { TextBuffer } from '../components/shared/text-buffer.js';
 // placeholder is registered without doing native image work. escapePath is
 // stubbed to identity so assertions are platform-independent and focus on
 // the routing logic (image → [Image #N] vs path → @path), not escaping.
+// ネイティブの画像処理をせずに、プレースホルダーの登録後に準備が始まることを観測できるよう、画像の準備をモックに差し替えます。
+// escapePath は入力をそのまま返すスタブにして、テストが OS 依存のエスケープではなく、画像は [Image #N]、パスは @path に振り分ける処理を確認します。
 vi.mock('@qwen-code/core', async (importOriginal) => {
   const actual =
     await importOriginal<typeof import('@qwen-code/core')>();
@@ -106,6 +108,8 @@ describe('insertPastedImageFilePaths', () => {
       preparationId: expect.any(String),
     });
     // Only the placeholder is inserted — the external path never enters the prompt text.
+    // 挿入するのはプレースホルダーだけです。
+    // 外部パスはプロンプトのテキストに含まれません。
     expect(inserts).toEqual(['[Image #0] ']);
     expect(preparePastedImage).toHaveBeenCalledWith(images[0].content);
     expect(resolutions).toHaveLength(0);

@@ -56,6 +56,10 @@ class ManagedArtifactConfigurationTest {
         // timeouts. It does not promise an in-flight row finishes: nothing
         // awaits (`awaitTerminationSeconds(0)`), so `finished` below holds
         // only because this test awaits termination itself.
+        // 走査のティックの終了契約（#15418）。コンテキストを閉じるときに行タスクを中断せず、
+        // リレーのタイムアウトを待って終了処理が止まることもない。ただし実行中の行が最後まで終わる保証は
+        // ない。awaitTerminationSeconds(0) により終了待ちは行わず、下で finished が成立するのはこの
+        // テスト自身が終了を待つためである。
         var properties = new ManagedAgentProperties();
         properties.getAutomation().setScannerThreads(3);
         var executor = new ManagedArtifactConfiguration()
@@ -98,6 +102,8 @@ class ManagedArtifactConfigurationTest {
         // Automation-off skips the positive-count validation, and the pool
         // is unused while the scanner is off, so a dormant 0 must not crash
         // the context that used to boot fine.
+        // 自動化が無効なら正数であることの検証を省き、スキャナーが無効な間はプールを使わない。
+        // 休止中の設定値 0 のために、以前は起動できたコンテキストが失敗してはならない。
         var properties = new ManagedAgentProperties();
         properties.getAutomation().setScannerThreads(0);
         var executor = new ManagedArtifactConfiguration()

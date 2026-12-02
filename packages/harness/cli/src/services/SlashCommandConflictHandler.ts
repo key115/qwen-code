@@ -19,6 +19,9 @@ import { CommandKind } from '../ui/commands/types.js';
  * This handler batches multiple conflict events into a single notification
  * block per command name to avoid UI clutter during startup or incremental loading.
  */
+// スラッシュコマンドの名前の衝突を処理し、利用者に通知する。
+// 起動中や追加読み込みの際に表示が散らからないよう、
+// 同じコマンド名の複数の衝突を 1 つの通知にまとめる。
 export class SlashCommandConflictHandler {
   private notifiedConflicts = new Set<string>();
   private pendingConflicts: SlashCommandConflict[] = [];
@@ -43,6 +46,7 @@ export class SlashCommandConflictHandler {
   private handleConflicts(payload: SlashCommandConflictsPayload) {
     const newConflicts = payload.conflicts.filter((c) => {
       // Use a unique key to prevent duplicate notifications for the same conflict
+      // 同じ衝突を二重に通知しないよう、一意のキーを使う。
       const sourceId = c.loserPluginName || c.loserMcpServerName || c.loserKind;
       const key = `${c.name}:${sourceId}:${c.renamedTo}`;
       if (this.notifiedConflicts.has(key)) {
@@ -63,6 +67,7 @@ export class SlashCommandConflictHandler {
       clearTimeout(this.flushTimeout);
     }
     // Use a trailing debounce to capture staggered reloads during startup
+    // 起動中に時間差で起きる再読み込みをまとめるため、最後のイベントから少し待って通知する。
     this.flushTimeout = setTimeout(() => this.flush(), 500);
   }
 
@@ -76,6 +81,7 @@ export class SlashCommandConflictHandler {
     }
 
     // Group conflicts by their original command name
+    // 衝突したコマンドを元の名前ごとにまとめる。
     const grouped = new Map<string, SlashCommandConflict[]>();
     for (const c of conflicts) {
       const list = grouped.get(c.name) ?? [];
@@ -95,6 +101,7 @@ export class SlashCommandConflictHandler {
   /**
    * Emits a grouped notification for multiple conflicts sharing the same name.
    */
+  // 同名の複数の衝突について、まとめて通知する。
   private emitGroupedFeedback(
     name: string,
     conflicts: SlashCommandConflict[],
@@ -121,6 +128,7 @@ export class SlashCommandConflictHandler {
   /**
    * Emits a descriptive notification for a single command conflict.
    */
+  // 単一のコマンド名の衝突について、理由を説明する通知を出す。
   private emitSingleFeedback(c: SlashCommandConflict): void {
     const loserSource = this.getSourceDescription(
       c.loserPluginName,
@@ -148,6 +156,7 @@ export class SlashCommandConflictHandler {
   /**
    * Returns a human-readable description of a command's source.
    */
+  // コマンドの読み込み元を利用者向けの説明にして返す。
   private getSourceDescription(
     pluginName?: string,
     kind?: string,

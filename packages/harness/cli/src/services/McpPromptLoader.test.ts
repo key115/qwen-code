@@ -16,6 +16,10 @@ import * as cliCore from '@qwen-code/core';
 // `originalName` carries the raw server-side name (used for sanitization,
 // invoke-arg matching, and ActivateSkillTool's qualified-key lookup), while
 // `name` mirrors a catalog-qualified `${serverName}:${originalName}` key.
+// テスト用のプロンプトデータを外側のスコープで定義する。
+// `originalName` はサーバー側の元の名前で、無害化、呼び出し引数との照合、
+// ActivateSkillTool の完全修飾キーの検索に使う。`name` にはカタログで
+// 修飾した `${serverName}:${originalName}` が入る。
 const mockPrompt = {
   name: 'test-server:test-prompt',
   originalName: 'test-prompt',
@@ -41,12 +45,14 @@ describe('McpPromptLoader', () => {
   const mockConfig = {} as Config;
 
   // Use a beforeEach to set up and clean a spy for each test
+  // 各テスト用のスパイを beforeEach で準備して初期化する。
   beforeEach(() => {
     vi.clearAllMocks();
     vi.spyOn(cliCore, 'getMCPServerPrompts').mockReturnValue([mockPrompt]);
   });
 
   // --- `parseArgs` tests remain the same ---
+  // --- `parseArgs` のテストは従来どおり ---
 
   describe('parseArgs', () => {
     it('should handle multi-word positional arguments', () => {
@@ -265,8 +271,10 @@ describe('McpPromptLoader', () => {
 
       expect(commands).toHaveLength(1);
       // 'my server__x' -> 'my_server__x' -> collapse '_+' -> 'my_server_x'
+      // 'my server__x' → 'my_server__x' → 連続する '_'（'_+'）をまとめる → 'my_server_x'
       expect(commands[0].name).toBe('mcp__my_server_x__test-prompt');
       // displayName and mcpServerName keep the raw server name.
+      // displayName と mcpServerName にはサーバー名の原文を保持する。
       expect(commands[0].displayName).toBe('my server__x:test-prompt (MCP)');
       expect(commands[0].mcpServerName).toBe(rawServerName);
     });
@@ -447,6 +455,7 @@ describe('McpPromptLoader', () => {
 
       it('should suggest nothing for prompts with no arguments', async () => {
         // Temporarily override the mock to return a prompt with no args
+        // 引数なしのプロンプトを返すよう、一時的にモックを差し替える。
         vi.spyOn(cliCore, 'getMCPServerPrompts').mockReturnValue([
           { ...mockPrompt, arguments: [] },
         ]);

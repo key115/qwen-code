@@ -64,10 +64,16 @@ describe('AgentViewAttachLeaseManager', () => {
     expect(second.ok && second.lease.leaseId).toBe('lease-2');
 
     // Session B's lease must not disturb session A's.
+    //
+    // 日本語
+    // セッション B のリースはセッション A に影響しない。
     expect(manager.get('session-a')?.leaseId).toBe('lease-1');
     expect(manager.heartbeat('session-a', 'lease-1')?.leaseId).toBe('lease-1');
 
     // Releasing session A must not affect session B.
+    //
+    // 日本語
+    // セッション A のリースを解放してもセッション B には影響しない。
     expect(manager.release('session-a', 'lease-1')).toBe(true);
     expect(manager.get('session-a')).toBeUndefined();
     expect(manager.get('session-b')?.leaseId).toBe('lease-2');

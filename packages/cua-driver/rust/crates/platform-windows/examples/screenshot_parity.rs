@@ -1,4 +1,6 @@
 //! Parity check for `screenshot`.
+//!
+//! `screenshot` の動作を参照実装と照合する。
 
 use std::io::{Read, Write};
 use std::time::{Duration, Instant};
@@ -17,6 +19,8 @@ fn main() {
         let mut out = Vec::new();
         // Heap-allocate the 64 KiB read buffer — a stack array of this size
         // overflows the default thread stack on Windows debug builds.
+        // 64 KiB の読み取りバッファーはヒープに確保する。Windows のデバッグビルドでは、
+        // このサイズの配列をスタックに置くと既定のスレッドスタックを使い切ってしまう。
         let mut buf: Vec<u8> = vec![0u8; 64 * 1024];
         let deadline = Instant::now() + Duration::from_secs(4);
         loop {
@@ -36,6 +40,7 @@ fn main() {
     }
 
     // Window screenshot: find Chrome.
+    // ウィンドウのスクリーンショットを撮るため、Chrome を探す。
     let lw = req(
         &mut pipe,
         r#"{"method":"call","name":"list_windows","args":{}}"#,
@@ -62,10 +67,12 @@ fn main() {
         .unwrap();
 
     // 1. Window screenshot.
+    // 1. ウィンドウのスクリーンショット。
     let ss = format!(r#"{{"method":"call","name":"screenshot","args":{{"window_id":{wid}}}}}"#);
     let r1 = req(&mut pipe, &ss);
     let v1: serde_json::Value = serde_json::from_str(r1.trim()).unwrap();
     // Last content entry is text; first should be image.
+    // コンテンツの最後の項目はテキストであり、最初の項目は画像であるはず。
     let content = v1
         .pointer("/result/content")
         .and_then(|c| c.as_array())
@@ -99,6 +106,7 @@ fn main() {
     );
 
     // 2. JPEG format.
+    // 2. JPEG 形式。
     let ss2 = format!(
         r#"{{"method":"call","name":"screenshot","args":{{"window_id":{wid},"format":"jpeg","quality":50}}}}"#
     );

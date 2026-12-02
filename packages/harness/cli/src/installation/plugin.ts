@@ -10,6 +10,7 @@ import { qwenInstallationCommands } from './qwen/commands.js';
 import { AUTO_UPDATE_DELAY_MS } from './update/updateTypes.js';
 
 /** Qwen product composition; native execution remains in the common service. */
+// Qwen 製品の構成を組み立てる。ネイティブ処理の実行は共通のサービスが担当する。
 export class QwenInstallationPlugin implements AppPlugin {
   readonly apiVersion = 1 as const;
   readonly id: string = 'qwen-installation';
@@ -46,6 +47,7 @@ export class QwenInstallationPlugin implements AppPlugin {
     await context.whenReady();
     if (this.disposed || context.signal?.aborted) return;
     // Builds without a release source never poll an implicit remote service.
+    // リリースの取得先を設定していないビルドが、暗黙に外部サービスを定期確認することはない。
     const { getQwenReleaseBaseURL } = await import('./qwen/paths.js');
     try {
       getQwenReleaseBaseURL();

@@ -1,4 +1,6 @@
 //! Driver-independent desktop side-effect observations for E2E tests.
+//!
+//! E2E テストでデスクトップ上の副作用をドライバーとは独立に観測する。
 
 use std::fmt;
 use std::time::Duration;
@@ -716,6 +718,12 @@ pub mod macos {
         // Accept the portion inside the workspace only when the covering row
         // spans the full display width and is anchored at its top edge; a
         // normal partially-overlapping window still fails the z-order oracle.
+        // 最大化した前面の監視用ウィンドウはアプリの作業領域を覆うが、
+        // macOS の CGWindow の境界には Dock が含まれない。1024x768 の VM では、
+        // 大きいテスト用ウィンドウがその OS 管理領域の背後まで
+        // はみ出すことがある。覆う側がディスプレイの全幅にわたり上端に
+        // 接しているときだけ、作業領域内の部分を判定対象とする。一部が
+        // 重なるだけの通常のウィンドウは引き続き重なり順の検証に失敗する。
         let spans_workspace = cover.x <= display.x + tolerance
             && cover.x + cover.width >= display.x + display.width - tolerance
             && cover.y <= display.y + tolerance;

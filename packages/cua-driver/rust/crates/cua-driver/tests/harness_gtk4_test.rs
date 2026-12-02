@@ -3,6 +3,12 @@
 //! The GTK3 fixture starts first and proves a foreign registry application is
 //! already accessible before the GTK4 target registers. The public driver must
 //! still resolve the later target PID and return its actionable GTK4 subtree.
+//!
+//! Linux/X11 上で、プロセス単位に GTK4 の AT-SPI 対象を選べることを検証する。
+//!
+//! GTK3 フィクスチャーを先に起動し、GTK4 の対象が登録される前からレジストリで
+//! 別のアプリにアクセスできることを確認する。その状態でも、公開ドライバーは後から
+//! 登録された PID を特定し、操作可能な GTK4 のサブツリーを返せる必要がある。
 
 #![cfg(target_os = "linux")]
 

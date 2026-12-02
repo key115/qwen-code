@@ -25,6 +25,8 @@ import {
  * Supported image file extensions based on Gemini API.
  * See: https://ai.google.dev/gemini-api/docs/image-understanding
  */
+// Gemini API を基にした、対応画像ファイルの拡張子。
+// 詳細は原文の画像認識に関する説明を参照。
 export const IMAGE_EXTENSIONS = [
   '.png',
   '.jpg',
@@ -35,6 +37,7 @@ export const IMAGE_EXTENSIONS = [
 ];
 
 /** Matches strings that start with a path prefix (/, ~, ., Windows drive letter, or UNC path) */
+// /、~、.、Windows のドライブ文字、または UNC パスで始まる文字列に一致する。
 const PATH_PREFIX_PATTERN = /^([/~.]|[a-zA-Z]:|\\\\)/;
 
 type LinuxClipboardImageTool = 'wl-paste' | 'xclip';
@@ -45,6 +48,9 @@ type LinuxClipboardTextTool = LinuxClipboardImageTool | 'xsel';
 // not memoized so a tool installed mid-session is picked up without a restart.
 // The `warned*` flags keep the not-found warning from spamming the log on each
 // re-probe.
+// 貼り付けるたびに command -v を実行せずに済むよう、Linux で見つけたクリップボード用ツールを記憶する。
+// 見つかった場合だけ記憶するので、セッションの途中で追加したツールも再起動せずに使える。
+// 再検索のたびに同じ警告が出るのは warned 系のフラグで防ぐ。
 let linuxClipboardTool: LinuxClipboardImageTool | undefined = undefined;
 let linuxClipboardTextTool: LinuxClipboardTextTool | undefined = undefined;
 let warnedNoClipboardImageTool = false;
@@ -62,6 +68,8 @@ const windowsPowerShellClipboardArgs = (script: string) => [
 
 // Helper to check the user's display server and whether they have a compatible clipboard tool installed.
 // When XDG_SESSION_TYPE is unset (some desktop environments), try both tools as fallback.
+// ディスプレイサーバーの種類と、それに対応するクリップボード用ツールがあるかを調べる。
+// 一部のデスクトップ環境のように XDG_SESSION_TYPE が未設定なら、両方のツールを試す。
 function commandExists(command: string): boolean {
   try {
     execSync(`command -v ${command}`, { stdio: 'ignore' });
@@ -79,12 +87,13 @@ function getUserLinuxClipboardTool(): LinuxClipboardImageTool | null {
   const displayServer = process.env['XDG_SESSION_TYPE'];
 
   // Preferred tool based on display server
+  // ディスプレイサーバーに応じて優先するツールを決める。
   const candidates: LinuxClipboardImageTool[] =
     displayServer === 'wayland'
       ? ['wl-paste', 'xclip']
       : displayServer === 'x11'
         ? ['xclip', 'wl-paste']
-        : // XDG_SESSION_TYPE not set — try both (xclip first as more widely available)
+        : // XDG_SESSION_TYPE not set — try both (xclip first as more widely available)（XDG_SESSION_TYPE が未設定なら両方を試す。広く利用されている xclip を先に試す。）
           ['xclip', 'wl-paste'];
 
   for (const toolName of candidates) {
@@ -135,6 +144,7 @@ function getUserLinuxClipboardTextTool(): LinuxClipboardTextTool | null {
 /**
  * Helper to save command stdout to a file while preventing shell injections and race conditions
  */
+// シェルインジェクションと競合を防ぎながら、コマンドの標準出力をファイルに保存する。
 async function saveFromCommand(
   command: string,
   args: string[],
@@ -176,6 +186,7 @@ async function saveFromCommand(
       }
 
       // Helper to check file size
+      // ファイルサイズを確認するための補助処理。
       const checkFile = async () => {
         try {
           const stats = await fs.stat(destination);
@@ -191,6 +202,8 @@ async function saveFromCommand(
       } else {
         fileStream.on('finish', checkFile);
         // In case finish never fires due to error (though error handler should catch it)
+        // エラーで finish が発火しない場合に備える。
+        // 通常はエラーハンドラーが処理する。
         fileStream.on('close', async () => {
           if (!resolved) await checkFile();
         });
@@ -202,6 +215,7 @@ async function saveFromCommand(
 /**
  * Checks if the Wayland clipboard contains an image using wl-paste.
  */
+// wl-paste を使い、Wayland のクリップボードに画像があるか調べる。
 async function checkWlPasteForImage() {
   try {
     const { stdout } = await spawnAsync('wl-paste', ['--list-types']);
@@ -215,6 +229,7 @@ async function checkWlPasteForImage() {
 /**
  * Checks if the X11 clipboard contains an image using xclip.
  */
+// xclip を使い、X11 のクリップボードに画像があるか調べる。
 async function checkXclipForImage() {
   try {
     const { stdout } = await spawnAsync('xclip', [
@@ -235,6 +250,7 @@ async function checkXclipForImage() {
  * Checks if the system clipboard contains an image (macOS, Windows, and Linux)
  * @returns true if clipboard contains an image
  */
+// macOS、Windows、Linux のシステムクリップボードに画像があれば true を返す。
 export async function clipboardHasImage(): Promise<boolean> {
   if (process.platform === 'linux') {
     const tool = getUserLinuxClipboardTool();
@@ -254,6 +270,10 @@ export async function clipboardHasImage(): Promise<boolean> {
       // `[Forms.Clipboard]::ContainsImage()` and then raw PNG/JPEG/GIF
       // clipboard formats used by browsers and screenshot tools. Run in STA:
       // Windows Forms clipboard APIs require a single-threaded apartment.
+      // Get-Clipboard -Format Image が認識できるのは GDI+ の Image 型で読み書きできる画像だけ。
+      // 一部のブラウザーやスクリーンショットツールが DIB/HBITMAP でコピーした画像では $null になる。
+      // その場合は Windows Forms の ContainsImage()、続いてこれらのアプリが使う PNG、JPEG、GIF の生データ形式を試す。
+      // Windows Forms のクリップボード API はシングルスレッドアパートメントを必要とするため STA で実行する。
       const { stdout } = await spawnAsync(
         'powershell',
         windowsPowerShellClipboardArgs(`
@@ -316,6 +336,7 @@ export async function clipboardHasImage(): Promise<boolean> {
 
   try {
     // Use osascript to check clipboard type
+    // osascript でクリップボードのデータ型を調べる。
     const { stdout } = await spawnAsync('osascript', ['-e', 'clipboard info']);
     const imageRegex =
       /«class PNGf»|TIFF picture|JPEG picture|GIF picture|«class JPEG»|«class TIFF»/;
@@ -335,6 +356,11 @@ export async function clipboardHasImage(): Promise<boolean> {
  *
  * Returns the clipboard text on success, or `null` on failure.
  */
+// 各 OS のクリップボードからテキストを読む。
+// Windows では readClipboardTextWindows を通じて PowerShell を直接使う。
+// Linux では同梱の代替ツールにまつわる問題を避けるため、システムのツールを明示的に使う。
+// 他の環境では clipboardy を使う。
+// 成功すればテキストを、失敗すれば null を返す。
 export async function readClipboardText(): Promise<string | null> {
   if (process.platform === 'win32') {
     return readClipboardTextWindows();
@@ -357,6 +383,8 @@ export async function readClipboardText(): Promise<string | null> {
  * Avoids clipboardy's bundled `xsel` fallback path, which is not always present
  * after single-executable / bundled packaging and produces a confusing error.
  */
+// Linux ではシステムのツールを指定してテキストを読み取る。
+// 単体実行ファイルなどにパッケージ化した後は、clipboardy 同梱の代替ツール xsel が見つからず、原因をつかみにくいエラーが出る場合があるため。
 export async function readClipboardTextLinux(): Promise<string | null> {
   const tool = getUserLinuxClipboardTextTool();
   if (!tool) {
@@ -368,6 +396,8 @@ export async function readClipboardTextLinux(): Promise<string | null> {
       // `--no-newline` suppresses the trailing newline wl-paste appends by
       // default; without it pasted text/paths gain a spurious '\n' that the
       // xclip/xsel branches below do not add.
+      // --no-newline で wl-paste が既定で追加する末尾の改行を抑える。
+      // 省略すると、後続の xclip や xsel の場合と異なり、貼り付けたテキストやパスに余計な改行が付く。
       const { stdout } = await spawnAsync('wl-paste', ['--no-newline']);
       return stdout;
     }
@@ -405,6 +435,10 @@ export async function readClipboardTextLinux(): Promise<string | null> {
  * Returns the clipboard text on success, or `null` if PowerShell is
  * unavailable / fails. Empty string is a valid result.
  */
+// Windows では追加のネイティブ実行ファイルを必要としない PowerShell でテキストを読む。
+// clipboardy の代替実行ファイルは bun の --compile で埋め込まれず、PowerShell で一時的なエラーが起きると、代替バイナリが見つからないというエラーが本来の原因を隠し、貼り付けもできなくなる。
+// 成功時はテキストを返し、PowerShell が使えない場合や失敗時は null を返す。
+// 空文字列も有効な結果。
 export async function readClipboardTextWindows(): Promise<string | null> {
   try {
     const { stdout } = await spawnAsync(
@@ -413,6 +447,9 @@ export async function readClipboardTextWindows(): Promise<string | null> {
         // -Raw preserves embedded newlines as-is; without it Get-Clipboard
         // emits a string array. SilentlyContinue lets us treat
         // an empty / non-text clipboard via the fallback to "".
+        // -Raw でテキスト内の改行をそのまま保持する。
+        // 省略すると Get-Clipboard が文字列の配列を返す。
+        // SilentlyContinue を使うと、空のクリップボードやテキスト以外の内容は空文字列として扱える。
         '$t = Get-Clipboard -Raw -ErrorAction SilentlyContinue; if ($null -eq $t) { "" } else { [Console]::Out.Write($t) }',
       ),
       { timeout: 2000 },
@@ -428,8 +465,11 @@ export async function readClipboardTextWindows(): Promise<string | null> {
  * Saves clipboard content to a file using wl-paste (Wayland).
  * Tries PNG first, then falls back to BMP and JPEG formats.
  */
+// Wayland では wl-paste で内容をファイルに保存する。
+// 最初に PNG を試し、その後 BMP、JPEG の順に試す。
 async function saveFileWithWlPaste(tempFilePath: string) {
   // Try formats in order: PNG (preferred), BMP (Windows/WSL2 common), JPEG
+  // まず PNG、続いて Windows や WSL2 でよく使われる BMP、最後に JPEG を試す。
   const formats = ['image/png', 'image/bmp', 'image/jpeg'];
   for (const mimeType of formats) {
     const success = await saveFromCommand(
@@ -442,10 +482,12 @@ async function saveFileWithWlPaste(tempFilePath: string) {
     }
   }
   // Cleanup on failure
+  // 失敗した場合は後片付けをする。
   try {
     await fs.unlink(tempFilePath);
   } catch {
     /* ignore */
+    // 無視する
   }
   return false;
 }
@@ -454,8 +496,11 @@ async function saveFileWithWlPaste(tempFilePath: string) {
  * Saves clipboard content to a file using xclip (X11).
  * Tries PNG first, then falls back to BMP and JPEG formats.
  */
+// X11 では xclip で内容をファイルに保存する。
+// 最初に PNG を試し、その後 BMP、JPEG の順に試す。
 const saveFileWithXclip = async (tempFilePath: string) => {
   // Try formats in order: PNG (preferred), BMP (Windows/WSL2 common), JPEG
+  // まず PNG、続いて Windows や WSL2 でよく使われる BMP、最後に JPEG を試す。
   const formats = ['image/png', 'image/bmp', 'image/jpeg'];
   for (const mimeType of formats) {
     const success = await saveFromCommand(
@@ -468,10 +513,12 @@ const saveFileWithXclip = async (tempFilePath: string) => {
     }
   }
   // Cleanup on failure
+  // 失敗した場合は後片付けをする。
   try {
     await fs.unlink(tempFilePath);
   } catch {
     /* ignore */
+    // 無視する
   }
   return false;
 };
@@ -487,6 +534,10 @@ const saveFileWithXclip = async (tempFilePath: string) => {
  * @param targetDir The root directory of the current project.
  * @returns The absolute path to the images directory.
  */
+// プロジェクトごとにクリップボード画像の保存先を取得する。
+// 共通の一時ディレクトリの下に Storage.getProjectTempDir() でプロジェクトパスのハッシュに対応するサブディレクトリを設ける。
+// 画像をプロジェクトの外に置きながら、他のプロジェクトとのパスの衝突を防げる。
+// targetDir には現在のプロジェクトのルートを渡し、画像ディレクトリの絶対パスを返す。
 async function getProjectClipboardImagesDir(
   targetDir: string,
 ): Promise<string> {
@@ -501,6 +552,9 @@ async function getProjectClipboardImagesDir(
  * @param targetDir The target directory to create temp files within
  * @returns The path to the saved image file, or null if no image or error
  */
+// macOS、Windows、Linux でクリップボードの画像を一時ファイルに保存する。
+// targetDir が一時ファイルの作成先。
+// 保存できた場合はファイルのパスを、画像がない場合やエラー時には null を返す。
 export async function saveClipboardImage(
   targetDir: string,
 ): Promise<string | null> {
@@ -509,6 +563,7 @@ export async function saveClipboardImage(
     await fs.mkdir(tempDir, { recursive: true });
 
     // Generate a unique filename with timestamp
+    // タイムスタンプを使って一意のファイル名を作る。
     const timestamp = new Date().getTime();
 
     if (process.platform === 'linux') {
@@ -529,11 +584,14 @@ export async function saveClipboardImage(
     if (process.platform === 'win32') {
       const tempFilePath = path.join(tempDir, `clipboard-${timestamp}.png`);
       // The path is used directly in the PowerShell script.
+      // このパスは PowerShell スクリプトで直接使う。
       const psPath = tempFilePath.replace(/'/g, "''");
 
       // Combined script: check + save in one PowerShell process to avoid
       // double Add-Type cold start. Try Get-Clipboard cmdlet (PS 5.1+
       // built-in) first, then fall back to Windows Forms and raw formats.
+      // 確認と保存を一つの PowerShell プロセスで行い、Add-Type の初回起動コストが二度かかるのを防ぐ。
+      // まず PowerShell 5.1 以降に組み込まれた Get-Clipboard を試し、必要に応じて Windows Forms と生データ形式を試す。
       const script = `
         $ErrorActionPreference = 'Stop'
         $lastFailureStage = ''
@@ -710,6 +768,7 @@ export async function saveClipboardImage(
           }
         } catch {
           // File doesn't exist
+          // ファイルが存在しない。
         }
       }
 
@@ -736,6 +795,10 @@ export async function saveClipboardImage(
     // AppleScript clipboard classes to try, in order of preference. This is a
     // compatibility fallback when the native module cannot load or read data.
     // macOS converts clipboard images to these formats (WEBP/HEIC/HEIF not supported by osascript).
+    // AppleScript で試すクリップボードのクラスを優先順に並べる。
+    // ネイティブモジュールを読み込めない場合やデータを取得できない場合の互換処理。
+    // macOS は画像をこれらの形式に変換する。
+    // osascript は WEBP、HEIC、HEIF に対応していない。
     const formats = [
       { class: 'PNGf', extension: 'png' },
       { class: 'JPEG', extension: 'jpg' },
@@ -748,6 +811,7 @@ export async function saveClipboardImage(
       );
 
       // Try to save clipboard as this format
+      // この形式でクリップボードの内容を保存できるか試す。
       const script = `
         try
           set imageData to the clipboard as «class ${format.class}»
@@ -767,6 +831,7 @@ export async function saveClipboardImage(
 
       if (stdout.trim() === 'success') {
         // Verify the file was created and has content
+        // ファイルが作成され、内容が空でないことを確認する。
         try {
           const stats = await fs.stat(tempFilePath);
           if (stats.size > 0) {
@@ -774,20 +839,24 @@ export async function saveClipboardImage(
           }
         } catch (e) {
           // File doesn't exist, continue to next format
+          // ファイルが存在しないので次の形式を試す。
           runLogger.debug('Clipboard image file not found:', tempFilePath, e);
         }
       }
 
       // Clean up failed attempt
+      // 失敗した試行の後片付けをする。
       try {
         await fs.unlink(tempFilePath);
       } catch (e) {
         // Ignore cleanup errors
+        // 後片付け中のエラーは無視する。
         runLogger.debug('Failed to clean up temp file:', tempFilePath, e);
       }
     }
 
     // No format worked
+    // どの形式でも取得できなかった。
     return null;
   } catch (error) {
     runLogger.warn('Error saving clipboard image:', error);
@@ -800,6 +869,7 @@ export async function saveClipboardImage(
  * Removes files older than 1 hour
  * @param targetDir The target directory where temp files are stored
  */
+// targetDir の一時画像ファイルのうち、1 時間を超えた古いクリップボード画像を削除する。
 export async function cleanupOldClipboardImages(
   targetDir: string,
 ): Promise<void> {
@@ -820,6 +890,7 @@ export async function cleanupOldClipboardImages(
     }
   } catch (e) {
     // Ignore errors in cleanup
+    // 後片付けで発生したエラーは無視する。
     runLogger.debug('Failed to clean up old clipboard images:', e);
   }
 }
@@ -845,6 +916,11 @@ export async function cleanupOldClipboardImages(
  * @param text
  * @returns An iterable of escaped paths
  */
+// 貼り付けた文字列がドラッグ＆ドロップのパス表現なら、エスケープ済みのパスに分けて順に返す。
+// 特殊文字がなければそのまま、Windows では二重引用符、POSIX ではバックスラッシュを使うことがあり、単一引用符で囲む形式もある。
+// 単一引用符で囲んだ名前に単一引用符が含まれる場合は原文の例のようにエスケープする。
+// Windows のファイル名には二重引用符を使えないため、その扱いは不要。
+// どの環境でも、まとめてドロップしたパスには引用符の有無が混在し得る。
 export function* splitDragAndDropPaths(text: string): Generator<string> {
   let current = '';
   let mode: 'NORMAL' | 'DOUBLE' | 'SINGLE' = 'NORMAL';
@@ -866,6 +942,7 @@ export function* splitDragAndDropPaths(text: string): Generator<string> {
         mode = 'SINGLE';
       } else if (char === '\\' && !isWindows) {
         // POSIX escape in normal mode
+        // 通常モードでの POSIX のエスケープ。
         if (i + 1 < text.length) {
           const next = text[i + 1];
           current += next;
@@ -904,6 +981,9 @@ export function* splitDragAndDropPaths(text: string): Generator<string> {
  * stale handle — so every probe is bounded and a timeout is treated as "not a
  * usable file path", which degrades to inserting the pasted text verbatim.
  */
+// 貼り付けた各パスの stat に設ける時間制限。
+// ドロップしたパスが SMB/UNC の共有、Windows の割り当てドライブ、FUSE マウントを指す場合は、応答まで数十秒かかったり、無効になったハンドルで待ち続けたりする。
+// 個々の確認に上限を設け、時間切れの場合はファイルパスとして使えないとみなして元のテキストを挿入する。
 const PASTED_PATH_STAT_TIMEOUT_MS = 2000;
 
 /**
@@ -913,6 +993,9 @@ const PASTED_PATH_STAT_TIMEOUT_MS = 2000;
  * keypress handler. Callers use it to decide whether the (asynchronous)
  * validation below is worth scheduling at all.
  */
+// 貼り付け内容がファイルパスの候補になるかを構文だけで判定する。
+// ファイルシステムにはアクセスしないので、キー入力ハンドラーから同期的に呼び出せる。
+// 呼び出し側では、この結果で後続の非同期検証を行うか決める。
 export function mayContainPastedFilePaths(text: string): boolean {
   const trimmed = text.trim();
   if (!trimmed) return false;
@@ -929,6 +1012,8 @@ export function mayContainPastedFilePaths(text: string): boolean {
  * The timeout does not cancel the underlying syscall (Node has no API for
  * that), it only stops the caller from waiting on an unresponsive mount.
  */
+// fs.stat の待ち時間を PASTED_PATH_STAT_TIMEOUT_MS に制限する。
+// Node にはシステムコール自体を取り消す API がないので、時間切れで終わるのは、応答しないマウントに対する呼び出し側の待機だけ。
 async function statPastedPath(p: string): Promise<Stats | null> {
   let timer: NodeJS.Timeout | undefined;
   try {
@@ -952,6 +1037,7 @@ async function statPastedPath(p: string): Promise<Stats | null> {
 /**
  * Validates that a path exists and is a file, without blocking the event loop.
  */
+// イベントループを止めずに、パスが実在するファイルを指しているか確認する。
 async function isValidFilePath(p: string): Promise<boolean> {
   if (!PATH_PREFIX_PATTERN.test(p)) return false;
   const stats = await statPastedPath(p);
@@ -965,6 +1051,9 @@ async function isValidFilePath(p: string): Promise<boolean> {
  * This intentionally does not touch the filesystem. Existence and readability
  * are resolved by the asynchronous image pipeline behind the placeholder.
  */
+// 貼り付けた要素が PastedContent としてその場で取り込める画像パスの形をしているか調べる。
+// ここでは意図的にファイルシステムにアクセスしない。
+// ファイルの存在と読み取り可否はプレースホルダーの背後で非同期の画像処理が確認する。
 export function isImageFilePath(p: string): boolean {
   if (!PATH_PREFIX_PATTERN.test(p)) return false;
   const ext = path.extname(p).toLowerCase();
@@ -976,6 +1065,8 @@ export function isImageFilePath(p: string): boolean {
  * preserves the useful single-path-with-spaces case while still recognizing
  * a new dragged path whenever another path prefix appears.
  */
+// パスの接頭辞に続くエスケープされていない単語は同じ候補にまとめる。
+// 空白を含む単一のパスを維持しつつ、別のパスの接頭辞が現れたら、新たにドロップされたパスとして認識できる。
 function collectPastedPathCandidates(text: string): string[] | null {
   const segments = [...splitDragAndDropPaths(text)];
   const candidates: string[] = [];
@@ -1004,6 +1095,9 @@ function collectPastedPathCandidates(text: string): string[] | null {
  * no image. Image paths are consumed in place by the asynchronous image
  * pipeline; non-image paths keep the @-mention rewrite behavior.
  */
+// ドロップまたはコピーしたファイルパスのテキストを画像パスとそれ以外に分ける。
+// 全体がパスだけの形式でない場合や、画像を含まない場合は null を返す。
+// 画像パスはその位置で非同期に取り込み、それ以外のパスには従来どおり @ メンションへの書き換えを行う。
 export function extractPastedImagePaths(
   text: string,
 ): { imagePaths: string[]; otherPaths: string[] } | null {
@@ -1017,6 +1111,8 @@ export function extractPastedImagePaths(
 
   // Single path fast-path. Besides preserving unescaped spaces, this keeps
   // Windows separators intact when a Windows path is pasted on another OS.
+  // 単一パスの場合の高速処理。
+  // エスケープされていない空白を維持するとともに、他の OS で Windows のパスを貼り付けた場合にも区切り文字を保持する。
   if (!hasAnotherPathPrefix && isImageFilePath(trimmed)) {
     return { imagePaths: [trimmed], otherPaths: [] };
   }
@@ -1046,8 +1142,13 @@ export function extractPastedImagePaths(
  * @param text The pasted text
  * @returns Processed string with @ prefixes or null if any paths are invalid
  */
+// ドロップなどで貼り付けられたファイルパスを処理する。
+// 有効なパスに @ を付け、統一した方法でエスケープする。
+// キー入力処理からファイルシステムにアクセスしないよう非同期で行う。
+// text を処理した文字列を返し、一つでもパスが無効なら null を返す。
 export async function parsePastedPaths(text: string): Promise<string | null> {
   // First, check if the entire text is a single valid path
+  // まずテキスト全体が一つの有効なパスか調べる。
   if (await isValidFilePath(text)) {
     return `@${escapePath(text)} `;
   }
@@ -1057,7 +1158,7 @@ export async function parsePastedPaths(text: string): Promise<string | null> {
     if (await isValidFilePath(segment)) {
       validPaths.push(`@${escapePath(segment)}`);
     } else {
-      return null; // If any segment is invalid, return null for the whole string
+      return null; // If any segment is invalid, return null for the whole string（一つでも無効な要素があれば、文字列全体に対して null を返す。）
     }
   }
   if (validPaths.length === 0) {

@@ -54,6 +54,7 @@ function getHandler(
  *
  * Result: [root-cap, ..., parent-cap, target-cap, target-bub, parent-bub, ..., root-bub]
  */
+// - 対象からルートへたどる。
 function collectListeners(
   target: EventTarget,
   event: TerminalEvent,
@@ -95,6 +96,8 @@ function collectListeners(
  * Before each handler, calls event._prepareForTarget(node) so event
  * subclasses can do per-node setup.
  */
+// 登録済みのリスナーを伝播を制御しながら実行する。
+// 各ハンドラーの前に event._prepareForTarget(node) を呼び、イベントの派生クラスがノード固有の準備をできるようにする。
 function processDispatchQueue(
   listeners: DispatchListener[],
   event: TerminalEvent,
@@ -130,6 +133,8 @@ function processDispatchQueue(
  * Map terminal event types to React scheduling priorities.
  * Mirrors react-dom's getEventPriority() switch.
  */
+// 端末イベントの種類と React のスケジューリング優先度を対応付ける。
+// react-dom の getEventPriority() の分岐に合わせる。
 function getEventPriority(eventType: string): number {
   switch (eventType) {
     case 'keydown':
@@ -169,6 +174,10 @@ type DiscreteUpdates = <A, B>(
  * discreteUpdates is injected after construction (by InkReconciler)
  * to break the import cycle.
  */
+// イベント配信の状態とキャプチャー・バブリングのループを管理する。
+// リコンサイラーのホスト設定は currentEvent と currentUpdatePriority を読み、resolveUpdatePriority、resolveEventType、resolveEventTimeStamp を実装する。
+// react-dom が ReactDOMSharedInternals と window.event を読む構造に合わせる。
+// 循環インポートを断つため discreteUpdates は構築後に InkReconciler が渡す。
 export class Dispatcher {
   currentEvent: TerminalEvent | null = null;
   currentUpdatePriority: number = DefaultEventPriority as number;
@@ -179,6 +188,8 @@ export class Dispatcher {
    * Called by the reconciler host config's resolveUpdatePriority
    * when no explicit priority has been set.
    */
+  // 現在配信中のイベントから優先度を求める。
+  // 明示的な優先度がないとき、リコンサイラーのホスト設定の resolveUpdatePriority から呼ぶ。
   resolveEventPriority(): number {
     if (this.currentUpdatePriority !== (NoEventPriority as number)) {
       return this.currentUpdatePriority;
@@ -193,6 +204,8 @@ export class Dispatcher {
    * Dispatch an event through capture and bubble phases.
    * Returns true if preventDefault() was NOT called.
    */
+  // キャプチャーとバブリングの両段階でイベントを配信する。
+  // preventDefault() が呼ばれなかったときに true を返す。
   dispatch(target: EventTarget, event: TerminalEvent): boolean {
     const previousEvent = this.currentEvent;
     this.currentEvent = event;
@@ -215,6 +228,7 @@ export class Dispatcher {
    * Dispatch with discrete (sync) priority.
    * For user-initiated events: keyboard, click, focus, paste.
    */
+  // キー入力、クリック、フォーカス、貼り付けなど、ユーザー操作のイベントを個別の同期優先度で配信する。
   dispatchDiscrete(target: EventTarget, event: TerminalEvent): boolean {
     if (!this.discreteUpdates) {
       return this.dispatch(target, event);
@@ -232,6 +246,7 @@ export class Dispatcher {
    * Dispatch with continuous priority.
    * For high-frequency events: resize, scroll, mouse move.
    */
+  // リサイズ、スクロール、マウス移動など、高頻度のイベントを連続イベントの優先度で配信する。
   dispatchContinuous(target: EventTarget, event: TerminalEvent): boolean {
     const previousPriority = this.currentUpdatePriority;
     try {

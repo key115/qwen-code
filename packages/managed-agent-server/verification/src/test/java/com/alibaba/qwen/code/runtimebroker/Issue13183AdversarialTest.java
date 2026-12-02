@@ -184,6 +184,9 @@ class Issue13183AdversarialTest {
         // above only covered one of them. The committed-admission half is
         // guaranteed by the even rounds' latch, so what this really guards
         // is that the raced half still produces committed releases.
+        // 両方の結果が出る必要がある。片方しかなければ、上の厳密なエラーコード検査も片方しか検証でき
+        // ない。偶数ラウンドのラッチにより受付がコミットされる場合は保証されているので、この検査で実際に
+        // 確かめるのは、競合させたラウンドでも解放のコミットが起きることである。
         assertTrue(admitWins.get() > 0 && releaseWins.get() > 0,
                 "one outcome never occurred: admission won "
                         + admitWins.get() + " rounds, release won "
@@ -196,6 +199,11 @@ class Issue13183AdversarialTest {
      * most 100 executions and releases at most 100 sessions, and sessions
      * only drain once executions are gone, so the progress guard sees a
      * stalled session count while executions still drain.
+     *
+     * ドレインのループは、アクティブな実行 150 件とアクティブなセッション 250 件を持つ世代を終端に
+     * する必要がある。上限付きの走査は 1 回に最大 100 件の実行を放棄し、最大 100 件のセッションを
+     * 解放する。セッションのドレインは実行がなくなってから進むため、進捗の判定時には実行数がまだ減
+     * っているのにセッション数は変わらない段階がある。
      */
     @Test
     void lostReclaimDrainsExecutionsAndSessionsTogether() throws Exception {
@@ -215,6 +223,7 @@ class Issue13183AdversarialTest {
         }
         // One READY session carrying 150 still-active (EXECUTING)
         // executions.
+        // まだアクティブな EXECUTING の実行 150 件を持つ、READY のセッション一つ。
         RuntimeSessionRecord acquiring = bindings.admitSession(sessions,
                 new RuntimeSessionRecord(new RuntimeSession("harness",
                                 "runtime", "bootstrap", SCOPE),
@@ -240,6 +249,7 @@ class Issue13183AdversarialTest {
                     claimed.getDispatchGeneration());
         }
         // 250 more sessions pinning the same generation.
+        // 同じ世代を固定するセッションをさらに 250 件追加する。
         for (int index = 0; index < 250; index++) {
             bindings.admitSession(sessions, new RuntimeSessionRecord(
                     new RuntimeSession("harness", "extra-" + index,
@@ -289,6 +299,10 @@ class Issue13183AdversarialTest {
      * generation larger than the budget answers runtime_broker_runtime_lost
      * within a bounded wait instead of draining to completion inline, and
      * the next reclaim resumes.
+     *
+     * ドレインループの走査回数の上限により、1 回の回収が同期的に行う作業量を制限する。
+     * 上限に収まらない世代に対しては、その場で最後までドレインせず、一定の待ち時間内に
+     * runtime_broker_runtime_lost を返し、次の回収で続きを行う。
      */
     @Test
     void reclaimBeyondThePassBudgetAnswersLost() throws Exception {
@@ -313,6 +327,11 @@ class Issue13183AdversarialTest {
         // looping. The budget answers in about 2s; the 10s lease (a 40s
         // operation deadline) keeps a slow runner from answering on the
         // deadline instead, which the previous 3s lease did.
+        // セッション数は、1 回の回収に許された走査回数で解放できる数より多い。最初の処理箇所では消失の
+        // 証拠が未記録なので解放する前に戻り、次の 2 か所でそれぞれ 16 × 100 行をドレインする。
+        // 残る約 1600 件についてはループを続けず、回収は LOST の状態で止まる必要がある。
+        // 予算を使い切って応答するまで約 2 秒である。リースを 10 秒（操作期限 40 秒）にし、遅いランナー
+        // で以前の 3 秒リースのように操作期限の方で終了してしまうのを防ぐ。
         int sessionsToCreate = 3 * 16 * 100 + 1;
         for (int index = 0; index < sessionsToCreate; index++) {
             bindings.admitSession(sessions, new RuntimeSessionRecord(
@@ -341,6 +360,7 @@ class Issue13183AdversarialTest {
             assertEquals("runtime_broker_runtime_lost",
                     broker == null ? null : broker.getCode());
             // The drain made progress and stopped inside the budget.
+            // ドレインは進捗があり、定めた作業量の範囲で停止した。
             long remaining = sessions.countActiveByBinding(
                     first.getBindingId(), first.getGeneration());
             assertTrue(remaining > 0 && remaining < sessionsToCreate,
@@ -349,6 +369,7 @@ class Issue13183AdversarialTest {
         }
 
         // The next reclaim resumes where the budgeted one stopped.
+        // 次の回収は、作業量の上限に達した前回の中断地点から再開する。
         try (RuntimeBrokerService service = service(new ReclaimProvisioner(),
                 bindings, sessions, executions, "broker-three",
                 Duration.ofSeconds(10))) {
@@ -369,6 +390,10 @@ class Issue13183AdversarialTest {
      * close() must still shut the service down within a hard bound - no
      * deadlock between the renewal pool, the coordination scheduler, and
      * the closer.
+     *
+     * JDBC 呼び出し内で待機する定期更新は更新用モニターを保持する。それでも close() は一定時間内に
+     * サービスを停止する必要があり、更新プール、調整スケジューラー、クローズ担当の間でデッドロックし
+     * てはならない。
      */
     @Test
     void stalledRenewalTickDoesNotDeadlockClose() throws Exception {
@@ -412,6 +437,8 @@ class Issue13183AdversarialTest {
                     "no renewal tick entered the repository");
             // The tick is parked inside renewOperation while close() lands;
             // the bracket measures close() alone, not the whole test.
+            // close() が呼ばれるとき、定期更新は renewOperation 内で待機中である。区間計測の対象は
+            // close() だけで、テスト全体ではない。
             long closeStart = System.nanoTime();
             service.close();
             long closeElapsed = System.nanoTime() - closeStart;
@@ -428,7 +455,7 @@ class Issue13183AdversarialTest {
         }
     }
 
-    /** Provisioning that answers slowly, so renewal ticks fire mid-flight. */
+    /** Provisioning that answers slowly, so renewal ticks fire mid-flight. （プロビジョニングの応答を遅らせ、進行中に定期更新が動くようにする。） */
     private static final class SlowProvisioner extends ReclaimProvisioner {
         private final java.util.concurrent.ScheduledExecutorService delayer;
 
@@ -460,6 +487,13 @@ class Issue13183AdversarialTest {
      * obeys SIGTERM, so this covers the hook's {@code destroy()}; the
      * forcible fallback on the exit path is exercised by the close() and
      * release() escalation tests instead.
+     *
+     * ワーカーは生成時から starting に登録されるので、JVM 終了時にまだ準備完了のハンドシェイク中でも
+     * 終了フックが回収する必要がある。別の Broker JVM を起動し、プロビジョニング中にテストの合図で
+     * 自ら終了させ、ワーカーだけが残らなかったことを確認する。修正前はハンドシェイク後に初めて
+     * owned に登録しており、終了時はそこに到達せずワーカーが残っていた。子ワーカーは SIGTERM
+     * に従うので、このテストは終了フックの destroy() を検証する。終了時に強制停止へ移行する場合は
+     * close() と release() の段階的停止のテストで扱う。
      */
     @Test
     void exitHookReclaimsAWorkerStillInStartup() throws Exception {
@@ -501,6 +535,10 @@ class Issue13183AdversarialTest {
             // harness exits itself rather than being killed from here:
             // System.exit runs the shutdown hooks on every platform, while
             // destroy() would not run them on Windows.
+            // ハーネス内のタイマーではなくテストが JVM の終了時刻を決めるので、上の観測期間はタイミングの
+            // 競合に依存しない。外から強制終了せずハーネス自身を終了させる。System.exit
+            // ならどのプラットフォームでもシャットダウンフックが動くが、Windows で destroy() を使うと動か
+            // ないためである。
             Files.createFile(exitSignal);
             assertTrue(harness.waitFor(20, TimeUnit.SECONDS),
                     "the harness never exited; harness log: "
@@ -509,6 +547,9 @@ class Issue13183AdversarialTest {
             // running() rather than isAlive(): the JDK counts a zombie as
             // alive, and a worker killed at halt is reaped by whoever adopts
             // it, which a container runner's PID 1 may never do.
+            // 生存判定には running() を使う。JDK の isAlive() はゾンビも生存とみなす。停止時に終了させた
+            // ワーカーの回収は新しい親プロセスが担うため、コンテナランナーの PID 1 が回収しないことも
+            // ある。
             boolean leaked = ProcessHandle.of(worker)
                     .map(ProcessTrees::running).orElse(false);
             assertTrue(!leaked,
@@ -523,6 +564,9 @@ class Issue13183AdversarialTest {
             // spinning on the runner: nothing else ever stops it. Only kill
             // that pid while it still names a node worker, so a recycled pid
             // cannot take out an unrelated process.
+            // 上のアサーションに失敗しても、ランナー上でハーネスのワーカーを動かしたままにしてはならない。
+            // 他に停止するものはない。再利用された PID で無関係なプロセスを終了しないよう、その PID
+            // がまだ Node ワーカーを指しているときだけ終了する。
             ProcessHandle.of(worker)
                     .filter(handle -> handle.info().command()
                             .map(command -> command.contains("node"))
@@ -571,6 +615,9 @@ class Issue13183AdversarialTest {
             // only while that process still runs and still names a node
             // worker: a zombie counts as dead here, and the pid could be
             // recycled while the loop waits.
+            // ハーネスはすでに終了し、フックの猶予期間も過ぎている。このループが待つのは PID の回収だけで
+            // ある。プロセスが稼働中で、現在も Node ワーカーを指す場合だけ PID を信頼する。
+            // ここではゾンビを終了済みと数え、待機中に PID が再利用される可能性も考慮する。
             long pid = worker;
             boolean alive = true;
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
@@ -593,6 +640,8 @@ class Issue13183AdversarialTest {
             }
             // A failed assertion must not leave the wedged worker behind -
             // and must not kill an unrelated process holding a recycled pid.
+            // アサーションの失敗時に応答しないワーカーを残したり、再利用された PID を持つ無関係なプロセス
+            // を終了させたりしてはならない。
             ProcessHandle.of(worker)
                     .filter(handle -> handle.info().command()
                             .map(command -> command.contains("node"))
@@ -602,7 +651,7 @@ class Issue13183AdversarialTest {
         }
     }
 
-    /** The pid the harness printed, or -1 when it never got that far. */
+    /** The pid the harness printed, or -1 when it never got that far. （ハーネスが出力した PID。出力に至らなかった場合は -1。） */
     private static long reportedWorker(Path log) {
         try {
             return Files.readAllLines(log).stream()
@@ -658,6 +707,9 @@ class Issue13183AdversarialTest {
      * Harness JVM: starts provisioning a silent worker, waits for the test
      * to signal that it has been observed, and then exits mid-handshake on
      * its own so the shutdown hooks run.
+     *
+     * ハーネス用 JVM は応答しないワーカーのプロビジョニングを開始し、テストがそのワーカーを観測した
+     * 合図を待つ。その後、ハンドシェイクの途中で自ら終了してシャットダウンフックを動かす。
      */
     public static final class ExitHarnessMain {
         public static void main(String[] args) throws Exception {
@@ -672,6 +724,8 @@ class Issue13183AdversarialTest {
             // The worker never prints a ready line, so it stays in `starting`
             // for as long as this JVM lives. The deadline only bounds a
             // harness the test abandoned.
+            // ワーカーは準備完了行を一度も出力しないため、この JVM の存続中は starting のままである。
+            // 期限は、テストが放棄したハーネスの待機に上限を設けるためだけに使う。
             Instant giveUp = Instant.now().plusSeconds(60);
             while (!Files.exists(exitSignal)
                     && Instant.now().isBefore(giveUp)) {
@@ -703,6 +757,10 @@ class Issue13183AdversarialTest {
      * operation deadline is four times the operation lease, so a test that
      * drains thousands of rows needs a lease long enough to keep that
      * deadline ahead of its own wall clock.
+     *
+     * 操作用とディスパッチ用のリースを明示したサービス。実時間で測る操作期限は操作リースの 4
+     * 倍なので、数千行をドレインするテストには、実際の所要時間よりも後に期限が来る長さのリースが必要
+     * である。
      */
     private static RuntimeBrokerService service(RuntimeProvisioner provisioner,
             RuntimeBindingRepository bindings,

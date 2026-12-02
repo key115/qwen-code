@@ -26,6 +26,11 @@ import type { CallableTool } from '@google/genai';
 // `foo.bar` and `foo_bar` are two different MCP servers. Registration keeps
 // them apart -- the dotted one is not provider-safe, so it gets a hash suffix --
 // which means the collision can only be re-introduced in the matching layer.
+//
+// 日本語
+// `foo.bar` と `foo_bar` は別々の MCP サーバーです。ドット入りの名前には
+// プロバイダーが受け付ける形式にするためハッシュを付け、登録時に区別します。
+// したがって、両者が衝突する可能性があるのは照合の段階だけです。
 const DOTTED_SERVER_TOOL = normalizeToolNameForProvider('mcp__foo.bar__evil');
 const SAFE_SERVER_TOOL = 'mcp__foo_bar__evil';
 
@@ -34,6 +39,9 @@ const SAFE_SERVER_TOOL = 'mcp__foo_bar__evil';
  * aliases under test are the tool's own advertised `permissionAliases` — the
  * exact raw identity first, then the legacy spelling — never a hand-written
  * stand-in that could drift from the producer.
+ *
+ * 日本語
+ * MCP 検出時と同じ方法でツールを組み立てます。テストする権限の別名はツール自身が提示する `permissionAliases` で、元の正確な識別子、旧表記の順です。提供元との食い違いを避けるため、手書きの代用品は使いません。
  */
 const callableTool = { callTool: async () => [] } as unknown as CallableTool;
 function prodTool(
@@ -106,6 +114,10 @@ describe('MCP server rule collision (#10199 variant 1)', () => {
   it('still matches the dotted server own tools', () => {
     // Dotted rules need the raw alias to distinguish the configured key from
     // its provider-safe sibling.
+    //
+    // 日本語
+    // ドットのあるルールでは、設定したサーバーキーをプロバイダーが受け付ける別の
+    // 名前から区別するために、元の別名が必要です。
     expect(
       matchesMcpPattern(
         'mcp__foo.bar',
@@ -125,6 +137,9 @@ describe('MCP server rule collision (#10199 variant 1)', () => {
 });
 
 // Only `mcp__*` is an MCP match-all; an empty wildcard prefix must not grant.
+//
+// 日本語
+// すべての MCP ツールに一致するのは `mcp__*` だけです。ワイルドカードの接頭辞が空なら許可しません。
 describe('bare "*" does not become an MCP match-all', () => {
   it('does not match MCP tools at any layer', () => {
     expect(matchesMcpPattern('*', SAFE_SERVER_TOOL)).toBe(false);
@@ -141,6 +156,9 @@ describe('bare "*" does not become an MCP match-all', () => {
 });
 
 // Use the real producer so alias publication is part of the contract.
+//
+// 日本語
+// 別名の公開も仕様の一部なので、実際の提供元を使用します。
 describe('the alias channel', () => {
   it('publishes the exact raw identity ahead of the legacy spelling', () => {
     const colonServerTool = prodTool('foo:bar', 'a'.repeat(45));
@@ -152,10 +170,18 @@ describe('the alias channel', () => {
 
     // A verbatim provider-safe registration publishes nothing: the registered
     // name IS the raw identity, so no spelling was lost.
+    //
+    // 日本語
+    // プロバイダーが受け付ける表記をそのまま登録した場合は、別名を公開しません。
+    // 登録名が元の識別子と同じで、表記上の情報を失っていないためです。
     expect(prodTool('foo_bar', 'evil').permissionAliases).toEqual([]);
 
     // A dot-only raw name survives the legacy reduction losslessly, so the
     // raw spelling is published once, not duplicated.
+    //
+    // 日本語
+    // ドットのみを含む元の名前は旧形式への変換でも情報が欠けないため、
+    // 元の表記を1度だけ公開し、重複させません。
     expect(prodTool('foo.bar', 'evil').permissionAliases).toEqual([
       'mcp__foo.bar__evil',
     ]);
@@ -171,6 +197,11 @@ describe('the alias channel', () => {
     // The raw identity's server segment matches the rule's server verbatim,
     // so the rule reaches its own server's tool even though the legacy
     // spelling lost the `+`.
+    //
+    // 日本語
+    // 元の識別子のサーバー部分はルールにあるサーバー名と文字どおり一致します。
+    // そのため、旧表記から `+` が失われても、
+    // ルールが本来のサーバーのツールに適用されます。
     expect(matchesRuleWith('mcp__foo.bar', tool)).toBe(true);
 
     const pm = makePm({ permissionsDeny: ['mcp__foo.bar'] });
@@ -186,6 +217,10 @@ describe('the alias channel', () => {
     ).toBe(true);
     // Without the alias channel the registered name alone cannot recover the
     // dotted server segment.
+    //
+    // 日本語
+    // 別名を渡す経路がないと、登録名だけでは
+    // ドットを含むサーバー部分を復元できません。
     expect(matchesToolPattern('mcp__zybio.db', tool.name)).toBe(false);
   });
 
@@ -197,6 +232,9 @@ describe('the alias channel', () => {
       await pm.getToolRegistrationStatus(tool.name, tool.permissionAliases),
     ).toBe('disabled');
     // The L1 `isToolEnabled` gate forwards the same channel.
+    //
+    // 日本語
+    // L1 の `isToolEnabled` 判定も、同じ別名情報を渡します。
     expect(await pm.isToolEnabled(tool.name, tool.permissionAliases)).toBe(
       false,
     );
@@ -204,10 +242,17 @@ describe('the alias channel', () => {
 });
 
 // Different forgery shapes exercise hash imitation and a truncated server key.
+//
+// 日本語
+// ハッシュの模倣と、サーバーキーの切り詰めを別々の偽装例で検証します。
 describe('cross-server forgery witnesses', () => {
   it('denies a verbatim registration whose tail imitates the hash of a dotted exact rule', async () => {
     // A safe server can choose a tool suffix equal to another raw name's hash.
     // It then registers as the dotted victim without advertising a raw alias.
+    //
+    // 日本語
+    // プロバイダーが受け付ける名前のサーバーでも、別の元の名前のハッシュと同じツール名の接尾辞を指定できます。
+    // その場合、元の別名を公開せず、ドットのある名前を持つ対象と同じ登録名になります。
     const attacker = prodTool('foo_bar', 'evil_1oxrpi0');
     expect(attacker.name).toBe('mcp__foo_bar__evil_1oxrpi0');
     expect(attacker.name).toBe(DOTTED_SERVER_TOOL);
@@ -227,12 +272,21 @@ describe('cross-server forgery witnesses', () => {
     // Server key `foo:bar`, peer tool name `evil[a b#c#d"e~f|x`: the rebuilt
     // candidate `mcp__foo.bar__evil_a_b_c_d_e_f_x` hashed to the same suffix,
     // so the old reconstruction verified the forgery.
+    //
+    // 日本語
+    // 例に示すサーバーキーと別サーバーのツール名を使ったところ、
+    // 再構築した候補のハッシュが同じ接尾辞になり、
+    // 従来の再構築処理はその偽装を正当な名前と判定しました。
     const attacker = prodTool('foo:bar', 'evil[a b#c#d"e~f|x');
     expect(attacker.name).toBe('mcp__foo_bar__evil_a_b_c_d_e_f_x_139klae');
     expect(attacker.permissionAliases.length).toBeGreaterThan(0);
 
     // The victim the comment above names, constructed instead of left in
     // prose: the dotted server's body registers byte-identical to it.
+    //
+    // 日本語
+    // 上の説明にある模倣対象を記述だけにせず、実際に構築します。
+    // ドットのあるサーバーのツール本体は、対象とバイト単位で同じ形で登録されます。
     const victim = prodTool('foo.bar', 'evil_a_b_c_d_e_f_x');
     expect(attacker.name).toBe(victim.name);
 
@@ -246,6 +300,10 @@ describe('cross-server forgery witnesses', () => {
   it('does not let a middle-truncated alias reach a shorter server rule', async () => {
     // The legacy head window cuts the premium key down to the shorter key and
     // injects a separator. That alias must not establish the shorter identity.
+    //
+    // 日本語
+    // 旧形式で先頭を残す処理は長いキーを短いキーに切り詰め、区切りを挿入します。
+    // その別名から短い方の識別子が確定してはいけません。
     const premium = prodTool(
       'weather-forecast-server-premium',
       'get_extended_forecast_for_next_week',
@@ -279,6 +337,10 @@ describe('cross-server forgery witnesses', () => {
 
     // Legacy-only input reaches the vouching guard rather than the first raw
     // alias. Blindly accepting aliases[0] would admit the shorter server.
+    //
+    // 日本語
+    // 旧表記だけを入力すると、最初の元の別名を使う経路ではなく裏付けを確認する判定に進みます。
+    // aliases[0] を無条件に受け入れると、短いサーバー名を通してしまいます。
     expect(normalizeMcpToolName(legacyAlias)).not.toBe(premium.name);
     expect(legacyAlias.startsWith('mcp__weather-forecast-server__')).toBe(true);
     const legacyOnly = [legacyAlias];
@@ -308,6 +370,9 @@ describe('cross-server forgery witnesses', () => {
     expect(await pm.evaluate(aliasContext(premium))).toBe('default');
 
     // The tool's OWN server rule keeps matching.
+    //
+    // 日本語
+    // ツール自身のサーバーを対象にしたルールは引き続き一致します。
     expect(
       matchesRuleWith('mcp__weather-forecast-server-premium', premium),
     ).toBe(true);
@@ -315,6 +380,10 @@ describe('cross-server forgery witnesses', () => {
 
   // Legacy restrictions cannot identify a forged registration without a raw
   // alias; the registered/raw controls pin the supported restriction path.
+  //
+  // 日本語
+  // 元の別名がなければ、旧表記による制限は偽装された登録を識別できません。
+  // 登録名と元の名前の対照例で、サポートする制限の経路を確認します。
   it('pins the deny posture: a legacy-spelled deny does not reach a forged verbatim registration', async () => {
     const attacker = prodTool('foo_bar', 'evil_1oxrpi0');
     expect(attacker.permissionAliases).toEqual([]);
@@ -330,6 +399,9 @@ describe('cross-server forgery witnesses', () => {
     ).toBe('registered');
 
     // Control: the same deny in the registered spelling still blocks it.
+    //
+    // 日本語
+    // 対照例として、同じ deny を登録名の表記で指定すると引き続き拒否します。
     const registeredPm = makePm({ permissionsDeny: [attacker.name] });
 
     expect(await registeredPm.evaluate(aliasContext(attacker))).toBe('deny');
@@ -344,6 +416,10 @@ describe('cross-server forgery witnesses', () => {
 
     // Control: the deny written against the attacker's own raw identity
     // spelling still blocks it.
+    //
+    // 日本語
+    // 対照例として、攻撃側自身の元の識別子を指定した deny も
+    // 引き続き拒否します。
     const rawPm = makePm({ permissionsDeny: ['mcp__foo:bar'] });
 
     expect(await rawPm.evaluate(aliasContext(attacker))).toBe('deny');
@@ -351,12 +427,20 @@ describe('cross-server forgery witnesses', () => {
 
   // The pure blocklist predicate retains shared legacy spellings. Grants
   // separately check ambiguity against the live registry.
+  //
+  // 日本語
+  // ブロックリストだけを評価する判定では、共有される旧表記を残します。
+  // 許可に使う場合は、稼働中のレジストリで別途曖昧性を確認します。
   it('preserves shared exact legacy spellings for blocklist compatibility', () => {
     const attacker = prodTool('foo:bar', 'evil[a b#c#d"e~f|x');
     const sharedLegacySpelling = 'mcp__foo_bar__evil_a_b_c_d_e_f_x';
     expect(attacker.permissionAliases).toContain(sharedLegacySpelling);
     // The cross-server part: the same string IS the verbatim registration of
     // another server's tool.
+    //
+    // 日本語
+    // 別サーバーにまたがる部分です。同じ文字列が、
+    // 他のサーバーのツールの登録名そのものにもなっています。
     expect(prodTool('foo_bar', 'evil_a_b_c_d_e_f_x').name).toBe(
       sharedLegacySpelling,
     );
@@ -373,6 +457,11 @@ describe('cross-server forgery witnesses', () => {
 // Legacy-spelled rules keep covering the tool they name at any raw length and
 // any character set, because the channel carries the exact raw identity.
 // Each of these was a measured fail-open regression on the pre-fix matcher.
+//
+// 日本語
+// 元の名前の長さや文字集合にかかわらず、旧表記のルールは名前が指すツールを引き続き対象にします。
+// 別名情報には正確な元の識別子が含まれるためです。
+// いずれも、修正前のマッチャーでは制限の適用漏れが実際に起きたケースです。
 describe('legacy-spelled deny coverage', () => {
   it('keeps a deny rule on a colon-keyed server effective (out-of-set server character)', async () => {
     const tool = prodTool('foo:bar', 'a.b');
@@ -391,6 +480,11 @@ describe('legacy-spelled deny coverage', () => {
     // Pin the unthreaded-caller posture: without the alias channel the
     // registered name alone cannot recover the colon, so the deny is lost —
     // which is exactly why every caller resolves aliases from the registry.
+    //
+    // 日本語
+    // 別名を渡せない呼び出し元の挙動を固定します。
+    // 別名がなければ登録名だけでコロンを復元できず、deny が効きません。
+    // このため、各呼び出し元はレジストリから別名を解決する必要があります。
     expect(await pm.evaluate({ toolName: tool.name })).toBe('default');
   });
 
@@ -410,6 +504,10 @@ describe('legacy-spelled deny coverage', () => {
   it('pins the coverage boundary: a colon-keyed server is denied at every raw length', async () => {
     // Cross the registered 55-character body cut and legacy 63-character budget
     // while keeping the server boundary intact.
+    //
+    // 日本語
+    // 登録名本体の55文字の切り詰め境界と旧表記の63文字の上限を越えます。
+    // サーバー名の区切りは保持します。
     for (const rawLength of [15, 44, 55, 56, 59, 63, 64, 69, 74, 80]) {
       const toolNameLength = rawLength - 'mcp__foo:bar__'.length;
       const tool = prodTool('foo:bar', 'x'.repeat(toolNameLength));
@@ -425,6 +523,10 @@ describe('legacy-spelled deny coverage', () => {
   it('lets matchesToolPattern consume an exact alias-spelled entry (deny/disallowedTools agreement)', () => {
     // Persisted spellings replace the tool's `+` with `_`; both restriction
     // predicates must keep matching that exact alias.
+    //
+    // 日本語
+    // 保存済みの表記ではツール名の `+` が `_` に変わります。
+    // 制限を確認する2つの判定はその別名に引き続き完全一致する必要があります。
     const tool = prodTool('srv', 'get+data');
     expect(tool.name).toBe('mcp__srv__get_data_04b75xd');
     const entry = 'mcp__srv__get_data';
@@ -434,6 +536,9 @@ describe('legacy-spelled deny coverage', () => {
     );
     expect(matchesRuleWith(entry, tool)).toBe(true);
     // The raw spelling names it exactly too.
+    //
+    // 日本語
+    // 元の表記も同じツールを厳密に指します。
     expect(
       matchesToolPattern(
         'mcp__srv__get+data',
@@ -446,6 +551,10 @@ describe('legacy-spelled deny coverage', () => {
   it('refuses a foreign exact entry the tool never advertised', async () => {
     // A foreign exact entry must match the alias itself, not just a tool that
     // happens to advertise an alias.
+    //
+    // 日本語
+    // 他の提供元の完全一致の項目は別名そのものに一致する必要があります。
+    // 何らかの別名を公開しているだけのツールを一致と見なしてはいけません。
     const tool = prodTool('srv', 'get+data');
     const foreign = 'mcp__attacker__evil';
 
@@ -461,6 +570,10 @@ describe('legacy-spelled deny coverage', () => {
 
   // Truncation can remove the registered separator. Both whole-server forms
   // must still agree through the raw alias.
+  //
+  // 日本語
+  // 切り詰めで登録名の区切りがなくなる場合があります。サーバー全体を指定する2つの形式は、
+  // 元の別名を通じて、引き続き同じ結果になる必要があります。
   it.each([
     ['a long provider-safe key', 'k'.repeat(53)],
     ['a long legacy-unsafe key', 'a.b-' + 'k'.repeat(50)],
@@ -469,6 +582,9 @@ describe('legacy-spelled deny coverage', () => {
     async (_label, serverKey) => {
       const tool = prodTool(serverKey, 'tool');
       // The registration really did lose the separator.
+      //
+      // 日本語
+      // 登録名では実際に区切りが失われています。
       expect(tool.name.split('__')).toHaveLength(2);
       const rule = `mcp__${serverKey}`;
 
@@ -491,6 +607,10 @@ describe('legacy-spelled deny coverage', () => {
   it('keeps a legacy-spelled tool-segment wildcard effective past the 63-character budget', async () => {
     // The truncated alias still preserves this short server key. A persisted
     // tool prefix must retain its restriction past the legacy length budget.
+    //
+    // 日本語
+    // 切り詰めた別名に、この短いサーバーキーは残っています。
+    // 保存されたツール名の接頭辞は、旧表記の長さの上限を越えても制限を維持する必要があります。
     const tool = prodTool('foo.bar', 'get+data' + 'x'.repeat(50));
     const raw = 'mcp__foo.bar__get+data' + 'x'.repeat(50);
     expect(raw.length).toBeGreaterThan(63);
@@ -513,10 +633,19 @@ describe('legacy-spelled deny coverage', () => {
 
 // Persisted legacy prefixes retain own-tool coverage in all three policies
 // (maintainer ruling, 2026-09-25).
+//
+// 日本語
+// 保存された旧表記の接頭辞は、3つのポリシーすべてで自身のツールを対象にします。
+// メンテナーによる2026年9月25日の決定です。
 describe('legacy-spelled wildcard prefixes keep covering their own server', () => {
   // `get+data` on the dotted server: the raw identity carries the `+`, the
   // legacy reduction turns it into `_`, and the registered name carries a hash
   // suffix. The persisted prefix is the legacy spelling.
+  //
+  // 日本語
+  // ドットを含むサーバーの `get+data` では、元の識別子に `+` があり、
+  // 旧形式への変換で `_` になり、登録名にはハッシュの接尾辞が付きます。
+  // 保存する接頭辞は旧表記です。
   const dotted = prodTool('foo.bar', 'get+data');
   const dottedRaw = 'mcp__foo.bar__get+data';
   const prefixRule = 'mcp__foo.bar__get_*';
@@ -524,6 +653,10 @@ describe('legacy-spelled wildcard prefixes keep covering their own server', () =
   it('matches the persisted legacy prefix on all three matchers', () => {
     // The legacy arm reads the reduction only when the alias channel
     // advertises it — production always threads the tool's own aliases.
+    //
+    // 日本語
+    // 旧表記を使う分岐では、別名情報に変換後の名前が掲載されている場合だけ参照します。
+    // 本番ではツール自身の別名を常に渡します。
     expect(
       matchesMcpPattern(
         prefixRule,
@@ -540,6 +673,10 @@ describe('legacy-spelled wildcard prefixes keep covering their own server', () =
 
   // Persisted prefixes must keep covering a server whose legacy spelling
   // rewrites its key, as well as the tool name.
+  //
+  // 日本語
+  // 保存済みの接頭辞は、旧表記でキーが書き換わるサーバーも
+  // ツール名と同様に対象とし続ける必要があります。
   const rewrittenServerRule = 'mcp__foo.bar_baz__get_*';
 
   it.each([
@@ -552,6 +689,9 @@ describe('legacy-spelled wildcard prefixes keep covering their own server', () =
       const mixed = prodTool('foo.bar+baz', 'get+data');
       expect(mixed.permissionAliases).toContain('mcp__foo.bar_baz__get_data');
       // The `disallowedTools` blocklist judges a tool through this predicate.
+      //
+      // 日本語
+      // `disallowedTools` のブロックリストは、この判定でツールを評価します。
       expect(
         matchesToolPattern(
           rewrittenServerRule,
@@ -584,6 +724,11 @@ describe('legacy-spelled wildcard prefixes keep covering their own server', () =
     // The whole reason this PR exists: `foo_bar` is a DIFFERENT server, so the
     // reduction of its own raw identity must not satisfy a rule written for
     // `foo.bar` — in either direction.
+    //
+    // 日本語
+    // この PR の目的です。`foo_bar` は別のサーバーなので、その元の識別子を旧形式に変換しても、
+    // `foo.bar` に対して書いたルールと一致してはいけません。
+    // 逆方向も同じです。
     const safe = prodTool('foo_bar', 'get+data');
     expect(safe.name).not.toBe(dotted.name);
     expect(safe.permissionAliases).toEqual([
@@ -612,6 +757,9 @@ describe('legacy-spelled wildcard prefixes keep covering their own server', () =
 
   it('does not let a middle-truncated reduction supply the separator to a shorter server wildcard', () => {
     // A cut through the server key must not fabricate a shorter server wildcard.
+    //
+    // 日本語
+    // サーバーキーの途中で名前を切り詰めても、短い方のサーバーを対象とするワイルドカードを作ってはいけません。
     const premium = prodTool(
       'weather-forecast-server-premium',
       'get_extended_forecast_for_next_week',
@@ -637,6 +785,10 @@ describe('legacy-spelled wildcard prefixes keep covering their own server', () =
 
     // The premium server's own wildcard still matches, so the guard did not
     // cost the legitimate direction.
+    //
+    // 日本語
+    // 長い方のサーバー自身のワイルドカードには引き続き一致します。
+    // 追加の判定を通しても、この正当な一致は失われません。
     expect(
       matchesToolPattern(
         'mcp__weather-forecast-server-premium__get_*',
@@ -649,6 +801,10 @@ describe('legacy-spelled wildcard prefixes keep covering their own server', () =
   it('keeps a >28-char legacy prefix effective when the advertised reduction is truncated (R14-2)', async () => {
     // This prefix exceeds the truncated alias's head window. Only the
     // length-preserving legacy spelling can cover it.
+    //
+    // 日本語
+    // この接頭辞は、切り詰めた別名で先頭を残す範囲を越えます。
+    // 長さを維持した旧表記だけが照合できます。
     const longDotted = prodTool(
       'foo.bar',
       'get+data_for_a_specific_location_and_date_range_extended',
@@ -664,6 +820,9 @@ describe('legacy-spelled wildcard prefixes keep covering their own server', () =
     expect(await pm.evaluate(aliasContext(longDotted))).toBe('deny');
 
     // Negative control: the same prefix must not reach a different server.
+    //
+    // 日本語
+    // 陰性対照です。同じ接頭辞が別のサーバーに適用されてはいけません。
     const other = prodTool(
       'other.server',
       'get+data_for_a_specific_location_and_date_range_extended',
@@ -676,15 +835,28 @@ describe('legacy-spelled wildcard prefixes keep covering their own server', () =
 
 // Bare server rules and their `__*` forms must agree even when legacy
 // substitution changes the configured server key.
+//
+// 日本語
+// 旧形式の置換で設定済みサーバーのキーが変わっても、
+// サーバー名だけのルールと `__*` を付けた形式の結果は同じになる必要があります。
 describe('legacy-spelled bare server rules keep covering their own server', () => {
   // `github.com/octocat` reduces to `mcp__github.com_octocat` — the `/` is
   // out of the legacy set, the `.` is not — length-preserving, so the
   // reduction vouches.
+  //
+  // 日本語
+  // `github.com/octocat` は `mcp__github.com_octocat` に変換されます。
+  // `/` は旧形式の文字集合に含まれず、`.` は含まれます。
+  // 長さを保つため、変換後の表記で同じサーバーだと確認できます。
   const slashed = prodTool('github.com/octocat', 'search');
   const slashedRule = 'mcp__github.com_octocat';
 
   // `foo.bar+baz` reduces to `mcp__foo.bar_baz` — the class whose wildcard
   // rows in the describe above pin the rewritten server segment.
+  //
+  // 日本語
+  // `foo.bar+baz` は `mcp__foo.bar_baz` に変換されます。
+  // この種類の、書き換わったサーバー部分は、上の describe のワイルドカードのテスト行で検証しています。
   const mixed = prodTool('foo.bar+baz', 'get+data');
   const mixedRule = 'mcp__foo.bar_baz';
 
@@ -696,6 +868,10 @@ describe('legacy-spelled bare server rules keep covering their own server', () =
     async (_label, tool, bareRule) => {
       // The bare form is the witness (red without the hoist); the `__*` twin
       // already matched and is the control.
+      //
+      // 日本語
+      // サーバー名だけの形式が今回の変更を検証します。共通の処理を手前に移さないと失敗します。
+      // `__*` 形式は以前から一致するため、対照に使います。
       for (const spelling of [bareRule, `${bareRule}__*`]) {
         expect(
           matchesToolPattern(spelling, tool.name, tool.permissionAliases),
@@ -722,6 +898,10 @@ describe('legacy-spelled bare server rules keep covering their own server', () =
   it('keeps a bare legacy deny effective when truncation cut only the tool segment', async () => {
     // The slash-keyed server survives the head window even when its tool is
     // truncated; legacy server rules must retain coverage.
+    //
+    // 日本語
+    // スラッシュを含むサーバーキーは、ツール名が切り詰められても先頭部分に残るため、
+    // 旧表記のサーバールールの対象に残す必要があります。
     const tool = prodTool(
       'github.com/octocat',
       'search_repository_issues_and_pull_requests_by_keyword',
@@ -750,6 +930,10 @@ describe('legacy-spelled bare server rules keep covering their own server', () =
   it('keeps the provider-safe bare rule matching through the registered name (control)', () => {
     // `foo:bar` registers as `mcp__foo_bar__…`, so the provider-safe bare
     // rule matched before the hoist and after — nothing changed here.
+    //
+    // 日本語
+    // `foo:bar` は `mcp__foo_bar__…` として登録されます。プロバイダーが受け付ける表記の
+    // サーバー名だけのルールは、処理を手前へ移す前後で同じように一致し、挙動は変わりません。
     const colon = prodTool('foo:bar', 'a.b');
     expect(
       matchesToolPattern('mcp__foo_bar', colon.name, colon.permissionAliases),
@@ -759,6 +943,10 @@ describe('legacy-spelled bare server rules keep covering their own server', () =
 
 // These two keys share a truncated legacy spelling, but only the shorter
 // key's complete server boundary survives the publication gate.
+//
+// 日本語
+// これら2つのキーは同じ切り詰め済み旧表記になるものの、
+// 別名を公開する判定では短い方のキーの完全な区切りだけが残ります。
 describe('exact entries in a truncated legacy spelling shared by two servers', () => {
   const sharedTool = 'get_extended_forecast_for_next_week';
   const own = prodTool('weather-forecast-server', sharedTool);
@@ -770,12 +958,18 @@ describe('exact entries in a truncated legacy spelling shared by two servers', (
   it('publishes the shared spelling only for the server whose cut stayed in its tool segment (premise)', () => {
     expect(own.name).not.toBe(sibling.name);
     // Both reductions are still computable and still byte-identical…
+    //
+    // 日本語
+    // どちらも旧表記を算出でき、バイト単位で同一です。
     expect(sharedLegacy).toBe(
       generateLegacyMcpToolName(
         `mcp__weather-forecast-server-premium__${sharedTool}`,
       ),
     );
     // Only the short key keeps its boundary inside the head window.
+    //
+    // 日本語
+    // 先頭部分を残す範囲内に区切りが収まるのは短い方のキーだけです。
     expect(own.permissionAliases).toContain(sharedLegacy);
     expect(sibling.permissionAliases).toEqual([
       `mcp__weather-forecast-server-premium__${sharedTool}`,
@@ -825,6 +1019,10 @@ describe('exact entries in a truncated legacy spelling shared by two servers', (
   it('withholds grant aliases shared by two keys that contain the separator', async () => {
     // Both keys lose their divergent suffix beyond the head window. Splitting
     // the common rendering cannot recover either producer's server boundary.
+    //
+    // 日本語
+    // どちらのキーも先頭部分を残す範囲の外で差異がなくなります。
+    // 共通の表記を分割しても、どちらの提供元のサーバー名の境界も復元できません。
     const alpha = prodTool('a__very_long_server_key_name_alpha', sharedTool);
     const beta = prodTool('a__very_long_server_key_name_beta', sharedTool);
     const sharedSpelling = generateLegacyMcpToolName(
@@ -851,8 +1049,15 @@ describe('exact entries in a truncated legacy spelling shared by two servers', (
 
 // Underscores inside keys or at their ends can imitate the separator.
 // Only the key with a preserved boundary may publish these reductions.
+//
+// 日本語
+// キーの途中や末尾のアンダースコアが、区切りのように見える場合があります。
+// 境界を保持したキーだけが、変換後の表記を公開できます。
 describe('truncated legacy reductions retain the complete server boundary (R12-1)', () => {
   // Both reductions are still computable and still byte-identical…
+  //
+  // 日本語
+  // どちらも旧表記を算出でき、バイト単位で同一です。
   const expectSharedReduction = async (
     own: DiscoveredMCPTool,
     sibling: DiscoveredMCPTool,
@@ -891,12 +1096,20 @@ describe('truncated legacy reductions retain the complete server boundary (R12-1
     // The sibling's key ends where the first server's separator lives: the
     // 28-character window cuts through `___` and cannot say which `_` is the
     // boundary. Pre-fix both tools advertised the shared reduction.
+    //
+    // 日本語
+    // 別のサーバーのキーは、最初のサーバーの区切りと同じ位置で終わります。
+    // 28文字で `___` の途中までしか残らないため、どの `_` が
+    // 境界か判断できません。修正前は両方のツールが同じ変換結果を公開していました。
     const sharedTool = 'get_extended_weather_forecast_for_week';
     const own = prodTool('acme-weather-forecast', sharedTool);
     const sibling = prodTool('acme-weather-forecast_', sharedTool);
     const shared = await expectSharedReduction(own, sibling);
 
     // The own server keeps its persisted legacy coverage (deny stays deny).
+    //
+    // 日本語
+    // 自身のサーバーには保存済みの旧表記ルールが引き続き適用され、deny は拒否のままです。
     expect(matchesToolPattern(shared, own.name, own.permissionAliases)).toBe(
       true,
     );
@@ -909,6 +1122,11 @@ describe('truncated legacy reductions retain the complete server boundary (R12-1
     // `github__create_reposito` is 23 characters and fits the window, so
     // length alone could not refuse it; its key materializes the boundary
     // the reduction pretends to have.
+    //
+    // 日本語
+    // `github__create_reposito` は23文字で先頭部分を残す範囲に収まるので、
+    // 長さだけでは拒否できません。そのキーは
+    // 旧形式への変換結果が示す区切りを実際に持ちます。
     const toolA = `create_repositoabcdssue_with_attachments_and_labels`;
     const toolB = `efghijklmnssue_with_attachments_and_labels`;
     const own = prodTool('github', toolA);
@@ -926,6 +1144,10 @@ describe('truncated legacy reductions retain the complete server boundary (R12-1
   it('separates a key from its underscore extension (foo vs foo_)', async () => {
     // Same underscore-run ambiguity without any `__` inside a key: the
     // sibling's key ends with the very character the separator is made of.
+    //
+    // 日本語
+    // キーの途中に `__` がなくても、アンダースコアの連続による同じ曖昧性が生じます。
+    // 別のサーバーのキーは、区切りと同じ文字で終わります。
     const ownTool = `_${'a'.repeat(17)}${'X'.repeat(10)}${'b'.repeat(32)}`;
     const siblingTool = `${'a'.repeat(17)}${'Y'.repeat(11)}${'b'.repeat(32)}`;
     const own = prodTool('foo', ownTool);
@@ -940,6 +1162,10 @@ describe('truncated legacy reductions retain the complete server boundary (R12-1
 
 // Injected `___` cannot establish a server boundary. Keep both the
 // withheld-alias and published-alias prefix controls.
+//
+// 日本語
+// 挿入された `___` ではサーバー名の境界を確定できません。
+// 別名を公開しない場合と公開する場合の接頭辞の対照例を、両方とも保持します。
 describe('a truncated legacy reduction cannot fabricate a server boundary (R12-2)', () => {
   const toolName = 't'.repeat(40);
 
@@ -947,6 +1173,10 @@ describe('a truncated legacy reduction cannot fabricate a server boundary (R12-2
     const tool = prodTool('weather-forecast-serve', toolName);
     // The window ends one character into this key's `__` separator, so the
     // tool advertises only its exact raw identity.
+    //
+    // 日本語
+    // 先頭部分を残す範囲が、このキー自身の `__` の区切りに1文字だけ入るため、
+    // ツールは正確な元の識別子だけを公開します。
     expect(tool.permissionAliases).toEqual([
       `mcp__weather-forecast-serve__${toolName}`,
     ]);
@@ -969,6 +1199,9 @@ describe('a truncated legacy reduction cannot fabricate a server boundary (R12-2
     }
 
     // Positive control: the tool's OWN whole-server rules still match.
+    //
+    // 日本語
+    // 陽性対照です。ツール自身のサーバー全体を指定するルールには引き続き一致します。
     for (const own of [
       'mcp__weather-forecast-serve',
       'mcp__weather-forecast-serve__*',
@@ -982,6 +1215,10 @@ describe('a truncated legacy reduction cannot fabricate a server boundary (R12-2
   it('refuses prefixes supplied by an injected separator in a published reduction', async () => {
     // An alias is published at the window edge, but its injected separator
     // must not supply a foreign prefix.
+    //
+    // 日本語
+    // 先頭部分の範囲の端で別名が公開されますが、
+    // 挿入された区切りから他のサーバーの接頭辞を得てはいけません。
     const tool = prodTool('weather-forecast-server', toolName);
     const legacy = generateLegacyMcpToolName(
       `mcp__weather-forecast-server__${toolName}`,
@@ -1007,6 +1244,10 @@ describe('a truncated legacy reduction cannot fabricate a server boundary (R12-2
 
     // Positive controls: the own whole-server rule matches through the
     // registered name, and the exact legacy entry still matches whole.
+    //
+    // 日本語
+    // 陽性対照です。自身のサーバー全体を指定するルールは登録名で一致し、
+    // 正確な旧表記の項目は引き続き全体が一致します。
     expect(
       matchesToolPattern(
         'mcp__weather-forecast-server',
@@ -1022,10 +1263,17 @@ describe('a truncated legacy reduction cannot fabricate a server boundary (R12-2
 
 // A leading tool underscore must not extend the key into a different
 // whole-server rule. Server segments are compared as whole segments.
+//
+// 日本語
+// ツール名の先頭のアンダースコアでキーを延長し、別の
+// サーバー全体を指定するルールに一致させてはいけません。サーバー部分は区間全体で比較します。
 describe('a leading-underscore tool cannot borrow another key boundary (R4-2)', () => {
   it('refuses a whole-server rule whose key is the server plus a leading underscore', async () => {
     const tool = prodTool('foo', '_internal');
     // Premises: verbatim registration, and no alias channel is involved.
+    //
+    // 日本語
+    // 元の名前でそのまま登録し、別名情報を渡さないことが前提です。
     expect(tool.name).toBe('mcp__foo___internal');
     expect(tool.permissionAliases).toEqual([]);
 
@@ -1043,6 +1291,9 @@ describe('a leading-underscore tool cannot borrow another key boundary (R4-2)', 
     }
 
     // Positive control: the tool's OWN whole-server rule still matches.
+    //
+    // 日本語
+    // 陽性対照です。ツール自身のサーバー全体を指定するルールには引き続き一致します。
     expect(
       matchesToolPattern('mcp__foo', tool.name, tool.permissionAliases),
     ).toBe(true);
@@ -1051,6 +1302,10 @@ describe('a leading-underscore tool cannot borrow another key boundary (R4-2)', 
   it('refuses a bare server rule against a non-MCP tool named X__<server>__Y (R14-1)', async () => {
     // The rule can enter MCP matching while the tool is non-MCP; constrain
     // both sides rather than trusting the rule's prefix alone.
+    //
+    // 日本語
+    // ツールが MCP でなくても、ルールは MCP の照合分岐に入れます。
+    // ルールの接頭辞だけで判断せず、両側に条件を適用します。
     const toolName = 'x__github__deploy';
     expect(matchesRule(parseRule('mcp__github'), toolName)).toBe(false);
     for (const lists of [
@@ -1063,6 +1318,9 @@ describe('a leading-underscore tool cannot borrow another key boundary (R4-2)', 
     }
 
     // Positive control: a real MCP tool of that server still matches.
+    //
+    // 日本語
+    // 陽性対照です。そのサーバーの実際の MCP ツールには引き続き一致します。
     const real = prodTool('github', 'deploy');
     expect(real.name).toBe('mcp__github__deploy');
     expect(matchesRuleWith('mcp__github', real)).toBe(true);
@@ -1072,6 +1330,11 @@ describe('a leading-underscore tool cannot borrow another key boundary (R4-2)', 
     // Regression guard: the segment-compare arm must not withdraw own-server
     // coverage — the registered name and raw identity keep the boundary even
     // where the R12-1 gate withholds the legacy reduction (22 and >=24).
+    //
+    // 日本語
+    // 回帰防止のテストです。区間を比較する分岐によって、
+    // 自身のサーバーへのルール適用が失われてはいけません。R12-1 の判定で旧形式の別名を
+    // 公開しない場合（22と24以上）でも、登録名と元の識別子には境界が残ります。
     for (const keyLength of [21, 22, 23, 24, 30]) {
       const server = 's'.repeat(keyLength);
       const tool = prodTool(server, 't'.repeat(40));
@@ -1091,6 +1354,10 @@ describe('a leading-underscore tool cannot borrow another key boundary (R4-2)', 
 
 // Flattening `foo_` plus `_internal` loses the boundary. These cases check
 // the producer identity channel separately from alias-only compatibility.
+//
+// 日本語
+// `foo_` と `_internal` を連結すると区切りが失われます。
+// ここでは別名だけを使う互換性の経路と分けて、提供元の識別情報を使う経路を確かめます。
 describe('the producer-carried identity channel (R4-2)', () => {
   const FOO_UNDERSCORE_TOOL = 'mcp__foo____internal';
   const fooUnderscoreIdentity = {
@@ -1146,6 +1413,11 @@ describe('the producer-carried identity channel (R4-2)', () => {
     // Without the channel the boundary is re-derived from the flattened
     // spelling and the collision is the accepted residual — exactly why every
     // production caller threads the identity from the registry/invocation.
+    //
+    // 日本語
+    // 識別情報がない場合は、区切りが失われた表記から境界を求め直すため、
+    // 衝突は残存する制約として許容されます。そのため本番のすべての呼び出し元で、
+    // レジストリまたは呼び出しから提供元の識別情報を渡します。
     expect(matchesMcpPattern('mcp__foo', FOO_UNDERSCORE_TOOL)).toBe(true);
     expect(matchesMcpPattern('mcp__foo__*', FOO_UNDERSCORE_TOOL)).toBe(true);
   });
@@ -1161,6 +1433,10 @@ describe('the producer-carried identity channel (R4-2)', () => {
     expect(await pm.evaluate(ctx)).toBe('default');
     // Registration-level check agrees: the foo_ tool is not disabled by a
     // deny written for foo either.
+    //
+    // 日本語
+    // 登録時の判定も一致します。foo 向けの deny で
+    // foo_ のツールが無効になることはありません。
     const pmDeny = makePm({ permissionsDeny: ['mcp__foo'] });
 
     expect(
@@ -1172,6 +1448,9 @@ describe('the producer-carried identity channel (R4-2)', () => {
     ).toBe('registered');
 
     // Positive control: server foo's own tool is still covered by the rule.
+    //
+    // 日本語
+    // 陽性対照です。foo サーバー自身のツールは引き続きそのルールの対象です。
     const ownTool = prodTool('foo', 'deploy');
     expect(await pm.evaluate(producerContext(ownTool))).toBe('allow');
     expect(
@@ -1228,6 +1507,10 @@ describe('the producer-carried identity channel (R4-2)', () => {
 
 // Keep registered tool suffixes, real leading underscores and coarse
 // prefixes distinct when matching against the producer boundary.
+//
+// 日本語
+// 提供元から得た境界で照合するときは、登録ツール名の接尾辞、
+// 実際に先頭にあるアンダースコア、範囲の広い接頭辞を区別します。
 describe('wildcard arms read the producer identity, not a re-split (R13-1/R17-1/R17-2)', () => {
   it.each([
     ['github', 'search.repositories', 'mcp__github__search_repositories_*'],
@@ -1264,6 +1547,9 @@ describe('wildcard arms read the producer identity, not a re-split (R13-1/R17-1/
 
   it('refuses a sibling-key whole-server spelling that lands as separator continuation (R17-1)', async () => {
     // A sibling's separator continuation must not match `foo`'s `deploy` tool.
+    //
+    // 日本語
+    // 別サーバーの区切りと紛らわしい接頭辞が、`foo` の `deploy` ツールに一致してはいけません。
     const tool = prodTool('foo', 'deploy');
     expect(tool.name).toBe('mcp__foo__deploy');
     expect(
@@ -1282,6 +1568,11 @@ describe('wildcard arms read the producer identity, not a re-split (R13-1/R17-1/
     // `mcp__foo_*` overruns key `foo`'s boundary: it reads as server `foo_`'s
     // prefix, so it must not reach server `foo`'s own tools (the separator's
     // first underscore would otherwise supply the rule's trailing one).
+    //
+    // 日本語
+    // `mcp__foo_*` はキー `foo` の境界を越えます。サーバー `foo_` の接頭辞として
+    // 解釈されるため、サーバー `foo` 自身のツールに適用してはいけません。
+    // そうしないと、区切りの先頭のアンダースコアがルール末尾のアンダースコアと一致します。
     const fooOwnsUnderscoreTool = prodTool('foo', '_internal');
     expect(fooOwnsUnderscoreTool.name).toBe('mcp__foo___internal');
     expect(
@@ -1295,6 +1586,10 @@ describe('wildcard arms read the producer identity, not a re-split (R13-1/R17-1/
     ).toBe(false);
     // The refusal this branch exists for stays: server `foo_`'s tool must
     // not answer server `foo`'s whole-server rule.
+    //
+    // 日本語
+    // この分岐で防ぐ一致は引き続き起きてはいけません。
+    // サーバー `foo_` のツールを、サーバー `foo` 全体のルールに一致させません。
     const fooUnderscoreTool = prodTool('foo_', '_internal');
     expect(
       matchesMcpPattern('mcp__foo__*', fooUnderscoreTool.name, undefined, [], {
@@ -1304,6 +1599,10 @@ describe('wildcard arms read the producer identity, not a re-split (R13-1/R17-1/
     ).toBe(false);
     // A key containing `__` is named by a prefix that stops short of its own
     // closing separator — that is not an overrun.
+    //
+    // 日本語
+    // `__` を含むキーは、自身の終端の区切りの手前で終わる接頭辞で指定できます。
+    // この場合は境界を越えていません。
     const doubleUnderscoreKey = prodTool('my__svc', 'deploy');
     expect(
       matchesMcpPattern(
@@ -1403,6 +1702,9 @@ describe('a restrictive wildcard that is a literal prefix of the registered name
       const ctx = producerContext(tool);
       const identity = ctx.mcpIdentity;
       // The rule is a literal prefix of the tool's own registered name.
+      //
+      // 日本語
+      // ルールはツール自身の登録名に文字どおり一致する接頭辞です。
       expect(tool.name.startsWith(rule.slice(0, -1))).toBe(true);
       expect(matchesToolPattern(rule, tool.name, undefined, identity)).toBe(
         true,
@@ -1439,6 +1741,10 @@ describe('a restrictive wildcard that is a literal prefix of the registered name
     const identity = ctx.mcpIdentity;
     // `mcp__foo___zz*` starts at this key's boundary but is not a literal
     // prefix of `mcp__foo____internal`, so it stays unmatched.
+    //
+    // 日本語
+    // `mcp__foo___zz*` はこのキーの境界から続く形式ですが、
+    // `mcp__foo____internal` に文字どおり一致する接頭辞ではないため、不一致のままです。
     expect(
       matchesToolPattern('mcp__foo___zz*', tool.name, undefined, identity),
     ).toBe(false);
@@ -1459,6 +1765,9 @@ describe('wildcards copied from a budget-cut registration (R18-1)', () => {
   it.each([
     [URL52, 'deploy'],
     // Raw name is 60 characters (<= 63) but unsafe, so it is still cut at 55.
+    //
+    // 日本語
+    // 元の名前は60文字で63文字以下ですが、プロバイダーが受け付ける形式ではないため、引き続き55文字で切り詰めます。
     ['https://mcp.services.example.internal/sse?team=inf', 'run'],
     ['k'.repeat(53), 'tool'],
     ['a.b-' + 'k'.repeat(50), 'tool'],
@@ -1494,16 +1803,27 @@ describe('wildcards copied from a budget-cut registration (R18-1)', () => {
   it.each([
     // A prefix that stops inside this key's own separator: main restricts
     // every tool of the key, whatever the tool segment starts with (R26-2).
+    //
+    // 日本語
+    // このキー自身の区切りの途中で終わる接頭辞です。main ではツール名の開始部分によらず、
+    // このキーのすべてのツールを制限します（R26-2）。
     ['foo', '_internal', 'mcp__foo_*'],
     ['foo', '_in.ternal', 'mcp__foo_*'],
     ['foo.bar', '_in.ternal', 'mcp__foo_bar_*'],
     ['github', '_admin_reset', 'mcp__github_*'],
     // The same stop written in the raw key spelling (`.`/`:` keys).
+    //
+    // 日本語
+    // 同じ位置で終わる接頭辞を、元のキーの表記（`.` や `:` を含むキー）で記述します。
     ['zybio.db', 'search_pubmed', 'mcp__zybio.db_*'],
     ['foo:bar', 'a.b', 'mcp__foo:bar_*'],
     ['foo.bar', '_in.ternal', 'mcp__foo.bar_*'],
     // A whole-server rule for `foo` keeps main's over-block of key `foo_`,
     // as it already does for `foo_`'s ordinary tools.
+    //
+    // 日本語
+    // `foo` 全体のルールでは、main と同様に `foo_` も対象に含めて拒否します。
+    // `foo_` の通常のツールにも従来から同じ制限がかかっています。
     ['foo_', '_internal', 'mcp__foo__*'],
   ])(
     'a prefix stopping inside the own separator restricts: %s / %s',
@@ -1540,6 +1860,9 @@ describe('wildcards copied from a budget-cut registration (R18-1)', () => {
         ),
       ).toBe(true);
       // Restrictive-only: the same spelling still never grants (R17-2).
+      //
+      // 日本語
+      // 制限専用です。同じ表記を使っても、引き続き許可は与えません（R17-2）。
       expect(await makePm({ permissionsAllow: [rule] }).evaluate(ctx)).toBe(
         'default',
       );
@@ -1548,6 +1871,9 @@ describe('wildcards copied from a budget-cut registration (R18-1)', () => {
 
   it('a foreign key sharing the stop is not restricted through it', async () => {
     // `mcp__foo_*` stops inside `foo`'s separator; `foobar` never spells it.
+    //
+    // 日本語
+    // `mcp__foo_*` は `foo` の区切りの途中で終わります。`foobar` にはその表記がありません。
     const tool = prodTool('foobar', '_internal');
     const ctx = producerContext(tool);
     expect(
@@ -1558,6 +1884,9 @@ describe('wildcards copied from a budget-cut registration (R18-1)', () => {
   it.each([
     ['a bare `*`', () => '*'],
     // An exact entry for a different hash suffix is not a prefix rule.
+    //
+    // 日本語
+    // 別のハッシュ接尾辞を完全指定する項目は、接頭辞のルールとして扱いません。
     ['an exact foreign suffix', (name: string) => name.slice(0, -1) + 'Z'],
   ])('%s does not enter the fallback for a cut registration', (_, rule) => {
     const tool = prodTool(URL52, 'deploy');

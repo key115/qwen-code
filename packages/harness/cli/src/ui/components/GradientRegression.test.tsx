@@ -13,6 +13,7 @@ import { AppHeader } from './AppHeader.js';
 import { StatsDisplay } from './StatsDisplay.js';
 
 // Mock the theme module
+// テーマのモジュールをテスト用の実装に置き換える。
 vi.mock('../semantic-colors.js', async (importOriginal) => {
   const original =
     await importOriginal<typeof import('../semantic-colors.js')>();
@@ -27,13 +28,14 @@ vi.mock('../semantic-colors.js', async (importOriginal) => {
       ui: {
         ...original.theme.ui,
         focus: '#00ff00',
-        gradient: [], // Empty array to potentially trigger the crash
+        gradient: [], // Empty array to potentially trigger the crash（不具合が起きる条件を作るために空の配列を使う。）
       },
     },
   };
 });
 
 // Mock the context to provide controlled data for testing
+// テストで扱うデータを指定できるよう、コンテキストをモックに置き換える。
 vi.mock('../contexts/SessionContext.js', async (importOriginal) => {
   const actual = await importOriginal<typeof SessionContext>();
   return {
@@ -92,6 +94,7 @@ describe('Gradient Crash Regression Tests', () => {
     );
     expect(lastFrame()).toBeDefined();
     // Ensure title is rendered
+    // 見出しが表示されることを確かめる。
     expect(lastFrame()).toContain('My Stats');
     unmount();
   });

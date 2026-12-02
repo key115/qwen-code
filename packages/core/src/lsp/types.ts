@@ -41,64 +41,79 @@ export interface LspDefinition extends LspLocationWithServer {
 
 /**
  * Hover result containing documentation or type information.
+ *
+ * 日本語
+ * ドキュメントや型情報を含むホバー結果です。
  */
 export interface LspHoverResult {
-  /** The hover content as a string (normalized from MarkupContent/MarkedString). */
+  /** The hover content as a string (normalized from MarkupContent/MarkedString). （ホバーの内容を、MarkupContent または MarkedString から正規化した文字列です。） */
   contents: string;
-  /** Optional range that the hover applies to. */
+  /** Optional range that the hover applies to. （ホバーが適用される任意の範囲です。） */
   range?: LspRange;
-  /** The LSP server that provided this result. */
+  /** The LSP server that provided this result. （この結果を提供した LSP サーバーです。） */
   serverName?: string;
 }
 
 /**
  * Call hierarchy item representing a function, method, or callable.
+ *
+ * 日本語
+ * 関数、メソッド、または呼び出し可能なものを表す、呼び出し階層の項目です。
  */
 export interface LspCallHierarchyItem {
-  /** The name of this item. */
+  /** The name of this item. （この項目の名前です。） */
   name: string;
-  /** The kind of this item (function, method, constructor, etc.) as readable string. */
+  /** The kind of this item (function, method, constructor, etc.) as readable string. （種類（関数、メソッド、コンストラクターなど）を示す読みやすい文字列です。） */
   kind?: string;
-  /** The raw numeric SymbolKind from LSP, preserved for server communication. */
+  /** The raw numeric SymbolKind from LSP, preserved for server communication. （サーバーとの通信のために保持する、LSP の未加工の数値の SymbolKind です。） */
   rawKind?: number;
-  /** Additional details like signature or file path. */
+  /** Additional details like signature or file path. （シグネチャやファイルパスなどの追加情報です。） */
   detail?: string;
-  /** The URI of the document containing this item. */
+  /** The URI of the document containing this item. （この項目が含まれる文書の URI です。） */
   uri: string;
-  /** The full range of this item. */
+  /** The full range of this item. （この項目全体の範囲です。） */
   range: LspRange;
-  /** The range that should be selected when navigating to this item. */
+  /** The range that should be selected when navigating to this item. （この項目へ移動したときに選択する範囲です。） */
   selectionRange: LspRange;
-  /** Client-issued freshness token; echo unchanged, never send to the LSP server. */
+  /** Client-issued freshness token; echo unchanged, never send to the LSP server. （クライアントが発行する鮮度確認用のトークンです。そのまま返し、LSP サーバーには送らないでください。） */
   documentRevision?: string;
-  /** Opaque data used by the server for subsequent calls. */
+  /** Opaque data used by the server for subsequent calls. （サーバーが後続の呼び出しで使う、クライアントが中身を解釈しないデータです。） */
   data?: unknown;
-  /** The LSP server that provided this item. */
+  /** The LSP server that provided this item. （この項目を提供した LSP サーバーです。） */
   serverName?: string;
 }
 
 /**
  * Incoming call representing a function that calls the target.
+ *
+ * 日本語
+ * 対象を呼び出す関数を表す、呼び出し元の情報です。
  */
 export interface LspCallHierarchyIncomingCall {
-  /** The caller item. */
+  /** The caller item. （呼び出し元の項目です。） */
   from: LspCallHierarchyItem;
-  /** The ranges where the call occurs within the caller. */
+  /** The ranges where the call occurs within the caller. （呼び出し元の内部で呼び出しが発生する範囲です。） */
   fromRanges: LspRange[];
 }
 
 /**
  * Outgoing call representing a function called by the target.
+ *
+ * 日本語
+ * 対象から呼び出される関数を表す、呼び出し先の情報です。
  */
 export interface LspCallHierarchyOutgoingCall {
-  /** The callee item. */
+  /** The callee item. （呼び出し先の項目です。） */
   to: LspCallHierarchyItem;
-  /** The ranges where the call occurs within the caller. */
+  /** The ranges where the call occurs within the caller. （呼び出し元の内部で呼び出しが発生する範囲です。） */
   fromRanges: LspRange[];
 }
 
 /**
  * Diagnostic severity levels from LSP specification.
+ *
+ * 日本語
+ * LSP の仕様に基づく診断の重要度です。
  */
 export type LspDiagnosticSeverity =
   | 'error'
@@ -108,77 +123,95 @@ export type LspDiagnosticSeverity =
 
 /**
  * A diagnostic message from a language server.
+ *
+ * 日本語
+ * 言語サーバーが返した診断メッセージです。
  */
 export interface LspDiagnostic {
-  /** The range at which the diagnostic applies. */
+  /** The range at which the diagnostic applies. （診断情報が適用される範囲です。） */
   range: LspRange;
-  /** The diagnostic's severity (error, warning, information, hint). */
+  /** The diagnostic's severity (error, warning, information, hint). （診断の重要度です。エラー、警告、情報、ヒントのいずれかです。） */
   severity?: LspDiagnosticSeverity;
-  /** The diagnostic's code (string or number). */
+  /** The diagnostic's code (string or number). （診断コードです。文字列または数値です。） */
   code?: string | number;
-  /** A human-readable string describing the source (e.g., 'typescript'). */
+  /** A human-readable string describing the source (e.g., 'typescript'). （発生元を人が読める形で示す文字列です（'typescript' など）。） */
   source?: string;
-  /** The diagnostic's message. */
+  /** The diagnostic's message. （診断のメッセージです。） */
   message: string;
-  /** Additional metadata about the diagnostic. */
+  /** Additional metadata about the diagnostic. （診断に関する追加のメタデータです。） */
   tags?: LspDiagnosticTag[];
-  /** Related diagnostic information. */
+  /** Related diagnostic information. （関連する診断情報です。） */
   relatedInformation?: LspDiagnosticRelatedInformation[];
-  /** The LSP server that provided this diagnostic. */
+  /** The LSP server that provided this diagnostic. （この診断を提供した LSP サーバーです。） */
   serverName?: string;
 }
 
 /**
  * Diagnostic tags from LSP specification.
+ *
+ * 日本語
+ * LSP 仕様に基づく診断のタグです。
  */
 export type LspDiagnosticTag = 'unnecessary' | 'deprecated';
 
 /**
  * Related diagnostic information.
+ *
+ * 日本語
+ * 関連する診断情報です。
  */
 export interface LspDiagnosticRelatedInformation {
-  /** The location of the related diagnostic. */
+  /** The location of the related diagnostic. （関連する診断の位置です。） */
   location: LspLocation;
-  /** The message of the related diagnostic. */
+  /** The message of the related diagnostic. （関連する診断のメッセージです。） */
   message: string;
 }
 
 /**
  * A file's diagnostics grouped by URI.
+ *
+ * 日本語
+ * ファイルの診断情報を URI ごとにまとめたものです。
  */
 export interface LspFileDiagnostics {
-  /** The document URI. */
+  /** The document URI. （文書の URI です。） */
   uri: string;
-  /** The diagnostics for this document. */
+  /** The diagnostics for this document. （この文書の診断情報です。） */
   diagnostics: LspDiagnostic[];
-  /** The LSP server that provided these diagnostics. */
+  /** The LSP server that provided these diagnostics. （これらの診断情報を提供した LSP サーバーです。） */
   serverName?: string;
 }
 
 /**
  * A code action represents a change that can be performed in code.
+ *
+ * 日本語
+ * コードアクションは、コードに適用できる変更を表します。
  */
 export interface LspCodeAction {
-  /** A short, human-readable title for this code action. */
+  /** A short, human-readable title for this code action. （このコードアクションを人が読める短いタイトルです。） */
   title: string;
-  /** The kind of the code action (quickfix, refactor, etc.). */
+  /** The kind of the code action (quickfix, refactor, etc.). （コードアクションの種類です（quickfix、refactor など）。） */
   kind?: LspCodeActionKind;
-  /** The diagnostics that this code action resolves. */
+  /** The diagnostics that this code action resolves. （このコードアクションが解消する診断情報です。） */
   diagnostics?: LspDiagnostic[];
-  /** Marks this as a preferred action. */
+  /** Marks this as a preferred action. （このアクションが優先されることを示します。） */
   isPreferred?: boolean;
-  /** The workspace edit this code action performs. */
+  /** The workspace edit this code action performs. （このコードアクションが行うワークスペース編集です。） */
   edit?: LspWorkspaceEdit;
-  /** A command this code action executes. */
+  /** A command this code action executes. （このコードアクションが実行するコマンドです。） */
   command?: LspCommand;
-  /** Opaque data used by the server for subsequent resolve calls. */
+  /** Opaque data used by the server for subsequent resolve calls. （サーバーが後続の resolve 呼び出しで使う、クライアントが解釈しないデータです。） */
   data?: unknown;
-  /** The LSP server that provided this code action. */
+  /** The LSP server that provided this code action. （このコードアクションを提供した LSP サーバーです。） */
   serverName?: string;
 }
 
 /**
  * Code action kinds from LSP specification.
+ *
+ * 日本語
+ * LSP 仕様に基づくコードアクションの種類です。
  */
 export type LspCodeActionKind =
   | 'quickfix'
@@ -193,58 +226,73 @@ export type LspCodeActionKind =
 
 /**
  * A workspace edit represents changes to many resources managed in the workspace.
+ *
+ * 日本語
+ * ワークスペース編集は、ワークスペースが管理する複数のリソースへの変更を表します。
  */
 export interface LspWorkspaceEdit {
-  /** Holds changes to existing documents. */
+  /** Holds changes to existing documents. （既存の文書への変更を保持します。） */
   changes?: Record<string, LspTextEdit[]>;
-  /** Versioned document changes (more precise control). */
+  /** Versioned document changes (more precise control). （バージョンで管理する文書の変更です。より細かく制御できます。） */
   documentChanges?: LspTextDocumentEdit[];
 }
 
 /**
  * A text edit applicable to a document.
+ *
+ * 日本語
+ * 文書に適用可能なテキスト編集です。
  */
 export interface LspTextEdit {
-  /** The range of the text document to be manipulated. */
+  /** The range of the text document to be manipulated. （変更するテキスト文書内の範囲です。） */
   range: LspRange;
-  /** The string to be inserted (empty string for delete). */
+  /** The string to be inserted (empty string for delete). （挿入する文字列です。削除する場合は空文字列です。） */
   newText: string;
 }
 
 /**
  * Describes textual changes on a single text document.
+ *
+ * 日本語
+ * 単独のテキスト文書への変更を示します。
  */
 export interface LspTextDocumentEdit {
-  /** The text document to change. */
+  /** The text document to change. （変更するテキスト文書です。） */
   textDocument: {
     uri: string;
     version?: number | null;
   };
-  /** The edits to be applied. */
+  /** The edits to be applied. （適用する編集です。） */
   edits: LspTextEdit[];
 }
 
 /**
  * A command represents a reference to a command.
+ *
+ * 日本語
+ * コマンドへの参照を表します。
  */
 export interface LspCommand {
-  /** Title of the command. */
+  /** Title of the command. （コマンドのタイトルです。） */
   title: string;
-  /** The identifier of the actual command handler. */
+  /** The identifier of the actual command handler. （実際のコマンドハンドラーの識別子です。） */
   command: string;
-  /** Arguments to the command handler. */
+  /** Arguments to the command handler. （コマンドハンドラーに渡す引数です。） */
   arguments?: unknown[];
 }
 
 /**
  * Context for code action requests.
+ *
+ * 日本語
+ * コードアクションのリクエストに使うコンテキストです。
  */
 export interface LspCodeActionContext {
-  /** The diagnostics for which code actions are requested. */
+  /** The diagnostics for which code actions are requested. （コードアクションを要求する対象の診断情報です。） */
   diagnostics: LspDiagnostic[];
-  /** Requested kinds of code actions to return. */
+  /** Requested kinds of code actions to return. （返すよう指定されたコードアクションの種類です。） */
   only?: LspCodeActionKind[];
-  /** The reason why code actions were requested. */
+  /** The reason why code actions were requested. （コードアクションを要求した理由です。） */
   triggerKind?: 'invoked' | 'automatic';
 }
 
@@ -279,11 +327,17 @@ export interface LspServiceReinitializeResult {
 export interface LspClient {
   /**
    * Get the status of all configured LSP servers.
+   *
+   * 日本語
+   * 設定済みのすべての LSP サーバーの状態を取得します。
    */
   getServerStatus?(): LspServerStatusInfo[];
 
   /**
    * Search for symbols across the workspace.
+   *
+   * 日本語
+   * ワークスペース全体のシンボルを検索します。
    */
   workspaceSymbols(
     query: string,
@@ -292,6 +346,9 @@ export interface LspClient {
 
   /**
    * Get hover information (documentation, type info) for a symbol.
+   *
+   * 日本語
+   * シンボルについてドキュメントや型情報などのホバー情報を取得します。
    */
   hover(
     location: LspLocation,
@@ -300,6 +357,9 @@ export interface LspClient {
 
   /**
    * Get all symbols in a document.
+   *
+   * 日本語
+   * 文書内のすべてのシンボルを取得します。
    */
   documentSymbols(
     uri: string,
@@ -309,6 +369,9 @@ export interface LspClient {
 
   /**
    * Find where a symbol is defined.
+   *
+   * 日本語
+   * シンボルが定義された位置を探します。
    */
   definitions(
     location: LspLocation,
@@ -318,6 +381,9 @@ export interface LspClient {
 
   /**
    * Find implementations of an interface or abstract method.
+   *
+   * 日本語
+   * インターフェイスまたは抽象メソッドの実装を探します。
    */
   implementations(
     location: LspLocation,
@@ -327,6 +393,9 @@ export interface LspClient {
 
   /**
    * Find all references to a symbol.
+   *
+   * 日本語
+   * シンボルへのすべての参照を探します。
    */
   references(
     location: LspLocation,
@@ -337,6 +406,9 @@ export interface LspClient {
 
   /**
    * Prepare call hierarchy item at a position (functions/methods).
+   *
+   * 日本語
+   * 指定位置の関数やメソッドについて、呼び出し階層の項目を準備します。
    */
   prepareCallHierarchy(
     location: LspLocation,
@@ -346,6 +418,9 @@ export interface LspClient {
 
   /**
    * Find all functions/methods that call the given function.
+   *
+   * 日本語
+   * 指定した関数を呼ぶすべての関数やメソッドを探します。
    */
   incomingCalls(
     item: LspCallHierarchyItem,
@@ -355,6 +430,9 @@ export interface LspClient {
 
   /**
    * Find all functions/methods called by the given function.
+   *
+   * 日本語
+   * 指定した関数が呼ぶすべての関数やメソッドを探します。
    */
   outgoingCalls(
     item: LspCallHierarchyItem,
@@ -364,11 +442,17 @@ export interface LspClient {
 
   /**
    * Get diagnostics for a specific document.
+   *
+   * 日本語
+   * 指定した文書の診断情報を取得します。
    */
   diagnostics(uri: string, serverName?: string): Promise<LspDiagnostic[]>;
 
   /**
    * Get diagnostics for all open documents in the workspace.
+   *
+   * 日本語
+   * ワークスペースで開いているすべての文書の診断情報を取得します。
    */
   workspaceDiagnostics(
     serverName?: string,
@@ -377,6 +461,9 @@ export interface LspClient {
 
   /**
    * Get code actions available at a specific location.
+   *
+   * 日本語
+   * 指定の位置で利用できるコードアクションを取得します。
    */
   codeActions(
     uri: string,
@@ -388,6 +475,9 @@ export interface LspClient {
 
   /**
    * Apply a workspace edit (from code action or other sources).
+   *
+   * 日本語
+   * コードアクションその他の取得元から得たワークスペース編集を適用します。
    */
   applyWorkspaceEdit(
     edit: LspWorkspaceEdit,
@@ -396,11 +486,17 @@ export interface LspClient {
 
   /**
    * Get a point-in-time snapshot of LSP server connection status.
+   *
+   * 日本語
+   * その時点の LSP サーバーの接続状態のスナップショットを取得します。
    */
   getStatusSnapshot?(): LspStatusSnapshot;
 
   /**
    * Re-read LSP configuration and reconcile live server connections.
+   *
+   * 日本語
+   * LSP の設定を読み直し、稼働中のサーバー接続を設定に揃えます。
    */
   reinitialize?(): Promise<LspServiceReinitializeResult>;
 
@@ -408,6 +504,9 @@ export interface LspClient {
    * Stop every language server this client fronts. Called from
    * ``Config.shutdown()``; without it the server subprocesses outlive the
    * session's Config and leak until the host process exits (#14751).
+   *
+   * 日本語
+   * このクライアントが管理するすべての言語サーバーを停止します。``Config.shutdown()`` から呼び出します。これがなければサーバーの子プロセスがセッションの Config より長く残り、ホストプロセス終了まで解放されません（#14751）。
    */
   stop?(): Promise<void>;
 }
@@ -415,11 +514,17 @@ export interface LspClient {
 // ============================================================================
 // LSP Service Types (migrated from cli)
 // ============================================================================
+//
+// 日本語
+// CLI から移した LSP サービスの型
 
 import type { ChildProcess } from 'node:child_process';
 
 /**
  * LSP server initialization options passed during the initialize request.
+ *
+ * 日本語
+ * initialize リクエストで渡す LSP サーバーの初期化オプションです。
  */
 export interface LspInitializationOptions {
   [key: string]: unknown;
@@ -427,62 +532,71 @@ export interface LspInitializationOptions {
 
 /**
  * Socket connection options for TCP or Unix socket transport.
+ *
+ * 日本語
+ * TCP または Unix ソケットを使う場合の、接続オプションです。
  */
 export interface LspSocketOptions {
-  /** Host address for TCP connections */
+  /** Host address for TCP connections （TCP 接続のホストアドレス） */
   host?: string;
-  /** Port number for TCP connections */
+  /** Port number for TCP connections （TCP 接続のポート番号） */
   port?: number;
-  /** Path for Unix socket connections */
+  /** Path for Unix socket connections （Unix ソケット接続のパス） */
   path?: string;
 }
 
 /**
  * Configuration for an LSP server instance.
+ *
+ * 日本語
+ * LSP サーバーのインスタンスの設定です。
  */
 export interface LspServerConfig {
-  /** Revision of the managed package supplying this language server. */
+  /** Revision of the managed package supplying this language server. （この言語サーバーを提供する管理対象パッケージのリビジョンです。） */
   extensionArtifactRevision?: string;
-  /** Set by the loader, never from configuration JSON. */
+  /** Set by the loader, never from configuration JSON. （ローダーが設定します。設定 JSON からは読み取りません。） */
   source?: 'workspace' | 'extension';
-  /** Unique name identifier for the server */
+  /** Unique name identifier for the server （サーバー固有の名前です。） */
   name: string;
-  /** List of languages this server handles */
+  /** List of languages this server handles （このサーバーが処理する言語の一覧です。） */
   languages: string[];
-  /** Command to start the server (required for stdio transport) */
+  /** Command to start the server (required for stdio transport) （サーバーを起動するコマンドです。標準入出力で接続する場合は必須です。） */
   command?: string;
-  /** Command line arguments */
+  /** Command line arguments （コマンドライン引数） */
   args?: string[];
-  /** Transport type: stdio, tcp, or socket */
+  /** Transport type: stdio, tcp, or socket （通信方式です。stdio、tcp、socket のいずれかです。） */
   transport: 'stdio' | 'tcp' | 'socket';
-  /** Environment variables for the server process */
+  /** Environment variables for the server process （サーバープロセスの環境変数） */
   env?: Record<string, string>;
-  /** LSP initialization options */
+  /** LSP initialization options （LSP の初期化オプション） */
   initializationOptions?: LspInitializationOptions;
-  /** Server-specific settings */
+  /** Server-specific settings （サーバー固有の設定） */
   settings?: Record<string, unknown>;
-  /** Custom file extension to language mappings */
+  /** Custom file extension to language mappings （ファイル拡張子と言語の独自の対応付け） */
   extensionToLanguage?: Record<string, string>;
-  /** Root URI for the workspace */
+  /** Root URI for the workspace （ワークスペースのルート URI） */
   rootUri: string;
-  /** Workspace folder path */
+  /** Workspace folder path （ワークスペースフォルダーのパス） */
   workspaceFolder?: string;
-  /** Startup timeout in milliseconds */
+  /** Startup timeout in milliseconds （起動時のタイムアウト（ミリ秒）） */
   startupTimeout?: number;
-  /** Shutdown timeout in milliseconds */
+  /** Shutdown timeout in milliseconds （シャットダウンのタイムアウト（ミリ秒）） */
   shutdownTimeout?: number;
-  /** Whether to restart on crash */
+  /** Whether to restart on crash （異常終了時に再起動するかどうか） */
   restartOnCrash?: boolean;
-  /** Maximum number of restart attempts */
+  /** Maximum number of restart attempts （再起動を試みる最大回数） */
   maxRestarts?: number;
-  /** Whether trusted workspace is required */
+  /** Whether trusted workspace is required （信頼済みのワークスペースが必要かどうか） */
   trustRequired?: boolean;
-  /** Socket connection options */
+  /** Socket connection options （ソケット接続のオプション） */
   socket?: LspSocketOptions;
 }
 
 /**
  * JSON-RPC message format for LSP communication.
+ *
+ * 日本語
+ * LSP の通信に使う JSON-RPC メッセージの形式です。
  */
 export interface JsonRpcMessage {
   jsonrpc: string;
@@ -499,28 +613,34 @@ export interface JsonRpcMessage {
 
 /**
  * Interface for LSP JSON-RPC connection.
+ *
+ * 日本語
+ * LSP の JSON-RPC 接続のインターフェイスです。
  */
 export interface LspConnectionInterface {
-  /** Start listening on a readable stream */
+  /** Start listening on a readable stream （読み取り可能なストリームの待ち受けを始めます。） */
   listen: (readable: NodeJS.ReadableStream) => void;
-  /** Send a message to the server */
+  /** Send a message to the server （サーバーにメッセージを送ります。） */
   send: (message: JsonRpcMessage) => void;
-  /** Register a notification handler */
+  /** Register a notification handler （通知ハンドラーを登録します。） */
   onNotification: (handler: (notification: JsonRpcMessage) => void) => void;
-  /** Register a request handler */
+  /** Register a request handler （リクエストハンドラーを登録します。） */
   onRequest: (handler: (request: JsonRpcMessage) => Promise<unknown>) => void;
-  /** Send a request and wait for response */
+  /** Send a request and wait for response （リクエストを送って応答を待ちます。） */
   request: (method: string, params: unknown) => Promise<unknown>;
-  /** Send initialize request */
+  /** Send initialize request （initialize リクエストを送ります。） */
   initialize: (params: unknown) => Promise<unknown>;
-  /** Send shutdown request */
+  /** Send shutdown request （shutdown リクエストを送ります。） */
   shutdown: () => Promise<void>;
-  /** End the connection */
+  /** End the connection （接続を終了します。） */
   end: () => void;
 }
 
 /**
  * Status of an LSP server instance.
+ *
+ * 日本語
+ * LSP サーバーのインスタンスの状態です。
  */
 export type LspServerStatus =
   | 'NOT_STARTED'
@@ -530,73 +650,82 @@ export type LspServerStatus =
 
 /**
  * Detailed status for one configured LSP server.
+ *
+ * 日本語
+ * 設定済みのサーバー1つについての詳細な状態です。
  */
 export interface LspServerStatusDetail {
-  /** Server name */
+  /** Server name （サーバー名） */
   name: string;
-  /** Current server status */
+  /** Current server status （現在のサーバーの状態） */
   status: LspServerStatus;
-  /** Languages handled by this server */
+  /** Languages handled by this server （このサーバーが扱う言語） */
   languages: string[];
-  /** Transport used to connect to the server */
+  /** Transport used to connect to the server （サーバーへの接続に使う通信方式） */
   transport: LspServerConfig['transport'];
-  /** Command used to start the server, when applicable */
+  /** Command used to start the server, when applicable （サーバーの起動に使ったコマンド（該当する場合）） */
   command?: string;
-  /** Command arguments, when applicable */
+  /** Command arguments, when applicable （コマンドの引数（該当する場合）） */
   args?: string[];
-  /** Root URI used during initialization */
+  /** Root URI used during initialization （初期化時に使ったルート URI） */
   rootUri?: string;
-  /** Workspace folder used during initialization */
+  /** Workspace folder used during initialization （初期化時に使ったワークスペースフォルダー） */
   workspaceFolder?: string;
-  /** Process id for stdio servers, when available */
+  /** Process id for stdio servers, when available （標準入出力で接続するサーバーのプロセス ID（取得できる場合）） */
   pid?: number;
-  /** Whether the server has completed warm-up */
+  /** Whether the server has completed warm-up （サーバーの準備が完了しているかどうか） */
   warmedUp?: boolean;
-  /** Number of restart attempts already used */
+  /** Number of restart attempts already used （すでに試行した再起動の回数） */
   restartAttempts?: number;
-  /** Last error message, when failed */
+  /** Last error message, when failed （失敗時の最後のエラーメッセージ） */
   error?: string;
-  /** Recent stderr output from the server process, when available */
+  /** Recent stderr output from the server process, when available （サーバープロセスの直近の標準エラー出力（取得できる場合）） */
   stderrTail?: string;
-  /** Exit code from the server process, when available */
+  /** Exit code from the server process, when available （サーバープロセスの終了コード（取得できる場合）） */
   exitCode?: number | null;
-  /** Exit signal from the server process, when available */
+  /** Exit signal from the server process, when available （サーバープロセスの終了シグナル（取得できる場合）） */
   exitSignal?: string | null;
 }
 
 /**
  * Point-in-time LSP connection status exposed to UI and debug logs.
+ *
+ * 日本語
+ * UI とデバッグログに公開する、その時点の LSP 接続の状態です。
  */
 export interface LspStatusSnapshot {
-  /** Whether LSP is enabled for this Config */
+  /** Whether LSP is enabled for this Config （この Config で LSP が有効かどうか） */
   enabled: boolean;
-  /** Number of configured servers */
+  /** Number of configured servers （設定済みのサーバーの数） */
   configuredServers: number;
-  /** Number of ready servers */
+  /** Number of ready servers （準備済みのサーバーの数） */
   readyServers: number;
-  /** Number of failed servers */
+  /** Number of failed servers （失敗したサーバーの数） */
   failedServers: number;
-  /** Number of servers currently starting */
+  /** Number of servers currently starting （現在起動中のサーバーの数） */
   inProgressServers: number;
-  /** Number of servers not started yet */
+  /** Number of servers not started yet （まだ起動していないサーバーの数） */
   notStartedServers: number;
-  /** Detailed per-server status */
+  /** Detailed per-server status （サーバーごとの詳細な状態） */
   servers: LspServerStatusDetail[];
-  /** Initialization error captured before client creation */
+  /** Initialization error captured before client creation （クライアントの作成前に発生した初期化エラー） */
   initializationError?: string;
-  /** Status could not be read from the active LSP client */
+  /** Status could not be read from the active LSP client （稼働中の LSP クライアントから状態を読み取れませんでした。） */
   statusUnavailable?: boolean;
 }
 
 /**
  * Process-level diagnostics captured from a spawned LSP server.
+ *
+ * 日本語
+ * 起動した LSP サーバーから収集した、プロセス単位の診断情報です。
  */
 export interface LspProcessDiagnostics {
-  /** Recent stderr output from the server process */
+  /** Recent stderr output from the server process （サーバープロセスの直近の標準エラー出力） */
   stderrTail: string;
-  /** Exit code from the server process, when available */
+  /** Exit code from the server process, when available （サーバープロセスの終了コード（取得できる場合）） */
   exitCode?: number | null;
-  /** Exit signal from the server process, when available */
+  /** Exit signal from the server process, when available （サーバープロセスの終了シグナル（取得できる場合）） */
   exitSignal?: string | null;
 }
 
@@ -611,6 +740,9 @@ export type LspTextDocumentSync =
  * synchronizer needs. Single source of truth shared by the service (deciding
  * whether to send) and the manager (deciding whether a warmup latched), so the
  * two coupled decisions cannot drift apart.
+ *
+ * 日本語
+ * textDocumentSync の能力宣言を、文書の同期で必要な2つの情報に正規化します。送信するかを決めるサービスと、準備済みの印を付けるかを決めるマネージャーで同じ情報を使い、関連する2つの判定が食い違わないようにします。
  */
 export function resolveTextDocumentSync(
   sync: LspTextDocumentSync | undefined,
@@ -623,60 +755,69 @@ export function resolveTextDocumentSync(
 
 /**
  * Handle for managing an LSP server instance.
+ *
+ * 日本語
+ * LSP サーバーのインスタンスを管理するハンドルです。
  */
 export interface LspServerHandle {
-  /** Server configuration */
+  /** Server configuration （サーバーの設定） */
   config: LspServerConfig;
-  /** Current status */
+  /** Current status （現在の状態） */
   status: LspServerStatus;
-  /** Active connection to the server */
+  /** Active connection to the server （サーバーへの有効な接続） */
   connection?: LspConnectionInterface;
-  /** Synchronization capability from this connection's initialize response. */
+  /** Synchronization capability from this connection's initialize response. （この接続の initialize 応答から得た同期機能） */
   textDocumentSync?: LspTextDocumentSync;
-  /** Server process (for stdio transport) */
+  /** Server process (for stdio transport) （サーバーのプロセス（標準入出力で接続する場合）） */
   process?: ChildProcess;
-  /** Error that caused failure */
+  /** Error that caused failure （失敗の原因となったエラー） */
   error?: Error;
-  /** Whether TypeScript server has been warmed up */
+  /** Whether TypeScript server has been warmed up （TypeScript のサーバーの準備が完了したかどうか） */
   warmedUp?: boolean;
-  /** Whether stop was explicitly requested */
+  /** Whether stop was explicitly requested （明示的に停止を要求したかどうか） */
   stopRequested?: boolean;
-  /** Number of restart attempts */
+  /** Number of restart attempts （再起動の試行回数） */
   restartAttempts?: number;
-  /** Process-level diagnostics from the server */
+  /** Process-level diagnostics from the server （サーバーのプロセス単位の診断情報） */
   processDiagnostics?: LspProcessDiagnostics;
-  /** Lock to prevent concurrent startup attempts */
+  /** Lock to prevent concurrent startup attempts （起動が同時に行われるのを防ぐロック） */
   startingPromise?: Promise<void>;
-  /** Cancels an in-flight startup attempt */
+  /** Cancels an in-flight startup attempt （進行中の起動を取り消します。） */
   startupAbortController?: AbortController;
-  /** Whether the owned process exited unexpectedly during the current startup */
+  /** Whether the owned process exited unexpectedly during the current startup （現在の起動中に、所有するプロセスが予期せず終了したかどうか） */
   processExitedUnexpectedly?: boolean;
 }
 
 /**
  * Options for NativeLspService constructor.
+ *
+ * 日本語
+ * NativeLspService コンストラクターのオプションです。
  */
 export interface NativeLspServiceOptions {
-  /** Whether to require trusted workspace */
+  /** Whether to require trusted workspace （信頼済みのワークスペースを必須にするかどうか） */
   requireTrustedWorkspace?: boolean;
-  /** Override workspace root path */
+  /** Override workspace root path （ワークスペースルートのパスを上書きします。） */
   workspaceRoot?: string;
 }
 
 /**
  * Result from creating an LSP connection.
+ *
+ * 日本語
+ * LSP 接続を作成した結果です。
  */
 export interface LspConnectionResult {
-  /** The JSON-RPC connection */
+  /** The JSON-RPC connection （JSON-RPC 接続） */
   connection: LspConnectionInterface;
-  /** Server process (for stdio transport) */
+  /** Server process (for stdio transport) （サーバーのプロセス（標準入出力で接続する場合）） */
   process?: ChildProcess;
-  /** Process-level diagnostics from the server */
+  /** Process-level diagnostics from the server （サーバーのプロセス単位の診断情報） */
   processDiagnostics?: LspProcessDiagnostics;
-  /** Shutdown the connection gracefully */
+  /** Shutdown the connection gracefully （接続を正常にシャットダウンします。） */
   shutdown: () => Promise<void>;
-  /** Force exit the connection */
+  /** Force exit the connection （接続を強制終了します。） */
   exit: () => void;
-  /** Send initialize request */
+  /** Send initialize request （initialize リクエストを送ります。） */
   initialize: (params: unknown) => Promise<unknown>;
 }

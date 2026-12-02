@@ -40,6 +40,20 @@
 // then ruled by Step 6 against the code like any carried finding, so the
 // claim degrades to ruling rigor rather than disappearing, and the severity
 // guard keeps a planted Suggestion from touching any Critical candidate.
+// 検証の前に過去ラウンドの台帳と候補を照合して重複を除く（#10105）。
+// 再レビューの Step 3 では以前報告した指摘が再び見つかる。
+// 従来はそれぞれに最も費用の高い Step 4 の検証を済ませてから投稿直前に重複として外し、元スレッドが開いている間は毎回繰り返していた。
+// PR #9729 の第12・13ラウンドでは、それぞれ既出の Suggestion 7件・8件をすべて検証していた。
+// このコマンドは発見担当の候補をまとめてから検証担当へ分けるまでに、前回台帳の補助ファイルにある投稿済み一覧と照合する。
+// さらに、このマシンに同じラウンドが保存した指摘成果物があれば、その保留項目とも照合する。
+// 一致した候補は検証前に除く。
+// #7751 の script-lint と同じく照合判断をモデルに任せず、出力レポートをオーケストレーターの分割と compose-review の除外件数の表示に使う。
+// 保守的に照合し、重複を取りこぼしても従来どおり検証と投稿時の除外に回す。
+// 新しい指摘を誤って除くと取り戻せないため、同一ファイル・双方に行があれば近いアンカー・指摘内容の高い類似度を求める。
+// Critical は非 Critical の項目との一致では落とさず、重要度の引き上げを検証へ送る。
+// 投稿済みなら Step 6 がこの除外と独立して台帳をコードに照らして判定し、保留ならその記録が残る。
+// 補助ファイルの元は他アカウントも変更できる投稿本文で、書き加えた項目が候補を検証から外す可能性はあるが、その項目自体は他の指摘同様 Step 6 でコードと照合するため、確認の厳密さが変わっても主張は消えない。
+// Suggestion の項目で Critical を落とすこともない。
 
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
@@ -64,15 +78,23 @@ import { writeStderrLine, writeStdoutLine } from '../../utils/stdioHelpers.js';
  * copy of the deferral list a next round can reach today, and the id shape is
  * how its deferral entries are told apart from everything else it holds.
  */
+// 指摘成果物内の保留IDは D<round>-<n>。
+// Step 6 の「指摘一つに名前一つ」の規則で保留に独自の連番を与え、R のカウンターが buildLedger の採番と合うようにする。
+// 現在、次ラウンドが読める保留一覧の機械可読コピーはこの成果物のみで、IDの形により他の項目と区別する。
 export const DEFERRED_ID_SHAPE = /^D\d+-\d+$/;
 
 /** Anchor proximity: how far apart two lines may sit and still be one claim. */
+// 同じ指摘と扱える、二つのアンカー行の最大距離。
 export const DEDUP_LINE_TOLERANCE = 5;
 /** Claim similarity (Jaccard over title tokens) when anchor proximity holds. */
+// アンカーが近い場合に求める指摘の類似度。
+// タイトルのトークン集合の Jaccard 係数を使う。
 export const DEDUP_MIN_SIMILARITY = 0.6;
 /** The stricter bar when either side carries no line to compare. */
+// 片側に比較できる行番号がない場合の、より厳しい基準。
 export const DEDUP_LINELESS_SIMILARITY = 0.75;
 /** A one-word overlap is coincidence, not similarity, whatever the ratio. */
+// 割合にかかわらず、単語1個だけの重なりは偶然の一致として扱う。
 export const DEDUP_MIN_SHARED_TOKENS = 2;
 
 const CANDIDATE_SEVERITIES = ['Critical', 'Suggestion', 'Nice to have'];
@@ -83,6 +105,9 @@ const CANDIDATE_SEVERITIES = ['Critical', 'Suggestion', 'Nice to have'];
  * else rides through untouched, so the report's `kept` list stays sufficient
  * to build the verify shard files from (failure scenario, source tags, …).
  */
+// Step 4 で発見担当の結果を統合した後にオーケストレーターが書く候補1件。
+// 照合に使う4項目だけを検証し、失敗シナリオや情報源のタグなどは変更せず引き継ぐ。
+// これによりレポートの kept だけで検証担当用の各ファイルを作れる。
 export interface DedupCandidate {
   file: string;
   title: string;
@@ -92,6 +117,7 @@ export interface DedupCandidate {
 }
 
 /** One carried-ledger entry a candidate can match. */
+// 候補と照合できる、引き継ぎ台帳の一項目。
 interface CarriedEntry {
   id: string;
   file: string;
@@ -99,6 +125,8 @@ interface CarriedEntry {
   critical: boolean;
   /** The texts similarity runs over — a ledger title, or an artifact
    *  entry's summary and shortSummary; the best score counts. */
+  // 類似度を測るテキスト。
+  // 台帳ではタイトル、成果物では summary と shortSummary を使い、最も高い値を採る。
   texts: string[];
   via: 'posted' | 'deferred';
 }
@@ -121,6 +149,9 @@ export interface LedgerDedupReport {
    * the diff could not be read; the disclosure then stays silent rather than
    * quoting a report it cannot place.
    */
+  // 計画が取得した差分のハッシュ。
+  // script-lint のレポートと同様、ledgerDedupFacts が鮮度を照合するキーとなる。
+  // 差分が読めなければ値はなく、どのラウンドか確認できないレポートを引用せず、除外の説明を省く。
   diffHash?: string;
   sources: {
     ledger: { round: number; findings: number } | null;
@@ -129,9 +160,13 @@ export interface LedgerDedupReport {
   /** THIS invocation's surviving candidates — what the verify shards are
    *  built from. Not cumulative: earlier invocations' kept entries are
    *  already sharded. */
+  // 今回の呼び出しで残った候補で、検証担当の分担の元になる。
+  // 以前の呼び出しの候補はすでに分割済みなので合算しない。
   kept: DedupCandidate[];
   /** Cumulative within the round: a repeat invocation (a Step 5 reporting
    *  round's fresh findings) merges onto the same-diff report on disk. */
+  // ラウンド内の累積値。
+  // 同じラウンドで再度呼んだとき（Step 5 の報告ラウンドで新しい指摘が出た場合など）、ディスクの同一差分のレポートに統合する。
   dropped: DroppedCandidate[];
   droppedCount: number;
   note: string;
@@ -148,6 +183,9 @@ interface DedupArgs {
  * script-lint convention, and covered by cleanup's `qwen-review-<target>-*`
  * sweep on PR targets the same way).
  */
+// compose-review も同じ規則で導くレポート名。
+// PRが判明していればその番号を使い、それ以外は一定のローカル名を使う。
+// script-lint と同じ慣例なので、PRの場合は cleanup の qwen-review-<target>-* の一括片付け対象にも入る。
 export function ledgerDedupReportName(pr: unknown): string {
   return isPositivePrNumber(pr)
     ? `qwen-review-pr-${pr}-ledger-dedup.json`
@@ -160,6 +198,10 @@ export function ledgerDedupReportName(pr: unknown): string {
  * index, never silently skipped — a skipped entry would dodge the dedup on
  * exactly the rounds it exists for, and the orchestrator can fix the file.
  */
+// 型の決まった候補の受け渡し口。
+// toDeferredEntries など他の型付き境界と同様に厳密に検証し、不正な形の項目は添字を示して拒否する。
+// 黙って飛ばすと、重複除去が必要なラウンドで当該項目だけが検査を免れる。
+// オーケストレーターはファイルを修正できる。
 export function validateCandidates(raw: unknown): DedupCandidate[] {
   if (!Array.isArray(raw)) {
     throw new Error(
@@ -208,6 +250,7 @@ export function validateCandidates(raw: unknown): DedupCandidate[] {
 }
 
 /** Path equality across the two model-written sides, nothing cleverer. */
+// モデルが書いた両側のパスが等しいかだけを比較する。
 function normalizePath(p: string): string {
   return p.replace(/\\/g, '/').replace(/^\.\//, '').trim();
 }
@@ -217,6 +260,8 @@ function normalizePath(p: string): string {
  * three characters or more. Short function words drop out by length alone —
  * no stopword list to maintain — and what remains is the claim's vocabulary.
  */
+// タイトルの比較には小文字化した3文字以上の、識別子に似た文字列を使う。
+// 短い機能語は長さだけで除けるので、除外単語一覧を保守せずに指摘内容の語彙を抽出できる。
 export function titleTokens(text: string): Set<string> {
   return new Set(text.toLowerCase().match(/[a-z0-9_$.]{3,}/g) ?? []);
 }
@@ -239,6 +284,11 @@ function jaccard(
  * verification (Step 6 re-reports a still-standing entry at its recorded
  * severity; nothing downstream would recover the upgrade).
  */
+// 候補が引き継ぎ項目の言い直しかを判定する。
+// まず重大度を確認し、Critical の候補は Critical の項目とだけ重複にできる。
+// 引き継いだ Suggestion の重大度が上がった場合は検証へ送る。
+// Step 6 は未解決の項目を記録済みの重大度で再報告するため、ここで落とすと以後引き上げを拾えない。
+// その上で、同じファイル、双方に行番号があれば近いアンカー、基準以上の内容の類似度を求める。
 export function candidateMatches(
   candidate: DedupCandidate,
   entry: CarriedEntry,
@@ -269,6 +319,10 @@ export function candidateMatches(
  * environment, a non-PR plan): the dedup then has no posted list to match,
  * which fails open to keeping every candidate.
  */
+// 補助ファイルの投稿済み作業一覧は台帳自身の受入条件と上限を適用して読む。
+// 計画の隣から来るファイルは信頼済みではなく、parseLedger が正規化した後のマーカーとも限らないため、prevLedgerFacts と同じ読み方を使う。
+// 第1ラウンド、新しい環境、PR以外の計画などで存在しないか形式が不正なら null。
+// 照合する一覧がないときはすべての候補を残す。
 function postedEntries(
   planDir: string,
   pr: unknown,
@@ -296,6 +350,10 @@ function postedEntries(
     // Compared through normalizePath because candidateMatches does: a padded
     // spelling that slips past the raw comparison matches a pathless
     // candidate after trimming and drops it.
+    // (body) や (unknown) の仮パスは、k が実際にその名前のファイルだと示さない限りファイルを指さない。
+    // 収束の照合と同じく除外し、本文だけの Critical が任意のパスなし候補に一致するのを防ぐ。
+    // candidateMatches と同様に normalizePath を使う。
+    // 空白付き表記が生の比較だけを抜けると、後で空白を除いた結果パスなし候補と一致してしまう。
     .filter((f) => !isStandInName(normalizePath(f.file)) || f.k === 1)
     .map((f) => ({
       id: f.id,
@@ -328,6 +386,15 @@ function postedEntries(
  * persisted — the caller fences on it, because the entry outcomes above
  * are only as fresh as that round (see `runDedupCandidates`).
  */
+// このPRで最新の指摘成果物（.qwen/reviews/<date>-<time>-pr-<n>.json）から、以前の保留項目を取る。
+// 使うのは D<round>-<n> だけ。
+// 投稿済み指摘は環境をまたぐ正本の作業一覧である補助ファイルと照合し、成果物の R 項目はその後に台帳で判定済みかもしれない。
+// 低確度で端末表示だけの項目は後段で判定されず、候補を吸収すると単に消えるので使わない。
+// fixed または no_change_needed になって findings.ts が対応対象から除いた保留も使わない。
+// そうしなければ修正後の再発や撤回した主張の復活を失う。
+// 増分キャッシュと同様、これはローカルにあるものだけが対象で、CI や新規クローンでは保留との照合だけを省く。
+// save-artifact が保存した投稿本文の台帳マーカーから保存時のラウンドも復元して返す。
+// 結果はその時点の鮮度しかないため、呼び出し側がラウンドを照合する（runDedupCandidates 参照）。
 function deferredEntries(
   planDir: string,
   pr: unknown,
@@ -360,6 +427,8 @@ function deferredEntries(
   // The saving round rides where the artifact already persists it: the
   // composed body's ledger marker, stamped by the very round that posted
   // and then saved this artifact.
+  // 保存時のラウンドは、成果物がすでに持つ投稿本文の台帳マーカーにある。
+  // 投稿して成果物を保存した同じラウンドが付けた印である。
   const verdict =
     artifact.verdict !== null && typeof artifact.verdict === 'object'
       ? (artifact.verdict as { body?: unknown })
@@ -382,6 +451,9 @@ function deferredEntries(
     // The id shape admits; the entry's own state decides. A low-confidence
     // entry is terminal-only and never ruled on, and a closed outcome is no
     // longer standing — either absorbing a candidate would vanish the claim.
+    // IDの形式を最初の条件とし、採用は項目自身の状態で決める。
+    // 低確度の項目は端末表示だけで判定を受けず、解消済みの項目は継続中でない。
+    // どちらが候補を吸収しても指摘を失ってしまう。
     if (f.confidence !== 'high') continue;
     if (f.outcome === 'fixed' || f.outcome === 'no_change_needed') continue;
     const texts = [f.summary, f.shortSummary].filter(
@@ -398,6 +470,9 @@ function deferredEntries(
       // `(body)` is vacuous, and a standing pathless deferral would absorb
       // every genuinely new pathless candidate before verification.
       // Normalized like the posted arm, for the same trimmed-match reason.
+      // 成果物には k の区別がないので、投稿済みの記録で使う仮パスの除外を常に適用する。
+      // (body) の一致にファイルの意味はなく、保留中のパスなし項目が新しいパスなし候補を検証前にすべて吸収してしまう。
+      // 空白除去後に比較するための正規化も投稿済み側とそろえる。
       if (isStandInName(normalizePath(l.file))) continue;
       entries.push({
         id: f.id,
@@ -447,6 +522,11 @@ export function runDedupCandidates(args: DedupArgs): LedgerDedupReport {
   // when the artifact IS the side file's round; every other state (an older
   // artifact, an unrecoverable round, no side file to fence against) skips
   // it, the conservative direction the module header declares.
+  // ラウンド境界を照合する。
+  // 成果物上の保留結果は保存ラウンド時点のもので、別のマシンが次ラウンドを動かすことも想定する。
+  // そこで解消された保留がこちらの古いコピーでは継続中に見え、それとの一致で再検出した指摘を除くと、台帳にも継続中の保留にも残らず検証担当も見ないまま消える。
+  // 補助ファイルと成果物が同じラウンドのときだけ保留照合を使う。
+  // 成果物が古い、ラウンドを復元できない、比較する補助ファイルがないなど、それ以外は飛ばして新しい指摘を残す。
   const deferred =
     deferredLoaded !== null &&
     posted !== null &&
@@ -455,6 +535,7 @@ export function runDedupCandidates(args: DedupArgs): LedgerDedupReport {
       : null;
   // Posted first: when a claim exists in both carriers, the drop should cite
   // the id the Step 6 ruling will use.
+  // 同じ指摘が両方にある場合は Step 6 が使うIDを除外理由として引用するため、投稿済みの項目を先に置く。
   const carried = [...(posted?.entries ?? []), ...(deferred?.entries ?? [])];
 
   const kept: DedupCandidate[] = [];
@@ -466,6 +547,10 @@ export function runDedupCandidates(args: DedupArgs): LedgerDedupReport {
     // Dedup is an optimization, not a gate: keep everything. The
     // script-lint gate this module imitates fails closed on the same
     // absent hash; here failing open is the conservative direction.
+    // 一度除いた候補は戻らず、その説明は今回の差分とハッシュで結び付いたレポートを必要とする。
+    // ハッシュを取れないまま除くと ledgerDedupFacts がその結果を一度も表示できない。
+    // 重複除去は最適化なので、その場合はすべて残す。
+    // 参考にした script-lint の検査は同じ欠落で止めるが、ここでは保持する方が保守的である。
     kept.push(...candidates);
   } else {
     for (const candidate of candidates) {
@@ -491,6 +576,9 @@ export function runDedupCandidates(args: DedupArgs): LedgerDedupReport {
   // findings) accumulates: the disclosure reads ONE report, and overwriting
   // would erase the earlier batches' drops from it. A report bound to a
   // different diff is another round's leftovers and is replaced whole.
+  // 同じラウンドでの再実行（Step 5 の報告ラウンドで新しい指摘が挙がる場合など）は累積する。
+  // 公開する説明は一つのレポートしか読まないので、全体を上書きすると以前のバッチの除外記録が消える。
+  // 別の差分に結び付いたレポートなら前ラウンドの残りなので全置換する。
   let cumulative = dropped;
   try {
     const existing = JSON.parse(
@@ -503,6 +591,8 @@ export function runDedupCandidates(args: DedupArgs): LedgerDedupReport {
       Array.isArray(existing.dropped) &&
       // Admit only the shape the disclosure quotes — a shapeless entry in a
       // same-hash file would otherwise merge a phantom set-aside into it.
+      // 公開する説明が実際に引用する形式だけを受け付ける。
+      // 同じハッシュのファイルでも、形が不正な項目から架空の除外が混じらないようにする。
       existing.dropped.every(
         (d) =>
           d !== null &&
@@ -521,6 +611,10 @@ export function runDedupCandidates(args: DedupArgs): LedgerDedupReport {
         // stands — a stale citation would disclose a set-aside that this
         // round never made. Within-round repeats reload the same
         // carriers, so the filter is lossless there.
+        // 残存レポートの項目を、今回読んだ引き継ぎ記録と再照合する。
+        // 前の実行の引用先は後のラウンドで閉じたり失われたりし得る。
+        // 今回の記録にまだ残るものだけが有効で、古い引用では今回実際にしていない除外を公表してしまう。
+        // 同一ラウンドの再試行は同じ記録を読むので、この検査で有効分を失わない。
         ...existing.dropped.filter((d) =>
           carried.some((e) => e.id === d.matchedId),
         ),
@@ -529,11 +623,15 @@ export function runDedupCandidates(args: DedupArgs): LedgerDedupReport {
     }
   } catch {
     // No usable prior report — this invocation's drops stand alone.
+    // 利用可能な先行レポートがないため、今回の除外分だけとする。
   }
   // Identity-dedupe the merge: a within-round retry re-runs the SAME
   // candidates file, and a cross-run leftover merges a same-diff report —
   // either would otherwise count one set-aside candidate twice in the
   // posted disclosure.
+  // 統合時に識別情報で重複を除く。
+  // 同じラウンドでの再試行は同じ候補ファイルを再処理し、別実行の残りも同じ差分のレポートに統合され得る。
+  // そのままでは公開する説明が一つの除外候補を二度数える。
   const dropIdentity = (d: DroppedCandidate): string =>
     [d.file, d.line ?? '', d.title, d.matchedId].join('\u0000');
   const seen = new Set<string>();
@@ -597,9 +695,13 @@ export function runDedupCandidates(args: DedupArgs): LedgerDedupReport {
  * is owed here, so an absent, stale, or unverifiable report renders nothing
  * rather than capping — the dedup is an optimization, not a gate.
  */
+// compose-review が公開用に読む、除外件数と一致したID。
+// 今回の差分と照合可能なハッシュを持つレポートから取得する。
+// script-lint と同じ鮮度キーを使うが、ここは必須の検査でなく最適化なので、レポートが欠落・古い・確認不能なら制限を課さず何も表示しない。
 export function ledgerDedupFacts(planPath: string): {
   droppedCount: number;
   /** Matched ids in first-appearance order, shape-validated, with counts. */
+  // 一致したIDを最初に登場した順に、形式を検証し、件数を付けて返す。
   ids: Array<{ id: string; n: number }>;
 } {
   const none = { droppedCount: 0, ids: [] };
@@ -619,6 +721,8 @@ export function ledgerDedupFacts(planPath: string): {
     const planDiffHash = diffHashOf(plan.diffPathAbsolute);
     // Both sides present and equal, or the report cannot be placed — the
     // same `undefined !== undefined` trap the script-lint gate names.
+    // 両側に値があって一致しなければ、レポートがどの差分に属するかは判断できない。
+    // script-lint の検査でも触れている undefined 同士の比較の落とし穴と同じ。
     if (!planDiffHash || report.diffHash !== planDiffHash) return none;
     const ids: Array<{ id: string; n: number }> = [];
     for (const d of report.dropped) {
@@ -665,6 +769,9 @@ export const dedupCandidatesCommand: CommandModule = {
       // Print the JSON as well as writing it: the orchestrator shards from
       // the `kept` list it reads here (Build & Test and script-lint do the
       // same write-then-print).
+      // JSON はファイルへ書くだけでなく出力する。
+      // オーケストレーターはここで読んだ kept の一覧を検証担当用に分割する。
+      // Build & Test と script-lint も同じく書き込み後に表示する。
       writeStdoutLine(JSON.stringify(report, null, 2));
       writeStderrLine(report.note);
     } catch (err) {

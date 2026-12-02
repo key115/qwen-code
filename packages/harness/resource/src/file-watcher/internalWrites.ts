@@ -16,6 +16,10 @@ const internalWrites = new Map<string, number>();
  * suffix. Matches are done in this namespace so symlink aliases (e.g.
  * /var vs /private/var on macOS) never cause misses.
  */
+// 既存パスは realpath を正規パスとする。存在しなければ最も
+// 近い既存の祖先の realpath に残りのパスをつなぐ。この名前空間で
+// 照合すれば、macOS の /var と /private/var の
+// ようなリンクの別名による取りこぼしを防げる。
 export function canonicalPath(filePath: string): string {
   const resolved = resolve(filePath);
   try {
@@ -23,6 +27,8 @@ export function canonicalPath(filePath: string): string {
   } catch {
     // Path does not exist: canonicalize the nearest existing ancestor and
     // re-append the missing suffix.
+    // パスが存在しないので、最も近い既存の祖先を正規化し、
+    // 存在しない部分を再びつなぐ。
     const suffix: string[] = [];
     let current = resolved;
     for (;;) {
@@ -35,6 +41,7 @@ export function canonicalPath(filePath: string): string {
         return suffix.length > 0 ? join(real, ...suffix) : real;
       } catch {
         // keep walking up
+        // さらに親をたどる。
       }
     }
   }

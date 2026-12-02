@@ -256,6 +256,7 @@ describe(
               }
             )) {
           // Observe the request set and business at input processing time.
+          // 入力処理時の要求の集合と稼働状態を観測する。
         }
           }
           expect(harness.businesses[1]).toBe('B1');

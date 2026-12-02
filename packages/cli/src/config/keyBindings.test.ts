@@ -23,6 +23,9 @@ describe('keyBindings config', () => {
       for (const [_, bindings] of Object.entries(defaultKeyBindings)) {
         for (const binding of bindings) {
           // Each binding should have either key or sequence, but not both
+          //
+          // 日本語
+          // 各割り当ては key または sequence の一方を持ち、両方は持たない。
           const hasKey = binding.key !== undefined;
           const hasSequence = binding.sequence !== undefined;
 
@@ -30,6 +33,9 @@ describe('keyBindings config', () => {
           expect(hasKey && hasSequence).toBe(false);
 
           // Modifier properties should be boolean or undefined
+          //
+          // 日本語
+          // 修飾キーのプロパティは boolean または undefined。
           if (binding.ctrl !== undefined) {
             expect(typeof binding.ctrl).toBe('boolean');
           }
@@ -48,10 +54,16 @@ describe('keyBindings config', () => {
 
     it('should export all required types', () => {
       // Basic type checks
+      //
+      // 日本語
+      // 基本的な型の確認
       expect(typeof Command.HOME).toBe('string');
       expect(typeof Command.END).toBe('string');
 
       // Config should be readonly
+      //
+      // 日本語
+      // 設定は読み取り専用でなければならない。
       const config: KeyBindingConfig = defaultKeyBindings;
       expect(config[Command.HOME]).toBeDefined();
     });

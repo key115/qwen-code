@@ -44,10 +44,13 @@ import java.util.concurrent.TimeUnit;
 import static com.alibaba.qwen.code.managedagent.contracts.persistence.ToolPublicationContract.require;
 import static com.alibaba.qwen.code.managedagent.contracts.persistence.ToolPublicationContract.text;
 
-/** O2b's publication catalog. Object I/O always runs outside SQL transactions. */
+/** O2b's publication catalog. Object I/O always runs outside SQL transactions.
+ * O2b の公開カタログ。オブジェクトの入出力は常に SQL トランザクションの外で行う。
+ */
 public final class ToolPublicationDataStore {
     private static final Logger LOG = LoggerFactory.getLogger(ToolPublicationDataStore.class);
     // Nested read helpers also fence quarantine writes against the executing verifier.
+    // 入れ子の読み取りヘルパーも、実行中の検証処理に対して隔離の書き込みをフェンスする。
     private final ThreadLocal<VerificationTask> verificationTask = new ThreadLocal<>();
     private volatile Runnable verificationWakeup = () -> {};
     private static final ObjectMapper JSON = new ObjectMapper();
@@ -493,6 +496,8 @@ public final class ToolPublicationDataStore {
         if (!terminal.isEmpty()) {
             // A non-VERIFIED row blocks collection forever. Drop it with the
             // charge so a later successful finish can be reclaimed.
+            // VERIFIED 以外の行は回収をいつまでも妨げる。容量の計上とともにこの行を取り除き、後で完了した
+            // 分を回収できるようにする。
             jdbc.update("DELETE FROM ma_resource_ref WHERE owner_kind = 'CAPTURE' AND owner_ref = ?"
                             + " AND resource_id = ?",
                     ManagedIdentityRefs.ref(ManagedIdentityRefs.OWNER_REF_BYTES, "capture", scope, publicationId),
@@ -539,7 +544,10 @@ public final class ToolPublicationDataStore {
         return publish(key, publicationId, token, operationId, slot, kind, input, null, maximum);
     }
 
-    /** Admits a seal; inside the verifier context, verifies the accepted seal instead. */
+    /** Admits a seal; inside the verifier context, verifies the accepted seal instead.
+     * シール処理を受け付ける。検証処理のコンテキスト内で呼ばれたときは、受付済みのシールを検証
+     * する。
+     */
     public JsonNode seal(JsonNode key, String publicationId, String token, String operationId, String streamId, int segmentCount, long byteLength, String digest) {
         require("stdout".equals(streamId) || "stderr".equals(streamId), "Invalid stream ID");
         require(segmentCount >= 0 && segmentCount <= 65536 && byteLength >= 0
@@ -592,7 +600,10 @@ public final class ToolPublicationDataStore {
         });
     }
 
-    /** Admits a prefix scan; inside the verifier context, performs the accepted scan instead. */
+    /** Admits a prefix scan; inside the verifier context, performs the accepted scan instead.
+     * プレフィックスの走査を受け付ける。検証処理のコンテキスト内で呼ばれたときは、受付済みの走査を
+     * 実行する。
+     */
     public JsonNode prefix(JsonNode key, String publicationId, String token, String operationId, String streamId) {
         require("stdout".equals(streamId) || "stderr".equals(streamId), "Invalid stream ID");
         String scope = scope(key);
@@ -718,6 +729,8 @@ public final class ToolPublicationDataStore {
             }
             // A recovery starts a new bounded verification attempt. It does
             // not extend the original deadline, change bytes or release quota.
+            // 回復時には、期限付きの新しい検証を開始する。元の期限の延長、バイト列の変更、クォータの解放は
+            // 行わない。
             String active = availableActive(scope, publicationId, operationId, current);
             requireContract(active == null || operationId.equals(active), 409,
                     "managed_tool_publication_busy", "Publication is busy");
@@ -748,7 +761,9 @@ public final class ToolPublicationDataStore {
         return finished;
     }
 
-    /** Broker-only lookup of the immutable terminal envelope after FINISHED. */
+    /** Broker-only lookup of the immutable terminal envelope after FINISHED.
+     * FINISHED 後に不変の終端エンベロープを取得する Broker 専用の照会。
+     */
     public JsonNode finishedForBroker(
             ToolExecutionRecord execution) {
         String publicationId = (String) execution.getReference().get("publicationId");
@@ -1002,7 +1017,9 @@ public final class ToolPublicationDataStore {
                 .put("byteLength", bytes.length).put("digest", digest);
     }
 
-    /** Admits a finish; inside the verifier context, verifies the accepted terminal instead. */
+    /** Admits a finish; inside the verifier context, verifies the accepted terminal instead.
+     * 完了要求を受け付ける。検証処理のコンテキスト内では、受付済みの終端内容を検証する。
+     */
     public JsonNode finish(JsonNode key, String publicationId, String token, String operationId, byte[] bytes) {
         require(bytes != null, "Missing terminal result");
         JsonNode result = ToolPublicationContract.parseToolResult("result", bytes, MAX_TERMINAL);
@@ -1771,6 +1788,10 @@ public final class ToolPublicationDataStore {
      * Reads back one verified segment. The external Shell producer rebuilds its
      * manifest and pages over the bytes this store actually holds, so it must
      * hash the same bytes the seal and the finish will verify.
+     *
+     * 検証済みのセグメント一つを読み戻す。外部 Shell の生成側は、このストアが実際に保持するバイト列
+     * からマニフェストを再構築し、ページ単位で読む。そのためシールと完了処理が検証するのと同じバイト
+     * 列をハッシュする必要がある。
      */
     public byte[] readSegment(JsonNode key, String publicationId, String streamId, int ordinal) {
         require("stdout".equals(streamId) || "stderr".equals(streamId), "Invalid stream ID");

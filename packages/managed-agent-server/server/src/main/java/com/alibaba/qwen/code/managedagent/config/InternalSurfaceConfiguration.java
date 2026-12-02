@@ -27,6 +27,11 @@ import java.net.UnknownHostException;
  * qwen.managed-agent.internal-server.port is set, and keeps each route on
  * its own listener: internal paths answer 404 on the public connector and
  * everything else answers 404 on the internal one.
+ *
+ * 日本語
+ * qwen.managed-agent.internal-server.port を設定した場合、
+ * 内部経路（/internal/**）を専用コネクターに割り当てる。各ルートは対応するリスナーだけで提供し、
+ * 公開コネクターでの内部パスと、内部コネクターでのそれ以外のパスには 404 を返す。
  */
 @Configuration
 public class InternalSurfaceConfiguration
@@ -46,6 +51,9 @@ public class InternalSurfaceConfiguration
             return;
         }
         // Additional connectors never inherit server.ssl.
+        //
+        // 日本語
+        // 追加のコネクターは server.ssl を継承しない。
         boolean tls = factory.getSsl() != null && factory.getSsl().isEnabled();
         boolean loopback = BrokerSecurity.isLoopback(
                 properties.getInternalServer().getAddress());
@@ -110,6 +118,10 @@ public class InternalSurfaceConfiguration
             boolean internal = request.getLocalPort() == internalPort;
             // Classify on the routed path: raw-URI spellings such as
             // /%69nternal/... or /internal;/... map to internal handlers.
+            //
+            // 日本語
+            // 内部ハンドラーの判定にはルーティングに使われるパスを使い、
+            // パーセントエンコードやマトリックスパラメーターを含む生の URI の表記差に左右されないようにする。
             if (internal != PublicSurface.internal(request)) {
                 response.setStatus(HttpServletResponse.SC_NOT_FOUND);
                 response.setContentType(MediaType.APPLICATION_JSON_VALUE);

@@ -28,6 +28,7 @@ import { Stream } from 'node:stream';
 import * as path from 'node:path';
 
 // Mock dependencies BEFORE imports
+// インポートの前に依存先をモックにする。
 vi.mock('node:fs/promises');
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>();
@@ -70,6 +71,7 @@ import {
   readNativeMacOSClipboardImage,
 } from './macosClipboardImage.js';
 // Keep static imports for stateless functions
+// 状態を持たない関数は静的インポートのままにする。
 import {
   cleanupOldClipboardImages,
   splitDragAndDropPaths,
@@ -90,11 +92,13 @@ const mockPlatform = (platform: string) => {
 };
 
 // Define the type for the module to use in tests
+// テストで使うモジュールの型を定義する。
 type ClipboardUtilsModule = typeof import('./clipboardUtils.js');
 
 describe('clipboardUtils', () => {
   let originalEnv: NodeJS.ProcessEnv;
   // Dynamic module instance for stateful functions
+  // 状態を持つ関数には、動的に取得したモジュールのインスタンスを使う。
   let clipboardUtils: ClipboardUtilsModule;
 
   const MOCK_FILE_STATS = {
@@ -109,8 +113,10 @@ describe('clipboardUtils', () => {
     process.env = { ...originalEnv };
 
     // Reset modules to clear internal state (linuxClipboardTool variable)
+    // モジュールをリセットして内部状態（linuxClipboardTool 変数）を消去する。
     vi.resetModules();
     // Dynamically import the module to get a fresh instance for each test
+    // テストごとに新しいインスタンスを取得するため、モジュールを動的にインポートする。
     clipboardUtils = await import('./clipboardUtils.js');
     vi.mocked(hasNativeMacOSClipboardImage).mockReturnValue(undefined);
     vi.mocked(readNativeMacOSClipboardImage).mockResolvedValue(undefined);
@@ -125,7 +131,7 @@ describe('clipboardUtils', () => {
     it('should return true when wl-paste shows image type (Wayland)', async () => {
       mockPlatform('linux');
       process.env['XDG_SESSION_TYPE'] = 'wayland';
-      vi.mocked(execSync).mockReturnValue(Buffer.from('')); // command -v succeeds
+      vi.mocked(execSync).mockReturnValue(Buffer.from('')); // command -v succeeds（command -v が成功する。）
       vi.mocked(spawnAsync).mockResolvedValueOnce({
         stdout: 'image/png\ntext/plain',
         stderr: '',
@@ -144,7 +150,7 @@ describe('clipboardUtils', () => {
     it('should return true when xclip shows image type (X11)', async () => {
       mockPlatform('linux');
       process.env['XDG_SESSION_TYPE'] = 'x11';
-      vi.mocked(execSync).mockReturnValue(Buffer.from('')); // command -v succeeds
+      vi.mocked(execSync).mockReturnValue(Buffer.from('')); // command -v succeeds（command -v が成功する。）
       vi.mocked(spawnAsync).mockResolvedValueOnce({
         stdout: 'image/png\nTARGETS',
         stderr: '',
@@ -347,10 +353,11 @@ describe('clipboardUtils', () => {
       const child = new EventEmitter() as EventEmitter & {
         stdout: Stream & { pipe: Mock };
       };
-      child.stdout = new Stream() as Stream & { pipe: Mock }; // Dummy stream
+      child.stdout = new Stream() as Stream & { pipe: Mock }; // Dummy stream（ダミーのストリーム。）
       child.stdout.pipe = vi.fn();
 
       // Simulate process execution
+      // プロセスの実行を模擬する。
       setTimeout(() => {
         if (!shouldSucceed) {
           child.emit('error', new Error('Spawn failed'));
@@ -363,6 +370,7 @@ describe('clipboardUtils', () => {
     };
 
     // Helper to prime the internal linuxClipboardTool state
+    // 内部の linuxClipboardTool の状態をあらかじめ設定する補助関数。
     const primeClipboardTool = async (
       type: 'wayland' | 'x11',
       hasImage = true,
@@ -382,15 +390,18 @@ describe('clipboardUtils', () => {
       await primeClipboardTool('wayland');
 
       // Mock fs.stat to return size > 0
+      // fs.stat のモックが 0 より大きい size を返すようにする。
       vi.mocked(fs.stat).mockResolvedValue(MOCK_FILE_STATS);
 
       // Mock spawn to return a successful process for wl-paste
+      // spawn のモックが wl-paste について正常終了するプロセスを返すようにする。
       const mockChild = createMockChildProcess(true, 0);
       vi.mocked(spawn).mockReturnValueOnce(
         mockChild as unknown as ChildProcess,
       );
 
       // Mock createWriteStream
+      // createWriteStream をモックにする。
       const mockStream = new EventEmitter() as EventEmitter & {
         writableFinished: boolean;
       };
@@ -400,9 +411,11 @@ describe('clipboardUtils', () => {
       );
 
       // Use dynamic instance
+      // 動的に取得したインスタンスを使う。
       const promise = clipboardUtils.saveClipboardImage(mockTargetDir);
 
       // Simulate stream finishing successfully BEFORE process closes
+      // プロセスが終了する前にストリームが正常に完了する場合を模擬する。
       mockStream.writableFinished = true;
       mockStream.emit('finish');
 
@@ -418,9 +431,11 @@ describe('clipboardUtils', () => {
       await primeClipboardTool('wayland');
 
       // Mock fs.stat to return size > 0
+      // fs.stat のモックが 0 より大きい size を返すようにする。
       vi.mocked(fs.stat).mockResolvedValue(MOCK_FILE_STATS);
 
       // wl-paste fails (non-zero exit code) for all formats (png, bmp, jpeg)
+      // wl-paste は png、bmp、jpeg の全形式で失敗し、0 以外の終了コードを返す。
       const child1 = createMockChildProcess(true, 1);
       const child2 = createMockChildProcess(true, 1);
       const child3 = createMockChildProcess(true, 1);
@@ -456,6 +471,7 @@ describe('clipboardUtils', () => {
 
       expect(result).toBe(null);
       // Should try all 3 formats (png, bmp, jpeg) before giving up
+      // 断念する前に png、bmp、jpeg の 3 形式すべてを試すこと。
       expect(spawn).toHaveBeenCalledTimes(3);
     });
 
@@ -463,15 +479,18 @@ describe('clipboardUtils', () => {
       await primeClipboardTool('x11');
 
       // Mock fs.stat to return size > 0
+      // fs.stat のモックが 0 より大きい size を返すようにする。
       vi.mocked(fs.stat).mockResolvedValue(MOCK_FILE_STATS);
 
       // Mock spawn to return a successful process for xclip
+      // spawn のモックが xclip について正常終了するプロセスを返すようにする。
       const mockChild = createMockChildProcess(true, 0);
       vi.mocked(spawn).mockReturnValueOnce(
         mockChild as unknown as ChildProcess,
       );
 
       // Mock createWriteStream
+      // createWriteStream をモックにする。
       const mockStream = new EventEmitter() as EventEmitter & {
         writableFinished: boolean;
       };
@@ -493,8 +512,10 @@ describe('clipboardUtils', () => {
 
     it('should return null if no clipboard tool is found', async () => {
       // Unset session type to ensure no tool is detected by XDG_SESSION_TYPE
+      // XDG_SESSION_TYPE によってツールが検出されないよう、セッション種別を未設定にする。
       delete process.env['XDG_SESSION_TYPE'];
       // Make both tool detection attempts fail (xclip and wl-paste)
+      // xclip と wl-paste の両方で、ツールの検出を失敗させる。
       vi.mocked(execSync).mockImplementation(() => {
         throw new Error('Command not found');
       });
@@ -577,10 +598,12 @@ describe('clipboardUtils', () => {
   });
 
   // Stateless functions continue to use static imports
+  // 状態を持たない関数には引き続き静的インポートを使う。
   describe('cleanupOldClipboardImages', () => {
     const mockTargetDir = '/tmp/target';
     it('should not throw errors', async () => {
       // Should handle missing directories gracefully
+      // ディレクトリがなくても正常に扱えること。
       await expect(
         cleanupOldClipboardImages(mockTargetDir),
       ).resolves.not.toThrow();
@@ -677,6 +700,7 @@ describe('clipboardUtils', () => {
   });
   describe('parsePastedPaths', () => {
     /** Marks the given paths as existing files; everything else fails to stat. */
+    // 指定したパスは存在するファイルとして扱い、それ以外への stat は失敗させる。
     const mockExistingFiles = (paths: Iterable<string>) => {
       const existing = new Set(paths);
       vi.mocked(fs.stat).mockImplementation(async (p) => {
@@ -734,6 +758,7 @@ describe('clipboardUtils', () => {
       await parsePastedPaths('/path/to/file.txt');
       // A dropped path can live on an unresponsive network mount, where a
       // synchronous stat freezes the whole TUI.
+      // ドロップされたパスが応答しないネットワークマウント上にあると、同期的な stat は TUI 全体を停止させる。
       expect(vi.mocked(existsSync)).not.toHaveBeenCalled();
       expect(vi.mocked(statSync)).not.toHaveBeenCalled();
     });
@@ -742,6 +767,7 @@ describe('clipboardUtils', () => {
       vi.useFakeTimers();
       try {
         // Simulates a stale SMB handle: the stat never settles.
+        // 古くなった SMB のハンドルを模擬し、stat がいつまでも完了しない状態にする。
         vi.mocked(fs.stat).mockImplementation(() => new Promise(() => {}));
         const pending = parsePastedPaths('/mnt/z/hung.txt');
         await vi.advanceTimersByTimeAsync(5000);
@@ -754,6 +780,9 @@ describe('clipboardUtils', () => {
     it('should keep the event loop running while a slow path is probed', async () => {
       // A slow mount does answer eventually; the point is that nothing else
       // stalls while it does. A synchronous stat here froze the whole TUI.
+      // 遅いマウントもやがて応答する。
+      // 重要なのは待機中に他の処理が止まらないこと。
+      // 以前はここで同期的に stat を行い、TUI 全体が応答しなくなっていた。
       vi.mocked(fs.stat).mockImplementation(
         () =>
           new Promise((resolve) => {
@@ -799,6 +828,7 @@ describe('clipboardUtils', () => {
 
         await parsePastedPaths('/my\\ file.txt /other.txt');
         // First checks entire string, then individual unescaped segments
+        // 最初に文字列全体を調べ、その後にエスケープされていない各部分を個別に調べる。
         expect(validatedPaths).toEqual([
           '/my\\ file.txt /other.txt',
           '/my file.txt',

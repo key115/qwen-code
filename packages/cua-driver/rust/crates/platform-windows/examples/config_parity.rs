@@ -1,4 +1,6 @@
 //! Parity check for `get_config` + `set_config`.
+//!
+//! `get_config` と `set_config` の動作を参照実装と照合する。
 
 use std::io::{Read, Write};
 use std::time::{Duration, Instant};
@@ -41,6 +43,7 @@ fn main() {
     }
 
     // 1. get_config — text starts with "✅ " followed by pretty JSON.
+    // 1. get_config のテキストが「✅ 」で始まり、整形した JSON が続く。
     let r1 = req(
         &mut pipe,
         r#"{"method":"call","name":"get_config","args":{}}"#,
@@ -52,11 +55,13 @@ fn main() {
         "get_config text should start with '✅ ': {t1:?}"
     );
     // Pretty JSON should contain schema_version and capture_mode keys.
+    // 整形した JSON に schema_version と capture_mode が含まれるはず。
     assert!(
         t1.contains("\"schema_version\"") && t1.contains("\"capture_mode\""),
         "get_config JSON missing keys: {t1:?}"
     );
     // structuredContent should have the same fields.
+    // structuredContent にも同じフィールドがあることを確かめる。
     let sc1 = v1.pointer("/result/structuredContent").unwrap();
     assert!(sc1.get("schema_version").is_some());
     assert!(sc1.get("capture_mode").is_some());
@@ -64,6 +69,7 @@ fn main() {
     println!("get_config OK");
 
     // 2. set_config Swift-style {key, value}.
+    // 2. Swift 形式の {key, value} で set_config を呼ぶ。
     let r2 = req(
         &mut pipe,
         r#"{"method":"call","name":"set_config","args":{"key":"capture_mode","value":"vision"}}"#,
@@ -80,6 +86,7 @@ fn main() {
     println!("set_config Swift-style OK (capture_mode=vision)");
 
     // 3. set_config legacy per-field shape.
+    // 3. フィールドごとに指定する従来の形式で set_config を呼ぶ。
     let r3 = req(
         &mut pipe,
         r#"{"method":"call","name":"set_config","args":{"capture_mode":"som","max_image_dimension":1024}}"#,
@@ -96,6 +103,7 @@ fn main() {
     println!("set_config legacy OK (capture_mode=som, max=1024)");
 
     // 4. set_config unknown key error.
+    // 4. 未知のキーを set_config に渡したときのエラー。
     let r4 = req(
         &mut pipe,
         r#"{"method":"call","name":"set_config","args":{"key":"bogus","value":42}}"#,
@@ -108,6 +116,7 @@ fn main() {
     println!("set_config unknown-key err OK");
 
     // 5. set_config missing inputs error.
+    // 5. set_config に必要な入力が欠けたときのエラー。
     let r5 = req(
         &mut pipe,
         r#"{"method":"call","name":"set_config","args":{}}"#,
@@ -120,6 +129,7 @@ fn main() {
     println!("set_config missing-input err OK");
 
     // Restore defaults.
+    // 既定値に戻す。
     let _ = req(
         &mut pipe,
         r#"{"method":"call","name":"set_config","args":{"capture_mode":"som","max_image_dimension":0}}"#,

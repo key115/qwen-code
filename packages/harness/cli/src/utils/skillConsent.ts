@@ -19,6 +19,7 @@ export const SKILLS_WARNING_MESSAGE = chalk.yellow(
 /**
  * Builds a consent string for installing agent skills.
  */
+// エージェントスキルのインストールへの同意を求める文面を作る。
 export async function skillsConsentString(
   skills: SkillDefinition[],
   source: string,
@@ -48,6 +49,9 @@ export async function skillsConsentString(
  *
  * This should not be called from interactive mode as it will break the CLI.
  */
+// 標準入力から Y/n の１文字を読み、操作を行ってよいか
+// ユーザーに尋ねる。
+// 対話モードで呼ぶと CLI の入力処理が壊れるため、そのモードでは使わない。
 export async function requestConsentNonInteractive(
   consentDescription: string,
 ): Promise<boolean> {
@@ -63,6 +67,8 @@ export async function requestConsentNonInteractive(
  *
  * This should not be called from non-interactive mode as it will not work.
  */
+// 対話モードで操作を行ってよいかユーザーに尋ねる。
+// 非対話モードでは機能しないため、そのモードでは呼び出さない。
 export async function requestConsentInteractive(
   consentDescription: string,
   setConfirmationRequest: (value: ConfirmationRequest | null) => void,
@@ -76,6 +82,7 @@ export async function requestConsentInteractive(
 /**
  * Asks users a prompt and awaits for a y/n response on stdin.
  */
+// 質問を提示して標準入力で y/n の応答を待つ。
 export async function promptForConsentNonInteractive(
   prompt: string,
   defaultValue = true,
@@ -102,6 +109,7 @@ export async function promptForConsentNonInteractive(
 /**
  * Asks users an interactive yes/no prompt.
  */
+// 対話式の「はい／いいえ」の質問を出す。
 async function promptForConsentInteractive(
   prompt: string,
   setConfirmationRequest: (value: ConfirmationRequest | null) => void,
@@ -126,6 +134,7 @@ async function promptForConsentInteractive(
 /**
  * Shared logic for formatting a list of agent skills for a consent prompt.
  */
+// 同意の確認画面に並べるエージェントスキル一覧の共通の整形処理。
 async function renderSkillsList(skills: SkillDefinition[]): Promise<string[]> {
   const output: string[] = [];
   for (const skill of skills) {

@@ -25,7 +25,7 @@ export interface LspConfigRuntimeChangeEvent {
 export interface LspConfigInvalidEvent {
   path: string;
   changeType: 'invalid';
-  /** User-facing message; invalid configs preserve the current LSP runtime. */
+  /** User-facing message; invalid configs preserve the current LSP runtime. （ユーザー向けメッセージ。不正な設定では現在の LSP の実行状態を保持する。） */
   error: string;
 }
 
@@ -35,7 +35,7 @@ export type LspConfigChangeListener = (
 
 interface LspConfigSnapshot {
   exists: boolean;
-  /** Canonical JSON string. Undefined means the file exists but is invalid or unreadable. */
+  /** Canonical JSON string. Undefined means the file exists but is invalid or unreadable. （正規化した JSON の文字列。ファイルが存在しても内容が不正か読み取れない場合は undefined。） */
   canonical?: string;
   error?: string;
 }
@@ -46,6 +46,11 @@ interface LspConfigSnapshot {
  * This watcher is intentionally narrow: it never creates files, only considers
  * the workspace-root `.lsp.json`, debounces noisy filesystem events, and
  * serializes listener calls so LSP reloads cannot overlap.
+ *
+ * 日本語
+ * ワークスペースの `.lsp.json` を監視し、設定内容の変更を通知する。
+ * この監視処理はファイルを作成せず、ワークスペース直下の `.lsp.json` だけを対象にする。
+ * 頻繁なファイルシステムイベントをまとめ、リスナーの呼び出しを直列化して LSP の再読み込みを重ねない。
  */
 export class LspConfigWatcher {
   private watcher?: FSWatcher;
@@ -145,7 +150,7 @@ export class LspConfigWatcher {
     }
   }
 
-  /** Drains debounced changes one at a time while preserving a trailing update. */
+  /** Drains debounced changes one at a time while preserving a trailing update. （まとめた変更を 1 件ずつ処理し、処理の終わり頃に来た更新も取りこぼさない。） */
   private async drainPendingChange(): Promise<void> {
     if (this.processing) return;
     this.processing = true;
@@ -164,6 +169,11 @@ export class LspConfigWatcher {
    *
    * Invalid JSON emits an `invalid` event for user feedback but does not report
    * a runtime config change; the caller must keep the existing LSP state.
+   *
+   * 日本語
+   * 変更前と現在の設定内容のスナップショットを比較する。
+   * JSON が不正ならユーザーへの通知用に `invalid` イベントを出すが、実行時設定の変更は報告しない。
+   * 呼び出し元は既存の LSP の状態を維持する。
    */
   private async handleChange(): Promise<void> {
     const before = this.lastSnapshot;
@@ -211,6 +221,10 @@ export class LspConfigWatcher {
   /**
    * Reads `.lsp.json` as a single operation. ENOENT is treated as deletion so a
    * file removed during a filesystem race still reconciles servers to empty.
+   *
+   * 日本語
+   * `.lsp.json` を 1 回の操作で読む。ENOENT は削除として扱うため、
+   * ファイル操作の競合で削除された場合も、サーバーを空の状態に更新する。
    */
   private readSnapshot(): LspConfigSnapshot {
     let raw: string;
@@ -246,6 +260,11 @@ export class LspConfigWatcher {
    *
    * Returns whether the listener completed successfully; callers use this to
    * decide whether the semantic snapshot can advance or should be retried.
+   *
+   * 日本語
+   * リスナーの実行時間を制限して、再読み込みが停止しても CLI が止まらないようにする。
+   * リスナーが正常に完了したかを返す。呼び出し元は、設定内容のスナップショットを更新するか
+   * 再試行するかの判断に使う。
    */
   private async notifyListener(event: LspConfigChangeEvent): Promise<boolean> {
     if (!this.listener) return true;
@@ -295,6 +314,9 @@ function sortJsonValue(value: unknown): unknown {
   }
   if (value && typeof value === 'object') {
     // Object.create(null) avoids prototype pollution from __proto__ keys
+    //
+    // 日本語
+    // Object.create(null) により、__proto__ キーを通じたプロトタイプ汚染を防ぐ。
     const sorted = Object.create(null) as Record<string, unknown>;
     for (const key of Object.keys(value).sort()) {
       sorted[key] = sortJsonValue((value as Record<string, unknown>)[key]);

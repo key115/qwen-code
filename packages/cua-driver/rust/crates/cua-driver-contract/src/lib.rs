@@ -7,6 +7,13 @@
 //! The native driver remains the only execution engine; this package owns the
 //! typed inputs/results and versioned declarations used by the live runtime
 //! and to generate experimental client SDKs.
+//!
+//! cua-driver クライアント向けの、プラットフォームに依存しない正規の契約定義。
+//!
+//! このクレートは、実行時と実験的なクライアント SDK の生成に
+//! 共通する、型付きの入力・結果およびバージョン付きの定義を
+//! 管理する。処理を実行するのはネイティブドライバーだけであり、
+//! このクレートには通信方式やプラットフォーム固有の実装を含めない。
 
 use schemars::{generate::SchemaSettings, transform::RecursiveTransform, Schema};
 use serde::{Deserialize, Serialize};
@@ -79,21 +86,34 @@ pub use verification::{
 };
 
 /// Shape version for the MCP `tools/list` result emitted by cua-driver.
+///
+/// cua-driver が返す MCP の `tools/list` 結果のデータ形式のバージョン。
 pub const TOOLS_LIST_SCHEMA_VERSION: &str = "1";
 
 /// Version of the additive capability-token vocabulary.
+///
+/// 既存の値を維持しながら拡張する機能トークンの語彙のバージョン。
 pub const CAPABILITY_VERSION: &str = "1";
 
 /// Shape version for the checked-in generated client contract.
+///
+/// リポジトリに収録した生成済みクライアント契約のデータ形式のバージョン。
 pub const CONTRACT_VERSION: &str = "0.7.0";
 
 /// MCP protocol version used by current cua-driver clients.
+///
+/// 現行の cua-driver クライアントが使用する MCP プロトコルのバージョン。
 pub const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
 
 /// Tools whose successful result is the shared closed [`ActionResult`].
 ///
 /// Keep this vocabulary in the contract crate so MCP schema advertising,
 /// runtime validation, SDK normalization, and the execution seam cannot drift.
+///
+/// 成功時の結果として、共通の閉じた型 [`ActionResult`] を返すツール。
+///
+/// この語彙を契約クレートで一元管理し、MCP が公開するスキーマ、実行時の
+/// 検証、SDK の正規化、実行処理への受け渡しで定義の食い違いを防ぐ。
 pub const ACTION_RESULT_TOOLS: &[&str] = &[
     "click",
     "double_click",
@@ -148,6 +168,9 @@ uniffi::setup_scaffolding!("cua_driver_contract");
 
 /// Whether a client contract is also the canonical live MCP schema, or a
 /// deliberately narrower cross-platform subset accepted by every backend.
+///
+/// クライアント契約自体が稼働中の MCP の正規スキーマなのか、
+/// 全バックエンドが受け付ける範囲に絞った共通の部分集合なのかを表す。
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum SchemaMode {
@@ -186,15 +209,24 @@ pub struct ToolContract {
     pub schema_mode: SchemaMode,
     /// Best-effort agent-cursor cue. The live classifier may refine target
     /// and delivery from resolved invocation arguments.
+    ///
+    /// エージェントカーソルの視覚的な合図。表示はベストエフォートで、実行時の
+    /// 分類処理は解決済みの呼び出し引数から対象と表示方法をより細かく決められる。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cursor_semantics: Option<CursorSemantics>,
     pub input_schema: Value,
     /// Schema for successful `structuredContent`. The live MCP surface
     /// advertises this as `outputSchema`.
+    ///
+    /// 成功時の `structuredContent` のスキーマ。
+    /// 稼働中の MCP では `outputSchema` として公開する。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub success_output_schema: Option<Value>,
     /// Runtime-only validator bound to the same Rust output type that produced
     /// `success_output_schema`; omitted from the generated manifest.
+    ///
+    /// `success_output_schema` を生成した Rust の出力型と同じ型を
+    /// 使う実行時専用の検証処理。生成するマニフェストには含めない。
     #[serde(skip, default = "default_output_validator")]
     pub(crate) output_validator: OutputValidator,
 }
@@ -270,6 +302,9 @@ fn tool_index() -> &'static BTreeMap<String, ToolIndexEntry> {
 
 /// Return capability tokens for one published tool without rebuilding schemas
 /// on every live `tools/list` entry.
+///
+/// 公開ツール 1 件の機能トークンを返す。実行時の `tools/list` の
+/// 各項目でスキーマを組み立て直す必要はない。
 pub fn tool_capabilities(name: &str) -> Option<Vec<String>> {
     tool_index()
         .get(name)
@@ -277,6 +312,8 @@ pub fn tool_capabilities(name: &str) -> Option<Vec<String>> {
 }
 
 /// Names owned by a published portable input projection.
+///
+/// 公開された移植可能な入力定義が扱う名前。
 pub fn tool_input_fields(name: &str) -> Option<&'static BTreeSet<String>> {
     tool_index().get(name).map(|entry| &entry.input_fields)
 }
@@ -284,6 +321,10 @@ pub fn tool_input_fields(name: &str) -> Option<&'static BTreeSet<String>> {
 /// Return the successful `structuredContent` schema advertised by the live
 /// MCP tool. Runtime-only tools can define a narrow shared schema here without
 /// committing every generated SDK to their broader platform-specific shape.
+///
+/// 稼働中の MCP ツールが公開する成功時の `structuredContent` のスキーマを
+/// 返す。実行時専用のツールは、各プラットフォーム固有の広範な形式を
+/// 生成 SDK 全体の契約に含めず、ここで共通の範囲に絞ったスキーマを定義できる。
 pub fn tool_success_output_schema(name: &str) -> Option<Value> {
     if name == "list_windows" {
         return Some(desktop::list_windows_success_output_schema());
@@ -293,6 +334,9 @@ pub fn tool_success_output_schema(name: &str) -> Option<Value> {
 
 /// Validate a successful structured payload against the Rust output type that
 /// also generates its SDK schema. Returns `Ok(false)` for non-SDK tools.
+///
+/// 成功時の構造化ペイロードを、SDK のスキーマを生成するのと
+/// 同じ Rust 出力型で検証する。SDK 対象外のツールには `Ok(false)` を返す。
 pub fn validate_success_output(name: &str, value: Value) -> Result<bool, String> {
     if is_action_result_tool(name) {
         validate_typed_output::<ActionResult>(value)?;

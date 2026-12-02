@@ -27,6 +27,21 @@ import { ToolSearchTool } from '../../tools/tool-search.js';
 // run, so `skill` can sit in the declarations and still be refused at call
 // time — a wasted turn, and the announcement is consumed on the shared Config
 // either way, hiding the activation from the session that can act on it.
+//
+// 日本語
+// スキルを案内する判定では、モデルが実際にスキルを呼び出せるか確かめます。
+// そのためには2つの条件が必要です。
+//
+// 宣言済みか確認します。willHaveSkillTool() が読むのは
+// ツール名の一覧と disallowedTools を含む toolConfig だけです。
+// 権限制御でレジストリから除外されたツールやインライン宣言は見えません。
+// そこで、判定は prepareTools が作成した宣言を読みます。
+//
+// 実行できるかも確認します。宣言があるだけでは実行できるとは限りません。
+// 分岐はプロンプトキャッシュを揃えるため親のツール名を宣言し、fork_tools で実行範囲を絞ります。
+// そのため skill が宣言にあっても、呼び出すと拒否される場合があります。
+// モデルのターンを消費し、共有の Config から案内も消費されるため、
+// 実際に有効化できるセッションから案内が見えなくなります。
 describe('AgentCore skill-gate inputs', () => {
   function registryWith(names: string[]) {
     const declarations: FunctionDeclaration[] = names.map((name) => ({ name }));
@@ -62,7 +77,7 @@ describe('AgentCore skill-gate inputs', () => {
     );
   }
 
-  /** The gate's first half: the names actually sent to the model. */
+  /** The gate's first half: the names actually sent to the model. （最初の条件は、実際にモデルへ送ったツール名です。） */
   async function declaredNames(core: AgentCore): Promise<Set<string>> {
     const declarations = await core.prepareTools();
     return new Set(
@@ -70,14 +85,14 @@ describe('AgentCore skill-gate inputs', () => {
     );
   }
 
-  /** The gate's second half, as `processFunctionCalls` reaches it. */
+  /** The gate's second half, as `processFunctionCalls` reaches it. （2つ目の条件は、processFunctionCalls が参照する実行時の判定です。） */
   function executable(core: AgentCore, tool: string): boolean {
     return (
       core as unknown as { isToolExecutionAllowed: (t: string) => boolean }
     ).isToolExecutionAllowed.call(core, tool);
   }
 
-  /** The fork shape: `fork_tools` narrows execution to `tools`. */
+  /** The fork shape: `fork_tools` narrows execution to `tools`. （分岐の場合は fork_tools が実行範囲を tools の一覧に絞ります。） */
   function restrictExecution(core: AgentCore, tools: string[]): void {
     const internals = core as unknown as {
       executionAllowedTools?: string[];
@@ -87,7 +102,7 @@ describe('AgentCore skill-gate inputs', () => {
     internals.executionAllowedExactTools = new Set(tools);
   }
 
-  /** A CodeModeOnly core over a real registry: exec, then `toolNames`. */
+  /** A CodeModeOnly core over a real registry: exec, then `toolNames`. （実際のレジストリを使った CodeModeOnly のコアです。exec の後で toolNames を参照します。） */
   function codeModeCore(
     name: string,
     toolConfig: ConstructorParameters<typeof AgentCore>[5],
@@ -122,6 +137,10 @@ describe('AgentCore skill-gate inputs', () => {
     it('excludes a tool the disallowedTools blocklist removed', async () => {
       // `tools: ['*']` says "everything", so a `toolConfig`-based read reports
       // SKILL as available; the blocklist is applied after, to the list.
+      //
+      // 日本語
+      // tools: ['*'] は「すべて」を意味するため、toolConfig だけを読めば
+      // SKILL が利用可能に見えます。拒否リストはその後で一覧に適用します。
       const core = makeCore({
         tools: ['*'],
         disallowedTools: [ToolNames.SKILL],
@@ -133,6 +152,11 @@ describe('AgentCore skill-gate inputs', () => {
       // No string entries at all: `prepareTools` declares exactly the inline
       // ones, while a `toolConfig.tools` read sees an empty string list and
       // concludes the agent inherits everything.
+      //
+      // 日本語
+      // 文字列の項目がないので、prepareTools はインラインのツールだけを宣言します。
+      // 一方、toolConfig.tools を読む側には文字列の一覧が空に見えるため、
+      // エージェントがすべてを継承すると判断します。
       const core = makeCore({ tools: [{ name: ToolNames.READ_FILE }] });
       expect([...(await declaredNames(core))]).toEqual([ToolNames.READ_FILE]);
     });
@@ -140,6 +164,10 @@ describe('AgentCore skill-gate inputs', () => {
     it('excludes a tool the registry never held', async () => {
       // The permission layer keeps a tool out of the registry, so naming it in
       // an explicit list does not declare it.
+      //
+      // 日本語
+      // 権限制御でレジストリからツールが除外されていれば、
+      // 明示的な一覧に名前を入れても宣言されません。
       const core = makeCore({ tools: [ToolNames.READ_FILE, ToolNames.SKILL] }, [
         ToolNames.READ_FILE,
       ]);
@@ -148,12 +176,15 @@ describe('AgentCore skill-gate inputs', () => {
 
     it('includes a tool that survives every filter', async () => {
       // The other direction, so the set is not mistaken for "always empty".
+      //
+      // 日本語
+      // 逆側のケースも確認し、集合が常に空でも通るテストになるのを防ぎます。
       const core = makeCore({ tools: [ToolNames.READ_FILE, ToolNames.SKILL] });
       expect((await declaredNames(core)).has(ToolNames.SKILL)).toBe(true);
     });
   });
 
-  /** The gate itself — the answer, not its inputs. */
+  /** The gate itself — the answer, not its inputs. （判定の入力ではなく、判定そのものの結果を確認します。） */
   function gate(core: AgentCore, declared: Set<string>): boolean {
     return (
       core as unknown as {
@@ -166,6 +197,10 @@ describe('AgentCore skill-gate inputs', () => {
     it('refuses when declared but not executable', async () => {
       // The fork Critical. Checking the two inputs separately is not enough:
       // dropping the execution term leaves every input assertion green.
+      //
+      // 日本語
+      // 分岐についての Critical 指摘です。2つの入力を個別に確認するだけでは、
+      // 実行条件を判定から削除しても、入力のアサーションはすべて通ります。
       const core = makeCore({ tools: ['*'] });
       restrictExecution(core, [ToolNames.READ_FILE]);
 
@@ -180,6 +215,15 @@ describe('AgentCore skill-gate inputs', () => {
       // input. Snapshot-versus-gate independence is pinned by 'announces at
       // startup and refuses at the gate' below, which re-points the snapshot
       // at a registry that never held the tool.
+      //
+      // 日本語
+      // もう一方の条件も確認します。disallowedTools で SKILL は宣言から取り除かれます。
+      // レジストリ上で実行可能なツールでも案内の判定は拒否します。
+      // 共通の判定が拒否リストも読むようになったため、このケースでは
+      // スキルの案内判定と willHaveSkillTool() の両方が false を返します。
+      // スナップショットと案内判定が独立していることは、以下の
+      // 'announces at startup and refuses at the gate' で検証します。
+      // そのテストではスナップショットの参照先を、対象ツールを持たないレジストリへ切り替えます。
       const core = makeCore({
         tools: ['*'],
         disallowedTools: [ToolNames.SKILL],
@@ -198,6 +242,13 @@ describe('AgentCore skill-gate inputs', () => {
   // in a comment with no test behind it is how this PR's earlier rounds went
   // stale: an ordering was asserted, the mechanism changed, and the assertion
   // outlived it.
+  //
+  // 日本語
+  // 判定と起動時のスナップショットは互いに独立しています。
+  // オプションの説明が両方向の独立性を述べるため、両方をテストで確認します。
+  // コメントだけで述べたことが、この PR の以前のレビューでは古くなっていました。
+  // 順序についての記述が、実装を変えた後も
+  // コメントに残っていたためです。
   describe('gate versus startup snapshot', () => {
     function snapshot(core: AgentCore): boolean {
       return (
@@ -208,6 +259,10 @@ describe('AgentCore skill-gate inputs', () => {
     it('announces at startup and refuses at the gate', async () => {
       // `toolConfig` names SKILL, but the permission layer kept it out of the
       // registry, so it is never declared.
+      //
+      // 日本語
+      // toolConfig に SKILL があっても、権限制御でレジストリから除かれていれば、
+      // モデルには宣言されません。
       const core = makeCore({ tools: [ToolNames.READ_FILE, ToolNames.SKILL] }, [
         ToolNames.READ_FILE,
       ]);
@@ -219,6 +274,11 @@ describe('AgentCore skill-gate inputs', () => {
       // The snapshot shares its predicate with the SkillManager decision in
       // SubagentManager, which honours `disallowedTools`; before that it
       // announced every skill to an agent that could load none of them.
+      //
+      // 日本語
+      // スナップショットは、SubagentManager が SkillManager の有無を判定する処理と同じ条件を使います。
+      // この判定は disallowedTools を考慮します。従来は、
+      // どのスキルも読み込めないエージェントにもすべてのスキルを案内していました。
       const core = makeCore({
         tools: ['*'],
         disallowedTools: [ToolNames.SKILL],
@@ -231,6 +291,11 @@ describe('AgentCore skill-gate inputs', () => {
       // The reverse: `willHaveSkillTool` reads only the STRING entries, so an
       // inline declaration is invisible to it, while `prepareTools` passes it
       // through. Neither predicate bounds the other.
+      //
+      // 日本語
+      // 逆の場合です。willHaveSkillTool は文字列の項目だけを読むので、
+      // インライン宣言は見えませんが、prepareTools はそれを通します。
+      // どちらの判定結果からも、他方の結果は決まりません。
       const core = makeCore({
         tools: [ToolNames.READ_FILE, { name: ToolNames.SKILL }],
       });
@@ -258,6 +323,14 @@ describe('AgentCore skill-gate inputs', () => {
       // tool-mode argument at the `willHaveSkillTool()` call site turns this
       // red while `SubagentManager` still keeps the SkillManager — the
       // listing-versus-pointer disagreement #12424 exists to remove.
+      //
+      // 日本語
+      // 設定した名前に exec があれば、prepareTools() はコードモードから呼べるすべてのバインディングを許可します。
+      // SKILL もその1つなので、
+      // エージェントはスキルを読み込めます。利用可能であることを案内する必要があります。
+      // willHaveSkillTool() の呼び出しでツールモードの引数を省くと、
+      // SubagentManager は SkillManager を保持したまま、このテストが失敗します。
+      // #12424 で解消した、スキル一覧の表示と参照案内の食い違いです。
       const core = makeCodeModeCore({ tools: [ToolNames.EXEC] });
       expect(
         (
@@ -404,6 +477,11 @@ describe('AgentCore skill-gate inputs', () => {
       // The fork shape: declarations keep the parent's names for prompt-cache
       // parity while `fork_tools` narrows execution. SKILL is declared AND
       // unusable, so a gate reading declarations alone opens on it.
+      //
+      // 日本語
+      // 分岐ではプロンプトキャッシュを揃えるため、宣言に親のツール名を保持します。
+      // fork_tools は実行範囲を狭めるため、SKILL が宣言されても
+      // 実行できない場合があります。宣言だけで判定すると誤って案内してしまいます。
       const core = makeCore({ tools: ['*'] });
       restrictExecution(core, [ToolNames.READ_FILE]);
 
@@ -466,6 +544,11 @@ describe('AgentCore skill-gate inputs', () => {
     // The shape a workflow agent({ tools }) dispatch produces: a declaration
     // allowlist without `exec` and without an execution allowlist. The agent
     // keeps exec, and exec can call only the listed tools.
+    //
+    // 日本語
+    // ワークフローが agent({ tools }) をディスパッチする場合の構成です。
+    // 宣言用の許可リストに exec がなく、実行用の許可リストもありません。
+    // エージェントは exec を保持し、exec が呼び出せるのは列挙したツールだけです。
     it('keeps exec and narrows its bindings for a tools-only CodeModeOnly agent', async () => {
       const core = codeModeCore(
         'workflow-narrowed-code-mode',

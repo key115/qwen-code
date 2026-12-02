@@ -15,6 +15,7 @@ import {
 import * as fs from 'node:fs';
 
 // Mock fs
+// fs をモックにする。
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>();
   return {
@@ -24,6 +25,7 @@ vi.mock('node:fs', async (importOriginal) => {
 });
 
 // Mock core
+// コアをモックにする。
 vi.mock('@qwen-code/core', async (importOriginal) => {
   const actual =
     await importOriginal<typeof import('@qwen-code/core')>();
@@ -55,6 +57,7 @@ describe('TerminalCapabilityManager', () => {
   };
   let stdout: { isTTY?: boolean; fd?: number };
   // Save original process properties
+  // process の元のプロパティを保存する。
   const originalStdin = process.stdin;
   const originalStdout = process.stdout;
 
@@ -62,9 +65,11 @@ describe('TerminalCapabilityManager', () => {
     vi.resetAllMocks();
 
     // Reset singleton
+    // シングルトンをリセットする。
     TerminalCapabilityManager.resetInstanceForTesting();
 
     // Setup process mocks
+    // process のモックを準備する。
     stdin = new EventEmitter();
     stdin.isTTY = true;
     stdin.isRaw = false;
@@ -74,6 +79,7 @@ describe('TerminalCapabilityManager', () => {
     stdout = { isTTY: true, fd: 1 };
 
     // Use defineProperty to mock process.stdin/stdout
+    // defineProperty で process.stdin と process.stdout をモックにする。
     Object.defineProperty(process, 'stdin', {
       value: stdin,
       configurable: true,
@@ -89,6 +95,7 @@ describe('TerminalCapabilityManager', () => {
   afterEach(() => {
     vi.useRealTimers();
     // Restore original process properties
+    // process のプロパティを元の値に戻す。
     Object.defineProperty(process, 'stdin', {
       value: originalStdin,
       configurable: true,
@@ -104,8 +111,10 @@ describe('TerminalCapabilityManager', () => {
     const promise = manager.detectCapabilities();
 
     // Simulate Kitty response: \x1b[?1u
+    // Kitty の応答 \x1b[?1u を模擬する。
     stdin.emit('data', Buffer.from('\x1b[?1u'));
     // Complete detection with DA1
+    // DA1 で検出を完了する。
     stdin.emit('data', Buffer.from('\x1b[?62c'));
 
     await promise;
@@ -120,8 +129,11 @@ describe('TerminalCapabilityManager', () => {
     // Simulate OSC 11 response
     // \x1b]11;rgb:0000/ff00/0000\x1b\
     // RGB: 0, 255, 0 -> #00ff00
+    // OSC 11 の応答 \x1b]11;rgb:0000/ff00/0000\x1b\ を模擬する。
+    // RGB の 0、255、0 は #00ff00 に対応する。
     stdin.emit('data', Buffer.from('\x1b]11;rgb:0000/ffff/0000\x1b\\'));
     // Complete detection with DA1
+    // DA1 で検出を完了する。
     stdin.emit('data', Buffer.from('\x1b[?62c'));
 
     await promise;
@@ -133,8 +145,10 @@ describe('TerminalCapabilityManager', () => {
     const promise = manager.detectCapabilities();
 
     // Simulate Terminal Name response
+    // 端末名が返る場合を模擬する。
     stdin.emit('data', Buffer.from('\x1bP>|WezTerm 20240203\x1b\\'));
     // Complete detection with DA1
+    // DA1 で検出を完了する。
     stdin.emit('data', Buffer.from('\x1b[?62c'));
 
     await promise;
@@ -148,9 +162,11 @@ describe('TerminalCapabilityManager', () => {
     stdin.emit('data', Buffer.from('\x1b[?1u'));
     stdin.emit('data', Buffer.from('\x1b]11;rgb:0000/0000/0000\x1b\\'));
     // Sentinel
+    // 検出の終了を示す応答。
     stdin.emit('data', Buffer.from('\x1b[?62c'));
 
     // Should resolve without waiting for timeout
+    // タイムアウトを待たずに完了すること。
     await promise;
 
     manager.enableSupportedModes();
@@ -164,9 +180,11 @@ describe('TerminalCapabilityManager', () => {
     const promise = manager.detectCapabilities();
 
     // Simulate only Kitty response
+    // Kitty の応答だけを模擬する。
     stdin.emit('data', Buffer.from('\x1b[?1u'));
 
     // Advance to timeout
+    // タイムアウトまで時間を進める。
     vi.advanceTimersByTime(1000);
 
     await promise;
@@ -179,6 +197,7 @@ describe('TerminalCapabilityManager', () => {
     const promise = manager.detectCapabilities();
 
     // Simulate DA1 response only: \x1b[?62;c
+    // DA1 の応答 \x1b[?62;c だけを模擬する。
     stdin.emit('data', Buffer.from('\x1b[?62c'));
 
     await promise;
@@ -191,9 +210,11 @@ describe('TerminalCapabilityManager', () => {
     const promise = manager.detectCapabilities();
 
     // Split response: \x1b[? 1u
+    // 応答を \x1b[? と 1u に分けて送る。
     stdin.emit('data', Buffer.from('\x1b[?'));
     stdin.emit('data', Buffer.from('1u'));
     // Complete with DA1
+    // DA1 で完了させる。
     stdin.emit('data', Buffer.from('\x1b[?62c'));
 
     await promise;
@@ -207,8 +228,10 @@ describe('TerminalCapabilityManager', () => {
       const promise = manager.detectCapabilities();
 
       // Simulate modifyOtherKeys level 2 response: \x1b[>4;2m
+      // modifyOtherKeys のレベル 2 の応答 \x1b[>4;2m を模擬する。
       stdin.emit('data', Buffer.from('\x1b[>4;2m'));
       // Complete detection with DA1
+      // DA1 で検出を完了する。
       stdin.emit('data', Buffer.from('\x1b[?62c'));
 
       await promise;
@@ -223,8 +246,10 @@ describe('TerminalCapabilityManager', () => {
       const promise = manager.detectCapabilities();
 
       // Simulate modifyOtherKeys level 0 response: \x1b[>4;0m
+      // modifyOtherKeys のレベル 0 の応答 \x1b[>4;0m を模擬する。
       stdin.emit('data', Buffer.from('\x1b[>4;0m'));
       // Complete detection with DA1
+      // DA1 で検出を完了する。
       stdin.emit('data', Buffer.from('\x1b[?62c'));
 
       await promise;
@@ -239,9 +264,11 @@ describe('TerminalCapabilityManager', () => {
       const promise = manager.detectCapabilities();
 
       // Simulate both Kitty and modifyOtherKeys responses
+      // Kitty と modifyOtherKeys の両方が応答する場合を模擬する。
       stdin.emit('data', Buffer.from('\x1b[?1u'));
       stdin.emit('data', Buffer.from('\x1b[>4;2m'));
       // Complete detection with DA1
+      // DA1 で検出を完了する。
       stdin.emit('data', Buffer.from('\x1b[?62c'));
 
       await promise;
@@ -257,8 +284,10 @@ describe('TerminalCapabilityManager', () => {
       const promise = manager.detectCapabilities();
 
       // Simulate only modifyOtherKeys response (no Kitty)
+      // Kitty の応答はなく、modifyOtherKeys だけが応答する場合を模擬する。
       stdin.emit('data', Buffer.from('\x1b[>4;2m'));
       // Complete detection with DA1
+      // DA1 で検出を完了する。
       stdin.emit('data', Buffer.from('\x1b[?62c'));
 
       await promise;
@@ -274,9 +303,11 @@ describe('TerminalCapabilityManager', () => {
       const promise = manager.detectCapabilities();
 
       // Split response: \x1b[>4;2m
+      // 応答 \x1b[>4;2m を分割して送る。
       stdin.emit('data', Buffer.from('\x1b[>4;'));
       stdin.emit('data', Buffer.from('2m'));
       // Complete detection with DA1
+      // DA1 で検出を完了する。
       stdin.emit('data', Buffer.from('\x1b[?62c'));
 
       await promise;
@@ -290,10 +321,11 @@ describe('TerminalCapabilityManager', () => {
       const manager = TerminalCapabilityManager.getInstance();
       const promise = manager.detectCapabilities();
 
-      stdin.emit('data', Buffer.from('\x1b]11;rgb:1a1a/1a1a/1a1a\x1b\\')); // background color
-      stdin.emit('data', Buffer.from('\x1bP>|tmux\x1b\\')); // Terminal name
+      stdin.emit('data', Buffer.from('\x1b]11;rgb:1a1a/1a1a/1a1a\x1b\\')); // background color （背景色）
+      stdin.emit('data', Buffer.from('\x1bP>|tmux\x1b\\')); // Terminal name（端末名。）
       stdin.emit('data', Buffer.from('\x1b[>4;2m')); // modifyOtherKeys
       // Complete detection with DA1
+      // DA1 で検出を完了する。
       stdin.emit('data', Buffer.from('\x1b[?62c'));
 
       await promise;
@@ -311,6 +343,7 @@ describe('TerminalCapabilityManager', () => {
       const promise = manager.detectCapabilities();
 
       // Simulate only DA1 response (no specific MOK or Kitty response)
+      // MOK や Kitty に固有の応答はなく、DA1 の応答だけが届く場合を模擬する。
       stdin.emit('data', Buffer.from('\x1b[?62c'));
 
       await promise;

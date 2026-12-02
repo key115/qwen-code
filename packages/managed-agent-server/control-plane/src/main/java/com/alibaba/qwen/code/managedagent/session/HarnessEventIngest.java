@@ -24,6 +24,10 @@ import java.util.Set;
  * Records the event envelopes a Hosted Harness pushes for a Turn whose
  * dispatch lease it holds, by the same rules as the dispatcher's stream
  * consumer. Each request renews that lease.
+ *
+ * ディスパッチリースを保持する Hosted Harness から Turn 用にプッシュされたイベントのエンベロープ
+ * を、ディスパッチャーのストリームコンシューマーと同じ規則で記録する。各要求がそのリースを更新
+ * する。
  */
 @Component
 public class HarnessEventIngest {
@@ -98,6 +102,8 @@ public class HarnessEventIngest {
         recorder.flush();
         // Envelopes the Turn filtered out still move its cursor to the end
         // of the batch, so an end marker can prove the journal was drained.
+        // Turn が除外したエンベロープもカーソルをバッチ末尾まで進めるため、終了マーカーでジャーナルを
+        // 読み切ったことを確認できる。
         TurnRecord recorded = store.findTurn(turn.tenantId(), turn.sessionId(), turn.turnId())
                 .orElseThrow();
         if (cursor(recorded) < request.throughSequence()) {
@@ -160,6 +166,7 @@ public class HarnessEventIngest {
 
     // The SDK stream decoder's envelope rules, so the projector sees the
     // values the stream path would give it.
+    // SDK のストリームデコーダーと同じエンベロープ規則を使い、投影処理にストリーム経路と同じ値を渡す。
     private static List<SourceEvent> decode(IngestEventsRequest request) {
         if (request.throughSequence() < request.afterSequence()) {
             throw invalid("throughSequence must not precede afterSequence.");

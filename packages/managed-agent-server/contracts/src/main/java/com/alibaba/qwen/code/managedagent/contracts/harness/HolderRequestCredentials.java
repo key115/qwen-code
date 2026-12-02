@@ -12,6 +12,10 @@ import java.util.function.Supplier;
  * The one credential a holder request body carries is the Session Store writer token. It is an HMAC of the
  * placement, so the channel removes it before the body is stored and the poll that delivers the item issues it
  * again. Bodies without a Store connection pass through byte for byte.
+ *
+ * 日本語
+ * 所有者への要求本文が持つ認証情報は Session Store の書き手トークンだけである。配置の HMAC なので、
+ * チャネルが本文の永続化前に取り除き、項目を配信するポーリング時に再発行する。Store 接続のない本文はバイト単位でそのまま通す。
  */
 public final class HolderRequestCredentials {
     private static final ObjectMapper JSON = new ObjectMapper()
@@ -23,7 +27,7 @@ public final class HolderRequestCredentials {
     private HolderRequestCredentials() {
     }
 
-    /** The body without its writer token. */
+    /** The body without its writer token. （書き手トークンを除いた本文。） */
     public static byte[] strip(byte[] body) {
         ObjectNode root = root(body);
         if (root == null || !(root.get(STORE) instanceof ObjectNode store) || store.remove(TOKEN) == null) {
@@ -32,7 +36,7 @@ public final class HolderRequestCredentials {
         return write(root);
     }
 
-    /** The body with a writer token issued again for the placement it is delivered under. */
+    /** The body with a writer token issued again for the placement it is delivered under. （配信先の配置に合わせて書き手トークンを再発行した本文。） */
     public static byte[] restore(byte[] body, Supplier<String> token) {
         ObjectNode root = root(body);
         if (root == null || !(root.get(STORE) instanceof ObjectNode store)) {

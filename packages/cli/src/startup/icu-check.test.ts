@@ -61,6 +61,11 @@ describe('assertFullIcuAvailable', () => {
     // needsProbe() reads process.config.variables; the variables object is
     // frozen, but process.config itself is reconfigurable. Pin the branch
     // instead of asserting a property of the runner's Node build.
+    //
+    // 日本語
+    // needsProbe() は process.config.variables を読む。variables は凍結されているが、
+    // process.config 自体は再定義できる。テスト環境の Node ビルドの性質を前提にせず、
+    // このテストで通す分岐を指定する。
     const original = Object.getOwnPropertyDescriptor(process, 'config')!;
     const variables = {
       ...(original.value as { variables: Record<string, unknown> }).variables,
@@ -83,6 +88,9 @@ describe('assertFullIcuAvailable', () => {
 
   function withoutSegmenter(fn: () => void) {
     // force the needs-probe path by hiding Intl.Segmenter from this test's view
+    //
+    // 日本語
+    // Intl.Segmenter をこのテストから隠し、プローブが必要になる経路を通す。
     const original = Intl.Segmenter;
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     (Intl as any).Segmenter = undefined;
@@ -137,6 +145,10 @@ describe('assertFullIcuAvailable', () => {
   it('warns and continues when the probe process cannot even start', () => {
     // A spawn-level failure is not an ICU verdict: the host may be fine, and
     // refusing it would be a wrong diagnosis.
+    //
+    // 日本語
+    // 子プロセスの起動に失敗しても、ホストの ICU に問題があるとは判断できない。
+    // 正常なホストを拒否しないことを確かめる。
     const { exitMock, written } = captureFailure();
     const spawnErrorProbe = () => ({
       status: null,
@@ -153,6 +165,10 @@ describe('assertFullIcuAvailable', () => {
   it('probes when the Intl binding itself is absent', () => {
     // no-icu builds can strip the Intl namespace entirely; the check must
     // report instead of throwing ReferenceError on `typeof Intl.Segmenter`
+    //
+    // 日本語
+    // no-icu ビルドでは Intl 自体がない場合がある。
+    // `typeof Intl.Segmenter` が ReferenceError を送出する前に、未対応として報告する。
     const original = (globalThis as Record<string, unknown>)['Intl'];
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     (globalThis as any)['Intl'] = undefined;
@@ -169,6 +185,10 @@ describe('assertFullIcuAvailable', () => {
   it('forwards a parent --icu-data-dir to the probe child', () => {
     // a user who repairs ICU with Node's own flag has a working parent; the
     // child must get the same flag or it faults and misdiagnoses the host
+    //
+    // 日本語
+    // 利用者が Node のフラグで ICU を補った場合は、親プロセスでは動作する。
+    // 子プロセスにも同じフラグを渡さないと、動作しないホストだと誤判定する。
     const original = process.execArgv;
     try {
       process.execArgv = ['--icu-data-dir=/tmp/fake-icu'];
@@ -207,6 +227,10 @@ describe('assertFullIcuAvailable', () => {
   it('runs the real child probe successfully on a healthy runtime', () => {
     // exercises defaultProbe and the real PROBE_SOURCE: a child Node process
     // iterates an Intl.Segmenter segmentation and must exit 0 here
+    //
+    // 日本語
+    // defaultProbe と実物の PROBE_SOURCE を通す。
+    // 子の Node プロセスで Intl.Segmenter の分割結果をたどり、終了コード 0 を確認する。
     withoutSegmenter(() => {
       assertFullIcuAvailable();
     });
@@ -215,6 +239,10 @@ describe('assertFullIcuAvailable', () => {
   it('keeps a broken NODE_OPTIONS out of the probe child', () => {
     // without the scrub this child would die resolving the bogus --require
     // and the host would be misdiagnosed as ICU-less
+    //
+    // 日本語
+    // 環境を整えなければ、子プロセスは不正な --require を解決しようとして停止し、
+    // ホストに ICU がないと誤判定する。
     const hadOptions = 'NODE_OPTIONS' in process.env;
     const originalOptions = process.env['NODE_OPTIONS'];
     process.env['NODE_OPTIONS'] = '--require /nonexistent-icu-test-module';
@@ -234,6 +262,10 @@ describe('assertFullIcuAvailable', () => {
   it('keeps --icu-data-dir in NODE_OPTIONS while dropping its loader hooks', () => {
     // NODE_OPTIONS is a documented carrier of the ICU data path: the probe
     // child must keep that flag even while the bogus --require is scrubbed.
+    //
+    // 日本語
+    // NODE_OPTIONS は ICU データのパスを指定できる正式な経路である。
+    // 不正な --require を取り除く際も、このフラグは子プロセスに渡す。
     const hadOptions = 'NODE_OPTIONS' in process.env;
     const originalOptions = process.env['NODE_OPTIONS'];
     process.env['NODE_OPTIONS'] =

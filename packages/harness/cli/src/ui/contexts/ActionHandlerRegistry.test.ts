@@ -42,7 +42,7 @@ describe('ActionHandlerRegistryImpl', () => {
     });
 
     it('returns false when handler returns void', () => {
-      const handler = vi.fn(); // returns undefined
+      const handler = vi.fn(); // returns undefined（undefined を返す。）
       registry.registerHandler('Chat', 'input:submit', handler);
 
       const consumed = registry.invokeAction('Chat', 'input:submit', makeKey());
@@ -189,6 +189,7 @@ describe('ActionHandlerRegistryImpl', () => {
       registry.invokeAction('Chat', 'input:submit', makeKey());
 
       // With stacked handlers, first registered handler is tried first
+      // 複数のハンドラーが重なった場合は、最初に登録したハンドラーから試す。
       expect(first).toHaveBeenCalled();
       expect(second).not.toHaveBeenCalled();
     });

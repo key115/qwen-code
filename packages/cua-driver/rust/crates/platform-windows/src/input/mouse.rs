@@ -44,6 +44,9 @@ fn posted_press_message(down: u32, double: u32, click_index: usize, wants_double
 ///
 /// Posting to the deepest child avoids the top-level window responding to
 /// WM_LBUTTONDOWN by activating itself (focus-steal).
+///
+/// `root` を起点に、画面上の点 `screen_pt` を含む可視の子ウィンドウを最も深い階層までたどる。
+/// trope-cua の DeepestChildFromScreenPoint と同じ処理。
 fn deepest_child(root: HWND, screen_pt: POINT) -> (HWND, POINT) {
     let mut current = root;
     for _ in 0..16 {
@@ -59,10 +62,12 @@ fn deepest_child(root: HWND, screen_pt: POINT) -> (HWND, POINT) {
             )
         };
         // No deeper child, or same window, or outside root's subtree.
+        // これより深い子がないか、同じウィンドウに戻ったか、ルートのサブツリー外に出た。
         if child.is_invalid() || child == current {
             break;
         }
         // Verify the child is actually a descendant of root.
+        // 見つかった子が実際にルートの子孫か確認する。
         let is_child = unsafe { windows::Win32::UI::WindowsAndMessaging::IsChild(root, child) };
         if !is_child.as_bool() && child != root {
             break;
@@ -70,6 +75,7 @@ fn deepest_child(root: HWND, screen_pt: POINT) -> (HWND, POINT) {
         current = child;
     }
     // Return child-local client coordinates for `current`.
+    // `current` を基準とするクライアント領域の座標を返す。
     let mut client = screen_pt;
     unsafe {
         let _ = ScreenToClient(current, &mut client);
@@ -85,12 +91,14 @@ pub fn post_click(root: u64, x: i32, y: i32, count: usize, button: &str) -> Resu
     let root_hwnd = HWND(root as *mut _);
 
     // Convert root-local client → screen.
+    // ルートのクライアント座標を画面座標に変換する。
     let mut screen_pt = POINT { x, y };
     unsafe {
         let _ = ClientToScreen(root_hwnd, &mut screen_pt);
     }
 
     // Find deepest child and its local client coordinates.
+    // 最も深い階層の子ウィンドウと、そのクライアント領域内の座標を求める。
     let (target, client) = deepest_child(root_hwnd, screen_pt);
 
     post_click_on(target, client.x, client.y, count, button)
@@ -166,6 +174,8 @@ fn post_click_on(hwnd: HWND, x: i32, y: i32, count: usize, button: &str) -> Resu
 /// Post a press-drag-release gesture via PostMessage.
 ///
 /// Coordinates are root-hwnd client-area relative.
+///
+/// 座標の基準はルート HWND のクライアント領域。
 pub fn post_drag(
     hwnd: u64,
     from_x: i32,
@@ -301,6 +311,20 @@ pub fn post_drag_screen(
 /// window-local coords that fit in `i16` by construction, but if a future
 /// caller passes a raw screen coord on a >32k-px virtual desktop, clamping
 /// is at least visible in the log instead of silently wrapping.
+///
+/// 2 個の 16 ビット整数を 1 個の LPARAM に格納する。
+/// 下位ワードが x、上位ワードが y。
+///
+/// ビット演算は `crate::lparam::pack_xy` に任せ、受信側の `GET_X_LPARAM` と
+/// `GET_Y_LPARAM` による符号拡張を、各プラットフォームで実行できる単体テストで確認する。
+/// #1979 の調査では、複数モニターで別の画面に届く原因として PostMessage 経路の座標の詰め方が疑われた。
+/// 調査の結果、座標の詰め方は正しいと分かり、現在は回帰テストもある。
+///
+/// 範囲外の値が渡された場合（現在は到達しない）、パニックを起こさず、ログに記録して値を範囲内に収める。
+/// 現在の呼び出し元が渡すのは、いずれも `ScreenToClient` で
+/// 変換したウィンドウ内の座標で、必ず `i16` に収まる。
+/// 将来、幅が 32k ピクセルを超える仮想デスクトップの画面座標がそのまま渡されても、
+/// 値が黙って折り返すことはなく、範囲内に収めたことがログに残る。
 fn make_lparam(x: i32, y: i32) -> LPARAM {
     match crate::lparam::pack_xy(x, y) {
         Ok(packed) => LPARAM(packed as isize),
@@ -333,6 +357,15 @@ fn make_lparam(x: i32, y: i32) -> LPARAM {
 ///
 /// Cheap call: one `GetClassNameW` to a 32-char buffer + a `matches!` against
 /// the known prefixes. Suitable to call inline in the click dispatch hot path.
+///
+/// `hwnd` が Chromium 系ブラウザーの最上位フレームなら `true` を返す。
+/// 対象には Edge、Chrome、Brave、Vivaldi、Opera、Chromium、Arc、
+/// Thorium、Iridium、Yandex などの Chromium 派生ブラウザーを含む。
+/// ウィンドウクラス名はバージョン間で安定しており、派生ブラウザー間でも共通なので、これを照合する。
+///
+/// 処理は軽く、`GetClassNameW` でクラス名を 32 文字のバッファーに
+/// 一度だけ読み取り、`matches!` で既知の接頭辞と照合するだけ。
+/// クリックの振り分け時にその場で呼び出せる。
 pub fn is_chromium_target_window(hwnd: u64) -> bool {
     use windows::Win32::UI::WindowsAndMessaging::GetClassNameW;
     if hwnd == 0 {
@@ -351,8 +384,11 @@ pub fn is_chromium_target_window(hwnd: u64) -> bool {
     let class_name = String::from_utf16_lossy(&buf[..n as usize]);
     // Chromium-family classes. Match by prefix because Chromium suffixes a
     // 0/1 digit; future Chromium forks may use other suffixes.
+    // Chromium 系のクラス名は末尾に 0 または 1 が付き、将来の
+    // 派生版では別の接尾辞もあり得るため、接頭辞で照合する。
     let is_chromium = class_name.starts_with("Chrome_WidgetWin_")
         // Electron sometimes uses CefBrowserWindow or similar — be permissive.
+        // Electron が CefBrowserWindow などを使う場合もあるので、広めに判定する。
         || class_name.starts_with("CefBrowser");
     tracing::debug!(
         target: "click",
@@ -558,6 +594,15 @@ fn send_click_synthesized_mods_impl(
     // Math lives in `crate::virtualdesk` so it can be unit-tested cross-platform
     // (no Win32 runtime required) — see issue #1979 for the negative-offset
     // multi-monitor case the tests there pin down.
+    // 画面上のピクセル座標を、仮想デスクトップ全体にわたる正規化済みの絶対座標に変換する。
+    // 全モニターを合わせた範囲が 0..65535 に対応し、
+    // `MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK` はこの座標を受け取る。
+    //
+    // VIRTUALDESK を指定しないとプライマリーモニターだけが座標の基準になり、
+    // 複数モニターでは誤った位置に届くため、常に VIRTUALDESK を使うのがよい。
+    //
+    // 座標の計算は `crate::virtualdesk` に置いてあり、Win32 ランタイムがなくても単体テストを実行できる。
+    // 複数モニターの配置でオフセットが負になるテストケースは #1979 を参照。
     let (vd_x, vd_y) = unsafe {
         (
             GetSystemMetrics(SM_XVIRTUALSCREEN),
@@ -850,6 +895,9 @@ pub fn send_drag_synthesized(
 
 /// Standard wheel notch delta. A `mouseData` value of `±WHEEL_DELTA` is one
 /// detent of the physical mouse wheel.
+///
+/// ホイールが 1 目盛り動いたときの標準の変化量。
+/// 物理ホイールの 1 目盛りが、`mouseData` の `±WHEEL_DELTA` に相当する。
 const WHEEL_DELTA: i32 = 120;
 
 /// Compute the `MOUSEINPUT::mouseData` value for a wheel event of `ticks`
@@ -860,6 +908,15 @@ const WHEEL_DELTA: i32 = 120;
 ///
 /// Factored out of [`send_wheel_synthesized`] so the sign/magnitude encoding is
 /// unit-testable without a live display / `SendInput`.
+///
+/// ホイールが `ticks` 目盛り動いたイベントの `MOUSEINPUT::mouseData` を求める。
+/// 正の値は縦ホイールなら前方（上）、横ホイールなら右、負の値はそれぞれ下、左を表す。
+/// `mouseData` は符号付き 32 ビットの変化量を格納する `u32` フィールド
+/// なので、`i32` で計算し、ビット列を保ったまま `u32` として扱う。
+/// Win32 のドキュメントでいう「値は WHEEL_DELTA の倍数」とはこのこと。
+///
+/// 実画面や `SendInput` を使わず、符号と大きさの表現を単体テストで
+/// 確かめられるよう、`send_wheel_synthesized` から切り出している。
 fn wheel_mouse_data(ticks: i32) -> u32 {
     (WHEEL_DELTA * ticks) as u32
 }
@@ -924,6 +981,9 @@ pub fn send_wheel_synthesized(sx: i32, sy: i32, ticks: i32, horizontal: bool) ->
 
 /// Return the current foreground window for desktop-scope keyboard and drag
 /// operations, which intentionally target whatever the user can currently see.
+///
+/// デスクトップ全体を対象とするキーボード操作やドラッグ用に、現在の前面ウィンドウを返す。
+/// これらの操作では、ユーザーがその時点で見ているものを意図的に対象とする。
 pub fn foreground_window() -> Result<u64> {
     let hwnd = unsafe { GetForegroundWindow() };
     if hwnd.0.is_null() {
@@ -933,6 +993,8 @@ pub fn foreground_window() -> Result<u64> {
 }
 
 /// Move the real OS pointer to a desktop coordinate.
+///
+/// OS の実際のポインターをデスクトップ上の指定座標に移動する。
 pub fn move_cursor_desktop(x: i32, y: i32) -> Result<()> {
     let (dx, dy) = unsafe {
         crate::virtualdesk::to_virtualdesk_absolute(
@@ -973,6 +1035,9 @@ pub fn move_cursor_desktop(x: i32, y: i32) -> Result<()> {
 pub fn classify_nc_move_resize_hit(hit: isize) -> Option<&'static str> {
     // Constant values per winuser.h; kept as literals because the windows
     // crate exposes hit-test codes as u32 while SendMessage returns LRESULT.
+    // 定数値は winuser.h に従う。
+    // windows クレートが返すヒットテストのコードは u32 だが、
+    // SendMessage の戻り値は LRESULT なので、ここではリテラルのまま使う。
     match hit {
         2 => Some("caption / title bar"), // HTCAPTION
         4 => Some("size box"),            // HTGROWBOX / HTSIZE
@@ -997,10 +1062,14 @@ pub fn non_client_move_resize_hit(root: u64, sx: i32, sy: i32) -> Option<&'stati
     let hwnd = HWND(root as *mut _);
     // Hit-test the top-level frame: the caption belongs to the root window
     // even when the caller resolved a child HWND as the drag target.
+    // 呼び出し元が子ウィンドウの HWND をドラッグ対象に選んだ場合も、タイトルバーは
+    // ルートウィンドウに属するため、最上位フレームでヒットテストする。
     let top = unsafe { GetAncestor(hwnd, GA_ROOT) };
     let top = if top.0.is_null() { hwnd } else { top };
     // WM_NCHITTEST takes SCREEN coordinates packed in LPARAM (signed 16-bit
     // each — correct for any virtual-desktop position within ±32767).
+    // WM_NCHITTEST には画面座標を LPARAM に詰めて渡す。
+    // 各軸は符号付き 16 ビットで、仮想デスクトップの ±32767 の範囲内にある位置を正しく表せる。
     let lp = LPARAM((((sy as i16 as u16 as u32) << 16) | (sx as i16 as u16 as u32)) as isize);
     let mut result: usize = 0;
     let ok = unsafe {
@@ -1011,6 +1080,8 @@ pub fn non_client_move_resize_hit(root: u64, sx: i32, sy: i32) -> Option<&'stati
             lp,
             SMTO_ABORTIFHUNG,
             200, // ms — a live window answers this in microseconds
+            // 単位はミリ秒。
+            // 応答可能なウィンドウならマイクロ秒単位で応答する。
             Some(&mut result),
         )
     };
@@ -1038,8 +1109,11 @@ mod nc_hit_tests {
         assert_eq!(classify_nc_move_resize_hit(1), None); // HTCLIENT
         assert_eq!(classify_nc_move_resize_hit(0), None); // HTNOWHERE
         assert_eq!(classify_nc_move_resize_hit(3), None); // HTSYSMENU (click, not drag-move)
+                                                          // HTSYSMENU はクリックの対象。
+                                                          // ドラッグによる移動の対象外。
         assert_eq!(classify_nc_move_resize_hit(-1), None); // HTERROR
         assert_eq!(classify_nc_move_resize_hit(18), None); // HTBORDER (non-resizable edge)
+                                                           // HTBORDER はサイズを変更できない縁。
     }
 }
 
@@ -1071,6 +1145,8 @@ mod wheel_tests {
     #[test]
     fn wheel_data_up_is_positive_one_notch() {
         // +1 tick (up / right) → +WHEEL_DELTA, bit-cast to u32.
+        // +1 目盛り（上または右）は +WHEEL_DELTA。
+        // ビット列を保ったまま u32 として扱う。
         assert_eq!(wheel_mouse_data(1), WHEEL_DELTA as u32);
         assert_eq!(wheel_mouse_data(1), 120u32);
     }
@@ -1078,6 +1154,8 @@ mod wheel_tests {
     #[test]
     fn wheel_data_down_is_negative_one_notch() {
         // -1 tick (down / left) → -WHEEL_DELTA, bit-cast: 0xFFFFFF88.
+        // -1 目盛り（下または左）は -WHEEL_DELTA。
+        // ビット列をそのまま読み替えると 0xFFFFFF88。
         assert_eq!(wheel_mouse_data(-1), (-WHEEL_DELTA) as u32);
         assert_eq!(wheel_mouse_data(-1), 0xFFFF_FF88);
     }

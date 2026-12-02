@@ -21,6 +21,9 @@ import { theme } from '../../semantic-colors.js';
  * A directory that is not in local settings is session-scoped in effect — it goes
  * away on the next launch unless `--add-dir` names it again.
  */
+// 信頼済みディレクトリの登録元は設定ファイルから判断する。
+// モジュールは出所のない単一の一覧を持つため、追加時に覚えたラベルより保存済みの設定を調べる方が確実。
+// ローカル設定にないディレクトリは、このセッションでだけ有効になり、次回の起動で --add-dir に再指定しなければ消える。
 type DirSource = 'localSettings' | 'session';
 
 interface DirEntry {
@@ -42,19 +45,24 @@ import type { AddDirTrustChoice } from '../../commands/AddDirTrustSelector.js';
 import { formatScopeTag } from '../../utils/scopeTag.js';
 
 // Sentinel value used as the "Add directory…" entry's item key/value.
+// 「Add directory…」の操作項目を識別するキーおよび値。
 const ADD_DIRECTORY_KEY = '__add-workspace-directory__';
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
+// ── 補助関数 ──────────────────────────────────────────────────────────────────
 
 /**
  * Maps a directory's source to a human-readable scope label.
  * Delegates to the shared formatScopeTag helper.
  */
+// ディレクトリの登録元を、範囲を表す読みやすいラベルに変換する。
+// 共通の formatScopeTag を使う。
 function formatSourceTag(source: DirSource | undefined) {
   return formatScopeTag(source);
 }
 
 /** The paths local settings has written down. */
+// ローカル設定に保存されたパス。
 function persistedDirectories(
   localPermissions: Record<string, unknown> | undefined,
 ): string[] {
@@ -62,17 +70,23 @@ function persistedDirectories(
 }
 
 // ── Types ────────────────────────────────────────────────────────────────────
+// ── 型 ────────────────────────────────────────────────────────────────────
 
 interface TrustTabProps {
   /** The directories trusted beyond the workspace root, as the module holds them. */
+  // モジュールが保持する、ワークスペースのルート以外で信頼済みのディレクトリ。
   trustedDirectories: string[];
   /** Applies directory changes to the live module and re-renders the dialog. */
+  // ディレクトリの変更を実行中の権限モジュールに反映し、画面を描き直す。
   applyUpdates: (...updates: PermissionUpdate[]) => void;
   /** Close callback (currently unused but kept for parity with other tabs). */
+  // 画面を閉じるコールバック。
+  // 現在は使わないが、他のタブとの共通性を保つために残す。
   onClose: () => void;
 }
 
 // ── Component ────────────────────────────────────────────────────────────────
+// ── コンポーネント ────────────────────────────────────────────────────────────────
 
 /**
  * Trust tab content for the /permissions dialog.
@@ -90,6 +104,10 @@ interface TrustTabProps {
  *   x     request removal of the highlighted directory; the actual delete
  *         is gated by the RemoveWorkspaceDirectory confirmation sub-screen.
  */
+// /permissions の信頼タブ。
+// 権限コンテキストの additionalWorkingDirectories から取得し、セッション限定の項目と保存済みの項目を1つの一覧にまとめるため、実際の権限判定に使う内容と画面が一致する。
+// 上下キーで移動し、先頭の「Add directory…」で Enter を押すと、パスと信頼範囲の入力に進む。
+// 選択したディレクトリで x を押すと削除を申し込み、RemoveWorkspaceDirectory で確認して初めて削除する。
 export function TrustTab({
   trustedDirectories,
   applyUpdates,
@@ -103,6 +121,8 @@ export function TrustTab({
   // Source of truth: the in-memory permission context. Includes both
   // session-only directories (added via /add-dir → 'memory' choice) and
   // persisted directories loaded from settings files.
+  // メモリ上の権限コンテキストが信頼済みディレクトリの情報源。
+  // /add-dir でこのセッションだけの登録を選んだものと、設定から読み込んだ保存済みのものを両方含む。
   const directories: DirEntry[] = useMemo(() => {
     const persisted = new Set(
       persistedDirectories(
@@ -130,6 +150,7 @@ export function TrustTab({
 
   // Build a quick lookup so renderItem can show the originating source
   // without re-iterating the directories array on every render frame.
+  // ディレクトリから登録元を引く表を先に作り、renderItem が描画のたびにディレクトリの配列全体をたどらずに済むようにする。
   const sourceByPath = useMemo(() => {
     const map = new Map<string, DirSource>();
     for (const d of directories) map.set(d.path, d.source);
@@ -138,6 +159,8 @@ export function TrustTab({
 
   // Track highlighted directory via ref to avoid stale closures in the
   // fallback handler. Initialize to the first item.
+  // フォールバックのハンドラーが古い選択を参照しないよう、選択中のディレクトリを ref に保持する。
+  // 初期値は先頭の項目。
   const highlightedPathRef = useRef<string | undefined>(directories[0]?.path);
 
   const handleHighlight = useCallback((path: string) => {
@@ -146,6 +169,7 @@ export function TrustTab({
 
   // When non-null, the dialog is showing the RemoveWorkspaceDirectory
   // confirmation sub-screen for this directory.
+  // 値がある間は、このディレクトリの RemoveWorkspaceDirectory の削除確認画面を表示する。
   const [pendingRemoval, setPendingRemoval] = useState<
     DirEntry | null
   >(null);
@@ -194,6 +218,7 @@ export function TrustTab({
   }, []);
 
   // Add directory flow ------------------------------------------------------
+  // ディレクトリを追加する手順
   const [isAddingDirectory, setIsAddingDirectory] = useState(false);
   const [addWarning, setAddWarning] = useState<string | null>(null);
 
@@ -203,11 +228,13 @@ export function TrustTab({
       choice: AddDirTrustChoice,
     ): string | null | false => {
       // Reject duplicate (exact match)
+      // パスが完全に一致する重複登録は受け付けない。
       if (trustedDirectories.includes(resolvedPath)) {
         return `Directory already trusted: ${resolvedPath}`;
       }
 
       // If local settings is read-only (home directory workspace), downgrade
+      // ホームディレクトリをワークスペースにしてローカル設定が読み取り専用の場合は、このセッションだけの登録に切り替える。
       let effectiveChoice = choice;
       if (choice === 'persist' && rawSettings.local.readOnly) {
         effectiveChoice = 'memory';
@@ -235,6 +262,7 @@ export function TrustTab({
         config.getWorkspaceContext().addDirectory(resolvedPath);
       } catch {
         // If workspace context rejects, continue.
+        // ワークスペースのコンテキストが変更を受け付けなかった場合も、後続の処理を続ける。
       }
 
       applyUpdates({
@@ -276,6 +304,8 @@ export function TrustTab({
       // The actual delete is still gated by the RemoveWorkspaceDirectory
       // confirmation sub-screen, so a stray Enter cannot drop a trusted
       // directory by accident.
+      // 既存のディレクトリで Enter を押すと削除の確認に進む。
+      // 削除は RemoveWorkspaceDirectory での確認を待つので、誤って Enter を押しただけで信頼済みの項目が消えることはない。
       handleRequestRemove(value);
     },
     [handleRequestRemove],
@@ -285,6 +315,8 @@ export function TrustTab({
   // The actual delete waits for confirmation in RemoveWorkspaceDirectory.
   // Skipped while the highlight is on the synthetic "Add directory…" entry,
   // and while either sub-screen is active.
+  // x は選択中のディレクトリの削除を申し込む操作で、実際の削除は RemoveWorkspaceDirectory での確認後に行う。
+  // 追加用の項目が選ばれている間や、追加・削除の子画面が開いている間は処理しない。
   useRegisterFallbackHandler(
     'Select',
     useCallback(
@@ -341,6 +373,9 @@ export function TrustTab({
   // IMPORTANT: display:none Box must render BEFORE sub-screens so that its
   // useLayoutEffect (unregister Select) fires before the sub-screen's
   // mount effect (register Select), keeping Select context active.
+  // 子画面を開いても一覧は display:none でマウントを保ち、RadioButtonSelect のカーソル位置を維持する。
+  // 非表示の Box は子画面より前に描画する必要がある。
+  // 一覧の useLayoutEffect が Select の登録を解除し、その後で子画面のマウント処理が Select を登録する順になり、キー入力が有効なままになる。
   const isSubScreenActive = !!pendingRemoval || isAddingDirectory;
 
   return (

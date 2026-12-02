@@ -42,6 +42,8 @@ export function useCompletion(): UseCompletionReturn {
   // the latest value without needing to re-create the callback (which would
   // cascade through the entire completion/input handler dependency chain and
   // potentially trigger spurious effect re-runs).
+  // suggestions.length を ref に保持し、navigateUp と navigateDown のクロージャーがコールバックを作り直さずに最新の値を読めるようにする。
+  // 作り直すと補完と入力ハンドラーの依存関係全体に波及し、エフェクトが不必要に再実行されることがある。
   const suggestionsLengthRef = useRef(suggestions.length);
   useEffect(() => {
     suggestionsLengthRef.current = suggestions.length;

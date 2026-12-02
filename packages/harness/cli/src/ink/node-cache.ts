@@ -17,6 +17,9 @@ import type { Rectangle } from './layout/geometry.js';
  * culling can skip yoga reads for clean children whose position hasn't
  * shifted (O(dirty) instead of O(mounted) first-pass).
  */
+// 描画済みノードごとにレイアウトの境界を保持し、画面領域の転送と消去に使う。
+// top は Yoga のローカルな getComputedTop()。
+// 位置が変わらず再計算も不要な子を ScrollBox の表示範囲判定で Yoga から読み直さず、最初の走査をマウント数に比例する処理から変更ノード数に比例する処理にする。
 export type CachedLayout = {
   x: number;
   y: number;
@@ -28,6 +31,7 @@ export type CachedLayout = {
 export const nodeCache = new WeakMap<DOMElement, CachedLayout>();
 
 /** Rects of removed children that need clearing on next render */
+// 次の描画時に消す必要がある、削除済みの子の矩形。
 export const pendingClears = new WeakMap<DOMElement, Rectangle[]>();
 
 /**
@@ -39,6 +43,10 @@ export const pendingClears = new WeakMap<DOMElement, Rectangle[]>();
  * hasRemovedChild at the parent level; only absolute positioning paints
  * cross-subtree. Reset at the start of each render.
  */
+// 絶対配置のノードを消去予定に加えるときに設定し、次フレームの画面領域の転送を止める。
+// 削除した要素が兄弟以外の領域に重なっていた場合、以前の画面を転送すると、たとえば前の ScrollBox 上に重なっていた要素の画素が復活する。
+// 通常配置の削除は親の hasRemovedChild が扱い、部分木をまたぐ描画は絶対配置だけ。
+// 各描画の初めにリセットする。
 let absoluteNodeRemoved = false;
 
 export function addPendingClear(

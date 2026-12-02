@@ -251,6 +251,9 @@ describe('SettingsDialog', () => {
 
       const output = lastFrame();
       // Should still render properly with the height prop
+      //
+      // 日本語
+      // 高さをプロパティで指定した場合も正しく描画されること。
       expect(output).toContain('Settings');
       expect(output).toContain('Enter to select');
     });
@@ -829,6 +832,9 @@ describe('SettingsDialog', () => {
       await wait();
 
       // The mock should potentially be called if vim mode was toggled
+      //
+      // 日本語
+      // Vim モードの切り替えが起きた場合には、モックが呼ばれ得る。
       unmount();
     });
   });
@@ -849,6 +855,9 @@ describe('SettingsDialog', () => {
       await wait();
 
       // Select different scope (numbers 1-3 typically available)
+      //
+      // 日本語
+      // 別の設定範囲を選ぶ。通常は1〜3の番号を使える。
       stdin.write('2'); // Select second scope option
       await wait();
 
@@ -918,10 +927,16 @@ describe('SettingsDialog', () => {
       );
 
       // Press 'r' key (this would only work if restart prompt is showing)
+      //
+      // 日本語
+      // r を押す。再起動の案内が出ている場合にだけ反応する。
       stdin.write('r');
       await wait();
 
       // If restart prompt was showing, onRestartRequest should be called
+      //
+      // 日本語
+      // 再起動の案内が出ていた場合は onRestartRequest が呼ばれること。
       unmount();
     });
   });
@@ -973,6 +988,9 @@ describe('SettingsDialog', () => {
       await wait();
 
       // Settings should be reloaded for new scope
+      //
+      // 日本語
+      // 新しく選んだ範囲の設定が読み込まれること。
       unmount();
     });
 
@@ -991,6 +1009,9 @@ describe('SettingsDialog', () => {
       );
 
       // Should show user scope values initially
+      //
+      // 日本語
+      // 初めはユーザー範囲の設定値が表示されること。
       const output = lastFrame();
       expect(output).toContain('Settings');
     });
@@ -1040,6 +1061,9 @@ describe('SettingsDialog', () => {
       await wait();
 
       // Should track multiple modified settings
+      //
+      // 日本語
+      // 変更した複数の設定がすべて記録されること。
       unmount();
     });
 
@@ -1054,6 +1078,9 @@ describe('SettingsDialog', () => {
       );
 
       // Navigate down many times to test scrolling
+      //
+      // 日本語
+      // 何度も下へ移動してスクロールを確かめる。
       for (let i = 0; i < 10; i++) {
         stdin.write(TerminalKeys.DOWN_ARROW as string); // Down arrow
         await wait(10);
@@ -1116,10 +1143,16 @@ describe('SettingsDialog', () => {
       );
 
       // Toggle a non-restart-required setting (like hideTips)
+      //
+      // 日本語
+      // hideTips など、再起動が不要な設定を切り替える。
       stdin.write(TerminalKeys.ENTER as string); // Enter - toggle current setting
       await wait();
 
       // Should save immediately without showing restart prompt
+      //
+      // 日本語
+      // 再起動の案内を出さずに設定をすぐ保存すること。
       unmount();
     });
 
@@ -1138,6 +1171,9 @@ describe('SettingsDialog', () => {
       await wait();
 
       // Should not show restart prompt initially
+      //
+      // 日本語
+      // 初めは再起動の案内が表示されないこと。
       expect(lastFrame()).not.toContain(
         'To see changes, Qwen Code must be restarted',
       );
@@ -1163,6 +1199,9 @@ describe('SettingsDialog', () => {
 
       const output = lastFrame();
       // Settings should show inherited values
+      //
+      // 日本語
+      // 設定に継承した値が表示されること。
       expect(output).toContain('Settings');
     });
 
@@ -1182,6 +1221,9 @@ describe('SettingsDialog', () => {
 
       const output = lastFrame();
       // Should show settings with override indicators
+      //
+      // 日本語
+      // 値が上書きされていることを示す印が表示されること。
       expect(output).toContain('Settings');
     });
   });
@@ -1283,6 +1325,9 @@ describe('SettingsDialog', () => {
       await wait();
 
       // Should reset the current setting to its default value
+      //
+      // 日本語
+      // 現在の設定が既定値に戻ること。
       unmount();
     });
 
@@ -1301,6 +1346,9 @@ describe('SettingsDialog', () => {
       await wait();
 
       // Should reset the current setting to its default value
+      //
+      // 日本語
+      // 現在の設定が既定値に戻ること。
       unmount();
     });
 
@@ -1315,6 +1363,9 @@ describe('SettingsDialog', () => {
       );
 
       // Try to navigate when potentially at bounds
+      //
+      // 日本語
+      // 一覧の端に達している可能性がある状態で、さらに移動を試す。
       stdin.write(TerminalKeys.DOWN_ARROW as string);
       await wait();
       stdin.write(TerminalKeys.UP_ARROW as string);
@@ -1352,6 +1403,9 @@ describe('SettingsDialog', () => {
   describe('Error Recovery', () => {
     it('should handle malformed settings gracefully', () => {
       // Create settings with potentially problematic values
+      //
+      // 日本語
+      // 扱いに注意が必要な値を含む設定を用意する。
       const settings = createMockSettings(
         { vimMode: null as unknown as boolean }, // Invalid value
         {},
@@ -1366,6 +1420,9 @@ describe('SettingsDialog', () => {
       );
 
       // Should still render without crashing
+      //
+      // 日本語
+      // その値でも異常終了せずに描画できること。
       expect(lastFrame()).toContain('Settings');
     });
 
@@ -1374,6 +1431,9 @@ describe('SettingsDialog', () => {
       const onSelect = vi.fn();
 
       // Should not crash even if some settings are missing definitions
+      //
+      // 日本語
+      // 一部の設定に定義がなくても異常終了しないこと。
       const { lastFrame } = render(
         <KeypressProvider kittyProtocolEnabled={false}>
           <SettingsDialog settings={settings} onSelect={onSelect} />
@@ -1486,10 +1546,16 @@ describe('SettingsDialog', () => {
       );
 
       // This would test the restart workflow if we could trigger it
+      //
+      // 日本語
+      // 再起動が必要な状態を作れれば、ここで再起動の流れを検証できる。
       stdin.write('r'); // Try restart key
       await wait();
 
       // Without restart prompt showing, this should have no effect
+      //
+      // 日本語
+      // 再起動の案内が出ていないときは影響しないこと。
       expect(onRestartRequest).not.toHaveBeenCalled();
 
       unmount();
@@ -1510,6 +1576,9 @@ describe('SettingsDialog', () => {
       );
 
       // Wait for the dialog to render
+      //
+      // 日本語
+      // ダイアログの描画を待つ。
       await wait();
 
       const stringSettingIndex = getDialogSettingKeys().indexOf(

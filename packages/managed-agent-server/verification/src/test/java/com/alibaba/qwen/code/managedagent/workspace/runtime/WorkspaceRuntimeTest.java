@@ -527,6 +527,8 @@ class WorkspaceRuntimeTest {
         var provisioner = new WorkspaceRuntimeProvisioner(local, resolver, authority);
         // Before the fix the empty isolation key resolved the Session and failed
         // workspace_unavailable; the Harness Session id must travel on its own.
+        // 修正前は空の分離キーでセッションを解決しようとして workspace_unavailable で失敗した。Harness
+        // セッション ID は独立して渡す必要がある。
         var request = provisioner.createRequest(resolved.scope(), null, session.sessionId());
         assertThat(request.getIsolationKey()).isNull();
         assertThat(request.getStorageId()).isEqualTo("storage");
@@ -559,6 +561,7 @@ class WorkspaceRuntimeTest {
         var secondRequest = provisioner.createRequest(resolver.resolve(second.sessionId()).scope(), null,
                 second.sessionId());
         // The shared placement carries no per-Session key, so both Sessions place identically.
+        // 共有配置はセッション固有のキーを持たないため、両セッションとも同じ配置になる。
         assertThat(secondRequest).isEqualTo(firstRequest);
         var bindings = bindings();
         assertThat(bindings.findOrCreate(secondRequest).getBindingId())
@@ -797,6 +800,8 @@ class WorkspaceRuntimeTest {
         var ready = acquireReady(fixture);
         // #13800: the handback frees only the holder; the worker keeps the
         // installation a re-drive of this READY identity reuses.
+        // #13800。返却で解放するのは保持者だけである。ワーカーは設置済みの状態を維持し、この READY
+        // の識別情報での再実行時に再利用する。
         assertThat(fixture.transport().releaseMount(fixture.lease(), runtimeSession).toCompletableFuture().join())
                 .isTrue();
         verify(fixture.http(), never()).release(any(), any());
@@ -808,6 +813,8 @@ class WorkspaceRuntimeTest {
         assertThat(fixture.transport().release(fixture.lease(), runtimeSession).toCompletableFuture().join()).isTrue();
         // The detach the absent-holder shortcut would skip reaches the worker,
         // and the rival's mount survives it; a repeated release owes nothing.
+        // 保持者不在なら省くはずだった切断要求がワーカーに届く。競合側のマウントは維持され、繰り返しの
+        // 解放でもう行うべきことはない。
         verify(fixture.http()).release(fixture.lease(), runtimeSession);
         verify(fixture.http()).activateWorkspace(any(), any(), any(), eq(false));
         authority.assertHeld(binding, rival);
@@ -827,6 +834,8 @@ class WorkspaceRuntimeTest {
         // #13800: the turn's cleanup release failed at the worker, so the
         // Session parks RELEASING with its installation still in place and
         // hands its mount back.
+        // #13800。ターンの後片付けでワーカー側の解放に失敗したため、セッションは設置状態を残したまま
+        // RELEASING で保留し、マウントを返却する。
         when(fixture.http().release(any(), any()))
                 .thenReturn(CompletableFuture.failedFuture(new IllegalStateException("lost release")))
                 .thenReturn(CompletableFuture.completedFuture(true));
@@ -838,6 +847,8 @@ class WorkspaceRuntimeTest {
         authority.claim(binding, rival);
         // The retried cleanup release still reaches the worker and the
         // deactivation instead of the absent-holder shortcut.
+        // 後片付けの解放を再試行するときも、保持者不在の早期終了に入らず、ワーカーへの呼び出しと無効化
+        // まで到達する。
         assertThat(fixture.transport().release(fixture.lease(), runtimeSession).toCompletableFuture().join()).isTrue();
         verify(fixture.http(), times(2)).release(fixture.lease(), runtimeSession);
         verify(fixture.http()).activateWorkspace(any(), any(), any(), eq(false));
@@ -962,6 +973,8 @@ class WorkspaceRuntimeTest {
     // The shared directory rule also fences the acquire path before the
     // storage claim: a sealed directory refuses before installContext or
     // ownership.claim can run.
+    // 共通のディレクトリ規則は取得経路でもストレージの操作権を取る前に適用する。
+    // アクセスを閉じたディレクトリなら installContext や ownership.claim の前に拒否する。
     @Test
     void refusesAnUnreadableSessionDirectoryBeforeClaimingStorage() throws Exception {
         org.junit.jupiter.api.Assumptions.assumeTrue(java.nio.file
@@ -986,6 +999,8 @@ class WorkspaceRuntimeTest {
             // The ordering the name claims: no claim was recorded, so a
             // rival can still take the storage. A claim-before-validate
             // mutant strands the rival behind workspace_busy instead.
+            // 名前が示す順序を確認する。操作権はまだ記録されていないため、別の処理がストレージを取得
+            // できる。検証前に取得するよう変えた実装では、競合側が workspace_busy で止まってしまう。
             authority.claim(session.workspace(), holder(session, "rival"));
         } finally {
             java.nio.file.Files.setPosixFilePermissions(sealed,
@@ -1014,6 +1029,10 @@ class WorkspaceRuntimeTest {
     // hosted_harness_unavailable, nor a RECOVERY_BLOCKED park. assertUnavailable
     // pins both the code and isRetryable()==false, so folding the anomaly
     // into the probe's transient arm here reddens this test.
+    // 取得経路の ENOTDIR の場合。保存した cwd が通常ファイルの下にあれば構造上のデータ問題なので、
+    // 正確な終端コードでターンを直ちに失敗させる。hosted_harness_unavailable として31秒間再試行した
+    // り、RECOVERY_BLOCKED で保留したりしない。assertUnavailable がコードと isRetryable()==false
+    // の両方を確認し、一時的な検査障害に分類し直すとテストが失敗する。
     @Test
     void refusesAPlainFileDescendantCwdTerminallyBeforeClaimingStorage() throws Exception {
         Files.writeString(temp.resolve("plain-file"), "nothing inside");
@@ -1346,6 +1365,9 @@ class WorkspaceRuntimeTest {
         // ACTIVE; the terminal family must ride the recovery arm like Shell
         // and Monitor, not the ACTIVE-only generic arm that refuses before
         // the delegate and wedges the hold.
+        // 終了時のドレインはセッションが ACTIVE を離れてから端末の保持を走査する。端末系統も Shell と
+        // Monitor と同じ復旧分岐に通す必要がある。ACTIVE 専用の汎用分岐では委譲先へ届く前に拒否され、
+        // 保持が解除されない。
         jdbc.update("UPDATE ma_session SET status = 'CLOSING' WHERE tenant_id = ? AND session_id = ?",
                 session.tenantId(), session.sessionId());
         assertThat(fixture.transport().control(fixture.lease(), runtimeSession, status).toCompletableFuture().join())
@@ -1356,6 +1378,7 @@ class WorkspaceRuntimeTest {
                 .isEqualTo(answer);
         verify(fixture.http(), times(3)).control(eq(fixture.lease()), eq(runtimeSession), any());
         // The terminal branch still validates Session ownership before forwarding.
+        // 端末の分岐でも、転送の前にセッションの所有権を検証する。
         Map<String, Object> foreign = new LinkedHashMap<>(status);
         foreign.put("sessionKey", Map.of("tenantId", session.tenantId(),
                 "workspaceId", session.workspace().getWorkspaceId(), "sessionId", "another-session"));
@@ -1576,6 +1599,9 @@ class WorkspaceRuntimeTest {
     // Every refusal this helper names is the structural, terminal verdict:
     // a retryable workspace_unavailable at any of these call sites is a
     // silently re-classified acquire path, and this is where it goes red.
+    // このヘルパーが示す拒否はすべて構造上の終端判定である。どの呼び出し箇所でも再試行可能な
+    // workspace_unavailable になれば、取得経路の分類が暗黙に変わったことを意味し、ここで検証が失敗
+    // する。
     private static void assertUnavailable(Runnable operation) {
         assertThatThrownBy(operation::run).isInstanceOfSatisfying(RuntimeBrokerException.class,
                 error -> {

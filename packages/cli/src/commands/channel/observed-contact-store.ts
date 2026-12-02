@@ -334,6 +334,7 @@ export class ObservedChannelContactStore {
       chmodSync(dir, 0o700);
     } catch {
       // Windows and some filesystems do not implement POSIX modes.
+      // Windows や一部のファイルシステムは POSIX のアクセス権を実装していない。
     }
     const data: ObservedContactRegistryFile = {
       version: REGISTRY_VERSION,

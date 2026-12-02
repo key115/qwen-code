@@ -1,4 +1,6 @@
 //! Parity check for `press_key`.
+//!
+//! `press_key` の動作を参照実装と照合する。
 
 use std::io::{Read, Write};
 use std::time::{Duration, Instant};
@@ -41,6 +43,7 @@ fn main() {
     }
 
     // 1. Missing key error.
+    // 1. key がない場合のエラー。
     let r1 = req(
         &mut pipe,
         r#"{"method":"call","name":"press_key","args":{"pid":1}}"#,
@@ -54,6 +57,7 @@ fn main() {
     println!("Missing-key err OK: {err1:?}");
 
     // 2. element_index without window_id should error per Swift.
+    // 2. Swift 版と同様、window_id を伴わない element_index はエラーになるはず。
     let r2 = req(
         &mut pipe,
         r#"{"method":"call","name":"press_key","args":{"pid":1,"key":"a","element_index":0}}"#,
@@ -67,6 +71,7 @@ fn main() {
     println!("Element-without-window err OK");
 
     // 3. Press a key against a real window.
+    // 3. 実際のウィンドウにキーを送る。
     let lw = req(
         &mut pipe,
         r#"{"method":"call","name":"list_windows","args":{}}"#,
@@ -94,6 +99,7 @@ fn main() {
         .and_then(|n| n.as_u64())
         .unwrap();
     // Press End key (safe — scrolls to bottom of page; doesn't modify content).
+    // End キーを押す。ページ末尾までスクロールするだけで内容を変えないので安全。
     let press_req = format!(
         r#"{{"method":"call","name":"press_key","args":{{"pid":{pid},"window_id":{wid},"key":"end"}}}}"#
     );

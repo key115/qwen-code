@@ -21,7 +21,7 @@ import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import java.io.InputStream;
 import java.time.Duration;
 
-/** Private single-publication ACK command; credentials and identity come from trusted records. */
+/** Private single-publication ACK command; credentials and identity come from trusted records. （非公開の単一の公開処理に対する ACK コマンド。資格情報と識別情報は信頼できる記録から取得する。） */
 public final class WorkspaceCsiWorkerAckMain {
     private WorkspaceCsiWorkerAckMain() {
     }

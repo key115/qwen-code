@@ -39,11 +39,14 @@ export const KeyMatchersProvider = ({
  * Hook to retrieve the currently active key matchers.
  * Defaults to defaultKeyMatchers if no provider is present, allowing tests to run without explicit wrappers.
  */
+// 現在有効なキー照合ルールを取得するフック。
+// プロバイダーがなければ defaultKeyMatchers を使うので、テスト用に明示的なラッパーを用意する必要はない。
 export function useKeyMatchers(): KeyMatchers {
   return useContext(KeyMatchersContext);
 }
 
 /** Retrieves the bindings used by the active matcher set for UI hints. */
+// UI の操作ヒントを表示するため、現在有効なキー照合ルールが使用するキー割り当てを取得する。
 export function useKeyBindingConfig(): KeyBindingConfig {
   return useContext(KeyBindingConfigContext);
 }

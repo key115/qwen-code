@@ -50,6 +50,7 @@ export function createInsightsCommand(
       }
 
       // The package root exposes this factory before --config-dir is applied.
+      // この生成関数は、--config-dir の適用前にパッケージのルートから公開される。
       const [{ generateInsights }, { MessageType }] = await Promise.all([
         import('@qwen-code/core'),
         import('../types.js'),
@@ -131,6 +132,7 @@ function writeDebugLog(htmlPath: string): void {
     appendFileSync(debugLogPath, debugContent, 'utf-8');
   } catch {
     /* ignore write errors */
+    // 書き込みエラーは無視する。
   }
 }
 

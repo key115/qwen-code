@@ -220,11 +220,13 @@ describe('AuthDialog Qoder login', () => {
 
     try {
       // Main menu → Qoder.
+      // メインメニューから「Qoder」に進む。
       await act(async () => {
         view.stdin.write('\r');
       });
       await view.waitUntilReady();
       // Sign-in method → browser.
+      // サインイン方法でブラウザーを選ぶ。
       await act(async () => {
         view.stdin.write('\r');
       });

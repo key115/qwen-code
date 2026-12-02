@@ -16,6 +16,7 @@ import { TableRenderer } from './TableRenderer.js';
 import { renderWithProviders } from '../../test-utils/render.js';
 
 // The shared test tokenizer drops colors and OSC 8 styles.
+// 共通のテスト用トークナイザーは、色と OSC 8 の装飾を取り除く。
 vi.mock('@alcalzone/ansi-tokenize', async () => {
   const { createRequire } = await import('node:module');
   const { pathToFileURL } = await import('node:url');
@@ -163,6 +164,8 @@ describe('<MarkdownDisplay />', () => {
       for (const name of ['ANSI', 'ANSI Light']) {
         // No prop updates or settings-context changes: subscribers alone must
         // invalidate code blocks, inline markdown, tables and settled chunks.
+        // props も設定コンテキストも変更しない。
+        // 購読者への通知だけでコードブロック、インライン Markdown、表、確定済みのチャンクが再計算される必要がある。
         await act(async () => {
           themeManager.setActiveTheme(name);
           themeManager.setTerminalBackground('#25272e');

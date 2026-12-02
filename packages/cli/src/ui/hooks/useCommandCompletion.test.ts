@@ -33,6 +33,9 @@ vi.mock('./useSlashCompletion', () => ({
 }));
 
 // Helper to set up mocks in a consistent way for both child hooks
+//
+// 日本語
+// 両方の子フックに対し、同じ方法でモックを設定する補助関数です。
 const setupMocks = ({
   atSuggestions = [],
   slashSuggestions = [],
@@ -86,6 +89,9 @@ const setupMocks = ({
         }
       }, [enabled, setSuggestions, setIsLoadingSuggestions, setIsPerfectMatch]);
       // The hook returns a range, which we can mock simply
+      //
+      // 日本語
+      // フックは範囲を返すので、単純なモックで表せます。
       return {
         ...slashCompletionRange,
         isPerfectMatch: slashCompletionRange.isPerfectMatch ?? isPerfectMatch,
@@ -100,6 +106,9 @@ describe('useCommandCompletion', () => {
   const testRootDir = '/';
 
   // Helper to create real TextBuffer objects within renderHook
+  //
+  // 日本語
+  // renderHook 内で実物の TextBuffer を作る補助関数です。
   function useTextBufferForTest(text: string, cursorOffset?: number) {
     return useTextBuffer({
       initialText: text,
@@ -113,6 +122,9 @@ describe('useCommandCompletion', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     // Reset to default mocks before each test
+    //
+    // 日本語
+    // 各テストの前にモックを既定の状態へ戻します。
     setupMocks({});
   });
 

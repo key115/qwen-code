@@ -20,6 +20,8 @@ import { initSessionService } from './common.js';
 import { writeStdoutLine, writeStderrLine } from '../../utils/stdioHelpers.js';
 
 /** Fixed column widths for the human-readable table (exported for tests). */
+// 利用者向けの表の固定列幅。
+// テストで使えるようにエクスポートする。
 export const SESSION_COL = 38;
 export const TIME_COL = 16;
 export const TITLE_COL = 24;
@@ -29,6 +31,8 @@ export const BRANCH_COL = 12;
  * Format an ISO 8601 timestamp to a UTC short form: YYYY-MM-DD HH:MM.
  * Uses UTC methods so the human output matches the raw data in JSON.
  */
+// ISO 8601 の時刻を UTC の短い YYYY-MM-DD HH:MM 形式にする。
+// JSON の元データと表示の時刻を一致させるため、UTC 用のメソッドを使う。
 function formatTime(iso: string): string {
   const d = new Date(iso);
   if (isNaN(d.getTime())) return iso;
@@ -45,12 +49,18 @@ function formatTime(iso: string): string {
  *    0x0e-0x1f) and C1 controls (0x7f-0x9f) that can cause disruptive
  *    terminal behaviour (bell, backspace, cursor movement, etc.).
  */
+// 利用者が指定できる文字列を端末に安全に表示できる形にする。
+// まず復帰、改行、タブを除いて行の偽装や列ずれを防ぎ、次に端末を操作する ANSI エスケープを無効化する。
+// 最後に残った C0（0x00–0x08、0x0b、0x0c、0x0e–0x1f）および C1（0x7f–0x9f）制御文字を除き、ベル、後退、カーソル移動などを防ぐ。
 function sanitize(value: string): string {
   // Strip \r, \n, \t — these either inject fake newlines or misalign columns.
+  // 行を偽装したり表の列をずらしたりする復帰、改行、タブを取り除く。
   const stripped = value.replace(/[\r\n\t]/g, '');
   // Neutralize ANSI escape sequences (e.g. colour codes).
+  // 色指定などの ANSI エスケープシーケンスを無効化する。
   const escaped = escapeAnsiCtrlCodes(stripped);
   // Remove remaining C0/C1 controls that escapeAnsiCtrlCodes doesn't cover.
+  // escapeAnsiCtrlCodes が処理しない残りの C0/C1 制御文字を除く。
   // eslint-disable-next-line no-control-regex
   return escaped.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g, '');
 }
@@ -59,6 +69,8 @@ function sanitize(value: string): string {
  * Pad a string to the given display width using spaces.
  * Uses string-width so CJK characters occupy the correct number of columns.
  */
+// 指定した表示幅になるよう空白を補う。
+// string-width で CJK 文字が占める列数も正しく数える。
 function padDisplay(str: string, width: number): string {
   const currentWidth = stringWidth(str);
   if (currentWidth >= width) return str;
@@ -72,6 +84,9 @@ function padDisplay(str: string, width: number): string {
  * Unlike String.prototype.slice this iterates by code point and measures
  * each glyph with string-width, so CJK characters are handled correctly.
  */
+// 文字列を表示上の maxLen 列以内に収める。
+// 切り詰める際に maxLen が3より大きければ「...」を末尾に付ける。
+// String.prototype.slice と異なり、コードポイント単位で走査して string-width で各文字の幅を測るので、CJK 文字も扱える。
 function truncate(str: string, maxLen: number): string {
   const width = stringWidth(str);
   if (width <= maxLen) return str;
@@ -97,6 +112,7 @@ function outputHuman(items: SessionListItem[]): void {
 
   const termWidth = process.stdout.columns ?? 80;
   // 4 = spaces between the 5 columns (SESSION TIME TITLE BRANCH PROMPT)
+  // 5列（SESSION、TIME、TITLE、BRANCH、PROMPT）の間に置く空白が4個。
   const PROMPT_COL = Math.max(
     20,
     termWidth - SESSION_COL - TIME_COL - TITLE_COL - BRANCH_COL - 4,
@@ -194,6 +210,8 @@ export async function handleList(argv: ListArgs): Promise<void> {
     }
     // Emit hasMore hint via stderr so it never contaminates the stdout JSON
     // stream, keeping pipelines like `qwen sessions list --json | jq …` safe.
+    // hasMore のヒントを標準エラーに出し、標準出力の JSON に混入させない。
+    // qwen sessions list --json | jq … のようなパイプラインがそのまま使える。
     if (result.items.length > 0 && result.hasMore) {
       writeStderrLine(
         `Note: ${result.items.length} sessions shown, more available. Use --limit to show more.`,

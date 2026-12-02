@@ -34,7 +34,7 @@ import static com.alibaba.qwen.code.runtimebroker.CsiNativeActivationProof.uuid;
 import static com.alibaba.qwen.code.runtimebroker.CsiNativeToolContent.qualifyContent;
 import static com.alibaba.qwen.code.runtimebroker.persistence.JdbcRepositorySupport.statement;
 
-/** Original assistant allocation evidence; it does not authorize execution. */
+/** Original assistant allocation evidence; it does not authorize execution. （元のアシスタントによる割り当ての証拠。実行を許可するものではない。） */
 final class CsiNativeToolReservation {
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final Set<String> FIELDS = Set.of("sessionId", "promptId", "callId", "argsDigest", "batchId",

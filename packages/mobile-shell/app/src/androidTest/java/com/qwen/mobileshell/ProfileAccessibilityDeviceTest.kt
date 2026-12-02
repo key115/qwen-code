@@ -21,6 +21,11 @@ import org.junit.runner.RunWith
  * MainActivity uses the default vault. Run only on an empty test installation;
  * existing, unreadable, legacy or interrupted connection data is never replaced.
  * A production storage seam for prefixed activity fixtures is deferred.
+ *
+ * MainActivity は既定の保管領域を使うので、データのないテスト用インストールでのみ実行する。
+ * 既存の接続データは、読み取り不能、旧形式、書き込み中断のいずれの場合も置き換えない。
+ * 接頭辞で区別した Activity 用フィクスチャを扱えるように本番のストレージを差し替える対応は見
+ * 送っている。
  */
 @RunWith(AndroidJUnit4::class)
 class ProfileAccessibilityDeviceTest {

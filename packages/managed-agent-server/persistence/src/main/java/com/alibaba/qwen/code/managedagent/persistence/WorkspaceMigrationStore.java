@@ -33,7 +33,9 @@ import java.util.concurrent.atomic.AtomicReference;
 import static com.alibaba.qwen.code.managedagent.contracts.workspace.WorkspaceRecoveryProtocol.*;
 import static com.alibaba.qwen.code.managedagent.persistence.WorkspaceRecoveryStore.*;
 
-/** Offline storage transition; public Session and journal evidence remain immutable. */
+/** Offline storage transition; public Session and journal evidence remain immutable.
+ * ストレージのオフライン移行。公開されたセッションとジャーナルの証拠は変更しない。
+ */
 public final class WorkspaceMigrationStore {
     private static final ObjectMapper JSON = new ObjectMapper();
 
@@ -354,6 +356,11 @@ public final class WorkspaceMigrationStore {
     // Check both work and profiles on a fresh connection. The alias and publication authority
     // protect genesis and definition resources; locking Session/head rows on this connection
     // would reverse hot paths' Session-before-alias order.
+    // ターンやセッションを作成する受付処理は、挿入前にこのストレージの別名をロックする。
+    // 現在は migrationSource がそのロックを持つが、このトランザクションの REPEATABLE READ
+    // のスナップショットはロック取得より古い可能性がある。新しい接続で処理とプロファイルの両方を確認
+    // する。初期作成と定義のリソースは別名と公開権限が保護する。この接続でセッション行やヘッド行を
+    // ロックすると、頻繁に使う経路の「セッションの後に別名」という順序が逆転する。
     private void requireCommittedAdmissionState() {
         try (var connection = Objects.requireNonNull(jdbc.getDataSource()).getConnection()) {
             connection.setAutoCommit(true);
@@ -375,6 +382,9 @@ public final class WorkspaceMigrationStore {
         // A parked task cancel counts here although it holds no lifecycle
         // hostage: its acceptance is unknown and its task may still use this
         // storage, so the move waits for the reconciler (D7-2).
+        // 待機中のタスクキャンセルはライフサイクル処理自体を拘束しないが、ここでは件数に含める。
+        // 受付の成否が不明で、タスクがまだこのストレージを使っている可能性があるため、移動は照合処理を
+        // 待つ（D7-2）。
         check(!existsIn(reader, "SELECT 1 FROM ma_session s JOIN ma_operation o"
                 + " ON o.tenant_id = s.tenant_id AND o.session_id = s.session_id AND s.is_publication_retention_registered = 1 WHERE s.tenant_id = ?"
                 + " AND s.workspace_storage_id = ? AND o.operation_kind IN ('CLOSE', 'ARCHIVE', 'DELETE', 'ACTION_RESPONSE', 'CWD_CHANGE', 'TASK_CANCEL') AND o.state NOT IN ('COMPLETED', 'FAILED')"),
@@ -386,6 +396,9 @@ public final class WorkspaceMigrationStore {
         // A child Workspace's worktree records absolute paths of this root
         // (#13753 I1): it must be merged or discarded before the storage
         // moves. A conflicted one keeps only refs, which move with it.
+        // 子 Workspace のワークツリーにはこのルートの絶対パスが記録されている（#13753 I1）。
+        // ストレージを移動する前にマージまたは破棄する必要がある。競合状態のワークツリーに残るのは Git
+        // の参照だけで、それらはストレージとともに移動する。
         check(!existsIn(reader, "SELECT 1 FROM ma_workspace WHERE workspace_kind = 'CHILD_GIT' AND tenant_id = ?"
                 + " AND storage_id = ? AND child_state NOT IN ('merged', 'discarded', 'failed', 'conflicted')"),
                 "migration_work_unsettled");
@@ -451,6 +464,7 @@ public final class WorkspaceMigrationStore {
 
     private void clearFence() {
         // The same index as owner(), which already locked this row.
+        // この行をすでにロックした owner() と同じインデックスを使う。
         check(jdbc.update("UPDATE ma_storage SET gmt_modified = " + ManagedSchemaTime.SQL_NOW + ", fence_operation_id = NULL"
                 + " WHERE tenant_id = ? AND storage_id = ? AND fence_operation_id = ?", tenant, storage,
                 id) == 1, "migration_conflict");

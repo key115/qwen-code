@@ -4,14 +4,26 @@
 //!
 //! The schema contract lives in `protocol_schema_test.rs`. This installed-app
 //! check runs in the canonical logged-in macOS desktop lane.
+//!
+//! macOS の TextEdit にバックグラウンドで入力が届くことを確かめる統合テスト。
+//!
+//! 実際の Cocoa アプリを使って、構造化された結果 `{path, verified}` を検証する。
+//!
+//! スキーマの契約は `protocol_schema_test.rs` にある。このインストール済みアプリの
+//! 検証は、標準の macOS テストでログイン済みのデスクトップを使って実行する。
 
 #![cfg(target_os = "macos")]
 
 // ── End-to-end ladder behavior (interactive; needs a GUI session) ────────────
+// 優先順に試す入力経路の動作を通しで検証する（対話型。GUI セッションが必要）。
 
 /// On a NATIVE Cocoa field (TextEdit), `delivery_mode:"background"` lands via the
 /// AX value-write and the driver confirms it with accessibility read-back. This is
 /// the driver-verifiable happy path — no foreground needed, no screenshot needed.
+///
+/// TextEdit のネイティブ Cocoa 入力欄では、`delivery_mode:"background"` の入力が AX 経由の
+/// 値の書き込みで届き、その値をアクセシビリティ API から読み戻して確認できる。
+/// 前面表示やスクリーンショットを必要とせず、ドライバー自身で成否を検証できる正常系である。
 #[test]
 #[ignore]
 fn background_type_on_native_cocoa_is_ax_verified() {
@@ -47,6 +59,7 @@ fn background_type_on_native_cocoa_is_ax_verified() {
         *evidence = recording_evidence(driver.recording_dir());
 
         // Launch TextEdit and open a blank document.
+        // TextEdit を起動して空の文書を開く。
         let launch = driver.call(
             "launch_app",
             serde_json::json!({ "bundle_id": "com.apple.TextEdit" }),
@@ -67,6 +80,9 @@ fn background_type_on_native_cocoa_is_ax_verified() {
         // visible blank document. WindowServer does not guarantee their order,
         // so prefer visible windows and select the one that actually exposes
         // the editor instead of assuming `windows[0]` is the document.
+        // TextEdit では、画面に見えている空の文書のほかに、復元されたウィンドウが画面外に残ることが
+        // ある。WindowServer はその順序を保証しないため、`windows[0]` が文書だと仮定せず、
+        // 表示されているウィンドウを優先して、実際にエディターを公開しているものを選ぶ。
         windows.sort_by_key(|window| !window["is_on_screen"].as_bool().unwrap_or(false));
         let (wid, el, snapshot_id) = windows
             .iter()

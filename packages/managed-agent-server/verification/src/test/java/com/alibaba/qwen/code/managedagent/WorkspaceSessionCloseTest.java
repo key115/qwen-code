@@ -82,6 +82,8 @@ class WorkspaceSessionCloseTest {
         assertThat(store.requireSession(tenant, session).status()).isEqualTo("CLOSING");
         // D3: files closes on v2, so the claim gate names the fence
         // (workspace_lifecycle_claim_fenced) ahead of the v1 admission-closed code.
+        // D3。files は v2 でクローズするため、処理権のガードは v1 の受付終了コードより先にフェンスの
+        // workspace_lifecycle_claim_fenced を返す。
         assertThatThrownBy(() -> journal.acquireWriter(tenant, session, "a".repeat(43),
                 new AcquireWriterRequest("ws", "writer", 10_000L))).isInstanceOfSatisfying(ManagedAgentException.class, error -> assertThat(error.getCode()).isEqualTo("workspace_lifecycle_claim_fenced"));
         mvc.perform(post("/api/agent/web-shell/v1/sessions/close").header(TenantContextFilter.HEADER, tenant)
@@ -153,6 +155,9 @@ class WorkspaceSessionCloseTest {
         // D3: the original writer seals itself without lifecycle authority,
         // which is v1 single-phase behavior; external-files keeps protocol 1
         // (ordinary files is v2 now, where a seal must carry the claim).
+        // D3。元の書き込み元がライフサイクル権限なしで自身を封印するのは v1 の単一フェーズの動作である。
+        // external-files はプロトコル 1 を維持する。通常の files はすでに v2 で、封印には処理権が必要で
+        // ある。
         jdbc.update("UPDATE ma_session SET tool_profile = ? WHERE tenant_id = ? AND session_id = ?",
                 com.alibaba.qwen.code.managedagent.contracts.workspace.WorkspaceToolProfiles.EXTERNAL_FILES, tenant, session);
         String token = "a".repeat(43);
@@ -234,6 +239,8 @@ class WorkspaceSessionCloseTest {
                 public boolean supportsLifecycle() { return true; }
                 // D3: the live-writer witness rides external-files (v1), whose
                 // saved lifecycle the default connector does not advertise.
+                // D3。生きている書き込み元の検査には external-files（v1）を使う。このプロファイルの永続化
+                // ライフサイクルは既定のコネクターが対応機能として通知していない。
                 public boolean supportsSavedLifecycle(String profile) {
                     return com.alibaba.qwen.code.managedagent.contracts.workspace.WorkspaceToolProfiles.EXTERNAL_FILES.equals(profile)
                             || super.supportsSavedLifecycle(profile);

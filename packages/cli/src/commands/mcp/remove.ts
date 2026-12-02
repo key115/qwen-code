@@ -5,6 +5,7 @@
  */
 
 // File for 'qwen mcp remove' command
+// qwen mcp remove コマンドの定義。
 import type { CommandModule } from 'yargs';
 import { loadSettings, SettingScope } from '../../config/settings.js';
 import { writeStdoutLine } from '../../utils/stdioHelpers.js';
@@ -34,11 +35,13 @@ async function removeMcpServer(
   settings.setValue(settingsScope, 'mcpServers', mcpServers);
 
   // Clean up any stored OAuth tokens for this server
+  // このサーバー用に保存されている OAuth トークンを削除する。
   try {
     const tokenStorage = new MCPOAuthTokenStorage();
     await tokenStorage.deleteCredentials(name);
   } catch {
     // Token cleanup is best-effort; don't fail the remove operation
+    // トークンの後始末は可能な範囲で行い、失敗してもサーバーの削除を続ける。
   }
 
   writeStdoutLine(`Server "${name}" removed from ${scope} settings.`);

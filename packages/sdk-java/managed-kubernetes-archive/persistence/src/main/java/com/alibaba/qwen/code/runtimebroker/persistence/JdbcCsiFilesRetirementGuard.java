@@ -18,7 +18,7 @@ import java.util.List;
 
 import static com.alibaba.qwen.code.runtimebroker.persistence.JdbcRepositorySupport.statement;
 
-/** Original-connection parent fence for the private file-only CSI profile. */
+/** Original-connection parent fence for the private file-only CSI profile. （非公開のファイル専用 CSI プロファイルのために、元の接続上で親を保護する。） */
 public final class JdbcCsiFilesRetirementGuard {
     private JdbcCsiFilesRetirementGuard() {
     }
@@ -100,6 +100,8 @@ public final class JdbcCsiFilesRetirementGuard {
         }
         // The Session root precedes its slot and binding rows, the order
         // lifecycle, hosted cleanup and guard-free execution control use.
+        // セッションのルートを、対応するスロット行やバインディング行より先にロックする。
+        // ライフサイクル処理、Hosted の後片付け、ガードを取らない実行制御が使う順序である。
         Pin pin = readPin(connection, tenant, session);
         List<Slot> slots = new ArrayList<>();
         List<Binding> bindings = new ArrayList<>();
@@ -135,6 +137,15 @@ public final class JdbcCsiFilesRetirementGuard {
      * 2026-11-06-managed-binding-control-tenant-guards). A caller that takes
      * placement afterwards, as compareAndSet does, must use
      * {@link #lockBindingControl} instead: placement precedes the root.
+     *
+     * ツール実行の受け入れとディスパッチ、操作リースの取得・更新・解放を制御する。
+     * これらの操作ではバインディングの状態は変わらない。CSI ファイルプロファイルに
+     * 属さないバインディングでは、そのセッションが CSI に固定されていないことを確認すればよい。
+     * 固定情報はセッションのルートにあり、プロファイルのスロットやバインディングに
+     * はコミット済みの固定情報が必要なため、ルートだけで判定できる。テナントガードも
+     * スロットやバインディングのロックも不要である（設計 2026-11-05-managed-dispatch-tenant-guards、
+     * 2026-11-06-managed-binding-control-tenant-guards）。compareAndSet のように後で配置ロックを
+     * 取る呼び出し元は、配置がルートに先行するため、代わりに lockBindingControl を使わなければならない。
      */
     public static Original lockExecutionControl(Connection connection, String bindingId) throws SQLException {
         return lockBindingControl(connection, bindingId, true);
@@ -184,6 +195,16 @@ public final class JdbcCsiFilesRetirementGuard {
             // expression at startup; do not copy this trust where it does not hold.
             // null means the root vanished after the non-locking probe and must
             // refuse: treating it as "unpinned" would let binding control pass.
+            // この経路の処理順を保証するには既存のルートが必要である。存在しないルートをロック付きで
+            // 読み取ってもギャップロックしか取れず、バインディングの制御を排他できない。通常の
+            // バインディングに対する拒否条件は lockManagedSession と同じで、セッションまたはリクエストキーが
+            // 固定されているか、プロファイルのスロットやバインディングが残っている場合に拒否する。
+            // is_csi_guard は (tool_profile = 'csi-files-retirement/1' OR runtime_request_key
+            // IS NOT NULL) から生成されるため、ルートに対する一度のロック付き読み取りで前二つを
+            // 判定できる。フラグにリクエストキーの固定も含まれ、別途照合する必要はない。
+            // 起動時に ManagedSchemaCatalog.validateGeneratedColumns が式の完全一致を検証する。この前提が
+            // 成り立たない場所では同じ判定は使えない。null はロックなしの確認後にルートが消えたことを
+            // 表すため、拒否しなければならない。未固定として扱えばバインディングの制御を通してしまう。
             Boolean rootPin = lockRootPin(connection, tenant, session);
             if (rootPin == null || rootPin || hasCsiRuntimeMarker(connection, tenant, session)) {
                 throw unavailable();
@@ -194,6 +215,9 @@ public final class JdbcCsiFilesRetirementGuard {
         // Only a profile binding can be the pinned original that needs the
         // retention root; any other binding is refused or answered null below
         // whatever it holds (design 2026-11-06-managed-binding-control-tenant-guards).
+        // 保持用ルートを必要とする固定済みの元のバインディングになり得るのは、プロファイルに
+        // 属するバインディングだけである。他のバインディングは、何を保持していても後続の処理で
+        // 拒否されるか null が返る（設計 2026-11-06-managed-binding-control-tenant-guards）。
         boolean retained = profile && lockRetentionRoot(connection, tenant);
         Original original = lockManagedSession(connection, tenant, session);
         if (original == null ? profile : !retained || !bindingId.equals(original.bindingId())) {
@@ -263,6 +287,9 @@ public final class JdbcCsiFilesRetirementGuard {
         // Root before slot and binding rows: guard-free execution control locks
         // only this root and then its own binding, so a placement owner that
         // locked the binding first would close a cycle with it.
+        // ルートをスロット行とバインディング行より先にロックする。ガードを
+        // 取らない実行制御はこのルートをロックしてから自身のバインディングをロックする
+        // ため、配置ロックの保持者が先にバインディングをロックすると循環待ちになる。
         Pin pin = readPin(connection, tenantId, sessionId);
         List<Slot> slots = new ArrayList<>();
         List<Binding> bindings = new ArrayList<>();
@@ -311,6 +338,13 @@ public final class JdbcCsiFilesRetirementGuard {
      * The reads use the caller's snapshot, so false only stands next to a pin
      * read under a lock: {@code findOrCreate} creates a CSI slot or binding
      * only after {@link #requireProvisionPin} has found the Session pinned.
+     *
+     * lockManagedSession の従来経路で使うロックなしの読み取り。セッションのランタイムスロットか、
+     * そこから参照するバインディングが CSI プロファイルを持つ場合に true を返す。呼び出し元は
+     * その後ロック付き経路で読み直し、セッションが固定されていないのにマーカーがあれば拒否する。
+     * ここでの読み取りは呼び出し元のスナップショットに従うため、false だけで判断せず、
+     * ロック下で読み取った固定情報と併せて使う。findOrCreate が CSI のスロットやバインディングを
+     * 作るのは、requireProvisionPin がセッションの固定を確認した後に限られる。
      */
     public static boolean hasCsiRuntimeMarker(Connection connection, String tenantId, String sessionId)
             throws SQLException {
@@ -458,7 +492,7 @@ public final class JdbcCsiFilesRetirementGuard {
                 "The original CSI Session requires retirement finalization.", false);
     }
 
-    /** Locks an existing root and answers whether it is pinned or profiled; null without a root. */
+    /** Locks an existing root and answers whether it is pinned or profiled; null without a root. （既存のルートをロックし、固定済みか、またはプロファイルを持つかを返す。ルートがなければ null。） */
     private static Boolean lockRootPin(Connection connection, String tenantId, String sessionId) throws SQLException {
         // By unique business key: on an existing root this locks that record alone.
         // Through idx_ma_session_csi_guard, an unpinned root left a gap lock
@@ -480,6 +514,9 @@ public final class JdbcCsiFilesRetirementGuard {
         // One full locking read of the root: it is the authoritative existence
         // check and carries both pin columns, so a pinned root is not re-locked
         // by a separate narrow probe first.
+        // ルートを一度のロック付き読み取りで取得する。この読み取りで存在の
+        // 有無を確定でき、固定を表す両方の列も得られる。固定済みのルートに対し、
+        // 先に一部だけを調べる別の処理でロックを重ねることはない。
         try (PreparedStatement statement = statement(connection,
                         "SELECT tenant_id, session_id, agent_id, tool_profile, runtime_request_key, is_csi_guard,"
                             + " workspace_id, workspace_generation, workspace_storage_id,"

@@ -9,7 +9,9 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 
-/** Controlled durable storage for process faults; this is not OSS evidence. */
+/** Controlled durable storage for process faults; this is not OSS evidence.
+ * プロセス障害テスト用に制御できる永続ストレージであり、OSS 上の検証結果ではない。
+ */
 class O4FileObjects implements ToolPublicationObjectStore {
     protected final Path root;
     O4FileObjects(Path root) { this.root = root.toAbsolutePath().normalize(); }
@@ -27,6 +29,7 @@ class O4FileObjects implements ToolPublicationObjectStore {
             Files.write(file, bytes, StandardOpenOption.CREATE_NEW);
         } catch (FileAlreadyExistsException expected) {
             // Same immutable-key semantics as the production adapter.
+            // 本番アダプターと同じ、キーに対応する内容を変更できない規則を使う。
         } catch (IOException error) {
             throw new IllegalStateException("Test PUT failed", error);
         }

@@ -48,6 +48,7 @@ describe('ThemeDialog Snapshots', () => {
 
   beforeEach(() => {
     // Reset theme manager to a known state
+    // テーママネージャーをテストの起点となる既知の状態に戻す。
     themeManager.setActiveTheme(DEFAULT_THEME.name);
   });
 
@@ -81,11 +82,13 @@ describe('ThemeDialog Snapshots', () => {
       );
 
     // Press Enter to select a theme and advance to the Apply tab
+    // Enter でテーマを選択し、適用範囲を選ぶタブに進む。
     await act(async () => {
       stdin.write('\r');
     });
 
     // Need to wait for the state update to propagate
+    // 状態の更新が画面に反映されるまで待つ。
     await waitUntilReady();
 
     expect(lastFrame()).toMatchSnapshot();
@@ -109,6 +112,8 @@ describe('ThemeDialog Snapshots', () => {
     });
 
     // ESC key has a 50ms timeout in KeypressContext, so we need to wrap waitUntilReady in act
+    // KeypressContext は Esc を50ミリ秒待って判定する。
+    // そのため waitUntilReady を act で囲む。
     await act(async () => {
       await waitUntilReady();
     });
@@ -129,12 +134,14 @@ describe('ThemeDialog Snapshots', () => {
     );
 
     // Press Enter to select the theme (advances to Apply tab)
+    // Enter でテーマを選択し、適用範囲を選ぶタブに進む。
     await act(async () => {
       stdin.write('\r');
     });
     await waitUntilReady();
 
     // Press Enter to confirm the scope (calls onSelect)
+    // Enter で適用範囲を確定し、onSelect を呼ぶ。
     await act(async () => {
       stdin.write('\r');
     });
@@ -164,17 +171,20 @@ describe('Initial Theme Selection', () => {
   // and the dialog preselects that row rather than the resolved concrete
   // theme. Asserted on the rendered row instead of a snapshot because this
   // file's snapshots are terminal-width dependent.
+  // ui.theme の既定値は auto なので、未設定でも実際は自動選択が有効。
+  // 画面では解決後の個別テーマではなく「Auto」の行を初期選択する。
+  // スナップショットは端末幅に依存するため、描画された行を直接検証する。
   const selectedLineOf = (frame: string | undefined, needle: string) =>
     frame!.split('\n').find((line) => line.includes(needle));
 
   it('preselects Auto when no theme is set, on a light background', async () => {
     themeManager.setTerminalBackground('#FFFFFF');
-    const settings = createMockSettings(); // No theme set
+    const settings = createMockSettings(); // No theme set（テーマの設定なし）
     const { lastFrame, unmount } = await renderWithProviders(
       <ThemeDialog {...baseProps} settings={settings} />,
       {
         settings,
-        uiState: { terminalBackgroundColor: '#FFFFFF' }, // Light background
+        uiState: { terminalBackgroundColor: '#FFFFFF' }, // Light background（明るい背景）
       },
     );
 
@@ -185,12 +195,12 @@ describe('Initial Theme Selection', () => {
   });
 
   it('preselects Auto when no theme is set, on a dark background', async () => {
-    const settings = createMockSettings(); // No theme set
+    const settings = createMockSettings(); // No theme set（テーマの設定なし）
     const { lastFrame, unmount } = await renderWithProviders(
       <ThemeDialog {...baseProps} settings={settings} />,
       {
         settings,
-        uiState: { terminalBackgroundColor: '#000000' }, // Dark background
+        uiState: { terminalBackgroundColor: '#000000' }, // Dark background（暗い背景）
       },
     );
 
@@ -202,16 +212,17 @@ describe('Initial Theme Selection', () => {
 
   // skip: 现存失败
   it.skip('should use the theme from settings even if terminal background suggests a different theme type', async () => {
-    const settings = createMockSettings({ ui: { theme: 'DefaultLight' } }); // Light theme set
+    const settings = createMockSettings({ ui: { theme: 'DefaultLight' } }); // Light theme set（明るいテーマを設定済み）
     const { lastFrame, unmount } = await renderWithProviders(
       <ThemeDialog {...baseProps} settings={settings} />,
       {
         settings,
-        uiState: { terminalBackgroundColor: '#000000' }, // Dark background
+        uiState: { terminalBackgroundColor: '#000000' }, // Dark background（暗い背景）
       },
     );
 
     // We expect 'DefaultLight' to be highlighted, respecting the settings.
+    // 設定を優先し、DefaultLight の行が強調されることを確かめる。
     expect(lastFrame()).toMatchSnapshot();
     unmount();
   });
@@ -228,6 +239,7 @@ describe('Auto theme option', () => {
   // These are deliberately assertion-based rather than snapshots: the
   // committed ThemeDialog snapshots are terminal-width dependent and already
   // fail outside the width they were recorded at.
+  // 保存済みのスナップショットは記録時の端末幅と違うと失敗するため、ここでは描画結果の必要な箇所を個別に検証する。
   it('lists Auto as the first entry', async () => {
     const settings = createMockSettings({ ui: { theme: 'auto' } });
     const { lastFrame, unmount } = await renderWithProviders(
@@ -240,6 +252,8 @@ describe('Auto theme option', () => {
     expect(autoLine).toBeDefined();
     // The row names the theme it resolves to, so it is not an opaque choice
     // and is distinguishable from the pinned Default rows below it.
+    // 行に自動選択の結果を表示し、どのテーマが使われるかを明らかにする。
+    // 下に固定表示した Default の各行とも区別できる。
     expect(autoLine).toContain('\u2192 Default');
     unmount();
   });
@@ -251,6 +265,7 @@ describe('Auto theme option', () => {
       <ThemeDialog {...baseProps} onSelect={vi.fn()} settings={settings} />,
       // A light background would make every dark theme incompatible; auto
       // must not be tarred with them.
+      // 明るい背景では暗いテーマに互換性の警告が付くが、自動選択には警告を付けない。
       { settings, uiState: { terminalBackgroundColor: '#FFFFFF' } },
     );
 
@@ -272,6 +287,9 @@ describe('Auto theme option', () => {
 
     // Enter picks the highlighted theme (auto, since it is the saved value and
     // therefore the initial selection), Enter again confirms the scope.
+    // Enter で選択中のテーマを決める。
+    // ここでは保存値が auto なので初期選択も auto。
+    // もう一度 Enter を押して適用範囲を確定する。
     await act(async () => {
       stdin.write('\r');
     });

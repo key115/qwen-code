@@ -105,6 +105,7 @@ describe('extensions new command', () => {
     expect(mockedFs.cp).not.toHaveBeenCalled();
     // A plainly missing directory is the expected degraded state, not an
     // install problem worth warning about.
+    // 単にディレクトリが存在しない場合は、テンプレートなしで動作する想定の範囲内なので、インストール異常の警告は不要。
     expect(mockWriteStderrLine).not.toHaveBeenCalled();
   });
 
@@ -160,6 +161,8 @@ describe('extensions new command', () => {
     expect(mockedFs.cp).not.toHaveBeenCalled();
     // Unexpected errors must be surfaced, not silently treated as
     // "no templates installed".
+    // 想定外のエラーは報告する。
+    // 「テンプレートがインストールされていない」として黙って処理しない。
     expect(mockWriteStderrLine).toHaveBeenCalledTimes(1);
     expect(mockWriteStderrLine).toHaveBeenCalledWith(
       expect.stringContaining('Warning: failed to read extension templates'),

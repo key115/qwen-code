@@ -135,6 +135,9 @@ export const formatDuration = (
   }
 
   // If all parts are zero (e.g., exactly 1 hour), return the largest unit.
+  //
+  // 日本語
+  // 各部分がすべて 0 の場合（ちょうど 1 時間など）は、最も大きい単位を返す。
   if (parts.length === 0) {
     if (hours > 0) return `${hours}h`;
     if (minutes > 0) return `${minutes}m`;

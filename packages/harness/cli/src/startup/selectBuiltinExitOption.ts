@@ -14,6 +14,7 @@ type BuiltinExitOption =
   | 'deleteSession';
 
 /** Shared selection for the existing root commands that exit after startup. */
+// 起動後に終了する既存のルートコマンドに共通する選択処理。
 export function selectBuiltinExitOption(
   argv: Partial<Pick<CliArgs, BuiltinExitOption>>,
 ): BuiltinExitOption | undefined {

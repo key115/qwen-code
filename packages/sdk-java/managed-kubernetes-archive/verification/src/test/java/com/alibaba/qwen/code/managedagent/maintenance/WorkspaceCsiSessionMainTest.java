@@ -411,6 +411,8 @@ class WorkspaceCsiSessionMainTest {
     Stream<DynamicTest> refusesEveryLegacyMutationWithoutChangingAnyPersistedTable() {
         var original = create(request("legacy-boundary"));
         // A leftover legacy operation is an unsupported fact, not CSI retirement authority.
+        // 残っている従来形式の操作はサポート対象外の状態を
+        // 示すだけで、CSI の廃止を許可する根拠にはならない。
         insertLegacyOperation(original.sessionId());
         var before = allTables();
         var names = List.of("insertTurnCommand", "insertCancelCommand", "beginSessionMutation",

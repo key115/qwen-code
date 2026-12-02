@@ -49,6 +49,7 @@ class SessionLifecycleProtocolChoiceTest {
         assertThat(service.admitPublic("tenant", "actor", "key", "session", OperationKind.CLOSE).id())
                 .isEqualTo("operation");
         // D3: ordinary files closes on v2 (external-files keeps v1).
+        // D3。通常のファイルの終了には v2 を使い、外部ファイルは v1 を維持する。
         verify(store).beginWorkspaceLifecycle(eq("tenant"), eq("session"), eq(OperationKind.CLOSE), eq("actor"),
                 anyString(), eq("key"), eq("digest"), eq(supported), eq(activeLifecycle ? 2 : 0));
     }

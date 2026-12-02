@@ -5,6 +5,14 @@
 //! action connection. The current daemon has no such action transport, so its
 //! live calls resolve to a process-owned legacy context and delegated session
 //! creation remains disabled.
+//!
+//! 共有デーモンのセッションに対する、変更不能な認可コンテキスト。
+//!
+//! 公開セッション文字列はライフサイクルのラベルであり、認証情報に
+//! は使わない。委譲する権限は、すでに認証された内部構造非公開の
+//! アクション接続に結び付ける。この説明時点のデーモンには
+//! 該当する通信経路がなく、実際の呼び出しにはプロセス所有の
+//! 従来のコンテキストを使う。委譲セッションの作成は無効である。
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -39,6 +47,12 @@ impl AuthorizationContextSource {
 /// Modes are an explicit set rather than an ordering: `standard`, `bounded`,
 /// and `unrestricted` have different semantics, so none implicitly contains
 /// another.
+///
+/// デーモンインスタンスがホストできる、変更不能なモードとポリシーの対応関係。
+///
+/// モードには包含関係を設けず、明示的な集合で表す。
+/// `standard`、`bounded`、`unrestricted` はそれぞれ意味が
+/// 異なり、いずれかが他を暗黙に包含することはない。
 #[derive(Debug, Clone)]
 pub struct SessionModeCeiling {
     allowed_modes: HashSet<PermissionMode>,
@@ -86,6 +100,11 @@ impl SessionModeCeiling {
     ///
     /// This constructor is intentionally absent from the agent tool registry.
     /// A host may call it only before its runtime begins accepting actions.
+    ///
+    /// 信頼済みホストのコードが作るセッションの、変更不能な権限上限を構築する。
+    ///
+    /// このコンストラクターは意図的にエージェントのツールレジストリに登録しない。
+    /// ホストが呼べるのは、ランタイムがアクションの受付を始める前だけである。
     pub fn for_trusted_sessions(
         allowed_modes: impl IntoIterator<Item = PermissionMode>,
         unrestricted_acknowledged: bool,
@@ -170,6 +189,13 @@ struct HostLeaseId(Uuid);
 /// constructor. The future authenticated action transport will own its
 /// creation. A path-addressed socket or caller-supplied session string must
 /// never manufacture one.
+///
+/// 信頼済みホストから受け入れた接続を通って操作が届いたことの証明。
+///
+/// この値はシリアライズできず、内部構造もコンストラクターも
+/// 公開しない。将来の認証済みアクション通信が
+/// 生成を担う。パスで指定したソケットや呼び出し元が
+/// 渡したセッション文字列から生成してはならない。
 pub struct AuthenticatedActionConnection {
     id: ConnectionAuthorityId,
     daemon_generation: DaemonGeneration,
@@ -180,6 +206,11 @@ pub struct AuthenticatedActionConnection {
 ///
 /// The current liveness-only embedded pipe cannot create this proof. It will
 /// become constructible only from the versioned protected control channel.
+///
+/// 検証済みホストの制御リースが有効であることを示す、プロセス内の証明。
+///
+/// 現在の組み込みパイプで確認できるのは生存状態だけなので、この証明は作れない。
+/// バージョン付きの保護された制御チャネルに限り生成できるようにする予定である。
 pub struct TrustedHostLease {
     id: HostLeaseId,
     daemon_generation: DaemonGeneration,
@@ -210,6 +241,12 @@ impl EffectiveAuthorizationContext {
     /// This value is never serialized or accepted from caller input. Core
     /// dispatch uses it to keep session state, replay registries, element
     /// handles, browser bindings, and teardown scoped to their owning runtime.
+    ///
+    /// 変更可能なランタイムリソースを結び付ける、プロセス内だけで有効な不透明な世代識別子。
+    ///
+    /// この値はシリアライズせず、呼び出し元の入力からも受け取らない。
+    /// コアのディスパッチ処理はこれを使い、セッション状態、再生レジストリ、
+    /// 要素ハンドル、ブラウザーとの紐付け、終了処理を所有元ランタイムに限定する。
     #[doc(hidden)]
     pub fn runtime_scope_key(&self) -> String {
         self.daemon_generation.0.simple().to_string()
@@ -264,6 +301,9 @@ impl EffectiveAuthorizationContext {
 
     /// Lifecycle idle TTL selected by a trusted delegated-session host. An
     /// ordinary compatibility context uses the product default instead.
+    ///
+    /// 信頼済みの委譲セッションのホストが選んだ、ライフサイクルの
+    /// アイドル TTL。通常の互換コンテキストは製品の既定値を使う。
     #[doc(hidden)]
     pub fn lifecycle_idle_ttl_override(&self) -> Option<Duration> {
         (self.source == AuthorizationContextSource::TrustedHost)
@@ -334,6 +374,10 @@ impl EffectiveAuthorizationContext {
     /// Commit one dispatch after tool admission and every typed-resource
     /// check have succeeded. A rejected resource must not refresh either
     /// lifetime lease.
+    ///
+    /// ツール呼び出しの受付とすべての型付きリソース検査に成功し
+    /// てから、ディスパッチ 1 件を確定する。リソースが拒否された
+    /// 場合は、どちらの有効期間のリースも更新してはならない。
     pub fn commit_authorized_dispatch(&self) -> Result<(), String> {
         if self.is_expired() {
             return Err("authorization context expired".to_owned());
@@ -349,6 +393,8 @@ impl EffectiveAuthorizationContext {
     }
 
     /// Compatibility alias for callers that commit a fully admitted dispatch.
+    ///
+    /// すべての受付条件を満たしたディスパッチを確定する、従来の呼び出し元向けの別名。
     pub fn authorize_dispatch(&self) -> Result<(), String> {
         self.commit_authorized_dispatch()
     }
@@ -468,6 +514,13 @@ struct RegistryState {
 /// may additionally mint opaque in-process bindings; public protocols cannot
 /// obtain or reconstruct the host/connection proofs required by
 /// [`Self::bind_delegated_session`].
+///
+/// 接続に紐付く変更不能な認可を管理する、プロセス所有のレジストリ。
+///
+/// リリース済みの利用側は [`Self::legacy_context`] を使う。信頼済みの
+/// 直接接続 SDK ホストは、このほかにプロセス内の不透明な紐付けを
+/// 発行できる。公開プロトコルから [`Self::bind_delegated_session`] が
+/// 必要とするホストや接続の証明を取得したり復元したりすることはできない。
 #[derive(Debug)]
 pub struct SessionAuthorizationRegistry {
     daemon_generation: DaemonGeneration,
@@ -482,6 +535,13 @@ impl SessionAuthorizationRegistry {
     /// startup configuration. Runtime owners should retain this registry
     /// instead of repeatedly consulting the process-global compatibility
     /// accessor.
+    ///
+    /// 一つのランタイム用に、互換性のための認可レジストリを構築する。
+    ///
+    /// 上限と既定のコンテキストは、信頼済みの
+    /// 起動設定から決め、その後は固定する。ランタイムの
+    /// 所有者は、プロセス全体の互換アクセサーを
+    /// 繰り返し参照せず、このレジストリを保持する。
     pub fn process() -> Result<Self, String> {
         let mode = crate::authorization::configured_permission_mode()?;
         Ok(Self {
@@ -504,6 +564,12 @@ impl SessionAuthorizationRegistry {
     /// The returned values are opaque and non-serializable. Service adapters
     /// must not use this shortcut; they first authenticate the accepted peer
     /// and then establish an equivalent connection-bound proof.
+    ///
+    /// 直接接続 SDK のホスト用に、プロセス内でだけ使える権限を発行する。
+    ///
+    /// 戻り値は内部構造非公開でシリアライズできない。
+    /// サービスアダプターはこの簡略経路を使わず、接続を受け
+    /// た相手を先に認証してから、同等の証明をその接続に結び付ける。
     pub fn trusted_in_process_binding(&self) -> (TrustedHostLease, AuthenticatedActionConnection) {
         let host = TrustedHostLease {
             id: HostLeaseId(Uuid::new_v4()),
@@ -540,6 +606,9 @@ impl SessionAuthorizationRegistry {
 
     /// Construct the compatibility action context from explicit trusted
     /// runtime options without consulting compatibility environment variables.
+    ///
+    /// 互換性のための環境変数を参照せず、明示された信頼済みの
+    /// ランタイムオプションから互換アクションコンテキストを構築する。
     pub fn compatibility_context(
         &self,
         mode: PermissionMode,
@@ -738,6 +807,12 @@ impl SessionAuthorizationRegistry {
     /// Runtime shutdown calls this before releasing process ownership so any
     /// outstanding bound action surface fails closed even if a language
     /// binding retains it after the runtime object is shut down.
+    ///
+    /// このランタイム世代が所有する委譲コンテキストをすべて取り消す。
+    ///
+    /// ランタイムは停止時に、プロセスの所有権を解放する前にこれを呼ぶ。
+    /// 言語バインディングが停止済みランタイムのオブジェクトから
+    /// 得た操作用の参照を保持していても、それ以降の操作は拒否する。
     pub fn revoke_all(&self) -> usize {
         let mut state = self.state.lock().unwrap();
         let count = state.by_connection.len();

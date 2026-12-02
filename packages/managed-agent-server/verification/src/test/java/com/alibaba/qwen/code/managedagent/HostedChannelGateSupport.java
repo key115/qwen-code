@@ -20,6 +20,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 // the driver: phase launches and their results, and JDBC ground truth over
 // the five channel tables plus the Session Store journal. The Spring and
 // harness fixtures stay per-class, the FG6 self-containment convention.
+// FG7（#13802）。チャネル検査の二つのクラスとドライバーが共有する処理。各フェーズの起動とその結果、
+// チャネルの 5 テーブルおよび Session ストアのジャーナルから JDBC で読む確定状態を扱う。
+// FG6 の自己完結の慣例に従い、Spring と Harness のフィクスチャーはクラスごとに用意する。
 class HostedChannelGateSupport {
     private static final ObjectMapper JSON = new ObjectMapper();
     static final String SENDER = "alice@fg7.fixture";
@@ -34,11 +37,15 @@ class HostedChannelGateSupport {
     }
 
     // --- driver phases ---
+    // ドライバーの各フェーズ
 
     // One phase can launch several times in a case (resume-cold behind a
     // fault phase, a retry after a kill): every launch keeps its own
     // config/log/results trio so a case asking after its first launch
     // never reads the second launch's evidence.
+    // 一つのケースでも、障害フェーズの後のコールド再開や強制終了後の再試行で、同じフェーズを複数回起動
+    // することがある。初回について問い合わせたケースが二回目の証跡を読まないよう、設定・ログ・結果を
+    // 起動ごとに一組ずつ保持する。
     record DriverLaunch(Process process, String tag) {
     }
 
@@ -62,6 +69,8 @@ class HostedChannelGateSupport {
         // The Legacy-derived state store keys on the user-global qwen
         // directory: without an isolated HOME the case re-runs against a
         // previous run's cursor, and test state leaks into ~/.qwen.
+        // 旧実装を引き継いだ状態ストアはユーザー共通の qwen ディレクトリをキーにする。HOME を分離しない
+        // と以前の実行のカーソルで再実行され、テストの状態が ~/.qwen に残る。
         Path fakeHome = Files.createDirectories(caseDir.resolve("home"));
         builder.environment().put("HOME", fakeHome.toString());
         builder.environment().put("QWEN_HOME",
@@ -109,6 +118,8 @@ class HostedChannelGateSupport {
         } finally {
             // Every exit path — normal, timeout, interrupt, assertion —
             // reaps the driver: JUnit's @Timeout interrupts the wait.
+            // 通常終了、タイムアウト、割り込み、アサーション失敗のいずれでもドライバーを終了・回収する。
+            // JUnit の @Timeout は待機に割り込みを送る。
             driver.destroyForcibly();
         }
     }
@@ -137,13 +148,18 @@ class HostedChannelGateSupport {
                 + safeRead(log));
     }
 
-    /** A MissingNode is empty too — a vacant sends check must be present. */
+    /** A MissingNode is empty too — a vacant sends check must be present.
+     * MissingNode も空として扱われるため、送信なしを確認する場合にも検査対象自体は存在しなければ
+     * ならない。
+     */
     static void assertSendsEmpty(JsonNode results, String label) {
         assertThat(results.has("sends")).as(label).isTrue();
         assertThat(results.path("sends").isEmpty()).as(label).isTrue();
     }
 
-    /** Every physical send of a gate went to the scripted recipient. */
+    /** Every physical send of a gate went to the scripted recipient.
+     * テストで実際に行った配送がすべてスクリプトで指定した受信先に届いたことを確認する。
+     */
     static void assertSendsTo(JsonNode results) {
         for (JsonNode send : results.path("sends")) {
             assertThat(send.path("to").asText())
@@ -174,6 +190,9 @@ class HostedChannelGateSupport {
     /**
      * A positive control counts only healthy answers: the proxy records
      * the status of every relay, and a 4xx/5xx is not adapter liveness.
+     *
+     * 正常系の対照に数えるのは成功応答だけである。プロキシはすべての中継のステータスを記録し、4xx
+     * や 5xx はアダプターが正常に稼働している根拠にしない。
      */
     static int relayCountOk(JsonNode results, String verb) {
         int count = 0;
@@ -188,6 +207,7 @@ class HostedChannelGateSupport {
     }
 
     // --- channel driver config ---
+    // チャネルドライバーの設定
 
     Map<String, Object> caseBase(String tenant, String fault, Path stateDir,
             int internalPort) {
@@ -208,6 +228,7 @@ class HostedChannelGateSupport {
     }
 
     // --- JDBC ground truth ---
+    // JDBC による確定状態の確認
 
     Map<String, Object> deliveryProjection(String tenant, String sessionId,
             String deliveryId) {
@@ -280,6 +301,8 @@ class HostedChannelGateSupport {
                         + " = 'channel_route'", tenant, sessionId);
         // The route-admit probe awaits this row: empty is legal, ambiguous
         // (a reopened chain) is the regression these gates exist to catch.
+        // ルート受け入れの検査はこの行を待つ。空は許容される。曖昧な結果（終了した系列が再び開かれる
+        // こと）こそ、これらの検査が検出する回帰である。
         assertThat(rows).as("channel_route projection rows")
                 .hasSizeLessThanOrEqualTo(1);
         return rows.isEmpty() ? null : rows.getFirst();

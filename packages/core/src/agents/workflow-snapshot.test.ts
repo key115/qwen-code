@@ -32,6 +32,9 @@ import {
  * a spy cannot replace, so the only way to fail a commit is the `_testFs`
  * seam that module documents. The mock is a pass-through: every call runs the
  * real temp-and-rename, and only a test that sets the flag diverts its rename.
+ *
+ * 日本語
+ * atomicFileWrite は node:fs/promises を名前空間として読み込みます。その束縛はスパイで置き換えられないため、書き込みの確定を失敗させるには、モジュールの説明にあるテスト用の差し替え口 _testFs を使います。既定ではモックが実際の処理を通し、一時ファイルを作って改名します。フラグを設定したテストだけが改名の処理を差し替えます。
  */
 const atomicWrite = vi.hoisted(() => ({ renameFails: false }));
 
@@ -179,6 +182,9 @@ describe('toSnapshot', () => {
       'Reported errors: ["Error: lost"]',
     ]);
     // Display only: the live entry is untouched.
+    //
+    // 日本語
+    // 表示用の処理なので、実行中の項目は変更しません。
     expect(t.result).toBe(result);
   });
 
@@ -258,7 +264,7 @@ describe('writeWorkflowSnapshot + listWorkflowSnapshots', () => {
   const runsDir = () => config.storage.getWorkflowRunsDir();
   const ebusy = () => Object.assign(new Error('busy'), { code: 'EBUSY' });
 
-  /** Rewrites run `runId`'s snapshot JSON through `edit`, into `to`. */
+  /** Rewrites run `runId`'s snapshot JSON through `edit`, into `to`. （runId のスナップショットの JSON を edit で書き換え、to に書き出します。） */
   async function editSnapshot(
     runId: string,
     edit: (parsed: Record<string, unknown>) => void,
@@ -271,7 +277,7 @@ describe('writeWorkflowSnapshot + listWorkflowSnapshots', () => {
     await fs.writeFile(to, JSON.stringify(parsed), 'utf8');
   }
 
-  /** Writes `content` at `file`, creating its directory. */
+  /** Writes `content` at `file`, creating its directory. （ディレクトリを作成し、file に content を書き込みます。） */
   async function writeFileAt(file: string, content: string) {
     await fs.mkdir(path.dirname(file), { recursive: true });
     await fs.writeFile(file, content, 'utf8');
@@ -282,7 +288,7 @@ describe('writeWorkflowSnapshot + listWorkflowSnapshots', () => {
   const writeInlineScript = (runId: string) =>
     writeFileAt(config.storage.getInlineWorkflowScriptPath(runId), 'return 1');
 
-  /** Writes a run with journal and inline script, its snapshot the oldest. */
+  /** Writes a run with journal and inline script, its snapshot the oldest. （ジャーナルとインラインスクリプト付きの実行を書き込み、最も古いスナップショットにします。） */
   async function seedAgedRun(runId: string) {
     await write({ runId });
     const journalPath = await writeJournal(runId);
@@ -291,7 +297,7 @@ describe('writeWorkflowSnapshot + listWorkflowSnapshots', () => {
     return { journalPath, inlinePath };
   }
 
-  /** Writes a cap's worth of runs `wf_<prefix><hex i>`, newer than seeds. */
+  /** Writes a cap's worth of runs `wf_<prefix><hex i>`, newer than seeds. （初期データよりも新しい実行 wf_<prefix><hex i> を保持上限の件数だけ書き込みます。） */
   async function writeCapOfRuns(prefix: string, t0: number, cfg = config) {
     for (let i = 0; i < MAX_RETAINED_SNAPSHOTS; i++) {
       const runId = `wf_${prefix}${i.toString(16)}`;
@@ -328,6 +334,10 @@ describe('writeWorkflowSnapshot + listWorkflowSnapshots', () => {
 
   // A resume after a restart has a run id and no registry entry, and the
   // snapshot is what still says what the run recorded about itself.
+  //
+  // 日本語
+  // 再起動後の再開では実行 ID があっても、レジストリに対応する項目はありません。
+  // スナップショットに、その実行が自身について記録した情報が残ります。
   it('reads one run back by id, its source reference included', async () => {
     await write({
       runId: 'wf_one',
@@ -367,6 +377,13 @@ describe('writeWorkflowSnapshot + listWorkflowSnapshots', () => {
   // snapshot from before args were kept looks the same and must be refused.
   // The daemon refuses a restart on this answer and the task projection
   // reports it, so the two must never disagree about one snapshot.
+  //
+  // 日本語
+  // 再試行は実行の引数のハッシュをジャーナルのキーに使います。
+  // 引数がなかった場合は、フィールドがないだけでは区別できないため、引数なしと明示的に記録する必要があります。
+  // 引数を保存する前のスナップショットも同じ形に見えるため、その場合は再試行を拒否します。
+  // デーモンはこの結果を基に再開を拒否し、タスクの表示もその結果を示します。
+  // 同じスナップショットに対する判断は、二つの経路で一致する必要があります。
   it.each([
     [
       'args it kept',
@@ -405,12 +422,19 @@ describe('writeWorkflowSnapshot + listWorkflowSnapshots', () => {
 
   // What a snapshot holds is started as a run, not only displayed, so the
   // reader makes the two checks the checkpoint reader makes.
+  //
+  // 日本語
+  // スナップショットの内容は表示するだけでなく、その内容を使って実行を開始することがあります。
+  // そのため、読み取り側でチェックポイントと同じ二つの検査を行います。
   it('reads nothing through a symlink, or from a file that names another run', async () => {
     await write({ runId: 'wf_real' });
     const real = snapshotPath('wf_real');
 
     // The shape that matters: the link points outside the runs directory at
     // a file that does name this run, so only refusing the link refuses it.
+    //
+    // 日本語
+    // 実行 ID が一致しても、安全でないリンクは読み取り時に拒否します。
     const outside = path.join(
       await fs.mkdtemp(path.join(os.tmpdir(), 'wf-outside-')),
       'planted.json',
@@ -424,11 +448,17 @@ describe('writeWorkflowSnapshot + listWorkflowSnapshots', () => {
     await fs.symlink(outside, planted);
     await expect(read('wf_planted')).resolves.toBeUndefined();
     // Reading it directly is what the link would have delivered.
+    //
+    // 日本語
+    // 比較用として、同じファイルを直接読み込んだ場合の結果を確かめます。
     expect(JSON.parse(await fs.readFile(planted, 'utf8')).runId).toBe(
       'wf_planted',
     );
 
     // A file placed under one id that claims to be another run.
+    //
+    // 日本語
+    // ある実行 ID の場所に、別の実行であることを示すファイルを置きます。
     await fs.writeFile(
       snapshotPath('wf_mismatch'),
       await fs.readFile(real, 'utf8'),
@@ -437,6 +467,9 @@ describe('writeWorkflowSnapshot + listWorkflowSnapshots', () => {
     await expect(read('wf_mismatch')).resolves.toBeUndefined();
 
     // The run's own snapshot still reads.
+    //
+    // 日本語
+    // 正しい場所にある実行自身のスナップショットは引き続き読み込めます。
     expect((await read('wf_real'))?.runId).toBe('wf_real');
   });
 
@@ -458,6 +491,11 @@ describe('writeWorkflowSnapshot + listWorkflowSnapshots', () => {
   // Snapshots written before resume respawns were counted have no field for
   // it. An old run's history is worth more than a uniform shape, so the
   // validator accepts its absence rather than discarding the run.
+  //
+  // 日本語
+  // 再開時に再起動したエージェントを数える前のスナップショットには、対応するフィールドがありません。
+  // 古い実行の履歴を保存するため、
+  // バリデーターはこのフィールドがない形式も受け入れます。
   it('loads a snapshot written before respawns were counted', async () => {
     await write({ runId: 'wf_prerespawn' });
     await editSnapshot('wf_prerespawn', (parsed) => {
@@ -474,6 +512,11 @@ describe('writeWorkflowSnapshot + listWorkflowSnapshots', () => {
   // The large-run flag is history worth keeping: a run's snapshot is what the
   // user reads after the fact to see why it was big. Older snapshots have no
   // flag and still load; a malformed one is not trusted.
+  //
+  // 日本語
+  // 大規模な実行を示す印も履歴に保存します。
+  // ユーザーは後からスナップショットを読んで、なぜ規模が大きかったのかを確認できます。
+  // 古いスナップショットは印がなくても読み込めますが、形式が不正な印は受け入れません。
   it('keeps the large-run flag, and loads snapshots without one', async () => {
     const sizeWarning = {
       axis: 'agents' as const,
@@ -583,12 +626,21 @@ describe('writeWorkflowSnapshot + listWorkflowSnapshots', () => {
     // the fs yields — a projection captured after the first await would
     // freeze the snapshot at an fs-timing-dependent point mid-drain
     // (agents_completed reading higher than the settlement value).
+    //
+    // 日本語
+    // R11-27。実行中だったエージェントは、ファイル操作の待機をまたいで現在の項目を更新します。
+    // 最初の await より後に項目をスナップショット化すると、
+    // どの時点の値が保存されるかがファイル操作のタイミングで決まり、
+    // agents_completed が完了時点の値より大きくなることがあります。
     const t = task({ runId: 'wf_freeze', agentsCompleted: 1 });
     const realMkdir = fs.mkdir.bind(fs);
     const mkdirSpy = vi
       .spyOn(fs, 'mkdir')
       .mockImplementation(async (...args: Parameters<typeof fs.mkdir>) => {
         // Simulate an in-flight dispatch draining across the yield.
+        //
+        // 日本語
+        // 待機中に、実行中だったエージェントが完了することを再現します。
         t.agentsCompleted += 1;
         return realMkdir(...args);
       });
@@ -600,6 +652,9 @@ describe('writeWorkflowSnapshot + listWorkflowSnapshots', () => {
     const snapshots = await list();
     expect(snapshots).toHaveLength(1);
     // The settlement value, not the post-await drained value.
+    //
+    // 日本語
+    // 待機後の全エージェントの完了値ではなく、ワークフロー自体の完了時の値です。
     expect(snapshots[0].agentsCompleted).toBe(1);
   });
 
@@ -607,6 +662,12 @@ describe('writeWorkflowSnapshot + listWorkflowSnapshots', () => {
   // write is long enough to be interrupted -- and a torn file fails
   // validation on read, dropping the run from the history it is there to
   // preserve.
+  //
+  // 日本語
+  // スナップショットは実行のスクリプトと最大 256 KiB の引数を持つため、
+  // 書き込み途中で中断することがあります。不完全なファイルは
+  // 読み込み時の検証に失敗し、保存するはずだった履歴から
+  // 実行が消えてしまいます。
   it('keeps the previous snapshot whole when the write cannot be committed', async () => {
     await write({ runId: 'wf_torn', agentsCompleted: 3 });
     const file = snapshotPath('wf_torn');
@@ -623,9 +684,16 @@ describe('writeWorkflowSnapshot + listWorkflowSnapshots', () => {
 
     // Not half of the new snapshot, and not the new one either: the run is
     // still in history, exactly as it was.
+    //
+    // 日本語
+    // 新しいスナップショットの一部も全体も残りません。
+    // 実行の履歴には、更新前と同じ内容が残ります。
     expect(await fs.readFile(file, 'utf8')).toBe(before);
     expect((await read('wf_torn'))?.agentsCompleted).toBe(3);
     // And the failure leaves nothing behind for the sweep to find.
+    //
+    // 日本語
+    // 失敗後に整理対象となる一時ファイルも残りません。
     expect(
       (await fs.readdir(runsDir())).filter((f) => f.endsWith('.tmp')),
     ).toEqual([]);
@@ -636,6 +704,10 @@ describe('writeWorkflowSnapshot + listWorkflowSnapshots', () => {
     const stat = await fs.stat(snapshotPath('wf_mode'));
     // Matches the run's journal, checkpoint and persisted script: it holds
     // the same script and args they do.
+    //
+    // 日本語
+    // 実行のジャーナル、チェックポイント、保存済みスクリプトとそろえ、
+    // 同じスクリプトと引数を保持します。
     if (process.platform !== 'win32') {
       expect(stat.mode & 0o777).toBe(0o600);
     }
@@ -645,6 +717,10 @@ describe('writeWorkflowSnapshot + listWorkflowSnapshots', () => {
     await write({ runId: 'wf_keep' });
     // Named exactly as an interrupted write would leave it, and young
     // enough that the sweep must leave it alone.
+    //
+    // 日本語
+    // 中断された書き込みで残る場合と同じ名前を付け、
+    // 作成時刻が新しいので整理で残します。
     const temp = path.join(runsDir(), 'wf_bee9.json.0123456789ab.tmp');
     await fs.writeFile(temp, 'half a snapshot', 'utf8');
 
@@ -671,8 +747,14 @@ describe('writeWorkflowSnapshot + listWorkflowSnapshots', () => {
 
     await expect(fs.access(stale)).rejects.toThrow();
     // A write in another process may still be holding this one.
+    //
+    // 日本語
+    // 別のプロセスが書き込みのために、まだこのファイルを使っている可能性があります。
     await expect(fs.access(inFlight)).resolves.toBeUndefined();
     // Only this module's own temp naming is swept, however old.
+    //
+    // 日本語
+    // 古さにかかわらず、整理で対象にするのはこのモジュール自身が使う一時ファイル名だけです。
     await expect(fs.access(notOurs)).resolves.toBeUndefined();
   });
 
@@ -755,6 +837,9 @@ describe('writeWorkflowSnapshot + listWorkflowSnapshots', () => {
     // Extensionless on purpose: for input '../CANARY' an unguarded recursive
     // rm targets <projectDir>/CANARY exactly, so bypassing the guard makes
     // the read-back below fail instead of only the boolean assertion.
+    //
+    // 日本語
+    // 真偽値だけでなく実際のファイルを読み戻し、削除してはいけない場所が残ることを確かめます。
     const canary = path.join(projectDir, 'CANARY');
     await fs.writeFile(canary, 'keep', 'utf8');
 
@@ -785,9 +870,15 @@ describe('writeWorkflowSnapshot + listWorkflowSnapshots', () => {
     for (let i = 0; i < total; i++) {
       const runId = `wf_${i}`;
       // Each run also has a sibling journal dir; prune must remove both.
+      //
+      // 日本語
+      // 実行ごとに隣接するジャーナル用ディレクトリもあり、整理では両方を削除する必要があります。
       await fs.mkdir(`${dir}/${runId}`, { recursive: true });
       await fs.writeFile(`${dir}/${runId}/journal.jsonl`, '{}\n', 'utf8');
       // Distinct runId per write; startTime ascending. Each write prunes.
+      //
+      // 日本語
+      // 書き込みごとに異なる runId を使い、startTime を昇順にします。毎回、書き込み時に整理します。
       await write({ runId, startTime: 1_000 + i });
     }
     const entries = await fs.readdir(dir);
@@ -795,12 +886,20 @@ describe('writeWorkflowSnapshot + listWorkflowSnapshots', () => {
     const journalDirs = entries.filter((f) => /^wf_\d+$/.test(f));
     expect(files.length).toBe(MAX_RETAINED_SNAPSHOTS);
     // The pruned runs' journal directories are gone too (no orphan leak).
+    //
+    // 日本語
+    // 整理した実行のジャーナル用ディレクトリも削除し、対応する実行のないファイルを残しません。
     expect(journalDirs.length).toBe(MAX_RETAINED_SNAPSHOTS);
   });
 
   // An inline run leaves a third artifact — its persisted source. Retiring
   // the snapshot and the journal while the script stays would let those
   // accumulate for runs nothing can name any more.
+  //
+  // 日本語
+  // インラインの実行は三つ目の成果物として、保存したソースを残します。
+  // スナップショットとジャーナルを整理した後もスクリプトを残すと、
+  // もう参照できない実行のファイルがたまります。
   it('prunes the persisted inline script alongside the snapshot', async () => {
     const inlineDir = path.dirname(
       config.storage.getInlineWorkflowScriptPath('wf_0'),
@@ -808,6 +907,10 @@ describe('writeWorkflowSnapshot + listWorkflowSnapshots', () => {
     await fs.mkdir(inlineDir, { recursive: true });
     // A file whose stem is not a well-formed run id must survive: prune only
     // removes what the `wf_<hex>` gate admits.
+    //
+    // 日本語
+    // 拡張子を除いたファイル名が正しい実行 ID でなければ残します。
+    // 整理で削除できるのは wf_<hex> の規則に合う実行のファイルだけです。
     const stranger = path.join(inlineDir, 'notarun.js');
     await fs.writeFile(stranger, 'keep', 'utf8');
 
@@ -827,6 +930,9 @@ describe('writeWorkflowSnapshot + listWorkflowSnapshots', () => {
     );
     expect(scripts.length).toBe(MAX_RETAINED_SNAPSHOTS);
     // The oldest two runs lost their scripts with their snapshots.
+    //
+    // 日本語
+    // 最も古い二件の実行では、スナップショットとともにスクリプトも削除されました。
     expect(scripts).not.toContain('wf_0.js');
     expect(scripts).not.toContain('wf_1.js');
     await expect(fs.readFile(stranger, 'utf8')).resolves.toBe('keep');
@@ -882,18 +988,31 @@ describe('writeWorkflowSnapshot + listWorkflowSnapshots', () => {
   // a recursive `fs.rm`. A crafted `.json` name must NOT let that delete
   // anything but a well-formed `wf_<hex>` run dir — a file named `...json`
   // yields `runId = ".."` (parent dir), `notarun.json` yields a sibling dir.
+  //
+  // 日本語
+  // セキュリティの検証です。整理時は、削除対象が有効な実行に属することを確認します。
+  // 削除できる対象は、wf_<hex> の規則に合う実行ディレクトリに限ります。
   it('does not recursively delete via a crafted snapshot filename (path traversal)', async () => {
     const dir = runsDir();
     await fs.mkdir(dir, { recursive: true });
 
     // Canary in the runs dir's PARENT — a `..` traversal would delete it.
+    //
+    // 日本語
+    // 実行ディレクトリの親に、意図しない削除を検出するためのファイルを置きます。
     const canary = path.join(dir, '..', 'CANARY.txt');
     await fs.writeFile(canary, 'keep', 'utf8');
     // A non-run sibling dir INSIDE the runs dir — a `notarun.json` stem targets it.
+    //
+    // 日本語
+    // 実行ディレクトリ内にも、実行に属さず削除してはいけないディレクトリを用意します。
     await fs.mkdir(path.join(dir, 'notarun'), { recursive: true });
     await fs.writeFile(path.join(dir, 'notarun', 'keep.txt'), 'keep', 'utf8');
 
     // Fill to the cap with legit run snapshots (no prune yet at == cap).
+    //
+    // 日本語
+    // 正常な実行のスナップショットを保持上限まで作ります。上限と同数ではまだ整理しません。
     await writeCapOfRuns('', 10_000);
     // Plant two malicious snapshot files as the OLDEST (pruned first):
     //   `...json`      → stem `..`      → would rm the parent (project root)
@@ -901,12 +1020,18 @@ describe('writeWorkflowSnapshot + listWorkflowSnapshots', () => {
     for (const name of ['...json', 'notarun.json']) {
       const p = path.join(dir, name);
       await fs.writeFile(p, '{}', 'utf8');
-      await fs.utimes(p, new Date(0), new Date(0)); // oldest → selected to prune
+      await fs.utimes(p, new Date(0), new Date(0)); // oldest → selected to prune（最も古いものを整理対象にします。）
     }
     // One more legit write tips the count over the cap and triggers prune.
+    //
+    // 日本語
+    // 正常なスナップショットをもう一つ書くと、件数が上限を超えて整理を実行します。
     await write({ runId: 'wf_ff', startTime: 99_999 });
 
     // The guard spared both the parent canary and the non-run sibling dir.
+    //
+    // 日本語
+    // 削除対象の判定により、親の検出用ファイルと、実行に属さない隣接ディレクトリは両方残りました。
     await expect(fs.access(canary)).resolves.toBeUndefined();
     await expect(
       fs.access(path.join(dir, 'notarun', 'keep.txt')),
@@ -919,6 +1044,14 @@ describe('writeWorkflowSnapshot + listWorkflowSnapshots', () => {
   // history; counting it here pushes the project over the cap and evicts a
   // real run in its place. Oldest-mtime-first means the newest malformed file
   // survives while a legitimate snapshot is silently lost.
+  //
+  // 日本語
+  // スナップショットではない .json ファイルは、保持上限の件数に含めてはいけません。
+  // listWorkflowSnapshots は .json を抽出し、isWorkflowSnapshot が拒否したものを飛ばします。
+  // 該当するファイルはユーザーの履歴に表示されません。
+  // 整理の件数に含めると、プロジェクトが上限を超え、代わりに正常な実行を削除してしまいます。
+  // 更新時刻が古い順に消すため、最新の不正なファイルが残り、
+  // 正常なスナップショットの方が通知なしに失われます。
   it('does not count a malformed .json toward the retention cap', async () => {
     const dir = runsDir();
     const t0 = 1_000_000;
@@ -928,11 +1061,19 @@ describe('writeWorkflowSnapshot + listWorkflowSnapshots', () => {
       runIds.push(runId);
       await write({ runId, startTime: t0 + i });
       // Distinct, ascending mtimes so the eviction victim is deterministic.
+      //
+      // 日本語
+      // 更新時刻を個別の昇順の値にし、どの項目を削除するかを決められるようにします。
       await fs.utimes(snapshotPath(runId), new Date(t0 + i), new Date(t0 + i));
     }
     // Newest file in the directory, and not a snapshot. The name deliberately
     // does not match SNAPSHOT_TEMP_FILE, so the temp sweep cannot remove it
     // before prune runs and hide the behaviour under test.
+    //
+    // 日本語
+    // このディレクトリで最新のファイルですが、スナップショットではありません。
+    // 名前を SNAPSHOT_TEMP_FILE の規則から外し、一時ファイルの整理が先にこれを削除して
+    // テスト対象の挙動を見えなくすることを防ぎます。
     const malformed = path.join(dir, 'notarun.json');
     await fs.writeFile(malformed, '{ not json', 'utf8');
     const newest = new Date(t0 + 9_000);
@@ -941,6 +1082,11 @@ describe('writeWorkflowSnapshot + listWorkflowSnapshots', () => {
     // Rewriting an existing runId triggers prune without adding a file: 30
     // well-formed snapshots plus 1 malformed one is 31 `.json` on disk, but
     // only 30 of them are snapshots, so the cap is reached and not exceeded.
+    //
+    // 日本語
+    // 既存の runId を書き換えて整理を起動します。ファイルは増えません。
+    // 正常なスナップショット 30 件と不正なファイル 1 件で、ディスクには .json が 31 件あります。
+    // スナップショットは 30 件だけなので、上限と同数で、超過はしていません。
     const last = runIds[runIds.length - 1];
     await write({ runId: last, startTime: t0 + 99_000 });
 
@@ -949,14 +1095,25 @@ describe('writeWorkflowSnapshot + listWorkflowSnapshots', () => {
       MAX_RETAINED_SNAPSHOTS,
     );
     // The oldest legitimate run survived — it was the pre-fix victim.
+    //
+    // 日本語
+    // 最も古い正常な実行が残りました。修正前はこれが削除されていました。
     await expect(fs.access(snapshotPath(runIds[0]))).resolves.toBeUndefined();
     // Prune only excludes the malformed file from the count; it does not
     // delete `.json` files this module never wrote.
+    //
+    // 日本語
+    // 整理では、不正なファイルを件数から除くだけです。
+    // このモジュールが作成していない .json ファイルは削除しません。
     await expect(fs.readFile(malformed, 'utf8')).resolves.toBe('{ not json');
   });
 
   // The cap fix must not disable pruning itself: 31 well-formed snapshots
   // still evict exactly the oldest one.
+  //
+  // 日本語
+  // 上限の数え方を直しても、整理自体は動く必要があります。
+  // 正常なスナップショットが 31 件なら、最も古い一件だけを引き続き削除します。
   it('still evicts the oldest of 31 well-formed snapshots', async () => {
     const t0 = 2_000_000;
     const runIds: string[] = [];
@@ -972,6 +1129,9 @@ describe('writeWorkflowSnapshot + listWorkflowSnapshots', () => {
     );
     expect(files).toHaveLength(MAX_RETAINED_SNAPSHOTS);
     // Exactly one victim, and it is the oldest run.
+    //
+    // 日本語
+    // 削除したのは一件だけで、最も古い実行です。
     await expect(fs.access(snapshotPath(runIds[0]))).rejects.toThrow();
     await expect(fs.access(snapshotPath(runIds[1]))).resolves.toBeUndefined();
   });

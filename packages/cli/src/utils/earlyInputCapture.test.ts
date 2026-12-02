@@ -24,10 +24,16 @@ describe('earlyInputCapture', () => {
     resetCaptureState();
 
     // Save original stdin
+    //
+    // 日本語
+    // 元の stdin を保存する。
     originalStdin = process.stdin;
     originalIsTTY = process.stdin.isTTY ?? false;
 
     // Create mock stdin
+    //
+    // 日本語
+    // stdin のモックを作る。
     mockStdin = new PassThrough();
     Object.defineProperty(process, 'stdin', {
       value: mockStdin,
@@ -47,6 +53,9 @@ describe('earlyInputCapture', () => {
     resetCaptureState();
 
     // Restore original stdin
+    //
+    // 日本語
+    // 元の stdin に戻す。
     Object.defineProperty(process, 'stdin', {
       value: originalStdin,
       writable: true,
@@ -93,7 +102,7 @@ describe('earlyInputCapture', () => {
 
     it('should not start capture twice', () => {
       startEarlyInputCapture();
-      startEarlyInputCapture(); // Second call should be ignored
+      startEarlyInputCapture(); // Second call should be ignored（2 回目の呼び出しは無視される。）
 
       mockStdin.write(Buffer.from('a'));
       stopEarlyInputCapture();
@@ -110,6 +119,9 @@ describe('earlyInputCapture', () => {
       expect(input.toString()).toBe('hello');
 
       // Further writes should not be captured
+      //
+      // 日本語
+      // 以降の書き込みは取り込まれない。
       mockStdin.write(Buffer.from('world'));
       expect(hasCapturedInput()).toBe(false);
     });
@@ -119,6 +131,9 @@ describe('earlyInputCapture', () => {
     it('should filter DEC private mode responses (ESC [ ?)', () => {
       startEarlyInputCapture();
       // DEC private mode response: ESC [ ? 1 0 0 4 h
+      //
+      // 日本語
+      // DEC プライベートモード応答（ESC [ ? 1 0 0 4 h）
       mockStdin.write(Buffer.from('\x1b[?1004h'));
       stopEarlyInputCapture();
 
@@ -129,6 +144,9 @@ describe('earlyInputCapture', () => {
     it('should filter DA2 responses (ESC [ >)', () => {
       startEarlyInputCapture();
       // DA2 response: ESC [ > 0 ; 9 5 ; 0 c
+      //
+      // 日本語
+      // DA2 応答（ESC [ > 0 ; 9 5 ; 0 c）
       mockStdin.write(Buffer.from('\x1b[>0;95;0c'));
       stopEarlyInputCapture();
 
@@ -139,6 +157,9 @@ describe('earlyInputCapture', () => {
     it('should filter SGR mouse button press (ESC [ < ... M)', () => {
       startEarlyInputCapture();
       // SGR mouse button press: ESC [ < 65 ; 68 ; 23 M
+      //
+      // 日本語
+      // SGR マウスボタン押下（ESC [ < 65 ; 68 ; 23 M）
       mockStdin.write(Buffer.from('\x1b[<65;68;23M'));
       stopEarlyInputCapture();
 
@@ -149,6 +170,9 @@ describe('earlyInputCapture', () => {
     it('should filter SGR mouse button release (ESC [ < ... m)', () => {
       startEarlyInputCapture();
       // SGR mouse button release: ESC [ < 65 ; 68 ; 23 m
+      //
+      // 日本語
+      // SGR マウスボタン解放（ESC [ < 65 ; 68 ; 23 m）
       mockStdin.write(Buffer.from('\x1b[<65;68;23m'));
       stopEarlyInputCapture();
 
@@ -159,6 +183,9 @@ describe('earlyInputCapture', () => {
     it('should filter SGR mouse move events', () => {
       startEarlyInputCapture();
       // Multiple SGR mouse move events
+      //
+      // 日本語
+      // 複数の SGR マウス移動イベント。
       mockStdin.write(
         Buffer.from('\x1b[<32;10;5M\x1b[<32;11;5M\x1b[<32;12;5M'),
       );
@@ -200,6 +227,9 @@ describe('earlyInputCapture', () => {
     it('should filter OSC sequences (ESC ])', () => {
       startEarlyInputCapture();
       // OSC sequence: ESC ] 0 ; title BEL
+      //
+      // 日本語
+      // OSC シーケンス（ESC ] 0 ; title BEL）
       mockStdin.write(Buffer.from('\x1b]0;window title\x07'));
       stopEarlyInputCapture();
 
@@ -210,6 +240,9 @@ describe('earlyInputCapture', () => {
     it('should filter DCS sequences (ESC P)', () => {
       startEarlyInputCapture();
       // DCS sequence: ESC P ... ST
+      //
+      // 日本語
+      // DCS シーケンス（ESC P ... ST）
       mockStdin.write(Buffer.from('\x1bP$data\x1b\\'));
       stopEarlyInputCapture();
 
@@ -220,6 +253,9 @@ describe('earlyInputCapture', () => {
     it('should keep user input mixed with terminal responses', () => {
       startEarlyInputCapture();
       // Mix of user input and terminal response
+      //
+      // 日本語
+      // ユーザー入力と端末応答が混ざっている。
       mockStdin.write(Buffer.from('a\x1b[?1004hb\x1b]0;title\x07c'));
       stopEarlyInputCapture();
 
@@ -230,11 +266,17 @@ describe('earlyInputCapture', () => {
     it('should keep arrow key sequences (user input)', () => {
       startEarlyInputCapture();
       // Arrow up: ESC [ A (this is a user input, not terminal response)
+      //
+      // 日本語
+      // 上矢印は ESC [ A。端末応答ではなくユーザー入力。
       mockStdin.write(Buffer.from('\x1b[A'));
       stopEarlyInputCapture();
 
       const input = getAndClearCapturedInput();
       // Arrow key sequence should be kept (it's user input)
+      //
+      // 日本語
+      // 矢印キーのシーケンスはユーザー入力なので保持する。
       expect(input.toString()).toBe('\x1b[A');
     });
 
@@ -398,12 +440,18 @@ describe('earlyInputCapture', () => {
       startEarlyInputCapture();
 
       // Write more than 64KB
+      //
+      // 日本語
+      // 64 KB を超えるデータを書き込む。
       const largeData = Buffer.alloc(100 * 1024, 'a');
       mockStdin.write(largeData);
       stopEarlyInputCapture();
 
       const input = getAndClearCapturedInput();
       // Should be truncated to 64KB
+      //
+      // 日本語
+      // 64 KB に切り詰められる。
       expect(input.length).toBeLessThanOrEqual(64 * 1024);
     });
   });

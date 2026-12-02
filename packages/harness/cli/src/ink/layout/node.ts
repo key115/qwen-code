@@ -10,6 +10,7 @@
 
 // --
 // Adapter interface for the layout engine (Yoga)
+// レイアウトエンジン Yoga 用のアダプターのインターフェース。
 
 export const LayoutEdge = {
   All: 'all',
@@ -102,18 +103,21 @@ export type LayoutMeasureMode =
 
 export type LayoutNode = {
   // Tree
+  // ツリー
   insertChild(child: LayoutNode, index: number): void;
   removeChild(child: LayoutNode): void;
   getChildCount(): number;
   getParent(): LayoutNode | null;
 
   // Layout computation
+  // レイアウト計算
   calculateLayout(width?: number, height?: number): void;
   setMeasureFunc(fn: LayoutMeasureFunc): void;
   unsetMeasureFunc(): void;
   markDirty(): void;
 
   // Layout reading (post-layout)
+  // レイアウト計算後に結果を読み取る処理。
   getComputedLeft(): number;
   getComputedTop(): number;
   getComputedWidth(): number;
@@ -122,6 +126,7 @@ export type LayoutNode = {
   getComputedPadding(edge: LayoutEdge): number;
 
   // Style setters
+  // スタイルの設定メソッド。
   setWidth(value: number): void;
   setWidthPercent(value: number): void;
   setWidthAuto(): void;
@@ -157,6 +162,7 @@ export type LayoutNode = {
   setGap(gutter: LayoutGutter, value: number): void;
 
   // Lifecycle
+  // ライフサイクル
   free(): void;
   freeRecursive(): void;
 };

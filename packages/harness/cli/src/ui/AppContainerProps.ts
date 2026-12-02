@@ -23,6 +23,7 @@ import type { SessionUiBinding } from './session/prepareSessionUi.js';
 export interface AppContainerProps {
   config: Config;
   /** Product session gate mounted above every other control. */
+  // 他のすべての操作部品より上にマウントする、製品側のセッション開始条件の確認画面。
   SessionGate?: SessionGate;
   startupWarnings?: StartupWarning[];
   version: string;

@@ -5,6 +5,11 @@
  */
 
 /**
+ *
+ * 日本語
+ * エージェントが @ でメンションされたときに受け取る内容です。
+ * エージェントは自身のネイティブセッションを維持するため、チャットセッションで前回の読み取り以降に交わされた内容だけがあれば十分です。読み取りカーソルであるチャット記録の UUID より後の差分を使います。設計の §9.1 を参照してください。この処理は副作用を持たず、呼び出し元が記録の読み込みと戻り値のカーソルの保存を行います。
+ * ユーザーの発言、メインのアシスタントの応答、ほかのエージェントのメッセージ、ユーザーまたはエージェントが session_send で送ったメンションを含めます。ツール呼び出しと結果、思考、システム記録、サブエージェントの分岐は除きます。対象エージェント自身の発言はネイティブセッションにあるため差分には含めません。使用可能なカーソルがない新規セッションでは以前の発言を知らないため、そのエージェント自身の発言として明示して含めます。
  * @fileoverview What an agent is handed when it is @-mentioned.
  *
  * An agent keeps its own native session, so it only needs what was said in
@@ -30,6 +35,9 @@ import {
  * The fields of a chat record this module reads. `ChatRecord` from
  * `services/chatRecordingService.ts` satisfies it structurally; the narrow
  * shape keeps this module (and its tests) free of the recording service.
+ *
+ * 日本語
+ * このモジュールが読むチャット記録のフィールドです。services/chatRecordingService.ts の ChatRecord がこの構造を満たします。必要なフィールドに絞ることで、このモジュールとテストは会話記録サービスに依存しません。
  */
 export interface ConversationRecordLike {
   uuid: string;
@@ -37,7 +45,7 @@ export interface ConversationRecordLike {
   subtype?: string;
   provenance?: string;
   isSidechain?: boolean;
-  /** Set on background-subagent records (and on `agent_message` records). */
+  /** Set on background-subagent records (and on `agent_message` records). （バックグラウンドサブエージェントの記録と agent_message の記録に設定します。） */
   agentId?: string;
   message?: {
     parts?: ReadonlyArray<{ text?: string; thought?: boolean }>;
@@ -46,28 +54,31 @@ export interface ConversationRecordLike {
 }
 
 export interface AgentInputTrigger {
-  /** The agent being handed this input. */
+  /** The agent being handed this input. （この入力を受け取るエージェントです。） */
   agentId: string;
   agentName: string;
-  /** Chat record uuids that triggered this run (coalesced), oldest first. */
+  /** Chat record uuids that triggered this run (coalesced), oldest first. （この実行の起点になったチャット記録の UUID を古い順に並べます。複数の起点を一つの実行にまとめる場合があります。） */
   recordIds: readonly string[];
 }
 
 export interface BuildAgentInputOptions {
   records: readonly ConversationRecordLike[];
-  /** The agent's read cursor; undefined when it has never read this session. */
+  /** The agent's read cursor; undefined when it has never read this session. （エージェントの読み取りカーソルです。このセッションを読んだことがなければ undefined です。） */
   readThroughRecordId?: string;
   trigger: AgentInputTrigger;
-  /** Total characters for the whole prompt, header included. */
+  /** Total characters for the whole prompt, header included. （ヘッダーも含めた、プロンプト全体の文字数の上限です。） */
   budgetChars: number;
-  /** Messages to fall back to when the cursor record is gone. Default 20. */
+  /** Messages to fall back to when the cursor record is gone. Default 20. （カーソルが指す記録が見つからない場合に使うメッセージの件数です。既定は 20 件です。） */
   fallbackMessageCount?: number;
-  /** How the session's own assistant is labelled. Default "Qwen". */
+  /** How the session's own assistant is labelled. Default "Qwen". （セッション自身のアシスタントの表示名です。既定は "Qwen" です。） */
   mainAssistantName?: string;
   /**
    * Posts accepted but not yet in `records`: the ACP child defers an
    * external record while a main-model turn runs. Appended after the delta,
    * newest last; `id` is the trigger id the caller used for it.
+   *
+   * 日本語
+   * 受理済みで records にはまだ入っていない投稿です。メインのモデルのターンが動作中なら、ACP の子プロセスが外部記録を保留します。差分の後ろに、新しい投稿が最後になる順で付け足します。id は呼び出し元がその投稿に使用した起動理由の ID です。
    */
   pendingMessages?: ReadonlyArray<{
     id: string;
@@ -78,11 +89,14 @@ export interface BuildAgentInputOptions {
    * Set when the agent runs as a squad leader: a squad briefing (roster and
    * protocol) is put before the header. It is never cut for budget; the
    * conversation is.
+   *
+   * 日本語
+   * エージェントがチームリーダーとして動く場合に設定します。名簿と運用手順からなるチームの説明をヘッダーの前に置きます。文字数の上限では、会話だけを短縮し、この説明は維持します。
    */
   squad?: SquadBriefing;
 }
 
-/** What a squad leader is told about its squad (session-multi-agent design §11.3). */
+/** What a squad leader is told about its squad (session-multi-agent design §11.3). （チームリーダーへ伝えるチームの情報です。セッションで協働するマルチエージェントの設計 §11.3 を参照してください。） */
 export interface SquadBriefing {
   name: string;
   instructions?: string;
@@ -90,9 +104,9 @@ export interface SquadBriefing {
     name: string;
     role?: string;
     description?: string;
-    /** Program label, e.g. "Claude Code". */
+    /** Program label, e.g. "Claude Code". （"Claude Code" など、プログラムの表示名です。） */
     program?: string;
-    /** Where it runs, e.g. "this computer" or a runtime name. */
+    /** Where it runs, e.g. "this computer" or a runtime name. （"this computer" やランタイム名など、プログラムの実行場所です。） */
     runtime?: string;
   }>;
 }
@@ -102,17 +116,23 @@ export interface AgentInput {
   /**
    * The newest record uuid in `records` (the new read cursor). Falls back to
    * the previous cursor when there are no records.
+   *
+   * 日本語
+   * records の中で最新の記録の UUID です。新しい読み取りカーソルになります。記録がなければ以前のカーソルを使います。
    */
   lastRecordId?: string;
-  /** Messages in the delta that did not fit the budget. */
+  /** Messages in the delta that did not fit the budget. （差分のうち、文字数の上限に収まらなかったメッセージです。） */
   omittedCount: number;
-  /** True when the cursor record was not found (rewind, branch, deletion). */
+  /** True when the cursor record was not found (rewind, branch, deletion). （巻き戻し、分岐、削除などによってカーソルの記録が見つからない場合は true です。） */
   cursorLost: boolean;
 }
 
 export const EARLIER_MESSAGES_OMITTED_MARKER = '[earlier messages omitted]';
 // TODO(multi-agent): model-facing text — needs eval before release
-/** The speaker label of the agent's own earlier messages in a rebuild. */
+//
+// 日本語
+// マルチエージェントのモデル向けテキストです。リリース前に評価が必要です。
+/** The speaker label of the agent's own earlier messages in a rebuild. （会話を再構築する際の、エージェント自身の以前のメッセージの話者名です。） */
 export const OWN_EARLIER_MESSAGE_SPEAKER = 'You (earlier)';
 const DEFAULT_FALLBACK_MESSAGE_COUNT = 20;
 const TRUNCATED_MARKER = '\n[… message truncated …]\n';
@@ -150,12 +170,12 @@ function partsText(record: ConversationRecordLike): string {
     .join('');
 }
 
-/** One chat record as a labelled message, or undefined when it is not one. */
+/** One chat record as a labelled message, or undefined when it is not one. （一件のチャット記録を話者名付きのメッセージにします。メッセージに該当しなければ undefined を返します。） */
 function toMessage(
   record: ConversationRecordLike,
   agentId: string,
   assistantName: string,
-  /** Keep this agent's own messages (labelled as its own) when true. */
+  /** Keep this agent's own messages (labelled as its own) when true. （true の場合は、このエージェント自身の発言も本人の発言と分かる形で保持します。） */
   includeOwn: boolean,
 ): ConversationMessage | undefined {
   if (record.isSidechain) return undefined;
@@ -199,6 +219,9 @@ function toMessage(
       return undefined;
     }
     // A background subagent's input, not the person's.
+    //
+    // 日本語
+    // ユーザーの発言ではなく、バックグラウンドサブエージェントへの入力です。
     if (record.agentId !== undefined) return undefined;
     if (record.provenance !== undefined && record.provenance !== 'real_user') {
       return undefined;
@@ -206,6 +229,10 @@ function toMessage(
     speaker = 'User';
     // The recorded projection is what the person typed; the model-bound
     // parts may carry expanded @file contents and hook context.
+    //
+    // 日本語
+    // 記録に整形したテキストは、ユーザーが入力した内容です。
+    // モデルへ渡す各要素には、展開した @file の内容やフックのコンテキストが含まれる場合があります。
     text =
       typeof payload?.['displayText'] === 'string'
         ? payload['displayText']
@@ -232,7 +259,7 @@ function escapeAttribute(value: string): string {
     .replace(/[\r\n]+/g, ' ');
 }
 
-/** Keeps message bodies from opening or closing the wrapper tags. */
+/** Keeps message bodies from opening or closing the wrapper tags. （メッセージ本文をエスケープし、外側のタグを開いたり閉じたりしないようにします。） */
 function defangTags(text: string): string {
   return text.replace(
     /<(\/?)(message|conversation|squad_briefing)\b/gi,
@@ -259,6 +286,9 @@ function renderMessage(
 }
 
 // TODO(multi-agent): model-facing text — needs eval before release
+//
+// 日本語
+// マルチエージェントのモデル向けテキストです。リリース前に評価が必要です。
 function renderHeader(
   agentName: string,
   assistantName: string,
@@ -284,18 +314,24 @@ function renderHeader(
   return lines.join('\n');
 }
 
-/** Flattens a roster field to one line. */
+/** Flattens a roster field to one line. （名簿のフィールドを一行に整形します。） */
 function oneLine(value: string): string {
   return value.replace(/\s+/g, ' ').trim();
 }
 
 // TODO(multi-agent): model-facing text — needs eval before release
+//
+// 日本語
+// マルチエージェントのモデル向けテキストです。リリース前に評価が必要です。
 /**
  * The squad leader protocol, adapted from Multica's squad operating protocol
  * (server/internal/handler/squad_briefing.go) to @-mentions in a chat
  * session: coordinate rather than do the work, delegate tersely, stop after
  * dispatching, re-evaluate on each wake, and stay silent when nothing is
  * needed (an empty reply is recorded as "no action").
+ *
+ * 日本語
+ * チームリーダーの運用手順です。Multica のチーム運用手順（server/internal/handler/squad_briefing.go）を、チャットセッション内の @ メンション向けに調整しています。自身は調整を担当し、作業は手短に委任した後で停止し、再び起動するたびに状況を判断します。必要な作業がなければ何も返さず、記録上は「対応なし」になります。
  */
 export function renderSquadBriefing(
   squad: SquadBriefing,
@@ -349,6 +385,9 @@ export function renderSquadBriefing(
  * Builds the user turn for one agent run: a short instruction header and the
  * conversation delta, cut to `budgetChars` by dropping the oldest messages
  * (and, for a single oversized message, its middle).
+ *
+ * 日本語
+ * 一回のエージェント実行に渡すユーザーターンを作ります。短い指示のヘッダーと会話の差分を組み合わせます。budgetChars に収まるよう古いメッセージから外し、一件だけで大きすぎるメッセージは中央を省きます。
  */
 export function buildAgentInput(options: BuildAgentInputOptions): AgentInput {
   const {
@@ -370,6 +409,11 @@ export function buildAgentInput(options: BuildAgentInputOptions): AgentInput {
   // Without a usable cursor this is a rebuild for a native session that may
   // never have seen the agent's own replies (first turn, a fresh session after
   // a refused resume, a move to another runtime or program, a lost cursor).
+  //
+  // 日本語
+  // 使えるカーソルがない場合は、エージェント自身の以前の応答を知らない可能性がある
+  // ネイティブセッションに対し、会話を再構築します。
+  // 初回のターン、再開拒否後の新規セッション、別のランタイムやプログラムへの移動、カーソルの消失が該当します。
   const includeOwn = cursorIndex === -1;
 
   let messages = records
@@ -381,6 +425,11 @@ export function buildAgentInput(options: BuildAgentInputOptions): AgentInput {
   // Not found means the anchor was rewound away or the session branched. The
   // whole transcript would replay context the agent already has, so take
   // only the recent tail.
+  //
+  // 日本語
+  // カーソルが見つからなければ、基準の記録まで巻き戻したか、セッションが分岐しています。
+  // 会話記録の全体を使うと、エージェントがすでに持つ文脈まで再生するので、
+  // 末尾の最近の範囲だけを使います。
   if (cursorLost) {
     messages = messages.slice(-Math.max(1, fallbackMessageCount));
   }
@@ -423,6 +472,9 @@ export function buildAgentInput(options: BuildAgentInputOptions): AgentInput {
     }
     if (kept.length === 0) {
       // The newest message alone is over budget: keep its head and tail.
+      //
+      // 日本語
+      // 最新のメッセージだけで上限を超える場合は、その先頭と末尾を残します。
       const message = messages[index]!;
       const shell = renderMessage(
         message,

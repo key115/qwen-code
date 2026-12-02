@@ -84,7 +84,7 @@ public class QwenHostedHarnessConnector implements HarnessConnector {
     private ManagedExtensionRecordStore extensions;
     private final WriterCredentialPolicy credentials;
     private final SshWorkspaceStore ssh;
-    /** #13753 I2: this control plane serves child Workspaces (startup checks the shape). */
+    /** #13753 I2: this control plane serves child Workspaces (startup checks the shape). （#13753 I2：このコントロールプレーンは子 Workspace に対応する。必要な構成は起動時に検証する。） */
     private final boolean childWorkspaces;
     private final boolean childSnapshots;
     private volatile HostedHarnessClient client;
@@ -161,11 +161,18 @@ public class QwenHostedHarnessConnector implements HarnessConnector {
     private final ReentrantLock clientLock = new ReentrantLock();
     // Sessions whose takeover load reported parked Runtime work that no
     // continue/cancel has been admitted for yet.
+    //
+    // 日本語
+    // 引き継ぎの読み込みで保留中の Runtime 作業が報告され、
+    // その続行またはキャンセルがまだ受理されていない Session。
     private final Set<AttachmentKey> pendingRecovery =
             ConcurrentHashMap.newKeySet();
     private final Map<AttachmentKey, HarnessSessionRef> attachments =
             new ConcurrentHashMap<>();
     // A management-only ref carries no takeover proof for ordinary recovery or cancellation.
+    //
+    // 日本語
+    // 管理専用の参照は通常の復旧やキャンセルに必要な引き継ぎの証拠を持たない。
     private final Map<AttachmentKey, HarnessSessionRef> mcpManagementAttachments =
             new ConcurrentHashMap<>();
     // Serialize attachment opens for a Session. computeIfAbsent
@@ -173,6 +180,13 @@ public class QwenHostedHarnessConnector implements HarnessConnector {
     // pins the caller virtual thread to its carrier on JDK 21. Entries are
     // reference-counted and dropped when their last caller leaves, so the
     // map drains with each burst instead of growing with Session churn.
+    //
+    // 日本語
+    // 同じ Session への接続開始を直列化する。computeIfAbsent の
+    // 中で同期的な Harness 呼び出しを行うと、マップのバケットのモニターを保持したままとなり、
+    // JDK 21 では呼び出し元の仮想スレッドがキャリアに固定される。各エントリは
+    // 参照数を数えて最後の呼び出し元が離れた時点で除去し、Session の入れ替わりに
+    // 応じてマップが増え続けず、呼び出しが一段落するたびに解放されるようにする。
     private final Map<AttachmentKey, AttachmentLock> attachmentLocks =
             new ConcurrentHashMap<>();
 
@@ -200,6 +214,9 @@ public class QwenHostedHarnessConnector implements HarnessConnector {
     }
 
     // Called only while the attachment map owns this key's update.
+    //
+    // 日本語
+    // 接続マップがこのキーの更新権を保持している間だけ呼び出す。
     private void setRecoveryMarker(AttachmentKey key, HarnessSessionRef ref) {
         if (ref.getRuntimeRecovery() != null) {
             pendingRecovery.add(key);
@@ -233,6 +250,14 @@ public class QwenHostedHarnessConnector implements HarnessConnector {
     // and placement epoch, so find the keys holding that exact reference
     // and remove each under the same per-key identity rule as evictVanished:
     // a notice that arrives after a newer publication leaves it alone.
+    //
+    // 日本語
+    // SDK クライアントが、ハートビートの明確な 404 や世代変更の
+    // 確証に基づいて接続を自分で廃止する場合がある。通知に入るのは廃止済みの
+    // 参照だけで、キャッシュのキーはテナント、Session、
+    // 配置エポックの組み合わせである。そこでその参照を保持しているキーだけを探し、
+    // evictVanished と同じキー別の同一性チェックで削除する。
+    // 新しい参照の登録後に古い通知が届いても、新しい参照は残る。
     private void retireNotifiedAttachment(HarnessSessionRef ref) {
         attachments.forEach((key, held) -> {
             if (held == ref) {
@@ -264,6 +289,9 @@ public class QwenHostedHarnessConnector implements HarnessConnector {
         } catch (DaemonHttpException error) {
             if (evictVanished(tenantId, sessionId, ref, error)) {
                 // The coordinator must consume the recovery snapshot and bind its watermark.
+                //
+                // 日本語
+                // コーディネーターは復旧スナップショットを受け取り、その進捗位置を紐付ける必要がある。
                 throw new HarnessAttachmentLostFailure(HarnessSdkValues.runtime(error));
             }
             throw error;
@@ -275,7 +303,7 @@ public class QwenHostedHarnessConnector implements HarnessConnector {
         return withAttachment(tenantId, sessionId, false, resolve, verb);
     }
 
-    /** Only admission verbs whose coded 404 precedes side effects may use this retry. */
+    /** Only admission verbs whose coded 404 precedes side effects may use this retry. （この再試行を使えるのは、コード付きの 404 が副作用の発生前に返る受け付け操作だけである。） */
     private <T> T withAttachment(String tenantId, String sessionId, boolean actionResponse,
             Supplier<HarnessSessionRef> resolve, Function<HarnessSessionRef, T> verb) {
         PoolCall call = placementCall(tenantId, sessionId);
@@ -292,6 +320,9 @@ public class QwenHostedHarnessConnector implements HarnessConnector {
                     throw error;
                 }
                 // Retry outside this leaf so SQL placement and the PoolCall are selected again.
+                //
+                // 日本語
+                // SQL の配置と PoolCall を選び直せるよう、この末端処理の外で再試行する。
                 throw new HarnessAttachmentLostFailure(HarnessSdkValues.runtime(error));
             }
             return verb.apply(passiveAdmissionAttachment(tenantId, sessionId, actionResponse));
@@ -368,6 +399,12 @@ public class QwenHostedHarnessConnector implements HarnessConnector {
             // builder's rules: "localhost:4170" parses as an opaque URI and
             // the rest would only fail at the first RPC, so reject them
             // while the service is starting.
+            //
+            // 日本語
+            // 認証情報、クエリ、フラグメントの条件はクライアントビルダーと
+            // そろえる。「localhost:4170」は不透明な
+            // URI として解析できてしまい、ほかの不正な指定も最初の
+            // RPC まで失敗が表面化しないため、サービスの起動時に拒否する。
             throw new IllegalStateException("Enabled Hosted Harness requires"
                     + " an absolute http(s) base URL");
         }
@@ -375,6 +412,12 @@ public class QwenHostedHarnessConnector implements HarnessConnector {
         // here: the client builder rejects it, and failing lazily inside
         // client() would surface as an endless transient retry that logs
         // only the exception class.
+        //
+        // 日本語
+        // 読み込みタイムアウトは運用者が設定できるため、
+        // 不正な値はここで拒否する。クライアントビルダーはこの値を拒否するが、
+        // client() 内で遅延して失敗させると、
+        // 例外クラスしかログに残さない一時エラーとして再試行が延々と続いてしまう。
         Duration loadTimeout = this.properties.getLoadTimeout();
         if (loadTimeout == null || loadTimeout.isZero()
                 || loadTimeout.isNegative()) {
@@ -457,6 +500,10 @@ public class QwenHostedHarnessConnector implements HarnessConnector {
             }
             // D3: ordinary files joins the v2 profiles, keeping its availability
             // gate; external-files stays on the saved v1 path above.
+            //
+            // 日本語
+            // D3：通常のファイル機能を v2 プロファイルに加え、既存の利用条件は維持する。
+            // external-files は上記の保存済み v1 経路を使い続ける。
             if (WorkspaceToolProfiles.FILES.equals(profile) && !isWorkspaceFilesAvailable()) {
                 return false;
             }
@@ -519,6 +566,11 @@ public class QwenHostedHarnessConnector implements HarnessConnector {
             // A lost detach ACK can leave this reference cached after the
             // Harness sealed and removed it. Retry through a current-claim
             // cleanup load; absence never proves resource completion.
+            //
+            // 日本語
+            // 切り離しの ACK が失われると、Harness が封印して削除した後も
+            // この参照がキャッシュに残ることがある。現在の処理権で後始末用の読み込みを
+            // 行い再試行する。参照がないことだけでリソースの処理完了とは判断しない。
             if (operation.lifecycleProtocolVersion() == 2 && !"effects".equals(phase)
                     && error.getStatusCode() == 404) {
                 removeAttachment(key, ref);
@@ -649,6 +701,14 @@ public class QwenHostedHarnessConnector implements HarnessConnector {
             // recovery loads carry. Keyed on the code, not the status: a
             // bare 409 still means "the Harness already holds the Session"
             // for the attachment fallbacks.
+            //
+            // 日本語
+            // デーモンは保存済みの継続処理自身のプロファイルからこの拒否を決める。
+            // 上の機能チェックからはそのプロファイルが見えないので、
+            // open/load 経路でも復旧用の読み込みと同じエラーコードに
+            // よる変換が必要である。ステータスだけでは判定しない。コードなしの
+            // 409 は、接続のフォールバックにとって引き続き「Harness が
+            // すでに Session を保持している」という意味になる。
             throw recoveryDecline(error);
         } catch (HostedHarnessGenerationException error) {
             adoptGeneration(error);
@@ -659,6 +719,11 @@ public class QwenHostedHarnessConnector implements HarnessConnector {
     // The one translation of the daemon's terminal decline: a takeover
     // refusal that can never change under retry is terminal, not retriable.
     // Every other failure keeps its own classification.
+    //
+    // 日本語
+    // デーモンによる最終的な拒否を変換する箇所をここにまとめる。
+    // 再試行しても結果が変わらない引き継ぎ拒否は終端の失敗と
+    // して扱う。それ以外の失敗はそれぞれ元の分類を保つ。
     private static RuntimeException recoveryDecline(DaemonHttpException error) {
         if (error.getStatusCode() == 409
                 && HostedHarnessRecoveryDeclinedException.CODE.equals(
@@ -677,6 +742,13 @@ public class QwenHostedHarnessConnector implements HarnessConnector {
      * one of those spends a second admission on a wait the caller must see,
      * and behind {@code hosted_session_open_busy} it loads a Session whose
      * journal the refused create never wrote.
+     *
+     * 日本語
+     * 作成時の 409 が、受動的な再取得で対応できる「Session がすでに存在する」という意味かを判定する。
+     * HTTP ステータスだけでなくエラーコードを見る。同じ 409 には休止の受け付け終了、コールドオープン枠の満杯、
+     * インスタンスの静止処理、停止処理の停滞も含まれる。これらの後に読み込みを重ねると、呼び出し側に
+     * 知らせるべき待機のために再度受け付けを消費する。{@code hosted_session_open_busy} の後では、
+     * 拒否された作成がジャーナルを一度も書いていない Session を読み込んでしまう。
      */
     private static boolean alreadyHeld(DaemonHttpException error) {
         if (error.getStatusCode() != 409) {
@@ -701,7 +773,7 @@ public class QwenHostedHarnessConnector implements HarnessConnector {
                         passiveManagedRuntimeRecovery, actionResponse, mcpManagementOnly));
     }
 
-    /** The body {@link #recoverForWake} would post, for a work-pull claimer to run instead. */
+    /** The body {@link #recoverForWake} would post, for a work-pull claimer to run instead. （{@link #recoverForWake} が POST する本文。プルで処理権を取得した側が代わりに実行できるようにする。） */
     Map<String, Object> passiveWakeLoad(String tenantId, String sessionId) {
         requireReadyForNewWork(tenantId, sessionId, false);
         SessionRecord session = requireAttachable(tenantId, sessionId, true, true, false);
@@ -854,6 +926,10 @@ public class QwenHostedHarnessConnector implements HarnessConnector {
         try {
             // D5′: a pooled worker that advertises the feature admits children
             // too; the capability negotiation, not the deployment shape, gates.
+            //
+            // 日本語
+            // D5′：プール内でも機能を通知したワーカーは子を受け入れる。
+            // 条件はデプロイ形態ではなく機能のネゴシエーションで決まる。
             return feature(HarnessFeature.PUBLIC_CHILD_AGENTS)
                     && supportsLifecycle(WorkspaceToolProfiles.SHELL);
         } catch (RuntimeException unavailable) {
@@ -952,6 +1028,11 @@ public class QwenHostedHarnessConnector implements HarnessConnector {
         // Mirror the register route's refusal (hosted-harness-session): a
         // foregroundOnly or profile-less Session never declares a client-files
         // catalog, so the capability must not advertise it there.
+        //
+        // 日本語
+        // 登録ルート（hosted-harness-session）の拒否条件と一致させる。
+        // foregroundOnly またはプロファイルなしの Session は
+        // クライアントファイルのカタログを宣言しないため、機能としても通知しない。
         if (!supportsClientFiles()) {
             return false;
         }
@@ -964,6 +1045,13 @@ public class QwenHostedHarnessConnector implements HarnessConnector {
             // capability is computed for every Session in a list, so fail closed
             // for this one Session instead of failing the whole list; a workspace
             // whose storage authority is unavailable cannot serve client files.
+            //
+            // 日本語
+            // foregroundOnly は SSH ストレージの管理元を参照し、
+            // ストレージレコードが劣化状態なら workspace_unavailable で
+            // 拒否される。この機能は一覧の各 Session に対して計算するので、
+            // 一覧全体を失敗させず、この Session だけを利用不可にする。
+            // ストレージの管理元が利用できないワークスペースはクライアントファイルを提供できない。
             return false;
         }
     }
@@ -1251,6 +1339,9 @@ public class QwenHostedHarnessConnector implements HarnessConnector {
         }
         var policy = sessions.findTurnApprovalSelection(tenantId, sessionId, promptId);
         // Revision zero uses the immutable definition on every Harness generation.
+        //
+        // 日本語
+        // リビジョン 0 は Harness のどの世代でも不変の定義を使う。
         if (policy != null && policy.revision() > 0) {
             requireExtendedApprovalSupport(policy);
             if (supportsApprovalSelection(session)) {
@@ -1299,6 +1390,12 @@ public class QwenHostedHarnessConnector implements HarnessConnector {
         // may block on a create/load round trip, and an adoption closing the
         // captured client during that window would strand this call on a
         // dead instance instead of the rebuilt one.
+        //
+        // 日本語
+        // クライアントを取得する前に接続を解決する。
+        // 解決には create/load の往復待ちがあり得る。
+        // 先にクライアントを取得すると、その間の世代引き継ぎで閉じられたインスタンスに
+        // 対して呼び出すことになり、再構築したクライアントを使えない。
         HarnessSessionRef ref = attachment(tenantId, sessionId, true);
         PromptReceipt receipt = turnAdmission(tenantId, sessionId, ref,
                 attached -> client().continueManagedRuntime(attached, promptId, checkpointId, activationId));
@@ -1380,6 +1477,9 @@ public class QwenHostedHarnessConnector implements HarnessConnector {
             String eventEpoch, long afterSequence) {
         requireShellApproval(sessions.requireSession(tenantId, sessionId));
         // Like an observed stream, a push follows the attachment that admitted the Turn and never loads one.
+        //
+        // 日本語
+        // 観測中のストリームと同様、プッシュはその Turn を受け入れた接続をたどる。接続を新しく読み込むことはない。
         HarnessSessionRef ref = attachments.get(attachmentKey(tenantId, sessionId));
         if (ref == null) {
             throw new IllegalStateException("Original Harness attachment is unavailable");
@@ -1462,6 +1562,9 @@ public class QwenHostedHarnessConnector implements HarnessConnector {
                 return cached;
             }
             // A resident Harness refuses an ordinary load after the dispatcher loses its cache.
+            //
+            // 日本語
+            // ディスパッチャーがキャッシュを失った後、常駐 Harness は通常の読み込みを拒否する。
             doCreateOrLoad(tenantId, sessionId, true,
                     sessionStore.isEnabled() || session.workspace() != null
                             || workspaceExecution.verifiedRecoveryEnabled(), true);
@@ -1572,12 +1675,25 @@ public class QwenHostedHarnessConnector implements HarnessConnector {
             // and wakes a turn), so a cached attachment is no admission:
             // the Workspace checks submit and continueManagedRuntime run
             // apply to every relay.
+            //
+            // 日本語
+            // オートメーション操作は新しい作業を起動する（発火すると入力を
+            // 受理してターンを起こす）。キャッシュ済みの接続は受理の根拠にならず、
+            // submit と continueManagedRuntime が
+            // 行う Workspace のチェックをすべての中継にも適用する。
             requireReadyForNewWork(tenantId, sessionId, false);
             // Resolve the attachment BEFORE fetching the client: the
             // resolution may block on a create/load round trip, and an
             // adoption closing the captured client during that window
             // would strand this call on a dead instance instead of the
             // rebuilt one (the ordering doContinueManagedRuntime follows).
+            //
+            // 日本語
+            // クライアントの取得より先に接続を
+            // 解決する（doContinueManagedRuntime と
+            // 同じ順序）。create/load の往復を待つ間に世代引き継ぎが
+            // クライアントを閉じる可能性があるため、先に取得すると
+            // 再構築されたインスタンスの代わりに無効なインスタンスを使ってしまう。
             return withAttachment(tenantId, sessionId, () -> {
                 reattachTakenOver(tenantId, sessionId);
                 return automationAttachment(tenantId, sessionId);
@@ -1594,12 +1710,20 @@ public class QwenHostedHarnessConnector implements HarnessConnector {
         try {
             // Same ordering as the automation relay: the attachment
             // resolves first, the client reads after it.
+            //
+            // 日本語
+            // オートメーション中継と同じく、
+            // 先に接続を解決し、その後クライアントを取得する。
             Supplier<HarnessSessionRef> resolve = () -> {
                 if (!attachments.containsKey(attachmentKey(tenantId, sessionId))
                         && sessions.requireSession(tenantId, sessionId)
                                 .harnessBootId() != null) {
                     // Relay writes reattach the original Session without
                     // driving the parent's parked Turn.
+                    //
+                    // 日本語
+                    // 中継での書き込みは元の Session に再接続するが、
+                    // 親の保留中の Turn は進めない。
                     createOrLoad(tenantId, sessionId, true, true);
                 }
                 return attachment(tenantId, sessionId, true);
@@ -1633,10 +1757,26 @@ public class QwenHostedHarnessConnector implements HarnessConnector {
             // without the Workspace view. Every verb re-attaches a Session
             // a prior control-plane process attached, since the relay's
             // ledger outlives that process.
+            //
+            // 日本語
+            // 受領処理は対象側で入力を受理してターンを起こす。消費状態の照合も、
+            // Session を読み込み直した後で起動処理が待機中の入力を
+            // 実行する。いずれも新しい作業を進めるので、オートメーション中継と
+            // 同じ Workspace チェックを適用する。送信側自身の
+            // ステップはジャーナルへの書き込みである。H4e-b3 の
+            // コマンド操作（本文に commandId があるもの）も入力を
+            // コミットせず、作業を開始しないため、送信側と同じく
+            // Workspace の参照が不要なジャーナルの受理条件を使う。
+            // 中継の台帳はコントロールプレーンのプロセス終了後も残るため、
+            // どの操作も前のプロセスが接続した Session に再接続する。
             Object kind = body.get("kind");
             if ("stop".equals(kind)) {
                 // Resolve the attachment before fetching the client: the
                 // load can adopt a new generation, which closes the old one.
+                //
+                // 日本語
+                // 読み込み時に新しい世代を引き継いで古いクライアントを閉じることが
+                // あるため、先に接続を解決してからクライアントを取得する。
                 HarnessSessionRef ref = messageStopAttachment(tenantId, sessionId);
                 return client().runMessageOperation(ref, body);
             }
@@ -1661,6 +1801,12 @@ public class QwenHostedHarnessConnector implements HarnessConnector {
      * re-attaches passively, driving nothing. It is authorized by the
      * committed stop its caller read, not by a CANCELLING Turn (message
      * work never makes one) or a grant that may have changed since.
+     *
+     * 日本語
+     * H4f × H4d-b：停止済み実行のメッセージ停止操作が使う接続。このプロセスが保持していない Session は
+     * メッセージ入力をあらかじめ停止してから読み込み、起動処理が停止要求の到着前に入力を実行しないようにする。以前のプロセスが
+     * 接続していた Session には受動的に再接続し、作業を進めない。認可の根拠は呼び出し元が読み取ったコミット済みの停止記録であり、
+     * メッセージ処理では作られない CANCELLING の Turn や、その後変更された可能性のある許可情報は使わない。
      */
     private HarnessSessionRef messageStopAttachment(String tenantId,
             String sessionId) {
@@ -1727,6 +1873,11 @@ public class QwenHostedHarnessConnector implements HarnessConnector {
      * answers hosted_session_already_attached until the Harness evicts it,
      * so re-attach through the takeover load a Turn uses
      * (HarnessCoordinator.runClaimed).
+     *
+     * 日本語
+     * 以前のコントロールプレーンのプロセスが接続した Session は、Harness が破棄するまで
+     * 通常の読み込みに hosted_session_already_attached を返す。
+     * Turn と同じ引き継ぎ用の読み込み（HarnessCoordinator.runClaimed）で再接続する。
      */
     private void reattachTakenOver(String tenantId, String sessionId) {
         if (!attachments.containsKey(attachmentKey(tenantId, sessionId))
@@ -1782,6 +1933,10 @@ public class QwenHostedHarnessConnector implements HarnessConnector {
             requireReadyForNewWork(tenantId, sessionId, false);
             // Passive load always makes a round trip, even with a cached ref, and never
             // drives an unrelated foreground Turn. The loaded wake pump owns its inputs.
+            //
+            // 日本語
+            // 受動的な読み込みは、キャッシュに参照があっても必ず往復し、
+            // 無関係なフォアグラウンド Turn は進めない。入力は読み込み先の起動処理が管理する。
             doCreateOrLoad(tenantId, sessionId, true, true, false);
         } catch (HostedHarnessGenerationException error) {
             adoptGeneration(error);
@@ -1807,6 +1962,20 @@ public class QwenHostedHarnessConnector implements HarnessConnector {
                 // load returns before the attachments publish), so its entries
                 // never alias the reference observed above: evict its own
                 // observed reference under the same per-key identity rule.
+                //
+                // 日本語
+                // 呼び出し元がこの操作に達するのは SQL の起動フェンスに
+                // 有効な書き手がない場合だけなので、ここにキャッシュされた参照は古い。
+                // 休止した Session では封印された書き手が
+                // 元の処理による修復まで参照を残す。そこで「接続済み」と
+                // 報告すると、起動は遅い SQL 走査を待つことになる。
+                // 観測した参照と対応するマーカーだけを取り除き、
+                // 同時に読み込みが新しい接続を登録した場合はそれを維持する。
+                // 後続の再確認が新しい接続を検出する。
+                // 管理用キャッシュは別に登録され、管理専用の読み込みは
+                // 通常の接続が登録される前に戻るため、
+                // 上で観測した参照と同じものではない。管理用キャッシュ自身の
+                // 観測済み参照を、同じキー別の同一性チェックで除去する。
                 HarnessSessionRef observedManagement = mcpManagementAttachments.get(key);
                 removeAttachment(key, observed);
                 if (observedManagement != null) {
@@ -1819,6 +1988,11 @@ public class QwenHostedHarnessConnector implements HarnessConnector {
             // The relay verbs' new-work order: the Workspace checks, then a
             // Session a prior control-plane process attached re-attaches
             // through the takeover load, then the attachment itself.
+            //
+            // 日本語
+            // 新規作業を行う中継操作の順序。Workspace を検査し、
+            // 以前のコントロールプレーンのプロセスが接続した Session
+            // なら引き継ぎ用の読み込みで再接続してから、接続自体を取得する。
             requireReadyForNewWork(tenantId, sessionId, false);
             reattachTakenOver(tenantId, sessionId);
             attachment(tenantId, sessionId, true);
@@ -1847,6 +2021,9 @@ public class QwenHostedHarnessConnector implements HarnessConnector {
         HostedHarnessClient current = client();
         current.closeSession(sessionId);
         // The client rejects an answer from any other boot.
+        //
+        // 日本語
+        // 別の起動世代から返された応答はクライアントが拒否する。
         return current.capabilities().getBootId();
     }
 
@@ -1866,6 +2043,13 @@ public class QwenHostedHarnessConnector implements HarnessConnector {
         // shutdown wait. The capture keeps the no-leak guarantee: builds
         // publish under the same lock, so a client built later either sees
         // closed or is captured here.
+        //
+        // 日本語
+        // client.close() はエグゼキューターの停止を数秒待つ。
+        // 呼び出し中に clientLock を保持すると、すべての client()
+        // 呼び出しがシャットダウン待ちに巻き込まれる。ここで対象を取得すれば解放漏れを防げる。
+        // 構築時の登録も同じロックで保護されるので、
+        // 後から構築したクライアントはクローズ済み状態を検知するか、ここで回収される。
         if (current != null) {
             current.close();
         }
@@ -1878,6 +2062,10 @@ public class QwenHostedHarnessConnector implements HarnessConnector {
      * holds no journal for it until its first channel operation: create it
      * then. A Session the Harness already holds answers the create with 409,
      * which create() turns into a load.
+     *
+     * 日本語
+     * チャネル経由の Session は入力なしで作るため、チャネル操作を初めて実行するまで Harness にジャーナルがない。
+     * その時点で作成する。すでに Harness が保持している Session は作成に 409 を返し、create() が読み込みに切り替える。
      */
     private HarnessSessionRef channelAttachment(String tenantId,
             String sessionId) {
@@ -1893,6 +2081,11 @@ public class QwenHostedHarnessConnector implements HarnessConnector {
                 // The Harness still holds the Session this control plane
                 // attached before it restarted: re-take it passively, the
                 // way the other cold attachments re-acquire a live one.
+                //
+                // 日本語
+                // 再起動前のコントロールプレーンが接続した Session を
+                // Harness がまだ保持している。コールド状態のほかの接続で
+                // 稼働中の Session を再取得するときと同様、受動的に引き継ぐ。
                 if (!alreadyHeld(error)) {
                     throw error;
                 }
@@ -1911,6 +2104,12 @@ public class QwenHostedHarnessConnector implements HarnessConnector {
      * already holds the Session. The create also binds the boot id at
      * Session level, so the next cold verb loads instead of collecting
      * the create's 409.
+     *
+     * 日本語
+     * オートメーション操作が Session の最初の作業になることもある。入力なしで作った Session は
+     * Harness に読み込むジャーナルがないため、最初の Turn と同じ方法で解決する。ストアに起動 ID が
+     * 登録されていなければ作成し、Harness がすでに保持していれば受動的に引き継ぐ。作成時には起動 ID を
+     * Session 単位で登録するので、次のコールド状態の操作は作成して 409 を受け取る代わりに最初から読み込める。
      */
     private HarnessSessionRef automationAttachment(String tenantId,
             String sessionId) {
@@ -1927,6 +2126,12 @@ public class QwenHostedHarnessConnector implements HarnessConnector {
                 // bound (a peer's create, or this one's lost answer):
                 // re-take it passively, the way the channel attachment
                 // does.
+                //
+                // 日本語
+                // Harness が、ストアにはまだ紐付けのない
+                // Session をすでに保持している。
+                // 別ノードで作成したか、このノードが作成の応答を失った場合である。
+                // チャネル接続と同様、受動的に引き継ぐ。
                 if (!alreadyHeld(error)) {
                     throw error;
                 }
@@ -2238,6 +2443,11 @@ public class QwenHostedHarnessConnector implements HarnessConnector {
         // The recheck must ask the Broker again, not replay the snapshot the
         // park was decided on. Dropping the cached attachment forces the
         // next load to re-read; a concurrent stream keeps its own ref.
+        //
+        // 日本語
+        // 再確認では保留を決めたときのスナップショットを再利用せず、
+        // Broker に再度照会する。キャッシュ済みの接続を除去して次の
+        // 読み込みで再取得させる。同時に動作中のストリームは自身の参照を保持する。
         AttachmentKey key = attachmentKey(tenantId, sessionId);
         removeAttachment(key, attachments.get(key));
     }
@@ -2376,6 +2586,13 @@ public class QwenHostedHarnessConnector implements HarnessConnector {
         // and answered the coded refusal, so the cancellation load always
         // goes out — the redispatch path's healthy-attachment shortcut
         // would swallow it. The fresh ref replaces the cached entry.
+        //
+        // 日本語
+        // 現在の Harness がすでに提供している Session でも、
+        // 死んだ世代の Turn が保留中のことがある。その場合、
+        // 通常のキャンセル経路では何も確定せずコード付きの拒否を返しているので、
+        // 必ずキャンセル用の読み込みを送る。再ディスパッチ経路の「接続が正常なら再利用する」近道を使うと、
+        // キャンセルが実行されない。新しい参照でキャッシュ内の項目を置き換える。
         if (session.workspace() != null || promptId != null) {
             requireTargetedCancellation(promptId);
         }
@@ -2403,6 +2620,10 @@ public class QwenHostedHarnessConnector implements HarnessConnector {
      * Whether the Harness ref carries the Session's recorded approval mode.
      * A recovery path may have already cached the minted ref, so a failed
      * check also evicts it before later verbs can use it unchecked.
+     *
+     * 日本語
+     * Harness の参照が、Session に記録された承認モードを持つかを確認する。復旧経路ですでに発行済み参照を
+     * キャッシュした可能性があるため、不一致ならキャッシュからも除き、後続操作が未検証のまま使わないようにする。
      */
     private boolean approvalModeConfirmed(SessionRecord session,
             HarnessSessionRef ref, boolean minted) {
@@ -2467,6 +2688,10 @@ public class QwenHostedHarnessConnector implements HarnessConnector {
         } else {
             // A Session this Harness already serves is healthy, not parked on
             // a dead owner: reuse the attachment instead of re-loading it.
+            //
+            // 日本語
+            // この Harness がすでに提供している Session は正常であり、
+            // 失われた所有者のもとで保留されてはいない。再度読み込まず既存の接続を使う。
         }
         if (session.workspace() != null
                 && !approvalModeConfirmed(session, cached, minted)) {
@@ -2477,6 +2702,11 @@ public class QwenHostedHarnessConnector implements HarnessConnector {
         // The snapshot of the takeover load that created the attachment is
         // handed out again only until its continue or cancel has been
         // admitted; after that a re-entered Turn just resumes its stream.
+        //
+        // 日本語
+        // 接続を作成した引き継ぎ読み込みのスナップショットを再度渡すのは、
+        // その続行またはキャンセルが受理されるまでである。以後、
+        // 再度入った Turn は自身のストリームを再開するだけである。
         return new Attachment(cached.getHarnessBootId(),
                 pendingRecovery.contains(key) ? HarnessSdkValues.recovery(cached.getRuntimeRecovery())
                         : null,
@@ -2591,6 +2821,19 @@ public class QwenHostedHarnessConnector implements HarnessConnector {
     // a transient outage. Only a completed capabilities read that proves
     // the feature absent declines; anything else keeps the ordinary
     // transient refusal.
+    //
+    // 日本語
+    // #17260：公開の子（Shell）の構成で永続化された Session は、
+    // 公開の子エージェントに未対応の Harness では開けない。
+    // Session に保存された構造に由来し、一時障害ではないため、
+    // 種別の分かる拒否で復旧を終了する。
+    // 汎用の IllegalStateException としてコーディネーターが
+    // 再試行を繰り返すことを防ぐ。ただし拒否には明確な証拠が必要である。
+    // supportsPublicChildAgents() はデーモンに
+    // 到達できない場合やプールへの配置も false にまとめる。
+    // 受け付けを判定するには安全でも、復旧で使えば一時障害の Turn を
+    // 永久失敗にしてしまう。機能情報を正常に取得し、
+    // 非対応が確定した場合だけ最終的に拒否する。それ以外は通常の一時的な拒否として扱う。
     private RuntimeException publicChildRecoveryUnavailable() {
         try {
             var capabilities = client().capabilities();
@@ -2602,6 +2845,9 @@ public class QwenHostedHarnessConnector implements HarnessConnector {
             }
         } catch (DaemonException | IllegalStateException unreachable) {
             // Fall through to the transient refusal below.
+            //
+            // 日本語
+            // 以下の一時的な拒否の処理に進む。
         }
         return new IllegalStateException("Hosted Harness public child recovery is unsupported");
     }
@@ -2647,6 +2893,10 @@ public class QwenHostedHarnessConnector implements HarnessConnector {
     private boolean publicChildLaunchAvailable(SessionRecord session) {
         // Only a root launches children; the depth-1 child's own launch gate
         // stays closed even though it keeps the admitted execution surface.
+        //
+        // 日本語
+        // 子を起動できるのはルートだけである。深さ 1 の子は受理済みの
+        // 実行機能を維持するが、自身が子を起動する経路は有効にしない。
         return publicChildCapabilityAdmitted(session)
                 && sessions.findChildLineage(session.tenantId(), session.sessionId()) == null;
     }
@@ -2663,6 +2913,19 @@ public class QwenHostedHarnessConnector implements HarnessConnector {
         // C): background Shell and monitor need their own evidence story. For
         // SSH, an admitted public child keeps the persisted background surface;
         // changing the mutable switch must not strand its attach surface.
+        //
+        // 日本語
+        // D5′：受理済みの公開の子 Session（永続化バージョン 1）は
+        // SSH でもバックグラウンド機能を維持する。ルートと深さ 1 の子の
+        // 両方に適用する。ワーカーは foregroundOnly:true を
+        // 持つバージョン 1 の接続を拒否するため、変更可能な
+        // workspace-child-agents-enabled スイッチではなく、
+        // 保存済みの機能に従う。そのスイッチで新規起動（publicChildLaunchAvailable）を
+        // 止めても、受理済み Session の接続手段を失ってはならない。
+        // 契約上、外部 Shell 経路はフォアグラウンド専用である（#15512
+        // 段階 C）。バックグラウンド Shell とモニターには個別の
+        // 検証根拠が必要である。SSH の受理済みの公開の子は保存済みの
+        // バックグラウンド機能を保ち、設定変更後も接続可能でなければならない。
         return WorkspaceToolProfiles.isExternalShell(session.toolProfile())
                 || sshWorkspace(session) && session.publicChildAgentsVersion() != 1;
     }
@@ -2806,6 +3069,14 @@ public class QwenHostedHarnessConnector implements HarnessConnector {
         // unmount. Failing before construction still matters: building here
         // starts executors and a heartbeat that nothing would ever close
         // once close() has run.
+        //
+        // 日本語
+        // モニターの代わりに ReentrantLock を使う。
+        // 初回の構築では機能照会の往復を待つため、JDK 21 で
+        // モニターへの進入を待つ仮想スレッドはキャリアに固定されるが、
+        // AQS で待機する場合はアンマウントできる。構築前の拒否も必要である。
+        // ここで構築するとエグゼキューターとハートビートが始まり、
+        // close() の実行後ではそれらを閉じるものがなくなる。
         clientLock.lock();
         try {
             if (closed) {
@@ -2825,6 +3096,10 @@ public class QwenHostedHarnessConnector implements HarnessConnector {
 
     // Package-private so the adoption race test substitutes the
     // replacement instead of standing up a live /capabilities call.
+    //
+    // 日本語
+    // 引き継ぎの競合テストで /capabilities を実際に
+    // 呼ばずに置き換え先を渡せるよう、パッケージプライベートとする。
     HostedHarnessClient createClient() {
         HostedHarnessClient created = HostedHarnessClient.builder()
                 .baseUri(poolEndpoint == null ? URI.create(properties.getBaseUrl()) : poolEndpoint.baseUri())
@@ -2866,6 +3141,21 @@ public class QwenHostedHarnessConnector implements HarnessConnector {
      * Recovery markers follow their attachment, because a marker outliving
      * an evicted attachment is what makes the recovery path hand out a
      * null report.
+     *
+     * 日本語
+     * G3：稼働中のコントロールプレーンは、紐付け済みのすべての Session を終了した Harness
+     * プロセスに固定せず、次の世代を引き継ぐ。次の {@link #client()} がネゴシエーションをやり直し、
+     * 機能の変化は境界で拒否され、見落とされない。clientLock はクライアントの引き渡しだけを保護し、
+     * マップの変更まで囲まない。進行中の読み込みは {@code ConcurrentHashMap.computeIfAbsent} の
+     * バケットロックを保持するので、clientLock の中でマップを消去するとロックの順序が
+     * 逆転してデッドロックし得る。{@link #client()} が同じロックで代わりのクライアントを
+     * 構築するので、再ネゴシエーションによってほかの Session の接続が待たされる時間は、
+     * 接続と要求のタイムアウトの合計までに収まる。以前の進行中の読み込みのような無制限の待機はない。
+     *
+     * <p>キャッシュ済みの接続は必要に応じて再発行する。両方の分岐で全消去せず、起動時の識別情報に基づき除去し、
+     * 現在の起動世代で発行された項目だけを残す。古い参照で再試行を繰り返すことがなく、並行する再構築がすでに発行した項目は残り、
+     * 稼働中のクライアントがハートビートを送る Session は引き続き動作する。復旧マーカーも対応する接続と
+     * 一緒に扱う。接続を除去した後にマーカーだけが残ると、復旧経路が null のレポートを返す原因になる。
      */
     private void adoptGeneration(HostedHarnessGenerationException error) {
         if (poolEndpoint != null) {
@@ -2875,6 +3165,10 @@ public class QwenHostedHarnessConnector implements HarnessConnector {
         boolean dropped = false;
         // client() and close() hand the client over under the same lock, so
         // an adoption and a close never both take and close one client.
+        //
+        // 日本語
+        // client() と close() は同じロックでクライアントを引き渡すので、
+        // 引き継ぎとクローズが同じクライアントを両方で取得し、二重に閉じることはない。
         clientLock.lock();
         try {
             HostedHarnessClient current = client;
@@ -2898,6 +3192,16 @@ public class QwenHostedHarnessConnector implements HarnessConnector {
         // dropping the markers of evicted entries keeps the two maps in
         // agreement (a marker outliving its attachment is what made the
         // recovery path hand out a null report).
+        //
+        // 日本語
+        // clientLock の下ではマップを操作しない。
+        // ほかの進行中の読み込みが computeIfAbsent の
+        // バケットロックを保持するため、clientLock を
+        // 持ったままいずれかのマップに触れると、ロックの取得順が逆になる。
+        // 全消去せず起動時の識別情報で削除すれば、同じ現行世代で
+        // 並行する再構築が発行した項目は残る。削除した項目のマーカーも
+        // 取り除いて両方のマップを一致させる。接続より長くマーカーが残ったことが、
+        // 復旧経路が null のレポートを返した原因である。
         String liveBootId = error.getActualBootId();
         attachments.forEach((key, ref) -> {
             if (!liveBootId.equals(ref.getHarnessBootId())) {

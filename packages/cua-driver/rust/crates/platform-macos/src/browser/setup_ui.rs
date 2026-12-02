@@ -1,4 +1,7 @@
 //! Exact macOS setup for Chrome's per-instance remote-debugging toggle.
+//!
+//! Chrome のインスタンスごとのリモートデバッグ
+//! 切り替えを macOS 上で正確に扱うためのセットアップ。
 
 use std::time::{Duration, Instant};
 use std::{
@@ -1100,6 +1103,9 @@ impl SetupUiHandle {
 
     /// Close the temporary setup tab. `None` means the approved window was
     /// already displaying the exact setup page and no tab was opened.
+    ///
+    /// 一時的に開いたセットアップ用タブを閉じる。`None` は、承認済みのウィンドウに
+    /// すでに対象の設定ページが表示されており、タブを開かなかったことを示す。
     pub fn close(mut self) -> Option<bool> {
         let element = self.close_button.take()?;
         let result = unsafe { perform_action(element as AXUIElementRef, "AXPress") };
@@ -1938,6 +1944,9 @@ mod tests {
         // perimeter to pass the detector's pre-existing size, density, and
         // state filters, but it does not have four substantially occupied
         // straight edges.
+        // 一つにつながった、正方形に近い文字の輪郭を使う。中心は空で、
+        // 外周も十分長く、既存のサイズ・密度・状態のフィルターを
+        // 通るが、直線として十分な長さを占める辺が4本そろっていない。
         for (x, y) in [
             (144, 80),
             (145, 80),

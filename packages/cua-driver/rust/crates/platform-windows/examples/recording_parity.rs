@@ -4,6 +4,12 @@
 //! `start_recording` + `stop_recording` (see JOURNAL_VIDEO.md) means
 //! the older Swift CLI surface is no longer the reference. This file
 //! verifies the new contract end-to-end against a running daemon.
+//!
+//! Windows の名前付きパイプを使うデーモンを経由して、記録ツールの基本動作を確かめる。
+//!
+//! 以前は Swift 版との互換性を調べる名前だったが、API が `start_recording` と `stop_recording` に
+//! 分かれたため名称を変更した（JOURNAL_VIDEO.md を参照）。旧 Swift CLI はすでに基準では
+//! なく、このファイルでは、実行中のデーモンに対して新しい取り決めを通して確認する。
 
 use std::io::{Read, Write};
 use std::time::{Duration, Instant};
@@ -46,12 +52,14 @@ fn main() {
     }
 
     // 1. Stop to start clean (idempotent).
+    // 1. 初期状態をそろえるため、最初に記録を停止する。何度行ってもよい。
     let _ = req(
         &mut pipe,
         r#"{"method":"call","name":"stop_recording","args":{}}"#,
     );
 
     // 2. get_recording_state — disabled.
+    // 2. get_recording_state が無効状態を返す。
     let r1 = req(
         &mut pipe,
         r#"{"method":"call","name":"get_recording_state","args":{}}"#,
@@ -61,6 +69,7 @@ fn main() {
     println!("get_recording_state disabled OK");
 
     // 3. start_recording without output_dir → must error.
+    // 3. output_dir を省いた start_recording はエラーになる必要がある。
     let r2 = req(
         &mut pipe,
         r#"{"method":"call","name":"start_recording","args":{}}"#,
@@ -73,6 +82,7 @@ fn main() {
     println!("Missing-output_dir err OK");
 
     // 4. Start with output_dir, opt out of video (no ffmpeg dependency).
+    // 4. output_dir を指定し、ffmpeg に依存しないよう動画を無効にして開始する。
     let dir = std::env::temp_dir()
         .join("cua-rec-parity")
         .to_string_lossy()
@@ -92,6 +102,7 @@ fn main() {
     );
 
     // 5. get_recording_state — enabled.
+    // 5. get_recording_state が有効状態を返す。
     let r5 = req(
         &mut pipe,
         r#"{"method":"call","name":"get_recording_state","args":{}}"#,
@@ -104,6 +115,7 @@ fn main() {
     );
 
     // 6. Stop.
+    // 6. 記録を停止する。
     let r6 = req(
         &mut pipe,
         r#"{"method":"call","name":"stop_recording","args":{}}"#,

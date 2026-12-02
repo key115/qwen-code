@@ -18,6 +18,7 @@ import type { ThreadSessionDeclarations } from '../contract/threadSessionTypes.j
 import { initialize } from './initializeHandlers.js';
 
 // Snapshot collection is unrelated to model/permission ordering; keep the real Config checks.
+// スナップショット収集はモデルと権限を処理する順序に関係しないため、Config の実際の検査を維持する。
 vi.mock('../initialize/sessionInitializeSnapshot.js', () => ({
   buildSessionInitializeSnapshot: async (config: Config) => ({
     commands: [],

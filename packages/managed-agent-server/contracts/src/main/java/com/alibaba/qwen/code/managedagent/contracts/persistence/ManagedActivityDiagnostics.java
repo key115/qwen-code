@@ -14,7 +14,7 @@ import static com.alibaba.qwen.code.managedagent.contracts.persistence.ManagedEx
 import static com.alibaba.qwen.code.managedagent.contracts.persistence.ManagedExtensionRecords.count;
 import static com.alibaba.qwen.code.managedagent.contracts.persistence.ManagedExtensionRecords.oneOf;
 
-/** Source facts and the deterministic contribution reducer shared by SQL and recovery. */
+/** Source facts and the deterministic contribution reducer shared by SQL and recovery. （SQL と復旧処理で共用する元データと、各寄与分を決定的な手順で集約する処理。） */
 public final class ManagedActivityDiagnostics {
     public static final String KIND = "managed-execution-diagnostics";
     public static final String PROJECTION_KIND = "managed-activity-projection";

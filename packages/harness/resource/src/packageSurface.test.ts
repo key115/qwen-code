@@ -19,6 +19,10 @@ const publicApiContract = JSON.parse(
  * internal-write table), and every extra entry — or a copy reachable through
  * dist — would carry its own.
  */
+// 公開エントリーポイントは意図的に 1 つにしている。内部のスキル読み込みエラー、
+// 確認済みディレクトリのキャッシュ、内部書き込みの表はプロセス全体で
+// 共有する状態であり、入口を追加したり dist 経由で別のコピーを参照したりすると、
+// 状態も複製されるため。
 describe('public package surface', () => {
   it('declares exactly one entry point', () => {
     const packageJson = JSON.parse(

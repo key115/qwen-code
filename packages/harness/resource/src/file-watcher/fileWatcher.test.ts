@@ -77,6 +77,7 @@ function getChokidarBackend(watcher: FileSystemWatcher, depth?: number): FSWatch
 }
 
 /** Emits a raw event into the watcher without a live chokidar instance. */
+// chokidar の実インスタンスを使わず、監視処理に生のイベントを渡す。
 function injectRaw(
   watcher: FileSystemWatcher,
   operation: 'add' | 'change' | 'unlink',
@@ -234,6 +235,7 @@ describe('delivery logic', () => {
     });
 
     // Intermediate directory creation is not reported.
+    // 途中のディレクトリが作成されても通知しない。
     injectRaw(watcher, 'add', join(root, '.qwen'));
     await settle(150);
     expect(events).toHaveLength(0);
@@ -244,6 +246,7 @@ describe('delivery logic', () => {
     expect(events[0]).toEqual({ path: missing, operation: 'add' });
 
     // After promotion, child events flow normally.
+    // 監視起点を対象に移した後は、子のイベントが通常どおり届く。
     injectRaw(watcher, 'add', join(missing, 'a', 'SKILL.md'));
     await waitFor(() => events.length === 2);
   });
@@ -300,6 +303,8 @@ describe('delivery logic', () => {
 
     // Event arrives under the canonical (real) path; the listener must
     // receive it in the requested (alias) namespace.
+    // イベントは正規パスで届くが、リスナーには
+    // 要求された別名の名前空間で渡す。
     injectRaw(watcher, 'change', join(real, 'child.txt'));
     await waitFor(() => events.length === 1);
     expect(events[0]).toEqual({
@@ -467,6 +472,8 @@ describe('delivery logic', () => {
 describe('filesystem integration', () => {
   // Real-fs tests use polling: FSEvents delivery is unreliable inside
   // vitest worker threads on macOS. Production defaults stay event-based.
+  // 実ファイルシステムを使うテストではポーリングを使う。macOS の vitest
+  // ワーカースレッドでは FSEvents の通知が安定しない。本番の既定はイベント監視のままにする。
   function makeFsWatcher(): FileSystemWatcher {
     return new FileSystemWatcher({
       debounceMs: 50,
@@ -571,6 +578,8 @@ describe('filesystem integration', () => {
 
   // Native FSEvents/fs.watch delivery is unreliable in macOS vitest workers;
   // the same behavior is covered above with polling and in delivery tests.
+  // macOS の vitest ワーカーでは FSEvents/fs.watch の
+  // 通知が安定しない。同じ動作は前述のポーリングと通知テストで確認する。
   it.skipIf(process.platform === 'darwin')(
     'detects symlink-ancestor deletion with native Node events',
     async () => {
@@ -824,6 +833,7 @@ describe('polling cost and resource exclusions', () => {
       );
 
       // Drain delayed native startup notifications before measuring mutations.
+      // 変更を測る前に、起動時に遅れて届くネイティブ通知を処理し切る。
       await settle(500);
       events.length = 0;
       await writeFile(deepHelper, 'changed deep helper');

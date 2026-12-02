@@ -9,6 +9,8 @@
 // IMPORTANT: After adding or updating settings, run `npm run schema:settings`
 // to regenerate the settings JSON schema.
 // --------------------------------------------------------------------------
+// 設定を追加・更新した後は、`npm run schema:settings` で
+// 設定の JSON スキーマを再生成すること。
 
 import {
   DEFAULT_MAX_TURNS,
@@ -67,6 +69,7 @@ export const SETTINGS_SCHEMA_REFERENCES =
 export const SETTINGS_SCHEMA_DEFINITIONS =
   SETTINGS_SCHEMA_REFERENCES.definitions;
 /** Public schema for callers without a configured service. */
+// 設定済みのサービスを持たない呼び出し元向けの公開スキーマ。
 export function getSettingsSchema(): SettingsSchemaType {
   return SettingsService.getDefaultSchema(SETTINGS_DEFAULTS);
 }
@@ -76,5 +79,7 @@ export function getConfiguredSettingsSchema(
 ): SettingsSchema | undefined {
   // CLI services store the full schema in the adopted definition. The
   // Resource layer only needs its narrower merge-time view.
+  // CLI のサービスは採用した定義にスキーマ全体を保存する。
+  // Resource 層に必要なのは、マージ時に使う部分だけ。
   return service?.getDefinition()?.schema as SettingsSchema | undefined;
 }

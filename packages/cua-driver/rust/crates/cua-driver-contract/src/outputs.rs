@@ -8,6 +8,8 @@ use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 
 /// Transport-free structured result used by both the live runtime and SDK generation.
+///
+/// 実行中のランタイムと SDK の生成処理が共用する、通信方式に依存しない構造化結果。
 pub trait ToolOutput: Serialize + DeserializeOwned + JsonSchema {
     fn validate(&self) -> Result<(), String> {
         Ok(())
@@ -26,6 +28,15 @@ pub trait ToolOutput: Serialize + DeserializeOwned + JsonSchema {
 /// on the window-target paths. Both carry tool-specific diagnostic keys, so the
 /// envelope stays open — the marker keys are what make it recognisably a
 /// refusal rather than a malformed success.
+///
+/// `isError: true` とともにツールが返す拒否ペイロードのスキーマ。
+///
+/// 拒否時は成功時とは異なる診断用の形式を使う。要素トークンとデーモンの
+/// 経路は `{"status":"refused","refusal":{code,message,detail}}`、
+/// ウィンドウを対象とする経路は `{"code":…,"effect":"refused",…}` を
+/// 返す。どちらにもツール固有の診断キーがあるため、
+/// エンベロープでは追加のキーを許す。所定の
+/// マーカーキーによって、拒否と不正な成功応答を区別できる。
 pub fn refusal_envelope_schema() -> Value {
     serde_json::json!({
         "type": "object",
@@ -51,6 +62,20 @@ pub fn refusal_envelope_schema() -> Value {
 /// The success variant is kept exactly as generated — still closed, so success
 /// payloads stay strictly checked — and the refusal envelope joins it as a
 /// sibling variant.
+///
+/// 成功時のスキーマを、MCP が `outputSchema` として公開する形式に包む。
+///
+/// MCP では `isError: true` を伴うペイロードも含め、ツールが返すすべての
+/// `structuredContent` が公開済みの `outputSchema` に適合する必要がある。
+/// 成功時の形式だけを公開していたときは、厳密なクライアントが拒否応答まで
+/// スキーマ違反として退けた。ドライバーが `content` に用意した具体的な案内
+/// （"element_token is stale; call get_window_state again to refresh"）が
+/// 汎用の検証エラーに置き換わり、エージェントは再取得すべきことに
+/// 気付けず、画面上の座標を手掛かりなくクリックしていた。
+///
+/// 成功時の形式は生成されたとおりの閉じたスキーマを
+/// 維持し、ペイロードを厳密に検証する。拒否の
+/// エンベロープはこれと並ぶ別の選択肢に加える。
 pub fn advertised_output_schema(success: Value) -> Value {
     serde_json::json!({ "type": "object", "anyOf": [success, refusal_envelope_schema()] })
 }

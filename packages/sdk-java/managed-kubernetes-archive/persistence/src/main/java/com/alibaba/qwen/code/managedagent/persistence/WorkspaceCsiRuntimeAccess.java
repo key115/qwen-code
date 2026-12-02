@@ -45,7 +45,7 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 
-/** Original private Session context, readback and qualified finite file execution. */
+/** Original private Session context, readback and qualified finite file execution. （元の非公開セッションのコンテキスト、状態の読み戻し、条件を満たした範囲内での有限のファイル操作を扱う。） */
 public final class WorkspaceCsiRuntimeAccess implements HarnessSessionResolver, RuntimeTransport {
     private static final ObjectMapper JSON = new ObjectMapper().enable(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS);
     private final JdbcTemplate jdbc;

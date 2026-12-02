@@ -36,6 +36,13 @@ vi.mock('../index.js', async (importOriginal) => {
 // `importOriginal`: consumers such as `worktreeCleanup.ts` statically import
 // constants and helpers (slug pattern, branch prefix, session markers) and
 // would blow up at load time if vitest replaced the whole module surface.
+//
+// 日本語
+// 実際の Git 操作を避けるため、ArenaManager が呼ぶ静的メソッドも含めて
+// GitWorktreeService をモックします。ほかのエクスポートは importOriginal から保持します。
+// worktreeCleanup.ts などが slug の形式やブランチ名の接頭辞、
+// セッションのマーカーなどの定数と補助関数を静的に読み込むためです。
+// Vitest がモジュール全体を置き換えると、それらの読み込み時に失敗します。
 vi.mock('../../services/gitWorktreeService.js', async (importOriginal) => {
   const actual =
     await importOriginal<
@@ -50,6 +57,9 @@ vi.mock('../../services/gitWorktreeService.js', async (importOriginal) => {
     applyWorktreeChanges: hoistedMockApplyWorktreeChanges,
   }));
   // Static methods called by ArenaManager
+  //
+  // 日本語
+  // ArenaManager が呼ぶ静的メソッドです。
   (MockClass as unknown as Record<string, unknown>)['getBaseDir'] = () =>
     path.join(os.tmpdir(), 'arena-mock');
   (MockClass as unknown as Record<string, unknown>)['getSessionDir'] = (
@@ -62,6 +72,9 @@ vi.mock('../../services/gitWorktreeService.js', async (importOriginal) => {
 });
 
 // Mock the Config class
+//
+// 日本語
+// Config クラスをモックします。
 const createMockConfig = (
   workingDir: string,
   arenaSettings: Record<string, unknown> = {},
@@ -76,6 +89,11 @@ const createMockConfig = (
   // Read by resolveMainSessionOutputStyle: the peer inherits the style the
   // main session actually carries, so the main session's prompt-override and
   // interaction-mode state is part of that decision.
+  //
+  // 日本語
+  // resolveMainSessionOutputStyle が参照します。並行実行するエージェントは
+  // メインセッションの実際のスタイルを継承するため、メインセッションの
+  // プロンプト上書きと操作モードも判定に使います。
   getSystemPrompt: (): string | undefined => undefined,
   getExperimentalZedIntegration: () => false,
   isInteractive: () => true,
@@ -104,7 +122,7 @@ describe('ArenaManager', () => {
 
   const newManager = (overrides: object = {}) =>
     new ArenaManager({ ...mockConfig, ...overrides } as never);
-  /** Starts a manager (config overrides, extra start options) to completion. */
+  /** Starts a manager (config overrides, extra start options) to completion. （設定の上書きと追加の起動オプションでマネージャーを起動し、完了まで待ちます。） */
   const startWith = async (overrides: object = {}, opts: object = {}) => {
     const manager = newManager(overrides);
     const result = await manager.start({
@@ -113,7 +131,7 @@ describe('ArenaManager', () => {
     });
     return { manager, result };
   };
-  /** Asserts both agents were spawned; returns each spawn's inProcess config. */
+  /** Asserts both agents were spawned; returns each spawn's inProcess config. （両方のエージェントが起動したことを確認し、それぞれの inProcess 設定を返します。） */
   const spawnedInProcess = () => {
     expect(mockBackend.spawnAgent).toHaveBeenCalledTimes(2);
     return mockBackend.spawnAgent.mock.calls.map(
@@ -125,8 +143,14 @@ describe('ArenaManager', () => {
 
   beforeEach(async () => {
     // Create a temp directory - no need for git repo since we mock GitWorktreeService
+    //
+    // 日本語
+    // 一時ディレクトリを作ります。GitWorktreeService をモックするので Git リポジトリは不要です。
     tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'arena-test-'));
     // Use tempDir as worktreeBaseDir to avoid slow filesystem access in deriveWorktreeDirName
+    //
+    // 日本語
+    // deriveWorktreeDirName で時間のかかるファイル操作を避けるため、tempDir を worktreeBaseDir に指定します。
     mockConfig = createMockConfig(tempDir, { worktreeBaseDir: tempDir });
 
     mockBackend = createMockBackend();
@@ -177,6 +201,9 @@ describe('ArenaManager', () => {
       await fs.rm(tempDir, { recursive: true, force: true });
     } catch {
       // Ignore cleanup errors
+      //
+      // 日本語
+      // 後片付けのエラーは無視します。
     }
   });
 
@@ -380,6 +407,10 @@ describe('ArenaManager', () => {
 
       // Both agents should have been spawned with chatHistory in
       // the inProcess config.
+      //
+      // 日本語
+      // 両方のエージェントの起動時に、inProcess 設定の
+      // chatHistory を渡します。
       for (const inProcess of spawnedInProcess()) {
         expect(inProcess?.chatHistory).toEqual(chatHistory);
       }
@@ -399,6 +430,13 @@ describe('ArenaManager', () => {
       // interactive prompt, telling workers to ask questions no one can
       // answer. The headless variant's single-turn marker is absent from
       // every other interaction mode.
+      //
+      // 日本語
+      // Arena のワーカーは非対話で動くため、ArenaManager は getCoreSystemPrompt の
+      // 第 4 引数へ 'headless' を渡します。指定しないと対話用プロンプトに戻り、
+      // 答える人がいない質問をワーカーに促します。
+      // ヘッドレス用の一ターンで終える指示は、
+      // ほかの操作モードにはありません。
       mockBackend.type = 'in-process';
       await startWith({
         getOutputStyle: () => getBuiltInOutputStyle('Concise'),
@@ -418,6 +456,12 @@ describe('ArenaManager', () => {
     // keep the software-engineering guidance — Verify, Report outcomes
     // faithfully — that a `keepCodingInstructions: false` style deletes from
     // the base prompt.
+    //
+    // 日本語
+    // 並行実行するエージェントは評価対象になる差分を作る必要があるため、
+    // 検証を行い、結果を正確に報告するという開発時の指示を維持します。
+    // keepCodingInstructions: false のスタイルは、
+    // 基本プロンプトからこの指示を取り除きます。
     it('does not let a style strip the coding instructions from a peer', async () => {
       mockBackend.type = 'in-process';
       const haiku = {
@@ -437,6 +481,10 @@ describe('ArenaManager', () => {
 
     // A replaced main-session prompt carries no style section; the peer must
     // not reintroduce one the main session deliberately dropped.
+    //
+    // 日本語
+    // メインセッションがプロンプトを置き換えてスタイルの節を持たない場合、
+    // 並行実行するエージェントが、意図的に除いた節を再び追加してはいけません。
     it('gives a peer no style when a custom system prompt replaces the main one', async () => {
       mockBackend.type = 'in-process';
       await startWith({
@@ -454,6 +502,12 @@ describe('ArenaManager', () => {
       // section itself (buildChatSystemPrompt), and the per-agent Config
       // inherits a non-empty getAutoMemoryPrompt() from this base. If
       // ArenaManager also appended it, the section would appear twice.
+      //
+      // 日本語
+      // プロセス内のワーカーの AgentCore は、buildChatSystemPrompt で
+      // 内容が変わり得る自動メモリの節を自分で追加します。
+      // エージェントごとの Config は基の設定から空でない getAutoMemoryPrompt() を継承します。
+      // ArenaManager でも追加すると節が二重になります。
       const marker = '__ARENA_AUTO_MEMORY_MARKER__';
       mockBackend.type = 'in-process';
       await startWith({ getAutoMemoryPrompt: () => marker });
@@ -560,6 +614,9 @@ index 111..222 100644
       });
 
       // Both summaries should hit the single chokepoint generator.
+      //
+      // 日本語
+      // 二つの要約のリクエストは、共通のコンテンツ生成器に届く必要があります。
       expect(summaryGenerateText).toHaveBeenCalledTimes(2);
 
       const allPrompts = summaryGenerateText.mock.calls
@@ -585,6 +642,9 @@ index 111..222 100644
       const manager = newManager();
 
       // Disable auto-exit so agents stay running until we cancel.
+      //
+      // 日本語
+      // キャンセルするまでエージェントを動かせるよう、自動終了を無効にします。
       mockBackend.setAutoExit(false);
 
       const startPromise = manager.start({
@@ -595,6 +655,11 @@ index 111..222 100644
       // Wait until all agents are spawned: they spawn sequentially, and
       // cancelling between spawns would let spawnAgentPty overwrite the
       // CANCELLED status back to RUNNING.
+      //
+      // 日本語
+      // すべてのエージェントが起動するまで待ちます。起動は順に進むため、
+      // 起動と起動の間にキャンセルすると、spawnAgentPty が
+      // CANCELLED の状態を RUNNING に戻すことがあります。
       await waitForCondition(
         () => mockBackend.spawnAgent.mock.calls.length >= 2,
       );
@@ -609,6 +674,9 @@ index 111..222 100644
 
     it('cleanup should release backend and worktree resources after start', async () => {
       // auto-exit is on by default, so agents terminate quickly.
+      //
+      // 日本語
+      // 自動終了は既定で有効なので、エージェントはすぐに終了します。
       const { manager } = await startWith();
 
       await manager.cleanup();
@@ -616,6 +684,10 @@ index 111..222 100644
       expect(mockBackend.cleanup).toHaveBeenCalledTimes(1);
       // cleanupSession gets worktreeDirName (short ID), not the full
       // sessionId: 'test-session' -> 'testsess' (first 8 chars, no dashes).
+      //
+      // 日本語
+      // cleanupSession に渡すのは完全な sessionId ではなく、短い worktreeDirName です。
+      // 'test-session' の場合はハイフンを除いた先頭 8 文字の 'testsess' になります。
       expect(hoistedMockCleanupSession).toHaveBeenCalledWith('testsess');
       expect(manager.getBackend()).toBeNull();
       expect(manager.getSessionId()).toBeUndefined();
@@ -644,6 +716,10 @@ function createMockBackend() {
     spawnAgent: vi.fn(async (config: { agentId: string }) => {
       // By default, simulate immediate agent termination so tests
       // don't hang in waitForAllAgentsSettled.
+      //
+      // 日本語
+      // テストが waitForAllAgentsSettled で待ち続けないよう、
+      // 既定ではエージェントがすぐ終了するようにします。
       if (autoExit) {
         setTimeout(() => onAgentExit?.(config.agentId, 0, null), 5);
       }
@@ -667,7 +743,7 @@ function createMockBackend() {
     resizeAll: vi.fn(),
     getAttachHint: vi.fn().mockReturnValue(null),
     getAgent: vi.fn().mockReturnValue(undefined),
-    /** Disable automatic agent exit for tests that need to control timing. */
+    /** Disable automatic agent exit for tests that need to control timing. （タイミングを制御するテストは、エージェントの自動終了を無効にします。） */
     setAutoExit(value: boolean) {
       autoExit = value;
     },
@@ -716,7 +792,7 @@ function createValidStartOptions() {
   };
 }
 
-/** Polls `predicate`, yielding to the event loop so start() can progress. */
+/** Polls `predicate`, yielding to the event loop so start() can progress. （predicate を繰り返し確認し、各回でイベントループに実行を譲って start() を進めます。） */
 async function waitForCondition(
   predicate: () => boolean,
   timeoutMs = 1000,

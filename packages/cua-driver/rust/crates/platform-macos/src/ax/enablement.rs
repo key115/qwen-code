@@ -1,6 +1,11 @@
 //! Chromium opt-in and readiness are distinct: accepted ManualAccessibility
 //! may still expose only a shell. Only explicit AX observations wait for web
 //! content, using a caller-owned deadline shared with application selection.
+//!
+//! Chromium でアクセシビリティを有効にすることと、コンテンツが読める状態に
+//! なることは別である。ManualAccessibility の設定が受理されても、
+//! 外枠しか取得できない場合がある。Web コンテンツを待つのは AX を明示的に
+//! 観測するときだけで、アプリ選択処理と共通の期限を呼び出し元が管理する。
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -38,6 +43,8 @@ pub(crate) fn process_start_stamp(pid: i32) -> Option<ProcessStartStamp> {
     }
     // SAFETY: proc_pidinfo writes at most `size` bytes into `info` and returns
     // the number of bytes filled (<= size) or <= 0 on failure.
+    // proc_pidinfo が `info` に書き込むのは最大 `size` バイト。
+    // 戻り値は書き込んだバイト数（size 以下）で、失敗時は 0 以下となる。
     unsafe {
         let mut info: libc::proc_bsdinfo = std::mem::zeroed();
         let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
@@ -58,6 +65,9 @@ pub(crate) fn process_start_stamp(pid: i32) -> Option<ProcessStartStamp> {
 // Darwin's public kinfo_proc begins with extern_proc, whose first union is
 // p_starttime. libc does not expose these structs. Keep only the ABI prefix
 // through p_pid; the kernel supplies the full buffer size at runtime.
+// Darwin の公開 kinfo_proc 構造体は extern_proc で始まり、その先頭の共用体に p_starttime が
+// ある。libc はこれらの構造体を公開していないので、ABI の先頭から p_pid までに
+// 必要な定義だけを持つ。バッファ全体のサイズは実行時にカーネルから取得する。
 #[repr(C)]
 struct ProcessInfoPrefix {
     start: libc::timeval,
@@ -78,6 +88,10 @@ fn sysctl_process_start_stamp(pid: i32) -> Option<ProcessStartStamp> {
     // input is allowed. KERN_PROC_PID exposes the same birth identity without
     // changing privileges. A successful query can still return zero bytes if
     // the process exits between these calls.
+    // アクセシビリティ入力が許可されていても、異なる UID を対象と
+    // した PROC_PIDTBSDINFO は EPERM を返す場合がある。KERN_PROC_PID なら、
+    // 権限を変更せず同じプロセスの起動情報を取得できる。2回の呼び出しの間に
+    // プロセスが終了すると、問い合わせが成功しても0バイトが返ることがある。
     unsafe {
         if libc::sysctl(
             mib.as_mut_ptr(),
@@ -163,6 +177,8 @@ fn remember(
     if let Ok(mut cache) = enabled_processes().lock() {
         // Serialize the identity check with publication: an old completion
         // must not overwrite a newer lifetime that was already cached.
+        // プロセスの同一性確認と結果の公開を直列化する。古い処理の完了が、
+        // すでにキャッシュされた新しい世代を上書きしないようにする。
         if process_start_stamp(pid) != Some(stamp) {
             return;
         }
@@ -172,6 +188,8 @@ fn remember(
 }
 
 // Every borrowed root and retained child gets its own remaining AX timeout.
+// 借用したルートと参照を保持した子要素それぞれに、
+// 残り時間に応じた AX タイムアウトを設定する。
 unsafe fn probe_web_area(
     element: AXUIElementRef,
     depth: usize,
@@ -228,6 +246,9 @@ unsafe fn await_web_content(app_element: AXUIElementRef, deadline: Instant) -> b
 
 /// `app_element` must remain a valid application AX element for `pid`.
 /// A missing deadline permits opt-in, but never a materialization wait.
+///
+/// 呼び出し中、`app_element` は `pid` に対応する有効なアプリケーション AX 要素でなければ
+/// ならない。期限を省略した場合も有効化はできるが、コンテンツが現れるまで待つことはない。
 pub(crate) unsafe fn ensure_chromium_ax_enabled(
     pid: i32,
     app_element: AXUIElementRef,
@@ -273,6 +294,8 @@ pub(crate) unsafe fn ensure_chromium_ax_enabled(
 
 // A real walk can discover naturally materialized content during cooldown.
 // That positive evidence also prevents a late timeout from downgrading Ready.
+// クールダウン中でも、実際に走査すると自然に表示可能になったコンテンツを検出することが
+// ある。その観測結果があれば、遅れてタイムアウトが返っても Ready 状態を取り消さない。
 pub(crate) fn complete_chromium_observation(
     pid: i32,
     readiness: ChromiumReadiness,
@@ -297,6 +320,7 @@ mod tests {
         let own = process_start_stamp(std::process::id() as i32);
         assert!(own.is_some(), "own process start time must be readable");
         // Pid 0 is the kernel idle task, not an application input target.
+        // PID 0 はカーネルのアイドルタスクであり、入力先のアプリケーションにはならない。
         assert_eq!(process_start_stamp(0), None);
         assert_eq!(process_start_stamp(-1), None);
         assert_eq!(sysctl_process_start_stamp(0), None);
@@ -323,6 +347,8 @@ mod tests {
     fn distinct_lifetimes_do_not_alias() {
         // Two different processes must not produce identical (pid, stamp)
         // cache keys. Use launchd (pid 1) vs our own process.
+        // 異なる2つのプロセスが同じ (pid, stamp) のキャッシュキーを生成し
+        // てはならない。launchd（PID 1）と現在のプロセスを比較する。
         let own_pid = std::process::id() as i32;
         let own = process_start_stamp(own_pid);
         let launchd = process_start_stamp(1);

@@ -11,11 +11,26 @@
 //! `list_windows` output keeps working unchanged. Each record's `hwnd` is the
 //! UIA element's `NativeWindowHandle` — i.e. an honest Win32 HWND that downstream
 //! code can pass to `GetWindowRect`, `PostMessage`, etc.
+//!
+//! UI Automation（UIA）を使ってトップレベルウィンドウを列挙する。
+//!
+//! デスクトップのルートから UI Automation ツリーをたどり、操作可能なトップレベルウィンドウごと
+//! に1件ずつ返す。WebView2 ホスト、パッケージ化された UWP のフレーム、UI が
+//! コンテナ HWND 内にあるブラウザーなどは、`EnumWindows` では見落とされるか、
+//! 実際と異なる親 HWND が返ることがある。UIA なら本来のタイトルと境界を取得できる。
+//!
+//! 結果は `crate::win32::windows::WindowInfo` と同じ形式で、`WindowInfo` を
+//! 直接返すため、`list_windows` の既存の利用側はそのまま動作する。
+//! 各レコードの `hwnd` には UIA 要素の `NativeWindowHandle` が入り、
+//! 後続処理で `GetWindowRect` や `PostMessage` などに渡せる実在の Win32 HWND になる。
 
 // We pattern-match against `UIA_*ControlTypeId` constants from the `windows`
 // crate, which use mixed case we can't rename. The lint's suggested rewrite
 // (UIA_BUTTON_CONTROL_TYPE_ID) would silently shadow the external constant
 // with a fresh local binding and break the match. Mirrors overlay.rs:12.
+// `windows` クレートの定数 `UIA_*ControlTypeId` は大文字・小文字が混在する名前で、
+// こちらで変更できない。lint が提案する UIA_BUTTON_CONTROL_TYPE_ID への書き換えは外部定数を
+// 新しいローカル束縛で隠してしまい、パターン照合を壊す。overlay.rs の12行目と同じ事情。
 #![allow(non_upper_case_globals)]
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -52,10 +67,19 @@ use crate::win32::windows::WindowInfo;
 /// Returned by `CoInitializeEx` when something else (a previous call in the
 /// same task, or a library on the same OS thread) picked a different
 /// apartment. Safe to ignore — COM is up either way.
+///
+/// このスレッドで COM が別のモードで初期化済みであることを示す HRESULT。同じタスク内の
+/// 過去の呼び出しや、同一 OS スレッド上のライブラリが別のアパートメントを選択済みのとき
+/// に `CoInitializeEx` が返す。いずれの場合も COM はすでに利用できるため無視してよい。
 const RPC_E_CHANGED_MODE: i32 = -2147417850; // 0x80010106
 /// Desktop child enumeration: one wedged provider must not stall list_windows.
+///
+/// デスクトップの子を列挙するときは、1つのプロバイダーが応答し
+/// なくても list_windows 全体が停止し続けないようにする。
 const DESKTOP_CALL_TIMEOUT: Duration = Duration::from_secs(2);
 /// Subtree scans: keep the pre-existing interactive operation budget.
+///
+/// 部分ツリーの走査には、従来の対話操作向けの制限時間を使う。
 const SUBTREE_OP_TIMEOUT: Duration = Duration::from_secs(4);
 const UIA_RECOVERY_COOLDOWN: Duration = Duration::from_secs(30);
 
@@ -71,6 +95,13 @@ enum UiaDeadlineError {
 /// The gate therefore remains owned by a timed-out worker until that worker
 /// actually returns. Retries fail fast instead of stranding more threads. Once
 /// the provider recovers, the worker releases the gate after a short cooldown.
+///
+/// ブロックし得る UIA 呼び出しを、プロセス全体で同時に1つに制限する。
+///
+/// Windows には、別スレッドで実行中の COM プロバイダー呼び出しを安全に
+/// 取り消す方法がない。このため、タイムアウトしたワーカーが実際に復帰する
+/// まで実行枠を保持する。その間の再試行は即座に失敗させ、待たされたスレッドを
+/// 増やさない。プロバイダーが回復したら短い待機時間のあとで実行枠を解放する。
 struct UiaSingleFlight {
     in_flight: AtomicBool,
     cooldown_until_ms: AtomicU64,
@@ -184,6 +215,7 @@ fn uia_single_flight() -> &'static Arc<UiaSingleFlight> {
 
 fn now_ms() -> u64 {
     // Monotonic: cooldown must not depend on wall-clock jumps.
+    // クールダウンの時間がシステム時計の変更に左右されないよう、単調時計を使う。
     static START: OnceLock<Instant> = OnceLock::new();
     START.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
@@ -239,6 +271,8 @@ impl Drop for ComInit {
 }
 
 /// Build an IUIAutomation instance after COM is initialized.
+///
+/// COM の初期化後に IUIAutomation のインスタンスを作る。
 fn get_uia() -> Option<IUIAutomation> {
     match unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) } {
         Ok(a) => Some(a),
@@ -259,6 +293,16 @@ fn get_uia() -> Option<IUIAutomation> {
 ///
 /// Returns an empty vec on any UIA failure — callers should treat UIA as a
 /// best-effort source and union with `EnumWindows`.
+///
+/// UI Automation から見えるトップレベルウィンドウを列挙する。
+///
+/// UIA デスクトップルートの直下の要素のうち、画面外でなく、`NativeWindowHandle` が
+/// null でなく、列挙対象のウィンドウとして解決できるものごとに `WindowInfo` を
+/// 返す。タイトルのないウィンドウも含む。ドライバーの残りの処理は HWND を
+/// キーに使うので、HWND が 0 となる純粋な UIA 仮想要素（まれ）は除く。
+///
+/// UIA の処理に失敗すると空のベクターを返す。呼び出し元は UIA を
+/// 可能な範囲で情報を補う取得元として使い、`EnumWindows` の結果と統合する。
 pub fn enumerate_top_level_windows() -> Vec<WindowInfo> {
     match run_uia_with_deadline(
         "desktop enumeration",
@@ -275,6 +319,7 @@ pub fn enumerate_top_level_windows() -> Vec<WindowInfo> {
 
 fn enumerate_top_level_windows_unbounded() -> Vec<WindowInfo> {
     // Keep this first so COM interfaces drop before CoUninitialize.
+    // CoUninitialize の前に UIA インターフェースが解放されるよう、これを先に宣言する。
     let _com = ComInit::new();
     let uia = match get_uia() {
         Some(u) => u,
@@ -322,6 +367,9 @@ fn enumerate_top_level_windows_unbounded() -> Vec<WindowInfo> {
 /// Exercise the real desktop enumeration call shape for `cua-driver doctor`
 /// without allowing health checks to bypass the process-wide single-flight
 /// bound used by window and interaction tools.
+///
+/// `cua-driver doctor` の診断でも実際のデスクトップ列挙と同じ呼び方を試す。ヘルスチェックに
+/// もウィンドウ・操作ツールと同じ、プロセス全体で同時に1つという上限を適用する。
 pub(crate) fn probe_desktop_availability() -> Result<(), String> {
     match run_uia_with_deadline(
         "health probe",
@@ -346,6 +394,7 @@ pub(crate) fn probe_desktop_availability() -> Result<(), String> {
 
 fn probe_desktop_availability_unbounded() -> Result<(), String> {
     // Declared first so UIA interfaces are released before COM is uninitialized.
+    // COM の終了前に UIA インターフェースを解放できるよう、先頭で宣言する。
     let _com = ComInit::new();
     let automation =
         get_uia().ok_or_else(|| "CoCreateInstance(CUIAutomation) failed".to_owned())?;
@@ -413,6 +462,44 @@ fn probe_desktop_availability_unbounded() -> Result<(), String> {
 /// matters for canvases, panes, and custom-drawn surfaces where Invoke would
 /// fire `mousedown` at the element centre — losing the caller's pixel
 /// precision (see #1621).
+///
+/// `hwnd` をルートとする UIA 部分ツリー内で画面座標 `(sx, sy)` を検索する。
+/// その点を境界矩形に含み `InvokePattern` に対応する最も深い子孫に `Invoke` を
+/// 実行する。該当する要素が見つかり `Invoke()` が成功した場合だけ `true` を返す。
+///
+/// デスクトップ全体の `ElementFromPoint` を使わず、
+/// 指定ウィンドウの中を走査する理由は次のとおり。
+///
+/// 1. ウィンドウの重なり順。デスクトップの `(sx, sy)` で最前面にあるの
+/// が別のウィンドウ（端末や、対象に重なったブラウザーなど）であれば、
+/// `ElementFromPoint` はその要素を返し、`hwnd` の内側には届かない。座標を
+/// 指定した呼び出し元は対象 HWND をすでに特定しているので、その指定を使う。
+///
+/// 2. UWP／パッケージアプリのホスト。`ApplicationFrameHost.exe` は外側のホストで、
+/// 実際のコンテンツは `CalculatorApp.exe` など別のプロセス内にある。`ElementFromPoint` が
+/// 別プロセスの子まで降りず、`InvokePattern` のない外枠の Pane を返す事例がある。
+/// フレームの UIA 要素をルートとして `TreeScope_Subtree` で走査すれば、その子にも到達できる。
+///
+/// 3. 画像を基準にする操作の契約。エージェントは特定のウィンドウの
+/// 画像を取得し、その画像上のピクセルを指定している。その
+/// 意図どおり、そのウィンドウのツリー内だけにクリックを届ける。
+///
+/// UWP、WebView2、パッケージアプリに対するクリックの `(x, y)` 経路で、フォーカスを移さずに
+/// 操作するために使う。UWP は HWND のメッセージキューではなく `Windows.UI.Input` で入力を
+/// 配送するため、`PostMessage(WM_LBUTTONDOWN)` を送っても何も起きない。ここで `false` が
+/// 返れば PostMessage に戻す。たとえば、指定した位置の Win32 ネイティブコントロールに
+/// UIA InvokePattern がない場合や、利用できる UIA ツリーを持たないアプリが該当する。
+///
+/// `ElementFromHandle(hwnd)` でルートを求め、`FindAll(TreeScope_Subtree, TrueCondition)` で
+/// ルートを含む部分ツリーを列挙する。要素が1つだけのウィンドウでも位置を照合できる。
+/// `CurrentBoundingRectangle` が点を含み、`InvokePattern` に対応する要素から
+/// 面積が最小のものを選び、深さを追跡せずに最も深い要素を近似する。コントロールの
+/// 主操作に座標が影響しない場合に `true` を返す。つまり、境界内のどの点を指定し
+/// ても、UIA の `Invoke()` とその要素をクリックすることの意味が同じ場合である。
+///
+/// `x, y` でのクリックを UIA の Invoke にするか、そのままの座標で PostMessage に
+/// 回すかを決める。キャンバスやペイン、独自描画面で Invoke を使うと、要素の
+/// 中心で `mousedown` が起き、指定ピクセルが失われるため、この区別が必要（#1621）。
 fn is_coord_independent_action(elem: &IUIAutomationElement) -> bool {
     let ct: UIA_CONTROLTYPE_ID = match unsafe { elem.CurrentControlType() } {
         Ok(t) => t,
@@ -439,6 +526,8 @@ fn point_pattern_available<T>(
         Ok(_) => Ok(true),
         // GetCurrentPattern returns a null interface for an unsupported pattern;
         // windows-rs 0.58 represents that successful null result as Error::empty().
+        // 未対応のパターンに対して GetCurrentPattern は null インターフェースを返す。
+        // windows-rs 0.58 ではこの成功時の null が Error::empty() として表される。
         Err(error)
             if error.code().is_ok()
                 || error.code() == windows::Win32::Foundation::E_NOINTERFACE
@@ -489,6 +578,7 @@ fn try_invoke_in_window_at_point_unbounded(
 ) -> PointInvokeOutcome {
     use PointInvokeOutcome::{Invoked, Miss, Timeout, Unavailable, Unconfirmed};
     // Keep this first so COM interfaces drop before CoUninitialize.
+    // CoUninitialize の前に UIA インターフェースが解放されるよう、これを先に宣言する。
     let _com = ComInit::new();
     if hwnd == 0 {
         return Unavailable;
@@ -541,6 +631,10 @@ fn try_invoke_in_window_at_point_unbounded(
             // Invoke does nothing on them, only Expand opens the submenu.
             // (See FreeCAD finding 2026-05-21: clicking File menu via Invoke
             // returned ✅ but the menu never opened.)
+            // InvokePattern または ExpandCollapsePattern のどちらかを持つ要素を
+            // 受け付ける。Qt のメニューバー項目は両方を公開するが、Invoke は何もせず、
+            // サブメニューを開くのは Expand だけ。2026-05-21 の FreeCAD の調査では、
+            // File メニューに Invoke を実行すると成功が返ったのにメニューは開かなかった。
             let has_invoke =
                 match point_pattern_available(elem.GetCurrentPattern(UIA_InvokePatternId)) {
                     Ok(available) => available,
@@ -569,6 +663,13 @@ fn try_invoke_in_window_at_point_unbounded(
             // have a single primary action whose location is the element
             // itself — Invoke is the right path for those. Everything
             // else falls through to PostMessage with the literal coords.
+            // 座標指定のクリックでは、コントロールの主操作が位置に依存しない要素だけを受け付ける。
+            // UIA の `Invoke()` は指定された (sx, sy) を無視し、要素の中心で既定の操作を
+            // 実行する。Pane、Image、Custom、Document、Group などでは座標の意味が失われる。
+            // #1621 では `click(canvas, x=110, y=677)` が成功を報告したのに、実際の `mousedown` は
+            // 中央の (152, 77) で起きた。ボタン、メニュー項目、リンク、タブ項目、リスト項目、
+            // チェックボックス、ラジオボタン、分割ボタン、ツリー項目は要素自体が主操作の
+            // 対象なので Invoke が適している。それ以外は元の座標を使う PostMessage に回す。
             if !is_coord_independent_action(&elem) {
                 continue;
             }
@@ -601,6 +702,10 @@ fn try_invoke_in_window_at_point_unbounded(
         // submenu" — Invoke would be a no-op. Prefer ExpandCollapse.Expand
         // in that case. Pure-Invoke leaves (buttons, links, etc.) go
         // through Invoke as before.
+        // メニュー項目で Invoke と ExpandCollapse が両方公開されている場合、
+        // ほとんどはサブメニューを開くためのトップレベルの MenuItem で、
+        // Invoke は何もしない。その場合は ExpandCollapse.Expand を優先する。
+        // ボタンやリンクなど Invoke だけに対応する末端要素は従来どおり Invoke を使う。
         let winner_has_expand = match point_pattern_available(
             winner
                 .GetCurrentPattern(windows::Win32::UI::Accessibility::UIA_ExpandCollapsePatternId),
@@ -614,12 +719,15 @@ fn try_invoke_in_window_at_point_unbounded(
         // UWP foreground-steal bypass: gate the entire activation block on
         // `is_xaml_host_hwnd(hwnd)`. For non-XAML hosts the closure is a
         // straight passthrough.
+        // UWP ホストが勝手に前面に出るのを抑える処理は、`is_xaml_host_hwnd(hwnd)` を条件に
+        // 操作ブロック全体へ適用する。XAML 以外のホストではクロージャをそのまま実行する。
         crate::uia::fg_bypass::run_with_uwp_bypass(hwnd, || {
             if cancelled.load(Ordering::Acquire) {
                 return Timeout;
             }
             if winner_has_expand {
                 // A failed activation may already have taken effect. Do not replay it.
+                // 操作が失敗を返しても、実際には適用済みかもしれない。再実行しないこと。
                 if let Ok(pat) = winner.GetCurrentPattern(
                     windows::Win32::UI::Accessibility::UIA_ExpandCollapsePatternId,
                 ) {
@@ -663,6 +771,13 @@ fn try_invoke_in_window_at_point_unbounded(
 /// their keyboard accelerators are surfaced through UI Automation instead.
 /// This helper keeps that routing narrow by requiring an advertised
 /// AcceleratorKey match before invoking anything.
+///
+/// `hwnd` の子孫のうち UIA の `AcceleratorKey` プロパティが `combo`（例は
+/// `ctrl+s`）に一致するものを見つけ、その `InvokePattern` を実行する。
+///
+/// 最近の XAML／WinUI／UWP アプリは、投稿された WM_KEYDOWN と WM_KEYUP を
+/// 処理せず、ショートカットを UI Automation 経由で公開する。このヘルパーは、
+/// 操作を呼び出す前に公開された AcceleratorKey の一致を必須とし、対象を絞る。
 pub fn try_invoke_accelerator_in_window(hwnd: isize, combo: &str) -> anyhow::Result<(bool, usize)> {
     let combo = combo.to_owned();
     run_uia_with_deadline_cancelable(
@@ -695,6 +810,7 @@ fn try_invoke_accelerator_in_window_unbounded(
     cancelled: &AtomicBool,
 ) -> anyhow::Result<(bool, usize)> {
     // Keep this first so COM interfaces drop before CoUninitialize.
+    // CoUninitialize の前に UIA インターフェースが解放されるよう、これを先に宣言する。
     let _com = ComInit::new();
     if hwnd == 0 {
         bail!("invalid target hwnd 0");
@@ -729,6 +845,8 @@ fn try_invoke_accelerator_in_window_unbounded(
             };
             // Primary match: the UIA AcceleratorKey property — the conventional
             // place a WinUI / XAML control advertises its shortcut.
+            // まず、WinUI／XAML のコントロールが通常ショートカットを
+            // 公開する UIA の AcceleratorKey プロパティを照合する。
             let mut accelerator: Option<String> =
                 read_current_bstr(&elem, UIA_AcceleratorKeyPropertyId);
             // Fallback match: many shipping XAML apps (e.g. modern Notepad)
@@ -736,6 +854,9 @@ fn try_invoke_accelerator_in_window_unbounded(
             // in the visible element name as a parenthetical hint like
             // "Bold (Ctrl+B)". Scan the Name property for that pattern so
             // toolbar buttons remain reachable via hotkey.
+            // 現行のメモ帳など、多くの XAML アプリは AcceleratorKey を設定せず、目に
+            // 見える要素名の末尾に「Bold (Ctrl+B)」のようなヒントを載せる。この形式が Name 属性に
+            // あるかも調べ、ツールバーボタンをショートカットで操作できるようにする。
             if accelerator.is_none() {
                 if let Some(name) =
                     read_current_bstr(&elem, windows::Win32::UI::Accessibility::UIA_NamePropertyId)
@@ -771,6 +892,11 @@ fn try_invoke_accelerator_in_window_unbounded(
             // as a TogglePattern button — calling .Invoke on it returns the
             // misleading "operation completed successfully (0x00000000)"
             // error because Invoke isn't supported on the element.
+            // XAML のコントロールによって有効化に使うパターンは異なる。保存ボタンは Invoke、
+            // 太字の切り替えは Toggle、リスト項目は SelectionItem を使う。通常の
+            // ショートカット処理である Invoke を先に試し、次に太字や斜体向けの Toggle を試す。
+            // 特にメモ帳の「太字」は TogglePattern のボタンであり、対応しない .Invoke を呼ぶと
+            // 「operation completed successfully (0x00000000)」という紛らわしいエラーが返る。
             match try_invoke_via_patterns(&elem, hwnd, cancelled) {
                 Ok(true) => return Ok((true, count as usize)),
                 Ok(false) => {
@@ -883,12 +1009,24 @@ fn accelerator_modifier_rank(value: &str) -> Option<usize> {
 /// succeeded. `Ok(false)` means the element exposes neither pattern (caller
 /// should surface an actionable error). `Err` means a pattern was found but
 /// its call failed (caller should surface the underlying error).
+///
+/// UIA 要素を次の優先順で操作する。ボタンやメニュー項目などがアクションを実行する
+/// InvokePattern を先に試し、次に太字や斜体のような2状態を切り替える TogglePattern を試す。
+///
+/// `host_hwnd` は要素を含むトップレベル HWND。UWP の前面化を
+/// 抑える処理（`crate::uia::fg_bypass` 参照）を使う条件になる。
+/// 不明なら `0` を渡すと、この処理を介さずに Invoke または Toggle を実行する。
+///
+/// パターンがあり Invoke または Toggle の呼び出しに成功したら `Ok(true)` を返す。
+/// `Ok(false)` はどちらのパターンもなく、呼び出し元が対処の分かるエラーを報告すべき場合。
+/// `Err` はパターンはあったが呼び出しに失敗し、そのエラーを伝えるべき場合。
 unsafe fn try_invoke_via_patterns(
     elem: &IUIAutomationElement,
     host_hwnd: isize,
     cancelled: &AtomicBool,
 ) -> anyhow::Result<bool> {
     // Invoke first — that's what most accelerator-targeted controls advertise.
+    // ショートカットで対象となる多くのコントロールが公開する Invoke を最初に試す。
     if let Ok(pattern) = elem.GetCurrentPattern(UIA_InvokePatternId) {
         if let Ok(inv) = pattern.cast::<IUIAutomationInvokePattern>() {
             if cancelled.load(Ordering::Acquire) {
@@ -905,6 +1043,7 @@ unsafe fn try_invoke_via_patterns(
         }
     }
     // Toggle next — Bold/Italic/Underline-style toolbar buttons sit here.
+    // 次に Toggle を試す。太字、斜体、下線などのツールバーボタンが該当する。
     if let Ok(pattern) = elem.GetCurrentPattern(UIA_TogglePatternId) {
         if let Ok(tog) = pattern.cast::<IUIAutomationTogglePattern>() {
             if cancelled.load(Ordering::Acquire) {
@@ -928,6 +1067,11 @@ unsafe fn try_invoke_via_patterns(
 /// Notepad) don't set `AcceleratorKey` but encode the shortcut in the visible
 /// name. Returns the parenthesized accelerator string if one is present and
 /// contains a modifier-like token; otherwise `None`.
+///
+/// `"Bold (Ctrl+B)"`、`"Italic (Ctrl+I)"`、`"Save (Ctrl+S)"` のような UIA 要素名から
+/// ショートカットのヒントを取り出す。現行のメモ帳などの XAML アプリは `AcceleratorKey` を
+/// 設定せず、表示名にショートカットを含める。括弧内に修飾キーに相当する
+/// 語があれば、そのショートカット文字列を返し、それ以外は `None` を返す。
 fn extract_shortcut_from_name(name: &str) -> Option<String> {
     let open = name.rfind('(')?;
     let close = name[open..].find(')')?;
@@ -937,6 +1081,8 @@ fn extract_shortcut_from_name(name: &str) -> Option<String> {
     }
     // Require at least one modifier-like token to avoid matching arbitrary
     // parentheticals (e.g. "(2)" or "(beta)").
+    // 「(2)」「(beta)」などの一般的な括弧書きに一致しないよう、
+    // 修飾キーに相当する語が1つ以上含まれることを必須にする。
     let has_modifier = inner.split('+').any(|tok| {
         let t = tok.trim().to_ascii_lowercase();
         matches!(
@@ -953,8 +1099,12 @@ fn extract_shortcut_from_name(name: &str) -> Option<String> {
 
 /// Build a `WindowInfo` from a single UIA child element of the desktop root.
 /// Returns `None` if the element doesn't correspond to a real, on-screen HWND.
+///
+/// デスクトップルート直下の UIA 要素1件から `WindowInfo` を作る。
+/// 画面上に実在する HWND に対応しない場合は `None` を返す。
 unsafe fn window_info_from_uia_element(elem: &IUIAutomationElement) -> Option<WindowInfo> {
     // NativeWindowHandle is an i32-sized handle in UIA; cast to HWND.
+    // UIA の NativeWindowHandle は i32 サイズのハンドルなので、HWND にキャストする。
     let raw = elem.CurrentNativeWindowHandle().ok()?;
     if raw.0.is_null() {
         return None;
@@ -964,6 +1114,9 @@ unsafe fn window_info_from_uia_element(elem: &IUIAutomationElement) -> Option<Wi
     // UIA is authoritative about whether the provider considers the element
     // off-screen. An unknown value is tolerated for normal UIA geometry, but
     // the Win32 fallback below requires an explicit `false`.
+    // プロバイダーが要素を画面外と見なすかは UIA の判断に従う。
+    // 通常の UIA 座標には不明値を許容するが、下の Win32 への
+    // フォールバックでは、画面外かどうかが明示的に `false` でなければならない。
     let is_offscreen = elem.CurrentIsOffscreen().ok().map(|flag| flag.as_bool());
     if let Some(true) = is_offscreen {
         return None;
@@ -980,6 +1133,8 @@ unsafe fn window_info_from_uia_element(elem: &IUIAutomationElement) -> Option<Wi
 
     // A UIA desktop child must still resolve to the same top-level HWND.
     // Reject child/inherited handles before reading any identity or geometry.
+    // UIA のデスクトップ直下の子が同じトップレベル HWND に対応することを確認する。
+    // 識別情報や座標を読む前に、子ウィンドウや上位から引き継いだハンドルを除く。
     if GetAncestor(hwnd, GA_ROOT) != hwnd {
         return None;
     }
@@ -988,6 +1143,9 @@ unsafe fn window_info_from_uia_element(elem: &IUIAutomationElement) -> Option<Wi
     // the UIA ProcessId property here because the rest of the driver indexes
     // windows by (hwnd, pid) tuples obtained from `GetWindowThreadProcessId`,
     // and we want bit-identical agreement.
+    // PID は標準の Win32 経路で解決し、UIA の ProcessId 属性は
+    // 採用しない。ドライバーの残りの部分が `GetWindowThreadProcessId`
+    // 由来の (hwnd, pid) をキーに使うので、ここでも完全に一致させる。
     let mut pid: u32 = 0;
     let thread_id = GetWindowThreadProcessId(hwnd, Some(&mut pid));
     if thread_id == 0 || pid == 0 {
@@ -998,6 +1156,9 @@ unsafe fn window_info_from_uia_element(elem: &IUIAutomationElement) -> Option<Wi
         // The element came from this process's UIA desktop root, which already
         // constrains it to the caller's desktop and session. For the exceptional
         // Win32 path, also require an explicitly on-screen, capturable window.
+        // このプロセスの UIA デスクトップルートから得た要素は、元から呼び出し元の
+        // デスクトップとセッションに限定される。例外的に Win32 経路を用いる場合はさらに、
+        // ウィンドウが明示的に画面上にあり、キャプチャ可能であることを必須とする。
         if is_offscreen != Some(false)
             || !IsWindowVisible(hwnd).as_bool()
             || IsIconic(hwnd).as_bool()
@@ -1016,6 +1177,8 @@ unsafe fn window_info_from_uia_element(elem: &IUIAutomationElement) -> Option<Wi
     if prefer_win32_bounds {
         // Re-read both sides of the identity after geometry lookup so a stale
         // or reused HWND cannot be accepted as the original UIA window.
+        // 座標を取得したあと、UIA と HWND の同一性を双方で確認し直し、古い HWND
+        // や再利用された HWND を元の UIA ウィンドウとして受け入れないようにする。
         let mut pid_after = 0u32;
         let thread_after = GetWindowThreadProcessId(hwnd, Some(&mut pid_after));
         if !IsWindow(hwnd).as_bool()
@@ -1037,6 +1200,11 @@ unsafe fn window_info_from_uia_element(elem: &IUIAutomationElement) -> Option<Wi
     // from any caller already keyed on the GetWindowText value.
     // Empty captions are legitimate for WPF, borderless, splash, and custom-
     // chrome windows, so title is display metadata rather than a filter.
+    // ウィンドウ名は EnumWindows 経路と揃えるため Win32 の GetWindowTextW を優先する。
+    // UIA の `CurrentName` は OS のキャプションでなく、タブのタイトルなど支援技術向けの
+    // 名前を返すことがあり、GetWindowText の値を使っている利用側と食い違う。
+    // WPF、枠なし、スプラッシュ、独自の枠を描く各ウィンドウでは空の名前も
+    // 有効なので、タイトルは表示情報として扱い、列挙の絞り込みには使わない。
     let title = crate::win32::windows::window_title(hwnd);
 
     Some(WindowInfo {
@@ -1087,6 +1255,10 @@ fn select_window_rect(
 /// Bounds via DWM extended frame (excludes drop-shadow on W11) with
 /// `GetWindowRect` fallback. Invalid UIA geometry prefers the latter directly.
 /// The driver is Per-Monitor V2 aware, so both sources use physical pixels.
+///
+/// 境界は DWM の拡張フレーム（Windows 11 のドロップシャドウを除く）から取得し、
+/// 失敗時は `GetWindowRect` を使う。UIA の座標が無効なら後者を直接優先する。
+/// ドライバーは Per-Monitor V2 対応なので、どちらの値も物理ピクセル単位。
 fn window_bounds(hwnd: HWND, prefer_win32: bool) -> Option<(i32, i32, i32, i32)> {
     unsafe {
         let mut dwm_rect = RECT::default();
@@ -1101,6 +1273,8 @@ fn window_bounds(hwnd: HWND, prefer_win32: bool) -> Option<(i32, i32, i32, i32)>
 
         // API success does not guarantee usable geometry. This is the actual
         // source-selection rule: invalid DWM data falls through to Win32 too.
+        // API が成功しても座標が使えるとは限らない。取得元は実際の
+        // 値を確かめて選び、DWM の値が無効な場合も Win32 に進む。
         let need_win32 = prefer_win32 || dwm_rect.is_none_or(|rect| !rect_is_valid(rect));
         let mut win32_rect = RECT::default();
         let win32_rect = need_win32

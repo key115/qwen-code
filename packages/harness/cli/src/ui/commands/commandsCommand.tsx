@@ -18,10 +18,12 @@ import { CommandsList } from '../components/views/CommandsList.js';
  * Reloads custom commands, then displays an interactive dialog listing
  * all registered slash commands grouped by kind.
  */
+// /commands はカスタムコマンドを再読み込みし、登録されているスラッシュコマンドを種類別に並べた対話式のダイアログを開く。
 async function commandsAction(
   context: CommandContext,
 ): Promise<void | SlashCommandActionReturn> {
   // Reload commands first so the list is up-to-date
+  // 最新の一覧を表示するため、先にコマンドを再読み込みする。
   context.ui.reloadCommands();
 
   return {

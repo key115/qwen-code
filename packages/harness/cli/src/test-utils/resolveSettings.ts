@@ -7,6 +7,7 @@
 
 export * from '../config/settings.js';
 /** Test fixtures use the same initialized service as production. */
+// テストのフィクスチャも本番と同じ初期化済みサービスを使う。
 import { SettingsService } from '@qwen-code/resource';
 import { createCliSettingsService } from '../config/createCliSettingsService.js';
 import {

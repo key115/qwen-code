@@ -201,6 +201,7 @@ describe('static Hook diagnostics', () => {
     await registry.initialize({ emitToFeed: false });
     coreEvents.emit(CoreEvent.HookDiagnosticsChanged, { sessionId: 'session-a' });
     // Even promise continuations complete before the background collection.
+    // Promise の後続処理まで完了してから、バックグラウンドの収集処理が始まる。
     expect(getSettings).not.toHaveBeenCalled();
     expect(publish).not.toHaveBeenCalled();
     await flushBackground();

@@ -7,6 +7,14 @@
 //! `GetDpiForSystem`.
 //!
 //! Hard 4-second per-call timeout.
+//!
+//! `get_screen_size` の動作を参照実装と照合する。
+//!
+//! テキストが Windows 版の `"✅ Main display: WxH pixels @ Sx"` と一致し、
+//! `structuredContent` にスネークケースの `width`、`height`、`scale_factor` が含まれ、
+//! 値が OS の `GetSystemMetrics` と `GetDpiForSystem` の結果に一致することを確かめる。
+//!
+//! 呼び出しごとの厳密なタイムアウトは4秒。
 
 use std::io::{Read, Write};
 use std::time::{Duration, Instant};
@@ -53,6 +61,7 @@ fn main() {
     println!("Response text: {text:?}");
 
     // Parse "✅ Main display: WxH pixels @ Sx" by hand.
+    // 「✅ Main display: WxH pixels @ Sx」の各値を直接解析する。
     let rest = text
         .strip_prefix("✅ Main display: ")
         .unwrap_or_else(|| panic!("Text {text:?} missing prefix `✅ Main display: `"));
@@ -71,6 +80,7 @@ fn main() {
     println!("Parsed text: width={tw} height={th} scale={ts}");
 
     // Verify structuredContent.
+    // structuredContent を確認する。
     let sw = v
         .pointer("/result/structuredContent/width")
         .and_then(|n| n.as_i64())
@@ -89,6 +99,7 @@ fn main() {
     assert!((ts - ss).abs() < 0.001);
 
     // Sanity-check against native APIs.
+    // ネイティブ API の結果と照合して妥当性を確かめる。
     use windows::Win32::UI::HiDpi::GetDpiForSystem;
     use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
     let (nw, nh) = unsafe {

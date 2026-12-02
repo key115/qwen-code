@@ -41,6 +41,11 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * holds, a receipt opens with exactly its input, and a continuation follows
  * a completed predecessor that no other run continues. The authority suite
  * managed-session-authority.session-message.test.ts pins the same rules.
+ *
+ * H4d のストア側の規則（docs/design/2026-10-09-managed-session-messages.md）。session_message
+ * はセッションが保持する子の実行または系譜に結び付き、受領記録を開く際の入力は正確にその受領記録
+ * 自身の入力とする。継続実行が引き継ぐのは完了済みで、ほかの実行がまだ引き継いでいない先行実行
+ * だけである。正本側の managed-session-authority.session-message.test.ts も同じ規則を確認する。
  */
 @SpringBootTest(properties = {
         "spring.datasource.url=jdbc:h2:mem:managed-extension-records;"
@@ -58,6 +63,8 @@ class ManagedSessionMessageStoreTest {
     // Spelled out, not read from the store: the TypeScript HTTP store
     // matches this literal to treat the refusal as a rollbackable
     // non-commit, so renaming the constant must fail here.
+    // ストアから取得せず値を明記する。TypeScript の HTTP ストアはこのリテラルに一致した拒否を
+    // ロールバック可能な未コミットとして扱うため、定数の値を変えた場合はここで失敗する必要がある。
     private static final String LINEAGE = "session_message_lineage_refused";
     private static final String BINDING =
             "An inbound session message opens together with its input, and"
@@ -113,6 +120,7 @@ class ManagedSessionMessageStoreTest {
         assertThat(committed.get(0).get("inputId").textValue())
                 .isEqualTo("message-1:input");
         // A message is not a task: the child run's task alone shows.
+        // メッセージはタスクとして扱わず、表示するのは子の実行に対応するタスクだけである。
         assertThat(records.listTasks(TENANT, parent, null, null, 10).tasks())
                 .hasSize(1);
     }
@@ -163,6 +171,8 @@ class ManagedSessionMessageStoreTest {
                         toChild(parent, "accepting"), "message-1:input"));
         // The target is fixed only at handover, so nothing claims a message
         // to a child before its Session exists.
+        // 配送先が確定するのは引き渡しの時点なので、子セッションの作成前にその子へのメッセージの処理権を
+        // 取るものはない。
         String early = UUID.randomUUID().toString();
         ExtensionRecordJournal earlyJournal = journal(early);
         dispatchChild(early, earlyJournal);
@@ -227,6 +237,7 @@ class ManagedSessionMessageStoreTest {
                         List.of("message-9:input", "message-9:extra"),
                         notification)));
         // Two inputs, two turns, one id: each would still be consumed.
+        // 2 件の入力と 2 つのターンが 1 つの ID を使う場合でも、それぞれの入力が消費される。
         assertRefused("a receipt bundling its input twice", parent, BINDING,
                 () -> journal.commit(journal.requestDomainWithInputs(
                         "message-9:accept", "session_message",
@@ -326,6 +337,7 @@ class ManagedSessionMessageStoreTest {
         assertRefused("a message along another edge", child, LINEAGE,
                 toParent, () -> commit(journal, "message-2:1", sibling, null));
         // The parent may be left for the handover to fix.
+        // 親の指定は、引き渡し時に確定するため未設定のままにできる。
         commitDomain(journal, "message-2:1", "session_message",
                 toParent(child, null, "planned"), List.of(content));
         commitDomain(journal, "message-2:2", "session_message",
@@ -408,6 +420,7 @@ class ManagedSessionMessageStoreTest {
                 taken, () -> commit(settledJournal, "run-z:1",
                         continuation(settled, "run-z"), null, "child_run"));
         // A continuation proven never to have started releases it.
+        // 開始しなかったことが確認された継続実行は、その確保を解除する。
         ObjectNode unstarted = continuation(settled, "run-y");
         unstarted.put("stopReason", "creation_failed");
         unstarted.withObject("/run").put("state", "failed")
@@ -454,6 +467,8 @@ class ManagedSessionMessageStoreTest {
                         continuation(stopped, "run-y"), null, "child_run"));
         // Past the first level the tree root is not this Session, so only
         // the continuation rule binds a continuation to it.
+        // 直下の階層より深い位置では、このセッション自体はツリーのルートではない。このセッションと継続
+        // 実行を結び付けるのは継続の規則だけである。
         String nested = UUID.randomUUID().toString();
         ExtensionRecordJournal nestedJournal = journal(nested);
         settleChildSessionChain(nested, "sent", nestedJournal, input, result,
@@ -475,7 +490,7 @@ class ManagedSessionMessageStoreTest {
         return body;
     }
 
-    /** Commits the child run run-x through its dispatch. */
+    /** Commits the child run run-x through its dispatch. （子の実行 run-x をディスパッチまでコミットする。） */
     private static void dispatchChild(String parent,
             ExtensionRecordJournal journal) {
         CommitResource launch = hookResource("child-input", "managed-input",
@@ -488,7 +503,9 @@ class ManagedSessionMessageStoreTest {
         commitDomain(journal, "agent-2", "child_run", dispatching, List.of());
     }
 
-    /** Commits the child run run-x through its attach to session-child. */
+    /** Commits the child run run-x through its attach to session-child.
+     * 子の実行 run-x を session-child への接続までコミットする。
+     */
     private static void attachChild(String parent,
             ExtensionRecordJournal journal) {
         dispatchChild(parent, journal);
@@ -552,7 +569,7 @@ class ManagedSessionMessageStoreTest {
         return body;
     }
 
-    /** The parent's outbox entry for a message to run-x's Session. */
+    /** The parent's outbox entry for a message to run-x's Session. （run-x のセッション宛てのメッセージについて、親の送信箱にある項目。） */
     private ObjectNode toChild(String parent, String state) {
         return message("outbound", "to_child", parent,
                 "planned".equals(state) ? null : "session-child",
@@ -561,25 +578,28 @@ class ManagedSessionMessageStoreTest {
                 "call-send-1", state);
     }
 
-    /** The parent's receipt of a message run-x's Session sent. */
+    /** The parent's receipt of a message run-x's Session sent. （run-x のセッションから届いたメッセージについて、親が持つ受領記録。） */
     private ObjectNode fromChild(String parent, String state) {
         return message("inbound", "to_parent", "session-child", parent,
                 "message-9:input", null, state);
     }
 
-    /** A child's outbox entry for a message to its parent. */
+    /** A child's outbox entry for a message to its parent. （親宛てのメッセージについて、子の送信箱にある項目。） */
     private ObjectNode toParent(String child, String parent, String state) {
         return message("outbound", "to_parent", child, parent, null,
                 "call-send-2", state);
     }
 
-    /** A child's receipt of a message its parent sent. */
+    /** A child's receipt of a message its parent sent. （親から届いたメッセージについて、子が持つ受領記録。） */
     private ObjectNode toChildFrom(String parent, String child) {
         return message("inbound", "to_child", parent, child,
                 "message-3:input", null, "accepted");
     }
 
     /** Commits {@code body} as a session_message revision, with an input
+     *
+     * body を session_message のリビジョンとしてコミットする。inputId が null でなければ、その ID
+     * を持つ入力も含める。
      * named {@code inputId} when it is not null. */
     private void commit(ExtensionRecordJournal journal, String commandId,
             JsonNode body, String inputId) {
@@ -611,6 +631,8 @@ class ManagedSessionMessageStoreTest {
     }
 
     /** A refused commit is a 409 naming its rule, and leaves no revision
+     *
+     * コミットを拒否したら、拒否した規則を示す 409 を返し、リビジョンを残さない。
      * behind. */
     private void assertRefused(String label, String sessionId,
             String message, ThrowingCallable commit) {

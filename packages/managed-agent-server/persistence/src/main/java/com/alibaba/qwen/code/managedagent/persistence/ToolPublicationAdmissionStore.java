@@ -27,7 +27,9 @@ import java.util.Objects;
 import static com.alibaba.qwen.code.managedagent.contracts.persistence.ToolPublicationContract.require;
 import static com.alibaba.qwen.code.managedagent.contracts.persistence.ToolPublicationContract.text;
 
-/** Joins one frozen publication root and its original receipt in the Session transaction. */
+/** Joins one frozen publication root and its original receipt in the Session transaction.
+ * セッションのトランザクション内で、凍結済みの公開ルート一つと元の受領記録を結び付ける。
+ */
 public final class ToolPublicationAdmissionStore {
     private static final ObjectMapper JSON = new ObjectMapper();
     private final JdbcTemplate jdbc;
@@ -112,6 +114,8 @@ public final class ToolPublicationAdmissionStore {
                 "Admission root is not verified");
         // A lifecycle-authority commit takes placement in checkLifecycleWriter,
         // so its lane keeps placement first (design 2026-11-04-managed-publication-placement).
+        // ライフサイクル権限によるコミットは checkLifecycleWriter で配置ロックを取るため、その経路では
+        // 引き続き配置ロックを最初に取る（設計 2026-11-04-managed-publication-placement）。
         data.lockStagedPlacement(key, publicationId, authority != null);
         String resourceId = (String) candidate.get("resource_id");
         byte[] admissionBytes = data.readResource(key, publicationId, resourceId);
@@ -150,6 +154,11 @@ public final class ToolPublicationAdmissionStore {
             // lifecycle-authority commit (which takes the guard in
             // checkLifecycleWriter) keeps it (design
             // 2026-11-04-managed-publication-tenant-guards, C2).
+            // ライフサイクル権限を持たない通常の受領記録では、テナントの公開ロックを取らない。
+            // 下のジャーナルコミットもこのロックを取らず、この経路は回収と同じくルート、ヘッド、
+            // 公開行の順にロックする。ライフサイクル権限によるコミットでは checkLifecycleWriter
+            // で公開ロックを取るため、引き続きこれを使う（設計
+            // 2026-11-04-managed-publication-tenant-guards、C2）。
             boolean guard = authority != null;
             if (guard) {
                 lockTenant(key);
@@ -220,6 +229,8 @@ public final class ToolPublicationAdmissionStore {
         byte[] records = Base64.getDecoder().decode(request.recordBytesBase64());
         // A cleanup commit takes placement in JournalCommit, after this lane's
         // Session root when the lane skips placement; a receipt never carries one.
+        // 後始末のコミットは JournalCommit で配置ロックを取る。この経路が配置を先に取らない場合は、
+        // セッションルートの後で取ることになる。受領記録に後始末のコミットが含まれることはない。
         require(!HostedCleanupReferences.containsCleanup(records), "Receipt cannot carry hosted cleanup");
         JsonNode receiptEvent = null;
         for (String line : new String(records, StandardCharsets.UTF_8).split("\n")) {
@@ -336,6 +347,7 @@ public final class ToolPublicationAdmissionStore {
     private void lockTenant(JsonNode key) {
         // This lane's publication-guard acquisition, bounded with the shared
         // named-failure mapping (#13800).
+        // この経路での公開ロックの取得に時間制限を設け、共通の名前付きエラーに変換する（#13800）。
         JdbcManagedSessionStore.lockBounded(() -> ToolPublicationRetentionStore.lockTenant(jdbc,
                 text(key, "tenantId"), JdbcManagedSessionStore.GUARD_ACQUIRE_TIMEOUT_SECONDS));
     }

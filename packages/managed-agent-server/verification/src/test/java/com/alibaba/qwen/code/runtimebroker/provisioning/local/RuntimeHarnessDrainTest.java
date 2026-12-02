@@ -1208,6 +1208,8 @@ public class RuntimeHarnessDrainTest {
             assertEquals(0, provisioner.stops);
             // Even with the storage fenced for retirement, one Session's close
             // never stops a shared worker through the loss path.
+            // ストレージが退役のためにフェンスされていても、一つのセッションのクローズで喪失時の経路
+            // を通して共有ワーカーを止めることはない。
             bindings.requestStorageFence("tenant", "storage", "retirement");
             var fenced = assertThrows(ExecutionException.class,
                     () -> service.drainHarnessSession("tenant", "harness").toCompletableFuture().get());

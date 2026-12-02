@@ -133,6 +133,7 @@ export function formatChannelStartupFailures(
       );
     } catch {
       // Malformed daemon responses are ignored rather than rendered.
+      // 形式が不正なデーモンの応答は表示せず読み飛ばす。
     }
   }
   if (rawTruncated === true || rawFailureCount > MAX_CHANNEL_STARTUP_FAILURES) {

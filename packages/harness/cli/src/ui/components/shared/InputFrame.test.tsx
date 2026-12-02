@@ -16,6 +16,8 @@ type BoxProps = React.ComponentProps<typeof Box>;
 
 // The test renderer drops ANSI colors, so the label color is checked on the
 // props the frame hands to Ink; render-border.test.ts covers the emitted codes.
+// テスト用のレンダラーは ANSI の色を取り除くため、ラベルの色は枠が Ink に渡す props で確認する。
+// 出力されるコードは render-border.test.ts が扱う。
 const { boxProps } = vi.hoisted(() => ({
   boxProps: [] as Array<Record<string, unknown>>,
 }));

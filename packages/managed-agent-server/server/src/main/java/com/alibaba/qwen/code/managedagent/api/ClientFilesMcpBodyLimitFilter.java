@@ -31,6 +31,13 @@ import java.util.Map;
  * {@code requirePayloadSize} so an oversized payload is refused identically
  * whether or not it declares a Content-Length, and the read is capped at one
  * byte past the limit so the refusal itself cannot be turned into a buffer.
+ *
+ * 日本語
+ * Spring が {@code @RequestBody} 用にメモリに読み込む前に、中継 MCP リクエスト本文の
+ * サイズを制限する。コントローラーによる中継認証情報の検査はバッファーへの読み込み後なので、サービス側のサイズ検査だけでは、
+ * 認証前にコントロールプレーンが確保するメモリを制限できない。上限はサービスの {@code requirePayloadSize} とそろえ、
+ * Content-Length の有無にかかわらず同じ基準で超過を拒否する。
+ * 超過の判定自体がバッファーを膨らませないよう、読み取るのは上限より 1 バイト多いところまでとする。
  */
 @Component
 @ConditionalOnProperty(prefix = "qwen.managed-agent.client-files", name = "enabled", havingValue = "true")
@@ -48,6 +55,11 @@ public class ClientFilesMcpBodyLimitFilter extends OncePerRequestFilter {
         // Decide on the same normalized path the routing filter uses, so a
         // percent-encoded or matrix-parameter spelling cannot slip past the
         // body bound and still reach the MCP handler.
+        //
+        // 日本語
+        // 本文の制限と MCP ハンドラーのルーティングで判定が食い違わないよう、
+        // ルーティングフィルターと同じ正規化済みパスを使う。
+        // パーセントエンコードとマトリックスパラメーターにも同じ規則を適用する。
         String path = PublicSurface.pathWithinApplication(request);
         return !"POST".equals(request.getMethod())
                 || !path.startsWith("/internal/managed-client-files/")
@@ -77,7 +89,7 @@ public class ClientFilesMcpBodyLimitFilter extends OncePerRequestFilter {
                 Map.of("error", Map.of("code", "client_files_payload_too_large")));
     }
 
-    /** Replays the already-bounded body so Spring reads the cached copy. */
+    /** Replays the already-bounded body so Spring reads the cached copy. （サイズを検査済みの本文を再度読み出せるようにし、Spring はキャッシュしたコピーを読む。） */
     private static final class CachedBodyRequest extends HttpServletRequestWrapper {
         private final byte[] body;
 

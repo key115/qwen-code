@@ -1,4 +1,6 @@
 //! Cross-platform clipboard tools and platform backend seam.
+//!
+//! プラットフォーム共通のクリップボードツールと、OS 固有のバックエンドとの接続点。
 
 use std::sync::Arc;
 

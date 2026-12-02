@@ -28,23 +28,30 @@ import java.util.Set;
 @Repository
 public class JdbcChildWorkspaceStore
         implements ChildWorkspaceStore {
-    /** The merge is in the parent's working tree; only the worktree and the pins remain. */
+    /** The merge is in the parent's working tree; only the worktree and the pins remain.
+     * マージの結果はすでに親の作業ツリーにあり、残るのは worktree とピンだけである。
+     */
 
     /**
      * A discard that replaced a merge before the child's result was pinned:
      * the discard pins it first. Recorded by {@link #requestFinish}, never
      * asked for.
+     *
+     * 子の結果を固定する前のマージを置き換えた破棄。この場合、破棄する前に結果を固定する。
+     * 要求元から指定せず、requestFinish が記録する。
      */
 
-    /** A child Workspace that merges back when its child completes (I2). */
+    /** A child Workspace that merges back when its child completes (I2). （子の完了時に親へマージする子 Workspace（I2）。） */
 
     /**
      * A read-only child Workspace (#13753 I3): its child reads a frozen copy
      * and every finish is a discard.
+     *
+     * 読み取り専用の子 Workspace（#13753 I3）。子は固定したコピーから読み、終了時は常に破棄する。
      */
 
     private static final Set<String> SETTLED_SESSION_STATES = Set.of("CLOSED", "ARCHIVED", "DELETED");
-    /** The columns a transition may set besides the state; anything else is refused. */
+    /** The columns a transition may set besides the state; anything else is refused. （状態遷移で状態以外に設定できる列。これ以外は拒否する。） */
     private static final Set<String> COLUMNS = Set.of("repository_relative", "child_cwd_relative",
             "base_commit", "result_commit", "parent_tree", "merged_tree", "finish_request", "outcome_code",
             "conflict_paths", "last_error");
@@ -55,7 +62,7 @@ public class JdbcChildWorkspaceStore
     }
     private static final WorkspaceOperations.Kind KIND = WorkspaceOperations.Kind.CHILD_WORKSPACE;
 
-    /** One child Workspace row. */
+    /** One child Workspace row. （子 Workspace の1行。） */
 
     private final JdbcTemplate jdbc;
     private final TransactionTemplate transaction;
@@ -68,9 +75,12 @@ public class JdbcChildWorkspaceStore
     /**
      * The id that names a child Workspace's directory and pins: the first
      * 32 hex digits of sha256(tenant NUL parent NUL childRunId).
+     *
+     * 子 Workspace のディレクトリとピンを指す ID。tenant、parent、childRunId を NUL で連結して
+     * SHA-256 を求め、その16進表記の先頭32桁を使う。
      */
 
-    /** Admits a worktree, the mode I1 and I2 prepare. */
+    /** Admits a worktree, the mode I1 and I2 prepare. （I1 と I2 で準備するモードの worktree を受理する。） */
     public Row admit(String tenantId, String parentSessionId, String childRunId,
             ContextBinding parent, long now) {
         return admit(tenantId, parentSessionId, childRunId, parent, WORKTREE, now);
@@ -82,6 +92,10 @@ public class JdbcChildWorkspaceStore
      * run's mode is fixed on its record and kept in the operation's
      * request, which nothing rewrites; a row admitted for the other mode
      * is a conflict, never a second Workspace (#13753 I3).
+     *
+     * 親のバインディングから子実行1件の Workspace 準備を受理する。以前に受理されていれば既存行を
+     * 返す。実行モードは実行記録で固定し、書き換えられない操作要求にも保持する。別モードで受理済みの
+     * 行があれば競合とし、2つ目の Workspace を作らない（#13753 I3）。
      */
     public Row admit(String tenantId, String parentSessionId, String childRunId,
             ContextBinding parent, String workspaceMode, long now) {
@@ -109,6 +123,8 @@ public class JdbcChildWorkspaceStore
             if (operations.find(KIND, childId, true) == null) {
                 // A worktree's request stays exactly as before; only a
                 // snapshot names its mode, so a row without one is a worktree.
+                // worktree の要求形式は従来どおりで、snapshot のみがモードを記載する。モード指定のない行は
+                // worktree である。
                 Map<String, Object> request = new LinkedHashMap<>(Map.of("tenantId", tenantId,
                         "parentSessionId", parentSessionId, "childRunId", childRunId, "childWorkspaceId", childId));
                 if (SNAPSHOT.equals(workspaceMode)) {
@@ -142,6 +158,10 @@ public class JdbcChildWorkspaceStore
      * a ready row, or a discard asked of an ended one. Never a row parked
      * ahead or claimed: every step releases its claim when it ends, so a
      * live claim is a step running right now.
+     *
+     * 次の段階が必要な行。進行中の状態、ready でマージ・破棄を要求済みの行、終了後に破棄を要求された
+     * 行が対象となる。将来まで保留した行や取得済みの行は含めない。各段階は完了時に処理権を解放する
+     * ため、有効な処理権があれば今まさに実行中である。
      */
     public List<Row> findDue(long now, int limit) {
         return jdbc.query(select() + " WHERE o.delivery_state = 'PENDING' AND o.available_at <= ? AND (o.claim_until IS NULL OR o.claim_until <= ?) ORDER BY o.available_at, o.operation_ref LIMIT ?",
@@ -153,6 +173,10 @@ public class JdbcChildWorkspaceStore
      * is unclaimed or its claim expired. A live claim is a step running
      * right now, in this process or another, so even its own worker cannot
      * claim it twice. Answers the claimed row, or null.
+     *
+     * 未取得または処理権が期限切れの場合だけ、1段階分の処理権を取り、取得世代を進める。
+     * 有効な処理権があればこのプロセスまたは別のプロセスで実行中なので、同じワーカーでも二重に取得
+     * できない。取得した行または null を返す。
      */
     public Row claim(Row row, String owner, long now, long leaseMillis) {
         return transaction.execute(status -> {
@@ -179,6 +203,9 @@ public class JdbcChildWorkspaceStore
      * Moves a claimed row from its state to {@code toState}, setting the
      * given columns and clearing the retry bookkeeping. False when the
      * state or the claim moved on: the step must not be reported done.
+     *
+     * 取得した行を元の状態から toState へ進め、指定列を設定して再試行の管理情報を消去する。
+     * 状態か処理権がすでに変わっていれば false で、段階を完了済みと報告しない。
      */
     public boolean transition(Row claimed, String owner, String toState, Map<String, Object> columns, long now) {
         WorkspaceOperations.requireState(KIND, toState);
@@ -215,6 +242,9 @@ public class JdbcChildWorkspaceStore
      * toState} only while its finish request is still {@code finish}, so a
      * discard that replaced an unstarted merge is never overrun by the
      * merge it replaced.
+     *
+     * 取得済みの ready 行に残る終了処理を開始する。終了要求が今も finish に一致するときだけ toState
+     * に進める。開始前のマージを破棄が置き換えた後、以前のマージで破棄を上書きしない。
      */
     public boolean startFinish(Row claimed, String owner, String toState, String finish, long now) {
         return transaction.execute(status -> {
@@ -227,7 +257,9 @@ public class JdbcChildWorkspaceStore
         });
     }
 
-    /** Whether every child Session bound to the row's run is closed (or there is none). */
+    /** Whether every child Session bound to the row's run is closed (or there is none).
+     * 行の実行にバインドされたすべての子 Session が閉鎖済みか、該当する子がいないかどうか。
+     */
     public boolean childSessionsClosed(Row row) {
         return jdbc.queryForList("SELECT status FROM ma_session WHERE tenant_id = ?"
                         + " AND parent_session_id = ? AND parent_child_run_id = ?", String.class,
@@ -235,7 +267,9 @@ public class JdbcChildWorkspaceStore
                 .allMatch(SETTLED_SESSION_STATES::contains);
     }
 
-    /** Parks a claimed row until {@code nextRetryAt}, counting the attempt when asked. */
+    /** Parks a claimed row until {@code nextRetryAt}, counting the attempt when asked.
+     * 取得した行を nextRetryAt まで保留する。指示された場合は試行を数える。
+     */
     public boolean retry(Row claimed, String owner, boolean countAttempt, long nextRetryAt, String error, long now) {
         return transaction.execute(status -> {
             if (!lockClaim(claimed, owner, now)) {
@@ -250,13 +284,13 @@ public class JdbcChildWorkspaceStore
         });
     }
 
-    /** Extends a live claim; false once the claim moved on. */
+    /** Extends a live claim; false once the claim moved on. （有効な処理権を延長する。すでに別の処理権に変わっていれば false。） */
     public boolean renew(Row claimed, String owner, long until, long now) {
         return jdbc.update("UPDATE ma_operation SET claim_until = ?, gmt_modified = ? WHERE operation_ref = ? AND claim_generation = ? AND claim_owner = ? AND claim_until > ?", until, now,
                 ManagedSchemaKeys.identity(operationKey(claimed)), claimed.claimGeneration(), owner, now) == 1;
     }
 
-    /** Gives a claimed row back without touching anything else. */
+    /** Gives a claimed row back without touching anything else. （取得済みの行の処理権だけを返し、他の値は変更しない。） */
     public void release(Row claimed, String owner, long now) {
         jdbc.update("UPDATE ma_operation SET claim_owner = NULL, claim_until = NULL, gmt_modified = ?"
                 + " WHERE operation_ref = ? AND claim_generation = ? AND claim_owner = ?",
@@ -278,6 +312,16 @@ public class JdbcChildWorkspaceStore
      * at the result ref although it does not land. A snapshot's every
      * finish is a discard (#13753 I3), so a merge asked of one is recorded
      * as the discard it is: nothing ever waits for a merge that cannot run.
+     *
+     * 決定事項8の終了要求を記録する。同じ要求ならその行を返す。異なる要求は原則拒否するが、
+     * 開始前のマージ（行が ready）、または競合・阻止で終了したマージを置き換える破棄は許す。
+     * マージには ready 行が必要である。この実行にバインドされた子 Session が開いている間にも要求を
+     * 記録できるが、実行するのはすべて閉じた後である（#13753 I2）。作成時にも同じ行をロックする
+     * ので、終了要求済みの行に新しい子がバインドされることはない。まだ結果を固定していないマージ（未
+     * 開始または固定前に blocked で終了）を置き換える破棄は DISCARD_PINNED と記録する。
+     * マージを要求したのは子が完了したためなので、親に反映しなくても結果の参照に作業を残す。
+     * snapshot の終了はすべて破棄である（#13753 I3）。snapshot へのマージ要求も破棄として記録し、
+     * 実行できないマージを待たないようにする。
      */
     public Row requestFinish(String tenantId, String parentSessionId, String childRunId,
             String finish, long now) {
@@ -317,6 +361,8 @@ public class JdbcChildWorkspaceStore
                 }
                 // A merge not yet started (the row is still ready) yields to
                 // the discard; one that started runs to its end.
+                // まだ開始していないマージ（行は ready）は破棄を優先する。開始済みのマージは最後まで実行
+                // する。
                 if (MERGING.equals(row.state()) || APPLYING.equals(row.state()) || APPLIED.equals(row.state())) {
                     throw new ManagedAgentException(409, "child_workspace_finishing",
                             "The child Workspace is being merged.");
@@ -370,7 +416,7 @@ public class JdbcChildWorkspaceStore
                 workspaceMode(result.getString("request_json")));
     }
 
-    /** The mode a row's request names; a request naming none is a worktree's. */
+    /** The mode a row's request names; a request naming none is a worktree's. （行の要求に記載のモード。指定のない要求は worktree に属する。） */
     static String workspaceMode(String request) {
         try {
             var mode = JSON.readTree(request).path("workspaceMode");
@@ -397,5 +443,5 @@ public class JdbcChildWorkspaceStore
         }
     }
 
-    /** The columns a transition sets, in order. */
+    /** The columns a transition sets, in order. （遷移で設定する列を設定順に並べたもの。） */
 }

@@ -1,4 +1,6 @@
 //! Exact macOS handling for Chrome's browser-owned remote-debugging consent.
+//!
+//! Chrome 自身が表示するリモートデバッグの同意画面を macOS 上で厳密に識別して扱う。
 
 use std::time::{Duration, Instant};
 use std::{collections::HashSet, iter};

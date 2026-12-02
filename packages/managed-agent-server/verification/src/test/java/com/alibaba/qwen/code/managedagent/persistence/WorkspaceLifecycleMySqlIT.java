@@ -240,11 +240,16 @@ class WorkspaceLifecycleMySqlIT extends WorkspaceLifecycleStoreTest {
                     // never queue on tenant-wide rows: neither the sibling
                     // session of the same tenant nor another tenant's session
                     // waits on the in-flight authorisation above (#13800).
+                    // 通常の受付はセッションごとのドレインと先頭行でフェンスを設け、テナント全体の行では待機
+                    // しない。上の認可が処理中でも、同じテナントの別セッションも他テナントのセッションも待た
+                    // ない（#13800）。
                     sameTenant.get().get(5, TimeUnit.SECONDS);
                     differentTenant.get(5, TimeUnit.SECONDS);
                     // The fence that stays is per Session: a second ordinary
                     // authorisation of this same Session queues behind the
                     // open one until it commits.
+                    // 残すフェンスはセッション単位である。同じセッションに対する2件目の通常の認可は、
+                    // 先のトランザクションがコミットするまで待つ。
                     sameSession.set(pool.submit(() -> fixture.transactions.executeWithoutResult(transaction ->
                             journal.authorizeOrdinary("tenant", fixture.session, token, originalRequest))));
                     MySqlLockProbe.awaitLockWaits(fixture.jdbc, schema, 1, "the same-Session authorisation");
@@ -299,6 +304,8 @@ class WorkspaceLifecycleMySqlIT extends WorkspaceLifecycleStoreTest {
         // Declared rather than inherited: under a server defaulted to READ
         // COMMITTED every statement gets a fresh read view and the snapshot
         // below would see the late revision anyway.
+        // 分離レベルは継承せず明示する。サーバーの既定が READ COMMITTED なら各文が新しい読み取りビューを
+        // 取得し、下のスナップショットでも遅れて追加したリビジョンが見えてしまう。
         var definition = new DefaultTransactionDefinition();
         definition.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
         var snapshot = txManager.getTransaction(definition);
@@ -306,10 +313,13 @@ class WorkspaceLifecycleMySqlIT extends WorkspaceLifecycleStoreTest {
             // Pin this REPEATABLE READ transaction's read view with a plain
             // consistent read, as the admission's replay and open-operation
             // reads do, before the writer appends behind the head's lock.
+            // 書き込み側が先頭行ロックの先で追加する前に、受付の再送・未完了操作の読み取りと同じ通常の
+            // 一貫性読み取りで、この REPEATABLE READ トランザクションのビューを固定する。
             fixture.jdbc.queryForObject("SELECT COUNT(*) FROM ma_session_head"
                     + " WHERE tenant_id = ? AND session_id = ?", Long.class, "tenant", fixture.session);
             commitPendingTurn(fixture, journal);
             // The head's revision is ahead of this transaction's read view.
+            // 先頭行のリビジョンは、このトランザクションの読み取りビューより先に進んでいる。
             assertThatThrownBy(() -> {
                 if (throughAdmission) {
                     fixture.store.beginWorkspaceLifecycle("tenant", fixture.session, OperationKind.DELETE, "owner",
@@ -325,7 +335,9 @@ class WorkspaceLifecycleMySqlIT extends WorkspaceLifecycleStoreTest {
         }
     }
 
-    /** A journal that falls short of its own head even when read as committed now fails closed. */
+    /** A journal that falls short of its own head even when read as committed now fails closed.
+     * 現時点のコミット済み状態として読んでも自身の先頭に届かないジャーナルは、安全側で失敗させる。
+     */
     @Test
     void idleJournalCheckFailsClosedOnAJournalShortOfItsHead() throws Exception {
         var fixture = fixture();
@@ -367,6 +379,8 @@ class WorkspaceLifecycleMySqlIT extends WorkspaceLifecycleStoreTest {
         boolean cancelled;
         try {
             // Match the plain Turn read that pins the cancellation transaction before its head fence.
+            // キャンセルのトランザクションが先頭行のフェンスより前にスナップショットを固定する、
+            // 通常のターン読み取りに合わせる。
             fixture.store.findTurn("tenant", fixture.session, turn).orElseThrow();
             try (var writer = Executors.newSingleThreadExecutor()) {
                 writer.submit(() -> fixture.transactions.executeWithoutResult(ignored -> {
@@ -395,7 +409,9 @@ class WorkspaceLifecycleMySqlIT extends WorkspaceLifecycleStoreTest {
                         Integer.class)).as("durable cancellation events").isEqualTo(expected ? 1 : 0));
     }
 
-    /** Commits, from another thread and transaction, a revision that leaves a Turn's input pending. */
+    /** Commits, from another thread and transaction, a revision that leaves a Turn's input pending.
+     * 別スレッドの別トランザクションで、ターンの入力を保留状態にするリビジョンをコミットする。
+     */
     private static void commitPendingTurn(Fixture fixture, ExtensionRecordJournal journal) throws Exception {
         var templates = ManagedHookRecordContractTest.fixtures().get("templates");
         var data = new ManagedSessionStoreModels.CommitResource("hook-data", "hook-data", 1, 2, sha256("{}"), "e30=");

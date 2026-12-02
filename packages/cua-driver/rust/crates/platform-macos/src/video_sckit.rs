@@ -28,6 +28,33 @@
 //! `recordingOutputDidFinishRecording:` (or `recordingOutput:didFailWithError:`).
 //! Reporting the video as finalized before that callback let an immediate
 //! reader see a 0-byte file for short recordings.
+//!
+//! macOS の ScreenCaptureKit を使うネイティブ録画バックエンド。
+//!
+//! ffmpeg の子プロセスを使うパイプラインを、同一プロセス内の SCStream と SCRecordingOutput に
+//! 置き換える。ScreenCaptureKit が cua-driver と同じプロセスで動くため、
+//! TCC の画面収録許可もデーモンのものが適用される。子プロセスごとに許可が必要に
+//! なる問題や、2回目の確認ダイアログ、停止を推定して早期終了する処理が不要になる。
+//!
+//! SCRecordingOutput は macOS 15 で導入されたので 15.0 以降が必要。元にした Swift 実装
+//! `packages/cua-driver/swift/Sources/CuaDriverCore/Recording/VideoRecorder.swift` は
+//! SCStream と AVAssetWriter を自前で組み合わせ、macOS 14 でも動く。
+//! Rust バインディングは AVAssetWriter を公開しておらず、移植時点で
+//! macOS 15 は十分普及していたため、ここでは SCRecordingOutput を使う。
+//!
+//! 録画の開始から終了までの流れ。
+//! 1. `start(path)` でメインディスプレイを特定し、ディスプレイ全体の
+//! 30 fps の SCStream と、MP4 の保存先を指定した SCRecordingOutput を
+//! 構成する。出力をストリームに接続したら `start_capture()` を呼ぶ。
+//! 2. 録画中は呼び出し元を存続させる。
+//! 3. `stop()` で `stop_capture()` を呼び、そのあと SCRecordingOutput の
+//! デリゲートが MP4 の書き込み完了を知らせるまで
+//! 最長 [`FINISH_TIMEOUT`] だけ待って、経過時間のメタデータを返す。
+//!
+//! `stop_capture()` が戻った時点では、ファイルへの書き込みが終わったとは限らない。
+//! SCRecordingOutput は非同期に書き込みを終え、`recordingOutputDidFinishRecording:`
+//! または `recordingOutput:didFailWithError:` で結果を通知する。コールバック前に完了と
+//! 報告すると、短い録画では直後の読み取り時に0バイトのファイルが見えることがあった。
 
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex};
@@ -46,9 +73,15 @@ use screencapturekit::recording_output::{
 /// Upper bound on how long `stop()` waits for SCRecordingOutput to finish
 /// writing the mp4 after capture stops. Finalizing normally takes tens of
 /// milliseconds; the bound keeps a lost callback from hanging `stop_recording`.
+///
+/// キャプチャ停止後、`stop()` が SCRecordingOutput の MP4 書き込み完了を
+/// 待つ上限時間。通常、仕上げには数十ミリ秒かかる。コールバックが
+/// 届かなかった場合も `stop_recording` が止まり続けないようにする。
 const FINISH_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Terminal outcome reported by the SCRecordingOutput delegate.
+///
+/// SCRecordingOutput のデリゲートが報告する終了時の結果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum FinishOutcome {
     Finished,
@@ -56,11 +89,17 @@ enum FinishOutcome {
 }
 
 /// Why waiting for the recording to finish did not succeed.
+///
+/// 録画終了の待機に成功しなかった理由。
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum FinishWaitError {
     /// The delegate reported `recordingOutput:didFailWithError:`.
+    ///
+    /// デリゲートが `recordingOutput:didFailWithError:` を通知した。
     Failed(String),
     /// Neither delegate callback arrived within the timeout.
+    ///
+    /// タイムアウトまでにデリゲートのどちらのコールバックも届かなかった。
     TimedOut(Duration),
 }
 
@@ -79,6 +118,9 @@ impl std::fmt::Display for FinishWaitError {
 
 /// One-shot latch the delegate sets when the recording output reaches a
 /// terminal state. The first terminal event wins; later events are ignored.
+///
+/// 録画出力が終了状態になったとき、デリゲートが1回だけ設定する
+/// ラッチ。最初の終了イベントを採用し、それ以降は無視する。
 #[derive(Debug, Default)]
 struct RecordingFinishSignal {
     outcome: Mutex<Option<FinishOutcome>>,
@@ -104,6 +146,8 @@ impl RecordingFinishSignal {
 
     /// Blocks until the recording output reports a terminal state or
     /// `timeout` elapses.
+    ///
+    /// 録画出力が終了状態を報告するか、`timeout` が経過するまでブロックする。
     fn wait(&self, timeout: Duration) -> Result<(), FinishWaitError> {
         let slot = self.outcome.lock().unwrap_or_else(|e| e.into_inner());
         let (slot, _) = self
@@ -120,6 +164,9 @@ impl RecordingFinishSignal {
 
 /// Delegate that forwards SCRecordingOutput's terminal callbacks into a
 /// [`RecordingFinishSignal`].
+///
+/// SCRecordingOutput の終了コールバックを
+/// [`RecordingFinishSignal`] に転送するデリゲート。
 struct FinishDelegate(Arc<RecordingFinishSignal>);
 
 impl SCRecordingOutputDelegate for FinishDelegate {
@@ -146,6 +193,10 @@ pub struct SckitVideoBackend {
     // the SCRecordingOutput stay alive for the stream's lifetime, so we
     // keep it parked here. Dropping it before the finish callback aborts
     // the encode mid-file and unregisters the delegate.
+    // SCStream の add_recording_output は出力を所有しない。Apple の API は
+    // ストリームが存在する間、SCRecordingOutput の参照を保持することを
+    // 要求するため、ここで保持する。終了コールバック前に破棄すると、
+    // ファイルの途中でエンコードが中断され、デリゲートが登録解除される。
     _recording: SCRecordingOutput,
     finish: Arc<RecordingFinishSignal>,
     output_path: std::path::PathBuf,
@@ -164,6 +215,8 @@ impl SckitVideoBackend {
         }
         // SCRecordingOutput appends-or-fails on an existing file; match the
         // Swift impl by clearing any stale recording.mp4 from a prior run.
+        // SCRecordingOutput は既存のファイルに追記するか失敗する。Swift 実装と
+        // 揃え、前の実行で残った recording.mp4 を片付けてから開始する。
         match std::fs::remove_file(output_path) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -192,6 +245,9 @@ impl SckitVideoBackend {
         // display's reported width/height are in pixels (already
         // backing-scale-multiplied) on SCDisplay, so passing them through
         // gives a native-resolution capture.
+        // Swift 版と同じく、ディスプレイ固有のピクセル解像度と30 fps を
+        // 目標にする。SCDisplay が返す幅と高さはバッキングスケール適用済みの
+        // ピクセル値なので、そのまま渡すとネイティブ解像度になる。
         let pixel_width = display.width();
         let pixel_height = display.height();
         let frame_interval = screencapturekit::cm::CMTime::new(1, 30);
@@ -249,6 +305,9 @@ impl VideoBackend for SckitVideoBackend {
         // stop_capture() only stops the stream; SCRecordingOutput writes the
         // rest of the mp4 asynchronously. Errors here mean the file may be
         // unplayable — surface as `finalized: false`.
+        // stop_capture() はストリームを止めるだけで、SCRecordingOutput は
+        // 残りの MP4 データを非同期に書く。この処理でエラーになると
+        // 再生できない可能性があるため、`finalized: false` を返す。
         if let Err(error) = self.stream.stop_capture() {
             tracing::warn!(
                 target: "recording",
@@ -338,6 +397,9 @@ mod tests {
 
     /// Live regression for D-MAC-10: a sub-second recording must be
     /// non-empty the moment `stop()` reports it finalized.
+    ///
+    /// D-MAC-10 の実機回帰テスト。1秒未満の録画でも、`stop()` が
+    /// 書き込み完了を報告した時点でファイルが空であってはならない。
     #[test]
     #[ignore = "requires Screen Recording permission and a display; run with --ignored on a TCC-authorized macOS host"]
     fn short_recording_is_written_when_stop_returns() {

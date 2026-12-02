@@ -176,6 +176,7 @@ function ScrollableList<T>(
           const progress = Math.min(elapsed / duration, 1);
 
           // Ease-in-out
+          // ゆっくり動き始め、終わりもゆっくりになる補間。
           const t = progress;
           const ease = t < 0.5 ? 2 * t * t : -1 + (4 - 2 * t) * t;
 

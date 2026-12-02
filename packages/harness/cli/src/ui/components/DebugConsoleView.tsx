@@ -31,6 +31,10 @@ const iconBoxWidth = 3;
  * Uses BaseTabDialog for consistent title/separator/footer/keyboard chrome.
  * ESC closes the panel (handled by BaseTabDialog's onClose).
  */
+// 全画面のデバッグコンソール。
+// デバッグ、エラー、ログの各メッセージを BaseTabDialog 内に Box と Text で順に表示する。
+// DiffFileView と同じく端末本来のスクロールバックを使い、仮想リストやスクロール用コンポーネントで高さを制限しない。
+// 見出し、区切り、フッター、キー操作は共通の BaseTabDialog が扱い、Esc でパネルを閉じる。
 export const DebugConsoleView: React.FC<DebugConsoleViewProps> = ({
   onClose,
 }) => {
@@ -43,6 +47,7 @@ export const DebugConsoleView: React.FC<DebugConsoleViewProps> = ({
   const actionRegistry = useActionHandlerRegistry();
 
   // Gather registered action handlers for each active context
+  // 有効なコンテキストごとに、登録済みの操作ハンドラーを集める。
   const registeredActions = useMemo(() => {
     if (!actionRegistry) return '';
     const parts: string[] = [];
@@ -63,11 +68,12 @@ export const DebugConsoleView: React.FC<DebugConsoleViewProps> = ({
   }, [consoleMessages, config]);
 
   // BaseTabDialog paddingX=1 takes 2 columns each side
+  // BaseTabDialog の paddingX=1 により、左右それぞれで 2 列分を使う。
   const maxContentWidth = terminalWidth - 4;
 
   return (
     <BaseTabDialog title="Debug Console" onClose={onClose}>
-      {/* Active keyboard contexts (Phase 1 debug) */}
+      {/* Active keyboard contexts (Phase 1 debug)（第1段階のデバッグ表示は、有効なキーボードコンテキスト。） */}
       <Box flexDirection="column" marginBottom={1}>
         <Text bold color={theme.text.primary}>
           Active Keyboard Contexts:
@@ -83,7 +89,7 @@ export const DebugConsoleView: React.FC<DebugConsoleViewProps> = ({
         </Text>
       </Box>
 
-      {/* Registered action handlers (Phase 2 debug) */}
+      {/* Registered action handlers (Phase 2 debug)（第2段階のデバッグ表示は、登録済みの操作ハンドラー。） */}
       <Box flexDirection="column" marginBottom={1}>
         <Text bold color={theme.text.primary}>
           Registered Action Handlers:
@@ -105,20 +111,20 @@ export const DebugConsoleView: React.FC<DebugConsoleViewProps> = ({
         <Box flexDirection="column">
           {messages.map((msg, index) => {
             let textColor = theme.text.primary;
-            let icon = '\u2139'; // Information source
+            let icon = '\u2139'; // Information source（情報を示す記号）
 
             switch (msg.type) {
               case 'warn':
                 textColor = theme.status.warning;
-                icon = '\u26A0'; // Warning sign
+                icon = '\u26A0'; // Warning sign（警告を示す記号）
                 break;
               case 'error':
                 textColor = theme.status.error;
-                icon = '\u2716'; // Heavy multiplication x
+                icon = '\u2716'; // Heavy multiplication x（太い乗算記号）
                 break;
               case 'debug':
                 textColor = theme.text.secondary;
-                icon = '\uD83D\uDD0D'; // Magnifying glass
+                icon = '\uD83D\uDD0D'; // Magnifying glass（虫眼鏡の記号）
                 break;
               case 'log':
               default:
@@ -146,7 +152,7 @@ export const DebugConsoleView: React.FC<DebugConsoleViewProps> = ({
         </Box>
       )}
 
-      {/* Message count indicator */}
+      {/* Message count indicator（メッセージ件数の表示） */}
       <Box marginTop={0}>
         <Text color={theme.text.secondary} dimColor>
           {messages.length} message{messages.length !== 1 ? 's' : ''}

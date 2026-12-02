@@ -49,6 +49,8 @@ export interface ExitPlanModeDialogProps {
    * indicates the user picked "Yes, start goal execution" — caller should
    * also activate the goal loop (Phase 2 §3.2.4).
    */
+  // ユーザーが計画を承認したときに呼ぶ。
+  // options.startGoal が true なら「Yes, start goal execution」が選ばれているため、呼び出し側で目標の実行ループも開始する（フェーズ2、3.2.4節）。
   onApprove: (options?: { startGoal?: boolean }) => void;
   onFeedback: (feedback: string) => void;
   onCancel: () => void;
@@ -58,6 +60,7 @@ export interface ExitPlanModeDialogProps {
 }
 
 // ─── Constants ────────────────────────────────────────────────────────────────
+// ─── 定数 ────────────────────────────────────────────────────────────────
 
 type ApprovalChoice = 'execute' | 'start_goal' | 'refuse_and_say' | 'reject';
 
@@ -70,6 +73,8 @@ const EXECUTE_VALUE: ApprovalChoice = 'execute';
  * Builds the plan approval options.
  * Simplified to 4 options (2 approve + 2 reject) to reduce decision cost.
  */
+// 計画を承認するかを選ぶ選択肢を作る。
+// 判断の負担を軽くするため、承認と却下を各2つの計4択にまとめている。
 function buildApprovalOptions(): Array<RadioSelectItem<ApprovalChoice>> {
   return [
     {
@@ -105,12 +110,17 @@ function buildApprovalOptions(): Array<RadioSelectItem<ApprovalChoice>> {
 //   marginTop + question (may wrap to 2)       → 3
 //   RadioButtonSelect options (label + sublabel per item)
 //   marginTop + edit hint                     → 2
+// 計画本文の外で確保する行数。
+// 計画を紹介するラベルと下の余白に2行、上下の枠線に2行、上の余白と最大2行に折り返す質問に3行を使う。
+// RadioButtonSelect の各選択肢にはラベルと補足があり、最後の上余白と編集のヒントに2行を使う。
 const PLAN_CHROME_LINES_BASE = 2 + 2 + 3 + 2;
 
 // The keyboard shortcut label never changes — compute once at module load.
+// キー操作のラベルは変わらないので、モジュールの読み込み時に1回だけ求める。
 const EDIT_HINT = formatCommand(Command.OPEN_EXTERNAL_EDITOR);
 
 // ─── Plan content state ───────────────────────────────────────────────────────
+// 計画本文の状態
 
 enum PlanStatus {
   Loading = 'loading',
@@ -191,6 +201,7 @@ function usePlanContent(
 }
 
 // ─── Component ────────────────────────────────────────────────────────────────
+// ─── コンポーネント ────────────────────────────────────────────────────────────────
 
 const StatusMessage: React.FC<{ children: React.ReactNode }> = ({
   children,
@@ -229,6 +240,9 @@ export const ExitPlanModeDialog: React.FC<ExitPlanModeDialogProps> = ({
   // the editor still on screen. Without this guard the continuation below
   // still fires when they finally close it, messaging the model about a plan
   // review the user already cancelled.
+  // GUI エディターはこの画面を閉じた後も開いていることがある。
+  // 現在はエディター表示中も Ctrl+C が app:interrupt に届くので、ユーザーがエディターを残したまま確認を取り消せる。
+  // この判定がないと、後でエディターを閉じた際に下の処理が続き、すでに取り消した計画レビューの結果をモデルに送ってしまう。
   const isMountedRef = useRef(true);
   useEffect(
     () => () => {
@@ -280,6 +294,8 @@ export const ExitPlanModeDialog: React.FC<ExitPlanModeDialogProps> = ({
 
   // Ref avoids closing over buffer.text in callbacks, keeping handleSelect
   // and the app:interrupt handler stable across keystrokes.
+  // コールバック内で buffer.text を直接取り込まず ref から読む。
+  // 打鍵のたびに handleSelect や app:interrupt のハンドラーを作り直さずに済む。
   const bufferTextRef = useRef(buffer.text);
   bufferTextRef.current = buffer.text;
   const { setText: setBufferText } = buffer;
@@ -293,9 +309,12 @@ export const ExitPlanModeDialog: React.FC<ExitPlanModeDialogProps> = ({
       } else if (item === START_GOAL_VALUE) {
         // Approve and enter the goal loop; the permission mode is left to the
         // user, same as the plain approve path.
+        // 計画を承認して目標の実行ループに入る。
+        // 通常の承認と同様に、権限モードはユーザーの選択に従う。
         onApprove({ startGoal: true });
       } else {
         // "Yes, start executing" — keep current permission mode unchanged.
+        // 「Yes, start executing」を選んだときは、現在の権限モードを保持する。
         onApprove();
       }
     },
@@ -380,6 +399,7 @@ export const ExitPlanModeDialog: React.FC<ExitPlanModeDialogProps> = ({
   useRegisterActionHandlers('Global', globalHandlers);
 
   // Bypasses BaseTabDialog, so we must activate the Dialog context manually.
+  // BaseTabDialog を経由しないため、Dialog のコンテキストを明示的に有効にする。
   useRegisterKeyboardContext('Dialog', true);
 
   useEffect(() => {
@@ -393,6 +413,8 @@ export const ExitPlanModeDialog: React.FC<ExitPlanModeDialogProps> = ({
 
   // Pre-slice plan text to fit the available height so that flexShrink={0}
   // code blocks inside MarkdownDisplay cannot push the approval UI off screen.
+  // 利用可能な高さに合わせて計画本文を先に切り出す。
+  // MarkdownDisplay 内の flexShrink={0} のコードブロックが承認欄を画面外に押し出すのを防ぐ。
   const visiblePlanContent = useMemo(() => {
     const content = planState.content ?? '';
     if (!content || availableHeight === undefined) return content;
@@ -418,6 +440,7 @@ export const ExitPlanModeDialog: React.FC<ExitPlanModeDialogProps> = ({
   ]);
 
   // All hooks called — early returns are safe from here.
+  // ここまでにすべてのフックを呼んでいるので、以降は条件に応じて早期に戻れる。
 
   if (planState.status === PlanStatus.Loading) {
     if (!showLoading) return null;
@@ -432,6 +455,8 @@ export const ExitPlanModeDialog: React.FC<ExitPlanModeDialogProps> = ({
 
   // empty/missing plan → simplified Yes/No dialog instead of error.
   // The agent may want to exit plan without having written anything yet.
+  // 計画が空か存在しないときは、簡単な「はい・いいえ」の確認画面を表示する。
+  // まだ何も書いていない段階でエージェントが計画モードを終える場合もある。
   if (planState.status === PlanStatus.Error) {
     const emptyPlanOptions: Array<RadioSelectItem<ApprovalChoice>> = [
       {
@@ -465,7 +490,7 @@ export const ExitPlanModeDialog: React.FC<ExitPlanModeDialogProps> = ({
 
   return (
     <Box flexDirection="column" width={width}>
-      {/* Label */}
+      {/* Label（ラベル） */}
       <Box paddingX={1} marginBottom={1} flexShrink={0}>
         <Text color={theme.text.secondary}>
           Here is {BRAND_NAME}&apos;s plan:
@@ -473,7 +498,7 @@ export const ExitPlanModeDialog: React.FC<ExitPlanModeDialogProps> = ({
       </Box>
 
       {/* Plan content — top/bottom border only; no Yoga height constraint so
-          flexShrink={0} code blocks inside MarkdownDisplay paint correctly. */}
+          flexShrink={0} code blocks inside MarkdownDisplay paint correctly.（計画本文には上下の枠線だけを付ける。MarkdownDisplay 内の flexShrink={0} のコードブロックを正しく描画できるよう、Yoga による高さの制限は設けない。） */}
       <Box
         borderStyle="single"
         borderColor={theme.border.default}
@@ -490,7 +515,7 @@ export const ExitPlanModeDialog: React.FC<ExitPlanModeDialogProps> = ({
         />
       </Box>
 
-      {/* Approval UI */}
+      {/* Approval UI（計画を承認する操作欄） */}
       <Box flexDirection="column" marginTop={1} flexShrink={0}>
         <Box marginBottom={1}>
           <Text color={theme.text.secondary}>

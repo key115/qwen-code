@@ -30,6 +30,7 @@ export const ThemedGradient: React.FC<TextProps> = ({ children, ...props }) => {
   }
 
   // Fallback to accent color if no gradient
+  // グラデーションがなければアクセント色を使う。
   return (
     <Text color={theme.text.accent} {...props}>
       {children}

@@ -87,12 +87,18 @@ public class HarnessConfiguration {
                         }, skills);
                 if (workPull) {
                     // A poller outside the pool claims only with ingest, which serves its Sessions' Turns.
+                    //
+                    // 日本語
+                    // プール外のポーラーが作業を引き受けるのは、その Session の Turn を処理する受け付け経路がある場合だけである。
                     pooled.enableWorkPull(eventIngest);
                     if (firstPlacement) {
                         pooled.enableFirstPlacement();
                     }
                 }
                 // Whatever the flag says now, a Session a poller holds is reached only through its poll.
+                //
+                // 日本語
+                // 現在のフラグの値にかかわらず、ポーラーの保持する Session にアクセスできるのは、そのポーリング経路だけである。
                 pooled.useHolderChannel(requests);
                 return new SdkHarnessBoundary(pooled);
             } catch (RuntimeException error) {

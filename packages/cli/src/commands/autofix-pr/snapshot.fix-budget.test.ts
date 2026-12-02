@@ -196,6 +196,7 @@ describe('trackFailingChecks', () => {
       const next = trackFailingChecks(pr(head, [checkRun('FAILURE')]), watch);
       expect(next).toEqual([record(head, pushes, head)]);
       // A second read of the same head spends nothing more.
+      // 同じ先端をもう一度読んでも追加の回数は消費しない。
       expect(
         trackFailingChecks(pr(head, [checkRun('FAILURE', { id: 101 })]), {
           ...watch,
@@ -208,11 +209,14 @@ describe('trackFailingChecks', () => {
 
   it('gives a check its pushes back on a head someone else pushed', () => {
     // With heads it had no result for, which have nothing left to give.
+    // 結果が不明だった先端も含む。
+    // それらからこれ以上戻せる回数はない。
     const spent = {
       ...record(H1, 2, H1),
       unanswered: [{ sha: H0, pushes: 1 }],
     };
     // Failing there: recorded afresh, counted from the watch's latest push.
+    // その先端で失敗していれば新規に記録し、監視の直近のプッシュから数える。
     expect(
       trackFailingChecks(
         pr(H2, [checkRun('TIMED_OUT')]),
@@ -220,6 +224,7 @@ describe('trackFailingChecks', () => {
       ),
     ).toEqual([record(H2, 0, H1)]);
     // No result there yet: the record stays, with its pushes back.
+    // まだ結果がなければ記録を保持し、プッシュできる残り回数を戻す。
     expect(
       trackFailingChecks(
         pr(H2, [checkRun(null, { status: 'IN_PROGRESS' })]),
@@ -234,6 +239,7 @@ describe('trackFailingChecks', () => {
       failingChecks: [record(H2, 2, H2)],
     });
     // A later run of a check may be on the pages not read.
+    // 未読のページに、そのチェックのより新しい実行が載っていることがある。
     const cut = (contexts: Contexts) => {
       const read = pr(H3, contexts);
       read.commits.nodes[0]!.commit.statusCheckRollup!.contexts.pageInfo = {
@@ -256,18 +262,21 @@ describe('trackFailingChecks', () => {
   it('spends nothing again on a rollback to a head the watch pushed before', () => {
     const pushes = { pushedShas: [H1, H2] };
     // Pushed H1 and H2, both still failing; the author resets to H1.
+    // H1 と H2 をプッシュしたがどちらも失敗し、作者が H1 に戻す。
     const back = trackFailingChecks(
       pr(H1, [checkRun('FAILURE')]),
       state({ ...pushes, failingChecks: [record(H2, 2, H2)] }),
     );
     expect(back).toEqual([record(H1, 2, H2)]);
     // To and fro between them spends nothing either.
+    // 二つの先端を行き来しても追加の回数は消費しない。
     const forth = trackFailingChecks(
       pr(H2, [checkRun('FAILURE')]),
       state({ ...pushes, failingChecks: back }),
     );
     expect(forth).toEqual([record(H2, 2, H2)]);
     // The watch's next push still counts.
+    // 次に監視が行うプッシュは引き続き計上する。
     expect(
       trackFailingChecks(
         pr(H3, [checkRun('FAILURE')]),
@@ -277,6 +286,7 @@ describe('trackFailingChecks', () => {
   });
 
   /** Answers for the commits `trackFailingChecks` asks about, and the asks. */
+  // `trackFailingChecks` が調べる各コミットの応答と、実際の問い合わせを記録する。
   const answers = (by: Record<string, CheckResults | null>) => {
     const asked: string[] = [];
     return {
@@ -292,6 +302,7 @@ describe('trackFailingChecks', () => {
 
   it("asks what the check ended in on the watch's pushes in between", () => {
     // Pushed H2 to fix it, then H3 for a comment before H2's checks ended.
+    // 修正のために H2 をプッシュし、H2 のチェック終了前にコメントに対応して H3 をプッシュした。
     const watch = state({
       pushedShas: [H1, H2, H3],
       failingChecks: [record(H1, 1, H1)],
@@ -308,21 +319,28 @@ describe('trackFailingChecks', () => {
     };
     // The fix passed there: that ended the record, so H3 is a first
     // failure again.
+    // H2 では修正が成功して記録が終了したので、H3 が再び最初の失敗になる。
     expect(read(results('passed'))).toEqual([record(H3, 0, H3)]);
     // It failed there: both pushes spent.
+    // H2 でも失敗したので、両方のプッシュで一回ずつ消費した。
     expect(read(results('failed'))).toEqual([record(H3, 3, H3)]);
     // Still running there, or GitHub not answering: only H3 spends, and
     // H2 is asked about again later.
+    // H2 はまだ実行中、または GitHub から応答がない。
+    // 消費するのは H3 だけで、H2 は後で再照会する。
     for (const on of [results('pending'), null]) {
       expect(read(on)).toEqual([
         { ...record(H3, 2, H3), unanswered: [{ sha: H2, pushes: 2 }] },
       ]);
     }
     // Not listed while other checks there still run: it may yet come.
+    // 他のチェックがまだ進行中で、このチェックは一覧にない。
+    // 後で現れる可能性がある。
     expect(
       read(Object.assign(new Map() as CheckResults, { running: true })),
     ).toEqual([{ ...record(H3, 2, H3), unanswered: [{ sha: H2, pushes: 2 }] }]);
     // Cancelled by the next push, or not run there: nothing to come.
+    // 次のプッシュでキャンセルされたか、その先端で実行されなかったので、これ以上結果は返ってこない。
     expect(read(new Map())).toEqual([record(H3, 2, H3)]);
   });
 
@@ -336,6 +354,7 @@ describe('trackFailingChecks', () => {
       ),
     ).toEqual([record(H3, 3, H3)]);
     // Nor for a check that has no result on the head, or passes there.
+    // その先端で結果がないチェックや成功したチェックについても問い合わせない。
     trackFailingChecks(
       pr(H3, [checkRun(null, { status: 'IN_PROGRESS' })]),
       state({ pushedShas: [H1, H2, H3], failingChecks: [record(H1, 1, H1)] }),
@@ -438,6 +457,7 @@ describe('trackFailingChecks', () => {
       };
     };
     // Re-run on H2 before the push to H3, and passed after the round moved on.
+    // H3 へのプッシュ前に H2 で再実行し、ラウンドが先へ進んだ後に成功した。
     for (const extra of [
       { rerunChecks: [`${TEST}@${H2}@100`] },
       { rerunChecks: [`${TEST}@${H2}`] },
@@ -450,6 +470,8 @@ describe('trackFailingChecks', () => {
     }
     // Not re-run there, or only held for a run still going — which starts
     // on its own head only, and the watch has pushed since: nothing to ask.
+    // その先端で再実行していない場合や、進行中の実行のため保留しただけの場合は問い合わせない。
+    // 保留した再実行は同じ先端でしか開始できず、監視はその後プッシュしている。
     for (const extra of [
       { rerunChecks: [`${TEST}@${H1}@100`] },
       { heldChecks: [`123:${TEST}@${H2}@100`] },
@@ -464,6 +486,7 @@ describe('trackFailingChecks', () => {
   it('asks again on the next push about a re-run that had not ended', () => {
     const rerun = { rerunChecks: [`${TEST}@${H2}@100`] };
     // H2's re-run is still going (or GitHub does not answer) when H3 fails.
+    // H3 で失敗した時点では、H2 の再実行はまだ進行中か、GitHub が応答していない。
     for (const on of [results('pending'), null]) {
       const ask = answers({ [H2]: on });
       expect(
@@ -495,13 +518,17 @@ describe('trackFailingChecks', () => {
       return read;
     };
     // It passed later: H3 was a first failure again, and H4 spends one.
+    // その後成功したので、H3 が再び最初の失敗となり、H4 が一回消費する。
     expect(next(results('passed'))).toEqual([record(H4, 1, H4)]);
     // It failed again, or ended with no result: spent already, nothing
     // more.
+    // 再び失敗したか、結果なしで終了した。
+    // すでに計上済みなので追加消費はない。
     for (const on of [results('failed'), new Map() as CheckResults]) {
       expect(next(on)).toEqual([record(H4, 4, H4)]);
     }
     // Still no result: asked again on the push after.
+    // まだ結果がないため、次のプッシュで再照会する。
     for (const on of [results('pending'), null]) {
       expect(next(on)).toEqual([
         { ...record(H4, 4, H4), unanswered: [{ sha: H2, pushes: 3 }] },
@@ -512,6 +539,8 @@ describe('trackFailingChecks', () => {
   it('counts from the newest head a late pass was found on', () => {
     // A fix pushed as H1 had no result when H2 failed, nor did a re-run
     // on H2 when H3 failed; H1 passed after all.
+    // H2 が失敗した時点で H1 としてプッシュした修正の結果は不明だった。
+    // H3 が失敗した時点では H2 の再実行の結果も不明だったが、最終的に H1 は成功した。
     const ask = answers({ [H1]: results('passed'), [H2]: results('pending') });
     expect(
       trackFailingChecks(
@@ -533,11 +562,15 @@ describe('trackFailingChecks', () => {
     ).toEqual([
       // H2 a first failure again, H3 and H4 one each; H2's re-run counts
       // from H3 should it pass.
+      // H2 が再び最初の失敗となり、H3 と H4 は一回ずつ消費する。
+      // H2 の再実行が成功した場合は H3 から数え直す。
       { ...record(H4, 2, H4), unanswered: [{ sha: H2, pushes: 1 }] },
     ]);
     expect(ask.asked).toEqual([H2, H1]);
     // H2's re-run passed: H3 was a first failure again, and nothing older
     // is asked about or kept.
+    // H2 の再実行が成功した。
+    // H3 が再び最初の失敗で、それ以前の先端は問い合わせず、記録にも残さない。
     const later = answers({ [H2]: results('passed') });
     expect(
       trackFailingChecks(
@@ -563,6 +596,8 @@ describe('trackFailingChecks', () => {
   it('counts a late pass after a rollback as an answer at once would', () => {
     // H1 had no result when H2 failed; the branch goes back to H1, and a
     // round sees it fail there: H1 has its answer.
+    // H2 の失敗時点では H1 の結果が不明だった。
+    // その後ブランチが H1 に戻り、ラウンドが H1 での失敗を確認したので、H1 の結果が確定した。
     const pushed = { pushedShas: [H0, H1, H2] };
     const back = trackFailingChecks(
       pr(H1, [checkRun('FAILURE')]),
@@ -575,6 +610,7 @@ describe('trackFailingChecks', () => {
     );
     expect(back).toEqual([record(H1, 1, H2)]);
     // The round re-runs it on H1, and H3 fails before that re-run ends.
+    // ラウンドが H1 で再実行し、それが終わる前に H3 が失敗する。
     const rerun = { rerunChecks: [`${TEST}@${H1}@100`] };
     const after = trackFailingChecks(
       pr(H3, [checkRun('FAILURE')]),
@@ -590,6 +626,8 @@ describe('trackFailingChecks', () => {
     ]);
     // It passed: H3 was a first failure again, and H4 spends one — as had
     // the pass been known at H3.
+    // 再実行が成功した。
+    // H3 時点ですでに成功を把握していた場合と同様に、H3 が再び最初の失敗となり、H4 が一回消費する。
     expect(
       trackFailingChecks(
         pr(H4, [checkRun('FAILURE')]),
@@ -612,9 +650,11 @@ describe('trackFailingChecks', () => {
       failingChecks: [record(H3, MAX_CHECK_FIX_PUSHES, H3)],
     });
     // The author pushes; a round reads it while CI runs.
+    // 作者がプッシュし、CI の実行中にラウンドがその先端を読む。
     const read = trackFailingChecks(pr(sha('f'), []), watch);
     expect(read).toEqual([record(H3, 0, H3)]);
     // Failing on the watch's next push spends one push, not the fourth.
+    // 監視が次にプッシュして失敗したら、四回目ではなく一回目の消費になる。
     expect(
       trackFailingChecks(pr(H4, [checkRun('FAILURE')]), {
         ...watch,
@@ -629,6 +669,7 @@ describe('trackFailingChecks', () => {
     const first = trackFailingChecks(pr(H2, [checkRun('FAILURE')]), watch);
     expect(first).toEqual([record(H2, 0, H1)]);
     // A return to that push is no new one.
+    // そのプッシュに戻っても新しいプッシュとは数えない。
     expect(
       trackFailingChecks(pr(H1, [checkRun('FAILURE')]), {
         ...watch,
@@ -663,6 +704,7 @@ describe('trackFailingChecks', () => {
       );
     }
     // Still running, cancelled, skipped or absent: nothing is known of it.
+    // 実行中、キャンセル、スキップ、未掲載のいずれでも、チェックの成否は分からない。
     for (const contexts of [
       [checkRun(null, { status: 'IN_PROGRESS' })],
       [checkRun('CANCELLED')],
@@ -674,6 +716,7 @@ describe('trackFailingChecks', () => {
       ]);
     }
     // On the head it last failed on, a re-run still going changes nothing.
+    // 最後に失敗した先端での再実行がまだ進行中なら、記録は変わらない。
     expect(
       trackFailingChecks(
         pr(H1, [checkRun(null, { status: 'QUEUED' })]),
@@ -767,6 +810,7 @@ describe('trackFailingChecks', () => {
     );
     expect(next).toHaveLength(MAX_FAILING_CHECKS);
     // The check failing now, spent again, outlives the oldest stale one.
+    // 現在失敗中で再び一回消費したチェックは残り、更新されていない最古の記録が先に消える。
     expect(next.at(-2)).toEqual(record(H1, 2, H1));
     expect(next.at(-1)).toMatchObject({
       identity: 'status:ci/jenkins',
@@ -778,6 +822,8 @@ describe('trackFailingChecks', () => {
   it('keeps a record a read leaves as it was in its place', () => {
     // Test fails again on the head it last failed on; ci/jenkins, later in
     // the list, is still running there.
+    // Test は前回失敗した先端で再び失敗する。
+    // リスト後方の ci/jenkins は同じ先端でまだ実行中。
     const watch = state({
       pushedShas: [H1],
       failingChecks: [
@@ -888,6 +934,7 @@ describe('buildSnapshot: the fix budget of a check', () => {
         lastKnownHeadSha: H3,
         pushedShas: [H3],
         // Its identity, as a record of one would name it.
+        // チェックの記録に使われる形式で表した識別情報。
         failingChecks: [
           {
             identity: 'run:15368:9:pull_request:',
@@ -942,6 +989,7 @@ describe('runSnapshot: recording the fix budget', () => {
       (call as string[]).some((arg) => arg.includes('/compare/')),
     );
   /** What `push` records of a push to `head`. */
+  // `push` が `head` へのプッシュについて記録する情報。
   const pushTo = (head: string) => {
     const now = stored();
     writeState(paths().statePath, {
@@ -956,6 +1004,8 @@ describe('runSnapshot: recording the fix budget', () => {
     mocks.root = mkdtempSync(join(tmpdir(), 'autofix-fix-budget-'));
     mockGh.mockReset();
     // The compare of the stale-base hint: the branch contains its base.
+    // ベースからの遅れを知らせるための比較。
+    // このブランチはベースを取り込み済み。
     mockGh.mockReturnValue('ahead');
     mocks.stdout.mockReset();
     mocks.remoteRef.mockReset();
@@ -1008,10 +1058,12 @@ describe('runSnapshot: recording the fix budget', () => {
       expect.objectContaining({ type: 'ci_failed', exhausted: true }),
     ]);
     // A spent check is not fixed this round: no stale-base hint for it.
+    // 修正回数を使い切ったチェックは今回のラウンドで修正しないので、ベースからの遅れも通知しない。
     expect(compareCalls()).toHaveLength(0);
     expect(written().baseBehind).toBeUndefined();
 
     // A pass ends the record; failing again later starts a new one.
+    // 成功したら記録を終了し、後で再び失敗したら新しい記録を始める。
     pushTo(H4);
     respond(pr(H4, [checkRun('SUCCESS')]));
     runSnapshot({ pr: 7 });
@@ -1034,6 +1086,7 @@ describe('runSnapshot: recording the fix budget', () => {
   it('records nothing while the API has not caught up with the branch', () => {
     pushTo(H1);
     // The API still shows the head before the push; the branch is at it.
+    // API にはまだプッシュ前の先端が表示されるが、ブランチはプッシュ先のコミットを指す。
     mocks.remoteRef.mockReturnValue(H1);
     respond(pr(H0, [checkRun('FAILURE')]));
     runSnapshot({ pr: 7 });
@@ -1042,6 +1095,8 @@ describe('runSnapshot: recording the fix budget', () => {
   });
 
   /** Held by a live helper: this very process, under another token. */
+  // ロックは実行中のヘルパーが保持している。
+  // このプロセス自身だが、異なるトークンを使っている。
   const holdLock = () => {
     const lock = paths().lockPath;
     mkdirSync(dirname(lock), { recursive: true });
@@ -1054,6 +1109,8 @@ describe('runSnapshot: recording the fix budget', () => {
   it('records nothing from a read of another head than the one the watch knows', () => {
     // The watch pushed H1, the API still shows H0, and the branch could not
     // be read: the round is not lagging, but H0 is no push of anyone's now.
+    // 監視が H1 をプッシュした後も API は H0 を返し、ブランチの読み取りには失敗した。
+    // ラウンドは反映待ちと判定されないが、この時点で誰かが H0 をプッシュしたわけでもない。
     pushTo(H1);
     mocks.remoteRef.mockReturnValue(undefined);
     writeState(paths().statePath, {
@@ -1064,6 +1121,7 @@ describe('runSnapshot: recording the fix budget', () => {
     runSnapshot({ pr: 7 });
     expect(stored().failingChecks).toEqual([record(H1, 1, H1)]);
     // Nor does it wait for the lock another helper holds.
+    // 別のヘルパーが保持しているロックを待つこともない。
     holdLock();
     respond(pr(H0, [checkRun('FAILURE')]));
     runSnapshot({ pr: 7 });
@@ -1074,6 +1132,7 @@ describe('runSnapshot: recording the fix budget', () => {
     writeState(paths().statePath, state({ failingChecks: [record(H0, 0)] }));
     mockGh.mockImplementationOnce(() => {
       // `sync` adopts someone else's push while the PR is being read.
+      // PR を読んでいる間に、`sync` が別の人のプッシュを取り込む。
       writeState(paths().statePath, { ...stored(), lastKnownHeadSha: H2 });
       return JSON.stringify({
         data: {
@@ -1085,6 +1144,7 @@ describe('runSnapshot: recording the fix budget', () => {
     runSnapshot({ pr: 7 });
     expect(stored().failingChecks).toEqual([record(H0, 0)]);
     // The round is built from the state re-read under the lock.
+    // ロック内で再読した状態を使ってラウンドを構築する。
     expect(written().action).toBe('resync');
   });
 
@@ -1092,6 +1152,7 @@ describe('runSnapshot: recording the fix budget', () => {
     mockGh.mockImplementationOnce(() => {
       // A helper answers the failure, and a read records it, while the PR
       // is being read.
+      // PR の読み取り中にヘルパーが失敗に対処し、別の読み取りがその失敗を記録する。
       writeState(paths().statePath, {
         ...stored(),
         handledChecks: [`Test@${H0}@#100`],
@@ -1110,6 +1171,7 @@ describe('runSnapshot: recording the fix budget', () => {
 
   it('takes a rollup cut at the page limit for no answer', () => {
     // Every page says there is another.
+    // どのページも次のページがあることを示す。
     mockGh.mockImplementation(() =>
       JSON.stringify({
         data: {
@@ -1128,6 +1190,8 @@ describe('runSnapshot: recording the fix budget', () => {
     );
     expect(commitCheckResults({ owner: 'o', repo: 'r' }, H2)).toBeNull();
     // Two pages, the second the last: both read, the latest run counts.
+    // 二ページあり、二ページ目が最後。
+    // 両方を読み、最新の実行を採用する。
     mockGh.mockReset();
     const page = (nodes: Contexts, next: string | null) =>
       JSON.stringify({
@@ -1152,6 +1216,7 @@ describe('runSnapshot: recording the fix budget', () => {
     );
     expect(mockGh.mock.calls[1]).toContain('after=p2');
     // Not a commit, or no rollup: no result for anything.
+    // コミットでないか、チェックの集計がない場合は、どのチェックにも結果がない。
     mockGh.mockReset();
     mockGh.mockReturnValueOnce(
       JSON.stringify({ data: { repository: { object: {} } } }),
@@ -1171,6 +1236,7 @@ describe('runSnapshot: recording the fix budget', () => {
   it('leaves the lock alone for a read that changes no record', () => {
     holdLock();
     // Merged, or green: answered as before, whoever holds the lock.
+    // マージ済みまたはすべて成功なら、ロックの保持者にかかわらず従来どおり応答する。
     respond({ ...pr(H0, [checkRun('FAILURE')]), state: 'MERGED' });
     runSnapshot({ pr: 7 });
     expect(written().action).toBe('stop');
@@ -1182,6 +1248,8 @@ describe('runSnapshot: recording the fix budget', () => {
   it('recomputes under the lock from the state re-read there', () => {
     // The head is known; that the watch pushed it is recorded during the
     // read (by a helper another process of the session ran).
+    // 先端は既知。
+    // 読み取り中に、同じセッションの別プロセスから実行したヘルパーが、その先端を監視がプッシュしたと記録する。
     writeState(
       paths().statePath,
       state({ lastKnownHeadSha: H1, failingChecks: [record(H0, 0)] }),
@@ -1200,6 +1268,7 @@ describe('runSnapshot: recording the fix budget', () => {
   });
 
   /** Answers the PR query with `data`, and a commit's checks from `commits`. */
+  // PR のクエリには `data` を返し、コミットごとのチェックには `commits` から応答する。
   const github = (data: PrData, commits: Record<string, Contexts | Error>) =>
     mockGh.mockImplementation((...args: string[]) => {
       const query = args.find((arg) => arg.startsWith('query=')) ?? '';
@@ -1255,6 +1324,7 @@ describe('runSnapshot: recording the fix budget', () => {
     });
     runSnapshot({ pr: 7 });
     // Asked before the lock, and the answer reused under it.
+    // ロック取得前に問い合わせ、ロック内ではその回答を再利用する。
     expect(commitQueries()).toEqual([H2]);
     expect(stored().failingChecks).toEqual([record(H3, 0, H3)]);
     expect(written().events[0]).not.toHaveProperty('exhausted');
@@ -1275,6 +1345,7 @@ describe('runSnapshot: recording the fix budget', () => {
         lastKnownHeadSha: H3,
         pushedShas: [H1, s1, s2, s3, s4, s5, H3],
         // Re-run on the heads they last failed on.
+        // 各チェックが最後に失敗した先端で再実行する。
         rerunChecks: [
           `run:15368:2:pull_request:B@${s2}@1`,
           `run:15368:2:pull_request:C@${s1}@1`,
@@ -1295,6 +1366,9 @@ describe('runSnapshot: recording the fix budget', () => {
     // between and its re-run on s2 (none of them ran there); s1 is past the
     // budget, for Test and for C's re-run there: asked about on the next
     // push.
+    // Test は s5 から s2 までさかのぼって問い合わせる。
+    // その回答で B の途中のプッシュと s2 での再実行も分かる（いずれの先端でも B は動かなかった）。
+    // Test と C の s1 での再実行については照会上限に達したので、次のプッシュで s1 を調べる。
     expect(commitQueries()).toEqual([s5, s4, s3, s2]);
     expect(stored().failingChecks).toEqual([
       { ...record(H3, 1, H3), unanswered: [{ sha: s1, pushes: 1 }] },
@@ -1339,6 +1413,8 @@ describe('runSnapshot: recording the fix budget', () => {
     expect(written().events[0]).toMatchObject({ exhausted: true });
     // The re-run passes after the round moved on; the watch pushes H4 for
     // a comment, and the check fails there.
+    // ラウンドが先へ進んだ後に再実行が成功する。
+    // 監視がコメントに対応して H4 をプッシュし、そこでチェックが失敗する。
     pushTo(H4);
     mockGh.mockReset();
     github(pr(H4, [checkRun('FAILURE', { id: 400 })]), {
@@ -1361,6 +1437,7 @@ describe('runSnapshot: recording the fix budget', () => {
     );
     for (const conclusion of ['FAILURE', 'SUCCESS']) {
       // Every page of the head's checks says there is another.
+      // 先端のチェックをどのページまで読んでも、次のページがあると返る。
       const read = pr(H3, [checkRun(conclusion, { id: 300 })]);
       read.commits.nodes[0]!.commit.statusCheckRollup!.contexts.pageInfo = {
         hasNextPage: true,
@@ -1382,11 +1459,13 @@ describe('runSnapshot: recording the fix budget', () => {
         lastKnownHeadSha: H3,
         pushedShas: [H1, H2, H3],
         // Re-run on H2 after its check run 150.
+        // H2 のチェック実行 150 の後に再実行した。
         rerunChecks: [`${TEST}@${H2}@150`],
         failingChecks: [record(H2, 2, H2)],
       }),
     );
     // GitHub still lists the run that was re-run as the latest.
+    // GitHub では再実行の対象になった元の実行がまだ最新として表示される。
     github(pr(H3, [checkRun('FAILURE', { id: 300 })]), {
       [H2]: [checkRun('FAILURE', { id: 150 })],
     });
@@ -1395,6 +1474,7 @@ describe('runSnapshot: recording the fix budget', () => {
       { ...record(H3, 3, H3), unanswered: [{ sha: H2, pushes: 3 }] },
     ]);
     // The re-run passed.
+    // 再実行は成功した。
     pushTo(H4);
     mockGh.mockReset();
     github(pr(H4, [checkRun('FAILURE', { id: 400 })]), {
@@ -1415,6 +1495,8 @@ describe('runSnapshot: recording the fix budget', () => {
         pushedShas: [H1, H2, H3],
         // Held on H2 for a run still going after its check run 150; the
         // watch pushed H3 before it started.
+        // H2 のチェック実行 150 の後も実行全体が進行中だったため、再実行を保留した。
+        // それが始まる前に監視が H3 をプッシュした。
         heldChecks: [`5:${TEST}@${H2}@150`],
         failingChecks: [record(H1, 1, H1)],
       }),
@@ -1448,6 +1530,7 @@ describe('runSnapshot: recording the fix budget', () => {
       new Map([[TEST, 'pending']]),
     );
     // Another check still runs there: one not listed may yet come.
+    // その先端で別のチェックがまだ実行中なので、一覧にないチェックも後で出てくる可能性がある。
     const running = answer([
       checkRun('SUCCESS', { name: 'Lint', id: 4 }),
       checkRun(null, { name: 'Build', id: 5, status: 'IN_PROGRESS' }),
@@ -1481,6 +1564,7 @@ describe('runSnapshot: recording the fix budget', () => {
       ]),
     );
     // The compare: the branch is behind its base.
+    // 比較結果では、ブランチはベースより遅れている。
     mockGh.mockReturnValue('behind');
     runSnapshot({ pr: 7 });
     expect(written().events).toEqual([
@@ -1495,6 +1579,7 @@ describe('runSnapshot: recording the fix budget', () => {
     const key = `Other@${H0}@#5`;
     mockGh.mockImplementationOnce(() => {
       // A helper records a handled check between this read and the lock.
+      // 今回の読み取りとロック取得の間に、ヘルパーがチェックを対処済みとして記録する。
       writeState(paths().statePath, { ...stored(), handledChecks: [key] });
       return JSON.stringify({
         data: {

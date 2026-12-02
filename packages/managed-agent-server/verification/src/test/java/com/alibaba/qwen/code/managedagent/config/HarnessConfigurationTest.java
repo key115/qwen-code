@@ -120,6 +120,9 @@ class HarnessConfigurationTest {
         // each member's connector is built from it rather than from the
         // member's own endpoint, and the pool drops a member whose connector
         // refuses it, while the server keeps reporting UP.
+        // アップグレードコマンドはプール構成の Harness の単一の base-url を評価する。
+        // 各メンバーのコネクターはメンバー固有のエンドポイントでなくこの URL から構築され、コネクターが
+        // 拒否したメンバーはプールから外れるが、サーバー自体は UP を報告し続ける。
         Map<String, Integer> accepted = new java.util.LinkedHashMap<>();
         for (String base : new String[] {"http://127.0.0.1:4170",
                 " http://127.0.0.1:4170 ", "http://qwen_harness:4170"}) {
@@ -151,6 +154,8 @@ class HarnessConfigurationTest {
             when(builder.build()).thenReturn(client);
             // A static mock holds on this thread only, so the refresh the
             // pool schedules dials for real and fails; this one runs here.
+            // 静的モックが有効なのはこのスレッドだけで、プールがスケジュールする更新は実際に接続して失敗
+            // する。こちらの更新はこのスレッドで実行する。
             try (var sdk = mockStatic(HostedHarnessClient.class, CALLS_REAL_METHODS)) {
                 sdk.when(HostedHarnessClient::builder).thenReturn(builder);
                 try (var connector = new HarnessConfiguration().hostedHarnessConnector(properties,

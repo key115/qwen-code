@@ -22,7 +22,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
-/** Two-process manual acceptance fixture; only the coordinating operator may reboot its host. */
+/** Two-process manual acceptance fixture; only the coordinating operator may reboot its host.
+ * 手動受け入れ試験用の2プロセスのフィクスチャ。ホストを再起動できるのは試験を調整する運用者
+ * だけである。
+ */
 public final class WorkspaceMaintenanceLinuxAcceptanceMain {
     private static final ObjectMapper JSON = new ObjectMapper();
 

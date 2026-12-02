@@ -14,43 +14,59 @@
  * - TOOL_CONTENT (3): Tool result connector is nested two columns below header
  * - TOOL_PAYLOAD (5): Tool result body/payload sits after the connector rail
  */
+// メッセージの配置に使う、用途別の共通インデント。
+// FEED_LEFT_OFFSET（1）で最上位の記号と縦線を左端から離す。
+// TOOL_HEADER（1）でツールの状態記号をフィードの縦線にそろえ、TOOL_CONTENT（3）で結果の接続線をそこから 2 列下げる。
+// 結果本文は接続線の後ろの TOOL_PAYLOAD（5）に置く。
 export const INDENT = {
   /** Shared top-level feed inset for visual rails and status markers. */
+  // 最上位のフィードで縦線と状態記号に共通して使う左端からの余白。
   FEED_LEFT_OFFSET: 1,
   /** Tool header indent — top-level status marker aligns with feed rails */
+  // ツール見出しのインデント。
+  // 最上位の状態記号をフィードの縦線にそろえる。
   TOOL_HEADER: 1,
   /** Tool result connector rail indent */
+  // ツール結果をつなぐ縦線のインデント。
   TOOL_CONTENT: 3,
   /** Tool payload/body indent after a two-column rail marker */
+  // 2 列幅の接続記号に続くツール結果本文のインデント。
   TOOL_PAYLOAD: 5,
   /** ToolGroup right padding */
+  // ToolGroup の右側の内余白。
   TOOL_GROUP_PADDING_RIGHT: 2,
   /** Standard prefix width for "▪ ", "> ", "✕ " */
+  // 「▪ 」「> 」「✕ 」の接頭辞に使う標準幅。
   PREFIX_WIDTH_STANDARD: 2,
   /** Status indicator width from ToolShared */
+  // ToolShared で定めた状態表示の幅。
   STATUS_INDICATOR_WIDTH: 2,
 } as const;
 
 // ---------------------------------------------------------------------------
 // Spacing Category
 // ---------------------------------------------------------------------------
+// メッセージ間の余白の分類。
 
 /**
  * Every history item type maps to exactly one SpacingCategory.
  * MessageSlot uses this to determine inter-message gap.
  */
+// 履歴項目の各種別は一つの SpacingCategory に対応する。
+// MessageSlot はこれを使ってメッセージ間の余白を決める。
 export type SpacingCategory =
   | 'user-input' // UserMessage, UserShellMessage, HintMessage
   | 'model-output' // AssistantMessage, AssistantMessageContent
   | 'thinking' // ThinkingMessage
   | 'tool-group' // ToolGroupMessage
   | 'system-notice' // InfoMessage, WarningMessage, ErrorMessage, CompressionMessage
-  | 'structural' // about, help, stats, model, quit, lists, etc.
-  | 'topic'; // TopicMessage (when rendered at top level)
+  | 'structural' // about, help, stats, model, quit, lists, etc.（about、help、stats、model、quit、各種一覧など。）
+  | 'topic'; // TopicMessage (when rendered at top level)（TopicMessage を最上位に描画する場合。）
 
 /**
  * Map a HistoryItem.type string to its SpacingCategory.
  */
+// HistoryItem.type の文字列から SpacingCategory を求める。
 export function getSpacingCategory(itemType: string): SpacingCategory {
   switch (itemType) {
     case 'user':
@@ -97,11 +113,14 @@ export function getSpacingCategory(itemType: string): SpacingCategory {
  * Returns the marginTop value (in lines) for a message of `current` category
  * when preceded by a message of `prev` category.
  */
+// メッセージ間の余白はこの表で一元管理する。
+// カテゴリ prev の次にカテゴリ current のメッセージが来たとき、その marginTop を行数で返す。
 export function getSpacingGap(
   prev: SpacingCategory | undefined,
   current: SpacingCategory,
 ): number {
   // First message — one line gap after banner
+  // 最初のメッセージはバナーの後に 1 行空ける。
   if (prev === undefined) {
     return 1;
   }
@@ -109,6 +128,8 @@ export function getSpacingGap(
   // Thinking is a prelude to the next model action. Attach it directly to the
   // following assistant text or tool group while keeping all other visible
   // top-level feed blocks on the normal one-line rhythm.
+  // 思考表示は次のモデルの動作への前置きなので、直後のアシスタントのテキストやツール群と詰めて表示する。
+  // それ以外の最上位の表示ブロックでは通常どおり 1 行空ける。
   if (
     prev === 'thinking' &&
     (current === 'model-output' || current === 'tool-group')
@@ -119,12 +140,16 @@ export function getSpacingGap(
   // Visible top-level feed blocks keep a consistent one-line rhythm. Internal
   // component rows (tool result connectors, thinking rails, borders) own their
   // own compact spacing and do not go through MessageSlot.
+  // 表示中の最上位ブロックは一律 1 行の間隔で並べる。
+  // ツール結果の接続線や思考欄の縦線、枠線などの内部行は各コンポーネントで間隔を詰めて配置し、MessageSlot は通さない。
   return 1;
 }
 
 // ---------------------------------------------------------------------------
 // FoldLevel (Phase 7 prep — defined here for type reference)
 // ---------------------------------------------------------------------------
+// FoldLevel。
+// 第 7 段階の準備として、型を参照できるようここで定義する。
 
 /**
  * Fold state for ToolGroup rendering.
@@ -134,18 +159,24 @@ export function getSpacingGap(
  *   GroupExpandedToolCollapsed → Display tool header list (no output)
  *   FullyExpanded    → Display full tool output
  */
+// ToolGroup を表示するときの折りたたみ状態。
+// GroupCollapsed はグループ全体を 1 行の概要にし、GroupExpandedToolCollapsed はツールの見出し一覧だけを表示し、FullyExpanded はツールの出力全体を表示する。
 export enum FoldLevel {
   /** Entire ToolGroup collapsed to one summary line */
+  // ToolGroup 全体を 1 行の概要にまとめる。
   GroupCollapsed = 0,
   /** Group expanded, but internal tools are collapsed (headers only) */
+  // グループを展開し、各ツールは見出しだけに折りたたむ。
   GroupExpandedToolCollapsed = 1,
   /** Group expanded, and internal tools also expanded (full output) */
+  // グループと各ツールを展開し、出力全体を表示する。
   FullyExpanded = 2,
 }
 
 // ---------------------------------------------------------------------------
 // Fold Cycle Configuration
 // ---------------------------------------------------------------------------
+// 折りたたみ状態を切り替える順序の設定。
 
 /**
  * Controls whether Ctrl+O cycles through 2 or 3 fold levels.
@@ -161,12 +192,19 @@ export enum FoldLevel {
  *
  * Change this value to switch the global Ctrl+O behavior.
  */
+// Ctrl+O で切り替える折りたたみ状態を 2 段階か 3 段階に設定する。
+// 2-level は FullyExpanded と GroupExpandedToolCollapsed を切り替え、出力全体か見出しだけを表示する。
+// 1 行の概要にする GroupCollapsed には Ctrl+O で移れないが、プログラムからグループごとに指定できる。
+// 3-level は FullyExpanded、GroupCollapsed、GroupExpandedToolCollapsed の順に巡って最初に戻り、Ctrl+O でも 1 行の概要を選べる。
+// この値で全体の Ctrl+O の動作を切り替える。
 export type FoldCycleMode = '2-level' | '3-level';
 
 /**
  * Active fold cycle mode for Ctrl+O.
  * Set to '2-level' for simple expand/collapse, or '3-level' for full tri-state cycling.
  */
+// Ctrl+O で使用する切り替え方式。
+// 単純に展開と折りたたみを切り替えるなら 2-level、三つの状態を順に巡るなら 3-level を指定する。
 export const FOLD_CYCLE_MODE: FoldCycleMode = '2-level';
 
 /**
@@ -175,6 +213,9 @@ export const FOLD_CYCLE_MODE: FoldCycleMode = '2-level';
  * 2-level: FullyExpanded(2) ↔ GroupExpandedToolCollapsed(1)
  * 3-level: FullyExpanded(2) → GroupCollapsed(0) → GroupExpandedToolCollapsed(1) → FullyExpanded(2)
  */
+// 設定した方式から次の折りたたみ状態を求める。
+// 2 段階では FullyExpanded（2）と GroupExpandedToolCollapsed（1）を往復する。
+// 3 段階では FullyExpanded（2）、GroupCollapsed（0）、GroupExpandedToolCollapsed（1）の順で最初に戻る。
 export function getNextFoldLevel(
   current: FoldLevel,
   mode: FoldCycleMode = FOLD_CYCLE_MODE,
@@ -185,6 +226,7 @@ export function getNextFoldLevel(
       : FoldLevel.FullyExpanded;
   }
   // 3-level cycle
+  // 3 段階で状態を切り替える。
   switch (current) {
     case FoldLevel.FullyExpanded:
       return FoldLevel.GroupCollapsed;

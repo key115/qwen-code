@@ -10,7 +10,10 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 
-/** Called by the fenced retirement collector after its reader/recovery/effect checks. */
+/** Called by the fenced retirement collector after its reader/recovery/effect checks.
+ * 廃止処理のコレクターが書き込みを制限し、読み取り側、復旧処理、副作用について確認した後に
+ * 呼び出す。
+ */
 final class ManagedSessionRetirementStore {
     private ManagedSessionRetirementStore() {}
 
@@ -68,6 +71,8 @@ final class ManagedSessionRetirementStore {
             if (row.get("read_lease_id") != null) {
                 // read_lease_id stays VARBINARY; the lease_id it names is now
                 // VARCHAR, so bind the decoded text rather than raw bytes.
+                // read_lease_id は引き続き VARBINARY だが、その参照先の lease_id は現在 VARCHAR である。
+                // 生バイト列ではなくデコード済みのテキストをバインドする。
                 jdbc.update("DELETE FROM ma_read_lease WHERE lease_id=?", text(row.get("read_lease_id")));
             }
             jdbc.update("DELETE FROM ma_side_query WHERE tenant_id=? AND session_id=? AND query_id=?", tenant, session,
@@ -283,6 +288,7 @@ final class ManagedSessionRetirementStore {
         }
         // Cursor counters remain on their durable stream roots even after the last event is
         // removed.
+        // 最後のイベントを削除した後も、カーソルのカウンターは永続化されたストリームルートに残す。
         var events =
                 jdbc.queryForList(
                         "SELECT stream_kind, stream_id, sequence_id FROM ma_public_event WHERE"

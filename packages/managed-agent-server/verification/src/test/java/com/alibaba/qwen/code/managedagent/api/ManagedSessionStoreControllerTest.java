@@ -25,6 +25,8 @@ class ManagedSessionStoreControllerTest {
 
     // Both writer endpoints advertise: the Harness client replaces its grant
     // capabilities on every renewal.
+    // 二つの書き込みエンドポイントがともに機能を通知する。Harness クライアントは更新のたびに、
+    // 権限に含まれる機能を受け取った一覧で置き換えるためである。
     @Test
     void advertisesIndependentCapabilitiesOnAcquireAndRenew() {
         WriterGrant grant = new WriterGrant(1, 2, 3, 4, null, 0, false);

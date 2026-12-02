@@ -21,23 +21,31 @@ export type RenderOptions = {
    *
    * @default process.stdout
    */
+  // アプリを描画する出力ストリーム。
+  // 既定は process.stdout。
   stdout?: NodeJS.WriteStream;
   /**
    * Input stream where app will listen for input.
    *
    * @default process.stdin
    */
+  // アプリが入力を受け取るストリーム。
+  // 既定は process.stdin。
   stdin?: NodeJS.ReadStream;
   /**
    * Error stream.
    * @default process.stderr
    */
+  // エラーストリーム。
   stderr?: NodeJS.WriteStream;
   /**
    * Configure whether Ink should listen to Ctrl+C keyboard input and exit the app. This is needed in case `process.stdin` is in raw mode, because then Ctrl+C is ignored by default and process is expected to handle it manually.
    *
    * @default true
    */
+  // Ink が Ctrl+C を受け取ってアプリを終了するかを設定する。
+  // process.stdin が raw モードの場合は Ctrl+C が既定で無視され、プロセス側で処理する必要がある。
+  // 既定は true。
   exitOnCtrlC?: boolean;
 
   /**
@@ -45,11 +53,14 @@ export type RenderOptions = {
    *
    * @default true
    */
+  // コンソール出力と Ink の描画が混ざらないよう console のメソッドを差し替える。
+  // 既定は true。
   patchConsole?: boolean;
 
   /**
    * Called after each frame render with timing and flicker information.
    */
+  // 各フレームの描画後、計測時間とちらつきの情報を渡して呼ぶ。
   onFrame?: (event: FrameEvent) => void;
 };
 
@@ -57,14 +68,17 @@ export type Instance = {
   /**
    * Replace previous root node with a new one or update props of the current root node.
    */
+  // 以前のルートノードを新しいノードに置き換えるか、現在のルートノードのプロパティを更新する。
   rerender: Ink['render'];
   /**
    * Manually unmount the whole Ink app.
    */
+  // Ink アプリ全体を明示的にアンマウントする。
   unmount: Ink['unmount'];
   /**
    * Returns a promise, which resolves when app is unmounted.
    */
+  // アプリのアンマウントが完了すると解決する Promise を返す。
   waitUntilExit: Ink['waitUntilExit'];
   cleanup: () => void;
 };
@@ -74,6 +88,8 @@ export type Instance = {
  * Separates instance creation from rendering so the same root
  * can be reused for multiple sequential screens.
  */
+// react-dom の createRoot に似た管理用の Ink ルート。
+// インスタンス作成と描画を分けることで、順に表示する複数の画面で同じルートを再利用できる。
 export type Root = {
   render: (node: ReactNode) => void;
   unmount: () => void;
@@ -83,6 +99,7 @@ export type Root = {
 /**
  * Mount a component and render the output.
  */
+// コンポーネントをマウントして出力を描画する。
 export const renderSync = (
   node: ReactNode,
   options?: NodeJS.WriteStream | RenderOptions,
@@ -107,6 +124,9 @@ export const renderSync = (
   // <AlternateScreen> which look up `instances.get(process.stdout)` can find it.
   // This must happen BEFORE instance.render() because useInsertionEffect runs
   // synchronously during the first render pass.
+  // createWorkingStdio で作った Proxy などの独自の stdout が渡された場合も、インスタンスを process.stdout のキーで登録する。
+  // AlternateScreen などが instances.get(process.stdout) で見つけられるようにするため。
+  // 最初の描画で useInsertionEffect が同期実行されるので、instance.render() より前に登録する。
   if (inkOptions.stdout !== process.stdout && !instances.has(process.stdout)) {
     instances.set(process.stdout, instance);
   }
@@ -131,6 +151,8 @@ const wrappedRender = async (
   // Without it, the first render fires synchronously before async startup work
   // (e.g. useReplBridge notification state) settles, and the subsequent Static
   // write overwrites scrollback instead of appending below the logo.
+  // 以前 await loadYoga() が設けていたマイクロタスクの区切りを保つ。
+  // これがないと useReplBridge の通知状態などの非同期の起動処理が落ち着く前に最初の描画が同期実行され、後続の Static の書き込みがロゴの下に追記されずスクロール履歴を上書きする。
   await Promise.resolve();
   const instance = renderSync(node, options);
   logForDebugging(
@@ -145,6 +167,8 @@ export default wrappedRender;
  * Create an Ink root without rendering anything yet.
  * Like react-dom's createRoot — call root.render() to mount a tree.
  */
+// まだ何も描画せずに Ink ルートを作る。
+// react-dom の createRoot と同様、root.render() でツリーをマウントする。
 export async function createRoot({
   stdout = process.stdout,
   stdin = process.stdin,
@@ -154,6 +178,7 @@ export async function createRoot({
   onFrame,
 }: RenderOptions = {}): Promise<Root> {
   // See wrappedRender — preserve microtask boundary from the old WASM await.
+  // wrappedRender と同様、以前 WASM の読み込みを待つ await が設けていたマイクロタスクの区切りを残す。
   await Promise.resolve();
   const instance = new Ink({
     stdout,
@@ -166,6 +191,7 @@ export async function createRoot({
 
   // Register in the instances map so that code that looks up the Ink
   // instance by stdout (e.g. external editor pause/resume) can find it.
+  // 外部エディター利用時の一時停止・再開など、stdout から Ink インスタンスを検索する処理が見つけられるよう instances に登録する。
   instances.set(stdout, instance);
 
   return {

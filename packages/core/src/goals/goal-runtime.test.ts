@@ -45,7 +45,7 @@ import {
 const FORMER_GOAL_CONTINUATION_LIMIT = 50;
 const STALE_PERMIT = 'Goal turn permit is no longer valid';
 const NO_GOAL = { v: 2, goal: null, activity: 'idle' };
-/** The id and revision the stored-Goal fixtures below default to. */
+/** The id and revision the stored-Goal fixtures below default to. （下の保存済みゴールのテストデータで使う既定の ID とリビジョンです。） */
 const G1 = { goalId: 'g-1', revision: 1 };
 
 type Runtime = ReturnType<typeof createGoalRuntime>;
@@ -63,7 +63,7 @@ function deferred<T>() {
   return { promise, resolve, reject };
 }
 
-/** A `goal_state` record as the journal writes it; payload only when given. */
+/** A `goal_state` record as the journal writes it; payload only when given. （履歴に書かれる形式の `goal_state` レコードです。指定した場合だけペイロードを入れます。） */
 function goalControlRecord(
   uuid: string,
   parentUuid: string | null,
@@ -99,6 +99,11 @@ function fakeGoalJournal(
       // The transcript tail, as the real journal answers: a fixed null would
       // make resume-cursor assertions trivial, and the real evidence pipeline
       // hard-rejects null (`analyzeEvidence` throws `cursor_unset`).
+      //
+      // 日本語
+      // 実際の履歴の処理が返す形式で、トランスクリプトの末尾を返します。null に固定すると
+      // 再開カーソルの検証が形だけになり、実際の証拠処理は
+      // null を即座に拒否します（`analyzeEvidence` が `cursor_unset` を送出します）。
       return { recordId: records.at(-1)?.uuid ?? null };
     },
     async recordGoalState(
@@ -120,13 +125,13 @@ function fakeGoalJournal(
   };
 }
 
-/** A journal whose append number `index` (0-based) fails with `error`. */
+/** A journal whose append number `index` (0-based) fails with `error`. （ゼロから数えた `index` 回目の追記で `error` を返す履歴です。） */
 function failingJournal(index: number, error: Error) {
   const appendErrors: Array<Error | undefined> = Array(index).fill(undefined);
   return fakeGoalJournal({ appendErrors: [...appendErrors, error] });
 }
 
-/** A journal whose appends (those `when` picks) signal `reached`, then wait. */
+/** A journal whose appends (those `when` picks) signal `reached`, then wait. （`when` が選んだ追記で `reached` を通知し、その後に待つ履歴です。） */
 function gatedJournal(when = () => true) {
   const reached = deferred<void>();
   const gate = deferred<void>();
@@ -147,7 +152,7 @@ function goalStateRecord(
   return goalControlRecord('restore-record', null, { v: 2, cause, snapshot });
 }
 
-/** An idle snapshot holding a stored Goal: paused `ship it` unless overridden. */
+/** An idle snapshot holding a stored Goal: paused `ship it` unless overridden. （保存済みのゴールを持つ待機中のスナップショットです。上書きしなければ、'ship it' の一時停止中のゴールを保持します。） */
 function goalSnapshot(goal: Partial<StoredGoal> = {}): GoalSnapshotV2 {
   return {
     v: 2,
@@ -170,7 +175,7 @@ function goalSnapshot(goal: Partial<StoredGoal> = {}): GoalSnapshotV2 {
 const goalRecord = (goal: Partial<StoredGoal> = {}, cause?: GoalStateCause) =>
   goalStateRecord(goalSnapshot(goal), cause);
 
-/** A restored active Goal that has not run a turn yet. */
+/** A restored active Goal that has not run a turn yet. （復元済みで進行中ですが、まだターンを実行していないゴールです。） */
 const freshActive = (goal: Partial<StoredGoal> = {}) =>
   goalRecord({
     objective: 'ship',
@@ -181,7 +186,7 @@ const freshActive = (goal: Partial<StoredGoal> = {}) =>
     ...goal,
   });
 
-/** A restored paused Goal that has not run a turn yet. */
+/** A restored paused Goal that has not run a turn yet. （復元済みで一時停止中であり、まだターンを実行していないゴールです。） */
 const freshPaused = (goal: Partial<StoredGoal> = {}) =>
   goalRecord({
     evidenceCursor: { recordId: 'restore-record' },
@@ -213,7 +218,7 @@ function legacyGoalRecord(): RuntimeRecord {
 
 type TurnInput = Parameters<GoalTurnHost['startGoalTurn']>[0];
 
-/** A start throws the next queued `failures` entry, if any. */
+/** A start throws the next queued `failures` entry, if any. （`failures` の待ち行列に項目があれば、開始時に次の例外を送出します。） */
 function fakeGoalTurnHost() {
   const started: GoalTurnPermit[] = [];
   const inputs: TurnInput[] = [];
@@ -316,7 +321,7 @@ function complete(
 ): GoalTerminalProposal {
   return { status: 'complete', reason, ...(evidenceRefs && { evidenceRefs }) };
 }
-/** `complete` citing the default assistant evidence record. */
+/** `complete` citing the default assistant evidence record. （既定のアシスタントの証拠レコードを参照する `complete` です。） */
 const delivered = (reason = 'Delivered') =>
   complete(reason, ['assistant-evidence']);
 function blocked(
@@ -337,7 +342,7 @@ const accepting = (reason: string): GoalVerifier =>
 const rejecting = (reason: string): GoalVerifier =>
   vi.fn(async () => ({ decision: 'reject' as const, reason }));
 
-/** A ledger billing each turn what `spend` holds for it; `take` consumes. */
+/** A ledger billing each turn what `spend` holds for it; `take` consumes. （`spend` の値を各ターンに計上する記録です。`take` で読み取ると消費します。） */
 function spendLedger(take = false) {
   const spend = new Map<string, number>();
   const takeGoalTurnTokens = (turnId: string) => {
@@ -350,14 +355,18 @@ function spendLedger(take = false) {
 
 type StartOptions = Omit<CreateGoalRuntimeOptions, 'journal'> & {
   journal?: FakeJournal;
-  objective?: string | null; // null: no Goal is created
-  restore?: RuntimeRecord[]; // restored in place of creating a Goal
-  bind?: boolean; // false: the host is never bound
-  spend?: 'peek' | 'take'; // installs a spendLedger
+  objective?: string | null; // null: no Goal is created（null ならゴールを作成しません。）
+  restore?: RuntimeRecord[]; // restored in place of creating a Goal（ゴールの新規作成に代えて復元します。）
+  bind?: boolean; // false: the host is never bound（false ならホストを紐付けません。）
+  spend?: 'peek' | 'take'; // installs a spendLedger（spendLedger を設定します。）
 };
 
 // Where most cases start: fake journal and host, the runtime bound to it, and
 // a created (or `restore`d) Goal whose first continuation is `permit`.
+//
+// 日本語
+// 多くのテストがここから始まります。偽の履歴とホストにランタイムを紐付け、
+// 作成または `restore` したゴールの最初の継続を `permit` にします。
 async function startGoal({
   journal = fakeGoalJournal(),
   objective = 'ship',
@@ -393,6 +402,10 @@ async function startGoal({
 
 // startGoal plus evidence source and verifier: `evidence` then builds the
 // transcript (`source.records`) and `proposal` is recorded for `permit`.
+//
+// 日本語
+// startGoal に証拠の出所と検証者を加えます。`evidence` が
+// トランスクリプト（`source.records`）を組み立て、`proposal` を `permit` に記録します。
 async function startVerifiedGoal({
   verifier = vi.fn(),
   evidence = verifierEvidenceRecords,
@@ -419,7 +432,7 @@ async function startVerifiedGoal({
   return { ...started, verifier, evidenceSource, source, receipt };
 }
 
-/** startVerifiedGoal, then its first turn finishes; `causes` it broadcast. */
+/** startVerifiedGoal, then its first turn finishes; `causes` it broadcast. （startVerifiedGoal の後で最初のターンが終了し、配信した原因を `causes` として返します。） */
 async function verifiedTurn(options: Parameters<typeof startVerifiedGoal>[0]) {
   const started = await startVerifiedGoal(options);
   const causes = recordCauses(started.runtime);
@@ -429,6 +442,10 @@ async function verifiedTurn(options: Parameters<typeof startVerifiedGoal>[0]) {
 
 // startVerifiedGoal whose verifier waits on `verdict`, the turn `finishing`;
 // by default `ship`, finished proposing completion.
+//
+// 日本語
+// startVerifiedGoal の検証者が `verdict` を待ち、そのターンを `finishing` とします。
+// 既定は、完了を提案して終了した `ship` です。
 async function verifyingGoal(
   options: Omit<Parameters<typeof startVerifiedGoal>[0], 'verifier'> = {},
 ) {
@@ -449,7 +466,7 @@ const cursorOf = (runtime: Runtime) =>
 const turnKey = (permit: GoalTurnPermit) => `goal-runtime:${permit.turnId}`;
 const causesOf = (journal: FakeJournal) =>
   journal.appended.map((payload) => payload.cause);
-/** Asserts the journaled causes, written as one space-separated list. */
+/** Asserts the journaled causes, written as one space-separated list. （履歴に書いた原因を、空白で区切った1つの一覧として検証します。） */
 const expectCauses = (journal: FakeJournal, causes: string) =>
   expect(causesOf(journal)).toEqual(causes.split(' '));
 const expectState = (
@@ -459,18 +476,18 @@ const expectState = (
 ) => expect(runtime.getSnapshot()).toMatchObject({ activity, goal });
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
-/** A token grant that opts the Goal out of the budget. */
+/** A token grant that opts the Goal out of the budget. （ゴールのトークン予算を設定しない許可量です。） */
 const UNBOUNDED = { tokenBudgetGrant: Number.POSITIVE_INFINITY };
-/** No Goal, host not yet bound. */
+/** No Goal, host not yet bound. （ゴールはなく、ホストもまだ紐付けていません。） */
 const BARE = { bind: false, objective: null } as const;
-/** A Goal with a 1 000-token window billed through a spend ledger. */
+/** A Goal with a 1 000-token window billed through a spend ledger. （消費量の記録を通じて計上する、1,000トークンの予算区間を持つゴールです。） */
 const budgetGoal = (spend: 'peek' | 'take', options: StartOptions = {}) =>
   startGoal({ ...options, spend, tokenBudgetGrant: 1_000 });
 
 const create = (runtime: Runtime, objective = 'ship') =>
   runtime.dispatch({ action: 'create', objective });
 
-/** Dispatches `action` against `target`'s goal id and revision. */
+/** Dispatches `action` against `target`'s goal id and revision. （`target` のゴール ID とリビジョンに対して `action` を実行します。） */
 function control(
   runtime: Runtime,
   action: 'pause' | 'resume' | 'clear',
@@ -501,6 +518,10 @@ function edit(
 
 // Real hosts mark a continuation delivered when they send its prompt; the
 // fake host does not, so cases where the model saw the turn say so first.
+//
+// 日本語
+// 実際のホストは継続プロンプトを送信すると、配信済みの印を付けます。
+// 偽のホストは行わないため、モデルがターンを受け取ったケースでは先にその状態を設定します。
 async function finishDelivered(runtime: Runtime, permit: GoalTurnPermit) {
   runtime.markTurnDelivered(turnKey(permit));
   await runtime.finishTurn(permit);
@@ -508,12 +529,16 @@ async function finishDelivered(runtime: Runtime, permit: GoalTurnPermit) {
 
 // A wind-down turn stamps the record only once delivered; its stop settles
 // after the finish, on the dispatch tail that refuses the next continuation.
+//
+// 日本語
+// 終了前の引き継ぎターンは配信された場合だけレコードに印を付けます。
+// 停止はターン終了後、次の継続を拒否したディスパッチの処理の末尾で確定します。
 async function finishHandOff(runtime: Runtime, permit: GoalTurnPermit) {
   await finishDelivered(runtime, permit);
   await waitForStatus(runtime, 'usage_limited');
 }
 
-/** Delivers and finishes the first `count` continuations in order. */
+/** Delivers and finishes the first `count` continuations in order. （最初の `count` 件の継続ターンを順に届け、完了させます。） */
 async function finishDeliveredTurns(
   { runtime, host }: { runtime: Runtime; host: { started: GoalTurnPermit[] } },
   count = GOAL_NO_PROGRESS_TURN_LIMIT,
@@ -523,7 +548,7 @@ async function finishDeliveredTurns(
   }
 }
 
-/** Records `proposal`, asserting it was taken and whether it is ready. */
+/** Records `proposal`, asserting it was taken and whether it is ready. （`proposal` を記録し、受理されたことと準備が整ったかどうかを検証します。） */
 const expectReceipt = (
   runtime: Runtime,
   permit: GoalTurnPermit,
@@ -535,7 +560,7 @@ const expectReceipt = (
     readyForVerification,
   });
 
-/** A runtime whose hand-written host records each permit, then awaits `hold`. */
+/** A runtime whose hand-written host records each permit, then awaits `hold`. （手作りのホストが各実行許可を記録し、その後に `hold` を待つランタイムです。） */
 function holdingRuntime(
   hold?: Promise<void>,
   preemptGoalTurn: GoalTurnHost['preemptGoalTurn'] = vi.fn(),
@@ -567,7 +592,7 @@ function recordSnapshots(runtime: Runtime) {
 const waitForStatus = (runtime: Runtime, status: StoredGoal['status']) =>
   vi.waitFor(() => expect(runtime.getSnapshot().goal?.status).toBe(status));
 
-/** Runs `body` with only `Date` faked, starting at `start`. */
+/** Runs `body` with only `Date` faked, starting at `start`. （`Date` だけを差し替え、時刻を `start` から始めて `body` を実行します。） */
 async function withFakeDate(start: number, body: () => Promise<void>) {
   vi.useFakeTimers({ toFake: ['Date'] });
   try {
@@ -679,6 +704,9 @@ describe('goal runtime', () => {
 
     expect(goal()?.tokenBudget).toBe(GOAL_DEFAULT_TOKEN_BUDGET);
     // The check above tracks the constant; only this pin catches a rescale.
+    //
+    // 日本語
+    // 上の確認は定数を参照するので、値の変更を検出できるのはこの固定の期待値だけです。
     expect(GOAL_DEFAULT_TOKEN_BUDGET).toBe(30_000_000);
   });
 
@@ -691,6 +719,9 @@ describe('goal runtime', () => {
     await finishWith(host.started[0]!, 1_500);
 
     // The spent window buys one more turn, flagged to ask for a hand-off.
+    //
+    // 日本語
+    // 予算を使い切った後も、引き継ぎを求める印が付いた1ターンを実行できます。
     expect(host.started).toHaveLength(2);
     expect(host.inputs[1]).toMatchObject({ windDown: true });
     expect(host.inputs[0]).not.toHaveProperty('windDown');
@@ -698,6 +729,10 @@ describe('goal runtime', () => {
 
     // Delivered (only a delivered wind-down turn stamps the record); the stop
     // settles on the dispatch tail where the next continuation was refused.
+    //
+    // 日本語
+    // 配信済みとします。配信した終了前のターンだけがレコードに印を付けます。
+    // 停止は次の継続を拒否したディスパッチ処理の末尾で確定します。
     runtime.markTurnDelivered(turnKey(host.started[1]!));
     await runtime.finishTurn(host.started[1]!);
     await waitForStatus(runtime, 'usage_limited');
@@ -709,6 +744,9 @@ describe('goal runtime', () => {
       lastReason: expect.stringContaining('autonomous token budget'),
     });
     // No third turn: the hand-off is one per window.
+    //
+    // 日本語
+    // 3回目のターンはありません。各予算区間で引き継ぎは1回です。
     expect(host.started).toHaveLength(2);
     expectCauses(journal, 'create turn_finished turn_finished usage_limited');
     expect(journal.appended[1]!.snapshot.goal).not.toHaveProperty(
@@ -720,6 +758,10 @@ describe('goal runtime', () => {
 
     // Resuming IS the user paying for another window: the ceiling moves ahead
     // of the meter, and the re-armed window admits a real continuation again.
+    //
+    // 日本語
+    // 再開時にユーザーが次の予算区間を許可します。上限を計測値より先へ進め、
+    // 新しい予算区間で通常の継続を再び許可します。
     const resumed = await control(runtime, 'resume', created);
     expect(resumed.snapshot.goal).toMatchObject({
       status: 'active',
@@ -728,6 +770,9 @@ describe('goal runtime', () => {
     });
     expect(resumed.snapshot.goal?.limitKind).toBeUndefined();
     // The re-armed window owes its own hand-off: the old marker is gone.
+    //
+    // 日本語
+    // 新しい予算区間には独自の引き継ぎが必要です。以前の印は消去します。
     expect(resumed.snapshot.goal).not.toHaveProperty('windDownTurnId');
     expect(host.started).toHaveLength(3);
     expect(host.inputs[2]).not.toHaveProperty('windDown');
@@ -738,6 +783,10 @@ describe('goal runtime', () => {
 
     // Spend lands exactly on the ceiling: still spent, so the only further
     // turn is the hand-off.
+    //
+    // 日本語
+    // 消費量がちょうど上限に達した場合も、予算は使い切っています。
+    // 追加で許可するのは引き継ぎターンだけです。
     await finishWith(host.started[0]!, 1_000);
     expect(host.started).toHaveLength(2);
     expect(host.inputs[1]).toMatchObject({ windDown: true });
@@ -767,6 +816,10 @@ describe('goal runtime', () => {
     await waitForStatus(runtime, 'usage_limited');
     // Unjournaled, yet the visible state settles: the gate refuses continuations
     // either way, and the user's next action surfaces the persistence loss.
+    //
+    // 日本語
+    // 履歴に書けなくても、表示する状態は確定します。継続の判定はどちらの場合も
+    // 次のターンを拒否し、永続化の失敗は次のユーザー操作で伝わります。
     expectCauses(journal, 'create turn_finished turn_finished');
     expect(goal()).toMatchObject({
       limitKind: 'token_budget',
@@ -782,6 +835,10 @@ describe('goal runtime', () => {
 
     // The hand-off's start is refused, so the model never saw it. Only the
     // turn that finishes stamps the record, and nothing finished.
+    //
+    // 日本語
+    // 引き継ぎの開始が拒否されたので、モデルは受け取っていません。
+    // レコードに印を付けるのは完了したターンだけで、今回はどれも完了していません。
     host.failures.push(new Error('host is not accepting turns'));
     await finishWith(host.started[0]!, 1_500);
     await tick();
@@ -798,12 +855,20 @@ describe('goal runtime', () => {
     // A system message or direct user query can claim the wind-down permit
     // and send its own text: the turn finishes but the user never got the
     // hand-off, so the record must not say so and the next turn owes it.
+    //
+    // 日本語
+    // システムメッセージやユーザーの直接の問い合わせが、終了前の引き継ぎ用の実行許可を取得し、
+    // 独自のテキストを送る場合があります。ターンは完了しても、引き継ぎはユーザーに届いていません。
+    // そのため、レコードに引き継ぎ済みと記録せず、次のターンで引き継ぐ必要があります。
     const { journal, host, runtime, goal, finishWith } =
       await budgetGoal('peek');
     await finishWith(host.started[0]!, 1_500);
     expect(host.inputs[1]).toMatchObject({ windDown: true });
 
     // Finished under the wind-down permit, never marked delivered.
+    //
+    // 日本語
+    // 終了前の引き継ぎ用の実行許可で完了しましたが、配信済みの印は付いていません。
     await runtime.finishTurn(host.started[1]!);
     await tick();
 
@@ -847,6 +912,10 @@ describe('goal runtime', () => {
 
     // The hand-off finds the objective already met and says so. A budget
     // stop must not overrule a completion the verifier accepted.
+    //
+    // 日本語
+    // 引き継ぎの際に目的をすでに達成したと分かり、その旨を報告します。
+    // 予算による停止が、検証者の認めた完了を覆してはいけません。
     source.records = verifierEvidenceRecords(windDown, cursorOf(runtime));
     runtime.recordTerminalProposal(windDown, delivered());
     await runtime.finishTurn(windDown);
@@ -857,6 +926,9 @@ describe('goal runtime', () => {
   });
 
   // A restored Goal whose 1 000-token window is already spent.
+  //
+  // 日本語
+  // 復元した時点で、1,000トークンの予算をすでに使い切ったゴールです。
   const spentWindow = (goal: Partial<StoredGoal> = {}) =>
     goalRecord(
       {
@@ -883,6 +955,10 @@ describe('goal runtime', () => {
 
     // The record says the hand-off already finished; the restart changes
     // nothing about that, so the only thing left to do is stop.
+    //
+    // 日本語
+    // レコードには、引き継ぎがすでに完了したと記録されています。
+    // 再起動しても事実は変わらず、残っている処理は停止だけです。
     await waitForStatus(runtime, 'usage_limited');
     expect(goal()).toMatchObject({
       limitKind: 'token_budget',
@@ -899,6 +975,10 @@ describe('goal runtime', () => {
 
     // No marker: either the window was never handed off, or the process
     // died mid-hand-off. Both mean the user never got one, so it is owed.
+    //
+    // 日本語
+    // 印がないのは、その予算区間で引き継ぎを一度も行わなかったか、
+    // 途中でプロセスが終了した場合です。どちらもユーザーに届いていないため、引き継ぎが必要です。
     await vi.waitFor(() => expect(host.started).toHaveLength(1));
     expect(host.inputs[0]).toMatchObject({ windDown: true });
     expect(goal()?.status).toBe('active');
@@ -998,6 +1078,10 @@ describe('goal runtime', () => {
       },
       // No three-turn streak: the whole point is to stop before the budget
       // does, and the evidence bar (an external fact) is what earns that.
+      //
+      // 日本語
+      // 進捗なしの3ターン連続を待ちません。予算に達する前に停止できることが目的で、
+      // その条件を満たすには外部の事実を示す証拠が必要です。
       proposal: blocked(
         'Checked the remote: no v9 branch exists, so nothing in scope can rebase onto it.',
         'infeasible',
@@ -1094,6 +1178,11 @@ describe('goal runtime', () => {
       // 140 records of 2 100 content bytes against a 256 000-byte request
       // (serialized): the newest hundred or so are sent, the rest counted, so
       // a turn that ran a hundred tools is judged from its tail, not stopped.
+      //
+      // 日本語
+      // 本文が2,100バイトのレコード140件に対し、シリアライズ後のリクエストの上限は256,000バイトです。
+      // 新しい方から約100件を送り、残りは件数を数えます。
+      // ツールを100件実行したターンは停止せず、末尾の記録から判定します。
       evidence: (p, cursorId) =>
         verifierEvidenceWindow(p, cursorId, 140).map((record) =>
           record.type === 'assistant'
@@ -1120,12 +1209,20 @@ describe('goal runtime', () => {
     ['fills the request by itself', 260_000],
     // Room for a stub but not for one full record: the verifier could only
     // reject for what the window left out, turn after turn.
+    //
+    // 日本語
+    // 断片の余地はあっても、完全なレコードを1件も格納できません。
+    // 検証者はウィンドウから証拠が欠けたことを理由に、ターンが繰り返されても拒否するしかありません。
     ['leaves less room than one full record needs', 245_000],
   ])(
     'pauses with a clear reason when the objective %s',
     async (_name, length) => {
       // /goal set accepts any length; a pasted 250 kB specification is the
       // objective, and no evidence window can fit next to it.
+      //
+      // 日本語
+      // /goal set は任意の長さを受け付けます。貼り付けた250 kBの仕様書が
+      // 目的になると、同じリクエストに証拠ウィンドウを収められません。
       const { journal, host, runtime, verifier, goal } = await verifiedTurn({
         objective: 'x'.repeat(length),
         proposal: complete('Delivered'),
@@ -1173,6 +1270,10 @@ describe('goal runtime', () => {
 
       // One attempt: a request the model could not answer is not resent at
       // another size, and no verdict is no limit.
+      //
+      // 日本語
+      // 試行は1回です。モデルが答えられなかった要求を別のサイズで再送しません。
+      // 判定がないことは予算の上限に達したことを意味しません。
       expect(verifier).toHaveBeenCalledOnce();
       expectCauses(journal, 'create turn_finished pause');
       const paused = snap();
@@ -1194,6 +1295,9 @@ describe('goal runtime', () => {
 
   it('leaves a blocked proposal to the verifier instead of refusing it on a coverage rule', async () => {
     // The default evidence: only the model's own prose says it cannot be done.
+    //
+    // 日本語
+    // 既定の証拠では、モデル自身の説明文だけが実行できないと述べています。
     const { journal, host, verifier, goal } = await verifiedTurn({
       verifier: rejecting('Only the assistant says it cannot be done'),
       objective: 'rebase onto v9',
@@ -1215,6 +1319,10 @@ describe('goal runtime', () => {
 
   // A verified Goal with only its cursor record: `outputs` and `userBlocker`
   // build a streak turn's records, `propose` records its repeated blocker.
+  //
+  // 日本語
+  // カーソルのレコードだけを持つ、検証付きのゴールです。`outputs` と `userBlocker` が
+  // 繰り返されるターンのレコードを組み立て、`propose` が同じ阻害要因を記録します。
   async function streakGoal(verifier: GoalVerifier) {
     const started = await startVerifiedGoal({
       verifier,
@@ -1279,6 +1387,11 @@ describe('goal runtime', () => {
   // What a build that compressed evidence into checkpoints journaled: a
   // checkpoint, a stall streak with its diagnostic, and a check left pending
   // at shutdown. Written by hand: nothing can produce these shapes any more.
+  //
+  // 日本語
+  // 証拠をチェックポイントへ圧縮していたビルドの履歴です。
+  // チェックポイント、診断を含む停滞の連続記録、終了時に保留のままの検証を含みます。
+  // 現在の処理はこの形を生成できないため、手で記述します。
   const legacyCheckpointGoal = {
     ...goalSnapshot({
       objective: 'deliver result',
@@ -1333,6 +1446,10 @@ describe('goal runtime', () => {
 
     // Recovered, not lost to a parser that no longer knows the keys; nothing
     // is replayed or written for the pending check, and the next turn starts.
+    //
+    // 日本語
+    // 古いキーを知らないパーサーで失われず、復元します。
+    // 保留中の検証は再生も追記もせず、次のターンが始まります。
     const goal = runtime.getSnapshot().goal;
     expect(goal).toMatchObject({
       goalId: 'g-1',
@@ -1349,6 +1466,9 @@ describe('goal runtime', () => {
     expect(host.started).toHaveLength(1);
 
     // What it journals from here on carries none of the old keys.
+    //
+    // 日本語
+    // これ以降に履歴に書くレコードは、古いキーを一切含みません。
     await runtime.finishTurn(host.started[0]!);
     expect(journal.appended.at(-1)).not.toHaveProperty('checkpointPending');
     expect(journal.appended.at(-1)!.snapshot.goal).not.toHaveProperty(
@@ -1428,6 +1548,10 @@ describe('goal runtime', () => {
           verifier: accepting('ok'),
           // cursor: the chain no longer holds the record the Goal's window
           // starts after, so there is nothing to anchor the window in.
+          //
+          // 日本語
+          // cursor は、ゴールのウィンドウの直前にあるレコードを指します。
+          // そのレコードがチェーンからなくなると、ウィンドウの起点を確定できません。
           evidence: (p, cursorId) =>
             verifierEvidenceRecords(p, cursorId).slice(
               failurePoint === 'cursor' ? 1 : 0,
@@ -1452,6 +1576,9 @@ describe('goal runtime', () => {
       expect(causes).toEqual(['turn_finished', 'usage_limited']);
       expect(host.started).toHaveLength(1);
       // Not one of the evidence limits: those can no longer occur.
+      //
+      // 日本語
+      // 証拠に関する制限のいずれでもありません。これらの制限は現在発生しません。
       expect(snap().goal).not.toHaveProperty('limitKind');
       await control(runtime, 'resume', permit);
       expect(snap().goal?.status).toBe('active');
@@ -1529,6 +1656,11 @@ describe('goal runtime', () => {
     // The host drains continuations one at a time and `queued-user` blocks
     // that drain, so a fresh continuation would leave the reservation waiting
     // on a turn that can never start. `finishTurn` promotes likewise.
+    //
+    // 日本語
+    // ホストは継続を1件ずつ処理し、`queued-user` がその処理をブロックします。
+    // 新しい継続を設定すると、予約したターンは開始できないターンを待つことになります。
+    // `finishTurn` と同様に予約を実行へ移します。
     const { host, runtime, permit } = await startGoal();
 
     expect(runtime.beginTurn('queued-user')).toBeUndefined();
@@ -1718,6 +1850,10 @@ describe('goal runtime', () => {
     const { host, runtime, verdict, finishing } = await verifyingGoal();
     // Subscribed once the verifier is running: only what the rejection
     // publishes is observed.
+    //
+    // 日本語
+    // 検証者が動き始めた後に購読するため、
+    // 拒否が配信した内容だけを観測します。
     const observed = recordSnapshots(runtime);
 
     verdict.resolve({ decision: 'reject', reason: 'retry' });
@@ -1808,6 +1944,11 @@ describe('goal runtime', () => {
     // The journal rejects a lost writer with its own error type, but callers
     // key the "no persistence, so no goal" degradation off this class: a raw
     // writer error escaping `clear` fails ACP `/goal clear` prompts for good.
+    //
+    // 日本語
+    // 履歴は書き込み処理の喪失を独自のエラー型で拒否します。ただし呼び出し元が
+    // 「保存できないのでゴールがない」と扱う判定はこのクラスを参照します。
+    // `clear` から書き込みエラーがそのまま出ると、ACP の `/goal clear` の要求が常に失敗します。
     class SessionWriterUnavailableError extends Error {
       constructor() {
         super('Session writer is unavailable');
@@ -1832,6 +1973,9 @@ describe('goal runtime', () => {
       cause: writerLost,
     });
     // The failed write must not be mistaken for a committed clear.
+    //
+    // 日本語
+    // 書き込み失敗を、消去の確定と取り違えてはいけません。
     expect(goal()?.goalId).toBe(current.goalId);
   });
 
@@ -1867,6 +2011,10 @@ describe('goal runtime', () => {
   it('marks only the restore broadcast as a replay', async () => {
     // The restore broadcast carries the record's cause; unmarked, a subscriber
     // counting transitions would recount the recovered `pause` on every resume.
+    //
+    // 日本語
+    // 復元の配信はレコードの原因を含みます。印がなければ遷移を数える購読側が、
+    // 再開のたびに復元した `pause` を数え直します。
     const { runtime } = await startGoal({ objective: null });
     const observed: Array<{
       cause: GoalStateCause | undefined;
@@ -1989,6 +2137,10 @@ describe('goal runtime', () => {
 
     // A release arriving after the pause -- the host settling the turn the
     // user just interrupted -- must not restart the loop behind their back.
+    //
+    // 日本語
+    // 一時停止の後に、ユーザーが中断したターンの確定処理としてホストから実行許可の解放が来ても、
+    // ユーザーに気付かれずループを再開してはいけません。
     await runtime.releaseTurn(turnKey(permit));
     expect(host.started).toHaveLength(1);
     expect(goal()?.status).toBe('paused');
@@ -2099,6 +2251,10 @@ describe('goal runtime', () => {
   it('restores a transcript that predates journaled Goal state with no Goal, and writes nothing', async () => {
     // Builds before #7895 journaled goal_status cards, not state. Those are
     // history: nothing is migrated, nothing is written, nothing starts.
+    //
+    // 日本語
+    // #7895 より前のビルドが履歴に書いたのは goal_status カードで、状態ではありません。
+    // これらは履歴なので、移行も書き込みも開始もありません。
     const { journal, host, runtime } = await startGoal(BARE);
 
     await runtime.restore([legacyGoalRecord()]);
@@ -2491,6 +2647,11 @@ describe('goal runtime', () => {
     // `prepareRestore` reads only `parseGoalStateRecordPayloadV2` output, which
     // rejects a record malformed anywhere: no partial record exists to trip
     // over, so a malformed audit is the unsupported case, not an exception.
+    //
+    // 日本語
+    // `prepareRestore` は `parseGoalStateRecordPayloadV2` の出力だけを読み、パーサーは
+    // どこか一部でも不正なレコードを拒否します。処理を失敗させる部分レコードは存在しないため、
+    // 不正な監査情報は未対応のケースになり、例外にはなりません。
     const { journal, runtime, goal } = await startGoal({ objective: null });
     const malformedAudit = goalControlRecord('restore-record', null, {
       v: 2,
@@ -2519,6 +2680,10 @@ describe('goal runtime', () => {
   it('refuses a restore preparation that was still queued when the runtime was disposed', async () => {
     // A restore writes nothing but queues behind the runtime's work; disposal
     // while it waits must reach it before it commits anything.
+    //
+    // 日本語
+    // 復元は書き込みを行いませんが、ランタイムの処理の後ろに並びます。
+    // 待機中に破棄した場合は、何かを確定する前にその事実を認識する必要があります。
     const { journal, release } = gatedJournal();
     const runtime = createGoalRuntime({ journal });
     const creating = create(runtime, 'hold the queue');
@@ -2765,6 +2930,10 @@ describe('goal runtime', () => {
 
     // Create, deliver the first continuation, edit to `ship the rest`;
     // `refuse` makes the host refuse the edit's continuation.
+    //
+    // 日本語
+    // ゴールを作成して最初の継続を届け、`ship the rest` に編集します。
+    // `refuse` は編集後の継続をホストに拒否させます。
     async function editedGoal(refuse?: Error) {
       const started = await startGoal();
       await finishDelivered(started.runtime, started.permit);
@@ -2778,6 +2947,9 @@ describe('goal runtime', () => {
       await finishDeliveredTurns(started, 2);
 
       // Including the very first continuation: a new Goal supersedes nothing.
+      //
+      // 日本語
+      // 最初の継続も含みます。新しいゴールは既存の目的の置き換えではありません。
       expect(flagsOf(started.host)).toEqual([false, false, false]);
     });
 
@@ -2786,6 +2958,9 @@ describe('goal runtime', () => {
       await finishDelivered(runtime, host.started.at(-1)!);
 
       // create, continuation, edit -> notice, next continuation -> quiet.
+      //
+      // 日本語
+      // 作成して継続し、編集後に通知し、次の継続には通知を出しません。
       expect(flagsOf(host)).toEqual([false, false, true, false]);
       expect(host.inputs.at(-2)?.continuationContext).toBe('ship the rest');
     });
@@ -2798,6 +2973,11 @@ describe('goal runtime', () => {
       // The new Goal is revision 1 like a fresh create, so the notice cannot
       // key on the revision alone -- what changed is the objective, which the
       // replaced Goal's finished turn handed to the model.
+      //
+      // 日本語
+      // 新しいゴールは新規作成と同じくリビジョン1なので、
+      // リビジョンだけで通知を判定できません。変わったのは目的です。
+      // 置き換え前のゴールの完了ターンが、以前の目的をモデルに届けています。
       expect(goal()).toMatchObject({ revision: 1 });
       expect(flagsOf(host)).toEqual([false, false, true]);
     });
@@ -2814,6 +2994,10 @@ describe('goal runtime', () => {
     it('redelivers the notice when the host never took the prompt', async () => {
       // The host refused the edit's continuation, so its notice never reached
       // the model; marking it announced there would drop it for good.
+      //
+      // 日本語
+      // ホストが編集後の継続を拒否し、その通知はモデルに届きませんでした。
+      // ここで通知済みとすると、以後その通知が失われます。
       const { host, runtime } = await editedGoal(
         new Error('host is not accepting turns'),
       );
@@ -2831,6 +3015,11 @@ describe('goal runtime', () => {
       // The host accepted (queued) the notice-carrying continuation, then
       // dropped it unseen (TUI Escape, ACP cancelPendingPrompt). Its
       // replacement has the same (goalId, revision), so the notice is owed.
+      //
+      // 日本語
+      // ホストは通知を含む継続を受理して待ち行列に入れた後、
+      // モデルに見せず取り消しました（TUI の Escape、ACP の cancelPendingPrompt）。
+      // 代わりの継続は (goalId, revision) が同じなので、通知を届ける必要があります。
       expect(host.inputs.at(-1)?.objectiveUpdated).toBe(true);
       await runtime.releaseTurn(turnKey(host.started.at(-1)!));
 
@@ -2844,6 +3033,9 @@ describe('goal runtime', () => {
       await finishDelivered(runtime, host.started.at(-1)!);
 
       // The redelivered notice landed; the continuation after it is quiet.
+      //
+      // 日本語
+      // 再送した通知が届いたので、その後の継続では通知を出しません。
       expect(flagsOf(host)).toEqual([false, false, true, true, false]);
     });
 
@@ -2853,6 +3045,11 @@ describe('goal runtime', () => {
       // The create's continuation sat accepted-but-undelivered when replace
       // superseded it: the model never received the old objective, so the
       // new Goal's first continuation cannot claim it replaces one.
+      //
+      // 日本語
+      // 作成時の継続が受理されたまま未配信の間に、置き換えで無効になりました。
+      // モデルは以前の目的を受け取っていないため、
+      // 新しいゴールの最初の継続で置き換えを通知できません。
       await edit(runtime, goal()!, 'ship something else', 'replace');
 
       expect(goal()).toMatchObject({ revision: 1 });
@@ -2863,6 +3060,11 @@ describe('goal runtime', () => {
       // The ACP degraded-persistence fallback settles a model-started turn
       // with releaseTurn. That turn WAS delivered, so its announcement must
       // stand instead of rolling back and re-firing on the next continuation.
+      //
+      // 日本語
+      // ACP の永続化が利用できない場合のフォールバックは、
+      // モデルが開始したターンを releaseTurn で確定します。ターンは配信済みなので通知を確定し、
+      // 取り消して次の継続で再通知してはいけません。
       const { host, runtime } = await editedGoal();
       const deliveredTurn = host.started.at(-1)!;
       runtime.markTurnDelivered(turnKey(deliveredTurn));
@@ -2880,6 +3082,10 @@ describe('goal runtime', () => {
 
       // The pause interrupted a turn that already handed the model the new
       // objective; resuming it changes nothing the notice could assert.
+      //
+      // 日本語
+      // 一時停止したターンは、すでにモデルに新しい目的を届けていました。
+      // 再開しても、通知で伝える新しい変更はありません。
       expect(host.inputs.at(-1)?.objectiveUpdated).toBeFalsy();
     });
 
@@ -2891,6 +3097,10 @@ describe('goal runtime', () => {
 
       // The first continuation of a fresh Goal supersedes nothing, even when
       // an earlier Goal announced an objective in this session.
+      //
+      // 日本語
+      // このセッションの以前のゴールが目的を通知していても、
+      // 新規ゴールの最初の継続は、何かを置き換えるわけではありません。
       expect(flagsOf(host)).toEqual([false, false, false]);
     });
 
@@ -2904,6 +3114,11 @@ describe('goal runtime', () => {
       // Replace directly over the completed Goal (no clear in between), so
       // only the accept-time reset keeps the old announcement from firing:
       // nothing was swapped out mid-work, so the new first turn has no notice.
+      //
+      // 日本語
+      // 完了済みのゴールを間に clear を挟まず置き換えるため、
+      // 受理時のリセットだけが以前の通知の再発行を防ぎます。
+      // 作業途中の目的を差し替えたわけではないので、新しい最初のターンに通知はありません。
       await edit(runtime, permit, 'next goal', 'replace');
 
       expect(host.inputs.at(-1)?.objectiveUpdated).toBeFalsy();
@@ -2913,6 +3128,11 @@ describe('goal runtime', () => {
       // The edit's continuation is refused by the host; a user turn queued
       // behind it is promoted by the failure settlement. The refused turn's
       // announcement must not ride along into that user turn.
+      //
+      // 日本語
+      // ホストが編集後の継続を拒否します。直後に並んでいたユーザーターンは、
+      // 失敗を確定するときに実行に移ります。拒否したターンの通知を
+      // そのユーザーターンへ引き継いではいけません。
       const { host, runtime, goal } = await editedGoal(
         new Error('host is not accepting turns'),
       );
@@ -2924,6 +3144,9 @@ describe('goal runtime', () => {
       runtime.bindHost(host);
 
       // Editing back to the original text hands the model nothing new.
+      //
+      // 日本語
+      // 元の文章に戻す編集は、モデルに新しい内容を渡しません。
       await edit(runtime, goal()!, 'ship');
 
       expect(host.inputs.at(-1)?.objectiveUpdated).toBeFalsy();
@@ -2939,6 +3162,10 @@ describe('goal runtime', () => {
 
       // Both edits bumped the revision, but the objective the model is handed
       // is byte-identical to the one it already has: no change, no notice.
+      //
+      // 日本語
+      // 両方の編集でリビジョンは増えましたが、モデルが受け取る目的は
+      // すでに持っているものとバイト単位で一致します。内容が変わらないため通知しません。
       expect(flagsOf(host)).toEqual([false, false, false, false]);
 
       await edit(runtime, goal()!, 'ship the rest');
@@ -2949,6 +3176,11 @@ describe('goal runtime', () => {
       // A system message or direct user query can claim a queued permit and
       // send its own text; the turn finishes without the continuation prompt.
       // Finishing is not delivery: the next continuation still owes it.
+      //
+      // 日本語
+      // システムメッセージやユーザーの直接の問い合わせは、待ち行列にある実行許可を取得して
+      // 独自のテキストを送れます。継続プロンプトがなくても、そのターンは完了します。
+      // 終了しても配信したことにはならず、次の継続で引き続き通知が必要です。
       const { host, runtime } = await editedGoal();
 
       await runtime.finishTurn(host.started.at(-1)!);
@@ -2959,6 +3191,10 @@ describe('goal runtime', () => {
     it('ignores a delivery mark carrying a stale turn key', async () => {
       // A mark for an earlier turn must not flip the in-flight one to
       // delivered, or a release would commit an unreceived announcement.
+      //
+      // 日本語
+      // 以前のターンの印で、実行中のターンを配信済みにしてはいけません。
+      // そうしないと、実行許可の解放が未配信の通知を確定します。
       const { host, runtime, permit: first } = await editedGoal();
       const inFlight = host.started.at(-1)!;
 
@@ -2972,6 +3208,11 @@ describe('goal runtime', () => {
       // A blocked Goal is suspended, not ended: the model still holds the
       // objective it was given, so an edit followed by resume is exactly
       // the change the notice exists for -- same as pause -> edit -> resume.
+      //
+      // 日本語
+      // ブロックされたゴールは終了せずに一時中断しており、
+      // モデルは渡された目的をまだ保持しています。編集してから再開する操作は、
+      // 一時停止して編集し再開する場合と同様に、この通知が伝えるべき変更です。
       const { host, runtime, permit, goal } = await startVerifiedGoal({
         verifier: accepting('User authority is required'),
         evidence: verifierUserEvidenceRecords,
@@ -3009,6 +3250,9 @@ describe('goal runtime', () => {
       });
 
       // The first continuation is scheduled before anything has been billed.
+      //
+      // 日本語
+      // 最初の継続を設定する時点では、消費量が一度も計上されていません。
       expect(host.inputs[0]?.usage).toEqual({
         tokensUsed: 0,
         tokenBudget: 30_000,
@@ -3033,6 +3277,10 @@ describe('goal runtime', () => {
     it('carries the figures into the wind-down hand-off', async () => {
       // The hand-off reports where the Goal stopped, so it needs the numbers
       // even though it is told not to start new work.
+      //
+      // 日本語
+      // 引き継ぎはゴールがどこで停止したかを報告するので、
+      // 新しい作業を始めないよう指示しても、数値を渡す必要があります。
       const { host, finishWith } = await budgetGoal('peek');
 
       await finishWith(host.started[0]!, 1_500);
@@ -3049,6 +3297,10 @@ describe('goal runtime', () => {
   describe('no-progress bound', () => {
     // startGoal with a peeking spend ledger that also counts (and consumes)
     // tool results per turn; `count` makes that count absent, throw or NaN.
+    //
+    // 日本語
+    // ターンごとのツール結果も見て件数を数え、取り出すと消費する記録を startGoal に渡します。
+    // `count` によりその件数を未設定、例外、または NaN にできます。
     async function noProgressGoal({
       count,
       ...options
@@ -3084,6 +3336,9 @@ describe('goal runtime', () => {
         lastReason: GOAL_PAUSE_REASON_NO_PROGRESS,
       });
       // The bound stops the Goal instead of minting a fourth continuation.
+      //
+      // 日本語
+      // 進捗なしの上限でゴールを停止し、4回目の継続は発行しません。
       expect(host.started).toHaveLength(GOAL_NO_PROGRESS_TURN_LIMIT);
       expectCauses(
         journal,
@@ -3153,6 +3408,10 @@ describe('goal runtime', () => {
 
       // A first repeated blocker is recorded but not yet ready for the
       // verifier, so the turn stays a working turn -- and it worked.
+      //
+      // 日本語
+      // 繰り返す阻害要因の初回は記録しますが、まだ検証に出せません。
+      // ターンは通常の作業ターンのままで、実際に作業を行いました。
       runtime.recordTerminalProposal(
         host.started[1]!,
         blocked('The upstream service is down', 'repeated', []),
@@ -3166,6 +3425,10 @@ describe('goal runtime', () => {
     it.each([
       // No delivery mark: the permit carried the user's own text, so the
       // Goal was being steered rather than idling.
+      //
+      // 日本語
+      // ユーザー自身のテキストで実行許可を使ったので、配信済みの印はありません。
+      // ゴールは進捗なしの待機ではなく、ユーザーの指示で進められていました。
       ['restarts the streak on a turn the user drove', {}, false],
       [
         'leaves the bound off when the ledger cannot count tool results',
@@ -3211,11 +3474,18 @@ describe('goal runtime', () => {
 
       // The hand-off turn is asked to hand off, not to work, so it neither
       // counts against the streak nor clears it.
+      //
+      // 日本語
+      // 引き継ぎターンは作業ではなく引き継ぎを求めるため、
+      // 連続回数に加算せず、回数の消去もしません。
       await finishHandOff(runtime, windDown);
       expect(goal()?.noProgressTurns).toBe(2);
     });
 
     // A restored active Goal whose streak stands at `noProgressTurns`.
+    //
+    // 日本語
+    // `noProgressTurns` の連続回数を保持した、復元済みで進行中のゴールです。
     const restoredStreak = (turnCount: number, noProgressTurns: number) =>
       goalRecord(
         {
@@ -3277,6 +3547,10 @@ describe('goal runtime', () => {
 
       // A resumed Goal gets the whole allowance again, not the last turn of
       // the one it just spent.
+      //
+      // 日本語
+      // ゴールの再開時は許可量全体をもう一度使えます。
+      // 直前に使い切った区間の最後の1ターンだけには制限しません。
       await finishDelivered(
         runtime,
         host.started[GOAL_NO_PROGRESS_TURN_LIMIT]!,
@@ -3302,6 +3576,12 @@ describe('goal runtime', () => {
       // land mid-append of the pause record. Unless the guard re-reads it
       // after that await, the pause commits over a caller already waiting in
       // `claimGoalTurn`, whose message then runs as an ordinary turn.
+      //
+      // 日本語
+      // `beginTurn` は同期処理でキューに入れないため、
+      // 一時停止のレコードの追記中に予約が届き得ます。
+      // await の後で判定が予約を読み直さなければ、一時停止を確定し、
+      // すでに `claimGoalTurn` で待つ呼び出し元を取り残します。そのメッセージは通常のターンとして実行します。
       const race: { reserve?: () => void } = {};
       const started = await noProgressGoal({
         journal: fakeGoalJournal({
@@ -3325,6 +3605,10 @@ describe('goal runtime', () => {
       expect(host.started).toHaveLength(GOAL_NO_PROGRESS_TURN_LIMIT);
       // The record that lost the race stays in the journal: a restart
       // recovers a paused Goal with its reason, which resume undoes.
+      //
+      // 日本語
+      // 競合で採用されなかったレコードは履歴に残ります。
+      // 再起動すると理由付きの一時停止状態で復元され、再開で解除できます。
       expectCauses(
         journal,
         'create turn_finished turn_finished turn_finished pause',
@@ -3336,6 +3620,12 @@ describe('goal runtime', () => {
       // before a failed pause append), but the bound fires on this turn's
       // measured count. An unmeasured turn proves nothing: the Goal runs on
       // and the streak stays on the record for a measured turn to spend.
+      //
+      // 日本語
+      // 一時停止の追記に失敗する前に `turn_finished` を書いた場合、レコード上の連続回数は
+      // 上限に達し得ます。それでも停止の判定には今回のターンで測った値を使います。
+      // 未計測のターンは何も証明しないので、ゴールは継続します。
+      // 連続回数はレコードに残り、計測できたターンで改めて判定します。
       const { host, runtime, goal } = await noProgressGoal({
         count: 'absent',
         restore: [restoredStreak(3, GOAL_NO_PROGRESS_TURN_LIMIT)],
@@ -3357,6 +3647,12 @@ describe('goal runtime', () => {
       // continuation gate. When the third quiet turn also spends the budget,
       // the Goal must reach that gate: surfaces telling a budget stop from an
       // idle pause need the `limitKind` only that stop writes.
+      //
+      // 日本語
+      // 予算による停止と、その前に許可する引き継ぎは継続の判定で扱います。
+      // 進捗のない3回目のターンが同時に予算も使い切った場合、
+      // ゴールを継続判定まで進める必要があります。表示側が予算による停止と
+      // 進捗なしの一時停止を区別するためには、予算による停止だけが書く `limitKind` が必要です。
       const started = await noProgressGoal({ tokenBudgetGrant: 1_000 });
       const { host, runtime, spend, goal } = started;
 
@@ -3381,12 +3677,19 @@ describe('goal runtime', () => {
   });
   describe('turn and active-time budgets', () => {
     // A cadence ceiling alone: the token budget opts out.
+    //
+    // 日本語
+    // ターン数の上限だけを指定し、トークン予算は無効にします。
     const cadenceGoal = (options: StartOptions) =>
       startGoal({ ...options, ...UNBOUNDED });
 
     it('arms no cadence ceiling unless one is granted', async () => {
       // The token budget defaults to a number; these default to nothing. A
       // cadence is what the user asks for, not a guard every Goal needs.
+      //
+      // 日本語
+      // トークン予算の既定値は数値ですが、これらの既定値は未指定です。
+      // ターンで区切るのはユーザーが選ぶ設定で、すべてのゴールに必要な上限ではありません。
       const { goal } = await startGoal({ bind: false });
 
       expect(goal()!).not.toHaveProperty('turnBudget');
@@ -3402,11 +3705,18 @@ describe('goal runtime', () => {
 
       // Two turns of real work: the ceiling is checked at the continuation
       // boundary, so the turn that reaches it still runs to completion.
+      //
+      // 日本語
+      // 2ターン分の実際の作業を行います。上限は次の継続に入る境界で確認するため、
+      // 上限に達したターンは最後まで実行します。
       await finishDelivered(runtime, host.started[0]!);
       expect(host.inputs[1]).not.toHaveProperty('windDown');
       await finishDelivered(runtime, host.started[1]!);
 
       // The spent window buys exactly one hand-off.
+      //
+      // 日本語
+      // 予算を使い切った後には、引き継ぎをちょうど1回許可します。
       expect(host.started).toHaveLength(3);
       expect(host.inputs[2]).toMatchObject({ windDown: true });
       expect(goal()?.status).toBe('active');
@@ -3427,6 +3737,9 @@ describe('goal runtime', () => {
 
       const resumed = await control(runtime, 'resume', created);
       // The ceiling moves ahead of the count the resume never resets.
+      //
+      // 日本語
+      // 再開で累積回数をリセットせず、その値より先に上限を進めます。
       expect(resumed.snapshot.goal).toMatchObject({
         status: 'active',
         turnCount: 3,
@@ -3443,9 +3756,18 @@ describe('goal runtime', () => {
       // `turnBudget` doc comment, and nothing held it: `beginTurn` gates only
       // on the Goal being active, and a plausible "stop admitting turns at the
       // ceiling" edit (`spentBudget` is in the same closure) drops the message.
+      //
+      // 日本語
+      // 設定項目、スキーマの説明、`turnBudget` のドキュメントコメントで示した保証ですが、
+      // これまで検証していませんでした。`beginTurn` は進行中のゴールかどうかだけを見ます。
+      // 同じクロージャーに `spentBudget` があるため、そこで上限に達したらターンを受理しないよう変更すると、
+      // ユーザーのメッセージが失われます。
       const { host, runtime, goal } = await cadenceGoal({ turnBudgetGrant: 1 });
 
       // One automatic turn spends the window; the gate grants the hand-off.
+      //
+      // 日本語
+      // 自動ターン1回で予算を使い切り、継続の判定が引き継ぎを許可します。
       await finishDelivered(runtime, host.started[0]!);
       expect(goal()).toMatchObject({
         status: 'active',
@@ -3456,6 +3778,10 @@ describe('goal runtime', () => {
 
       // The user types with the ceiling already spent and the hand-off in
       // flight. The turn is reserved, not refused.
+      //
+      // 日本語
+      // すでに予算を使い切り、引き継ぎを実行中にユーザーが入力します。
+      // そのターンは拒否せず予約します。
       expect(runtime.beginTurn('real-user')).toBeUndefined();
       await finishDelivered(runtime, host.started[1]!);
 
@@ -3464,6 +3790,9 @@ describe('goal runtime', () => {
       expect(goal()?.status).toBe('active');
 
       // And the stop still arrives once the user's own turn is done.
+      //
+      // 日本語
+      // ユーザー自身のターンが終わった後には、予定どおり停止します。
       await runtime.finishTurn(userPermit!);
       await waitForStatus(runtime, 'usage_limited');
       expect(goal()?.limitKind).toBe('turn_budget');
@@ -3498,6 +3827,10 @@ describe('goal runtime', () => {
 
         // A turn that runs past the window: the clock is read at the
         // continuation boundary, so the turn itself is never cut short.
+        //
+        // 日本語
+        // 予算区間を超えて実行するターンです。時計を読むのは
+        // 次の継続に入る境界なので、そのターンは途中で打ち切りません。
         vi.setSystemTime(91_000);
         await finishDelivered(runtime, host.started[0]!);
 
@@ -3514,6 +3847,9 @@ describe('goal runtime', () => {
         expect(host.started).toHaveLength(2);
 
         // Resuming grants another window measured from where it stopped.
+        //
+        // 日本語
+        // 再開時は、停止位置から測る新しい予算区間を許可します。
         const stopped = goal()!;
         const resumed = await control(runtime, 'resume', stopped);
         expect(resumed.snapshot.goal).toMatchObject({
@@ -3535,6 +3871,10 @@ describe('goal runtime', () => {
 
         // An hour of wall clock while paused: the window is untouched, so the
         // resumed Goal still has the time it had.
+        //
+        // 日本語
+        // 一時停止中に実時間で1時間経っても、予算区間は消費しません。
+        // 再開したゴールには、停止時点の時間が残っています。
         vi.setSystemTime(3_611_000);
         const resumed = await control(runtime, 'resume', paused.snapshot.goal!);
         expect(resumed.snapshot.goal).toMatchObject({
@@ -3543,12 +3883,19 @@ describe('goal runtime', () => {
           activeTimeBudgetMs: 60_000,
         });
         // And it is admitted a real continuation rather than a hand-off.
+        //
+        // 日本語
+        // そのため、引き継ぎではなく通常の継続ターンを許可します。
         expect(host.inputs.at(-1)).not.toHaveProperty('windDown');
       }));
 
     it('reports one reason when a turn crosses more than one ceiling', async () => {
       // Token first: it is the ceiling armed by default, so it is the one a
       // user is likeliest to be asking about.
+      //
+      // 日本語
+      // 既定で設定する上限であり、ユーザーが確認する可能性が最も高いため、
+      // トークンの上限を優先します。
       const { host, runtime, spend, goal } = await budgetGoal('peek', {
         turnBudgetGrant: 1,
       });
@@ -3608,6 +3955,12 @@ describe('goal runtime', () => {
       // `finishTurn` commits spend and turn count before the gate, but active
       // time accrues while the continuation waits for a host. Queued under the
       // ceiling and delivered past it, it must be the hand-off, not a work turn.
+      //
+      // 日本語
+      // 待ち行列への追加からモデルへの配信までに使い切る可能性があるのは、時間の上限だけです。
+      // `finishTurn` が継続の判定より前に消費量とターン数を確定する一方、
+      // 作業時間は継続がホストを待つ間にも増えます。
+      // 上限未満でキューに入り、上限を超えて届いた場合は、作業ターンではなく引き継ぎとして扱います。
       [
         're-reads the time ceiling when a queued continuation is finally delivered',
         60_000,
@@ -3617,6 +3970,9 @@ describe('goal runtime', () => {
     ])('%s', (_title, activeTimeBudgetGrantMs, now, firstInput) =>
       withFakeDate(1_000, async () => {
         // Queued unspent, with no host to deliver it, while the clock runs on.
+        //
+        // 日本語
+        // 予算が残る時点でキューに入り、配信するホストがない間も時計は動き続けます。
         const { host, runtime } = await cadenceGoal({
           activeTimeBudgetGrantMs,
           bind: false,
@@ -3633,6 +3989,10 @@ describe('goal runtime', () => {
     it('sends no time figures to a Goal with no time ceiling', async () => {
       // Elapsed active time with nothing to measure it against is a number on
       // every turn that the model cannot act on.
+      //
+      // 日本語
+      // 比較対象の上限のない経過時間は、毎ターン表示しても、
+      // モデルが行動を決めるためには使えません。
       const { host } = await startGoal({ turnBudgetGrant: 20 });
 
       expect(host.inputs[0]?.usage).toMatchObject({ turnBudget: 20 });
@@ -3644,6 +4004,11 @@ describe('goal runtime', () => {
       // Both bounds are reached on the same turn. The budget owes this Goal a
       // hand-off and a `usage_limited` stop the user can resume from; pausing
       // for idleness here would skip both.
+      //
+      // 日本語
+      // 同じターンで両方の上限に達しています。予算の判定は、引き継ぎと、
+      // ユーザーが再開できる `usage_limited` の停止を行う必要があります。
+      // ここで進捗なしを理由に一時停止すると、両方を飛ばします。
       const started = await cadenceGoal({
         ledger: {
           takeGoalTurnTokens: () => 0,

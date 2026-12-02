@@ -8,16 +8,24 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
  * the reader replay, so a payload either edits is the payload both see. The
  * oversized-commit derivation keys on {@code "sequence":1,} and
  * {@code turn-1:accepted} staying single, so the payload names neither.
+ *
+ * セッションストアの統合テストがコミットするターンイベント。読み取り側の再生テストと共有し、
+ * どちらでペイロードを変えても双方が同じ内容を使う。サイズ超過コミットの導出では "sequence":1,
+ * と turn-1:accepted がそれぞれ 1 回だけ現れることに依存するため、ペイロード自体にどちらも含め
+ * ない。
  */
 final class TurnEventLines {
     private static final ObjectMapper JSON = new ObjectMapper();
-    /** The reader's maxTextBytes, which bounds one delta's text. */
+    /** The reader's maxTextBytes, which bounds one delta's text. （差分 1 件のテキストを制限する読み取り側の maxTextBytes。） */
     static final int MAX_DELTA_TEXT_BYTES = 4096;
 
     private TurnEventLines() {
     }
 
     /** A message.delta event: the only raw-text payload the reader takes,
+     *
+     * message.delta は読み取り側が受理する唯一の生テキストのペイロードで、受理できる最も密な行と
+     * なる。
      * so the densest line it accepts. */
     static ObjectNode messageDeltaEvent(String tenant, String workspace,
             String session, long sequence, String text) {
@@ -32,6 +40,8 @@ final class TurnEventLines {
     }
 
     /** {@code count} message.delta lines from {@code firstSequence}, then
+     *
+     * firstSequence から始まる count 件の message.delta 行に、コミットマーカーを続ける。
      * the commit marker. */
     static String deltaBytes(String tenant, String workspace, String session,
             long firstSequence, int count, String text) {
@@ -46,7 +56,7 @@ final class TurnEventLines {
                 .toString();
     }
 
-    /** The input.accepted event the turn transaction carries. */
+    /** The input.accepted event the turn transaction carries. （ターンのトランザクションが含む input.accepted イベント。） */
     static ObjectNode inputAcceptedEvent(String tenant, String workspace,
             String session) {
         ObjectNode event = JSON.createObjectNode().put("v", 1)
@@ -65,7 +75,7 @@ final class TurnEventLines {
         return event;
     }
 
-    /** The two record lines of the turn transaction. */
+    /** The two record lines of the turn transaction. （ターンのトランザクションに含まれる 2 つのレコード行。） */
     static String turnBytes(String tenant, String workspace,
             String session) {
         return "{\"subtype\":\"managed_session_event_v1\",\"managedSession\":"

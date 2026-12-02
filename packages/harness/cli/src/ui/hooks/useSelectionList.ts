@@ -31,6 +31,8 @@ interface BaseSelectionItem {
 
 export interface UseSelectionListOptions<T> {
   /** Match arrow navigation to the rendered layout; existing lists stay vertical. */
+  // 矢印キーでの移動方向を表示の向きとそろえる。
+  // 既存の一覧は縦向きのまま。
   orientation?: 'vertical' | 'horizontal';
   items: Array<SelectionListItem<T>>;
   initialIndex?: number;
@@ -41,6 +43,7 @@ export interface UseSelectionListOptions<T> {
   showNumbers?: boolean;
   enableNumericSelection?: boolean;
   /** Preview lists use digits to focus an option, leaving confirmation to Enter. */
+  // プレビュー一覧では数字で選択肢にフォーカスし、Enter で確定する。
   selectOnNumericInput?: boolean;
   wrapAround?: boolean;
   focusKey?: string;
@@ -48,6 +51,7 @@ export interface UseSelectionListOptions<T> {
    * When true, prevents Enter from confirming the current selection,
    * allowing a sibling component (e.g. an inline TextInput) to handle it.
    */
+  // true なら Enter で現在の選択を確定せず、行内の TextInput などの兄弟コンポーネントに処理を委ねる。
   suppressAccept?: boolean;
 }
 
@@ -117,6 +121,8 @@ function getNumericInput(
 /**
  * Helper function to find the next enabled index in a given direction, supporting wrapping.
  */
+// 指定方向で次の有効な項目の位置を探す。
+// 端から反対側への折り返しにも対応する。
 const findNextValidIndex = (
   currentIndex: number,
   direction: 'up' | 'down',
@@ -135,10 +141,13 @@ const findNextValidIndex = (
     if (wrapAround) {
       // Calculate the next index, wrapping around if necessary.
       // We add `len` before the modulo to ensure a positive result in JS for negative steps.
+      // 必要に応じて端で折り返し、次の位置を計算する。
+      // JavaScript では負の移動量でも正の結果になるよう、剰余を取る前に len を足す。
       nextIndex = (candidateIndex + len) % len;
     } else {
       if (candidateIndex < 0 || candidateIndex >= len) {
         // Out of bounds and wrapping is disabled
+        // 範囲外に出ており、端での折り返しも無効。
         return currentIndex;
       }
       nextIndex = candidateIndex;
@@ -151,6 +160,7 @@ const findNextValidIndex = (
     if (!wrapAround) {
       // If the item is disabled and we're not wrapping, we continue searching
       // in the same direction, but we must stop if we hit the bounds.
+      // 項目が無効で折り返しもしない場合は、端に達するまで同じ方向を探す。
       if (
         (direction === 'down' && nextIndex === len - 1) ||
         (direction === 'up' && nextIndex === 0)
@@ -161,6 +171,7 @@ const findNextValidIndex = (
   }
 
   // If all items are disabled, return the original index
+  // 全項目が無効なら元の位置を返す。
   return currentIndex;
 };
 
@@ -205,6 +216,7 @@ function selectionListReducer(
       const { items } = state;
 
       // Only update if index actually changed and is valid
+      // 位置が実際に変化し、新しい位置が有効な場合だけ更新する。
       if (index === state.activeIndex) {
         return state;
       }
@@ -255,6 +267,7 @@ function selectionListReducer(
           : undefined;
 
       // We don't need to check for equality here anymore as it is handled in the effect
+      // 等価性はエフェクトで確認するので、ここでの比較は不要。
       const targetIndex = computeInitialIndex(initialIndex, items, activeKey);
 
       return {
@@ -321,6 +334,7 @@ function toBaseItems<T>(
  * - Hard-stop navigation by default (stops at first/last items)
  * - Optional wrap-around navigation (opt-in via wrapAround=true)
  */
+// 主な機能
 export function useSelectionList<T>({
   orientation = 'vertical',
   items,
@@ -356,6 +370,7 @@ export function useSelectionList<T>({
   const lastProcessedFocusKeyRef = useRef<string | undefined>(undefined);
 
   // Handle programmatic focus changes via focusKey
+  // focusKey によるプログラムからのフォーカス変更を扱う。
   useEffect(() => {
     if (focusKey === undefined) {
       lastProcessedFocusKeyRef.current = undefined;
@@ -376,6 +391,9 @@ export function useSelectionList<T>({
   // Initialize/synchronize state when initialIndex or items change.
   // Intentionally runs every render: the ref comparisons below are the guard,
   // so a dependency array would duplicate that logic.
+  // initialIndex または items が変わったときに状態を初期化または同期する。
+  // 後続の参照比較で必要性を判断するため、意図的に毎回の描画で実行する。
+  // 依存配列を設けると同じ判定が重複する。
   // eslint-disable-next-line react-hooks/exhaustive-deps
   useEffect(() => {
     const baseItemsChanged = !areBaseItemsEqual(
@@ -397,6 +415,7 @@ export function useSelectionList<T>({
   });
 
   // Handle side effects based on state changes
+  // 状態の変化に伴う副作用を処理する。
   useEffect(() => {
     let needsClear = false;
 
@@ -439,6 +458,8 @@ export function useSelectionList<T>({
   // Build a mapping from display number (1-based) to actual array index,
   // skipping items with hideNumber. This keeps numeric quick-selection
   // consistent with the visible numbering.
+  // hideNumber の項目を飛ばし、1 から始まる表示番号と実際の配列位置の対応表を作る。
+  // 数字による直接選択を画面の番号と一致させる。
   const displayNumberToIndex = useRef(new Map<number, number>());
   const numberedItemCount = useRef(0);
   {
@@ -458,6 +479,8 @@ export function useSelectionList<T>({
   // Movement (UP/DOWN) and selection (ENTER) are handled by Select context
   // action handlers above; this fallback handler processes numeric input
   // that doesn't match any action.
+  // 数字を入力してその項目へ直接移動する。
+  // 上下移動と Enter による確定は先の Select コンテキストのアクションが処理し、この予備のハンドラーはどのアクションにも一致しない数字を扱う。
   const handleNumericKeypress = useCallback(
     (key: Key) => {
       const numericInput =
@@ -465,12 +488,14 @@ export function useSelectionList<T>({
       const isNumeric = numericInput !== null;
 
       // Clear number input buffer on non-numeric key press
+      // 数字以外のキーが押されたら、入力途中の番号を消す。
       if (!isNumeric && numberInputTimer.current) {
         clearTimeout(numberInputTimer.current);
         numberInputRef.current = '';
       }
 
       // Handle numeric input for quick selection
+      // 直接選択用の数字の入力を処理する。
       if (isNumeric) {
         if (numberInputTimer.current) {
           clearTimeout(numberInputTimer.current);
@@ -483,6 +508,7 @@ export function useSelectionList<T>({
         const maxDisplayNumber = numberedItemCount.current;
 
         // Single '0' is invalid (1-indexed)
+        // 番号は 1 から始まるので 0 単独は無効。
         if (newNumberInput === '0') {
           numberInputTimer.current = setTimeout(() => {
             numberInputRef.current = '';
@@ -504,6 +530,7 @@ export function useSelectionList<T>({
           }
 
           // If the number can't be a prefix for another valid number, select immediately
+          // 入力した番号を先頭に持つ別の有効な番号がなければ、その場で選択する。
           const potentialNextNumber = Number.parseInt(newNumberInput + '0', 10);
           if (
             numericInput.shouldCommit ||
@@ -515,6 +542,7 @@ export function useSelectionList<T>({
             numberInputRef.current = '';
           } else {
             // Otherwise wait for more input or timeout
+            // それ以外は次の入力か時間切れを待つ。
             numberInputTimer.current = setTimeout(() => {
               dispatch({
                 type: 'SELECT_CURRENT',
@@ -524,9 +552,11 @@ export function useSelectionList<T>({
           }
         } else if (displayNumber > maxDisplayNumber) {
           // Number is out of bounds
+          // 番号が範囲外。
           numberInputRef.current = '';
         } else {
           // Partial input that might become valid with more digits
+          // 数字を足せば有効になる可能性がある入力途中の番号。
           numberInputTimer.current = setTimeout(() => {
             numberInputRef.current = '';
           }, NUMBER_INPUT_TIMEOUT_MS);
@@ -539,12 +569,16 @@ export function useSelectionList<T>({
   );
 
   // ─── Keyboard Context Registration (Phase 1) ───
+  // キーボードコンテキストの登録（第 1 段階）。
   useRegisterKeyboardContext('Select', !!(isFocused && itemsLength > 0));
 
   // ─── Select Action Handlers (Phase 2, Step 2.9) ───
   // Action handlers clear the numeric input buffer because navigation/selection
   // keys now bypass handleNumericKeypress (which previously saw ALL keys and
   // cleared the buffer on non-numeric input).
+  // Select のアクションハンドラー（第 2 段階、手順 2.9）。
+  // 移動と確定のキーは handleNumericKeypress を通らなくなったため、各アクション側で番号バッファーを消す。
+  // 以前は同関数が全キーを受け取り、数字以外でバッファーを消していた。
   const clearNumberInput = () => {
     if (numberInputTimer.current) {
       clearTimeout(numberInputTimer.current);
@@ -588,6 +622,8 @@ export function useSelectionList<T>({
   // Numeric quick-selection: handled as Select context fallback so that
   // action handlers (UP/DOWN/ENTER) run first and only unhandled keys
   // fall through to the numeric input path.
+  // 数字での直接選択は Select コンテキストの予備処理で扱う。
+  // まず上下移動と Enter のアクションを実行し、未処理のキーだけを数字入力の経路に渡す。
   useRegisterFallbackHandler(
     'Select',
     (key) => {

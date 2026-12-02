@@ -19,47 +19,92 @@
 //!
 //! The Win32 adapter gathers token facts and this module decides. It has no
 //! Win32 dependencies so its unit tests run on any host.
+//!
+//! Windows で隔離ブラウザーを実行するトークンを決める、外部状態に依存しないロジック。
+//!
+//! Cua Driver が隔離した Chrome や Edge を起動するのは、ベンダーが署名し、ブラウザーの
+//! 実行トークンでは変更できないインストール先からに限る。昇格したトークン（昇格済みの
+//! 管理者、組み込み Administrator、UAC 無効時のすべての管理者）は `Program Files` を
+//! 変更できるため、この場合は Driver 自身のトークンでブラウザーを動かさない。
+//! 代わりに同じユーザー、ログオンセッション、デスクトップの標準ユーザートークンを
+//! 派生させる。`BUILTIN\Administrators` と `runas /trustlevel:0x20000` が無効に
+//! するその他のグループは拒否専用とし、管理者特権を取り除き、整合性レベルを
+//! 中にする。このトークンで保護条件をすべて検証し、ブラウザーを実行する。
+//!
+//! Windows がアクセス判定に使うグループの所属、特権、整合性レベルを検証する。
+//! `TokenElevation` が偽であることは求めない。Windows は派生元の昇格したトークンの
+//! フラグを報告し続けるが、そのフラグだけではアクセス権を得られないからである。
+//!
+//! Win32 アダプターがトークンの情報を集め、このモジュールが判定する。
+//! Win32 に依存していないため、単体テストはどのホストでも実行できる。
 
 /// Mandatory integrity level RIDs (`SECURITY_MANDATORY_*_RID`).
+///
+/// 必須整合性レベルを表す RID（`SECURITY_MANDATORY_*_RID`）。
 pub(crate) const MEDIUM_INTEGRITY_RID: u32 = 0x2000;
 pub(crate) const HIGH_INTEGRITY_RID: u32 = 0x3000;
 
 /// How a token holds `BUILTIN\Administrators` (S-1-5-32-544).
+///
+/// トークンが `BUILTIN\Administrators`（S-1-5-32-544）をどのような状態で持つかを表す。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AdministratorsMembership {
     Absent,
     /// Present only for deny access control entries, as in a UAC-filtered or
     /// standard-user token.
+    ///
+    /// UAC でフィルターされたトークンや標準ユーザートークンと
+    /// 同じく、アクセス拒否のエントリーに対してのみ有効。
     DenyOnly,
     /// Present and usable for allow access control entries.
+    ///
+    /// 存在し、アクセス許可のエントリーにも使える。
     Enabled,
 }
 
 /// Security-relevant facts about one access token.
+///
+/// 一つのアクセストークンから得た、セキュリティー判定に関わる情報。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TokenFacts {
     /// `TokenElevation` reported the token as elevated. Used to decide
     /// whether the Driver is elevated; a derived token inherits this flag from
     /// its source token, so it is not a verification criterion for one.
+    ///
+    /// `TokenElevation` がトークンの昇格を報告したかどうか。
+    /// Driver 自身の昇格判定に使う。派生トークンでは元のトークンからこの
+    /// フラグを引き継ぐので、派生トークンを検証する条件には使わない。
     pub elevated: bool,
     pub integrity_rid: u32,
     pub administrators: AdministratorsMembership,
     /// Every privilege present in the token, enabled or not, by name.
+    ///
+    /// 有効・無効を問わず、トークンに含まれるすべての特権の名前。
     pub privileges: Vec<String>,
 }
 
 /// The token that runs a driver-owned isolated browser.
+///
+/// Driver が所有する隔離ブラウザーを動かすトークン。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BrowserLaunchToken {
     /// The Driver's own token. Used whenever the Driver is not elevated, so
     /// that configuration behaves exactly as before.
+    ///
+    /// Driver 自身のトークン。Driver が昇格していないとき
+    /// は常にこれを使い、従来と同じ動作を保つ。
     Driver,
     /// A standard-user token derived from the elevated Driver's token.
+    ///
+    /// 昇格した Driver のトークンから派生させた標準ユーザートークン。
     StandardUser,
 }
 
 /// Privileges an ordinary standard-user token holds. A derived token that
 /// keeps any other privilege is refused.
+///
+/// 一般の標準ユーザートークンが持つ特権。派生トークンに
+/// これ以外の特権が残っていた場合は拒否する。
 pub(crate) const STANDARD_USER_PRIVILEGES: &[&str] = &[
     "SeChangeNotifyPrivilege",
     "SeShutdownPrivilege",
@@ -69,6 +114,8 @@ pub(crate) const STANDARD_USER_PRIVILEGES: &[&str] = &[
 ];
 
 /// Choose the browser token for a Driver with these token facts.
+///
+/// Driver のトークン情報に基づき、ブラウザーに使うトークンを選ぶ。
 pub(crate) fn browser_launch_token(driver: &TokenFacts) -> BrowserLaunchToken {
     if driver.elevated
         || driver.administrators == AdministratorsMembership::Enabled
@@ -81,6 +128,8 @@ pub(crate) fn browser_launch_token(driver: &TokenFacts) -> BrowserLaunchToken {
 }
 
 /// Privileges present in a derived token that a standard user does not hold.
+///
+/// 派生トークンに含まれる特権のうち、標準ユーザーは持たないもの。
 pub(crate) fn privileges_beyond_standard_user(privileges: &[String]) -> Vec<&str> {
     privileges
         .iter()
@@ -94,6 +143,11 @@ pub(crate) fn privileges_beyond_standard_user(privileges: &[String]) -> Vec<&str
 /// integrity process from writing to a higher integrity process, so the
 /// browser cannot tamper with the elevated Driver process. `derived.elevated`
 /// is deliberately ignored (see the module documentation).
+///
+/// 派生させたブラウザー用トークンが、Driver より低い整合性レベルの標準ユーザートークンであることを
+/// 求める。Windows では低い整合性レベルのプロセスから高い整合性レベルのプロセスには
+/// 書き込めないため、ブラウザーから昇格した Driver プロセスを改変できない。このレベルの
+/// 順序が重要であり、`derived.elevated` は意図的に無視する。モジュールの説明を参照。
 pub(crate) fn validate_standard_user_token(
     driver: &TokenFacts,
     derived: &TokenFacts,
@@ -126,6 +180,9 @@ pub(crate) fn validate_standard_user_token(
 
 /// Refusal for an elevated Driver that cannot produce a verified
 /// standard-user token. The Driver never falls back to its elevated token.
+///
+/// 昇格した Driver が検証済みの標準ユーザートークンを作れない場合
+/// に拒否する。Driver 自身の昇格トークンを代わりに使うことはない。
 pub(crate) fn standard_user_token_unavailable_message(reason: &str) -> String {
     format!(
         "Cua Driver is running elevated and could not prepare a verified standard-user token \
@@ -140,6 +197,10 @@ const QUOTE: u16 = b'"' as u16;
 /// Build a `CreateProcess` command line whose `CommandLineToArgvW` parse is
 /// exactly `program` followed by `args`. Works on UTF-16 so no path is lossily
 /// converted. The program is always quoted and must not contain a quote.
+///
+/// `CommandLineToArgvW` で解析した結果が `program` とその直後の `args` に正確に一致する、
+/// `CreateProcess` 用のコマンドラインを組み立てる。UTF-16 のまま扱い、パスの変換で情報を
+/// 失わない。プログラム名は常に引用符で囲み、名前自体に引用符を含めることはできない。
 pub(crate) fn windows_command_line(program: &[u16], args: &[Vec<u16>]) -> Result<Vec<u16>, String> {
     if program.is_empty() || program.contains(&QUOTE) {
         return Err("the browser executable path cannot be quoted safely".to_owned());
@@ -173,6 +234,7 @@ fn append_quoted_argument(line: &mut Vec<u16>, arg: &[u16]) {
         } else {
             if unit == QUOTE {
                 // Double the preceding backslashes and escape the quote.
+                // 引用符の直前のバックスラッシュを2倍にし、引用符をエスケープする。
                 line.extend(std::iter::repeat_n(BACKSLASH, backslashes + 1));
             }
             backslashes = 0;
@@ -181,6 +243,7 @@ fn append_quoted_argument(line: &mut Vec<u16>, arg: &[u16]) {
     }
     if needs_quotes {
         // Trailing backslashes before the closing quote must be doubled.
+        // 閉じ引用符の直前にある末尾のバックスラッシュも2倍にする必要がある。
         line.extend(std::iter::repeat_n(BACKSLASH, backslashes));
         line.push(QUOTE);
     }
@@ -230,6 +293,7 @@ mod tests {
     #[test]
     fn non_elevated_driver_keeps_its_own_token() {
         // A standard user, and an administrator's UAC-filtered token.
+        // 標準ユーザーのトークンと、UAC でフィルターされた管理者のトークン。
         for driver in [
             facts(
                 false,
@@ -246,12 +310,15 @@ mod tests {
     #[test]
     fn elevated_driver_uses_a_standard_user_token() {
         // Elevated administrator with UAC on.
+        // UAC が有効な環境で昇格した管理者。
         assert_eq!(
             browser_launch_token(&elevated_admin()),
             BrowserLaunchToken::StandardUser
         );
         // Built-in Administrator or UAC off: Administrators enabled even if
         // TokenElevation were to report false.
+        // 組み込み Administrator または UAC 無効時。TokenElevation が
+        // 偽を報告したとしても Administrators グループは有効。
         let uac_off = facts(
             false,
             HIGH_INTEGRITY_RID,
@@ -263,6 +330,7 @@ mod tests {
             BrowserLaunchToken::StandardUser
         );
         // Each signal alone is enough.
+        // どの指標もそれ単独で判定に十分。
         let admins_only = facts(
             false,
             MEDIUM_INTEGRITY_RID,
@@ -329,6 +397,9 @@ mod tests {
         // A SAFER token derived from an elevated token keeps TokenElevation
         // set; with Administrators deny-only, standard privileges, and Medium
         // integrity it is still a standard-user token.
+        // 昇格トークンから作った SAFER トークンには TokenElevation が
+        // 残る。Administrators が拒否専用で、特権は標準ユーザー相当、
+        // 整合性レベルは中であれば、それでも標準ユーザートークンに該当する。
         let mut inherited_flag = standard_user();
         inherited_flag.elevated = true;
         assert_eq!(
@@ -354,6 +425,8 @@ mod tests {
         assert!(validate_standard_user_token(&elevated_admin(), &medium_plus).is_err());
         // An elevated-by-group Driver at Medium integrity cannot be protected
         // from a Medium browser by integrity ordering.
+        // グループへの所属によって昇格と判定された Driver の整合性レベルが中なら、
+        // 同じく中のブラウザーからは整合性レベルの順序だけでは保護できない。
         let medium_admin_driver = facts(
             false,
             MEDIUM_INTEGRITY_RID,
@@ -412,10 +485,14 @@ mod tests {
 
     /// Reference `CommandLineToArgvW` argument parser (post-2008 rules) used
     /// to prove the quoting round-trips.
+    ///
+    /// 引用符を付けた引数が元どおりに解析されることを確認するための、
+    /// `CommandLineToArgvW` 引数解析の参照実装（2008年以降の規則）。
     fn parse_arguments(line: &str) -> Vec<String> {
         let chars = line.chars().collect::<Vec<_>>();
         let mut index = 0;
         // Program name: quoted or up to whitespace; no escape processing.
+        // プログラム名は引用符で囲まれた範囲、または空白までを取る。エスケープは解釈しない。
         if chars.first() == Some(&'"') {
             index = 1;
             while index < chars.len() && chars[index] != '"' {

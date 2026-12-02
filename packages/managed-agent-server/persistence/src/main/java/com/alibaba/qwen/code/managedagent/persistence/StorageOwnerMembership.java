@@ -44,6 +44,8 @@ public final class StorageOwnerMembership {
     static boolean isWorktreePreparation(Connection connection, String physical, String maintenance, long generation)
             throws SQLException {
         // Identity survives BLOCKED/expired claims. Do not lock the operation after its owner row.
+        // BLOCKED または失効した操作権でも識別情報は残る。所有者の行をロックした後で操作の行をロックして
+        // はならない。
         boolean h2 = "H2".equals(connection.getMetaData().getDatabaseProductName());
         try (var statement = connection.prepareStatement("SELECT 1 FROM ma_session_worktree w JOIN ma_operation o"
                 + " ON o.tenant_id = w.tenant_id AND o.session_id = w.session_id AND o.operation_id = w.worktree_id"

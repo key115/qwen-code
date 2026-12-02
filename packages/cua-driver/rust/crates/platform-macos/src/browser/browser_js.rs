@@ -1,4 +1,7 @@
 //! BrowserJS: run JavaScript in Chrome/Brave/Edge/Safari via AppleScript/osascript.
+//!
+//! BrowserJS は Chrome、Brave、Edge、Safari で AppleScript
+//! と osascript を通じて JavaScript を実行する。
 
 use anyhow::Context;
 use std::time::Duration;
@@ -29,11 +32,15 @@ fn app_name_for_bundle(bundle_id: &str) -> Option<&'static str> {
 
 impl BrowserJs {
     /// Returns true if this bundle ID is a supported browser.
+    ///
+    /// このバンドル ID が対応ブラウザーのものであれば真を返す。
     pub fn supports(bundle_id: &str) -> bool {
         app_name_for_bundle(bundle_id).is_some()
     }
 
     /// Execute JavaScript in the browser window identified by window_id.
+    ///
+    /// window_id で指定したブラウザーウィンドウで JavaScript を実行する。
     pub async fn execute(
         javascript: &str,
         bundle_id: &str,
@@ -44,6 +51,8 @@ impl BrowserJs {
 
         // Resolve the WindowServer CGWindowID to stable properties that can be
         // matched against the browser's AppleScript window model.
+        // WindowServer の CGWindowID から、ブラウザーの AppleScript
+        // ウィンドウモデルと照合できる安定した属性を求める。
         let target = {
             let wid = window_id;
             tokio::task::spawn_blocking(move || native_window_target(wid)).await?
@@ -266,12 +275,17 @@ fn patch_preferences_file(path: &str) -> anyhow::Result<()> {
 }
 
 /// Escape a plain string value for embedding inside an AppleScript double-quoted string.
+///
+/// AppleScript の二重引用符付き文字列に埋め込めるよう、通常の文字列値をエスケープする。
 fn escape_for_applescript_string(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
 /// Escape JS for embedding in an AppleScript string literal.
 /// Multi-line JS is split by newline and concatenated with `& (ASCII character 10) &`.
+///
+/// AppleScript の文字列リテラルに埋め込む JS をエスケープする。
+/// 複数行の JS は改行で分割し、`& (ASCII character 10) &` で連結する。
 fn escape_js_for_applescript(js: &str) -> String {
     let lines: Vec<String> = js
         .lines()
@@ -290,6 +304,8 @@ fn escape_js_for_applescript(js: &str) -> String {
 }
 
 /// Write script to a temp file and run osascript with a 15s timeout.
+///
+/// スクリプトを一時ファイルに書き、15秒のタイムアウトを設定して osascript で実行する。
 pub async fn run_osascript(script: &str) -> anyhow::Result<String> {
     let uuid = format!("{:x}", rand_u64());
     let path = format!("/tmp/{uuid}.applescript");
@@ -309,6 +325,7 @@ pub async fn run_osascript(script: &str) -> anyhow::Result<String> {
     .context("osascript failed to spawn")?;
 
     // Clean up.
+    // 後片付け。
     let _ = tokio::fs::remove_file(&path).await;
 
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -335,6 +352,7 @@ fn rand_u64() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
     // Mix in thread id for uniqueness.
+    // 一意になるよう、スレッド ID も値に組み合わせる。
     let tid = std::thread::current().id();
     t.subsec_nanos() as u64
         ^ t.as_secs().wrapping_mul(6364136223846793005)

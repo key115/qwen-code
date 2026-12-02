@@ -53,6 +53,8 @@ const truncatedLine = (customId: string) =>
   });
 
 /** Request bodies uploaded for the n-th submission (1-based). */
+// n 回目の送信でアップロードしたリクエスト本文。
+// 回数は1から数える。
 const uploadedBodies = (h: Harness, n: number) =>
   (h.api.uploadJsonl.mock.calls[n - 1][1] as string)
     .trim()
@@ -187,6 +189,7 @@ afterEach(() => {
 const taskIdOf = (h: Harness) => h.store.list()[0].id;
 
 /** Run a plan whose batch is immediately settled with the given results. */
+// 指定の結果ですぐ確定するバッチを持つ計画を実行する。
 async function runAndSettle(
   h: Harness,
   results: { output?: string; error?: string },
@@ -257,6 +260,7 @@ describe('runPlan', () => {
     );
     expect(h.api.uploadJsonl).not.toHaveBeenCalled();
     // A refused plan leaves no empty task behind.
+    // 計画が拒否された後に空のタスクを残さない。
     expect(h.store.list()).toHaveLength(0);
   });
 
@@ -285,6 +289,7 @@ describe('runPlan', () => {
     expect(task.items.every((item) => item.state === 'failed')).toBe(true);
     expect(task.attempts[0].submitState).toBe('intent');
     // The orphaned upload is cleaned up because no job can reference it.
+    // ジョブから参照されることのないアップロード済みファイルを片付ける。
     expect(h.api.deleteFile).toHaveBeenCalledWith(h.deps.ep, 'file-in-1');
   });
 
@@ -297,6 +302,7 @@ describe('runPlan', () => {
     h.api.createBatch.mockImplementationOnce(
       async (_ep: unknown, inputFileId: string) => {
         // Provider-side success whose answer never reaches the client.
+        // プロバイダー側で成功したが、応答がクライアントに届かなかった場合。
         h.jobs.set(
           'batch-lost',
           jobOf('batch-lost', 'completed', {
@@ -309,6 +315,8 @@ describe('runPlan', () => {
     );
 
     // Recorded, then reported as a failure so nobody calls it submitted.
+    // まず記録し、それから失敗として報告する。
+    // 送信が確定したと誤解されるのを防ぐ。
     await expect(runPlan(h.deps, h.planPath)).rejects.toThrow(
       /may exist and be billing/,
     );
@@ -316,7 +324,7 @@ describe('runPlan', () => {
     expect(task.status).toBe('submit-unknown');
 
     await collectTask(h.deps, task.id);
-    expect(h.api.createBatch).toHaveBeenCalledTimes(1); // never resubmitted
+    expect(h.api.createBatch).toHaveBeenCalledTimes(1); // never resubmitted（再送は行わない。）
     const reconciled = h.store.load(task.id);
     expect(reconciled.attempts[0].batchId).toBe('batch-lost');
     expect(
@@ -369,7 +377,7 @@ describe('collectTask', () => {
     await runPlan(h.deps, h.planPath);
     const taskId = taskIdOf(h);
     const job = h.jobs.get('batch-1') as BatchJob;
-    job.status = 'completed'; // counts say 2 completed, but no output file yet
+    job.status = 'completed'; // counts say 2 completed, but no output file yet（件数上は2件完了しているが、出力ファイルはまだない。）
 
     await collectTask(h.deps, taskId);
     let task = h.store.load(taskId);
@@ -398,6 +406,8 @@ describe('collectTask', () => {
     job.status = 'completed';
     // A provider that omits the counts proves nothing about results:
     // failing every item here would invite a paid retry of billed work.
+    // プロバイダーが件数を省略しても、結果がないとは判断できない。
+    // 全項目を失敗にすると、課金済みの作業を再度有料で試すよう促してしまう。
     delete job.request_counts;
 
     await collectTask(h.deps, taskId);
@@ -418,6 +428,7 @@ describe('collectTask', () => {
     const taskId = taskIdOf(h);
     const task = h.store.load(taskId);
     // A second, still-open batch whose status query fails.
+    // まだ実行中の2番目のバッチでは、状態の問い合わせが失敗する。
     task.attempts.push({
       attempt: 2,
       itemIds: [],
@@ -465,6 +476,7 @@ describe('collectTask', () => {
       missing: 0,
     });
     // Remote input/output are deleted once results are safely local.
+    // 結果をローカルに保存できたら、リモートの入力と出力を削除する。
     const deleted = h.api.deleteFile.mock.calls.map(
       (call: unknown[]) => call[1],
     );
@@ -474,13 +486,16 @@ describe('collectTask', () => {
     const downloads = h.api.downloadFile.mock.calls.length;
     const deletes = h.api.deleteFile.mock.calls.length;
     const polls = h.api.getBatch.mock.calls.length;
-    const replay = await collectTask(h.deps, taskId); // re-collect: pure replay
+    const replay = await collectTask(h.deps, taskId); // re-collect: pure replay（再度の回収では保存済みの内容を再処理するだけ。）
     // Nothing new happened, so an auto-collect notice would be empty.
+    // 新しい変化がないので、自動回収で通知する内容はない。
     expect(replay).toMatchObject({ settled: 0, delivered: [] });
     expect(h.api.downloadFile.mock.calls.length).toBe(downloads);
     expect(h.api.deleteFile.mock.calls.length).toBe(deletes);
     // A collected batch is never asked about again (the provider may have
     // forgotten it), and its billed usage survives the replay.
+    // 回収済みのバッチはプロバイダー側ですでに削除された可能性もあるため、問い合わせ直さない。
+    // 記録済みの課金対象の利用量は再処理後も残る。
     expect(h.api.getBatch.mock.calls.length).toBe(polls);
     expect(h.store.load(taskId).attempts[0].usage).toEqual({
       promptTokens: 200,
@@ -505,6 +520,8 @@ describe('collectTask', () => {
     expect(task.items.every((item) => item.state === 'delivered')).toBe(true);
     // Harvested regardless: a failed deletion is only a pending cleanup,
     // which the next collect retries without blocking anything meanwhile.
+    // 削除に失敗しても回収自体は済んでいる。
+    // 保留の後始末は次の回収で再試行し、それまで他の操作を妨げない。
     expect(task.attempts[0]).toMatchObject({
       collected: true,
       remoteCleaned: false,
@@ -521,6 +538,7 @@ describe('collectTask', () => {
     });
     // The settled batch was re-fetched to retry cleanup, but results were
     // not re-downloaded or re-announced.
+    // 後始末をやり直すために確定済みのバッチを取り直したが、結果の再ダウンロードや再通知はしていない。
     expect(h.api.getBatch.mock.calls.length).toBe(polls + 1);
     expect(h.api.downloadFile.mock.calls.length).toBe(downloads);
     expect(summary.settled).toBe(0);
@@ -538,6 +556,8 @@ describe('collectTask', () => {
     });
     // Add a third item that gets no result line at all: patch the task to
     // include it before collecting.
+    // 結果行が1つも割り当てられない3番目の項目を作る。
+    // 回収前にタスクを書き換えてこの項目を追加する。
     const taskId = taskIdOf(h);
     const task = h.store.load(taskId);
     task.items.push({
@@ -593,6 +613,7 @@ describe('collectTask', () => {
     expect(h.api.uploadJsonl).toHaveBeenCalledTimes(1);
 
     // User resolves the conflict; re-collect delivers from the local record.
+    // 利用者が競合を解消すると、もう一度の回収でローカル記録から配信できる。
     fs.rmSync(path.join(h.root, 'docs', 'en', 'b.md'));
     await collectTask(h.deps, taskId);
     task = h.store.load(taskId);
@@ -606,6 +627,7 @@ describe('collectTask', () => {
   it('keeps a retried item delivered when an earlier attempt is replayed', async () => {
     const h = (harness = setup());
     // Attempt 1: a fails with a provider error, b succeeds.
+    // 試行1では a がプロバイダーのエラーで失敗し、b が成功する。
     await runAndSettle(h, {
       output: `${JSON.stringify({ custom_id: 'a#1', response: { status_code: 500, body: {} } })}\n${outputLine('b#1', '# B\n\nBeta.')}\n`,
       error: `${JSON.stringify({ custom_id: 'a#1', error: { message: 'boom' } })}\n`,
@@ -615,6 +637,8 @@ describe('collectTask', () => {
     expect(h.store.load(taskId).items[0].state).toBe('failed');
 
     // Attempt 2 delivers a. The mock numbering makes this batch-2.
+    // 試行2で a を配信する。
+    // テスト用の採番ではこのバッチは batch-2。
     await retryTask(h.deps, taskId);
     const job2 = h.jobs.get('batch-2');
     if (!job2) throw new Error('expected batch-2');
@@ -627,6 +651,7 @@ describe('collectTask', () => {
 
     // Re-collect replays attempt 1's recorded failure from disk; delivered
     // is terminal and must survive it.
+    // 再回収で試行1の失敗記録をディスクから読み直しても、終端状態である配信済みを維持する。
     await collectTask(h.deps, taskId);
     expect(h.store.load(taskId).items[0].state).toBe('delivered');
     expect(
@@ -641,9 +666,10 @@ describe('collectTask', () => {
     });
     const taskId = taskIdOf(h);
     await collectTask(h.deps, taskId);
-    await retryTask(h.deps, taskId); // batch-2, still in_progress
+    await retryTask(h.deps, taskId); // batch-2, still in_progress（batch-2 はまだ in_progress。）
 
     // Collecting while attempt 2 runs replays attempt 1's failure for a.
+    // 試行2の実行中に回収すると、試行1で a が失敗した記録を読み直す。
     h.out.length = 0;
     await collectTask(h.deps, taskId);
     const task = h.store.load(taskId);
@@ -651,6 +677,7 @@ describe('collectTask', () => {
     expect(h.out.join('\n')).not.toMatch(/qwen batch retry/);
 
     // Attempt 2 settles; a retry before collecting finds nothing to pay for.
+    // 試行2が確定した後、回収前に再試行を呼んでも、新たに課金する対象はない。
     const job2 = h.jobs.get('batch-2');
     if (!job2) throw new Error('expected batch-2');
     job2.status = 'completed';
@@ -672,6 +699,8 @@ describe('collectTask', () => {
     );
     // The create lands provider-side, then the process dies before the
     // answer is recorded: the ledger still says `uploaded`, items pending.
+    // 作成要求がプロバイダーに届いた後、応答を記録する前にプロセスが終了する。
+    // 台帳には uploaded と残り、各項目は保留のまま。
     h.api.createBatch.mockImplementationOnce(
       async (_ep: unknown, inputFileId: string) => {
         h.jobs.set(
@@ -689,12 +718,14 @@ describe('collectTask', () => {
     const taskId = taskIdOf(h);
     expect(h.store.load(taskId).attempts[0].submitState).toBe('uploaded');
     // The "dead" process's lock would be stale; this test process is alive.
+    // 終了したと仮定するプロセスのロックなら古くなっているが、このテストを行うプロセス自体は生きている。
     fs.rmSync(path.join(path.dirname(h.store.fileOf(taskId)), 'lock'));
     h.out.length = 0;
     await listTasks(h.deps);
     expect(h.out.join('\n')).toMatch(/submit-unknown/);
 
     // A retry must not resubmit what may already be billing.
+    // すでに課金中かもしれない処理を再試行で重ねて送らない。
     await expect(retryTask(h.deps, taskId)).rejects.toThrow(/reconcile/);
     await collectTask(h.deps, taskId);
     const collected = h.store.load(taskId);
@@ -728,6 +759,7 @@ describe('collectTask', () => {
     );
     const task = h.store.load(taskId);
     // b was never marked submitted before the fix and stayed pending forever.
+    // 修正前は b が送信済みにならず、いつまでも保留になっていた。
     expect(task.items[1]).toMatchObject({ state: 'submitted', lastAttempt: 1 });
   });
 
@@ -774,6 +806,7 @@ describe('collectTask', () => {
       polls += 1;
       // Settle on the fourth poll of the wait loop, so the backoff sequence
       // shows three sleeps.
+      // 待機ループの4回目のポーリングで確定するようにし、待機時間が延びる3回分のスリープを確認する。
       if (polls >= 4) {
         job.status = 'completed';
         job.output_file_id = 'file-out-1';
@@ -807,10 +840,13 @@ describe('collectTask', () => {
     }
     // 10s then 20s of backoff, but only 15s of budget: the second sleep is
     // capped at the remaining 5s instead of overshooting the deadline.
+    // 待機時間は10秒、次に20秒だが、全体で使えるのは15秒だけ。
+    // 2回目は残り5秒までに制限し、期限を超えない。
     expect(h.sleeps).toEqual([10_000, 5_000]);
   });
 
   /** Settle `batch-1` on the third poll, refusing the second with `status`. */
+  // batch-1 が3回目のポーリングで確定するようにし、2回目は status で拒否する。
   const pollsWithOneFailure = (h: Harness, status: number) => {
     const job = h.jobs.get('batch-1');
     if (!job) throw new Error('expected batch-1');
@@ -839,6 +875,7 @@ describe('collectTask', () => {
       await runPlan(h.deps, h.planPath);
       pollsWithOneFailure(h, status);
       // A wait can run for hours; one blip must not strand the batch.
+      // 何時間にも及ぶ待機に一時的な失敗が1回あっただけで、バッチを取り残さない。
       await collectTask(h.deps, taskIdOf(h), { wait: true });
       expect(h.err.join('\n')).toMatch(/warning: polling batch-1 failed/);
       expect(
@@ -857,6 +894,7 @@ describe('collectTask', () => {
       collectTask(h.deps, taskIdOf(h), { wait: true }),
     ).rejects.toThrow(/HTTP 401/);
     // Retrying cannot fix a bad key, so the --timeout budget is not burned.
+    // 間違ったキーは再試行しても直らないため、--timeout の制限時間を使い切るまで待たない。
     expect(h.sleeps).toEqual([]);
   });
 });
@@ -930,7 +968,7 @@ describe('retryTask', () => {
     });
     const taskId = taskIdOf(h);
     await collectTask(h.deps, taskId);
-    h.deps.env = { QWEN_BATCH_HOME: h.home }; // prices gone
+    h.deps.env = { QWEN_BATCH_HOME: h.home }; // prices gone（価格情報がなくなった場合。）
     await expect(retryTask(h.deps, taskId)).rejects.toThrow(
       /cannot be enforced/,
     );
@@ -956,6 +994,8 @@ describe('retryTask', () => {
     // b's source grows massively after the run: the run's per-item average
     // stays tiny, but the request actually being submitted is what the
     // budget must judge.
+    // 実行後に b の元文書が大きくなる。
+    // 最初の実行の項目平均は小さいままだが、予算の判定には実際に今から送る要求を使う。
     fs.writeFileSync(
       path.join(h.root, 'docs', 'zh', 'b.md'),
       'y'.repeat(30000),
@@ -977,6 +1017,7 @@ describe('retryTask', () => {
     });
 
     // Same limit would fail the same way and bill again: nothing is sent.
+    // 同じ上限では再び失敗して料金がかかるだけなので、何も送らない。
     await retryTask(h.deps, taskId);
     expect(h.out.join('\n')).toMatch(/skipping 1 truncated item/);
     expect(h.api.uploadJsonl).toHaveBeenCalledTimes(1);
@@ -1097,6 +1138,9 @@ describe('usage and cost reporting', () => {
     // the attempt dirs. The remote files were deleted at the first collect,
     // so this pass is neither offered nor able to read any result line —
     // recomputing from nothing must not erase the only record of the bill.
+    // ディスクの整理や、task.json だけをコピーして各試行のディレクトリを移さなかった場合を扱う。
+    // リモートファイルは最初の回収で削除済みなので、結果行を読み直す機会も手段もない。
+    // 何も読まずに再計算した空の値で唯一の課金記録を消さない。
     fs.rmSync(path.join(h.store.attemptDir(taskId, 1), 'output.jsonl'));
     h.out.length = 0;
     const calls = h.api.getBatch.mock.calls.length;
@@ -1134,6 +1178,7 @@ describe('cleanTask', () => {
     expect(h.store.list()).toHaveLength(0);
     expect(h.api.getBatch.mock.calls.length).toBe(calls);
     // Delivered files are the user's; clean never touches them.
+    // 配信済みのファイルは利用者のものなので、clean の対象にしない。
     expect(fs.existsSync(path.join(h.root, 'docs', 'en', 'a.md'))).toBe(true);
   });
 
@@ -1150,6 +1195,7 @@ describe('cleanTask', () => {
 
     // The remote files are deleted at collect, so the record is the only
     // copy of the held, already-billed generation.
+    // リモートファイルは回収時に削除するので、配信を保留した課金済みの生成結果はこの記録だけに残る。
     await expect(cleanTask(h.deps, taskId)).rejects.toThrow(/undelivered/);
     expect(fs.existsSync(h.store.fileOf(taskId))).toBe(true);
 
@@ -1171,6 +1217,8 @@ describe('cleanTask', () => {
     // meets first is the open-batch one — and its own text ends "or pass
     // --force". Re-running with --force then skips the held check entirely,
     // which is how a paid generation is destroyed without ever being named.
+    // 再試行で未回収の2番目の試行ができ、最初に利用者が見る拒否理由は実行中のバッチになる。
+    // その文末が「or pass --force」なので、それに従って再実行すると保留結果の確認を丸ごと飛ばし、課金済みの生成結果を知らせずに消してしまう。
     const task = h.store.load(taskId);
     task.attempts.push({
       attempt: 2,
@@ -1198,6 +1246,7 @@ describe('endpoint identity', () => {
     const task = h.store.load(taskId);
     expect(task.endpoint?.baseUrl).toBe('http://fake');
     // Only a short hash is kept, never the key.
+    // キーそのものは保存せず、短いハッシュだけを残す。
     expect(JSON.stringify(task)).not.toContain('"k"');
     const calls = h.api.getBatch.mock.calls.length;
 
@@ -1300,6 +1349,8 @@ describe('cancelTask', () => {
     const taskId = taskIdOf(h);
     await collectTask(h.deps, taskId);
     // A retry whose create answer never arrived: the batch may exist.
+    // 作成の応答を受け取れなかった再試行。
+    // バッチはすでに存在する可能性がある。
     const task = h.store.load(taskId);
     task.attempts.push({
       attempt: 2,
@@ -1319,13 +1370,14 @@ describe('listTasks', () => {
   it('prints recorded tasks with their delivery progress', async () => {
     const h = (harness = setup());
     await runPlan(h.deps, h.planPath);
-    h.out.length = 0; // ignore runPlan's own report
+    h.out.length = 0; // ignore runPlan's own report（runPlan 自身の報告はこの検証の対象から除く。）
     await listTasks(h.deps);
     const lines = h.out.filter((line) => line.includes('translate-test-'));
     expect(lines).toHaveLength(1);
     expect(lines[0]).toContain('0/2 delivered');
     expect(lines[0]).toContain('batch batch-1');
     // Records are per user, so each row names its project.
+    // 記録は利用者ごとに保持するので、各行にそのタスクのプロジェクトを示す。
     expect(lines[0]).toContain(h.root);
   });
 
@@ -1347,6 +1399,7 @@ describe('listTasks', () => {
       '[batch] skipping unreadable task record paid-but-unreadable',
     );
     // A record that is there but unreadable must not be reported as no tasks.
+    // 記録が存在するのに読めない場合を、タスクなしと表示しない。
     expect(h.out.join('\n')).toMatch(
       /no readable batch tasks under .* \(1 unreadable\)/,
     );
@@ -1375,7 +1428,7 @@ describe('review fixes', () => {
     h.deps.sleep = async () => {
       if (cancelled) return;
       cancelled = true;
-      await cancelTask(h.deps, taskId); // lockWaitMs is 0: a held lock throws
+      await cancelTask(h.deps, taskId); // lockWaitMs is 0: a held lock throws（lockWaitMs が0なので、取得済みのロックに対しては例外が出る。）
     };
     await collectTask(h.deps, taskId, { wait: true });
     expect(h.api.cancelBatch).toHaveBeenCalledWith(h.deps.ep, 'batch-1');
@@ -1385,7 +1438,7 @@ describe('review fixes', () => {
     const h = (harness = setup());
     await runPlan(h.deps, h.planPath);
     const job = h.jobs.get('batch-1') as BatchJob;
-    job.status = 'cancelled'; // 2 requests finished, output not attached yet
+    job.status = 'cancelled'; // 2 requests finished, output not attached yet（2件の要求が完了しているが、出力はまだ添付されていない。）
     const taskId = taskIdOf(h);
     await collectTask(h.deps, taskId);
     const task = h.store.load(taskId);
@@ -1469,6 +1522,7 @@ describe('review fixes', () => {
   it('holds an item whose target cannot be written and still delivers the rest', async () => {
     const h = (harness = setup());
     // The target path is a directory: reading or writing it throws.
+    // 保存先のパスがディレクトリなので、読み取りも書き込みも例外になる。
     fs.mkdirSync(path.join(h.root, 'docs', 'en', 'a.md'), { recursive: true });
     await runAndSettle(h, {
       output: `${outputLine('a#1', '# A\n\nAlpha.')}\n${outputLine('b#1', '# B\n\nBeta.')}\n`,
@@ -1578,6 +1632,8 @@ describe('review fixes', () => {
     const taskId = taskIdOf(h);
     // The first pass downloads the output file and then dies fetching the
     // error file: the harvest never completes.
+    // 最初の回収で出力ファイルを取得した後、エラーファイルの取得中に処理が終了する。
+    // 回収は未完了。
     const download = h.api.downloadFile.getMockImplementation();
     if (!download) throw new Error('expected a download implementation');
     h.api.downloadFile
@@ -1587,6 +1643,7 @@ describe('review fixes', () => {
 
     // The completing pass must still count as the first harvest, or the
     // auto-collector's notice gate never reports this batch settling.
+    // 次の処理で完了した回収を初回と数えないと、自動回収の通知条件を満たせず、バッチの確定が一度も報告されない。
     const summary = await collectTask(h.deps, taskId);
     expect(summary.settled).toBe(1);
     const task = h.store.load(taskId);
@@ -1604,11 +1661,13 @@ describe('review fixes', () => {
     const taskId = taskIdOf(h);
     // The harvest succeeds but a remote deletion fails, leaving the attempt
     // uncollected with the results on disk.
+    // 結果の回収には成功したがリモート削除に失敗し、結果はディスクにある一方で試行の後始末は済んでいない。
     h.api.deleteFile.mockRejectedValueOnce(new Error('provider down'));
     await collectTask(h.deps, taskId);
     expect(h.store.load(taskId).items[1].state).toBe('held');
 
     // The user resolves the conflict; the next pass cannot reach the batch.
+    // 利用者が競合を解消した後、次の走査ではバッチに接続できなくなる。
     fs.rmSync(path.join(h.root, 'docs', 'en', 'b.md'));
     h.api.getBatch.mockRejectedValueOnce(
       Object.assign(new Error('HTTP 429'), { status: 429 }),
@@ -1621,6 +1680,7 @@ describe('review fixes', () => {
       fs.readFileSync(path.join(h.root, 'docs', 'en', 'b.md'), 'utf8'),
     ).toBe('# B\n\nBeta.');
     // The cleanup retry is not lost: it stays pending, blocking nothing.
+    // 後始末の再試行は忘れず保留にし、他の処理は妨げない。
     expect(task.attempts[0]).toMatchObject({
       collected: true,
       remoteCleaned: false,
@@ -1681,6 +1741,7 @@ describe('review fixes', () => {
 
     // The retry's upload never lands: no batch exists, so its re-read
     // source hash must not become the baseline collect compares against.
+    // 再試行のアップロード自体が届かずバッチが存在しないので、再読した入力のハッシュを回収時の比較基準にしない。
     h.api.uploadJsonl.mockRejectedValueOnce(new Error('network down'));
     await expect(retryTask(h.deps, taskId)).rejects.toThrow(/network down/);
 
@@ -1730,10 +1791,12 @@ describe('provider anomalies (#12707 item 1)', () => {
     });
     const taskId = taskIdOf(h);
     // First pass: maybe a download cut short, so drop it and re-download.
+    // 初回はダウンロードが途中で切れた可能性があるため、破棄して取得し直す。
     await expect(collectTask(h.deps, taskId)).rejects.toThrow(
       /account for 0 of 2/,
     );
     // Second pass, from a fresh copy: the provider's file itself is short.
+    // 新しく取得したものも2回目で不足していれば、プロバイダー側のファイル自体が不完全。
     await collectTask(h.deps, taskId);
     const task = h.store.load(taskId);
     expect(task.items.map((item) => item.state)).toEqual(['failed', 'failed']);
@@ -1822,6 +1885,7 @@ describe('maxCostUsd against the worst case (#12707 thinking note)', () => {
       },
     };
     // (100 + 100000) output tokens per item bound the batch above $0.01.
+    // 項目ごとの出力トークン数を 100 + 100000 とすると、バッチ料金の上限は0.01ドルを超える。
     await expect(runPlan(h.deps, h.planPath)).rejects.toThrow(
       /worst-case Batch cost/,
     );

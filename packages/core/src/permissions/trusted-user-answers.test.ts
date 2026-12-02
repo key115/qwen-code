@@ -16,6 +16,9 @@ import {
 /**
  * Shaped like the built-in tool's `Question`; the store reads only `question`,
  * so both hosts can forward their confirmation details unchanged.
+ *
+ * 日本語
+ * 組み込みツールの `Question` と同じ構造です。ストアが参照するのは `question` だけなので、両方のホストが確認の詳細をそのまま転送できます。
  */
 const questions = [
   {

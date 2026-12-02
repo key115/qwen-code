@@ -70,6 +70,7 @@ describe('useSelectionList', () => {
           capturedActionHandlers = { ...capturedActionHandlers, ...handlers };
         } else {
           // When deactivated, remove these specific handlers
+          // 無効化したときは、これらのハンドラーを解除します。
           for (const key of Object.keys(handlers)) {
             delete capturedActionHandlers[key];
           }
@@ -96,6 +97,8 @@ describe('useSelectionList', () => {
 
   // Map key names to action handler names (context routing bindings)
   // Note: j/k are NOT mapped here — they conflict with text/search input
+  // コンテキストに応じたキー設定に従い、キー名を操作ハンドラー名に対応づけます。
+  // j/k はテキスト入力や検索と衝突するため、ここでは割り当てません。
   const keyToAction: Record<string, string> = {
     up: 'select:previous',
     down: 'select:next',
@@ -121,6 +124,8 @@ describe('useSelectionList', () => {
       };
 
       // First try action handlers (context routing path)
+      // まず操作ハンドラーを試します。
+      // コンテキストに応じた経路です。
       const actionName = keyToAction[name];
       if (actionName && capturedActionHandlers[actionName] && !options.shift) {
         capturedActionHandlers[actionName](key);
@@ -128,6 +133,7 @@ describe('useSelectionList', () => {
       }
 
       // Ctrl+p/n also map to select actions
+      // Ctrl+p と Ctrl+n も選択操作に割り当てます。
       if (
         options.ctrl &&
         name === 'p' &&
@@ -146,6 +152,7 @@ describe('useSelectionList', () => {
       }
 
       // Fall through to fallback handler (numeric selection, unbound keys)
+      // 数字による選択や未割り当てのキーはフォールバックハンドラーに渡します。
       if (capturedFallbackHandler) {
         capturedFallbackHandler(key);
       } else {
@@ -373,6 +380,7 @@ describe('useSelectionList', () => {
       expect(result.current.activeIndex).toBe(0);
 
       // j/k should NOT move selection (they conflict with search input)
+      // j/k は検索入力と衝突するため、選択位置を移動しないことを確認します。
       pressKey('j');
       await waitUntilReady();
       expect(result.current.activeIndex).toBe(0);
@@ -384,22 +392,25 @@ describe('useSelectionList', () => {
     it('should ignore navigation keys when shift is pressed', async () => {
       const { result, waitUntilReady } = await renderSelectionListHook({
         items,
-        initialIndex: 2, // Start at middle item 'C'
+        initialIndex: 2, // Start at middle item 'C'（中央の項目 'C' から始めます。）
         onSelect: mockOnSelect,
       });
       expect(result.current.activeIndex).toBe(2);
 
       // Shift+Down should not move down
+      // Shift+Down で下に移動しないことを確認します。
       pressKey('down', undefined, { shift: true });
       await waitUntilReady();
       expect(result.current.activeIndex).toBe(2);
 
       // Shift+Up should not move up
+      // Shift+Up で上に移動しないことを確認します。
       pressKey('up', undefined, { shift: true });
       await waitUntilReady();
       expect(result.current.activeIndex).toBe(2);
 
       // Verify normal navigation still works
+      // 通常の移動は引き続き機能することを確認します。
       pressKey('down');
       await waitUntilReady();
       expect(result.current.activeIndex).toBe(3);
@@ -414,7 +425,7 @@ describe('useSelectionList', () => {
       expect(result.current.activeIndex).toBe(3);
       pressKey('down');
       await waitUntilReady();
-      expect(result.current.activeIndex).toBe(3); // Stays at bottom
+      expect(result.current.activeIndex).toBe(3); // Stays at bottom（末尾に留まります。）
 
       await renderSelectionListHook({
         items,
@@ -511,14 +522,14 @@ describe('useSelectionList', () => {
       expect(result.current.activeIndex).toBe(3);
       pressKey('down');
       await waitUntilReady();
-      expect(result.current.activeIndex).toBe(3); // Should stay at bottom
+      expect(result.current.activeIndex).toBe(3); // Should stay at bottom（末尾に留まるはずです。）
 
       act(() => result.current.setActiveIndex(0));
       await waitUntilReady();
       expect(result.current.activeIndex).toBe(0);
       pressKey('up');
       await waitUntilReady();
-      expect(result.current.activeIndex).toBe(0); // Should stay at top
+      expect(result.current.activeIndex).toBe(0); // Should stay at top（先頭に留まるはずです。）
     });
   });
 
@@ -553,12 +564,13 @@ describe('useSelectionList', () => {
   describe('Keyboard Navigation Robustness (Rapid Input)', () => {
     it('should handle rapid navigation and selection robustly (avoiding stale state)', async () => {
       const { result, waitUntilReady } = await renderSelectionListHook({
-        items, // A, B(disabled), C, D. Initial index 0 (A).
+        items, // A, B(disabled), C, D. Initial index 0 (A).（項目は A、B（無効）、C、D の順です。初期インデックスは0（A）です。）
         onSelect: mockOnSelect,
         onHighlight: mockOnHighlight,
       });
 
       // Navigation and selection now go through action handlers (context routing)
+      // 移動と選択は、コンテキストに応じた経路で操作ハンドラーを通ります。
       const makeKey = (name: string): Key => ({
         name,
         sequence: name,
@@ -570,16 +582,22 @@ describe('useSelectionList', () => {
       });
 
       // 1. Press Down. Should move 0 (A) -> 2 (C).
+      // 1. 下矢印を押します。
+      // 0（A）から2（C）に移動するはずです。
       act(() => {
         capturedActionHandlers['select:next'](makeKey('down'));
       });
       await waitUntilReady();
       // 2. Press Down again. Should move 2 (C) -> 3 (D).
+      // 2. もう一度下矢印を押します。
+      // 2（C）から3（D）に移動するはずです。
       act(() => {
         capturedActionHandlers['select:next'](makeKey('down'));
       });
       await waitUntilReady();
       // 3. Press Enter. Should select D.
+      // 3. Enter を押します。
+      // D が選択されるはずです。
       act(() => {
         capturedActionHandlers['select:accept'](makeKey('enter'));
       });
@@ -598,7 +616,7 @@ describe('useSelectionList', () => {
 
     it('should handle ultra-rapid input (multiple presses in single act) without stale state', async () => {
       const { result, waitUntilReady } = await renderSelectionListHook({
-        items, // A, B(disabled), C, D. Initial index 0 (A).
+        items, // A, B(disabled), C, D. Initial index 0 (A).（項目は A、B（無効）、C、D の順です。初期インデックスは0（A）です。）
         onSelect: mockOnSelect,
         onHighlight: mockOnHighlight,
       });
@@ -615,10 +633,12 @@ describe('useSelectionList', () => {
 
       // Simulate ultra-rapid inputs where all keypresses happen faster than React can re-render
       // All presses happen in same render cycle - React batches the state updates
+      // React の再描画より速く連続してキー入力する状況を再現します。
+      // すべてのキー入力が同じ描画サイクル内に発生し、React が状態更新をまとめて処理します。
       act(() => {
-        capturedActionHandlers['select:next'](makeKey('down')); // Should move 0 (A) -> 2 (C)
-        capturedActionHandlers['select:next'](makeKey('down')); // Should move 2 (C) -> 3 (D)
-        capturedActionHandlers['select:accept'](makeKey('enter')); // Should select D
+        capturedActionHandlers['select:next'](makeKey('down')); // Should move 0 (A) -> 2 (C)（0（A）から2（C）へ移動するはずです。）
+        capturedActionHandlers['select:next'](makeKey('down')); // Should move 2 (C) -> 3 (D)（2（C）から3（D）へ移動するはずです。）
+        capturedActionHandlers['select:accept'](makeKey('enter')); // Should select D（D が選択されるはずです。）
       });
       await waitUntilReady();
 
@@ -755,7 +775,7 @@ describe('useSelectionList', () => {
     it('should highlight and wait for timeout if the number can be extended (ambiguous)', async () => {
       const { result, waitUntilReady } = await renderSelectionListHook({
         items: longList,
-        initialIndex: 1, // Start at index 1 so pressing "1" (index 0) causes a change
+        initialIndex: 1, // Start at index 1 so pressing "1" (index 0) causes a change（"1"（インデックス0）を押すと選択位置が変わるよう、インデックス1から始めます。）
         onSelect: mockOnSelect,
         onHighlight: mockOnHighlight,
         showNumbers: true,
@@ -862,9 +882,12 @@ describe('useSelectionList', () => {
       expect(result.current.activeIndex).toBe(0);
       expect(mockOnSelect).not.toHaveBeenCalled();
       // Timer should be running to clear the '0' input buffer
+      // 入力バッファーの '0' を消去するタイマーが動いているはずです。
       expect(vi.getTimerCount()).toBe(1);
 
       // Press '1', then '0' (Item 10, index 9)
+      // '1'、'0' の順に押します。
+      // 10番目の項目でインデックスは9です。
       pressNumber('1');
       await waitUntilReady();
       pressNumber('0');
@@ -883,21 +906,21 @@ describe('useSelectionList', () => {
 
       pressNumber('0');
       await waitUntilReady();
-      await act(async () => vi.advanceTimersByTime(1000)); // Timeout the '0' input
+      await act(async () => vi.advanceTimersByTime(1000)); // Timeout the '0' input（'0' の入力をタイムアウトさせます。）
       await waitUntilReady();
 
       pressNumber('1');
       await waitUntilReady();
-      expect(mockOnSelect).not.toHaveBeenCalled(); // Should be waiting for second digit
+      expect(mockOnSelect).not.toHaveBeenCalled(); // Should be waiting for second digit（2桁目の入力を待っているはずです。）
 
-      await act(async () => vi.advanceTimersByTime(1000)); // Timeout '1'
+      await act(async () => vi.advanceTimersByTime(1000)); // Timeout '1'（'1' の入力をタイムアウトさせます。）
       await waitUntilReady();
       expect(mockOnSelect).toHaveBeenCalledWith('Item 1');
     });
 
     it('should highlight but not select a disabled item (immediate selection case)', async () => {
       const { result, waitUntilReady } = await renderSelectionListHook({
-        items: shortList, // B (index 1, number 2) is disabled
+        items: shortList, // B (index 1, number 2) is disabled（B（インデックス1、番号2）は無効です。）
         onSelect: mockOnSelect,
         onHighlight: mockOnHighlight,
         showNumbers: true,
@@ -910,11 +933,13 @@ describe('useSelectionList', () => {
       expect(mockOnHighlight).toHaveBeenCalledWith('B');
 
       // Should not select immediately, even though 20 > 4
+      // 20 が4を超えていても、即座には選択されないはずです。
       expect(mockOnSelect).not.toHaveBeenCalled();
     });
 
     it('should highlight but not select a disabled item (timeout case)', async () => {
       // Create a list where the ambiguous prefix points to a disabled item
+      // 複数桁の先頭にもなり得る入力が、無効な項目を指すリストを作成します。
       const disabledAmbiguousList = [
         { value: 'Item 1 Disabled', disabled: true, key: 'Item 1 Disabled' },
         ...longList.slice(1),
@@ -937,6 +962,7 @@ describe('useSelectionList', () => {
       await waitUntilReady();
 
       // Should not select after timeout
+      // タイムアウト後も選択されないはずです。
       expect(mockOnSelect).not.toHaveBeenCalled();
     });
 
@@ -960,6 +986,8 @@ describe('useSelectionList', () => {
       pressNumber('3');
       await waitUntilReady();
       // Should select '3', not '13'
+      // '3' が選択されるはずです。
+      // '13' は選択されません。
       expect(result.current.activeIndex).toBe(2);
     });
 
@@ -1017,7 +1045,7 @@ describe('useSelectionList', () => {
     it('should ignore a focusKey that points to a disabled item', async () => {
       const { result, rerender, waitUntilReady } =
         await renderSelectionListHook({
-          items, // B is disabled
+          items, // B is disabled（B は無効です。）
           onSelect: mockOnSelect,
         });
       expect(result.current.activeIndex).toBe(0);
@@ -1078,14 +1106,17 @@ describe('useSelectionList', () => {
         });
 
       // User navigates, changing the active index
+      // ユーザーが移動操作を行い、現在のインデックスが変わります。
       pressKey('down');
       await waitUntilReady();
       expect(result.current.activeIndex).toBe(2);
 
       // The component re-renders with a new initial index
+      // 新しい初期インデックスでコンポーネントが再描画されます。
       await rerender({ initialIndex: 3 });
 
       // The hook should now respect the new initial index
+      // フックは新しい初期インデックスを反映するはずです。
       await waitFor(() => {
         expect(result.current.activeIndex).toBe(3);
       });
@@ -1118,9 +1149,11 @@ describe('useSelectionList', () => {
         { value: 'X', key: 'X' },
         { value: 'Y', key: 'Y' },
       ];
-      await rerender({ items: shorterItems }); // Length 2
+      await rerender({ items: shorterItems }); // Length 2（長さは2です。）
 
       // The useEffect syncs based on the initialIndex (3) which is now out of bounds. It defaults to 0.
+      // useEffect は initialIndex に合わせて状態を更新します。
+      // 現在の3は範囲外なので、既定値の0を使用します。
       await waitFor(() => {
         expect(result.current.activeIndex).toBe(0);
       });
@@ -1192,6 +1225,7 @@ describe('useSelectionList', () => {
       mockOnHighlight.mockClear();
 
       // Create new array with same content (deeply equal but not identical)
+      // 同じ内容で参照だけが異なる新しい配列を作ります。
       const newItems = [
         { value: 'A', key: 'A' },
         { value: 'B', disabled: true, key: 'B' },
@@ -1202,10 +1236,12 @@ describe('useSelectionList', () => {
       await rerender({ items: newItems });
 
       // Active index should remain the same since items are deeply equal
+      // 項目の内容が深い比較で等しいので、現在のインデックスは変わらないはずです。
       await waitFor(() => {
         expect(result.current.activeIndex).toBe(3);
       });
       // onHighlight should NOT be called since the index didn't change
+      // インデックスが変わっていないため、onHighlight は呼ばれないはずです。
       expect(mockOnHighlight).not.toHaveBeenCalled();
     });
 
@@ -1228,6 +1264,7 @@ describe('useSelectionList', () => {
       mockOnHighlight.mockClear();
 
       // Change item values (not deeply equal)
+      // 項目の値を変更し、深い比較で等しくないようにします。
       const newItems = [
         { value: 'X', key: 'X' },
         { value: 'Y', key: 'Y' },
@@ -1237,6 +1274,7 @@ describe('useSelectionList', () => {
       await rerender({ items: newItems });
 
       // Active index should update based on initialIndex and new items
+      // 初期インデックス initialIndex と新しい項目に合わせて、現在のインデックスが更新されるはずです。
       await waitFor(() => {
         expect(result.current.activeIndex).toBe(0);
       });
@@ -1258,6 +1296,7 @@ describe('useSelectionList', () => {
       expect(result.current.activeIndex).toBe(1);
 
       // Change only one item's disabled status
+      // 1項目だけ無効状態を切り替えます。
       const newItems = [
         { value: 'A', key: 'A' },
         { value: 'B', disabled: true, key: 'B' },
@@ -1267,6 +1306,7 @@ describe('useSelectionList', () => {
       await rerender({ items: newItems });
 
       // Should find next valid index since current became disabled
+      // 現在の項目が無効になったため、次に有効なインデックスが選ばれるはずです。
       await waitFor(() => {
         expect(result.current.activeIndex).toBe(2);
       });
@@ -1340,9 +1380,11 @@ describe('useSelectionList', () => {
       const { rerender } = await renderHookWithCount({ items: initialItems });
 
       // Initial render
+      // 初回の描画です。
       expect(renderCount).toBe(1);
 
       // Create new items with the same keys but different object references
+      // キーが同じでオブジェクト参照が異なる項目を作成します。
       const newItems = [
         { value: 'A', key: 'A' },
         { value: 'B', key: 'B' },
@@ -1394,6 +1436,7 @@ describe('useSelectionList', () => {
         vi.advanceTimersByTime(1000);
       });
       // No waitUntilReady here as component is unmounted
+      // コンポーネントはすでにアンマウントされているため、ここでは waitUntilReady を呼び出しません。
       expect(mockOnSelect).not.toHaveBeenCalled();
     });
   });

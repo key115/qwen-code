@@ -35,6 +35,11 @@ import static org.mockito.Mockito.when;
  * — the activation fence from the Session and its journal head, the wake dedup from the
  * consumer-progress watermark, the materialization dedup from the message projection's covered
  * sequence — and the broker is stood in for by handing the listener the message.
+ *
+ * MQ2c のコンシューマーの各役割を本物のスキーマ（MySQL モードの H2）で検証する。判定はすべて
+ * SQL に基づく。有効化のフェンスはセッションとジャーナルの先頭、起床の重複排除はコンシューマーの
+ * 進捗ウォーターマーク、具体化の重複排除はメッセージ投影の処理済みシーケンスを使う。Broker
+ * の代わりにリスナーにメッセージを直接渡す。
  */
 @SpringBootTest(properties = {
         "spring.datasource.url=jdbc:h2:mem:transport-consumer;MODE=MySQL;"
@@ -45,6 +50,7 @@ import static org.mockito.Mockito.when;
         "qwen.managed-agent.harness.enabled=false",
         "qwen.managed-agent.session-store.enabled=true",
         // The scheduled pass would race the notices this test hands over.
+        // 定期走査が動くと、このテストが渡す通知と競合してしまう。
         "qwen.managed-agent.events.materialize-interval=1h"
 })
 public class EventTransportConsumerSqlTest {
@@ -70,6 +76,8 @@ public class EventTransportConsumerSqlTest {
         JdbcTransportConsumerStore store = new JdbcTransportConsumerStore(jdbc);
         // Loads and batches run inline, so each delivery is settled when
         // consume returns.
+        // 読み込みとバッチは呼び出し元で同期的に実行するため、consume が戻った時点でその配送は確定して
+        // いる。
         consumer = new EventTransportConsumer(
                 new TransportWakeActivator(store, harness, activated::add,
                         Runnable::run),
@@ -100,6 +108,8 @@ public class EventTransportConsumerSqlTest {
         // A live writer: the owner's own wake pump runs the input, and the
         // notice claims nothing, so the wake stays claimable once the lease
         // lapses.
+        // 書き込み主体が生きていれば、所有者自身の起床処理が入力を実行し、通知側は操作権を取得しない。
+        // そのためリースの失効後にはその起床を引き続き取得できる。
         String held = session("ACTIVE");
         head(held, "ACTIVE", 5, 60);
         deliver(wake(held, WORKSPACE, 3));
@@ -134,6 +144,8 @@ public class EventTransportConsumerSqlTest {
 
     // A delayed notice arriving after a clean suspension's seal: the stamp
     // already hands the next attempt to the backstop unless an input is due.
+    // 正常な休止の封印後に遅れて届いた通知。期限に達した入力がない限り、封印時の印ですでに次回の試行を
+    // 予備の復旧処理に委ねている。
     @Test
     public void aStampedHeadsNoticeLoadsOnlyWhenAnInputIsDue() {
         String future = session("ACTIVE");
@@ -169,6 +181,8 @@ public class EventTransportConsumerSqlTest {
 
     // Sealing leaves the lease column set, but a SEALED journal is
     // re-acquirable at once: it holds no writer, so its wake is attempted.
+    // 封印後もリース列には値が残るが、SEALED のジャーナルは書き込み主体がいないため直ちに再取得可能で
+    // あり、起床を試みる。
     @Test
     public void aSealedJournalsLeftoverLeaseIsNoWriter() {
         String sealed = session("ACTIVE");
@@ -267,6 +281,7 @@ public class EventTransportConsumerSqlTest {
         String bound = session("ACTIVE");
         head(bound, "ACTIVE", 1, 60, "workspace-journal");
         // The binding wins over a journal that names another workspace.
+        // ジャーナルが別の Workspace を示しても、バインディングの指定を優先する。
         assertThat(store.workspaceOf(TENANT, bound)).contains(WORKSPACE);
 
         String unbound = UUID.randomUUID().toString();
@@ -320,6 +335,7 @@ public class EventTransportConsumerSqlTest {
         assertThat(projectionWatermark(session)).isEqualTo(2);
 
         // Through the listener end to end: parse, dispatch, acknowledge.
+        // リスナーを通じて、解析、ディスパッチ、確認応答までを一貫して検証する。
         event(session, 3, "session.updated");
         deliver(publicEvent(session, 3));
         assertThat(projectionWatermark(session)).isEqualTo(3);

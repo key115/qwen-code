@@ -45,6 +45,9 @@ describe('ModelsConfig', () => {
   const API_URL = 'https://api.example.com/v1';
   const OPENAI_URL = 'https://api.openai.com/v1';
   // A registry entry; omitted arguments leave their keys out.
+  //
+  // 日本語
+  // レジストリの項目です。省略した引数に対応するキーは含めません。
   const entry = (
     id: string,
     name: string,
@@ -59,6 +62,9 @@ describe('ModelsConfig', () => {
     ...(generationConfig === undefined ? {} : { generationConfig }),
   });
   // A USE_OPENAI config whose registry holds these openai entries.
+  //
+  // 日本語
+  // これらの openai の項目をレジストリに持つ USE_OPENAI の設定です。
   const openaiConfig = (
     openai: ModelConfig[],
     generationConfig?: ModelsConfigOptions['generationConfig'],
@@ -83,6 +89,9 @@ describe('ModelsConfig', () => {
     detail,
   });
   // model from settings.model.name, apiKey (and baseUrl) from security.auth.
+  //
+  // 日本語
+  // settings.model.name からモデルを、security.auth から apiKey と baseUrl を取得します。
   const settingsAuthSources = (withBaseUrl = false): ConfigSources => ({
     model: settingsSrc('settings.model.name'),
     apiKey: settingsSrc('security.auth.apiKey'),
@@ -102,6 +111,9 @@ describe('ModelsConfig', () => {
     return key;
   };
   // Refreshes USE_OPENAI auth onto `modelId`; returns the generation config.
+  //
+  // 日本語
+  // `modelId` で USE_OPENAI の認証を更新し、生成設定を返します。
   const refreshOpenAI = (modelsConfig: ModelsConfig, modelId: string) => {
     modelsConfig.syncAfterAuthRefresh(AuthType.USE_OPENAI, modelId);
     return currentGenerationConfig(modelsConfig);
@@ -122,6 +134,9 @@ describe('ModelsConfig', () => {
   ) => models.filter((m) => m.authType === authType);
 
   // `special` must be refused as primary and skipped by the auth fallback.
+  //
+  // 日本語
+  // `special` はメインモデルとして拒否し、認証のフォールバックでも飛ばす必要があります。
   const expectRefusedAsPrimary = async (
     special: ModelConfig,
     message: string,
@@ -256,6 +271,9 @@ describe('ModelsConfig', () => {
     });
 
     // Establish a known baseline state via a successful switch.
+    //
+    // 日本語
+    // 切り替えを成功させ、既知の初期状態を作ります。
     await modelsConfig.switchModel(AuthType.USE_OPENAI, 'openai-a');
     const baselineAuthType = modelsConfig.getCurrentAuthType();
     const baselineModel = modelsConfig.getModel();
@@ -272,6 +290,9 @@ describe('ModelsConfig', () => {
     ).rejects.toThrow('refresh failed');
 
     // Ensure state is fully rolled back (selection + generation config + flags).
+    //
+    // 日本語
+    // 選択、生成設定、フラグを含む状態全体がロールバックされることを確認します。
     expect(modelsConfig.getCurrentAuthType()).toBe(baselineAuthType);
     expect(modelsConfig.getModel()).toBe(baselineModel);
     expect(modelsConfig.isStrictModelProviderSelection()).toBe(baselineStrict);
@@ -324,6 +345,9 @@ describe('ModelsConfig', () => {
     );
 
     // Simulate key prompt flow / explicit key provided via CLI/settings.
+    //
+    // 日本語
+    // キーを入力するフローや、CLI または設定から明示的なキーが渡された状態を再現します。
     modelsConfig.updateCredentials({ apiKey: 'manual-key', model: 'model-a' });
 
     const gc = await switchOpenAI(modelsConfig, 'model-b');
@@ -364,6 +388,10 @@ describe('ModelsConfig', () => {
 
   // Provider defaults, and settings.model.generationConfig resolved onto a
   // custom model id, for the two registry-vs-settings cases below.
+  //
+  // 日本語
+  // プロバイダーの既定値と、カスタムモデル ID に適用した settings.model.generationConfig を用意し、
+  // 下の2つの、レジストリと設定を比較するケースで使います。
   const providerGenerationConfig = () => ({
     samplingParams: { temperature: 0.1, max_tokens: 123 },
     timeout: 111,
@@ -402,6 +430,11 @@ describe('ModelsConfig', () => {
     // The /auth provider-setup flow prevents a manual modelId that matches a
     // provider model, but if syncAfterAuthRefresh gets a modelId that exists
     // in the registry, the provider config must win.
+    //
+    // 日本語
+    // /auth のプロバイダー設定フローは手動の modelId がプロバイダーのモデルと一致することを防ぎます。
+    // それでも syncAfterAuthRefresh がレジストリにある modelId を受け取った場合は、
+    // プロバイダーの設定を優先する必要があります。
     modelsConfig.updateCredentials({ apiKey: 'manual-key' });
 
     const gc = refreshOpenAI(modelsConfig, 'model-a');
@@ -469,6 +502,9 @@ describe('ModelsConfig', () => {
     );
 
     // User manually sets credentials for a custom model (not in registry).
+    //
+    // 日本語
+    // レジストリにないカスタムモデルの認証情報をユーザーが手動で設定します。
     modelsConfig.updateCredentials({
       apiKey: 'manual-key',
       baseUrl: 'https://manual.example.com/v1',
@@ -477,6 +513,10 @@ describe('ModelsConfig', () => {
 
     // The modelId is not in the registry, so both refreshes keep the
     // settings-sourced generation config.
+    //
+    // 日本語
+    // modelId はレジストリにないため、どちらの認証更新でも、
+    // 設定ファイル由来の生成設定を維持します。
     modelsConfig.syncAfterAuthRefresh(AuthType.USE_OPENAI, 'custom-model');
     const gc = refreshOpenAI(modelsConfig, 'custom-model');
     expect(gc.model).toBe('custom-model');
@@ -503,6 +543,9 @@ describe('ModelsConfig', () => {
     const modelsConfig = openaiConfig([providerModel()]);
 
     // Switching to a provider model applies its config, sourced from it.
+    //
+    // 日本語
+    // プロバイダーのモデルに切り替えると、そのプロバイダーから取得した設定を適用します。
     let gc = await switchOpenAI(modelsConfig, 'provider-model');
     expect(gc.model).toBe('provider-model');
     expect(gc.baseUrl).toBe('https://provider.example.com/v1');
@@ -522,6 +565,9 @@ describe('ModelsConfig', () => {
     }
 
     // Manual credentials clear every provider-sourced field and its source.
+    //
+    // 日本語
+    // 認証情報を手動で指定すると、プロバイダー由来の全フィールドとその出所を消去します。
     modelsConfig.updateCredentials({
       apiKey: 'manual-api-key',
       model: 'custom-model',
@@ -558,11 +604,17 @@ describe('ModelsConfig', () => {
     );
 
     // The provider model's config overwrites the settings-sourced one...
+    //
+    // 日本語
+    // プロバイダーのモデル設定は、設定ファイル由来の値を上書きします。
     let gc = await switchOpenAI(modelsConfig, 'provider-model');
     expect(gc.samplingParams?.temperature).toBe(0.1);
     expect(gc.timeout).toBe(1000);
 
     // ...and manual credentials clear it.
+    //
+    // 日本語
+    // 続いて、認証情報を手動で指定するとその値を消去します。
     modelsConfig.updateCredentials({ apiKey: 'manual-key' });
 
     gc = currentGenerationConfig(modelsConfig);
@@ -570,16 +622,26 @@ describe('ModelsConfig', () => {
     expect(gc.timeout).toBeUndefined();
     // The original settings-sourced config is NOT restored automatically;
     // it should be re-resolved by other layers in refreshAuth
+    //
+    // 日本語
+    // 元の設定ファイル由来の値は自動では復元されません。
+    // refreshAuth で他の層から解決し直す必要があります。
   });
 
   it('should always force Qwen OAuth apiKey placeholder when applying model defaults', async () => {
     // Simulate a stale/explicit apiKey existing before switching models.
+    //
+    // 日本語
+    // モデル切り替え前から古い、または明示設定された apiKey が存在する状態を再現します。
     const modelsConfig = new ModelsConfig({
       initialAuthType: AuthType.QWEN_OAUTH,
       generationConfig: { apiKey: 'manual-key-should-not-leak' },
     });
 
     // Switching within qwen-oauth triggers applyResolvedModelDefaults().
+    //
+    // 日本語
+    // qwen-oauth 内の切り替えでは applyResolvedModelDefaults() を呼びます。
     await modelsConfig.switchModel(AuthType.QWEN_OAUTH, 'coder-model');
 
     const gc = currentGenerationConfig(modelsConfig);
@@ -609,9 +671,15 @@ describe('ModelsConfig', () => {
 
   it('should apply Qwen OAuth apiKey placeholder during syncAfterAuthRefresh for fresh users', () => {
     // Fresh user: authType not selected yet (currentAuthType undefined).
+    //
+    // 日本語
+    // 新規ユーザーでは authType を未選択で、currentAuthType は undefined です。
     const modelsConfig = new ModelsConfig();
 
     // Config.refreshAuth passes modelId from modelsConfig.getModel(), which falls back to DEFAULT_QWEN_MODEL.
+    //
+    // 日本語
+    // Config.refreshAuth は modelsConfig.getModel() の modelId を渡します。getModel() は DEFAULT_QWEN_MODEL にフォールバックします。
     modelsConfig.syncAfterAuthRefresh(
       AuthType.QWEN_OAUTH,
       modelsConfig.getModel(),
@@ -626,12 +694,20 @@ describe('ModelsConfig', () => {
   it('should use default model for new authType when switching from different authType with env vars', () => {
     // Cold start with OPENAI_MODEL / OPENAI_API_KEY: the model is set but no
     // authType is selected yet.
+    //
+    // 日本語
+    // OPENAI_MODEL と OPENAI_API_KEY による初回起動です。モデルは設定されていますが、
+    // authType はまだ選ばれていません。
     const modelsConfig = new ModelsConfig({
       generationConfig: { model: 'gpt-4o', apiKey: 'openai-key-from-env' },
     });
 
     // Switching to qwen-oauth via AuthDialog refreshes with gpt-4o, which is
     // not in the qwen-oauth registry, so the qwen-oauth default must win.
+    //
+    // 日本語
+    // AuthDialog から qwen-oauth に切り替えると、gpt-4o を渡して認証を更新します。
+    // gpt-4o は qwen-oauth のレジストリにないため、qwen-oauth の既定値を優先します。
     modelsConfig.syncAfterAuthRefresh(AuthType.QWEN_OAUTH, 'gpt-4o');
 
     const gc = currentGenerationConfig(modelsConfig);
@@ -665,6 +741,10 @@ describe('ModelsConfig', () => {
 
     // Leaving USE_OPENAI clears the manual credentials (baseUrl included)
     // and applies the qwen-oauth default model.
+    //
+    // 日本語
+    // USE_OPENAI から離れると、baseUrl を含む手動の認証情報を消去し、
+    // qwen-oauth の既定のモデルを適用します。
     modelsConfig.syncAfterAuthRefresh(AuthType.QWEN_OAUTH, 'gpt-4o');
 
     const gc = currentGenerationConfig(modelsConfig);
@@ -680,11 +760,14 @@ describe('ModelsConfig', () => {
     });
 
     // Staying on USE_OPENAI keeps the manual credentials.
+    //
+    // 日本語
+    // USE_OPENAI を使い続ける場合は、手動の認証情報を維持します。
     const gc = refreshOpenAI(modelsConfig, 'gpt-4o');
     expect(gc.model).toBe('gpt-4o');
     expect(gc.apiKey).toBe('manual-openai-key');
     expect(gc.baseUrl).toBe('https://manual.example.com/v1');
-    expect(gc.samplingParams?.temperature).toBe(0.9); // Preserved from initial config
+    expect(gc.samplingParams?.temperature).toBe(0.9); // Preserved from initial config（初期設定から維持された値です。）
   });
 
   it('should fall back to settings-sourced apiKey when registry model envKey is not in process.env (restart scenario)', () => {
@@ -692,9 +775,18 @@ describe('ModelsConfig', () => {
     // 'settings-api-key', the openai provider model's envKey is unset in
     // process.env, and resolveCliGenerationConfig resolved the key from
     // settings (layer 4). syncAfterAuthRefresh must NOT discard that key.
+    //
+    // 日本語
+    // #3417 の再起動のケースです。settings.security.auth.apiKey が
+    // 'settings-api-key' で、openai プロバイダーのモデルの envKey は
+    // process.env にありません。resolveCliGenerationConfig は設定ファイル（第4層）から
+    // キーを解決しており、syncAfterAuthRefresh はそのキーを破棄してはいけません。
     const envKey = unsetEnv('CODING_PLAN_KEY_TEST_3417');
 
     // Initialized with the settings-sourced apiKey, as at startup.
+    //
+    // 日本語
+    // 起動時と同様に、設定ファイル由来の apiKey で初期化します。
     const modelsConfig = openaiConfig(
       [
         entry('qwen3.5-plus', 'Test Model', API_URL, envKey, {
@@ -714,6 +806,10 @@ describe('ModelsConfig', () => {
 
     // What refreshAuth does on startup: the settings key stays as fallback,
     // envKey metadata stays for diagnostics, provider config still applies.
+    //
+    // 日本語
+    // 起動時の refreshAuth の挙動です。設定ファイルのキーはフォールバックに残り、
+    // 診断に使う envKey のメタデータも維持し、プロバイダーの設定も適用します。
     const gc = refreshOpenAI(modelsConfig, 'qwen3.5-plus');
     expect(gc.apiKey).toBe('settings-api-key');
     expect(gc.apiKeyEnvKey).toBe(envKey);
@@ -750,6 +846,11 @@ describe('ModelsConfig', () => {
     // An apiKey set via updateCredentials (programmatic source) survives a
     // refresh with the same authType+modelId: the short-circuit saves and
     // restores it around applyResolvedModelDefaults.
+    //
+    // 日本語
+    // updateCredentials を使いプログラムから設定した apiKey は、
+    // authType と modelId が同じ場合、更新後も維持されます。短絡する分岐が
+    // applyResolvedModelDefaults の前に保存し、後で復元します。
     const envKey = unsetEnv('CODING_PLAN_KEY_TEST_3417_PROG');
     const modelsConfig = openaiConfig(
       [entry('provider-model', 'Provider Model', API_URL, envKey)],
@@ -771,6 +872,10 @@ describe('ModelsConfig', () => {
   it('should NOT preserve env apiKey with via.modelProviders during model switch', () => {
     // model-a's provider-specific envKey value must NOT be reused for
     // model-b: they may target different services with different credentials.
+    //
+    // 日本語
+    // model-a のプロバイダー固有の envKey の値を、model-b で再利用してはいけません。
+    // 認証情報の異なる別サービスに接続する可能性があるためです。
     const envKeyA = unsetEnv('PROVIDER_KEY_A_TEST_3417');
     const envKeyB = unsetEnv('PROVIDER_KEY_B_TEST_3417');
     const modelsConfig = openaiConfig(
@@ -790,6 +895,9 @@ describe('ModelsConfig', () => {
     );
 
     // model-b's envKey is not set either.
+    //
+    // 日本語
+    // model-b の envKey も設定されていません。
     const gc = refreshOpenAI(modelsConfig, 'model-b');
     expect(gc.apiKey).toBeUndefined();
     expect(gc.model).toBe('model-b');
@@ -798,6 +906,10 @@ describe('ModelsConfig', () => {
   it('should NOT preserve settings-sourced apiKey when switching to a different provider within same authType', () => {
     // Cross-provider switch within one authType: provider-a's settings key
     // must NOT leak to provider-b, which may have a different baseUrl.
+    //
+    // 日本語
+    // 同一 authType 内でのプロバイダー切り替えです。provider-a の設定上のキーは、
+    // 別の baseUrl を使う可能性がある provider-b に引き継いではいけません。
     const envKeyA = unsetEnv('PROVIDER_KEY_A_SETTINGS_TEST');
     const envKeyB = unsetEnv('PROVIDER_KEY_B_SETTINGS_TEST');
     const modelsConfig = openaiConfig(
@@ -826,6 +938,9 @@ describe('ModelsConfig', () => {
 
   it('should NOT preserve CLI-sourced apiKey when switching to a different provider within same authType', () => {
     // Cross-provider switch: provider-a's CLI key must NOT reach provider-b.
+    //
+    // 日本語
+    // プロバイダーの切り替えでは、provider-a の CLI で指定したキーを provider-b に渡してはいけません。
     const envKeyA = unsetEnv('PROVIDER_KEY_A_CLI_TEST');
     const envKeyB = unsetEnv('PROVIDER_KEY_B_CLI_TEST');
     const modelsConfig = openaiConfig(
@@ -860,6 +975,11 @@ describe('ModelsConfig', () => {
     // Cold start: no initialAuthType, so on the first refresh
     // previousAuthType (undefined) !== USE_OPENAI, isUnchanged is false and
     // nothing is preserved.
+    //
+    // 日本語
+    // 初回起動では initialAuthType がありません。最初の更新では、
+    // previousAuthType（undefined）は USE_OPENAI と異なり、isUnchanged は false です。
+    // したがって何も維持しません。
     const envKey = unsetEnv('COLD_START_KEY_TEST_3417');
     const modelsConfig = new ModelsConfig({
       modelProvidersConfig: {
@@ -880,6 +1000,9 @@ describe('ModelsConfig', () => {
   });
 
   // A registry-applied model whose settings apiKey predates a hot-reload.
+  //
+  // 日本語
+  // レジストリの設定を適用したモデルで、設定ファイル由来の apiKey は再読み込みより前のものです。
   const hotReloadConfig = (
     id: string,
     name: string,
@@ -904,6 +1027,10 @@ describe('ModelsConfig', () => {
   it('should NOT preserve apiKey when same modelId but envKey changed (hot-reload)', () => {
     // Reloading the provider config changes the envKey of the same model id
     // (isUnchanged turns false), so the old apiKey must NOT be restored.
+    //
+    // 日本語
+    // プロバイダー設定を再読み込みすると、同じモデル ID に設定された envKey が変わり、
+    // isUnchanged は false になります。古い apiKey を復元してはいけません。
     const oldEnvKey = unsetEnv('OLD_ENV_KEY_HOT_RELOAD_TEST');
     const newEnvKey = unsetEnv('NEW_ENV_KEY_HOT_RELOAD_TEST');
     const modelsConfig = hotReloadConfig(
@@ -928,6 +1055,10 @@ describe('ModelsConfig', () => {
   it('should NOT preserve apiKey when same modelId but baseUrl changed (hot-reload)', () => {
     // Reloading the provider config changes the baseUrl of the same model id
     // (isUnchanged turns false), so the old apiKey must NOT be restored.
+    //
+    // 日本語
+    // プロバイダーの設定の再読み込みにより、同じモデル ID の baseUrl が変わります。
+    // isUnchanged は false になります。古い apiKey を復元してはいけません。
     const envKey = unsetEnv('BASE_URL_HOT_RELOAD_TEST');
     const modelsConfig = hotReloadConfig(
       'url-reload-model',
@@ -956,6 +1087,10 @@ describe('ModelsConfig', () => {
   it('should NOT preserve apiKey when no-envKey model has baseUrl changed (hot-reload)', () => {
     // A model without envKey: the baseUrl alone changing on hot-reload makes
     // isProviderChanged true, so the old apiKey must NOT be restored.
+    //
+    // 日本語
+    // envKey のないモデルです。再読み込みで baseUrl が変わるだけでも、
+    // isProviderChanged が true になるため、古い apiKey を復元してはいけません。
     const modelsConfig = openaiConfig(
       [
         entry(
@@ -970,6 +1105,9 @@ describe('ModelsConfig', () => {
         baseUrl: 'https://old-api.example.com/v1',
       },
       // Post-apply state: baseUrl source is modelProviders.
+      //
+      // 日本語
+      // 設定を適用した後の状態です。baseUrl の出所は modelProviders です。
       {
         model: providerSrc('no-envkey-model', 'model.id'),
         apiKey: settingsSrc('security.auth.apiKey'),
@@ -997,6 +1135,11 @@ describe('ModelsConfig', () => {
     // With OPENAI_API_KEY set but not the provider-specific envKey, the
     // general env var key is kept as a fallback. resolveCliGenerationConfig
     // resolved it at layer 3: kind 'env' without 'via'.
+    //
+    // 日本語
+    // OPENAI_API_KEY があり、プロバイダー専用の envKey が設定されていない場合は、
+    // 一般の環境変数のキーをフォールバックとして維持します。
+    // resolveCliGenerationConfig は第3層で解決し、kind は 'env'、'via' は未指定です。
     const providerEnvKey = unsetEnv('SPECIFIC_PROVIDER_KEY_TEST_3417');
     const modelsConfig = openaiConfig(
       [entry('test-model', 'Test Model', API_URL, providerEnvKey)],
@@ -1021,6 +1164,10 @@ describe('ModelsConfig', () => {
   it('should preserve CLI-sourced apiKey (--openaiApiKey) when registry model envKey is absent', () => {
     // Regression: CLI-passed keys (source kind 'cli') must not be discarded
     // during syncAfterAuthRefresh when the provider's envKey is unset.
+    //
+    // 日本語
+    // 回帰防止のテストです。プロバイダーの envKey が設定されていなくても、
+    // syncAfterAuthRefresh で CLI 由来のキー（kind が 'cli'）を破棄してはいけません。
     const envKey = unsetEnv('CODING_PLAN_KEY_TEST_3417_CLI');
     const modelsConfig = openaiConfig(
       [
@@ -1059,6 +1206,9 @@ describe('ModelsConfig', () => {
       );
 
     // generationConfig.model provided with other config
+    //
+    // 日本語
+    // generationConfig.model を他の設定値と一緒に指定します。
     const config1 = withGeneration({
       model: 'test-model',
       samplingParams: { temperature: 0.5 },
@@ -1067,13 +1217,19 @@ describe('ModelsConfig', () => {
     expect(config1.getGenerationConfig().model).toBe('test-model');
 
     // generationConfig.model provided alone
+    //
+    // 日本語
+    // generationConfig.model だけを指定します。
     const config2 = withGeneration({ model: 'test-model' });
     expect(config2.getModel()).toBe('test-model');
     expect(config2.getGenerationConfig().model).toBe('test-model');
 
     // no model provided (empty string fallback)
+    //
+    // 日本語
+    // モデルは未指定です。空文字列にフォールバックします。
     const config3 = withGeneration({});
-    expect(config3.getModel()).toBe('coder-model'); // Falls back to DEFAULT_QWEN_MODEL
+    expect(config3.getModel()).toBe('coder-model'); // Falls back to DEFAULT_QWEN_MODEL（DEFAULT_QWEN_MODEL にフォールバックします。）
     expect(config3.getGenerationConfig().model).toBeUndefined();
   });
 
@@ -1084,6 +1240,9 @@ describe('ModelsConfig', () => {
     );
 
     // Manual credentials take the preserveManualCredentials path.
+    //
+    // 日本語
+    // 手動の認証情報は preserveManualCredentials の経路を通ります。
     modelsConfig.updateCredentials({ apiKey: 'manual-key' });
     modelsConfig.syncAfterAuthRefresh(AuthType.USE_OPENAI, 'model-a');
 
@@ -1218,6 +1377,9 @@ describe('ModelsConfig', () => {
 
   it('refreshes model-derived modalities when hot-switching to the default qwen-oauth model', async () => {
     // Start on qwen-oauth with a text-only model so modalities are empty.
+    //
+    // 日本語
+    // モダリティーを空にするため、qwen-oauth のテキスト専用モデルで始めます。
     const modelsConfig = new ModelsConfig({
       initialAuthType: AuthType.QWEN_OAUTH,
       generationConfig: { model: 'qwen3-coder-flash', modalities: {} },
@@ -1229,6 +1391,11 @@ describe('ModelsConfig', () => {
     // Hot-update to coder-model (DEFAULT_QWEN_MODEL), which accepts images.
     // Without refreshing model-derived defaults the previous model's empty
     // modalities would linger and the vision-bridge gate would misfire.
+    //
+    // 日本語
+    // 画像を受け付ける coder-model（DEFAULT_QWEN_MODEL）に稼働中に切り替えます。
+    // モデル由来の既定値を更新しないと、前のモデルの空のモダリティーが残り、
+    // 視覚モデルへのブリッジの判定が誤ります。
     await modelsConfig.setModel('coder-model');
 
     expect(modelsConfig.getModel()).toBe('coder-model');
@@ -1280,6 +1447,9 @@ describe('ModelsConfig', () => {
 
   describe('getAllConfiguredModels', () => {
     // True when every model before the first non-qwen-oauth one is qwen-oauth.
+    //
+    // 日本語
+    // 最初の qwen-oauth 以外のモデルより前が、すべて qwen-oauth なら true です。
     const qwenFirst = (
       models: ReturnType<ModelsConfig['getAllConfiguredModels']>,
       firstNonQwenIndex: number,
@@ -1327,6 +1497,9 @@ describe('ModelsConfig', () => {
       const allModels = modelsConfig.getAllConfiguredModels();
 
       // qwen-oauth models (hard-coded) come first, then the registry ones.
+      //
+      // 日本語
+      // 固定の qwen-oauth モデルを先に並べ、その後にレジストリのモデルを並べます。
       const firstNonQwenIndex = allModels.findIndex(
         (m) => m.authType !== AuthType.QWEN_OAUTH,
       );
@@ -1359,6 +1532,9 @@ describe('ModelsConfig', () => {
       const allModels = new ModelsConfig().getAllConfiguredModels();
 
       // Should still include qwen-oauth models (hard-coded)
+      //
+      // 日本語
+      // 固定の qwen-oauth モデルを引き続き含めます。
       expect(allModels.length).toBeGreaterThan(0);
       expect(ofAuthType(allModels, AuthType.QWEN_OAUTH).length).toBeGreaterThan(
         0,
@@ -1417,6 +1593,9 @@ describe('ModelsConfig', () => {
       });
 
       // OpenAI only: no qwen-oauth.
+      //
+      // 日本語
+      // OpenAI だけを指定し、qwen-oauth は含めません。
       const openaiOnly = modelsConfig.getAllConfiguredModels([
         AuthType.USE_OPENAI,
       ]);
@@ -1426,6 +1605,9 @@ describe('ModelsConfig', () => {
       expect(openaiOnly.map((m) => m.id)).toContain('openai-model-1');
 
       // qwen-oauth requested later is still ordered first.
+      //
+      // 日本語
+      // qwen-oauth を後に要求しても、先頭に並べます。
       const withQwen = modelsConfig.getAllConfiguredModels([
         AuthType.USE_OPENAI,
         AuthType.QWEN_OAUTH,
@@ -1440,6 +1622,9 @@ describe('ModelsConfig', () => {
     });
 
     // An OPENAI_*-derived runtime model with no registry entry.
+    //
+    // 日本語
+    // OPENAI_* の値から得た、レジストリに項目のない実行時のモデルです。
     const envRuntimeConfig = () =>
       new ModelsConfig({
         initialAuthType: AuthType.USE_OPENAI,
@@ -1461,12 +1646,22 @@ describe('ModelsConfig', () => {
       // `modelRegistry.getAuthTypes()`, which only knows authTypes that have
       // registry models. It can be the *current* model, so it must still
       // appear in availableModels.
+      //
+      // 日本語
+      // #5089 の回帰テストです。以前はこのようなモデルが既定の一覧から漏れました。
+      // 走査対象を `modelRegistry.getAuthTypes()` に限定しており、
+      // そのメソッドはレジストリにモデルがある authType しか把握しないためです。
+      // 現在のモデルである可能性があるので、
+      // availableModels には含める必要があります。
       const modelsConfig = envRuntimeConfig();
 
       const snapshotId = modelsConfig.detectAndCaptureRuntimeModel();
       expect(snapshotId).toBe('$runtime|openai|my-openai-model');
 
       // The default listing (no explicit authTypes) must include it.
+      //
+      // 日本語
+      // authTypes の明示指定がない既定の一覧には、それを含める必要があります。
       const allModels = modelsConfig.getAllConfiguredModels();
       const openaiModel = allModels.find(
         (m) => m.authType === AuthType.USE_OPENAI,
@@ -1476,6 +1671,9 @@ describe('ModelsConfig', () => {
       expect(openaiModel?.isRuntimeModel).toBe(true);
 
       // qwen-oauth registry models still come first and are still listed.
+      //
+      // 日本語
+      // qwen-oauth のレジストリモデルは引き続き一覧の先頭に表示します。
       expect(allModels.some((m) => m.authType === AuthType.QWEN_OAUTH)).toBe(
         true,
       );
@@ -1484,6 +1682,10 @@ describe('ModelsConfig', () => {
     it('should not inject the runtime model when an explicit authType filter excludes it', () => {
       // The runtime-model injection is scoped to the default listing; an
       // explicit filter must return exactly the requested authType set.
+      //
+      // 日本語
+      // 実行時のモデルを挿入するのは既定の一覧に限ります。
+      // フィルターを明示した場合は、指定した authType の集合に厳密に従います。
       const modelsConfig = envRuntimeConfig();
       modelsConfig.detectAndCaptureRuntimeModel();
 
@@ -1498,6 +1700,9 @@ describe('ModelsConfig', () => {
 
   describe('Runtime Model Snapshot', () => {
     // USE_OPENAI with model/apiKey/baseUrl from `sources`.
+    //
+    // 日本語
+    // モデル、apiKey、baseUrl を `sources` から取得する USE_OPENAI の設定です。
     const runtimeConfig = (
       model: string,
       apiKey: string,
@@ -1564,6 +1769,9 @@ describe('ModelsConfig', () => {
       );
 
       // The model exists in the registry, so no snapshot is created.
+      //
+      // 日本語
+      // モデルはレジストリにあるため、スナップショットを作りません。
       expect(modelsConfig.detectAndCaptureRuntimeModel()).toBeUndefined();
       expect(modelsConfig.getActiveRuntimeModelSnapshot()).toBeUndefined();
     });
@@ -1571,7 +1779,7 @@ describe('ModelsConfig', () => {
     it('should not capture runtime model without valid credentials', () => {
       const modelsConfig = new ModelsConfig({
         initialAuthType: AuthType.USE_OPENAI,
-        generationConfig: { model: 'custom-model' }, // no apiKey or baseUrl
+        generationConfig: { model: 'custom-model' }, // no apiKey or baseUrl（apiKey と baseUrl の指定なし）
         generationConfigSources: { model: { kind: 'cli', detail: '--model' } },
       });
 
@@ -1593,6 +1801,9 @@ describe('ModelsConfig', () => {
       expect(modelsConfig.detectAndCaptureRuntimeModel()).toBeDefined();
 
       // Updating the model rewrites the existing snapshot, changing its ID.
+      //
+      // 日本語
+      // モデルを更新すると、既存のスナップショットを書き換え、その ID も変更します。
       modelsConfig.updateCredentials({
         model: 'different-model',
         apiKey: 'different-key',
@@ -1604,6 +1815,10 @@ describe('ModelsConfig', () => {
 
       // A separate snapshot for the original runtime model (as if several
       // runtime models were available).
+      //
+      // 日本語
+      // 複数の実行時のモデルが選べる場合を想定し、
+      // 元の実行時のモデルに対して別のスナップショットを用意します。
       modelsConfig['runtimeModelSnapshots'].set(
         '$runtime|openai|runtime-model',
         {
@@ -1669,6 +1884,9 @@ describe('ModelsConfig', () => {
       expect(openaiModels.length).toBe(2);
       expect(openaiModels[0].isRuntimeModel).toBe(true);
       // AvailableModel.id should be modelId, runtimeSnapshotId should be snapshot.id
+      //
+      // 日本語
+      // AvailableModel.id は modelId、runtimeSnapshotId は snapshot.id である必要があります。
       expect(openaiModels[0].id).toBe('runtime-model');
       expect(openaiModels[0].runtimeSnapshotId).toBe(
         '$runtime|openai|runtime-model',
@@ -1714,6 +1932,9 @@ describe('ModelsConfig', () => {
       expect(snapshot?.modelId).toBe('updated-model');
       expect(snapshot?.apiKey).toBe('sk-updated-key');
       // baseUrl should be preserved from initial
+      //
+      // 日本語
+      // 初期状態の baseUrl を保持する必要があります。
       expect(snapshot?.baseUrl).toBe('https://initial.example.com/v1');
     });
 
@@ -1732,6 +1953,9 @@ describe('ModelsConfig', () => {
       );
 
       // A second USE_OPENAI snapshot (different model) replaces the first.
+      //
+      // 日本語
+      // 異なるモデルの2つ目の USE_OPENAI スナップショットが、最初のものを置き換えます。
       modelsConfig.updateCredentials({
         model: 'model-b',
         apiKey: 'sk-key-b',
@@ -1760,6 +1984,9 @@ describe('ModelsConfig', () => {
       expect(openaiSnapshot?.modelId).toBe('openai-model');
 
       // Add an Anthropic snapshot manually and switch to it.
+      //
+      // 日本語
+      // Anthropic のスナップショットを手動で追加し、そこへ切り替えます。
       modelsConfig['runtimeModelSnapshots'].set(
         '$runtime|anthropic|anthropic-model',
         {
@@ -1820,6 +2047,9 @@ describe('ModelsConfig', () => {
       });
 
       // After reload, old model should not exist
+      //
+      // 日本語
+      // 再読み込み後、古いモデルは存在してはいけません。
       const find = (id: string) =>
         modelsConfig.getAllConfiguredModels().find((m) => m.id === id);
       expect(find('gpt-4')).toBeUndefined();
@@ -1836,6 +2066,9 @@ describe('ModelsConfig', () => {
       expect(modelsConfig.getModel()).toBe('gpt-4');
 
       // The reloaded config still includes gpt-4.
+      //
+      // 日本語
+      // 再読み込み後の設定にも gpt-4 が含まれます。
       modelsConfig.reloadModelProvidersConfig({
         openai: [
           { id: 'gpt-4', name: 'GPT-4 Updated' },
@@ -1909,6 +2142,9 @@ describe('ModelsConfig', () => {
       modelsConfig.reloadModelProvidersConfig(undefined);
 
       // User-configured models should be cleared
+      //
+      // 日本語
+      // ユーザー設定のモデルは消去する必要があります。
       expect(openaiCount()).toBe(0);
     });
 
@@ -1973,6 +2209,9 @@ describe('ModelsConfig', () => {
 
     it('should not auto-fill max_tokens when samplingParams is undefined', async () => {
       // No generationConfig.samplingParams defined
+      //
+      // 日本語
+      // generationConfig.samplingParams は未指定です。
       const gc = await switchOpenAI(gpt4(), 'gpt-4');
       expect(gc.samplingParams).toBeUndefined();
     });
@@ -1982,6 +2221,9 @@ describe('ModelsConfig', () => {
 
       const gc = await switchOpenAI(modelsConfig, 'gpt-4');
       // Should preserve existing sampling params but not inject max_tokens
+      //
+      // 日本語
+      // 既存のサンプリングパラメーターは保持し、max_tokens を挿入してはいけません。
       expect(gc.samplingParams?.temperature).toBe(0.7);
       expect(gc.samplingParams?.max_tokens).toBeUndefined();
       expect(
@@ -2020,6 +2262,9 @@ describe('ModelsConfig', () => {
         ],
       };
       // Neither provider sets max_tokens.
+      //
+      // 日本語
+      // どちらのプロバイダーも max_tokens を設定していません。
       const switched = async (authType: AuthType, modelId: string) => {
         const modelsConfig = new ModelsConfig({
           initialAuthType: authType,
@@ -2113,6 +2358,9 @@ describe('ModelsConfig', () => {
 
     it('should return raw modelId when currentAuthType is falsy', () => {
       // currentAuthType is undefined by default
+      //
+      // 日本語
+      // currentAuthType の既定値は undefined です。
       expect(new ModelsConfig().getModelDisplayName('some-model')).toBe(
         'some-model',
       );
@@ -2126,6 +2374,9 @@ describe('ModelsConfig', () => {
 
     it('should return raw modelId when model.name equals model.id', () => {
       // name === id, so registry returns the id as name
+      //
+      // 日本語
+      // name と id が等しいため、レジストリは id を名前として返します。
       expect(
         openaiEntry('coder-model', 'coder-model').getModelDisplayName(
           'coder-model',
@@ -2150,6 +2401,10 @@ describe('ModelsConfig', () => {
 
       // A wire-name typo anywhere in the options->registry chain would make this
       // empty, so this guards the end-to-end plumbing the unit registry tests miss.
+      //
+      // 日本語
+      // オプションからレジストリまでの経路のどこかで通信形式の名前を誤ると、ここは空になります。
+      // レジストリ単体のテストでは見逃す経路全体の接続を検証します。
       expect(openaiIds(modelsConfig)).toContain('qwen3.7-max');
     });
 

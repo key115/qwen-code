@@ -8,16 +8,19 @@
 /**
  * Shared types, helpers, and constants for the PluginBrowser components.
  */
+// プラグイン一覧の各コンポーネントが共用する型、補助関数、定数。
 
 import type { LoadedPlugin } from '@qwen-code/core';
 
 // ---------------------------------------------------------------------------
 // Scope ordering — determines visual sort in the installed list
 // ---------------------------------------------------------------------------
+// インストール済み一覧での表示順を決めるスコープの順序。
 
 /**
  * Display label for each plugin source/scope.
  */
+// プラグインの各取得元やスコープを示す表示用ラベル。
 export const SCOPE_LABELS: Record<string, string> = {
   local: 'Local',
   project: 'Project',
@@ -27,6 +30,8 @@ export const SCOPE_LABELS: Record<string, string> = {
 };
 
 /** Scope sort priority — lower numbers sort first. */
+// スコープを並べる優先順位。
+// 数値が小さいものを先にする。
 export const SCOPE_ORDER: Record<string, number> = {
   flag: 0,
   local: 1,
@@ -39,20 +44,25 @@ export const SCOPE_ORDER: Record<string, number> = {
  * Classify a plugin into a tab-friendly scope bucket.
  * Marketplace plugins go into 'user' unless they came from project config.
  */
+// タブに表示するため、プラグインをスコープ別に分類する。
+// マーケットプレイス由来のものは、プロジェクト設定に由来する場合を除き user に入れる。
 export function getPluginScope(plugin: LoadedPlugin): string {
   const src = plugin.source;
   if (src === 'builtin') return 'builtin';
   if (src === 'local') return 'local';
   if (src === 'flag') return 'flag';
   // Marketplace-sourced plugins are treated as 'user' by default
+  // マーケットプレイス由来のプラグインは既定で user として扱う。
   return 'user';
 }
 
 // ---------------------------------------------------------------------------
 // Detail view helpers
 // ---------------------------------------------------------------------------
+// 詳細画面用の補助関数
 
 /** Actions available in the plugin detail view. */
+// プラグインの詳細画面で使える操作。
 export type PluginDetailAction =
   | 'toggle'
   | 'uninstall'
@@ -70,6 +80,7 @@ export interface PluginDetailField {
 /**
  * Build the list of detail fields for a plugin.
  */
+// プラグインの詳細画面に表示するフィールドの一覧を作る。
 export function buildPluginDetailFields(
   plugin: LoadedPlugin,
   isEnabledOverride?: boolean,
@@ -80,6 +91,7 @@ export function buildPluginDetailFields(
   const isEnabled = isEnabledOverride ?? plugin.enabled !== false;
 
   // A read-only field has no action, so it cannot trigger a mutation.
+  // 読み取り専用のフィールドには操作を割り当てないため、状態を書き換えられない。
   const statusText = isEnabled ? '✓ Enabled' : '○ Disabled';
   fields.push(
     canToggle
@@ -92,6 +104,7 @@ export function buildPluginDetailFields(
   );
 
   // Info fields
+  // 情報を表示するフィールド
   if (plugin.manifest.version) {
     fields.push({
       kind: 'info',
@@ -134,8 +147,11 @@ export function buildPluginDetailFields(
 
   // Components: detailed display is handled by PluginComponentsDisplay.
   // See ManagePlugins.tsx plugin-details view for integration.
+  // コンポーネントの詳細は PluginComponentsDisplay が表示する。
+  // 組み込み方は ManagePlugins.tsx の plugin-details 画面を参照。
 
   // Actions
+  // 操作
   if (plugin.manifest.homepage) {
     fields.push({
       kind: 'action',
@@ -155,6 +171,7 @@ export function buildPluginDetailFields(
   }
 
   // Built-in and flag-loaded plugins are not removable installations.
+  // 組み込みのプラグインやフラグで読み込んだプラグインは、アンインストールの対象ではない。
   if (!plugin.isBuiltin && plugin.source !== 'flag') {
     fields.push({
       kind: 'action',

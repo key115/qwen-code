@@ -8,6 +8,7 @@
 /**
  * Parse plugin subcommand arguments into structured commands.
  */
+// プラグインのサブコマンド引数を解析し、構造化されたコマンドに変換する。
 export type ParsedCommand =
   | { type: 'menu' }
   | { type: 'help' }
@@ -45,12 +46,14 @@ export function parsePluginArgs(args?: string): ParsedCommand {
       }
 
       // Check if it's in format plugin@marketplace
+      // plugin@marketplace の形式か調べる。
       if (target.includes('@')) {
         const [plugin, marketplace] = target.split('@');
         return { type: 'install', plugin, marketplace };
       }
 
       // Check if the target looks like a marketplace (URL or path)
+      // 対象がマーケットプレイスを表す URL またはパスに見えるか調べる。
       const isMarketplace =
         target.startsWith('http://') ||
         target.startsWith('https://') ||
@@ -63,6 +66,7 @@ export function parsePluginArgs(args?: string): ParsedCommand {
       }
 
       // Otherwise treat it as a plugin name
+      // いずれにも該当しなければプラグイン名として扱う。
       return { type: 'install', plugin: target };
     }
 
@@ -100,12 +104,14 @@ export function parsePluginArgs(args?: string): ParsedCommand {
           return { type: 'marketplace', action: 'list' };
         default:
           // No action specified, show marketplace menu
+          // 操作が指定されていなければマーケットプレイスのメニューを表示する。
           return { type: 'marketplace' };
       }
     }
 
     default:
       // Unknown command, show menu
+      // 未知のコマンドならメニューを表示する。
       return { type: 'menu' };
   }
 }

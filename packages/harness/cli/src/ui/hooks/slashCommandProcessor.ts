@@ -105,9 +105,12 @@ interface SlashCommandProcessorActions {
  * gates have no internal timeout, so this is the backstop that keeps a hung gate
  * from looking like a frozen TUI.
  */
+// 起動中に入力したスラッシュコマンドがカタログを待つ時間の上限。
+// スキル探索自体に期限はなく、StartupRuntime のゲートにもタイムアウトがないため、ゲートが応答しないときに TUI が固まったように見え続けるのを防ぐ。
 const COMMAND_CATALOG_WAIT_TIMEOUT_MS = 10_000;
 
 /** How a slash command invocation ended, as recorded in the session event log. */
+// セッションのイベントログに記録するスラッシュコマンドの終了結果。
 type SlashCommandTerminalStatus = 'success' | 'error' | 'cancelled';
 
 interface CatalogSettledSignal {
@@ -126,6 +129,7 @@ function createCatalogSettledSignal(): CatalogSettledSignal {
 /**
  * Hook to define and process slash commands (e.g., /help, /clear).
  */
+// /help や /clear などのスラッシュコマンドを定義して処理するフック。
 export const useSlashCommandProcessor = (
   config: Config | null,
   settings: LoadedSettings,
@@ -145,6 +149,7 @@ export const useSlashCommandProcessor = (
   setCustomDialog: (dialog: React.ReactNode | null) => boolean | void,
   setFullScreenDialog: (dialog: React.ReactNode | null) => void,
   // Conversation history access from the local session owner
+  // ローカルセッションを管理する側を通じて会話履歴にアクセスする。
   getMessages?: () => readonly Message[],
   setMessages?: (updater: (prev: Message[]) => Message[]) => void,
   clearAssemblerCache?: () => void,
@@ -173,6 +178,10 @@ export const useSlashCommandProcessor = (
   // survives loader-effect re-arms: opening the `commands` gate also triggers a
   // reload (config.ts markReady + emitSkillChange), so the arming that passes
   // the gate is routinely aborted before it installs anything.
+  // commands と直近の読み込みエラーを ref に保持し、使えるカタログが届いたことを一度だけ通知する。
+  // 起動完了前にコマンドが入力されると handleSlashCommand はカタログを待つが、待機後も useCallback が取り込んだ commands は古いままなので、これらの ref から最新値を読む。
+  // 通知は一度だけ作り、読み込みエフェクトの再実行をまたいで維持する。
+  // commands ゲートを開くこと自体が config.ts の markReady と emitSkillChange を介して再読み込みを起こし、ゲートを通過した実行がカタログを設定する前に中止されることがよくあるため。
   const commandsRef = useRef<readonly SlashCommand[] | undefined>(undefined);
   const commandLoadErrorRef = useRef<string | null>(null);
   const catalogSettledRef = useRef<CatalogSettledSignal>(
@@ -199,6 +208,8 @@ export const useSlashCommandProcessor = (
     );
     // The logger's initialize is async, but we can create the instance
     // synchronously. Commands that use it will await its initialization.
+    // ロガーの初期化は非同期だが、インスタンスは同期的に作成できる。
+    // ロガーを使うコマンドが初期化完了を待つ。
     return l;
   }, [config]);
 
@@ -219,6 +230,7 @@ export const useSlashCommandProcessor = (
   const addMessage = useCallback(
     (message: FeedbackMessage) => {
       // Convert FeedbackMessage to HistoryItemWithoutId
+      // FeedbackMessage を HistoryItemWithoutId に変換する。
       let historyItemContent: HistoryItemWithoutId;
       if (message.type === MessageType.ABOUT) {
         historyItemContent = {
@@ -348,6 +360,7 @@ export const useSlashCommandProcessor = (
           sessionShellAllowlist,
         },
         // Conversation history from the local session owner (for slash commands)
+        // スラッシュコマンドで使う、ローカルセッションを管理する側の会話履歴。
         messages: getMessages?.(),
         setMessages,
         recordMessage,
@@ -407,6 +420,10 @@ export const useSlashCommandProcessor = (
     // Do not also subscribe to 'commands': emitSkillChange() emits both
     // 'skills' and 'commands' (config.ts), so that would rebuild twice per
     // skill change.
+    // イベント経由の再読み込みの入口は onChange だけ。
+    // 毎回 CommandService.create でカタログ全体を作り直すため、ランタイムが行う末尾 175 ミリ秒、最長 700 ミリ秒のデバウンスが重要になる。
+    // ユーザーが呼んだ context.ui.reloadCommands() はこの遅延を通さず即時実行する。
+    // config.ts の emitSkillChange() は skills と commands の両方を通知するので、commands も購読するとスキル変更1回で二度再構築してしまう。
     const unregisterChangeListeners = [
       startupRuntime.onChange('mcp', reloadCommands),
       startupRuntime.onChange('extensions', reloadCommands),
@@ -417,6 +434,8 @@ export const useSlashCommandProcessor = (
     // The raw event sources feed the debounced channel rather than reloading
     // directly, so bursts coalesce. Nothing else emits 'extensions', so this
     // bridge is what makes that channel live.
+    // 元のイベントは直接再読み込みを行わず、短時間の連続した通知をまとめるチャネルに渡す。
+    // ほかに extensions を通知する箇所はないので、この橋渡しでそのチャネルが機能する。
     const mcpStatusListener = () => {
       startupRuntime.emitChange('mcp');
     };
@@ -426,15 +445,19 @@ export const useSlashCommandProcessor = (
 
     // Listen for MCP server status changes (e.g. connection, discovery completion)
     // to reload slash commands (since they may include MCP prompts).
+    // 接続や探索完了など MCP サーバーの状態変化を監視してスラッシュコマンドを再読み込みする。
+    // コマンドに MCP のプロンプトが含まれる場合があるため。
     coreEvents.on(CoreEvent.McpClientUpdate, mcpStatusListener);
 
     // TODO: Ideally this would happen more directly inside the ExtensionLoader,
     // but the CommandService today is not conducive to that since it isn't a
     // long lived service but instead gets fully re-created based on reload
     // events within this hook.
+    // 本来は ExtensionLoader の内部でもっと直接扱いたいが、現状の CommandService は常駐せず、このフック内の再読み込みイベントごとに作り直すため、その形には向かない。
     const extensionEventListener = (_event: unknown) => {
       // We only care once at least one extension has completed
       // starting/stopping
+      // 少なくとも1つの拡張機能の開始または停止が完了した時点で処理する。
       startupRuntime.emitChange('extensions');
     };
     coreEvents.on('extensionsStarting', extensionEventListener);
@@ -457,6 +480,9 @@ export const useSlashCommandProcessor = (
   // emitSkillChange() call sites, but the runtime channel is debounced —
   // which matters because three of those call sites fire during startup, one
   // of them immediately after the 'commands' gate opens.
+  // スキルの変更は config.onSkillChange ではなく、上の onChange('skills') の購読で扱う。
+  // どちらも同じ emitSkillChange() から通知されるが、ランタイムのチャネルにはデバウンスがある。
+  // 起動時に3か所から通知され、そのうち1つは commands ゲートが開いた直後なので、まとめる効果がある。
 
   useEffect(() => {
     if (!config) {
@@ -484,6 +510,9 @@ export const useSlashCommandProcessor = (
     // terminal state. Never on an abort: an abort always means another arming
     // is on its way, and releasing there would hand the waiter no catalog at
     // all — the exact false "Unknown skill" this wait exists to prevent.
+    // 今回の読み込みが終端状態に達したときだけ handleSlashCommand の待機を解除する。
+    // 中止された場合は次の実行が控えているので解除しない。
+    // そこで解除するとカタログがないまま渡され、この待機が防ごうとしている「未知のスキル」という誤表示が再発する。
     const settleCatalog = () => {
       if (!controller.signal.aborted) {
         catalogSettledRef.current.resolve();
@@ -549,6 +578,8 @@ export const useSlashCommandProcessor = (
         } catch (fallbackErr) {
           // Terminal give-up: the load settled with no catalog at all. Release
           // waiters so they report the load error instead of timing out.
+          // カタログのないまま読み込みが終了し、これ以上待てない。
+          // 待機中の処理を解放し、タイムアウトではなく読み込みエラーを報告させる。
           settleCatalog();
           runLogger.warn('Failed to load fallback slash commands:', fallbackErr);
         }
@@ -579,6 +610,8 @@ export const useSlashCommandProcessor = (
       // Existing root paths remain candidates until the command catalog is
       // available, because a registered command must win over a same-named
       // filesystem entry.
+      // 階層の深いパスとソースコードのコメントは明らかに通常の文字列。
+      // ルート直下の実在するパスは、同名のファイル項目より登録済みのコマンドを優先する必要があるため、カタログを取得するまで候補に残す。
       if (
         !isCommandStyleUserPromptText(trimmed, {
           commandCatalogReady: false,
@@ -589,6 +622,8 @@ export const useSlashCommandProcessor = (
       const commandInvocationId = randomUUID();
       // Only images whose [Image #N] placeholder survives in the command text
       // are forwarded to the command (e.g. /feedback attaches them).
+      // コマンド文字列に [Image #N] のプレースホルダーが残っている画像だけを渡す。
+      // たとえば /feedback はそれらを添付する。
       const invocationImages = pastedContents
         ? Object.fromEntries(
             Object.entries(filterOrphanedImages(pastedContents, trimmed)).filter(
@@ -607,6 +642,10 @@ export const useSlashCommandProcessor = (
       // catalog instead and then run the command the user already typed — the
       // headless path waits the same way (nonInteractiveCliCommands.ts).
       // Everything below this block may assume `activeCommands` is defined.
+      // コマンドカタログはスキル探索を待つ起動時の commands ゲートの後ろにあるため、バナー直後に入力されたコマンドが先に届くことがある。
+      // ここで false を返すと有効な組み込みコマンド model まで未知のスキルと報告されるので、カタログを待ち、ユーザーがすでに入力したコマンドを実行する。
+      // ヘッドレス側も nonInteractiveCliCommands.ts で同じように待つ。
+      // このブロック以降は activeCommands が定義済みとみなせる。
       let activeCommands = commands ?? commandsRef.current;
       if (activeCommands === undefined) {
         if (!config) {
@@ -615,6 +654,8 @@ export const useSlashCommandProcessor = (
 
         // Only wait for input that could actually name a command. Plain paths
         // like /etc/hosts reach this handler too and must go to the model.
+        // コマンド名になりうる入力だけを待つ。
+        // /etc/hosts など通常のパスもこのハンドラーに届くため、そのままモデルに渡す必要がある。
         const pendingCommandName = extractPotentialCommandStyleToken(trimmed);
         if (!pendingCommandName) {
           return false;
@@ -627,6 +668,8 @@ export const useSlashCommandProcessor = (
         // Unconditional, ignoring skipProcessingLock: Esc only reaches
         // triggerCancellableCallbacks while isProcessing is true, so suppressing
         // it here would make the wait uncancellable.
+        // skipProcessingLock にかかわらず設定する。
+        // Esc が triggerCancellableCallbacks に届くのは isProcessing が true の間だけなので、ここで抑止すると待機を取り消せなくなる。
         setActiveProgressMessage('Loading commands...');
         setIsProcessing(true);
         let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
@@ -707,6 +750,9 @@ export const useSlashCommandProcessor = (
       // are still loading (the command might come from an MCP server).
       // Otherwise, treat it as regular text input (e.g. file paths like
       // /home/user/file.txt) and let it be sent to the model.
+      // 既知のコマンドに一致しなければ、MCP サーバーがまだ読み込み中か調べる。
+      // サーバー由来のコマンドが遅れて届く可能性があるため。
+      // それ以外は /home/user/file.txt のような通常の文字列としてモデルへの送信に任せる。
       if (!commandToExecute) {
         sessionLogger.event({
           level: 'info',
@@ -721,6 +767,9 @@ export const useSlashCommandProcessor = (
             // swallows per-loader failures via Promise.allSettled, so a broken
             // BuiltinCommandLoader looks like "no commands exist" rather than an
             // error. Keeps that case distinguishable from a real typo.
+            // ここで false なら、届いたカタログが空だったことを示す。
+            // CommandService は Promise.allSettled でローダー個別の失敗を吸収するため、BuiltinCommandLoader が壊れていても「コマンドなし」に見える。
+            // この場合を実際の入力ミスと区別する。
             catalog_ready: activeCommands.length > 0,
           },
         });
@@ -909,6 +958,7 @@ export const useSlashCommandProcessor = (
 
             // If a one-time list is provided for a "Proceed" action, temporarily
             // augment the session allowlist for this single execution.
+            // 実行を続ける操作に1回限りのリストが渡された場合は、その実行だけセッションの許可リストを一時的に拡張する。
             if (oneTimeShellAllowlist && oneTimeShellAllowlist.size > 0) {
               fullCommandContext.session = {
                 ...fullCommandContext.session,
@@ -1013,6 +1063,7 @@ export const useSlashCommandProcessor = (
                     }
                     case 'hookConfig':
                       // hookConfig is opened via uiActions from within HooksBrowser
+                      // hookConfig は HooksBrowser から uiActions を通じて開く。
                       return { type: 'handled' };
                     case 'agentConfig': {
                       const props = result.props as Record<string, unknown>;
@@ -1076,6 +1127,10 @@ export const useSlashCommandProcessor = (
                   // The session grant deliberately stays in `sessionShellAllowlist`
                   // rather than being written as a `Bash(...)` rule: approving an
                   // expansion should not also let the model run that command.
+                  // 実際の Shell のチェックで、コマンドを1件ずつ判定する。
+                  // 以前は Expansion という架空のツール名でキュー項目を作ったため、ユーザーのルールに一致できず、常時許可したコマンドの展開でも再確認が発生し、Yolo、DontAsk、Auto も効かなかった。
+                  // モジュールの判定を通すことで、既存のルールで許可されるコマンドには確認を出さずに済む。
+                  // 展開を許可したことがモデル自身のコマンド実行許可に広がらないよう、セッション内の許可は Bash(...) のルールには書かず sessionShellAllowlist に保つ。
                   const permission = config?.permission;
                   if (!permission) {
                     terminalStatus = 'cancelled';
@@ -1096,6 +1151,8 @@ export const useSlashCommandProcessor = (
                     const callId = `expansion-${randomUUID()}`;
                     // The display and the prompt are matched by this id, which is
                     // how a real tool call ties its card to its queue entry.
+                    // 表示と確認要求をこの ID で一致させる。
+                    // 実際のツール呼び出しでも同じようにカードとキュー項目を結び付ける。
                     setPendingItem({
                       type: 'tool_group',
                       tools: [
@@ -1152,6 +1209,8 @@ export const useSlashCommandProcessor = (
                   // Remembered for this session so a repeated expansion of the same
                   // command is not asked again, without widening the grant to the
                   // model's own Bash calls.
+                  // 同じコマンドの展開を再確認せずに済むよう、このセッション内で記憶する。
+                  // モデル自身の Bash 呼び出しまで許可は広げない。
                   setSessionShellAllowlist(
                     (prev) => new Set([...prev, ...approvedCommands]),
                   );
@@ -1159,9 +1218,10 @@ export const useSlashCommandProcessor = (
                   return await handleSlashCommand(
                     result.originalInvocation.raw,
                     // Pass the approved commands as a one-time grant for this execution.
+                    // 承認されたコマンドを今回の実行限りの許可として渡す。
                     new Set(approvedCommands),
                     undefined,
-                    false, // Do not add to history again
+                    false, // Do not add to history again（履歴には再度追加しない。）
                     false,
                     undefined,
                   );
@@ -1310,6 +1370,7 @@ export const useSlashCommandProcessor = (
         cb();
       } catch {
         // Ignore errors from individual callbacks
+        // 各コールバックで起きるエラーは無視する。
       }
     }
     cancellableCallbacksRef.current.clear();

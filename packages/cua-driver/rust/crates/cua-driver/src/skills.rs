@@ -59,6 +59,61 @@
 //! exists (i.e. the agent itself is installed). Never clobbers an
 //! existing `<agent_skills>/cua-driver` link — preserves dev users'
 //! hand-rolled symlinks.
+//!
+//! qwen-cua-driver の skills コマンドで、エージェント用スキルパックの
+//! インストール、更新、削除、状態確認、配置先の表示を行う。
+//!
+//! バイナリを試すためだけにインストールスクリプトを実行する人もいるので、
+//! インストーラーは ~/.claude/skills/ などユーザーのスキルディレクトリを変更しない。
+//! このコマンドは、スキルが必要なときに明示的に実行する。
+//! 対応する GitHub リリースからバージョン付きのパックを取得し、検出した
+//! エージェントごとのスキルディレクトリにシンボリックリンクを作成する。
+//!
+//! ## サブコマンド
+//!
+//! - install はパックを取得して配置し、シンボリックリンクを作る。
+//!   冪等なので、同じ状態で再実行しても何も変わらない。
+//! - update は install --force と同じ。
+//!   ローカルにコピーがあってもパックを取り直し、内容を更新する。
+//! - uninstall は各エージェントのシンボリックリンクを削除する。
+//!   --all を指定すると、ホームディレクトリの skills/cua-driver/ に
+//!   あるローカルコピーと、存在すれば改名前の cua-driver-rs/ のコピーも削除する。
+//! - status はローカルのインストール状態と各エージェントのリンク状態を表示する。
+//! - path はホームディレクトリ配下のローカルコピー、skills/cua-driver のパスを表示する。
+//!
+//! 既定では、Windows、macOS、Linux の詳しい解説を収録した Markdown
+//! ファイルのうち、使用中の OS に対応するものだけを配置する。
+//! --all-platforms を指定すると3ファイルとも残す。
+//! 1台のマシンから複数の OS のユーザーを支援する場合に使える。
+//!
+//! ## 取得元
+//!
+//! 既定では、バイナリ自身のバージョンに対応する、Qwen の安定版またはナイトリー版の GitHub
+//! リリースタグから、スキルアーカイブ `cua-driver-rs-v<v>-skills.tar.gz` を取得する。
+//! スキルの内容がバイナリのリリースに固定され、ドキュメントを
+//! 読み込んだエージェントはどの例も接続先のデーモンと一致する前提で使える。
+//!
+//! --from main は main ブランチの Skills/cua-driver/ ディレクトリから最新版を取得する。
+//! ファイルごとに1回の HTTP リクエストを行う。
+//! 開発中の最新版を検証するための指定で、既定では使わない。
+//!
+//! ## エージェントの検出
+//!
+//! 上流の Swift 版 Cua Driver インストーラーと同じエージェントディレクトリを検出する。
+//!
+//! - OpenCode は macOS と Linux では ~/.config/opencode/skills/、
+//!   Windows では APPDATA 配下の opencode のスキルディレクトリを使う。
+//! - Antigravity CLI（agy）と Antigravity IDE は ~/.gemini/skills/ を共有する。
+//!   2026年5月の移行前に Google Gemini CLI が使っていたディレクトリと
+//!   同じなので、既存のインストールをそのまま引き継げる。
+//! - Hermes（NousResearch/hermes-agent）は起動時に ~/.hermes/skills/ からユーザーのスキルを読み込む。
+//!   リポジトリに同梱され、バージョン管理されている読み取り専用の hermes-agent/skills/ とは別の場所。
+//!   Hermes 自身の computer-use スキルがラッパーの操作名を説明し、
+//!   qwen-cua-driver のパックが各 OS の詳しい解説を提供する。
+//!
+//! エージェントの親スキルディレクトリがすでに存在する場合、
+//! つまりそのエージェントがインストールされている場合にだけ処理する。
+//! 開発者が自分で用意したリンクを保つため、エージェント側にある既存の cua-driver リンクを上書きしない。
 
 use anyhow::{anyhow, bail, Context, Result};
 use std::fs;
@@ -72,6 +127,12 @@ const NIGHTLY_RELEASE_TAG_PREFIX: &str = "nightly-cua-driver-rs-v";
 /// uninstall we sweep this name out of every agent skills dir and the
 /// local stage so a user who had the old skill installed ends up with
 /// exactly one pack, named consistently with the rest of the binary.
+///
+/// 改名前のパック名。
+/// Rust 移植版が packages/cua-driver-rs/ にあった頃は cua-driver-rs としてインストールしていた。
+/// インストールまたはアンインストール時には、各エージェントの
+/// スキルディレクトリとローカルの配置先からこの名前を取り除く。
+/// 旧版を使っていたユーザーにも、現在のバイナリと同じ命名のパックが一つだけ残るようにする。
 const LEGACY_SKILL_PACK_NAME: &str = "cua-driver-rs";
 const SKILL_FILES: &[&str] = &[
     "README.md",
@@ -94,6 +155,14 @@ const SKILL_FILES: &[&str] = &[
 /// Override with `qwen-cua-driver skills install --all-platforms` to keep
 /// the full set (useful when assisting users across OSes from one
 /// machine).
+///
+/// ホスト OS に応じて、ローカルの配置先に含めない OS 固有ドキュメントを返す。
+/// 配布アーカイブには3種類すべてを含むが、たとえば Windows で使うだけなら LINUX.md と MACOS.md は不要。
+/// SKILL.md は該当する OS の文書をファイル名で参照するため、LLM は
+/// 使わない2ファイルに紛れることなく、対象 OS に絞った詳しい解説を読める。
+///
+/// skills install に --all-platforms を付けると、どの OS の解説も残せる。
+/// 1台のマシンで異なる OS のユーザーを支援するときに使える。
 fn excluded_platform_docs(all_platforms: bool) -> &'static [&'static str] {
     if all_platforms {
         return &[];
@@ -117,6 +186,8 @@ fn excluded_platform_docs(all_platforms: bool) -> &'static [&'static str] {
 }
 
 /// True when the basename matches one of the excluded platform docs.
+///
+/// ファイル名が除外対象の OS 別ドキュメントのいずれかに一致すれば true。
 fn is_excluded_platform_doc(basename: &str, all_platforms: bool) -> bool {
     let excluded = excluded_platform_docs(all_platforms);
     excluded.iter().any(|f| basename.eq_ignore_ascii_case(f))
@@ -124,9 +195,15 @@ fn is_excluded_platform_doc(basename: &str, all_platforms: bool) -> bool {
 
 /// Legacy subdir name. `sweep_legacy_skill_pack` removes any skill-pack
 /// artifacts that landed here before the rename.
+///
+/// 旧サブディレクトリ名。
+/// 改名前にここへ配置したスキルパックのファイルは sweep_legacy_skill_pack が取り除く。
 const LEGACY_HOME_SUBDIRECTORY: &str = ".cua-driver-rs";
 
 /// Local install path for the skill pack: `<HomeDir>/skills/cua-driver`.
+///
+/// スキルパックのローカル配置先。
+/// ホームディレクトリの下の skills/cua-driver。
 fn local_skill_dir() -> Result<PathBuf> {
     let home = home_dir()?;
     Ok(home.join("skills").join(SKILL_PACK_NAME))
@@ -134,6 +211,9 @@ fn local_skill_dir() -> Result<PathBuf> {
 
 /// `<HomeDir>` resolved from the same env override `serve.rs` uses,
 /// falling back to platform conventions.
+///
+/// ホームディレクトリの決定には serve.rs と同じ環境変数による上書きを
+/// 使い、指定がなければ各プラットフォームの慣例に従う。
 fn home_dir() -> Result<PathBuf> {
     if let Ok(h) = std::env::var("CUA_DRIVER_RS_HOME") {
         return Ok(PathBuf::from(h));
@@ -154,6 +234,10 @@ fn home_dir() -> Result<PathBuf> {
 /// The pre-rename home (`~/.cua-driver-rs/`) if it exists on disk.
 /// `None` when CUA_DRIVER_RS_HOME is set (the env var overrides both
 /// the new and legacy defaults — caller is on their own).
+///
+/// ディスクに存在すれば改名前のホームディレクトリ ~/.cua-driver-rs/ を返す。
+/// CUA_DRIVER_RS_HOME が設定されている場合は None。
+/// その環境変数が新旧両方の既定値に優先するため、配置先の管理は呼び出し側に委ねる。
 fn legacy_home_dir() -> Option<PathBuf> {
     if std::env::var("CUA_DRIVER_RS_HOME").is_ok() || crate::bundle::is_local_installation() {
         return None;
@@ -174,12 +258,17 @@ fn legacy_home_dir() -> Option<PathBuf> {
 struct Agent {
     label: &'static str,
     /// User-relative parent skills dir, expanded at runtime per OS.
+    ///
+    /// ユーザーディレクトリを基準とするスキルの親ディレクトリ。
+    /// 実行時に OS に合わせて展開する。
     parent: AgentParent,
 }
 
 #[derive(Debug, Clone, Copy)]
 enum AgentParent {
     /// `<HOME or USERPROFILE>/<segment>`.
+    ///
+    /// HOME または USERPROFILE の下に指定されたパス部分をつなぐ。
     Home(&'static str),
     /// `<APPDATA>/<segment>` (Windows roaming app config).
     ///
@@ -189,6 +278,15 @@ enum AgentParent {
     /// enum variant itself sits in cross-platform code so rustc's
     /// post-cfg-strip dead-code pass flags it on macOS/Linux even though
     /// the Windows build uses it.
+    ///
+    /// Windows のローミング設定では、APPDATA の下に指定されたパス部分をつなぐ。
+    ///
+    /// allow(dead_code) を付ける理由。
+    /// このバリアントは Windows 用の AGENTS の項目でだけ
+    /// 生成し、parent_path の Windows 用の分岐でだけ照合する。
+    /// Windows の OpenCode が APPDATA から設定を読むため。
+    /// 列挙型のバリアント自体はプラットフォーム共通のコードにあるので、Windows ビルドでは
+    /// 使われていても、条件付きコンパイル後の rustc の検査では macOS と Linux で未使用と判定される。
     #[allow(dead_code)]
     AppData(&'static str),
 }
@@ -223,6 +321,9 @@ const AGENTS: &[Agent] = &[
     // Antigravity CLI + Antigravity IDE share the `.gemini/skills/` dir
     // (the same path Gemini CLI used pre-May-2026). Registering the
     // single shared path means both surfaces pick up the same symlink.
+    // Antigravity CLI と Antigravity IDE は .gemini/skills/ を共有する。
+    // 2026年5月より前の Gemini CLI と同じパス。
+    // この共有パスを一度登録すると、どちらも同じシンボリックリンクを読み込める。
     Agent {
         label: "Antigravity",
         parent: AgentParent::Home(".gemini/skills"),
@@ -235,6 +336,11 @@ const AGENTS: &[Agent] = &[
     // qwen-cua-driver pack symlinked here adds the platform-specific deep
     // dives (MACOS.md / WINDOWS.md / LINUX.md / RECORDING.md /
     // BROWSER.md) that Hermes deliberately doesn't clone.
+    // Hermes（NousResearch/hermes-agent）は起動時に ~/.hermes/skills/ からユーザーのスキルを読み込む。
+    // スラッシュコマンドの /skills install と CLI の hermes skills install の書き込み先も同じ。
+    // Hermes に同梱された skills/computer-use/SKILL.md が computer_use の操作名を
+    // 説明し、ここにリンクする qwen-cua-driver のパックは、Hermes があえて複製し
+    // ていない MACOS.md、WINDOWS.md、LINUX.md、RECORDING.md、BROWSER.md の詳しい解説を補う。
     Agent {
         label: "Hermes",
         parent: AgentParent::Home(".hermes/skills"),
@@ -267,6 +373,7 @@ impl Agent {
 }
 
 // ── Public dispatcher ─────────────────────────────────────────────────────
+// 公開サブコマンドの振り分け。
 
 pub fn run(subcommand: &str, flags: &[String]) {
     let result = match subcommand {
@@ -287,6 +394,9 @@ pub fn run(subcommand: &str, flags: &[String]) {
             // `anyhow::Error`'s default Display only prints the outermost
             // context. Use alternate Display so failures include the source
             // URL and the underlying HTTP, extraction, or filesystem error.
+            // anyhow::Error の通常の Display は一番外側の文脈しか表示しない。
+            // 失敗時に取得元 URL と、原因となった HTTP、展開、ファイルシステムの
+            // エラーも示すため、詳細を出力する形式の Display を使う。
             eprintln!("qwen-cua-driver skills {subcommand}: {e:#}");
             std::process::exit(1);
         }
@@ -294,6 +404,7 @@ pub fn run(subcommand: &str, flags: &[String]) {
 }
 
 // ── install / update ──────────────────────────────────────────────────────
+// インストールと更新。
 
 fn install(flags: &[String], force: bool) -> Result<()> {
     let from_main = flags.iter().any(|f| f == "--from=main")
@@ -306,12 +417,17 @@ fn install(flags: &[String], force: bool) -> Result<()> {
     // `--all-platforms` opts INTO keeping LINUX.md / MACOS.md / WINDOWS.md
     // for every host. Default is host-only — only the matching platform's
     // doc is kept, the other two are skipped during fetch.
+    // --all-platforms は、どのホストでも LINUX.md、MACOS.md、WINDOWS.md のすべてを残すための明示的な指定。
+    // 既定ではホストに対応した文書だけを残し、残り二つは取得時に省く。
     let all_platforms = flags.iter().any(|f| f == "--all-platforms");
 
     // Sweep the legacy `cua-driver-rs`-named pack out FIRST so the
     // post-install state has exactly one skill pack at the new name.
     // Done before fetch so a fresh install on a previously-installed
     // machine doesn't leave orphan links pointing at a stale local dir.
+    // インストール後に新しい名前のパックが一つだけ存在するよう、まず旧名 cua-driver-rs のパックを取り除く。
+    // 取得より先に行うのは、旧版を使っていたマシンへ改めてインストールしたとき、
+    // 古いローカルディレクトリへのリンクが取り残されないようにするため。
     sweep_legacy_skill_pack();
 
     let local = local_skill_dir()?;
@@ -361,8 +477,29 @@ fn install(flags: &[String], force: bool) -> Result<()> {
 ///
 /// Silent on failure — this is a UX nicety, not a correctness boundary.
 /// The new pack still installs even if a stale junction can't be cleaned.
+///
+/// 改名前のスキルパックを可能な範囲で削除する。
+/// 調べる旧配置先は次の3か所。
+/// 1. 新しいホームディレクトリにある旧パック名の配置先。
+/// 2. 以前のホームディレクトリにある新パック名の配置先。
+/// 3. 以前のホームディレクトリにある旧パック名の配置先。
+///
+/// 各エージェントのスキルディレクトリにある cua-driver-rs
+/// という名前のシンボリックリンクとジャンクションも対象とする。
+///
+/// 続いて、隠しディレクトリが残らないよう、旧ホーム内の
+/// skills ディレクトリと旧ホーム自体も空なら削除を試みる。
+/// 実際に空になった場合だけが対象で、packages/ が並んで残っている旧インストールを削除することはない。
+///
+/// install と update の開始時に実行する。
+/// どの旧配置を使っていたユーザーも、事前に skills uninstall を実行せずに新しい配置へ移行できる。
+///
+/// 削除に失敗してもエラーを表示しない。
+/// 使い勝手のための処理であり、新しいパックを正しくインストールするための必須条件ではない。
+/// 古いジャンクションを片付けられなくても、新しいパックはインストールできる。
 fn sweep_legacy_skill_pack() {
     // (1) Old pack NAME under new home dir.
+    // 1番目は、新しいホームディレクトリ内の旧パック名。
     if let Ok(home) = home_dir() {
         let legacy_local = home.join("skills").join(LEGACY_SKILL_PACK_NAME);
         if legacy_local.exists() {
@@ -381,6 +518,8 @@ fn sweep_legacy_skill_pack() {
     }
     // (2) + (3) Any pack name under the pre-rename home dir, then try
     // to remove the empty skills/ + home/ dirs themselves.
+    // 2番目と3番目は、改名前のホームディレクトリ内の新旧どちらのパック名も対象とする。
+    // その後、空になった skills ディレクトリとホーム自体の削除を試みる。
     if let Some(legacy_home) = legacy_home_dir() {
         let legacy_skills_dir = legacy_home.join("skills");
         for name in [SKILL_PACK_NAME, LEGACY_SKILL_PACK_NAME] {
@@ -400,10 +539,14 @@ fn sweep_legacy_skill_pack() {
         // errors here, and intentional: a legacy install that still has
         // packages/ alongside the (now-emptied) skills/ keeps its
         // dot-folder.
+        // remove_dir は空でないディレクトリの削除を拒むため、ここでのエラーは意図的に無視する。
+        // 旧インストールの skills/ が空になっても、その
+        // 隣に packages/ が残っていれば、隠しディレクトリを保持する。
         let _ = fs::remove_dir(&legacy_skills_dir);
         let _ = fs::remove_dir(&legacy_home);
     }
     // Agent links named `<parent>/cua-driver-rs`.
+    // 親ディレクトリの下で cua-driver-rs という名前のエージェント用リンク。
     for agent in AGENTS {
         let parent = match agent.parent_path() {
             Ok(p) => p,
@@ -415,6 +558,7 @@ fn sweep_legacy_skill_pack() {
         }
         if !is_symlink_or_junction(&legacy_link) {
             // Real directory — don't clobber user-managed content.
+            // 実体のあるディレクトリはユーザーの管理下にあるため、その内容に手を加えない。
             continue;
         }
         if let Err(e) = remove_link(&legacy_link) {
@@ -435,6 +579,9 @@ fn sweep_legacy_skill_pack() {
 
 /// Returns `Ok(true)` when a new link was created, `Ok(false)` when
 /// skipped (parent dir missing, link already there, etc.).
+///
+/// 新しいリンクを作成したら Ok(true) を返す。
+/// 親ディレクトリがない、すでにリンクがあるなどの理由で省略した場合は Ok(false) を返す。
 fn link_agent(agent: Agent, local_skill_dir: &Path) -> Result<bool> {
     let parent = agent.parent_path()?;
     if !parent.exists() {
@@ -451,6 +598,16 @@ fn link_agent(agent: Agent, local_skill_dir: &Path) -> Result<bool> {
     // dangling link even though `symlink_metadata` succeeds — that's
     // the signature of case 3. We then check `is_symlink_or_junction`
     // before deleting, so we never touch a real user directory.
+    // link の状態を次の4通りに分ける。
+    // 1. 何も存在しなければ作成する。
+    // 2. 存在してリンク先を解決できれば、リンク済みとして処理を省略する。
+    // 3. リンクまたはジャンクションはあるがリンク先が消えていれば、取り除いて作り直す。
+    // 4. リンクでない実際のディレクトリがあれば、ユーザーが管理しているのでそのままにする。
+    //
+    // Path::exists() はシンボリックリンクをたどるので、リンク先が
+    // 消えていると symlink_metadata が成功しても false を返す。
+    // これが3番目の状態の判断材料になる。
+    // 削除前には is_symlink_or_junction も確認し、ユーザーが所有する実際のディレクトリに手を加えない。
     let has_metadata = link.symlink_metadata().is_ok();
     let resolves = link.exists();
     if has_metadata && resolves {
@@ -465,6 +622,9 @@ fn link_agent(agent: Agent, local_skill_dir: &Path) -> Result<bool> {
         // Dangling link/junction — target was removed (typical after
         // sweep_legacy_skill_pack cleaned a pre-rename pack out from
         // under it). Remove + recreate pointing at the new target.
+        // リンクまたはジャンクションの参照先が削除されている。
+        // sweep_legacy_skill_pack が改名前のパックを片付けた後によく起こる。
+        // 参照先が新しい場所になるよう取り除いて作り直す。
         if let Err(e) = remove_link(&link) {
             eprintln!(
                 "  warning: could not remove stale {} link at {}: {e}",
@@ -496,6 +656,9 @@ fn make_dir_symlink(target: &Path, link: &Path) -> Result<()> {
     // unlike `std::os::windows::fs::symlink_dir`. Shell out to cmd's
     // `mklink /J` — the canonical way to create a junction from a
     // standard user token.
+    // NTFS のディレクトリジャンクションは、std::os::windows::fs::symlink_dir と
+    // 違い、管理者権限や開発者モードを必要としない。
+    // 標準ユーザーのトークンでジャンクションを作る標準的な方法として、cmd の mklink /J を呼び出す。
     let status = std::process::Command::new("cmd")
         .args(["/c", "mklink", "/J"])
         .arg(link)
@@ -515,12 +678,14 @@ fn make_dir_symlink(target: &Path, link: &Path) -> Result<()> {
 }
 
 // ── fetch ──────────────────────────────────────────────────────────────────
+// パックの取得。
 
 fn fetch_into(dest: &Path, from_main: bool, all_platforms: bool) -> Result<()> {
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)?;
     }
     // Wipe stale content so an update is a clean replace, not a merge.
+    // 更新時は既存の内容と混ぜずに置き換えるため、古い内容を消しておく。
     if dest.exists() {
         fs::remove_dir_all(dest)?;
     }
@@ -528,6 +693,7 @@ fn fetch_into(dest: &Path, from_main: bool, all_platforms: bool) -> Result<()> {
 
     if from_main {
         // Per-file raw GitHub fetch — used for bleeding-edge dev validation.
+        // 開発中の最新版を検証するため、GitHub から個別に各ファイルの内容を取得する。
         let base = "https://raw.githubusercontent.com/QwenLM/qwen-code/main/packages/cua-driver/rust/Skills/cua-driver";
         for f in SKILL_FILES {
             if is_excluded_platform_doc(f, all_platforms) {
@@ -541,6 +707,7 @@ fn fetch_into(dest: &Path, from_main: bool, all_platforms: bool) -> Result<()> {
     }
 
     // Versioned release asset.
+    // バージョン付きのリリース配布物。
     let version = env!("CARGO_PKG_VERSION");
     let url = skill_release_url(version);
     let bytes = http_get_bytes(&url).with_context(|| format!("GET {url}"))?;
@@ -611,15 +778,26 @@ fn extract_tar_gz(bytes: &[u8], dest: &Path, all_platforms: bool) -> Result<()> 
     // wrapping dir IF it's named `cua-driver` or `cua-driver-rs` — that
     // covers the legacy double-wrap without losing files in the
     // (now-canonical) single-wrap shape.
+    // 配布アーカイブの構成はバージョンによって異なる。
+    // v0.2.18 以前は外側のディレクトリ内に cua-driver-rs があり、
+    // 短期間の v0.2.19 ではそれが cua-driver に変わった。
+    // v0.2.20 以降は継続的デリバリーのワークフローで構成を
+    // 一段浅くし、外側のディレクトリの直下にファイルを置く。
+    //
+    // 最も外側の配置用ディレクトリは常に取り除く。
+    // 2段目が cua-driver または cua-driver-rs というラッパーの場合にだけ、その階層も除く。
+    // 現在の1段構成のファイルを失わず、旧来の2段構成も扱える。
     for entry in archive.entries()? {
         let mut entry = entry?;
         let path = entry.path()?.into_owned();
         let mut components = path.components();
         if components.next().is_none() {
             continue; // empty entry
+                      // 空の項目。
         }
         // Peek the next component; if it's an unambiguous skill-pack
         // wrapper, drop it too.
+        // 次のパス要素を先読みし、スキルパックのラッパーだと明確に分かる場合はそれも除く。
         let mut peek = components.clone();
         if let Some(next) = peek.next() {
             let name = next.as_os_str();
@@ -633,6 +811,8 @@ fn extract_tar_gz(bytes: &[u8], dest: &Path, all_platforms: bool) -> Result<()> 
         }
         // Per-host filter: skip the other platforms' .md files unless
         // the user opted into the full set with --all-platforms.
+        // ホスト OS に応じたフィルター。
+        // --all-platforms で全 OS を明示的に選んだ場合を除き、他の OS の Markdown ファイルを省く。
         if let Some(basename) = stripped.file_name().and_then(|s| s.to_str()) {
             if is_excluded_platform_doc(basename, all_platforms) {
                 continue;
@@ -650,6 +830,7 @@ fn extract_tar_gz(bytes: &[u8], dest: &Path, all_platforms: bool) -> Result<()> 
 use std::io::Read;
 
 // ── uninstall ──────────────────────────────────────────────────────────────
+// アンインストール。
 
 fn uninstall(flags: &[String]) -> Result<()> {
     let remove_local = flags.iter().any(|f| f == "--all");
@@ -657,6 +838,9 @@ fn uninstall(flags: &[String]) -> Result<()> {
     // Try BOTH the current name and the legacy `cua-driver-rs` name so a
     // user who installed under the old name and then `skills uninstall`s
     // ends up clean. Same symlink/junction safety check applies to each.
+    // 現在の名前と旧名 cua-driver-rs の両方を試す。
+    // 旧名でインストールしたユーザーも skills uninstall で片付けられるようにする。
+    // どちらの名前でも、シンボリックリンクまたはジャンクションかどうかを同様に確かめる。
     for name in [SKILL_PACK_NAME, LEGACY_SKILL_PACK_NAME] {
         for agent in AGENTS {
             let parent = match agent.parent_path() {
@@ -667,6 +851,8 @@ fn uninstall(flags: &[String]) -> Result<()> {
             if link.symlink_metadata().is_ok() {
                 // The public skill name is shared with upstream Cua. Remove
                 // only a link that still resolves into this Qwen install.
+                // 公開するスキルの名前は上流の Cua と共通。
+                // この Qwen のインストール先を今も参照しているリンクだけを削除する。
                 if is_symlink_or_junction(&link) {
                     if link_points_to_managed_skill(&link) {
                         remove_link(&link)?;
@@ -692,6 +878,8 @@ fn uninstall(flags: &[String]) -> Result<()> {
     if remove_local {
         // Local stage at the current name + any legacy stage from before
         // the rename. Both are owned by the installer; safe to delete.
+        // 現在の名前のローカル配置先と、改名前から残っている配置先。
+        // どちらもインストーラーが管理するので削除できる。
         if let Ok(home) = home_dir() {
             for name in [SKILL_PACK_NAME, LEGACY_SKILL_PACK_NAME] {
                 let local = home.join("skills").join(name);
@@ -705,6 +893,9 @@ fn uninstall(flags: &[String]) -> Result<()> {
         // might still hold a skill pack from before the
         // `.cua-driver-rs/` → `.cua-driver/` migration. Remove the empty
         // skills/ and home/ dirs only if nothing else lives under them.
+        // 改名前のホーム ~/.cua-driver-rs/ にも、.cua-driver-rs/
+        // から .cua-driver/ への移行前のパックが残っていれば片付ける。
+        // skills ディレクトリとホーム自体は、他に何も残っていない場合にだけ削除する。
         if let Some(legacy_home) = legacy_home_dir() {
             let legacy_skills_dir = legacy_home.join("skills");
             for name in [SKILL_PACK_NAME, LEGACY_SKILL_PACK_NAME] {
@@ -757,6 +948,7 @@ fn link_points_to_any(link: &Path, candidates: &[PathBuf]) -> bool {
 fn is_symlink_or_junction(p: &Path) -> bool {
     if let Ok(md) = p.symlink_metadata() {
         // Both symlinks and junctions have the reparse-point attribute.
+        // シンボリックリンクとジャンクションには、どちらも再解析ポイント属性がある。
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
         return md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0;
@@ -776,6 +968,9 @@ fn remove_link(p: &Path) -> Result<()> {
     // For a junction (which appears as a directory) we use rmdir;
     // for a file symlink std::fs::remove_file would work, but
     // junctions are dir-shaped so std::fs::remove_dir is correct.
+    // ジャンクションはディレクトリとして見えるため、rmdir を使う。
+    // ファイルへのシンボリックリンクなら std::fs::remove_file でも削除できるが、
+    // ディレクトリとして扱うジャンクションには std::fs::remove_dir が適切。
     fs::remove_dir(p).map_err(Into::into)
 }
 
@@ -785,6 +980,7 @@ fn remove_link(p: &Path) -> Result<()> {
 }
 
 // ── status ─────────────────────────────────────────────────────────────────
+// インストール状態の表示。
 
 fn status() -> Result<()> {
     let local = local_skill_dir()?;
@@ -882,6 +1078,8 @@ mod tests {
 
     /// Build a gzipped tarball with the entries given as
     /// `(path, contents)` pairs. Returns the raw `.tar.gz` bytes.
+    ///
+    /// パスと内容の組で指定した項目から gzip 圧縮の tar アーカイブを作り、.tar.gz のバイト列をそのまま返す。
     fn build_tarball(entries: &[(&str, &[u8])]) -> Vec<u8> {
         let mut gz_buf = Vec::new();
         {
@@ -1068,6 +1266,8 @@ mod tests {
         // Post-fix shape: one wrapper dir, files directly under it.
         //   cua-driver-rs-v0.2.20-skills/SKILL.md
         //   cua-driver-rs-v0.2.20-skills/WINDOWS.md
+        // 修正後は外側のディレクトリが一つで、その直下に SKILL.md や WINDOWS.md を置く。
+        // v0.2.20 の例でこの構成を確認する。
         let bytes = build_tarball(&[
             ("cua-driver-rs-v0.2.20-skills/SKILL.md", b"flat-skill"),
             ("cua-driver-rs-v0.2.20-skills/WINDOWS.md", b"flat-win"),
@@ -1080,6 +1280,7 @@ mod tests {
         let w = std::fs::read_to_string(dest.path().join("WINDOWS.md")).unwrap();
         assert_eq!(w, "flat-win");
         // No nested wrapper dir created.
+        // 余分に入れ子になった外側のディレクトリが作られていないことを確認する。
         assert!(!dest.path().join("cua-driver").exists());
         assert!(!dest.path().join("cua-driver-rs").exists());
     }
@@ -1090,6 +1291,10 @@ mod tests {
         //   cua-driver-rs-v0.2.18-skills/cua-driver-rs/SKILL.md
         // Both wrappers must be stripped or the user ends up with a
         // nested cua-driver-rs/ dir (the bug this fixes).
+        // v0.2.18 以前の構成では、バージョン付きのディレクトリ内に
+        // さらに cua-driver-rs があり、その下に SKILL.md がある。
+        // 両方の階層を外さないと、余分な cua-driver-rs ディレクトリが利用側に残る。
+        // ここで修正するのはその問題。
         let bytes = build_tarball(&[
             (
                 "cua-driver-rs-v0.2.18-skills/cua-driver-rs/SKILL.md",
@@ -1116,6 +1321,7 @@ mod tests {
     #[test]
     fn extract_double_wrap_new_name_also_strips() {
         // Interim shape (v0.2.19, briefly): inner dir is `cua-driver/`.
+        // 短期間だけ使われた v0.2.19 の構成では、内側のディレクトリ名は cua-driver。
         let bytes = build_tarball(&[(
             "cua-driver-rs-v0.2.19-skills/cua-driver/SKILL.md",
             b"interim-skill",
@@ -1132,6 +1338,9 @@ mod tests {
         // If a future skill pack adds a real subdir (e.g. `examples/`),
         // it must NOT be stripped — only the unambiguous pack-name
         // wrappers are.
+        // 将来のスキルパックで examples/ のような本来の
+        // サブディレクトリを追加しても、その階層は除いてはならない。
+        // 明らかにパック名のラッパーと分かるものだけを除く。
         let bytes = build_tarball(&[("cua-driver-rs-v0.2.20-skills/examples/click.md", b"sample")]);
         let dest = tempdir().unwrap();
         extract_tar_gz(&bytes, dest.path(), true).unwrap();
@@ -1145,6 +1354,9 @@ mod tests {
         // host only needs one. all_platforms=false means the other two
         // platform docs get skipped during extraction. README + SKILL +
         // platform-agnostic docs are always kept.
+        // スキルパックには3種類の OS の文書を同梱するが、各ホストが必要とするのは対応する1種類だけ。
+        // all_platforms が false のときは、展開時に残り二つを省く。
+        // README、SKILL、プラットフォーム共通の文書は常に残す。
         let bytes = build_tarball(&[
             ("cua-driver-rs-v0.2.20-skills/README.md", b"r"),
             ("cua-driver-rs-v0.2.20-skills/SKILL.md", b"s"),
@@ -1158,6 +1370,7 @@ mod tests {
         let dest = tempdir().unwrap();
         extract_tar_gz(&bytes, dest.path(), /*all_platforms=*/ false).unwrap();
         // README + SKILL + cross-platform docs ALWAYS present.
+        // README、SKILL、プラットフォーム共通の文書は常に含まれる。
         for f in [
             "README.md",
             "SKILL.md",
@@ -1172,6 +1385,8 @@ mod tests {
         }
         // Exactly one platform doc should land — whichever matches this
         // test's compile target. The other two must be absent.
+        // 配置する OS 別文書は、このテストのコンパイル対象に対応する一つだけ。
+        // 他の二つが存在しないことも確認する。
         #[cfg(target_os = "windows")]
         let expected_present = "WINDOWS.md";
         #[cfg(target_os = "linux")]

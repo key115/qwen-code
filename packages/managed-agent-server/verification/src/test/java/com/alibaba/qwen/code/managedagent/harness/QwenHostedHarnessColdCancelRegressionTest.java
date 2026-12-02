@@ -210,6 +210,9 @@ class QwenHostedHarnessColdCancelRegressionTest {
     // already ended, so no CANCELLING Turn exists, and it was authorized
     // when the stop committed, so a demoted grant does not refuse it. Real
     // authorization over a migrated database, not a mock that allows all.
+    // H4f × H4d-b。停止済み実行のメッセージ停止は子のタスク終了後に行うため、CANCELLING のターンは
+    // ない。停止をコミットした時点で認可されているので、その後の許可の降格では拒否しない。
+    // すべてを許すモックでなく、移行済みの DB に対する実際の認可を使う。
     @Test
     @Transactional
     void aMessageStopAttachesWithoutACancellingTurnOrACurrentGrant() {
@@ -257,6 +260,7 @@ class QwenHostedHarnessColdCancelRegressionTest {
         try {
             var record = store.requireSession(tenant, session);
             // Neither of the other grants would take this stop.
+            // ほかの2種類の許可ではどちらもこの停止を受け付けない。
             assertThatThrownBy(() -> execution.authorizeCancellation(record))
                     .isInstanceOf(RuntimeBrokerException.class);
             assertThatThrownBy(() -> execution.authorizePassiveAttachment(record))
@@ -267,6 +271,7 @@ class QwenHostedHarnessColdCancelRegressionTest {
             verify(client).loadSession(any());
             verify(client).runMessageOperation(attached, stop);
             // The Session's own structure still decides: a closed one is refused.
+            // セッション自身の状態に関する条件は引き続き適用し、閉じたセッションは拒否する。
             jdbc.update("UPDATE ma_session SET status = 'CLOSED'"
                     + " WHERE tenant_id = ? AND session_id = ?", tenant, session);
             assertThatThrownBy(() -> execution.authorizeCommittedStop(

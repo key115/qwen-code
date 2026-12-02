@@ -35,6 +35,8 @@ import {
 
 // This repo's own globs, in this repo's own order. The order is the point: npm
 // evaluates them in sequence and the last match wins.
+// このリポジトリで実際に使う glob とその順序。
+// npm は記載順に評価し、最後に一致したものが優先されるため、順番が重要。
 const GLOBS = [
   'packages/*',
   'packages/channels/base',
@@ -54,6 +56,8 @@ describe('workspaceDirFor', () => {
     // `packages/*` matches this too, and would claim `packages/channels`, which is
     // not a package at all. The explicit glob is listed after it, so it wins — and
     // the build/test commands are scoped to a directory that has a package.json.
+    // packages/* にも一致するが、そのままではパッケージでない packages/channels に割り当てられる。
+    // より具体的な glob が後にあるためそちらが優先され、package.json があるディレクトリを対象にビルドとテストを実行する。
     expect(workspaceDirFor('packages/channels/qqbot/src/x.ts', GLOBS)).toBe(
       'packages/channels/qqbot',
     );
@@ -62,6 +66,8 @@ describe('workspaceDirFor', () => {
   it('honours a negation, so a separate toolchain is not a member', () => {
     // packages/desktop has its own lockfile and is not part of this npm workspace.
     // Building it from the root fails.
+    // packages/desktop は独自のロックファイルを持ち、この npm ワークスペースに属さない。
+    // ルートからビルドすると失敗する。
     expect(
       workspaceDirFor('packages/desktop/apps/electron/src/main.ts', GLOBS),
     ).toBeNull();
@@ -72,6 +78,7 @@ describe('workspaceDirFor', () => {
 
   it('re-includes what a negation excluded when a later glob matches again', () => {
     // npm's own rule: last match wins, whichever direction it points.
+    // npm と同じ規則で、含める指定でも除外する指定でも、最後の一致が優先される。
     const globs = ['packages/*', '!packages/desktop', 'packages/desktop'];
     expect(workspaceDirFor('packages/desktop/src/a.ts', globs)).toBe(
       'packages/desktop',
@@ -83,6 +90,8 @@ describe('workspaceDirFor', () => {
     // desktop's test runner collects src/**, so the file is felt by the outer
     // member's suite. Declaring it felt by NOTHING would certify "a complete
     // answer" over a suite that can fail.
+    // npm が除外するのは src だけで packages/desktop はグラフに残り、そのテストランナーは src/** を収集する。
+    // 外側のメンバーのスイートは変更の影響を受けるので、対象なしと判定すれば、失敗しうるスイートを省いたまま結果を完全だと認めてしまう。
     const globs = ['packages/*', 'packages/desktop/*', '!packages/desktop/src'];
     expect(workspaceDirFor('packages/desktop/src/x.test.ts', globs)).toBe(
       'packages/desktop',
@@ -95,6 +104,8 @@ describe('workspaceDirFor', () => {
   it('treats a ./-prefixed glob like its bare form', () => {
     // npm accepts `./packages/*`; the walker stripped `./` from FILE paths
     // only, so the glob form matched nothing and every member was dropped.
+    // npm は ./packages/* も受理する。
+    // 従来はファイルのパスからしか ./ を外さず、この形式の glob は何にも一致しないため、全メンバーが抜けていた。
     expect(workspaceDirFor('packages/cli/src/a.ts', ['./packages/*'])).toBe(
       'packages/cli',
     );
@@ -229,6 +240,9 @@ describe('isNegationExcluded', () => {
     // npm keeps packages/desktop itself a member — a glob with a subpath
     // cannot match the dir itself — so a file under it is still owned and its
     // suite can feel a change there; it is NOT negation-excluded.
+    // サブパス付きの glob はディレクトリ自体には一致しないので、packages/desktop は npm のメンバーに残る。
+    // その配下のファイルには引き続き所有パッケージがあり、変更がそのスイートに影響しうる。
+    // 否定指定で除外されたファイルには当たらない。
     const globs = ['packages/*', '!packages/desktop/*'];
     expect(workspaceDirFor('packages/desktop/src/main.ts', globs)).toBe(
       'packages/desktop',
@@ -273,6 +287,8 @@ describe('readWorkspacePackages', () => {
   it('reports a manifest with no usable `name` as skipped — npm links it all the same', () => {
     // A nameless member is invisible to the dependency graph but NOT to npm:
     // its dependencies link, so its reverse edges must not be silently lost.
+    // 名前のないメンバーも npm は依存関係をリンクする。
+    // 依存グラフから見えない場合、そのメンバーに依存する関係を無言で落としてはならない。
     setup(['packages/*']);
     write('packages/core', { name: '@x/core' });
     write('packages/nameless', { dependencies: { '@x/core': '*' } });
@@ -292,6 +308,8 @@ describe('readWorkspacePackages', () => {
     // `null` parses successfully, so it never reaches the parse-catch; the
     // name check must classify it instead of throwing past the try/catch and
     // crashing the whole build-test run.
+    // null は JSON として正常に解析されるため、解析時の catch には入らない。
+    // 後の name 検査で適切に分類し、例外が try/catch の外に出て build-test 全体が停止することを防ぐ。
     setup(['packages/*']);
     write('packages/core', { name: '@x/core' });
     write('packages/nullish', 'null');
@@ -360,6 +378,8 @@ describe('readWorkspacePackages', () => {
     // npm expands both entry orders to the same member set, but this walker's
     // last-match-wins ownership gives the literal member's files to the star —
     // the graph cannot represent it, so it is disclosed, not silently dropped.
+    // npm はどちらの記載順でも同じメンバーを見つけるが、この処理では最後の一致が所有者になるため、パスを明記したメンバーのファイルが後の星印側に割り当てられる。
+    // グラフに表現できない場合はその旨を知らせる。
     setup(['packages/foo/nested', 'packages/*']);
     write('packages/foo', { name: '@x/foo' });
     write('packages/foo/nested', { name: '@x/nested' });
@@ -394,6 +414,8 @@ describe('readWorkspacePackages', () => {
     // Dirent.isDirectory() is false for a symlink, but npm records the member
     // ({resolved, link: true}) and links its dependencies — dropping it would
     // be a dependent the graph cannot see.
+    // シンボリックリンクに対して Dirent.isDirectory() は false を返すが、npm は {resolved, link: true} としてメンバーを記録し、依存関係をリンクする。
+    // ここで除くと、そのメンバーの依存関係がグラフに現れない。
     setup(['packages/*']);
     write('packages/core', { name: '@x/core' });
     mkdirSync(join(root, 'shared', 'linked-pkg'), { recursive: true });
@@ -458,6 +480,7 @@ describe('scriptFansOut', () => {
       'rm -r dist',
       "execSync('vitest run --workspaces=false')",
       // The flag as data, not as an argument a command is given.
+      // コマンドに渡す引数ではなく、データとして現れるフラグ。
       "if (process.argv.includes('--workspaces')) fanOut()",
     ]) {
       expect(scriptFansOut(script)).toBe(false);
@@ -496,6 +519,8 @@ describe('rootBuildFanOutScript', () => {
   it('names the local build script a `node <file>` hands off to when it fans out', () => {
     // This repo's own root build: the fan-out lives in scripts/build.js,
     // between a license header and comments of its own.
+    // このリポジトリのルートビルド。
+    // 各メンバーを呼び出す処理は scripts/build.js の中にあり、そこにはライセンスヘッダーや通常のコメントも含まれる。
     const root = withRoot({
       'scripts/build.js': [
         '/**',
@@ -539,6 +564,7 @@ describe('rootBuildFanOutScript', () => {
       'scripts/url.js':
         "fetch('https://example.com/x'); execSync('pnpm -r run build');",
       // Flush against the code, with no space before the `//`.
+      // コードの直後に空白を置かず // が続く。
       'scripts/flush.js':
         "execSync('tsc -p tsconfig.json');// pnpm -r run build",
     });
@@ -550,6 +576,7 @@ describe('rootBuildFanOutScript', () => {
       rootBuildFanOutScript(root, 'node scripts/block.js'),
     ).toBeUndefined();
     // A `//` that is not a comment leaves the line alone.
+    // コメント以外の // がある行はそのままにする。
     expect(rootBuildFanOutScript(root, 'node scripts/url.js')).toBe(
       'scripts/url.js',
     );
@@ -565,6 +592,7 @@ describe('rootBuildFanOutScript', () => {
       'node --max-old-space-size=6144 scripts/build.js',
       'node --import tsx/esm scripts/build.js',
       // The preload fans out too, and is still not the script the build runs.
+      // 事前読み込み用のスクリプトも各メンバーを呼ぶが、ビルドが本体として実行するスクリプトではない。
       'node --require ./hooks.js scripts/build.js',
       'node -r ./hooks.js scripts/build.js',
     ]) {
@@ -600,6 +628,7 @@ describe('rootBuildFanOutScript', () => {
       rootBuildFanOutScript(root, `node ${join(parent, 'outside.js')}`),
     ).toBeUndefined();
     // A link whose own path stays inside the root, to a file that does not.
+    // リンク自体のパスはルート内にあるが、指しているファイルは外にある。
     symlinkSync(join(parent, 'outside.js'), join(root, 'scripts', 'link.js'));
     expect(rootBuildFanOutScript(root, 'node scripts/link.js')).toBeUndefined();
     expect(
@@ -613,6 +642,7 @@ describe('rootBuildFanOutScript', () => {
     const root = withRoot({
       'tools/build.js': "execSync('pnpm -r run build');",
       // The fan-out is at the start, so only the size can turn it away.
+      // 各メンバーを実行する処理は先頭にあるので、ここではサイズ条件だけが除外理由となる。
       'scripts/big.js':
         "execSync('pnpm -r run build');\n" + '//'.repeat(600 * 1024),
     });
@@ -620,6 +650,7 @@ describe('rootBuildFanOutScript', () => {
     expect(rootBuildFanOutScript(root, 'node build.js')).toBe('build.js');
     expect(rootBuildFanOutScript(root, 'node scripts/big.js')).toBeUndefined();
     // A directory is not a script.
+    // ディレクトリはスクリプトではない。
     mkdirSync(join(root, 'dir.js'));
     expect(rootBuildFanOutScript(root, 'node dir.js')).toBeUndefined();
     rmSync(root, { recursive: true, force: true });
@@ -633,6 +664,7 @@ describe('rootBuildFanOutScript', () => {
       ].join('\n'),
       // A quote inside a regex literal throws the comment pass off, so the
       // comment after it survives; it still runs nothing.
+      // 正規表現リテラル内の引用符でコメント判定がずれ、その後にあるコメントが残る場合でも、そのコメントから処理が実行されることはない。
       'scripts/regex.js': [
         `const q = src.replace(/'/g, '"'); // old: pnpm -r run build`,
         "execSync('tsc -b');",
@@ -641,6 +673,8 @@ describe('rootBuildFanOutScript', () => {
         "if (process.argv.includes('--workspaces')) execSync('tsc -b');",
       // An argv split out of the command is not read: the build runs as
       // written.
+      // コマンドと別に渡された argv は解析しない。
+      // この場合、記述されたビルドをそのまま実行する。
       'scripts/argv.js': "spawnSync('pnpm', ['-r', 'run', 'build']);",
       'scripts/spawn.js':
         "spawnSync('npm run build --workspaces', { shell: true });",
@@ -674,6 +708,7 @@ describe('rootBuildFanOutScript', () => {
       ),
     ).toBe('scripts/build.js');
     // A second line is a second command, with its own runner.
+    // 2 行目は別のコマンドであり、独自の実行プログラムを持つ。
     expect(
       rootBuildFanOutScript(
         root,
@@ -711,6 +746,7 @@ describe('declaredBuildHeapMb', () => {
       ['NODE_OPTIONS=--max-old-space-size=4096 tsc -b', 4096],
       // A child's argument, a usage string, a comment's worth of text, and a
       // flag that sizes only the build script's own process.
+      // 子プロセスの引数、使い方の文字列、コメント内のテキスト、ビルドスクリプト自身のプロセスにだけ効くヒープ設定。
       ['node scripts/x.js --max-old-space-size=1024', undefined],
       ['echo "usage: build [--max-old-space-size=1024]" && tsc -b', undefined],
       ['node --max-old-space-size=2048 scripts/build.js', undefined],
@@ -756,6 +792,8 @@ describe('hasUnmodeledWorkspaceGlob', () => {
   it('is true for `**`, an inner `*`, or a `foo-*` prefix the walker cannot model', () => {
     // A diff inside these resolves to an empty affected set, which would read as a
     // confident "nothing to build" — so build-test must fall back instead.
+    // これらの配下の差分からは影響対象が空と判定され、「ビルド不要」と断定してしまう。
+    // そのため build-test は別の処理に切り替える必要がある。
     expect(hasUnmodeledWorkspaceGlob(['packages/**'])).toBe(true);
     expect(hasUnmodeledWorkspaceGlob(['packages/*/lib'])).toBe(true);
     expect(hasUnmodeledWorkspaceGlob(['packages/foo-*'])).toBe(true);
@@ -785,6 +823,8 @@ describe('affectedWorkspaces', () => {
 
 // core <- bridge <- leaf ; core <- other ; templates (an island, until something
 // turns out to need it)
+// 依存関係は core ← bridge ← leaf と core ← other。
+// templates は必要とするパッケージが判明するまではどこにもつながらない。
 const PKGS: WorkspacePackage[] = [
   {
     dir: 'packages/core',
@@ -825,6 +865,7 @@ describe('dependencyClosure', () => {
       'packages/core',
     ]);
     // `buildSetFor` of the same package adds its consumer.
+    // 同じパッケージに buildSetFor を適用すると、利用側も加わる。
     expect(buildSetFor(['packages/bridge'], PKGS)).toContain('packages/leaf');
   });
 });
@@ -842,6 +883,7 @@ describe('buildSetFor', () => {
 
   it('does not build the siblings of a leaf change', () => {
     // The whole point: `other` cannot have been broken by a change to `leaf`.
+    // このテストの要点は、leaf の変更では other は壊れないこと。
     expect(buildSetFor(['packages/leaf'], PKGS)).not.toContain(
       'packages/other',
     );
@@ -859,6 +901,8 @@ describe('buildSetFor', () => {
     // `affected` makes its consumers "dependents of a changed package". On PR
     // #6866, widening with web-templates that way took the build set from 6
     // packages to 15 and built the CLI, which the PR does not touch.
+    // コンパイラーが必要としたパッケージを affected として戻すと、その利用側まで「変更パッケージに依存するもの」と見なす不具合を防ぐ。
+    // PR #6866 で web-templates をこの方法で加えると対象が 6 から 15 パッケージに増え、PR が触れていない CLI までビルドした。
     const asDependency = buildSetFor(['packages/leaf'], PKGS, [
       'packages/core',
     ]);
@@ -874,6 +918,10 @@ describe('buildSetFor', () => {
     // falls back on the alphabet, which on PR #6866 placed it AFTER the package
     // that needed it: the retry rebuilt the same failure, and a widening that had
     // correctly diagnosed the gap could not close it.
+    // コンパイラーが templates を要求したのは、そこへの依存関係が宣言されていなかったからである。
+    // その場合、トポロジカルソートは順序を決める辺を持たずアルファベット順を使う。
+    // PR #6866 では必要とする側より後になり、再ビルドで同じ失敗を繰り返した。
+    // 欠けた依存を正しく検出しても、順序を直さなければ解消できない。
     const set = buildSetFor(['packages/leaf'], PKGS, ['packages/templates']);
     expect(set[0]).toBe('packages/templates');
     expect(set.indexOf('packages/templates')).toBeLessThan(
@@ -897,6 +945,7 @@ describe('buildSetFor', () => {
   it('reads a dependency on a name the root shares with a member as one on the member', () => {
     // This repo's shape: the root and packages/cli are both
     // `@qwen-code/qwen-code`, and the IDE companion depends on that name.
+    // このリポジトリではルートと packages/cli の名前がどちらも @qwen-code/qwen-code で、IDE 拡張がその名前に依存する。
     const root: WorkspacePackage = {
       dir: '.',
       name: '@x/cli',

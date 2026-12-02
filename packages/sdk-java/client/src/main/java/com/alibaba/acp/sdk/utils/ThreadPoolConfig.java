@@ -15,6 +15,9 @@ import org.slf4j.LoggerFactory;
 /**
  * Configuration for the thread pool used by the SDK.
  *
+ *
+ * 日本語
+ * SDK が使うスレッドプールの設定。
  * @author SkyFire
  * @version 0.0.1
  */
@@ -31,6 +34,7 @@ public class ThreadPoolConfig {
                 public Thread newThread(Runnable r) {
                     Thread t = new Thread(r, "acp-client-pool-" + threadNumber.getAndIncrement());
                     // Keep short-lived JVMs from hanging; unfinished tasks are dropped at JVM exit.
+                    // 短時間だけ動作する JVM の終了を妨げないようにする。JVM 終了時、未完了のタスクは破棄される。
                     t.setDaemon(true);
                     return t;
                 }
@@ -43,7 +47,12 @@ public class ThreadPoolConfig {
     /**
      * Sets the supplier for the executor.
      *
+     *
+     * 日本語
+     * エグゼキューターを供給する関数を設定する。
      * @param executorSupplier The supplier for the executor
+     *
+     * エグゼキューターを供給する関数
      */
     public static void setExecutorSupplier(Supplier<ThreadPoolExecutor> executorSupplier) {
         ThreadPoolConfig.executorSupplier = executorSupplier;
@@ -52,7 +61,12 @@ public class ThreadPoolConfig {
     /**
      * Gets the default executor.
      *
+     *
+     * 日本語
+     * 既定のエグゼキューターを取得する。
      * @return The default executor
+     *
+     * 既定のエグゼキューター
      */
     public static ThreadPoolExecutor getDefaultExecutor() {
         return defaultExecutor;

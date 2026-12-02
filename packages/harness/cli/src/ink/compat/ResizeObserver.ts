@@ -19,6 +19,8 @@ export type ResizeObserverCallback = (
  * An entry describing a single observed element's new size, mirroring the
  * shape used by GMN's ink `ResizeObserverEntry`.
  */
+// 監視対象の一つの要素について新しいサイズを表す項目。
+// GMN の Ink の ResizeObserverEntry と同じ形を使う。
 export class ResizeObserverEntry {
   readonly target: DOMElement;
   readonly contentRect: { width: number; height: number };
@@ -34,6 +36,8 @@ export class ResizeObserverEntry {
 
 // Global registry of all active ResizeObserver instances.
 // triggerResizeObservers() iterates this set after yoga layout to fire callbacks.
+// 有効なすべての ResizeObserver を登録する共有の集合。
+// Yoga のレイアウト計算の後、triggerResizeObservers() が巡回してコールバックを実行する。
 const activeObservers = new Set<ResizeObserver>();
 
 // ---- Deferred notification queue ----
@@ -44,6 +48,9 @@ const activeObservers = new Set<ResizeObserver>();
 // This breaks the infinite loop:
 //   commit → yoga → ResizeObserver.setState → commit → yoga → …
 // that caused "Maximum update depth exceeded" in dev mode.
+// 通知は遅延キューで扱い、React のコミット中の resetAfterCommit から同期的にコールバックを呼ばない。
+// 同期的な Yoga の計測中は寸法の変更だけを集め、実際のコールバックは queueMicrotask で呼ぶ。
+// これによりコミット、Yoga、ResizeObserver の setState、再コミットという循環を断ち、開発モードでの更新回数超過を防ぐ。
 let pendingNotifications: Array<{
   observer: ResizeObserver;
   entries: ResizeObserverEntry[];
@@ -56,6 +63,7 @@ function flushPendingNotifications(): void {
   pendingNotifications = [];
   for (const { observer, entries } of batch) {
     // Guard: observer may have been disconnected between collect and flush.
+    // 変更を集めてから通知するまでの間に監視が解除された場合に備える。
     if (activeObservers.has(observer)) {
       observer._fireCallback(entries);
     }
@@ -72,6 +80,10 @@ function flushPendingNotifications(): void {
  * and the loop's pass cap still bounds the commit→layout→setState recursion the
  * deferral was introduced to break.
  */
+// キューに集めた通知をマイクロタスクまで待たず今処理する。
+// レイアウト計算をコミット時からフレーム描画時に移したため、以前は描画前だった通知が描画後になり、Scrollable などの監視先が 1 フレーム遅れる。
+// Ink がフレームごとに状態を落ち着かせるループからここを呼び、描画前のタイミングを維持する。
+// ループの回数制限で、もともと遅延処理で防いでいたコミット、レイアウト、setState の再帰にも上限がかかる。
 export function flushResizeObserversSync(): void {
   if (pendingNotifications.length === 0) return;
   flushPendingNotifications();
@@ -85,6 +97,9 @@ export function flushResizeObserversSync(): void {
  *
  * Call this after yoga layout is computed (e.g. after calculateLayout()).
  */
+// 有効な ResizeObserver を巡回し、各要素の現在の Yoga 計測値を直前に通知したサイズと比較する。
+// setState が React のコミットに再入しないようコールバックはマイクロタスクに遅らせる。
+// calculateLayout() などでレイアウトを計算した後に呼ぶ。
 export function triggerResizeObservers(): void {
   for (const observer of activeObservers) {
     observer._collectChanges();
@@ -103,10 +118,14 @@ export function triggerResizeObservers(): void {
  * layout size changes. Triggering is done by `triggerResizeObservers()`,
  * called from the ink render pipeline after yoga layout.
  */
+// GMN の Ink の ResizeObserver に合わせた互換実装。
+// ブラウザーと同様の API で DOMElement を監視し、Yoga で計算したサイズが変わると ResizeObserverEntry の配列をコールバックに渡す。
+// Ink の描画処理がレイアウト計算後に triggerResizeObservers() を呼んで通知を始める。
 export default class ResizeObserver {
   private readonly callback: ResizeObserverCallback;
   private readonly observedElements: Set<DOMElement>;
   // Track last-reported sizes to detect changes
+  // 変更を検出できるよう、前回通知したサイズを覚えておく。
   private readonly lastSizes: Map<
     DOMElement,
     { width: number; height: number }
@@ -139,6 +158,8 @@ export default class ResizeObserver {
    * layout changes. Not part of the public API but mirrors the GMN ink
    * internal method so the renderer can call it when ready.
    */
+  // レイアウト変更を監視器に知らせるため描画処理が内部で呼ぶ。
+  // 公開 API には含めず、描画側が準備できた時点で呼べるよう GMN の Ink の内部メソッドに合わせる。
   internalTrigger(entries: ResizeObserverEntry[]): void {
     if (entries.length > 0) {
       this.callback(entries, this);
@@ -148,6 +169,8 @@ export default class ResizeObserver {
   /**
    * Fire the observer callback directly.  Used by the deferred flush.
    */
+  // 監視器のコールバックを直接実行する。
+  // 保留した通知をまとめて配信するときに使う。
   _fireCallback(entries: ResizeObserverEntry[]): void {
     if (entries.length > 0) {
       this.callback(entries, this);
@@ -161,6 +184,9 @@ export default class ResizeObserver {
    *
    * Called by triggerResizeObservers() from the render pipeline.
    */
+  // 監視する全要素の Yoga 計測値を同期的に読み取り、キャッシュと異なる項目を pendingNotifications に入れる。
+  // 実際のコールバックは後で flushPendingNotifications() が実行する。
+  // 描画処理の triggerResizeObservers() から呼ぶ。
   _collectChanges(): void {
     const entries: ResizeObserverEntry[] = [];
 
@@ -172,6 +198,7 @@ export default class ResizeObserver {
       const height = Math.round(yogaNode.getComputedHeight());
 
       // Check for valid dimensions
+      // 寸法が有効か確認する。
       if (!Number.isFinite(width) || !Number.isFinite(height)) continue;
 
       const last = this.lastSizes.get(element);

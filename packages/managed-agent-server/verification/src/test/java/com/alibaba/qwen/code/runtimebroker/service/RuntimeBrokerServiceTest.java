@@ -85,6 +85,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class RuntimeBrokerServiceTest {
     private static final String MOUNT_CLAIM = "claim";
     // The broker folds the harness Session into terminal-derived ledger keys.
+    // Broker は端末から導出する台帳キーに Harness セッションを組み入れる。
     private static final String TERMINAL_KEY =
             DigestUtils.sha256Hex("harness:term-1");
     private static final String PROVIDER_SESSION = "550e8400-e29b-41d4-a716-446655440302";
@@ -372,6 +373,8 @@ class RuntimeBrokerServiceTest {
             join(fixture.service.acquire("holder", "holder", "bootstrap", null, MOUNT_CLAIM));
             // #13800: the recovery-blocked turn hands back only its mount;
             // the READY identity its recovery fleet would adopt is untouched.
+            // #13800。回復をブロックされたターンが返すのはマウントだけである。回復担当が引き継ぐ READY
+            // の識別情報はそのまま保つ。
             assertTrue(join(fixture.service.releaseMount("holder", "holder", MOUNT_CLAIM, null)));
             assertEquals(RuntimeSessionRecord.State.READY,
                     fixture.sessionRepository.findById(WORKSPACE_SCOPE, "holder").getState());
@@ -448,6 +451,9 @@ class RuntimeBrokerServiceTest {
     // Phase 3b §4.10: live background work owns the mount. Reclamation must
     // refuse BEFORE the transport closes any connection, so a suspended
     // Session's running Shell keeps its stdio servers and its storage.
+    // フェーズ 3b §4.10。動作中のバックグラウンド処理がマウントを所有する。通信層が接続を閉じる前に
+    // 回収を拒否し、一時停止中のセッションで動く Shell が stdio サーバーとストレージを保持できるように
+    // する。
     @Test
     void reclamationRefusesWhileABackgroundExecutionIsLiveWithoutClosingConnections() {
         try (Fixture fixture = new Fixture(WORKSPACE_SCOPE)) {
@@ -470,6 +476,7 @@ class RuntimeBrokerServiceTest {
                     fixture.sessionRepository.findById(WORKSPACE_SCOPE, "holder").getState());
             // The ordinary handback refuses for the same live work, so the
             // mount stays with the run that still needs it.
+            // 同じ処理が動いているときは通常の返却も拒否し、まだマウントを必要とする実行に保持させる。
             assertEquals("runtime_session_busy", failure(fixture.service.releaseMount(
                     "holder", "holder", MOUNT_CLAIM, null)).getCode());
         }
@@ -478,6 +485,8 @@ class RuntimeBrokerServiceTest {
     // Without the observation capability nothing else settles a background
     // row whose run already ended, so reclamation's own observe-only sweep
     // must settle it before the live-work refusal is decided.
+    // 観測機能がなければ、すでに終了したバックグラウンド実行の行を確定するものは他にない。
+    // 稼働中の処理による拒否を判定する前に、回収自身の観測専用の走査でそれらを確定する必要がある。
     @Test
     void reclamationSettlesAnExitedBackgroundProcessBeforeReclaiming() throws Exception {
         String payload = "{\"toolName\":\"run_shell_command\",\"input\":{\"command\":\"pwd\",\"is_background\":true}}";
@@ -576,6 +585,8 @@ class RuntimeBrokerServiceTest {
             join(fixture.service.acquire("holder", "holder", "bootstrap", null, MOUNT_CLAIM));
             // A re-drive acquires the same identity again: the blocked
             // turn's handback, still owed, must never free the live mount.
+            // 再駆動が同じ識別情報を取り直した後、保留されていたブロック済みターンの返却で稼働中のマウント
+            // を解放してはならない。
             join(fixture.service.acquire("holder", "holder", "bootstrap", null, "re-drive"));
             RuntimeBrokerException stale = failure(
                     fixture.service.releaseMount("holder", "holder", MOUNT_CLAIM, null));
@@ -592,6 +603,8 @@ class RuntimeBrokerServiceTest {
             join(fixture.service.acquire("holder", "holder", "bootstrap", null, MOUNT_CLAIM));
             // A lifecycle operation's own release drains the Session; a
             // handback inside its window answers like the sibling release.
+            // ライフサイクル操作自身が行う解放ではセッションをドレインする。その操作の期間内にマウント返却
+            // を求められた場合は、対応する解放と同じ応答を返す。
             RuntimeBrokerException closed = failure(fixture.service.releaseMount(
                     "holder", "holder", MOUNT_CLAIM, new RuntimeLifecycleAuthority("operation", 1)));
             assertEquals("runtime_admission_closed", closed.getCode());
@@ -649,6 +662,8 @@ class RuntimeBrokerServiceTest {
             // The fleet's freeze while anything is unproven: the narrow
             // handback refuses instead of clearing an exclusion live work
             // still needs.
+            // 回復担当は未確認のものがある間は状態を固定する。対象をマウントだけに絞った返却でも、
+            // 稼働中の処理が必要とする排他を解除せず拒否する。
             RuntimeBrokerException busy = failure(
                     fixture.service.releaseMount("holder", "holder", MOUNT_CLAIM, null));
             assertEquals("runtime_session_busy", busy.getCode());
@@ -721,6 +736,9 @@ class RuntimeBrokerServiceTest {
             // row it admitted stays active — the observe-only sweep stops
             // nothing and cannot prove its exit, so the un-excluded re-read
             // keeps the mount, unlike the drain's excluded set.
+            // 主行は切り離し型の証拠で確定しても、同時に受け付けたプロセス行はアクティブなままである。
+            // 観測専用の走査は何も停止せず、その終了も確認できない。そこでドレインの除外集合を使う場合と異
+            // なり、除外を外して読み直すとマウントは保持される。
             assertTrue(fixture.executionRepository.hasActiveByRuntimeSession(
                     prepared.getBindingId(), prepared.getRuntimeGeneration(),
                     "holder"));
@@ -738,6 +756,9 @@ class RuntimeBrokerServiceTest {
         // result keeps deliveryStatus "pending" forever (the commit lives in
         // the publication's admission outcome), yet both streams sealed, so
         // the writer is proven stopped and the mount goes back.
+        // 完了したフォアグラウンド Shell の本番の記録形式。コミットの記録は公開の受付結果に入るため、
+        // 保存結果の deliveryStatus は「pending」のままである。それでも両ストリームのシールが済んでいれ
+        // ば書き込み元の終了が確認でき、マウントを返却する。
         try (Fixture fixture = new Fixture(WORKSPACE_SCOPE, captureVerifier())) {
             driveCapturedExecution(fixture, "complete", null);
             assertTrue(join(fixture.service.releaseMount("holder", "holder", MOUNT_CLAIM, null)));
@@ -796,6 +817,8 @@ class RuntimeBrokerServiceTest {
                 "holder", "holder", "key", reference, digest, "pub-1"));
         // A captured result settles through its publication's finish, not
         // the status poll; the gate only reads the settled row it leaves.
+        // キャプチャ済みの結果は状態ポーリングではなく、公開の完了処理で確定する。ゲートはその処理が残
+        // した確定済みの行だけを読む。
         ToolExecutionRecord claimed = fixture.executionRepository.claimDispatch(
                 prepared.getExecutionCallId(), "dispatcher", Duration.ofMinutes(5));
         fixture.executionRepository.compareAndSet(claimed, claimed.withResult(result, 3,
@@ -809,6 +832,9 @@ class RuntimeBrokerServiceTest {
             // An escaped writer may still touch the Workspace: the
             // operator-recovery family fences it, and settled rows never
             // change, so the refusal is distinct from the retryable busy.
+            // 管理を離れた書き込み元がなお Workspace を変更する可能性がある。運用者による回復経路がこの
+            // Workspace をフェンスし、確定済みの行は変わらないため、再試行可能な使用中とは別の理由で拒否
+            // する。
             RuntimeBrokerException unproven = failure(
                     fixture.service.releaseMount("holder", "holder", MOUNT_CLAIM, null));
             assertEquals("workspace_writer_unproven", unproven.getCode());
@@ -854,6 +880,8 @@ class RuntimeBrokerServiceTest {
         };
         // A non-Workspace transport can never vouch for a mount: answered
         // 501, so a `mountReleased: true` without a release is impossible.
+        // Workspace 以外の通信層ではマウントの解放を証明できない。501 を返すため、実際の解放なしに
+        // mountReleased: true を返すことはない。
         RuntimeBrokerException failure = failure(bare.releaseMount(null, null));
         assertEquals("workspace_mount_release_unsupported", failure.getCode());
     }
@@ -1076,6 +1104,8 @@ class RuntimeBrokerServiceTest {
         assertTrue(settled.isCancelRequested());
         // A Session the Broker is releasing cannot be re-driven for fresh
         // worker evidence; the terminal receipt must stand alone.
+        // Broker が解放中のセッションは新しいワーカーの証拠を得るために再駆動できないので、終端の受領
+        // 記録だけで結果を判断する。
         sessions.compareAndSet(recovery.session, recovery.session.withState(
                 RuntimeSessionRecord.State.RELEASING, Instant.now()));
         var transport = new FakeTransport();
@@ -1111,11 +1141,15 @@ class RuntimeBrokerServiceTest {
                         (String) reference.get("argsDigest"), reference));
         // Persisted before the worker heard of it, as when the process
         // dies between the two.
+        // 永続化とワーカーへの通知の間にプロセスが終了した場合と同様に、ワーカーが知る前に永続化済みで
+        // ある。
         ToolExecutionRecord settled = executions.requestCancel(
                 prepared.getExecutionCallId(), prepared.getVersion());
         assertEquals("cancelled", settled.getExecutionStatus());
         // A replaced Broker process finds the stored Session still READY and
         // holds no live Session to ask the worker with.
+        // 交代後の Broker プロセスからは保存済みセッションがまだ READY に見えるが、ワーカーに
+        // 問い合わせるための稼働中セッションは保持していない。
         assertEquals(RuntimeSessionRecord.State.READY,
                 sessions.findById(recovery.binding.getRequest().getScope(), PROVIDER_SESSION).getState());
         var transport = new FakeTransport();
@@ -1124,6 +1158,7 @@ class RuntimeBrokerServiceTest {
                 new StaticRuntimeProvisioner(recovery.binding.getLease()), transport, bindings, sessions, executions,
                 "restarted", Duration.ofSeconds(10), Duration.ofSeconds(10))) {
             // The worker may still hold the preparation: adopt, then retry.
+            // ワーカーがまだ準備状態を保持している可能性がある。引き継いでから再試行する。
             RuntimeBrokerException adopt = failure(service.cancelExecution(
                     harness, PROVIDER_SESSION, settled.getExecutionCallId()));
             assertEquals(503, adopt.getStatusCode());
@@ -1132,6 +1167,7 @@ class RuntimeBrokerServiceTest {
             assertUnchanged(settled, join(service.getExecution(
                     harness, PROVIDER_SESSION, settled.getExecutionCallId())));
             // Once that generation can no longer answer, the receipt stands.
+            // その世代が応答できなくなった時点で、受領記録だけで結果を判断する。
             recovery.lose(false);
             assertUnchanged(settled, join(service.cancelExecution(
                     harness, PROVIDER_SESSION, settled.getExecutionCallId())));
@@ -1151,6 +1187,7 @@ class RuntimeBrokerServiceTest {
         String harness = recovery.session.getSession().getHarnessSessionId();
         Map<String, Object> reference = providerReference();
         // Saved against another generation of the binding than its Session's.
+        // セッションとは異なる世代のバインディングに対応付けて保存された。
         ToolExecutionRecord prepared = executions.findOrCreate(ToolExecutionRecord.prepared(
                 "provider-call", "provider-key", recovery.binding.getBindingId(),
                 recovery.binding.getGeneration() + 1, harness, PROVIDER_SESSION,
@@ -1160,6 +1197,7 @@ class RuntimeBrokerServiceTest {
                 prepared.getExecutionCallId(), prepared.getVersion());
         assertTrue(settled.isTerminal());
         // The Session is releasing, where a receipt it owns would stand alone.
+        // セッションは解放中で、自分が所有する受領記録なら単独で結果の根拠になる状態である。
         sessions.compareAndSet(recovery.session, recovery.session.withState(
                 RuntimeSessionRecord.State.RELEASING, Instant.now()));
         var transport = new FakeTransport();
@@ -1188,6 +1226,8 @@ class RuntimeBrokerServiceTest {
             assertEquals("cancelled", cancelled.getExecutionStatus());
             // The worker dies: this process still holds the Session, whose
             // record stays READY until recovery, but its binding is lost.
+            // ワーカーが終了しても、このプロセスはセッションを保持し続ける。記録は回復まで READY
+            // のままだが、バインディングは失われている。
             fixture.provisioner.usable = false;
             RuntimeBrokerException lost = failure(fixture.service.cancelExecution(
                     "harness", PROVIDER_SESSION, prepared.getExecutionCallId()));
@@ -1223,6 +1263,7 @@ class RuntimeBrokerServiceTest {
         ToolExecutionRecord settled = executions.requestCancel(
                 prepared.getExecutionCallId(), prepared.getVersion());
         // A replaced Broker adopts the binding again; the adoption hangs.
+        // 交代後の Broker がバインディングを再び引き継ごうとするが、その処理は完了しない。
         bindings.releaseOperation(recovery.binding.getBindingId(), "recovery",
                 recovery.binding.getOperationGeneration());
         CompletableFuture<RuntimeObservation> adoption = new CompletableFuture<>();
@@ -1252,6 +1293,7 @@ class RuntimeBrokerServiceTest {
                     harness, PROVIDER_SESSION, "bootstrap").toCompletableFuture();
             assertFalse(acquire.isDone());
             // Answered at once instead of borrowing the acquire's outcome.
+            // 取得処理の結果を流用せず直ちに応答する。
             CompletableFuture<ToolExecutionRecord> cancel = service.cancelExecution(
                     harness, PROVIDER_SESSION, settled.getExecutionCallId()).toCompletableFuture();
             assertTrue(cancel.isDone());
@@ -1273,11 +1315,13 @@ class RuntimeBrokerServiceTest {
                     prepared.getExecutionCallId(), prepared.getVersion());
             try (RuntimeBrokerService restarted = restartedService(fixture)) {
                 // Another scope reuses the Runtime Session id in this process.
+                // このプロセスで別のスコープが同じ Runtime セッション ID を再利用する。
                 fixture.resolver.result = CompletableFuture.completedFuture(SESSION_SCOPE);
                 join(restarted.acquire("harness-b", PROVIDER_SESSION, "bootstrap"));
                 fixture.resolver.result = CompletableFuture.completedFuture(WORKSPACE_SCOPE);
                 // Acquiring again cannot help here, so this is no request for
                 // adoption.
+                // ここでは再取得しても解決できないため、引き継ぎ要求にはならない。
                 RuntimeBrokerException conflict = failure(restarted.cancelExecution(
                         "harness", PROVIDER_SESSION, settled.getExecutionCallId()));
                 assertEquals("runtime_session_conflict", conflict.getCode());
@@ -1321,6 +1365,8 @@ class RuntimeBrokerServiceTest {
             reference.put("argsDigest", "sha256:" + "a".repeat(64));
             // The rejection must arrive on the returned stage, not as a
             // synchronous throw escaping the method.
+            // 拒否はメソッドから同期的に例外を投げるのではなく、返した非同期ステージを通して伝える必要が
+            // ある。
             CompletionStage<ToolExecutionRecord> stage = fixture.service.prepareExecution(
                     "harness", PROVIDER_SESSION, "key", reference);
             assertEquals("runtime_reference_invalid", failure(stage).getCode());
@@ -1369,6 +1415,7 @@ class RuntimeBrokerServiceTest {
             assertEquals("runtime_execution_cancel_unconfirmed", executed.getCode());
             assertFalse(executed.isRetryable());
             // Neither failed observation rewrote the cancelled receipt.
+            // どちらの観測が失敗しても、キャンセル済みの受領記録は書き換わらなかった。
             assertEquals("cancelled", fixture.executionRepository
                     .findByExecutionCallId(prepared.getExecutionCallId()).getResult().get("executionStatus"));
             fixture.transport.cancelResult = CompletableFuture.completedFuture(Map.of("state", "settled",
@@ -1390,6 +1437,8 @@ class RuntimeBrokerServiceTest {
                     "harness", PROVIDER_SESSION, prepared.getExecutionCallId()));
             // The worker forgets settled calls when the next turn begins; its
             // unknown is no confirmation, on a repeat as on a first cancel.
+            // ワーカーは次のターン開始時に確定済みの呼び出しを忘れる。初回も再度のキャンセルも、
+            // ワーカーの unknown は確認の証拠にならない。
             fixture.transport.cancelResult = CompletableFuture.completedFuture(Map.of("state", "unknown"));
             RuntimeBrokerException unconfirmed = failure(fixture.service.cancelExecution(
                     "harness", PROVIDER_SESSION, prepared.getExecutionCallId()));
@@ -1421,6 +1470,8 @@ class RuntimeBrokerServiceTest {
             int cancels = fixture.transport.cancelCalls.get();
             // The execute answer settled it, so the receipt stands on its
             // own; the worker, which forgets settled calls, is not asked.
+            // execute の応答ですでに確定しているため、受領記録だけで確認できる。確定済みの呼び出しを忘れる
+            // ワーカーには問い合わせない。
             fixture.transport.cancelResult = CompletableFuture.completedFuture(Map.of("state", "unknown"));
             assertUnchanged(cancelled, join(fixture.service.cancelExecution(
                     "harness", PROVIDER_SESSION, prepared.getExecutionCallId())));
@@ -1608,6 +1659,9 @@ class RuntimeBrokerServiceTest {
             // the unknown-outcome reconciliation share persistedSession and
             // must keep resolving the closed Session's placement, or they
             // die on the fence with a non-retryable 409 forever.
+            // warm には受付フェンスを適用する。永続化された解放処理と結果不明時の照合は persistedSession
+            // を共有し、終了済みセッションの配置も引き続き解決する必要がある。これができないと、フェンスで
+            // 再試行不能の 409 が返り続ける。
             RuntimeBrokerException closed = new RuntimeBrokerException(409,
                     "runtime_broker_session_closed",
                     "Harness Session is closed.", false);
@@ -1615,6 +1669,7 @@ class RuntimeBrokerServiceTest {
                     CompletableFuture.failedFuture(closed);
             // persistedSession confirms the historical record's parent
             // binding before it settles anything.
+            // persistedSession は何かを確定する前に、過去の記録を親のバインディングと照合する。
             RuntimeBindingRecord binding = fixture.bindingRepository
                     .findOrCreate(new RuntimeProvisionRequest(
                             WORKSPACE_SCOPE, null));
@@ -1674,6 +1729,9 @@ class RuntimeBrokerServiceTest {
         // stamping lease ends from the MutableClock. JDBC rounds lease ends
         // up to whole seconds, so the lease and step are whole seconds: only
         // a renewal made after the advance moves the end one step later.
+        // テスト用 DataSource を介し、JDBC のディスパッチ更新では MutableClock からリース終了時刻を記録
+        // する。JDBC が秒単位に切り上げるため、リース期間も時計を進める幅も整数秒にする。
+        // 時刻を進めてから更新した場合だけ、終了時刻がその幅だけ遅くなる。
         MutableClock clock = new MutableClock(START);
         try (FakeClockFixture fixture = new FakeClockFixture(WORKSPACE_SCOPE, clock,
                 Duration.ofSeconds(2))) {
@@ -1713,6 +1771,9 @@ class RuntimeBrokerServiceTest {
         // stamping lease ends from the MutableClock. JDBC rounds lease ends
         // up to whole seconds, so the lease and step are whole seconds: only
         // a renewal made after the advance moves the end one step later.
+        // テスト用 DataSource を介し、JDBC の操作の更新では MutableClock からリース終了時刻を記録する。
+        // JDBC が秒単位に切り上げるため、リース期間も時計を進める幅も整数秒にする。時刻を進めてから更新
+        // した場合だけ、終了時刻がその幅だけ遅くなる。
         MutableClock clock = new MutableClock(START);
         try (FakeClockFixture fixture = new FakeClockFixture(WORKSPACE_SCOPE, clock,
                 Duration.ofSeconds(2), Duration.ofMinutes(1))) {
@@ -1870,6 +1931,9 @@ class RuntimeBrokerServiceTest {
     // re-prepares under its saved key, so a Tool v3 reservation must replay
     // like a native one, never dispatch from prepare, and refuse a changed
     // publication.
+    // #18149 のステージ5の開始前検査。コールド復旧した Shell の承認は保存済みのキーで再準備するため、
+    // Tool v3 の予約もネイティブの予約と同じように再現できなければならない。準備時にはディスパッチせ
+    // ず、公開内容が変わっていれば拒否する。
     @Test
     void shellV3PrepareReplaysTheOriginalReservationUnderItsExactKey() throws Exception {
         String payload = "{\"toolName\":\"run_shell_command\",\"input\":{\"command\":\"pwd\"}}";
@@ -1923,6 +1987,8 @@ class RuntimeBrokerServiceTest {
     // #18149 S8a pre-start check: without tool publication a Shell call
     // reserves through the deferred runtime-protocol-3 reference, which must
     // replay the same way under its saved key.
+    // #18149 S8a の開始前検査。ツールを公開していない場合、Shell 呼び出しは runtime-protocol-3
+    // の遅延参照を通じて予約し、保存済みのキーで同じ予約を再現できる必要がある。
     @Test
     void shellLanePrepareReplaysTheOriginalReservationUnderItsExactKey() throws Exception {
         String payload = "{\"toolName\":\"run_shell_command\",\"input\":{\"command\":\"pwd\"}}";
@@ -2121,6 +2187,8 @@ class RuntimeBrokerServiceTest {
                     prepared.getExecutionCallId(), payload, "pub-1", "token"));
             // The Monitor payload passed the payload validator and the v3 gate,
             // so the dispatch drove exactly one execute call to the worker.
+            // Monitor のペイロードは内容の検証と v3 の検査を通過したため、ディスパッチによりワーカーの
+            // execute がちょうど1回呼ばれた。
             ToolExecutionRecord settled = awaitExecution(fixture.executionRepository,
                     prepared.getExecutionCallId(), ToolExecutionRecord.State.SETTLED);
             assertEquals("success", settled.getExecutionStatus());
@@ -2161,6 +2229,8 @@ class RuntimeBrokerServiceTest {
                     "harness", "runtime", "key", reference, digest, "pub-1"));
             // The Runtime proves it never started: the envelope is the
             // admitted refusal's not_started shape with its own error.
+            // Runtime 自身が一度も開始しなかったことを証明する。応答には受付後の拒否を表す not_started
+            // 形式と、その拒否固有のエラーが入る。
             Map<String, Object> notStarted = new LinkedHashMap<>();
             notStarted.put("executionStatus", "not_started");
             notStarted.put("responseParts", java.util.List.of());
@@ -2208,6 +2278,8 @@ class RuntimeBrokerServiceTest {
                     "harness", "runtime", "key", reference, digest, "pub-1"));
             // The dispatch went dark before its execute ever flew: the
             // :process row is admitted, the invocation is UNKNOWN.
+            // execute を送る前にディスパッチからの応答が途絶えた。:process 行は受付済みで、呼び出しの状態
+            // は UNKNOWN。
             fixture.transport.executeV3Result = CompletableFuture.failedFuture(
                     new IllegalStateException("connection lost"));
             join(fixture.service.startExecution("harness", "runtime",
@@ -2219,6 +2291,9 @@ class RuntimeBrokerServiceTest {
             // happened. The resume that settles the invocation must carry
             // that proof onto the sibling row too, or every release from
             // here on is a permanent runtime_session_busy.
+            // その後、Runtime 自身の最終応答で開始しなかったことが判明する。再開処理で呼び出しを確定する
+            // ときは、対応するもう一方の行にも証拠を記録する。さもないと、以降の解放は毎回
+            // runtime_session_busy になる。
             Map<String, Object> notStarted = new LinkedHashMap<>();
             notStarted.put("executionStatus", "not_started");
             notStarted.put("responseParts", java.util.List.of());
@@ -2287,6 +2362,8 @@ class RuntimeBrokerServiceTest {
                     ToolExecutionRecord.State.SETTLED);
             // A routine release never stops the live run: it answers held,
             // and the run keeps its Runtime until the exit is proven.
+            // 通常の解放では実行中の処理を停止せず held を返す。終了を確認できるまで、その処理は Runtime
+            // を保持する。
             assertEquals("runtime_session_held",
                     failure(fixture.service.release("harness", "runtime")).getCode());
 
@@ -2317,24 +2394,31 @@ class RuntimeBrokerServiceTest {
             assertEquals("terminal-" + TERMINAL_KEY, hold.getRuntimeSessionId());
             assertEquals(ToolExecutionRecord.State.PREPARED, hold.getState());
             // The attach invocation settles through the never-dispatched path.
+            // 接続の呼び出しは、一度もディスパッチしなかった場合の経路で確定する。
             awaitExecution(fixture.executionRepository, "terminal-attach:" + TERMINAL_KEY,
                     ToolExecutionRecord.State.SETTLED);
             // The attach row carries the hold dispatch mode so the lifecycle
             // verifier treats it as a hold, not an unsettled tool-result
             // resource that would block closing the Session.
+            // 接続行には保持を表すディスパッチモードがある。ライフサイクルの検証ではこれを保持として扱う
+            // ため、未確定のツール結果リソースとしてセッションの終了を妨げることはない。
             assertEquals("web_terminal_process", fixture.executionRepository
                     .findByExecutionCallId("terminal-attach:" + TERMINAL_KEY)
                     .getReference().get("dispatchMode"));
             // Re-admitting the same terminal (a reconnect) reuses the same hold
             // and reports created=false, so a failed reconnect cannot abandon it.
+            // 同じ端末を再受付する際（再接続）には同じ保持を使い created=false を返す。
+            // 再接続が失敗しても、この保持は破棄できない。
             TerminalHoldAdmission reconnect = join(fixture.service.admitTerminalHold(
                     "harness", "term-1"));
             assertFalse(reconnect.created());
             assertEquals(hold.getExecutionCallId(), reconnect.hold().getExecutionCallId());
             // The hold keeps the terminal's Runtime Session against a routine release.
+            // 保持により、通常の解放から端末の Runtime セッションを保護する。
             assertEquals("runtime_session_held",
                     failure(fixture.service.release("harness", "terminal-" + TERMINAL_KEY)).getCode());
             // The worker's exit evidence settles the hold, then release succeeds.
+            // ワーカーから終了の証拠を得て保持を確定すると、解放が成功する。
             Map<String, Object> exited = new LinkedHashMap<>();
             exited.put("operationId", "term-1");
             exited.put("state", "exited");
@@ -2356,6 +2440,8 @@ class RuntimeBrokerServiceTest {
             // A terminal id is only unique within its Session; the same id in
             // another Session must admit its own hold, not collide on the
             // deployment-global ledger keys.
+            // 端末 ID が一意なのはセッション内だけ。別のセッションの同一 ID には別の保持を受け付け、
+            // デプロイ全体で共通の台帳キーと衝突させない。
             TerminalHoldAdmission bAdmission = join(fixture.service.admitTerminalHold(
                     "harness-b", "term-1"));
             assertTrue(bAdmission.created());
@@ -2384,6 +2470,8 @@ class RuntimeBrokerServiceTest {
             // A reconnect after settlement must admit a fresh ACTIVE hold: the
             // settled one no longer protects a re-created PTY, so handing it
             // back would let the Runtime retire under a live terminal.
+            // 確定後に再接続するときは、新たに ACTIVE な保持を受け付ける。確定済みの保持は再作成した PTY
+            // を保護しないため、使い回すと端末の稼働中に Runtime を廃止できてしまう。
             TerminalHoldAdmission recreatedAdmission = join(
                     fixture.service.admitTerminalHold("harness", "term-1"));
             assertTrue(recreatedAdmission.created());
@@ -2393,6 +2481,7 @@ class RuntimeBrokerServiceTest {
             assertEquals(ToolExecutionRecord.State.PREPARED, recreated.getState());
             assertEquals("terminal-" + TERMINAL_KEY, recreated.getRuntimeSessionId());
             // A further reconnect reuses the fresh hold instead of leaking another.
+            // さらに再接続すると新しい保持を再利用し、余分な保持を残さない。
             TerminalHoldAdmission again = join(fixture.service.admitTerminalHold(
                     "harness", "term-1"));
             assertFalse(again.created());
@@ -2411,6 +2500,8 @@ class RuntimeBrokerServiceTest {
                     failure(fixture.service.release("harness", "terminal-" + TERMINAL_KEY)).getCode());
             // A failed concurrent attach names a different hold: it must not
             // discharge this one, which still protects the pending PTY.
+            // 同時に失敗した別の接続が示すのは別の保持である。保留中の PTY を守るこの保持まで解除しては
+            // ならない。
             assertNull(join(fixture.service.abandonTerminalHold(
                     "harness", "term-1", "terminal-attach:" + TERMINAL_KEY + ":other")));
             assertEquals(ToolExecutionRecord.State.PREPARED,
@@ -2418,6 +2509,8 @@ class RuntimeBrokerServiceTest {
                             hold.getExecutionCallId()).getState());
             // The worker refused the attach before a PTY existed; the control
             // plane discharges the hold so it never wedges on an unknown answer.
+            // PTY が作成される前にワーカーが接続を拒否したため、制御プレーンが保持を解除する。
+            // こうして結果不明のまま停止するのを防ぐ。
             ToolExecutionRecord abandoned = join(fixture.service.abandonTerminalHold(
                     "harness", "term-1", hold.getExecutionCallId()));
             assertEquals(ToolExecutionRecord.State.SETTLED, abandoned.getState());
@@ -2426,11 +2519,15 @@ class RuntimeBrokerServiceTest {
             // deterministic id. Releasing it here would leave a RELEASED row
             // that admit can never reopen, wedging the terminal for the life of
             // the Harness Session.
+            // 接続を断念しても、端末の Runtime セッションは再取得できる。一時的な接続失敗後は、同じ決定的
+            // な ID で再受付する。ここで解放すると再受付で開き直せない RELEASED 行が残り、Harness
+            // セッションが続く限り端末を使えなくなる。
             TerminalHoldAdmission retry = join(fixture.service.admitTerminalHold(
                     "harness", "term-1"));
             assertTrue(retry.created());
             assertEquals(ToolExecutionRecord.State.PREPARED, retry.hold().getState());
             // Abandoning the original settled hold again is a no-op.
+            // 確定済みの元の保持を再び破棄しても何も起きない。
             assertNull(join(fixture.service.abandonTerminalHold(
                     "harness", "term-1", hold.getExecutionCallId())));
             join(fixture.service.abandonTerminalHold(
@@ -2444,6 +2541,8 @@ class RuntimeBrokerServiceTest {
         try (Fixture fixture = new Fixture(WORKSPACE_SCOPE)) {
             // Relay A creates the hold; relay B re-admits the same live row
             // (created=false) and attaches a PTY on it.
+            // リレー A が保持を作り、リレー B は同じ有効な行を再受付して（created=false）そこに PTY
+            // を接続する。
             TerminalHoldAdmission a = join(fixture.service.admitTerminalHold(
                     "harness", "term-1"));
             assertTrue(a.created());
@@ -2453,9 +2552,12 @@ class RuntimeBrokerServiceTest {
             assertEquals(a.hold().getExecutionCallId(), b.hold().getExecutionCallId());
             // B's worker terminal connects and establishes the PTY; the relay
             // records that on the hold.
+            // B のワーカー側の端末が接続して PTY が確立したことを、リレーが保持に記録する。
             join(fixture.service.markTerminalPtyEstablished("harness", "term-1"));
             // A's worker connect then fails. Its abandon must not settle the
             // hold B's running PTY still depends on.
+            // その後 A のワーカー接続が失敗する。A が断念しても、B の稼働中の PTY に必要な保持を確定しては
+            // ならない。
             assertNull(join(fixture.service.abandonTerminalHold(
                     "harness", "term-1", a.hold().getExecutionCallId())));
             assertEquals(ToolExecutionRecord.State.PREPARED,
@@ -2474,6 +2576,10 @@ class RuntimeBrokerServiceTest {
             // alone must not latch the hold, or A's abandon is refused, B never
             // abandons (created=false), and the row wedges PREPARED forever,
             // refusing the Runtime Session release and the Session close.
+            // D9-1。リレー A が作った保持を B が再受付するものの、両方のワーカー接続が失敗し、PTY
+            // は一度も確立しない。再利用だけで保持を固定すると、A の破棄は拒否され、B は created=false
+            // なので破棄しない。行は PREPARED のまま、Runtime セッションの解放もセッションの終了も拒否され
+            // 続ける。
             TerminalHoldAdmission a = join(fixture.service.admitTerminalHold(
                     "harness", "term-1"));
             assertTrue(a.created());
@@ -2482,6 +2588,8 @@ class RuntimeBrokerServiceTest {
             assertFalse(b.created());
             // Neither attach calls markTerminalPtyEstablished: both connects
             // failed. A's abandon must discharge the hold.
+            // 両方の接続が失敗したため、いずれの接続処理も markTerminalPtyEstablished を呼ばない。
+            // A の破棄で保持を解除する必要がある。
             ToolExecutionRecord settled = join(fixture.service.abandonTerminalHold(
                     "harness", "term-1", a.hold().getExecutionCallId()));
             assertNotNull(settled);
@@ -2522,11 +2630,14 @@ class RuntimeBrokerServiceTest {
     void terminalHoldDoesNotAmbiguateTheMcpOwner() throws Exception {
         try (Fixture fixture = new Fixture(WORKSPACE_SCOPE)) {
             // The Session's own Runtime Session is the MCP owner.
+            // セッション自身の Runtime セッションが MCP の所有者になる。
             RuntimeSessionRecord owner = join(fixture.service.acquire(
                     "harness", "runtime", "bootstrap"));
             // Opening a terminal admits a second, derived Runtime Session
             // under the same Harness Session. Before the fix the MCP owner
             // page counted it and answered 409 (ambiguous owner).
+            // 端末を開くと、同じ Harness セッションの下に2つ目の派生 Runtime セッションを受け付ける。
+            // 修正前は MCP 所有者の一覧にこれも数えたため、所有者が一意でないとして 409 を返していた。
             TerminalHoldAdmission admission = join(fixture.service.admitTerminalHold(
                     "harness", "term-1"));
             assertTrue(admission.created());
@@ -2537,6 +2648,8 @@ class RuntimeBrokerServiceTest {
             // The unfiltered page (drain and release enumerate through it)
             // still contains the terminal's Runtime Session, so closing the
             // Session cleans it up; the owner page excludes it by turn kind.
+            // ドレインと解放が列挙に用いる、絞り込みのないページには端末の Runtime セッションが残り、
+            // セッション終了時に片付けられる。所有者のページからはターンの種類によって除外する。
             var unfiltered = fixture.sessionRepository.findActiveByHarnessSession(
                     tenant, "harness", null, 10);
             assertEquals(2, unfiltered.size());
@@ -2548,6 +2661,8 @@ class RuntimeBrokerServiceTest {
             assertEquals("runtime", ownerPage.getFirst().getRuntimeSessionId());
             // The owner page excludes the terminal's persisted turn kind, so
             // MCP listing still resolves the original owner's server list.
+            // 所有者のページでは保存されたターンの種類により端末を除外するため、MCP の一覧取得で元の所有者
+            // のサーバー一覧を引き続き解決できる。
             List<Map<String, Object>> servers = List.of(Map.of("name", "owner-server"));
             fixture.transport.mcpDefinitionsResult =
                     CompletableFuture.completedFuture(servers);
@@ -2602,6 +2717,7 @@ class RuntimeBrokerServiceTest {
             assertEquals(ToolExecutionRecord.State.PREPARED, answered.getState());
             // The unproven hold is still the designed hold: the routine
             // release refuses held, and nothing was ever stopped.
+            // 確証のない保持も設計どおり有効である。通常の解放は held で拒否され、停止されたものはない。
             assertEquals("runtime_session_held",
                     failure(fixture.service.release("harness", "runtime")).getCode());
             assertTrue(fixture.transport.controls.stream()
@@ -2613,6 +2729,9 @@ class RuntimeBrokerServiceTest {
     // H4f-c: a public task cancel stops exactly one of the Session's own
     // hold rows — status first, then the family's stop — and only the
     // worker's exit evidence settles it; an unproven stop keeps the hold.
+    // H4f-c。公開タスクのキャンセルはセッション自身の保持行をちょうど1件だけ停止する。まず状態を調べ、
+    // その系統の停止処理を呼ぶ。保持が確定するのはワーカーが終了の証拠を返した場合だけで、証拠がなけれ
+    // ば保持を維持する。
     @Test
     void stopBackgroundProcessStopsOnlyTheSessionsOwnProcess() throws Exception {
         String payload = "{\"toolName\":\"run_shell_command\",\"input\":{\"command\":\"pwd\",\"is_background\":true}}";
@@ -2659,6 +2778,8 @@ class RuntimeBrokerServiceTest {
 
             // Another Harness Session, another tenant, or a call with no
             // hold row names no process this cancel may stop.
+            // 別の Harness セッション、別のテナント、保持行のない呼び出しのいずれも、このキャンセルで停止
+            // できるプロセスを示していない。
             assertEquals("runtime_execution_not_found", failure(
                     fixture.service.stopBackgroundProcess("tenant",
                             "other-harness", id)).getCode());
@@ -2671,6 +2792,7 @@ class RuntimeBrokerServiceTest {
             assertTrue(fixture.transport.controls.isEmpty());
 
             // A stop the worker cannot prove keeps the hold.
+            // ワーカーが停止を確認できなければ保持を維持する。
             ToolExecutionRecord unproven = join(fixture.service
                     .stopBackgroundProcess("tenant", "harness", id));
             assertEquals(ToolExecutionRecord.State.PREPARED, unproven.getState());
@@ -2701,6 +2823,7 @@ class RuntimeBrokerServiceTest {
             assertEquals("call", fixture.transport.controls.get(1)
                     .get("targetOperationId"));
             // A settled row is not asked again, and the hold is gone.
+            // 確定済みの行に再び問い合わせることはなく、保持も解除されている。
             fixture.transport.controls.clear();
             assertEquals(ToolExecutionRecord.State.SETTLED, join(fixture.service
                     .stopBackgroundProcess("tenant", "harness", id)).getState());
@@ -2760,6 +2883,8 @@ class RuntimeBrokerServiceTest {
                     exitedAnswer);
             // The Shell ended on its own: release must learn it from the
             // owner and settle the row, not wedge on busy.
+            // Shell は自然終了した。解放時には所有者への問い合わせでこれを把握して行を確定し、busy
+            // のまま行き詰まらないようにする。
             assertTrue(join(fixture.service.release("harness", "runtime")));
 
             ToolExecutionRecord settled = fixture.executionRepository
@@ -2814,6 +2939,8 @@ class RuntimeBrokerServiceTest {
             // The shell is still running: the routine release observes the
             // hold, stops nothing and answers held — the run outlives its
             // turn by design (#13856).
+            // Shell はまだ実行中。通常の解放は保持を確認して何も停止せず、held を返す。処理がターンの終了
+            // 後も続くのは設計どおり（#13856）。
             fixture.transport.controlHandler = operation -> CompletableFuture
                     .completedFuture(Map.of("operationId", "call", "state", "running"));
             assertEquals("runtime_session_held",
@@ -2829,6 +2956,8 @@ class RuntimeBrokerServiceTest {
             // The shell then ended on its own: the next routine release
             // learns it from the owner, settles the row, and releases —
             // still without a stop ever being issued.
+            // その後 Shell が自然終了すると、次の通常の解放では所有者からそれを確認し、行を確定して解放
+            // する。停止要求は一度も出していない。
             Map<String, Object> exited = new LinkedHashMap<>();
             exited.put("operationId", "call");
             exited.put("state", "exited");
@@ -2863,6 +2992,9 @@ class RuntimeBrokerServiceTest {
         // on the optional is_monitor marker — a contract-valid monitor
         // payload that omits the marker starts a watch that must still own
         // a ledger row, or a routine release would pass around a live watch.
+        // #13930 R1-23。保持の系統は検証済みの toolName で決まり、任意の is_monitor マーカーには依存
+        // しない。マーカーを省いた正当な監視要求でも、開始した監視の台帳行が必要である。
+        // さもないと監視が続いている間に通常の解放が通ってしまう。
         String payload = "{\"toolName\":\"monitor\",\"input\":{\"command\":\"tail -f build.log\"}}";
         String digest = "sha256:" + HexFormat.of().formatHex(
                 MessageDigest.getInstance("SHA-256").digest(payload.getBytes(StandardCharsets.UTF_8)));
@@ -2906,6 +3038,8 @@ class RuntimeBrokerServiceTest {
 
             // A routine release refuses held by asking monitor-status only,
             // exactly as the marker-carrying case does.
+            // マーカーがある場合と同様、通常の解放では monitor-status だけを問い合わせ、held として拒否
+            // する。
             fixture.transport.controlHandler = operation -> CompletableFuture
                     .completedFuture(Map.of("operationId", "call", "state", "running",
                             "unitName", "qwen-mon-call"));
@@ -2925,6 +3059,8 @@ class RuntimeBrokerServiceTest {
         // The Monitor family rides the same hold-row shape as the Shell: a
         // routine release answers held and stops nothing, the drain issues
         // the watch's stop through its own maintenance kinds (#13856).
+        // Monitor は Shell と同じ形式の保持行を使う。通常の解放では held を返して何も停止せず、
+        // ドレインでは監視固有の保守操作で停止を要求する（#13856）。
         String payload = "{\"toolName\":\"monitor\",\"input\":{\"command\":\"tail -f build.log\",\"is_monitor\":true}}";
         String digest = "sha256:" + HexFormat.of().formatHex(
                 MessageDigest.getInstance("SHA-256").digest(payload.getBytes(StandardCharsets.UTF_8)));
@@ -2968,6 +3104,8 @@ class RuntimeBrokerServiceTest {
 
             // Live watch: the routine release holds, asks monitor-status
             // only, and never issues a stop.
+            // 稼働中の監視では、通常の解放は保持を維持し、monitor-status だけを問い合わせて停止要求を送ら
+            // ない。
             fixture.transport.controlHandler = operation -> CompletableFuture
                     .completedFuture(Map.of("operationId", "call", "state", "running",
                             "unitName", "qwen-mon-call"));
@@ -2986,6 +3124,8 @@ class RuntimeBrokerServiceTest {
 
             // The drain asks the watch to stop through monitor-stop; the
             // proven end settles the row and the release completes.
+            // ドレインでは monitor-stop で監視の停止を要求する。終了が確認されると行を確定し、解放が完了
+            // する。
             fixture.transport.controls.clear();
             fixture.transport.controlHandler = operation -> CompletableFuture
                     .completedFuture("monitor-stop".equals(operation.get("kind"))
@@ -3020,6 +3160,9 @@ class RuntimeBrokerServiceTest {
         // #13896: the Harness's own quota or idle stop rides the client
         // control route; the worker's exit evidence settles the hold row
         // there, so a routine release succeeds with no drain and no close.
+        // #13896。Harness 自身がクォータまたはアイドル状態を理由に停止する場合は、クライアントの制御経路
+        // を通る。そこでワーカーの終了証拠によって保持行が確定するため、ドレインや終了処理なしで通常の
+        // 解放が成功する。
         try (Fixture fixture = monitorFixture()) {
             ToolExecutionRecord invocation = startMonitorWatch(fixture);
             String rowId = invocation.getExecutionCallId() + ":process";
@@ -3040,6 +3183,7 @@ class RuntimeBrokerServiceTest {
                     "sessionKey", key, "operationId", invocation.getExecutionCallId(),
                     "targetOperationId", "call");
             // An unproven stop keeps the hold: the watch may still run.
+            // 停止が確認できない場合は保持を維持する。監視がまだ動いている可能性がある。
             Map<String, Object> unknown = Map.of("operationId", "call", "state", "unknown");
             fixture.transport.controlResult = CompletableFuture.completedFuture(unknown);
             assertEquals(unknown, join(fixture.service.control("harness", "runtime", stop)));
@@ -3070,6 +3214,8 @@ class RuntimeBrokerServiceTest {
         // the worker: a busy answer would block the whole Session, so the
         // routine release must answer held, and succeed once the stop's
         // evidence settles the row.
+        // 監視の自動停止がワーカーの応答待ちのまま、監視のターンが完了する。busy を返すとセッション全体
+        // を塞ぐので、通常の解放は held を返し、停止の証拠で行が確定した後に成功する必要がある。
         try (Fixture fixture = monitorFixture()) {
             ToolExecutionRecord invocation = startMonitorWatch(fixture);
             CompletableFuture<Object> answer = new CompletableFuture<>();
@@ -3097,6 +3243,9 @@ class RuntimeBrokerServiceTest {
         // A Monitor control runs unfenced, so its completion ends no fence
         // either: a stray end would hide the next fenced control from the
         // release's busy check and release the Session under it (#13896).
+        // Monitor の制御にはフェンスがないため、完了時にもフェンスを終了しない。余分な終了処理が入ると、
+        // 次のフェンス付き制御を解放時の busy 検査が見失い、その実行中にセッションを解放してしまう
+        // （#13896）。
         try (Fixture fixture = monitorFixture()) {
             ToolExecutionRecord invocation = startMonitorWatch(fixture);
             Map<String, Object> exited = Map.of("operationId", "call", "state", "exited",
@@ -3123,6 +3272,8 @@ class RuntimeBrokerServiceTest {
         // Both Monitor kinds are recovery kinds: a stop the quota owes must
         // reach the watch even once the Harness is draining, where ordinary
         // controls are refused.
+        // Monitor の2種類の操作はどちらも復旧用。通常の制御が拒否される Harness のドレイン中でも、
+        // クォータに伴う停止要求が監視へ届く必要がある。
         try (Fixture fixture = monitorFixture()) {
             ToolExecutionRecord invocation = startMonitorWatch(fixture);
             fixture.bindingRepository.requestHarnessDrain("tenant", "harness");
@@ -3148,6 +3299,8 @@ class RuntimeBrokerServiceTest {
             String rowId = invocation.getExecutionCallId() + ":process";
             // Another Harness Session's watch on the same binding, and a
             // background Shell of this one: neither is this Session's watch.
+            // 同じバインディングにある別の Harness セッションの監視と、このセッションのバックグラウンド
+            // Shell。どちらもこのセッションの監視には該当しない。
             fixture.executionRepository.findOrCreate(ToolExecutionRecord.prepared(
                     "foreign:process", "foreign:process", invocation.getBindingId(),
                     invocation.getRuntimeGeneration(), "other", "other-runtime", "prompt",
@@ -3162,6 +3315,8 @@ class RuntimeBrokerServiceTest {
                             "promptId", "prompt", "callId", "shell-call", "argsDigest", "digest")));
             // One Monitor watch per ownership field, each differing from
             // this Session's watch in exactly that field.
+            // 所有権を示す各フィールドについて、このセッションの監視とそのフィールドだけが異なる Monitor
+            // の監視を1つずつ用意する。
             Map<String, ToolExecutionRecord> strangers = Map.of(
                     "other-harness", ToolExecutionRecord.prepared("other-harness:process",
                             "other-harness:process", invocation.getBindingId(),
@@ -3203,6 +3358,7 @@ class RuntimeBrokerServiceTest {
                             "operationId", "missing", "targetOperationId", "call"),
                     // Ids no hold row can carry: the ledger's own id bounds
                     // refused them on the way in.
+                    // 台帳への登録時に ID の制約で拒否されるため、どの保持行にも現れない ID。
                     Map.of("kind", "monitor-stop", "sessionKey", key,
                             "operationId", invocation.getExecutionCallId() + "\0",
                             "targetOperationId", "call"),
@@ -3245,7 +3401,9 @@ class RuntimeBrokerServiceTest {
         return new Fixture(WORKSPACE_SCOPE, verifier);
     }
 
-    /** Starts one Monitor watch on "runtime"; its hold row is admitted live. */
+    /** Starts one Monitor watch on "runtime"; its hold row is admitted live.
+     * 「runtime」で Monitor の監視を1つ開始し、有効な保持行を受け付ける。
+     */
     private static ToolExecutionRecord startMonitorWatch(Fixture fixture) throws Exception {
         String payload = "{\"toolName\":\"monitor\",\"input\":{\"command\":\"tail -f build.log\",\"is_monitor\":true}}";
         String digest = "sha256:" + HexFormat.of().formatHex(
@@ -3322,6 +3480,8 @@ class RuntimeBrokerServiceTest {
             // through the maintenance route — never a speculative release,
             // whose busy answer the transport layer could never even
             // classify — and an unproven stop still answers busy.
+            // Shell はまだ実行中。ドレインの走査は保守経路から停止を要求する。応答の busy をトランスポート
+            // 層で分類できないため、見込みで解放を試すことはない。停止が確認できない場合も busy を返す。
             fixture.transport.controlHandler = operation -> CompletableFuture
                     .completedFuture(Map.of("operationId", "call", "state", "running"));
             assertEquals("runtime_session_busy",
@@ -3341,6 +3501,8 @@ class RuntimeBrokerServiceTest {
 
             // The stop worked: the owner now answers exited with evidence;
             // the next drain settles that evidence and releases for good.
+            // 停止に成功し、所有者が終了の証拠付きで exited を返す。次のドレインは証拠をもとに確定して解放
+            // を完了する。
             Map<String, Object> exited = new LinkedHashMap<>();
             exited.put("operationId", "call");
             exited.put("state", "exited");
@@ -3363,6 +3525,9 @@ class RuntimeBrokerServiceTest {
         // fresh SessionContext never had in memory: the sweep must rebuild
         // its work list from the repository, not from the in-memory index,
         // or the row answers busy forever (R3-56).
+        // 解放前に Broker が再起動すると、新しい SessionContext のメモリには存在しなかった :process
+        // 行が残る。走査はメモリ内の索引でなくリポジトリから対象一覧を復元しなければならず、さもないと
+        // その行は busy を返し続ける（R3-56）。
         try (Fixture fixture = new Fixture(WORKSPACE_SCOPE)) {
             RuntimeSessionRecord session = join(fixture.service.acquire(
                     "harness", "runtime", "bootstrap"));
@@ -3413,6 +3578,9 @@ class RuntimeBrokerServiceTest {
         // Monitor hold row, not just a Shell row. The row is admitted
         // straight through the repository, so the process-local index the
         // other monitor tests rely on stays empty.
+        // #13889 レビュー R1-47。永続データのみの走査でも Shell と Monitor の両方の保持行を発見できる
+        // 必要がある。この行はリポジトリから直接受け付けるため、ほかの Monitor テストが使うプロセス内の
+        // 索引は空のままになる。
         try (Fixture fixture = new Fixture(WORKSPACE_SCOPE)) {
             RuntimeSessionRecord session = join(fixture.service.acquire(
                     "harness", "runtime", "bootstrap"));
@@ -3479,6 +3647,10 @@ class RuntimeBrokerServiceTest {
         // Session was never released (the row's terminal state is not the
         // discharge; the Session's RELEASED record is), with discharged
         // holds, plain executions and foreign Harness Sessions left out.
+        // #13930 R1-2。再読み込みした Harness はこの読み取りで、終了時に必要なドレインを復元する。
+        // 対象は過去に開いた全 Runtime セッションの保持行で、保持が確定していてもセッションが未解放なら
+        // 含む。解除の証明は行の終端状態ではなく、セッションの RELEASED 記録である。解除済みの保持、
+        // 通常の実行、別の Harness セッションは除く。
         try (Fixture fixture = new Fixture(WORKSPACE_SCOPE)) {
             admitHold(fixture, "harness", "runtime-a", "call-a",
                     "background_v3_process");
@@ -3524,6 +3696,8 @@ class RuntimeBrokerServiceTest {
         // The answer must carry every live hold's Runtime Session, not just
         // the first page: a cursor that stops at 100 silently drops the
         // rest, and the restarted close never drains them.
+        // 最初のページだけでなく、有効な保持すべてについて Runtime セッションを返す。カーソルが100件で
+        // 停止すると残りが黙って除外され、再開した終了処理がそれらをドレインできない。
         try (Fixture fixture = new Fixture(WORKSPACE_SCOPE)) {
             Set<String> expected = new HashSet<>();
             for (int i = 0; i < 101; i++) {
@@ -3538,6 +3712,8 @@ class RuntimeBrokerServiceTest {
                     .listActiveHoldRuntimeSessionIds("harness"))));
             // #13986 review R1-9: the release state resolves in one read per
             // hundred candidates, never one point read per candidate.
+            // #13986 レビュー R1-9。解放状態の取得は候補100件につき読み取り1回とし、候補ごとの個別読み取り
+            // は行わない。
             assertEquals(2, fixture.sessionRepository.batchReads.get());
             assertEquals(0, fixture.sessionRepository.pointReads.get());
         }
@@ -3551,6 +3727,9 @@ class RuntimeBrokerServiceTest {
         // `runtime_session_held` while the run was live, the run's exit
         // settles the row, and the restart inventory must still owe the
         // drain until the Session's RELEASED record lands.
+        // #13986 レビュー（doudouOUC）。保持行が終端状態でも、Runtime セッションの解放は証明されない。
+        // 稼働中は通常の解放が runtime_session_held で拒否され、終了時に行が確定する。セッションの
+        // RELEASED 記録が入るまで、再起動時の一覧にはドレイン対象として残す必要がある。
         try (Fixture fixture = new Fixture(WORKSPACE_SCOPE)) {
             ToolExecutionRecord hold = admitHold(fixture, "harness",
                     "runtime-held", "call-h", "background_v3_process");
@@ -3592,6 +3771,8 @@ class RuntimeBrokerServiceTest {
         // #13533 B1: a natural exit before a Broker restart must still
         // settle from evidence when the Session is re-acquired — the scan
         // otherwise skips PREPARED `:process` rows forever.
+        // #13533 B1。Broker 再起動前に自然終了していれば、セッションを再取得した際も証拠に基づいて確定
+        // できる必要がある。さもないと走査は PREPARED の :process 行を以後も無視し続ける。
         var source = newDataSource("broker-recovery");
         var bindings = new JdbcRuntimeBindingRepository(source,
                 new AesGcmSecretProtector("test", new byte[32]));
@@ -3630,6 +3811,8 @@ class RuntimeBrokerServiceTest {
     void reacquireKeepsAnUnprovableBackgroundProcessHold() throws Exception {
         // The same scan arm must never settle what the owner cannot prove:
         // an unknown answer keeps the row and its hold.
+        // 同じ走査処理でも、所有者が確認できないものを確定してはならない。unknown という応答なら行も保持
+        // も残す。
         var source = newDataSource("broker-recovery");
         var bindings = new JdbcRuntimeBindingRepository(source,
                 new AesGcmSecretProtector("test", new byte[32]));
@@ -3659,6 +3842,8 @@ class RuntimeBrokerServiceTest {
                     executions.findByExecutionCallId(processId).getState());
             // The re-acquired hold is unproven: the routine release answers
             // held, and the scan never issued a stop for it.
+            // 再取得した保持について終了の確証がない。通常の解放は held を返し、走査は停止要求を出してい
+            // ない。
             assertEquals("runtime_session_held",
                     failure(service.release(recovery.session.getSession()
                             .getHarnessSessionId(), recovery.session
@@ -3674,6 +3859,8 @@ class RuntimeBrokerServiceTest {
         // #13889 review R1-48: the backfill that reaches a post-restart hold
         // was pinned only on the routine arm. A drain must issue the stop
         // and settle the row, not merely refuse busy.
+        // #13889 レビュー R1-48。再起動後の保持を拾う補完処理は、従来は通常の解放でのみ検証していた。
+        // ドレインの場合は busy で拒否するだけでなく、停止を要求して行を確定する必要がある。
         var source = newDataSource("broker-recovery");
         var bindings = new JdbcRuntimeBindingRepository(source,
                 new AesGcmSecretProtector("test", new byte[32]));
@@ -3719,6 +3906,8 @@ class RuntimeBrokerServiceTest {
         // #13889 review R1-48: an unproven stop keeps the hold and answers
         // busy; a speculative settle would tear the Runtime down under a
         // live run.
+        // #13889 レビュー R1-48。停止の証拠がない場合は保持を残して busy を返す。見込みで確定すると、
+        // 処理が稼働している間に Runtime を破棄してしまう。
         var source = newDataSource("broker-recovery");
         var bindings = new JdbcRuntimeBindingRepository(source,
                 new AesGcmSecretProtector("test", new byte[32]));
@@ -3759,6 +3948,8 @@ class RuntimeBrokerServiceTest {
     void reacquireNeverFailsAnAcquireOnAnObservationFailure() throws Exception {
         // The observation is best-effort maintenance: a broken control
         // channel keeps the row's hold and must not fail the acquire.
+        // 状態の観測は可能な範囲で行う保守処理。制御チャネルが故障しても行の保持を維持し、取得を失敗させ
+        // てはならない。
         var source = newDataSource("broker-recovery");
         var bindings = new JdbcRuntimeBindingRepository(source,
                 new AesGcmSecretProtector("test", new byte[32]));
@@ -3792,6 +3983,8 @@ class RuntimeBrokerServiceTest {
     void reacquireSkipsABackgroundRowWhoseInvocationIsGone() throws Exception {
         // A row whose start invocation is not in the repository is nobody's
         // to observe: the scan skips it without asking the owner anything.
+        // 開始時の呼び出しをリポジトリで確認できない行は、観測する所有者を特定できない。
+        // 走査は所有者に問い合わせずにその行を飛ばす。
         var source = newDataSource("broker-recovery");
         var bindings = new JdbcRuntimeBindingRepository(source,
                 new AesGcmSecretProtector("test", new byte[32]));
@@ -3834,6 +4027,7 @@ class RuntimeBrokerServiceTest {
     void reacquireNeverWaitsOnABackgroundObservation() throws Exception {
         // The scan's observation is maintenance, not a gate: an acquire
         // must complete while the observation's control is still in flight.
+        // 走査時の観測は保守処理である。観測用の制御が処理中でも取得は完了できなければならない。
         var source = newDataSource("broker-recovery");
         var bindings = new JdbcRuntimeBindingRepository(source,
                 new AesGcmSecretProtector("test", new byte[32]));
@@ -3876,6 +4070,8 @@ class RuntimeBrokerServiceTest {
         // A scan observation outstanding at release must not hold
         // activeControls past the sweep's own proof: the sweep settles the
         // row and the release succeeds (#13830 review).
+        // 解放時に走査の観測が未完了でも、解放処理自身の走査で証拠を得た後まで activeControls を保持して
+        // はならない。走査で行を確定し、解放が成功する（#13830 レビュー）。
         var source = newDataSource("broker-recovery");
         var bindings = new JdbcRuntimeBindingRepository(source,
                 new AesGcmSecretProtector("test", new byte[32]));
@@ -3916,7 +4112,9 @@ class RuntimeBrokerServiceTest {
         }
     }
 
-    /** Seeds a settled-detached invocation plus its live `:process` row. */
+    /** Seeds a settled-detached invocation plus its live `:process` row.
+     * 切り離した状態で確定済みの呼び出しと、まだ有効な :process 行を用意する。
+     */
     private static String admitDetachedBackgroundProcess(
             RuntimeBindingRepository bindings,
             RuntimeSessionRepository sessions,
@@ -4008,6 +4206,7 @@ class RuntimeBrokerServiceTest {
 
             // One drain begins while the stop evidence already came back:
             // the swept row settles in the same attempt.
+            // ドレイン開始時には停止の証拠がすでに返っているため、その1回の走査で行を確定する。
             fixture.transport.controlHandler = operation -> CompletableFuture
                     .completedFuture("shell-terminate".equals(operation.get("kind"))
                             ? Map.of("operationId", "call", "state", "exited",
@@ -4069,6 +4268,8 @@ class RuntimeBrokerServiceTest {
 
             // Cancelling the derived row must never settle a live process as
             // cancelled: it settles only on the owner's stop evidence.
+            // 派生行をキャンセルしても、稼働中のプロセスをキャンセル済みとして確定してはならない。
+            // 所有者が停止の証拠を返したときだけ確定する。
             assertEquals("runtime_execution_conflict",
                     failure(fixture.service.cancelExecution("harness", "runtime",
                             prepared.getExecutionCallId() + ":process")).getCode());
@@ -4137,6 +4338,8 @@ class RuntimeBrokerServiceTest {
                             .getCode());
             // The refused acknowledge left no control behind: the release
             // afterwards sweeps the row and completes, never answers busy.
+            // 確認応答が拒否されても制御操作は残らない。その後の解放は行を走査して完了し、busy
+            // を返さない。
             fixture.transport.controlResult = CompletableFuture.completedFuture(
                     Map.of("operationId", "call", "state", "exited",
                             "evidence", Map.of("exitCode", 0)));
@@ -4187,6 +4390,8 @@ class RuntimeBrokerServiceTest {
             // Two releases of one Session share one sweep and one Runtime
             // release: while the first attempt's status control is in
             // flight, the second must join it, never sweep against it.
+            // 同一セッションの2つの解放は、1回の走査と1回の Runtime 解放を共有する。
+            // 先の要求が状態を問い合わせている間、後の要求はその結果を待ち、並行して走査しない。
             java.util.concurrent.CountDownLatch entered =
                     new java.util.concurrent.CountDownLatch(1);
             CompletableFuture<Object> firstControl =
@@ -4234,6 +4439,8 @@ class RuntimeBrokerServiceTest {
                                     "publicationId", "pub-1")));
             // Something besides the Session's background processes still
             // runs: no drain may fire, the refusal stands as-is.
+            // セッションのバックグラウンドプロセス以外にも稼働中の処理がある。ドレインは開始せず、
+            // 拒否の結果をそのまま返す。
             assertEquals("runtime_session_busy",
                     failure(fixture.service.release("harness", "runtime")).getCode());
             assertEquals(0, fixture.transport.releaseCalls.get());
@@ -4557,6 +4764,8 @@ class RuntimeBrokerServiceTest {
         // The fake-clock DataSource shim keeps the JDBC claim renewals
         // stamping lease ends from the MutableClock that recoverLost
         // advances, like the slow transactions of a loaded runner.
+        // テスト用 DataSource を介し、JDBC で操作権を更新するときは recoverLost が進める MutableClock
+        // からリース終了時刻を記録する。負荷の高い実行環境の遅いトランザクションを模している。
         MutableClock clock = new MutableClock(START);
         var source = fakeClockDataSource(newDataSource("slow-cleanup"), clock);
         SlowRecoveryBindingRepository bindings =
@@ -4580,6 +4789,9 @@ class RuntimeBrokerServiceTest {
             // JDBC transactions of a loaded CI runner; only the inline
             // renewal between cleanup steps keeps the claim live, so this
             // answered runtime_provision_fenced before (#13017).
+            // 負荷の高い CI の遅い JDBC トランザクションと同様、recoverLost のたびに有効期間2秒の操作権を
+            // 1.2秒消費する。後片付けの各段階の合間に直接更新して初めて操作権を維持できる。
+            // 従来は runtime_provision_fenced が返っていた（#13017）。
             assertEquals("runtime_broker_runtime_lost",
                     failure(service.warm("slow-cleanup-harness")).getCode());
             assertEquals(RuntimeBindingRecord.State.LOST,
@@ -4609,6 +4821,8 @@ class RuntimeBrokerServiceTest {
                 // must still fence rather than march on with a dead claim.
                 // The stored claim deadline moves into the past so the
                 // repository's own clock judges the lapse.
+                // 1段階の処理だけで操作リース全体を超えた場合、期限切れの操作権で続行せずフェンスで止める。
+                // 保存済みの操作権の期限を過去に移し、リポジトリの時計で失効を判定する。
                 expire(source, "ma_runtime_binding", "operation_lease_until",
                         "binding_id", lost.getBindingId());
                 return super.reconcile(request, seed,
@@ -4633,6 +4847,8 @@ class RuntimeBrokerServiceTest {
         // The fake-clock DataSource shim keeps the JDBC claim renewals
         // stamping lease ends from the MutableClock that the slow
         // recoverLost/reconcile steps advance.
+        // テスト用 DataSource を介し、JDBC で操作権を更新するときは、時間のかかる recoverLost と照合の各
+        // 段階で進める MutableClock からリース終了時刻を記録する。
         MutableClock clock = new MutableClock(START);
         var source = fakeClockDataSource(newDataSource("slow-reconcile"), clock);
         SlowRecoveryBindingRepository bindings =
@@ -4666,6 +4882,9 @@ class RuntimeBrokerServiceTest {
             // 2s claim; without the stretch renew before the provisioner
             // call the post-step renewal at 2.4s meets a claim that lapsed
             // at 2s and this answers runtime_provision_fenced.
+            // 有効期間2秒の操作権のうち、recoverLost が1.2秒、照合も1.2秒使う。プロビジョナー呼び出し前の
+            // 延長がなければ、2.4秒時点の事後更新ではすでに2秒で失効しており、runtime_provision_fenced
+            // を返す。
             assertEquals("runtime_broker_runtime_lost",
                     failure(service.warm("slow-reconcile-harness")).getCode());
             assertEquals(RuntimeBindingRecord.State.LOST,
@@ -4700,6 +4919,11 @@ class RuntimeBrokerServiceTest {
                 // complete asynchronously: a synchronous sleep inside the
                 // supplier only delays arming orTimeout instead of tripping
                 // it, and MutableClock cannot move the delayer.
+                // 4秒のリースのうち 3000ms（0.75L）は、同梱の呼び出し先が宣言する待ち時間に相当する。
+                // 各段階で操作権を更新するため、毎回観測を打ち切ってバインディングを LOST のままにせず、
+                // 最後まで進んで RELEASED になる必要がある。future は非同期で完了させる。supplier 内で同期的
+                // に待つと orTimeout が有効になるのが遅れるだけで、MutableClock では遅延処理の時計を進められ
+                // ない。
                 return CompletableFuture.supplyAsync(
                         () -> RuntimeObservation.notFound(
                                 lost.getLossEvidence(),
@@ -4753,6 +4977,8 @@ class RuntimeBrokerServiceTest {
                 // 3.5s of a 3s lease: without the step's own renewal ticks
                 // the claim lapses mid-wait and the post-step renewal
                 // fences; with them the chain finishes RELEASED.
+                // リース3秒に対し待機は3.5秒。段階内で定期更新しないと待機中に操作権が切れ、事後更新は
+                // フェンスで止まる。更新があれば一連の処理は RELEASED で終わる。
                 return CompletableFuture.supplyAsync(
                         () -> RuntimeObservation.notFound(
                                 lost.getLossEvidence(),
@@ -4820,6 +5046,8 @@ class RuntimeBrokerServiceTest {
             // The reconcile never answers; when the step bound cuts it the
             // caller must hear a named, retryable timeout rather than a raw
             // TimeoutException or a silent "no observation".
+            // 照合が応答しない場合、段階ごとの期限で打ち切って、識別可能で再試行できるタイムアウトを
+            // 呼び出し元に伝える。生の TimeoutException や暗黙の「観測なし」扱いにはしない。
             assertEquals("runtime_broker_reconcile_timeout",
                     failure(service.recoverBinding(lost.getBindingId(),
                             lost.getGeneration())).getCode());
@@ -4863,6 +5091,8 @@ class RuntimeBrokerServiceTest {
             // The observation hangs; the step backstop (2x the 2s lease)
             // must settle the maintenance call with a named timeout well
             // before the 4x-lease outer backstop would.
+            // 観測が応答しない。2秒のリースの2倍に設定した段階ごとの制限で、リースの4倍の外側の制限より
+            // 早く、保守呼び出しを識別可能なタイムアウトで完了させる。
             RuntimeBrokerException timeout = assertTimeoutPreemptively(
                     Duration.ofMillis(5200),
                     () -> failure(service.recoverBinding(
@@ -4878,6 +5108,8 @@ class RuntimeBrokerServiceTest {
         // The fake-clock DataSource shim keeps the JDBC claim renewals
         // stamping lease ends from the MutableClock that the slow
         // cleanup/recoverResources steps advance.
+        // テスト用 DataSource を介し、JDBC で操作権を更新するときは、遅い後片付けと recoverResources
+        // が進める MutableClock からリース終了時刻を記録する。
         MutableClock clock = new MutableClock(START);
         var source = fakeClockDataSource(newDataSource("slow-resources"), clock);
         SlowRecoveryBindingRepository bindings =
@@ -4896,6 +5128,8 @@ class RuntimeBrokerServiceTest {
                 // The stores match the cleanup against record_version, so
                 // the provisioner must see the version-current record, not
                 // a pre-renewal snapshot.
+                // 各ストアは後片付けを record_version と照合する。プロビジョナーには更新前のスナップショット
+                // でなく、最新版のレコードを渡す必要がある。
                 assertEquals(
                         bindings.findById(binding.getBindingId())
                                 .getVersion(),
@@ -4922,6 +5156,9 @@ class RuntimeBrokerServiceTest {
             // resource recovery another 0.9s of the 2s claim, so without
             // the renew handed to the provisioner the final renewal meets
             // a lapsed claim and fences AFTER the destructive step ran.
+            // recoverResources に到達するのは管理対象コンテキストの後片付けだけである。操作権は2秒だが
+            // recoverLost の2回で2.4秒、リソース復旧でさらに0.9秒を使う。プロビジョナーに更新処理を渡さ
+            // ないと、破壊的な処理を終えた後の最終更新で期限切れになり、フェンスで止まる。
             RuntimeBindingRecord recovered = join(service.recoverBinding(
                     lost.getBindingId(), lost.getGeneration()));
             assertEquals(RuntimeBindingRecord.State.RELEASED,
@@ -4954,6 +5191,8 @@ class RuntimeBrokerServiceTest {
                     RuntimeLease lease) {
                 // Asynchronous so the chain suspends: only then is the
                 // outer backstop armed early enough to fire mid-chain.
+                // 一連の処理が中断して待てるよう非同期にする。これにより、処理途中で発動できる時点に外側の
+                // 時間制限が有効になる。
                 return CompletableFuture.supplyAsync(
                         () -> RuntimeObservation.notFound(
                                 lost.getLossEvidence(),
@@ -4981,6 +5220,9 @@ class RuntimeBrokerServiceTest {
             // the 4x-lease outer backstop lets it finish RELEASED; the old
             // whole-lease outer bound would cut it mid-chain with a raw
             // TimeoutException.
+            // 全体の実時間は約5.3秒（recoverLost が1.8秒、観測が1.7秒、再度の recoverLost が1.8秒）で、
+            // 3秒のリース1回分を超える。各段階で更新し個別に時間を制限するため、リースの4倍の外側の制限内
+            // に RELEASED で終わる。旧来のリース1回分の制限では途中で生の TimeoutException が発生した。
             RuntimeBindingRecord recovered = service.recoverBinding(
                     lost.getBindingId(), lost.getGeneration())
                     .toCompletableFuture().get(12, TimeUnit.SECONDS);
@@ -5038,6 +5280,8 @@ class RuntimeBrokerServiceTest {
             // The runtime accepts the attest connection and never answers;
             // the step bound (2/3 of the 6s lease) must cut it with a named
             // timeout well before the 4x-lease backstop.
+            // Runtime は証明用の接続を受け入れるが応答しない。段階ごとの制限（6秒のリースの3分の2）で、
+            // リースの4倍の制限より早く識別可能なタイムアウトを返す必要がある。
             RuntimeBrokerException timeout = assertTimeoutPreemptively(
                     Duration.ofMillis(5200),
                     () -> failure(service.recoverBinding(
@@ -5067,6 +5311,8 @@ class RuntimeBrokerServiceTest {
                 // 2.4s of a 1.5s lease: the destructive step outlasts the
                 // claim it started with; only the step's own renewal keeps
                 // it live for the finishLostRecovery that follows.
+                // リース1.5秒に対して2.4秒かかる。破壊的な段階は開始時の操作権の期限を超えるため、
+                // その段階自身の更新だけが後続の finishLostRecovery まで操作権を維持する。
                 return CompletableFuture.runAsync(() -> { },
                         CompletableFuture.delayedExecutor(2400,
                                 TimeUnit.MILLISECONDS));
@@ -5093,7 +5339,9 @@ class RuntimeBrokerServiceTest {
         }
     }
 
-    /** Holds the evidence CAS until a renewal-thread tick lands (bounded). */
+    /** Holds the evidence CAS until a renewal-thread tick lands (bounded).
+     * 更新スレッドの定期処理が1回入るまで、上限時間内で証拠の CAS を待機させる。
+     */
     private static final class TickWindowRepository
             extends DelegatingBindingRepository {
         final AtomicInteger ticks = new AtomicInteger();
@@ -5181,6 +5429,8 @@ class RuntimeBrokerServiceTest {
             // The reconcile leg settles fast; if its step renewal kept
             // ticking, a tick would land in the held evidence-CAS window
             // and the version bump would fence the write.
+            // 照合はすぐに終わる。段階の更新がその後も動くと、証拠の CAS を待たせている間にバージョンが
+            // 上がり、書き込みはフェンスで拒否される。
             RuntimeBindingRecord recovered = service.recoverBinding(
                     ready.getBindingId(), ready.getGeneration())
                     .toCompletableFuture().get(10, TimeUnit.SECONDS);
@@ -5309,6 +5559,8 @@ class RuntimeBrokerServiceTest {
             // Renewal first ticks after a third of the lease in wall time,
             // so the lease lapses before renewal notices while this process
             // still serves the invocation.
+            // 初回更新は実時間でリース期間の3分の1が経過した後。このプロセスがまだ呼び出しを処理している間
+            // に、更新処理が気付くより先にリースが失効する。
             expire(fixture.dataSource, "ma_tool_execution",
                     "dispatch_lease_until", "execution_call_id",
                     created.getExecutionCallId());
@@ -5568,6 +5820,7 @@ class RuntimeBrokerServiceTest {
 
             // Only the repository sees the lease lapse; this broker's clock
             // lags behind it.
+            // リースの失効を認識しているのはリポジトリだけで、この Broker の時計は遅れている。
             repositoryClock.advance(Duration.ofHours(2));
             acknowledgement.complete(Map.of("state", "settled", "result",
                     Map.of("executionStatus", "cancelled")));
@@ -5604,6 +5857,7 @@ class RuntimeBrokerServiceTest {
 
             // This broker's clock runs ahead, but the repository still
             // holds the claim live, so the conflict is real.
+            // この Broker の時計は進んでいるが、リポジトリ上の操作権はまだ有効なので、実際に競合している。
             serviceClock.advance(Duration.ofHours(2));
             executions.rejectWrites = true;
             acknowledgement.complete(Map.of("state", "settled", "result",
@@ -5633,6 +5887,7 @@ class RuntimeBrokerServiceTest {
                     reference("runtime", "digest")));
 
             // Only the repository sees the lease lapse.
+            // リースの失効を認識しているのはリポジトリだけである。
             expire(source, "ma_tool_execution", "dispatch_lease_until",
                     "execution_call_id", created.getExecutionCallId());
             result.complete(Map.of("executionStatus", "success"));
@@ -5659,6 +5914,7 @@ class RuntimeBrokerServiceTest {
             executions.requestCancel("manual", executing.getVersion());
 
             // This broker's clock lags; the repository sees the lapse.
+            // この Broker の時計は遅れているが、リポジトリでは失効を確認できる。
             repositoryClock.advance(Duration.ofHours(2));
             ToolExecutionRecord cancelled = join(service.cancelExecution(
                     "harness", "runtime", "manual"));
@@ -5684,6 +5940,8 @@ class RuntimeBrokerServiceTest {
 
             // This broker's clock runs ahead, but another broker still holds
             // the claim live, so the stop has to reach the Runtime.
+            // この Broker の時計は進んでいるが、別の Broker が有効な操作権を保持しているため、停止要求を
+            // Runtime に届ける必要がある。
             serviceClock.advance(Duration.ofHours(2));
             ToolExecutionRecord cancelled = join(service.cancelExecution(
                     "harness", "runtime", "manual"));
@@ -5709,6 +5967,7 @@ class RuntimeBrokerServiceTest {
                     Duration.ofMinutes(1));
 
             // This broker's clock lags; the repository sees the lapse.
+            // この Broker の時計は遅れているが、リポジトリでは失効を確認できる。
             repositoryClock.advance(Duration.ofHours(2));
             ToolExecutionRecord retried = join(service.createExecution(
                     "harness", "runtime", "key",
@@ -5739,6 +5998,8 @@ class RuntimeBrokerServiceTest {
                     new AtomicReference<>();
             // A retry fencing through beginDispatch holds a dispatches
             // entry for a record nothing here is running.
+            // beginDispatch のフェンスで止まった再試行が、ここでは何も実行していないレコードの dispatches
+            // エントリを保持している。
             executions.beforeClaim = () -> nested.set(join(
                     service.cancelExecution("harness", "runtime",
                             "manual")));
@@ -5770,6 +6031,8 @@ class RuntimeBrokerServiceTest {
             seedExecuting(executions, session, "other", Duration.ofHours(1));
             // The claim holder settles the record after the cancel request
             // is recorded but before the fence claims it.
+            // キャンセル要求を記録した後、フェンスが操作権を取得する前に、それまでの操作権の保持者が
+            // レコードを確定する。
             executions.beforeClaim = () -> {
                 ToolExecutionRecord current = executions
                         .findByExecutionCallId("manual");
@@ -5831,6 +6094,8 @@ class RuntimeBrokerServiceTest {
 
             // Nothing ran, so the lapsed DISPATCHING claim stays as it was
             // for a retry instead of being claimed again with no dispatcher.
+            // 何も実行されなかったため、期限切れの DISPATCHING の操作権は再試行用に保持する。
+            // ディスパッチする処理がいないまま取り直すことはしない。
             ToolExecutionRecord stalled = executions
                     .findByExecutionCallId("execution");
             assertEquals(ToolExecutionRecord.State.DISPATCHING,
@@ -5873,6 +6138,8 @@ class RuntimeBrokerServiceTest {
             executions.rejectWrites = true;
             // After the cancel's settle gives up, the invocation's own
             // completion settles the record before the fence claims it.
+            // キャンセル側が確定を断念した後、フェンスが操作権を取得する前に、呼び出し自身の完了によって
+            // レコードが確定する。
             executions.beforeClaim = () -> {
                 executions.rejectWrites = false;
                 ToolExecutionRecord current = executions
@@ -5928,6 +6195,8 @@ class RuntimeBrokerServiceTest {
 
             // The claim is still live, so a settle that cannot land is a
             // real conflict rather than a lapse to fence.
+            // 操作権はまだ有効である。確定できないのは実際の競合であり、失効をフェンスで処理する場合とは
+            // 異なる。
             executions.rejectWrites = true;
             acknowledgement.complete(Map.of("state", "settled", "result",
                     Map.of("executionStatus", "cancelled")));
@@ -5975,6 +6244,8 @@ class RuntimeBrokerServiceTest {
 
             // The failed invocation is written as UNKNOWN; a cancel that
             // observes that write must not treat it as still running.
+            // 失敗した呼び出しは UNKNOWN として記録される。これを読み取ったキャンセル処理は、実行中として
+            // 扱ってはならない。
             result.completeExceptionally(
                     new IllegalStateException("connection lost"));
 
@@ -6043,6 +6314,7 @@ class RuntimeBrokerServiceTest {
             assertNull(fixture.resolver.lastHarness.get());
             assertEquals(0, fixture.transport.acquireCalls.get());
             // Opaque ids inside the worker's alphabet stay admitted in both positions.
+            // ワーカーが許す文字だけを使った不透明な ID は、どちらの位置でも受け付ける。
             for (String id : List.of("harness-1", "runtime-session-1", PROVIDER_SESSION,
                     "turn_0123abcd", "v1.2")) {
                 join(fixture.service.acquire(id, id, "bootstrap"));
@@ -6073,6 +6345,8 @@ class RuntimeBrokerServiceTest {
     void pathSafeIdsAdmitExactlyTheWorkersAsciiAllowList() {
         // The worker's envelope rule, character by character (TypeScript
         // pins the same set in managed-runtime-provider-protocol.test.ts).
+        // ワーカーのエンベロープで許す文字を1文字ずつ検証する。TypeScript 側も
+        // managed-runtime-provider-protocol.test.ts で同じ集合を検証する。
         StringBuilder admitted = new StringBuilder();
         for (char character = 0; character < 0x80; character++) {
             try {
@@ -6080,11 +6354,13 @@ class RuntimeBrokerServiceTest {
                 admitted.append(character);
             } catch (IllegalArgumentException refused) {
                 // Outside the allow-list.
+                // 許可する文字の一覧に含まれない。
             }
         }
         assertEquals("-.0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz",
                 admitted.toString());
         // Letters and digits outside ASCII stay outside it too.
+        // ASCII 以外の英数字も許可する文字に含まれない。
         for (String id : List.of("a\u00e9b", "a\u4e2db", "a\u0430b", "a\u0663b", "a\uff11b")) {
             assertThrows(IllegalArgumentException.class,
                     () -> BrokerValues.requirePathSafe(id, "id"), id);
@@ -6099,6 +6375,10 @@ class RuntimeBrokerServiceTest {
         // close drain maps idempotently"): widening one side without the
         // other makes every legitimate Broker answer fail the worker's
         // validator, and the load degrades to restoring nothing (#13986 R1-5).
+        // 上では文字集合、ここでは長さの上限512を検証する。TypeScript 側も
+        // hosted-workspace-broker.test.ts で、終了時のドレインが冪等に対応付ける ID の形式について同じ
+        // 境界を検証する。一方だけを広げると Broker の正当な応答までワーカーの検証に失敗し、読み込みでは
+        // 何も復元できなくなる（#13986 R1-5）。
         BrokerValues.requirePathSafe("x".repeat(512), "id");
         assertThrows(IllegalArgumentException.class,
                 () -> BrokerValues.requirePathSafe("x".repeat(513), "id"));
@@ -6132,6 +6412,7 @@ class RuntimeBrokerServiceTest {
             assertTrue(!invalidPayload.isRetryable());
             // The JSON writer would send each of these as "p?", whether the
             // lone surrogate is a high or a low one.
+            // 単独のサロゲートが上位でも下位でも、JSON ライターはこれらをすべて「p?」として送る。
             for (String surrogate : List.of("\uD800", "\uDC00")) {
                 for (String field : List.of("promptId", "callId",
                         "argsDigest")) {
@@ -6147,10 +6428,12 @@ class RuntimeBrokerServiceTest {
                             refusal.getCode(), field);
                     // The identity check refuses it, before the whole
                     // reference is checked.
+                    // 参照全体を検証する前に識別子の検査で拒否する。
                     assertEquals("reference " + field + " is invalid",
                             refusal.getMessage());
                 }
                 // The Worker would run the rewritten tool name or input.
+                // ワーカーは書き換わった後のツール名または入力で実行することになる。
                 for (Map<String, Object> call : List.<Map<String, Object>>of(
                         Map.of("toolName", "read" + surrogate,
                                 "input", Map.of()),
@@ -6183,6 +6466,8 @@ class RuntimeBrokerServiceTest {
             // A raw one, which the UTF-8 encoder would turn into '?', then
             // plain ASCII text where only the parsed payload shows the
             // surrogates the Worker would receive as '?'.
+            // 一方は UTF-8 エンコーダーが「?」に変える生のサロゲート。もう一方は通常の ASCII テキストで、
+            // 解析後のペイロードにだけサロゲートが現れ、ワーカーには「?」として届く。
             for (String payload : List.of(
                     "{\"toolName\":\"read_file\",\"input\":{\"path\":\"a\ud800\"}}",
                     "{\"toolName\":\"read\\ud800\",\"input\":{}}",
@@ -6578,7 +6863,7 @@ class RuntimeBrokerServiceTest {
                 serviceClock, () -> "execution");
     }
 
-    /** The raw JDBC ledger behind an instrumented execution wrapper. */
+    /** The raw JDBC ledger behind an instrumented execution wrapper. （計測用の実行ラッパーの背後にある JDBC 台帳本体。） */
     private static ToolExecutionRepository nativeExecutions(
             ToolExecutionRepository executions) {
         if (executions instanceof HookedExecutionRepository hooked) {
@@ -6609,6 +6894,13 @@ class RuntimeBrokerServiceTest {
      * claim lapses at the advance and cannot be renewed. Waiting for a newer
      * record version instead could be satisfied by a renewal that landed just
      * before the advance.
+     *
+     * 時計を1刻み進め、進めた時刻で更新が行われるまで待つ。更新は現在時刻からリース期限を記録する
+     * ため、最後の記録が現在の読み値による限り、時刻を進める前の更新では期限は変わらず、進めた後の
+     * 更新だけが期限をちょうど1刻み延ばす。初めて時計を進める前など、最後に記録した時刻が現在の読み
+     * 値と一致するときだけ呼ぶ。刻みはリースより短くする。そうしないと進めた瞬間に操作権が切れ、
+     * 更新できない。レコードの版が上がるのを待つだけでは、時刻を進める直前の更新でも条件を満たして
+     * しまう。
      */
     private static void advanceAndAwaitRenewal(MutableClock clock,
             Duration step, Supplier<Instant> leaseEnd, String leaseName) {
@@ -7096,6 +7388,7 @@ class RuntimeBrokerServiceTest {
                     fixture.service.reconcileExecution("harness", "runtime",
                             unknown.getExecutionCallId())).getCode());
             // A retired binding is not released again on every poll.
+            // 廃止済みのバインディングはポーリングのたびに解放し直さない。
             assertEquals(releases, fixture.provisioner.releaseCalls.get());
             assertEquals(0, fixture.transport.statusCalls.get());
             assertUnknownAndNotReplayed(fixture, unknown);
@@ -7170,6 +7463,7 @@ class RuntimeBrokerServiceTest {
             }
             assertEquals(0, fixture.transport.statusCalls.get());
             // One failed call for the UNKNOWN record, one for the settled one.
+            // UNKNOWN の記録と確定済みの記録について、それぞれ1回の呼び出しが失敗する。
             assertEquals(2, fixture.transport.executeCalls.get());
             assertEquals(ToolExecutionRecord.State.UNKNOWN,
                     fixture.executionRepository.findByExecutionCallId(
@@ -7264,6 +7558,8 @@ class RuntimeBrokerServiceTest {
 
             // Bounded here too, so a missing service timeout fails the test
             // instead of hanging it.
+            // ここにも時間制限を設け、サービスのタイムアウトが欠けていれば、テストが停止したままにならず
+            // 失敗するようにする。
             RuntimeBrokerException timedOut = failure(
                     fixture.service.reconcileExecution("harness", "runtime",
                             unknown.getExecutionCallId())
@@ -7273,6 +7569,7 @@ class RuntimeBrokerServiceTest {
                     timedOut.getCode());
             assertTrue(timedOut.isRetryable());
             // An answer after the timeout is dropped; the next poll asks.
+            // タイムアウト後の応答は捨て、次のポーリングで改めて問い合わせる。
             hung.complete(Map.of("state", "settled", "result",
                     Map.of("executionStatus", "error")));
             assertUnknownAndNotReplayed(fixture, unknown);
@@ -7311,6 +7608,7 @@ class RuntimeBrokerServiceTest {
                 () -> fixture.service.reconcileExecution("harness",
                         "runtime", unknown.getExecutionCallId()));
         // A Runtime answer that still arrives is evidence all the same.
+        // それでも Runtime の応答が届いたなら、それは証拠として扱える。
         status.complete(Map.of("state", "settled", "result",
                 Map.of("executionStatus", "success")));
         assertEquals(ToolExecutionRecord.State.SETTLED,
@@ -7433,6 +7731,7 @@ class RuntimeBrokerServiceTest {
             ToolExecutionRecord unknown = unknownExecution(fixture);
             try (RuntimeBrokerService restarted = restartedService(fixture)) {
                 // Another scope may reuse the Runtime Session id.
+                // 別のスコープで同じ Runtime セッション ID が使われる場合がある。
                 fixture.resolver.result =
                         CompletableFuture.completedFuture(SESSION_SCOPE);
                 join(restarted.acquire("harness-b", "runtime", "bootstrap"));
@@ -7491,6 +7790,9 @@ class RuntimeBrokerServiceTest {
             // Another owner holds the binding, so retiring the dead lease
             // here drops the local route but leaves the row READY. The stored
             // operation deadline moves into the past so the claim can be taken.
+            // 別の所有者がバインディングを保持しているため、ここで無効なリースを廃止してもローカル経路が
+            // 消えるだけで、行は READY のままになる。保存済みの操作期限を過去に移し、操作権を取得できる
+            // ようにする。
             expire(fixture.dataSource, "ma_runtime_binding",
                     "operation_lease_until", "binding_id", "binding-1");
             assertEquals("other-broker", fixture.bindingRepository
@@ -7511,6 +7813,8 @@ class RuntimeBrokerServiceTest {
 
             // This process released that worker, so it cannot answer even
             // though the lease still reports usable and the row is READY.
+            // このプロセスがそのワーカーを解放したので、リースが引き続き利用可能で行が READY でも、
+            // ワーカーは応答できない。
             assertEquals("runtime_execution_evidence_unavailable",
                     error.getCode());
             assertFalse(error.isRetryable());
@@ -7523,6 +7827,7 @@ class RuntimeBrokerServiceTest {
                                 .getCode());
             }
             // The worker was released once, when the lease was retired.
+            // ワーカーの解放はリースを廃止したときの1回だけである。
             assertEquals(releases, fixture.provisioner.releaseCalls.get());
             assertEquals(0, fixture.transport.statusCalls.get());
             assertUnknownAndNotReplayed(fixture, unknown);
@@ -7769,7 +8074,9 @@ class RuntimeBrokerServiceTest {
         return (RuntimeBrokerException) cause;
     }
 
-    /** One UUID-named H2 database per fixture, kept alive for the JVM. */
+    /** One UUID-named H2 database per fixture, kept alive for the JVM.
+     * フィクスチャごとに UUID を名前とする H2 データベースを1つ作り、JVM の存続中は維持する。
+     */
     private static JdbcDataSource newDataSource(String name) {
         var source = new JdbcDataSource();
         source.setURL("jdbc:h2:mem:" + name + "-" + UUID.randomUUID()
@@ -7785,6 +8092,12 @@ class RuntimeBrokerServiceTest {
      * and slow-recovery steps drive lease ends from the MutableClock. The
      * match is exact because SQL_NOW inlines UNIX_TIMESTAMP() into INSERTs,
      * which must pass through unchanged (their row timestamps stay real time).
+     *
+     * リポジトリのデータベース時計にはテスト用時計を使う。JDBC がリースを記録するときは
+     * databaseNowPrecise の UNIX_TIMESTAMP() クエリを読むので、その文だけをテスト用時計の読み値を
+     * 表すリテラルに書き換える。これで更新ループや遅い復旧処理が MutableClock に従ってリース期限を
+     * 進める。SQL_NOW が INSERT に埋め込む UNIX_TIMESTAMP() は変更せず、行のタイムスタンプには実時間
+     * を残すため、完全一致で判定する。
      */
     private static DataSource fakeClockDataSource(DataSource delegate, Clock clock) {
         return (DataSource) Proxy.newProxyInstance(
@@ -7824,6 +8137,10 @@ class RuntimeBrokerServiceTest {
      * (database) clock judges the claim lapsed. The one-shot expiry analogue
      * of advancing a fake repository clock; continuous renewal loops cannot
      * use it because the database clock does not follow the fake clock.
+     *
+     * 保存済みリースや期限を過去に移し、リポジトリ自身のデータベース時計で操作権の失効を判定させる。
+     * テスト用のリポジトリ時計を進めるのに相当するが、1回限りの失効用である。データベース時計は
+     * テスト用時計に追随しないため、連続更新のループには使えない。
      */
     private static void expire(DataSource source, String table,
             String leaseColumn, String idColumn, String id) {
@@ -7842,7 +8159,10 @@ class RuntimeBrokerServiceTest {
         }
     }
 
-    /** JDBC reads deserialize a fresh record, so "same" is identity+version+state. */
+    /** JDBC reads deserialize a fresh record, so "same" is identity+version+state.
+     * JDBC から読むたびに新しいレコードが復元されるので、同一性は識別子、バージョン、状態の一致で
+     * 判定する。
+     */
     private static void assertUnchanged(RuntimeBindingRecord expected,
             RuntimeBindingRecord actual) {
         assertTrue(expected.sameIdentity(actual));
@@ -7864,7 +8184,10 @@ class RuntimeBrokerServiceTest {
         assertEquals(expected.getState(), actual.getState());
     }
 
-    /** JDBC deserializes a fresh lease, so lease equality is field equality. */
+    /** JDBC deserializes a fresh lease, so lease equality is field equality.
+     * JDBC は読み取りごとに新しいリースを復元するため、リースの等価性はフィールドの一致で判定
+     * する。
+     */
     private static void assertSameLease(RuntimeLease expected,
             RuntimeLease actual) {
         assertTrue(actual != null);
@@ -7876,7 +8199,9 @@ class RuntimeBrokerServiceTest {
         assertEquals(expected.getEpoch(), actual.getEpoch());
     }
 
-    /** JDBC deserializes a fresh Session, so identity is field equality. */
+    /** JDBC deserializes a fresh Session, so identity is field equality.
+     * JDBC は読み取りごとに新しいセッションを復元するため、同一性はフィールドの一致で判定する。
+     */
     private static void assertSameSession(RuntimeSession expected,
             RuntimeSession actual) {
         assertTrue(actual != null);
@@ -7960,6 +8285,9 @@ class RuntimeBrokerServiceTest {
      * JDBC fixture whose DataSource serves the repository clock from the
      * test's MutableClock, for the continuous renewal-loop tests whose lease
      * stamping must follow the fake clock.
+     *
+     * JDBC フィクスチャの DataSource を介して、リポジトリの時計にテストの MutableClock を使う。
+     * 継続的に更新するループのテストで、リース記録をテスト用時計に追随させるためのもの。
      */
     private static final class FakeClockFixture implements AutoCloseable {
         final AtomicInteger bindingIds = new AtomicInteger();
@@ -8008,6 +8336,10 @@ class RuntimeBrokerServiceTest {
      * repository's cross-repository transactions, which require native
      * repositories, while the service and the tests keep reading and writing
      * through the instrumented session/execution wrappers.
+     *
+     * バインディングリポジトリが複数リポジトリにまたがるトランザクションを行うには、ネイティブの
+     * リポジトリが必要である。そこには同じ DataSource を使う JDBC リポジトリ本体を渡し、サービスと
+     * テストの読み書きは引き続き計測用のセッション・実行ラッパーを経由する。
      */
     private static final class NativeAdmissionBindings
             extends DelegatingBindingRepository {
@@ -8489,6 +8821,12 @@ class RuntimeBrokerServiceTest {
      * already claimed and executed, so broker-a's write fences and nothing here
      * runs. JDBC performs that write inside authorizeDispatch, so the hook lives
      * on the binding repository rather than on an execution compare-and-set.
+     *
+     * DISPATCHING から EXECUTING へ書き込む受付時のディスパッチの引き継ぎを模す。broker-a
+     * が最初に認可を試す時点で、保存した期限が過去となり操作権は失効済みで、broker-b が取得して実行
+     * 済みである。そのため broker-a の書き込みはフェンスで拒否され、こちらでは何も実行しない。JDBC
+     * ではこの書き込みを authorizeDispatch 内で行うため、フックは実行の CAS
+     * でなくバインディングリポジトリに置く。
      */
     private static final class TakeoverBindingRepository
             extends DelegatingBindingRepository {
@@ -8728,6 +9066,10 @@ class RuntimeBrokerServiceTest {
      * session — the fixture shape that drives cleanupLost all the way to
      * the recoverResources leg. The "recovery" claim is released here, so a
      * service can claim it immediately against the returned record.
+     *
+     * 完全な停止の証拠と1つの READY セッションを持ち、失われた管理対象コンテキストのバインディング。
+     * cleanupLost から recoverResources まで進めるためのフィクスチャである。ここで「recovery」の操作
+     * 権を解放し、返したレコードに対してサービスがすぐ操作権を取得できるようにする。
      */
     private static RuntimeBindingRecord managedStoppedLostBinding(
             RuntimeBindingRepository bindings,
@@ -8775,6 +9117,10 @@ class RuntimeBrokerServiceTest {
      * The guard every lost/ready-binding reclaim test shares: the writer
      * domain must never be re-provisioned, and the kind matches what the
      * fixtures bake into their requests.
+     *
+     * lost または ready のバインディングの操作権を再取得する全テストに共通の条件。
+     * 書き込み側のドメインを再プロビジョニングしてはならず、種類は各フィクスチャが要求に組み込んだ
+     * ものと一致する。
      */
     private abstract static class LostDomainProvisioner
             implements RuntimeProvisioner {
@@ -8794,6 +9140,9 @@ class RuntimeBrokerServiceTest {
     /**
      * A binding repository whose recovery transactions sleep real wall-clock
      * time: the only clocks the outer backstops and step bounds obey.
+     *
+     * 復旧トランザクションが実時間で待機するバインディングリポジトリ。外側および段階ごとの時間制限が
+     * 従うのは実時間だけである。
      */
     private static final class SlowWallRecoveryBindings
             extends DelegatingBindingRepository {
@@ -8837,6 +9186,9 @@ class RuntimeBrokerServiceTest {
      * A binding repository whose {@code recoverLost} advances the clock
      * first, simulating the slow recovery transactions of a loaded runner.
      * The fake-clock DataSource keeps the JDBC lease stamping on that clock.
+     *
+     * recoverLost が先に時計を進めるバインディングリポジトリで、負荷の高い実行環境の遅い復旧
+     * トランザクションを模す。テスト用 DataSource により、JDBC のリース記録も同じ時計に従う。
      */
     private static final class SlowRecoveryBindingRepository
             extends DelegatingBindingRepository {

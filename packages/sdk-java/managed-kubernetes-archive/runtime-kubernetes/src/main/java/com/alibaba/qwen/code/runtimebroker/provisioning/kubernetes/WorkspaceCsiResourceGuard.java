@@ -14,7 +14,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.CompletionStage;
 
-/** Read-only corroboration of registered objects; not proof of an authorization boundary. */
+/** Read-only corroboration of registered objects; not proof of an authorization boundary. （登録済みオブジェクトを読み取り専用で照合する。これだけでは認可境界の存在は証明できない。） */
 public final class WorkspaceCsiResourceGuard {
     private static final String ADMISSION_VERSION = "admissionregistration.k8s.io/v1";
     private static final String ACK_DRIVER = "diskplugin.csi.alibabacloud.com";
@@ -48,7 +48,7 @@ public final class WorkspaceCsiResourceGuard {
         }
     }
 
-    /** Install before registration, after the PVC is Bound. It protects fixed names, not selectors. */
+    /** Install before registration, after the PVC is Bound. It protects fixed names, not selectors. （PVC が Bound になった後、登録の前に導入する。保護対象は固定された名前であり、セレクターは対象外である。） */
     public static Map<String, Object> policy(WorkspaceCsiRegistration registration, String name) {
         var constraints = Map.of("matchPolicy", "Exact", "namespaceSelector", Map.of(), "objectSelector", Map.of(),
                 "resourceRules", List.of(rule("persistentvolumeclaims", "Namespaced"),

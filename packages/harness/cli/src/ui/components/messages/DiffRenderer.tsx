@@ -29,6 +29,8 @@ import {
  * color-diff uses substring matching: 'dark' → Monokai, 'ansi' → 16-color,
  * anything else → GitHub Light.
  */
+// 画面テーマを color-diff のテーマ名に対応付ける。
+// color-diff は部分一致で選び、dark は Monokai、ansi は16色、それ以外は GitHub Light を使う。
 export function getColorDiffThemeName(): string {
   const name = getThemeName();
   if (/ansi/i.test(name)) return 'ansi';
@@ -39,6 +41,7 @@ export function getColorDiffThemeName(): string {
 // ---------------------------------------------------------------------------
 // DiffLine / parseDiffWithLineNumbers (screen reader path)
 // ---------------------------------------------------------------------------
+// スクリーンリーダー向けの DiffLine と行番号付き差分の解析
 
 interface DiffLine {
   type: 'add' | 'del' | 'context' | 'hunk' | 'other';
@@ -102,10 +105,12 @@ export function parseDiffWithLineNumbers(diffContent: string): DiffLine[] {
 // ---------------------------------------------------------------------------
 // isNewFile resolution
 // ---------------------------------------------------------------------------
+// 新規ファイルかどうかの判定
 
 /**
  * Heuristic fallback: a diff is "new file" when every content line is an addition.
  */
+// 他に情報がなければ、内容がすべて追加行の差分を新規ファイルと推定する。
 function isNewFileDiffHeuristic(hunks: Hunk[]): boolean {
   if (hunks.length === 0) return false;
   for (const hunk of hunks) {
@@ -120,6 +125,7 @@ function isNewFileDiffHeuristic(hunks: Hunk[]): boolean {
 /**
  * Check patch headers for /dev/null or "new file mode".
  */
+// パッチのヘッダーに /dev/null または「new file mode」があるかを調べる。
 function isNewFileFromHeaders(diffContent: string): boolean | undefined {
   const headerEnd = diffContent.indexOf('@@');
   if (headerEnd === -1) return undefined;
@@ -132,6 +138,7 @@ function isNewFileFromHeaders(diffContent: string): boolean | undefined {
 /**
  * Priority: explicit prop > patch headers > hunk heuristic.
  */
+// 明示的なプロパティ、パッチヘッダー、ハンクからの推定の順に優先する。
 function resolveIsNewFile(
   hunks: Hunk[],
   diffContent: string,
@@ -147,6 +154,7 @@ function resolveIsNewFile(
 // ---------------------------------------------------------------------------
 // Hunk helpers
 // ---------------------------------------------------------------------------
+// 差分のハンクを扱う補助関数
 
 function extractFirstLine(hunks: Hunk[]): string | null {
   for (const hunk of hunks) {
@@ -177,6 +185,7 @@ const NO_CHANGES = (
 // ---------------------------------------------------------------------------
 // Plain-text fallback when ColorDiff.render() returns null
 // ---------------------------------------------------------------------------
+// ColorDiff.render() が null のときのプレーンテキストによる表示
 
 function renderFallbackHunk(
   hunk: Hunk,
@@ -207,11 +216,14 @@ function renderFallbackHunk(
 // ---------------------------------------------------------------------------
 // Unified hunk rendering core
 // ---------------------------------------------------------------------------
+// ハンクの描画に共通する処理
 
 /**
  * Strategy callback: converts a cached render entry into React nodes.
  * Called once per hunk after cache lookup.
  */
+// キャッシュした描画結果を React 要素に変換するコールバック。
+// キャッシュを調べた後でハンクごとに1回呼ばれる。
 type HunkEntryRenderer = (
   entry: DiffRenderCacheEntry,
   hi: number,
@@ -222,6 +234,8 @@ type HunkEntryRenderer = (
  * Shared scaffold for iterating hunks: separator insertion, cache lookup,
  * fallback on miss, and delegation to a strategy for final React output.
  */
+// ハンクを順に処理する共通部分。
+// 区切りを入れ、キャッシュを確認し、結果がなければ代替表示に切り替え、最後の React 要素への変換は描画方式ごとの処理に任せる。
 function renderHunksCore(
   hunks: Hunk[],
   firstLine: string | null,
@@ -264,6 +278,7 @@ function renderHunksCore(
 }
 
 // Strategy: one React node per line (for ScrollableList)
+// ScrollableList 向けに、表示行ごとに1つの React 要素を作る描画方式。
 const lineEntryRenderer: HunkEntryRenderer = (entry, hi, width) => {
   const { lines, gutterWidth, gutters, contents } = entry;
   const out: React.ReactNode[] = [];
@@ -290,6 +305,7 @@ const lineEntryRenderer: HunkEntryRenderer = (entry, hi, width) => {
 };
 
 // Strategy: bulk nodes (one RawAnsi per hunk) for message stream
+// メッセージのストリーム向けに、1つのハンクを1つの RawAnsi にまとめる描画方式。
 const blockEntryRenderer: HunkEntryRenderer = (entry, hi, width) => {
   const { lines, gutterWidth, gutters, contents } = entry;
 
@@ -312,6 +328,7 @@ const blockEntryRenderer: HunkEntryRenderer = (entry, hi, width) => {
 // ---------------------------------------------------------------------------
 // New-file rendering
 // ---------------------------------------------------------------------------
+// 新規ファイルの描画
 
 function renderNewFile(
   hunks: Hunk[],
@@ -342,6 +359,7 @@ function renderNewFile(
 // ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
+// 公開 API
 
 export interface RenderDiffParams {
   diffContent: string;
@@ -356,6 +374,7 @@ export interface RenderDiffParams {
 /**
  * Renders diff as per-line ReactNode[] for ScrollableList.
  */
+// ScrollableList に渡すため、差分から行単位の ReactNode 配列を作る。
 export function renderDiffToLines(params: RenderDiffParams): React.ReactNode[] {
   return renderDiffImpl(params, false);
 }
@@ -363,6 +382,7 @@ export function renderDiffToLines(params: RenderDiffParams): React.ReactNode[] {
 /**
  * Renders diff as block-level ReactNode[] (one RawAnsi per hunk).
  */
+// 1ハンクにつき1つの RawAnsi を作り、差分をブロック単位の ReactNode 配列にする。
 export function renderDiffToBlocks(
   params: RenderDiffParams,
 ): React.ReactNode[] {
@@ -412,6 +432,7 @@ function renderDiffImpl(
 // ---------------------------------------------------------------------------
 // DiffRenderer component
 // ---------------------------------------------------------------------------
+// 差分表示のコンポーネント
 
 interface DiffRendererProps {
   diffContent: string;
@@ -419,6 +440,7 @@ interface DiffRendererProps {
   terminalWidth: number;
   disableColor?: boolean;
   /** When provided, overrides hunk-based heuristic for new-file detection. */
+  // 指定されていれば、新規ファイルかどうかをハンクから推定せずこの値を使う。
   isNewFile?: boolean;
 }
 
@@ -477,6 +499,7 @@ export const DiffRenderer: React.FC<DiffRendererProps> = ({
     } catch {
       // If diff rendering fails (e.g. corrupted diff from a restored session),
       // fall back to displaying the raw diff text instead of crashing the UI.
+      // 復元したセッションの差分が破損しているなど、差分の描画に失敗した場合は、画面を落とさず元の差分テキストを表示する。
       return (
         <Box flexDirection="column" width={renderWidth}>
           <Text color={semanticTheme.status.warning}>

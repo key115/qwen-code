@@ -5,7 +5,7 @@ import org.apache.commons.lang3.StringUtils;
 
 import java.nio.charset.StandardCharsets;
 
-/** Shared identity helpers of the H5 channel persistence. */
+/** Shared identity helpers of the H5 channel persistence. （H5 のチャネル永続化が共有する識別情報のヘルパー。） */
 public final class ChannelStoreSupport {
     private ChannelStoreSupport() {
     }

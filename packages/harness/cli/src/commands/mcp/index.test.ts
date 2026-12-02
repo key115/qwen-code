@@ -17,6 +17,7 @@ describe('mcp command', () => {
 
   it('should show help when no subcommand is provided', () => {
     // The action calls cmd.outputHelp() + exitCli(0).
+    // このアクションは cmd.outputHelp() を呼び、続いて exitCli(0) で終了する。
     const cmd = createMcpCommand();
     expect(cmd.name()).toBe('mcp');
   });

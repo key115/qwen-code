@@ -64,6 +64,7 @@ describe('getNextFoldLevel', () => {
   describe('defaults to FOLD_CYCLE_MODE when mode not specified', () => {
     it('cycles without explicit mode argument', () => {
       // Should not throw; uses the module-level FOLD_CYCLE_MODE constant
+      // モジュール単位の FOLD_CYCLE_MODE 定数を使うため、例外が発生しないこと。
       const next = getNextFoldLevel(FoldLevel.FullyExpanded);
       expect(
         next === FoldLevel.GroupExpandedToolCollapsed ||

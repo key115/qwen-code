@@ -14,11 +14,13 @@ type Output = {
   /**
    * Element width.
    */
+  // 要素の幅。
   width: number;
 
   /**
    * Element height.
    */
+  // 要素の高さ。
   height: number;
 };
 
@@ -29,6 +31,8 @@ type Output = {
  * geometry between the two (e.g. from a layout effect when a dialog mounts)
  * would otherwise see the previous frame's numbers.
  */
+// 親をたどって Ink のルートに到達し、コミットで変更された場合にレイアウトを計算する。
+// 計算は各コミットから各フレームに移ったため、この処理なしにその間の寸法を読むと、ダイアログのマウント時のレイアウトエフェクトなどから前フレームの値が見えてしまう。
 function ensureLayoutFor(node: DOMElement): void {
   let current: DOMElement = node;
   while (current.parentNode) current = current.parentNode;
@@ -38,6 +42,7 @@ function ensureLayoutFor(node: DOMElement): void {
 /**
  * Measure the dimensions of a particular `<Box>` element.
  */
+// 指定した `<Box>` 要素の寸法を測る。
 const measureElement = (node: DOMElement): Output => {
   ensureLayoutFor(node);
   return {

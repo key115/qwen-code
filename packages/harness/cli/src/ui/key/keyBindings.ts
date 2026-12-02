@@ -14,17 +14,20 @@ import { isNodeError, Storage } from '@qwen-code/core';
 /**
  * Command enum for all available keyboard shortcuts
  */
+// 使用できるすべてのキーボードショートカットに対応するコマンドの列挙型。
 import type { Key } from '../hooks/useKeypress.js';
 import { SHIFT_TAB_KEY } from '../constants/shortcuts.js';
 
 export enum Command {
   // Basic Controls
+  // 基本操作
   RETURN = 'basic.confirm',
   ESCAPE = 'basic.cancel',
   QUIT = 'basic.quit',
   EXIT = 'basic.exit',
 
   // Cursor Movement
+  // カーソルの移動
   HOME = 'cursor.home',
   END = 'cursor.end',
   MOVE_UP = 'cursor.up',
@@ -35,6 +38,7 @@ export enum Command {
   MOVE_WORD_RIGHT = 'cursor.wordRight',
 
   // Editing
+  // 編集
   KILL_LINE_RIGHT = 'edit.deleteRightAll',
   KILL_LINE_LEFT = 'edit.deleteLeftAll',
   CLEAR_INPUT = 'edit.clear',
@@ -46,6 +50,7 @@ export enum Command {
   REDO = 'edit.redo',
 
   // Scrolling
+  // スクロール
   SCROLL_UP = 'scroll.up',
   SCROLL_DOWN = 'scroll.down',
   SCROLL_HOME = 'scroll.home',
@@ -54,6 +59,7 @@ export enum Command {
   PAGE_DOWN = 'scroll.pageDown',
 
   // History & Search
+  // 履歴と検索
   HISTORY_UP = 'history.previous',
   HISTORY_DOWN = 'history.next',
   REVERSE_SEARCH = 'history.search.start',
@@ -61,6 +67,7 @@ export enum Command {
   ACCEPT_SUGGESTION_REVERSE_SEARCH = 'history.search.accept',
 
   // Navigation
+  // 移動
   NAVIGATION_UP = 'nav.up',
   NAVIGATION_DOWN = 'nav.down',
   DIALOG_NAVIGATION_UP = 'nav.dialog.up',
@@ -93,6 +100,7 @@ export enum Command {
   SESSION_TOGGLE_SHORTCUT_HELP = 'session.toggleShortcutHelp',
 
   // Suggestions & Completions
+  // 候補の表示と補完。
   ACCEPT_SUGGESTION = 'suggest.accept',
   COMPLETION_UP = 'suggest.focusPrevious',
   COMPLETION_DOWN = 'suggest.focusNext',
@@ -100,6 +108,7 @@ export enum Command {
   COLLAPSE_SUGGESTION = 'suggest.collapse',
 
   // Text Input
+  // テキスト入力
   SUBMIT = 'input.submit',
   QUEUE_MESSAGE = 'input.queueMessage',
   SEND_NOW = 'input.sendNow',
@@ -112,6 +121,7 @@ export enum Command {
   WORKFLOW_AGENT_SKIP = 'workflow.agentSkip',
 
   // App Controls
+  // アプリの操作
   SHOW_ERROR_DETAILS = 'app.showErrorDetails',
   SHOW_FULL_TODOS = 'app.showFullTodos',
   TOGGLE_MARKDOWN = 'app.toggleMarkdown',
@@ -124,6 +134,7 @@ export enum Command {
   SUSPEND_APP = 'app.suspend',
 
   // Background Shell Controls
+  // バックグラウンドシェルの操作。
   BACKGROUND_SHELL_ESCAPE = 'background.escape',
   BACKGROUND_SHELL_SELECT = 'background.select',
   TOGGLE_BACKGROUND_SHELL = 'background.toggle',
@@ -132,6 +143,7 @@ export enum Command {
   SHOW_BACKGROUND_SHELL_UNFOCUS_WARNING = 'background.unfocusWarning',
 
   // Extension Controls
+  // 拡張機能の操作。
   UPDATE_EXTENSION = 'extension.update',
   LINK_EXTENSION = 'extension.link',
 
@@ -140,20 +152,24 @@ export enum Command {
   STOP_RECORDING = 'app.stopRecording',
 
   // Dev-only Controls (only active when DEV=true)
+  // DEV=true のときだけ有効になる開発用の操作。
   DEV_RELAUNCH = 'dev.relaunch',
 
   // Diff Viewer Controls
+  // 差分ビューアーの操作。
   SWITCH_VIEW = 'diff.switchView',
 }
 
 /**
  * Data-driven key binding structure for user configuration
  */
+// ユーザーがデータとして設定できるキー割り当ての構造。
 export class KeyBinding {
   private static readonly VALID_LONG_KEYS = new Set([
-    ...Array.from({ length: 35 }, (_, i) => `f${i + 1}`), // Function Keys
-    ...Array.from({ length: 10 }, (_, i) => `numpad${i}`), // Numpad Numbers
+    ...Array.from({ length: 35 }, (_, i) => `f${i + 1}`), // Function Keys（ファンクションキー。）
+    ...Array.from({ length: 10 }, (_, i) => `numpad${i}`), // Numpad Numbers（テンキーの数字。）
     // Navigation & Actions
+    // 移動と操作。
     'left',
     'up',
     'right',
@@ -184,6 +200,8 @@ export class KeyBinding {
   ]);
 
   /** The key name (e.g., 'a', 'enter', 'tab', 'escape') */
+  // キーの名前。
+  // たとえば a、enter、tab、escape。
   readonly name: string;
   readonly shift: boolean;
   readonly alt: boolean;
@@ -275,6 +293,7 @@ export class KeyBinding {
 /**
  * Configuration type mapping commands to their key bindings
  */
+// 各コマンドとそのキー割り当てを対応付ける設定の型。
 export type KeyBindingConfig = Map<Command, readonly KeyBinding[]>;
 
 export const DEFAULT_TEXT_PASTE_KEY_PATTERNS = [
@@ -288,6 +307,8 @@ export const DEFAULT_IMAGE_PASTE_KEY_PATTERNS = ['alt+v'] as const;
  * application-level defaults lets the terminal emit one bracketed-paste
  * transaction instead of making the CLI launch a clipboard subprocess.
  */
+// Windows ネイティブ端末では、通常のテキスト貼り付けを端末が扱う。
+// アプリ側の既定の割り当てから Ctrl+V を外すことで、CLI がクリップボード用の子プロセスを起動せず、端末から貼り付け内容を開始・終了の区切り付きで一度に受け取れる。
 export function getDefaultTextPasteKeyPatterns(
   platform: NodeJS.Platform = process.platform,
 ): readonly string[] {
@@ -298,14 +319,18 @@ export function getDefaultTextPasteKeyPatterns(
  * Default key binding configuration
  * Matches the original hard-coded logic exactly
  */
+// 既定のキー割り当て。
+// 以前コードに直接記述していた動作と一致する。
 export const defaultKeyBindingConfig: KeyBindingConfig = new Map([
   // Basic Controls
+  // 基本操作
   [Command.RETURN, [new KeyBinding('enter')]],
   [Command.ESCAPE, [new KeyBinding('escape'), new KeyBinding('ctrl+[')]],
   [Command.QUIT, [new KeyBinding('ctrl+c')]],
   [Command.EXIT, [new KeyBinding('ctrl+d')]],
 
   // Cursor Movement
+  // カーソルの移動
   [Command.HOME, [new KeyBinding('ctrl+a'), new KeyBinding('home')]],
   [Command.END, [new KeyBinding('ctrl+e'), new KeyBinding('end')]],
   [Command.MOVE_UP, [new KeyBinding('up')]],
@@ -330,6 +355,7 @@ export const defaultKeyBindingConfig: KeyBindingConfig = new Map([
   ],
 
   // Editing
+  // 編集
   [Command.KILL_LINE_RIGHT, [new KeyBinding('ctrl+k')]],
   [Command.KILL_LINE_LEFT, [new KeyBinding('ctrl+u')]],
   [Command.CLEAR_INPUT, [new KeyBinding('ctrl+c')]],
@@ -376,6 +402,7 @@ export const defaultKeyBindingConfig: KeyBindingConfig = new Map([
   ],
 
   // Scrolling
+  // スクロール
   [Command.SCROLL_UP, [new KeyBinding('shift+up')]],
   [Command.SCROLL_DOWN, [new KeyBinding('shift+down')]],
   [
@@ -390,6 +417,7 @@ export const defaultKeyBindingConfig: KeyBindingConfig = new Map([
   [Command.PAGE_DOWN, [new KeyBinding('pagedown')]],
 
   // History & Search
+  // 履歴と検索
   [Command.HISTORY_UP, [new KeyBinding('ctrl+p')]],
   [Command.HISTORY_DOWN, [new KeyBinding('ctrl+n')]],
   [Command.REVERSE_SEARCH, [new KeyBinding('ctrl+r')]],
@@ -397,11 +425,14 @@ export const defaultKeyBindingConfig: KeyBindingConfig = new Map([
   [Command.ACCEPT_SUGGESTION_REVERSE_SEARCH, [new KeyBinding('tab')]],
 
   // Navigation
+  // 移動
   [Command.NAVIGATION_UP, [new KeyBinding('up')]],
   [Command.NAVIGATION_DOWN, [new KeyBinding('down')]],
   // Navigation shortcuts for dialogs. Only arrow keys — j/k vim-style bindings
   // were removed because they conflict with search TextInput in every dialog
   // that uses SettingsListPanel or BaseSelectionList alongside a search box.
+  // ダイアログの移動には矢印キーだけを使う。
+  // SettingsListPanel や BaseSelectionList と検索欄を組み合わせたすべてのダイアログで、Vim 風の j と k が検索用 TextInput と競合するため、割り当てを外した。
   [Command.DIALOG_NAVIGATION_UP, [new KeyBinding('up')]],
   [Command.DIALOG_NAVIGATION_DOWN, [new KeyBinding('down')]],
   [Command.DIALOG_NEXT, [new KeyBinding('tab')]],
@@ -442,6 +473,7 @@ export const defaultKeyBindingConfig: KeyBindingConfig = new Map([
   ],
 
   // Suggestions & Completions
+  // 候補の表示と補完。
   [Command.ACCEPT_SUGGESTION, [new KeyBinding('tab'), new KeyBinding('enter')]],
   [Command.COMPLETION_UP, [new KeyBinding('up'), new KeyBinding('ctrl+p')]],
   [Command.COMPLETION_DOWN, [new KeyBinding('down'), new KeyBinding('ctrl+n')]],
@@ -450,11 +482,15 @@ export const defaultKeyBindingConfig: KeyBindingConfig = new Map([
 
   // Text Input
   // Must also exclude shift to allow shift+enter for newline
+  // テキスト入力。
+  // Shift+Enter を改行に使えるよう、Shift も一致条件から外す必要がある。
   [Command.SUBMIT, [new KeyBinding('enter')]],
   [Command.QUEUE_MESSAGE, [new KeyBinding('tab')]],
   // Shares ctrl+enter with NEWLINE: InputPrompt checks SEND_NOW first and
   // only while a model turn is responding, so every other state keeps the
   // newline.
+  // NEWLINE と同じ Ctrl+Enter を使う。
+  // モデルが応答中の場合に限って InputPrompt が SEND_NOW を先に調べるため、ほかの状態では改行として扱える。
   [Command.SEND_NOW, [new KeyBinding('ctrl+enter')]],
   [
     Command.NEWLINE,
@@ -484,6 +520,7 @@ export const defaultKeyBindingConfig: KeyBindingConfig = new Map([
   [Command.WORKFLOW_AGENT_SKIP, [new KeyBinding('x')]],
 
   // App Controls
+  // アプリの操作
   [Command.SHOW_ERROR_DETAILS, [new KeyBinding('f12')]],
   [Command.SHOW_FULL_TODOS, [new KeyBinding('ctrl+t')]],
   [Command.TOGGLE_MARKDOWN, [new KeyBinding('alt+m')]],
@@ -500,6 +537,7 @@ export const defaultKeyBindingConfig: KeyBindingConfig = new Map([
   [Command.DEV_RELAUNCH, [new KeyBinding('f5')]],
 
   // Background Shell Controls
+  // バックグラウンドシェルの操作。
   [Command.BACKGROUND_SHELL_ESCAPE, [new KeyBinding('escape')]],
   [Command.BACKGROUND_SHELL_SELECT, [new KeyBinding('enter')]],
   [Command.TOGGLE_BACKGROUND_SHELL, [new KeyBinding('ctrl+b')]],
@@ -508,10 +546,12 @@ export const defaultKeyBindingConfig: KeyBindingConfig = new Map([
   [Command.SHOW_BACKGROUND_SHELL_UNFOCUS_WARNING, [new KeyBinding('tab')]],
 
   // Extension Controls
+  // 拡張機能の操作。
   [Command.UPDATE_EXTENSION, [new KeyBinding('i')]],
   [Command.LINK_EXTENSION, [new KeyBinding('l')]],
 
   // Diff Viewer Controls
+  // 差分ビューアーの操作。
   [Command.SWITCH_VIEW, [new KeyBinding('s')]],
 ]);
 
@@ -523,6 +563,7 @@ interface CommandCategory {
 /**
  * Presentation metadata for grouping commands in documentation or UI.
  */
+// ドキュメントや画面でコマンドを分類して表示するための情報。
 export const commandCategories: readonly CommandCategory[] = [
   {
     title: 'Basic Controls',
@@ -682,8 +723,10 @@ export const commandCategories: readonly CommandCategory[] = [
 /**
  * Human-readable descriptions for each command.
  */
+// 各コマンドの動作を人が読んで分かる形で説明する。
 export const commandDescriptions: Readonly<Record<Command, string>> = {
   // Basic Controls
+  // 基本操作
   [Command.RETURN]: 'Confirm the current selection or choice.',
   [Command.ESCAPE]: 'Dismiss dialogs or cancel the current focus.',
   [Command.QUIT]:
@@ -691,6 +734,7 @@ export const commandDescriptions: Readonly<Record<Command, string>> = {
   [Command.EXIT]: 'Exit the CLI when the input buffer is empty.',
 
   // Cursor Movement
+  // カーソルの移動
   [Command.HOME]: 'Move the cursor to the start of the line.',
   [Command.END]: 'Move the cursor to the end of the line.',
   [Command.MOVE_UP]: 'Move the cursor up one line.',
@@ -701,6 +745,7 @@ export const commandDescriptions: Readonly<Record<Command, string>> = {
   [Command.MOVE_WORD_RIGHT]: 'Move the cursor one word to the right.',
 
   // Editing
+  // 編集
   [Command.KILL_LINE_RIGHT]: 'Delete from the cursor to the end of the line.',
   [Command.KILL_LINE_LEFT]: 'Delete from the cursor to the start of the line.',
   [Command.CLEAR_INPUT]: 'Clear all text in the input field.',
@@ -712,6 +757,7 @@ export const commandDescriptions: Readonly<Record<Command, string>> = {
   [Command.REDO]: 'Redo the most recent undone text edit.',
 
   // Scrolling
+  // スクロール
   [Command.SCROLL_UP]: 'Scroll content up.',
   [Command.SCROLL_DOWN]: 'Scroll content down.',
   [Command.SCROLL_HOME]: 'Scroll to the top.',
@@ -720,6 +766,7 @@ export const commandDescriptions: Readonly<Record<Command, string>> = {
   [Command.PAGE_DOWN]: 'Scroll down by one page.',
 
   // History & Search
+  // 履歴と検索
   [Command.HISTORY_UP]: 'Show the previous entry in history.',
   [Command.HISTORY_DOWN]: 'Show the next entry in history.',
   [Command.REVERSE_SEARCH]: 'Start reverse search through history.',
@@ -728,6 +775,7 @@ export const commandDescriptions: Readonly<Record<Command, string>> = {
     'Accept a suggestion while reverse searching.',
 
   // Navigation
+  // 移動
   [Command.NAVIGATION_UP]: 'Move selection up in lists.',
   [Command.NAVIGATION_DOWN]: 'Move selection down in lists.',
   [Command.DIALOG_NAVIGATION_UP]:
@@ -769,6 +817,7 @@ export const commandDescriptions: Readonly<Record<Command, string>> = {
     'Show or hide additional session browser shortcuts.',
 
   // Suggestions & Completions
+  // 候補の表示と補完。
   [Command.ACCEPT_SUGGESTION]: 'Accept the inline suggestion.',
   [Command.COMPLETION_UP]: 'Move to the previous completion option.',
   [Command.COMPLETION_DOWN]: 'Move to the next completion option.',
@@ -776,6 +825,7 @@ export const commandDescriptions: Readonly<Record<Command, string>> = {
   [Command.COLLAPSE_SUGGESTION]: 'Collapse an inline suggestion.',
 
   // Text Input
+  // テキスト入力
   [Command.SUBMIT]: 'Submit the current prompt.',
   [Command.QUEUE_MESSAGE]:
     'Queue the current prompt to be processed after the current task finishes.',
@@ -794,6 +844,7 @@ export const commandDescriptions: Readonly<Record<Command, string>> = {
     'Stop the selected workflow agent and continue the workflow with a skipped result.',
 
   // App Controls
+  // アプリの操作
   [Command.SHOW_ERROR_DETAILS]: 'Toggle detailed error information.',
   [Command.SHOW_FULL_TODOS]: 'Toggle the full TODO list.',
   [Command.TOGGLE_MARKDOWN]: 'Toggle Markdown rendering.',
@@ -809,6 +860,7 @@ export const commandDescriptions: Readonly<Record<Command, string>> = {
   [Command.SUSPEND_APP]: 'Suspend the CLI and move it to the background.',
 
   // Background Shell Controls
+  // バックグラウンドシェルの操作。
   [Command.BACKGROUND_SHELL_ESCAPE]: 'Dismiss background shell list.',
   [Command.BACKGROUND_SHELL_SELECT]:
     'Confirm selection in background shell list.',
@@ -820,6 +872,7 @@ export const commandDescriptions: Readonly<Record<Command, string>> = {
     'Show warning when trying to move focus away from background shell.',
 
   // Extension Controls
+  // 拡張機能の操作。
   [Command.UPDATE_EXTENSION]: 'Update the current extension if available.',
   [Command.LINK_EXTENSION]: 'Link the current extension to a local path.',
 
@@ -830,6 +883,7 @@ export const commandDescriptions: Readonly<Record<Command, string>> = {
     'Relaunch the CLI in place (dev builds only, requires DEV=true).',
 
   // Diff Viewer Controls
+  // 差分ビューアーの操作。
   [Command.SWITCH_VIEW]: 'Switch between git and turn diff views.',
 };
 
@@ -859,6 +913,8 @@ const keybindingsSchema = z.array(
       }),
       key: z.string(),
       // Phase 0.4: Optional context field for context-aware keybindings
+      // フェーズ 0.4。
+      // コンテキストごとのキー割り当てには、任意の context フィールドを使う。
       context: z.enum(KEYBOARD_CONTEXTS).optional(),
     })
     .transform((val) => ({
@@ -878,6 +934,9 @@ import type { ContextBindingBlock } from './contextBindings.js';
  * the new context routing system. Entries without `context` follow the
  * legacy two-tuple path.
  */
+// ユーザーの keybindings.json から独自のキー割り当てを読み、既定値と統合する。
+// context がある項目は新しい振り分け用の contextOverrides に集める。
+// context がない項目は従来の2要素の形式で処理する。
 export async function loadCustomKeybindings(): Promise<{
   config: KeyBindingConfig;
   contextOverrides: ContextBindingBlock[];
@@ -887,6 +946,7 @@ export async function loadCustomKeybindings(): Promise<{
   let config = defaultKeyBindingConfig;
   const contextOverrides: ContextBindingBlock[] = [];
   // Accumulate context-aware bindings grouped by context name
+  // コンテキストを指定した割り当てを、コンテキスト名ごとに集める。
   const contextBindingsMap = new Map<
     KeyboardContextName,
     Record<string, string | null>
@@ -905,6 +965,8 @@ export async function loadCustomKeybindings(): Promise<{
         const { command, negate } = commandEntry;
 
         // Phase 0.4: Context-aware entries go to the new system
+        // フェーズ 0.4。
+        // コンテキストを持つ項目を新しい仕組みに渡す。
         if (context) {
           let bindings = contextBindingsMap.get(context);
           if (!bindings) {
@@ -913,12 +975,15 @@ export async function loadCustomKeybindings(): Promise<{
           }
           // Map command enum value to action name (dot → colon)
           // e.g. 'input.submit' → 'input:submit'
+          // コマンドの列挙値をアクション名に変換する。
+          // たとえば input.submit のドットをコロンに変え、input:submit にする。
           const actionName = negate ? null : command.replace(/\./g, ':');
           bindings[key] = actionName;
-          continue; // Don't apply to legacy config
+          continue; // Don't apply to legacy config（従来の設定には適用しない。）
         }
 
         // Legacy two-tuple path (no context)
+        // コンテキストを指定しない従来の2要素の形式。
         const currentBindings = config.get(command) ?? [];
 
         try {
@@ -934,6 +999,7 @@ export async function loadCustomKeybindings(): Promise<{
             config.set(command, updatedBindings);
           } else {
             // Add new binding (prepend so it's the primary one shown in UI)
+            // 新しい割り当てを一覧の先頭に追加し、画面でも主な割り当てとして表示する。
             config.set(command, [keyBinding, ...currentBindings]);
           }
         } catch (e) {
@@ -953,6 +1019,7 @@ export async function loadCustomKeybindings(): Promise<{
   } catch (error) {
     if (isNodeError(error) && error.code === 'ENOENT') {
       // File doesn't exist, use default bindings
+      // 設定ファイルが存在しない場合は、既定の割り当てを使う。
     } else {
       errors.push(
         `Error reading keybindings file "${userKeybindingsPath}": ${error}`,
@@ -961,6 +1028,7 @@ export async function loadCustomKeybindings(): Promise<{
   }
 
   // Convert accumulated context bindings to ContextBindingBlock array
+  // 集めたコンテキスト別の割り当てを ContextBindingBlock の配列に変換する。
   for (const [ctx, bindings] of contextBindingsMap) {
     contextOverrides.push({ context: ctx, bindings });
   }

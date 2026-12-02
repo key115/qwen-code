@@ -15,6 +15,9 @@ import static com.alibaba.qwen.code.runtimebroker.service.RuntimeBrokerSupport.r
 /**
  * Admits the durable ledger row of a background process (a Shell, a Monitor
  * watch, or a user terminal) on behalf of {@link RuntimeBrokerService}.
+ *
+ * RuntimeBrokerService に代わって、バックグラウンドプロセス（Shell、Monitor の監視、
+ * ユーザー端末）の永続台帳行を受け付ける。
  */
 final class BackgroundProcessAdmission {
     private final RuntimeBindingRepository bindingRepository;
@@ -33,6 +36,9 @@ final class BackgroundProcessAdmission {
     // admitted at start, carrying no model result and staying non-terminal
     // until physical proof — that is what `hasActiveBy*` counts while it
     // lives.
+    // H3。バックグラウンドプロセス（または Monitor の監視）は、開始時に独立した台帳行として
+    // 受け付ける。モデルの結果を持たず、実体の終了を確認できるまでは終端状態にならない。
+    // 存続中はこの行を hasActiveBy* が数える。
     void admit(SessionContext context, ToolExecutionRecord invocation,
             ManagedHoldFamily family) {
         context.lock();

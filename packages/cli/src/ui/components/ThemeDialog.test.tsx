@@ -65,6 +65,9 @@ describe('ThemeDialog Snapshots', () => {
 
   beforeEach(() => {
     // Reset theme manager to a known state
+    //
+    // 日本語
+    // テーママネージャーをテストの起点となる既知の状態に戻す。
     themeManager.setActiveTheme(DEFAULT_THEME.name);
   });
 
@@ -101,6 +104,9 @@ describe('ThemeDialog Snapshots', () => {
     });
 
     // Need to wait for the state update to propagate
+    //
+    // 日本語
+    // 状態の更新が画面に反映されるまで待つ。
     await new Promise((resolve) => setTimeout(resolve, 100));
 
     expect(lastFrame()).toMatchSnapshot();

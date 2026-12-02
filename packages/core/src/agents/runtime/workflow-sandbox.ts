@@ -20,6 +20,12 @@
  *
  * Template-literal `${...}` substitutions that contain `{` or `}` are not
  * supported — model-authored `meta` should avoid them.
+ *
+ * 日本語
+ * ワークフロースクリプト先頭の `export const `meta` = `{` ... }` 宣言を除去します。Node の VM のスクリプトモードは ES モジュール構文を受け付けないためです。
+ * P1 は `meta` の内容を使いません。先頭に `export const `meta` = `{`...}` を書くよう学習したモデルがサンドボックスで構文解析時の SyntaxError を起こさないように除去します。
+ * 一重引用符、二重引用符、テンプレートの各文字列リテラルに加え、行コメント、ブロックコメント、正規表現リテラルを認識します。波括弧が対応しない場合は例外を送出します。途中で切れた文字列を返すと本文全体が通知なく消え、ワークフローが診断もなく undefined を返す場合があるためです。
+ * 波括弧を含むテンプレートリテラルの置換式には対応していないので、モデルが書く `meta` では避けます。
  */
 export function stripExportMeta(source: string): string {
   const bounds = findMetaBlockBounds(source);
@@ -39,6 +45,10 @@ export function stripExportMeta(source: string): string {
  * extends a leading block comment past the comment terminator that lives
  * inside a template literal (the T33-class false match). A walk consumes
  * characters only from where it stands, so neither hazard is reachable.
+ *
+ * 日本語
+ * `source` の `from` から先頭の空白とコメントを順に読み飛ばし、その直後のオフセットを返します。`findMetaBlockBounds` はこの値を meta 宣言の照合開始位置に使います。
+ * 正規表現で一度に照合する代わりに、現在位置から順に読み進めて一貫した処理量とコメント範囲の正しい認識を保ちます。
  */
 const LINE_TERMINATORS = new Set(['\n', '\r', '\u2028', '\u2029']);
 const isLineTerminator = (ch: string) => LINE_TERMINATORS.has(ch);
@@ -54,7 +64,7 @@ function skipTrivia(source: string, from: number): number {
     }
     if (source.startsWith('/*', i)) {
       const end = source.indexOf('*/', i + 2);
-      if (end === -1) return source.length; // unterminated — let the anchor check fail
+      if (end === -1) return source.length; // unterminated — let the anchor check fail（終端が見つからない場合は、この後の先頭での照合が失敗するようにします。）
       i = end + 2;
       continue;
     }
@@ -63,13 +73,13 @@ function skipTrivia(source: string, from: number): number {
 }
 
 function findMetaBlockBounds(source: string): {
-  /** Start offset of the `export const meta` match. */
+  /** Start offset of the `export const meta` match. （`export const meta` に一致した部分の開始オフセットです。） */
   exportIdx: number;
-  /** Offset of the `{` opening the meta object literal. */
+  /** Offset of the `{` opening the meta object literal. （meta オブジェクトリテラルを開く `{` のオフセットです。） */
   startBrace: number;
-  /** Offset of the matching `}` closing the literal (inclusive). */
+  /** Offset of the matching `}` closing the literal (inclusive). （対応する閉じ波括弧 `}` のオフセットです。この位置をリテラルに含みます。） */
   endBraceIncl: number;
-  /** Offset past meta + any trailing whitespace + optional `;`. */
+  /** Offset past meta + any trailing whitespace + optional `;`. （meta と後続の空白、および省略可能なセミコロンの直後を指すオフセットです。） */
   afterMeta: number;
 } | null {
   // T33 (PR #4732 R4): the meta declaration must be the first
@@ -85,12 +95,34 @@ function findMetaBlockBounds(source: string): {
   //    contribute to a false match: the walk consumes the comment
   //    wholesale, including any `export const meta = {...}` it
   //    contains, then continues.
+  //
+  // 日本語
+  // T33（PR #4732 R4）。meta 宣言は、空白やコメントを除いたスクリプトの最初のトークンでなければなりません。
+  // 先頭の空白とコメントを順に読み飛ばします。構造全体を正規表現で照合しない理由は
+  // `skipTrivia` の説明を参照してください。
+  // 空白やコメント以外の最初の文字に達したら、
+  // `export const meta = {` を照合します。トークン間の空白については
+  // スペース、タブ、改行を任意の個数だけ許容するため、次のように扱えます。
+  // 先頭コメントの中の `{` を、meta の開始波括弧と取り違えません。
+  // 波括弧の走査はインデックス 0 ではなく `meta` の後の `=` から始まるため、
+  // `exportIdx` より前の文字を調べることがありません。
+  // 先頭のブロックコメント内にテンプレートリテラルがあっても誤って一致しません。
+  // コメント内に export const meta = {...} が書かれていても、
+  // コメント丸ごと読み飛ばしてから
+  // 後続の照合を続けるためです。
   const exportIdx = skipTrivia(source, 0);
   // Match the meta anchor at the trivia offset. The walk already skipped
   // leading whitespace and comments, so this is anchored at a single
   // position and cannot extend through a `*/` inside a template
   // literal. Whitespace between `export`/`const`/`meta`/`=`/`{` is
   // tolerated to match the spellings Claude Code accepts.
+  //
+  // 日本語
+  // 空白やコメントを読み飛ばした位置で meta 宣言の先頭を照合します。すでに先頭の
+  // 空白とコメントの処理を終えているので、照合開始位置は 1 か所だけです。
+  // テンプレートリテラル内のブロックコメント終端を越えて一致が広がることはありません。
+  // `export`、`const`、`meta`、`=`、`{` の間の空白は、
+  // Claude Code が受け付ける表記に合わせて許容します。
   const anchor = /^export\s+const\s+meta\s*=\s*\{/.exec(
     source.slice(exportIdx),
   );
@@ -103,12 +135,19 @@ function findMetaBlockBounds(source: string): {
     const next = source[i + 1];
     // Single-line comment: skip to end-of-line (all four ECMAScript
     // LineTerminators — T16 plus CR, LS, PS).
+    //
+    // 日本語
+    // 行コメントは行末まで読み飛ばします。ECMAScript の行終端文字全 4 種、
+    // すなわち T16 で扱ったものに加え CR、LS、PS に対応します。
     if (ch === '/' && next === '/') {
       i += 2;
       while (i < source.length && !isLineTerminator(source[i]!)) i++;
       continue;
     }
     // Block comment: skip to closing `*/` (T16).
+    //
+    // 日本語
+    // ブロックコメントは閉じる区切りまで読み飛ばします（T16）。
     if (ch === '/' && next === '*') {
       i += 2;
       while (i < source.length && !(source[i] === '*' && source[i + 1] === '/'))
@@ -119,6 +158,11 @@ function findMetaBlockBounds(source: string): {
     // Regex literal: skip to matching `/`. We accept the heuristic that a `/`
     // appearing as a value in `{` context is a regex literal, not division
     // — meta objects don't perform arithmetic on properties.
+    //
+    // 日本語
+    // 正規表現リテラルは対応する終端の `/` まで読み飛ばします。
+    // `{` の内側で、値が来る位置の / は除算ではなく正規表現の始まりとみなします。
+    // meta オブジェクトはプロパティ値の算術演算を行わないためです。
     if (ch === '/' && isRegexContext(source, i)) {
       i++;
       let inClass = false;
@@ -138,8 +182,11 @@ function findMetaBlockBounds(source: string): {
           i++;
         }
       }
-      i++; // skip closing /
+      i++; // skip closing /（終端の / を読み飛ばします。）
       // Skip flags
+      //
+      // 日本語
+      // フラグを読み飛ばします。
       while (i < source.length && /[gimsuy]/.test(source[i]!)) i++;
       continue;
     }
@@ -147,10 +194,10 @@ function findMetaBlockBounds(source: string): {
       const q = ch;
       i++;
       while (i < source.length && source[i] !== q) {
-        if (source[i] === '\\') i++; // skip escaped char
+        if (source[i] === '\\') i++; // skip escaped char（エスケープされた文字を読み飛ばします。）
         i++;
       }
-      i++; // skip closing quote
+      i++; // skip closing quote（閉じ引用符を読み飛ばします。）
       continue;
     }
     if (ch === '{') depth++;
@@ -160,6 +207,11 @@ function findMetaBlockBounds(source: string): {
   // T9/T17: refuse to truncate the script when the meta block is unbalanced.
   // Returning `""` previously caused the entire workflow body to vanish
   // silently — the worst possible failure mode.
+  //
+  // 日本語
+  // T9/T17。meta ブロックの波括弧が対応しないときはスクリプトを途中で切らず、拒否します。
+  // 以前は `""` を返したため、ワークフローの本文全体が
+  // 何の通知もなく消えるという最も困る結果になっていました。
   if (depth !== 0) {
     throw new Error(
       'unbalanced braces in export const meta declaration — ' +
@@ -168,6 +220,9 @@ function findMetaBlockBounds(source: string): {
   }
   const endBraceIncl = i - 1;
   // Skip trailing whitespace and an optional semicolon.
+  //
+  // 日本語
+  // 後続の空白と、省略可能なセミコロンを読み飛ばします。
   while (i < source.length && /[\s;]/.test(source[i]!)) i++;
   return { exportIdx, startBrace, endBraceIncl, afterMeta: i };
 }
@@ -178,6 +233,9 @@ function findMetaBlockBounds(source: string): {
  * optional. Each phase carries a mandatory `title` and optional `detail`
  * / `model`. P4 surfaces this shape on `WorkflowRunOutcome.meta` so
  * `/workflows` listing and the phase-tree UI can read it directly.
+ *
+ * 日本語
+ * `meta` オブジェクトの構造は上流の Claude Code 2.1.168 と同一です。`name` と `description` は必須、`whenToUse` と `phases` は任意です。各フェーズでは `title` が必須で、`detail` と `model` は任意です。P4 はこの構造を `WorkflowRunOutcome.meta` に載せ、`/workflows` の一覧やフェーズツリーの UI が直接参照できるようにします。
  */
 export interface WorkflowMeta {
   name: string;
@@ -212,6 +270,14 @@ export interface WorkflowMeta {
  * malformed: not a pure literal, missing required field, or wrong field type.
  * Error messages for the missing-required-field cases match upstream
  * 2.1.168 verbatim so script authors see one consistent error text.
+ *
+ * 日本語
+ * スクリプトから `export const meta = {...}` を除去すると同時に、そのメタデータをホスト側の通常のオブジェクトとして抽出し、`WorkflowRunOutcome` に格納できるようにします。
+ * 1. `stripExportMeta` と共通の `findMetaBlockBounds` が波括弧をたどり、オブジェクトリテラルのソース範囲を特定します。
+ * 2. `parseWorkflowMetaLiteral` がその範囲を解析します。meta は宣言であり、仕様で定めた各フィールドの値は文字列です。宣言を実行せずに読み取ります。
+ * 3. `validateMeta` が仕様で定めたフィールドをホストの新しいオブジェクトにコピーします。
+ * モデルが作成したソースはデータとして解析します。式を実行する必要がないため、評価中の動作を個別に制限する必要もありません。
+ * 宣言がなければ `{ stripped, meta: null }` を返し、呼び出し元はメタデータなしとして扱います。宣言があっても純粋なリテラルでない場合、必須項目がない場合、型が違う場合は例外にします。必須項目がない場合のメッセージは上流の 2.1.168 と同じ文面です。
  */
 export function extractAndStripMeta(source: string): {
   stripped: string;
@@ -236,7 +302,7 @@ export function extractAndStripMeta(source: string): {
   return { stripped, meta };
 }
 
-/** Filename V8 attributes the compiled workflow body to, in errors and stacks. */
+/** Filename V8 attributes the compiled workflow body to, in errors and stacks. （V8 がエラーやスタックトレースで、コンパイル済みワークフロー本文の出典として表示するファイル名です。） */
 const WORKFLOW_SCRIPT_FILENAME = 'workflow.js';
 
 /**
@@ -249,6 +315,10 @@ const WORKFLOW_SCRIPT_FILENAME = 'workflow.js';
  * model-authored: in sloppy mode an undeclared assignment silently creates a
  * property on the sandbox global instead of throwing, which turns a typo into
  * state that outlives the statement that made it.
+ *
+ * 日本語
+ * meta を除いたスクリプト本文を、VM が実際に実行する非同期の即時実行関数（IIFE）で包みます。
+ * `'use strict'` は意図してアロー関数の開始と同じ行に置きます。ラッパーによる各行のずれはすでに 1 行あるため、指示を独立した行に置くと 2 行ずれます。同じ行ならエラーの位置をさらにずらさずに済みます。strict モードはモデルが書いた本文で特に重要です。通常のモードでは未宣言の変数への代入がサンドボックスのグローバルオブジェクトにプロパティを作り、単なるタイプミスがその文の実行後にも残ってしまいます。
  */
 function wrapWorkflowBody(strippedSource: string): string {
   return `(async () => {'use strict';\n${strippedSource}\n})()`;
@@ -264,6 +334,10 @@ function wrapWorkflowBody(strippedSource: string): string {
  * `WorkflowUnsupportedSyntaxError` for a body that uses dynamic `import()`.
  * The compile copy masks the meta declaration instead of deleting it so V8's
  * source lines still match the author's original script.
+ *
+ * 日本語
+ * `export const meta` を解析して除去し、残りの本文をコンパイルします。
+ * `WorkflowRunner.start` の起動前判定と実際の実行が同じ関数でコンパイルできるように公開します。meta リテラルが不正なら `extractAndStripMeta` のエラー、本文を構文解析できなければ V8 の `SyntaxError`、本文に動的 `import()` があれば `WorkflowUnsupportedSyntaxError` を送出します。コンパイル用のコピーでは meta 宣言を削除せずにマスクし、V8 の行番号を元のスクリプトに一致させます。
  */
 export function compileWorkflowScript(scriptSource: string): {
   script: vm.Script;
@@ -290,6 +364,9 @@ export function compileWorkflowScript(scriptSource: string): {
  * The error a cancelled run settles with. Named `AbortError` so every
  * `isAbortError` check on the way up classifies it as a cancellation rather
  * than a failure.
+ *
+ * 日本語
+ * キャンセルした実行の拒否理由にするエラーです。呼び出し元へ伝わる途中のすべての `isAbortError` 判定が失敗と区別してキャンセルに分類できるよう、`AbortError` と命名します。
  */
 function workflowCancelledError(): Error {
   const error = new Error('Workflow run was aborted (cancelled).');
@@ -297,7 +374,7 @@ function workflowCancelledError(): Error {
   return error;
 }
 
-/** Longest source line rendered in a compile-failure message. */
+/** Longest source line rendered in a compile-failure message. （コンパイル失敗のメッセージに表示するソース行の最大長です。） */
 const COMPILE_ERROR_LINE_WIDTH = 80;
 
 /**
@@ -310,6 +387,11 @@ const COMPILE_ERROR_LINE_WIDTH = 80;
  * number counts the IIFE wrapper, so `workflow.js:2` is the script's line 1.
  *
  * Falls back to the bare message when the stack carries no source frame.
+ *
+ * 日本語
+ * コンパイルエラーを、スクリプトの作者が修正に使える形に整えます。
+ * V8 の `error.stack` の先頭には、ホストのスタックフレームより前に、該当するソース行と正確な列を示すキャレットが載ります。列番号からキャレットを作り直さず、この表示を再利用します。補正するのは、IIFE ラッパーを含んだ行番号だけです。`workflow.js:2` は作者のスクリプトの 1 行目に当たります。
+ * スタックに該当するソース行がなければ、メッセージだけを使います。
  */
 export function describeWorkflowCompileError(
   error: unknown,
@@ -331,6 +413,10 @@ export function describeWorkflowCompileError(
 
   // Undo the wrapper's one-line offset. A later line is on the closing wrapper,
   // so describe the author's incomplete ending instead of naming our token.
+  //
+  // 日本語
+  // ラッパーによる 1 行分のずれを補正します。それより後の行はラッパーの終端に当たるので、
+  // ラッパー側のトークン名を示す代わりに、作者のスクリプトの末尾が未完であることを伝えます。
   const bodyLine = Number(match[1]) - 1;
   if (bodyLine < 1) return err.message;
   if (bodyLine > authorLineCount) {
@@ -358,6 +444,9 @@ export function describeWorkflowCompileError(
  * problems, where the runner's default TypeScript-syntax hint would
  * mislead. A script that passes hands back what the gate already built —
  * its meta and its shape — so no caller compiles or scans it again.
+ *
+ * 日本語
+ * ランナーとホスト型デーモンの受付処理が共有する起動前判定です。コンパイルに失敗すればランナーの形式で報告します。`WorkflowUnsupportedSyntaxError` は元のメッセージをそのまま使い、それ以外には行番号を付けます。スクリプトが時計や乱数源を読めば、決定性に関する説明を返します。`suppressSyntaxHint` は構文とは別の理由で拒否したことを示し、既定の TypeScript 構文のヒントによる誤解を防ぎます。通過した場合は、判定時に取得済みの meta とスクリプトの構造を返し、呼び出し元による再コンパイルや再走査を省きます。
  */
 export type WorkflowPreLaunchGate =
   | {
@@ -407,6 +496,9 @@ export function workflowPreLaunchGate(source: string): WorkflowPreLaunchGate {
 /**
  * Keep a long source line readable without breaking caret alignment: slide a
  * window over the line and shift the caret by the same amount.
+ *
+ * 日本語
+ * 長いソース行は表示範囲を移動して読みやすくし、キャレットも同じだけ移動して該当列との位置関係を保ちます。
  */
 function clampSourceFrame(sourceLine: string, caretLine: string): string {
   if (sourceLine.length <= COMPILE_ERROR_LINE_WIDTH) {
@@ -451,6 +543,13 @@ function clampSourceFrame(sourceLine: string, caretLine: string): string {
  *                        `title`   required, non-empty string
  *                        `detail`  optional, string
  *                        `model`   optional, string
+ *
+ * 日本語
+ * 解析した meta を検証し、新しい通常のオブジェクトにコピーします。パーサーが返すのはプロトタイプが null のオブジェクトで、仕様にあるフィールドをここで通常のプロパティに移します。構造が違えば例外を送出します。必須フィールドのエラー文面は上流と同じです。
+ * 各フィールドの規則は次のとおりです。
+ * - `name` と `description` は必須で、空でない文字列です。
+ * - `whenToUse` は任意の文字列で、空文字列も許容します。
+ * - `phases` は任意で、通常のオブジェクトの配列です。各要素の `title` は必須の空でない文字列、`detail` と `model` は任意の文字列です。
  */
 function validateMeta(value: unknown): WorkflowMeta {
   if (value === null || typeof value !== 'object') {
@@ -459,6 +558,9 @@ function validateMeta(value: unknown): WorkflowMeta {
   const obj = value as Record<string, unknown>;
   if (typeof obj['name'] !== 'string' || (obj['name'] as string).length === 0) {
     // Verbatim from upstream Claude Code 2.1.168.
+    //
+    // 日本語
+    // 上流の Claude Code 2.1.168 の文面をそのまま使います。
     throw new Error('meta.name must be a non-empty string');
   }
   if (
@@ -466,6 +568,9 @@ function validateMeta(value: unknown): WorkflowMeta {
     (obj['description'] as string).length === 0
   ) {
     // Verbatim from upstream Claude Code 2.1.168.
+    //
+    // 日本語
+    // 上流の Claude Code 2.1.168 の文面をそのまま使います。
     throw new Error('meta.description must be a non-empty string');
   }
   if (obj['whenToUse'] !== undefined && typeof obj['whenToUse'] !== 'string') {
@@ -526,6 +631,9 @@ function validateMeta(value: unknown): WorkflowMeta {
  * Heuristic: a `/` at offset `i` is a regex literal (not division) if the
  * previous non-whitespace character is an operator, opening brace/bracket,
  * comma, colon, or `=` — i.e. positions where a value is expected.
+ *
+ * 日本語
+ * オフセット `i` の `/` が正規表現リテラルか除算かを見分ける規則です。直前の空白以外の文字が演算子、開き波括弧、開き角括弧、カンマ、コロン、`=` のいずれかなら、値が現れる位置なので正規表現として扱います。
  */
 function isRegexContext(source: string, i: number): boolean {
   let j = i - 1;
@@ -565,15 +673,30 @@ import type { WorkflowDispatchScheduler } from './workflow-dispatch-scheduler.js
 // instance with the same 'WORKFLOW' namespace). Re-exported so orchestrator
 // imports the same instance — orchestrator already imports from this module,
 // so this is the natural direction (the reverse would be a circular dep).
+//
+// 日本語
+// workflow-orchestrator と共有し、同じ 'WORKFLOW' 名前空間を使う createDebugLogger の
+// インスタンスを二重に作らないようにします。同じインスタンスをオーケストレーターが
+// インポートできるよう再エクスポートします。オーケストレーターはすでにこのモジュールに依存しているので、
+// この向きが自然です。逆にすると循環依存になります。
 export const debugLogger = createDebugLogger('WORKFLOW');
 
 // Cap log + phase lines to prevent unbounded memory growth from runaway
 // model-authored loops.
+//
+// 日本語
+// モデルが書いたループが意図せず走り続けてもメモリ使用量が際限なく増えないよう、
+// ログの行数とフェーズの件数に上限を設けます。
 const MAX_LOG_LINES = 10_000;
 const MAX_PHASE_ENTRIES = 10_000;
 // Max nesting depth for args; defends against stack-overflow on deeply
 // nested model-authored input. Exported so the hosted admission arm
 // refuses the same values instead of duplicating the bound.
+//
+// 日本語
+// args の入れ子の深さの上限です。モデルが書いた入力を処理する際の
+// スタックオーバーフローを防ぎます。ホスト側の受付処理でも同じ値を拒否するため、
+// 上限を別に定義せず、この定数を公開します。
 export const ARGS_MAX_DEPTH = 64;
 
 /**
@@ -584,6 +707,10 @@ export const ARGS_MAX_DEPTH = 64;
  * dropping them. The runtime allowlist enforced in the vm-realm init script
  * additionally throws on ANY field not in the known set — catching typos
  * like `scema` before they reach dispatch.
+ *
+ * 日本語
+ * WorkflowAgentOpts は、グローバルの `agent()` が受け取る構造化オプションです。
+ * 以下に名前を挙げたフィールドを明示的に認識します。P1 は、未対応のフィールド（`schema`、`model`、`isolation`、`agentType`）があれば黙って捨てず、例外を送出します。さらに VM 側の初期化スクリプトが実行時の許可リストを適用し、未知のフィールドをすべて拒否します。`scema` のようなタイプミスもディスパッチ前に検出します。
  */
 export interface WorkflowAgentOpts {
   stepId?: string;
@@ -608,6 +735,11 @@ export interface WorkflowAgentOpts {
    *
    * It is a cwd pin, not a filesystem sandbox: an explicit absolute path can
    * still reach outside it.
+   *
+   * 日本語
+   * 現在のリポジトリで呼び出し元が所有する既存の Git worktree を、このエージェントの作業ディレクトリに固定します。仕様と検証は `AgentTool` の `working_dir` と同じです。ランタイムはディレクトリの作成や削除を行わず、サブエージェントの Config が持つ作業ディレクトリを更新し、ファイル、シェル、検索ツールの相対パスをその中で解決します。
+   * `isolation: 'worktree'` とは併用できません。isolation を指定した場合は現在のツリーから新しい worktree を作成し、親に未コミットの変更があると実行を拒否します。レビュー用の worktree や前段で用意した一時チェックアウトのように、既存ディレクトリの未コミット状態をそのまま使う目的とは異なります。
+   * この設定が固定するのは作業ディレクトリです。ファイルシステムを隔離する機能は提供しません。
    */
   workingDir?: string;
   /**
@@ -616,6 +748,9 @@ export interface WorkflowAgentOpts {
    * subagent progress (with no tool in flight). Defaults to 180_000 (env
    * override `QWEN_CODE_WORKFLOW_STALL_SECONDS`). `0` disables the watchdog
    * for this call.
+   *
+   * 日本語
+   * P-stall。呼び出し単位で進捗を監視するタイマーの期限をミリ秒で指定します。ツールが実行中でなく、指定時間サブエージェントの進捗がなければ、ディスパッチを中止して再試行します（最大 3 回の試行）。既定値は 180_000 で、環境変数 `QWEN_CODE_WORKFLOW_STALL_SECONDS` から上書きできます。`0` はこの呼び出しでの監視を無効にします。
    */
   stallMs?: number;
   /**
@@ -623,6 +758,9 @@ export interface WorkflowAgentOpts {
    * the aliases `/effort` accepts and hands the host the canonical tier; the
    * dispatch writes it onto the agent's own content-generator config, never
    * the session's. Part of the resume key.
+   *
+   * 日本語
+   * このエージェント 1 件に適用する推論強度（`low` から `max`）です。サンドボックスは `/effort` と同じ別名を受け付け、正規化したレベルをホストに渡します。ディスパッチはエージェント自身のコンテンツジェネレーター設定に書き込み、セッションの設定は変更しません。再開キーの一部です。
    */
   effort?: ReasoningEffort;
   /**
@@ -632,6 +770,9 @@ export interface WorkflowAgentOpts {
    * host a sorted, de-duplicated list with built-in display names mapped to
    * tool names (and drops an empty one), so order, duplicates and the choice
    * of name never change the resume key.
+   *
+   * 日本語
+   * ワークフロー全体の共通制限に加え、このエージェントで呼び出せないツールを指定します。ディスパッチは共通制限および agentType の拒否リストと合わせて適用するので、制限は狭まる方向にだけ働きます。どのツールにも一致しない項目は拒否します。組み込みツールの表示名をツール名に変換し、重複除去とソートを済ませてホストへ渡し、空のリストは取り除きます。したがって順序、重複、別名の選択は再開キーに影響しません。
    */
   disallowedTools?: string[];
   /**
@@ -643,10 +784,17 @@ export interface WorkflowAgentOpts {
    * de-duplicated list with built-in display names mapped to tool names;
    * any other name is compared as written, so only those two differences leave
    * the resume key unchanged.
+   *
+   * 日本語
+   * このエージェントに宣言できるツールを正確な名前で指定します。ディスパッチは agentType 自身の許可リストの範囲内に絞り、ワークフロー共通の制限および各拒否リストの対象を除きます。禁止されたツールを再び有効にはできません。`'*'` などのパターン、MCP サーバー全体、`exec`、存在しないツールの名前は拒否します。組み込みツールの表示名はツール名に正規化し、リストをソートして重複を取り除き、ホストに渡します。ほかの名前は指定どおり比較するため、再開キーが同じになるのは正規化で吸収する差だけです。
    */
   tools?: string[];
   // The index signature exists so TypeScript accepts forward-compat opt names
   // at compile time; the runtime allowlist still rejects unknown names.
+  //
+  // 日本語
+  // インデックスシグネチャは、将来追加されるオプション名を TypeScript が
+  // コンパイル時に受け付けるためにあります。実行時には許可リストで未知の名前を拒否します。
   [key: string]: unknown;
 }
 
@@ -658,12 +806,18 @@ export interface WorkflowAgentOpts {
  * the sandbox's `agent` wrapper revives object returns into the vm realm
  * per-call so a host-realm prototype escape (T1/T8/T14) cannot ride the
  * structured payload back into a script.
+ *
+ * 日本語
+ * エージェントをディスパッチした結果の型です。P1/P2 ではサブエージェントの最終テキストをそのまま返す `string` でした。P3 では JSON にシリアライズできるオブジェクトも許容し、`agent({schema})` を使う場合はサブエージェントの `structured_output` 呼び出しで検証した引数を返します。スキーマを使わなければ引き続き文字列です。オブジェクトは `agent` ラッパーが呼び出しごとに VM の実行領域で復元し、構造化した結果を渡す場合にもホストと VM の境界を保ちます（T1/T8/T14）。
  */
 export type WorkflowAgentResult = string | object;
 
 /**
  * P5: budget global API surface. P1 default is throwing stubs (total = null,
  * spent()/remaining() throw). P5 will inject a real tracker.
+ *
+ * 日本語
+ * P5 のグローバル budget API です。P1 の既定値は total = null で、spent() と remaining() は例外を送出するスタブです。P5 で実際の追跡処理を注入します。
  */
 export interface WorkflowBudget {
   total: number | null;
@@ -675,6 +829,9 @@ export interface WorkflowBudget {
    * mirrors these, so a run's numbers never include tokens spent outside it
    * when `spent()` measures the whole turn. A budget without them (test
    * doubles) reports `spent()` / `total` instead.
+   *
+   * 日本語
+   * この実行自身のエージェントが出力したトークン数と、この実行だけの上限です。ホスト専用で、スクリプトへのブリッジには公開しません。実行レジストリがこれらの値を反映するため、`spent()` がターン全体を計測していても、実行の表示にほかで消費したトークンは入りません。テストダブルなどで値を持たない budget は `spent()` と `total` を代わりに報告します。
    */
   runSpent?(): number;
   runCap?(): number | null;
@@ -694,19 +851,24 @@ export interface WorkflowBudget {
  * sandbox's internal `MAX_PHASE_ENTRIES` / `MAX_LOG_LINES` cap has
  * been reached, mirroring `getPhases()` / `getLogs()` so a chatty
  * workflow does not flood the registry with thousands of events.
+ *
+ * 日本語
+ * P4b。オーケストレーターとサンドボックスが外部の購読先（通常は `WorkflowRunRegistry`）に、フェーズの切り替え、エージェントのディスパッチ、スクリプトのログ出力を通知するホスト側の経路です。すべてのメソッドはホストの実行領域に属し、サンドボックスのクロージャーと `countedDispatch` から呼び出します。
+ * 既定ではどのメソッドも何もしないので、必要なイベントだけを実装できます。
+ * `MAX_PHASE_ENTRIES` または `MAX_LOG_LINES` の上限に達した後は、対応する `phaseStarted` または `logAppended` を呼びません。`getPhases()` および `getLogs()` の内容と一致させ、出力の多いワークフローが何千ものイベントをレジストリに送るのを防ぎます。
  */
 export interface WorkflowOrchestratorEmitter {
   workflowCallUpdated?(call: WorkflowCallTrace): void;
   workflowCallsTruncated?(): void;
-  /** Sandbox `phase(title)` was called. */
+  /** Sandbox `phase(title)` was called. （サンドボックスの `phase(title)` が呼ばれました。） */
   phaseStarted?(title: string): void;
-  /** Sandbox `log(...)` produced one line of output (or `console.log`). */
+  /** Sandbox `log(...)` produced one line of output (or `console.log`). （サンドボックスの `log(...)` または `console.log` が 1 行出力しました。） */
   logAppended?(line: string): void;
-  /** Orchestrator's `countedDispatch` is about to invoke `dispatch(...)`. */
+  /** Orchestrator's `countedDispatch` is about to invoke `dispatch(...)`. （オーケストレーターの `countedDispatch` が、これから `dispatch(...)` を呼びます。） */
   agentDispatched?(label?: string): void;
-  /** `dispatch(...)` settled (success or thrown). `error` set on rejection. */
+  /** `dispatch(...)` settled (success or thrown). `error` set on rejection. （`dispatch(...)` が成功または例外で決着しました。拒否された場合は `error` が設定されます。） */
   agentCompleted?(label?: string, error?: string): void;
-  /** A dispatch was issued and joined to the runtime dependency graph. */
+  /** A dispatch was issued and joined to the runtime dependency graph. （ディスパッチが発行され、実行時の依存関係グラフに加わりました。） */
   dispatchQueued?(event: {
     stepId?: string;
     workflowCallId?: string;
@@ -717,9 +879,9 @@ export interface WorkflowOrchestratorEmitter {
     queuedAt: number;
     cached?: boolean;
   }): void;
-  /** A queued dispatch acquired a scheduler slot. */
+  /** A queued dispatch acquired a scheduler slot. （待機中のディスパッチがスケジューラーの実行枠を取得しました。） */
   dispatchStarted?(id: string, startedAt: number): void;
-  /** A dispatch reached a terminal state. */
+  /** A dispatch reached a terminal state. （ディスパッチが終端状態に達しました。） */
   dispatchSettled?(id: string, error?: string, endedAt?: number): void;
   /**
    * P5: cumulative `spent` re-snapshot after each successful agent
@@ -729,14 +891,17 @@ export interface WorkflowOrchestratorEmitter {
    * pill / dialog / detail body surface the live token usage. The
    * orchestrator only fires this when a `budget` was passed to
    * `WorkflowRunRequest.budget`.
+   *
+   * 日本語
+   * P5。エージェントが正常終了するたびに累積の `spent` を再取得します。実行単位の上限が未設定（`QWEN_CODE_MAX_TOKENS_PER_WORKFLOW` なし）なら `total` は `null` です。呼び出し元の `WorkflowTool` は `WorkflowRunRegistry` へ反映し、バッジ、ダイアログ、詳細画面に現在のトークン使用量を表示します。オーケストレーターがこれを通知するのは、`WorkflowRunRequest.budget` に `budget` が渡された場合だけです。
    */
   budgetUpdated?(spent: number, total: number | null): void;
-  /** A resume ran a journaled call live again; `line` is also sandbox-logged. */
+  /** A resume ran a journaled call live again; `line` is also sandbox-logged. （再開時に、ジャーナルにある呼び出しを実際にもう一度実行しました。`line` はサンドボックスのログにも記録します。） */
   resumeRespawn?(line: string): void;
 }
 
 export interface SandboxOptions {
-  /** Value bound to the `args` global inside the script. */
+  /** Value bound to the `args` global inside the script. （スクリプト内のグローバル変数 `args` に割り当てる値です。） */
   args: unknown;
   /**
    * The owning run's id. Stamped onto every dispatch rejection that
@@ -744,6 +909,9 @@ export interface SandboxOptions {
    * attributes a process-level unhandledRejection to THIS run when
    * multiple runs share one process (background runs). Omitted by
    * bare-sandbox tests.
+   *
+   * 日本語
+   * 所属する実行の ID です。VM 境界を越えるディスパッチの拒否にこの ID を付け、`run()` のフックが、プロセスの unhandledRejection を発生元の実行に対応付けます。バックグラウンドなどで複数の実行が同じプロセスを使う場合のためです。最小構成のサンドボックスを使うテストでは省略します。
    */
   runId?: string;
   /**
@@ -752,6 +920,9 @@ export interface SandboxOptions {
    * (turn/time cap, model error, stall, or no structured result) —
    * the same value a fan-out slot has always carried for a missing agent.
    * Injected so tests can mock without spawning an LLM.
+   *
+   * 日本語
+   * スクリプト内のグローバル関数 `agent(prompt, opts)` が呼び出す関数です。エージェントの最終テキストを返します。ターン数や時間の上限、モデルエラー、進捗停止、構造化結果の欠落など、エージェント自身の失敗では `null` を返します。これは並列実行で結果のないエージェントに従来から割り当てている値です。実装を注入するので、テストでは LLM を起動せずにモックできます。
    */
   dispatch: (
     prompt: string,
@@ -760,6 +931,9 @@ export interface SandboxOptions {
   /**
    * Forward-compatibility injection seams for P2 (parallel / pipeline) and
    * P5 (budget). When omitted the sandbox falls back to throwing stubs.
+   *
+   * 日本語
+   * P2 の parallel および pipeline と、P5 の budget を将来注入するための箇所です。省略すると、サンドボックスは例外を送出するスタブを使います。
    */
   parallel?: (thunks: Array<() => Promise<unknown>>) => Promise<unknown[]>;
   pipeline?: (
@@ -777,6 +951,9 @@ export interface SandboxOptions {
    * also how single-level nesting is enforced: the orchestrator injects
    * `workflow` only at the top level, so a nested workflow's sandbox has no
    * `workflow` impl and a second-level `workflow()` call throws.
+   *
+   * 日本語
+   * ホスト側の `workflow(nameOrRef, args)` の実装です。指定すると、サンドボックスのグローバル関数 `workflow` が、保存済みのワークフローを `.qwen/workflows/<name>.js` の名前または `{scriptPath}` で解決して入れ子で実行します。エージェント数の上限とトークン予算は親の実行と共有します。省略時は例外を送出するスタブを使います。オーケストレーターが実装を注入するのは最上位だけなので、入れ子側からさらに `workflow()` を呼ぶと例外になり、入れ子は 1 段までに制限されます。
    */
   workflow?: (
     nameOrRef: string | { scriptPath: string },
@@ -797,6 +974,10 @@ export interface SandboxOptions {
    * This stays a permanent defense even after P5's `budget` ships:
    * budget caps tokens, but a 0-token hang (`new Promise(() => {})`) only
    * a wall-clock can catch.
+   *
+   * 日本語
+   * T23（PR #4732 R2）。`await` を含むスクリプト全体の非同期実行に適用する実経過時間の上限（ミリ秒）です。VM の同期タイムアウトを補い、トークン予算を消費しない待機にも実時間の上限を設けます。
+   * 既定値は 30 分で、環境変数 `QWEN_CODE_MAX_WORKFLOW_SECONDS` またはこのオプションで変更できます。テストでは短い値を明示します。P5 の `budget` 導入後も、この時間制限は維持します。
    */
   maxWallClockMs?: number;
   /**
@@ -810,6 +991,10 @@ export interface SandboxOptions {
    *
    * The caller is responsible for cleanup on natural completion (call
    * `abort()` in a `finally` block to cancel any straggler dispatch).
+   *
+   * 日本語
+   * T40（PR #4732 R4）。R2 の実時間による制限を補完します。タイマー発火時は拒否する前に、このコントローラーの `abort()` を呼びます。呼び出し元が `createProductionDispatch` を通して同じコントローラーの `signal` をディスパッチに渡すことで、実行中のサブエージェントも中止を検出して停止します。これがない場合、ユーザー側でワークフローが拒否されてもサブエージェントは自身の `max_time_minutes`（既定 10 分）までトークンを消費し続けます。
+   * 正常終了時の後始末は呼び出し元が担当します。`finally` ブロックで `abort()` を呼び、残ったディスパッチをキャンセルします。
    */
   abortOnTimeout?: AbortController;
   /**
@@ -819,6 +1004,9 @@ export interface SandboxOptions {
    * caller (typically `WorkflowTool` via `WorkflowOrchestrator`) wires
    * these into the `WorkflowRunRegistry` so the UI surfaces (pill /
    * dialog / detail body) can re-render without polling `getPhases()`.
+   *
+   * 日本語
+   * P4b。任意のホスト側イベント経路です。指定するとサンドボックスの `safePhase` と `safeLog` が、上限を超えずに受け付けた各エントリについて `phaseStarted` と `logAppended` を通知します。通常は `WorkflowOrchestrator` を介して `WorkflowTool` が `WorkflowRunRegistry` に接続し、`getPhases()` をポーリングせずにバッジ、ダイアログ、詳細画面を再描画できるようにします。
    */
   emitter?: WorkflowOrchestratorEmitter;
   /**
@@ -838,6 +1026,10 @@ export interface SandboxOptions {
    * The guarantee covers dispatch-gated code only: script awaits outside
    * a scheduler gate keep executing while paused and are not covered by
    * the wall-clock backstop until resume.
+   *
+   * 日本語
+   * この実行のディスパッチスケジューラーです。指定した場合、非同期処理の実時間を監視するタイマーを停止するのはスケジューラーが `paused` の間だけです。この状態では新規・進行中のディスパッチがないため、停止中の時間を予算から差し引かず、後で再開できる状態を保ちます。`pausing` の間は通常まだ処理が進行中なので、監視を継続します。
+   * 既知の制約として、実行中のディスパッチがツールの承認待ちでも、ユーザーが応答するまで `pausing` の時間を予算に含めます。実際に処理中のディスパッチに必要な監視を保つためです。`resume()` が機能するのは `paused` のときだけです。この保証の範囲は、スケジューラーが制御するディスパッチまでです。
    */
   scheduler?: WorkflowDispatchScheduler;
 }
@@ -853,6 +1045,9 @@ export interface SandboxOptions {
  * operator hours; raise via `QWEN_CODE_MAX_WORKFLOW_SECONDS` for long
  * legitimate fan-outs (1000 agents × 10-min subagent cap ÷ default
  * concurrency would already exceed 30 min).
+ *
+ * 日本語
+ * T23（PR #4732 R2）。非同期処理の実経過時間に対する既定の上限です。これはトークンを消費しない停滞への備えです。実際の費用は、実行ごとのエージェント数の上限 `QWEN_CODE_MAX_WORKFLOW_AGENTS` と同時実行数 `QWEN_CODE_MAX_WORKFLOW_CONCURRENCY` で制御します。通常のワークフローに影響せず、停止した実行に何時間も費やさないよう、既定は 30 分です。長時間の並列実行では `QWEN_CODE_MAX_WORKFLOW_SECONDS` で引き上げられます。例えば 1000 エージェントが各 10 分を使えば、既定の同時実行数では 30 分を超えます。
  */
 const DEFAULT_MAX_WALL_CLOCK_MS = 30 * 60 * 1000;
 
@@ -860,6 +1055,9 @@ const DEFAULT_MAX_WALL_CLOCK_MS = 30 * 60 * 1000;
  * How long the script's synchronous code may run before its first `await`
  * returns control. Exported so the authoring reference's statement of it is
  * pinned to this value.
+ *
+ * 日本語
+ * スクリプトの同期コードが、最初の `await` で制御を返すまでの実行時間の上限です。作者向けリファレンスの記載を実際の設定値に対応付けられるように公開します。
  */
 export const WORKFLOW_SYNC_EVALUATION_TIMEOUT_MS = 30_000;
 
@@ -868,10 +1066,13 @@ export const WORKFLOW_SYNC_EVALUATION_TIMEOUT_MS = 30_000;
  * the thunks, the items, and the stages are each bounded separately. A longer
  * list rejects the whole call; it is never truncated. Exported so the
  * authoring reference's statement of it is pinned to this value.
+ *
+ * 日本語
+ * `parallel()` または `pipeline()` の 1 回の呼び出しで、各リストが持てる要素数の上限です。実行する関数、処理対象、ステージの各リストに個別に適用します。超過時には切り詰めず、呼び出し全体を拒否します。作者向けリファレンスの記載を値に対応付けるため公開します。
  */
 export const WORKFLOW_BATCH_LIMIT = 4096;
 
-/** The rejection message for a `parallel()` / `pipeline()` list over the limit. */
+/** The rejection message for a `parallel()` / `pipeline()` list over the limit. （`parallel()` または `pipeline()` のリストが上限を超えた場合の拒否メッセージです。） */
 export function describeOversizedBatch(list: string, length: number): string {
   return (
     `${list}: ${length} entries, over the limit of ` +
@@ -895,6 +1096,9 @@ function resolveMaxWallClockMs(opts: SandboxOptions): number {
  * `pause()` clears the timer and banks the unconsumed remainder;
  * `resume()` re-arms with that remainder — so pause/resume cycles
  * neither extend the total active-time budget nor lose any of it.
+ *
+ * 日本語
+ * 作動中の時間だけを予算から差し引く、非同期処理の実時間監視タイマーです。`pause()` がタイマーを解除して未使用時間を保存し、`resume()` がその残り時間で再設定します。一時停止と再開を繰り返しても、使用できる時間の合計は増減しません。
  */
 class WallClockWatchdog {
   private timer: ReturnType<typeof setTimeout> | undefined;
@@ -920,6 +1124,12 @@ class WallClockWatchdog {
     // elapsed-armed-time deduction must measure with the monotonic clock
     // too: Date.now() diverges on system suspend and any NTP / manual
     // clock step, corrupting the banked remainder in both directions.
+    //
+    // 日本語
+    // 期限は setTimeout で設定し、libuv のイベントループの単調時計を使います。
+    // そのため、作動中に経過した時間を差し引く際も単調時計で計測する必要があります。
+    // Date.now() はシステムのサスペンドや NTP、手動の時刻補正でずれるため、
+    // 保存する残り時間が不当に増えたり減ったりします。
     this.remainingMs = Math.max(
       0,
       this.remainingMs - (performance.now() - this.armedAt),
@@ -948,6 +1158,11 @@ class WallClockWatchdog {
     // Don't keep the event loop alive on Node — if the run resolves
     // quickly, the timer will be stopped in finally; this guards against
     // edge cases where the caller drops the promise.
+    //
+    // 日本語
+    // Node のイベントループをタイマーだけで維持しないようにします。実行が速やかに決着すれば
+    // タイマーは finally で停止しますが、呼び出し元が Promise を手放すような
+    // 場合にも備えます。
     this.timer.unref?.();
   }
 }
@@ -960,19 +1175,26 @@ export interface WorkflowSandbox {
    *
    * `export const meta = {...}` is extracted before parsing and exposed via
    * `getMeta()` — the script body sees the meta-stripped source.
+   *
+   * 日本語
+   * ユーザーが作成したスクリプトのソースを実行します。トップレベルの `await` と `return` を使えるよう非同期の即時実行関数（IIFE）で包み、トップレベルの戻り値を返します。
+   * `export const meta = {...}` は本文の構文解析前に取り出し、`getMeta()` から参照できるようにします。本文には meta 宣言を取り除いたソースを使います。
    */
   run(scriptSource: string): Promise<unknown>;
-  /** Phase titles announced by the script in order. */
+  /** Phase titles announced by the script in order. （スクリプトが通知したフェーズのタイトルを順に保持します。） */
   getPhases(): string[];
-  /** Log lines emitted by the script in order. */
+  /** Log lines emitted by the script in order. （スクリプトが出力したログ行を順に保持します。） */
   getLogs(): string[];
-  /** Merge a nested workflow log into the parent buffer without re-emitting. */
+  /** Merge a nested workflow log into the parent buffer without re-emitting. （入れ子のワークフローのログを再通知せず、親のバッファーにまとめます。） */
   appendLog(line: string): void;
   /**
    * The script's `export const meta = {...}` declaration, validated and
    * extracted before the script body runs. `null` when the script omits
    * the declaration. Throws (during `run`) when the declaration is
    * present but malformed.
+   *
+   * 日本語
+   * スクリプト本文の実行前に検証、抽出した `export const meta = {...}` 宣言です。宣言を省略すれば `null` が返ります。宣言があって形式が不正な場合は `run` の実行中に例外を送出します。
    */
   getMeta(): WorkflowMeta | null;
 }
@@ -983,6 +1205,9 @@ export interface WorkflowSandbox {
  * global is built INSIDE the vm context via `JSON.parse` so it inherits
  * vm-realm prototypes — this validation just gates what we hand to JSON
  * stringification.
+ *
+ * 日本語
+ * `args` を変更せずに検証します。関数、BigInt、循環参照、`ARGS_MAX_DEPTH` を超える入れ子には例外を送出します。この検証が決めるのは JSON 文字列化に渡せる値の範囲です。実際のグローバル変数 `args` は VM コンテキスト内の `JSON.parse` で構築するため、VM 自身のプロトタイプを継承します。
  */
 function validateArgs(
   val: unknown,
@@ -1042,6 +1267,11 @@ export function createWorkflowSandbox(opts: SandboxOptions): WorkflowSandbox {
       // P4b: emit to host-side subscriber (registry). Defensive try/catch
       // because a subscriber error must not interrupt script execution
       // — the script body has no business knowing about UI plumbing.
+      //
+      // 日本語
+      // P4b。ホスト側の購読先であるレジストリに通知します。購読先のエラーで
+      // スクリプトの実行を中断しないよう、try/catch で保護します。
+      // スクリプト本文が UI の内部処理を意識する必要はありません。
       if (notify) emitLog(line);
     } else if (logs.length === MAX_LOG_LINES) {
       const line = `[workflow log truncated at ${MAX_LOG_LINES} lines]`;
@@ -1056,6 +1286,12 @@ export function createWorkflowSandbox(opts: SandboxOptions): WorkflowSandbox {
       // registry mirror (same rule at its boundary) compare the same value:
       // titles colliding only after ANSI/control stripping or the 200-char
       // cap previously diverged the two phase surfaces of the same run.
+      //
+      // 日本語
+      // 重複の集約、追加、通知の前に正規化し、サンドボックスのリストと
+      // レジストリ側の写しが同じ値を比較するようにします。レジストリも境界で同じ規則を適用します。
+      // 以前は、ANSI シーケンスや制御文字を除いた後、または 200 文字に制限した後で初めて一致する
+      // タイトルがあると、同じ実行の 2 つのフェーズ表示が食い違いました。
       const t = stripAnsiAndControl(String(title)).slice(0, 200) || 'phase';
       // R7 (wenshao): collapse consecutive identical titles so the
       // sandbox is the single source of truth for the phase list.
@@ -1067,10 +1303,26 @@ export function createWorkflowSandbox(opts: SandboxOptions): WorkflowSandbox {
       // `agent({phase})` wrapper already dedups (see the `__b.lastPhase()`
       // check); this brings the bare `phase()` global into the same
       // contract.
+      //
+      // 日本語
+      // R7（wenshao）。同じタイトルが連続した場合は 1 件にまとめ、サンドボックス側の
+      // フェーズリストを各表示の共通の基準にします。
+      // 以前は `outcome.phases`（ターミナルの `returnDisplay` の JSON）に
+      // 重複が残る一方、レジストリの `entry.phases` は、
+      // ライブ UI や `/workflows` の詳細用に、レジストリ自身の
+      // `onPhaseStarted` で重複をまとめていました。そのため同じ実行でも、
+      // ターミナルの出力とライブ UI とでフェーズ数が異なっていました。
+      // `agent({phase})` ラッパーはすでに重複を除いています（`__b.lastPhase()` の判定を参照）。
+      // グローバルの `phase()` を直接呼ぶ場合にも
+      // 同じ規則を適用します。
       if (phases[phases.length - 1] === t) return;
       phases.push(t);
       // P4b: emit to host-side subscriber. Same defensive try/catch as
       // safeLog — subscriber errors must not bubble into the script.
+      //
+      // 日本語
+      // P4b。ホスト側の購読先に通知します。safeLog と同じく try/catch で保護し、
+      // 購読先のエラーをスクリプトに伝播させません。
       try {
         opts.emitter?.phaseStarted?.(t);
       } catch (e) {
@@ -1086,6 +1338,11 @@ export function createWorkflowSandbox(opts: SandboxOptions): WorkflowSandbox {
   // FIX-Round1-T6: validate args structure (functions/BigInt/circular/depth)
   // before serialising. Without this, `JSON.stringify({fn: () => {}})` silently
   // drops the function key.
+  //
+  // 日本語
+  // FIX-Round1-T6。シリアライズ前に args の構造を検証し、関数、BigInt、循環参照、入れ子の深さを調べます。
+  // これを行わず `JSON.stringify({fn: () => {}})` を実行すると、
+  // 関数を値とするキーが通知もなく取り除かれます。
   if (opts.args !== undefined) validateArgs(opts.args);
   const argsJson = opts.args === undefined ? null : JSON.stringify(opts.args);
 
@@ -1110,6 +1367,29 @@ export function createWorkflowSandbox(opts: SandboxOptions): WorkflowSandbox {
   // rides the (unobserved) adopting promise, so the flush defers
   // forwarded sibling entries to the adopting chain — handled there
   // they need no signal, forgotten there the escape hook provides one.
+  //
+  // 日本語
+  // 受け取られなかった拒否を実行ログに反映するための記録です。以下の初期化スクリプトの
+  // observeDispatch を参照してください。最終判断は実行が決着するまで保留します。
+  // 拒否された時点で記録しても、スクリプトが後からその Promise を受け取れば
+  // （後から `await` または `.catch` した場合など）、記録を消去します。
+  // `run()` の finally でログに書き出すのは、その時点で消去されていないエントリだけです。
+  // 拒否が生じたルートから延びるチェーンのどこかにスクリプトが拒否ハンドラーを付けた場合、
+  // スクリプト自身に報告の機会があるため、実行ログへ重ねて記録しません。
+  // キーには内部構造に依存しない ID を使います。ブリッジを経由できるのはプリミティブ値だけなので、
+  // VM 側からは ID と文字列を渡します。
+  //
+  // この 4 つはすべて `run()` の冒頭でリセットします。記録は実行単位です。
+  // サンドボックスの存続中ずっと状態を保持すると、同じサンドボックスの 2 回目の `run()` は
+  // 判断を保留する処理を通らず、
+  // すべての拒否が決着後の即時記録として扱われてしまいます。
+  // ルートごとのログ記録状態です。rejectionHandled はスクリプトが監視可能な拒否ハンドラーを
+  // 接続したことを示し、重ねて記録しないための最優先の印です。
+  // adoptedOut は、await、Promise.resolve、戻り値の thenable など、ネイティブ側が
+  // 結果を引き継いだ際に元の Promise が受領されたことを示します。その後の拒否の扱いは、
+  // 直接には監視していない引き継ぎ先の Promise に委ねます。ログへの書き出し時にも、
+  // 転送された兄弟エントリは引き継ぎ先で判断します。そこで処理されたものは通知不要で、
+  // 処理されずに残ったものだけを専用のフックが知らせます。
   const unconsumedRoots = new Map<
     number,
     { rejectionHandled: boolean; adoptedOut: boolean }
@@ -1127,11 +1407,22 @@ export function createWorkflowSandbox(opts: SandboxOptions): WorkflowSandbox {
   // adoption-escape hook in run(): one failed dispatch fanned out into
   // N unconsumed branches is one failure and must surface as exactly
   // one log line, whichever surface reports it first (R11-11).
+  //
+  // 日本語
+  // 実行単位の重複除去キー（rootId + msg）を、ログの書き出しと
+  // run() で引き継ぎ先の拒否を拾うフックとで共有します。1 件のディスパッチの失敗が
+  // 未受領の N 個の分岐に伝わっても、失敗は 1 件です。どちらが先に報告しても
+  // ログに出すのは必ず 1 行にします（R11-11）。
   let mirroredEscapeKeys = new Set<string>();
 
   // Precise attribution: 'dispatch failed' only when the root dispatch
   // itself rejected (marked at the vm boundary), '(result not consumed)'
   // only when the root was never attached to.
+  //
+  // 日本語
+  // 原因を正しく表示します。'dispatch failed' は元のディスパッチ自体が拒否された場合だけに使い、
+  // VM 境界で付けた印で判定します。'(result not consumed)' は
+  // 元の Promise に何も接続していない場合だけに使います。
   const unconsumedRejectionLine = (rec: UnconsumedRejectionEntry): string => {
     if (rec.dispatchFailed) {
       return rec.isRoot
@@ -1142,6 +1433,12 @@ export function createWorkflowSandbox(opts: SandboxOptions): WorkflowSandbox {
     // (a derived node exists only because the root was attached), so
     // '(result not consumed)' contradicts the attribution contract —
     // '(rejection not handled)' matches the sibling non-root branch.
+    //
+    // 日本語
+    // この分岐に入った時点で、元の Promise には必ず何かが接続されています。
+    // 元の Promise に接続したからこそ派生ノードが存在するためです。したがって
+    // '(result not consumed)' は原因の表示規則と矛盾します。ルート以外を扱うもう一方の
+    // 分岐に合わせ、'(rejection not handled)' とします。
     return 'script handler failed (rejection not handled): ' + rec.msg;
   };
 
@@ -1175,6 +1472,11 @@ export function createWorkflowSandbox(opts: SandboxOptions): WorkflowSandbox {
     // Effort tiers are resolved host-side so the sandbox accepts exactly the
     // aliases `/effort` does without a second copy of the alias table. Takes
     // and returns primitives only.
+    //
+    // 日本語
+    // 推論強度のレベルはホスト側で解決します。これにより、別名の対応表を複製せず、
+    // サンドボックスが `/effort` と同じ別名を受け付けられます。
+    // 入出力はプリミティブ値だけです。
     normalizeEffort: (raw: unknown): string | null =>
       typeof raw === 'string' ? (normalizeReasoningEffort(raw) ?? null) : null,
     effortTiers: REASONING_EFFORT_TIERS.join(', '),
@@ -1182,11 +1484,22 @@ export function createWorkflowSandbox(opts: SandboxOptions): WorkflowSandbox {
     // tool name, so both spellings share one resume key; any other entry comes
     // back as given for the host to judge. Used for both disallowedTools and
     // tools. Primitives only.
+    //
+    // 日本語
+    // 組み込みツールを表示名や旧名称で指定した場合は正式なツール名に正規化するため、
+    // どちらの表記でも再開キーは同じになります。それ以外の項目は入力どおりに返し、
+    // ホスト側で判断します。disallowedTools と tools の両方で使い、
+    // 入出力はプリミティブ値だけです。
     canonicalToolName: (raw: unknown): string | null =>
       typeof raw === 'string' ? canonicalAgentToolName(raw) : null,
     // Why a tools entry cannot name a tool to allow (a pattern, a whole MCP
     // server, exec), already stripped of control characters, or null.
     // Primitives only.
+    //
+    // 日本語
+    // tools の項目が許可対象のツールを指定できない理由を返します。パターン、MCP サーバー全体、
+    // exec などが該当します。理由から制御文字は除去済みで、該当しなければ null です。
+    // 入出力はプリミティブ値だけです。
     toolAllowEntryProblem: (raw: unknown): string | null => {
       if (typeof raw !== 'string') return null;
       const problem = describeAgentToolAllowEntryProblem(raw);
@@ -1202,6 +1515,14 @@ export function createWorkflowSandbox(opts: SandboxOptions): WorkflowSandbox {
     // (settleToNullArray.warn) from "thunk resolved to a non-JSON-serializable
     // value" (this warn). Receives only primitive strings/numbers — the bridge
     // contract forbids host objects crossing back to the script.
+    //
+    // 日本語
+    // PR #4947 R2 T7（qwen-code-ci-bot）。reviveInRealm の catch 経路に使うホスト側のログフックです。
+    // settleToNullArray で拒否を記録する処理と対応させることで、
+    // デバッグログを有効にした運用者が、関数自体が拒否された場合
+    // （settleToNullArray.warn）と、関数は成功したが値を JSON に変換できない場合
+    // （この警告）を区別できます。受け取るのはプリミティブな文字列と数値だけです。
+    // ブリッジの仕様では、ホストのオブジェクトをスクリプトに渡しません。
     logRevivalFailure: (idx: number, reason: string): void => {
       debugLogger.warn(
         `Workflow result revival failed at index ${idx}: ${reason}; ` +
@@ -1209,6 +1530,9 @@ export function createWorkflowSandbox(opts: SandboxOptions): WorkflowSandbox {
       );
     },
     // --- Unconsumed-rejection mirror bookkeeping ---
+    //
+    // 日本語
+    // ── 未受領の拒否を実行ログに反映するための記録 ──
     wfRegisterRoot: (): number => {
       const id = nextUnconsumedId++;
       unconsumedRoots.set(id, { rejectionHandled: false, adoptedOut: false });
@@ -1234,6 +1558,10 @@ export function createWorkflowSandbox(opts: SandboxOptions): WorkflowSandbox {
       if (unconsumedSettled) {
         // Post-settlement rejection: the script can no longer consume it
         // (the run's finally already flushed), so mirror it immediately.
+        //
+        // 日本語
+        // 実行の決着後に届いた拒否は、スクリプトが後から受け取る余地がありません。
+        // 実行の finally での書き出しは済んでいるので、直ちにログに記録します。
         const rec: UnconsumedRejectionEntry = {
           rootId,
           isRoot,
@@ -1264,9 +1592,23 @@ export function createWorkflowSandbox(opts: SandboxOptions): WorkflowSandbox {
     // the run's abort signal has fired, the run is already settling as
     // cancelled / timed-out — every rejection still crossing the boundary
     // is teardown noise regardless of its shape.
+    //
+    // 日本語
+    // R10-1。後始末による拒否かどうかはエラー名だけでは判別できません。
+    // よくある処理中のキャンセルでは、controller.abort() が呼ばれ、
+    // サブエージェントが terminateMode=CANCELLED を返し、runSingleDispatch が
+    // 通常の Error を送出します。'AbortError' は生成されないので、名前しか見ないと
+    // 正しくキャンセルされた実行をディスパッチ失敗として誤記録します。
+    // 実行の中止シグナルが発火した時点で、実行はすでにキャンセルまたはタイムアウトとして
+    // 決着しつつあります。それ以降に境界を越えて届く拒否は、
+    // 形式にかかわらず後始末に伴うものです。
     isRunAborted: (): boolean => opts.abortOnTimeout?.signal.aborted === true,
     // The truthy flags distinguish "injected" from "default stub" inside the
     // init script without leaking the host function itself when not used.
+    //
+    // 日本語
+    // 真と評価されるフラグにより、初期化スクリプト内で注入済みの実装と既定のスタブを識別します。
+    // 使わない場合にホストの関数自体を公開せずに済みます。
     hasParallel: !!opts.parallel,
     hasPipeline: !!opts.pipeline,
     hasWorkflow: !!opts.workflow,
@@ -2099,6 +2441,14 @@ export function createWorkflowSandbox(opts: SandboxOptions): WorkflowSandbox {
   // verdict. When no dispatch root was ever registered the yield is skipped
   // — dispatch-free runs keep their settlement free of timer dependencies
   // (load-bearing for fake-timer tests of the wall-clock backstop).
+  //
+  // 日本語
+  // まだ受領されていない拒否のエントリを実行ログへ書き出します。
+  // `run()` の finally から呼び出し、マクロタスク 1 回分だけ制御を譲ります。
+  // スクリプトが決着するマイクロタスクより後ろに並んだ拒否監視処理が、
+  // 最終判断の前に実行されるようにするためです。ディスパッチのルートを一度も
+  // 登録していなければ制御を譲らずに決着し、タイマーに依存しません。
+  // これは疑似タイマーで実時間の監視を確認するテストに必要です。
   const flushUnconsumedRejections = async (): Promise<void> => {
     unconsumedSettled = true;
     if (nextUnconsumedId === 1) return;
@@ -2113,6 +2463,15 @@ export function createWorkflowSandbox(opts: SandboxOptions): WorkflowSandbox {
       // chain too (see unconsumedRoots): handled there it needs no
       // signal, forgotten there the escape hook provides it, deduped
       // by the shared key below.
+      //
+      // 日本語
+      // ログに記録する条件です。拒否のルートから続くチェーンのどこかに
+      // スクリプトが拒否ハンドラーを接続していれば、原因の分類にかかわらず
+      // 転記しません（R11-14）。ディスパッチの拒否が転送され、元の結果を別の
+      // Promise が引き継いだ場合も、引き継ぎ先のチェーンの判断に従います。
+      // unconsumedRoots を参照してください。そこで処理したものには通知は不要で、
+      // 未処理のものは専用のフックが報告します。以下の共通キーを使って
+      // 重複を除きます。
       const rootState = unconsumedRoots.get(rec.rootId);
       if (rootState?.rejectionHandled) {
         continue;
@@ -2127,6 +2486,10 @@ export function createWorkflowSandbox(opts: SandboxOptions): WorkflowSandbox {
     }
     // Clear after flushing so a subsequent flush (a reused sandbox's next
     // run) does not re-log entries this run already reported.
+    //
+    // 日本語
+    // 書き出し後は状態を消去し、同じサンドボックスの次の実行で再び書き出しても、
+    // 今回すでに報告したエントリをもう一度ログに出さないようにします。
     unconsumedRejections.clear();
   };
 
@@ -2146,6 +2509,14 @@ export function createWorkflowSandbox(opts: SandboxOptions): WorkflowSandbox {
   // forget dispatch outliving the run) escapes as before, and the event
   // itself cannot be cancelled from inside the sandbox — a host with
   // its own unhandledRejection listener still observes it.
+  //
+  // 日本語
+  // 実行が続いている間、このフックは未処理の拒否を実行ログに反映します。
+  // これにより、ディスパッチの失敗が見落とされ、ログ、アラーム、テレメトリのすべてから
+  // 消えることを防ぎます。ルートの拒否をスクリプトが処理した場合はここでも報告しません。
+  // 書き出し時と同じく、ルートの状態で判断する規則です。
+  // フックは run() ごとに取り付け、その実行の印が付いた拒否だけを照合するので、
+  // 並行する別の実行のログに紛れ込みません。
   const hookRunId = opts.runId ?? '';
   const adoptionEscapeHook = (
     reason: unknown,
@@ -2193,6 +2564,14 @@ export function createWorkflowSandbox(opts: SandboxOptions): WorkflowSandbox {
       // the first run's flush latches unconsumedSettled for the sandbox's
       // lifetime and every later rejection takes the immediate-mirror
       // path, bypassing the deferred verdict.
+      //
+      // 日本語
+      // R10-7。未受領の拒否の記録は実行単位です。書き出し時だけでなく、
+      // ここでもリセットします。同じサンドボックスで 2 回目に run() を呼んだ場合も、
+      // 新しいサンドボックスと同じ初期状態から開始するためです。
+      // そうしないと、最初の書き出しで unconsumedSettled が設定されたままとなり、
+      // 以後の拒否はすべて即時にログへ記録され、
+      // 判断を保留する処理を通らなくなります。
       unconsumedSettled = false;
       unconsumedRoots.clear();
       unconsumedRejections.clear();
@@ -2216,17 +2595,37 @@ export function createWorkflowSandbox(opts: SandboxOptions): WorkflowSandbox {
         // compiled the script even slightly differently from the run would
         // wave through something that then fails after the run is registered,
         // which is the failure the gate exists to prevent.
+        //
+        // 日本語
+        // P4。本文を実行する前に `export const meta = {...}` を 1 回だけ抽出します。
+        // VM が実行するのは宣言を除去したソースです。メタデータに関する情報は
+        // 実行後に `getMeta()` を通じて参照でき、形式が不正な場合は例外を送出して
+        // 呼び出し元の catch ブロックに明確なエラーを伝えます。
+        //
+        // コンパイルには、起動前判定が使うものと同じ公開ヘルパーを通します。
+        // 関数を共有すること自体が重要です。判定と実行とでコンパイルの内容が
+        // わずかでも異なると、実行の登録後に失敗するスクリプトを起動前判定が
+        // 通してしまいます。これこそが起動前判定で
+        // 防ぎたい失敗です。
         const { script, meta } = compileWorkflowScript(scriptSource);
         extractedMeta = meta;
         // A run cancelled before its script started must not start it: the
         // registry pre-registers the run and shares this controller, so a
         // user cancel can land before `run()` is entered.
+        //
+        // 日本語
+        // スクリプトの開始前にキャンセルされた実行は、スクリプトを開始してはいけません。
+        // レジストリは先に実行を登録し、このコントローラーを共有するため、
+        // `run()` に入る前にユーザーのキャンセルが届くことがあります。
         if (opts.abortOnTimeout?.signal.aborted) {
           throw workflowCancelledError();
         }
         // 30s sync wall-clock cap inside vm — covers `while(true){}` style
         // synchronous loops only. Once the IIFE hits its first `await`,
         // `runInContext` returns and this timer is disarmed.
+        //
+        // 日本語
+        // VM 内の同期処理に適用する実経過時間の上限は 30 秒です。
         const runOpts: vm.RunningScriptOptions = {
           timeout: WORKFLOW_SYNC_EVALUATION_TIMEOUT_MS,
         };
@@ -2237,6 +2636,10 @@ export function createWorkflowSandbox(opts: SandboxOptions): WorkflowSandbox {
         // hung network calls — none of which the vm timeout or future P5
         // budget can stop (a 0-token hang spends no budget). Permanent
         // defense-in-depth; default 30 min, env-tunable.
+        //
+        // 日本語
+        // T23（PR #4732 R2）。最初の await より後の処理には、非同期の実経過時間の上限を適用します。
+        // この保護は継続して適用します。既定は 30 分で、環境変数で調整できます。
         const timeoutPromise = new Promise<never>((_, reject) => {
           watchdog = new WallClockWatchdog(maxWallClockMs, () => {
             // T40 (PR #4732 R4): abort linked controller BEFORE rejecting so
@@ -2245,6 +2648,14 @@ export function createWorkflowSandbox(opts: SandboxOptions): WorkflowSandbox {
             // caller's finally block. The abort arm below must let this
             // abort through untouched — a timeout is not a cancellation,
             // and it has to be reported as the timeout it is.
+            //
+            // 日本語
+            // T40（PR #4732 R4）。拒否する前に連動するコントローラーを中止し、
+            // 実行中のサブエージェントがキャンセルを検出して停止できるようにします。
+            // 先に拒否してから中止すると、呼び出し元の finally ブロックと競合するため、
+            // 順序が重要です。後続の中止処理は、この中止をそのまま伝える必要があります。
+            // タイムアウトとユーザーによるキャンセルは区別し、
+            // タイムアウトが原因なら、そのとおり報告します。
             wallClockFired = true;
             opts.abortOnTimeout?.abort();
             reject(
@@ -2269,6 +2680,19 @@ export function createWorkflowSandbox(opts: SandboxOptions): WorkflowSandbox {
         // is aborted the watchdog must stay armed: a draining in-flight
         // dispatch can still land a `pausing` → `paused` transition after
         // the abort, and re-suspending would orphan a hung script.
+        //
+        // 日本語
+        // 一時停止に対応する監視タイマーです。停止するのはスケジューラーの状態が
+        // `paused` になった間だけです。実際にアイドル状態になったら再開後に必要な予算を消費せず、
+        // 一時停止中に実行を打ち切ることも避けます。終了すると再開できなくなるためです。
+        // 一方、`pausing` の間は監視を続けます。
+        // この状態では、進行中のディスパッチが通常まだ実作業を行っているためです。
+        // 既知の例外として、ディスパッチがツールの承認待ちの場合は
+        // 実作業でなくユーザーの応答を待っていますが、承認が返るまで予算を消費します。
+        // `scheduler` オプションの説明を参照してください。
+        // 実行が中止された後も、監視タイマーは作動状態を保ちます。後始末中のディスパッチが
+        // 中止後に `pausing` から `paused` へ移行する場合があり、
+        // 再び監視を止めると応答しないスクリプトが取り残されるためです。
         const aborted = (): boolean =>
           opts.abortOnTimeout?.signal.aborted === true;
         stopWatchingState = opts.scheduler?.onStateChange(({ state }) => {
@@ -2279,6 +2703,12 @@ export function createWorkflowSandbox(opts: SandboxOptions): WorkflowSandbox {
         // never receives a `paused` transition (the subscription only sees
         // future transitions), so seed the current state — otherwise the
         // watchdog stays armed and kills the nested run mid-pause.
+        //
+        // 日本語
+        // スケジューラーがすでに `paused` のときに作成した入れ子のサンドボックスには、
+        // `paused` に移った通知が届きません。購読で分かるのは以後の状態遷移だけなので、
+        // 初期化時には現在の状態を読み取ります。そうしないと監視タイマーが動いたままとなり、
+        // 一時停止中に入れ子の実行を終了させてしまいます。
         if (opts.scheduler?.snapshot().state === 'paused' && !aborted()) {
           watchdog?.pause();
         }
@@ -2287,6 +2717,13 @@ export function createWorkflowSandbox(opts: SandboxOptions): WorkflowSandbox {
         // so a pause-suspended watchdog would otherwise stay suspended.
         // Re-arm it with the banked remainder so the wall clock keeps
         // bounding the run independently of the abort arm.
+        //
+        // 日本語
+        // 後述の中止処理とは別の備えです。`registry.cancel()` はこのコントローラーを中止しますが、
+        // `abortPending()` は状態遷移を通知しないので、一時停止中に止めた監視タイマーが
+        // そのまま再開されないことがあります。
+        // そこで保存していた残り時間で再設定し、中止処理とは独立に
+        // 実経過時間でも実行を制限し続けます。
         rearmWatchdogOnAbort = (): void => watchdog?.resume();
         opts.abortOnTimeout?.signal.addEventListener(
           'abort',
@@ -2302,12 +2739,24 @@ export function createWorkflowSandbox(opts: SandboxOptions): WorkflowSandbox {
         // aborted signal and reject, so its `finally` blocks still run, and
         // `Promise.race` keeps a handler attached so that later rejection
         // is never an unhandled one.
+        //
+        // 日本語
+        // キャンセル時には、実時間の予算が切れるのを待たずに実行を直ちに決着させます。
+        // スクリプト自身の Promise は独立して決着するようにします。
+        // スクリプトのディスパッチは中止済みシグナルを認識して
+        // 拒否されるため、スクリプトが持つ `finally` ブロックは実行されます。
+        // `Promise.race` はハンドラーを接続したままにするので、後から発生する拒否も
+        // 未処理にはなりません。
         const abortPromise = new Promise<never>((_, reject) => {
           const signal = opts.abortOnTimeout?.signal;
           if (!signal) return;
           settleOnAbort = (): void => {
             // The watchdog aborts the controller itself on the way to
             // rejecting with the timeout; that abort is not a cancellation.
+            //
+            // 日本語
+            // 監視タイマーはタイムアウトとして拒否する過程で、自らコントローラーを中止します。
+            // この中止はキャンセルとしては扱いません。
             if (!wallClockFired) reject(workflowCancelledError());
           };
           signal.addEventListener('abort', settleOnAbort, { once: true });
@@ -2333,6 +2782,13 @@ export function createWorkflowSandbox(opts: SandboxOptions): WorkflowSandbox {
         // notably runInContext's 30s sync vm timeout, which precedes
         // it — still surfaces already-queued mirror entries instead of
         // discarding them with the per-run sandbox.
+        //
+        // 日本語
+        // R11-10。ログの書き出しを、実行本体全体を囲む finally に置きます。
+        // これにより、競合する Promise を待つ前に同期的に例外が起きても、
+        // 特にそれより先に実行する runInContext で VM の 30 秒の同期タイムアウトが起きても、
+        // すでにキューにあるログ用エントリは報告され、
+        // 実行ごとのサンドボックスとともに捨てられることはありません。
         await flushUnconsumedRejections();
         process.off('unhandledRejection', adoptionEscapeHook);
       }

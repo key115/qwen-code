@@ -52,6 +52,7 @@ public final class ResidentWorkspaceRetirementService {
             reply = api.deletePod(selected.registration().namespace(), podName, attempt.body()).toCompletableFuture().join();
         } catch (java.util.concurrent.CompletionException failure) {
             // The durable UNKNOWN attempt must survive a lost reply without resending.
+            // 応答を受け取れなくても、永続化した試行を UNKNOWN のまま維持し、再送しない。
         }
         var response = reply;
         repository.completeDeletion(request, selected, attempt, response);
@@ -159,6 +160,8 @@ public final class ResidentWorkspaceRetirementService {
                     (String) map(original.getResourceHandle().getValue().get("placement")).get("podName"), body).toCompletableFuture().join();
         } catch (java.util.concurrent.CompletionException failure) {
             // Independent platform readback can recover the effect; this attempt stays UNKNOWN.
+            // プラットフォームの状態を別経路で読み戻すことで処理の結果を
+            // 確認できる場合があるが、この試行の状態は UNKNOWN のままとする。
         }
         var reply = response;
         repository.completeFinalizer(request, selected, attempt, reply);

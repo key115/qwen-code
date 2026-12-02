@@ -74,6 +74,9 @@ export default {
   // Справка / Компоненты интерфейса
   // ============================================================================
   // Attachment hints
+  //
+  // 日本語
+  // 添付ファイルの操作案内
   '↑ to manage attachments': '↑ управление вложениями',
   '← → select, Delete to remove, ↓ to exit':
     '← → выбрать, Delete удалить, ↓ выйти',
@@ -140,6 +143,9 @@ export default {
   Status: 'Статус',
 
   // Keyboard shortcuts panel descriptions
+  //
+  // 日本語
+  // キーボードショートカット画面の説明
   'for shell mode': 'режим оболочки',
   'for commands': 'меню команд',
   'for file paths': 'пути к файлам',
@@ -741,6 +747,9 @@ export default {
   // ============================================================================
   // Plugin Choice / Marketplace
   // ============================================================================
+  //
+  // 日本語
+  // プラグイン選択とマーケットプレイス
   'No plugins available in this marketplace.':
     'В этом маркетплейсе нет доступных плагинов.',
   'Select a plugin to install from marketplace "{{name}}":':
@@ -792,11 +801,17 @@ export default {
   // ============================================================================
   // Commands - Hooks
   // ============================================================================
+  //
+  // 日本語
+  // フックのコマンド
   'Manage Qwen Code hooks': 'Управлять хуками Qwen Code',
   'List all configured hooks': 'Показать все настроенные хуки',
   'No hooks were loaded.': 'Ни один хук не был загружен.',
   'skipped (unsupported args)': 'пропущен (параметр args не поддерживается)',
   // Hooks - Dialog
+  //
+  // 日本語
+  // フックのダイアログ
   Hooks: 'Хуки',
   'A hook stopped the turn: {{reason}}': 'Хук остановил ход: {{reason}}',
   'Loading hooks...': 'Загрузка хуков...',
@@ -808,6 +823,9 @@ export default {
     'Нажмите Space, Enter или Escape для закрытия',
   'No hook selected': 'Хук не выбран',
   // Hooks - List Step
+  //
+  // 日本語
+  // フック一覧を表示する手順
   'No hook events found.': 'События хуков не найдены.',
   '{{count}} hook configured': '{{count}} хук настроен',
   '{{count}} hooks configured': '{{count}} хуков настроено',
@@ -821,6 +839,9 @@ export default {
     'Не удалось перезагрузить определения хуков: {{error}}',
   'Enter to select · Esc to cancel': 'Enter для выбора · Esc для отмены',
   // Hooks - Detail Step
+  //
+  // 日本語
+  // フックの詳細を表示する手順
   'Exit codes:': 'Коды выхода:',
   'Configured hooks:': 'Настроенные хуки:',
   'No hooks configured for this event.':
@@ -829,6 +850,9 @@ export default {
     'Чтобы добавить хуки, отредактируйте settings.json напрямую или спросите Qwen.',
   'Enter to select · Esc to go back': 'Enter для выбора · Esc для возврата',
   // Hooks - Config Detail Step
+  //
+  // 日本語
+  // フックの設定詳細を表示する手順
   'Hook details': 'Детали хука',
   'Event:': 'Событие:',
   'Extension:': 'Расширение:',
@@ -837,6 +861,9 @@ export default {
   'To modify or remove this hook, edit settings.json directly or ask Qwen to help.':
     'Чтобы изменить или удалить этот хук, отредактируйте settings.json напрямую или спросите Qwen.',
   // Hooks - Disabled Step
+  //
+  // 日本語
+  // 無効なフックを扱う手順
   'Hook Configuration - Disabled': 'Конфигурация хуков - Отключено',
   'All hooks are currently disabled. You have {{count}} that are not running.':
     'Все хуки в данный момент отключены. У вас {{count}} не выполняются.',
@@ -850,6 +877,9 @@ export default {
   'To re-enable hooks, remove "disableAllHooks" from settings.json or ask Qwen Code.':
     'Чтобы снова включить хуки, удалите "disableAllHooks" из settings.json или спросите Qwen Code.',
   // Hooks - Source
+  //
+  // 日本語
+  // フックの定義元
   Project: 'Проект',
   User: 'Пользователь',
   Skill: 'Навык',
@@ -861,6 +891,9 @@ export default {
   Extensions: 'Расширения',
   'Session (temporary)': 'Сессия (временно)',
   // Hooks - Event Descriptions (short)
+  //
+  // 日本語
+  // フックイベントの短い説明
   'Before tool execution': 'Перед выполнением инструмента',
   'After tool execution': 'После выполнения инструмента',
   'After tool execution fails': 'При неудачном выполнении инструмента',
@@ -882,6 +915,9 @@ export default {
   'When a todo item is marked as completed':
     'При отметке задачи как выполненной',
   // Hooks - Event Descriptions (detailed)
+  //
+  // 日本語
+  // フックイベントの詳しい説明
   'Input to command is JSON of tool call arguments.':
     'Ввод в команду — это JSON аргументов вызова инструмента.',
   'Input to command is JSON with fields "inputs" (tool call arguments) and "response" (tool call response).':
@@ -911,6 +947,9 @@ export default {
   'Input to command is JSON with todo_id, todo_content, previous_status, all_todos, and phase. In validation, output JSON with decision (allow/block/deny) and reason. In postWrite, block/deny is ignored.':
     'Ввод в команду — это JSON с todo_id, todo_content, previous_status, all_todos и phase. В validation вывод — JSON с decision (allow/block/deny) и reason. В postWrite block/deny игнорируется.',
   // Hooks - Exit Code Descriptions
+  //
+  // 日本語
+  // フックの終了コードの説明
   'stdout/stderr not shown': 'stdout/stderr не отображаются',
   'show stderr to model and continue conversation':
     'показать stderr модели и продолжить разговор',
@@ -945,12 +984,18 @@ export default {
   'block todo completion and show reason to model':
     'заблокировать выполнение задачи и показать причину модели',
   // Hooks - Messages
+  //
+  // 日本語
+  // フックに関するメッセージ
   'Config not loaded.': 'Конфигурация не загружена.',
   'Hooks are not enabled. Enable hooks in settings to use this feature.':
     'Хуки не включены. Включите хуки в настройках, чтобы использовать эту функцию.',
   // ============================================================================
   // Commands - Session Export
   // ============================================================================
+  //
+  // 日本語
+  // セッションのエクスポートコマンド
   'Export current session message history to a file':
     'Экспортировать историю сообщений текущей сессии в файл',
   'Export session to HTML format': 'Экспортировать сессию в формат HTML',
@@ -963,12 +1008,18 @@ export default {
   // ============================================================================
   // Commands - Insights
   // ============================================================================
+  //
+  // 日本語
+  // インサイトのコマンド
   'generate personalized programming insights from your chat history':
     'Создать персонализированные инсайты по программированию на основе истории чата',
 
   // ============================================================================
   // Commands - Session History
   // ============================================================================
+  //
+  // 日本語
+  // セッション履歴のコマンド
   'Resume a previous session': 'Продолжить предыдущую сессию',
   'Fork the current conversation into a new session':
     'Создать ветку текущего разговора в новой сессии',
@@ -1141,6 +1192,9 @@ export default {
   'No models available for the current authentication type ({{authType}}).':
     'Нет доступных моделей для текущего типа авторизации ({{authType}}).',
   // Needs translation
+  //
+  // 日本語
+  // 要翻訳
 
   // ============================================================================
   // Команды - Очистка
@@ -1211,6 +1265,9 @@ export default {
   No: 'Нет',
   'No (esc)': 'Нет (esc)',
   // MCP Management - Core translations
+  //
+  // 日本語
+  // MCP 管理画面の主な用語
   Disable: 'Отключить',
   Enable: 'Включить',
   Authenticate: 'Аутентификация',
@@ -1235,6 +1292,9 @@ export default {
   disconnected: 'отключен',
   error: 'ошибка',
   // Invalid tool related translations
+  //
+  // 日本語
+  // 無効なツールに関する文言
   '{{count}} invalid tools': '{{count}} недействительных инструментов',
   invalid: 'недействительный',
   'invalid: {{reason}}': 'недействительно: {{reason}}',
@@ -1414,6 +1474,9 @@ export default {
     '↑↓ навигация · Enter выбор · Ввод для поиска · Esc отмена',
   'Search…': 'Поиск…',
   // Workspace directory management
+  //
+  // 日本語
+  // ワークスペースのディレクトリ管理
   'Add directory…': 'Добавить каталог…',
   'Add directory to workspace': 'Добавить каталог в рабочую область',
   'Qwen Code can read files in the workspace, and make edits when auto-accept edits is on.':
@@ -1583,6 +1646,9 @@ export default {
   // ============================================================================
   // Command Format Migration
   // ============================================================================
+  //
+  // 日本語
+  // コマンドの形式の移行
   'Command Format Migration': 'Миграция формата команд',
   'Found {{count}} TOML command file:': 'Найден {{count}} файл команд TOML:',
   'Found {{count}} TOML command files:':
@@ -1634,6 +1700,9 @@ export default {
   // ============================================================================
   // Loading Phrases
   // ============================================================================
+  //
+  // 日本語
+  // 読み込み中の表示
   'Waiting for user confirmation...':
     'Ожидание подтверждения от пользователя...',
   // ============================================================================
@@ -1641,10 +1710,16 @@ export default {
   // ============================================================================
   // Loading Phrases
   // ============================================================================
+  //
+  // 日本語
+  // 読み込み中の表示
 
   // ============================================================================
   // Extension Settings Input
   // ============================================================================
+  //
+  // 日本語
+  // 拡張機能の設定入力
   'Enter value...': 'Введите значение...',
   'Enter sensitive value...': 'Введите секретное значение...',
   'Press Enter to submit, Escape to cancel':
@@ -1653,6 +1728,9 @@ export default {
   // ============================================================================
   // Command Migration Tool
   // ============================================================================
+  //
+  // 日本語
+  // コマンドの移行ツール
   'Markdown file already exists: {{filename}}':
     'Markdown-файл уже существует: {{filename}}',
   'TOML Command Format Deprecation Notice':
@@ -1680,6 +1758,9 @@ export default {
   // ============================================================================
   // Extensions - Explore Command
   // ============================================================================
+  //
+  // 日本語
+  // 拡張機能を探すコマンド
   'Open extensions page in your browser':
     'Открыть страницу расширений в браузере',
   'Unknown extensions source: {{source}}.':
@@ -1726,6 +1807,9 @@ export default {
   // ============================================================================
   // Custom API Key Configuration
   // ============================================================================
+  //
+  // 日本語
+  // カスタム API キーの設定
   'You can configure your API key and models in settings.json':
     'Вы можете настроить API Key и модели в settings.json',
   'Refer to the documentation for setup instructions':
@@ -1734,6 +1818,9 @@ export default {
   // ============================================================================
   // Coding Plan Authentication
   // ============================================================================
+  //
+  // 日本語
+  // Coding Plan の認証
   'API key cannot be empty.': 'API Key не может быть пустым.',
   'You can get your Coding Plan API key here':
     'Вы можете получить API Key Coding Plan здесь',
@@ -1743,6 +1830,9 @@ export default {
   // ============================================================================
   // Auth Dialog - View Titles and Labels
   // ============================================================================
+  //
+  // 日本語
+  // 認証画面の見出しとラベル
   'Coding Plan': 'Coding Plan',
   Custom: 'Пользовательский',
   'Select Region for Coding Plan': 'Выберите регион Coding Plan',
@@ -1753,6 +1843,9 @@ export default {
   // ============================================================================
   // Coding Plan International Updates
   // ============================================================================
+  //
+  // 日本語
+  // Coding Plan 国際版の更新
   'New model configurations are available for {{region}}. Update now?':
     'Доступны новые конфигурации моделей для {{region}}. Обновить сейчас?',
   '{{region}} configuration updated successfully. Model switched to "{{model}}".':
@@ -1760,6 +1853,9 @@ export default {
   // ============================================================================
   // Context Usage Component
   // ============================================================================
+  //
+  // 日本語
+  // コンテキスト使用量の表示
   'Context Usage': 'Использование контекста',
   '% used': '% использовано',
   '% context used': '% контекста использовано',
@@ -1820,6 +1916,9 @@ export default {
   'No server selected': 'Сервер не выбран',
 
   // MCP Server List
+  //
+  // 日本語
+  // MCP サーバー一覧
   'User MCPs': 'MCP пользователя',
   'Project MCPs': 'MCP проекта',
   'Extension MCPs': 'MCP расширений',
@@ -1831,10 +1930,16 @@ export default {
     'Запустите qwen --debug для просмотра журналов ошибок',
 
   // MCP OAuth Authentication
+  //
+  // 日本語
+  // MCP の OAuth 認証
   'OAuth Authentication': 'OAuth-аутентификация',
   'Authenticating... Please complete the login in your browser.':
     'Аутентификация... Пожалуйста, завершите вход в браузере.',
   // MCP Tool List
+  //
+  // 日本語
+  // MCP のツール一覧
   'No tools available for this server.':
     'Для этого сервера нет доступных инструментов.',
   destructive: 'деструктивный',
@@ -1845,6 +1950,9 @@ export default {
   '{{current}}/{{total}}': '{{current}}/{{total}}',
 
   // MCP Tool Detail
+  //
+  // 日本語
+  // MCP ツールの詳細
   required: 'обязательный',
   Parameters: 'Параметры',
   'No tool selected': 'Инструмент не выбран',
@@ -1947,6 +2055,9 @@ export default {
     'Настроить интерфейс строки состояния Qwen Code',
 
   // === Core: added from PR #3328 ===
+  //
+  // 日本語
+  // === PR #3328 で追加したコアの項目 ===
   'Open the memory manager.': 'Открыть менеджер памяти.',
   'Save a durable memory to the memory system.':
     'Сохранить долгосрочную память в системе памяти.',
@@ -2062,6 +2173,9 @@ export default {
     'Показать разбивку использования контекста по элементам.',
 
   // === Missing key backfill ===
+  //
+  // 日本語
+  // === 不足していたキーの追加 ===
   'Updating...': 'Обновление...',
   Unknown: 'Неизвестно',
   Error: 'Ошибка',
@@ -2094,6 +2208,9 @@ export default {
   "The scheduler gate did not see this dream's timestamp; the next dream cycle may re-fire sooner than usual.":
     'Планировщик не увидел временную метку этого dream-запуска; следующий цикл dream может запуститься раньше обычного.',
   // === History collapse/expand commands ===
+  //
+  // 日本語
+  // === 履歴を折りたたむ・展開するコマンド ===
   'Set history to collapse by default when resuming a session':
     'При возобновлении сессии сворачивать историю по умолчанию',
   'Set history to expand by default when resuming a session':
@@ -2114,12 +2231,18 @@ export default {
     'История свёрнута: {{n}} сообщений скрыто. Используйте /history expand-now для отображения.',
 
   // === Same-as-English optimization ===
+  //
+  // 日本語
+  // === 英語と同じ文言の重複を省く ===
   ' (not in model registry)': ' (не в реестре моделей)',
   'start server': 'запустить сервер',
   '中国 (China)': 'Китай',
   '中国 (China) - 阿里云百炼': 'Китай - 阿里云百炼',
 
   // Stats Dashboard — Category 2
+  //
+  // 日本語
+  // 統計ダッシュボードのカテゴリ 2
   'Activity Heatmap': 'Карта активности',
   Less: 'Меньше',
   More: 'Больше',
@@ -2140,12 +2263,18 @@ export default {
     'Показать панель статистики использования.',
 
   // Stats Dashboard — keyboard hints (not translated)
+  //
+  // 日本語
+  // 統計ダッシュボードのキーボード案内（翻訳対象外）
   'tab \xB7 esc': 'tab \xB7 esc',
   'tab \xB7 r dates \xB7 \u2190\u2192 month \xB7 esc':
     'tab \xB7 r dates \xB7 \u2190\u2192 month \xB7 esc',
   'tab \xB7 r dates \xB7 esc': 'tab \xB7 r dates \xB7 esc',
 
   // Stats Dashboard — missing labels
+  //
+  // 日本語
+  // 統計ダッシュボードで不足していたラベル
   'API Requests': 'API-запросы',
   'Tool Calls': 'Вызовы инструментов',
   'Success rate': 'Успешность',
@@ -2156,6 +2285,9 @@ export default {
   out: 'вых.',
   'In/Out': 'Вх/Вых',
   // Update command
+  //
+  // 日本語
+  // アップデートのコマンド
   'Exact-version updates require a standalone installation. Install version {{version}} manually using your installation method.':
     'Обновление до указанной версии требует автономной установки. Установите версию {{version}} вручную, используя текущий способ установки.',
   'Check for Qwen Code updates and install if available':
@@ -2224,6 +2356,9 @@ export default {
   // ============================================================================
   // reload-plugins command
   // ============================================================================
+  //
+  // 日本語
+  // reload-plugins コマンド
   '{{count}} extension': '{{count}} расширение',
   '{{count}} extensions': counted('расширение', 'расширения', 'расширений'),
   '{{count}} command': '{{count}} команда',
@@ -2273,6 +2408,9 @@ export default {
   // ==========================================================================
   // Auto-skill curator (/curator command)
   // ==========================================================================
+  //
+  // 日本語
+  // スキルの自動整理（/curator コマンド）
   'Maintain project auto-skills based on recent use.':
     'Управление автоматическими навыками проекта с учетом недавнего использования.',
   'Show project auto-skill lifecycle status.':

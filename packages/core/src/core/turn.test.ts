@@ -103,6 +103,9 @@ describe('findRepeatedDuplicateProviderToolCall', () => {
       handledIds.includes(item.providerCallId);
 
   // [title, provider ids, replay predicate, ids already answered, index of the expected match]
+  //
+  // 日本語
+  // テスト名、プロバイダーの ID、再送判定、応答済みの ID、一致するはずの項目のインデックスの順です。
   it.each([
     [
       'finds a replayed provider id that already received a synthetic response',
@@ -189,7 +192,7 @@ describe('Turn', () => {
   });
 
   const chunk = (value: unknown) => ({ type: StreamEventType.CHUNK, value });
-  /** A chunk with one role-less candidate holding `parts`, plus `extra` candidate fields. */
+  /** A chunk with one role-less candidate holding `parts`, plus `extra` candidate fields. （parts を持つロールなしの候補を一つ含むチャンクです。その候補に extra のフィールドも追加します。） */
   const cand = (parts: unknown[], extra: object = {}) =>
     chunk({ candidates: [{ content: { parts }, ...extra }] });
   const textChunk = (text: string, extra?: object) => cand([{ text }], extra);
@@ -205,7 +208,7 @@ describe('Turn', () => {
   const toolValues = (events: ServerLlmStreamEvent[]) =>
     events.map((e) => (e as ServerLlmToolCallRequestEvent).value);
 
-  /** Serve `events` (a list, or a hand-written generator) from the chat, run the turn, collect what it yields. */
+  /** Serve `events` (a list, or a hand-written generator) from the chat, run the turn, collect what it yields. （チャットから events（配列または手書きのジェネレーター）を返し、ターンを実行して生成されたイベントを集めます。） */
   const run = (
     events: unknown[] | AsyncGenerator<unknown>,
     req: PartListUnion = [{ text: 'Hi' }],
@@ -217,7 +220,7 @@ describe('Turn', () => {
     return collect(turn.run('test-model', req, signal));
   };
 
-  /** Make sendMessageStream reject with `error`, run the turn, collect what it yields. */
+  /** Make sendMessageStream reject with `error`, run the turn, collect what it yields. （sendMessageStream を error で拒否し、ターンを実行して生成されたイベントを集めます。） */
   const runFailing = (
     error: unknown,
     req: PartListUnion = [{ text: 'Trigger error' }],
@@ -226,7 +229,7 @@ describe('Turn', () => {
     mockMaybeIncludeSchemaDepthContext.mockResolvedValue(undefined);
     return collect(turn.run('test-model', req, new AbortController().signal));
   };
-  /** A part-list summary as reportError receives it (history tail entries also carry `role`). */
+  /** A part-list summary as reportError receives it (history tail entries also carry `role`). （reportError が受け取る要素一覧の要約です。履歴末尾の項目には role もあります。） */
   const summary = (
     partCount: number,
     textPreview: string,
@@ -283,6 +286,11 @@ describe('Turn', () => {
       // Interior link of the ledger-key hop: Turn must forward the sender's
       // membership flag and the Goal run's fresh turn key to LlmChat, or the
       // headless runtime Goal boundary never reaches the ledger.
+      //
+      // 日本語
+      // 台帳へキーを渡す経路の途中を検証します。Turn は送信側の台帳対象フラグと
+      // ゴール実行の新しいターンキーを LlmChat に渡す必要があります。
+      // 渡さなければヘッドレスランタイムでのゴールの区切りが台帳に届きません。
       const isolated = new Turn(
         { sendMessageStream: mockSendMessageStream } as unknown as LlmChat,
         'goal-prompt',
@@ -334,6 +342,11 @@ describe('Turn', () => {
       // The Hosted Harness retracts published output on a fresh retry; the
       // flag must reach LlmChat or a post-delivery cut continues instead of
       // replaying (#13319).
+      //
+      // 日本語
+      // Hosted Harness は最初から再試行するときに配信済みの出力を取り消します。
+      // フラグが LlmChat に届かなければ、配信後に途切れた際に
+      // リクエストを再送せず、途中から続行してしまいます（#13319）。
       turn = new Turn(
         {
           sendMessageStream: mockSendMessageStream,
@@ -404,6 +417,11 @@ describe('Turn', () => {
       // client.ts passes the explicit-Retry flag as Turn's 10th positional
       // argument and ledger membership as the 11th; pin both slots so a
       // constructor reorder cannot misroute them.
+      //
+      // 日本語
+      // client.ts は明示的な再試行のフラグを Turn の第 10 引数に、
+      // 台帳対象のフラグを第 11 引数に渡します。コンストラクターで順序が変わっても
+      // 取り違えないよう、両方の位置をテストで固定します。
       turn = new Turn(
         {
           sendMessageStream: mockSendMessageStream,
@@ -427,6 +445,10 @@ describe('Turn', () => {
 
       // Distinct values pin the slot mapping: swapping the two adjacent
       // boolean declarations would emit { isSessionTurn: true } instead.
+      //
+      // 日本語
+      // 隣り合う二つの boolean に異なる値を使って引数の割り当てを検証します。
+      // 宣言順を逆にすると { isSessionTurn: true } が送られてしまいます。
       expect(mockSendMessageStream.mock.lastCall?.[4]).toEqual({
         isExplicitRetry: true,
       });
@@ -572,7 +594,7 @@ describe('Turn', () => {
             args: { arg1: 'val1' },
             isClientInitiated: false,
           },
-          { name: 'tool2', args: { arg2: 'val2' }, isClientInitiated: false }, // No ID
+          { name: 'tool2', args: { arg2: 'val2' }, isClientInitiated: false }, // No ID（ID なし）
         ),
       ]);
 
@@ -762,6 +784,15 @@ describe('Turn', () => {
     // out through this value, or the user is left with only
     // "[API Error: 400 status code (no body)]" and nothing to quote.
     // See https://github.com/QwenLM/qwen-code/issues/14115
+    //
+    // 日本語
+    // 対話モードと非対話モードのエラー整形処理が受け取るのは、
+    // ここで構築した StructuredError だけです。元の Error とその .headers は
+    // この時点で失われます。厳密な OpenAI 互換バックエンドが
+    // 本文のない 400 を返したときは、プロバイダーのリクエスト ID を
+    // この値で引き継ぐ必要があります。渡さなければユーザーに表示されるのは
+    // 「[API Error: 400 status code (no body)]」だけで、問い合わせに添える情報がありません。
+    // https://github.com/QwenLM/qwen-code/issues/14115 を参照してください。
     describe('request id on the Error event', () => {
       it('retains marked subscription quota context for display formatting', async () => {
         const subscriptionQuota = {
@@ -941,6 +972,9 @@ describe('Turn', () => {
           candidates: [],
           functionCalls: [
             // Each call carries an `id`, as the code expects.
+            //
+            // 日本語
+            // 処理の前提に合わせ、各呼び出しに id を持たせます。
             { id: 'fc1', name: undefined, args: { arg1: 'val1' } },
             { id: 'fc2', name: 'tool2', args: undefined },
             { id: 'fc3', name: undefined, args: undefined },
@@ -1084,7 +1118,7 @@ describe('Turn', () => {
 
     it('should handle multiple responses with different finish reasons', async () => {
       const events = await run([
-        textChunk('First part'), // No finish reason on first response
+        textChunk('First part'), // No finish reason on first response（最初の応答には終了理由がありません。）
         {
           value: {
             type: StreamEventType.CHUNK,
@@ -1105,7 +1139,7 @@ describe('Turn', () => {
       ]);
     });
 
-    /** A 'Some text.' chunk carrying `citations`, plus `extra` candidate fields. */
+    /** A 'Some text.' chunk carrying `citations`, plus `extra` candidate fields. （citations と候補の追加フィールド extra を持つ、本文が 'Some text.' のチャンクです。） */
     const citedChunk = (citations: object[], extra?: object) =>
       cand([{ text: 'Some text.' }], {
         citationMetadata: { citations },
@@ -1162,6 +1196,9 @@ describe('Turn', () => {
 
       expect(events).toEqual([contentEvent('Some text.')]);
       // No Citation event (but we do get a Finished event with undefined reason)
+      //
+      // 日本語
+      // Citation イベントはありません。理由が undefined の Finished イベントは届きます。
       expect(events.some((e) => e.type === LlmEventType.Citation)).toBe(false);
     });
 
@@ -1170,7 +1207,7 @@ describe('Turn', () => {
         citedChunk(
           [
             { uri: 'https://example.com/source1', title: 'Good Source' },
-            { title: 'Bad Source' }, // uri is undefined
+            { title: 'Bad Source' }, // uri is undefined（uri の値は undefined です。）
           ],
           stop,
         ),
@@ -1190,7 +1227,7 @@ describe('Turn', () => {
       const abortController = new AbortController();
       mockSendMessageStream.mockImplementation(async () => {
         abortController.abort();
-        throw { response: { data: undefined } }; // Malformed error data
+        throw { response: { data: undefined } }; // Malformed error data（形式が不正なエラーデータです。）
       });
 
       const events = await collect(
@@ -1251,7 +1288,7 @@ describe('Turn', () => {
   });
 
   describe('wasOutputTruncated flag', () => {
-    /** Stream the tool calls, then an empty candidate finishing with `finishReason`. */
+    /** Stream the tool calls, then an empty candidate finishing with `finishReason`. （ツール呼び出しをストリームで送り、その後 finishReason を持つ空の候補で終了します。） */
     const runCallsThenFinish = (finishReason: string, ...calls: object[]) =>
       run(
         [callsChunk(...calls), cand([], { finishReason })],
@@ -1284,8 +1321,18 @@ describe('Turn', () => {
     // the send layer — so the scheduler's rejection can name them.
     // usageMetadata must be at the response root (not inside candidates[0])
     // because that is where turn.ts reads it.
+    //
+    // 日本語
+    // #16417 の検証です。ターンはフラグとともに、
+    // 応答自身の usageMetadata にある使用トークン数と送信側の上限を記録します。
+    // スケジューラーが拒否時にその数値を伝えるためです。
+    // usageMetadata は candidates[0] の内側ではなく応答の最上位に置きます。
+    // turn.ts はそこから読み取ります。
     it('records the output budget alongside the truncation mark (#16417)', async () => {
       // Wire a chat that returns a limit, so the budget actually lands.
+      //
+      // 日本語
+      // 上限を返すチャットを用意し、使用量と上限が実際に記録されるようにします。
       const budgetTurn = new Turn(
         {
           sendMessageStream: mockSendMessageStream,
@@ -1326,6 +1373,9 @@ describe('Turn', () => {
       const tc = budgetTurn.pendingToolCalls[0];
       expect(tc.wasOutputTruncated).toBe(true);
       // total − prompt = 9216 − 1024 = 8192 (see R1: includes reasoning)
+      //
+      // 日本語
+      // 合計 − プロンプト = 9216 − 1024 = 8192。R1 にあるとおり、思考のトークンを含みます。
       expect(tc.outputBudgetAtTruncation).toEqual({
         usedTokens: 8192,
         limitTokens: 8192,
@@ -1337,6 +1387,13 @@ describe('Turn', () => {
     // reasoning tokens in thoughtsTokenCount), the subtraction includes
     // reasoning that a bare candidates count omits. Pin that the
     // subtraction wins when the two disagree.
+    //
+    // 日本語
+    // M13 の検証です。合計からプロンプトを引いた値を candidatesTokenCount より優先することを確認します。
+    // Gemini のようにプロバイダーが両方を報告し、思考のトークンを
+    // thoughtsTokenCount に分ける場合、差分には
+    // candidatesTokenCount だけでは数えられない思考も含まれます。
+    // 二つの値が異なるときは差分を採用することを検証します。
     it('prefers total − prompt over candidatesTokenCount when both are reported (#16417 M13)', async () => {
       const budgetTurn = new Turn(
         {
@@ -1351,6 +1408,10 @@ describe('Turn', () => {
       );
       // total − prompt = 9200 − 1000 = 8200, but candidates = 1000 (the
       // bare output count without reasoning). The subtraction must win.
+      //
+      // 日本語
+      // 合計 − プロンプト = 9200 − 1000 = 8200 ですが、candidates は
+      // 思考を含まない出力のみの 1000 です。差分が優先される必要があります。
       mockSendMessageStream.mockResolvedValue(
         streamOf(
           chunk({
@@ -1384,6 +1445,9 @@ describe('Turn', () => {
       const tc = budgetTurn.pendingToolCalls[0];
       expect(tc.wasOutputTruncated).toBe(true);
       // 9200 − 1000 = 8200 (reasoning-inclusive), NOT 1000 (bare candidates).
+      //
+      // 日本語
+      // 思考を含めた 9200 − 1000 = 8200 を使います。候補だけの 1000 にはしません。
       expect(tc.outputBudgetAtTruncation).toEqual({
         usedTokens: 8_200,
         limitTokens: 8_192,
@@ -1437,6 +1501,11 @@ describe('Turn', () => {
     // R4-1: a MAX_TOKENS cut always consumed output tokens, so a zero or
     // non-finite candidatesTokenCount is a coerced/missing value — the
     // fallback must refuse to certify "used 0 of the N-token limit".
+    //
+    // 日本語
+    // R4-1 の検証です。MAX_TOKENS で打ち切られた場合は出力トークンを消費しています。
+    // candidatesTokenCount が 0 または有限値でなければ、変換された値か欠損なので、
+    // 代替処理は「上限 N トークンのうち 0 を使用」としてはいけません。
     it('leaves the budget unset when candidatesTokenCount is zero-coerced (#16417 R4-1)', async () => {
       const budgetTurn = new Turn(
         {
@@ -1465,6 +1534,10 @@ describe('Turn', () => {
             ],
             // OpenAI converters stamp every count with `|| 0` when the
             // usage payload is missing.
+            //
+            // 日本語
+            // OpenAI 向けの変換処理は使用量のデータがないときに、
+            // すべてのカウントへ || 0 を適用します。
             usageMetadata: {
               totalTokenCount: 0,
               promptTokenCount: 0,
@@ -1520,6 +1593,13 @@ describe('Turn', () => {
     // data-loss guard when the turn was not token-truncated. The finish must
     // be STOP: under MAX_TOKENS `wasOutputTruncated` is set on every pending
     // call and could not distinguish the marker from the truncation flag.
+    //
+    // 日本語
+    // メインセッションで hadIncompleteArguments を設定する経路です（#12970）。
+    // トークン上限による打ち切りがない場合、スケジューラーのデータ欠損防止は
+    // 終了理由の診断ではなく、このマーカーをきっかけに働く必要があります。
+    // MAX_TOKENS では全ての保留中の呼び出しに wasOutputTruncated が立ち、
+    // マーカーと打ち切りフラグの違いが分からないため、終了理由は STOP にします。
     it('should set hadIncompleteArguments on tool calls whose arguments arrived incomplete', async () => {
       const markedCall = {
         name: 'write_file',
@@ -1529,12 +1609,22 @@ describe('Turn', () => {
       // the marker must land on the marked call only — a response-wide
       // `functionCalls.some(...)` read would flag the complete call too, and
       // the scheduler would then reject a well-formed Edit as malformed.
+      //
+      // 日本語
+      // 同じ応答に正常な呼び出しも含め、呼び出し単位の判定を検証します。
+      // マーカーが付いた呼び出しだけを対象にします。応答全体で
+      // functionCalls.some(...) と判定すると、完全な呼び出しまで対象となり、
+      // スケジューラーが正しい Edit 呼び出しを不正として拒否してしまいます。
       const cleanCall = {
         name: 'write_file',
         args: { file_path: '/other.txt', content: 'complete' },
       };
       // Mark the same object reference that goes on the stream — the marker
       // is a non-enumerable symbol and does not survive a rebuild.
+      //
+      // 日本語
+      // ストリームへ送るものと同じオブジェクトにマーカーを付けます。
+      // 列挙できないシンボルなので、オブジェクトを作り直すと失われます。
       markToolCallArgumentsIncomplete([{ functionCall: markedCall }]);
       const mockResponseStream = (async function* () {
         yield {

@@ -39,17 +39,27 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  *
  * <p>A caller that has its own attested binding passes that seed instead, so
  * the worker answers for the binding the repositories actually saved.
+ *
+ * 外部フォアグラウンド Shell の代替ワーカーを実際の OS プロセスとして起動する（#15512、区分
+ * C）。標準入力で起動文書を読み、準備完了行を標準出力に書いた後、ループバック HTTP
+ * で公開プロトコルを処理する。ExternalShellWorkerProtocolTest は通信層を直接操作して通信形式の
+ * 一致を検証し、ExternalShellProducerPublicationTest は実際のコントロールプレーンのストアで生成
+ * 側を検証する。両テストで同じプロセスと識別情報が必要なので、起動文書はここで一度組み立て、
+ * リースとシードをそこから導出する。その結果、Broker が固定する識別情報とワーカーが確認するもの
+ * が一致する。実体確認済みのバインディングを持つ呼び出し元は自身のシードを渡すため、ワーカーは
+ * 実際にリポジトリへ保存されたバインディングに対応して応答する。
  */
 public final class ExternalShellWorkerFixture implements AutoCloseable {
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final String TOKEN = "worker-token-1234567890";
 
-    /** One captured stream, as the copy cursor observed it. */
+    /** One captured stream, as the copy cursor observed it. （コピー用カーソルから見た、キャプチャ済みのストリーム一つ。） */
     public record Copied(String bytes, List<Boolean> eofs) { }
 
     public final Process process;
 
     // Process-side inspection may truncate or omit the original argument vector.
+    // プロセス側から検査すると、元の引数配列の一部が切られたり省略されたりすることがある。
     final List<String> launchCommand;
 
     public final RuntimeScope scope;
@@ -71,7 +81,7 @@ public final class ExternalShellWorkerFixture implements AutoCloseable {
                 seed.getToken(), seed.getLeaseId(), seed.getEpoch());
     }
 
-    /** A worker for a stand-alone placement the caller does not persist. */
+    /** A worker for a stand-alone placement the caller does not persist. （呼び出し元が永続化しない独立した配置用のワーカー。） */
     public static ExternalShellWorkerFixture start(String stdout, String stderr, String... extra)
             throws IOException {
         var scope = new RuntimeScope("tenant", "storage", "1", "/workspace",
@@ -87,6 +97,9 @@ public final class ExternalShellWorkerFixture implements AutoCloseable {
      * A worker that answers for an already attested binding: the boot document
      * carries the saved seed and scope, so the producer's own revision and
      * identity headers are the ones this process accepts.
+     *
+     * 実体確認済みのバインディングに応答するワーカー。起動文書は保存済みのシードとスコープを保持する
+     * ため、生成側自身が使うリビジョンと識別ヘッダーをこのプロセスが受け付ける。
      */
     public static ExternalShellWorkerFixture start(RuntimeBindingRecord binding, long revision,
             String stdout, String stderr, String... extra) throws IOException {
@@ -104,6 +117,7 @@ public final class ExternalShellWorkerFixture implements AutoCloseable {
             var stdoutArgument = "--stdout=" + stdout;
             var stderrArgument = "--stderr=" + stderr;
             // Large captures cannot be passed in a Windows command line.
+            // 大きなキャプチャは Windows のコマンドラインでは渡せない。
             if (stdout.length() > 8 * 1024) {
                 stdoutArgument = stageOutput(stdout, "stdout", outputFiles);
             }
@@ -194,6 +208,12 @@ public final class ExternalShellWorkerFixture implements AutoCloseable {
      * reading sequence N. The final EOF is acked by a no-op re-read of the EOF
      * sequence. Every receipt is validated by the transport, including the
      * block digest and the EOF carrying no bytes.
+     *
+     * Broker 自身のコピー用カーソル。シーケンスを読み、次のシーケンスを読むときにひとつ前の受領確認
+     * を送り、EOF で終了する。初回の読み取りと同時に受領確認を送ると、配信済みカーソルを超えるため
+     * 現行のワーカーは拒否する。したがってシーケンス N を読みながら N-1 を確認する。最後の EOF
+     * は同じ EOF シーケンスを変更なしで読み直して確認する。通信層はブロックのダイジェストと、EOF
+     * がデータを持たないことも含め、すべての受領記録を検証する。
      */
     public Copied copy(HttpRuntimeTransport transport, String channel, String stream) {
         var bytes = new java.io.ByteArrayOutputStream();
@@ -206,6 +226,8 @@ public final class ExternalShellWorkerFixture implements AutoCloseable {
             var block = (byte[]) answer.get("bytes");
             // A multi-byte character may straddle a block boundary, so the
             // bytes are accumulated raw and decoded once at the end.
+            // マルチバイト文字がブロック境界をまたぐ場合があるため、生のバイト列を連結して最後に一度だけ
+            // デコードする。
             bytes.writeBytes(block);
             boolean eof = (Boolean) answer.get("eof");
             eofs.add(eof);
@@ -214,6 +236,9 @@ public final class ExternalShellWorkerFixture implements AutoCloseable {
                 // Re-read the EOF sequence with the ack that covers it: the
                 // shipped worker's `stop-drained` requires every stream's EOF
                 // to be acknowledged, and an EOF arrives as its own sequence.
+                // EOF のシーケンスを、それ自体を対象とする受領確認とともに読み直す。現行ワーカーの
+                // stop-drained には全ストリームの EOF の受領確認が必要で、EOF は独立したシーケンスとして届く
+                // ためである。
                 transport.externalPublicationRead(lease, request, seed, revision,
                         channel, stream, sequence, sequence).toCompletableFuture().join();
                 return new Copied(bytes.toString(StandardCharsets.UTF_8), eofs);
@@ -249,7 +274,7 @@ public final class ExternalShellWorkerFixture implements AutoCloseable {
         return found;
     }
 
-    /** A direct exchange, for the answers the transport deliberately drops. */
+    /** A direct exchange, for the answers the transport deliberately drops. （通信層が意図的に捨てる応答のための直接通信。） */
     public JsonNode post(String route, Map<String, Object> body, RuntimeLease used) {
         var response = exchange(route, body, used);
         assertEquals(200, response.statusCode(), response.body());
@@ -264,6 +289,10 @@ public final class ExternalShellWorkerFixture implements AutoCloseable {
      * A direct exchange that surfaces the worker's own refusal (status and
      * closed body) instead of asserting 200, for the cursor rules the
      * transport refuses locally before any request leaves this process.
+     *
+     * ワーカー自身の拒否（ステータスと規定の本文）を返す直接通信。200 を検証するのではなく、
+     * このプロセスから要求が送られる前に通信層がローカルで拒否するカーソルの規則をテストするために
+     * 使う。
      */
     public RuntimeBrokerException postRefused(String route, Map<String, Object> body,
             RuntimeLease used) {
@@ -281,6 +310,9 @@ public final class ExternalShellWorkerFixture implements AutoCloseable {
      * The worker's own answer to a begin this fixture holds the full capture
      * shape for, including a refusal, for the identity fences the transport
      * validates only on success.
+     *
+     * このフィクスチャが完全なキャプチャ情報を持つ begin に対するワーカー自身の応答。
+     * 拒否も含めて取得し、通信層では成功時だけ検証する識別情報のフェンスを調べる。
      */
     public java.net.http.HttpResponse<String> beginRaw(Map<String, Object> reference,
             Map<String, Object> capture, long expiresAt, String captureId) {
@@ -292,6 +324,9 @@ public final class ExternalShellWorkerFixture implements AutoCloseable {
      * The stop-drained refusal the real transport throws, for cases that must
      * prove the worker itself rejected the stop rather than merely answering
      * undrained.
+     *
+     * 実際の通信層が投げる stop-drained の拒否。単にドレイン未完了と答えた場合と区別し、ワーカー自身
+     * が停止を拒否したことを証明するケースで使う。
      */
     public RuntimeBrokerException stopDrainedRefusal(HttpRuntimeTransport transport) {
         try {

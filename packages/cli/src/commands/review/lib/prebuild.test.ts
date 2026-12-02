@@ -36,6 +36,7 @@ describe('prebuildRequested', () => {
   it('is on for 1 alone — the literal the workflow cover gate compares', () => {
     // A second grammar (a documented `true`) would run the prebuild under
     // a value the cover gate does not weld for — prebuild without cover.
+    // 文書の true など別の値も受け付けると、必要なシェルの制限時間をワークフローが設定していないのに事前ビルドが始まる。
     expect(prebuildRequested({ [PREBUILD_ENV]: '1' }, never)).toBe(true);
     expect(prebuildRequested({ [PREBUILD_ENV]: ' 1 ' }, never)).toBe(true);
   });
@@ -62,12 +63,17 @@ describe('prebuildRequested', () => {
     // closure is the loader's hardcoded project-env exclusion — pinned with
     // both real symbols so neither side can drift; the loader-behavior arm
     // lives in config/environment.test.ts.
+    // 読み取り時に参照する登録情報はプロセスごとに独立しており、ファイル由来の値を継承した子プロセスの登録情報は空になる（R12-1）。
+    // そこでローダーでプロジェクト環境から該当キーを除外する。
+    // 実際の 2 つのシンボルを使って両者のずれを防ぎ、ローダーの挙動は config/environment.test.ts で検証する。
     expect(PROJECT_ENV_HARDCODED_EXCLUSIONS).toContain(PREBUILD_ENV);
   });
 
   it('accepts a process-sourced value under the production default binding', () => {
     // No injected predicate: the default isFileSourcedEnvKey binding runs,
     // and a key the loader never registered is a real process variable.
+    // 判定関数を外部から渡さず、既定の isFileSourcedEnvKey を使う。
+    // ローダーが一度も登録していないキーはプロセス環境の変数である。
     expect(prebuildRequested({ [PREBUILD_ENV]: '1' })).toBe(true);
   });
 
@@ -75,6 +81,8 @@ describe('prebuildRequested', () => {
     // The reviewed checkout's `.qwen/.env` reaches process.env through the
     // environment loader; a repository must not decide to prebuild its own
     // review. Same rule as QWEN_REVIEW_SANDBOX.
+    // レビュー対象の .qwen/.env は環境ローダーを通じて process.env に届く。
+    // QWEN_REVIEW_SANDBOX と同様、対象リポジトリ自身に事前ビルドの実行可否を決めさせない。
     expect(
       prebuildRequested({ [PREBUILD_ENV]: '1' }, (key) => key === PREBUILD_ENV),
     ).toBe(false);
@@ -90,6 +98,7 @@ describe('prebuildWorktree', () => {
   beforeEach(() => {
     // realpath once: macOS's tmpdir is a symlink, and the paths handed back
     // must compare equal to what the seam receives.
+    // macOS の一時ディレクトリはシンボリックリンクなので、最初に realpath を 1 回使い、返されるパスと差し替え先に渡されるパスを比較できるようにする。
     root = realpathSync(mkdtempSync(join(tmpdir(), 'qwen-prebuild-')));
     worktree = join(root, 'wt');
     mkdirSync(worktree);
@@ -125,6 +134,7 @@ describe('prebuildWorktree', () => {
   };
 
   /** A build step that installs the way npm does: the marker lands last. */
+  // npm と同じくインストールの最後にマーカーを置くビルド工程。
   function installs(result: BuildTestReport) {
     return vi.fn((args: { worktree: string }) => {
       mkdirSync(join(args.worktree, 'node_modules'), { recursive: true });
@@ -148,6 +158,8 @@ describe('prebuildWorktree', () => {
     });
     // Every argument is the contract: the same command Agent 7 runs, with
     // the tests left to Agent 7 and the budget sized to a workflow step.
+    // すべての引数が契約の一部。
+    // 担当者 7 と同じコマンドを使い、テストはその担当者に残し、時間枠はワークフローの 1 ステップ分に合わせる。
     expect(run).toHaveBeenCalledTimes(1);
     expect(run).toHaveBeenCalledWith({
       plan,
@@ -172,6 +184,8 @@ describe('prebuildWorktree', () => {
     });
     // The report is build-test's own, verbatim — one format for whoever
     // diagnoses a prebuild next.
+    // build-test が出力したレポートをそのまま使う。
+    // 後で事前ビルドの失敗を調べる人が同じ形式を読めるようにする。
     expect(JSON.parse(readFileSync(report, 'utf8'))).toEqual(green);
   });
 
@@ -179,6 +193,8 @@ describe('prebuildWorktree', () => {
     // build-test keeps `ok` for the packages it did build; a closure with a
     // package never compiled is not a tree a probe can run against — the
     // same rule base-tree applies to the merge-base tree.
+    // build-test は実際にビルドしたパッケージについて ok を保つが、依存範囲に未コンパイルのパッケージがあれば検査は実行できない。
+    // base-tree の共通祖先のツリーと同じ判定を使う。
     const out = prebuildWorktree({
       plan,
       worktree,
@@ -193,6 +209,8 @@ describe('prebuildWorktree', () => {
     // The `unsupported` hand-off carries `ok: true` — a hand-off, not a
     // failure — but it is not an npm compile; base-tree refuses the same
     // shape (`toolchain !== 'npm'`), and the report must agree.
+    // unsupported で別経路に引き継ぐ結果は失敗ではなく ok: true を返すが、npm のコンパイルが済んだことを意味しない。
+    // base-tree も toolchain !== 'npm' として同じ状態を拒否するので、レポートを一致させる。
     const out = prebuildWorktree({
       plan,
       worktree,
@@ -210,6 +228,8 @@ describe('prebuildWorktree', () => {
   it('is not built when the npm scope had nothing to compile', () => {
     // The docs-only shape: no affected workspace returns `ok: true` with
     // zero build commands. Nothing compiled is not a compiled closure.
+    // 文書だけの変更など、影響を受けるワークスペースがないと、ビルドコマンドを一つも実行しなくても ok: true となる。
+    // コンパイル済みの依存範囲ができたわけではない。
     const out = prebuildWorktree({
       plan,
       worktree,
@@ -242,6 +262,8 @@ describe('prebuildWorktree', () => {
     // skipped, or npm never wrote it) must not claim a complete
     // node_modules: Agent 7's install gate reads the marker, and the report
     // must agree with the gate.
+    // インストール工程を省いたり npm がマーカーを書かなかったりしたツリーでは、レポートが成功でも node_modules が揃ったとはいえない。
+    // 担当者 7 のインストール判定とレポートで同じマーカーを使う。
     const out = prebuildWorktree({
       plan,
       worktree,
@@ -289,6 +311,8 @@ describe('prebuildCovered', () => {
   // the caller's shell tool applies to the fetch-pr call — not on the
   // opt-in's own value, so the CI weld keeps working and a local opt-in
   // under the built-in default skips instead of dying mid-`npm ci`.
+  // 利用許可の値自体ではなく、実際に fetch-pr に適用されるセッションシェルの既定値を調べる。
+  // これで CI の設定が機能し、組み込みの短い既定値のままローカルで有効にした場合は npm ci の途中で停止する前に見送れる。
   let qwenHome: string;
   let savedHome: string | undefined;
 
@@ -327,6 +351,8 @@ describe('prebuildCovered', () => {
     // No settings at all: the session falls back to the 120000ms built-in,
     // far below the budget — the documented local opt-in would otherwise
     // die mid-install with the whole fetch-pr call.
+    // 設定が一切ない場合、セッションは組み込みの 120000 ms を使う。
+    // これは必要時間より短く、この検査がないと、文書に従ってローカルで有効にしただけでインストール中に fetch-pr 全体が停止してしまう。
     expect(prebuildCovered()).toBe(false);
   });
 
@@ -340,6 +366,8 @@ describe('prebuildCovered', () => {
     // (shell.ts's precedence comment): a call with no deadline at all
     // carries any budget, so the gate must not refuse the one
     // configuration that can never kill the prebuild.
+    // 設定値 0 はシェルのタイムアウトを完全に解除する（shell.ts の優先順位の説明を参照）。
+    // 期限がなければどの時間枠にも対応できるため、事前ビルドが時間切れになり得ないこの設定を拒否しない。
     weld(0);
     expect(prebuildCovered()).toBe(true);
   });
@@ -350,6 +378,8 @@ describe('prebuildCovered', () => {
     // it unchecked and the runtime gate accepts it. Pinned against the
     // real schema and through the real loader, so a future range-check in
     // either cannot silently turn every CI cover into "not covered" (R2-6).
+    // CI が書く制限時間は意図的に settingsSchema の対話設定 tools.shell.defaultTimeoutMs の最大値を超え、起動時ローダーはその制限を適用せず読み、実行時判定も受理する。
+    // 実際のスキーマとローダーを通し、どちらかに範囲検査が追加されて全 CI 実行の制限時間が不足と見なされないよう確認する（R2-6）。
     const schema = getSettingsSchema() as unknown as {
       tools?: {
         properties?: {
@@ -370,6 +400,7 @@ describe('prebuildCovered', () => {
   it('falls back to the built-in for values the runtime gate rejects', () => {
     // Config admits only in-range integers; anything else never reaches
     // the shell tool, so the guard must not read it as cover either.
+    // Config からシェルツールに届くのは範囲内の整数だけなので、ここでもそれ以外を有効な制限時間と認めない。
     for (const value of ['lots', 1.5, -1, 2_147_483_648]) {
       weld(value);
       expect(prebuildCovered()).toBe(false);
@@ -380,6 +411,9 @@ describe('prebuildCovered', () => {
     // A directory where the settings file belongs: existsSync passes, the
     // read throws — loadSettings' FatalConfigError shape. The prebuild
     // must not end a review a broken settings file could not otherwise.
+    // 設定ファイルの場所にディレクトリがあると existsSync は成功しても読み取りが例外になる。
+    // loadSettings の FatalConfigError に当たる。
+    // 事前ビルドの追加がなければこの壊れた設定ファイルで終了しないレビューを、ここで終了させない。
     rmSync(qwenHome, { recursive: true, force: true });
     mkdirSync(qwenHome);
     mkdirSync(join(qwenHome, 'settings.json'));
@@ -393,6 +427,9 @@ describe('prebuildCovered', () => {
     // a repository cannot GRANT itself cover, and the full one so a
     // checkout cannot REVOKE the welded cover under the timer while the
     // gate still certifies it.
+    // セッションシェルのタイマーは Workspace が User に優先する全体設定を使う一方、CI は管理者側のスコープに必要時間を設定する。
+    // 管理者設定だけの値と全体の実効値を両方読む。
+    // リポジトリが自分で許可することも、必要時間を短く上書きして実行判定とタイマーが食い違うことも防ぐ。
     let workspace: string;
     let cwdSpy: ReturnType<typeof vi.spyOn>;
 
@@ -431,6 +468,8 @@ describe('prebuildCovered', () => {
     it('is not covered when only the workspace scope carries the cover', () => {
       // The upward direction: a repository must not grant its own
       // review's cover — the op-only read has just the 120000ms built-in.
+      // 値を引き上げる方向の検証。
+      // 管理者側には組み込みの 120000 ms しかなく、リポジトリが自分のレビューに必要時間を許可することはできない。
       weldWorkspace(PREBUILD_COVER_MS);
       expect(prebuildCovered()).toBe(false);
     });

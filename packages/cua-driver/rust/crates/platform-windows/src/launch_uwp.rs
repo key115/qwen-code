@@ -32,6 +32,36 @@
 //! Both functions are no-ops / compile errors on non-Windows targets;
 //! the module is `#[cfg(target_os = "windows")]`-gated at the crate
 //! root.
+//!
+//! Windows の Microsoft Store／UWP／MSIX パッケージアプリを
+//! `IApplicationActivationManager::ActivateApplication` で起動する。
+//!
+//! この起動処理が必要な理由。
+//!
+//! Windows 11 のメモ帳、電卓、ペイントなどはパッケージアプリとして出荷されている。
+//! `C:\Windows\System32\` にある従来の `notepad.exe`、`calc.exe`、`mspaint.exe` は、
+//! 対応するパッケージアプリを起動してすぐに終了する約7 KB のスタブになった。
+//! そのため `ShellExecuteExW("notepad")` のあとに `GetProcessId(hProcess)` を
+//! 読むと、利用者の目に見える UWP プロセスではなく、数ミリ秒で終了する
+//! スタブの PID が返る。この PID での `list_windows(pid)` は常に空になる。
+//!
+//! `IApplicationActivationManager::ActivateApplication` は、
+//! パッケージ化されていない環境からパッケージアプリを起動するため
+//! の Microsoft 標準 API。出力パラメーター `pid` で実際の UWP プロセスの PID を
+//! 返す。その `MainWindowHandle` が、利用者が操作するウィンドウを指す。
+//!
+//! 2つの呼び出し口。
+//!
+//! [`launch_uwp`] は、パッケージアプリが `{PackageFamilyName}!{ApplicationId}` の
+//! 形式で公開する AUMID（App User Model ID）を受け取り、
+//! アプリをアクティブにして実際の PID を返す。
+//! [`resolve_apps_folder_target_by_name`] は `"Notepad"` などの表示名を受け取り、
+//! スタートメニューと同じ仮想フォルダー `shell:AppsFolder` をたどって起動対象を探す。
+//! パッケージアプリには `ActivateApplication` を使い、デスクトップアプリとして
+//! の登録には `shell:AppsFolder` の解析用パスと `ShellExecuteExW` を使う。
+//!
+//! Windows 以外では両関数は何もしないかコンパイルできない。クレートルートで
+//! モジュール全体を `#[cfg(target_os = "windows")]` の条件付きで定義する。
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
@@ -62,6 +92,13 @@ use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 /// Reference: `propkey.h` —
 ///   `DEFINE_PROPERTYKEY(PKEY_AppUserModel_ID,
 ///     0x9F4C2855, 0x9F79, 0x4B39, 0xA8,0xD0, 0xE1,0xD4,0x2D,0xE1,0xD5,0xF3, 5);`
+///
+/// `PKEY_AppUserModel_ID`（System.AppUserModel.ID）は、`shell:AppsFolder` の各項目で
+/// 文字列値として AUMID を保持するプロパティキー。その値を `ActivateApplication` に渡す。
+///
+/// windows-rs で必要とする機能の範囲を絞るため、`Win32_Storage_EnhancedStorage` を
+/// 取り込まず定数をここで定義する。定数1つのために `Storage` の
+/// 機能ツリーを丸ごと追加すると、ビルド時間とバイナリサイズに見合わない。
 const PKEY_APP_USER_MODEL_ID: PROPERTYKEY = PROPERTYKEY {
     fmtid: GUID::from_u128(0x9F4C2855_9F79_4B39_A8D0_E1D42DE1D5F3),
     pid: 5,
@@ -90,12 +127,39 @@ const PKEY_APP_USER_MODEL_ID: PROPERTYKEY = PROPERTYKEY {
 ///   packaged dependency unresolved (rare)
 /// - Any COM-init failure on a thread that has previously been
 ///   initialized with a conflicting apartment model
+///
+/// AUMID を指定してパッケージアプリをアクティブにし、起動された
+/// UWP／MSIX プロセス本体の PID を返す。スタブの PID ではない。
+///
+/// `args` をアクティブ化の `arguments` 文字列にそのまま転送する。起動引数がなければ `""` を
+/// 渡す。`AO_NONE` を使うことで、利用者がスタートメニューでクリックした場合と
+/// 同じ既定のアクティブ化になり、スプラッシュ画面と、失敗時のエラー UI も表示される。
+///
+/// バックグラウンド起動の前提。AppX ランタイムの既定のアクティブ化では、スタートメニューで
+/// クリックしたときと同様に、起動したアプリが最前面に出る。一方、cua-driver は起動した
+/// アプリが利用者の作業からフォーカスを奪わないことを保証する。`GetForegroundWindow` で
+/// 呼び出し前の最前面ウィンドウを記録し、アクティブ化から戻ったら復元する。
+/// これは macOS の `NSWorkspace.openApplication` と次の設定を組み合わせる場合と同じ前提である。
+/// macOS 側では `activates=false` と `oapp` AppleEvent を組み合わせる。
+///
+/// エラーには `ActivateApplication` が返す `HRESULT` を
+/// そのまま伝える。主な失敗理由は次のとおり。
+/// `E_INVALIDARG` は、現在の利用者にその AUMID の
+/// アプリがインストールされていないことを示す。
+/// `HRESULT 0x80073D54`（`ERROR_INSTALL_RESOLVE_DEPENDENCY_FAILED`）は、
+/// 必要なパッケージ依存関係を解決できなかったことを示す。発生はまれ。
+/// 異なるアパートメントモデルですでに初期化されたスレッド上で起きた COM 初期化の失敗。
 pub fn launch_uwp(aumid: &str, args: &str) -> windows::core::Result<u32> {
     // Session-0 short-circuit: `IApplicationActivationManager::ActivateApplication`
     // relies on the per-user AppX runtime that doesn't exist in services /
     // SSH-launched contexts. Calling it in Session 0 hangs indefinitely
     // (no CPU, no progress, no error). Fail fast with a clear message so
     // tools / tests don't time out silently.
+    // セッション 0 なら早期に終了する。`IApplicationActivationManager::ActivateApplication` が
+    // 必要とするユーザーごとの AppX ランタイムは、サービスや SSH 経由で
+    // 起動した環境に存在しない。その状態で呼び出すと、CPU を使わず、
+    // 進捗もエラーもないまま戻らなくなる。ツールやテストが理由も分から
+    // ずタイムアウトしないよう、明確なメッセージを返してすぐに失敗させる。
     if matches!(crate::diagnostics::current_session_id(), Some(0)) {
         return Err(windows::core::Error::new(
             windows::core::HRESULT(0x80004005u32 as i32), // E_FAIL
@@ -108,6 +172,9 @@ pub fn launch_uwp(aumid: &str, args: &str) -> windows::core::Result<u32> {
     // per-thread; its HRESULT is intentionally discarded — if the thread
     // was previously initialized with a different model, the subsequent
     // CoCreateInstance call will surface a clear error.
+    // AAM はローカルサーバーの COM オブジェクトで、従来から呼び出しスレッドに STA を
+    // 要求してきた。`CoInitializeEx` はスレッド単位で冪等なため、HRESULT は意図的に破棄する。
+    // 異なるモデルで初期化済みだった場合は、後続の CoCreateInstance が明確なエラーを返す。
     let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
 
     let manager: IApplicationActivationManager =
@@ -118,6 +185,8 @@ pub fn launch_uwp(aumid: &str, args: &str) -> windows::core::Result<u32> {
 
     // Snapshot prior foreground BEFORE activation — that's our restore
     // target. Captured even if null; the restore step is a no-op then.
+    // 復元先として、アクティブ化の前に最前面ウィンドウを記録する。
+    // null でも記録し、その場合の復元処理は何もしない。
     let prior_foreground = unsafe { GetForegroundWindow() };
 
     let pid = unsafe {
@@ -131,6 +200,10 @@ pub fn launch_uwp(aumid: &str, args: &str) -> windows::core::Result<u32> {
     // logged at debug level and otherwise swallowed because the launch
     // itself succeeded and we don't want to fail the tool call on a
     // focus-restore corner case.
+    // この時点で AppX のアクティブ化は完了しており、フォーカスが移っている場合が
+    // ある。入力中だった利用者の作業を維持するため、元の最前面ウィンドウに戻す。
+    // 元の値が null、対象が破棄済み、応答しないなどの復元失敗はデバッグログに記録する。
+    // 起動自体は成功しているので、こうした例外でツール呼び出しを失敗にしない。
     restore_foreground_best_effort(prior_foreground);
 
     Ok(pid)
@@ -150,6 +223,11 @@ pub fn launch_uwp(aumid: &str, args: &str) -> windows::core::Result<u32> {
 /// status long enough for SetForegroundWindow to succeed. VK_NONAME
 /// (0xFC) is the reserved no-name virtual-key code — it does not map
 /// to any UI action and is safe to inject without side effects.
+///
+/// 元の最前面ウィンドウへの復元を可能な範囲で試す。UWP アプリが
+/// `ActivateApplication` から戻って数ミリ秒後に自ら最前面になる場合があるため、
+/// 戻った直後の SetForegroundWindow を1回だけ実行しても AppX ランタイムと
+/// の競合に負ける。50ミリ秒間隔で3回試してその期間をカバーする。
 fn restore_foreground_best_effort(prior: HWND) {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         keybd_event, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
@@ -200,8 +278,16 @@ fn restore_foreground_best_effort(prior: HWND) {
 /// marker is the literal `!` separator — no Win32 path or executable
 /// name legitimately contains `!`, so its presence is a safe signal
 /// the caller intends packaged-app activation.
+///
+/// 文字列が AUMID の形式に見えるか判定する。
+///
+/// AUMID は `{PackageFamilyName}!{ApplicationId}` の形式で、例は
+/// `Microsoft.WindowsNotepad_8wekyb3d8bbwe!App`。識別の手掛かりは区切りの `!` 文字である。
+/// Win32 のパスや実行ファイル名に `!` が使われることはないため、この文字が
+/// ある場合は呼び出し元がパッケージアプリのアクティブ化を意図していると判断する。
 pub fn is_aumid(s: &str) -> bool {
     // Must contain exactly one `!`, with non-empty halves on each side.
+    // `!` がちょうど1つ含まれ、前後のどちらも空でないこと。
     let mut parts = s.split('!');
     match (parts.next(), parts.next(), parts.next()) {
         (Some(pfn), Some(app_id), None) => !pfn.is_empty() && !app_id.is_empty(),
@@ -215,6 +301,13 @@ pub fn is_aumid(s: &str) -> bool {
 /// packaged IDs have the `{PackageFamilyName}!{ApplicationId}` shape accepted
 /// by `IApplicationActivationManager`; desktop IDs must be handed back to the
 /// shell namespace that supplied them.
+///
+/// `shell:AppsFolder` から見つけた項目に使うべき起動方法。
+///
+/// `PKEY_AppUserModel_ID` はパッケージアプリとデスクトップアプリの両方が公開する。
+/// `IApplicationActivationManager` が受理する `{PackageFamilyName}!{ApplicationId}` の
+/// 形式を持つのはパッケージの ID だけ。デスクトップアプリの ID は、
+/// それを取得したシェル名前空間に戻して処理する必要がある。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AppsFolderLaunchTarget {
     PackagedAumid(String),
@@ -238,6 +331,14 @@ fn classify_apps_folder_app_id(app_id: &str) -> AppsFolderLaunchTarget {
 /// fresh lowercased `String` per entry per call (~150–300 allocations
 /// per resolve on a stock Win11 install). Caching it once turns the hot
 /// path into a borrow.
+///
+/// AppsFolder の1項目。表示名とアプリケーションモデル ID を持つ。
+///
+/// `lowercase_display_name` は列挙時に `display_name.to_lowercase()` を
+/// 1回だけ計算した値。[`resolve_apps_folder_target_by_name`] の前方一致検索は
+/// 毎回すべてのキャッシュ項目を調べる。このフィールドがないと検索ごと、項目ごとに
+/// 小文字化した `String` が確保される（標準の Win11 環境で1回の解決あたり約150～300回）。
+/// 事前計算した値をキャッシュすれば、頻繁に使う経路では参照を借りるだけで済む。
 #[derive(Clone)]
 struct AppsFolderEntry {
     display_name: String,
@@ -256,12 +357,23 @@ struct AppsFolderEntry {
 /// the driver started will be invisible to name-based lookup until the
 /// driver restarts. That is acceptable — explicit AUMID via
 /// `bundle_id` always works regardless of cache state.
+///
+/// `shell:AppsFolder` の全項目をキャッシュしたスナップショット。
+///
+/// 標準の Win11 環境では未キャッシュ時の列挙に約200ミリ秒かかる。約150～300件あり、
+/// 各 `BindToHandler` がシェル名前空間と通信するため、ドライバーのプロセスが
+/// 続く間は結果をキャッシュする。`ActivateApplication` はキャッシュの古さに
+/// 関係なく実際のパッケージアプリの PID を返す。古いキャッシュの影響は、起動後に
+/// インストールしたアプリがドライバー再起動まで名前検索に出てこないことだけ。
+/// `bundle_id` で AUMID を明示すればキャッシュに関係なく使えるので、この制約は許容できる。
 static APPS_FOLDER_CACHE: OnceLock<RwLock<Option<Vec<AppsFolderEntry>>>> = OnceLock::new();
 
 const APPS_FOLDER_LOOKUP_TIMEOUT: Duration = Duration::from_secs(4);
 const APPS_FOLDER_LOOKUP_RECOVERY_COOLDOWN: Duration = Duration::from_secs(30);
 
 /// Why a display-name lookup could not produce a definitive answer.
+///
+/// 表示名での検索から確定結果を返せなかった理由。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppsFolderLookupError {
     Timeout,
@@ -275,6 +387,14 @@ pub enum AppsFolderLookupError {
 /// returns. Retries therefore fail fast instead of accumulating abandoned
 /// Tokio blocking workers. Once a late worker returns, a short cooldown keeps
 /// a hot retry loop from immediately entering the same unhealthy shell broker.
+///
+/// 取り消せない `shell:AppsFolder` の COM 走査について、
+/// 並行実行にプロセス全体の上限を設ける。
+///
+/// ブロッキングタスクがタイムアウトしても、COM の呼び出しが実際に戻るまで
+/// 実行枠を保持する。このため再試行は速やかに失敗し、放置された Tokio の
+/// ブロッキングワーカーが増えない。遅れてワーカーが復帰してからも短い待機時間を
+/// 設け、同じ不調なシェルブローカーに再試行が立て続けに流れ込むことを防ぐ。
 struct AppsFolderLookupSingleFlight {
     in_flight: AtomicBool,
     cooldown_until_ms: AtomicU64,
@@ -334,6 +454,8 @@ impl AppsFolderLookupSingleFlight {
                 // Also arm the cooldown on the caller side. The worker can
                 // return between the deadline firing and observing
                 // `timed_out`; recording it here closes that race.
+                // 呼び出し元でも待機時間を設定する。期限が切れてからワーカーが `timed_out` を
+                // 確認するまでの間にワーカーが復帰する可能性があるため、ここでも記録して競合を防ぐ。
                 self.cooldown_until_ms.store(
                     apps_folder_lookup_now_ms().saturating_add(self.cooldown_ms),
                     Ordering::Release,
@@ -381,6 +503,9 @@ fn cache() -> &'static RwLock<Option<Vec<AppsFolderEntry>>> {
 
 /// Resolve a display name without allowing an unhealthy shell broker to wedge
 /// the async tool stream.
+///
+/// シェルブローカーの不調で非同期ツールの処理が
+/// 停止しないようにしながら、表示名を解決する。
 pub async fn resolve_apps_folder_target_by_name_bounded(
     display_name: String,
 ) -> Result<Option<AppsFolderLaunchTarget>, AppsFolderLookupError> {
@@ -419,6 +544,19 @@ pub async fn resolve_apps_folder_target_by_name_bounded(
 ///
 /// Returns `None` if no AppsFolder entry matches. The caller should fall back
 /// to `ShellExecuteExW` PATH/association lookup in that case.
+///
+/// パッケージアプリの表示名から AUMID を解決する。
+///
+/// スタートメニューにある表示名について、大文字・小文字を区別せず次の順で検索する。
+/// 1. 完全一致。たとえば `"Notepad"` なら `Microsoft.WindowsNotepad_8wekyb3d8bbwe!App`。
+/// 2. 大文字・小文字を区別しない前方一致。クエリで始まる最も短い表示名を選ぶので、
+/// `"calc"` は `"Calculator Plus"` より短い `"Calculator"` に対応する。
+///
+/// `"notepad.exe"` と `"notepad"` は同じ結果になる。比較前に `.exe` の接尾辞を取り除き、
+/// 従来の Win32 形式の名前を使ってもパッケージの表示名を見つけられるようにする。
+///
+/// AppsFolder に該当項目がなければ `None` を返す。その場合は呼び出し元で
+/// `ShellExecuteExW` の PATH またはファイルの関連付けによる検索を使う。
 pub fn resolve_apps_folder_target_by_name(display_name: &str) -> Option<AppsFolderLaunchTarget> {
     // Session 0 short-circuit: `shell:AppsFolder` enumeration goes through
     // the interactive shell broker, which doesn't exist in services /
@@ -428,6 +566,12 @@ pub fn resolve_apps_folder_target_by_name(display_name: &str) -> Option<AppsFold
     // works fine in Session 0 for any app reachable via PATH (notepad,
     // calc, regedit, etc.). Packaged-only apps (Windows 11 Notepad) won't
     // resolve here in Session 0 — explicit `aumid` is the workaround.
+    // セッション 0 なら早期に終了する。`shell:AppsFolder` の列挙は対話セッション用の
+    // シェルブローカーを経由するが、サービスや SSH 起動の環境にはないため、COM 呼び出し
+    // が無期限に戻らない（CPU 使用はほぼなく進捗もない）。ここで None を返すと、
+    // 呼び出し元は ShellExecuteExW の PATH 検索に移る。notepad、calc、regedit など PATH から
+    // 起動できるものはセッション 0 でも動作する。Windows 11 のメモ帳などパッケージ限定の
+    // アプリはこの経路では解決できないので、`aumid` を明示して対処する。
     if matches!(crate::diagnostics::current_session_id(), Some(0)) {
         tracing::debug!(
             target: "launch_uwp",
@@ -443,9 +587,12 @@ pub fn resolve_apps_folder_target_by_name(display_name: &str) -> Option<AppsFold
 
     // Strip an optional `.exe` suffix so callers passing `"notepad.exe"`
     // (a Win32 idiom) still resolve to the packaged display name `"Notepad"`.
+    // `.exe` の接尾辞は省略可能なので取り除く。従来の Win32 形式の `"notepad.exe"` を
+    // 渡しても、パッケージの表示名 `"Notepad"` に対応付けられる。
     let query_stripped = query.strip_suffix(".exe").unwrap_or(&query);
 
     // Pass 1: exact case-insensitive match.
+    // 1回目は大文字・小文字を区別しない完全一致で検索する。
     if let Some(hit) = entries
         .iter()
         .find(|e| e.display_name.eq_ignore_ascii_case(query_stripped))
@@ -456,6 +603,9 @@ pub fn resolve_apps_folder_target_by_name(display_name: &str) -> Option<AppsFold
     // Pass 2: shortest case-insensitive prefix match. Uses the
     // precomputed `lowercase_display_name` to avoid a fresh allocation
     // per entry per call (see `AppsFolderEntry` docs for rationale).
+    // 2回目は大文字・小文字を区別しない前方一致で、最も短い名前を選ぶ。
+    // 事前計算済みの `lowercase_display_name` を使い、呼び出すたびに各項目の
+    // 文字列を確保し直すのを避ける。理由は `AppsFolderEntry` の説明を参照。
     let mut best: Option<&AppsFolderEntry> = None;
     for entry in entries.iter() {
         if entry.lowercase_display_name.starts_with(query_stripped) {
@@ -482,6 +632,9 @@ fn load_or_get_cache() -> Option<Vec<AppsFolderEntry>> {
     // Double-checked init — if two threads race here both enumerate; the
     // second discards its result. AppsFolder enumeration is read-only, so
     // the duplicated work is wasted CPU only, not a correctness hazard.
+    // 初期化の前後で二重に確認する。2スレッドが同時に到達した場合は両方が
+    // 列挙するが、後から終えた側は結果を破棄する。AppsFolder の列挙は
+    // 読み取り専用なので、重複による影響は余分な CPU 処理に限られる。
     let fresh = enumerate_apps_folder().unwrap_or_default();
     if let Ok(mut guard) = cache().write() {
         if guard.is_none() {
@@ -495,17 +648,26 @@ fn load_or_get_cache() -> Option<Vec<AppsFolderEntry>> {
 /// entry that exposes `PKEY_AppUserModel_ID`. Despite the property name,
 /// desktop apps can expose an explicit application model ID here too; those
 /// entries remain launchable through their `shell:AppsFolder` parsing path.
+///
+/// `shell:AppsFolder` をたどり、`PKEY_AppUserModel_ID` を公開する
+/// 各項目から `(display_name, app_id)` を収集する。プロパティ名にかかわらず、
+/// デスクトップアプリもここで明示的なアプリケーションモデル ID を公開できる。
+/// その項目は `shell:AppsFolder` の解析用パスを使って引き続き起動できる。
 fn enumerate_apps_folder() -> windows::core::Result<Vec<AppsFolderEntry>> {
     let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
 
     // `shell:AppsFolder` is the well-known parsing path for the virtual
     // folder that backs the Start Menu's "all apps" list. It enumerates
     // every activatable app on the system, packaged or not.
+    // `shell:AppsFolder` は、スタートメニューの「すべてのアプリ」の
+    // 基になる仮想フォルダーの既知の解析用パス。パッケージの有無を
+    // 問わず、システム上でアクティブ化できるすべてのアプリを列挙する。
     let folder_path = HSTRING::from("shell:AppsFolder");
     let apps_folder: IShellItem =
         unsafe { SHCreateItemFromParsingName(PCWSTR(folder_path.as_ptr()), None::<&IBindCtx>)? };
 
     // Bind to the `BHID_EnumItems` handler to iterate children.
+    // `BHID_EnumItems` ハンドラーにバインドし、子項目を順に取得する。
     let enumerator: IEnumShellItems =
         unsafe { apps_folder.BindToHandler(None::<&IBindCtx>, &BHID_EnumItems)? };
 
@@ -515,6 +677,9 @@ fn enumerate_apps_folder() -> windows::core::Result<Vec<AppsFolderEntry>> {
         // (the natural end-of-enumeration HRESULT) as `Err`, so we
         // intentionally ignore the Result and gate on `fetched == 0`
         // — the documented sentinel for "iterator exhausted".
+        // 項目を1つずつ要求する。windows-rs は列挙が自然に終わったことを
+        // 示す HRESULT `S_FALSE` を `Err` として返す。そこで Result は
+        // 意図的に無視し、仕様で定められた終了条件 `fetched == 0` を調べる。
         let mut slot: [Option<IShellItem>; 1] = [None];
         let mut fetched: u32 = 0;
         let _ = unsafe { enumerator.Next(&mut slot, Some(&mut fetched as *mut u32)) };
@@ -527,6 +692,8 @@ fn enumerate_apps_folder() -> windows::core::Result<Vec<AppsFolderEntry>> {
 
         // Cast to IShellItem2 to access PKEY_AppUserModel_ID; if the
         // entry doesn't expose AAM (rare; pure-Win32 shortcut), skip.
+        // IShellItem2 にキャストして PKEY_AppUserModel_ID を読む。AAM を
+        // 公開しないまれな項目（純粋な Win32 ショートカットなど）は除く。
         let item2: IShellItem2 = match item.cast() {
             Ok(i) => i,
             Err(_) => continue,
@@ -535,6 +702,7 @@ fn enumerate_apps_folder() -> windows::core::Result<Vec<AppsFolderEntry>> {
         let app_id = match unsafe { item2.GetString(&PKEY_APP_USER_MODEL_ID) } {
             Ok(pwstr) => pwstr_to_string_and_free(pwstr),
             Err(_) => continue, // No app ID → not a packaged/registered app.
+                                // アプリ ID がないので、パッケージアプリでも登録済みアプリでもない。
         };
         if app_id.is_empty() {
             continue;
@@ -562,6 +730,10 @@ fn enumerate_apps_folder() -> windows::core::Result<Vec<AppsFolderEntry>> {
 /// Drain a COM-allocated wide string (`PWSTR` returned by `GetString` /
 /// `GetDisplayName`) into a Rust `String`, then free the underlying
 /// COM-task-allocated buffer with `CoTaskMemFree` as the shell requires.
+///
+/// COM が確保したワイド文字列（`GetString` または `GetDisplayName` が
+/// 返す `PWSTR`）から Rust の `String` に値を移し、シェルの規約に従って、
+/// COM タスクアロケーターが割り当てたバッファを `CoTaskMemFree` で解放する。
 fn pwstr_to_string_and_free(p: PWSTR) -> String {
     if p.is_null() {
         return String::new();
@@ -639,8 +811,11 @@ mod tests {
         assert!(!is_aumid(r"C:\Windows\System32\notepad.exe"));
         assert!(!is_aumid(""));
         assert!(!is_aumid("!App")); // empty PFN half
+                                    // 区切りの前の PFN が空。
         assert!(!is_aumid("Pkg!")); // empty AppId half
+                                    // 区切りの後の AppId が空。
         assert!(!is_aumid("a!b!c")); // two bangs
+                                     // 区切りの感嘆符が2つある。
     }
 
     #[test]

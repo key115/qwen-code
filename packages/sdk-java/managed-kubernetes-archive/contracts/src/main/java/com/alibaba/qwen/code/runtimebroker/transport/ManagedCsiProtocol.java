@@ -26,7 +26,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 
-/** ACK Disk control envelope, separate from the closed managed-context/1 boot. */
+/** ACK Disk control envelope, separate from the closed managed-context/1 boot. （ACK Disk の制御エンベロープ。閉じた managed-context/1 の起動手順とは別に扱う。） */
 public final class ManagedCsiProtocol {
     public static final String PROTOCOL = "managed-csi/1";
     public static final String ATTEST_PATH = "/internal/managed-runtime/csi/v1/attest";

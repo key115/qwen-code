@@ -26,6 +26,11 @@ export function parseBwrapStatus(
   // Whether the wire carries any well-formed bwrap exit-code record,
   // independent of correlation — bwrap only emits it once the payload is
   // past exec, so its presence is proof the payload process ran to an exit.
+  //
+  // 日本語
+  // 個々の対応関係にかかわらず、正しい形式の bwrap の終了コード記録がデータに含まれるかを示します。
+  // bwrap がその記録を出すのは実行対象が exec を通過した後だけなので、
+  // 記録があれば実行対象のプロセスが起動し、終了まで到達した証拠になります。
   const payloadExitObserved = wire
     .trim()
     .split('\n')
@@ -84,6 +89,9 @@ export function parseBwrapStatus(
     }
   } catch {
     // A partial or incompatible status stream cannot prove successful exec.
+    //
+    // 日本語
+    // 不完全または互換性のない状態ストリームでは、exec の成功を証明できません。
   }
   return { state: 'unconfirmed', payloadExitObserved };
 }

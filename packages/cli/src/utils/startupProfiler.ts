@@ -24,6 +24,22 @@
  * `outer-` filename prefix to keep them separate from sandbox-child reports.
  *
  * Zero overhead when disabled (single env var check).
+ *
+ * 日本語
+ * 起動時の性能を測る軽量プロファイラー。
+ * QWEN_CODE_PROFILE_STARTUP=1 で有効にする。起動時の主な段階で高精度のタイムスタンプを
+ * 取得し、確定時に ~/.qwen/startup-perf/ へ JSON レポートを書き込む。
+ * index.ts と llm.tsx には次のように組み込み済み。
+ *   initStartupProfiler()        — プロセス起動時に 1 回呼び、T0 を記録する
+ *   profileCheckpoint('name')    — 各段階の境界で順番に呼ぶ
+ *   recordStartupEvent('name', attrs?) — 個別のイベントを記録する。同じイベントを複数回記録できる
+ *   finalizeStartupProfile(id)   — 最後のチェックポイントの後に呼び、レポートを書き込む
+ * 重複レポートを避けるため、既定ではサンドボックスの子プロセス内で計測する。
+ * `qwen serve` にはサンドボックスの子がいないので、現在のプロセスで計測する。
+ * QWEN_CODE_PROFILE_STARTUP_OUTER=1 を設定すると、それ以外の実行でも
+ * サンドボックスの外側のプロセスを追加で計測する。外側のレポートにはファイル名に
+ * `outer-` を付け、子プロセスのレポートと区別する。
+ * 無効時は環境変数を 1 回確認するだけ。
  */
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -57,9 +73,14 @@ export interface StartupEvent {
  * Derived phase summary, keyed by phase name. Values are absolute ms from T0.
  * Mirrors the spirit of Claude Code's PHASE_DEFINITIONS for nightly CI thresholds.
  * Only phases for which the underlying checkpoint/event was recorded appear.
+ *
+ * 日本語
+ * 派生フェーズの要約。キーはフェーズ名で、時刻は T0 からの経過ミリ秒。
+ * 夜間 CI のしきい値に使う Claude Code の PHASE_DEFINITIONS と同じ考え方。
+ * 元になるチェックポイントやイベントを記録できたフェーズだけが現れる。
  */
 export type DerivedPhases = Partial<{
-  /** Time from process start to T0 (covers V8 module-eval). */
+  /** Time from process start to T0 (covers V8 module-eval). （プロセス起動から T0 までの時間。V8 のモジュール評価を含む。） */
   module_load: number;
   /** T0 → after_load_settings. */
   settings_time: number;
@@ -71,31 +92,31 @@ export type DerivedPhases = Partial<{
   pre_render: number;
   /** T0 → first_paint. */
   to_first_paint: number;
-  /** T0 → input_enabled. (Real TTI.) */
+  /** T0 → input_enabled. (Real TTI.) （T0 から input_enabled まで。実際に操作できるようになるまでの時間（TTI）。） */
   to_input_enabled: number;
-  /** Duration of `config.initialize()` (interactive only). */
+  /** Duration of `config.initialize()` (interactive only). （`config.initialize()` の所要時間。対話モードのみ。） */
   config_initialize_dur: number;
   /** T0 → mcp_first_tool_registered. */
   mcp_first_tool: number;
   /** T0 → mcp_all_servers_settled. */
   mcp_all_settled: number;
-  /** mcp_first_tool_registered → gemini_tools_updated lag. */
+  /** mcp_first_tool_registered → gemini_tools_updated lag. （mcp_first_tool_registered から gemini_tools_updated までの遅延。） */
   gemini_tools_lag: number;
 }>;
 
 export interface StartupReport {
   timestamp: string;
   sessionId: string;
-  /** Whether this run was an interactive UI startup. */
+  /** Whether this run was an interactive UI startup. （今回の起動が対話 UI の起動だったかどうか。） */
   interactiveMode: boolean;
-  /** True when the report was produced by the outer (pre-sandbox) process. */
+  /** True when the report was produced by the outer (pre-sandbox) process. （サンドボックスの外側にあるプロセスがレポートを生成した場合は true。） */
   outerProcess: boolean;
-  /** Time from Node.js process start to T0 (initStartupProfiler call), covers module loading. */
+  /** Time from Node.js process start to T0 (initStartupProfiler call), covers module loading. （Node.js プロセスの起動から T0（initStartupProfiler 呼び出し）まで。モジュールの読み込みを含む。） */
   processUptimeAtT0Ms: number;
   totalMs: number;
   phases: StartupPhase[];
   events: StartupEvent[];
-  /** True if the events list hit MAX_EVENTS and dropped some entries. */
+  /** True if the events list hit MAX_EVENTS and dropped some entries. （イベント一覧が MAX_EVENTS に達して一部を破棄した場合は true。） */
   eventsTruncated: boolean;
   derivedPhases: DerivedPhases;
   nodeVersion: string;
@@ -118,6 +139,12 @@ let finalized = false;
 // stops new events shortly after `input_enabled`. This bound only matters in
 // pathological paths where finalize is bypassed (e.g. crash before the mount
 // effect runs while MCP still emits server-ready events).
+//
+// 日本語
+// 二重の備えとしてイベント一覧の上限を設ける。通常は `input_enabled` の直後に
+// `finalized` によって新しいイベントが止まるため、この上限が効くのは
+// 確定処理を経由しない例外的な経路だけ。たとえばマウントのエフェクト前に
+// クラッシュし、MCP がサーバー準備完了イベントを発行し続ける場合。
 const MAX_EVENTS = 1024;
 
 const HEAP_BYTES_TO_MB = 1 / (1024 * 1024);
@@ -135,6 +162,9 @@ function snapshotHeapMb(): number | undefined {
 
 export function initStartupProfiler(): void {
   // Reset any prior state so the function is idempotent.
+  //
+  // 日本語
+  // 以前の状態をリセットし、何度呼んでも同じ結果になるようにする。
   resetStartupProfiler();
 
   if (process.env['QWEN_CODE_PROFILE_STARTUP'] !== '1') {
@@ -148,6 +178,11 @@ export function initStartupProfiler(): void {
   // Non-serve outer (pre-sandbox) collection requires an explicit opt-in to
   // avoid accidentally producing duplicate reports. Serve has no sandbox child,
   // so the primary startup flag should collect in the current process.
+  //
+  // 日本語
+  // serve 以外では、意図せぬ二重レポートを避けるため、サンドボックスの外側での計測を明示的に有効にする必要がある。
+  // serve にはサンドボックスの子プロセスがないため、
+  // 通常の起動計測フラグで現在のプロセスを計測する。
   if (!inSandboxChild && !outerOptIn && !serveCommand) {
     return;
   }
@@ -157,6 +192,11 @@ export function initStartupProfiler(): void {
   // Default to capturing heap snapshots at every checkpoint.
   // Disable with QWEN_CODE_PROFILE_STARTUP_NO_HEAP=1 when measuring the
   // Heisenberg overhead of the heap call itself.
+  //
+  // 日本語
+  // 既定では、すべてのチェックポイントでヒープスナップショットを取る。
+  // ヒープ情報の取得自体が測定結果に与える影響を調べるときは、
+  // QWEN_CODE_PROFILE_STARTUP_NO_HEAP=1 で無効化する。
   captureHeap = process.env['QWEN_CODE_PROFILE_STARTUP_NO_HEAP'] !== '1';
   finalized = false;
   processUptimeAtT0Ms = Math.round(process.uptime() * 1000 * 100) / 100;
@@ -181,6 +221,13 @@ export function profileCheckpoint(name: string): void {
  * Once {@link finalizeStartupProfile} runs, further events are dropped to
  * keep memory bounded — long-running interactive sessions still call
  * `setTools()` (which emits `gemini_tools_updated`) for each MCP refresh.
+ *
+ * 日本語
+ * 起動時の個別イベントを記録する。同じイベントが複数回発生してよい。
+ * `profileCheckpoint` は連続した段階を表し、それぞれ一度だけという前提で扱う。
+ * {@link finalizeStartupProfile} の実行後は、メモリ使用量を抑えるため、以降のイベントを捨てる。
+ * 長時間の対話セッションでは、MCP の更新ごとに `setTools()` が引き続き呼ばれ、
+ * `gemini_tools_updated` が発行されるため。
  */
 export function recordStartupEvent(
   name: string,
@@ -202,6 +249,10 @@ export function recordStartupEvent(
 /**
  * Marks this run as an interactive UI startup. Affects derived phases and
  * is recorded in the report for downstream filtering.
+ *
+ * 日本語
+ * 今回の実行が対話 UI の起動であることを記録する。派生フェーズの計算に影響し、
+ * 後続の処理がレポートを絞り込めるよう、レポートにも記録する。
  */
 export function setInteractiveMode(value: boolean): void {
   if (!enabled) return;
@@ -270,6 +321,16 @@ function computeDerivedPhases(): DerivedPhases {
   // and from `SkillTool` post-construction refresh — both happen BEFORE
   // MCP discovery starts under PR-A, so naively taking the first
   // `gemini_tools_updated` would give a misleading negative lag.
+  //
+  // 日本語
+  // gemini_tools_lag は、最初の MCP サーバーのツール検出が終わってから、
+  // モデルが更新済みのツール一覧を受け取るまでの時間。
+  // タイムスタンプが `mcp_first_tool_registered` 以上の `gemini_tools_updated` のうち、
+  // 最初のイベントを選ぶ必要がある。より早い `setTools()` 呼び出しは、
+  // 組み込みツールだけを扱う `LlmClient.initialize() -> startChat()` や、
+  // `SkillTool` の生成後の更新でも発生する。PR-A では、どちらも
+  // MCP の検出開始前に発生するため、単に最初の
+  // `gemini_tools_updated` を取ると、誤って負の遅延が得られる。
   if (mcpFirst !== undefined) {
     for (const ev of events) {
       if (ev.name === 'gemini_tools_updated' && ev.tMs >= mcpFirst) {
@@ -292,6 +353,10 @@ export function getStartupReport(): StartupReport | null {
 
   // Each phase's durationMs is the delta from the previous checkpoint (or T0
   // for the first one). Checkpoints are assumed to be recorded sequentially.
+  //
+  // 日本語
+  // 各フェーズの durationMs は、前のチェックポイントからの差（最初のフェーズでは T0 からの差）。
+  // チェックポイントは順番に記録されることを前提とする。
   for (const cp of checkpoints) {
     phases.push({
       name: cp.name,
@@ -365,6 +430,10 @@ export function resetStartupProfiler(): void {
 /**
  * Test-only: returns whether profiling is currently active. Used by the
  * cli to short-circuit the cross-package event sink registration.
+ *
+ * 日本語
+ * テスト専用。現在、計測が有効かを返す。CLI はパッケージをまたぐイベントの受け手を
+ * 登録する必要があるかどうかの早期判定に使う。
  */
 export function isStartupProfilerEnabled(): boolean {
   return enabled;

@@ -27,6 +27,8 @@ export function shouldEnableMcpAuthHeaderNotice(
  * initialization batch settles. After that one-time gate opens, the text stays
  * reactive to the count supplied by useMcpStatus.
  */
+// 設定またはプラグイン由来の MCP の初期化がすべて終了するまで、最初の通知を表示しない。
+// その後の文言は useMcpStatus が渡す件数に合わせて更新する。
 export function useMcpAuthHeaderNotice(
   config: Config,
   enabled: boolean,
@@ -37,6 +39,8 @@ export function useMcpAuthHeaderNotice(
   useEffect(() => {
     // AppContainer renders before Config.initialize() creates the initial MCP
     // promise. The enabled flag opens only after config initialization.
+    // Config.initialize() が最初の MCP の Promise を作る前に AppContainer が描画される。
+    // 設定の初期化が済んでから enabled フラグを有効にする。
     if (!enabled) return;
 
     let cancelled = false;

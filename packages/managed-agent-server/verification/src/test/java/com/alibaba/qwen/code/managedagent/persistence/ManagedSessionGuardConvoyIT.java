@@ -72,12 +72,18 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * Witness for #13800: an externally held tenant guard row must not wedge
  * ordinary traffic of unrelated Sessions; admissions that legitimately
  * fence fail fast with a named error instead of out-waiting the caller.
+ *
+ * #13800 の検証。外部で保持されたテナントガード行が無関係なセッションの通常処理を止めてはなら
+ * ない。正当にフェンスを必要とする受付は、呼び出し元の待ち時間を使い切らず、識別可能なエラーで
+ * 速やかに失敗する。
  */
 class ManagedSessionGuardConvoyIT {
     private static final ObjectMapper JSON = new ObjectMapper();
     // A bounded acquisition fails after one GUARD_ACQUIRE_TIMEOUT_SECONDS
     // (5 s) wait. The ceiling is a fixed number rather than a multiple of
     // that constant, so raising the bound past it turns these arms red.
+    // 制限付き取得は GUARD_ACQUIRE_TIMEOUT_SECONDS（5秒）の待機1回で失敗する。検証の上限はその定数の
+    // 倍数でなく固定値なので、実装の上限をそれ以上に広げると失敗する。
     private static final long BOUNDED_FAILURE_CEILING_MS = 15_000;
 
     private DriverManagerDataSource source;
@@ -184,6 +190,8 @@ class ManagedSessionGuardConvoyIT {
         try {
             // Hold both tenant-wide guards the way a fat lifecycle transaction
             // would, on a connection the test never commits.
+            // テストがコミットしない接続で、重いライフサイクルトランザクションと同様にテナント全体の両
+            // ガードを保持する。
             ToolPublicationRetentionStore.lockTenant(jdbc, tenant);
             JdbcWorkspaceLifecycleStore.lockPlacement(jdbc, tenant);
             var templates = ManagedHookRecordContractTest.fixtures().get("templates");
@@ -210,6 +218,9 @@ class ManagedSessionGuardConvoyIT {
                 // A record commit orders on its own Session row, which every
                 // lifecycle admission locks before it writes, so a held tenant
                 // guard neither parks nor names it.
+                // レコードのコミットは専用のセッション行で順序付ける。すべてのライフサイクル受付は書き込み前
+                // にこの行をロックするため、テナントガードを保持してもコミットは待機せず、ガード由来のエラー
+                // にもならない。
                 long commitBefore = System.nanoTime();
                 assertThat(committed.get(30, TimeUnit.SECONDS).replayed()).isFalse();
                 long commitElapsedMs = (System.nanoTime() - commitBefore) / 1_000_000;
@@ -219,6 +230,8 @@ class ManagedSessionGuardConvoyIT {
             // The admission that legitimately fences fails fast and named.
             // It must run on a fresh thread: on the holder's own Thread the
             // call would join the held transaction and see no contention.
+            // 正当にフェンスを使う受付は、識別可能なエラーで速やかに失敗する。保持者のスレッドでは保持中の
+            // トランザクションに参加して競合を観測できないので、新しいスレッドで実行する必要がある。
             long before = System.nanoTime();
             try (var admissionPool = Executors.newSingleThreadExecutor()) {
                 assertThatThrownBy(() -> admissionPool.submit(() -> transactions.executeWithoutResult(ignored ->
@@ -241,6 +254,8 @@ class ManagedSessionGuardConvoyIT {
             // The lifecycle-authorisation lane fences through the same
             // bounded guards: a held row answers named and fast rather than
             // waiting out the caller's own budget behind it.
+            // ライフサイクル認可の経路も同じ制限時間付きガードを使う。行が保持されていれば呼び出し元の
+            // 待ち時間を使い切らず、短時間で識別可能なエラーを返す。
             long lifecycleBefore = System.nanoTime();
             try (var lifecyclePool = Executors.newSingleThreadExecutor()) {
                 assertThatThrownBy(() -> lifecyclePool.submit(() -> transactions.executeWithoutResult(ignored ->
@@ -264,6 +279,8 @@ class ManagedSessionGuardConvoyIT {
             // A Turn submit no longer admits through the placement row: it
             // orders on its Session row and the storage's fence row instead,
             // so a held tenant guard neither parks nor names it.
+            // ターン送信の受付は現在、配置行でなく自身のセッション行とストレージのフェンス行で順序付ける。
+            // 保持中のテナントガードで待機せず、ガード由来のエラーも返さない。
             long submitBefore = System.nanoTime();
             try (var submitPool = Executors.newSingleThreadExecutor()) {
                 var admitted = submitPool.submit(() -> transactions.execute(ignored -> agents.insertTurnCommand(tenant,
@@ -278,9 +295,11 @@ class ManagedSessionGuardConvoyIT {
         }
 
         // The hold is gone; the same admission now succeeds.
+        // 保持がなくなると同じ受付が成功する。
         transactions.executeWithoutResult(ignored -> store.acquireWriter(tenant, "late", token,
                 new AcquireWriterRequest(workspace, "writer-late", 60_000L)));
         // And the blocked neighbour reports its own blocked state unchanged.
+        // 隣のブロックされた対象は、自身のブロック状態を変えずに報告する。
         assertThat(jdbc.queryForObject("SELECT CONCAT(recovery_status, ':', recovery_detail_code) FROM"
                 + " ma_session_head WHERE tenant_id = ? AND session_id = ? AND head_kind = 'MANAGED_SESSION'",
                 String.class, tenant, "blocked")).isEqualTo("BLOCKED_RESOURCE:a2-witness");
@@ -299,6 +318,11 @@ class ManagedSessionGuardConvoyIT {
      * duplicate parks on the Session row, the commit's first statement, so
      * the wait shows there and not on the tenant guard; the plain replay
      * lookup that follows reads a snapshot taken after that wait.
+     *
+     * 先行コミットを待つ重複要求は、先行側のコミット後にその結果を再現する。
+     * 再試行側のスナップショットを先頭行のロック後に初めて固定しないと、先行トランザクションが見えず
+     * 重複要求に 409 を返してしまう（#13800 R1）。重複側が待つのはコミット最初の文が取るセッション行
+     * で、テナントガードではない。その後の通常の再送検索は待機後のスナップショットを読む。
      */
     @Test
     void duplicateCommitReplaysOnceTheWinnerReleasesItsGuards() throws Exception {
@@ -323,6 +347,9 @@ class ManagedSessionGuardConvoyIT {
         // executed and the head row is locked, but nothing is visible yet.
         // Roll the hold back on any failure path: a leaked transaction here
         // turns removeSchema's DROP DATABASE into an MDL hang.
+        // 先行側は開いたままのトランザクション内で全 SQL 文を実行し、先頭行をロックしているが、
+        // 変更はまだ見えない。失敗時はどの経路でもロールバックする。トランザクションが漏れると
+        // removeSchema の DROP DATABASE がメタデータロック待ちで停止する。
         var winner = manager.getTransaction(new DefaultTransactionDefinition());
         try {
             var first = journalWriter.commit(request);
@@ -475,6 +502,12 @@ class ManagedSessionGuardConvoyIT {
      * original binding. That also shows none takes either guard after its
      * Session root (designs 2026-11-04-managed-publication-tenant-guards and
      * 2026-11-04-managed-publication-placement).
+     *
+     * 通常の公開経路はどちらのテナントガードも取らない。Workspace 共有とセッション分離の両方の元
+     * バインディングで、配置ガードと公開ガードを外から保持しても reserve、生成・配送、finish、
+     * prepareAdmission、commitReceipt が時間内に完了する。セッションのルートを取った後にも両ガードを
+     * 取らないことが分かる（設計 2026-11-04-managed-publication-tenant-guards、
+     * 2026-11-04-managed-publication-placement）。
      */
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
@@ -488,6 +521,8 @@ class ManagedSessionGuardConvoyIT {
 
         // The apply lane orders on its Session root and accepts a bounded
         // tenant quota overshoot, so held guards neither park nor name it.
+        // 適用の経路は自身のセッションルートで順序付け、テナントのクォータを一定量超えることを許容する。
+        // そのためガードが保持されていても待機せず、ガード由来のエラーにもならない。
         var hold = holdBothTenantGuards(jdbc, manager, tenant);
         try {
             completesWhileHeld(() -> {
@@ -795,6 +830,8 @@ class ManagedSessionGuardConvoyIT {
 
         // Hold lifecycle's placement guard: the begin path always locks it
         // before inserting a drain row.
+        // 開始経路はドレイン行を挿入する前に必ず配置ガードを取得するので、ライフサイクル側の配置ガードを
+        // 保持する。
         var lifecycle = manager.getTransaction(new DefaultTransactionDefinition());
         try {
             JdbcWorkspaceLifecycleStore.lockPlacement(jdbc, tenant);
@@ -816,6 +853,8 @@ class ManagedSessionGuardConvoyIT {
                 // Collected only after the rollback: until then the writer is
                 // parked on the placement row the hold owns. A deadlock victim
                 // or a lock-wait timeout surfaces here.
+                // ロールバック後にだけ結果を取得する。それまでは保持側が所有する配置行で書き込み側が待機して
+                // いる。デッドロックの犠牲やロック待ちのタイムアウトはここで判明する。
                 assertThatCode(() -> writer.get(30, TimeUnit.SECONDS)).doesNotThrowAnyException();
                 assertThat(MySqlLockProbe.innodbDeadlocks(jdbc) - deadlocksBefore)
                         .as("no InnoDB deadlock must form between lifecycle placement and writer admission")
@@ -828,6 +867,8 @@ class ManagedSessionGuardConvoyIT {
         }
         // A real lifecycle would commit the drain instead of rolling it
         // back; replay that final state explicitly.
+        // 実際のライフサイクルではドレインをロールバックせずコミットするため、その最終状態を明示的に再現
+        // する。
         transactions.executeWithoutResult(ignored ->
                 jdbc.update("INSERT INTO ma_session_head (tenant_id,"
                                 + " harness_session_id, session_id, head_kind, phase, gmt_create, gmt_modified)"
@@ -866,6 +907,10 @@ class ManagedSessionGuardConvoyIT {
      * it must lock the Session root before that read, or it holds the head
      * while waiting for the root that an ordinary writer holds while
      * waiting for the head (#13800).
+     *
+     * 通常の認可は、先頭行からドレインの受付状態を読む。この読み取りより先にセッションルートをロック
+     * しないと、先頭行を保持してルートを待つ側と、ルートを保持して先頭行を待つ通常の書き込み側が競合
+     * する（#13800）。
      */
     @Test
     void ordinaryAuthorizationLocksTheSessionRootBeforeTheHead() throws Exception {
@@ -948,7 +993,10 @@ class ManagedSessionGuardConvoyIT {
                 .isZero();
     }
 
-    /** Pauses the thread named "paused" right after its first statement that starts with the trigger. */
+    /** Pauses the thread named "paused" right after its first statement that starts with the trigger.
+     * スレッド名が paused の処理を、指定した文字列で始まる最初の SQL 文を実行した直後に一時停止
+     * する。
+     */
     private static final class PauseAfterDataSource extends DelegatingDataSource {
         private final String trigger;
         private final CountDownLatch reached = new CountDownLatch(1);
@@ -1021,6 +1069,8 @@ class ManagedSessionGuardConvoyIT {
 
     // Runs the action on a fresh thread, so it cannot join the holder's
     // transaction, and requires it to finish within the hot-path bound.
+    // 保持側のトランザクションに参加しないよう別スレッドで処理を実行し、高頻度経路の時間上限内に完了
+    // することを確認する。
     private static org.springframework.transaction.TransactionStatus holdBothTenantGuards(JdbcTemplate jdbc,
             DataSourceTransactionManager manager, String tenant) {
         var hold = manager.getTransaction(new DefaultTransactionDefinition());

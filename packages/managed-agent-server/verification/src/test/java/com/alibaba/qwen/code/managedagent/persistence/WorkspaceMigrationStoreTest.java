@@ -259,6 +259,8 @@ class WorkspaceMigrationStoreTest {
         new WorkspaceRecoveryStore(jdbc, manager, guard, null, "capture",
                 captureRequest.toString().getBytes(StandardCharsets.UTF_8));
         // Protocol fixture: no claim of sealed file content; exercise the real verify failure RPC.
+        // プロトコル用のフィクスチャ。封印済みファイルの内容を証明するものではなく、実際の検証失敗の
+        // RPC を通す。
         new WorkspaceOperations(jdbc, "tenant").update(WorkspaceOperations.Kind.WORKSPACE_RECOVERY,
                 request.path("captureOperationId").asText(), WorkspaceOperations.values("state", "SEALED", "manifest_digest", "0".repeat(64), "result_json", "{}"));
         assertThatThrownBy(() -> operation.verify(false)).isInstanceOfSatisfying(
@@ -336,6 +338,7 @@ class WorkspaceMigrationStoreTest {
         finish.putObject("result").put("contentVerified", true).put("activation", false);
         capture.call("finish", finish);
         // Protocol fixture for the success boundary, not file-content verification.
+        // 成功の境界を検証するプロトコル用フィクスチャ。ファイル内容の検証は対象外である。
         Files.writeString(worker, "const fs = require('node:fs');\n"
                 + "const rl = require('node:readline').createInterface({input: process.stdin});\n"
                 + "rl.once('line', line => {\n"
@@ -431,6 +434,9 @@ class WorkspaceMigrationStoreTest {
     // migration idle gate no longer counts title deliveries: even a legacy
     // unfinished RENAME row holds nothing and the move reaches the source
     // check, which this bare Session fails.
+    // 名前変更は同期的に確定し配送行を作らないため、移行時のアイドル判定はタイトル配送を数えなくなっ
+    // た。旧形式の未完了 RENAME 行でも何も保持しない。移動は元データの検査まで進み、この最小構成の
+    // セッションではそこで失敗する。
     @ParameterizedTest
     @ValueSource(strings = {"PENDING", "RUNNING", "RECOVERY_BLOCKED", "COMPLETED", "SUPERSEDED", "FAILED"})
     void aTitleDeliveryNeverHoldsTheMigration(String state) {
@@ -443,6 +449,9 @@ class WorkspaceMigrationStoreTest {
         // The idle gate joins ma_session on is_publication_retention_registered
         // = 1; without registering the root the join is false for every state
         // and the assertion below would hold vacuously.
+        // アイドル判定は is_publication_retention_registered = 1 を条件に ma_session を結合する。
+        // ルートを登録しなければすべての状態で結合条件が偽になり、以下の検査が実際の条件を試さず通って
+        // しまう。
         jdbc.update("UPDATE ma_session SET is_publication_retention_registered = 1"
                 + " WHERE tenant_id = 'tenant' AND session_id = 'session'");
         jdbc.update("INSERT INTO ma_operation (operation_ref, scope_kind, scope_id, operation_kind, operation_id, tenant_id, session_id,"
@@ -456,6 +465,9 @@ class WorkspaceMigrationStoreTest {
     // Turn admission orders on the storage's fence row, not the tenant guard, so
     // the idle check must see a Turn committed after the caller's snapshot was
     // taken but before the migration locked that row.
+    // ターンの受付はテナントガードでなくストレージのフェンス行で順序付ける。そのためアイドル検査は、
+    // 呼び出し元のスナップショット取得後、移行側がこの行をロックする前にコミットしたターンも検出する
+    // 必要がある。
     @Test
     void theIdleCheckSeesATurnCommittedAfterTheTransactionSnapshot() {
         jdbc.update("INSERT INTO ma_session (tenant_id, session_id, agent_id, status, gmt_create, gmt_modified,"
@@ -486,6 +498,8 @@ class WorkspaceMigrationStoreTest {
     // D7-2: a parked task cancel holds no lifecycle hostage, yet its
     // acceptance is unknown and its task may still use this storage, so a
     // migration waits until the reconciler settles it.
+    // D7-2。保留中のタスクキャンセルはライフサイクル操作を妨げないが、受付の成否は不明でタスクがまだ
+    // このストレージを使っている可能性がある。移行は照合処理が確定するまで待つ。
     @Test
     void refusesAStorageWithAParkedTaskCancelUntilItSettles() {
         jdbc.update("INSERT INTO ma_session (tenant_id, session_id, agent_id, status, gmt_create, gmt_modified,"
@@ -505,6 +519,8 @@ class WorkspaceMigrationStoreTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_operation WHERE operation_kind = 'STORAGE_MIGRATION'", Long.class)).isZero();
         // Settled, it no longer holds the move: the migration gets past its
         // idle check to the source check, which this bare Session fails.
+        // 確定後は移動を止めない。移行はアイドル検査を通って元データの検査に届き、この最小構成の
+        // セッションではそこで失敗する。
         jdbc.update("UPDATE ma_operation SET state = 'FAILED', phase = 'FAILED', failure_code = 'task_already_settled'"
                 + " WHERE operation_kind = 'TASK_CANCEL'");
         assertThatThrownBy(() -> store(true)).hasMessageContaining("source_drift")
@@ -562,6 +578,7 @@ class WorkspaceMigrationStoreTest {
                 + " 'storage', '.', 'CHILD_GIT', 'ready', 'workspace', 'Child', 'config', 'policy', 'ACTIVE', 0, 0)", "0".repeat(32), "0".repeat(32));
         assertThatThrownBy(() -> store(true)).hasMessageContaining("migration_work_unsettled");
         // A landed merge still owes its cleanup.
+        // マージが成立しても後片付けはまだ必要である。
         jdbc.update("UPDATE ma_workspace SET child_state = 'applied' WHERE child_workspace_id = ?",
                 "0".repeat(32));
         assertThatThrownBy(() -> store(true)).hasMessageContaining("migration_work_unsettled");

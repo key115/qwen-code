@@ -36,30 +36,33 @@ vi.mock('../utils/debugLogger.js', async (importOriginal) => {
 });
 
 // Mock the MessageBus
+//
+// 日本語
+// MessageBus をモックします。
 const createMockMessageBus = () =>
   ({
     request: vi.fn(),
   }) as unknown as MessageBus;
 
-/** A MessageBus whose `request` resolves with `response`. */
+/** A MessageBus whose `request` resolves with `response`. （request が response を返す MessageBus です。） */
 function busResolving(response: unknown): MessageBus {
   const bus = createMockMessageBus();
   (bus.request as Mock).mockResolvedValue(response);
   return bus;
 }
 
-/** A MessageBus whose hook run succeeds with `output`. */
+/** A MessageBus whose hook run succeeds with `output`. （フックの実行が output を返して成功する MessageBus です。） */
 const busWithOutput = (output: unknown) =>
   busResolving({ success: true, output });
 
-/** A MessageBus whose `request` rejects with `Error(message)`. */
+/** A MessageBus whose `request` rejects with `Error(message)`. （request が Error(message) で拒否する MessageBus です。） */
 function busRejecting(message: string): MessageBus {
   const bus = createMockMessageBus();
   (bus.request as Mock).mockRejectedValue(new Error(message));
   return bus;
 }
 
-/** A runner failure carrying an empty error message. */
+/** A runner failure carrying an empty error message. （エラーメッセージが空の実行処理の失敗です。） */
 const EMPTY_ERROR = { success: false, error: { message: '' } };
 
 describe('toolHookTriggers', () => {
@@ -167,6 +170,9 @@ describe('toolHookTriggers', () => {
       // error.message) used to silently return allow with no telemetry. Now a
       // sentinel hookError lets the span record `success: false` + what went
       // wrong.
+      //
+      // 日本語
+      // #4321 レビュー 7 の SF-H1 の確認です。フック実行処理が success:false を返しても error.message がない場合、以前はテレメトリを記録せず許可を返していました。代替の hookError を設定し、トレース区間で success: false と失敗の内容を記録します。
       expect(result.shouldProceed).toBe(true);
       expect(result.hookError).toMatch(/success: false/);
     });
@@ -176,12 +182,18 @@ describe('toolHookTriggers', () => {
       // to `??` would keep `hookError: ""`, which downstream
       // `r.hookError ? ...` truthiness then silently drops: the same
       // allow-without-telemetry pathology SF-H1 closed.
+      //
+      // 日本語
+      // #4321 レビュー 9 の確認です。|| の動作を検証します。?? に戻すと hookError: "" が残り、後続の r.hookError の真偽判定で取り除かれます。SF-H1 で解消した、テレメトリを記録しない許可が再発します。
       const result = await pre(busResolving(EMPTY_ERROR));
 
       expect(result.shouldProceed).toBe(true);
       expect(result.hookError).toMatch(/success: false/);
       // Specifically NOT empty: an empty string would round-trip through
       // a downstream truthiness check as missing.
+      //
+      // 日本語
+      // 空文字列ではないことを確認します。空文字列は後続の真偽判定で欠損と同じ扱いになります。
       expect(result.hookError).not.toBe('');
     });
 
@@ -441,6 +453,9 @@ describe('toolHookTriggers', () => {
       // #4321 review: hookError surfaces the swallowed transport error so
       // observers (telemetry spans, debug logs) can distinguish a failed
       // hook from a successful "allow" decision.
+      //
+      // 日本語
+      // #4321 のレビューです。hookError が処理済みの通信エラーを表に出し、トレース区間やデバッグログから、失敗したフックと成功した許可の判断を区別できるようにします。
       expect(result).toEqual({
         shouldProceed: true,
         hookError: 'Network error',
@@ -501,12 +516,18 @@ describe('toolHookTriggers', () => {
       const result = await post(busResolving({ success: false }));
 
       // #4321 review-7 SF-H1 — see firePreToolUseHook counterpart.
+      //
+      // 日本語
+      // #4321 レビュー 7 の SF-H1 です。firePreToolUseHook に対応するテストを参照してください。
       expect(result.shouldStop).toBe(false);
       expect(result.hookError).toMatch(/success: false/);
     });
 
     it('synthesizes sentinel hookError when runner returns empty-string error message (#4321)', async () => {
       // #4321 review-9 — see firePreToolUseHook counterpart.
+      //
+      // 日本語
+      // #4321 レビュー 9 の確認です。firePreToolUseHook に対応するテストを参照してください。
       const result = await post(busResolving(EMPTY_ERROR));
 
       expect(result.shouldStop).toBe(false);
@@ -547,6 +568,9 @@ describe('toolHookTriggers', () => {
 
     it('keeps a blocking continue: false as a call stop', async () => {
       // The prompt and function runners write both fields when they block.
+      //
+      // 日本語
+      // プロンプトと関数の実行処理は、遮断するときに両方のフィールドを書きます。
       const result = await post(
         busWithOutput({
           continue: false,
@@ -622,6 +646,9 @@ describe('toolHookTriggers', () => {
       const result = await post(busRejecting('Network error'));
 
       // #4321 review: hookError now surfaced to caller (see PreToolUse parallel test).
+      //
+      // 日本語
+      // #4321 のレビューです。hookError を呼び出し元へ返します。PreToolUse の対応するテストを参照してください。
       expect(result.shouldStop).toBe(false);
       expect(result.hookError).toBeDefined();
     });
@@ -774,11 +801,17 @@ describe('toolHookTriggers', () => {
       const result = await failure(busResolving({ success: false }));
 
       // #4321 review-7 SF-H1 — see firePreToolUseHook counterpart.
+      //
+      // 日本語
+      // #4321 レビュー 7 の SF-H1 です。firePreToolUseHook に対応するテストを参照してください。
       expect(result.hookError).toMatch(/success: false/);
     });
 
     it('synthesizes sentinel hookError when runner returns empty-string error message (#4321)', async () => {
       // #4321 review-9 — see firePreToolUseHook counterpart.
+      //
+      // 日本語
+      // #4321 レビュー 9 の確認です。firePreToolUseHook に対応するテストを参照してください。
       const result = await failure(busResolving(EMPTY_ERROR));
 
       expect(result.hookError).toMatch(/success: false/);
@@ -841,6 +874,9 @@ describe('toolHookTriggers', () => {
       const result = await failure(busRejecting('Network error'));
 
       // #4321 review: hookError now surfaced to caller.
+      //
+      // 日本語
+      // #4321 のレビューです。hookError を呼び出し元へ返します。
       expect(result.hookError).toBeDefined();
       expect(result.additionalContext).toBeUndefined();
     });
@@ -902,6 +938,9 @@ describe('toolHookTriggers', () => {
       // silently dropped every hook-injected reminder, including the
       // path-conditional skill activation `<system-reminder>` and the
       // ConditionalRulesRegistry rule injection. Wrap it into an array.
+      //
+      // 日本語
+      // 退行の検証です。ReadFile は画像や PDF に対して配列ではなく、{ inlineData: {...} } の Part を一つ返します。そのまま返すと、パスを条件とするスキルの <system-reminder> や ConditionalRulesRegistry の規則を含め、フックが挿入するリマインダーがすべて失われました。配列で包みます。
       const originalContent = {
         inlineData: { data: 'base64', mimeType: 'image/png' },
       };
@@ -924,7 +963,7 @@ describe('toolHookTriggers', () => {
     const notify = (bus: MessageBus | undefined, type: NotificationType) =>
       fireNotificationHook(bus, 'Test notification', type);
 
-    /** Fires on an empty-output bus and checks the request it sent. */
+    /** Fires on an empty-output bus and checks the request it sent. （出力が空のバスでフックを実行し、送った要求を確認します。） */
     async function expectNotificationRequest(
       message: string,
       type: NotificationType,
@@ -1038,7 +1077,7 @@ describe('toolHookTriggers', () => {
     const decision = (value: Record<string, unknown>) =>
       busWithOutput({ hookSpecificOutput: { decision: value } });
 
-    /** Fires for `ls` with `suggestions` and checks the request it sent. */
+    /** Fires for `ls` with `suggestions` and checks the request it sent. （suggestions を含めて ls のフックを実行し、送った要求を確認します。） */
     async function expectPermissionRequest(suggestions?: unknown[]) {
       const expected = structuredClone(suggestions);
       const bus = busWithOutput({});

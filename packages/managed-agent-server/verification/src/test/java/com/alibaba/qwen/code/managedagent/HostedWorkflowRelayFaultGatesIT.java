@@ -115,16 +115,46 @@ import static org.awaitility.Awaitility.await;
  * the Turn parks marked, the cold load refuses, and the record settles
  * `recovery_blocked` over `outcome_unknown` with an `unknown` ledger and
  * one honest notification (#14387).
+ *
+ * FG10（#14165）の b～f は、child_run で workflow を起動した後、障害時にリレーが結果を確定する
+ * 過程を検証する。実際の Spring 管理エージェントサーバーと MySQL、組み込み Runtime Broker、
+ * 配布版 Hosted Harness、応答を台本で指定したモデルを使う。コーディネーター所有のチームリーダー
+ * が workflow を呼び、スクリプトは同じプロセス内で agent() を 1 回呼ぶ。
+ * 子結果リレーが子セッションを作成して関連付け、子ターンがスクリプトを実行する。
+ * 結果リビジョンでリーダーの child_run レコードが確定し、通知は task-notification タグ付きの入力
+ * としてリーダーに届き、起床後のターンがそれを読む。FG10a はドライバーが親を保持して子ターンの
+ * ダイジェストを検証するが、ここではレコードの確定まで検証するためコーディネーターが親を所有
+ * する。FG10b は、ディスパッチのリビジョン、子ターンのジャーナルコミット、結果リビジョンに対する
+ * ストアの応答をそれぞれ失わせる。1 回の起動につきワークフローは最大 1 インスタンスで、
+ * 子セッション、スクリプトの実行、agent() のディスパッチ、通知は各 1 回となる。FG10f
+ * は通知のコミット応答を失わせても配送が最大 1 回であることを確かめる。サブエージェントの実行中
+ * に子セッションの公開ストリームと WebShell ストリームを切断しても、両方とも欠落や重複なく再開
+ * する。FG10c は子ターンの完了とリーダー自身のターンの確定を待ち、ストアでリーダーの結果
+ * リビジョンまたは通知の受理を拒否する。ラッチされたリーダーはレコードを進めず、何も届けない。
+ * コールド再起動後に同じ実行から処理を再開し、スクリプトの再実行は起きない。FG10e は agent()
+ * の要求を保留した状態でのキャンセル、その応答を失った場合、確定後のキャンセルを検証する。
+ * キャンセル済みのレコードの配下では実行が残らず、応答を失うと受理済みのキャンセルが再生される。
+ * 確定済みの実行はキャンセルを拒否する。FG10d は接続済みの実行で agent() の要求中、または作業
+ * 完了後に子ターンの確定がストアに届かなかった時点で Harness を SIGKILL し、新たに起動する。
+ * 実行をやり直すことも、観測していない結果で確定することもない。ターンはマーク付きで保留され、
+ * 再起動した Harness は読み込みを拒否する。レコードは outcome_unknown を根拠に recovery_blocked
+ * で確定し、台帳は unknown、リーダーには状態を正しく伝える通知が 1 件届く（#14387）。
  */
 class HostedWorkflowRelayFaultGatesIT {
     private static final String TOKEN = "fg10-fixture";
     private static final String DIGEST = "sha256:" + "c".repeat(64);
     /** What the workflow runtime tells every subagent it spawns; the one
+     *
+     * ワークフローランタイムが起動したすべてのサブエージェントに渡す指示。これを含む唯一の要求は
+     * agent() のディスパッチである。
      * request that carries it is an `agent()` dispatch. */
     private static final String SUBAGENT_PROMPT =
             "subagent spawned by a workflow";
     private static final String SUB_ANSWER = "FG10_SUB_ANSWER";
     /** An SSE comment: the client's parser skips it, but a write that
+     *
+     * SSE のコメントはクライアントのパーサーが読み飛ばすが、クライアントが中断した接続に書き込むと
+     * 失敗する。
      * meets a connection its client aborted fails. */
     private static final byte[] KEEPALIVE = ": fg10 hold\n\n"
             .getBytes(StandardCharsets.UTF_8);
@@ -133,13 +163,19 @@ class HostedWorkflowRelayFaultGatesIT {
             + "const answer = await agent(\"FG10_SUB_PROMPT\");\n"
             + "return \"FG10_RESULT \" + answer;";
     private static final String RESULT = "FG10_RESULT " + SUB_ANSWER;
-    /** The command id the store proxy logs beside a commit's operation. */
+    /** The command id the store proxy logs beside a commit's operation. （ストアプロキシがコミットの操作名とともに記録するコマンド ID。） */
     private static final Pattern COMMAND = Pattern.compile(" cmd=(\\S+) ");
     /** The store client's bounded uncertain-error retry of one commit:
      * `ManagedSessionStoreHttpClient.appendTransaction`'s commit loop
      * (`packages/core/src/managed-runtime/http-managed-session-store.ts`)
      * rethrows once `const exhausted = attempt >= 2`, the third attempt,
      * for every operation but `renewActivation`, which alone may retry
+     *
+     * ストアクライアントが結果不明のエラーに対して 1 件のコミットを再試行する上限。
+     * packages/core/src/managed-runtime/http-managed-session-store.ts の
+     * ManagedSessionStoreHttpClient.appendTransaction は、3 回目に attempt が 2 以上となり
+     * exhausted が真になると例外を再送出する。例外となる操作は renewActivation だけで、リースの有効
+     * 期間中はこの上限を超えて再試行できる。
      * past the cap while its lease lasts. */
     private static final int STORE_ATTEMPTS = 3;
 
@@ -261,6 +297,7 @@ class HostedWorkflowRelayFaultGatesIT {
     }
 
     // ---------------------------------------------------------- letters
+    // 個別の検証ケース
 
     private void runLetter(String letter, List<String> caseNames)
             throws Exception {
@@ -304,11 +341,16 @@ class HostedWorkflowRelayFaultGatesIT {
     }
 
     // --------------------------------------------------- case: FG10b-1
+    // 検証ケース FG10b-1
 
     /** The relay's dispatch revision lands but its reply is held past
      * the relay's request timeout, so the relay re-drives the step under a
      * fresh operation while the first is still in flight: both resolve
      * through the same revision, the child Session is created once and
+     *
+     * リレーのディスパッチリビジョンを記録し、その応答をリレーの要求タイムアウト後まで保留する。
+     * 最初の要求が処理中のまま、リレーは新たな操作で同じ段階をやり直す。両方が同じリビジョンに解決さ
+     * れ、子セッションの作成もスクリプトの実行も 1 回だけとなる。
      * the script runs once. */
     private void dispatchReply() throws Exception {
         storeProxy.arm(HostedSessionRelayForwardingProxy.Rule.hold(
@@ -320,9 +362,13 @@ class HostedWorkflowRelayFaultGatesIT {
     }
 
     // --------------------------------------------------- case: FG10b-2
+    // 検証ケース FG10b-2
 
     /** The child Turn's own journal commit lands and its reply is lost:
      * the retry replays it, so the child Turn completes once and the
+     *
+     * 子ターン自身のジャーナルコミットは成立するが応答を失う。再試行はそのコミットを再生し、
+     * 子ターンは 1 回だけ完了する。リーダーに通知されるのはスクリプトが返した答えである。
      * script's answer is the one the lead is notified with. */
     private void childMessageReply() throws Exception {
         AtomicReference<String> lead = new AtomicReference<>();
@@ -347,9 +393,13 @@ class HostedWorkflowRelayFaultGatesIT {
     }
 
     // --------------------------------------------------- case: FG10b-3
+    // 検証ケース FG10b-3
 
     /** The result revision lands but its reply is held past the relay's
      * request timeout, so the relay re-drives `commit_result`: the record
+     *
+     * 結果リビジョンを記録し、その応答をリレーの要求タイムアウト後まで保留する。リレーが
+     * commit_result をやり直しても、レコードの確定とリーダーへの通知は各 1 回だけとなる。
      * settles once and the lead is notified once. */
     private void resultReply() throws Exception {
         storeProxy.arm(HostedSessionRelayForwardingProxy.Rule.hold(
@@ -361,13 +411,19 @@ class HostedWorkflowRelayFaultGatesIT {
     }
 
     // --------------------------------------------------- case: FG10f-1
+    // 検証ケース FG10f-1
 
     /** The commit that lands the notification input is held past the
      * relay's request timeout, so the relay re-drives the acceptance: the
+     *
+     * 通知入力を登録するコミットをリレーの要求タイムアウト後まで保留すると、リレーは受理処理を
+     * やり直す。リーダーに残る通知は 1 件で、1 回の起床ラウンドで読み取る。
      * lead holds one notification and reads it in one wake round. */
     private void notificationReply() throws Exception {
         // The first acceptance commit is the notification's; the second,
         // after the wake Turn read it, is its consumption.
+        // 最初の受理コミットは通知そのものを記録する。起床したターンが通知を読んだ後、2 番目のコミットで
+        // 消費を記録する。
         storeProxy.arm(HostedSessionRelayForwardingProxy.Rule.hold(
                 matchCommit("acceptChildResult"), "notification-hold", 1));
         String lead = launch("notification");
@@ -377,6 +433,7 @@ class HostedWorkflowRelayFaultGatesIT {
     }
 
     // --------------------------------------------------- case: FG10f-2
+    // 検証ケース FG10f-2
 
     /**
      * The workflow child's public and WebShell streams are cut while its
@@ -384,6 +441,11 @@ class HostedWorkflowRelayFaultGatesIT {
      * output and its terminal all commit while both clients are gone.
      * Each resumes from its own cursor only after JDBC proves events
      * beyond it, and each client's whole view must be the ledger exactly.
+     *
+     * ワークフローの子が agent() 要求を保留している間に公開ストリームと WebShell ストリームを切断
+     * する。両方のクライアントが不在の間に、サブエージェントの回答、ターンの出力、終端イベントが
+     * すべてコミットされる。各クライアントは自身のカーソルより後のイベントを JDBC で確認してから、
+     * そのカーソルを使って再開する。それぞれが観測した全内容は台帳と正確に一致する必要がある。
      */
     private void childStreamResume() throws Exception {
         CountDownLatch hold = new CountDownLatch(1);
@@ -426,6 +488,7 @@ class HostedWorkflowRelayFaultGatesIT {
     }
 
     // ------------------------------------------------ cases: FG10c-1, -2
+    // 検証ケース FG10c-1、FG10c-2
 
     /**
      * One relay write on the lead is refused after the child Turn
@@ -438,6 +501,14 @@ class HostedWorkflowRelayFaultGatesIT {
      * The refused commit stays unsettled rather than latching (#14570):
      * each settle that finds the revision absent retries it, so the fire
      * count is a multiple of the bounded retry, not exactly one batch.
+     *
+     * 子ターン完了後、リーダーに対するリレーの書き込みを 1 種類拒否する。対象は結果リビジョン
+     * （result-revision-refused）または通知を登録する受理（notification-refused）である。
+     * リーダー自身のターンが確定するまでサブエージェントを待たせるので、リーダーはアイドル時に拒否を
+     * 受ける。ターンが開いたままなら再起動をまたいで古い所有者がワークスペースを保持してしまう。
+     * 拒否は子の実行後に起き、実行中の障害は FG10d が扱う。拒否されたコミットはラッチせず未確定の
+     * まま残る（#14570）。確定処理はリビジョンがなければその都度再試行するので、拒否回数は上限付き再
+     * 試行 1 組の整数倍となる。
      */
     private void refusedAfterChild(String name, String event,
             String condition) throws Exception {
@@ -461,6 +532,7 @@ class HostedWorkflowRelayFaultGatesIT {
                 .as("the child's run completed before the refusal")
                 .isEqualTo("COMPLETED");
         // Unsettled, not advanced: nothing delivered, nothing woken.
+        // 未確定のまま進行していないことを確認する。配送も起床も起きていない。
         JsonNode record = childRun(lead);
         if ("result-revision-refused".equals(name)) {
             assertThat(childRunRevision(lead)).isEqualTo(3L);
@@ -484,6 +556,7 @@ class HostedWorkflowRelayFaultGatesIT {
     }
 
     // ------------------------------------------------ cases: FG10d-1, -2
+    // 検証ケース FG10d-1、FG10d-2
 
     /**
      * The packaged Harness is SIGKILLed under an attached workflow run —
@@ -497,6 +570,14 @@ class HostedWorkflowRelayFaultGatesIT {
      * child's load, and the relay settles the record `recovery_blocked`
      * over `outcome_unknown`, classifies its ledger `unknown` and tells
      * the lead once, honestly.
+     *
+     * ワークフロー実行が接続済みの状態で配布版 Harness を SIGKILL し、コールド起動する。
+     * 停止時点はモデルが agent() の要求を処理している間、または afterWork の場合は作業が済んで子
+     * ターンの確定要求がストアに届かず失われた時点である。プロセス内の作業はその世代とともに消え、
+     * 何が起きたかを示す証拠も残らない。復旧時にスクリプトを再実行したり、結果を観測したかのように
+     * ターンを確定したりしてはならない（#14387）。ターンはマーク付きで未確定のまま保留され、
+     * 再起動した Harness は子の読み込みを拒否する。リレーは outcome_unknown を根拠にレコードを
+     * recovery_blocked で確定し、台帳を unknown に分類して、この状態をリーダーに 1 回通知する。
      */
     private void killMidWorkflow(boolean afterWork) throws Exception {
         CountDownLatch hold = new CountDownLatch(1);
@@ -553,11 +634,15 @@ class HostedWorkflowRelayFaultGatesIT {
         awaitRecoveryBlocked(lead, child, turn);
         // Give a re-drive, a stray settlement or a second notification the
         // chance to land before proving none did.
+        // 処理のやり直し、意図しない確定、2 件目の通知があれば反映されるだけの時間を置いてから、
+        // いずれもないことを確認する。
         waiting().pollDelay(Duration.ofSeconds(5))
                 .atMost(Duration.ofSeconds(10)).until(() -> true);
         assertNoModelFailure();
         // Never re-executed: the script's one `agent()` dispatch, and the
         // child journal holds no more answers than the killed run left.
+        // 再実行がないことは、スクリプトの agent() ディスパッチが 1 回で、子のジャーナルに強制終了時点
+        // より多くの回答がないことから確認する。
         assertThat(subagentCalls.get()).as("agent() dispatches").isEqualTo(1);
         assertThat(childMessagesMentioning(child, SUB_ANSWER))
                 .isEqualTo(afterWork ? 1 : 0);
@@ -584,6 +669,8 @@ class HostedWorkflowRelayFaultGatesIT {
         }
         // The cold load closes the child journal's Turn as interrupted
         // before refusing; nothing ever records it completed.
+        // コールド起動後の読み込みは拒否する前に、子のジャーナル内のターンを中断として閉じる。
+        // 完了したという記録は残らない。
         assertThat(jdbc.queryForList("SELECT CAST(inline_bytes AS CHAR) FROM"
                 + " ma_resource WHERE tenant_id = ? AND session_id = ? AND"
                 + " kind = 'managed-turn-result'", String.class, tenant, child))
@@ -619,6 +706,8 @@ class HostedWorkflowRelayFaultGatesIT {
     }
 
     /** The coordinator parked the killed Turn and the relay settled its
+     *
+     * コーディネーターは強制終了されたターンを保留し、リレーはそのマークを根拠にレコードを確定した。
      * record from the mark. */
     private void awaitRecoveryBlocked(String lead, String child,
             String turn) {
@@ -637,7 +726,7 @@ class HostedWorkflowRelayFaultGatesIT {
                 });
     }
 
-    /** A POST of the child Turn's settlement commit. */
+    /** A POST of the child Turn's settlement commit. （子ターンの確定コミットを送る POST。） */
     private static HostedSessionRelayForwardingProxy.Matcher matchSettleTurn(
             String child) {
         return (method, path, body) -> "POST".equals(method)
@@ -651,9 +740,13 @@ class HostedWorkflowRelayFaultGatesIT {
     }
 
     // ------------------------------------------------ cases: FG10e-1, -2
+    // 検証ケース FG10e-1、FG10e-2
 
     /** The workflow task is cancelled while its `agent()` request is held;
      * with {@code replyLost} the cancel's reply is dropped after it
+     *
+     * agent() 要求が保留されている間にワークフロータスクをキャンセルする。replyLost の場合は、
+     * キャンセルをコミットした後に応答を失い、クライアントが同じキャンセルを再送する。
      * committed and the client re-issues the same cancel. */
     private void cancelInFlight(boolean replyLost) throws Exception {
         CountDownLatch hold = new CountDownLatch(1);
@@ -698,6 +791,9 @@ class HostedWorkflowRelayFaultGatesIT {
             // sandbox's abort race settles the run with its dispatch still
             // in flight. Only the request failing while still held proves
             // the stop reached the subagent itself.
+            // 実行がキャンセル済みで確定しても、それだけではサブエージェントの停止を示さない。
+            // サンドボックスでは中断との競合により、ディスパッチ中に実行が確定する。保留中の要求そのものが
+            // 失敗して初めて、中断がサブエージェントまで届いたと分かる。
             assertThat(subagentAborted.await(60, TimeUnit.SECONDS))
                     .as("the cancel aborted the held subagent request")
                     .isTrue();
@@ -707,11 +803,13 @@ class HostedWorkflowRelayFaultGatesIT {
         }
         // Give a re-dispatch or a stray answer the chance to land before
         // proving neither did.
+        // 再ディスパッチや遅れて届いた回答を観測できる時間を置いてから、どちらもないことを確認する。
         waiting().pollDelay(Duration.ofSeconds(3))
                 .atMost(Duration.ofSeconds(10)).until(() -> true);
         assertNoModelFailure();
         assertThat(operations(lead, "TASK_CANCEL")).isEqualTo(1);
         // A task cancel keeps its idempotency key on its admission row.
+        // タスクのキャンセルに使った冪等性キーは、その受付行に保持される。
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_operation"
                 + " WHERE tenant_id = ? AND operation_kind = 'TASK_CANCEL'"
                 + " AND idempotency_key = ?", Integer.class, tenant, key))
@@ -736,8 +834,12 @@ class HostedWorkflowRelayFaultGatesIT {
     }
 
     // --------------------------------------------------- case: FG10e-3
+    // 検証ケース FG10e-3
 
     /** A cancel of a workflow task whose run completed and was consumed
+     *
+     * ワークフローの実行が完了し、その結果が消費された後のタスクキャンセルは拒否され、状態は変化
+     * しない。
      * is refused and changes nothing. */
     private void cancelAfterSettlement() throws Exception {
         String lead = launch("cancelsettled");
@@ -754,8 +856,12 @@ class HostedWorkflowRelayFaultGatesIT {
     }
 
     // --------------------------------------------------- choreography
+    // テストの実行順序
 
     /** A fresh tenant and team lead whose first model round calls
+     *
+     * 新しいテナントとチームリーダーを用意する。リーダーは最初のモデルラウンドで SCRIPT を使って
+     * workflow を呼ぶ。
      * `workflow` with {@link #SCRIPT}. */
     private String launch(String caseKey) throws Exception {
         int slot = caseSlot.getAndIncrement();
@@ -774,6 +880,13 @@ class HostedWorkflowRelayFaultGatesIT {
      * began (FG9's `partialTimeout` baseline). While the call is held the
      * relay's one scan thread is blocked in it, so nothing else of this
      * row can spend that attempt.
+     *
+     * 保留したコミットはすでに上流で成立している。保留を解除する前にリレー側の呼び出しがタイムアウト
+     * し、リレーは処理を延期して作成行の試行回数を 1 回増やす。回数は作成処理全体の累計で、
+     * まだ見えない関連付けに対する bind など、以前の段階ですでに延期された可能性がある。そのため、
+     * この保留を始めたときに読んだ回数から 1 増えたことを確認する（FG9 の partialTimeout の基準）。
+     * 保留中はリレーの唯一の走査スレッドがこの呼び出しで待つため、この行の別の処理が試行回数を増やす
+     * ことはない。
      */
     private void holdPastRelayTimeout(String lead, String rule) {
         waiting().atMost(Duration.ofSeconds(90))
@@ -793,7 +906,7 @@ class HostedWorkflowRelayFaultGatesIT {
         assertThat(countOps(storeProxy, "holding " + rule)).isEqualTo(1);
     }
 
-    /** The attempts the relay spent on the lead's child creation. */
+    /** The attempts the relay spent on the lead's child creation. （リーダーの子を作成する際にリレーが費やした試行回数。） */
     private int creationAttempts(String lead) {
         Integer attempts = jdbc.queryForObject(
                 "SELECT MAX(attempt_count) FROM ma_operation WHERE"
@@ -805,6 +918,9 @@ class HostedWorkflowRelayFaultGatesIT {
 
     /** Wait for the lead's consuming revision and the relay ledger's
      * matching terminal state. Classification can precede consumption;
+     *
+     * リーダーが結果を消費したリビジョンと、それに対応するリレー台帳の終端状態を待つ。
+     * 消費より先に分類されることがあるが、消費リビジョンのコミットで台帳への反映も修正される。
      * the consuming revision corrects that mirror in its own commit. */
     private void awaitConsumed(String lead) {
         waiting().atMost(Duration.ofSeconds(150))
@@ -821,7 +937,7 @@ class HostedWorkflowRelayFaultGatesIT {
                 });
     }
 
-    /** The relay ledger's result-delivery rows of the case tenant. */
+    /** The relay ledger's result-delivery rows of the case tenant. （このケースのテナントに対応するリレー台帳の結果配送行。） */
     private List<String> childResultRows() {
         return jdbc.queryForList(
                 "SELECT CONCAT(transport_state, '/', reception_state, '/',"
@@ -838,6 +954,12 @@ class HostedWorkflowRelayFaultGatesIT {
      * replays the same command, never a new one), one result-delivery
      * row, one notification input carrying the script's return, and one
      * wake round that read it.
+     *
+     * 起動 1 回あたりのワークフローは最大 1 インスタンス、通知は 1 件である。子セッション、
+     * 作成操作、agent() ディスパッチは各 1 件で、workflow としてレコードが settled／completed／
+     * consumed まで 1 回だけ進む。各リビジョンのコミットも 1 回で、応答を失えば同じコマンドを再生
+     * する。結果配送行とスクリプトの戻り値を含む通知入力は各 1 件、通知を読む起床ラウンドも 1
+     * 回である。
      */
     private void assertOneWorkflowInstance(String lead) {
         String child = onlyChildSession(lead);
@@ -865,7 +987,7 @@ class HostedWorkflowRelayFaultGatesIT {
                 .isEqualTo("COMPLETED");
     }
 
-    /** The lead's one `child_run` record body, as committed now. */
+    /** The lead's one `child_run` record body, as committed now. （現在コミット済みの、リーダーの唯一の child_run レコード本体。） */
     private JsonNode childRun(String lead) {
         List<String> bodies = jdbc.queryForList(
                 "SELECT CAST(res.inline_bytes AS CHAR) FROM"
@@ -887,6 +1009,9 @@ class HostedWorkflowRelayFaultGatesIT {
 
     /** The relay's `child_run` revision commands the store accepted on
      * the lead, in order — a held reply's commit landed too; a replayed
+     *
+     * ストアがリーダーに対して受理したリレーの child_run リビジョンコマンドを順番に返す。
+     * 応答を保留してもコミットは成立しており、再生時も同じコマンドを指す。
      * commit names the same command. */
     private List<String> childRunCommands(String lead) {
         List<String> commands = new ArrayList<>();
@@ -908,7 +1033,7 @@ class HostedWorkflowRelayFaultGatesIT {
         return commands;
     }
 
-    /** The one Session the relay created for the lead's workflow. */
+    /** The one Session the relay created for the lead's workflow. （リーダーのワークフローのためにリレーが作成した唯一のセッション。） */
     private String onlyChildSession(String lead) {
         AtomicReference<String> child = new AtomicReference<>();
         waiting().atMost(Duration.ofSeconds(60))
@@ -930,7 +1055,7 @@ class HostedWorkflowRelayFaultGatesIT {
                 Integer.class, tenant, session, kind);
     }
 
-    /** The notification inputs committed on the lead. */
+    /** The notification inputs committed on the lead. （リーダー側にコミット済みの通知入力。） */
     private List<String> notifications(String lead) {
         return jdbc.queryForList("SELECT CAST(inline_bytes AS CHAR) FROM"
                 + " ma_resource WHERE tenant_id = ? AND session_id = ? AND"
@@ -952,7 +1077,9 @@ class HostedWorkflowRelayFaultGatesIT {
                 String.class, tenant, session, turn);
     }
 
-    /** A POST commit of the lead's `child_run` record at `revision`. */
+    /** A POST commit of the lead's `child_run` record at `revision`.
+     * リーダーの child_run レコードの指定リビジョン revision をコミットする POST。
+     */
     private static HostedSessionRelayForwardingProxy.Matcher
             matchChildRunCommit(long revision) {
         return (method, path, body) -> "POST".equals(method)
@@ -962,7 +1089,7 @@ class HostedWorkflowRelayFaultGatesIT {
                         + revision + "\".*");
     }
 
-    /** A POST commit naming `operation`. */
+    /** A POST commit naming `operation`. （指定した操作 operation を持つ POST コミット。） */
     private static HostedSessionRelayForwardingProxy.Matcher matchCommit(
             String operation) {
         return (method, path, body) -> "POST".equals(method)
@@ -979,6 +1106,7 @@ class HostedWorkflowRelayFaultGatesIT {
     }
 
     // ---------------------------------------- refusals, restarts, cancels
+    // 拒否、再起動、キャンセル
 
     /**
      * FG10c's fault source, the FG9b shape: a test-only trigger on the
@@ -988,6 +1116,13 @@ class HostedWorkflowRelayFaultGatesIT {
      * retry). Each fire also lands in the MyISAM fg10c_fire table, which
      * survives the signalled rollback: Spring flattens the SQLException
      * into a 500, so the fire count is the attribution.
+     *
+     * FG10c の障害源は FG9b と同じ方式である。ジャーナルのレコードテーブルにテスト専用トリガーを
+     * 設け、このケースのテナント、リーダー、特定の形のレコードに限定して、解除するまで該当する
+     * 書き込みを毎回拒否する。1 回だけではストアクライアント自身の上限付き再試行で回復する。
+     * 発火のたびに MyISAM の fg10c_fire にも記録し、通知されたロールバック後もその記録が残る。
+     * Spring は SQLException を一律に 500 に変換するため、発火回数からこの障害による拒否だと判定
+     * する。
      */
     private void refuse(String name, String event, String condition) {
         jdbc.execute("CREATE TABLE IF NOT EXISTS fg10c_fire (case_name"
@@ -1019,6 +1154,10 @@ class HostedWorkflowRelayFaultGatesIT {
     /** Every attempt of the store client's bounded retry met the
      * refusal; past it the lead keeps the append unsettled and sends no
      * more until the refusal drops (#14570). A settle that fires before
+     *
+     * ストアクライアントの上限付き再試行はすべて拒否される。その後、リーダーは追記を未確定のまま保持
+     * し、拒否が解除されるまで追加送信を止める（#14570）。解除前に確定処理が起きると同じコミットを再
+     * 試行するため、正確に決まるのは回数の下限だけである。
      * the drop retries the same commit, so only the lower bound is exact. */
     private void awaitRefusals(String name) {
         waiting().atMost(Duration.ofSeconds(90))
@@ -1030,6 +1169,10 @@ class HostedWorkflowRelayFaultGatesIT {
 
     /** The lead's own Turn has settled: a Turn still open when its
      * Session latches keeps the workspace its dead owner held, and the
+     *
+     * リーダー自身のターンが確定済みであること。セッションがラッチされた時点でターンが開いたままだ
+     * と、停止した所有者が持っていたワークスペースを保持し、コールド起動後のリーダーは同じ処理を
+     * 繰り返して実行に移れない。
      * cold lead then churns instead of executing anything. */
     private void awaitLeadSettled(String lead) {
         waiting().atMost(Duration.ofSeconds(60))
@@ -1052,6 +1195,10 @@ class HostedWorkflowRelayFaultGatesIT {
 
     /** SIGKILLs the packaged Harness (POSIX) and starts a cold one — a new
      * HOME and QWEN_HOME — on the same port; returns once a new writer
+     *
+     * 配布版 Harness に SIGKILL を送って停止し（POSIX）、同じポートで新しい HOME と QWEN_HOME
+     * を使ってコールド起動する。session を新しい書き込み世代が保持し、引き継ぎを確認できた時点で
+     * 戻る。
      * generation holds `session`, the takeover's witness. */
     private void restartHarness(String session) throws Exception {
         long generation = writerGeneration(session);
@@ -1065,7 +1212,9 @@ class HostedWorkflowRelayFaultGatesIT {
                                 .isGreaterThan(generation));
     }
 
-    /** SIGKILLs the packaged Harness and its descendants (POSIX). */
+    /** SIGKILLs the packaged Harness and its descendants (POSIX).
+     * 配布版 Harness とその子孫プロセスを SIGKILL で停止する（POSIX）。
+     */
     private void killHarness() throws InterruptedException {
         harness.descendants().forEach(ProcessHandle::destroyForcibly);
         harness.destroyForcibly();
@@ -1073,7 +1222,7 @@ class HostedWorkflowRelayFaultGatesIT {
                 .as("the killed Harness exited").isTrue();
     }
 
-    /** The public task id of the lead's workflow run. */
+    /** The public task id of the lead's workflow run. （リーダーのワークフロー実行に対応する公開タスク ID。） */
     private String taskIdOf(String lead) {
         String runId = jdbc.queryForObject("SELECT CAST(record_id AS CHAR)"
                 + " FROM ma_session_record WHERE tenant_id = ? AND"
@@ -1090,6 +1239,8 @@ class HostedWorkflowRelayFaultGatesIT {
     }
 
     /** The cancel reached the run: its child Turn ended and the record
+     *
+     * キャンセルが実行先に届き、子ターンが終了してレコードがキャンセル済みで確定したことを確認する。
      * settled cancelled. */
     private void awaitCancelled(String lead, String child) {
         waiting().atMost(Duration.ofSeconds(90))
@@ -1102,7 +1253,7 @@ class HostedWorkflowRelayFaultGatesIT {
                 });
     }
 
-    /** The child Session's journal messages carrying `text`. */
+    /** The child Session's journal messages carrying `text`. （子セッションのジャーナルで、指定の text を含むメッセージ。） */
     private long childMessagesMentioning(String child, String text) {
         return jdbc.queryForList("SELECT CAST(inline_bytes AS CHAR) FROM"
                 + " ma_resource WHERE tenant_id = ? AND session_id = ? AND"
@@ -1111,12 +1262,13 @@ class HostedWorkflowRelayFaultGatesIT {
     }
 
     // ---------------------------------------------------------- streams
+    // イベントストリーム
 
     private static String eventsPath(String session) {
         return "/v1/agents/sessions/" + session + "/events";
     }
 
-    /** The Session stream's committed public events, in sequence. */
+    /** The Session stream's committed public events, in sequence. （セッションのストリームにコミットされた公開イベントをシーケンス順に返す。） */
     private List<Map<String, Object>> ledger(String session) {
         return jdbc.queryForList(
                 "SELECT schema_version, projection_version, sequence_id,"
@@ -1134,6 +1286,9 @@ class HostedWorkflowRelayFaultGatesIT {
 
     /** One ledger row exactly as the surface serves it (snake_case and
      * seconds publicly, camelCase and milliseconds on the WebShell, nulls
+     *
+     * 各インターフェースが配信する形式に合わせた台帳の 1 行。公開側はスネークケースと秒、WebShell
+     * はキャメルケースとミリ秒を使い、どちらも null は省略する。
      * omitted). */
     private JsonNode served(Map<String, Object> row, String surface)
             throws IOException {
@@ -1175,7 +1330,9 @@ class HostedWorkflowRelayFaultGatesIT {
                                 .isEqualTo(1));
     }
 
-    /** The turn of every terminal frame; a turn named twice fails. */
+    /** The turn of every terminal frame; a turn named twice fails.
+     * それぞれの終端フレームが指すターンを返す。同じターンが 2 回現れたら失敗とする。
+     */
     private static List<String> terminalTurns(List<JsonNode> frames) {
         List<String> turns = new ArrayList<>();
         for (JsonNode frame : frames) {
@@ -1195,6 +1352,10 @@ class HostedWorkflowRelayFaultGatesIT {
      * One client of a Session's public or WebShell event stream. It owns
      * its HttpClient, so {@link #abort} cuts the connection mid-stream the
      * way a lost client does; {@link #frames} is everything it read.
+     *
+     * セッションの公開イベントストリームまたは WebShell イベントストリームに接続するクライアント。
+     * 専用の HttpClient を所有しているため、abort はクライアントを失った場合と同様にストリームの途中
+     * で接続を切る。frames には読み取ったすべてのフレームが入る。
      */
     private final class Observer {
         private final List<JsonNode> frames = new CopyOnWriteArrayList<>();
@@ -1281,7 +1442,7 @@ class HostedWorkflowRelayFaultGatesIT {
                             .asLong();
         }
 
-        /** Every event the ledger holds now has reached this client. */
+        /** Every event the ledger holds now has reached this client. （現時点で台帳にあるすべてのイベントがこのクライアントに届いたことを確認する。） */
         void awaitCaughtUp(String session) {
             waiting().atMost(Duration.ofSeconds(60))
                     .pollInterval(Duration.ofMillis(250)).untilAsserted(() -> {
@@ -1302,6 +1463,10 @@ class HostedWorkflowRelayFaultGatesIT {
          * This resumed client's frames after the cut one's, once it read
          * the ledger's tail: one contiguous sequence from 1 with no gap
          * and no duplicate, each frame exactly its committed row.
+         *
+         * 再接続したクライアントが台帳の末尾まで読んだら、切断前のフレームの後に再開後のフレームを
+         * つなぐ。全体が 1 から始まり、欠落も重複もなく連続し、各フレームがコミット済みの行と完全に一致
+         * することを確かめる。
          */
         List<JsonNode> continueFrom(Observer cut, String session)
                 throws Exception {
@@ -1332,6 +1497,7 @@ class HostedWorkflowRelayFaultGatesIT {
     }
 
     // ------------------------------------------------------- witnesses
+    // 結果の観測
 
     private long countOps(HostedSessionRelayForwardingProxy proxy,
             String... needles) {
@@ -1367,6 +1533,7 @@ class HostedWorkflowRelayFaultGatesIT {
     }
 
     // ------------------------------------------------------------- stack
+    // テストを構成するサービス
 
     private void boot(String letter, int caseCount) throws Exception {
         Path cli = Path.of(System.getProperty("qwen.cli.entry",
@@ -1390,6 +1557,8 @@ class HostedWorkflowRelayFaultGatesIT {
         }
         // Spring binds an ephemeral port read back after boot; the Harness
         // port is picked ahead because Spring's connector is configured with it.
+        // Spring は起動時に空きポートを確保し、起動後に番号を取得する。Harness のポートは Spring
+        // のコネクター設定に必要なので事前に選ぶ。
         harnessPort = reservePort();
         model = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         modelThreads = Executors.newCachedThreadPool();
@@ -1411,6 +1580,7 @@ class HostedWorkflowRelayFaultGatesIT {
         storeProxy = HostedSessionRelayForwardingProxy.start("store",
                 casesRoot.resolve("store-proxy.log"));
         // FG10e's lost cancel reply: only the client's own request passes it.
+        // FG10e のキャンセル応答喪失を扱う経路。ここを通るのはクライアント自身の要求だけである。
         publicProxy = HostedSessionRelayForwardingProxy.start("public",
                 casesRoot.resolve("public-proxy.log"));
         startSpring(cli, node, caseCount, letter);
@@ -1498,6 +1668,8 @@ class HostedWorkflowRelayFaultGatesIT {
         if ("fg10b".equals(letter) || "fg10f".equals(letter)) {
             // A held reply outlives the relay's call only below this bound,
             // so the relay re-drives the step while the first is in flight.
+            // この上限より短ければ、リレーの呼び出しがタイムアウトした後も応答の保留が続く。
+            // リレーは最初の呼び出しの処理中に同じ段階を再実行する。
             arguments.add(
                     "--qwen.managed-agent.harness.request-timeout=3s");
         }
@@ -1505,6 +1677,9 @@ class HostedWorkflowRelayFaultGatesIT {
             // A stream the gate cut stays open server-side until its next
             // write fails, holding Spring's graceful shutdown for its whole
             // 30 s window; a short heartbeat is that write.
+            // ゲートが切断したストリームは、次の書き込みが失敗するまでサーバー側で開いたままとなり、
+            // Spring の正常終了を猶予期間の 30 秒いっぱい待たせる。短い間隔でハートビートを書き込むと、
+            // その失敗を検出できる。
             arguments.add(
                     "--qwen.managed-agent.events.heartbeat-interval=2s");
         }
@@ -1665,6 +1840,7 @@ class HostedWorkflowRelayFaultGatesIT {
     }
 
     // ------------------------------------------------------- the model
+    // テスト用モデル
 
     /**
      * Three requests: an `agent()` dispatch (its system prompt names the
@@ -1672,6 +1848,11 @@ class HostedWorkflowRelayFaultGatesIT {
      * the case's hold; the lead's wake round (its history carries the
      * notification), closed with text; and the lead's launch round, which
      * calls `workflow` once and then closes.
+     *
+     * 要求は 3 種類ある。agent() のディスパッチはシステムプロンプトに起動元のワークフロー名を含み、
+     * SUB_ANSWER を返すかケースの設定に従って保留する。リーダーの起床時のラウンドには履歴に通知が
+     * あり、テキストを返して閉じる。リーダーの起動時のラウンドは workflow を 1 回呼び出してから
+     * 閉じる。
      */
     private void modelReply(HttpExchange exchange) throws IOException {
         try {
@@ -1707,6 +1888,7 @@ class HostedWorkflowRelayFaultGatesIT {
                 reply(exchange, List.of(), null);
             } catch (Exception ignored) {
                 // the exchange may already be gone
+                // この時点ですでに HTTP のやり取りが終了していることもある。
             }
         } finally {
             exchange.close();
@@ -1729,6 +1911,11 @@ class HostedWorkflowRelayFaultGatesIT {
      * aborts fails the next write while the hold is still closed. That
      * failure is {@link #subagentAborted}, the witness that a stop reached
      * the subagent's own request, not only the run awaiting it.
+     *
+     * ライブストリーム上でサブエージェントの要求を開いたまま保つ。ヘッダーを直ちに送り、250
+     * ミリ秒ごとに SSE コメントを書き込むため、クライアントが中断した要求は保留中の次の書き込みで
+     * 失敗する。この失敗を subagentAborted として観測することで、待機中の実行だけでなく
+     * サブエージェント自身の要求まで停止が届いたと分かる。
      */
     private void holdSubagent(HttpExchange exchange, CountDownLatch hold)
             throws IOException, InterruptedException {

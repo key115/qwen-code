@@ -81,6 +81,7 @@ function areStatsEqual(a: SessionStats, b: SessionStats): boolean {
   if (!a || !b) return false;
 
   // Compare files
+  // ファイルの情報を比較する。
   if (
     a.files.totalLinesAdded !== b.files.totalLinesAdded ||
     a.files.totalLinesRemoved !== b.files.totalLinesRemoved
@@ -89,6 +90,7 @@ function areStatsEqual(a: SessionStats, b: SessionStats): boolean {
   }
 
   // Compare tools
+  // ツールの情報を比較する。
   const toolsA = a.tools;
   const toolsB = b.tools;
   if (
@@ -101,6 +103,7 @@ function areStatsEqual(a: SessionStats, b: SessionStats): boolean {
   }
 
   // Compare tool decisions
+  // ツールの判断結果を比較する。
   if (
     toolsA.totalDecisions[ToolCallDecision.ACCEPT] !==
       toolsB.totalDecisions[ToolCallDecision.ACCEPT] ||
@@ -115,6 +118,7 @@ function areStatsEqual(a: SessionStats, b: SessionStats): boolean {
   }
 
   // Compare tools.byName
+  // tools.byName を比較する。
   const toolsByNameAKeys = Object.keys(toolsA.byName);
   const toolsByNameBKeys = Object.keys(toolsB.byName);
   if (toolsByNameAKeys.length !== toolsByNameBKeys.length) return false;
@@ -128,6 +132,7 @@ function areStatsEqual(a: SessionStats, b: SessionStats): boolean {
   }
 
   // Compare models
+  // モデルの情報を比較する。
   const modelsAKeys = Object.keys(a.models);
   const modelsBKeys = Object.keys(b.models);
   if (modelsAKeys.length !== modelsBKeys.length) return false;
@@ -170,6 +175,7 @@ export interface ComputedSessionStats {
 
 // Defines the final "value" of our context, including the state
 // and the functions to update it.
+// 状態とそれを更新する関数を含め、コンテキストが最終的に提供する値を定義する。
 interface SessionStatsContextValue {
   stats: SessionStatsState;
   startNewPrompt: () => void;
@@ -177,12 +183,14 @@ interface SessionStatsContextValue {
 }
 
 // --- Context Definition ---
+// コンテキストの定義。
 
 const SessionStatsContext = createContext<SessionStatsContextValue | undefined>(
   undefined,
 );
 
 // --- Provider Component ---
+// プロバイダーのコンポーネント。
 
 export const SessionStatsProvider: React.FC<{
   children: React.ReactNode;
@@ -275,6 +283,7 @@ export const SessionStatsProvider: React.FC<{
 };
 
 // --- Consumer Hook ---
+// コンテキストを利用するフック。
 
 export const useSessionStats = () => {
   const context = useContext(SessionStatsContext);

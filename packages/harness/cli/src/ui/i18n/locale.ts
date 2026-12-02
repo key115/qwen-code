@@ -47,6 +47,7 @@ function firstAppleLanguage(value: string | undefined): string | undefined {
 }
 
 /** Read the operating system's current UI language, when available. */
+// 取得できる場合は、オペレーティングシステムの現在の UI 言語を読む。
 export function detectSystemUiLocale(
   platform: NodeJS.Platform = process.platform,
   env: NodeJS.ProcessEnv = process.env,

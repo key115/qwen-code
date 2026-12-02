@@ -108,6 +108,8 @@ class StoreFaultGateTest {
                 REGISTRATION_EVENT, registration("admitted"));
         // `inspect` skips matching while ack mode is armed, so the phase
         // predicate is only exercised through `afterApply`.
+        // 確認応答モードを設定している間は inspect が照合を省略するため、段階の条件判定を行うのは
+        // afterApply 経由だけである。
         StoreFaultGate.INSTANCE.afterApply(
                 REGISTRATION_EVENT, registration("admitted"));
         assertThat(StoreFaultGate.INSTANCE.attempts()).isZero();

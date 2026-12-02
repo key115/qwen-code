@@ -12,6 +12,8 @@
  * using the same BaseTabDialog pattern as AgentBrowser, McpBrowser,
  * SkillBrowser, etc.
  */
+// 対話型のプラグイン管理画面のルートコンポーネント。
+// AgentBrowser、McpBrowser、SkillBrowser と共通の BaseTabDialog を使い、検索、インストール済み、マーケットプレイス、エラーの４つのタブを表示する。
 
 import type React from 'react';
 import { useState, useCallback, useMemo } from 'react';
@@ -31,6 +33,7 @@ import { SHIFT_TAB_DISPLAY } from '../../constants/shortcuts.js';
 // ---------------------------------------------------------------------------
 // Tab definitions
 // ---------------------------------------------------------------------------
+// タブの定義
 
 export type TabId = 'discover' | 'installed' | 'marketplaces' | 'errors';
 
@@ -54,6 +57,7 @@ export function getPluginBrowserTabs(errorCount: number): TabItem[] {
 // ---------------------------------------------------------------------------
 // View state
 // ---------------------------------------------------------------------------
+// 画面の状態
 
 export type ViewState =
   | { view: 'discover' }
@@ -116,12 +120,14 @@ function getInitialTab(viewState: ViewState): TabId {
 // ---------------------------------------------------------------------------
 // Props
 // ---------------------------------------------------------------------------
+// プロパティ
 
 export interface PluginBrowserProps {
   config: Config | null;
   settings: LoadedSettings;
   args?: string;
   /** Plugin errors to display in the Errors tab + badge. */
+  // エラータブと件数表示に使うプラグインエラー。
   errors?: PluginError[];
   onExit: () => void;
 }
@@ -129,10 +135,12 @@ export interface PluginBrowserProps {
 // ---------------------------------------------------------------------------
 // Placeholder tab content components
 // ---------------------------------------------------------------------------
+// タブの内容を表示するための仮のコンポーネント
 
 // DiscoverTab placeholder removed — uses DiscoverPlugins component directly.
 // MarketplacesTab placeholder removed — uses ManageMarketplaces component directly.
 // ErrorsTab placeholder removed — uses ErrorsTab component directly.
+// 各タブの仮のコンポーネントは取り除き、検索には DiscoverPlugins、マーケットプレイスには ManageMarketplaces、エラーには ErrorsTab を直接使う。
 
 export function PluginBrowserHelp({
   onBack: _onBack,
@@ -162,6 +170,7 @@ export function PluginBrowserHelp({
 // ---------------------------------------------------------------------------
 // Main component
 // ---------------------------------------------------------------------------
+// メインコンポーネント
 
 export function usePluginBrowserState({
   args,
@@ -176,6 +185,8 @@ export function usePluginBrowserState({
 
   // Track whether any plugin operation (install/uninstall/toggle) has been
   // performed in this session.  Used to show a persistent reload reminder.
+  // このセッション内でプラグインをインストール、アンインストール、または有効・無効に切り替えたか記録する。
+  // 操作後に再読み込みの案内を出し続けるため。
   const [pluginsChanged, setPluginsChanged] = useState(false);
   const [refreshKey, setRefreshKey] = useState(0);
 
@@ -185,6 +196,7 @@ export function usePluginBrowserState({
   }, []);
 
   // Dynamic tabs with error count badge
+  // エラー件数のバッジを含む動的なタブ
   const dynamicTabs = useMemo<TabItem[]>(
     () => getPluginBrowserTabs(_errors.length),
     [_errors.length],
@@ -194,6 +206,7 @@ export function usePluginBrowserState({
     const tabId = key as TabId;
     setActiveTab(tabId);
     // Reset view state to match the tab
+    // タブに合わせて画面状態をリセットする。
     switch (tabId) {
       case 'discover':
         setViewState({ view: 'discover' });
@@ -246,6 +259,7 @@ export function PluginBrowser({
     setActiveTab,
   } = usePluginBrowserState({ args, errors: _errors });
   // Render content based on view state
+  // 現在の画面状態に応じて内容を描画する。
   let content: React.ReactElement;
   switch (viewState.view) {
     case 'help':
@@ -354,6 +368,7 @@ export function PluginBrowser({
   }
 
   // Dynamic footer — append reload reminder when plugins have been changed
+  // プラグインに変更があればフッターに再読み込みの案内を添える。
   const footer = pluginsChanged
     ? `Tab/${SHIFT_TAB_DISPLAY}: switch tabs · Esc: close · ⚠ Run /plugins reload to apply changes`
     : `Tab/${SHIFT_TAB_DISPLAY}: switch tabs · Esc: close`;

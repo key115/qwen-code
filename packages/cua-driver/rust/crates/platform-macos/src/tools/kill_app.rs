@@ -9,6 +9,15 @@
 //! doesn't actually exit the target — e.g. an app that has caught the
 //! quit handler and is showing a "save before quitting?" dialog the
 //! agent can't interact with.
+//!
+//! macOS の `kill_app` は SIGKILL で指定 PID のプロセスを強制終了する。
+//!
+//! `TerminateProcess` を呼ぶ Windows の `kill_app` と同じ機能を提供する。macOS で
+//! 通常使う強制終了の API は `kill(pid, SIGKILL)` で、`kill -9 <pid>` と同じ意味を持つ。
+//!
+//! `hotkey cmd+q` や `NSWorkspaceTerminate` Apple Event で通常終了を求めてもアプリが
+//! 終了しない場合に使う。たとえば、アプリが終了処理を受け止めて「終了前に保存し
+//! ますか？」というダイアログを表示し、エージェントからその画面を操作できない場合がある。
 
 use async_trait::async_trait;
 use cua_driver_core::{
@@ -108,11 +117,15 @@ impl Tool for KillAppTool {
         // Returns 0 on success, -1 on error (errno).
         // SAFETY: SIGKILL (9) is the standard force-kill signal; libc::kill
         // is a thin syscall wrapper with no thread-safety concerns.
+        // libc::kill は高速な同期呼び出しなので spawn_blocking は必要ない。
+        // 成功時は 0、エラー時は -1 を返し、詳細は errno に入る。SIGKILL（9）は標準の
+        // 強制終了シグナルで、libc::kill はスレッドセーフな薄いシステムコールラッパー。
         let rc = unsafe { libc::kill(pid_i, libc::SIGKILL) };
         if rc == 0 {
             ToolResult::text(format!("✅ Sent SIGKILL to pid {pid_i}."))
         } else {
             // Capture errno before any allocation that might overwrite it.
+            // メモリ確保などで値が上書きされる前に errno を取得する。
             let err = std::io::Error::last_os_error();
             ToolResult::error(format!(
                 "kill_app: kill(pid={pid_i}, SIGKILL) failed: {err}. \

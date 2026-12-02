@@ -5,6 +5,7 @@
  */
 
 // Files for 'qwen mcp approve' / 'qwen mcp reject' commands (issue #4615).
+// qwen mcp approve と qwen mcp reject のコマンド定義（#4615）。
 import type { CommandModule } from 'yargs';
 import type { MCPServerConfig } from '@qwen-code/qwen-code-core';
 import { isGatedMcpScope } from '@qwen-code/qwen-code-core';
@@ -21,6 +22,9 @@ import {
  * `.mcp.json` plus workspace `.qwen/settings.json` (#4615). Non-gated sources
  * (user/system/extension) never need approval and are excluded.
  */
+// cwd から見える承認対象のサーバーを集める。
+// 対象はプロジェクトの .mcp.json とワークスペースの .qwen/settings.json。
+// ユーザー、システム、拡張機能由来のサーバーは承認不要なので除く（#4615）。
 function loadGatedServers(cwd: string): Record<string, MCPServerConfig> {
   const settings = loadSettings(cwd);
   const all = assembleMcpServers(settings.merged.mcpServers, cwd);
@@ -68,6 +72,8 @@ async function setProjectServerStatus(
     }
     // The decision binds to this exact config's hash: editing the server in
     // its source file later returns it to pending (issue #4615).
+    // 承認・拒否の判断はこの設定のハッシュとひも付く。
+    // 後から元のファイルでサーバー設定を変更すると再び承認待ちになる（#4615）。
     await approvals.setState(cwd, target, config, status);
     writeStdoutLine(
       `${verb} MCP server "${target}" (bound to its current config).`,

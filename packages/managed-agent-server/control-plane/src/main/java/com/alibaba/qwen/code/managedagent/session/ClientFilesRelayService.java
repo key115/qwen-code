@@ -47,6 +47,13 @@ import java.util.concurrent.TimeUnit;
  * expire, and are then deleted by the retention sweep; no credential or
  * directory path is persisted, and no file content enters the journal or public
  * events beyond the normal durable tool-result policy.
+ *
+ * 一時的なクライアントファイルシステム登録。ディレクトリへのアクセス許可と MCP サーバーは
+ * ブラウザーに置き、このサービスは件数と TTL に上限のあるキューで Runtime とブラウザー間の
+ * JSON-RPC を内容に立ち入らず中継する。登録は Session の状態で、ジャーナル記録ではない。
+ * キュー行はファイル内容を含み得るサイズ制限付き JSON-RPC 本文を確定または期限切れまで保持し、
+ * 保持期間の走査で削除する。資格情報やディレクトリパスを永続化せず、通常のツール結果の永続化
+ * ポリシーを超えてファイル内容をジャーナルや公開イベントに含めない。
  */
 @Service
 public class ClientFilesRelayService {
@@ -66,6 +73,9 @@ public class ClientFilesRelayService {
      * Pending MCP waiters, settled by one shared poller instead of one
      * blocking servlet thread per in-flight request. A response POST also
      * completes its waiters directly (fast path).
+     *
+     * 待機中の MCP 要求は共通のポーラー1つで確定する。処理中の要求ごとにサーブレットスレッドを
+     * ブロックしない。応答の POST が待機要求を直接完了させる高速経路もある。
      */
     private final ConcurrentHashMap<WaiterKey, CopyOnWriteArrayList<Waiter>> waiters =
             new ConcurrentHashMap<>();
@@ -122,6 +132,8 @@ public class ClientFilesRelayService {
         // The compensation target must be the binding this attempt atomically
         // replaced, not one read here outside the store lock: a concurrent
         // registration may already have replaced that earlier snapshot.
+        // 補償処理の対象には、この試行がアトミックに置き換えたバインディングを使う。ストアのロック外で読
+        // んだ古いスナップショットは、並行する登録ですでに置換されている可能性がある。
         ClientFilesModels.RegisterOutcome outcome = relay.registerCapturingPrevious(tenant, session,
                 actor, SERVER_ID, DigestUtils.sha256Hex(token), expiresAt, now, connectionId);
         Binding binding = outcome.binding();
@@ -144,6 +156,10 @@ public class ClientFilesRelayService {
             // session keeps serving. Fenced on this attempt still owning the
             // active binding, and monotonic, so a late compensation cannot
             // clobber a newer registration or reopen a revoked binding.
+            // ディスパッチが拒否されると Harness は以前のクライアントと資格情報を保持するので、Session
+            // が引き続き利用できるよう以前の資格情報へ戻す。この試行が現行バインディングをまだ所有している
+            // ことを条件にし、状態を単調に進める。遅れた補償が新しい登録を上書きしたり失効済み
+            // バインディングを再開したりするのを防ぐ。
             boolean restored = previous != null && previous.active()
                     && relay.restore(tenant, session, binding.generation(), previous, compensationNow);
             if (!restored) {
@@ -152,6 +168,9 @@ public class ClientFilesRelayService {
                 // no browser holds its credential and nothing will drain it.
                 // The close is generation-fenced, so it cannot destroy a newer
                 // registration that already replaced this attempt.
+                // 初回の登録が拒否された場合や前の登録がすでに閉じている場合は、今回のバインディングを有効な
+                // まま残さない。資格情報を持つブラウザーが存在せず、キューが処理されないためである。
+                // 閉じる対象は世代で制限し、すでに置き換わった新しい登録を破棄しない。
                 relay.close(tenant, session, binding.generation(), compensationNow);
                 relay.failQueued(tenant, session, binding.generation(),
                         ClientFilesModels.ERROR_OFFLINE, compensationNow);
@@ -162,6 +181,9 @@ public class ClientFilesRelayService {
         // installed the new one. Doing it before the dispatch would destroy the
         // in-flight calls of the registration that keeps serving when the
         // dispatch is refused (e.g. hosted_turn_active) and then restored.
+        // 旧世代のキューを失敗にするのは Harness が新しい世代を設定した後だけである。
+        // それより前に処理すると、hosted_turn_active などでディスパッチが拒否され、従来の登録を復元して
+        // サービスを続ける場合に、その処理中の呼び出しまで壊してしまう。
         if (previous != null && previous.active() && previous.generation() != binding.generation()) {
             relay.failQueued(tenant, session, previous.generation(), ClientFilesModels.ERROR_OFFLINE, now);
         }
@@ -185,6 +207,9 @@ public class ClientFilesRelayService {
         // must not close the newer binding or drop its harness catalog — and it
         // must not learn the replacement binding's identity either, which is the
         // fence for the newer tab's downlink and settlement.
+        // すでに登録が置き換わった古いタブからの終了通知で、新しいバインディングを閉じたり Harness
+        // のカタログを削除したりしない。また、新しいタブの受信経路と応答確定を守る識別子を古いタブへ開示
+        // しない。
         if (connectionId != null && !connectionId.equals(binding.connectionId())) {
             return new Status(binding.serverId(), 0L, binding.state(), binding.expiresAt(),
                     null, false);
@@ -197,15 +222,21 @@ public class ClientFilesRelayService {
         // Carry the generation so a stale teardown cannot drop a newer
         // registration's catalog: a replacement may install between the close
         // and this dispatch, and the Harness fences on the identity.
+        // バインディングはすでに閉じているため、Harness に到達できなくても終了処理は失敗させない。
+        // ツールは Harness 自身の Session 後処理で削除される。閉鎖と通知の間に新登録が入り得るので世代を
+        // 渡す。Harness は識別子を照合し、古い終了処理が新しい登録のカタログを削除するのを防ぐ。
         try {
             harness.clientFilesOperation(tenant, session,
                     Map.of("action", "unregister", "generation", binding.generation()));
         } catch (RuntimeException ignored) {
             // best-effort dispatch
+            // 可能な範囲でディスパッチする。
         }
         // Reaching here the caller is the owner and any supplied identity matched
         // (a mismatch returned above); echo the identity back only when it was
         // supplied, mirroring the status fence.
+        // ここに達した呼び出し元は所有者であり、識別子が提示された場合は一致済みである。
+        // 不一致ならここより前に応答している。状態照会と同じ制約に従い、提示されたときだけ識別子を返す。
         boolean owned = connectionId != null;
         return new Status(binding.serverId(), owned ? binding.generation() : 0L,
                 ClientFilesModels.STATE_CLOSED, binding.expiresAt(),
@@ -223,6 +254,8 @@ public class ClientFilesRelayService {
         // An expired binding can no longer serve (the credential and ownership
         // checks refuse it by expiry), so report it closed even before the
         // sweep flips the row.
+        // 期限切れのバインディングは資格情報と所有権の検査で拒否され、もう使用できない。
+        // 走査で行の状態が更新される前でも閉鎖済みとして報告する。
         String state = binding.expiresAt() <= System.currentTimeMillis()
                 ? ClientFilesModels.STATE_CLOSED : binding.state();
         // The connection identity is the only fence between two tabs of the same
@@ -230,6 +263,10 @@ public class ClientFilesRelayService {
         // to a caller that merely can read the session. Echo the generation and
         // identity only to a caller that proves it already knows the identity;
         // everyone else learns that a binding exists, not how to attach to it.
+        // 接続識別子は同じ操作主体の別々のタブを受信経路と応答確定時に区別する唯一の制約である。Session
+        // を読めるだけの呼び出し元には渡さない。すでに識別子を知っていることを示した場合だけ世代と識別子
+        // を返し、その他の呼び出し元には接続に必要な情報を含めず、バインディングが存在することだけを
+        // 知らせる。
         boolean owned = connectionId != null && connectionId.equals(binding.connectionId());
         return new Status(binding.serverId(), owned ? binding.generation() : 0L, state,
                 binding.expiresAt(), owned ? binding.connectionId() : null, owned);
@@ -241,6 +278,11 @@ public class ClientFilesRelayService {
      * answer. Generation-fenced and idempotent: a stale stream callback for a
      * binding that already closed or rotated is a no-op, and an idle emitter
      * timeout does not call this — the bridge reopens that stream.
+     *
+     * SSE の受信経路がタブの終了や切断で失われた登録を解除し、ブラウザーが応答しないツールを
+     * Harness が案内し続けるのを防ぐ。世代で制限し冪等に処理する。すでに閉鎖または更新済みの
+     * バインディングへの古いコールバックは何もしない。アイドル状態のエミッターのタイムアウトではここ
+     * を呼ばず、ブリッジがストリームを再接続する。
      */
     public void streamClosed(String tenant, String actor, String session, long generation) {
         requireEnabled();
@@ -258,6 +300,7 @@ public class ClientFilesRelayService {
                     Map.of("action", "unregister", "generation", generation));
         } catch (RuntimeException ignored) {
             // best-effort dispatch; the harness session cleanup also drops it
+            // 可能な範囲でディスパッチする。Harness の Session 終了処理でも削除される。
         }
     }
 
@@ -267,6 +310,11 @@ public class ClientFilesRelayService {
      * reporting active (the panel would show connected while the model has no
      * client-file tools). No actor/generation fence — the lifecycle owns the
      * whole Session. Registrations stay ephemeral; no durable recovery.
+     *
+     * Harness の分離時または Session 終了時に、ライフサイクル側から登録を解除する。Harness
+     * ローカルのカタログは消えているため、有効と報告し続けるとモデルにクライアントファイルのツールが
+     * ないのにパネルが接続中を示す。Session 全体をライフサイクルが所有するため、操作主体や世代による
+     * 制約は設けない。登録は一時的で、永続ストレージからの復旧はない。
      */
     public void closeForSession(String tenant, String session) {
         if (!settings.getClientFiles().isEnabled()) {
@@ -294,6 +342,9 @@ public class ClientFilesRelayService {
      * actor and generation match, a stream carrying a different connection
      * identity belongs to another tab's registration and must not drain this
      * binding's requests.
+     *
+     * 受信経路と、それを開いた登録を照合する。操作主体と世代が一致していても、接続識別子が違えば別の
+     * タブの登録であり、このバインディングの要求を取得してはならない。
      */
     public void requireStreamConnection(String tenant, String actor, String session,
             long generation, String connectionId) {
@@ -303,6 +354,8 @@ public class ClientFilesRelayService {
         // The identity is mandatory: an omitted connectionId must be refused,
         // not short-circuited, or a second client of the same actor could attach
         // to the queue and settle another registration's requests.
+        // 接続識別子は必須で、connectionId を省略した呼び出しも拒否する。同じ操作主体の別クライアント
+        // からの接続や応答確定を、その登録のキューに混在させないためである。
         if (connectionId == null || !connectionId.equals(binding.connectionId())) {
             throw error(409, "client_files_generation_conflict");
         }
@@ -317,6 +370,9 @@ public class ClientFilesRelayService {
         // second client of the same actor must not answer this registration's
         // queued requests. Required beside (not instead of) the generation
         // fence, which reconnect and rotation still depend on.
+        // 応答確定にも受信経路と同じ接続識別子の制約を適用する。同じ操作主体の別クライアントが、
+        // この登録のキューにある要求に応答できないようにする。再接続と更新が依存する世代の制約も引き続き
+        // 必要であり、両方を検証する。
         if (connectionId == null || !connectionId.equals(binding.connectionId())) {
             throw error(409, "client_files_generation_conflict");
         }
@@ -344,6 +400,8 @@ public class ClientFilesRelayService {
         // Fast path: settle the waiters now instead of at the next poll tick.
         // A null answer means failure; each waiter keeps its original id node
         // so a numeric JSON-RPC id is not coerced to a string.
+        // 高速経路では次のポーリング周期を待たず、待機要求をただちに確定する。null の応答は失敗を意味
+        // する。数値の JSON-RPC ID を文字列化しないよう、各待機要求は元の ID ノードを保持する。
         completeWaiters(tenant, session, binding.generation(), requestId,
                 answer ? responseJson : null);
     }
@@ -351,6 +409,9 @@ public class ClientFilesRelayService {
     /**
      * The internal MCP leg carries no tenant context: the binding is resolved
      * by Session and the relay credential is the only admission.
+     *
+     * 内部の MCP 経路にはテナントのコンテキストがない。バインディングを Session から解決し、
+     * 中継用の資格情報だけで受け入れを判定する。
      */
     public CompletableFuture<String> mcpSession(String session, String token, String body) {
         requireEnabled();
@@ -368,6 +429,10 @@ public class ClientFilesRelayService {
      * or {@code null} for a notification (the controller answers 202).
      * Validation refusals throw synchronously; the wait itself never blocks
      * the calling (servlet) thread.
+     *
+     * Runtime 側の MCP 経路。Future はブラウザーの JSON-RPC 応答、要求期限切れ時の構造化された
+     * オフラインエラー、通知の場合は null で完了する（コントローラーは 202 を返す）。
+     * 検証による拒否は同期的に送出する。応答待ちで呼び出し元のサーブレットスレッドをブロックしない。
      */
     public CompletableFuture<String> mcp(String tenant, String session, String token, String body) {
         requireEnabled();
@@ -395,12 +460,17 @@ public class ClientFilesRelayService {
         } catch (DuplicateKeyException retried) {
             // A retried JSON-RPC id attaches to the existing queue row; the
             // waiter shares its answer (or its settled failure).
+            // 同じ JSON-RPC ID で再試行した場合は既存のキュー行につなぎ、待機要求はその応答または確定済み
+            // の失敗を共有する。
         }
         long deadline = now + settings.getClientFiles().getRequestTtl().toMillis();
         Waiter waiter = new Waiter(deadline, id);
         // Publish atomically: a separate computeIfAbsent + add lets a concurrent
         // settleWaiters removal detach the fresh list between the two calls,
         // stranding the waiter's future until the controller timeout.
+        // 公開はアトミックに行う。computeIfAbsent と add を別々に実行すると、その間に並行する
+        // settleWaiters が新しいリストを削除し、待機側の Future がコントローラーのタイムアウトまで取り残
+        // され得る。
         waiters.compute(new WaiterKey(tenant, session, binding.generation(), requestId),
                 (key, list) -> {
                     CopyOnWriteArrayList<Waiter> target =
@@ -415,6 +485,9 @@ public class ClientFilesRelayService {
      * One shared poller settles every pending waiter: answered rows complete
      * with the response, settled/missing rows and expired deadlines complete
      * with the structured offline error.
+     *
+     * 共通のポーラー1つですべての待機要求を確定する。応答済みの行はその応答で完了し、確定済みまたは
+     * 消失した行、期限切れの要求は構造化されたオフラインエラーで完了する。
      */
     void settleWaiters() {
         long now = System.currentTimeMillis();
@@ -431,6 +504,7 @@ public class ClientFilesRelayService {
                     } catch (RuntimeException unavailable) {
                         // Transient store failure: retry next tick; the
                         // deadline still bounds the wait.
+                        // ストアの一時障害は次の周期で再試行する。待機時間には引き続き期限が適用される。
                         continue;
                     }
                     if (row != null && ClientFilesModels.REQUEST_QUEUED.equals(row.state())) {
@@ -444,6 +518,8 @@ public class ClientFilesRelayService {
             }
             // Remove only if still empty, atomically against a concurrent mcp()
             // compute that may have added a waiter to this same list.
+            // 空のままの場合だけ削除する。同じリストに待機要求を追加し得る mcp() の compute と競合する
+            // ので、この判定と削除はアトミックに行う。
             waiters.computeIfPresent(key, (k, l) -> l.isEmpty() ? null : l);
         });
     }
@@ -466,9 +542,14 @@ public class ClientFilesRelayService {
         // already-persisted queue rows (whose bodies may hold file content)
         // and their bindings would strand past their TTL for the life of the
         // Session, contradicting the retention guarantee.
+        // 保守用の走査は状態を新規作成しない。機能フラグが再び無効になっても継続する。停止すると、
+        // ファイル内容を含み得る保存済みキュー行とバインディングが TTL を過ぎても Session の存続中ずっと
+        // 残り、保持期間の保証に反する。
         long now = System.currentTimeMillis();
         // Drain the expiry backlog within a bounded total so a mass disconnect
         // does not leave expired rows occupying queue slots for many ticks.
+        // 一斉切断で期限切れ行が何周期もキューの枠を占有しないよう、総件数に上限を設けつつ期限切れの滞留
+        // 分を処理する。
         for (int batch = 0; batch < 16; batch++) {
             if (relay.expireBefore(now, 64) < 64) {
                 break;
@@ -479,6 +560,10 @@ public class ClientFilesRelayService {
         // binding's harness catalog: a browser that vanished without an
         // unregister (crash, killed tab) would otherwise leave the harness
         // advertising tools every call then refuses as credential-invalid.
+        // 期限切れのバインディングを閉じ、中継がすでに拒否する資格情報を状態照会で有効と表示しないように
+        // する。閉じた各バインディングの Harness カタログも削除する。異常終了やタブの強制終了で
+        // ブラウザーが解除通知なしに消えた場合、呼ぶたび資格情報不正で拒否するツールを Harness
+        // が案内し続けるためである。
         for (Binding binding : relay.closeExpiredBindings(now, 64)) {
             relay.failQueued(binding.tenantId(), binding.sessionId(), binding.generation(),
                     ClientFilesModels.ERROR_OFFLINE, now);
@@ -487,6 +572,7 @@ public class ClientFilesRelayService {
                         Map.of("action", "unregister", "generation", binding.generation()));
             } catch (RuntimeException ignored) {
                 // best-effort dispatch; the harness session cleanup also drops it
+                // 可能な範囲でディスパッチする。Harness の Session 終了処理でも削除される。
             }
         }
         // Drop settled rows past a retention cutoff that exceeds request-ttl, so
@@ -495,6 +581,10 @@ public class ClientFilesRelayService {
         // like the expiry sweep: a single bounded delete per tick would let a
         // fast browser's answered rows (each up to max-payload-bytes) accumulate
         // without bound, and the delete is not session-scoped.
+        // 要求 TTL より長い保持期間を過ぎた確定済み行を削除する。待機要求の完了まで応答を読める状態を保
+        // ちつつ、長寿命の Session でキューが増え続けるのを防ぐ。期限切れの走査と同様に滞留分を順に処理
+        // する。削除は Session 単位ではなく、周期ごとに件数制限付きの削除を1回だけ行うと、高速に応答する
+        // ブラウザーの行（各行最大 max-payload-bytes）が際限なく蓄積する。
         long retention = settings.getClientFiles().getRequestTtl().toMillis() + 60_000;
         for (int batch = 0; batch < 16; batch++) {
             if (relay.deleteSettledBefore(now - retention, 256) < 256) {
@@ -507,6 +597,8 @@ public class ClientFilesRelayService {
         // The depth check and the insert must be one atomic step: a bare
         // count-then-insert lets concurrent admissions all read the same count
         // and over-admit the bound. The store locks the binding row for it.
+        // 深さの確認と挿入をアトミックに行う。別々に行えば、並行する複数の受け入れが同じ件数を読み、
+        // 上限を超えてしまう。このためストアがバインディングの行をロックする。
         boolean admitted = relay.enqueueBounded(binding.tenantId(), binding.sessionId(),
                 binding.generation(), requestId, body,
                 now + settings.getClientFiles().getRequestTtl().toMillis(), now,
@@ -530,6 +622,10 @@ public class ClientFilesRelayService {
      * writing the user's directory for the rest of the binding TTL. On refusal
      * the binding is closed and its queued rows failed so the stream ends and
      * the Runtime receives the structured offline error.
+     *
+     * 配送時と応答確定時に、登録時に要求した実行権限を再検証する。登録後に権限を失った操作主体が残り
+     * の TTL の間ユーザーのディレクトリを読み書きし続けないようにする。拒否時はバインディングを閉じ
+     * て待機行を失敗にし、ストリームを終了して Runtime に構造化されたオフラインエラーを返す。
      */
     private Binding requireDeliveryAuthority(String tenant, String actor, String session,
             long generation) {
@@ -625,6 +721,10 @@ public class ClientFilesRelayService {
      * The async MCP wait must outlive the request TTL that settles the future:
      * the operator can raise request-ttl past any fixed safety-net timeout, so
      * derive the ceiling from the configured TTL instead of hard-coding it.
+     *
+     * 非同期 MCP の待機は、Future を確定させる要求 TTL より長くする。運用者は request-ttl
+     * を固定の予備タイムアウトより長く設定し得るため、上限はハードコードせず設定済みの TTL
+     * から導出する。
      */
     public long mcpAsyncTimeoutMillis() {
         return settings.getClientFiles().getRequestTtl().toMillis() + 60_000;

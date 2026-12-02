@@ -16,17 +16,24 @@ export type Props = {
   /**
    * Stdin stream passed to `render()` in `options.stdin` or `process.stdin` by default. Useful if your app needs to handle user input.
    */
+  // render() の options.stdin で渡した入力ストリーム。
+  // 既定は process.stdin。
+  // ユーザー入力を扱うときに使う。
   readonly stdin: NodeJS.ReadStream;
 
   /**
    * Ink exposes this function via own `<StdinContext>` to be able to handle Ctrl+C, that's why you should use Ink's `setRawMode` instead of `process.stdin.setRawMode`.
    * If the `stdin` stream passed to Ink does not support setRawMode, this function does nothing.
    */
+  // Ink が自身の StdinContext で Ctrl+C を処理できるよう、process.stdin.setRawMode の代わりに Ink の setRawMode を使う。
+  // 渡した stdin が raw モードに対応しなければ何もしない。
   readonly setRawMode: (value: boolean) => void;
 
   /**
    * A boolean flag determining if the current `stdin` supports `setRawMode`. A component using `setRawMode` might want to use `isRawModeSupported` to nicely fall back in environments where raw mode is not supported.
    */
+  // 現在の stdin が setRawMode に対応するかを示す真偽値。
+  // 非対応の環境に合わせるため、setRawMode を使うコンポーネントは isRawModeSupported を確認できる。
   readonly isRawModeSupported: boolean;
 
   readonly internal_exitOnCtrlC: boolean;
@@ -35,12 +42,15 @@ export type Props = {
 
   /** Query the terminal and await responses (DECRQM, OSC 11, etc.).
    *  Null only in the never-reached default context value. */
+  // 端末に問い合わせて DECRQM や OSC 11 などの応答を待つ。
+  // null なのは実際には使われないコンテキストの既定値だけ。
   readonly internal_querier: TerminalQuerier | null;
 };
 
 /**
  * `StdinContext` is a React context, which exposes input stream.
  */
+// 入力ストリームを公開する React コンテキスト。
 
 const StdinContext = createContext<Props>({
   stdin: process.stdin,

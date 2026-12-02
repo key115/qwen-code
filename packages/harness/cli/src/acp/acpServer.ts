@@ -109,6 +109,7 @@ export function createAcpStream(
     new TransformStream<acp.AnyMessage, acp.AnyMessage>({
       transform(message, controller) {
         // The pinned SDK accepts omission but rejects null before dispatch.
+        // 固定バージョンの SDK では省略は受け付けるが、null は処理を振り分ける前に拒否する。
         if (
           message &&
           typeof message === 'object' &&
@@ -247,6 +248,8 @@ export class AcpServer {
    * Auth methods are owned by product builds; the open build exposes none and
    * requires authentication to complete before the session starts.
    */
+  // 認証方式は製品ごとのビルドが提供する。公開ビルドでは方式を公開せず、
+  // セッション開始前に認証を終えておく必要がある。
   protected buildAuthMethods(): acp.AuthMethod[] {
     return [];
   }
@@ -462,6 +465,9 @@ export class AcpServer {
     // ACP advertises the internal vocabulary (`yolo`), while ThreadManager
     // validates SDK wire values (`bypassPermissions`). Translate at the
     // boundary so an advertised mode can always be selected.
+    // ACP が案内するモードは内部名（`yolo`）で、ThreadManager は
+    // SDK の通信形式の値（`bypassPermissions`）を検証する。
+    // 案内されたモードを確実に選べるよう、境界で変換する。
     const sdkMode = permissionModeIdToSdk(canonical);
     if (!sdkMode) {
       throw acp.RequestError.invalidParams(
@@ -628,6 +634,7 @@ export class AcpServer {
         ...(worktreeRequest === undefined ? {} : { worktreeRequest }),
       });
       // session/new acknowledges a resumable ID, including an empty session.
+      // session/new は、空のセッションについても再開できる ID を応答で返す。
       await this.manager.requireSession(sessionId).persistSessionCheckpoint();
       this.scheduleAvailableCommands(state);
       return getAcpSessionResponse(state);
@@ -1023,6 +1030,9 @@ export class AcpServer {
     // Schedule only after all awaited session preparation (including checkpoint
     // persistence/history replay), so clients can register the response session
     // before receiving its initial command list.
+    // クライアントが初期コマンド一覧を受け取る前に応答のセッションを
+    // 登録できるよう、チェックポイントの保存や履歴の再生など、
+    // 待機が必要な準備がすべて終わった後で予定する。
     setTimeout(() => {
       if (!state.disposed) {
         void state.host.sendAvailableCommands();
@@ -1230,6 +1240,8 @@ export class AcpServer {
   ): string[] {
     // JetBrains clients may still send the legacy field. An explicit empty
     // standard list takes precedence, including when reopening a session.
+    // JetBrains のクライアントが旧フィールドを送ることがある。
+    // セッションを開き直す場合も、標準のリストが明示されていれば、空でもそちらを優先する。
     const directories =
       request.additionalDirectories ?? request._meta?.['additionalRoots'] ?? [];
     if (

@@ -20,7 +20,9 @@ import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 
-/** A Broker JVM subprocess driven through {@link FaultGateBroker}. */
+/** A Broker JVM subprocess driven through {@link FaultGateBroker}.
+ * FaultGateBroker を通じて操作する Broker JVM の子プロセス。
+ */
 public final class BrokerProcess implements AutoCloseable {
     private static final Duration START_TIMEOUT = Duration.ofSeconds(60);
     private static final Duration CALL_TIMEOUT = Duration.ofSeconds(120);
@@ -64,6 +66,7 @@ public final class BrokerProcess implements AutoCloseable {
                 }
             } catch (IOException ignored) {
                 // The Broker is gone; pending calls time out.
+                // Broker はすでに終了している。未完了の呼び出しはタイムアウトする。
             }
         }, "broker-" + name + "-stdout");
         reader.setDaemon(true);
@@ -79,6 +82,7 @@ public final class BrokerProcess implements AutoCloseable {
                 FaultGateBroker.class.getName(), config.toString())
                 .redirectError(log.toFile());
         // The Runtime workers inherit this environment.
+        // Runtime のワーカープロセスはこの環境を継承する。
         builder.environment().put("HOME", home.toString());
         BrokerProcess broker = new BrokerProcess(name, builder.start(), log);
         String ready = broker.output.poll(START_TIMEOUT.toMillis(),
@@ -108,7 +112,7 @@ public final class BrokerProcess implements AutoCloseable {
                 "reference", toolCall.reference(), "payloadJson", toolCall.payloadJson()));
     }
 
-    /** Creates and dispatches in one step, never reserving first. */
+    /** Creates and dispatches in one step, never reserving first. （事前予約を行わず、一度に作成してディスパッチする。） */
     public Reply createImmediate(String harness, String runtimeSession, String key,
             FaultGateRig.ToolCall toolCall) {
         return call("createImmediate", Map.of("harness", harness,
@@ -139,17 +143,19 @@ public final class BrokerProcess implements AutoCloseable {
         return process.pid();
     }
 
-    /** The worker processes this Broker started and that are still alive. */
+    /** The worker processes this Broker started and that are still alive. （この Broker が起動し、まだ動作しているワーカープロセス。） */
     public List<ProcessHandle> workers() {
         return process.children().filter(ProcessTrees::running).toList();
     }
 
-    /** The whole tree below this Broker, for cleanup after a kill. */
+    /** The whole tree below this Broker, for cleanup after a kill. （強制終了後の後始末に使う、この Broker 配下のプロセスツリー全体。） */
     public List<ProcessHandle> descendants() {
         return process.descendants().toList();
     }
 
-    /** SIGKILLs the Broker JVM alone; its workers become orphans. */
+    /** SIGKILLs the Broker JVM alone; its workers become orphans.
+     * Broker の JVM だけを SIGKILL で終了する。ワーカーは親プロセスを失う。
+     */
     public void kill() throws InterruptedException {
         process.destroyForcibly();
         if (!process.waitFor(30, TimeUnit.SECONDS)) {
@@ -182,14 +188,17 @@ public final class BrokerProcess implements AutoCloseable {
         }
         try {
             // A frozen Broker cannot read its closed input.
+            // 一時停止中の Broker は、閉じられた入力を読めない。
             ProcessTrees.signal(process.pid(), "CONT");
         } catch (IllegalStateException exited) {
             // It exited meanwhile; the wait below returns at once.
+            // その間に終了したため、下の待機は直ちに戻る。
         }
         try {
             input.close();
         } catch (IOException ignored) {
             // The Broker already went away.
+            // Broker はすでに終了した。
         }
         if (!process.waitFor(15, TimeUnit.SECONDS)) {
             process.destroyForcibly();
@@ -197,7 +206,9 @@ public final class BrokerProcess implements AutoCloseable {
         }
     }
 
-    /** A call pending when a gate kills the Broker fails at once. */
+    /** A call pending when a gate kills the Broker fails at once.
+     * 障害ゲートが Broker を終了させた時点で保留中の呼び出しは、直ちに失敗する。
+     */
     private String awaitReply(String op) throws InterruptedException {
         long deadline = System.nanoTime() + CALL_TIMEOUT.toNanos();
         while (System.nanoTime() < deadline) {
@@ -208,6 +219,7 @@ public final class BrokerProcess implements AutoCloseable {
             if (!process.isAlive()) {
                 // Standard output may still hold a reply written just
                 // before the exit.
+                // 終了直前に書かれた応答が、まだ標準出力に残っている可能性がある。
                 line = output.poll(1, TimeUnit.SECONDS);
                 if (line != null) {
                     return line;

@@ -35,6 +35,7 @@ class ManagedSessionStoreContractFixtureTest {
 
         assertEquals(1, contract.required("contractVersion").intValue());
         // Every header and limit is read: a key nobody asserts cannot hide.
+        // すべてのヘッダーと上限値を読み取り、どのキーもアサーションから漏れないようにする。
         assertEquals(Set.of("tenant", "writerToken"),
                 fieldNames(headers).keySet());
         assertEquals(Set.of("maxInlineResourceBytes",
@@ -93,6 +94,8 @@ class ManagedSessionStoreContractFixtureTest {
         // Internal coherence of the published shape, not only of the digest:
         // an edit regenerating one field must not keep the fixture green
         // while its request summary disagrees with its records.
+        // 公開形式はダイジェストに加えて内部の整合性も確認する。1 フィールドを再生成した結果、要求の要約
+        // とレコードが食い違ってもフィクスチャが通ってはならない。
         assertEquals(request.required("recordCount").intValue(),
                 transaction.required("records").size());
         String sessionId = contract.required("sessionKey")

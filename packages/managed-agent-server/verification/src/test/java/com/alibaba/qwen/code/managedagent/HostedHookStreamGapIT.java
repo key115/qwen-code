@@ -59,6 +59,11 @@ import static org.awaitility.Awaitility.await;
 // same ledger exactly once. The public route resumes with Last-Event-ID, the
 // WebShell route with afterSequence; a cursor that is ignored replays and
 // reddens the union, it does not time out.
+// FG13e（#14449）。Hosted Hook 使用時のストリーム切断からの継続を検査する。二つのクライアントが
+// Session ストリームを読む間、一つのツール呼び出しを PreToolUse のコマンド Hook 内で保留して両接続を
+// 切る。再開後は各クライアントとも同じ台帳を重複なく読み続ける必要がある。公開ルートは
+// Last-Event-ID、WebShell は afterSequence で再開する。カーソルが無視されれば読み取り結果を合わせた
+// ときに重複を検出して失敗し、タイムアウトを待つことはない。
 @EnabledOnOs(OS.LINUX)
 class HostedHookStreamGapIT {
     private static final String PROFILE = "hosted-workspace-files/1";
@@ -67,6 +72,8 @@ class HostedHookStreamGapIT {
     private static final String PROOF = "FG13E_TOOL_PROOF";
     // The Hook is released by the test only after both clients are cut, so
     // the deny cannot land before the cut the way a fixed sleep could.
+    // 両クライアントが切断されてからテストが Hook を解放する。固定時間の sleep と異なり、切断前に拒否
+    // 結果が届く余地をなくす。
     private static final String HOOK_HOLD_MS = "0";
     private final ObjectMapper json = new ObjectMapper();
     private final HttpClient http = HttpClient.newBuilder()
@@ -142,6 +149,9 @@ class HostedHookStreamGapIT {
                 // The release runs only after both readers stop, a path the
                 // awaits above budget past 60 s; a shorter timeout would
                 // fail-closed before the release and read as a lost deny.
+                // 解放するのは両方の読み取り側が停止してからで、先の待機条件はその経路に 60 秒を超える時間を
+                // 見込んでいる。これより短いタイムアウトでは解放前に拒否が確定してしまい、拒否結果が失われた
+                // ように見える。
                 "timeout", 240000));
         hook.put("onceKey", null);
         json.writeValue(temporary.resolve("hooks.json").toFile(),
@@ -175,6 +185,9 @@ class HostedHookStreamGapIT {
     // The awaits total 480 s (5 x 60 for the Hook call, both first frames,
     // the deny and the completion, plus 2 x 90 for the two resumes), so 600
     // leaves 120 s for a hung wait to report its own description first.
+    // 待機時間の合計は 480 秒（Hook 呼び出し、両方の最初のフレーム、拒否、完了に 5 × 60 秒、
+    // 二つの再開に 2 × 90 秒）。全体を 600 秒にすると、停止した待機処理が先に自身の診断を報告できる
+    // よう 120 秒の余裕が残る。
     @Test
     @Timeout(600)
     void bothStreamsResumeTheHeldHookTurnOnMySql() throws Exception {
@@ -188,6 +201,9 @@ class HostedHookStreamGapIT {
         // emitted once the call leaves the Hook, so both clients are cut on
         // the frames they already read, and the deny lands while neither is
         // connected.
+        // Hook はワーカー内で待機している。ツール呼び出しフレームは Hook を抜けたとき初めて出力する
+        // ため、両クライアントをすでに読み終えたフレームの位置で切断し、どちらも未接続の間に拒否を反映
+        // させる。
         awaitHookCalled();
         publicCut.awaitFirstFrame();
         webShellCut.awaitFirstFrame();
@@ -196,9 +212,12 @@ class HostedHookStreamGapIT {
         // Read the cursors only after the readers stopped: a frame appended
         // between the read and the abort would otherwise be replayed on
         // resume and redden the union as a duplicate.
+        // カーソルを読むのは読み取り側が止まった後だけである。先に読むと、その後切断までに追加された
+        // フレームが再開時に再生され、合算結果で重複として失敗する。
         long publicCutAt = publicCut.lastSequence();
         long webShellCutAt = webShellCut.lastSequence();
         // Release only now, so the deny cannot land before the cut.
+        // 切断前に拒否が届かないよう、この時点で初めて解放する。
         releaseHook();
         awaitDenied();
         awaitCompleted(session, turn);
@@ -221,6 +240,9 @@ class HostedHookStreamGapIT {
     /**
      * The denial reaches the model as one tool result for the emitted call.
      * A duplicated delivery, or a second physical call, would add another.
+     *
+     * 出力済みの呼び出しに対応する一つのツール結果として拒否がモデルに届く。重複配送や実処理の再
+     * 呼び出しがあれば結果がもう一つ増える。
      */
     private long denialResults() {
         long count = 0;
@@ -254,6 +276,11 @@ class HostedHookStreamGapIT {
      * denied call's single failed terminal, after the cut, and one
      * completion, so a ledger that lost the deny or duplicated it reddens
      * even when transport matches it.
+     *
+     * 再開したビューは切断中の欠落を埋め、一件の完了を含む。バイト単位の台帳一致は continueFrom
+     * で確認する。ここでは Hook に保留されたターンが残した内容、すなわち切断後の拒否された呼び出しの
+     * 失敗終端が一件、完了が一件であることを明示する。転送が台帳どおりでも、台帳で拒否の欠落や重複が
+     * あれば失敗する。
      */
     private void assertResumedView(List<JsonNode> union, long cutAt) {
         assertThat(union.size())
@@ -507,7 +534,7 @@ class HostedHookStreamGapIT {
         return result;
     }
 
-    /** The Session stream's committed public events, in sequence. */
+    /** The Session stream's committed public events, in sequence. （Session ストリームのコミット済み公開イベントをシーケンス順に並べる。） */
     private List<Map<String, Object>> ledger(String session) {
         return jdbc.queryForList("SELECT schema_version, projection_version,"
                 + " sequence_id, CAST(event_id AS CHAR) AS event_id,"
@@ -521,7 +548,7 @@ class HostedHookStreamGapIT {
                 + " stream_id = '' ORDER BY sequence_id", tenant, session);
     }
 
-    /** One ledger row exactly as the surface serves it. */
+    /** One ledger row exactly as the surface serves it. （公開インターフェースの返却形式どおりの台帳行一件。） */
     private JsonNode served(Map<String, Object> row, String surface)
             throws IOException {
         boolean web = "webshell".equals(surface);
@@ -591,6 +618,10 @@ class HostedHookStreamGapIT {
      * One client of a Session's public or WebShell event stream. It owns its
      * HttpClient, so {@link #abort} cuts the connection mid-stream the way a
      * lost client does; {@link #frames} is everything it read.
+     *
+     * Session の公開イベントストリームまたは WebShell イベントストリームを読むクライアント一つ。
+     * 自身の HttpClient を持つため、abort はクライアントを失った場合と同じようにストリームの途中で
+     * 接続を切る。frames は読み取った内容すべてを保持する。
      */
     private final class Observer {
         private final List<JsonNode> frames = new CopyOnWriteArrayList<>();
@@ -678,7 +709,7 @@ class HostedHookStreamGapIT {
                     : frames.get(frames.size() - 1).path("sequence").asLong();
         }
 
-        /** The server has served this client at least its first frame. */
+        /** The server has served this client at least its first frame. （このクライアントにサーバーの最初のフレームが少なくとも一つ届いている。） */
         void awaitFirstFrame() {
             await().atMost(Duration.ofSeconds(60))
                     .pollInterval(Duration.ofMillis(250)).untilAsserted(() -> {
@@ -700,6 +731,11 @@ class HostedHookStreamGapIT {
          * duplicate, each frame exactly its committed row. A cursor the
          * server ignores replays the cut client's frames and reddens this on
          * the duplicate, not on a timeout.
+         *
+         * 再開したクライアントが台帳の末尾まで読んだ後、そのフレームを切断前のフレームに続ける。
+         * 全体は 1 から始まる連続したシーケンスで、欠落も重複もなく、各フレームが対応するコミット済み行
+         * に完全一致する必要がある。サーバーがカーソルを無視すれば切断前の内容が再生され、待ち時間の満了
+         * 前に重複で検査が失敗する。
          */
         List<JsonNode> continueFrom(Observer cut, String session)
                 throws Exception {
@@ -735,6 +771,7 @@ class HostedHookStreamGapIT {
                 observer.client.shutdownNow();
             } catch (RuntimeException ignored) {
                 // The client is already closed.
+                // クライアントはすでに閉じている。
             }
         }
         saveEvidence();
@@ -759,6 +796,7 @@ class HostedHookStreamGapIT {
             HostedDurableWorkers.stop(temporary.resolve("broker"), json);
         } catch (Exception stopped) {
             // The worker directory is already gone.
+            // ワーカーのディレクトリはすでに存在しない。
         }
         try {
             if (hookRoot != null) {
@@ -778,6 +816,7 @@ class HostedHookStreamGapIT {
             }
         } catch (IOException ignored) {
             // Best effort: a still-populated unit keeps the subtree.
+            // 後片付けは可能な範囲で行う。ユニット内にまだプロセスがいればサブツリーは残る。
         }
         http.close();
     }
@@ -811,6 +850,7 @@ class HostedHookStreamGapIT {
             }
         } catch (IOException ignored) {
             // Evidence is best effort; the assertions already reported.
+            // 証跡の収集は可能な範囲にとどめる。アサーションの結果はすでに報告されている。
         }
     }
 }

@@ -100,6 +100,7 @@ it('isolates diagnostics from concurrent directory sources and the one-shot load
     roots.map(async (root) => {
       await fs.mkdir(root, { recursive: true });
       // A root-level SKILL.md produces a deterministic discovery warning.
+      // ルート直下の SKILL.md については、探索結果によらず決まった警告を出す。
       await fs.writeFile(
         path.join(root, 'SKILL.md'),
         '---\ndescription: misplaced\n---\nBody',

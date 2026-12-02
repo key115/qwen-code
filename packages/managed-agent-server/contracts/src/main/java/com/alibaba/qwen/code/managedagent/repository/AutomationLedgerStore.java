@@ -51,7 +51,7 @@ public interface AutomationLedgerStore {
             long definitionRevision, long fence, int attempts,
             long nextRetryAt, String lastError, long createdAt,
             long updatedAt) {
-        /** A fresh decision of one occurrence of the definition as held. */
+        /** A fresh decision of one occurrence of the definition as held. （定義の取得時点の内容に基づく、実行予定 1 回分の新しい判断。） */
         public static OccurrenceRow decision(ScheduleRow definition,
                 String occurrenceKey, Long slot, String trigger,
                 String outcome, String reason, long fence, long now) {
@@ -96,7 +96,7 @@ public interface AutomationLedgerStore {
     public SchedulePage listReadableSchedules(String tenantId, String actorId,
             ScheduleCursor cursor, int limit);
 
-    /** Session-scoped page for the internal writer-binding routes. */
+    /** Session-scoped page for the internal writer-binding routes. （書き手を紐付ける内部ルートで使う Session 単位のページ。） */
     public SchedulePage listSessionSchedules(String tenantId, String sessionId,
             ScheduleCursor cursor, int limit);
 

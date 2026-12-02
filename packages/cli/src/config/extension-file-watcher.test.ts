@@ -289,9 +289,15 @@ describe('ExtensionFileWatcher', () => {
       watcher.startWatching();
 
       // First successful read establishes baseline (undefined→2), no change.
+      //
+      // 日本語
+      // 最初に読み取れた世代（undefined → 2）は比較の基準になり、変更とは扱わない。
       expect(refreshState.markExtensionsChanged).not.toHaveBeenCalled();
 
       // A subsequent real generation change IS detected.
+      //
+      // 日本語
+      // その後、実際に世代が変わった場合は検出する。
       mockReadFileSync.mockReturnValue('{"generation":3}');
       vi.advanceTimersByTime(30_000);
 
@@ -306,6 +312,9 @@ describe('ExtensionFileWatcher', () => {
 
   it('does not fire a change notification when the store writes its first snapshot on a fresh install', () => {
     // Fresh install: state.json does not exist yet, so baseline is undefined.
+    //
+    // 日本語
+    // 新規インストールでは state.json がまだ存在しないため、比較の基準は undefined。
     mockReadFileSync.mockImplementationOnce(() => {
       const err = new Error('ENOENT') as NodeJS.ErrnoException;
       err.code = 'ENOENT';
@@ -318,12 +327,18 @@ describe('ExtensionFileWatcher', () => {
       refreshState,
     );
     // The extension store initializes and writes generation:0.
+    //
+    // 日本語
+    // 拡張機能ストアが初期化され、generation:0 を書き込む。
     mockReadFileSync.mockReturnValue('{"generation":0}');
 
     try {
       watcher.startWatching();
 
       // undefined→0 is baseline establishment, not a change (#7029).
+      //
+      // 日本語
+      // undefined → 0 は比較の基準を作る処理であり、変更ではない（#7029）。
       expect(refreshState.markExtensionsChanged).not.toHaveBeenCalled();
     } finally {
       watcher.stopWatching();

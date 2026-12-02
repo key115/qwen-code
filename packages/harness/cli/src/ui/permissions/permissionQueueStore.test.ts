@@ -14,6 +14,10 @@
  * and delivers results through the handler's `onToolCheckResult`, whose
  * store-side effects the recheck cases below cover instead.
  */
+// 以前のテスト群にあった recheckAll の 4 ケース（キュー内全項目への通知、settleDeny ポリシーの転送、再チェックが自身の項目を削除した場合の反復の安全性、空キューでは何もしないこと）は取り除いた。
+// PermissionRequestItem に対する旧 push、remove、recheckAll に依存していたため。
+// 現在は権限モジュールが再チェックを行い、ハンドラーの onToolCheckResult で結果を渡す。
+// ストア自身は再チェックを開始しないので、その結果によるストアの変化は後続のテストで検証する。
 
 import { describe, it, expect, vi } from 'vitest';
 import { createPermissionQueueStore } from './permissionQueueStore.js';
@@ -21,10 +25,12 @@ import type { PermissionQueueStore } from './permissionQueueStore.js';
 import type { AskPrompt, PermissionUpdate } from '@qwen-code/core';
 
 /** The context shape the permission module hands to the store's ask handler. */
+// 権限モジュールがストアの確認ハンドラーに渡すコンテキストの形式。
 type HostAskContext = Parameters<PermissionQueueStore['askHandler']>[0];
 
 interface TestAskContext extends HostAskContext {
   /** Simulate the module delivering a fresh check result for this call. */
+  // この呼び出しへの新しいチェック結果がモジュールから届く場合を模擬する。
   deliverRecheck(result: HostAskContext['toolCheckResult']): void;
 }
 
@@ -83,6 +89,7 @@ function makeAskContext(
 }
 
 /** Let the handler reach the presenter, which it does across an await. */
+// ハンドラーの await が終わり、表示処理に到達するまで待つ。
 async function untilQueued(
   store: PermissionQueueStore,
   toolUseId: string,
@@ -102,6 +109,8 @@ const REMEMBER_RULE: PermissionUpdate = {
 // A write-tool prompt appends its mode change at the end of the suggestion
 // list; remembering has to report it together with the rule, not just the
 // first suggestion.
+// 書き込みツールのプロンプトは候補一覧の末尾にモード変更を追加する。
+// 選択を記憶する際は、先頭の候補だけでなく、そのモード変更もルールとともに報告する必要がある。
 const REMEMBER_MODE: PermissionUpdate = {
   type: 'setMode',
   destination: 'session',
@@ -155,6 +164,7 @@ describe('createPermissionQueueStore', () => {
     disposeA();
     expect(() => disposeA()).not.toThrow();
     // The other prompt is untouched.
+    // 他のプロンプトは変更されない。
     expect(ids(store)).toEqual(['b']);
     expect(store.size).toBe(1);
   });
@@ -195,7 +205,7 @@ describe('createPermissionQueueStore', () => {
 
     unsubscribe();
     store.presentProxied(makePrompt('b'), makeProxiedSettlements());
-    expect(listener).toHaveBeenCalledTimes(1); // no additional call
+    expect(listener).toHaveBeenCalledTimes(1); // no additional call（追加の呼び出しはない。）
   });
 
   it('returns new snapshot reference on each mutation', () => {
@@ -228,6 +238,7 @@ describe('createPermissionQueueStore', () => {
       const found = store.getById('target');
       expect(found?.toolUseId).toBe('target');
       // It is the queued prompt itself, the one the snapshot shows.
+      // スナップショットに表示される、キュー内のプロンプトそのもの。
       expect(found).toBe(store.getSnapshot()[1]);
     });
 
@@ -241,6 +252,7 @@ describe('createPermissionQueueStore', () => {
   // ==========================================================================
   // askHandler: the local module's path into the queue
   // ==========================================================================
+  // askHandler はローカルモジュールからキューに入る経路。
 
   describe('askHandler', () => {
     it('enqueues the prompt and resolves approved when the user approves', async () => {
@@ -259,6 +271,7 @@ describe('createPermissionQueueStore', () => {
       queued?.approve();
       await expect(pending).resolves.toEqual({ kind: 'approved' });
       // Settling took the prompt off screen.
+      // 応答を確定するとプロンプトが画面から消えた。
       expect(store.size).toBe(0);
     });
 
@@ -288,6 +301,7 @@ describe('createPermissionQueueStore', () => {
       store.getById('a')?.approve({ scope: 'session' });
       expect(onRemember).toHaveBeenCalledTimes(1);
       // The full list, the trailing setMode included — not just the first.
+      // 最初の項目だけでなく、末尾の setMode を含む一覧全体。
       expect(onRemember).toHaveBeenCalledWith('session', suggestions);
       await expect(pending).resolves.toEqual({ kind: 'approved' });
     });
@@ -411,6 +425,7 @@ describe('createPermissionQueueStore', () => {
       });
 
       // Replaced in place: new copy and projection, same slot in the queue.
+      // キュー内の位置を保ちながら、新しいコピーと新しい表示用データに置き換える。
       expect(ids(store)).toEqual(['first', 'mid', 'last']);
       const refreshed = store.getById('mid');
       expect(refreshed?.reason.message).toBe('Updated copy');
@@ -418,6 +433,7 @@ describe('createPermissionQueueStore', () => {
       expect(store.size).toBe(3);
 
       // The prompt still settles normally after a refresh.
+      // 更新後も通常どおりプロンプトへの応答を確定できる。
       refreshed?.approve();
       await expect(pending).resolves.toEqual({ kind: 'approved' });
       expect(ids(store)).toEqual(['first', 'last']);
@@ -427,6 +443,7 @@ describe('createPermissionQueueStore', () => {
   // ==========================================================================
   // presentProxied settlements (the remote-controller path)
   // ==========================================================================
+  // presentProxied での応答の確定（リモートコントローラーの経路）。
 
   describe('presentProxied settlements', () => {
     it('forwards the user actions to the worker-side callbacks', () => {
@@ -450,6 +467,7 @@ describe('createPermissionQueueStore', () => {
       expect(settlements.abort).toHaveBeenCalledTimes(1);
 
       // Only the disposer takes a proxied prompt off screen.
+      // 中継されたプロンプトを画面から取り除くのは後始末の関数だけ。
       expect(store.size).toBe(1);
       dispose();
       expect(store.size).toBe(0);
@@ -463,6 +481,7 @@ describe('createPermissionQueueStore', () => {
 
       // The rule lives on the worker, so the remember travels in the approval,
       // not through the local onRemember hook.
+      // ルールはワーカー側にあるため、記憶する指示はローカルの onRemember フックを経由せず、承認結果に含めて渡す。
       store.getById('r')?.approve({ scope: 'session' });
       expect(onRemember).not.toHaveBeenCalled();
       expect(settlements.approve).toHaveBeenCalledWith(undefined, 'session');

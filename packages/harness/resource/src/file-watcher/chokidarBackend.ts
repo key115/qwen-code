@@ -19,6 +19,7 @@ import type {
 } from './types.js';
 
 // Per-entry traversal warnings do not prevent Chokidar from reaching ready.
+// 個々のエントリーの走査で警告があっても、Chokidar は ready 状態に到達できる。
 const recoverableScanErrors = new Set([
   'ENOENT',
   'ENOTDIR',
@@ -34,6 +35,7 @@ async function closeWatcher(watcher: ChokidarWatcher): Promise<void> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     // Chokidar close can hang on macOS; bound cleanup without delaying failure.
+    // macOS では Chokidar の終了処理が止まることがある。失敗の通知を遅らせないよう、後片付けに時間制限を設ける。
     await Promise.race([
       watcher.close(),
       new Promise<void>((resolve) => { timer = setTimeout(resolve, 2000); }),
@@ -44,6 +46,7 @@ async function closeWatcher(watcher: ChokidarWatcher): Promise<void> {
 }
 
 /** Shared Chokidar backends grouped by traversal depth, with per-anchor reference counts. */
+// 走査の深さごとに Chokidar バックエンドを共有し、参照数は監視起点ごとに管理する。
 export class ChokidarBackendPool {
   private readonly anchorCounts = new Map<string, number>();
   private readonly watchers = new Map<string, ChokidarWatcher>();
@@ -78,6 +81,8 @@ export class ChokidarBackendPool {
     );
     // Give per-file OS watch handles a moment to attach; chokidar's ready
     // event can precede them on macOS.
+    // macOS では chokidar の ready イベントが OS のファイル監視ハンドルの
+    // 登録より先に届く場合があるため、少し待つ。
     if (backends.length > 0) {
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
@@ -157,6 +162,8 @@ export class ChokidarBackendPool {
       ignorePermissionErrors: true,
       // Content anchors are canonical and keep following nested symlinks.
       // Flat entry guards must observe the symlink itself instead.
+      // 内容を監視する起点には正規パスを使い、その配下のシンボリックリンクも引き続きたどる。
+      // エントリーを見守る親の監視では、シンボリックリンクそのものを観測する。
       followSymlinks: !flat,
       usePolling,
       ...(usePolling ? { interval, binaryInterval: interval } : {}),
@@ -165,6 +172,9 @@ export class ChokidarBackendPool {
         // Special files (sockets, FIFOs, devices) break fs.watch on some
         // platforms; .git trees are noise. Directories and stats-less
         // pre-checks must pass so traversal continues.
+        // 一部の環境では特殊ファイル（ソケット、FIFO、デバイス）を fs.watch で
+        // 監視できず、.git 配下の変更も対象外でよい。走査は続行できるよう、ディレクトリと
+        // stat 情報をまだ取得していない事前チェックは通す。
         if (
           stats &&
           !stats.isFile() &&
@@ -181,6 +191,8 @@ export class ChokidarBackendPool {
     });
     // Bind before add() can start scanning. Cache the outcome because ready is
     // emitted only once; a later ready() call must not wait for a second event.
+    // add() が走査を始める前に購読する。ready は一度しか発生しないため
+    // 結果を保持し、後から呼ばれた ready() も同じ結果を受け取れるようにする。
     let cancel!: () => void;
     const anchors = new Set<string>();
     let closing: Promise<void> | undefined;
@@ -216,6 +228,8 @@ export class ChokidarBackendPool {
       };
       // Public Chokidar events expose ready, not per-directory scan progress.
       // Bound the first ready wait, including silent/ignored scanner failures.
+      // Chokidar の公開イベントで分かるのは ready に達したことだけで、ディレクトリごとの走査状況は取得できない。
+      // 走査の失敗が通知されなかった場合や無視された場合も含め、最初の ready を待つ時間に上限を設ける。
       const timer = setTimeout(() => {
         const paths = [...anchors];
         const error = Object.assign(new Error(
@@ -229,6 +243,8 @@ export class ChokidarBackendPool {
     });
     // Errors may arrive before ready() is awaited. Keep the rejection for that
     // caller without creating an unhandled rejection in the meantime.
+    // ready() が待機を始める前にもエラーは届く。後で呼び出し元に拒否を
+    // 返せるよう保持し、それまでの間に未処理の拒否が発生するのを防ぐ。
     void promise.catch(() => undefined);
     this.readiness.set(watcher, { promise, cancel, close, anchors });
     watcher.on('add', (path) => this.onEvent('add', path));

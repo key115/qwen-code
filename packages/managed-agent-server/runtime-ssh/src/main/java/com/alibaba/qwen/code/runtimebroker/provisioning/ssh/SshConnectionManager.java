@@ -41,7 +41,7 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
-/** Owns SSH control sockets and ephemeral forwarding addresses, never remote workers. */
+/** Owns SSH control sockets and ephemeral forwarding addresses, never remote workers. （SSH の制御ソケットと一時的なポート転送先を所有する。リモートワーカーは所有しない。） */
 public final class SshConnectionManager implements SshConnections {
     private static final System.Logger LOG = System.getLogger(SshConnectionManager.class.getName());
     private static final int RECORD_LIMIT = 64 * 1024;
@@ -107,7 +107,7 @@ public final class SshConnectionManager implements SshConnections {
         Runtime.getRuntime().addShutdownHook(exitHook);
     }
 
-    /** Sends credentials only through SSH stdin; command arguments contain trusted paths alone. */
+    /** Sends credentials only through SSH stdin; command arguments contain trusted paths alone. （認証情報は SSH の標準入力だけで渡す。コマンド引数に含めるのは信頼済みのパスだけである。） */
     public Map<String, Object> bootstrap(SshRuntimeNode node, Map<String, Object> fields) {
         return bootstrap(node, fields, false);
     }
@@ -184,7 +184,7 @@ public final class SshConnectionManager implements SshConnections {
         }
     }
 
-    /** Used only after the routing provisioner has selected an explicitly direct provider. */
+    /** Used only after the routing provisioner has selected an explicitly direct provider. （ルーティングを行うプロビジョナーが明示的に直接接続するプロバイダーを選択した後だけ使う。） */
     public synchronized void registerDirect(RuntimeLease lease) {
         requireOpen();
         if (routes.containsKey(leaseKey(lease))) {
@@ -193,7 +193,7 @@ public final class SshConnectionManager implements SshConnections {
         direct.add(leaseKey(lease));
     }
 
-    /** Returns only a transport address; the lease retains its original remote origin. */
+    /** Returns only a transport address; the lease retains its original remote origin. （転送用のアドレスだけを返す。リースには元のリモートオリジンを維持する。） */
     public URI resolveEndpoint(RuntimeLease lease) {
         requireOpen();
         Route route = routes.get(leaseKey(lease));
@@ -221,6 +221,9 @@ public final class SshConnectionManager implements SshConnections {
                 int port = availablePort();
                 Forward pending = new Forward(URI.create("http://127.0.0.1:" + port), false);
                 // A lost control reply must still leave enough evidence to cancel the listener.
+                //
+                // 日本語
+                // 制御応答を失ってもリスナーを取り消せるだけの情報を残す必要がある。
                 recordForward(connection, route.endpoint(), pending);
                 List<String> command = control(route.node(), connection.socket(), "forward");
                 command.add("-L");
@@ -613,6 +616,9 @@ public final class SshConnectionManager implements SshConnections {
         for (Object lock : pending) {
             synchronized (lock) {
                 // A late launch must finish cleanup before the controller lock changes owner.
+                //
+                // 日本語
+                // 起動が遅れて完了する場合は、コントローラーのロックが別の所有者に移る前に後始末を終える。
             }
         }
         synchronized (this) {
@@ -645,6 +651,9 @@ public final class SshConnectionManager implements SshConnections {
             runner.run(List.copyOf(command), new byte[0], Duration.ofSeconds(5));
         } catch (RuntimeException ignored) {
             // Closing a control socket cannot establish remote worker stop proof.
+            //
+            // 日本語
+            // 制御ソケットを閉じたことは、リモートワーカーが停止した証拠にはならない。
             LOG.log(System.Logger.Level.WARNING,
                     "SSH control socket cleanup failed ({0})", ignored.getClass().getSimpleName());
         }

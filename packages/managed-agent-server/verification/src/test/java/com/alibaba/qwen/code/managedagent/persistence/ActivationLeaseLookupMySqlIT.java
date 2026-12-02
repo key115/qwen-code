@@ -19,6 +19,10 @@ import static org.assertj.core.api.Assertions.assertThat;
  * times a minute for every resident Session. Renewals update that row in
  * place, so it is as old as the activation; the read must not walk back over
  * the transactions committed since.
+ *
+ * 有効化の更新では、常駐するセッションごとに毎分3回、現在の有効化行を読む。更新は同じ行を上書き
+ * するため、この行は有効化時点から存在する。その後にコミットされたトランザクションを読み取り時に
+ * さかのぼってはならない。
  */
 class ActivationLeaseLookupMySqlIT {
     private static final String TENANT = "tenant";
@@ -33,6 +37,8 @@ class ActivationLeaseLookupMySqlIT {
             var rows = new JournalStoreRows(jdbc, null);
             // An earlier activation and its history, then the current one:
             // installed, renewed once by a later transaction, then history.
+            // 先の有効化とその履歴を置き、次に現在の有効化を設置する。後続のトランザクションで1回更新し、
+            // さらに履歴を追加する。
             var journal = new ArrayList<Object[]>();
             journal.add(transaction(1, 1, "installActivation", activation("earlier", 1, 1)));
             for (int revision = 2; revision <= 100; revision++) {

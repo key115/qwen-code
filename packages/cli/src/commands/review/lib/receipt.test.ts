@@ -40,6 +40,8 @@ describe('parseReceiptIds', () => {
   it('does not throw on valid JSON that is not an object (null, number, array, string)', () => {
     // `JSON.parse('null')` succeeds; dereferencing it would break the
     // never-throws contract.
+    // `JSON.parse('null')` は成功する。
+    // その結果のプロパティをそのまま読むと、例外を投げないという契約が崩れる。
     expect(parseReceiptIds('null')).toEqual([]);
     expect(parseReceiptIds('42')).toEqual([]);
     expect(parseReceiptIds('"x"')).toEqual([]);

@@ -1,4 +1,6 @@
 //! Bounded, read-only dialog identities for PID-scoped window discovery.
+//!
+//! PID を指定したウィンドウ探索用に、対象を限定してダイアログの識別情報を読み取る。
 
 use core_foundation::base::{CFRelease, CFTypeRef};
 use std::collections::HashSet;

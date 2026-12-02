@@ -25,6 +25,7 @@ import { FileSystemWatcher } from '../../file-watcher/fileWatcher.js';
 import type { UserResourceOptions } from '../core/userResource.js';
 
 /** Mimics a session: process user resource, Skill view and project handle. */
+// プロセス共有のユーザーリソース、スキルのビュー、プロジェクトハンドルを使ってセッションを模擬する。
 function session(
   service: ResourceService,
   options: ProjectResourceOptions & UserResourceOptions,
@@ -51,6 +52,7 @@ function session(
     },
     get watcherReady() {
       // Watching is armed only after the initial load, like the old handle.
+      // 旧ハンドルと同様、初回読み込みが完了してから監視を始める。
       return composeReady().then(() =>
         Promise.all([
           user.watcherReady,
@@ -184,6 +186,7 @@ it('shares user Skills and Commands across different cwd contexts with real watc
       })
       .toEqual(['Updated skill', 'Updated skill']);
     // User watchers belong to the service, not the remaining session.
+    // ユーザーリソースの監視は、残ったセッションではなくサービスが管理する。
     await service.dispose();
     await first.release();
     await writeFile(
@@ -277,6 +280,7 @@ it('initializes and reloads valid skills beside links with ENOTDIR targets', asy
   await mkdir(join(root, 'external'));
   await mkdir(valid);
   // The customer's intermediate "skills" component was a file, not a directory.
+  // 利用者の環境では、パスの途中の "skills" がディレクトリではなくファイルだった。
   await writeFile(target, 'not a directory');
   for (let i = 0; i < 12; i++) {
     await symlink(join(target, `bad-${i}`), join(skills, `bad-${i}`));
@@ -317,6 +321,7 @@ it('initializes and reloads valid skills beside links with ENOTDIR targets', asy
     });
 
     // Repair the malformed target and recreate its directory entry to notify the watcher.
+    // 正しくなかった対象を修復し、ディレクトリエントリーを再作成して監視に知らせる。
     await unlink(target);
     await mkdir(join(target, 'bad-0'), { recursive: true });
     await writeFile(

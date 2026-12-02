@@ -17,6 +17,9 @@ import {
 // copies. This holds the shared argument surface, control-plane wiring and
 // connect → wait-for-signal → disconnect lifecycle; each provider supplies only
 // its adapter factory and its user-facing strings.
+// #17173 R1-16。
+// 管理用のメールと DingTalk のコマンドがほぼ同じコードだったため、共通の引数、制御プレーンとの接続、接続してシグナルを待ってから切断する流れをここにまとめる。
+// 各プロバイダーはアダプターの生成と利用者に表示する文面だけを渡す。
 
 export interface ManagedChannelArgs {
   name: string;
@@ -30,6 +33,7 @@ export interface ManagedChannelArgs {
 }
 
 /** The lifecycle surface every managed adapter exposes to the command. */
+// すべての管理対象アダプターがコマンドに提供するライフサイクル操作。
 export interface ManagedChannelRuntime {
   readonly generation: number | undefined;
   connect(): Promise<void>;
@@ -38,10 +42,14 @@ export interface ManagedChannelRuntime {
 
 export interface ManagedChannelCommandSpec {
   /** The yargs command string, e.g. 'managed-dingtalk <name>'. */
+  // yargs に登録するコマンド文字列。
+  // 例は managed-dingtalk <name>。
   command: string;
   /** The configured channel type this command serves. */
+  // このコマンドが扱う、設定上のチャネルの種類。
   adapterType: 'email' | 'dingtalk' | 'github' | 'wecom';
   /** Display label used in the type-refusal and running messages. */
+  // チャネルの種類が合わない場合や実行中のメッセージに使う表示名。
   label: string;
   nameDescribe: string;
   cwdDescribe: string;
@@ -49,6 +57,8 @@ export interface ManagedChannelCommandSpec {
    * Builds the provider adapter. `cwd` is the raw `--cwd` argument (the proxy
    * resolution reads it), distinct from the resolved `channel.config.cwd`.
    */
+  // プロバイダーのアダプターを作る。
+  // cwd はプロキシの解決に使う --cwd 引数の生の値で、解決済みの channel.config.cwd とは区別する。
   createAdapter: (
     channel: ParsedChannel,
     controlPlane: HttpManagedChannelControlPlane,

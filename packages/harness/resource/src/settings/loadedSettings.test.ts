@@ -17,6 +17,7 @@ import {
 import type { Settings, MergedSettings } from './settingsSchema.js';
 const host: LoadedSettingsHost = {
   // This host tests adoption/persistence only; schema defaults are covered separately.
+  // このホストでは設定の採用と永続化だけをテストする。スキーマの既定値は別途確認する。
   merge: (user, project, trusted, local, flag) =>
     ({
       ...user,

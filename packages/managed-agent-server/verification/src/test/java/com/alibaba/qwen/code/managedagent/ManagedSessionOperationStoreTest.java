@@ -38,6 +38,9 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /**
  * Delivery states of an operation on a store that no worker scans, with a
  * deliberately skewed application clock. Claim deadlines use database time.
+ *
+ * ワーカーが走査しないストア上の操作の配送状態を検証する。アプリの時計は意図的にずらし、
+ * 処理権の期限判定にはデータベース時刻を使う。
  */
 class ManagedSessionOperationStoreTest {
     private static final String TENANT = "operation-store";
@@ -66,6 +69,7 @@ class ManagedSessionOperationStoreTest {
 
         // The same worker claims again after its lease expired, so only the
         // newer claim may finish.
+        // リースの失効後に同じワーカーが再取得する。処理を完了できるのは新しい処理権だけである。
         now.addAndGet(200);
         assertThat(targets(store)).isEmpty();
         jdbc.update("UPDATE ma_operation SET claim_until = ? WHERE operation_id = ?", new java.sql.Timestamp(0), operationId);
@@ -114,6 +118,8 @@ class ManagedSessionOperationStoreTest {
     // The budget-exhausted terminal write: the operation row fails closed
     // with its cause kept, the Session keeps its pending status, and no
     // scanner ever re-drives the row.
+    // 試行上限に達したときの終端書き込み。操作行は原因を保持して失敗で確定し、セッションは保留状態を
+    // 維持する。以後、走査でこの行を再実行することはない。
     @Test
     void aFailedTerminationKeepsTheSessionPendingAndStopsRedriving() {
         ManagedAgentStore store = store();
@@ -128,6 +134,8 @@ class ManagedSessionOperationStoreTest {
 
         // Fencing: another owner, a mismatched generation, or an expired
         // lease cannot terminate the operation.
+        // フェンスにより、異なる所有者、世代の不一致、失効済みリースのいずれの場合も操作の終了を拒否
+        // する。
         assertThat(store.failOperation(TENANT, sessionId, operationId,
                 "other", claimed.claimGeneration(), "some_code")).isFalse();
         assertThat(store.failOperation(TENANT, sessionId, operationId,
@@ -153,6 +161,7 @@ class ManagedSessionOperationStoreTest {
                 .isEqualTo("session_lifecycle_delivery_failed");
         // The contract requires a receipt on every confirmed row; it
         // certifies nothing here.
+        // 契約上、確定を確認できたすべての行には受領記録が必要だが、ここでその受領記録は何も証明しない。
         assertThat(failed.receiptId()).startsWith("rcpt_");
         assertThat(failed.leaseOwner()).isNull();
         assertThat(store.requireSession(TENANT, sessionId).status())
@@ -172,6 +181,10 @@ class ManagedSessionOperationStoreTest {
     // original pre-operation status so its settle runs the same steps
     // (review round 9, R9-3). A different kind stays refused, and a Session
     // with a live operation still cannot double-close.
+    // クローズが終端失敗になっても、セッションを永久にクローズできなくしてはならない。
+    // 未完了の操作がない場合は同じ種別を新しい冪等性キーで再受理し、失敗した操作が保持していた開始前の
+    // 状態を新しい操作に引き継いで、同じ段階を経て確定する（レビュー第 9 回、R9-3）。
+    // 別種別は引き続き拒否し、セッションで操作が進行中なら二重クローズも拒否する。
     @Test
     void aFailedTerminationLeavesTheSessionReclosable() {
         ManagedAgentStore store = store();
@@ -196,6 +209,8 @@ class ManagedSessionOperationStoreTest {
                 .isNotEqualTo(operationId);
         // The re-admitted close owes the steps the failed attempt was owed:
         // the Session was ACTIVE when the first close began.
+        // 最初のクローズ開始時にセッションは ACTIVE だったため、再受理したクローズも失敗した試行に必要だ
+        // った段階をすべて実行する。
         assertThat(readmitted.operation().sessionStatusBefore())
                 .isEqualTo("ACTIVE");
         assertThat(store.requireSession(TENANT, sessionId).status())
@@ -205,6 +220,8 @@ class ManagedSessionOperationStoreTest {
 
         // A different kind stays refused: the re-admitted close is open,
         // and the open-operation barrier blocks the delete.
+        // 再受理したクローズは未完了なので、未完了操作に対する受付制限が削除を止める。
+        // 異なる種別は引き続き拒否される。
         assertThatThrownBy(() -> store.beginOperation(TENANT, sessionId,
                 OperationKind.DELETE, "", "delete", "digest"))
                 .isInstanceOfSatisfying(ManagedAgentException.class, error ->
@@ -215,6 +232,8 @@ class ManagedSessionOperationStoreTest {
     // The v1 resumption rebinds the fence row the failed operation's
     // terminal write released rather than inserting a duplicate, and the
     // phase stays LIFECYCLE_ONLY.
+    // v1 の再開では重複行を挿入せず、失敗した操作の終端書き込みが解放したフェンス行を結び直す。
+    // フェーズは LIFECYCLE_ONLY のままである。
     @Test
     void aFailedV1TerminationLeavesTheSessionReclosable() {
         ManagedAgentStore store = workspaceStore();
@@ -231,6 +250,8 @@ class ManagedSessionOperationStoreTest {
                         .build()).sessionId());
         // D3: these witness v1 termination mechanics, so the Session rides
         // external-files (ordinary files is v2 now).
+        // D3。ここでは v1 の終了処理を観測するため、セッションは external-files を使用する。
+        // 通常の files はすでに v2 である。
         jdbc.update("UPDATE ma_session SET tool_profile = ? WHERE tenant_id = ? AND session_id = ?",
                 WorkspaceToolProfiles.EXTERNAL_FILES, TENANT, sessionId);
         String operationId = store.beginWorkspaceLifecycle(TENANT, sessionId,
@@ -270,6 +291,12 @@ class ManagedSessionOperationStoreTest {
     // drainHarnessSession's authorization (isHarnessDraining), so a terminal
     // fail that flipped it would certify a drain that never happened (review
     // round 5, R5-5; restated round 6).
+    // プロトコル v1 の受付は ma_session_head に LIFECYCLE_ONLY の処理権の写しを作成し、
+    // 各再スケジュール処理はこれを操作と同期させる。失敗した操作は二度と実行されないため、終端書き込み
+    // でその処理権を解除する必要がある。フェーズ自体は LIFECYCLE_ONLY のままにする。DRAINING
+    // を書くのは実際の効果を確認した完了経路だけで、このフェーズだけが drainHarnessSession を許可する
+    // 根拠（isHarnessDraining）である。終端失敗で切り替えると、実行していないドレインを証明してしまう
+    // （レビュー第 5 回 R5-5、第 6 回で再提示）。
     @Test
     void aFailedTerminationReleasesTheLifecycleClaimMirror() {
         ManagedAgentStore store = workspaceStore();
@@ -277,6 +304,9 @@ class ManagedSessionOperationStoreTest {
         // creation transaction (JdbcManagedWorkspaceRegistry.resolveForCreation
         // requires one), and this suite builds the store without Spring
         // proxies, so the call is wrapped explicitly.
+        // insertWorkspaceSessionCommand は作成トランザクション内でワークスペースを解決する。
+        // JdbcManagedWorkspaceRegistry.resolveForCreation はこのトランザクションが必要で、このテストは
+        // Spring プロキシを使わずストアを構築するため、呼び出しを明示的にトランザクションで囲む。
         var transactions = new TransactionTemplate(
                 new DataSourceTransactionManager(dataSource));
         String sessionId = transactions.execute(ignored ->
@@ -290,6 +320,8 @@ class ManagedSessionOperationStoreTest {
                         .build()).sessionId());
         // D3: these witness v1 termination mechanics, so the Session rides
         // external-files (ordinary files is v2 now).
+        // D3。ここでは v1 の終了処理を観測するため、セッションは external-files を使用する。
+        // 通常の files はすでに v2 である。
         jdbc.update("UPDATE ma_session SET tool_profile = ? WHERE tenant_id = ? AND session_id = ?",
                 WorkspaceToolProfiles.EXTERNAL_FILES, TENANT, sessionId);
         String operationId = store.beginWorkspaceLifecycle(TENANT, sessionId,
@@ -302,6 +334,7 @@ class ManagedSessionOperationStoreTest {
         OperationRecord claimed = store.claimOperation(TENANT, sessionId,
                 operationId, "worker", Duration.ofSeconds(30)).orElseThrow();
         // The claim mirrors the operation lease onto the fence row.
+        // 処理権取得時に操作のリースをフェンス行にも反映する。
         assertThat(jdbc.queryForObject("SELECT claim_lease_until FROM"
                         + " ma_session_head", Long.class))
                 .isNotNull();
@@ -318,6 +351,9 @@ class ManagedSessionOperationStoreTest {
         // drain authorization: the phase stays LIFECYCLE_ONLY, so
         // isHarnessDraining stays false for a Session whose worker stop was
         // never verified.
+        // 写しから停止した操作の処理権を解除しても、ドレインの許可は発行しない。フェーズを
+        // LIFECYCLE_ONLY に保つため、ワーカーの停止を確認していないセッションで isHarnessDraining
+        // が真になることはない。
         assertThat(jdbc.queryForObject("SELECT phase FROM"
                         + " ma_session_head", String.class))
                 .isEqualTo("LIFECYCLE_ONLY");
@@ -333,6 +369,9 @@ class ManagedSessionOperationStoreTest {
     // but records the wait so the terminal budget only counts attempts that
     // could have made progress; the plain retry and block paths leave the
     // baseline alone. A blocked CLOSE stays re-drivable.
+    // 試行上限から除外する再スケジュールも、待ち時間を延ばす試行回数は維持する。一方で待機分を別途記録
+    // して、終端判定では進展できたはずの試行だけを数える。通常の再試行とブロック経路はこの基準値に触れ
+    // ない。ブロック中の CLOSE は再実行できる。
     @Test
     void budgetExemptWaitsDoNotConsumeTheTerminalBudget() {
         ManagedAgentStore store = store();
@@ -359,6 +398,7 @@ class ManagedSessionOperationStoreTest {
         assertThat(waited.attemptCount()).isEqualTo(2);
         // The exempt attempt counts itself only: the earlier charged attempt
         // is not refunded.
+        // 除外するのはその試行自体だけで、先に計上済みの試行回数は差し戻さない。
         assertThat(waited.budgetExemptAttempt()).isEqualTo(1);
 
         OperationRecord third = store.claimOperation(TENANT, sessionId,
@@ -374,6 +414,7 @@ class ManagedSessionOperationStoreTest {
         assertThat(blocked.attemptCount()).isEqualTo(3);
         assertThat(blocked.budgetExemptAttempt()).isEqualTo(2);
         // The blocked CLOSE is re-driven, so the wait stays unbounded.
+        // ブロック中の CLOSE は再実行されるので、待機時間に上限は設けない。
         assertThat(targets(store)).containsExactly(operationId);
 
         OperationRecord fourth = store.claimOperation(TENANT, sessionId,
@@ -393,6 +434,8 @@ class ManagedSessionOperationStoreTest {
         // was admitted on: a delete admitted on an ACTIVE Session waits on
         // the same live writer and publishes the same recovery_blocked row
         // (review round 6, R6-2).
+        // ブロック中の DELETE は受付時のセッション状態にかかわらず再実行する。ACTIVE で受け付けた削除も
+        // 同じ稼働中の書き込み元を待ち、同じ recovery_blocked 行を公開する（レビュー第 6 回、R6-2）。
         String activeDeleteSession = store.insertSessionCommand(TENANT,
                 "CREATE_SESSION", "create-active-delete", "digest",
                 "qwen-code", null, null, List.of(), null).sessionId();
@@ -416,6 +459,8 @@ class ManagedSessionOperationStoreTest {
     // A delete admitted on an ACTIVE Session publishes its writer wait like
     // a close, so the recovery scan must re-drive it from BLOCKED: blocking
     // the shape would otherwise strand it forever (review round 6, R6-2).
+    // ACTIVE で受け付けた削除もクローズと同じように書き込み元の待機を公開するため、復旧走査が BLOCKED
+    // から再実行する必要がある。このケースを除外すると永久に進まない（レビュー第 6 回、R6-2）。
     @Test
     void blockedActiveDeletionIsRedriven() {
         ManagedAgentStore store = store();
@@ -441,6 +486,8 @@ class ManagedSessionOperationStoreTest {
 
     // Lifecycle requests carry only their Session and kind, which the domain
     // already fixes, so only the store can present a different digest.
+    // ライフサイクル要求が持つのはセッションと種別だけで、どちらもドメイン側で決まる。
+    // 異なるダイジェストを提示できるのはストアだけである。
     @Test
     void aKeyReusedWithAnotherDigestConflicts() {
         ManagedAgentStore store = store();
@@ -497,6 +544,8 @@ class ManagedSessionOperationStoreTest {
 
     // A store with the Workspace-files deployment flag on, plus the
     // registry and access rows a bound Session's admission resolves.
+    // Workspace-files のデプロイフラグを有効にしたストア、および関連付け済みセッションの受付時に参照さ
+    // れるレジストリ行とアクセス行。
     private ManagedAgentStore workspaceStore() {
         ManagedAgentProperties properties = new ManagedAgentProperties();
         properties.getHarness().setWorkspaceFilesEnabled(true);

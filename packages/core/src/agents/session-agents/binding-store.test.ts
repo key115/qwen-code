@@ -108,6 +108,9 @@ describe('session agents binding store', () => {
       active: true,
     });
     // A malformed engagement refuses the write rather than wedging reads.
+    //
+    // 日本語
+    // 不正な協働状態の書き込みを拒否し、後続の読み取りができなくなるのを防ぎます。
     await expect(
       updateSessionAgents(projectRoot, SESSION, (file) => {
         file.squads = {
@@ -205,6 +208,9 @@ describe('session agents binding store', () => {
     ).toBeUndefined();
 
     // A leased (remote) run never authorizes a session in this daemon.
+    //
+    // 日本語
+    // リースを受けたリモート実行を根拠に、このデーモン内のセッションを許可してはいけません。
     await updateSessionAgents(projectRoot, SESSION, (file) => {
       file.runs[0]!.lease = {
         hostId: 'host_1',

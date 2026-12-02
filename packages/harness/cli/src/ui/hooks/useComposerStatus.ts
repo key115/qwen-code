@@ -31,6 +31,7 @@ import {
 /**
  * A hook that encapsulates complex status and action-required logic for the Composer.
  */
+// Composer のステータス判定と、ユーザーの操作が必要かどうかの判定をまとめるフック。
 export const useComposerStatus = () => {
   const themeRevision = useThemeRevision();
   const uiState = useUIState();
@@ -42,10 +43,13 @@ export const useComposerStatus = () => {
   // Guard against the async gap between queue clearance (synchronous) and
   // tool status transitions to Cancelled (async): without this, the Composer
   // stays hidden even with no active permission dialog.
+  // 同期的にキューを空にしてから、非同期でツールの状態が Cancelled に変わるまでのずれに対処する。
+  // この対処がないと、権限ダイアログが開いていなくても Composer が隠れたままになる。
   const permissionQueueItems = usePermissionQueueItems();
 
   // Reads the boolean uiState publishes rather than the pending array, so
   // Composer and StatusRow do not re-render on every streaming delta.
+  // 保留中の配列の代わりに uiState が公開する真偽値を読むことで、ストリーミングの差分ごとに Composer と StatusRow が再描画されるのを防ぐ。
   const hasPendingToolConfirmation =
     permissionQueueItems.length > 0 && uiState.hasPendingToolConfirmation;
 
@@ -67,6 +71,7 @@ export const useComposerStatus = () => {
 
   const modeContentObj = useMemo(() => {
     // Semantic color getters depend on the external palette revision.
+    // 意味別の色を取得する関数は、外部パレットのリビジョンに依存する。
     void themeRevision;
     const hideMinimalModeHintWhileBusy =
       !uiState.cleanUiDetailsVisible &&
@@ -125,6 +130,8 @@ export const useComposerStatus = () => {
    * Use the setting if provided, otherwise default to true for the new UX.
    * This allows tests to override the collapse behavior.
    */
+  // 設定があればその値を使い、なければ新しい操作仕様の既定値 true を使う。
+  // テストでは折りたたみ動作を上書きできる。
   const shouldCollapseDuringApproval =
     settings.merged.ui.collapseDrawerDuringApproval !== false;
 

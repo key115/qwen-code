@@ -71,6 +71,9 @@ impl Tool for ListAppsTool {
         // fields (`pid`, `name`, `bundle_id`, `running`, `active`) are
         // unchanged for backwards compatibility; the new fields
         // (`launch_path`, `kind`, `last_used`, `windows`) are additive.
+        // 1つの平坦な配列を返し、全項目の構造をそろえる。互換性のため既存の `pid`、
+        // `name`、`bundle_id`、`running`、`active` はそのまま保持し、
+        // `launch_path`、`kind`、`last_used`、`windows` を追加した。
         let structured = serde_json::json!({
             "apps": apps.iter().map(|a| serde_json::json!({
                 "pid": a.pid,

@@ -76,10 +76,26 @@ import static org.awaitility.Awaitility.await;
 // Its parking cells suspend an idle Session with MCP parking enabled: the
 // reopen reuses the original connection, idle reclamation closes it for a
 // replacement, and a killed worker stays recovery-required.
+// FG12c（#14447）の Hosted MCP 再起動パターン。各ケースで同梱 Harness、永続 Runtime ワーカー、stdio
+// MCP サーバーのいずれか一つを強制終了し、存続する世代が二つ目の所有者を作らず、制御要求を再送せず、
+// 根拠なしに確定結果を作らないことを確認する。Broker プロキシで制御を保留して強制終了までレコードを
+// dispatch_started に保ち、高速な Runtime との処理速度の競争に依存せず障害を起こす。実際の Harness、
+// ワーカー、フィクスチャー、MySQL を使う。FG12d は FG12c が先送りした解放状態のケースを補う。
+// releaseState が releasing に達した後に Harness を停止し、後継が元の ${configurationId}:release
+// 操作を完了する。ディスパッチ前のキャンセルでは、プロセスを終了せず intent と dispatch_started
+// の間で所有者の取得を保留する。2 サーバーの解放では二つ目のフィクスチャーサーバーを設定し、
+// 最初の設定の同一 ID での再試行を先に解放してから二つ目を解放する。R1-1 は drained 後の所有者解放を
+// 拒否し、再試行前に Spring と組み込み Broker を置き換える。停止済みワーカーのケースでは drained
+// 後にワーカーを強制終了し、コーディネーターの停止証明を使う復旧と永続化済みのドレイン受領記録
+// によってクローズがバインディングを廃止することを確認する。保留のケースでは MCP の保留を有効にした
+// アイドル Session を一時停止する。再開は元の接続を使い、アイドル回収は後継のために閉じ、
+// 強制終了したワーカーは復旧が必要な状態に残る。
 class HostedMcpRestartFaultGatesIT {
     private static final String PROFILE = "hosted-workspace-mcp/1";
     // Per-case evidence letter: FG12c keeps its directory, FG12d's release
     // cell lands under its own so the two letters' artefacts never mix.
+    // 証跡用の文字をケースごとに分ける。FG12c は自身のディレクトリを使い続け、FG12d の解放ケースは別の
+    // ディレクトリを使うので、双方の成果物が混ざらない。
     private String caseLetter;
     private String parkingIdle;
     private static final Map<String, String> CASE_LETTERS = Map.ofEntries(
@@ -113,6 +129,7 @@ class HostedMcpRestartFaultGatesIT {
             Map.entry("workerKillWhileParkedNeverMintsAFreshOwnerOnMySql",
                     "parking"));
     // The idle duration each parking cell runs with; the others never park.
+    // 各保留ケースで使うアイドル時間。その他のケースでは保留しない。
     private static final Map<String, String> PARKING_IDLE = Map.of(
             "parkedSessionReopensOnItsOriginalConnectionOnMySql", "10m",
             "idleReclamationClosesAParkedConnectionForAReplacementOnMySql", "1s",
@@ -152,6 +169,10 @@ class HostedMcpRestartFaultGatesIT {
     // phase reaches it (#15011). A short lease can lapse in that gap, so
     // every case uses a long one; killHarness() expires the dead writer's
     // lease instead of making the replacement wait it out.
+    // v2 のクローズを受け入れるとストアが通常の書き込みリース更新を制限し、Harness が取得権のもとで
+    // 更新できるのは最初のライフサイクルフェーズが届いた時点になる（#15011）。短いリースはその間に失効
+    // し得るため、すべてのケースで長いリースを使う。killHarness() が停止した書き込み側のリースを
+    // 期限切れにし、後継が自然失効を待たずに済むようにする。
     private static final long WRITER_LEASE_MS = 30_000;
     private volatile String acquireHoldSession;
     private volatile String acquireHoldOperation;
@@ -393,6 +414,11 @@ class HostedMcpRestartFaultGatesIT {
     // same `${configurationId}:release` operation; it never configures or
     // invokes again, and it can only reach `released` through the dispatch
     // that the original generation already issued.
+    // FG12d（#14447）。FG12c が先送りした解放状態を検査する。クローズは mcp-release をディスパッチする
+    // 前に releasing をコミットする。プロキシがそのディスパッチを保留し、レコードがディスクに残った
+    // 状態で Harness を強制終了する。後継は同じ Runtime Session をロードし、同一の ${configurationId}:
+    // release 操作を完了する。再設定・再呼び出しは行わず、元の世代が送信済みのディスパッチを通して
+    // だけ released に達する。
     @Test
     @Timeout(600)
     void harnessKillDuringReleaseResumesTheOriginalReleaseOnMySql()
@@ -410,6 +436,8 @@ class HostedMcpRestartFaultGatesIT {
         // The Harness create route pins the session's MCP profile; this
         // fixture seeds the row directly, so admit the lifecycle close under
         // the same profile the Harness actually runs.
+        // Harness の作成ルートは Session の MCP プロファイルを固定する。このフィクスチャーは行を直接作る
+        // ため、実際に Harness が使うものと同じプロファイルでライフサイクルのクローズを受け入れる。
         jdbc.update("UPDATE ma_session SET tool_profile = ? WHERE tenant_id ="
                 + " ? AND session_id = ?", PROFILE, tenant, session.id());
 
@@ -420,6 +448,9 @@ class HostedMcpRestartFaultGatesIT {
         // The Java lifecycle coordinator moves the fence to DRAINING after
         // it accepts the Harness effects; driving the route directly plays
         // that half, exactly as the store's saveEffects does.
+        // Java のライフサイクルコーディネーターは Harness の副作用を受け入れた後、書き込み制限の状態を
+        // DRAINING に進める。ルートを直接呼び出すテストでは、ストアの saveEffects と同じくこの部分を
+        // 担う。
         jdbc.update("UPDATE ma_session_head SET phase = 'DRAINING' WHERE"
                 + " tenant_id = ? AND harness_session_id = ? AND"
                 + " operation_id = ?", tenant, session.id(), closeId);
@@ -461,6 +492,9 @@ class HostedMcpRestartFaultGatesIT {
         // dispatch, which legally answers `running`. Park that reply inside
         // the proxy: the record must stay `releasing` and the close route
         // must stay unanswered until the Harness receives it.
+        // 決定的な結果は確定済みの mcp-status が返す。解放のディスパッチは running を返してもよい。
+        // この最終応答をプロキシ内で保留し、Harness が受け取るまでレコードを releasing のまま、
+        // クローズルートを未応答のままにする。
         holdSettledReply("mcp-status", releaseId);
         HttpResponse<String> settled = null;
         for (int attempt = 0; attempt < 60 && settled == null; attempt++) {
@@ -558,6 +592,7 @@ class HostedMcpRestartFaultGatesIT {
                 handle.onExit().get(10, TimeUnit.SECONDS);
             } catch (Exception ignored) {
                 // The fixture records mcp.exit just before it exits.
+                // フィクスチャーは終了直前に mcp.exit を記録する。
             }
         });
         assertThat(ProcessHandle.of(fixturePid()).map(
@@ -591,6 +626,7 @@ class HostedMcpRestartFaultGatesIT {
                 handle.onExit().get(10, TimeUnit.SECONDS);
             } catch (Exception ignored) {
                 // The fixture records mcp.exit just before it exits.
+                // フィクスチャーは終了直前に mcp.exit を記録する。
             }
         });
         assertThat(ProcessHandle.of(fixturePid()).map(
@@ -599,6 +635,9 @@ class HostedMcpRestartFaultGatesIT {
         // in the turn's declarations. Require the recovery acquire itself
         // to be refused by the dead generation before reading the identity,
         // or a fast assertion would only observe the pre-crash state.
+        // 202 はプロンプトを受け入れたことだけを示し、MCP の更新・取得はターンの宣言処理で後から行う。
+        // 識別情報を読む前に、元の世代が失われたために復旧用の取得自体が拒否されたことを確認する。
+        // 早く読みすぎると異常終了前の状態が見える。
         assertThat(harnessRequest("GET", "/session/" + session.id()
                 + "/status", null, session.clientId(), 200)
                 .path("recoveryBlocked").asBoolean()).isFalse();
@@ -788,6 +827,9 @@ class HostedMcpRestartFaultGatesIT {
     // before it releases anything. The Session stays attached and the
     // operation stays recovery_blocked; a later generation owns the only
     // conclusive answer for its original id.
+    // FG12d（#14447）。ツール結果が不明なら、切り離しは何かを解放する前に拒否する。Session は接続され
+    // たままで、操作は recovery_blocked のままになる。元の ID に対する決定的な結果を保持するのは後の
+    // 世代だけである。
     @Test
     @Timeout(600)
     void detachRefusedWhileToolResultUnknownOnMySql() throws Exception {
@@ -868,6 +910,9 @@ class HostedMcpRestartFaultGatesIT {
         // leases it held stands in for waiting them out, so the replacement
         // can take over the dead writer at once; scoping the update to that
         // writer leaves any other writer's lease alone.
+        // 強制終了した Harness は書き込みリースを解放できない。実際に失効を待つ代わりに、その Harness
+        // が保持していたリースだけを期限切れにして、後継が直ちに引き継げるようにする。
+        // 更新対象を当該書き込み側に限定して、他のリースを保つ。
         int expired = jdbc.update("UPDATE ma_session_head SET"
                 + " writer_lease_until = " + ManagedSchemaTime.SQL_NOW
                 + " + -1000 WHERE tenant_id = ? AND writer_id = ? AND"
@@ -905,6 +950,9 @@ class HostedMcpRestartFaultGatesIT {
     // lookup is conclusive. Parking that answer inside the proxy separates
     // "the Broker settled it" from "the Harness received it", which is what
     // proves `released` cannot be committed before it.
+    // 解放ディスパッチが返す running は途中の状態で、後の mcp-status の照会が最終結果を返す。
+    // この応答をプロキシ内に保留して、Broker が確定した時点と Harness が受信した時点を区別し、
+    // 受信まで released をコミットできないことを確認する。
     private void holdSettledReply(String kind, String targetOperationId) {
         replyHoldKind = kind;
         replyHoldTarget = targetOperationId;
@@ -917,6 +965,9 @@ class HostedMcpRestartFaultGatesIT {
     // durable record is still `intent` opens the pre-dispatch window without
     // seeding a row; later acquires pass, so a cancel that needs the Broker
     // still reaches it.
+    // invoke() は intent をコミットし、所有者を取得してから dispatch_started をコミットする。
+    // 永続レコードが intent の間に到着した最初の取得だけを保留して、行を直接作らずディスパッチ前の区間
+    // を検査する。後続の取得は通るため、Broker を必要とするキャンセルは到達できる。
     private void holdAcquireAtIntent(SessionRef session, String operationId) {
         acquireHoldSession = session.id();
         acquireHoldOperation = operationId;
@@ -942,6 +993,8 @@ class HostedMcpRestartFaultGatesIT {
         } catch (RuntimeException | AssertionError unreadable) {
             // A missing record reads as an empty list, so a throw here is a
             // broken read; keep it for the park assertion's message.
+            // レコードがなければ空の一覧になるはずなので、ここでの例外は読み取り失敗である。
+            // 保留状態のアサーションに原因を表示できるよう保持する。
             acquireProbeFailure = unreadable;
             return false;
         }
@@ -1061,6 +1114,9 @@ class HostedMcpRestartFaultGatesIT {
     // configured. The first configuration's release is refused before it is
     // forwarded; the same-id retry releases it, then the second
     // configuration releases. Both fixture servers must physically exit.
+    // FG12d（#14447、#14880 項目 3）。二つのサーバーを設定して同じ拒否を検証する。最初の設定の解放は
+    // 転送前に拒否されるが、同じ ID の再試行で解放され、その後に二つ目も解放される。フィクスチャーの両
+    // サーバーが実際に終了する必要がある。
     @Test
     @Timeout(600)
     void firstReleaseRefusedWithTwoServersReleasesBothOnMySql()
@@ -1174,6 +1230,10 @@ class HostedMcpRestartFaultGatesIT {
     // the supported Harness route. The cancel proves the operation never
     // started; the resumed invoke and a same-id retry read that proof, and
     // nothing after the parked acquire reaches the Broker as an MCP control.
+    // FG12d（#14447、#14880 項目 2）。元の操作をディスパッチする前のキャンセル。プロキシが invoke()
+    // による所有者取得を保留し、サポートされる Harness ルートからキャンセルが届いた時点で永続レコード
+    // を intent に保つ。キャンセルによって操作が未開始だったことが確定する。再開した invoke と同一 ID
+    // の再試行はその証跡を読み、保留した取得より後に MCP 制御要求が Broker に届くことはない。
     @Test
     @Timeout(600)
     void cancelBeforeDispatchIsNotStartedProvenOnMySql() throws Exception {
@@ -1266,6 +1326,11 @@ class HostedMcpRestartFaultGatesIT {
     // Session, so the Harness's retry lands on the persisted-Session release
     // path. Detach must recover with that one owner release: no acquire and
     // no MCP control, and the storage holder clears.
+    // FG12d R1-1（#14447、#14880 項目 3）。すべての設定が drained に達してから、ライフサイクル v2
+    // のクローズに伴う所有者解放を Broker の手前で拒否し、Spring と組み込み Broker を置き換える。
+    // 新 Broker は Session のローカルコンテキストを持たないため、Harness の再試行は永続化済み Session
+    // の解放経路へ進む。その一回の所有者解放で切り離しが復旧し、再取得も MCP 制御要求もなくストレージ
+    // の保持が解消されることを確認する。
     @Test
     @Timeout(600)
     void ownerReleaseRefusedThenSpringRestartReleasesTheHolderOnMySql()
@@ -1315,6 +1380,9 @@ class HostedMcpRestartFaultGatesIT {
         // route answers unsettled; only that and hosted_turn_active are
         // retried, and the exact wire assertion below still holds for any
         // such attempt.
+        // 書き込みリースが再起動中も有効なため、通常は最初の試行で確定する。Harness の書き込み側がまだ
+        // 有効でなければ、ルートは unsettled を返す。再試行するのはこの結果と hosted_turn_active
+        // だけであり、各試行も後続の厳密な通信内容の検査を満たす。
         HttpResponse<String> settled = null;
         for (int attempt = 0; attempt < 30 && settled == null; attempt++) {
             HttpResponse<String> response = rawLifecycle(session, closeId,
@@ -1367,6 +1435,11 @@ class HostedMcpRestartFaultGatesIT {
     // stop proof — the drain receipt persisted before its rows are released
     // — and the retried settle completes. No exchange with the dead process
     // and no replacement worker.
+    // FG12d（#15750）。ライフサイクル v2 のクローズで停止済みワーカーを扱う。設定のドレインが稼働中の
+    // ワーカーで完了し、所有者解放の前にワーカーが停止する。Harness での確定は拒否されるが、
+    // コーディネーターの MCP 復旧分岐が元のワーカーの停止証明に基づきバインディングを廃止し、
+    // 確定の再試行が完了する。行の解放前にドレインの受領記録を永続化する。停止したプロセスとやり取りせ
+    // ず、後継ワーカーも使わない。
     @Test
     @Timeout(600)
     void closeWithStoppedWorkerReleasesThroughTheStopProofOnMySql()
@@ -1408,6 +1481,8 @@ class HostedMcpRestartFaultGatesIT {
         // The Harness settle cannot release a dead worker's owner: the
         // in-memory join is unusable and the saved-session arm needs the
         // coordinator's stop-proof recovery first.
+        // 停止済みワーカーの所有権は Harness の確定処理では解放できない。メモリ内の関連情報は使えず、
+        // 保存済み Session の経路には先にコーディネーターによる停止証明に基づく復旧が必要である。
         HttpResponse<String> blocked = rawLifecycle(session, closeId,
                 claimGeneration, "settle_resources");
         assertThat(blocked.statusCode()).as(blocked.body()).isEqualTo(503);
@@ -1420,6 +1495,9 @@ class HostedMcpRestartFaultGatesIT {
         // recoverStoppedWorkspaceResources on a HarnessFailure): drain the
         // stopped binding under the same claim. The stop receipt must be
         // persisted before the session rows are released.
+        // コーディネーターの MCP 復旧分岐。HarnessFailure 時の SessionLifecycleCoordinator の
+        // recoverStoppedWorkspaceResources が同じ取得権のもとで停止済みバインディングをドレインする。
+        // Session 行の解放に先立ち、停止の受領記録を永続化する必要がある。
         spring.getBean(EmbeddedRuntimeBroker.class)
                 .recoverStoppedWorkspaceResources(tenant, session.id(),
                         new RuntimeLifecycleAuthority(closeId,
@@ -1500,6 +1578,9 @@ class HostedMcpRestartFaultGatesIT {
     // writes nothing, and the durable local provisioner leaves the worker
     // running, so this stands in for a Broker that died between the drain
     // receipt and the owner release.
+    // Spring 全体の再起動で組み込み Broker が置き換わる。Broker は終了時に書き込みをせず、
+    // 永続ローカルプロビジョナーがワーカーを動かしたままにするため、ドレイン受領記録から所有者解放まで
+    // の間に Broker が停止した場合に相当する。
     private void restartSpring() {
         spring.close();
         startSpring();
@@ -1551,6 +1632,8 @@ class HostedMcpRestartFaultGatesIT {
         // The MCP configure settles inside the turn; a lifecycle close that
         // starts before it does answers turn_active/unsettled instead of
         // reaching the release.
+        // MCP の設定はターン内で確定する。その前にライフサイクルのクローズを始めると、解放には届かず
+        // turn_active または unsettled を返す。
         waitFor(() -> {
             List<JsonNode> records = configurations(session.id());
             assertThat(records).hasSize(expectedConfigurations);
@@ -1564,6 +1647,8 @@ class HostedMcpRestartFaultGatesIT {
         // The baseline's own configure is not part of the case under test;
         // sequence marks avoid clearing a list an in-flight relay is still
         // completing.
+        // 基準状態を作るための設定は検査対象から外す。中継中の処理がまだ追記している一覧を消去しない
+        // よう、シーケンス上の位置で区別する。
         controlBaseline = proxySequence.get();
         wireBaseline = wireSequence.get();
     }
@@ -1898,6 +1983,8 @@ class HostedMcpRestartFaultGatesIT {
             // killHarness() has already expired the dead writer's lease, so
             // the first load is expected to succeed. Retry only a writer
             // conflict that outlived the expiry, until that lease lapses.
+            // killHarness() が停止済み書き込み側のリースをすでに期限切れにしているため、通常は最初のロード
+            // で成功する。期限処理を越えて残った書き込み競合だけは、そのリースが失効するまで再試行する。
             assertThat(response.statusCode()).as("load: %s",
                     response.body()).isEqualTo(409);
             JsonNode refusal = json.readTree(response.body());
@@ -2015,6 +2102,8 @@ class HostedMcpRestartFaultGatesIT {
         // The storage registration and the Workspace rows are durable, so a
         // restarted context reuses them. Registering again is an operator
         // action, and the guard refuses it while the holder is booked.
+        // ストレージ登録と Workspace 行は永続化されており、再起動したコンテキストが再利用する。
+        // 再登録は運用者の操作であり、保持者が予約済みの間はガードが拒否する。
         if (springSeeded) {
             return;
         }
@@ -2155,6 +2244,8 @@ class HostedMcpRestartFaultGatesIT {
         // The owner acquire carries no control kind, so it is matched by
         // path; the durable record decides which acquire is the one invoke()
         // issues between its `intent` and `dispatch_started` commits.
+        // 所有者取得の要求には制御種別がないため、パスで識別する。intent と dispatch_started のコミット
+        // の間に invoke() が発行した取得かどうかは永続レコードが決める。
         if (path.endsWith("/tool-sessions:acquire") && acquireArmed.get()
                 && operationAtIntent(acquireHoldSession,
                         acquireHoldOperation)
@@ -2322,11 +2413,14 @@ class HostedMcpRestartFaultGatesIT {
     void stop() {
         // A case that fails while the owner acquire is parked would otherwise
         // leave its pending invoke waiting, and caseExecutor.close() with it.
+        // 所有者の取得を保留したままケースが失敗すると、そのままでは未完了の invoke と、それを待つ
+        // caseExecutor.close() が終了しなくなる。
         releaseAcquire();
         try {
             caseExecutor.close();
         } catch (Exception ignored) {
             // The case's own failure is the meaningful one.
+            // 報告すべきなのはテストケース自身の失敗である。
         }
         try {
             if (spring != null) {
@@ -2358,6 +2452,7 @@ class HostedMcpRestartFaultGatesIT {
                 HostedDurableWorkers.stop(temporary.resolve("broker"), json);
             } catch (Exception ignored) {
                 // Best-effort teardown.
+                // 後片付けは可能な範囲で行う。
             }
             try {
                 for (JsonNode event : fixtureEvents("mcp.start")) {
@@ -2372,11 +2467,13 @@ class HostedMcpRestartFaultGatesIT {
                                     handle.onExit().get(10, TimeUnit.SECONDS);
                                 } catch (Exception ignored) {
                                     // Best-effort teardown.
+                                    // 後片付けは可能な範囲で行う。
                                 }
                             });
                 }
             } catch (Exception ignored) {
                 // Best-effort teardown for the stdio fixture.
+                // stdio フィクスチャーの後片付けは可能な範囲で行う。
             }
             saveEvidence();
         }
@@ -2400,6 +2497,7 @@ class HostedMcpRestartFaultGatesIT {
             }
         } catch (Exception ignored) {
             // Evidence collection must not hide the case's own failure.
+            // 証跡の収集でケース本来の失敗を隠してはいけない。
         }
     }
 
@@ -2414,6 +2512,9 @@ class HostedMcpRestartFaultGatesIT {
     // bind conflict there is retried with fresh ports (see
     // HostedGateTestSupport#bootWithFreshPorts). restartSpring keeps the
     // current ports because the harness and the proxy already point at them.
+    // 公開するポートは事前確認の後にアプリケーションが改めてバインドする。競合時は新しいポートで起動を
+    // 再試行する（HostedGateTestSupport#bootWithFreshPorts 参照）。restartSpring は Harness とプロキシ
+    // がすでに現在のポートを指しているため、そのポートを維持する。
     private void probePorts() {
         port = reservePort();
         harnessPort = reservePort();

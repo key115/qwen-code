@@ -15,7 +15,7 @@ import static com.alibaba.qwen.code.managedagent.contracts.persistence.ManagedEx
 import static com.alibaba.qwen.code.managedagent.contracts.persistence.ManagedExtensionRecords.count;
 import static com.alibaba.qwen.code.managedagent.contracts.persistence.ManagedExtensionRecords.oneOf;
 
-/** Bounded executor evidence; observation v1 and legacy receipts stay unchanged. */
+/** Bounded executor evidence; observation v1 and legacy receipts stay unchanged. （上限のある実行元の証拠情報。観測の v1 形式と従来の受領記録は従前どおり。） */
 public final class ManagedToolMeasurements {
     public static final String KIND = "managed-tool-measurements";
     public static final int MAX_BYTES = 4096;

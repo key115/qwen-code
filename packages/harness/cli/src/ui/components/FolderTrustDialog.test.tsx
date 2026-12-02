@@ -177,9 +177,10 @@ describe('FolderTrustDialog', () => {
       await renderWithProviders(<FolderTrustDialog onSelect={onSelect} />);
 
     await act(async () => {
-      stdin.write('\u001b[27u'); // Press kitty escape key
+      stdin.write('\u001b[27u'); // Press kitty escape key（kitty プロトコルの Esc キー入力を送る。）
     });
     // Escape key has a 50ms timeout in KeypressContext, so we need to wrap waitUntilReady in act
+    // KeypressContext は Escape キーの判別に 50 ミリ秒待つので、waitUntilReady を act で囲む。
     await act(async () => {
       await waitUntilReady();
     });
@@ -210,7 +211,7 @@ describe('FolderTrustDialog', () => {
     });
 
     it('should display discovery results when provided', async () => {
-      mockedRows.current = 40; // Increase height to show all results
+      mockedRows.current = 40; // Increase height to show all results（結果をすべて表示できる高さに広げる。）
       const discoveryResults = {
         commands: ['cmd1', 'cmd2'],
         mcps: ['mcp1'],
@@ -318,8 +319,10 @@ describe('FolderTrustDialog', () => {
       );
 
       // In alternate buffer + expanded, the title should be visible (StickyHeader)
+      // 代替画面バッファで一覧を展開したときも、StickyHeader により見出しが表示されること。
       expect(lastFrame()).toContain('Do you trust the files in this folder?');
       // And it should NOT use MaxSizedBox truncation
+      // 同じ状態で MaxSizedBox による切り詰めが適用されないこと。
       expect(lastFrame()).not.toContain('hidden');
       unmount();
     });

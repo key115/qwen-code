@@ -163,6 +163,9 @@ describe('prepareWorkflowSchema', () => {
     });
 
     // Each schema below accepts at least one object, shown by the witness.
+    //
+    // 日本語
+    // 以下の各スキーマには、受理されるオブジェクトが少なくとも一つあります。それぞれの具体例を示します。
     it.each([
       [
         'an optional false property',

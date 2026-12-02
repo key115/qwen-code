@@ -78,6 +78,8 @@ const { updateCommand } = await import('./update.js');
 // The ecs-qwen pool runs several jobs at once; under that contention these
 // tests pass alone in milliseconds but blow the 15s ceiling without any
 // real hang. Give that pool the raised budget its other suites already use.
+// ecs-qwen プールは複数のジョブを同時に実行する。
+// 単体では数ミリ秒で通るテストでも、競合時には停止していなくても15秒の上限を超えるため、同じプールの他のテストと同じ長めの制限時間を使う。
 const timeoutMs = process.env['RUNNER_NAME']?.startsWith('ecs-qwen-')
   ? 60_000
   : 15_000;
@@ -142,6 +144,7 @@ describe('update command', () => {
     '1.2.3?x=1',
     // Raw argv carrying an OSC-52 sequence: the rejection must not echo
     // terminal escapes to stderr.
+    // OSC-52 を含む生の引数を拒否した場合、エスケープシーケンスが標準エラーへそのまま出ないことを確認する。
     '1.2.3\u001b]52;c;aGk=\u0007',
   ])(
     'rejects invalid target %j before discovery or installation',
@@ -400,6 +403,8 @@ describe('update command argument parsing', () => {
   // The parser mirrors production: config.ts builds yargs with .strict(), so
   // an undeclared --target-version (builder removed or option renamed) throws
   // instead of silently falling through to registry discovery.
+  // 本番の config.ts と同じく yargs に .strict() を指定する。
+  // --target-version が未定義の場合（ビルダーを外した、オプション名を変更したなど）は例外にし、黙ってレジストリでの検索に進まないことを確かめる。
   function capturingParser(received: { argv?: ArgumentsCamelCase<unknown> }) {
     return yargs([])
       .command({

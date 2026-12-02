@@ -169,6 +169,7 @@ it.each([legacy.SettingScope.User, legacy.SettingScope.Project, legacy.SettingSc
     const after = legacy.loadSettings(project);
     expect(after).not.toBe(before);
     // Every resolution is independent; persisted writes reach future readers.
+    // 設定の解決は呼び出しごとに独立する。保存した変更は以降の読み込みに反映される。
     expect(settings.forScope(scope).settings.enabledPlugins?.['written']).toBe(true);
     legacy.clearSettingsCache();
   },
@@ -232,6 +233,7 @@ it('keeps placeholders when project settings are copied into .mcp.json', async (
     const settings = await resolveCommandSettings(project);
     expect(process.env['CMD_ENV_SECRET']).toBe(secret);
     // Loading .env must not retroactively expand the snapshot copied to disk.
+    // .env を後から読み込んでも、すでにディスクにコピーしたスナップショットの値が遡って展開されることはない。
     expect(
       settings.forScope(legacy.SettingScope.Project).settings.mcpServers?.[
         'svc'
@@ -313,6 +315,8 @@ it('keeps project MCP approvals across a restart', async () => {
 
   // Same projection the app passes around; resolveCommandSettings narrows the
   // same resolved object to CommandSettings, which the pending check cannot use.
+  // アプリ内で共有するものと同じ設定ビュー。resolveCommandSettings は
+  // 同じオブジェクトを CommandSettings 型に絞るが、保留状態の判定にはその型を使えない。
   const resolveLoaded = () =>
     createCliSettingsService({ hideUntrustedProject: true }).resolve({
       projectPath: project,
@@ -325,6 +329,7 @@ it('keeps project MCP approvals across a restart', async () => {
   expect(approveAllProjectMcpServers(first)).toBe(true);
 
   // A restart resolves a fresh settings projection from the same files.
+  // 再起動すると、同じファイルから新しい設定ビューを作る。
   const second = resolveLoaded();
   expect(getPendingProjectMcpServers(second, project)).toEqual({});
 });

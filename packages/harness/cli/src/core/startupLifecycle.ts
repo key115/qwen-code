@@ -57,6 +57,11 @@ async function runAfterConfigInitializedStartupOnce(
   // with the rest of startup instead of the user's first request — most
   // visible under `-p`, where startup is immediately followed by a submit and
   // nothing masks the latency.
+  // Git の状態はシステムプロンプトの一部なので、
+  // 初回ターンは取得完了を待つ。起動処理と並行して git
+  // コマンドを実行すれば、最初のリクエストが待たずに済む。
+  // 起動直後に送信する `-p` では、待ち時間の違いが
+  // 特に分かりやすい。
   startGitSystemContextPrewarm(config);
 }
 
@@ -65,6 +70,9 @@ function startGitSystemContextPrewarm(config: Config): void {
     // Running git against a directory the user has not approved yet would put
     // repository probing ahead of the trust decision. Untrusted folders keep
     // paying the collection cost on their first turn instead.
+    // 未承認のディレクトリで先に git を実行すると、
+    // 信頼判定より先にリポジトリを調べてしまう。未信頼フォルダーは
+    // 従来どおり、初回ターンの開始時に取得する。
     if (!config.isTrustedFolder()) {
       runLogger.debug(
         '[system-context] git prewarm skipped: folder not trusted',
@@ -91,6 +99,11 @@ function startGitSystemContextPrewarm(config: Config): void {
     // it (worktree enter/exit/resume) clear the prompt caches explicitly, and
     // the snapshot is keyed by directory, so a stale prewarm goes unused rather
     // than describing the wrong repository.
+    // ワークツリーの設定を解決しても、メタデータが埋まるだけで
+    // 作業ディレクトリは変わらないので待つ必要はない。enter/exit/resume の
+    // ように実際に移動する経路はプロンプトのキャッシュを明示的に消す。
+    // スナップショットもディレクトリ単位なので、事前取得が古くなっても別の
+    // リポジトリの情報を使うことはない。
     void getSystemContext(sessionId, cwd, {
       signal: abortController.signal,
     }).then(

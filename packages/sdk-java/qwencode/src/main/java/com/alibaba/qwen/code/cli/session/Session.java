@@ -40,6 +40,9 @@ import org.slf4j.LoggerFactory;
 /**
  * Manages a session with the Qwen Code CLI, handling communication, sending prompts, and processing responses.
  *
+ *
+ * 日本語
+ * Qwen Code CLI とのセッションを管理し、通信、プロンプトの送信、応答の処理を行う。
  * @author skyfire
  * @version $Id: 0.0.1
  */
@@ -53,7 +56,12 @@ public class Session {
     /**
      * Checks if the session is configured for streaming.
      *
+     *
+     * 日本語
+     * セッションでストリーミングが有効かどうかを確認する。
      * @return true if streaming is enabled, false otherwise
+     *
+     * ストリーミングが有効な場合は true、それ以外は false
      */
     public boolean isStreaming() {
         return Optional.ofNullable(transport)
@@ -65,8 +73,15 @@ public class Session {
     /**
      * Constructs a new session with the specified transport.
      *
+     *
+     * 日本語
+     * 指定のトランスポートでセッションを作成する。
      * @param transport The transport layer to use for communication
+     *
+     * 通信に使用するトランスポート
      * @throws com.alibaba.qwen.code.cli.session.exception.SessionControlException if the transport is not available
+     *
+     * トランスポートを利用できない場合
      */
     public Session(Transport transport) throws SessionControlException {
         if (transport == null || !transport.isAvailable()) {
@@ -79,7 +94,12 @@ public class Session {
     /**
      * Starts the session by initializing communication with the CLI.
      *
+     *
+     * 日本語
+     * CLI との通信を初期化してセッションを開始する。
      * @throws com.alibaba.qwen.code.cli.session.exception.SessionControlException if initialization fails
+     *
+     * 初期化に失敗した場合
      */
     public void start() throws SessionControlException {
         try {
@@ -98,7 +118,12 @@ public class Session {
     /**
      * Closes the session and releases resources.
      *
+     *
+     * 日本語
+     * セッションを閉じ、リソースを解放する。
      * @throws com.alibaba.qwen.code.cli.session.exception.SessionControlException if closing fails
+     *
+     * 終了処理に失敗した場合
      */
     public void close() throws SessionControlException {
         try {
@@ -111,8 +136,15 @@ public class Session {
     /**
      * Interrupts the current operation in the CLI.
      *
+     *
+     * 日本語
+     * CLI で実行中の操作に割り込む。
      * @return An optional boolean indicating success of the interrupt operation
+     *
+     * 割り込みに成功したかを示す真偽値。値を持たない場合もある
      * @throws com.alibaba.qwen.code.cli.session.exception.SessionControlException if the operation fails
+     *
+     * 操作に失敗した場合
      */
     public Optional<Boolean> interrupt() throws SessionControlException {
         checkAvailable();
@@ -122,9 +154,18 @@ public class Session {
     /**
      * Sets the model to be used in the session.
      *
+     *
+     * 日本語
+     * セッションで使用するモデルを設定する。
      * @param modelName The name of the model to use
+     *
+     * 使用するモデルの名前
      * @return An optional boolean indicating success of the operation
+     *
+     * 操作が成功したかを示す真偽値。値を持たない場合もある
      * @throws com.alibaba.qwen.code.cli.session.exception.SessionControlException if the operation fails
+     *
+     * 操作に失敗した場合
      */
     public Optional<Boolean> setModel(String modelName) throws SessionControlException {
         checkAvailable();
@@ -136,9 +177,18 @@ public class Session {
     /**
      * Sets the permission mode for the session.
      *
+     *
+     * 日本語
+     * セッションの権限モードを設定する。
      * @param permissionMode The permission mode to use
+     *
+     * 使用する権限モード
      * @return An optional boolean indicating success of the operation
+     *
+     * 操作が成功したかを示す真偽値。値を持たない場合もある
      * @throws com.alibaba.qwen.code.cli.session.exception.SessionControlException if the operation fails
+     *
+     * 操作に失敗した場合
      */
     public Optional<Boolean> setPermissionMode(PermissionMode permissionMode) throws SessionControlException {
         checkAvailable();
@@ -166,7 +216,12 @@ public class Session {
     /**
      * Continues the current session.
      *
+     *
+     * 日本語
+     * 現在のセッションを継続する。
      * @throws com.alibaba.qwen.code.cli.session.exception.SessionControlException if the operation fails
+     *
+     * 操作に失敗した場合
      */
     public void continueSession() throws SessionControlException {
         resumeSession(getSessionId());
@@ -175,8 +230,15 @@ public class Session {
     /**
      * Resumes a session with the specified ID.
      *
+     *
+     * 日本語
+     * 指定の ID のセッションを再開する。
      * @param sessionId The ID of the session to resume
+     *
+     * 再開するセッションの ID
      * @throws com.alibaba.qwen.code.cli.session.exception.SessionControlException if the operation fails
+     *
+     * 操作に失敗した場合
      */
     public void resumeSession(String sessionId) throws SessionControlException {
         if (StringUtils.isNotBlank(sessionId)) {
@@ -188,10 +250,21 @@ public class Session {
     /**
      * Sends a prompt to the CLI and processes the response.
      *
+     *
+     * 日本語
+     * CLI にプロンプトを送り、応答を処理する。
      * @param prompt The prompt to send to the CLI
+     *
+     * CLI に送るプロンプト
      * @param sessionEventConsumers Consumers for handling different types of events
+     *
+     * 各種イベントを処理するハンドラー
      * @throws com.alibaba.qwen.code.cli.session.exception.SessionSendPromptException if sending the prompt fails
+     *
+     * プロンプトの送信に失敗した場合
      * @throws com.alibaba.qwen.code.cli.session.exception.SessionControlException if a control operation fails
+     *
+     * 制御操作が失敗した場合
      */
     public void sendPrompt(String prompt, SessionEventConsumers sessionEventConsumers) throws SessionSendPromptException, SessionControlException {
         checkAvailable();
@@ -254,6 +327,7 @@ public class Session {
                         if (cause instanceof ExecutionException && cause.getCause() != null) {
                             cause = cause.getCause();
                             // MyConcurrentUtils adds one RuntimeException below ExecutionException.
+                            // MyConcurrentUtils は、ExecutionException の直下に原因として RuntimeException を 1 段挟む。
                             if (cause.getClass() == RuntimeException.class && cause.getCause() != null) {
                                 cause = cause.getCause();
                             }
@@ -310,7 +384,12 @@ public class Session {
     /**
      * Gets the current session ID.
      *
+     *
+     * 日本語
+     * 現在のセッション IDを取得する。
      * @return The session ID, or null if not available
+     *
+     * セッション ID。取得できない場合は null
      */
     public String getSessionId() {
         return Optional.ofNullable(lastSdkSystemMessage).map(SDKSystemMessage::getSessionId).orElse(null);
@@ -319,7 +398,12 @@ public class Session {
     /**
      * Checks if the session is available for operations.
      *
+     *
+     * 日本語
+     * セッションを操作できるかどうかを確認する。
      * @return true if the session is available, false otherwise
+     *
+     * セッションを利用できる場合は true、それ以外は false
      */
     public boolean isAvailable() {
         return transport.isAvailable();
@@ -328,7 +412,12 @@ public class Session {
     /**
      * Gets the capabilities of the CLI.
      *
+     *
+     * 日本語
+     * CLI の対応機能を取得する。
      * @return A Capabilities object representing the CLI's capabilities
+     *
+     * CLI の対応機能を表す Capabilities オブジェクト
      */
     public Capabilities getCapabilities() {
         return Optional.ofNullable(lastCliControlInitializeResponse).map(CLIControlInitializeResponse::getCapabilities).orElse(new Capabilities());

@@ -15,6 +15,9 @@ import { useKeypress } from '../hooks/useKeypress.js';
 
 type ConsentPromptProps = {
   // If a simple string is given, it will render using markdown by default.
+  //
+  // 日本語
+  // 文字列だけを渡した場合は、既定で Markdown として描画する。
   prompt: ReactNode;
   onConfirm: (value: boolean) => void;
   dismissOnEscape?: boolean;

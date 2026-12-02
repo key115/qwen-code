@@ -48,6 +48,8 @@ import { runCiLog, tailJob } from './ci-log.js';
 import type { RefusalCode } from './refusal.js';
 
 /** A refusal with its code: what the skill acts on. */
+// 拒否の内容とコード。
+// スキルはこのコードに従って動く。
 const refused = (code: RefusalCode, message: RegExp) =>
   expect.objectContaining({ code, message: expect.stringMatching(message) });
 
@@ -124,6 +126,8 @@ describe('runCiLog', () => {
 
   // `gh run view --log-failed` refuses a run that is still in progress, which
   // is when snapshot first reports the failed job.
+  // snapshot が失敗したジョブを最初に報告した時点では、ワークフロー全体がまだ進行中のことがある。
+  // gh run view --log-failed はその状態の実行を受け付けない。
   it('reads finished failed jobs one by one while the run is still going', () => {
     mocks.gh.mockImplementation((...args: string[]) => {
       if (args.includes('--paginate')) {
@@ -235,6 +239,7 @@ describe('runCiLog', () => {
       'Test\tlog unavailable: ci-log ran out of time; the jobs above were read\n',
     );
     // The listing is all that was asked.
+    // 求められたのは一覧の取得だけ。
     expect(mocks.gh).toHaveBeenCalledTimes(1);
   });
 

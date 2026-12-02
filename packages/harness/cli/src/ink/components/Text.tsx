@@ -16,31 +16,38 @@ type BaseProps = {
   /**
    * Change text color. Accepts a raw color value (rgb, hex, ansi).
    */
+  // テキストの色を変える。
+  // RGB、16 進表記、ANSI などの実際の色を受け取る。
   readonly color?: Color;
 
   /**
    * Same as `color`, but for background.
    */
+  // color と同じ方法で背景色を指定する。
   readonly backgroundColor?: Color;
 
   /**
    * Make the text italic.
    */
+  // テキストを斜体にする。
   readonly italic?: boolean;
 
   /**
    * Make the text underlined.
    */
+  // テキストに下線を引く。
   readonly underline?: boolean;
 
   /**
    * Make the text crossed with a line.
    */
+  // テキストに取り消し線を引く。
   readonly strikethrough?: boolean;
 
   /**
    * Inverse background and foreground colors.
    */
+  // 背景色と前景色を入れ替える。
   readonly inverse?: boolean;
 
   /**
@@ -48,6 +55,9 @@ type BaseProps = {
    * If `wrap` is passed (by default), Ink will wrap text and split it into multiple lines.
    * If `truncate-*` is passed, Ink will truncate text instead, which will result in one line of text with the rest cut off.
    */
+  // テキストがコンテナより広い場合に折り返すか切り詰めるかを指定する。
+  // 既定の wrap では複数行に折り返す。
+  // truncate-* では収まらない部分を切り、1 行にする。
   readonly wrap?: Styles['textWrap'];
   readonly children?: ReactNode;
 };
@@ -56,6 +66,8 @@ type BaseProps = {
  * Bold and dim are mutually exclusive in terminals.
  * This type ensures you can use one or the other, but not both.
  */
+// 端末の太字と淡色は排他的。
+// この型ではどちらか一方だけを指定できる。
 type WeightProps =
   | {
       bold?: never;
@@ -124,6 +136,7 @@ const memoizedStylesForWrap: Record<NonNullable<Styles['textWrap']>, Styles> = {
 /**
  * This component can display text, and change its style to make it colorful, bold, underline, italic or strikethrough.
  */
+// テキストを表示し、色、太字、下線、斜体、取り消し線などの装飾を適用できるコンポーネント。
 export default function Text(t0: any) {
   const $ = _c(29);
   const {

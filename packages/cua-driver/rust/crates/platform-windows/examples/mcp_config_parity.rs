@@ -1,4 +1,6 @@
 //! Parity check for the `mcp-config` CLI subcommand.
+//!
+//! CLI サブコマンド `mcp-config` の動作を参照実装と照合する。
 
 use std::process::Command;
 
@@ -13,6 +15,7 @@ fn main() {
 
     let cases = [
         // Each (args, expected substrings)
+        // 各組に、引数と期待する部分文字列を指定する。
         (
             vec![],
             vec![
@@ -69,6 +72,8 @@ fn main() {
     }
 
     // Unknown client → exit 2, stderr names valid clients.
+    // 未知のクライアントなら終了コード 2 となり、
+    // 標準エラーに有効なクライアント名を表示する。
     let out = Command::new(&exe)
         .args(["mcp-config", "--client", "bogus"])
         .output()

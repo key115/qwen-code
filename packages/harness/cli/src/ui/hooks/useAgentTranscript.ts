@@ -33,6 +33,7 @@ interface AgentTranscriptDiskState extends AgentTranscriptState {
  * Loads the raw subagent transcript messages so the viewer can reuse the same
  * Message -> HistoryItem -> HistoryItemDisplay pipeline as the main session.
  */
+// サブエージェントの未加工の記録メッセージを読み込み、ビューアーでもメインセッションと同じ Message → HistoryItem → HistoryItemDisplay の処理を使えるようにする。
 export function useAgentTranscript(
   task: AgentTranscriptSource | undefined,
 ): AgentTranscriptState {
@@ -99,6 +100,8 @@ export function useAgentTranscript(
   return useMemo<AgentTranscriptState>(() => {
     // `liveMessages` is appended in place while a detail view is active.
     // The version makes that mutation observable without copying the suffix.
+    // 詳細画面が開いている間は liveMessages を直接更新して末尾に追記する。
+    // バージョンを使えば、追加部分をコピーせずに変更を検知できる。
     void transcriptVersion;
     if (task?.agentId) {
       const live = liveMessages ?? [];

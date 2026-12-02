@@ -55,6 +55,9 @@ describe('normalizeTaskId', () => {
     expect(normalizeTaskId('#1')).toBe('1');
     expect(normalizeTaskId(' #42 ')).toBe('42');
     // Only one leading # is stripped.
+    //
+    // 日本語
+    // 先頭の # を一つだけ取り除きます。
     expect(normalizeTaskId('##1')).toBe('#1');
   });
 
@@ -81,6 +84,9 @@ describe('tasks', () => {
   });
 
   // Team 'team' shorthands; `extra` / the remaining args pass through verbatim.
+  //
+  // 日本語
+  // チーム 'team' に対する省略形です。extra と残りの引数はそのまま渡します。
   const create = (
     subject: string,
     description: string,
@@ -91,10 +97,16 @@ describe('tasks', () => {
   const read = (id: string) => getTask('team', id);
   const tasksDir = () => path.join(tmpDir, 'tasks', 'team');
   // A teammate claiming `id` for itself (callerName = owner).
+  //
+  // 日本語
+  // チームメンバーが id のタスクを自分で引き受けます。callerName と owner は同じです。
   const claimAs = (id: string, owner: string) =>
     update(id, { status: 'in_progress', owner }, { callerName: owner });
 
   // ─── createTask ────────────────────────────────────────────
+  //
+  // 日本語
+  // createTask のテスト
 
   describe('createTask', () => {
     it('creates a task with auto-incremented ID', async () => {
@@ -122,6 +134,9 @@ describe('tasks', () => {
   });
 
   // ─── getTask ───────────────────────────────────────────────
+  //
+  // 日本語
+  // getTask のテスト
 
   describe('getTask', () => {
     it('reads a created task', async () => {
@@ -150,6 +165,9 @@ describe('tasks', () => {
   });
 
   // ─── updateTask ────────────────────────────────────────────
+  //
+  // 日本語
+  // updateTask のテスト
 
   describe('updateTask', () => {
     it('updates status and owner', async () => {
@@ -223,6 +241,12 @@ describe('tasks', () => {
       // dependent (e.g. corrupt task file) rejected out of updateTask
       // *before* the completed status was written — the task stayed
       // in_progress on disk while healthy dependents were already unblocked.
+      //
+      // 日本語
+      // 以前の unblockDependents は Promise.all を使っていました。依存するタスクの
+      // ファイルが壊れているなど、一件が失敗すると updateTask で例外になり、
+      // 完了状態が書き込まれませんでした。正常な依存タスクのブロックは解除済みなのに、
+      // 元のタスクはディスク上で in_progress のままでした。
       const blocker = await create('Blocker', 'A');
       const healthy = await create('Healthy dependent', 'B');
       const corrupt = await create('Corrupt dependent', 'C');
@@ -230,6 +254,9 @@ describe('tasks', () => {
       await blockTask('team', blocker.id, corrupt.id);
 
       // Truncate the second dependent's file so its unblock throws.
+      //
+      // 日本語
+      // 二件目の依存タスクのファイルを途中で切り、ブロック解除時に例外を発生させます。
       const corruptPath = path.join(tasksDir(), `${corrupt.id}.json`);
       await fs.writeFile(corruptPath, '{ "id": "3", "subj', 'utf-8');
 
@@ -238,6 +265,10 @@ describe('tasks', () => {
 
       // Completed status reached disk and the healthy dependent
       // was unblocked despite the corrupt sibling.
+      //
+      // 日本語
+      // もう一件の依存タスクが壊れていても、完了状態がディスクに書き込まれ、
+      // 正常な依存タスクのブロックも解除されました。
       expect((await read(blocker.id))!.status).toBe('completed');
       expect((await read(healthy.id))!.blockedBy).toEqual([]);
     });
@@ -258,6 +289,11 @@ describe('tasks', () => {
       // to silently overwrite `owner` (last writer wins) because the
       // ownership check was outside the file lock. It now lives inside
       // `updateTask` and throws.
+      //
+      // 日本語
+      // 引き受け済みのタスクで、別のチームメンバーの更新によって所有者が変わらないことを検証します。
+      // 所有者の検査は、ファイルのロックを保持している間に行います。
+      // updateTask は許可されない変更を例外で拒否します。
       const task = await create('Shared', '');
       await update(task.id, { status: 'in_progress', owner: 'alice' });
 
@@ -266,6 +302,9 @@ describe('tasks', () => {
       );
 
       // Alice's claim still stands.
+      //
+      // 日本語
+      // Alice の割り当ては有効なままです。
       expect((await read(task.id))?.owner).toBe('alice');
     });
 
@@ -273,6 +312,11 @@ describe('tasks', () => {
       // Two teammates race to claim the same pending task. The lock
       // serializes the writes; the first claim wins, the second sees
       // the first's owner inside the same lock and throws.
+      //
+      // 日本語
+      // 二人のチームメンバーが、同じ未着手のタスクを同時に引き受けようとします。
+      // ロックで書き込みを順番に処理するので、最初の引き受けだけが成功します。
+      // 二人目は同じロック内で先に確定した所有者を読み取り、例外を受け取ります。
       const task = await create('Shared', '');
 
       const results = await Promise.allSettled([
@@ -387,6 +431,9 @@ describe('tasks', () => {
       // The reciprocal edge-mirror must touch a neighbor task the caller
       // may not own; it passes RECIPROCAL_CALLER, which bypasses the guard
       // just like the leader's undefined callerName — but is greppable.
+      //
+      // 日本語
+      // 依存関係の反対側を同期する内部処理は、呼び出し元が所有しない隣接タスクも更新します。
       const task = await create('Owned', '', { owner: 'alice' });
       const other = await create('Neighbor', '');
 
@@ -399,6 +446,9 @@ describe('tasks', () => {
       expect(updated?.blockedBy).toContain(other.id);
 
       // A real non-owner caller is still blocked.
+      //
+      // 日本語
+      // 通常の呼び出しでは、所有者でないチームメンバーの更新は引き続き拒否します。
       await expect(
         update(task.id, { addBlockedBy: [other.id] }, { callerName: 'bob' }),
       ).rejects.toBeInstanceOf(TaskOwnershipError);
@@ -406,6 +456,9 @@ describe('tasks', () => {
   });
 
   // ─── deleteTask ────────────────────────────────────────────
+  //
+  // 日本語
+  // deleteTask のテスト
 
   describe('deleteTask', () => {
     it('deletes an existing task', async () => {
@@ -422,6 +475,11 @@ describe('tasks', () => {
       // Regression: deleting a task left its dead id in dependents'
       // `blockedBy`, and auto-claim skips any task with a non-empty
       // `blockedBy` — so the dependent became unclaimable forever.
+      //
+      // 日本語
+      // タスクを削除した後、依存タスクの blockedBy に存在しない ID が残っていた回帰を検証します。
+      // 自動割り当ては blockedBy が空でないタスクを飛ばすため、
+      // 依存タスクを以後ずっと引き受けられなくなりました。
       const blocker = await create('Blocker', '');
       const dependent = await create('Dependent', '');
       await blockTask('team', blocker.id, dependent.id);
@@ -439,6 +497,9 @@ describe('tasks', () => {
       await blockTask('team', upstream.id, target.id);
 
       // Sanity: upstream now lists `target.id` in its `blocks`.
+      //
+      // 日本語
+      // 前提を確認します。上流側の blocks に target.id が入っています。
       expect((await read(upstream.id))?.blocks).toEqual([target.id]);
 
       expect(await deleteTask('team', target.id)).toBe(true);
@@ -450,26 +511,41 @@ describe('tasks', () => {
       // Regression: status:'deleted' took a separate code path that
       // skipped the ownership guard updateTask enforces, so any teammate
       // could delete any task. deleteTask now mirrors that guard.
+      //
+      // 日本語
+      // deleteTask でも updateTask と同じ所有者の検査を適用します。
       const task = await create('Alice task', '', { owner: 'alice' });
       await expect(
         deleteTask('team', task.id, { callerName: 'bob' }),
       ).rejects.toBeInstanceOf(TaskOwnershipError);
       // The task survives the rejected delete.
+      //
+      // 日本語
+      // 削除を拒否した後も、タスクは残ります。
       expect(await read(task.id)).toBeDefined();
     });
 
     it('lets the owner, the leader, and any teammate (unowned) delete', async () => {
       const owned = await create('Owned', '', { owner: 'alice' });
       // Owner can delete their own task.
+      //
+      // 日本語
+      // 所有者は自分のタスクを削除できます。
       expect(await deleteTask('team', owned.id, { callerName: 'alice' })).toBe(
         true,
       );
 
       // Leader (no callerName) can delete anyone's task.
+      //
+      // 日本語
+      // リーダーには、チーム内のどのタスクも削除する権限があります。
       const bobs = await create('Bob task', '', { owner: 'bob' });
       expect(await deleteTask('team', bobs.id)).toBe(true);
 
       // A teammate can delete an unowned task.
+      //
+      // 日本語
+      // 所有者がいないタスクは、チームメンバーが削除できます。
       const unowned = await create('Unowned', '');
       expect(await deleteTask('team', unowned.id, { callerName: 'bob' })).toBe(
         true,
@@ -478,6 +554,9 @@ describe('tasks', () => {
   });
 
   // ─── listTasks ─────────────────────────────────────────────
+  //
+  // 日本語
+  // listTasks のテスト
 
   describe('listTasks', () => {
     it('lists all tasks sorted by ID', async () => {
@@ -518,20 +597,36 @@ describe('tasks', () => {
       // mid-write) was swallowed as undefined and silently filtered out, so
       // the leader saw an apparently empty board while in-flight work was
       // invisible.
+      //
+      // 日本語
+      // 以前は書き込み中のプロセス終了などで {id}.json が壊れたり途中で切れたりしても、
+      // エラーを出さず undefined として除いていました。
+      // そのため、進行中の作業が表示されず、リーダーには
+      // ボードが空に見えました。
       const t1 = await create('Real one', 'A');
 
       // Write a truncated JSON file alongside the real task.
+      //
+      // 日本語
+      // 実際のタスクと同じディレクトリに、途中までの JSON ファイルを書き込みます。
       const dir = tasksDir();
       const corruptPath = path.join(dir, '999.json');
       await fs.writeFile(corruptPath, '{ "id": "999", "subj', 'utf-8');
 
       // Listing still succeeds for the well-formed task.
+      //
+      // 日本語
+      // 正常な形式のタスクは引き続き一覧に出ます。
       const tasks = await listTasks('team');
       expect(tasks).toHaveLength(1);
       expect(tasks[0]!.id).toBe(t1.id);
 
       // The corrupt file is renamed out of `.json` so it stops
       // failing parses on every subsequent listTasks call.
+      //
+      // 日本語
+      // 壊れたファイルは .json 以外の名前に変更し、
+      // その後の listTasks のたびに解析が失敗することを防ぎます。
       await expect(fs.access(corruptPath)).rejects.toThrow();
       const entries = await fs.readdir(dir);
       expect(entries.some((e) => e.startsWith('999.json.corrupt-'))).toBe(true);
@@ -544,17 +639,28 @@ describe('tasks', () => {
       // quarantined it — losing the just-created task and orphaning its
       // id. An empty file is now a create in flight: skipped this round,
       // left intact for the next listTasks.
+      //
+      // 日本語
+      // createTask は O_CREAT|O_EXCL で ID を確保し、
+      // 次の段階で内容を書き込みます。その間に listTasks が実行されると、
+      // 以前は空のファイルを読んで JSON.parse に失敗し、
+      // ファイルを隔離して、作ったばかりのタスクを失っていました。
+      // ID だけが取り残されるため、空のファイルは作成中とみなし、この回では飛ばします。
+      // 次の listTasks で読めるよう、ファイル自体は残します。
       const t1 = await create('Real one', 'A');
 
       const dir = tasksDir();
       const pendingPath = path.join(dir, '999.json');
-      await fs.writeFile(pendingPath, '', 'utf-8'); // empty, like a mid-create
+      await fs.writeFile(pendingPath, '', 'utf-8'); // empty, like a mid-create（作成途中のように、内容が空です。）
 
       const tasks = await listTasks('team');
       expect(tasks).toHaveLength(1);
       expect(tasks[0]!.id).toBe(t1.id);
 
       // The empty file is neither quarantined nor lost.
+      //
+      // 日本語
+      // 空のファイルは隔離も削除もしません。
       await expect(fs.access(pendingPath)).resolves.toBeUndefined();
       const entries = await fs.readdir(dir);
       expect(entries).toContain('999.json');
@@ -563,6 +669,9 @@ describe('tasks', () => {
   });
 
   // ─── resetTaskList ─────────────────────────────────────────
+  //
+  // 日本語
+  // resetTaskList のテスト
 
   describe('resetTaskList', () => {
     it('deletes all tasks', async () => {
@@ -579,6 +688,9 @@ describe('tasks', () => {
   });
 
   // ─── blockTask ─────────────────────────────────────────────
+  //
+  // 日本語
+  // blockTask のテスト
 
   describe('blockTask', () => {
     it('sets bidirectional block relationship', async () => {
@@ -595,6 +707,9 @@ describe('tasks', () => {
   });
 
   // ─── claimTask ─────────────────────────────────────────────
+  //
+  // 日本語
+  // claimTask のテスト
 
   describe('claimTask', () => {
     it('claims a pending task', async () => {
@@ -623,12 +738,18 @@ describe('tasks', () => {
       await claimTask('team', t1.id, 'worker');
 
       // Worker is busy — should fail with checkAgentBusy
+      //
+      // 日本語
+      // ワーカーは作業中です。checkAgentBusy を指定すると失敗します。
       const result = await claimTask('team', t2.id, 'worker', {
         checkAgentBusy: true,
       });
       expect(result).toBeUndefined();
 
       // Without check — should succeed
+      //
+      // 日本語
+      // 作業中かの検査を指定しない場合は成功するはずです。
       expect(await claimTask('team', t2.id, 'worker')).toBeDefined();
     });
 
@@ -639,6 +760,14 @@ describe('tasks', () => {
       // isAgentBusy read on their own task locks, so the agent owned two
       // in_progress tasks. The per-agent claim mutex makes the second
       // observe the first's committed claim and bail.
+      //
+      // 日本語
+      // claimTask の作業中の判定と引き受け処理の競合を検証します。
+      // アイドル中のエージェントへの自動割り当てには、scanIdleAgentsForTasks とメッセージの送信処理の二つの経路があります。
+      // 同じエージェントへ別々のタスクを同時に割り当てようとすると、
+      // タスクごとのロックではどちらも古い isAgentBusy の値で通り、
+      // 二件のタスクが in_progress になりました。エージェントごとの割り当て用ミューテックスを設けます。
+      // これにより、二件目は一件目の確定済みの割り当てを確認し、そこで処理を止めます。
       const t1 = await create('A', 'A');
       const t2 = await create('B', 'B');
 
@@ -654,10 +783,16 @@ describe('tasks', () => {
       ]);
 
       // Exactly one claim succeeds; the other is refused.
+      //
+      // 日本語
+      // 引き受けが成功するのは一件だけで、もう一件は拒否されます。
       const succeeded = [r1, r2].filter((r) => r !== undefined);
       expect(succeeded).toHaveLength(1);
 
       // And on disk the agent owns exactly one in_progress task.
+      //
+      // 日本語
+      // ディスク上でも、このエージェントが所有する in_progress のタスクは一件だけです。
       const inProgress = await listTasks('team', { status: 'in_progress' });
       expect(inProgress).toHaveLength(1);
       expect(inProgress[0]!.owner).toBe('worker');
@@ -667,6 +802,11 @@ describe('tasks', () => {
       // The per-agent mutex must not serialize across agents — distinct
       // agents racing the SAME task contend only on the per-file lock, and
       // exactly one claims it.
+      //
+      // 日本語
+      // エージェントごとのミューテックスでは、別々のエージェントを直列化しません。
+      // 同じタスクを引き受けようとする別々のエージェントは、そのファイルのロックだけを取り合い、
+      // 引き受けるのは一件だけです。
       const task = await create('X', 'X');
 
       const [r1, r2] = await Promise.all([
@@ -688,6 +828,9 @@ describe('tasks', () => {
   });
 
   // ─── unassignTeammateTasks ─────────────────────────────────
+  //
+  // 日本語
+  // unassignTeammateTasks のテスト
 
   describe('unassignTeammateTasks', () => {
     it('resets in_progress tasks to pending', async () => {
@@ -713,6 +856,9 @@ describe('tasks', () => {
   });
 
   // ─── releaseOwnedTask ──────────────────────────────────────
+  //
+  // 日本語
+  // releaseOwnedTask のテスト
 
   describe('releaseOwnedTask', () => {
     it('resets an in_progress task owned by the expected owner', async () => {
@@ -729,6 +875,10 @@ describe('tasks', () => {
     it('returns false when the task is no longer in_progress', async () => {
       // Models the dying agent's final task_update (completion) landing
       // between the caller's snapshot and the release.
+      //
+      // 日本語
+      // 終了直前のエージェントによる最後の task_update（完了）が、
+      // 呼び出し元のスナップショット取得と割り当て解除の間に届く状況を再現します。
       const task = await create('A', 'A');
       await claimTask('team', task.id, 'worker');
       await update(task.id, { status: 'completed' });
@@ -762,6 +912,9 @@ describe('tasks', () => {
   });
 
   // ─── getAgentStatuses ──────────────────────────────────────
+  //
+  // 日本語
+  // getAgentStatuses のテスト
 
   describe('getAgentStatuses', () => {
     it('returns per-agent task counts', async () => {
@@ -778,6 +931,9 @@ describe('tasks', () => {
   });
 
   // ─── Pub/sub ───────────────────────────────────────────────
+  //
+  // 日本語
+  // 発行・購読
 
   describe('onTasksUpdated / notifyTasksUpdated', () => {
     it('listener receives team name on notify', () => {
@@ -789,7 +945,7 @@ describe('tasks', () => {
 
       unsubscribe();
       notifyTasksUpdated('my-team');
-      expect(calls).toEqual(['my-team']); // no second call
+      expect(calls).toEqual(['my-team']); // no second call（二回目の呼び出しはありません。）
     });
 
     it('createTask triggers notification', async () => {
@@ -818,6 +974,9 @@ describe('tasks', () => {
   });
 
   // ─── Concurrent claims ────────────────────────────────────
+  //
+  // 日本語
+  // 同時に引き受ける場合
 
   describe('concurrent operations', () => {
     it('only one claimTask wins under concurrency', async () => {

@@ -1,5 +1,8 @@
 //! Explicit permission-policy configuration must fail before a daemon exposes
 //! an action endpoint.
+//!
+//! 明示した権限ポリシーの設定が拒否されるのは、デーモンが
+//! 操作用エンドポイントを公開する前でなければならない。
 
 use std::process::{Command, Stdio};
 

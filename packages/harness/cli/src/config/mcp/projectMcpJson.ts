@@ -18,11 +18,13 @@ import {
 /**
  * The standard file name for project-level MCP configuration.
  */
+// プロジェクト単位の MCP 設定の標準ファイル名。
 export const PROJECT_MCP_CONFIG_FILE = '.mcp.json';
 
 /**
  * Returns the absolute path to the `.mcp.json` file in the given directory.
  */
+// 指定したディレクトリの `.mcp.json` の絶対パスを返す。
 export function getProjectMcpJsonPath(projectDir: string): string {
   return path.join(projectDir, PROJECT_MCP_CONFIG_FILE);
 }
@@ -53,6 +55,11 @@ export function clearProjectMcpJsonCache(): void {
  * their MCP manager or command rules explicitly; shared readers omit them.
  * Each rules instance has an independent cached view over the raw file.
  */
+// プロジェクト単位の `.mcp.json` から MCP サーバー設定を読み込む。
+// settings.json と同じく、最上位に `mcpServers` キーを
+// 持つ JSON オブジェクトを想定する。製品側の読み込み処理は自身の MCP
+// マネージャーかコマンド規則を明示的に渡し、共通の読み込み処理では省略する。
+// 各規則のインスタンスが、同じ生ファイルに対して独立したキャッシュを持つ。
 export function loadProjectMcpJson(
   projectDir: string,
   validator?: ProjectMcpConfigValidator,
@@ -91,6 +98,7 @@ function _doLoadProjectMcpJson(
       content = fs.readFileSync(mcpJsonPath, 'utf-8');
     } catch (readErr: unknown) {
       // File doesn't exist or is unreadable — not an error
+      // ファイルが存在しない場合や読めない場合もエラーにはしない。
       if (
         readErr instanceof Error &&
         'code' in readErr &&
@@ -143,6 +151,9 @@ function _doLoadProjectMcpJson(
  * Uses an atomic write-to-temp-then-rename pattern so that a crash
  * mid-write never leaves a truncated file.
  */
+// プロジェクト単位の `.mcp.json` に MCP サーバー設定を書き込む。
+// 一時ファイルに書いてから名前を変更し、書き込み途中に異常終了しても
+// 内容が切れたファイルを残さないようにする。
 export function writeProjectMcpJson(
   projectDir: string,
   servers: Record<string, MCPServerConfig>,
@@ -150,10 +161,13 @@ export function writeProjectMcpJson(
   const mcpJsonPath = getProjectMcpJsonPath(projectDir);
   // Strip runtime-only `scope` field before persisting — see
   // docs/design/mcp-source-model.md.
+  // 永続化する前に実行時専用の `scope` フィールドを除く。
+  // docs/design/mcp-source-model.md を参照。
   const persisted = stripScope(servers);
   const content = JSON.stringify({ mcpServers: persisted }, null, 2) + '\n';
 
   // Atomic write: write to temp file, then rename.
+  // 一時ファイルに書き込んでから名前を変更し、原子的に置き換える。
   const tmpPath = `${mcpJsonPath}.tmp.${process.pid}.${Date.now()}`;
   try {
     fs.writeFileSync(tmpPath, content, 'utf-8');
@@ -161,10 +175,12 @@ export function writeProjectMcpJson(
     projectMcpJsonCache.clear();
   } catch (err) {
     // Clean up temp file on failure.
+    // 失敗した場合は一時ファイルを片付ける。
     try {
       fs.unlinkSync(tmpPath);
     } catch {
       // Ignore cleanup errors.
+      // 後片付けのエラーは無視する。
     }
     throw err;
   }

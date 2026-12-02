@@ -13,7 +13,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 
 import java.util.List;
 
-/** Explicit administrator selection; a CSI registration alone never enables public execution. */
+/** Explicit administrator selection; a CSI registration alone never enables public execution. （管理者が明示的に選択する。CSI を登録しただけで公開経路からの実行が有効になることはない。） */
 public final class ResidentWorkspaces extends com.alibaba.qwen.code.managedagent.contracts.workspace.ResidentWorkspaceCatalog {
     private static final ObjectMapper REGISTRATION_JSON = new ObjectMapper()
             .enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
@@ -29,6 +29,8 @@ public final class ResidentWorkspaces extends com.alibaba.qwen.code.managedagent
         }
         requireRegistration(jdbc, selected);
         // The caller already owns ma_workspace FOR UPDATE. Use locking reads under RR.
+        // 呼び出し元が ma_workspace をすでに FOR UPDATE でロックし
+        // ている。分離レベル RR ではロック付き読み取りを使う。
         if (!jdbc.queryForList("SELECT session_id FROM ma_session WHERE tenant_id = ? AND workspace_id = ?"
                 + " AND session_kind = 'PUBLIC' AND status NOT IN ('CLOSED', 'ARCHIVED', 'DELETED') FOR UPDATE", String.class,
                 binding.getTenantId(), binding.getWorkspaceId()).isEmpty()

@@ -1,4 +1,7 @@
 //! macOS app enumeration via live Process Manager queries and AppKit metadata.
+//!
+//! 現在のプロセスを Process Manager で調べ、AppKit の
+//! メタデータを使って macOS のアプリを列挙する。
 
 pub mod nsworkspace;
 mod process_manager;
@@ -24,15 +27,28 @@ pub struct AppInfo {
     /// On macOS: filesystem path to the `.app` bundle (e.g. `/Applications/Safari.app`)
     /// when known. `None` for entries that came only from `NSWorkspace`'s
     /// runtime list and whose bundle path could not be resolved.
+    ///
+    /// この項目を各プラットフォームの launch_app に渡す際の値。
+    ///
+    /// macOS では、判明していれば `.app` バンドルのファイルシステム上の
+    /// パス（例 `/Applications/Safari.app`）。`NSWorkspace` の実行中一覧から
+    /// のみ得られ、バンドルパスを解決できなかった項目では `None`。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub launch_path: Option<String>,
     /// Kind discriminator. macOS reports `"desktop"` for every `.app` bundle.
     /// Reserved for future use on platforms with packaged-app distinctions
     /// (e.g. Windows UWP packages).
+    ///
+    /// アプリの種類を表す識別値。macOS はすべての `.app` バンドルに
+    /// `"desktop"` を返す。Windows の UWP のようにパッケージ化の
+    /// 有無を区別するプラットフォームでの利用を見越したフィールド。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
     /// RFC3339 timestamp of the launcher's filesystem `LastAccessTime` /
     /// `mtime`, when available. `None` when the field could not be read.
+    ///
+    /// 取得できる場合は、ランチャーのファイルシステム上の `LastAccessTime`
+    /// または `mtime` を RFC3339 形式で返す。読み取れない場合は `None`。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_used: Option<String>,
 }
@@ -41,6 +57,12 @@ pub struct AppInfo {
 ///
 /// Query process membership directly, then read metadata through AppKit. This
 /// does not require System Events or a host-driven AppKit main run loop.
+///
+/// アクティベーションポリシーが
+/// NSApplicationActivationPolicyRegular の実行中アプリを列挙する。
+///
+/// プロセスの存在は直接問い合わせ、メタデータは AppKit から読む。
+/// System Events や、ホストが駆動する AppKit メインイベントループは必要ない。
 pub fn list_running_apps() -> Vec<AppInfo> {
     list_running_apps_native().0
 }
@@ -103,12 +125,27 @@ fn list_running_apps_native() -> (Vec<AppInfo>, Vec<AppInfo>, Vec<AppInfo>) {
 ///   * returns the actual `NSRunningApplication.processIdentifier`
 ///     without needing a separate `list_running_apps` lookup, so we
 ///     can't race a same-bundle-id helper that happens to be running.
+///
+/// NSWorkspace を使ってバンドル ID でアプリを起動する。
+/// フォーカスを移さずバックグラウンドで起動し、成功時は PID を返す。
+///
+/// 従来のシェル経由の `open -g -b` を置き換える。NSWorkspace を使う利点は次のとおり。
+/// - `activates = false` を尊重するため、LaunchServices が対象を最前面へ移動しない。
+/// - `aevt/oapp` の AppleEvent 記述子を付け、電卓などの
+/// 初回起動でもウィンドウ作成ハンドラーを確実に呼ぶ。シェル経由では
+/// 状態を復元したアプリでこの処理が実行されないことがあった。
+/// - 実際の `NSRunningApplication.processIdentifier` を直接返す。別途 `list_running_apps` で
+/// 検索する必要がなく、同じバンドル ID のヘルパーが偶然実行されていても取り違えない。
 pub fn launch_app(bundle_id: &str) -> anyhow::Result<i32> {
     // Pass the bundle id straight through — `nsworkspace::resolve_application_url`
     // calls `URLForApplicationWithBundleIdentifier` and uses the resulting
     // NSURL verbatim. Going via a `path` string and back loses the
     // alias/cryptex metadata Safari (and other Cryptex-installed apps)
     // need to relaunch from `/System/Cryptexes/App/...`.
+    // バンドル ID はそのまま渡す。`nsworkspace::resolve_application_url` は
+    // `URLForApplicationWithBundleIdentifier` を呼び、返された NSURL をそのまま使う。
+    // `path` 文字列を介して URL に戻すと、Safari など Cryptex にインストールされたアプリが
+    // `/System/Cryptexes/App/...` から再起動するために必要なエイリアス・Cryptex のメタデータが失われる。
     let cfg = nsworkspace::OpenConfig {
         apple_event_bundle_id: Some(bundle_id.to_owned()),
         ..Default::default()
@@ -125,6 +162,13 @@ pub fn launch_app(bundle_id: &str) -> anyhow::Result<i32> {
 /// Mirror of Swift `AppLauncher.locate(name:)`: scan the standard
 /// roots for `<Name>.app`, then fall back to a LaunchServices lookup
 /// in case the caller passed a bundle identifier in the `name` slot.
+///
+/// NSWorkspace を使って表示名でアプリを起動する。
+/// バックグラウンドでのみ起動し、成功時は PID を返す。
+///
+/// Swift の `AppLauncher.locate(name:)` と同じ手順。標準ディレクトリ
+/// で `<Name>.app` を探し、見つからなければ呼び出し元が `name` に
+/// バンドル識別子を指定した可能性を考慮して LaunchServices で検索する。
 pub fn launch_app_by_name(name: &str) -> anyhow::Result<i32> {
     let located = locate_by_name(name)
         .ok_or_else(|| anyhow::anyhow!("Could not locate app with name '{name}'"))?;
@@ -145,6 +189,12 @@ pub fn launch_app_by_name(name: &str) -> anyhow::Result<i32> {
 /// `additional_args` and `env` are merged into the `OpenConfig`.
 /// `creates_new_instance` corresponds to AppKit's
 /// `createsNewApplicationInstance = true`.
+///
+/// URL を渡してバンドルを起動する。Swift の
+/// `NSWorkspace.open(urls:withApplicationAt:configuration:)` による処理に合わせる。
+///
+/// `additional_args` と `env` は `OpenConfig` にまとめる。`creates_new_instance` は
+/// AppKit の `createsNewApplicationInstance = true` に相当する。
 pub fn launch_with_urls_by_bundle(
     bundle_id: &str,
     urls: &[String],
@@ -168,6 +218,12 @@ pub fn launch_with_urls_by_bundle(
     // the target and attaching `oapp` on top causes
     // openURLs:withApplicationAtURL: to bail with "application not
     // found" for Cryptex-installed apps (Safari). Verified empirically.
+    // バンドル ID をそのまま渡す。Cryptex に
+    // あるアプリについての理由は、上の `launch_app` を参照。
+    //
+    // `oapp` の AppleEvent を付けるのは URL を渡さない場合だけ。URL を渡す経路は対象に
+    // 独自の `aevt/odoc` を送るため、さらに `oapp` も付けると Cryptex にある Safari などで
+    // openURLs:withApplicationAtURL: が「application not found」となり失敗する。実機で確認済み。
     let cfg = nsworkspace::OpenConfig {
         activates: false,
         reopens_running_application: false,
@@ -193,6 +249,9 @@ pub fn launch_with_urls_by_bundle(
 /// Launch by name with URL handoff. Same contract as
 /// `launch_with_urls_by_bundle` but resolves the bundle URL by display
 /// name first.
+///
+/// 名前でアプリを起動して URL を渡す。契約は `launch_with_urls_by_bundle` と
+/// 同じだが、まず表示名からバンドルの URL を解決する。
 pub fn launch_with_urls_by_name(
     name: &str,
     urls: &[String],
@@ -214,6 +273,7 @@ pub fn launch_with_urls_by_name(
     }
     // See `launch_with_urls_by_bundle` — skip `oapp` AppleEvent on
     // the URL-handoff path.
+    // `launch_with_urls_by_bundle` を参照。URL を渡す経路では `oapp` の AppleEvent を省く。
     let cfg = nsworkspace::OpenConfig {
         activates: false,
         reopens_running_application: false,
@@ -307,6 +367,7 @@ unsafe extern "C" fn open_finder_folders_on_main(context: *mut c_void) {
 }
 
 // ── Bundle resolution ────────────────────────────────────────────────────────
+// ── バンドルの解決 ──
 
 /// What `locate_by_name` resolved a display name into.
 ///
@@ -319,13 +380,29 @@ unsafe extern "C" fn open_finder_folders_on_main(context: *mut c_void) {
 /// bundle id back to the launch helpers verbatim — they pass it
 /// straight through to `URLForApplicationWithBundleIdentifier` and
 /// use the resulting NSURL unmodified.
+///
+/// `locate_by_name` が表示名から解決したアプリの指定方法。
+///
+/// 2種類あるのは、macOS Sonoma 以降の Safari など、Cryptex にインストールされる
+/// システムアプリが `/System/Cryptexes/App/...` 配下にあるため。
+/// LaunchServices が返す NSURL を `-[NSURL path]` でファイルパスに変換すると、
+/// 再起動時に LaunchServices が必要とするエイリアス・Cryptex のメタデータを失う。
+/// LaunchServices で解決した場合は、起動処理にバンドル ID をそのまま返す。起動側は
+/// `URLForApplicationWithBundleIdentifier` にその ID を渡し、取得した NSURL を変更せず使う。
 pub(crate) enum AppLocator {
     /// Found by filesystem scan (`/Applications/...`, `~/Applications/...`).
     /// Path-based launch is safe here — these apps aren't Cryptex-installed.
+    ///
+    /// ファイルシステムの走査（`/Applications/...`、`~/Applications/...`）で
+    /// 見つかったアプリ。Cryptex にあるアプリではないので、パスを使って安全に起動できる。
     Path(String),
     /// Found via LaunchServices bundle-id lookup. Carry the bundle id
     /// (NOT the lossy `url.path()`) so the launch helpers re-resolve
     /// the live NSURL on demand and preserve cryptex metadata.
+    ///
+    /// LaunchServices のバンドル ID 検索で見つかったアプリ。情報が
+    /// 欠落する `url.path()` を使わずバンドル ID を渡せば、起動時に
+    /// 有効な NSURL を必要に応じて解決し、Cryptex のメタデータを保持できる。
     BundleId(String),
 }
 
@@ -339,6 +416,14 @@ impl AppLocator {
     /// because we read it from the bundle's Info.plist) and `None`
     /// when it couldn't be determined — callers use it for the `oapp`
     /// AppleEvent attachment on the no-URL launch path.
+    ///
+    /// NSWorkspace 用のアプリの指定と、oapp イベント用の任意のバンドル ID の
+    /// 組 `(app_ref_for_nsworkspace, optional_bundle_id_for_oapp_event)`。
+    ///
+    /// `app_ref` は `nsworkspace::*` の補助関数が受け取るファイルパスまたはバンドル ID。
+    /// どちらも `resolve_application_url` で正しく解決される。`bundle_id` は LaunchServices または
+    /// バンドルの Info.plist で判明していれば `Some(...)`、特定できなければ `None`。
+    /// 呼び出し元は URL を渡さない起動経路でこれを `oapp` AppleEvent の付加に使う。
     pub(crate) fn app_ref_and_bundle_id(self) -> (String, Option<String>) {
         match self {
             AppLocator::Path(p) => {
@@ -357,6 +442,13 @@ impl AppLocator {
 /// the resolved URL — that's the fix for CodeRabbit #3 (Cryptex
 /// relaunch). Callers should pass the bundle id back to the
 /// `nsworkspace::*` helpers, which re-resolve the live NSURL.
+///
+/// バンドル ID を `AppLocator::BundleId` 形式に解決する。
+///
+/// LaunchServices が指定した ID に対応するアプリを見つけられなければ `None` を
+/// 返す。解決した URL に `-[NSURL path]` を呼ばないのは、CodeRabbit #3 で
+/// 指摘された Cryptex 上の再起動に対応するため。呼び出し元は
+/// バンドル ID を `nsworkspace::*` に渡し、有効な NSURL を再取得する。
 pub(crate) fn resolve_bundle_id_to_locator(bundle_id: &str) -> Option<AppLocator> {
     use objc2_app_kit::NSWorkspace;
     use objc2_foundation::NSString;
@@ -368,6 +460,10 @@ pub(crate) fn resolve_bundle_id_to_locator(bundle_id: &str) -> Option<AppLocator
         // when the launch actually fires. Returning the bundle id
         // (not a flattened `url.path()`) preserves the alias/cryptex
         // metadata Safari needs to relaunch from `/System/Cryptexes/App/...`.
+        // ここで必要なのはアプリの存在だけ。実際の起動時に `nsworkspace::resolve_application_url` で
+        // 有効な NSURL を再取得する。単なるパス文字列になった `url.path()` では
+        // なくバンドル ID を返すことで、Safari を `/System/Cryptexes/App/...` から
+        // 再起動するためのエイリアス・Cryptex のメタデータを維持できる。
         let _url = ws.URLForApplicationWithBundleIdentifier(&ns)?;
         Some(AppLocator::BundleId(bundle_id.to_owned()))
     }
@@ -384,6 +480,16 @@ pub(crate) fn resolve_bundle_id_to_locator(bundle_id: &str) -> Option<AppLocator
 /// 3. (skipped) full localized-name scan — not yet needed by current
 ///    integration tests; can be added if we hit a non-English-name app
 ///    in the wild.
+///
+/// Swift の `AppLauncher.locate(name:)` と同じ動作。
+///
+/// 1. 標準の検索先でバンドルのファイル名を探す。システムを先に
+/// 検索するので /Applications が ~/Applications に優先する。
+/// 2. `name` にバンドル識別子が渡された可能性を考え、LaunchServices で ID を
+/// 検索する。`AppLocator::BundleId` として保持するので、起動時には
+/// 有効な NSURL を使える（Cryptex 対応。CodeRabbit #3 を参照）。
+/// 3. ローカライズされた名前の全件検索は省略する。現在の統合テストには
+/// 不要だが、実際に英語以外の名前のアプリが必要になった際に追加できる。
 pub(crate) fn locate_by_name(name: &str) -> Option<AppLocator> {
     let path = std::path::Path::new(name);
     if path.is_absolute() {
@@ -413,12 +519,18 @@ pub(crate) fn locate_by_name(name: &str) -> Option<AppLocator> {
     // Fallback: maybe caller passed a bundle id as `name`. Use the
     // Cryptex-safe locator (carries the bundle id, never the lossy
     // url.path()).
+    // 呼び出し元が `name` にバンドル ID を渡した場合を考慮する。代替の検索でも Cryptex に
+    // 対応した指定方法を使い、情報が欠落する url.path() ではなくバンドル ID を保持する。
     resolve_bundle_id_to_locator(name)
 }
 
 /// Read `CFBundleIdentifier` from an `.app` bundle's `Info.plist`.
 /// Falls back to shelling out to `plutil` (already used elsewhere in
 /// this file) to avoid pulling in a plist crate just for this.
+///
+/// `.app` バンドルの `Info.plist` から `CFBundleIdentifier` を読み取る。
+/// この目的だけで plist クレートへの依存を増やさず、このファイルで
+/// 既に使用している `plutil` の外部呼び出しを代替として利用する。
 fn bundle_id_for_app_path(app_path: &str) -> Option<String> {
     let plist = format!("{app_path}/Contents/Info.plist");
     let out = Command::new("/usr/bin/plutil")
@@ -443,6 +555,15 @@ fn bundle_id_for_app_path(app_path: &str) -> Option<String> {
 ///   * `pid` (live pid when running, `0` otherwise),
 ///   * `launch_path` (filesystem `.app` path when known, else `None`),
 ///   * `kind` (`"desktop"` on macOS).
+///
+/// 実行中のアプリと、インストール済みで未起動のアプリをまとめて返す。
+///
+/// 結果は1つの平坦な配列。各項目は以下を持つ。
+/// - `running` は実行中なら true、インストールされているだけなら false。
+/// - `pid` は実行中ならその PID、それ以外なら `0`。
+/// - `launch_path` は判明していればファイルシステム
+/// 上の `.app` パス、そうでなければ `None`。
+/// - `kind` は macOS では `"desktop"`。
 pub fn list_all_apps() -> Vec<AppInfo> {
     let (running, accessory, background) = list_running_apps_native();
     let installed = scan_installed_apps();
@@ -535,6 +656,11 @@ fn scan_installed_apps() -> Vec<AppInfo> {
 /// LaunchServices' true "last launched" timestamp without entitlements,
 /// so we approximate with whichever of `atime`/`mtime` the filesystem
 /// preserves (mtime is the more portable of the two).
+///
+/// バンドルのファイルシステム上の `mtime` を読み、RFC3339 形式にする。
+/// `last_used` を推定するための値である。macOS は適切なエンタイトルメントなし
+/// では LaunchServices の実際の最終起動時刻を安定して返さないので、ファイルシステムが
+/// 保持する `atime` または `mtime` で近似する。mtime のほうが移植性は高い。
 fn fs_last_used(path: &std::path::Path) -> Option<String> {
     let meta = std::fs::metadata(path).ok()?;
     let modified = meta.modified().ok()?;
@@ -544,8 +670,12 @@ fn fs_last_used(path: &std::path::Path) -> Option<String> {
 
 /// Format a Unix epoch seconds value as `YYYY-MM-DDTHH:MM:SSZ` (UTC).
 /// Hand-rolled to avoid pulling in a date/time crate just for this.
+///
+/// Unix エポックからの秒数を UTC の `YYYY-MM-DDTHH:MM:SSZ` 形式にする。
+/// このためだけに日付・時刻クレートに依存しないよう自前で変換する。
 pub(crate) fn unix_secs_to_rfc3339(secs: i64) -> String {
     // Days since 1970-01-01 + civil date breakdown per Howard Hinnant's algorithm.
+    // 1970-01-01 からの日数を Howard Hinnant のアルゴリズムで暦日に変換する。
     let days = secs.div_euclid(86_400);
     let seconds_of_day = secs.rem_euclid(86_400);
     let hour = seconds_of_day / 3600;
@@ -619,6 +749,9 @@ fn read_app_plist(plist_path: &std::path::Path) -> Option<AppInfo> {
 
 /// Return the live frontmost application's pid, including in embedded hosts
 /// without an AppKit main loop. `None` when the system cannot resolve it.
+///
+/// AppKit のメインループを持たない埋め込みホストでも、現在最前面に
+/// あるアプリの PID を返す。システムが解決できないときは `None`。
 pub fn frontmost_pid() -> Option<i32> {
     process_manager::frontmost_pid()
 }
@@ -628,6 +761,11 @@ pub fn frontmost_pid() -> Option<i32> {
 /// Returns `true` if the app was found and activate was attempted.
 /// Used as the belt-and-braces step in `LaunchAppTool` when the target
 /// has self-activated despite the focus-steal observer.
+///
+/// `NSRunningApplication.runningApplicationWithProcessIdentifier(pid)?.activateWithOptions([])`
+/// で PID `pid` のアプリを再度アクティブにする。アプリが見つかり、
+/// アクティベーションを試行したら `true` を返す。フォーカス移動の監視があっても
+/// 対象が自らアクティブになった場合に、`LaunchAppTool` の補完策として使う。
 pub fn activate_pid(pid: i32) -> bool {
     use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication};
     unsafe {
@@ -704,6 +842,18 @@ pub fn with_app_observation<R>(
 ///
 /// Used by [`crate::terminal::is_terminal_pid`] to route `type_text` past
 /// the AX path when the target window belongs to a terminal emulator.
+///
+/// 実行中のプロセス `pid` のバンドル識別子を
+/// `NSRunningApplication.runningApplicationWithProcessIdentifier(pid)?.bundleIdentifier` で取得して返す。
+///
+/// 次の場合に `None` を返す。
+/// - PID を NSWorkspace が認識していない。
+/// たとえば AppKit を使わない単体のコマンドラインツール。
+/// - 実行中のアプリがバンドル ID を公開していない。
+/// まれに `.app` バンドルを持たないプロセスが該当する。
+///
+/// [`crate::terminal::is_terminal_pid`] が、対象ウィンドウが端末エミュレーターに
+/// 属する場合に `type_text` の処理を AX 以外の経路に振り分けるために使う。
 pub fn bundle_id_for_pid(pid: i32) -> Option<String> {
     use objc2_app_kit::NSRunningApplication;
     unsafe {
@@ -716,6 +866,9 @@ pub fn bundle_id_for_pid(pid: i32) -> Option<String> {
 /// Return the localized application name for a running process by PID.
 /// Uses `ps -p {pid} -o comm=` which gives the command name without path.
 /// Returns `None` if the PID is unknown or the command fails.
+///
+/// PID を指定して実行中のプロセスのローカライズされたアプリ名を返す。パスを除いたコマンド名を
+/// 得るために `ps -p {pid} -o comm=` を使う。未知の PID やコマンド失敗時は `None`。
 pub fn get_app_name_for_pid(pid: i32) -> Option<String> {
     let out = Command::new("ps")
         .args(["-p", &pid.to_string(), "-o", "comm="])
@@ -726,6 +879,7 @@ pub fn get_app_name_for_pid(pid: i32) -> Option<String> {
         return None;
     }
     // Strip path prefix: "/Applications/Safari.app/Contents/MacOS/Safari" → "Safari"
+    // ファイルパスからディレクトリ部分を除き、Safari のような実行ファイル名だけを返す。
     Some(
         std::path::Path::new(&raw)
             .file_name()
@@ -736,10 +890,13 @@ pub fn get_app_name_for_pid(pid: i32) -> Option<String> {
 }
 
 /// Format the app list in the same text style as packages/cua-driver.
+///
+/// packages/cua-driver と同じテキスト形式でアプリ一覧を整形する。
 pub fn format_app_list(apps: &[AppInfo]) -> String {
     let running: Vec<&AppInfo> = apps.iter().filter(|a| a.running).collect();
     let total = apps.len();
     // Match Swift `ListAppsTool.swift` `summary(_:)` text format 1:1.
+    // Swift の `ListAppsTool.swift` の `summary(_:)` とテキスト形式を厳密に合わせる。
     let mut lines = vec![format!(
         "✅ Found {} app(s): {} running, {} installed-not-running.",
         total,
@@ -887,8 +1044,10 @@ mod tests {
     #[test]
     fn rfc3339_negative_pre_epoch() {
         // 1969-12-31T23:59:59Z = epoch - 1 second.
+        // 1969-12-31T23:59:59Z はエポックの1秒前。
         assert_eq!(unix_secs_to_rfc3339(-1), "1969-12-31T23:59:59Z");
         // 1969-01-01T00:00:00Z = epoch - 365 days.
+        // 1969-01-01T00:00:00Z はエポックの365日前。
         assert_eq!(unix_secs_to_rfc3339(-365 * 86_400), "1969-01-01T00:00:00Z");
     }
 
@@ -899,6 +1058,10 @@ mod tests {
         //   (Feb 29 is the 60th day of 2020, so 59 prior days in 2020).
         // Use the known timestamp instead of recomputing.
         // `date -d "2020-02-29T12:00:00Z" +%s` = 1582977600.
+        // 2020-02-29T12:00:00Z の例。1970-01-01 から年ごとの 50 × 365 日と、
+        // 1972～2020 年の閏日13日を数える。2月29日は2020年の60日目で、
+        // その前に59日があることを踏まえて1日を引く。テストでは再計算せず、
+        // 既知の `date -d "2020-02-29T12:00:00Z" +%s` の結果 1582977600 を使う。
         assert_eq!(unix_secs_to_rfc3339(1_582_977_600), "2020-02-29T12:00:00Z");
     }
 
@@ -907,6 +1070,7 @@ mod tests {
         // 2019-02-28T00:00:00Z → 1551312000.
         assert_eq!(unix_secs_to_rfc3339(1_551_312_000), "2019-02-28T00:00:00Z");
         // The very next second is Mar 1, not Feb 29.
+        // その次の秒は2月29日ではなく3月1日になる。
         assert_eq!(
             unix_secs_to_rfc3339(1_551_312_000 + 86_400),
             "2019-03-01T00:00:00Z"
@@ -916,6 +1080,7 @@ mod tests {
     #[test]
     fn rfc3339_end_of_year_wrap() {
         // 2023-12-31T23:59:59Z = 1704067199; +1 second wraps to 2024-01-01.
+        // 2023-12-31T23:59:59Z は 1704067199 秒で、1秒後は 2024-01-01 になる。
         assert_eq!(unix_secs_to_rfc3339(1_704_067_199), "2023-12-31T23:59:59Z");
         assert_eq!(unix_secs_to_rfc3339(1_704_067_200), "2024-01-01T00:00:00Z");
     }

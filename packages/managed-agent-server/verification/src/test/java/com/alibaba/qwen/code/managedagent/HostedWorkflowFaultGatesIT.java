@@ -40,6 +40,13 @@ import static org.assertj.core.api.Assertions.assertThat;
 // FG10d's process crash among them, assert the record's relay-driven
 // settlement, which this driver-held parent cannot run; they live on the
 // coordinator-owned lead in HostedWorkflowRelayFaultGatesIT.
+// FG10（#14165）は、#13858 で有効になったものの障害時の検証が済んでいなかった child_run の workflow
+// 種別を複数プロセスで検証する。FG10a は起動エンベロープのダイジェストの整合性を確認する。
+// 子ターンは改変したスクリプトを再検証で拒否してモデルを一度も使わず、小数を含む起動引数ではデーモン
+// と SDK の受付時ダイジェストがバイト単位で一致する。配布版 Harness と実際の MySQL を使い、正否は
+// JDBC で確認する。プロセスクラッシュを扱う FG10d など、残りのケースはリレーによるレコードの確定を
+// 検証する。このドライバーが親を保持する構成では実行できないため、コーディネーターがリーダーを所有
+// する HostedWorkflowRelayFaultGatesIT で扱う。
 class HostedWorkflowFaultGatesIT {
     private final ObjectMapper json = new ObjectMapper();
 
@@ -60,6 +67,9 @@ class HostedWorkflowFaultGatesIT {
             // The gate server's dispatcher thread and loopback socket must
             // not survive a Spring close that throws — a kill case leaves
             // the relay mid-walk, so a throwing close is not exotic here.
+            // Spring の終了処理で例外が出ても、ゲートサーバーのディスパッチスレッドとループバックソケット
+            // を終了させる。強制終了のテストではリレーが処理の途中に残るため、終了処理の例外は十分起こり
+            // 得る。
             if (gateServer != null) {
                 gateServer.stop(0);
                 gateServer = null;
@@ -106,6 +116,10 @@ class HostedWorkflowFaultGatesIT {
         // so the relay-created child Session's store traffic crosses it)
         // and the packaged Harness (harness.base-url). All three ports are
         // pinned before Spring boots.
+        // 公開サービスの base-url には、起動前に公開コネクターのアドレスを設定する。ドライバーが所有する
+        // ループバック上の 2 つの接続先も同様である。サーバー側の session-store.base-url
+        // はストアプロキシを指し、リレーが作成した子セッションのストア通信もここを通る。
+        // harness.base-url は配布版 Harness を指す。3 つのポートはいずれも Spring の起動前に確定させる。
         int port = reservePort();
         int storeProxyPort = reservePort();
         int harnessPort = reservePort();
@@ -155,6 +169,8 @@ class HostedWorkflowFaultGatesIT {
             // Per-case evidence lives under target/fg10-cases/ — the CI
             // artifact carries it (the FG7 lesson: evidence in @TempDir
             // evaporates before anyone can diagnose a lane failure).
+            // 各ケースの検証資料は target/fg10-cases/ に保存し、CI の成果物に含める。FG7 では @TempDir
+            // に収めた資料がレーンの失敗を調べる前に消えてしまった。
             Path workspace = Files.createDirectory(
                     casesRoot.resolve(cases.get(index)));
             workspaces.add(workspace);
@@ -166,6 +182,8 @@ class HostedWorkflowFaultGatesIT {
             Files.createDirectory(workspace.resolve("child"));
             // The storage guard's fail-closed identity check refuses a
             // mount root whose mtime still equals its birth time.
+            // ストレージ保護機構は識別を確認できないと拒否する。マウントルートの変更時刻が作成時刻のまま
+            // なら受け付けない。
             Files.setLastModifiedTime(workspace, FileTime.fromMillis(1));
         }
         var application = new SpringApplicationBuilder(
@@ -276,6 +294,8 @@ class HostedWorkflowFaultGatesIT {
         // The workflow kind's identity: the record names the kind, and the
         // pin is the launch's own digest — computed over the script the
         // driver authored, never re-resolved from anywhere later.
+        // ワークフローの種別はレコードに記録される。固定する値はドライバーが書いたスクリプトから起動時に
+        // 算出したダイジェストであり、後からほかの場所で解決し直すことはない。
         assertThat(record.path("kind").asText())
                 .as(name + " record kind").isEqualTo("workflow");
         assertThat(record.path("run").path("definition")
@@ -290,6 +310,9 @@ class HostedWorkflowFaultGatesIT {
                 // the child Turn failed on the digest mismatch, the child
                 // made no model call, the refusal named the two digests,
                 // and the record never settled a false success.
+                // 改変したコピーは子側でモデルを使う前に拒否された。ダイジェスト不一致で子ターンが失敗し、
+                // モデル呼び出しは 0 回だった。拒否理由には両方のダイジェストが記載され、レコードが誤って
+                // 成功で確定することもなかった。
                 assertThat(report.path("childTurnStatus").asText())
                         .as(name + " child Turn failed on the mismatch")
                         .isEqualTo("FAILED");
@@ -318,6 +341,12 @@ class HostedWorkflowFaultGatesIT {
                 // sorted), so the driver parses the echo and compares
                 // values exactly; here the raw output must carry the
                 // echo and each value's exact ECMAScript rendering.
+                // 小数を含む引数でデーモンと SDK の受付時ダイジェストがバイト単位で一致した。子ターンは
+                // invalid_hosted_prompt で停止せず完了し、最終コンテンツに引数をそのまま返したため、
+                // 実行先に値が届いたことも分かる。通信時の表記は経路によって異なる。ストアは非正規化数を
+                // 4.9E-324 と表示し、サンドボックスは 5e-324 と返し、キーはソート済みで届く。
+                // そこでドライバーは応答を解析して値の厳密一致を調べる。ここで確認する生出力には、応答と各値
+                // の正確な ECMAScript 表記が含まれていなければならない。
                 assertThat(report.path("childTurnStatus").asText())
                         .as(name + " child Turn completed")
                         .isEqualTo("COMPLETED");

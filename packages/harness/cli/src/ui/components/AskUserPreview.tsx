@@ -17,6 +17,7 @@ import { theme } from '../semantic-colors.js';
 import { MarkdownDisplay } from '../utils/MarkdownDisplay.js';
 
 /** A content-sized preview with a bounded viewport and visible overflow count. */
+// 内容に合わせてプレビューの大きさを決め、表示範囲に収まらない分の件数を知らせる。
 export function AskUserPreview({
   text,
   maxWidth,
@@ -55,7 +56,7 @@ export function AskUserPreview({
   return (
     <Box flexDirection="column">
       {/* Measure all previews at the same terminal constraint without adding
-          visible rows. Their shared width stays fixed when focus changes. */}
+          visible rows. Their shared width stays fixed when focus changes.（画面に余分な行を増やさず、どのプレビューも同じ端末幅の条件で測る。フォーカスが移っても共通の幅を保てる。） */}
       <Box
         position="absolute"
         height={0}
@@ -100,7 +101,7 @@ export function AskUserPreview({
         >
           <Box flexDirection="column" maxHeight={maxLines} overflow="hidden">
             {/* Measure unconstrained content, never the clipped viewport. The
-            terminal-derived budget stays independent of this measurement. */}
+            terminal-derived budget stays independent of this measurement.（切り取った表示領域ではなく、制限をかける前の内容の寸法を測る。端末から求めた表示領域の上限は、この測定とは独立させる。） */}
             <Box ref={contentRef} flexDirection="column" flexShrink={0}>
               <MarkdownDisplay
                 text={text}

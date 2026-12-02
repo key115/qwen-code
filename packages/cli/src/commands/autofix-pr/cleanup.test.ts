@@ -27,6 +27,7 @@ vi.mock('../../utils/stdioHelpers.js', () => ({
 }));
 // What happens while cleanup reads the watch, and while it asks the remote
 // for the PR's head: a fix attempt that opens meanwhile.
+// cleanup が監視状態を読み、リモートに PR の先端を問い合わせる間に新たな修正の試行が始まる場合を再現する。
 const hooks = vi.hoisted(() => ({
   afterRead: null as (() => void) | null,
   remoteHead: null as (() => string) | null,
@@ -113,6 +114,8 @@ describe('runCleanup (real git)', () => {
     process.env['QWEN_CODE_SESSION_ID'] = 'session-a';
     // `watchRoot` roots a daemon session's watch at its own worktree; a runner
     // under `qwen serve` must not leak that into these clone-rooted tests.
+    // watchRoot はデーモンセッションの監視をそのセッションの作業ツリーに置く。
+    // qwen serve 下のランナーからその設定が漏れて、クローンを基準とするテストに影響しないようにする。
     savedServe = process.env['QWEN_CODE_SERVE'];
     delete process.env['QWEN_CODE_SERVE'];
     process.chdir(repo);
@@ -265,6 +268,8 @@ describe('runCleanup (real git)', () => {
   // not switch back answers so, and the skill then stops the watch): git
   // refuses to delete the branch, so nothing goes, --force or not, and the
   // watch ends until that checkout lets the branch go.
+  // 別のチェックアウトで監視用ブランチを使っている場合、元のブランチへ戻れない sync --discard がそれを報告し、スキルが監視を停止する。
+  // git がブランチの削除を拒否するので --force の有無にかかわらず何も削除せず、相手がブランチを解放するまで監視を終了する。
   describe('a branch another checkout has', () => {
     let holder: string;
     beforeEach(() => {
@@ -350,8 +355,10 @@ describe('runCleanup (real git)', () => {
     const kept = readState(paths.statePath)!;
     expect(kept.watch).toBeUndefined();
     // No check of its gate looks recent: the gate answers watch_ended now.
+    // gate は以後 watch_ended を返すため、最近のチェックがあったように見える記録を残さない。
     expect(existsSync(paths.checkedPath)).toBe(false);
     // The rounds' helpers refuse it until a start resumes it.
+    // 開始処理で再開するまで、各周期のヘルパーはその監視を拒否する。
     expect(kept.ended).toEqual({
       at: expect.any(String),
       reason: expect.stringMatching(/uncommitted changes/),
@@ -377,6 +384,7 @@ describe('runCleanup (real git)', () => {
       run(paths.worktreePath, 'commit', '-q', '--allow-empty', '-m', 'fix');
       const pushed = run(paths.worktreePath, 'rev-parse', 'HEAD');
       // The commit is on the PR: nothing would be lost.
+      // コミットは PR に含まれているため、失われるものはない。
       hooks.remoteHead = () => {
         openAttempt();
         return pushed;
@@ -407,6 +415,8 @@ describe('runCleanup (real git)', () => {
     it('names the running fix before anything else, an unreadable watch too', () => {
       // Before it reads the watch: a state file it cannot read would
       // otherwise send the user to --force, which then refuses the same.
+      // 監視状態を読む前に確認する。
+      // そうしないと、読めない状態ファイルのために --force を案内した後、その --force まで同じ理由で拒んでしまう。
       writeFileSync(paths.statePath, '{');
       openAttempt();
       for (const force of [false, true]) {
@@ -440,6 +450,8 @@ describe('runCleanup (real git)', () => {
   it('keeps a branch with unpushed commits while its worktree sits on an older commit', () => {
     // The worktree's HEAD is not the branch: inspecting an older commit must
     // not unlock the branch that cleanup would delete along with it.
+    // 作業ツリーの HEAD はブランチの先端とは限らない。
+    // 古いコミットを見ているだけでは、一緒に削除する予定のブランチを削除可と判定しない。
     run(paths.worktreePath, 'commit', '-q', '--allow-empty', '-m', 'fix');
     run(paths.worktreePath, 'switch', '-q', '--detach', headSha);
     runCleanup(7, false);
@@ -471,6 +483,7 @@ describe('runCleanup (real git)', () => {
       run(repo, 'remote', 'add', 'origin', remote);
       run(paths.worktreePath, 'commit', '-q', '--allow-empty', '-m', 'fix');
       // Pushed without the push helper: the recorded head never moved.
+      // push ヘルパーを使わずにプッシュしたので、記録上の先端は更新されていない。
       run(paths.worktreePath, 'push', '-q', 'origin', 'HEAD:refs/pull/7/head');
       runCleanup(7, false);
       expect(lastReport()).toEqual({
@@ -502,6 +515,8 @@ describe('runCleanup (real git)', () => {
   it('judges a leftover directory that is not a worktree as unknown, not as the clone', () => {
     // An interrupted `prepare` can leave a plain directory; git run inside
     // it would find the (clean) enclosing clone.
+    // prepare が中断すると通常のディレクトリだけが残る場合がある。
+    // そこで git を実行すると、その外側にある変更のないクローンを見つけてしまう。
     run(repo, 'worktree', 'remove', '--force', paths.worktreePath);
     mkdirSync(paths.worktreePath);
     writeFileSync(join(paths.worktreePath, 'notes.txt'), 'keep me');
@@ -536,6 +551,7 @@ describe('runCleanup (real git)', () => {
     runCleanup(7, false, true);
     expect(lastReport()).toMatchObject({ removed: false });
     // Ended under its new owner, as a stop of its own would.
+    // 新しい所有者のもとで、自分の監視を停止するときと同じ形で終了した。
     expect(readState(paths.statePath)).toMatchObject({
       sessionId: 'session-b',
       ended: { reason: expect.stringMatching(/uncommitted changes/) },
@@ -550,12 +566,14 @@ describe('runCleanup (real git)', () => {
   it('leaves a watch it failed to take over to end with the session that owns it', () => {
     process.env['QWEN_CODE_SESSION_ID'] = 'session-b';
     // A ref lock git leaves behind: the branch cannot be deleted.
+    // git が参照のロックを残しており、ブランチを削除できない。
     writeFileSync(
       join(repo, '.git', 'refs', 'heads', `${paths.branch}.lock`),
       '',
     );
     expect(() => runCleanup(7, false, true)).toThrow(/lock/);
     // Its owner's gate still finds the watch its own.
+    // 所有者の gate から見ると、監視は引き続き自分に属する。
     expect(readState(paths.statePath)).toMatchObject({
       sessionId: 'session-a',
     });
@@ -563,12 +581,14 @@ describe('runCleanup (real git)', () => {
   });
 
   // A shell script stands in for the remote.
+  // シェルスクリプトをリモートの代わりに使う。
   it.skipIf(process.platform === 'win32')(
     'does not end a watch a third session took over while it looked',
     () => {
       process.env['QWEN_CODE_SESSION_ID'] = 'session-b';
       run(paths.worktreePath, 'commit', '-q', '--allow-empty', '-m', 'wip');
       // Asking the remote for the PR head is when session-c takes it.
+      // リモートに PR の先端を問い合わせるタイミングで session-c が監視を引き継ぐ。
       const script = join(repo, 'take-over.sh');
       writeFileSync(
         script,
@@ -649,6 +669,7 @@ describe('runCleanup (real git)', () => {
     rmSync(paths.worktreePath, { recursive: true, force: true });
     run(repo, 'worktree', 'prune');
     // A lock git left on the ref stops the delete.
+    // git が参照に残したロックにより削除できない。
     writeFileSync(
       run(repo, 'rev-parse', '--git-path', `refs/heads/${paths.branch}.lock`),
       '',
@@ -659,6 +680,7 @@ describe('runCleanup (real git)', () => {
   });
 
   // FIFOs are POSIX only.
+  // FIFO は POSIX のみで利用できる。
   it.skipIf(process.platform === 'win32')(
     'discards a state that is not a regular file with --force, without blocking on it',
     () => {
@@ -668,6 +690,7 @@ describe('runCleanup (real git)', () => {
       runCleanup(7, true);
       expect(existsSync(paths.statePath)).toBe(false);
       // A directory or a link to nothing in its place goes the same way.
+      // 同じ位置にディレクトリや参照先のないリンクがあっても同じ扱いになる。
       mkdirSync(paths.statePath);
       expect(() => runCleanup(7, false)).toThrow(/not a regular file/);
       runCleanup(7, true);
@@ -682,6 +705,7 @@ describe('runCleanup (real git)', () => {
   );
 
   // FIFOs are POSIX only.
+  // FIFO は POSIX のみで利用できる。
   it.skipIf(process.platform === 'win32')(
     'never blocks on a history that is not a regular file, and replaces it',
     () => {
@@ -701,6 +725,7 @@ describe('runCleanup (real git)', () => {
     expect(lastReport()).toMatchObject({ removed: true });
     expect(readHistory(history)).toMatchObject({ prNumber: 7 });
     // The cursor stays without --force: it belongs to the scheduled task.
+    // --force がなければ、定期タスクが所有するカーソルは残す。
     expect(existsSync(paths.gatePath)).toBe(true);
     runCleanup(7, true);
     expect(existsSync(paths.gatePath)).toBe(false);
@@ -746,6 +771,9 @@ describe('runCleanup (real git)', () => {
     // The watch is rooted in the main worktree (beforeEach); a daemon session
     // in a linked worktree must still discover and end it, not report a
     // nonexistent path under its own root and leave the real watch running.
+    // beforeEach が監視をメインの作業ツリーに作る。
+    // リンクした別の作業ツリーにいるデーモンセッションからも、この監視を見つけて終了させる。
+    // 自身のルートにある存在しないパスを報告して、本物の監視を動かし続けないようにする。
     const linked = join(dirname(repo), `${basename(repo)}-linked`);
     run(repo, 'worktree', 'add', '-q', '--detach', linked);
     process.env['QWEN_CODE_SERVE'] = '1';
@@ -771,6 +799,8 @@ describe('runCleanup (real git)', () => {
     try {
       // Discovery must isolate the sibling's ENOTDIR, not abort: the healthy
       // main-rooted watch is still found and ended.
+      // 並んでいる別の作業ツリーの ENOTDIR はその場所だけの問題として扱い、探索全体を中断しない。
+      // メイン側の正常な監視を見つけて終了できる。
       runCleanup(7, false);
       expect(lastReport()).toMatchObject({ removed: true });
       expect(branchExists()).toBe(false);
@@ -799,6 +829,7 @@ describe('runCleanup (real git)', () => {
       writeFileSync(log, 'log');
       const before = run(repo, 'rev-parse', 'HEAD');
       // cwd is the checkout itself: no "from inside it" refusal applies.
+      // cwd はチェックアウト自体なので、「その配下からの呼び出し」を理由に拒否する条件には該当しない。
       runCleanup(7, false);
       expect(lastReport()).toMatchObject({
         removed: true,
@@ -847,6 +878,7 @@ describe('runCleanup (real git)', () => {
       makeInPlace();
       const base = readState(paths.statePath)!;
       // Live PR #99 watch with its own ref, lock, and state.
+      // 独自の参照、ロック、状態を持つ、実行中の PR #99 の監視。
       const paths99 = autofixPrPaths(repo, 99);
       writeState(paths99.statePath, {
         ...base,
@@ -855,6 +887,7 @@ describe('runCleanup (real git)', () => {
       run(repo, 'update-ref', paths99.headRef, headSha);
       writeFileSync(paths99.lockPath, 'lock99');
       // PR #7's own gate cursor and private ref, plus a corrupted state claiming prNumber: 99.
+      // PR #7 自身の gate カーソルと非公開の参照に加え、prNumber: 99 と誤って記録された壊れた状態ファイルがある。
       writeFileSync(paths.gatePath, JSON.stringify({ version: 1 }));
       run(repo, 'update-ref', paths.headRef, headSha);
       writeState(paths.statePath, {
@@ -868,6 +901,8 @@ describe('runCleanup (real git)', () => {
       expect(existsSync(paths.statePath)).toBe(true);
 
       // --force removes only PR #7's watch files and ref; PR #99 is untouched, and PR #7's gate stays.
+      // --force が削除するのは PR #7 の監視ファイルと参照だけ。
+      // PR #99 はそのままで、PR #7 の gate も残る。
       runCleanup(7, true);
       expect(existsSync(paths.statePath)).toBe(false);
       expect(existsSync(paths.gatePath)).toBe(true);

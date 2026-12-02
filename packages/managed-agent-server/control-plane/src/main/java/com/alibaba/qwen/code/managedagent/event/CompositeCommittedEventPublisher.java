@@ -19,6 +19,10 @@ import java.util.List;
  * Sole CommittedEventPublisher bean: the local hub fan-out first (unchanged
  * semantics), then each EventTransport. A transport failure must never block
  * or break local post-commit SSE, so transport calls are isolated.
+ *
+ * 唯一の CommittedEventPublisher Bean。従来どおりまずローカルハブから配信し、続いて各
+ * EventTransport に渡す。転送障害がコミット後のローカル SSE を妨げたり壊したりしないよう、
+ * 転送呼び出しは個別に隔離する。
  */
 @Component
 public class CompositeCommittedEventPublisher implements CommittedEventPublisher {
@@ -74,6 +78,8 @@ public class CompositeCommittedEventPublisher implements CommittedEventPublisher
                 } catch (RuntimeException failure) {
                     // One batch is one session (the hub keys it off the first
                     // record), so first/last carry the replayable identity.
+                    // 1つのバッチは1つの Session に対応し、ハブは先頭記録からそのキーを求める。
+                    // 先頭と末尾により再生に使える識別情報を得られる。
                     EventRecord first = events.getFirst();
                     EventRecord last = events.getLast();
                     LOG.warn("EventTransport {} dropped {} committed events"

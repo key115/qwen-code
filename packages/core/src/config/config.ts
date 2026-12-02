@@ -37,6 +37,9 @@ import { getRequestModel } from '../core/request-model.js';
 import { ModelAvailabilityService } from '../core/model-availability-service.js';
 
 // Node built-ins
+//
+// 日本語
+// Node.js の組み込みモジュール。
 import type { EventEmitter } from 'node:events';
 import * as fs from 'node:fs';
 import * as fsPromises from 'node:fs/promises';
@@ -44,6 +47,9 @@ import * as path from 'node:path';
 import process from 'node:process';
 
 // Types
+//
+// 日本語
+// 型。
 import type {
   ContentGenerator,
   ContentGeneratorConfig,
@@ -79,6 +85,9 @@ import type { TeamManager } from '../agents/team/TeamManager.js';
 import type { TeamContext } from '../agents/team/types.js';
 
 // Core
+//
+// 日本語
+// コア。
 import { BaseLlmClient } from '../core/baseLlmClient.js';
 import { LlmClient } from '../core/client.js';
 import { resolveInteractionMode } from '../core/prompts.js';
@@ -121,6 +130,9 @@ import {
 } from '../core/openaiContentGenerator/provider/dashscope.js';
 
 // Services
+//
+// 日本語
+// サービス。
 import { FileDiscoveryService } from '../services/fileDiscoveryService.js';
 import { FileHistoryService } from '../services/fileHistoryService.js';
 import {
@@ -145,6 +157,9 @@ import {
 import { findGitRoot } from '../utils/gitUtils.js';
 
 // Tools — only lightweight imports; tool classes are lazy-loaded via dynamic import
+//
+// 日本語
+// ツールは軽量なモジュールだけを取り込む。ツールクラスは動的インポートで遅延読み込みする。
 import {
   MCPServerStatus,
   getMCPServerStatus,
@@ -181,6 +196,9 @@ import {
 import { ApprovalMode } from './approval-mode.js';
 
 // Other modules
+//
+// 日本語
+// ほかのモジュール。
 import { ideContextStore } from '../ide/ideContext.js';
 import { InputFormat, OutputFormat } from '../output/types.js';
 import { PromptRegistry } from '../prompts/prompt-registry.js';
@@ -307,6 +325,9 @@ import {
 } from '../sandbox/runtime-shell-policy.js';
 
 // Utils
+//
+// 日本語
+// ユーティリティ。
 import { shouldAttemptBrowserLaunch } from '../utils/browser.js';
 import { FileExclusions } from '../utils/ignorePatterns.js';
 import { shouldDefaultToNodePty } from '../utils/shell-utils.js';
@@ -322,6 +343,9 @@ import {
 } from '../utils/runtimeFetchOptions.js';
 
 // Local config modules
+//
+// 日本語
+// 同じディレクトリの設定モジュール。
 import {
   BUNDLED_GENERATED_UI_SERVER,
   BUNDLED_GENERATED_UI_TOOL,
@@ -490,21 +514,40 @@ export interface PreparedMemoryRecallTransition {
 // always-on context and never be told. The cost of that context is the same on
 // every model (#12029); the #12028 sample carried 15,400 tokens of it and drew
 // no warning at all.
+//
+// 日本語
+// 同じ警告に適用する絶対上限。100万トークンのウィンドウの15%は15万トークンなので、
+// 割合だけでは、ウィンドウの大きなセッションが大量の常時有効な
+// コンテキストを抱えても通知されない。このコンテキストの負担は
+// どのモデルでも同じ（#12029）。#12028 の例は15,400トークンを含んでいたが、
+// 警告が一度も出なかった。
 const MEMORY_CONTEXT_WARNING_MAX_TOKENS = 10_000;
 
-/** Re-inject the active Todo reminder every Nth tool turn, not every turn. */
+/** Re-inject the active Todo reminder every Nth tool turn, not every turn. （アクティブな Todo のリマインダーは毎回ではなく、ツール実行の N ターンごとに再挿入する。） */
 const ACTIVE_TODO_REMINDER_REFRESH_TURNS = 3;
 
 // Default `tools.toolSearch.threshold` (percent of the context window):
 // mirrors the settings-schema default in packages/cli. `0` keeps every
 // deferred tool behind the bridge, which is now affordable because a bridge
 // reveal never rewrites the declaration list.
+//
+// 日本語
+// `tools.toolSearch.threshold` の既定値。コンテキストウィンドウに対する割合で、
+// packages/cli の設定スキーマの既定値と揃える。`0` にすると遅延ツールは
+// すべてブリッジ経由になる。ブリッジからツールを公開しても宣言のリストを
+// 書き換えなくなったので、この設定のコストは許容できる。
 const DEFAULT_TOOL_SEARCH_THRESHOLD = 0;
 
 // Horizon a Managed session activation records; it is renewed at a third of
 // it while the session is open. Liveness of a local session is its writer
 // lock, so the horizon only bounds how long a reader treats an activation
 // without a live lock as possibly current.
+//
+// 日本語
+// 管理セッションのアクティブ化を記録する有効期間。セッションを開いている間は、
+// 期間の3分の1ごとに更新する。ローカルセッションが動作中かは
+// 書き込みロックで判断するので、この期間は有効なロックのないアクティブ化を
+// 読み取り側が現行のものとして扱い得る期間だけを制限する。
 const MANAGED_ACTIVATION_LEASE_MS = 5 * 60 * 1000;
 
 function normalizeVisionBridgeTimeoutMs(
@@ -518,7 +561,7 @@ function normalizeVisionBridgeTimeoutMs(
     : undefined;
 }
 
-/** The recorder's view of a Managed Session log. */
+/** The recorder's view of a Managed Session log. （管理セッションのログを記録側から見た構造。） */
 function managedRecordWriter(
   managed: ManagedSession,
   log: { readonly transcriptPath: string; readonly runtimeBaseDir: string },
@@ -528,6 +571,10 @@ function managedRecordWriter(
     write: (record) => managed.sink.write(record),
     // Every record the reader replays, not only messages: turn results, goal
     // state and the other records the chain passes through are parents too.
+    //
+    // 日本語
+    // 再生側が再生するすべてのレコードを対象にする。メッセージだけでなく、
+    // ターンの結果、ゴールの状態、チェーンが経由するほかのレコードも親になる。
     project: () =>
       readManagedSessionRecords({
         transcriptPath: log.transcriptPath,
@@ -549,6 +596,10 @@ function managedRecordWriter(
 async function stopAdvancing(managed: ManagedSession): Promise<void> {
   // Stops renewing the activation. The lease was adopted, so the session's
   // own close, or the activation that failed, seals it afterwards.
+  //
+  // 日本語
+  // アクティブ化の更新を止める。リースは引き継がれたので、
+  // セッション自身の終了か、失敗したアクティブ化の処理が後でリースを終了する。
   await managed.close();
   await managed.releaseActivation();
 }
@@ -606,6 +657,9 @@ function normalizeAdvisorModel(model: string | undefined): string | undefined {
 }
 
 // Re-export types
+//
+// 日本語
+// 型を再エクスポートする。
 export type { AnyToolInvocation, FileFilteringOptions, MCPOAuthConfig };
 export {
   DEFAULT_FILE_FILTERING_OPTIONS,
@@ -629,6 +683,10 @@ export {
  * structured `errorKind: 'auth_env_error'` rather than a generic 500.
  * Using a named subclass lets the bridge match by `err.name` without
  * depending on the message text (which would drift across i18n).
+ *
+ * 日本語
+ * ユーザーが信頼済みにしていないフォルダーで、ツールに特権的な自律実行を許すモードが要求されると、`Config.setApprovalMode` が投げる。
+ * 変更を受け付けるデーモンの `POST /session/:id/approval-mode` は、この拒否を識別して、汎用エラー 500 ではなく構造化された `errorKind: 'auth_env_error'` に変換する必要がある。名前を持つサブクラスなら、ブリッジは言語によって変わるメッセージに頼らず `err.name` で識別できる。
  */
 export class TrustGateError extends Error {
   constructor(message: string) {
@@ -641,12 +699,18 @@ export class TrustGateError extends Error {
  * Why `Config.setApprovalMode` refuses a privileged mode in a session-agents
  * session: every write or command an agent runs there asks the person in the
  * chat session (see `Config.markSessionAgentSession`).
+ *
+ * 日本語
+ * `Config.setApprovalMode` が session-agents のセッションで特権モードを拒否する理由。この中でエージェントが書き込みやコマンド実行をするたび、チャット内のユーザーに確認するため。`Config.markSessionAgentSession` を参照。
  */
 const SESSION_AGENT_APPROVAL_MODE_ERROR =
   'A session agent always asks before writing or running commands; its approval mode stays "default".';
 
 /**
  * Information about an approval mode including display name and description.
+ *
+ * 日本語
+ * 表示名や説明など、承認モードに関する情報。
  */
 export interface ApprovalModeInfo {
   id: ApprovalMode;
@@ -673,6 +737,9 @@ export interface ManualPlanExitNotice {
 /**
  * Detailed information about each approval mode.
  * Used for UI display and protocol responses.
+ *
+ * 日本語
+ * 承認モードごとの詳細。UI 表示とプロトコル応答に使う。
  */
 export const APPROVAL_MODE_INFO: Record<ApprovalMode, ApprovalModeInfo> = {
   [ApprovalMode.PLAN]: {
@@ -708,28 +775,35 @@ export const APPROVAL_MODE_INFO: Record<ApprovalMode, ApprovalModeInfo> = {
  * `hints` and `environment` are natural-language strings injected additively
  * into the classifier's system prompt; they do NOT use rule-matching syntax.
  * Use `permissions.allow / ask / deny` for hard rules.
+ *
+ * 日本語
+ * AUTO 承認モードの分類器の設定。
+ * `hints` と `environment` は自然言語の文字列として分類器のシステムプロンプトに追加する。ルールの照合構文は使わない。厳密なルールには `permissions.allow / ask / deny` を使う。
  */
 export interface AutoModeSettings {
   classifier?: {
     timeouts?: {
-      /** Stage-1 fast classifier timeout in milliseconds. */
+      /** Stage-1 fast classifier timeout in milliseconds. （第1段階の高速分類器のタイムアウト（ミリ秒）。） */
       stage1Ms?: number;
-      /** Stage-2 review classifier timeout in milliseconds. */
+      /** Stage-2 review classifier timeout in milliseconds. （第2段階の審査用分類器のタイムアウト（ミリ秒）。） */
       stage2Ms?: number;
     };
     thinking?: {
-      /** Whether stage 2 may use provider/API-level thinking. */
+      /** Whether stage 2 may use provider/API-level thinking. （第2段階でプロバイダーや API 側の推論機能を使えるかどうか。） */
       stage2Enabled?: boolean;
     };
   };
   hints?: {
-    /** Natural-language descriptions of actions the user wants AUTO mode to allow. */
+    /** Natural-language descriptions of actions the user wants AUTO mode to allow. （AUTO モードで許可したい操作を自然言語で記述する。） */
     allow?: string[];
     /**
      * Natural-language descriptions of destructive / irreversible actions the
      * user wants AUTO mode to soft-block. Soft-block means the classifier
      * blocks the action unless the user's most recent explicit request
      * authorised that exact action and scope.
+     *
+     * 日本語
+     * AUTO モードで条件付きで拒否したい、破壊的または元に戻せない操作を自然言語で記述する。ユーザーが最後に明示した依頼でその操作と範囲を正確に許可している場合を除き、分類器が拒否する。
      */
     softDeny?: string[];
     /**
@@ -739,29 +813,40 @@ export interface AutoModeSettings {
      * normally authorise the action. This does not override
      * `permissions.allow`; use `permissions.deny` for deterministic hard
      * permission rules.
+     *
+     * 日本語
+     * AUTO の分類器で常に拒否したい、セキュリティ境界に関わる操作を自然言語で記述する。autoMode の許可ヒントや最近のユーザー依頼で通常は許可される場合でも、分類器内では拒否する。`permissions.allow` は上書きしない。判断に依存しない強制拒否には `permissions.deny` を使う。
      */
     hardDeny?: string[];
     /**
      * @deprecated Use `softDeny`. Kept as a backward-compatible alias —
      * entries here are merged into the SOFT BLOCK user section.
+     *
+     * `softDeny` を使う。後方互換性のための別名として残し、ここにある項目はユーザー用の条件付き拒否セクション（SOFT BLOCK）へマージする。
      */
     deny?: string[];
   };
-  /** Environment / context lines injected into the classifier's system prompt. */
+  /** Environment / context lines injected into the classifier's system prompt. （分類器のシステムプロンプトに追加する環境情報や文脈の行。） */
   environment?: string[];
   /**
    * When true, ALL shell commands are routed through the auto-mode
    * classifier, including read-only commands that would otherwise be
    * auto-approved. Default false.
+   *
+   * 日本語
+   * true にすると、通常なら自動承認する読み取り専用のコマンドを含む、すべてのシェルコマンドを AUTO モードの分類器に通す。既定値は false。
    */
   classifyAllShell?: boolean;
-  /** AUTO classifier controls for third-party MCP tools. */
+  /** AUTO classifier controls for third-party MCP tools. （サードパーティーの MCP ツールに対する AUTO 分類器の設定。） */
   mcp?: {
     /**
      * Forward MCP tool arguments (bounded and truncated) to the AUTO
      * classifier so it can judge what the agent is about to send to the
      * server. Default true. When false the classifier sees only the tool
      * name, which usually results in a conservative block.
+     *
+     * 日本語
+     * エージェントが MCP サーバーへ送ろうとしている内容を判定できるよう、サイズの上限を適用して切り詰めたツール引数を AUTO 分類器へ渡す。既定値は true。false の場合はツール名しか見えないため、安全側の判断で拒否されることが多い。
      */
     forwardArguments?: boolean;
   };
@@ -783,18 +868,27 @@ export interface ChatCompressionSettings {
    * Also used as the placeholder budget when stripping inline media
    * out of the side-query compaction prompt. Default 1600.
    * Env override: `QWEN_IMAGE_TOKEN_ESTIMATE`.
+   *
+   * 日本語
+   * 圧縮後のサイズを見積もる際、履歴全体の文字数を計算するための、埋め込み画像または文書一つあたりの推定トークン数。補助クエリによる圧縮のプロンプトから埋め込みメディアを外すとき、その代替分の予算にも使う。既定値は1600。`QWEN_IMAGE_TOKEN_ESTIMATE` で上書きできる。
    */
   imageTokenEstimate?: number;
   /**
    * Number of most-recently-touched files whose current content is
    * restored (embedded or referenced) after auto-compaction. Default 5.
    * Env override: `QWEN_COMPACT_MAX_RECENT_FILES`.
+   *
+   * 日本語
+   * 自動圧縮後に、最新の内容を埋め込むか参照を戻す、最近操作したファイルの数。既定値は5。`QWEN_COMPACT_MAX_RECENT_FILES` で上書きできる。
    */
   maxRecentFilesToRetain?: number;
   /**
    * Number of most-recent images (tool screenshots / user pastes)
    * restored after auto-compaction. Default 3.
    * Env override: `QWEN_COMPACT_MAX_RECENT_IMAGES`.
+   *
+   * 日本語
+   * 自動圧縮後に戻す最近の画像（ツールのスクリーンショットやユーザーが貼り付けた画像）の数。既定値は3。`QWEN_COMPACT_MAX_RECENT_IMAGES` で上書きできる。
    */
   maxRecentImagesToRetain?: number;
   /**
@@ -804,12 +898,18 @@ export interface ChatCompressionSettings {
    * computer-use sessions where frequent screenshots dilute model
    * attention without necessarily exceeding the token budget. Default true.
    * Env override: `QWEN_COMPACT_SCREENSHOT_TRIGGER` (`1`/`true`/`0`/`false`).
+   *
+   * 日本語
+   * true の場合、履歴内でツールから返された画像数が `screenshotTriggerThreshold` に達すると、トークンの使用量を問わず自動圧縮を行う。頻繁な画面キャプチャーが上限トークン数に達する前でもモデルの注意を分散させる、コンピューター操作セッション向け。既定値は true。`QWEN_COMPACT_SCREENSHOT_TRIGGER`（`1`、`true`、`0`、`false`）で上書きできる。
    */
   enableScreenshotTrigger?: boolean;
   /**
    * Tool-returned image count at or above which the screenshot trigger
    * fires (only when `enableScreenshotTrigger`). Default 20.
    * Env override: `QWEN_COMPACT_SCREENSHOT_THRESHOLD`.
+   *
+   * 日本語
+   * スクリーンショット数による圧縮を開始する、ツールから返された画像数の下限。`enableScreenshotTrigger` が有効な場合だけ使用する。既定値は20。`QWEN_COMPACT_SCREENSHOT_THRESHOLD` で上書きできる。
    */
   screenshotTriggerThreshold?: number;
   /**
@@ -817,6 +917,9 @@ export interface ChatCompressionSettings {
    * replaced with text references and only recent images are reattached.
    * Below this threshold images stay in-place untouched. Default 20.
    * Env override: `QWEN_IMAGE_PAYLOAD_THRESHOLD`.
+   *
+   * 日本語
+   * この数以上の埋め込み画像があるとき、履歴の画像データをテキスト参照に置き換え、最近の画像だけを再添付する。しきい値未満なら画像をその場に残す。既定値は20。`QWEN_IMAGE_PAYLOAD_THRESHOLD` で上書きできる。
    */
   imagePayloadThreshold?: number;
 }
@@ -826,16 +929,22 @@ export { DEFAULT_TOOL_RESULTS_TOTAL_CHARS_THRESHOLD } from './clearContextDefaul
 /**
  * Settings for clearing stale or oversized tool-result context.
  * Threshold values of -1 mean "never clear" (disabled).
+ *
+ * 日本語
+ * 古い、または大きすぎるツール結果のコンテキストを消すための設定。しきい値 -1 は削除機能を無効にする。
  */
 
 export interface ClearContextOnIdleSettings {
-  /** Minutes idle before clearing old tool results. Default 60. Use -1 to disable. */
+  /** Minutes idle before clearing old tool results. Default 60. Use -1 to disable. （古いツール結果を消すまでのアイドル時間（分）。既定値は60。-1 で無効にする。） */
   toolResultsThresholdMinutes?: number;
-  /** Number of most-recent tool results to preserve. Default 5. */
+  /** Number of most-recent tool results to preserve. Default 5. （保持する直近のツール結果の数。既定値は5。） */
   toolResultsNumToKeep?: number;
   /**
    * Total compactable tool result output chars before clearing old results.
    * Default 500000. Use -1 to disable.
+   *
+   * 日本語
+   * 古い結果を消す前に許容する、圧縮対象のツール結果出力の総文字数。既定値は500000。-1 で無効にする。
    */
   toolResultsTotalCharsThreshold?: number;
 }
@@ -845,16 +954,19 @@ export interface TelemetrySettings {
   target?: TelemetryTarget;
   otlpEndpoint?: string;
   otlpProtocol?: 'grpc' | 'http';
-  /** Per-signal endpoint override for traces (HTTP only). Used as-is without path appending. */
+  /** Per-signal endpoint override for traces (HTTP only). Used as-is without path appending. （トレース用エンドポイントの個別上書き（HTTP のみ）。パスを追加せず、そのまま使う。） */
   otlpTracesEndpoint?: string;
-  /** Per-signal endpoint override for logs (HTTP only). Used as-is without path appending. */
+  /** Per-signal endpoint override for logs (HTTP only). Used as-is without path appending. （ログ用エンドポイントの個別上書き（HTTP のみ）。パスを追加せず、そのまま使う。） */
   otlpLogsEndpoint?: string;
-  /** Per-signal endpoint override for metrics (HTTP only). Used as-is without path appending. */
+  /** Per-signal endpoint override for metrics (HTTP only). Used as-is without path appending. （メトリクス用エンドポイントの個別上書き（HTTP のみ）。パスを追加せず、そのまま使う。） */
   otlpMetricsEndpoint?: string;
   logPrompts?: boolean;
   /**
    * Stable end-user identifier written to GenAI spans as `gen_ai.user.id`.
    * This is an ARMS extension and may contain linkable personal data.
+   *
+   * 日本語
+   * GenAI のスパンに `gen_ai.user.id` として書き込む、固定のエンドユーザー識別子。ARMS の拡張で、個人と結び付けられるデータを含む場合がある。
    */
   userId?: string;
   includeSensitiveSpanAttributes?: boolean;
@@ -866,9 +978,12 @@ export interface TelemetrySettings {
    * Merged with `OTEL_RESOURCE_ATTRIBUTES`; settings win on key conflict.
    * Reserved keys (`service.version`, `session.id`) are dropped with a
    * `diag.warn`.
+   *
+   * 日本語
+   * SDK が出力するすべてのスパン、ログ、メトリクスに付ける静的リソース属性。OTLP とファイル出力は同じ Resource を共有する。`OTEL_RESOURCE_ATTRIBUTES` にマージし、キーが競合したら設定側が優先。予約キーの `service.version` と `session.id` は `diag.warn` で警告して除く。
    */
   resourceAttributes?: Record<string, string>;
-  /** Per-signal cardinality controls. */
+  /** Per-signal cardinality controls. （シグナルごとのカーディナリティー制御。） */
   metrics?: TelemetryMetricsSettings;
   /**
    * Human-readable diagnostics produced while resolving
@@ -878,6 +993,10 @@ export interface TelemetrySettings {
    * silent drops without scanning the OTel debug log.
    *
    * Not a user-settable field — operators should leave it unset.
+   *
+   * 日本語
+   * `resourceAttributes` の解決時に出る、利用者が読める診断情報。値や予約キーの除外、型の変換を含む。`resolveTelemetrySettings()` が設定する。内容が空でなければ、OTel のデバッグログを読まなくても除外に気付けるよう、SDK が起動時に一度だけ概要をコンソールに出す。
+   * ユーザーが設定するフィールドではないため、運用者は未設定のままにする。
    */
   resourceAttributeWarnings?: string[];
 }
@@ -893,6 +1012,10 @@ export interface TelemetryMetricsSettings {
    * WARNING: each CLI session creates a new value, causing unbounded
    * metric time-series fan-out at the backend. Only enable for
    * short-term debugging — spans and logs still carry session.id.
+   *
+   * 日本語
+   * すべてのメトリクスのデータ点に `session.id` を付ける。既定値は false。
+   * CLI セッションごとに新しい値が生成され、バックエンドにできる時系列が際限なく増えるため、短時間のデバッグだけで有効にする。無効でもスパンやログには session.id が付く。
    */
   includeSessionId?: boolean;
 }
@@ -911,6 +1034,11 @@ export interface TelemetryMetricsSettings {
  * All values default to off / no propagation. Operators who want to
  * propagate trace context for server-side trace stitching (e.g. ARMS
  * Tracing + DashScope) opt in explicitly.
+ *
+ * 日本語
+ * qwen-code が送信する LLM API リクエストに、クライアント側の相関情報をどの範囲で含めるかを制御する、セキュリティ関連の設定。
+ * `telemetry.*` は利用者自身の監視基盤（OTLP コレクターやファイル出力）へのデータを制御する。ここでは qwen-code から DashScope、OpenAI、Anthropic など外部の LLM プロバイダーに送るリクエストのデータを制御する。受け手に応じて同意の判断も異なるので、設定ツリーを分けている。
+ * 既定ではすべてオフで、伝播しない。ARMS Tracing と DashScope を連携する場合など、サーバー側でトレースを結合したい運用者が明示的に有効にする。
  */
 export interface OutboundCorrelationSettings {
   /**
@@ -928,6 +1056,11 @@ export interface OutboundCorrelationSettings {
    * written on every outbound `fetch`. Useful when the LLM provider
    * also reports into the operator's OTel collector — e.g. ARMS
    * Tracing + DashScope — for cross-process trace stitching.
+   *
+   * 日本語
+   * undici やグローバルの `fetch` が送る HTTP リクエストに、W3C の `traceparent` ヘッダーを追加する。LLM SDK、MCP の StreamableHTTP クライアント、WebFetch ツールなどが対象。既定値は `false`。
+   * `false` の場合、SDK には何もしない `TextMapPropagator` を設定し、トレースのコンテキストを利用者の OTLP コレクター内に留める。運用者は HTTP クライアントのスパンを取得できるが、外部へ送るリクエストにはトレース ID を付けない。
+   * `true` の場合、OTel の既定の W3C 複合プロパゲーター（`tracecontext` と `baggage`）を設定し、すべての外向きの `fetch` に `traceparent` を付ける。ARMS Tracing と DashScope のように、LLM プロバイダーも運用者の OTel コレクターに報告する場合に、プロセス間のトレースを結び付けられる。
    */
   propagateTraceContext?: boolean;
   /**
@@ -941,6 +1074,10 @@ export interface OutboundCorrelationSettings {
    * header is called, are already answered by the provider entry the
    * header is attached to. It controls only `${session_id}` expansion and
    * cannot recover a header's provenance after settings are merged.
+   *
+   * 日本語
+   * `modelProviders[].generationConfig.customHeaders` の値に `${session_id}` などの実行時プレースホルダーを含め、リクエストごとに展開できるようにする。既定では無効で、プレースホルダーを含む値は送らない。
+   * 機能全体で共通の同意設定はここだけである。値を受け取れるホストとヘッダー名は、そのヘッダーが属するプロバイダーの項目で指定済み。ここで制御するのは `${session_id}` の展開だけであり、設定をマージした後にヘッダーの設定元を復元することはできない。
    */
   allowDynamicHeaderValues?: boolean;
 }
@@ -963,6 +1100,10 @@ export interface GitCoAuthorSettings {
  * (shipped before commit and PR attribution were split) stored this field as
  * a single boolean, and we treat that as applying to both sub-toggles so
  * nobody's stored preference silently flips.
+ *
+ * 日本語
+ * Config コンストラクターの `gitCoAuthor` 引数で受け付ける形式。
+ * 後方互換性のため、単一の `boolean` も受け付ける。コミットと PR への帰属表示を分ける前の設定では、ここに真偽値を一つだけ保存していた。保存済みのユーザー設定が意図せず変わらないよう、両方のスイッチに同じ値を適用する。
  */
 export type GitCoAuthorParam = boolean | { commit?: boolean; pr?: boolean };
 
@@ -982,6 +1123,17 @@ function normalizeGitCoAuthor(value: GitCoAuthorParam | undefined): {
   // `{ "commit": "false" }` silently activated attribution against
   // the user's clear intent. Safer-by-default: ambiguous values
   // disable rather than enable.
+  //
+  // 日本語
+  // 子フィールドが実際に存在しない場合だけ、スキーマの既定値である `true` を使う。
+  // 値が存在するものの真偽値でない場合は、
+  // よく使われる文字列を解釈する。`"true"`、`"yes"`、`"on"`、`"1"` は true。
+  // `"false"`、`"no"`、`"off"`、`"0"`、`""` は false。それ以外も無効指定として扱う。
+  // settings.json はユーザー自身が編集可能で、
+  // 型の不一致を true に戻す以前の既定の扱いでは、
+  // 手で設定した `{ "commit": "false" }` が明確な意思に反して
+  // 意図せず帰属表示を有効にしていた。
+  // 安全のため、曖昧な値では機能を無効にする。
   const pickBool = (v: unknown, fieldName: string): boolean => {
     if (v === undefined) return true;
     if (typeof v === 'boolean') return v;
@@ -996,11 +1148,19 @@ function normalizeGitCoAuthor(value: GitCoAuthorParam | undefined): {
         return true;
       }
       // Known disable-intent forms — silent (matches user intent).
+      //
+      // 日本語
+      // 無効化の意思が明確な既知の値では、意図に沿っているため通知しない。
       const knownDisable = ['false', 'no', 'off', '0', 'disabled', ''];
       if (!knownDisable.includes(lowered)) {
         // Unrecognised string — disable (safer-by-default) but log
         // so a user wondering "why is my setting being ignored?"
         // can see the actual coercion in QWEN_DEBUG_LOG_FILE.
+        //
+        // 日本語
+        // 未知の文字列では安全側で無効にするが、ログには残す。
+        // 設定が反映されない理由を調べたいユーザーは、
+        // QWEN_DEBUG_LOG_FILE で実際の変換結果を確認できる。
         gitCoAuthorLogger.warn(
           `Unrecognized string value for general.gitCoAuthor.${fieldName}: ${JSON.stringify(v)}; treating as false. Accepted forms: true/yes/on/1, false/no/off/0/empty.`,
         );
@@ -1037,10 +1197,10 @@ export interface ExtensionInstallMetadata {
   installId?: string;
   credentialPersistence?: 'stored';
   originSource?: ExtensionOriginSource;
-  releaseTag?: string; // Only present for github-release and npm installs.
-  gitCommit?: string; // Commit recorded when the installation source was cloned.
-  externalContent?: boolean; // Installed content came from a source nested outside the recorded source.
-  registryUrl?: string; // Only present for npm installs.
+  releaseTag?: string; // Only present for github-release and npm installs.（github-release と npm でインストールした場合だけ存在する。）
+  gitCommit?: string; // Commit recorded when the installation source was cloned.（インストール元のクローン時に記録したコミット。）
+  externalContent?: boolean; // Installed content came from a source nested outside the recorded source.（インストールした内容の取得元が、記録されたソースとは別の入れ子の場所にある。）
+  registryUrl?: string; // Only present for npm installs.（npm でインストールした場合だけ存在する。）
   ref?: string;
   autoUpdate?: boolean;
   allowPreRelease?: boolean;
@@ -1055,6 +1215,9 @@ export const DEFAULT_TRUNCATE_TOOL_OUTPUT_LINES = 1000;
  * Per-message budget (chars) for the combined model-facing output of one
  * batch of tool calls. When a batch's total output exceeds this, the largest
  * results are offloaded to disk (with a recoverable pointer). `<= 0` disables.
+ *
+ * 日本語
+ * 一つのツール呼び出しバッチでモデルに渡す全出力の、メッセージあたりの文字数予算。合計が上限を超えると、大きい結果からディスクへ退避し、後で読み戻せる参照を残す。`<= 0` で無効にする。
  */
 export const DEFAULT_TOOL_OUTPUT_BATCH_BUDGET = 200_000;
 
@@ -1077,6 +1240,9 @@ export interface SandboxConfig {
    * Container image, required by `docker` and `podman`. The in-place backends
    * (`sandbox-exec`, `bwrap`) confine the current process instead of starting a
    * container, so `loadSandboxConfig` leaves this unset for them.
+   *
+   * 日本語
+   * `docker` や `podman` に必要なコンテナイメージ。`sandbox-exec` や `bwrap` はコンテナを起動せず現在のプロセスを隔離するので、それらの場合は `loadSandboxConfig` が未設定のままにする。
    */
   image?: string;
 }
@@ -1085,6 +1251,9 @@ export interface SandboxConfig {
  * General-purpose worktree settings (Phase D-2). Distinct from
  * {@link AgentsCollabSettings.arena.worktreeBaseDir}, which only governs
  * Arena multi-model worktrees.
+ *
+ * 日本語
+ * 汎用ワークツリーの設定（フェーズ D-2）。{@link AgentsCollabSettings.arena.worktreeBaseDir} は Arena の複数モデル用ワークツリーだけを対象にする。
  */
 export interface WorktreeSettings {
   /**
@@ -1092,6 +1261,9 @@ export interface WorktreeSettings {
    * managed worktrees are created (default: `.qwen/worktrees`).
    * Must stay inside the repository: absolute paths, `..`, `.git`,
    * and `.qwen` directly are rejected.
+   *
+   * 日本語
+   * 汎用ワークツリーと Web Shell 管理のワークツリーを作成する、リポジトリからの相対ディレクトリ。既定は `.qwen/worktrees`。リポジトリの内部に収める必要があるため、絶対パス、`..`、`.git`、`.qwen` 自体は拒否する。
    */
   root?: string;
   /**
@@ -1106,26 +1278,33 @@ export interface WorktreeSettings {
    * would either break git inside the worktree or create a
    * worktrees-inside-worktrees loop. Missing source dirs and
    * pre-existing destinations are silently skipped.
+   *
+   * 日本語
+   * 汎用ワークツリーを作るたびに、メインのリポジトリからシンボリックリンクで取り込むディレクトリ。`enter_worktree` ツール、`agent isolation: "worktree"`、起動時フラグの `--worktree` に適用する。
+   * パスはリポジトリルートからの相対パスとし、絶対パスや `..` を含む項目をサービスで拒否する。Git の内部パスである `.git` や `.qwen` に解決される項目、または設定済みの `worktree.root` と重なる項目も拒否する。リンクするとワークツリー内の Git が壊れたり、ワークツリーの入れ子が循環したりするため。リンク元がない場合やリンク先がすでに存在する場合は通知せずに飛ばす。
    */
   symlinkDirectories?: readonly string[];
 }
 
-/** Settings shared across agents and multi-agent collaboration features. */
+/** Settings shared across agents and multi-agent collaboration features. （エージェントと複数エージェントでの共同作業機能に共通の設定。） */
 export interface AgentsCollabSettings {
-  /** Built-in subagent settings */
+  /** Built-in subagent settings （組み込みサブエージェントの設定。） */
   builtin?: {
-    /** Model selector for the built-in Explore subagent (default: inherit). */
+    /** Model selector for the built-in Explore subagent (default: inherit). （組み込みの Explore サブエージェントで使うモデルの指定。既定では親から継承する。） */
     exploreModel?: string;
   };
-  /** Maps model grade names exposed to the Agent tool to model selectors. */
+  /** Maps model grade names exposed to the Agent tool to model selectors. （Agent ツールに公開するモデルの等級名を、モデルの選択指定に対応付ける。） */
   modelGrades?: Record<string, string>;
-  /** Optional whitelist of model grades exposed to the Agent tool. */
+  /** Optional whitelist of model grades exposed to the Agent tool. （Agent ツールに公開するモデルの等級の、任意の許可リスト。） */
   allowedGrades?: string[];
-  /** Default background mode for top-level regular subagents (default: true). */
+  /** Default background mode for top-level regular subagents (default: true). （最上位の通常のサブエージェントが既定でバックグラウンド実行されるかどうか。既定値は true。） */
   defaultBackground?: boolean;
   /**
    * Global maximum number of background sub-agents running concurrently.
    * When the cap is reached, additional launches wait for a slot.
+   *
+   * 日本語
+   * 同時に実行できるバックグラウンドサブエージェントの全体上限。上限に達すると追加起動は空きを待つ。
    */
   maxParallelAgents?: number;
   /**
@@ -1140,24 +1319,27 @@ export interface AgentsCollabSettings {
    * uncapped for foreground launches — list a model here to bound its
    * foreground fan-out. Useful when a model has a lower concurrency capacity
    * than the rest.
+   *
+   * 日本語
+   * 具体的なモデル ID ごとの、最上位サブエージェントの同時実行上限。バックグラウンドとフォアグラウンドの双方に適用する。バックグラウンドではこの上限と全体の `maxParallelAgents` の厳しい方を使い、フォアグラウンドではこの上限だけが適用される。対象は最上位の起動のみ。入れ子のサブエージェント、チームメイトへの展開、フォアグラウンドでの対話型フォーク、外部実行側のサブエージェント、ワークフロースクリプトが起動するエージェントは対象外。一覧にないモデルは、バックグラウンドでは全体上限を使い、フォアグラウンドでは上限がない。フォアグラウンドでも並列数を抑えたいモデルはここに追加する。他のモデルより同時処理能力が低い場合に使える。
    */
   maxParallelAgentsByModel?: Record<string, number>;
-  /** Display mode for multi-agent sessions ('in-process' | 'tmux' | 'iterm2') */
+  /** Display mode for multi-agent sessions ('in-process' | 'tmux' | 'iterm2') （複数エージェントのセッションを表示する方法（'in-process'、'tmux'、'iterm2'）。） */
   displayMode?: string;
-  /** Arena-specific settings */
+  /** Arena-specific settings （Arena 専用の設定。） */
   arena?: {
-    /** Custom base directory for Arena worktrees (default: ~/.qwen/arena) */
+    /** Custom base directory for Arena worktrees (default: ~/.qwen/arena) （Arena のワークツリーに使う独自のベースディレクトリ。既定は ~/.qwen/arena。） */
     worktreeBaseDir?: string;
-    /** Preserve worktrees and state files after session ends */
+    /** Preserve worktrees and state files after session ends （セッション終了後もワークツリーと状態ファイルを保存する。） */
     preserveArtifacts?: boolean;
-    /** Maximum rounds (turns) per agent. No limit if unset. */
+    /** Maximum rounds (turns) per agent. No limit if unset. （エージェントごとの最大ラウンド数（ターン数）。未設定なら無制限。） */
     maxRoundsPerAgent?: number;
-    /** Total timeout in seconds for the Arena session. No limit if unset. */
+    /** Total timeout in seconds for the Arena session. No limit if unset. （Arena セッション全体のタイムアウト（秒）。未設定なら無制限。） */
     timeoutSeconds?: number;
   };
-  /** Team-specific settings */
+  /** Team-specific settings （チーム専用の設定。） */
   team?: {
-    /** Maximum number of teammates (default: 10). */
+    /** Maximum number of teammates (default: 10). （チームメイトの上限。既定値は10。） */
     maxTeammates?: number;
   };
 }
@@ -1175,11 +1357,14 @@ export interface SessionWorkflowPlanRevision {
    * while the revision is session-global, so a mode-based read would
    * misjudge an already-approved revision as a pending draft inside such a
    * wrapper.
+   *
+   * 日本語
+   * セッションに結び付いたプランが、承認済みの exit_plan_mode で PLAN モードを終了したときに付ける（Config.approveSessionWorkflowPlanRevision）。承認済みか保留中かはセッション全体のリビジョンに記録し、`getApprovalMode()` からは導かない。エージェントごとの Config ラッパーは独自の approvalMode を持ち得る（サブエージェントのフロントマターの `approvalMode: plan` など）が、リビジョンはセッション全体に属する。承認モードだけを読むと、そこで承認済みリビジョンを保留中の下書きと誤判定する。
    */
   approved?: boolean;
 }
 
-/** `goals.modelProposed`: whether the model may propose a Goal for approval. */
+/** `goals.modelProposed`: whether the model may propose a Goal for approval. （`goals.modelProposed` は、モデルが承認を求めてゴールを提案できるかを示す。） */
 export type ModelProposedGoalsMode = 'alwaysAsk' | 'disabled';
 
 export type WorkflowAncestorTrustProvider = (
@@ -1202,6 +1387,9 @@ export interface ConfigParameters {
    * Engine a paired host selected for this session. Initialization records it
    * as the owner of a new transcript, or requires the restored transcript to
    * prove it, before hooks, MCP or tools start.
+   *
+   * 日本語
+   * このセッションに対し、組になったホストが選んだ実行エンジン。フック、MCP、ツールの起動前に、初期化処理が新しいトランスクリプトの所有者として記録する。復元する場合は既存のトランスクリプトで所有者が一致することを要求する。
    */
   sessionExecutionEngine?: SessionExecutionEngine;
   /**
@@ -1209,6 +1397,9 @@ export interface ConfigParameters {
    * call is prepared and permission-checked in this process and executed in
    * the session's Runtime worker. Ignored for any other engine. Without it a
    * Managed session has no tools.
+   *
+   * 日本語
+   * 管理セッションの Runtime を使うツールの環境を構築する。このプロセスで各呼び出しを準備して権限を確認し、セッションの Runtime ワーカーで実行する。他のエンジンでは無視する。指定がなければ管理セッションにツールはない。
    */
   managedRuntimeEnvironment?: (config: Config) => ExecutionEnvironment;
   /**
@@ -1216,6 +1407,9 @@ export interface ConfigParameters {
    * could not be proven (`quarantined: true`) and when the reaper proves it
    * (`false`, with the same reason). The host quarantines the engine on the
    * first and lifts it on the second. Ignored for any other engine.
+   *
+   * 日本語
+   * 管理セッションの Runtime は、ワーカーが停止したと確認できないときに `quarantined: true` を指定して呼ぶ。回収処理が停止を確認したら、同じ理由で `false` を指定して呼ぶ。ホストは最初の呼び出しでエンジンを隔離し、二度目で解除する。他のエンジンでは無視する。
    */
   onManagedEngineQuarantine?: (quarantined: boolean, reason: Error) => void;
   embeddingModel?: string;
@@ -1224,6 +1418,9 @@ export interface ConfigParameters {
   /**
    * Internal host-only bootstrap mode for a managed workspace whose exact
    * directory is bound after session registration. It is not a user setting.
+   *
+   * 日本語
+   * セッション登録後に正確なディレクトリを割り当てる管理ワークスペース用の、ホスト内部専用の初期化モード。ユーザー設定ではない。
    */
   provisionalWorkspace?: boolean;
   debugMode: boolean;
@@ -1241,6 +1438,9 @@ export interface ConfigParameters {
    * command name. Sourced from settings (`slashCommands.disabled`, UNION
    * merged across scopes), the `--disabled-slash-commands` CLI flag, and
    * the `QWEN_DISABLED_SLASH_COMMANDS` environment variable.
+   *
+   * 日本語
+   * CLI で非表示にする、マージ済みのスラッシュコマンド名。改名後の最終的な名前を、大文字小文字を区別せずに照合する。スコープをまたいで和集合にした `slashCommands.disabled`、CLI フラグの `--disabled-slash-commands`、環境変数の `QWEN_DISABLED_SLASH_COMMANDS` を元にする。
    */
   disabledSlashCommands?: string[];
   /**
@@ -1257,6 +1457,11 @@ export interface ConfigParameters {
    * `<available_skills>` build.
    *
    * Names returned must be lower-cased; consumers compare case-insensitively.
+   *
+   * 日本語
+   * `<available_skills>` および `/<skill-name>` スラッシュコマンドに表示しないスキル名を、その都度取得する関数。`disabledSlashCommands` は固定したスナップショットだが、こちらは CLI 層で `LoadedSettings` を参照し、`setValue` による変更を再起動せず反映できるよう関数で渡す。
+   * 構築時に設定する必要がある。`Config.initialize()` が `toolRegistry.warmAll()` を呼ぶと `SkillTool` が作られ、そのコンストラクターはすぐに `refreshSkills()` を呼ぶ。後から設定すると、保存済みの無効なスキルが最初の `<available_skills>` に入ってしまう。
+   * 利用側は大文字小文字を区別しないため、小文字にした名前を返す。
    */
   disabledSkillNamesProvider?: () => ReadonlySet<string>;
   enabledSkillNamesProvider?: () => ReadonlySet<string>;
@@ -1264,18 +1469,27 @@ export interface ConfigParameters {
    * Raw normalized skills lists, as written, for the startup migration
    * warnings: unlike the resolved disablement set, the raw lists let the
    * warnings tell load-bearing entries (a bare opt-in pair) from stale ones.
+   *
+   * 日本語
+   * 起動時の移行警告で使う、設定に書かれたままのスキル一覧を正規化した値。解決済みの無効スキル集合と異なり、元の一覧では有効化に作用する修飾なしの設定の組と、古くなった項目を区別できる。
    */
   skillSettingsListsProvider?: () => SkillSettingsLists;
   terminalImageRenderSupportProvider?: () => Promise<TerminalImageRenderSupport>;
   /**
    * Skill discovery levels that should not be loaded. Sourced from
    * `settings.skills.disabledLevels`.
+   *
+   * 日本語
+   * 読み込み対象としないスキルの探索階層。`settings.skills.disabledLevels` から取得する。
    */
   disabledSkillLevels?: readonly SkillLevel[];
   /**
    * Additional directories to scan for skills (SKILL.md files).
    * Sourced from `settings.skills.directories`. Paths are raw
    * (unexpanded); `SkillManager.getSkillsBaseDirs` handles `~` expansion.
+   *
+   * 日本語
+   * スキル（SKILL.md ファイル）を追加で探すディレクトリ。`settings.skills.directories` から取得する。未展開のパスを受け取り、`SkillManager.getSkillsBaseDirs` が `~` を展開する。
    */
   customSkillDirs?: readonly string[];
   /**
@@ -1288,6 +1502,9 @@ export interface ConfigParameters {
    * `POST /workspace/tools/:name/enable {enabled:false}`. Active sessions retain already-registered tools — the disabled
    * set is consulted at register time, so toggling takes effect on the
    * next ACP child spawn or `ToolRegistry.refresh()`.
+   *
+   * 日本語
+   * レジストリの構築時に非表示にするツール名。ここにあるツールは登録せず、`/tools`、`getAllTools()`、関数呼び出しの検出に現れない。指定子を持たない `permissions.deny` のルールも、組み込みツールに対しては同じ効果を持つ。指定子付きなら、ツールの登録は残し、一致した呼び出しだけを拒否する。`settings.tools.disabled` とデーモン側の変更ルート `POST /workspace/tools/:name/enable {enabled:false}` から設定する。実行中のセッションでは登録済みのツールが残る。無効ツール一覧は登録時に参照するため、切り替えが反映されるのは次の ACP 子プロセスの起動か `ToolRegistry.refresh()` のとき。
    */
   disabledTools?: string[];
   /**
@@ -1296,6 +1513,9 @@ export interface ConfigParameters {
    * without requiring the model to call `tool_search`.
    * Sourced from `settings.tools.visible`. Non-existent names are
    * silently ignored (they don't cause config errors).
+   *
+   * 日本語
+   * `shouldDefer` の処理を省き、セッション開始時から関数宣言に公開する遅延ツール名。モデルは `tool_search` を呼ばなくても使える。`settings.tools.visible` から取得する。存在しない名前は設定エラーにせず無視する。
    */
   visibleTools?: string[];
   /**
@@ -1310,11 +1530,16 @@ export interface ConfigParameters {
    *
    * Deliberately separate from `permissions.allow`, which is pure
    * auto-approval and never affects registration (#10075).
+   *
+   * 日本語
+   * 既定で即時読み込みする組み込みツールのうち、最初のモデルリクエストでスキーマを使えるツール名。例外に該当せず一覧にもないツールは遅延扱いにするが、登録は維持し `tool_search` で読み込める。既定で遅延するツールは一覧にあっても遅延のまま。起動時から公開するには `visibleTools` を使う（#9827）。
+   * `undefined` なら制限しない。明示的な空配列は何も許可しない一覧として働き、例外以外をすべて遅延する。
+   * `permissions.allow` は自動承認だけに作用し、登録には影響しないので、意図的に別の設定とする（#10075）。
    */
   eagerTools?: string[];
-  /** Replace ordinary model-facing tools with the isolated exec bridge. */
+  /** Replace ordinary model-facing tools with the isolated exec bridge. （モデルに公開する通常のツールを、隔離した実行ブリッジに置き換える。） */
   codeModeOnly?: boolean;
-  /** Use Responses Custom Tool text input for exec in Code Mode Only. */
+  /** Use Responses Custom Tool text input for exec in Code Mode Only. （Code Mode Only の exec で、Responses のカスタムツールのテキスト入力を使う。） */
   freeform?: boolean;
   /**
    * Percentage of the model's context window used as the session-start
@@ -1323,23 +1548,29 @@ export interface ConfigParameters {
    * alike — fits within the budget, they are revealed upfront for direct calls instead of being invoked through
    * the `tool_search` + `tool_call` bridge. Tools demoted by `tools.eager` are
    * excluded from this preload. `0` disables preloading.
+   *
+   * 日本語
+   * セッション開始時に遅延ツールを事前公開するために使う、モデルのコンテキストウィンドウに対する予算の割合。対象の組み込みツールと MCP ツールを合わせたスキーマの推定サイズが予算内なら、`tool_search` と `tool_call` のブリッジを経ず直接呼び出せるよう最初から公開する。`tools.eager` で遅延扱いになったツールは含めない。`0` で事前公開を無効にする。
    */
   toolSearchThreshold?: number;
-  /** Merged permission rules from all sources (settings + CLI args). */
+  /** Merged permission rules from all sources (settings + CLI args). （全入力元（設定と CLI 引数）からマージした権限ルール。） */
   permissions?: {
     allow?: string[];
     ask?: string[];
     deny?: string[];
-    /** Settings consumed by the AUTO approval mode classifier. */
+    /** Settings consumed by the AUTO approval mode classifier. （AUTO 承認モードの分類器が使用する設定。） */
     autoMode?: AutoModeSettings;
   };
   /**
    * Optional host policy evaluated with final tool arguments immediately
    * before execution. A configured guard fails closed.
+   *
+   * 日本語
+   * ツールの実行直前に、確定した引数で評価する任意のホストポリシー。設定した判定で異常があれば安全側に倒す。
    */
   toolInvocationGuard?: ToolInvocationGuard;
   workflowAncestorTrustProvider?: WorkflowAncestorTrustProvider;
-  /** Internal trusted-host integration; never loaded from workspace settings. */
+  /** Internal trusted-host integration; never loaded from workspace settings. （信頼済みホスト向けの内部連携。ワークスペース設定からは読み込まない。） */
   shellExecutionSandbox?: Readonly<ShellExecutionSandboxPolicy>;
   toolDiscoveryCommand?: string;
   toolCallCommand?: string;
@@ -1350,6 +1581,9 @@ export interface ConfigParameters {
    * settings layer and `.mcp.json` and are never gated (#4615). Retained so the
    * hot-reload subscriber (sub-task 3) can re-assemble the effective map the
    * same way boot did. See `assembleMcpServers`.
+   *
+   * 日本語
+   * ACP や IDE がセッションに渡したサーバーと、`--mcp-config` で渡したサーバー。通常の設定や `.mcp.json` より優先し、承認判定の対象外とする（#4615）。ホットリロードの購読側（サブタスク3）でも起動時と同じ方法で有効なマップを再構築できるよう保持する。`assembleMcpServers` を参照。
    */
   topTierMcpServers?: Record<string, MCPServerConfig>;
   bundledGeneratedUi?: BundledGeneratedUiConfig;
@@ -1369,12 +1603,15 @@ export interface ConfigParameters {
   /**
    * Delay SDK startup for interactive render paths. Telemetry settings still
    * remain readable from Config; only the global SDK side effect is deferred.
+   *
+   * 日本語
+   * 対話画面を描く経路では SDK の起動を遅らせる。テレメトリー設定は引き続き Config から読める。遅らせるのは SDK のプロセス全体への副作用だけ。
    */
   deferTelemetryInitialization?: boolean;
   outboundCorrelation?: OutboundCorrelationSettings;
   gitCoAuthor?: GitCoAuthorParam;
   usageStatisticsEnabled?: boolean;
-  /** Whether to refresh the models.dev catalog during initialization. */
+  /** Whether to refresh the models.dev catalog during initialization. （初期化時に models.dev のカタログを更新するかどうか。） */
   modelCatalogRefreshEnabled?: boolean;
   /**
    * If true, disables the per-session FileReadCache short-circuit
@@ -1382,6 +1619,9 @@ export interface ConfigParameters {
    * context compaction or transcript transformation, where the model
    * cannot reliably retrieve a previously-emitted full file content
    * from prior tool results. Defaults to false (cache active).
+   *
+   * 日本語
+   * true の場合、セッションごとの FileReadCache による読み取りの省略（file_unchanged のプレースホルダー）を無効にする。履歴の圧縮や変換により、過去のツール結果から以前返したファイル全文をモデルが確実に取り出せないセッションで役立つ。既定値は false で、キャッシュを使用する。
    */
   fileReadCacheDisabled?: boolean;
   fileFiltering?: {
@@ -1392,7 +1632,7 @@ export interface ConfigParameters {
     enableFuzzySearch?: boolean;
   };
   fileCheckpointingEnabled?: boolean;
-  /** Directory where approved plan files are stored. Must resolve inside targetDir. */
+  /** Directory where approved plan files are stored. Must resolve inside targetDir. （承認済みプランファイルを保存するディレクトリ。解決後のパスが targetDir の内側である必要がある。） */
   plansDirectory?: string;
   proxy?: string;
   /**
@@ -1404,6 +1644,9 @@ export interface ConfigParameters {
    * host process's global network state — in `qwen serve` one long-lived
    * process hosts many workspaces, and nothing ever restores the
    * dispatcher (#12770).
+   *
+   * 日本語
+   * コンストラクターが `proxy` を解決したときに、プロセス全体の undici プロキシディスパッチャーとランタイムの fetch のプロキシ設定を登録するかどうか。既定値は `true`。テレメトリーを送るだけの一時的な Config は `false` を渡す必要がある。RUM ロガー自身のエージェントには `getProxy()` でプロキシを提供するが、ホストプロセス全体のネットワーク設定は書き換えない。`qwen serve` では一つの長時間稼働するプロセスが複数のワークスペースをホストし、ディスパッチャーを復元する処理は存在しない（#12770）。
    */
   installProxyDispatcher?: boolean;
   cwd: string;
@@ -1419,12 +1662,18 @@ export interface ConfigParameters {
    * no budget, and `-1` is accepted as an alias for `0`, matching the sibling
    * settings where `-1` means unlimited; absent or invalid falls back to
    * `GOAL_DEFAULT_TOKEN_BUDGET`. See `normalizeGoalTokenBudget`.
+   *
+   * 日本語
+   * 新しいゴールごとに適用する自律実行のトークン上限。`tokensUsed` はゴールの各ターンでモデルを呼んだときの `totalTokenCount` の合計。`0` は上限なし。関連設定で `-1` が無制限を意味することに合わせ、`-1` も `0` と同じ扱いにする。未設定か不正なら `GOAL_DEFAULT_TOKEN_BUDGET` を使う。`normalizeGoalTokenBudget` を参照。
    */
   goalTokenBudget?: number;
   /**
    * Goal-turn window armed on each new Goal, in finished Goal turns including
    * user-driven turns. Absent runs Goals with no turn ceiling, and `-1` says
    * so explicitly. See `normalizeGoalMaxTurns`.
+   *
+   * 日本語
+   * 新しいゴールごとに適用するターン上限。ユーザーが指示して動かしたターンも含め、完了したゴールのターンを数える。未設定なら上限なし。`-1` で上限なしを明示する。`normalizeGoalMaxTurns` を参照。
    */
   goalMaxTurns?: number;
   /**
@@ -1432,6 +1681,9 @@ export interface ConfigParameters {
    * the Goal stays `active` in this process, including waits and idle time.
    * Absent runs Goals with no time ceiling, and `-1` says so explicitly. See
    * `normalizeGoalMaxActiveMinutes`.
+   *
+   * 日本語
+   * 新しいゴールごとに適用する実時間の上限（分）。このプロセスでゴールが `active` の間の実時間を、待機やアイドル時間も含めて数える。未設定なら時間制限なし。`-1` で無制限を明示する。`normalizeGoalMaxActiveMinutes` を参照。
    */
   goalMaxActiveMinutes?: number;
   /**
@@ -1441,6 +1693,9 @@ export interface ConfigParameters {
    * five levels deep. Values `< 1` are clamped to `1`. This governs *nesting*
    * only; it never disables sub-agents. Teammates, forks, and
    * workflow-spawned agents are excluded from nesting in v1.
+   *
+   * 日本語
+   * サブエージェントの入れ子の最大階層数。階層は1から数える。`1` にすると入れ子導入前と同様、第1階層のサブエージェントは起動できるが、自分ではサブエージェントを起動できない。既定の `5` では、サブエージェントを5階層まで入れ子にできる。`1` 未満は `1` に補正する。入れ子の深さだけを制御し、サブエージェント自体は無効にしない。v1 ではチームメイト、フォーク、ワークフローが起動するエージェントは入れ子の対象外。
    */
   maxSubagentDepth?: number;
   /**
@@ -1448,12 +1703,18 @@ export interface ConfigParameters {
    * means no limit. Enforced by the CLI's non-interactive run loop
    * see `RunBudgetEnforcer` in `packages/cli/src/utils/runBudget.ts`.
    * Issue: QwenLM/qwen-code#4103.
+   *
+   * 日本語
+   * 無人実行の実時間上限（秒）。既定の `-1` は無制限。CLI の非対話実行ループが制御する。`packages/cli/src/utils/runBudget.ts` の `RunBudgetEnforcer` と QwenLM/qwen-code#4103 を参照。
    */
   maxWallTimeSeconds?: number;
   /**
    * Cumulative tool-call budget across the entire run. `-1` means no
    * limit. Counts every `executeToolCall` invocation (incl. failed
    * tools, since the model is still consuming tokens reading the error).
+   *
+   * 日本語
+   * 実行全体におけるツール呼び出しの累計上限。`-1` は無制限。失敗したツールでもモデルはエラーを読むためにトークンを消費するので、`executeToolCall` の呼び出しはすべて数える。
    */
   maxToolCalls?: number;
   clearContextOnIdle?: ClearContextOnIdleSettings;
@@ -1463,6 +1724,9 @@ export interface ConfigParameters {
    * When true, daemon `session/load` and `session/resume` re-hang a trailing
    * unanswered `ask_user_question` instead of synthesizing a failed tool
    * result. Default false. CLI: `--restore-ask-user-question`.
+   *
+   * 日本語
+   * true の場合、デーモンの `session/load` と `session/resume` は、末尾の未回答の `ask_user_question` に失敗結果を合成せず、再び回答待ちにする。既定値は false。CLI フラグは `--restore-ask-user-question`。
    */
   restoreAskUserQuestion?: boolean;
   sessionWriterLeaseEnabled?: boolean;
@@ -1470,39 +1734,51 @@ export interface ConfigParameters {
   /**
    * Days a recurring cron job lives before auto-expiring. `0` disables
    * expiry. Unset or invalid falls back to the 7-day default.
+   *
+   * 日本語
+   * 定期 cron ジョブが自動で期限切れになるまでの日数。`0` は期限切れを無効にする。未設定または不正なら、既定の7日を使う。
    */
   cronRecurringMaxAgeDays?: number;
   /**
    * Opt-in flag for the built-in `list_directory` tool, which is disabled
    * by default (glob covers directory listing in most cases). Explicitly
    * listing the tool in the `coreTools` allowlist also re-enables it.
+   *
+   * 日本語
+   * 既定では無効な、組み込みの `list_directory` ツールを明示的に有効化するフラグ。通常のディレクトリ表示は glob で対応できる。`coreTools` の許可リストにツールを明記しても有効になる。
    */
   lsToolEnabled?: boolean;
-  /** Opt-in flag for the built-in `todo_write` tool. */
+  /** Opt-in flag for the built-in `todo_write` tool. （組み込みの `todo_write` ツールを明示的に有効にするフラグ。） */
   todoWriteEnabled?: boolean;
   agentTeamEnabled?: boolean;
-  /** Experimental: run migrated surfaces on the shared agent loop. */
+  /** Experimental: run migrated surfaces on the shared agent loop. （実験機能。移行済みの入口を共有エージェントループで実行する。） */
   unifiedAgentLoopEnabled?: boolean;
-  /** Experimental: run the shared agent loop on the event bus. */
+  /** Experimental: run the shared agent loop on the event bus. （実験機能。共有エージェントループをイベントバス上で実行する。） */
   eventBusAgentLoopEnabled?: boolean;
-  /** Experimental: track model health across requests for the fallback chain. */
+  /** Experimental: track model health across requests for the fallback chain. （実験機能。フォールバック先を選ぶために、リクエストをまたいでモデルの稼働状態を追跡する。） */
   modelAvailabilityTracking?: boolean;
   /**
    * Opt-in for persistent workspace Agents answering @-mentions in chat
    * sessions. Separate from `agentTeamEnabled`: neither implies the other.
+   *
+   * 日本語
+   * ワークスペースに永続化されるエージェントがチャットセッションの @ メンションに応答する機能を、明示的に有効にする。`agentTeamEnabled` とは独立し、片方を有効にしてももう片方は有効にならない。
    */
   agentCollaborationEnabled?: boolean;
   workflowsEnabled?: boolean;
   workflowKeywordTriggerEnabled?: boolean;
-  /** Enable the opt-in ACP/Web Shell Session Workflow gate. */
+  /** Enable the opt-in ACP/Web Shell Session Workflow gate. （ACP と Web Shell のセッションワークフローの機能を明示的に有効にする。） */
   sessionWorkflowEnabled?: boolean;
-  /** Consent gate for the propose_goal tool; see ProposeGoalTool. */
+  /** Consent gate for the propose_goal tool; see ProposeGoalTool. （propose_goal ツールを許可するかどうか。ProposeGoalTool を参照。） */
   modelProposedGoals?: ModelProposedGoalsMode;
   artifactEnabled?: boolean;
   /**
    * False for hosts that expose no `record_artifact` tool and forward no
    * artifact metadata, such as tool workers. Unlike `artifactEnabled`, the
    * artifact env flags cannot turn recording back on.
+   *
+   * 日本語
+   * ツールワーカーなど、`record_artifact` ツールを公開せず、成果物のメタデータも転送しないホストでは false。`artifactEnabled` と異なり、成果物用の環境変数で記録を再び有効にできない。
    */
   artifactRecordingSupported?: boolean;
   artifactAutoOpen?: boolean;
@@ -1510,47 +1786,65 @@ export interface ConfigParameters {
   artifactHost?: ArtifactHostConfig;
   artifactOss?: ArtifactOssConfig;
   /** Omni multimodal experiment: enable the upload-based media delivery
+   *
+   * 日本語
+   * Omni のマルチモーダル実験。アップロード経由でメディアを転送する経路を有効にする（omni-experiment ブランチ）。
    * pipeline (omni-experiment branch). */
   omniEnabled?: boolean;
-  /** Per-file byte ceiling for omni media uploads (default 1 GiB). */
+  /** Per-file byte ceiling for omni media uploads (default 1 GiB). （Omni メディアのアップロードで、ファイルごとに許容する最大バイト数。既定は 1 GiB。） */
   omniMaxUploadFileBytes?: number;
-  /** Estimated-token ceiling for omni media (0/unset = guard disabled). */
+  /** Estimated-token ceiling for omni media (0/unset = guard disabled). （Omni メディアの推定トークン上限。0 または未設定なら検査を無効にする。） */
   omniMaxEstimatedTokens?: number;
   omniMaxDurationSeconds?: number;
-  /** Byte ceiling for omni URL downloads (unset = follow upload cap). */
+  /** Byte ceiling for omni URL downloads (unset = follow upload cap). （Omni の URL ダウンロードのバイト数上限。未設定の場合はアップロードの上限に従う。） */
   omniUrlDownloadMaxFileBytes?: number;
-  /** Upload URL TTL in hours (0 disables the cache; default 47). */
+  /** Upload URL TTL in hours (0 disables the cache; default 47). （アップロード URL の有効期間（時間）。0 でキャッシュを無効にする。既定値は47。） */
   omniUploadUrlTtlHours?: number;
-  /** Dedicated DashScope upload endpoint, independent of inference. */
+  /** Dedicated DashScope upload endpoint, independent of inference. （推論用とは別の、DashScope の専用アップロードエンドポイント。） */
   omniUploadBaseUrl?: string;
-  /** Environment variable containing the dedicated upload API key. */
+  /** Environment variable containing the dedicated upload API key. （専用のアップロード用 API キーを保持する環境変数。） */
   omniUploadApiKeyEnv?: string;
-  /** Model sent to the DashScope upload-policy endpoint. */
+  /** Model sent to the DashScope upload-policy endpoint. （DashScope のアップロードポリシー用エンドポイントに送るモデル。） */
   omniUploadModel?: string;
   /** Raw `omni.processing.policyTools` map (per-tool settings/runtime/
+   *
+   * 日本語
+   * `omni.processing.policyTools` の未加工マップ。ツールごとの設定、ランタイム、modelAccess を含む。Omni のポリシーモジュールが必要に応じて正規化する。
    * modelAccess). Normalized lazily by the omni policy modules. */
   omniPolicyTools?: OmniPolicyToolsSettings;
   /** Raw `omni.processing.fixedPolicies` map (id → policy | null
+   *
+   * 日本語
+   * `omni.processing.fixedPolicies` の未加工マップ。ID をポリシーに対応付け、null は削除済みを示す。起動時にシステム既定値と照合して正規化する。
    * tombstone). Normalized at startup against system defaults. */
   omniFixedPolicies?: Record<string, unknown>;
-  /** Raw `omni.processing.transportGuard.policies` map. */
+  /** Raw `omni.processing.transportGuard.policies` map. （`omni.processing.transportGuard.policies` の未加工マップ。） */
   omniTransportGuardPolicies?: Record<string, unknown>;
-  /** Raw `omni.processing.limits` per-root derivation budgets. */
+  /** Raw `omni.processing.limits` per-root derivation budgets. （`omni.processing.limits` の未加工値。ルートごとの派生処理の予算を表す。） */
   omniProcessingLimits?: Record<string, unknown>;
-  /** `omni.storage.quarantine.retentionDays` (default 7). */
+  /** `omni.storage.quarantine.retentionDays` (default 7). （`omni.storage.quarantine.retentionDays` の値。既定は7日。） */
   omniQuarantineRetentionDays?: number;
-  /** `omni.storage.quarantine.maxBytes` (default 5 GiB). */
+  /** `omni.storage.quarantine.maxBytes` (default 5 GiB). （`omni.storage.quarantine.maxBytes` の値。既定は 5 GiB。） */
   omniQuarantineMaxBytes?: number;
   /** `omni.storage.retentionDays` — days an unreferenced object survives
+   *
+   * 日本語
+   * `omni.storage.retentionDays` は、参照されないオブジェクトがガベージコレクションで削除可能になるまでの日数。既定は14日。
    * before GC may sweep it (default 14). */
   omniStorageRetentionDays?: number;
   /** `omni.storage.maxTotalBytes` — soft byte budget for the object
+   *
+   * 日本語
+   * `omni.storage.maxTotalBytes` はオブジェクトストアの目安となるバイト数上限。既定は 20 GiB。
    * store (default 20 GiB). */
   omniStorageMaxTotalBytes?: number;
   /** Raw `omni.memory` settings (collection/recall). Normalized at
+   *
+   * 日本語
+   * `omni.memory` の未加工設定（収集と検索）。起動時に正規化し、設定が不正なら起動を中止する。
    * startup; invalid configuration aborts startup. */
   omniMemory?: Record<string, unknown>;
-  /** Image generation model selected through `/model --image`. */
+  /** Image generation model selected through `/model --image`. （`/model --image` で選択された画像生成モデル。） */
   imageModel?: string;
   /**
    * P5 T7: suppress the one-time `Workflow` tool usage-warning banner.
@@ -1558,23 +1852,32 @@ export interface ConfigParameters {
    * banner is not prepended to the run's display payload. Defaults to
    * `false`. The banner itself is per-session (registry-scoped), so
    * even when unset it fires at most once per process.
+   *
+   * 日本語
+   * P5 T7。画面に出る `Workflow` ツールの一度限りの利用警告を抑制する。`true` の場合はレジストリ側の警告済み判定を迂回し、実行の表示データの先頭に警告を追加しない。既定値は `false`。警告はセッション単位（レジストリのスコープ）なので、未設定でもプロセスごとに最大一度だけ表示する。
    */
   skipWorkflowUsageWarning?: boolean;
   /**
    * Advisory size guideline for dynamic workflows
    * (`tools.workflowSizeGuideline`). Unset or unrecognised means the default.
+   *
+   * 日本語
+   * 動的ワークフローの推奨規模（`tools.workflowSizeGuideline`）。未指定または不明値なら既定値を使う。
    */
   workflowSizeGuideline?: string;
   /**
    * Restrict the model's Workflow calls to named workflows
    * (`tools.workflowNameOnly`). `QWEN_CODE_WORKFLOW_NAME_ONLY=1` turns it on
    * too.
+   *
+   * 日本語
+   * モデルから Workflow を呼び出すとき、名前付きワークフローだけを許可する（`tools.workflowNameOnly`）。`QWEN_CODE_WORKFLOW_NAME_ONLY=1` でも有効になる。
    */
   workflowNameOnly?: boolean;
   emitToolUseSummaries?: boolean;
   listExtensions?: boolean;
   overrideExtensions?: string[];
-  /** Locale code for resolving localizable extension fields (e.g., 'en', 'zh'). */
+  /** Locale code for resolving localizable extension fields (e.g., 'en', 'zh'). （翻訳可能な拡張機能フィールドを解決するためのロケールコード（'en' や 'zh' など）。） */
   locale?: string;
   allowedMcpServers?: string[];
   /**
@@ -1583,6 +1886,9 @@ export interface ConfigParameters {
    * immutable upper bound on MCP admission: a hot-reload may narrow within it
    * but never widen beyond it. Undefined when the flag was not passed (then
    * settings fully drive admission). See issue #3696 sub-task 3.
+   *
+   * 日本語
+   * 起動時に指定された CLI フラグ `--allowed-mcp-server-names` の値。設定由来の許可リストは含まない。指定されていれば MCP サーバーを受け入れる範囲の固定上限になる。ホットリロードで範囲を狭めることはできるが、上限より広げることはできない。このフラグがない場合は undefined になり、設定のみで受け入れを決める。#3696 のサブタスク3を参照。
    */
   cliAllowedMcpServerNames?: string[];
   excludedMcpServers?: string[];
@@ -1591,12 +1897,18 @@ export interface ConfigParameters {
    * not produce any response or progress update within this time, the call
    * is aborted. Default: 300000 (5 minutes). Can be overridden via
    * QWEN_CODE_MCP_TOOL_IDLE_TIMEOUT_MS environment variable.
+   *
+   * 日本語
+   * MCP ツール呼び出しのアイドルタイムアウト（ミリ秒）。この時間内に MCP サーバーから応答や進捗通知がなければ呼び出しを中止する。既定は300000（5分）。環境変数 QWEN_CODE_MCP_TOOL_IDLE_TIMEOUT_MS で上書きできる。
    */
   mcpToolIdleTimeoutMs?: number;
   /**
    * Names of project-scoped (`.mcp.json`) servers that are NOT yet approved
    * (pending or rejected). These are loaded so they can be listed, but the
    * discovery layer must not connect them. See issue #4615.
+   *
+   * 日本語
+   * 承認待ちまたは却下済みのプロジェクトスコープ（`.mcp.json`）のサーバー名。表示のために読み込むが、検出処理では接続してはいけない。#4615 を参照。
    */
   pendingMcpServers?: string[];
   /**
@@ -1604,9 +1916,12 @@ export interface ConfigParameters {
    * configuration (pending or rejected); `getProjectHooks()` withholds them
    * until `setProjectHooksPendingApproval(false)`. `undefined` means the
    * session does not gate them (bare, safe, all hooks off).
+   *
+   * 日本語
+   * 設定ファイルのプロジェクトフックについて、現在の構成に承認が結び付いていない状態（保留中または却下済み）。`setProjectHooksPendingApproval(false)` まで `getProjectHooks()` は返さない。`undefined` はセッションで承認判定をしない状態（ベア、セーフ、全フック無効）を表す。
    */
   projectHooksPendingApproval?: boolean;
-  /** The withheld block was rejected, not just left undecided. */
+  /** The withheld block was rejected, not just left undecided. （保留した設定ブロックが、未決定のままではなく却下されたことを示す。） */
   projectHooksRejected?: boolean;
   /**
    * The current project hooks block carries a stored approval. Unlike
@@ -1614,6 +1929,9 @@ export interface ConfigParameters {
    * to approve": callers set it only for a genuine `approved` decision, so
    * execution authority survives the YOLO exemption (where the pending flag
    * is undefined) without mistaking an empty workspace for an approval.
+   *
+   * 日本語
+   * 現在のプロジェクトフックのブロックに保存済みの承認がある。`projectHooksPendingApproval === false` と異なり、「承認対象がない」を兼ねない。実際に承認された場合だけ設定する。これにより、保留フラグが undefined になる YOLO の例外でも実行権限を維持しつつ、空のワークスペースを承認と誤認しない。
    */
   projectHooksApproved?: boolean;
   /**
@@ -1621,6 +1939,9 @@ export interface ConfigParameters {
    * settings layer withheld the workspace scope (feature on, folder
    * untrusted). Never reaches the registry: `getProjectHooks()` reads
    * `projectHooks`, this feeds only `getTrustWithheldProjectHooks()`.
+   *
+   * 日本語
+   * 表示専用の、ワークスペースの未加工フックブロック。信頼機能がオンなのにフォルダーが信頼されておらず、設定の読み込みでワークスペーススコープが除外された場合に渡す。レジストリには渡さない。`getProjectHooks()` は `projectHooks` を参照し、ここで渡した値は `getTrustWithheldProjectHooks()` だけが使う。
    */
   projectHooksDisplayOnly?: Record<string, unknown>;
   /**
@@ -1628,12 +1949,15 @@ export interface ConfigParameters {
    * workspace env that can change what those hooks do. Lets an embedder
    * hash the reviewed subject itself (the approval store lives outside
    * core) instead of trusting a block re-read later.
+   *
+   * 日本語
+   * このセッションで承認の対象になる正確なフックブロックと、挙動に影響し得るワークスペースの環境。埋め込み側は後で読み直した値を信頼する代わりに、確認対象そのもののハッシュを作れる。承認の保存先はコアの外にある。
    */
   projectHooksApprovalSubject?: {
     hooks: Record<string, unknown>;
     env: { files: Record<string, unknown>; settings: unknown };
   };
-  /** Started with `--yolo`: the gate is off only while the mode stays YOLO. */
+  /** Started with `--yolo`: the gate is off only while the mode stays YOLO. （`--yolo` で起動した場合は、モードが YOLO の間だけ承認判定を無効にする。） */
   projectHooksYoloExempt?: boolean;
   noBrowser?: boolean;
   folderTrustFeature?: boolean;
@@ -1641,11 +1965,14 @@ export interface ConfigParameters {
   ideMode?: boolean;
   authType?: AuthType;
   generationConfig?: Partial<ContentGeneratorConfig>;
-  /** Exact initial model registry baseUrl; null selects an implicit route. */
+  /** Exact initial model registry baseUrl; null selects an implicit route. （モデルレジストリの初期 baseUrl の正確な値。null の場合は暗黙の経路を使う。） */
   initialModelRegistryBaseUrl?: string | null;
   /**
    * Optional source map for generationConfig fields (e.g. CLI/env/settings attribution).
    * This is used to produce per-field source badges in the UI.
+   *
+   * 日本語
+   * generationConfig の各フィールドにどこから値が入ったかを示す、任意のマップ。CLI、環境変数、設定などの由来を UI でフィールドごとに表示する。
    */
   generationConfigSources?: ContentGeneratorConfigSources;
   cliVersion?: string;
@@ -1659,6 +1986,9 @@ export interface ConfigParameters {
   /**
    * The trust file's decision for `dir` when a rule set strictly inside the
    * IDE workspace root `ideRoot` decides it; such a rule wins over the IDE.
+   *
+   * 日本語
+   * IDE ワークスペースルート `ideRoot` の内側のルールが `dir` を判定する場合の、信頼設定ファイルの判定。このルールは IDE の判定より優先する。
    */
   trustFileDecisionBelowIdeRoot?: (
     dir: string,
@@ -1668,11 +1998,11 @@ export interface ConfigParameters {
   useRipgrep?: boolean;
   useBuiltinRipgrep?: boolean;
   shouldUseNodePtyShell?: boolean;
-  /** Prevent the system from sleeping while model or tool work is in flight. */
+  /** Prevent the system from sleeping while model or tool work is in flight. （モデルやツールの処理中にシステムがスリープしないようにする。） */
   preventSystemSleep?: boolean;
   skipNextSpeakerCheck?: boolean;
   shellExecutionConfig?: ShellExecutionConfig;
-  /** Per-turn tool-call cap; unset or <= 0 means no cap. */
+  /** Per-turn tool-call cap; unset or <= 0 means no cap. （ターンごとのツール呼び出し上限。未指定または 0 以下なら無制限。） */
   maxToolCallsPerTurn?: number;
   truncateToolOutputThreshold?: number;
   truncateToolOutputLines?: number;
@@ -1682,6 +2012,9 @@ export interface ConfigParameters {
    * timeout on the shell tool takes precedence; when both are unset the
    * shell tool falls back to its built-in default. See
    * getShellDefaultTimeoutMs.
+   *
+   * 日本語
+   * フォアグラウンドのシェルコマンドの既定タイムアウト（ミリ秒）。シェルツールの呼び出しごとに指定した値を優先する。両方が未設定ならツールの組み込み既定値を使う。getShellDefaultTimeoutMs を参照。
    */
   shellDefaultTimeoutMs?: number;
   /**
@@ -1689,6 +2022,9 @@ export interface ConfigParameters {
    * shell command produces no output. 0 disables heartbeats; unset falls
    * back to the shell tool's built-in default. See
    * getShellHeartbeatIntervalMs.
+   *
+   * 日本語
+   * フォアグラウンドのシェルコマンドが出力を生成していない間に送る、生存通知の間隔（ミリ秒）。0 で無効にする。未指定ならシェルツールの組み込み既定値を使う。getShellHeartbeatIntervalMs を参照。
    */
   shellHeartbeatIntervalMs?: number;
   eventEmitter?: EventEmitter;
@@ -1706,12 +2042,18 @@ export interface ConfigParameters {
    * continuing to render the TUI on stdout. The caller must provide this fd
    * via spawn stdio configuration.
    * Mutually exclusive with jsonFile.
+   *
+   * 日本語
+   * 二重出力モードで構造化 JSON イベントを送るファイルディスクリプター番号。設定時は標準出力で TUI を描画しながら、指定の fd に構造化イベントを出力する。呼び出し元は spawn の stdio 設定でこの fd を渡す。jsonFile とは同時に指定できない。
    */
   jsonFd?: number;
   /**
    * File path for structured JSON event output (dual output mode).
    * Can be a regular file, FIFO (named pipe), or /dev/fd/N.
    * Mutually exclusive with jsonFd.
+   *
+   * 日本語
+   * 二重出力モードで構造化 JSON イベントを送るファイルパス。通常のファイル、FIFO（名前付きパイプ）、または /dev/fd/N を指定できる。jsonFd とは同時に指定できない。
    */
   jsonFile?: string;
   /**
@@ -1719,33 +2061,42 @@ export interface ConfigParameters {
    * synthetic `structured_output` tool is registered and the non-interactive
    * CLI ends the session the first time the model calls it with valid args.
    * Only meaningful in headless mode (`qwen -p`).
+   *
+   * 日本語
+   * モデルの最終出力が従う JSON Schema。指定すると仮想の `structured_output` ツールが登録され、モデルが最初に有効な引数でそのツールを呼んだとき、非対話 CLI はセッションを終了する。ヘッドレスモード（`qwen -p`）でのみ意味を持つ。
    */
   jsonSchema?: Record<string, unknown>;
   /**
    * File path for receiving remote input commands (bidirectional sync mode).
    * An external process writes JSONL commands to this file, and the TUI
    * watches it to process messages as if the user typed them.
+   *
+   * 日本語
+   * 双方向同期モードで遠隔の入力コマンドを受け取るファイルパス。外部プロセスがこのファイルに JSONL コマンドを書き、TUI はファイルを監視してユーザーが入力した場合と同様にメッセージを処理する。
    */
   inputFile?: string;
-  /** Model providers configuration grouped by provider id */
+  /** Model providers configuration grouped by provider id （プロバイダー ID ごとにまとめたモデルプロバイダー設定。） */
   modelProvidersConfig?: ModelProvidersConfig;
   modelPreferences?: ModelPreferences;
   modelPreferenceDefaultEffort?: string;
   workspaceModelPreferences?: boolean;
-  /** Maps custom provider ids to their SDK protocol (AuthType) */
+  /** Maps custom provider ids to their SDK protocol (AuthType) （カスタムプロバイダー ID を SDK プロトコル（AuthType）に対応付ける。） */
   providerProtocolConfig?: ProviderProtocolConfig;
-  /** Agent and multi-agent collaboration settings */
+  /** Agent and multi-agent collaboration settings （エージェントと複数エージェントでの共同作業の設定。） */
   agents?: AgentsCollabSettings;
-  /** General-purpose worktree settings (Phase D-2). */
+  /** General-purpose worktree settings (Phase D-2). （汎用ワークツリーの設定（フェーズ D-2）。） */
   worktree?: WorktreeSettings;
-  /** Enable managed auto-memory background extraction and dream. Defaults to true. */
+  /** Enable managed auto-memory background extraction and dream. Defaults to true. （管理された自動メモリのバックグラウンド抽出と dream を有効にする。既定値は true。） */
   enableManagedAutoMemory?: boolean;
-  /** Enable managed auto-dream consolidation separately from extraction. Defaults to true. */
+  /** Enable managed auto-dream consolidation separately from extraction. Defaults to true. （抽出とは独立して、管理された auto-dream の統合処理を有効にする。既定値は true。） */
   enableManagedAutoDream?: boolean;
   /**
    * Enable the git-shared team memory tier. Defaults to false (opt-in).
    * Overridable at runtime by `QWEN_CODE_MEMORY_TEAM` ('0'/'1') via
    * {@link Config.getTeamMemoryEnabled}.
+   *
+   * 日本語
+   * Git で共有するチームメモリの階層を有効にする。既定値は false で明示的に有効化する。{@link Config.getTeamMemoryEnabled} を通じ、実行時に `QWEN_CODE_MEMORY_TEAM`（'0' または '1'）で上書きできる。
    */
   enableTeamMemory?: boolean;
   enableTeamMemorySync?: boolean;
@@ -1756,21 +2107,30 @@ export interface ConfigParameters {
    * never scheduled. Overridable at runtime by
    * `QWEN_CODE_MEMORY_STRUCTURED_RECALL` ('0'/'1') via
    * {@link Config.getStructuredMemoryRecallEnabled}.
+   *
+   * 日本語
+   * 必要に応じて構造化メモリを取得するプロトコルを有効にする。既定値は false で、明示的に有効化するまではデータが従来の単一 MEMORY.md 形式のままになり、構造化に必要なメタデータ移行も予定されない。{@link Config.getStructuredMemoryRecallEnabled} を通じ、実行時に `QWEN_CODE_MEMORY_STRUCTURED_RECALL`（'0' または '1'）で上書きできる。
    */
   enableStructuredMemoryRecall?: boolean;
-  /** Enable automatic project skill review after tool-heavy sessions. Defaults to false. */
+  /** Enable automatic project skill review after tool-heavy sessions. Defaults to false. （ツールを多用したセッションの後に、プロジェクトのスキルを自動でレビューする。既定値は false。） */
   enableAutoSkill?: boolean;
-  /** Require user confirmation before persisting an auto-activated skill. Defaults to true. */
+  /** Require user confirmation before persisting an auto-activated skill. Defaults to true. （自動で有効になったスキルを永続化する前にユーザーの確認を求める。既定値は true。） */
   autoSkillConfirm?: boolean;
   /**
    * Max runtime in minutes for background memory agents (extraction, dream,
    * remember, skill review). Unset → per-agent defaults; 0 → no time limit.
+   *
+   * 日本語
+   * バックグラウンドのメモリエージェント（抽出、dream、remember、スキルレビュー）の最大実行時間（分）。未指定ならエージェントごとの既定値、0 なら時間制限なし。
    */
   memoryAgentTimeoutMinutes?: number;
   /**
    * Max turns for background memory agents (extraction, dream, remember, and
    * skill review). Unset means each agent uses its built-in default; 0
    * disables the turn limit.
+   *
+   * 日本語
+   * バックグラウンドのメモリエージェント（抽出、dream、remember、スキルレビュー）の最大ターン数。未指定ならエージェントごとの組み込み既定値、0 ならターン制限なし。
    */
   memoryAgentMaxTurns?: number;
   /**
@@ -1778,11 +2138,17 @@ export interface ConfigParameters {
    * When set and valid for the current auth type, forked agents use this model instead of
    * the main session model, reducing latency and cost.
    * Corresponds to the `fastModel` setting (configurable via `/model --fast`).
+   *
+   * 日本語
+   * バックグラウンド処理（メモリ抽出、dream、/btw の補足質問）用の軽量モデル。指定済みで現在の認証種別で使える場合、フォークしたエージェントはメインセッションのモデルの代わりにこれを使い、遅延と費用を抑える。`/model --fast` で設定できる `fastModel` に対応する。
    */
   fastModel?: string;
   /**
    * Explicit model selector for the native Advisor tool. Empty, whitespace,
    * and "off" disable Advisor and do not fall back to the primary model.
+   *
+   * 日本語
+   * 組み込みの Advisor ツールに使うモデルを明示する。空文字列、空白だけ、または "off" は Advisor を無効にし、メインのモデルにはフォールバックしない。
    */
   advisorModel?: string;
   advisorMaxUses?: number;
@@ -1790,12 +2156,18 @@ export interface ConfigParameters {
    * Built-in WebSearch settings. `enabled: false` disables the tool; when the
    * setting is omitted, the tool may derive a backend from the active provider
    * at startup. An explicit model or env-declared backend takes precedence.
+   *
+   * 日本語
+   * 組み込みの WebSearch の設定。`enabled: false` にするとツールを無効にする。未指定なら起動時に有効なプロバイダーからバックエンドを求めることがある。明示的なモデルや環境変数で指定したバックエンドが優先される。
    */
   webSearch?: WebSearchSettings;
   /**
    * Safe mode: disables all user customizations (context files, hooks,
    * extensions, skills, MCP servers, rules) for troubleshooting.
    * Activated via `--safe-mode` CLI flag or `QWEN_CODE_SAFE_MODE=true` env var.
+   *
+   * 日本語
+   * セーフモード。問題を調べるため、コンテキストファイル、フック、拡張機能、スキル、MCP サーバー、ルールなど、ユーザーによるカスタマイズをすべて無効にする。CLI フラグ `--safe-mode` または環境変数 `QWEN_CODE_SAFE_MODE=true` で有効にする。
    */
   safeMode?: boolean;
   /**
@@ -1803,18 +2175,27 @@ export interface ConfigParameters {
    * receives an image, the bridge transcribes it through this model instead of
    * auto-picking a same-provider one. Corresponds to the `visionModel` setting
    * (configurable via `/model --vision`).
+   *
+   * 日本語
+   * 画像ブリッジで使う視覚モデルを明示する。テキスト専用のメインモデルに画像が届いたときは、同じプロバイダーから自動選択せず、このモデルで画像をテキスト化する。`/model --vision` から設定できる `visionModel` に対応する。
    */
   visionModel?: string;
   /**
    * Dedicated model for chat compression (auto-compaction). Falls back to
    * the main model. Corresponds to the `compactionModel` setting
    * (configurable via `/model --compaction`).
+   *
+   * 日本語
+   * チャット履歴の自動圧縮専用モデル。指定がなければメインモデルを使う。`/model --compaction` から設定できる `compactionModel` に対応する。
    */
   compactionModel?: string;
   /**
    * Per-attempt timeout in milliseconds for the vision bridge transcription
    * call. Unset → built-in 30s. Corresponds to the `visionBridgeTimeoutMs`
    * setting; useful for slow or proxied vision endpoints.
+   *
+   * 日本語
+   * 画像ブリッジのテキスト化の、試行ごとのタイムアウト（ミリ秒）。未設定なら組み込みの30秒。`visionBridgeTimeoutMs` に対応し、応答が遅い視覚モデルのエンドポイントや、プロキシ経由の接続で使える。
    */
   visionBridgeTimeoutMs?: number;
   /**
@@ -1823,6 +2204,9 @@ export interface ConfigParameters {
    * entries are filtered during normalization, and primary/current model
    * matches are skipped at runtime.
    * Configurable via the `modelFallbacks` setting or `--fallback-model` CLI flag.
+   *
+   * 日本語
+   * メインモデルが処理容量のエラー（429、503、529）になったときに試す、フォールバック先モデル ID の順序付き一覧。最大3件。正規化時に重複を除き、実行時はメインまたは使用中のモデルと同じ項目を飛ばす。`modelFallbacks` 設定か CLI の `--fallback-model` で指定できる。
    */
   modelFallbacks?: string[];
   /**
@@ -1830,28 +2214,43 @@ export interface ConfigParameters {
    * Migration note: This replaces the deprecated hooksConfig.enabled setting.
    * Users with old settings.json containing hooksConfig.enabled should migrate
    * to use disableAllHooks instead (note: inverted logic - enabled:true → disableAllHooks:false).
+   *
+   * 日本語
+   * すべてのフックを無効にする。既定値は false で、フックは有効。非推奨の hooksConfig.enabled を置き換える。古い settings.json では disableAllHooks に移行する。意味が逆なので、enabled:true は disableAllHooks:false に対応する。
    */
   disableAllHooks?: boolean;
   /**
    * Maximum consecutive blocking Stop/SubagentStop hook decisions before the
    * runtime overrides the hook loop and allows the turn to end.
+   *
+   * 日本語
+   * Stop または SubagentStop フックが連続して停止を拒否できる上限。上限に達するとランタイムがそのループを打ち切り、ターンの終了を許す。
    */
   stopHookBlockingCap?: number;
   /**
    * System-level hooks configuration (from the System and SystemDefaults
    * settings files). Administrator configuration, so these hooks are loaded
    * regardless of folder trust status.
+   *
+   * 日本語
+   * System と SystemDefaults の設定ファイルから取得するシステムフック。管理者の設定なので、フォルダーの信頼状態に関係なく読み込む。
    */
   systemHooks?: Record<string, unknown>;
   /**
    * User-level hooks configuration (from user settings).
    * These hooks are always loaded regardless of folder trust status.
+   *
+   * 日本語
+   * ユーザー設定から取得するユーザーフック。フォルダーの信頼状態に関係なく、常に読み込む。
    */
   userHooks?: Record<string, unknown>;
   /**
    * Project-level hooks configuration (from workspace settings).
    * These hooks are only loaded in trusted folders.
    * When undefined or the folder is untrusted, project hooks are skipped.
+   *
+   * 日本語
+   * ワークスペース設定から取得するプロジェクトフック。信頼済みフォルダーでだけ読み込む。未定義またはフォルダーが信頼されていない場合は読み込まない。
    */
   projectHooks?: Record<string, unknown>;
 
@@ -1859,17 +2258,23 @@ export interface ConfigParameters {
    * Legacy merged hooks, read only when none of `systemHooks`, `userHooks`
    * and `projectHooks` is supplied (a Config built straight from merged
    * settings). It carries no scope, so it never counts as system hooks.
+   *
+   * 日本語
+   * 旧形式のマージ済みフック。`systemHooks`、`userHooks`、`projectHooks` のいずれも指定されない Config（マージ済み設定から直接構築した場合）でのみ読む。スコープ情報がないので、システムフックとして扱わない。
    */
   hooks?: Record<string, unknown>;
-  /** Glob patterns to exclude from .qwen/rules/ loading. */
+  /** Glob patterns to exclude from .qwen/rules/ loading. （.qwen/rules/ の読み込みから除外する glob パターン。） */
   contextRuleExcludes?: string[];
-  /** Warnings generated during configuration resolution */
+  /** Warnings generated during configuration resolution （設定の解決中に生成された警告。） */
   warnings?: string[];
-  /** Allowed HTTP hook URLs whitelist (from security.allowedHttpHookUrls) */
+  /** Allowed HTTP hook URLs whitelist (from security.allowedHttpHookUrls) （許可された HTTP フック URL のリスト。security.allowedHttpHookUrls から取得する。） */
   allowedHttpHookUrls?: string[];
   /**
    * When true, HTTP hooks may target private/link-local IP ranges
    * (from security.allowPrivateNetworkHooks; trusted scopes only).
+   *
+   * 日本語
+   * true の場合、HTTP フックはプライベート IP 範囲やリンクローカル IP 範囲を宛先にできる。security.allowPrivateNetworkHooks から取得し、信頼済みスコープに限る。
    */
   allowPrivateNetworkHooks?: boolean;
   /**
@@ -1877,10 +2282,21 @@ export interface ConfigParameters {
    * Injected by the CLI layer to write allow/ask/deny rules for an approved
    * tool call.
    *
+   *
+   * 日本語
+   * 設定ファイルに権限ルールを保存するコールバック。承認されたツール呼び出しの allow、ask、deny ルールを書き込むため、CLI 層が渡す。
    * @param scope - 'project' for workspace settings, 'user' for user settings.
+   *
+   * ワークスペース設定は 'project'、ユーザー設定は 'user'。
    * @param ruleType - 'allow' | 'ask' | 'deny'.
+   *
+   * 'allow'、'ask'、'deny' のいずれか。
    * @param rule - The raw rule string, e.g. "Bash(git *)" or "Edit".
+   *
+   * "Bash(git *)" や "Edit" など、未加工のルール文字列。
    * @param workspaceDir - The project root of the Config that owns the call.
+   *
+   * 呼び出しを所有する Config のプロジェクトルート。
    */
   onPersistPermissionRule?: (
     scope: 'project' | 'user',
@@ -1888,7 +2304,7 @@ export interface ConfigParameters {
     rule: string,
     workspaceDir: string,
   ) => Promise<void>;
-  /** Lifecycle handle for an external settings file watcher. Stopped during shutdown. */
+  /** Lifecycle handle for an external settings file watcher. Stopped during shutdown. （外部で動く設定ファイルウォッチャーのライフサイクルを管理するハンドル。終了処理で停止する。） */
   settingsWatcher?: { stopWatching(): void };
 }
 
@@ -1961,9 +2377,9 @@ function loadMemoryPressureConfig(): MemoryPressureConfig {
   return config;
 }
 
-/** Default sub-agent nesting cap (1-based levels). */
+/** Default sub-agent nesting cap (1-based levels). （サブエージェントの既定の入れ子上限。階層は1から数える。） */
 export const DEFAULT_MAX_SUBAGENT_DEPTH = 5;
-/** Ceiling for the nesting cap — catches typos the way maxToolCalls' does. */
+/** Ceiling for the nesting cap — catches typos the way maxToolCalls' does. （入れ子上限に指定できる最大値。maxToolCalls と同じく入力ミスを検出する。） */
 export const MAX_SUBAGENT_DEPTH_LIMIT = 100;
 
 /**
@@ -1977,6 +2393,10 @@ export const MAX_SUBAGENT_DEPTH_LIMIT = 100;
  * Shared by the Config constructor and the resume path that restores
  * persisted launch flags, so a malformed or tampered agent sidecar cannot
  * bypass the nesting cap.
+ *
+ * 日本語
+ * maxSubagentDepth を正規化する。未指定または有限でない値では既定値を使う。NaN はすべての入れ子を黙って禁止し、Infinity（JSON の `1e309` など）は再帰の上限をなくすため。有限値は小数点以下を切り捨て、1 から {@link MAX_SUBAGENT_DEPTH_LIMIT} の範囲に収める。1 未満は 1 にするので、設定が制限するのは入れ子の深さだけであり、サブエージェント自体は無効化できない。
+ * Config のコンストラクターと、永続化された起動フラグを復元する再開処理で共有する。不正または改変されたエージェントの補助ファイルが、入れ子上限を迂回できないようにする。
  */
 export function normalizeMaxSubagentDepth(
   value: number | null | undefined,
@@ -1988,6 +2408,9 @@ export function normalizeMaxSubagentDepth(
 
 /**
  * Validates the session-turn limit at config and persisted-agent boundaries.
+ *
+ * 日本語
+ * 設定を受け取るときと、永続化したエージェントの情報を読むときに、セッションのターン上限を検証する。
  */
 export function validateMaxSessionTurns(value: number | undefined): number {
   const resolved = value ?? -1;
@@ -2010,6 +2433,10 @@ export function validateMaxSessionTurns(value: number | undefined): number {
  * unlimited. Anything else (absent, other negative, fractional, NaN,
  * non-number) is the default; the caller decides whether that deserves a
  * warning via `isValidGoalTokenBudget`.
+ *
+ * 日本語
+ * 運用者が設定したゴールのトークン予算を、新しいゴールにランタイムが適用する上限へ変換する。
+ * 正の整数は上限そのもの。`0` は上限なし。ランタイムは有限でない値を上限未設定と扱い、`tokenBudget` がないゴールは無制限に動くため、`Infinity` を永続化する必要はない。関連設定に合わせ、`-1` は `0` と同じく無制限を意味する。それ以外（未指定、ほかの負数、小数、NaN、数値以外）は既定値を使う。警告を出すかどうかは、呼び出し元が `isValidGoalTokenBudget` を使って決める。
  */
 export function normalizeGoalTokenBudget(value: unknown): number {
   if (value === 0 || value === -1) return Number.POSITIVE_INFINITY;
@@ -2026,6 +2453,10 @@ export function normalizeGoalTokenBudget(value: unknown): number {
  * has the explicit opt-out (`0`/`-1`) instead. Values above the cap fall
  * back to the default and land in the debug log like every other invalid
  * value.
+ *
+ * 日本語
+ * `model.goalTokenBudget` の最大許容値。組み込み既定値の10倍。
+ * 長時間実行を制限する方針ではなく、入力ミスの検出に使う。上限の指定でゼロを一つ余計に入れると、予期せぬ消費を防ぐ仕組みが実質的に効かなくなる。予算枠あたり3億トークンを超える自律実行を本当に許す運用者は、`0` または `-1` で明示的に無制限を選べる。上限を超えた値は、ほかの不正値と同じく既定値に戻し、デバッグログに記録する。
  */
 export const GOAL_TOKEN_BUDGET_CAP = 10 * GOAL_DEFAULT_TOKEN_BUDGET;
 
@@ -2033,6 +2464,9 @@ export const GOAL_TOKEN_BUDGET_CAP = 10 * GOAL_DEFAULT_TOKEN_BUDGET;
  * True for the values `normalizeGoalTokenBudget` honours (`-1` as the
  * opt-out alias for `0`, positives up to `GOAL_TOKEN_BUDGET_CAP`); false for
  * the values that fall back to the default.
+ *
+ * 日本語
+ * `normalizeGoalTokenBudget` が受け付ける値で true。無制限の `0` とその別表現 `-1`、および `GOAL_TOKEN_BUDGET_CAP` 以下の正の整数が該当する。既定値に戻る値では false。
  */
 export function isValidGoalTokenBudget(value: unknown): value is number {
   return (
@@ -2048,6 +2482,10 @@ export function isValidGoalTokenBudget(value: unknown): value is number {
  * A typo guard on the same reasoning as `GOAL_TOKEN_BUDGET_CAP`, sized well
  * above any cadence a user would ask for by hand: a Goal that genuinely
  * wants more turns than this wants no turn ceiling, which is the default.
+ *
+ * 日本語
+ * `model.goalMaxTurns` の最大許容値。
+ * `GOAL_TOKEN_BUDGET_CAP` と同じ発想で入力ミスを防ぐための値で、手動で指定する典型的な頻度より十分に大きい。これを超えるターン数が本当に必要なら、既定値の上限なしを使う。
  */
 export const GOAL_MAX_TURNS_CAP = 10_000;
 
@@ -2057,12 +2495,19 @@ export const GOAL_MAX_TURNS_CAP = 10_000;
  * Active time accrues while the Goal stays active in a running process, so a
  * week of it is already far past any single authorization a user would grant
  * deliberately.
+ *
+ * 日本語
+ * `model.goalMaxActiveMinutes` の最大許容値。アクティブ時間で1週間。
+ * アクティブ時間は、稼働中のプロセスでゴールがアクティブな間に積み上がる。その1週間は、利用者が一度の承認で意図的に許可する時間を大きく上回る。
  */
 export const GOAL_MAX_ACTIVE_MINUTES_CAP = 7 * 24 * 60;
 
 /**
  * True for the values `normalizeGoalMaxTurns` honours: `0` and its alias `-1`
  * for no ceiling, or a positive integer up to `GOAL_MAX_TURNS_CAP`.
+ *
+ * 日本語
+ * `normalizeGoalMaxTurns` が受け付ける値で true。上限なしの `0` と別表現の `-1`、または `GOAL_MAX_TURNS_CAP` 以下の正の整数。
  */
 export function isValidGoalMaxTurns(value: unknown): value is number {
   return (
@@ -2081,6 +2526,10 @@ export function isValidGoalMaxTurns(value: unknown): value is number {
  * number nobody chose. Direct Config embedders may use `0` or `-1` as an
  * opt-out; the CLI rejects `0` as a likely typo before this layer. The runtime
  * spells "arm nothing" as a non-finite grant.
+ *
+ * 日本語
+ * 運用者が指定したゴールのターン予算を、ランタイムが適用する上限へ変換する。
+ * トークン予算と異なり、既定は上限なし。ターン予算はユーザーが選ぶ実行の区切りであり、すべてのゴールを予期せぬ消費から守るための上限ではない。未指定や不正な設定では、誰も選んでいない上限を適用しない。Config を直接組み込む側は `0` または `-1` で無制限にできる。CLI はこの層に来る前に、誤入力の可能性が高い `0` を拒否する。ランタイムでは有限でない値を上限未設定として扱う。
  */
 export function normalizeGoalMaxTurns(value: unknown): number {
   if (!isValidGoalMaxTurns(value) || value === -1 || value === 0) {
@@ -2093,6 +2542,9 @@ export function normalizeGoalMaxTurns(value: unknown): number {
  * True for the values `normalizeGoalMaxActiveMinutes` honours: `0` and its
  * alias `-1` for no ceiling, or a positive integer up to
  * `GOAL_MAX_ACTIVE_MINUTES_CAP`.
+ *
+ * 日本語
+ * `normalizeGoalMaxActiveMinutes` が受け付ける値で true。上限なしの `0` と別表現の `-1`、または `GOAL_MAX_ACTIVE_MINUTES_CAP` 以下の正の整数。
  */
 export function isValidGoalMaxActiveMinutes(value: unknown): value is number {
   return (
@@ -2106,6 +2558,9 @@ export function isValidGoalMaxActiveMinutes(value: unknown): value is number {
  * Resolves the host's Goal active-time budget to the grant the runtime arms,
  * in milliseconds. Defaults to no ceiling, exactly like
  * `normalizeGoalMaxTurns`.
+ *
+ * 日本語
+ * ホストが指定したゴールのアクティブ時間を、ランタイムが適用するミリ秒単位の上限に変換する。既定は `normalizeGoalMaxTurns` と同じく上限なし。
  */
 export function normalizeGoalMaxActiveMinutes(value: unknown): number {
   if (!isValidGoalMaxActiveMinutes(value) || value === -1 || value === 0) {
@@ -2124,15 +2579,22 @@ function validateMaxToolCallsPerTurn(value: number | undefined): number {
   return value;
 }
 
-/** Maximum number of fallback models allowed in the chain. */
+/** Maximum number of fallback models allowed in the chain. （フォールバックの連鎖に登録できるモデル数の上限。） */
 const MAX_MODEL_FALLBACKS = 3;
 
 /**
  * Normalize model fallback entries: deduplicate, trim, remove blanks,
  * and cap at {@link MAX_MODEL_FALLBACKS}.
  *
+ *
+ * 日本語
+ * フォールバックのモデル ID を正規化する。重複と空白だけの項目を除き、前後の空白を落として {@link MAX_MODEL_FALLBACKS} 件に制限する。
  * @param raw - Raw fallback model IDs, or undefined.
+ *
+ * 未加工のフォールバック先モデル ID の一覧、または undefined。
  * @returns A deduplicated, capped array of model IDs (may be empty).
+ *
+ * 重複を除き件数を制限したモデル ID の配列。空の場合もある。
  */
 function normalizeModelFallbacks(raw: string[] | undefined): string[] {
   if (!raw || raw.length === 0) return [];
@@ -2154,6 +2616,9 @@ function normalizeModelFallbacks(raw: string[] | undefined): string[] {
  * authored name — but no registry identity — enables nothing, and the user
  * editing settings.json has no other surface that names the qualified
  * replacement.
+ *
+ * 日本語
+ * 拡張スキルの名前に所有元が付く前に書かれた `skills.enabled` の項目について起動時に警告する。修飾なしの項目が拡張スキルの定義名に一致しても、レジストリの識別子に一致しなければ何も有効にしない。settings.json を編集する利用者は、代わりに指定すべき修飾名をほかの画面では確認できない。
  */
 export interface SkillSettingsLists {
   enabled: ReadonlySet<string>;
@@ -2174,6 +2639,12 @@ export function bareEnabledGrantWarnings(
   // it acts on all of them at once, so advise per entry: a per-skill warning
   // for a shared entry goes silent for the siblings the moment one piece of
   // advice is applied.
+  //
+  // 日本語
+  // 修飾なしの一項目は同じ定義名を持つ拡張スキルすべてに当たり、
+  // 編集もすべてに同時に作用するので、設定項目ごとに案内する。
+  // スキルごとに共有項目を警告すると、一つの案内を適用した時点で
+  // 残りのスキルの警告が消えてしまう。
   const registryNamesByAuthored = new Map<string, string[]>();
   for (const skill of skills) {
     const authored = authoredSkillName(skill).trim().toLowerCase();
@@ -2187,6 +2658,10 @@ export function bareEnabledGrantWarnings(
   for (const [authored, registryNames] of registryNamesByAuthored) {
     // A bare entry that IS some registry identity enables that skill; the
     // shadowing is a separate, pre-existing concern, not a stale grant.
+    //
+    // 日本語
+    // 修飾なしの項目が実際にレジストリの識別子なら、そのスキルを有効にする。
+    // ほかのスキルが同名に隠れるのは以前からある別の問題で、古くなった有効化設定ではない。
     if (registry.has(authored)) continue;
     if (!lists.enabled.has(authored)) continue;
     const plural = registryNames.length > 1;
@@ -2199,6 +2674,10 @@ export function bareEnabledGrantWarnings(
       : '';
     // A bare entry identical to a defaultDisabled entry is load-bearing: it
     // cancels that entry, so the pair is a working opt-in, not a stale grant.
+    //
+    // 日本語
+    // 修飾なしの項目が defaultDisabled と完全に一致すれば意味があり、
+    // その項目を打ち消す。有効にする指定の組として動作しており、不要な設定ではない。
     if (lists.defaultDisabled.has(authored)) {
       // For a default-off extension skill the pair no longer enables
       // anything: pre-rename the enable beat the defaultDisabled entry, now
@@ -2206,6 +2685,14 @@ export function bareEnabledGrantWarnings(
       // the members that really default off: a default-on sibling stays
       // enabled under the cancelled pair, and naming it would send the user
       // to rewrite a grant that sibling never needed.
+      //
+      // 日本語
+      // 既定で無効な拡張スキルでは、この組み合わせではもう何も有効にならない。
+      // 改名前は有効化が defaultDisabled より優先されたが、
+      // 現在は修飾なしの許可が無効で、宣言された既定値に従う。
+      // 本当に既定で無効なスキルだけを案内する。既定で有効な同名スキルは
+      // この組み合わせで制限が打ち消されても有効なままなので、
+      // そのスキルに不要な許可を利用者に書き直させない。
       const offNames = registryNames.filter((name) =>
         defaultOffNames.has(name),
       );
@@ -2213,6 +2700,12 @@ export function bareEnabledGrantWarnings(
       // pair cancels the bare disablement) unless a hard entry blocks it
       // under either spelling: calling such a skill default-off would
       // contradict the panel on the same boot, so advise cleanup only.
+      //
+      // 日本語
+      // skills.enabled の修飾付き許可は、二つの項目が修飾なしの無効化を取り消すため、
+      // どちらかの名前に強制ブロックがない限り、そのスキルをすでに有効にする。
+      // これを既定で無効と案内すると同じ起動時のパネル表示と食い違うので、
+      // 不要な項目を整理する案内だけを出す。
       const onNames = offNames.filter(
         (name) =>
           lists.enabled.has(name) &&
@@ -2226,6 +2719,11 @@ export function bareEnabledGrantWarnings(
         // A qualified hard entry blocks only its own member, so the bare
         // note above cannot see it: name it per blocked member or the
         // replacement advice promises an enable the entry silently vetoes.
+        //
+        // 日本語
+        // 修飾付きの強制項目は該当するスキルだけをブロックするため、
+        // 上の修飾なし項目に対する確認では検出できない。ブロック中のスキルごとに知らせないと、
+        // 置き換えの案内が、実際にはこうした項目で黙って拒否される有効化を約束してしまう。
         const hardQualified = stillOff.filter((name) =>
           lists.hardDisabled.has(name),
         );
@@ -2284,6 +2782,9 @@ export function bareEnabledGrantWarnings(
  * in `skills.disabled` or `skills.defaultDisabled`; a defaultDisabled entry
  * is cancelled only by the identical spelling, a disabled entry never. Left
  * unwarned, the pair reads as if the enable wins.
+ *
+ * 日本語
+ * 逆のケースも起動時に警告する。スキルを修飾名で有効にしても、修飾なしの無効化項目で阻止されることがある。無効化項目は両方の名前に一致するので、`skills.enabled: ['rust:pdf']` では `skills.disabled` や `skills.defaultDisabled` の `pdf` を通過できない。defaultDisabled を打ち消せるのは同じ表記だけで、disabled は打ち消せない。警告がなければ有効化が優先されるように見えてしまう。
  */
 export function bareDisablementBlocksQualifiedGrantWarnings(
   lists: SkillSettingsLists,
@@ -2302,6 +2803,12 @@ export function bareDisablementBlocksQualifiedGrantWarnings(
     // removed (rewriting it to the qualified spelling would keep blocking
     // and silence this warning), a defaultDisabled entry is cancelled by
     // the identical spelling.
+    //
+    // 日本語
+    // ブロックの理由に沿って案内する。強制ブロックは削除するしかない。
+    // 修飾付きの表記に書き換えてもブロックは続き、この警告だけが消える。
+    // 一方、defaultDisabled の項目は、
+    // 同じ表記であれば打ち消せる。
     if (lists.hardDisabled.has(authored)) {
       // Removing the bare entry re-enables every skill it blocks. Only a
       // skill whose registry name differs from the bare entry can be
@@ -2309,6 +2816,14 @@ export function bareDisablementBlocksQualifiedGrantWarnings(
       // IS the bare entry shares every matching entry with the opt-in, so
       // advising the user to add it back would re-block the opt-in too and
       // reprint this same warning, a fixed point.
+      //
+      // 日本語
+      // 修飾なしの項目を除くと、それがブロックしていたすべてのスキルが再び有効になる。
+      // その後に個別で再ブロックできるのは、レジストリ名が
+      // 修飾なしの項目と異なるスキルだけ。レジストリの識別子自体が
+      // 修飾なしの項目の名前であるスキルには、有効化したスキルと同じ制限項目が一致する。
+      // 無効化を戻すよう案内すると明示的な有効化もまた止まり、
+      // 同じ警告が繰り返される。
       const unlocked = [
         ...new Set(
           skills
@@ -2378,21 +2893,30 @@ function readMemoryPressureRatioEnv(envName: string, fallback: number): number {
 
 /**
  * Options for Config.initialize()
+ *
+ * 日本語
+ * Config.initialize() のオプション。
  */
 export interface ConfigInitializeOptions {
-  /** Cancels request-scoped initialization without becoming a session signal. */
+  /** Cancels request-scoped initialization without becoming a session signal. （セッション全体に信号を送らず、リクエスト単位の初期化を中止する。） */
   signal?: AbortSignal;
   /**
    * Callback for sending MCP messages to SDK servers via control plane.
    * Required for SDK MCP server support in SDK mode.
+   *
+   * 日本語
+   * 制御プレーン経由で SDK サーバーへ MCP メッセージを送るコールバック。SDK モードで SDK の MCP サーバーを使う際に必要。
    */
   sendSdkMcpMessage?: SendSdkMcpMessage;
   /**
    * Skip LLM client chat initialization. Useful for bootstrap paths that
    * need config services (hooks, tools, MCP) before a real session exists.
+   *
+   * 日本語
+   * LLM クライアントのチャット初期化を省く。実際のセッションが存在する前にフック、ツール、MCP などの設定サービスを必要とする初期化経路で使う。
    */
   skipLlmInitialization?: boolean;
-  /** Load hooks without starting a filesystem subscription for bootstrap configs. */
+  /** Load hooks without starting a filesystem subscription for bootstrap configs. （初期化用 Config で、ファイルシステムの監視を始めずにフックを読み込む。） */
   skipFileWatching?: boolean;
   /** @deprecated Use `skipLlmInitialization`; retained until a future major release. */
   skipGeminiInitialization?: boolean;
@@ -2410,23 +2934,35 @@ export interface ConfigInitializeOptions {
    * session (each session builds its own per-session Config and runs
    * its own discovery), so skipping at the bootstrap layer is safe
    * AND closes the 2N subprocess leak.
+   *
+   * 日本語
+   * MCP の検出をすべて省く。ツールレジストリ構築中の検出と、`createToolRegistry` 後に `startMcpDiscoveryInBackground` で行うバックグラウンド検出の両方が対象。ACP デーモンモードの初期化 Config では、プールを持たない McpClientManager で MCP サーバーを起動しないために使う。修正前は各 stdio MCP サーバーを、初期化時の旧方式（プール、予算、drainAll、PID の一括回収の対象外）で一度、各セッションのプール経由の検出でもう一度起動し、ワークスペースの予算を黙って超えていた。各セッションは専用 Config で検出するので、初期化用 MCP クライアントがセッションで使われることはない。この層で省いても安全で、子プロセスの二重起動による漏れも解消する。
    */
   skipMcpDiscovery?: boolean;
   disableBundledGeneratedUi?: boolean;
   /**
    * Skip hook system and hook MessageBus initialization. Read-only replay
    * helpers use this to avoid loading or subscribing user/workspace hooks.
+   *
+   * 日本語
+   * フックシステムとフック用 MessageBus の初期化を省く。読み取り専用の履歴再生で、ユーザーやワークスペースのフックを読み込んだり監視したりしないために使う。
    */
   skipHooks?: boolean;
   managedHookDispatcher?: ManagedHookDispatcher;
   /**
    * Skip SkillManager creation and file watching. Read-only replay helpers do
    * not need skill discovery and must not start long-lived watchers.
+   *
+   * 日本語
+   * SkillManager の作成とファイル監視を省く。読み取り専用の履歴再生ではスキルの検出が不要で、常駐ウォッチャーを開始してはいけない。
    */
   skipSkillManager?: boolean;
   /**
    * Force file checkpointing off for read-only replay helpers, even when the
    * Config was constructed with checkpointing enabled.
+   *
+   * 日本語
+   * 読み取り専用の履歴再生では、Config の構築時にチェックポイントを有効にした場合でも、ファイルのチェックポイント機能を強制的にオフにする。
    */
   skipFileCheckpointing?: boolean;
   /**
@@ -2437,6 +2973,9 @@ export interface ConfigInitializeOptions {
    * `initialize()`. Replay only needs optional tool_call metadata, and
    * `ToolCallEmitter` already falls back to the recorded tool name when a tool
    * is absent from the registry.
+   *
+   * 日本語
+   * 失敗を許容するモードでツールレジストリを事前に初期化する。読み取り専用の履歴再生用 Config はこれを指定する。ツールのコンストラクターに意図的に省いたサブシステムが必要な場合（`SkillTool` に必要な `SkillManager` を `skipSkillManager` で省くケースなど）、`initialize()` を中止せず、ログを残してツールを飛ばす。履歴再生に必要なのは任意の tool_call メタデータだけで、`ToolCallEmitter` はレジストリにツールがなければ記録済みの名前を使う。
    */
   lenientToolWarmup?: boolean;
 }
@@ -2451,6 +2990,11 @@ const DEFAULT_BARE_CORE_TOOLS = [
 // Shared empty set returned by `Config.getDisabledSkillNames()` when no
 // provider was attached. Frozen so callers cannot accidentally mutate the
 // shared instance and leak state across Config instances.
+//
+// 日本語
+// 提供関数を設定していないときに `Config.getDisabledSkillNames()` が返す共有の空集合。
+// 呼び出し元が誤って共有インスタンスを変更し、
+// Config インスタンス間で状態が漏れないよう固定している。
 const EMPTY_DISABLED_SKILL_NAMES: ReadonlySet<string> = Object.freeze(
   new Set<string>(),
 );
@@ -2459,6 +3003,12 @@ const EMPTY_DISABLED_SKILL_NAMES: ReadonlySet<string> = Object.freeze(
 // QWEN_CODE_SESSION_ID env var. Prevents throwaway Config instances from
 // overwriting the real session's ID while still allowing nested qwen-code
 // processes to claim their own (they start with a fresh module scope).
+//
+// 日本語
+// このプロセスの最初の Config がグローバルの QWEN_CODE_SESSION_ID を
+// 設定済みかを追跡する。一時的な Config インスタンスから
+// 本物のセッションの ID を上書きさせず、入れ子の qwen-code プロセスには
+// 新しいモジュールスコープで独自の ID を設定させる。
 let sessionEnvClaimed = false;
 let projectDirEnvClaimed = false;
 let modelEnvClaimed = false;
@@ -2494,6 +3044,9 @@ function resolveSensitiveSpanAttributeMaxLength(
  * console warning — debug file logging is usually off in the daemon
  * deployments this knob targets, and the misconfiguration would
  * otherwise surface only as "jobs stopped firing after 7 days".
+ *
+ * 日本語
+ * 定期 cron の最大有効期間（日数）を Config の構築時に一度だけ解決する。設定は `requiresRestart` なので、呼び出しのたびに環境変数を読むと、セッション途中の変更によりツールの説明、ツールの出力、スケジューラーが別々の期限を示し得る。QWEN_CODE_CRON_MAX_AGE_DAYS は設定値を上書きし、クラウドやコンテナのデプロイで使える。`normalizeRecurringMaxAge` が CronScheduler のコンストラクターと共有する `0 → Infinity`（期限なし）の規則を定義する。負数または解析できない値では、コンソールに警告して既定の7日に戻る。対象のデーモン環境では通常デバッグファイルへのログ出力が無効で、警告がなければ「7日後にジョブが動かなくなる」ことでしか設定ミスに気付けない。
  */
 function resolveCronRecurringMaxAgeDays(setting: number | undefined): number {
   const env = process.env['QWEN_CODE_CRON_MAX_AGE_DAYS'];
@@ -2516,25 +3069,34 @@ function resolveCronRecurringMaxAgeDays(setting: number | undefined): number {
 }
 
 /** Request from the `create_sub_session` tool to spawn a fresh top-level
+ *
+ * 日本語
+ * 新しい最上位サブセッションを起動してプロンプトを実行するために、`create_sub_session` が送るリクエスト。
  * sub-session and run a prompt in it. */
 export interface SubSessionSpawnRequest {
   prompt: string;
   /** `'sent'` = resolve as soon as the prompt is dispatched; `'first-turn'` =
+   *
+   * 日本語
+   * `'sent'` はプロンプトを送信した時点で完了する。`'first-turn'` はサブセッションの最初のターンが完了した後に結果を返す。
    * resolve after the sub-session's first turn finishes (result returned). */
   completion: 'sent' | 'first-turn';
-  /** Optional model service id for the sub-session. */
+  /** Optional model service id for the sub-session. （サブセッションで使う任意のモデルサービス ID。） */
   model?: string;
-  /** Optional display name for the sub-session in the session list. */
+  /** Optional display name for the sub-session in the session list. （セッション一覧に表示するサブセッションの任意の名前。） */
   name?: string;
   /** Registered workspace (absolute path or id) to run the sub-session in;
+   *
+   * 日本語
+   * サブセッションを実行する登録済みのワークスペース。絶対パスまたは ID を指定でき、省略すると呼び出し元のワークスペースを使う。
    * absent means the caller's workspace. */
   workspace?: string;
   workspaceGeneration?: string;
-  /** The named workspace was selected under YOLO without one-time approval. */
+  /** The named workspace was selected under YOLO without one-time approval. （指定されたワークスペースを YOLO モードで、一度限りの承認を取らずに選んだ。） */
   requiresYolo?: true;
-  /** The authorization was automatic under AUTO and requires that mode still. */
+  /** The authorization was automatic under AUTO and requires that mode still. （AUTO モードで自動承認された。引き続き AUTO モードであることが必要。） */
   requiresAutoMode?: true;
-  /** An existing session in `workspace` to send the prompt to. */
+  /** An existing session in `workspace` to send the prompt to. （プロンプトの送信先となる `workspace` の既存セッション。） */
   sessionId?: string;
 }
 
@@ -2542,7 +3104,7 @@ export interface SubSessionWorkspaceBinding {
   workspaceId: string;
   workspaceCwd: string;
   workspaceGeneration: string;
-  /** Derived from launcher identity; used for approval, not launch authorization. */
+  /** Derived from launcher identity; used for approval, not launch authorization. （ランチャーの識別情報から導出し、承認の判断に使う。起動権限を与える用途には使わない。） */
   sameWorkspace: boolean;
 }
 
@@ -2551,15 +3113,21 @@ export type SubSessionWorkspaceResolver = (
 ) => Promise<SubSessionWorkspaceBinding>;
 
 /** Result returned to the `create_sub_session` tool. `result` (the sub-session's
+ *
+ * 日本語
+ * `create_sub_session` ツールに返す結果。`result` はサブセッションの最初のターンの出力で、`completion: 'first-turn'` の場合だけ存在する。
  * first-turn output) is present only for `completion: 'first-turn'`. */
 export interface SubSessionSpawnResult {
   sessionId: string;
-  /** Canonical destination for a cross-workspace session link. */
+  /** Canonical destination for a cross-workspace session link. （ワークスペースをまたぐセッションリンクの正規化済みの宛先。） */
   workspaceCwd?: string;
   result?: string;
   stopReason?: string;
   /** Whether the parent lineage was durably persisted to the sub-session's
    * transcript. `false` = live-only (the parent link disappears from the
+   *
+   * 日本語
+   * サブセッションのトランスクリプトに親との関係を永続化したかどうか。`false` は実行中だけであり、デーモンの再起動後は保存済みのセッション一覧から親リンクが消える。不明なら項目はない。
    * persisted session list after a daemon restart). Absent when unknown. */
   parentSessionPersisted?: boolean;
 }
@@ -2569,6 +3137,9 @@ export interface SubSessionSpawnResult {
  * tool. Wired ONLY by the daemon/ACP session layer (`Session.ts` →
  * `this.client.extMethod`); absent in interactive TUI / headless (no bridge),
  * which is precisely the tool's daemon-only gate.
+ *
+ * 日本語
+ * サブセッションを起動するために注入する機能。`create_sub_session` が使う。デーモンと ACP セッション層（`Session.ts` から `this.client.extMethod`）でだけ渡す。対話型 TUI やヘッドレスではブリッジがなく、この機能が存在しないこと自体が、ツールをデーモンだけに制限する判定になる。
  */
 export type SubSessionSpawner = (
   req: SubSessionSpawnRequest,
@@ -2579,7 +3150,7 @@ export interface CurrentSessionScheduledTaskCreateRequest {
   prompt: string;
   recurring: boolean;
   promptId: string;
-  /** Shell command run at each fire outside the model; see cron-gate.ts. */
+  /** Shell command run at each fire outside the model; see cron-gate.ts. （毎回の発火時にモデルの外で実行するシェルコマンド。cron-gate.ts を参照。） */
   gate?: string;
 }
 
@@ -2587,11 +3158,17 @@ export interface CurrentSessionScheduledTaskCreateResult {
   id: string;
   cron: string;
   /** The gate the daemon stored, or null for none; absent from a daemon that
+   *
+   * 日本語
+   * デーモンが保存した判定条件。なければ null。条件付きタスクの導入前で、指定しても条件が捨てられた旧デーモンからは項目自体が返らない。
    * predates gated tasks and would have dropped a requested gate. */
   gate?: string | null;
 }
 
 /** Daemon-only capability used by `cron_create` to bind a durable task to the
+ *
+ * 日本語
+ * `cron_create` が永続タスクを、実行中のターンでツールを呼んだセッションに結び付けるための、デーモン専用機能。
  * session whose active turn is executing the tool. */
 export type CurrentSessionScheduledTaskCreator = (
   req: CurrentSessionScheduledTaskCreateRequest,
@@ -2600,6 +3177,9 @@ export type CurrentSessionScheduledTaskCreator = (
 /**
  * A higher-priority static DashScope thinking knob that shadows the global
  * reasoning-effort tier on the wire (see getReasoningEffortOverride).
+ *
+ * 日本語
+ * リクエストに載せる際、グローバルの推論強度より優先する固定の DashScope 推論設定。getReasoningEffortOverride を参照。
  */
 export type ReasoningEffortOverride = {
   source: 'extra_body' | 'samplingParams';
@@ -2706,6 +3286,9 @@ export interface DerivedWorktreeConfigOptions {
 /**
  * Derives a Config with child-local approval state while preserving the
  * canonical PermissionManager's AUTO strip/restore lifecycle.
+ *
+ * 日本語
+ * 子エージェント固有の承認状態を持つ Config を派生させつつ、正規の PermissionManager が行う AUTO での除去と復元の流れを維持する。
  */
 export function deriveApprovalModeConfig(
   base: Config,
@@ -2813,6 +3396,9 @@ export function deriveApprovalModeConfig(
 
 /**
  * Derives the workspace and optional approval-mode state for one agent.
+ *
+ * 日本語
+ * 一つのエージェント用に、ワークスペースと任意の承認モードの状態を派生させる。
  */
 export function deriveAgentConfig(
   base: Config,
@@ -2853,6 +3439,9 @@ export function deriveAgentConfig(
 /**
  * A subagent of an untrusted folder, or of a session-agents session (which
  * always asks, see `Config.markSessionAgentSession`), gets no privileged mode.
+ *
+ * 日本語
+ * 信頼されていないフォルダーのサブエージェントにも、常に確認する session-agents のセッションのサブエージェントにも、特権モードを与えない。`Config.markSessionAgentSession` を参照。
  */
 function getTrustedDerivedApprovalMode(
   base: Config,
@@ -2872,6 +3461,9 @@ function getTrustedDerivedApprovalMode(
  * Derives a Config whose workspace-bound state resolves to one worktree.
  * Public getter overrides and Config's private field reads are rebound as a
  * single operation so callers cannot accidentally mix parent and child paths.
+ *
+ * 日本語
+ * ワークスペースに結び付く状態が一つのワークツリーを指す Config を派生させる。公開ゲッターの上書きと Config の非公開フィールドの参照先を一度に切り替え、呼び出し元が親と子のパスを混在させないようにする。
  */
 export function deriveWorktreeConfig(
   base: Config,
@@ -2912,6 +3504,9 @@ export function deriveWorktreeConfig(
  * child-local and prohibited runtime state remains enforced by its accessors.
  * Named profiles layer any private-state rebinding and cleanup contract above
  * this generic factory.
+ *
+ * 日本語
+ * プロトタイプへの委譲を一か所に集め、レビューしやすい Config の上書き層を作る。呼び出し元が指定できるのは公開ゲッターの上書きだけ。子固有の状態や禁止されるランタイム状態は Config のアクセサーで引き続き制御する。用途ごとの設定では、非公開状態の参照先の変更や後片付けの契約を、この共通ファクトリーの上に定義する。
  */
 export function deriveConfig(
   base: Config,
@@ -2988,7 +3583,7 @@ export class Config {
   private provisionalWorkspaceActivation?: Promise<void>;
   private sessionProjectDirRegistered = false;
   private pendingSessionWriterLease?: SessionWriterLease;
-  /** The Managed Session log a Managed session records through. */
+  /** The Managed Session log a Managed session records through. （管理セッションの記録先となる管理セッションログ。） */
   private managedSession?: ManagedSession;
   private managedRuntimeOutcomes?: LocalManagedRuntimeOutcomes;
   private pendingSessionWriterRelease:
@@ -3009,6 +3604,9 @@ export class Config {
    * gated out earlier in `llm.tsx` (mutex with `--worktree`) so it
    * never reaches this slot.
    *
+   *
+   * 日本語
+   * CLI を `--worktree` で起動すると、`setupStartupWorktree`（フェーズ D-1）が作る一度限りの通知。TUI またはヘッドレスの一方が、モデルの最初のプロンプトで {@link consumePendingStartupWorktreeNotice} を通じて読み、そのターンはフェーズ C の `restoreWorktreeContext` を省く。起動時の指定が再開セッションの補助ファイルより優先する。ACP は `--worktree` と同時に使えないため `llm.tsx` で先に除外され、この値に到達しない。
    * @invariant At most one consumer per process. If a future entry path
    * sets this slot without ever consuming, the string persists until
    * process exit (which dies with the process — no leak).
@@ -3026,6 +3624,9 @@ export class Config {
    * `initialize()` returned, missing the first pass entirely under
    * `QWEN_CODE_LEGACY_MCP_BLOCKING=1` and racing against background
    * discovery completion under the default mode.
+   *
+   * 日本語
+   * `initialize()` より前に預かったコールバックを、`toolRegistry` が使えるようになり次第適用する。 `startMcpDiscoveryInBackground` または従来の同期検出が初回処理を始める前に、マネージャーの `setOnBudgetEvent` を設定できる。修正前は acpAgent が `initialize()` の完了後に登録していたため、`QWEN_CODE_LEGACY_MCP_BLOCKING=1` では初回を逃し、既定モードではバックグラウンド検出の完了と競合していた。
    */
   private pendingMcpBudgetCallback?: (event: McpBudgetEvent) => void;
   private promptRegistry!: PromptRegistry;
@@ -3040,9 +3641,17 @@ export class Config {
   private readonly workflowRunRegistry = new WorkflowRunRegistry();
   // Derived Configs reach this one through the prototype, on purpose: a
   // workflow started inside a subagent measures against its session's turn.
+  //
+  // 日本語
+  // 派生 Config からは、意図的にプロトタイプを通してこの Config を参照する。
+  // サブエージェント内で始めたワークフローも、属するセッションのターンを基準にするため。
   private readonly turnBudget = new TurnBudget();
   // Derived Configs do not run field initializers. getFileReadCache()
   // lazily installs an own cache to keep child state isolated.
+  //
+  // 日本語
+  // 派生 Config ではフィールド初期化が実行されない。
+  // getFileReadCache() が必要時に独自のキャッシュを作り、子の状態を分離する。
   private fileReadCache: FileReadCache = new FileReadCache();
   private extensionManager!: ExtensionManager;
   private skillManager: SkillManager | null = null;
@@ -3050,6 +3659,10 @@ export class Config {
   private bundledGeneratedUiActive = false;
   // Set by the owning client before initialize(); only a client that renders
   // MCP Apps can show Generated UI, so the provider stays off elsewhere.
+  //
+  // 日本語
+  // 所有するクライアントが initialize() の前に設定する。Generated UI を表示できるのは
+  // MCP Apps を描画するクライアントだけなので、ほかではプロバイダーを有効にしない。
   private mcpAppHostSupported = false;
   private bundledGeneratedUiStatus: BundledGeneratedUiStatus = {
     version: 1,
@@ -3073,6 +3686,11 @@ export class Config {
   // Skill keys (e.g. "skill:foo") that coreToolScheduler announced inline on a
   // tool result. The client's drain consumes this set so it can mark them as
   // announced and avoid double-announcing in the same turn's tail reminder.
+  //
+  // 日本語
+  // coreToolScheduler がツール結果と共に通知したスキルのキー（"skill:foo" など）。
+  // クライアントがこの集合を取り出して通知済みとし、
+  // 同じターンの末尾のリマインダーで二重に知らせないようにする。
   private pendingInlineAnnouncedSkillKeys = new Set<string>();
   private fileSystemService: FileSystemService;
   private contentGeneratorConfig!: ContentGeneratorConfig;
@@ -3103,12 +3721,15 @@ export class Config {
   private systemPrompt: string | undefined;
   private workspaceAgentName: string | undefined;
   private workspaceAgentExecutionAllowedTools: ReadonlySet<string> | undefined;
-  /** The persona's `disallowedTools`; enforced for session-agents sessions. */
+  /** The persona's `disallowedTools`; enforced for session-agents sessions. （ペルソナの `disallowedTools`。session-agents のセッションで適用する。） */
   private workspaceAgentDisallowedTools: readonly string[] | undefined;
   /**
    * Set when this `agent` session was started by the session-agents
    * orchestrator (a persisted binding names it). See
    * {@link markSessionAgentSession}.
+   *
+   * 日本語
+   * この `agent` セッションを session-agents のオーケストレーターが起動したときに設定する。永続化した関連付けがセッションを識別する。{@link markSessionAgentSession} を参照。
    */
   private sessionAgentSession = false;
   private readonly appendSystemPrompt: string | undefined;
@@ -3140,6 +3761,16 @@ export class Config {
   // setter swaps the reference rather than mutating in place so any
   // captured reference (e.g. by ToolRegistry mid-iteration) remains
   // self-consistent.
+  //
+  // 日本語
+  // `disabledTools` は構築時に設定するが、
+  // デーモンの設定変更側から再同期できる。
+  // `setWorkspaceToolEnabled` が ACP 経由で伝播するため、
+  // 次の `discoverMcpToolsForServer` は起動時のスナップショットではなく
+  // 最新の無効一覧を参照する。呼び出し元には `ReadonlySet` のまま公開する。
+  // セッターは集合をその場で変更せず、参照を差し替える。
+  // ToolRegistry が反復途中に取得していた参照などは、
+  // 内部の整合性を維持できる。
   private disabledTools: ReadonlySet<string>;
   private readonly visibleTools: ReadonlySet<string>;
   private readonly eagerTools: readonly string[] | undefined;
@@ -3161,6 +3792,9 @@ export class Config {
    * the model later calls a tool that no longer exists (see
    * `CoreToolScheduler.getToolNotFoundMessage`). Self-heals: a name is dropped
    * from the set the moment the server reappears in the effective map.
+   *
+   * 日本語
+   * 有効なサーバーマップに存在していたものの、実行中の再構成（ホットリロードや `/reload`）で消えた MCP サーバー名。モデルが後で消えたツールを呼んだ場合に、「このセッションで MCP サーバーが削除された」と正確に通知するためだけに使う。`CoreToolScheduler.getToolNotFoundMessage` を参照。サーバーが有効なマップに戻った時点で、名前をこの集合から除く。
    */
   private readonly recentlyRemovedMcpServers = new Set<string>();
   private readonly topTierMcpServers:
@@ -3171,7 +3805,7 @@ export class Config {
   private lspClient?: LspClient;
   private lspInitializationError?: string;
   private allowedMcpServers?: string[];
-  /** Immutable upper bound from `--allowed-mcp-server-names`; see ConfigParameters. */
+  /** Immutable upper bound from `--allowed-mcp-server-names`; see ConfigParameters. （`--allowed-mcp-server-names` によって決まる固定の上限。ConfigParameters を参照。） */
   private readonly cliAllowedMcpServerNames?: string[];
   private excludedMcpServers?: string[];
   private pendingMcpServers?: string[];
@@ -3187,6 +3821,9 @@ export class Config {
    * `/reload`). `SettingsWatcher` serializes its own listeners, but `/reload`
    * shares no such lock; without this, two `reinitializeMcpServers` calls could
    * interleave their `discoverAllMcpToolsIncremental` passes. See sub-task 3.
+   *
+   * 日本語
+   * ホットリロードのウォッチャーと `/reload` から、MCP の再構成が並行で動くのを防ぐ。`SettingsWatcher` は自分のリスナーを直列化するが、`/reload` はそのロックを共有しない。この防御がなければ、二つの `reinitializeMcpServers` の `discoverAllMcpToolsIncremental` が入り交じる。サブタスク3を参照。
    */
   private mcpReconcileInProgress = false;
   private mcpReconcilePending = false;
@@ -3195,6 +3832,9 @@ export class Config {
    * call arriving mid-flight can await the same work instead of returning
    * before its coalesced change has actually been applied. Cleared when the
    * loop settles.
+   *
+   * 日本語
+   * 実行中の再構成。最初の処理と、まとめた変更を反映するループを含む。実行中に届いた呼び出しは、変更が反映される前に戻らず、同じ処理を待てる。ループの完了時に消す。
    */
   private mcpReconcilePromise: Promise<void> | undefined;
   private sessionSubagents: SubagentConfig[];
@@ -3206,17 +3846,23 @@ export class Config {
    * so the Anthropic converter can place an early cache breakpoint on the
    * stable prefix; consumers match it via `startsWith` and fail open to the
    * single-block layout when it doesn't match the request's system text.
+   *
+   * 日本語
+   * メインセッションのシステムプロンプトで、セッションをまたいで安定する先頭部分。`LlmClient.getMainSessionSystemInstruction()` が変動する末尾（Git の状態、自動メモリ）より前に組み立てる、固定層からコンテキスト層までを指す。Anthropic 用の変換処理が固定部分の早い位置にキャッシュ境界を置けるように記録する。利用側は `startsWith` で確認し、リクエストのシステム指示と一致しなければ一つのブロックに戻す。
    */
   private staticSystemPrefix: string | undefined;
 
   /**
    * Tool names declared to the model when this session's system prompt was
    * built. See {@link getPromptToolSnapshot}.
+   *
+   * 日本語
+   * セッションのシステムプロンプトを組み立てた時点で、モデルに宣言したツール名。{@link getPromptToolSnapshot} を参照。
    */
   private promptToolSnapshot: ReadonlySet<string> | undefined;
   private promptAgentReachable = false;
 
-  /** Stable managed-memory policy, separate from the changing catalog. */
+  /** Stable managed-memory policy, separate from the changing catalog. （変動するカタログとは別の、固定した管理メモリポリシー。） */
   private autoMemoryPrompt = '';
   private autoMemoryContext = '';
   private memoryRecallMode: MemoryRecallMode = 'legacy';
@@ -3267,7 +3913,7 @@ export class Config {
   private chatRecordingService: ChatRecordingService | undefined = undefined;
   private goalRuntime: GoalRuntime | undefined;
   private goalRuntimeReady: Promise<GoalRuntime> | undefined;
-  /** A `propose_goal` approval waiting for its turn to end; see PendingGoalProposal. */
+  /** A `propose_goal` approval waiting for its turn to end; see PendingGoalProposal. （ターン終了を待っている、`propose_goal` への承認。PendingGoalProposal を参照。） */
   private pendingGoalProposal: PendingGoalProposal | undefined;
   private goalProposalApprovalController: AbortController | undefined;
   /**
@@ -3275,6 +3921,9 @@ export class Config {
    * writes yet. Settled by {@link startPendingGoalRestore} once the
    * recorder has its lease, or by {@link settlePendingGoalRestore} when the
    * writer never arrives.
+   *
+   * 日本語
+   * セッションの書き込み側がまだ書き込みを受け付けないため保留中のゴール復元。レコーダーがリースを持ったら {@link startPendingGoalRestore} で処理し、書き込み側が現れないときは {@link settlePendingGoalRestore} で処理する。
    */
   private pendingGoalRestore:
     | {
@@ -3294,6 +3943,10 @@ export class Config {
   private fileCheckpointingEnabled: boolean;
   // Object state is intentionally shared by derived Configs through prototype
   // lookup so every agent contributes to the same session budget.
+  //
+  // 日本語
+  // 派生 Config がプロトタイプ経由で意図的にオブジェクトの状態を共有する。
+  // すべてのエージェントが同じセッション予算を消費するため。
   private readonly toolResultBudget = { bytesWritten: 0 };
   private fileHistoryService: FileHistoryService | undefined;
   private readonly proxy: string | undefined;
@@ -3329,6 +3982,10 @@ export class Config {
    * hosting several owns a minted record per session, and every patch and
    * the final removal have to name the right one or they would rewrite a
    * sibling's record. Learned from the registration itself.
+   *
+   * 日本語
+   * このプロセスのレジストリレコードのうち、このセッションに属するもの。
+   * 一つのセッションをホストするプロセスは共有の `<pid>.json` を所有する。複数をホストすると、セッションごとに専用レコードが割り当てられる。更新や最後の削除では正しいレコードを指定しないと、別セッションのレコードを書き換えてしまう。対象は登録結果から取得する。
    */
   private sessionRegistrySlot: SessionRecordSlot = SHARED_RECORD_SLOT;
   private readonly experimentalZedIntegration: boolean = false;
@@ -3337,11 +3994,17 @@ export class Config {
    * startChat orphan-repair preserve. Defaults to `restoreAskUserQuestion`.
    * A load/resume that will not re-hang (no client, fork) turns this off so
    * LLM history is repaired in lockstep with replay finalization.
+   *
+   * 日本語
+   * startChat が応答のないツール呼び出しを修復する際、未回答の質問を残すかどうか。既定では `restoreAskUserQuestion` に従う。クライアントがない場合やフォークなど、読み込みや再開で質問を再表示しない場合はオフにし、再生の確定処理と歩調を合わせて LLM 履歴を修復する。
    */
   private preserveRestorableAskUserQuestion = false;
   private readonly sessionWriterLeaseEnabled: boolean = false;
   private readonly cronEnabled: boolean = true;
   /** Recurring cron max age in days, resolved once at construction
+   *
+   * 日本語
+   * 定期 cron の最大有効期間（日数）。設定は `requiresRestart` なので構築時に一度だけ解決する。`Infinity` は期限なし。
    * (the setting declares `requiresRestart`); `Infinity` = no expiry. */
   private readonly cronRecurringMaxAgeDays: number;
   private readonly lsToolEnabled: boolean = false;
@@ -3379,17 +4042,26 @@ export class Config {
   private readonly omniQuarantineMaxBytes?: number;
   private readonly omniMemory?: Record<string, unknown>;
   /** Normalized `omni.processing` view; set once during initialize()
+   *
+   * 日本語
+   * 正規化済みの `omni.processing`。Omni が有効なら initialize() で、ツールレジストリが用意された後に一度だけ設定する。
    * (after the tool registry exists) when omni is enabled. */
   private omniProcessingConfig?: NormalizedOmniProcessingConfig;
   /** Normalized `omni.memory` view; set once during initialize() when
+   *
+   * 日本語
+   * 正規化済みの `omni.memory`。Omni が有効なら initialize() で一度だけ設定する。
    * omni is enabled. */
   private omniMemoryConfig?: NormalizedOmniMemoryConfig;
   /** Session-lifetime binder between persistent media-memory identities
    * and the opaque resource handles the model sees (M §5.2); created
+   *
+   * 日本語
+   * 永続的なメディアメモリの識別子と、モデルに見せる内部構造非公開のリソースハンドルを、セッションの存続期間中に結び付ける（M §5.2）。初回使用時に作り、永続化しない。
    * lazily on first use, never persisted. */
   private omniMediaResourceRegistry?: MediaResourceRegistry;
   private workflowsEnabled: boolean | undefined;
-  /** Workflows are on because the bundled review skill turned them on. */
+  /** Workflows are on because the bundled review skill turned them on. （同梱のレビュー用スキルが有効にしたため、ワークフローがオンになっている。） */
   private workflowsEnabledByReviewSkill = false;
   private workflowKeywordTriggerEnabled: boolean;
   private readonly sessionWorkflowEnabled: boolean;
@@ -3399,6 +4071,9 @@ export class Config {
    * Host-supplied factory for subagents that declare an `executor` block.
    * `packages/core` has no ACP dependency, so the implementation lives in the
    * host package. See `ExternalAgentExecutor` and `setExternalAgentExecutor`.
+   *
+   * 日本語
+   * `executor` ブロックを宣言したサブエージェントに対し、ホストが提供するファクトリー。`packages/core` は ACP に依存しないため、実装はホストパッケージに置く。`ExternalAgentExecutor` と `setExternalAgentExecutor` を参照。
    */
   private externalAgentExecutor?: ExternalAgentExecutor;
   private readonly agentExecutionBackend?: 'container';
@@ -3450,6 +4125,9 @@ export class Config {
   /**
    * Extension rules skipped for having no `paths:`, by display path. Refreshed
    * with the memory load that discovered them; surfaced by `getWarnings()`.
+   *
+   * 日本語
+   * `paths:` がないため読み飛ばした拡張機能のルールの、表示用パスごとの一覧。ルールを発見したメモリ読み込み時に更新し、`getWarnings()` で公開する。
    */
   private ignoredExtensionRules: string[] = [];
   private readonly allowedHttpHookUrls: string[];
@@ -3491,6 +4169,12 @@ export class Config {
   // warning is emitted at most once per repo, even though refreshHierarchicalMemory
   // may re-run. Keyed rather than a single boolean so entering a new repo (/cd)
   // re-checks shareability instead of reusing the first repo's result.
+  //
+  // 日本語
+  // 「チームメモリが有効だが共有できない」という警告を、
+  // refreshHierarchicalMemory を再実行してもリポジトリごとに一度だけ出すための記録。
+  // 一つの真偽値ではなく projectRoot をキーにするため、/cd で別のリポジトリに移動しても
+  // 最初の結果を使い回さず、共有できるか確認し直す。
   private readonly teamMemoryShareabilityChecked = new Set<string>();
   private enableAutoSkill: boolean;
   private readonly autoSkillConfirm: boolean;
@@ -3507,6 +4191,9 @@ export class Config {
    * derived Configs (`deriveConfig` → `Object.create(base)`) must mutate the
    * same counter, and `this.count++` on a wrapper would create an own
    * property that shadows the session-global value.
+   *
+   * 日本語
+   * セッションごとの web_search 呼び出し数。オブジェクト自体は差し替えない。派生 Config（`deriveConfig` から `Object.create(base)`）も同じカウンターを更新する必要がある。ラッパーで `this.count++` を使うと、自身のプロパティを作ってセッション全体の値を覆い隠してしまう。
    */
   private readonly webSearchSessionUsage = { calls: 0 };
   private visionModel?: string;
@@ -3526,11 +4213,11 @@ export class Config {
   private readonly modelFallbacks: string[];
   private readonly disableAllHooks: boolean;
   private readonly stopHookBlockingCap: number;
-  /** System-level hooks (always loaded regardless of trust) */
+  /** System-level hooks (always loaded regardless of trust) （システムのフック。フォルダーの信頼状態に関係なく常に読み込む。） */
   private systemHooks?: Record<string, unknown>;
-  /** User-level hooks (always loaded regardless of trust) */
+  /** User-level hooks (always loaded regardless of trust) （ユーザーのフック。フォルダーの信頼状態に関係なく常に読み込む。） */
   private userHooks?: Record<string, unknown>;
-  /** Project-level hooks (only loaded in trusted folders) */
+  /** Project-level hooks (only loaded in trusted folders) （プロジェクトのフック。信頼済みフォルダーでだけ読み込む。） */
   private projectHooks?: Record<string, unknown>;
   /** @deprecated Legacy merged hooks field - use userHooks/projectHooks instead */
   private hooks?: Record<string, unknown>;
@@ -3545,6 +4232,11 @@ export class Config {
   // True on the Config that claimed the process-global QWEN_CODE_MODEL slot
   // (first in this process); gates the global write in publishModelEnv so no
   // other instance updates it. Per-session publishing is not gated on it.
+  //
+  // 日本語
+  // プロセス全体の QWEN_CODE_MODEL を確保した Config（このプロセスで最初のもの）のみ true。
+  // publishModelEnv のプロセス全体への書き込みを制限し、別のインスタンスからの更新を防ぐ。
+  // セッションごとの公開はこのフラグで制限しない。
   private readonly ownsModelEnvSlot: boolean = false;
   private readonly settingsWatcher?: { stopWatching(): void };
 
@@ -3578,6 +4270,14 @@ export class Config {
     // rather than checking env existence — otherwise a nested qwen-code
     // launched from within a session would inherit the parent's ID and
     // never claim its own.
+    //
+    // 日本語
+    // プロセス全体の環境マーカーを一生のうち一度だけ設定する。
+    // テレメトリー専用などの一時的な Config が、
+    // 実際の対話セッションの ID を上書きしないようにする。
+    // 環境変数の存在を確認せず、モジュール内のフラグを使う。
+    // そうしないと、セッション内で起動した別の qwen-code が親の ID を継承し、
+    // 自身の ID を設定できなくなる。
     if (!sessionEnvClaimed && process.env) {
       process.env['QWEN_CODE_SESSION_ID'] = this.sessionId;
       sessionEnvClaimed = true;
@@ -3596,6 +4296,10 @@ export class Config {
     this.setSessionRestoreProjection(params.sessionRestoreProjection);
     // Daemon Configs use sessionIdContext and must not replace the
     // single-session CLI fallback with whichever session was created last.
+    //
+    // 日本語
+    // デーモンの Config は sessionIdContext を使う。
+    // 最後に作られたセッションで、単一セッション CLI のフォールバックを上書きしてはいけない。
     if (sessionIdContext.getStore() === undefined) {
       setDebugLogSession(this);
     }
@@ -3647,6 +4351,11 @@ export class Config {
     // An explicitly empty array is preserved as an ACTIVE-but-empty
     // allowlist (defer everything); only `undefined` means "no
     // restriction". `tools.core` differs: its empty list is treated as unset.
+    //
+    // 日本語
+    // 明示的な空配列は、有効だが項目がない許可リストとして保持し、
+    // すべてを遅延対象にする。制限なしになるのは `undefined` だけ。
+    // `tools.core` では空の一覧も未設定として扱う。
     this.eagerTools =
       params.eagerTools === undefined
         ? undefined
@@ -3688,7 +4397,7 @@ export class Config {
     const parsedEnv = envTimeout !== undefined ? Number(envTimeout) : NaN;
     this.mcpToolIdleTimeoutMs =
       params.mcpToolIdleTimeoutMs ??
-      (Number.isFinite(parsedEnv) && parsedEnv >= 0 ? parsedEnv : 300000); // 5 minutes default
+      (Number.isFinite(parsedEnv) && parsedEnv >= 0 ? parsedEnv : 300000); // 5 minutes default（既定は5分。）
     this.sessionSubagents = params.sessionSubagents ?? [];
     this.sdkMode = params.sdkMode ?? false;
     this.userMemory = params.userMemory ?? '';
@@ -3736,6 +4445,10 @@ export class Config {
     this.modelCatalogRefreshEnabled = params.modelCatalogRefreshEnabled ?? true;
     // A Managed session reads in its Runtime worker, so this process could
     // neither elide a repeated read nor prove the read an edit requires.
+    //
+    // 日本語
+    // 管理セッションは Runtime ワーカーで読み取る。このプロセスでは、
+    // 重複する読み取りを省くことも、編集前に必要な読み取りを証明することもできない。
     this.fileReadCacheDisabled =
       params.sessionExecutionEngine === 'managed' ||
       (params.fileReadCacheDisabled ?? false);
@@ -3824,6 +4537,12 @@ export class Config {
     // undefined so the resolver falls through to the per-surface built-in
     // default; collapsing to false here would make "not set" indistinguishable
     // from "explicitly off" and block a later per-surface default flip.
+    //
+    // 日本語
+    // 意図的に `?? false` を使わず、三つの状態を区別する。
+    // 未設定は undefined のままにし、解決時に入口ごとの組み込み既定値へ進める。
+    // ここで false にまとめると、未設定と明示的なオフを区別できなくなり、
+    // 後で入口ごとの既定値を変更しても反映されなくなる。
     this.unifiedAgentLoopEnabled = params.unifiedAgentLoopEnabled;
     this.eventBusAgentLoopEnabled = params.eventBusAgentLoopEnabled;
     this.modelAvailabilityTracking = params.modelAvailabilityTracking ?? false;
@@ -3866,6 +4585,11 @@ export class Config {
     // Decided once: the Workflow tool builds its description and schema from
     // it at startup, and a lock that changed under them would leave the model
     // holding a contract the tool no longer honours.
+    //
+    // 日本語
+    // 一度だけ決める。Workflow ツールは起動時にこの値から説明とスキーマを組み立てる。
+    // 動作中にロック状態が変わると、ツールが従わなくなった仕様を
+    // モデルが引き続き期待してしまう。
     this.workflowNameOnly =
       params.workflowNameOnly === true ||
       process.env['QWEN_CODE_WORKFLOW_NAME_ONLY'] === '1';
@@ -3921,6 +4645,9 @@ export class Config {
     this.onPersistPermissionRuleCallback = params.onPersistPermissionRule;
 
     // (web search removed)
+    //
+    // 日本語
+    // Web 検索は削除済み。
     this.useRipgrep = params.useRipgrep ?? true;
     this.useBuiltinRipgrep = params.useBuiltinRipgrep ?? true;
     this.shouldUseNodePtyShell =
@@ -3940,6 +4667,10 @@ export class Config {
       DEFAULT_TRUNCATE_TOOL_OUTPUT_THRESHOLD;
     // Preserve whether the raw setting was provided: Shell uses its own
     // fallback when it is absent, so producers must not pass a defaulted value.
+    //
+    // 日本語
+    // 元の設定が明示されたかを保持する。未指定なら Shell が独自の値に戻すため、
+    // 値を渡す側で既定値を補ってはいけない。
     this.truncateToolOutputThresholdExplicit =
       params.truncateToolOutputThreshold != null;
     this.truncateToolOutputLines =
@@ -3953,6 +4684,15 @@ export class Config {
     // to a 1ms timeout. Unlike the vision bridge, 0 is valid here and disables
     // the timeout. Reject anything the timer can't take and fall back to the
     // built-in default.
+    //
+    // 日本語
+    // 設定読み込みでは settings.json の検証をしない。スキーマの検査は
+    // /config の書き込み時だけなので、ここが唯一の実際の検査になる。
+    // 値は `AbortSignal.timeout()` に渡され、0 から 2^31−1 までの整数が必要。
+    // 負数や小数では RangeError になるか、気付かないうちに
+    // 1ミリ秒のタイムアウトになる。画像ブリッジと異なり、0 は有効で、
+    // タイムアウトを無効にする。タイマーが受け付けない値は拒否し、
+    // 組み込みの既定値に戻す。
     this.shellDefaultTimeoutMs =
       params.shellDefaultTimeoutMs !== undefined &&
       Number.isInteger(params.shellDefaultTimeoutMs) &&
@@ -3963,6 +4703,11 @@ export class Config {
     // Same timer-safety gate as shellDefaultTimeoutMs: the value reaches
     // `setInterval`, which needs an integer in [0, 2^31-1]. 0 is valid and
     // disables heartbeats.
+    //
+    // 日本語
+    // shellDefaultTimeoutMs と同じタイマー用の検査を行う。値を渡す
+    // `setInterval` には、0 から 2^31−1 までの整数が必要。
+    // 0 は有効で、生存通知を無効にする。
     this.shellHeartbeatIntervalMs =
       params.shellHeartbeatIntervalMs !== undefined &&
       Number.isInteger(params.shellHeartbeatIntervalMs) &&
@@ -3988,6 +4733,19 @@ export class Config {
     // booted first, and every later session would hand its subprocesses another
     // session's directory. The env var is still set for the single-session CLI,
     // where it is the only consumer and there is nothing to collide with.
+    //
+    // 日本語
+    // 子プロセスがこのセッションのハーネス記録を見つけるために必要なプロジェクトディレクトリを公開する。
+    // 値はセッションを起動したときの作業ディレクトリから導出するため、
+    // 別の場所へ `cd` した子プロセスは `process.cwd()` から再計算できない。
+    // /review スキルが明示的に PR のワークツリーへ移動する場合などは、
+    // そうすると実在しないディレクトリを参照してしまう。
+    //
+    // プロセス全体の一つの値にはせず、セッションごとに登録する。
+    // デーモンモードの一つのプロセスには複数のセッションがあるため、
+    // 一つの値にすると最初に起動したセッションのものが残り、後のセッションが
+    // 子プロセスに別のセッションのディレクトリを渡してしまう。
+    // 単一セッション CLI では利用側が一つで衝突しないので、従来どおり環境変数を設定する。
     if (!projectDirEnvClaimed && process.env) {
       process.env['QWEN_CODE_PROJECT_DIR'] = this.storage.getProjectDir();
       projectDirEnvClaimed = true;
@@ -4020,6 +4778,12 @@ export class Config {
     // Prefer params.authType over generationConfig.authType because:
     // - params.authType preserves undefined (user hasn't selected yet)
     // - generationConfig.authType may have a default value from resolvers
+    //
+    // 日本語
+    // モデルを一元管理する ModelsConfig を作る。
+    // generationConfig.authType より params.authType を優先する。理由は以下のとおり。
+    // params.authType は、ユーザーがまだ選択していない場合の undefined を保持する。
+    // generationConfig.authType には、値の解決処理が既定値を設定していることがある。
     this.initialAuthType = params.authType ?? params.generationConfig?.authType;
     this.modelsConfig = new ModelsConfig({
       initialAuthType: this.initialAuthType,
@@ -4044,6 +4808,16 @@ export class Config {
     // never clobbers the live session's global value. Done here rather than
     // alongside the session ID because the value comes from the ModelsConfig
     // just constructed.
+    //
+    // 日本語
+    // シェルの子プロセス向けに有効なモデル ID を公開する。各 Config は
+    // 自身のセッションのモデルを公開する。上のプロジェクトディレクトリと同様に、
+    // publishModelEnv がセッションごとに登録するため、デーモンモードの子プロセスは
+    // 初回セッションではなく自分のモデルを読む。プロセス全体の値は
+    // QWEN_CODE_SESSION_ID と同じく最初の書き込みで確定するため、
+    // 一時的な Config が稼働中のセッションの値を上書きしない。
+    // セッション ID と同時ではなくここで公開するのは、
+    // 直前に構築した ModelsConfig から値を取得するため。
     if (!modelEnvClaimed && process.env) {
       modelEnvClaimed = true;
       this.ownsModelEnvSlot = true;
@@ -4059,6 +4833,13 @@ export class Config {
       // isTelemetrySdkInitialized() gates — same as the deferred TUI path.
       // Promise.resolve guards against auto-mocked initializeTelemetry
       // returning undefined in tests.
+      //
+      // 日本語
+      // 完了を待たずに開始する。SDK モジュールは非同期に読み込む（#4748）。
+      // 読み込み完了前に出るスパンやログは isTelemetrySdkInitialized() の判定で
+      // 破棄する。TUI で遅延初期化する経路と同じ扱い。
+      // テストの自動モックで initializeTelemetry が
+      // undefined を返す場合に備え、Promise.resolve で包む。
       void Promise.resolve(initializeTelemetry(this)).catch((error) => {
         this.debugLogger.error('Failed to initialize telemetry:', error);
       });
@@ -4080,6 +4861,22 @@ export class Config {
       // undici loads behind a dynamic import to keep it out of the eager
       // startup closure (issue #7264); initialize() awaits this promise so
       // the dispatcher is installed before any network activity.
+      //
+      // 日本語
+      // `NO_PROXY` を適用するため EnvHttpProxyAgent を使う。
+      // 単なる ProxyAgent では、`http://localhost:...` で接続する
+      // ローカル MCP サーバーも含め、全リクエストをプロキシ経由にする。
+      // プロキシから localhost へ到達できない場合が多く、
+      // 原因が分かりにくい `fetch failed` になる。EnvHttpProxyAgent は
+      // `NO_PROXY` にあるホスト（`localhost,127.0.0.1` など）へ直接接続し、
+      // LLM API やリモート MCP など、それ以外はプロキシ経由にする。
+      // `getProxy()` で解決する明示的な `--proxy` や `settings.proxy` は
+      // 環境変数 `http(s)_proxy` より優先する。`NO_PROXY` は引き続き環境から読む。
+      // ローカル MCP と企業のプロキシについては #3696 を参照。
+      //
+      // 起動時の即時読み込みの依存関係に含めないよう undici は動的にインポートする（#7264）。
+      // initialize() はこの Promise を待ち、
+      // ネットワーク通信が始まる前にディスパッチャーが登録されるようにする。
       this.proxyDispatcherReady = loadUndici()
         .then(({ EnvHttpProxyAgent, setGlobalDispatcher }) => {
           setGlobalDispatcher(
@@ -4091,12 +4888,21 @@ export class Config {
           // Paths that pin their own dispatcher off the global one (the MCP
           // streamable HTTP fetch) read the explicit proxy back from here
           // (#7195).
+          //
+          // 日本語
+          // MCP の Streamable HTTP fetch など、グローバルとは別のディスパッチャーを
+          // 固定する経路は、ここから明示的なプロキシ設定を読み取る。
           setResolvedProxyUrlForRuntimeFetch(proxyUrl);
         })
         .catch((error) => {
           // Redact before logging: the error can embed the proxy URL with
           // credentials. Rethrow so initialize() fails loudly, matching the
           // old synchronous constructor behavior.
+          //
+          // 日本語
+          // エラーに認証情報付きのプロキシ URL が含まれ得るため、ログを出す前に伏せる。
+          // 例外を投げ直して initialize() を明示的に失敗させる。
+          // 従来の同期コンストラクターと同じ挙動にするため。
           this.debugLogger.error(
             'Failed to install proxy dispatcher:',
             redactProxyError(error),
@@ -4105,6 +4911,10 @@ export class Config {
         });
       // Swallow an early rejection so it cannot become an unhandledRejection
       // before initialize() awaits (and surfaces) the stored promise.
+      //
+      // 日本語
+      // 初期の拒否は一度受け止め、保存済みの Promise を initialize() が
+      // 待ってエラーを報告するまで、未処理の拒否にならないようにする。
       this.proxyDispatcherReady.catch(() => {});
     }
     this.llmClient = new LlmClient(this);
@@ -4141,6 +4951,11 @@ export class Config {
     // Clamp: schema validation only runs on interactive edit paths, so a
     // negative value in settings.json would otherwise reach the agent runtime
     // and make every memory agent time out immediately.
+    //
+    // 日本語
+    // スキーマの検証は対話操作で編集した場合だけなので、値を範囲内に収める。
+    // そうしないと settings.json の負数がエージェントのランタイムまで届き、
+    // メモリエージェントがすべて即座にタイムアウトする。
     this.memoryAgentTimeoutMinutes =
       params.memoryAgentTimeoutMinutes !== undefined &&
       params.memoryAgentTimeoutMinutes >= 0
@@ -4158,6 +4973,12 @@ export class Config {
     // -1, 1.5 or "5" reaches this constructor. Fall back to the default
     // (unlimited) like the neighbouring numeric settings instead of refusing
     // to start; the CLI surfaces a settings warning for the ignored value.
+    //
+    // 日本語
+    // 読み込み時は settings.json を検証しないため、手で入力した
+    // -1、1.5、文字列の "5" などがコンストラクターに届く。
+    // 起動を拒否せず、近くの数値設定と同様に既定値（無制限）へ戻す。
+    // 無視した値については CLI が設定の警告を表示する。
     this.advisorMaxUses = isValidAdvisorMaxUses(params.advisorMaxUses)
       ? params.advisorMaxUses
       : 0;
@@ -4171,6 +4992,14 @@ export class Config {
     // schema still accepts via /config) would throw RangeError or silently
     // degrade to a 1ms timeout, killing every bridge turn. Reject anything the
     // timer can't take and fall back to the built-in default.
+    //
+    // 日本語
+    // 読み込み時は settings.json を検証しないので、ここが実際に値を確認する唯一の箇所。
+    // `AbortSignal.timeout()` に必要なのは
+    // 0 から 2^31−1 までの整数。数値型のスキーマを経由する /config では、
+    // 小数や範囲外の値を受け入れてしまい、RangeError になるか、
+    // 気付かないうちに1ミリ秒のタイムアウトになってブリッジの全ターンが失敗する。
+    // タイマーが受け付けない値は拒否し、組み込みの既定値に戻す。
     this.visionBridgeTimeoutMs = normalizeVisionBridgeTimeoutMs(
       params.visionBridgeTimeoutMs,
     );
@@ -4181,10 +5010,17 @@ export class Config {
     );
     // Store system, user and project hooks separately for proper source
     // attribution
+    //
+    // 日本語
+    // フックの由来を正しく示せるよう、システム、ユーザー、プロジェクトの
+    // フックを分けて保存する。
     this.systemHooks = params.systemHooks;
     this.userHooks = params.userHooks;
     this.projectHooks = params.projectHooks;
     // Legacy: merged hooks, read only if no per-scope hooks are provided
+    //
+    // 日本語
+    // 旧形式のマージ済みフック。スコープ別のフックが一つも渡されないときだけ読む。
     this.hooks = params.hooks;
     this.settingsWatcher = params.settingsWatcher;
     this.memoryManager = new MemoryManager();
@@ -4199,7 +5035,12 @@ export class Config {
    * that flight instead of throwing; a joining caller's options are ignored
    * — the first caller's options win. Later callers retain a failed flight's
    * original rejection.
+   *
+   * 日本語
+   * 一度だけ呼び出す。初回が完了した後の再呼び出しは例外になる。初回実行中にきた呼び出しは例外にせず、その実行を待つ。後から合流した呼び出しのオプションは無視し、最初のものを優先する。初回実行が失敗した場合、以降の呼び出しにも元の拒否を返す。
    * @param options Optional initialization options including sendSdkMcpMessage callback
+   *
+   * sendSdkMcpMessage コールバックなど、任意の初期化オプション。
    */
   async initialize(options?: ConfigInitializeOptions): Promise<void> {
     if (this.executionEnvironment) {
@@ -4212,6 +5053,9 @@ export class Config {
       };
     }
     // MCP servers run in the host process; a Managed session has none.
+    //
+    // 日本語
+    // MCP サーバーはホストプロセスで動く。管理セッション自身は持たない。
     if (this.sessionExecutionEngine === 'managed') {
       options = { ...options, skipMcpDiscovery: true };
     }
@@ -4223,9 +5067,19 @@ export class Config {
       // throw (the OpenTUI submit path, slash-command loading) proceeded on
       // a config whose chat had not started yet, and the first prompt died
       // with "Chat not initialized" (#11002).
+      //
+      // 日本語
+      // すでに実行中の初期化を待つ必要がある。従来の例外を無視する呼び出し側
+      // （OpenTUI の送信処理やスラッシュコマンドの読み込み）は、
+      // チャットがまだ始まっていない Config で先へ進んでいた。
+      // その結果、最初のプロンプトが "Chat not initialized" で失敗した（#11002）。
       if (!this.initializationSettled) {
         // A joining caller's options cannot be honored, so an already-aborted
         // signal must fail fast instead of blocking on the foreign flight.
+        //
+        // 日本語
+        // 合流した呼び出し元のオプションは適用できないので、中止済みのシグナルは
+        // 別の呼び出しの初期化を待たず、すぐに失敗させる。
         options?.signal?.throwIfAborted();
         this.debugLogger.debug(
           'Config.initialize() called while initialization is in flight; joining the existing run',
@@ -4256,6 +5110,9 @@ export class Config {
    * Calls are one-flight and a failed activation stays failed; callers must
    * discard the partially activated session instead of retrying individual
    * initialization steps.
+   *
+   * 日本語
+   * ホスト管理下の仮初期化のうち、作業ディレクトリに依存する部分を完了する。同時呼び出しは同じ実行を待ち、アクティブ化が一度失敗したら失敗のままにする。呼び出し元は初期化手順を個別に再試行せず、途中までアクティブ化したセッションを破棄する。
    */
   async activateProvisionalWorkspace(): Promise<void> {
     if (!this.provisionalWorkspace || this.provisionalWorkspaceActivated) {
@@ -4281,6 +5138,12 @@ export class Config {
     // registry can resolve policy-tool references. A violation throws
     // OmniPolicyConfigError and aborts startup — a mis-configured
     // transport guard must never degrade into sending over-limit media.
+    //
+    // 日本語
+    // ツールレジストリがポリシーツールへの参照を解決できる状態になったので、
+    // Omni の固定ポリシー設定を正規化する。規則違反は
+    // OmniPolicyConfigError を投げて起動を中止する。
+    // 転送の検査設定が不正なときに、上限を超えるメディアを送ってはいけない。
     if (this.isOmniEnabled()) {
       const { normalizeOmniProcessingConfig } = await import(
         '../omni/policy/config.js'
@@ -4303,6 +5166,13 @@ export class Config {
       // registration on `recall.mode`); an invalid memory configuration
       // (bad budgets, unknown recall mode) throws OmniMemoryConfigError
       // and aborts startup.
+      //
+      // 日本語
+      // `omni.memory` も同じ方針。一度正規化するが、繰り返しても結果は同じ。
+      // createToolRegistry が、検索ツールを登録するか `recall.mode` で判断する際に
+      // すでに正規化している。不正なメモリ設定（予算の値が不正、
+      // または未知の検索モードなど）は OmniMemoryConfigError を投げ、
+      // 起動を中止する。
       await this.ensureOmniMemoryConfig();
     }
   }
@@ -4339,6 +5209,9 @@ export class Config {
       );
       await this.bindSessionExecutionEngine();
       // Overlap ACP's binary health check with resource I/O in this request.
+      //
+      // 日本語
+      // このリクエストで行う ACP バイナリーの健全性確認を、リソースの入出力と並行して行う。
       if (
         this.getExperimentalZedIntegration() &&
         this.getUseRipgrep() &&
@@ -4407,6 +5280,9 @@ export class Config {
    * Runs after the writer can take records and before any initialization side
    * effect. A restore is checked against the owner read from its own snapshot;
    * without chat recording there is no durable session to own.
+   *
+   * 日本語
+   * 書き込み側がレコードを受け付けられるようになった後、初期化の副作用が起きる前に実行する。復元時は、そのセッション自身のスナップショットから読んだ所有者と照合する。チャットの記録がなければ、所有を確定できる永続セッションは存在しない。
    */
   private async bindSessionExecutionEngine(): Promise<void> {
     const engine = this.sessionExecutionEngine;
@@ -4420,6 +5296,9 @@ export class Config {
       return;
     }
     // A Managed Session log records its owner itself, before its header.
+    //
+    // 日本語
+    // 管理セッションログでは、ヘッダーより前にログ自身が所有者を記録する。
     if (this.managedSession) return;
     await this.chatRecordingService?.recordExecutionEngine(engine);
   }
@@ -4437,6 +5316,11 @@ export class Config {
     // Omni multimodal support declares ffmpeg/ffprobe as hard runtime
     // prerequisites: fail fast at startup with an actionable message
     // instead of erroring midway through the first video interaction.
+    //
+    // 日本語
+    // Omni のマルチモーダル対応では、ffmpeg と ffprobe を実行時の必須要件とする。
+    // 最初の動画操作の途中で失敗するのを避けるため、起動時点で
+    // 対処方法の分かるメッセージを出して処理を止める。
     if (this.isOmniEnabled()) {
       const { normalizeDedicatedOmniUploadConfig } = await import(
         '../omni/upload-config.js'
@@ -4460,6 +5344,11 @@ export class Config {
     // A managed provisional Config is still rooted at the shared ownership
     // directory here. Its first cwd-sensitive service is created only after
     // the daemon binds the exact private child.
+    //
+    // 日本語
+    // 管理モードで仮に構築した Config は、この時点ではまだ共有の所有ディレクトリをルートとする。
+    // 作業ディレクトリに依存する最初のサービスは、デーモンが
+    // 対象の非公開な子ディレクトリを割り当てた後に作る。
     if (!this.provisionalWorkspace) {
       this.getFileService();
     }
@@ -4494,6 +5383,9 @@ export class Config {
     this.debugLogger.debug('Extension manager initialized');
 
     // Bare mode and read-only replay helpers skip all hook loading and execution.
+    //
+    // 日本語
+    // ベアモードと読み取り専用の履歴再生では、フックの読み込みと実行をすべて省く。
     recordStartupEvent('config_initialize_hooks_start');
     if (
       !this.shellExecutionSandbox &&
@@ -4507,9 +5399,15 @@ export class Config {
       this.debugLogger.debug('Hook system initialized');
 
       // Initialize MessageBus for hook execution
+      //
+      // 日本語
+      // フック実行用の MessageBus を初期化する。
       this.messageBus = new MessageBus();
 
       // Subscribe to HOOK_EXECUTION_REQUEST to execute hooks
+      //
+      // 日本語
+      // HOOK_EXECUTION_REQUEST を購読してフックを実行する。
       this.messageBus.subscribe<HookExecutionRequest>(
         MessageBusType.HOOK_EXECUTION_REQUEST,
         async (request: HookExecutionRequest) => {
@@ -4526,6 +5424,9 @@ export class Config {
             }
 
             // Check if request was aborted
+            //
+            // 日本語
+            // リクエストが中止されたか確認する。
             if (request.signal?.aborted) {
               this.messageBus?.publish({
                 type: MessageBusType.HOOK_EXECUTION_RESPONSE,
@@ -4543,6 +5444,9 @@ export class Config {
             );
             await runWithHookExecutionOwner(request.owner, async () => {
               // Execute the appropriate hook based on eventName
+              //
+              // 日本語
+              // eventName に対応するフックを実行する。
               let result;
               let stopHookCount: number | undefined;
               const input = request.input || {};
@@ -4591,6 +5495,9 @@ export class Config {
                 }
                 case 'Stop': {
                   // Extract context usage data from input with runtime validation
+                  //
+                  // 日本語
+                  // 実行時に検証しながら、入力からコンテキストの使用状況を抽出する。
                   const contextUsageData = buildContextUsage(
                     input['context_limit'] as number | undefined,
                     (input['input_tokens'] as number | undefined) ?? 0,
@@ -4785,6 +5692,17 @@ export class Config {
                 // always replies with no output and awaits only so the hooks run.
                 // Stop and MessageDisplay instead wrap theirs with
                 // createHookOutput.
+                //
+                // 日本語
+                // この三つは集約結果を返し、バスはその最終出力をそのまま返信する。
+                // TodoCreated と TodoCompleted では、その出力を直接の呼び出し元が読む。
+                // todoWrite は `finalOutput.decision` を確認する。
+                // StopFailure は結果を待たない。集約側が `finalOutput` を常に undefined にし、
+                // 直接の呼び出し元はいずれも結果を参照しないため、
+                // この分岐は出力を返さず、
+                // フックの実行を完了させるためにだけ待機する。
+                // Stop と MessageDisplay は最終出力を
+                // createHookOutput で包む。
                 case 'StopFailure':
                   result = (
                     await hookSystem.fireStopFailureEvent(
@@ -4827,12 +5745,18 @@ export class Config {
               }
 
               // Send response
+              //
+              // 日本語
+              // 応答を送る。
               this.messageBus?.publish({
                 type: MessageBusType.HOOK_EXECUTION_RESPONSE,
                 correlationId: request.correlationId,
                 success: true,
                 output: result,
                 // Include stop hook count for Stop events
+                //
+                // 日本語
+                // Stop イベントには停止フックの回数を含める。
                 stopHookCount,
               } as HookExecutionResponse);
             });
@@ -4850,6 +5774,10 @@ export class Config {
 
       // Announce only now that the HOOK_EXECUTION_REQUEST subscription is in
       // place: an observer that receives a bus must be able to run hooks on it.
+      //
+      // 日本語
+      // HOOK_EXECUTION_REQUEST の購読を設定した後で初めてバスを公開する。
+      // バスを受け取った監視側は、その時点でフックを実行できる必要がある。
       this.announceMessageBus(this.messageBus);
       this.debugLogger.debug('MessageBus initialized with hook subscription');
     } else {
@@ -4949,6 +5877,9 @@ export class Config {
     this.debugLogger.debug('Permission manager initialized');
 
     // Load session subagents if they were provided before initialization
+    //
+    // 日本語
+    // 初期化前にセッションのサブエージェントが渡されていたら読み込む。
     if (this.sessionSubagents.length > 0) {
       this.subagentManager.loadSessionSubagents(this.sessionSubagents);
     }
@@ -4980,12 +5911,27 @@ export class Config {
     // server response time. Users can opt back into the legacy synchronous
     // behavior with `QWEN_CODE_LEGACY_MCP_BLOCKING=1` — kept ≥ 1 release as
     // an escape hatch.
+    //
+    // 日本語
+    // MCP を段階的に利用可能にする。ツールレジストリの同期構築中は
+    // MCP の検出を省き、レジストリが完成した後に
+    // バックグラウンドで開始する。これにより `Config.initialize()` と
+    // CLI の `input_enabled` チェックポイントは
+    // MCP サーバーの応答を待たずに完了できる。ユーザーは
+    // `QWEN_CODE_LEGACY_MCP_BLOCKING=1` で従来の同期方式に戻せる。
+    // 復旧手段として、少なくとも1リリースは保持する。
     const legacyBlockingMcp =
       process.env['QWEN_CODE_LEGACY_MCP_BLOCKING'] === '1';
     // Also force the inline-discovery skip when the caller opts
     // out of MCP entirely (ACP bootstrap path) — otherwise the legacy
     // blocking mode would still spawn MCP servers via the tool-registry
     // construction path.
+    //
+    // 日本語
+    // 呼び出し元が MCP 全体を無効にした場合（ACP の初期化経路）は、
+    // レジストリ構築中の検出も必ず省く。そうしないと、従来の同期モードでは
+    // ツールレジストリの構築経路で
+    // 引き続き MCP サーバーを起動してしまう。
     const skipInlineMcpDiscovery =
       this.getBareMode() ||
       this.isSafeMode() ||
@@ -5020,6 +5966,9 @@ export class Config {
     }
 
     // Detect and capture runtime model snapshot (from CLI/ENV/credentials)
+    //
+    // 日本語
+    // CLI、環境変数、認証情報から実行時のモデルを検出し、スナップショットを取得する。
     this.modelsConfig.detectAndCaptureRuntimeModel();
 
     // Warm all lazy tool factories so telemetry can access tool metadata synchronously.
@@ -5027,6 +5976,13 @@ export class Config {
     // read-only replay Configs pass `lenientToolWarmup` so a tool that cannot be
     // constructed under their deliberately-skipped subsystems (e.g. SkillTool without
     // a SkillManager) is logged and skipped instead of aborting initialize().
+    //
+    // 日本語
+    // テレメトリーがツールのメタデータに同期的にアクセスできるよう、遅延ツールをすべて事前初期化する。
+    // 既定では厳格に実行し、壊れた組み込みツールは起動時にすぐ検出する。
+    // 読み取り専用の履歴再生用 Config は `lenientToolWarmup` を渡す。
+    // SkillManager を省いた状態の SkillTool など、意図的に省いたサブシステムのため作れないツールは、
+    // initialize() を中止せず、ログに記録して飛ばす。
     if (!this.provisionalWorkspace) {
       recordStartupEvent('config_initialize_tool_warmup_start');
       await this.toolRegistry.warmAll({
@@ -5064,6 +6020,31 @@ export class Config {
     // the bare-mode half of this gate was never updated alongside safe
     // mode's). Checking `getMcpServers()` (not `topTierMcpServers` directly)
     // also respects the `allowedMcpServers` filter already applied there.
+    //
+    // 日本語
+    // MCP の検出は完了を待たずに始める。各サーバーの準備ができ次第、
+    // ツールをレジストリに加える。CLI の AppContainer は
+    // `setTools()` の連続呼び出しを約16ミリ秒（1フレーム）にまとめるため、
+    // モデルは各サーバーの準備直後に新しいツールを認識する。
+    // `AppContainer.tsx` の `mcp-client-update` 購読処理を参照。
+    //
+    // `!options?.skipMcpDiscovery` も実行条件にする。
+    // ACP の初期化経路では `skipMcpDiscovery: true` を渡し、
+    // 初期化用 Config がプールのないマネージャーで検出しないようにする。
+    //
+    // セーフモードやベアモードでは、検出対象がない場合は引き続き省く。
+    // 通常は高優先度のサーバーが指定されないため、このケースになる。この処理は
+    // セーフモードの `getMcpServers()` の修正（PR #7827）より古く、
+    // 両モードで `getMcpServers()` が常に `{}` を返していた時期に書かれた。
+    // 当時は無条件に省いても何も起こらなかった。現在は
+    // 呼び出し元が指定した高優先度サーバーがセーフモードとベアモードの両方で残るため、
+    // どちらかで無条件に省くと、サーバーを設定したのに使えない状態になる。
+    // `getMcpServers()` には設定済みと出るが、
+    // 接続もツールの登録も行われない。実際に `qwen --bare --mcp-config` と
+    // 高優先度のサーバーで再現すると、セーフモードを直した際に
+    // ベアモード側の判定を更新していなかったことが分かった。
+    // `topTierMcpServers` を直接見ず、`getMcpServers()` を使うと、
+    // そこで適用済みの `allowedMcpServers` の絞り込みも尊重できる。
     const hasMcpServers = Object.keys(this.getMcpServers() ?? {}).length > 0;
     if (
       !this.shellExecutionSandbox &&
@@ -5098,6 +6079,25 @@ export class Config {
     // directly would cause launches from a monorepo subdirectory to
     // scan `<subdir>/.qwen/worktrees/` — which never exists — and the
     // sweep would silently be a no-op forever.
+    //
+    // 日本語
+    // 後片付けが動く前に終了した過去の `agent` 実行が残した、一時ワークツリーを
+    // 完了を待たずに整理する。Ctrl-C、プロセスのクラッシュ、突然の終了などが対象。
+    // 対象とする名前は `agent-<7hex>` だけで、
+    // 作成から30日未満のものは飛ばし、worktreeHasWork の判定を通してから削除する。
+    // 追跡済み、未追跡、無視対象の内容があればワークツリーを残す。ただし、
+    // 破棄可能なビルド出力、チェックアウト外を指すシンボリックリンク、
+    // セッションマーカーは除く。確認に失敗した場合もそのワークツリーを残す。
+    // そのため起動のたびに動かしても、チェックアウト内のユーザーの作業を消さない。
+    // 最初のモデルターンを遅らせてはいけない整理処理なので、
+    // 完了を待たない。
+    //
+    // リポジトリの最上位から整理を始め、ワークツリーを作る
+    // `enter_worktree` と `agent isolation:'worktree'` が
+    // 書き込むのと同じディレクトリを走査する。`this.targetDir` を直接使うと、
+    // モノレポのサブディレクトリから起動した場合に、存在しない
+    // `<subdir>/.qwen/worktrees/` を走査するため、
+    // 整理処理が通知なしで一度も動かなくなる。
     if (
       !this.shellExecutionSandbox &&
       !this.getBareMode() &&
@@ -5112,6 +6112,14 @@ export class Config {
           // subdir, not the repo root) always early-returned and the
           // sweep was permanently a no-op. Fast-bail still happens, just
           // against the *correct* directory.
+          //
+          // 日本語
+          // 先にリポジトリの最上位を解決する。以前はその前に
+          // `fs.access(<targetDir>/.qwen/worktrees)` で対象がないと打ち切っていた。
+          // モノレポのサブディレクトリからの起動では `targetDir` がリポジトリルートでなく
+          // サブディレクトリなので、常に早期リターンになり、
+          // 整理処理がまったく動かなかった。すぐ打ち切る仕組みは残し、
+          // 正しいディレクトリを調べてから行う。
           const root = findGitRoot(this.targetDir) ?? this.targetDir;
           const worktreeRoot = this.getWorktreeRoot();
           const worktreesDir = resolveWorktreeRootPath(root, worktreeRoot);
@@ -5123,6 +6131,13 @@ export class Config {
             // operators can opt in via `--debug` when they actually
             // want to confirm the sweep is wired up — `info` would
             // be log noise.
+            //
+            // 日本語
+            // ワークツリーのディレクトリがないために省略するのは、
+            // ほとんどの利用者で、CLI 起動時の正常な経路である。
+            // 整理処理が有効かを確認したい運用者が `--debug` で見られるように
+            // `debug` にする。`info` で出すと通常のログが
+            // 不要な行で埋まる。
             this.debugLogger.debug(
               `Stale worktree sweep skipped: ${worktreesDir} does not exist`,
             );
@@ -5138,6 +6153,14 @@ export class Config {
             // reconstructable at `debug` and is otherwise noise:
             // every CLI start that has any worktree dir would emit
             // it, drowning the actually-actionable message.
+            //
+            // 日本語
+            // `info` にするのは実際に何かを削除した場合だけ。
+            // 漏れを調べる運用者がログから検索する目印になる。
+            // 実行したものの対象がなかった経路は `debug` で確認できる。
+            // 通常のログに出すと、ワークツリーディレクトリが存在するだけで、
+            // CLI の起動のたびに通知され、
+            // 実際に対処が必要なメッセージが埋もれてしまう。
             this.debugLogger.info(
               `Stale worktree sweep removed ${removed} ephemeral worktree(s) under ${root}`,
             );
@@ -5151,6 +6174,12 @@ export class Config {
           // permission failure / disk full / repo-corruption case
           // should leave a visible breadcrumb instead of being
           // invisible at the default log level.
+          //
+          // 日本語
+          // 同じ理由で、整理処理のエラーは `warn` にする。
+          // 権限不足、ディスク容量不足、リポジトリの破損などは、
+          // 既定のログレベルでも見えないままにならず、
+          // 調査できる記録が残るようにする。
           this.debugLogger.warn(
             `Stale worktree sweep failed (non-fatal): ${error}`,
           );
@@ -5165,12 +6194,18 @@ export class Config {
    * writer. Without a header, the log is created: the authority writes the
    * owner record and then the header, which also completes a create that
    * stopped after its owner record.
+   *
+   * 日本語
+   * レコーダーが使おうとしている書き込み側で、このセッションの管理セッションログを開く。権限を管理する側がそのリースを引き継ぐため、セッションの書き込み側は一つに保たれる。ヘッダーがなければログを作成する。所有者レコードに続けてヘッダーを書き、所有者レコードを書いた後で中断した作成処理も完了させる。
    */
   private async openManagedSessionLog(
     lease: SessionWriterLease,
   ): Promise<ManagedSession> {
     const transcriptPath = this.getTranscriptPath();
     // Keyed the way the reader keys the log it projects.
+    //
+    // 日本語
+    // ログの投影を作る読み取り側と同じ方法でキーを決める。
     const sessionKey = localManagedSessionKey(
       this.storage.getProjectRoot(),
       this.sessionId,
@@ -5189,6 +6224,9 @@ export class Config {
         transcriptPath,
         sessionKey,
         // The recorder stamps the same directory on every record it writes.
+        //
+        // 日本語
+        // レコーダーは、書くすべてのレコードに同じディレクトリを記録する。
         cwd: this.getProjectRoot(),
         version: this.getCliVersion() || 'unknown',
         workerId: this.sessionId,
@@ -5204,6 +6242,11 @@ export class Config {
       // A crash left records after the last commit marker. They were never
       // committed; this writer holds the lease, so it moves them to the
       // diagnostic file beside the log and opens the log at its last commit.
+      //
+      // 日本語
+      // クラッシュにより最後のコミットマーカーより後にレコードが残った。
+      // それらは確定していない。書き込み側はリースを持つので、
+      // レコードをログの隣の診断用ファイルに移し、最後に確定した位置でログを開く。
       await LocalManagedSessionAuthority.recoverUncommittedTail({
         lease,
         sessionKey,
@@ -5216,6 +6259,9 @@ export class Config {
    * Whether the transcript holds records and its head shows no Managed
    * evidence, which makes it a Legacy session's. A missing or empty
    * transcript is a new session, and an unreadable head tells nothing.
+   *
+   * 日本語
+   * トランスクリプトにレコードがあり、先頭に管理モードの証拠がなければ従来のセッションに属する。トランスクリプトがないか空なら新規セッションであり、先頭を読めない場合は判定できない。
    */
   private isLegacyTranscript(): boolean {
     const transcriptPath = this.getTranscriptPath();
@@ -5239,6 +6285,13 @@ export class Config {
    *   exits, since nothing tells what it holds or where to seal it. The lease
    *   may have reclaimed a crashed Managed writer's lock, which releasing
    *   would drop.
+   *
+   * 日本語
+   * アクティブ化に失敗した管理セッションの書き込み側を終了する。
+   * - 開いたログは、ログを管理する側が持つ位置で封印する。
+   * - 封印済みロックを置き換えたリースは、その封印を元に戻す。
+   * - トランスクリプトが存在しない、空である、または先頭に管理モードの証拠がなければ、守る内容がないのでロックを解放する。
+   * - それ以外はログから読んだ確定位置で封印する。先頭やログを読み取れなければ、内容も封印位置も分からないため、プロセス終了までロックを保持する。クラッシュした管理セッションの書き込み側から回収したロックの場合、解放するとそのロックを失う。
    */
   private async finishManagedWriter(
     lease: SessionWriterLease,
@@ -5250,6 +6303,10 @@ export class Config {
       } catch {
         // The seal is the at-rest barrier; an activation that reads as
         // abandoned is the lesser loss.
+        //
+        // 日本語
+        // 封印は停止中の状態を守る境界である。アクティブ化が
+        // 放棄されたと読み取られても、境界を失うより影響は小さい。
       }
       await lease.sealForHandoff(managedCommitProof(opened));
       return;
@@ -5259,6 +6316,11 @@ export class Config {
       // The open checks the log against this seal before it writes anything.
       // Sealing at the position read from the log instead would accept a log
       // that changed behind the seal on the next attempt.
+      //
+      // 日本語
+      // ログを開くとき、何かを書き込む前にこの封印と照合する。
+      // 代わりにログから読み出した位置で封印すると、
+      // 封印後に変更されたログを次の試行で受理してしまう。
       await lease.sealForHandoff(takenOver);
       return;
     }
@@ -5293,6 +6355,9 @@ export class Config {
   /**
    * Publishes the two resources a new Managed Session header references. They
    * carry configuration identity only, never credentials.
+   *
+   * 日本語
+   * 新しい管理セッションのヘッダーが参照する二つのリソースを公開する。含めるのは設定の識別情報だけで、認証情報は含めない。
    */
   private async publishManagedSessionRoot(
     resources: LocalManagedSessionResourceStore,
@@ -5334,6 +6399,10 @@ export class Config {
     ) {
       // A Managed session is its Managed Session log, which the recorder
       // writes under the session writer lease.
+      //
+      // 日本語
+      // 管理セッションの実体は管理セッションログであり、
+      // レコーダーはセッションの書き込みリース下でログへ書く。
       throw new SessionExecutionEngineError(
         this.sessionId,
         'managed execution requires chat recording and a writer lease',
@@ -5346,6 +6415,11 @@ export class Config {
       // Refused before the lease is taken: a certified takeover would retire
       // a Legacy session's seal, and the owner check after it could refuse
       // the restore only once that seal was gone.
+      //
+      // 日本語
+      // リースを取得する前に拒否する。確認済みの引き継ぎは
+      // 従来のセッションの封印を解除する。その後の所有者チェックでは、
+      // 封印がなくなってからしか復元を拒否できない。
       throw new SessionExecutionEngineError(
         this.sessionId,
         'belongs to legacy, cannot execute with managed',
@@ -5374,6 +6448,14 @@ export class Config {
         // is reopened only by a certified takeover that checks the log
         // against the seal. Writers that take no lease, such as the TUI and
         // the headless CLI, are refused by the log's own header instead.
+        //
+        // 日本語
+        // 管理セッションの書き込み側はログ形式をロックに明記する。
+        // 管理形式のスキーマを知らない実行ファイルが書き込みリースを取得しようとすると、
+        // ログに書く前にロックを拒否する。封印済みの管理ロックを再度開けるのは、
+        // ログを封印と照合する、確認済みの引き継ぎに限る。
+        // TUI やヘッドレス CLI のようにリースを取得せず書こうとする処理は、
+        // ログ自身のヘッダーで拒否する。
         takeoverPolicy: managed
           ? 'certified'
           : this.sessionWriterTakeoverPolicy,
@@ -5415,6 +6497,9 @@ export class Config {
         projection = await this.sessionRestoreProjectionSource();
         if (managed) {
           // Checked before the log is opened, which writes to it.
+          //
+          // 日本語
+          // ログを開くと書き込みが発生するので、その前に検証する。
           assertSessionExecutionEngine(
             projection?.executionEngine,
             this.sessionId,
@@ -5445,6 +6530,10 @@ export class Config {
       ) {
         // A Managed log restores from its projection; the Legacy loader would
         // read its wrapper records as a conversation.
+        //
+        // 日本語
+        // 管理ログは投影から復元する。従来のローダーでは
+        // ラッパーのレコードまで会話として読んでしまう。
         throw new SessionExecutionEngineError(
           this.sessionId,
           'managed restore requires a restore projection',
@@ -5468,6 +6557,10 @@ export class Config {
       if (managed) {
         // Opened, and the recorder bound to it, before the recorder accepts a
         // record: a record appended directly would be a raw line in the log.
+        //
+        // 日本語
+        // レコーダーがレコードを受け取る前に、ログを開いて関連付ける。
+        // 直接追記すると、ログに加工されていない一行が入ってしまう。
         this.managedSession = await this.openManagedSessionLog(lease);
         if (this.sessionWriterShutdownRequested) {
           throw new SessionWriterShutdownError();
@@ -5475,11 +6568,20 @@ export class Config {
         // A committed receipt outlives its crash: settle what it proves
         // before the gate reads, so a settled-but-unsettled crash window does
         // not block on a call whose outcome the log already carries.
+        //
+        // 日本語
+        // 確定済みの受領記録はクラッシュ後も残る。実行可否の判定が読む前に、
+        // その記録で確認できる結果を確定させる。結果をログに記録した後、状態を
+        // 確定させる前にクラッシュしても、その呼び出しがセッションを止めないようにする。
         const sequenceBeforeRepair =
           this.managedSession.authority.committedSequence;
         await this.getManagedRuntimeOutcomes()?.recoverCommittedReceipts();
         // The repair writes records the projection read above lacks: give
         // this open the history the log now holds.
+        //
+        // 日本語
+        // 修復処理は上で読んだ投影にないレコードを書き込む。
+        // この起動処理には、現在のログにある履歴を渡す。
         if (
           this.sessionRestoreProjectionSource &&
           this.managedSession.authority.committedSequence !==
@@ -5492,6 +6594,12 @@ export class Config {
         // settled block the session again, as the in-memory block already
         // does for the live process. The outcome cannot be learned from a
         // past worker generation, and nothing replays it.
+        //
+        // 日本語
+        // 再度開いたログ自身が状態を示す。結果が確定していない Runtime への処理依頼は、
+        // 稼働中のプロセスでメモリ上の判定が止めるのと同様に、
+        // セッションを再びブロックする。以前の世代のワーカーから結果を知る手段はなく、
+        // 再実行する処理もない。
         const unresolved = await unresolvedRuntimeWorkReason(
           this.managedSession.authority,
         );
@@ -5527,6 +6635,12 @@ export class Config {
       // held back can finally run — against `authoritative`, which is
       // fresher than what the constructor had. Not awaited: activation
       // latency is unchanged, and `getGoalRuntimeReady()` is what waits.
+      //
+      // 日本語
+      // レコーダーが書き込みを受け付けるようになったので、
+      // コンストラクターが保留した復元を、コンストラクター時点より新しい
+      // `authoritative` を使って実行できる。ここでは完了を待たないため、
+      // アクティブ化の時間は変わらない。完了を待つのは `getGoalRuntimeReady()`。
       this.startPendingGoalRestore();
     } catch (error) {
       let failure: unknown = error;
@@ -5537,6 +6651,10 @@ export class Config {
       if (managed && ownedLease) {
         // Registered as this lease's release, so the cleanup below and any
         // close waits for it instead of releasing the lease itself.
+        //
+        // 日本語
+        // このリースの解放処理として登録する。以下の後片付けや
+        // 終了処理は、自らリースを解放せず、この処理を待つ。
         const finishing = this.finishManagedWriter(
           ownedLease,
           abandonedManagedSession,
@@ -5551,6 +6669,10 @@ export class Config {
         !(failure instanceof SessionWriterError) &&
         // A Managed log's own errors say what is wrong with the log; they are
         // not the writer contention this reports.
+        //
+        // 日本語
+        // 管理ログ自身のエラーはログに何が起きたかを伝える。
+        // ここで報告する書き込みの競合とは別である。
         !(failure instanceof ManagedSessionRecordError) &&
         failure &&
         typeof failure === 'object' &&
@@ -5605,6 +6727,11 @@ export class Config {
       // The writer never became available, so the deferred restore can never
       // run. Fail it with the activation error instead of leaving every
       // `getGoalRuntimeReady()` caller pending forever.
+      //
+      // 日本語
+      // 書き込み側が使えるようにならなかったため、保留した復元も実行できない。
+      // すべての `getGoalRuntimeReady()` 呼び出しが待ち続けないよう、
+      // アクティブ化のエラーで失敗させる。
       this.settlePendingGoalRestore(failure);
       throw failure;
     }
@@ -5615,6 +6742,9 @@ export class Config {
    * code paths can await it before invoking the model (see
    * {@link waitForMcpReady}). Undefined when MCP discovery was skipped
    * entirely (bare mode, legacy blocking mode, or no MCP servers).
+   *
+   * 日本語
+   * 実行中のバックグラウンド MCP 検出の Promise。非対話の実行経路がモデルを呼び出す前に完了を待てるように保持する。{@link waitForMcpReady} を参照。ベアモード、従来の同期モード、サーバー未設定などで MCP の検出自体を省いた場合は undefined。
    */
   private mcpDiscoveryPromise?: Promise<void>;
 
@@ -5628,6 +6758,10 @@ export class Config {
    * Defensive against partially-stubbed `ToolRegistry` in some tests, where
    * the manager getter is unavailable — we'd rather log-and-skip than crash
    * the init path in tests that don't exercise MCP at all.
+   *
+   * 日本語
+   * {@link initialize} の同期部分が戻った後で、MCP サーバーの検出をバックグラウンドで始める。エラーはログに記録し、例外は投げない。壊れた MCP サーバーで CLI 全体を止めないためであり、サーバーごとの接続や検出の失敗は、UI が購読する `mcp-client-update` のイベントで報告済み。
+   * マネージャーのゲッターを持たない不完全な `ToolRegistry` のモックにも対応する。MCP を使わないテストでは、初期化を失敗させず、ログに記録して飛ばす。
    */
   private startMcpDiscoveryInBackground(): void {
     // `getMcpClientManager` is a public method on `ToolRegistry`. The
@@ -5643,6 +6777,21 @@ export class Config {
     // a future rename of `getMcpClientManager` on `ToolRegistry` still
     // surfaces here as a type error rather than silently falling
     // through to the `if (!manager) return` branch.
+    //
+    // 日本語
+    // `getMcpClientManager` は `ToolRegistry` の公開メソッド。
+    // 下の型キャストは本番の型を守るためのものではない。
+    // `createMockToolRegistry` を使うケースなど、一部のテストで
+    // `ToolRegistry` をメソッドのない単純なオブジェクトに置き換えるためにある。
+    // オプショナルチェーンでメソッドを呼び出すと、
+    // モックにメソッドがなくても `undefined` に解決される。
+    // MCP を使わないテストの `initialize()` が異常終了しない。
+    //
+    // 内部の型は `ReturnType<ToolRegistry['getMcpClientManager']>` を使う。
+    // `{ discoverAllMcpToolsIncremental: ... }` を手書きで再現すると、
+    // 将来 `ToolRegistry` の `getMcpClientManager` が改名された場合に検出できない。
+    // 実際の型から求めれば、単に `if (!manager) return` に流れる前に
+    // ここで型エラーになる。
     const manager = (
       this.toolRegistry as ToolRegistry & {
         getMcpClientManager?: () => ReturnType<
@@ -5670,6 +6819,19 @@ export class Config {
         // snapshot taken inside `llmClient.initialize()` → `startChat()`,
         // and `runNonInteractive` / stream-json / ACP would silently lose
         // progressive MCP tools — a regression vs the legacy synchronous path.
+        //
+        // 日本語
+        // バックグラウンドの検出が終わったら、新たに登録された MCP ツールを
+        // 有効な LlmChat に渡す。これで次のモデルリクエストでは、
+        // 更新後の宣言と追加ツールの通知差分の両方が見える。
+        // 対話モードでは、AppContainer の一括反映処理も setTools() を呼ぶ。
+        // ここで最後にも呼んで問題はない。
+        // AppContainer のない非対話実行で `chat.tools` を更新する経路は
+        // ここしかない。
+        // この処理がなければ、`chat.tools` は `llmClient.initialize()` の
+        // `startChat()` が取得した、組み込みツールだけの状態に固定される。
+        // `runNonInteractive`、stream-json、ACP では段階的に検出する MCP ツールが
+        // 通知なしで使えなくなり、従来の同期経路からの回帰になる。
         try {
           await this.llmClient?.setTools();
         } catch (err) {
@@ -5701,6 +6863,11 @@ export class Config {
    * - `QWEN_CODE_LEGACY_MCP_BLOCKING=1` is set (MCP already discovered
    *   synchronously inside {@link initialize}), or
    * - no MCP servers are configured.
+   *
+   * 日本語
+   * バックグラウンドの MCP 検出が完了したときに解決する。すべてのサーバーが準備完了、失敗、タイムアウトのいずれかになった時点が対象。`runNonInteractive`、stream-json、ACP などの非対話経路ではモデルを呼ぶ前に必ず待ち、最初のリクエストから従来の同期経路と同じツールを利用できるようにする。
+   * 対話経路では呼び出さない。`AppContainer` の `mcp-client-update` 購読側が、UI を止めずに順次 `setTools()` を呼ぶ。
+   * ベアモードで検出を始めない場合、`QWEN_CODE_LEGACY_MCP_BLOCKING=1` により {@link initialize} 内で検出済みの場合、または MCP サーバーが未設定の場合は、すぐに解決する。
    */
   async waitForMcpReady(): Promise<void> {
     if (this.mcpDiscoveryPromise) {
@@ -5728,6 +6895,11 @@ export class Config {
    * Returns an empty array when MCP discovery was skipped (bare mode /
    * legacy blocking / no servers configured) or when every configured
    * server settled successfully.
+   *
+   * 日本語
+   * 設定済みで無効化されていない MCP サーバーのうち、検出後に CONNECTED にならなかったものの名前を返す。非対話の入口が {@link waitForMcpReady} の完了後に呼び、失敗したサーバーをまとめて一度だけ利用者へ警告できるようにする。
+   * 従来の同期経路では、メインスレッドで `config.initialize()` を実行し、サーバーごとの失敗が標準エラー出力に表示された。PR-A の段階的な検出では、`McpClientManager.discoverAllMcpToolsIncremental` が各サーバーのエラーを捕捉し、プロファイラーのイベントと `mcp-client-update` の通知に送る。組み込みの標準エラー出力だけを使う非対話実行では、どちらも見えない。この関数は同期の待ち時間を戻さず、その通知の不足を補う。
+   * ベアモード、従来の同期モード、サーバー未設定で見つける処理を省いた場合や、設定済みのサーバーがすべて成功した場合は空配列を返す。
    */
   getFailedMcpServerNames(): string[] {
     const servers = this.getMcpServers();
@@ -5755,6 +6927,9 @@ export class Config {
   ): Promise<void> {
     if (this.executionEnvironment) return;
     // Safe mode: skip all context file loading (QWEN.md, AGENTS.md, rules)
+    //
+    // 日本語
+    // セーフモードでは QWEN.md、AGENTS.md、ルールなどのコンテキストファイルを読み込まない。
     if (this.isSafeMode()) {
       this.setUserMemory('');
       this.autoMemoryPrompt = '';
@@ -5799,16 +6974,34 @@ export class Config {
     // `?? []` on purpose: every test that mocks `loadServerHierarchicalMemory`
     // returns the response shape it was written against, and `getWarnings()`
     // maps over this field on every call.
+    //
+    // 日本語
+    // `paths:` のない拡張機能のルールは読み込まずに捨てる。
+    // `getWarnings()` 用に記録しておかないと、作成者には「拡張機能はルールを追加できる」
+    // と書いてあるのに何も起きないように見える。追記せずに置き換えることで、
+    // メモリ更新時に同じ警告が重複して蓄積しない。
+    // 意図的に `?? []` を使う。`loadServerHierarchicalMemory` のモックは
+    // テストの記述時点の形式を返す一方、`getWarnings()` は毎回
+    // このフィールドを反復するため。
     this.ignoredExtensionRules = ignoredExtensionRules ?? [];
     if (this.isManagedMemoryAvailable()) {
       // User-level read is best-effort — an EACCES on
       // `~/.qwen/memories/MEMORY.md` must not strip the whole managed-memory
       // section out of the system prompt. Project-level read still bubbles
       // (its failure is a real config-load problem).
+      //
+      // 日本語
+      // ユーザーレベルの読み取りが失敗しても処理を続ける。
+      // `~/.qwen/memories/MEMORY.md` で EACCES が出ただけで、
+      // システムプロンプトから管理メモリのセクション全体を除いてはいけない。
+      // プロジェクトレベルの読み取り失敗は、実際の設定読み込みの問題として上位に伝える。
       const teamMemoryEnabled =
         this.getTeamMemoryEnabled() && this.isTrustedFolder();
       if (this.getTeamMemoryEnabled() && !this.isTrustedFolder()) {
         // Surface why team memory is silently absent from the prompt.
+        //
+        // 日本語
+        // チームメモリがプロンプトに入らなかった理由を知らせる。
         this.debugLogger.debug(
           'Team memory enabled but inactive: workspace is not trusted.',
         );
@@ -5817,6 +7010,11 @@ export class Config {
       // When the tier is active, warn (once per repo) if its directory is not
       // actually git-shareable — no git root, or a directory-form .gitignore
       // swallowing it — so the tier never silently shares nothing.
+      //
+      // 日本語
+      // チームメモリが有効でも、Git のルートがない、またはディレクトリ形式の
+      // .gitignore ルールが対象を除いているために共有できない場合は、
+      // リポジトリごとに一度警告し、何も共有されない状態が分かるようにする。
       if (
         teamMemoryEnabled &&
         !this.teamMemoryShareabilityChecked.has(teamProjectRoot)
@@ -5834,6 +7032,13 @@ export class Config {
       // best-effort git sync (never throws — a failure must not break session
       // start): pull collaborators' updates and push local ones. If the sync
       // PULLED new files, rebuild once more so the in-prompt index reflects them.
+      //
+      // 日本語
+      // 同期前にチームの索引を作り直し、古い版ではなく新しい MEMORY.md を
+      // コミットしてプッシュする。有効化されていれば、続いて
+      // 失敗を許容して Git で同期し、共同作業者の更新を取り込み、ローカルの更新をプッシュする。
+      // 同期は例外を投げず、失敗してもセッションの起動を妨げない。
+      // 新しいファイルを取り込んだ場合は、プロンプト内の索引にも反映するため再構築する。
       let teamAutoMemoryIndex: string | null = null;
       if (teamMemoryEnabled) {
         // rebuildTeamAutoMemoryIndex throws for two distinct classes, and only
@@ -5846,6 +7051,18 @@ export class Config {
         //   • OPERATIONAL — EACCES/ENOSPC/EPERM on lstat/readdir/write. Not a
         //     security problem, so it must NOT permanently gate legitimate sync;
         //     it self-corrects on the next successful rebuild. Log and sync on.
+        //
+        // 日本語
+        // rebuildTeamAutoMemoryIndex は二種類のエラーを投げるが、
+        // 同期を止めてよいのは一方だけ。
+        // セキュリティ上の拒否。シンボリックリンクや範囲外への移動を拒否する
+        // TeamMemoryRootSecurityError は、チームルートがコミット用の索引を
+        // リポジトリ外へ向けられることを示す。同期を必ず止める。
+        // 同期を続けると syncTeamMemory がリポジトリ外のディレクトリを
+        // Git に追加、コミット、プッシュし、索引作成側の拒否が無意味になる。
+        // 運用上のエラー。lstat、readdir、書き込み時の EACCES、ENOSPC、EPERM など。
+        // セキュリティ上の問題ではないので、正当な同期を恒久的に止めない。
+        // 次の再構築が成功すれば解消するため、ログを記録して同期を続ける。
         let teamRootSecurityBlocked = false;
         try {
           teamAutoMemoryIndex =
@@ -5875,6 +7092,12 @@ export class Config {
           // repo has no upstream, so nothing is shared. Debug-level — not every
           // session should warn loudly, but an operator can see why sync did
           // nothing.
+          //
+          // 日本語
+          // 同期を有効にしても、たとえば上流が設定されていなければ何も共有しない。
+          // その理由はデバッグレベルで知らせる。
+          // 毎セッションで強い警告を出さず、必要に応じて運用者が
+          // 同期されなかった理由を確認できる。
           if (syncResult?.skippedReason) {
             this.debugLogger.warn(
               `team memory sync skipped: ${syncResult.skippedReason}`,
@@ -5894,6 +7117,15 @@ export class Config {
       // enabled one from re-walking the whole corpus on every refresh (this
       // runs per user query) only to discard the result. Leaving corpusStatus
       // undefined keeps the initialization below on 'legacy'.
+      //
+      // 日本語
+      // 準備状態の確認はすべてのメモリファイルのフロントマターを走査するため、
+      // 結果を使うとき、つまりモードを確定するときの一度だけ行う。
+      // 構造化プロトコルが無効な間は省いて起動時の入出力を節約する。
+      // 有効化後も、更新のたび（ここはユーザーの問い合わせごとに動く）にコーパス全体を
+      // 走査して結果を捨てるのを避ける。
+      // corpusStatus を undefined のままにすると、
+      // 下の初期化では 'legacy' を使う。
       if (!this.memoryRecallModeInitialized) {
         const corpusStatus = this.getStructuredMemoryRecallEnabled()
           ? await this.scanMemoryRecallCorpusStatus().catch(
@@ -5936,6 +7168,13 @@ export class Config {
       // there. When empty the prompt builder emits a "MEMORY.md is currently
       // empty" placeholder — the same shape the per-project layer has used
       // since day one — so the cost is one extra index header.
+      //
+      // 日本語
+      // メインアシスタントがユーザーレベルのディレクトリの存在を知り、
+      // 「プロジェクトをまたいで覚えておく」保存をそこへ振り分けられるよう、このセクションは常に示す。
+      // 空の場合、プロンプトを組み立てる処理は "MEMORY.md is currently empty" を
+      // 代替表示として出す。プロジェクトごとの層が当初から使っているのと
+      // 同じ形式で、増えるのは索引の見出し一つだけ。
       this.setUserMemory(memoryContent);
       const memoryDir = getAutoMemoryRoot(projectRoot, owner);
       const userSection = {
@@ -6025,6 +7264,11 @@ export class Config {
     // Lead with whichever bound actually fired, so the number the reader is
     // asked to act on is the one that applies — but keep naming the window
     // either way, since that is what tells them how the budget was derived.
+    //
+    // 日本語
+    // 実際に達した上限を最初に示し、読む人が対応すべき有効な数値を知らせる。
+    // どちらの上限でも、予算の計算方法が分かるよう、
+    // 集計区間も併記する。
     const windowClause = `${Math.round(MEMORY_CONTEXT_WARNING_RATIO * 100)}% of this model's ${contextWindowSize.toLocaleString()} token context window`;
     const bound =
       thresholdTokens === ratioTokens
@@ -6058,6 +7302,9 @@ export class Config {
    * Update the conditional rules registry. Called after external refresh
    * paths (e.g. /memory refresh or /directory add) that bypass
    * refreshHierarchicalMemory().
+   *
+   * 日本語
+   * 条件付きルールのレジストリを更新する。`/memory refresh` や `/directory add` など、refreshHierarchicalMemory() を経由しない外部の更新経路から呼び出す。
    */
   setConditionalRulesRegistry(
     registry: ConditionalRulesRegistry | undefined,
@@ -6114,6 +7361,9 @@ export class Config {
   /**
    * Get the ModelsConfig instance for model-related operations.
    * External code (e.g., CLI) can use this to access model configuration.
+   *
+   * 日本語
+   * モデル関連の処理に使う ModelsConfig インスタンスを取得する。CLI などの外部コードからモデル設定にアクセスできる。
    */
   getModelsConfig(): ModelsConfig {
     return this.modelsConfig;
@@ -6123,6 +7373,9 @@ export class Config {
    * Updates the credentials in the generation config.
    * Exclusive for `OpenAIKeyPrompt` to update credentials via `/auth`
    * Delegates to ModelsConfig.
+   *
+   * 日本語
+   * 生成設定の認証情報を更新する。`OpenAIKeyPrompt` が `/auth` で認証情報を更新するためにだけ使う。実際の処理は ModelsConfig に委ねる。
    */
   updateCredentials(
     credentials: {
@@ -6140,9 +7393,16 @@ export class Config {
    * This enables hot-reloading of modelProviders settings without restarting the CLI.
    * Should be called before refreshAuth when settings.json has been updated.
    *
+   *
+   * 日本語
+   * 実行中にモデルプロバイダー設定を読み直す。CLI を再起動せず modelProviders を更新できる。settings.json を変更した場合は refreshAuth の前に呼ぶ。
    * @param modelProvidersConfig - The updated model providers configuration
+   *
+   * 更新後のモデルプロバイダー設定。
    * @param providerProtocolConfig - Updated provider->protocol map; `undefined`
    *   preserves the existing map (see {@link ModelRegistry.reloadModels}).
+   *
+   * 更新後のプロバイダーからプロトコルへの対応。既存の対応を維持する場合は `undefined`。{@link ModelRegistry.reloadModels} を参照。
    */
   reloadModelProvidersConfig(
     modelProvidersConfig?: ModelProvidersConfig,
@@ -6256,6 +7516,9 @@ export class Config {
    * The raw modelProviders config the model registry was last built from.
    * Lets hot-reload listeners diff against the APPLIED registry state instead
    * of a listener-local snapshot (which out-of-band reloads would desync).
+   *
+   * 日本語
+   * モデルレジストリの最後の構築で使った未加工の modelProviders 設定。ホットリロードのリスナーが、自身だけのスナップショットではなく、実際に適用された状態と比較できる。別経路での再読み込みがあっても食い違わない。
    */
   getModelProvidersConfig(): ModelProvidersConfig | undefined {
     return this.modelsConfig.getModelProvidersConfig();
@@ -6294,6 +7557,9 @@ export class Config {
 
   /**
    * Refresh authentication and rebuild ContentGenerator.
+   *
+   * 日本語
+   * 認証を更新し、ContentGenerator を組み立て直す。
    */
   async refreshAuth(
     authMethod: AuthType,
@@ -6331,6 +7597,18 @@ export class Config {
     // /effort survives an auth refresh, including the initial one at startup.
     // `reasoning` is `false | { effort?, ... } | undefined`; the truthy check
     // already excludes both `false` and `undefined`.
+    //
+    // 日本語
+    // モデル設定の保存先がない呼び出し元では、CLI が生成設定に反映した
+    // 全体の推論強度（settings.model.reasoningEffort）は
+    // プロバイダーのフィールドではない。しかし、
+    // syncAfterAuthRefresh から呼ぶ applyResolvedModelDefaults は
+    // `reasoning` を含む MODEL_GENERATION_CONFIG_FIELDS のすべてを
+    // プロバイダーの定義値で上書きする。reasoning の場合は undefined。
+    // 同期で推論強度が消える前に保存し、設定を組み立て直した後に適用し直す。
+    // これにより /effort の設定は起動時の初回を含む認証更新後も保持される。
+    // `reasoning` の型は `false | { effort?, ... } | undefined`。
+    // 真偽値として判定することで `false` と `undefined` の両方を除ける。
     const priorGeneration = {
       ...this.modelsConfig.getGenerationConfig(),
       authType: this.modelsConfig.getCurrentAuthType(),
@@ -6370,10 +7648,16 @@ export class Config {
     }
 
     // The CLI's resolved subscription credentials preserve an unlisted model during sync.
+    //
+    // 日本語
+    // CLI が解決したサブスクリプションの認証情報は、同期時に一覧にないモデルも保持する。
     const modelId = fallbackModel ?? this.modelsConfig.getModel();
     this.modelsConfig.syncAfterAuthRefresh(authMethod, modelId);
 
     // Check and consume cached credentials flag
+    //
+    // 日本語
+    // キャッシュ済みの認証情報を使うフラグを確認して消費する。
     const requireCached =
       this.modelsConfig.consumeRequireCachedCredentialsFlag();
 
@@ -6439,14 +7723,24 @@ export class Config {
       requireCached ? true : isInitialAuth,
     );
     // Only assign to instance properties after successful initialization
+    //
+    // 日本語
+    // 初期化が成功してからインスタンスのプロパティに設定する。
     this.contentGeneratorConfig = newContentGeneratorConfig;
     this.contentGeneratorConfigSources = sources;
     this.modelPreferenceDefaults = preferenceDefaults;
     // Auth flows call refreshAuth directly — no model-change notification
     // fires — and the resolved model can differ from the pre-auth one.
+    //
+    // 日本語
+    // 認証フローは refreshAuth を直接呼ぶため、モデル変更通知は発生しない。
+    // 解決されたモデルが認証前と異なることもある。
     this.publishModelEnv();
 
     // Re-apply the user's reasoning preference that the provider sync wiped.
+    //
+    // 日本語
+    // プロバイダー同期で消えたユーザーの推論設定を再適用する。
     if (
       useLegacyReasoning &&
       priorReasoning === false &&
@@ -6463,6 +7757,9 @@ export class Config {
     }
 
     // Initialize BaseLlmClient now that the ContentGenerator is available
+    //
+    // 日本語
+    // ContentGenerator が使えるようになったので BaseLlmClient を初期化する。
     this.baseLlmClient = new BaseLlmClient(this.contentGenerator, this);
 
     if (
@@ -6476,6 +7773,9 @@ export class Config {
     }
 
     // Fire auth_success notification hook (supports both interactive & non-interactive)
+    //
+    // 日本語
+    // auth_success 通知フックを実行する。対話と非対話の両方で対応する。
     const messageBus = this.getMessageBus();
     const hooksEnabled = !this.getDisableAllHooks();
     if (hooksEnabled && messageBus) {
@@ -6489,16 +7789,26 @@ export class Config {
       ).catch(() => {
         // Silently ignore errors - fireNotificationHook has internal error handling
         // and notification hooks should not block the auth flow
+        //
+        // 日本語
+        // fireNotificationHook は内部でエラー処理を行うので、ここではエラーを通知しない。
+        // 通知フックが認証処理を妨げてはいけない。
       });
     }
   }
 
   /**
    * Provides access to the BaseLlmClient for stateless LLM operations.
+   *
+   * 日本語
+   * 状態を保持しない LLM 操作のために BaseLlmClient へのアクセスを提供する。
    */
   getBaseLlmClient(): BaseLlmClient {
     if (!this.baseLlmClient) {
       // Handle cases where initialization might be deferred or authentication failed
+      //
+      // 日本語
+      // 初期化が保留中の場合や、認証に失敗した場合を扱う。
       if (this.contentGenerator) {
         this.baseLlmClient = new BaseLlmClient(
           this.getContentGenerator(),
@@ -6525,6 +7835,9 @@ export class Config {
    * The environment this Managed session's Runtime-backed tools execute in,
    * built on first use. A derived Config has none: its tools would need an
    * execution scope of their own.
+   *
+   * 日本語
+   * この管理セッションの Runtime を使うツールの実行環境。初回使用時に作る。派生 Config のツールには専用の実行スコープが必要なので、この環境は提供しない。
    */
   getManagedRuntimeEnvironment(): ExecutionEnvironment | undefined {
     if (isDerivedConfig(this)) return undefined;
@@ -6544,6 +7857,9 @@ export class Config {
    * session's log is finished, so no call the worker runs outlives the log.
    * Afterwards the session has no environment: none is handed out or built,
    * so a registry made later has no Runtime-backed tools.
+   *
+   * 日本語
+   * この管理セッションの Runtime ワーカーを一度だけ停止する。ワーカーの呼び出しがセッションログより長く残らないよう、ログの終了前に実行する。停止後はセッションの実行環境を返さず、新たに作りもしない。その後に作ったレジストリには Runtime を使うツールがない。
    */
   closeManagedRuntime(): Promise<void> {
     if (isDerivedConfig(this)) {
@@ -6561,6 +7877,9 @@ export class Config {
    * Blocks this Managed session after a Runtime tool call ended without a
    * known outcome. The model is not asked again: it could repeat a call that
    * already took effect. The first reason is kept.
+   *
+   * 日本語
+   * Runtime のツール呼び出しが結果不明で終了した後、この管理セッションをブロックする。すでに作用した呼び出しをモデルが繰り返し得るため、モデルには再度問い合わせない。最初の理由を保持する。
    */
   blockManagedSession(reason: Error): void {
     if (isDerivedConfig(this)) {
@@ -6570,7 +7889,7 @@ export class Config {
     this.managedSessionBlock ??= reason;
   }
 
-  /** Why this Managed session is blocked, or undefined while it is not. */
+  /** Why this Managed session is blocked, or undefined while it is not. （管理セッションがブロックされている理由。ブロックされていなければ undefined。） */
   getManagedSessionBlock(): Error | undefined {
     return this.managedSessionBlock;
   }
@@ -6580,6 +7899,9 @@ export class Config {
    * worker's stop could not be proven, so no new Managed session may run
    * beside work nobody can account for. Cleared with the same reason once
    * the reaper proves the stop.
+   *
+   * 日本語
+   * この管理セッションをホストするエンジンを隔離する。Runtime ワーカーの停止が確認できず、追跡できない処理と並行して新しい管理セッションを実行してはならないため。回収処理が停止を確認したら、同じ理由を指定して解除する。
    */
   reportManagedEngineQuarantine(reason: Error): void {
     if (isDerivedConfig(this)) {
@@ -6591,7 +7913,7 @@ export class Config {
     this.onManagedEngineQuarantine?.(true, reason);
   }
 
-  /** Lifts a quarantine reported with this very reason. */
+  /** Lifts a quarantine reported with this very reason. （まさにこの理由で報告した隔離を解除する。） */
   clearManagedEngineQuarantine(reason: Error): void {
     if (isDerivedConfig(this)) {
       (Object.getPrototypeOf(this) as Config).clearManagedEngineQuarantine(
@@ -6607,6 +7929,9 @@ export class Config {
    * once the log is open. A Managed session that records no log has none; a
    * derived Config has none either, as its tools would need an execution
    * scope of their own.
+   *
+   * 日本語
+   * このセッションの Runtime を使うツールの結果を永続化する書き込み側。ログが開いた時点で構築する。ログを記録しない管理セッションには存在しない。派生 Config のツールには専用の実行スコープが必要なので、派生 Config にも存在しない。
    */
   getManagedRuntimeOutcomes(): LocalManagedRuntimeOutcomes | undefined {
     if (isDerivedConfig(this) || !this.managedSession) return undefined;
@@ -6697,6 +8022,11 @@ export class Config {
    * Refuses on anything but an agent session, and refuses a second call. A
    * session's prompt is part of what its transcript means; changing it under a
    * running conversation would make the record a lie.
+   *
+   * 日本語
+   * このセッションが表すワークスペースエージェントのペルソナを、セッションに適用する。
+   * ブリッジへの起動リクエストにペルソナは含まれない。エージェントセッションは識別子だけを受け取り、それ以外は起動時に自分で解決する。メインプロンプトは systemPrompt を参照する。ツールの実行可否は、解決した実行許可リスト、ワークスペースエージェントの権限上限、ホストのポリシーのすべてを満たす範囲で決める。
+   * エージェントセッション以外からの呼び出しと、二回目の呼び出しは拒否する。プロンプトはトランスクリプトの意味の一部であり、会話中に変えると記録が実態を表さなくなる。
    */
   applyWorkspaceAgentPersona(
     systemPrompt: string,
@@ -6730,6 +8060,10 @@ export class Config {
    * Carried on the config rather than passed between the spawn steps because
    * the persona is resolved before the recorder exists and read after: the
    * identity outlives both, and this is the one place both can see.
+   *
+   * 日本語
+   * ペルソナの適用後に、このセッションが表すエージェントの名簿上の名前。
+   * ペルソナの解決はレコーダーが存在する前で、読み取りはその後に行う。その識別子は両方の処理より長く保持し、どちらからも参照できる Config に置く。起動手順の間で個別には渡さない。
    */
   getWorkspaceAgentName(): string | undefined {
     return this.workspaceAgentName;
@@ -6749,6 +8083,11 @@ export class Config {
    * orchestrator relays to the chat session. That flow is the only gate, so
    * the session is pinned to `default` approval whatever the settings say,
    * and {@link setApprovalMode} refuses a privileged mode for it later.
+   *
+   * 日本語
+   * このエージェントセッションを、session-agents のオーケストレーターが動かすセッションとしてマークする。チャットセッション内で @ メンションに応答するエージェントが対象。
+   * `initialize()` より前に呼ぶ。呼び出し側は、エージェントとセッションを関連付けた永続 session-agents 記録を見つけた場合だけ設定する。クライアントの申告ではなくサーバー側の決定である。
+   * 2026-10-05 の製品上の決定（session-multi-agent 設計 §8-1）に従い、読み取り専用には制限しない。全ツールを使え、書き込みとコマンド実行は通常のセッションの承認を通す。オーケストレーターは確認をチャットセッションへ中継する。この流れが唯一の判定になるため、設定にかかわらず `default` 承認モードに固定し、以降は {@link setApprovalMode} も特権モードを拒否する。
    */
   markSessionAgentSession(): void {
     if (this.sessionSourceType !== 'agent') {
@@ -6759,12 +8098,16 @@ export class Config {
     this.sessionAgentSession = true;
     // Assigned rather than set: before `initialize()` there is no permission
     // manager to adjust, and a fresh hidden session has no mode history.
+    //
+    // 日本語
+    // セッターを使わずに代入する。`initialize()` より前には変更する権限マネージャーがなく、
+    // 新規の非表示セッションにはモード変更の履歴もないため。
     this.approvalMode = ApprovalMode.DEFAULT;
     this.prePlanMode = undefined;
     this.planExecutionMode = undefined;
   }
 
-  /** Whether {@link markSessionAgentSession} was applied to this session. */
+  /** Whether {@link markSessionAgentSession} was applied to this session. （このセッションに {@link markSessionAgentSession} を適用したかを示す。） */
   isSessionAgentSession(): boolean {
     return this.sessionAgentSession && this.sessionSourceType === 'agent';
   }
@@ -6786,9 +8129,15 @@ export class Config {
    * Returns warnings generated during configuration resolution.
    * These warnings are collected from model configuration resolution
    * and should be displayed to the user during startup.
+   *
+   * 日本語
+   * 設定の解決で生成された警告を返す。モデル設定の解決から集めた警告で、起動時にユーザーへ表示する。
    */
   getWarnings(): string[] {
     // Include the current catalog as well as the system memory policy.
+    //
+    // 日本語
+    // システムのメモリポリシーと現在のカタログを両方含める。
     const memoryContextWarning = this.buildMemoryContextWarning(
       [
         this.getUserMemory(),
@@ -6819,6 +8168,9 @@ export class Config {
 
   /**
    * Starts a new session and resets session-scoped services.
+   *
+   * 日本語
+   * 新しいセッションを開始し、セッション単位のサービスをリセットする。
    */
   startNewSession(
     sessionId?: string,
@@ -6836,23 +8188,40 @@ export class Config {
       this.goalRuntime?.dispose();
     }
     // Finalize the outgoing session before switching.
+    //
+    // 日本語
+    // 切り替える前に、これまでのセッションを終了処理する。
     const outgoingChatRecordingService = this.chatRecordingService;
     try {
       outgoingChatRecordingService?.finalize();
     } catch {
       // Best-effort — don't block session switch
+      //
+      // 日本語
+      // 失敗しても可能な範囲で処理し、セッション切り替えを止めない。
     }
     void outgoingChatRecordingService?.flush().catch(() => {
       // Best-effort — don't block session switch
+      //
+      // 日本語
+      // 失敗しても可能な範囲で処理し、セッション切り替えを止めない。
     });
 
     const previousSessionId = this.sessionId;
     const nextSessionId = sessionId ?? randomUUID();
     // #13004: skipped extraction turns are not carried across a switch.
+    //
+    // 日本語
+    // #13004。抽出を飛ばしたターンは、セッション切り替えをまたいで持ち越さない。
     this.memoryManager.discardExtractCadence(previousSessionId, nextSessionId);
     // Resuming the session the user is already in keeps the same id. That is
     // not a lifecycle transition: ending it here would record session.end for
     // a live session and pair it with a duplicate session.start.
+    //
+    // 日本語
+    // 現在のセッションをもう一度再開しても ID は同じまま。
+    // ライフサイクルの遷移ではないため、ここで終了すると
+    // 動作中のセッションに session.end を記録し、session.start も重複する。
     const isSessionTransition = nextSessionId !== previousSessionId;
     if (isSessionTransition) {
       logSessionEnd(this);
@@ -6861,6 +8230,11 @@ export class Config {
     // Unconditional: startNewSession is only called on the canonical Config
     // instance (the one that already claimed via sessionEnvClaimed), so this
     // correctly updates the env var to reflect the new active session.
+    //
+    // 日本語
+    // 無条件で更新する。startNewSession を呼ぶのは、すでに
+    // sessionEnvClaimed で所有権を得た正規の Config インスタンスだけなので、
+    // 環境変数を新しく有効になったセッションに正しく更新できる。
     if (process.env) {
       process.env['QWEN_CODE_SESSION_ID'] = this.sessionId;
     }
@@ -6869,6 +8243,13 @@ export class Config {
     // /reset, /new, /resume) a non-owner Config's subprocesses resolve the
     // model by the new id, miss, and fall back to another session's value.
     // Drop the orphaned entry too — shutdown only unregisters the current id.
+    //
+    // 日本語
+    // セッションごとのモデルレジストリのキーを新しい ID に変える。
+    // そうしないとレジストリが旧 ID を参照したままになり、/clear、
+    // /reset、/new、/resume の後に、所有者ではない Config の子プロセスが
+    // 新しい ID で検索しても見つからず、別のセッションの値に戻ってしまう。
+    // 終了時に登録解除されるのは現行 ID だけなので、使われなくなった項目もここで除く。
     unregisterSessionModel(previousSessionId);
     this.publishModelEnv();
     this.sessionData = sessionData;
@@ -6881,19 +8262,39 @@ export class Config {
       }
       // Reviews belong to the previous history. The new primary chat restores
       // its own schema evidence when loading its history (#12569).
+      //
+      // 日本語
+      // レビューは前の履歴に属する。新しいメインのチャットは、自分の履歴を
+      // 読み込む際に自分のスキーマ検証の記録を復元する（#12569）。
       this.toolRegistry?.clearReviewedDeclarations?.();
       // Skill grants belong to the session that loaded the skill; a resumed
       // session re-arms its own from history during `initialize()`.
+      //
+      // 日本語
+      // スキルへの許可は、そのスキルを読み込んだセッションに属する。
+      // 再開したセッションは `initialize()` で自身の履歴から許可を復元する。
       this.permissionManager?.clearSessionAllowRules();
       // So do the autofix-pr watches it confirmed and the fixes it let run
       // without asking; a resumed watch asks again.
+      //
+      // 日本語
+      // 確認済みの autofix-pr 監視や、確認なしで実行することを許した修正も旧セッションに属する。
+      // 監視を再開したら改めて確認する。
       forgetAutofixPrSession(previousSessionId);
       forgetAutofixPrSession(nextSessionId);
       // The web search budget belongs to the session, like the grants above.
+      //
+      // 日本語
+      // Web 検索の予算も、上の許可と同様にセッションに属する。
       this.webSearchSessionUsage.calls = 0;
       // So does the Advisor budget, reset in place for the same reason the
       // counter is an object: a derived Config must mutate this one, not
       // shadow it with an own property.
+      //
+      // 日本語
+      // Advisor の予算も同じ。カウンターをオブジェクトにしているのと同じ理由で、
+      // その場でリセットする。派生 Config は自分のプロパティで覆い隠さず、
+      // この同じオブジェクトを変更する必要がある。
       this.advisorUsage.calls = 0;
     }
     this.clearSessionRestoreProjection();
@@ -6901,6 +8302,10 @@ export class Config {
     this.clearActiveTodoReminders();
     // ACP session rotation runs inside sessionIdContext; only the
     // single-session CLI owns the process-wide fallback.
+    //
+    // 日本語
+    // ACP セッションの切り替えは sessionIdContext の中で動く。
+    // プロセス全体のフォールバックを所有するのは単一セッション CLI だけ。
     if (sessionIdContext.getStore() === undefined) {
       setDebugLogSession(this);
     }
@@ -6908,6 +8313,11 @@ export class Config {
     // Pin the outgoing recorder to the session it wrote so late writes (a
     // turn settling after this rotation) keep targeting that session's
     // transcript instead of resolving the new session id from this Config.
+    //
+    // 日本語
+    // 切り替え前のレコーダーを、書き込んでいたセッションに固定する。
+    // 切り替え後にターンが完了して遅れて書き込む場合も、旧セッションの履歴を使う。
+    // この Config の新しいセッション ID を参照してはいけない。
     outgoingChatRecordingService?.pinSessionIdentity(previousSessionId);
     this.chatRecordingService = this.chatRecordingEnabled
       ? this.createChatRecordingService()
@@ -6930,6 +8340,16 @@ export class Config {
     // file contents. Use the getter so the lazy own-property
     // initialization in getFileReadCache() applies even for derived Configs;
     // each derived Config should clear its own cache, not the parent's.
+    //
+    // 日本語
+    // ファイル読み取りキャッシュはセッション単位。`file_unchanged` の代替表示は、
+    // 現在の会話の中でモデルが以前にファイルの全内容を受け取ったことに依存する。
+    // /clear やセッション再開をまたいで項目を保持すると、続く Read が
+    // 代替表示を返すのに、新しいセッションでは
+    // ファイルの内容を一度も受け取っていない状態になる。
+    // ゲッターを通すことで、getFileReadCache() が独自プロパティを
+    // 必要時に初期化する処理は派生 Config でも働く。
+    // 各派生 Config は親のキャッシュではなく、自分のキャッシュを消す。
     this.getFileReadCache().clear();
     this.toolResultBudget.bytesWritten = 0;
     this.getMemoryPressureMonitor()?.resetForNewSession();
@@ -6941,6 +8361,15 @@ export class Config {
     // id exclude a new foreground turn. Reset both unconditionally — even a
     // same-id resume replaces the conversation (P2). Dropping the lazy service
     // instance discards every mark and the last turn key.
+    //
+    // 日本語
+    // 利用可否の記録とバックグラウンドのプロンプト ID のレジストリは、
+    // 切り替え前の会話に属する。巻き戻しや再開では、トランスクリプトが
+    // 採番カウンターの初期値を決めるため、同じプロンプト ID を使い得る。
+    // どちらかを持ち越すと、古い印で回復後のフォールバックを省いたり、
+    // 再利用された通知 ID で新しいフォアグラウンドターンを除外したりする。
+    // 同じ ID での再開でも会話は置き換わる（P2）ので、無条件で両方をリセットする。
+    // 遅延作成されたサービスを破棄すると、すべての印と最後のターンキーも消える。
     this.modelAvailabilityService = undefined;
     this.llmClient?.clearBackgroundInteractionPromptIds?.();
     refreshSessionContext(this.sessionId);
@@ -6949,6 +8378,13 @@ export class Config {
     // when the session resets. Without this, pending attributions
     // from the previous session could attach to a commit in the new
     // one, and the "N-shotted" PR label would span sessions.
+    //
+    // 日本語
+    // コミットへの帰属を記録する単一インスタンスは、ファイルごとの AI 編集と、
+    // セッション単位のプロンプト回数を記録する。いずれもセッションのリセット時に
+    // 意味を失う。消さずに残すと、以前のセッションから保留されている帰属情報が
+    // 新しいセッションのコミットに付き、
+    // PR の "N-shotted" ラベルもセッションをまたいだ数になる。
     CommitAttributionService.resetInstance();
     if (this.initialized) {
       logStartSession(
@@ -6971,6 +8407,21 @@ export class Config {
     // sidecar that happens to share the outgoing session id
     // mirrors the kimi-cli "write only when a session is
     // established for this process" rule.
+    //
+    // 日本語
+    // runtime.json の補助ファイルを更新する。ターミナルマルチプレクサー、
+    // IDE 連携、状態デーモンなどの外部プログラムから、
+    // 稼働中の PID に結び付いた古い情報ではなく新しいセッション ID が見えるようにする。
+    // /clear、/reset、/new、/resume はすべてここを通るため、
+    // 切り替えを一か所で扱うと、PID が変わらない遷移をすべて網羅できる。
+    // 失敗は許容し、/clear や /resume を止めてはいけない。
+    //
+    // 対話 UI の起動時に、このプロセスが自身の補助ファイルを作った場合だけ更新する。
+    // 非対話の `/clear`（qwen --prompt-interactive など）では、
+    // 切り替え前のセッション ID が偶然一致する別のシェルの補助ファイルを
+    // 削除してはいけない。
+    // kimi-cli の「このプロセスにセッションが確立されたときだけ
+    // 書き込む」という規則と揃える。
     if (isSessionTransition) {
       if (this.runtimeStatusEnabled) {
         const oldPath = this.storage.getRuntimeStatusPath(previousSessionId);
@@ -7005,6 +8456,23 @@ export class Config {
         // just read out of `qwen sessions ps`, and re-deriving it here
         // would rename a live session on every /clear for no gain — the
         // directory it names has not changed.
+        //
+        // 日本語
+        // セッションレジストリも同時に更新する。更新しないと、
+        // この PID の記録から以前のトランスクリプトを探してしまう。
+        // キーは PID なので、切り替えは削除と再書き込みではなく部分更新にする。
+        //
+        // 補助ファイルの `runtimeStatusEnabled` ではなく、
+        // レジストリ独自のライフサイクルを条件にする。障害が起きる範囲は互いに独立している。
+        // まだ登録中なら、部分更新を登録後のキューに入れる。
+        // 登録に失敗した場合、`patchSessionRecord` は記録がないので何もしない。
+        // いずれの場合も、補助ファイルへの書き込み失敗で `ps` が
+        // /clear 前のセッション ID を終了まで表示し続けることはない。
+        //
+        // `name` は意図的に更新しない。ユーザーが `qwen sessions ps` で読んだ識別名であり、
+        // ここで算出し直すと /clear のたびに実行中のセッション名が
+        // 変わるが、識別名が指すディレクトリは同じなので
+        // 変更に意味がない。
         this.queueRetriedSessionRegistryPatch(
           { sessionId: newSessionId, cwd: workDir },
           'session registry record still names the previous session id; peers addressing this session by its new id will be refused until it is re-asserted',
@@ -7023,6 +8491,9 @@ export class Config {
    * leaves the record naming the previous id for the rest of the process
    * lifetime, and every send to this session would then be refused. Both
    * cases are answered by asserting the record again.
+   *
+   * 日本語
+   * 現在のセッション ID とディレクトリを、レジストリの記録に書き直す。このプロセスにないセッション ID を宛先にしたピアメッセージが届いたときに呼ぶ。送信元のディレクトリ情報が古いか、こちらの記録が古い。ファイルディスクリプターが不足した時期に /clear の更新を飛ばすと、プロセス終了まで記録が以前の ID のままになり、以降このセッションへの送信がすべて拒否される。いずれの場合も、現在の記録を書き直して対応する。
    */
   async reassertSessionRegistryRecord(): Promise<void> {
     if (!this.sessionRegistryActive) return;
@@ -7038,6 +8509,9 @@ export class Config {
    * `patchSessionRecord` reports (this process's own start-token read
    * failing under fd pressure, a momentary read error) — the same window
    * registration retries the same reads for.
+   *
+   * 日本語
+   * `patchSessionRecord` が一時的に更新を見送った場合に再試行するよう、レジストリ更新をキューに入れる。ファイルディスクリプターが不足して自身の開始トークンを読めない場合や、一時的な読み取りエラーが該当する。登録処理でも同じ期間に同じ読み取りを再試行する。
    */
   private queueRetriedSessionRegistryPatch(
     patch: Parameters<typeof patchSessionRecord>[0],
@@ -7064,6 +8538,9 @@ export class Config {
    * when unset, startNewSession() leaves sibling sidecars alone so a
    * short-lived non-interactive process can't trample a concurrent
    * shell's sidecar that happens to share the outgoing session id.
+   *
+   * 日本語
+   * この Config が現 PID の runtime.json 補助ファイルの所有者だと印を付ける。最初の書き込みが成功した後、通常は対話 UI の初期化時に一度だけ呼ぶ。設定後は startNewSession() がセッション切り替え時に補助ファイルを更新する。未設定なら他の補助ファイルには触れず、短時間で終わる非対話プロセスが、以前のセッション ID を偶然共有する別のシェルの補助ファイルを上書きしないようにする。
    */
   markRuntimeStatusEnabled(): void {
     this.runtimeStatusEnabled = true;
@@ -7072,17 +8549,28 @@ export class Config {
   /**
    * Serializes initial registration with mid-session patches and cleanup.
    * The registration promise is deliberately not awaited by UI startup.
+   *
+   * 日本語
+   * 最初の登録とセッション途中の更新や後片付けを直列化する。UI の起動では意図的に登録の Promise を待たない。
    */
   trackSessionRegistration(registration: Promise<SessionRegistration>): void {
     this.sessionRegistryActive = true;
     this.sessionRegistryWrite = this.sessionRegistryWrite
       .catch(() => {
         // Keep registration independent from an earlier best-effort write.
+        //
+        // 日本語
+        // 先に試した書き込みの成否から、登録処理を独立させる。
       })
       .then(async () => {
         // The slot is taken whether or not the write landed: it names the
         // record this session would own, and every later patch is queued
         // behind this step, so none of them can run against the wrong one.
+        //
+        // 日本語
+        // 書き込みの成否にかかわらず、対象の枠を確保する。
+        // この値は本来このセッションが所有する記録を指し、
+        // 後続の更新をすべてこの処理の後に並べるため、別の記録を更新できない。
         const outcome = await registration;
         this.sessionRegistrySlot = outcome.slot;
         this.sessionRegistered = outcome.registered;
@@ -7100,6 +8588,10 @@ export class Config {
    * Read by the send path: a process hosting several sessions has a record
    * each, and the reply address, name and id a message carries have to
    * come from the sending session's own.
+   *
+   * 日本語
+   * このセッションを表すレジストリの記録。
+   * メッセージの送信側が読む。一つのプロセスが複数のセッションをホストすると、セッションごとに記録がある。メッセージが伝える返信先アドレス、名前、ID は、送信元のセッション自身の記録から取る。
    */
   getSessionRegistrySlot(): SessionRecordSlot {
     return this.sessionRegistrySlot;
@@ -7114,15 +8606,22 @@ export class Config {
    * the record is missing, so advertising an address before registration
    * lands would silently never advertise it at all. Reuses the same write
    * queue rather than adding a second signal to keep in sync.
+   *
+   * 日本語
+   * 初回登録が完了したときに解決し、実際に記録が存在するか返す。
+   * 現時点のピアメッセージ用ソケットパスなど、記録へ書くものはこれを待つ必要がある。記録がないと `patchSessionRecord` は何もしないので、登録前にアドレスを公開しようとすると、通知なしでまったく公開されない。同期が必要な別の通知を設けず、既存の書き込みキューを使う。
    */
   async whenSessionRegistered(): Promise<boolean> {
     await this.sessionRegistryWrite.catch(() => {
       // A failed earlier write is reported by the flag, not by throwing.
+      //
+      // 日本語
+      // 以前の書き込みの失敗は、例外を投げずフラグで示す。
     });
     return this.sessionRegistered;
   }
 
-  /** Serialize the peer inbox address with every other registry patch. */
+  /** Serialize the peer inbox address with every other registry patch. （ピアの受信箱アドレスの更新を、ほかのレジストリ更新と同じキューで直列化する。） */
   async updateSessionRegistryIpcPath(
     ipcPath: string | undefined,
     ipcToken?: string,
@@ -7138,6 +8637,13 @@ export class Config {
       // own start-token read, or a momentary read error) — the same window
       // registration retries the same reads for. Without a retry here the
       // session would keep a live inbox no peer can ever discover.
+      //
+      // 日本語
+      // 公開は一度きりで、後の更新では ipcPath を再び設定しない。
+      // 見送る原因は一時的なものに限られる。ファイルディスクリプターの不足で
+      // 自身の開始トークンが読めないか、一時的な読み取りエラーである。
+      // 登録処理も同じ期間に同じ読み取りを再試行する。ここで再試行しないと、
+      // 受信箱が動作しているのに、どのピアからも見つけられない状態が続く。
       for (let attempt = 0; attempt < 2 && !applied; attempt += 1) {
         await delay(250);
         applied = await patchSessionRecord({ ipcPath, ipcToken }, slot);
@@ -7151,12 +8657,15 @@ export class Config {
     await this.sessionRegistryWrite;
   }
 
-  /** Drain queued patches, then remove this process's registered record. */
+  /** Drain queued patches, then remove this process's registered record. （キューの更新を処理し終えてから、このプロセスが登録した記録を取り除く。） */
   async unregisterSessionRegistry(): Promise<void> {
     this.sessionRegistryActive = false;
     this.sessionRegistryWrite = this.sessionRegistryWrite
       .catch(() => {
         // Keep cleanup alive after a best-effort patch failure.
+        //
+        // 日本語
+        // 更新を試みて失敗しても、後片付けは続ける。
       })
       .then(async () => {
         if (!this.sessionRegistered) return;
@@ -7165,6 +8674,9 @@ export class Config {
       })
       .catch(() => {
         // ignored: registry cleanup must not disrupt process teardown.
+        //
+        // 日本語
+        // レジストリの後片付けで、プロセスの終了を妨げないよう失敗を無視する。
       });
     await this.sessionRegistryWrite;
   }
@@ -7173,10 +8685,16 @@ export class Config {
     this.runtimeStatusWrite = this.runtimeStatusWrite
       .catch(() => {
         // Keep later writes alive after a best-effort sidecar failure.
+        //
+        // 日本語
+        // 補助ファイルへの書き込みに失敗しても、その後の書き込みは続ける。
       })
       .then(write)
       .catch(() => {
         // ignored: runtime status must not disrupt session control flow.
+        //
+        // 日本語
+        // ランタイム状態の更新でセッションの処理を妨げないよう失敗を無視する。
       });
   }
 
@@ -7198,21 +8716,37 @@ export class Config {
    *
    * Patches still serialize among themselves so back-to-back /clear and
    * /cd transitions cannot interleave their read-modify-write.
+   *
+   * 日本語
+   * セッションレジストリの部分更新を、専用の直列キューに入れる。
+   * `runtimeStatusWrite` とは別のキューで、セッションの切り替え経路からは意図的に完了を待たない。
+   * - 補助ファイルへの書き込みが拒否されたり完了しなかったりしても、部分更新を省いたり止めたりしてはいけない。対象はプロジェクトの `chats/` とグローバルの Qwen ディレクトリで、障害の範囲が異なる。
+   * - 部分更新はホーム側のファイルシステムに書くが、`/cd` が待つのは補助ファイル側のキューだけ。部分更新も待つと、プロジェクト側が正常でもホーム側が止まった場合に `/cd` が止まる。レジストリの更新は失敗を許容する契約で、`ps` に反映するのは切り替えの完了直後。終了処理ではキューを完了してから登録を解除し、遅れた更新が削除済みの記録を作り直すのを防ぐ。
+   * 部分更新どうしは直列化し、/clear と /cd を続けて実行しても、読み取り、変更、書き込みの順序が入り交じらないようにする。
    */
   private queueSessionRegistryWrite(write: () => Promise<void>): void {
     this.sessionRegistryWrite = this.sessionRegistryWrite
       .catch(() => {
         // Keep later patches alive after a best-effort patch failure.
+        //
+        // 日本語
+        // 部分更新に失敗しても、後続の更新は続ける。
       })
       .then(write)
       .catch(() => {
         // ignored: registry patches must not disrupt session control flow.
+        //
+        // 日本語
+        // レジストリの部分更新でセッションの処理を妨げないよう失敗を無視する。
       });
   }
 
   private async flushRuntimeStatusWrites(): Promise<void> {
     await this.runtimeStatusWrite.catch(() => {
       // ignored: runtime status is best-effort.
+      //
+      // 日本語
+      // ランタイム状態の更新は失敗を許容するため、エラーを無視する。
     });
   }
 
@@ -7222,6 +8756,12 @@ export class Config {
     // (see queueSessionRegistryWrite): a sidecar failure on the
     // project filesystem must neither skip the patch nor hang `/cd` on
     // the HOME write. The failure domains are independent.
+    //
+    // 日本語
+    // 補助ファイルへの書き込みとレジストリの部分更新は別のキューで動く。
+    // queueSessionRegistryWrite を参照。プロジェクトのファイルシステムで
+    // 補助ファイルの書き込みが失敗しても、部分更新を省いたり、
+    // ホームへの書き込み待ちで `/cd` を止めたりしてはいけない。障害の範囲は独立している。
     if (this.runtimeStatusEnabled) {
       const sidecarPath = this.storage.getRuntimeStatusPath(sessionId);
       this.queueRuntimeStatusWrite(async () => {
@@ -7240,6 +8780,14 @@ export class Config {
         // folder this session left. Unlike the /clear path, `name`
         // follows: it is derived from the directory's basename, which is
         // exactly what changed here.
+        //
+        // 日本語
+        // レジストリの DIRECTORY 列は、利用者が二つの実行中セッションを区別するために使う。
+        // したがってセッション途中のディレクトリ変更も反映する必要がある。
+        // そうしないと `qwen sessions ps` は
+        // すでに離れたフォルダーを表示し続ける。/clear の場合と異なり、
+        // `name` も更新する。ここでは名前の由来である
+        // ディレクトリのベース名が変わるため。
         await patchSessionRecord(
           {
             cwd: workDir,
@@ -7254,6 +8802,9 @@ export class Config {
 
   /**
    * Returns the resumed session data if this session was resumed from a previous one.
+   *
+   * 日本語
+   * 以前のセッションから再開した場合、その再開データを返す。
    */
   getResumedSessionData(): ResumedSessionData | undefined {
     return this.sessionData;
@@ -7277,6 +8828,10 @@ export class Config {
   getContentGeneratorConfigSources(): ContentGeneratorConfigSources {
     // If contentGeneratorConfigSources is empty (before initializeAuth),
     // get sources from ModelsConfig
+    //
+    // 日本語
+    // initializeAuth 前など、contentGeneratorConfigSources が空なら、
+    // ModelsConfig から設定の由来を取得する。
     if (
       Object.keys(this.contentGeneratorConfigSources).length === 0 &&
       this.modelsConfig
@@ -7475,6 +9030,10 @@ export class Config {
    * ACP bridge calls `initialize()` and only later `refreshAuth`). Callers that
    * need the selected model's provider entry at registry-build time must use
    * this.
+   *
+   * 日本語
+   * 現在選択されているモデルの認証種別を、コンテンツジェネレーターの設定ではなく `ModelsConfig` から読む。
+   * {@link getAuthType} と異なり、`refreshAuth` の実行前から使える。`initialize()` は先にツールレジストリを作り、ACP ブリッジでもその後で `refreshAuth` を呼ぶ。レジストリ構築時に選択済みモデルのプロバイダー項目が必要な呼び出し元は、こちらを使う。
    */
   getCurrentAuthType(): AuthType | undefined {
     return this.modelsConfig.getCurrentAuthType();
@@ -7487,8 +9046,13 @@ export class Config {
    * the same source the file reader uses to decide media support. Used to
    * decide whether the vision bridge should run.
    *
+   *
+   * 日本語
+   * 現在のメインモデルが実際に受け付ける入力の種類を判定する。コンテンツジェネレーターの設定には解決済みの入力種別が常に含まれる。モデル名から推定し、未知のモデルはテキスト専用とする。ファイル読み取り側も、メディアに対応するかどうかを同じ情報から判断する。画像ブリッジを動かすかの判定に使う。
    * @returns The resolved input modalities. Unknown models are treated as
    * text-only so bridge features can conservatively adapt image inputs.
+   *
+   * 解決済みの入力種別。未知のモデルはテキスト専用とみなし、ブリッジ側が安全側で画像入力を変換できるようにする。
    */
   getEffectiveInputModalities(): InputModalities {
     return this.getContentGeneratorConfig()?.modalities ?? {};
@@ -7498,6 +9062,9 @@ export class Config {
    * Get the human-readable display name for the currently selected model.
    * Resolves the model id to its name from the model registry.
    * Falls back to the raw model id when the model is not found.
+   *
+   * 日本語
+   * モデルレジストリで現在のモデル ID を検索し、利用者が読める表示名を取得する。見つからなければモデル ID をそのまま返す。
    */
   getModelDisplayName(): string {
     return this.modelsConfig.getModelDisplayName(this.getModel());
@@ -7546,6 +9113,17 @@ export class Config {
   // whichever session booted first). The process-global slot is the
   // single-session CLI fallback, gated on the claiming instance so a throwaway
   // Config never clobbers the live session's value there.
+  //
+  // 日本語
+  // QWEN_CODE_MODEL が実際に有効なモデルを指すようにする。子プロセスには
+  // ほかに正確な情報源がない。設定ファイルには /model による切り替えが反映されず、
+  // QWEN_HOME で分離している場合は別のホームを指す。モデルはセッション単位で公開し、
+  // 各 Config がプロジェクトディレクトリと同様に sessionId をキーにして
+  // 自身のセッションのモデルを書き込む。デーモンモードの子プロセスは、
+  // 最初のセッションではなく自分のモデルを読む。プロセス全体の値だけでは、
+  // 先に起動したセッションのモデルに固定される。この全体の値は
+  // 単一セッション CLI のフォールバックであり、所有したインスタンスだけに書き込みを許す。
+  // これにより、一時的な Config が実行中のセッションの値を上書きしない。
   private publishModelEnv(): void {
     if (!process.env) {
       return;
@@ -7556,6 +9134,13 @@ export class Config {
     // whichever session booted first — handing a later session that value
     // would qualify its model with ANOTHER session's provider, which passes
     // gates the bare id would have failed.
+    //
+    // 日本語
+    // 両方をセッションごとに登録する。/review のモデル一致判定は識別情報を比較するが、
+    // デーモンモードでプロセス全体の値が一つだけなら、
+    // 最初に起動したセッションのものになる。後続のセッションにその値を渡すと、
+    // 別セッションのプロバイダーでモデルを識別することになり、
+    // モデル ID だけなら失敗する判定を通ってしまう。
     registerSessionModel(this.sessionId, model, this.resolvedModelIdentity());
     if (this.ownsModelEnvSlot) {
       process.env['QWEN_CODE_MODEL'] = model;
@@ -7577,6 +9162,10 @@ export class Config {
    * tenant or a token-bearing host, and eight hex characters separate the
    * configurations without publishing where they point. The bare id stays the
    * readable half, so a mismatch still names the model a human recognises.
+   *
+   * 日本語
+   * モデル ID だけでは分からない接続先まで含めて、有効なモデルを識別する。
+   * モデル ID が一意なのは一つのプロバイダー設定の中だけ。認証種別やレジストリのエンドポイントが違えば、同じ名前のモデルでも実体が異なり得る。そのような組み合わせで「ID が同じなら同じモデル」と判断すると誤りになる。/review の差分レビューの基準点もこの判断を使い、同じモデルでレビュー済みとみなしたコードを省く。識別情報は永続化して表示するため、接続先をそのまま載せずハッシュにする。ベース URL にテナントやトークンを含むホストがあり得るが、8桁の16進文字なら接続先を公表せずに構成を区別できる。モデル ID 自体は読める部分として残し、食い違った場合にも利用者がモデルを把握できるようにする。
    */
   private resolvedModelIdentity(
     model = this.getModel(),
@@ -7602,6 +9191,9 @@ export class Config {
    * route-specific state and must invalidate it when a model/auth/endpoint
    * switch swaps the content generator — e.g. LlmChat's API-reported
    * token counts (#9454). Same identity ⇒ same serialization target.
+   *
+   * 日本語
+   * 有効なモデル経路の識別情報。たとえば LlmChat の API 報告によるトークン数（#9454）のように、経路固有の状態をキャッシュする側が、モデル、認証、エンドポイントの切り替えでジェネレーターが変わった場合にキャッシュを無効化するために使う。同じ識別情報なら、直列化の宛先も同じ。
    */
   getModelRouteIdentity(
     model?: string,
@@ -7614,6 +9206,9 @@ export class Config {
    * Returns the configured fast model selector when it resolves to an available
    * model. Bare selectors stay bare and authType-qualified selectors keep their
    * authType prefix so selector-aware runtime paths can route cross-auth calls.
+   *
+   * 日本語
+   * 設定した高速モデルの指定が利用可能なモデルに解決される場合、その指定を返す。認証種別のない指定はそのまま、authType 付きなら接頭辞を保つ。モデル指定を理解する実行経路が、認証種別をまたいで正しくリクエストを送れるようにするため。
    */
   getFastModel({ requirePinnedEndpoint = false } = {}): string | undefined {
     const selector = this.resolveFastModelSelector();
@@ -7679,6 +9274,10 @@ export class Config {
    * of collapsing to whichever entry the config listed first. Residual
    * ambiguity: a pin on the no-declared-baseUrl row cannot be told apart from
    * a pin on the declaring row and resolves to the declaring one.
+   *
+   * 日本語
+   * 永続化した補助モデルの指定（`authType:id\0<baseUrl>`）が固定するエンドポイントを、利用側が照合するレジストリの識別形式で返す。選択画面は各行で有効になる baseUrl を保存し、レジストリのキーとフォーク先ランタイムの判定は宣言された baseUrl を使う。エンドポイントの宣言がない項目は、修飾なしの指定で解決できるので接尾辞を付けない。どの設定項目にも一致しないエンドポイントは取り除く。モデルの設定自体を無効にせず、従来どおり最初の一致を選ぶ。
+   * 照合には選択画面が保存する有効な baseUrl を使うが、同じモデル ID の項目間で一意ではない。baseUrl 未宣言の行は、その認証種別の既定 URL を明示した行と同じ URL を使う。複数が一致したらエンドポイントを明示した行（`registryBaseUrl` が設定済み）を優先し、設定の並び順ではなく決まった行に再び関連付ける。未宣言の行を固定した場合と明示した行を固定した場合は引き続き区別できず、明示した行に解決される。
    */
   private pinnedAuxEndpoint(
     persisted: string | undefined,
@@ -7704,6 +9303,9 @@ export class Config {
   /**
    * Settings for the built-in WebSearch tool. Undefined when the feature was
    * never configured.
+   *
+   * 日本語
+   * 組み込みの WebSearch ツールの設定。一度も設定されていなければ undefined。
    */
   getWebSearchSettings(): WebSearchSettings | undefined {
     return this.webSearchSettings;
@@ -7712,6 +9314,9 @@ export class Config {
   /**
    * Mutable web_search call count for the current session, shared with
    * derived Configs and reset by {@link startNewSession}.
+   *
+   * 日本語
+   * 現在のセッションの、変更可能な web_search 呼び出し回数。派生 Config でも共有し、{@link startNewSession} でリセットする。
    */
   getWebSearchSessionUsage(): { calls: number } {
     return this.webSearchSessionUsage;
@@ -7745,6 +9350,9 @@ export class Config {
   /**
    * Update the fast model at runtime (e.g., when the user runs `/model --fast <model>`).
    * Pass undefined or an empty string to clear the fast model override.
+   *
+   * 日本語
+   * `/model --fast <model>` などで、実行中に高速モデルを変更する。undefined または空文字列を渡すと上書きが解除される。
    */
   setFastModel(model: string | undefined): void {
     this.fastModel = model || undefined;
@@ -7792,6 +9400,9 @@ export class Config {
    * Update the vision bridge model at runtime (e.g. `/model --vision <model>`).
    * Pass undefined or an empty string to clear the override and fall back to
    * same-provider auto-select.
+   *
+   * 日本語
+   * `/model --vision <model>` などで、実行中に画像ブリッジのモデルを変更する。undefined または空文字列を渡すと上書きを解除し、同じプロバイダー内での自動選択に戻る。
    */
   setVisionModel(model: string | undefined): void {
     this.visionModel = model || undefined;
@@ -7800,6 +9411,9 @@ export class Config {
   /**
    * Resolve the compaction model for chat compression (auto-compaction).
    * Priority: compactionModel (if set) → main model.
+   *
+   * 日本語
+   * チャット履歴の自動圧縮に使うモデルを解決する。compactionModel があれば優先し、なければメインモデルを使う。
    */
   getCompactionModel(): string | undefined {
     const selector = this.resolveCompactionModelSelector();
@@ -7861,6 +9475,9 @@ export class Config {
    * Update the compaction model at runtime (e.g. `/model --compaction <model>`).
    * Pass undefined or an empty string to clear the override and fall back to
    * the main model.
+   *
+   * 日本語
+   * `/model --compaction <model>` などで、実行中に圧縮モデルを変更する。undefined または空文字列を渡すと上書きを解除し、メインモデルに戻る。
    */
   setCompactionModel(model: string | undefined): void {
     this.compactionModel = model || undefined;
@@ -7869,6 +9486,9 @@ export class Config {
   /**
    * Update the image generation model and make the tool available immediately
    * when the selected provider route is valid.
+   *
+   * 日本語
+   * 画像生成モデルを更新する。選択されたプロバイダーへの経路が有効なら、すぐにツールを利用可能にする。
    */
   async setImageModel(model: string | undefined): Promise<void> {
     this.imageModel = model || undefined;
@@ -7886,6 +9506,9 @@ export class Config {
    * Return the ordered list of fallback model IDs configured for this session.
    * The list is already normalized (deduplicated, capped at 3, blanks removed).
    * Returns an empty array when no fallbacks are configured.
+   *
+   * 日本語
+   * このセッションに設定されたフォールバック先のモデル ID を順番どおり返す。重複や空項目の除去、最大3件への制限は適用済み。未設定なら空配列を返す。
    */
   getModelFallbacks(): readonly string[] {
     return this.modelFallbacks;
@@ -7895,6 +9518,9 @@ export class Config {
    * Whether the model fallback chain should consult the per-session model
    * health ledger (experimental, opt-in). When false the chain behaves exactly
    * as it did before the ledger existed.
+   *
+   * 日本語
+   * フォールバックの連鎖でセッションごとのモデル稼働状態の記録を参照するかどうか。実験機能で、明示的に有効化する。false なら記録導入前と同じように動く。
    */
   isModelAvailabilityTrackingEnabled(): boolean {
     return this.modelAvailabilityTracking;
@@ -7903,6 +9529,9 @@ export class Config {
   /**
    * Session-scoped model health ledger, created lazily. Only consulted when
    * `isModelAvailabilityTrackingEnabled()` is true.
+   *
+   * 日本語
+   * セッション単位のモデル稼働状態の記録。必要になったときに作成し、`isModelAvailabilityTrackingEnabled()` が true のときだけ参照する。
    */
   getModelAvailabilityService(): ModelAvailabilityService {
     this.modelAvailabilityService ??= new ModelAvailabilityService();
@@ -7913,10 +9542,16 @@ export class Config {
    * Read the active reasoning-effort tier from the live content-generator
    * config. Returns undefined when thinking is disabled (`reasoning: false`) or
    * no tier is set (the model/provider default applies).
+   *
+   * 日本語
+   * 使用中の推論強度を、実際のコンテンツジェネレーターの設定から読む。推論機能を無効にした場合（`reasoning: false`）、または強度が未設定でモデルやプロバイダーの既定値が適用される場合は undefined を返す。
    */
   getReasoningEffort(): ReasoningEffort | undefined {
     const reasoning = this.getContentGeneratorConfig()?.reasoning;
     // `!reasoning` already covers both `false` and `undefined` (both falsy).
+    //
+    // 日本語
+    // `!reasoning` はどちらも偽として扱われる `false` と `undefined` を含む。
     if (!reasoning) {
       return undefined;
     }
@@ -7931,6 +9566,9 @@ export class Config {
    * that will not reach the wire. The provider resolves extra_body before
    * samplingParams before the unified reasoning setting; same-layer explicit
    * effort still wins budget.
+   *
+   * 日本語
+   * 推論強度の段階を持つ Qwen 系列（qwen3.8-max、招待制の最新シリーズのプレビュー、qwen4）で、グローバルの強度より優先する DashScope の固定設定を返す。対話側は、実際のリクエストに含まれない強度を確認済みとする代わりに、適用結果を報告できる。プロバイダーは extra_body、samplingParams、共通の reasoning 設定の順で解決する。同じ層では明示的な強度が予算より優先する。
    */
   getReasoningEffortOverride(): ReasoningEffortOverride | undefined {
     const cfg = this.getContentGeneratorConfig();
@@ -7963,6 +9601,11 @@ export class Config {
       // An on-switch never blocks the tier — the wire drops the switch and
       // ships it — so only a request-level effort override can still shadow
       // the current tier from under it.
+      //
+      // 日本語
+      // オンのスイッチだけでは強度を無効にしない。実際のリクエストではスイッチを外し、
+      // 強度を送る。そのため、現在の強度を覆い隠せるのは
+      // リクエスト単位で指定した強度だけ。
       if (selected.source !== 'extra_body') {
         return undefined;
       }
@@ -7994,10 +9637,18 @@ export class Config {
    *
    * No-op when thinking is explicitly disabled (`reasoning: false`) so effort
    * cannot silently re-enable it.
+   *
+   * 日本語
+   * `/effort high` などで、実行中に推論強度を更新する。処理経路は各リクエストで `reasoning.effort` を読むので、使用中の設定をその場で変更すると認証の更新なしに次のターンで反映する。プロバイダーのアダプターは、モデルが対応する範囲に収める。undefined で上書きを解除し、モデルまたはプロバイダーの既定値に戻る。
+   * `reasoning: false` で明示的に推論を無効にしている場合は何もしない。強度変更で知らないうちに推論が再有効化されないようにする。
    */
   setReasoningEffort(effort: ReasoningEffort | undefined): void {
     // One rule for every config that carries the tier; a workflow agent's own
     // config goes through the same helper (see setGeneratorReasoningEffort).
+    //
+    // 日本語
+    // 強度を持つすべての設定に同じ規則を適用する。ワークフローエージェント自身の
+    // 設定も同じ関数を使う。setGeneratorReasoningEffort を参照。
     const applyEffort = (
       cfg: { reasoning?: ContentGeneratorConfig['reasoning'] } | undefined,
     ): void => {
@@ -8005,6 +9656,10 @@ export class Config {
     };
     // The main session and a runtime (sub-agent) content generator may hold
     // distinct config objects; update whichever the request path reads.
+    //
+    // 日本語
+    // メインセッションと実行時のサブエージェントのコンテンツジェネレーターは、
+    // 別の設定オブジェクトを持つ場合がある。リクエスト経路が読む方を更新する。
     applyEffort(this.contentGeneratorConfig);
     const runtimeCfg = getRuntimeContentGenerator()?.contentGeneratorConfig;
     if (runtimeCfg && runtimeCfg !== this.contentGeneratorConfig) {
@@ -8012,6 +9667,9 @@ export class Config {
     }
     if (this.modelPreferences === undefined || this.workspaceModelPreferences) {
       // Keep the rebuildable source in sync so a later refreshAuth keeps the tier.
+      //
+      // 日本語
+      // 後から refreshAuth しても強度が保たれるよう、再構築に使う設定元も同期する。
       applyEffort(this.modelsConfig?.getGenerationConfig());
     } else if (
       this.modelPreferenceDefaults &&
@@ -8033,6 +9691,9 @@ export class Config {
    * vs an `openai` `shared-model` primary — is a different model and stays
    * eligible. When the primary's auth type is unknown we can't disambiguate, so
    * fall back to a conservative bare-id match (never risk hitting the primary).
+   *
+   * 日本語
+   * `model` が現在のメインモデルと同じ項目かどうか。モデル ID だけでなく、プロバイダーの識別情報（認証種別と、双方にある場合は baseUrl）でも照合する。画像ブリッジの迂回対象はテキスト専用のメインモデルなので、そちらにはリクエストを送らない。別プロバイダーや別エンドポイントなら同じ ID でも別モデルとして扱い、たとえば `openai` の `shared-model` がメインであっても `anthropic:shared-model` は候補に残す。メインの認証種別が不明なら区別できないため、安全側に倒してモデル ID の一致だけで候補から外し、メインに送る危険を避ける。
    */
   isCurrentPrimaryModel(model: AvailableModel): boolean {
     if (model.id !== this.getModel()) return false;
@@ -8056,6 +9717,9 @@ export class Config {
    * be parsed, the pinned model isn't actually configured, or it points at the
    * text-only primary itself — those guards keep a stale/typo'd pin from firing
    * the bridge at an unreachable, or non-image-capable, model.
+   *
+   * 日本語
+   * `/model --vision` で明示した `visionModel` を、画像ブリッジに渡す選択結果へ変換する。選んだ ID に認証種別を付け、`runSideQuery` が正確なプロバイダー経路を解決できるようにする。送信先を知らせるためエンドポイントも検索する。明示設定がない、指定を解析できない、固定先モデルが実際には設定されていない、またはテキスト専用のメインモデル自体を指す場合は `undefined` を返す。呼び出し側は同じプロバイダー内の自動選択に戻るので、古い指定や誤記により到達できないモデルや画像非対応モデルに送らずに済む。
    */
   private resolveVisionModelSelection():
     | VisionBridgeModelSelection
@@ -8090,6 +9754,14 @@ export class Config {
     // the primary entry itself (the text-only model the bridge works around) —
     // via the provider-aware identity check so a cross-provider namesake stays
     // eligible.
+    //
+    // 日本語
+    // 以下の各条件に当たると指定を外す。そのままでは原因を特定しにくいので警告する。
+    // モデル選択専用の項目は対象外にする。`settings.json` の固定指定では
+    // スラッシュコマンドの絞り込みを通らないことがある。また、ブリッジが迂回する
+    // テキスト専用のメインモデルには送らない。プロバイダーを考慮した照合を使い、
+    // 別プロバイダーの同名モデルは対象に残す。
+    // ブリッジで使用できる候補として扱う。
     const routeMatches = this.getAllConfiguredModels().filter(
       (m) =>
         m.id === selector.modelId &&
@@ -8131,7 +9803,12 @@ export class Config {
    * never reaches across providers; an explicit override may). `runSideQuery`
    * resolves the chosen model's credentials by id.
    *
+   *
+   * 日本語
+   * 画像ブリッジのモデル。明示的な `visionModel`（`/model --vision`）があれば使用する。なければテキスト専用のメインモデルと同じプロバイダー内で、画像対応モデルを自動選択する。{@link selectVisionBridgeModel} を参照。自動で別のプロバイダーを選ぶことはなく、明示指定なら可能。`runSideQuery` は選んだモデルの認証情報を ID から解決する。
    * @returns The bridge model selection, or `undefined`.
+   *
+   * ブリッジの選択結果。選べなければ `undefined`。
    */
   getDefaultVisionBridgeModel(): VisionBridgeModelSelection | undefined {
     const explicit = this.resolveVisionModelSelection();
@@ -8151,6 +9828,9 @@ export class Config {
    * Per-attempt timeout in milliseconds for the vision bridge transcription
    * call. Resolves the `visionBridgeTimeoutMs` setting; `undefined` means the
    * bridge's built-in default applies.
+   *
+   * 日本語
+   * 画像ブリッジの文字起こし呼び出しで使用する、試行ごとのタイムアウト（ミリ秒）。`visionBridgeTimeoutMs` を解決する。`undefined` の場合はブリッジの組み込み既定値を使う。
    */
   getVisionBridgeTimeoutMs(): number | undefined {
     return this.visionBridgeTimeoutMs;
@@ -8159,6 +9839,9 @@ export class Config {
   /**
    * Update the vision bridge timeout at runtime (`/model --vision --timeout`).
    * Values the constructor would reject fall back to the built-in default.
+   *
+   * 日本語
+   * `/model --vision --timeout` により、実行中に画像ブリッジのタイムアウトを変更する。コンストラクターなら拒否する値では、組み込みの既定値に戻る。
    */
   setVisionBridgeTimeoutMs(timeoutMs: number | undefined): void {
     this.visionBridgeTimeoutMs = normalizeVisionBridgeTimeoutMs(timeoutMs);
@@ -8167,6 +9850,9 @@ export class Config {
   /**
    * Set model programmatically (e.g., VLM auto-switch, fallback).
    * Delegates to ModelsConfig.
+   *
+   * 日本語
+   * VLM への自動切り替えやフォールバックなどで、プログラムからモデルを設定する。処理は ModelsConfig に委ねる。
    */
   async setModel(
     newModel: string,
@@ -8174,6 +9860,9 @@ export class Config {
   ): Promise<void> {
     await this.modelsConfig.setModel(newModel, metadata);
     // Also update contentGeneratorConfig for hot-update compatibility
+    //
+    // 日本語
+    // ホット更新との互換性のため、contentGeneratorConfig も更新する。
     if (this.contentGeneratorConfig) {
       this.contentGeneratorConfig.model = newModel;
     }
@@ -8183,6 +9872,9 @@ export class Config {
   /**
    * Handle model change from ModelsConfig.
    * This updates the content generator config with the new model settings.
+   *
+   * 日本語
+   * ModelsConfig からのモデル変更を処理し、新しいモデル設定でコンテンツジェネレーターの設定を更新する。
    */
   private async handleModelChange(
     authType: AuthType,
@@ -8198,6 +9890,10 @@ export class Config {
 
     // Callers without model preferences keep the legacy live effort across
     // both the hot-update path and a full generator rebuild.
+    //
+    // 日本語
+    // モデル設定ストアがない呼び出し元は、ホット更新でもジェネレーター全体の再構築でも、
+    // 従来どおり使用中の強度を保持する。
     const priorWorkspacePreference =
       this.hasWorkspaceModelReasoningPreference();
     const priorReasoningEffort =
@@ -8209,6 +9905,11 @@ export class Config {
     // Keep full history (including thought parts) on model switch.
     // Some OpenAI-compatible reasoning models (e.g. DeepSeek) require
     // reasoning_content to be preserved across turns.
+    //
+    // 日本語
+    // モデルを切り替えても、思考のパートを含む履歴全体を保持する。
+    // DeepSeek など一部の OpenAI 互換の推論モデルは、
+    // ターンをまたいで reasoning_content を保存する必要がある。
 
     // Hot update path: only supported for qwen-oauth.
     // For other auth types we always refresh to recreate the ContentGenerator.
@@ -8217,6 +9918,15 @@ export class Config {
     // - Non-qwen providers may need to re-validate credentials / baseUrl / envKey.
     // - ModelsConfig.applyResolvedModelDefaults can clear or change credentials sources.
     // - Refresh keeps runtime behavior consistent and centralized.
+    //
+    // 日本語
+    // ホット更新に対応するのは qwen-oauth だけ。
+    // ほかの認証種別では、常に認証を更新して ContentGenerator を作り直す。
+    //
+    // その理由は以下のとおり。
+    // Qwen 以外のプロバイダーは、認証情報、baseUrl、envKey の再検証が必要な場合がある。
+    // ModelsConfig.applyResolvedModelDefaults が認証情報の参照元を消すか変える場合がある。
+    // 再構築により、実行時の挙動を揃えて一か所で管理できる。
     if (authType === AuthType.QWEN_OAUTH && !requiresRefresh) {
       const { config, sources } = resolveContentGeneratorConfigWithSources(
         this,
@@ -8252,6 +9962,11 @@ export class Config {
       // Hot-update fields (qwen-oauth models share the same auth + client).
       // The reasoning update above is conditional so legacy callers retain
       // their live tier when switching models.
+      //
+      // 日本語
+      // ホット更新するフィールド。qwen-oauth のモデルは認証情報とクライアントを共有する。
+      // 上の推論設定の更新には条件があるため、
+      // 従来の呼び出し元はモデルを切り替えても現在の強度を保持する。
       this.contentGeneratorConfig.reasoningRouteBaseUrl =
         config.reasoningRouteBaseUrl;
       this.contentGeneratorConfig.model = config.model;
@@ -8261,6 +9976,10 @@ export class Config {
         config.enableCacheControl;
       // Read by the DashScope metadata gate off this same object, so a
       // per-model override has to travel with the switch like the cache flags.
+      //
+      // 日本語
+      // DashScope のメタデータの判定がこの同じオブジェクトから値を読むため、
+      // モデルごとの上書きはキャッシュ用フラグと同じく、切り替え時に引き継ぐ。
       this.contentGeneratorConfig.enableRequestMetadata =
         config.enableRequestMetadata;
       this.contentGeneratorConfig.forceGlobalCacheScope =
@@ -8274,6 +9993,11 @@ export class Config {
       // Modalities are model-derived: a hot switch between oauth models with
       // different image support must update them, or the vision-bridge gate and
       // image-stripping read the previous model's modalities.
+      //
+      // 日本語
+      // 入力種別はモデルに由来する。画像対応が異なる OAuth モデル間でホット切り替えするなら、
+      // これも更新する必要がある。更新しないと、画像ブリッジの判定と画像除去が
+      // 前のモデルの入力種別を参照してしまう。
       this.contentGeneratorConfig.modalities = config.modalities;
       this.contentGeneratorConfig.imageDetail = config.imageDetail;
 
@@ -8343,6 +10067,17 @@ export class Config {
     // we captured off the still-intact live contentGeneratorConfig above. This is
     // a no-op when the new model disables thinking (`reasoning: false`), since
     // setReasoningEffort() skips that case and never silently re-enables it.
+    //
+    // 日本語
+    // 全体を更新する経路。`refreshAuth` は取得した推論強度を再適用するが、
+    // モデル切り替え時には、その取得結果はすでに古い。
+    // 先行する switchModel() が applyResolvedModelDefaults() を実行し、
+    // このコールバックより前に modelsConfig の `reasoning` を新しいモデルの定義値
+    // （多くのモデルでは undefined）で上書きしている。そのため refreshAuth は
+    // `undefined` を読み、強度を復元できない。上で上書きされていない実行中の
+    // contentGeneratorConfig から退避した `priorReasoningEffort` をここで再適用する。
+    // 新しいモデルで推論が無効（`reasoning: false`）なら何もしない。
+    // setReasoningEffort() がその場合を飛ばすため、推論を勝手に再有効化しない。
     const reuseSubscriptionModels =
       authType === AuthType.QWEN_SUBSCRIPTION &&
       this.contentGeneratorConfig.authType === authType &&
@@ -8362,6 +10097,9 @@ export class Config {
   /**
    * Get available models for the current authType.
    * Delegates to ModelsConfig.
+   *
+   * 日本語
+   * 現在の authType で利用可能なモデルを取得する。処理は ModelsConfig に委ねる。
    */
   getAvailableModels(): AvailableModel[] {
     return this.modelsConfig.getAvailableModels();
@@ -8370,6 +10108,9 @@ export class Config {
   /**
    * Get available models for a specific authType.
    * Delegates to ModelsConfig.
+   *
+   * 日本語
+   * 指定された authType で利用可能なモデルを取得する。処理は ModelsConfig に委ねる。
    */
   getAvailableModelsForAuthType(authType: AuthType): AvailableModel[] {
     return this.modelsConfig.getAvailableModelsForAuthType(authType);
@@ -8378,6 +10119,9 @@ export class Config {
   /**
    * Get all configured models across authTypes.
    * Delegates to ModelsConfig.
+   *
+   * 日本語
+   * すべての authType にわたって設定済みのモデルを取得する。処理は ModelsConfig に委ねる。
    */
   getAllConfiguredModels(authTypes?: AuthType[]): AvailableModel[] {
     return this.modelsConfig.getAllConfiguredModels(authTypes);
@@ -8387,6 +10131,9 @@ export class Config {
    * Get the fully resolved provider model config (generationConfig defaults
    * applied) for a specific modelProviders entry.
    * Delegates to ModelsConfig.
+   *
+   * 日本語
+   * 指定の modelProviders 項目について、generationConfig の既定値まで適用したプロバイダーのモデル設定を取得する。処理は ModelsConfig に委ねる。
    */
   getResolvedModelConfig(
     authType: AuthType,
@@ -8399,6 +10146,9 @@ export class Config {
   /**
    * Get the currently active runtime model snapshot.
    * Delegates to ModelsConfig.
+   *
+   * 日本語
+   * 現在の実行時モデルのスナップショットを取得する。処理は ModelsConfig に委ねる。
    */
   getActiveRuntimeModelSnapshot(): RuntimeModelSnapshot | undefined {
     return this.modelsConfig.getActiveRuntimeModelSnapshot();
@@ -8412,9 +10162,19 @@ export class Config {
    * This triggers a refresh of the ContentGenerator when required (always on authType changes).
    * For qwen-oauth model switches that are hot-update safe, this may update in place.
    *
+   *
+   * 日本語
+   * authType とモデルを切り替える。レジストリ上のモデルと実行時のモデルスナップショットの両方に対応する。
+   * 実行時モデルの modelId は `$runtime|${authType}|${modelId}` 形式にする。必要に応じて ContentGenerator を再構築し、authType が変わる場合は必ず再構築する。安全にホット更新できる qwen-oauth のモデル切り替えでは、その場で更新する場合がある。
    * @param authType - Target authentication type
+   *
+   * 切り替え先の認証種別。
    * @param modelId - Target model ID (or `$runtime|${authType}|${modelId}` for runtime models)
+   *
+   * 切り替え先のモデル ID。実行時モデルの場合は `$runtime|${authType}|${modelId}`。
    * @param options - Additional options like requireCachedCredentials
+   *
+   * requireCachedCredentials などの追加オプション。
    */
   async switchModel(
     authType: AuthType,
@@ -8433,6 +10193,9 @@ export class Config {
    * The autonomous spend window armed on each new Goal, as the runtime's
    * `tokenBudgetGrant`: a positive integer, or `Infinity` when the operator
    * set `goalTokenBudget` to `0` or `-1` (Goals then run unbounded).
+   *
+   * 日本語
+   * 新しいゴールごとに適用する、自律実行の消費上限。ランタイムには `tokenBudgetGrant` として渡す。正の整数か、運用者が `goalTokenBudget` を `0` または `-1` にした場合は `Infinity`。その場合、ゴールはトークン上限なしで動く。
    */
   getGoalTokenBudgetGrant(): number {
     return this.goalTokenBudgetGrant;
@@ -8442,6 +10205,9 @@ export class Config {
    * The Goal-turn window armed on each new Goal, as the runtime's
    * `turnBudgetGrant`: a positive integer, or `Infinity` when no ceiling is
    * configured (the default).
+   *
+   * 日本語
+   * 新しいゴールごとに適用するターン上限。ランタイムには `turnBudgetGrant` として渡す。正の整数か、上限未設定（既定）の場合は `Infinity`。
    */
   getGoalTurnBudgetGrant(): number {
     return this.goalTurnBudgetGrant;
@@ -8451,6 +10217,9 @@ export class Config {
    * The active-time window armed on each new Goal, in milliseconds, as the
    * runtime's `activeTimeBudgetGrantMs`: a positive number, or `Infinity`
    * when no ceiling is configured (the default).
+   *
+   * 日本語
+   * 新しいゴールごとに適用するアクティブ時間の上限（ミリ秒）。ランタイムには `activeTimeBudgetGrantMs` として渡す。正の数か、上限未設定（既定）の場合は `Infinity`。
    */
   getGoalActiveTimeBudgetGrantMs(): number {
     return this.goalActiveTimeBudgetGrantMs;
@@ -8539,6 +10308,9 @@ export class Config {
             fs.unlinkSync(to);
           } catch {
             // Best-effort cleanup; surface the original fallback failure.
+            //
+            // 日本語
+            // 可能な範囲で後片付けし、フォールバック時の元の失敗を報告する。
           }
         }
         throw fallbackError;
@@ -8630,6 +10402,9 @@ export class Config {
     }
     if (this.sessionExecutionEngine === 'managed') {
       // Its Runtime worker is bound to the directory it was admitted in.
+      //
+      // 日本語
+      // Runtime ワーカーは、開始が許可されたときのディレクトリに固定されている。
       throw new Error('A Managed session cannot change its directory.');
     }
     if (
@@ -8664,6 +10439,11 @@ export class Config {
       // ACP path: validate realpath matches expected without calling
       // process.chdir — guards against TOCTOU swaps between the trust
       // check and the config state update.
+      //
+      // 日本語
+      // ACP の経路では、process.chdir を呼ばずに実パスが期待値と一致することを検証する。
+      // 信頼判定と Config の状態更新の間に参照先が変わる
+      // TOCTOU に対処するため。
       const actualCanonical = fs.realpathSync(targetPath);
       if (actualCanonical !== expected) {
         throw new Error(
@@ -8700,6 +10480,11 @@ export class Config {
     // The pr-bound callback is registered once at session init; relocation
     // resets the service, so carry it onto the replacement instance — a
     // later `gh pr create` in this session must still reach the bridge.
+    //
+    // 日本語
+    // PR への関連付けのコールバックはセッション初期化時に一度だけ登録する。
+    // ワークスペースの移動でサービスが置き換わるので、新しいインスタンスに引き継ぐ。
+    // このセッションで後から実行した `gh pr create` も引き続きブリッジに通知する必要がある。
     const sessionPrBoundCallback =
       this.sessionService?.getSessionPrBoundCallback();
     const sessionGoalChangedCallback =
@@ -8724,6 +10509,12 @@ export class Config {
     // refresh below throws (returned as memoryRefreshError), nothing
     // reassigns it, and the stale text keeps routing to search_memory while
     // the reset mode leaves that tool undeclared.
+    //
+    // 日本語
+    // プロンプトは前のワークスペースのルートに合わせて構築済み。
+    // 下の再読み込みが例外になると memoryRefreshError を返し、
+    // プロンプトを設定し直さない。その結果、古いテキストが search_memory に誘導するが、
+    // リセット後のモードではそのツールが宣言されていない。
     this.autoMemoryPrompt = '';
     this.autoMemoryContext = '';
 
@@ -8753,6 +10544,9 @@ export class Config {
    * inject into the model (see {@link pendingStartupWorktreeNotice}). Called
    * from `llm.tsx` right after `loadCliConfig` when `--worktree` produced
    * a valid worktree. Pass `null` to clear (rarely needed).
+   *
+   * 日本語
+   * 次のユーザープロンプトで一度だけモデルに挿入するコンテキストを保管する。{@link pendingStartupWorktreeNotice} を参照。`--worktree` で有効なワークツリーを作成した場合、`llm.tsx` が `loadCliConfig` の直後に呼ぶ。消去するには `null` を渡す。通常は不要。
    */
   setPendingStartupWorktreeNotice(notice: string | null): void {
     this.pendingStartupWorktreeNotice = notice;
@@ -8764,6 +10558,9 @@ export class Config {
    * headless / ACP) calls this on the model's first prompt; a non-null
    * return means the entry point should NOT additionally call
    * `restoreWorktreeContext()` for that prompt — startup overrides resume.
+   *
+   * 日本語
+   * 起動時のワークツリーについて保留中の通知を読み、消去する。通常どおり通知がなければ `null` を返す。TUI、ヘッドレス、ACP の各入口はモデルへの最初のプロンプトで呼び出す。`null` でなければ、そのプロンプトでは `restoreWorktreeContext()` を追加で呼ばない。起動時の指定が再開時の指定より優先する。
    */
   consumePendingStartupWorktreeNotice(): string | null {
     const v = this.pendingStartupWorktreeNotice;
@@ -8819,6 +10616,9 @@ export class Config {
    * Shuts down the Config and releases all resources.
    * This method is idempotent and safe to call multiple times.
    * It handles the case where initialization was not completed.
+   *
+   * 日本語
+   * Config を終了し、すべてのリソースを解放する。繰り返し安全に呼び出せる。初期化が完了していない場合も扱う。
    */
   async shutdown(options?: {
     shutdownTelemetry?: boolean;
@@ -8827,6 +10627,10 @@ export class Config {
   }): Promise<void> {
     // Derived Configs share parent resources; any replacement resource a profile
     // installs is owned and cleaned up by that profile.
+    //
+    // 日本語
+    // 派生 Config は親のリソースを共有する。用途別の設定が別のリソースを入れた場合は、
+    // その設定が所有し、後片付けも行う。
     if (isDerivedConfig(this)) return;
     this.shutdownRequested = true;
     this.workflowModeEpoch++;
@@ -8834,17 +10638,29 @@ export class Config {
     this.workflowModeListeners.clear();
     // What the session confirmed for autofix-pr ends with it: a daemon that
     // loads it again under the same id asks again.
+    //
+    // 日本語
+    // セッションで確認した autofix-pr の承認はセッションの終了まで。
+    // デーモンが同じ ID で読み込み直したら再度確認する。
     forgetAutofixPrSession(this.sessionId);
     void this.shutdownExecutionEnvironments().catch(() => undefined);
     this.settingsWatcher?.stopWatching();
     // Only a Config with a Runtime waits for it, so others close their
     // writer as soon as they did.
+    //
+    // 日本語
+    // Runtime を持つ Config だけがその終了を待つ。
+    // ほかの Config は、これまでどおりすぐに書き込み側を閉じる。
     if (this.managedRuntimeEnvironment || this.managedRuntimeClosing) {
       try {
         await this.closeManagedRuntime();
       } catch (error) {
         // A stop the registry cannot prove is reported, not fatal: M5c
         // keeps the engine quarantined on it.
+        //
+        // 日本語
+        // レジストリが停止を確認できなければ報告するが、致命的なエラーにはしない。
+        // M5c がそれを理由にエンジンの隔離を維持する。
         this.debugLogger.error(
           'Failed to stop the Managed Runtime worker:',
           error,
@@ -8872,6 +10688,9 @@ export class Config {
           await this.chatRecordingService?.flush();
         } catch {
           // Best-effort — don't block shutdown
+          //
+          // 日本語
+          // 可能な範囲で処理し、終了を妨げない。
         }
       }
 
@@ -8900,6 +10719,9 @@ export class Config {
         await this.initializationPromise;
       } catch {
         // Partial initialization still needs resource cleanup.
+        //
+        // 日本語
+        // 途中までしか初期化されていなくても、リソースの後片付けは必要。
       }
     } else if (this.initializationPromise && !this.initializationSettled) {
       this.scheduleResourceShutdownAfterInitialization();
@@ -8956,6 +10778,12 @@ export class Config {
       // initialization, so it is released here whenever that step completed —
       // in daemon mode, where one process serves many sessions, an unreleased
       // entry per session is a leak that grows for the life of the process.
+      //
+      // 日本語
+      // このセッションのプロジェクトディレクトリの登録を取り除く。初期化時に登録するので、
+      // その段階まで完了していればここで解除する。
+      // デーモンモードでは一つのプロセスが多くのセッションを扱うため、
+      // セッションごとに登録を残すと、プロセスが動く間ずっと増え続ける。
       if (this.sessionProjectDirRegistered) {
         unregisterSessionProjectDir(this.sessionId);
         this.sessionProjectDirRegistered = false;
@@ -8963,6 +10791,11 @@ export class Config {
       // Drop this session's model registry entry. It is registered at
       // construction (publishModelEnv), so it is released on every shutdown —
       // same daemon-mode leak rationale as the project dir above.
+      //
+      // 日本語
+      // このセッションのモデルの登録を取り除く。構築時に publishModelEnv で登録するので、
+      // 終了のたびに解除する。
+      // デーモンでの蓄積を防ぐ理由は、上のプロジェクトディレクトリと同じ。
       unregisterSessionModel(this.sessionId);
 
       if (Object.hasOwn(this, 'goalRuntime')) {
@@ -8975,6 +10808,10 @@ export class Config {
         this.goalTurnHostUnbind = undefined;
         // Shutting down before the writer arrived: nothing will ever run
         // the deferred restore, so settle it rather than strand awaiters.
+        //
+        // 日本語
+        // 書き込み側が用意される前に終了するので、保留中の復元は実行されない。
+        // 待機する呼び出しが取り残されないよう、復元の結果を確定させる。
         this.settlePendingGoalRestore(
           new GoalPersistenceUnavailableError(
             'Config shut down before the session writer became available',
@@ -8991,6 +10828,16 @@ export class Config {
       // servers are the leak from #14751. Derived Configs never receive a
       // client, so the guard is the client itself. Kept out of the shared
       // try below so a stop() rejection can't skip the remaining cleanup.
+      //
+      // 日本語
+      // 残りの後片付けより前に、このセッションの言語サーバーを停止する。
+      // Config は初期化完了前からクライアントを持てる。
+      // loadCliConfig がサーバーを起動し、その後クライアントを設定するため。
+      // `initialized` を条件にすると、起動途中で終わったセッションをちょうど取り逃す。
+      // デーモンがそのまま動き、残ったサーバーが
+      // #14751 のリソース漏れになる。派生 Config にはクライアントを渡さないので、
+      // クライアント自体の有無を条件にする。stop() が失敗しても
+      // 残りの後片付けを省かないよう、下の共通 try とは分けている。
       try {
         await this.lspClient?.stop?.();
       } catch (lspStopError) {
@@ -9076,6 +10923,9 @@ export class Config {
    * Swaps the active output style. Callers that change it mid-session must
    * follow up with `LlmClient.refreshSystemInstruction()`, since the style
    * lives in the stable layer of an already-bound system instruction.
+   *
+   * 日本語
+   * 有効な出力スタイルを切り替える。セッション途中で変更する呼び出し元は、続けて `LlmClient.refreshSystemInstruction()` を実行する。出力スタイルは、すでに設定されたシステム指示の固定層にあるため。
    */
   setOutputStyle(style: OutputStyleDefinition | undefined): void {
     this.outputStyle = style;
@@ -9119,6 +10969,12 @@ export class Config {
    * CLI callers (loadCliConfig) already pre-merge argv into permissionsAllow
    * before constructing Config, so those fields will be empty for CLI usage.
    * SDK callers construct Config directly and rely on allowedTools.
+   *
+   * 日本語
+   * PermissionManager 向けにマージ済みの許可ルールを返す。
+   * 全スコープの永続ルールである settings.permissions.allow と、SDK または引数から自動承認する allowedTools をマージし、PermissionManager に正式な一覧を一つ渡す。
+   * coreTools は意図的に含めない。一覧にあるツールだけを登録するための指定であり、自動承認はしない。PermissionManager.coreToolsAllowList が別途処理する。
+   * CLI の loadCliConfig は Config を作る前に引数を permissionsAllow へマージするので、CLI では引数由来のフィールドが空になる。SDK は Config を直接構築するため、allowedTools を参照する。
    */
   getPermissionsAllow(): string[] {
     const base = this.permissionsAllow ?? [];
@@ -9143,6 +10999,10 @@ export class Config {
    * an active allowlist that names nothing, which defers every
    * non-exempt tool. Consumed by
    * `PermissionManager.getToolRegistrationStatus` (#9827).
+   *
+   * 日本語
+   * `settings.tools.eager` の許可リストを返す。既定で即時読み込みされるツールのうち、最初のモデルリクエストでスキーマを使えるものの名前を含む。
+   * `undefined` は未設定で、制限なし。空配列は何も許可しない有効な一覧になり、例外を除くすべてのツールを遅延対象にする。`PermissionManager.getToolRegistrationStatus` が使う（#9827）。
    */
   getEagerTools(): readonly string[] | undefined {
     return this.eagerTools;
@@ -9156,6 +11016,9 @@ export class Config {
    *   - excludeTools param (SDK / argv blocklist)
    *
    * CLI callers pre-merge argv.excludeTools into permissionsDeny.
+   *
+   * 日本語
+   * PermissionManager 向けに、settings.permissions.deny（全スコープの永続ルール）と、SDK または引数の除外リストである excludeTools をマージした拒否ルールを返す。CLI の呼び出し元は argv.excludeTools を事前に permissionsDeny にマージする。
    */
   getPermissionsDeny(): string[] {
     const base = this.permissionsDeny ?? [];
@@ -9176,6 +11039,9 @@ export class Config {
    * Returns the pre-merged list of slash command names that should be hidden
    * from the CLI surface. Callers should treat this as a case-insensitive
    * denylist; `CommandService.create` handles the normalization.
+   *
+   * 日本語
+   * CLI で非表示にする、マージ済みのスラッシュコマンド名を返す。呼び出し側は大文字と小文字を区別しない拒否リストとして扱う。`CommandService.create` が正規化する。
    */
   getDisabledSlashCommands(): readonly string[] {
     return this.disabledSlashCommands;
@@ -9188,12 +11054,16 @@ export class Config {
    * mutations are visible without restarting the process.
    *
    * Names are lower-cased. Empty set when no provider was supplied.
+   *
+   * 日本語
+   * 現時点で無効にされているスキル名の集合を返す。固定したスナップショットを返す `getDisabledSlashCommands()` と異なり、構築時の提供関数を呼ぶ。CLI の `LoadedSettings` の変更が再起動せず反映される。
+   * 名前は小文字。提供関数がなければ空の集合を返す。
    */
   getDisabledSkillNames(): ReadonlySet<string> {
     return this.disabledSkillNamesProvider?.() ?? EMPTY_DISABLED_SKILL_NAMES;
   }
 
-  /** True when a startup migration-warning provider was attached. */
+  /** True when a startup migration-warning provider was attached. （起動時の移行警告を提供する関数が設定されていれば true。） */
   hasSkillSettingsListsProvider(): boolean {
     return this.skillSettingsListsProvider !== null;
   }
@@ -9210,6 +11080,13 @@ export class Config {
     // workspace extension-skill store both key on the authored spelling, so
     // that is what the ownership lookup and the stored state are asked for.
     // `authoredName` is absent whenever the two spellings are the same.
+    //
+    // 日本語
+    // 一つのスキルに二通りの名前がある。`name` はレジストリの識別子で、
+    // 拡張スキルでは所有元も含む（`rust:pdf`）。
+    // マニフェストも、ワークスペースの拡張スキルの保存先も定義時の名前をキーにするため、
+    // 所有元の検索や保存済み状態を取得する際は定義時の名前を使う。
+    // 両者が同じ場合は `authoredName` がない。
     if (
       skill.level === 'bundled' &&
       skill.name === 'generated-ui' &&
@@ -9236,6 +11113,12 @@ export class Config {
     // un-block it. `skills.enabled` is a grant and matches the registry
     // identity only: a bare `enabled: ['pdf']` opens nothing once `pdf` is
     // registered as `rust:pdf`.
+    //
+    // 日本語
+    // 制限はどちらの名前にも適用するので、改名によって解除されることはない。
+    // `skills.enabled` は許可を与える設定で、レジストリの識別子だけに一致する。
+    // `pdf` が `rust:pdf` として登録されると、修飾なしの
+    // `enabled: ['pdf']` では何も有効化しない。
     const disabledNames = this.getDisabledSkillNames();
     if (
       skillRestrictionNames(skill).some((entry) => disabledNames.has(entry))
@@ -9255,6 +11138,9 @@ export class Config {
   /**
    * Returns skill discovery levels excluded through
    * `settings.skills.disabledLevels`.
+   *
+   * 日本語
+   * `settings.skills.disabledLevels` で読み込みから除外したスキル探索階層を返す。
    */
   getDisabledSkillLevels(): ReadonlySet<SkillLevel> {
     return this.disabledSkillLevels;
@@ -9264,6 +11150,9 @@ export class Config {
    * Returns additional skill directories from `settings.skills.directories`.
    * Paths are raw (unexpanded); consumers must handle `~` expansion
    * (see `SkillManager.getSkillsBaseDirs`).
+   *
+   * 日本語
+   * `settings.skills.directories` にあるスキルの追加ディレクトリを返す。パスは未展開なので、利用側が `~` の展開を行う。`SkillManager.getSkillsBaseDirs` を参照。
    */
   getCustomSkillDirs(): readonly string[] {
     return this.customSkillDirs;
@@ -9290,6 +11179,12 @@ export class Config {
    *
    * See `disabledTools` in ConfigParameters and `setDisabledTools`
    * for the runtime sync entry point.
+   *
+   * 日本語
+   * この Config の ToolRegistry から除外するツール名の、読み取り専用の集合を返す。`ToolRegistry.registerTool` と `ToolRegistry.registerFactory` が登録を省くために使う。
+   * スナップショットは `setDisabledTools()` で置き換えられる。デーモンの `setWorkspaceToolEnabled` ルートは、`tools.disabled` を書いた後に集合を再同期できる。同期しないと、切り替えて再起動するという文書上の手順でも、初期化時のスナップショットが使われて無効にした MCP ツールが再登録される。
+   * 登録済みツールは遡って解除しない。`ToolRegistry` が集合を見るのは登録時だけなので、セッション途中の無効化は次の `registerTool` 呼び出し（ACP の次の子プロセスや MCP の再検出など）に反映する。ツールを切り替えても使用中のツールの登録は解除しない、という仕様に沿う。
+   * ConfigParameters の `disabledTools` と、実行中の同期には `setDisabledTools` を参照。
    */
   getDisabledTools(): ReadonlySet<string> {
     return this.disabledTools;
@@ -9302,6 +11197,10 @@ export class Config {
    * These tools bypass `shouldDefer` in `getFunctionDeclarations()`
    * and are excluded from `getDeferredToolSummary()` so they appear
    * as first-class tools to the model.
+   *
+   * 日本語
+   * セッションの開始時から公開する遅延ツール名。`settings.tools.visible` から取得する。
+   * `getFunctionDeclarations()` では `shouldDefer` を通さず、`getDeferredToolSummary()` の一覧からも除外し、モデルに通常のツールとして見せる。
    */
   getVisibleTools(): ReadonlySet<string> {
     return this.visibleTools;
@@ -9311,6 +11210,9 @@ export class Config {
    * Percentage of the context window used as the session-start budget for
    * preloading deferred tools. See
    * {@link ConfigParameters.toolSearchThreshold}.
+   *
+   * 日本語
+   * セッション開始時に遅延ツールを事前に公開する予算として使う、コンテキストウィンドウに対する割合。{@link ConfigParameters.toolSearchThreshold} を参照。
    */
   getToolSearchThreshold(): number {
     return this.toolSearchThreshold;
@@ -9341,6 +11243,10 @@ export class Config {
    * `ToolRegistry` consults the set at registration time only, which
    * matches the documented "toggling does not unregister live tools"
    * contract.
+   *
+   * 日本語
+   * ワークスペース設定から取り込んだ新しい `disabledTools` の集合で、プロセス内のスナップショットを置き換える。`qwen serve` の変更経路（`setWorkspaceToolEnabled` から ACP の `qwen/control/...` を経てここへ）から使う。設定ファイルを正とし、メモリ内の Config を同期することで、次の MCP 再検出やツール登録に最新の切り替えを反映する。
+   * 登録済みのツールは遡って解除しない。`ToolRegistry` は登録時だけ集合を確認するため、切り替えで使用中のツールの登録を解除しない、という仕様に沿う。
    */
   setDisabledTools(disabled: ReadonlySet<string>): void {
     this.disabledTools = new Set(disabled);
@@ -9365,6 +11271,10 @@ export class Config {
    * Eagerly instantiated by `QwenAgent` (per Q6 resolved); the
    * pool itself is lazy w.r.t. actual MCP work — it spawns nothing
    * until the first `acquire()` from a session.
+   *
+   * 日本語
+   * デーモンモードの `QwenAgent` が渡す、任意のワークスペース共用 MCP トランスポートプール。ある場合は外側の `ToolRegistry` が `McpClientManager` に渡す。マネージャーは SDK 以外の MCP サーバーの検出をプールに委ね、セッション専用の `McpClient` は起動しない。単独の `qwen` ではデーモンを使わず、`undefined` のままなのでマネージャーは従来どおり動く。
+   * `QwenAgent` が事前にプールを作る（Q6 の決定に従う）が、プール自体の MCP 処理は遅延する。最初にセッションが `acquire()` を呼ぶまで、何も起動しない。
    */
   private mcpTransportPool?: import('../tools/mcp-transport-pool.js').McpTransportPool;
 
@@ -9386,6 +11296,9 @@ export class Config {
    * `McpClientManager.addRuntimeMcpServer` to detect shadow-over-
    * settings (a runtime entry whose name collides with a pre-existing
    * settings entry).
+   *
+   * 日本語
+   * T2.8。設定層の未加工の MCP サーバーマップを返す。実行時の上書きや拡張機能の追加分は含めない。`McpClientManager.addRuntimeMcpServer` が、実行時の名前が既存設定のサーバー名と衝突するかの検出に使う。
    */
   getSettingsMcpServers(): Record<string, MCPServerConfig> | undefined {
     return this.mcpServers;
@@ -9395,6 +11308,9 @@ export class Config {
    * Session-injected + `--mcp-config` ("top-tier") servers captured at boot, so
    * the hot-reload subscriber can re-assemble the effective MCP map exactly the
    * way boot did. See sub-task 3 and `assembleMcpServers`.
+   *
+   * 日本語
+   * セッションから渡されたサーバーと `--mcp-config` のサーバーを最高優先度として起動時に記録する。それにより、ホットリロード時も起動時と全く同じ方法で有効な MCP サーバーマップを再構築できる。サブタスク3と `assembleMcpServers` を参照。
    */
   getTopTierMcpServers(): Record<string, MCPServerConfig> | undefined {
     return this.topTierMcpServers;
@@ -9407,6 +11323,9 @@ export class Config {
    * server is "configured" regardless of allow-list / excluded / pending gating
    * (used to classify why a server is unavailable — see
    * {@link getMcpServerUnavailableReason}).
+   *
+   * 日本語
+   * 設定、拡張機能、実行時の上書きをマージした、接続可否の絞り込み前の MCP サーバーマップ。`getMcpServers()` はこのマップに `allowedMcpServers` の絞り込みを適用する。絞り込み前の形式では、許可リスト、除外、承認待ちの状態にかかわらず、サーバーが設定済みか分かる。使えない理由の分類に使う。{@link getMcpServerUnavailableReason} を参照。
    */
   private getMergedMcpServers(
     includeBundledGeneratedUi = true,
@@ -9431,6 +11350,9 @@ export class Config {
     }
 
     // T2.8 — runtime layer wins over settings + extensions (shadow semantics)
+    //
+    // 日本語
+    // T2.8。実行時の層が、設定と拡張機能の同名項目を覆い隠す。
     for (const [name, cfg] of this.runtimeMcpServers) {
       mcpServers[name] = cfg;
     }
@@ -9447,6 +11369,10 @@ export class Config {
 
   // A channel session the daemon creates for an IM bot comes through the
   // daemon bridge too, but its user reads the reply in the IM client.
+  //
+  // 日本語
+  // デーモンが IM ボット用に作ったチャネルセッションもデーモンのブリッジを通るが、
+  // その利用者は IM クライアントで返信を読む。
   private rendersMcpApps(): boolean {
     return this.mcpAppHostSupported && this.sessionSourceType !== 'channel';
   }
@@ -9517,6 +11443,10 @@ export class Config {
     };
     // A disabled setting or a client without MCP Apps is an expected state,
     // and so is any reason while the feature is only on by default.
+    //
+    // 日本語
+    // 設定で無効になっている場合やクライアントに MCP Apps がない場合は想定内。
+    // 機能が単に既定で有効な場合も、使えない理由はどれも想定内として扱う。
     if (
       reason &&
       reason !== 'setting-disabled' &&
@@ -9582,6 +11512,16 @@ export class Config {
     // Still runs through the `allowedMcpServers` filter below like any other
     // source — safe mode isn't an exemption from a session's own
     // `--allowed-mcp-server-names` upper bound (Copilot review, PR #7827).
+    //
+    // 日本語
+    // セーフモードが信頼しないのは settings.json、拡張機能、プロジェクトの `.mcp.json` など、
+    // 呼び出し元の明示指定とは別のローカル状態である。
+    // ACP の `session/new` の `mcpServers` や `--mcp-config` に由来する
+    // `topTierMcpServers` は呼び出し単位の明示指定なので、セーフモードでも残る。
+    // 通常は `getMergedMcpServers()` が取り込むほかの設定は除く。
+    // ほかの入力元と同様に、下の `allowedMcpServers` の絞り込みは引き続き適用する。
+    // セーフモードでも、セッション固有の
+    // `--allowed-mcp-server-names` の上限は守る（Copilot レビュー、PR #7827）。
     let mcpServers = this.isSafeMode()
       ? { ...this.topTierMcpServers }
       : this.getMergedMcpServers();
@@ -9603,6 +11543,11 @@ export class Config {
     // Note: We no longer filter out excluded servers here.
     // The UI layer should check isMcpServerDisabled() to determine
     // whether to show a server as disabled.
+    //
+    // 日本語
+    // 除外対象のサーバーは、ここではもう取り除かない。
+    // UI 層は isMcpServerDisabled() を確認して、
+    // サーバーを無効として表示するか決める。
 
     return mcpServers;
   }
@@ -9629,6 +11574,15 @@ export class Config {
     // getMcpServers() merge (user/project config wins, then first active
     // extension) without rebuilding the merged map — this predicate runs per
     // server in discovery loops and on every resource read.
+    //
+    // 日本語
+    // 拡張機能に同梱されたサーバーは、その拡張の設定から個別に無効化できる。
+    // 実際にサーバーを提供した拡張機能だけを確認するため、
+    // ユーザー設定に上書きされたものなど、別の入力元にある同名サーバーは影響を受けない。
+    // 所有元の検索は getMcpServers() のマージ順に従う。
+    // ユーザーまたはプロジェクトの設定が先で、次に有効な拡張機能の先頭が優先する。
+    // サーバーの検出中やリソースの読み取りのたびに呼ぶ判定なので、
+    // マージ済みのマップ自体は再構築しない。
     if (this.mcpServers?.[serverName]) return false;
     for (const extension of this.getActiveExtensions()) {
       if (extension.config.mcpServers?.[serverName]) {
@@ -9647,6 +11601,9 @@ export class Config {
    * approved (pending or rejected). The discovery layer skips these BEFORE any
    * stdio spawn / transport / health check, so inspecting an untrusted
    * `.mcp.json` has no side effects. See issue #4615.
+   *
+   * 日本語
+   * ユーザーがまだ承認していない（保留中または却下した）、プロジェクトスコープ（`.mcp.json`）のサーバーでは true。検出処理は stdio の起動、通信、健全性チェックより先に除外するため、信頼されていない `.mcp.json` を確認しても副作用が起きない。#4615 を参照。
    */
   isMcpServerPendingApproval(serverName: string): boolean {
     return this.pendingMcpServers?.includes(serverName) ?? false;
@@ -9657,6 +11614,9 @@ export class Config {
    * it mid-session (via the startup dialog), so a subsequent
    * `discoverToolsForServer` connects it instead of skipping it. See issue
    * #4615. No-op for servers that were never pending.
+   *
+   * 日本語
+   * 起動時のダイアログなどで、ユーザーがセッション途中に承認したプロジェクトサーバーを承認待ちの集合から除く。次の `discoverToolsForServer` がそのサーバーに接続するようにする。#4615 を参照。もともと承認待ちでなければ何もしない。
    */
   approveMcpServerForSession(serverName: string): void {
     if (!this.pendingMcpServers) {
@@ -9675,6 +11635,9 @@ export class Config {
    * The hooks block this session's approval gate covers, as loaded at
    * startup. An approval decision carrying a hash must match this exact
    * subject; a different hash names a block nobody here reviewed.
+   *
+   * 日本語
+   * 起動時に読み込んだ、このセッションの承認判定の対象となるフックのブロック。ハッシュ付きの承認結果は、この対象と完全に一致する必要がある。別のハッシュは、ここでは確認していないブロックを指す。
    */
   getProjectHooksApprovalSubject():
     | ConfigParameters['projectHooksApprovalSubject']
@@ -9695,12 +11658,19 @@ export class Config {
   /**
    * Set by the CLI when the user decides on the project hooks mid-session
    * (approval dialog, `/hooks` reload). Takes effect on the next hook reload.
+   *
+   * 日本語
+   * 起動時の確認ダイアログや `/hooks` の再読み込みで、ユーザーがセッション途中にプロジェクトフックの可否を決定すると CLI が設定する。次にフックを読み直した際に反映する。
    */
   setProjectHooksPendingApproval(pending: boolean, rejected = false): void {
     this.projectHooksPendingApproval = pending;
     this.projectHooksRejected = rejected;
     // A mid-session decision supersedes the startup approval state: clearing
     // the gate here means the user just approved this exact block.
+    //
+    // 日本語
+    // セッション途中の決定は起動時の承認状態より優先する。
+    // ここで承認待ちを解除した場合、ユーザーはその正確なブロックを承認したことになる。
     this.projectHooksApproved = !pending && !rejected;
   }
 
@@ -9726,6 +11696,9 @@ export class Config {
    * REPLACES (not merges) so removals take effect. The runtime overlay
    * ({@link addRuntimeMcpServer}) and extension contributions are unaffected —
    * {@link getMcpServers} still layers them on top. See sub-task 3.
+   *
+   * 日本語
+   * 実行時のホットリロードで、設定層の MCP サーバーマップを置き換える。{@link addMcpServers} と異なり、`initialized` の判定を通らず、削除も反映されるようマージではなく置き換える。実行時の上書き（{@link addRuntimeMcpServer}）と拡張機能からの追加は影響を受けず、{@link getMcpServers} がそれらを引き続き重ねる。サブタスク3を参照。
    */
   setMcpServers(servers: Record<string, MCPServerConfig> | undefined): void {
     this.assertGeneratedUiServerNotReplaced(servers);
@@ -9739,6 +11712,9 @@ export class Config {
    * set, {@link getMcpServers} only yields servers whose name is in this list.
    * `allowedMcpServers` is consulted as a filter inside `getMcpServers()`, so
    * without this setter an allow-list edit would silently require a restart.
+   *
+   * 日本語
+   * 実行中のホットリロードで MCP サーバー名の許可リストを置き換える。設定すると、{@link getMcpServers} は名前が一覧に含まれるサーバーだけを返す。`allowedMcpServers` は `getMcpServers()` の中で絞り込みに使うため、このセッターがないと許可リストの編集が再起動まで通知なしに反映されない。
    */
   setAllowedMcpServers(allowed: string[] | undefined): void {
     this.allowedMcpServers = allowed;
@@ -9753,6 +11729,9 @@ export class Config {
    * or undefined if the flag was not passed. The hot-reload recompute caps the
    * settings-derived allow-list to this so a runtime settings edit can narrow
    * MCP admission but never widen it beyond what the launch flag permitted.
+   *
+   * 日本語
+   * 起動時の `--allowed-mcp-server-names` CLI フラグだけで決まる上限。フラグがなければ undefined。ホットリロード時は設定由来の許可リストにこの上限を適用するため、実行中の編集で許可範囲を狭めることはできても、起動フラグが許した範囲より広げることはできない。
    */
   getCliAllowedMcpServerNames(): string[] | undefined {
     return this.cliAllowedMcpServerNames;
@@ -9763,6 +11742,9 @@ export class Config {
    * (hot-reload). The discovery layer skips these BEFORE any connection side
    * effect, so a hot-reload must recompute them (#4615) lest it connect a
    * newly-added but unapproved `.mcp.json`/workspace server.
+   *
+   * 日本語
+   * 実行時のホットリロードで、承認待ちの MCP サーバー名の集合を置き換える。検出処理は接続に伴う副作用が起きる前に除外するので、再読み込み時も承認待ちを再計算する必要がある（#4615）。そうしないと、新規追加された未承認の `.mcp.json` やワークスペースのサーバーに接続してしまう。
    */
   setPendingMcpServers(pending: string[] | undefined): void {
     this.pendingMcpServers = pending;
@@ -9773,6 +11755,9 @@ export class Config {
    * used by the hot-reload subscriber as the pre-image to diff against. Paired
    * with {@link setExcludedMcpServers} / {@link setAllowedMcpServers} /
    * {@link setPendingMcpServers}.
+   *
+   * 日本語
+   * 検出処理が接続可否を判断する三つの一覧のスナップショット。ホットリロードの購読側が変更前の状態と比較するために使う。{@link setExcludedMcpServers}、{@link setAllowedMcpServers}、{@link setPendingMcpServers} と対になる。
    */
   getMcpGating(): {
     excluded?: string[];
@@ -9793,12 +11778,15 @@ export class Config {
    * gate — a server that is still configured but excluded / not-allowed /
    * pending is reported via {@link getMcpServerUnavailableReason} instead.
    * Consumed by the tool-not-found path.
+   *
+   * 日本語
+   * 実行中の再構成によってこのセッションの設定から削除され、その後再追加されていない MCP サーバー名。削除とは、設定、拡張機能、実行時設定をマージしたマップから消えたことを指す。設定が残っているのに除外、許可リスト外、または承認待ちで接続できない場合は {@link getMcpServerUnavailableReason} で報告する。ツールが見つからない場合の処理で使う。
    */
   getRecentlyRemovedMcpServers(): string[] {
     return [...this.recentlyRemovedMcpServers];
   }
 
-  /** All configured MCP server names (merged, before admission gating). */
+  /** All configured MCP server names (merged, before admission gating). （接続可否の絞り込みを適用する前の、マージ済みの全 MCP サーバー名。） */
   getMcpServerNames(): string[] {
     return Object.keys(this.getMergedMcpServers());
   }
@@ -9814,6 +11802,13 @@ export class Config {
    * - `not_allowed`: filtered out by the `mcp.allowed` allow-list.
    * - `excluded`: in the `mcp.excluded` list.
    * - `pending_approval`: a gated server awaiting approval (#4615).
+   *
+   * 日本語
+   * 指定した MCP サーバーのツールを現在使えない理由。サーバーが設定済みで接続を許可されていれば `undefined`。この場合、ツールがないのは実際に見つからないか、切断しているためで、接続可否の判定が原因ではない。ツールが見つからない場合に、適切な復旧方法を説明できるようにする。
+   * - `removed` はこのセッションで設定から削除された。{@link getRecentlyRemovedMcpServers} を参照。
+   * - `not_allowed` は `mcp.allowed` の許可リストにない。
+   * - `excluded` は `mcp.excluded` に入っている。
+   * - `pending_approval` は承認が必要なサーバーがまだ承認されていない（#4615）。
    */
   getMcpServerUnavailableReason(
     serverName: string,
@@ -9839,6 +11834,9 @@ export class Config {
    * "reconcile in progress" guard serializes against a concurrent caller (e.g.
    * `/reload`): a request arriving mid-flight is coalesced into a single
    * follow-up pass so the latest config always wins. See sub-task 3.
+   *
+   * 日本語
+   * 設定層の新しい MCP マップを適用し、稼働中の接続を差分で更新する。追加したものに接続し、削除したものは切断し、変更したものを再起動する。変更のないサーバーには触れない。{@link initialize} の前には安全に何もしない。処理中の印を共有して、`/reload` などの並行呼び出しを直列化する。実行中に届いた要求を後続の処理一回にまとめ、常に最新設定を適用する。サブタスク3を参照。
    */
   async reinitializeMcpServers(
     servers: Record<string, MCPServerConfig> | undefined,
@@ -9857,6 +11855,14 @@ export class Config {
     // admission gates (allowed/excluded/pending), so the diff is unaffected by
     // the gating setters the hot-reload caller applied just before this — no
     // pre-gating snapshot needed. Re-added names self-heal.
+    //
+    // 日本語
+    // このセッションのマージ済みマップから削除したサーバーを追跡する。
+    // ツールが見つからない場合に、接続可否の判定とは区別して
+    // 「このセッションで削除された」と伝えるため。マージ済みマップは
+    // 許可、除外、承認待ちの判定から独立しているので、
+    // ホットリロードから直前に各判定のセッターが呼ばれても、差分は影響を受けない。
+    // 判定前のスナップショットは不要。再追加した名前は削除済みの一覧から消える。
     const prevConfigured = new Set(Object.keys(this.getMergedMcpServers()));
     this.setMcpServers(servers);
     const nextConfigured = new Set(Object.keys(this.getMergedMcpServers()));
@@ -9880,6 +11886,9 @@ export class Config {
     }
     if (!this.initialized) {
       // No tool registry yet — boot-time discovery will pick up the new map.
+      //
+      // 日本語
+      // ツールレジストリがまだなければ、起動時の検出が新しいマップを読み込む。
       this.debugLogger.debug(
         '[mcp-hot-reload] not initialized yet — deferring to boot-time discovery (no-op)',
       );
@@ -9891,6 +11900,12 @@ export class Config {
       // advanced so its drain loop runs again with the latest config, and
       // await that in-flight pass — NOT a resolved promise — so this caller
       // does not proceed before its coalesced change is actually reconciled.
+      //
+      // 日本語
+      // 再構成の処理中なので変更をまとめる。目標の状態が変わったことを記録し、
+      // 実行中の処理が最新の設定で再度走るようにする。
+      // 解決済みの Promise ではなく、実行中の処理自体を待たせる。
+      // これにより今回の変更が実際に反映される前に呼び出し元が先へ進まない。
       this.mcpReconcilePending = true;
       this.debugLogger.debug(
         '[mcp-hot-reload] reconcile already in flight — coalescing into a follow-up pass',
@@ -9900,6 +11915,9 @@ export class Config {
     this.mcpReconcileInProgress = true;
     const registry = this.getToolRegistry();
     // Assign before the first await so a coalesced caller can await this pass.
+    //
+    // 日本語
+    // 最初の await より前に設定し、まとめられた後続の呼び出しがこの処理を待てるようにする。
     const runReconcile = (async () => {
       try {
         this.debugLogger.debug(
@@ -9910,6 +11928,10 @@ export class Config {
           .discoverAllMcpToolsIncremental(this);
         // The pool path returns an in-flight promise, so re-run after any
         // coalesced change to ensure the latest effective config is applied.
+        //
+        // 日本語
+        // プールの経路は実行中の Promise を返す。まとめられた変更があれば再実行し、
+        // 最新の有効設定が適用されるようにする。
         let pass = 1;
         while (this.mcpReconcilePending) {
           this.mcpReconcilePending = false;
@@ -9934,12 +11956,18 @@ export class Config {
       } finally {
         this.mcpReconcileInProgress = false;
         // A failed pass must not leak a pending drain into the next reconcile.
+        //
+        // 日本語
+        // 処理に失敗した場合は、保留した後続処理を次回の再構成に持ち越さない。
         this.mcpReconcilePending = false;
         this.mcpReconcilePromise = undefined;
       }
     })();
     this.mcpReconcilePromise = runReconcile;
     // Propagate failure to this caller and every coalesced caller.
+    //
+    // 日本語
+    // 今回の呼び出し元と、同じ処理を待つすべての呼び出し元に失敗を伝える。
     await runReconcile;
   }
 
@@ -9949,6 +11977,9 @@ export class Config {
    * `initialized` guard — the whole point is post-init mutation from the
    * daemon surface. `getMcpServers()` will overlay these entries on top
    * of the settings layer (Task 5).
+   *
+   * 日本語
+   * 実行時だけの MCP サーバーを追加する。`addMcpServers` と異なり、設定層の `this.mcpServers` を変更せず、`initialized` による制限も適用しない。初期化後にデーモンから変更できることが目的。`getMcpServers()` はこれらの項目を設定層の上に重ねる（タスク5）。
    */
   addRuntimeMcpServer(name: string, config: MCPServerConfig): void {
     this.assertGeneratedUiServerNotReplaced({ [name]: config });
@@ -9969,6 +12000,10 @@ export class Config {
    * Config so a session created AFTER a client MCP server was registered still
    * discovers the client-hosted tools. Empty when nothing was runtime-added,
    * so the inheritance step is a no-op in the common case.
+   *
+   * 日本語
+   * `addRuntimeMcpServer` で追加した実行時専用 MCP サーバーのスナップショット。呼び出し側が内部のマップを変更できないよう、浅いコピーを返す。
+   * 逆方向ツールチャネル（#5626）。`newSessionConfig` で作るセッション用 Config は初期化やワークスペース用の Config から独立しており、`loadCliConfig` が再読み込みする設定層の外にある実行時追加分は読み直さない。デーモンはこのゲッターで初期化用 Config の実行時 MCP サーバーを新しいセッションへ引き継ぐ。クライアント MCP サーバーの登録後に作ったセッションも、クライアント側のツールを検出できる。実行時の追加がなければ空なので、通常は引き継ぎ時に何も起きない。
    */
   getRuntimeMcpServers(): Record<string, MCPServerConfig> {
     return Object.fromEntries(this.runtimeMcpServers);
@@ -9978,6 +12013,9 @@ export class Config {
    * Remove a runtime-only MCP server previously added via
    * `addRuntimeMcpServer`. Returns `true` if the entry existed and was
    * removed, `false` otherwise.
+   *
+   * 日本語
+   * 以前に `addRuntimeMcpServer` で追加した実行時専用 MCP サーバーを削除する。項目が存在して削除したら `true`、それ以外は `false` を返す。
    */
   removeRuntimeMcpServer(name: string): boolean {
     return this.runtimeMcpServers.delete(name);
@@ -10042,6 +12080,9 @@ export class Config {
 
   /**
    * Allows wiring an LSP client after Config construction but before initialize().
+   *
+   * 日本語
+   * Config の構築後、initialize() の前に LSP クライアントを設定できるようにする。
    */
   setLspClient(client: LspClient | undefined): void {
     if (this.shellExecutionSandbox && client)
@@ -10129,6 +12170,10 @@ export class Config {
    *
    * `undefined` until `startChat` records it, which the prompt builder reads as
    * "every tool is declared" and renders exactly as it did before gating.
+   *
+   * 日本語
+   * セッションのシステムプロンプトを作った時点でモデルに宣言したツール名。システムプロンプトはこの集合でツール固有の文面を出すか決める（#12032）。`/context` も同じ集合を参照し、レジストリの現在の内容ではなく、リクエストに実際に含まれるシステムプロンプトを表示する。セッション途中で ToolSearch がツールを公開すると、プロンプトを組み直さず宣言だけを書き換えるため、両者は実際に食い違う。
+   * `startChat` が記録するまでは `undefined`。プロンプトの組み立ては「全ツールが宣言済み」と解釈し、この制御を導入する前と同じ表示にする。
    */
   getPromptToolSnapshot(): ReadonlySet<string> | undefined {
     return this.promptToolSnapshot;
@@ -10146,15 +12191,19 @@ export class Config {
     this.promptAgentReachable = reachable;
   }
 
-  /** Managed-memory policy for the system prompt, without legacy indexes. */
+  /** Managed-memory policy for the system prompt, without legacy indexes. （システムプロンプト用の管理メモリポリシー。旧形式の索引は含まない。） */
   getAutoMemoryPrompt(): string {
     return this.autoMemoryPrompt;
   }
 
-  /** Latest legacy catalog; scoped maintenance configs suppress it. */
+  /** Latest legacy catalog; scoped maintenance configs suppress it. （最新の旧形式のカタログ。範囲を限定したメンテナンス用 Config では出さない。） */
   getAutoMemoryContext(): string {
     // Scoped maintenance configs override the policy getter to suppress session
     // memory. Respect that override rather than inheriting the parent's catalog.
+    //
+    // 日本語
+    // 範囲を限定したメンテナンス用 Config は、セッションメモリを出さないため、
+    // ポリシーのゲッターを上書きする。親のカタログを継承せず、その上書きを尊重する。
     return this.memoryRecallMode === 'legacy' && this.getAutoMemoryPrompt()
       ? this.autoMemoryContext
       : '';
@@ -10183,6 +12232,12 @@ export class Config {
     // prompt is built from scans, not these indexes, so a tier that cannot be
     // read or written (EACCES, a rejected root) must not block the
     // transition — the failed tier's staleness is visible to the next scan.
+    //
+    // 日本語
+    // 索引の再構築は旧形式の MEMORY.md を更新する。構造化プロンプトは
+    // 索引ではなく実ファイルの走査から作るため、EACCES やルートの拒否などで
+    // 読み書きできない階層があっても切り替え自体は止めない。
+    // 次の走査で、その階層の内容が古いことを確認できる。
     await Promise.all(
       [
         ...getProjectMetadataMigrationRoots(
@@ -10290,7 +12345,7 @@ export class Config {
     this.setMemoryFileCount(count);
   }
 
-  /** Display paths of the currently loaded context (memory) files. */
+  /** Display paths of the currently loaded context (memory) files. （現在読み込んでいるコンテキスト（メモリ）ファイルの表示用パス。） */
   getContextFilePaths(): string[] {
     return this.loadedContextFilePaths;
   }
@@ -10313,6 +12368,9 @@ export class Config {
   /**
    * Register a callback invoked whenever the arena manager changes.
    * Pass `null` to unsubscribe. Only one subscriber is supported.
+   *
+   * 日本語
+   * Arena マネージャーが変更されるたびに呼ぶコールバックを登録する。`null` で登録を解除する。登録できるのは一つ。
    */
   onArenaManagerChange(
     cb: ((manager: ArenaManager | null) => void) | null,
@@ -10329,6 +12387,9 @@ export class Config {
   }
 
   // ─── Team Manager ──────────────────────────────────────────
+  //
+  // 日本語
+  // チームマネージャー。
 
   getTeamManager(): TeamManager | null {
     return this.teamManager;
@@ -10347,6 +12408,9 @@ export class Config {
    * Register a callback invoked whenever the team manager changes.
    * Pass `null` to unsubscribe a previously registered callback.
    * Multiple subscribers are supported.
+   *
+   * 日本語
+   * チームマネージャーの変更時に呼ぶコールバックを登録する。以前登録したコールバックを解除するには `null` を渡す。複数の購読者に対応する。
    */
   onTeamManagerChange(
     cb: ((manager: TeamManager | null) => void) | null,
@@ -10370,6 +12434,9 @@ export class Config {
 
   /**
    * Clean up Team runtime — stops all teammates and clears state.
+   *
+   * 日本語
+   * チームのランタイムを後片付けし、全チームメイトを停止して状態を消す。
    */
   async cleanupTeamRuntime(): Promise<void> {
     if (isDerivedConfig(this)) {
@@ -10384,7 +12451,7 @@ export class Config {
     this.setTeamContext(null);
   }
 
-  /** The worktree settings for consumers beyond symlink-only callers. */
+  /** The worktree settings for consumers beyond symlink-only callers. （シンボリックリンク以外の処理でも使うワークツリー設定。） */
   getWorktreeSettings(): Readonly<WorktreeSettings> {
     return this.worktreeSettings;
   }
@@ -10392,6 +12459,9 @@ export class Config {
   /**
    * Configured `worktree.root` relative path (undefined when using default
    * `.qwen/worktrees`).
+   *
+   * 日本語
+   * 設定した `worktree.root` の相対パス。既定の `.qwen/worktrees` を使う場合は undefined。
    */
   getWorktreeRoot(): string | undefined {
     return this.getWorktreeSettings().root;
@@ -10401,6 +12471,9 @@ export class Config {
    * Convenience accessor for `worktree.symlinkDirectories` — returns an
    * empty array when the setting is unset, so callers can pass the
    * result directly into the GitWorktreeService loop without nullchecks.
+   *
+   * 日本語
+   * `worktree.symlinkDirectories` を簡単に取り出すためのアクセサー。未設定なら空配列を返すので、呼び出し元は null を調べずに GitWorktreeService のループへそのまま渡せる。
    */
   getWorktreeSymlinkDirectories(): readonly string[] {
     return this.getWorktreeSettings().symlinkDirectories ?? [];
@@ -10409,6 +12482,9 @@ export class Config {
   /**
    * Clean up Arena runtime. When `force` is true (e.g., /arena select --discard),
    * always removes worktrees regardless of preserveArtifacts.
+   *
+   * 日本語
+   * Arena ランタイムを後片付けする。/arena select --discard などで `force` が true なら、preserveArtifacts に関係なくワークツリーを削除する。
    */
   async cleanupArenaRuntime(force?: boolean): Promise<void> {
     if (isDerivedConfig(this)) {
@@ -10440,6 +12516,9 @@ export class Config {
   /**
    * Returns the AUTO approval mode classifier settings (hints + environment).
    * Returns an empty object when no settings are configured.
+   *
+   * 日本語
+   * AUTO 承認モードの分類器の設定（ヒントと環境情報）を返す。未設定なら空のオブジェクト。
    */
   getAutoModeSettings(): AutoModeSettings {
     return this.permissionsAutoMode;
@@ -10449,6 +12528,9 @@ export class Config {
    * Returns the AUTO mode denialTracking state for the current session.
    * Used by the scheduler to decide whether to fall back from classifier
    * evaluation to manual approval. Session-scoped, never persisted.
+   *
+   * 日本語
+   * 現在のセッションにおける AUTO モードの denialTracking 状態を返す。スケジューラーは分類器での評価から手動承認に切り替えるかを決めるために使う。セッション単位で、永続化しない。
    */
   getAutoModeDenialState(): AutoModeDenialState {
     return this.autoModeDenialState;
@@ -10458,6 +12540,9 @@ export class Config {
    * Replace the AUTO mode denialTracking state. Caller produces the new
    * state via one of the pure transitions in `permissions/denialTracking.ts`
    * (recordAllow / recordBlock / recordUnavailable / recordFallback*).
+   *
+   * 日本語
+   * AUTO モードの denialTracking 状態を置き換える。呼び出し元は `permissions/denialTracking.ts` の純粋な状態遷移（recordAllow、recordBlock、recordUnavailable、recordFallback*）のいずれかで新しい状態を作る。
    */
   setAutoModeDenialState(state: AutoModeDenialState): void {
     this.autoModeDenialState = state;
@@ -10466,6 +12551,9 @@ export class Config {
   /**
    * Returns the approval mode that was active before entering plan mode.
    * Falls back to DEFAULT if no pre-plan mode was recorded.
+   *
+   * 日本語
+   * プランモードへ入る前に有効だった承認モードを返す。記録がなければ DEFAULT を使う。
    */
   getPrePlanMode(): ApprovalMode {
     return this.prePlanMode ?? ApprovalMode.DEFAULT;
@@ -10557,14 +12645,21 @@ export class Config {
        * Every other PLAN → non-PLAN transition (Shift+Tab, /approval-mode,
        * /plan, ACP setSessionMode, confirm-and-switch) is a manual exit the
        * model was never told about, and queues a one-shot system reminder.
+       *
+       * 日本語
+       * ExitPlanModeTool が、ユーザーまたはリーダーが承認したプラン終了時に設定する。セッション全体のワークフローリビジョンに印を付けられるのはルートの Session Config だけ。派生したエージェント用 Config でも固有の終了通知は消去する。Shift+Tab、/approval-mode、/plan、ACP の setSessionMode、確認して切り替える操作など、ほかの PLAN から非 PLAN への遷移は、モデルに知らせていない手動終了であり、一度限りのシステム通知をキューに入れる。
        */
       fromApprovedPlanExit?: boolean;
-      /** Suppress a synthetic restore exit notice without approving the plan. */
+      /** Suppress a synthetic restore exit notice without approving the plan. （プランを承認せずに、復元処理が合成したプラン終了通知を出さないようにする。） */
       fromSessionRestore?: boolean;
     },
   ): void {
     // Specialized execution overlays install an own method that owns
     // child-local approval state; a bare derived Config must stay immutable.
+    //
+    // 日本語
+    // 専用の実行用上書き層では、子の承認状態を管理する独自メソッドを設定する。
+    // 単に派生しただけの Config は変更できないままにする。
     if (
       isDerivedConfig(this) &&
       !Object.prototype.hasOwnProperty.call(this, 'setApprovalMode')
@@ -10574,6 +12669,10 @@ export class Config {
     if (
       // Optional call: per-agent configs built over a partial parent (e.g.
       // InProcessBackend's) may not carry the method.
+      //
+      // 日本語
+      // メソッドがあれば呼ぶ。InProcessBackend など、一部だけを持つ親から組み立てた
+      // エージェントごとの Config には、このメソッドがない場合がある。
       this.isSessionAgentSession?.() === true &&
       mode !== ApprovalMode.DEFAULT &&
       mode !== ApprovalMode.PLAN
@@ -10596,6 +12695,15 @@ export class Config {
     // until initialize() is called, so skip the hook on early-startup
     // mode changes (the strip will happen via initialize for AUTO-default
     // sessions).
+    //
+    // 日本語
+    // AUTO に入ると、Bash インタープリターのワイルドカードや Agent、
+    // Skill の無条件許可など、広すぎる許可ルールを除く。AUTO から出ると復元する。
+    // ディスク上の設定は一切変更せず、
+    // 有効な PermissionManager のルール集合だけを実行時に調整する。
+    // initialize() までは PermissionManager が `null` なので、起動初期のモード変更では省く。
+    // AUTO が既定のセッションでは、initialize の段階で
+    // 除去を実行する。
     const fromMode = this.approvalMode;
     if (this.permissionManager) {
       if (mode === ApprovalMode.AUTO && fromMode !== ApprovalMode.AUTO) {
@@ -10606,6 +12714,10 @@ export class Config {
     }
     // Update all mode bookkeeping only after fallible transition work has
     // succeeded, so callers never observe a partially applied mode change.
+    //
+    // 日本語
+    // 失敗し得る切り替え処理がすべて成功してから、モードの管理情報を更新する。
+    // 途中まで反映した変更を、呼び出し側に見せないため。
     let noticeEvent =
       Config.prototype.getManualPlanExitNoticeEventState.call(this);
     if (!Object.prototype.hasOwnProperty.call(this, 'approvalMode')) {
@@ -10634,6 +12746,9 @@ export class Config {
       }
     }
     // Any deliberate mode change invalidates the AUTO denialTracking signal.
+    //
+    // 日本語
+    // 意図的なモード変更があれば、AUTO の denialTracking の判断材料を無効にする。
     if (fromMode !== mode) {
       this.autoModeDenialState = resetDenialState();
       // ...and the session-commit registry behind the AUTO-mode
@@ -10654,6 +12769,26 @@ export class Config {
       // in — and PLAN cannot execute a commit, so the excursion cannot add an
       // exemption either. Clearing on it bought nothing and cost the agent a
       // false block on its own commit, with no escape from inside AUTO.
+      //
+      // 日本語
+      // AUTO の `git commit --amend` の例外を支える、セッション内コミットの登録も同様。
+      // セッション終了やモード切り替えで消去するという仕様に従う。
+      // ユーザーがエージェントの無人実行の範囲を決め直す境界をまたいで、
+      // 例外を持ち越してはいけない。
+      // 消去は安全側に働く。実際にモードが変わった場合に限り、
+      // 一部の呼び出し元が同じ値を再設定しても、使用中の登録が消えないようにする。
+      // 上のワークフローリビジョン記録と同じく、ルートの Config だけが消去する。
+      // 派生の上書き層の `setApprovalMode` はここに処理を委ねるが、
+      // サブエージェントが自分のモードを変えるのは子の内部だけの判断であり、
+      // ルートセッションの自律性は変わらない。ここで消去してしまうと、
+      // ルート自身のコミットが「このセッションでエージェントが作ったものではない」と誤って拒否された。
+      //
+      // 同じ理由で、PLAN は入る側と出る側の両方で除外する。
+      // モデルは AUTO から `enter_plan_mode` を呼べ、`exit_plan_mode` は AUTO に戻す。
+      // 往復で実際に二回の遷移が起きても、最初の承認方針に戻る。
+      // また PLAN 中はコミットできず、一時的に移っても例外は追加できない。
+      // この往復で消去しても利点がなく、
+      // 自分のコミットを誤って拒否されても AUTO 内では解除できなくなる。
       if (
         !isDerivedConfig(this) &&
         mode !== ApprovalMode.PLAN &&
@@ -10674,6 +12809,9 @@ export class Config {
 
   /**
    * Claims the latest manual plan-exit notice for this conversation.
+   *
+   * 日本語
+   * この会話に向けた直近の手動プラン終了通知を引き取る。
    */
   takePendingManualPlanExitNotice(): ManualPlanExitNotice | undefined {
     const event = Config.prototype.getManualPlanExitNoticeEventState.call(this);
@@ -10719,6 +12857,9 @@ export class Config {
 
   /**
    * Returns the directory where this session's plan file is stored.
+   *
+   * 日本語
+   * このセッションのプランファイルを保存するディレクトリを返す。
    */
   getPlansDir(): string {
     return this.plansDir;
@@ -10734,11 +12875,19 @@ export class Config {
    * workspace. A teammate whose cwd differs from the parent project root
    * would otherwise fail the assertion, and `savePlanBestEffort` would
    * swallow the throw into a debug warning, silently dropping the plan.
+   *
+   * 日本語
+   * プランディレクトリの状態（`plansDirectoryConfigured` と `plansDir`）は、正規の Config コンストラクターが設定する。派生 Config はプロトタイプチェーンで継承する。派生エージェントやワークツリー向けの設定は `targetDir` を自分のワークスペースに結び直すが、プランファイルは所有側のプランディレクトリに残る。そのため、ディレクトリの範囲の検査は派生先ではなくプラン所有者のプロジェクトルートを使う。そうしなければ、親と作業ディレクトリが異なるチームメイトが検査に失敗する。`savePlanBestEffort` は例外をデバッグ警告に変えるため、プランが事実上通知なしで捨てられてしまう。
    */
   private getPlansAnchorTargetDir(): string {
     // The canonical Config owns `plansDirectoryConfigured`; a derived
     // Config that owns it is its own anchor. Otherwise walk the prototype
     // chain to the plans-owning base.
+    //
+    // 日本語
+    // 正規の Config は `plansDirectoryConfigured` を自身のプロパティとして持つ。
+    // 派生 Config が自身で持つ場合はその Config を基準にする。
+    // それ以外は、プランを所有する Config に達するまでプロトタイプをたどる。
     if (
       Object.prototype.hasOwnProperty.call(this, 'plansDirectoryConfigured')
     ) {
@@ -10840,6 +12989,9 @@ export class Config {
 
   /**
    * Returns the file path for this session's plan file.
+   *
+   * 日本語
+   * このセッションのプランファイルのパスを返す。
    */
   getPlanFilePath(): string {
     return path.join(
@@ -10850,6 +13002,9 @@ export class Config {
 
   /**
    * Saves a plan to disk for the current session.
+   *
+   * 日本語
+   * 現在のセッションのプランをディスクに保存する。
    */
   savePlan(plan: string): void {
     this.assertPlansDirWithinTargetDir();
@@ -10858,6 +13013,10 @@ export class Config {
     fs.mkdirSync(dir, { recursive: true });
     // Write to a temp file first, then atomically rename to avoid
     // leaving a corrupted file if the process crashes mid-write.
+    //
+    // 日本語
+    // まず一時ファイルに書き、その後アトミックに名前を変更する。
+    // 書き込み中にプロセスが落ちても、壊れたファイルを残さない。
     const tmpPath = filePath + '.tmp';
     fs.writeFileSync(tmpPath, plan, 'utf-8');
     try {
@@ -10877,6 +13036,9 @@ export class Config {
         fs.unlinkSync(filePath);
       } catch {
         // Ignore rollback errors; the containment check already failed.
+        //
+        // 日本語
+        // この時点でディレクトリ範囲の検査は失敗しているので、ロールバックのエラーは無視する。
       }
       throw err;
     }
@@ -10884,6 +13046,9 @@ export class Config {
 
   /**
    * Loads the plan for the current session, or returns undefined if none exists.
+   *
+   * 日本語
+   * 現在のセッションのプランを読み込む。存在しなければ undefined を返す。
    */
   loadPlan(): string | undefined {
     this.assertPlansDirWithinTargetDir();
@@ -10984,6 +13149,9 @@ export class Config {
    * Whether to inject W3C `traceparent` on outbound `fetch` requests
    * (LLM SDKs, MCP, WebFetch, etc.). Default false — see
    * `OutboundCorrelationSettings` for rationale.
+   *
+   * 日本語
+   * LLM SDK、MCP、WebFetch などの外向きの `fetch` に W3C の `traceparent` を追加するかどうか。既定値は false。理由は `OutboundCorrelationSettings` を参照。
    */
   getOutboundCorrelationPropagateTraceContext(): boolean {
     return this.outboundCorrelationSettings.propagateTraceContext ?? false;
@@ -10993,6 +13161,9 @@ export class Config {
    * Whether `customHeaders` values may carry runtime placeholders. See
    * {@link OutboundCorrelationSettings.allowDynamicHeaderValues}; consumed by
    * `core/outbound-dynamic-headers.ts`.
+   *
+   * 日本語
+   * `customHeaders` の値が実行時プレースホルダーを含められるかどうか。{@link OutboundCorrelationSettings.allowDynamicHeaderValues} を参照。`core/outbound-dynamic-headers.ts` が使う。
    */
   getOutboundAllowDynamicHeaderValues(): boolean {
     return this.outboundCorrelationSettings.allowDynamicHeaderValues ?? false;
@@ -11062,6 +13233,9 @@ export class Config {
    * authoritative plan; an isolated cron/notification/Goal turn that rewrites
    * the plan under its own owner must not re-deliver the foreground's stale
    * snapshot.
+   *
+   * 日本語
+   * 最後にセッションのプランファイルへ実際に書き込んだ `todo_write` の、プロンプト ID の所有者。フォアグラウンドの最新プロンプトが正式なプランを引き続き所有するときだけ、継続の判定が登録済みのリマインダーを引き継ぐ。cron、通知、ゴールなどの独立したターンが自分の所有者でプランを書き換えた場合、フォアグラウンド側の古いスナップショットを再送してはならない。
    */
   getActiveTodoPlanWriterOwner(): string | undefined {
     return this.activeTodoPlanWriterOwner;
@@ -11072,6 +13246,9 @@ export class Config {
    * Called only from the real write path of `todo_write` (never the no-op
    * `isDeepStrictEqual` short-circuit), so a foreign no-op write cannot
    * suppress a still-accurate continuation.
+   *
+   * 日本語
+   * セッションのプランファイルへ直前に書き込んだプロンプト ID の所有者を記録する。`todo_write` が実際に書く場合だけ呼ぶ。`isDeepStrictEqual` で書き込みを省く場合は呼ばないため、別の所有者が同じ内容を書こうとしても、まだ正しい継続情報が消えない。
    */
   recordActiveTodoPlanWriter(promptId: string): void {
     this.activeTodoPlanWriterOwner = this.getActiveTodoWorkChainOwner(promptId);
@@ -11086,6 +13263,9 @@ export class Config {
    * Agent tool result returns (delegation advanced the plan while the parent
    * earned only one tool turn, so the cadence cannot come due on its own).
    * Both always need the context and reset the cadence.
+   *
+   * 日本語
+   * 挿入用のリマインダーを取得し、ACTIVE_TODO_REMINDER_REFRESH_TURNS 回のツールターンごとにだけ再送する。挿入した内容は履歴に残るため、毎ターン挿入するとコンテキストがツールターン数に比例して増える。`force` は、再試行や関連する自動ターンの開始時、および最上位の Agent ツールの結果が返るターン途中に使う。委譲先がプランを進めても親のツールターンは一回だけなので、通常の間隔では再送されないため。いずれも必ず内容を渡し、再送間隔をリセットする。
    */
   takeActiveTodoReminder(promptId: string, force = false): string | undefined {
     const owner = this.getActiveTodoWorkChainOwner(promptId);
@@ -11107,6 +13287,9 @@ export class Config {
     if (reminder) {
       reminders.set(owner, reminder);
       // The todo_write result itself just presented the full state.
+      //
+      // 日本語
+      // 直前の todo_write の結果に、状態の全体が含まれている。
       this.getOwnActiveTodoReminderTurns().set(owner, 0);
     } else {
       // `todo_write` passes `undefined` only once the list has no unfinished
@@ -11116,6 +13299,15 @@ export class Config {
       // the shared plan, so the next ordinary turn re-chains a finished plan
       // (#10953). A non-completion write always passes a reminder string, so
       // `undefined` here is unambiguous completion: clear session-wide.
+      //
+      // 日本語
+      // `todo_write` は未完了項目がなくなった場合だけ `undefined` を渡す。
+      // 今書いたプランファイルはセッション全体で共有している。
+      // 呼び出し元の所有者だけを消すと、cron、通知、サブエージェント、ゴールなどの
+      // 関連する自動ターンが共有プランを完了しても、フォアグラウンドのリマインダーが残る。
+      // 次の通常ターンが完了済みプランを継続対象にしてしまう（#10953）。
+      // 未完了の書き込みでは必ず文字列のリマインダーを渡すので、
+      // ここでの `undefined` は明確に完了を示す。セッション全体のリマインダーを消す。
       reminders.clear();
       this.getOwnActiveTodoReminderTurns().clear();
       this.activeTodoPlanWriterOwner = undefined;
@@ -11144,6 +13336,15 @@ export class Config {
     // already skipped once a UserQuery cleared the automatic-turn id set), so
     // a completed plan's reminder survives and keeps reporting unfinished
     // work. Drop only entries whose mapped owner is being discarded.
+    //
+    // 日本語
+    // まだ動作中の自動ターンで `owner` に解決されるものを残し、継続の参照先を `promptId` に変える。
+    // 自動ターンが完了時に実行する todo_write は引き続き共有の所有者に到達し、
+    // 完了済みのプランを削除できる必要がある。
+    // `owners.clear()` ではこれらの対応が消える。UserQuery が自動ターンの ID 集合を空にした後は、
+    // 自動ターンの解放呼び出しもすでに省かれるため、
+    // 完了済みプランのリマインダーが残り、未完了と報告し続ける。
+    // 参照先の所有者を破棄する項目だけを除く。
     for (const [mappedPromptId, mappedOwner] of owners) {
       if (mappedOwner !== owner) owners.delete(mappedPromptId);
     }
@@ -11153,6 +13354,14 @@ export class Config {
     // the session. Still-live related automatic turns mapping to `owner` are
     // preserved by the loop above, so their completion todo_write still
     // reaches the shared owner.
+    //
+    // 日本語
+    // 置き換えられたフォアグラウンドの先頭を除去する。継続する通常ターンのたびに
+    // 参照先を変更するので、古い先頭を刈り込まなければ、
+    // セッション全体にわたり使用されない `promptId -> owner` の項目が増え続ける。
+    // `owner` に対応する、動作中の関連自動ターンは上のループで保つ。
+    // 自動ターンが完了時に実行する todo_write は、
+    // そのため引き続き共有の所有者に到達できる。
     owners.delete(continuedFrom);
     owners.set(promptId, owner);
   }
@@ -11186,6 +13395,9 @@ export class Config {
    * discarded timeline cannot survive and steer the model back to work that
    * no longer exists. `startNewSession` funnels its per-session clear through
    * here too.
+   *
+   * 日本語
+   * セッションを切り替えず、未完了 Todo のリマインダー、作業の継続を所有する情報、再送間隔のカウンターをすべて消す。巻き戻し、復元、setHistory で履歴を破棄したときに使い、すでになくなった時点のリマインダーでモデルが以前の作業に戻らないようにする。`startNewSession` もここでセッション単位の消去を行う。
    */
   clearActiveTodoReminders(): void {
     this.getOwnActiveTodoReminders().clear();
@@ -11198,6 +13410,9 @@ export class Config {
    * Session-scoped memory pressure monitor. Derived Configs inherit the
    * parent's monitor until this getter installs an own monitor backed by the
    * inherited pressure config snapshot. This mirrors getFileReadCache().
+   *
+   * 日本語
+   * セッションごとのメモリ負荷モニター。派生 Config は親のモニターを継承し、このゲッターが継承済みの負荷設定のスナップショットを使って、その Config 専用のモニターを設定する。getFileReadCache() と同じ方式。
    */
   getMemoryPressureMonitor(): MemoryPressureMonitor | undefined {
     if (!Object.prototype.hasOwnProperty.call(this, 'memoryPressureMonitor')) {
@@ -11226,6 +13441,10 @@ export class Config {
         this.getCronRecurringMaxAgeDays() * 24 * 60 * 60 * 1000,
         // Gates run with this session's cwd, environment and permission
         // state — in the daemon that is the ACP child's, not the daemon's.
+        //
+        // 日本語
+        // 判定用コマンドは、このセッションの作業ディレクトリ、環境、権限状態で実行する。
+        // デーモンモードでは、デーモン本体ではなく ACP 子プロセスの状態を使う。
         { runGate: createCronGateRunner(this) },
       );
     }
@@ -11237,6 +13456,9 @@ export class Config {
    * means no expiry. Resolved once at construction (see
    * `resolveCronRecurringMaxAgeDays`) so mid-session env changes cannot
    * make the tool description, tool output, and scheduler disagree.
+   *
+   * 日本語
+   * 定期 cron ジョブが自動で期限切れになるまでの日数。`Infinity` は期限なし。構築時に一度だけ解決する（`resolveCronRecurringMaxAgeDays` を参照）。セッション途中の環境変更で、ツールの説明、ツールの出力、スケジューラーが違う値を示さないようにする。
    */
   getCronRecurringMaxAgeDays(): number {
     return this.cronRecurringMaxAgeDays;
@@ -11258,6 +13480,10 @@ export class Config {
    * pure auto-approval and does not decide what gets registered (#10075),
    * and `tools.eager` only demotes unlisted tools to deferred — it never
    * promotes a disabled tool into existence.
+   *
+   * 日本語
+   * 組み込みの `list_directory` ツールが有効かどうか。既定では無効で、`tools.listDirectory.enabled` か、`coreTools` の許可リストに明記して有効にする。
+   * 権限ルールで有効にはならない。`permissions.allow` は自動承認だけで、登録するツールは決めない（#10075）。`tools.eager` は一覧にないツールを遅延扱いにするだけで、無効なツールを有効にして登録することはない。
    */
   isLsToolEnabled(): boolean {
     if (this.lsToolEnabled) return true;
@@ -11275,6 +13501,9 @@ export class Config {
   isAgentTeamEnabled(): boolean {
     if (this.shellExecutionSandbox) return false;
     // Agent team is experimental and opt-in: enabled via settings or env var
+    //
+    // 日本語
+    // エージェントチームは実験機能。設定または環境変数で明示的に有効にする。
     if (process.env['QWEN_CODE_ENABLE_AGENT_TEAM'] === '1') return true;
     return this.agentTeamEnabled;
   }
@@ -11305,6 +13534,9 @@ export class Config {
    * actually enters it, else shared. Speculation and the Hosted Harness never
    * read the event-bus switch (their rounds always run on the shared loop), so
    * both are capped at shared even with both switches on.
+   *
+   * 日本語
+   * 各入口が使うループ経路。共有ループのスイッチがオフなら従来の経路。オンなら、イベントバスがオンで実行の分岐が実際にカーネルに入る場合だけカーネルを使い、ほかは共有ループを使う。Speculation と Hosted Harness はイベントバスのスイッチを参照せず、常に共有ループでラウンドを実行するため、両方がオンでも共有ループまで。
    */
   getAgentLoopPath(surface: AgentLoopSurface): AgentLoopPath {
     if (!this.isUnifiedAgentLoopEnabled(surface)) return 'legacy';
@@ -11320,6 +13552,10 @@ export class Config {
    * Independent of {@link isAgentTeamEnabled}: neither flag implies the other,
    * and enabling this one permits collaboration without opening any Agent to
    * an outside caller — that stays a separate, explicit act.
+   *
+   * 日本語
+   * ワークスペースに永続化されるエージェントが、チャットセッションで @ メンションに応答できるかどうか。
+   * {@link isAgentTeamEnabled} とは独立し、片方がもう片方を有効にすることはない。この機能をオンにしても、外部の呼び出し元にエージェントを公開せずに共同作業できる。外部への公開には別途明示的な操作が必要。
    */
   isAgentCollaborationEnabled(): boolean {
     if (process.env['QWEN_CODE_ENABLE_AGENT_COLLABORATION'] === '1') {
@@ -11336,6 +13572,13 @@ export class Config {
     // QWEN_CODE_DISABLE_ARTIFACT
     // hard-disables both artifact tools; QWEN_CODE_ENABLE_ARTIFACT remains as
     // a compatibility override for old configs that explicitly disabled them.
+    //
+    // 日本語
+    // 公開時はプロジェクト外への書き込みとブラウザー起動があるため、
+    // 対話セッションまたは管理プレビューに限定し、SDK からは使えない。
+    // 管理プレビューはホストのブラウザーを開かず、Web Shell に描画する。
+    // QWEN_CODE_DISABLE_ARTIFACT は二つの成果物ツールを強制的に無効にする。
+    // QWEN_CODE_ENABLE_ARTIFACT は、明示的に無効化した旧設定向けの互換性用上書きとして残す。
     if (process.env['QWEN_CODE_DISABLE_ARTIFACT'] === '1') return false;
     if (this.sdkMode) return false;
     if (!this.interactive && !this.isArtifactSnapshotsEnabled()) return false;
@@ -11407,8 +13650,18 @@ export class Config {
     // tool registration, content normalization, the ffmpeg runtime
     // assertion, and the delivery gate — and deliberately wins over the
     // env-var opt-in below.
+    //
+    // 日本語
+    // ベアモードではツールを最小限にし、実験的な処理経路を使わない。
+    // ここ一か所の判定で Omni のすべての経路を無効にする。
+    // 対象はツールの登録、コンテンツの正規化、ffmpeg が実行環境にあることの検査、
+    // および転送の判定。この設定は意図的に
+    // 下の環境変数による有効化より優先する。
     if (this.bareMode) return false;
     // Omni is experimental and opt-in: enabled via settings or env var.
+    //
+    // 日本語
+    // Omni は実験機能。設定または環境変数で明示的に有効にする。
     if (process.env['QWEN_CODE_ENABLE_OMNI'] === '1') return true;
     return this.omniEnabled;
   }
@@ -11446,12 +13699,18 @@ export class Config {
   }
 
   /** Normalized `omni.processing` view. Undefined until tool warmup
+   *
+   * 日本語
+   * 正規化済みの `omni.processing`。ツールの事前初期化が終わるまで、または Omni が無効な場合は undefined。
    * completes (or when omni is disabled). */
   getOmniProcessingConfig(): NormalizedOmniProcessingConfig | undefined {
     return this.omniProcessingConfig;
   }
 
   /** Normalized `omni.memory` view. Undefined until initialize()
+   *
+   * 日本語
+   * 正規化済みの `omni.memory`。initialize() が完了するまで、または Omni が無効な場合は undefined。
    * completes (or when omni is disabled). */
   getOmniMemoryConfig(): NormalizedOmniMemoryConfig | undefined {
     return this.omniMemoryConfig;
@@ -11462,6 +13721,9 @@ export class Config {
    * normalization block and needs `recall.mode` to gate the recall
    * tool's registration (D10) — and again from initialize() as a
    * no-op backstop. Invalid settings throw OmniMemoryConfigError:
+   *
+   * 日本語
+   * 初回使用時に `omni.memory` を正規化する。繰り返しても同じ結果になる。createToolRegistry は initialize() の Omni 正規化処理より前に動き、検索ツールの登録を `recall.mode` で判断する（D10）ため、ここを呼ぶ。initialize() からも念のため呼ぶが、その場合は何も変えない。不正な設定は OmniMemoryConfigError を投げ、どちらの経路でも起動を中止する。
    * startup-fatal on both paths. */
   private async ensureOmniMemoryConfig(): Promise<NormalizedOmniMemoryConfig> {
     if (!this.omniMemoryConfig) {
@@ -11476,6 +13738,9 @@ export class Config {
   /** Session registry binding persistent media-memory identities to the
    * opaque `resourceId` handles the model references (M §5.2). One
    * instance per session; a handle is only meaningful in the session
+   *
+   * 日本語
+   * 永続的なメディアメモリの識別子と、モデルが参照する内部構造非公開の `resourceId` を結び付けるセッションレジストリ（M §5.2）。セッションごとに一つ作る。ハンドルが意味を持つのは、発行したセッションの中だけ。
    * that minted it. */
   getOmniMediaResourceRegistry(): MediaResourceRegistry {
     this.omniMediaResourceRegistry ??= new MediaResourceRegistry();
@@ -11486,6 +13751,11 @@ export class Config {
     // A zero/negative/NaN setting would make the recovery sweep treat the
     // whole quarantine as expired (or break its cutoff comparisons) —
     // fall back to the default instead of propagating nonsense.
+    //
+    // 日本語
+    // 設定がゼロ、負数、NaN だと、復旧時の整理ですべての隔離対象を期限切れにしたり、
+    // しきい値との比較が機能しなくなったりする。
+    // 不正な値を後段に渡さず、既定値を使う。
     const days = this.omniQuarantineRetentionDays;
     return typeof days === 'number' && Number.isFinite(days) && days > 0
       ? days
@@ -11504,6 +13774,12 @@ export class Config {
     // GC's multi-process argument leans on — fall back to the default
     // instead (the schema promises `minimum: 1`; enforce it here too,
     // since settings loading never validates jsonSchemaOverride).
+    //
+    // 日本語
+    // ゼロ、負数、NaN、または一日未満の値は、ガベージコレクションが複数プロセスで
+    // 安全に動くための保持猶予を損なうので、既定値に戻す。
+    // スキーマは `minimum: 1` と定める。設定読み込み時は
+    // jsonSchemaOverride を検証しないので、ここでも下限を適用する。
     const days = this.omniStorageRetentionDays;
     return typeof days === 'number' && Number.isFinite(days) && days >= 1
       ? days
@@ -11580,6 +13856,10 @@ export class Config {
     if (this.provisionalWorkspace) return false;
     // Workflows are opt-in via settings, env, or the bundled review skill.
     // P1 also honors a kill switch: QWEN_CODE_DISABLE_WORKFLOWS=1 forces off
+    //
+    // 日本語
+    // ワークフローは設定、環境変数、または同梱のレビュースキルから明示的に有効化する。
+    // P1 では強制無効化のスイッチも使える。QWEN_CODE_DISABLE_WORKFLOWS=1 で必ずオフになる。
     if (process.env['QWEN_CODE_DISABLE_WORKFLOWS'] === '1') return false;
     if (process.env['QWEN_CODE_ENABLE_WORKFLOWS'] === '1') return true;
     return this.workflowsEnabled ?? false;
@@ -11596,6 +13876,9 @@ export class Config {
    * never came from settings, and undoing it on an unrelated settings change
    * would end the review's background runs. A value the settings do give
    * replaces it.
+   *
+   * 日本語
+   * 読み直した `tools.workflowsEnabled` を反映する。設定値がなければ、同梱のレビュースキルが有効にしたワークフローはオンのままにする。設定ファイル由来ではなく、無関係な設定変更で無効にするとレビューのバックグラウンド実行が終わるため。設定値がある場合はそれで置き換える。
    */
   applyWorkflowsEnabledSetting(enabled: boolean | undefined): void {
     if (enabled === undefined && this.workflowsEnabledByReviewSkill) return;
@@ -11639,6 +13922,9 @@ export class Config {
       available = resolveWorkflowContext(this) !== null;
     } catch {
       // A registry refresh can temporarily make authoring unavailable.
+      //
+      // 日本語
+      // レジストリの更新中は、作成機能が一時的に使えなくなる場合がある。
     }
     return {
       requested,
@@ -11769,6 +14055,9 @@ export class Config {
 
   async captureWorkflowModeState(): Promise<WorkflowModeSnapshot> {
     // The swap latch blocks new writes; include any write already in flight.
+    //
+    // 日本語
+    // 切り替えのロックで新しい書き込みを止める。すでに実行中の書き込みも考慮する。
     await this.workflowModeWriteTail;
     return this.isWorkflowModeSupported()
       ? this.workflowModeContext.snapshot()
@@ -11783,6 +14072,9 @@ export class Config {
       snapshot.recorded ? snapshot.requested : undefined,
     );
     // Rollback replays persisted history, which can omit live notices.
+    //
+    // 日本語
+    // ロールバックでは永続化した履歴を再生するため、その場の通知が含まれない場合がある。
     this.workflowModeContext.resetContext();
     this.refreshWorkflowMode();
   }
@@ -11797,6 +14089,9 @@ export class Config {
       context = resolveWorkflowContext(this);
     } catch {
       // Keep a pending exit even when registry resolution fails.
+      //
+      // 日本語
+      // レジストリの解決に失敗しても、保留中の終了通知を保持する。
     }
     return this.workflowModeContext.prepare(context, keyword);
   }
@@ -11839,6 +14134,9 @@ export class Config {
    * below clears on an explicit gate change, and the read paths already
    * gate on this method, so an off gate hides the revision without
    * destroying it.
+   *
+   * 日本語
+   * 可否の判定は読み取り専用とする。`getSessionWorkflowPlanRevision` や `isSessionWorkflowTodoContextActive` など、リビジョンを読むすべての経路が、`Object.create(base)` で作った Config ラッパーを含めて無条件でここを通る。ここで代入するとラッパー自身のプロパティができ、セッション全体の基底値を恒久的に覆い隠す。あるサブエージェントで無効と判定した後、基底側が承認したリビジョンまで見えなくなる。無効化は明示的な書き込み処理で行う。下の `setSessionWorkflowEnabledProvider` は可否が明示的に変わったときに消去する。読み取りはすでにこのメソッドで制御するので、オフの間はリビジョンを削除せず非表示にできる。
    */
   isSessionWorkflowEnabled(): boolean {
     if (this.shellExecutionSandbox) return false;
@@ -11862,6 +14160,10 @@ export class Config {
    * A definition that declares an executor while none is registered fails
    * loudly at spawn time rather than silently running in-process — silent
    * substitution is the exact failure mode this seam exists to prevent.
+   *
+   * 日本語
+   * `executor` ブロックを宣言するサブエージェントのために、ホストのファクトリーを登録する。`packages/core` は ACP に依存しないため、実装はホストパッケージに置く。`ExternalAgentExecutor` を参照。
+   * 実行側を宣言した定義に対応する登録がない場合、プロセス内で黙って実行せず、起動時に明示的に失敗させる。この境界は、そのような無言の置き換えを防ぐためにある。
    */
   setExternalAgentExecutor(executor?: ExternalAgentExecutor): void {
     this.externalAgentExecutor = executor;
@@ -11918,6 +14220,9 @@ export class Config {
     });
     let timer: ReturnType<typeof setTimeout>;
     // Finish or report before the CLI's 2-second per-cleanup exit deadline.
+    //
+    // 日本語
+    // CLI の後片付けごとの終了期限（2秒）までに、完了するか結果を報告する。
     this.executionCleanupPromise = new Promise<void>((resolve, reject) => {
       timer = setTimeout(
         () =>
@@ -11939,6 +14244,9 @@ export class Config {
       })
       .finally(() => clearTimeout(timer));
     // Keep a timed-out attempt shared until its underlying work settles.
+    //
+    // 日本語
+    // タイムアウトした試行も、実処理が完了するまでは共有状態に残す。
     const clear = () => {
       this.executionCleanupPromise = undefined;
     };
@@ -12003,6 +14311,9 @@ export class Config {
   /**
    * Stamp the bound revision as approved. Runs on the PLAN → non-PLAN
    * transition of an approved exit_plan_mode on the root Session Config.
+   *
+   * 日本語
+   * セッションに結び付いたリビジョンを承認済みとして記録する。ルートの Session Config で、承認された exit_plan_mode が PLAN から非 PLAN に移るときに実行する。
    */
   approveSessionWorkflowPlanRevision(): void {
     const revision = this.getSessionWorkflowPlanRevision();
@@ -12023,6 +14334,9 @@ export class Config {
    * Read from user/system settings only (see WORKSPACE_RESTRICTED_SETTINGS
    * in the CLI): a workspace must not be able to switch on a tool that asks
    * the user to start an autonomous loop.
+   *
+   * 日本語
+   * モデルが `propose_goal` からセッションのゴールを提案できるか。ユーザーかシステムの設定だけを参照する（CLI の WORKSPACE_RESTRICTED_SETTINGS を参照）。ワークスペースから、自律ループの開始を利用者に尋ねるツールを有効にできてはならない。
    */
   getModelProposedGoals(): ModelProposedGoalsMode {
     return this.modelProposedGoals;
@@ -12032,6 +14346,9 @@ export class Config {
    * Declares that the owning client renders MCP Apps (Web Shell through the
    * daemon). Call before initialize(); it decides whether the bundled
    * Generated UI provider can activate for this session.
+   *
+   * 日本語
+   * 所有するクライアントが MCP Apps を描画できることを宣言する。デーモン経由の Web Shell が該当する。initialize() より前に呼び出す。セッションで同梱の Generated UI プロバイダーを有効にできるかがこれで決まる。
    */
   setMcpAppHostSupported(supported: boolean): void {
     this.mcpAppHostSupported = supported;
@@ -12062,7 +14379,7 @@ export class Config {
     return this.pendingGoalProposal !== undefined;
   }
 
-  /** Parks a `propose_goal` approval until the proposing turn ends. */
+  /** Parks a `propose_goal` approval until the proposing turn ends. （`propose_goal` の承認を、提案を行ったターンが終わるまで保留する。） */
   setPendingGoalProposal(proposal: PendingGoalProposal): boolean {
     if (this.pendingGoalProposal) return false;
     this.goalProposalApprovalController = new AbortController();
@@ -12076,7 +14393,7 @@ export class Config {
     return true;
   }
 
-  /** Hands the parked approval to its owning turn, or clears it explicitly. */
+  /** Hands the parked approval to its owning turn, or clears it explicitly. （保留した承認を、そのターンの所有側に渡すか、明示的に消去する。） */
   takePendingGoalProposal(
     expectedTurnKey?: string,
   ): PendingGoalProposal | undefined {
@@ -12098,6 +14415,9 @@ export class Config {
    * `shouldShowUsageWarning()` latch is still session-scoped, so even
    * when this returns `false` the banner fires at most once per
    * process.
+   *
+   * 日本語
+   * P5 T7。`skipWorkflowUsageWarning` 設定を読む。`true` の場合、`Workflow` ツールは `QWEN_CODE_MAX_TOKENS_PER_WORKFLOW` 環境変数を知らせる一度限りのバナーを表示しない。レジストリの `shouldShowUsageWarning()` による表示済みの判定はセッション単位なので、ここで `false` を返しても表示はプロセスごとに最大一回。
    */
   getSkipWorkflowUsageWarning(): boolean {
     return this.skipWorkflowUsageWarning;
@@ -12106,6 +14426,9 @@ export class Config {
   /**
    * The dynamic-workflow size guideline in effect: stated in the Workflow tool
    * description, and the agent threshold of the large-run warning.
+   *
+   * 日本語
+   * 現在適用されている動的ワークフローの規模の目安。Workflow ツールの説明に記載し、大規模実行の警告でエージェント数のしきい値として使う。
    */
   getWorkflowSizeGuideline(): WorkflowSizeGuidelineSetting {
     return resolveWorkflowSizeGuidelineSetting(this.workflowSizeGuideline);
@@ -12117,6 +14440,9 @@ export class Config {
    * `workflow({scriptPath})`. Runs the host starts itself (ACP `run-saved`,
    * `run-script`, retry, rerun) are not the model's and are not restricted.
    * Fixed for the life of the session.
+   *
+   * 日本語
+   * モデルに名前付きワークフローだけを許すかどうか。モデルが Workflow をインラインの `script` や `scriptPath` で呼び出したら拒否し、スクリプトから `workflow({scriptPath})` を入れ子で呼ぶこともできない。ACP の `run-saved`、`run-script`、再試行、再実行など、ホストが起動する処理はモデルによる実行ではないため制限しない。セッション中は固定。
    */
   isWorkflowNameOnly(): boolean {
     return this.workflowNameOnly;
@@ -12126,6 +14452,9 @@ export class Config {
    * Apply a guideline the user changed mid-session. Runs started afterwards use
    * it; the tool description keeps its startup value, so the caller also tells
    * the model.
+   *
+   * 日本語
+   * セッション途中でユーザーが変更した規模の目安を適用する。以降に開始する実行では新しい値を使う。ツールの説明には起動時の値が残るので、呼び出し側からモデルにも知らせる。
    */
   setWorkflowSizeGuideline(size: WorkflowSizeGuideline | undefined): void {
     this.workflowSizeGuideline = isWorkflowSizeGuideline(size)
@@ -12141,6 +14470,10 @@ export class Config {
    *
    * Env overrides (either direction): `QWEN_CODE_EMIT_TOOL_USE_SUMMARIES=0`
    * to force off, `=1` to force on.
+   *
+   * 日本語
+   * ツールのバッチごとに高速モデルを呼び、`tool_use_summary` メッセージを出すかどうか。Claude Code の `CLAUDE_CODE_EMIT_TOOL_USE_SUMMARIES` に相当するが、簡潔表示を設定なしで使えるよう既定で有効にする。
+   * 環境変数 `QWEN_CODE_EMIT_TOOL_USE_SUMMARIES=0` で強制的にオフ、`=1` でオンにできる。
    */
   getEmitToolUseSummaries(): boolean {
     const env = process.env['QWEN_CODE_EMIT_TOOL_USE_SUMMARIES'];
@@ -12176,6 +14509,9 @@ export class Config {
    * Gets custom file exclusion patterns from configuration.
    * TODO: This is a placeholder implementation. In the future, this could
    * read from settings files, CLI arguments, or environment variables.
+   *
+   * 日本語
+   * 設定から独自のファイル除外パターンを取得する。現時点では仮実装。将来は設定ファイル、CLI の引数、環境変数から読めるようにする余地がある。
    */
   getCustomExcludes(): string[] {
     // Placeholder implementation - returns empty array for now
@@ -12184,6 +14520,14 @@ export class Config {
     // - Project-specific configuration
     // - Environment variables
     // - CLI arguments
+    //
+    // 日本語
+    // 仮実装のため、今は空配列を返す。
+    // 将来の実装では以下を読み取り元にできる。
+    // ユーザーの設定ファイル。
+    // プロジェクト固有の設定。
+    // 環境変数。
+    // CLI の引数。
     return [];
   }
 
@@ -12259,6 +14603,10 @@ export class Config {
    * touches a path its `paths:` matches (#12030). Directories that do not
    * exist are not filtered here — `loadRules` treats an unreadable directory as
    * empty, so a stat per extension per session would buy nothing.
+   *
+   * 日本語
+   * 条件付きコンテキストルールに使う、有効な拡張機能の `rules/` ディレクトリ。
+   * {@link getExtensionContextFilePaths} と対になる。コンテキストファイルは全リクエストに入るが、ルールはツール呼び出しが `paths:` と一致するパスに触れたときだけ挿入する（#12030）。存在しないディレクトリをここでは除かない。`loadRules` は読めないディレクトリを空として扱うので、セッションごとに各拡張機能を stat しても利点がない。
    */
   getExtensionRuleSources(): ExtensionRuleSource[] {
     return this.getActiveExtensions()
@@ -12291,7 +14639,7 @@ export class Config {
     return this.preserveRestorableAskUserQuestion;
   }
 
-  /** Load/resume declined the re-hang: repair LLM history like flag-off. */
+  /** Load/resume declined the re-hang: repair LLM history like flag-off. （読み込みまたは再開時に未回答の質問を再提示しないので、フラグがオフの場合と同様に LLM の履歴を修復する。） */
   suppressRestorableAskUserQuestionPreservation(): void {
     this.preserveRestorableAskUserQuestion = false;
   }
@@ -12311,6 +14659,9 @@ export class Config {
   /**
    * Get the hook system instance if hooks are enabled.
    * Returns undefined if hooks are not enabled.
+   *
+   * 日本語
+   * フックが有効ならフックシステムのインスタンスを取得する。無効なら undefined。
    */
   getHookSystem(): HookSystem | undefined {
     if (this.shellExecutionSandbox) return undefined;
@@ -12321,6 +14672,9 @@ export class Config {
    * Fast-path check: returns true only when hooks are enabled AND there are
    * registered hooks for the given event name. Callers can use this to skip
    * expensive MessageBus round-trips when no hooks are configured.
+   *
+   * 日本語
+   * 高速な確認。フックが有効で、指定したイベント名に対するフックが登録されている場合だけ true。何も設定されていない場合、呼び出し元は負荷の大きい MessageBus の往復を省ける。
    */
   hasHooksForEvent(eventName: string, sessionId?: string): boolean {
     return (
@@ -12333,6 +14687,9 @@ export class Config {
 
   /**
    * Check if all hooks are disabled.
+   *
+   * 日本語
+   * すべてのフックが無効か調べる。
    */
   getDisableAllHooks(): boolean {
     if (this.shellExecutionSandbox) return true;
@@ -12355,6 +14712,9 @@ export class Config {
    * Whether the git-shared team memory tier is active. Opt-in: off unless the
    * `memory.enableTeamMemory` setting is on. `QWEN_CODE_MEMORY_TEAM` overrides
    * for tests / power users ('0' forces off, '1' forces on).
+   *
+   * 日本語
+   * Git で共有するチームメモリ階層が有効かどうか。`memory.enableTeamMemory` を明示的に有効にしなければオフ。テストや上級ユーザー向けに `QWEN_CODE_MEMORY_TEAM` で上書きできる（'0' は強制オフ、'1' は強制オン）。
    */
   getTeamMemoryEnabled(): boolean {
     if (this.shellExecutionSandbox) return false;
@@ -12376,6 +14736,9 @@ export class Config {
    * remote (pull + commit + push). Resolves the `memory.enableTeamMemorySync`
    * setting, with env `QWEN_CODE_MEMORY_TEAM_SYNC` ('0'/'1') as an override.
    * Off by default since it mutates the repo and pushes. Inert in bare mode.
+   *
+   * 日本語
+   * デーモンやセッションが、チームメモリを Git のリモートと自動同期（pull、commit、push）するかどうか。`memory.enableTeamMemorySync` を解決し、環境変数 `QWEN_CODE_MEMORY_TEAM_SYNC`（'0' または '1'）で上書きできる。リポジトリを変更してプッシュするため、既定はオフ。ベアモードでは機能しない。
    */
   getTeamMemorySyncEnabled(): boolean {
     if (this.shellExecutionSandbox) return false;
@@ -12404,6 +14767,10 @@ export class Config {
    * that gate on it must not treat "off" as "migration still owed" — see the
    * `migration_pending` dream gates, which would otherwise suppress
    * consolidation for the life of the process.
+   *
+   * 日本語
+   * 必要に応じて構造化メモリを取得するプロトコルを有効にできるか。`memory.enableStructuredRecall` を明示的にオンにしなければオフ。テストや上級ユーザーは `QWEN_CODE_MEMORY_STRUCTURED_RECALL` で上書きできる（'0' は強制オフ、'1' は強制オン）。
+   * オフの間は、メモリ全体が従来の形式のままであり、構造化に必要なメタデータの移行も予定しない。そのため、無効な機能のためにエージェントをフォークして呼び出すことはない。この値を条件にする処理は、「オフ」を「移行がまだ必要」と解釈してはいけない。`migration_pending` による dream の判定を参照。誤って解釈すると、プロセスが動く間ずっと統合処理が抑制される。
    */
   getStructuredMemoryRecallEnabled(): boolean {
     if (this.shellExecutionSandbox) return false;
@@ -12446,8 +14813,13 @@ export class Config {
    * the next launch; the skill-review scheduler reads `getAutoSkillEnabled()`
    * live, so flipping this stops (or resumes) reviews immediately.
    *
+   *
+   * 日本語
+   * 実行中のセッションで auto-skill を切り替える。開始時の値は設定からコピーするため、設定ファイルの変更を保存するだけでは次回起動まで反映しない。スキルレビューのスケジューラーは `getAutoSkillEnabled()` をその都度読むので、ここで切り替えると直ちにレビューが停止または再開する。
    * @remarks `getAutoSkillEnabled()` additionally gates on bare/safe mode, so
    * it can still return false after `setAutoSkillEnabled(true)`.
+   *
+   * `getAutoSkillEnabled()` はベアモードやセーフモードも確認するため、`setAutoSkillEnabled(true)` の後でも false を返す場合がある。
    */
   setAutoSkillEnabled(enabled: boolean): void {
     this.enableAutoSkill = enabled;
@@ -12461,6 +14833,9 @@ export class Config {
    * Max runtime in minutes for background memory agents (extraction, dream,
    * remember, skill review). Resolves the `memory.agentTimeoutMinutes`
    * setting. Unset → each agent's built-in default; 0 → no time limit.
+   *
+   * 日本語
+   * バックグラウンドメモリエージェント（抽出、dream、remember、スキルレビュー）の最大実行時間（分）。`memory.agentTimeoutMinutes` を解決する。未設定なら各エージェントの組み込み既定値、0 なら時間制限なし。
    */
   getMemoryAgentTimeoutMinutes(): number | undefined {
     return this.memoryAgentTimeoutMinutes;
@@ -12470,6 +14845,9 @@ export class Config {
    * Max turns for background memory agents. Resolves the
    * `memory.agentMaxTurns` setting. Unset means each agent's built-in default;
    * 0 disables the turn limit.
+   *
+   * 日本語
+   * バックグラウンドメモリエージェントの最大ターン数。`memory.agentMaxTurns` を解決する。未設定なら各エージェントの組み込み既定値、0 ならターン上限を無効にする。
    */
   getMemoryAgentMaxTurns(): number | undefined {
     return this.memoryAgentMaxTurns;
@@ -12484,6 +14862,9 @@ export class Config {
    * Use this to share background-task state (registry, drainer) with memory
    * module runtimes (extract, dream) instead of relying on module-level
    * globals.
+   *
+   * 日本語
+   * この Config に作成された MemoryManager インスタンスを返す。抽出や dream などのメモリモジュールの実行側と、バックグラウンド処理の状態（レジストリや完了待ちの処理）を共有するのに使う。モジュール全体の変数には頼らない。
    */
   getMemoryManager(): MemoryManager {
     return this.memoryManager;
@@ -12492,6 +14873,9 @@ export class Config {
   /**
    * Get the message bus instance.
    * Returns undefined if not set.
+   *
+   * 日本語
+   * メッセージバスのインスタンスを取得する。未設定なら undefined。
    */
   getMessageBus(): MessageBus | undefined {
     return this.messageBus;
@@ -12503,6 +14887,9 @@ export class Config {
    * install the bus's HOOK_EXECUTION_REQUEST subscription BEFORE calling this,
    * because observers registered with {@link onMessageBusChange} are notified
    * here and may use the bus right away.
+   *
+   * 日本語
+   * メッセージバスのインスタンスを設定する。CLI 層が MessageBus を渡すために呼ぶ。呼び出し元は、先にバスの HOOK_EXECUTION_REQUEST の購読を設定しておく。{@link onMessageBusChange} で登録した監視側がここで通知を受け、すぐにバスを使う場合があるため。
    */
   setMessageBus(messageBus: MessageBus): void {
     if (this.messageBus === messageBus) {
@@ -12520,6 +14907,10 @@ export class Config {
    * is installed, so "I have a bus" always implies "this bus can run hooks".
    * Returns a disposer; a throwing listener is logged and ignored, because a
    * progress observer must never break hook initialization.
+   *
+   * 日本語
+   * フック用 MessageBus を監視する。バスがすでにあればリスナーをその場で呼び、異なるバスに置き換わるたびに再び呼ぶ。
+   * HOOK_EXECUTION_REQUEST の購読が設定されてからバスを通知するため、受け取ったバスは必ずフックを実行できる。購読の解除関数を返す。進捗の監視側がフックの初期化を壊さないよう、リスナーの例外はログに記録して無視する。
    */
   onMessageBusChange(listener: (bus: MessageBus) => void): () => void {
     this.messageBusListeners.add(listener);
@@ -12538,6 +14929,10 @@ export class Config {
     try {
       // An async function is assignable to this listener type, and it runs
       // from inside initialize(), so a rejection must be handled here too.
+      //
+      // 日本語
+      // 非同期関数もリスナーの型に代入でき、initialize() の中から実行する。
+      // そのため Promise の拒否もここで扱う。
       const result: unknown = listener(bus);
       if (result instanceof Promise) {
         result.catch((error: unknown) => {
@@ -12551,6 +14946,9 @@ export class Config {
 
   private announceMessageBus(bus: MessageBus): void {
     // Copy first: a listener may dispose itself (or another) while notified.
+    //
+    // 日本語
+    // 先にリスナー一覧をコピーする。通知中にリスナーが自分や別の登録を解除する場合がある。
     for (const listener of [...this.messageBusListeners]) {
       this.notifyMessageBusListener(listener, bus);
     }
@@ -12560,6 +14958,9 @@ export class Config {
    * Get project-level hooks configuration.
    * Returns hooks from workspace settings, only in explicitly trusted folders.
    * Used by HookRegistry to load project-specific hooks with proper source attribution.
+   *
+   * 日本語
+   * プロジェクトレベルのフック設定を取得する。明示的に信頼済みのフォルダーに限り、ワークスペース設定のフックを返す。HookRegistry は、プロジェクト固有のフックを読み込み、由来を正しく表示するために使う。
    */
   getProjectHooks(): { [K in HookEventName]?: HookDefinition[] } | undefined {
     return this.projectHooksPendingApproval === true
@@ -12572,6 +14973,9 @@ export class Config {
    * pending or rejected. Reads the raw block, not the execution accessor, so
    * the listing can name the approval reason even when the trust gate would
    * also withhold it.
+   *
+   * 日本語
+   * 承認保留中または却下済みのため `getProjectHooks()` が返さない、プロジェクトフックのブロック。実行用のアクセサーを通さず元のブロックを読む。信頼判定でも保留になる場合であっても、一覧に承認上の理由を表示できる。
    */
   getWithheldProjectHooks():
     | { [K in HookEventName]?: HookDefinition[] }
@@ -12586,6 +14990,9 @@ export class Config {
    * `/hooks` listing only — it shows what is configured but switched off.
    * Never feed this to the registry; `getProjectHooks()` is the execution
    * accessor. `undefined` when the trust gate is not what withholds them.
+   *
+   * 日本語
+   * 対話での信頼判定が返さないプロジェクトフックのブロック。`/hooks` の一覧だけで使い、設定されているが無効なものを示す。レジストリに渡してはいけない。実行側は `getProjectHooks()` を使う。信頼判定が保留理由でなければ `undefined`。
    */
   getTrustWithheldProjectHooks():
     | { [K in HookEventName]?: HookDefinition[] }
@@ -12602,6 +15009,14 @@ export class Config {
     // scope, the execution block is empty and the display-only copy is the
     // only record of what is configured — it must surface even though the
     // gate reads "cleared" for the empty block.
+    //
+    // 日本語
+    // 承認判定が解除されていれば、承認済みか承認対象がない状態としてブロックを返す。
+    // 一覧に、信頼判定で無効な別のコピーを重複表示してはいけない。
+    // 例外として、設定層がワークスペーススコープ全体を除外した場合は、
+    // 実行用ブロックが空で、表示専用のコピーにしか設定内容が残らない。
+    // 空のブロックについて承認判定が解除済みになっていても、
+    // そのコピーは表示する必要がある。
     if (
       this.isProjectHooksApprovalCleared() &&
       this.readProjectHooksBlock() !== undefined
@@ -12611,6 +15026,11 @@ export class Config {
     // The settings layer drops the workspace scope entirely when the feature
     // is on and the folder untrusted; the display-only copy keeps the listing
     // able to show what is configured but withheld.
+    //
+    // 日本語
+    // 信頼機能がオンでフォルダーが信頼されていないとき、設定層は
+    // ワークスペーススコープをすべて除く。表示専用コピーにより、
+    // 設定されているが使われない内容を一覧表示できる。
     return (
       this.readProjectHooksBlock() ??
       (this.projectHooksDisplayOnly as
@@ -12627,6 +15047,9 @@ export class Config {
    * feature on). In the latter case the block is empty, so execution is
    * unaffected — but diagnostic surfaces must not read this as "approved";
    * ask `getProjectHooks()` whether the hooks actually load.
+   *
+   * 日本語
+   * 承認の判定が有効で、プロジェクトフックのブロックを保留せず通すかどうか。`pending === false` は、実際に承認された場合と、承認対象がない場合の両方を含む。信頼機能が有効でフォルダーが信頼されていない場合など、ワークスペースからフックが追加されなければ CLI は false を渡す。後者ではブロックが空なので実行への影響はない。診断画面ではこの値を承認済みと解釈せず、フックが実際に読み込まれるかは `getProjectHooks()` で確認する。
    */
   private isProjectHooksApprovalCleared(): boolean {
     // A genuine stored approval is execution authority on its own — it
@@ -12634,6 +15057,13 @@ export class Config {
     // The legacy cleared-gate reading stays for callers that only clear the
     // pending flag, but the explicit approved flag never doubles as
     // "nothing to approve".
+    //
+    // 日本語
+    // 実際に保存された承認はそれ自体が実行権限になり、
+    // 承認待ちフラグが undefined になる YOLO の例外でも維持される。
+    // 保留フラグを消すだけの呼び出し側では、従来どおり解除済みと解釈する。
+    // ただし明示的な承認フラグは、
+    // 「承認すべきものがない」という意味を兼ねない。
     return (
       this.projectHooksApproved ||
       (this.isProjectHooksApprovalGated() &&
@@ -12655,6 +15085,16 @@ export class Config {
     // required in EVERY mode: a disabled folder-trust feature never
     // authorizes repo hooks, headless included. Embedders enable the feature
     // and record their managed directories in the trust store, or approve.
+    //
+    // 日本語
+    // リポジトリ由来のフックは、二通りの許可で実行できる。
+    // 承認の判定が解除済み（承認されたか、承認対象がなく空のブロック）か、
+    // フォルダーが明示的に信頼済みのいずれか。承認は粒度が細かく、
+    // フォルダーのほかの実行可能な設定は許さず、個々のフックだけを許可する。
+    // したがって信頼判定でその許可を無効にしてはいけない。承認がなければ
+    // すべてのモードで明示的な信頼が必要。信頼機能を無効にしても、
+    // ヘッドレスを含め、リポジトリのフックは許可されない。組み込み側は機能を有効にし、
+    // 管理対象のディレクトリを信頼ストアに記録するか、フックを承認する。
     if (
       !this.isProjectHooksApprovalCleared() &&
       !this.isExplicitlyTrustedFolder()
@@ -12668,6 +15108,9 @@ export class Config {
     | { [K in HookEventName]?: HookDefinition[] }
     | undefined {
     // The legacy merged `hooks` stands in only when no scope was supplied.
+    //
+    // 日本語
+    // 旧形式のマージ済み `hooks` は、どのスコープの設定も渡されなかった場合にだけ使う。
     const hooks =
       this.projectHooks ?? (this.hasScopedHooks() ? undefined : this.hooks);
     return hooks as { [K in HookEventName]?: HookDefinition[] } | undefined;
@@ -12677,6 +15120,9 @@ export class Config {
    * Get user-level hooks configuration.
    * Returns hooks from user settings, always available regardless of folder trust.
    * Used by HookRegistry to load user-specific hooks with proper source attribution.
+   *
+   * 日本語
+   * ユーザーレベルのフック設定を取得する。ユーザー設定のフックは、フォルダーの信頼状態にかかわらず常に利用できる。HookRegistry は、ユーザー固有のフックを読み込み、由来を正しく付けるために使う。
    */
   getUserHooks(): { [K in HookEventName]?: HookDefinition[] } | undefined {
     if (this.getBareMode() || this.isSafeMode()) {
@@ -12684,6 +15130,10 @@ export class Config {
     }
     // The legacy merged `hooks` stands in only when no scope was supplied.
     // It may carry workspace hooks, so it shares the project approval gate.
+    //
+    // 日本語
+    // 旧形式のマージ済み `hooks` は、どのスコープの設定も渡されなかった場合にだけ使う。
+    // ワークスペースのフックも含み得るため、プロジェクトの承認判定を共有する。
     const hooks =
       this.userHooks ??
       (this.hasScopedHooks() || this.projectHooksPendingApproval === true
@@ -12698,6 +15148,9 @@ export class Config {
    * available regardless of folder trust. There is deliberately no fallback to
    * the legacy merged `hooks`: it carries no scope, and reading it here would
    * promote user or project hooks to administrator hooks.
+   *
+   * 日本語
+   * システムレベルのフック設定を取得する。System と SystemDefaults の設定ファイルのフックを返し、フォルダーの信頼状態は問わない。旧形式のマージ済み `hooks` にはスコープ情報がないので、意図的にフォールバックしない。ここで読むとユーザーやプロジェクト由来のフックを管理者のフックへ昇格させてしまう。
    */
   getSystemHooks(): { [K in HookEventName]?: HookDefinition[] } | undefined {
     if (this.getBareMode() || this.isSafeMode()) {
@@ -12712,6 +15165,9 @@ export class Config {
    * True when the caller supplied per-scope hooks, so the legacy merged
    * `hooks` must not be read as a second copy of them: the registry's
    * duplicate key includes the source, so each copy would register again.
+   *
+   * 日本語
+   * 呼び出し元がスコープ別のフックを渡した場合に true。旧形式のマージ済み `hooks` を同じフックの別コピーとして読んではいけない。レジストリは重複判定キーに由来を含めるので、両方を読むと別々に登録されてしまう。
    */
   private hasScopedHooks(): boolean {
     return (
@@ -12728,6 +15184,9 @@ export class Config {
    * replaced together, as at construction, so a stale legacy `hooks` snapshot
    * can never resurface through the fallback in the getters. The bare, safe
    * mode and folder trust gates in the getters still apply.
+   *
+   * 日本語
+   * 構築時に設定ファイルから取得したフックのマップを入れ替える。CLI が設定ファイルを読み直した後に呼ぶことで、`HookSystem.reload()` に起動後の変更が反映される。構築時と同様に四つのフィールドを同時に置き換え、古い `hooks` のスナップショットがゲッターのフォールバックで再び読み込まれないようにする。ゲッターでベアモード、セーフモード、フォルダーの信頼を判定する処理は引き続き適用する。
    */
   setHooksFromSettings(hooks: {
     systemHooks?: Record<string, unknown>;
@@ -12740,6 +15199,13 @@ export class Config {
     // the old block's approval authority. Fail-closed by design: an
     // approval-only block stops until the session leaves YOLO (the
     // mode-change listener re-applies the store) or restarts.
+    //
+    // 日本語
+    // コマンドラインの YOLO 中は承認判定が免除され、`/hooks` の再読み込みでも
+    // 承認を再計算しない。そのため、ブロックを置き換えた後で
+    // 古いブロックの承認を引き継いではならない。安全側に倒すため、
+    // 承認だけで許可されていたブロックは、セッションが YOLO を出て
+    // モード変更リスナーが保存済みの判断を再適用するか、再起動するまで止まる。
     if (
       this.projectHooksYoloExempt &&
       this.getApprovalMode() === ApprovalMode.YOLO &&
@@ -12822,6 +15288,9 @@ export class Config {
   /**
    * Returns 'true' if the workspace is considered "trusted".
    * 'false' for untrusted.
+   *
+   * 日本語
+   * ワークスペースが信頼されていれば `true`、信頼されていなければ `false` を返す。
    */
   getFolderTrust(): boolean {
     return this.folderTrust;
@@ -12830,6 +15299,9 @@ export class Config {
   /**
    * Returns the whitelist of allowed HTTP hook URL patterns.
    * If empty, all URLs are allowed (subject to SSRF protection).
+   *
+   * 日本語
+   * HTTP フックで許可する URL パターンの一覧を返す。空なら SSRF 対策に従ったうえで、すべての URL を許可する。
    */
   getAllowedHttpHookUrls(): string[] {
     return this.getBareMode() || this.isSafeMode()
@@ -12840,6 +15312,9 @@ export class Config {
   /**
    * Returns whether HTTP hooks may target private/link-local IP ranges.
    * Only settable from trusted settings scopes (User/System/SystemDefaults).
+   *
+   * 日本語
+   * HTTP フックの宛先にプライベート IP やリンクローカル IP を許可するかどうか。信頼済みの設定スコープ（User、System、SystemDefaults）でのみ指定できる。
    */
   getAllowPrivateNetworkHooks(): boolean {
     return this.getBareMode() || this.isSafeMode()
@@ -12893,6 +15368,9 @@ export class Config {
   /**
    * Get the file descriptor for dual output JSON event stream.
    * When set, the TUI mode will also emit structured JSON events to this fd.
+   *
+   * 日本語
+   * 二重出力モードの JSON イベントストリームに使うファイルディスクリプターを取得する。設定時は TUI モードがこの fd にも構造化 JSON イベントを送る。
    */
   getJsonFd(): number | undefined {
     return this.jsonFd;
@@ -12901,6 +15379,9 @@ export class Config {
   /**
    * Get the file path for dual output JSON event stream.
    * When set, the TUI mode will also emit structured JSON events to this file.
+   *
+   * 日本語
+   * 二重出力モードの JSON イベントストリームに使うファイルパスを取得する。設定時は TUI モードがこのファイルにも構造化 JSON イベントを書き出す。
    */
   getJsonFile(): string | undefined {
     return this.jsonFile;
@@ -12910,6 +15391,9 @@ export class Config {
    * Get the JSON Schema the model's final output must conform to.
    * When set, the non-interactive CLI registers a synthetic
    * `structured_output` tool and ends the session on a valid call.
+   *
+   * 日本語
+   * モデルの最終出力が従う JSON Schema を取得する。設定時は非対話 CLI が仮想の `structured_output` ツールを登録し、有効な呼び出しを受けるとセッションを終了する。
    */
   getJsonSchema(): Record<string, unknown> | undefined {
     return this.jsonSchema;
@@ -12919,6 +15403,9 @@ export class Config {
    * Get the file path for remote input commands (bidirectional sync).
    * When set, the TUI mode will watch this file for JSONL commands written
    * by an external process and submit them as user messages.
+   *
+   * 日本語
+   * 双方向同期で遠隔の入力コマンドを受け取るファイルパスを取得する。設定時は TUI がファイルを監視し、外部プロセスが書いた JSONL のコマンドをユーザーメッセージとして送信する。
    */
   getInputFile(): string | undefined {
     return this.inputFile;
@@ -12926,6 +15413,9 @@ export class Config {
 
   /**
    * Get the default file encoding for new files.
+   *
+   * 日本語
+   * 新規ファイルの既定の文字エンコーディングを取得する。
    * @returns FileEncodingType
    */
   getDefaultFileEncoding(): FileEncodingType | undefined {
@@ -12934,6 +15424,9 @@ export class Config {
 
   /**
    * Get the current FileSystemService
+   *
+   * 日本語
+   * 現在の FileSystemService を取得する。
    */
   getFileSystemService(): FileSystemService {
     return this.fileSystemService;
@@ -12941,6 +15434,9 @@ export class Config {
 
   /**
    * Set a custom FileSystemService
+   *
+   * 日本語
+   * カスタムの FileSystemService を設定する。
    */
   setFileSystemService(fileSystemService: FileSystemService): void {
     if (this.shellExecutionSandbox) {
@@ -13004,6 +15500,9 @@ export class Config {
         config.terminalHeight ?? this.shellExecutionConfig.terminalHeight,
       showColor: config.showColor ?? this.shellExecutionConfig.showColor,
       // pager: undefined is a valid explicit clear; ?? would preserve the old value.
+      //
+      // 日本語
+      // pager では undefined を明示的な解除として扱う。?? を使うと以前の値が残る。
       pager: Object.prototype.hasOwnProperty.call(config, 'pager')
         ? config.pager
         : this.shellExecutionConfig.pager,
@@ -13020,6 +15519,9 @@ export class Config {
    * Effective per-turn tool-call cap. No cap (unset or a value <= 0) is
    * returned as Infinity so callers can compare unconditionally (mirrors
    * getTruncateToolOutputThreshold).
+   *
+   * 日本語
+   * ターンごとのツール呼び出しの有効な上限。未設定または0以下なら上限なしとして Infinity を返す。呼び出し元は条件分岐なしで数値を比較できる。getTruncateToolOutputThreshold と同様。
    */
   getMaxToolCallsPerTurn(): number {
     if (this.maxToolCallsPerTurn <= 0) {
@@ -13039,6 +15541,9 @@ export class Config {
   /**
    * Safe mode disables all user customizations (context files, hooks,
    * extensions, skills, MCP servers, rules) for troubleshooting.
+   *
+   * 日本語
+   * セーフモードは問題の調査のため、コンテキストファイル、フック、拡張機能、スキル、MCP サーバー、ルールなど、ユーザーによるカスタマイズをすべて無効にする。
    */
   isSafeMode(): boolean {
     return this.safeMode;
@@ -13069,6 +15574,9 @@ export class Config {
    * `undefined` when unset. The shell tool applies the precedence
    * per-call timeout > this setting > its built-in default, so returning
    * `undefined` here preserves the built-in fallback.
+   *
+   * 日本語
+   * フォアグラウンドのシェルコマンド用に設定した既定タイムアウト（ミリ秒）。未設定なら `undefined`。優先順は呼び出しごとの設定、この設定、シェルツールの組み込み既定値なので、ここで `undefined` を返せば組み込み値へのフォールバックが働く。
    */
   getShellDefaultTimeoutMs(): number | undefined {
     return this.shellDefaultTimeoutMs;
@@ -13078,6 +15586,9 @@ export class Config {
    * Configured interval (ms) between silent-command heartbeats, or
    * `undefined` when unset (the shell tool falls back to its built-in
    * default). 0 disables heartbeats.
+   *
+   * 日本語
+   * 出力のないシェルコマンドの生存通知の設定間隔（ミリ秒）。未設定なら `undefined` で、シェルツールの組み込み既定値に戻る。0 で通知を無効にする。
    */
   getShellHeartbeatIntervalMs(): number | undefined {
     return this.shellHeartbeatIntervalMs;
@@ -13105,6 +15616,9 @@ export class Config {
 
   /**
    * Returns the chat recording service.
+   *
+   * 日本語
+   * チャットの記録サービスを返す。
    */
   getChatRecordingService(): ChatRecordingService | undefined {
     if (!this.chatRecordingEnabled) {
@@ -13227,12 +15741,19 @@ export class Config {
     this.goalTurnHostUnbind = undefined;
     // A runtime built here supersedes any restore still waiting on the
     // writer: its records belong to the outgoing session.
+    //
+    // 日本語
+    // ここで作るランタイムは、書き込み側を待つ復元処理に優先する。
+    // 復元が参照する記録は、終了する側のセッションに属するため。
     this.settlePendingGoalRestore(
       new GoalPersistenceUnavailableError(
         'Goal runtime was replaced before the session writer became available',
       ),
     );
     // An approval belongs to the session that produced it.
+    //
+    // 日本語
+    // 承認は、それを発生させたセッションに属する。
     this.goalProposalApprovalController?.abort();
     this.goalProposalApprovalController = undefined;
     this.pendingGoalProposal = undefined;
@@ -13249,11 +15770,22 @@ export class Config {
       // tool result stamped with the Goal permit that produced it, so both
       // the spend and the turn's output are Goal-scoped at the point they
       // are recorded rather than reconstructed from session totals.
+      //
+      // 日本語
+      // レコーダーはアシスタントの各ターンの使用量と、
+      // そのツール結果を発生させたゴールの許可情報をすでに受け取る。
+      // 消費量とターンの出力は、セッション全体の合計から再構築するのではなく、
+      // 記録時点でゴールに結び付ける。
       ledger: recorder,
       verifier: createGoalVerifier(this),
       // No checkpoint verifier: the terminal verifier reads the transcript
       // tail directly, so nothing consumes checkpoint claims any more, and a
       // checkpoint that stalled three times used to stop the Goal for it.
+      //
+      // 日本語
+      // チェックポイント検証は行わない。終了時の検証がトランスクリプトの末尾を直接読むので、
+      // チェックポイントで示した内容を利用する処理はもうない。
+      // 以前はチェックポイントが3回停滞すると、それを理由にゴールを止めていた。
       tokenBudgetGrant: this.goalTokenBudgetGrant,
       turnBudgetGrant: this.goalTurnBudgetGrant,
       activeTimeBudgetGrantMs: this.goalActiveTimeBudgetGrantMs,
@@ -13263,6 +15795,13 @@ export class Config {
     // before the restore below starts, so the broadcast that republishes a
     // resumed session's Goal is seen and skipped rather than missed and then
     // mistaken for the next live transition.
+    //
+    // 日本語
+    // 確定したすべての遷移はここからテレメトリーへ送る。ランタイムと、
+    // ロガーが必要とする Config の両方を持つ場所はここだけ。下の復元より先に購読して、
+    // 再開したセッションのゴールを再公開する通知を受け取ったうえで読み飛ばす。
+    // 取りこぼして、その次の実際の遷移を再公開と誤認しないため。
+    // セッションの書き込みリースを使う場合、レコーダーは `inactive` として始まり、
     runtime.subscribe((snapshot, cause, meta) => {
       if (meta?.replayed) return;
       const event = goalStateEventFromSnapshot(snapshot, cause);
@@ -13279,6 +15818,15 @@ export class Config {
     // the lease, so a restore run now would work from the constructor's
     // possibly stale records, and a restored active Goal resumes its turn,
     // whose first transition would hit that guard. Wait for the writer.
+    //
+    // 日本語
+    // `activateChatRecording()` がリースを渡すまですべての書き込みを拒否する。
+    // 復元自体は書き込まないが、単なる読み取りでもない。アクティブ化すると、
+    // `sessionData` はリースのもとで読み込んだトランスクリプトに置き換わる。
+    // したがって今すぐ復元すると、コンストラクターの古い可能性がある記録を基に動く。
+    // さらに、復元したアクティブなゴールはターンを再開し、
+    // 最初の状態遷移で書き込み拒否に当たる。
+    // そのため、書き込み側の準備を待つ。
     if (restoreRuntime) {
       const preparation = runtime.prepareRestore(records ?? []);
       let resolveActivation!: () => void;
@@ -13312,6 +15860,11 @@ export class Config {
     // Restore itself writes nothing (the runtime's invariant); refresh the
     // list-facing goal projection once it settles, so a session journaled
     // before the sidecar existed gains its sidebar marker on this load.
+    //
+    // 日本語
+    // ランタイムの規則により復元自体は何も書かない。
+    // 完了してから、一覧表示に使うゴールの情報を更新し、
+    // 補助ファイル導入前に記録したセッションにも、読み込み時にサイドバーの印が付くようにする。
     void this.goalRuntimeReady
       .then((restoredRuntime) => {
         recorder.refreshGoalProjection(restoredRuntime.getSnapshot().goal);
@@ -13327,6 +15880,10 @@ export class Config {
    * Deliberately re-reads the records from `sessionData`: activation
    * replaces it with the authoritative transcript loaded under the lease, so
    * the deferred restore sees newer records than the constructor did.
+   *
+   * 日本語
+   * セッションの書き込み側がまだ書き込みを受け付けず、{@link initializeGoalRuntime} が保留した復元を実行する。
+   * `activateChatRecording()` がレコーダーへリースを渡した後に、一度だけ呼ぶ。アクティブ化により `sessionData` はリースのもとで読み取った正式なトランスクリプトに置き換わる。意図的にそこからレコードを読み直し、コンストラクターより新しい記録を使って保留中の復元を行う。
    */
   private startPendingGoalRestore(): void {
     const pending = this.pendingGoalRestore;
@@ -13353,6 +15910,9 @@ export class Config {
    * available, or the runtime it belonged to was replaced. Without this the
    * promise behind {@link getGoalRuntimeReady} would stay pending forever
    * and every awaiting caller would hang rather than see the failure.
+   *
+   * 日本語
+   * 実行できなくなった保留中の復元を失敗として確定する。書き込み側が利用可能にならなかった場合や、対応するランタイムが置き換えられた場合が該当する。処理しなければ {@link getGoalRuntimeReady} が待つ Promise が保留のままになり、失敗が伝わらず全呼び出し元が待ち続ける。
    */
   private settlePendingGoalRestore(error: unknown): void {
     const pending = this.pendingGoalRestore;
@@ -13404,6 +15964,9 @@ export class Config {
    * Returns the transcript file path for the current session.
    * This is the path to the JSONL file where the conversation is recorded.
    * Returns empty string if chat recording is disabled.
+   *
+   * 日本語
+   * 現在のセッションのトランスクリプトのパスを返す。会話を記録する JSONL ファイルを指す。チャットの記録が無効なら空文字列。
    */
   getTranscriptPath(): string {
     if (!this.chatRecordingEnabled) {
@@ -13535,6 +16098,11 @@ export class Config {
     // A Managed writer is ended by its failed activation, which alone knows
     // whether the log was written; releasing it early could delete the lock of
     // a log that already holds its header.
+    //
+    // 日本語
+    // 管理セッションの書き込み側は、アクティブ化の失敗処理で終了させる。ログに書いたかどうかを
+    // 知っているのはその処理だけで、先に解放すると、すでにヘッダーを持つログの
+    // ロックを削除してしまう可能性がある。
     if (this.sessionExecutionEngine === 'managed') return undefined;
     const promise = lease.release();
     this.pendingSessionWriterRelease = { lease, promise };
@@ -13548,6 +16116,9 @@ export class Config {
 
   /**
    * Gets or creates a SessionService for managing chat sessions.
+   *
+   * 日本語
+   * チャットセッションを管理する SessionService を取得または作成する。
    */
   getSessionService(): SessionService {
     if (!this.sessionService) {
@@ -13656,6 +16227,9 @@ export class Config {
   /**
    * The current turn's output-token target and starting point, written when
    * an interaction starts and read by a workflow at launch.
+   *
+   * 日本語
+   * 現在のターンの出力トークンの目標と開始時点の値。対話を始める際に書き込み、ワークフローが起動時に読む。
    */
   getTurnBudget(): TurnBudget {
     return this.turnBudget;
@@ -13670,10 +16244,17 @@ export class Config {
    * Derived Configs do not run instance field initializers, so the parent's
    * `fileReadCache` is initially reachable through the prototype chain. The
    * own-property check below lazily installs a fresh cache for each child.
+   *
+   * 日本語
+   * セッション内でファイルの Read、Edit、WriteFile の処理を追跡するキャッシュ。サブエージェントは専用の Config を持ち、プロトタイプチェーンで親の読み取り記録を継承してはいけないため、Config インスタンスごとに持つ。
+   * 派生 Config ではフィールド初期化を実行しないため、最初はプロトタイプチェーンで親の `fileReadCache` が見える。以下では自分自身のプロパティか確認し、必要になったときに子ごとのキャッシュを設定する。
    */
   getFileReadCache(): FileReadCache {
     if (!Object.prototype.hasOwnProperty.call(this, 'fileReadCache')) {
       // Install child-local state while keeping the field private to Config.
+      //
+      // 日本語
+      // Config の非公開フィールドのまま、子に固有の状態を設定する。
       (this as unknown as { fileReadCache: FileReadCache }).fileReadCache =
         new FileReadCache();
     }
@@ -13688,6 +16269,9 @@ export class Config {
    * has already seen this content earlier in the conversation"
    * assumption is unreliable — e.g. after context compaction or
    * transcript transformation.
+   *
+   * 日本語
+   * true のとき、ReadFile、Edit、WriteFile はセッションの FileReadCache を完全に無視する。`file_unchanged` の代替表示は使わず、後から事前の読み取りを要求する判定も適用しない。コンテキストの圧縮やトランスクリプトの変換後など、現在の会話の前半でモデルが既に内容を見た、という前提を信頼できないセッション向けの回避設定。
    */
   getFileReadCacheDisabled(): boolean {
     return this.fileReadCacheDisabled;
@@ -13697,6 +16281,9 @@ export class Config {
    * Whether interactive permission prompts should be auto-denied.
    * True for background agents that have no UI to show prompts.
    * PermissionRequest hooks still run and can override the denial.
+   *
+   * 日本語
+   * 対話式の権限確認を自動で拒否するかどうか。確認を表示する UI を持たないバックグラウンドエージェントでは true。PermissionRequest フックは引き続き動き、その拒否を上書きできる。
    */
   getShouldAvoidPermissionPrompts(): boolean {
     return false;
@@ -13716,6 +16303,10 @@ export class Config {
    * `Config.initialize()` has warmed the tool registry) is supported:
    * `SkillTool.validateToolParams` consults this provider live rather than
    * relying on its construction-time snapshot (issue #9821).
+   *
+   * 日本語
+   * モデルが呼び出せるコマンド（同梱スキル、ユーザーやプロジェクトのファイルコマンド、MCP プロンプトなど）を返す関数を登録する。CLI の CommandService が初期化後に呼び、起動時のスナップショットとターンごとの取り出し処理が、これらを `<available_skills>` に含められるようにする。
+   * `disabledSkillNamesProvider` と異なり、`Config.initialize()` がツールレジストリを事前初期化した後でも登録できる。`SkillTool.validateToolParams` は構築時のスナップショットに頼らず、呼び出しのたびにこの関数を参照する（#9821）。
    */
   setModelInvocableCommandsProvider(
     provider: () => ReadonlyArray<{ name: string; description: string }>,
@@ -13729,6 +16320,9 @@ export class Config {
   /**
    * Returns the registered model-invocable commands provider, or null if none
    * has been registered (e.g., in SDK mode).
+   *
+   * 日本語
+   * 登録済みの、モデルが呼び出せるコマンドの取得関数を返す。SDK モードなどで未登録なら null。
    */
   getModelInvocableCommandsProvider():
     | (() => ReadonlyArray<{ name: string; description: string }>)
@@ -13740,6 +16334,9 @@ export class Config {
    * Registers an executor that can invoke a model-invocable command by name
    * (e.g., MCP prompts). Returns the prompt content as a string, or null if
    * the command cannot be found or executed. Called by the CLI layer.
+   *
+   * 日本語
+   * MCP プロンプトなど、モデルが呼び出せるコマンドを名前から実行する処理を登録する。プロンプトの内容を文字列で返し、コマンドが見つからないか実行できなければ null を返す。CLI 層から呼ぶ。
    */
   setModelInvocableCommandsExecutor(
     executor: (
@@ -13753,6 +16350,9 @@ export class Config {
   /**
    * Returns the registered model-invocable commands executor, or null if none
    * has been registered (e.g., in SDK mode).
+   *
+   * 日本語
+   * 登録済みの、モデルが呼び出せるコマンドの実行処理を返す。SDK モードなどで未登録なら null。
    */
   getModelInvocableCommandsExecutor():
     | ((
@@ -13770,6 +16370,9 @@ export class Config {
    * announced and avoid a duplicate announcement in the same turn's tail
    * reminder. Keys use the `"skill:<name>"` format matching
    * `LlmClient.skillEntryKey`.
+   *
+   * 日本語
+   * `coreToolScheduler` がツール結果に添えて通知した、パス条件で有効になったスキルなどのキーを記録する。クライアントの `drainSkillAndCommandReminders` はこの集合から通知済みと判断し、同じターンの末尾のリマインダーから重複を除く。キーは `LlmClient.skillEntryKey` と同じ `"skill:<name>"` 形式。
    */
   addInlineAnnouncedSkillKeys(keys: Iterable<string>): void {
     for (const k of keys) {
@@ -13781,6 +16384,9 @@ export class Config {
    * Returns and clears the set of skill keys announced inline since the last
    * consumption. Idempotent — a second call returns an empty set until new
    * keys are added.
+   *
+   * 日本語
+   * 前回の取得以降にツール結果内で通知したスキルのキーの集合を返し、消去する。新しいキーの追加前にもう一度呼ぶと空の集合を返す。
    */
   consumeInlineAnnouncedSkillKeys(): Set<string> {
     const result = this.pendingInlineAnnouncedSkillKeys;
@@ -13795,6 +16401,9 @@ export class Config {
   /**
    * Whether this session carries a workspace-agent persona. This is the source
    * of truth for the agent tool guard and skill side effects.
+   *
+   * 日本語
+   * このセッションにワークスペースエージェントのペルソナがあるかどうか。エージェントのツール使用の判定やスキルの副作用に関する判断の基準。
    */
   isWorkspaceAgentSession(): boolean {
     return (
@@ -13810,6 +16419,9 @@ export class Config {
 
   getToolInvocationGuard(): ToolInvocationGuard | undefined {
     // A persisted Host session stays read-only even after collaboration is off.
+    //
+    // 日本語
+    // 永続化された Host セッションは、共同作業を無効にしても読み取り専用のまま。
     if (this.sessionSourceType === 'agent-host') {
       return createAgentHostToolInvocationGuard(
         this.toolInvocationGuard,
@@ -13820,6 +16432,9 @@ export class Config {
     }
     if (this.isWorkspaceAgentSession() && this.isSessionAgentSession()) {
       // Session-agents sessions skip the read-only ceiling (session-multi-agent design §8-1).
+      //
+      // 日本語
+      // session-agents のセッションには、読み取り専用の制限を適用しない（session-multi-agent の設計 §8-1）。
       return createSessionAgentToolInvocationGuard(
         this.toolInvocationGuard,
         this.workspaceAgentExecutionAllowedTools,
@@ -13829,6 +16444,11 @@ export class Config {
     // An `agent` session no session-agents binding claims cannot get this far
     // (acpAgent refuses it at creation); the read-only ceiling is the
     // fail-closed default should one ever run.
+    //
+    // 日本語
+    // session-agents の関連付けがない `agent` セッションはここまで来ない。
+    // acpAgent が作成時に拒否するため。仮に動いた場合も、
+    // 安全側に倒し、既定で読み取り専用にする。
     return this.isWorkspaceAgentSession()
       ? createAgentToolInvocationGuard(
           this.toolInvocationGuard,
@@ -13846,6 +16466,9 @@ export class Config {
   /**
    * Returns the callback for persisting permission rules to settings files.
    * Returns undefined if no callback was provided (e.g. SDK mode).
+   *
+   * 日本語
+   * 権限ルールを設定ファイルへ永続化するコールバックを返す。SDK モードなどで未指定なら undefined。
    */
   getOnPersistPermissionRule():
     | ((
@@ -13862,6 +16485,9 @@ export class Config {
   }
 
   // Check permission then register a lazy factory; its import runs on first use.
+  //
+  // 日本語
+  // 権限を確認してから遅延ファクトリーを登録する。インポートは初回使用時に行う。
   private async registerLazyTool(
     registry: ToolRegistry,
     toolName: ToolName,
@@ -13874,6 +16500,15 @@ export class Config {
     // `tool_search` + `tool_call` bridge —
     // but its schema stays out of the eager model request (#9827) without
     // the tool silently disappearing (#10075).
+    //
+    // 日本語
+    // PermissionManager は coreTools の許可リスト、拒否ルール、
+    // `tools.eager` の許可リストを一度の確認で処理する。
+    // 有効な即時読み込みのリストにないツールは、`disabled` ではなく `deferred` になる。
+    // 登録は維持し、`/tools` に表示され、
+    // `tool_search` と `tool_call` のブリッジから使える。
+    // スキーマだけを最初のモデルリクエストから除く（#9827）ので、
+    // ツール自体が通知なしで消えることはない（#10075）。
     let status: ToolRegistrationStatus = 'registered';
     try {
       // Resolve through the getter, not the `permissionManager` field: on
@@ -13884,10 +16519,19 @@ export class Config {
       // promised tools under an active `tools.eager` allowlist and letting
       // prepareTools strip them from the forked agent's explicit tool list
       // (#10075).
+      //
+      // 日本語
+      // `permissionManager` フィールドではなく、ゲッターを通して解決する。
+      // Object.create で派生した Config では、deriveConfig で設定したスキルレビュー用や
+      // 管理メモリエージェント用の上書き層などでも、フィールドを直接読むと
+      // プロトタイプチェーンを通じて基底のマネージャーが見える。
+      // その結果、範囲別の上書きを黙って迂回し、`tools.eager` の許可リストが有効なときに
+      // そのエージェントに提供するはずのツールを遅延扱いにする。
+      // さらに prepareTools が、フォークしたエージェントの明示的なツール一覧からそれらを除いてしまう。
       const permissionManager = this.getPermissionManager();
       status = permissionManager
         ? await permissionManager.getToolRegistrationStatus(toolName)
-        : 'registered'; // Should never reach here after initialize(), but safe default.
+        : 'registered'; // Should never reach here after initialize(), but safe default.（initialize() の後はここに到達しないはずだが、安全な既定値を使う。）
     } catch (error) {
       this.debugLogger.warn(
         `Failed to check permissions for tool "${toolName}", skipping registration:`,
@@ -13906,6 +16550,9 @@ export class Config {
    * Registers a Managed session's tools: the first-phase tools, prepared and
    * permission-checked here and executed in the session's Runtime worker. The
    * permission manager decides their registration as it does for Legacy.
+   *
+   * 日本語
+   * 管理セッションで、最初の段階で提供するツールを登録する。このプロセスで準備と権限確認を行い、セッションの Runtime ワーカーで実行する。登録の可否は従来のセッションと同様に権限マネージャーが決める。
    */
   private async registerManagedRuntimeTools(
     registry: ToolRegistry,
@@ -13970,6 +16617,13 @@ export class Config {
       // deriveConfig), the field resolves through the prototype chain to the
       // base manager and would silently bypass the scoped override's
       // registration decisions (#10075).
+      //
+      // 日本語
+      // `permissionManager` フィールドではなくゲッターを通して解決する。Object.create で
+      // Config を派生する場合、deriveConfig で範囲別のエージェント用上書き層を設けても、
+      // フィールドを直接読むとプロトタイプチェーンを通して
+      // 基底のマネージャーが見え、その範囲に限った
+      // 登録の判断を黙って迂回してしまう（#10075）。
       const permissionManager = this.getPermissionManager();
       status = permissionManager
         ? await permissionManager.getToolRegistrationStatus(ToolNames.IMAGE_GEN)
@@ -14040,6 +16694,9 @@ export class Config {
       return new AdvisorTool(this);
     });
     // Consume the factory so disabling Advisor removes its registration completely.
+    //
+    // 日本語
+    // ファクトリーを取り除くことで、Advisor を無効にした際に登録も完全に削除する。
     await registry.ensureTool(ToolNames.ADVISOR);
   }
 
@@ -14096,6 +16753,10 @@ export class Config {
     );
     // The registry refuses every other tool of a Managed session, but its
     // manager still connects a runtime-added server.
+    //
+    // 日本語
+    // レジストリは管理セッションのそれ以外のツールを拒否するが、
+    // マネージャーは実行時に追加したサーバーには接続する。
     if (this.sessionExecutionEngine === 'managed') {
       this.applyPendingMcpBudgetCallback(registry);
       await this.registerManagedRuntimeTools(registry);
@@ -14124,6 +16785,25 @@ export class Config {
     // own loop has no termination handler — wasted tokens with no
     // structured payload surfacing on stdout. Strip the registration in
     // those contexts.
+    //
+    // 日本語
+    // 仮想の structured_output ツールを呼ぶことが、--json-schema 実行を終える条件。
+    // ベアモードと通常モードの両方で登録する必要がある。
+    // ツールがないとモデルは構造化出力の実行を終えられない。
+    // どちらかの分岐で登録を省くと、
+    // `qwen [--bare] --json-schema X -p "..."` は
+    // maxSessionTurns に達するまで続き、「プレーンテキスト」の失敗経路で終了する。
+    // 動的インポートのファクトリーの形を揃えるため、
+    // 二つの分岐の外にまとめている。
+    //
+    // サブエージェント向けのレジストリを作る場合は登録しない。
+    // `this.jsonSchema` は Config の派生先にも伝わるが、
+    // structured_output の成功を終了と判断するのは、`runNonInteractive` の
+    // メインループとキューの消化ループだけ。サブエージェントがツールを呼ぶと、
+    // モデル向けの "Session will end now" を受け取った後も、
+    // 自身のループに終了処理がないので動き続ける。
+    // 構造化出力が標準出力に現れないままトークンを消費するため、
+    // そうした経路では登録を省く。
     const registerStructuredOutputIfRequested = async (): Promise<void> => {
       if (!this.jsonSchema) return;
       if (options?.forSubAgent) return;
@@ -14149,6 +16829,11 @@ export class Config {
       // propose_goal only exists where its approval dialog can be shown and
       // the user has not switched model-proposed Goals off. Headless runs
       // keep the text hand-off (`/goal set …`) that /goal-draft prints.
+      //
+      // 日本語
+      // propose_goal が存在するのは、承認ダイアログを表示でき、
+      // モデルからのゴール提案をユーザーが無効にしていない場合だけ。
+      // ヘッドレスでは、/goal-draft が出すテキストでの引き継ぎ（`/goal set …`）を維持する。
       if (
         this.getModelProposedGoals() !== 'disabled' &&
         (resolveInteractionMode(this) === 'interactive' ||
@@ -14187,6 +16872,15 @@ export class Config {
       // only when the tool was actually asked for; a provider with no search
       // backend fails silently (`gate.silent`), since warning about a feature
       // the user never configured is noise.
+      //
+      // 日本語
+      // WebSearch は明示的に無効化できる。判定で利用可能なバックエンドが見つかった場合は登録する。
+      // バックエンドは明示設定か、メインモデルが動くプロバイダーから
+      // 導出する。`enabled: false` の場合は何もインポートせずに無効化する。
+      // 判定に失敗した場合、ツールが実際に要求されていれば起動時に一度だけ知らせる。
+      // 検索バックエンドがないプロバイダーでは通知しない（`gate.silent`）。
+      // ユーザーが一度も設定していない機能について
+      // 警告を出しても不要なため。
       await this.syncWebSearchToolRegistration(registry, options?.forSubAgent);
     };
 
@@ -14302,6 +16996,9 @@ export class Config {
     }
 
     // --- Core tools (always registered) ---
+    //
+    // 日本語
+    // コアツール。常に登録する。
     await registerHostSessionTools();
     await registerExecIfEnabled();
     await registerGoalWorkerTools();
@@ -14341,6 +17038,13 @@ export class Config {
     // SkillTool cannot be constructed without one, and a factory that throws
     // stays pending, so every warmAll() of that agent's registry would retry
     // and log it. The agent cannot declare the tool anyway.
+    //
+    // 日本語
+    // ツールポリシーでスキルが無効なサブエージェントには、
+    // SkillManager がない Config を渡す（#12424、SubagentManager.buildSubagentContextOverride）。
+    // SkillTool はそのマネージャーなしでは構築できず、例外を投げたファクトリーは保留のままになる。
+    // そのエージェントのレジストリで warmAll() を呼ぶたびに再試行され、
+    // ログに出てしまう。エージェントはそもそもそのツールを宣言できない。
     if (!options?.forSubAgent || this.getSkillManager()) {
       await registerLazy(ToolNames.SKILL, async () => {
         const { SkillTool } = await import('../tools/skill.js');
@@ -14350,6 +17054,11 @@ export class Config {
     // list_directory is opt-in (disabled by default): glob covers directory
     // listing in most cases, so the tool only registers when explicitly
     // enabled via `tools.listDirectory.enabled` or the coreTools allowlist.
+    //
+    // 日本語
+    // list_directory は既定で無効。通常のディレクトリ表示は glob で足りるため、
+    // `tools.listDirectory.enabled` または coreTools の許可リストで
+    // 明示的に有効にしたときだけ登録する。
     if (this.isLsToolEnabled()) {
       await registerLazy(ToolNames.LS, async () => {
         const { LSTool } = await import('../tools/ls.js');
@@ -14374,6 +17083,9 @@ export class Config {
     });
 
     // --- Grep / RipGrep (conditional) ---
+    //
+    // 日本語
+    // Grep と RipGrep。条件付きで登録する。
     if (this.getUseRipgrep()) {
       let useRipgrep = false;
       let errorString: undefined | string = undefined;
@@ -14511,9 +17223,19 @@ export class Config {
     // model's arguments must match it (Ajv-validated in BaseDeclarativeTool).
     // Same helper as the bare-mode branch above to keep the registration
     // shape and permission gating in sync between the two paths.
+    //
+    // 日本語
+    // --json-schema が設定されていれば、仮想の構造化出力ツールを登録する。
+    // ツールの引数スキーマはユーザー指定の JSON Schema そのものであり、
+    // モデルの引数はそれに従う必要がある。BaseDeclarativeTool が Ajv で検証する。
+    // 上のベアモードと同じ共通処理を使い、
+    // 登録形式と権限の判定を両方の経路で揃える。
     await registerStructuredOutputIfRequested();
 
     // Register cron tools unless disabled
+    //
+    // 日本語
+    // 無効化されていない場合に cron ツールを登録する。
     if (this.isCronEnabled()) {
       await registerLazy(ToolNames.CRON_CREATE, async () => {
         const { CronCreateTool } = await import('../tools/cron-create.js');
@@ -14529,6 +17251,10 @@ export class Config {
       });
       // Reuses the cron scheduler's session-only one-shot path, so it is
       // gated on the same flag as the cron tools.
+      //
+      // 日本語
+      // cron スケジューラーにある、セッション限りで一度だけ動く経路を再利用する。
+      // そのため cron ツールと同じフラグで制御する。
       await registerLazy(ToolNames.LOOP_WAKEUP, async () => {
         const { LoopWakeupTool } = await import('../tools/loop-wakeup.js');
         return new LoopWakeupTool(this);
@@ -14551,6 +17277,19 @@ export class Config {
     // configs derive from the base Config, and `copyDiscoveredToolsFrom`
     // carries discovered tools only, so without this a daemon sub-agent would
     // silently lose the tool.
+    //
+    // 日本語
+    // create_sub_session はデーモン専用で、ブリッジを必要とする。
+    // ACP セッションが Config にサブセッション起動処理として設定する。
+    // 無条件に登録すると、対話型 TUI やヘッドレスでは決して使えないツールを表示するため、
+    // 実際に起動処理がある場合だけ登録する。
+    //
+    // ACP セッション自身のレジストリは、コンストラクターが起動処理を設定する前に作る。
+    // そのレジストリには Session 自身が登録する。それ以降に作るレジストリはここから参照できる。
+    // サブエージェントと上書き用の Config は基底 Config から派生する。
+    // `copyDiscoveredToolsFrom` は検出済みツールしかコピーしないので、
+    // この処理がないとデーモンのサブエージェントでは
+    // 通知なしでツールが失われる。
     if (this.getSubSessionSpawner()) {
       await registerLazy(ToolNames.CREATE_SUB_SESSION, async () => {
         const { CreateSubSessionTool } = await import(
@@ -14563,6 +17302,11 @@ export class Config {
     // Register team collaboration tools (experimental). The team-specific
     // tools (team_create/team_delete/task_create/task_update/task_list)
     // are gated on this flag.
+    //
+    // 日本語
+    // 実験機能のチーム共同作業ツールを登録する。
+    // チーム固有の team_create、team_delete、task_create、task_update、task_list は
+    // このフラグに従う。
     if (this.isAgentTeamEnabled()) {
       await registerLazy(ToolNames.TEAM_CREATE, async () => {
         const { TeamCreateTool } = await import('../tools/team-create.js');
@@ -14584,6 +17328,14 @@ export class Config {
       // registries means a teammate has no declaration for it and cannot emit
       // the call — rather than emitting one and being rejected, which is how
       // #9276 lost teammate reports when this was a `send_message` field.
+      //
+      // 日本語
+      // リーダー専用。ほかの役割にはそもそも登録しない。`requestShutdown` は
+      // 宛先のメールボックスに `from: LEADER_NAME` と書く。
+      // チームメイトが呼べるとリーダーになりすませるため、
+      // サブエージェント向けのレジストリには宣言を登録せず、
+      // チームメイトが呼び出せないようにする。呼んだ後で拒否する方式では、
+      // かつてこれが `send_message` のフィールドだった際に、#9276 のようにチームメイトの報告を失った。
       if (!options?.forSubAgent) {
         await registerLazy(ToolNames.REQUEST_SHUTDOWN, async () => {
           const { RequestShutdownTool } = await import(
@@ -14607,6 +17359,9 @@ export class Config {
     }
 
     // Register workflow tool when enabled
+    //
+    // 日本語
+    // 有効なら Workflow ツールを登録する。
     if (this.isWorkflowsEnabled()) {
       await this.registerWorkflowTool(registry);
     }
@@ -14616,9 +17371,20 @@ export class Config {
     // every model-facing surface unless
     // `omni.processing.policyTools.<name>.modelAccess.enabled` opens them up
     // (see omni/policy/model-access.ts).
+    //
+    // 日本語
+    // Omni のメディアポリシーツールは、Omni が有効なら常に登録する。
+    // 固定ポリシーのオーケストレーターが検索できる必要があるため。
+    // ただし、モデルに見せる全経路では、次の設定が許可するまで隠す。
+    // `omni.processing.policyTools.<name>.modelAccess.enabled` が公開を許可する。
+    // omni/policy/model-access.ts を参照。
     if (this.isOmniEnabled()) {
       // Table-driven: each entry pairs the registered name with a lazy
       // import-and-construct factory (the module loads on first use).
+      //
+      // 日本語
+      // 各項目で登録名と、遅延インポートして構築するファクトリーを
+      // 対にしたテーブルを使う。モジュールは初回使用時に読み込む。
       const omniPolicyToolFactories: Array<[ToolName, ToolFactory]> = [
         [
           ToolNames.OMNI_DOWNSAMPLE_IMAGE,
@@ -14730,6 +17496,15 @@ export class Config {
       // Normalized on demand because createToolRegistry runs before
       // initialize()'s omni normalization block; invalid settings are
       // startup-fatal on this path too.
+      //
+      // 日本語
+      // アクティブモードのメモリ検索。M §9 と D10 の排他制御に従う。
+      // 正規化した `omni.memory` 設定で、登録時に
+      // ツール自体を作るか決める。sideQuery モードでは受動的な
+      // 選択処理が動くため、このツールを公開してはいけない。
+      // createToolRegistry は initialize() の Omni 正規化より前に動くので、
+      // 必要時に正規化する。不正な設定では
+      // この経路でも起動を中止する。
       const memoryConfig = await this.ensureOmniMemoryConfig();
       if (memoryConfig.recall.mode === 'active') {
         await registerLazy(ToolNames.OMNI_RECALL_MEDIA_MEMORY, async () => {
@@ -14742,6 +17517,9 @@ export class Config {
     }
 
     // Register monitor tool
+    //
+    // 日本語
+    // monitor ツールを登録する。
     await registerLazy(ToolNames.MONITOR, async () => {
       const { MonitorTool } = await import('../tools/monitor.js');
       return new MonitorTool(this);
@@ -14754,6 +17532,15 @@ export class Config {
     // mode). Either way the manager has its callback wired at the
     // moment the first discovery pass fires, so end-of-pass events
     // for that pass are routed through the SDK push channel.
+    //
+    // 日本語
+    // 保留中の MCP 予算イベントのコールバックがあれば、
+    // `discoverAllTools` より前に適用する。従来の同期モードはそこで MCP を検出する。
+    // 既定モードで `createToolRegistry` 後に呼ぶ
+    // `startMcpDiscoveryInBackground` よりも前に適用する。
+    // どちらの経路でも、最初の検出を始める時点で
+    // マネージャーにコールバックが設定されているため、
+    // 最初の処理が終わった通知も SDK のプッシュチャネルへ送られる。
     this.applyPendingMcpBudgetCallback(registry);
 
     if (!options?.skipDiscovery) {
@@ -14784,6 +17571,21 @@ export class Config {
     // `initialize()`) is unaffected: it dispatches directly to the
     // existing manager via the `if (this.toolRegistry)` branch,
     // not through `pendingMcpBudgetCallback`.
+    //
+    // 日本語
+    // 適用後は保留欄を消す。次に
+    // `createToolRegistry` を呼んだ場合に、親セッションのコールバックが
+    // 新しいマネージャーへ再適用されないようにする。
+    // `createApprovalModeOverride` や `buildSubagentContextOverride` による
+    // サブエージェントの上書きが該当する。サブエージェントは自身の MCP クライアントを使い、
+    // 予算イベントを親の ACP セッションから送ってはいけない。
+    // その経路ではサブエージェントのテレメトリーが
+    // 別の購読者に届いてしまう。
+    //
+    // 初期化後に `setMcpBudgetEventCallback` を呼ぶ経路は影響を受けない。
+    // `if (this.toolRegistry)` の分岐を通り、既存のマネージャーへ
+    // 直接渡す。
+    // `pendingMcpBudgetCallback` は通らない。
     this.pendingMcpBudgetCallback = undefined;
   }
 
@@ -14810,6 +17612,12 @@ export class Config {
    *
    * `cb: undefined` clears the registration. `off`-mode managers
    * silently drop the callback (their state machine never runs).
+   *
+   * 日本語
+   * MCP の制限に関するプッシュイベントのコールバックを登録する。`initialize()` の前、実行中、完了後のいずれでも呼べる。
+   * - 初期化前（`toolRegistry` がまだない場合）は `pendingMcpBudgetCallback` に保留する。`createToolRegistry` が新しいマネージャーに適用し、その後保留を空にする（ラウンド6の修正）。まだ存在しないマネージャーへ渡す方法はこの保留だけ。
+   * - `toolRegistry` がある場合は、既存のマネージャーへ直接渡す。保留にも保存してはいけない（ラウンド7の修正）。修正前は両方の経路で `pendingMcpBudgetCallback` に代入していた。その後 `createApprovalModeOverride` や `buildSubagentContextOverride` による `createToolRegistry` が親セッションのコールバックを新しいマネージャーに再適用し、サブエージェントのテレメトリーが違う ACP セッションに届いた。
+   * `cb: undefined` で登録を解除する。`off` モードのマネージャーは、状態遷移が動かないためコールバックを通知なしで破棄する。
    */
   setMcpBudgetEventCallback(
     cb: ((event: McpBudgetEvent) => void) | undefined,
@@ -14817,6 +17625,10 @@ export class Config {
     if (this.toolRegistry) {
       // Late-call path: apply directly. Do NOT stash — see comment
       // above for the subagent isolation rationale.
+      //
+      // 日本語
+      // 後から呼ぶ場合は直接適用し、保留欄に保存しない。
+      // サブエージェントの隔離については上の説明を参照。
       const mgr = this.toolRegistry.getMcpClientManager?.();
       if (mgr && typeof mgr.setOnBudgetEvent === 'function') {
         mgr.setOnBudgetEvent(cb);
@@ -14825,6 +17637,9 @@ export class Config {
       return;
     }
     // Pre-init path: stash for `createToolRegistry` to consume.
+    //
+    // 日本語
+    // 初期化前は保留し、`createToolRegistry` が取り出して適用する。
     this.pendingMcpBudgetCallback = cb;
   }
 
@@ -14838,6 +17653,9 @@ export class Config {
    * the daemon/ACP session layer (which routes it to the bridge over
    * `extMethod`); left unset in interactive TUI / headless, where the tool is
    * therefore never registered. `undefined` clears it on session teardown.
+   *
+   * 日本語
+   * `create_sub_session` が使うサブセッションの起動処理を設定する。デーモンと ACP セッションの層が設定し、`extMethod` 経由でブリッジに伝える。対話型 TUI とヘッドレスでは未設定なので、ツールも登録しない。終了処理では `undefined` を使って解除する。
    */
   setSubSessionSpawner(
     spawner: SubSessionSpawner | undefined,
@@ -14851,7 +17669,7 @@ export class Config {
     return this.subSessionWorkspaceResolver;
   }
 
-  /** The injected sub-session spawner, or undefined outside daemon mode. */
+  /** The injected sub-session spawner, or undefined outside daemon mode. （設定されたサブセッションの起動処理。デーモンモード以外では undefined。） */
   getSubSessionSpawner(): SubSessionSpawner | undefined {
     return this.subSessionSpawner;
   }
@@ -14891,6 +17709,11 @@ export class Config {
  * family silently diverges the session-global revision. A wrapper ABOVE a
  * shimmed one needs no shim of its own: the inner shim stays reachable
  * through the prototype chain.
+ *
+ * 日本語
+ * プロトタイプでラップした Config（`Object.create(base)`）に、Session Workflow のプランリビジョンの書き込みを基底へ委譲する処理を設定する。
+ * プランリビジョンはセッション全体の状態で、ルートの Config にある。Config のプロトタイプメソッドは `this.sessionWorkflowPlanRevision` に代入するが、ラッパーでは独自プロパティになり、基底の値を覆い隠す。たとえばサブエージェントの異なる todo_write で承認済みリビジョンが自分にだけ消え、親が、存在しなくなったプランを理由に Agent 起動を拒否し続ける。設定と消去はラップ対象の Config に転送する。転送先も同様のラッパーであれば、チェーンの終点はルートの Config になる。読み取りは引き続きプロトタイプをたどる。
+ * すべてのラッパー構築元で適用する。`createApprovalModeOverride`、tools/agent/agent.ts にある AgentTool の隔離ワークツリー用ラッパー、subagents/subagent-manager.ts の `buildSubagentContextOverride`、`InProcessBackend.createPerAgentConfig`、agents/runtime/workflow-orchestrator.ts のディレクトリ単位の振り分けラッパーおよび `createSchemaConfigOverride` が対象。漏れがあると、その系統だけセッション全体のリビジョンと黙って食い違う。転送を設定済みのラッパーの外側にあるラッパーに再設定する必要はない。プロトタイプチェーンで内側の処理に到達できるため。
  */
 export function installSessionWorkflowRevisionWriteThrough(
   wrapper: Config,
@@ -14898,6 +17721,10 @@ export function installSessionWorkflowRevisionWriteThrough(
 ): void {
   // The shims intentionally mirror Config's TS-private field name through
   // the prototype method signatures; keep the any-cast local.
+  //
+  // 日本語
+  // この委譲処理は、プロトタイプメソッドのシグネチャを通じて
+  // Config の TypeScript の非公開フィールド名を意図的に参照する。any へのキャストはここだけに留める。
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const ov = wrapper as any;
   ov.setSessionWorkflowPlanRevision = (

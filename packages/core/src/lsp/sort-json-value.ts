@@ -10,6 +10,9 @@ export function sortJsonValue(value: unknown): unknown {
   }
   if (value && typeof value === 'object') {
     // Object.create(null) avoids prototype pollution from __proto__ keys
+    //
+    // 日本語
+    // Object.create(null) により、__proto__ キーからのプロトタイプ汚染を防ぎます。
     const sorted = Object.create(null) as Record<string, unknown>;
     for (const key of Object.keys(value).sort()) {
       sorted[key] = sortJsonValue((value as Record<string, unknown>)[key]);

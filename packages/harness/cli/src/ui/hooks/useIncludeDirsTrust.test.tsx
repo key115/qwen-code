@@ -20,7 +20,7 @@ vi.mock('../utils/directoryUtils.js', async (importOriginal) => {
     await importOriginal<typeof import('../utils/directoryUtils.js')>();
   return {
     ...actual,
-    expandHomeDir: (p: string) => p, // Simple pass-through for testing
+    expandHomeDir: (p: string) => p, // Simple pass-through for testing（テスト用に受け取った値をそのまま通します。）
     batchAddDirectories: (
       workspaceContext: WorkspaceContext,
       paths: string[],
@@ -198,6 +198,7 @@ describe('useIncludeDirsTrust', () => {
       await renderTestHook(true);
 
       // Opens dialog for the dir not in additionalDirectories
+      // additionalDirectories に含まれないディレクトリについてダイアログを開きます。
       expect(mockSetCustomDialog).toHaveBeenCalledTimes(1);
       const customDialogAction = mockSetCustomDialog.mock.calls[0][0];
       expect(customDialogAction).toBeDefined();
@@ -279,6 +280,7 @@ describe('useIncludeDirsTrust', () => {
       await renderTestHook(true);
 
       // Dialog should only show for the unknown dir, not the local-trusted one
+      // ダイアログは信頼状態が不明なディレクトリについてだけ表示します。
       expect(mockSetCustomDialog).toHaveBeenCalledTimes(1);
       const customDialogAction = mockSetCustomDialog.mock.calls[0][0];
       const dialogProps = (

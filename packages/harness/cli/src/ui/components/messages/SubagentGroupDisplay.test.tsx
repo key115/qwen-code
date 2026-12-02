@@ -434,11 +434,13 @@ describe('<SubagentGroupDisplay />', () => {
     );
 
     // Default collapsed view
+    // 既定の折りたたみ表示。
     await waitFor(() => {
       expect(lastFrame()).toContain('(Ctrl+O to expand)');
     });
 
     // Expand view
+    // 表示を展開する。
     rerender(
       <SubagentGroupDisplay
         toolCalls={mockToolCalls}
@@ -452,6 +454,7 @@ describe('<SubagentGroupDisplay />', () => {
     });
 
     // Collapse view
+    // 表示を折りたたむ。
     rerender(
       <SubagentGroupDisplay
         toolCalls={mockToolCalls}

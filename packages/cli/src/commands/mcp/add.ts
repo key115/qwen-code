@@ -5,6 +5,7 @@
  */
 
 // File for 'qwen mcp add' command
+// qwen mcp add コマンドの定義。
 import type { CommandModule } from 'yargs';
 import { loadSettings, SettingScope } from '../../config/settings.js';
 import { writeStdoutLine, writeStderrLine } from '../../utils/stdioHelpers.js';
@@ -19,6 +20,10 @@ import type {
 // `[false]` (unset), and a flag given with no value is `[]` (empty). A
 // negation given alongside values (`['a', false]`) is ignored: the explicit
 // values win.
+// yargs は使える値のないリスト型フラグを3通りの形で返す。
+// 省略は undefined、--no-include-tools のような否定形は [false] で、どちらも未設定（絞り込みなし）を意味する。
+// 値なしで指定すると [] になり、空リスト（何も許可しない）を意味する。
+// ['a', false] のように値と否定形を併記したときは明示した値を優先する。
 function splitCommaList(values: unknown[] | undefined): string[] | undefined {
   if (values === undefined) return undefined;
   const strings = values.filter(
@@ -99,6 +104,8 @@ async function addMcpServer(
 
   // OAuth only applies to remote HTTP/SSE transports. Reject mixing with stdio
   // so users don't silently persist unused configuration.
+  // OAuth が適用されるのはリモートの HTTP/SSE 通信だけ。
+  // 使われない設定を気づかず保存することがないよう、標準入出力との組み合わせは拒否する。
   if (hasOAuth && transport === 'stdio') {
     writeStderrLine(
       'Error: OAuth options (--oauth-*) are only supported with --transport sse or --transport http.',
@@ -216,8 +223,8 @@ export const addCommand: CommandModule = {
     yargs
       .usage('Usage: qwen mcp add [options] <name> <commandOrUrl> [args...]')
       .parserConfiguration({
-        'unknown-options-as-args': true, // Pass unknown options as server args
-        'populate--': true, // Populate server args after -- separator
+        'unknown-options-as-args': true, // Pass unknown options as server args（このコマンドが扱わないオプションはサーバーへの引数として渡す。）
+        'populate--': true, // Populate server args after -- separator（区切りの -- より後の引数をサーバー引数に格納する。）
       })
       .positional('name', {
         describe: 'Name of the server',
@@ -309,12 +316,14 @@ export const addCommand: CommandModule = {
       })
       .middleware((argv) => {
         // Handle -- separator args as server args if present
+        // 区切りの -- より後に引数があればサーバーに渡す。
         if (argv['--']) {
           const existingArgs = (argv['args'] as Array<string | number>) || [];
           argv['args'] = [...existingArgs, ...(argv['--'] as string[])];
         }
 
         // Auto-detect transport from URL if not explicitly specified
+        // 通信方式の指定がなければ URL から判定する。
         if (!argv['transport']) {
           const commandOrUrl = argv['commandOrUrl'] as string;
           if (commandOrUrl && /^https?:\/\//i.test(commandOrUrl)) {

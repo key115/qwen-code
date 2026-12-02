@@ -25,6 +25,13 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * DataIntegrityViolationException, because MySQL reports a CHECK
  * violation as 3819/HY000, which Spring 6.2 cannot map, while MariaDB's
  * 4025/23000 maps to DataIntegrityViolationException.
+ *
+ * V53 のロール制約を実際の DB で検証する。utf8mb4 の比較は PAD SPACE により末尾の空白を無視する
+ * ので、IN リストだけの CHECK は 'READER ' を保存できるが、読み取り時に列挙型の解析が拒否する。
+ * 名称と正確な長さを組み合わせ、バイト単位で正しい名称だけを保存可能にする。MySQL の CHECK 違反
+ * 3819/HY000 は Spring 6.2 で変換できず、MariaDB の 4025/23000 は
+ * DataIntegrityViolationException になるため、検査はその派生型でなく DataAccessException
+ * と制約名を使う。
  */
 class ManagedWorkspaceRolesMySqlIT {
     private JdbcTemplate admin;

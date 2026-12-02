@@ -481,6 +481,7 @@ describe('mcp add command', () => {
       ).toBe(true);
 
       // No oauth field in the stdio config written
+      // 書き出した stdio の設定に oauth フィールドはない。
       expect(mockUpsertMcpServer).toHaveBeenCalledWith(
         'my-server',
         {

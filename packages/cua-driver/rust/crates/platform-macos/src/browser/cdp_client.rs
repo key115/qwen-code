@@ -1,6 +1,10 @@
 //! Legacy-compatible CDP client for Electron and other Chromium apps.
 //! HTTP discovery stays compatible with the page tool; WebSocket calls use
 //! cua-driver-core's shared event-aware `CdpConnection` transport.
+//!
+//! Electron などの Chromium アプリで使う、従来と互換性のある CDP クライアント。
+//! HTTP による検出は page ツールとの互換性を保つ。WebSocket 呼び出しには、
+//! イベントを扱える cua-driver-core 共通の `CdpConnection` を使う。
 
 use cua_driver_core::browser::cdp_ws::CdpConnection;
 use std::collections::HashMap;
@@ -85,6 +89,9 @@ impl CdpClient {
 /// `Target.attachToTarget` when needed, never opening a new socket) avoids
 /// re-triggering that popup for anything but the very first call after a
 /// fresh Chrome launch.
+///
+/// 呼び出しのたびに WebSocket 接続を開き直さず、ポートごと
+/// に接続済みの `CdpSession` を一つキャッシュする。
 pub struct CdpSessionCache {
     sessions: AsyncMutex<HashMap<u16, Arc<AsyncMutex<CdpSession>>>>,
 }
@@ -161,6 +168,19 @@ impl CdpSessionCache {
     /// attached — a browser with more than one tab open has no other way to
     /// know which one the caller means (CDP target ids have no relation to
     /// a window_id).
+    ///
+    /// 現在 DOM のフォーカスを持つ対象に、CDP ネイティブの `Input.insertText` を
+    /// 使って `text` を挿入する。呼び出しは1回で、keydown、char、keyup は合成しない。
+    /// Chrome のレンダラーはこれを IME の変換確定と同様に扱い、日中韓の文字入力や IME に対応する
+    /// リッチテキストエディターの大半も通常の入力として扱う。そのため JavaScript で DOM に
+    /// 書き込むよりも入力が残りやすく、`dispatch_keystrokes` より負荷も小さい。ただし
+    /// キーイベントを省くため、ページの keydown・keyup ハンドラーは呼ばれない。エディターの
+    /// ショートカットやキーごとの検証に実際のキーイベントが必要なら `dispatch_keystrokes` を使う。
+    ///
+    /// 呼び出し元は先に対象の要素へフォーカスを移しておく。`target_url_contains` を
+    /// 指定すれば、現在アタッチ先になっているタブではなく、指定した部分文字列を URL に
+    /// 含むページを選ぶ。複数のタブがある場合、CDP のターゲット ID と window_id は
+    /// 対応していないため、ほかに呼び出し元が意図したタブを判別する方法はない。
     pub async fn insert_text(
         &self,
         text: &str,
@@ -182,6 +202,8 @@ impl CdpSessionCache {
         // Stale/closed connection — evict and retry once against a fresh
         // session, so a dead cache entry self-heals instead of wedging
         // every future call.
+        // 古い接続や切断済みの接続はキャッシュから除き、新しいセッションで一度だけ再試行する。
+        // 使えなくなったエントリーが残って以後のすべての呼び出しが失敗するのを防ぐ。
         self.evict(port).await;
         let arc = self.get_or_connect(port, target_url_contains).await?;
         let mut session = arc.lock().await;
@@ -205,6 +227,15 @@ impl CdpSessionCache {
     /// click) — this dispatches to whatever element currently has focus, the
     /// same as a hardware keyboard would. `target_url_contains` — see
     /// `insert_text`.
+    ///
+    /// React や Draft.js 系の contenteditable なリッチテキストエディターは自前で
+    /// 状態を照合するため、`execCommand` や `innerText =` による一度きりの
+    /// DOM 書き込みを次の描画で黙って破棄することがある。一文字ずつキー入力を
+    /// 送れば、エディターの入力処理自体がそれを受け取り、結果が保持される。
+    ///
+    /// あらかじめクリックするなどして、呼び出し元が対象要素にフォーカスを
+    /// 移しておく。実際のキーボードと同じく、入力はその時点でフォーカスを
+    /// 持つ要素に届く。`target_url_contains` については `insert_text` を参照。
     pub async fn dispatch_keystrokes(
         &self,
         text: &str,
@@ -275,6 +306,9 @@ async fn do_dispatch_keystrokes(session: &mut CdpSession, text: &str) -> anyhow:
                 // treats a non-empty `text` on `keyDown` as ALSO
                 // producing input, so setting it on both double-types
                 // every character (confirmed: "hello" -> "hheelllloo").
+                // `text` と `unmodifiedText` を載せるのは `char` イベントだけで、これが文字を挿入する。
+                // Chrome は `keyDown` に空でない `text` がある場合も入力を生成するため、両方のイベントに
+                // 設定すると全文字が二重に入力される。「hello」が「hheelllloo」になることを確認済み。
                 let mut params = serde_json::json!({
                     "type": event_type,
                     "key": key,
@@ -288,6 +322,9 @@ async fn do_dispatch_keystrokes(session: &mut CdpSession, text: &str) -> anyhow:
             // Small gap between characters — a real keyboard doesn't emit
             // 36 events in the same tick, and some editors' autosave /
             // hashtag-parsing debounce keys off discrete keystrokes.
+            // 文字と文字の間に短い間隔を置く。実際のキーボードは一度に36個の
+            // イベントを送らず、一部のエディターは自動保存やハッシュタグ解析の
+            // 実行タイミングを個々のキー入力に基づいて調整する。
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
         Ok(())
@@ -313,11 +350,17 @@ async fn do_dispatch_keystrokes(session: &mut CdpSession, text: &str) -> anyhow:
 ///   classic HTTP discovery endpoints. Re-attaching to a *different* target
 ///   on this same connection (via `ensure_target`) is what lets
 ///   `CdpSessionCache` switch tabs without opening a new socket.
+///
+/// 一つのページターゲットに対応する接続済みの CDP 接続と、
+/// それに必要なセッションの振り分け情報。
 struct CdpSession {
     connection: Arc<CdpConnection>,
     session_id: Option<String>,
     /// URL of whichever target we're currently attached to/connected to —
     /// used by `ensure_target` to decide whether a re-attach is needed.
+    ///
+    /// 現在アタッチまたは接続しているターゲットの URL。
+    /// `ensure_target` が再アタッチの要否を判断するために使う。
     current_target_url: Option<String>,
 }
 
@@ -388,6 +431,11 @@ impl CdpSession {
             // asking Chrome. Confirmed live: skipping this on a URL-only
             // match kept sending Input.insertText into a closed target's
             // dead session — no error, text just never appeared anywhere.
+            // `current_target_url` がヒントに一致しても、この処理を意図的に省略しない。
+            // 例えば同じ作成画面を開き直すと、閉じたタブと新しいタブが同じ URL になり得る。
+            // Chrome に確認しない限り、キャッシュでは同じ URL と同じ生存中のターゲットを区別できない。
+            // 実機では URL の一致だけで処理を飛ばすと、閉じたターゲットの古いセッションへ
+            // Input.insertText を送り続けた。エラーは出ず、どこにもテキストが現れなかった。
             self.attach_to_target(port, target_url_contains).await
         } else {
             // Classic mode is tied to one page's own websocket URL — there's
@@ -445,6 +493,8 @@ impl CdpSession {
     }
 
     /// Send one command through the shared event-aware CDP demultiplexer.
+    ///
+    /// イベントを扱える共通の CDP 振り分け処理を通してコマンドを1件送る。
     async fn call(
         &mut self,
         method: &str,
@@ -502,6 +552,11 @@ async fn ws_url_for_page_target(
 /// `Target.getTargets`) since a browser with more than one tab open is
 /// otherwise picked non-deterministically — CDP target ids carry no
 /// relationship to the caller's `window_id`.
+///
+/// `url` に `hint` を含むページを大文字小文字を区別せずに探し、一意ならそれを選ぶ。
+/// ヒントがなければ先頭のページを使う。明示的なヒントに0件または複数件が合うときは拒否する。
+/// 従来の `/json` と `Target.getTargets` の両方の検出経路で使う。CDP のターゲット ID と
+/// 呼び出し元の `window_id` は対応せず、複数タブでこれを行わないと選択が不定になるため。
 fn pick_target<'a>(
     pages: &[&'a serde_json::Value],
     hint: Option<&str>,
@@ -794,6 +849,8 @@ async fn http_get_json(port: u16) -> anyhow::Result<String> {
     // The whole round-trip is timeout-guarded as one unit, not just the
     // connect — see the read loop below for why a bare `read_to_end` isn't
     // safe here.
+    // 接続だけでなく往復処理全体に一つのタイムアウトを設ける。
+    // 単に `read_to_end` を使うと安全に終了できない理由は下の読み取りループを参照。
     tokio::time::timeout(Duration::from_secs(5), async {
         let mut stream = tokio::net::TcpStream::connect(format!("127.0.0.1:{port}"))
             .await
@@ -809,6 +866,10 @@ async fn http_get_json(port: u16) -> anyhow::Result<String> {
         // hangs forever. Read incrementally until the header block is
         // complete, parse `Content-Length`, then read exactly that many
         // body bytes.
+        // Chrome の CDP HTTP サーバーは要求の `Connection: close` を無視し、
+        // ソケットを閉じず `Content-Length` を付けて応答する。相手の切断、つまり EOF を
+        // 待つ `read_to_end` はいつまでも戻らない。そのためヘッダー全体が届くまで
+        // 少しずつ読み、`Content-Length` を解析して本文を指定バイト数だけ読む。
         let mut buf = Vec::new();
         let header_end = loop {
             let mut chunk = [0u8; 4096];

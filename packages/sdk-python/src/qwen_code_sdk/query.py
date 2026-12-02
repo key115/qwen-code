@@ -167,6 +167,7 @@ class Query:
         if self._initialize_task is None:
             return
         # A caller's cancellation must not cancel the shared handshake.
+        # 一つの呼び出し元が待機を中断しても、共有のハンドシェイクは続ける。
         await asyncio.shield(self._initialize_task)
 
     async def _message_router(self) -> None:

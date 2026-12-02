@@ -32,7 +32,10 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
-/** A Session held by a work poller is reached only through its poll, so its Turns never open a stream. */
+/** A Session held by a work poller is reached only through its poll, so its Turns never open a stream.
+ * 作業をポーリングする側が保持したセッションにはそのポーリング経由でしか到達しないため、
+ * 所属するターンがストリームを開くことはない。
+ */
 class HarnessCoordinatorPullHeldTest {
     private static final List<Map<String, Object>> INPUT = List.of(Map.of("type", "text", "text", "hello"));
     private static final String DIGEST = "sha256:" + "a".repeat(64);
@@ -71,6 +74,7 @@ class HarnessCoordinatorPullHeldTest {
         dispatch();
 
         // The lease moves first: a pusher that starts before it would be refused and stop.
+        // リースを先に移す。その前にプッシュ側を開始すると拒否されて停止する。
         InOrder order = inOrder(store, harness);
         order.verify(store).recordStreamHandOff(eq("tenant"), eq("session"), eq("turn"), anyString(),
                 eq("epoch-1"), eq("harness:boot-1"), eq(Duration.ofSeconds(60)));

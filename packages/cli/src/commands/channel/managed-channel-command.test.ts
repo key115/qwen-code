@@ -16,6 +16,9 @@ import type { ManagedChannelArgs } from './managed-channel-command.js';
 // managed commands, but the handler-level suites pass a hand-built argv and
 // never exercise it. Drive the real builder through yargs so a dropped
 // demandOption, default, or the hidden-from-help flag reds a case.
+// #17173 R1-4。
+// 統合したビルダーが管理用コマンドのオプションの仕様を定めるが、ハンドラーのテストは手作りの argv を渡すので検証できていない。
+// 実際のビルダーを yargs で実行し、demandOption、既定値、ヘルプに出さない指定を外せばケースが失敗するようにする。
 
 type ManagedCommand = CommandModule<unknown, ManagedChannelArgs>;
 

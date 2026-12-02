@@ -644,6 +644,8 @@ describe('useSessionResume', () => {
       expect(mockSetQuittingMessages).toHaveBeenCalledWith(null);
       // Resume bulk-loads the merged history in one state update instead of
       // clearItems() + per-item addItem() calls.
+      // 再開時は統合された履歴を1回の状態更新で読み込みます。
+      // clearItems() や項目ごとの addItem() に分けて呼び出す必要はありません。
       expect(mockHistoryManager.loadHistoryItems).toHaveBeenCalledTimes(1);
       expect(mockHistoryManager.loadHistoryItems).toHaveBeenCalledWith([
         { type: 'user', text: 'Hello' },
@@ -1919,6 +1921,7 @@ describe('useSessionResume', () => {
       ).mock.calls.length;
 
       // Rerender with a different transcript replacement callback.
+      // トランスクリプトを置き換えるコールバックを変更し、再描画します。
       const newRequestTranscriptReplacement = vi.fn();
       await act(async () => {
         rerenderFunc({
@@ -1927,6 +1930,7 @@ describe('useSessionResume', () => {
       });
 
       // Should not resume again
+      // 再開処理が繰り返されないはずです。
       expect(mockHistoryManager.loadHistoryItems).toHaveBeenCalledTimes(
         loadHistoryItemsCallCount,
       );

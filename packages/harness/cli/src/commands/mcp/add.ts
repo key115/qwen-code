@@ -6,6 +6,7 @@
  */
 
 // File for 'qwen mcp add' command
+// 'qwen mcp add' コマンドの実装。
 import type { McpCommandOptions } from './options.js';
 import { Command, Option } from '@commander-js/extra-typings';
 import type { MCPServerConfig } from '@qwen-code/core';
@@ -15,6 +16,8 @@ import { saveNewMcpServer } from './save.js';
  * Flatten each `--flag a,b` occurrence into a string array, preserving the
  * repeat-flag form (`--flag a --flag b`). Trims whitespace and drops empties.
  */
+// `--flag a,b` を出現ごとに展開し、1 つの文字列配列にする。
+// `--flag a --flag b` のような繰り返し指定を保ち、前後の空白と空の値を取り除く。
 function splitCommaList(values: string[]): string[] {
   return values.flatMap((v) =>
     v
@@ -119,6 +122,7 @@ export async function buildMcpServerConfig(
   } = options;
 
   // URL-ish heuristic for auto-detecting HTTP transport.
+  // HTTP 通信を自動検出するため、値が URL に見えるかを判定する。
   const looksLikeUrl =
     commandOrUrl.startsWith('http://') ||
     commandOrUrl.startsWith('https://') ||
@@ -127,6 +131,7 @@ export async function buildMcpServerConfig(
     commandOrUrl.endsWith('/mcp');
 
   // Auto-detect transport from URL when not explicitly specified.
+  // 明示的な指定がない場合は URL からトランスポートを自動検出する。
   const transport = explicitTransport ?? (looksLikeUrl ? 'http' : 'stdio');
 
   const headers = header?.reduce(
@@ -142,6 +147,7 @@ export async function buildMcpServerConfig(
   );
 
   // Build the oauth sub-object only when at least one OAuth field is set.
+  // OAuth のフィールドが 1 つでも指定されている場合だけ、oauth サブオブジェクトを作る。
   const buildOauthConfig = (
     secretValue: string | undefined,
   ): MCPServerConfig['oauth'] | undefined => {
@@ -162,6 +168,7 @@ export async function buildMcpServerConfig(
     case 'http':
     case 'ws': {
       // Read secret BEFORE writing config so cancellation doesn't leave partial state.
+      // 取り消したときに不完全な設定が残らないよう、機密値の入力を受けてから設定を書き込む。
       const secretValue =
         clientSecretFlag && clientId ? await readClientSecret() : undefined;
 
@@ -183,6 +190,7 @@ export async function buildMcpServerConfig(
     case 'stdio':
     default: {
       // Warn if args look like an OAuth-only setup but transport is stdio.
+      // 引数が OAuth 専用の設定に見え、通信方式が stdio の場合は警告する。
       if (clientId || clientSecretFlag || callbackPort !== undefined) {
         process.stderr.write(
           'Warning: --client-id, --client-secret, and --callback-port are only supported for HTTP/SSE transports and will be ignored for stdio.\n',
@@ -214,6 +222,7 @@ export async function buildMcpServerConfig(
   }
 
   // Remove undefined fields
+  // undefined のフィールドを取り除く。
   const config = Object.fromEntries(
     Object.entries(newServer).filter(([, value]) => value !== undefined),
   ) as MCPServerConfig;

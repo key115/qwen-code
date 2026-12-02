@@ -17,11 +17,14 @@ import { FULL_WIDTH_MASK } from './ansi-constants.js';
  * Avoids a re-parse of the grapheme cluster by reading the FULL_WIDTH_MASK bit
  * that was already baked in during tokenisation.
  */
+// line 内の位置 i にある文字の表示幅を列数で返す。
+// トークン化済みの FULL_WIDTH_MASK ビットを読むので、書記素クラスタを解析し直さずに済む。
 function charWidth(line: StyledLine, i: number): number {
   return (line.getFormatFlags(i) & FULL_WIDTH_MASK) !== 0 ? 2 : 1;
 }
 
 // ── Word-wrap ─────────────────────────────────────────────────────────────────
+// 単語単位の折り返し。
 
 /**
  * Soft-wrap `line` to fit within `columns` visible columns.
@@ -33,6 +36,7 @@ function charWidth(line: StyledLine, i: number): number {
  *
  * Returns an array of StyledLines (one per output row).
  */
+// 規則
 export const wrapStyledChars = (
   line: StyledLine,
   columns: number,
@@ -47,6 +51,7 @@ export const wrapStyledChars = (
     const firstVal = line.getValue(i);
 
     // ── Explicit newline ──────────────────────────────────────────────────────
+    // 明示的な改行。
     if (firstVal === '\n') {
       rows.push(line.slice(currentRowStart, i));
       currentRowStart = i + 1;
@@ -57,6 +62,7 @@ export const wrapStyledChars = (
     }
 
     // ── Measure the next word (or single space) ───────────────────────────────
+    // 次の単語または単独の空白の幅を測る。
     let j = i;
     let wordWidth = 0;
 
@@ -75,13 +81,16 @@ export const wrapStyledChars = (
     }
 
     // ── Word/space is [i, j) ──────────────────────────────────────────────────
+    // 単語または空白の範囲は i 以上 j 未満。
     if (currentRowWidth + wordWidth > columns && currentRowWidth > 0) {
       if (firstVal === ' ' && !isAtStartOfLogicalLine) {
         // Drop a wrapping space
+        // 折り返し位置の空白を取り除く。
         i = j;
         continue;
       }
       // Finish the current row (trimming trailing spaces first)
+      // 末尾の空白を取り除いて現在の行を確定する。
       let trimEnd = i;
       while (trimEnd > currentRowStart && line.getValue(trimEnd - 1) === ' ')
         trimEnd--;
@@ -93,6 +102,7 @@ export const wrapStyledChars = (
 
     if (currentRowWidth === 0 && wordWidth > columns) {
       // ── Hard-wrap an overlong word ────────────────────────────────────────
+      // 長すぎる単語は途中で強制的に折り返す。
       let k = i;
       let chunkWidth = 0;
       while (k < j) {
@@ -110,6 +120,7 @@ export const wrapStyledChars = (
       isAtStartOfLogicalLine = false;
     } else {
       // ── Word fits on current row ──────────────────────────────────────────
+      // 単語が現在の行に収まる。
       currentRowWidth += wordWidth;
       i = j;
       if (firstVal !== ' ') isAtStartOfLogicalLine = false;

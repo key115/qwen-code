@@ -38,6 +38,8 @@ class WorkspaceActorTest {
     void acceptsAnActorIdOfUpTo36Utf16Units() {
         // BMP (CJK) characters are one code point and one UTF-16 unit, so
         // 36 of them exercise the budget on both MySQL and H2.
+        // 基本多言語面の CJK 文字は各 1 コードポイント、UTF-16 の 1 コード単位なので、36 文字で MySQL
+        // と H2 の両方の長さ上限を検証できる。
         String han = "漢";
         assertEquals(36, new WorkspaceActor("tenant-a", han.repeat(36))
                 .getActorId().length());
@@ -45,6 +47,8 @@ class WorkspaceActorTest {
                 () -> new WorkspaceActor("tenant-a", han.repeat(37)));
         // Supplementary-plane characters cost two UTF-16 units each, so
         // the VARCHAR(36) cap bites at 18 of them, not 36.
+        // 補助面の文字は一つにつき UTF-16 の 2 コード単位を使うため、VARCHAR(36) では 36 文字ではなく
+        // 18 文字で上限に達する。
         String clef = "\uD834\uDD1E";
         assertEquals(36, new WorkspaceActor("tenant-a", clef.repeat(18))
                 .getActorId().length());
@@ -52,6 +56,8 @@ class WorkspaceActorTest {
                 () -> new WorkspaceActor("tenant-a", clef.repeat(19)));
         // Interior spaces count and are kept; trailing spaces are refused
         // so a PAD SPACE collation cannot fold two actors together.
+        // 途中の空白は数えて保持する。末尾空白は拒否し、PAD SPACE の照合順序で二つのアクターが同じものに
+        // まとめられないようにする。
         assertEquals("a b", new WorkspaceActor("tenant-a", "a b").getActorId());
         assertThrows(IllegalArgumentException.class,
                 () -> new WorkspaceActor("tenant-a", " "));

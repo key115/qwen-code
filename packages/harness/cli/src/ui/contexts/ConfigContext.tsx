@@ -31,6 +31,7 @@ export const useConfig = () => {
 };
 
 /** A view snapshot of the same provider directory used by inference. */
+// 推論に使うものと同じプロバイダーディレクトリから取得した、表示用のスナップショット。
 export function useModelList(
   config: Config | undefined,
   refreshRevision: number,

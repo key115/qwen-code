@@ -57,6 +57,11 @@ public final class LocalRuntimeProviderFactory implements RuntimeProviderFactory
             // Refuse at wiring time, without creating anything, so a state
             // path that can never hold the directory is diagnosed here with
             // its path instead of at every later provision.
+            //
+            // 日本語
+            // ディレクトリを作ること自体が不可能な状態パスは、
+            // リソースを何も作らず構成時に拒否する。
+            // 以後のプロビジョニングごとに失敗する前に、該当パスを示して診断できる。
             throw new IllegalStateException(
                     "Runtime Broker state directory is unavailable: " + stateDirectory);
         }
@@ -125,6 +130,11 @@ public final class LocalRuntimeProviderFactory implements RuntimeProviderFactory
         // NOFOLLOW_LINKS: a dangling symlink is not an absent path —
         // createDirectories can never create through it. Creating a child
         // needs write and search on the nearest existing ancestor.
+        //
+        // 日本語
+        // NOFOLLOW_LINKS を使う。リンク先が消えているシンボリックリンクは
+        // 「パスが存在しない」状態とは異なり、createDirectories はそこを
+        // 通して作成できない。子の作成には最も近い既存の祖先で書き込み権限と検索権限が必要である。
         while (existing != null && !Files.exists(existing, LinkOption.NOFOLLOW_LINKS)) {
             existing = existing.getParent();
         }
@@ -141,6 +151,12 @@ public final class LocalRuntimeProviderFactory implements RuntimeProviderFactory
             // does in ManagedAgentPreflight; `Path.of("")` would otherwise resolve
             // to this process's own directory and make the verdict caller-cwd
             // dependent.
+            //
+            // 日本語
+            // 空の `workspace-cwd` は ManagedAgentPreflight と
+            // 同じく「Workspace の cwd は未設定」を意味する。
+            // `Path.of("")` とするとこのプロセスのディレクトリに
+            // 解決され、判定が呼び出し側の cwd に左右されてしまう。
             if (!StringUtils.isBlank(broker.getWorkspaceCwd())
                     && candidate.startsWith(Path.of(broker.getWorkspaceCwd()).toRealPath())) {
                 throw new IllegalStateException(recoveryDirectoryOutsideRootsMessage());
@@ -185,6 +201,11 @@ public final class LocalRuntimeProviderFactory implements RuntimeProviderFactory
             // Delegate to the same checks create() runs instead of re-deriving
             // them: the store validates an existing directory itself, and both
             // shapes must lie outside the Workspace roots.
+            //
+            // 日本語
+            // 条件を別に実装せず、create() と同じ検証処理に委ねる。
+            // 既存ディレクトリはストア自体が検証し、どちらの構成でも
+            // Workspace のルートの外に置く必要がある。
             Path absolute = directory.toAbsolutePath().normalize();
             if (Files.exists(directory, LinkOption.NOFOLLOW_LINKS)) {
                 try {
@@ -201,6 +222,17 @@ public final class LocalRuntimeProviderFactory implements RuntimeProviderFactory
                     // (root --check of a bare deployment) cannot be assumed to
                     // be: ownership is then unjudgeable, so it warns instead of
                     // failing, while type, mode and canonicality still fail.
+                    //
+                    // 日本語
+                    // 所有権は検査を行うアカウントではなく Broker の実行アカウントに
+                    // 対して評価する。root での --check が推奨されるので、
+                    // 所有者の比較には設定済みのサービスアカウントを使う。
+                    // ストアも起動時に自身のプロセスのアカウントで同じ所有権を要求する。
+                    // サービスアカウントを設定しない場合、Broker は起動者の
+                    // アカウントで動くが、ディレクトリを所有しない検査プロセス（素の
+                    // デプロイに root で --check した場合など）がその
+                    // 起動者とは限らない。その場合、所有権は判定不能として失敗させず警告する。
+                    // 種類、モード、正規パスの違反は引き続き失敗とする。
                     if (StringUtils.isBlank(serviceUser)) {
                         UserPrincipal owner = Files.getOwner(absolute);
                         if (!owner.equals(RuntimeStateFiles.processOwner())) {
@@ -231,6 +263,12 @@ public final class LocalRuntimeProviderFactory implements RuntimeProviderFactory
             // single-level, then fsyncs the parent for READ: the parent must
             // already exist, be readable, writable and searchable, and the
             // path must be symlink-free.
+            //
+            // 日本語
+            // ストアはシンボリックリンクを経由する復旧パスを拒否する。
+            // 末尾の 1 階層だけを作成し、親を READ で開いて
+            // fsync するため、親はすでに存在して読み取り・書き込み・検索が可能で、
+            // パスにシンボリックリンクを含んではならない。
             for (Path current = absolute; current != null; current = current.getParent()) {
                 if (Files.isSymbolicLink(current)) {
                     return new Check(name, Status.FAIL, path + " is under a symbolic link",
@@ -258,6 +296,11 @@ public final class LocalRuntimeProviderFactory implements RuntimeProviderFactory
             // The ephemeral provisioner creates the state directory at first
             // spawn, so an absent but creatable path no longer refuses the
             // deployment.
+            //
+            // 日本語
+            // 一時プロビジョナーは最初のワーカー生成時に
+            // 状態ディレクトリを作るため、
+            // 未作成でも作成可能なパスならデプロイを拒否しない。
             if (canCreateDirectory(directory)) {
                 return new Check(name, Status.WARN,
                         path + " does not exist yet; created at first Runtime spawn", null);

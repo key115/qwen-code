@@ -72,6 +72,7 @@ class FilePickerDeviceTest {
         var permissionChecks = 0
 
         // The picker obtains PackageManager only when resolving a provider.
+        // ピッカーが PackageManager を取得するのは、プロバイダーを解決するときだけである。
         override fun getPackageManager(): PackageManager {
             providerManagerReads++
             return super.getPackageManager()
@@ -144,6 +145,8 @@ class FilePickerDeviceTest {
         val provider = requireNotNull(context.packageManager.resolveContentProvider(uri.authority!!, 0))
         val ownerInfo = context.packageManager.getApplicationInfo(provider.packageName, 0)
         // Instrumentation's synthetic ApplicationInfo can have UID 0 on older Android.
+        // 古い Android では、インストゥルメンテーションが生成した ApplicationInfo の UID が 0
+        // になることがある。
         val ownerContext = object : ContextWrapper(context) {
             override fun getApplicationInfo() = ownerInfo
         }

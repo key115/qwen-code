@@ -16,6 +16,8 @@ import { createCliSessionBridge } from './cliSessionBridge.js';
 import type { HistoryItemWithoutId } from '../types.js';
 
 /** Contract fake: no remote protocol, transport or capability handling. */
+// 契約を検証するための代替実装。
+// リモートのプロトコル、通信、機能の処理は行わない。
 function createConnectedSession() {
   const inputs: SessionMessageInput[] = [];
   const history: HistoryItemWithoutId[] = [];

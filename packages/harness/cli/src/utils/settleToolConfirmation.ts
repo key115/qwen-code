@@ -50,6 +50,8 @@ export function settleToolConfirmation(
     } else {
       // The message the controller typed on the way out rides into the
       // settlement, the same as the TUI dialog's refusal feedback.
+      // コントローラーで終了時に入力したメッセージを、
+      // TUI ダイアログの拒否理由と同じように最終結果に含める。
       prompt.reject(
         answer.payload && 'cancelFeedback' in answer.payload
           ? answer.payload.cancelFeedback
@@ -61,6 +63,8 @@ export function settleToolConfirmation(
 
   // An AskUserQuestion answer arrives as the payload and *is* the amendment: the
   // module re-checks the amended input before the approval stands.
+  // AskUserQuestion の回答はペイロードとして届き、その回答自体が修正内容に当たる。
+  // 承認の確定前にモジュールが修正後の入力を再確認する。
   const answered = asRecord(answer.payload);
   const selectedScope = getToolConfirmationScope(answer.outcome);
   const scope = selectedScope === 'once' ? undefined : selectedScope;

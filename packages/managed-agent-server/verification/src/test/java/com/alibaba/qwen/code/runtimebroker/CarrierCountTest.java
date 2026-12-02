@@ -18,6 +18,13 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 // restored after each test because surefire reuses one fork for the
 // module and the witnesses size their fleets from CarrierCount.resolve()
 // at call time.
+// CarrierCount がスケジューラーのプロパティを 10 進数で読むことを確認する。JDK は
+// jdk.virtualThreadScheduler.parallelism を 10 進数で読むが、Integer.getInteger は Integer.decode
+// を経由するので、「0100」が 100 になることが重要である。スレッド群の規模の過小評価だけは、
+// どのピン留め試験でも検出できない。不正な値なら NumberFormatException を送出する。
+// JDK のスケジューラーも初期化時に直接 parseInt に渡して失敗するため、ここだけ寛容に読んでも検証を
+// 実行できない JVM で規模を誤るだけである。Surefire がモジュール内で同じフォークを再利用し、
+// 検証コードが呼び出し時の CarrierCount.resolve() で規模を決めるため、各テスト後にプロパティを戻す。
 final class CarrierCountTest {
     private static final String KEY =
             "jdk.virtualThreadScheduler.parallelism";
@@ -41,6 +48,7 @@ final class CarrierCountTest {
     void readsTheSchedulerPropertyBaseTen() {
         System.setProperty(KEY, "0100");
         // Integer.getInteger would decode this as octal 64.
+        // Integer.getInteger ならこの値を 8 進数と解釈し、64 と読む。
         assertEquals(100, CarrierCount.resolve());
     }
 

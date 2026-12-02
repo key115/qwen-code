@@ -85,6 +85,7 @@ export function InstalledPluginsView({
     presentation,
   } = controller;
   // --- Empty state ---
+  // 項目がない場合の表示
   if (selectableItems.length === 0) {
     return (
       <Box flexDirection="column" paddingX={1}>
@@ -98,6 +99,7 @@ export function InstalledPluginsView({
   }
 
   // --- Confirm Uninstall ---
+  // アンインストールの確認
   if (viewMode === 'confirm-uninstall' && detailPlugin) {
     return (
       <Box flexDirection="column" paddingX={1}>
@@ -134,6 +136,7 @@ export function InstalledPluginsView({
   }
 
   // --- Confirm Data Cleanup ---
+  // データ削除の確認
   if (viewMode === 'confirm-data-cleanup' && detailPlugin) {
     return (
       <Box flexDirection="column" paddingX={1}>
@@ -166,6 +169,7 @@ export function InstalledPluginsView({
   }
 
   // --- Plugin Detail View ---
+  // プラグインの詳細画面
   if (viewMode === 'plugin-details' && detailPlugin) {
     return (
       <Box flexDirection="column" paddingX={1}>
@@ -209,6 +213,7 @@ export function InstalledPluginsView({
   }
 
   // --- Failed Plugin Detail View ---
+  // 読み込みに失敗したプラグインの詳細画面
   if (
     viewMode === 'failed-plugin-details' &&
     detailItem?.type === 'failed-plugin'
@@ -259,6 +264,7 @@ export function InstalledPluginsView({
   }
 
   // --- MCP Server Detail View ---
+  // MCP サーバーの詳細画面
   if (viewMode === 'mcp-detail' && detailItem?.type === 'mcp-server') {
     return (
       <Box flexDirection="column" paddingX={1}>
@@ -287,6 +293,7 @@ export function InstalledPluginsView({
   }
 
   // --- Pending Plugin Detail View ---
+  // 保留中のプラグインの詳細画面
   if (
     viewMode === 'pending-plugin-details' &&
     detailItem?.type === 'pending-plugin'
@@ -339,9 +346,10 @@ export function InstalledPluginsView({
   }
 
   // --- List View ---
+  // --- 一覧表示 ---
   return (
     <Box flexDirection="column">
-      {/* Search bar */}
+      {/* Search bar（検索欄） */}
       <Box marginBottom={1}>
         {isSearching ? (
           <InputFrame active>
@@ -359,13 +367,13 @@ export function InstalledPluginsView({
         ) : null}
       </Box>
 
-      {/* Item list */}
+      {/* Item list（項目の一覧） */}
       <Box flexDirection="column" paddingX={1}>
         {filteredItems.length === 0 ? (
           <Text dimColor>No plugins match &apos;{searchQuery}&apos;.</Text>
         ) : (
           <>
-            {/* Scroll-up indicator */}
+            {/* Scroll-up indicator（上にスクロールできることを示す印） */}
             {pagination.scrollPosition.canScrollUp && (
               <Text dimColor> ↑ more above</Text>
             )}
@@ -374,6 +382,7 @@ export function InstalledPluginsView({
               const actualIdx = pagination.toActualIndex(visIdx);
               const isSelected = actualIdx === selectedIndex;
               // Show scope group header if this is the start of a new group
+              // 新しいグループの最初の項目なら、スコープの見出しを表示する。
               const groupHeader = !searchQuery
                 ? scopeGroupBoundaries.get(actualIdx)
                 : undefined;
@@ -396,7 +405,7 @@ export function InstalledPluginsView({
               );
             })}
 
-            {/* Scroll-down indicator */}
+            {/* Scroll-down indicator（下にスクロールできることを示す印） */}
             {pagination.scrollPosition.canScrollDown && (
               <Text dimColor> ↓ more below</Text>
             )}
@@ -404,14 +413,14 @@ export function InstalledPluginsView({
         )}
       </Box>
 
-      {/* Status message */}
+      {/* Status message（状態を示すメッセージ） */}
       {statusMessage && (
         <Box paddingX={1} marginTop={1}>
           <Text color={theme.text.secondary}>{statusMessage}</Text>
         </Box>
       )}
 
-      {/* Position indicator */}
+      {/* Position indicator（現在位置の表示） */}
       {pagination.needsPagination && (
         <Box paddingX={1}>
           <Text dimColor>

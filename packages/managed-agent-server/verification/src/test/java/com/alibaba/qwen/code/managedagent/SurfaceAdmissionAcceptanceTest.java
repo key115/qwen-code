@@ -91,6 +91,20 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
  * <p>SSE arms ({@code GET …/events?stream=true} and {@code events/stream}) are probed below the
  * read grant, where the refusal is synchronous before the stream opens; the admitted stream shape
  * is pinned by the pre-existing stream suites.
+ *
+ * D6 の受付検証では、SurfaceRegistry を走査して各ルートに規則の分類別の標準拒否ケースを送る。
+ * テナント不一致は 403 actor_scope_mismatch、実行主体がない場合、Workspace の読み取り許可がない
+ * 場合は 404 を検査する。読み取り権限だけで操作権限に満たない場合は、セッション変更で 403
+ * session_operation_forbidden、Action への回答で 403 action_forbidden、ポリシーが無効な成果物の
+ * 内容取得で 403 artifact_content_forbidden を確認する。分類ごとに、受理可能な要求が業務処理まで
+ * 進むことも検査する。OPERATOR 系列には所有者でない OPERATOR、ライフサイクルには記録済みの所有者
+ * を使う。同一機能の公開ルートと WebShell ルートは同じ分類なので、共通の期待値表で両者のずれを
+ * 検出する。拒否の期待値は v1.37 以降の表に基づく。内部の確認では 2 種類の認証情報を使う。
+ * セッションストアルートではブローカー発行の書き込み用 HMAC を使い、異なるトークンは 403
+ * writer_credential_invalid で拒否する。ツール公開ルートは同じ検査を通る場合と公開許可を秘匿する
+ * 処理を通る場合があるので、トークン不一致時の正確な応答をルートごとに確認する。SSE の GET の
+ * events?stream=true と events/stream は、ストリームを開く前に同期的な拒否を受け取れるよう、
+ * 読み取り権限未満の主体で調べる。正常なストリームの形式は既存のストリームテストで検証する。
  */
 @SpringBootTest(
         properties = {
@@ -115,6 +129,8 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
             // The scheduled projector would race the publication-chain fixture
             // as it installs the artifact rows; the routes this test drives
             // only read the projected tables.
+            // 定期実行のプロジェクターは、公開経路のフィクスチャが成果物行を配置する処理と競合する。
+            // このテストで使うルートは投影済みのテーブルを読むだけである。
             "qwen.managed-agent.artifacts.projection-interval=86400000"
         })
 @AutoConfigureMockMvc
@@ -130,6 +146,8 @@ public class SurfaceAdmissionAcceptanceTest {
     private static final String OPERATOR = "operator";
     // A caller holding the vocabulary's top rank: the role-literal SQL
     // arms must admit OWNER wherever they admit OPERATOR.
+    // ロールで最上位に位置する呼び出し元。ロールをリテラルで指定する SQL 分岐では OPERATOR
+    // を認めるすべての場所で OWNER も認める必要がある。
     private static final String OWNER_RANK = "owner-rank";
     private static final String STRANGER = "stranger";
     private static final String FOREIGN = "foreign-tenant";
@@ -193,6 +211,9 @@ public class SurfaceAdmissionAcceptanceTest {
         // and asserts while doing so, so it builds before this graph's own
         // sessions write their events. Afterwards the test adds the
         // registry and grant rows the read paths join on.
+        // 成果物のルート群は公開経路のフィクスチャを再利用する。成果物を含むツール結果 1
+        // 件を共有スキーマに投影しながら検証するため、このテストのセッション群がイベントを書く前に構築
+        // する。その後、読み取り経路が結合するレジストリ行と許可行を加える。
         var fixture = ToolPublicationStoreTest.apiFixture(dataSource);
         jdbc.update("INSERT INTO ma_workspace (tenant_id,"
                 + " workspace_id, workspace_generation, storage_id,"
@@ -221,6 +242,8 @@ public class SurfaceAdmissionAcceptanceTest {
                 WorkspaceExecutionProfile.POLICY_REF);
         // A registered Workspace nobody may read: the discovery get must
         // hide it through the grant filter, not through absence.
+        // 登録済みだが誰も読めないワークスペース。ディスカバリーの取得は、不在だからではなく許可
+        // フィルターによってこれを隠す必要がある。
         jdbc.update("INSERT INTO ma_workspace (tenant_id,"
                 + " workspace_id, workspace_generation, storage_id,"
                 + " display_name, config_ref, policy_ref, state) VALUES"
@@ -237,12 +260,16 @@ public class SurfaceAdmissionAcceptanceTest {
         bound = createSession(tenant, OWNER, true);
         legacy = createSession(tenant, OWNER, false);
         // Exercise both an owned Session and a historical shared Session.
+        // 所有者のいるセッションと、従来の共有セッションの両方を検証する。
         strangerOwned = createSession(tenant, STRANGER, false);
         actorless = createLegacySession(tenant);
         pendingAction = insertAction(tenant, bound);
         // An accepted answer consumes its Action, and the accepted probe
         // parks an ACTION_RESPONSE operation nothing else may shadow: the
         // admitted respond arms run on per-surface Actions of their own.
+        // 受理した回答は Action を消費し、受理ケースでは ACTION_RESPONSE 操作が保留され、ほかのケースを
+        // 隠してはならない。そのため回答が受理されるケースはインターフェースごとに独立した Action
+        // を使う。
         pendingActionPublic = insertAction(tenant, bound);
         pendingActionWeb = insertAction(tenant, bound);
         pendingActionPublicRank = insertAction(tenant, bound);
@@ -257,6 +284,8 @@ public class SurfaceAdmissionAcceptanceTest {
         assertThat(claim).isNotNull();
         // D7-2: only a reserved registration may have reached its node, so
         // only a reserved one parks recovery_blocked.
+        // D7-2。ノードまで届いた可能性があるのは予約済みの登録だけなので、recovery_blocked として保留
+        // するのも予約済みのものだけである。
         sshWorkspaces.reserve(claim, "fixture", reservedRegistration(claim, tenant));
         sshWorkspaces.fail(claim, "fixture", "ssh_runtime_identity_mismatch", false);
         registrationOperation = registration.operationId();
@@ -265,6 +294,8 @@ public class SurfaceAdmissionAcceptanceTest {
     // A6: a retained key replays only while current access holds — a
     // caller who lost the role or the Session gets 403 or 404, never the
     // replay of their own admitted cancel.
+    // A6。保持したキーでの再生は現在もアクセス権がある場合に限る。ロールまたはセッションへのアクセスを
+    // 失った呼び出し元は 403 または 404 を受け、自身が以前受理されたキャンセルも再生できない。
     @Test
     public void aRetainedCancelKeyNeverBypassesCurrentAccess() throws Exception {
         String session = createSession(tenant, OWNER, true);
@@ -316,6 +347,9 @@ public class SurfaceAdmissionAcceptanceTest {
     }
 
     /** A settled child-agent task of the bound Session: the cancel probes
+     *
+     * 関連付け済みセッションの、確定済みの子エージェントタスク。キャンセルの試験要求はすべての受付
+     * 規則を通り、タスク自体の状態判定で止まる。
      * pass every admission rule and stop at the task's own state. */
     private String insertSettledTask(String tenant, String session) {
         String recordKey = com.alibaba.qwen.code.managedagent.contracts.persistence.ManagedExtensionProjection
@@ -333,6 +367,8 @@ public class SurfaceAdmissionAcceptanceTest {
                 tenant, session, "b".repeat(64));
         // The task view reads a child task's committed body for its child
         // Session link (#13746 F2), so the list probes need one.
+        // タスク表示は子セッションへのリンクを子タスクのコミット済み本体から読むため（#13746 F2）、
+        // 一覧の検証にその本体が必要となる。
         byte[] body = "{\"childSessionId\":null}".getBytes(
                 StandardCharsets.UTF_8);
         jdbc.update("INSERT INTO ma_resource (tenant_id, workspace_id,"
@@ -353,6 +389,9 @@ public class SurfaceAdmissionAcceptanceTest {
         // context by design: the relay credential or the Harness token is
         // their only admission (probed in the rule-class matrix), so a
         // cross-tenant principal is not a meaningful probe.
+        // クライアントのファイル用 MCP 経路と Harness 作業ルートは、設計上テナントコンテキストを持た
+        // ない。受付の根拠はそれぞれリレー認証情報と Harness トークンだけで、規則分類の表で検証する
+        // ため、別テナントの主体を使っても意味のある検査にならない。
         return Stream.of(SurfaceRegistry.values())
                 .filter(entry -> entry != SurfaceRegistry.INTERNAL_CLIENT_FILES_MCP
                         && entry != SurfaceRegistry.INTERNAL_HARNESS_WORK_POLL
@@ -464,12 +503,17 @@ public class SurfaceAdmissionAcceptanceTest {
                     // below the Workspace read grant, like the Session
                     // lists: the reader's page holds the bound Session's
                     // definition, a stranger's or anonymous page does not.
+                    // 定義一覧はセッション一覧と同様、テナントをスコープとし、Workspace の読み取り許可で
+                    // 絞り込む。読み取り権を持つ主体のページには関連付けたセッションの定義が含まれ、
+                    // 無関係または匿名の主体のページには含まれない。
                     expectAutomationListed(entry, STRANGER, false);
                     expectAutomationListed(entry, null, false);
                     expectAutomationListed(entry, READER, true);
                 } else if (automationEntry(entry)) {
                     // A definition below the grant is invisible under its
                     // own family's code; the reader is admitted.
+                    // 許可に満たなければ、定義はそのルート系列固有のコードで見えないものとして扱う。
+                    // 読み取り権を持つ主体は受け付ける。
                     expect(entry, STRANGER, 404, "automation_not_found");
                     expect(entry, null, 404, "automation_not_found");
                     expectAdmitted(entry, READER);
@@ -507,6 +551,9 @@ public class SurfaceAdmissionAcceptanceTest {
                     // Session below the grant and admits the reader. The
                     // stream would stay open; its public twin carries the
                     // admitted arm.
+                    // ほかの読み取り系列も、許可に満たない場合は関連付け済みセッションを隠し、読み取り権を持つ
+                    // 主体は受け付ける。ストリームは開いたままになるため、受理ケースは対応する公開ルートで検証
+                    // する。
                     expect(entry, STRANGER, 404, "session_not_found");
                     expect(entry, null, 404, "session_not_found");
                     if (entry != SurfaceRegistry.WEBSHELL_EVENT_STREAM) {
@@ -539,6 +586,9 @@ public class SurfaceAdmissionAcceptanceTest {
                 // the Session families reach the files-opt-in domain 409.
                 // The OWNER rank meets the same answers on the literal
                 // role arms.
+                // 受理ケースでは、セッションの所有者ではない OPERATOR を使う。回答は保留中の Action
+                // を処理し、セッション系列は files オプトインに関するドメインの 409 に到達する。
+                // ロールをリテラルで扱う分岐では OWNER も同じ応答となる。
                 if (entry.capabilities().contains(Capability.ACTION_RESPOND)) {
                     expect(entry, OPERATOR, 202, "action_response");
                     expect(entry, OWNER_RANK, 202, "action_response");
@@ -560,6 +610,7 @@ public class SurfaceAdmissionAcceptanceTest {
                 }
                 // Anonymous requests follow each operation family's
                 // declared identity and visibility rules.
+                // 匿名要求は各操作系列が定める本人確認と可視性の規則に従う。
                 boolean actorRequired = entry.capabilities().contains(Capability.MCP_MANAGEMENT)
                         || entry.capabilities().contains(Capability.SESSION_MODEL_CHANGE)
                         || entry.capabilities().contains(Capability.SESSION_CONTEXT_COMPRESSION)
@@ -572,6 +623,8 @@ public class SurfaceAdmissionAcceptanceTest {
             case TASK_OPERATOR -> {
                 // The seeded task has settled, so an admitted caller meets
                 // the new-request check of the route itself, never a role.
+                // 用意したタスクは確定済みなので、受理された呼び出し元はロール判定ではなくルート固有の新規
+                // 要求の検査で止まる。
                 expect(entry, STRANGER, 404, "session_not_found");
                 expect(entry, null, 404, "session_not_found");
                 expect(entry, READER, 403, "task_forbidden");
@@ -581,6 +634,7 @@ public class SurfaceAdmissionAcceptanceTest {
             case OWNER -> {
                 // A stranger sees neither the Session nor, for the routes
                 // addressed by a definition, the definition.
+                // 無関係の主体からはセッションが見えず、定義を指定するルートではその定義も見えない。
                 expect(entry, STRANGER, 404, automationEntry(entry)
                         && !entry.capabilities().contains(
                                 Capability.AUTOMATION_CREATE)
@@ -590,6 +644,8 @@ public class SurfaceAdmissionAcceptanceTest {
                 // An anonymous mutation needs an actor: the automation
                 // mutations name it up front (401), while the lifecycle
                 // family stays invisible (404).
+                // 匿名の変更要求には実行主体が必要である。自動化の変更は初めにこれを明示する 401 を返し、
+                // ライフサイクル系列は存在を明かさず 404 を返す。
                 expect(entry, null, (automationEntry(entry) || entry.capabilities().contains(Capability.SESSION_APPROVAL_CHANGE)) ? 401 : 404,
                         (automationEntry(entry) || entry.capabilities().contains(Capability.SESSION_APPROVAL_CHANGE)) ? "actor_required"
                                 : "session_not_found");
@@ -641,6 +697,8 @@ public class SurfaceAdmissionAcceptanceTest {
                 // The tenant header admits the trusted adapter; the channel
                 // is the first domain gate. Registration is the one route
                 // that creates its own subject, so it answers admitted.
+                // テナントヘッダーで信頼済みアダプターを受け付け、チャネルが最初のドメイン判定となる。
+                // 登録だけはルート自身が対象を作成するため受理される。
                 if (entry.capabilities().contains(
                         Capability.CHANNEL_ADAPTER_REGISTER)) {
                     expectAdmitted(entry, null);
@@ -682,6 +740,7 @@ public class SurfaceAdmissionAcceptanceTest {
         assertThat(session).isNotBlank();
         // The state gate fires after the grants: a non-ACTIVE Workspace is
         // a domain refusal on the same family.
+        // 状態検査は許可の検査後に行う。同じ系列でも ACTIVE でない Workspace はドメイン側で拒否する。
         jdbc.update("UPDATE ma_workspace SET state = 'DRAINING'"
                 + " WHERE tenant_id = ? AND workspace_id = 'ws'", tenant);
         mvc.perform(post("/v1/agents/sessions")
@@ -700,6 +759,10 @@ public class SurfaceAdmissionAcceptanceTest {
         // tenant-header-only create answers 401 instead of writing a
         // row-less Session. Pre-existing row-less Sessions keep their
         // tenant-wide reads (pinned by the actorless fixture).
+        // 従来の作成経路も現在は信頼済みの実行主体を要求する。新規セッションには所有者行が必須で、
+        // テナントヘッダーだけの作成は、行のないセッションを書き込まず 401 を返す。
+        // 以前から存在する所有者行のないセッションはテナント内の読み取りを維持し、実行主体のない
+        // フィクスチャで検証する。
         mvc.perform(post("/v1/agents/sessions")
                         .header(TenantContextFilter.HEADER, tenant)
                         .header("Idempotency-Key", nextKey())
@@ -721,6 +784,9 @@ public class SurfaceAdmissionAcceptanceTest {
     // register their own channel and Session and pin the service's own
     // domain answers, so each handler is reached with the arguments in
     // order.
+    // 走査の pr-watch 検査は存在しないチャネルを指定するため、tenantId と channelId の引数を取り違えて
+    // も 404 になる。ここでは専用のチャネルとセッションを登録してサービス自身のドメイン応答を確認し、
+    // 各ハンドラーに引数が正しい順で届いたことを示す。
     @Test
     public void prWatchRoutesAnswerTheirOwnDomainOverARegisteredChannel()
             throws Exception {
@@ -752,6 +818,8 @@ public class SurfaceAdmissionAcceptanceTest {
         // A transition the binding does not enable is the service's own
         // domain refusal — reached only when the channel resolved under the
         // caller's tenant, never a missing-channel 404.
+        // バインディングで許可していない遷移はサービス自身がドメイン規則で拒否する。この判定には呼び出し
+        // 元のテナントでチャネルを解決できた場合だけ到達し、チャネル未検出の 404 にはならない。
         mvc.perform(post("/internal/managed-channels/v1/channels/" + channel
                         + "/pr-watch:inject")
                         .header(TenantContextFilter.HEADER, tenant)
@@ -786,6 +854,9 @@ public class SurfaceAdmissionAcceptanceTest {
         // converter must refuse it too (ACCEPT_FLOAT_AS_INT disabled) with
         // a 400, never truncate 1.5 into 1. The channel and binding exist,
         // so a silently truncated token would answer admitted instead.
+        // TypeScript の契約は小数の prNumber と episode を拒否する。MVC コンバーターも
+        // ACCEPT_FLOAT_AS_INT を無効にして 400 とし、1.5 を 1 に切り捨ててはならない。
+        // チャネルとバインディングは存在するため、黙って切り捨てれば要求が受理されてしまう。
         String channel = "channel-prwatch-fractional";
         String session = createSession(tenant, OWNER, true);
         registerPrWatchChannel(channel);
@@ -862,6 +933,9 @@ public class SurfaceAdmissionAcceptanceTest {
     // The admitted list probes only prove "not refused": pin that a
     // reader's task list really serves the child task whose committed body
     // the view reads for its child Session link (#13746 F2).
+    // 一覧の受理ケースは拒否されなかったことしか示さない。読み取り権を持つ主体に返る一覧に、
+    // コミット済み本体から子セッションへのリンクを読む子タスクが実際に含まれることを確認する（#13746
+    // F2）。
     @Test
     public void aReadersTaskListServesTheChildTaskThroughItsBody() throws Exception {
         mvc.perform(get("/v1/agents/sessions/" + bound + "/tasks")
@@ -900,6 +974,8 @@ public class SurfaceAdmissionAcceptanceTest {
                 .andExpect(status().isOk());
         // A historical shared Session remains tenant-wide. A new private
         // Session hides its existence from an anonymous caller.
+        // 従来の共有セッションはテナント全体から見える。新たな非公開セッションは匿名の呼び出し元に存在を
+        // 明かさない。
         mvc.perform(get("/v1/agents/sessions/" + legacy)
                         .header(TenantContextFilter.HEADER, tenant))
                 .andExpect(status().isNotFound())
@@ -914,6 +990,7 @@ public class SurfaceAdmissionAcceptanceTest {
     public void submitterRoutesAdmitTheLegacyArmAndAnOperatorHitsDomainRefusal()
             throws Exception {
         // Each mutation uses a separate historical shared Session.
+        // 各変更操作にはそれぞれ別の従来の共有セッションを使う。
         String renamed = createLegacySession(tenant);
         mvc.perform(patch("/v1/agents/sessions/" + renamed)
                         .header(TenantContextFilter.HEADER, tenant)
@@ -947,6 +1024,8 @@ public class SurfaceAdmissionAcceptanceTest {
                 .andExpect(status().isAccepted());
         // Cancellation with an unknown Turn reaches the family logic: a
         // domain 404, not an admission refusal.
+        // 未知のターンへのキャンセルは操作系列の処理まで進んでドメインの 404 を返す。
+        // 受付時の拒否ではない。
         mvc.perform(post("/api/agent/web-shell/v1/turns/cancel")
                         .header(TenantContextFilter.HEADER, tenant)
                         .principal(actor(tenant, OWNER))
@@ -959,6 +1038,8 @@ public class SurfaceAdmissionAcceptanceTest {
         // The bound arm: an admitted OPERATOR — the owner here, a
         // non-owner OPERATOR alongside — meets the files gate, a domain 409
         // after the role admission passes.
+        // 関連付け済みのケースでは、受理済みの OPERATOR がロール検査を通った後、files のドメイン判定で
+        // 409 を受ける。ここでは所有者と、別に用意した所有者以外の OPERATOR を確認する。
         for (String caller : List.of(OWNER, OPERATOR)) {
             mvc.perform(post("/v1/agents/sessions/" + bound + "/events")
                             .header(TenantContextFilter.HEADER, tenant)
@@ -980,6 +1061,8 @@ public class SurfaceAdmissionAcceptanceTest {
         // role: an owner holding only READER on the Workspace still
         // reaches the files gate's domain 409 rather than the role
         // family's 403.
+        // ライフサイクルの受付は Workspace ロールでなく所有者の記録で決める。Workspace では READER
+        // にすぎない所有者も、ロール系列の 403 で止まらず、files のドメイン判定の 409 まで進む。
         jdbc.update("UPDATE ma_workspace_access SET role = 'READER'"
                 + " WHERE tenant_id = ? AND workspace_id = 'ws'"
                 + " AND actor_id = ?", tenant,
@@ -996,6 +1079,7 @@ public class SurfaceAdmissionAcceptanceTest {
                 + " AND actor_id = ?", tenant,
                 OWNER.getBytes(StandardCharsets.UTF_8));
         // Action respond by the recorded owner is admitted.
+        // 記録済みの所有者による Action への回答は受理する。
         mvc.perform(post("/v1/agents/sessions/" + bound + "/actions/"
                         + pendingAction + "/responses")
                         .header(TenantContextFilter.HEADER, tenant)
@@ -1009,6 +1093,8 @@ public class SurfaceAdmissionAcceptanceTest {
                 .andExpect(jsonPath("$.type").value("action_response"));
         // The legacy arm of lifecycle is tenant-wide: a genuine no-row Session
         // closes for any caller in the tenant, even a stranger.
+        // 従来のライフサイクル経路はテナント全体が対象である。実際に所有者行のないセッションは、
+        // 同じテナントなら無関係の主体を含むどの呼び出し元もクローズできる。
         String extra = createLegacySession(tenant);
         mvc.perform(post("/api/agent/web-shell/v1/sessions/close")
                         .header(TenantContextFilter.HEADER, tenant)
@@ -1024,6 +1110,10 @@ public class SurfaceAdmissionAcceptanceTest {
         // actionRespondOnLegacyRefusesTheNonOwnerWithTheFamilyCode). The
         // carrying Session is fresh: an accepted response parks an
         // ACTION_RESPONSE operation that must not shadow later probes.
+        // 従来の回答経路では、この所有者行のないセッションにも元の作成者キーが残るため、未関連付けの
+        // Action の判定では所有者だけを受け付け、無関係の主体には 403 を返す。
+        // これは actionRespondOnLegacyRefusesTheNonOwnerWithTheFamilyCode で確認する。受理した回答は
+        // ACTION_RESPONSE 操作を保留するため、後続の検査に干渉しないよう新しいセッションを使う。
         String answered = createLegacySession(tenant);
         String action = insertAction(tenant, answered);
         String body = "{\"sessionId\":\"" + answered + "\",\"actionId\":\""
@@ -1043,6 +1133,8 @@ public class SurfaceAdmissionAcceptanceTest {
     // R1's blocked approval handoff: a Workspace OPERATOR who is not the
     // Session's owner answers a pending approval on both surfaces, and the
     // READER below keeps the refusal.
+    // R1 の承認引き継ぎで進行が止まったケース。セッション所有者ではない Workspace の OPERATOR
+    // が両インターフェースで保留中の承認に回答でき、下位の READER は引き続き拒否される。
     @Test
     public void secondOperatorAnswersPendingApprovalsOnBothSurfaces() throws Exception {
         String publicAction = insertAction(tenant, bound);
@@ -1090,6 +1182,9 @@ public class SurfaceAdmissionAcceptanceTest {
     // response queued where the arbiter can never reach — for the role
     // caller and the recorded create-command actor alike — and the
     // restored creator unblocks a fresh pending Action for 202.
+    // 関連付け済みのどちらの受付経路も配送可能性を確認する。作成者が降格した場合、権限を持つ呼び出し元
+    // と、作成コマンドに記録された主体のどちらの回答も、裁定側が取り出せないキューに入れず受付時にその
+    // 系列の 409 を返す。作成者の権限を戻すと、新しい保留中の Action には 202 を返せる。
     @Test
     public void respondCertifiesTheCreatorsExecutionFacts() throws Exception {
         String body = "{\"kind\":\"permission\",\"input_revision\":1,"
@@ -1130,6 +1225,8 @@ public class SurfaceAdmissionAcceptanceTest {
     // The Action-response replay is actor-scoped: a responder whose grant
     // drops between admission and a retry still resolves the recorded
     // answer, while a fresh key meets the ordinary 403.
+    // Action 回答の再生は実行主体ごとのスコープとなる。受付後に許可を失った回答者も再試行で記録済みの
+    // 回答を取得できるが、新しいキーでは通常どおり 403 を返す。
     @Test
     public void aDemotedResponderStillReplaysTheirAdmittedAnswer() throws Exception {
         String action = insertAction(tenant, bound);
@@ -1180,6 +1277,8 @@ public class SurfaceAdmissionAcceptanceTest {
         // The family code belongs to the genuine row-less arm: a legacy
         // Session wrote no ownership row, so its unbound Action gate — never
         // the read — refuses the non-owner with 403.
+        // この操作系列のコードは実際に所有者行のない従来経路に属する。従来のセッションは所有者行を書か
+        // なかったため、読み取りの段階ではなく未関連付け Action の判定で非所有者に 403 を返す。
         String rowless = createLegacySession(tenant);
         String rowlessAction = insertAction(tenant, rowless);
         mvc.perform(post("/api/agent/web-shell/v1/actions/respond")
@@ -1197,6 +1296,8 @@ public class SurfaceAdmissionAcceptanceTest {
                         .value("action_forbidden"));
         // A row-bearing Session stays closed at the read, so answering it is
         // as invisible as its by-id read: one unified answer, not two.
+        // 所有者行のあるセッションは読み取りの時点で閉じているため、回答時も ID を指定した読み取りと同様
+        // に存在が見えず、共通の応答になる。
         mvc.perform(post("/api/agent/web-shell/v1/actions/respond")
                         .header(TenantContextFilter.HEADER, tenant)
                         .principal(actor(tenant, STRANGER))
@@ -1232,6 +1333,8 @@ public class SurfaceAdmissionAcceptanceTest {
         // ws-hidden is registered but ungranted: both get routes must hide
         // it through the grant filter, so removing the filter turns these
         // red instead of returning a summary.
+        // ws-hidden は登録済みだがアクセス許可がない。両方の取得ルートで許可フィルターがこれを隠す必要が
+        // あり、フィルターを外して概要を返すと検査が失敗する。
         mvc.perform(get("/v1/agents/workspaces/ws-hidden")
                         .header(TenantContextFilter.HEADER, tenant)
                         .principal(actor(tenant, OWNER)))
@@ -1287,6 +1390,8 @@ public class SurfaceAdmissionAcceptanceTest {
     public void artifactContentIsPolicyGatedBeyondTheWorkspaceReadGrant() throws Exception {
         // Metadata routes admit the readable actor, including the access
         // flag the deployment policy computes.
+        // メタデータのルートは読み取り権を持つ主体を受け付け、デプロイポリシーから算出したアクセスフラグ
+        // も返す。
         mvc.perform(get("/v1/agents/sessions/" + ARTIFACT_SESSION
                         + "/artifacts")
                         .header(TenantContextFilter.HEADER, ARTIFACT_TENANT)
@@ -1312,6 +1417,8 @@ public class SurfaceAdmissionAcceptanceTest {
         // Content: the policy denies the reader (403 below the actor's own
         // read grant); the admitted owner reaches the revision check, a
         // domain 400.
+        // 内容取得では、読み取り権を持つ主体でもポリシーで拒否されると 403 を返す。受理された所有者は
+        // リビジョン検査に到達してドメインの 400 を受ける。
         mvc.perform(get("/v1/agents/sessions/" + ARTIFACT_SESSION
                         + "/artifacts/" + artifactId + "/content")
                         .header(TenantContextFilter.HEADER, ARTIFACT_TENANT)
@@ -1328,6 +1435,7 @@ public class SurfaceAdmissionAcceptanceTest {
                         .value("revision_required"));
         // The legacy arm has no artifact capability at all: a 404 rather
         // than a refusal.
+        // 従来の経路には成果物機能自体がないため、権限による拒否ではなく 404 を返す。
         mvc.perform(get("/v1/agents/sessions/" + legacy
                         + "/items/item/tool-result")
                         .header(TenantContextFilter.HEADER, tenant)
@@ -1340,6 +1448,9 @@ public class SurfaceAdmissionAcceptanceTest {
     // The workspace page filters rows by each Session's current visibility:
     // owner-only hides a non-owner's rows, deleting statuses hide them, and
     // archived Sessions keep theirs. The grant stays the outer gate.
+    // ワークスペースのページは各セッションの現在の可視性で行を絞る。所有者限定では非所有者に行を見せ
+    // ず、削除中の状態でも隠すが、アーカイブ済みのセッションの行は残す。これらの外側で引き続きアクセス
+    // 許可を検査する。
     @Test
     public void workspaceArtifactListFiltersRowsBySessionVisibility() throws Exception {
         java.util.function.Function<String, MockHttpServletRequestBuilder> query = actor ->
@@ -1409,6 +1520,8 @@ public class SurfaceAdmissionAcceptanceTest {
     // The owner column, not the creator column, decides: with the two
     // deliberately different for once, lifecycle and respond both follow
     // owner_actor_key, and the original creator is refused.
+    // 判定に使うのは作成者列でなく所有者列である。両者を意図的に異なる値にすると、ライフサイクルと回答
+    // はいずれも owner_actor_key に従い、元の作成者を拒否する。
     @Test
     public void theOwnerColumnTakesPrecedenceOverTheCreator() throws Exception {
         String scratch = createSession(tenant, OWNER, true);
@@ -1439,6 +1552,8 @@ public class SurfaceAdmissionAcceptanceTest {
     // Execution uses the Session's recorded creator. A missing owner alone
     // retains that authority; a missing creator is a corrupt binding and
     // historical request receipts cannot replace its execution identity.
+    // 実行には記録済みのセッション作成者を使う。所有者だけが欠けてもその権限は残る。作成者が欠けていれ
+    // ば関連付けが破損しており、過去の要求の受領記録で実行主体を代用することはできない。
     @Test
     public void aBoundSessionKeepsItsCreatorAuthorityAndRefusesAMissingCreator()
             throws Exception {
@@ -1508,6 +1623,9 @@ public class SurfaceAdmissionAcceptanceTest {
     // Session it created — the opposite direction of the caller-rank arm.
     // The walk's HTTP cells cannot reach the facts (no files opt-in), so
     // the store is the witness.
+    // 自身が作成したセッションについて、OWNER は作成者を基準とする宛先側の条件を満たす。
+    // これは呼び出し元ロールを調べる場合と逆方向の検証である。HTTP の走査ケースは files のオプトインが
+    // なく事実確認まで進まないため、ストアで確認する。
     @Test
     public void anOwnerRankCreatorSatisfiesTheExecutionFacts() throws Exception {
         String boundRank = createSession(tenant, OWNER_RANK, true);
@@ -1538,6 +1656,8 @@ public class SurfaceAdmissionAcceptanceTest {
                         .value("writer_credential_invalid"));
         // A credential issued for another Session of the same Workspace is
         // still not this Session's credential.
+        // 同じワークスペースでも、別のセッション用に発行した認証情報はこのセッションの認証情報にはなら
+        // ない。
         String other = createSession(tenant, OWNER, true);
         mvc.perform(get("/internal/managed-tool-publications/v1/sessions/"
                         + session + "/publications/pub/finished")
@@ -1551,6 +1671,8 @@ public class SurfaceAdmissionAcceptanceTest {
         // With the credential the same route reaches the store and answers
         // the pinned domain refusal — nothing in the 4xx window (and a 403
         // in particular) may satisfy it.
+        // 正規の認証情報を使えば同じルートがストアまで進み、所定のドメイン拒否を返す。任意の 4xx、特に
+        // 403 を返しただけではこの条件を満たさない。
         mvc.perform(get("/internal/managed-tool-publications/v1/sessions/"
                         + session + "/publications/pub/finished")
                         .header(TenantContextFilter.HEADER, tenant)
@@ -1581,6 +1703,8 @@ public class SurfaceAdmissionAcceptanceTest {
         // The receipts/commit read parses and scope-validates before the
         // credential, so a contract-valid body makes the credential the
         // deciding gate on this family too.
+        // receipts/commit の読み取りは、認証情報より先に解析とスコープ検証を行う。契約を満たす本文を渡す
+        // ことで、この系列でも認証情報が受付の決め手になるようにする。
         String commitBody = "{\"workspaceId\":\"workspace-1\",\"writerId\":"
                 + "\"writer-probe\",\"writerGeneration\":1,"
                 + "\"expectedJournalRevision\":0,"
@@ -1611,11 +1735,16 @@ public class SurfaceAdmissionAcceptanceTest {
     // not issued for fails on the stored grant comparison, proving the
     // token is what decides. A malformed one ("Invalid publication token")
     // or a removed check (a later domain error) both fail this pin.
+    // ストリームデータの系列では認証情報の失敗をすべて同じ 400 のエンベロープで返すため、実際の拒否
+    // 箇所は解決済みの例外で確認する。形式は正しいがこの公開に発行されていないトークンは、保存済み許可
+    // との比較で拒否される。これにより、トークンが判定の決め手だと示せる。形式不正を表す「Invalid
+    // publication token」でも、検査を外した結果の後続のドメインエラーでも、この検証は通らない。
     @Test
     public void publicationTokenDecidesThroughTheStoredGrantComparison() throws Exception {
         String real = PublicationJournalFixture.PUBLICATION_TOKEN;
         // "BBBB" because the fixture token is forty-three "A"s — a probe
         // must actually differ.
+        // フィクスチャのトークンが 43 個の A なので、検査用には実際に異なる値となる BBBB を使う。
         String bogus = real.substring(0, 8) + "BBBB" + real.substring(12);
         // An OPEN clone of pub-1's row so only the grant-token comparison
         // can fail this call — the fenced original's state term absorbs
@@ -1673,6 +1802,17 @@ public class SurfaceAdmissionAcceptanceTest {
      * locks the original Runtime binding before it ever checks the writer
      * token, so no payload this fixture can carry makes the credential the
      * first failure.
+     *
+     * 内部ルートごとに誤った認証情報への応答を固定する。セッションストアのルートと書き込み用トークン
+     * を受ける公開ルートはまず認証情報のポリシーを通り、403 writer_credential_invalid を返す。
+     * 公開許可のルートは、認証情報の確認前にペイロードと公開スコープを検証するため、誤ったトークンに
+     * はドメイン検証の 400（操作状態の読み取りは 404）を返す。各値は実測に基づいており、走査により
+     * 最初にずれたルートが分かる。400 のエンベロープから判別できない認証の条件は別途確認する。
+     * 公開トークンと保存済み許可の比較は publicationTokenDecidesThroughTheStoredGrantComparison、
+     * finished と receipts/commit の書き込み認証は internalWriterRoutesEnforceTheSessionCredential
+     * で検証する。grant と operation-recover はこの構成では認証情報を最初の拒否理由にできない。
+     * applyLocked は書き込み元トークンの検査前に保存済みの関連付けを読み直し、元の Runtime
+     * の関連付けをロックするため、このフィクスチャのどのペイロードでも先に別の判定が起きる。
      */
     private void expectInternal(SurfaceRegistry entry) throws Exception {
         int status = switch (entry.capabilities().iterator().next()) {
@@ -1699,6 +1839,10 @@ public class SurfaceAdmissionAcceptanceTest {
      * the admission refusals: success or a domain refusal of its own. This
      * is what makes demoting a whole capability family to a weaker class
      * fail, since the probes of the stronger class are no longer fired.
+     *
+     * ルートの分類上必要な条件を満たす呼び出し元には、受付拒否以外の結果、すなわち成功またはルート
+     * 自身のドメイン拒否を返す。機能系列全体を弱い分類に変えてしまうと、強い分類の試験要求が送られ
+     * なくなるため、この検査で検出できる。
      */
     private void expectAdmitted(SurfaceRegistry entry, String actor)
             throws Exception {
@@ -1722,6 +1866,9 @@ public class SurfaceAdmissionAcceptanceTest {
     }
 
     /** The definition list probe: the seeded definition is listed exactly
+     *
+     * 定義一覧を検証する。用意した定義が表示されるのは、関連付け済みセッションの Workspace
+     * 読み取り許可を持つ主体だけである。
      * for a holder of the bound Session's Workspace read grant. */
     private void expectAutomationListed(SurfaceRegistry entry, String actor,
             boolean listed) throws Exception {
@@ -1742,6 +1889,9 @@ public class SurfaceAdmissionAcceptanceTest {
     }
 
     /** One live automation definition of a Session, as the control plane
+     *
+     * Harness がリビジョン 1 をコミットした後、コントロールプレーンが反映した状態の、セッションで
+     * 有効な自動化定義 1 件。
      * mirrors it after the Harness committed revision 1. */
     private String insertAutomation(String tenant, String sessionId) {
         String id = "asch_" + UUID.randomUUID().toString().replace("-", "");
@@ -1790,6 +1940,11 @@ public class SurfaceAdmissionAcceptanceTest {
      * binding accepts, so the refusal comes from the admission path rather
      * than from argument validation. Actor == WRONG_TOKEN is the
      * internal-arm probe: no principal, the value is the writer token.
+     *
+     * レジストリの各項目で送る試験要求。パス変数はフィクスチャの関係から埋め、検証対象の主体（匿名
+     * なら null、他テナントなら FOREIGN）、呼び出し元自身のテナントヘッダー、引数バインドが受理
+     * できる最小の本文を用いる。これにより引数検証でなく受付経路の拒否を観測できる。WRONG_TOKEN
+     * は内部経路用で、主体はなく、指定値を書き込み用トークンとして扱う。
      */
     private MockHttpServletRequestBuilder requestFor(SurfaceRegistry entry,
             String actor, String headerTenant) {
@@ -1810,6 +1965,8 @@ public class SurfaceAdmissionAcceptanceTest {
         // An accepted respond consumes its Action: each surface's admitted
         // probe runs on its own, the OPERATOR and OWNER-rank arms on their
         // own again; the read probes keep a shared pending one.
+        // 受理した回答は Action を消費する。両インターフェースの受理ケースで別々の Action を用い、
+        // OPERATOR と OWNER のケースも分ける。読み取り用の検査だけが共通の保留中 Action を使う。
         variables.put("actionId", entry.capabilities().contains(
                 Capability.ACTION_RESPOND)
                 ? OWNER_RANK.equals(actor)
@@ -1829,6 +1986,8 @@ public class SurfaceAdmissionAcceptanceTest {
         variables.put("automationId", automation);
         // The register probe creates its subject: give it a channel id no
         // other probe names, so the channel_not_found arms keep their gate.
+        // 登録の検証は自分で対象を作成する。ほかの試験要求が使わないチャネル ID を与え、
+        // channel_not_found の検査条件を維持する。
         variables.put("channelId",
                 entry.capabilities().contains(Capability.CHANNEL_ADAPTER_REGISTER)
                         ? "channel-register-probe" : "channel-missing");
@@ -2222,6 +2381,7 @@ public class SurfaceAdmissionAcceptanceTest {
 
     private static String digest() {
         // The store models pin digests to ^[0-9a-f]{64}$ (no prefix).
+        // ストアのモデルが求めるダイジェストは接頭辞を持たず、正規表現 ^[0-9a-f]{64}$ に一致する。
         return "0".repeat(64);
     }
 
@@ -2352,13 +2512,16 @@ public class SurfaceAdmissionAcceptanceTest {
         /**
          * The artifact reader's backing store: publication object bytes never leave the fixture
          * database in this boot.
+         *
+         * 成果物読み取り元の背後のストア。この起動構成では公開オブジェクトのバイト列がフィクスチャの
+         * データベース外に出ることはない。
          */
         @Bean
         public ToolPublicationObjectStore acceptanceObjects() {
             return mock(ToolPublicationObjectStore.class);
         }
 
-        /** The content policy admits "owner" only, so the gate is visible. */
+        /** The content policy admits "owner" only, so the gate is visible. （内容のポリシーは owner だけを認めるので、どこで受付を止めたかが分かる。） */
         @Bean
         @Primary
         public ManagedArtifactPolicy acceptancePolicy() {
@@ -2392,6 +2555,9 @@ public class SurfaceAdmissionAcceptanceTest {
          * The scheduled projector with its tick removed: it would race the publication-chain
          * fixture as it installs the artifact rows, and the routes this test drives only read the
          * projected tables.
+         *
+         * 定期実行のプロジェクターのタイマーを外す。公開経路のフィクスチャによる成果物行の配置と競合する
+         * ためで、このテストで使うルートは投影済みテーブルを読むだけである。
          */
         @Bean
         @Primary
@@ -2416,6 +2582,9 @@ public class SurfaceAdmissionAcceptanceTest {
         /**
          * The publication grant store, real over the fixture H2, so the writer credential flows
          * through the same code the service mounts.
+         *
+         * フィクスチャの H2 を使う実際の公開許可ストア。書き込み用認証情報が、サービスに組み込まれたもの
+         * と同じコードを通るようにする。
          */
         @Bean
         public ToolPublicationStore acceptancePublicationGrants(
@@ -2432,6 +2601,9 @@ public class SurfaceAdmissionAcceptanceTest {
         /**
          * The publication data store as a bean: it is also what makes the artifact reader's {@code
          * supported()} — and with it the whole artifact route family — live in this boot.
+         *
+         * 公開データストアを Bean として提供する。この Bean により成果物読み取り元の supported()
+         * が有効となり、この起動構成で成果物ルート群全体が使えるようになる。
          */
         @Bean
         public ToolPublicationDataStore acceptancePublicationData(
@@ -2451,6 +2623,9 @@ public class SurfaceAdmissionAcceptanceTest {
          * The internal publication controller, registered directly for the reason the gate names:
          * the {@code tool-publication.enabled} chain requires a provisioned OSS client and Runtime
          * Broker store beans.
+         *
+         * 内部公開コントローラーを直接登録する。tool-publication.enabled の有効化経路には、準備済みの
+         * OSS クライアントと Runtime Broker ストアの Bean が必要なためである。
          */
         @Bean
         public ToolPublicationController acceptanceToolPublication(
@@ -2472,6 +2647,9 @@ public class SurfaceAdmissionAcceptanceTest {
         // this boot does not provision; mount it over the real services so
         // the admission probes reach the tenant-header admission and the
         // channel's own domain gates.
+        // チャネルアダプターのコントローラーは qwen.managed-agent.channels.enabled を条件とし、
+        // その分離リスナーのガードをこの起動構成では用意していない。実際のサービス上にコントローラーを
+        // マウントし、受付の検証がテナントヘッダー判定とチャネル自身のドメイン判定まで届くようにする。
         @Bean
         public com.alibaba.qwen.code.managedagent.api.ManagedChannelAdapterController
                 acceptanceChannelAdapter(
@@ -2486,6 +2664,10 @@ public class SurfaceAdmissionAcceptanceTest {
         // runs the real Session admission (read/Shell/OPERATOR); only the
         // binding lookup is mocked, which answers the admitted arm with the
         // workspace_unavailable refusal the OPERATOR probes expect.
+        // ターミナルチケットルートはブローカーに依存するため、ここでは明示的にマウントして 404
+        // で終わらず実際のハンドラーに到達させる。リレーは読み取り、Shell、OPERATOR を確認する本物の
+        // セッション受付を実行する。モックにするのはバインディング検索だけで、受理ケースには OPERATOR
+        // の検査が期待する workspace_unavailable を返す。
         @Bean
         public TerminalTicketController acceptanceTerminalTicket(
                 com.alibaba.qwen.code.managedagent.session.ManagedAgentService sessions,

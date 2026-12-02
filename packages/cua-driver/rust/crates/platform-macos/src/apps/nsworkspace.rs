@@ -26,6 +26,31 @@
 //! `init(eventClass:eventID:targetDescriptor:returnID:transactionID:)`
 //! selector which `objc2-foundation 0.2.2` does not bind natively — we
 //! hand-roll the binding in [`apple_event`] via `extern_methods!`.
+//!
+//! NSWorkspace による起動を扱う簡潔な補助関数。
+//!
+//! Swift の `AppLauncher.swift` で使う、AppKit の2つの起動処理を包む。
+//!
+//! - `-[NSWorkspace openApplicationAtURL:configuration:completionHandler:]` は、
+//! URL を渡さずアプリだけを起動する。
+//! - `-[NSWorkspace openURLs:withApplicationAtURL:configuration:completionHandler:]` は、
+//! 1つ以上の `application(_:open:)` 用のデータを伴って起動する。Safari で
+//! `about:blank` を開いたり、Finder で指定フォルダーを開いたりする場合に使う。
+//!
+//! どちらも共通の `OpenConfig` ビルダーを使い、Swift が
+//! 指定する `NSWorkspaceOpenConfiguration` の一部のプロパティに合わせる。
+//! - `activates` は通常のバックグラウンド起動では false。
+//! - `addsToRecentItems = false` として Apple メニューの最近使った項目を増やさない。
+//! - `appleEvent = oapp(<bundleId>)` は `aevt/oapp` AppleEvent を組み立て、
+//! コールドスタート時や前回の状態から復元したアプリでも LaunchServices が確実に
+//! ウィンドウを作るようにする。Swift の `AppLauncher.swift` のコメントを参照。
+//!
+//! `tokio::sync::oneshot` と30秒のタイムアウトを使って Cocoa の完了ハンドラーを
+//! 同期的な戻り値に変換する。起動が停止しても呼び出し元のワーカーを待たせ続けず、エラーにする。
+//!
+//! `oapp` の AppleEvent 記述子には `init(eventClass:eventID:targetDescriptor:returnID:transactionID:)`
+//! セレクターを使うが、`objc2-foundation 0.2.2` はこのバインディングを
+//! 提供していない。[`apple_event`] で `extern_methods!` を使って定義する。
 
 use std::collections::HashSet;
 use std::ptr::NonNull;
@@ -39,6 +64,9 @@ use objc2_foundation::{NSAppleEventDescriptor, NSArray, NSDictionary, NSError, N
 
 /// FourCharCode helper — packs a 4-byte ASCII tag into a `u32` the same way
 /// Apple's CoreServices headers do (`kCoreEventClass = 'aevt'` etc).
+///
+/// 4バイトの ASCII タグを `u32` にまとめる FourCharCode の補助関数。
+/// Apple の CoreServices ヘッダーと同じ方式を使う（`kCoreEventClass = 'aevt'` など）。
 const fn fourcc(s: &[u8; 4]) -> u32 {
     ((s[0] as u32) << 24) | ((s[1] as u32) << 16) | ((s[2] as u32) << 8) | (s[3] as u32)
 }
@@ -54,30 +82,51 @@ const K_ANY_TRANSACTION_ID: i32 = 0; // kAnyTransactionID
 ///
 /// Always avoids recent-item updates. Normal launch callers keep `activates`
 /// false; app observation can briefly activate a hidden surface.
+///
+/// 呼び出し元から指定する起動オプション。Swift の `AppLauncher` が
+/// 設定する `NSWorkspaceOpenConfiguration` のプロパティに対応する。
+///
+/// 最近使った項目は常に更新しない。通常の起動では `activates` を false にする。
+/// アプリを観測するときは、非表示の面を短時間アクティブにする場合がある。
 #[derive(Default, Debug, Clone)]
 pub struct OpenConfig {
     pub activates: bool,
     pub reopens_running_application: bool,
     /// `--args` for the launched process. Passed as argv entries (no shell
     /// expansion).
+    ///
+    /// 起動するプロセスの `--args`。シェルでは展開せず、argv の各要素として渡す。
     pub arguments: Vec<String>,
     /// Additional env vars merged into the current process environment.
+    ///
+    /// 現在のプロセス環境に重ねる追加の環境変数。
     pub environment: std::collections::HashMap<String, String>,
     /// Force a fresh application instance even if one is already running.
+    ///
+    /// すでに実行中でもアプリケーションの新しいインスタンスを起動する。
     pub creates_new_instance: bool,
     /// Attach a synthetic `aevt/oapp` AppleEvent addressed to this bundle id.
     /// Set this whenever the bundle id is known — see Swift `AppLauncher`
     /// comment for the reasoning (cold-launch window-creation reliability).
+    ///
+    /// このバンドル ID 宛ての `aevt/oapp` AppleEvent を組み立てて付ける。
+    /// ID が判明している場合は必ず設定する。コールドスタート時のウィンドウ作成を
+    /// 確実にするためで、理由は Swift の `AppLauncher` 内のコメントを参照。
     pub apple_event_bundle_id: Option<String>,
 }
 
 /// One-shot timeout for the LaunchServices completion handler. A wedged
 /// `open(...)` call returns `Err(LaunchError::Timeout)` instead of hanging
 /// the calling thread forever.
+///
+/// LaunchServices の完了ハンドラーを待つ制限時間。`open(...)` が停止した場合
+/// は呼び出しスレッドを無期限に待たせず、`Err(LaunchError::Timeout)` を返す。
 const COMPLETION_TIMEOUT: Duration = Duration::from_secs(30);
 const COMPLETION_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Errors returned by the NSWorkspace launch helpers.
+///
+/// NSWorkspace の起動補助関数が返すエラー。
 #[derive(Debug, thiserror::Error)]
 pub enum LaunchError {
     #[error("NSWorkspace launch failed: {0}")]
@@ -112,6 +161,19 @@ pub enum LaunchError {
 ///     can't be re-opened from its `path()` string),
 ///   * a filesystem path to an `.app` bundle (`/Applications/Foo.app`),
 ///   * a URL string with a scheme (`file:///...`, `http://...`).
+///
+/// `app_url` のアプリケーションバンドルを URL の受け渡しなしで起動する。
+///
+/// 上に示した Swift の呼び出しに相当する。
+/// URL は `.app` バンドルを指し、それを NSWorkspace が起動する。`activates = false` により元の
+/// 最前面アプリを手前に保ち、`cfg.appleEvent` に付けた `oapp` AppleEvent が
+/// コールドスタート時のウィンドウ作成を促す。`app_url` として次のいずれかを指定できる。
+/// - バンドル ID（`com.apple.Safari`）。`NSWorkspace.URLForApplicationWithBundleIdentifier`
+/// により解決し、LaunchServices が返す NSURL をそのまま保持する。
+/// `path()` を介して変換するとエイリアス・Cryptex のメタデータを失い得る。
+/// Safari は `/System/Cryptexes/App/...` にあり、`path()` の文字列からは開き直せない。
+/// - `.app` バンドルへのファイルシステムのパス（`/Applications/Foo.app`）。
+/// - スキーム付きの URL 文字列（`file:///...`、`http://...`）。
 pub fn open_application(
     app_url: &str,
     cfg: &OpenConfig,
@@ -124,6 +186,8 @@ pub fn open_application(
     let (tx, rx) = std::sync::mpsc::sync_channel::<CompletionResult>(1);
     // NSWorkspace may invoke its completion on another thread; retain atomic
     // callback ownership even though objc2 does not mark the retained app Send.
+    // NSWorkspace は別スレッドで完了ハンドラーを呼ぶことがある。objc2 が保持中の
+    // アプリを Send としていなくても、アトミックな操作でコールバックの所有権を保つ。
     #[allow(clippy::arc_with_non_send_sync)]
     let tx = Arc::new(std::sync::Mutex::new(Some(tx)));
 
@@ -147,6 +211,11 @@ pub fn open_application(
 /// NSWorkspace.shared.open(urls, withApplicationAt: appURL,
 ///                         configuration: cfg) { app, err in … }
 /// ```
+///
+/// `app_url` のアプリケーションバンドルを起動し、
+/// `application(_:open:)` で `urls` を渡す。
+///
+/// 上に示した Swift の呼び出しに相当する。
 pub fn open_urls_with_application(
     urls: &[String],
     app_url: &str,
@@ -166,6 +235,8 @@ pub fn open_urls_with_application(
     let (tx, rx) = std::sync::mpsc::sync_channel::<CompletionResult>(1);
     // NSWorkspace may invoke its completion on another thread; retain atomic
     // callback ownership even though objc2 does not mark the retained app Send.
+    // NSWorkspace は別スレッドで完了ハンドラーを呼ぶことがある。objc2 が保持中の
+    // アプリを Send としていなくても、アトミックな操作でコールバックの所有権を保つ。
     #[allow(clippy::arc_with_non_send_sync)]
     let tx = Arc::new(std::sync::Mutex::new(Some(tx)));
 
@@ -187,11 +258,16 @@ pub fn open_urls_with_application(
 }
 
 // ── Internal helpers ─────────────────────────────────────────────────────────
+// ── 内部の補助関数 ──
 
 /// Build an `NSWorkspaceOpenConfiguration` from `cfg`.
 ///
 /// Always keeps recent items untouched and applies the caller's activation
 /// choice.
+///
+/// `cfg` から `NSWorkspaceOpenConfiguration` を組み立てる。
+///
+/// 最近使った項目には変更を加えず、アクティブにするかは呼び出し元の指定に従う。
 fn build_configuration(cfg: &OpenConfig) -> Retained<NSWorkspaceOpenConfiguration> {
     let config = unsafe { NSWorkspaceOpenConfiguration::configuration() };
     unsafe {
@@ -220,6 +296,13 @@ fn build_configuration(cfg: &OpenConfig) -> Retained<NSWorkspaceOpenConfiguratio
             // If `cfg.environment` is empty we don't set the field at
             // all (above guard) — LaunchServices then applies the
             // default app environment, same as a Finder double-click.
+            // `std::env::vars()` をまとめて追加せず、呼び出し元が明示した環境変数の上書きだけ
+            // を渡す。起動側はユーザーのシェルまたは systemd・launchd のサービスから環境を
+            // 継承しており、秘密情報、トークン、API キー、SSH エージェントのソケットなどが
+            // 含まれ得る。すべての起動先アプリにそのまま渡すと実際に情報が漏れる。
+            //
+            // `cfg.environment` が空なら上の条件によってフィールド自体を設定しない。
+            // LaunchServices は Finder のダブルクリックと同じ、アプリの既定の環境を適用する。
             let entries: Vec<(&String, &String)> = cfg.environment.iter().collect();
             let keys: Vec<Retained<NSString>> =
                 entries.iter().map(|(k, _)| NSString::from_str(k)).collect();
@@ -252,12 +335,18 @@ fn build_configuration(cfg: &OpenConfig) -> Retained<NSWorkspaceOpenConfiguratio
 /// when available — they preserve the NSURL exactly as LaunchServices
 /// hands it back, which is the only thing that reliably launches
 /// Cryptex-installed apps (Safari, etc).
+///
+/// 呼び出し元のアプリ指定（バンドル ID、パス、URL 文字列）を LaunchServices が要求する `NSURL` に
+/// 解決する。指定できる場合はバンドル ID を優先する。この方法は LaunchServices が
+/// 返した NSURL をそのまま保持し、Safari など Cryptex 上のアプリを確実に起動できる。
 fn resolve_application_url(
     ws: &NSWorkspace,
     app_ref: &str,
 ) -> Result<Retained<NSURL>, LaunchError> {
     // Heuristic: bundle ids contain at least one '.' and no '/' and no
     // '://'. Otherwise treat as a path / URL string.
+    // バンドル ID の目安は、ピリオドが1つ以上あり「/」も「://」も
+    // 含まないこと。それ以外はパスまたは URL 文字列として扱う。
     let looks_like_bundle_id =
         !app_ref.contains('/') && !app_ref.contains("://") && app_ref.contains('.');
     if looks_like_bundle_id {
@@ -268,6 +357,8 @@ fn resolve_application_url(
         // Fall through to the path/URL parse — caller might have passed
         // something odd that happens to look like a bundle id (e.g. an
         // app folder name).
+        // アプリフォルダー名など、たまたまバンドル ID に見える別の
+        // 値かもしれないので、パスまたは URL の解析も試す。
     }
     file_or_app_url(app_ref)
 }
@@ -279,6 +370,13 @@ fn resolve_application_url(
 ///   The colon test catches `about:blank` (no `://`) which Swift's
 ///   `URL(string:)` also handles.
 /// * Anything else is a bare filesystem path → `fileURLWithPath:`.
+///
+/// 呼び出し元が指定した文字列から `NSURL` を組み立てる。
+///
+/// - `:` を含む文字列は、`http://`、`https://`、`file://`、`about:blank`
+/// や独自スキームも含めて `URLWithString:` に渡す。コロンで判定すれば、
+/// `://` のない `about:blank` にも Swift の `URL(string:)` と同様に対応できる。
+/// - それ以外はファイルシステムのパスとして `fileURLWithPath:` に渡す。
 fn file_or_app_url(s: &str) -> Result<Retained<NSURL>, LaunchError> {
     if s.is_empty() {
         return Err(LaunchError::BadUrl("empty".into()));
@@ -287,6 +385,8 @@ fn file_or_app_url(s: &str) -> Result<Retained<NSURL>, LaunchError> {
         // A path can contain a colon (rare) but is far less likely to
         // start with `scheme:`. Use a slightly stricter test: must
         // contain a colon AND not start with `/` AND not start with `~`.
+        // パスがコロンを含むことはまれにあるが、`scheme:` で始まる可能性は低い。
+        // そこでコロンを含み、かつ `/` や `~` で始まらないことを条件とする。
         let looks_like_url = s.contains(':') && !s.starts_with('/') && !s.starts_with('~');
         if looks_like_url {
             let ns = NSString::from_str(s);
@@ -307,6 +407,10 @@ type CompletionResult = Result<Retained<NSRunningApplication>, LaunchError>;
 /// request but never delivers the completion block. A bundle id is required
 /// because it is the only stable identity shared by the request and
 /// `NSRunningApplication`.
+///
+/// LaunchServices が要求を受け付けても完了ブロックを呼ばないデーモン向けに、
+/// 実際のプロセスを確認する代替処理。バンドル ID は要求と
+/// `NSRunningApplication` に共通する唯一の安定した識別情報なので必須。
 struct Reconciliation {
     bundle_id: Option<String>,
     pids_before_request: HashSet<i32>,
@@ -376,6 +480,11 @@ fn reconciliation_pid(
 ///
 /// Sends exactly one result through `tx`. Late completions (after timeout)
 /// land in `try_send` and are silently dropped — the channel is closed.
+///
+/// `(NSRunningApplication?, NSError?) -> Void` の完了ブロックを作る。
+///
+/// `tx` で結果を1回だけ送る。タイムアウト後に届いたコールバックは
+/// `try_send` で閉じたチャネルに送ることになるので、そのまま破棄する。
 fn make_completion_block(
     tx: Arc<std::sync::Mutex<Option<std::sync::mpsc::SyncSender<CompletionResult>>>>,
 ) -> RcBlock<dyn Fn(*mut NSRunningApplication, *mut NSError)> {
@@ -389,6 +498,8 @@ fn make_completion_block(
                 } else if let Some(app_ref) = NonNull::new(app_ptr) {
                     // `Retained::retain` bumps the refcount so we own it
                     // beyond the block scope.
+                    // `Retained::retain` は参照数を増やし、ブロックを
+                    // 抜けた後もこちらが所有できるようにする。
                     match Retained::retain(app_ref.as_ptr()) {
                         Some(r) => Ok(r),
                         None => Err(LaunchError::NoApp),
@@ -398,6 +509,7 @@ fn make_completion_block(
                 }
             };
             // Take the sender out so the channel closes after one send.
+            // 1回の送信でチャネルが閉じるよう、送信側を取り出す。
             let sender = tx.lock().ok().and_then(|mut guard| guard.take());
             if let Some(s) = sender {
                 let _ = s.send(result);
@@ -413,6 +525,13 @@ fn make_completion_block(
 /// daemon. Treating the callback as the sole success signal turns that state
 /// into a false 30-second timeout. Poll the authoritative running-app state
 /// while retaining the callback as the preferred source of Cocoa errors.
+///
+/// 完了コールバックまたは実際のプロセス登録のいずれかを待つ。
+///
+/// LaunchServices は `openApplication...` の要求を受けて `NSRunningApplication` を登録し
+/// ても、バックグラウンドデーモンにコールバックを返さないことがある。コールバックだけ
+/// を成功の証拠とすると、30秒後に誤ってタイムアウトと判定する。実行中アプリの
+/// 状態を定期的に直接調べつつ、Cocoa のエラーについてはコールバックを優先する。
 fn wait_for_completion(
     rx: std::sync::mpsc::Receiver<CompletionResult>,
     reconciliation: Reconciliation,
@@ -542,6 +661,10 @@ mod tests {
 /// `-[NSAppleEventDescriptor initWithEventClass:eventID:targetDescriptor:returnID:transactionID:]`
 /// (and the associated `OpenApplication` event constructor) — the selector
 /// is not exposed by `objc2-foundation 0.2.2`.
+///
+/// `-[NSAppleEventDescriptor initWithEventClass:eventID:targetDescriptor:returnID:transactionID:]` と
+/// 関連する `OpenApplication` イベントのコンストラクターのバインディングを自前で
+/// 定義する。`objc2-foundation 0.2.2` にはこのセレクターが公開されていない。
 mod apple_event {
     use super::{
         NSAppleEventDescriptor, NSString, Retained, K_ANY_TRANSACTION_ID,

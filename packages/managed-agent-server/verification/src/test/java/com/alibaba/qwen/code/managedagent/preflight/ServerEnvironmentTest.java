@@ -51,13 +51,19 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  * own preparation of the environment, so files at its default locations,
  * imports and profile files count, and a configuration the server would
  * refuse fails the config row.
+ *
+ * 事前検査はサーバーと同じ設定を読む（#16057）。Spring 自身に環境を準備させるため、既定の場所の
+ * ファイル、インポート、プロファイル用ファイルも含み、サーバーが拒否する設定なら設定の行も失敗と
+ * なる。
  */
 @DisabledOnOs(OS.WINDOWS)
 class ServerEnvironmentTest {
     @TempDir
     Path directory;
 
-    /** A servlet environment with these process variables and no system properties. */
+    /** A servlet environment with these process variables and no system properties.
+     * 指定のプロセス環境変数を持ち、システムプロパティのないサーブレット環境。
+     */
     private static ConfigurableEnvironment environment(Map<String, Object> variables) {
         ConfigurableEnvironment environment = ApplicationContextFactory.DEFAULT
                 .createEnvironment(WebApplicationType.SERVLET);
@@ -75,7 +81,7 @@ class ServerEnvironmentTest {
         return environment;
     }
 
-    /** What the launcher or server.env sets. */
+    /** What the launcher or server.env sets. （ランチャーまたは server.env が設定する内容。） */
     private static ConfigurableEnvironment named(String locations) {
         return environment(Map.of("SPRING_CONFIG_ADDITIONAL_LOCATION", locations));
     }
@@ -93,14 +99,14 @@ class ServerEnvironmentTest {
         return ManagedAgentPreflight.prepare(args, environment, checks);
     }
 
-    /** The config rows of a preparation, as this process. */
+    /** The config rows of a preparation, as this process. （このプロセスの権限で環境を準備した際の設定に関する行。） */
     private static List<ManagedAgentPreflight.Check> rows(
             ManagedAgentPreflight.Prepared prepared) {
         return ManagedAgentPreflight.configChecks(prepared, null,
                 System.getProperty("user.name"));
     }
 
-    /** The one row for a configuration Spring refused. */
+    /** The one row for a configuration Spring refused. （Spring が拒否した設定についての1行。） */
     private static ManagedAgentPreflight.Check refused(ConfigurableEnvironment environment) {
         ManagedAgentPreflight.Prepared prepared =
                 prepare(environment, new ArrayList<>());
@@ -113,17 +119,21 @@ class ServerEnvironmentTest {
     /**
      * An environment Spring has prepared, or failed to, which keeps the
      * files it looked for, as the one a failure is read from does.
+     *
+     * Spring が準備した環境、または準備に失敗した環境。失敗内容を読み取る実際の環境と同様、Spring
+     * が探したファイルを保持する。
      */
     private static ConfigurableEnvironment looked(ConfigurableEnvironment environment) {
         try {
             ServerEnvironment.prepare(new String[0], environment);
         } catch (RuntimeException refused) {
             // Spring looked before it refused.
+            // Spring は拒否する前にファイルを探している。
         }
         return environment;
     }
 
-    /** What Spring throws for a file, as the server would meet it. */
+    /** What Spring throws for a file, as the server would meet it. （サーバーで実際に遭遇する、ファイルに関して Spring が投げる例外。） */
     private static RuntimeException thrown(ConfigurableEnvironment environment) {
         return assertThrows(RuntimeException.class,
                 () -> ServerEnvironment.prepare(new String[0], environment));
@@ -138,6 +148,9 @@ class ServerEnvironmentTest {
     /**
      * Skips where another account cannot reach the temporary directory, as
      * under macOS's per-user TMPDIR.
+     *
+     * macOS のユーザー別 TMPDIR など、別のアカウントから一時ディレクトリに到達できない環境では
+     * スキップする。
      */
     private void assumeOthersCanSearchTheDirectory() {
         ServiceAccountTest.assumeOthersCanSearchAbove(directory);
@@ -155,10 +168,15 @@ class ServerEnvironmentTest {
         // JVM's working directory is the module's, so the test names that
         // directory; readsTheFilesAtTheDefaultLocationsOfTheDirectoryItRunsIn
         // reads it unnamed, in a JVM of its own.
+        // server.env は /etc のファイルを指定し、サーバーは配布物の config/application.yml も読む。
+        // Spring がサービスの作業ディレクトリの既定位置 ./config/ で見つけるためである。この JVM
+        // の作業ディレクトリはモジュールなのでテストでは対象ディレクトリを明示する。
+        // readsTheFilesAtTheDefaultLocationsOfTheDirectoryItRunsIn は独立した JVM で明示せず読み取る。
         Path imported = write("etc/runtime.yml", "server.address: 127.0.0.2\n");
         Path named = write("etc/application.yml", "spring.profiles.active: edge\n"
                 + "spring.config.import: file:" + imported + "\n");
         // A named file's profile variant keeps its extension.
+        // 明示したファイルのプロファイル別ファイルは同じ拡張子を維持する。
         Path profile = write("etc/application-edge.yml",
                 "qwen.managed-agent.harness.base-url: http://127.0.0.1:4171\n");
         Path beside = write("dist/config/application.yml", "server.port: 9090\n");
@@ -174,6 +192,7 @@ class ServerEnvironmentTest {
         assertEquals("http://127.0.0.1:4171",
                 environment.getProperty("qwen.managed-agent.harness.base-url"));
         // The packaged defaults are read too, and listed as no file.
+        // 同梱の既定値も読み込むが、ファイルとしては列挙しない。
         assertEquals("qwen-managed-agent-server",
                 environment.getProperty("spring.application.name"));
         assertEquals(Set.of(named, imported, profile, beside),
@@ -193,6 +212,8 @@ class ServerEnvironmentTest {
     void listsAFileReadThroughTwoLocationsOnce() throws IOException {
         // The launcher names config/application.yml, which Spring's default
         // location in the distribution's root finds again.
+        // ランチャーが示す config/application.yml は、配布物のルートで Spring の既定の検索場所からも
+        // 見つかる。
         Path config = write("config/application.yml", "server.port: 9090\n");
         List<ManagedAgentPreflight.Check> checks = new ArrayList<>();
         ManagedAgentPreflight.Prepared prepared = prepare(named("file:" + config
@@ -204,6 +225,7 @@ class ServerEnvironmentTest {
     @Test
     void stopsAtASymbolicLinkToItself() throws IOException {
         // Spring reads no file through it, and the check names no directory for it.
+        // Spring はここからファイルを読まず、検査も対象ディレクトリを報告しない。
         Path loop = Files.createSymbolicLink(directory.resolve("loop"), Path.of("loop"));
         ManagedAgentPreflight.Prepared prepared = assertTimeoutPreemptively(Duration.ofSeconds(30),
                 () -> prepare(named("optional:file:" + loop + "/application.yml"), new ArrayList<>()));
@@ -219,6 +241,9 @@ class ServerEnvironmentTest {
         // follows 40 links and no more, so the server cannot reach the
         // directory through 41, and the check names none. The chain starts
         // at the real path, so no link above it counts.
+        // このプロセスが入れないディレクトリへのシンボリックリンクの連鎖。Linux がたどるリンクは40個まで
+        // なので、41個を通してはサーバーも到達できず、検査はディレクトリを報告しない。
+        // 連鎖は実パスから始め、それより上位のリンクを数に含めない。
         Path root = directory.toRealPath();
         Path linked = Files.createDirectory(root.resolve("linked"));
         Path chain = linked;
@@ -237,6 +262,7 @@ class ServerEnvironmentTest {
             assertEquals(List.of(), prepared.files());
             assertEquals(List.of(), prepared.hidden());
             // Through 40, the directory is one it cannot look in.
+            // リンクが40個なら到達し、内容を調べられないディレクトリとして判定する。
             assertEquals(List.of(new ServerEnvironment.Hidden(linked, false)),
                     prepare(named("optional:file:" + within + "/"), new ArrayList<>()).hidden());
         } finally {
@@ -248,6 +274,8 @@ class ServerEnvironmentTest {
     void aReplacedLocationDropsTheClasspathDefaults() throws IOException {
         // spring.config.location replaces the classpath location as well, and
         // with it the packaged loopback address, unless it names it again.
+        // spring.config.location はクラスパス上の場所も置き換える。そこを改めて指定しない限り、
+        // 同梱のループバックアドレスも適用されない。
         Path etc = Files.createDirectories(directory.resolve("etc"));
         assertEquals("127.0.0.1", prepare(environment(Map.of()), new ArrayList<>())
                 .environment().getProperty("server.address"));
@@ -300,11 +328,13 @@ class ServerEnvironmentTest {
                 config.fix());
         assertNull(prepared.failure().unreadable());
         // No file rows follow, and the other rows read the packaged defaults.
+        // 続くファイル行はなく、ほかの行は同梱の既定値を読む。
         assertEquals(List.of(), prepared.files());
         assertEquals("qwen-managed-agent-server",
                 prepared.environment().getProperty("spring.application.name"));
 
         // An import names a location as well.
+        // インポートも場所を指定する。
         Path importing = write("importing.yml",
                 "spring.config.import: file:" + missing + "\n");
         assertEquals(missing + " does not exist",
@@ -312,6 +342,8 @@ class ServerEnvironmentTest {
 
         // A file Spring cannot parse stops the server too. Spring's error
         // names no file, so the row finds the one that does not parse.
+        // Spring が解析できないファイルはサーバーの起動も止める。Spring のエラーにはファイル名がない
+        // ため、報告行は解析に失敗したファイルを特定する。
         Path fine = write("fine.yml", "server.port: 9090\n");
         Path broken = write("broken.yml", "server: [\n");
         ManagedAgentPreflight.Check yaml = refused(named("file:" + fine + ",file:" + broken));
@@ -320,12 +352,14 @@ class ServerEnvironmentTest {
         assertEquals("fix the YAML syntax", yaml.fix());
         // As in a file an import names from inside another, which Spring
         // looked up as any other.
+        // 別のファイル内からインポートして指定した場所も同様で、Spring はほかと同じように検索している。
         Path importer = write("importer.yml",
                 "spring.config.import: file:" + broken + "\n");
         assertEquals(broken + ", line 2, column 1: expected the node"
                 + " content, but found '<stream end>'",
                 refused(named("file:" + importer)).detail());
         // And in one a location tells Spring is YAML, whatever its name.
+        // 名前にかかわらず、場所の指定により Spring が YAML として読むファイルでも同様である。
         Path hinted = write("broken.conf", "server: [\n");
         assertEquals(hinted + ", line 2, column 1: expected the node content,"
                 + " but found '<stream end>'",
@@ -375,11 +409,15 @@ class ServerEnvironmentTest {
         // It reads each candidate as Spring's loader would otherwise: a tag
         // it has no constructor for is the same error, and so is a key twice,
         // and a file of any size is read.
+        // それ以外は各候補を Spring のローダーと同様に読む。コンストラクターがないタグもキーの重複も同じ
+        // エラーとして扱い、ファイルの大きさによらず読み取る。
         Path tagged = write("tag/application.yml", "a: !vault abc\n");
         assertTrue(refused(named("optional:file:" + tagged.getParent() + "/")).detail()
                 .startsWith(tagged + ", line 1, column 4: could not determine a constructor"));
         // Within bounds, though: a recursive key, which Spring allows, ends
         // the reading before Spring's error, which the row still gives.
+        // ただし処理には制限を設ける。Spring が許す再帰的なキーについては、Spring 自身のエラー箇所に
+        // 達する前に読み取りを止めるが、報告行には元の Spring のエラーを示す。
         Path recursive = write("rk/application.yml", "&m {*m: 1}\n---\nb: [\n");
         assertEquals("a configuration file, line 4, column 1: expected the node content, but"
                 + " found '<stream end>'", refused(named("optional:file:" + recursive.getParent()
@@ -396,6 +434,8 @@ class ServerEnvironmentTest {
                 .startsWith(large + ", line 400002, column 1: expected the node content"));
         // Where the check cannot make a path of a name Spring looks for,
         // Spring's error still makes the row, of the files it looked up.
+        // Spring が探す名前を検査側でパスにできなくても、Spring が検索したファイルの結果には元のエラーを
+        // 記録する。
         Files.createDirectories(directory.resolve("nulw/a"));
         assertEquals(broken + ", line 2, column 1: expected the node content,"
                 + " but found '<stream end>'", refused(named("optional:file:"
@@ -418,6 +458,8 @@ class ServerEnvironmentTest {
         ConfigurableEnvironment environment = prepared.environment();
         // The arguments over the process environment, which the packaged
         // defaults map; no file Spring read before it failed.
+        // 引数は、同梱の既定値にマッピングされるプロセス環境変数より優先される。Spring が失敗前に読んだ
+        // ファイルはない。
         assertEquals("0.0.0.0", environment.getProperty("server.address"));
         assertEquals("open", environment.getProperty("qwen.managed-agent.auth.mode"));
         assertEquals("qwen-preflight-stranger",
@@ -433,15 +475,20 @@ class ServerEnvironmentTest {
     void namesTheProfileVariantThatDoesNotParse() throws IOException {
         // The named file activates the profile, so the environment Spring
         // was given does not say which variants it read.
+        // 明示されたファイルがプロファイルを有効にするため、Spring に最初に渡された環境だけではどの
+        // プロファイル別ファイルを読んだか特定できない。
         Path named = write("etc/application.yml", "spring.profiles.active: edge\n");
         Path edge = write("etc/application-edge.yml", "server: [\n");
         // A variant no profile activates may hold another error, or the same
         // one elsewhere, and is no culprit; they sort first.
+        // 有効にしていないプロファイルのファイルは先に並び、別のエラーや別の箇所の同じエラーを含むことも
+        // あるが、今回の原因ではない。
         write("etc/application-a.yml", "a: b: c\n");
         write("etc/application-b.yml", "a: 1\nserver: [\n");
         assertEquals(edge + ", line 2, column 1: expected the node content,"
                 + " but found '<stream end>'", refused(named("file:" + named)).detail());
         // In a directory location as well.
+        // ディレクトリを指定した場合も同様である。
         Path config = write("dist/config/application.yml", "spring.profiles.active: edge\n");
         Path variant = write("dist/config/application-edge.yml", "server: [\n");
         assertEquals(variant + ", line 2, column 1: expected the node content,"
@@ -453,6 +500,8 @@ class ServerEnvironmentTest {
     void namesTheFileThisProcessCannotRead() throws IOException {
         // Spring words it as its cause's FileNotFoundException, with the
         // location as written; the row names the file and the account.
+        // Spring は原因の FileNotFoundException と指定どおりの場所をメッセージに使う。報告行にはファイル
+        // とアカウントを示す。
         Path locked = write("locked.yml", "server.port: 9090\n");
         Files.setPosixFilePermissions(locked, PosixFilePermissions.fromString("---------"));
         assumeFalse(Files.isReadable(locked), "root reads any file");
@@ -463,6 +512,7 @@ class ServerEnvironmentTest {
                 + ", and let " + user + " enter every directory on its path,"
                 + " following symbolic links", config.fix());
         // Reached through an import inside another file, as well.
+        // 別のファイル内のインポートを通じて到達した場合も同様である。
         Path importer = write("importer.yml", "spring.config.import: file:" + locked + "\n");
         config = refused(named("file:" + importer));
         assertEquals(locked + " is not readable by " + user, config.detail());
@@ -472,14 +522,17 @@ class ServerEnvironmentTest {
     @Test
     void namesTheFileTheIoErrorNamesWhereverSpringFoundIt() throws IOException {
         // An import inside another file names a file no location does.
+        // 他のどの場所にも明示していないファイルを、別ファイル内のインポートが指定する。
         Path secrets = write("etc/secrets.yml", "spring.datasource.password: x\n");
         String user = System.getProperty("user.name");
         java.util.function.Predicate<Path> locked =
                 file -> !file.toAbsolutePath().normalize().equals(secrets);
         for (RuntimeException error : List.of(cannotRead(secrets.toString()),
                 // Relative to the working directory, as Spring opened it.
+                // Spring が開いたとおり、作業ディレクトリからの相対指定とする。
                 cannotRead("etc/secrets.yml"),
                 // And as NIO words it.
+                // NIO によるエラー表現の場合も同様である。
                 new IllegalStateException(new java.nio.file.AccessDeniedException(
                         secrets.toString())))) {
             ServerEnvironment.Failure failure = ServerEnvironment.failure(error,
@@ -489,6 +542,7 @@ class ServerEnvironmentTest {
             assertEquals(secrets, failure.unreadable());
         }
         // A file it can read is not the one Spring could not.
+        // 読み取り可能なファイルを、Spring が読めなかったファイルと取り違えない。
         assertEquals("etc/secrets.yml (Permission denied)", ServerEnvironment.failure(
                 cannotRead("etc/secrets.yml"), environment(Map.of()), file -> true,
                 file -> false, directory).detail());
@@ -499,6 +553,8 @@ class ServerEnvironmentTest {
         assumeOthersCanSearchTheDirectory();
         // The guide's second terminal: neither root nor the service account
         // runs the check, with server.env's QWEN_MANAGED_AGENT_SERVICE_USER.
+        // ガイドで使う2つ目の端末。検査は root でもサービスアカウントでもないユーザーで実行し、
+        // server.env の QWEN_MANAGED_AGENT_SERVICE_USER を使う。
         Path locked = write("etc/application.yml", "server.port: 9090\n");
         Files.setPosixFilePermissions(directory, PosixFilePermissions.fromString("rwxr-xr-x"));
         Files.setPosixFilePermissions(locked.getParent(),
@@ -510,6 +566,7 @@ class ServerEnvironmentTest {
         variables.put("SPRING_CONFIG_ADDITIONAL_LOCATION", "file:" + locked);
         variables.put("QWEN_MANAGED_AGENT_SERVICE_USER", "nobody");
         // The server cannot read it either: the fix is for its account.
+        // サーバーもこのファイルを読めないため、修正の案内はサーバーのアカウント向けにする。
         List<ManagedAgentPreflight.Check> config = ManagedAgentPreflight.checks(
                 new String[] {"--check", "--spring.datasource.url="}, environment(variables))
                 .stream().filter(row -> row.name().equals("config")).toList();
@@ -518,6 +575,7 @@ class ServerEnvironmentTest {
         assertEquals(ManagedAgentPreflight.unreadableFix("nobody", locked.toString()),
                 config.get(0).fix());
         // Only this process cannot read it, so it cannot check what the server reads.
+        // 読めないのはこのプロセスだけで、サーバーが何を読むかはここから検査できない。
         Files.setPosixFilePermissions(locked, PosixFilePermissions.fromString("------r--"));
         config = ManagedAgentPreflight.checks(
                 new String[] {"--check", "--spring.datasource.url="}, environment(variables))
@@ -531,6 +589,7 @@ class ServerEnvironmentTest {
     void namesTheAccountThatMustReadTheFileItCannot() throws IOException {
         assumeOthersCanSearchTheDirectory();
         // As root reads every file, the failure Spring would meet is given.
+        // root はすべてのファイルを読めるため、Spring が遭遇するはずの失敗をテストで与える。
         Files.setPosixFilePermissions(directory, PosixFilePermissions.fromString("rwxr-xr-x"));
         Path shared = write("shared.yml", "server.port: 9090\n");
         Path own = write("own.yml", "server.port: 9090\n");
@@ -539,6 +598,7 @@ class ServerEnvironmentTest {
         ServiceAccount stranger = new ServiceAccount("qwen-preflight-stranger",
                 ServiceAccountTest.OTHER_UID, Set.of());
         // The service account cannot read it either.
+        // サービスアカウントもそのファイルを読めない。
         ManagedAgentPreflight.Check check = ManagedAgentPreflight.configFailureCheck(
                 new ServerEnvironment.Failure("x", "y", own), stranger, "operator");
         assertEquals(ManagedAgentPreflight.Status.FAIL, check.status());
@@ -546,6 +606,7 @@ class ServerEnvironmentTest {
         assertEquals(ManagedAgentPreflight.unreadableFix("qwen-preflight-stranger",
                 own.toString()), check.fix());
         // It can, so this process cannot check what the server reads.
+        // サービスアカウントは読めるため、このプロセスからはサーバーが何を読むか調べられない。
         check = ManagedAgentPreflight.configFailureCheck(
                 new ServerEnvironment.Failure("x", "y", shared), stranger, "operator");
         assertEquals(ManagedAgentPreflight.Status.FAIL, check.status());
@@ -554,6 +615,8 @@ class ServerEnvironmentTest {
         assertEquals("run --check as qwen-preflight-stranger or as root", check.fix());
         // A path this process cannot look along leaves the account's view
         // unknown: behind a directory the account alone may search.
+        // このプロセスが途中の要素を調べられないパスでは、対象アカウントからどう見えるか不明である。
+        // そのアカウントだけが探索できるディレクトリの下に置く。
         Path unseen = write("unseen/application.yml", "server.port: 9090\n");
         Files.setPosixFilePermissions(unseen, PosixFilePermissions.fromString("rw-r--r--"));
         Files.setPosixFilePermissions(unseen.getParent(),
@@ -569,16 +632,20 @@ class ServerEnvironmentTest {
                     PosixFilePermissions.fromString("rwx------"));
         }
         // A path that is gone the account cannot read either.
+        // 消失したパスは対象アカウントからも読み取れない。
         Path gone = directory.resolve("gone/application.yml");
         check = ManagedAgentPreflight.configFailureCheck(
                 new ServerEnvironment.Failure("x", "y", gone), stranger, "operator");
         assertEquals(gone + " is not readable by qwen-preflight-stranger", check.detail());
         // Without a service account, the row names this process, as Spring's failure does.
+        // サービスアカウントの指定がなければ、Spring の失敗メッセージと同じくこのプロセスを報告行に
+        // 示す。
         check = ManagedAgentPreflight.configFailureCheck(
                 new ServerEnvironment.Failure("x", "y", own), null, "operator");
         assertEquals("x", check.detail());
         assertEquals("y", check.fix());
         // A failure that is not about reading a file is not about an account.
+        // ファイルの読み取りに関係しない失敗をアカウントの問題として扱わない。
         check = ManagedAgentPreflight.configFailureCheck(
                 new ServerEnvironment.Failure("x", "y"), stranger, "operator");
         assertEquals("x", check.detail());
@@ -588,6 +655,8 @@ class ServerEnvironmentTest {
     void saysAFileBehindADirectoryItCannotEnterIsNotMissing() throws IOException {
         // Spring reads a file it cannot see as missing; this process can
         // only tell that it cannot tell.
+        // Spring から見えないファイルは存在しないものとして扱われる。このプロセスから言えるのは、
+        // 実態を判定できないということだけである。
         Path hidden = directory.resolve("etc/application.yml");
         ConfigurableEnvironment environment = named("file:" + hidden);
         RuntimeException error = thrown(environment);
@@ -606,11 +675,15 @@ class ServerEnvironmentTest {
         Files.setPosixFilePermissions(directory, PosixFilePermissions.fromString("rwxr-xr-x"));
         // The bootstrap's config/, root:qwen 0750, as the operator's own
         // login meets it: Spring skips the optional file it cannot see.
+        // 起動用の config/ は所有者 root、グループ qwen、モード0750である。運用者自身のログインで実行
+        // すると、Spring は見えない任意ファイルをスキップする。
         Path secret = write("etc/application.yml", "spring.datasource.password: s3cret\n");
         Path etc = secret.getParent();
         Path secrets = Files.createDirectories(etc.resolve("secrets"));
         Path config = Files.createDirectories(directory.resolve("config/edge"));
         // The directories the rows name, after any link, as /private/var for macOS's /var.
+        // 報告行が示すのはリンクを解決した先のディレクトリである。たとえば macOS の /var なら
+        // /private/var になる。
         Path realEtc = etc.toRealPath();
         Path realConfig = config.getParent().toRealPath();
         Files.setPosixFilePermissions(secret, PosixFilePermissions.fromString("rw-r--r--"));
@@ -635,11 +708,14 @@ class ServerEnvironmentTest {
                     + " and the server may read a configuration file in it", rows.get(0).detail());
             assertEquals("run --check as qwen-preflight-member or as root", rows.get(0).fix());
             // The directory it cannot enter, however deep the file under it.
+            // ファイルがどれだけ深い場所にあっても、入れないディレクトリを示す。
             assertEquals(List.of(new ServerEnvironment.Hidden(realEtc, false)), prepare(
                     named("optional:file:" + etc.resolve("deeper/application.yml")),
                     new ArrayList<>()).hidden());
             // The directory a symbolic link on the way leads to, as the kernel
             // looks the name up: the link to it, or the file linked into it.
+            // カーネルの名前解決に従い、途中のシンボリックリンクが指すディレクトリを示す。
+            // ディレクトリ自体へのリンクの場合と、その中のファイルへのリンクの場合がある。
             Path link = Files.createSymbolicLink(directory.resolve("link"), etc);
             Path linked = Files.createSymbolicLink(
                     Files.createDirectories(directory.resolve("open")).resolve("application.yml"),
@@ -650,11 +726,13 @@ class ServerEnvironmentTest {
                         through.toString());
             }
             // A config tree Spring cannot see is skipped as silently.
+            // Spring から見えない設定ツリーも同様に通知なくスキップされる。
             ManagedAgentPreflight.Prepared tree = prepare(environment(Map.of()),
                     new ArrayList<>(), "--spring.config.import=optional:configtree:" + secrets + "/");
             assertNull(tree.failure());
             assertEquals(List.of(new ServerEnvironment.Hidden(realEtc, false)), tree.hidden());
             // Entering it is all the account needs to look a name up there.
+            // その場所で名前を検索するには、アカウントがディレクトリに入れるだけでよい。
             Files.setPosixFilePermissions(etc, PosixFilePermissions.fromString("-----x---"));
             assertEquals(ManagedAgentPreflight.Status.FAIL, ManagedAgentPreflight.hiddenCheck(
                     prepared.hidden().get(0), member, runner).status());
@@ -662,6 +740,8 @@ class ServerEnvironmentTest {
             // An account that cannot enter it either reads no file there; nor
             // does this process, which stands in for a service account unset
             // or its own.
+            // 対象アカウントも入れなければ、そこから読むファイルはない。サービスアカウントが未指定か自身と
+            // 同じ場合に代わりとなるこのプロセスも同様である。
             for (ServiceAccount account : Arrays.asList(
                     new ServiceAccount("qwen-preflight-stranger", ServiceAccountTest.OTHER_UID,
                             Set.of()), null)) {
@@ -671,6 +751,7 @@ class ServerEnvironmentTest {
                         + " environment only", rows.get(0).detail());
             }
             // Root enters it whatever its modes.
+            // root はディレクトリのモードにかかわらず中へ入れる。
             rows = ManagedAgentPreflight.configChecks(prepared,
                     new ServiceAccount("root", 0, Set.of("root")), runner);
             assertEquals(1, rows.size(), rows.toString());
@@ -678,6 +759,8 @@ class ServerEnvironmentTest {
             assertEquals("run --check as root", rows.get(0).fix());
             // A wildcard's directory it may list but not enter hides the
             // directories in it, which Spring then finds none of.
+            // ワイルドカードの対象ディレクトリを一覧できても中へ入れないなら、配下のディレクトリは見えず、
+            // Spring も何も見つけない。
             Path wild = Files.createDirectories(directory.resolve("wild/edge")).getParent();
             Path realWild = wild.toRealPath();
             Files.setPosixFilePermissions(wild, PosixFilePermissions.fromString("r--r-xr--"));
@@ -692,11 +775,14 @@ class ServerEnvironmentTest {
                 Files.setPosixFilePermissions(wild, PosixFilePermissions.fromString("rwxr-xr-x"));
             }
             // As does one it may not list for a file's wildcard.
+            // ファイルを指定するワイルドカードで、ディレクトリを一覧できない場合も同様である。
             assertEquals(List.of(new ServerEnvironment.Hidden(realEtc, true)), prepare(
                     named("optional:file:" + etc + "/*/application.yml"),
                     new ArrayList<>()).hidden());
             // However Spring is told of a file there: a scheme in another
             // case, a resource: prefix or an extension hint.
+            // スキームの大文字小文字を変えた指定、resource: 接頭辞、拡張子のヒントなど、その場所のファイル
+            // を Spring に知らせる形式が何であっても同じである。
             for (String location : List.of("optional:File:" + etc + "/",
                     "optional:resource:file:" + secret,
                     "optional:file:" + etc.resolve("app.conf") + "[.properties]")) {
@@ -704,6 +790,7 @@ class ServerEnvironmentTest {
                         prepare(named(location), new ArrayList<>()).hidden(), location);
             }
             // A file it does see is still judged beside the directory it cannot.
+            // 見えるファイルは、見えないディレクトリと並んで、引き続き個別に判定する。
             Path seen = write("seen.yml", "server.port: 9090\n");
             prepared = prepare(named("file:" + seen + ",optional:file:" + secret),
                     new ArrayList<>());
@@ -714,6 +801,8 @@ class ServerEnvironmentTest {
                     rows.toString());
             assertEquals(seen.toString(), rows.get(0).detail());
             // config/*/ lists config/, which this process may enter, not list.
+            // config の直下の各サブディレクトリを検索するには config/ の一覧が必要だが、このプロセスには
+            // 入れる権限しかなく、一覧できない。
             Files.setPosixFilePermissions(config.getParent(),
                     PosixFilePermissions.fromString("--xr-x---"));
             List<ServerEnvironment.Hidden> hidden =
@@ -724,6 +813,7 @@ class ServerEnvironmentTest {
                     + " file in it", ManagedAgentPreflight.hiddenCheck(hidden.get(0), member,
                             runner).detail());
             // An account that may enter it but not list it finds none there.
+            // 中に入れても一覧できないアカウントには、そこにあるものを検索できない。
             Files.setPosixFilePermissions(config.getParent(),
                     PosixFilePermissions.fromString("--x--x---"));
             assertNull(ManagedAgentPreflight.hiddenCheck(hidden.get(0), member, runner));
@@ -734,7 +824,7 @@ class ServerEnvironmentTest {
         }
     }
 
-    /** Spring's error for a file this process cannot read. */
+    /** Spring's error for a file this process cannot read. （このプロセスが読めないファイルに対する Spring のエラー。） */
     private static RuntimeException cannotRead(String file) {
         return new IllegalStateException(new java.io.FileNotFoundException(
                 file + " (Permission denied)"));
@@ -743,6 +833,7 @@ class ServerEnvironmentTest {
     @Test
     void namesTheFileTheProcessCannotReadAmongThoseItMayHaveFailedOn() throws IOException {
         // As root reads every file, the account's view is passed in.
+        // root はどのファイルも読めるため、対象アカウントからの見え方を明示的に渡す。
         Path fine = write("fine.yml", "server.port: 9090\n");
         Path locked = write("dist/config/application.yml", "server.port: 9091\n");
         String user = System.getProperty("user.name");
@@ -753,15 +844,18 @@ class ServerEnvironmentTest {
         assertEquals(locked + " is not readable by " + user, failure.detail());
         assertEquals(locked, failure.unreadable());
         // A file it reads and that parses is no culprit.
+        // 読み取りと解析の両方に成功するファイルは原因ではない。
         assertEquals("x (Permission denied)", ServerEnvironment.failure(cannotRead("x"),
                 looked(named("file:" + fine)), file -> true, file -> false, directory).detail());
         // Nor is one it cannot read when Spring failed on no read.
+        // Spring が読み取り以外で失敗した場合は、読めないファイルもその原因ではない。
         assertEquals("bad value", ServerEnvironment.failure(
                 new IllegalStateException("bad value"),
                 looked(named("file:" + fine + ",optional:file:" + locked.getParent() + "/")),
                 file -> !file.toAbsolutePath().normalize().equals(locked),
                 file -> false, directory).detail());
         // A variant of a profile Spring activated may be what it could not read.
+        // Spring が有効にしたプロファイル用のファイルが、読み取れなかったファイルかもしれない。
         Path variant = write("dist/config/application-edge.yml", "server.port: 9092\n");
         Map<String, Object> edge = new HashMap<>();
         edge.put("SPRING_CONFIG_ADDITIONAL_LOCATION",
@@ -772,6 +866,7 @@ class ServerEnvironmentTest {
                 file -> !file.toAbsolutePath().normalize().equals(variant),
                 file -> false, directory).detail());
         // Not that of a profile it did not.
+        // 有効にしなかったプロファイル用のファイルは該当しない。
         assertEquals("x (Permission denied)", ServerEnvironment.failure(cannotRead("x"),
                 looked(named("file:" + fine + ",optional:file:" + locked.getParent() + "/")),
                 file -> !file.toAbsolutePath().normalize().equals(variant),
@@ -782,6 +877,8 @@ class ServerEnvironmentTest {
     void looksAtTheDefaultLocationsInTheWorkingDirectory() throws IOException {
         // Nothing names the distribution's config/application.yml, which the
         // server finds in its working directory, as Spring finds it.
+        // 配布物の config/application.yml を明示するものはないが、Spring の探索方法によりサーバーは作業
+        // ディレクトリからこれを見つける。
         Path config = write("config/application.yml", "server:\n  port: [\n");
         RuntimeException error = thrown(named("file:" + config));
         ServerEnvironment.Failure failure = ServerEnvironment.failure(error,
@@ -789,12 +886,14 @@ class ServerEnvironmentTest {
         assertEquals(config + ", line 3, column 1: expected the node content,"
                 + " but found '<stream end>'", failure.detail());
         // Unless spring.config.location replaces them.
+        // ただし spring.config.location が既定の場所を置き換えた場合を除く。
         ServerEnvironment.Failure replaced = ServerEnvironment.failure(error,
                 looked(environment(Map.of("SPRING_CONFIG_LOCATION", "optional:classpath:/"))),
                 file -> true, file -> false, directory);
         assertEquals("a configuration file, line 3, column 1: expected the node content,"
                 + " but found '<stream end>'", replaced.detail());
         // config/*/ is a default location too.
+        // config 直下の各サブディレクトリも Spring の既定の検索場所である。
         Files.writeString(config, "server.port: 9090\n");
         Path nested = write("config/edge/application.yml", "server.port: 9091\n");
         assertEquals(nested + " is not readable by " + System.getProperty("user.name"),
@@ -803,6 +902,7 @@ class ServerEnvironmentTest {
                         file -> !file.toAbsolutePath().normalize().equals(nested),
                         file -> false, directory).detail());
         // A location named relative to the working directory is read there.
+        // 作業ディレクトリからの相対位置で指定された場所は、そのディレクトリを基準に読み取る。
         Path relative = write("etc/relative.yml", "server.port: 9094\n");
         assertEquals(relative + " is not readable by " + System.getProperty("user.name"),
                 ServerEnvironment.failure(cannotRead("x"),
@@ -811,6 +911,9 @@ class ServerEnvironmentTest {
                         file -> false, directory).detail());
         // A file both a location and config/*/ name is named once, though
         // one names it from a relative working directory, as the server's is.
+        // 指定場所と config 直下の各サブディレクトリを示すワイルドカード の両方が同じファイルを指して
+        // も、報告は1回だけである。サーバーの場合と同様に片方が相対指定された作業ディレクトリからの参照
+        // でも同じである。
         Files.writeString(nested, "server: [\n");
         RuntimeException twice = thrown(named("optional:file:" + nested.getParent() + "/"));
         assertEquals(nested + ", line 2, column 1: expected the node content, but found"
@@ -820,6 +923,7 @@ class ServerEnvironmentTest {
                         Path.of("").toAbsolutePath().relativize(directory)).detail());
         Files.writeString(nested, "server.port: 9091\n");
         // So is spring.config.name's.
+        // spring.config.name が指定するものも同様である。
         Path renamed = write("config/server.yml", "server.port: 9093\n");
         assertEquals(renamed + " is not readable by " + System.getProperty("user.name"),
                 ServerEnvironment.failure(cannotRead("x"),
@@ -832,6 +936,8 @@ class ServerEnvironmentTest {
     void listsTheFilesTheServerReadsThatHoldNoSetting() throws IOException {
         // The shipped example copied to a default location, every line a
         // comment: Spring reads it and adds no property source.
+        // 配布物のサンプルを既定の場所にコピーする。全行がコメントなので Spring はファイルを読むが、
+        // プロパティソースを追加しない。
         Path named = write("etc/application.yml", "server.port: 9090\n");
         Path example = write("config/application.yml",
                 "# spring.datasource.password: change-me\n");
@@ -842,12 +948,15 @@ class ServerEnvironmentTest {
         List<Path> files = ServerEnvironment.files(prepared.environment(), directory);
         assertEquals(List.of(named, empty, example), files);
         // Its row checks its permissions as any other.
+        // このファイルもほかと同様に報告行でパーミッションを検査する。
         Files.setPosixFilePermissions(example, PosixFilePermissions.fromString("rw-r--r--"));
         List<ManagedAgentPreflight.Check> rows =
                 ManagedAgentPreflight.configFileChecks(files, null);
         assertEquals(ManagedAgentPreflight.Status.WARN, rows.get(2).status(), rows.toString());
         assertEquals("chmod 600 " + example, rows.get(2).fix());
         // A variant of the active profile, or of the default one when none is.
+        // 有効なプロファイルの別ファイルを対象にする。有効なプロファイルがなければ既定プロファイルのもの
+        // を使う。
         Path fallback = write("config/application-default.yml", "");
         assertEquals(List.of(named, empty, example, fallback),
                 ServerEnvironment.files(prepared.environment(), directory));
@@ -858,6 +967,7 @@ class ServerEnvironmentTest {
                 directory.resolve("etc/application-edge.yml")),
                 ServerEnvironment.files(prepared.environment(), directory));
         // spring.config.location replaces the defaults.
+        // spring.config.location は既定の場所を置き換える。
         prepared = prepare(environment(Map.of("SPRING_CONFIG_LOCATION", "file:" + named)),
                 new ArrayList<>());
         assertEquals(List.of(named), ServerEnvironment.files(prepared.environment(), directory));
@@ -865,6 +975,8 @@ class ServerEnvironmentTest {
 
     // The files, each once, in no order: those of locations that hold no
     // setting have no precedence to keep.
+    // ファイルを順不同でそれぞれ1回列挙する。設定を含まない指定場所のファイル間には維持すべき優先順位
+    // がない。
     private static void assertSameFiles(Set<Path> expected, List<Path> files) {
         assertEquals(expected, Set.copyOf(files), files.toString());
         assertEquals(expected.size(), files.size(), files.toString());
@@ -875,6 +987,9 @@ class ServerEnvironmentTest {
         // Each holds no setting, so only where Spring looked finds it: a
         // scheme in another case, a resource: prefix, and a name with a
         // colon, which Spring reads as a file in the working directory.
+        // いずれも設定を含まないため、Spring が検索した場所からだけ見つけられる。スキームの大小文字が
+        // 異なるもの、resource: 接頭辞を持つもの、名前にコロンを含み Spring が作業ディレクトリのファイル
+        // として読むものを確認する。
         Path upper = write("upper/application.yml", "# spring.datasource.password: x\n");
         Path resource = write("resource/application.yml", "# server.port: 9090\n");
         Path colon = write("foo:bar.yml", "# server.port: 9090\n");
@@ -886,6 +1001,8 @@ class ServerEnvironmentTest {
                 ServerEnvironment.files(prepared.environment(), directory));
         // A wildcard, which Spring lists rather than looks a file up in,
         // named so or imported beside the file that imports it.
+        // ワイルドカードでは Spring はファイル名を直接検索せず、ディレクトリを一覧する。
+        // 場所として明示する場合と、インポート元のファイルの隣にあるものをインポートする場合を扱う。
         Path listed = write("listed/edge/application.yml", "# server.port: 9090\n");
         Path importer = write("importer/application.yml",
                 "spring.config.import: optional:conf.d/*/\n");
@@ -897,6 +1014,8 @@ class ServerEnvironmentTest {
                 ServerEnvironment.files(prepared.environment(), directory));
         // A file's wildcard: Spring looks for the one name in each directory,
         // and for the variant of each profile, named as for a hinted file.
+        // ファイルのワイルドカードでは、各ディレクトリで指定した1つの名前と、各プロファイルの別ファイル
+        // を探す。名前の付け方は拡張子ヒントを指定したファイルと同様である。
         Path wild = write("fw/b/application.yml", "# server.port: 9090\n");
         Path hinted = write("fn/a/notes.conf", "qwen.preflight.probe=hinted\n");
         Path variant = write("fn/a/notes.conf-edge", "# server.port: 9091\n");
@@ -909,6 +1028,8 @@ class ServerEnvironmentTest {
                 ServerEnvironment.files(prepared.environment(), directory));
         // Spring matches the extension in any case and looks for the
         // loader's own, and reads nothing for an extension no loader takes.
+        // Spring は拡張子の大小文字を区別せずに対応を判定し、ローダー自身の拡張子で検索する。
+        // 対応するローダーがない拡張子では何も読まない。
         Path lower = write("fu/a/application.yml", "# server.port: 9090\n");
         write("fj/a/notes.conf", "# server.port: 9090\n");
         prepared = prepare(named("optional:file:" + directory.resolve("fu") + "/*/application.YML"
@@ -918,9 +1039,12 @@ class ServerEnvironmentTest {
         assertSameFiles(Set.of(lower), ServerEnvironment.files(prepared.environment(), directory));
         // An empty spring.config.location or spring.config.name leaves
         // Spring no file to look for, not its defaults.
+        // spring.config.location または spring.config.name が空なら、既定値を使うのでなく、Spring
+        // が検索するファイル自体がなくなる。
         Path config = write("config/application.yml", "# server.port: 9090\n");
         write("config/edge/application.yml", "# server.port: 9091\n");
         // Spring lists no directory named from "..", as a ConfigMap's ..data.
+        // ConfigMap の ..data など、名前が「..」で始まるディレクトリを Spring は列挙しない。
         write("config/..data/application.yml", "# server.port: 9092\n");
         assertEquals(List.of(config, directory.resolve("config/edge/application.yml")),
                 ServerEnvironment.files(prepare(environment(Map.of()), new ArrayList<>())
@@ -936,6 +1060,8 @@ class ServerEnvironmentTest {
     void leavesAWildcardFileNamedOnlyByAnExtensionToSpring() throws IOException {
         // */properties leaves Spring a location whose last directory is no
         // wildcard, which it refuses, optional or not; the row says so.
+        // ワイルドカードのディレクトリの後に properties と書くと、Spring が見る場所の最後のディレクトリ
+        // がワイルドカードにならず、任意指定の有無によらず拒否する。報告行にもその理由を示す。
         Files.createDirectories(directory.resolve("conf/a"));
         for (String name : List.of("properties", "YML")) {
             List<ManagedAgentPreflight.Check> checks = new ArrayList<>();
@@ -949,6 +1075,8 @@ class ServerEnvironmentTest {
         }
         // Spring cuts the character before the extension, whatever it is, so
         // */xproperties looks for .properties in each directory.
+        // Spring はどの文字でも拡張子の直前の1文字を取り除くため、ワイルドカードのディレクトリの後に
+        // xproperties と書くと、各ディレクトリで .properties を探す。
         Path dotted = write("conf/a/.properties", "qwen.preflight.probe=dotted\n");
         ManagedAgentPreflight.Prepared cut = prepare(environment(Map.of()), new ArrayList<>(),
                 "--spring.config.location=optional:file:" + directory.resolve("conf")
@@ -958,6 +1086,8 @@ class ServerEnvironmentTest {
         assertEquals(List.of(dotted), cut.files());
         Files.delete(dotted);
         // */[.yml] names no file, though a profile's variant, -edge, is one.
+        // ワイルドカードのディレクトリの後に [.yml] だけを書いてもファイルを指定しないが、プロファイル別
+        // の -edge はファイル名になる。
         Path variant = write("conf/a/-edge", "qwen.preflight.probe: dash\n");
         ManagedAgentPreflight.Prepared prepared = prepare(environment(Map.of()),
                 new ArrayList<>(), "--spring.config.location=optional:file:"
@@ -974,6 +1104,9 @@ class ServerEnvironmentTest {
         // The loader is the one a location names, which a hint may name
         // against the file's own extension; the .properties one reads a name
         // that ends in .xml as XML, whatever the hint.
+        // ローダーは場所で指定したものを使う。ヒントによってファイル自身と異なる拡張子のローダーも指定
+        // できる。ただし .properties のローダーは、ヒントにかかわらず名前が .xml で終わるファイルを XML
+        // として読む。
         Path yml = write("etc/a.yml", "qwen.preflight.a=properties\n");
         Path conf = write("etc/b.conf", "qwen.preflight.b: yaml\n");
         Path xml = write("etc/c.xml", "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
@@ -999,6 +1132,8 @@ class ServerEnvironmentTest {
                 wild, Set.of(ServerEnvironment.Format.PROPERTIES)), prepared.configurations());
         // So a password YAML would not see is one; and in its own file
         // beside a wildcard.
+        // そのため YAML なら認識しないパスワードも検出対象になる。ワイルドカードの隣にその値専用の
+        // ファイルが置かれている場合も確認する。
         Path password = write("etc/app.yml", "spring.datasource.password=s3cret\n");
         Path listed = write("wild/b/app.yml", "spring.datasource.password=s3cret\n");
         for (Path file : List.of(password, listed)) {
@@ -1016,6 +1151,8 @@ class ServerEnvironmentTest {
         }
         // Spring reads a relative import in a file a wildcard found beside
         // the wildcard, so in every directory of it, as the hint says.
+        // ワイルドカードで見つけたファイル内の相対インポートは、Spring がそのワイルドカードの隣から
+        // 読む。つまり、ヒントの指定どおり各対象ディレクトリで検索する。
         Path importer = write("found/sub/application.yml",
                 "spring.config.import: extra.yml[.properties]\n");
         Path extra = write("found/sub/extra.yml", "spring.datasource.password=s3cret\n");
@@ -1036,6 +1173,8 @@ class ServerEnvironmentTest {
         }
         // The same where another location looks the importing file up, which
         // Spring read through the wildcard first, as it reads the last first.
+        // 別の指定場所でもインポート元のファイルが見つかる場合も同じ。Spring は最後の場所から読むため、
+        // このファイルを最初に読んだのはワイルドカード経由である。
         Path overlap = write("both/a/application.yml",
                 "spring.config.import: extra.yml[.properties]\n");
         Path near = write("both/a/extra.yml", "spring.datasource.password=s3cret\n");
@@ -1054,6 +1193,8 @@ class ServerEnvironmentTest {
                 .orElseThrow().fix());
         // A hint that names a loader the file is not written for leaves what
         // Spring does not bind in the file; it is judged as its name says too.
+        // 実際の形式と異なるローダーをヒントで指定すると、Spring が設定に結び付けない内容がファイルに
+        // 残る。ファイル自身の名前が示す形式としても検査する。
         Path misnamed = write("n/app.properties", "spring.datasource.password=s3cret\n");
         Path flow = write("n/app.conf", "spring: {datasource: {password: s3cret}}\n");
         for (Path file : List.of(misnamed, flow)) {
@@ -1070,6 +1211,8 @@ class ServerEnvironmentTest {
         }
         // Comments too, and a YAML key with white space in it, which is no
         // prose outside a comment.
+        // コメントの内容も対象とする。空白を含む YAML キーも、コメント外に書かれた単なる説明文とは扱わ
+        // ない。
         Path inline = write("n2/app.yml", "server:\n  port: 8080 # spring.datasource.password: x\n");
         Path bang = write("n2/app.properties", "! spring.datasource.password=s3cret\n");
         Path spaced = write("n2/b.yml", "db password: s3cret\n");
@@ -1105,6 +1248,8 @@ class ServerEnvironmentTest {
         // Spring reads the last location first, here the wildcard, and does
         // not read again a file it then looks up by name: the format is still
         // the one it read it in.
+        // Spring は最後の場所から読む。ここではワイルドカード経由で最初に読み、その後に同じファイルを
+        // 名前で検索しても読み直さない。適用する形式は最初に読み込んだもののままである。
         Path twice = write("twice/a/app.yml", "spring.datasource.password=s3cret\n");
         Files.setPosixFilePermissions(twice, PosixFilePermissions.fromString("rw-r--r--"));
         prepared = prepare(named("file:" + twice + "[.properties],optional:file:"
@@ -1120,6 +1265,8 @@ class ServerEnvironmentTest {
         // .properties reads white space as a separator, so this is the
         // password key; a value a backslash continues holds the second line,
         // which is then no comment, unless the backslash is escaped.
+        // .properties では空白も区切り文字なので、このキーはパスワードを表す。行末のバックスラッシュが
+        // エスケープされていなければ次の行も値に含まれ、コメントにはならない。
         Path spaced = write("config/application.properties",
                 "# spring.datasource.password hunter2\n");
         Path continued = write("conf/continued.properties",
@@ -1128,6 +1275,7 @@ class ServerEnvironmentTest {
                 "motd=a\\\\\n# spring.datasource.password hunter2\n");
         // However many markers start it, after any indent; and a value is
         // read with its escapes.
+        // 字下げの後にいくつマーカーがあっても同じである。値についてはエスケープを解釈して読む。
         Path marked = write("conf/marked.properties", "#!spring.datasource.password hunter2\n");
         Path indented = write("conf/indented.properties",
                 " \t\f# spring.datasource.password hunter2\n");
@@ -1137,14 +1285,19 @@ class ServerEnvironmentTest {
         // YAML cannot read is still read as a line of .properties would be,
         // as is a .properties line in YAML; prose that does not start with a
         // secret's name is none.
+        // YAML のコメントはマーカーがいくつ続いてもコメントである。YAML として読めないものも
+        // .properties の1行としての読み方を確認し、YAML 内の .properties 形式の行も同様に扱う。
+        // 秘密値の設定名で始まらない散文は該当しない。
         Path doubled = write("conf/doubled.yml", "## spring.datasource.password: x\n");
         Path unreadable = write("conf/unreadable.yml", "# spring.datasource.password: a: b\n");
         Path pasted = write("conf/pasted.yml", "# spring.datasource.password=hunter2\n");
         Path prose = write("conf/prose.yml", "# Set the password in the environment.\n");
         // A list item YAML reads; a # with no white space before it is none.
+        // YAML が読むリスト項目を確認する。前に空白がない # はコメントを開始しない。
         Path item = write("conf/item.yml", "# - password: x\n");
         Path fragment = write("conf/fragment.yml", "motd: x#spring.datasource.password: s3cret\n");
         // A value holds one in a comment too, wherever a line would split it.
+        // コメント内にある値に秘密情報が含まれる場合も、行を分割する位置によらず検出する。
         Path url = write("conf/url.yml", "# contact jdbc:mysql://app:s3cret@db/qwen\n");
         Path bare = write("conf/bare.properties", "#//app:s3cret@db/qwen\n");
         Path xml = write("conf/prose.xml", "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
@@ -1152,6 +1305,7 @@ class ServerEnvironmentTest {
                 + "<properties><!-- old: <entry key=\"spring.datasource.password\">x</entry>"
                 + " --></properties>\n");
         // XML in UTF-16, which its parser reads by the byte order mark.
+        // UTF-16 の XML。パーサーはバイトオーダーマークでエンコーディングを判定する。
         Path wide = directory.resolve("conf/wide.xml");
         Files.write(wide, ("<?xml version=\"1.0\" encoding=\"UTF-16\"?>\n"
                 + "<!DOCTYPE properties SYSTEM \"http://java.sun.com/dtd/properties.dtd\">\n"
@@ -1181,6 +1335,7 @@ class ServerEnvironmentTest {
                 Map.entry(xml, ManagedAgentPreflight.Status.WARN),
                 Map.entry(wide, ManagedAgentPreflight.Status.WARN)), verdicts);
         // Spring reads the first at its default location.
+        // Spring は最初のファイルを既定の場所から読む。
         ManagedAgentPreflight.Prepared prepared = prepare(named("optional:file:"
                 + spaced.getParent() + "/"), new ArrayList<>());
         List<ManagedAgentPreflight.Check> rows = rows(prepared);
@@ -1188,6 +1343,8 @@ class ServerEnvironmentTest {
         assertEquals("chmod 600 " + spaced, rows.get(0).fix(), rows.toString());
         // A file that is a config tree's value file too is judged by its
         // value as well: here a URL with a password, in a YAML comment.
+        // 設定ツリーの値ファイルでもあるファイルは値自体でも判定する。ここでは YAML コメント内に
+        // パスワード付き URL がある。
         Path both = write("both/application.yml", "# contact jdbc:mysql://app:s3cret@db/qwen\n");
         Files.setPosixFilePermissions(both, PosixFilePermissions.fromString("rw-r--r--"));
         prepared = prepare(named("optional:file:" + both), new ArrayList<>(),
@@ -1207,6 +1364,9 @@ class ServerEnvironmentTest {
         // A backslash alone where a key would start joins the next line on,
         // so Spring reads that line afresh, here as a comment; and a comment
         // that ends in one may take the next line in, which is judged too.
+        // キーの先頭位置にバックスラッシュだけがあると次の行をつなげ、Spring はその行を先頭から
+        // 読み直す。ここではコメントになる。コメントの末尾のバックスラッシュが次の行を取り込むことも
+        // あり、その行も検査する。
         expected.put(write("p/alone.properties", "\\\n# spring.datasource.password=hunter2\n"),
                 ManagedAgentPreflight.Status.WARN);
         expected.put(write("p/indented.properties", "   \\\n# spring.datasource.password=x\n"),
@@ -1214,6 +1374,7 @@ class ServerEnvironmentTest {
         expected.put(write("p/swallowed.properties", "#x\\\nspring.datasource.password=x\n"),
                 ManagedAgentPreflight.Status.WARN);
         // Spring reads an escaped marker as a marker too.
+        // Spring はエスケープされたマーカーもマーカーとして読む。
         expected.put(write("p/escaped.properties", "\\# spring.datasource.password=hunter2\n"),
                 ManagedAgentPreflight.Status.WARN);
         expected.put(write("p/bang.properties", "\\!spring.datasource.password hunter2\n"),
@@ -1226,6 +1387,9 @@ class ServerEnvironmentTest {
         // holds; a key with nothing to bind, as {}, names nothing, and
         // neither does one that is no string. A set's members and pairs'
         // keys, which Spring binds as values, are judged as keys too.
+        // Spring がコレクションを割り当てるキーは、そのコレクションの内容を指す。空のマップ {}
+        // など結び付ける対象がなければ何も指さず、文字列でないキーも同様である。Spring が値として扱う
+        // 集合の要素とペアのキーも、キーとして検査する。
         expected.put(write("k/complex.yml", "? [password]\n: hunter2\n"),
                 ManagedAgentPreflight.Status.WARN);
         expected.put(write("k/nested.yml", "spring:\n  datasource:\n    ? [password]\n    : x\n"),
@@ -1245,6 +1409,8 @@ class ServerEnvironmentTest {
                 ManagedAgentPreflight.Status.PASS);
         // A merged set's members are keys, and so are the keys of a merge
         // through sets or pairs; pairs bind; a merge of nothing binds nothing.
+        // マージした集合の要素もキーで、集合やペアを経由してマージしたキーも同様である。
+        // ペアは値に結び付き、空のマージは何も結び付けない。
         expected.put(write("k/mergeset.yml", "<<: !!set {password}\n"),
                 ManagedAgentPreflight.Status.WARN);
         expected.put(write("k/mergealias.yml", "s: &s !!set {spring.datasource.password}\n"
@@ -1264,6 +1430,7 @@ class ServerEnvironmentTest {
         expected.put(write("k/mergenested.yml", "s: &s {<<: !!set {password}}\nother:\n  <<: *s\n"),
                 ManagedAgentPreflight.Status.WARN);
         // A map that is also a pair is a map where it is one.
+        // ペアとしても使われるマップは、マップとして現れる箇所ではマップとして扱う。
         expected.put(write("k/pairalias.yml", "spring:\n  datasource: &m\n    password: hunter2\n"
                 + "z: !!pairs [*m]\n"), ManagedAgentPreflight.Status.WARN);
         expected.put(write("k/setmerge.yml", "x: !!set {<<: !!set {password}}\n"),
@@ -1271,17 +1438,22 @@ class ServerEnvironmentTest {
         expected.put(write("k/mergelist.yml", "a: &a {x: 1}\nb: &b !!set {password}\n"
                 + "c:\n  <<: [*a, *b]\n"), ManagedAgentPreflight.Status.WARN);
         // A file Spring reads with many aliases, as it lifts SnakeYAML's limit.
+        // Spring は SnakeYAML の上限を引き上げるため、多数のエイリアスを含むファイルも読み取る。
         expected.put(write("a/aliases.yml", "base: &b [x]\n" + IntStream.rangeClosed(1, 60)
                 .mapToObj(each -> "k" + each + ": *b\n").collect(Collectors.joining())
                 + "spring.datasource.password: s3cret\n"), ManagedAgentPreflight.Status.WARN);
         // A key with no value holds no secret.
+        // 値のないキーに秘密情報は含まれない。
         expected.put(write("p/bare.properties", "# spring.datasource.password\n"),
                 ManagedAgentPreflight.Status.PASS);
         // A value is read with its escapes whatever its key.
+        // キーの種類によらず、値はエスケープを解釈して読み取る。
         expected.put(write("p/url.properties", "# url jdbc:mysql://db/q?pass\\u0077ord=x\n"),
                 ManagedAgentPreflight.Status.WARN);
         // A key and value written as both formats write one, quoted or after
         // a list marker; and a mark or white space an editor put first.
+        // キーと値がどちらの形式にも共通する書き方の場合を確認する。引用符の中、リストマーカーの後、
+        // エディターが先頭に印や空白を付けた場合も扱う。
         expected.put(write("p/quoted.yml", "# \"spring.datasource.password\":s3cret\n"),
                 ManagedAgentPreflight.Status.WARN);
         expected.put(write("p/argument.yml", "# - --spring.datasource.password=s3cret\n"),
@@ -1299,6 +1471,7 @@ class ServerEnvironmentTest {
                 .getBytes(StandardCharsets.UTF_16));
         expected.put(wide, ManagedAgentPreflight.Status.WARN);
         // XML comments that are no document of their own, entry by entry.
+        // 単独では文書にならない XML コメントをエントリごとに扱う。
         String head = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE properties SYSTEM"
                 + " \"http://java.sun.com/dtd/properties.dtd\">\n<properties>\n";
         String entry = "<entry key=\"spring.datasource.password\">s3cret";
@@ -1312,9 +1485,11 @@ class ServerEnvironmentTest {
                     ManagedAgentPreflight.Status.WARN);
         }
         // And as a document of its own, which reads a character reference.
+        // 単独の文書になる場合も確認する。この場合は文字参照が解釈される。
         expected.put(write("x/reference.xml", head + "<!-- <entry key=\"spring.datasource.pass"
                 + "&#119;ord\">x</entry> -->\n</properties>\n"), ManagedAgentPreflight.Status.WARN);
         // Prose is no setting, though it names one before a colon.
+        // コロンの前に設定名が現れていても、説明文は設定ではない。
         expected.put(write("q/database.yml",
                 "# Database password: set SPRING_DATASOURCE_PASSWORD in the unit environment\n"),
                 ManagedAgentPreflight.Status.PASS);
@@ -1324,6 +1499,8 @@ class ServerEnvironmentTest {
                 ManagedAgentPreflight.Status.PASS);
         // In .properties, a key white space ends is a setting's only where it
         // has a dot, as a property's name has, and prose's first word none.
+        // .properties では空白で終わるキーが実際の設定になるのは、プロパティ名のようにドットを含む場合で
+        // ある。説明文の最初の単語にはドットがない。
         for (String prose : List.of("# Password rotation happens yearly",
                 "# Key ring for the credential keys, see the configuration reference",
                 "# Secret values live in Vault", "# Token refresh is automatic",
@@ -1350,6 +1527,8 @@ class ServerEnvironmentTest {
         // Spring prepares these, but the check cannot resolve the import's
         // placeholder, or make a path of it; it says so and the other rows
         // still print.
+        // Spring の環境準備は成功するが、検査側でインポートのプレースホルダーを解決できないかパスにでき
+        // ない場合がある。報告行でその旨を示し、ほかの行も引き続き出力する。
         Path b = write("u/b.properties", "p=${q}\nq=${p}\n");
         Path a = write("u/a.properties", "spring.config.import=optional:file:${p}\n");
         Path nul = write("u/nul.properties", "spring.config.import=optional:file:"
@@ -1357,6 +1536,8 @@ class ServerEnvironmentTest {
         Files.createDirectories(directory.resolve("u/d"));
         // So do those a wildcard found, in either format its hint may name,
         // and those a loader read that hold no setting.
+        // ワイルドカードで見つかったものは、ヒントがどちらの形式を指定していても同様に扱う。
+        // ローダーが読んだが設定がないファイルも含む。
         Path found = write("u/w/x/app.yml", "spring.datasource.password=s3cret\n");
         Path endless = write("u/r/x/app.yml", "motd: &y [*y]\n");
         Path quiet = write("u/c.yml", "# spring.datasource.password: s3cret\n");
@@ -1378,6 +1559,8 @@ class ServerEnvironmentTest {
         assertEquals(ManagedAgentPreflight.Status.WARN, statuses.get(quiet.toString()));
         // The files the property sources name keep their rows, as one the
         // service account cannot read would fail.
+        // プロパティソースが示すファイルの行は残す。サービスアカウントから読めないものがあれば失敗となる
+        // ためである。
         Map<String, List<Path>> named = Map.of("file:" + b + ",file:" + a, List.of(a, b),
                 "file:" + nul, List.of(nul));
         for (Map.Entry<String, List<Path>> location : named.entrySet()) {
@@ -1402,6 +1585,10 @@ class ServerEnvironmentTest {
         // listing as keys, so an entry of / called spring.config.import is an
         // import key in a file with no directory. A test cannot write to /,
         // so the source Spring would add is in place before it prepares.
+        // file:/[.properties] と指定すると、Spring は / をプロパティファイル、その一覧をキーとして読む。
+        // / に spring.config.import という項目があるなら、親ディレクトリのないファイルのインポートキーに
+        // なる。テストでは / に書き込めないため、Spring が追加するはずのソースを環境の準備前に設定して
+        // おく。
         String name = "Config resource 'file [/]' via location 'file:/[.properties]'";
         ConfigurableEnvironment environment = environment(Map.of());
         environment.getPropertySources().addLast(new OriginTrackedMapPropertySource(name,
@@ -1446,6 +1633,8 @@ class ServerEnvironmentTest {
         }
         // Many secret keys over values that hold one large map binding
         // nothing: the same value, and others that hold it.
+        // 多くの秘密設定キーの値が、何にも結び付かない1つの大きなマップを持つ場合。同じ値を共有するもの
+        // と、その値を中に含む別の値を扱う。
         StringBuilder empties = new StringBuilder("{a0: {}");
         for (int each = 1; each < 20_000; each++) {
             empties.append(", a").append(each).append(": {}");
@@ -1466,6 +1655,7 @@ class ServerEnvironmentTest {
             merging.append(", m").append(each).append(": {<<: *b}");
         }
         // Many pairs, merges or keys sharing one map, list or key.
+        // 多くのペア、マージ、キーが1つのマップ、リスト、またはキーを共有する場合。
         StringBuilder wide = new StringBuilder("# {m: &m {k0: 1");
         StringBuilder list = new StringBuilder("# {s: &s [{k0: 1}");
         StringBuilder key = new StringBuilder("# {k: &k [password, x0");
@@ -1497,6 +1687,8 @@ class ServerEnvironmentTest {
                 write("c/long.yml", "motd: x" + " #a".repeat(40_000) + "\n"),
                 write("c/colons.yml", "# //" + "h:1,".repeat(40_000) + "\n"));
         // Nor does a file a hint names .properties for, read as its name says.
+        // 拡張子ヒントで .properties を指定したファイルを、実際のファイル名が示す形式として読む場合も
+        // 同様である。
         Path hinted = write("c/hinted.yml", laughs.substring(2) + "\n");
         assertTimeoutPreemptively(Duration.ofSeconds(10), () -> {
             for (Path file : files) {
@@ -1515,12 +1707,14 @@ class ServerEnvironmentTest {
     @Test
     void listsEachFileOfAConfigTree() throws IOException {
         // A mounted Secret presents one file for each property.
+        // マウントした Secret はプロパティごとに1つのファイルを提供する。
         Path password = write("secrets/spring.datasource.password", "hunter2");
         Path port = write("secrets/server.port", "9090");
         Files.setPosixFilePermissions(password, PosixFilePermissions.fromString("rw-r--r--"));
         Files.setPosixFilePermissions(port, PosixFilePermissions.fromString("rw-r--r--"));
         // The broker's token, a key of a map in a directory of its own, and
         // the ID of the active key, which is no secret.
+        // Broker のトークン、専用ディレクトリ内のマップのキー、および秘密ではない現行キーの ID を扱う。
         Path token = write("secrets/qwen.managed-agent.runtime-broker.token", "s3cr3t-token");
         Path old = write("secrets/qwen.managed-agent.runtime-broker.previous-credential-keys/old-v1",
                 "a2V5");
@@ -1538,6 +1732,7 @@ class ServerEnvironmentTest {
         assertEquals("qwen.managed-agent.runtime-broker.previous-credential-keys.old-v1",
                 prepared.values().get(old));
         // A value file holds a value alone; its property says whether that is a secret.
+        // 値ファイルに入るのは値だけなので、その値が秘密情報かはプロパティが示す。
         Map<Path, String> rows = new HashMap<>();
         for (ManagedAgentPreflight.Check row : rows(prepared)) {
             rows.put(Path.of(row.detail().split(" ")[0]),
@@ -1550,6 +1745,7 @@ class ServerEnvironmentTest {
                 port, "PASS",
                 id, "PASS"), rows);
         // A file that names its properties is judged by what it holds.
+        // プロパティ名を本文で宣言するファイルは、内容に基づいて判定する。
         assertEquals(ManagedAgentPreflight.Status.PASS,
                 ManagedAgentPreflight.configFileCheck(password, null).status());
     }
@@ -1569,6 +1765,7 @@ class ServerEnvironmentTest {
                 "SPRING_DATASOURCE_PASSWORD", "server.ssl.key-store-password",
                 "example.secret",
                 // Spellings Spring binds to the same property.
+                // Spring が同じプロパティに結び付ける複数の表記。
                 "qwen.managed-agent.runtime-broker.credentialKey",
                 "qwen.managed-agent.runtime-broker.credentialkey",
                 "qwen.managed-agent.runtime-broker.credential_key",
@@ -1577,6 +1774,7 @@ class ServerEnvironmentTest {
             assertTrue(ManagedAgentPreflight.secretProperty(secret), secret);
         }
         // Paths to files that hold a secret, and IDs, hold none.
+        // 秘密情報を格納するファイルへのパスと識別用の ID は、それ自体に秘密情報を含まない。
         for (String plain : List.of("server.port",
                 "qwen.managed-agent.runtime-broker.credential-key-id",
                 "qwen.managed-agent.harness.pool.key-store-password-file",
@@ -1593,6 +1791,8 @@ class ServerEnvironmentTest {
     void judgesAFileByTheKeysItDeclares() throws IOException {
         // The same rule as a config tree value file's name: a token the
         // three text markers do not spell is a secret all the same.
+        // 設定ツリーの値ファイル名と同じ規則を使う。3つのテキストマーカーにそのまま現れない表記でも、
+        // トークンは秘密情報である。
         Path yaml = write("conf/application.yml", "qwen.managed-agent.harness.token: abc123\n");
         Path properties = write("conf/broker.properties",
                 "qwen.managed-agent.runtime-broker.staticToken=abc123\n");
@@ -1601,6 +1801,7 @@ class ServerEnvironmentTest {
                 + "<properties><entry key=\"qwen.managed-agent.runtime-broker.token\">x</entry>"
                 + "</properties>\n");
         // A path to a file that holds a secret is none.
+        // 秘密情報を格納するファイルへのパス自体は秘密情報ではない。
         Path path = write("conf/pool.yml",
                 "qwen.managed-agent.harness.pool.key-store-file: /var/run/keystore.p12\n");
         for (Path file : List.of(yaml, properties, xml, path)) {
@@ -1615,6 +1816,8 @@ class ServerEnvironmentTest {
                 ManagedAgentPreflight.configFileCheck(path, null).status());
         // An ID named like a key holds no secret; a commented-out key still
         // asks for the chmod before the operator fills it in.
+        // キーに似た名前の ID 自体は秘密情報を含まない。コメントアウトしたキーについては、運用者が値を
+        // 入力する前に chmod が必要であることを引き続き案内する。
         Path id = write("conf/id.yml",
                 "qwen.managed-agent.runtime-broker.credential-key-id: reference-v2\n");
         Path commented = write("conf/commented.yml",
@@ -1628,6 +1831,9 @@ class ServerEnvironmentTest {
         // One rule for every key, live or commented out, however spelled:
         // Spring binds credential-key_id to credential-key-id, and the path
         // to a file that holds a password is none.
+        // 有効なキーにもコメントアウトしたキーにも、表記によらず同じ規則を適用する。Spring は
+        // credential-key_id を credential-key-id に結び付ける。パスワードを格納するファイルのパス自体は
+        // 秘密情報ではない。
         Path spelled = write("conf/spelled.yml",
                 "qwen.managed-agent.runtime-broker.credential-key_id: reference-v2\n");
         Path keyStore = write("conf/key-store.yml", "qwen.managed-agent.harness.pool:\n"
@@ -1638,6 +1844,8 @@ class ServerEnvironmentTest {
         // A value holds one, as a JDBC URL's parameter or a URL's user
         // information does; so does a document no profile activates, and
         // an XML comment.
+        // JDBC URL のパラメーターや URL のユーザー情報など、値そのものに秘密情報が含まれることがある。
+        // どのプロファイルでも有効にならない文書や XML コメントも同様である。
         Path jdbc = write("conf/jdbc.yml",
                 "spring.datasource.url: jdbc:mysql://db/qwen?user=qwen&password=s3cret\n");
         Path userInfo = write("conf/user-info.properties",
@@ -1653,6 +1861,7 @@ class ServerEnvironmentTest {
                 + "</properties>\n");
         // A YAML comment after a value is a comment too; in .properties the
         // rest of the line is the value.
+        // YAML では値の後のコメントもコメントである。 .properties ではその行の残りは値に含まれる。
         Path inline = write("conf/inline.yml",
                 "server:\n  port: 8080 # spring.datasource.password: s3cret\n");
         Path inlineProperties = write("conf/inline.properties",
@@ -1683,6 +1892,8 @@ class ServerEnvironmentTest {
         // A placeholder with no value and no default, in a file the server
         // reads: Spring would not start, the rows that read it fail, and the
         // others still run.
+        // サーバーが読むファイルに、値も既定値もないプレースホルダーがある場合、Spring は起動できない。
+        // それを読む行は失敗し、ほかの行は引き続き実行する。
         Path file = write("etc/application.yml", "server.port: ${QMA_PREFLIGHT_UNSET}\n"
                 + "server.address: ${QMA_PREFLIGHT_UNSET}\n"
                 + "spring.datasource.url: ${QMA_PREFLIGHT_UNSET}\n");
@@ -1705,6 +1916,8 @@ class ServerEnvironmentTest {
     void judgesAFileAConfigTreeAlsoReadsByBoth() throws IOException {
         // A config tree imported over a configuration file's directory reads
         // that file as a value too, of a property named application.yml.
+        // 設定ファイルがあるディレクトリを設定ツリーとしてインポートすると、その設定ファイルも
+        // application.yml というプロパティの値として読む。
         Path both = write("config/application.yml", "spring.datasource.password: s3cret\n");
         Files.setPosixFilePermissions(both, PosixFilePermissions.fromString("rw-r--r--"));
         ManagedAgentPreflight.Prepared prepared = prepare(named("optional:file:" + both),
@@ -1718,6 +1931,7 @@ class ServerEnvironmentTest {
         assertEquals(ManagedAgentPreflight.Status.WARN, rows.get(0).status(), rows.toString());
         assertEquals("chmod 600 " + both, rows.get(0).fix());
         // A value file is judged by its value as well as by its property.
+        // 値ファイルはプロパティ名に加えて、値の内容でも判定する。
         Path url = write("tree/spring.datasource.url", "jdbc:mysql://db/qwen?password=s3cret");
         Path port = write("tree/server.port", "9090");
         for (Path file : List.of(url, port)) {
@@ -1729,6 +1943,7 @@ class ServerEnvironmentTest {
         assertEquals(ManagedAgentPreflight.Status.PASS, ManagedAgentPreflight.configFileCheck(
                 port, null, ManagedAgentPreflight.runner(), "server.port", Set.of()).status());
         // In UTF-16 too, after its byte order mark.
+        // UTF-16 のバイトオーダーマークに続く値でも同様である。
         Path wide = directory.resolve("tree/spring.datasource.jdbc-url");
         Files.write(wide, "jdbc:mysql://app:s3cret@db/qwen".getBytes(StandardCharsets.UTF_16));
         Files.setPosixFilePermissions(wide, PosixFilePermissions.fromString("rw-r--r--"));
@@ -1736,6 +1951,7 @@ class ServerEnvironmentTest {
                 wide, null, ManagedAgentPreflight.runner(), "spring.datasource.jdbc-url", Set.of())
                 .status());
         // A file whose extension Spring is told, as file:app.conf[.properties].
+        // file:app.conf[.properties] のように、Spring に拡張子を別途指定したファイル。
         Path hinted = write("etc/app.conf", "spring.datasource.password=s3cret\n");
         Files.setPosixFilePermissions(hinted, PosixFilePermissions.fromString("rw-r--r--"));
         prepared = prepare(named("file:" + hinted + "[.properties]"), new ArrayList<>());
@@ -1745,6 +1961,8 @@ class ServerEnvironmentTest {
         // Spring reads one whose lines are all comments too, though it
         // declares no key, and the variant of a profile beside it, which
         // Spring names after the hinted file as written.
+        // 全行がコメントでキーを宣言しないファイルも Spring は読む。その隣のプロファイル別ファイルも
+        // 読み、ヒント付きで指定されたファイル名をもとに名前を決める。
         Path template = write("notes/notes.conf", "# spring.datasource.password=change-me\n");
         Path edge = write("notes/notes.conf-edge", "# spring.datasource.password=change-me\n");
         for (Path file : List.of(template, edge)) {
@@ -1759,6 +1977,8 @@ class ServerEnvironmentTest {
         assertEquals("chmod 600 " + template, rows.get(0).fix());
         // It is a value file too, of a property named app.conf, under a config
         // tree imported over its directory; its keys still tell.
+        // そのディレクトリを設定ツリーとしてインポートすると、このファイルは app.conf というプロパティの
+        // 値にもなる。それでもファイルの中のキーは判定に利用する。
         prepared = prepare(named("file:" + hinted + "[.properties]"), new ArrayList<>(),
                 "--spring.config.import=optional:configtree:" + hinted.getParent() + "/");
         assertEquals("app.conf", prepared.values().get(hinted));
@@ -1769,6 +1989,8 @@ class ServerEnvironmentTest {
         assertEquals("chmod 600 " + hinted, rows.get(0).fix());
         // A value file Spring reads as no configuration file holds its value
         // alone, however its value reads.
+        // Spring が設定ファイルとしては読まない値ファイルが格納するのは、その内容が何に見えるかにか
+        // かわらず値そのものだけである。
         Path label = write("tree/qwen.managed-agent.label", "spring.datasource.password=s3cret");
         Files.setPosixFilePermissions(label, PosixFilePermissions.fromString("rw-r--r--"));
         prepared = prepare(environment(Map.of()), new ArrayList<>(),
@@ -1781,6 +2003,8 @@ class ServerEnvironmentTest {
                         .findFirst().orElseThrow().status(), rows.toString());
         // Nor does a configuration file's name make it one, outside the
         // locations Spring reads configuration files at.
+        // Spring が設定ファイルを読む場所の外では、設定ファイルらしい名前だけで設定ファイルになることも
+        // ない。
         Path notes = write("tree/application.yml", "spring.datasource.password: s3cret\n");
         Files.setPosixFilePermissions(notes, PosixFilePermissions.fromString("rw-r--r--"));
         prepared = prepare(environment(Map.of()), new ArrayList<>(),
@@ -1795,11 +2019,13 @@ class ServerEnvironmentTest {
     @Test
     void readsTheImportsTheArgumentsTheEnvironmentAndTheSystemPropertiesName() throws IOException {
         // A top-level import, as SPRING_CONFIG_IMPORT gives it.
+        // SPRING_CONFIG_IMPORT から渡すような最上位のインポート。
         Path top = write("top/top.yml", "# only a comment\n");
         ManagedAgentPreflight.Prepared prepared = prepare(environment(Map.of(
                 "SPRING_CONFIG_IMPORT", "optional:file:" + top)), new ArrayList<>());
         assertEquals(List.of(top), prepared.files());
         // A -D system property, such as JAVA_TOOL_OPTIONS passes.
+        // JAVA_TOOL_OPTIONS などを通じて渡す -D システムプロパティ。
         Path system = write("system/application.yml", "# only a comment\n");
         ConfigurableEnvironment environment = environment(Map.of());
         environment.getPropertySources().replace(
@@ -1810,6 +2036,7 @@ class ServerEnvironmentTest {
         prepared = prepare(environment, new ArrayList<>());
         assertEquals(List.of(system), prepared.files());
         // A placeholder in an import a file declares, which Spring resolves.
+        // ファイルが宣言するインポート内で Spring が解決するプレースホルダー。
         Path near = write("near/near.yml", "# only a comment\n");
         Path declaring = write("decl/application.yml",
                 "spring.config.import: optional:file:${NEAR_DIR}/near.yml\n");
@@ -1824,6 +2051,8 @@ class ServerEnvironmentTest {
     void resolvesAPlaceholderInALocationAsSpringDoes() throws IOException {
         // systemd does not expand ${...} in an environment file; Spring does,
         // from the same sources it reads the locations from.
+        // systemd は環境ファイルの${...} を展開しない。Spring は場所の指定を読み取るのと同じ設定源から値
+        // を取得して展開する。
         Path empty = write("etc/application.yml", "# only a comment\n");
         Map<String, Object> variables = new HashMap<>();
         variables.put("SPRING_CONFIG_ADDITIONAL_LOCATION", "optional:file:${CONF}/");
@@ -1832,6 +2061,7 @@ class ServerEnvironmentTest {
                 new ArrayList<>());
         assertEquals(List.of(empty), prepared.files());
         // A file cannot supply it.
+        // ファイルからその値を供給することはできない。
         Path named = write("conf/application.yml", "CONF: " + empty.getParent() + "\n");
         variables.put("SPRING_CONFIG_ADDITIONAL_LOCATION",
                 "optional:file:" + named.getParent() + "/,optional:file:${CONF}/");
@@ -1843,6 +2073,7 @@ class ServerEnvironmentTest {
     @Test
     void namesEveryVariantThatHoldsTheErrorUnlessAProfileSaysWhich() throws IOException {
         // Two variants with the very same error at the very same place.
+        // 同じ場所でまったく同じエラーになる2つのプロファイル別ファイル。
         Path config = write("conf/application.yml", "server.port: 9090\n");
         Path aaa = write("conf/application-aaa.yml", "server: [\n");
         Path zzz = write("conf/application-zzz.yml", "server: [\n");
@@ -1856,11 +2087,15 @@ class ServerEnvironmentTest {
         assertEquals(zzz + problem, refused(environment(variables)).detail());
         // The profile set in a file, which the environment Spring was given
         // does not hold: Spring looked up its variant alone.
+        // プロファイルはファイル内で設定され、Spring が最初に受け取った環境には含まれない。Spring
+        // が検索したのはそのプロファイルの別ファイルだけである。
         Files.writeString(config, "spring.profiles.active: zzz\n");
         assertEquals(zzz + problem,
                 refused(named("optional:file:" + config.getParent() + "/")).detail());
         // A base file Spring reads for certain is the one, even beside a
         // variant with the same error.
+        // 同じエラーを持つプロファイル別ファイルが隣にあっても、Spring が確実に読むベースファイルがここ
+        // での原因である。
         Files.writeString(config, "server: [\n");
         assertEquals(config + problem,
                 refused(named("optional:file:" + config.getParent() + "/")).detail());
@@ -1869,6 +2104,7 @@ class ServerEnvironmentTest {
     @Test
     void listsAnXmlFileTheServerReads() throws IOException {
         // Spring reads application.xml, whose values carry no origin.
+        // Spring は application.xml を読み、その値には出所情報がない。
         Path xml = write("conf/application.xml", "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
                 + "<!DOCTYPE properties SYSTEM \"http://java.sun.com/dtd/properties.dtd\">\n"
                 + "<properties><entry key=\"spring.datasource.password\">s3cret</entry></properties>\n");
@@ -1884,6 +2120,8 @@ class ServerEnvironmentTest {
     void readsTheLocationsSpringReadsBeforeAnyFile() throws IOException {
         // A file cannot move Spring's locations: it ignores
         // spring.config.location and spring.config.name set there.
+        // ファイル内の spring.config.location と spring.config.name は Spring が無視するため、
+        // ファイル自身が Spring の検索場所を移すことはできない。
         Path conf = write("conf/application.yml", "spring.config.location: file:"
                 + directory.resolve("other") + "/\nspring.config.name: renamed\nserver.port: 1111\n");
         Path fallback = write("conf/application-default.yml", "# only a comment\n");
@@ -1894,11 +2132,14 @@ class ServerEnvironmentTest {
                 + conf.getParent() + "/"), new ArrayList<>());
         assertEquals("1111", prepared.environment().getProperty("server.port"));
         // Base files first, then their profile variants.
+        // ベースファイルを先に読み、その後に各プロファイル別のファイルを読む。
         assertEquals(List.of(conf, example, fallback),
                 ServerEnvironment.files(prepared.environment(), directory));
         // An import a file declares counts, each file's, in either form: a
         // bare relative one beside that file, a file: one in the working
         // directory.
+        // 各ファイルが宣言したインポートはどちらの形式でも含める。接頭辞のない相対指定はそのファイルの隣
+        // を、file: 指定は作業ディレクトリを基準とする。
         Path imports = write("etc/application.yml", "spring.config.import:\n"
                 + "  - optional:beside.yml\n  - optional:file:" + directory.resolve("wd.yml") + "\n");
         Path other = write("etc2/application.yml",
@@ -1907,6 +2148,7 @@ class ServerEnvironmentTest {
         Path near = write("etc2/near.yml", "# only a comment\n");
         Path wd = write("wd.yml", "# only a comment\n");
         // Where Spring itself reads a bare one.
+        // Spring 自身が接頭辞のない指定を読む場所。
         Path probe = write("etc2/probe.yml", "probe.near: beside\n");
         prepared = prepare(named("optional:file:" + imports + ",optional:file:" + other),
                 new ArrayList<>());
@@ -1914,11 +2156,13 @@ class ServerEnvironmentTest {
         assertEquals(Set.of(imports, other, beside, near, wd, probe),
                 Set.copyOf(prepared.files()));
         // Set where Spring reads it, it counts.
+        // Spring が読む場所に設定していれば対象となる。
         prepared = prepare(named("optional:file:" + conf.getParent() + "/"),
                 new ArrayList<>(), "--spring.config.name=renamed");
         assertEquals(List.of(directory.resolve("conf/renamed.yml")),
                 ServerEnvironment.files(prepared.environment(), directory));
         // As a list Spring binds, from the variables that index it.
+        // インデックス付きの変数から Spring が結び付けるリストとして扱う。
         prepared = prepare(environment(Map.of(
                 "SPRING_CONFIG_ADDITIONAL_LOCATION", "optional:file:" + conf.getParent() + "/",
                 "SPRING_CONFIG_NAME_0", "renamed")), new ArrayList<>());
@@ -1929,12 +2173,14 @@ class ServerEnvironmentTest {
     @Test
     void readsALocationWhosePathHoldsAColon() throws IOException {
         // After file:, a colon is part of the path, as Spring reads it.
+        // file: の後のコロンは、Spring の読み方どおりパスの一部になる。
         Path empty = write("conf:b/application.yml", "# only a comment\n");
         ManagedAgentPreflight.Prepared prepared = prepare(named("optional:file:"
                 + empty.getParent() + "/"), new ArrayList<>());
         assertEquals(List.of(empty), prepared.files());
         // Without file:, Spring reads classpath:/ as the class path, not as
         // a directory of that name.
+        // file: がなければ classpath:/ は同名のディレクトリではなくクラスパスとして読まれる。
         write("classpath:/application.yml", "# only a comment\n");
         prepared = prepare(environment(Map.of()), new ArrayList<>(),
                 "--spring.config.additional-location=optional:classpath:/");
@@ -1944,17 +2190,20 @@ class ServerEnvironmentTest {
     @Test
     void checksThePermissionsOfAConfigurationFileInAnyEncoding() throws IOException {
         // Spring reads .properties as ISO-8859-1, where any byte is a character.
+        // Spring は .properties を ISO-8859-1 として読むため、各バイトが文字になる。
         Path properties = directory.resolve("config/application.properties");
         Files.createDirectories(properties.getParent());
         Files.write(properties, ("banner.caf\u00e9=x\nspring.datasource.password=s3cret\n")
                 .getBytes(StandardCharsets.ISO_8859_1));
         // And YAML as UTF-16 after a byte order mark, either way round.
+        // YAML はバイトオーダーマークの後を UTF-16 として読み、どちらのエンディアンにも対応する。
         Path big = directory.resolve("config/application.yml");
         Files.write(big, "spring.datasource.password: s3cret\n".getBytes(StandardCharsets.UTF_16));
         Path little = directory.resolve("config/application.yaml");
         Files.write(little, ("\ufeffspring.datasource.password: s3cret\n")
                 .getBytes(StandardCharsets.UTF_16LE));
         // Or as UTF-8 after one, which it drops, as before a commented-out key.
+        // UTF-8 のバイトオーダーマークも読み飛ばす。コメントアウトしたキーの前にある場合も同様である。
         Path marked = directory.resolve("config/marked.yml");
         Files.write(marked, ("\ufeff# spring.datasource.password: s3cret\n")
                 .getBytes(StandardCharsets.UTF_8));
@@ -1966,6 +2215,7 @@ class ServerEnvironmentTest {
             assertEquals("chmod 600 " + file, check.fix());
         }
         // Spring reads them all.
+        // Spring はこれらすべてを読み取る。
         ManagedAgentPreflight.Prepared prepared = prepare(named("optional:file:"
                 + properties.getParent() + "/"), new ArrayList<>());
         assertEquals(Set.of(properties, big, little), Set.copyOf(prepared.files()));
@@ -1994,6 +2244,7 @@ class ServerEnvironmentTest {
     @Test
     void saysAWrappedCauseOnce() {
         // Spring wraps an I/O error in a message that repeats it.
+        // Spring は I/O エラーを、その内容を繰り返すメッセージで包む。
         ServerEnvironment.Failure failure = ServerEnvironment.failure(
                 new IllegalStateException("java.io.FileNotFoundException: x.yml (Permission denied)",
                         new java.io.FileNotFoundException("x.yml (Permission denied)")),
@@ -2009,6 +2260,7 @@ class ServerEnvironmentTest {
     @Test
     void warnsWhenTheServerReadsNoFile() {
         // An optional location that does not exist is no file the server reads.
+        // 存在しない任意の場所は、サーバーが実際に読むファイルには含めない。
         List<ManagedAgentPreflight.Check> checks = new ArrayList<>();
         ManagedAgentPreflight.Prepared prepared = prepare(named("optional:file:"
                 + directory.resolve("missing.yml")), checks);
@@ -2027,9 +2279,13 @@ class ServerEnvironmentTest {
     void theRowsCheckTheSettingsFromAFileBesideTheNamedOne() throws IOException {
         // The issue's case: server.port only in the file the named one does
         // not mention. The server-port row checks the port the server binds.
+        // 問題で報告されたケース。server.port があるのは明示したファイルから参照されない別のファイルだけ
+        // である。server-port 行はサーバーが実際にバインドするポートを検査する。
         int free = freePort();
         // The named file holds no setting, as a copy of the example with
         // every line commented out does, and is listed all the same.
+        // 明示したファイルは、配布例のすべての行をコメントアウトしたコピーのように設定を1つも持たなくて
+        // も列挙する。
         Path named = write("etc/application.yml", "# server.port: 8080\n");
         Path beside = write("dist/config/application.yml",
                 "server.port: " + free + "\n");
@@ -2047,6 +2303,7 @@ class ServerEnvironmentTest {
         assertEquals(Set.of("PASS " + named, "PASS " + beside), Set.copyOf(config));
 
         // With a service account, each row checks access as it.
+        // サービスアカウントを指定した場合、各行はそのアカウントの権限でアクセスを検査する。
         assumeTrue(nobodyExists(), "no account named nobody");
         Map<String, Object> variables = new HashMap<>();
         variables.put("SPRING_CONFIG_ADDITIONAL_LOCATION",
@@ -2065,6 +2322,8 @@ class ServerEnvironmentTest {
     void readsTheFilesAtTheDefaultLocationsOfTheDirectoryItRunsIn() throws Exception {
         // The server's own entry point, in a JVM whose working directory is
         // the distribution's root, as the unit runs it: nothing names a file.
+        // サービスユニットでの起動と同じく、配布物のルートを作業ディレクトリとする JVM でサーバー自身の
+        // 入口を呼ぶ。ファイルは明示しない。
         int free = freePort();
         Path config = write("config/application.yml", "server.port: " + free + "\n");
         Path example = write("application.yml", "# server.port: 8080\n");
@@ -2080,6 +2339,8 @@ class ServerEnvironmentTest {
                     .redirectOutput(output.toFile());
             // Only what starts a JVM: any other variable, such as SERVER_PORT,
             // could reach the configuration.
+            // JVM の起動に必要なものだけを渡す。SERVER_PORT など別の環境変数を渡すと設定に反映されるおそれ
+            // がある。
             builder.environment().keySet().retainAll(
                     Set.of("PATH", "HOME", "JAVA_HOME", "LANG", "TMPDIR"));
             Process process = builder.start();
@@ -2089,9 +2350,12 @@ class ServerEnvironmentTest {
             }
             String report = Files.readString(output);
             // No datasource URL fails the database row, and a FAIL exits 1.
+            // データソース URL がなければデータベースの行が失敗し、FAIL があると終了コードは1になる。
             assertEquals(1, process.exitValue(), report);
             // The report says where it read the relative locations: the
             // working directory as the JVM sees it, /private/var for macOS's /var.
+            // 相対指定の場所をどこから読んだか、JVM から見た作業ディレクトリで報告する。macOS の /var
+            // なら /private/var になる。
             Path root = directory.toRealPath();
             assertTrue(report.contains("Managed Agent preflight in " + root + "\n"), report);
             Map<String, List<String>> rows = new HashMap<>();
@@ -2100,6 +2364,7 @@ class ServerEnvironmentTest {
                     .forEach(row -> rows.computeIfAbsent(row[1], name -> new ArrayList<>())
                             .add(row[0] + " " + row[2]));
             // The file with a setting first, then the one without.
+            // 設定を持つファイルが先で、設定のないファイルが後に続く。
             assertEquals(List.of("PASS " + root.resolve(directory.relativize(config)),
                     "PASS " + root.resolve(directory.relativize(example))),
                     rows.get("config"), report);
@@ -2108,6 +2373,8 @@ class ServerEnvironmentTest {
             assertEquals(List.of("FAIL no datasource URL"), rows.get("database"), report);
             // The only other FAIL could be server-port, should another process
             // take the port freePort() let go; the line above names it.
+            // このほか FAIL になり得るのは、freePort() が解放したポートを別プロセスが取得した場合の
+            // server-port だけである。その場合は上の行が名前を示す。
             assertEquals(List.of("database"), rows.entrySet().stream()
                     .filter(row -> !row.getKey().equals("server-port"))
                     .filter(row -> row.getValue().stream().anyMatch(line -> line.startsWith("FAIL ")))

@@ -169,6 +169,10 @@ describe('Agent View PTY host process server', () => {
     );
     // Latin-1 'e-acute' + 'A': invalid UTF-8 that a transparent
     // transport must deliver verbatim.
+    //
+    // 日本語
+    // Latin-1 の é に A が続く並びは、UTF-8 では不正なバイト列。
+    // バイト透過の転送処理では、この並びをそのまま届ける必要がある。
     const keystrokes = Buffer.from([0xe9, 0x41]);
     socket.write(Buffer.concat([request, keystrokes]));
     await waitFor(() => rawWrites.length > 0);
@@ -340,6 +344,9 @@ describe('Agent View PTY host process server', () => {
     let exitCallback: ((event: { exitCode: number }) => void) | undefined;
     const socketPath = shortSocketPath();
     // The token travels via the host env, mirroring the spawn contract.
+    //
+    // 日本語
+    // 起動時の取り決めに合わせ、ホストの環境変数を通じてトークンを渡す。
     const previousToken = process.env[PTY_HOST_AUTH_TOKEN_ENV];
     process.env[PTY_HOST_AUTH_TOKEN_ENV] = 'entry-token';
     try {
@@ -628,6 +635,10 @@ describe('Agent View PTY host process server', () => {
     await waitFor(() => host.shutdowns === 1);
     // The RPC only starts the drain. Retirement is confirmed after the
     // endpoint disappears, so a replacement cannot race socket teardown.
+    //
+    // 日本語
+    // RPC は終了前の処理を開始するだけ。ホストの終了を確定するのは
+    // エンドポイントが消えてからなので、後継ホストの起動とソケットの後片付けは競合しない。
     await expect(
       Promise.race([
         connected.exited.then(() => true),
@@ -685,18 +696,29 @@ describe('Agent View PTY host process server', () => {
       ]);
 
     // SIGINT is trappable — exited must not settle within a grace window.
+    //
+    // 日本語
+    // SIGINT は捕捉できるため、猶予期間中に exited が確定してはいけない。
     connected.kill('SIGINT');
     await waitFor(() => host.killedWith === 'SIGINT');
     expect(await notSettledWithin(100)).toBe(false);
 
     // SIGTERM is trappable too (server kill has no SIGKILL escalation) —
     // exited must likewise stay pending for the exit poller to observe.
+    //
+    // 日本語
+    // SIGTERM も捕捉できる。サーバーの kill は SIGKILL に切り替えないため、
+    // 同様に、終了を監視するポーリング処理が確認するまで exited は保留のままにする。
     connected.kill('SIGTERM');
     await waitFor(() => host.killedWith === 'SIGTERM');
     expect(await notSettledWithin(100)).toBe(false);
 
     // SIGKILL is confirmed only after the authenticated RPC lands and the
     // endpoint disappears; replacement launch must wait for socket teardown.
+    //
+    // 日本語
+    // SIGKILL の結果を確定するのは、認証済み RPC が届き、
+    // エンドポイントが消えてから。後継ホストはソケットの後片付けを待って起動する。
     connected.kill('SIGKILL');
     await waitFor(() => host.killedWith === 'SIGKILL');
     expect(await notSettledWithin(100)).toBe(false);
@@ -728,10 +750,18 @@ describe('Agent View PTY host process server', () => {
 
     // A lost RPC must not settle the tracker: the host may still be alive
     // holding the socket lock, and only the exit poller may declare it dead.
+    //
+    // 日本語
+    // RPC が失われても、終了追跡の結果を確定してはいけない。ホストは
+    // ソケットのロックを保持したまま生きている可能性があり、終了を確定できるのはポーリング処理だけ。
     connected.kill('SIGKILL');
     expect(await notSettledWithin(100)).toBe(false);
     // shutdown is optional on the handle type; the connected handle always
     // provides it.
+    //
+    // 日本語
+    // ハンドルの型では shutdown は任意だが、接続済みのハンドルには
+    // 必ず備わっている。
     connected.shutdown?.();
     expect(await notSettledWithin(100)).toBe(false);
   });

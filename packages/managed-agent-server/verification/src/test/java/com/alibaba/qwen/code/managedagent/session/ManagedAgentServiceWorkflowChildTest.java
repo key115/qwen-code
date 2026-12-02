@@ -32,6 +32,9 @@ import static org.mockito.Mockito.when;
  * #13803 (K1): the workflow creation arm mints a `workflow_launch` first
  * turn from the parent's pin and envelopes, and its replay answers by the
  * derived creation key exactly like the prompt arm.
+ *
+ * #13803（K1）。ワークフローの作成分岐では、親の固定値とエンベロープから workflow_launch
+ * の初回ターンを生成する。再送時はプロンプトの分岐と同じように、導出した作成キーで応答する。
  */
 class ManagedAgentServiceWorkflowChildTest {
     private static final String TENANT = "tenant";
@@ -119,6 +122,9 @@ class ManagedAgentServiceWorkflowChildTest {
         // carries — not merely repeat whatever digest the insert attempted:
         // both name the canonical (sorted-key) request the creation is,
         // hashed here independently of RequestDigests.
+        // 応答喪失後の再送には、実際の要求から導出した値で答える。挿入時に使ったダイジェストをそのまま
+        // 繰り返すだけでは足りない。どちらも作成に使う正規形（キーをソート）の要求を指し、ここでは
+        // RequestDigests とは独立にハッシュを求める。
         assertThat(replayedKey.getValue()).isEqualTo(attemptedKey.getValue())
                 .isEqualTo(ManagedAgentService.childCreationKey(PARENT, RUN));
         String expected = sha256("{\"child\":\"" + RUN + "\",\"input\":[{"
@@ -165,6 +171,8 @@ class ManagedAgentServiceWorkflowChildTest {
         assertThat(block.get("args")).isEqualTo(Map.of("note", normalized));
         // The digest names the representation the column keeps: recomputing
         // it from the persisted input round-trips instead of wedging the Turn.
+        // ダイジェストは列に保存する表現に対応する。永続化した入力から再計算しても元の値になり、
+        // ターンが進まなくなることはない。
         assertThat(digest.getValue()).isEqualTo(
                 SubmitHarnessTurn.computePayloadDigest(input.getValue()));
     }

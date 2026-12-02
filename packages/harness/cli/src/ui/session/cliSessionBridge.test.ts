@@ -294,6 +294,7 @@ describe('createCliSessionBridge', () => {
     });
     expect(history).toEqual([{ type: 'thinking', thought }]);
     // Already published snapshots do not change after a later stream update.
+    // 後からストリームの更新があっても、公開済みのスナップショットは変わらない。
     expect(snapshots[0].pendingAssistantText).toBe('');
   });
 
@@ -552,6 +553,7 @@ describe('createCliSessionBridge', () => {
         ...(approvals ? [{ type: 'tool_group', tools: [approval] }] : []),
       ]);
       // Pending display marked formal history available, so interruption adds no notice.
+      // 保留中の表示で正式な履歴があることが示されたため、中断時の通知は追加しない。
       expect(history).toEqual(
         change.type === 'error' ? [{ type: 'error', text: 'failed' }] : [],
       );
@@ -697,6 +699,7 @@ describe('createCliSessionBridge', () => {
     expect(session.getIsResponding()).toBe(false);
     expect(session.getStreamingState(idle)).toBe(StreamingState.Idle);
     // A caller still rendering the prior inputs must not read the live worker status.
+    // 以前の入力をまだ描画している呼び出し側が、ワーカーの現在の状態を読み込んではならない。
     expect(session.getStreamingState(running)).toBe(StreamingState.Responding);
   });
 

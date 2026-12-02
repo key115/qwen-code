@@ -11,10 +11,26 @@
 //! This module owns no platform objects and performs no I/O, so the complete
 //! state-policy matrix is testable in ordinary CI. See
 //! `docs/macos-background-input-v1-plan.md` for the design contract.
+//!
+//! macOS 方式のバックグラウンド入力（v1）で、指定された対象を厳密に照合して判断する純粋関数群。
+//!
+//! バックグラウンドで状態を変更するときは、要求から
+//! 結果の確認まで同じ `(pid, CGWindowID)` を対象とする。
+//! プラットフォーム側がディスパッチ直前に対象の最新情報を
+//! 集め、このモジュールが、要求された経路で実行する
+//! か、安定した機械可読の理由を添えて拒否するかを
+//! 一度だけ決める。拒否後に別の入力機構を試したり、
+//! 別ウィンドウの状態で成功を確認したりしない。
+//!
+//! プラットフォームのオブジェクトを所有せず I/O も行わないので、
+//! 状態とポリシーの全組み合わせを通常の CI でテストできる。
+//! 設計上の契約は `docs/macos-background-input-v1-plan.md` を参照。
 
 use serde_json::{json, Value};
 
 /// The canonical target key: the requested `(pid, CGWindowID)`.
+///
+/// 対象を表す正規のキー。要求で指定された `(pid, CGWindowID)`。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExactWindowTarget {
     pub pid: i32,
@@ -23,32 +39,57 @@ pub struct ExactWindowTarget {
 
 /// WindowServer's attribution of the requested CGWindowID, resolved
 /// immediately before the decision.
+///
+/// 指定された CGWindowID の所有者について、
+/// 判定の直前に WindowServer で確認した結果。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WindowServerOwnership {
     /// The window exists and the requested pid owns it.
+    ///
+    /// ウィンドウが存在し、指定の pid が所有している。
     SamePid,
     /// WindowServer has no record of the id — closed, stale, or fabricated.
+    ///
+    /// WindowServer にその ID の記録がない。閉じたウィンドウ、古くなった ID、または実在しない ID が該当する。
     NotFound,
     /// The window exists but another process owns it (out-of-process panels).
+    ///
+    /// ウィンドウは存在するが別のプロセスが所有している。別プロセスのパネルなどが該当する。
     ForeignPid { owner_pid: i32 },
 }
 
 /// Whether an explicitly addressed element was proven to belong to the
 /// requested window.
+///
+/// 明示的に指定された要素が、要求対象の
+/// ウィンドウに属すると立証できたか。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ElementAncestry {
     /// The action does not address a retained element.
+    ///
+    /// このアクションは保持済みの要素を指定していない。
     NotAddressed,
     /// The live element ascends to an AX window whose CGWindowID is the
     /// requested one.
+    ///
+    /// 有効な要素から親をたどると、要求された
+    /// CGWindowID を持つ AX ウィンドウに行き着く。
     ProvenDescendant,
     /// A menu descendant of the owning app's fresh AXMenuBar, with the
     /// requested window confirmed as that app's focused window.
+    ///
+    /// 所有アプリから新しく取得した AXMenuBar に属するメニュー項目で、
+    /// 要求対象がそのアプリのフォーカス中のウィンドウであると確認できた。
     ProvenAppMenu,
     /// The live element ascends to a different window of the same process.
+    ///
+    /// 有効な要素から親をたどると、同じプロセスの別のウィンドウに行き着く。
     OutsideTargetWindow,
     /// Ancestry could not be resolved (dead element, SPI failure). An address
     /// the shell cannot re-prove is not an exact target.
+    ///
+    /// 無効になった要素や SPI の失敗で親子関係を特定できない。プラットフォーム側で
+    /// 再確認できない指定は、厳密に特定された対象として扱えない。
     Unproven,
 }
 
@@ -56,44 +97,82 @@ pub enum ElementAncestry {
 ///
 /// Unknown facts must stay unknown: gatherers must not guess a value merely to
 /// unlock a route.
+///
+/// プラットフォーム側が確定した一つの対象について、今回取得した情報。
+///
+/// 不明な事実は不明のままにする。入力経路を
+/// 許可するために値を推測してはならない。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BackgroundTargetFacts {
     pub window_server: WindowServerOwnership,
     /// The requested CGWindowID is claimed by one of the application's fresh
     /// `AXWindows` (mapped through `_AXUIElementGetWindow`). Absent means
     /// off-Space or AX-unresolved: observation-only.
+    ///
+    /// 要求された CGWindowID が、アプリの最新の `AXWindows` の一つと
+    /// 一致するかを `_AXUIElementGetWindow` で調べる。該当がなければ
+    /// 別の Space にあるか AX で解決できておらず、観測だけを許す。
     pub ax_window_present: bool,
     /// `AXMinimized` on the exact target window. `None` means the attribute
     /// could not be read — an unproven fact, which fails closed for pointer
     /// and keyboard routes (it never unlocks them).
+    ///
+    /// 対象ウィンドウそのものの `AXMinimized`。`None` は
+    /// 属性を読めず、状態を証明できなかったことを示す。
+    /// この場合、ポインターやキーボードの経路は許可しない。
     pub target_minimized: Option<bool>,
     /// `AXHidden` on the owning application. `None` fails closed like
     /// `target_minimized`.
+    ///
+    /// 所有アプリの `AXHidden`。`None` なら `target_minimized` と
+    /// 同様、安全を確認できない経路を拒否する。
     pub app_hidden: Option<bool>,
     /// Same-pid top-level windows, other than the target, that could receive
     /// process-scoped keyboard input, mapped from both WindowServer and fresh
     /// AXWindows. Proven-minimized siblings are excluded.
+    ///
+    /// 同じ pid に属する、対象以外のトップレベルウィンドウのうち、
+    /// プロセス単位のキーボード入力を受け得るもの。WindowServer と
+    /// 最新の AXWindows の両方から特定し、最小化を確認できたウィンドウは除外する。
     pub competing_keyboard_destinations: usize,
     /// Fresh AXFocusedWindow and focused first-responder ancestry both name
     /// this exact target, with AXFocused confirmed on the responder.
+    ///
+    /// 最新の AXFocusedWindow と、フォーカスを持つファーストレスポンダーからたどった
+    /// ウィンドウが、どちらも指定対象と一致し、レスポンダーの AXFocused も確認済みである。
     pub keyboard_focus_matches_target: bool,
     /// Ancestry proof for an explicitly addressed element, when one exists.
+    ///
+    /// 明示的に要素を指定した場合、その要素の親子関係を確認した結果。
     pub element: ElementAncestry,
 }
 
 /// The background action classes v1 distinguishes. Route order and trust are
 /// documented in the plan's routing ladder.
+///
+/// v1 が区別するバックグラウンド操作の種類。各経路の
+/// 優先順と信頼条件は計画の経路一覧に記載している。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BackgroundAction {
     /// Semantic AX action or value mutation on an exact element
     /// (`AXPress`, `AXConfirm`, selection, `AXValue`).
+    ///
+    /// 厳密に特定した要素に対する意味付き AX 操作または値の
+    /// 変更（`AXPress`、`AXConfirm`、選択、`AXValue`）。
     AxSemantic,
     /// Window-local routed pointer (stamped CGWindowID; real pointer unmoved).
+    ///
+    /// ウィンドウ内に宛てて送るポインター入力。CGWindowID を付け、物理ポインターは移動しない。
     WindowPointer,
     /// Process-scoped text insertion (AX selected-text write or CGEvent
     /// keystrokes) with a target-bound value readback.
+    ///
+    /// プロセス単位のテキスト挿入。AX の選択テキストの書き換え
+    /// または CGEvent のキー入力を使い、対象に紐付いた値を読み戻す。
     InsertText,
     /// Process-scoped key/hotkey without an action-specific verifier.
+    ///
+    /// 操作専用の検証処理を持たない、プロセス単位のキー入力またはホットキー。
     GenericKey,
 }
 
@@ -108,6 +187,9 @@ impl BackgroundAction {
 
 /// Stable machine-readable refusal codes. These appear in structured tool
 /// results; do not rename them without a compatibility review.
+///
+/// 機械で判定できる安定した拒否コード。構造化ツール結果に
+/// 含まれるため、互換性のレビューなしに名前を変えてはならない。
 pub mod refusal_codes {
     pub const WINDOW_NOT_FOUND: &str = "window_not_found";
     pub const OWNER_PID_MISMATCH: &str = "owner_pid_mismatch";
@@ -118,17 +200,25 @@ pub mod refusal_codes {
 }
 
 /// A typed refusal: no actuator ran and none may run for this decision.
+///
+/// 型付きの拒否。この判定では入力機構は一つも動いておらず、以後も実行してはならない。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BackgroundRefusal {
     pub code: &'static str,
     pub reason: String,
     /// The safe next route when one actually exists (advice for an explicit
     /// caller decision, never an implicit fallback).
+    ///
+    /// 安全な次の経路が実際にある場合の候補。呼び出し元が
+    /// 明示的に次の手を選ぶための案内で、自動的には切り替えない。
     pub advice: Option<&'static str>,
 }
 
 /// Verification binding for an executed route: evidence is acceptable only
 /// when it belongs to the exact requested window.
+///
+/// 実行した経路と検証対象の対応。要求した
+/// ウィンドウそのものに属する証拠だけを採用する。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TargetBoundVerification {
     pub window_id: u32,
@@ -139,16 +229,25 @@ impl TargetBoundVerification {
     /// `evidence_window_id` may confirm the requested action. Unresolvable
     /// evidence (`None`) is never accepted — it is unverifiable, not proof —
     /// and a sibling window's state can never confirm the requested target.
+    ///
+    /// 要素の所属ウィンドウが `evidence_window_id` と解決できた場合、
+    /// その要素の読み戻しで要求した操作を確認してよいかを
+    /// 判定する。解決できない証拠（`None`）は確認材料にせず、
+    /// 別ウィンドウの状態も要求対象についての証拠にはしない。
     pub fn accepts_evidence_from(&self, evidence_window_id: Option<u32>) -> bool {
         evidence_window_id == Some(self.window_id)
     }
 }
 
 /// One decision for one gathered-facts snapshot.
+///
+/// 取得した状態のスナップショット一つに対する、一つの判定。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BackgroundInputDecision {
     Execute {
         /// The only evidence source that may report `confirmed`.
+        ///
+        /// `confirmed` と報告する根拠にできる唯一の証拠の取得元。
         verification: TargetBoundVerification,
     },
     Refuse(BackgroundRefusal),
@@ -184,6 +283,19 @@ fn refuse(
 /// - the routed pointer requires a visible (possibly occluded) target; and
 /// - process-scoped keyboard requires either a single eligible destination or
 ///   fresh focused-window and first-responder proof for the exact target.
+///
+/// 一つのバックグラウンド操作を、厳密に指定された一つの対象に実行できるか決める。
+///
+/// v1 では状態とポリシーの組み合わせを以下の規則で表す。
+/// - CGWindowID が古いか別のプロセスに属する場合、状態を変える操作はすべて拒否する。
+/// - 最新の `AXWindows` に現れない対象（別の Space にある、
+/// または AX で解決できない場合）は観測専用とする。
+/// - 指定要素が対象ウィンドウに属することを、親をたどって確認する。意味付きの
+/// メニュー操作では、代わりに所有アプリの現在のメニューバーに属することを確認できる。
+/// - 最小化または非表示の対象にも、意味付きの AX 操作は利用できる。
+/// - ウィンドウ指定のポインター入力には表示中の対象が必要。他のウィンドウに覆われていてもよい。
+/// - プロセス単位のキーボード入力には、入力先候補が一つだけであること、またはフォーカス中の
+/// ウィンドウとファーストレスポンダーが要求対象を指すと最新状態で確認できることが必要。
 pub fn decide_background_input(
     target: ExactWindowTarget,
     facts: &BackgroundTargetFacts,
@@ -250,6 +362,9 @@ pub fn decide_background_input(
     // Pointer/keyboard require PROVEN not-minimized and not-hidden: an
     // unreadable attribute (`None`) is an unknown fact and unknown facts
     // never unlock a route. Semantic AX stays available either way.
+    // ポインターとキーボード入力には、最小化されておらず非表示でも
+    // ないという確認が必要。属性を読めない `None` は不明を意味し、入力経路を
+    // 許す根拠にならない。意味付きの AX 操作はいずれの場合も使える。
     let visibility_disproven =
         !(facts.target_minimized == Some(false) && facts.app_hidden == Some(false));
     match action {
@@ -318,6 +433,9 @@ pub fn decide_background_input(
 
 /// The exact-window resolution string reported by the read-only capability
 /// section.
+///
+/// 読み取り専用の機能情報に含める、
+/// ウィンドウを厳密に特定できたかを表す文字列。
 fn exact_window_status(facts: &BackgroundTargetFacts) -> &'static str {
     match &facts.window_server {
         WindowServerOwnership::NotFound => "not_found",
@@ -334,6 +452,14 @@ fn exact_window_status(facts: &BackgroundTargetFacts) -> &'static str {
 /// proven, not that a future call is guaranteed to succeed; every action
 /// revalidates instead of trusting this report. The report contains no window
 /// titles, control values, or private symbol addresses.
+///
+/// 各アクションの可否判定と同じ状態情報から、読み取り専用
+/// の `background_input` 機能レポートを追加項目として作る。
+///
+/// `available` はその時点で経路の前提を確認できたことを示す。
+/// 将来の成功を保証するものではなく、各操作はこの報告だけ
+/// に依存せず再検証する。レポートにはウィンドウタイトル、
+/// コントロールの値、非公開シンボルのアドレスを含めない。
 pub fn background_input_capability_report(
     target: ExactWindowTarget,
     facts: &BackgroundTargetFacts,
@@ -459,6 +585,11 @@ mod tests {
     /// requested while sibling window B is the process's focused/eligible
     /// window. Process-scoped keyboard must refuse before dispatch — an
     /// explicit `window_id` is an address, not delivery proof.
+    ///
+    /// 同じ PID の別ウィンドウに届き得た事例の回帰テスト。要求対象は
+    /// ウィンドウ A だが、同じプロセスでフォーカスを持ち入力候補になるのは
+    /// ウィンドウ B である。明示した `window_id` は入力先の指定であって到達の
+    /// 証明ではないため、プロセス単位のキーボード入力は送る前に拒否する。
     #[test]
     fn two_window_process_refuses_background_keyboard_for_both_text_and_keys() {
         let facts = BackgroundTargetFacts {
@@ -474,6 +605,8 @@ mod tests {
         }
         // Semantic AX and the stamped window-local pointer remain available:
         // they are window-addressed, not process-addressed.
+        // 意味付きの AX 操作と、ウィンドウ ID を付けて送るウィンドウ内ポインター入力は
+        // 引き続き使える。どちらもプロセス全体でなく、特定のウィンドウを宛先とする。
         for action in [
             BackgroundAction::AxSemantic,
             BackgroundAction::WindowPointer,
@@ -505,6 +638,9 @@ mod tests {
 
     /// A sibling window's state can never satisfy the requested target's
     /// verification plan, and unresolvable evidence is not proof.
+    ///
+    /// 同じプロセスの別ウィンドウの状態で対象の検証条件を満たすことは
+    /// できない。どのウィンドウに属するか解決できない情報も証拠にはならない。
     #[test]
     fn sibling_readback_never_confirms_the_requested_window() {
         let verification = TargetBoundVerification { window_id: 700 };
@@ -546,6 +682,9 @@ mod tests {
 
     /// Off-Space / AX-unresolved targets are observation-only: no route may
     /// send input, and no sibling window may be used instead.
+    ///
+    /// 別の Space にあるか AX で解決できない対象は観測専用。どの経路も
+    /// 入力を送れず、同じプロセスの別ウィンドウを代用してはならない。
     #[test]
     fn ax_unresolved_target_is_observation_only() {
         let facts = BackgroundTargetFacts {
@@ -563,6 +702,9 @@ mod tests {
 
     /// Minimized/hidden targets retain exact semantic AX actions; raw keys and
     /// the routed pointer refuse rather than restoring the window.
+    ///
+    /// 最小化または非表示の対象には、要素を厳密に指定する意味付き AX 操作だけが引き続き可能。
+    /// 生のキー入力とウィンドウ指定のポインター入力は、ウィンドウを復元せず拒否する。
     #[test]
     fn minimized_or_hidden_keeps_semantic_ax_and_refuses_keys_and_pointer() {
         for facts in [
@@ -595,6 +737,10 @@ mod tests {
     /// Unknown visibility fails closed: when minimized/hidden state could not
     /// be read, the routed pointer and raw keys refuse exactly as if the
     /// window were minimized, while exact semantic AX actions remain allowed.
+    ///
+    /// 可視状態が不明なら安全側に倒す。最小化・非表示の状態が読めない場合、
+    /// ウィンドウ指定のポインター入力や生のキー入力は最小化時と同様に
+    /// 拒否する。対象を厳密に指定する意味付き AX 操作は許可する。
     #[test]
     fn unknown_visibility_fails_closed_for_pointer_and_keyboard() {
         for facts in [
@@ -626,6 +772,9 @@ mod tests {
 
     /// The singleton rule: with no competing keyboard destination, exact
     /// background text/keys are permitted and verification is target-bound.
+    ///
+    /// 入力先候補が一つだけの場合の規則。他にキーボード入力先がなければ、対象を厳密に
+    /// 指定した背面のテキスト・キー入力を許可し、その対象に限定して結果を検証する。
     #[test]
     fn singleton_window_permits_background_keyboard_with_target_bound_verification() {
         let facts = matched_facts();
@@ -642,6 +791,10 @@ mod tests {
     /// An addressed element that cannot be proven to descend from the
     /// requested window refuses every route — a cached element under the right
     /// cache key is not sufficient after a lifecycle or Space transition.
+    ///
+    /// 指定要素から親をたどって対象ウィンドウに属すると確認できなければ、
+    /// どの経路も拒否する。ライフサイクルや Space が変わった後は、
+    /// 正しいキーでキャッシュされているだけでは十分ではない。
     #[test]
     fn unproven_element_ancestry_refuses_all_routes() {
         for element in [
@@ -674,6 +827,9 @@ mod tests {
 
     /// Refusal precedence: exactness failures are reported before state or
     /// cardinality failures so the caller fixes the most fundamental fact.
+    ///
+    /// 拒否理由の優先順。対象の特定に失敗した場合は、状態や候補数の問題より先に
+    /// 報告し、呼び出し元が最も基本的な前提から修正できるようにする。
     #[test]
     fn refusal_precedence_owner_before_element_before_scope_before_state() {
         let worst = BackgroundTargetFacts {

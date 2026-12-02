@@ -119,6 +119,9 @@ describe('CacheSafeParams', () => {
       saveCacheSafeParams(config, [], 'model');
 
       // Neither mutating the original nor the returned copy leaks into the store.
+      //
+      // 日本語
+      // 元の値や戻り値のコピーを変更しても、保存した値には反映されません。
       (config.tools as Decls)[0].functionDeclarations.push({ name: 'tool2' });
       expect(savedDecls()).toHaveLength(1);
 
@@ -179,7 +182,7 @@ describe('CacheSafeParams', () => {
   });
 
   describe('version detection', () => {
-    /** Saves `config` and `history` and returns the stored version. */
+    /** Saves `config` and `history` and returns the stored version. （config と history を保存し、保存した値を返します。） */
     const versionAfter = (
       config: GenerateContentConfig,
       history: Content[] = [],
@@ -241,7 +244,7 @@ const TOOL_DESCRIPTIONS: Record<string, string> = {
   edit: 'Edit a file',
   shell: 'Run a command',
 };
-/** Parent tool list `[{ functionDeclarations }]` with the named tools. */
+/** Parent tool list `[{ functionDeclarations }]` with the named tools. （指定した名前のツールを functionDeclarations に含む、親のツール一覧です。） */
 const parentTools = (...names: string[]) => [
   {
     functionDeclarations: names.map((name) => ({
@@ -252,7 +255,7 @@ const parentTools = (...names: string[]) => [
 ];
 const USAGE = { promptTokenCount: 10, candidatesTokenCount: 5 };
 
-/** Every forked LlmChat streams `chunks`; returns its sendMessageStream spy. */
+/** Every forked LlmChat streams `chunks`; returns its sendMessageStream spy. （各分岐の LlmChat は chunks をストリームで返します。sendMessageStream を監視するスパイを返します。） */
 function mockForkStream(chunks: GenerateContentResponse[], extra = {}) {
   const send = vi.fn((..._args: unknown[]) =>
     Promise.resolve(
@@ -267,11 +270,11 @@ function mockForkStream(chunks: GenerateContentResponse[], extra = {}) {
   return send;
 }
 
-/** Per-request config of the first sendMessageStream call. */
+/** Per-request config of the first sendMessageStream call. （sendMessageStream の初回呼び出しに渡した、リクエストごとの設定です。） */
 const sentConfig = (send: ReturnType<typeof mockForkStream>) =>
   (send.mock.calls[0][1] as { config: GenerateContentConfig }).config;
 
-/** Runs the cache path on the saved params; `opts` override the defaults. */
+/** Runs the cache path on the saved params; `opts` override the defaults. （保存したパラメーターでキャッシュを使う経路を実行します。opts が既定値を上書きします。） */
 const runFork = (opts: Partial<CachePathParams> = {}) =>
   runForkedAgent({
     config: {} as Config,
@@ -319,6 +322,9 @@ describe('runForkedAgent (cache path)', () => {
 
   it('passes tools: [] in per-request config so the model cannot produce function calls', async () => {
     // Real tools simulate a normal conversation.
+    //
+    // 日本語
+    // 実際のツールを使い、通常の会話を再現します。
     saveCacheSafeParams(
       {
         systemInstruction: 'You are helpful',
@@ -342,12 +348,20 @@ describe('runForkedAgent (cache path)', () => {
 
     // LlmChat keeps the full generationConfig (tools included):
     // createForkedChat retains tools for speculation callers.
+    //
+    // 日本語
+    // LlmChat はツールを含む generationConfig 全体を保持します。
+    // createForkedChat は先読みの呼び出し元向けにツールを残します。
     expect(LlmChat).toHaveBeenCalledOnce();
     const ctorArgs = vi.mocked(LlmChat).mock.calls[0];
     const chatGenerationConfig = ctorArgs[1] as GenerateContentConfig;
     expect(chatGenerationConfig.tools).toEqual(parentTools('edit', 'shell'));
     // No chatRecordingService / telemetryService, so the main session's
     // recordings are not polluted.
+    //
+    // 日本語
+    // chatRecordingService と telemetryService を渡さないので、
+    // メインセッションの記録に混ざりません。
     expect(ctorArgs[3]).toBeUndefined(); // chatRecordingService
     expect(ctorArgs[4]).toBeUndefined(); // telemetryService
     expect(enableManualPlanExitNotices).not.toHaveBeenCalled();
@@ -355,6 +369,10 @@ describe('runForkedAgent (cache path)', () => {
     expect(send.mock.calls[0][1]).not.toBeNull();
     // KEY ASSERTION (Root Cause 1 fix): per-request tools: [] prevents the
     // model from producing function calls.
+    //
+    // 日本語
+    // 根本原因 1 に対する検証です。リクエストごとに tools: [] を設定し、
+    // モデルが関数呼び出しを出力できないようにします。
     expect(sentConfig(send)).toBeDefined();
     expect(sentConfig(send).tools).toEqual([]);
 
@@ -492,7 +510,7 @@ describe('runForkedAgent (cache path)', () => {
     expect(result.jsonResult).toEqual({ suggestion: 'run tests' });
   });
 
-  /** A `fast` selector naming an OpenAI model other than the parent's. */
+  /** A `fast` selector naming an OpenAI model other than the parent's. （親とは異なる OpenAI モデルを指す fast のセレクターです。） */
   async function expectFastModelRoute(
     parentModel: string,
     parentAuth: AuthType,
@@ -555,6 +573,11 @@ describe('runForkedAgent (cache path)', () => {
     // Public API footgun: `model: 'fast'` with no fast model configured must
     // not send the literal `'fast'` to the provider; the forked path inherits
     // the parent model, matching the subagent path's semantics.
+    //
+    // 日本語
+    // 公開 API の注意点です。高速モデルが設定されていない場合に model: 'fast' を指定しても、
+    // 文字列 'fast' そのものをプロバイダーに送らず、
+    // サブエージェントと同様に分岐も親のモデルを継承します。
     saveCacheSafeParams(
       { systemInstruction: 'You are helpful' },
       [userText('hello')],
@@ -737,6 +760,11 @@ describe('runForkedAgent (cache path)', () => {
     // Deliberately saves nothing. The cache path takes cacheSafeParams
     // explicitly; the null guard lives in the callers (btwCommand,
     // suggestionGenerator), which check getCacheSafeParams() first.
+    //
+    // 日本語
+    // 意図的に何も保存しません。キャッシュの経路は cacheSafeParams を明示的に受け取ります。
+    // null を確認するのは btwCommand や suggestionGenerator などの呼び出し元です。
+    // これらは先に getCacheSafeParams() の値を確認します。
     expect(getCacheSafeParams()).toBeNull();
   });
 

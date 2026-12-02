@@ -9,6 +9,10 @@
  * locales. These are intentionally explicit to avoid flagging identifiers such
  * as product names, file names, or enum literals that are expected to remain
  * unchanged across locales.
+ *
+ * 日本語
+ * 組み込みの各言語で、英語にフォールバックしてはならない目立つ UI 文言。
+ * 製品名、ファイル名、列挙値など、言語を変えても同じ表記を使う識別子は除外できるよう、対象を明示的に列挙する。
  */
 export const MUST_TRANSLATE_KEYS = [
   'Instruction files',

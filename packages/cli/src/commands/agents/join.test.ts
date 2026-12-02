@@ -34,6 +34,8 @@ it('waits long enough for a join whose save waits on its lock', async () => {
   // Two program probes, enrollment, up to three heartbeats (10 s each) and a
   // save that can wait about 13.5 s: past that the join is reported failed
   // with the token already spent.
+  // プログラムの確認が2回、登録、各回10秒で最大3回のハートビート、約13.5秒待つことがある保存を見込む。
+  // この時間を過ぎると、トークンを消費した状態で参加失敗と報告される。
   const timeout = vi.spyOn(AbortSignal, 'timeout');
   try {
     const { value } = deps();
@@ -80,6 +82,7 @@ it('asks the local daemon to connect with the link and token', async () => {
   });
   expect(out.join('\n')).toContain('qwen, claude');
   // No `saved` field, as from an older daemon: it always claimed the save.
+  // 旧版のデーモンは saved フィールドを返さず、常に保存済みとしていた。
   expect(out.join('\n')).toContain('The daemon reconnects after restarts.');
 });
 
@@ -101,11 +104,14 @@ it('warns, and still succeeds, when the daemon could not save the connection', a
   );
 
   // The token is spent; a failure exit would invite a rerun with it.
+  // この時点でトークンは使用済みなので、失敗を示す終了コードを返すと同じトークンでの再実行を促してしまう。
   expect(code).toBe(0);
   expect(out.join('\n')).toContain('Joined https://hub.example:4170');
   expect(out.join('\n')).not.toContain('reconnects after restarts');
   // No `recorded`, as from an older daemon: unknown, so no rerun advice —
   // a released daemon would abort the live connection and refuse the rerun.
+  // 旧版のデーモンのように recorded がなければ、記録できたかは不明。
+  // リリース済みのデーモンでは再実行すると現在の接続が切れて再参加を拒まれるので、再実行を勧めない。
   expect(err).toEqual([
     'Warning: the daemon could not save this connection, so it will not reconnect after a restart or a workspace reload: Lock file is already being held',
   ]);
@@ -131,6 +137,8 @@ it('says "no detail" when the daemon gives no reason for the failed save', async
 it('does not advise a rerun when the credential did not record the join', async () => {
   // A re-join whose record write failed: its rerun would be refused, so
   // the warning must not send the operator into it.
+  // 再参加時に記録の書き込みに失敗すると、次の再実行は拒否される。
+  // この警告で再実行を促さないようにする。
   const { value, err } = deps({
     fetch: vi.fn(async () =>
       Response.json({
@@ -171,6 +179,7 @@ it('advises a rerun when the daemon says the credential recorded the join', asyn
   );
 
   // The same command again keeps the connection and retries the save.
+  // 同じコマンドを再実行すると接続を維持したまま保存をやり直す。
   expect(code).toBe(0);
   expect(err).toEqual([
     'Warning: the daemon could not save this connection, so it will not reconnect after a restart or a workspace reload: Lock file is already being held. Run the same command again to save it.',
@@ -284,6 +293,8 @@ it.each([
   'says the join may still complete when the daemon %s',
   async (_label, answer) => {
     // Not "no daemon": it took the request, and may have spent the token.
+    // デーモンは要求を受け取っており、トークンを消費した可能性がある。
+    // 「デーモンがいない」場合とは区別する。
     const { value, err } = deps({
       fetch: vi.fn(async () => answer()) as unknown as typeof fetch,
     });
@@ -298,6 +309,8 @@ it.each([
     // No usable answer arrived: whether the daemon recorded the token is
     // unknowable, so the hint names the branches instead of promising the
     // rerun goes on (on a released daemon it tears the connection down).
+    // 有効な応答が届かなければ、デーモンがトークンを記録したかは判断できない。
+    // リリース済みのデーモンでは再実行すると接続が切れるため、続行を約束する案内を避け、両方の場合を説明する。
     expect(err.join('\n')).toContain(
       "if the daemon recorded this join's token",
     );
@@ -400,6 +413,8 @@ it('reads the enrollment token without echoing it', async () => {
   await expect(answer).resolves.toBe('abcd');
   // Raw mode on for the prompt, restored after; only the prompt and the
   // closing newline are written, never the typed characters.
+  // プロンプトの間だけ端末を raw モードにして、読み取り後に戻す。
+  // 書き出すのはプロンプトと末尾の改行だけで、入力文字は表示しない。
   expect(modes).toEqual([true, false]);
   expect(written).toEqual(['Token: ', '\n']);
   expect(emitter.listenerCount('data')).toBe(0);
@@ -409,10 +424,12 @@ it('drops whole escape sequences instead of their printable tails', async () => 
   const keys = fakeTty();
   const typed = readHiddenLine('Token: ', keys.input, () => undefined);
   // Arrow keys, Delete and an SS3 Home key between real characters.
+  // 通常の文字の間に矢印キー、Delete、SS3 形式の Home キーを挟む。
   keys.type('tok\u001b[A\u001b[D\u001b[3~\u001bOHen\r');
   await expect(typed).resolves.toBe('token');
 
   // Bracketed paste keeps the pasted text and drops both markers.
+  // ブラケットペーストでは貼り付けたテキストを残し、開始と終了を示すマーカーを取り除く。
   const paste = fakeTty();
   const pasted = readHiddenLine('Token: ', paste.input, () => undefined);
   paste.type('\u001b[200~abc\u001b[201~\r');

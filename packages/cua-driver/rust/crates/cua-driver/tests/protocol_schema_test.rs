@@ -4,6 +4,13 @@
 //! that `type_text_chars` is hidden, the `list_windows.on_screen_only` knob, the
 //! `set_agent_cursor_motion` Bezier knobs, delivery and scope enums, and the
 //! `set_config.capture_mode` enum and the per-session capture-scope contract.
+//!
+//! `tools/list` が返すスキーマの構造だけを検証する。
+//!
+//! ツールの呼び出しは行わず、公開された inputSchema だけを調べる。`type_text_chars` が
+//! 非表示であること、`list_windows.on_screen_only` の設定、`set_agent_cursor_motion` の
+//! ベジェ曲線のパラメーター、入力送信と対象範囲の列挙値、さらに `set_config.capture_mode` の
+//! 列挙値とセッション別のキャプチャー範囲に関する取り決めを確認する。
 
 #![cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 
@@ -17,6 +24,11 @@ fn tools_list_schema_shape() {
     //! no `type_text_chars` either — the old Windows mirror asserted it was
     //! exposed, but that had never been run). The advertised schemas must still
     //! carry their expected knobs.
+    //!
+    //! `type_text_chars` は呼び出し時には受け付ける非推奨の別名であり、すべての
+    //! プラットフォームで tools/list から隠しておく。現在の Windows の一覧に
+    //! も `type_text_chars` はない。旧 Windows 版のテストは公開される想定だったが、
+    //! 実行されていなかった。公開スキーマには従来のパラメーターが残っている必要がある。
     let mut d = RawDriver::spawn().expect("spawn source-built driver for schema test");
 
     d.send(&serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}));
@@ -43,6 +55,7 @@ fn tools_list_schema_shape() {
     };
 
     // Deprecated alias is hidden from tools/list (accepted at invoke time only).
+    // 非推奨の別名は tools/list に現れず、実行時の別名としてのみ受け付ける。
     assert!(
         tools.iter().all(|t| t["name"] != "type_text_chars"),
         "type_text_chars should be hidden from tools/list"
@@ -51,6 +64,9 @@ fn tools_list_schema_shape() {
     // Browser v1 is a cross-platform source-owned surface. Keep its full
     // roster, capability inputs, and read-only boundary pinned at the spawned
     // driver layer so platform registration drift cannot pass core-only tests.
+    // browser v1 はソースツリーで管理するプラットフォーム共通のインターフェース。ツール一覧全体、
+    // 能力の入力条件、読み取り専用の境界を実際に起動したドライバーの層で固定する。
+    // これにより、OS ごとの登録内容がずれてもコア単体のテストだけでは見逃すという事態を防ぐ。
     for name in [
         "get_browser_state",
         "browser_prepare",
@@ -159,6 +175,8 @@ fn tools_list_schema_shape() {
     );
     // Session capture scope remains advertised only for compatibility. New
     // clients choose one typed window or desktop target on each action.
+    // セッションのキャプチャー範囲は互換性のために引き続き公開している。新しいクライアントは
+    // アクションごとに、型を明示したウィンドウまたはデスクトップの対象を一つ選ぶ。
     let capture_scope = &properties("start_session")["capture_scope"];
     for expected in ["auto", "window", "desktop"] {
         assert!(
@@ -195,6 +213,7 @@ fn tools_list_schema_shape() {
     }
 
     // list_windows schema has on_screen_only.
+    // list_windows のスキーマに on_screen_only がある。
     let lw = tools
         .iter()
         .find(|t| t["name"] == "list_windows")
@@ -206,6 +225,7 @@ fn tools_list_schema_shape() {
     );
 
     // set_agent_cursor_motion has the Bezier motion knobs.
+    // set_agent_cursor_motion にベジェ曲線で動きを指定するパラメーターがある。
     let sacm = tools
         .iter()
         .find(|t| t["name"] == "set_agent_cursor_motion")
@@ -227,6 +247,9 @@ fn tools_list_schema_shape() {
     // capture_mode enum restriction. On macOS, capture_mode is a per-call param
     // on get_window_state (removed from set_config — behavior knobs are per-call
     // now, not settings). On Windows it is still also a set_config field.
+    // capture_mode の列挙値の制約。macOS では capture_mode は get_window_state の呼び出し
+    // ごとのパラメーターで、set_config からは削除済み。動作の指定は設定として保持せず、
+    // 呼び出しごとに行う。Windows では今も set_config のフィールドとしても扱う。
     #[cfg(target_os = "macos")]
     {
         let gws = tools

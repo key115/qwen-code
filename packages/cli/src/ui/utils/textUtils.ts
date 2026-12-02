@@ -30,6 +30,9 @@ export const getAsciiArtWidth = (asciiArt: string): number => {
  * -------------------------------------------------------------------------
  *  Unicode‑aware helpers (work at the code‑point level rather than UTF‑16
  *  code units so that surrogate‑pair emoji count as one "column".)
+ *
+ * 日本語
+ * Unicode に対応する補助処理。UTF-16 コード単位ではなくコードポイント単位で扱い、サロゲートペアで表す絵文字を 1 列と数える。
  * ---------------------------------------------------------------------- */
 
 // Cache for code points to reduce GC pressure
@@ -90,6 +93,9 @@ export function cpLen(str: string): number {
 
 export function cpSlice(str: string, start: number, end?: number): string {
   // Slice by code‑point indices and re‑join.
+  //
+  // 日本語
+  // コードポイントの位置で切り出して再結合する。
   const arr = toCodePoints(str).slice(start, end);
   return arr.join('');
 }
@@ -392,7 +398,7 @@ export function sanitizeTerminalLine(value: string): string {
 export function escapeAnsiCtrlCodes<T>(obj: T): T {
   if (typeof obj === 'string') {
     if (obj.search(regex) === -1) {
-      return obj; // No changes return original string
+      return obj; // No changes return original string（変更がなければ元の文字列を返す。）
     }
 
     regex.lastIndex = 0; // needed for global regex

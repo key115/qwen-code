@@ -22,6 +22,10 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
  * With a configured binding key the writer credential is broker-provisioned
  * and bound to (tenant, workspace, session): self-minted tokens stop working,
  * including during a free lease window.
+ *
+ * バインディングキーを設定すると、ブローカーが書き込み用認証情報を発行し、テナント、
+ * ワークスペース、セッションの組に結び付ける。リースが未使用の間も自己発行トークンは受理され
+ * ない。
  */
 @SpringBootTest(properties = {
         "spring.datasource.url=jdbc:h2:mem:managed-session-binding;MODE=MySQL;"
@@ -72,6 +76,8 @@ class ManagedSessionStoreBindingTest {
 
         // The lease is now held: even the right token from another writer
         // generation flow keeps working, while self-minted stays out.
+        // この時点でリースは保持中である。他の書き込み世代の処理で取得したものでも正規のトークンは
+        // 引き続き使え、自己発行トークンは拒否される。
         mvc.perform(get(base + "/restore")
                         .param("workspaceId", WORKSPACE)
                         .header(TenantContextFilter.HEADER, TENANT)
@@ -95,6 +101,7 @@ class ManagedSessionStoreBindingTest {
         String token = credentials.issue(TENANT, WORKSPACE, session);
 
         // A credential names one Session scope only.
+        // 1 つの認証情報が対象とするのは 1 つのセッションスコープだけである。
         mvc.perform(post(base(other) + "/writers:acquire")
                         .header(TenantContextFilter.HEADER, TENANT)
                         .header(ManagedSessionStoreModels.WRITER_TOKEN_HEADER,
@@ -112,6 +119,7 @@ class ManagedSessionStoreBindingTest {
                 .andExpect(status().isOk());
 
         // A competing writer cannot take over a live lease.
+        // 競合する書き込み元は有効なリースを引き継げない。
         mvc.perform(post(base(session) + "/writers:acquire")
                         .header(TenantContextFilter.HEADER, TENANT)
                         .header(ManagedSessionStoreModels.WRITER_TOKEN_HEADER,
@@ -126,6 +134,9 @@ class ManagedSessionStoreBindingTest {
         // same broker-provisioned credential. Poll rather than trust a
         // single sleep: under CPU starvation the 1s lease may not have
         // lapsed yet when the first attempt runs.
+        // リース失効後、再起動した Harness はブローカーが発行した同じ認証情報で再取得する。
+        // CPU 資源が不足すると初回の試行時に 1 秒のリースがまだ失効していない場合があるため、1 回の
+        // sleep に頼らずポーリングする。
         int reacquire = 0;
         long deadline = System.currentTimeMillis() + 15_000;
         while (System.currentTimeMillis() < deadline) {

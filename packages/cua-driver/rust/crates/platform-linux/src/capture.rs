@@ -16,6 +16,22 @@
 //! `generate_id`; `shm_create_segment(seg, size, false).reply()` → `OwnedFd`;
 //! map FD; `shm_get_image(..., seg, 0).reply()` writes into mapped memory;
 //! `shm_detach(seg)` on replacement/drop.
+//!
+//! Linux でウィンドウのスクリーンショットを取得する。
+//!
+//! X11 ウィンドウごとのキャプチャーは、次の優先順で試す。
+//! 1. x11rb の MIT-SHM（`shm_get_image`）。接続済みならサブプロセスを起動せずに使える。
+//! 2. x11rb で永続接続上の通常の `XGetImage` を使う。これもプロセス内で完結する。
+//! 3. `import -window <xid> png:-`（ImageMagick を使う互換経路）。
+//!
+//! メインディスプレイは ImageMagick を試し、次にルートウィンドウの `XGetImage` を使う。
+//!
+//! x11rb の MIT-SHM API（0.13.2 に固定）
+//!
+//! 要求の順序。ほかの SHM 呼び出しに先立って `shm_query_version().reply()` を
+//! 実行し、`generate_id`、`shm_create_segment(seg, size, false).reply()` の順に
+//! 呼んで `OwnedFd` を得る。FD をマップし、`shm_get_image(..., seg, 0).reply()` で
+//! マップ領域へ書き込む。置換時または破棄時に `shm_detach(seg)` を呼ぶ。
 
 use anyhow::{anyhow, bail, Result};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
@@ -27,15 +43,24 @@ use x11rb::connection::Connection as _;
 use x11rb::protocol::xproto::{Format, ImageOrder, Setup, VisualClass, Visualtype};
 
 /// Max edge length accepted for a single SHM/XGetImage capture (px).
+///
+/// 1回の SHM／XGetImage キャプチャーで受け付ける辺の長さの上限（ピクセル）。
 const MAX_CAPTURE_DIM: u32 = 16_384;
 /// Max SHM segment size (1 GiB).
+///
+/// SHM セグメントの最大サイズ（1 GiB）。
 const MAX_CAPTURE_BYTES: usize = 1 << 30;
 /// After MIT-SHM init/extension failure, same-DISPLAY may be probed again only
 /// after this backoff. Request/capture failures never use this path.
+///
+/// MIT-SHM の初期化または拡張機能の検査に失敗したら、この待機時間が経過するまで
+/// 同じ DISPLAY を調べ直さない。要求やキャプチャー自体の失敗には適用しない。
 const XSHM_INIT_RETRY_BACKOFF: Duration = Duration::from_secs(30);
 const IMPORT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Capture a window by X11 XID. Returns raw PNG bytes.
+///
+/// X11 の XID を指定してウィンドウをキャプチャーし、PNG の生バイト列を返す。
 pub fn screenshot_window_bytes(xid: u64) -> Result<Vec<u8>> {
     capture_window_with_backends(
         xid,
@@ -46,6 +71,8 @@ pub fn screenshot_window_bytes(xid: u64) -> Result<Vec<u8>> {
 }
 
 /// Capture a window by X11 XID. Returns (base64_png, width, height).
+///
+/// X11 の XID を指定してウィンドウをキャプチャーし、(base64_png, width, height) を返す。
 pub fn screenshot_window(xid: u64) -> Result<(String, u32, u32)> {
     let bytes = screenshot_window_bytes(xid)?;
     let (w, h) = cua_driver_core::image_utils::png_dimensions(&bytes)?;
@@ -58,6 +85,13 @@ pub fn screenshot_window(xid: u64) -> Result<(String, u32, u32)> {
 /// XGetImage; otherwise ImageMagick. If all fail or return empty, the final
 /// error preserves all three contexts. Closures are `FnOnce` only (no
 /// `Send`/`Sync` bounds) so unit tests can drive them with `Rc`/`Cell`.
+///
+/// 優先順位に従いウィンドウキャプチャーのバックエンドを順に試す。
+///
+/// XShm が空でない結果を返せば即座に返す。それ以外は XGetImage を試し、
+/// 空でない結果が得られなければ ImageMagick を試す。すべてが失敗または空なら、
+/// 最終エラーに3つとも失敗の経緯を残す。クロージャーの制約は `FnOnce` だけ
+/// で `Send` や `Sync` を要求しないため、単体テストで `Rc` や `Cell` を使える。
 fn capture_window_with_backends(
     xid: u64,
     xshm: impl FnOnce(u64) -> Result<Vec<u8>>,
@@ -107,6 +141,7 @@ fn capture_import_target(target: &str) -> Result<Vec<u8>> {
             pipe.read_to_end(&mut bytes).map(|_| bytes)
         }
         // Drain both pipes while waiting: a PNG can exceed the pipe capacity.
+        // PNG はパイプの容量を超えうるので、待機中に両方のパイプを読み出す。
         let stdout = scope.spawn(move || read(stdout));
         let stderr = scope.spawn(move || read(stderr));
         let deadline = Instant::now() + IMPORT_TIMEOUT;
@@ -119,6 +154,8 @@ fn capture_import_target(target: &str) -> Result<Vec<u8>> {
                 result => {
                     // A destroyed XID can leave import holding an X server grab.
                     // Kill and reap it before returning so other clients recover.
+                    // 破棄済みの XID を指定すると、import が X サーバーのグラブを保持し続けることがある。
+                    // ほかのクライアントが処理を再開できるよう、戻る前にプロセスを終了させて回収する。
                     let _ = child.kill();
                     let _ = child.wait();
                     break match result {
@@ -152,6 +189,7 @@ fn capture_import_target(target: &str) -> Result<Vec<u8>> {
 }
 
 // ── shared pixel conversion ───────────────────────────────────────────────
+// ── 共通のピクセル変換 ───────────────────────────────────────────────
 
 #[derive(Clone)]
 struct PixelCatalog {
@@ -289,6 +327,10 @@ impl PixelCatalog {
 /// DirectColor masks address separate color ramps, not RGB intensities. Fetch
 /// them from the window on every frame: applications can replace the colormap
 /// or change its entries without changing the pixels or the visual.
+///
+/// DirectColor のマスクは RGB の強度そのものではなく、成分別のカラーマップを
+/// 参照する。アプリケーションはピクセル値やビジュアルを変えずに
+/// カラーマップを交換・更新できるため、フレームごとにウィンドウから取得する。
 fn query_direct_colors(
     conn: &x11rb::rust_connection::RustConnection,
     window: u32,
@@ -311,6 +353,7 @@ fn query_direct_colors(
     }
     let mut colors = Vec::with_capacity(entries as usize);
     // Fit ordinary X11 request limits even for 16-bit component maps.
+    // 16 ビットの成分マップでも X11 の通常の要求サイズ制限に収める。
     for start in (0..entries).step_by(1024) {
         let pixels: Vec<_> = (start..entries.min(start + 1024))
             .map(|index| {
@@ -417,6 +460,7 @@ fn lock_mutex<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 // ── persistent MIT-SHM session ────────────────────────────────────────────
+// ── MIT-SHM の永続セッション ────────────────────────────────────────────
 
 struct ShmBuffer {
     seg: u32,
@@ -435,10 +479,16 @@ struct XShmSession {
 
 enum XShmState {
     /// No live session yet (or after a full reset).
+    ///
+    /// 有効なセッションがまだない状態（全体をリセットした直後も含む）。
     Uninit,
     /// MIT-SHM init/extension unavailable for `display` until `retry_after`.
     /// Do not reprob each frame while the backoff is active. Request/capture
     /// failures must never land here — they reset to `Uninit` instead.
+    ///
+    /// `retry_after` までは `display` で MIT-SHM の初期化または
+    /// 拡張を利用できない。待機時間中はフレームごとに調べ直さない。
+    /// 要求やキャプチャー自体の失敗はこの状態にせず `Uninit` に戻す。
     Unsupported {
         display: String,
         reason: String,
@@ -450,6 +500,9 @@ enum XShmState {
 impl XShmState {
     /// Build `Unsupported` from an initialization/extension failure.
     /// `now` is injected so pure policy tests need not sleep.
+    ///
+    /// 初期化または拡張機能の検査失敗から `Unsupported` を組み立てる。
+    /// 判定だけを調べるテストで待機しなくて済むよう、`now` を外部から渡す。
     fn unsupported_after_init_failure(display: String, reason: String, now: Instant) -> Self {
         Self::Unsupported {
             display,
@@ -461,6 +514,10 @@ impl XShmState {
     /// State after a failed capture request even after reconnect+retry.
     /// Never caches as `Unsupported` — stale windows and transport blips must
     /// remain recoverable on the next call.
+    ///
+    /// キャプチャー要求が、再接続して再試行しても失敗した後の状態。
+    /// 消滅したウィンドウや一時的な通信エラーから次回の呼び出しで
+    /// 回復できるよう、`Unsupported` としてキャッシュしてはならない。
     fn after_capture_retry_failure() -> Self {
         Self::Uninit
     }
@@ -471,6 +528,13 @@ impl XShmState {
     /// - Same-DISPLAY `Unsupported` at/after deadline: reset to `Uninit`, `Ok(())`.
     /// - Different-DISPLAY `Unsupported`: reset to `Uninit`, `Ok(())`.
     /// - `Ready` / `Uninit`: leave state, `Ok(())`.
+    ///
+    /// 呼び出し元が渡した `now` を基準に、`display` の初期化の待機状態を処理する。
+    ///
+    /// - 同じ DISPLAY が `Unsupported` で `retry_after` より前なら、状態を変えず `Err(reason)` を返す。
+    /// - 同じ DISPLAY が `Unsupported` で期限に達したか過ぎていれば、`Uninit` に戻して `Ok(())` を返す。
+    /// - 別の DISPLAY が `Unsupported` なら、`Uninit` に戻して `Ok(())` を返す。
+    /// - `Ready` または `Uninit` なら、状態を変えず `Ok(())` を返す。
     fn consume_init_backoff(
         &mut self,
         display: &str,
@@ -507,6 +571,10 @@ impl Drop for XShmSession {
 /// Run `map` after a server SHM segment has been created. On map error,
 /// invoke `cleanup` exactly once (best-effort detach) and return the
 /// original map error unchanged. Success path never calls cleanup.
+///
+/// サーバー側に SHM セグメントを作成した後に `map` を実行する。
+/// マップに失敗したら `cleanup` をちょうど1回呼んで可能な範囲で
+/// 切り離し、元のマップエラーをそのまま返す。成功時は後処理を呼ばない。
 fn map_created_segment_with_cleanup<T>(
     map: impl FnOnce() -> Result<T>,
     cleanup: impl FnOnce(),
@@ -529,6 +597,7 @@ impl XShmSession {
         let pixels = PixelCatalog::from_setup(conn.setup());
 
         // MUST query version before any other SHM request.
+        // 他の SHM 要求の前に、必ずバージョンを問い合わせる。
         let ver = conn
             .shm_query_version()
             .map_err(|e| anyhow!("shm_query_version request: {e}"))?
@@ -536,6 +605,7 @@ impl XShmSession {
             .map_err(|e| anyhow!("shm_query_version reply: {e}"))?;
 
         // CreateSegment requires MIT-SHM >= 1.2.
+        // CreateSegment には MIT-SHM 1.2 以降が必要。
         if ver.major_version < 1 || (ver.major_version == 1 && ver.minor_version < 2) {
             bail!(
                 "MIT-SHM {}.{} < 1.2 (CreateSegment unsupported)",
@@ -568,6 +638,7 @@ impl XShmSession {
                 .check()
                 .map_err(|e| anyhow!("shm_detach reply for segment 0x{seg:x}: {e}"));
             // Drop the mapping even when the connection is already broken.
+            // 接続がすでに切れていてもマッピングを解放する。
             drop(buf);
             detach?;
         }
@@ -591,6 +662,7 @@ impl XShmSession {
         }
 
         // Grow: detach old segment and drop old mapping before allocating.
+        // 拡張時は、新規割り当ての前に古いセグメントを切り離し、古いマッピングを解放する。
         self.detach_buffer()?;
 
         let size_u32 =
@@ -612,6 +684,11 @@ impl XShmSession {
         // truncate the underlying object while the mapping is live.
         // On map failure, detach the just-created server segment before
         // returning so it is not leaked until connection teardown.
+        // サーバーから返された FD はここで所有し、セグメントは
+        // ちょうど `need` バイト（CreateSegment に指定したゼロで
+        // ない固定サイズ）。マッピングが有効な間は元のオブジェクトを
+        // 切り詰めない。マップに失敗した場合は、接続終了までセグメントが
+        // 残らないよう、作成したサーバー側のセグメントを切り離してから戻る。
         let map = map_created_segment_with_cleanup(
             || unsafe {
                 memmap2::MmapOptions::new()
@@ -626,6 +703,7 @@ impl XShmSession {
             },
         )?;
         // Mapping retains the pages; FD can close.
+        // マッピングがページを保持するため、FD は閉じてよい。
         drop(fd);
 
         self.buffer = Some(ShmBuffer {
@@ -637,6 +715,8 @@ impl XShmSession {
     }
 
     /// Geometry + SHM request/reply + copy into owned Vec. Caller encodes off-lock.
+    ///
+    /// 寸法の取得、SHM の要求と応答、所有する Vec へのコピーまでを行う。エンコードは呼び出し元がロックの外で行う。
     fn capture_raw(&mut self, xid: u64) -> Result<RawFrame> {
         use x11rb::protocol::shm::ConnectionExt as _;
         use x11rb::protocol::xproto::{ConnectionExt as _, ImageFormat};
@@ -739,6 +819,7 @@ fn capture_via_xshm(xid: u64) -> Result<Vec<u8>> {
     let frame = capture_raw_via_xshm_state(&mut guard, &display, xid)?;
 
     // Release the session mutex before pixel conversion and PNG encode.
+    // ピクセル変換と PNG のエンコードの前に、セッションの Mutex を解放する。
     drop(guard);
     packed_zpixmap_to_png(&frame.data, frame.w, frame.h, frame.decoder)
 }
@@ -746,11 +827,14 @@ fn capture_via_xshm(xid: u64) -> Result<Vec<u8>> {
 fn capture_raw_via_xshm_state(guard: &mut XShmState, display: &str, xid: u64) -> Result<RawFrame> {
     // Init backoff for this DISPLAY — no per-frame reprobe while active.
     // Expired same-DISPLAY / different-DISPLAY Unsupported → Uninit (probeable).
+    // この DISPLAY の初期化待機中は、フレームごとに調べ直さない。同じ DISPLAY で期限切れ、
+    // または別の DISPLAY なら Unsupported を Uninit に戻し、再検査できるようにする。
     if let Err(reason) = guard.consume_init_backoff(display, Instant::now()) {
         bail!("MIT-SHM disabled for DISPLAY={display}: {reason}");
     }
 
     // Ensure Ready session for current DISPLAY (connect only on init/recovery).
+    // 現在の DISPLAY のセッションを Ready にする。接続が必要なのは初期化時と回復時だけ。
     match ensure_xshm_ready(guard, display) {
         Ok(()) => {}
         Err(e) => {
@@ -765,6 +849,7 @@ fn capture_raw_via_xshm_state(guard: &mut XShmState, display: &str, xid: u64) ->
     }
 
     // Warm capture under lock (geometry + SHM + copy only).
+    // ロック中に行うのは、既存接続での寸法の取得、SHM の処理、コピーだけ。
     let first = {
         let session = match &mut *guard {
             XShmState::Ready(session) => session,
@@ -777,6 +862,7 @@ fn capture_raw_via_xshm_state(guard: &mut XShmState, display: &str, xid: u64) ->
         Ok(frame) => Ok(frame),
         Err(first_err) => {
             // Cached session failure: discard/detach and reconnect+retry once.
+            // キャッシュ済みセッションの失敗時は破棄・切り離しを行い、再接続して一度だけやり直す。
             *guard = XShmState::Uninit;
             let retry_init = ensure_xshm_ready(guard, display);
             let second = match retry_init {
@@ -796,6 +882,7 @@ fn capture_raw_via_xshm_state(guard: &mut XShmState, display: &str, xid: u64) ->
                 Err(second_err) => {
                     let combined = format!("first: {first_err:#}; retry: {second_err:#}");
                     // Request/capture failures never enter Unsupported.
+                    // 要求やキャプチャーの失敗時は Unsupported に移行しない。
                     *guard = XShmState::after_capture_retry_failure();
                     bail!(
                         "MIT-SHM capture failed after reconnect for DISPLAY={display}: {combined}"
@@ -813,10 +900,12 @@ fn ensure_xshm_ready(guard: &mut XShmState, display: &str) -> Result<()> {
             display: d, reason, ..
         } if d == display => {
             // Defensive: call sites should consume backoff first.
+            // 念のための処理。呼び出し元は先に初期化の待機状態を処理する必要がある。
             bail!("MIT-SHM disabled for DISPLAY={display}: {reason}");
         }
         _ => {
             // DISPLAY change or Uninit: drop old session (Detach on Drop) and reconnect.
+            // DISPLAY が変わったか Uninit なら、古いセッションを破棄（Drop で切り離し）して再接続する。
             *guard = XShmState::Uninit;
             let session = XShmSession::connect(display.to_string())?;
             *guard = XShmState::Ready(session);
@@ -826,6 +915,7 @@ fn ensure_xshm_ready(guard: &mut XShmState, display: &str) -> Result<()> {
 }
 
 // ── persistent plain XGetImage session ────────────────────────────────────
+// ── 通常の XGetImage の永続セッション ────────────────────────────────────
 
 struct XGetImageSession {
     display: String,
@@ -854,6 +944,7 @@ fn capture_via_persistent_xgetimage(xid: u64) -> Result<Vec<u8>> {
         Ok(frame) => frame,
         Err(first_err) => {
             // Cached connection failure → reconnect once.
+            // キャッシュした接続が失敗したら、一度だけ再接続する。
             *guard = None;
             ensure_xgetimage_ready(&mut guard, &display)
                 .map_err(|e| anyhow!("XGetImage reconnect after error ({first_err:#}): {e:#}"))?;
@@ -950,6 +1041,8 @@ impl XGetImageSession {
 }
 
 /// Public version of png_dimensions for use in tool code.
+///
+/// ツールのコードから使える、png_dimensions の公開版。
 pub fn png_dimensions_pub(data: &[u8]) -> Result<(u32, u32)> {
     cua_driver_core::image_utils::png_dimensions(data)
 }
@@ -960,8 +1053,16 @@ pub fn png_dimensions_pub(data: &[u8]) -> Result<(u32, u32)> {
 // audit so all three platforms call the same code. See
 // `CUA_DRIVER_RS_DEDUP_AUDIT.md`. RGBA-encoding callers below now go
 // through `cua_driver_core::image_utils::encode_rgba_to_png`.
+// 以前このファイルにあった `png_dimensions`、`write_uncompressed_png`、
+// `write_png_chunk`、`zlib_store`、`adler32`（および後出の `crc32_ieee`）は、
+// 2026年5月の重複調査で `cua_driver_core::image_utils` に
+// 移した。これにより3つのプラットフォームが同じコードを使う。
+// `CUA_DRIVER_RS_DEDUP_AUDIT.md` を参照。以下の RGBA エンコード処理は
+// 現在 `cua_driver_core::image_utils::encode_rgba_to_png` を経由する。
 
 /// Capture the X11 primary display as raw PNG bytes.
+///
+/// X11 のプライマリーディスプレイをキャプチャーし、PNG の生バイト列を返す。
 pub fn screenshot_display_bytes() -> Result<Vec<u8>> {
     crate::require_x11()?;
     screenshot_display_bytes_x11()
@@ -969,10 +1070,12 @@ pub fn screenshot_display_bytes() -> Result<Vec<u8>> {
 
 pub(crate) fn screenshot_display_bytes_x11() -> Result<Vec<u8>> {
     // Try `import -window root png:-` (ImageMagick).
+    // `import -window root png:-`（ImageMagick）を試す。
     if let Ok(bytes) = capture_import_target("root") {
         return Ok(bytes);
     }
     // Fallback: x11rb XGetImage on the root window.
+    // 代替経路は、ルートウィンドウに対する x11rb の XGetImage。
     use x11rb::connection::Connection;
     use x11rb::protocol::xproto::*;
     use x11rb::rust_connection::RustConnection;
@@ -980,6 +1083,7 @@ pub(crate) fn screenshot_display_bytes_x11() -> Result<Vec<u8>> {
         .map_err(|e| anyhow::anyhow!("{e}{}", crate::no_display_hint()))?;
     let root = conn.setup().roots[screen_num].root;
     // Get root geometry.
+    // ルートウィンドウの寸法を取得する。
     let geom = conn.get_geometry(root)?.reply()?;
     let w = geom.width as u32;
     let h = geom.height as u32;
@@ -988,6 +1092,11 @@ pub(crate) fn screenshot_display_bytes_x11() -> Result<Vec<u8>> {
     // `get_image` with w/h == 0 yields an empty buffer that later decodes
     // to null/zero dimensions downstream. Fail with an actionable, typed
     // error instead of emitting a 0-px image. See issue #2005.
+    // WSLg やヘッドレス XWayland では、X サーバーに接続できても、
+    // 実際の出力を接続するまでルートウィンドウの寸法が 0 px になる。
+    // 幅か高さが 0 の `get_image` は空のバッファーを返し、後段の
+    // デコードで寸法が null または 0 になる。0 px の画像を出力せず、
+    // 対処方法が分かる型付きエラーを返す。issue #2005 を参照。
     if w == 0 || h == 0 {
         anyhow::bail!(
             "X11 root window reports a 0x0 geometry — no usable display to capture.{}",
@@ -1011,6 +1120,8 @@ pub(crate) fn screenshot_display_bytes_x11() -> Result<Vec<u8>> {
 }
 
 /// Capture the primary display, returning (base64_png, width, height).
+///
+/// プライマリーディスプレイをキャプチャーし、(base64_png, width, height) を返す。
 pub fn screenshot_display() -> Result<(String, u32, u32)> {
     let png_bytes = screenshot_display_bytes()?;
     let (w, h) = cua_driver_core::image_utils::png_dimensions(&png_bytes)?;
@@ -1021,8 +1132,14 @@ pub fn screenshot_display() -> Result<(String, u32, u32)> {
 // `cua_driver_core::image_utils` module. The previous file-local copies were
 // near-identical to the macOS and Windows versions; the dedup-audit
 // (2026-05) moved them all to one place.
+// PNG、JPEG、縮小、十字マーカーの補助関数。
+// 共通モジュール `cua_driver_core::image_utils` から再公開する。
+// 従来のファイル内の実装が macOS 版および Windows 版と
+// ほぼ同じだったため、2026年5月の重複調査で1か所に集約した。
 
 /// Convert PNG bytes to JPEG at the given quality (1–95).
+///
+/// PNG のバイト列を指定品質（1～95）の JPEG に変換する。
 pub fn png_bytes_to_jpeg(png_bytes: &[u8], quality: u8) -> Result<Vec<u8>> {
     cua_driver_core::image_utils::png_bytes_to_jpeg(png_bytes, quality)
 }
@@ -1030,6 +1147,10 @@ pub fn png_bytes_to_jpeg(png_bytes: &[u8], quality: u8) -> Result<Vec<u8>> {
 /// Downscale `png_bytes` so neither dimension exceeds `max_dim`.
 /// If `max_dim == 0` or the image already fits, returns a copy of the
 /// original bytes unchanged.
+///
+/// `png_bytes` の縦横がいずれも `max_dim` 以下に
+/// なるように縮小する。`max_dim == 0` の場合や画像がすでに
+/// 収まる場合は、元のバイト列のコピーをそのまま返す。
 pub fn resize_png_if_needed(png_bytes: &[u8], max_dim: u32) -> Result<Vec<u8>> {
     cua_driver_core::image_utils::resize_png_if_needed(png_bytes, max_dim)
 }
@@ -1037,6 +1158,10 @@ pub fn resize_png_if_needed(png_bytes: &[u8], max_dim: u32) -> Result<Vec<u8>> {
 /// Draw a red crosshair at pixel (cx, cy) on a PNG image and return
 /// modified PNG bytes. Used by recording's click-marker callback to
 /// produce click.png.
+///
+/// PNG 画像のピクセル (cx, cy) に赤い十字を描き、
+/// 変更後の PNG バイト列を返す。録画のクリックマーカー
+/// 用コールバックが click.png を生成するために使う。
 pub fn crosshair_png_bytes(png_bytes: &[u8], cx: f64, cy: f64) -> Result<Vec<u8>> {
     cua_driver_core::image_utils::crosshair_png_bytes(png_bytes, cx, cy)
 }
@@ -1071,6 +1196,8 @@ mod tests {
         };
         // Width 3 at 24bpp with 32-bit scanline padding: 9 payload bytes +
         // 3 ignored padding bytes per row. Colors are deliberately varied.
+        // 幅 3、24 bpp、走査線を 32 ビット境界にそろえる場合、各行は9バイトの
+        // 画素データと読み飛ばす3バイトのパディングになる。色は意図的に変えてある。
         let packed = [
             0x33, 0x22, 0x11, 0x66, 0x55, 0x44, 0x99, 0x88, 0x77, 0xde, 0xad, 0xbe, 0xcc, 0xbb,
             0xaa, 0xff, 0xee, 0xdd, 0x03, 0x02, 0x01, 0xef, 0xca, 0xfe,
@@ -1183,6 +1310,9 @@ mod tests {
 
     /// Mapping failure after a server SHM segment exists must run cleanup
     /// exactly once and still surface the original map error.
+    ///
+    /// サーバーに SHM セグメントを作成した後でマップに失敗した場合は、
+    /// 後処理をちょうど1回だけ行い、元のマップエラーを返す必要がある。
     #[test]
     fn xshm_mapping_failure_detaches_created_segment() {
         let cleanups = Rc::new(Cell::new(0u32));
@@ -1270,6 +1400,7 @@ mod tests {
         let mut state =
             XShmState::unsupported_after_init_failure(":0".into(), "init failed on :0".into(), t0);
         // Still well inside the 30s window for :0.
+        // :0 の30秒間の待機時間にはまだ十分余裕がある。
         let now = t0 + Duration::from_secs(1);
         state
             .consume_init_backoff(":1", now)
@@ -1289,6 +1420,8 @@ mod tests {
         );
         // Explicit counter-check: constructing init-failure Unsupported is a
         // different path and must remain distinct from capture retry policy.
+        // 初期化失敗時に Unsupported を組み立てる経路と、キャプチャーを再試行する
+        // 判定は異なる。両者の区別が保たれていることを明示的に確かめる。
         let init_fail =
             XShmState::unsupported_after_init_failure(":0".into(), "init".into(), Instant::now());
         assert!(matches!(init_fail, XShmState::Unsupported { .. }));
@@ -1512,6 +1645,10 @@ mod tests {
     /// DirectColor pixels index independently mutable red, green and blue maps.
     /// A non-linear map and a map-only update distinguish correct capture from
     /// treating the pixel masks as TrueColor intensities or caching the palette.
+    ///
+    /// DirectColor の各ピクセルは個別に変更できる赤、緑、青のマップを参照する。
+    /// 非線形のマップとマップだけの更新を使うと、マスクを TrueColor の強度として
+    /// 扱ったり、古いパレットをキャッシュしたりする誤った実装を見分けられる。
     #[test]
     #[ignore = "requires a live X11 server with DirectColor and MIT-SHM 1.2"]
     fn live_directcolor_capture_tracks_window_colormap() {
@@ -1706,6 +1843,13 @@ mod tests {
     /// survive resize and DISPLAY switches, reuse one warm segment, and detach
     /// it before replacement. CreateSegment is FD-backed MIT-SHM 1.2, so no
     /// SysV `IPC_RMID` lifecycle exists in this implementation.
+    ///
+    /// 3台の Xvfb サーバーで実測し、正しさと処理量の上限を確かめる。
+    /// フィクスチャーには単調でない色と2のべき乗でない行幅を使い、
+    /// MIT-SHM と XGetImage が同じピクセルに復号されること、リサイズや DISPLAY の
+    /// 切り替えをまたげること、初期化済みセグメントを1つ再利用し交換前に
+    /// 切り離すことを確認する。CreateSegment は FD を使う MIT-SHM 1.2 なので、
+    /// この実装には SysV の `IPC_RMID` による寿命管理はない。
     #[test]
     #[ignore = "requires two live X11 servers with MIT-SHM 1.2"]
     fn live_xshm_matches_xgetimage_across_resize_reconnect_and_repetition() {
@@ -1836,6 +1980,8 @@ mod tests {
 
         // Explicit detach is synchronous. Reusing the old XID must be rejected
         // by the server while the connection remains healthy.
+        // 明示的な切り離しは同期的に行う。接続が健全なままでも、
+        // 古い XID の再利用はサーバーに拒否される必要がある。
         xshm.detach_buffer().expect("detach resized segment");
         let detached = xshm
             .conn
@@ -1883,6 +2029,9 @@ mod tests {
         // Prove that a cached connection failure retries once, returns the
         // state to Uninit when the server remains unavailable, then recovers
         // after a server restart at the exact same DISPLAY value.
+        // キャッシュした接続の失敗時は1回だけ再試行し、サーバーが
+        // 引き続き利用不能なら状態を Uninit に戻す。同じ DISPLAY 値で
+        // サーバーが再起動した後に回復することも確かめる。
         let mut restart_server = XvfbServer::start(&restart_display);
         let restart_fixture = create_live_fixture(&restart_display, W1, H1);
         let mut restart_state = XShmState::Uninit;

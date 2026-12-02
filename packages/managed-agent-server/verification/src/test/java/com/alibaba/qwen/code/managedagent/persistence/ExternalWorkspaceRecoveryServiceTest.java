@@ -145,10 +145,14 @@ class ExternalWorkspaceRecoveryServiceTest {
         when(fenced.getOperationOwner()).thenReturn("broker-owner");
         // The compensation re-reads the row it fenced, exactly as it must in
         // production: the claim renewal between steps rewrites the version.
+        // 各段階の合間の操作権更新でバージョンが変わるため、補償処理は本番で必要なとおり、自身がフェンス
+        // で止めた行を読み直す。
         when(bindings.findById("binding")).thenReturn(binding, fenced);
         // The tool admitted between the eligibility read and the fence is
         // exactly what the fence exists to protect: every evidence path
         // requires READY/DRAINING, so the conflict must put the row back.
+        // 適格性の確認からフェンス設定までの間に受け付けたツールこそ、このフェンスが保護する対象である。
+        // どの証拠取得経路にも READY または DRAINING が必要なので、競合時は行を元に戻す必要がある。
         var restoreState = new java.util.concurrent.atomic.AtomicReference<RuntimeBindingRecord.State>();
         var restored = mock(RuntimeBindingRecord.class);
         when(fenced.withState(org.mockito.ArgumentMatchers.any(),
@@ -177,6 +181,9 @@ class ExternalWorkspaceRecoveryServiceTest {
             // healthy binding is READY again and a racing tool can still be
             // answered from it; leaving RECOVERY_BLOCKED would have failed
             // that tool's evidence path forever.
+            // ブロック用のフェンスを自身のバージョンで補償したので、正常なバインディングは READY に戻り、
+            // 競合したツールにもそこから応答できる。RECOVERY_BLOCKED のままなら、そのツールは証拠を永遠に
+            // 取得できなかった。
             verify(bindings).compareAndSet(fenced, restored);
             assertEquals(RuntimeBindingRecord.State.READY, restoreState.get());
             verify(provisioner, never()).reconcile(org.mockito.ArgumentMatchers.any(),
@@ -192,6 +199,9 @@ class ExternalWorkspaceRecoveryServiceTest {
         // fence exists to close new writes while the row is re-observed, so
         // the attempt that wrote it must undo it before answering; otherwise
         // a successful recovery leaves the healthy binding RECOVERY_BLOCKED.
+        // R4-1。何も返さない観測は判定結果ではない。フェンスは行を再観測する間の新規書き込みを止めるため
+        // のもので、設定した試行自身が応答前に元へ戻す必要がある。さもないと復旧に成功しても正常な
+        // バインディングが RECOVERY_BLOCKED のまま残る。
         assertFenceRestored(null);
     }
 
@@ -199,6 +209,8 @@ class ExternalWorkspaceRecoveryServiceTest {
     void aStartingObservationRestoresTheAttemptsFence() {
         // STARTING/UNKNOWN are the other no-verdict shapes: the Runtime is
         // neither identified nor lost, so recovery must stay retryable.
+        // STARTING と UNKNOWN も確定的な判定がない場合である。Runtime は識別できず、喪失も確認できてい
+        // ないため、復旧を再試行可能に保つ。
         assertFenceRestored(com.alibaba.qwen.code.runtimebroker.RuntimeObservation.starting(
                 binding.getResourceHandle()));
     }
@@ -207,6 +219,8 @@ class ExternalWorkspaceRecoveryServiceTest {
     void aConflictingObservationKeepsTheFence() {
         // The counterpart of the two cases above: identity evidence is a
         // verdict, so the fence stays and the binding remains blocked.
+        // 上の2ケースと対になる場合。識別情報の証拠は確定的な判定なので、フェンスを残し、バインディング
+        // もブロックしたままにする。
         var provisioner = mock(com.alibaba.qwen.code.runtimebroker.RuntimeProvisioner.class);
         var request = binding.getRequest();
         var lease = binding.getLease();
@@ -247,6 +261,7 @@ class ExternalWorkspaceRecoveryServiceTest {
             assertEquals(RuntimeBindingRecord.State.RECOVERY_BLOCKED, recovered.getState());
             // The verdict write keeps the fence; only the no-verdict paths
             // write READY back.
+            // 判定の書き込み時はフェンスを維持し、判定が得られなかった経路だけが READY を書き戻す。
             verify(bindings).compareAndSet(renewed, blocked);
             verify(bindings, never()).compareAndSet(any(), eq(restored));
         } finally {
@@ -294,6 +309,8 @@ class ExternalWorkspaceRecoveryServiceTest {
             // The restoration CAS names the renewed claim: the steps in
             // between rewrote the row version, so a stale snapshot would
             // leave the fence in place.
+            // 復元の CAS は更新後の操作権を指定する。途中の各段階で行のバージョンが変わっており、
+            // 古いスナップショットではフェンスが残ってしまう。
             verify(bindings).compareAndSet(renewed, restored);
         } finally {
             nativeBroker.close();

@@ -14,6 +14,7 @@ import {
 import { ToolCallStatus } from '../types.js';
 
 /** Completed display statuses for which AskUser results should be fully shown. */
+// AskUser の結果をすべて表示する、完了済みの表示ステータス。
 const COMPLETED_STATUSES: ReadonlySet<string> = new Set([
   ToolCallStatus.Success,
   ToolCallStatus.Error,
@@ -25,6 +26,7 @@ const COMPLETED_STATUSES: ReadonlySet<string> = new Set([
  * (AskUserQuestion, ExitPlanMode) instead of using the standard
  * RadioButtonSelect confirmation UI.
  */
+// 標準の RadioButtonSelect 確認 UI の代わりに、AskUserQuestion や ExitPlanMode のように自らダイアログ枠を描画するツール種別なら true を返す。
 export function isOwnUITool(type: string): boolean {
   return type === ASK_USER_TOOL_NAME || type === EXIT_PLAN_MODE_TOOL_NAME;
 }
@@ -32,6 +34,7 @@ export function isOwnUITool(type: string): boolean {
 /**
  * Returns the dialog title for a tool confirmation prompt.
  */
+// ツールの確認プロンプトに表示するダイアログのタイトルを返す。
 export function getConfirmationTitle(
   details: SerializableConfirmationDetails | undefined,
 ): string {
@@ -47,6 +50,8 @@ export function getConfirmationTitle(
  * AskUser tool call. Used to suppress the header description because the
  * result display already contains the question and answer content.
  */
+// ツール名とステータスが完了済みの AskUser の呼び出しに対応する場合に true を返す。
+// 結果欄に質問と回答が既に含まれるため、ヘッダーの説明を省く判定に使う。
 export function isCompletedAskUserTool(name: string, status: string): boolean {
   return name === ASK_USER_DISPLAY_NAME && COMPLETED_STATUSES.has(status);
 }

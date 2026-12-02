@@ -24,6 +24,16 @@ import { resolvePath } from './resolvePath.js';
  * Errors (missing parent dir, permission denied, etc.) collapse to an
  * empty list so callers never need to wrap the call.
  */
+// ユーザーが途中まで入力したパスを補完する、サブディレクトリの候補を返す。
+// 入力は絶対パス（`/foo/bar`）、相対パス（`./foo`）、
+// ホームを表す `~` から始まるパスに対応する。
+// 解決した親ディレクトリを調べ、隠し項目を除いたディレクトリだけを、
+// 入力と同じ形式（絶対なら絶対、相対なら相対）で返す。
+// 次の箇所で共有する。
+// - `/add-dir` スラッシュコマンド（プロンプトでの Tab 補完）
+// - /permissions の Trust タブにある AddWorkspaceDirectory の操作
+// 親ディレクトリの不在や権限不足などのエラーでは空の一覧を返すため、
+// 呼び出し側で例外を処理する必要はない。
 export function getDirectoryCompletions(
   partialArg: string,
   cwd: string = process.cwd(),

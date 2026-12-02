@@ -5,7 +5,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
 
-/** Input for attaching Java to an existing Hosted Harness session. */
+/** Input for attaching Java to an existing Hosted Harness session. （Java から既存の Hosted Harness セッションに接続するための入力。） */
 public final class LoadHarnessSession {
     private final String harnessSessionId;
     private HostedHarnessPlacement harnessPlacement;
@@ -32,7 +32,7 @@ public final class LoadHarnessSession {
     private String recoveryCleanupPromptId;
     private String cancellationPromptId;
 
-    /** Opens only the original terminal input's cleanup, without starting a Harness turn. */
+    /** Opens only the original terminal input's cleanup, without starting a Harness turn. （すでに終了した元の入力について後処理だけを開始し、Harness のターンは開始しない。） */
     public LoadHarnessSession forRecoveryCleanup(String promptId) {
         if (passiveManagedRuntimeRecovery || driveRuntimeRecovery || cancellationTakeover || lifecycleAuthority != null
                 || cancellationPromptId != null) {
@@ -42,7 +42,7 @@ public final class LoadHarnessSession {
         return this;
     }
 
-    /** Restricts a cancellation takeover to the original input. */
+    /** Restricts a cancellation takeover to the original input. （キャンセルの引き継ぎを元の入力に限定する。） */
     public LoadHarnessSession withCancellationPromptId(String promptId) {
         if (!passiveManagedRuntimeRecovery || !cancellationTakeover || driveRuntimeRecovery
                 || lifecycleAuthority != null || recoveryCleanupPromptId != null) {
@@ -63,9 +63,13 @@ public final class LoadHarnessSession {
     /**
      * #13753 I2: a copy that tells the Hosted side this control plane
      * serves child Workspaces (see {@link CreateHarnessSession.Builder#childWorkspaces}).
+     *
+     * 日本語
+     * #13753 I2：この制御プレーンが子 Workspace を提供することを Hosted 側に通知する
+     * コピーを作る（{@link CreateHarnessSession.Builder#childWorkspaces} を参照）。
      */
     private boolean childWorkspaces;
-    /** #13753 I3: with child Workspaces, the control plane serves snapshots too. */
+    /** #13753 I3: with child Workspaces, the control plane serves snapshots too. （#13753 I3：制御プレーンが子 Workspace を提供する場合は、スナップショットも提供する。） */
     private boolean childSnapshots;
 
     public LoadHarnessSession withPublicChildExtensionAgent(Map<String, Object> value) {
@@ -132,6 +136,10 @@ public final class LoadHarnessSession {
     /**
      * Keeps the snapshot capability this copy carries, as every other copy
      * does, so only turning child Workspaces off drops it.
+     *
+     * 日本語
+     * ほかのコピーと同様に、このコピーが持つスナップショット対応の情報も
+     * 保持する。子 Workspace を無効にした場合だけ、その情報が落ちる。
      */
     public LoadHarnessSession withChildWorkspaces(boolean value) {
         return withChildWorkspaces(value, childSnapshots);
@@ -141,6 +149,11 @@ public final class LoadHarnessSession {
      * #13753 I3: the copy also says whether the control plane serves
      * read-only snapshot children, which only a host that serves child
      * Workspaces can (see {@link CreateHarnessSession.Builder#childSnapshots}).
+     *
+     * 日本語
+     * #13753 I3：このコピーは制御プレーンが読み取り専用スナップショットの子を
+     * 提供するかどうかも示す。これに対応できるのは子 Workspace を提供するホストだけ
+     * である（{@link CreateHarnessSession.Builder#childSnapshots} を参照）。
      */
     public LoadHarnessSession withChildWorkspaces(boolean value, boolean snapshots) {
         LoadHarnessSession copy = new LoadHarnessSession(harnessSessionId, managedSessionStore,
@@ -168,7 +181,7 @@ public final class LoadHarnessSession {
         return copy;
     }
 
-    /** Restates the immutable SSH Session tool restriction on every attachment. */
+    /** Restates the immutable SSH Session tool restriction on every attachment. （接続するたびに SSH Session の変更不能なツール制限を再指定する。） */
     public LoadHarnessSession withForegroundOnly(boolean value) {
         LoadHarnessSession copy = new LoadHarnessSession(harnessSessionId, managedSessionStore,
                 passiveManagedRuntimeRecovery, toolProfile, driveRuntimeRecovery, cancellationTakeover,
@@ -235,6 +248,10 @@ public final class LoadHarnessSession {
     }
 
     /** The load of a stopped run's child (H4f): its wake pump starts none
+     *
+     * 日本語
+     * 停止済みの実行の子を読み込む場合（H4f）、読み込みを契機に起動処理（wake pump）が
+     * 動いても、その子のメッセージ入力を一つも開始しないよう事前に指定する。
      * of its message inputs, from before the load can kick it. */
     public LoadHarnessSession withStoppedMessages() {
         LoadHarnessSession copy = new LoadHarnessSession(harnessSessionId, managedSessionStore,
@@ -297,6 +314,13 @@ public final class LoadHarnessSession {
      * {@code passiveManagedRuntimeRecovery}: a plain passive re-attach and
      * a cancellation takeover share that wire shape today, and only an
      * explicit cancellation may let the daemon settle a parked Turn whose
+     *
+     * 日本語
+     * キャンセルフラグは意図的に {@code passiveManagedRuntimeRecovery} と
+     * は別に渡す。通常の受動的な再接続とキャンセルの引き継ぎは現在、
+     * 通信上の形式が同じである。処理元の停止が確認された待機中の Turn を
+     * デーモンが確定してよいのは、キャンセルが明示されたときだけである。
+     * それ以外の場合にも確定させると、有効な待機状態に終了結果を記録してしまう。
      * producer is proven dead — anything else would stamp a live wait. */
     public LoadHarnessSession(String harnessSessionId,
             ManagedSessionStoreConnection managedSessionStore,

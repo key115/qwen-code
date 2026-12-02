@@ -3,6 +3,12 @@
 //! These rows use real installed browsers with a fresh driver-owned profile.
 //! They are intentionally outside canonical `all`: maintainers dispatch them
 //! on interactive desktops where the requested browser is installed.
+//!
+//! 単体で起動する Chrome と Edge を使った、ブラウザーツールの任意の E2E テスト。
+//!
+//! このテストでは実際にインストールされているブラウザーと、ドライバーが
+//! 管理する新規プロファイルを使う。標準の `all` には含めず、対象のブラウザーを
+//! インストールした対話型デスクトップ上でメンテナーが指定して実行する。
 
 use std::collections::HashSet;
 use std::io::{Read, Write};
@@ -47,6 +53,9 @@ fn standalone_fixture_html() -> String {
 
 /// Synthetic control that records event delivery but deliberately rejects the
 /// application action unless the browser marks the click as trusted.
+///
+/// イベントが届いたことを記録するテスト用コントロール。ブラウザーが
+/// クリックを信頼済みと判定した場合に限り、アプリ側の操作を受け付ける。
 fn standalone_trust_gated_click_html() -> String {
     standalone_fixture_html().replace(
         "</body>",
@@ -133,6 +142,11 @@ fn standalone_browser_completeness_html() -> String {
 /// origin names, prompt copy, or user choices; it records only lifecycle state.
 /// A fresh Chromium profile should keep the returned promise pending while its
 /// browser-owned notification permission bubble is visible.
+///
+/// ブラウザー自身が表示する権限確認画面を検証するために、余計な情報を取り除いたテスト用ページ。
+/// オリジン名、プロンプトの文言、利用者の選択内容を含まず、記録するのはライフサイクルの
+/// 状態だけである。新しい Chromium プロファイルでは、ブラウザーの通知許可の
+/// 吹き出しが表示されている間、返された Promise は保留状態を維持するはずである。
 fn standalone_browser_permission_prompt_html() -> String {
     standalone_fixture_html().replace(
         "</body>",
@@ -333,12 +347,17 @@ fn select_browser_products(
     } else if prefer_chrome_over_chromium && browsers.iter().any(|spec| spec.name == "chrome") {
         // Preserve the historical default lane: Chromium is the fallback when
         // Chrome is absent. Certification runs opt into each product.
+        // 従来の既定のテスト構成を保ち、Chrome がなければ Chromium を
+        // 使う。製品別の検証では、各製品を明示的に指定する。
         browsers.retain(|spec| spec.name != "chromium");
     }
     // A distro may expose one browser installation through several wrappers
     // (for example /usr/bin/chromium-browser and /snap/bin/chromium). The
     // certification matrix is product-scoped, so keep the first viable
     // executable for each requested product instead of reporting duplicates.
+    // ディストリビューションによっては、一つのブラウザーを複数のラッパー経由で起動できる
+    // （例は /usr/bin/chromium-browser と /snap/bin/chromium）。検証の組み合わせは製品単位なので、
+    // 指定された製品ごとに利用可能な最初の実行ファイルだけを採用し、重複して報告しない。
     dedupe_browser_products(browsers)
 }
 
@@ -831,6 +850,10 @@ fn command_for_browser(
         // physical bounds inside the interactive runner so the full-desktop
         // sentinel can occlude every sampled point during the strict
         // background-action proof.
+        // Chromium は指定された表示倍率をページとネイティブウィンドウの両方に適用し、
+        // ウィンドウの外寸にも倍率に応じた下限を設ける。拡大後の物理的な表示範囲を
+        // 対話型テスト環境の画面内に収めれば、バックグラウンド操作の厳密な検証中に、
+        // 全画面の監視用ウィンドウですべての測定点を覆うことができる。
         TEST_BROWSER_HIGH_DPI_WINDOW_SIZE
     } else {
         TEST_BROWSER_WINDOW_SIZE
@@ -840,6 +863,9 @@ fn command_for_browser(
         // A scaled inset origin plus Chromium's minimum high-DPI outer width
         // can extend past a small runner even when --window-size is smaller.
         // Anchor this test-owned window at the display origin instead.
+        // 原点を内側へずらす量にも表示倍率がかかり、Chromium の高 DPI 時の
+        // 最小ウィンドウ幅が加わるため、--window-size を小さくしても狭いテスト画面から
+        // はみ出すことがある。テスト用ウィンドウをディスプレイの原点に置く。
         (0, 0)
     } else {
         position
@@ -848,6 +874,9 @@ fn command_for_browser(
     // GNOME may horizontally maximize Chromium after applying server-side
     // frame extents. Anchor this disposable fixture at the display origin so
     // the full-screen sentinel covers the complete compositor-declared frame.
+    // GNOME はサーバー側のウィンドウ枠の寸法を適用した後で、Chromium を水平方向に
+    // 最大化することがある。一時的なテスト用ウィンドウを画面の原点に置き、
+    // コンポジターが報告する枠全体を全画面の監視用ウィンドウで覆えるようにする。
     let window_position = {
         let _ = position;
         (0, 0)
@@ -990,6 +1019,9 @@ fn wait_for_fixture_window(
     // Fixture navigation is complete before this wait starts. Waiting is
     // topology-neutral; relaunching is not, since the first process may
     // eventually map and leave an extra CDP page.
+    // この待機が始まる前に、テスト用ページへの移動は完了している。
+    // 待つだけならページ構成は変わらない。再起動すると、最初の
+    // プロセスが遅れて表示され、CDP のページが一つ余る可能性がある。
     let deadline = Instant::now() + Duration::from_secs(40);
     loop {
         let windows = driver.call("list_windows", serde_json::json!({}));
@@ -1159,6 +1191,9 @@ fn spawn_browser_command(
         // Edge defaults to Chromium's quiet notification UI, which exposes
         // only an address-bar indicator and no permission surface to compare.
         // Keep this certification row on the full browser-owned prompt.
+        // Edge では Chromium の控えめな通知 UI が既定であり、アドレスバーに
+        // インジケーターが出るだけで比較用の権限確認画面が表示されない。
+        // この検証には、ブラウザー自身が表示する完全なプロンプトを使う。
         command.arg("--disable-features=QuietNotificationPrompts");
     }
     if force_high_device_scale {
@@ -1381,6 +1416,11 @@ fn bind(fixture: &mut BrowserFixture, session: &str) -> (String, String, ToolRes
     // Model the real client preamble: re-list windows and bind only the id the
     // driver can prove exactly. Refusals remain strict; fixture setup merely
     // waits for the launched browser to finish registering with the desktop.
+    // Wayland で最上位ウィンドウが表示された直後は、コンポジターが pid と
+    // 位置・寸法に基づく安定した識別情報を公開するまで、一時的にプロトコル内の ID が
+    // 見えることがある。実際のクライアントの準備手順に合わせ、ウィンドウを再列挙し、
+    // ドライバーが確実に特定できる ID だけに結び付ける。拒否条件は維持したまま、
+    // テストの準備段階で起動したブラウザーのデスクトップへの登録完了を待つ。
     let (window_id, state) =
         wait_for_exact_browser_binding(&mut fixture.driver, fixture.pid, session)
             .expect("standalone browser did not expose an exactly bindable window");
@@ -1503,6 +1543,10 @@ fn run_with_background_oracles(
     // window before the recording boundary, then put the sentinel back in
     // front. Dispatch still requires the target to be visibly mapped and
     // fully occluded; this does not retry or weaken the action assertion.
+    // Windows では、最小化して起動する指定がなくても、Chromium が新規プロファイルのウィンドウを
+    // 最小化状態で表示することがある。記録を開始する前にテスト用ウィンドウを通常の状態に戻し、
+    // 監視用ウィンドウを再び前面に置く。操作を送出する時点で、対象は表示状態で、かつ別の
+    // ウィンドウで完全に覆われている必要がある。操作の再試行や判定条件の緩和は行わない。
     let raised = fixture.driver.call(
         "bring_to_front",
         serde_json::json!({
@@ -2024,6 +2068,9 @@ fn run_generic_type_text_completion(spec: &BrowserSpec) {
             // polling is allowed here: the tool's completion is the behavior
             // under test, and the distinctive END sentinel proves the queued
             // renderer tail was consumed before it returned.
+            // type_text が戻った直後に DOM を同期的に読み取る。ここで検証するのはツールの
+            // 完了時点なので、テスト用ページをポーリングしない。固有の終了マーカー END によって、
+            // 呼び出しから戻る前にレンダラーの待ち行列の末尾まで処理されたことを確かめる。
             let ws_url = cdp_page_websocket_for_url(fixture.cdp_port, fixture.server.page_url());
             let value = harness_cdp_call_at_url(
                 &ws_url,
@@ -2884,6 +2931,10 @@ fn run_multi_tab(spec: &BrowserSpec) {
         // screenshot/coordinate parity is exercised consistently in headful
         // Chrome and Edge. Verify the launch flag reached this exact tab before
         // starting the background sentinel.
+        // 複数タブのテストでは Chromium を 1 倍以外のデバイス倍率で起動し、
+        // 画面を表示する Chrome と Edge でスクリーンショットと操作座標の対応を
+        // 一貫して検証する。バックグラウンド動作を確認するための監視用ウィンドウを
+        // 起動する前に、このタブにも起動時の指定が反映されたことを確認する。
         let background_ws = cdp_page_websocket_for_url(fixture.cdp_port, second_server.page_url());
         let device_scale = harness_cdp_call_at_url(
             &background_ws,
@@ -2907,6 +2958,8 @@ fn run_multi_tab(spec: &BrowserSpec) {
         // Begin the background proof only after Chromium has honored the
         // explicit selected-tab setup and the first fixture is observably
         // active.
+        // Chromium が明示したタブの選択を反映し、最初のテスト用ページがアクティブに
+        // なったことを観測してから、バックグラウンド動作の検証を始める。
         let setup_deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let foreground_visibility =
@@ -3428,6 +3481,8 @@ fn browser_chrome_changed_pixel_center(
         .min(f64::from(before.width())) as u32;
     // Browser permission indicators live in the top chrome. Limiting the
     // search excludes any unrelated page repaint below the toolbar.
+    // ブラウザーの権限インジケーターは上部のブラウザー UI にある。探索範囲を
+    // そこに絞り、ツールバーの下で起きた無関係なページの再描画を除外する。
     let bottom = ((bounds.1 + bounds.3.min(120.0)) * scale_y)
         .round()
         .min(f64::from(before.height())) as u32;
@@ -3656,6 +3711,9 @@ fn run_browser_owned_permission_prompt(spec: &BrowserSpec) {
         // Edge can collapse the notification request to a quiet indicator in
         // browser chrome. Expand the region that actually changed, then assess
         // the resulting browser-owned surface with the same pixel oracle.
+        // Edge は通知の許可リクエストを折りたたみ、ブラウザー UI に
+        // 控えめなインジケーターだけを表示することがある。実際に変化した
+        // 領域を展開し、表示されたブラウザー側の画面を同じ画素比較で判定する。
         if cfg!(target_os = "windows")
             && spec.name == "edge"
             && initial_desktop_changed_pixels < minimum_prompt_pixels
@@ -3866,6 +3924,9 @@ fn run_dialogs(spec: &BrowserSpec) {
             // Opening a native browser modal can activate Chromium. Treat that
             // as fixture setup, then prove the typed inspect/resolve operation
             // itself preserves a fully occluded background posture.
+            // ブラウザーのネイティブモーダルを開くと、Chromium がアクティブになる場合がある。
+            // ここまではテストの準備とし、型付きの照会・応答操作そのものは、対象がほかの
+            // ウィンドウに完全に覆われたバックグラウンド状態を維持することを検証する。
             let clicked = fixture.driver.call(
                 "browser_click",
                 serde_json::json!({
@@ -4228,6 +4289,9 @@ fn run_download(spec: &BrowserSpec) {
             // private /tmp namespace. A temporary directory under HOME remains
             // visible to both the browser and the driver while still being
             // removed automatically when the fixture exits.
+            // Ubuntu の Chromium snap など、サンドボックス化したブラウザーパッケージでは /tmp に
+            // 独自の名前空間を使う。HOME 配下の一時ディレクトリなら、ブラウザーと
+            // ドライバーの双方から参照でき、テスト用環境を終了したときに自動で削除される。
             let home = std::env::var_os("HOME")
                 .or_else(|| std::env::var_os("USERPROFILE"))
                 .map(PathBuf::from)
@@ -4235,6 +4299,8 @@ fn run_download(spec: &BrowserSpec) {
             let destination = tempfile::Builder::new()
                 // Snap grants ordinary home-directory access but intentionally
                 // excludes arbitrary dotfiles and hidden directories.
+                // Snap は通常のホームディレクトリへのアクセスを認めるが、任意の
+                // ドットファイルや隠しディレクトリは意図的に対象外としている。
                 .prefix("cua-e2e-download-")
                 .tempdir_in(home)
                 .expect("create approved download directory");
@@ -4384,6 +4450,8 @@ fn run_type_replace(spec: &BrowserSpec) {
 
             // The default must keep appending. This is the control: without it
             // a passing replace case could simply mean the tool always sets.
+            // 既定の動作では入力を末尾に追加し続ける必要がある。これを対照条件として確認しなければ、
+            // 置換のテストが通っても、ツールが常に値全体を書き換えているだけかもしれない。
             type_text("first", None, None);
             wait_for_value(&fixture.server, "txt-input", "first");
             type_text("second", None, None);
@@ -4392,6 +4460,9 @@ fn run_type_replace(spec: &BrowserSpec) {
             // replace=true sets the field instead of extending it. The narrow
             // action result does not duplicate page state; the fixture is the
             // independent postcondition oracle.
+            // replace=true では、入力欄の内容を末尾に追加せず、指定した値に
+            // 置き換える。操作結果が返す情報は限定的で、ページの状態を重ねて返すこと
+            // はないため、操作後の状態をテスト用ページ側で独立に確認する。
             let replaced = type_text("third🙂", Some(true), None);
             wait_for_value(&fixture.server, "txt-input", "third🙂");
             assert_eq!(
@@ -4403,6 +4474,7 @@ fn run_type_replace(spec: &BrowserSpec) {
             assert!(replaced.structured().get("replaced_chars").is_none());
 
             // The trusted keystroke path replaces through the same selection.
+            // 信頼済みのキー入力を使う経路でも、同じ選択範囲の内容を置き換える。
             let replaced_unicode = type_text("fourth", Some(true), Some("keystrokes"));
             wait_for_value(&fixture.server, "txt-input", "fourth");
             assert_eq!(
@@ -4413,6 +4485,7 @@ fn run_type_replace(spec: &BrowserSpec) {
             );
 
             // Empty text with replace=true is the only way to clear a field.
+            // 入力欄を消去するには、空文字列を replace=true で渡す必要がある。
             let cleared = type_text("", Some(true), None);
             wait_for_value(&fixture.server, "txt-input", "");
             assert_eq!(
@@ -4425,6 +4498,9 @@ fn run_type_replace(spec: &BrowserSpec) {
             // Input types without a real selection API must fail closed. If
             // this silently proceeded, Input.insertText would append and turn
             // 42 into 427 while reporting a successful replacement.
+            // 選択範囲を操作する実際の API がない入力型では、処理を拒否する
+            // 必要がある。そのまま続けると、Input.insertText は 42 の末尾に
+            // 追記して 427 にしてしまうのに、置換に成功したと報告することになる。
             let unsupported = fixture.driver.call(
                 "browser_type",
                 serde_json::json!({

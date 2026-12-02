@@ -27,6 +27,9 @@ import org.slf4j.LoggerFactory;
 /**
  * Main entry point for interacting with the Qwen Code CLI. Provides static methods for simple queries and session management.
  *
+ *
+ * 日本語
+ * Qwen Code CLI を Java から利用するための窓口。単発の問い合わせやセッション管理用の静的メソッドを提供する。
  * @author skyfire
  * @version $Id: 0.0.1
  */
@@ -36,8 +39,15 @@ public class QwenCodeCli {
     /**
      * Sends a simple query to the Qwen Code CLI and returns a list of responses.
      *
+     *
+     * 日本語
+     * Qwen Code CLI に問い合わせを送り、応答の一覧を返す。
      * @param prompt The input prompt to send to the CLI
+     *
+     * CLI に送るプロンプト
      * @return A list of strings representing the CLI's responses
+     *
+     * CLI の応答を表す文字列の一覧
      */
     public static List<String> simpleQuery(String prompt) {
         return simpleQuery(prompt, new TransportOptions());
@@ -46,9 +56,18 @@ public class QwenCodeCli {
     /**
      * Sends a simple query with custom transport options.
      *
+     *
+     * 日本語
+     * 指定の通信オプションで問い合わせを送る。
      * @param prompt The input prompt to send to the CLI
+     *
+     * CLI に送るプロンプト
      * @param transportOptions Configuration options for the transport layer
+     *
+     * トランスポートの設定
      * @return A list of strings representing the CLI's responses
+     *
+     * CLI の応答を表す文字列の一覧
      */
     public static List<String> simpleQuery(String prompt, TransportOptions transportOptions) {
         final List<String> response = new ArrayList<>();
@@ -88,9 +107,18 @@ public class QwenCodeCli {
     /**
      * Sends a query with custom content consumers.
      *
+     *
+     * 日本語
+     * コンテンツの受信処理を指定して問い合わせを送る。
      * @param prompt The input prompt to send to the CLI
+     *
+     * CLI に送るプロンプト
      * @param transportOptions Configuration options for the transport layer
+     *
+     * トランスポートの設定
      * @param assistantContentConsumers Consumers for handling different types of assistant content
+     *
+     * アシスタントの出力を種類ごとに処理するハンドラー
      */
     public static void simpleQuery(String prompt, TransportOptions transportOptions, AssistantContentConsumers assistantContentConsumers) {
         Session session = newSession(transportOptions);
@@ -111,7 +139,12 @@ public class QwenCodeCli {
     /**
      * Creates a new session with default transport options.
      *
+     *
+     * 日本語
+     * 既定の通信オプションでセッションを作成する。
      * @return A new Session instance
+     *
+     * 新しい Session インスタンス
      */
     public static Session newSession() {
         return newSession(new TransportOptions());
@@ -120,8 +153,15 @@ public class QwenCodeCli {
     /**
      * Creates a new session with custom transport options.
      *
+     *
+     * 日本語
+     * 指定の通信オプションでセッションを作成する。
      * @param transportOptions Configuration options for the transport layer
+     *
+     * トランスポートの設定
      * @return A new Session instance
+     *
+     * 新しい Session インスタンス
      */
     public static Session newSession(TransportOptions transportOptions) {
         Transport transport;

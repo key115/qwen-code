@@ -24,6 +24,8 @@ interface AssistantMessageContentProps {
  * are split into multiple AssistantMessageContent's to enable the root <Static> component in
  * App.tsx to be as performant as humanly possible.
  */
+// 長い応答を AssistantMessage の一部分として表示するための専用コンポーネント。
+// 長くなったときだけ応答を複数の AssistantMessageContent に分け、App.tsx のルートの Static が効率よく描画できるようにする。
 export const AssistantMessageContent: React.FC<
   AssistantMessageContentProps
 > = ({ text, isPending, availableTerminalHeight, terminalWidth }) => {
@@ -35,6 +37,7 @@ export const AssistantMessageContent: React.FC<
   );
 
   // Don't render anything when there's no text content
+  // 本文が空なら何も描画しない。
   if (!text && !isPending) {
     return null;
   }

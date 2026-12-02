@@ -26,18 +26,20 @@ function isNotFound(error: unknown): boolean {
 }
 
 // Constants
+// 定数
 export const DEFAULT_MIN_RETENTION = '1d' as string;
 const MIN_MAX_COUNT = 1;
 const MULTIPLIERS = {
-  h: 60 * 60 * 1000, // hours to ms
-  d: 24 * 60 * 60 * 1000, // days to ms
-  w: 7 * 24 * 60 * 60 * 1000, // weeks to ms
-  m: 30 * 24 * 60 * 60 * 1000, // months (30 days) to ms
+  h: 60 * 60 * 1000, // hours to ms （時間をミリ秒へ換算）
+  d: 24 * 60 * 60 * 1000, // days to ms （日数をミリ秒へ換算）
+  w: 7 * 24 * 60 * 60 * 1000, // weeks to ms （週数をミリ秒へ換算）
+  m: 30 * 24 * 60 * 60 * 1000, // months (30 days) to ms （月（30 日）をミリ秒に変換する。）
 };
 
 /**
  * Result of session cleanup operation
  */
+// セッションの後片付け結果。
 export interface CleanupResult {
   disabled: boolean;
   scanned: number;
@@ -66,6 +68,7 @@ function getSessionIdFromTranscriptFileName(fileName: string): string | null {
 /**
  * Cleans up associated artifacts (logs, tool-outputs, directory) for a session.
  */
+// セッションに関連付けられたログ、tool-outputs、ディレクトリを削除する。
 async function cleanupSessionAndSubagentsAsync(
   sessionId: string,
   config: Config,
@@ -139,6 +142,7 @@ async function scanTranscriptFiles(
 /**
  * Runs age-based transcript retention as deferred maintenance.
  */
+// 経過日数に基づくトランスクリプトの整理を、後から保守処理として実行する。
 export async function cleanupExpiredSessions(
   config: Config,
   settings: Settings,
@@ -153,6 +157,7 @@ export async function cleanupExpiredSessions(
 
   try {
     // Early exit if cleanup is disabled
+    // 後片付けが無効なら処理を切り上げる。
     if (!settings.general?.sessionRetention?.enabled) {
       return { ...result, disabled: true };
     }
@@ -164,18 +169,22 @@ export async function cleanupExpiredSessions(
     }
 
     // Validate retention configuration
+    // 保持設定を検証する。
     const validationErrorMessage = validateRetentionConfig(
       config,
       retentionConfig,
     );
     if (validationErrorMessage) {
       // Log validation errors to console for visibility
+      // ユーザーが確認できるよう、検証エラーをコンソールに出す。
       runLogger.warn(`Session cleanup disabled: ${validationErrorMessage}`);
       return { ...result, disabled: true };
     }
 
     // Transcript retention is age-only. Avoid touching the transcript
     // directory when the shared retention settings contain only maxCount.
+    // トランスクリプトの削除条件は経過時間だけ。共通の保持設定に
+    // maxCount しかなければ、トランスクリプトのディレクトリには触れない。
     if (!retentionConfig.maxAge) {
       return result;
     }
@@ -234,8 +243,10 @@ export async function cleanupExpiredSessions(
           result.deleted++;
         } catch (error) {
           // Ignore ENOENT (file already deleted)
+          // 既に削除されたファイルの ENOENT は無視する。
           if (isNotFound(error)) {
             // File already deleted
+            // ファイルは削除済み。
           } else {
             runLogger.warn(
               `Failed to delete session ${transcript.sessionId ?? transcript.fileName}: ${error instanceof Error ? error.message : 'Unknown error'}`,
@@ -257,6 +268,7 @@ export async function cleanupExpiredSessions(
     }
   } catch (error) {
     // Global error handler - don't let cleanup failures break startup
+    // 後片付けの失敗で起動が止まらないよう、一番外側でエラーを処理する。
     const errorMessage =
       error instanceof Error ? error.message : 'Unknown error';
     runLogger.warn(`Session cleanup failed: ${errorMessage}`);
@@ -270,6 +282,8 @@ export async function cleanupExpiredSessions(
  * Parses retention period strings like "30d", "7d", "24h" into milliseconds
  * @throws {Error} If the format is invalid
  */
+// "30d"、"7d"、"24h" などの保持期間を解析してミリ秒に変換する。
+// 例外：{Error}：If 形式が不正な場合。
 export function parseRetentionPeriod(period: string): number {
   const match = period.match(/^(\d+)([dhwm])$/);
   if (!match) {
@@ -282,6 +296,7 @@ export function parseRetentionPeriod(period: string): number {
   const unit = match[2];
 
   // Reject zero values as they're semantically invalid
+  // 0 は保持期間として意味をなさないため拒否する。
   if (value === 0) {
     throw new Error(
       `Invalid retention period: ${period}. Value must be greater than 0`,
@@ -294,6 +309,7 @@ export function parseRetentionPeriod(period: string): number {
 /**
  * Validates retention configuration
  */
+// 保持設定を検証する。
 function validateRetentionConfig(
   config: Config,
   retentionConfig: SessionRetentionSettings,
@@ -303,6 +319,7 @@ function validateRetentionConfig(
   }
 
   // Validate maxAge if provided
+  // maxAge の指定があれば検証する。
   if (retentionConfig.maxAge) {
     let maxAgeMs: number;
     try {
@@ -312,12 +329,14 @@ function validateRetentionConfig(
     }
 
     // Enforce minimum retention period
+    // 保持期間の下限を適用する。
     const minRetention = retentionConfig.minRetention || DEFAULT_MIN_RETENTION;
     let minRetentionMs: number;
     try {
       minRetentionMs = parseRetentionPeriod(minRetention);
     } catch (error) {
       // If minRetention format is invalid, fall back to default
+      // minRetention の形式が不正なら既定値を使う。
       if (config.getDebugMode()) {
         runLogger.warn(`Failed to parse minRetention: ${error}`);
       }
@@ -332,6 +351,9 @@ function validateRetentionConfig(
   // maxCount is still accepted because this settings object is shared with
   // count-limited cleanup for non-transcript targets. Transcript JSONL cleanup
   // ignores maxCount and deletes only by maxAge.
+  // トランスクリプト以外の件数制限付き整理処理も同じ設定を使うため、
+  // maxCount は引き続き受け付ける。JSONL のトランスクリプトの整理では maxCount を
+  // 無視し、maxAge だけで削除する。
   if (retentionConfig.maxCount !== undefined) {
     if (retentionConfig.maxCount < MIN_MAX_COUNT) {
       return `maxCount must be at least ${MIN_MAX_COUNT}`;
@@ -339,6 +361,7 @@ function validateRetentionConfig(
   }
 
   // At least one retention method must be specified
+  // 保持方法を少なくとも１つ指定する必要がある。
   if (!retentionConfig.maxAge && retentionConfig.maxCount === undefined) {
     return 'Either maxAge or maxCount must be specified';
   }
@@ -349,6 +372,7 @@ function validateRetentionConfig(
 /**
  * Result of tool output cleanup operation
  */
+// ツール出力の整理結果。
 export interface ToolOutputCleanupResult {
   disabled: boolean;
   scanned: number;
@@ -360,6 +384,8 @@ export interface ToolOutputCleanupResult {
  * Cleans up tool output files based on age and count limits.
  * Uses the same retention settings as session cleanup.
  */
+// 経過時間と件数の上限に従い、ツール出力ファイルを削除する。
+// セッションの後片付けと同じ保持設定を使う。
 export async function cleanupToolOutputFiles(
   settings: Settings,
   debugMode: boolean = false,
@@ -374,6 +400,7 @@ export async function cleanupToolOutputFiles(
 
   try {
     // Early exit if cleanup is disabled
+    // 後片付けが無効なら処理を切り上げる。
     if (!settings.general?.sessionRetention?.enabled) {
       return { ...result, disabled: true };
     }
@@ -388,6 +415,7 @@ export async function cleanupToolOutputFiles(
     const toolOutputDir = path.join(tempDir, TOOL_OUTPUTS_DIR);
 
     // Check if directory exists
+    // ディレクトリが存在するか調べる。
     try {
       await fs.access(toolOutputDir);
     } catch (error) {
@@ -402,6 +430,7 @@ export async function cleanupToolOutputFiles(
     }
 
     // Get all entries in the tool-outputs directory
+    // tool-outputs ディレクトリ内のすべての項目を取得する。
     const entries = await fs.readdir(toolOutputDir, { withFileTypes: true });
     result.scanned = entries.length;
 
@@ -412,6 +441,7 @@ export async function cleanupToolOutputFiles(
     const files = entries.filter((e) => e.isFile());
 
     // Get file stats for age-based cleanup (parallel for better performance)
+    // 経過時間による整理に使うファイル情報を並列で取得する。
     const fileStatsResults = await Promise.all(
       files.map(async (file) => {
         try {
@@ -434,12 +464,14 @@ export async function cleanupToolOutputFiles(
     );
 
     // Sort by mtime (oldest first)
+    // 最終更新時刻（mtime）の古い順に並べる。
     fileStats.sort((a, b) => a.mtime.getTime() - b.mtime.getTime());
 
     const now = new Date();
     const filesToDelete: string[] = [];
 
     // Age-based cleanup: delete files older than maxAge
+    // maxAge より古いファイルを削除する。
     if (retentionConfig.maxAge) {
       try {
         const maxAgeMs = parseRetentionPeriod(retentionConfig.maxAge);
@@ -460,15 +492,21 @@ export async function cleanupToolOutputFiles(
     // Count-based cleanup: after age-based cleanup, if we still have more files
     // than maxCount, delete the oldest ones to bring the count down.
     // This ensures we keep at most maxCount files, preferring newer ones.
+    // 古いファイルを削除しても件数が maxCount を
+    // 超えていれば、残りを古い順に削除して上限に収める。
+    // これにより新しいものを優先し、保存ファイル数を最大 maxCount 件に保つ。
     if (retentionConfig.maxCount !== undefined) {
       // Filter out files already marked for deletion by age-based cleanup
+      // 経過時間により既に削除対象にしたファイルを除く。
       const remainingFiles = fileStats.filter(
         (f) => !filesToDelete.includes(f.name),
       );
       if (remainingFiles.length > retentionConfig.maxCount) {
         // Calculate how many excess files need to be deleted
+        // 超過分として削除するファイル数を求める。
         const excessCount = remainingFiles.length - retentionConfig.maxCount;
         // remainingFiles is already sorted oldest first, so delete from the start
+        // remainingFiles は最初から古い順なので、先頭から削除する。
         for (let i = 0; i < excessCount; i++) {
           filesToDelete.push(remainingFiles[i].name);
         }
@@ -477,6 +515,8 @@ export async function cleanupToolOutputFiles(
 
     // For now, continue to cleanup individual files in the root tool-outputs dir
     // but also scan and cleanup expired session subdirectories.
+    // 現時点では tool-outputs の直下にある個別ファイルを引き続き整理し、
+    // 期限切れのセッション用サブディレクトリも探して削除する。
     const subdirs = entries.filter(
       (e) => e.isDirectory() && e.name.startsWith('session-'),
     );
@@ -484,6 +524,8 @@ export async function cleanupToolOutputFiles(
       try {
         // Security: Validate that the subdirectory name is a safe filename part
         // and doesn't attempt path traversal.
+        // サブディレクトリ名が安全なファイル名の一部分として使え、親ディレクトリなどへの
+        // パスを含まないことを検証する。
         if (subdir.name !== sanitizeFilenamePart(subdir.name)) {
           runLogger.debug(
             `Skipping unsafe tool-output subdirectory: ${subdir.name}`,
@@ -505,7 +547,7 @@ export async function cleanupToolOutputFiles(
 
         if (shouldDelete) {
           await fs.rm(subdirPath, { recursive: true, force: true });
-          result.deleted++; // Count as one "unit" of deletion for stats
+          result.deleted++; // Count as one "unit" of deletion for stats （統計上は削除操作１件として数える。）
         }
       } catch (error) {
         if (!isNotFound(error)) {
@@ -516,6 +558,7 @@ export async function cleanupToolOutputFiles(
     }
 
     // Delete the files
+    // ファイルを削除する。
     for (const fileName of filesToDelete) {
       try {
         const filePath = path.join(toolOutputDir, fileName);
@@ -538,6 +581,7 @@ export async function cleanupToolOutputFiles(
     }
   } catch (error) {
     // Global error handler - don't let cleanup failures break startup
+    // 後片付けの失敗で起動が止まらないよう、一番外側でエラーを処理する。
     const errorMessage =
       error instanceof Error ? error.message : 'Unknown error';
     runLogger.warn(`Tool output cleanup failed: ${errorMessage}`);
@@ -552,6 +596,7 @@ const WEB_FETCH_SOURCE_NAME =
   /^webfetch-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.md$/i;
 
 /** Source-only expiry, independent of session retention; startup owns throttling/locking. */
+// 取得元ファイルだけを対象とする期限判定。セッションの保持設定とは独立し、頻度制限とロックは起動処理が管理する。
 export async function cleanupWebFetchSources(
   configRoot = Storage.getGlobalConfigDir(),
   now = Date.now(),
@@ -569,6 +614,8 @@ export async function cleanupWebFetchSources(
   };
   // Fixed depth: tmp / project / tool-outputs / session-* / webfetch-UUID.md.
   // Stream metadata only, without following child symlinks or reading page bodies.
+  // 探索する深さは tmp / project / tool-outputs / session-* / webfetch-UUID.md に固定する。
+  // 子のシンボリックリンクをたどらず、ページ本文も読まず、メタデータだけを順に処理する。
   const scan = async (dir: string, depth: number): Promise<void> => {
     try {
       if (!(await fs.lstat(dir)).isDirectory()) return;
@@ -603,6 +650,7 @@ export async function cleanupWebFetchSources(
   };
   try {
     // Only the configured root may itself resolve through a symlink.
+    // シンボリックリンク経由の解決を許すのは、設定されたルート自体だけ。
     await scan(path.join(await fs.realpath(configRoot), 'tmp'), 0);
   } catch (error) {
     failure(error);

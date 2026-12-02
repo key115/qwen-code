@@ -20,6 +20,7 @@ public class AuthenticateRequest extends Request<AuthenticateRequestParams> {
         private String methodId;
 
         // Getters and setters
+        // ゲッターとセッター
         public String getMethodId() {
             return methodId;
         }

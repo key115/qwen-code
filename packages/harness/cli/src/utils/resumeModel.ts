@@ -116,6 +116,10 @@ async function restoreGenerationFromResumeData(
   // currently composed reasoning block while restoring sampling fields.
   // An absent block (`--reasoning-effort auto`) also replaces transcript
   // reasoning, otherwise an old explicit effort would override the CLI default.
+  // CLI で指定した推論の強度はトランスクリプトの状態より優先する。
+  // サンプリングのフィールドを戻す間も、現在の推論設定ブロックを維持する。
+  // ブロックがない場合（`--reasoning-effort auto`）もトランスクリプトの
+  // 推論設定を置き換える。さもないと過去に明示した強度が CLI の既定値を上書きしてしまう。
   if (config.getCliReasoningEffort?.() !== undefined) {
     const currentReasoning = getPreferredGeneration(config, listed)?.reasoning;
     next = normalizeLlmGenerationConfig({
@@ -191,6 +195,9 @@ export async function restoreModelFromResumeData(
   // setModel restores per-model preferences, including clearing effort for an
   // unconfigured model. Snapshot the resolved CLI reasoning before the switch
   // so session overrides (including `auto`, `none`, and `ultracode`) survive.
+  // setModel はモデルごとの設定を復元し、未設定モデルの推論強度は消去する。
+  // 切り替え前に CLI で確定した推論設定を保存し、`auto`、
+  // `none`、`ultracode` を含むセッションの上書きを維持する。
   const hasCliEffort = config.getCliReasoningEffort?.() !== undefined;
   const previousModel = hasCliEffort
     ? await manager.getModel(currentModel)

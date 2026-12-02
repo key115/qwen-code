@@ -17,6 +17,26 @@
 //! `VideoMetadata` is the shape `RecordingSession` stamps into
 //! `session.json` after `stop()` — kept identical to the prior concrete
 //! `VideoRecorder::stop` return so the on-disk schema is unchanged.
+//!
+//! プラットフォーム共通の映像キャプチャ用インターフェース。
+//!
+//! 記録セッションは共通の `VideoBackend` トレイトを呼ぶ。
+//! 具体的な実装はプロセス起動時に各プラットフォームの
+//! クレートが選ぶ。現在は以下のとおり。
+//!
+//! - **macOS** は `platform_macos::video_sckit` から
+//! ネイティブの ScreenCaptureKit を使う。cua-driver 自身の
+//! 画面収録権限を継承し、追加の TCC 許可や子プロセスは不要。
+//! - **Windows／Linux** は `video_ffmpeg` で ffmpeg を子プロセスとして
+//! 起動し、`gdigrab` または `x11grab` を入力に、libx264 でエンコードする。
+//!
+//! 各プラットフォームの `main.rs` の起動処理が `set_video_backend_factory` を
+//! 呼んでファクトリーを登録する。`recording.rs` の
+//! `SCREENSHOT_FN` と `AX_SNAPSHOT_FN` と同じ接続方法である。
+//!
+//! `VideoMetadata` は、`RecordingSession` が `stop()` の後に
+//! `session.json` に書き込む形式。従来の具象実装 `VideoRecorder::stop` の
+//! 戻り値と同じ形を保ち、ディスク上のスキーマを維持する。
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -24,23 +44,37 @@ use std::sync::OnceLock;
 /// Finalized metadata returned by `VideoBackend::stop`. Mirrors the
 /// Swift impl's `FinalMetadata` so `session.json` carries the same
 /// shape across all backends.
+///
+/// `VideoBackend::stop` が返す確定済みメタデータ。
+/// Swift の `FinalMetadata` に合わせることで、どの
+/// バックエンドでも `session.json` が同じ形になる。
 #[derive(Debug, Clone)]
 pub struct VideoMetadata {
     pub path: PathBuf,
     /// Wall-clock duration the recorder was active.
+    ///
+    /// 録画していた実時間の長さ。
     pub duration_ms: u64,
     /// Whether the backend finalized the mp4 cleanly (playable file).
+    ///
+    /// バックエンドが mp4 の書き込みを正常に完了し、再生可能なファイルにできたかどうか。
     pub finalized: bool,
 }
 
 /// One active capture session. Owned by `RecordingSession` for the
 /// session's lifetime; `stop()` consumes it and finalizes the file.
+///
+/// 実行中のキャプチャセッション 1 件。`RecordingSession` がセッションの
+/// 存続中保持し、`stop()` が所有権を引き取ってファイルを確定する。
 pub trait VideoBackend: Send {
     fn stop(self: Box<Self>) -> anyhow::Result<VideoMetadata>;
 }
 
 /// Spawns a fresh `VideoBackend` writing to `output_path`. Registered
 /// once at startup via `set_video_backend_factory`.
+///
+/// `output_path` に書き込む新しい `VideoBackend` を起動する。
+/// `set_video_backend_factory` により起動時に一度登録する。
 pub trait VideoBackendFactory: Send + Sync {
     fn start(&self, output_path: &Path) -> anyhow::Result<Box<dyn VideoBackend>>;
 }
@@ -49,6 +83,9 @@ static VIDEO_BACKEND_FACTORY: OnceLock<Box<dyn VideoBackendFactory>> = OnceLock:
 
 /// Register the platform's video backend. Idempotent — subsequent calls
 /// are silently ignored, matching the other recording-callback setters.
+///
+/// プラットフォームの映像バックエンドを登録する。他の
+/// 記録用コールバックと同じく冪等で、2 回目以降は何もせずに戻る。
 pub fn set_video_backend_factory(factory: Box<dyn VideoBackendFactory>) {
     let _ = VIDEO_BACKEND_FACTORY.set(factory);
 }
@@ -57,6 +94,11 @@ pub fn set_video_backend_factory(factory: Box<dyn VideoBackendFactory>) {
 /// when no backend has been registered for this platform (treated by
 /// `RecordingSession` as "video failed to start" — the per-turn pipeline
 /// keeps running).
+///
+/// 登録済みのバックエンドで映像のキャプチャを
+/// 開始する。この OS 向けのバックエンドが未登録なら
+/// エラーを返す。`RecordingSession` は映像の
+/// 開始失敗とみなし、ターンごとの記録は継続する。
 pub fn start_video(output_path: &Path) -> anyhow::Result<Box<dyn VideoBackend>> {
     let factory = VIDEO_BACKEND_FACTORY
         .get()

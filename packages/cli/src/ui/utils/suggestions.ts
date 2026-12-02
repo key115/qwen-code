@@ -77,18 +77,27 @@ export function prepareSuggestionLabel(
   let after = '';
 
   // Case 1: Show the full string if it's expanded or already fits
+  //
+  // 日本語
+  // 1. 展開中か、もともと収まる場合は文字列全体を表示する。
   if (isExpanded || label.length <= MAX_SUGGESTION_LABEL_WIDTH) {
     before = label.slice(0, matchedIndex);
     match = label.slice(matchedIndex, matchedIndex + matchLength);
     after = label.slice(matchedIndex + matchLength);
   }
   // Case 2: The match itself is too long, so we only show a truncated portion of the match
+  //
+  // 日本語
+  // 2. 一致部分自体が長すぎる場合は、その一部だけを表示する。
   else if (matchLength >= MAX_SUGGESTION_LABEL_WIDTH) {
     match =
       label.slice(matchedIndex, matchedIndex + MAX_SUGGESTION_LABEL_WIDTH - 1) +
       '...';
   }
   // Case 3: Truncate the string to create a window around the match
+  //
+  // 日本語
+  // 3. 文字列を切り詰め、一致部分の周辺を表示する。
   else {
     const contextSpace = MAX_SUGGESTION_LABEL_WIDTH - matchLength;
     const beforeSpace = Math.floor(contextSpace / 2);

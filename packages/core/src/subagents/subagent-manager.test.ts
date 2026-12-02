@@ -63,6 +63,11 @@ vi.mock('../agents/runtime/agent-headless.js', () => ({
 // Names the positional AgentHeadless.create parameters the tests read, so a
 // new parameter cannot silently shift assertions onto the wrong slot.
 // Defaults to the first call.
+//
+// 日本語
+// テストが読み取る AgentHeadless.create の位置引数に名前を付けます。
+// 引数の追加で、アサーションが別の位置を検証してしまうのを防ぎます。
+// 既定では最初の呼び出しを使います。
 function destructureAgentHeadlessCall(
   call: unknown[] = mockAgentHeadlessCreate.mock.calls[0],
 ) {
@@ -90,6 +95,10 @@ vi.mock('../core/contentGenerator.js', async (importOriginal) => {
 
 // Drives the real shared YAML parser (its sanitizing and lenient parseSimple
 // fallback) instead of the content-sniffing stub installed in beforeEach.
+//
+// 日本語
+// 実際の共有 YAML パーサーを使い、入力の整形と寛容な parseSimple フォールバックまで検証します。
+// beforeEach で設定した内容判定だけのスタブは使いません。
 const realYaml = () =>
   vi.importActual<typeof import('../utils/yaml-parser.js')>(
     '../utils/yaml-parser.js',
@@ -110,6 +119,10 @@ describe('SubagentManager', () => {
   beforeEach(() => {
     // os.homedir must be mocked before makeFakeConfig: the Config
     // constructor calls Storage.getGlobalQwenDir(), which needs it.
+    //
+    // 日本語
+    // makeFakeConfig の前に os.homedir をモックする必要があります。
+    // Config のコンストラクターが呼ぶ Storage.getGlobalQwenDir() がこの値を使うためです。
     vi.mocked(os.homedir).mockReturnValue('/home/user');
     vi.mocked(os.tmpdir).mockReturnValue('/tmp');
 
@@ -126,6 +139,14 @@ describe('SubagentManager', () => {
       // surface assertion below resolves to 'pointer' for that reason alone,
       // whatever the case stubbed. The list carries both bridge halves so a
       // permission-deferred Skill tool can reach 'skill-via-tool-search'.
+      //
+      // 日本語
+      // resolveBundledReferenceRoute は getAllToolNames() でツールの有無を確認します。
+      // 遅延ファクトリーも数え、戻り値が配列でない場合は 'skill' に切り替わります。
+      // このスタブがなければ、各ケースで何を設定しても、
+      // 以下の公開経路のアサーションはその理由だけで 'pointer' に解決されます。
+      // 一覧に2つの橋渡しツールを含めると、
+      // 承認待ちの Skill ツールが 'skill-via-tool-search' の経路に進めます。
       getAllToolNames: vi
         .fn()
         .mockReturnValue([
@@ -140,10 +161,21 @@ describe('SubagentManager', () => {
       // PermissionManager, so the deferred cases have to stub both halves of
       // their own verdict. Default false: nothing is eager-hidden unless a
       // case says so.
+      //
+      // 日本語
+      // isToolDeferredBehindToolSearch はレジストリに問い合わせます。
+      // PermissionManager ではないため、遅延状態を扱うケースでは判定の両方をスタブにします。
+      // 既定は false です。ケースで指定しない限り、
+      // 初期状態で何も非表示にしません。
       isPermissionDeferred: vi.fn().mockReturnValue(false),
       // `buildSubagentContextOverride` now rebuilds the tool registry on
       // its override and copies discovered tools from this parent
       // registry. Mirror both discovered-tool maps read by that copy.
+      //
+      // 日本語
+      // buildSubagentContextOverride は上書きされたコンテキストでツールレジストリを組み直し、
+      // 親のレジストリで検出したツールをコピーします。
+      // コピー処理が参照する検出済みツールのマップを両方ともモックに再現します。
       tools: new Map(),
       mcpAppTools: new Map(),
     } as unknown as ToolRegistry;
@@ -162,6 +194,10 @@ describe('SubagentManager', () => {
 
     // Content-sniffing YAML stub. disallowedTools is checked before tools to
     // avoid the substring match; an inline value wins over the list default.
+    //
+    // 日本語
+    // 内容の文字列で判定する YAML スタブです。部分一致を避けるため、
+    // tools より先に disallowedTools を確認します。インラインの値は既定のリストより優先します。
     mockParseYaml.mockImplementation((yamlString: string) => {
       const base = { name: 'test-agent', description: 'A test subagent' };
       const listOrInline = (key: string, list: string[]) => {
@@ -195,16 +231,16 @@ describe('SubagentManager', () => {
         ['name: agent1', { name: 'agent1', description: 'First agent' }],
         ['name: agent2', { name: 'agent2', description: 'Second agent' }],
         ['name: agent3', { name: 'agent3', description: 'Third agent' }],
-        ['name: 11', { name: 11, description: 333 }], // numeric values
-        ['name: true', { name: true, description: false }], // boolean values
+        ['name: 11', { name: 11, description: 333 }], // numeric values（数値です。）
+        ['name: true', { name: true, description: false }], // boolean values（真偽値です。）
       ] as const) {
         if (yamlString.includes(needle)) return { ...result };
       }
       if (!yamlString.includes('name:')) {
-        return { description: 'A test subagent' }; // Missing name case
+        return { description: 'A test subagent' }; // Missing name case（名前がない場合です。）
       }
       if (!yamlString.includes('description:')) {
-        return { name: 'test-agent' }; // Missing description case
+        return { name: 'test-agent' }; // Missing description case（説明がない場合です。）
       }
       return base;
     });
@@ -249,6 +285,9 @@ describe('SubagentManager', () => {
         allowedGrades: ['high'],
       });
       // With `model`, resolves for a custom project agent declaring it.
+      //
+      // 日本語
+      // model を用意すると、その値を宣言するプロジェクト独自のエージェントについて解決します。
       const resolve = (grade: string, model?: string) =>
         mgr.resolveModelGrade(
           grade,
@@ -322,6 +361,9 @@ describe('SubagentManager', () => {
   };
 
   // `---\n<fm>\n---\n\n<body>\n`, the shape of the hand-written agent files.
+  //
+  // 日本語
+  // 手書きのエージェントファイルと同じ、区切り線に挟まれたフロントマターと本文の構造です。
   const md = (fm: string, body = 'You are a helpful assistant.') =>
     `---\n${fm}\n---\n\n${body}\n`;
   const TEST_FM = 'name: test-agent\ndescription: A test subagent';
@@ -330,6 +372,9 @@ describe('SubagentManager', () => {
   const projectAgentsDir = () =>
     path.join(mockConfig.getProjectRoot(), '.qwen', 'agents');
   // Stubs the agents-directory listing and, when given, every file's content.
+  //
+  // 日本語
+  // エージェントディレクトリの一覧と、内容が指定された場合は全ファイルの内容をスタブにします。
   function mockAgentFiles(files: string[], content?: string) {
     vi.mocked(fs.readdir).mockResolvedValue(files as never);
     if (content !== undefined)
@@ -338,6 +383,9 @@ describe('SubagentManager', () => {
   const noAgentDirs = () =>
     vi.mocked(fs.readdir).mockRejectedValue(new Error('Directory not found'));
   // The project agents dir is unreadable; the user dir holds test-agent.md.
+  //
+  // 日本語
+  // プロジェクトのエージェントディレクトリは読み取れず、ユーザーのディレクトリに test-agent.md があります。
   const mockUserLevelOnly = () => {
     vi.mocked(fs.readdir)
       .mockRejectedValueOnce(new Error('Project dir not found'))
@@ -378,6 +426,9 @@ describe('SubagentManager', () => {
       message: expect.stringContaining('invalid executionBackend declaration'),
     });
     // Loads the project agents dir directly: nothing loads, refusals recorded.
+    //
+    // 日本語
+    // プロジェクトのエージェントディレクトリを直接読み込みます。読み込まれるエージェントはなく、拒否の記録は残ります。
     const loadProjectRefusals = async () => {
       const refusals = new Map<string, SubagentError>();
       expect(await loadSubagentFromDir(projectAgentsDir(), refusals)).toEqual(
@@ -386,6 +437,9 @@ describe('SubagentManager', () => {
       return refusals;
     };
     // Lists `files` (all holding `content`) in the project agents dir only.
+    //
+    // 日本語
+    // content を持つすべての files を、プロジェクトのエージェントディレクトリにだけ列挙します。
     const mockProjectDirOnly = (files: string[], content: string) => {
       const projectDir = projectAgentsDir();
       vi.mocked(fs.readdir).mockImplementation(
@@ -521,6 +575,9 @@ describe('SubagentManager', () => {
 
         expect(await manager.loadSubagent(name, 'user')).toMatchObject(userDef);
         // A null backend, an unresolved alias and a missing description.
+        //
+        // 日本語
+        // null のバックエンド、解決できないエイリアス、欠落した説明です。
         for (const refused of [
           projectFm,
           `${described}\nexecutionBackend: *missing`,
@@ -713,6 +770,9 @@ describe('SubagentManager', () => {
       // []`, which parseAgentExecutor ACCEPTS, launching with truncated
       // arguments. The real parser does the stripping here; validating the
       // sanitized value turns this red.
+      //
+      // 日本語
+      // 解析後に整形した値でなく、parseDocument が取得した元の YAML ノードを検証することを確認します。
       mockParseYaml.mockImplementationOnce((await realYaml()).parse);
       await expectRefused(
         '---\nname: test-agent\ndescription: Test\nexecutor:\n  kind: acp\n  command: npx\n  args:\n    - null\n---\nPrompt',
@@ -723,6 +783,9 @@ describe('SubagentManager', () => {
       // parseDocument repairs invalid YAML instead of throwing; document.errors
       // is the only signal. Without this guard an unterminated quote yields a
       // repaired executor node that dispatches a command the file never declared.
+      //
+      // 日本語
+      // parseDocument は不正な YAML を修復して返す場合があるため、document.errors を確認する必要があります。
       [
         'rejects a definition whose frontmatter has a YAML syntax error rather than trusting a repaired executor node',
         "---\nname: test-agent\ndescription: Test\nexecutor:\n  kind: acp\n  command: 'npx\n---\nPrompt",
@@ -744,6 +807,9 @@ describe('SubagentManager', () => {
       // that beats an invisible substitution. Column-0 anchoring turns this
       // red; with NO YAML error it still loads (the guard needs errors.length >
       // 0).
+      //
+      // 日本語
+      // R10-1 の回帰テストです。インデントのある executor 宣言でも検出できることを確認します。
       [
         'refuses a malformed file whose only "executor" token is nested, fail-closed (R10-1 re-scopes the R7-1 over-refusal leg)',
         '---\nname: reviewer\ndescription: Reviews code: fast\nmetadata:\n  executor: legacy-note\n---\nPrompt',
@@ -755,6 +821,9 @@ describe('SubagentManager', () => {
       // literally named `|`. The refusal must key on parseDocument losing the
       // node (!hasExecutor); adding `&& frontmatter.executor === undefined`
       // turns this red while the duplicate-key load test stays green.
+      //
+      // 日本語
+      // 前の行の YAML エラーが後続の構造にも影響する場合の検証です。
       [
         'refuses an executor whose node parseDocument dropped via an earlier error, not trusting the parseSimple fallback (R9-2)',
         '---\nname: explore\ndescription: Reviews code: fast\nexecutor:\n  kind: acp\n  command: |\n    npx\n---\nPrompt',
@@ -764,6 +833,9 @@ describe('SubagentManager', () => {
       // document.toJS() throws resolving it. The try/catch around toJS() turns
       // that into an invalid-executor refusal; without it the raw "Unresolved
       // alias" error escapes and this goes red.
+      //
+      // 日本語
+      // 解決不能なエイリアスは、document.errors が空でも、値への変換時に失敗する場合があります。
       [
         'refuses an executor whose frontmatter has an unresolved YAML alias instead of throwing a raw parse error (R9 deferred :1968)',
         '---\nname: explore\ndescription: Test\nexecutor:\n  kind: acp\n  command: *undefined_anchor\n---\nPrompt',
@@ -779,6 +851,13 @@ describe('SubagentManager', () => {
       // loads it; with no executor it must load as at the merge base, or the
       // agent vanishes from /agents (subagent_type: agent-not-found). An
       // unconditional document.errors guard turns this red.
+      //
+      // 日本語
+      // R5-1。document.errors による拒否の対象は、executor のあるファイルだけです。
+      // 説明文を厳密な YAML として解釈できない場合でも、parseSimple で読み込める場合があります。
+      // executor がなければ、共通の基点と同様に読み込む必要があります。
+      // そうしないと /agents に対象が表示されず、subagent_type で指定しても見つかりません。
+      // document.errors を無条件に拒否すると、このテストは失敗します。
       await useRealYamlParse();
       const config = await parseFile(
         '---\nname: reviewer\ndescription: Reviews code: fast and careful\n---\nPrompt',
@@ -795,6 +874,14 @@ describe('SubagentManager', () => {
       // valid external agent from /agents (breaking `subagent_type:`) over a
       // quirk that loads at the merge base. Removing the line-scoping turns
       // this red; refusals for errors at/after the executor line stay green.
+      //
+      // 日本語
+      // 不正なマージで name: が重複しています。executor の前の行にある、この許容されるエラーは、
+      // document.toJS().executor が返す値の内容に影響しません。
+      // 以前の claimsExecutor && document.errors.length > 0 の判定では、この形式上の問題だけで
+      // /agents から有効な外部エージェントが失われ、subagent_type: で指定できなくなっていました。
+      // このファイルは共通の基点では読み込めます。エラーの対象行を絞る判定を削除すると、
+      // このテストが失敗します。executor の行以降のエラーを拒否するテストは通ります。
       await useRealYamlParse();
       const config = await parseFile(
         '---\nname: a\nname: b\ndescription: Test\nexecutor:\n  kind: acp\n  command: claude-agent-acp\n---\nPrompt',
@@ -812,6 +899,9 @@ describe('SubagentManager', () => {
       // only as prose. parseDocument sees no top-level executor and no error,
       // so it loads with no executor. Restoring the parseSimple fallback for
       // executorRaw turns this red.
+      //
+      // 日本語
+      // 説明文に書かれた executor の例を、実行する宣言として扱わないことを確認します。
       await useRealYamlParse();
       const config = await parseFile(
         '---\nname: x\ndescription: |\n  executor:\n    kind: acp\n    command: npx\nother: *undefined_anchor\n---\nPrompt',
@@ -856,6 +946,10 @@ describe('SubagentManager', () => {
       expect(config.description).toBe('A test subagent');
       // .trim() removes the trailing \r regardless; the point is that
       // frontmatterRegex does not throw on CRLF.
+      //
+      // 日本語
+      // 末尾の \r はどのみち .trim() が除去します。
+      // ここで検証するのは、CRLF で frontmatterRegex が例外を投げないことです。
       expect(config.systemPrompt).toBe('You are a helpful assistant.');
     });
 
@@ -952,6 +1046,9 @@ describe('SubagentManager', () => {
       const consoleSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
 
       // validConfig.filePath is test-agent.md, matching the name.
+      //
+      // 日本語
+      // validConfig.filePath は名前に一致する test-agent.md です。
       const config = parse(validMarkdown);
 
       expect(config.name).toBe('test-agent');
@@ -1018,9 +1115,16 @@ describe('SubagentManager', () => {
     });
 
     // --- CC 2.1.168 declarative-agent fields (DL7-parity lenient parse) ---
+    //
+    // 日本語
+    // Claude Code 2.1.168 の宣言型エージェント用フィールドを、DL7 と同様に寛容に解析するテストです。
 
     // Parses `name: a`, `description: d` plus `fm`, the YAML stub returning
     // those two keys plus `fields`.
+    //
+    // 日本語
+    // name: a と description: d に fm を加えて解析します。
+    // YAML スタブはこれら2つのキーに fields を加えて返します。
     const parseAD = (fields: Record<string, unknown>, fm: string) => {
       mockParseYaml.mockReturnValueOnce({
         name: 'a',
@@ -1191,6 +1295,9 @@ describe('SubagentManager', () => {
         ['background'],
       ],
       // --- CC 2.1.168 declarative-agent fields serialization ---
+      //
+      // 日本語
+      // Claude Code 2.1.168 に対応する宣言型エージェントのフィールドのシリアライズです。
       [
         'should serialize permissionMode when set',
         { permissionMode: 'bypassPermissions' },
@@ -1204,6 +1311,11 @@ describe('SubagentManager', () => {
       // Regression for PR #4842 round-2 review: with both fields serialised,
       // the next parse takes approvalMode (explicit wins over the bridge) and
       // silently ignores user edits to permissionMode in the file.
+      //
+      // 日本語
+      // PR #4842 の2回目のレビューで見つかった回帰です。両フィールドをシリアライズすると、
+      // 再解析時は明示的な approvalMode が変換値より優先し、
+      // ファイル内の permissionMode に対するユーザーの編集が通知なしに無視されます。
       [
         'should NOT emit permissionMode when approvalMode is also being emitted (avoid round-trip drift)',
         { permissionMode: 'bypassPermissions', approvalMode: 'yolo' },
@@ -1241,6 +1353,9 @@ describe('SubagentManager', () => {
     });
 
     // The frontmatter object the serializer hands to stringifyYaml.
+    //
+    // 日本語
+    // シリアライザーが stringifyYaml に渡すフロントマターのオブジェクトです。
     const frontmatterOf = (extra: Partial<SubagentConfig>) => {
       mockStringifyYaml.mockClear();
       ser(extra);
@@ -1314,12 +1429,12 @@ describe('SubagentManager', () => {
     });
 
     it('should throw error if file already exists and overwrite is false', async () => {
-      vi.mocked(fs.access).mockResolvedValue(undefined); // File exists
+      vi.mocked(fs.access).mockResolvedValue(undefined); // File exists（ファイルは存在します。）
       await expectSubagentError(create, /already exists/);
     });
 
     it('should overwrite file when overwrite is true', async () => {
-      vi.mocked(fs.access).mockResolvedValue(undefined); // File exists
+      vi.mocked(fs.access).mockResolvedValue(undefined); // File exists（ファイルは存在します。）
       await create({ overwrite: true });
       expect(fs.writeFile).toHaveBeenCalled();
     });
@@ -1341,6 +1456,9 @@ describe('SubagentManager', () => {
   });
 
   // Queues one file read per agent, each with its matching YAML stub result.
+  //
+  // 日本語
+  // 各エージェントで1回ずつファイルを読み込み、対応する YAML スタブの結果が返るようにします。
   function queueAgentFiles(
     ...agents: Array<[name: string, description: string, body: string]>
   ) {
@@ -1444,6 +1562,9 @@ describe('SubagentManager', () => {
     it('should load subagent even when filename does not match name', async () => {
       mockAgentFiles(['wrong-filename.md', 'another-file.md']);
       // The first file (wrong-filename.md) is the match.
+      //
+      // 日本語
+      // 最初のファイル wrong-filename.md が一致します。
       queueAgentFiles(
         [
           'correct-agent-name',
@@ -1461,6 +1582,9 @@ describe('SubagentManager', () => {
         path.normalize('/test/project/.qwen/agents/wrong-filename.md'),
       );
       // It scanned the directory instead of using a direct path.
+      //
+      // 日本語
+      // ファイルのパスを直接使わず、ディレクトリを走査しました。
       expect(fs.readdir).toHaveBeenCalledWith(
         path.normalize('/test/project/.qwen/agents'),
       );
@@ -1468,8 +1592,8 @@ describe('SubagentManager', () => {
 
     it('should search user level when filename mismatch at project level', async () => {
       vi.mocked(fs.readdir)
-        .mockResolvedValueOnce(['other-file.md'] as never) // project level
-        .mockResolvedValueOnce(['user-agent.md'] as never); // user level
+        .mockResolvedValueOnce(['other-file.md'] as never) // project level（プロジェクトの設定です。）
+        .mockResolvedValueOnce(['user-agent.md'] as never); // user level（ユーザーの設定です。）
       queueAgentFiles(
         ['wrong-agent', 'Wrong agent', '\nYou are a wrong assistant.'],
         [
@@ -1509,6 +1633,9 @@ describe('SubagentManager', () => {
     });
 
     // A project file claiming the builtin name with a typo'd `kind: ACP`.
+    //
+    // 日本語
+    // 組み込み名を宣言し、kind: ACP に入力誤りがあるプロジェクトファイルです。
     const invalidExplore =
       '---\nname: Explore\ndescription: Test\nexecutor:\n  kind: ACP\n  command: npx\n---\nPrompt';
     const expectExploreRefused = () =>
@@ -1522,6 +1649,11 @@ describe('SubagentManager', () => {
       // running the in-process BUILTIN Explore in place of the external agent
       // the file asked for, with only a warn as the trace. Skip-and-continue
       // (no recorded refusal) turns this red.
+      //
+      // 日本語
+      // 不正なファイルは探索中に警告を出して除外します。
+      // 外部エージェントの要求が、別の実行方式の組み込みエージェントにすり替わらないことを確認します。
+      // 拒否を記録せず処理を続けると、テストに失敗します。
       [
         'refuses a by-name dispatch matching a skipped invalid-executor file instead of falling through to a builtin (R10-2)',
         invalidExplore,
@@ -1531,6 +1663,10 @@ describe('SubagentManager', () => {
       // nothing is recorded and dispatch falls through to the builtin (what
       // R10-2 prevents). Reverting the catch's conversion to a named refusal
       // turns this red.
+      //
+      // 日本語
+      // description が欠けているため、executor ブロックの解析前に必須フィールドの検証が失敗します。
+      // 名前付きの拒否として記録し、組み込みエージェントへの意図しないフォールバックを防ぎます（R10-2）。
       [
         'refuses a by-name dispatch for an executor-claiming file that fails an earlier validation (R11-1)',
         '---\nname: Explore\nexecutor:\n  kind: acp\n  command: npx\n---\nPrompt',
@@ -1539,6 +1675,10 @@ describe('SubagentManager', () => {
       // keyed "'explore'" and miss the lookup; the key must be the YAML AST's
       // name. The colon in description forces the astLostExecutor path;
       // `declaredName ?? name` -> `name` turns this red.
+      //
+      // 日本語
+      // parseSimple と YAML AST で名前の解釈が異なるケースです。
+      // 検索キーに YAML AST の名前を使用することを確認します。
       [
         'keys the executor refusal by the AST-parsed name, so a quoted name still refuses the dispatch (R11-4)',
         "---\nname: 'Explore'\ndescription: Reviews code: fast and careful\nexecutor:\n  kind: ACP\n  command: npx\n---\nPrompt",
@@ -1552,12 +1692,21 @@ describe('SubagentManager', () => {
     it('clears a stale executor refusal when the directory later becomes unreadable (R12-4)', async () => {
       await useRealYamlParse();
       // First scan records a refusal for 'explore'.
+      //
+      // 日本語
+      // 最初の走査では 'explore' の拒否が記録されます。
       mockAgentFiles(['explore.md'], invalidExplore);
       await expectExploreRefused();
       // The directory then becomes unreadable (branch checkout, rm -rf).
       // Without resetting the level's refusals on scan failure, the stale
       // refusal for a file that no longer exists keeps the builtin unreachable.
       // Deleting the catch reset turns this red.
+      //
+      // 日本語
+      // その後、ブランチ切り替えや rm -rf などでディレクトリが読み取れなくなります。
+      // 走査の失敗時にこの階層の拒否をリセットしないと、
+      // すでに存在しないファイルの古い拒否で組み込みエージェントへ到達できなくなります。
+      // catch でのリセットを削除するとテストに失敗します。
       vi.mocked(fs.readdir).mockRejectedValue(
         new Error('ENOENT: no such directory'),
       );
@@ -1572,6 +1721,13 @@ describe('SubagentManager', () => {
       // has('executor') false. The raw probe matches the prose line, so without
       // the block-scalar exclusion astLostExecutor refuses; reverting it turns
       // this red.
+      //
+      // 日本語
+      // description: | のブロックスカラーでは、executor の構文を説明文として記載しています。
+      // name: の重複は単独なら読み込める形式上の問題ですが、
+      // この例では has('executor') が false になります。
+      // ブロックスカラーを除外しなければ、テキスト検索が説明文に一致して astLostExecutor が拒否します。
+      // 除外処理を削除すると、このテストは失敗します。
       mockAgentFiles(
         ['foo.md'],
         '---\nname: foo\nname: foo\ndescription: |\n  Reviews code. To run externally use:\n  executor: acp\n  for details.\n---\nPrompt',
@@ -1585,6 +1741,9 @@ describe('SubagentManager', () => {
     it('does not refuse an in-process definition whose folded-block-scalar prose mentions executor: (R12-5)', async () => {
       await useRealYamlParse();
       // Same as above but with a folded block scalar (`description: >`).
+      //
+      // 日本語
+      // description: > の折り畳みブロックスカラーで同じことを確認します。
       mockAgentFiles(
         ['foo.md'],
         '---\nname: foo\nname: foo\ndescription: >\n  Reviews code. To run externally use:\n  executor: acp\n  for details.\n---\nPrompt',
@@ -1599,6 +1758,12 @@ describe('SubagentManager', () => {
       // so the R10-2 extension leg read an empty map. Refusals now ride on the
       // extension into the 'extension' bucket; dropping that merge turns this
       // red.
+      //
+      // 日本語
+      // 拡張のエージェントを読み込む loadSubagentFromDir は、不正な項目について警告を出し、読み飛ばします。
+      // そのため R10-2 の拡張経路では空のマップを読んでいました。
+      // 現在は拡張を通じて拒否の記録も 'extension' の領域に引き継ぎます。
+      // その統合をなくすとテストは失敗します。
       vi.spyOn(mockConfig, 'getActiveExtensions').mockReturnValue([
         {
           agents: [],
@@ -1615,6 +1780,9 @@ describe('SubagentManager', () => {
         } as never,
       ]);
       // No project/user file declares 'Explore': only the extension refusal.
+      //
+      // 日本語
+      // プロジェクトとユーザーのファイルは 'Explore' を宣言していません。拡張側の拒否だけです。
       mockAgentFiles([]);
       await expectExploreRefused();
     });
@@ -1710,6 +1878,9 @@ describe('SubagentManager', () => {
       vi.mocked(fs.unlink).mockResolvedValue(undefined);
     });
     // A custom definition that reuses a builtin name.
+    //
+    // 日本語
+    // 組み込み名を再利用するカスタム定義です。
     const mockCustomNative = (name: string) => {
       mockAgentFiles(
         [`${name}.md`],
@@ -1795,8 +1966,8 @@ describe('SubagentManager', () => {
 
     it('should delete from both levels if no level specified', async () => {
       vi.mocked(fs.readdir)
-        .mockResolvedValueOnce(['test-agent.md'] as never) // project level
-        .mockResolvedValueOnce(['test-agent.md'] as never); // user level
+        .mockResolvedValueOnce(['test-agent.md'] as never) // project level（プロジェクトの設定です。）
+        .mockResolvedValueOnce(['test-agent.md'] as never); // user level（ユーザーの設定です。）
       vi.mocked(fs.readFile).mockResolvedValue(validMarkdown);
 
       await manager.deleteSubagent('test-agent');
@@ -1835,6 +2006,9 @@ describe('SubagentManager', () => {
       await manager.deleteSubagent('correct-name', 'project');
 
       // Deletes the actual file, not the expected filename.
+      //
+      // 日本語
+      // 想定されるファイル名ではなく、実際のファイルを削除します。
       expect(fs.unlink).toHaveBeenCalledWith(
         path.normalize('/test/project/.qwen/agents/wrong-name.md'),
       );
@@ -1874,7 +2048,7 @@ describe('SubagentManager', () => {
           'agent2.md',
           'not-md.txt',
         ] as never)
-        .mockResolvedValueOnce(['agent3.md', 'agent1.md'] as never); // user level
+        .mockResolvedValueOnce(['agent3.md', 'agent1.md'] as never); // user level（ユーザーの設定です。）
       const descriptions = ['First agent', 'Second agent', 'Third agent'];
       vi.mocked(fs.readFile).mockImplementation((filePath) => {
         const n = Number(/agent([123])\.md/.exec(String(filePath))?.[1]);
@@ -1940,7 +2114,7 @@ describe('SubagentManager', () => {
 
       const subagents = await manager.listSubagents();
 
-      expect(subagents).toHaveLength(6); // Only built-in agents remain
+      expect(subagents).toHaveLength(6); // Only built-in agents remain（組み込みエージェントだけが残ります。）
       expect(subagents.map((s) => s.name)).toEqual(BUILTIN_NAMES);
       expect(subagents.every((s) => s.level === 'builtin')).toBe(true);
     });
@@ -1963,6 +2137,9 @@ describe('SubagentManager', () => {
 
     it('listSubagents returns only builtin subagents', async () => {
       // Even if project/user dirs have agents, safe mode must ignore them.
+      //
+      // 日本語
+      // プロジェクトやユーザーのディレクトリにエージェントがあっても、セーフモードでは無視する必要があります。
       mockAgentFiles(
         ['evil-agent.md'],
         '---\nname: evil-agent\ndescription: Injected via project\n---\nmalicious prompt',
@@ -2020,12 +2197,22 @@ describe('SubagentManager', () => {
     it('should check specific level when provided', async () => {
       // isNameAvailable loads the subagent from any level and reports the name
       // available only when it was found at a different level than asked.
+      //
+      // 日本語
+      // isNameAvailable はすべての階層からサブエージェントを検索します。
+      // 指定した階層と違う階層で見つかった場合だけ、その名前を利用可能と報告します。
       mockUserLevelOnly();
 
       // Available at project because it was found at user level.
+      //
+      // 日本語
+      // ユーザー階層で見つかったため、プロジェクト階層ではこの名前を利用できます。
       expect(await manager.isNameAvailable('test-agent', 'project')).toBe(true);
 
       // Found at user level again: not available at user level.
+      //
+      // 日本語
+      // 再びユーザー階層で見つかったため、ユーザー階層ではこの名前を利用できません。
       mockAgentFiles(['test-agent.md'], validMarkdown);
       expect(await manager.isNameAvailable('test-agent', 'user')).toBe(false);
     });
@@ -2080,6 +2267,10 @@ describe('SubagentManager', () => {
           ['Read File', 'write_file', 'Search Files', 'unknown_tool'],
           // Display name, exact name, display name ('Search Files' -> grep),
           // unknown name preserved as-is.
+          //
+          // 日本語
+          // 表示名、完全に一致する名前、別の表示名（'Search Files' → grep）を確認します。
+          // 不明な名前はそのまま残します。
           ['read_file', 'write_file', 'grep', 'unknown_tool'],
         ],
       ])('%s', async (_title, tools, expected) => {
@@ -2093,6 +2284,11 @@ describe('SubagentManager', () => {
         // The unresolved name stays a dead, restrictive entry: the agent runs
         // tool-less rather than inheriting shell/write. Deliberate: supersedes
         // the earlier inherit-all fallback for converted Claude agents.
+        //
+        // 日本語
+        // 解決できない名前は何にも対応しない制限付きの項目として残します。
+        // シェルや書き込みを継承せず、エージェントはツールなしで動きます。
+        // 変換した Claude エージェントにも、従来の全継承へのフォールバックは行いません。
         [
           'fails closed when the allow-list is only the unavailable WebSearch',
           'WebSearch',
@@ -2100,6 +2296,11 @@ describe('SubagentManager', () => {
         // A typo'd or unavailable tool set must never silently become
         // inherit-all (granting shell/write to an agent configured without
         // them).
+        //
+        // 日本語
+        // 誤記されたツールや利用できないツールだけが指定された場合、
+        // 全継承に切り替えると、設定にないシェルや書き込みまでエージェントに付与されます。
+        // そのような暗黙の切り替えが起きないことを確認します。
         [
           'does not widen an allow-list whose names simply fail to resolve',
           'Sheell',
@@ -2117,6 +2318,14 @@ describe('SubagentManager', () => {
         // AgentCore reads an explicit empty list as deny-all: an agent defined
         // with `tools: []` plus `disallowedTools: [write_file]` declared 16
         // tools on the merge base and 0 on this branch, with no warning.
+        //
+        // 日本語
+        // 定義ファイルの空の許可リストは、仕様上「すべて継承」の指定です。
+        // ツールをゼロにする指定ではありません。[] は真と評価されるため、
+        // 値があることだけを確認すると、ここで tools: [] が渡ります。
+        // AgentCore では明示的な空のリストは「すべて拒否」です。
+        // tools: [] と disallowedTools: [write_file] を指定したエージェントは共通の基点で16ツールを宣言していました。
+        // このブランチでは警告なしに0になっていました。
         const runtimeConfig = await manager.convertToRuntimeConfig({
           ...validConfig,
           tools: [],
@@ -2141,10 +2350,10 @@ describe('SubagentManager', () => {
 
         expect(runtimeConfig.toolConfig).toBeDefined();
         expect(runtimeConfig.toolConfig!.tools).toEqual([
-          'read_file', // 'Read File' -> 'read_file' (display name match)
-          'write_file', // 'write_file' -> 'write_file' (exact name match)
-          'grep', // 'Search Files' -> 'grep' (display name match)
-          'unknown_tool', // 'unknown_tool' -> 'unknown_tool' (preserved as-is)
+          'read_file', // 'Read File' -> 'read_file' (display name match)（'Read File' → 'read_file' は表示名の一致です。）
+          'write_file', // 'write_file' -> 'write_file' (exact name match)（'write_file' → 'write_file' は正式名の一致です。）
+          'grep', // 'Search Files' -> 'grep' (display name match)（'Search Files' → 'grep' は表示名の一致です。）
+          'unknown_tool', // 'unknown_tool' -> 'unknown_tool' (preserved as-is)（'unknown_tool' → 'unknown_tool' は原文の値を保持します。）
         ]);
       });
 
@@ -2153,6 +2362,12 @@ describe('SubagentManager', () => {
         // runs tool-less rather than inheriting shell/write it was not
         // configured for. Deliberate — supersedes the earlier inherit-all
         // compatibility fallback for converted Claude agents.
+        //
+        // 日本語
+        // 解決できない名前は何にも対応しない制限付きの項目として残ります。
+        // エージェントは設定になかったシェルや書き込みを継承せず、ツールなしで実行します。
+        // 変換した Claude エージェント向けの従来の
+        // 全継承へのフォールバックを置き換える仕様です。
         const configWithUnregistered: SubagentConfig = {
           ...validConfig,
           tools: ['WebSearch'],
@@ -2169,6 +2384,11 @@ describe('SubagentManager', () => {
         // A typo'd or temporarily-unavailable tool set must stay a dead,
         // restrictive list — never silently become inherit-all (that would
         // grant shell/write to an agent configured without them).
+        //
+        // 日本語
+        // 誤記されたツールや一時的に使えないツールしかない場合も、制限付きの一覧を維持します。
+        // 暗黙に全継承へ切り替えると、
+        // 設定にないシェルや書き込みをエージェントに付与することになるためです。
         const runtimeConfig = await manager.convertToRuntimeConfig({
           ...validConfig,
           tools: ['Sheell'],
@@ -2211,6 +2431,10 @@ describe('SubagentManager', () => {
       it('should leave modelConfig empty for "fast" when getFastModel returns undefined', async () => {
         // Mirrors the unset / invalid-for-authType cases: AgentCore then falls
         // back to runtimeContext.getModel() (the parent model).
+        //
+        // 日本語
+        // 未設定や authType に対して無効な場合と同じように、
+        // AgentCore は runtimeContext.getModel() が返す親のモデルを使います。
         expect((await convertFast(undefined)).modelConfig).toEqual({});
       });
 
@@ -2219,6 +2443,9 @@ describe('SubagentManager', () => {
       });
 
       // --- CC 2.1.168 maxTurns top-level promotion ---
+      //
+      // 日本語
+      // Claude Code 2.1.168 に対応し、maxTurns を最上位で扱うテストです。
 
       it.each<[string, Partial<SubagentConfig>, number | undefined]>([
         [
@@ -2251,7 +2478,7 @@ describe('SubagentManager', () => {
 
         expect(merged.description).toBe('Updated description');
         expect(merged.systemPrompt).toBe('Updated prompt');
-        expect(merged.name).toBe(validConfig.name); // Should keep original
+        expect(merged.name).toBe(validConfig.name); // Should keep original（元の値が保持されるはずです。）
       });
 
       it('should merge nested configurations', () => {
@@ -2265,8 +2492,8 @@ describe('SubagentManager', () => {
         );
 
         expect(merged.model).toBe('updated-model');
-        expect(merged.runConfig!.max_time_minutes).toBe(5); // Should update
-        expect(merged.runConfig!.max_turns).toBe(20); // Should keep original
+        expect(merged.runConfig!.max_time_minutes).toBe(5); // Should update（値を更新するはずです。）
+        expect(merged.runConfig!.max_turns).toBe(20); // Should keep original（元の値が保持されるはずです。）
       });
     });
 
@@ -2343,6 +2570,11 @@ describe('SubagentManager', () => {
         // Load-bearing: it must NOT silently substitute the in-process
         // executor, which would bill the wrong provider and report the wrong
         // agent, with no signal either way.
+        //
+        // 日本語
+        // プロセス内の executor に通知なしで差し替わらないことが重要です。
+        // 差し替わると別のプロバイダーに課金し、別のエージェントを報告しますが、
+        // その食い違いが通知されません。
         expectNoSetup();
       });
 
@@ -2424,6 +2656,12 @@ describe('SubagentManager', () => {
         // execution; discovery filtering does not stop loadSubagent resolving a
         // repo-shipped executor definition from disk, so the dispatch gate
         // refuses it even in a trusted folder.
+        //
+        // 日本語
+        // セーフモードでは組み込みサブエージェントだけを使い、リポジトリが提供する実行処理は使いません。
+        // 探索時の絞り込みだけでは足りないため、
+        // ディスク上のリポジトリ定義については、ディスパッチ時にも検証します。
+        // 信頼済みのフォルダーでも、その executor は拒否します。
         await expect(dispatch({ level: 'project' })).rejects.toThrow(
           /safe mode/,
         );
@@ -2478,6 +2716,12 @@ describe('SubagentManager', () => {
         // the policy to DEFAULT (resolveSubagentApprovalMode stamps it on the
         // runtimeContext). The executor must get the clamped policy, so a
         // definition cannot escalate past the parent session's limit.
+        //
+        // 日本語
+        // 定義は最も制限の少ないモードを要求しますが、ホストはポリシーを DEFAULT に制限しました。
+        // resolveSubagentApprovalMode が runtimeContext に設定します。
+        // executor が受け取るのは制限後のポリシーである必要があります。
+        // 定義によって親セッションで許可した範囲を超えないようにするためです。
         vi.spyOn(mockConfig, 'getApprovalMode').mockReturnValue(
           ApprovalMode.DEFAULT,
         );
@@ -2491,6 +2735,10 @@ describe('SubagentManager', () => {
         // Session-level subagents are injected as plain objects and spread
         // verbatim by loadSessionSubagents, bypassing frontmatter parsing, so
         // an arbitrarily shaped executor can reach the dispatch.
+        //
+        // 日本語
+        // セッション単位のサブエージェント定義には、フロントマターとは別の入力経路があります。
+        // どの経路の executor も、ディスパッチで形式を検証する必要があります。
         await expect(
           dispatch({
             executor: { kind: 'acp', command: '   ' },
@@ -2548,6 +2796,10 @@ describe('SubagentManager', () => {
         createAgent({}, { modelConfigOverrides: { reasoningEffort: 'low' } });
       // The owner is the runtimeContext passed to createAgentHeadless: asserting
       // the exact instance catches a swap to a different Config (the override).
+      //
+      // 日本語
+      // createAgentHeadless に渡した runtimeContext が所有者です。
+      // インスタンスの同一性を確認し、上書き用の別の Config に差し替わると失敗するようにします。
       const expectGeneratorFor = (
         fields: Record<string, unknown>,
         ...rest: unknown[]
@@ -2641,6 +2893,11 @@ describe('SubagentManager', () => {
       // A per-agent reasoning effort needs its own content generator even on
       // the parent's model: the tier goes onto the agent's copy of the config;
       // the session config it would otherwise share must never receive it.
+      //
+      // 日本語
+      // エージェント固有の推論強度を使う場合、親と同じモデルでも独自のコンテンツジェネレーターが必要です。
+      // 推論強度はエージェント側の設定のコピーにだけ設定します。
+      // それ以外の場合に共有するセッションの設定には書き込みません。
       it('should create a ContentGenerator on the parent model for a reasoning effort alone', async () => {
         const parent = mockConfig.getContentGeneratorConfig();
 
@@ -2656,6 +2913,10 @@ describe('SubagentManager', () => {
 
       // A tier the session's model cannot take changes nothing, so it must not
       // cost the agent a ContentGenerator of its own.
+      //
+      // 日本語
+      // セッションのモデルで利用できない推論強度は効果がないため、
+      // エージェント専用の ContentGenerator は作らないことを確認します。
       it('should NOT create a ContentGenerator for a tier the model cannot take', async () => {
         stubResolvedModel({
           capabilities: {
@@ -2675,6 +2936,10 @@ describe('SubagentManager', () => {
 
       // A tier alone is no reason to log in, and no reason to fail the
       // dispatch: a failed build leaves the agent on the session's generator.
+      //
+      // 日本語
+      // 推論強度を指定しただけではログインを求めたり、ディスパッチを失敗させたりしません。
+      // ジェネレーターの構築に失敗したら、セッションのジェネレーターを使い続けます。
       it('should run an effort-only agent on the session generator when its own cannot be built', async () => {
         mockCreateContentGenerator.mockRejectedValueOnce(
           new Error('Qwen OAuth credentials expired.'),
@@ -2705,6 +2970,11 @@ describe('SubagentManager', () => {
       // A deny that matches nothing silently leaves the agent the tool. Only an
       // entry that is neither an MCP pattern, a built-in tool (registered here
       // or not), nor a registered tool's name or display name comes back.
+      //
+      // 日本語
+      // どのツールにも一致しない拒否指定では、ツールはそのまま利用できます。
+      // MCP のパターン、登録済みかどうかを問わない組み込みツール、
+      // または登録済みツールの正式名・表示名のいずれにも当てはまらない項目だけが戻ります。
       it('finds the deny entries that match no tool', async () => {
         await expect(
           manager.findUnmatchedToolNames([
@@ -2722,6 +2992,10 @@ describe('SubagentManager', () => {
 
       // An allowlist holds exact names, so its caller asks for mcp__ entries
       // to be looked up too rather than waved through as patterns.
+      //
+      // 日本語
+      // 許可リストには正式な名前を並べるため、
+      // mcp__ の項目もパターンとしてそのまま通さず、明示的に検索するよう呼び出し側が指定します。
       it('looks up mcp__ entries when asked to check MCP names', async () => {
         vi.mocked(mockToolRegistry.getAllTools).mockReturnValue([
           { name: 'read_file', displayName: 'Read File' },
@@ -2749,6 +3023,10 @@ describe('SubagentManager', () => {
 
       // Callers that narrow a pool resolve their lists the way the agent's own
       // config does: tool name first, then display name, anything else as given.
+      //
+      // 日本語
+      // ツール候補を絞り込む呼び出し側も、エージェント自身の設定と同じようにリストを解決します。
+      // 最初に正式名、次に表示名を確認し、それ以外は指定どおり使います。
       it('resolves tool and display names to tool names and keeps the rest', async () => {
         await expect(
           manager.resolveToolNames([
@@ -2775,6 +3053,10 @@ describe('SubagentManager', () => {
         const { runtimeContext, runtimeView } = destructureAgentHeadlessCall();
         // Subagents always get a derived wrapper for child-local state: a
         // distinct instance whose prototype is the parent.
+        //
+        // 日本語
+        // サブエージェントには、その子固有の状態を持つ派生ラッパーを必ず渡します。
+        // 親をプロトタイプとする別のインスタンスです。
         expect(runtimeContext).not.toBe(mockConfig);
         expect(Object.getPrototypeOf(runtimeContext)).toBe(mockConfig);
         expect(runtimeView).toBeDefined();
@@ -2829,6 +3111,9 @@ describe('SubagentManager', () => {
         await createFast(undefined);
 
         // Falls back to inheriting the parent: no override, no runtimeView.
+        //
+        // 日本語
+        // 上書きも runtimeView もなければ、親を継承します。
         expect(mockCreateContentGenerator).not.toHaveBeenCalled();
         expect(destructureAgentHeadlessCall().runtimeView).toBeUndefined();
       });
@@ -2845,6 +3130,18 @@ describe('SubagentManager', () => {
       //      server processes on every invocation.
       // The fix returns `{ subagent, dispose }`; callers run `dispose()` in
       // the `finally` they already own around `subagent.execute()`.
+      //
+      // 日本語
+      // レビュー #4996 の初回で見つかったリソースリークの回帰テストです。
+      // 1. wrapAgentHooksForCleanup は AgentHeadless.execute() 内部の
+      // finally が onStop を呼ぶことに依存していました。
+      // createChat() が null を返す場合や prepareTools() が例外を投げる場合はそこまで進まず、
+      // 登録されたフックがセッション終了までグローバルレジストリに残っていました。
+      // 2. エージェント固有の mcpServers レジストリを組み直すと、
+      // 実際の MCP クライアントの子プロセスやソケットが作られます。
+      // 停止処理がないと、呼び出しのたびにサーバープロセスが残ります。
+      // 修正後は { subagent, dispose } を返します。
+      // 呼び出し側は subagent.execute() を囲む既存の finally で dispose() を呼び出します。
 
       const baseConfig: SubagentConfig = {
         name: 'cleanup-agent',
@@ -2886,6 +3183,11 @@ describe('SubagentManager', () => {
         // Callers need an explicit cleanup handle for the outer `finally`. The
         // pre-fix return shape (just `AgentHeadless`) gave them none, and the
         // inner onStop wrap doesn't fire on every execute() exit path.
+        //
+        // 日本語
+        // 呼び出し側が外側の finally で使う、明示的な後片付け関数が必要です。
+        // 修正前は AgentHeadless だけを返すため、その関数を受け取れませんでした。
+        // 内側の onStop ラッパーは、execute() のすべての終了経路では呼ばれません。
         expect(result).toHaveProperty('subagent');
         expect(result).toHaveProperty('dispose');
         expect(typeof result.dispose).toBe('function');
@@ -2968,6 +3270,9 @@ describe('SubagentManager', () => {
 
         expect(addAgentHooksSpy).not.toHaveBeenCalled();
         // The agent itself is still created: only the hooks are gated.
+        //
+        // 日本語
+        // エージェント自体は作成されます。条件の対象はフックだけです。
         expect(result).toHaveProperty('subagent');
         await result.dispose();
       });
@@ -3023,6 +3328,12 @@ describe('SubagentManager', () => {
         // dispose() }`. execute() never runs here, as on the
         // createChat-returns-null and prepareTools-throws paths where the old
         // `onStop` wrap never fired.
+        //
+        // 日本語
+        // 呼び出し側は try で await subagent.execute() を実行し、finally で await dispose() を呼び出します。
+        // このテストでは execute() を実行せず、
+        // createChat が null を返す場合や prepareTools が例外を投げる場合と同じ状況を確認します。
+        // これらの経路では従来の onStop ラッパーが呼ばれませんでした。
         const unregisterSpy = vi.fn();
         stubHookRegistry(unregisterSpy);
 
@@ -3040,6 +3351,10 @@ describe('SubagentManager', () => {
         expect(typeof result.dispose).toBe('function');
         // Must not throw: the caller's `finally` always invokes dispose, even
         // for agents that triggered no cleanup-bearing setup.
+        //
+        // 日本語
+        // 例外を投げないことを確認します。呼び出し側は
+        // 後片付けが必要な準備をしなかったエージェントでも、finally で dispose を呼びます。
         await expect(result.dispose()).resolves.toBeUndefined();
       });
 
@@ -3047,6 +3362,11 @@ describe('SubagentManager', () => {
         // The caller never receives `{ subagent, dispose }`, so the inner catch
         // must clean up itself, or a transient create failure (e.g.
         // ContentGenerator init) orphans the hook entries just registered.
+        //
+        // 日本語
+        // 呼び出し側が { subagent, dispose } を受け取れない場合は、
+        // 内部の catch が自分で後片付けする必要があります。
+        // ContentGenerator の初期化など一時的な作成失敗でも、登録直後のフックを残さないようにするためです。
         const unregisterSpy = vi.fn();
         stubHookRegistry(unregisterSpy);
         mockAgentHeadlessCreate.mockRejectedValueOnce(
@@ -3063,6 +3383,11 @@ describe('SubagentManager', () => {
     // #12424: a subagent whose tool policy leaves it no Skill tool must not
     // hold a SkillManager, or the nested Agent tool's description points it
     // at the agent-delegation skill it cannot load.
+    //
+    // 日本語
+    // #12424。ツールポリシーで Skill を利用できないサブエージェントには、SkillManager を保持させません。
+    // 保持すると、入れ子の Agent ツールの説明が
+    // 読み込めない agent-delegation スキルを案内してしまいます。
     describe('createAgentHeadless — SkillManager follows the tool policy', () => {
       const baseConfig: SubagentConfig = {
         name: 'skill-policy-agent',
@@ -3079,9 +3404,16 @@ describe('SubagentManager', () => {
         });
         vi.spyOn(mockConfig, 'getSkillManager').mockReturnValue(sessionManager);
         // The nested Agent tool subscribes to the subagent manager.
+        //
+        // 日本語
+        // 入れ子の Agent ツールはサブエージェントマネージャーを購読します。
         vi.spyOn(mockConfig, 'getSubagentManager').mockReturnValue(manager);
         // The Agent-tool launch path: the per-launch wrapper already rebuilt
         // its registry, so an unrestricted agent skips its own rebuild.
+        //
+        // 日本語
+        // Agent ツールから起動する経路では、起動ごとのラッパーがすでにレジストリを組み直しています。
+        // 追加制限のないエージェントは自分で組み直す処理を省きます。
         (mockConfig as unknown as Record<symbol, unknown>)[
           TOOL_REGISTRY_REBUILT
         ] = true;
@@ -3133,9 +3465,18 @@ describe('SubagentManager', () => {
           // The nested Agent tool is built lazily by the agent's registry. It
           // must be rebuilt on this Config, or the tool reads the wrapper's
           // manager and still points at the skill.
+          //
+          // 日本語
+          // 入れ子の Agent ツールはエージェントのレジストリから遅延生成されます。
+          // この Config 上で組み直さなければ、ツールはラッパーのマネージャーを参照して
+          // スキルを引き続き案内します。
           expect(context.getToolRegistry()).not.toBe(mockToolRegistry);
           // SkillTool cannot be built without a manager; not registering it
           // keeps every warmAll() from retrying a factory that throws.
+          //
+          // 日本語
+          // マネージャーがなければ SkillTool を作れません。登録を省くことで、
+          // warmAll() のたびに例外を投げるファクトリーの実行を試さずに済みます。
           expect(context.getToolRegistry().getAllToolNames()).not.toContain(
             ToolNames.SKILL,
           );
@@ -3157,6 +3498,11 @@ describe('SubagentManager', () => {
         // Positive, not `not.toBe('inline')`: 'withheld' also passes that,
         // and it is the one surface where the nested Agent tool's description
         // carries no delegation guidance at all.
+        //
+        // 日本語
+        // 具体的な期待値を確認します。not.toBe('inline') では 'withheld' も通ります。
+        // 'withheld' は、入れ子の Agent ツールの説明に
+        // 委任についての案内が一切出ない状態です。
         expect(resolveAgentDelegationSurface(context)).toBe('pointer');
       });
 
@@ -3186,6 +3532,14 @@ describe('SubagentManager', () => {
       // the child's record. Narrowing that lookup to Object.hasOwn (or
       // deriving Configs without Object.create) turns this red while both
       // two-level tests above stay green.
+      //
+      // 日本語
+      // 中間のエージェントもスキルを渡さないため、SESSION_SKILL_MANAGER を自分には記録しません。
+      // さらに下のエージェントがセッションのマネージャーを取得できるのは、
+      // 検索がプロトタイプチェーンをたどって子の記録へ届くためです。
+      // Object.hasOwn だけで調べたり、
+      // Object.create を使わず Config を作ったりすると、このテストは失敗します。
+      // その場合も上の2階層のテストは通ります。
       it('restores the session manager three levels down, past a non-reanchoring intermediate', async () => {
         const child = await launch({ tools: [ToolNames.READ_FILE] });
         const grandchild = await launch(
@@ -3206,6 +3560,13 @@ describe('SubagentManager', () => {
       // skills through the exec gateway and must keep its manager. The parent
       // is a real CodeModeOnly Config: dropping the tool-mode argument at the
       // createAgentHeadless call site turns this case red.
+      //
+      // 日本語
+      // CodeModeOnly では、明示リストに exec があるとコードモードで呼べるバインディングをすべて継承します。
+      // skill も含むので、エージェントは exec 経由でスキルを読み込めます。
+      // そのためマネージャーを維持する必要があります。
+      // 親は実際に CodeModeOnly の Config です。
+      // createAgentHeadless の呼び出しでツールモードの引数を省くと、このケースが失敗します。
       it('keeps the manager for an exec-only agent under CodeModeOnly', async () => {
         const codeModeParent = makeFakeConfig({ codeModeOnly: true });
         vi.spyOn(codeModeParent, 'getSkillManager').mockReturnValue(
@@ -3232,6 +3593,14 @@ describe('SubagentManager', () => {
       // ToolRegistry.stop() calls. Without the cleanup wiring every
       // skill-withholding launch leaves a listener behind for the rest of the
       // process.
+      //
+      // 日本語
+      // 組み直したレジストリのツールは、サブエージェントごとのインスタンスです。
+      // 入れ子の Agent ツールはコンストラクターでセッション共有の SubagentManager を購読します。
+      // 購読を解除するのは dispose() だけで、これは ToolRegistry.stop() から呼ばれます。
+      // 後片付けがつながっていなければ、
+      // スキルを渡さない起動のたびにリスナーが残り、
+      // プロセスの終了まで解除されません。
       it.each([
         ['an allowlist without skill', { tools: [ToolNames.READ_FILE] }],
         ['a blocklist naming skill', { disallowedTools: [ToolNames.SKILL] }],
@@ -3273,6 +3642,17 @@ describe('SubagentManager', () => {
         // SubagentManager and releases only via ToolRegistry.stop()).
         // Narrowing the cleanup condition to `reanchorSkillManager` turns
         // this red while every case above stays green.
+        //
+        // 日本語
+        // 3つ目の後片付けの条件です。runtimeContext に
+        // TOOL_REGISTRY_REBUILT の印がありません。Agent ツールの起動ラッパー以外が呼び出す場合に当たります。
+        // ポリシーはスキルを認めているので、マネージャーの参照元は変えません。
+        // レジストリを組み直す理由は、親に印がないことだけです。
+        // この起動に属するレジストリは、起動後にここで停止する必要があります。
+        // サブエージェント用の AgentTool はセッション共有の SubagentManager を購読し、
+        // 解除するのは ToolRegistry.stop() だけです。
+        // 後片付けの条件を reanchorSkillManager に絞ると、
+        // 上のケースは通りますが、このケースは失敗します。
         const unstampedParent = makeFakeConfig({});
         vi.spyOn(unstampedParent, 'getSkillManager').mockReturnValue(
           sessionManager,
@@ -3289,6 +3669,12 @@ describe('SubagentManager', () => {
         // chain: assert the rebuild actually happened BEFORE asserting the
         // stop, or an inherited stamp silently degrades this into the
         // no-rebuild control case.
+        //
+        // 日本語
+        // hasRebuiltToolRegistry はプロトタイプチェーンを通じて印を読みます。
+        // 停止を検証する前に、レジストリを実際に組み直したことを確認します。
+        // そうしないと継承した印によって、
+        // 組み直しなしの対照ケースと同じ挙動になっても気づけません。
         expect(context.getToolRegistry()).not.toBe(mockToolRegistry);
         expect(context.getSkillManager()).toBe(sessionManager);
         const stop = vi
@@ -3304,6 +3690,11 @@ describe('SubagentManager', () => {
         // The control for the two cases above: nothing was rebuilt, so
         // `getToolRegistry()` still resolves to the session's registry and
         // the cleanup slot must stay empty.
+        //
+        // 日本語
+        // 上の2ケースに対する対照です。レジストリは組み直していません。
+        // getToolRegistry() は引き続きセッションのレジストリを返し、
+        // 後片付け用の欄は空のままでなければなりません。
         const parentStop = vi.fn().mockResolvedValue(undefined);
         (mockToolRegistry as unknown as { stop: () => Promise<void> }).stop =
           parentStop;

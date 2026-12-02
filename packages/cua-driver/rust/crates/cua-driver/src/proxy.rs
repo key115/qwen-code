@@ -15,6 +15,25 @@
 //!   line-delimited JSON UDS protocol, owned by `crate::serve`.
 //!   Putting the proxy here avoids `mcp-server → cua-driver` reverse
 //!   coupling.
+//!
+//! SDK が直接所有するランタイムとサービスが所有するランタイムを、MCP の標準入出力に接続するアダプター。
+//!
+//! クライアントからは、常に通常の標準入出力サーバーに見える。
+//! プラットフォームと明示的に指定された起動オプションに応じて、アダプターが SDK ランタイムを
+//! 直接所有する場合と、ランタイムを所有するサービスに要求を転送する場合がある。
+//!
+//! macOS では、CLI はデーモンが `LaunchServices` のもとで動作するようにできる。
+//! これにより、TCC は権限の帰属先を正しく判定できる。
+//! 組み込みホストが専用のサービスを明示的に起動することもできる。
+//! どちらの場合も MCP クライアントが受け取る JSON-RPC メッセージの
+//! 形式は同じで、ランタイムの所有者の違いは見えない。
+//!
+//! この処理を `cua-driver` に置く理由。
+//! `cua_driver_core::server` は共通の JSON-RPC プロトコルを
+//! 定義しており、プロキシはクライアント側でそのプロトコルを使う。
+//! 一方、サーバー側で使うのは `crate::serve` が担当するデーモンの
+//! プロトコルで、Unix ドメインソケット上で改行区切りの JSON をやり取りする。
+//! ここに置くことで `mcp-server → cua-driver` の逆向きの依存を避けられる。
 
 use std::sync::Arc;
 
@@ -35,10 +54,20 @@ use crate::serve::{is_daemon_listening, send_request, DaemonRequest, ToolObserva
 /// The runtime lives exactly as long as stdin: EOF ends every observed public
 /// session, drains admitted work through `shutdown`, and releases process
 /// ownership before returning.
+///
+/// SDK が所有するランタイム上で、標準入出力を使う MCP を直接実行する。
+///
+/// Windows と Linux では、接続先サービスが明示されていない場合にこの経路を使う。
+/// ランタイムの寿命は標準入力と一致する。
+/// EOF を受けると、それまでに確認したすべての公開セッションを終了し、`shutdown` で
+/// 受け付け済みの処理が終わるのを待ち、プロセスの所有権を解放してから戻る。
 pub async fn run_direct(driver: Arc<cua_driver_sdk::CuaDriver>) -> anyhow::Result<()> {
     // Direct stdio is an action endpoint just like `serve`; enforce the same
     // admin lock, bounded-manifest approval/expiry, and legacy-approval
     // consistency before the first request can be read.
+    // 標準入出力で直接受け付ける場合も、`serve` と同じく操作の実行を担う。
+    // 最初の要求を読み取る前に、管理者ロック、範囲を限定したマニフェストの
+    // 承認と有効期限、旧方式の承認との整合性について、同じ検査を行う。
     cua_driver_core::authorization::validate_startup_authorization()?;
     validate_configured_policy()?;
     let sdk = crate::sdk_adapter::SdkAdapter::load(driver.clone()).await?;
@@ -165,6 +194,17 @@ fn apply_direct_session_identity(request: &mut Request, transport_session: &str)
 /// clear startup error instead of a "successful" handshake that
 /// advertises zero tools and then errors on every call. Matches
 /// Swift `makeProxy`'s `fetchProxyToolList` pre-check.
+///
+/// MCP の標準入出力プロキシを実行する。
+/// 標準入力から JSON-RPC を 1 行ずつ読み、各 `tools/list` と `tools/call` の要求本体を
+/// `socket_path` にあるデーモンへ転送し、その応答を JSON-RPC の形式に整えて書き戻す。
+///
+/// メソッドの実行をデーモンへ委ねつつ、EOF、解析エラー、通知、応答についてはコアプロトコルの規則に従う。
+///
+/// デーモンに接続できなければ起動時点でエラーを返す。
+/// これにより、ツールが 0 件のままハンドシェイクだけが成功し、その後のすべての
+/// 呼び出しに失敗する事態を避け、MCP クライアントに起動失敗を明示できる。
+/// Swift の `makeProxy` が `fetchProxyToolList` で行う事前確認に対応する。
 pub async fn run_proxy(socket_path: String) -> anyhow::Result<()> {
     validate_configured_policy()?;
     if !is_daemon_listening(&socket_path) {
@@ -176,6 +216,8 @@ pub async fn run_proxy(socket_path: String) -> anyhow::Result<()> {
     // A selected service may outlive the CLI package that launched this
     // proxy. Refuse an incompatible contract before creating the control
     // binding or forwarding any action.
+    // 選択されたサービスは、このプロキシを起動した CLI パッケージより長く稼働することがある。
+    // 制御接続を確立したり操作を転送したりする前に、互換性のない契約を拒否する。
     let compatibility_client = cua_driver_sdk::CuaDriver::connect(Some(socket_path.clone()))?;
     compatibility_client.metadata().await?;
 
@@ -186,6 +228,12 @@ pub async fn run_proxy(socket_path: String) -> anyhow::Result<()> {
     // a `session_end` signal. Dep-free `pid + start-nanos` is sufficient for
     // daemon-local uniqueness over this proxy's lifetime (no `uuid` crate dep
     // for one mint).
+    // この MCP セッションの ID はプロキシの起動時に一度だけ発行する。
+    // プロキシの 1 プロセスが MCP の 1 セッションに対応し、デーモンはその終了後も存続する。
+    // 転送する各要求にこの ID を付けることで、デーモンは録画や設定の上書きなどを
+    // セッションにひも付けて管理し、切断時に `session_end` を受けて後片付けできる。
+    // このプロキシの存続中にデーモン内で一意であればよいので、依存の要らない `pid + start-nanos` で足りる。
+    // 一度の ID 発行のために `uuid` クレートを追加する必要はない。
     let session_id = mint_session_id();
     debug!(session_id = %session_id, "proxy session minted");
 
@@ -206,6 +254,22 @@ pub async fn run_proxy(socket_path: String) -> anyhow::Result<()> {
     // The daemon must acknowledge `session_begin` before the proxy accepts tool
     // calls. Besides lifecycle cleanup, that registered control channel is the
     // trust boundary used by destructive `browser_prepare` calls.
+    // デーモンへの制御接続を 1 本だけ開き、プロキシの存続中は開いたままにする。
+    // `send_request` がツール呼び出しごとに開閉する接続とは別に保つ。
+    // `session_begin` を 1 行送信した後は読み取り待ちに入り、
+    // それ以降は書き込まず、このプロセスが終了するまで閉じない。
+    //
+    // この接続で終了したセッションを検知する。
+    // 標準入力の EOF でプロキシが正常終了した場合も、
+    // SIGKILL やクラッシュで停止した場合も、カーネルがソケットを閉じる。
+    // デーモンではこの接続の読み取り側が EOF を受け、該当する `session_id` の `session_end` を発行し、
+    // オーバーレイカーソル、設定の上書き、録画など、セッションが所有するすべての状態を片付ける。
+    // 生存確認は接続に基づくので、ツールを一度も呼んでいない待機中の
+    // セッションも、制御接続が開いている限り回収されない。
+    //
+    // デーモンから `session_begin` の確認応答を受けた後で、プロキシがツール呼び出しを受け付ける。
+    // 登録された制御接続は、セッション終了時の後片付けに使うほか、
+    // 破壊的な `browser_prepare` の呼び出しで信頼の境界にもなる。
     let (control_ready_tx, control_ready_rx) = tokio::sync::oneshot::channel();
     {
         let socket = socket_path.clone();
@@ -223,6 +287,10 @@ pub async fn run_proxy(socket_path: String) -> anyhow::Result<()> {
     // static for the lifetime of the daemon, so polling on every
     // `tools/list` would waste a round-trip per call. Swift does the
     // same caching in `fetchProxyToolList`.
+    // 起動時にツール一覧を一度だけキャッシュする。
+    // デーモンのレジストリはその存続中に変わらないため、
+    // `tools/list` のたびに照会すると毎回余分な往復が発生する。
+    // Swift でも `fetchProxyToolList` で同様にキャッシュする。
     let (cached_tools_list, daemon_observes_tool_calls) =
         fetch_tools_list_from_daemon(&socket_path, &session_id)?;
     let cached_tools_list = Arc::new(cached_tools_list);
@@ -245,6 +313,12 @@ pub async fn run_proxy(socket_path: String) -> anyhow::Result<()> {
 /// A clean reader EOF must return `Ok(())` promptly. The caller then drops the
 /// persistent control connection, allowing the daemon to reap the MCP session
 /// and its recording, preview, and overlay state (issue #2002).
+///
+/// 呼び出し元から渡された入出力を使い、サービスが所有するランタイム用の標準入出力ループを実行する。
+///
+/// 読み取り側が正常に EOF に達したら、速やかに `Ok(())` を返す。
+/// その後、呼び出し元が永続的な制御接続を解放すると、デーモンは MCP セッションと、
+/// それに属する録画、プレビュー、オーバーレイの状態を片付けられる（#2002）。
 async fn run_proxy_io<R, W>(
     mut reader: R,
     mut writer: W,
@@ -265,6 +339,8 @@ where
         let n = reader.read_line(&mut line).await?;
         if n == 0 {
             break; // EOF — MCP client disconnected (stdin closed).
+                   // EOF を受け取った。
+                   // MCP クライアントが切断し、標準入力が閉じた。
         }
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -279,6 +355,7 @@ where
             }
             Ok(req) if req.is_notification() => {
                 // Notifications are intentionally dropped by the stdio adapter.
+                // 標準入出力アダプターは通知を意図的に破棄する。
                 continue;
             }
             Ok(req) => {
@@ -353,6 +430,12 @@ where
     // control socket, the daemon's reader hits EOF, and it fires
     // `session_end(session_id)` once (idempotent). That single path reliably
     // covers the ungraceful-death case the old best-effort exit hook missed.
+    // 標準入力の正常な EOF で、上の `n == 0` の分岐からループを抜ける。
+    // これは MCP クライアントが通常どおり切断した場合の経路。
+    // セッション終了処理は起動時から維持している制御接続がすべて担当する。
+    // この EOF による正常終了でも、`?` が伝える入出力エラーでも、SIGKILL やクラッシュでも、カーネルが
+    // 制御ソケットを閉じ、デーモンの読み取り側が EOF を受けて `session_end(session_id)` を一度発行する。
+    // この処理は冪等で、従来の終了フックで拾えなかった異常終了も同じ経路で確実に扱える。
     Ok(())
 }
 
@@ -382,6 +465,20 @@ fn proxy_knows_tool(cached_tools_list: &serde_json::Value, name: &str) -> bool {
 /// and the task ends; the proxy keeps running on its per-call connections. A
 /// connect failure (racing daemon startup) is logged and swallowed — it must
 /// not bail the proxy.
+///
+/// プロキシが存続する間、1 本の制御接続を管理する。
+/// デーモンのソケットには専用の非同期処理で直接接続する。
+/// `send_request` は同期的にブロックし、要求ごとに接続を閉じるため、ここには流用できない。
+/// `session_id` を含む `session_begin` を 1 行だけ送信し、
+/// 以降は書き込まず、接続が閉じるまで読み取りループで待機する。
+/// デーモンは `session_begin` からその ID を記録し、この接続で EOF を受けると `session_end` を発行する。
+/// プロキシの正常終了でも強制終了（kill -9）でも、カーネルによって EOF が届く。
+///
+/// 読み取りが結果またはエラーを返すと（デーモン側の
+/// 切断やパイプの切断など）、ループを抜けてタスクが終了する。
+/// プロキシは呼び出しごとの接続で動作を続ける。
+/// デーモンの起動と行き違いになって接続に失敗した場合は
+/// ログに記録し、エラーを伝播させず、プロキシを終了させない。
 async fn run_control_connection(
     socket_path: String,
     session_id: String,
@@ -409,6 +506,9 @@ async fn run_control_connection(
         // Retry the connect briefly — the daemon may still be spinning up
         // (mirrors the windows pipe-open retry below). The is_daemon_listening
         // precheck makes the window tiny, but keep both paths symmetric.
+        // デーモンがまだ起動中の可能性があるため、短時間だけ接続を再試行する。
+        // 下にある Windows のパイプを開く処理と同じ。
+        // `is_daemon_listening` の事前確認により行き違いが起きる時間はごく短いが、両経路の挙動をそろえる。
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         let mut stream = loop {
             match UnixStream::connect(&socket_path).await {
@@ -433,6 +533,11 @@ async fn run_control_connection(
         // the conn open; we drain anything and only return on EOF/error). The
         // proxy never writes here again — the connection lives until process
         // death, when the kernel closes it and the daemon reaps the session.
+        // デーモンが接続を閉じるまで読み取って待機する。
+        // デーモンは session_begin に応答した後も接続を開いたままにする
+        // ので、届いたものを読み捨て、EOF またはエラーのときだけ戻る。
+        // ここから先、プロキシは書き込まない。
+        // プロセスの終了時にカーネルがこの接続を閉じると、デーモンがセッションを片付ける。
         let mut reader = BufReader::new(stream);
         let mut buf = String::new();
         match reader.read_line(&mut buf).await {
@@ -444,6 +549,8 @@ async fn run_control_connection(
         loop {
             buf.clear();
             match reader.read_line(&mut buf).await {
+                // デーモンが接続を閉じたかエラーが発生したので、このタスクは終了する。
+                // 確認応答や予期せず届いた行は読み捨て、引き続き待機する。
                 Ok(0) | Err(_) => break, // daemon closed or error — task done.
                 Ok(_) => continue,       // ACK / stray line — ignore, keep parked.
             }
@@ -456,6 +563,8 @@ async fn run_control_connection(
         use tokio::net::windows::named_pipe::ClientOptions;
         // Retry the pipe open briefly — the daemon may still be spinning up its
         // next instance (mirrors send_request's open-retry).
+        // デーモンが次のパイプインスタンスをまだ用意している場合があるので、短時間だけパイプを開き直す。
+        // send_request の再試行と同様。
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         let client = loop {
             match ClientOptions::new().open(&socket_path) {
@@ -509,6 +618,13 @@ async fn run_control_connection(
 /// sufficient: two proxies can't share a pid concurrently, and the nanos guard
 /// disambiguates pid reuse across the daemon's lifetime. We deliberately avoid
 /// the `uuid` crate — a single v4 mint isn't worth a new dependency.
+///
+/// 同じデーモンを共有して稼働しているプロキシの間で、この
+/// プロセスの存続中に一意となるセッション ID を発行する。
+/// `pid + process-start nanos` で足り、追加の依存も要らない。
+/// 2 つのプロキシが同時に同じ PID を持つことはなく、デーモンの
+/// 稼働中に PID が再利用されても、起動時刻のナノ秒値で区別できる。
+/// v4 の ID を一度発行するために、新たに `uuid` クレートを導入することは避けている。
 fn mint_session_id() -> String {
     let pid = std::process::id();
     let nanos = std::time::SystemTime::now()
@@ -522,6 +638,10 @@ fn mint_session_id() -> String {
 /// `tools/list` result. The daemon now returns the full ToolDef
 /// (`name`, `description`, `input_schema`, annotation hints) per
 /// commit 3's `serve.rs` change.
+///
+/// Unix ドメインソケットを通じてデーモンの `list` を一度だけ呼び、MCP の `tools/list` の結果に整形する。
+/// 3 番目のコミットで `serve.rs` が変更され、デーモンは完全な ToolDef（`name`、
+/// `description`、`input_schema`、注釈ヒント）を返すようになった。
 fn fetch_tools_list_from_daemon(
     socket_path: &str,
     session_id: &str,
@@ -558,6 +678,14 @@ fn fetch_tools_list_from_daemon(
     // provides it; older daemons that don't emit the field fall back
     // to a name-keyed lookup so the proxy still surfaces capability
     // metadata without an extra round-trip.
+    // デーモンの応答形式
+    // `{name, description, input_schema, output_schema, read_only, ..., capabilities}` を MCP の
+    // `{name, description, inputSchema, outputSchema, annotations: {...}, capabilities}` に変換する。
+    // コアプロトコルで `ToolDef::to_list_entry` が定めている変換と同じ。
+    //
+    // デーモンが `capabilities` を返せばそのまま渡す。
+    // 古いデーモンがこのフィールドを返さない場合は名前をキーに検索するため、
+    // デーモンとの往復を増やさず、プロキシから機能のメタデータを提供できる。
     let mcp_tools: Vec<serde_json::Value> = tools_array
         .iter()
         .map(|t| {
@@ -594,6 +722,8 @@ fn fetch_tools_list_from_daemon(
                     // Fallback: derive from the centralised name + schema
                     // resolver. Keeps the proxy compatible with daemon
                     // builds that pre-date the capabilities field.
+                    // フィールドがない場合は、名前とスキーマを受け取る共通のリゾルバーから機能情報を導く。
+                    // これで capabilities フィールド導入前のデーモンとも互換性を保てる。
                     name.as_str()
                         .map(|name| {
                             cua_driver_core::tool::advertised_capabilities_for(name, &input_schema)
@@ -631,6 +761,9 @@ fn fetch_tools_list_from_daemon(
             // Do not derive a new schema when an older daemon omitted it:
             // mixed-version proxies must advertise only the result contract
             // that the executing daemon actually owns.
+            // 古いデーモンがスキーマを省略した場合は、新しいスキーマを推定しない。
+            // バージョンが異なる構成では、プロキシが公開してよいのは
+            // 実行を担当するデーモンが実際に保証する結果の契約だけ。
             if let Some(output_schema) = t.get("output_schema") {
                 tool.as_object_mut()
                     .expect("MCP tool entry is an object")
@@ -644,6 +777,9 @@ fn fetch_tools_list_from_daemon(
     // when the daemon emits them; older daemons fall back to the
     // proxy's compiled-in `CAPABILITY_VERSION` so MCP clients always
     // see the envelope keys.
+    // デーモンが `capability_version` と `schema_version` を返せば、そのまま渡す。
+    // 古いデーモンではプロキシに組み込まれた `CAPABILITY_VERSION` を使い、
+    // MCP クライアントが受け取る応答に常にこれらのキーが含まれるようにする。
     let capability_version = result
         .get("capability_version")
         .cloned()
@@ -681,6 +817,14 @@ fn daemon_owns_tool_observation(result: &serde_json::Value) -> bool {
 /// - `tools/call` → forward to the daemon and reshape the response into MCP's
 ///   `CallTool.Result`.
 /// - other → method-not-found.
+///
+/// プロキシの JSON-RPC メソッドを振り分ける。
+/// 振る舞いは `cua_driver_core::server::handle_request` に合わせる。
+/// - `initialize` は静的な `initialize_result()` を返す。
+///   コアプロトコルサーバーと同じ応答形式で、デーモンの識別情報は MCP クライアントには見えない。
+/// - `tools/list` はキャッシュ済みのデーモンのツール一覧を返す。
+/// - `tools/call` はデーモンに転送し、応答を MCP の `CallTool.Result` に変換する。
+/// - それ以外はメソッドが見つからないというエラーを返す。
 async fn handle_proxy_request(
     req: Request,
     id: serde_json::Value,
@@ -744,6 +888,18 @@ async fn handle_proxy_request(
 ///     task panic) → JSON-RPC error (`-32603`), because the MCP
 ///     client really does need to distinguish "tool said no" from
 ///     "I couldn't reach the tool at all."
+///
+/// MCP の `tools/call` 1 件を `call` 要求としてデーモンに転送し、
+/// 返ってきた `DaemonResponse` を MCP の `CallTool.Result` の形式に変換する。
+///
+/// エラーは次のように対応付ける。
+/// - ツールを呼び出して失敗が報告された場合（`!resp.ok`。
+///   未知のツールや不正な引数も含む）は、JSON-RPC としては成功とし、`result.isError = true` を返す。
+///   コアプロトコルのツールエラーと同じ形式。
+/// - 通信上の失敗（Unix ドメインソケットに接続できない、デコードエラー、
+///   ブロッキングタスクのパニック）は JSON-RPC エラー（`-32603`）として返す。
+///   MCP クライアントでは、ツールが要求を拒否した場合と、
+///   そもそもツールに到達できなかった場合を区別する必要がある。
 async fn forward_tool_call(
     id: serde_json::Value,
     name: String,
@@ -766,6 +922,9 @@ async fn forward_tool_call(
     // the tokio reactor responsive while the AX-heavy call (e.g.
     // `screenshot`, `get_window_state`) does its thing on the daemon
     // side.
+    // デーモンクライアントは同期処理なので、ブロッキング用のスレッドに移す。
+    // `screenshot` や `get_window_state` など、アクセシビリティ API を多用する
+    // 呼び出しをデーモン側で実行している間も、tokio のリアクターが引き続き応答できる。
     let socket = socket_path.to_owned();
     let blocking = tokio::task::spawn_blocking(move || send_request(&socket, &req)).await;
 
@@ -802,6 +961,17 @@ async fn forward_tool_call(
         // (or rejected the call). That's tool-level, not transport-
         // level, so the core protocol surfaces it as `Response::ok` with
         // `isError: true`. Mirror that shape here — CodeRabbit #2.
+        // MCP では 2 種類の失敗を区別する。
+        // - JSON-RPC エラーには `Response::error(...)` を使う。
+        //   未知のメソッド、不正な引数形式、サーバーのクラッシュなど、通信またはプロトコル上の失敗を表す。
+        // - ツールのエラーには `Response::ok(...)` を使い、`isError: true`
+        //   と `content[]` 内のエラーメッセージを持つ `CallTool.Result` を返す。
+        //   ツール自体は動作し、処理が失敗したことを所定の形式で報告している。
+        //
+        // デーモンの応答が `ok` でない場合、呼び出し自体はデーモンに
+        // 届いており、ツールがエラーを返したか、デーモンが呼び出しを拒否した。
+        // コアプロトコルではツール側の失敗を `isError: true` を持つ
+        // `Response::ok` として返すので、ここでも同じ形式にする（CodeRabbit #2）。
         let msg = resp
             .error
             .unwrap_or_else(|| "daemon reported failure".into());
@@ -828,6 +998,10 @@ async fn forward_tool_call(
 // The daemon-backed integration harness exercises the full proxy lifecycle.
 // These tests lock in the I/O loop's transport contract and the per-branch
 // response reshaping without requiring a live daemon.
+// テスト
+//
+// デーモンを使う統合テストでは、プロキシのライフサイクル全体を検証する。
+// ここでは稼働中のデーモンを用意せず、入出力ループの通信規則と、分岐ごとの応答形式の変換をテストする。
 
 #[cfg(test)]
 mod tests {
@@ -911,6 +1085,10 @@ mod tests {
     /// Reconstruct the `!resp.ok` branch in isolation so we can assert
     /// on the serialized shape without spinning up a real daemon /
     /// tokio runtime. Keep this in sync with `forward_tool_call`.
+    ///
+    /// `!resp.ok` の分岐を独立して再現し、実際のデーモンや tokio
+    /// ランタイムを起動せずにシリアライズ後の形式を検証する。
+    /// `forward_tool_call` の実装と同期させること。
     fn build_tool_error_response(id: serde_json::Value, resp: DaemonResponse) -> Response {
         let msg = resp
             .error
@@ -936,6 +1114,7 @@ mod tests {
         let value = serde_json::to_value(&resp).expect("serialize");
 
         // Top-level JSON-RPC envelope: success (`result`), not error.
+        // 最上位の JSON-RPC 応答は成功を表す `result` を持ち、エラーは含まない。
         assert_eq!(value["jsonrpc"], "2.0");
         assert_eq!(value["id"], serde_json::json!(7));
         assert!(
@@ -948,6 +1127,7 @@ mod tests {
         );
 
         // CallTool.Result inside `result`: isError + content text.
+        // `result` 内の CallTool.Result に isError と content のテキストが含まれる。
         let result = &value["result"];
         assert_eq!(result["isError"], serde_json::json!(true));
         assert_eq!(result["content"][0]["type"], "text");

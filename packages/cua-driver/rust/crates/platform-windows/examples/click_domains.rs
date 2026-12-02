@@ -1,4 +1,6 @@
 //! Click the "Domains" hyperlink in Chrome via the daemon pipe.
+//!
+//! デーモンのパイプを経由し、Chrome の「Domains」ハイパーリンクをクリックする。
 
 use std::io::{Read, Write};
 use std::time::{Duration, Instant};
@@ -37,12 +39,14 @@ fn main() {
     }
 
     // Enable cursor.
+    // カーソルを有効にする。
     req(
         &mut pipe,
         r#"{"method":"call","name":"set_agent_cursor_enabled","args":{"enabled":true}}"#,
     );
 
     // Get window state with "Domains" query filter.
+    // 「Domains」を検索条件としてウィンドウの状態を取得する。
     let state_req = format!(
         r#"{{"method":"call","name":"get_window_state","args":{{"pid":{},"window_id":{},"query":"Domains"}}}}"#,
         chrome_pid, chrome_wid
@@ -52,6 +56,9 @@ fn main() {
     //   "- [N] Hyperlink \"Domains\" ..."
     // Find any clickable element whose name contains "Domains" — search the
     // \"Domains\" or "Domain" name.
+    // ツリーのテキストから Domains 要素のインデックスを調べる。
+    // 「- [N] Hyperlink \"Domains\" ...」形式のツリーで、名前に「Domains」を
+    // 含むクリック可能な要素を探す。「Domains」または「Domain」という名前を検索する。
     let query = std::env::args()
         .nth(1)
         .unwrap_or_else(|| "Domains".to_owned());

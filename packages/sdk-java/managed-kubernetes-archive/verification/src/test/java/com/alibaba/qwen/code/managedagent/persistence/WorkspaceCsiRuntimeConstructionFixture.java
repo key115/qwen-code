@@ -14,7 +14,7 @@ import javax.sql.DataSource;
 
 import java.time.Clock;
 
-/** H2/API construction fixture; its original Session is made by the private CREATE producer. */
+/** H2/API construction fixture; its original Session is made by the private CREATE producer. （H2 と API を使って構成を組み立てるためのテストデータ。元のセッションは非公開の CREATE の生成処理で作る。） */
 public final class WorkspaceCsiRuntimeConstructionFixture {
     private WorkspaceCsiRuntimeConstructionFixture() {
     }

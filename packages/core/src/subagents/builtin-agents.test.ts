@@ -79,6 +79,11 @@ describe('BuiltinAgentRegistry', () => {
     // Regression for #7126: Explore is a read-only search worker that
     // typically runs as a subagent with no human in the loop. An
     // interactive question tool would block the pipeline forever.
+    //
+    // 日本語
+    // #7126 の回帰テストです。Explore は読み取り専用の検索担当です。
+    // 通常、人が介在しないサブエージェントとして実行されます。
+    // 対話で質問するツールがあると、処理が返答を待ち続けます。
     it('should not give the Explore agent the interactive question tool', () => {
       const exploreAgent = BuiltinAgentRegistry.getBuiltinAgent('Explore');
 
@@ -158,9 +163,15 @@ describe('BuiltinAgentRegistry', () => {
       const names = BuiltinAgentRegistry.getBuiltinAgentNames();
 
       // Names should match agents
+      //
+      // 日本語
+      // 名前がエージェントと一致するはずです。
       expect(names).toEqual(agents.map((agent) => agent.name));
 
       // Each name should be valid
+      //
+      // 日本語
+      // それぞれの名前が有効なはずです。
       names.forEach((name) => {
         expect(BuiltinAgentRegistry.isBuiltinAgent(name)).toBe(true);
         expect(BuiltinAgentRegistry.getBuiltinAgent(name)).toBeDefined();
@@ -175,6 +186,14 @@ describe('BuiltinAgentRegistry', () => {
     // prompt tokens per turn against this list's 3,447 (DESIGN.md — The
     // inherited tool surface). So these assertions are about the token bill,
     // not about tidiness.
+    //
+    // 日本語
+    // このエージェント型で重要なのは tools フィールドです。
+    // 指定がないエージェント型は AgentCore.prepareTools の全継承経路を通り、
+    // ターンごとに遅延ツールすべてのスキーマを受け取ります。
+    // 測定時は1ターンあたり21,178プロンプトトークンで、この一覧は3,447でした。
+    // 継承されるツールの範囲については DESIGN.md を参照してください。
+    // これらのアサーションで守るのは、トークンの消費量です。
     it('declares an explicit tool list', () => {
       const agent = BuiltinAgentRegistry.getBuiltinAgent(
         REVIEW_BUILTIN_SUBAGENT_TYPE,
@@ -183,6 +202,11 @@ describe('BuiltinAgentRegistry', () => {
       // `getBuiltinAgent` returns `null` on a miss, and vitest's
       // `toBeDefined()` accepts `null` — so this must be `not.toBeNull()` or a
       // renamed/removed entry sails through.
+      //
+      // 日本語
+      // getBuiltinAgent は見つからなければ null を返し、Vitest の
+      // toBeDefined() は null でも通ります。そのため not.toBeNull() を使います。
+      // 項目を改名または削除した場合に失敗するようにするためです。
       expect(agent).not.toBeNull();
       // A SET plus a length, not an ordered array: declaration order carries
       // no semantics — `getFunctionDeclarationsFiltered` maps names to schemas
@@ -190,6 +214,14 @@ describe('BuiltinAgentRegistry', () => {
       // grouping reads before writes, would turn the suite red while changing
       // nothing. Every tooth survives: adding `tool_search`, dropping `edit`,
       // or declaring `['*']` still fails.
+      //
+      // 日本語
+      // 宣言順に意味がないため、順序付き配列ではなく集合と件数を検証します。
+      // getFunctionDeclarationsFiltered は名前をスキーマに対応づけますが、
+      // 名前を受け取る順序は問いません。アルファベット順に並べ替えたり、
+      // 読み取りを先に、書き込みを後にまとめたりしても、挙動は同じです。
+      // こうした順序の変更でテストを失敗させず、tool_search の追加や edit の削除、
+      // ['*'] の宣言は引き続き検出します。
       expect(new Set(agent!.tools)).toEqual(
         new Set([
           ToolNames.READ_FILE,
@@ -208,6 +240,12 @@ describe('BuiltinAgentRegistry', () => {
       // every other test in this change green, while every dimension agent
       // would have launched with no instructions at all — the same silent
       // failure the `tools` assertions above exist to prevent.
+      //
+      // 日本語
+      // これらの検証がなければ、プロンプトを誤って消しても検出できません。
+      // 試しに空文字列にしても、ほかのテストはすべて通りました。
+      // その状態では各観点のエージェントが指示なしに起動します。
+      // 上の tools アサーションが防ぐのと同じ、気づきにくい失敗です。
       const agent = BuiltinAgentRegistry.getBuiltinAgent(
         REVIEW_BUILTIN_SUBAGENT_TYPE,
       );
@@ -216,6 +254,9 @@ describe('BuiltinAgentRegistry', () => {
 
       expect(prompt).toContain('one part of a code review');
       // The assignment outranks everything else, including this prompt.
+      //
+      // 日本語
+      // 作業の割り当て内容は、このプロンプトを含むほかの指示より優先されます。
       expect(prompt).toContain('read that file first');
       expect(prompt).toContain('the entirety of your instructions');
       // …and the assignment is not always a FILE. Agent 8 is built with no
@@ -223,14 +264,30 @@ describe('BuiltinAgentRegistry', () => {
       // prompt asserting "your assignment is a file" would send that
       // specialist after one that does not exist, from `systemInstruction`,
       // which outranks the launch prompt carrying the real assignment.
+      //
+      // 日本語
+      // 割り当て内容がファイルとは限りません。Agent 8 にはディスク上の指示書がなく、
+      // SKILL.md が担当領域の指示を本文に直接追加します。
+      // 「作業の割り当てはファイルです」と書くと、
+      // 実際の割り当てを伝える起動プロンプトより優先度の高い systemInstruction が、
+      // 存在しないファイルを専門エージェントに探させることになります。
       expect(prompt).toContain('When the launch prompt names no brief');
       // The shared-tree restraint `general-purpose` used to carry.
+      //
+      // 日本語
+      // general-purpose が以前持っていた、共有作業ツリーに関する制約です。
       expect(prompt).toContain('Preserve unrelated changes in the tree');
       // The output contract the orchestrator's aggregation depends on.
+      //
+      // 日本語
+      // オーケストレーターが結果を集約するために期待する出力形式です。
       expect(prompt).toContain(
         'Report in the format your assignment specifies',
       );
       // A question would block forever — these run with no human in the loop.
+      //
+      // 日本語
+      // 人が介在しないため、質問すると返答を待ち続けます。
       expect(prompt).toContain('never ask a question');
 
       // The cwd rule is SCOPED. A blanket "never `cd`" closes the Step 4
@@ -247,6 +304,13 @@ describe('BuiltinAgentRegistry', () => {
       // that rule on a findings file. A frame bounding scope to "your diff
       // ranges", or a blanket confidence bar, would override their briefs
       // from above — see the comment on the entry itself.
+      //
+      // 日本語
+      // プロンプトは特定の役割に限定しません。レビューが起動するすべての役割に共通の systemInstruction です。
+      // 差分を一切読まない Agent 7 や、
+      // 所見ファイルを判定する2つの役割も使います。
+      // 「担当差分の範囲」や一律の確度の基準を課すと、これらの役割に渡した個別の指示を上書きします。
+      // 詳しくは該当エントリーのコメントを参照してください。
       expect(prompt).not.toContain('diff ranges');
       expect(prompt).not.toContain('Silence is better than noise');
     });
@@ -257,20 +321,38 @@ describe('BuiltinAgentRegistry', () => {
       );
       // Without this a missing entry collapses to `[]`, which satisfies every
       // `not.toContain` below trivially.
+      //
+      // 日本語
+      // この確認がなければ、項目が欠けたときに [] となり、
+      // 下の not.toContain が常に通ります。
       expect(agent).not.toBeNull();
       const tools = agent!.tools ?? [];
 
       // Both halves of the deferred-tool bridge would defeat a closed list.
+      //
+      // 日本語
+      // 遅延ツールの橋渡しに使う2つのツールは、いずれも限定された一覧を超えて利用可能なツールを広げます。
       expect(tools).not.toContain(ToolNames.TOOL_SEARCH);
       expect(tools).not.toContain(ToolNames.TOOL_CALL);
       // SKILL is not merely unused: its presence injects the startup skills
       // catalogue into the agent's first user turn, which measured 3,623
       // tokens against 504 without it.
+      //
+      // 日本語
+      // SKILL があると、起動時のスキル一覧がエージェントの最初のユーザーターンに挿入されます。
+      // 測定時は3,623トークンでした。
+      // SKILL がない場合は504トークンでした。
       expect(tools).not.toContain(ToolNames.SKILL);
       // AGENT would otherwise be granted — `prepareTools` special-cases it and
       // nesting is allowed by default — so this is a deliberate capability
       // removal: review parts are leaf workers whose findings must return
       // inline for the orchestrator to aggregate.
+      //
+      // 日本語
+      // prepareTools が特別扱いし、既定で入れ子を許可しているため、そのままなら AGENT も利用できます。
+      // レビューの各担当エージェントでは、この機能を意図的に外します。
+      // 各エージェントは末端の担当として所見を直接返し、
+      // オーケストレーターが集約できるようにします。
       expect(tools).not.toContain(ToolNames.AGENT);
     });
 
@@ -279,6 +361,12 @@ describe('BuiltinAgentRegistry', () => {
       // must declare a real list. `prepareTools` takes the inherit branch on
       // `hasWildcard || (no strings && no inline decls)`, so a declared
       // `['*']` is the same surface as declaring nothing — both are caught.
+      //
+      // 日本語
+      // general-purpose は仕様としてすべてを継承します。ほかの組み込みエージェントには、
+      // 実際に使用するツールの一覧を記載する必要があります。
+      // prepareTools は hasWildcard || (no strings && no inline decls) の条件で全継承の経路を通ります。
+      // ['*'] は無指定と同じ範囲のツールを与えるため、どちらもテストで検出します。
       const inheriting = BuiltinAgentRegistry.getBuiltinAgents()
         .filter((agent) => agent.executor === undefined)
         .filter(

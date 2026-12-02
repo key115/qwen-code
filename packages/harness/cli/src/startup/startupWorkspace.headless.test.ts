@@ -69,6 +69,7 @@ afterEach(async () => {
 });
 
 // Mode detection has its own unit tests; keep one real read per resume entry.
+// モード判定には別の単体テストがある。各再開経路で１回は実際に読み込む。
 it.each(['resume', 'continue'] as const)(
   '%s releases workspace discovery before the headless session reads history',
   async (mode) => {

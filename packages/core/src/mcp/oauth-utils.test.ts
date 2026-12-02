@@ -12,10 +12,13 @@ import type {
 import { OAuthUtils } from './oauth-utils.js';
 
 // Mock fetch globally
+//
+// 日本語
+// fetch をグローバルにモックへ差し替えます。
 const mockFetch = vi.fn();
 global.fetch = mockFetch;
 
-/** A successful fetch response whose JSON body is `body`. */
+/** A successful fetch response whose JSON body is `body`. （JSON の本文が `body` である、成功した fetch の応答です。） */
 const okJson = (body: unknown) => ({
   ok: true,
   json: () => Promise.resolve(body),
@@ -290,6 +293,10 @@ describe('OAuthUtils', () => {
     it('should handle root URL consistently', () => {
       // With or without the trailing slash, the root has one canonical
       // form, without it.
+      //
+      // 日本語
+      // ルート URL は末尾にスラッシュがあってもなくても、
+      // スラッシュのない1つの正規形式に揃えます。
       expect(resourceFor('https://example.com')).toBe('https://example.com');
       expect(resourceFor('https://example.com/')).toBe('https://example.com');
     });
@@ -298,6 +305,12 @@ describe('OAuthUtils', () => {
     // Per MCP spec, resource is the canonical URI including the path, so
     // multi-tenant servers can tell different MCP servers apart: it must
     // include the full path, not just the host.
+    //
+    // 日本語
+    // #1749 の回帰テストです。
+    // MCP の仕様では、resource はパスを含む正規 URI です。
+    // マルチテナントのサーバーが異なる MCP サーバーを区別できるよう、
+    // ホストだけでなくパス全体を含める必要があります。
     it('should preserve full path for multi-tenant MCP servers (issue #1749)', () => {
       expect(resourceFor('https://mcp.alibaba-inc.com/yuque/mcp')).toBe(
         'https://mcp.alibaba-inc.com/yuque/mcp',
@@ -306,7 +319,7 @@ describe('OAuthUtils', () => {
   });
 
   describe('discoverOAuthConfig', () => {
-    /** Serves resource metadata, then auth server metadata. */
+    /** Serves resource metadata, then auth server metadata. （リソースのメタデータを返した後、認可サーバーのメタデータを返します。） */
     const serveMetadata = (
       resource: OAuthProtectedResourceMetadata,
       authServer: OAuthAuthorizationServerMetadata,
@@ -318,6 +331,10 @@ describe('OAuthUtils', () => {
     it('should use scopes from protected resource metadata when available', async () => {
       // Guards the fix for scopes from protected resource metadata not
       // being used.
+      //
+      // 日本語
+      // 保護されたリソースのメタデータのスコープが
+      // 使われなかった不具合の修正を検証します。
       serveMetadata(
         {
           resource: 'https://www.modelscope.cn/mcp-server',
@@ -334,6 +351,9 @@ describe('OAuthUtils', () => {
           authorization_endpoint: 'https://www.modelscope.cn/oauth/authorize',
           token_endpoint: 'https://www.modelscope.cn/oauth/token',
           // Note: scopes_supported is NOT present in auth server metadata
+          //
+          // 日本語
+          // 認可サーバーのメタデータに scopes_supported は含まれません。
         },
       );
 
@@ -366,6 +386,9 @@ describe('OAuthUtils', () => {
 
       expect(result).not.toBeNull();
       // Protected resource scopes win over the auth server's.
+      //
+      // 日本語
+      // 保護されたリソースのスコープが、認可サーバーのスコープより優先されます。
       expect(result!.scopes).toEqual(['mcp-read', 'mcp-write']);
     });
   });

@@ -265,6 +265,9 @@ describe('hook-approvals (hash-bound approval store)', () => {
       },
     });
     // Only the gated scope is copied; the registry tags nested configs.
+    //
+    // 日本語
+    // 承認が必要なスコープだけコピーする。レジストリは入れ子の設定にタグを付けるため。
     expect(separated.systemHooks).toBe(system);
     expect(separated.userHooks).toBe(user);
     expect(separated.projectHooks).toEqual(resolved);

@@ -10,6 +10,10 @@
 // the command as a string against a fake exec; this one is what reddens if
 // either premise moves. Asserted on the files vitest collected, never on the
 // exit code: a related run that matches nothing exits 0 too.
+// 関連テストのコマンドを実際に実行する。
+// npm がワークスペースを作業ディレクトリにし、Vitest が選択処理で指定したルート外のパスを解決し、変更ファイルを読み込むテストだけが走ることを確かめる。
+// 他のテストは疑似実行関数に渡された文字列を検査するだけで、こうした前提の変化に気付けない。
+// 該当するテストがなくても終了値は 0 なので、Vitest が収集したファイルで判定する。
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
@@ -27,6 +31,7 @@ import { isolateOperatorReviewSettings } from './lib/test-utils.js';
 import { runBuildTest } from './build-test.js';
 
 /** This repo's own installed dependencies, which the fixture borrows. */
+// テスト用のリポジトリが借りて使う、このリポジトリにインストール済みの依存関係。
 const REPO_NODE_MODULES = fileURLToPath(
   new URL('../../../../../node_modules', import.meta.url),
 );

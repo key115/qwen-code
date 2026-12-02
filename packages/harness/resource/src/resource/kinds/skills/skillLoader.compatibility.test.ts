@@ -25,6 +25,15 @@ import { logger } from './internal.js';
  * the loader's fatal-error branch without having to craft file content that
  * defeats every parser fallback.
  */
+// ESM のモジュール名前空間は再定義できないため、
+// `fs.opendir` に直接スパイを設定できない。一度だけラップし、テストが差し替えない
+// 限り実装をそのまま呼ぶ。模擬のディレクトリハンドルは、それを必要と
+// するテストだけが受け取る。
+// `readFileGate` は順序を制御する。特定のファイルの
+// 読み込みをテストが許可するまで待たせ、読み込み途中の動作を
+// 確かめる。`readFileFailures` を使えば、
+// すべての代替パーサーで失敗する内容を作らずに、ローダーの
+// 致命的エラーの分岐を試せる。
 let opendirOverride: typeof fs.opendir | null = null;
 let readFileGate: { filePath: string; release: Promise<void> } | null = null;
 let readFileFailures: Set<string> = new Set();
@@ -64,6 +73,8 @@ describe('skillLoader', () => {
     vi.spyOn(logger, 'warn').mockImplementation(() => {});
     // The loader accumulates load errors in a module-level buffer; clear it so
     // one test's leftovers cannot leak into another's assertions.
+    // ローダーはモジュール単位のバッファーに読み込みエラーを蓄積する。
+    // 前のテストのエラーが次の検証に混ざらないよう消去する。
     drainSkillLoadErrors();
   });
 
@@ -122,11 +133,15 @@ describe('skillLoader', () => {
     // With a subdirectory, even if empty, it might still trigger readdir
     // But my current logic is if discoveredSkills.length === 0, then check readdir
     // If readdir is empty, it's fine.
+    // 空のサブディレクトリでも readdir が呼ばれる場合がある。
+    // 現状は discoveredSkills.length === 0 のときに readdir の
+    // 結果を確認し、空なら問題としない。
 
     const skills = await loadSkillsFromDir(testRootDir);
 
     expect(skills).toHaveLength(0);
     // If notASkillDir is empty, no warning.
+    // notASkillDir が空なら警告は出ない。
   });
 
   it('loads SKILL.md without frontmatter using a body-derived description (SK45)', async () => {
@@ -140,6 +155,7 @@ describe('skillLoader', () => {
     expect(skills).toHaveLength(1);
     expect(skills[0].name).toBe('invalid-skill');
     // SK45: description falls back to the first body line (heading stripped).
+    // SK45：説明を省略した場合は、本文の先頭行から見出し記号を除いたものを使う。
     expect(skills[0].description).toBe('No frontmatter here');
     expect(skills[0].hasUserSpecifiedDescription).toBe(false);
   });
@@ -169,6 +185,7 @@ Do something.
 
     expect(skills).toHaveLength(1);
     // Identity now comes from the directory name; frontmatter.name → displayName.
+    // 識別子はディレクトリ名から取り、frontmatter.name は displayName に使う。
     expect(skills[0].name).toBe('colon-skill');
     expect(skills[0].displayName).toBe('foo');
     expect(skills[0].description).toContain('Trigger words:');
@@ -286,11 +303,15 @@ description:
 
     expect(skills).toHaveLength(1);
     // Empty frontmatter.name → identity falls back to the directory name.
+    // frontmatter.name が空なら識別子にはディレクトリ名を使う。
     expect(skills[0].name).toBe('empty-skill');
     // displayName falls back to displayBase (the unprefixed label), which
     // is the directory name when loaded via loadSkillsFromDir.
+    // displayName の既定値は、接頭辞のない表示名 displayBase。
+    // loadSkillsFromDir で読み込む場合はディレクトリ名になる。
     expect(skills[0].displayName).toBe('empty-skill');
     // Empty body + missing description → generic "Skill" fallback label.
+    // 本文が空で説明もなければ、共通の表示名 "Skill" を使う。
     expect(skills[0].description).toBe('Skill');
   });
 
@@ -349,6 +370,8 @@ description: Test sanitization
 
     // The directory itself is the skill package here, which is install-style
     // input rather than a skills root.
+    // ここではディレクトリ自体がスキルパッケージ。スキルのルートを渡す形式ではなく、
+    // インストール時の入力形式にあたる。
     const skills = await loadSkillsFromDir(testRootDir, {
       allowDirectSkill: true,
     });
@@ -357,6 +380,9 @@ description: Test sanitization
     // Identity is path-derived (the testRoot basename), so it is filesystem-safe
     // by construction. frontmatter.name keeps its colon in displayName since
     // colons are the legitimate namespace separator.
+    // 識別子はパス（testRoot の末尾の名前）から取るため、ファイルシステムで使える。
+    // コロンは正式な名前空間の区切りなので、frontmatter.name に
+    // 含まれるものは displayName に残す。
     expect(skills[0].name).toBe(path.basename(testRootDir));
     expect(skills[0].displayName).toBe('gke:prs-troubleshooter');
   });
@@ -379,6 +405,7 @@ body
 
     expect(skills).toHaveLength(1);
     // kind must remain undefined: only pluginCommandToSkill writes it.
+    // kind を設定するのは pluginCommandToSkill だけ。この場合は undefined のままにする。
     expect(skills[0].kind).toBeUndefined();
   });
 
@@ -394,6 +421,8 @@ body
     it('ignores a stray SKILL.md at the root and still loads subdirectories', async () => {
       // Shape produced by an installer that unpacks a skill flat into the
       // skills root instead of <root>/<name>/.
+      // インストーラーが <root>/<name>/ 以下ではなく、
+      // スキルのルート直下に展開した場合の構成。
       await writeSkill(testRootDir, 'stray-root-skill');
       await writeSkill(path.join(testRootDir, 'alpha'), 'alpha');
       await writeSkill(path.join(testRootDir, 'beta'), 'beta');
@@ -403,6 +432,8 @@ body
       expect(skills.map((s) => s.name).sort()).toEqual(['alpha', 'beta']);
       // The container's own basename must never become a skill identity: it
       // would collide with the built-in /skills command.
+      // 格納先ディレクトリ自体の名前をスキルの識別子にしてはいけない。
+      // 組み込みの /skills コマンドと衝突してしまう。
       expect(skills.some((s) => s.name === path.basename(testRootDir))).toBe(
         false,
       );
@@ -422,6 +453,8 @@ body
       expect(errors[0].message).toContain('Ignoring SKILL.md at the root');
       // /skills cannot render an ownerless warning, so the log is the only
       // place the actionable text survives.
+      // /skills では対象のスキルに関連付けられない警告を表示できない。
+      // そのため、対処方法を確認できるのはログだけ。
       expect(logger.warn).toHaveBeenCalledWith(
         expect.stringContaining('Ignoring SKILL.md at the root'),
       );
@@ -445,6 +478,7 @@ body
       });
 
       // Install-style callers get the package, not its subdirectories.
+      // インストール時の形式で指定した呼び出し元には、サブディレクトリではなくパッケージ自体を返す。
       expect(skills).toHaveLength(1);
       expect(skills[0].name).toBe(path.basename(testRootDir));
       expect(skills[0].displayName).toBe('package-root-skill');
@@ -454,6 +488,8 @@ body
     it('loads a direct skill whose root SKILL.md is an external symlink', async () => {
       // Dev/monorepo layout: the package root links its manifest at a file that
       // lives outside the directory handed to the loader.
+      // 開発環境やモノレポでの構成。パッケージのルートに置いたマニフェストの
+      // リンクは、ローダーに渡したディレクトリの外を指す。
       const packageDir = path.join(testRootDir, 'package');
       const externalDir = path.join(testRootDir, 'external-package');
       await fs.mkdir(packageDir, { recursive: true });
@@ -487,6 +523,7 @@ body
     it('loads skills nested under category subdirectories', async () => {
       // Layout shipped by plugins that group skills by category:
       // <skills>/engineering/<name>/SKILL.md
+      // スキルを分野別にまとめるプラグインの構成：
       await writeSkill(
         path.join(testRootDir, 'engineering', 'code-review'),
         'code-review',
@@ -505,6 +542,7 @@ body
         'top-level',
       ]);
       // Identity comes from the skill package directory, not the category.
+      // 識別子は分野名ではなく、スキルパッケージのディレクトリから取る。
       const nested = skills.find((s) => s.name === 'code-review');
       expect(nested?.location).toBe(
         path.join(testRootDir, 'engineering', 'code-review', 'SKILL.md'),
@@ -516,6 +554,8 @@ body
       await writeSkill(path.join(testRootDir, 'alpha'), 'alpha');
       // A SKILL.md inside a skill package (e.g. bundled example) must not
       // surface as a separate skill.
+      // パッケージ内の SKILL.md（同梱された例など）を、
+      // 別個のスキルとして表示しない。
       await writeSkill(
         path.join(testRootDir, 'alpha', 'examples', 'inner'),
         'inner',
@@ -717,6 +757,9 @@ body
       // maxDirectories only bounds the subdirectories descended into; a single
       // listing must be truncated as it streams so one link at a huge tree
       // cannot make discovery unbounded.
+      // maxDirectories が制限するのは、再帰的にたどるサブディレクトリの数だけ。
+      // 巨大なツリーへのリンク 1 つで探索が無制限にならないよう、各ディレクトリの
+      // 一覧も読みながら上限で打ち切る。
       await writeSkill(path.join(testRootDir, 'alpha'), 'alpha');
       await writeSkill(path.join(testRootDir, 'beta'), 'beta');
       await fs.writeFile(path.join(testRootDir, 'README.md'), 'noise');
@@ -728,6 +771,8 @@ body
 
       // Iteration order is not guaranteed, so the single claimed entry may be
       // the plain file rather than a skill directory.
+      // 列挙順は保証されないため、最初に取得する 1 件がスキルディレクトリでは
+      // なく通常のファイルであることもある。
       expect(skills.length).toBeLessThanOrEqual(1);
       expect(errors).toHaveLength(1);
       expect(errors[0].severity).toBe('warning');
@@ -739,6 +784,10 @@ body
       // implementation too, which is exactly the unbounded materialization this
       // budget exists to prevent. Pin the streaming contract itself: the
       // listing must not be drained past the budget.
+      // 前述の件数チェックだけなら、readdir で全件読み込んで
+      // から切り詰める実装でも通る。この上限は、そのような無制限の
+      // 読み込みを防ぐためのもの。ストリームから上限を
+      // 超えて一覧を読み切らないことも検証する。
       let pulled = 0;
       let closed = false;
       let opendirCalls = 0;
@@ -780,6 +829,9 @@ body
       // The budget is three, and whether the fourth entry has to arrive before
       // the check trips is an implementation detail — being anywhere near the
       // 10 000 available is not.
+      // 上限は 3 件。打ち切りを判断する前に 4 件目を受け取る必要が
+      // あるかは実装によるが、存在する 10,000 件の大半を
+      // 読むことは許さない。
       expect(pulled).toBeGreaterThanOrEqual(3);
       expect(pulled).toBeLessThanOrEqual(4);
       expect(closed).toBe(true);
@@ -821,6 +873,7 @@ body
       expect(errors[0].filePath).toBe(testRootDir);
       expect(errors[0].message).toContain('No skills were loaded from');
       // The actionable text must also land in the persistent run log.
+      // 対処方法が分かる文面は、永続化される実行ログにも残す必要がある。
       expect(logger.warn).toHaveBeenCalledWith(
         expect.stringContaining('No skills were loaded from'),
       );
@@ -855,6 +908,9 @@ body
       // Valid skills may well be sitting in the part of the tree that was never
       // read, so "no valid SKILL.md was found" is a claim the truncated scan
       // cannot make. The budget warning is the whole story.
+      // 読み取っていない領域に有効なスキルが存在する可能性がある。
+      // 途中で打ち切った走査で "no valid SKILL.md was found
+      // " と断定せず、上限に達した旨の警告だけを出す。
       for (const name of ['a', 'b', 'c']) {
         const dir = path.join(testRootDir, name);
         await fs.mkdir(dir, { recursive: true });
@@ -879,6 +935,8 @@ body
     it('reports a load error when a declared direct skill file yields nothing', async () => {
       // `allowDirectSkill` returns before the shared zero-result reporting, so
       // without its own check a declared skills path would vanish silently.
+      // `allowDirectSkill` は結果が空の場合の共通処理より前に戻る。
+      // この分岐で確認しないと、宣言されたスキルパスが通知なしで消える。
       const skillFile = path.join(testRootDir, 'SKILL.md');
       await fs.writeFile(skillFile, '');
 
@@ -899,6 +957,9 @@ body
       // Broken YAML that the repair pass cannot fix: the parser records a
       // warning and the file yields no skill. A warning means "loaded despite a
       // problem", so on its own it would leave a declared source looking fine.
+      // 修復処理でも直せない YAML では、パーサーが警告を記録し、
+      // スキルは得られない。警告だけだと「問題はあるが読み込めた」
+      // という意味になるため、宣言された読み込み元の失敗が見えなくなる。
       const skillFile = path.join(testRootDir, 'SKILL.md');
       await fs.writeFile(skillFile, '---\n- [unclosed\n---\n');
 
@@ -925,6 +986,7 @@ body
 
     it('does not pile a vaguer report onto its own load failure', async () => {
       // The load itself already recorded why the file could not be read.
+      // ファイルを読めなかった理由は、すでに読み込み処理が記録している。
       const skillFile = path.join(testRootDir, 'SKILL.md');
       await fs.writeFile(skillFile, 'body\n');
       readFileFailures = new Set([skillFile]);
@@ -950,6 +1012,11 @@ body
       // Park the empty file's read and let an unrelated load push its error in
       // the meantime: any check against that buffer — its length or a path match
       // — would drop this declared source without a word.
+      // 並行する読み込みはモジュール内の同じエラーバッファーを使う。
+      // この呼び出しについて報告が必要かは、その呼び出し自身の結果で決める。
+      // 空ファイルの読み込みを待たせ、その間に無関係な読み込みのエラーを
+      // 記録させる。共有バッファーの長さやパスの一致で判断すると、
+      // この宣言済みの読み込み元が通知なしで失われる。
       const emptyRoot = path.join(testRootDir, 'empty-direct');
       const brokenRoot = path.join(testRootDir, 'broken-direct');
       await fs.mkdir(emptyRoot, { recursive: true });
@@ -970,6 +1037,8 @@ body
       let errors;
       // The gate must be released even if an assertion or load throws first,
       // otherwise the parked load never settles and the run hangs.
+      // アサーションや読み込みが先に例外を投げても待機を解除する。
+      // 解除しないと、待たせた読み込みが終了せずテストが止まる。
       const pendingEmpty = loadSkillsFromDir(emptyRoot, {
         allowDirectSkill: true,
         requireSkills: true,

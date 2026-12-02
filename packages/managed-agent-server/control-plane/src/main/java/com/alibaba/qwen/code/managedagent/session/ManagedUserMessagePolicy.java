@@ -55,6 +55,13 @@ public class ManagedUserMessagePolicy implements UserMessagePolicy {
     // completed outcome always answers — a Workspace re-registration, a
     // DRAINING row or a creator demotion must not retire it. Cancelling
     // has its own, narrower rule (requireCancellerRole/Shape).
+    // Workspace にバインドされた Session の後続 Turn は作成者の Workspace 権限で実行する
+    // （WorkspaceExecutionStore.authorize）。新規作業受け入れでは、呼び出し元に OPERATOR があること
+    // （requireSubmitterRole）と、作成者をキーとする実行条件が引き続き成立すること
+    // （requireSubmitterFacts）の両方を検証する。このコマンド群の再生は操作主体単位ではないため
+    // （#13619）、ロール検査を再生より先に行い、OPERATOR 未満には保存済みキーを見せない。
+    // 実行条件は新規作業用なので再生後に検査する。完了済みの結果は Workspace の再登録、DRAINING 行、
+    // 作成者の降格後も引き続き返す。取消にはより限定的な専用規則 requireCancellerRole／Shape がある。
     void requireSubmitterRole(SessionRecord session,
             String actorId) {
         ManagedWorkspaceRegistry.requireSessionVisibility(session, actorId, workspaces);
@@ -85,6 +92,8 @@ public class ManagedUserMessagePolicy implements UserMessagePolicy {
         }
         // findReadable throws on an actor id the registry key cannot
         // encode; that caller is simply not a submitter.
+        // レジストリキーで表せない操作主体 ID を findReadable に渡すと例外になる。その呼び出し元は送信者
+        // には該当しない。
         ManagedWorkspaceRegistry.WorkspaceSummary summary;
         try {
             summary = workspaces.findReadable(session.tenantId(), actorId,
@@ -98,6 +107,10 @@ public class ManagedUserMessagePolicy implements UserMessagePolicy {
         // the create-command actor keeps OPERATOR or above — after a
         // demotion or re-registration admission refuses first instead of
         // accepting a Turn that can only fail.
+        // 呼び出し元のロールとレジストリ状態に加え、実行権限の管理元が再検証する作成者単位の条件も確認
+        // する。レジストリには元通りのバインディングが ACTIVE のまま存在し、作成コマンドの操作主体には
+        // OPERATOR 以上が必要である。降格や再登録があれば、失敗するしかない Turn を受理する前に拒否
+        // する。
         return summary != null && summary.canCreateSession()
                 && store.hasExecutionRegistryFacts(session.tenantId(),
                         session.sessionId());
@@ -107,6 +120,9 @@ public class ManagedUserMessagePolicy implements UserMessagePolicy {
     // batch reads the assembler already made — the caller's role from the
     // grant batch, the creator-keyed facts of each submit-shaped Session
     // from the facts batch.
+    // ページでの判定には準備完了も必要である。権限は組み立て時に取得済みのバッチ結果を使い、呼び出し元
+    // のロールは権限バッチから、送信形状を満たす各 Session の作成者単位の条件は実行条件のバッチから
+    // 得る。
     boolean maySubmitWorkspaceTurn(SessionRecord session,
             Map<String, ManagedWorkspaceRegistry.ReadableGrant> grants,
             Set<String> executable, SessionWorktreeStore.Descriptor worktree) {
@@ -127,6 +143,9 @@ public class ManagedUserMessagePolicy implements UserMessagePolicy {
         // .authorizePassiveAttachment) fixes these at creation: a Session
         // that fails them can never execute, so admission must not certify
         // it. Empty bound creation skips that validation by design.
+        // 実行が参照する権限の管理元（WorkspaceExecutionStore.authorizePassiveAttachment）はこれらの条件
+        // を作成時に固定する。満たさない Session は実行できないため、受け入れ時に認定してはならない。
+        // 入力なしでバインド済み Session を作成する際は、設計どおりこの検査を省く。
         return "ACTIVE".equals(session.status()) && session.deletedAt() == null
                 && ready(worktree)
                 && ("qwen-code".equals(session.agentId())
@@ -145,6 +164,9 @@ public class ManagedUserMessagePolicy implements UserMessagePolicy {
     // grant gets the invisible 404, a readable actor below OPERATOR the
     // 403 of the sibling lifecycle refusal, and an OPERATOR blocked by the
     // shape gates or the creator-keyed facts the family's domain 409.
+    // バインド済み Session に対する送信者用の拒否の区別。読み取り権限がなければ存在を示さない 404、
+    // 読み取り可能だが OPERATOR 未満ならライフサイクル経路と同じ 403、OPERATOR で実行形状または作成者
+    // 単位の条件に阻まれた場合はこの業務経路の 409 を返す。
     void requireLegacyWorkspace(SessionRecord session,
             String actorId) {
         ManagedWorkspaceRegistry.requireSessionVisibility(session, actorId, workspaces);
@@ -155,6 +177,10 @@ public class ManagedUserMessagePolicy implements UserMessagePolicy {
             // fence here — its 404 stands below the replay in
             // beginSessionMutation, and a recorded lifecycle outcome must
             // keep answering above it.
+            // 削除済みの Session は、読み取り時と同じくどの操作主体からも見えない。403 と 409 は存続中の
+            // Session への応答なので、削除の判定をロールの分岐より先に置く。未バインドの削除済み Session
+            // は beginSessionMutation で再生後に 404 とし、記録済みライフサイクル結果はその前に返し続ける
+            // ため、ここには判定を追加しない。
             if ("DELETED".equals(session.status())) {
                 throw new ManagedAgentException(404,
                         "session_not_found", "The Session was not found.");
@@ -244,6 +270,8 @@ public class ManagedUserMessagePolicy implements UserMessagePolicy {
             }
             // Code points, matching the published schema's maxLength; a
             // String.length() count would disagree on astral-plane text.
+            // 公開スキーマの maxLength と同じくコードポイント数を数える。String.length() では基本多言語面
+            // の外の文字の長さが一致しない。
             int blockChars = block.text().codePointCount(0,
                     block.text().length());
             if (blockChars > MAX_BLOCK_INPUT_CHARS) {
@@ -311,7 +339,7 @@ public class ManagedUserMessagePolicy implements UserMessagePolicy {
             if (Character.isHighSurrogate(current)) {
                 if (i + 1 < text.length()
                         && Character.isLowSurrogate(text.charAt(i + 1))) {
-                    i++; // a well-formed pair passes through unchanged
+                    i++; // a well-formed pair passes through unchanged（正しく対応したサロゲートペアはそのまま通す。）
                     continue;
                 }
             } else if (!Character.isLowSurrogate(current)) {

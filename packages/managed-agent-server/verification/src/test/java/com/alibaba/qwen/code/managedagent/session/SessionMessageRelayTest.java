@@ -32,7 +32,9 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
-/** The message relay's state machine against recorded harness calls. */
+/** The message relay's state machine against recorded harness calls.
+ * 記録した Harness の呼び出しに照らし、メッセージリレーの状態遷移を検証する。
+ */
 class SessionMessageRelayTest {
     private static final String TENANT = "tenant-messages";
     private static final String PARENT = UUID.randomUUID().toString();
@@ -49,7 +51,7 @@ class SessionMessageRelayTest {
     private AtomicReference<PendingMessage> pending;
     private final ObjectMapper mapper = new ObjectMapper();
 
-    /** One recorded message operation: the Session it went to, and its body. */
+    /** One recorded message operation: the Session it went to, and its body. （記録したメッセージ操作1件。送り先のセッションと本文を含む。） */
     private record Call(String sessionId, Map<String, Object> body) {
         String kind() {
             return (String) body.get("kind");
@@ -61,7 +63,7 @@ class SessionMessageRelayTest {
         volatile String refuseKind;
         volatile String refuseCode;
         volatile String refuseSecondKind;
-        /** The settled body a verb comes back with (the execute reply). */
+        /** The settled body a verb comes back with (the execute reply). （個々の操作から返る確定済みの本文（execute の応答）。） */
         volatile Object reply;
         volatile boolean available = true;
 
@@ -182,6 +184,8 @@ class SessionMessageRelayTest {
     }
 
     /** The child Session's first Turn: its task, admitted once it has an
+     *
+     * 子セッションの最初のターンはそのタスクであり、epoch を取得した時点で受付済みとなる。
      * epoch. */
     private void task(String status, String epoch) {
         task(status, epoch != null, epoch);
@@ -276,6 +280,8 @@ class SessionMessageRelayTest {
 
     // The run attaches with its Runtime binding, before the coordinator
     // submits the task: a message received then would run without it.
+    // コーディネーターがタスクを送信する前に、実行は Runtime バインディングとともに接続される。
+    // この時点でメッセージを受け取るとタスクより先に処理されてしまう。
     @Test
     void holdsAMessageUntilItsChildsTaskIsAdmitted() {
         when(records.firstTurn(TENANT, CHILD)).thenReturn(null);
@@ -286,6 +292,8 @@ class SessionMessageRelayTest {
         relay.scan();
         // A submission attempted is not an admission: its reply may still
         // be on the way, and the receipt would beat the task to the Session.
+        // 送信を試みただけでは受付済みではない。応答がまだ配送中なら、受領処理がタスクより先にセッション
+        // へ届いてしまう。
         task("ACCEPTED", true, null);
         relay.scan();
         assertThat(harness.calls).isEmpty();
@@ -318,6 +326,8 @@ class SessionMessageRelayTest {
 
     // The hold keys on the admission, not on the task still running: an
     // admitted task that already ended takes the message as its next turn.
+    // 保留はタスクが実行中かどうかでなく受付を基準とする。受付済みのタスクが終了していれば、メッセージ
+    // を次のターンとして受け取る。
     @Test
     void handsAMessageToAChildWhoseAdmittedTaskEnded() {
         task("FAILED", "epoch-1");
@@ -342,7 +352,7 @@ class SessionMessageRelayTest {
         assertThat(row.get().state()).isEqualTo("done");
     }
 
-    /** An older message of the sender, still owing its handover. */
+    /** An older message of the sender, still owing its handover. （同じ送信者による、引き渡しがまだ済んでいない先行メッセージ。） */
     private void olderOwed(String sender, String route, String childRunId) {
         when(store.olderOwedMessages(TENANT, sender, MESSAGE))
                 .thenReturn(List.of("resource-older"));
@@ -354,6 +364,8 @@ class SessionMessageRelayTest {
 
     // One run's messages pass in send order: a younger one handed over
     // while an older one's receive is retried would run first.
+    // 同じ実行宛のメッセージは送信順に渡す。先行メッセージの受信を再試行している間に後続を引き渡すと、
+    // 後続が先に実行されてしまう。
     @Test
     void holdsAMessageBehindAnOlderOneToTheSameRun() {
         olderOwed(PARENT, "to_child", "run-1");
@@ -372,6 +384,9 @@ class SessionMessageRelayTest {
     // An older body that cannot be read (not yet, or not JSON) cannot prove
     // its run: the younger message holds as behind one to its own run, and
     // the fault in the other message's read costs it no attempt.
+    // 先行メッセージの本文をまだ読めない、または JSON でない場合、宛先の実行を証明できない。
+    // 後続のメッセージは同じ実行宛の先行分がある場合と同様に保留し、別メッセージの読み取り障害で自身の
+    // 試行回数を消費しない。
     @Test
     void holdsBehindAnOlderMessageWhoseBodyCannotBeRead() {
         when(store.olderOwedMessages(TENANT, PARENT, MESSAGE))
@@ -391,6 +406,8 @@ class SessionMessageRelayTest {
 
     // The store reads per sender, across runs: the match can sit behind
     // older messages to other runs.
+    // ストアは複数の実行を横断して送信者ごとに読むため、対象メッセージの前に別の実行宛の古いメッセージ
+    // がありうる。
     @Test
     void holdsBehindAnyOfSeveralOlderMessages() {
         when(store.olderOwedMessages(TENANT, PARENT, MESSAGE))
@@ -430,6 +447,7 @@ class SessionMessageRelayTest {
     }
 
     // The order never holds what the run's end already decided.
+    // 実行の終了によって既に結論が出たものは、順序待ちで保留しない。
     @Test
     void cancelsAMessageToAnEndedRunEvenBehindAnOlderOne() {
         olderOwed(PARENT, "to_child", "run-1");
@@ -456,7 +474,7 @@ class SessionMessageRelayTest {
                 .isEqualTo("to_parent");
     }
 
-    /** The child still owes message work, which its stop is settling. */
+    /** The child still owes message work, which its stop is settling. （子にはまだメッセージ処理が残っており、停止処理がそれを確定している。） */
     private void childOwesMessageWork(int pendingInputs) {
         when(records.hasSessionMessages(TENANT, CHILD)).thenReturn(true);
         when(records.journalTurns(TENANT, CHILD)).thenReturn(
@@ -467,6 +485,8 @@ class SessionMessageRelayTest {
     // H4f: while a stopped run's child still owes message work, none of its
     // own outbox steps may attach (and so load) it: they wait, and the
     // entry classifies once the stop closes the child.
+    // H4f。停止された実行の子に未処理メッセージがある間、その実行自身の outbox のどの段階も子に接続し
+    // て読み込んではならない。停止が子を閉じるまで待ち、その後エントリを分類する。
     @Test
     void leavesAStoppedChildsOwnMessageToItsClose() {
         row.set(new MessageRow(TENANT, CHILD, MESSAGE, null, "relaying",
@@ -490,6 +510,8 @@ class SessionMessageRelayTest {
     // A stop that met a natural end owes no message work: the child relay
     // then waits on this very entry to settle the run, so the entry must go
     // on, never wait for a close that waits for it.
+    // 自然終了と重なった停止ではメッセージ処理は残らない。このとき子のリレーがまさにこのエントリを待
+    // って実行を確定するので、エントリは処理を進め、自身を待つ終了を待ち返してはならない。
     @Test
     void handsOverAStoppedChildsMessageOnceNoMessageWorkIsOwed() {
         row.set(new MessageRow(TENANT, CHILD, MESSAGE, null, "relaying",
@@ -508,6 +530,8 @@ class SessionMessageRelayTest {
 
     // The consume reconciliation would reload a stopped run's child and
     // start the message its stop is settling: it waits for the close.
+    // 消費の照合で停止済みの子を読み直すと、停止処理が確定しようとしているメッセージを起動してしまう。
+    // そのため終了を待つ。
     @Test
     void neverReloadsAStoppedRunsChildToConsume() {
         pending.set(new PendingMessage(TENANT, PARENT, MESSAGE, "session_message", "accepted",
@@ -567,6 +591,8 @@ class SessionMessageRelayTest {
     // The target reconciles its receipt on each look (a consumption lost
     // after its turn, a Session a replaced Harness dropped), and the
     // sender's last step follows the receipt.
+    // 対象は確認のたびに受領記録を照合する。ターン後に消費の記録が失われたり、交代した Harness
+    // がセッションを失ったりする場合に備える。送信者の最終段階は受領記録に従う。
     @Test
     void advancesTheSenderOnlyOnceTheTargetConsumed() {
         pending.set(new PendingMessage(TENANT, PARENT, MESSAGE, "session_message", "accepted",
@@ -603,6 +629,9 @@ class SessionMessageRelayTest {
     // A child the Harness suspended or Action-parked is reloaded by every
     // step that reaches it: a closing or cold-open-busy answer is a wait on
     // the receipt, the reconciliation and the sender's own step alike.
+    // Harness が休止させた子やアクション待ちの子は、そこに到達する各段階で読み込み直す。
+    // 終了中またはコールドオープン枠の使用中という応答なら、受領、照合、送信者自身の段階のいずれでも
+    // 待機する。
     @ParameterizedTest
     @CsvSource({
         "accepting,to_child,receive,hosted_session_closing",
@@ -656,6 +685,7 @@ class SessionMessageRelayTest {
     }
 
     // A target's store fault answers 503: retried, never a rejection.
+    // 対象側のストア障害は 503 を返す。拒否とせず再試行する。
     @Test
     void retriesATargetStoreFaultInsteadOfRejecting() {
         pending.set(new PendingMessage(TENANT, PARENT, MESSAGE, "session_message", "accepting",
@@ -671,6 +701,8 @@ class SessionMessageRelayTest {
 
     // A handed-over entry whose body names no target cannot be delivered
     // anywhere: retried, never rejected over a session named "null".
+    // 引き渡し済みのエントリの本文に宛先がなければ、どこにも配送できない。null という名前のセッション
+    // による拒否とは扱わず再試行する。
     @Test
     void neverDeliversAHandedOverMessageWithoutItsTarget() {
         pending.set(new PendingMessage(TENANT, PARENT, MESSAGE, "session_message", "accepting",
@@ -691,6 +723,8 @@ class SessionMessageRelayTest {
 
     // A run stopped after the handover takes no receipt: it would wake a
     // child going away.
+    // 引き渡し後に停止した実行には受領処理を行わない。終了しようとしている子を起こしてしまうためで
+    // ある。
     @Test
     void rejectsAHandedOverMessageWhoseRunIsBeingStopped() {
         pending.set(new PendingMessage(TENANT, PARENT, MESSAGE, "session_message", "accepting",
@@ -703,6 +737,7 @@ class SessionMessageRelayTest {
     }
 
     // The receipt landed before the sender closed: delivered, not orphaned.
+    // 送信者の終了前に受領が記録されたので、孤立ではなく配送済みとする。
     @Test
     void finishesAReceivedMessageWhoseSenderClosedBeforeItsAcceptance() {
         pending.set(new PendingMessage(TENANT, PARENT, MESSAGE, "session_message", "accepting",
@@ -740,6 +775,8 @@ class SessionMessageRelayTest {
     // H4b closes a child right after its settlement: a message it already
     // handed over is delivered, never orphaned, and the parent's receipt
     // stays the consumption truth.
+    // H4b は子の確定直後にそれを閉じる。子がすでに引き渡したメッセージは孤立とせず配送済みとし、
+    // 消費の根拠は引き続き親の受領記録とする。
     @Test
     void finishesADeliveredMessageWhoseSenderClosed() {
         pending.set(new PendingMessage(TENANT, PARENT, MESSAGE, "session_message", "accepted",
@@ -750,7 +787,7 @@ class SessionMessageRelayTest {
         assertThat(row.get().state()).isEqualTo("done");
     }
 
-    /** One outbound command as the member's funnel commits it. */
+    /** One outbound command as the member's funnel commits it. （メンバーの共通処理がコミットする形の送信コマンド1件。） */
     private void commandBody(String kind, Object target) {
         String targetJson = target == null ? "null"
                 : "\"" + target + "\"";
@@ -770,6 +807,8 @@ class SessionMessageRelayTest {
 
     // H4e-b3: a command does handover → execute → answered, never consume:
     // the parked tool call reads its own reply from the journal.
+    // H4e-b3。コマンドは引き渡し、実行、応答済みの順に進み、消費処理は行わない。保留中のツール呼び出し
+    // がジャーナルから自身の応答を読む。
     @Test
     void carriesACommandFromHandoverThroughExecuteToItsReply() {
         pending.set(commandPending("planned"));
@@ -803,6 +842,7 @@ class SessionMessageRelayTest {
 
     // The leader's own session_command_refused is terminal: rejected,
     // never re-executed.
+    // リーダー自身の session_command_refused は終端である。拒否済みとし、再実行しない。
     @Test
     void rejectsACommandItsLeaderRefusesForGood() {
         pending.set(commandPending("accepting"));
@@ -818,6 +858,7 @@ class SessionMessageRelayTest {
 
     // A blocked or closing lead is a wait, not a failure: retried without
     // spending an attempt.
+    // リードがブロックまたは終了中の場合は失敗でなく待機なので、試行回数を消費せず再試行する。
     @Test
     void defersABlockedLeaderWithoutSpendingAnAttempt() {
         pending.set(commandPending("accepting"));
@@ -847,6 +888,8 @@ class SessionMessageRelayTest {
 
     // A lead out of cold-open admission slots is the same wait family as
     // a closing one: the slot frees on its own, so no attempt is spent.
+    // リードのコールドオープン受付枠が尽きた場合も終了中と同種の待機である。枠は自然に空くため試行回数
+    // を消費しない。
     @Test
     void defersAnOpenBusyLeaderWithoutSpendingAnAttempt() {
         pending.set(commandPending("accepting"));
@@ -863,6 +906,8 @@ class SessionMessageRelayTest {
     // A wedged teardown is a real fault, not a wait: it spends the attempt
     // budget, so a lead that never finishes its teardown ends the relay
     // row through the give-up chain instead of waiting forever.
+    // 終了処理が行き詰まった場合は待機ではなく実際の障害として回数を消費する。終了しないリードのリレー
+    // 行は永遠に待つのでなく、断念時の一連の処理で終了する。
     @Test
     void aWedgedTeardownSpendsTheAttemptBudget() {
         pending.set(commandPending("accepting"));
@@ -879,6 +924,8 @@ class SessionMessageRelayTest {
 
     // The sender's run has not attached yet: the control plane's attach
     // commit may trail this execute — a wait, never a rejection.
+    // 送信者の実行が未接続。制御プレーンによる接続のコミットはこの execute より後になる可能性がある
+    // ため、拒否せず待機する。
     @Test
     void defersACommandWhoseSenderHasNotAttachedYet() {
         pending.set(commandPending("accepting"));
@@ -895,6 +942,7 @@ class SessionMessageRelayTest {
 
     // One sender's commands pass strictly in order: an older unclassified
     // one keeps a newer one waiting.
+    // 同じ送信者のコマンドは厳密に送信順で渡す。先行するコマンドが未分類なら後続を待機させる。
     @Test
     void holdsAYoungerCommandBehindAnUnclassifiedOlderOne() {
         pending.set(commandPending("planned"));
@@ -911,6 +959,8 @@ class SessionMessageRelayTest {
     // Decision 2: the member's own timeout may settle the outbound before
     // the relay ever classifies its row. A terminal record is classified
     // on sight — never re-executed — whatever the ledger row holds.
+    // 決定2。リレーが行を分類する前に、メンバー自身のタイムアウトで送信側が確定することがある。
+    // 台帳行の内容によらず、終端の記録は見つけた時点で分類し、再実行はしない。
     @Test
     void classifiesAnAlreadyUnknownCommandWithoutExecutingItAgain() {
         pending.set(commandPending("unknown"));
@@ -951,6 +1001,8 @@ class SessionMessageRelayTest {
 
     // A give-up answers a handed-over command from the leader's own
     // receipt — the reply, never a paraphrase.
+    // すでに引き渡したコマンドを断念するときは、リーダー自身の受領記録にある応答を要約せずそのまま
+    // 返す。
     @Test
     void givesUpAHandedOverCommandFromItsReceipt() {
         pending.set(commandPending("accepting"));
@@ -1000,6 +1052,7 @@ class SessionMessageRelayTest {
     }
 
     // A give-up answers a never-handed command as cancelled on its sender.
+    // 一度も引き渡さなかったコマンドは、断念時に送信者側でキャンセル済みとして応答する。
     @Test
     void givesUpAPlannedCommandAsCancelledOnItsSender() {
         pending.set(commandPending("planned"));
@@ -1021,6 +1074,8 @@ class SessionMessageRelayTest {
 
     // A give-up ends the entry on its sender first, so nothing reads it as
     // owing a handover any more: never handed over → cancelled.
+    // 断念時は先に送信者側のエントリを終え、引き渡しがまだ必要だと読み取られないようにする。
+    // 一度も引き渡していなければキャンセルとする。
     @Test
     void givesUpAnUnprovableDeliveryAsUnknown() {
         harness.refuseKind = "handover";
@@ -1052,6 +1107,9 @@ class SessionMessageRelayTest {
     // The give-up decides from the entry as committed after the failed
     // step: a handover that landed before its delivery failed is never
     // cancelled from the planned state the claim saw.
+    // 断念時の送信者側の処理が失敗すれば未処理のまま再試行し、分類しない。判断は失敗後に実際にコミット
+    // されているエントリに基づく。配送が失敗する前に引き渡しが記録されたものを、操作権取得時に見えてい
+    // た予定状態を根拠にキャンセルしない。
     @Test
     void givesUpFromTheEntryAsTheFailedStepLeftIt() {
         body("to_child", PARENT, CHILD);
@@ -1085,6 +1143,8 @@ class SessionMessageRelayTest {
     // Past the bound a younger message no longer waits for this one, so
     // once the fault clears it retries only its give-up, never its step:
     // a late delivery would land behind the younger one.
+    // 上限を超えると後続のメッセージはこれを待たなくなる。障害が解消しても断念処理だけを再試行し、
+    // 配送の段階はやり直さない。遅れて配送すると後続の後に届いてしまうためである。
     @Test
     void retriesOnlyTheGiveUpPastTheAttemptBound() {
         row.set(new MessageRow(TENANT, PARENT, MESSAGE, null, "relaying",

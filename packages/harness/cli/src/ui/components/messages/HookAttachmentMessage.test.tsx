@@ -54,6 +54,7 @@ describe('buildHookAttachmentHistoryItem — hook_non_blocking_error', () => {
     const item = buildHookAttachmentHistoryItem(base);
     const out = await renderItem(item);
     // Two connectors: one for the error title, one for the body line.
+    // 接続記号はエラーの見出しと本文の行に1個ずつ、計2個。
     const connectorCount = (out.match(/⎿/g) ?? []).length;
     expect(connectorCount).toBe(2);
     expect(out).toContain('PreToolUse:Bash hook error');
@@ -147,6 +148,7 @@ describe('buildHookAttachmentHistoryItem — hook_error_during_execution', () =>
     expect(out).toContain('PreToolUse:Bash hook warning');
     // The internal error content (`callback exploded`) is not displayed —
     // matches CC's hook_error_during_execution renderer.
+    // CC の hook_error_during_execution の表示に合わせ、フック内部のエラー内容はそのまま見せない。
     expect(out).not.toContain('callback exploded');
   });
 

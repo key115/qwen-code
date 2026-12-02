@@ -15,6 +15,7 @@ import { SettingsDialog, type SettingChangeGuard } from './SettingsDialog.js';
 interface SettingsDialogPanelProps {
   onClose: () => void;
   /** Product rules that block changing particular settings. */
+  // 特定の設定の変更を制限する、製品固有のルール。
   settingChangeGuard?: SettingChangeGuard;
 }
 
@@ -22,6 +23,8 @@ interface SettingsDialogPanelProps {
  * The settings dialog sized to the space below the transcript, exiting the CLI
  * when the user asks to restart after a restart-required change.
  */
+// 履歴の下に収まる大きさで設定画面を表示する。
+// 再起動が必要な変更についてユーザーが再起動を選んだ場合は、CLI を終了する。
 export function SettingsDialogPanel({
   onClose,
   settingChangeGuard,

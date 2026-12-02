@@ -6,6 +6,7 @@
  */
 
 // Replicating the bits of UpdateInfo we need from update-notifier
+// update-notifier の UpdateInfo から必要な部分をここに再現する。
 export interface UpdateInfo {
   latest: string;
   current: string;
@@ -20,5 +21,7 @@ export interface UpdateObject {
   update: UpdateInfo;
   isUpdating?: boolean;
   /** Current display status — drives the header inline indicator. */
+  // 現在の表示状態。
+  // ヘッダー内のインジケーターを制御する。
   status?: UpdateStatus;
 }

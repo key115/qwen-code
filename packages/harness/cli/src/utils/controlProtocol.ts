@@ -37,6 +37,7 @@ export interface KeepAliveMessage {
 }
 
 /** Internal frame carrying transcript entries committed by the CLI. */
+// CLI が確定したトランスクリプトの項目を運ぶ内部フレーム。
 export interface TranscriptMirrorMessage {
   type: 'transcript_mirror';
   /**
@@ -44,6 +45,9 @@ export interface TranscriptMirrorMessage {
    * the SDK must attribute every frame to a Session. Absent on the legacy
    * single-session stdout, which needs no routing key.
    */
+  // デーモン経路では、多数のセッションが１本の接続を共有し、SDK が各フレームの
+  // 所属セッションを識別する必要があるため、この値を含める。従来の単一セッションの
+  // 標準出力には振り分け用のキーが不要なので含めない。
   session_id?: string;
   filePath: string;
   entries: unknown[];

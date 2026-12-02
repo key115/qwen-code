@@ -16,6 +16,8 @@ export const MODEL_PROGRESS_LABEL = {
  * Maps the current model stream to the fixed progress phase shown in the TUI.
  * Thought contents remain in history and are never used as status copy.
  */
+// 現在のモデルのストリームを、TUI に表示する固定の進捗段階に対応付ける。
+// 思考の本文は履歴に残し、ステータスの文言には一切使わない。
 export function getModelProgressLabel(
   thought: ThoughtSummary | null,
   get: I18nService['get'],

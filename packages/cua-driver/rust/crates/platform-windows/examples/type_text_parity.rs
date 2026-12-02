@@ -1,4 +1,6 @@
 //! Parity check for `type_text`.
+//!
+//! `type_text` の動作を参照実装と照合する。
 
 use std::io::{Read, Write};
 use std::time::{Duration, Instant};
@@ -41,6 +43,7 @@ fn main() {
     }
 
     // 1. Missing text error.
+    // 1. text がないときのエラー。
     let r1 = req(
         &mut pipe,
         r#"{"method":"call","name":"type_text","args":{"pid":1}}"#,
@@ -53,6 +56,7 @@ fn main() {
     println!("Missing-text err OK");
 
     // 2. element_index without window_id.
+    // 2. window_id を伴わない element_index。
     let r2 = req(
         &mut pipe,
         r#"{"method":"call","name":"type_text","args":{"pid":1,"text":"x","element_index":0}}"#,
@@ -66,6 +70,8 @@ fn main() {
 
     // 3. Real type against Chrome address bar — we can't reliably target it
     // here; just send to Chrome's window and verify the response text format.
+    // 3. Chrome のアドレスバーへの入力を試す。ここではアドレスバーを確実に
+    // 指定できないので、Chrome のウィンドウに送り、返されたテキストの形式を確認する。
     let lw = req(
         &mut pipe,
         r#"{"method":"call","name":"list_windows","args":{}}"#,
@@ -99,6 +105,8 @@ fn main() {
     println!("Type resp: {t3:?}");
     // Swift format: "✅ Typed N char(s) on pid X via CGEvent (Yms delay)."
     // Windows variant: "✅ Typed N char(s) on pid X via PostMessage (Yms delay)."
+    // Swift 版は「✅ Typed N char(s) on pid X via CGEvent (Yms delay).」、
+    // Windows 版は「✅ Typed N char(s) on pid X via PostMessage (Yms delay).」を使う。
     assert!(
         t3.starts_with(&format!("✅ Typed 5 char(s) on pid {pid} via PostMessage"))
             && t3.contains("10ms delay"),

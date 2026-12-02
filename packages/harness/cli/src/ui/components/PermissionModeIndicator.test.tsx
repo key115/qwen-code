@@ -23,6 +23,7 @@ const mockConfig = {
   getGoalManager: () => ({
     getBadgeStatus: () => mockBadge.status,
     // The badge polls refresh() to pick up cross-window goal changes.
+    // 他のウィンドウでの目標の変更も反映するため、バッジは定期的に refresh() を呼ぶ。
     refresh: () => {},
     getGoal: () =>
       mockBadge.status
@@ -40,6 +41,8 @@ const mockConfig = {
   // The indicator reads these off the session Config. Both were false here
   // before it stopped reading the process-wide runtimeConfig singleton, so the
   // stub keeps returning false and the snapshots below stay unchanged.
+  // 表示はセッションの Config からこれら2つの値を読む。
+  // プロセス内の共有 runtimeConfig を使っていたときも、このテストではどちらも false だったため、スタブも同じ値を返して既存のスナップショットの条件を保つ。
   isYoloModeDisabled: () => false,
   isTrustedFolder: () => true,
   getSessionId: () => 'test-session',
@@ -209,6 +212,7 @@ describe('PermissionModeIndicator', () => {
 
     // Pausing must keep the badge visible (as "goal paused") until the goal
     // is cleared or completed.
+    // 目標を一時停止しても、解除または完了までは「goal paused」のバッジを表示する。
     mockBadge.status = GoalStatus.Paused;
     mockBadge.turnsUsed = 4;
     mockBadge.maxTurns = -1;
@@ -229,6 +233,8 @@ describe('PermissionModeIndicator', () => {
     expect(lastFrame()).not.toContain('goal on');
 
     // Completion hides the badge (getBadgeStatus returns null for Complete).
+    // 完了するとバッジを隠す。
+    // Complete に対して getBadgeStatus は null を返す。
     mockBadge.status = null;
     coreEvents.emit(CoreEvent.GoalUpdated, {
       sessionId: 'test-session',
@@ -250,6 +256,8 @@ describe('PermissionModeIndicator', () => {
   // Regression: a goal created by the CreateGoal tool (rather than /goal)
   // must light the badge too. The badge reads the manager at render time, so
   // any goal event is enough to surface the new status.
+  // /goal だけでなく CreateGoal ツールで作られた目標もバッジに表示されることを確かめる。
+  // 描画時にマネージャーから状態を読むので、いずれかの目標イベントが届けば新しい状態を表示できる。
   it('shows goal badge for a tool-created goal', async () => {
     mockBadge.status = null;
     const { lastFrame } = await render(

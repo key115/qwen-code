@@ -127,6 +127,10 @@ const TRACKED_ENV = [
   'ld_library_path',
   // Every key a rejection test writes must be tracked, or a failing rejection
   // leaks into process.env and the afterEach restore misses it.
+  //
+  // 日本語
+  // 拒否を検証するテストが書くキーは、すべて追跡する必要がある。
+  // 拒否に失敗すると process.env に値が残る。追跡していなければ afterEach で復元できない。
   'XDG_CACHE_HOME',
   'TMPDIR',
   'TMP',
@@ -145,6 +149,11 @@ const TRACKED_ENV = [
   // The CLI test setup exports QWEN_CODE_MODELS_DEV=off process-wide, so the
   // switch keys must be cleared per test (and restored after) for an
   // undefined assertion to mean "the project file was rejected".
+  //
+  // 日本語
+  // CLI のテストセットアップは QWEN_CODE_MODELS_DEV=off をプロセス全体に設定する。
+  // undefined の検証がプロジェクトファイルを拒否したことを意味するには、
+  // テストごとに関連するキーを消し、終了後に元に戻す必要がある。
   'QWEN_CODE_MODELS_DEV',
   'QWEN_CODE_MODELS_DEV_REFRESH',
 ] as const;
@@ -178,6 +187,16 @@ beforeEach(() => {
   // assertions require unset (CI runners have no home .env, so it ships
   // green and bites locally). Redirect HOME (USERPROFILE for Windows) to an
   // empty dir.
+  //
+  // 日本語
+  // 実行環境のユーザー用 .env ファイルにテストが影響されないようにする。
+  // findEnvFiles() は常に ~/.env と ~/.qwen/.env を探索し、ホームのスコープでは
+  // ハードコードされた除外条件を意図的に適用しない。そのため、開発環境のホームの .env に
+  // QWEN_CLI_ENTRY や NODE_OPTIONS があると、出所ごとの件数検証が
+  // 想定しない警告が追加され、process.env の検証で未設定と期待するキーが入る。
+  // CI ではホームに .env がなく成功しても、開発環境では失敗する。
+  // HOME（Windows は USERPROFILE）が空のディレクトリを指すようにして、
+  // テスト環境を隔離する。
   previousEnv.set('HOME', process.env['HOME']);
   previousEnv.set('USERPROFILE', process.env['USERPROFILE']);
   const fakeHome = makeWorkspace();
@@ -254,6 +273,11 @@ describe('operator container requirement across environment reload', () => {
       // The exclusion folds case, so the diagnostic has to as well. The
       // lowercase spelling is what reddens this before the fix: the gate
       // dropped it while the exact-spelling lookup reported nothing.
+      //
+      // 日本語
+      // 除外処理は大文字と小文字を区別しないため、診断も同じように扱う。
+      // 修正前に失敗するのは小文字の表記。判定では除外できても、
+      // 診断は完全一致で探すため何も報告しなかった。
       resetEnvironmentTrackingForTesting();
       const workspace = makeWorkspace();
       const settingsFile = path.join(os.homedir(), '.qwen', 'settings.json');
@@ -290,6 +314,12 @@ describe('operator container requirement across environment reload', () => {
       // workspace one, so the switch is dropped at every settings scope; the
       // diagnostic must name the spelling actually written (the gate folds
       // case) and the channel that works.
+      //
+      // 日本語
+      // マージ済みの settings.env マップでは、運用者の項目とワークスペースの項目を区別できない。
+      // そのため、どの設定スコープからでもこのスイッチを除外する。
+      // 診断は、判定時に大文字小文字を区別しなくても、実際に書かれた表記と
+      // 設定に使える経路を示す必要がある。
       resetEnvironmentTrackingForTesting();
       const workspace = makeWorkspace();
       const settingsFile = path.join(os.homedir(), '.qwen', 'settings.json');
@@ -506,6 +536,9 @@ describe('relaunch environment provenance', () => {
       workspace,
     );
     // Ordinary child-process environment copies must carry provenance too.
+    //
+    // 日本語
+    // 通常の子プロセスへ渡す環境変数のコピーにも、出所の情報を引き継ぐ必要がある。
 
     vi.resetModules();
     const child = await import('./environment.js');
@@ -726,10 +759,21 @@ describe('model catalog download source environment', () => {
       // whether it is consulted or refreshed at all — on the serve fast path
       // one workspace's file would otherwise freeze that choice for every
       // other workspace the daemon hosts.
+      //
+      // 日本語
+      // カタログに関わる 3 つのキーは、いずれも運用者が決める値。URL は共有の
+      // グローバルキャッシュの取得先を、2 つのスイッチは
+      // キャッシュを参照するか、更新するかを決める。serve の高速経路では、
+      // このチェックがなければ 1 つのワークスペースのファイルが
+      // デーモンの管理するほかの全ワークスペースでその選択を固定してしまう。
       const projectKeys = {
         QWEN_CODE_MODELS_DEV_URL: 'https://project.example.com/api.json',
         // `on` is the attack shape: the value that would flip the catalog
         // daemon-wide, or over an operator's exported `off`.
+        //
+        // 日本語
+        // `on` は拒否を検証する入力。デーモン全体でカタログを有効にしたり、
+        // 運用者がエクスポートした `off` を上書きしたりする値。
         QWEN_CODE_MODELS_DEV: 'on',
         QWEN_CODE_MODELS_DEV_REFRESH: 'on',
       } as const;
@@ -747,6 +791,10 @@ describe('model catalog download source environment', () => {
       }
       // The allowed control proves the project file itself was applied; the
       // exclusion, not a discovery failure, is what drops the catalog keys.
+      //
+      // 日本語
+      // 許可されるキーも同時に確認し、プロジェクトファイル自体は読み込まれたことを確かめる。
+      // カタログのキーが落ちるのは、探索の失敗ではなく除外処理による。
       const allowedKey =
         source === 'settings.env' ? 'RUNTIME_SETTINGS_ONLY' : 'RUNTIME_DOTENV';
 
@@ -1016,6 +1064,10 @@ describe('buildRuntimeEnvironment', () => {
           BASH_ENV: '/tmp/bad-profile',
           // Case variant: only the isLoaderEnvKey gate rejects it, so this
           // line pins the settings.env gate in buildRuntimeEnvironment.
+          //
+          // 日本語
+          // 大文字と小文字が異なる表記は isLoaderEnvKey の判定だけが拒否する。
+          // この検証で buildRuntimeEnvironment の settings.env に対する判定を確認する。
           NPM_CONFIG_NODE_OPTIONS: '--require ./bad.js',
           QWEN_RUNTIME_DIR: '/tmp/ignored-runtime-dir',
         },
@@ -1150,6 +1202,11 @@ describe('buildRuntimeEnvironment', () => {
     // The rule is keyed on the child workspace, so it cannot match the
     // ancestor being walked: the ancestor has no decision of its own, and the
     // child's explicit TRUST_FOLDER must still keep the ancestor's .env alive.
+    //
+    // 日本語
+    // ルールのキーは子のワークスペースなので、探索中の祖先には一致しない。
+    // 祖先には独自の判断がなく、子で明示した TRUST_FOLDER は、
+    // 引き続き祖先の .env の適用を許可する必要がある。
     fs.writeFileSync(
       trustedFoldersPath,
       JSON.stringify({ [child]: TrustLevel.TRUST_FOLDER }),
@@ -1253,6 +1310,13 @@ describe('loadEnvironment', () => {
   // initial .env load afterwards. That load must not refill the scrubbed
   // slots, or one workspace's .env loader hook reaches every other
   // workspace's session subprocesses through the shared daemon env.
+  //
+  // 日本語
+  // #8653 の回帰テスト。デーモンは process.env からローダー変数を除くが、
+  // 信頼済みのワークスペースに対するデーモン側の loadSettings() は、その後
+  // 初回の .env 読み込みを再実行する。その読み込みで、除いた変数を
+  // 再設定してはいけない。共有のデーモン環境を経由して、1 つのワークスペースの .env にある
+  // ローダーのフックが、ほかの全ワークスペースのセッションの子プロセスに届くため。
   it.each(['project .env', '.qwen/.env', 'home .env', 'settings.env'])(
     'rejects Bun preload options from %s on load, reload and runtime snapshots',
     (source) => {
@@ -1313,6 +1377,10 @@ describe('loadEnvironment', () => {
 
   // #8663 follow-up: pure-injection loader keys (dlopen/require/exec redirects)
   // join the scrubbed loader set and are rejected from every .env scope.
+  //
+  // 日本語
+  // #8663 の続き。dlopen、require、exec の行き先を変えて命令を注入できるローダーキーは、
+  // 除去対象のローダー変数に追加し、どの .env スコープでも拒否する。
   it('never applies the follow-up code-injection loader keys from .env', () => {
     const workspace = makeWorkspace();
     fs.writeFileSync(
@@ -1339,6 +1407,11 @@ describe('loadEnvironment', () => {
   // #8663 follow-up: TLS trust anchors, the git command-exec family (incl.
   // numbered GIT_CONFIG_KEY_/VALUE_ pairs), and node-gyp interpreter selection
   // join the hardcoded reject-from-project-.env tier.
+  //
+  // 日本語
+  // #8663 の続き。TLS の信頼アンカー、Git がコマンドを実行する設定群（番号付きの
+  // GIT_CONFIG_KEY_ と GIT_CONFIG_VALUE_ の組を含む）、node-gyp のインタープリターの選択は、
+  // プロジェクトの .env で拒否するハードコード済みの一覧に加える。
   it('never applies the follow-up TLS/git/interpreter keys from a project .env', () => {
     const workspace = makeWorkspace();
     fs.writeFileSync(
@@ -1399,6 +1472,13 @@ describe('loadEnvironment', () => {
   // is the askpass program git/ssh execute on an auth challenge, and LESSOPEN/
   // LESSCLOSE are run by `less` as input preprocessors. Each must be rejected
   // on every application boundary — initial load and reload alike.
+  //
+  // 日本語
+  // #8663 のレビュー。PIP_CONFIG_FILE は pip の全設定
+  // （index-url、trusted-host、proxy、cert）の読み取り先を指定する。SSH_ASKPASS は
+  // 認証を要求された Git や SSH が実行するプログラムを指定し、LESSOPEN と
+  // LESSCLOSE は `less` が入力の前処理として実行する。いずれも初回読み込みと
+  // 再読み込みの両方で、値を適用するすべての箇所が拒否する必要がある。
   it('never applies pip config / ssh askpass / less preprocessor keys from a project .env, including reload', () => {
     resetEnvironmentTrackingForTesting();
     const workspace = makeWorkspace();
@@ -1423,6 +1503,9 @@ describe('loadEnvironment', () => {
     expect(process.env['RUNTIME_DOTENV']).toBe('allowed');
 
     // A mid-session reload must not apply them either.
+    //
+    // 日本語
+    // セッション中の再読み込みでも適用してはいけない。
     reloadEnvironment(testSettings({}), workspace);
     expect(process.env['PIP_CONFIG_FILE']).toBeUndefined();
     expect(process.env['SSH_ASKPASS']).toBeUndefined();
@@ -1433,6 +1516,10 @@ describe('loadEnvironment', () => {
 
   // The settings.env application (load and reload) and the daemon's
   // per-workspace runtime env build consult the same hardcoded predicate.
+  //
+  // 日本語
+  // settings.env の初回適用と再読み込み、およびデーモンがワークスペースごとに
+  // 実行時の環境を作る処理は、同じ固定の判定を使う。
   it('rejects pip config / ssh askpass / less preprocessor keys from settings.env and the runtime env build', () => {
     resetEnvironmentTrackingForTesting();
     const workspace = makeWorkspace();
@@ -1453,6 +1540,10 @@ describe('loadEnvironment', () => {
 
     // Reload force-writes settings.env keys; the hardcoded gate must keep
     // rejecting them there too.
+    //
+    // 日本語
+    // 再読み込みでは settings.env のキーを強制的に上書きする。
+    // この経路でも固定の除外条件で拒否し続ける。
     reloadEnvironment(settings, workspace);
     expect(process.env['PIP_CONFIG_FILE']).toBeUndefined();
     expect(process.env['SSH_ASKPASS']).toBeUndefined();
@@ -1475,6 +1566,15 @@ describe('loadEnvironment', () => {
   // startup; the CLI execs $BROWSER via openBrowserSecurely; the daemon
   // spawns QWEN_CDP_MCP_COMMAND as the browser-automation MCP adapter and
   // QWEN_SERVE_CDP_TUNNEL_OVER_WS switches that tunnel surface on.
+  //
+  // 日本語
+  // #8663 の第 4 ラウンド。Git は `git rebase -i` で GIT_SEQUENCE_EDITOR を実行し、
+  // `$XDG_CONFIG_HOME/git/config` と `~/.gitconfig` をマージする（
+  // GIT_CONFIG_* の制限を経由しない）。$VISUAL と $EDITOR は Git の代替エディターおよび
+  // CLI 自身のエディター起動で使う。CPython は対話起動時に
+  // PYTHONSTARTUP を実行する。CLI は openBrowserSecurely から $BROWSER を実行し、
+  // デーモンはブラウザー自動操作の MCP アダプターとして QWEN_CDP_MCP_COMMAND を起動する。
+  // QWEN_SERVE_CDP_TUNNEL_OVER_WS はそのトンネルを有効にする。
   it('never applies the round-4 exec-redirect keys from project .env or settings.env, including reload', () => {
     resetEnvironmentTrackingForTesting();
     const workspace = makeWorkspace();
@@ -1516,12 +1616,18 @@ describe('loadEnvironment', () => {
     expect(process.env['RUNTIME_SETTINGS_ONLY']).toBe('from-settings');
 
     // A mid-session reload must not apply them either.
+    //
+    // 日本語
+    // セッション中の再読み込みでも適用してはいけない。
     reloadEnvironment(settings, workspace);
     expectRound4Rejected(process.env);
     expect(process.env['RUNTIME_DOTENV']).toBe('allowed');
     expect(process.env['RUNTIME_SETTINGS_ONLY']).toBe('from-settings');
 
     // The daemon's per-workspace runtime env build consults the same gate.
+    //
+    // 日本語
+    // デーモンがワークスペースごとの実行時環境を作るときも、同じ判定を使う。
     const snapshot = buildRuntimeEnvironment(settings, workspace, {});
     expectRound4Rejected(snapshot.effectiveEnv);
     expect(snapshot.effectiveEnv['RUNTIME_DOTENV']).toBe('allowed');
@@ -1533,6 +1639,11 @@ describe('loadEnvironment', () => {
   // The privileged <workspace>/.qwen/.env scope deliberately bypasses
   // excludedEnvVars and is discovered before the plain .env, so exempting it
   // from the loader denylist must not ship green.
+  //
+  // 日本語
+  // 優先される <workspace>/.qwen/.env スコープは意図的に
+  // excludedEnvVars を適用せず、通常の .env より前に見つかる。
+  // ここをローダーの拒否リストから除外すると、テストは失敗しなければならない。
   it('never applies loader-affecting keys from the .qwen/.env scope either', () => {
     const workspace = makeWorkspace();
     fs.mkdirSync(path.join(workspace, SETTINGS_DIRECTORY_NAME));
@@ -1579,6 +1690,10 @@ describe('loadEnvironment', () => {
       loadEnvironment(testSettings({}), workspace);
       // Daemon-side loadSettings() re-runs loadEnvironment() for every
       // session; the warning must not repeat for the same file and key.
+      //
+      // 日本語
+      // デーモン側の loadSettings() はセッションごとに loadEnvironment() を呼び直す。
+      // 同じファイルとキーについて警告を繰り返してはいけない。
       loadEnvironment(testSettings({}), workspace);
     } finally {
       stderrWrite.mockRestore();
@@ -1635,6 +1750,10 @@ describe('loadEnvironment', () => {
     expect(warnings[0]).toContain('NODE_OPTIONS');
     // The second warning must cover only the delta — the already-warned key
     // stays rejected but is not reported again.
+    //
+    // 日本語
+    // 2 回目の警告は新たに検出したキーだけを示す。
+    // 警告済みのキーは引き続き拒否するが、再度報告しない。
     expect(warnings[1]).toContain('LD_PRELOAD');
     expect(warnings[1]).not.toContain('NODE_OPTIONS');
   });
@@ -1683,6 +1802,11 @@ describe('loadEnvironment', () => {
   // The loader gate runs before any scope check, and home-scoped files are
   // already exempt from PROJECT_ENV_HARDCODED_EXCLUSIONS — pin that a
   // home-scoped exemption mutant for loader keys cannot ship green.
+  //
+  // 日本語
+  // ローダーの判定はスコープの判定より前に実行する。
+  // ホームスコープのファイルは PROJECT_ENV_HARDCODED_EXCLUSIONS の適用外だが、
+  // ローダーキーまでホームスコープで免除する変更は、このテストで失敗しなければならない。
   it('never applies loader-affecting keys from user-level .env files either', () => {
     const workspace = makeWorkspace();
     const qwenHome = makeWorkspace();
@@ -1752,6 +1876,12 @@ describe('loadEnvironment', () => {
   // than a per-spawn nonce, so the home-scoped exemption from
   // PROJECT_ENV_HARDCODED_EXCLUSIONS must not apply to it: a home `.env`
   // could otherwise forge Conversations provenance onto an ordinary session.
+  //
+  // 日本語
+  // Conversations の内部用の出所マーカーは、起動ごとに変わる nonce ではなく固定の定数。
+  // そのため、ホームスコープで PROJECT_ENV_HARDCODED_EXCLUSIONS を免除しても、
+  // このマーカーは免除しない。
+  // ホームの `.env` によって通常のセッションが Conversations 由来と誤認されるのを防ぐ。
   it('never applies the private Conversations marker from user-level .env files', () => {
     const workspace = makeWorkspace();
     const qwenHome = makeWorkspace();
@@ -1807,6 +1937,10 @@ describe('loadEnvironment', () => {
 
       // Reload force-writes settings.env keys into process.env; the loader
       // gate must keep rejecting them there too.
+      //
+      // 日本語
+      // 再読み込みは settings.env のキーを process.env に強制的に書き込む。
+      // ローダーの判定はこの経路でも拒否する。
       reloadEnvironment(settings, workspace);
       expect(process.env['NODE_OPTIONS']).toBeUndefined();
       expect(process.env['npm_config_node_options']).toBeUndefined();
@@ -1818,6 +1952,9 @@ describe('loadEnvironment', () => {
     }
 
     // The settings.env application paths warn like the serve fast path.
+    //
+    // 日本語
+    // settings.env を適用する経路でも、serve の高速経路と同様に警告する。
     const warnings = stderrWrites.filter(
       (chunk) =>
         chunk.includes('cannot set loader-affecting env vars') &&
@@ -1834,6 +1971,11 @@ describe('loadEnvironment', () => {
   // npm applies npm_config_* env vars case-insensitively and Windows env
   // lookup is case-insensitive outright, so exact-case gates would let
   // variants like NPM_CONFIG_NODE_OPTIONS through on load and reload.
+  //
+  // 日本語
+  // npm は npm_config_* の環境変数の大文字と小文字を区別せず、Windows の環境変数検索も区別しない。
+  // 表記の完全一致で判定すると、NPM_CONFIG_NODE_OPTIONS のような表記違いが
+  // 初回読み込みと再読み込みを通ってしまう。
   it('rejects loader-affecting .env keys regardless of case, including reload', () => {
     const workspace = makeWorkspace();
     fs.writeFileSync(
@@ -1865,6 +2007,13 @@ describe('loadEnvironment', () => {
   // application convention — so ENV stays reload-only (its pre-denylist
   // tier), not loader-class. The initial .env load applies it; reload and
   // the daemon's per-workspace runtime env build must still reject it.
+  //
+  // 日本語
+  // ENV を読むのは対話型の sh だけで、シェルツールは
+  // 非対話の `bash -c` を起動する。`ENV=production` は一般的なアプリケーションの規約でもある。
+  // そのため、ENV は拒否リスト導入前と同じく再読み込み時だけ除外し、
+  // ローダー用のキーとは扱わない。初回の .env 読み込みでは適用し、
+  // 再読み込みとデーモンのワークスペース別実行時環境の構築では引き続き拒否する。
   it('applies ENV from a project .env on the initial load only', () => {
     resetEnvironmentTrackingForTesting();
     const workspace = makeWorkspace();
@@ -1879,12 +2028,20 @@ describe('loadEnvironment', () => {
     expect(process.env['RUNTIME_DOTENV']).toBe('allowed');
 
     // A reload does not re-apply or delete the initially-loaded value.
+    //
+    // 日本語
+    // 再読み込み時には、初回に読み込んだ値を再適用したり削除したりしない。
     reloadEnvironment(testSettings({}), workspace);
     expect(process.env['ENV']).toBe('production');
 
     // The daemon's per-workspace runtime env never picks it up (explicit
     // empty base: the default baseEnv is process.env, which legitimately
     // carries the initially-loaded value by now).
+    //
+    // 日本語
+    // デーモンがワークスペースごとに作る実行時環境では、この値を取得しない。
+    // 基準に空の値を明示する。既定の baseEnv は process.env で、
+    // ここまでに初回読み込みの値が正当に入っているため。
     const snapshot = buildRuntimeEnvironment(testSettings({}), workspace, {});
     expect(snapshot.effectiveEnv['ENV']).toBeUndefined();
     expect(snapshot.effectiveEnv['RUNTIME_DOTENV']).toBe('allowed');
@@ -1909,6 +2066,11 @@ describe('loadEnvironment', () => {
   // The npm config-file keys redirect npm to an attacker-chosen .npmrc, and
   // ZDOTDIR points zsh at an attacker-chosen startup directory — both must
   // die on the initial .env load like NODE_OPTIONS.
+  //
+  // 日本語
+  // npm の設定ファイル用キーは .npmrc の参照先を、ZDOTDIR は zsh の起動用
+  // ディレクトリを変更できるため、
+  // いずれも NODE_OPTIONS と同じく最初の .env 読み込みで拒否する。
   it('never applies npm config-file redirects or ZDOTDIR from .env files', () => {
     const workspace = makeWorkspace();
     fs.writeFileSync(
@@ -1930,6 +2092,10 @@ describe('loadEnvironment', () => {
 
   // dotenv refuses to parse `%%` keys, so settings.json env is the
   // BASH_FUNC_* entry point; the prefix rule must reject it there.
+  //
+  // 日本語
+  // dotenv は `%%` を含むキーの解析を拒否するため、settings.json の env に
+  // BASH_FUNC_* が来る。この経路でも接頭辞ルールが拒否する必要がある。
   it('never applies BASH_FUNC_* exported function definitions from settings.env', () => {
     const workspace = makeWorkspace();
 
@@ -1946,6 +2112,11 @@ describe('loadEnvironment', () => {
   // A project .env pointing the session-process entrypoint or a TLS trust
   // anchor at attacker-chosen files is the #8653 shape; user-level files
   // stay exempt (operator opt-in).
+  //
+  // 日本語
+  // セッションプロセスのエントリーポイントや TLS の信頼アンカーを、プロジェクトの .env が
+  // 任意のファイルへ変更できるのが #8653 のケース。ユーザーのファイルは引き続き
+  // 適用対象とし、運用者が意図的に設定できるようにする。
   it('never applies entrypoint or trust-anchor keys from project .env files', () => {
     const workspace = makeWorkspace();
     fs.writeFileSync(
@@ -1969,6 +2140,14 @@ describe('loadEnvironment', () => {
   // the key must not reach process.env from repository content at all.
   // User-level files stay exempt (operator opt-in), like the keys above;
   // CI's workflow sets a real step env, which this load never touches.
+  //
+  // 日本語
+  // レビュー前のビルドを有効にするかは運用者が決める（PR #10423 R12-1）。
+  // prebuildRequested() が読み取り時に出所を調べるレジストリはプロセスごとに存在し、
+  // 継承した値は登録されない。したがってこの経路で防ぐ必要があり、
+  // リポジトリ内の設定からこのキーを process.env に入れてはいけない。
+  // 上で扱ったキーと同じく、ユーザーのファイルは引き続き除外の対象外で、運用者が指定できる。
+  // CI のワークフローは実際のステップの環境変数を設定するため、この読み込みの影響を受けない。
   it('never applies the review prebuild opt-in from a project .env', () => {
     const saved = process.env['QWEN_REVIEW_PREBUILD'];
     delete process.env['QWEN_REVIEW_PREBUILD'];
@@ -1993,6 +2172,12 @@ describe('loadEnvironment', () => {
   // prebuild opt-in above: it selects the reduced docs-nav review profile,
   // so a project .env must not opt its own review into the one-reviewer
   // path. The read-time check (automaticReviewRequested) is the other tier.
+  //
+  // 日本語
+  // 自動レビューを示すマーカーも、レビュー前のビルドを有効にする値と同じく運用者が決める。
+  // ドキュメントのナビゲーション向けに簡略化したレビュープロファイルを選ぶため、
+  // プロジェクト自身の .env で、そのプロジェクトのレビューを 1 人のレビュアーだけで行う経路へ
+  // 切り替えてはいけない。もう 1 段の防御は、読み取り時の automaticReviewRequested。
   it('never applies the review automatic marker from a project .env', () => {
     const saved = process.env['QWEN_REVIEW_AUTOMATIC'];
     delete process.env['QWEN_REVIEW_AUTOMATIC'];
@@ -2018,6 +2203,13 @@ describe('loadEnvironment', () => {
   // a home-scoped .env, and generates a one-time random bearer otherwise.
   // Repository content must never preset that credential, on the initial
   // load included — under either case spelling.
+  //
+  // 日本語
+  // serve デーモンのベアラートークンも上のキーと同様、運用者だけが設定できる。
+  // `qwen serve` は --token、エクスポートした環境変数、またはホームの .env から取得する。
+  // いずれもなければランダムな使い捨てのベアラートークンを作る。
+  // リポジトリ内の設定では、大文字でも小文字でもこの認証情報を事前に指定できてはいけない。
+  // 初回読み込みも含む。
   it('never applies the serve daemon token from a project .env, including case variants', () => {
     const workspace = makeWorkspace();
     fs.writeFileSync(
@@ -2027,6 +2219,10 @@ describe('loadEnvironment', () => {
         'qwen_server_token=project-env-token-lower',
         // Positive control: proves the initial .env load ran and rejected
         // only the token keys, not the whole file.
+        //
+        // 日本語
+        // 正常系も確認し、初回の .env 読み込みが動作したうえで
+        // トークンのキーだけを拒否し、ファイル全体を拒否していないことを示す。
         'RUNTIME_DOTENV=allowed',
         '',
       ].join('\n'),
@@ -2041,6 +2237,10 @@ describe('loadEnvironment', () => {
 
   // Windows env lookup is case-insensitive, so exact-case membership would
   // let case variants through every application gate on that platform.
+  //
+  // 日本語
+  // Windows の環境変数検索は大文字と小文字を区別しないため、
+  // 完全一致の判定では、その環境で表記違いが適用時のすべてのチェックを通る。
   it('rejects entrypoint and trust-anchor keys regardless of case', () => {
     const workspace = makeWorkspace();
     fs.writeFileSync(
@@ -2076,6 +2276,13 @@ describe('loadEnvironment', () => {
   // match case-folded for the same reason: on Windows a lowercase twin names
   // the same OS variable, so an exact-case gate would let a mid-session
   // settings.env/.env edit rotate the daemon token or rewrite PATH.
+  //
+  // 日本語
+  // デーモンのトークンはハードコード済みの除外条件に移ったが、再読み込み時だけの除外
+  // （PATH、HOME、LD_LIBRARY_PATH など）と settings.env の拒否処理も
+  // 大文字と小文字を区別しない必要がある。Windows では小文字の表記も同じ OS 変数を示す。
+  // 完全一致だけで判定すると、セッション中の settings.env や .env の変更で
+  // デーモンのトークンを差し替えたり PATH を書き換えたりできてしまう。
   it('rejects case variants of reload-only excluded keys', () => {
     const workspace = makeWorkspace();
     const envPath = path.join(workspace, '.env');
@@ -2087,11 +2294,21 @@ describe('loadEnvironment', () => {
     );
     // The full loader never takes the daemon token from settings.env — the
     // case variant must not slip the gate either.
+    //
+    // 日本語
+    // 全体のローダーは settings.env からデーモンのトークンを取得しない。
+    // 大文字と小文字を変えた表記も判定を通してはいけない。
     expect(process.env['qwen_server_token']).toBeUndefined();
     // The initial .env load predates the reload tier, so the lowercase twin
     // applies as a distinct POSIX variable; the reload tier is what must
     // keep a mid-session edit from moving it (on Windows the twin IS the
     // uppercase variable).
+    //
+    // 日本語
+    // 初回の .env 読み込みではまだ再読み込み用の除外条件を適用しない。
+    // そのため POSIX では小文字の表記が別の変数として適用される。
+    // セッション中の編集で変わらないようにするのは再読み込みの判定。
+    // Windows ではこの表記は大文字の変数と同じ。
     expect(process.env['ld_library_path']).toBe('/workspace-a/first');
 
     fs.writeFileSync(envPath, 'ld_library_path=/workspace-a/second\n');
@@ -2107,6 +2324,12 @@ describe('loadEnvironment', () => {
   // roots are operator inputs. The tool boundary also derives writable scratch
   // from os.tmpdir() (TMPDIR/TMP/TEMP). None may arrive from repository content:
   // project .env/settings.env application and reload paths must reject them.
+  //
+  // 日本語
+  // サンドボックスの選択、ホスト側のプロキシコマンド、プロセス全体で使うキャッシュや一時領域は、
+  // 運用者が指定する。ツールの実行境界も os.tmpdir()（TMPDIR、TMP、TEMP）から書き込み可能な
+  // 一時領域を決める。いずれもリポジトリ内の設定から取り込んではいけない。
+  // プロジェクトの .env や settings.env の最初の適用と再読み込みの両方で拒否する。
   it('never applies the sandbox confinement keys from project .env or settings.env, including reload', () => {
     resetEnvironmentTrackingForTesting();
     const workspace = makeWorkspace();
@@ -2167,6 +2390,14 @@ describe('loadEnvironment', () => {
   // of the mechanism mid-session while the other half stays at the boot
   // value. Home-scoped files are exempt from the reject-only tier at boot,
   // so the boot value applies — and then freezes, edits and removals alike.
+  //
+  // 日本語
+  // 番号付きの GIT_CONFIG_KEY_ と GIT_CONFIG_VALUE_ の組は、接頭辞で照合するハードコード済みの除外条件。
+  // 再読み込みでは、同じ機能の固定名 GIT_CONFIG_COUNT と同様に、これらの値を起動時の状態に固定する。
+  // そうしなければ、ホームの `.env` を編集するだけで
+  // セッション中に仕組みの片方だけが変わり、もう片方は起動時の値のままになる。
+  // ホームスコープのファイルは起動時にプロジェクト向けの拒否条件の対象外なので、
+  // 起動時の値を適用し、以後は編集でも削除でも変更しない。
   it('freezes the numbered GIT_CONFIG pairs on reload like GIT_CONFIG_COUNT', () => {
     resetEnvironmentTrackingForTesting();
     const workspace = makeWorkspace();
@@ -2205,11 +2436,21 @@ describe('loadEnvironment', () => {
     // An ordinary key next to them still rotates — the freeze is key-scoped.
     // The fixture value must actually change between reloads, or this check
     // passes even when reload freezes every key.
+    //
+    // 日本語
+    // 隣にある通常のキーは引き続き更新する。値を固定するのは対象のキーだけ。
+    // テストデータの値を再読み込み間で実際に変えないと、
+    // すべてのキーを固定する不正な実装でもこの検証が通る。
     expect(process.env['RUNTIME_DOTENV']).toBe('rotated');
 
     // Removal is frozen too (symmetric with GIT_CONFIG_COUNT, documented in
     // the settings.md upgrade note): a home `.env` deletion does not
     // propagate on reload.
+    //
+    // 日本語
+    // 削除も再読み込みでは反映しない。settings.md のアップグレード案内にあるとおり、
+    // GIT_CONFIG_COUNT と同様、ホームの `.env` から削除しても
+    // 再読み込み後の環境変数には残る。
     fs.writeFileSync(homeEnvPath, ['RUNTIME_DOTENV=allowed', ''].join('\n'));
     reloadEnvironment(testSettings({}), workspace);
     expect(process.env['GIT_CONFIG_COUNT']).toBe('1');
@@ -2221,6 +2462,12 @@ describe('loadEnvironment', () => {
   // buildRuntimeEnvironment (its loadSettings calls pass
   // skipLoadEnvironment), so the rejection report must fire from this loop
   // or it vanishes for exactly the workspaces the daemon hosts.
+  //
+  // 日本語
+  // デーモンがワークスペースごとの .env ファイルにアクセスするのは
+  // buildRuntimeEnvironment からだけ。loadSettings には
+  // skipLoadEnvironment を渡す。このループから拒否を報告しなければ、
+  // デーモンの管理するワークスペースでは報告が出なくなる。
   it('reports loader-key rejections from the buildRuntimeEnvironment .env loop', () => {
     resetEnvironmentTrackingForTesting();
     const workspace = makeWorkspace();
@@ -2347,6 +2594,11 @@ describe('project hook approval env files stay inside the workspace', () => {
   // #16313: the docker sandbox mounts only the workspace, so an ancestor .env
   // the host hashed is absent in the container. Hashing it made the two sides
   // disagree and silently withheld approved project hooks in the container.
+  //
+  // 日本語
+  // #16313。Docker サンドボックスはワークスペースだけをマウントするため、
+  // ホストがハッシュ化した祖先の .env はコンテナ内にない。
+  // それをハッシュに含めると両者で一致せず、承認済みのプロジェクトフックが通知なしにコンテナで無効になる。
   function trustFolder(workspace: string, folder: string): void {
     const trustedFoldersPath = path.join(workspace, 'trustedFolders.json');
     fs.writeFileSync(
@@ -2382,9 +2634,16 @@ describe('project hook approval env files stay inside the workspace', () => {
       });
 
       // The host sees the ancestor .env, and approves the hooks with it hashed.
+      //
+      // 日本語
+      // ホストは祖先の .env を見つけ、その状態でハッシュを求めてフックを承認する。
       const hostApproval = approval();
       // Positive control: discovery still walks above the workspace for the
       // runtime env — only the approval hash input is narrowed.
+      //
+      // 日本語
+      // 正常系も確認する。実行時環境の構築では引き続きワークスペースの親まで探索する。
+      // 範囲を狭めたのは承認ハッシュに使う入力だけ。
       expect(findEnvFiles(settings, root)).toContain(ancestorEnv);
 
       const approvalsPath = path.join(parent, 'hookApprovals.json');
@@ -2397,6 +2656,10 @@ describe('project hook approval env files stay inside the workspace', () => {
 
       // Container view: the mount point stops at the workspace, so the
       // ancestor .env the host read does not exist there.
+      //
+      // 日本語
+      // コンテナ側から見ると、マウントポイントはワークスペースまで。
+      // そのため、ホストが読んだ祖先の .env は存在しない。
       fs.rmSync(ancestorEnv);
       const containerApproval = approval();
       expect(containerApproval.env.files).not.toHaveProperty(ancestorEnv);
@@ -2467,15 +2730,26 @@ describe('project hook approval env files stay inside the workspace', () => {
         security: { folderTrust: { enabled: true } },
       });
       // Discovery follows the link, so the runtime env still sees the file.
+      //
+      // 日本語
+      // ファイルの探索はシンボリックリンクをたどるので、実行時環境では引き続きファイルを見つける。
       expect(findEnvFiles(settings, root)).toContain(workspaceEnv);
 
       // The approval hash input must not: the link target is outside the
       // workspace, so the container mount cannot supply it.
+      //
+      // 日本語
+      // 承認ハッシュに使う入力はリンクをたどらない。リンク先はワークスペースの外にあり、
+      // コンテナのマウントでは渡せないため。
       const hostFiles = readProjectEnvFiles(settings, root);
       expect(hostFiles).not.toHaveProperty(workspaceEnv);
 
       // Container view: the target is gone and the link dangles; the hash
       // input has to stay identical to what the host recorded.
+      //
+      // 日本語
+      // コンテナ側ではリンク先がなく、リンクが切れている。
+      // ハッシュの入力は、ホスト側で記録した内容と同じでなければならない。
       fs.rmSync(outsideEnv);
       expect(readProjectEnvFiles(settings, root)).toEqual(hostFiles);
     } finally {

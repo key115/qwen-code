@@ -51,6 +51,9 @@ const PROJECT_ROOT = '/a2a-server-test';
 /**
  * The orchestrator as A2A sees it: sessions, posts that start one queued run
  * per post (no coalescing unless asked), live runs, reply records.
+ *
+ * 日本語
+ * A2A から見たオーケストレーターです。セッション、投稿ごとにキューへ 1 件追加する実行（指定がある場合だけ統合）、進行中の実行、返信レコードを扱います。
  */
 class FakeSessions implements A2ASessionPort {
   readonly sessions: Array<{ id: string; callerId: string; title: string }> =
@@ -65,16 +68,16 @@ class FakeSessions implements A2ASessionPort {
   readonly cancelled: string[] = [];
   readonly discarded: string[] = [];
   createFailure?: A2ASessionError;
-  /** Runs once a session is made, before the caller's mapping records it. */
+  /** Runs once a session is made, before the caller's mapping records it. （セッションを作成した後、呼び出し元との対応にそのセッションを記録する前に 1 回実行します。） */
   afterCreate?: () => Promise<void>;
   mentionFailure?: A2ASessionError;
-  /** When set, every post joins this run (the orchestrator coalesced it). */
+  /** When set, every post joins this run (the orchestrator coalesced it). （設定すると、すべての投稿がこの実行に加わります。オーケストレーターが複数の投稿をまとめた場合に相当します。） */
   coalesceInto?: string;
-  /** The agent the post's run is for. */
+  /** The agent the post's run is for. （投稿で起動する実行を担当するエージェントです。） */
   runAgentId = 'ag_lead';
-  /** Fails the call once its post has landed, as a crash would. */
+  /** Fails the call once its post has landed, as a crash would. （投稿の保存後に呼び出しを失敗させ、途中でクラッシュした場合と同じ状況にします。） */
   failAfterPost?: Error;
-  /** Posts by `clientMessageId`: a replay answers the run it started. */
+  /** Posts by `clientMessageId`: a replay answers the run it started. （`clientMessageId` ごとに投稿を記録し、再送には最初の投稿が開始した実行を返します。） */
   private readonly byClientMessageId = new Map<string, string>();
   private nextRun = 1;
 
@@ -130,6 +133,10 @@ class FakeSessions implements A2ASessionPort {
     this.live.delete(runId);
     // A queued run is cancelled without a reply record; the orchestrator
     // persists it to the session's agent file.
+    //
+    // 日本語
+    // 待機キューにある実行をキャンセルすると、会話記録には返信レコードが残りません。
+    // オーケストレーターはその状態をセッションのエージェントファイルに保存します。
     await persistRun(sessionId, {
       id: runId,
       status: 'cancelled',
@@ -138,7 +145,7 @@ class FakeSessions implements A2ASessionPort {
     return true;
   }
 
-  /** The run finished and its reply record is in the transcript. */
+  /** The run finished and its reply record is in the transcript. （実行が終了し、返信のレコードが会話記録に保存されています。） */
   reply(
     runId: string,
     status: AgentMessageRecordPayload['status'],
@@ -324,6 +331,10 @@ describe('A2A send', () => {
 
     // The retry posts into the same session with the same id, which the
     // orchestrator answers with the run the first post started.
+    //
+    // 日本語
+    // 再試行は同じセッションに同じ ID で投稿するので、
+    // オーケストレーターは最初の投稿が開始した実行を返します。
     const task = await sent(caller);
     expect(port.posts).toHaveLength(1);
     expect(task).toMatchObject({
@@ -406,6 +417,9 @@ describe('A2A send', () => {
       { id: 'ag_far', name: 'far', description: 'Runs elsewhere.' },
     ]);
     // A caller without a valid grant learns nothing about it.
+    //
+    // 日本語
+    // 有効な権限付与がない呼び出し元には、対象の情報を知らせません。
     expect((await cardFor('wrong')).skills).toEqual([]);
   });
 
@@ -421,6 +435,9 @@ describe('A2A send', () => {
   it('removes a session it could not record', async () => {
     const caller = await grant();
     // The reservation is gone by the time the session would be recorded.
+    //
+    // 日本語
+    // セッションを記録しようとする時点で、すでに予約がなくなっています。
     port.afterCreate = () =>
       fs.rm(getExternalCallerFilePath(PROJECT_ROOT, caller.callerId));
 
@@ -441,6 +458,10 @@ describe('A2A send', () => {
     expect(port.discarded).toEqual([created]);
     // Nothing may keep naming a session that is gone, or the retry posts
     // into it and a stale contextId stays continuable.
+    //
+    // 日本語
+    // 削除済みのセッションを参照したままにしてはいけません。そうしないと再試行が
+    // そのセッションに投稿し、無効な contextId で会話を続けられる状態が残ります。
     const file = JSON.parse(
       await fs.readFile(
         getExternalCallerFilePath(PROJECT_ROOT, caller.callerId),
@@ -451,6 +472,9 @@ describe('A2A send', () => {
     expect(file.tasks[0]?.sessionId).toBeUndefined();
 
     // The retry of the same request starts a fresh session.
+    //
+    // 日本語
+    // 同じリクエストを再試行すると、新しいセッションが開始されます。
     port.mentionFailure = undefined;
     await expect(send(caller)).resolves.toMatchObject({ ok: true });
     expect(port.sessions).toHaveLength(2);
@@ -469,6 +493,9 @@ describe('A2A send', () => {
     const created = port.sessions[0]!.id;
     expect(port.discarded).toEqual([]);
     // The retry continues in the session already made and recorded for it.
+    //
+    // 日本語
+    // 再試行では、このリクエストのためにすでに作成・記録したセッションを引き継ぎます。
     port.mentionFailure = undefined;
     const task = await sent(caller);
     expect(port.sessions).toHaveLength(1);
@@ -480,6 +507,10 @@ describe('A2A send', () => {
     const caller = await grant();
     // The first attempt makes the session and is not posted into, so the
     // retry resumes a reservation that already names one and creates none.
+    //
+    // 日本語
+    // 初回の試行でセッションは作成されましたが、投稿はまだありません。そのため再試行は、
+    // セッションがすでに記録されている予約を引き継ぎ、新しいセッションを作成しません。
     port.mentionFailure = new A2ASessionError('unavailable', 'starting up');
     await expect(send(caller)).resolves.toEqual({
       ok: false,
@@ -490,6 +521,11 @@ describe('A2A send', () => {
     // The retry is permanently refused: that session is empty and every later
     // retry would reuse it, so it is released and removed like one this call
     // made.
+    //
+    // 日本語
+    // 再試行は恒久的に拒否されます。そのセッションは空で、後の試行もこれを再利用するため、
+    // 今回の呼び出しで作成した場合と同様に、予約を解放して
+    // セッションを削除します。
     port.mentionFailure = new A2ASessionError('refused', 'text too long');
     await expect(send(caller)).resolves.toEqual({
       ok: false,
@@ -516,6 +552,10 @@ describe('A2A send', () => {
     const first = await sent(caller);
     // The second message continues the first one's session, which belongs to
     // that task: a refusal may release this reservation, never that session.
+    //
+    // 日本語
+    // 2 件目のメッセージが続行するのは、1 件目のタスクが所有するセッションです。
+    // 2 件目が拒否されたらその予約は解放できますが、セッション自体は削除しません。
     port.mentionFailure = new A2ASessionError('refused', 'text too long');
 
     await expect(
@@ -581,6 +621,9 @@ describe('A2A task state', () => {
     });
 
     // The run's records may go (trimmed, session deleted); the result stays.
+    //
+    // 日本語
+    // 実行の記録が整理されても、セッションが削除されても、結果は残ります。
     port.replies.clear();
     await expect(
       a2aGetTask(PROJECT_ROOT, port, caller, task.id),
@@ -612,6 +655,10 @@ describe('A2A task state', () => {
     port.live.delete(task.id);
     // Finished before a restart with its record not yet landed: recovery
     // offers it to the owner, and the record may still land.
+    //
+    // 日本語
+    // 再起動より前に実行は終了しましたが、返信レコードはまだ保存されていません。復旧時には
+    // 所有者が再試行を選べるようにし、後からレコードが保存される可能性も残します。
     await persistRun(task.contextId, {
       id: task.id,
       status: 'completed',
@@ -626,6 +673,9 @@ describe('A2A task state', () => {
     });
 
     // Dismissed (`recorded` dropped) with no record: none is coming.
+    //
+    // 日本語
+    // `recorded` が取り除かれ、レコードのない状態で退けられたので、今後もレコードは届きません。
     await persistRun(task.contextId, {
       id: task.id,
       status: 'completed',
@@ -644,6 +694,9 @@ describe('A2A task state', () => {
     const second = await sent(caller, 'msg-2', 'Again.', task.contextId);
     port.live.delete(second.id);
     // Writing the record failed: the run carries why.
+    //
+    // 日本語
+    // レコードの書き込みが失敗しました。理由は実行の情報に残っています。
     await persistRun(task.contextId, {
       id: second.id,
       status: 'completed',
@@ -692,6 +745,9 @@ describe('A2A task state', () => {
       retryable: true,
     });
     // Failed for now, but not final: the owner may still retry it.
+    //
+    // 日本語
+    // いったん失敗していますが、所有者が後から再試行できるため最終結果ではありません。
     await expect(
       a2aGetTask(PROJECT_ROOT, port, caller, task.id),
     ).resolves.toMatchObject({
@@ -704,6 +760,10 @@ describe('A2A task state', () => {
 
     // Retried: the old frame is dropped and the replacement is persisted
     // with `retryOf`.
+    //
+    // 日本語
+    // 再試行すると古い実行状態の記録が取り除かれ、代替の実行が
+    // `retryOf` 付きで保存されます。
     port.live.delete(task.id);
     await persistRun(task.contextId, {
       id: task.id,
@@ -769,6 +829,9 @@ describe('A2A task state', () => {
     const task = await sent(caller);
     port.live.delete(task.id);
     // Interrupted by a restart; no orchestrator reports it (yet).
+    //
+    // 日本語
+    // 再起動で中断され、現時点ではどのオーケストレーターからも報告されていません。
     await persistRun(task.contextId, {
       id: task.id,
       status: 'failed',
@@ -833,6 +896,9 @@ describe('A2A task state', () => {
       },
     });
     // The new outcome replaced the kept failure.
+    //
+    // 日本語
+    // 保存してあった失敗結果が、新しい結果に置き換わりました。
     port.replies.clear();
     await expect(
       a2aGetTask(PROJECT_ROOT, port, caller, task.id),
@@ -845,6 +911,11 @@ describe('A2A task state', () => {
     // The task's own run plus 11 owner retries of it. A persistently failing
     // agent is retried as often as the owner likes, so no depth is out of
     // reach, and the answer is at the end of the chain.
+    //
+    // 日本語
+    // タスク自身の実行と、所有者による再試行 11 回分です。失敗が続くエージェントでも
+    // 所有者は何度でも再試行できるため、連鎖の深さに上限はありません。
+    // 回答は連鎖の末尾にあります。
     let previous = task.id;
     for (let hop = 0; hop < 11; hop++) {
       const id = `sr_chain_${hop}`;
@@ -866,6 +937,9 @@ describe('A2A task state', () => {
       },
     });
     // Kept, so the answer survives the runs it came from being trimmed.
+    //
+    // 日本語
+    // 回答は別に保持するので、元の実行記録が整理された後も参照できます。
     port.replies.clear();
     await expect(
       a2aGetTask(PROJECT_ROOT, port, caller, task.id),
@@ -878,6 +952,10 @@ describe('A2A task state', () => {
     port.live.delete(task.id);
     // A store file edited into a cycle: the run's replacement is itself.
     // The followed-set ends the walk instead of recursing without end.
+    //
+    // 日本語
+    // ストアファイル内の参照が循環し、実行の置き換え先が自分自身になっている場合です。
+    // 追跡済みの ID を集合で記録し、無限に再帰することなく走査を終えます。
     await persistRun(task.contextId, {
       id: task.id,
       status: 'failed',
@@ -968,6 +1046,9 @@ describe('A2A isolation and cancel', () => {
     port.reply(task.id, 'completed', 'Done.');
     await a2aGetTask(PROJECT_ROOT, port, caller, task.id);
     // Records every request, so a cancel of the finished run would show.
+    //
+    // 日本語
+    // 要求をすべて記録するので、終了済みの実行にキャンセルを求めた場合も検出できます。
     port.cancel = async (_sessionId, runId) => {
       port.cancelled.push(runId);
       return false;
@@ -1012,6 +1093,9 @@ describe('A2A isolation and cancel', () => {
     const caller = await grant();
     const task = await sent(caller);
     // Finished, its record still pending: nothing to stop.
+    //
+    // 日本語
+    // 実行は終了し、レコードはまだ書き込み待ちですが、停止すべき処理はありません。
     port.live.set(task.id, {
       status: 'completed',
       activityAt: 2_000,
@@ -1047,6 +1131,9 @@ describe('A2A isolation and cancel', () => {
     const task = await sent(caller);
     port.live.set(task.id, { status: 'running', activityAt: 2_000 });
     // Asked to stop; the program has not stopped yet.
+    //
+    // 日本語
+    // 停止を要求しましたが、プログラム自体はまだ停止していません。
     port.cancel = async () => true;
 
     await expect(

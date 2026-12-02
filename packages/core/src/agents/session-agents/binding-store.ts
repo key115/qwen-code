@@ -5,6 +5,10 @@
  */
 
 /**
+ *
+ * 日本語
+ * チャットセッションごとのエージェントの対応付けと実行状態です。
+ * チャットセッションごとに <agentsDir>/sessions/<sessionId>.json をモード 0600 で保持し、エージェントの一覧と同じワークスペースロックの下で書き込みます。書き込むのはデーモンの起動管理だけです。ACP の子プロセスはこのファイルを読み、非表示のエージェントセッションを許可するか決めます。書き込みは不可分な名前変更で行うので、読み取りにはロックを取得しません。
  * @fileoverview Per-chat-session agent state: bindings and runs.
  *
  * One file per chat session at `<agentsDir>/sessions/<sessionId>.json`, mode
@@ -35,12 +39,15 @@ import {
 
 const SESSIONS_DIRNAME = 'sessions';
 
-/** Terminal runs kept per session file (newest first by end time). */
+/** Terminal runs kept per session file (newest first by end time). （セッションファイルごとに保持する終了済みの実行です。終了時刻の新しい順に並べます。） */
 export const MAX_TERMINAL_SESSION_AGENT_RUNS = 50;
 
 /**
  * Chat session ids are UUIDs (the session JSONL pattern accepts 32-36 hex
  * digits and dashes). Anything else could escape the sessions directory.
+ *
+ * 日本語
+ * チャットセッションの ID は UUID です。セッションの JSONL 用のパターンは、16 進数とハイフンによる 32～36 文字を受け付けます。これ以外はディレクトリの範囲を守るため拒否します。
  */
 const SESSION_ID_PATTERN = /^[0-9a-fA-F-]{32,36}$/;
 
@@ -49,6 +56,10 @@ const SESSION_ID_PATTERN = /^[0-9a-fA-F-]{32,36}$/;
  * native session id.
  * TODO(multi-agent): replace the scan with an index of sessions that have a
  * live run (session-multi-agent design §4.1).
+ *
+ * 日本語
+ * ネイティブセッション ID を計画したチャットセッションを探す際、読み取るファイル数の上限です。
+ * マルチエージェント設計 §4.1 に従い、将来は実行中の項目があるセッションのインデックスへ置き換えます。
  */
 const MAX_BINDING_SCAN_FILES = 5_000;
 
@@ -65,7 +76,7 @@ const TERMINAL_RUN_STATUSES: ReadonlySet<SessionAgentRunStatus> = new Set([
   'offline',
 ]);
 
-/** Statuses in which a native session is being driven for this run. */
+/** Statuses in which a native session is being driven for this run. （この実行のためにネイティブセッションが動作している状態の一覧です。） */
 const EXECUTING_RUN_STATUSES: ReadonlySet<SessionAgentRunStatus> = new Set([
   'running',
   'awaiting_approval',
@@ -205,6 +216,9 @@ function isValidEngagements(
  * Parses a file read from disk. Refuses rather than repairs: a file this
  * build cannot read is reported, never silently treated as empty, because
  * an empty file would drop every binding (and every resume pointer) in it.
+ *
+ * 日本語
+ * ディスクから読み込んだファイルを解析します。このビルドで読めないファイルは修復せず拒否して報告します。空のファイルとして扱うと、保存している対応付けと再開先がすべて失われるためです。
  */
 export function parseSessionAgentsFile(
   value: unknown,
@@ -258,6 +272,9 @@ export function parseSessionAgentsFile(
 /**
  * Keeps every live run and the newest `max` terminal runs, in the original
  * order. "Newest" is by end time, falling back to creation time.
+ *
+ * 日本語
+ * すべての実行中の項目と、新しい方から max 件の終了済み項目を、元の並びのまま保持します。新しさは終了時刻で決め、終了時刻がなければ作成時刻を使います。
  */
 export function trimTerminalRuns(
   runs: readonly SessionAgentRun[],
@@ -266,6 +283,11 @@ export function trimTerminalRuns(
   // A terminal run whose reply never reached the transcript is still owed
   // (a retry, a pending record, a squad leader waiting on it), so it is
   // never trimmed; only settled history is.
+  //
+  // 日本語
+  // 実行が終了しても応答が会話記録へ届いていなければ、まだ配信すべき結果が残っています。
+  // 再試行中、記録の書き込み待ち、チームリーダーが応答を待っている場合などです。
+  // このような項目は切り詰めず、配信まで終わった履歴だけを対象にします。
   const terminal = runs.filter(
     (run) =>
       isTerminalSessionAgentRunStatus(run.status) && run.recorded !== false,
@@ -311,6 +333,9 @@ async function readFileUnlocked(
 /**
  * Reads one chat session's agent state. Absent means no agent has been
  * addressed in that session yet, which is an empty file, not an error.
+ *
+ * 日本語
+ * 一つのチャットセッションのエージェント状態を読みます。ファイルがなければ、そのセッションではまだエージェントに依頼していないため、空の状態として扱います。
  */
 export async function readSessionAgents(
   projectRoot: string,
@@ -328,6 +353,10 @@ export async function readSessionAgents(
  *
  * Must not be called from inside another agent store transaction: the
  * workspace lock refuses to nest.
+ *
+ * 日本語
+ * ワークスペースロックを取得して読み取り、変更、書き込みを行います。mutate はファイルの内容をその場で変えるか、置き換え用の値を返します。書き込みのたびに終了済みの実行を切り詰めます。
+ * ワークスペースロックは入れ子を拒否するため、ほかのエージェントストアのトランザクション内からは呼べません。
  */
 export async function updateSessionAgents(
   projectRoot: string,
@@ -353,6 +382,10 @@ export async function updateSessionAgents(
     };
     // Validate what is about to be written with the same rules a read uses,
     // so a bad in-memory value fails here rather than wedging the next read.
+    //
+    // 日本語
+    // 書き込む値は読み取り時と同じ規則で検証します。
+    // メモリ上の不正な値をここで拒否し、次の読み取りを妨げないようにします。
     parseSessionAgentsFile(next, sessionId, filePath);
     await fs.mkdir(getSessionAgentsDir(projectRoot), {
       recursive: true,
@@ -363,7 +396,7 @@ export async function updateSessionAgents(
   });
 }
 
-/** Writes a whole file (the orchestrator's in-memory state) under the lock. */
+/** Writes a whole file (the orchestrator's in-memory state) under the lock. （起動管理がメモリに保持する状態を、ロックの下でファイル全体へ書き込みます。） */
 export async function writeSessionAgents(
   projectRoot: string,
   file: SessionAgentsFile,
@@ -377,7 +410,7 @@ export async function writeSessionAgents(
   }));
 }
 
-/** Ids of every chat session that has a session agents file. */
+/** Ids of every chat session that has a session agents file. （エージェントの状態ファイルを持つすべてのチャットセッションの ID です。） */
 export async function listSessionAgentsSessionIds(
   projectRoot: string,
 ): Promise<string[]> {
@@ -395,12 +428,12 @@ export async function listSessionAgentsSessionIds(
 }
 
 export interface SessionAgentNativeBinding {
-  /** The chat session whose agent this native session serves. */
+  /** The chat session whose agent this native session serves. （このネイティブセッションが使われるエージェントの、元のチャットセッションです。） */
   chatSessionId: string;
   agentId: string;
   runId: string;
   status: SessionAgentRunStatus;
-  /** Present when this daemon runs the turn as a remote Host (see contract). */
+  /** Present when this daemon runs the turn as a remote Host (see contract). （このデーモンがリモートホストとしてターンを実行する場合にあります。共有の仕様を参照してください。） */
   remotePersona?: SessionAgentBinding['remotePersona'];
 }
 
@@ -416,6 +449,11 @@ export interface SessionAgentNativeBinding {
  *
  * Unreadable files are skipped: one corrupt chat session must not stop every
  * other session's agents from starting.
+ *
+ * 日本語
+ * nativeSessionId が、あるチャットセッション内の進行中の実行で agentId のために動作する、非表示のネイティブ ACP セッションかどうかを確認します。
+ * セッションエージェント側の findAgentSessionBinding に相当します。セッション要求の sourceType と sourceId は申告値です。対応するエージェントにこのセッションを割り当てた状態を起動管理が保存しており、そのエージェントの実行が進行中であることの両方を確認します。起動管理はセッションの起動または再開より先に、両方の状態を書き込みます。
+ * 一つの壊れたチャットセッションでほかのセッションのエージェントも起動できなくなるのを防ぐため、読み取れないファイルは飛ばします。
  */
 export async function findSessionAgentBinding(
   projectRoot: string,
@@ -442,6 +480,9 @@ export async function findSessionAgentBinding(
         candidate.agentId === agentId &&
         EXECUTING_RUN_STATUSES.has(candidate.status) &&
         // A remote run executes on its host, never in this daemon's child.
+        //
+        // 日本語
+        // リモート実行は指定のホスト上で動き、このデーモンの子プロセスでは実行しません。
         candidate.lease === undefined,
     );
     if (!run) continue;
@@ -466,6 +507,9 @@ export async function findSessionAgentBinding(
  * from the start (bounded by the input budget) instead of the delta after
  * the old cursor. A binding that never recorded a runtime has no native
  * session yet, so the cursor stands.
+ *
+ * 日本語
+ * runtimeId 上の program でターンを実行する際、エージェントのネイティブセッションと読み取りカーソルを再利用できるかどうかです。ネイティブセッションは一つのランタイムと一つのプログラムに属します。どちらかが異なると過去の会話を知らない新規セッションを始めるため、古いカーソルからの差分ではなく、入力予算の範囲で会話の最初から渡す必要があります。対応付けにランタイムを保存していない場合は、まだネイティブセッションがないため、カーソルはそのまま使います。
  */
 export function canReuseNativeSession(
   binding: Pick<SessionAgentBinding, 'runtimeId' | 'program'>,

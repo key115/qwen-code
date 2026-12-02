@@ -79,6 +79,11 @@ describe('formatInterruptedWorkflowRunsNotice', () => {
   // Nothing on this path refuses a resume the way the daemon refuses a
   // history retry, so the note is all that stands between a run whose args
   // its history cannot name and a full re-dispatch with none.
+  //
+  // 日本語
+  // デーモンの履歴からの再試行とは異なり、この経路では再開を拒否する処理がない。
+  // そのため、履歴に引数を特定できる情報が残っていない実行が、
+  // 引数なしで全処理を再投入されるのを防ぐのは、この注意書きだけ。
   it.each([
     ['they could not be kept', { argsOmitted: true } as const],
     ['its history cannot say what they were', {}],

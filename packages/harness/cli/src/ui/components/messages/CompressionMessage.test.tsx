@@ -61,8 +61,8 @@ describe('<CompressionMessage />', () => {
     });
 
     it.each([
-      { original: 50000, newTokens: 25000 }, // Large compression
-      { original: 700000, newTokens: 350000 }, // Very large compression
+      { original: 50000, newTokens: 25000 }, // Large compression（大きく圧縮された場合）
+      { original: 700000, newTokens: 350000 }, // Very large compression（圧縮の効果が非常に大きい場合）
     ])(
       'renders success message for large successful compression (from $original to $newTokens)',
       async ({ original, newTokens }) => {
@@ -146,9 +146,9 @@ describe('<CompressionMessage />', () => {
     });
 
     it.each([
-      { original: 50, newTokens: 60 }, // Increased
-      { original: 100, newTokens: 100 }, // Same
-      { original: 49999, newTokens: 50000 }, // Just under 50k threshold
+      { original: 50, newTokens: 60 }, // Increased（トークン数が増えた場合）
+      { original: 100, newTokens: 100 }, // Same（トークン数が変わらない場合）
+      { original: 49999, newTokens: 50000 }, // Just under 50k threshold（5万トークンのしきい値をわずかに下回る場合）
     ])(
       'shows skip message for small histories when new tokens >= original tokens ($original -> $newTokens)',
       async ({ original, newTokens }) => {
@@ -173,9 +173,9 @@ describe('<CompressionMessage />', () => {
     );
 
     it.each([
-      { original: 50000, newTokens: 50100 }, // At 50k threshold
-      { original: 700000, newTokens: 710000 }, // Large history case
-      { original: 100000, newTokens: 100000 }, // Large history, same count
+      { original: 50000, newTokens: 50100 }, // At 50k threshold（ちょうど5万トークンのしきい値に達した場合）
+      { original: 700000, newTokens: 710000 }, // Large history case（履歴が大きい場合）
+      { original: 100000, newTokens: 100000 }, // Large history, same count（履歴が大きく、トークン数が変わらない場合）
     ])(
       'shows compression failure message for large histories when new tokens >= original tokens ($original -> $newTokens)',
       async ({ original, newTokens }) => {

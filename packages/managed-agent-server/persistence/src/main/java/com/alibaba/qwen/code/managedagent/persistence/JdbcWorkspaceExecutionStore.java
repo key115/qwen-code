@@ -66,6 +66,7 @@ public class JdbcWorkspaceExecutionStore
         this.jdbc = jdbc;
         this.transaction = new TransactionTemplate(transactionManager);
         // Offline saved-owner cleanup must not require the current mount.
+        // 保存済み所有者のオフライン後処理に現在のマウントを必要条件としない。
         this.storageGuard = null;
         this.authorizer = new WorkspaceAttachmentAuthorizer(this, jdbc);
     }
@@ -126,6 +127,10 @@ public class JdbcWorkspaceExecutionStore
     // reads. It uses the guard's probe-only entry: momentary I/O failures
     // classify retryable-with-cause, structural refusals keep the terminal
     // verdict, and the shared acquire path (claim/assertHeld) is untouched.
+    // 実行権限のマウント検査だけを行い、Session 自体の条件は検査しない。W2 の確定用検査は読み取って
+    // いるだけの Session を失敗させてはならない。検査専用の入口を使い、一時的な I/O 障害は原因付きの再
+    // 試行可能な結果、構造上の拒否は終端の結果とする。共有の取得経路（claim／assertHeld）は従来どおり
+    // である。
     public void verifyMountForProbe(ContextBinding binding) {
         if (storageGuard != null) {
             storageGuard.verifyProbe(binding);
@@ -170,6 +175,11 @@ public class JdbcWorkspaceExecutionStore
      * relay) has read, so it needs no CANCELLING Turn (message work never
      * makes one) and no operator-mutable grant: only the Session's own
      * structural binding is checked.
+     *
+     * H4f と H4d-b。停止要求を受けた実行のメッセージ停止を担う接続。永続化済みの取消と同様に、
+     * 親の停止要求がコミットされた時点で認可されており、呼び出し元の子結果中継がその記録を確認済みで
+     * ある。メッセージ処理では作られない CANCELLING の Turn や、運用者が変更できる権限を要求せず、
+     * Session 自身のバインディングの構造だけを確認する。
      */
     public void authorizeCommittedStop(SessionRecord session) {
         authorizer.authorizeAttachment(session, false, false, null, false, true);
@@ -178,6 +188,8 @@ public class JdbcWorkspaceExecutionStore
     // Action-response delivery only: a refusal stemming solely from
     // operator-mutable grants or registry state must not certify the
     // terminal verdict, so it answers with the retryable variant instead.
+    // Action 応答の配送だけに適用する。運用者が変更できる権限やレジストリ状態だけが原因の拒否では、
+    // 終端の結果を確定できないため、再試行可能な種類で応答する。
     public void authorizeActionResponse(SessionRecord session) {
         authorizer.authorizeAttachment(session, false, true, null, false);
     }
@@ -401,7 +413,9 @@ public class JdbcWorkspaceExecutionStore
         }
     }
 
-    /** H2 has no share-lock syntax, so its tests take the stricter point lock. */
+    /** H2 has no share-lock syntax, so its tests take the stricter point lock.
+     * H2 には共有ロックの構文がないため、そのテストではより厳しい単一行ロックを使う。
+     */
     private String bindingShareLock() {
         Boolean h2 = jdbc.execute((ConnectionCallback<Boolean>) connection ->
                 "H2".equals(connection.getMetaData().getDatabaseProductName()));
@@ -488,7 +502,9 @@ public class JdbcWorkspaceExecutionStore
         release(binding, session, false);
     }
 
-    /** Told the storage key whenever execution members refuse physical maintenance. */
+    /** Told the storage key whenever execution members refuse physical maintenance.
+     * 実行メンバーの存在により実体の保守を拒否するたびにストレージキーを通知する。
+     */
     public void onMaintenanceBusy(Consumer<String> listener) {
         maintenanceBusy = listener;
     }
@@ -532,6 +548,12 @@ public class JdbcWorkspaceExecutionStore
      * generation cannot take it over. A physical step releases
      * only its own generation after returning; claim expiry leaves the
      * original holder in place until its process is reconciled.
+     *
+     * 実体の保守中は他の保守を排除する。子の作業段階とチェックアウトの後処理は実行メンバーも排除する
+     * が、固定コミットからメイン Session の worktree を準備する場合は許す。W1a のフェンスと登録には
+     * アイドルなリースが必要である。Runtime 保有者の列は null に保ち、maintenance_id で所有する操作
+     * を表す。保持の所有者は処理権の世代で、別世代への引き継ぎはできない。実体の段階は戻った後に自身
+     * の世代だけを解放する。処理権が失効してもプロセスの状態を照合するまで元の保有者は残る。
      */
     public String holdForMaintenance(ContextBinding binding, String maintenanceId,
             long claimGeneration) {
@@ -567,7 +589,7 @@ public class JdbcWorkspaceExecutionStore
         });
     }
 
-    /** Releases a maintenance hold, and only the one this claim took. */
+    /** Releases a maintenance hold, and only the one this claim took. （保守用の保持のうち、この処理権が取得したものだけを解放する。） */
     public void releaseMaintenance(ContextBinding binding, String maintenanceId,
             long claimGeneration, String executionId) {
         transaction.executeWithoutResult(status -> {
@@ -587,7 +609,7 @@ public class JdbcWorkspaceExecutionStore
         });
     }
 
-    /** Expired claims cannot prove that the original physical worker stopped. */
+    /** Expired claims cannot prove that the original physical worker stopped. （処理権の期限切れは、元の実体ワーカーが停止した証明にはならない。） */
     public int releaseStaleMaintenance(long now, long resumableGraceMillis) {
         return 0;
     }
@@ -673,6 +695,7 @@ public class JdbcWorkspaceExecutionStore
     public void releaseLost(RuntimeBindingRecord saved) {
         if (RuntimeProviderKinds.EXTERNAL_WORKSPACE.equals(saved.getRequest().getProvisionerKind())) {
             // LOST cannot bypass the persisted native receipt and DRAINING lifecycle gate.
+            // LOST でも永続化済みのネイティブ受領記録と DRAINING のライフサイクル検査が必要である。
             throw unavailable();
         }
         if (!saved.getRequest().isManagedContext() || saved.getState() != RuntimeBindingRecord.State.LOST
@@ -732,17 +755,25 @@ public class JdbcWorkspaceExecutionStore
 
     // Same structural refusal, with the discarded cause kept for the log:
     // without it a failed mount verification reports nothing but the verdict.
+    // 構造的な拒否としての判定は同じだが、ログ用に元の原因を保持する。原因を捨てるとマウント検証に失敗
+    // しても判定結果しか分からない。
 
     // A probe's momentary I/O failure is not the structural verdict the
     // terminal refusal promises: it retries through the delivery machine,
     // keeping the cause for the log. Structural refusals keep
     // WorkspaceExecutionStore.unavailable().
+    // プローブ中の一時的な I/O 障害は、終端の拒否が示す構造不良とは異なる。ログ用に原因を残して配送
+    // 処理で再試行する。構造的な拒否は WorkspaceExecutionStore.unavailable() を維持する。
 
     // A creation grant or the registry state changes under operator
     // control: refusing a committed decision over it is not the
     // structural verdict of WorkspaceExecutionStore.unavailable(), and the delivery machine must
     // retry so a restored grant still reaches the Harness. Structural
     // refusals keep WorkspaceExecutionStore.unavailable().
+    // 作成権限とレジストリ状態は運用者が変更できる。それを理由にコミット済みの決定を拒否しても、
+    // WorkspaceExecutionStore.unavailable() に相当する構造的な拒否を証明したことにはならない。
+    // 権限の回復後に Harness に配送できるよう再試行する。構造的な拒否は
+    // WorkspaceExecutionStore.unavailable() を維持する。
 
     static RuntimeBrokerException busy() {
         return new RuntimeBrokerException(409, "workspace_busy",

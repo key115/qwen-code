@@ -19,6 +19,12 @@ import java.sql.SQLException;
  * instead of placement. Every writer that closes the Harness fence holds that
  * root: lifecycle begin and effects already do, and
  * {@link #lockDrainRoot} makes {@code requestHarnessDrain} do so too.
+ *
+ * どのツール実行の受付がテナントの配置ロックを省略できるか、それぞれが最初に取得するロックは何か
+ * を定める（設計 2026-11-05-managed-admission-placement）。通常の session 種別の受付は配置ロック
+ * の代わりに最初にセッションルートをロックする。Harness フェンスを閉じる書き込み元はすべてこの
+ * ルートを保持する。ライフサイクルの開始処理と効果の適用はすでにルートを取り、lockDrainRoot
+ * により requestHarnessDrain も同じようにする。
  */
 final class ExecutionAdmissionPlacement {
     private ExecutionAdmissionPlacement() {
@@ -30,6 +36,11 @@ final class ExecutionAdmissionPlacement {
      * keeps placement: a locking read of it would take only a gap lock.
      * Storage stays limited to none or {@code LOCAL}, whose alias and owner
      * rows every writer locks after the binding.
+     *
+     * 受付トランザクションが最初のステートメントでルートをロックできるよう、トランザクション前に専用
+     * の接続で判定する。ルートがない場合はロック読み取りしてもギャップロックだけなので、配置ロックを
+     * 使う。ストレージは未指定または LOCAL に引き続き限定する。LOCAL の別名と所有者の各行はどの
+     * 書き込み元もバインディングの後でロックする。
      */
     static boolean free(DataSource dataSource, RuntimeBindingRecord original) {
         var request = original.getRequest();
@@ -50,6 +61,10 @@ final class ExecutionAdmissionPlacement {
      * The admission's first lock. Under REPEATABLE READ the first plain read
      * fixes the snapshot, and the Harness fence read must see every drain
      * that committed before this root was granted, so nothing reads first.
+     *
+     * 受付処理が最初に取得するロック。REPEATABLE READ では最初の通常の読み取りでスナップショットが
+     * 固定される。Harness フェンスの読み取りには、このルートのロックが得られる前にコミットした
+     * ドレインがすべて反映される必要があるため、先に何も読まない。
      */
     static void lockEntry(Connection connection, RuntimeBindingRecord original, boolean free) throws SQLException {
         String tenant = original.getRequest().getScope().getTenantId();
@@ -66,6 +81,10 @@ final class ExecutionAdmissionPlacement {
      * placement, so a placement-free admission holding that root is ordered
      * against it. A Harness Session without a root admits only under
      * placement.
+     *
+     * ドレインは配置ロックを取った後、セッションルートの内側で Harness フェンスを閉じる。
+     * そのため配置ロックを取らずにルートを保持する受付とも順序付けられる。ルートのない Harness
+     * セッションの受付には配置ロックが必須である。
      */
     static void lockDrainRoot(Connection connection, String tenantId, String harnessSessionId) throws SQLException {
         sessionRootExists(connection, tenantId, harnessSessionId, true);

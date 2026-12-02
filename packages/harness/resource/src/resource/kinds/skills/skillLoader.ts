@@ -31,6 +31,7 @@ let pendingLoadErrors: SkillLoadError[] = [];
 const scopedLoadErrors = new AsyncLocalStorage<SkillLoadError[]>();
 
 /** Isolate diagnostics when independent source providers load concurrently. */
+// 異なる読み込み元のプロバイダーが並行して動作しても、診断情報が混ざらないようにする。
 export function withSkillLoadErrors<T>(run: () => Promise<T>): Promise<T> {
   return scopedLoadErrors.run([], run);
 }
@@ -38,6 +39,8 @@ export function withSkillLoadErrors<T>(run: () => Promise<T>): Promise<T> {
 function currentLoadErrors(): SkillLoadError[] {
   // Public one-shot loaders keep their existing drainSkillLoadErrors contract.
   // Concurrent Resource providers use the scoped store instead.
+  // 公開している単発ローダーでは、従来の drainSkillLoadErrors の動作を維持する。
+  // 並行して動く Resource プロバイダーは、スコープ別のストアを使う。
   return scopedLoadErrors.getStore() ?? pendingLoadErrors;
 }
 
@@ -79,6 +82,7 @@ export function parseFrontmatter(
       if (result) return result;
     } catch {
       // Continue to simple parser fallback.
+      // 簡易パーサーでの再試行に進む。
     }
     logger.debug(
       'YAML frontmatter parsing failed, falling back to simple parser:',
@@ -429,6 +433,7 @@ export async function loadSkillsFromDir(
       logger.warn(`[SkillResource] ${message}`);
     } catch {
       // No root SKILL.md.
+      // ルートに SKILL.md はない。
     }
 
     const entries = await readEntriesWithBudget(absoluteSearchPath, scanState);
@@ -683,6 +688,7 @@ async function scanSkillContainer(
         }
       } catch {
         // No SKILL.md directly here.
+        // この場所の直下に SKILL.md はない。
       }
       if (depth >= state.limits.maxDepth) {
         state.limitHits.add('depth');

@@ -351,6 +351,7 @@ class DurableLocalProcessRuntimeProvisionerTest {
             var reboot = new LocalRuntimeStore.HostIdentity(HOST.hostId(),
                     "22222222-2222-2222-2222-222222222222", HOST.pidNamespace(), HOST.timeNamespace());
             // The live PID models reuse after reboot; the saved boot identity is different.
+            // 稼働中の PID で再起動後の PID 再利用を表す。保存済みの起動時識別情報は異なる。
             try (var restored = provisioner(new LocalRuntimeStore(directory.toRealPath(), reboot))) {
                 restored.verifyOperatorRegistration(binding);
                 var stopped = restored.attestOperatorStop(binding,
@@ -604,6 +605,7 @@ class DurableLocalProcessRuntimeProvisionerTest {
             assertTrue(worker == null || !worker.onExit()
                     .get(10, TimeUnit.SECONDS).isAlive());
             // A retry reads the tombstone instead of adopting again.
+            // 再試行は再び引き継がず、削除記録を読む。
             assertBlocked(provisioner.provision(request, SEED));
         }
     }

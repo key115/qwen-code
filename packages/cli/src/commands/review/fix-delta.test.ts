@@ -8,6 +8,8 @@
 // promises is a property of git state — the user's index untouched, the stash
 // untouched, the hunks exactly the edits between two moments — and none of it
 // is exercised by mocking `execFileSync`.
+// scratch-tree のスイートと同様に実際の Git リポジトリを使う。
+// 利用者のインデックスと stash がそのままで、ハンクが 2 時点間の編集だけを表すという契約は Git の実際の状態に関するものなので、execFileSync をモックしても検証できない。
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 
@@ -17,6 +19,7 @@ vi.mock('../../utils/stdioHelpers.js', () => ({
 }));
 // The scratch-index witness needs os.tmpdir() to answer inside the fixture
 // repository, the way a sandbox that points TMPDIR at the workspace does.
+// 一時インデックスの検証では、TMPDIR がワークスペースを指すサンドボックスと同じように、os.tmpdir() がテスト用リポジトリ内を返すようにする。
 const tmpdirOverride = vi.hoisted(() => ({
   value: undefined as string | undefined,
 }));
@@ -28,6 +31,8 @@ vi.mock('node:os', async (importOriginal) => {
 // The seed witness below is a property of the ARGUMENTS the capture hands
 // git, which no fixture can observe from outside a single run — record the
 // execFileSync calls instead, delegating every call to the real thing.
+// 下で確認する起点は、取得処理が Git に渡す引数の性質であり、1 回の実行を外から観察するだけでは確認できない。
+// そのため execFileSync の引数を記録し、個々の呼び出しはすべて本物に委譲する。
 const execRecord = vi.hoisted(() => ({
   calls: [] as Array<readonly string[]>,
 }));
@@ -71,6 +76,8 @@ describe('fix-delta', () => {
   // The command's own outputs live OUTSIDE the fixture repo, so the
   // index/stash invariance test measures the command and not its files;
   // the side-file tests plant review side files in the repo itself.
+  // コマンド自身の出力をテスト用リポジトリの外に置き、インデックスと stash の不変性を調べる際は出力ファイルでなくコマンドの効果を測る。
+  // 補助ファイル用のテストではリポジトリ内にレビュー用のファイルを用意する。
   let out: string;
   let gitIsolation: ReturnType<typeof isolateHostGitConfig>;
   let cwdBefore: string;
@@ -117,6 +124,7 @@ describe('fix-delta', () => {
     vi.restoreAllMocks();
   });
   /** What git children printed to this process's stderr during `fn`. */
+  // fn の実行中に、Git の子プロセスがこのプロセスの標準エラー出力に書いた内容。
   const childStderr = (fn: () => void): string => {
     const written: string[] = [];
     vi.spyOn(process.stderr, 'write').mockImplementation(((
@@ -136,6 +144,8 @@ describe('fix-delta', () => {
   it('diffs exactly the edits made between the snapshot and now — on top of the reviewed change', () => {
     // The local review's own uncommitted change: present at snapshot time, so
     // it must NOT be in the hunks — the audit is about the fix, not the diff.
+    // ローカルレビューが元々対象とする未コミットの変更。
+    // スナップショット時にすでに存在するので、修正による編集を調べるハンクには含めない。
     writeFileSync(join(repo, 'a.ts'), 'export const x = 2;\n');
     writeFileSync(join(repo, 'reviewed-new.ts'), 'export const r = 1;\n');
     runSnapshot();
@@ -166,6 +176,8 @@ describe('fix-delta', () => {
     const indexBefore = readFileSync(join(repo, '.git', 'index'));
     // An exported GIT_INDEX_FILE is what a hook or wrapper can leave in
     // the environment; the capture must not follow it into a real index.
+    // フックやラッパーが環境に GIT_INDEX_FILE を残す場合がある。
+    // スナップショット時にその変数に従って実際のインデックスへ書き込まない。
     const planted = join(out, 'planted-index');
     process.env['GIT_INDEX_FILE'] = planted;
     try {
@@ -188,6 +200,7 @@ describe('fix-delta', () => {
     runSnapshot();
 
     // Everything the flow writes between the two moments.
+    // 2 時点の間にレビュー処理が書き出すすべてのもの。
     writeFileSync(
       join(repo, '.qwen', 'tmp', 'qwen-review-local-plan.json'),
       '{}\n',
@@ -214,6 +227,7 @@ describe('fix-delta', () => {
       '[]\n',
     );
     // …and user content that only looks close to a family name.
+    // さらに、補助ファイルと名前が似ているだけの利用者のファイルも置く。
     writeFileSync(join(repo, '.qwen', 'tmp', 'user-notes.md'), 'v2\n');
     writeFileSync(join(repo, '.qwen', 'tmp', 'qwen-reviewer.md'), 'mine\n');
     runSince();
@@ -254,6 +268,7 @@ describe('fix-delta', () => {
     (_name, rule) => {
       // A literal exclude naming a path under an ignored directory makes
       // `add` refuse the whole capture ("The following paths are ignored").
+      // 無視対象のディレクトリ配下をリテラルで除外すると、add が「The following paths are ignored」としてスナップショット全体の取得を拒否する。
       writeFileSync(join(repo, '.gitignore'), `node_modules\n*.diff\n${rule}`);
       git('commit', '-qam', 'ignore rules');
       const snap = join(
@@ -270,6 +285,8 @@ describe('fix-delta', () => {
       );
       // …and an in-repo --out outside the families, under an ignore rule,
       // with a leftover from an earlier run already on disk.
+      // 規定の命名パターン外だが無視ルールに一致する、リポジトリ内の --out。
+      // 以前の実行による出力がディスクに残っている場合も含む。
       const stale = join(repo, 'leftover.diff');
       writeFileSync(stale, 'stale\n');
       runSnapshot(snap);
@@ -285,6 +302,8 @@ describe('fix-delta', () => {
     // The skill's paths are relative to wherever the review started, and
     // the scratch index must not be: a relative git dir resolved against
     // the cwd names a directory that does not exist there.
+    // スキルのパスはレビューを開始したディレクトリが基準だが、一時インデックスはその基準を使ってはならない。
+    // Git の管理ディレクトリの相対パスを現在地から解決すると、その場所には存在しないディレクトリを指してしまう。
     writeFileSync(join(repo, '.gitignore'), 'node_modules\n.qwen/\n');
     mkdirSync(join(repo, 'pkg'));
     writeFileSync(join(repo, 'pkg', 'b.ts'), 'b1\n');
@@ -381,6 +400,7 @@ describe('fix-delta', () => {
       runSince();
     });
     // Premise: this git does warn about the conversion without the pin.
+    // テストの前提として、この設定を固定しないと実際に Git が変換の警告を出すことを確かめる。
     const scratchIndex = join(out, 'probe-index');
     const warned = childStderr(() =>
       gitWithEnv({ GIT_INDEX_FILE: scratchIndex }, [
@@ -406,6 +426,7 @@ describe('fix-delta', () => {
     git('commit', '-qm', 'two dirs');
     git('sparse-checkout', 'set', '--cone', 'in');
     // Premise: the checkout IS sparse — the out-of-cone file left the disk.
+    // テストの前提として、実際にスパースチェックアウトされ、対象範囲外のファイルがディスクから消えていることを確かめる。
     expect(existsSync(join(repo, 'out', 'b.ts'))).toBe(false);
     runSnapshot();
     mkdirSync(join(repo, 'elsewhere'));
@@ -415,6 +436,8 @@ describe('fix-delta', () => {
     // The out-of-cone file is absent from disk at BOTH moments, so both
     // captures record it absent (the snapshot tree lacks it) — no phantom
     // deletion in the hunks.
+    // 範囲外のファイルは両時点ともディスクにないため、どちらの取得結果にも現れず、スナップショットのツリーもそのファイルを持たない。
+    // したがってハンクに架空の削除は出ない。
     expect(
       git('ls-tree', '-r', '--name-only', record().tree).split('\n'),
     ).not.toContain('out/b.ts');
@@ -424,6 +447,8 @@ describe('fix-delta', () => {
   it("raises gitWithEnv's output ceiling past Node's 1 MiB default", () => {
     // The capture's `add` is the caller that needs it; the ceiling is a
     // property of the wrapper, measured here through a large stdout.
+    // この上限を必要とする利用側は取得時の add。
+    // 上限自体はラッパーの性質なので、ここでは大量の標準出力を発生させて測る。
     writeFileSync(join(repo, 'big.bin'), Buffer.alloc(2 * 1024 * 1024, 97));
     const blob = git('hash-object', '-w', 'big.bin');
     expect(gitWithEnv({}, ['-C', repo, 'cat-file', 'blob', blob])).toHaveLength(
@@ -454,6 +479,10 @@ describe('fix-delta', () => {
     // Qualified the way the capture behaves: a TRACKED ignored file is
     // re-hashed (see the force-added test below), a tracked family path is
     // not captured, and a binary hunk carries no content.
+    // 説明はスナップショットの実際の対象に合わせる。
+    // 無視指定されても追跡済みファイルは再ハッシュし、追跡済みでもレビュー自身の命名パターンに該当するものは取得しない。
+    // バイナリのハンクに本文はない。
+    // 下の強制追加テストも参照。
     expect(FIX_DELTA_SCOPE).toMatch(/to a gitignored file HEAD does not track/);
     expect(FIX_DELTA_SCOPE).toMatch(/name families .* tracked or not/);
     expect(FIX_DELTA_SCOPE).toMatch(
@@ -497,6 +526,8 @@ describe('fix-delta', () => {
     // The mirror: tracked in the user's index, absent from the seed. The
     // pattern alone decides (`--no-index`), or the literal exclude names a
     // path the throwaway index sees as ignored and `add` refuses.
+    // 逆に、利用者のインデックスでは追跡されていても起点のツリーにない場合。
+    // --no-index によりパターンだけで判定しないと、除外のリテラル指定に一時インデックスが無視しているパスが入り、add が拒否する。
     writeFileSync(join(repo, '.gitignore'), 'node_modules\n*.diff\n');
     git('commit', '-qam', 'ignore diffs');
     const own = join(repo, 'staged.diff');
@@ -513,6 +544,8 @@ describe('fix-delta', () => {
     // The ignore question is asked of the capture's world: the throwaway
     // index is seeded from a tree that still tracks the file, so `add -A`
     // re-hashes it unless it is excluded — whatever the user's index says.
+    // 無視判定は取得時の状態を基準にする。
+    // 一時インデックスの起点のツリーがファイルを追跡しているなら、利用者のインデックスでの扱いを問わず、明示的に除外しなければ add -A が再ハッシュする。
     writeFileSync(join(repo, '.gitignore'), 'node_modules\n*.diff\n');
     writeFileSync(join(repo, 'notes.diff'), 'old\n');
     git('add', '-f', '-A');
@@ -522,6 +555,7 @@ describe('fix-delta', () => {
     writeFileSync(join(repo, 'a.ts'), 'export const x = 3;\n');
     const own = join(repo, 'notes.diff');
     // An earlier --since run's output, rewritten between the moments.
+    // 以前の --since 実行の出力を 2 時点の間に書き換えた場合。
     writeFileSync(own, 'an earlier run\n');
     runFixDelta({ snapshot: false, since: snapshotFile(), out: own });
     const diff = readFileSync(own, 'utf8');
@@ -558,6 +592,8 @@ describe('fix-delta', () => {
     // The recorded sha, never the symbolic `HEAD`: a commit landing after
     // the read would otherwise seed the tree from a different moment than
     // the record names.
+    // 起点には記録済みの SHA を使い、シンボリックな HEAD は使わない。
+    // 読み取り後にコミットが加わると、記録と別の時点を起点にしてしまうためである。
     expect(seeds[0][seeds[0].length - 1]).toBe(snap.head);
   });
 
@@ -580,6 +616,7 @@ describe('fix-delta', () => {
     git('commit', '-qm', 'vendor a patched file');
     runSnapshot();
     // Untracked by commit, still on disk and unchanged: nothing was edited.
+    // コミットにより追跡から外れても、ディスクには変更されないまま残っており、実際には編集されていない。
     git('rm', '-q', '--cached', 'node_modules/patched.js');
     git('commit', '-qm', 'stop tracking it');
     runSince();
@@ -596,6 +633,7 @@ describe('fix-delta', () => {
     git('commit', '-qam', 'the fixer committed');
     runSince();
     // The committed edit is still on disk relative to the snapshot tree.
+    // スナップショットのツリーと比較すると、コミットされた編集がディスクにも残っている。
     expect(hunks()).toContain('+export const x = 3;');
     const moved = stderr().find((l) =>
       l.includes('HEAD moved between the two moments'),
@@ -604,6 +642,7 @@ describe('fix-delta', () => {
     expect(moved).toContain(before.slice(0, 12));
     expect(moved).toContain(git('rev-parse', 'HEAD').slice(0, 12));
     // …and the line says so, rather than that a committed change is missing.
+    // コミット済みの変更が欠けているのではなく、その状態を説明行に示す。
     expect(moved).toContain('so a committed edit is in them');
   });
 
@@ -721,6 +760,8 @@ describe('fix-delta', () => {
   it('runs through the yargs command the CLI registers', async () => {
     // The contract test at the CLI boundary: every other case calls
     // `runFixDelta` directly, which bypasses option parsing.
+    // CLI の入り口で契約を確認する。
+    // 他のケースは runFixDelta を直接呼び、オプションの解析を通らない。
     const cli = () =>
       yargs().command(fixDeltaCommand).strict().exitProcess(false);
     await cli().parseAsync([
@@ -731,6 +772,7 @@ describe('fix-delta', () => {
     ]);
     // Normalized: git prints forward slashes on Windows, realpathSync
     // backslashes.
+    // Windows で Git はスラッシュ、realpathSync はバックスラッシュを返すため、正規化する。
     expect(resolve(record().root)).toBe(resolve(repo));
     writeFileSync(join(repo, 'a.ts'), 'export const x = 3;\n');
     await cli().parseAsync([

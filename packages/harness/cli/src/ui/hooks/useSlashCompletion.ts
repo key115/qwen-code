@@ -29,23 +29,27 @@ type CommandSearchItem = {
 };
 
 // Type alias for improved type safety based on actual fzf result structure
+// fzf の実際の結果の構造に合わせ、型安全性を高めるための型エイリアス。
 type FzfCommandResult = {
   item: CommandSearchItem;
   start: number;
   end: number;
   score: number;
-  positions?: number[]; // Optional - fzf doesn't always provide match positions depending on algorithm/options used
+  positions?: number[]; // Optional - fzf doesn't always provide match positions depending on algorithm/options used（fzf が一致位置を返すかどうかはアルゴリズムやオプションに依存するため、省略できる。）
 };
 
 // Interface for FZF command cache entry
+// FZF のコマンドキャッシュ項目のインターフェース。
 interface FzfCommandCacheEntry {
   fzf: AsyncFzf<CommandSearchItem[]>;
 }
 
 // Utility function to safely handle errors without information disclosure
+// 情報を不用意に開示せず、エラーを安全に処理するための補助関数。
 function logErrorSafely(error: unknown, context: string): void {
   if (error instanceof Error) {
     // Log full error details securely for debugging
+    // デバッグ用にエラーの詳細を安全にログへ記録する。
     runLogger.warn(`[${context}]`, error);
   } else {
     runLogger.warn(`[${context}] Non-error thrown:`, error);
@@ -53,6 +57,7 @@ function logErrorSafely(error: unknown, context: string): void {
 }
 
 // Tier order mirrors findCommandByPart: name → displayName → altName.
+// findCommandByPart と同じく name、displayName、altName の順に優先する。
 function commandMatchTier(cmd: SlashCommand, lowerPartial: string): number {
   const name = cmd.name.toLowerCase();
   if (name === lowerPartial) return 0;
@@ -85,6 +90,11 @@ interface CommandParserResult {
    * `completion` function are excluded — for them the trailing space is the
    * cue to start offering arguments, so Enter belongs to the argument list.
    */
+  // 実行可能なコマンドの後に空白だけがある状態。
+  // Tab 補完は必ず末尾に空白を残すため、入力は完了とみなし、Enter でコマンド自体を実行する。
+  // そうしないとドロップダウンの先頭サブコマンドが実行される。
+  // この判定は isPerfectMatch にだけ影響し、サブコマンド候補は表示されたままで、矢印で選択できる。
+  // completion 関数のあるコマンドでは、末尾の空白が引数の補完開始を示し、Enter は引数リストに渡すので対象外とする。
   isCompletedRunnableCommand: boolean;
 }
 
@@ -114,6 +124,9 @@ function useCommandParser(
     // the display name resolves as a single part — mirrors parseSlashCommand.
     // The merged token preserves its literal text ("name (MCP)", single
     // space), so partial-based offset math below stays correct.
+    // MCP プロンプトの表示名には、server:prompt (MCP) のように空白と (MCP) が付く。
+    // parseSlashCommand と同様に、この印をコマンドトークンに戻して表示名を一部分として解決する。
+    // 結合後も元の文字列と1つの空白を保ち、後続の部分入力に基づく位置計算を正しくする。
     if (rawParts.length >= 2 && rawParts[1] === MCP_PROMPT_MARKER) {
       rawParts.splice(0, 2, `${rawParts[0]} ${MCP_PROMPT_MARKER}`);
     }
@@ -139,6 +152,8 @@ function useCommandParser(
       // commands.ts: name first across all cmds, then displayName, then
       // altName. Per-command find() would let an earlier displayName match
       // beat a later name match, diverging from routing.
+      // パーサーと commands.ts の振り分けを一致させるため、階層内の全コマンドの name を先に調べ、次に displayName、最後に altName を調べる。
+      // コマンドごとに find() すると、先に並んだ表示名が後続の正式名より優先され、振り分けと食い違う。
       const found: SlashCommand | undefined = findCommandByPart(
         currentLevel,
         part,
@@ -221,6 +236,9 @@ function useCommandSuggestions(
   // should not be a reactive dependency — its identity can change on every
   // render due to its many useMemo dependencies, which otherwise causes an
   // infinite loop: setIsLoading → re-render → new commandContext → re-run effect.
+  // commandContext は leafCommand.completion() への入力にしか使わないので、エフェクトを再実行させる依存値とせず ref から読む。
+  // 多くの useMemo 依存値のため描画ごとに参照が変わりうる。
+  // 直接依存すると setIsLoading、再描画、新しい commandContext、エフェクトの再実行を繰り返してしまう。
   const commandContextRef = useRef(commandContext);
   commandContextRef.current = commandContext;
 
@@ -242,6 +260,7 @@ function useCommandSuggestions(
         if (signal.aborted) return;
 
         // Safety check: ensure leafCommand and completion exist
+        // leafCommand と completion がともに存在することを確かめる。
         if (!leafCommand?.completion) {
           runLogger.warn(
             'Attempted argument completion without completion function',
@@ -299,11 +318,13 @@ function useCommandSuggestions(
 
         if (partial === '') {
           // If no partial query, show all available commands sorted alphabetically
+          // 部分入力が空なら、使用可能なコマンドをすべてアルファベット順で表示する。
           potentialSuggestions = commandsToSearch
             .filter((cmd) => !cmd.hidden)
             .sort((a, b) => a.name.localeCompare(b.name));
         } else {
           // Use fuzzy search for non-empty partial queries with fallback
+          // 部分入力があればあいまい検索を使い、必要に応じて代替手段に切り替える。
           const fzfInstance = getFzfForCommands(commandsToSearch);
           if (fzfInstance) {
             try {
@@ -323,6 +344,7 @@ function useCommandSuggestions(
                 'Fuzzy search - falling back to prefix matching',
               );
               // Fallback to prefix-based filtering
+              // 代替手段として前方一致で絞り込む。
               potentialSuggestions = getPrefixSuggestions(
                 commandsToSearch,
                 partial,
@@ -330,6 +352,7 @@ function useCommandSuggestions(
             }
           } else {
             // Fallback to prefix-based filtering when fzf instance creation fails
+            // fzf インスタンスを作成できなければ、前方一致で絞り込む。
             potentialSuggestions = getPrefixSuggestions(
               commandsToSearch,
               partial,
@@ -340,6 +363,8 @@ function useCommandSuggestions(
         if (!signal.aborted) {
           // When partial is non-empty, re-sort so exact/prefix matches come first.
           // When partial is empty (showing all commands), keep the alphabetical order.
+          // 部分入力がある場合は、完全一致と前方一致を先頭に並べ直す。
+          // 空で全コマンドを表示している場合はアルファベット順を保つ。
           const sortedSuggestions =
             partial === ''
               ? potentialSuggestions
@@ -361,6 +386,9 @@ function useCommandSuggestions(
             // space-containing display form is fragile in the input buffer.
             // Users who manually type the display form still resolve via the
             // parser's (MCP) token merge.
+            // MCP のプロンプトの表示名には server:prompt (MCP) のように出所が含まれるため、別に出所のラベルは付けない。
+            // ポップアップには利用者向けの displayName を表示するが、空白を含む表示形式を入力バッファに挿入すると壊れやすいため、挿入には常に mcp__server__prompt のような正式な内部名を使う。
+            // 表示形式を手入力した場合は、パーサーが (MCP) のトークンを結合して解決する。
             const isMcpPrompt = cmd.kind === CommandKind.MCP_PROMPT;
             const sourceLabel = isMcpPrompt
               ? undefined
@@ -394,6 +422,7 @@ function useCommandSuggestions(
         if (!signal.aborted) {
           // Ultimate fallback: show no suggestions rather than confusing the user
           // with all available commands when their query clearly doesn't match anything
+          // 検索語に明らかに一致しないのに全コマンドを表示すると紛らわしいので、最後の手段として候補を表示しない。
           setSuggestions([]);
         }
       });
@@ -407,6 +436,7 @@ function useCommandSuggestions(
     parserResult,
     // commandContext is accessed via commandContextRef to avoid re-running
     // this effect when its identity changes (which would cause a render loop).
+    // commandContext の参照が変わるたびにエフェクトが再実行され、描画がループするのを避けるため、commandContextRef を介して読む。
     getFzfForCommands,
     getPrefixSuggestions,
     translate,
@@ -419,6 +449,9 @@ function useCommandSuggestions(
   // array references on every run even when results are identical, which cascades
   // through useSlashCompletion → useCommandCompletion's reset effect and resets
   // activeSuggestionIndex to 0, breaking ↑↓ suggestion navigation.
+  // 候補の内容が実際に変わったときだけ新しい配列を返し、参照を安定させる。
+  // 非同期のあいまい検索は同じ内容でも毎回新しい配列を作る。
+  // それが useSlashCompletion から useCommandCompletion のリセット用エフェクトに伝わると、activeSuggestionIndex が 0 に戻り、上下キーで候補を移動できなくなる。
   const stableSuggestionsRef = useRef<Suggestion[]>([]);
   const stableSuggestions = useMemo(() => {
     const prev = stableSuggestionsRef.current;
@@ -453,6 +486,7 @@ function useCompletionPositions(
     const { hasTrailingSpace, partial } = parserResult;
 
     // Set completion start/end positions
+    // 補完範囲の開始位置と終了位置を設定する。
     if (hasTrailingSpace) {
       return { start: query.length, end: query.length };
     } else if (partial) {
@@ -480,6 +514,8 @@ function usePerfectMatch(
 
     // Tab leaves a trailing space on every completion, so a runnable command
     // followed by one is still "fully typed" — Enter should run it.
+    // Tab 補完は末尾に空白を残す。
+    // その空白だけが後にある実行可能なコマンドも入力済みとみなし、Enter で実行する。
     if (parserResult.isCompletedRunnableCommand) {
       return { isPerfectMatch: true };
     }
@@ -510,6 +546,8 @@ function usePerfectMatch(
  * @param parserResult The current parser result with hierarchy information
  * @returns The matching SlashCommand or undefined
  */
+// 指定した候補と、階層情報を含む現在のパーサーの結果を使ってコマンド階層をたどる。
+// 一致する SlashCommand を返し、なければ undefined を返す。
 function getCommandFromSuggestion(
   suggestion: Suggestion,
   parserResult: CommandParserResult,
@@ -517,6 +555,7 @@ function getCommandFromSuggestion(
   // When the popup is showing argument completions, suggestion.value is the
   // argument text — not a command identifier — so it must never be looked up
   // against the command registry.
+  // ポップアップが引数を補完しているときの suggestion.value は引数のテキストなので、コマンド ID とみなしてレジストリーで探してはいけない。
   if (parserResult.isArgumentCompletion) {
     return undefined;
   }
@@ -532,6 +571,9 @@ function getCommandFromSuggestion(
   // display form. Two passes (name first, then displayName) preserve the
   // name-first tier ordering findCommandByPart enforces: a command's
   // displayName must never shadow another command's canonical name.
+  // finalSuggestions が常に cmd.name を suggestion.value に設定するため、通常は最初の照合で見つかる。
+  // 表示形式が渡された場合に備えて、元の実装と同様に displayName での照合も残す。
+  // name を先に、次に displayName を調べる2段階とし、findCommandByPart と同じ優先順で、表示名が別のコマンドの正式名を覆い隠すのを防ぐ。
   return (
     currentLevel.find((cmd) => cmd.name === suggestion.value) ??
     currentLevel.find((cmd) => cmd.displayName === suggestion.value)
@@ -563,6 +605,8 @@ export function useSlashCompletion(props: UseSlashCompletionProps): {
    * Enter key can be routed to the command itself rather than to the
    * auto-highlighted first subcommand.
    */
+  // CommandParserResult.isCompletedRunnableCommand を参照。
+  // 自動選択されている先頭のサブコマンドではなく、コマンド自体に Enter を渡せるよう、この値を公開する。
   isCompletedRunnableCommand: boolean;
 } {
   const builtinCommandDescriptionKeys = useCommandDescriptionKeys();
@@ -581,12 +625,15 @@ export function useSlashCompletion(props: UseSlashCompletionProps): {
   const [completionEnd, setCompletionEnd] = useState(-1);
 
   // Simplified cache for AsyncFzf instances - WeakMap handles automatic cleanup
+  // AsyncFzf インスタンスの簡易キャッシュ。
+  // WeakMap が自動で後片付けする。
   const fzfInstanceCache = useMemo(
     () => new WeakMap<readonly SlashCommand[], FzfCommandCacheEntry>(),
     [],
   );
 
   // Helper function to create or retrieve cached AsyncFzf instance for a command level
+  // コマンドの各階層の AsyncFzf をキャッシュから取得し、なければ作成する補助関数。
   const getFzfForCommands = useMemo(
     () => (commands: readonly SlashCommand[]) => {
       if (!commands || commands.length === 0) {
@@ -594,12 +641,14 @@ export function useSlashCompletion(props: UseSlashCompletionProps): {
       }
 
       // Check if we already have a cached instance
+      // キャッシュにインスタンスがすでにあるかを調べる。
       const cached = fzfInstanceCache.get(commands);
       if (cached) {
         return cached;
       }
 
       // Create new fzf instance — index name + displayName + altNames per cmd (CC 对齐)
+      // fzf のインスタンスを新しく作り、各コマンドの name、displayName、altNames を索引に登録する（CC の方式に合わせる）。
       const items: CommandSearchItem[] = [];
 
       commands.forEach((cmd) => {
@@ -636,6 +685,7 @@ export function useSlashCompletion(props: UseSlashCompletionProps): {
         };
 
         // Cache the instance - WeakMap will handle automatic cleanup
+        // インスタンスをキャッシュし、後片付けは WeakMap に任せる。
         fzfInstanceCache.set(commands, instance);
 
         return instance;
@@ -648,6 +698,7 @@ export function useSlashCompletion(props: UseSlashCompletionProps): {
   );
 
   // Memoized helper function for prefix-based filtering to improve performance
+  // 前方一致の絞り込みを高速にするため、補助関数をメモ化する。
   const getPrefixSuggestions = useMemo(
     () => (commands: readonly SlashCommand[], partial: string) => {
       const lowerPartial = partial.toLowerCase();
@@ -665,6 +716,7 @@ export function useSlashCompletion(props: UseSlashCompletionProps): {
   );
 
   // Use extracted hooks for better separation of concerns
+  // 処理ごとに抽出したフックに分け、役割を明確にする。
   const parserResult = useCommandParser(query, slashCommands);
   const { suggestions: hookSuggestions, isLoading } = useCommandSuggestions(
     query,
@@ -683,6 +735,7 @@ export function useSlashCompletion(props: UseSlashCompletionProps): {
   const { isPerfectMatch } = usePerfectMatch(parserResult);
 
   // Clear internal state when disabled
+  // 無効になったら内部状態をクリアする。
   useEffect(() => {
     if (!enabled) {
       setSuggestions([]);
@@ -694,6 +747,7 @@ export function useSlashCompletion(props: UseSlashCompletionProps): {
   }, [enabled, setSuggestions, setIsLoadingSuggestions, setIsPerfectMatch]);
 
   // Update external state only when enabled
+  // 有効な場合にだけ外部の状態を更新する。
   useEffect(() => {
     if (!enabled || query === null) {
       return;
@@ -727,6 +781,9 @@ export function useSlashCompletion(props: UseSlashCompletionProps): {
     // Gated on `enabled`: useCommandParser runs unconditionally, and in `@`
     // mode `query` is a path fragment rather than a slash command, which the
     // parser would still happily split on. `enabled` implies SLASH mode.
+    // enabled の場合だけ実行する。
+    // useCommandParser は常に動くため、@ モードの query がパスの一部であっても、スラッシュコマンドのように分割してしまう。
+    // enabled が true なら SLASH モードである。
     isCompletedRunnableCommand:
       enabled && parserResult.isCompletedRunnableCommand,
   };

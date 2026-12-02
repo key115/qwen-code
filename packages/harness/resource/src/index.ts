@@ -14,6 +14,13 @@
  * so a second entry would ship a second copy of that state — a consumer mixing
  * entries would mark a write in one table and look it up in the other.
  */
+// このパッケージの公開エントリーポイントは意図的に 1 つにしている。
+// 内部にプロセス全体で共有する状態があるためで、`drainSkillLoadErrors` が
+// 読み出すスキルの読み込みエラー、`clearCheckedSkillDirs` が
+// 消去する確認済みディレクトリのキャッシュ、
+// `markInternalWrite` が更新する内部書き込みの表が該当する。バンドラーは
+// 各エントリーに依存関係をすべて組み込む。入口を増やすと状態が複製され、
+// 入口を混在させた利用側で、書き込みの記録と照合に別々の表を使ってしまう。
 
 export type {
   PluginMarketplaceMetadata,
@@ -27,6 +34,7 @@ export {
 } from './resource/marketplaceMetadata.js';
 
 // Resource lifecycle
+// リソースのライフサイクル
 export { ProjectResource } from './resource/core/projectResource.js';
 export { UserResource } from './resource/core/userResource.js';
 export { ResourceService } from './resource/core/resourceService.js';
@@ -54,6 +62,7 @@ export type {
 } from './resource/core/types.js';
 
 // File watching
+// ファイル監視
 export {
   ChokidarFileWatcher,
   FileSystemWatcher,
@@ -72,6 +81,7 @@ export type {
 export { markInternalWrite } from './file-watcher/internalWrites.js';
 
 // Skill file I/O
+// スキルファイルの入出力
 export {
   drainSkillLoadErrors,
   extractDescriptionFromBody,
@@ -103,6 +113,7 @@ export type {
 } from './resource/kinds/skills/types.js';
 
 // Agent file I/O
+// エージェントファイルの入出力
 export {
   AgentLoadError,
   loadAgentFromFile,
@@ -128,6 +139,7 @@ export type {
 } from './resource/kinds/agents/types.js';
 
 // OutputStyle file I/O
+// OutputStyle ファイルの入出力
 export {
   loadOutputStylesFromDir,
   loadOutputStylesFromPath,
@@ -140,6 +152,7 @@ export type {
 } from './resource/kinds/outputStyles/types.js';
 
 // Settings raw file sources
+// 設定ファイルの読み込み元
 export {
   SettingsFileSource,
   UserSettingsSource,
@@ -155,6 +168,7 @@ export type {
 } from './settings/settingsPersistence.js';
 
 // Scoped settings for independently migrated command and session consumers.
+// コマンドとセッションで個別に移行できる、スコープ別の設定。
 export { SettingsService } from './settings/settingsService.js';
 export type {
   SettingsValues,

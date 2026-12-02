@@ -6,6 +6,7 @@
 
 // `qwen review emit-workflow`: a complete review roster or a selected wave,
 // dispatched by one fixed workflow while preserving the recorded prompts.
+// qwen review emit-workflow はレビューの全担当者、または選択したグループを 1 つの定型ワークフローで起動し、記録済みのプロンプトをそのまま渡す。
 
 import type { CommandModule } from 'yargs';
 import { readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
@@ -35,6 +36,7 @@ interface EmitWorkflowArgs {
 }
 
 /** Unknown size cannot safely select the initial roster's topology. */
+// サイズが不明な状態では、最初の担当者構成を確実に選べない。
 export function fanOutBlocker(plan: RosterPlan): string | null {
   if (!usableLineCount(plan.srcDiffLines) || !usableLineCount(plan.diffLines)) {
     return 'this plan carries no usable diff size fields, so its topology is unknown.';
@@ -48,6 +50,9 @@ export function fanOutBlocker(plan: RosterPlan): string | null {
  * leave no empty tree a later sweep finds — and again by the builder, whose
  * contract direct callers rely on.
  */
+// 生成する並列ワークフローが計画に対応できなければ例外を送出する。
+// ハンドラーはセッションディレクトリ作成前に呼び、拒否した計画が後の掃除処理に空ディレクトリを残さないようにする。
+// ビルダーを直接呼ぶ側にも同じ契約を保証するため、ビルダー側でも調べる。
 function refuseBlockedFanOut(plan: RosterPlan): void {
   const blocker = fanOutBlocker(plan);
   if (blocker) {
@@ -67,6 +72,10 @@ function refuseBlockedFanOut(plan: RosterPlan): void {
  * `check-coverage` compares the launch against. Building them without writing
  * them would produce a roster no gate could check.
  */
+// 計画に必要な各担当者と、手動起動で表示するものと同じプロンプトを組にする。
+// 作成と並行して buildLaunch が計画の隣に各指示書を書き、各プロンプトも記録する。
+// 指示書は担当者が読むもの、プロンプト記録は check-coverage が実際の起動と照合するものであり、両方が配布の証拠になる。
+// 生成だけで保存しなければ、確認できる記録が残らない。
 export function buildFanOutRoster(
   report: PlanReport,
   planPath: string,
@@ -84,6 +93,10 @@ export function buildFanOutRoster(
   // tree — every dispatched agent then reads foreign files as the PR's code,
   // and no gate catches it, because each path records its own prompts and
   // coverage compares like with like.
+  // 共有レビュー用ワークツリーの状態を、指示を組み立てる時点で手動起動（agent-prompt のハンドラー）と同じ方法で調べ、その結果を下のすべての組み立て処理に渡す。
+  // 両経路は buildLaunch を使い、残留変更の証拠を含めてバイト単位で同じ指示書になる必要がある。
+  // 一方だけが検査すると、他方では変更が残ったツリーを知らせず、各担当者が別のファイルまで PR のコードとして読んでしまう。
+  // どちらも自分が書いたプロンプトと照合するため、配布の確認では差を検出できない。
   const residue = worktreeResidueOf(report);
   if (residue.unmeasured) {
     writeStderrLine(
@@ -127,6 +140,9 @@ export function buildFanOutRoster(
     // what coverage holds the run to, and the key is what the brief was
     // written under. If they ever disagree, every delivery check downstream
     // reads "brief never reached an agent" on a run that did everything right.
+    // --roster と同じ理由で同じ検査をする。
+    // 担当者一覧は実行結果の照合に使い、そのキーの下に指示書を書く。
+    // 両者が違うと、正しく実行しても後のすべての照合が「担当者に指示書が届かなかった」となる。
     if (key !== req.key) {
       throw new Error(
         `emit-workflow: built "${key}" where the roster requires "${req.key}" ` +
@@ -137,6 +153,9 @@ export function buildFanOutRoster(
     // What was handed out, at a path derived from the plan. `check-coverage`
     // compares this against the prompt the harness recorded the agent being
     // launched with; an unrecorded launch reads as an agent that never ran.
+    // 実際に渡した指示を計画から導いたパスに残す。
+    // check-coverage は Harness の起動記録にあるプロンプトとこれを比較する。
+    // 配布記録がなければ、エージェントが実行されなかったように見える。
     recordPrompt(planPath, key, prompt);
     return { key, prompt };
   });
@@ -160,6 +179,8 @@ function runEmitWorkflow(args: EmitWorkflowArgs): void {
   // Same refusal as `agent-prompt`, for the same reason: a rules path that
   // does not resolve would silently review without the project rules the run
   // was told to enforce.
+  // agent-prompt と同じ理由で拒否する。
+  // ルールのパスが解決できないまま続けると、適用を求められたプロジェクトルールなしでレビューしてしまう。
   let rules: string | undefined;
   if (args.rules) {
     try {
@@ -174,6 +195,8 @@ function runEmitWorkflow(args: EmitWorkflowArgs): void {
 
   // Batch manifests already select their roles; only a fresh roster needs
   // the plan's diff sizes to choose its topology.
+  // バッチのマニフェストは担当を選択済み。
+  // 差分サイズから初期構成を決める必要があるのは、新規に担当者一覧を作る場合だけ。
   if (args.batch === undefined) refuseBlockedFanOut(report as RosterPlan);
   const batchAgents =
     args.batch === undefined
@@ -181,6 +204,7 @@ function runEmitWorkflow(args: EmitWorkflowArgs): void {
       : readWorkflowBatches(args.plan, args.batch);
 
   // Validate the output directory before building any delivery evidence.
+  // 配布を示す記録を作る前に、出力先ディレクトリを検証する。
   ensureWritableReviewWorkflowsDir();
   const agents = batchAgents ?? buildFanOutRoster(report, args.plan, rules);
   const planWorktree = (report as RosterPlan).worktreePath;
@@ -196,6 +220,10 @@ function runEmitWorkflow(args: EmitWorkflowArgs): void {
   // that only covered the rename would leave the half-written shape behind.
   // The rename also replaces an existing entry at the target — a symlink
   // planted there is replaced, never written through.
+  // 一時ファイルに書いてから名前を変更する。
+  // 書き込みの途中で ENOSPC や EIO になる時点では一時ファイルがすでに存在するので、書き込み自体も finally の後始末が及ぶ範囲に入れ、未完了のファイルを残さない。
+  // 名前変更は保存先に既存の項目があれば置き換える。
+  // そこにリンクがあってもリンク経由では書き込まない。
   try {
     writeFileSync(temporaryPath, script, { encoding: 'utf8', flag: 'wx' });
     renameSync(temporaryPath, scriptPath);
@@ -206,6 +234,8 @@ function runEmitWorkflow(args: EmitWorkflowArgs): void {
   // One path and a count. Nothing here is a prompt: the prompts are inside the
   // script, which nobody is asked to read, retype or relay — which is the
   // property this command exists for.
+  // 出力するのはパス 1 個と件数だけ。
+  // プロンプトはスクリプト内にあり、誰にもその読み取り、再入力、中継を求めないようにするのがこのコマンドの目的である。
   writeStdoutLine(
     `${agents.length} agents required. The fan-out is a workflow: make ONE ` +
       'Workflow call with the scriptPath below and no `args`, and do not ' +

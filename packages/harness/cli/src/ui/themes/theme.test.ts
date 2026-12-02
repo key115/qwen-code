@@ -34,6 +34,7 @@ describe('createCustomTheme', () => {
     Comment: '#808080',
     Gray: '#cccccc',
     // DarkGray intentionally omitted to test fallback
+    // 代替色への切り替えを検証するため、DarkGray を意図的に省略する。
   };
 
   it('should interpolate DarkGray when not provided', () => {
@@ -42,6 +43,8 @@ describe('createCustomTheme', () => {
     // #cccccc is RGB(204, 204, 204)
     // #000000 is RGB(0, 0, 0)
     // Result is RGB(82, 82, 82) which is #525252
+    // Background（#000000）と Gray（#cccccc）を係数 0.4 で補間する。
+    // #cccccc は RGB(204, 204, 204)、#000000 は RGB(0, 0, 0) なので、結果は RGB(82, 82, 82)、すなわち #525252 となる。
     expect(theme.colors.DarkGray).toBe('#525252');
   });
 
@@ -58,14 +61,15 @@ describe('createCustomTheme', () => {
       type: 'custom',
       name: 'Test',
       text: {
-        secondary: '#cccccc', // Gray source
+        secondary: '#cccccc', // Gray source（Gray を取得する元。）
       },
       background: {
-        primary: '#000000', // Background source
+        primary: '#000000', // Background source（背景色を取得する元。）
       },
     };
     const theme = createCustomTheme(customTheme);
     // Should be interpolated between #000000 and #cccccc at 0.4 -> #525252
+    // #000000 と #cccccc を係数 0.4 で補間し、#525252 が得られること。
     expect(theme.colors.DarkGray).toBe('#525252');
   });
 
@@ -74,15 +78,16 @@ describe('createCustomTheme', () => {
       type: 'custom',
       name: 'Test',
       text: {
-        secondary: '#cccccc', // Should be used
+        secondary: '#cccccc', // Should be used（この値が使用されること。）
       },
-      Gray: '#aaaaaa', // Should be ignored
+      Gray: '#aaaaaa', // Should be ignored （無視される想定。）
       background: {
         primary: '#000000',
       },
     };
     const theme = createCustomTheme(customTheme);
     // Interpolate between #000000 and #cccccc -> #525252
+    // #000000 と #cccccc を補間して #525252 を得る。
     expect(theme.colors.DarkGray).toBe('#525252');
   });
 });

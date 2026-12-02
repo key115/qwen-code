@@ -6,6 +6,9 @@ import com.alibaba.qwen.code.cli.protocol.data.AssistantContent.TextAssistantCon
 /**
  * Represents a text content block.
  *
+ *
+ * 日本語
+ * テキストのコンテンツブロックを表す。
  * @author skyfire
  * @version $Id: 0.0.1
  */
@@ -13,13 +16,21 @@ import com.alibaba.qwen.code.cli.protocol.data.AssistantContent.TextAssistantCon
 public class TextBlock extends ContentBlock<String> implements TextAssistantContent {
     /**
      * The text content.
+     *
+     * 日本語
+     * テキストの内容。
      */
     private String text;
 
     /**
      * Gets the text content.
      *
+     *
+     * 日本語
+     * テキストの内容を取得する。
      * @return The text content
+     *
+     * テキストの内容
      */
     public String getText() {
         return text;
@@ -28,7 +39,12 @@ public class TextBlock extends ContentBlock<String> implements TextAssistantCont
     /**
      * Sets the text content.
      *
+     *
+     * 日本語
+     * テキストの内容を設定する。
      * @param text The text content
+     *
+     * テキストの内容
      */
     public void setText(String text) {
         this.text = text;

@@ -171,6 +171,8 @@ class SshWorkspaceServiceTest {
 
     // D7-2: a parked registration reads its node, read-only, and settles
     // from what the node holds; the node is never asked to register again.
+    // D7-2。保留した登録は、そのノードを読み取り専用で調べ、そこに存在するものを証拠に確定する。
+    // ノードに登録をやり直すよう求めることはない。
     @Test
     void aParkedRegistrationWhoseMarkerLandedCompletes() {
         var intent = parkedReservation();
@@ -214,6 +216,8 @@ class SshWorkspaceServiceTest {
 
     // Nothing proven: another registration's marker, a node that no longer
     // admits the actor, and an unreadable node all leave it parked.
+    // 別の登録の印しかない場合、ノードがそのアクターを受け付けなくなった場合、ノードを読めない場合は
+    // いずれも証明にならず、保留を続ける。
     @Test
     void unprovenEvidenceKeepsTheRegistrationParked() {
         var intent = parkedReservation();
@@ -239,6 +243,7 @@ class SshWorkspaceServiceTest {
 
     // A row parked before this change without a reservation never reached
     // its node: it fails at once, without a probe.
+    // この変更以前に予約なしで保留された行はノードに届いていないため、検査せず直ちに失敗とする。
     @Test
     void anUnreservedParkedRegistrationFailsWithoutAProbe() {
         var operation = store.begin("tenant", "actor", "key", "mac", "/work/project", "Project");
@@ -298,6 +303,8 @@ class SshWorkspaceServiceTest {
 
     // Every call the evidence made was a probe: the node was never asked to
     // register the storage again.
+    // 証拠を得るための呼び出しはすべて検査だけだった。ストレージを登録し直すようノードに求めたことは
+    // ない。
     private void assertOnlyProbed() {
         var captor = org.mockito.ArgumentCaptor.forClass(Map.class);
         org.mockito.Mockito.verify(connections, org.mockito.Mockito.atLeastOnce()).bootstrap(any(), captor.capture());

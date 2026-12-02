@@ -26,6 +26,9 @@ interface StopArgs {
  * permission refusal usually means another user owns the process. The pidfile
  * is named because no command sweeps a record whose process stays alive.
  */
+// シグナルの送信後も残る記録を、確認できた範囲で報告する。
+// トークンがない記録の PID が生きていてもサービス本人とは限らず、権限による拒否は通常、別の利用者がプロセスを所有することを示す。
+// プロセスが生きている記録を自動で片付けるコマンドはないので、PID ファイルの名前も伝える。
 function reportUnstoppableService(
   info: ServiceInfo,
   outcome: SignalServiceOutcome,
@@ -46,6 +49,8 @@ function reportUnstoppableService(
   if (outcome === 'sent') {
     // Reachable only from the SIGKILL branch: the signal was delivered and
     // the token-verified process is still there.
+    // SIGKILL の経路だけがここに達する。
+    // シグナルは届いたが、トークンで確認済みのプロセスはまだ存在する。
     writeStderrLine(
       `Service is still running after SIGKILL; its record at ${filePath} was left in place.`,
     );
@@ -129,6 +134,9 @@ export const stopCommand: CommandModule<unknown, StopArgs> = {
       // when the recorded token cannot be re-read. Dropping the record of a
       // service that is still alive would leave it untracked and let the next
       // `channel start` spawn a duplicate on the same credentials.
+      // 拒否されたときに確かなのはシグナルが送られなかったことだけ。
+      // signalService は記録のトークンを再読できない場合も拒否する。
+      // 稼働中のサービスの記録を削除すると追跡できなくなり、次の channel start が同じ認証情報で重複起動してしまう。
       if (isSameProcess(info.pid, info.procStart)) {
         reportUnstoppableService(info, outcome);
         process.exit(1);
@@ -144,6 +152,7 @@ export const stopCommand: CommandModule<unknown, StopArgs> = {
 
     if (exited) {
       // Clean up in case the process didn't delete its own PID file
+      // プロセスが自分で PID ファイルを削除しなかった場合に備えて後始末する。
       removeServiceInfo(info);
       writeStdoutLine('Service stopped.');
     } else {

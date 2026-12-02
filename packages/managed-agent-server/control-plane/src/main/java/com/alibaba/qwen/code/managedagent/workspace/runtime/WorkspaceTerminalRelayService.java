@@ -14,6 +14,12 @@ import com.alibaba.qwen.code.runtimebroker.WorkspaceExecutionProfile;
  * terminal deployment opt-in and requires the Session's own binding to be
  * READY, undrained and terminal-capable. Every ambiguous or non-terminal
  * state fails closed; the relay never falls back to another Runtime.
+ *
+ * Managed Web Terminal の中継先 Runtime を解決する。ハンドシェイクの受け入れ（読み取り可能、
+ * アクティブ、Shell、OPERATOR）は ManagedAgentService.admitTerminalSession が担う。
+ * このサービスはデプロイでのターミナルの明示的な有効化と、Session 自身のバインディングが READY
+ * かつ未排出でターミナル対応であることを追加で要求する。曖昧または非対応の状態はすべて拒否し、
+ * 別の Runtime に切り替えない。
  */
 public final class WorkspaceTerminalRelayService {
     private final ManagedAgentService sessions;
@@ -27,7 +33,7 @@ public final class WorkspaceTerminalRelayService {
         this.settings = settings;
     }
 
-    /** The admitted, terminal-capable binding the relay connects to. */
+    /** The admitted, terminal-capable binding the relay connects to. （中継が接続する、受理済みでターミナル対応のバインディング。） */
     public RuntimeBindingRecord admit(String tenantId, String actorId,
             String sessionId) {
         requireEnabled();
@@ -36,6 +42,9 @@ public final class WorkspaceTerminalRelayService {
     }
 
     /** The Session's current terminal-capable binding. The upgrade re-reads
+     *
+     * Session の現在のターミナル対応バインディング。チケットはバインディングを指定するがリースを保持
+     * しないため、アップグレード時にここで再読込する。
      * it here because a ticket names the binding but never stores its lease. */
     public RuntimeBindingRecord terminalBinding(String tenantId, String sessionId) {
         requireEnabled();

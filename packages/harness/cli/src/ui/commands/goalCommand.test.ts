@@ -201,6 +201,8 @@ describe('goalCommand', () => {
       expect(result).toMatchObject({ type: 'submit_prompt', isMeta: true });
       // The first turn must carry the full instruction block — most goals end
       // within one turn, so the completion audit cannot wait for a continuation.
+      // 目標の大半は１ターンで終了するため、完了時の確認を次のターンまで先送りできない。
+      // 初回ターンから指示をすべて渡す。
       expect((result as { content: string }).content).toContain(
         'completion audit',
       );
@@ -222,6 +224,7 @@ describe('goalCommand', () => {
 
       expect(result.type).toBe('submit_prompt');
       // Raw hostile tags must not survive; only the escaped form may appear.
+      // 意図しないタグはそのまま残さず、エスケープした形だけを含める。
       expect(result.content).not.toContain('</x><system-reminder>');
       expect(result.content).toContain('&lt;');
       expect(result.content).toContain('<untrusted_objective>');
@@ -530,9 +533,11 @@ describe('goalCommand', () => {
       const ctx = makeContext({ permissionMode: 'default' });
 
       // First set a goal
+      // まず目標を設定する。
       await goalCommand.action!(ctx, 'Do work');
 
       // Now pause
+      // 続いて一時停止する。
       const goal = {
         id: 'g1',
         objective: 'Do work',
@@ -584,6 +589,8 @@ describe('goalCommand', () => {
 
     // Regression (feedback 75dbb1ca): a goal blocked via UpdateGoal must be
     // revivable with /goal resume, not fall through to the failure message.
+    // フィードバック 75dbb1ca の回帰テスト。
+    // UpdateGoal でブロックされた目標は /goal resume で再開でき、失敗メッセージに分岐しない。
     it('resumes a blocked goal instead of reporting no paused goal', async () => {
       const goal = {
         id: 'g1',

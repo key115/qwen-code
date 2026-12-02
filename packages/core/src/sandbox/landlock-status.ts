@@ -47,7 +47,7 @@ export function parseLandlockStatus(
       return { state: 'confirmed', exitCode };
     }
   } catch {
-    /* Malformed launcher evidence cannot establish whether exec happened. */
+    /* Malformed launcher evidence cannot establish whether exec happened. （ランチャーの記録が不正な場合、exec が行われたかは判断できません。） */
   }
   return { state: 'unconfirmed' };
 }

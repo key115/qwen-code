@@ -8,6 +8,7 @@
 import { theme } from '../semantic-colors.js';
 
 // --- Thresholds ---
+// しきい値。
 export const TOOL_SUCCESS_RATE_HIGH = 95;
 export const TOOL_SUCCESS_RATE_MEDIUM = 85;
 
@@ -21,6 +22,7 @@ export const QUOTA_USED_WARNING_THRESHOLD = 80;
 export const QUOTA_USED_CRITICAL_THRESHOLD = 95;
 
 // --- Color Logic ---
+// 色の判定。
 export const getStatusColor = (
   value: number,
   thresholds: { green: number; yellow: number; red?: number },
@@ -41,6 +43,8 @@ export const getStatusColor = (
 /**
  * Gets the status color based on "used" percentage (where higher is worse).
  */
+// 使用率に対応するステータス色を取得する。
+// 値が大きいほど余裕が少ない。
 export const getUsedStatusColor = (
   usedPercentage: number,
   thresholds: { warning: number; critical: number },

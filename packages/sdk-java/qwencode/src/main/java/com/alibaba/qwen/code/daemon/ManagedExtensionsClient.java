@@ -21,7 +21,7 @@ import java.util.Base64;
 import java.util.List;
 import java.util.Map;
 
-/** Signed public Managed package, configuration and recovery APIs. No mutation is retried automatically. */
+/** Signed public Managed package, configuration and recovery APIs. No mutation is retried automatically. （署名付きの公開 Managed API でパッケージ、設定、復旧を扱う。状態変更要求は自動再試行しない。） */
 public final class ManagedExtensionsClient {
     private static final long MAXIMUM_ARCHIVE_BYTES = 100L * 1024 * 1024;
     private final URI baseUri;

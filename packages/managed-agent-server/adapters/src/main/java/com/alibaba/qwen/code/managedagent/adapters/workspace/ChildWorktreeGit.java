@@ -48,29 +48,41 @@ import java.util.regex.Pattern;
  * runs with a cleared environment and hooks off, and only after the
  * repository's own config was read as data and found free of keys that
  * name a program (docs/design/2026-10-09-managed-child-workspace.md).
+ *
+ * 日本語
+ * 子 Workspace の実体を扱う処理（#13753 I1）。親のストレージ内に Git のリンク済みワークツリーを置き、
+ * 親の作業ツリーのスナップショットから準備する。終了時は三方向マージで親の作業ツリーへ戻すか、破棄する。
+ * 各ステップは冪等で、ディスクの状態と記録済み ID を照合するため、再開時は完了を確認するか残りを完了させる。
+ * モデルはリポジトリに書き込めるので、各コマンドは環境変数を消去し、フックを無効にして実行する。
+ * その前にリポジトリ自身の設定をデータとして読み、プログラムを指定するキーがないことを
+ * 確認する（docs/design/2026-10-09-managed-child-workspace.md）。
  */
 public final class ChildWorktreeGit implements ChildWorktreeOperations {
-    /** The reserved directory below the storage root that holds every child Workspace. */
+    /** The reserved directory below the storage root that holds every child Workspace. （すべての子 Workspace を格納する、ストレージルート配下の予約ディレクトリ。） */
 
     private static final int MIN_MAJOR = 2;
     private static final int MIN_MINOR = 40;
     private static final String GITLINK = "160000";
     private static final String ABSENT = "000000";
     static final long MAX_OUTPUT_BYTES = 256L * 1024 * 1024;
-    /** A ref record larger than this is not read: the sweep then deletes nothing. */
+    /** A ref record larger than this is not read: the sweep then deletes nothing. （この上限を超える参照レコードは読み取らず、その場合は回収処理でも何も削除しない。） */
     static final long MAX_REF_RECORD_BYTES = 16L * 1024 * 1024;
     private static final int MAX_ERROR_CHARS = 512;
     private static final Pattern VERSION = Pattern.compile("git version (\\d+)\\.(\\d+)");
     private static final Pattern OBJECT_ID = Pattern.compile("[0-9a-f]{40}|[0-9a-f]{64}");
-    /** Git's spellings of an integer zero, which its boolean parser reads as false. */
+    /** Git's spellings of an integer zero, which its boolean parser reads as false. （Git が整数のゼロとして受け付け、真偽値のパーサーで false と解釈する表記。） */
     private static final Pattern ZERO = Pattern.compile("[+-]?(?:0[x]0+|0+)[kmg]?");
     /**
      * Sections whose every key is refused: filter drivers run on add,
      * checkout and apply, and an include hides keys this check cannot see.
+     *
+     * 日本語
+     * すべてのキーを拒否するセクション。フィルタードライバーは add、checkout、
+     * apply 時に動作し、include にはこのチェックから見えないキーが含まれ得るためである。
      */
     private static final Set<String> DENIED_SECTIONS = Set.of("filter", "include", "includeif");
 
-    /** Whether the step this thread runs still owns its claim (decision 9). */
+    /** Whether the step this thread runs still owns its claim (decision 9). （このスレッドが実行中のステップが、現在も処理権を持つか（決定 9）。） */
     private static final ThreadLocal<BooleanSupplier> LIVE = ThreadLocal.withInitial(() -> () -> true);
     private static final long LIVENESS_POLL_MS = 200;
 
@@ -107,16 +119,20 @@ public final class ChildWorktreeGit implements ChildWorktreeOperations {
         }
     }
 
-    /** The located repository a step works in, every path real and inside the storage root. */
+    /** The located repository a step works in, every path real and inside the storage root. （ステップの実行対象として特定したリポジトリ。各パスは実体を解決済みで、ストレージルート内にある。） */
 
-    /** Where the parent's repository lies, relative to the storage root and to its own top. */
+    /** Where the parent's repository lies, relative to the storage root and to its own top. （親のリポジトリの位置を、ストレージルートからとリポジトリ自身の最上位からの相対位置で表す。） */
 
-    /** The three-way merge of decision 5: a clean tree, or the conflicting paths. */
+    /** The three-way merge of decision 5: a clean tree, or the conflicting paths. （決定 5 の三方向マージの結果。競合のないツリー、または競合したパス。） */
 
     /**
      * The Git version, refused below 2.40, the first release whose
      * merge-tree takes an explicit merge base. Every other option these
      * steps pass is older.
+     *
+     * 日本語
+     * Git のバージョン。merge-tree にマージベースを明示できる最初のリリースである
+     * 2.40 より前は拒否する。各ステップで使うほかのオプションはすべてそれ以前から利用できる。
      */
     public String requireSupportedVersion() {
         Result result;
@@ -150,7 +166,7 @@ public final class ChildWorktreeGit implements ChildWorktreeOperations {
         return major < MIN_MAJOR || major == MIN_MAJOR && minor < MIN_MINOR;
     }
 
-    /** Removes this runner's private scratch tree; the runner is unusable afterwards. */
+    /** Removes this runner's private scratch tree; the runner is unusable afterwards. （この実行器専用の作業ツリーを削除する。以後、この実行器は使用できない。） */
     public void close() {
         deleteTree(scratchRoot);
     }
@@ -160,6 +176,11 @@ public final class ChildWorktreeGit implements ChildWorktreeOperations {
      * {@code live}: a command does not start once the step lost its claim,
      * and a running one is killed, so a worker whose claim moved on never
      * keeps writing beside the worker that took the row over.
+     *
+     * 日本語
+     * このスレッドで {@code work} を実行し、各 Git コマンドを {@code live} に
+     * 紐付ける。ステップが処理権を失った後はコマンドを開始せず、実行中なら終了させる。
+     * レコードを引き継いだ別のワーカーと並んで、処理権を失ったワーカーが書き続けることを防ぐ。
      */
     public static <T> T whileLive(BooleanSupplier live, Supplier<T> work) {
         BooleanSupplier previous = LIVE.get();
@@ -171,15 +192,20 @@ public final class ChildWorktreeGit implements ChildWorktreeOperations {
         }
     }
 
-    /** The child Workspace's directory, relative to the storage root. */
+    /** The child Workspace's directory, relative to the storage root. （ストレージルートを基準とする、子 Workspace のディレクトリ。） */
 
-    /** The child Session's working directory, relative to the storage root. */
+    /** The child Session's working directory, relative to the storage root. （ストレージルートを基準とする、子 Session の作業ディレクトリ。） */
 
     /**
      * Locates the repository of the parent's working directory and checks
      * the layout of decision 2: its top level strictly inside the storage
      * root and outside the reserved directory, its Git directories inside
      * the root, a non-bare and non-sparse checkout, and a safe config.
+     *
+     * 日本語
+     * 親の作業ディレクトリに対応するリポジトリを特定し、決定 2 の配置を確認する。リポジトリの最上位は
+     * ストレージルートの厳密な子孫で予約ディレクトリの外、Git のディレクトリはルートの内側にあること。
+     * チェックアウトは bare でも sparse でもなく、設定は安全であることを確かめる。
      */
     public Layout layout(Path root, String parentCwdRelative) {
         return layout(root, parentCwdRelative, false);
@@ -215,6 +241,10 @@ public final class ChildWorktreeGit implements ChildWorktreeOperations {
      * Opens the recorded repository again for a later step and re-checks
      * everything the layout check proved, so a step never trusts a
      * repository the model may have rearranged since.
+     *
+     * 日本語
+     * 後続のステップで記録済みのリポジトリを開き直し、配置の検証で確認したすべての条件を再確認する。
+     * その間にモデルが配置を変更した可能性があるため、以前の確認だけを信頼しない。
      */
     public Repository open(Path root, String repositoryRelative) {
         return open(root, repositoryRelative, false);
@@ -264,6 +294,12 @@ public final class ChildWorktreeGit implements ChildWorktreeOperations {
         // carry a write or a deletion out of the storage. Objects are one
         // level deep; packed-refs is rewritten through a lock file, which
         // Git places beside the file a link names.
+        //
+        // 日本語
+        // これらのコマンドで Git が書き込み・削除する場所を検査する。
+        // 対象をストレージ内に限定するため、リンクは許可しない。objects は
+        // 1 階層下まで調べる。packed-refs の書き換えにはロックファイルを使い、
+        // Git はリンクが指すファイルと同じディレクトリにそれを置く。
         requireSafeMetadata(commonDir);
         requireSafeConfig(root, repository);
         return repository;
@@ -271,6 +307,9 @@ public final class ChildWorktreeGit implements ChildWorktreeOperations {
 
     private static void preflightMetadata(Path root, Path directory) {
         // Even rev-parse can prune linked-worktree metadata before returning.
+        //
+        // 日本語
+        // rev-parse でも、結果を返す前にリンク済みワークツリーのメタデータを整理することがある。
         for (Path current = directory; current != null && current.startsWith(root); current = current.getParent()) {
             Path marker = current.resolve(".git");
             if (!Files.exists(marker, LinkOption.NOFOLLOW_LINKS)) {
@@ -342,6 +381,10 @@ public final class ChildWorktreeGit implements ChildWorktreeOperations {
      * {@code depth} levels. Git writes and deletes files there through the
      * directories on their paths, so a linked directory would take those
      * changes outside the storage.
+     *
+     * 日本語
+     * {@code <commonDir>/<name>} と、その配下の深さ {@code depth} まででリンクを拒否する。
+     * Git はパスの途中のディレクトリをたどってファイルを書き込み、削除するため、ストレージ内だけで変更が完結することを確認する。
      */
     private static void requireNoLinks(Path commonDir, String name, int depth) {
         Path directory = commonDir.resolve(name);
@@ -367,6 +410,9 @@ public final class ChildWorktreeGit implements ChildWorktreeOperations {
                         @Override
                         public FileVisitResult visitFileFailed(Path file, IOException error) throws IOException {
                             // Git can remove an object entry after the directory iterator lists it.
+                            //
+                            // 日本語
+                            // ディレクトリの反復処理が項目を列挙した後に、Git がそのオブジェクトを削除する場合がある。
                             if ("objects".equals(name) && !file.equals(directory)
                                     && error instanceof NoSuchFileException) {
                                 return FileVisitResult.CONTINUE;
@@ -387,6 +433,11 @@ public final class ChildWorktreeGit implements ChildWorktreeOperations {
      * repository's own index, HEAD and working tree are never touched. The
      * fixed identity and dates make a recomputation over the same content
      * name the same commit.
+     *
+     * 日本語
+     * 決定 3 のスナップショットコミット。作業ツリーのコミット済み、ステージ済み、変更済みの内容と、無視対象でない未追跡の内容を、
+     * 専用のインデックス経由で {@code parent}（null なら HEAD）の上にコミットする。リポジトリ自身の
+     * インデックス、HEAD、作業ツリーには触れない。識別情報と日時を固定するため、同じ内容から再計算しても同じコミットになる。
      */
     public String snapshot(Path root, Repository repository, Path directory, String parent) {
         return snapshot(root, repository, directory, parent, "qwen child workspace snapshot");
@@ -398,6 +449,11 @@ public final class ChildWorktreeGit implements ChildWorktreeOperations {
      * state still have bases of their own (decision 7 tells a child's refs
      * apart by its base). Recomputing it for the same child names the same
      * commit.
+     *
+     * 日本語
+     * 1 つの子 Workspace のベース。親のスナップショットを使い、コミットメッセージに子
+     * Workspace の名前を入れる。親の同じ状態から準備した子にも、個別のベースができる（決定
+     * 7 では子の参照をベースによって識別する）。同じ子について再計算した場合は同じコミットになる。
      */
     public String base(Path root, Repository repository, String childWorkspaceId) {
         return snapshot(root, repository, repository.top(), null, "qwen child workspace base " + childWorkspaceId);
@@ -416,7 +472,7 @@ public final class ChildWorktreeGit implements ChildWorktreeOperations {
         return objectId(git(repository.top(), root, null, args));
     }
 
-    /** Whether {@code offset} is a directory of {@code commit}; "." always is. */
+    /** Whether {@code offset} is a directory of {@code commit}; "." always is. （{@code offset} が {@code commit} 内のディレクトリかどうか。「.」は常にディレクトリとみなす。） */
     public boolean hasDirectory(Path root, Repository repository, String commit, String offset) {
         if (".".equals(offset)) {
             return true;
@@ -431,6 +487,11 @@ public final class ChildWorktreeGit implements ChildWorktreeOperations {
      * the one an earlier attempt created. A registered worktree whose
      * content is not the base (an interrupted checkout) is rebuilt; an
      * unregistered non-empty directory is evidence nothing explains.
+     *
+     * 日本語
+     * {@code base} で HEAD を切り離した子のワークツリーを作成するか、以前の試行が
+     * 作成済みならそれを認識する。登録済みだが内容がベースに一致しないワークツリーは、
+     * 中断されたチェックアウトとして再構築する。未登録で空でないディレクトリは、由来を確認できない状態として扱う。
      */
     public void create(Path root, Repository repository, String childWorkspaceId, String base) {
         Path container = container(root, true);
@@ -462,6 +523,9 @@ public final class ChildWorktreeGit implements ChildWorktreeOperations {
      * Records the repository's ref names before the child's worktree
      * exists, once, so a finish can tell the refs the child created from
      * the parent's (decision 7).
+     *
+     * 日本語
+     * 子のワークツリーができる前にリポジトリの参照名を一度だけ記録し、終了時に子が作成した参照を親のものと区別できるようにする（決定 7）。
      */
     private void recordRefs(Path root, Repository repository, Path container, String childWorkspaceId) {
         Path record = container.resolve(childWorkspaceId + ".refs");
@@ -473,6 +537,9 @@ public final class ChildWorktreeGit implements ChildWorktreeOperations {
         try {
             Files.deleteIfExists(partial);
             // CREATE_NEW never follows a link planted at the name.
+            //
+            // 日本語
+            // CREATE_NEW は同名のリンクがあってもその先をたどらない。
             Files.write(partial, refs, StandardOpenOption.CREATE_NEW);
             Files.move(partial, record, StandardCopyOption.ATOMIC_MOVE);
         } catch (IOException error) {
@@ -485,6 +552,10 @@ public final class ChildWorktreeGit implements ChildWorktreeOperations {
      * Whether an earlier attempt's worktree holds exactly the base. Its own
      * config is checked before any command runs inside it; any other
      * failure to read it means the checkout is to be rebuilt.
+     *
+     * 日本語
+     * 以前の試行のワークツリーがベースと完全に一致するかを確認する。内部でコマンドを実行する前に
+     * そのワークツリー自身の設定を確認し、それ以外の理由で読めなければチェックアウトを再構築する。
      */
     private boolean intact(Path root, Repository repository, Path path, String base) {
         try {
@@ -502,6 +573,9 @@ public final class ChildWorktreeGit implements ChildWorktreeOperations {
     /**
      * The child's result of decision 5: the worktree's content committed
      * on top of the base, whatever the child committed in it.
+     *
+     * 日本語
+     * 決定 5 の子の結果。子が内部で何をコミットしたかにかかわらず、ワークツリーの内容をベースの上にコミットする。
      */
     public String result(Path root, Repository repository, String childWorkspaceId, String base) {
         Path path = container(root, false).resolve(childWorkspaceId);
@@ -517,6 +591,9 @@ public final class ChildWorktreeGit implements ChildWorktreeOperations {
      * The three-way merge of decision 5, computed without touching any
      * working tree or index: the parent's current state against the
      * child's result over the recorded base.
+     *
+     * 日本語
+     * 決定 5 の三方向マージ。記録済みのベースを共通の起点にして、親の現在の状態と子の結果をマージする。どの作業ツリーやインデックスにも触れずに計算する。
      */
     public Merge merge(Path root, Repository repository, String base, String result) {
         String parent = snapshot(root, repository, repository.top(), null);
@@ -556,6 +633,12 @@ public final class ChildWorktreeGit implements ChildWorktreeOperations {
      * or link where one of its directories must be; and a path the merge
      * deletes whose content the parent keeps nowhere else (see
      * {@link #unkept}).
+     *
+     * 日本語
+     * 競合なくマージできても親の作業ツリーに書き込めず、決定 5 で競合として報告するパス。対象は、
+     * パッチでは移動できないサブモジュール参照の移動、追加先に親のスナップショットにない内容がある場合（その
+     * パスにある無視対象のファイルやディレクトリ、または必要な祖先ディレクトリの位置にある無視対象のファイルやリンク）、
+     * および削除対象の内容が親のほかの場所に残っていない場合（{@link #unkept}）。
      */
     private List<String> unwritable(Path root, Repository repository, String parentTree, String mergedTree) {
         Map<String, Change> changes = diffTree(root, repository, parentTree, mergedTree);
@@ -565,6 +648,10 @@ public final class ChildWorktreeGit implements ChildWorktreeOperations {
             Change record = change.getValue();
             // A name that is not UTF-8 decodes to U+FFFD and cannot be
             // written back byte for byte.
+            //
+            // 日本語
+            // UTF-8 でない名前は U+FFFD に
+            // デコードされ、元のバイト列のまま書き戻せない。
             if (record.gitlink() || change.getKey().indexOf('\uFFFD') >= 0 || ABSENT.equals(record.fromMode())
                     && occupied(repository.top(), change.getKey(), changes) || unkept.contains(change.getKey())) {
                 unwritable.add(change.getKey());
@@ -583,6 +670,14 @@ public final class ChildWorktreeGit implements ChildWorktreeOperations {
      * other copy is the base snapshot, whose pin goes when the row ends.
      * The index does not count: the parent's next {@code git add -A}
      * stages the written deletion and drops an entry no commit holds.
+     *
+     * 日本語
+     * マージによる削除対象のうち、親のほかの場所に同じ内容が残らないパス。親の HEAD の同じパスにその内容がなく、
+     * マージでも別のパスに書かれない。たとえば親が一度もコミットしていないファイルの追跡を子が解除した場合、
+     * その内容はもともと親の作業ツリーだけにあった。子の起点となるスナップショットは自身のものとしてコミットしているため、
+     * 子が削除しても親のコピーを削除してよいことにはならない。もう 1 つのコピーはベースのスナップショットだけで、
+     * レコード終了時にはその固定も外れる。インデックスはコピーとして数えない。親が次に {@code git add -A} を
+     * 実行すると、書き込まれた削除がステージされ、どのコミットにもない項目がインデックスから消えるためである。
      */
     private Set<String> unkept(Path root, Repository repository, String parentTree, Map<String, Change> changes) {
         Set<String> written = new HashSet<>();
@@ -610,6 +705,9 @@ public final class ChildWorktreeGit implements ChildWorktreeOperations {
      * Whether the other side of a diff from the parent tree holds
      * {@code object} at {@code path}; a path the diff does not list holds
      * the parent tree's own.
+     *
+     * 日本語
+     * 親ツリーとの差分の反対側で、{@code path} に {@code object} があるかどうか。差分に記載されないパスには親ツリーと同じ内容がある。
      */
     private static boolean keeps(Map<String, Change> fromParent, String path, String object) {
         Change change = fromParent.get(path);
@@ -620,12 +718,18 @@ public final class ChildWorktreeGit implements ChildWorktreeOperations {
      * Whether something the write would not remove stands where an added
      * path goes: anything at the path itself, or a non-directory at one of
      * its parents that the merge does not delete.
+     *
+     * 日本語
+     * 追加先のパスに書き込みで取り除かれないものが存在するかを確認する。対象はそのパス自体にある任意の項目と、マージで削除されない親パスにあるディレクトリ以外の項目。
      */
     private static boolean occupied(Path top, String path, Map<String, Change> changes) {
         try {
             return occupiedOnDisk(top, path, changes);
         } catch (InvalidPathException error) {
             // A name this JVM cannot spell: report it rather than guess.
+            //
+            // 日本語
+            // この JVM で表現できない名前は、推測で置き換えずに報告する。
             return true;
         }
     }
@@ -659,6 +763,13 @@ public final class ChildWorktreeGit implements ChildWorktreeOperations {
      * what is still owed; the index and HEAD are never touched. A deletion
      * still owed is judged again as the merge judged it: if the parent no
      * longer keeps that content elsewhere, it is never written.
+     *
+     * 日本語
+     * マージしたツリーを親の作業ツリーへ書き込む（決定 6）。対象は記録済みの親ツリーとマージ済みツリーの
+     * 差があるパスだけで、現在の内容が親版またはマージ済み版に一致する場合だけ処理する。それ以外の内容は
+     * リース外で変更されたものなので上書きしない。無視対象かどうかを問わず、ディスク上の実際の
+     * 内容から必要なパスを判断するため、中断後は残りの分だけ書き込み、インデックスと HEAD には触れない。
+     * 未適用の削除はマージ時と同じ基準で再評価し、その内容が親のほかの場所に残っていなければ削除しない。
      */
     public void apply(Path root, Repository repository, String parentTree, String mergedTree) {
         Map<String, Change> recorded = diffTree(root, repository, parentTree, mergedTree);
@@ -686,6 +797,10 @@ public final class ChildWorktreeGit implements ChildWorktreeOperations {
         if (!toWrite.isEmpty()) {
             // A resume that owes nothing spawns no Git for a probe whose
             // answer it could never use, so no fault there can block it.
+            //
+            // 日本語
+            // 再開時に未処理の変更がない場合は、結果を使うことのない確認のために
+            // Git を起動しない。その確認の失敗によって再開が妨げられることもない。
             for (String path : unkept(root, repository, parentTree, recorded)) {
                 if (toWrite.containsKey(path)) {
                     throw ChildWorkspaceException.diverged(
@@ -708,6 +823,10 @@ public final class ChildWorktreeGit implements ChildWorktreeOperations {
      * base pin (decision 7), keeping the result pin when asked. A symbolic
      * link at the reserved path is removed as a link, never followed. When
      * the recorded repository is gone, only the directory is removed.
+     *
+     * 日本語
+     * 子のワークツリー、子が作成した参照、ベースの固定参照を削除し、指定があれば結果の固定参照は残す（決定 7）。
+     * 予約パスにシンボリックリンクがあればリンク自体だけを削除する。記録済みリポジトリが消えている場合はディレクトリだけを削除する。
      */
     public void discard(Path root, String repositoryRelative, String childWorkspaceId, boolean keepResult) {
         Path container = root.resolve(CONTAINER);
@@ -721,6 +840,12 @@ public final class ChildWorktreeGit implements ChildWorktreeOperations {
                 // without Git; anything else (an unsafe config, a changed
                 // layout, a momentary fault) must not skip the registration
                 // and the pins.
+                //
+                // 日本語
+                // Git を使わずに破棄を続けられるのは
+                // リポジトリが消えたと確認できた場合だけである。
+                // 安全でない設定、配置の変更、一時障害などの理由で、
+                // 登録や固定参照の処理を省略してはならない。
                 if (!ChildWorkspaceException.GONE.equals(error.code())) {
                     throw error;
                 }
@@ -747,6 +872,11 @@ public final class ChildWorktreeGit implements ChildWorktreeOperations {
             // Only the attempt that removed the worktree knows the child's
             // HEAD, and only a result holds that line's content: without
             // both, the child's refs are left in place.
+            //
+            // 日本語
+            // 子の HEAD が分かるのはワークツリーを削除した試行だけで、
+            // その系列の内容を保持するのは結果だけである。
+            // 両方がそろわなければ子の参照はそのまま残す。
             String base = pinned(root, repository, childWorkspaceId, "base");
             if (base != null && childHead != null && pinned(root, repository, childWorkspaceId, "result") != null) {
                 sweepChildRefs(root, repository, container, childWorkspaceId, base, childHead);
@@ -758,6 +888,10 @@ public final class ChildWorktreeGit implements ChildWorktreeOperations {
         }
         // Whatever a tool turn left at the record's name goes too, without
         // following a link.
+        //
+        // 日本語
+        // ツールのターンがレコードと同じ名前の場所に
+        // 残したものも削除する。リンクはたどらない。
         if (Files.isDirectory(container, LinkOption.NOFOLLOW_LINKS)) {
             delete(container.resolve(childWorkspaceId + ".refs"));
         }
@@ -766,6 +900,9 @@ public final class ChildWorktreeGit implements ChildWorktreeOperations {
     /**
      * The commit the child's worktree has checked out, or null when the
      * worktree cannot be read safely: then nothing is swept.
+     *
+     * 日本語
+     * 子のワークツリーにチェックアウトされているコミット。安全に読めなければ null とし、何も回収しない。
      */
     private String childHead(Path root, Repository repository, Path path) {
         try {
@@ -792,6 +929,14 @@ public final class ChildWorktreeGit implements ChildWorktreeOperations {
      * one reflog holds the parent's stashes too, is never deleted; a
      * symbolic ref is deleted itself, never its target. Without a record
      * that can be read, nothing is deleted.
+     *
+     * 日本語
+     * 子がワークツリーで作った参照を削除する。ブランチやタグはリポジトリ共通の参照名前空間に作られるため、ワークツリーを
+     * 消しただけでは消えない。子の作成前の記録になく、子のベースを含み、ワークツリーでチェックアウトしていた系列にコミットが
+     * 載っていて、その最終内容が結果に残っている参照を子のものとする。コミットを失わないよう傍系ブランチは残す。
+     * 親の HEAD、親が持っていた参照、いずれかのワークツリーがチェックアウトした参照、別の子の固定参照など、
+     * ほかの履歴にベースが達していれば何も削除しない。{@code refs/stash} の reflog には親の
+     * stash も含まれるため削除しない。シンボリック参照は参照自体を削除し、参照先は残す。読める記録がない場合も何も削除しない。
      */
     private void sweepChildRefs(Path root, Repository repository, Path container, String childWorkspaceId,
             String base, String childHead) {
@@ -800,6 +945,10 @@ public final class ChildWorktreeGit implements ChildWorktreeOperations {
         try {
             // The record lies in the storage, where tool turns write: one
             // that is not a regular file of a sane size is not read.
+            //
+            // 日本語
+            // レコードはツールのターンが書き込めるストレージ内にある。
+            // サイズが妥当な通常ファイル以外は読まない。
             if (!Files.isRegularFile(record, LinkOption.NOFOLLOW_LINKS)
                     || Files.size(record) > MAX_REF_RECORD_BYTES) {
                 return;
@@ -812,6 +961,9 @@ public final class ChildWorktreeGit implements ChildWorktreeOperations {
                 return;
             }
             // Ref names are bytes: ISO-8859-1 carries every one unchanged.
+            //
+            // 日本語
+            // 参照名はバイト列であり、ISO-8859-1 なら各バイトを変えずに保持できる。
             before = new HashSet<>(List.of(new String(bytes, StandardCharsets.ISO_8859_1).split("\n")));
         } catch (IOException error) {
             throw new ChildWorkspaceException(ChildWorkspaceException.GIT, true,
@@ -825,6 +977,10 @@ public final class ChildWorktreeGit implements ChildWorktreeOperations {
             if (ref[0].startsWith(PIN_PREFIX) || before.contains(ref[0]) || "1".equals(ref[2])) {
                 // Someone else's history holds the base: the refs that
                 // contain it may be theirs too.
+                //
+                // 日本語
+                // ほかの履歴がベースを含む場合、
+                // それを含む参照もほかの所有者のものかもしれない。
                 return;
             }
         }
@@ -852,15 +1008,19 @@ public final class ChildWorktreeGit implements ChildWorktreeOperations {
         }
     }
 
-    /** Pins a commit under {@code refs/qwen/child-workspaces/<id>/<name>} (decision 4). */
+    /** Pins a commit under {@code refs/qwen/child-workspaces/<id>/<name>} (decision 4). （{@code refs/qwen/child-workspaces/<id>/<name>} の下にコミットを固定する（決定 4）。） */
     public void pin(Path root, Repository repository, String childWorkspaceId, String name, String commit) {
         // --no-deref: a symbolic ref planted at the pin's name is replaced,
         // never followed to the branch it names.
+        //
+        // 日本語
+        // --no-deref を使い、固定名にシンボリック参照が
+        // あれば参照自体を置き換える。対象のブランチをたどらない。
         git(repository.top(), root, null, List.of("update-ref", "--no-deref",
                 PIN_PREFIX + childWorkspaceId + "/" + name, commit));
     }
 
-    /** The commit a pin names, or null; a symbolic ref at its name is no pin. */
+    /** The commit a pin names, or null; a symbolic ref at its name is no pin. （固定参照のコミット。存在しなければ null。その名前にあるシンボリック参照は固定参照とはみなさない。） */
     public String pinned(Path root, Repository repository, String childWorkspaceId, String name) {
         String ref = PIN_PREFIX + childWorkspaceId + "/" + name;
         for (String line : lines(git(repository.top(), root, null, List.of("for-each-ref",
@@ -907,6 +1067,10 @@ public final class ChildWorktreeGit implements ChildWorktreeOperations {
      * The tree of the working tree through a private index. The paths in
      * {@code onDisk} are recorded as they are on disk even when ignored,
      * so a write can be judged by the content it is about.
+     *
+     * 日本語
+     * 専用のインデックスを介して得る作業ツリーの内容。{@code onDisk} のパスは
+     * 無視対象でもディスク上の実体を記録し、書き込みの対象となる内容に基づいて判断できるようにする。
      */
     private String snapshotTree(Path root, Path directory, Collection<String> onDisk) {
         Path index = tempFile("index");
@@ -940,6 +1104,10 @@ public final class ChildWorktreeGit implements ChildWorktreeOperations {
      * The refs containing {@code base}, and merged into {@code mergedInto}
      * when given: name, object and whether a worktree has it checked out.
      * Ref names are bytes, which ISO-8859-1 carries unchanged.
+     *
+     * 日本語
+     * {@code base} を含み、{@code mergedInto} が指定されていればそれにマージ済みである参照の名前、
+     * オブジェクト、ワークツリーでチェックアウトされているかを返す。参照名はバイト列なので、ISO-8859-1 でそのまま保持する。
      */
     private List<String[]> refsContaining(Path root, Repository repository, String base, String mergedInto) {
         List<String> args = new ArrayList<>(List.of("for-each-ref", "--contains", base));
@@ -964,12 +1132,12 @@ public final class ChildWorktreeGit implements ChildWorktreeOperations {
         return refs;
     }
 
-    /** Whether the parent's HEAD does not contain {@code commit}; any doubt counts as containing. */
+    /** Whether the parent's HEAD does not contain {@code commit}; any doubt counts as containing. （親の HEAD が {@code commit} を含んでいないかを確認する。不明な場合は含んでいるものとして扱う。） */
     private boolean leftOutOfHead(Path root, Repository repository, String commit) {
         return run(repository.top(), root, null, List.of("merge-base", "--is-ancestor", commit, "HEAD")).exit == 1;
     }
 
-    /** Whether a file or link sits at {@code path} below real directories only. */
+    /** Whether a file or link sits at {@code path} below real directories only. （実体のあるディレクトリだけをたどった {@code path} に、ファイルまたはリンクがあるかどうか。） */
     private static boolean fileAt(Path top, String path) {
         try {
             return fileOnDisk(top, path);
@@ -1015,7 +1183,7 @@ public final class ChildWorktreeGit implements ChildWorktreeOperations {
         }
     }
 
-    /** Every path that differs between two trees, gitlinks included. */
+    /** Every path that differs between two trees, gitlinks included. （2 つのツリー間で異なるすべてのパス。gitlink を含む。） */
     private Map<String, Change> diffTree(Path root, Repository repository, String from, String to) {
         List<String> tokens = tokens(git(repository.top(), root, null, List.of("diff-tree", "-r", "-z",
                 "--no-renames", "--no-ext-diff", "--no-textconv", from, to)));
@@ -1031,7 +1199,7 @@ public final class ChildWorktreeGit implements ChildWorktreeOperations {
         return changes;
     }
 
-    /** The non-gitlink paths that differ between two trees, with their {@code to} entries. */
+    /** The non-gitlink paths that differ between two trees, with their {@code to} entries. （2 つのツリー間で異なる gitlink 以外のパスと、それぞれの {@code to} のエントリ。） */
     private Map<String, Entry> changes(Path root, Repository repository, String from, String to) {
         return changes(diffTree(root, repository, from, to));
     }
@@ -1050,6 +1218,9 @@ public final class ChildWorktreeGit implements ChildWorktreeOperations {
      * Writes the owed paths: a private index of the working tree with
      * those paths replaced builds the target tree, and one tree-to-tree
      * patch applies the difference to the working tree only.
+     *
+     * 日本語
+     * 未適用のパスを書き込む。作業ツリーの専用インデックスで対象パスを置き換えて目標ツリーを作り、ツリー間の差分パッチ 1 件を作業ツリーだけに適用する。
      */
     private void write(Path root, Repository repository, String working, Map<String, Entry> toWrite) {
         Path index = tempFile("index");
@@ -1070,6 +1241,10 @@ public final class ChildWorktreeGit implements ChildWorktreeOperations {
             String target = objectId(git(repository.top(), root, env, List.of("write-tree")));
             // The patch's shape is pinned against the repository's config:
             // colour or a context other than three makes it unappliable.
+            //
+            // 日本語
+            // リポジトリの設定でパッチの形式が変わらないよう固定する。
+            // 色が付いたりコンテキスト行数が 3 以外になったりすると適用できない。
             Files.write(patch, git(repository.top(), root, null, List.of("diff", "--binary", "--full-index",
                     "--no-color", "--unified=3", "--no-ext-diff", "--no-textconv",
                     "--no-renames", "--src-prefix=a/", "--dst-prefix=b/", working, target)));
@@ -1103,6 +1278,10 @@ public final class ChildWorktreeGit implements ChildWorktreeOperations {
     private void removeWorktree(Path root, Repository repository, Path path) {
         // A worktree whose gitfile the model removed fails git's validation;
         // the directory is still the control plane's, so it goes anyway.
+        //
+        // 日本語
+        // モデルに gitfile を削除されたワークツリーは Git の検証に失敗するが、
+        // ディレクトリは引き続きコントロールプレーンの所有物なので削除する。
         run(repository.top(), root, null, List.of("worktree", "remove", "--force", "--force", path.toString()));
         if (Files.exists(path, LinkOption.NOFOLLOW_LINKS)) {
             deleteTree(path);
@@ -1116,6 +1295,11 @@ public final class ChildWorktreeGit implements ChildWorktreeOperations {
      * the repository, the parent's own worktrees included. An entry is the
      * child's when its {@code gitdir} names the child's directory; it is
      * deleted without following any link in it.
+     *
+     * 日本語
+     * 子のワークツリーの管理ディレクトリだけを削除する。{@code git worktree prune} では
+     * 親自身のワークツリーを含め、リポジトリのすべての項目を評価してしまう。{@code gitdir} が
+     * 子のディレクトリを示す項目だけを子のものと判定し、その中のリンクを一切たどらずに削除する。
      */
     private static void forgetWorktree(Repository repository, Path path) {
         Path admin = repository.commonDir().resolve("worktrees");
@@ -1137,6 +1321,9 @@ public final class ChildWorktreeGit implements ChildWorktreeOperations {
                     }
                 } catch (InvalidPathException | CharacterCodingException error) {
                     // Not a name this child's directory could have.
+                    //
+                    // 日本語
+                    // この子のディレクトリとして生成され得ない名前。
                 }
             }
         } catch (IOException error) {
@@ -1171,6 +1358,11 @@ public final class ChildWorktreeGit implements ChildWorktreeOperations {
      * includes off, and refuses any key that names a program or redirects
      * Git, or a sparse checkout, whose private-index snapshot would read
      * every file outside the sparse cone as deleted.
+     *
+     * 日本語
+     * 決定 11：インクルードを無効にして、リポジトリ自身の設定ファイルをデータとして読む。外部プログラムを
+     * 指定するキー、Git の参照先を変えるキー、スパースチェックアウトを拒否する。スパースチェックアウトでは、
+     * 専用インデックスでスナップショットを作ると対象範囲外のファイルをすべて削除済みとみなしてしまう。
      */
     private void requireSafeConfig(Path root, Repository repository) {
         List<String[]> entries = new ArrayList<>(configEntries(root, repository.commonDir().resolve("config")));
@@ -1199,6 +1391,13 @@ public final class ChildWorktreeGit implements ChildWorktreeOperations {
      * editor, pager, signing and transport programs are never reached:
      * nothing here opens an editor or a terminal, signs, or (with lazy
      * fetches and every protocol disabled) talks to a remote.
+     *
+     * 日本語
+     * 対象コマンドが利用し得る、外部プログラムを指定するキーと Git の参照先を変えるキー。
+     * {@code core.hooksPath} と {@code core.fsmonitor} はすべての
+     * コマンドが上書きするため含めない。遅延フェッチから転送プログラムが呼ばれる可能性があるので promisor
+     * リモートは拒否する。それ以外にエディター、ページャー、署名、転送用のプログラムは呼ばれない。
+     * ここではエディターや端末を開かず、署名をせず、遅延フェッチと全プロトコルを無効にしてリモートとも通信しない。
      */
     static boolean denied(String key) {
         String lower = key.toLowerCase(Locale.ROOT);
@@ -1217,6 +1416,10 @@ public final class ChildWorktreeGit implements ChildWorktreeOperations {
             case "core" -> !subsection && "worktree".equals(name);
             // A promisor remote is fetched lazily by any command that meets
             // a missing object, and the fetch runs the remote's programs.
+            //
+            // 日本語
+            // promisor リモートでは、不足オブジェクトに遭遇したコマンドが
+            // 遅延フェッチを行い、その過程でリモート用のプログラムが動作する。
             case "extensions" -> !subsection && "partialclone".equals(name);
             case "remote" -> subsection && "promisor".equals(name);
             case "diff" -> !subsection && "external".equals(name)
@@ -1254,6 +1457,10 @@ public final class ChildWorktreeGit implements ChildWorktreeOperations {
      * an empty value, {@code false}, {@code no}, {@code off} and an integer
      * zero are false, and any other integer is true. A value Git cannot
      * read at all also counts as true, the side that refuses.
+     *
+     * 日本語
+     * Git に合わせて設定の真偽値を読む。値を持たないキーは true、空の値、{@code false}、{@code no}、
+     * {@code off}、整数のゼロは false。それ以外の整数は true。Git が解釈できない値も拒否する側の true として扱う。
      */
     static boolean truthy(String value) {
         if (value == null) {
@@ -1289,6 +1496,11 @@ public final class ChildWorktreeGit implements ChildWorktreeOperations {
      * checks neither warn nor refuse, and nothing prompts, pages, locks
      * optionally or follows replace refs. Its output is bounded while it
      * runs.
+     *
+     * 日本語
+     * 環境変数を消去して Git コマンドを 1 つ実行する。リポジトリの探索はストレージルートより上に出さず、システム設定と
+     * グローバル設定を無効にする。フックの参照先には空のディレクトリを使い、fsmonitor は空にする。改行コードの検査で
+     * 警告・拒否を行わず、プロンプト、ページャー、任意のロック取得、置換参照の追跡も行わない。実行中の出力サイズを制限する。
      */
     private Result run(Path directory, Path root, Map<String, String> env, Path input, List<String> args) {
         List<String> command = new ArrayList<>(List.of(executable,
@@ -1299,6 +1511,9 @@ public final class ChildWorktreeGit implements ChildWorktreeOperations {
                 "-c", "maintenance.auto=false",
                 "-c", "core.safecrlf=false",
                 // forgetWorktree matches the absolute gitdir Git writes.
+                //
+                // 日本語
+                // forgetWorktree は Git が書いた絶対パスの gitdir と照合する。
                 "-c", "worktree.useRelativePaths=false",
                 "-C", directory.toString()));
         command.addAll(args);
@@ -1319,6 +1534,10 @@ public final class ChildWorktreeGit implements ChildWorktreeOperations {
         environment.put("GIT_NO_REPLACE_OBJECTS", "1");
         // Defense in depth behind the promisor refusal: no lazy fetch
         // (Git 2.45 and later) and no transport protocol at all.
+        //
+        // 日本語
+        // promisor リモートを拒否することに加え、Git 2.45
+        // 以降では遅延フェッチを無効にし、すべての転送プロトコルも禁止する。
         environment.put("GIT_NO_LAZY_FETCH", "1");
         environment.put("GIT_ALLOW_PROTOCOL", "none");
         environment.put("GIT_PAGER", "cat");
@@ -1412,6 +1631,12 @@ public final class ChildWorktreeGit implements ChildWorktreeOperations {
      * step gave up. Stop leaves while their parents can still reap them;
      * killing a parent first can strand a zombie under a non-reaping init.
      * Every observed descendant remains part of the final stop proof.
+     *
+     * 日本語
+     * コマンドと、それが開始したすべてのプロセスを停止する。{@code worktree add} の
+     * チェックアウトは子の Git プロセスで行われるため、ステップの打ち切り後に書き込みを続けさせない。
+     * 親が子の終了状態を回収できるうちに末端から止める。親を先に終了させると、子を回収しない
+     * init の下にゾンビが残る可能性がある。観測した子孫はすべて、最終的な停止確認の対象に残す。
      */
     private static void kill(Process process) {
         boolean interrupted = Thread.interrupted();
@@ -1510,7 +1735,7 @@ public final class ChildWorktreeGit implements ChildWorktreeOperations {
         }
     }
 
-    /** The first characters of a stream, never reading more than they can take. */
+    /** The first characters of a stream, never reading more than they can take. （ストリームの先頭の文字を、保持できる範囲だけ読み取る。） */
     private static String readBounded(Path file) throws IOException {
         try (InputStream in = Files.newInputStream(file)) {
             String text = new String(in.readNBytes(MAX_ERROR_CHARS * 4), StandardCharsets.UTF_8);
@@ -1583,7 +1808,7 @@ public final class ChildWorktreeGit implements ChildWorktreeOperations {
         }
     }
 
-    /** Deletes a directory tree without following any symbolic link in it. */
+    /** Deletes a directory tree without following any symbolic link in it. （ディレクトリツリー内のシンボリックリンクをたどらずに削除する。） */
     private static void deleteTree(Path directory) {
         try {
             Files.walkFileTree(directory, new SimpleFileVisitor<>() {
@@ -1604,6 +1829,9 @@ public final class ChildWorktreeGit implements ChildWorktreeOperations {
             });
         } catch (NoSuchFileException error) {
             // Already gone.
+            //
+            // 日本語
+            // すでに削除されている。
         } catch (IOException error) {
             throw new ChildWorkspaceException(ChildWorkspaceException.GIT, true,
                     "The child Workspace directory could not be removed", error);
@@ -1615,6 +1843,9 @@ public final class ChildWorktreeGit implements ChildWorktreeOperations {
             Files.deleteIfExists(path);
         } catch (IOException ignored) {
             // Scratch only.
+            //
+            // 日本語
+            // 一時作業用の領域のみ。
         }
     }
     @Override

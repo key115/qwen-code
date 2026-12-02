@@ -39,6 +39,9 @@ export interface OutputStyleResourceSnapshot {
  * selected directories after), canonical-path dedup, and load errors. The
  * cross-scope winner and shadow bookkeeping belong to the host.
  */
+// 各スコープのスキル候補を、互換ディレクトリ、選択ディレクトリの順に読み込む。
+// 正規パスで重複を除き、読み込みエラーも保持する。スコープをまたいで
+// 採用する候補や、他の候補に隠された定義の記録はホストが管理する。
 export interface SkillResourceView {
   getAllDiscoveredSkills(): SkillDefinition[];
   getLoadErrors(): readonly SkillLoadError[];
@@ -52,12 +55,18 @@ export interface SkillResourceView {
  * order, so consumers must guard stale application. Explicit reload
  * notifications omit file events.
  */
+// 購読者向けのイベントと、その再読み込みで得た候補スナップショットを受け取る。
+// どちらも読み取り専用として扱う。await 後にリソースを
+// 問い合わせると新しいスナップショットが返ることがある。通知が重なり、完了順が
+// 前後するため、利用側で古い結果の適用を防ぐ。明示的な再読み込みの通知に
+// はファイルイベントを含めない。
 export type SkillResourceChangeListener = (
   events: readonly ResourceChangeEvent[] | undefined,
   snapshot: SkillResourceSnapshot,
 ) => void | Promise<void>;
 
 /** Per-scope Agent candidates in discovery order; precedence is host-owned. */
+// スコープ内のエージェント候補を検出順に並べる。優先順位はホストが決める。
 export interface AgentResourceView {
   getAllDiscoveredAgents(): AgentResourceDefinition[];
   getLoadErrors(): readonly AgentResourceLoadError[];
@@ -67,6 +76,8 @@ export interface AgentResourceView {
  * Per-scope Output Style candidates in discovery order; selection remains
  * host-owned.
  */
+// スコープ内の出力スタイル候補を検出順に並べる。採用するスタイルは
+// ホストが選ぶ。
 export interface OutputStyleResourceView {
   getAllDiscoveredOutputStyles(): OutputStyleConfig[];
   getLoadErrors(): readonly OutputStyleLoadError[];

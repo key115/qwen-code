@@ -3,6 +3,11 @@
 //!
 //! Kept free of X11, AT-SPI, and `/proc` I/O so the decisions are unit-tested
 //! on every host, not only on Linux.
+//!
+//! Linux のバックグラウンドでのピクセルクリックに使う、入力経路の判定条件。
+//!
+//! Linux 以外のホストでも判定を単体テストできるよう、
+//! X11、AT-SPI、`/proc` の入出力から独立させる。
 
 /// AT-SPI roles of an application's top-level shell: the application node,
 /// its frames and windows. A pixel hit test that resolves only to one of
@@ -11,6 +16,14 @@
 /// is a bare `frame` whose `doDefault` does nothing. Firing that action and
 /// reporting a click is a false success, so the shell is never an at-point
 /// click target; the caller falls through to its pointer route or refuses.
+///
+/// アプリケーションノード、フレーム、ウィンドウは、アプリの外枠を
+/// 表す AT-SPI ロール。ピクセル位置のヒットテストでこれらしか見つから
+/// なければ、その位置のコントロールは特定できていない。
+/// Linux 上の Chromium が典型例で、アクセシビリティツリーが構築される
+/// まではページの中身が単なる `frame` であり、`doDefault` は何もしない。
+/// ここでクリック成功を報告するのは誤りなので、外枠を座標指定クリックの
+/// 対象から除き、呼び出し元でポインター経路を使うか要求を拒否する。
 pub(crate) fn is_top_level_shell_role(role: &str) -> bool {
     matches!(
         role.trim().to_ascii_lowercase().as_str(),
@@ -26,6 +39,15 @@ pub(crate) fn is_top_level_shell_role(role: &str) -> bool {
 /// with spaces into a single NUL-terminated string. Matching only
 /// NUL-separated arguments misses every Google Chrome and Chromium helper,
 /// so both separators are accepted.
+///
+/// `/proc/<pid>/cmdline` の内容が Chromium のヘルパープロセス
+/// （レンダラー、zygote、GPU プロセス）に属するかを判定する。
+///
+/// カーネルは引数を NUL で区切るが、Chromium は `setproctitle` で
+/// 自分のプロセス名を書き換え、コマンドライン全体を空白で
+/// 連結した1つの NUL 終端文字列にする。NUL 区切りだけ
+/// を照合すると Google Chrome と Chromium のヘルパーを
+/// すべて見落とすため、両方の区切りを受け付ける。
 pub(crate) fn cmdline_is_chromium_helper(raw: &[u8]) -> bool {
     String::from_utf8_lossy(raw)
         .split(|ch: char| ch == '\0' || ch.is_whitespace())
@@ -79,6 +101,8 @@ mod tests {
     fn setproctitle_rewritten_chrome_helper_is_detected() {
         // Google Chrome 151 renderer as `/proc/<pid>/cmdline` shows it after
         // Chromium's setproctitle: one space-joined string.
+        // Google Chrome 151 のレンダラーの例。Chromium の setproctitle の後、
+        // `/proc/<pid>/cmdline` には空白で連結した1つの文字列が現れる。
         assert!(cmdline_is_chromium_helper(
             b"/opt/google/chrome/chrome --type=renderer --crashpad-handler-pid=7960 \
               --enable-crash-reporter --lang=en-US --num-raster-threads=4\0"

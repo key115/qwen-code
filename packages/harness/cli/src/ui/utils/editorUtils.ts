@@ -22,9 +22,11 @@ import {
 } from '@qwen-code/core';
 
 /** Upper bound on stderr captured from a GUI editor, for the run log. */
+// 実行ログ用に GUI エディターから取り込む標準エラー出力の上限。
 const MAX_CAPTURED_STDERR = 4096;
 
 /** Everything needed to reopen the file a GUI editor session is holding. */
+// GUI エディターのセッションが開いているファイルを再度開くための情報。
 interface ActiveGuiEditorSession {
   filePath: string;
   executable: string;
@@ -41,20 +43,31 @@ interface ActiveGuiEditorSession {
  * call sites. Only the GUI branch records here — the terminal branch suspends
  * stdin outright, so no key can reach the gate to ask for a relaunch.
  */
+// 現在、入力をロックしている GUI エディターのセッション。
+// coreEvents と同じ理由でモジュール内に保持する。
+// 入力の制御は KeypressContext にあり全体に及ぶため、openFileInEditor の8か所の呼び出しすべてに ref を渡さなくてもここを参照できる必要がある。
+// 記録するのは GUI を使う場合だけ。
+// 端末エディターでは stdin が停止し、再起動キーが入力の判定箇所に届かない。
 let activeGuiSession: ActiveGuiEditorSession | null = null;
 
 /** A fully resolved external editor invocation. */
+// 起動方法が確定した外部エディターの情報。
 export interface ResolvedExternalEditor {
   /** Executable to spawn. */
+  // 起動する実行ファイル。
   executable: string;
   /** Arguments that precede the file path. */
+  // ファイルパスの前に渡す引数。
   args: string[];
   /**
    * True when the editor takes over the terminal (vim, nano, ...) and therefore
    * needs a full terminal handoff. GUI editors open in their own window.
    */
+  // vim や nano のようにエディターが端末を引き受け、全面的な引き渡しが必要なら true。
+  // GUI エディターは独立したウィンドウで開く。
   isTerminal: boolean;
   /** Human-readable name used in error messages, e.g. "Cursor" or "nvim". */
+  // Cursor や nvim など、エラーメッセージで使う分かりやすいエディター名。
   displayName: string;
 }
 
@@ -69,6 +82,11 @@ export interface ResolvedExternalEditor {
  * own — injecting an unsupported flag is how a launch turns into an instant
  * non-zero exit.
  */
+// 独立したウィンドウで開くエディターと、対象ファイルが閉じるまで待たせるオプションの対応表。
+// 部分文字列ではなくファイル名で照合する。
+// たとえば /home/alice/code/bin/nvim には code が含まれるが端末エディターであり、--wait を渡すとすぐ終了してしまう。
+// 待機オプションに対応すると分かっているものだけを登録する。
+// gedit や notepad などは spawnSync 自体が待機する端末側の経路に任せ、未対応オプションを渡してすぐ異常終了させるのを防ぐ。
 const GUI_EDITOR_WAIT_FLAGS = new Map<string, string>([
   ['code', '--wait'],
   ['code-insiders', '--wait'],
@@ -90,9 +108,15 @@ const GUI_EDITOR_WAIT_FLAGS = new Map<string, string>([
  * restricted environments). Matched by basename so `/home/vi/bin/nano` does not
  * get `-i NONE`, where `-i` means autoindent and `NONE` becomes a second file.
  */
+// viminfo を読み書きせず、制限環境の E138 を避ける -i NONE に対応するエディター。
+// ファイル名で照合し、/home/vi/bin/nano には渡さない。
+// nano の -i は自動インデントで、NONE は2つ目のファイルとして解釈される。
 const VIMLIKE_BASENAMES = new Set(['vi', 'vim', 'nvim']);
 
 /** Probe order when nothing is configured. GUI first — see resolveExternalEditor. */
+// 設定がない場合にエディターの有無を調べる順番。
+// GUI を先に試す。
+// resolveExternalEditor を参照。
 const FALLBACK_EDITORS: readonly EditorType[] = [
   'vscode',
   'cursor',
@@ -106,6 +130,8 @@ const FALLBACK_EDITORS: readonly EditorType[] = [
  * not `vim` would otherwise report "no editor available" while a perfectly good
  * one sits on PATH.
  */
+// EditorType を持たない最後の候補。
+// editorCommands.vim の一覧には vim しかないため、BusyBox や最小構成の SSH 接続先など vi だけを備える環境では、この確認がないと PATH 上にエディターがあるのに利用不能とされる。
 const RAW_TERMINAL_FALLBACKS = ['vi', 'nano'];
 
 function commandBasename(executable: string): string {
@@ -139,6 +165,8 @@ function fromEnvCommand(command: string): ResolvedExternalEditor {
   if (isGui) {
     // Exact-token check, not substring: the user may already have supplied the
     // flag, and a substring test would also match e.g. `--waitfor`.
+    // 部分一致ではなく引数全体で照合する。
+    // ユーザーがすでに同じフラグを渡していることがあり、部分一致だと --waitfor などの別の引数にも一致してしまう。
     if (!args.includes('-w') && !args.includes('--wait')) {
       args.push(waitFlag);
     }
@@ -152,6 +180,8 @@ function fromEnvCommand(command: string): ResolvedExternalEditor {
     // Anything outside the GUI whitelist is assumed to be a terminal editor.
     // Guessing wrong in that direction costs nothing; guessing GUI adds
     // `--wait`, which most terminal editors reject outright.
+    // GUI 向けの一覧にないものは端末エディターとみなす。
+    // この向きに判定を誤っても問題はないが、GUI と誤判定して --wait を追加すると、多くの端末エディターは即座に拒否する。
     isTerminal: !isGui,
     displayName: name || executable,
   };
@@ -166,6 +196,10 @@ function fromEnvCommand(command: string): ResolvedExternalEditor {
  * vscode while running inside Cursor. The askpass paths name the actual app
  * bundle.
  */
+// この端末を組み込んでいる GUI エディターを識別する。
+// 端末の環境変数ではなく askpass のパスを使う。
+// TERM_PROGRAM は VS Code とそこから派生したすべてのエディターで vscode になり、CURSOR_TRACE_ID がない場合もある（Cursor 3.12.17 で確認済み）。
+// そのため Cursor 内でも環境変数は vscode を示すが、askpass のパスには実際のアプリの名前が入る。
 function guiEditorForHostIde(): EditorType | undefined {
   const host =
     process.env['VSCODE_GIT_ASKPASS_NODE'] ??
@@ -195,12 +229,18 @@ function guiEditorForHostIde(): EditorType | undefined {
  * nothing usable is available — callers should surface that rather than
  * guessing, since spawning an editor that isn't there just fails opaquely.
  */
+// 起動するエディターを、優先設定、VISUAL または EDITOR、実際にインストールされているエディターの探索の順に選ぶ。
+// 使えるものがなければ undefined を返す。
+// 存在しないエディターを推測して起動しても失敗理由が分かりにくいため、呼び出し側で利用できないことを伝える。
 export function resolveExternalEditor(
   preferredEditorType?: EditorType,
 ): ResolvedExternalEditor | undefined {
   // isEditorAvailable() rather than a raw command lookup: getEditorCommand()
   // returns its last candidate even when nothing is installed.
   // A configured-but-missing editor falls through instead of failing outright.
+  // 単純なコマンド検索ではなく isEditorAvailable() を使う。
+  // getEditorCommand() は何もインストールされていなくても最後の候補を返すため。
+  // 設定されたエディターが見つからなければ、そこで失敗せず次の候補を試す。
   if (preferredEditorType && isEditorAvailable(preferredEditorType)) {
     return fromEditorType(preferredEditorType);
   }
@@ -214,6 +254,9 @@ export function resolveExternalEditor(
   // GUI editor opens in its own window and needs no terminal handoff — and the
   // terminal handoff is the path that breaks, with vi exiting 1 the moment it
   // cannot take over the terminal.
+  // 設定がない場合は、実在するエディターを GUI 優先で探す。
+  // GUI は独立したウィンドウを使い、端末の引き渡しは不要。
+  // 引き渡しに失敗する環境では vi が端末を引き受けられず、すぐに終了コード 1 を返してしまう。
   const hostGui = guiEditorForHostIde();
   const order = hostGui ? [hostGui, ...FALLBACK_EDITORS] : FALLBACK_EDITORS;
   const probed = order.find(
@@ -264,6 +307,12 @@ export function resolveExternalEditor(
  * @param setRawMode Function to toggle raw mode (unused, kept for API compat)
  * @param preferredEditorType The user's preferred editor from config
  */
+// 指定したファイルを外部エディターで開き、閉じるまで待つ。
+// 起動前に CoreEvent.ExternalEditorOpening、終了後に CoreEvent.ExternalEditorClosed を通知し、Ink が stdin を一時停止・再開し、端末エディターに限って端末全体を引き渡せるようにする。
+// 失敗はここで一度だけ利用者に示してから再送出し、呼び出し側が正常終了時の処理を飛ばせるようにする。
+// 8か所の呼び出し元の多くは拒否を受け流し、ここでの報告に依存しているので、報告をそちらに移すと失敗が表示されない。
+// filePath は開くファイル、preferredEditorType は設定したエディター。
+// stdin と setRawMode は API の互換性のために残した未使用の引数。
 export async function openFileInEditor(
   filePath: string,
   stdin: ReadStream | null | undefined,
@@ -307,6 +356,8 @@ export async function openFileInEditor(
     } else {
       // Published before the spawn so Ctrl+X works from the first moment the
       // gate is locked — the Opening event that locks it has already fired.
+      // 入力をロックする Opening イベントはすでに発生している。
+      // ロック直後から Ctrl+X を使えるよう、プロセスの起動前にセッション情報を公開する。
       const session: ActiveGuiEditorSession = {
         filePath,
         executable,
@@ -322,12 +373,17 @@ export async function openFileInEditor(
             // shell wrappers that can write to stderr, which would land in the
             // live frame and corrupt the UI until the next full repaint.
             // stderr is piped rather than dropped so a failure is diagnosable.
+            // GUI エディターは端末を必要とせず、背後を代替画面で隠してもいないため、標準入出力をそのまま継承させない。
+            // code や cursor の起動用シェルは stderr に書くことがあり、実行中の画面に混入すると次の全面再描画まで表示が崩れる。
+            // 失敗を調査できるよう、stderr は破棄せずパイプで受け取る。
             stdio: ['ignore', 'ignore', 'pipe'],
             shell: process.platform === 'win32',
           });
 
           // Must be drained, or a chatty wrapper filling the pipe buffer would
           // block the child forever. Capped so it cannot grow without bound.
+          // 出力量の多いラッパーでパイプのバッファが満杯になり、子プロセスが止まらないよう読み続ける。
+          // 保持量には上限を設ける。
           let stderr = '';
           child.stderr?.on('data', (chunk: Buffer | string) => {
             if (stderr.length < MAX_CAPTURED_STDERR) {
@@ -346,6 +402,8 @@ export async function openFileInEditor(
               // Keep the user-facing text short; the launcher's own words go
               // to the run log, which is where the last round of this bug was
               // eventually diagnosed from.
+              // ユーザー向けの文面は短くし、起動プログラム自身のメッセージは実行ログに残す。
+              // 以前も最終的にそのログから原因を特定できた。
               const detail = stderr.trim().slice(0, MAX_CAPTURED_STDERR);
               if (detail) {
                 runLogger.warn(`${displayName} stderr: ${detail}`);
@@ -363,6 +421,9 @@ export async function openFileInEditor(
         // overlap (the gate is a boolean and never promised mutual exclusion),
         // and the first one to finish must not wipe the later one's slot —
         // that would silently kill its Ctrl+X with no error anywhere.
+        // 無条件に消去せず、セッションの同一性を比較する。
+        // 入力ロックは排他を保証しない真偽値なので、2つの GUI セッションが重なりうる。
+        // 先に終わった方が後の方の記録まで消すと、エラーを出さずに Ctrl+X が使えなくなる。
         if (activeGuiSession === session) {
           activeGuiSession = null;
         }
@@ -394,6 +455,14 @@ export async function openFileInEditor(
  * again: `/editor` may have changed the preference meanwhile, and this has to
  * reopen the same file in the same editor, not open a different one.
  */
+// 現在の GUI セッションが開いているファイルを、同じエディターで再度開く。
+// ウィンドウがほかの背後に隠れたり、誤って閉じられたりした場合に使う。
+// GUI セッションがなければ何もしない。
+// 端末エディターを使う場合やエディターが見つからなかった場合も含む。
+// ここからは ExternalEditorOpening も ExternalEditorClosed も通知しない。
+// KeypressContext の inputLockedRef はどの Closed でも解除される真偽値なので、イベントをもう1組送ると最初のエディターが開いたままロックを解除し、入力エコーの不具合が再発する。
+// セッションの終了は元の子プロセスが決めるため、ここでは完了を待たず、呼び出し元のキー処理にも失敗を漏らさない。
+// その間に /editor で設定が変わっても同じファイルを同じエディターで開く必要があるので、再探索せず開始時に決めたエディターを使う。
 export function relaunchActiveExternalEditor(): void {
   const session = activeGuiSession;
   if (!session) {
@@ -417,6 +486,7 @@ export function relaunchActiveExternalEditor(): void {
     child.on('error', (err) => {
       // Worth surfacing: unlike the original launch, the UI keeps rendering
       // during a GUI session, so the user actually sees this.
+      // 最初の起動時と違って GUI セッション中も UI の描画が続き、ユーザーに実際に見えるので通知する意味がある。
       coreEvents.emitFeedback(
         'warning',
         `Failed to reopen ${displayName}: ${err.message}`,
@@ -427,6 +497,8 @@ export function relaunchActiveExternalEditor(): void {
     child.on('close', (status) => {
       // A non-zero exit here only means this extra window was dismissed. The
       // session's own child is what reports real failures, so this is log-only.
+      // この追加ウィンドウの終了コードが 0 以外でも、単にそれが閉じられただけの場合がある。
+      // 実際の失敗は元の子プロセスが報告するので、ここはログだけに残す。
       if (typeof status === 'number' && status !== 0) {
         const detail = stderr.trim().slice(0, MAX_CAPTURED_STDERR);
         runLogger.warn(
@@ -439,6 +511,8 @@ export function relaunchActiveExternalEditor(): void {
   } catch (err) {
     // spawn can still throw synchronously (EMFILE, bad shell on Windows).
     // Never let that escape into the keypress pipeline.
+    // spawn は EMFILE や Windows の不正なシェルなどで同期的に例外を投げることもある。
+    // キー入力処理には漏らさない。
     runLogger.warn(`Failed to reopen ${displayName}: ${String(err)}`);
   }
 }

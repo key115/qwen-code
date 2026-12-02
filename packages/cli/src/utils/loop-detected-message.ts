@@ -7,10 +7,10 @@
 import { LoopType } from '@qwen-code/qwen-code-core/telemetry/types.js';
 import type { LoopStopDetail } from '@qwen-code/qwen-code-core/telemetry/types.js';
 
-/** What the CLI knows about a loop-protection stop. */
+/** What the CLI knows about a loop-protection stop. （ループ保護による停止について CLI が把握している情報。） */
 export type LoopStop = { loopType?: LoopType } & LoopStopDetail;
 
-/** Shown by the interactive UIs when the stop carries no loop type. */
+/** Shown by the interactive UIs when the stop carries no loop type. （ループ種別を伴わない停止で、対話 UI に表示する。） */
 export const LOOP_DETECTED_FALLBACK_MESSAGE =
   'A potential loop was detected. This can happen due to repetitive tool calls or other model behavior. The request has been halted.';
 
@@ -20,7 +20,7 @@ function hint(stop: LoopStop): string {
     : '';
 }
 
-/** The cause of a stop in plain words. Undefined for an unknown loop type. */
+/** The cause of a stop in plain words. Undefined for an unknown loop type. （停止理由を平易に説明する。ループ種別が不明なら undefined。） */
 export function describeLoopStop(
   stop: LoopStop | undefined,
 ): string | undefined {
@@ -36,14 +36,14 @@ export function describeLoopStop(
   }
 }
 
-/** The headless explanation of a loop stop, also reused by the TUIs. */
+/** The headless explanation of a loop stop, also reused by the TUIs. （ループ停止について非対話モードで使う説明。TUI でも再利用する。） */
 export function formatLoopDetectedMessage(stop: LoopStop | undefined): string {
   const cause = describeLoopStop(stop);
   const detail = cause ? ` (${stop?.loopType}: ${cause})` : '';
   return `Loop detection halted the run${detail}.${hint(stop ?? {})}`;
 }
 
-/** Interactive variant: keeps the generic sentence when the type is unknown. */
+/** Interactive variant: keeps the generic sentence when the type is unknown. （対話モードの表示。ループ種別が不明なら汎用の文言を使う。） */
 export function formatInteractiveLoopDetectedMessage(
   stop: LoopStop | undefined,
 ): string {

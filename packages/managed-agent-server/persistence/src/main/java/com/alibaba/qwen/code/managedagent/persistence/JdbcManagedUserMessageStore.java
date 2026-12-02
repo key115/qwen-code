@@ -126,6 +126,8 @@ public class JdbcManagedUserMessageStore
                     jdbc.update("UPDATE ma_user_message_queue SET is_paused = TRUE WHERE tenant_id = ? AND session_id = ?", tenant, session);
                 }
                 // Keep a blocked claim's identity so a late durable receipt can still settle it.
+                // 保留された処理権の識別情報を維持し、永続化された受領記録が遅れて届いても確定できるように
+                // する。
                 int changed = input == null
                         ? jdbc.update("UPDATE ma_user_message SET revision = CASE WHEN state = 'queued' THEN revision + 1 ELSE revision END, state = 'withdrawn'"
                                 + " WHERE tenant_id = ? AND session_id = ? AND message_id = ? AND revision = ? AND state IN ('queued', 'recovery_blocked')",
@@ -195,6 +197,7 @@ public class JdbcManagedUserMessageStore
             bumpQueueRevision(tenant, session);
         }
         // A lost reply must never make an already claimed message look absent.
+        // 応答の消失によって、取得済みのメッセージを存在しないものとして扱ってはならない。
         return read(tenant, session, "state = 'claimed' AND prompt_id = ?", promptId);
     }
 
@@ -225,6 +228,10 @@ public class JdbcManagedUserMessageStore
         // submitter below runs in this transaction without the tenant guard:
         // it orders this dispatch against lifecycle and other admissions of
         // the Session, and the storage fence is checked by Turn admission.
+        // Turn の受け入れと同様、最初に Session 行をロックする。以下の送信側は同じトランザクション内で
+        // テナントのガードを取らずに受け入れる。これにより、このディスパッチと Session
+        // のライフサイクル・他の受け入れの順序が決まる。ストレージのフェンスは Turn 受け入れ時に検査
+        // する。
         lock(tenant, session);
         reconcile(tenant, session);
         Snapshot snapshot = snapshot(tenant, session);
@@ -277,6 +284,7 @@ public class JdbcManagedUserMessageStore
                 retirementCursor, retirementRoundEnd);
         for (Queue queue : queues) {
             // Current reads, without waiting on a parent/child lifecycle's differently ordered locks.
+            // 最新状態を読み、ロック順の異なる親子のライフサイクルを待たない。
             var status = jdbc.query("SELECT status FROM ma_session WHERE tenant_id = ? AND session_id = ? FOR UPDATE SKIP LOCKED",
                     (row, index) -> row.getString(1), queue.tenant(), queue.session());
             if (!status.isEmpty() && !"ACTIVE".equals(status.getFirst())) {
@@ -284,11 +292,15 @@ public class JdbcManagedUserMessageStore
             }
         }
         // Advance over source rows even when none needs repair; revisit skipped rows after wrapping.
+        // 修復が必要な行がなくてもソース行の走査位置を進める。読み飛ばした行は先頭に戻った後で再確認
+        // する。
         long lastId = queues.isEmpty() ? 0 : queues.getLast().id();
         retirementCursor = queues.size() < 32 || lastId >= retirementRoundEnd ? 0 : lastId;
     }
 
     // The caller holds the non-ACTIVE Session row; do not reacquire earlier lifecycle locks here.
+    // 呼び出し元は非 ACTIVE の Session 行を保持済みである。先に取るべきライフサイクルのロックをここで
+    // 再取得しない。
     static void retireQueued(JdbcTemplate jdbc, String tenant, String session) {
         int changed = jdbc.update("UPDATE ma_user_message SET state = 'withdrawn'"
                 + " WHERE tenant_id = ? AND session_id = ? AND state = 'queued'", tenant, session);

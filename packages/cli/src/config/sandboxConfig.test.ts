@@ -21,6 +21,10 @@ vi.mock('node:child_process', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:child_process')>();
   // `default` has to carry the stub too: Node builtins are CJS, so Vite's
   // interop can resolve a named import through the default export.
+  //
+  // 日本語
+  // Node.js の組み込みは CJS で、Vite の相互運用処理が名前付きインポートを
+  // デフォルトエクスポートから解決できるので、`default` にもスタブを入れる。
   return { ...actual, default: { ...actual, spawnSync }, spawnSync };
 });
 
@@ -41,7 +45,7 @@ const { loadSandboxConfig, resetSandboxProbeCacheForTest } = await import(
   './sandboxConfig.js'
 );
 
-/** A `spawnSync` result standing in for a runtime that answers `version`. */
+/** A `spawnSync` result standing in for a runtime that answers `version`. （`version` に応答するランタイムの代わりになる `spawnSync` の結果。） */
 function healthy(): Partial<SpawnSyncReturns<string>> {
   return { status: 0, stdout: 'Version: 99.0.0\n', stderr: '' };
 }
@@ -49,6 +53,10 @@ function healthy(): Partial<SpawnSyncReturns<string>> {
 /**
  * A runtime whose CLI is installed but cannot reach its daemon — Docker
  * Desktop stopped, or the user not in the `docker` group.
+ *
+ * 日本語
+ * CLI はインストール済みだがデーモンに接続できないランタイム。Docker Desktop が停止している場合や、
+ * ユーザーが `docker` グループに属していない場合など。
  */
 function daemonDown(): Partial<SpawnSyncReturns<string>> {
   return {
@@ -65,6 +73,11 @@ function daemonDown(): Partial<SpawnSyncReturns<string>> {
  * what makes the `?? synthesized message` fallback in `probeSandboxCommand`
  * load-bearing. Without that fallback the probe would return `undefined` here
  * and the broken runtime would be declared usable.
+ *
+ * 日本語
+ * 0 以外で終了しても何も出力しないランタイム。出力を捨てるラッパーや、通知なしに権限で拒否される場合など。
+ * 空なのがこのテストの要点で、`probeSandboxCommand` の `?? synthesized message` による代替値が必要になる。
+ * これがなければ、確認処理がここで `undefined` を返し、壊れたランタイムを利用可能と判定する。
  */
 function brokenSilently(): Partial<SpawnSyncReturns<string>> {
   return { status: 1, stdout: '', stderr: '' };
@@ -73,6 +86,10 @@ function brokenSilently(): Partial<SpawnSyncReturns<string>> {
 /**
  * A wedged daemon killed at the timeout: `spawnSync` reports an `error` and a
  * null status. This is the path `SANDBOX_PROBE_TIMEOUT_MS` exists for.
+ *
+ * 日本語
+ * 応答しないデーモンをタイムアウトで強制終了した場合、`spawnSync` は `error` と null のステータスを返す。
+ * `SANDBOX_PROBE_TIMEOUT_MS` はこの経路のためにある。
  */
 function timedOut(): Partial<SpawnSyncReturns<string>> {
   return {
@@ -93,6 +110,13 @@ function timedOut(): Partial<SpawnSyncReturns<string>> {
  * silently restore the original bug with the selection assertions still green.
  * The timeout is the only bound on a wedged daemon that accepts connections and
  * never answers.
+ *
+ * 日本語
+ * コマンドごとに確認結果を振り分け、正常なランタイムと異常なランタイムを 1 つのテストで扱えるようにする。
+ * スタブはコマンド名だけでなく argv とタイムアウトも検証する。どちらも必要だが、選択結果だけからは判別できない。
+ * `version` はデーモンに接続するが、`--version` はクライアントのビルド情報を表示するだけ。
+ * 後者に変わると、選択の検証が通ったまま壊れたランタイムがすべて正常と判定され、元の不具合が再発する。
+ * 接続を受け入れて応答しないデーモンの待機時間を制限できるのは、タイムアウトだけ。
  */
 function probes(byCommand: Record<string, Partial<SpawnSyncReturns<string>>>) {
   spawnSync.mockImplementation(
@@ -134,6 +158,10 @@ describe('loadSandboxConfig sandbox command selection', () => {
     expect(config?.command).toBe('podman');
     // Pin the probe argument at the call site as well: `docker version` is what
     // reaches the daemon, and it is the reason the fallback fires at all.
+    //
+    // 日本語
+    // 呼び出し側でも確認用の引数を固定する。`docker version` が
+    // デーモンに接続するため、失敗時に次の候補への切り替えが発生する。
     expect(spawnSync).toHaveBeenCalledWith(
       'docker',
       ['version'],
@@ -146,6 +174,12 @@ describe('loadSandboxConfig sandbox command selection', () => {
     // must still report a failure so selection moves on. Drop the fallback and
     // probeSandboxCommand returns undefined here, docker is called usable, and
     // the original bug returns with every selection assertion still green.
+    //
+    // 日本語
+    // `?? synthesized message` の代替処理を検証する。出力が空でも
+    // 失敗を返し、選択が次の候補に進む必要がある。代替処理がなければ、
+    // probeSandboxCommand はここで undefined を返し、Docker は利用可能と判断される。
+    // 選択の検証がすべて成功する一方で、元の不具合が再発してしまう。
     installed('docker', 'podman');
     probes({ docker: brokenSilently(), podman: healthy() });
 
@@ -158,6 +192,11 @@ describe('loadSandboxConfig sandbox command selection', () => {
     // Selection runs more than once per startup (the sandbox hop, then again
     // inside loadCliConfig), so without the cache a wedged runtime pays the
     // timeout on every pass. Two selections must probe docker only once.
+    //
+    // 日本語
+    // ランタイムの選択は起動ごとに一度ではない。サンドボックスへ入るときと、
+    // loadCliConfig の内部で行う。キャッシュがなければ、止まったランタイムで
+    // 毎回タイムアウトを待つ。2 回選択しても Docker の確認は 1 回にする。
     installed('docker', 'podman');
     probes({ docker: healthy() });
 
@@ -192,6 +231,11 @@ describe('loadSandboxConfig sandbox command selection', () => {
     // Pins that the error reports docker (tried first), not podman (tried
     // last). Flip `firstFailure ??=` to `=` and it would name podman with the
     // suite otherwise green, sending the user to debug the wrong daemon.
+    //
+    // 日本語
+    // エラーで最後に試した Podman ではなく、最初に試した Docker を示すことを確認する。
+    // `firstFailure ??=` を `=` に変えると、ほかのテストが成功してもエラーは Podman を示し、
+    // ユーザーが別のデーモンを調べることになる。
     installed('docker', 'podman');
     probes({ docker: daemonDown(), podman: daemonDown() });
 
@@ -209,6 +253,12 @@ describe('loadSandboxConfig sandbox command selection', () => {
     // bytes, which strip to ''. That empty string must not read as "no
     // failure" — otherwise the broken runtime is selected, reintroducing the
     // presence-vs-liveness bug through the sanitizer.
+    //
+    // 日本語
+    // ランタイムは 0 以外で終了しても、出力にエスケープと制御文字しかない。
+    // 取り除いた結果の '' を、失敗なしとみなしてはいけない。
+    // そうすると壊れたランタイムを選び、
+    // 存在しても稼働していないランタイムを通す不具合が、文字の除去処理を通じて再発する。
     installed('docker', 'podman');
     probes({
       docker: { status: 1, stdout: '', stderr: '\x1b[0m\x07\n' },
@@ -223,6 +273,10 @@ describe('loadSandboxConfig sandbox command selection', () => {
   it('strips ANSI and control characters from the runtime failure', async () => {
     // The runtime's stderr is interpolated into a FatalSandboxError that
     // reaches the terminal, so its escape and control bytes must not survive.
+    //
+    // 日本語
+    // ランタイムの標準エラーは FatalSandboxError に埋め込まれ、端末に表示される。
+    // エスケープと制御文字を残してはいけない。
     process.env['QWEN_SANDBOX'] = 'docker';
     installed('docker');
     probes({
@@ -245,6 +299,11 @@ describe('loadSandboxConfig sandbox command selection', () => {
     // Pins the `result.error` branch — the wedged-daemon path the timeout
     // exists for. Delete that branch and the throw degrades from the ETIMEDOUT
     // text to "exited with null" with the suite still green.
+    //
+    // 日本語
+    // タイムアウトが必要な、デーモンが応答しない場合の `result.error` の分岐を検証する。
+    // この分岐を消すと、テストがほかは通っても ETIMEDOUT の文言が
+    // "exited with null" に変わる。
     process.env['QWEN_SANDBOX'] = 'docker';
     installed('docker');
     probes({ docker: timedOut() });
@@ -300,6 +359,10 @@ describe('loadSandboxConfig sandbox command selection', () => {
 
     // `--sandbox docker` / `tools.sandbox` reach the same code path, so the
     // error must not point at an env var the user never set.
+    //
+    // 日本語
+    // `--sandbox docker` と `tools.sandbox` は同じ処理に到達するため、
+    // 指定していない環境変数をエラーで参照するよう案内してはいけない。
     const failure = await loadSandboxConfig({}, { sandbox: 'docker' }).catch(
       (error: Error) => error,
     );

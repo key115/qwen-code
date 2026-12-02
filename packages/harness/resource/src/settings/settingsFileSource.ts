@@ -25,6 +25,7 @@ import {
 
 export interface SettingsFileChangeEvent extends FileChangeEvent {
   /** Present for a successful settings file mutation. */
+  // 設定ファイルの変更に成功した場合に設定される。
   writeId?: string;
 }
 
@@ -55,6 +56,7 @@ export function invalidateSettingsFileSources(filePath?: string): void {
 }
 
 /** Read a settings file exactly once; missing files are empty sources. */
+// 設定ファイルを一度だけ読む。存在しないファイルは空の読み込み元として扱う。
 export function readSettingsFileText(filePath: string): string | undefined {
   return fs.existsSync(filePath)
     ? fs.readFileSync(filePath, 'utf-8')
@@ -62,6 +64,7 @@ export function readSettingsFileText(filePath: string): string | undefined {
 }
 
 /** Raw file source; SettingsService and host sessions own interpretation/merging. */
+// ファイルの生の読み込み元。内容の解釈とマージは SettingsService とホストのセッションが担う。
 export class SettingsFileSource implements SettingsWriteObserver {
   readonly path: string;
   private cached?: { text: string | undefined; expiresAt: number };
@@ -110,6 +113,7 @@ export class SettingsFileSource implements SettingsWriteObserver {
 }
 
 /** Process-scoped user source; kept as a distinct type for its fixed root. */
+// プロセス単位のユーザー設定の読み込み元。ルートが固定されるため、独立した型にする。
 export class UserSettingsSource extends SettingsFileSource {}
 
 export function invalidateUserSettingsSources(filePath?: string): void {
@@ -127,6 +131,7 @@ export function invalidateUserSettingsSources(filePath?: string): void {
 }
 
 /** Process user source and project sources have separate ownership. */
+// プロセスのユーザー設定とプロジェクト設定の読み込み元は、所有者が異なる。
 export class SettingsSourceStore implements SettingsWriteObserver {
   private user?: UserSettingsSource;
   private readonly projects = new Map<
@@ -155,6 +160,7 @@ export class SettingsSourceStore implements SettingsWriteObserver {
   private disposeRequested = false;
 
   /** Let the host report a degraded watch once, using its own logger. */
+  // 監視を通常どおり使えなくなった場合は、ホスト自身のロガーで 1 度だけ知らせる。
   takeWatchUnavailableWarning(): boolean {
     if (!this.watcher?.isNoop || this.reportedNoopWatcher) return false;
     this.reportedNoopWatcher = true;
@@ -193,6 +199,7 @@ export class SettingsSourceStore implements SettingsWriteObserver {
             });
           } catch {
             // One session cannot prevent another from receiving the change.
+            // あるセッションの失敗で、別のセッションへの変更通知を妨げない。
           }
         }
       });
@@ -212,12 +219,14 @@ export class SettingsSourceStore implements SettingsWriteObserver {
   }
 
   /** Return the bound process user source without fixing a root. */
+  // 新たなルートを確定せず、すでにプロセスに関連付けられたユーザー設定の読み込み元を返す。
   peekUser(): UserSettingsSource | undefined {
     this.assertAcceptingAccess();
     return this.user;
   }
 
   /** Read-only peek: return the user source only if already bound to this path; never bind. */
+  // 関連付けを変更しない参照専用の処理。このパスにすでに結び付いている場合だけ、ユーザー設定の読み込み元を返す。
   tryGetUser(filePath: string): UserSettingsSource | undefined {
     this.assertAcceptingAccess();
     const resolved = resolve(filePath);
@@ -250,6 +259,7 @@ export class SettingsSourceStore implements SettingsWriteObserver {
   }
 
   /** Watch every target. FileWatcher anchors missing paths at an existing parent. */
+  // すべての対象を監視する。パスが存在しない場合は、FileWatcher が既存の親に監視起点を置く。
   async watchFiles(
     filePaths: readonly string[],
     listener: (event: SettingsFileChangeEvent) => void,
@@ -272,6 +282,7 @@ export class SettingsSourceStore implements SettingsWriteObserver {
   }
 
   /** Share one physical watch per settings file while sessions handle hooks. */
+  // 設定ファイルごとに物理的な監視を 1 つ共有し、フックの処理は各セッションが行う。
   async watchFile(
     filePath: string,
     listener: (event: SettingsFileChangeEvent) => void,
@@ -294,6 +305,7 @@ export class SettingsSourceStore implements SettingsWriteObserver {
       const deliver = (event: FileChangeEvent) => {
         this.invalidateFile(key);
         // Refresh the shared raw snapshot before notifying sessions.
+        // セッションに通知する前に、共有している生のスナップショットを更新する。
         const sources = this.sourcesForPath(key);
         for (const source of sources) {
           try {
@@ -309,6 +321,7 @@ export class SettingsSourceStore implements SettingsWriteObserver {
             currentText = sources[0]?.read() ?? readSettingsFileText(key);
           } catch {
             // A failed read must not hide the file event from sessions.
+            // 読み込みが失敗しても、ファイルイベントはセッションに伝える。
           }
           if (
             Date.now() <= pendingWrite.expiresAt &&
@@ -323,6 +336,7 @@ export class SettingsSourceStore implements SettingsWriteObserver {
             subscription.listener({ ...event, path: key });
           } catch {
             // One session cannot prevent another from receiving the change.
+            // あるセッションの失敗で、別のセッションへの変更通知を妨げない。
           }
         }
       };
@@ -355,6 +369,7 @@ export class SettingsSourceStore implements SettingsWriteObserver {
             currentText = readSettingsFileText(key);
           } catch {
             // Continue with the event so the session can report the read error.
+            // セッションが読み込みエラーを報告できるよう、そのままイベント処理を続ける。
           }
           const duplicateCreation = currentText === polledCreationText;
           hasPolledSnapshot = false;
@@ -371,6 +386,11 @@ export class SettingsSourceStore implements SettingsWriteObserver {
       // initial state until a physical event confirms that the file watch has
       // adopted the path. Stopping on the first polled read can lose an edit or
       // deletion while fallback-anchor promotion is still in flight.
+      // 未作成の設定ディレクトリとそのファイルを続けて作ると、
+      // FileWatcher が親から対象へ監視起点を移す処理と競合することがある。
+      // この初期状態の間だけポーリングし、物理イベントによって監視が
+      // パスを捉えたと確認できたら終了する。最初のポーリングで読めただけで
+      // 終了すると、起点の移行中に起きた編集や削除を取りこぼす。
       const configDirectory = dirname(key);
       if (!fs.existsSync(configDirectory)) {
         creationPoll = setInterval(() => {
@@ -379,6 +399,7 @@ export class SettingsSourceStore implements SettingsWriteObserver {
             currentText = readSettingsFileText(key);
           } catch {
             // Wait for the next read or a physical event to report read errors.
+            // 読み込みエラーの通知は、次の読み込みか物理イベントまで待つ。
             return;
           }
           if (currentText === polledCreationText) return;
@@ -474,6 +495,7 @@ export class SettingsSourceStore implements SettingsWriteObserver {
   }
 
   /** Defer teardown until active session subscriptions have detached. */
+  // 使用中のセッションが監視の購読を解除するまで、後片付けを延期する。
   requestDispose(): Promise<void> | undefined {
     this.disposeRequested = true;
     return this.watchers.size === 0 ? this.dispose() : undefined;

@@ -91,6 +91,13 @@ describe('normalizeDisabledToolList', () => {
       // After fold-in, both call sites share this helper so a hand-edited
       // `tools.disabled: ['  Foo  ']` produces Set(['Foo']) at boot AND
       // after every subsequent MCP restart.
+      //
+      // 日本語
+      // 共通処理に切り出す前は、このケースを起動時に config.ts で扱っていた。
+      // MCP の再起動経路（acpAgent.ts）は文字列かどうかしか確認しなかった。
+      // 共通化後は両方の呼び出し元が同じヘルパーを使い、手で編集した
+      // `tools.disabled: ['  Foo  ']` から、起動時にも
+      // 以後の MCP 再起動時にも Set(['Foo']) が得られる。
       expect(normalizeDisabledToolList(['Foo', '  Foo  ', ''])).toEqual([
         'Foo',
       ]);
@@ -101,9 +108,9 @@ describe('normalizeDisabledToolList', () => {
         normalizeDisabledToolList([
           'ShellTool',
           'WebFetch',
-          '  ShellTool', // typo: extra space
-          '', // operator pressed Enter
-          'WebFetch  ', // trailing whitespace
+          '  ShellTool', // typo: extra space（入力ミスで余分な空白が入った場合。）
+          '', // operator pressed Enter（運用者が Enter を入力した場合。）
+          'WebFetch  ', // trailing whitespace（末尾の空白。）
         ]),
       ).toEqual(['ShellTool', 'WebFetch']);
     });

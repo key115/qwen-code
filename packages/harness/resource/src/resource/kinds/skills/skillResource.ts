@@ -23,6 +23,12 @@ import type {
  * collisions between different locations are preserved as-is; shadow
  * bookkeeping and winner selection belong to the host.
  */
+// 1 つのスコープで新たに読み込んだ候補を正規化する。
+// エントリーをコピーして読み込み元を付け、リンクの循環や複数の
+// ルートから同じ場所に到達した場合でも正規パスごと
+// に 1 度だけ読み込む。同名・同じ場所への再登録は省く。
+// 場所が異なる同名の候補は残し、隠れる定義の
+// 記録と採用候補の決定はホストに任せる。
 export function normalizeSkillCandidates(
   skills: readonly SkillDefinition[],
   source: SkillSource,
@@ -49,6 +55,7 @@ export function normalizeSkillCandidates(
     }
     registered.add(identity);
     // Copy before tagging: shared contributions must not be mutated.
+    // 共有の提供項目を変更しないよう、印を付ける前にコピーする。
     discovered.push({ ...skill, source });
   }
   return discovered;
@@ -85,6 +92,7 @@ export class SkillCandidateView implements SkillResourceView {
     events?: readonly ResourceChangeEvent[],
   ): Promise<void> {
     // A failed subscriber must not let disposal outlive another subscriber.
+    // ある購読者が失敗しても、別の購読者の処理が終わる前にリソースの破棄を終えない。
     const results = await Promise.allSettled(
       [...this.listeners].map(async (listener) =>
         listener(
@@ -106,6 +114,7 @@ export interface SkillResourceOptions {
 }
 
 /** One scope's Skill snapshot and refresh notifications. Paths and watch policy belong to its owner. */
+// あるスコープのスキルのスナップショットと更新通知。パスと監視方針は所有者が管理する。
 export class SkillResource extends SkillCandidateView {
   private queue: Promise<void> = Promise.resolve();
   private readonly notifications = new Set<Promise<void>>();
@@ -117,6 +126,7 @@ export class SkillResource extends SkillCandidateView {
   }
 
   /** Raw candidates corresponding to the committed normalized snapshot. */
+  // 確定済みの正規化したスナップショットに対応する、加工前の候補。
   getCommittedContribution(): SkillProviderContribution | undefined {
     return this.committedContribution;
   }
@@ -132,6 +142,7 @@ export class SkillResource extends SkillCandidateView {
   }
 
   /** The shared source already scanned the changed directory. */
+  // 変更されたディレクトリは共有の読み込み元がすでに走査している。
   refreshFromSource(events: readonly ResourceChangeEvent[]): Promise<void> {
     return this.refresh({ events, reload: false });
   }
@@ -192,6 +203,10 @@ export function cloneSkillDefinition(skill: SkillDefinition): SkillDefinition {
     // shallow copy preserves the previous defensive-copy boundary without
     // guessing a deep structure. Nested mutation of a hook value remains
     // possible, as it was before the split.
+    // hooks の値はローダーが生成した素のデータで、
+    // 型は unknown。深い構造を仮定せず、
+    // 従来どおり浅いコピーで保護する。フック値の入れ子の部分は、
+    // 分割前と同様に変更できる。
     hooks: skill.hooks ? { ...skill.hooks } : undefined,
     paths: skill.paths ? [...skill.paths] : undefined,
     alsoDefinedAt: skill.alsoDefinedAt ? [...skill.alsoDefinedAt] : undefined,

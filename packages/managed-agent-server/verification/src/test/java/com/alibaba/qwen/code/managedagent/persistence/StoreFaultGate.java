@@ -18,6 +18,12 @@ import java.util.function.Function;
  * <p>FG13a adds the acknowledgement-loss mode: the same phase is matched from
  * the faulting store's after-commit callback, so the commit lands and only the
  * caller's receipt is lost.
+ *
+ * FG12b/FG13b（#14447、#14449）。MCP または Hook の記録の状態遷移の1段階を拒否するテスト専用
+ * 処理。ラッパーはセッションストアのコミットトランザクション内で、記録適用前に呼び出すため、
+ * 実際のストア障害と同じようにコミット全体がロールバックする。FG13a の確認応答喪失モードでは、
+ * 障害を模すストアのコミット後コールバックで同じ段階を照合する。コミットは成功し、呼び出し元の
+ * 受領記録だけが失われる。
  */
 public final class StoreFaultGate {
     public enum Phase {
@@ -48,6 +54,9 @@ public final class StoreFaultGate {
     /**
      * FG13a: land the commit first and only then report the failure, so the
      * caller sees a lost acknowledgement over a durable record.
+     *
+     * FG13a。先にコミットし、その後で失敗を報告する。これで呼び出し元には、記録は永続化されたが確認
+     * 応答を失った状態が見える。
      */
     public void armAck(Phase next, String recordId) {
         arm(next, recordId);
@@ -64,7 +73,7 @@ public final class StoreFaultGate {
         return attempts.get();
     }
 
-    /** FG13a: the fault is owed to the transaction's after-commit callback. */
+    /** FG13a: the fault is owed to the transaction's after-commit callback. （FG13a。障害の通知はトランザクションのコミット後コールバックが担当する。） */
     public boolean ackArmed() {
         return loseAck && phase != null;
     }

@@ -331,6 +331,8 @@ export class HeadlessSession {
     });
     // The resolver creates these artifacts in this invocation. Keep ownership
     // until initialization succeeds; Manager only borrows the resume data.
+    // これらは今回の呼び出しで解決処理が作った成果物。初期化が成功するまで
+    // 所有権を持ち続け、Manager には再開用データを貸すだけにする。
     if (
       this.params.cliArgs.forkSession &&
       resumedSessionData?.forkTranscriptPath &&
@@ -569,15 +571,18 @@ export class HeadlessSession {
   }
 
   /** Product metadata is added at the output boundary. */
+  // 製品のメタデータは出力する時点で加える。
   protected decorateInitMessage(
     _message: SDKSystemMessage,
     _version: string,
   ): void {}
 
   /** Product layers reject legacy SDK worker entrypoints here; the base ignores them. */
+  // 製品層ではここで旧 SDK ワーカーの入口を拒否する。基底の実装は無視する。
   protected validateCompatibility(): void {}
 
   /** Print sessions use the branded wait override, or the default bounded shutdown. */
+  // 出力専用セッションではブランド別の待機上限を使い、指定がなければ既定の時間内に終了する。
   protected backgroundWindDownPolicy(): BackgroundWindDownPolicy {
     return readPrintBackgroundWindDownPolicy();
   }
@@ -814,6 +819,8 @@ export class HeadlessSession {
     if (Array.isArray(content) && content.length > 0) {
       // Keep structured blocks for the shared input pipeline (including images).
       // Legacy string entries remain accepted as text blocks.
+      // 画像を含め、共通の入力処理に渡す構造化ブロックをそのまま保持する。
+      // 旧形式の文字列エントリーも引き続きテキストブロックとして受け付ける。
       const blocks = content.map((block) => {
         if (typeof block === 'string') return { type: 'text' as const, text: block };
         const parsed = parseSdkInputBlock(block);

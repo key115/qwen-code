@@ -9,6 +9,8 @@
 // IMPORTANT: After adding or updating settings, run `npm run schema:settings`
 // to regenerate the settings JSON schema.
 // --------------------------------------------------------------------------
+// 設定を追加・更新した後は、`npm run schema:settings` で
+// 設定の JSON スキーマを再生成すること。
 
 import type { AuthType } from './settingsEnums.js';
 import type { MCPServerConfig } from './mcpServerConfig.js';
@@ -42,6 +44,9 @@ export type SettingsValue =
  * (e.g. an enum or true/false) rather than allowing for free form input
  * (like a number or string).
  */
+// 数値や文字列を自由入力する形式ではなく、
+// 列挙値や true/false など、決められた選択肢を順に
+// 切り替える設定のデータ型。
 export const TOGGLE_TYPES: ReadonlySet<SettingsType | undefined> = new Set([
   'boolean',
   'enum',
@@ -70,36 +75,49 @@ export interface SettingCollectionDefinition {
   /**
    * Numeric lower bound. Only applies to number settings.
    */
+  // 数値設定で許可する下限。この値を含む。
   minimum?: number;
   /**
    * Exclusive numeric lower bound. Only applies to number settings.
    */
+  // 数値設定で許可する下限。この値自体は含まない。
   exclusiveMinimum?: number;
   /** Enum type options */
+  // 列挙型の選択肢。
   options?: readonly SettingEnumOption[];
   /**
    * Optional reference identifier for generators that emit a `$ref`.
    * For example, a JSON schema generator can use this to point to a shared definition.
    */
+  // `$ref` を出力する生成器向けの任意の参照識別子。
+  // 例えば JSON スキーマの生成器で、共有定義を参照するために使える。
   ref?: string;
   /**
    * Optional merge strategy for dynamically added properties.
    * Used when this collection definition is referenced via additionalProperties.
    */
+  // 動的に追加するプロパティの、任意のマージ方法。
+  // このコレクションの定義を additionalProperties から参照する場合に使う。
   mergeStrategy?: MergeStrategy;
   /** Runtime validation only: known retired fields that must fail even though
    * collection objects otherwise allow unknown keys for forward compatibility. */
+  // 実行時の検証専用。コレクションでは将来の互換性のために未知の
+  // キーを許可するが、廃止済みと分かっているフィールドは拒否する。
   forbiddenProperties?: readonly string[];
 }
 
 export enum MergeStrategy {
   // Replace the old value with the new value. This is the default.
+  // 古い値を新しい値で置き換える。既定の動作。
   REPLACE = 'replace',
   // Concatenate arrays.
+  // 配列を連結する。
   CONCAT = 'concat',
   // Merge arrays, ensuring unique values.
+  // 重複を取り除いて配列をマージする。
   UNION = 'union',
   // Shallow merge objects.
+  // オブジェクトの直下のプロパティをマージする。
   SHALLOW_MERGE = 'shallow_merge',
 }
 
@@ -114,6 +132,9 @@ export interface SettingDefinition {
    * settings scope. The settings dialog resolves this source generically
    * instead of duplicating feature-specific fallback logic.
    */
+  // 選択した設定スコープに値が保存されていない場合に実行環境が
+  // 提供する既定値。設定ダイアログはこの情報から値を
+  // 解決し、機能ごとの代替処理の重複を避ける。
   runtimeDefaultSource?: 'autoMemoryProject' | 'autoMemoryUser' | 'autoDream';
   description?: string;
   parentKey?: string;
@@ -129,37 +150,49 @@ export interface SettingDefinition {
    * configuration-file validation to these values, while another primitive
    * type can keep permissive validation and still use a selector in the UI.
    */
+  // 設定ダイアログに表示する固定の選択肢。`enum` では
+  // 設定ファイル内の値もこの範囲に制限する。他のプリミティブ型なら、
+  // ファイルの検証は緩やかに保ったまま UI で選択肢を表示できる。
   options?: readonly SettingEnumOption[];
   /**
    * Runtime-only normalization applied before matching a value against
    * `options`. This does not change the persisted setting or JSON schema.
    */
+  // `options` と照合する前に行う実行時の正規化。
+  // 保存した設定と JSON スキーマは変更しない。
   normalizeOptionValue?: (value: SettingsValue) => string | number | undefined;
   /** Optional dialog choice that removes the saved value instead of persisting an enum value. */
+  // 列挙値を保存する代わりに保存済みの値を削除する、ダイアログの任意の選択肢。
   unsetOptionLabel?: string;
   /**
    * Numeric lower bound. Only applies to number settings.
    */
+  // 数値設定で許可する下限。この値を含む。
   minimum?: number;
   /**
    * Exclusive numeric lower bound. Only applies to number settings.
    */
+  // 数値設定で許可する下限。この値自体は含まない。
   exclusiveMinimum?: number;
   /**
    * For collection types (e.g. arrays), describes the shape of each item.
    */
+  // 配列などのコレクションでは、各要素の構造を定義する。
   items?: SettingCollectionDefinition;
   /**
    * For map-like objects without explicit `properties`, describes the shape of the values.
    */
+  // `properties` を明示しないマップ形式のオブジェクトでは、値の構造を定義する。
   additionalProperties?: SettingCollectionDefinition;
   /**
    * Optional unit to display after the value (e.g. '%').
    */
+  // 値の後ろに表示する任意の単位（'%' など）。
   unit?: string;
   /**
    * Optional reference identifier for generators that emit a `$ref`.
    */
+  // `$ref` を出力する生成器向けの任意の参照識別子。
   ref?: string;
 }
 
@@ -170,10 +203,13 @@ export interface SettingsSchema {
 export type MemoryImportFormat = 'tree' | 'flat';
 export type DnsResolutionOrder = 'ipv4first' | 'verbatim';
 /** Inbound policy for cross-session peer messages. */
+// 他のセッションから届くピアメッセージの受信方針。
 export type CrossSessionInboundSetting = 'accept' | 'hold' | 'refuse';
 /** How long a dialog waits for an answer before taking its safe default. */
+// ダイアログが安全側の既定値を採用する前に、返答を待つ時間。
 export type DialogExpirySetting = '60s' | '5m' | '10m' | 'never';
 /** Which external spell checker the prompt input drives. */
+// プロンプトの入力欄で使用する外部スペルチェッカー。
 export type SpellcheckCheckerSetting =
   | 'auto'
   | 'aspell'
@@ -236,6 +272,9 @@ export interface CustomProviderSetting {
  * The structure of this object defines the structure of the `Settings` type.
  * `as const` is crucial for TypeScript to infer the most specific types possible.
  */
+// すべての設定の正式なスキーマ。
+// このオブジェクトの構造から `Settings` 型が決まる。TypeScript が
+// 可能な限り具体的な型を推論できるようにするには、`as const` が必須。
 export interface SettingsSchemaDefaults {
   DEFAULT_MAX_TURNS: number;
   DEFAULT_CHAT_MODEL_MAX_ATTEMPTS: number;
@@ -297,6 +336,7 @@ export function createSettingsSchema({
     },
 
     // Maintained for compatibility/criticality
+    // 互換性と重要性を考慮して維持する。
     mcpServers: {
       type: 'object',
       label: 'MCP Servers',
@@ -971,6 +1011,8 @@ export function createSettingsSchema({
           requiresRestart: false,
           // Structurally identical to AutoThemePair in ui/themes/theme-manager.ts;
           // spelled out here so the schema does not pull in the theme registry.
+          // ui/themes/theme-manager.ts の AutoThemePair と
+          // 同じ構造。スキーマがテーマのレジストリを読み込まずに済むよう、ここでも型を明記する。
           default: {} as { dark?: string; light?: string },
           description:
             'Themes to use for dark and light terminal backgrounds when `ui.theme` is `auto`. Defaults to `Default` and `Default Light`.',
@@ -3840,6 +3882,10 @@ export function createSettingsSchemaDefinitions(
       // every field owned by the CLI, but tolerate
       // unknown fields so metadata added by another MCP config producer does not
       // cause the entire server entry to be skipped.
+      // MCP 設定にはプロバイダー独自のメタデータが含まれる場合がある。
+      // CLI が管理するフィールドは
+      // すべて検証しつつ、他のツールが追加した未知のフィールドも許容し、
+      // サーバー設定全体を読み飛ばさないようにする。
       additionalProperties: true,
       properties: {
         command: {

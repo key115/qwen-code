@@ -3,7 +3,7 @@ package com.alibaba.qwen.code.runtimebroker;
 import java.nio.file.Path;
 import java.util.Map;
 
-/** Explicit package execution contracts; developer process groups are not production tree proofs. */
+/** Explicit package execution contracts; developer process groups are not production tree proofs. （パッケージ実行の明示的な契約。開発環境のプロセスグループは、本番のプロセスツリーの状態を証明する根拠に使えない。） */
 public final class ManagedExtensionExecutionProfile {
     public static final String LINUX_CAPABILITY_DIGEST = "sha256:6210cbb69834af346af934d3a6db53827548365c247898bbdd23c323b459cb2c";
     public static final String DEVELOPER_CAPABILITY_DIGEST = "sha256:24be30e28acb08bb97a1ddb1ce5c74f830561a41dc171903d80929d1716b62bd";

@@ -180,7 +180,9 @@ class RuntimeExtensionMetadataControlTest {
                 () -> result.toCompletableFuture().join()).getCause();
     }
 
-    /** A JDBC read deserializes a fresh record, so "unchanged" is value equality. */
+    /** A JDBC read deserializes a fresh record, so "unchanged" is value equality.
+     * JDBC は読むたびに新しい記録を復元するため、「変更なし」は値が等しいことを指す。
+     */
     private static void assertUnchanged(RuntimeBindingRecord expected, RuntimeBindingRecord actual) {
         assertTrue(actual.sameIdentity(expected));
         assertEquals(expected.getVersion(), actual.getVersion());

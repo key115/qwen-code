@@ -28,6 +28,7 @@ const ALWAYS_VISIBLE = () => true;
 /**
  * Returns true if the tool name corresponds to a shell tool.
  */
+// ツール名がシェルツールに対応する場合は true を返す。
 export function isShellTool(name: string): boolean {
   return (
     name === SHELL_COMMAND_NAME ||
@@ -160,6 +161,7 @@ export const ToolInfo: React.FC<ToolInfoProps> = ({
     emphasis === 'low' ? theme.text.secondary : theme.text.primary;
 
   // Hide description for completed Ask User tools (the result display speaks for itself)
+  // 完了した Ask User ツールは結果表示だけで内容が伝わるため、説明を隠す。
   const isCompletedAskUser = isCompletedAskUserTool(name, status);
 
   return (

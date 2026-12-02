@@ -9,6 +9,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 // The terminal output moved out of `login.ts` into this command, so the
 // command is now the only place that decides what an operator sees. Nothing
 // else in the suite reads its stderr.
+// 端末表示の処理が login.ts からこのコマンドに移り、運用者が見る内容を決めるのはここだけになった。
+// このテスト群の他の箇所は標準エラーを読まない。
 const startLogin = vi.hoisted(() => vi.fn());
 const waitForLogin = vi.hoisted(() => vi.fn());
 const loadAccount = vi.hoisted(() => vi.fn());
@@ -80,6 +82,8 @@ describe('configure-weixin terminal output', () => {
     );
     // The result message is stdout, not stderr — the split is part of the
     // output contract this test exists to hold.
+    // 結果メッセージの出力先は標準出力。
+    // このテストは標準エラーとの使い分けも検証する。
     expect(stdout.join('')).toContain('Connected to WeChat successfully!');
     expect(saveAccount).toHaveBeenCalledWith(
       expect.objectContaining({ token: 'tok' }),

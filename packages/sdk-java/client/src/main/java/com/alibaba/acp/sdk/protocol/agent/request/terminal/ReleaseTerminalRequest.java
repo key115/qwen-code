@@ -21,6 +21,7 @@ public class ReleaseTerminalRequest extends Request<ReleaseTerminalRequestParams
         private String terminalId;
 
         // Getters and setters
+        // ゲッターとセッター
         public String getSessionId() {
             return sessionId;
         }

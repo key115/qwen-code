@@ -169,6 +169,7 @@ class WorkspaceRecoveryStoreTest {
         var collector = new SessionResourceCollectionCollector(jdbc, manager, properties);
         for (int page = 0; page < 20 && collector.runOnce(); page++) {
             // collector.runOnce() in the condition does the work; the body stays empty.
+            // 条件式の collector.runOnce() が処理を行うため、ループ本体は空にする。
         }
         assertThat(jdbc.queryForObject("SELECT state FROM ma_operation WHERE operation_kind = 'SESSION_RESOURCE_GC'", String.class)).isEqualTo("SUCCEEDED");
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_session_journal_tx", Long.class)).isZero();
@@ -302,6 +303,8 @@ class WorkspaceRecoveryStoreTest {
         byte[] bytes = "{\"proof\":true}".getBytes(StandardCharsets.UTF_8);
         String digest = com.alibaba.qwen.code.managedagent.contracts.workspace.WorkspaceRecoveryProtocol.hash(bytes);
         // The shape the stream-capture collector leaves: identity kept, state COLLECTED, bytes NULL.
+        // ストリームキャプチャの回収処理が残す状態。識別情報を維持し、状態は COLLECTED、バイト列は NULL
+        // となる。
         jdbc.update("INSERT INTO ma_resource (tenant_id, workspace_id, session_id, resource_id, kind, schema_version, byte_length, sha256, storage_kind, inline_bytes, publish_command_id, state, gmt_create) VALUES ('tenant', 'private-key', ?, 'resource', 'managed-definition', 1, ?, ?, 'MYSQL_INLINE', NULL, 'command', 'COLLECTED', " + ManagedSchemaTime.SQL_NOW + ")",
                 session, bytes.length, digest);
         var capture = capture();
@@ -319,6 +322,8 @@ class WorkspaceRecoveryStoreTest {
         head(session);
         // The shape the publication collector leaves: the publication stays REFERENCED while
         // the object row is state COLLECTED with its bytes permanently freed.
+        // 公開の回収処理が残す状態。公開自体は REFERENCED に残り、オブジェクト行は COLLECTED
+        // となってバイト列を恒久的に解放する。
         String scope = com.alibaba.qwen.code.runtimebroker.schema.ManagedIdentityRefs.publicationScopeRef("tenant", "private-key", session);
         jdbc.update("INSERT INTO ma_output_capture (scope_ref, tenant_id, workspace_id, session_id,"
                 + " publication_id, execution_call_id, capture_id, binding_json, binding_digest, token_hash, state,"
@@ -398,6 +403,8 @@ class WorkspaceRecoveryStoreTest {
         String builtin = session("workspace-a");
         // A stored definition is compiled and pinned at admission (D8c-1);
         // the storage also holds a deleted Session pinned to it.
+        // 保存済みの定義は受付時にコンパイルして固定する（D8c-1）。同じストレージに、その定義に固定され
+        // た削除済みセッションもある。
         String agentId = "agent_" + "b".repeat(32);
         String definitionDigest = "c".repeat(64);
         String definitionJson = "{\"model\":{},\"instructions\":\"\","
@@ -441,6 +448,8 @@ class WorkspaceRecoveryStoreTest {
         retireSession(deleted);
         // The pinned Session carries non-empty agent instructions published
         // through the production publisher; W1 must read them back.
+        // 固定済みセッションには、本番の公開処理を通じて公開された空でないエージェントの指示がある。
+        // W1 はそれを読み戻せなければならない。
         head(pinned);
         jdbc.update("UPDATE ma_session_head SET workspace_id = 'workspace-b'"
                 + " WHERE session_id = ?", pinned);
@@ -480,6 +489,8 @@ class WorkspaceRecoveryStoreTest {
         // The recovery read of the PUBLISHED agent resources must
         // return the published bytes (resource_layout_unsupported before
         // the reader accepted the kind).
+        // PUBLISHED のエージェントリソースを復旧で読むときは、公開されたバイト列を返す必要がある。
+        // この種別を読み取り側が受け入れる前は resource_layout_unsupported になっていた。
         var capture = capture();
         for (var resource : List.of(instructions, skills)) {
             ObjectNode ref = object().put("resourceId", resource.resourceId())
@@ -503,6 +514,7 @@ class WorkspaceRecoveryStoreTest {
                 .isZero();
 
         // Capture and verify still pass on the mixed storage.
+        // 種類の混在するストレージでもキャプチャと検証は通る。
         ObjectNode asset = object().put("key", "b".repeat(64));
         asset.set("metadata", object().put("type", "entry").put("path",
                 "workspace").put("entryType", "directory").put("mode", 493));
@@ -903,6 +915,7 @@ class WorkspaceRecoveryStoreTest {
 
     // byte[] columns compare by reference in a Map; hex them so the
     // immutability assertion compares content.
+    // Map 内の byte[] 列は参照で比較される。変更されていないことを内容で検証するため16進表現にする。
     private List<Map<String, Object>> sessionRows() {
         return jdbc.queryForList("SELECT " + ManagedSchemaProjection.SESSION.columns() + " FROM ma_session ORDER BY session_id").stream()
                 .map(row -> {

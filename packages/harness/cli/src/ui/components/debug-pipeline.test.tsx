@@ -21,6 +21,7 @@ function DebugComponent({ onInfo }: { onInfo: (msg: string) => void }) {
     onInfo(`isRawModeSupported: ${isRawModeSupported}`);
 
     // Try calling setRawMode ourselves
+    // setRawMode を直接呼び出してみる。
     try {
       setRawMode(true);
       onInfo('setRawMode(true) succeeded');
@@ -29,15 +30,18 @@ function DebugComponent({ onInfo }: { onInfo: (msg: string) => void }) {
     }
 
     // Check readable listeners AFTER setRawMode
+    // setRawMode の呼び出し後に readable のリスナーを調べる。
     const readableCount = stdin?.listenerCount?.('readable') ?? 'N/A';
     onInfo(`stdin readable listeners after setRawMode: ${readableCount}`);
 
     // Also check if stdin has the right type
+    // 標準入力の型が想定どおりかも調べる。
     onInfo(`stdin constructor: ${stdin?.constructor?.name}`);
     onInfo(`stdin has setEncoding: ${typeof stdin?.setEncoding}`);
   }, []);
 
   // Subscribe to keypress
+  // キー入力の通知を購読する。
   useEffect(() => {
     const handler = (key: any) => {
       onInfo(

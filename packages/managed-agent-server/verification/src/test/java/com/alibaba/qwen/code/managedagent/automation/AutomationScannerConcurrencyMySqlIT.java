@@ -35,6 +35,11 @@ import static org.assertj.core.api.Assertions.assertThat;
  * unit suite pins the logic; only the production database's row locks and
  * isolation prove the claim guard, the fenced settle and the two-scanner
  * one-run-per-occurrence contract once rows are worked in parallel.
+ *
+ * #15418。行処理用ワーカープールの複数ノード間の不変条件を実際の InnoDB で検証する。
+ * H2 の単体テストでロジックは確認できるが、行を並列処理した際の処理権のガード、フェンス付きの
+ * 確定、2 つのスキャナーでも各発生につき 1 実行という契約は、本番データベースの行ロックと分離で
+ * 検証する必要がある。
  */
 class AutomationScannerConcurrencyMySqlIT {
     private static final long T0 = Instant.parse("2026-06-01T10:00:00Z")
@@ -228,6 +233,8 @@ class AutomationScannerConcurrencyMySqlIT {
                         throw new AssertionError(error);
                     }
                     // The snapshot still predates the mirror; only a current read can observe it.
+                    // スナップショットは反映行の作成より前のままなので、それを観測できるのは最新状態を読む場合
+                    // だけである。
                     assertThat(store.findOccurrenceView(TENANT, scheduleId, row.occurrenceKey())
                             .map(view -> view.taskState())).isEmpty();
                     if (operation == 0) {
@@ -280,7 +287,9 @@ class AutomationScannerConcurrencyMySqlIT {
         }
     }
 
-    /** The automation verb answers delivered; everything else is out of scope here. */
+    /** The automation verb answers delivered; everything else is out of scope here.
+     * 自動化の操作は delivered を返す。ここではほかの操作は対象としない。
+     */
     private static final class DeliveredConnector implements HarnessConnector {
         private final AtomicInteger fires = new AtomicInteger();
 

@@ -91,6 +91,8 @@ export const LoadingIndicator: React.FC<LoadingIndicatorProps> = ({
     // very long primaryText (e.g. a hook's long custom statusMessage) can
     // cause Ink's `truncate-end` to fail and silently wrap, pushing a phantom
     // multi-line block above the input box.
+    // 行は必ず1行に収める。
+    // はみ出しを隠して折り返しを無効にしないと、フックが長い statusMessage を返すなどして primaryText が長い場合に、Ink の truncate-end が効かず、入力欄の上に余分な行ができてしまう。
     return (
       <Box flexDirection="row" flexWrap="nowrap" overflow="hidden">
         <Box marginRight={1} flexShrink={0}>
@@ -127,7 +129,7 @@ export const LoadingIndicator: React.FC<LoadingIndicatorProps> = ({
 
   return (
     <Box paddingLeft={0} flexDirection="column">
-      {/* Main loading line */}
+      {/* Main loading line（読み込み中の主な表示行） */}
       <Box
         width="100%"
         flexDirection={isNarrow ? 'column' : 'row'}
@@ -161,7 +163,7 @@ export const LoadingIndicator: React.FC<LoadingIndicatorProps> = ({
           )}
           {!isNarrow && wittyPhraseNode}
         </Box>
-        {!isNarrow && <Box flexGrow={1}>{/* Spacer */}</Box>}
+        {!isNarrow && <Box flexGrow={1}>{/* Spacer（余白） */}</Box>}
         {!isNarrow && rightContent && <Box>{rightContent}</Box>}
       </Box>
       {isNarrow && cancelAndTimerContent && (

@@ -3,6 +3,12 @@
 //! Platform caches store weak references here. Native snapshots are owned by
 //! the token registry and resolved actions, so replacing a directory entry
 //! cannot change the native object or metadata bound to an in-flight action.
+//!
+//! プラットフォーム別の要素キャッシュが共用する、ロック付きの対象一覧。
+//!
+//! ここにはプラットフォームのキャッシュが弱参照を格納する。ネイティブのスナップショットを
+//! 所有するのはトークンレジストリと、すでに対象を解決したアクションである。そのため一覧の項目を
+//! 差し替えても、進行中のアクションに結び付いたネイティブオブジェクトやメタデータは変わらない。
 
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -13,6 +19,12 @@ use std::sync::Mutex;
 /// The `K: Clone` bound lets the wrapper build a key value on the
 /// stack and pass `&K` in for lookups without forcing callers to
 /// hand out owned keys on every read.
+///
+/// キーごとに `S` 型のスナップショットを一つ保持する、汎用のロック付き HashMap。
+///
+/// `K: Clone` の制約によって、ラッパーはスタック上に
+/// キーを作って `&K` で検索できる。呼び出し元は
+/// 読み取るたびにキーの所有権を渡す必要がない。
 pub struct ElementCacheCore<K: Eq + Hash, S> {
     inner: Mutex<HashMap<K, S>>,
 }
@@ -25,6 +37,8 @@ impl<K: Eq + Hash, S> ElementCacheCore<K, S> {
     }
 
     /// Replace the entry for `key`, dropping the previous stored value.
+    ///
+    /// `key` の項目を置き換え、保持していた値を破棄する。
     pub fn insert(&self, key: K, snapshot: S) {
         let mut inner = self.inner.lock().unwrap();
         inner.insert(key, snapshot);
@@ -32,12 +46,17 @@ impl<K: Eq + Hash, S> ElementCacheCore<K, S> {
 
     /// Run `f` against the snapshot for `key` while the lock is
     /// held. Returns `None` if there is no entry.
+    ///
+    /// ロックを保持した状態で、`key` のスナップショットに `f` を
+    /// 適用する。項目がなければ `None` を返す。
     pub fn with_snapshot<R>(&self, key: &K, f: impl FnOnce(&S) -> R) -> Option<R> {
         let inner = self.inner.lock().unwrap();
         inner.get(key).map(f)
     }
 
     /// Drop the snapshot for `key` if present.
+    ///
+    /// `key` のスナップショットがあれば破棄する。
     #[allow(dead_code)]
     pub fn remove(&self, key: &K) {
         let mut inner = self.inner.lock().unwrap();
@@ -103,6 +122,7 @@ mod tests {
         };
 
         // Before insert: None.
+        // 挿入前の値は None。
         assert_eq!(cache.with_snapshot(&key, |s| s.elements.len()), None);
 
         cache.insert(
@@ -120,6 +140,10 @@ mod tests {
         // the prior stored value — its Drop fires here in this
         // code (CFRelease/COM Release). We can't exercise FFI in a
         // unit test, but we can confirm the value was replaced.
+        // 同じキーで再挿入すると既存値が置き換わることを
+        // 確かめる。実際のコードではこの時点で古い値の Drop が
+        // 呼ばれる（CFRelease または COM Release）。単体テスト
+        // では FFI を動かせないが、値を置換したことは確認できる。
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
 

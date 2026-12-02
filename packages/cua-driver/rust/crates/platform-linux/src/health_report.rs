@@ -7,6 +7,16 @@
 //!
 //! The TCC / bundle checks emit `status: "skip"` with `message: "not
 //! applicable on Linux"`; Linux has no TCC.
+//!
+//! Linux 用の `health_report` プロバイダー。
+//!
+//! Linux 用の [`cua_driver_core::health_report::HealthCheckProvider`] を
+//! 実装する。Linux の `check_permissions` が使う検査を
+//! 再利用し、AX（XSendEvent と AT-SPI を使用）と
+//! 画面キャプチャーの両方について X11 接続を調べる。
+//!
+//! Linux に TCC はないので、TCC とバンドルの検査は
+//! `status: "skip"` と `message: "not applicable on Linux"` を返す。
 
 use async_trait::async_trait;
 use cua_driver_core::health_report::{
@@ -19,6 +29,11 @@ use cua_driver_core::health_report::{
 /// bundle entries surfaced as `skip("not applicable on Linux")`. The
 /// full set of entries always appears so cross-platform consumers see
 /// a complete check map.
+///
+/// Linux の正式な検査名。Swift の PR と同じ取り決めに従い、
+/// TCC とバンドルの項目は `skip("not applicable on Linux")`
+/// として返す。クロスプラットフォームの利用側でも
+/// 検査一覧が欠けないよう、毎回すべての項目を含める。
 pub const LINUX_CHECK_NAMES: &[&str] = &[
     NAME_BINARY_VERSION,
     NAME_PLATFORM_SUPPORTED,
@@ -61,6 +76,7 @@ impl HealthCheckProvider for LinuxHealthProvider {
 }
 
 // ── Individual checks ────────────────────────────────────────────────────────
+// ── 個別の検査 ────────────────────────────────────────────────────────
 
 pub(crate) fn check_binary_version() -> CheckEntry {
     CheckEntry::pass(
@@ -93,6 +109,9 @@ async fn check_ax_capability() -> CheckEntry {
     // Mirror the existing `check_permissions` Linux probe: X11
     // connectivity is the AX prerequisite (AT-SPI is over D-Bus, but
     // input/readback need an X server). Cheap and side-effect-free.
+    // Linux の既存の `check_permissions` と同じ検査。AX の
+    // 前提は X11 に接続できること（AT-SPI 自体は D-Bus を使うが、
+    // 入力と読み戻しに X サーバーを要する）。低コストで副作用はない。
     let x11_ok = tokio::task::spawn_blocking(probe_x11_connect)
         .await
         .unwrap_or(false);
@@ -101,6 +120,10 @@ async fn check_ax_capability() -> CheckEntry {
         // org.a11y.Bus on the session bus. Probe it so we don't claim AX works
         // when the tree would come back empty — the DBUS_SESSION_BUS_ADDRESS-
         // unset / a11y-bridge-off case the daemon now auto-recovers at startup.
+        // X11 で入力できても、AT-SPI での**検査**（get_window_state）には
+        // セッションバス上の org.a11y.Bus も必要。ツリーが空で返る状態を AX が
+        // 利用可能と報告しないよう、これも調べる。DBUS_SESSION_BUS_ADDRESS が未設定、
+        // または a11y ブリッジが無効な場合に該当し、現在のデーモンは起動時に自動で回復を試みる。
         let a11y_ok = tokio::task::spawn_blocking(probe_a11y_bus)
             .await
             .unwrap_or(false);
@@ -133,6 +156,7 @@ async fn check_ax_capability() -> CheckEntry {
     let xauth_unset = std::env::var_os("XAUTHORITY").is_none();
     let hint = if display_set && xauth_unset {
         // SSH-driven Wayland+Xwayland: DISPLAY inherited but no auth cookie (#1926).
+        // SSH から使う Wayland と Xwayland の組み合わせ。DISPLAY を継承したが認証クッキーがない場合（#1926）。
         "DISPLAY is set but XAUTHORITY is not (typical when driving a \
          Wayland+Xwayland session over SSH): the X server's per-session auth \
          cookie isn't discoverable, so X11 connects fail 'Authorization required'. \
@@ -154,6 +178,11 @@ async fn check_screen_capture_capability() -> CheckEntry {
     // we use for ax_capability, but the consumer-facing message and
     // hint differ so future drift between the two doesn't break either
     // contract.
+    // Linux の標準のキャプチャー経路である X11 GetImage、
+    // xwd、scrot はすべて X11 接続を必要とする。
+    // ax_capability と同じ方法で調べるが、利用側に
+    // 返すメッセージとヒントは個別に用意する。将来両者に
+    // 違いが生じても、それぞれの取り決めを守れる。
     let x11_ok = tokio::task::spawn_blocking(probe_x11_connect)
         .await
         .unwrap_or(false);
@@ -172,6 +201,7 @@ async fn check_screen_capture_capability() -> CheckEntry {
 }
 
 // ── Probes ───────────────────────────────────────────────────────────────────
+// ── 検査処理 ───────────────────────────────────────────────────────────────────
 
 #[cfg(target_os = "linux")]
 fn probe_x11_connect() -> bool {
@@ -186,6 +216,10 @@ fn probe_x11_connect() -> bool {
 /// Probe whether `org.a11y.Bus` is reachable on the session bus — the
 /// canonical AT-SPI prerequisite. Returns false on any error (no session bus, no a11y service,
 /// timeout, etc.) so the doctor message stays simple.
+///
+/// AT-SPI の基本的な前提である `org.a11y.Bus` にセッションバス上で到達できるかを
+/// 調べる。セッションバスや a11y サービスがない場合、タイムアウトなど、
+/// すべてのエラーを false として返し、doctor の説明を簡潔に保つ。
 #[cfg(target_os = "linux")]
 pub(crate) fn probe_a11y_bus() -> bool {
     use atspi::zbus;
@@ -209,6 +243,9 @@ pub(crate) fn probe_a11y_bus() -> bool {
             // `name_has_owner` is the cheap direct existence check — avoids
             // pulling the entire session-bus name registry just to look up one
             // entry.
+            // `name_has_owner` は低コストで直接存在を
+            // 調べる。1件を探すためだけにセッションバスの
+            // 名前の一覧をすべて取得せずに済む。
             let bus_name = match "org.a11y.Bus".try_into() {
                 Ok(n) => n,
                 Err(_) => return false,
@@ -226,6 +263,8 @@ pub(crate) fn probe_a11y_bus() -> bool {
 }
 
 /// PRETTY_NAME from /etc/os-release; callers fall back to Linux.
+///
+/// /etc/os-release の PRETTY_NAME を返す。失敗時は呼び出し元で Linux を使う。
 fn os_release_pretty_name() -> Option<String> {
     let s = std::fs::read_to_string("/etc/os-release").ok()?;
     for line in s.lines() {
@@ -247,6 +286,7 @@ fn arch_label() -> &'static str {
 }
 
 // ── Tests ────────────────────────────────────────────────────────────────────
+// ── テスト ────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

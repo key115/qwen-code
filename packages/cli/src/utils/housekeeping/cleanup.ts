@@ -19,9 +19,16 @@ const debugLogger = createDebugLogger('HOUSEKEEPING');
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
 const MS_PER_HOUR = 60 * 60 * 1000;
 // Prevent oversized hand-edited settings from producing an Invalid Date.
+//
+// 日本語
+// 手動設定の過大な値から Invalid Date が生じるのを防ぐ。
 const MIN_DATE_MS = -8_640_000_000_000_000;
 // Stays well below typical fd ulimits (256 on macOS, 1024 on Linux) even
 // for users with thousands of session dirs accumulated before this PR.
+//
+// 日本語
+// セッションディレクトリがこの PR より前から数千件たまっている場合も、
+// ファイル記述子の一般的な ulimit（macOS では 256、Linux では 1024）より十分低く抑える。
 const SWEEP_CONCURRENCY = 20;
 
 export interface CleanupResult {
@@ -36,7 +43,7 @@ export interface CleanupOptions {
 }
 
 export interface SubagentCleanupOptions extends CleanupOptions {
-  /** Project-scoped subagents root: `<projectDir>/subagents/`. */
+  /** Project-scoped subagents root: `<projectDir>/subagents/`. （プロジェクト単位のサブエージェント用ルートは `<projectDir>/subagents/`。） */
   subagentsRoot: string;
 }
 
@@ -44,6 +51,12 @@ export interface SubagentCleanupOptions extends CleanupOptions {
 // honored here — the debug root must survive the sweep, because
 // debugLogger memoizes its ensure-dir step per path and would silently
 // drop the rest of the session's debug output after an rmdir.
+//
+// 日本語
+// CleanupOptions は意図的に継承しない。ここでは removeEmptyRoot を適用しない。
+// 掃除後もデバッグ用のルートを残す必要がある。
+// debugLogger はディレクトリを作成済みかどうかをパスごとに記憶する。
+// rmdir で消すと、そのセッションの以降のデバッグ出力が通知なしに失われる。
 export interface DebugLogCleanupOptions {
   cutoffDate: Date;
   excludeSessionIds?: ReadonlySet<string>;
@@ -52,7 +65,7 @@ export interface DebugLogCleanupOptions {
 
 export interface OpenAILogCleanupOptions {
   cutoffDate: Date;
-  /** Resolved OpenAI log directory (see resolveOpenAILogDir in core). */
+  /** Resolved OpenAI log directory (see resolveOpenAILogDir in core). （解決済みの OpenAI ログディレクトリ。core の resolveOpenAILogDir を参照。） */
   logDir: string;
   signal?: AbortSignal;
 }
@@ -70,6 +83,17 @@ export interface OpenAILogCleanupResult extends CleanupResult {
 // The settings schema declares `type: 'number'` without a `minimum`, so
 // defend here: any non-positive input falls back to the same 1-hour
 // minimum-retention as the documented `0` value.
+//
+// 日本語
+// cleanupPeriodDays = 0 は最短の保存期間を指定する。現在使用中のセッションまで
+// 削除する指定ではない。下限を 1 時間にして、
+// 数分前にスナップショットを書いた使用中のセッションを必ず残す。
+//
+// 負の値を使うと、Date.now() - 負の値 が未来の期限になり、
+// 現在使用中のセッションを含むすべてのディレクトリが削除される。
+// 設定のスキーマは `type: 'number'` を宣言するが `minimum` はないため、
+// ここで防ぐ。0 以下の入力には、仕様で示す `0` と同じ
+// 1 時間の最短保存期間を適用する。
 export function getCutoffDate(cleanupPeriodDays: number): Date {
   const periodMs =
     cleanupPeriodDays > 0 ? cleanupPeriodDays * MS_PER_DAY : MS_PER_HOUR;
@@ -80,6 +104,12 @@ export function getCutoffDate(cleanupPeriodDays: number): Date {
 // mtime is older than the cutoff, skipping excluded session ids. Both
 // file-history backups and subagent transcripts use the `<root>/<sessionId>/`
 // layout, so the same age-based sweep serves both.
+//
+// 日本語
+// セッションディレクトリの共通掃除処理。`root` 直下で mtime が期限より古い
+// ディレクトリを削除し、除外対象のセッション ID は飛ばす。
+// ファイル履歴のバックアップとサブエージェントの実行記録は、どちらも `<root>/<sessionId>/`
+// の構成を使うので、経過時間に基づく同じ処理を使える。
 async function sweepOldSessionDirs(
   root: string,
   opts: CleanupOptions,
@@ -101,6 +131,9 @@ async function sweepOldSessionDirs(
     .map((e) => join(root, e.name));
 
   // Bounded concurrency: fd ulimit-safe for users with thousands of dirs.
+  //
+  // 日本語
+  // 同時処理数に上限を設け、ディレクトリが数千件ある場合もファイル記述子の ulimit を超えないようにする。
   for (let i = 0; i < sessionDirs.length; i += SWEEP_CONCURRENCY) {
     const batch = sessionDirs.slice(i, i + SWEEP_CONCURRENCY);
     await Promise.all(
@@ -121,6 +154,10 @@ async function sweepOldSessionDirs(
 
   // Sweep empty roots only for Qwen-owned global storage. Project-local roots
   // such as <projectDir>/subagents/ should remain stable for file watchers.
+  //
+  // 日本語
+  // 空のルートを削除するのは Qwen 管理のグローバルストレージだけ。
+  // <projectDir>/subagents/ などのプロジェクト内のルートは、ファイル監視のために維持する。
   if (opts.removeEmptyRoot !== false) {
     await rmdir(root).catch(() => {});
   }
@@ -139,6 +176,11 @@ export async function cleanupOldFileHistoryBackups(
 // Background subagent transcripts live per-project under
 // `<projectDir>/subagents/<sessionId>/` — same session-dir layout as
 // file-history, but the root is project-scoped (passed in by the caller).
+//
+// 日本語
+// バックグラウンドのサブエージェントの実行記録は、プロジェクトごとに
+// `<projectDir>/subagents/<sessionId>/` の下にある。セッションディレクトリの構成は
+// ファイル履歴と同じだが、ルートはプロジェクト単位で、呼び出し元が渡す。
 export async function cleanupOldSubagentTranscripts(
   opts: SubagentCleanupOptions,
 ): Promise<CleanupResult> {
@@ -151,6 +193,11 @@ export async function cleanupOldSubagentTranscripts(
 // Match only filenames emitted by OpenAILogger. Custom log directories may
 // contain unrelated `openai-*.json` files, so deletion is deliberately
 // stricter than the reader-side discovery predicate.
+//
+// 日本語
+// OpenAILogger が出力するファイル名だけを対象にする。カスタムのログディレクトリには
+// 無関係な `openai-*.json` がある可能性があるので、削除の条件は意図的に
+// 読み取り側がファイルを見つける条件より厳しくする。
 const OPENAI_LOG_FILE_PATTERN =
   /^openai-(\d{4}-\d{2}-\d{2})T\d{2}-\d{2}-\d{2}\.\d{3}Z-[a-f0-9]{8}(?:-[a-zA-Z0-9._](?:[a-zA-Z0-9._-]*[a-zA-Z0-9._])?)?\.json$/;
 
@@ -158,6 +205,12 @@ const OPENAI_LOG_FILE_PATTERN =
 // `<cwd>/logs/openai/`, or a custom `openAILoggingDir`), so this sweeps
 // files rather than session subdirs. The root dir is never removed: the
 // default location lives inside the user's project checkout.
+//
+// 日本語
+// OpenAI API のログファイルは 1 つのディレクトリに直接置く。
+// 既定は `<cwd>/logs/openai/` で、`openAILoggingDir` も指定できる。
+// 掃除対象はファイルであり、セッションのサブディレクトリは扱わない。
+// 既定の場所はユーザーのプロジェクト内にあるため、ルートディレクトリ自体は削除しない。
 export async function cleanupOldOpenAILogs(
   opts: OpenAILogCleanupOptions,
 ): Promise<OpenAILogCleanupResult> {
@@ -233,6 +286,11 @@ function isENOENT(e: unknown): boolean {
 // Session debug logs live as flat `<sessionId>.txt` files in the shared debug
 // dir. Validating the stem skips unrelated files, the `latest` symlink, and
 // the independently rotated `daemon/` subdir.
+//
+// 日本語
+// セッションのデバッグログは共有のデバッグディレクトリに `<sessionId>.txt` として直接置く。
+// 拡張子を除いた名前を検証することで、無関係なファイル、`latest` のシンボリックリンク、
+// 別にローテーションする `daemon/` サブディレクトリを除外する。
 export async function cleanupOldDebugLogs(
   opts: DebugLogCleanupOptions,
 ): Promise<CleanupResult> {

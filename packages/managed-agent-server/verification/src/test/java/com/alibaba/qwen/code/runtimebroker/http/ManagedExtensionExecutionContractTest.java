@@ -18,6 +18,10 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
  * wire status the H0c fixtures give the Harness. The Session store maps the
  * Broker state and the Harness maps this report, so both replay the same
  * Runtime.
+ *
+ * Broker の HTTP API が各実行状態をどう報告するかを、H0c のフィクスチャが Harness に与える通信
+ * 上のステータスと照合する。セッションストアが Broker の状態を変換し、Harness がこの報告を変換
+ * するため、両方が同じ Runtime を再現できる。
  */
 class ManagedExtensionExecutionContractTest {
     private static final ObjectMapper JSON = new ObjectMapper();
@@ -37,6 +41,8 @@ class ManagedExtensionExecutionContractTest {
                     || state == ToolExecutionRecord.State.ABANDONED) {
                 // The Broker answers runtime_broker_execution_unknown
                 // instead of a status; RuntimeBrokerHttpControllerTest pins it.
+                // Broker はステータス値の代わりに runtime_broker_execution_unknown を返す。この点は
+                // RuntimeBrokerHttpControllerTest で検証する。
                 assertEquals("unknown",
                         inspection.required("outcome").textValue(), id);
                 continue;
@@ -47,6 +53,7 @@ class ManagedExtensionExecutionContractTest {
             assertEquals(status.required("state").textValue(),
                     RuntimeBrokerHttpController.wireState(state), id);
             // A settled record's result carries its execution status.
+            // 確定済みの記録では、結果に実行ステータスが含まれる。
             JsonNode executionStatus = each.required("executionStatus");
             assertEquals(executionStatus.isNull() ? null
                     : executionStatus.textValue(),

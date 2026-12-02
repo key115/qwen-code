@@ -11,7 +11,10 @@ import java.util.List;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-/** Real-MySQL gate for the managed identity VARCHAR budgets and table-default collation. */
+/** Real-MySQL gate for the managed identity VARCHAR budgets and table-default collation.
+ * Managed の識別情報を保存する VARCHAR の長さ上限とテーブルの既定照合順序を、実際の MySQL
+ * で検証する。
+ */
 class ManagedSchemaIdentityColumnsMySqlIT {
     @Test
     void tenantAndSessionIdentityColumnsUseTheApprovedVarcharBudgets() throws Exception {

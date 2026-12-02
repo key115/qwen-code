@@ -15,7 +15,7 @@ import static com.alibaba.qwen.code.runtimebroker.persistence.FaultGateRig.SESSI
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-/** FG1: the rig itself, proven by a run with no fault injected. */
+/** FG1: the rig itself, proven by a run with no fault injected. （FG1。障害を加えない実行によりテストの仕組み自体を検証する。） */
 @Tag("fault-gate")
 class FaultGateControlTest {
     private FaultGateRig rig;
@@ -42,9 +42,12 @@ class FaultGateControlTest {
                 .getString("state"), rig.logs());
         // The provisioner attests the worker it started, then the service
         // attests it again before it records the binding READY.
+        // プロビジョナーが起動したワーカーの実体を確認した後、サービスも検証し直し、
+        // その後でバインディングを READY として記録する。
         assertEquals(2, proxy.count("attest"));
         broker.acquire(HARNESS, SESSION).requireOk();
         // A later use of the in-memory lease re-proves its identity.
+        // メモリ内のリースを後で使うときにも識別情報を改めて確認する。
         assertEquals(3, proxy.count("attest"));
         String execution = broker.create(HARNESS, SESSION, "key-1",
                 FaultGateRig.shell("call-1", "echo ran >> control"))
@@ -59,6 +62,7 @@ class FaultGateControlTest {
         assertEquals(List.of("ran"), rig.marker("control"));
         assertEquals(1, proxy.count("execute"));
         // A failed wait would name that execute and the worker it reached.
+        // 待機に失敗した場合は、その execute と到達したワーカーが示される。
         String diagnostics = rig.diagnostics();
         assertTrue(diagnostics.contains("execute=1"), diagnostics);
         assertTrue(diagnostics.contains("live workers: ["
@@ -66,6 +70,7 @@ class FaultGateControlTest {
 
         // The Runtime answers a lookup by the original identity with the
         // same result the Broker recorded.
+        // 元の識別情報で Runtime に照会すると、Broker が記録したのと同じ結果が返る。
         RuntimeBindingRecord binding = rig.activeBinding();
         Map<String, Object> status = new HttpRuntimeTransport()
                 .status(binding.getLease(), rig.session(),

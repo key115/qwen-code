@@ -86,6 +86,9 @@ const NUMBER_INPUT_TIMEOUT_MS = 1000;
 
 /**
  * Helper function to find the next enabled index in a given direction, supporting wrapping.
+ *
+ * 日本語
+ * 指定方向で次の有効な項目の位置を探す。端から反対側への折り返しにも対応する。
  */
 const findNextValidIndex = <T>(
   currentIndex: number,
@@ -109,6 +112,9 @@ const findNextValidIndex = <T>(
   }
 
   // If all items are disabled, return the original index
+  //
+  // 日本語
+  // 全項目が無効なら元の位置を返す。
   return currentIndex;
 };
 
@@ -173,6 +179,9 @@ function selectionListReducer<T>(
       const { index, items } = action.payload;
 
       // Only update if index actually changed and is valid
+      //
+      // 日本語
+      // 位置が実際に変化し、新しい位置が有効な場合だけ更新する。
       if (index === state.activeIndex) {
         return state;
       }
@@ -287,6 +296,9 @@ export function useSelectionList<T>({
   }, [initialIndex, items]);
 
   // Handle side effects based on state changes
+  //
+  // 日本語
+  // 状態の変化に伴う副作用を処理する。
   useEffect(() => {
     let needsClear = false;
 
@@ -330,6 +342,9 @@ export function useSelectionList<T>({
       const isNumeric = showNumbers && /^[0-9]$/.test(sequence);
 
       // Clear number input buffer on non-numeric key press
+      //
+      // 日本語
+      // 数字以外のキーが押されたら、入力途中の番号を消す。
       if (!isNumeric && numberInputTimer.current) {
         clearTimeout(numberInputTimer.current);
         numberInputRef.current = '';
@@ -359,6 +374,9 @@ export function useSelectionList<T>({
       }
 
       // Handle numeric input for quick selection
+      //
+      // 日本語
+      // 直接選択用の数字の入力を処理する。
       if (isNumeric) {
         if (numberInputTimer.current) {
           clearTimeout(numberInputTimer.current);
@@ -384,6 +402,9 @@ export function useSelectionList<T>({
           });
 
           // If the number can't be a prefix for another valid number, select immediately
+          //
+          // 日本語
+          // 入力した番号を先頭に持つ別の有効な番号がなければ、その場で選択する。
           const potentialNextNumber = Number.parseInt(newNumberInput + '0', 10);
           if (potentialNextNumber > items.length) {
             dispatch({
@@ -393,6 +414,9 @@ export function useSelectionList<T>({
             numberInputRef.current = '';
           } else {
             // Otherwise wait for more input or timeout
+            //
+            // 日本語
+            // それ以外は次の入力か時間切れを待つ。
             numberInputTimer.current = setTimeout(() => {
               dispatch({
                 type: 'SELECT_CURRENT',
@@ -403,6 +427,9 @@ export function useSelectionList<T>({
           }
         } else {
           // Number is out of bounds
+          //
+          // 日本語
+          // 番号が範囲外。
           numberInputRef.current = '';
         }
       }

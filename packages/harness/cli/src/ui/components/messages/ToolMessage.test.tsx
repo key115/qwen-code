@@ -53,6 +53,7 @@ describe('<ToolMessage />', () => {
   };
 
   // Helper to render with context
+  // コンテキストを与えて描画する補助関数。
   const renderWithContext = async (
     ui: React.ReactElement,
     streamingState: StreamingState,
@@ -96,11 +97,14 @@ describe('<ToolMessage />', () => {
       const output = lastFrame();
 
       // Verify the JSON utility correctly parses the input
+      // JSON の補助関数が入力を正しく解析することを確認する。
       expect(tryParseJSON(testJSONstring)).toBeTruthy();
       // Verify pretty-printed JSON appears in output (with proper indentation)
+      // 適切にインデントした読みやすい形式の JSON が出力されることを確認する。
       expect(output).toContain('"a": 1');
       expect(output).toContain('"b": [');
       // Should not use markdown renderer for JSON
+      // JSON に Markdown レンダラーを使わないこと。
       unmount();
     });
 
@@ -130,11 +134,14 @@ describe('<ToolMessage />', () => {
       const output = lastFrame();
 
       // Verify the JSON utility correctly parses the input
+      // JSON の補助関数が入力を正しく解析することを確認する。
       expect(tryParseJSON(testJSONstring)).toBeTruthy();
       // Verify pretty-printed JSON appears in output
+      // 読みやすく整形した JSON が出力されることを確認する。
       expect(output).toContain('"a": 1');
       expect(output).toContain('"b": [');
       // Should not use markdown renderer for JSON even when renderOutputAsMarkdown=true
+      // renderOutputAsMarkdown=true でも、JSON に Markdown レンダラーを使わないこと。
       unmount();
     });
     it('falls back to plain text for malformed JSON', async () => {
@@ -280,7 +287,7 @@ describe('<ToolMessage />', () => {
     it('shows MockRespondingSpinner for Executing status when streamingState is Responding', async () => {
       const { lastFrame, unmount } = await renderWithContext(
         <ToolMessage {...baseProps} status={CoreToolCallStatus.Executing} />,
-        StreamingState.Responding, // Simulate app still responding
+        StreamingState.Responding, // Simulate app still responding（アプリがまだ応答を生成している状態を模擬する。）
       );
       expect(lastFrame()).toMatchSnapshot();
       unmount();
@@ -300,6 +307,7 @@ describe('<ToolMessage />', () => {
       StreamingState.Idle,
     );
     // Check that the output contains the MockDiff content as part of the whole message
+    // メッセージ全体の出力内に MockDiff の内容が含まれることを確認する。
     expect(lastFrame()).toMatchSnapshot();
     unmount();
   });
@@ -315,6 +323,8 @@ describe('<ToolMessage />', () => {
     );
     await waitUntilReadyHigh();
     // Check for trailing indicator or specific color if applicable (Colors are not easily testable here)
+    // 該当する場合は末尾の印や特定の色を確認する。
+    // ここで色を検証するのは難しい。
     expect(highEmphasisFrame()).toMatchSnapshot();
     unmountHigh();
 
@@ -330,6 +340,9 @@ describe('<ToolMessage />', () => {
     // For low emphasis, the name and description might be dimmed (check for dimColor if possible)
     // This is harder to assert directly in text output without color checks.
     // We can at least ensure it doesn't have the high emphasis indicator.
+    // 強調の弱い表示では、名前と説明が薄くなることがある。
+    // 可能なら dimColor を確認する。
+    // 色を検査しないテキスト出力だけでは直接検証しにくいが、少なくとも強い強調を示す印がないことは確認できる。
     expect(lowEmphasisFrame()).toMatchSnapshot();
     unmountLow();
   });
@@ -421,6 +434,8 @@ describe('<ToolMessage />', () => {
 
       // Since kind=Kind.Agent and availableTerminalHeight is provided, it should truncate to SUBAGENT_MAX_LINES (8).
       // With overflowDirection='bottom', the top slice remains visible and lower lines are hidden.
+      // kind=Kind.Agent で availableTerminalHeight が指定されているので、SUBAGENT_MAX_LINES（8 行）に切り詰める。
+      // overflowDirection='bottom' のときは上部を表示し、下の行を隠す。
       expect(output).toMatch(/Line 1\b/);
       expect(output).toMatch(/Line 7\b/);
       expect(output).not.toMatch(/Line 8\b/);

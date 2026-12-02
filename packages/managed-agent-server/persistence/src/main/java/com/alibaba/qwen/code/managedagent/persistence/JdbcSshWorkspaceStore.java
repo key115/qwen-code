@@ -38,6 +38,10 @@ public class JdbcSshWorkspaceStore
      * D7-2: how long a registration that may have reached its node parks
      * before its node is read again. A register-storage still running on the
      * node when its caller gave up finishes well within it.
+     *
+     * D7-2。登録がノードに届いた可能性がある場合に、そのノードを読み直すまで保留する期間。
+     * 呼び出し元が断念した時点でノード上の register-storage がまだ実行中でも、この期間内には十分完了
+     * する。
      */
     static final long PARK_DELAY_MILLIS = 300_000;
 
@@ -53,6 +57,9 @@ public class JdbcSshWorkspaceStore
      * D7-2: a registration parked recovery_blocked. Only a reserved one can
      * have reached its node; its registration names the identity and the
      * marker the node would hold.
+     *
+     * D7-2。recovery_blocked で保留された登録。予約済みの登録だけがノードに届き得る。
+     * 登録記録は識別情報と、ノードが保有するはずのマーカーを示す。
      */
 
     public Operation begin(String tenant, String actor, String key,
@@ -179,7 +186,7 @@ public class JdbcSshWorkspaceStore
         });
     }
 
-    /** Turns the reserved storage into the registered Workspace. */
+    /** Turns the reserved storage into the registered Workspace. （予約済みのストレージを登録済み Workspace にする。） */
     private void publish(Intent intent) {
         var rows = jdbc.queryForList("SELECT physical_id FROM ma_storage WHERE tenant_id = ? AND storage_id = ?"
                 + " AND storage_kind = 'SSH_LOCAL' FOR UPDATE", intent.tenantId(), intent.storageId());
@@ -207,6 +214,11 @@ public class JdbcSshWorkspaceStore
      * after it: an unreserved registration never left Java, so its refusal
      * is final, while a reserved one parks recovery_blocked until its node
      * proves whether the marker landed.
+     *
+     * D7-2。再試行可能な失敗は pending に戻す。register-storage は予約後に実行するため、それ以外で
+     * ノードに届いた可能性があるのは予約済みの登録だけである。未予約なら Java の外には出ておらず、
+     * その拒否を確定する。予約済みならノードでマーカーの反映を証明できるまで recovery_blocked
+     * で保留する。
      */
     public void fail(Intent intent, String owner, String code, boolean retryable) {
         transaction.executeWithoutResult(status -> {
@@ -230,7 +242,7 @@ public class JdbcSshWorkspaceStore
         });
     }
 
-    /** D7-2: parked registrations due for their node to be read again. */
+    /** D7-2: parked registrations due for their node to be read again. （D7-2。ノードの状態を読み直す時期に達した保留中の登録。） */
     public List<StoreModels.ParkedOperation> findParked(int limit) {
         return WorkspaceOperations.rows(jdbc, "SELECT tenant_id, operation_id FROM ma_operation WHERE operation_kind ="
                         + " 'WORKSPACE_CREATE' AND state = 'RECOVERY_BLOCKED' AND available_at <= "
@@ -240,7 +252,7 @@ public class JdbcSshWorkspaceStore
                 .toList();
     }
 
-    /** A parked registration, or empty once it left the parked state. */
+    /** A parked registration, or empty once it left the parked state. （保留中の登録。すでに保留を離れていれば空。） */
     public Optional<Parked> parked(String tenant, String operationId) {
         return parkedRow(tenant, operationId, false);
     }
@@ -248,6 +260,9 @@ public class JdbcSshWorkspaceStore
     /**
      * D7-2: its node holds the marker, so the registration landed: finish it
      * as the original attempt would have, while it is still parked.
+     *
+     * D7-2。ノードがマーカーを保持していれば登録は反映済みである。まだ保留中のうちに、元の試行と同じ
+     * 形で完了させる。
      */
     public boolean completeParked(String tenant, String operationId) {
         return Boolean.TRUE.equals(transaction.execute(status -> {
@@ -264,6 +279,9 @@ public class JdbcSshWorkspaceStore
      * D7-2: the registration can no longer land. Fail it and release what it
      * reserved, the storage alias and the physical directory's owner, only
      * while both are still this registration's unfinished reservation.
+     *
+     * D7-2。この登録が反映される余地はもうない。失敗とし、予約したストレージの別名と物理ディレクトリ
+     * の所有権を解放する。どちらもなおこの登録の未完了の予約である場合に限る。
      */
     public boolean releaseParked(String tenant, String operationId, String code) {
         return Boolean.TRUE.equals(transaction.execute(status -> {
@@ -284,7 +302,7 @@ public class JdbcSshWorkspaceStore
         }));
     }
 
-    /** D7-2: nothing is proven yet; read the node again after the delay. */
+    /** D7-2: nothing is proven yet; read the node again after the delay. （D7-2。まだ何も証明できない。待機期間の後にノードを再確認する。） */
     public boolean reparkParked(String tenant, String operationId, long delayMillis) {
         return jdbc.update("UPDATE ma_operation SET available_at = " + ManagedSchemaTime.SQL_NOW + " + ?,"
                         + " attempt_count = attempt_count + 1, gmt_modified = " + ManagedSchemaTime.SQL_NOW

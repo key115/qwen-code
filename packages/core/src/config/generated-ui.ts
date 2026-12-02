@@ -32,6 +32,9 @@ export interface BundledGeneratedUiConfig {
   /**
    * The user turned the feature on rather than inheriting the default; only
    * then is an unavailable runtime reported as a warning.
+   *
+   * 日本語
+   * 既定値を継承しただけでなく、ユーザーが機能を明示的に有効化した場合に限り、ランタイムが利用できないことを警告する。
    */
   explicit?: boolean;
 }

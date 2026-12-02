@@ -10,7 +10,7 @@ interface UseInputHistoryProps {
   userMessages: readonly string[];
   onSubmit: (value: string) => void;
   isActive: boolean;
-  currentQuery: string; // Renamed from query to avoid confusion
+  currentQuery: string; // Renamed from query to avoid confusion（混同を避けるため query から改名した。）
   onChange: (value: string) => void;
 }
 
@@ -41,7 +41,7 @@ export function useInputHistory({
     (value: string) => {
       const trimmedValue = value.trim();
       if (trimmedValue) {
-        onSubmit(trimmedValue); // Parent handles clearing the query
+        onSubmit(trimmedValue); // Parent handles clearing the query（入力の消去は親が行う。）
       }
       resetHistoryNav();
     },

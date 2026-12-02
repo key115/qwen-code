@@ -31,6 +31,10 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  * Pins the fake worker that the provisioner tests start to both closed boot
  * key sets, and its boot v2 answers to the managed-context/1 fixtures, so
  * that Broker tests of boot v2 can rely on it.
+ *
+ * プロビジョナーのテストで起動する模擬ワーカーが、どちらの起動形式でも定められたキー集合に従い、
+ * 起動 v2 の応答が managed-context/1 のフィクスチャに一致することを確認する。これにより Broker
+ * の起動 v2 テストでこの模擬ワーカーを使える。
  */
 class FakeAttestationWorkerTest {
     private static final ObjectMapper JSON = new ObjectMapper();
@@ -92,6 +96,7 @@ class FakeAttestationWorkerTest {
         v1.put("workspaceCwd", "/runtime/workspace").put("version", 1);
         // Each refused document changes one thing in a document the fake
         // accepts.
+        // 拒否される文書はそれぞれ、模擬ワーカーが受け付ける文書から 1 か所だけ変更している。
         assertEquals(List.of(1, 2), List.of(readyVersion(v1),
                 readyVersion(v2)));
         List<JsonNode> refused = new ArrayList<>();
@@ -109,6 +114,7 @@ class FakeAttestationWorkerTest {
         }
         refused.add(v2.deepCopy().put("managedContext", "managed-context/2"));
         // Two keys joined by a comma must not pass for both.
+        // コンマで結合した二つのキーを、別々の二つのキーとして受け入れてはならない。
         ObjectNode joined = v1.deepCopy();
         joined.remove(List.of("tenantId", "token"));
         refused.add(joined.put("tenantId,token", "fixture-token"));
@@ -118,6 +124,7 @@ class FakeAttestationWorkerTest {
             inputs.add(JSON.writeValueAsBytes(document));
         }
         // Not JSON, and a parse error would quote the unquoted token.
+        // JSON ではなく、構文エラーにすると引用符なしのトークンがエラー文中に引用される。
         String token = "leak1";
         inputs.add(JSON.writeValueAsString(v2.deepCopy().put("token", token))
                 .replace('"' + token + '"', token)
@@ -142,7 +149,7 @@ class FakeAttestationWorkerTest {
         }
     }
 
-    /** The version of the fake's ready line for an accepted document. */
+    /** The version of the fake's ready line for an accepted document. （文書を受け入れた場合に模擬ワーカーが返す準備完了行のバージョン。） */
     private static int readyVersion(JsonNode boot) throws Exception {
         Process worker = start(JSON.writeValueAsBytes(boot));
         try {
@@ -158,6 +165,9 @@ class FakeAttestationWorkerTest {
      * The {@code --ignore-term} wedge the provisioner's escalation tests
      * rely on: SIGTERM lands but the worker keeps running, so only a
      * forcible destroy reclaims it.
+     *
+     * プロビジョナーの段階的な停止テストが使う --ignore-term の状態。SIGTERM が届いても模擬ワーカー
+     * は実行を続け、強制終了して初めて回収できる。
      */
     @Test
     @org.junit.jupiter.api.condition.DisabledOnOs(
@@ -179,6 +189,8 @@ class FakeAttestationWorkerTest {
                     "worker never became ready");
             // POSIX-only semantics: on Windows destroy() terminates
             // outright; there is no SIGTERM to swallow.
+            // POSIX 固有の挙動。Windows の destroy() は直ちに終了させるため、無視できる SIGTERM
+            // は存在しない。
             worker.toHandle().destroy();
             Thread.sleep(500);
             assertTrue(worker.isAlive(),
@@ -197,6 +209,12 @@ class FakeAttestationWorkerTest {
      * destroying earlier would kill the worker through SIGTERM's default
      * disposition and prove nothing about the handler. POSIX-only, like the
      * arm it mirrors: on Windows destroy() terminates outright.
+     *
+     * 対になる検査。--ignore-term の指定がなければ、模擬ワーカーの通常の SIGTERM ハンドラーにより
+     * destroy() で停止できる必要がある。そうでなければ段階的な停止のテストは何も証明しない。
+     * 待ち受けのコールバックが出す準備完了行は、トップレベルのハンドラーの設定後にしか届かないので、
+     * 先にその行を読む。早く停止すると SIGTERM の既定動作で終了し、ハンドラーを検証できない。
+     * 対になる分岐と同じく POSIX 限定で、Windows の destroy() は即座に終了させる。
      */
     @Test
     @org.junit.jupiter.api.condition.DisabledOnOs(

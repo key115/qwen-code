@@ -13,6 +13,8 @@ import type { ExtensionUpdateAction } from '../state/extensions.js';
  * Useful for non-interactive environments where UI operations
  * are not applicable.
  */
+// 呼んでも何も起きない関数を持つ UI コンテキストを作る。
+// UI 操作を適用できない非対話環境で使う。
 export function createNonInteractiveUI(): CommandContext['ui'] {
   return {
     addItem: (item, _timestamp) => {

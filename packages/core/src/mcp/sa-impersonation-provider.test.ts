@@ -14,6 +14,9 @@ const mockGetClient = vi.fn(() => ({
 }));
 
 // Mock the google-auth-library to use a shared mock function
+//
+// 日本語
+// google-auth-library が共通のモック関数を使うよう差し替えます。
 vi.mock('google-auth-library', async (importOriginal) => {
   const actual = await importOriginal<typeof import('google-auth-library')>();
   return {
@@ -33,6 +36,9 @@ const defaultSAConfig: MCPServerConfig = {
 describe('ServiceAccountImpersonationProvider', () => {
   beforeEach(() => {
     // Reset mocks before each test
+    //
+    // 日本語
+    // 各テストの前にモックをリセットします。
     vi.clearAllMocks();
   });
 
@@ -104,6 +110,9 @@ describe('ServiceAccountImpersonationProvider', () => {
     vi.useFakeTimers();
 
     // jwt payload with exp set to 1 hour from now
+    //
+    // 日本語
+    // exp を現在から1時間後に設定した JWT のペイロードです。
     const payload = { exp: Math.floor(Date.now() / 1000) + 3600 };
     const jwt = `header.${Buffer.from(JSON.stringify(payload)).toString('base64')}.signature`;
     mockRequest.mockResolvedValue({ data: { token: jwt } });
@@ -113,9 +122,15 @@ describe('ServiceAccountImpersonationProvider', () => {
     expect(mockRequest).toHaveBeenCalledTimes(1);
 
     // Advance time by 30 minutes
+    //
+    // 日本語
+    // 時刻を30分進めます。
     vi.advanceTimersByTime(1800 * 1000);
 
     // Seturn cached token
+    //
+    // 日本語
+    // キャッシュ済みのトークンを返します。
     const secondTokens = await provider.tokens();
     expect(secondTokens).toBe(firstTokens);
     expect(mockRequest).toHaveBeenCalledTimes(1);
@@ -128,6 +143,9 @@ describe('ServiceAccountImpersonationProvider', () => {
     vi.useFakeTimers();
 
     // Get and cache a token that expires in 1 second
+    //
+    // 日本語
+    // 1秒後に有効期限が切れるトークンを取得し、キャッシュします。
     const expiredPayload = { exp: Math.floor(Date.now() / 1000) + 1 };
     const expiredJwt = `header.${Buffer.from(JSON.stringify(expiredPayload)).toString('base64')}.signature`;
 
@@ -137,6 +155,9 @@ describe('ServiceAccountImpersonationProvider', () => {
     expect(mockRequest).toHaveBeenCalledTimes(1);
 
     // Prepare the mock for the *next* call
+    //
+    // 日本語
+    // 次の呼び出し用のモックを用意します。
     const newPayload = { exp: Math.floor(Date.now() / 1000) + 3600 };
     const newJwt = `header.${Buffer.from(JSON.stringify(newPayload)).toString('base64')}.signature`;
     mockRequest.mockResolvedValue({ data: { token: newJwt } });
@@ -146,7 +167,7 @@ describe('ServiceAccountImpersonationProvider', () => {
     const newTokens = await provider.tokens();
     expect(newTokens?.access_token).toBe(newJwt);
     expect(newTokens?.access_token).not.toBe(expiredJwt);
-    expect(mockRequest).toHaveBeenCalledTimes(2); // Confirms a new fetch
+    expect(mockRequest).toHaveBeenCalledTimes(2); // Confirms a new fetch（新たに取得が行われることを検証します。）
 
     vi.useRealTimers();
   });

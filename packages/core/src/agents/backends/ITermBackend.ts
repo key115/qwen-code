@@ -5,6 +5,11 @@
  */
 
 /**
+ *
+ * 日本語
+ * ITermBackend は it2 CLI（iTerm2 の Python API）を使う Backend の実装です。
+ * 各エージェントは iTerm2 の個別の分割ペインで実行されます。バックエンドはペインの作成、終了マーカーを使った終了検出、後始末を担当します。
+ * エージェントのコマンドをラップして、完了時に終了コードを一時ファイルに書き込みます。バックエンドはそのファイルを定期的に読み取り、終了を検出します。
  * @fileoverview ITermBackend implements Backend using the it2 CLI
  * (iTerm2 Python API).
  *
@@ -34,7 +39,7 @@ import {
 
 const debugLogger = createDebugLogger('ITERM_BACKEND');
 
-/** Polling interval for exit detection (ms) */
+/** Polling interval for exit detection (ms) （終了を検出するためのポーリング間隔（ミリ秒）です。） */
 const EXIT_POLL_INTERVAL_MS = 500;
 
 interface ITermAgentSession {
@@ -48,9 +53,9 @@ interface ITermAgentSession {
 export class ITermBackend implements Backend {
   readonly type = DISPLAY_MODE.ITERM2;
 
-  /** Directory for exit marker files */
+  /** Directory for exit marker files （終了マーカーファイルを置くディレクトリです。） */
   private exitMarkerDir: string;
-  /** Session ID of the last agent pane (split source) */
+  /** Session ID of the last agent pane (split source) （最後に作成したエージェントペインのセッション ID です。次に分割する際の分割元になります。） */
   private lastSplitSessionId: string | null = null;
 
   private sessions: Map<string, ITermAgentSession> = new Map();
@@ -59,9 +64,9 @@ export class ITermBackend implements Backend {
   private onExitCallback: AgentExitCallback | null = null;
   private exitPollTimer: NodeJS.Timeout | null = null;
   private initialized = false;
-  /** Number of agents currently being spawned asynchronously */
+  /** Number of agents currently being spawned asynchronously （現在、非同期で起動中のエージェント数です。） */
   private pendingSpawns = 0;
-  /** Queue to serialize spawn operations (prevents split race conditions) */
+  /** Queue to serialize spawn operations (prevents split race conditions) （起動操作を直列化し、ペイン分割時の競合を防ぐキューです。） */
   private spawnQueue: Promise<void> = Promise.resolve();
 
   constructor() {
@@ -77,6 +82,9 @@ export class ITermBackend implements Backend {
     await verifyITerm();
 
     // Create the exit marker directory
+    //
+    // 日本語
+    // 終了マーカー用のディレクトリを作成します。
     await fs.mkdir(this.exitMarkerDir, { recursive: true });
 
     this.initialized = true;
@@ -84,6 +92,9 @@ export class ITermBackend implements Backend {
   }
 
   // ─── Agent Lifecycle ────────────────────────────────────────
+  //
+  // 日本語
+  // ─── エージェントのライフサイクル ───
 
   async spawnAgent(config: AgentSpawnConfig): Promise<void> {
     if (!this.initialized) {
@@ -115,11 +126,17 @@ export class ITermBackend implements Backend {
 
       if (this.sessions.size === 0) {
         // First agent: split from ITERM_SESSION_ID if present, else active session
+        //
+        // 日本語
+        // 最初のエージェントは、ITERM_SESSION_ID があればそのセッション、なければアクティブなセッションから分割します。
         const leaderSessionId = process.env['ITERM_SESSION_ID'] || undefined;
         sessionId = await itermSplitPane(leaderSessionId);
         await itermRunCommand(sessionId, cmd);
       } else {
         // Subsequent agents: split from last agent session, else active session
+        //
+        // 日本語
+        // 2 つ目以降は直前のエージェントのセッションから分割し、それがなければアクティブなセッションから分割します。
         sessionId = await itermSplitPane(this.lastSplitSessionId || undefined);
         await itermRunCommand(sessionId, cmd);
       }
@@ -191,6 +208,9 @@ export class ITermBackend implements Backend {
     this.stopExitPolling();
 
     // Close all iTerm2 sessions we created
+    //
+    // 日本語
+    // このバックエンドで作成した iTerm2 セッションをすべて閉じます。
     for (const session of this.sessions.values()) {
       if (!session.sessionId) continue;
       try {
@@ -201,6 +221,9 @@ export class ITermBackend implements Backend {
     }
 
     // Clean up exit marker files
+    //
+    // 日本語
+    // 終了マーカーファイルを片付けます。
     try {
       await fs.rm(this.exitMarkerDir, {
         recursive: true,
@@ -244,6 +267,9 @@ export class ITermBackend implements Backend {
   }
 
   // ─── Active Agent & Navigation ──────────────────────────────
+  //
+  // 日本語
+  // ─── アクティブなエージェントと切り替え操作 ───
 
   switchTo(agentId: string): void {
     if (!this.sessions.has(agentId)) {
@@ -276,9 +302,15 @@ export class ITermBackend implements Backend {
   }
 
   // ─── Screen Capture ─────────────────────────────────────────
+  //
+  // 日本語
+  // ─── 画面のキャプチャー ───
 
   getActiveSnapshot(): AnsiOutput | null {
     // iTerm2 manages rendering — snapshots not supported
+    //
+    // 日本語
+    // 表示は iTerm2 が管理するため、スナップショットには対応していません。
     return null;
   }
 
@@ -294,6 +326,9 @@ export class ITermBackend implements Backend {
   }
 
   // ─── Input ──────────────────────────────────────────────────
+  //
+  // 日本語
+  // ─── 入力 ───
 
   forwardInput(data: string): boolean {
     if (!this.activeAgentId) return false;
@@ -310,17 +345,29 @@ export class ITermBackend implements Backend {
   }
 
   // ─── Resize ─────────────────────────────────────────────────
+  //
+  // 日本語
+  // ─── サイズ変更 ───
 
   resizeAll(_cols: number, _rows: number): void {
     // iTerm2 manages pane sizes automatically
+    //
+    // 日本語
+    // ペインのサイズは iTerm2 が自動的に管理します。
   }
 
   getAttachHint(): string | null {
     // iTerm2 panes are visible directly, no attach needed
+    //
+    // 日本語
+    // iTerm2 のペインはそのまま表示されるので、セッションにアタッチする操作は不要です。
     return null;
   }
 
   // ─── Private ────────────────────────────────────────────────
+  //
+  // 日本語
+  // ─── 非公開の実装 ───
 
   /**
    * Build the shell command with exit marker wrapping.
@@ -329,6 +376,10 @@ export class ITermBackend implements Backend {
    * when it completes. This allows the backend to detect agent exit via
    * file polling, since iTerm2 `write text` runs commands inside a shell
    * (the shell stays alive after the command exits).
+   *
+   * 日本語
+   * 終了マーカーを書き込む処理でラップしたシェルコマンドを組み立てます。
+   * iTerm2 の `write text` はシェルの中でコマンドを実行し、コマンドが終了してもシェルは残ります。そのため、完了時に終了コードを一時ファイルへ書き込み、バックエンドがそのファイルをポーリングしてエージェントの終了を検出できるようにします。
    */
   private buildShellCommand(
     config: AgentSpawnConfig,
@@ -352,6 +403,9 @@ export class ITermBackend implements Backend {
     ];
 
     // Build: cd <cwd> && [env K=V] command args; echo $? > <marker>
+    //
+    // 日本語
+    // 指定した cwd に移動し、必要な環境変数を設定してコマンドと引数を実行した後、その終了コードをマーカーに書き込む形に組み立てます。
     const parts = [`cd ${shellQuote(config.cwd)}`];
     if (envParts.length > 0) {
       parts.push(`env ${envParts.join(' ')} ${cmdParts.join(' ')}`);
@@ -363,6 +417,11 @@ export class ITermBackend implements Backend {
     // Write exit code to a temp file first, then atomically rename it
     // to the marker path. This prevents the polling loop from reading
     // a partially-written file.
+    //
+    // 日本語
+    // 終了コードはまず一時ファイルに書き、次に名前をアトミックに変更して
+    // マーカーのパスに移します。これにより、ポーリング処理が
+    // 書き込み途中のファイルを読むのを防ぎます。
     const tmpMarker = shellQuote(exitMarkerPath + '.tmp');
     const finalMarker = shellQuote(exitMarkerPath);
     return `${mainCmd}; echo $? > ${tmpMarker} && mv ${tmpMarker} ${finalMarker}`;
@@ -410,6 +469,9 @@ export class ITermBackend implements Backend {
         this.onExitCallback?.(agent.agentId, agent.exitCode, null);
       } catch {
         // File doesn't exist yet — command still running
+        //
+        // 日本語
+        // ファイルがまだ存在しないため、コマンドは実行中です。
       }
     }
 
@@ -419,12 +481,15 @@ export class ITermBackend implements Backend {
   }
 }
 
-/** Regex for valid POSIX environment variable names */
+/** Regex for valid POSIX environment variable names （有効な POSIX 環境変数名に一致する正規表現です。） */
 const VALID_ENV_KEY = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 /**
  * Simple shell quoting for building command strings.
  * Wraps value in single quotes, escaping any internal single quotes.
+ *
+ * 日本語
+ * コマンド文字列を組み立てるためのシェルの引用処理です。内部の一重引用符をエスケープし、値全体を一重引用符で囲みます。
  */
 function shellQuote(value: string): string {
   return `'${value.replace(/'/g, "'\\''")}'`;

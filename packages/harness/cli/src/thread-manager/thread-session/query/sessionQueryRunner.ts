@@ -179,6 +179,7 @@ export interface SessionSubmitOptions {
   /** 内部合成输入没有宿主用户消息，不发布其未落盘回执。 */
   isSynthetic?: boolean;
   /** Internal attribution for a new query woken by a background result. */
+  // バックグラウンドの結果によって起動された新しいクエリの、内部用の発生元情報。
   backgroundWakeBusinessId?: string;
   continuationId?: string;
   /** 本次提交覆盖默认模型。 */
@@ -425,6 +426,7 @@ export class SessionQueryRunner {
   private modelRequestPatches: ModelPromptPatches | undefined;
   private lastTranscriptParentUuid: string | null = null;
   /** Bumped when the active branch changes so CodeMode reloads persisted state. */
+  // 使用中のブランチが変わると値を増やし、CodeMode に永続化済みの状態を読み直させる。
   private conversationRevision = 0;
   private sessionStateStore: SessionStateStore;
   private sessionCreditsReady: Promise<void>;
@@ -443,6 +445,7 @@ export class SessionQueryRunner {
   private readonly lifecycleRunner: QueryLifecycleRunner;
   private readonly repeatedToolCallAllowedKeys = new Set<string>();
   /** One event bus and query state store for every query of this session. */
+  // このセッションの全クエリが同じイベントバスとクエリ状態ストアを使う。
   private readonly queryEventRuntime: QueryEventRuntime | undefined;
   private unsubSkillChange: (() => void) | null = null;
   private unsubPlanStateChange: (() => void) | null = null;
@@ -715,6 +718,7 @@ export class SessionQueryRunner {
       this.syncPlanFilePath();
 
       // Pass the caller's feature to the input hook as private metadata.
+      // 呼び出し側の機能を非公開のメタデータとして入力フックに渡す。
       const feature = options.extra?.['conversationFeatures'];
       const conversationFeatures =
         feature && typeof feature === 'object' && !Array.isArray(feature)
@@ -748,6 +752,7 @@ export class SessionQueryRunner {
             requestPreparationTiming,
             businessId: businessInfo.id,
             // The model loop skips UserPromptSubmit after preprocessing.
+            // 前処理を終えたモデルループでは UserPromptSubmit を省略する。
             conversationFeatures,
             sessionId: this.sessionId,
             cwd: getCwd(),
@@ -1237,6 +1242,7 @@ export class SessionQueryRunner {
 
     this.invalidateCacheSafeSnapshot();
     // Select reads session defaults; only per-request overrides are forwarded.
+    // 選択時にはセッションの既定値を読み取り、要求ごとの上書きだけを渡す。
     const generator = query({
       querySelection:
         model !== undefined ||
@@ -1700,6 +1706,7 @@ export class SessionQueryRunner {
   }
 
   /** Read the active branch across compact boundaries through the writer snapshot. */
+  // 書き込み側のスナップショットを使い、圧縮の境界をまたいで現在のブランチを読み取る。
   private async resolveHistoricalSession(
     writer: NonNullable<SessionQueryRunnerConfig['transcriptWriter']>,
     leafUuid?: string,

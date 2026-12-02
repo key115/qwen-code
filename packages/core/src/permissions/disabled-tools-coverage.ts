@@ -20,6 +20,11 @@ import { resolveToolName, toolMatchesRuleToolName } from './rule-parser.js';
  * The check runs at the end of a discovery pass — MCP tools and the runtime
  * surface are settled by then, the same boundary and for the same reason
  * `tools.eager` is checked (#12435).
+ *
+ * 日本語
+ * 検出後に `settings.tools.disabled` の各項目が実在するツールを指すか確認します（#15752）。
+ * この設定は登録時に名前が完全一致したツールを除外します。たとえば `run_shel_command` と入力を誤ると、運用者は無効にしたつもりでも、実際のツールは登録され、呼び出せるままです。起動時に名前が受け入れられ、`/tools` には存在する項目だけが並び、手掛かりになり得るデバッグログも通常は無効なので、どこにも問題が表示されません。
+ * MCP ツールと実行時に利用できるツールが確定する、検出処理の最後に確認します。`tools.eager` と同じ境界で、理由も同じです（#12435）。
  */
 
 /**
@@ -27,6 +32,9 @@ import { resolveToolName, toolMatchesRuleToolName } from './rule-parser.js';
  * (`/mcp reconnect`, a hot-reload reconcile, a second startup pass) does not
  * repeat a warning the operator has already seen. A `WeakMap` keeps it off the
  * global scope and lets it die with the session.
+ *
+ * 日本語
+ * セッションごとに警告を1度だけ出すための記録です。`Config` をキーにし、`/mcp reconnect`、設定の再読み込みによる反映、起動時の再検出でも、表示済みの警告は繰り返しません。`WeakMap` にしてグローバルな状態を持たず、セッション終了とともに破棄できるようにします。
  */
 const warnedEntriesByConfig = new WeakMap<Config, Set<string>>();
 
@@ -35,6 +43,9 @@ const warnedEntriesByConfig = new WeakMap<Config, Set<string>>();
  * discovery boundary, so there is no reliable candidate set to check these
  * entries against. Reporting them would be a guaranteed false positive; the
  * same suppression `tools.eager` applies.
+ *
+ * 日本語
+ * 自動生成される cua-driver のツール群は、MCP の検出が完了する時点ではツールレジストリに含まれません。これらの設定項目を照合できる確実な候補がなく、警告すれば誤検出になるため、`tools.eager` と同様に警告を抑えます。
  */
 const COMPUTER_USE_PREFIX = 'computer_use__';
 
@@ -48,6 +59,10 @@ const MCP_PREFIX = 'mcp__';
  * server is not configured at all is a definite mistake; anything on a
  * configured server stays quiet, because a typo there is indistinguishable
  * from a name that was removed from the server's tool list.
+ *
+ * 日本語
+ * 項目が運用者の設定した MCP サーバーのツール名かを判定します。
+ * 無効化された MCP ツールは登録時に拒否されるため、レジストリから存在を確認できません。サーバー自体が設定されていない場合に限り、確実な誤りと判断できます。設定済みサーバーの項目は、入力間違いとサーバーの一覧から消えたツールを区別できないため、警告しません。
  */
 function namesConfiguredMcpServer(config: Config, entry: string): boolean {
   if (!entry.startsWith(MCP_PREFIX)) {
@@ -65,6 +80,9 @@ function namesConfiguredMcpServer(config: Config, entry: string): boolean {
  * Report every `tools.disabled` entry that names no tool the build knows
  * about, once per entry per session. Never throws: a diagnostic must not be
  * able to fail discovery.
+ *
+ * 日本語
+ * このビルドで既知のツール名に該当しない `tools.disabled` の項目を、セッションごと、項目ごとに1度報告します。診断処理が検出を失敗させないよう、例外は送出しません。
  */
 export function warnOnUnmatchedDisabledToolEntries(config: Config): void {
   try {
@@ -74,6 +92,10 @@ export function warnOnUnmatchedDisabledToolEntries(config: Config): void {
     }
     // A disabled tool never reaches the registry, so the canonical name
     // catalog is the only source that still knows the built-ins exist.
+    //
+    // 日本語
+    // 無効化したツールはレジストリに入らないため、組み込みツールの
+    // 存在を確認できるのは正規名の一覧だけです。
     const knownNames = new Set<string>(Object.values(ToolNames));
 
     let warned = warnedEntriesByConfig.get(config);
@@ -91,6 +113,10 @@ export function warnOnUnmatchedDisabledToolEntries(config: Config): void {
       }
       // `Bash`, `Read`, `Write` and the rest of the alias set are legitimate
       // entries the registry accepts, so they resolve before the comparison.
+      //
+      // 日本語
+      // `Bash`、`Read`、`Write` などの別名もレジストリが受け入れる
+      // 有効な項目なので、比較前に正規名へ解決します。
       if (knownNames.has(resolveToolName(entry))) {
         continue;
       }
@@ -111,5 +137,8 @@ export function warnOnUnmatchedDisabledToolEntries(config: Config): void {
     }
   } catch {
     // A diagnostic must never be able to fail discovery.
+    //
+    // 日本語
+    // 診断処理が検出を失敗させることはありません。
   }
 }

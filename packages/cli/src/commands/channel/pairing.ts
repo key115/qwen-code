@@ -5,6 +5,8 @@ import { writeStderrLine, writeStdoutLine } from '../../utils/stdioHelpers.js';
 // Pairing state is scoped by the channel's workspace (#7017), so the CLI has
 // to address the same scope the channel worker uses. Default to the current
 // directory — running the command from the workspace selects its store.
+// ペアリング状態はチャネルのワークスペースごとに分かれているので（#7017）、CLI もワーカーと同じ範囲を参照する。
+// 既定は現在のディレクトリで、対象のワークスペースから実行すればそのストアを選べる。
 const cwdOption = {
   type: 'string',
   describe:
@@ -77,7 +79,7 @@ export const pairingApproveCommand: CommandModule<
         `No pending request found for code "${argv.code.toUpperCase()}" in this workspace. It may have expired, or the channel may run in a different workspace (pass --cwd <dir>).`,
       );
       process.exit(1);
-      return; // process.exit is mocked in tests; never fall through
+      return; // process.exit is mocked in tests; never fall through（テストでは process.exit を差し替えるため、呼び出した後も後続処理へは進まないようにする。）
     }
 
     const approved =

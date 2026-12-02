@@ -54,18 +54,22 @@ describe('AuthDialog custom provider flow', () => {
 
     try {
       // Main → Custom Provider (last item).
+      // メイン画面から末尾の「Custom Provider」に進む。
       for (let i = 0; i < 5; i++) await press(view, '\u001b[B');
       await press(view, '\r');
       // Protocol → OpenAI-compatible, then Chat Completions.
+      // プロトコルの選択で「OpenAI-compatible」、続いて「Chat Completions」に進む。
       await press(view, '\r');
       await press(view, '\r');
       // Base URL input.
+      // ベース URL の入力。
       for (const char of 'https://example.test/v1') {
         await press(view, char);
       }
       await press(view, '\r');
       expect(view.lastFrame()).toContain('Step 4/7 · API Key');
       // API key input.
+      // API キーの入力。
       for (const char of 'key-1') await press(view, char);
       await press(view, '\r');
       expect(view.lastFrame()).toContain('Step 5/7 · Model IDs');
@@ -104,6 +108,7 @@ describe('AuthDialog custom provider flow', () => {
       await press(view, '\r');
       expect(view.lastFrame()).toContain('Step 2/7 · API');
       // Wire API → Responses.
+      // Wire API で「Responses」に進む。
       await press(view, '\u001b[B');
       await press(view, '\r');
       expect(view.lastFrame()).toContain('Step 3/7 · Base URL');
@@ -115,6 +120,7 @@ describe('AuthDialog custom provider flow', () => {
       await press(view, '\r');
       expect(view.lastFrame()).toContain('Step 6/7 · Advanced');
       // Advanced config → review.
+      // 詳細設定から確認画面に進む。
       await press(view, '\r');
       expect(view.lastFrame()).toContain('Step 7/7 · Review');
       await press(view, '\r');
@@ -220,19 +226,23 @@ describe('AuthDialog custom provider flow', () => {
 
     try {
       // Main → Other Providers.
+      // メイン画面から「Other Providers」に進む。
       for (let i = 0; i < 4; i++) await press(view, '\u001b[B');
       await press(view, '\r');
       // Provider list → DeepSeek API Key (first item).
+      // プロバイダー一覧から先頭の「DeepSeek API Key」に進む。
       await press(view, '\r');
       for (const char of 'key-1') await press(view, char);
       await press(view, '\r');
       expect(view.lastFrame()).toContain('Model IDs');
       // `/` focuses the search box; typing filters the list.
+      // / を押すと検索欄にフォーカスが移り、入力に応じて一覧が絞り込まれる。
       await press(view, '/');
       for (const char of 'flash') await press(view, char);
       expect(view.lastFrame()).toContain('deepseek-flash');
       expect(view.lastFrame()).not.toContain('deepseek-v4-pro');
       // Enter returns to the list, Enter activates the first match.
+      // 一度目の Enter で一覧に戻り、二度目の Enter で最初の一致項目を選ぶ。
       await press(view, '\r');
       await press(view, '\r');
       expect(onDone).toHaveBeenCalledWith({
@@ -316,6 +326,7 @@ describe('AuthDialog custom provider flow', () => {
 
     try {
       // Main → Third-party Providers → MiniMax API Key.
+      // メイン画面から「Third-party Providers」を経て「MiniMax API Key」に進む。
       for (let i = 0; i < 4; i++) await press(view, '\u001b[B');
       await press(view, '\r');
       for (let i = 0; i < 2; i++) await press(view, '\u001b[B');
@@ -324,6 +335,7 @@ describe('AuthDialog custom provider flow', () => {
       expect(view.lastFrame()).toContain(`${figures.pointer} ${label}`);
 
       // Accept the highlighted endpoint without moving the cursor.
+      // カーソルを動かさず、現在選択中のエンドポイントを確定する。
       await press(view, '\r');
       expect(view.lastFrame()).toContain('Step 2/3 · API Key');
       expect(view.lastFrame()).toContain(`Paste the API key for ${label}.`);
@@ -331,6 +343,7 @@ describe('AuthDialog custom provider flow', () => {
       expect(view.lastFrame()).toContain(`${figures.pointer} ${label}`);
 
       // A new choice also survives returning from the key step.
+      // キー入力の手順から戻っても、新しく選んだ値が残る。
       const otherLabel = label === 'China' ? 'International' : 'China';
       await press(view, label === 'China' ? '\u001b[A' : '\u001b[B');
       await press(view, '\r');
@@ -401,9 +414,11 @@ describe('AuthDialog custom provider flow', () => {
 
     try {
       // Main → Custom Provider.
+      // メイン画面から「Custom Provider」に進む。
       for (let i = 0; i < 5; i++) await press(view, '\u001b[B');
       await press(view, '\r');
       // Protocol → Gemini-compatible.
+      // プロトコルの選択で「Gemini-compatible」に進む。
       await press(view, '\u001b[B');
       await press(view, '\u001b[B');
       await press(view, '\r');
@@ -412,6 +427,7 @@ describe('AuthDialog custom provider flow', () => {
         'https://generativelanguage.googleapis.com',
       );
       // Submitting an empty field adopts the default endpoint.
+      // フィールドが空のまま送信すると、既定のエンドポイントが使われる。
       await press(view, '\r');
       expect(view.lastFrame()).toContain('API Key');
       expect(view.lastFrame()).toContain('sk-...');
@@ -454,12 +470,14 @@ describe('AuthDialog custom provider flow', () => {
       await press(view, '\r');
       expect(view.lastFrame()).toContain('Advanced Config');
       // Thinking → modality → context window.
+      // 思考の設定、モダリティー、コンテキストウィンドウの順に進む。
       await press(view, '\u001b[B');
       await press(view, '\u001b[B');
       expect(view.lastFrame()).toContain('› Context window');
       for (const char of '200000') await press(view, char);
       expect(view.lastFrame()).toContain('200000');
       // Up leaves the inline input and returns to the modality row.
+      // 上矢印でインライン入力欄からモダリティーの行に戻る。
       await press(view, '\u001b[A');
       const modalityLine = view
         .lastFrame()
@@ -467,6 +485,7 @@ describe('AuthDialog custom provider flow', () => {
         .find((line) => line.includes('Enable modality'));
       expect(modalityLine).toContain('›');
       // Back down to the input and continue to review.
+      // 再び下に移動して入力欄に戻り、確認画面まで進む。
       await press(view, '\u001b[B');
       await press(view, '\u001b[B');
       await press(view, '\r');
@@ -516,17 +535,21 @@ describe('AuthDialog custom provider flow', () => {
 
     try {
       // Main menu → QwenCloud.
+      // メインメニューから QwenCloud に移る。
       await press(view, '\u001b[B');
       await press(view, '\u001b[B');
       await press(view, '\r');
       // Access method → first preset.
+      // アクセス方法で最初のプリセットに進む。
       await press(view, '\r');
       // Region → first endpoint.
+      // リージョンで最初のエンドポイントに進む。
       await press(view, '\r');
       for (const char of 'sk-sp-test') await press(view, char);
       await press(view, '\r');
       expect(view.lastFrame()).toContain('Model IDs');
       // The generation model is listed but disabled, so the cursor skips it.
+      // 生成モデルは一覧に含まれるが無効なので、カーソルはその項目を飛ばす。
       const generationLine = view
         .lastFrame()
         .split('\n')
@@ -534,6 +557,7 @@ describe('AuthDialog custom provider flow', () => {
       expect(generationLine).toContain('○ wan2.7-image');
       expect(generationLine).not.toContain('❯');
       // Highlight the second model and submit.
+      // 2 番目のモデルを選択状態にして送信する。
       await press(view, '\u001b[B');
       await press(view, '\r');
       expect(onDone).toHaveBeenCalledWith({

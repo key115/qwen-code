@@ -17,6 +17,11 @@ import java.util.Base64;
  * binding key the token is broker-provisioned as an HMAC over the Session
  * scope and self-minted tokens are rejected; without one the legacy
  * first-writer-wins registration keeps serving loopback deployments.
+ *
+ * 日本語
+ * Managed Session が受け付ける書き手トークンを判定する。紐付けキーを設定している場合、
+ * Broker が Session スコープに対する HMAC としてトークンを発行し、書き手自身が発行したトークンは
+ * 拒否する。キー未設定の場合は、従来の最初の書き手を採用する登録方式をループバック構成で引き続き使える。
  */
 public class WriterCredentialPolicy {
     private static final String TOKEN_PREFIX = "qwt1_";
@@ -34,6 +39,9 @@ public class WriterCredentialPolicy {
         byte[] key = StringUtils.isBlank(bindingKey)
                 ? null : bindingKey.getBytes(StandardCharsets.UTF_8);
         // A weak key can be brute-forced from one observed token.
+        //
+        // 日本語
+        // 弱いキーでは、トークンが 1 件知られただけでキーを総当たりで推定されうる。
         if (key != null && key.length < MIN_BINDING_KEY_BYTES) {
             throw new IllegalStateException(
                     "qwen.managed-agent.session-store.binding-key must"
@@ -51,7 +59,7 @@ public class WriterCredentialPolicy {
         return bindingKey != null;
     }
 
-    /** The credential the broker hands to a Session's harness. */
+    /** The credential the broker hands to a Session's harness. （Broker が Session の Harness に渡す資格情報。） */
     public String issue(String tenantId, String workspaceId,
             String sessionId) {
         if (!isBound()) {
@@ -73,7 +81,7 @@ public class WriterCredentialPolicy {
                 .encodeToString(placementMac(tenantId, workspaceId, sessionId, claims));
     }
 
-    /** Rejects a presented token that is not the Session's credential. */
+    /** Rejects a presented token that is not the Session's credential. （提示されたトークンが Session の資格情報と一致しない場合は拒否する。） */
     public void require(String tenantId, String workspaceId, String sessionId,
             String writerToken) {
         if (isPlacementToken(writerToken)) {

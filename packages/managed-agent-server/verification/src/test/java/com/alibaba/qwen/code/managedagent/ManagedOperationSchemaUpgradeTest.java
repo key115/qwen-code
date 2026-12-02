@@ -14,7 +14,9 @@ import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-/** Optional operation variant fields are present in the fresh baseline. */
+/** Optional operation variant fields are present in the fresh baseline.
+ * 新たに作成したベースラインに、操作の種別に応じたオプショナルフィールドが存在する。
+ */
 class ManagedOperationSchemaUpgradeTest {
     @Test
     void readsAbsentAndPopulatedLifecycleVariantFieldsWithoutASecondSchema() {

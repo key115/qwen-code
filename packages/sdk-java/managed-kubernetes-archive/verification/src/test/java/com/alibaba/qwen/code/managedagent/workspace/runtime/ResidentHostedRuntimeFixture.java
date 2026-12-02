@@ -39,7 +39,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.atomic.AtomicInteger;
 
-/** Test placement only: boot 2 and an ordinary directory; never a CSI Pod or mount. */
+/** Test placement only: boot 2 and an ordinary directory; never a CSI Pod or mount. （テスト用の配置だけを扱う。boot 2 と通常のディレクトリを使い、CSI Pod や CSI マウントは使わない。） */
 public final class ResidentHostedRuntimeFixture implements RuntimeProvisioner {
     private final ManagedAgentProperties.RuntimeBroker.ResidentWorkspace mapping;
     private final ResidentWorkspaces residents;
@@ -124,6 +124,7 @@ public final class ResidentHostedRuntimeFixture implements RuntimeProvisioner {
             }
             definition.setInstanceSupplier(() -> {
                 // Complete the real canonical migrations before registering fixture data.
+                // テスト用データを登録する前に、正式なマイグレーションを実際に最後まで実行する。
                 factory.getBean(FlywayMigrationInitializer.class);
                 var properties = factory.getBean(ManagedAgentProperties.class);
                 var jdbc = factory.getBean(JdbcTemplate.class);

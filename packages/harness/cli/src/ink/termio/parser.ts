@@ -20,6 +20,9 @@
  * - Semantic output: produces structured actions, not string tokens
  * - Style tracking: maintains current text style state
  */
+// ANSI エスケープシーケンスを逐次受け取り、その意味に対応する構造化した操作を返すパーサー。
+// トークナイザーで境界を検出してから各シーケンスを解釈する。
+// 入力を部分ごとに処理でき、文字列トークンにとどまらず操作を返し、現在の文字スタイルも追跡する。
 
 import { getGraphemeSegmenter } from '../stubs/intl.js';
 import { C0 } from './ansi.js';
@@ -35,6 +38,7 @@ import { defaultStyle } from './types.js';
 // =============================================================================
 // Grapheme Utilities
 // =============================================================================
+// 書記素を扱う補助関数。
 
 function isEmoji(codePoint: number): boolean {
   return (
@@ -87,6 +91,7 @@ function* segmentGraphemes(str: string): Generator<Grapheme> {
 // =============================================================================
 // Sequence Parsing
 // =============================================================================
+// シーケンスの解析。
 
 function parseCSIParams(paramStr: string): number[] {
   if (paramStr === '') return [];
@@ -94,6 +99,7 @@ function parseCSIParams(paramStr: string): number[] {
 }
 
 /** Parse a raw CSI sequence (e.g., "\x1b[31m") into an action */
+// 生の CSI シーケンスを解析して、対応する操作を返す。
 function parseCSI(rawSequence: string): Action | null {
   const inner = rawSequence.slice(2);
   if (inner.length === 0) return null;
@@ -121,11 +127,13 @@ function parseCSI(rawSequence: string): Action | null {
   const p1 = params[1] ?? 1;
 
   // SGR (Select Graphic Rendition)
+  // SGR による文字の表示属性の選択。
   if (finalByte === CSI.SGR && privateMode === '') {
     return { type: 'sgr', params: paramStr };
   }
 
   // Cursor movement
+  // カーソルの移動
   if (finalByte === CSI.CUU) {
     return {
       type: 'cursor',
@@ -167,6 +175,7 @@ function parseCSI(rawSequence: string): Action | null {
   }
 
   // Erase
+  // 消去操作。
   if (finalByte === CSI.ED) {
     const region = ERASE_DISPLAY[params[0] ?? 0] ?? 'toEnd';
     return { type: 'erase', action: { type: 'display', region } };
@@ -180,6 +189,7 @@ function parseCSI(rawSequence: string): Action | null {
   }
 
   // Scroll
+  // スクロール
   if (finalByte === CSI.SU) {
     return { type: 'scroll', action: { type: 'up', count: p0 } };
   }
@@ -194,6 +204,7 @@ function parseCSI(rawSequence: string): Action | null {
   }
 
   // Cursor save/restore
+  // カーソル位置の保存と復元。
   if (finalByte === CSI.SCOSC) {
     return { type: 'cursor', action: { type: 'save' } };
   }
@@ -202,12 +213,14 @@ function parseCSI(rawSequence: string): Action | null {
   }
 
   // Cursor style
+  // カーソルスタイル
   if (finalByte === CSI.DECSCUSR && intermediate === ' ') {
     const styleInfo = CURSOR_STYLES[p0] ?? CURSOR_STYLES[0]!;
     return { type: 'cursor', action: { type: 'style', ...styleInfo } };
   }
 
   // Private modes
+  // プライベートモード
   if (privateMode === '?' && (finalByte === CSI.SM || finalByte === CSI.RM)) {
     const enabled = finalByte === CSI.SM;
 
@@ -252,6 +265,7 @@ function parseCSI(rawSequence: string): Action | null {
 /**
  * Identify the type of escape sequence from its raw form.
  */
+// 生のシーケンスからエスケープシーケンスの種類を識別する。
 function identifySequence(
   seq: string,
 ): 'csi' | 'osc' | 'esc' | 'ss3' | 'unknown' {
@@ -268,6 +282,7 @@ function identifySequence(
 // =============================================================================
 // Main Parser
 // =============================================================================
+// パーサー本体。
 
 /**
  * Parser class - maintains state for streaming/incremental parsing
@@ -279,6 +294,7 @@ function identifySequence(
  * const actions2 = parser.feed('31mred')  // state maintained internally
  * ```
  */
+// 使い方
 export class Parser {
   private tokenizer: Tokenizer = createTokenizer();
 
@@ -294,6 +310,7 @@ export class Parser {
   }
 
   /** Feed input and get resulting actions */
+  // 入力を渡し、解析結果の操作を受け取る。
   feed(input: string): Action[] {
     const tokens = this.tokenizer.feed(input);
     const actions: Action[] = [];
@@ -318,6 +335,7 @@ export class Parser {
 
   private processText(text: string): Action[] {
     // Handle BEL characters embedded in text
+    // テキスト内に含まれる BEL 文字を処理する。
     const actions: Action[] = [];
     let current = '';
 
@@ -362,8 +380,10 @@ export class Parser {
 
       case 'osc': {
         // Extract OSC content (between ESC ] and terminator)
+        // 導入子の ESC ] と終端の間にある OSC の内容を取り出す。
         let content = seq.slice(2);
         // Remove terminator (BEL or ESC \)
+        // BEL または ESC とバックスラッシュからなる終端を取り除く。
         if (content.endsWith('\x07')) {
           content = content.slice(0, -1);
         } else if (content.endsWith('\x1b\\')) {
@@ -395,6 +415,8 @@ export class Parser {
       case 'ss3':
         // SS3 sequences are typically cursor keys in application mode
         // For output parsing, treat as unknown
+        // SS3 シーケンスは通常アプリケーションモードのカーソルキーを表す。
+        // 出力を解析するときは未知のシーケンスとして扱う。
         return [{ type: 'unknown', sequence: seq }];
 
       default:

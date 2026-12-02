@@ -79,6 +79,10 @@ describe('SessionService - title sidecar fallback', () => {
   it('keeps the first-prompt label after the transcript lost its head', async () => {
     // No `user` record in the head: the shape left behind when a missing
     // transcript is recreated mid-session.
+    //
+    // 日本語
+    // 先頭に user レコードがありません。
+    // セッション途中で消えていた会話記録を作り直した後に残る形です。
     writeHeadlessTranscript([
       record('system', { subtype: 'ui_telemetry' }),
       record('tool_result'),
@@ -176,6 +180,10 @@ describe('SessionService - title sidecar fallback', () => {
     });
     // The archived list must read the name from the archived sidecar, not a
     // hard-coded 'active' state.
+    //
+    // 日本語
+    // アーカイブ一覧はアーカイブ側の補助ファイルから名前を読まなければなりません。
+    // 固定の 'active' 状態を使ってはいけません。
     const archivedList = await service.listSessions({
       archiveState: 'archived',
     });
@@ -225,6 +233,10 @@ describe('SessionService - title sidecar fallback', () => {
     );
     // The kept side has no sidecar, so the dropped one is renamed into a
     // directory that cannot accept it: only the reconcile step fails.
+    //
+    // 日本語
+    // 保持する側に補助ファイルがないので、破棄する側のファイルを移動しようとします。
+    // 移動先のディレクトリが受け付けないため、その調整段階だけが失敗します。
     chmodSync(archiveDir, 0o555);
     try {
       const result = await service.archiveSessions([SESSION_ID], {
@@ -314,6 +326,10 @@ describe('SessionService - title sidecar fallback', () => {
     await recorder.flush();
     // The writer's own transcript exists at the path the reader uses; losing
     // its head must leave the label the writer persisted.
+    //
+    // 日本語
+    // ライター自身の会話記録は、リーダーが使うパスに存在します。
+    // 先頭を読み取れなくなっても、ライターが保存したラベルは残る必要があります。
     writeHeadlessTranscript([record('system', { subtype: 'ui_telemetry' })]);
 
     const listed = await service.listSessions();

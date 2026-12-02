@@ -25,6 +25,10 @@ import static org.mockito.Mockito.when;
  * The upgrade's only authentication is the single-use ticket: the interceptor
  * must consume it once, re-check that it names this URL's Session and
  * terminal, and re-read the binding it names, refusing every other shape.
+ *
+ * アップグレードの認証手段は使い切りチケットだけである。インターセプターはチケットを一度だけ消費
+ * し、この URL の Session と端末を示すことを再確認し、指定されたバインディングを読み直す。
+ * 他の形式はすべて拒否する。
  */
 class TerminalRelayHandshakeInterceptorTest {
     private final WorkspaceTerminalRelayService relay = mock(WorkspaceTerminalRelayService.class);

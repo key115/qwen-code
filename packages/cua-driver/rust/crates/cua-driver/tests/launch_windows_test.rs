@@ -1,4 +1,6 @@
 //! Windows launch behavior against the repo-local Electron harness.
+//!
+//! リポジトリにある Electron ハーネスで Windows 上の起動動作を検証する。
 
 #![cfg(target_os = "windows")]
 

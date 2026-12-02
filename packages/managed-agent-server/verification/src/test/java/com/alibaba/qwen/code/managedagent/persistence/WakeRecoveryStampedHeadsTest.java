@@ -27,6 +27,11 @@ import static org.assertj.core.api.Assertions.assertThat;
  * pending input is a far-future loop wakeup carries its due time in
  * {@code wake_retry_at}, so the backstop neither claims nor replays it before
  * then, and at its due time selects it stamped, which skips the replay.
+ *
+ * 封印時の起床の印の回帰テスト（docs/design/2026-11-19-managed-control-plane-wake-seal-stamp.md
+ * §1、§7）。休止中の先頭レコードで、最も早い未処理入力が遠い将来のループ起床なら、期限を
+ * wake_retry_at に保存する。予備の復旧処理は期限まで取得も再生もせず、期限に達すると印付きで選択
+ * するため再生を省ける。
  */
 class WakeRecoveryStampedHeadsTest {
     private static final ObjectMapper JSON = new ObjectMapper();
@@ -81,6 +86,7 @@ class WakeRecoveryStampedHeadsTest {
         var transactions = new TransactionTemplate(new DataSourceTransactionManager(jdbc.getDataSource()));
         transactions.executeWithoutResult(ignored -> {
             // Longer than the 32-transaction proof budget of one call.
+            // 1回の呼び出しで証明できる32トランザクションの上限より長くする。
             farFutureJournal(40);
             for (int index = 1; index < 128; index++) {
                 copySession("far-" + index, "\"source\":\"loop\"");
@@ -100,7 +106,9 @@ class WakeRecoveryStampedHeadsTest {
         assertThat(reads.revisions).isEmpty();
     }
 
-    /** What a clean suspension's seal writes for a head whose earliest input is due at {@code dueAt}. */
+    /** What a clean suspension's seal writes for a head whose earliest input is due at {@code dueAt}.
+     * 最も早い入力の期限が dueAt である先頭行に、正常な休止時の封印が書き込む内容。
+     */
     private void stamp(String session, long dueAt) {
         jdbc.update("UPDATE ma_session_head SET wake_seal_revision = journal_revision,"
                 + " wake_head_revision = journal_revision, is_wake_pending = TRUE, wake_retry_at = ?"
@@ -113,7 +121,9 @@ class WakeRecoveryStampedHeadsTest {
         return store;
     }
 
-    /** A loop wakeup due at NOT_BEFORE, then filler transactions up to {@code length}. */
+    /** A loop wakeup due at NOT_BEFORE, then filler transactions up to {@code length}.
+     * NOT_BEFORE に予定したループ起床の後、length に達するまで埋め草のトランザクションを置く。
+     */
     private void farFutureJournal(int length) {
         ObjectNode wakeup = event("input.accepted", "wakeup", "loop");
         ((ObjectNode) wakeup.get("payload")).put("notBefore", NOT_BEFORE);
@@ -123,7 +133,9 @@ class WakeRecoveryStampedHeadsTest {
         }
     }
 
-    /** Copies the head and journal of 'session', with its wake input's source replaced. */
+    /** Copies the head and journal of 'session', with its wake input's source replaced.
+     * session の先頭行とジャーナルをコピーし、起床入力の出所を置き換える。
+     */
     private void copySession(String session, String source) {
         jdbc.update("INSERT INTO ma_session (tenant_id, session_id, agent_id, status, gmt_create, gmt_modified)"
                 + " VALUES ('tenant', ?, 'qwen-code', 'ACTIVE', 1, 1)", session);

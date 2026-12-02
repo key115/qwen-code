@@ -55,6 +55,9 @@ import {
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------
+//
+// 日本語
+// 定数です。
 
 const debugLogger = createDebugLogger('SPECULATION');
 
@@ -86,12 +89,18 @@ function observeSpeculationProducer(params: {
     });
   } catch {
     // Diagnostics must not affect speculative execution.
+    //
+    // 日本語
+    // 診断処理は先行実行の挙動に影響してはいけません。
   }
 }
 
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
+//
+// 日本語
+// 型の定義です。
 
 export interface BoundaryInfo {
   type: string;
@@ -134,10 +143,17 @@ export const IDLE_SPECULATION: Readonly<SpeculationState> = Object.freeze({
 // ---------------------------------------------------------------------------
 // Start speculation
 // ---------------------------------------------------------------------------
+//
+// 日本語
+// 先行実行を開始します。
 
 /**
  * Start speculative execution of a suggestion.
  * Called when the suggestion is first shown to the user (before acceptance).
+ *
+ * 日本語
+ * 候補の先行実行を開始します。
+ * 候補をユーザーに初めて表示した時点で、採用に先立って呼び出されます。
  */
 export async function startSpeculation(
   config: Config,
@@ -158,6 +174,9 @@ export async function startSpeculation(
   const abortController = new AbortController();
 
   // If parent was already aborted, return aborted state without starting loop
+  //
+  // 日本語
+  // 親がすでに中断されていれば、ループを始めずに中断状態を返します。
   if (parentSignal?.aborted) {
     return {
       id: Math.random().toString(36).slice(2, 10),
@@ -172,6 +191,9 @@ export async function startSpeculation(
   }
 
   // Link to parent signal with cleanup to prevent memory leak (#20)
+  //
+  // 日本語
+  // メモリーリークを防ぐ後片付け処理付きで、親のシグナルに連動させます（#20）。
   let parentAbortHandler: (() => void) | undefined;
   if (parentSignal) {
     parentAbortHandler = () => abortController.abort();
@@ -193,6 +215,9 @@ export async function startSpeculation(
   };
 
   // Run the speculative loop in the background
+  //
+  // 日本語
+  // 先行実行のループをバックグラウンドで走らせます。
   logAgentLoopEntry(config, 'speculation');
   runSpeculativeLoop(config, state, cacheSafe, options?.model)
     .then(async (result) => {
@@ -209,6 +234,9 @@ export async function startSpeculation(
         } else {
           state.status = 'completed';
           // Generate pipelined suggestion for the next step
+          //
+          // 日本語
+          // 次のステップの候補を先回りして生成します。
           if (!abortController.signal.aborted) {
             try {
               const next = await generatePipelinedSuggestion(
@@ -223,6 +251,9 @@ export async function startSpeculation(
               }
             } catch {
               // Non-blocking — pipelined suggestion is optional
+              //
+              // 日本語
+              // 次の候補は任意なので、完了を待ちません。
             }
           }
         }
@@ -230,6 +261,9 @@ export async function startSpeculation(
     })
     .catch(async () => {
       // Cleanup overlay on error (#16)
+      //
+      // 日本語
+      // エラー時はオーバーレイを後片付けします（#16）。
       if (state.status === 'running') {
         state.status = 'aborted';
       }
@@ -237,6 +271,9 @@ export async function startSpeculation(
     })
     .finally(() => {
       // Clean up parent signal listener (#20)
+      //
+      // 日本語
+      // 親シグナルのリスナーを解除します（#20）。
       if (parentSignal && parentAbortHandler) {
         parentSignal.removeEventListener('abort', parentAbortHandler);
       }
@@ -248,6 +285,9 @@ export async function startSpeculation(
 // ---------------------------------------------------------------------------
 // Speculative execution loop
 // ---------------------------------------------------------------------------
+//
+// 日本語
+// 先行実行のループです。
 
 interface LoopResult {
   messages: Content[];
@@ -260,6 +300,11 @@ interface LoopResult {
  * round runs on the shared loop's `Turn`-backed model round (chunks parsed in
  * `turn.ts`); off, it keeps the original raw-chunk parsing. Thought parts are
  * dropped either way. The tool step itself is unchanged.
+ *
+ * 日本語
+ * 先行実行ループでモデルのラウンドを1回実行し、次のツール処理用に表示テキストと関数呼び出しの parts を返します。
+ * unifiedAgentLoop が有効なら共有ループの Turn を使うモデルラウンドを実行し、turn.ts でチャンクを解析します。無効なら従来どおり生のチャンクを解析します。
+ * どちらでも思考の parts は除外します。ツール処理には変更がありません。
  */
 async function runSpeculationModelRound(
   config: Config,
@@ -282,6 +327,9 @@ async function runSpeculationModelRound(
       const chunkParts = response.candidates?.[0]?.content?.parts ?? [];
       for (const part of chunkParts) {
         // Skip thought/reasoning parts — only capture visible text + function calls
+        //
+        // 日本語
+        // 思考や推論の parts は飛ばし、表示するテキストと関数呼び出しだけを取り出します。
         if (part.text && !(part as Record<string, unknown>)['thought']) {
           modelParts.push({ text: part.text });
         }
@@ -304,6 +352,12 @@ async function runSpeculationModelRound(
     // and cleans the overlay, as the raw-chunk path does; without this the
     // Turn would surface the failure as an Error event and the round would
     // resolve empty, reporting `completed` (agent-core.ts uses the same option).
+    //
+    // 日本語
+    // リクエストが失敗したときは Promise を拒否する必要があります。
+    // 生のチャンクを扱う経路と同じように、startSpeculation の catch が aborted を設定してオーバーレイを後片付けします。
+    // 拒否しないと Turn は Error イベントで失敗を伝えるため、
+    // ラウンドは空で解決し completed を報告します。agent-core.ts も同じオプションを使います。
     turnModelRound(chat, model, { throwErrors: true }),
     {
       parts,
@@ -321,6 +375,12 @@ async function runSpeculationModelRound(
           // output. A continuation retry appends to what was already delivered,
           // so its text is kept; the parts are rebuilt from events here, so the
           // round's own call bookkeeping does not enter the tool step.
+          //
+          // 日本語
+          // 最初からやり直す場合やモデルを切り替える場合は、打ち切った試行の出力を破棄します。
+          // 続きから再試行する場合は配信済みの内容に追記するので、そのテキストを保持します。
+          // ここでイベントから parts を組み直すため、
+          // モデルラウンド自身が記録した呼び出し一覧はツール処理に渡しません。
           modelParts.length = 0;
           return;
         }
@@ -330,6 +390,10 @@ async function runSpeculationModelRound(
           const fc = event.functionCall;
           // Guard the raw name: the Turn fills a missing one with
           // 'undefined_tool_name', which the raw-chunk path would have dropped.
+          //
+          // 日本語
+          // 生の名前を確認します。名前がなければ Turn は
+          // 'undefined_tool_name' を補いますが、生のチャンクを扱う経路では除外される名前です。
           if (!fc?.name) return;
           const id = fc.id ?? event.value.callId;
           modelParts.push({
@@ -360,6 +424,9 @@ async function runSpeculativeLoop(
     const messages: Content[] = [];
 
     // Add the suggestion as the initial user message
+    //
+    // 日本語
+    // 候補を最初のユーザーメッセージとして追加します。
     const userMsg: Content = {
       role: 'user',
       parts: [{ text: state.suggestion }],
@@ -371,6 +438,9 @@ async function runSpeculativeLoop(
       if (messages.length >= MAX_SPECULATION_MESSAGES) break;
 
       // Send user message for this turn
+      //
+      // 日本語
+      // このターンのユーザーメッセージを送ります。
       const lastUserMsg = messages[messages.length - 1];
       const modelParts = await runSpeculationModelRound(
         config,
@@ -387,6 +457,9 @@ async function runSpeculativeLoop(
       messages.push(modelMsg);
 
       // Extract function calls from model response
+      //
+      // 日本語
+      // モデルの応答から関数呼び出しを取り出します。
       const functionCalls = modelParts.filter(
         (p): p is Part & { functionCall: NonNullable<Part['functionCall']> } =>
           p.functionCall !== undefined,
@@ -394,10 +467,16 @@ async function runSpeculativeLoop(
 
       if (functionCalls.length === 0) {
         // No tool calls — speculation complete (text-only response)
+        //
+        // 日本語
+        // ツール呼び出しがなければ先行実行を完了します。応答はテキストだけです。
         break;
       }
 
       // Process each function call through the tool gate
+      //
+      // 日本語
+      // 関数呼び出しごとに、ツール実行可否の判定を通します。
       let functionResponses: Part[] = [];
       const responseEntries: ToolResponseBudgetEntry[] = [];
       let hitBoundary = false;
@@ -410,6 +489,10 @@ async function runSpeculativeLoop(
         const toolRegistry = config.getToolRegistry();
         // Permission-deferred calls must use the normal scheduler approval
         // path; speculation deliberately bypasses that path.
+        //
+        // 日本語
+        // 承認を保留した呼び出しには、通常のスケジューラーで承認を受ける必要があります。
+        // 先行実行ではその承認処理を行いません。
         if (toolRegistry.isPermissionDeferred?.(name)) {
           hitBoundary = true;
           break;
@@ -450,6 +533,9 @@ async function runSpeculativeLoop(
             await rewritePathArgs(args, state.overlayFs!);
           } catch {
             // Path rewrite failed (e.g., absolute path outside cwd) — treat as boundary
+            //
+            // 日本語
+            // cwd 外の絶対パスなどでパスを書き換えられなければ、そこで先行実行を打ち切ります。
             hitBoundary = true;
             break;
           }
@@ -457,6 +543,10 @@ async function runSpeculativeLoop(
 
         // Execute the tool directly (bypassing CoreToolScheduler)
         // SECURITY: Only reaches here for read-only tools or writes gated by approvalMode
+        //
+        // 日本語
+        // CoreToolScheduler を経由せず、ツールを直接実行します。
+        // SECURITY として、この経路に到達するのは読み取り専用ツールと、approvalMode が許可する書き込みだけです。
         try {
           const tool = await toolRegistry.ensureTool(name);
           if (!tool) {
@@ -518,11 +608,17 @@ async function runSpeculativeLoop(
             resultArtifacts = result.artifacts;
           } catch {
             // Optional result metadata must not affect execution.
+            //
+            // 日本語
+            // 任意の結果メタデータは実行に影響しないことを確認します。
           }
           try {
             resultPersistedOutputFiles = result.persistedOutputFiles;
           } catch {
             // Optional result metadata must not affect execution.
+            //
+            // 日本語
+            // 任意の結果メタデータは実行に影響しないことを確認します。
           }
 
           observeProducer({
@@ -611,10 +707,19 @@ async function runSpeculativeLoop(
       if (hitBoundary) {
         // Keep already-executed tool responses, strip unexecuted function calls
         // from model message, and add the partial responses we do have (#18)
+        //
+        // 日本語
+        // 実行済みのツールの応答を残し、未実行の関数呼び出しをモデルメッセージから除きます。
+        // 取得できた部分的な応答を追加します（#18）。
         if (functionResponses.length > 0) {
           // Some tools were executed before boundary — keep only the first N
           // functionCall parts (matching functionResponses.length) by order,
           // not by name, to handle duplicate tool names correctly.
+          //
+          // 日本語
+          // 打ち切り前に一部のツールを実行していた場合、先頭から N 件の functionCall を残します。
+          // N は functionResponses.length です。ツール名が重複していても正しく対応するよう、
+          // 名前で照合せず順序に従って残します。
           let keptFunctionCalls = 0;
           const keptModelParts = modelParts.filter((p) => {
             if (!p.functionCall) return true;
@@ -630,12 +735,18 @@ async function runSpeculativeLoop(
               parts: keptModelParts,
             };
             // Add the tool results we have
+            //
+            // 日本語
+            // 取得できたツール結果を追加します。
             messages.push({ role: 'user', parts: functionResponses });
           } else {
             messages.pop();
           }
         } else {
           // No tools were executed — remove the model message entirely
+          //
+          // 日本語
+          // 実行したツールがなければ、モデルメッセージ自体を削除します。
           const textOnlyParts = modelParts.filter(
             (p) => p.functionCall === undefined,
           );
@@ -660,6 +771,9 @@ async function runSpeculativeLoop(
       }
 
       // Add tool results to history for next turn
+      //
+      // 日本語
+      // 次のターンに備えて、ツール結果を履歴に追加します。
       if (functionResponses.length > 0) {
         const resultMsg: Content = { role: 'user', parts: functionResponses };
         messages.push(resultMsg);
@@ -673,10 +787,17 @@ async function runSpeculativeLoop(
 // ---------------------------------------------------------------------------
 // Accept speculation
 // ---------------------------------------------------------------------------
+//
+// 日本語
+// 先行実行の結果を採用します。
 
 /**
  * Accept speculation results: copy overlay files to real filesystem and
  * return messages to inject into the main conversation.
+ *
+ * 日本語
+ * オーバーレイのファイルを実ファイルシステムにコピーして先行実行の結果を採用します。
+ * メインの会話に挿入するメッセージを返します。
  */
 export async function acceptSpeculation(
   state: SpeculationState,
@@ -688,19 +809,32 @@ export async function acceptSpeculation(
 
   try {
     // Copy overlay files to real filesystem
+    //
+    // 日本語
+    // オーバーレイのファイルを実ファイルシステムへコピーします。
     const filesApplied = state.overlayFs
       ? await state.overlayFs.applyToReal()
       : [];
 
     // Ensure tool result pairing is complete before injection
+    //
+    // 日本語
+    // 挿入前に、すべてのツール呼び出しに結果が対応していることを確認します。
     const cleanMessages = ensureToolResultPairing(state.messages);
 
     // Inject into main conversation
+    //
+    // 日本語
+    // メインの会話に挿入します。
     for (const msg of cleanMessages) {
       await llmClient.addHistory(msg);
     }
     // The fork chat already reported these results; mark the replay so this
     // chat does not re-emit their injection events.
+    //
+    // 日本語
+    // 分岐したチャットで結果は通知済みなので、履歴の再生としてマークします。
+    // こうすると、このチャットでは挿入イベントを重ねて送信しません。
     llmClient.markToolResultsInjected(cleanMessages);
 
     state.status = 'completed';
@@ -714,6 +848,9 @@ export async function acceptSpeculation(
     };
   } finally {
     // Always cleanup overlay, even if applyToReal or addHistory throws
+    //
+    // 日本語
+    // applyToReal や addHistory が例外を投げても、オーバーレイを必ず後片付けします。
     if (state.overlayFs) {
       await state.overlayFs.cleanup();
     }
@@ -723,9 +860,15 @@ export async function acceptSpeculation(
 // ---------------------------------------------------------------------------
 // Abort speculation
 // ---------------------------------------------------------------------------
+//
+// 日本語
+// 先行実行を中断します。
 
 /**
  * Abort a running or completed speculation and clean up resources.
+ *
+ * 日本語
+ * 実行中または完了済みの先行実行を中断し、リソースを後片付けします。
  */
 export async function abortSpeculation(state: SpeculationState): Promise<void> {
   state.abortController?.abort();
@@ -738,11 +881,19 @@ export async function abortSpeculation(state: SpeculationState): Promise<void> {
 // ---------------------------------------------------------------------------
 // Utility: ensure tool result pairing
 // ---------------------------------------------------------------------------
+//
+// 日本語
+// ツール呼び出しと結果の対応を確認する補助処理です。
 
 /**
  * Ensure all functionCall parts have matching functionResponse parts.
  * If the last model message has unpaired function calls (boundary truncation),
  * remove those function call parts to keep the history API-legal.
+ *
+ * 日本語
+ * すべての functionCall に対応する functionResponse があることを確認します。
+ * 実行の打ち切りなどで最後のモデルメッセージに応答のない呼び出しが残っている場合は、
+ * 履歴が API の要件を満たすよう、その functionCall を取り除きます。
  */
 export function ensureToolResultPairing(messages: Content[]): Content[] {
   if (messages.length === 0) return messages;
@@ -751,6 +902,9 @@ export function ensureToolResultPairing(messages: Content[]): Content[] {
   const lastMsg = result[result.length - 1];
 
   // If last message is model with function calls but no following user response
+  //
+  // 日本語
+  // 最後が関数呼び出しを含むモデルメッセージで、その後にユーザー応答がない場合です。
   if (lastMsg.role === 'model' && lastMsg.parts) {
     const hasFunctionCalls = lastMsg.parts.some(
       (p) => p.functionCall !== undefined,
@@ -773,9 +927,16 @@ export function ensureToolResultPairing(messages: Content[]): Content[] {
 // ---------------------------------------------------------------------------
 // Pipelined suggestion generation
 // ---------------------------------------------------------------------------
+//
+// 日本語
+// 次の候補を先回りして生成します。
 
 // Reuses SUGGESTION_PROMPT from suggestionGenerator.ts (imported above)
 // to ensure pipelined suggestions have the same quality as initial suggestions.
+//
+// 日本語
+// 上でインポートした suggestionGenerator.ts の SUGGESTION_PROMPT を再利用します。
+// 先回りする候補も、最初の候補と同じ品質で生成できるようにします。
 
 const PIPELINED_SCHEMA: Record<string, unknown> = {
   type: 'object',
@@ -792,6 +953,9 @@ const PIPELINED_SCHEMA: Record<string, unknown> = {
 /**
  * Generate the next suggestion using the augmented context
  * (original conversation + user's suggestion + speculated messages).
+ *
+ * 日本語
+ * 元の会話、ユーザーが採用する候補、先行実行のメッセージを合わせたコンテキストから次の候補を作ります。
  */
 async function generatePipelinedSuggestion(
   config: Config,
@@ -802,6 +966,9 @@ async function generatePipelinedSuggestion(
 ): Promise<string | null> {
   try {
     // Build augmented prompt that includes the speculated context inline
+    //
+    // 日本語
+    // 先行実行のコンテキストを埋め込んだ拡張プロンプトを組み立てます。
     const speculatedSummary = speculatedMessages
       .filter((m) => m.role === 'model')
       .flatMap((m) => m.parts ?? [])

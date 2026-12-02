@@ -28,6 +28,9 @@ public interface ChildResultRelayStore {
             String errorCode, boolean submissionAttempted,
             String harnessEventEpoch) {
         /** Whether this Turn proves a dispatch went out — the same pair
+         *
+         * 日本語
+         * Turn をディスパッチしたと確認できるかを判定する。G3 の送信処理で条件に使うものと同じ 2 項目を確認する。
          * the G3 submission machinery guards with. */
         public boolean dispatched() {
             return submissionAttempted || harnessEventEpoch != null;
@@ -37,6 +40,11 @@ public interface ChildResultRelayStore {
          * undispatched, terminally failed (or cancelled) admission. A
          * live enqueued ACCEPTED Turn shares `!dispatched()` with it —
          * only the terminal half may ever settle a never-started
+         *
+         * 日本語
+         * Turn が受理前の最終的な失敗にあたるかを判定する。ディスパッチ前に受理が失敗またはキャンセルで終了した場合が対象。
+         * 稼働中でキューにある ACCEPTED の Turn も `!dispatched()` を満たすので、
+         * 未開始の判定を確定できるのは終端に達した場合だけ（R24 の実行可能 Turn の検査）。
          * verdict (R24's runnable-Turn guard). */
         public boolean preAdmissionTerminal() {
             return ("FAILED".equals(status) || "CANCELLED".equals(status))

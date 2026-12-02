@@ -95,6 +95,11 @@ function createConnection() {
         // Diagnostics pulls answer a well-formed empty report by default: a
         // bare `[]` is an unusable report shape the service must reject, not
         // the clean answer most tests in this file want as their baseline.
+        //
+        // 日本語
+        // 診断のプル要求には、既定で正しい形式の空レポートを返します。
+        // 裸の `[]` はサービスが拒否すべき無効な形式です。
+        // このファイルの多くのテストは、エラーのない空レポートを前提にしています。
         if (method === 'textDocument/diagnostic') {
           return { kind: 'full', items: [] };
         }
@@ -214,7 +219,7 @@ describe('NativeLspService disk document synchronization', () => {
       }
     ).openedDocuments;
 
-  /** Writes `name` into the workspace and returns its path and URI. */
+  /** Writes `name` into the workspace and returns its path and URI. （ワークスペースに `name` のファイルを書き込み、パスと URI を返します。） */
   function addFile(name: string, text: string) {
     const target = path.join(directory, name);
     fs.writeFileSync(target, text);
@@ -223,17 +228,20 @@ describe('NativeLspService disk document synchronization', () => {
 
   function useRealManager() {
     // SAFETY: Replace the fixture manager with the real manager created by the service.
+    //
+    // 日本語
+    // SAFETY はフィクスチャのマネージャーを、サービスが作成した実際のマネージャーに差し替える箇所です。
     (service as unknown as { serverManager: LspServerManager }).serverManager =
       manager;
   }
 
-  /** Serves `entries` from the real manager's handle discovery. */
+  /** Serves `entries` from the real manager's handle discovery. （実際のマネージャーがハンドルを探索すると、`entries` を返します。） */
   function useHandles(entries: Array<[string, LspServerHandle]>) {
     useRealManager();
     vi.spyOn(manager, 'getHandles').mockReturnValue(new Map(entries));
   }
 
-  /** Stubs process startup: each server starts READY, full sync, on `pick(name)`. */
+  /** Stubs process startup: each server starts READY, full sync, on `pick(name)`. （プロセス起動をスタブにします。`pick(name)` で各サーバーは READY の完全同期モードとして起動します。） */
   const stubReadyServers = (
     pick: (name: string) => ReturnType<typeof createConnection>,
   ) =>
@@ -270,14 +278,14 @@ describe('NativeLspService disk document synchronization', () => {
       throw new Error(message);
     });
 
-  /** Swaps a fresh connection into the handle, as a server restart would. */
+  /** Swaps a fresh connection into the handle, as a server restart would. （サーバーの再起動と同じように、ハンドルの接続を新しいものへ差し替えます。） */
   function replaceConnection() {
     const replacement = createConnection();
     handle.connection = replacement;
     return replacement;
   }
 
-  /** Tracks main.ts, then a new other.ts; returns other.ts's path and URI. */
+  /** Tracks main.ts, then a new other.ts; returns other.ts's path and URI. （main.ts に続いて新しい other.ts を追跡し、other.ts のパスと URI を返します。） */
   async function trackOther() {
     const created = addFile('other.ts', 'other');
     await hover();
@@ -287,6 +295,9 @@ describe('NativeLspService disk document synchronization', () => {
 
   function lspTool() {
     // SAFETY: The real LSP tool only needs these Config methods on these paths.
+    //
+    // 日本語
+    // SAFETY はこの経路で実際の LSP ツールが使う Config メソッドだけを用意する箇所です。
     return new LspTool({
       getProjectRoot: () => directory,
       isLspEnabled: () => true,
@@ -296,7 +307,7 @@ describe('NativeLspService disk document synchronization', () => {
   const execute = (tool: LspTool, params: LspToolParams) =>
     run(tool.build(params).execute(new AbortController().signal));
 
-  /** Parks the next request; the returned function settles it (rejects if `fail`). */
+  /** Parks the next request; the returned function settles it (rejects if `fail`). （次のリクエストを保留し、返した関数で結果を確定します。`fail` が指定されていれば拒否します。） */
   function deferNextRequest(fail = false) {
     let respond!: (value: unknown) => void;
     connection.request.mockImplementationOnce(
@@ -308,7 +319,7 @@ describe('NativeLspService disk document synchronization', () => {
     return (value: unknown) => respond(value);
   }
 
-  /** Resolves on `target`'s next send, keeping its recording implementation. */
+  /** Resolves on `target`'s next send, keeping its recording implementation. （`target` の次の送信で解決します。送信内容を記録する既存の実装は維持します。） */
   function nextSend(target: ReturnType<typeof createConnection>) {
     const send = target.send.getMockImplementation()!;
     return new Promise<void>((resolve) => {
@@ -583,6 +594,11 @@ describe('NativeLspService disk document synchronization', () => {
       // Sync the target first so an empty response is not retried: a preceding
       // hover makes shouldRetryAfterOpen false and reaches the post-response
       // checkpoint rather than the empty-result retry path.
+      //
+      // 日本語
+      // 空の応答で再試行されないよう、最初に対象を同期します。
+      // 先に hover を実行すると shouldRetryAfterOpen が false になります。
+      // これで空応答の再試行経路に入らず、応答後の確認点に到達します。
       await hover();
       const respond = deferNextRequest(change === 'request failure');
       const pending = caught(service.prepareCallHierarchy({ uri, range }));
@@ -599,6 +615,10 @@ describe('NativeLspService disk document synchronization', () => {
     expect(item?.documentRevision).toEqual(expect.any(String));
     // Close main.ts via a read failure, then restore it byte-identical: the
     // lifecycle retains version 1 but the document is no longer open.
+    //
+    // 日本語
+    // 読み取りを失敗させて main.ts を閉じ、その後で内容を1バイトも変えずに復元します。
+    // ライフサイクルのバージョンは1のままですが、ドキュメントは開いていません。
     fs.unlinkSync(file);
     await expect(workspaceDiagnostics()).rejects.toThrow('ENOENT');
     fs.writeFileSync(file, 'old');
@@ -606,6 +626,11 @@ describe('NativeLspService disk document synchronization', () => {
     // Traversing directly with the original token (no hover, no re-prepare) must
     // reject: the "must still be open" clause is the sole discriminator that the
     // buffer the token was signed against no longer exists on this connection.
+    //
+    // 日本語
+    // hover や再準備をせずに元のトークンで直接たどる操作は拒否される必要があります。
+    // この接続では「対象が現在も開いていること」という条件だけで、
+    // トークンの署名時に参照したバッファーがもう存在しないことを判別できます。
     await expect(service.incomingCalls(item!)).rejects.toThrow(AGAIN);
     expect(connection.request).not.toHaveBeenCalled();
   });
@@ -860,6 +885,9 @@ describe('NativeLspService disk document synchronization', () => {
     const secondConnection = createConnection();
     const secondHandle = { ...handle, connection: secondConnection };
     // SAFETY: Replace only handle discovery with two READY fixtures.
+    //
+    // 日本語
+    // SAFETY はハンドルの探索だけを READY 状態の2つのフィクスチャに差し替える箇所です。
     useHandles([
       ['test', handle],
       ['second', secondHandle],
@@ -976,6 +1004,9 @@ describe('NativeLspService disk document synchronization', () => {
 
   it('retains the unchanged server snapshot when only its sibling reloads', async () => {
     // SAFETY: Use real discovery/reconciliation, stubbing only process startup.
+    //
+    // 日本語
+    // SAFETY は実際の探索と照合を使い、プロセス起動だけをスタブにする箇所です。
     useRealManager();
     const configs = {
       first: { command: 'first' },
@@ -984,6 +1015,9 @@ describe('NativeLspService disk document synchronization', () => {
     writeLspConfig(configs);
     const unchanged = createConnection();
     // SAFETY: Supply READY connections without launching processes.
+    //
+    // 日本語
+    // SAFETY はプロセスを起動せず、READY 状態の接続を用意する箇所です。
     stubReadyServers((name) =>
       name === 'second' ? unchanged : createConnection(),
     );
@@ -1051,6 +1085,9 @@ describe('NativeLspService disk document synchronization', () => {
     'preserves replayed snapshots when stale %s resumes after reload',
     async (method) => {
       // SAFETY: Access the service's real manager; only process startup is stubbed.
+      //
+      // 日本語
+      // SAFETY はサービスの実際のマネージャーにアクセスし、プロセス起動だけをスタブにする箇所です。
       useRealManager();
       const config = {
         ...handle.config,
@@ -1062,6 +1099,10 @@ describe('NativeLspService disk document synchronization', () => {
       connection.shutdown.mockResolvedValue(undefined);
       // SAFETY: This private method only supplies READY connection fixtures;
       // real reconcile, stop, warmup, and service replay run unchanged.
+      //
+      // 日本語
+      // SAFETY はこのプライベートメソッドで READY 状態の接続フィクスチャだけを用意する箇所です。
+      // 照合、停止、ウォームアップ、サービスの再送は実際の処理を実行します。
       stubReadyServers(() =>
         manager.getHandles().get('typescript') === handle
           ? connection
@@ -1363,6 +1404,9 @@ describe('NativeLspService disk document synchronization', () => {
             run(new NativeLspClient(service).workspaceDiagnostics()),
           ).rejects.toThrow(message);
           // Recreate the failure for the tool after checking recovery independently.
+          //
+          // 日本語
+          // 復旧を単独で確認した後、ツール側のテスト用に障害を再現します。
           if (failure !== 'notification failure') {
             if (failure === 'deleted file') fs.writeFileSync(file, 'new');
             await workspaceDiagnostics();
@@ -1502,6 +1546,10 @@ describe('NativeLspService disk document synchronization', () => {
       ]);
       // Certifying a result's own file is read-only: the query target's own open
       // is the only notification the signing path may produce.
+      //
+      // 日本語
+      // 結果項目自身のファイルの証明は読み取り専用です。
+      // 署名経路が送信できる通知は、クエリ対象自身を開く通知だけです。
       expect(
         connection.send.mock.calls.map(([message]) => [
           message.method,
@@ -1561,11 +1609,18 @@ describe('NativeLspService disk document synchronization', () => {
     const [decl, declUri] = addFile('decl.ts', 'declaration');
     // Track decl.ts, then make it unreadable so synchronization closes it while
     // retaining its lifecycle version, then restore it byte-identical.
+    //
+    // 日本語
+    // decl.ts を追跡してから読み取り不可にし、同期で閉じられる状態にします。
+    // ライフサイクルのバージョンを維持したまま、後でファイルを同じバイト列に復元します。
     await hover(declUri);
     fs.unlinkSync(decl);
     await expect(workspaceDiagnostics()).rejects.toThrow('ENOENT');
     fs.writeFileSync(decl, 'declaration');
     // A prepare rooted at main.ts returns a cross-file item pointing at decl.ts.
+    //
+    // 日本語
+    // main.ts を起点に準備すると、decl.ts を指す別ファイルの項目が返ります。
     connection.request.mockImplementation(async (name) =>
       name === 'textDocument/prepareCallHierarchy'
         ? [{ name: 'fn', kind: 12, uri: declUri, range, selectionRange: range }]
@@ -1576,6 +1631,10 @@ describe('NativeLspService disk document synchronization', () => {
     connection.request.mockClear();
     // The rejection must name decl.ts (the item's own file) so the model prepares
     // there; a generic stale error only re-syncs main.ts and reproduces the item.
+    //
+    // 日本語
+    // 拒否時に項目自身のファイル decl.ts を示し、モデルがそこで準備し直せるようにします。
+    // 汎用の無効化エラーだけでは main.ts が再同期されるだけで、同じ項目が返ります。
     const error = await service.incomingCalls(item!).then(
       () => undefined,
       (cause: unknown) => cause as Error,
@@ -1584,6 +1643,9 @@ describe('NativeLspService disk document synchronization', () => {
     expect(error?.message).toContain(AGAIN);
     expect(connection.request).not.toHaveBeenCalled();
     // Loop exit: preparing inside decl.ts re-opens it, so traversal then succeeds.
+    //
+    // 日本語
+    // decl.ts 内で準備し直すと再度開かれるので、たどる操作が成功してループを抜けます。
     const [fresh] = await prepare(declUri);
     expect(fresh?.documentRevision).toEqual(expect.any(String));
     await run(service.incomingCalls(fresh!));
@@ -1717,6 +1779,10 @@ describe('NativeLspService disk document synchronization', () => {
       expect(await run(service.workspaceSymbols('fn'))).toHaveLength(0);
       // A failed warmup must not enable the empty-result retry: one request and no
       // DEFAULT_LSP_WORKSPACE_SYMBOL_WARMUP_DELAY_MS spent on a document never delivered.
+      //
+      // 日本語
+      // ウォームアップが失敗したときは空応答を再試行しません。リクエストは1回だけです。
+      // 未送信のドキュメントについて DEFAULT_LSP_WORKSPACE_SYMBOL_WARMUP_DELAY_MS の間待つこともありません。
       expect(Date.now() - before).toBe(0);
       expect(connection.request).toHaveBeenCalledExactlyOnceWith(
         'workspace/symbol',
@@ -1776,12 +1842,20 @@ describe('NativeLspService disk document synchronization', () => {
     const pending = service.workspaceSymbols('fn');
     // Advance past the open delay so the warmup delay is the pending await, then
     // replace the connection inside that window.
+    //
+    // 日本語
+    // ドキュメントを開くまでの遅延を終わらせ、ウォームアップの待ち時間に入るまで進めます。
+    // その待ち時間中に接続を差し替えます。
     await vi.advanceTimersByTimeAsync(DEFAULT_LSP_DOCUMENT_OPEN_DELAY_MS);
     const replacement = replaceConnection();
     await vi.runAllTimersAsync();
     await expect(pending).resolves.toEqual([]);
     // The replacement received no document, so it must not be reported warm: the
     // empty-result retry is skipped and workspace/symbol is requested exactly once.
+    //
+    // 日本語
+    // 差し替え先にはドキュメントが届いていないため、ウォームアップ済みにはできません。
+    // 空応答の再試行は行わず、workspace/symbol をちょうど1回だけ要求します。
     expect(
       replacement.request.mock.calls.filter(
         ([method]) => method === 'workspace/symbol',
@@ -1792,15 +1866,28 @@ describe('NativeLspService disk document synchronization', () => {
   it('rediscovers when a cached symbol warmup candidate stops being a file', async () => {
     // openClose:false leaves the warmup candidate untracked, so the warmed fast
     // path does not short-circuit and the cache is revalidated on the next call.
+    //
+    // 日本語
+    // openClose:false ではウォームアップ候補が追跡対象に入りません。
+    // ウォームアップ済みとして早期に返さず、次の呼び出しでキャッシュを再検証します。
     handle.textDocumentSync = { change: 1 };
     const discovery = spyDiscovery();
     // Only main.ts exists, so the first discovery caches it deterministically
     // (readdir order is not alphabetical; a pre-seeded sibling could win).
+    //
+    // 日本語
+    // main.ts だけが存在するので、最初の探索で確実にキャッシュされます。
+    // readdir はアルファベット順とは限らず、同じ階層に別のファイルを置くとそちらが選ばれることがあります。
     await run(service.workspaceSymbols('fn'));
     expect(discovery).toHaveBeenCalledTimes(1);
     // main.ts becomes a directory of the same name: accessSync(R_OK) still passes
     // for a readable directory, but it is no longer a usable file. other.ts gives
     // the re-run discovery a readable candidate to settle on.
+    //
+    // 日本語
+    // main.ts を同名のディレクトリに置き換えます。読み取り可能なディレクトリは accessSync(R_OK) を通過しますが、
+    // ファイルとしては使えません。other.ts を用意することで、
+    // 再探索で選べる読み取り可能な候補ができます。
     fs.rmSync(file);
     fs.mkdirSync(file);
     fs.writeFileSync(path.join(directory, 'other.ts'), 'other');
@@ -1816,6 +1903,10 @@ describe('NativeLspService disk document synchronization', () => {
     expect(discovery).toHaveBeenCalledTimes(1);
     // A runtime directory removal does not replace the connection, so the WeakMap
     // entry survives and must be revalidated against the current roots.
+    //
+    // 日本語
+    // 実行中にディレクトリを取り除いても接続は差し替わりません。
+    // WeakMap の項目は残るため、現在のルートに照らして再検証が必要です。
     const secondRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'lsp-root-'));
     fs.writeFileSync(path.join(secondRoot, 'other.ts'), 'other');
     (
@@ -1827,6 +1918,10 @@ describe('NativeLspService disk document synchronization', () => {
     await run(service.workspaceSymbols('fn'));
     // main.ts is still a readable file but no longer under a workspace root, so
     // the stale entry is dropped and discovery re-runs inside the remaining root.
+    //
+    // 日本語
+    // main.ts は読み取れますが、現在はワークスペースルートの配下にありません。
+    // 古い項目を破棄し、残っているルート内で探索し直します。
     expect(discovery).toHaveBeenCalledTimes(1);
     fs.rmSync(secondRoot, { recursive: true, force: true });
   });
@@ -1968,6 +2063,9 @@ describe('NativeLspService disk document synchronization', () => {
 
   it('delivers workspace survivors before rejecting an unreadable tracked file', async () => {
     // Track main.ts first, then other.ts, so main.ts is the first-tracked URI.
+    //
+    // 日本語
+    // main.ts、other.ts の順に追跡し、main.ts の URI を最初に登録します。
     const [, otherUri] = await trackOther();
     fs.unlinkSync(file);
     const replacement = replaceConnection();
@@ -1975,6 +2073,11 @@ describe('NativeLspService disk document synchronization', () => {
     // The survivor must still reach the replacement connection even though the
     // first-tracked file aborted its own sync; without per-URI isolation the
     // throw strands every URI queued behind it and the sweep reports clean.
+    //
+    // 日本語
+    // 最初に追跡したファイルの同期が中断しても、残りのファイルは差し替え先の接続に届く必要があります。
+    // URI ごとに失敗を隔離しなければ、例外を投げたファイルより後ろの URI がすべて取り残され、
+    // 一括確認が問題なしと報告してしまいます。
     expect(
       replacement.send.mock.calls.map(([message]) => [
         message.method,
@@ -1982,6 +2085,9 @@ describe('NativeLspService disk document synchronization', () => {
       ]),
     ).toEqual([['textDocument/didOpen', otherUri]]);
     // A second sweep must still track the survivor rather than strand it.
+    //
+    // 日本語
+    // 2回目の一括確認でも残ったファイルを追跡し続ける必要があります。
     await expect(workspaceDiagnostics()).rejects.toThrow('ENOENT');
     await workspaceDiagnostics();
     expect(openedDocuments().get('test')?.has(otherUri)).toBe(true);
@@ -1991,6 +2097,10 @@ describe('NativeLspService disk document synchronization', () => {
     useTypescriptManager();
     // Pin the warmup candidate so the assertion cannot be satisfied by the warmup
     // opening the file the durable replay set is also expected to re-deliver.
+    //
+    // 日本語
+    // 検証対象をウォームアップで開いただけでもアサーションが通らないように、ウォームアップ候補を固定します。
+    // このテストでは対象ファイルを保持済みの再送集合から改めて送ることを確認します。
     vi.spyOn(
       manager as unknown as { findFirstTypescriptFile(): string | undefined },
       'findFirstTypescriptFile',
@@ -1998,14 +2108,26 @@ describe('NativeLspService disk document synchronization', () => {
     const [, otherUri] = await trackOther();
     // Simulate an in-place crash restart: a new connection on the same handle and
     // a cleared warmup latch, without notifying the service.
+    //
+    // 日本語
+    // サービスに通知せず、同じハンドルでクラッシュ後の再起動を再現します。
+    // 接続を更新し、ウォームアップ済みのフラグを解除します。
     const replacement = replaceConnection();
     // An ordinary query after the restart parks the pre-swap URIs in the durable
     // set and re-opens only its own target; the sweep must replay the rest from there.
+    //
+    // 日本語
+    // 再起動後の通常クエリでは、差し替え前の URI を保持済みの再送集合へ移します。
+    // クエリは自分の対象だけを開き直します。一括確認が集合の残りを再送する必要があります。
     await hover();
     handle.warmedUp = false;
     await workspaceDiagnostics();
     // The warmup's own connection-change reset must not wipe the tracked set: both
     // previously tracked URIs reach the replacement before workspace/diagnostic is issued.
+    //
+    // 日本語
+    // ウォームアップ中に接続が変わって状態をリセットしても、追跡集合は保持される必要があります。
+    // workspace/diagnostic の要求前に、追跡済みの2つの URI が差し替え先へ届きます。
     expect(new Set(openedUris(replacement))).toEqual(new Set([uri, otherUri]));
     expect(replacement.events.indexOf('workspace/diagnostic')).toBeGreaterThan(
       replacement.events.lastIndexOf('textDocument/didOpen'),
@@ -2018,6 +2140,11 @@ describe('NativeLspService disk document synchronization', () => {
     // An ordinary non-TypeScript workspaceSymbol query on the replaced connection
     // triggers the connection-change reset; the replay set must survive it so a
     // later workspaceDiagnostics still re-opens both documents.
+    //
+    // 日本語
+    // 差し替え後に TypeScript 以外の通常の workspaceSymbol クエリを実行すると、
+    // 接続変更によるリセットが発生します。再送集合はこのリセット後も残り、
+    // 後続の workspaceDiagnostics で両方のドキュメントが開き直されます。
     await run(service.workspaceSymbols('fn'));
     await workspaceDiagnostics();
     expect(new Set(openedUris(replacement))).toEqual(new Set([uri, otherUri]));
@@ -2028,6 +2155,10 @@ describe('NativeLspService disk document synchronization', () => {
     const replacement = replaceConnection();
     // The replacement connection's first didOpen throws once: the reset inside
     // workspaceDiagnostics must park the wiped URIs for the next sweep.
+    //
+    // 日本語
+    // 差し替え先の接続への最初の didOpen だけが例外を投げます。
+    // workspaceDiagnostics 内のリセットは、消去された URI を次の一括確認用に保持する必要があります。
     failNextSend('write EPIPE', replacement);
     await expect(workspaceDiagnostics()).rejects.toThrow('write EPIPE');
     const afterFirst = replacement.send.mock.calls.length;
@@ -2044,6 +2175,10 @@ describe('NativeLspService disk document synchronization', () => {
     const replacement = replaceConnection();
     // An ordinary query parks both pre-swap URIs, then only its own target is
     // delivered; the unreadable one must be evicted instead of wedging every sweep.
+    //
+    // 日本語
+    // 通常クエリは差し替え前の2つの URI を保留し、自分の対象だけを配信します。
+    // 読み取れない方は、後続の一括確認を毎回止めないよう追跡から除外します。
     await hover(otherUri);
     fs.unlinkSync(file);
     await expect(workspaceDiagnostics()).rejects.toThrow('ENOENT');
@@ -2234,12 +2369,20 @@ describe('NativeLspService disk document synchronization', () => {
         // A FAILED handle whose admission path recorded no cause must render
         // as the bare state — the test must describe what the service
         // actually renders, not hand-set a cause production never recorded.
+        //
+        // 日本語
+        // 受け入れ時に原因を記録していない FAILED ハンドルは、
+        // 状態名だけを表示します。テストはサービスの実際の表示を検証します。
+        // 実装が記録しない原因を手動で設定したケースは使いません。
         handle.status = 'FAILED';
         const result = await run(queryDiagnosticsTool(operation));
         expect(result.error).toMatchObject({
           type: ToolErrorType.EXECUTION_FAILED,
         });
         // The state word, not the tool's `LSP diagnostics failed:` prefix.
+        //
+        // 日本語
+        // ツールの `LSP diagnostics failed:` という接頭辞ではなく、状態名です。
         expect(result.error?.message).toContain('test is failed');
         expect(result.llmContent).not.toContain('No diagnostics found');
         expect(connection.request).not.toHaveBeenCalled();
@@ -2251,6 +2394,10 @@ describe('NativeLspService disk document synchronization', () => {
       async (operation) => {
         // Mirrors what doStartServer records on the command-not-found
         // admission path (pinned in lsp-server-manager.test.ts).
+        //
+        // 日本語
+        // doStartServer が実行コマンドを見つけられなかった場合に記録する内容を再現します。
+        // その挙動は lsp-server-manager.test.ts で検証しています。
         handle.status = 'FAILED';
         handle.error = new Error('command not found: test-server');
         const result = await run(queryDiagnosticsTool(operation));
@@ -2368,7 +2515,7 @@ describe('NativeLspService disk document synchronization', () => {
       },
     );
 
-    /** Swap in an explicit server map so a test can drive two servers. */
+    /** Swap in an explicit server map so a test can drive two servers. （サーバーを明示したマップに差し替え、テストで2つのサーバーを操作できるようにします。） */
     function withServers(servers: Array<[string, LspServerHandle]>) {
       (service as unknown as { serverManager: unknown }).serverManager = {
         getHandles: () => new Map(servers),
@@ -2380,6 +2527,10 @@ describe('NativeLspService disk document synchronization', () => {
     /**
      * Answer every diagnostics pull on the connection with a report carrying
      * the given items (wrapped in a file entry for a workspace pull).
+     *
+     * 日本語
+     * 接続への診断プル要求には毎回、指定項目を含むレポートを返します。
+     * ワークスペース全体の要求ではファイルの項目で包みます。
      */
     function mockDiagnosticsResponses(
       target: ReturnType<typeof createConnection>,
@@ -2392,7 +2543,7 @@ describe('NativeLspService disk document synchronization', () => {
       );
     }
 
-    /** A READY server that answers every pull with a valid empty report. */
+    /** A READY server that answers every pull with a valid empty report. （プル要求のたびに有効な空レポートを返す、READY 状態のサーバーです。） */
     function emptyReportHandle(name: string): LspServerHandle {
       const emptyConnection = createConnection();
       mockDiagnosticsResponses(emptyConnection);
@@ -2436,6 +2587,9 @@ describe('NativeLspService disk document synchronization', () => {
         ]);
         const result = await run(queryDiagnosticsTool(operation));
         // The ready server was queried; the pending one is named, not dropped.
+        //
+        // 日本語
+        // READY のサーバーに問い合わせ、保留中のサーバーも除外せず名前を表示します。
         expect(connection.request).toHaveBeenCalled();
         expect(result.error).toMatchObject({
           type: ToolErrorType.EXECUTION_FAILED,
@@ -2451,6 +2605,11 @@ describe('NativeLspService disk document synchronization', () => {
         // `sendRequest` resolves `undefined` once disposed instead of
         // rejecting, and a JSON-RPC success can carry `result: null`; both
         // leave the handle looking READY and answerable.
+        //
+        // 日本語
+        // 破棄済みの sendRequest は拒否せずに undefined で解決します。
+        // JSON-RPC の成功応答にも result: null が入ることがあります。
+        // どちらの場合も、ハンドルは READY で応答可能に見えます。
         for (const response of [undefined, null]) {
           connection.request.mockResolvedValue(response);
           await expect(
@@ -2468,6 +2627,11 @@ describe('NativeLspService disk document synchronization', () => {
         // A severity-1 finding without a range cannot be normalized; dropping
         // it must not certify the file clean. The workspace twin drops a file
         // report that carries no uri.
+        //
+        // 日本語
+        // 範囲がない重大度1の指摘は正規化できません。
+        // その指摘を除外しても、ファイルに問題がないとは判定できません。
+        // ワークスペース版のテストでは、uri がないファイルレポートを除外します。
         connection.request.mockImplementation(async (method: string) =>
           method === 'workspace/diagnostic'
             ? {
@@ -2498,6 +2662,11 @@ describe('NativeLspService disk document synchronization', () => {
         // Two failing servers: per-entry caps alone leave the aggregate
         // unbounded, so the join must shrink entries to a shared budget
         // without dropping a server name.
+        //
+        // 日本語
+        // 2つのサーバーが失敗すると、項目ごとの上限だけでは連結後の長さが制限されません。
+        // 共通の上限に収まるよう、連結処理で各項目を短くします。
+        // サーバー名はすべて残します。
         const secondConnection = createConnection();
         secondConnection.request.mockRejectedValue(new Error('y'.repeat(5000)));
         withServers([
@@ -2518,6 +2687,10 @@ describe('NativeLspService disk document synchronization', () => {
         });
         // getErrorMessage caps each entry's detail; the rendered message
         // must stay bounded even with the wrapper text around it.
+        //
+        // 日本語
+        // getErrorMessage は項目ごとの詳細の長さを制限します。
+        // 前後の文言を加えた表示メッセージ全体にも上限を適用します。
         expect(result.error!.message.length).toBeLessThan(1100);
         expect(result.error!.message).toContain('test:');
         expect(result.error!.message).toContain('healthy:');
@@ -2530,6 +2703,10 @@ describe('NativeLspService disk document synchronization', () => {
       async (operation) => {
         // A FAILED handle records its cause, and the render must bound it:
         // 8 KB of message cannot reach the tool result verbatim.
+        //
+        // 日本語
+        // FAILED ハンドルは原因を記録します。表示には長さの上限が必要です。
+        // 8 KB のメッセージをそのままツール結果に含めないことを確認します。
         handle.status = 'FAILED';
         handle.connection = undefined;
         handle.error = new Error('y'.repeat(8192));
@@ -2548,6 +2725,11 @@ describe('NativeLspService disk document synchronization', () => {
         // Thirty failing servers: per-entry caps leave a 30 KB join, so the
         // aggregate budget must divide what the separators leave — without
         // dropping a server name.
+        //
+        // 日本語
+        // 30個のサーバーが失敗すると、項目ごとの上限を適用しても連結結果は30 KB になります。
+        // 全体の上限から区切り分を差し引き、残りを各項目に配分します。
+        // サーバー名はすべて残します。
         const servers: Array<[string, LspServerHandle]> = [['test', handle]];
         connection.request.mockRejectedValue(new Error('x'.repeat(5000)));
         for (let i = 0; i < 29; i++) {
@@ -2577,6 +2759,10 @@ describe('NativeLspService disk document synchronization', () => {
       async (operation) => {
         // Thirty FAILED handles each carrying an 8 KB cause: the skipped
         // join answers to the same aggregate budget as the failures join.
+        //
+        // 日本語
+        // それぞれ8 KB の原因を持つ FAILED ハンドルが30個あります。
+        // スキップの一覧にも、失敗一覧と同じ合計の上限が適用されます。
         withServers(
           Array.from({ length: 30 }, (_, i): [string, LspServerHandle] => [
             `down-${i}`,
@@ -2603,6 +2789,10 @@ describe('NativeLspService disk document synchronization', () => {
       async (operation) => {
         // The skipped arm renders the recorded cause next to the failures
         // arm; an 8 KB message must not reach the tool result whole.
+        //
+        // 日本語
+        // スキップ側の表示でも、失敗側と並べて記録済みの原因を出します。
+        // 8 KB のメッセージがすべてツール結果へ入らないことを確認します。
         mockDiagnosticsResponses(connection);
         const crashedHandle: LspServerHandle = {
           ...handle,
@@ -2752,10 +2942,17 @@ describe('NativeLspService disk document synchronization', () => {
         if (operation === 'diagnostics') {
           // pyright could never own main.ts, so the ready server's
           // authoritative empty report stands.
+          //
+          // 日本語
+          // pyright は main.ts を担当しないため、
+          // 正常に応答したサーバーの、担当ファイルの空レポートが有効です。
           expect(result.error).toBeUndefined();
           expect(result.llmContent).toMatch(/^No diagnostics found/);
         } else {
           // A workspace report would silently certify pyright's slice clean.
+          //
+          // 日本語
+          // ワークスペース全体の結果を返すと、pyright の担当範囲まで暗黙に問題なしと判定してしまいます。
           expect(result.error).toMatchObject({
             type: ToolErrorType.EXECUTION_FAILED,
           });
@@ -2784,6 +2981,10 @@ describe('NativeLspService disk document synchronization', () => {
         connection.request.mockImplementation(async (method: string) => {
           // The pending server finishes starting while the ready server
           // answers, so the pre-loop snapshot is stale by the decision point.
+          //
+          // 日本語
+          // 準備済みのサーバーが応答している間に、起動待ちだったサーバーも起動を終えます。
+          // 結果を判定する時点では、ループ開始前に取得した状態は古くなっています。
           lateHandle.status = 'READY';
           lateHandle.connection = lateConnection;
           return method === 'workspace/diagnostic'
@@ -2794,6 +2995,11 @@ describe('NativeLspService disk document synchronization', () => {
         // The startup race must not discard that server's slice: it is asked
         // before the gate reads the unreachable list, so its report backs the
         // result instead of vetoing as a server that was never asked.
+        //
+        // 日本語
+        // 起動の競合でこのサーバーの担当範囲を捨てないことを確認します。
+        // 判定処理が到達不能の一覧を読む前に問い合わせるため、
+        // 未問い合わせのサーバーとして結果を無効にせず、そのレポートも結果の根拠にできます。
         expect(lateConnection.request).toHaveBeenCalledWith(
           operation === 'workspaceDiagnostics'
             ? 'workspace/diagnostic'
@@ -2810,6 +3016,10 @@ describe('NativeLspService disk document synchronization', () => {
       async (operation) => {
         // A non-null response that is not an object carrying an `items`
         // array answered nothing usable and must not be certified clean.
+        //
+        // 日本語
+        // null 以外でも、items 配列を持つオブジェクトでなければ有効な応答として扱えません。
+        // その応答で問題なしと判定しないことを確認します。
         for (const response of [
           {},
           [],
@@ -2850,6 +3060,13 @@ describe('NativeLspService disk document synchronization', () => {
         // alias row places `rs` and positively owns main.rs, so its failure is
         // a relevant one that must veto. Either way the ready server's empty
         // report must not stand alone.
+        //
+        // 日本語
+        // 1行目のファイルには拡張子がなく、担当をどのサーバーにも割り当てられません。
+        // 失敗したサーバーを無関係として除外できません。
+        // 2行目は rust の別名として rs を対応づけるため、main.rs の担当を明確に特定できます。
+        // このサーバーの失敗は対象ファイルに関係するため、問題なしの判定を阻みます。
+        // どちらの場合も、準備済みサーバーの空レポートだけで判定できません。
         addFile(name, 'content');
         mockDiagnosticsResponses(connection);
         const failedHandle: LspServerHandle = {
@@ -2882,6 +3099,10 @@ describe('NativeLspService disk document synchronization', () => {
     it('lets a failed server veto a clean answer its partial extension mapping hid', async () => {
       // extensionToLanguage covering only .tsx must not hide the declared
       // `typescript` language, which still owns the queried .ts file.
+      //
+      // 日本語
+      // extensionToLanguage が .tsx だけを列挙していても、
+      // 宣言された typescript は照会対象の .ts を引き続き担当します。
       mockDiagnosticsResponses(connection);
       const failedHandle: LspServerHandle = {
         ...handle,
@@ -2910,6 +3131,11 @@ describe('NativeLspService disk document synchronization', () => {
       // A ready python server that rejects textDocument/diagnostic (e.g. it
       // never implemented pull diagnostics) says nothing about main.ts; the
       // typescript server's authoritative empty report stands.
+      //
+      // 日本語
+      // READY の Python サーバーが textDocument/diagnostic を拒否しても、main.ts の状態は分かりません。
+      // たとえばプル診断を実装していない場合です。
+      // 担当する TypeScript サーバーの空レポートが有効です。
       mockDiagnosticsResponses(connection);
       const failingConnection = createConnection();
       failingConnection.request.mockRejectedValue(
@@ -2935,7 +3161,7 @@ describe('NativeLspService disk document synchronization', () => {
       expect(result.llmContent).toMatch(/^No diagnostics found/);
     });
 
-    /** A READY server named `name`, serving `languages`, on connection `target`. */
+    /** A READY server named `name`, serving `languages`, on connection `target`. （接続 target 上で languages を担当する、名前が name の READY サーバーです。） */
     function serverOn(
       name: string,
       languages: string[],
@@ -2949,7 +3175,7 @@ describe('NativeLspService disk document synchronization', () => {
       };
     }
 
-    /** A connection that refuses every request with JSON-RPC error `code`. */
+    /** A connection that refuses every request with JSON-RPC error `code`. （すべての要求を JSON-RPC エラー code で拒否する接続です。） */
     function refusingConnection(
       code: number,
       method = 'textDocument/diagnostic',
@@ -2968,6 +3194,13 @@ describe('NativeLspService disk document synchronization', () => {
       // gopls's own answer then positively owns `.go`, so the clean file stays
       // clean instead of reading as a tool error naming a server that never
       // could have owned it.
+      //
+      // 日本語
+      // gopls は対応を宣言せずに textDocument/diagnostic を処理します。
+      // typescript-language-server は -32601 を返します。.go の担当は特定できます。
+      // 非対応の拒否は unsupported に分類され、別のサーバーの応答を無効にしません。
+      // gopls が自身の担当である .go に応答したので、ファイルは問題なしと判定されます。
+      // 担当し得ないサーバーを挙げてツールエラーにする必要はありません。
       const [goPath] = addFile('main.go', 'package main\n');
       const gopls = createConnection();
       mockDiagnosticsResponses(gopls);
@@ -2994,6 +3227,11 @@ describe('NativeLspService disk document synchronization', () => {
       // Both servers declare `typescript`, so both really could own clean.ts
       // and no relevance test excuses either. Only the -32601 reply stops the
       // push-only server from vetoing its sibling's authoritative empty report.
+      //
+      // 日本語
+      // 両方のサーバーが typescript を宣言しているため、どちらも clean.ts を担当する可能性があります。
+      // いずれも無関係としては除外できませんが、-32601 だけは非対応を表します。
+      // その応答なら、プッシュ専用サーバーはもう一方の担当サーバーの空レポートを無効にしません。
       const [cleanPath] = addFile('clean.ts', 'export const value = 1;\n');
       const tsgo = createConnection();
       mockDiagnosticsResponses(tsgo);
@@ -3013,6 +3251,11 @@ describe('NativeLspService disk document synchronization', () => {
       // `workspace/diagnostic` is optional, so a push-only server answers
       // -32601 for it; that refusal says nothing about the workspace and
       // cannot veto its sibling's authoritative empty report.
+      //
+      // 日本語
+      // workspace/diagnostic は任意の機能です。
+      // プッシュ専用サーバーは -32601 を返すため、その応答からワークスペースの状態は分かりません。
+      // 別の担当サーバーが返した空レポートを無効にする理由にはなりません。
       const tsgo = createConnection();
       mockDiagnosticsResponses(tsgo);
       withServers([
@@ -3033,6 +3276,11 @@ describe('NativeLspService disk document synchronization', () => {
       // With no other server there is nothing to veto: the workspace reads
       // clean rather than as a tool error naming a server that was never
       // asked a question it implements.
+      //
+      // 日本語
+      // 他のサーバーがない場合は無効にする結果がありません。
+      // ワークスペースは問題なしと表示されます。
+      // サーバーが実装していない要求を送っただけで、そのサーバー名を含むツールエラーにはなりません。
       withServers([
         [
           'tsls',
@@ -3050,6 +3298,11 @@ describe('NativeLspService disk document synchronization', () => {
       // rust-analyzer declares `rust`, which serves `.rs` — the mapping must
       // know that, or the refusal reads as no-owner and the non-owner's empty
       // report certifies a broken file clean.
+      //
+      // 日本語
+      // rust-analyzer が宣言する rust は .rs を担当します。
+      // マッピングにその対応がなければ、拒否したサーバーが担当不明と判定され、
+      // 担当外のサーバーからの空レポートで、問題のあるファイルが問題なしと見なされます。
       const [rsPath] = addFile('main.rs', 'fn main() { let x: i32 = ""; }\n');
       const pyright = createConnection();
       mockDiagnosticsResponses(pyright);
@@ -3077,6 +3330,12 @@ describe('NativeLspService disk document synchronization', () => {
       // typescriptreact language, which owns .jsx — the refusal on App.jsx
       // must not be excused as irrelevant. (languages is empty, so only
       // the mapping can attribute anything.)
+      //
+      // 日本語
+      // マッピングのキーには .ts と .tsx しかありませんが、
+      // 値に宣言された typescriptreact は .jsx も担当します。
+      // そのため App.jsx への拒否を無関係として除外できません。
+      // languages は空なので、担当を特定できるのはマッピングだけです。
       const [jsxPath] = addFile('App.jsx', 'export const x = "";\n');
       const pyright = createConnection();
       mockDiagnosticsResponses(pyright);
@@ -3106,6 +3365,12 @@ describe('NativeLspService disk document synchronization', () => {
       // declare the typescriptreact language, whose family owns .jsx, so the
       // empty report for App.jsx is relevant and authoritative — the query
       // must return clean, not reject as uncovered.
+      //
+      // 日本語
+      // キーがサーバー名の同じマッピングですが、今回はサーバーが応答します。
+      // 値に typescriptreact があり、その言語と同じ系統の .jsx は対象に含まれます。
+      // App.jsx に対する空のレポートは担当サーバーの有効な応答なので、
+      // 対象外として拒否せず、問題なしと返す必要があります。
       const [jsxPath] = addFile('App.jsx', 'export const x = "";\n');
       const tsls = createConnection();
       mockDiagnosticsResponses(tsls);
@@ -3132,6 +3397,11 @@ describe('NativeLspService disk document synchronization', () => {
       // Same mapping, but the owner FAILS outright: the server-name-keyed
       // sibling's empty report attributes nothing, so it must not excuse the
       // failure — the rejection names tsls, the server that owns App.jsx.
+      //
+      // 日本語
+      // 同じマッピングで、今回は担当サーバーが失敗します。
+      // キーがサーバー名の別サーバーからの空レポートでは具体的な担当を特定できません。
+      // その応答で失敗を打ち消さず、App.jsx を担当する tsls を拒否理由に含めます。
       const [jsxPath] = addFile('App.jsx', 'export const x = "";\n');
       const remote = createConnection();
       mockDiagnosticsResponses(remote);
@@ -3163,6 +3433,11 @@ describe('NativeLspService disk document synchronization', () => {
       // The JS/TS family widening is a relevance device only: a server
       // declaring `javascript` does not OWN `.ts`, so its empty report must
       // not back the typescript server's -32601 refusal on main.ts.
+      //
+      // 日本語
+      // JavaScript と TypeScript を同じ系統に広げる処理は、関連性の判定だけに使います。
+      // javascript を宣言したサーバーの担当に .ts は含まれません。
+      // その空レポートは、main.ts に対する TypeScript サーバーの -32601 の応答を補う根拠にはなりません。
       const [tsPath] = addFile('main.ts', 'const x: number = "";\n');
       const jsTools = createConnection();
       mockDiagnosticsResponses(jsTools);
@@ -3243,6 +3518,13 @@ describe('NativeLspService disk document synchronization', () => {
       // refusal excused out of `failures` must still veto when nothing that
       // could own the file answered — otherwise a broken file certifies
       // clean.
+      //
+      // 日本語
+      // main.cpp を担当できるのは clangd だけで、応答は -32601 です。
+      // pyright は担当を宣言していないファイルに空のレポートを返します。
+      // 非対応は failures から除外されますが、担当し得るサーバーからの有効な応答がない場合は、
+      // 問題なしの判定を防ぐ必要があります。
+      // その判定がなければ、問題のあるファイルが問題なしと表示されます。
       const [cppPath] = addFile('main.cpp', 'int main() { return 1 }\n');
       const pyright = createConnection();
       mockDiagnosticsResponses(pyright);
@@ -3266,6 +3548,11 @@ describe('NativeLspService disk document synchronization', () => {
       // The pyright entry is keyed by server name, so its derived extension
       // set is unattributable and it counts as relevant — but it declares
       // `pyright`, not `typescript`, so it is no owner of main.ts either.
+      //
+      // 日本語
+      // pyright の項目はサーバー名がキーになっています。
+      // そこから担当拡張子を特定できないため関連するものとして扱いますが、
+      // 宣言しているのは pyright なので、typescript の main.ts は担当しません。
       const [tsPath] = addFile('main.ts', 'const value: number = "";\n');
       const pyright = createConnection();
       mockDiagnosticsResponses(pyright);
@@ -3298,6 +3585,16 @@ describe('NativeLspService disk document synchronization', () => {
       // `.rs` and `.yml` are placeable this way, through their alias rows;
       // `.mts` is not placeable at all, so it falls back to the relevance
       // ledger rather than to a hard refusal.
+      //
+      // 日本語
+      // 担当の判定では、実際に応答したサーバーの言語宣言と、
+      // 対応表で該当の拡張子を特定できるかどうかを見ます。
+      // rust の別名に rs があるため、rust-analyzer は main.rs の担当サーバーです。
+      // 担当サーバーが返した空レポートが判定の根拠になります。
+      // プッシュ専用の別サーバーからの -32601 は非対応として failures から除外され、判定を無効にしません。
+      // .rs と .yml は別名の行から対応する言語を特定できます。
+      // .mts は対応を特定できないため、直ちに拒否するのではなく、
+      // 関連性の記録に基づいて判定します。
       const [rsPath] = addFile('main.rs', 'fn main() {}\n');
       const rustAnalyzer = createConnection();
       mockDiagnosticsResponses(rustAnalyzer);
@@ -3322,6 +3619,9 @@ describe('NativeLspService disk document synchronization', () => {
 
     it('still reports a real problem when a push-only sibling answers -32601', async () => {
       // Excusing the refusal must not blunt the answer that was retrieved.
+      //
+      // 日本語
+      // 非対応の拒否を除外しても、取得した応答の内容は失わないことを確認します。
       const [brokenPath] = addFile('broken.ts', 'const value: number = "";\n');
       const tsgo = createConnection();
       mockDiagnosticsResponses(tsgo, [
@@ -3345,6 +3645,11 @@ describe('NativeLspService disk document synchronization', () => {
         // -32601 is the only code that proves the method is not implemented.
         // An invalid request or an internal error means the server could own
         // the file and did not analyze it, so the veto stands.
+        //
+        // 日本語
+        // メソッドが未実装と判断できるコードは -32601 だけです。
+        // 不正なリクエストや内部エラーの場合、担当できるサーバーが
+        // ファイルを解析できなかった可能性があるので、問題なしの判定はできません。
         const tsgo = createConnection();
         mockDiagnosticsResponses(tsgo);
         withServers([
@@ -3366,6 +3671,11 @@ describe('NativeLspService disk document synchronization', () => {
       // Nothing else answered, so the refusal cannot be excused: an empty
       // result would certify a file no server analyzed. The wording says what
       // the server actually did rather than reporting an opaque failure.
+      //
+      // 日本語
+      // 他に応答したサーバーがないため、この拒否は無視できません。
+      // 空の結果では、どのサーバーも解析していないファイルを問題なしと判定してしまいます。
+      // 理由が分からない汎用エラーの代わりに、サーバーで実際に起きたことを伝えます。
       withServers([
         ['tsls', serverOn('tsls', ['typescript'], refusingConnection(-32601))],
       ]);
@@ -3385,6 +3695,13 @@ describe('NativeLspService disk document synchronization', () => {
       // result. Without the family widening the refusal reads as no-owner and
       // the message claims no configured server covers a file tsls was asked
       // about.
+      //
+      // 日本語
+      // typescript の宣言は JavaScript 系にも対応するため、tsls は App.jsx の妥当な候補です。
+      // tsls が拒否したことは、結果が空だった理由になります。
+      // 同じ言語系まで判定を広げなければ、この拒否は担当なしと見なされます。
+      // すると、実際には tsls に照会したファイルについて、
+      // 設定済みサーバーが対応していないというメッセージが出ます。
       const [jsxPath] = addFile('App.jsx', 'export const x = "";\n');
       withServers([
         ['tsls', serverOn('tsls', ['typescript'], refusingConnection(-32601))],
@@ -3407,6 +3724,11 @@ describe('NativeLspService disk document synchronization', () => {
       // reason the refusal still has to appear: it explains why that server
       // said nothing, and dropping it would name only the sibling that
       // crashed.
+      //
+      // 日本語
+      // 非対応はハードエラーではありませんが、別の理由で判定が拒否される場合には記載が必要です。
+      // そのサーバーが診断結果を返さなかった理由が分かるためです。
+      // 省略すれば、クラッシュした別のサーバーの名前しか伝わりません。
       const dead = createConnection();
       dead.request.mockRejectedValue(new Error('crash on startup'));
       withServers([
@@ -3434,6 +3756,10 @@ describe('NativeLspService disk document synchronization', () => {
     it("lets an irrelevant server's failed pull veto an unbacked workspace report", async () => {
       // The workspace leg stays unqualified: with no queried file there is
       // no relevance test, so any failed pull vetoes an empty report.
+      //
+      // 日本語
+      // ワークスペース全体の経路では対象ファイルを指定しないため、
+      // 関連性の判定は行わず、いずれかのプル要求が失敗した時点で空レポートを確定できません。
       mockDiagnosticsResponses(connection);
       const failingConnection = createConnection();
       failingConnection.request.mockRejectedValue(
@@ -3466,6 +3792,11 @@ describe('NativeLspService disk document synchronization', () => {
       // One entry normalizes to an empty report while a uri-less sibling
       // carrying a severity-1 error is dropped: the clean entry must not
       // absorb the loss.
+      //
+      // 日本語
+      // ある項目は空レポートに正規化されますが、別の項目には重大度1のエラーと uri の欠落があります。
+      // 後者の項目は除外されるため、前者の空レポートだけで
+      // 欠落した報告まで問題なしと判定しないことを確認します。
       connection.request.mockImplementation(async (method: string) =>
         method === 'workspace/diagnostic'
           ? {
@@ -3490,6 +3821,10 @@ describe('NativeLspService disk document synchronization', () => {
     it('rejects workspaceDiagnostics when every inner item fails normalization', async () => {
       // The file entry has a uri, so the outer entry survives, but its only
       // reported problem lacks a range and normalizes away.
+      //
+      // 日本語
+      // ファイル項目に uri があるため、外側の項目は残ります。
+      // その唯一の指摘には範囲がなく、正規化で除外されます。
       connection.request.mockImplementation(async (method: string) =>
         method === 'workspace/diagnostic'
           ? {
@@ -3517,6 +3852,13 @@ describe('NativeLspService disk document synchronization', () => {
       // and nothing answered, so the empty result would certify a file no
       // server analyzed. The rejection states the coverage fact rather than
       // blaming a server that could never own the file.
+      //
+      // 日本語
+      // 設定済みの唯一のサーバーは python だけを宣言しています。
+      // main.ts へのプル要求の失敗は無関係として除外されますが、ほかには問い合わせていません。
+      // どこからも有効な応答がなく、空の結果では未解析のファイルを問題なしと判定してしまいます。
+      // 拒否の文言は担当範囲の状況を伝えます。
+      // もともとファイルを担当できないサーバーの障害としては伝えません。
       const failingConnection = createConnection();
       failingConnection.request.mockRejectedValue(
         new Error('method not found'),
@@ -3550,6 +3892,11 @@ describe('NativeLspService disk document synchronization', () => {
       // A disposed connection resolves `undefined` instead of rejecting; the
       // excused server's non-answer must not suppress the coverage fallback
       // either.
+      //
+      // 日本語
+      // 破棄済みの接続は拒否の代わりに undefined で解決します。
+      // 無関係として除外したサーバーから有効な応答がなければ、
+      // 担当範囲のフォールバック判定を抑止しないことを確認します。
       const silentConnection = createConnection();
       silentConnection.request.mockResolvedValue(undefined);
       withServers([
@@ -3581,6 +3928,12 @@ describe('NativeLspService disk document synchronization', () => {
       // authoritative empty report, so its answer is the backing the gate
       // requires: for a placeable extension the gate demands a positively
       // owning answerer, and this one provides it.
+      //
+      // 日本語
+      // 照会先のサーバーは READY で、JavaScript と TypeScript 系の担当です。
+      // 担当サーバーとして有効な空レポートを返すので、必要な判定根拠が揃います。
+      // 拡張子から言語を特定できる場合、明確に担当するサーバーの応答が必要です。
+      // このサーバーはその条件を満たします。
       const jsFile = path.join(directory, 'index.js');
       fs.writeFileSync(jsFile, 'const a = 1;\n');
       mockDiagnosticsResponses(connection);
@@ -3597,6 +3950,11 @@ describe('NativeLspService disk document synchronization', () => {
       // The sole configured server is READY and returns an authoritative empty
       // report, so nothing failed and nothing was skipped — but it declares
       // python only, so its report says nothing about main.ts.
+      //
+      // 日本語
+      // 設定済みサーバーは1台だけで、READY 状態で有効な空レポートを返します。
+      // 失敗やスキップはありませんが、宣言する言語は python だけです。
+      // このレポートから main.ts の状態は判断できません。
       withServers([
         [
           'pyright',
@@ -3625,6 +3983,12 @@ describe('NativeLspService disk document synchronization', () => {
       // LANGUAGE_ID_TO_EXTENSIONS only because the ID already equals the
       // extension, so it is just as attributable: a lone clangd still cannot
       // certify main.ts clean.
+      //
+      // 日本語
+      // 前の Python 専用サーバーと同じ検証を cpp について行います。
+      // LANGUAGE_ID_TO_EXTENSIONS に cpp がないのは、言語 ID と拡張子がすでに一致するためです。
+      // この場合も担当は同じように特定できるので、clangd だけでは
+      // main.ts を問題なしと判定できません。
       withServers([
         [
           'clangd',
@@ -3654,6 +4018,11 @@ describe('NativeLspService disk document synchronization', () => {
         // The diagnostics-local tables place `.h` and `.mts`; an extensionless
         // name remains undecidable. In both cases the declared server's
         // authoritative empty report must stand.
+        //
+        // 日本語
+        // 診断用の対応表では .h と .mts の言語を特定できます。拡張子がない場合は特定できません。
+        // どちらの場合も、対象言語を宣言したサーバーからの
+        // 空レポートを有効な判定根拠として扱います。
         const [targetPath] = addFile(fileName, 'export const value = 1;\n');
         const answerer = createConnection();
         mockDiagnosticsResponses(answerer);
@@ -3673,6 +4042,13 @@ describe('NativeLspService disk document synchronization', () => {
       // relevance alone. That is the residue recorded in
       // docs/design/lsp-disk-document-sync.md — pinned here so a later change
       // to the ownership rule cannot silently turn it into a refusal.
+      //
+      // 日本語
+      // 同じ判定の file: 以外のケースです。jdt://… の仮想ドキュメントには
+      // didOpen を送らないため、関連性の判定だけでサーバーの応答をそのまま返します。
+      // この例外は docs/design/lsp-disk-document-sync.md に記録されています。
+      // 将来の担当判定ルールの変更によって、
+      // 意図せず拒否されるようにならないことを確認します。
       const virtualUri = 'jdt://contents/Foo.java?=%2Fsrc';
       mockDiagnosticsResponses(connection);
       await expect(run(service.diagnostics(virtualUri))).resolves.toEqual([]);
@@ -3687,6 +4063,12 @@ describe('NativeLspService disk document synchronization', () => {
       // server provably cannot own main.go and is excused from the veto list
       // rather than counted as unreachable; gopls's authoritative empty report
       // stands.
+      //
+      // 日本語
+      // DIAGNOSTIC_LANGUAGE_IDS から .go の言語を特定できます。
+      // 停止中の Python サーバーは main.go を担当しないと判断できるため、
+      // 到達不能によって判定を阻むサーバーの一覧から除外します。
+      // 担当する gopls の空レポートは有効です。
       const [goPath] = addFile('main.go', 'package main\n');
       const gopls = createConnection();
       mockDiagnosticsResponses(gopls);
@@ -3733,6 +4115,15 @@ describe('NativeLspService disk document synchronization', () => {
         // `javascript`/`javascriptreact` serve no `.ts` at all while the
         // family widening stays one-directional, and `kotlin` reaches `.kt`
         // only through an alias row.
+        //
+        // 日本語
+        // 準備済みのサーバーが .ts に応答し、停止中の他のサーバーはどれも担当しないと判断できます。
+        // python のケースを無関係として除外するには、照会した URI が必要です。
+        // unreachableDiagnosticServers の第3引数を削除すると、
+        // このケースではふたたび判定が拒否されます。cpp、java、go は拡張子と同じ ID です。
+        // javascript と javascriptreact は .ts を担当しません。
+        // 言語系を広げる方向は一方向だけで、kotlin は
+        // 別名の行から .kt に対応します。
         mockDiagnosticsResponses(connection);
         const failedSibling: LspServerHandle = {
           ...handle,
@@ -3761,6 +4152,13 @@ describe('NativeLspService disk document synchronization', () => {
       // reaches the owner set only through its alias row. That row carries the
       // language ID as well as `.rs`, so the downed sibling is still provably
       // unable to own main.ts and the ready server's empty report stands.
+      //
+      // 日本語
+      // 上の言語 ID と拡張子が一致するケースについて、extensionToLanguage 側も検証します。
+      // マッピングがあると拡張子の取得にはキーを使うため、
+      // rust が担当集合に入る根拠は別名の行だけです。
+      // この行には言語 ID と .rs の両方があるため、停止中のサーバーは
+      // main.ts を担当しないと判断できます。準備済みのサーバーの空レポートは有効です。
       mockDiagnosticsResponses(connection);
       const failedSibling: LspServerHandle = {
         ...handle,
@@ -3788,6 +4186,12 @@ describe('NativeLspService disk document synchronization', () => {
       // no attributable extension, so the relevance rule fails CLOSED: the
       // downed server keeps its veto on the `.py` query and its failure is
       // named, instead of the sibling's empty report certifying the file.
+      //
+      // 日本語
+      // .lsp.json のキーは正規化されずに languages に入ります。
+      // "Python" からは担当拡張子を特定できず、安全側に倒すため、
+      // 停止中のサーバーは .py への照会の判定を引き続き阻み、その失敗を表示します。
+      // 別のサーバーの空レポートだけで問題なしとは判定しません。
       addFile('main.py', 'x = 1\n');
       mockDiagnosticsResponses(connection);
       const failingConnection = createConnection();
@@ -3829,6 +4233,12 @@ describe('NativeLspService disk document synchronization', () => {
       // must derive `ts` on the OWNER side exactly like `typescript` does, or
       // its authoritative empty report stops backing main.ts and the
       // sibling's -32601 refusal flips a clean file to a hard tool error.
+      //
+      // 日本語
+      // 小文字への正規化で結果が変わるケースです。TypeScript が
+      // typescript と同じように、担当判定で ts に対応する必要があります。
+      // そうならなければ、担当サーバーの空レポートが main.ts の判定根拠から外れ、
+      // 別のサーバーの -32601 によって問題のないファイルがツールエラーになります。
       const [tsPath] = addFile('main.ts', 'const x: number = 1;\n');
       const answerer = createConnection();
       mockDiagnosticsResponses(answerer);
@@ -3852,6 +4262,12 @@ describe('NativeLspService disk document synchronization', () => {
       // `typescript` handle keeps its veto on an `index.js` query instead of
       // being excused by a `{ts,tsx}` declaration; the sibling's empty report
       // is no backing for a file the downed server owned.
+      //
+      // 日本語
+      // typescript-language-server は .js も担当します。
+      // そのため typescript のハンドルが FAILED なら、index.js の照会の判定は成立しません。
+      // 宣言上の拡張子が {ts,tsx} でも無関係にはできません。
+      // 別のサーバーの空レポートでは、停止中のサーバーが担当するファイルの状態を判断できません。
       addFile('index.js', 'const a = 1;\n');
       const failedHandle: LspServerHandle = {
         ...handle,
@@ -3888,6 +4304,11 @@ describe('NativeLspService disk document synchronization', () => {
       // Only a python server is configured and it is down; querying main.ts
       // must still fail hard, but must name the real state instead of
       // pointing at pyright.
+      //
+      // 日本語
+      // 設定済みのサーバーは Python 専用で、停止しています。main.ts への照会は失敗する必要があります。
+      // エラーには実際の担当範囲を示します。
+      // pyright の停止を原因として挙げる必要はありません。
       const failedPythonHandle: LspServerHandle = {
         ...handle,
         config: { ...handle.config, name: 'pyright', languages: ['python'] },
@@ -3910,6 +4331,11 @@ describe('NativeLspService disk document synchronization', () => {
       // `.lsp.json` keys reach `languages` unvalidated, so a `pyright` key
       // derives the guess `{'pyright'}`. That set proves nothing about
       // main.py, so its authoritative empty report cannot certify the file.
+      //
+      // 日本語
+      // .lsp.json のキーは検証されずに languages に入ります。
+      // キーが pyright の場合、推測した拡張子集合は {'pyright'} です。
+      // この集合では main.py を担当すると判断できないため、サーバーの空レポートで問題なしとは判定できません。
       addFile('main.py', 'x = 1\n');
       withServers([
         [
@@ -3947,6 +4373,11 @@ describe('NativeLspService disk document synchronization', () => {
         // The unattributed guess must not excuse the failed server from the
         // veto: it really could own main.py, so the sibling's empty report is
         // no backing and the recorded cause has to reach the user.
+        //
+        // 日本語
+        // 推測だけで担当不明になっている場合は、失敗したサーバーを無関係として除外できません。
+        // 実際には main.py を担当する可能性があり、別のサーバーの空レポートは判定の根拠になりません。
+        // 記録した原因をユーザーに伝える必要があります。
         addFile('main.py', 'x = 1\n');
         withServers([
           [

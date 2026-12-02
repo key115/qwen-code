@@ -10,6 +10,7 @@ import { isDeepStrictEqual } from 'node:util';
 /**
  * Type representing an object that may contain Symbol keys for comments.
  */
+// コメントを保持する Symbol キーを含み得るオブジェクトの型。
 export type CommentedRecord = Record<string | symbol, unknown>;
 export type CommentJsonPath = string | readonly string[];
 
@@ -91,6 +92,11 @@ export function getCommentJsonProperty(
  * available, otherwise to the previous sibling's trailing comments, otherwise
  * to the container's leading/trailing comments.
  */
+// comment-json で解析したオブジェクトからプロパティを
+// 削除するとき、そこに付いた前後のコメントが消えないよう移し替える。
+// 次の兄弟があればその直前、なければ前の兄弟の
+// 直後にコメントを付け直す。どちらもなければ、
+// 親の冒頭または末尾に付ける。
 function preserveCommentsOnPropertyDeletion(
   container: Record<string, unknown>,
   propName: string,
@@ -215,6 +221,11 @@ export function deleteCommentJsonProperty(
  * - Recursively applies to nested objects
  * - Preserves comments when deleting keys
  */
+// 省略されたキーを削除し、base を desired に一致させる。
+// - desired のキーを追加または更新する。
+// - desired にないキーを base から削除する。
+// - 入れ子のオブジェクトにも再帰的に適用する。
+// - キーを削除してもコメントを保持する。
 function applyKeyDiff(
   base: Record<string, unknown>,
   desired: Record<string, unknown>,
@@ -248,6 +259,7 @@ function applyKeyDiff(
       );
     } else if (isArr && isBaseArr) {
       // In-place mutate arrays to preserve array-level comments on CommentArray
+      // CommentArray 自体に付いたコメントを保持するため、配列はその場で更新する。
       const baseArr = baseVal as unknown[];
       const desiredArr = nextVal as unknown[];
       baseArr.length = 0;

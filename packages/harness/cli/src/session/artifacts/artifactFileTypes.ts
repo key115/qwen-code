@@ -12,6 +12,9 @@ import * as path from 'node:path';
  * present_files calls carry an authoritative delivery intent and may register
  * other regular files with an unspecified MIME type.
  */
+// CLI が成果物を自動検出する際の対象判定。
+// 明示的な present_files 呼び出しは受け渡すファイルの確定指定なので、
+// MIME タイプが未指定の通常ファイルも登録できる。
 const DISCOVERABLE_MIME_BY_EXTENSION: Readonly<Record<string, string>> = {
   '.md': 'text/markdown',
   '.markdown': 'text/markdown',

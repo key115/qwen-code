@@ -97,6 +97,9 @@ public class WorkspaceProfileLifecycleVerifier {
         // close invariants are the settled executions and owed file history
         // already verified above, so it settles like MCP. External-files keeps
         // v1 and never reaches this v2 resource phase.
+        // D3。通常の files プロファイルには Shell のキャプチャ、公開、監視はない。クローズに必要なのは上
+        // で検証済みの実行確定と記録すべきファイル履歴なので、MCP と同様に確定する。external-files は
+        // v1 のままで、この v2 のリソース処理段階には到達しない。
         if (WorkspaceToolProfiles.FILES.equals(profile)) {
             return;
         }
@@ -279,6 +282,8 @@ public class WorkspaceProfileLifecycleVerifier {
 
     private Set<String> backgroundCalls(OperationRecord operation) {
         // Detached output is verified against its record and physical exit, not a foreground receipt.
+        // 切り離し型の出力は、フォアグラウンドの受領記録ではなく、その出力の記録と実体の終了に照らして
+        // 検証する。
         var calls = new HashSet<String>();
         for (String domain : List.of("child_run", "monitor_run")) {
             for (JsonNode record : records.listRecords(operation.tenantId(), operation.sessionId(), domain)) {

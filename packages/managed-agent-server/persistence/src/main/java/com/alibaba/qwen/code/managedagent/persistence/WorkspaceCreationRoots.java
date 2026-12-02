@@ -146,6 +146,8 @@ final class WorkspaceCreationRoots {
             createDirectory(root);
             if (!"Mac OS X".equals(System.getProperty("os.name"))) {
                 // OpenJDK's native guard refuses birth time equal to mtime; this is our new owned root.
+                // OpenJDK のネイティブ側の検査は作成時刻が更新時刻と等しい場合に拒否する。
+                // ここは自分たちが新たに作成して所有するルートである。
                 Files.setLastModifiedTime(root, FileTime.fromMillis(1));
             }
             return root;

@@ -7,6 +7,9 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 
 // ─── Hoisted mocks for shell-utils ──────────────────────────────
+//
+// 日本語
+// ─── shell-utils 用に巻き上げて登録するモック ───
 const hoistedExecCommand = vi.hoisted(() => vi.fn());
 const hoistedIsCommandAvailable = vi.hoisted(() => vi.fn());
 
@@ -94,6 +97,10 @@ describe('iterm-it2', () => {
     ])('%s', async (_title, skipped, command, args) => {
       // isIt2Available() → false; `skipped` earlier installers (uv, pipx)
       // unavailable; this installer available; install succeeds; recheck → true
+      //
+      // 日本語
+      // isIt2Available() は最初 false を返します。先に試して `skipped` となるインストーラー（uv、pipx）は
+      // 利用できません。今回のインストーラーは使用可能で、インストールに成功し、再確認で true になります。
       availableOnce(false, ...Array<boolean>(skipped).fill(false), true);
       execReturns(0);
       availableOnce(true);

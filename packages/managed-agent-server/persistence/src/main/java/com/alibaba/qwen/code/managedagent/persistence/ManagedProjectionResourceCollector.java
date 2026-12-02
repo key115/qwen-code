@@ -7,7 +7,9 @@ import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionTemplate;
 
-/** Reclaims released public projection bodies, including those of still-live Sessions. */
+/** Reclaims released public projection bodies, including those of still-live Sessions.
+ * 解放済みの公開射影の本体を回収する。まだ存続中の Session の本体も対象に含む。
+ */
 final class ManagedProjectionResourceCollector {
     private static final int BATCH = 32;
     private static final String KINDS = "X'6d616e616765642d6d6573736167652d7061727473',"
@@ -24,6 +26,8 @@ final class ManagedProjectionResourceCollector {
 
     static void release(JdbcTemplate jdbc, String tenant, String session, String kind, String owner) {
         // Readers can still hold this body's old read view; collection waits for their leases.
+        // 読み取り側がこの本体の古い読み取りビューを保持している場合があるので、リースが終わってから回収
+        // する。
         jdbc.update(
                 "UPDATE ma_resource SET retention_until = " + ManagedSchemaTime.SQL_NOW + " WHERE tenant_id = ? AND session_id = ?"
                         + " AND kind IN ("
@@ -75,6 +79,7 @@ final class ManagedProjectionResourceCollector {
         if (!refs.isEmpty()) {
             // Whichever owner still references it will mark it again when that reference is
             // released.
+            // まだ参照している所有者がいれば、その参照を解放するときに再び回収対象として印を付ける。
             jdbc.update(
                     "UPDATE ma_resource SET retention_until = NULL WHERE tenant_id = ? AND session_id = ? AND resource_id = ?",
                     tenant, session, resourceId);
@@ -113,6 +118,8 @@ final class ManagedProjectionResourceCollector {
         }
         // SQL inline deletion and its non-referenceable tombstone commit atomically; no external
         // I/O.
+        // SQL 内の本体の削除と、それ以上参照できないことを示す削除記録はアトミックにコミットする。
+        // 外部への入出力はない。
         return jdbc.update(
                         "UPDATE ma_resource SET inline_bytes = NULL, state = 'COLLECTED',"
                                 + " retention_until = NULL WHERE tenant_id = ? AND session_id = ? AND resource_id = ?",

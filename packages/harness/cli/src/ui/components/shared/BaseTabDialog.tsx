@@ -39,26 +39,40 @@ import { useTerminalSize } from '../../hooks/useTerminalSize.js';
 /**
  * A single tab definition for BaseTabDialog.
  */
+// BaseTabDialog のタブ1つ分の定義。
 export interface TabItem {
   /** Unique identifier for this tab */
+  // タブを一意に識別する値。
   key: string;
   /** Display label shown in the tab bar */
+  // タブバーに表示するラベル。
   label: string;
 }
 
 /**
  * Props for the BaseTabDialog component.
  */
+// BaseTabDialog コンポーネントに渡すプロパティ。
 export interface BaseTabDialogProps {
   /** Command title shown before the tabs (e.g. "Model", "Settings") */
+  // タブの前に表示するコマンドのタイトル。
+  // 例は Model や Settings。
   title?: string;
   /** Tab definitions (default: [] — no tab bar) */
+  // タブの定義。
+  // 既定は空配列で、タブバーを表示しない。
   tabs?: TabItem[];
   /** Currently active tab key (default: '') */
+  // 現在選択中のタブのキー。
+  // 既定は空文字列。
   activeKey?: string;
   /** Called when the user switches tabs (default: no-op) */
+  // ユーザーがタブを切り替えたときに呼ぶ。
+  // 既定では何もしない。
   onTabChange?: (key: string) => void;
   /** Content to render below the tab bar (typically the active tab's body) */
+  // タブバーの下に描画する内容。
+  // 通常は選択中のタブの本文。
   children: React.ReactNode;
   /**
    * Footer hint text.
@@ -66,12 +80,20 @@ export interface BaseTabDialogProps {
    * - If omitted, hints are auto-collected from registered action handlers
    *   and the extraHints prop.
    */
+  // フッターの操作案内。
+  // 文字列を渡せばそのまま描画し、省略すれば登録されたアクションハンドラーと extraHints から案内を集める。
   footer?: string;
   /** Whether the tab navigation is active (default: true) */
+  // タブ間の移動を有効にするか。
+  // 既定は true。
   isActive?: boolean;
   /** Whether to show the separator line below the tab bar (default: true) */
+  // タブバーの下に区切り線を表示するか。
+  // 既定は true。
   showSeparator?: boolean;
   /** Whether to show the content area below the tab bar (default: true) */
+  // タブバーの下に本文領域を表示するか。
+  // 既定は true。
   showContent?: boolean;
   /**
    * 开启后保留页签内容区高度，防止切换到较矮页签时布局收缩。
@@ -95,6 +117,11 @@ export interface BaseTabDialogProps {
    * *child* handlers too, which would steal Left/Right from the custom model wizard
    * inside the Custom tab.
    */
+  // 左右の矢印でもタブを切り替えるか。
+  // 既定は true。
+  // モデル選択で推論の強度を調整する場合など、本文が両矢印を使うときは false にする。
+  // Tab と Shift+Tab はどちらの場合もタブを移動できる。
+  // 本文側の優先順位を上げる方式では、親が prepend したハンドラーが子よりも先になり、カスタムタブ内のモデル設定ウィザードから左右キーを奪うため、明示的に無効化する方式を使う。
   arrowTabNavigation?: boolean;
   /**
    * Minimum number of terminal rows reserved for the footer hint.
@@ -105,6 +132,10 @@ export interface BaseTabDialogProps {
    * columns) would make the whole dialog grow and shrink by a row. Reserving
    * the tallest variant up front keeps the wrap without the jitter.
    */
+  // フッターの案内用に確保する端末の最小行数。
+  // フッターは高さをそろえたタブパネルの外で描画し、Text は切り詰めず折り返す。
+  // モデル選択で現在の行のうち調整可能な列名を出す場合など、移動によって案内の長さが変わると、ダイアログ全体の高さが1行ずつ伸縮する。
+  // 最も高い場合の行数を先に確保し、折り返しを保ったまま揺れを抑える。
   footerMinHeight?: number;
   /**
    * Map of tab key → panel ReactNode.
@@ -118,19 +149,25 @@ export interface BaseTabDialogProps {
    * }}
    * ```
    */
+  // 例
   tabPanels?: Record<string, React.ReactNode>;
 
   // ─── Unified keyboard behavior props ───
+  // キーボード操作を共通に扱うためのプロパティ。
 
   /**
    * Optional close handler. When provided, Esc is automatically handled
    * so child components don't need to register their own Esc handler.
    */
+  // 閉じる操作を扱う任意のハンドラー。
+  // 指定すれば自動で Esc を処理するので、子がそれぞれ登録する必要はない。
   onClose?: () => void;
 
   /**
    * Separator character between the title and tabs (default: '·').
    */
+  // タイトルとタブの間の区切り文字。
+  // 既定は中点の ·。
   titleSeparator?: string;
 
   /**
@@ -138,15 +175,20 @@ export interface BaseTabDialogProps {
    * between each tab (e.g. "Title · Content > Email > Submit").
    * Default: false — tabs are shown side by side without separators.
    */
+  // true ならタブを順序のある手順として扱い、各タブの間を > で区切る。
+  // 既定の false では区切り文字を入れず横に並べる。
   orderedTabs?: boolean;
 
   /**
    * Extra shortcut hints to display in the auto-generated footer.
    * Only used when `footer` prop is not provided.
    */
+  // 自動生成するフッターに追加するショートカット案内。
+  // footer を明示していない場合にだけ使う。
   extraHints?: ShortcutHint[];
 
   /** Optional P1-localized labels for the auto-generated tab/close hints. */
+  // 自動生成するタブ移動と閉じる操作の案内に、P1 で翻訳したラベルを任意で指定できる。
   defaultHintLabels?: {
     goBack?: string;
     tabSwitch?: string;
@@ -157,8 +199,12 @@ export interface BaseTabDialogProps {
    * When provided, the entire dialog is wrapped in a rounded border with this color.
    * Useful for warning/attention dialogs (e.g. borderColor={theme.status.warning}).
    */
+  // 外枠の任意の色。
+  // 指定するとダイアログ全体をその色の角丸枠で囲む。
+  // テーマの警告色を使うなど、警告や注意を示すダイアログで利用できる。
   borderColor?: string;
   /** Whether keyboard tab navigation wraps at the endpoints. */
+  // キーボードでタブを移動し、端に達したら反対側に回り込むか。
   wrapTabs?: boolean;
 }
 
@@ -184,6 +230,14 @@ export interface BaseTabDialogProps {
  *   height is locked to the tallest measured panel.
  * - 未提供 tabPanels 时，保留已显示活动内容的最大高度。
  */
+// 汎用のタブ付きコンテナ。
+// タイトルを指定すると、タブの前に「Title > [ActiveTab]  InactiveTab」の形で表示する。
+// 選択中のタブは背景を強調し、太字とアクセント色を使う。
+// 他のタブは通常の文字と副次色で表示する。
+// 区切り線は端末幅いっぱいに引き、必要に応じて薄い色に斜体を組み合わせたショートカット案内をフッターに表示する。
+// 左右の矢印キー、Tab、Shift+Tab で移動でき、インラインのタブ移動リデューサーと Dialog コンテキストのアクションハンドラーが操作を扱う。
+// equalizeTabHeight と tabPanels の指定時は、初回に全パネルを描画して本来の高さを測り、以後は選択中のパネルだけを表示してコンテナを測定した最大の高さに固定する。
+// tabPanels がなければ、これまでに表示した内容の最大の高さを保つ。
 export function BaseTabDialog({
   title,
   tabs = [],
@@ -240,6 +294,8 @@ export function BaseTabDialog({
 // Inlined from the removed useTabNavigationBehavior hook since BTD is the
 // only consumer and only needs goToNextTab / goToPrevTab callbacks.
 // ---------------------------------------------------------------------------
+// タブ移動用のリデューサーが BaseTabDialog の現在のタブ番号を管理する。
+// 以前の useTabNavigationBehavior はこのコンポーネントしか使わず、次と前のタブへ移動するコールバックだけ必要だったため、内部にまとめた。
 
 interface TabNavState {
   currentIndex: number;
@@ -298,6 +354,9 @@ function tabNavReducer(state: TabNavState, action: TabNavAction): TabNavState {
 // 1. Tab navigation (dialog:tab:next/previous, dialog:navigate:left/right)
 // 2. Escape (dialog:escape → onClose, when provided)
 // ---------------------------------------------------------------------------
+// useBTDKeyboardHandlers は Dialog コンテキストと、Esc・タブ移動のアクションハンドラーを登録する。
+// 子は useRegisterActionHandlers や useRegisterFallbackHandler で自身のハンドラーを同じコンテキストに登録する。
+// BaseTabDialog が扱うのは前後のタブおよび左右の移動と、onClose が渡されたときの Esc だけ。
 
 function useBTDKeyboardHandlers({
   tabs,
@@ -319,13 +378,16 @@ function useBTDKeyboardHandlers({
 }): { tabNavHints: ShortcutHint[] } {
   // Register Dialog keyboard context so context routing resolves Dialog
   // actions (escape, tab nav, etc.) when this dialog is active.
+  // ダイアログの表示中に Esc やタブ移動などの Dialog アクションが解決されるよう、Dialog キーボードコンテキストを登録する。
   useRegisterKeyboardContext('Dialog', isActive);
 
   // Build action handlers for tab navigation + optional escape
+  // タブ移動と、指定があれば Esc のアクションハンドラーを組み立てる。
   const actionHandlers = useMemo(() => {
     const handlers: Record<string, () => boolean | void> = {};
 
     // Escape handling
+    // Esc の処理。
     if (onClose) {
       handlers['dialog:escape'] = () => {
         onClose();
@@ -334,6 +396,7 @@ function useBTDKeyboardHandlers({
     }
 
     // Tab navigation (only when there are multiple tabs)
+    // 複数のタブがある場合だけタブ移動を扱う。
     if (tabs.length > 1) {
       handlers['dialog:tab:next'] = () => {
         tabNavActions.goToNextTab();
@@ -345,6 +408,7 @@ function useBTDKeyboardHandlers({
       };
       // Arrow tab-switching is opt-out: a dialog body that needs Left/Right
       // for itself passes arrowTabNavigation={false}.
+      // 本文が左右の矢印を使いたい場合は、arrowTabNavigation に false を渡して、既定の矢印によるタブ切り替えを無効にする。
       if (arrowTabNavigation) {
         handlers['dialog:navigate:left'] = () => {
           tabNavActions.goToPrevTab();
@@ -363,6 +427,7 @@ function useBTDKeyboardHandlers({
   useRegisterActionHandlers('Dialog', actionHandlers, isActive);
 
   // Collect hints
+  // 操作案内を集める。
   const tabNavHints = useMemo<ShortcutHint[]>(() => {
     const hints: ShortcutHint[] = [];
     if (!isActive) return hints;
@@ -377,6 +442,7 @@ function useBTDKeyboardHandlers({
         label:
           defaultHintLabels?.tabSwitch ??
           // "Tab/<-> switch" would be a lie once the body owns the arrows.
+          // 左右の矢印を本文が使う場合、矢印でもタブを切り替えられるという案内は正しくない。
           (arrowTabNavigation
             ? SHORTCUT_HINTS.TAB_SWITCH
             : SHORTCUT_HINTS.TAB_ONLY_SWITCH),
@@ -412,6 +478,7 @@ function BaseTabDialogInner({
   wrapTabs = true,
 }: BaseTabDialogProps): React.JSX.Element {
   // Track measured heights for each tab panel (used when equalizeTabHeight is on)
+  // equalizeTabHeight が有効な場合のために、各タブパネルの実測した高さを保持する。
   const [tabHeights, setTabHeights] = useState<Record<string, number>>({});
   const [measured, setMeasured] = useState(false);
 
@@ -463,6 +530,7 @@ function BaseTabDialogInner({
   useEffect(() => () => activeHeightObserverRef.current?.disconnect(), []);
 
   // --- Tab navigation state (inline reducer) ---
+  // 内部のリデューサーで管理するタブ移動の状態。
 
   const activeIndex = Math.max(
     0,
@@ -476,6 +544,7 @@ function BaseTabDialogInner({
   });
 
   // Re-initialise when tab count or active key changes
+  // タブ数または現在のタブのキーが変わったら初期化し直す。
   const prevTabCountRef = useRef(tabs.length);
   const prevActiveIndexRef = useRef(activeIndex);
 
@@ -494,6 +563,7 @@ function BaseTabDialogInner({
   }, [tabs.length, activeIndex]);
 
   // Fire onTabChange after reducer state transitions
+  // リデューサーの状態が遷移した後で onTabChange を呼ぶ。
   useEffect(() => {
     if (tabNavState.pendingTabChange) {
       const tab = tabs[tabNavState.currentIndex];
@@ -532,12 +602,15 @@ function BaseTabDialogInner({
   });
 
   // Read context-registered hints from child components (via HintRegistryProvider)
+  // HintRegistryProvider を通じて子コンポーネントがコンテキストに登録した案内を読む。
   const contextHints = useRegisteredHints();
 
   // Determine footer content: explicit string prop > auto-generated from hints
+  // フッターの内容は、指定された文字列を優先し、なければ案内から自動生成する。
   const footerText = useMemo(() => {
     if (footer) return footer;
     // Merge tab-nav hints + context-registered hints + extra hints
+    // タブ移動の案内、コンテキストに登録された案内、追加の案内を統合する。
     const allHints = [
       ...tabNavHints,
       ...contextHints,
@@ -545,6 +618,7 @@ function BaseTabDialogInner({
     ].sort((a, b) => a.order - b.order);
     if (allHints.length === 0) return undefined;
     // Deduplicate by label
+    // ラベルが重なる案内を1つにまとめる。
     const seen = new Set<string>();
     const unique: ShortcutHint[] = [];
     for (const h of allHints) {
@@ -558,7 +632,7 @@ function BaseTabDialogInner({
 
   const innerContent = (
     <Box flexDirection="column" width="100%">
-      {/* Tab bar: Title > [ActiveTab]  InactiveTab */}
+      {/* Tab bar: Title > [ActiveTab]  InactiveTab（タブバーにはタイトル、選択中のタブ、ほかのタブを並べる。） */}
       <Box flexDirection="row" gap={1}>
         {title && tabs.length > 0 && (
           <>
@@ -602,7 +676,7 @@ function BaseTabDialogInner({
 
       {showSeparator && <HorizontalLine />}
 
-      {/* Content area */}
+      {/* Content area（本文の表示領域。） */}
       {showContent && (
         <Box
           flexDirection="column"
@@ -630,7 +704,7 @@ function BaseTabDialogInner({
         </Box>
       )}
 
-      {/* Footer hint */}
+      {/* Footer hint（フッターに表示する操作案内。） */}
       {footerText && (
         <Box
           paddingLeft={1}
@@ -649,6 +723,7 @@ function BaseTabDialogInner({
   );
 
   // Wrap in border if borderColor is specified
+  // borderColor を指定した場合は枠で囲む。
   if (borderColor) {
     return (
       <Box flexDirection="column" width="100%">
@@ -684,6 +759,10 @@ function BaseTabDialogInner({
  * Frame 2+ (display): Only the active panel renders. The parent container's
  * height is locked to the tallest measured panel via the `height` prop.
  */
+// 初回フレームで全タブのパネルを縦に積んで描き、本来の高さを測った後、選択したパネルだけを表示する内部処理。
+// 各パネルを ref 付きの Box で囲み、measureElement から高さを読めるようにする。
+// レイアウト後に結果を親へ渡し、measured が true になる。
+// 2フレーム目以降は選択中のパネルだけを描き、親の高さを height プロパティで実測値の最大に固定する。
 function EqualizedPanels({
   tabs,
   activeKey,
@@ -700,6 +779,7 @@ function EqualizedPanels({
   const refsMap = useRef<Record<string, DOMElement | null>>({});
 
   // Measure all panel heights after layout (synchronously via useLayoutEffect)
+  // useLayoutEffect を使い、レイアウト後に全パネルの高さを同期的に測定する。
   useLayoutEffect(() => {
     if (measured) return;
 
@@ -720,6 +800,8 @@ function EqualizedPanels({
 
   // Phase 1: render all panels stacked so we can measure each one's natural height.
   // This is visible for exactly one frame, then `measured` flips true.
+  // 最初は本来の高さを測るため全パネルを縦に重ねて描く。
+  // この表示は1フレームだけで、その後 measured を true にする。
   if (!measured) {
     return (
       <Box flexDirection="column">
@@ -739,5 +821,7 @@ function EqualizedPanels({
   }
 
   // Phase 2: only render the active panel. Parent container height is locked.
+  // 次に選択中のパネルだけを描く。
+  // 親コンテナーの高さは固定済み。
   return <Box flexDirection="column">{tabPanels[activeKey]}</Box>;
 }

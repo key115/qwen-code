@@ -7,6 +7,12 @@
 //!    to the target pid. Prefers `SLEventPostToPid` (SkyLight SPI) over the
 //!    public `CGEventPostToPid` to reach Catalyst/Chromium apps and trigger
 //!    the activity-monitor tickle required for live-input detection.
+//!
+//! macOS のバックグラウンド入力を合成する。
+//!
+//! 1. **AX アクション**（`element_index` を使う経路）。
+//! `AXUIElementPerformAction` による RPC だけで、非表示またはバックグラウンドの
+//! ウィンドウでも動作する。カーソルもフォーカスも移動させない。
 
 pub(crate) mod app_focus;
 pub(crate) mod app_pointer;
@@ -30,6 +36,9 @@ pub(crate) fn new_event_source() -> Result<core_graphics::event_source::CGEventS
     // HID state can deadlock inside SkyLight event construction for an isolated
     // user attached to another user's GUI session. Session events need no access
     // to hardware state; callers still select and guard their posting destination.
+    // 別のユーザーの GUI セッションにつないだ隔離ユーザーでは、HID の状態を使うと SkyLight の
+    // イベント作成中にデッドロックすることがある。セッションイベントはハードウェアの
+    // 状態へのアクセスを必要としない。送信先の選択と保護は引き続き呼び出し元が行う。
     CGEventSource::new(CGEventSourceStateID::CombinedSessionState)
 }
 

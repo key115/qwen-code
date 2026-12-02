@@ -1,4 +1,6 @@
 //! Compatibility lock for selected stable CLI and MCP fields from 0.12.6.
+//!
+//! 0.12.6 から安定している CLI と MCP の一部のフィールドについて互換性を確認する。
 
 use std::collections::HashSet;
 use std::process::Command;

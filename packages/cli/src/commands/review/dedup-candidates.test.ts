@@ -11,6 +11,10 @@
 // recover it. So these tests pin the conservative side of every rule — the
 // severity guard, the anchor window, the similarity bars, the stand-in
 // exclusion, the low-confidence exclusion — as hard as the drops themselves.
+// 検証前に過去の台帳と照合して重複を除くのは、誤りの影響を一方向に限れる場合だけ意味がある。
+// 候補を残しても検証へ進み、重複なら投稿直前にも除ける。
+// 一方、ここで外した候補はラウンドから消え、後で取り戻す経路がない。
+// そこで重大度、アンカーの距離、類似度、仮のパスや低確度の除外について、候補を外す側と同じく、残すべき側も厳密に確かめる。
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { createHash } from 'node:crypto';
@@ -90,6 +94,8 @@ function writeArtifact(
   // save-artifact persists the composed body verbatim, and compose-review
   // stamps the ledger marker into it — the marker is the only carrier of
   // the saving round the deferral fence keys on.
+  // save-artifact は compose-review が台帳マーカーを埋め込んだ投稿本文をそのまま保存する。
+  // 保留項目を採用できるかの基準である保存時のラウンドが分かるのは、このマーカーだけ。
   writeFileSync(
     join(reviewsDir, name),
     JSON.stringify({
@@ -135,6 +141,8 @@ function run(candidates: unknown, planOver: Record<string, unknown> = {}) {
   // Fresh-report semantics: the command deliberately accumulates onto a
   // same-diff report (pinned in its own describe below), so tests that call
   // this twice with opposing expectations start each call clean.
+  // 毎回新規のレポートとして検査する。
+  // コマンドは同じ差分のレポートには意図的に追記する（下で別途検査する）ため、異なる期待値で2度呼ぶテストでは、各回を空の状態から始める。
   rmSync(join(planDir, ledgerDedupReportName(PR)), { force: true });
   return runDedupCandidates({
     plan: writePlan(planOver),
@@ -210,12 +218,16 @@ describe('runDedupCandidates — matching against the posted work list', () => {
 
   it('the similarity bar tightens when either side has no line', () => {
     // Jaccard 6/10 = 0.6: enough beside a near anchor, not enough without one.
+    // Jaccard 係数は 6/10 = 0.6。
+    // 近いアンカーがあれば十分だが、なければ足りない。
     const A = 'alpha beta gamma delta epsilon zeta eta theta';
     const B = 'alpha beta gamma delta epsilon zeta iota kappa';
     writeLedger([entry({ title: A, line: 40 })]);
     expect(run([candidate({ title: B, line: 42 })]).droppedCount).toBe(1);
     // The symmetric cell: a lineless candidate against a lined entry takes
     // the lineless bar too — the anchored window cannot compare one side.
+    // 逆の組み合わせも同様。
+    // 行番号なしの候補と行番号ありの項目では片側だけで距離を比べられないので、行番号なしの厳しい基準を使う。
     expect(run([candidate({ title: B, line: undefined })]).droppedCount).toBe(
       0,
     );
@@ -247,6 +259,9 @@ describe('runDedupCandidates — matching against the posted work list', () => {
     // exclusion comparing the raw string lets ' (body)' through, where it
     // equals a genuinely new pathless candidate's '(body)' and drops it —
     // the exact false-drop direction the exclusion exists to close.
+    // candidateMatches は normalizePath で前後の空白を除いて比較する。
+    // 仮パスを除く処理だけ元文字列を使うと、先頭に空白のある (body) が通り、後で正規化して本当に新しいパスなし候補の (body) と一致し、誤って落としてしまう。
+    // それを防ぐための除外である。
     writeLedger([entry({ file: ' (body)' })]);
     expect(run([candidate({ file: '(body)' })]).droppedCount).toBe(0);
     writeLedger([entry({ file: '(unknown) ' })]);
@@ -255,9 +270,12 @@ describe('runDedupCandidates — matching against the posted work list', () => {
 
   it('both match bars are inclusive at their exact boundaries', () => {
     // Anchor distance exactly the tolerance still matches.
+    // アンカー間の距離が許容値ちょうどなら一致する。
     writeLedger([entry({ line: 40 })]);
     expect(run([candidate({ line: 45 })]).droppedCount).toBe(1);
     // Lineless Jaccard exactly 0.75: 3 shared tokens over a 4-token union.
+    // 行なしの Jaccard 係数がちょうど0.75。
+    // 和集合の4語中3語が共通。
     writeLedger([entry({ title: 'alpha beta gamma delta', line: undefined })]);
     expect(
       run([candidate({ title: 'alpha beta gamma', line: undefined })])
@@ -285,6 +303,8 @@ describe('runDedupCandidates — matching against the posted work list', () => {
     // narrowing it to the four matched fields would strip the shard's own
     // inputs (failure scenario, source tags) with nothing downstream to
     // recover them.
+    // オーケストレーターが Step 4 の検証担当ごとのファイルを作る元はこの一覧なので、投稿済み項目との照合を通った候補は発見担当が書いた形で返す。
+    // 比較する四つの項目だけに絞ると、失敗例や情報源タグといった検証用入力が消え、後から復元できない。
     writeLedger([entry()]);
     const extra = {
       failureScenario: 'action@main re-tagged → the runner changes silently',
@@ -306,6 +326,10 @@ describe('runDedupCandidates — an unreadable side file fails open', () => {
   // foreign-shaped file must neither throw out of the command nor take a
   // candidate down with it — the side file sits on another account's
   // writable surface, and the dedup is an optimization, not a gate.
+  // 補助ファイルが存在しないケースは「第1ラウンド、補助ファイルなし」で検査済み。
+  // ここでは、読み取り時にファイルが途中までしかない場合と、形が異なる場合を確かめる。
+  // どちらもコマンドから例外を出さず、候補を巻き添えにしない。
+  // 他のアカウントも変更し得る情報源であり、重複除去は最適化にすぎない。
   const sideFile = (): string =>
     join(planDir, `qwen-review-pr-${PR}-prev-ledger.json`);
 
@@ -313,6 +337,8 @@ describe('runDedupCandidates — an unreadable side file fails open', () => {
     // Control first: with the same ledger intact the claim DOES drop, so
     // the fail-open assertions below cannot be satisfied by a fixture that
     // never reached the read.
+    // 先に対照例を置き、同じ台帳が正常ならこの指摘が確かに除かれることを確認する。
+    // 下の候補保持の検査が、そもそも読み取りに達しないテストデータで通るのを防ぐ。
     writeLedger([entry()], 3);
     expect(run([candidate()]).droppedCount).toBe(1);
 
@@ -330,8 +356,10 @@ describe('runDedupCandidates — an unreadable side file fails open', () => {
 
     for (const malformed of [
       // `.filter` on a non-array throws without the guard.
+      // 検査がないと、配列でない値に対する .filter は例外になる。
       { v: 1, round: 3, findings: 'nope' },
       // Round 0 is a work list this pipeline cannot have minted.
+      // この処理が作る作業一覧に第0ラウンドは存在しない。
       { v: 1, round: 0, findings: [entry()] },
     ]) {
       writeFileSync(sideFile(), JSON.stringify(malformed));
@@ -348,6 +376,8 @@ describe('runDedupCandidates — the deferral half reads the findings artifact',
     // The round fence (pinned in its own describe below) admits only an
     // artifact from the side file's own round: give every case here a
     // matching pair, so the entry-level guards stay what is under test.
+    // ラウンドの一致は下で別途検査する。
+    // 補助ファイルと同ラウンドの成果物だけを受理するため、ここではすべて一致する組にして、個々の項目の検査だけを試す。
     writeLedger([], 3);
   });
 
@@ -399,9 +429,13 @@ describe('runDedupCandidates — the deferral half reads the findings artifact',
     // Terminal-only: it is on no ledger, on no standing deferral record,
     // and Step 6 never rules on it — a match would simply vanish, the
     // unrecoverable direction the module header names.
+    // 端末だけに出る項目は、投稿済み台帳にも継続中の保留記録にもなく、Step 6 の判定も受けない。
+    // ここで一致扱いにすると候補が消え、モジュール冒頭が避けるべきとする復元不能な結果になる。
     writeArtifact([deferred({ confidence: 'low' })], undefined, 3);
     expect(run([candidate()]).droppedCount).toBe(0);
     // The control: the identical entry at high confidence still drops.
+    // 対照例。
+    // 同じ項目でも確度が高ければ候補が除かれる。
     writeArtifact([deferred({ confidence: 'high' })], undefined, 3);
     expect(run([candidate()]).droppedCount).toBe(1);
   });
@@ -410,6 +444,8 @@ describe('runDedupCandidates — the deferral half reads the findings artifact',
     // `fixed` and `no_change_needed` both take the claim off the plate
     // (findings.ts: one applied, one retracted), so the entry is no longer
     // standing — matching it would lose a regression or a revival.
+    // findings.ts の fixed は修正済み、no_change_needed は撤回済みで、どちらも対応対象から外れる。
+    // こうした項目に一致したとして候補を除くと、不具合の再発や指摘の復活を見失う。
     writeArtifact([deferred({ outcome: 'fixed' })], undefined, 3);
     expect(run([candidate()]).droppedCount).toBe(0);
     writeArtifact([deferred({ outcome: 'no_change_needed' })], undefined, 3);
@@ -428,6 +464,8 @@ describe('runDedupCandidates — the deferral half reads the findings artifact',
     // `k !== 1` stand-in exclusion is unconditional here: path equality over
     // `(body)` is vacuous, and a standing pathless deferral would absorb
     // every genuinely new pathless candidate before any stage ruled on it.
+    // 成果物には仮パスを区別する k がないので、投稿済み側で k !== 1 のときに効く除外条件を、ここでは常に適用する。
+    // (body) 同士の一致では実ファイルを特定できず、既存のパスなし保留1件が新しいパスなし候補を検証前にすべて吸収してしまう。
     writeArtifact(
       [deferred({ locations: [{ file: '(body)' }] })],
       undefined,
@@ -441,6 +479,8 @@ describe('runDedupCandidates — the deferral half reads the findings artifact',
     );
     expect(run([candidate({ file: '(unknown)' })]).droppedCount).toBe(0);
     // Padded stand-ins too: matching trims, so the exclusion must.
+    // 空白の付いた仮パスも同様。
+    // 照合で空白を除くので、除外側でも除く。
     writeArtifact(
       [deferred({ locations: [{ file: ' (body)' }] })],
       undefined,
@@ -448,6 +488,8 @@ describe('runDedupCandidates — the deferral half reads the findings artifact',
     );
     expect(run([candidate({ file: '(body)' })]).droppedCount).toBe(0);
     // Control: the same entry still absorbs through a real location.
+    // 対照例。
+    // 同じ項目でも実際の場所を指定すれば重複候補を吸収する。
     writeArtifact([deferred()], undefined, 3);
     expect(run([candidate()]).droppedCount).toBe(1);
   });
@@ -456,6 +498,9 @@ describe('runDedupCandidates — the deferral half reads the findings artifact',
     writeArtifact([deferred()], undefined, 3);
     // Control: inside the window the same pair absorbs, so the keep below
     // is the window's doing and not a fixture that never matched.
+    // 対照例。
+    // 距離の許容範囲内なら同じ組が一致する。
+    // 下で候補が残るのは、元から一致しないテストデータだからではなく距離の条件による。
     expect(run([candidate({ line: 44 })]).droppedCount).toBe(1);
     expect(run([candidate({ line: 46 })]).droppedCount).toBe(0);
   });
@@ -464,6 +509,9 @@ describe('runDedupCandidates — the deferral half reads the findings artifact',
     // Four shared tokens over a 13-token union: past the two-token
     // coincidence floor, far under the 0.6 bar — the similarity leg alone
     // decides, so a loosened bar is what this case catches.
+    // 和集合13語中、共通は4語。
+    // 偶然一致とする2語の下限を超えているが、係数は0.6を大きく下回る。
+    // 類似度だけで決まるので、その基準を緩めた場合を検出できる。
     writeArtifact(
       [
         deferred({
@@ -477,14 +525,18 @@ describe('runDedupCandidates — the deferral half reads the findings artifact',
     );
     expect(run([candidate()]).droppedCount).toBe(0);
     // Control: the carried wording still absorbs.
+    // 対照例。
+    // 引き継いだ文言が同じなら候補を吸収する。
     writeArtifact([deferred()], undefined, 3);
     expect(run([candidate()]).droppedCount).toBe(1);
   });
 
   it('never drops a Critical candidate against a non-Critical deferral', () => {
-    writeArtifact([deferred()], undefined, 3); // severity Suggestion
+    writeArtifact([deferred()], undefined, 3); // severity Suggestion（重大度は Suggestion。）
     expect(run([candidate({ severity: 'Critical' })]).droppedCount).toBe(0);
     // Control: a Critical deferral still absorbs the escalation.
+    // 対照例。
+    // 保留項目も Critical なら、重大度を引き上げた候補を重複として扱える。
     writeArtifact([deferred({ severity: 'Critical' })], undefined, 3);
     expect(run([candidate({ severity: 'Critical' })]).droppedCount).toBe(1);
   });
@@ -500,6 +552,11 @@ describe('runDedupCandidates — the deferral half is fenced to the side file’
   // fresh as the round that saved it, so the half runs only when the
   // artifact IS that round's; every other state skips it — the module's
   // declared conservative direction.
+  // 設計上ラウンドは異なるマシンでも実行でき、そのための補助ファイルなので、最新のローカル成果物が復元した作業一覧より古いことがある。
+  // 別のマシンで fixed や no_change_needed となった保留が古いコピーでは未解決と見える。
+  // それとの重複で再検出した候補を落とすと、どの記録にも残らない。
+  // 成果物の結果は保存時のラウンド時点のものなので、そのラウンドが一致する場合だけ使う。
+  // 他は保留分との照合を飛ばすのが方針どおりの保守的な判断である。
   const deferredD31 = (over: Record<string, unknown> = {}) => ({
     id: 'D3-1',
     severity: 'Suggestion',
@@ -525,6 +582,8 @@ describe('runDedupCandidates — the deferral half is fenced to the side file’
     // The interleaving the fence exists for: round N saves the artifact
     // here, round N+1 closes the deferral elsewhere, round N+2 is back
     // here — the gap is exactly 1, so a gap fence misses it.
+    // ラウンド N でこのマシンに保存し、N+1 で別マシンから保留を解消し、N+2 でこちらに戻ってくる場合。
+    // 差はちょうど1で、単に間隔に基づく検査では見逃す。
     writeLedger([], 4);
     writeArtifact([deferredD31()], NAME, 3);
     expect(run([candidate()]).droppedCount).toBe(0);
@@ -540,7 +599,7 @@ describe('runDedupCandidates — the deferral half is fenced to the side file’
 
   it('an artifact whose round is unrecoverable is fenced out', () => {
     writeLedger([], 5);
-    writeArtifact([deferredD31()], NAME); // no marker in the body
+    writeArtifact([deferredD31()], NAME); // no marker in the body（本文にマーカーがない。）
     expect(run([candidate()]).droppedCount).toBe(0);
     expect(run([candidate()]).sources.artifact).toBeNull();
   });
@@ -557,6 +616,9 @@ describe('runDedupCandidates — a claim both carriers hold cites the posted car
     // The carried set is posted-then-deferred, so the drop reason names the
     // entry Step 6 will rule on. Both halves really are loaded here — a
     // fixture carrying only one of them would pass whatever the order.
+    // 引き継ぎ対象を投稿済み、保留の順に並べ、除外理由に Step 6 が判定に使うIDを出す。
+    // 本当に両方をロードして確かめる。
+    // 片方だけを含むテストデータでは逆順でも通る。
     writeLedger([entry()], 3);
     writeArtifact(
       [
@@ -610,6 +672,8 @@ describe('runDedupCandidates — the report on disk', () => {
     expect(r2.droppedCount).toBe(2);
     expect(r2.dropped.map((d) => d.matchedId)).toEqual(['R1-2', 'R1-3']);
     // kept is THIS invocation's — earlier batches are already sharded.
+    // kept は今回の呼び出し分だけ。
+    // それ以前のバッチはすでに検証担当へ分割している。
     expect(r2.kept).toHaveLength(1);
     expect(r2.kept[0].file).toBe('src/new.ts');
   });
@@ -622,6 +686,9 @@ describe('runDedupCandidates — the report on disk', () => {
     // re-validate the leftover against the carriers THIS invocation
     // loaded, or the posted body discloses a set-aside against a
     // deferral the previous round closed.
+    // 実行 A が D3-1 と一致した候補を除いてレポートを書き、片付け前に止まる。
+    // Step 6 が D3-1 を no_change_needed として成果物上で閉じ、実行 B が同じ差分で再開し、引き継ぎ集合からその項目を外す。
+    // 同一ハッシュのレポートを統合するとき、今回読み込んだ記録と残りを再照合しないと、前ラウンドで閉じた保留を理由に今回候補を外したと誤って投稿に出してしまう。
     writeLedger([entry()], 5);
     writeArtifact(
       [
@@ -671,6 +738,8 @@ describe('runDedupCandidates — the report on disk', () => {
     // The orchestrator retries a lost tool result with the same candidates
     // file, and a Step 5 reporting round re-runs before rewriting it: the
     // merge must identity-dedupe, or the posted disclosure double-counts.
+    // ツール結果を失ったオーケストレーターが同じ候補ファイルで再試行したり、Step 5 の報告ラウンドがファイルを書き換える前に再実行されたりする。
+    // 識別情報で重複を除いて統合しないと、除外した件数を二重に公表してしまう。
     writeLedger([entry()]);
     const plan = writePlan();
     runDedupCandidates({ plan, candidates: writeCandidates([candidate()]) });
@@ -686,6 +755,9 @@ describe('runDedupCandidates — the report on disk', () => {
     // The everyday shape: two finders re-derive the same carried defect at
     // the same anchor with different wording above the bar — the identity
     // filter keys on the title, so both drops survive.
+    // よくある場合。
+    // 二つの発見担当が同じ場所で既出の不具合を異なる表現で検出し、どちらも類似度の基準を超える。
+    // 識別時にはタイトルも見るので、除外結果は両方残る。
     writeLedger([entry()]);
     const plan = writePlan();
     const r = runDedupCandidates({
@@ -712,6 +784,8 @@ describe('runDedupCandidates — the report on disk', () => {
     // A DISTINCT identity (line 43, still within the anchor window): the
     // identity filter must not be able to collapse a cross-diff merge back
     // to this run's count.
+    // アンカーの許容範囲内だが43行目の別の候補。
+    // 差分をまたいだ誤統合を識別情報の重複除去で隠して今回の件数に戻してしまわないようにする。
     const r2 = runDedupCandidates({
       plan,
       candidates: writeCandidates([candidate({ line: 43 })]),
@@ -725,6 +799,9 @@ describe('runDedupCandidates — the report on disk', () => {
     // must not brick the dedup for every same-diff retry of the round, nor
     // merge a phantom set-aside into the disclosure — the module's own
     // contract is optimization, not a gate.
+    // レポートは計画の隣にあり別のアカウントも書き込める。
+    // 同じハッシュでも dropped に欠落や不正な項目があれば、同じ差分の再試行ごとに重複除去が動かなくなったり、存在しない除外を報告へ混ぜたりしない。
+    // このモジュールはあくまで最適化であり、進行の必須条件ではない。
     writeLedger([entry()]);
     const plan = writePlan();
     const diffHash = createHash('sha256')
@@ -755,6 +832,9 @@ describe('runDedupCandidates — the report on disk', () => {
     // diff, so an unhashable diff would set candidates aside with no
     // disclosure ever rendering — the script-lint gate this module
     // imitates fails closed on the same absent hash; the dedup fails open.
+    // ledgerDedupFacts は今回の差分とハッシュで結び付いたレポートだけを読む。
+    // ハッシュを計算できないときに候補を除くと、その事実を一度も表示できない。
+    // 参考にした script-lint の検査は同じハッシュ欠落で処理を止めるが、重複除去では候補を残して先へ進む。
     writeLedger([entry()]);
     const absent = run([candidate()], {
       diffPathAbsolute: join(planDir, 'absent.diff'),
@@ -763,6 +843,7 @@ describe('runDedupCandidates — the report on disk', () => {
     expect(absent.kept).toHaveLength(1);
     expect(absent.note).toContain('could not be hashed');
     // fetch-pr's documented partition-failure fallback writes the field null.
+    // fetch-pr は文書にある分割失敗時の代替処理で、この項目に null を書く。
     const nullDiff = run([candidate()], { diffPathAbsolute: null });
     expect(nullDiff.droppedCount).toBe(0);
     expect(nullDiff.kept).toHaveLength(1);

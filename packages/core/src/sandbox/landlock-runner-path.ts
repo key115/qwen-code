@@ -54,6 +54,11 @@ export function resolveLandlockRunner(requestedPath?: string): string {
   // pnpm-packed releases (0.24.4–0.25.3) shipped every non-`bin` entry as
   // 0644 — only those installs need the bit restored, and a read-only or
   // root-owned install cannot be chmod'ed by the running user at all (#12668).
+  //
+  // 日本語
+  // pnpm でパックした0.24.4〜0.25.3のリリースでは、`bin` 以外の項目がすべて
+  // 0644で配布されました。実行ビットの復元が必要なのはそれらだけです。
+  // 読み取り専用または root 所有の場合は、実行中のユーザーが chmod できません（#12668）。
   if (requestedPath === undefined && (statSync(runner).mode & 0o111) === 0)
     chmodSync(runner, 0o755);
   return runner;

@@ -121,6 +121,7 @@ import { disconnectChannels } from './disconnect-channels.js';
 
 // Typed against the registry so renaming a capability key fails the build here
 // instead of silently degrading the worker to the pre-capability behavior.
+// 機能キーの名前を変えたときにワーカーが黙って旧動作へ戻らず、ここでビルドが失敗するよう、レジストリを基準に型を付ける。
 const SESSION_SHELL_COMMAND_FEATURE: ServeFeature = 'session_shell_command';
 const SESSION_ATTACHMENTS_FEATURE: ServeFeature = 'session_attachments';
 const SESSION_BTW_FEATURE: ServeFeature = 'session_btw';
@@ -155,6 +156,8 @@ interface DaemonCapabilitiesLike {
    * Registered runtimes advertised by a multi-workspace daemon.
    * Absent on legacy single-workspace daemons, where `workspaceCwd` is used.
    */
+  // 複数ワークスペースのデーモンが公開する登録済みランタイム。
+  // 旧式の単一ワークスペースのデーモンにはなく、その場合は workspaceCwd を使う。
   workspaces?: Array<{
     cwd: string;
     id: string;
@@ -204,6 +207,7 @@ interface DaemonSessionClientStaticLike {
   ): Promise<DaemonChannelSessionClient>;
   // The reset route registers no client for the caller, so unlike `create`
   // and `resume` this takes no client id.
+  // reset のルートは呼び出し元のクライアントを登録しないため、create や resume と異なりクライアント ID を受け取らない。
   resetWorktree(
     client: DaemonClientLike,
     sessionId: string,
@@ -275,11 +279,15 @@ export function createDaemonSessionFactory({
       // Channel-level user/thread/single routing stays in SessionRouter; daemon
       // sessions remain thread-scoped so different channels never share the
       // daemon's default single session.
+      // チャネル単位でのユーザー別、スレッド別、単一の振り分けは SessionRouter が担当する。
+      // デーモンのセッションはスレッド単位に保ち、別々のチャネルがデーモン既定の単一セッションを共有しないようにする。
       sessionScope: 'thread' as const,
       sourceType: 'channel',
       // sourceId = channel instance name (e.g. feishu-main): distinguishes
       // channel instances on the daemon data plane; the channel kind
       // (dingtalk/feishu) is derivable from the name via the channel config.
+      // sourceId は feishu-main などのチャネルインスタンス名で、デーモンのデータ経路で各インスタンスを区別する。
+      // dingtalk や feishu などの種類は名前をもとにチャネル設定から得られる。
       ...(req.sourceId ? { sourceId: req.sourceId } : {}),
     };
     if (req.worktreeReset) {
@@ -313,6 +321,8 @@ export function createDaemonSessionFactory({
  * rebuild it and Gone verdicts evict entries, but a permanent partial never
  * clears it; the cap bounds churn-driven growth during such a window.
  */
+// セッションから cwd を引く、起動用キャッシュの上限。
+// 完全なスナップショットで作り直し、Gone の項目は除くが、部分応答が続く間は全体が消えないので、セッションの入れ替わりで増えすぎないよう制限する。
 const MAX_WAKE_CWD_CACHE = 1024;
 
 /**
@@ -343,6 +353,18 @@ const MAX_WAKE_CWD_CACHE = 1024;
  * cross-workspace channel classification requires the marker in addition to
  * the worker token.
  */
+// チャネルが所有しない PR 登録先セッションへ、デーモン経由で配信する。
+// プロンプトのキューが受理した時点を配信完了とし、ターン自体はワーカーから独立して進む。
+// 保存済みだが現在は動いていないセッションにプロンプトを送ると 404 になる。
+// wake が復元し、そのとき作ったクライアント登録の解放処理を返す。
+// 再試行のプロンプトが確定したら解放する。
+// 登録が残るとターン確定後もアイドル終了できず、TTL による回収まで稼働し続ける。
+// セッションやワークスペースが実際になくなった 404 は BoundSessionGoneError にしてチャネルの経路へ戻す。
+// ただし起動成功直後の再試行の 404 は所有元の終了処理など元に戻る変化の可能性があり、1周期延期する。
+// キューの満杯や一時的な利用不能（503、429、その他の 5xx、復元の競合、セッション上限、ワークスペースの終了処理）も失敗回数を使わず延期する。
+// 他のエラーは一時的な配信エラーとしてアダプターが再試行する。
+// すべての POST に送信元チャットとメッセージ ID から決まる同じ冪等キーと、ひも付け先への中継を示す印を付ける。
+// デーモンは受理した記録や 202 応答が失われても同じキーで二重登録せず、ワークスペースをまたぐチャネルの分類にはワーカートークンとその印の両方を要求する。
 export function createBoundSessionsAccessor(
   client: DaemonClientLike,
   wake?: (
@@ -356,6 +378,9 @@ export function createBoundSessionsAccessor(
   // entries that failed shape validation). Such an answer has no daemon
   // I/O failure behind it, so without this line the cause would be logged
   // nowhere; throttled because the route is polled every channel cycle.
+  // 行や PR 項目の形式が不正でワーカー自身が完全な応答を部分扱いにした連続回数。
+  // デーモンの I/O 障害ではなく他に原因が記録されないのでログに残す。
+  // チャネルの周期ごとに問い合わせるため出力頻度は抑える。
   let workerDowngradeStreak = 0;
   // Consecutive authorship lookups that failed with a non-200 or a thrown
   // request. Each fail-open empty set makes the bound session receive its own
@@ -363,6 +388,10 @@ export function createBoundSessionsAccessor(
   // cause must not be silent; throttled like the sibling downgrade line
   // because the lookup runs on every comment-watch pass. A 200 empty set is
   // NOT a failure (it is indistinguishable from a quiet PR by design).
+  // 投稿者の照会が 200 以外やリクエストの例外で続けて失敗した回数。
+  // 失敗時も配信を止めないため空集合を返すと、監視が防ごうとしている自分のコメントの再受信が起こりうる。
+  // 原因を黙って捨てず、コメント監視のたびに走るため他の部分応答の記録と同じく頻度を抑える。
+  // 200 の空集合は、設計上何も起きていない PR と区別できず正常に扱う。
   let attributionFailureStreak = 0;
   const noteAttributionFailure = (cause: string): void => {
     attributionFailureStreak += 1;
@@ -375,6 +404,8 @@ export function createBoundSessionsAccessor(
   // requestRest's timer covers the connection through response headers
   // only; the signal also bounds body consumption so a half-open connection
   // cannot hang the poll loop indefinitely.
+  // requestRest のタイマーは接続から応答ヘッダーまでが対象。
+  // 半開きの接続でポーリングが止まり続けないよう、同じシグナルで本文の読み取り時間も制限する。
   const requestSignal = (): AbortSignal => AbortSignal.timeout(30_000);
   const discardBody = (res: Response): Promise<void> =>
     res.body?.cancel().catch(() => {}) ?? Promise.resolve();
@@ -395,12 +426,18 @@ export function createBoundSessionsAccessor(
       // callers, so both keys must ride together. The bound-relay marker
       // additionally scopes the process-level worker credential to its
       // reason: cross-workspace channel classification requires it.
+      // チャネルブリッジと同じ分類を使う。
+      // ワーカーの認証とマーカーがそろわないと、デーモンは中継を対話ユーザーのプロンプトとして扱い、チャネルの正常なターン終了の代わりにループ検出で拒否したり、中継された外部テキストに PR のひも付けを補ったりする。
+      // 認証されていない呼び出しでは受理時に印を除くため、両方が必要。
+      // ひも付け先への中継マーカーはプロセス単位のワーカー認証情報の用途を限定し、ワークスペース間でチャネルとして分類する場合にも必須となる。
       body: JSON.stringify({
         prompt: [{ type: 'text', text: prompt }],
         // The stable event identity (source chat + message id): the daemon
         // deduplicates repeated admissions of the same key, so a retry
         // after a lost acceptance mark or a lost 202 response does not
         // re-inject the event.
+        // 送信元チャットとメッセージ ID の組み合わせが安定したイベント識別子になる。
+        // デーモンが同じキーによる受理を重複排除するので、受理の記録や 202 応答が失われて再試行してもイベントを二重に挿入しない。
         ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
         _meta: {
           [CHANNEL_PROMPT_META_KEY]: true,
@@ -428,6 +465,8 @@ export function createBoundSessionsAccessor(
     // A malformed 200 is not an authoritative empty snapshot: throwing
     // routes it into the adapter's fail-closed refresh handling (keep the
     // previous map, skip the watch pass) instead of wiping watch state.
+    // 200 でも本文が不正なら、空であることを裏付けるスナップショットではない。
+    // 例外にしてアダプターの更新失敗時の処理へ渡し、以前の対応表を保って今回の監視を見送り、監視状態を消さないようにする。
     if (!Array.isArray(body.bindings)) {
       throw new Error(
         'GET /sessions/pr-bindings returned malformed bindings (HTTP 200)',
@@ -439,6 +478,8 @@ export function createBoundSessionsAccessor(
       if (entry === null || typeof entry !== 'object') {
         // A dropped session row is a degraded answer too: its bindings
         // are unknown, so the snapshot must not claim completeness.
+        // セッション行を取り除いた場合も部分応答。
+        // そのひも付けが不明なので、完全なスナップショットとはいえない。
         partial = true;
         dropped += 1;
         continue;
@@ -472,6 +513,9 @@ export function createBoundSessionsAccessor(
           // partial so the adapter retains known bindings. The vocabulary
           // is the shared constant so a later addition cannot silently
           // degrade every snapshot here.
+          // 未知の役割は型指定なしにせず、不完全な項目として扱う。
+          // 異なるバージョン間で型なしのグループへ入れると誤配信につながりうる。
+          // 後の件数確認で部分応答にしてアダプターが既知のひも付けを保持できるようにし、役割の値は共通の定数から参照して将来の追加で全スナップショットが黙って部分扱いにならないようにする。
           (role !== undefined &&
             !(PR_BINDING_ROLES as readonly string[]).includes(role as string))
         ) {
@@ -485,10 +529,15 @@ export function createBoundSessionsAccessor(
             : {}),
           // The vocabulary check above proved the value; includes() does
           // not narrow unknown, so assert the validated type here.
+          // 許可する値との照合は済んでいる。
+          // includes() は unknown の型を絞り込まないので、ここで検証済みの型を明示する。
           ...(role !== undefined ? { role: role as PrBindingRole } : {}),
           // Only a strict boolean is knowledge; any other value is unknown
           // and drops the FIELD, not the entry — a malformed watching must
           // not fabricate the binding's absence. Unknown stays eligible.
+          // 厳密な真偽値だけを確かな情報とする。
+          // それ以外なら項目自体を残してフィールドだけを取り除く。
+          // 不正な watching からひも付けなしと判断せず、不明の項目は対象に残す。
           ...(typeof watching === 'boolean' ? { watching } : {}),
         });
       }
@@ -496,6 +545,8 @@ export function createBoundSessionsAccessor(
         // ANY malformed PR entry makes this a degraded answer: a partial
         // projection must not masquerade as a complete one, or the adapter
         // would trust its absence semantics for the dropped PRs.
+        // 形式が不正な PR 項目が1つでもあれば部分応答とする。
+        // 完全な結果に見せると、取り除いた PR が存在しないとアダプターが判断してしまう。
         partial = true;
         dropped += prs.length - entries.length;
       }
@@ -503,11 +554,15 @@ export function createBoundSessionsAccessor(
         // A listed session whose PR entries ALL failed shape validation is
         // a degraded answer, not an unbind: skip the empty projection so
         // the adapter retains known bindings instead of trusting it.
+        // 一覧にあるセッションのすべての PR 項目が形式検証に失敗した場合は、解除でなく不完全な応答。
+        // 空の結果は渡さず、アダプターが既知のひも付けを維持できるようにする。
         continue;
       }
       // An empty prs row is a TOMBSTONE and must pass through: the adapter
       // keys retention on the listed session set, so "scanned, no bindings"
       // (an observed unbind) has to reach it even on a partial answer.
+      // prs がもともと空の行は、走査の結果ひも付けがないことを確認した削除印なので、そのまま渡す。
+      // アダプターは一覧のセッション集合を基準に保持を決めるため、部分応答でも観測した解除は伝える必要がある。
       const { sourceType, updatedAt } = record;
       validatedCwds.set(sessionId, workspaceCwd);
       summaries.push({
@@ -534,12 +589,17 @@ export function createBoundSessionsAccessor(
     // dormant delivery into a gone-session public fallback. The decision
     // uses the FINAL partial verdict: row-level degradation upgrades a
     // nominally complete answer, and must not have cleared the cache first.
+    // 完全応答ならキャッシュを作り直し、ひも付けから外れたセッションを除く。
+    // 部分応答なら既知の cwd を保ち、不完全な列挙によって待機中の休止セッションへの配信が、消滅扱いの公開返信に変わらないようにする。
+    // 行単位の検証で完全応答が部分応答になることもあるので、最終判定の前にキャッシュを消さない。
     if (!partial) cwdBySession.clear();
     for (const [sessionId, workspaceCwd] of validatedCwds) {
       // Bounded: under a permanent partial the cache is never cleared, so
       // session churn during the partial window must not grow it without
       // limit. FIFO eviction only drops the oldest wake hints; a dropped
       // entry is re-fetched from the bindings route on the next 404.
+      // 部分応答が続けばキャッシュは消去されないので、期間中のセッションの入れ替わりで増え続けないよう上限を設ける。
+      // FIFO で落とすのは古い起動のヒントだけで、次の 404 を受けたらひも付けルートから再取得する。
       if (
         cwdBySession.size >= MAX_WAKE_CWD_CACHE &&
         !cwdBySession.has(sessionId)
@@ -563,6 +623,9 @@ export function createBoundSessionsAccessor(
           // sessions, but the prompt route only serves live ones. Wake it
           // and retry once. A refresh failure here is transient and must
           // propagate, not degrade into a gone-session public fallback.
+          // ひも付けの一覧には保存済みの有効なセッションも含まれるが、プロンプトのルートは稼働中のセッションだけを扱う。
+          // 休止していれば起動して一度だけ再試行する。
+          // 更新失敗は一時的なものとして伝え、セッション消滅時の公開返信へ流さない。
           let cwd = cwdBySession.get(sessionId);
           if (cwd === undefined) {
             const snapshot = await listPrBindings();
@@ -575,6 +638,10 @@ export function createBoundSessionsAccessor(
             // irreversible public reply on a complete snapshot). The hint
             // cache stays the pre-refresh fast path above; the cap still
             // bounds it.
+            // 対象の cwd は上限付きのヒントキャッシュでなく最新スナップショットの全件から読む。
+            // 完全応答でも MAX_WAKE_CWD_CACHE 行を超えれば FIFO から消えるため、上限より前に追い出されたセッションも snapshot.bindings に載る限り起動する。
+            // キャッシュだけを見ると消滅と誤認し取り消せない公開返信を出す。
+            // 更新前の高速経路では上限付きのキャッシュを引き続き使う。
             cwd = snapshot.bindings.find(
               (binding) => binding.sessionId === sessionId,
             )?.workspaceCwd;
@@ -585,6 +652,9 @@ export function createBoundSessionsAccessor(
               // gone-session fallback — and instead of the failure budget,
               // which a generic Error would consume (the message promises
               // deferral; the class must match).
+              // キャッシュにヒントがなく、列挙も不完全なら、載っていないことは削除の証拠にならない。
+              // 消滅時の公開返信にせず、アダプターが一時的な受け入れ制限として再試行できるよう延期する。
+              // 一般の Error では失敗回数を消費するため、延期のメッセージに合う例外型を使う。
               throw new BoundSessionUnavailableError(
                 sessionId,
                 'absent from a partial bindings snapshot; deferring delivery',
@@ -597,6 +667,8 @@ export function createBoundSessionsAccessor(
             await discardBody(res);
             // Same idempotency key: the first POST was a 404 (never
             // admitted), and a response-loss retry must dedupe too.
+            // 最初の POST は 404 で受理されていない。
+            // 応答が失われて再試行しても重複しないよう、同じ冪等キーを使う。
             res = await postPrompt(sessionId, prompt, idempotencyKey);
           }
         }
@@ -609,6 +681,10 @@ export function createBoundSessionsAccessor(
             // Defer one cycle: the next wake's resume reports a permanent
             // 404/409 if the session is truly gone, so the fallback is only
             // delayed, never lost to the failure budget.
+            // 起動成功後の再試行の 404 は、恒久的な削除より、再開してから再試行する間に所有ワークスペースが終了処理に入った可能性が高い。
+            // プロンプトのルートは有効でない所有元にも同じ 404 を返すため、1周期延期する。
+            // 本当に消滅していれば次の起動の再開処理が恒久的な 404/409 を返す。
+            // これにより代替経路は遅れるだけで、失敗回数切れで失われない。
             throw new BoundSessionUnavailableError(
               sessionId,
               'post-wake retry 404 (reversible lifecycle state)',
@@ -627,6 +703,8 @@ export function createBoundSessionsAccessor(
           // runtime starting) is a retry-later condition — the daemon even
           // sends Retry-After. Burning the attempt budget on these
           // steady states would silently lose the event after three polls.
+          // その他の 503（ワークスペースの終了・再起動、セッション上限、ランタイムの起動中）は後で再試行する条件で、デーモンも Retry-After を返す。
+          // このようにしばらく続く状態を失敗に数えると、3回のポーリングでイベントを黙って失ってしまう。
           throw new BoundSessionUnavailableError(
             sessionId,
             `HTTP 503 (${String(body.code)})`,
@@ -643,6 +721,8 @@ export function createBoundSessionsAccessor(
             // Permanent states: an archived or superseded session is never
             // restored (same classification as the wake path). Fall back to
             // the channel path rather than burning the failure budget.
+            // アーカイブ済みや置き換え済みのセッションは二度と復元しない。
+            // 起動経路と同じ恒久的な状態として扱い、失敗回数を消費せずチャネル経路へ戻す。
             throw new BoundSessionGoneError(sessionId);
           }
           if (
@@ -657,6 +737,9 @@ export function createBoundSessionsAccessor(
             // session whose managed conversation binding has not released
             // yet (the daemon marks it retryable with Retry-After). Defer,
             // don't burn the budget.
+            // 復元の進行中、セッションが使用中、ワークツリーをリセットするためのプロンプト待機（リセット処理がチャネルワーカーに再試行を求める）、予約済みの独立セッションで管理対象の会話とのひも付けがまだ解放されない場合などは回復可能。
+            // 最後の場合はデーモンも Retry-After で再試行可能と示す。
+            // 失敗には数えず延期する。
             throw new BoundSessionUnavailableError(
               sessionId,
               `HTTP 409 (${String(body.code)})`,
@@ -675,6 +758,11 @@ export function createBoundSessionsAccessor(
           // (three consecutive 429s would otherwise dead-letter a watch
           // event irrecoverably). The retries themselves keep the bucket
           // saturated, so the deferral horizon is the escape.
+          // デーモンのプロンプト用制限は、チャネルの登録先への全配信に対してワーカーのクライアント ID ごとの枠を使い、429 rate_limit_exceeded を返す。
+          // 他の 5xx もデーモンの一時状態。
+          // 503 と同様に受け入れ制限として延期し、失敗可能回数に数えない。
+          // 数えると 429 が3回続いただけで監視イベントが回復不能になる。
+          // 再試行自体も利用枠を埋め続けるので、延期の期限を設けることで抜けられる。
           throw new BoundSessionUnavailableError(
             sessionId,
             `HTTP ${res.status} (daemon backpressure)`,
@@ -692,6 +780,9 @@ export function createBoundSessionsAccessor(
         // bound). A post-wake retry 404 is NOT Gone (it classifies as
         // Unavailable), so a possibly-reversible lifecycle state never
         // evicts a live session's wake cwd.
+        // 確定した Gone は永続的な根拠なので、終了したセッションの cwd をキャッシュから除く。
+        // 部分応答が続いても、以後の配信ごとに失敗する再開を試したり対応表が増え続けたりしない。
+        // 起動成功後の再試行の 404 は Unavailable であり、回復可能な状態では稼働中のセッションの cwd を消さない。
         if (err instanceof BoundSessionGoneError) {
           cwdBySession.delete(sessionId);
         }
@@ -700,10 +791,14 @@ export function createBoundSessionsAccessor(
         // Never leave a response body unconsumed: an unread undici body
         // holds its connection until GC, leaking sockets in this
         // long-lived worker on every delivery, probe and failure.
+        // 応答本文は必ず最後まで消費する。
+        // undici の未読の本文はガベージコレクションまで接続を保持するので、この長時間動くワーカーでは配信、確認、エラーのたびにソケットが残ってしまう。
         await discardBody(res);
         // Release the wake registration once the retried prompt settled
         // (accepted or not). Detaching before the retry could close the
         // session ahead of the POST and misclassify the 404 as gone.
+        // 再試行のプロンプトが受理されたかにかかわらず、結果が確定してから起動時の登録を解放する。
+        // 再試行前に切り離すと POST より先にセッションが閉じ、返った 404 を消滅と取り違える。
         if (releaseWake) {
           await releaseWake().catch(() => {});
         }
@@ -717,6 +812,10 @@ export function createBoundSessionsAccessor(
       // the delivery path does — otherwise an evicted author is credited with
       // nothing and receives its own comments. Absence from the snapshot stays
       // fail-open (unknown, not evidence of having posted nothing).
+      // 200 以外や不正な本文は空集合とし、投稿者を確認できないだけでコメント監視が配信を抑止しないようにする。
+      // cwd のヒントは FIFO の上限で追い出されることがある。
+      // キャッシュになければ配信経路と同じく新しいスナップショットを読み、以前の投稿者が自分のコメントを受け取ってしまうのを防ぐ。
+      // スナップショットにない場合も不明のまま配信を続け、過去に投稿していない証拠とはみなさない。
       let cwd = cwdBySession.get(sessionId);
       if (cwd === undefined) {
         try {
@@ -869,6 +968,10 @@ function validateDaemonWorkerUrl(daemonUrl: string): void {
   // keeps the daemon token on this host exactly as loopback does, which is
   // the property this rule protects; anything else (a routable third-party
   // host, a DNS name we would have to resolve to find out) stays refused.
+  // --hostname 192.168.1.100 のように特定のインターフェースへバインドしたデーモンはそのソケットだけで待ち受ける。
+  // URL を 127.0.0.1 に書き換えても接続を拒まれる。
+  // ワーカーがホスト自身のバインド先に直接接続すれば、ループバックと同じくデーモントークンをホスト内に保てる。
+  // 第三者のホストや DNS 解決を必要とする名前は引き続き許可しない。
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw new Error(
       `${QWEN_DAEMON_URL_ENV} must use an http(s) loopback URL or a ` +
@@ -979,6 +1082,7 @@ export async function runChannelDaemonWorker(
     // Multi-workspace daemon: the worker must target one of the registered
     // workspaces (matched on canonical cwd), and that workspace must be trusted
     // before it can create sessions.
+    // 複数ワークスペースのデーモンでは、ワーカーの対象は正規化した cwd が一致する登録済みワークスペースでなければならず、セッションを作る前にそのワークスペースが信頼されていることも確認する。
     const match = capabilities.workspaces.find(
       (workspace) =>
         canonicalizeWorkspace(workspace.cwd) === requestedWorkspace,
@@ -996,6 +1100,7 @@ export async function runChannelDaemonWorker(
     daemonWorkspace = requestedWorkspace;
   } else {
     // Legacy single-workspace daemon: validate against the primary workspace.
+    // 旧式の単一ワークスペースのデーモンでは主ワークスペースに対して検証する。
     daemonWorkspace = canonicalizeWorkspace(
       capabilities.workspaceCwd ?? opts.workspace,
     );
@@ -1131,6 +1236,10 @@ export async function runChannelDaemonWorker(
         // settles — a non-empty registration blocks the daemon's
         // prompt-settled idle close and would pin the session live until
         // the TTL reaper (or forever with the reaper disabled).
+        // チャネルブリッジが自身の休止セッションに使うのと同じ復元経路。
+        // 復元時にクライアント登録が発行されるので、その解放処理を返し、再試行のプロンプトが確定したら切り離す。
+        // 登録を残すとターン確定後もアイドル終了できず、TTL による回収まで稼働し続ける。
+        // 回収を無効にしていれば終了しない。
         try {
           const restored = await sdk.DaemonSessionClient.resume(
             client,
@@ -1152,6 +1261,11 @@ export async function runChannelDaemonWorker(
           // — the repair is a worktree-reset retry — so deferring them would
           // dead-letter after the horizon without ever falling back. All of
           // them are gone for delivery purposes, not retry-later backpressure.
+          // 存在しないセッションは 404 で消滅扱いとなる。
+          // アーカイブ済み（409 session_archived）も復元対象外で同じ代替経路へ進む。
+          // 置き換え済み（409 worktree_session_superseded）はリセットで恒久的に切り離され、二度と復元しない。
+          // 中断したワークツリー（409 worktree_marker_missing、worktree_reset_interrupted）の修復にはワークツリーのリセットの再試行が必要。
+          // RESUME を繰り返しても回復せず、代替経路に進む前に延期の期限を過ぎるので、これらは配信上すべて消滅として扱う。
           if (
             status === 404 ||
             (status === 409 &&
@@ -1169,6 +1283,9 @@ export async function runChannelDaemonWorker(
           // mutation rate limit (429) and spawn/handshake jitter (any
           // 5xx) are equally transient — a poll waking many dormant
           // sessions can hit the resume rate limit in one burst.
+          // ワークスペースの終了・切り替え中（400 workspace_mismatch、503 unavailable）、復元の競合、セッション上限は後で再試行できる一時状態。
+          // 失敗可能回数を消費するとイベントを黙って失う。
+          // 更新回数の制限（429）やプロセス起動・接続手続きの揺らぎ（5xx）も同様で、1回のポーリングで多数の休止セッションを起こすと再開の回数制限に達する場合がある。
           if (
             status === 429 ||
             (typeof status === 'number' && status >= 500) ||
@@ -1276,6 +1393,7 @@ export async function runChannelDaemonWorker(
           await channel.disconnect();
         } catch {
           // best-effort
+          // 可能な範囲で処理する。
         }
         connectFailureCount += 1;
         if (connectFailureCount <= MAX_CHANNEL_STARTUP_FAILURES) {
@@ -1419,6 +1537,7 @@ export async function runChannelDaemonWorker(
       bridge.stop();
     } catch {
       // best-effort during startup rollback
+      // 起動を巻き戻す間は可能な範囲で処理する。
     } finally {
       router?.dispose();
     }
@@ -1595,6 +1714,9 @@ export const daemonWorkerCommand: CommandModule<unknown, DaemonWorkerArgs> = {
       // tsx loader must reach this .ts entry), but nothing the worker spawns
       // may inherit them into another workspace. Production base envs are
       // scrubbed before the freeze, so this is a no-op there.
+      // ACP の子プロセスと同じように自分の環境から継承したローダー設定を取り除く。
+      // 開発時に監視プロセスがこの .ts エントリーへ到達するにはデーモンの基底環境にある Harness の tsx ローダーが必要だが、ワーカーがさらに起動する子プロセスを通じて別のワークスペースに持ち込まない。
+      // 本番の基底環境では固定前に除去済みなので何も変えない。
       scrubAndReportInheritedLoaderEnv(
         process.env,
         'qwen channel daemon-worker',
@@ -1654,6 +1776,7 @@ export const daemonWorkerCommand: CommandModule<unknown, DaemonWorkerArgs> = {
           });
         } catch {
           // Supervisor will time out if the IPC channel is already closed.
+          // IPC チャネルがすでに閉じていれば監視プロセスはタイムアウトする。
         }
       };
       const sendChannelDeliveryResult = (
@@ -1674,6 +1797,7 @@ export const daemonWorkerCommand: CommandModule<unknown, DaemonWorkerArgs> = {
           });
         } catch {
           // The supervisor times out if the IPC channel is already closed.
+          // IPC チャネルがすでに閉じていれば監視プロセスはタイムアウトする。
         }
       };
       const activeWebhookTasks = new Map<string, Promise<void>>();

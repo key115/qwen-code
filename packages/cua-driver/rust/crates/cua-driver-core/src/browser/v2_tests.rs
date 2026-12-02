@@ -3,6 +3,11 @@
 //! capability-tested OOPIFs with containment, frame/document identity
 //! revalidation, navigation invalidation, and unproven-capability
 //! omission/refusal.
+//!
+//! 決まった動作をする模擬 CDP エンドポイントに対し、v2 の DOM 参照を通して
+//! 行う一連のテスト。シャドウ DOM の合成、同一プロセスの iframe、
+//! 機能と所属範囲を確認した OOPIF、フレームと文書の識別情報の再検証、
+//! ページ遷移による無効化、機能を裏付けられない場合の除外と拒否を確認する。
 
 use std::io::Cursor;
 use std::sync::{
@@ -38,10 +43,15 @@ use super::types::{
 };
 
 // ── Scripted Chromium fixture ────────────────────────────────────────────────
+// 応答をあらかじめ記述した Chromium のテスト用フィクスチャ。
 
 /// Mutable knobs + a call log, shared between the mock handler and the
 /// test body. Tests flip loaders/capabilities mid-run to simulate
 /// navigations, frame removal, and capability regression.
+///
+/// 模擬ハンドラーとテスト本体が共有する、変更可能な設定と呼び出しログ。
+/// 実行中にテストがローダーや利用可能な機能を切り替え、ページ遷移、
+/// フレームの削除、以前は使えた機能が使えなくなる状況を再現する。
 #[derive(Debug)]
 struct FixtureState {
     oopif_supported: bool,
@@ -64,6 +74,8 @@ struct FixtureState {
     viewport_css_height: f64,
     tab_visible: bool,
     /// Every incoming CDP call: (sessionId, method, params).
+    ///
+    /// 受け取ったすべての CDP 呼び出しを、(sessionId, method, params) の組で記録する。
     calls: Vec<(Option<String>, String, Value)>,
 }
 
@@ -108,6 +120,10 @@ type SharedState = Arc<StdMutex<FixtureState>>;
 /// Main-frame document: a plain button, an open shadow root with an
 /// input, a user-agent shadow root (must be skipped), a same-process
 /// iframe with a button, and an OOPIF placeholder (no contentDocument).
+///
+/// メインフレームの文書には、通常のボタン、入力欄を含む開いたシャドウルート、
+/// 除外すべきユーザーエージェントのシャドウルート、ボタンを含む同一プロセス
+/// の iframe、contentDocument のない OOPIF のプレースホルダーを置く。
 fn main_document() -> Value {
     json!({
         "root": {
@@ -192,6 +208,9 @@ fn main_document() -> Value {
 
 /// Large application document used to prove that hidden retained controls do
 /// not consume the semantic snapshot budget ahead of the active view.
+///
+/// アプリケーションを模した大きな文書。保持されている非表示コントロールが、
+/// 表示中の領域より先に意味的スナップショットの収録枠を使い切らないことを確かめる。
 fn large_semantic_document() -> Value {
     let mut children = Vec::new();
     for id in 0..320_i64 {
@@ -581,6 +600,7 @@ fn fixture_handler(state: SharedState) -> MockHandler {
                 }
                 if st.emit_rogue_attach {
                     // A child announced on a session we never proved.
+                    // 一度も裏付けを取っていないセッションで通知された子。
                     events.push(MockEvent {
                         method: "Target.attachedToTarget".into(),
                         session_id: Some("unproven-sess".into()),
@@ -596,6 +616,7 @@ fn fixture_handler(state: SharedState) -> MockHandler {
                         }),
                     });
                     // A popup page target beneath the tab — wrong type.
+                    // タブ配下のポップアップページのターゲット。対象にすべき型ではない。
                     events.push(MockEvent {
                         method: "Target.attachedToTarget".into(),
                         session_id: Some(sess.clone()),
@@ -659,6 +680,9 @@ fn fixture_handler(state: SharedState) -> MockHandler {
 
 /// Platform adapter pointing at the fixture endpoint: pid 1 is a
 /// Chromium browser owning native window 7 at (0,0,800,600).
+///
+/// フィクスチャのエンドポイントを参照するプラットフォームアダプター。PID 1 を、
+/// (0,0,800,600) にあるネイティブウィンドウ 7 の所有者である Chromium ブラウザーとして扱う。
 struct FixturePlatform {
     ws_url: String,
     trusted_input_limited: bool,
@@ -843,10 +867,12 @@ impl BrowserPlatform for FixturePlatform {
 }
 
 // ── Scaffolding ──────────────────────────────────────────────────────────────
+// テスト共通の準備。
 
 struct Fixture {
     state: SharedState,
     // Kept alive for the test's duration; dropping it kills the endpoint.
+    // テスト中は保持し、破棄するとエンドポイントが終了する。
     _server: MockCdpServer,
     engine: Arc<BrowserEngine>,
     setup_invoked: Arc<AtomicBool>,
@@ -993,6 +1019,8 @@ async fn bind(f: &Fixture) -> (String, String) {
 async fn approved_existing_profile_attach_claims_then_binds_one_generation() {
     // Match Chrome's per-instance toggle: the endpoint is discoverable only
     // through the approved existing-profile route, never as driver-managed.
+    // Chrome のインスタンスごとの切り替え設定に合わせる。エンドポイントが見つかるのは
+    // 承認済みの既存プロファイルの経路だけで、ドライバー管理下のものとしては検出されない。
     let (f, provider) = protected_existing_profile_fixture().await;
     let prepare = BrowserPrepareTool::new(f.engine.clone())
         .invoke(json!({
@@ -1220,6 +1248,9 @@ async fn semantic_snapshot_with(f: &Fixture, target_id: &str, tab_id: &str, extr
 
 /// The `ref` string of the first snapshot entry in the given frame kind
 /// with the given backing label fragment (or any, if empty).
+///
+/// 指定した種類のフレームで、元のラベルに指定の部分文字列を含む最初の
+/// スナップショット項目の `ref` 文字列。部分文字列が空ならラベルは問わない。
 fn ref_of(snapshot: &Value, frame: &str, label_fragment: &str) -> String {
     snapshot["refs"]
         .as_array()
@@ -1249,6 +1280,7 @@ fn recorded_calls(f: &Fixture, method: &str) -> Vec<(Option<String>, Value)> {
 }
 
 // ── Snapshot composition ─────────────────────────────────────────────────────
+// スナップショットの構成。
 
 #[tokio::test]
 async fn snapshot_composes_shadow_iframe_and_oopif_refs() {
@@ -1274,6 +1306,8 @@ async fn snapshot_composes_shadow_iframe_and_oopif_refs() {
 
     // Composed shadow content keeps its labels; user-agent shadow
     // internals (backend 22, role=button) must not have been minted.
+    // 合成したシャドウコンテンツのラベルは保持する。ユーザーエージェントのシャドウ
+    // 内部（バックエンド ID 22、ロールは button）に対しては参照を発行してはならない。
     let labels: Vec<&str> = snap["refs"]
         .as_array()
         .unwrap()
@@ -1811,6 +1845,7 @@ async fn rogue_attach_announcements_are_contained() {
     assert_eq!(snap["oopif"]["frames"], 1);
 
     // The rogue/popup sessions must never have been spoken to.
+    // 対象外のセッションやポップアップのセッションには、一度も通信していないはずである。
     let touched: Vec<String> = f
         .state
         .lock()
@@ -1828,6 +1863,7 @@ async fn rogue_attach_announcements_are_contained() {
 }
 
 // ── Mutation routing + frame identity revalidation ──────────────────────────
+// 変更操作の配送と、フレームの識別情報の再検証。
 
 #[tokio::test]
 async fn protected_browser_scope_reproves_live_origin_and_omits_sensitive_url_text() {
@@ -1889,6 +1925,7 @@ async fn click_routes_oopif_refs_through_the_contained_child_session() {
     assert_eq!(s["status"], "ok", "{s}");
     assert_eq!(s["frame"], "oopif");
     // Box-model center of backend 100 in the child session's space.
+    // 子セッションの座標系で表した、バックエンド ID 100 のボックスモデルの中心。
     assert_eq!(s["x"], 1010.0);
     assert_eq!(s["y"], 1005.0);
 
@@ -2030,6 +2067,8 @@ async fn main_frame_navigation_invalidates_refs_via_loader_identity() {
 
     // The whole snapshot namespace was invalidated, so a retry refuses
     // at resolution already.
+    // スナップショットの名前空間全体が無効になったため、
+    // 再試行すると参照を解決する時点ですでに拒否される。
     let retry = click
         .invoke(json!({
             "target_id": target, "tab_id": tab, "ref": main_ref, "session": SESSION
@@ -2115,6 +2154,7 @@ async fn oopif_capability_regression_refuses_rather_than_reroutes() {
 }
 
 // ── Typing routes ────────────────────────────────────────────────────────────
+// テキスト入力の配送経路。
 
 #[tokio::test]
 async fn typing_into_composed_shadow_input_uses_the_tab_session() {

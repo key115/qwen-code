@@ -4,6 +4,12 @@
 //! for the bounded interval around one exact ref mutation and restores the
 //! default before returning. Output deliberately omits URLs, filenames, and
 //! local paths.
+//!
+//! ブラウザーのタブと要素を厳密に指定する権限に基づき、承認を経てダウンロードを行う。
+//!
+//! Chromium のダウンロード動作はブラウザー全体に適用される。このツールは、
+//! 厳密に指定した参照先を1回操作する短い期間だけダウンロードを有効にし、戻る前に
+//! 既定値へ戻す。出力には意図的に URL、ファイル名、ローカルパスを含めない。
 
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -24,6 +30,9 @@ use super::store::BrowserActionKind;
 
 /// Injected by an MCP host only after its destructive-tool approval flow.
 /// It is intentionally absent from the public input schema.
+///
+/// 変更を伴うツールに対する承認手続きを終えた MCP ホストだけ
+/// が設定する。意図的に公開入力スキーマには含めていない。
 pub const MCP_HOST_DOWNLOAD_APPROVAL_ARG: &str = "_cua_browser_download_mcp_host_approved";
 
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30);
@@ -132,6 +141,9 @@ fn download_path_for_cdp(path: &Path) -> String {
         // `canonicalize` deliberately gives containment checks a verbatim
         // Windows path. Chromium's download API does not accept that transport
         // spelling, so remove only the namespace prefix after validation.
+        // `canonicalize` は、指定範囲内に収まるかを検証するため、Windows の
+        // verbatim 形式のパスを意図的に返す。Chromium のダウンロード API はその
+        // 表記を受け付けないので、検証の後に名前空間の接頭辞だけを取り除く。
         if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
             return format!(r"\\{unc}");
         }
@@ -316,6 +328,9 @@ impl Tool for BrowserDownloadTool {
         // Download routing is browser-wide rather than tab-scoped. Serialize
         // these bounded mutations process-wide so two exact tabs cannot race
         // to replace each other's approved destination.
+        // ダウンロード先の設定はタブ単位ではなくブラウザー全体に及ぶ。
+        // 厳密に指定した別々のタブが、互いに承認された保存先を競合して
+        // 置き換えないよう、期間を限定したこれらの変更をプロセス単位で直列化する。
         let _download_mutation = browser_download_gate().lock().await;
         let validated = match self
             .engine
@@ -410,6 +425,8 @@ impl Tool for BrowserDownloadTool {
 
         // Browser events are endpoint-wide. Subscribe before enabling and
         // triggering so no matching event can be lost between command replies.
+        // ブラウザーのイベントはエンドポイント全体で発生する。コマンドの応答の
+        // 合間に対応するイベントを取りこぼさないよう、有効化や実行の前に購読する。
         let mut events = validated.conn.subscribe();
         if validated
             .conn

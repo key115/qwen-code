@@ -45,6 +45,8 @@ import {
 import type { RefusalCode } from './refusal.js';
 
 /** A refusal with its code: what the skill acts on. */
+// 拒否の内容とコード。
+// スキルはこのコードに従って動く。
 const refused = (code: RefusalCode, message: RegExp) =>
   expect.objectContaining({ code, message: expect.stringMatching(message) });
 
@@ -280,6 +282,7 @@ describe('runReply', () => {
 
   it('replies only to threads with a new trusted comment, and posts nothing when one is refused', () => {
     // A thread whose only comment is from an untrusted author.
+    // 信頼対象外の作成者からのコメントが1件だけのスレッド。
     expect(() =>
       reply({
         replies: [
@@ -294,10 +297,12 @@ describe('runReply', () => {
       ),
     );
     // A thread that does not exist.
+    // 存在しないスレッド。
     expect(() =>
       reply({ replies: [{ replyTo: 999, body: 'Fixed.', handled: ['X'] }] }),
     ).toThrow(/thread 999/);
     // A comment that is not in the thread named.
+    // 指定したスレッドに属さないコメント。
     expect(() =>
       reply({ replies: [{ replyTo: 101, body: 'Fixed.', handled: ['IC_1'] }] }),
     ).toThrow(refused('plan_invalid', /outside it or not actionable: IC_1/));
@@ -313,6 +318,7 @@ describe('runReply', () => {
       refused('plan_invalid', /not a new comment from a trusted author/),
     );
     // No failure snapshot reported, earlier or later than the one it does.
+    // スナップショットが報告した失敗以外は、それより前でも後でも対象に含まれない。
     for (const key of [
       `Test@${HEAD}@#4`,
       `Test@${HEAD}@#6`,
@@ -323,6 +329,7 @@ describe('runReply', () => {
       );
     }
     // Not a key at all, rather than one of another head.
+    // 別の先端のキーではなく、そもそもキー形式に当てはまらない値。
     for (const key of ['Test@#5', `Test@${HEAD}@#5@ended`]) {
       expect(() => reply({ handledChecks: [key] })).toThrow(
         refused('plan_invalid', /is not the `key` of a ci_failed event/),
@@ -349,6 +356,7 @@ describe('runReply', () => {
       }),
     );
     // The round deferred Build's run: it is answered once the run ends.
+    // この周期では Build の実行を延期したので、実行が終わってから対応する。
     writeState(paths.statePath, {
       ...state(),
       deferredRuns: [70],
@@ -356,6 +364,7 @@ describe('runReply', () => {
     });
     // A stranger's review started Gate again while the round ran; CI
     // started this time; Test ran again (#5).
+    // 周期の処理中に別の人のレビューで Gate が再び起動し、今回は CI が開始して Test も再実行された（#5）。
     const moved = prData();
     moved.commits.nodes[0]!.commit.statusCheckRollup!.contexts.nodes.push({
       __typename: 'CheckRun',
@@ -388,9 +397,13 @@ describe('runReply', () => {
       ignoredChecks: 1,
     });
     // Gate's next failure on this head carries the key: it stays handled.
+    // この先端で Gate が次に失敗したときは同じキーが付くため、対応済みとして残る。
     expect(state().handledChecks).toEqual([gate, startup, earlier]);
     // Lint failed in run 70 after the deferral, which held nothing of it:
     // the round answered it, and a review started its workflow again since.
+    // 延期後の実行70で Lint が失敗した。
+    // 延期時に Lint の枠は確保しておらず、この周期が対応した。
+    // その後レビューをきっかけにワークフローが再び起動した。
     const lint = `Lint@${HEAD}@#on:3:pull_request_review`;
     writeFileSync(
       paths.snapshotPath,
@@ -424,12 +437,15 @@ describe('runReply', () => {
     });
     // A later run of Build took the place of the deferred one, which the
     // gate will not report again: the round's answer stands.
+    // 後発の Build が延期した実行に取って代わり、gate は延期分を再報告しない。
+    // この周期の対応を有効とする。
     contexts.nodes.push(build(9, 71, 'IN_PROGRESS'));
     expect(reply({ handledChecks: [deferred] })).toMatchObject({
       handledChecks: 1,
       ignoredChecks: 0,
     });
     // A failure neither the file nor the head reports is still refused.
+    // ファイルも現在の先端も報告していない失敗は引き続き拒否する。
     expect(() => reply({ handledChecks: [`Test@${HEAD}@#3`] })).toThrow(
       /not a failure snapshot reports/,
     );
@@ -448,6 +464,7 @@ describe('runReply', () => {
       }),
     );
     // Started again while the fix ran: the head no longer reports it.
+    // 修正中に再実行されたため、現在の先端ではその失敗を報告していない。
     const moved = prData();
     moved.commits.nodes[0]!.commit.statusCheckRollup!.contexts.nodes.push({
       __typename: 'CheckRun',
@@ -459,6 +476,7 @@ describe('runReply', () => {
     });
     mocks.fetchPrData.mockImplementation(() => ({ pr: moved, viewer: 'me' }));
     // A round prepared its own snapshot since: the claimed one says nothing.
+    // その後新しい周期でスナップショットを用意していれば、以前に引き取ったものは根拠にならない。
     writeFileSync(paths.snapshotPath, JSON.stringify({ events: [] }));
     expect(() => reply({ handledChecks: [gate] })).toThrow(
       /not a failure snapshot reports/,
@@ -492,6 +510,7 @@ describe('runReply', () => {
   it('after a push, judges the plan by the head the watch pushed, even while the API lags', () => {
     const pushed = 'b'.repeat(40);
     // `push` recorded the new head; the API still shows the old one.
+    // push は新しい先端を記録したが、API はまだ古い値を返す。
     writeState(paths.statePath, {
       ...state(),
       lastKnownHeadSha: pushed,
@@ -509,6 +528,8 @@ describe('runReply', () => {
       handledConflict: true,
     });
     // The old head's failure is history; the push's summary is due.
+    // 古い先端の失敗は過去の状態。
+    // プッシュについての要約はまだ投稿する必要がある。
     expect(outcome).toMatchObject({
       handledChecks: 0,
       ignoredChecks: 1,
@@ -520,6 +541,8 @@ describe('runReply', () => {
     ]);
     // GitHub reports UNKNOWN until it has recomputed the merge: the
     // conflict left for a human is recorded against the pushed head.
+    // GitHub はマージ可否を再計算するまで UNKNOWN を返す。
+    // 人の判断に委ねた競合をプッシュ済みの先端にひも付けて記録する。
     expect(state()).toMatchObject({
       handledChecks: [],
       handledConflictSha: pushed,
@@ -530,6 +553,7 @@ describe('runReply', () => {
   it("ignores failures of the round's head when someone else pushed while it ran", () => {
     const theirs = 'c'.repeat(40);
     // The round declined Test on HEAD; the author pushed meanwhile.
+    // 周期が HEAD 上の Test への対応を見送ったが、その間に作成者がプッシュした。
     mocks.fetchPrData.mockImplementation(() => ({
       pr: prData({ headRefOid: theirs }),
       viewer: 'me',
@@ -559,6 +583,7 @@ describe('runReply', () => {
     expect(state().handledConflictSha).toBeNull();
 
     // UNKNOWN on a head the watch did not push says nothing of a conflict.
+    // 監視がプッシュしていない先端に対する UNKNOWN からは競合の有無を判断できない。
     mocks.fetchPrData.mockImplementation(() => ({
       pr: prData({ mergeable: 'UNKNOWN' }),
       viewer: 'me',
@@ -592,6 +617,7 @@ describe('runReply', () => {
       ],
     });
     // A comment that arrived while the round ran is not left unanswered.
+    // 周期の実行中に届いたコメントも未回答のままにしない。
     expect(outcome).toMatchObject({ skipped: 0, handledCommentIds: 1 });
     expect(posts()).toHaveLength(1);
     expect(state().handledCommentIds).toEqual(['PRRC_101', 'PRRC_102']);
@@ -636,12 +662,15 @@ describe('runReply', () => {
     const first = state().needsHuman!;
     expect(first.map(({ sha, text }) => ({ sha, text }))).toEqual([
       // Control and format characters do not reach the list.
+      // 制御文字・書式文字を一覧に出さない。
       { sha: HEAD, text: 'Test: fails again after [2J its re-run' },
       // Cut by code point: no half of a surrogate pair is kept.
+      // コードポイント単位で切り、サロゲートペアの片側だけを残さない。
       { sha: HEAD, text: `${'😀'.repeat(299)}…` },
     ]);
     expect(Date.parse(first[0].at)).not.toBeNaN();
     // The same plan run again lists nothing twice.
+    // 同じ計画を再実行しても同じ項目を重複して載せない。
     reply(plan);
     expect(state().needsHuman).toEqual(first);
     reply({ needsHuman: ['IC_9: a design call'] }, false);
@@ -653,6 +682,7 @@ describe('runReply', () => {
   });
 
   // FIFOs are POSIX only.
+  // FIFO は POSIX のみで利用できる。
   it.skipIf(process.platform === 'win32')(
     'never blocks on a snapshot that is not a regular file',
     () => {
@@ -673,6 +703,7 @@ describe('runReply', () => {
       }),
     );
     // A later start turned replies off: the old task's round is not heard.
+    // 後の開始操作で返信が無効になったので、以前のタスクの周期からの要求は受け付けない。
     expect(() =>
       runReply({ pr: 7, planPath, post: true, task: 'aaaaaaaaaaaa' }),
     ).toThrow(/task aaaaaaaaaaaa no longer drives/);
@@ -704,6 +735,7 @@ describe('runReply', () => {
     ).not.toThrow();
     expect(mocks.ghWithInput).not.toHaveBeenCalled();
     // A `--once` round, with no task, has options of its own.
+    // タスクのない --once の周期は自身のオプションを持つ。
     expect(() => runReply({ pr: 7, planPath, post: true })).not.toThrow(
       /--no-reply/,
     );
@@ -771,6 +803,7 @@ describe('runReply', () => {
       'repos/o/r/issues/7/comments',
     ]);
     // A third run finds everything posted.
+    // 3回目の実行ではすべて投稿済みになっている。
     const third = reply(plan);
     expect(third).toMatchObject({
       posted: [],
@@ -819,6 +852,8 @@ describe('runReply', () => {
     ).toThrow(/HTTP 502/);
     // The first reply marked its comment handled: the next round answers
     // only the second, and has nothing to say about the first.
+    // 最初の返信でそのコメントは対応済みになった。
+    // 次の周期は2件目だけに回答し、1件目については何も投稿しない。
     expect(state()).toMatchObject({ handledCommentIds: ['PRRC_101'] });
     reply({ replies: [second] });
     expect(state().handledCommentIds).toEqual(['PRRC_101', 'PRRC_301']);
@@ -829,6 +864,7 @@ describe('runReply', () => {
 
   it('recognizes a reply whose answer was lost by what it was posted for, not by the next plan', () => {
     // The POST reaches GitHub; its answer does not.
+    // POST は GitHub に届いたが、その応答は届かない。
     mocks.ghWithInput.mockImplementation(() => {
       throw new Error('HTTP 502');
     });
@@ -860,6 +896,7 @@ describe('runReply', () => {
     }));
     mocks.ghWithInput.mockReset();
     // The next round words its answer differently.
+    // 次の周期は前回と異なる文面で回答する。
     const outcome = reply({
       replies: [
         { replyTo: 101, body: 'Renamed as asked.', handled: ['PRRC_101'] },
@@ -876,6 +913,7 @@ describe('runReply', () => {
 
   it("counts an adopted summary for the head it reported, not a later push's", () => {
     // Round N's push summary on HEAD landed; its answer was lost.
+    // 周期 N が HEAD について投稿したプッシュの要約は届いたが、応答を失った。
     mocks.ghWithInput.mockImplementationOnce(() => {
       throw new Error('connection reset');
     });
@@ -887,6 +925,7 @@ describe('runReply', () => {
       body: `Pushed aaa.\n\n${REPLY_MARKER}`,
     };
     // Round N+1 pushed bbb and reports it.
+    // 周期 N+1 は bbb をプッシュし、その内容を報告する。
     const pushed = 'b'.repeat(40);
     writeState(paths.statePath, {
       ...state(),
@@ -929,6 +968,7 @@ describe('runReply', () => {
     expect(posts().map((p) => p.path)).toEqual(['repos/o/r/issues/7/comments']);
     expect(state().summarizedSha).toBe(pushed);
     // Once.
+    // 1回だけ。
     expect(
       reply({ summary: { body: 'Pushed bbb: renamed.', handled: ['IC_1'] } }),
     ).toMatchObject({
@@ -945,18 +985,22 @@ describe('runReply', () => {
     expect(reply(plan)).toMatchObject({ summarySkipped: false });
     expect(posts().map((p) => p.path)).toEqual(['repos/o/r/issues/7/comments']);
     // What was reported is keyed apart from what was recorded for `status`.
+    // 何を報告済みかを示すキーは、status 用に記録した項目と分ける。
     expect(state().reportedNeedsHuman).toEqual({
       sha: HEAD,
       texts: ['Test: whether the runner image is ours to fix'],
     });
     // The same items never post it twice.
+    // 同じ項目については二重投稿しない。
     expect(reply(plan)).toMatchObject({ summarySkipped: true });
     expect(posts()).toHaveLength(1);
     // Nothing new for a person on a head already summarized: quiet.
+    // すでに要約済みの先端で、人が新しく対処すべきものがなければ何も投稿しない。
     expect(reply({ summary: { body: 'Still blocked.' } })).toMatchObject({
       summarySkipped: true,
     });
     // A new item on that same head is reported.
+    // 同じ先端でも新しい項目は報告する。
     expect(
       reply({
         summary: { body: 'Needs a human: the API change.' },
@@ -976,6 +1020,8 @@ describe('runReply', () => {
   it('with --no-post records a blocked summary and posts nothing', () => {
     // Summarized already: only the blocked items can make this summary due,
     // so the test cannot pass on the once-per-head path alone.
+    // 先端の要約はすでに投稿済み。
+    // 今回の要約を必要とするのは対応が止まった項目だけなので、先端ごとに1回の条件だけではテストが通らない。
     writeState(paths.statePath, { ...state(), summarizedSha: HEAD });
     const plan: ReplyPlan = {
       summary: { body: 'Needs a human: Test.' },
@@ -1004,6 +1050,7 @@ describe('runReply', () => {
     });
     expect(() => reply(plan)).toThrow(/connection refused/);
     // The items are on disk for `status`, but no summary reported them.
+    // 項目は status 用にディスクへ記録済みだが、どの要約もまだ報告していない。
     expect(state().needsHuman!.map(({ text }) => text)).toEqual([
       'Test: whether the runner image is ours to fix',
     ]);
@@ -1013,6 +1060,8 @@ describe('runReply', () => {
 
     // So the retry still owes the report, and posts it before recording the
     // failure handled — the gate must not go quiet on an unreported blocker.
+    // そのため再実行時も報告が必要で、失敗を対応済みにする前に投稿する。
+    // 利用者に伝えていない阻害要因のために gate が通知を止めてはいけない。
     const retry = reply(plan);
     expect(retry).toMatchObject({
       summarySkipped: false,
@@ -1028,6 +1077,7 @@ describe('runReply', () => {
       texts: ['Test: whether the runner image is ours to fix'],
     });
     // A third run has nothing left to report.
+    // 3回目の実行では報告すべきものは残っていない。
     expect(reply(plan)).toMatchObject({ summarySkipped: true });
     expect(posts()).toHaveLength(2);
   });
@@ -1046,12 +1096,14 @@ describe('runReply', () => {
       needsHuman: ['PRRC_101: whether to keep the API'],
     };
     // The thread reply fails first: no summary intent was even announced.
+    // スレッドへの返信が先に失敗するので、要約を投稿する予定はまだ一度も記録されていない。
     mocks.ghWithInput.mockImplementationOnce(() => {
       throw new Error('HTTP 502');
     });
     expect(() => reply(plan)).toThrow(/HTTP 502/);
     expect(state().reportedNeedsHuman).toBeUndefined();
     // The thread reply was announced; no summary intent exists yet.
+    // スレッドへの返信の予定は記録したが、要約の投稿予定はまだない。
     expect(state().pendingPosts!.map(({ where }) => where)).toEqual([101]);
 
     const retry = reply(plan);
@@ -1074,6 +1126,7 @@ describe('runReply', () => {
       needsHuman: ['Test: the runner image'],
     };
     // The POST reaches GitHub; its answer does not.
+    // POST は GitHub に届いたが、その応答は届かない。
     mocks.ghWithInput.mockImplementationOnce(() => {
       throw new Error('connection reset');
     });
@@ -1104,6 +1157,7 @@ describe('runReply', () => {
       texts: ['Test: the runner image'],
     });
     // Only the attempt that failed ever called GitHub.
+    // GitHub を実際に呼んだのは失敗した試行だけ。
     expect(mocks.ghWithInput).toHaveBeenCalledTimes(1);
   });
 
@@ -1120,6 +1174,8 @@ describe('runReply', () => {
     });
 
     // A later round reports B; the POST lands, its answer does not.
+    // 後の周期が B を報告する。
+    // POST 自体は届くが応答は返らない。
     const b: ReplyPlan = {
       summary: { body: 'Needs a human: B.' },
       needsHuman: ['B: the API change'],
@@ -1145,12 +1201,15 @@ describe('runReply', () => {
     }));
     expect(reply(b)).toMatchObject({ adopted: 1, summarySkipped: true });
     // Adopting B adds B; it does not replace A.
+    // B を取り込むと B が追加される。
+    // A は上書きされない。
     expect(state().reportedNeedsHuman).toEqual({
       sha: HEAD,
       texts: ['A: the runner image', 'B: the API change'],
     });
 
     // So replaying A reports nothing again.
+    // そのため A を再処理しても報告済みの内容は投稿しない。
     const calls = mocks.ghWithInput.mock.calls.length;
     expect(reply(a)).toMatchObject({ summarySkipped: true });
     expect(mocks.ghWithInput.mock.calls.length).toBe(calls);
@@ -1165,6 +1224,7 @@ describe('runReply', () => {
     reply(a);
 
     // A round that only answers a comment reports no blocked items.
+    // コメントへの返信だけを行う周期には、処理が止まった項目の報告はない。
     const answered: ReplyPlan = {
       summary: { body: 'Answered the review.', handled: ['IC_1'] },
     };
@@ -1186,6 +1246,7 @@ describe('runReply', () => {
     }));
     expect(reply(answered)).toMatchObject({ adopted: 1, summarySkipped: true });
     // An empty report erases nothing.
+    // 空の報告で以前の情報は消えない。
     expect(state().reportedNeedsHuman).toEqual({
       sha: HEAD,
       texts: ['A: the runner image'],
@@ -1206,6 +1267,8 @@ describe('runReply', () => {
     ).toThrow(/connection refused/);
     // An older reply of the tool's sits in the thread, unrecorded: it is
     // not the announced one, whatever comes after.
+    // スレッドにこのツールの古い未記録の返信がある。
+    // その後に何が続いても、今回の投稿予定に対応する返信とはみなさない。
     const older = {
       ...comment('PRRC_140', 'me', 'OWNER'),
       body: `Not changed: earlier.\n\n${REPLY_MARKER}`,
@@ -1232,6 +1295,8 @@ describe('runReply', () => {
   it('never takes an unannounced reply of the tool for the answer to other comments', () => {
     // The tool's own reply to PRRC_101 with a generic body, unrecorded and
     // not announced (posted before this state existed).
+    // ツール自身が PRRC_101 に投稿した一般的な本文の返信。
+    // 状態の作成前に投稿されており、記録も投稿予定もない。
     const generic = {
       ...comment('PRRC_150', 'me', 'OWNER'),
       body: `Needs a human decision: which name?\n\n${REPLY_MARKER}`,
@@ -1267,6 +1332,7 @@ describe('runReply', () => {
   it('holds the watch lock, so a second helper cannot interleave its write', () => {
     mocks.ghWithInput.mockImplementation(() => {
       // The model issued another helper call in parallel.
+      // モデルは並行して別のヘルパーも呼び出した。
       expect(() => reply({ handled: ['IC_1'] })).toThrow(
         /another autofix-pr helper is working on PR #7/,
       );
@@ -1278,6 +1344,7 @@ describe('runReply', () => {
     expect(mocks.ghWithInput).toHaveBeenCalledTimes(1);
     expect(state().handledCommentIds).toEqual(['PRRC_101']);
     // Released afterwards.
+    // その後で解放する。
     expect(existsSync(join(repo, '.qwen', 'tmp', 'autofix-pr-7.lock'))).toBe(
       false,
     );
@@ -1310,6 +1377,7 @@ describe('runReply', () => {
       }),
     ).toThrow(refused('plan_invalid', /thread 101 has more than one reply/));
     // One that cannot be read: its write failed, and is the plan's to redo.
+    // 読めないものは、計画の書き込みに失敗しており、計画側でやり直す必要がある。
     expect(() =>
       runReply({ pr: 7, planPath: `${planPath}.missing`, post: true }),
     ).toThrow(refused('plan_invalid', /the reply plan cannot be read: ENOENT/));
@@ -1384,6 +1452,8 @@ describe('runReply', () => {
     expect(outcome.resolvedThreads).toEqual(['T1']);
     expect(outcome.resolveSkipped).toEqual([]);
     // Initial PR read ran once; post-POST recheck used one single-response node(id) GraphQL read.
+    // 最初の PR の読み取りは1回だけ。
+    // POST 後の再確認は GraphQL の node(id) の1応答で済ませる。
     expect(mocks.fetchPrData).toHaveBeenCalledTimes(1);
     expect(mocks.gh).toHaveBeenCalledTimes(1);
     const graphqlCalls = mocks.ghWithInput.mock.calls.filter(
@@ -1397,6 +1467,7 @@ describe('runReply', () => {
 
     // Background-fix claimed snapshot (autofix-pr-7-fix-snapshot.json) also
     // proves the round pushed past the snapshot head when snapshot.json moved.
+    // snapshot.json が移動した場合でも、バックグラウンド修正で引き取った autofix-pr-7-fix-snapshot.json から、今回の周期がスナップショットの先端より後にプッシュしたことを確認できる。
     rmSync(paths.snapshotPath);
     const BG_ROUND = 'round-bg';
     liveComments.splice(1);
@@ -1448,6 +1519,7 @@ describe('runReply', () => {
     };
 
     // 1. Collaborator adds PRRC_102 while our reply POST is in flight.
+    // 1. 返信の POST が送信中に、コラボレーターが PRRC_102 を追加する。
     resetRound();
     mocks.gh.mockImplementation(() =>
       liveThreadResponse(
@@ -1477,6 +1549,8 @@ describe('runReply', () => {
 
     // 2. PR head moves from HEAD to B on a 101-thread PR: single node(id) response
     // reports headRefOid B atomically with thread T101 -> head_mismatch.
+    // 2. 101スレッドある PR の先端が HEAD から B に移動する。
+    // 1つの node(id) 応答でスレッド T101 と headRefOid B を同時に確認し、head_mismatch とする。
     resetRound();
     const threads101 = Array.from({ length: 101 }, (_, idx) =>
       thread(`T${idx + 1}`, [
@@ -1517,6 +1591,7 @@ describe('runReply', () => {
     ]);
 
     // 3. PR closes/merges before resolve recheck.
+    // 3. 解決前の再確認までに PR が閉じるかマージされる。
     resetRound();
     mocks.gh.mockImplementation(() =>
       liveThreadResponse(
@@ -1542,6 +1617,7 @@ describe('runReply', () => {
 
     // 4. Candidate thread vanishes or fails any ownership check (wrong PR number,
     // foreign repository, mismatched thread id, mismatched root databaseId) -> thread_not_found.
+    // 4. 候補のスレッドが消失したか、PR 番号、リポジトリ、スレッド ID、ルートコメントの databaseId の所有関係の確認に失敗すると thread_not_found になる。
     resetRound();
     mocks.gh.mockImplementation(() => liveThreadResponse(null));
     const gone = reply({
@@ -1653,6 +1729,7 @@ describe('runReply', () => {
     ).toHaveLength(0);
 
     // 4b. Multi-candidate loop continues past a skipped first candidate to resolve the second.
+    // 4b. 候補が複数ある場合、最初の候補を見送っても次へ進み、2番目を解決する。
     resetRound();
     const t1Comments = [comment('PRRC_101', 'alice', 'COLLABORATOR')];
     const t2Comments = [comment('PRRC_201', 'alice', 'COLLABORATOR')];
@@ -1739,6 +1816,7 @@ describe('runReply', () => {
     });
 
     // 5. Live recheck read fails or returns GraphQL errors: fail-closed skip without losing posted reply.
+    // 5. 最新状態の再確認が失敗するか GraphQL エラーを返したら、投稿済みの返信を失わずに解決を見送る。
     resetRound();
     mocks.gh.mockImplementation(() => {
       throw new Error('HTTP 502 Bad Gateway');
@@ -1780,6 +1858,7 @@ describe('runReply', () => {
       );
 
     // 1. Not marked resolve: true (e.g. declined / needs_human): no GraphQL call.
+    // 1. declined や needs_human など resolve: true の印がなければ GraphQL を呼び出さない。
     writeState(paths.statePath, {
       ...state(),
       pushedShas: [HEAD],
@@ -1802,6 +1881,7 @@ describe('runReply', () => {
     ).toHaveLength(0);
 
     // 2. --no-resolve (resolve: false) skips resolution and enforces watch.resolve === false.
+    // 2. --no-resolve（resolve: false）はスレッドの解決を行わず、監視設定の watch.resolve === false に従う。
     writeState(paths.statePath, {
       ...state(),
       handledCommentIds: [],
@@ -1851,6 +1931,7 @@ describe('runReply', () => {
     ]);
 
     // 3. --no-post never resolves threads.
+    // 3. --no-post ではスレッドを解決しない。
     writeState(paths.statePath, {
       ...state(),
       handledCommentIds: [],
@@ -1877,6 +1958,7 @@ describe('runReply', () => {
     ]);
 
     // 4. Unpushed head (watch did not push current head): fail-closed skip.
+    // 4. 現在の先端が監視自身のプッシュでなければ、解決を見送る。
     writeState(paths.statePath, {
       ...state(),
       handledCommentIds: [],
@@ -1895,6 +1977,7 @@ describe('runReply', () => {
 
     // 5. Same head as an earlier round's push (snapshot.headSha === head):
     // this round did not push a new fix after reading the comment -> fail-closed.
+    // 5. 以前の周期のプッシュと同じ先端（snapshot.headSha === head）の場合、今回の周期はコメントを読んだ後に新たな修正をプッシュしていないため解決を見送る。
     writeState(paths.statePath, {
       ...state(),
       handledCommentIds: [],
@@ -1913,6 +1996,7 @@ describe('runReply', () => {
     ]);
 
     // 6. Missing round snapshot cannot prove head advanced after reading the thread.
+    // 6. 周期のスナップショットがないと、スレッドを読んでから先端が進んだことを証明できない。
     rmSync(paths.snapshotPath);
     writeState(paths.statePath, {
       ...state(),
@@ -1934,6 +2018,9 @@ describe('runReply', () => {
     // 7. Rolled-back branch: HEAD was pushed in an earlier round (`round-old`),
     // current round started from PREV_HEAD (`round-new`), and `sync` adopted
     // the rollback without this round pushing -> fail-closed not_pushed.
+    // 7. ブランチの巻き戻しを扱う。
+    // HEAD は以前の周期 round-old がプッシュし、現在の round-new は PREV_HEAD から始まった。
+    // 今回のプッシュなしに sync が巻き戻しを取り込んだので、not_pushed として解決を見送る。
     writePriorSnapshot(PREV_HEAD, 'round-new');
     writeState(paths.statePath, {
       ...state(),
@@ -1954,6 +2041,8 @@ describe('runReply', () => {
 
     // Same rollback scenario when `withKnownHead` already cleared `lastPush`
     // (explicitly strip `lastPush` while keeping `snapshot.roundId === ROUND_ID`).
+    // withKnownHead がすでに lastPush を解除した場合も同じ巻き戻しを確認する。
+    // snapshot.roundId === ROUND_ID を保ったまま明示的に lastPush を取り除く。
     writePriorSnapshot(PREV_HEAD, ROUND_ID);
     const { lastPush: _clearedLastPush, ...stateWithoutLastPush } = state();
     writeState(paths.statePath, {
@@ -1975,6 +2064,8 @@ describe('runReply', () => {
 
     // 7b. Same-round stale-push SHA (`lastPush.snapshotRoundId` matches, but
     // `lastPush.sha` names a different pushed commit than current `head`).
+    // 7b. 同じ周期でもプッシュの SHA が古い場合。
+    // lastPush.snapshotRoundId は一致しているが、lastPush.sha が現在の head と異なるプッシュ済みコミットを指す。
     writePriorSnapshot(PREV_HEAD, ROUND_ID);
     writeState(paths.statePath, {
       ...state(),
@@ -1994,6 +2085,7 @@ describe('runReply', () => {
     ]);
 
     // 8. Live headRefOid lags or moved past lastKnownHeadSha: fail-closed skip.
+    // 8. 実際の headRefOid が lastKnownHeadSha より遅れているか先へ進んでいれば、解決を見送る。
     writePriorSnapshot();
     writeState(paths.statePath, {
       ...state(),
@@ -2053,6 +2145,7 @@ describe('runReply', () => {
 
     // 1. Truncated thread comment history (`hasPreviousPage: true`): hidden
     // earlier comments may be unanswered -> leave open fail-closed.
+    // 1. 履歴に hasPreviousPage: true がありスレッドの以前のコメントが省かれている場合、未回答が残る可能性があるため開いたままにする。
     setupPushed();
     mocks.gh.mockImplementation(() => {
       const t = thread('T1', [
@@ -2076,6 +2169,7 @@ describe('runReply', () => {
     ]);
 
     // 2. New trusted follow-up PRRC_102 arrived in thread T1 while plan only handled PRRC_101.
+    // 2. 計画が PRRC_101 だけを処理した間に、信頼された投稿者がスレッド T1 に追記 PRRC_102 を投稿する。
     setupPushed();
     mocks.gh.mockImplementation(() =>
       liveThreadResponse(
@@ -2100,6 +2194,7 @@ describe('runReply', () => {
     ]);
 
     // 3. Already resolved on GitHub: skipped without calling resolve mutation.
+    // 3. GitHub 上で解決済みなら、解決用の更新要求を送らず飛ばす。
     setupPushed(['PRRC_101']);
     mocks.gh.mockImplementation(() =>
       liveThreadResponse({
@@ -2126,6 +2221,7 @@ describe('runReply', () => {
     // 4. Old thread previously answered "Needs a human decision" cannot be resolved
     // on a later pushed head by re-submitting its already-handled comment id
     // with a different "Fixed." body.
+    // 4. 以前「人の判断が必要」と回答したスレッドは、後で別の先端をプッシュしても、対応済みのコメント ID を「修正済み」と書き換えて再送するだけでは解決できない。
     setupPushed(['PRRC_101']);
     mocks.gh.mockImplementation(() =>
       liveThreadResponse(
@@ -2178,6 +2274,7 @@ describe('runReply', () => {
       liveThreadResponse(thread('T1', [...liveComments])),
     );
     // First attempt: thread reply POST succeeds, GraphQL resolve fails with error.
+    // 初回の試行でスレッドへの返信の POST は成功したが、GraphQL の解決操作がエラーを返す。
     let graphqlCalls = 0;
     mocks.ghWithInput.mockImplementation((input, ...args) => {
       if (args[3] === 'graphql') {
@@ -2197,6 +2294,7 @@ describe('runReply', () => {
         }
         if (graphqlCalls === 3) {
           // Non-transient error: stops immediately without retrying.
+          // 一時的でないエラーでは、再試行せずすぐ停止する。
           throw new Error('gh: HTTP 403: Forbidden');
         }
         return JSON.stringify({
@@ -2291,6 +2389,9 @@ describe('runReply', () => {
 
     // Case 1: Head moves from HEAD to B after the first mutation throws HTTP 502 ->
     // attempt 2 re-runs fetchLiveThread, detects head_mismatch, and NEVER sends a 2nd mutation.
+    // ケース1。
+    // 最初の更新が HTTP 502 になった後、先端が HEAD から B へ進む。
+    // 2回目の試行では fetchLiveThread をやり直して head_mismatch を検出し、2回目の更新を送らない。
     const c1 = setup();
     let liveReads = 0;
     let mutations = 0;
@@ -2327,6 +2428,9 @@ describe('runReply', () => {
 
     // Case 2: Collaborator adds a follow-up comment after the first mutation throws HTTP 502 ->
     // attempt 2 re-runs fetchLiveThread, detects new_comment_in_thread, and sends 0 second mutations.
+    // ケース2。
+    // 最初の更新が HTTP 502 になった後、コラボレーターが追記する。
+    // 2回目は fetchLiveThread をやり直して new_comment_in_thread を検出し、再更新を送らない。
     const c2 = setup();
     liveReads = 0;
     mutations = 0;
@@ -2368,6 +2472,9 @@ describe('runReply', () => {
 
     // Case 3: Head and thread remain clean after transient 502 -> attempt 2 re-runs
     // live checks and resolves cleanly in the same `reply` call.
+    // ケース3。
+    // 一時的な 502 の後も先端とスレッドに変化がない。
+    // 2回目は最新状態を再検証し、同じ reply 呼び出しの中で正常に解決する。
     const c3 = setup();
     liveReads = 0;
     mutations = 0;

@@ -75,6 +75,7 @@ final class HostedProviderMediaProbe implements AutoCloseable {
                 forward(exchange);
             } catch (Throwable cause) {
                 // Payloads are private evidence: do not print JsonNode assertion diffs.
+                // ペイロードは非公開の証跡であるため、JsonNode のアサーションの差分を出力しない。
                 recordFailure(cause, "worker proxy");
             } finally {
                 exchange.close();

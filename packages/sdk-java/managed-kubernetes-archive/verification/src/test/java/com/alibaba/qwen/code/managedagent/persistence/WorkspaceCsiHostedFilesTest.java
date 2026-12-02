@@ -12,7 +12,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.UUID;
 
-/** Actual Hosted producer, Broker HTTP and worker with H2 and an explicit mount facade. */
+/** Actual Hosted producer, Broker HTTP and worker with H2 and an explicit mount facade. （H2 と明示的なマウント用の窓口を組み合わせ、実際の Hosted の生成処理、ブローカーの HTTP 通信、ワーカーを使う。） */
 class WorkspaceCsiHostedFilesTest {
     @TempDir
     Path directory;

@@ -11,6 +11,10 @@
  * `strings -a -n 6 <binary> | rg "You are a subagent spawned by a workflow"`).
  * Kept in its own module so future phases (P3 schema mode via §ZmO, P5 budget
  * guidance) can introduce variant prompts without touching the orchestrator.
+ *
+ * 日本語
+ * ワークフローのサブエージェント向けシステムプロンプトです。
+ * claude-code 2.1.160 のバイナリの定数 §XmO と同じ内容で、strings の出力を検索して確認しました。別モジュールに置くことで、P3 のスキーマモード（§ZmO）や P5 の予算の案内などで別のプロンプトを導入しても、起動管理を変更せずに済みます。
  */
 
 /**
@@ -26,6 +30,11 @@
  * P1 omits the §ZmO variant (schema-mode) because P1 throws on agent({schema}).
  * When P3 adds StructuredOutput, add WORKFLOW_SUBAGENT_SYSTEM_PROMPT_WITH_SCHEMA
  * here as a separate const.
+ *
+ * 日本語
+ * agent() のオプションにスキーマを設定しない場合の、基本のサブエージェントプロンプトです。
+ * claude-code 2.1.160 のバイナリの定数 §XmO と同じ内容です。箇条書きの指示でサブエージェントの動作をそろえます。結果そのものを出力して余分な説明を避け、コードフェンスのない生の JSON を使うことで P3 のスキーマに従う結果を返せるようにします。SendUserMessage の禁止は戻り値と別の経路で答えないためで、簡潔さの指示はトークン消費を抑えるためです。
+ * P1 の agent({schema}) は例外になるので、スキーマモード向けの §ZmO は含めません。P3 で StructuredOutput を加える際は、WORKFLOW_SUBAGENT_SYSTEM_PROMPT_WITH_SCHEMA を別の定数として追加します。
  */
 export const WORKFLOW_SUBAGENT_SYSTEM_PROMPT =
   'You are a subagent spawned by a workflow orchestration script. ' +
@@ -46,6 +55,10 @@ export const WORKFLOW_SUBAGENT_SYSTEM_PROMPT =
  * Aligns with upstream Claude Code 2.1.168 §ZmO constant in spirit (binary
  * verbatim is not yet captured — the load-bearing fragments are: must call
  * the tool, args must validate, no plain-text fallback, no SendUserMessage).
+ *
+ * 日本語
+ * agent({schema}) で StructuredOutput の仕様を適用する場合のサブエージェントプロンプトです。structured_output のツール自身の説明（tools/syntheticOutput.ts を参照）は、有効な呼び出しが一度あればセッションを終えるとモデルに伝えます。このプロンプトは、最終回答を通常のテキストではなくそのツールに渡すことを重ねて伝えます。
+ * 上流の Claude Code 2.1.168 の定数 §ZmO の趣旨に合わせています。バイナリの文言と完全に一致するかは未確認です。ツールの呼び出しと引数の検証が必須で、プレーンテキストでの代替や SendUserMessage は使いません。
  */
 export const WORKFLOW_SUBAGENT_SYSTEM_PROMPT_WITH_SCHEMA =
   'You are a subagent spawned by a workflow orchestration script. ' +

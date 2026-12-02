@@ -67,6 +67,7 @@ export type ComposerContent =
     };
 
 /** Shared input, workflow and footer behavior for page-owned composers. */
+// 各画面が持つ入力欄で共通して使う、入力、ワークフロー、フッターの動作。
 export const useComposerContent = ({
   isFocused = true,
 }: {
@@ -95,6 +96,7 @@ export const useComposerContent = ({
   const agentRailFocusRef = useRef<(() => boolean) | null>(null);
   const viewedWorkflowTask = useMemo(() => {
     // `registryVersion` intentionally invalidates this memo when TaskRegistry emits.
+    // TaskRegistry からの通知でこのメモ化結果を作り直すため、registryVersion を依存値に含める。
     void registryVersion;
     if (!uiState.viewedWorkflowTaskId) return undefined;
     const liveTask = registry?.get(uiState.viewedWorkflowTaskId);
@@ -181,6 +183,12 @@ export const useComposerContent = ({
       // Upstream keeps its equivalent preempt *after* auto-compaction for the
       // same reason, and its own comment warns the check "would deadlock if
       // blocked here".
+      // 制限を超えると警告を出すが、入力はここで拒否しない。
+      // 自動圧縮はエージェントループの各反復で、モデルへのリクエスト直前に行われる。
+      // ここで拒むとそのループに入れず、容量を空けたいときほどユーザーが /compact を手動で実行するしかなくなる。
+      // 送信の制限は自動圧縮のしきい値より高く設定されているため、ターンを通せばループで先に圧縮が走る。
+      // それでも大きければ、プロバイダーへ送る直前の再判定で、入力を失わずに拒否できる。
+      // 上流でも同じ理由で先回りの判定を自動圧縮の後に置き、ここで止めると処理が進まなくなることをコメントに記している。
       const trimmed = input.trim();
       const parsedCommand = parseSlashCommand(
         trimmed,
@@ -293,6 +301,9 @@ export const useComposerContent = ({
   // Mirrors the InputPrompt send-now gate: only a real model turn can be
   // interrupted (slash commands promote streamingState without one). The
   // session-binding path keeps this existing action disabled.
+  // InputPrompt の即時送信と同じ判定を使う。
+  // 割り込めるのは実際のモデルのターンだけで、スラッシュコマンドはそれがなくても streamingState を変え得る。
+  // セッションを関連付ける経路では、これまでどおりこの操作を無効にする。
   const sendNowHint =
     uiState.streamingState === StreamingState.Responding &&
     uiState.isModelTurnActive &&

@@ -91,6 +91,12 @@ public class ManagedArtifactController {
         // setHeader replaces that value; ResponseEntity.cacheControl()
         // would add a second one, because Spring writes entity headers
         // with addHeader.
+        //
+        // 日本語
+        // TenantContextFilter は /workspaces/ 配下に
+        // no-store を設定済み。setHeader はこの値を置き換えるが、
+        // ResponseEntity.cacheControl() を使うと Spring が
+        // addHeader でエンティティのヘッダーを書き込むため二重になる。
         response.setHeader("Cache-Control", "no-store");
         return ResponseEntity.ok()
                 .body(service.workspacePage(tenant, request.workspaceId(), request.cursor(),

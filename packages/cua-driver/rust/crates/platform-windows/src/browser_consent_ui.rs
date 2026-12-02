@@ -1,4 +1,6 @@
 //! Exact Windows UIA handling for Chromium's browser-owned debugging consent.
+//!
+//! Chromium 自身が管理するデバッグの同意画面を、Windows の UIA で正確に扱う。
 
 use std::time::{Duration, Instant};
 

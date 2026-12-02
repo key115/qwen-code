@@ -207,7 +207,9 @@ class HarnessRequestChannelTest {
         }
     }
 
-    /** A holder that receives this channel's items through the store and answers each with the given reply. */
+    /** A holder that receives this channel's items through the store and answers each with the given reply.
+     * このチャネルの項目をストア経由で受け取り、各項目に指定の返答を返す保持者。
+     */
     private List<Request> holder(Function<Request, Reply> answer) {
         List<Request> delivered = new CopyOnWriteArrayList<>();
         holders.submit(() -> {

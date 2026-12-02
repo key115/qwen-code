@@ -13,6 +13,8 @@ import java.util.List;
 public final class ManagedRuntimeRetentionGuard implements JdbcRuntimeRetention.ReferenceGuard {
     // The plain equalities reach the record's unique key; the binary casts
     // keep the match byte-exact under the PAD SPACE collation.
+    // 通常の等値条件でレコードの一意キーを使い、バイナリへのキャストで PAD SPACE 照合順序のもとでも
+    // バイト単位の完全一致を保つ。
     static final String SETTLED_CHILD_RUN_SQL = "SELECT 1 FROM ma_session_record WHERE record_kind = 'DOMAIN' AND"
             + " tenant_id = ? AND session_id = ? AND domain = 'child_run' AND record_id = ? AND CAST(domain AS"
             + " BINARY(2048)) = CAST('child_run' AS BINARY(2048)) AND"
@@ -73,6 +75,8 @@ public final class ManagedRuntimeRetentionGuard implements JdbcRuntimeRetention.
         String tenantId = binding.getRequest().getScope().getTenantId();
         // Session-open treats a missing <call>:process row as proof that the Shell never started.
         // Deduplicate owners by binary identity to avoid scanning a Session for every process.
+        // Session を開く際は、呼び出しに対応する :process 行がないことを Shell が起動しなかった証拠
+        // として扱う。プロセスごとに Session を走査しないよう、所有者をバイナリ識別子で重複排除する。
         return exists(
                 connection,
                 "SELECT 1 FROM (SELECT DISTINCT e.harness_session_id FROM ma_tool_execution e WHERE"
@@ -99,6 +103,8 @@ public final class ManagedRuntimeRetentionGuard implements JdbcRuntimeRetention.
         if (HarnessOwnership.sharesRuntimeSessions(binding.getRequest())) {
             // Guards run before any deletion, and a settled child run cannot reopen, so owners
             // whose Runtime Sessions a later visit removes were already settled.
+            // どの削除よりも先にガードを確認し、一度確定した子実行は再び開かれない。したがって、
+            // 後の走査で Runtime Session が削除される所有者はすでに確定済みである。
             List<String> owners = new ArrayList<>();
             try (var statement =
                     connection.prepareStatement(
@@ -152,6 +158,8 @@ public final class ManagedRuntimeRetentionGuard implements JdbcRuntimeRetention.
                 }
                 // Lineage precedes warm; a canonical terminal run cannot reopen its identity repair
                 // debt.
+                // 系譜の確認をウォーム状態の確認より先に行う。正規の終端状態に達した実行には、識別情報の修復
+                // 待ちが再び生じることはない。
                 return !exists(connection, SETTLED_CHILD_RUN_SQL, tenantId, parent, run, run);
             }
         }

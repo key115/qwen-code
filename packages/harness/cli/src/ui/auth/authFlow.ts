@@ -15,6 +15,7 @@ let current: AuthGateRequest | undefined;
 const listeners = new Set<() => void>();
 
 /** Ask the session gate to reopen the connect-provider flow. */
+// プロバイダーの接続画面を開き直すよう、セッション開始条件の確認側へ依頼する。
 export function requestAuthGate(kind: AuthGateRequest['kind'] = 'login'): void {
   requestId += 1;
   current = { id: requestId, kind };

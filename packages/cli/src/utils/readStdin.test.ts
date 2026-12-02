@@ -8,6 +8,9 @@ import { vi, describe, expect, it, beforeEach, afterEach } from 'vitest';
 import { readStdin } from './readStdin.js';
 
 // Mock process.stdin
+//
+// 日本語
+// process.stdin をモックする。
 const mockStdin = {
   setEncoding: vi.fn(),
   read: vi.fn(),
@@ -26,6 +29,9 @@ describe('readStdin', () => {
     originalStdin = process.stdin;
 
     // Replace process.stdin with our mock
+    //
+    // 日本語
+    // process.stdin をモックに置き換える。
     Object.defineProperty(process, 'stdin', {
       value: mockStdin,
       writable: true,
@@ -33,6 +39,9 @@ describe('readStdin', () => {
     });
 
     // Capture event handlers
+    //
+    // 日本語
+    // イベントハンドラーを取得する。
     mockStdin.on.mockImplementation((event: string, handler: () => void) => {
       if (event === 'readable') onReadableHandler = handler;
       if (event === 'end') onEndHandler = handler;
@@ -57,9 +66,15 @@ describe('readStdin', () => {
     const promise = readStdin();
 
     // Trigger readable event
+    //
+    // 日本語
+    // readable イベントを発生させる。
     onReadableHandler();
 
     // Trigger end to resolve
+    //
+    // 日本語
+    // end イベントを発生させて Promise を解決する。
     onEndHandler();
 
     await expect(promise).resolves.toBe('I love Gemini!');
@@ -71,18 +86,27 @@ describe('readStdin', () => {
     const promise = readStdin();
 
     // Trigger end immediately
+    //
+    // 日本語
+    // end イベントをすぐ発生させる。
     onEndHandler();
 
     await expect(promise).resolves.toBe('');
   });
 
   // Emulate terminals where stdin is not TTY (eg: git bash)
+  //
+  // 日本語
+  // Git Bash など、stdin が TTY ではない端末を再現する。
   it('should timeout and resolve with empty string when no input is available', async () => {
     vi.useFakeTimers();
 
     const promise = readStdin();
 
     // Fast-forward past the timeout (to run test faster)
+    //
+    // 日本語
+    // テストを短縮するため、タイムアウトを過ぎるまで時計を進める。
     vi.advanceTimersByTime(500);
 
     await expect(promise).resolves.toBe('');
@@ -100,11 +124,17 @@ describe('readStdin', () => {
     const promise = readStdin();
 
     // Trigger readable event
+    //
+    // 日本語
+    // readable イベントを発生させる。
     onReadableHandler();
 
     expect(clearTimeoutSpy).toHaveBeenCalledOnce();
 
     // Trigger end to resolve
+    //
+    // 日本語
+    // end イベントを発生させて Promise を解決する。
     onEndHandler();
 
     await expect(promise).resolves.toBe('chunk1chunk2');

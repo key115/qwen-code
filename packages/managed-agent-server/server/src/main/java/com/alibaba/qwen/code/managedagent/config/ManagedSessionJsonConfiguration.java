@@ -46,6 +46,10 @@ public class ManagedSessionJsonConfiguration implements WebMvcConfigurer {
                         mappings -> jackson.getSupportedMediaTypes().forEach(type -> mappings.put(type, commits)));
                 // Ingested envelopes decode as the SDK stream decoder does:
                 // decimals stay exact and duplicate keys are refused.
+                //
+                // 日本語
+                // 受信したエンベロープは SDK のストリームデコーダーと
+                // 同様にデコードし、小数の精度を保ち、重複キーを拒否する。
                 ObjectMapper ingest = protocol.copy()
                         .enable(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS)
                         .enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION);
@@ -56,6 +60,13 @@ public class ManagedSessionJsonConfiguration implements WebMvcConfigurer {
                 // with a 400, never truncate into the route's long fields. The
                 // strictness is scoped to these records so the rest of the MVC
                 // surface (public /v1/** included) keeps its default binding.
+                //
+                // 日本語
+                // pr-watch の 3 種類の通信レコードでは TypeScript と
+                // 同様に整数を厳密にバインドする。prNumber や episode に
+                // 小数が来たらルートの long フィールドへ切り捨てず、本文のバインドを
+                // 400 で失敗させる。この厳格な検証はこの 3 種類に限り、
+                // 公開 /v1/** など、それ以外の MVC 経路では既定のバインドを維持する。
                 ObjectMapper strictInts = jackson.getObjectMapper().copy()
                         .disable(DeserializationFeature.ACCEPT_FLOAT_AS_INT);
                 for (Class<?> record : new Class<?>[] {PrWatchCreateRequest.class,

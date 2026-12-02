@@ -29,6 +29,7 @@ import { formatScopeTag, isReadOnlySource } from '../../utils/scopeTag.js';
 import { figures } from '../../utils/figures.js';
 
 // ── Types ────────────────────────────────────────────────────────────────────
+// ── 型 ────────────────────────────────────────────────────────────────────
 
 type TabBehavior = 'allow' | 'ask' | 'deny';
 
@@ -40,10 +41,12 @@ interface PermissionRulesTabProps {
   onCancel: () => void;
   isFocused: boolean;
   /** Key of the rule to focus after deletion (for cursor restoration) */
+  // ルールを削除した後にカーソルを合わせるルールのキー。
   lastFocusedRuleKey?: string;
 }
 
 // ── Constants ────────────────────────────────────────────────────────────────
+// ── 定数 ────────────────────────────────────────────────────────────────
 
 const TAB_DESCRIPTION_BUILDERS: Record<TabBehavior, () => string> = {
   allow: () => `${BRAND_CLI_NAME} won't ask before using allowed tools.`,
@@ -59,6 +62,7 @@ const getTabDescription = (tab: TabBehavior): string =>
 const ADD_NEW_RULE_KEY = '__add-new-rule__';
 
 // ── Component ────────────────────────────────────────────────────────────────
+// ── コンポーネント ────────────────────────────────────────────────────────────────
 
 /**
  * Content component for the Allow / Ask / Deny tabs in the /permissions dialog.
@@ -69,6 +73,8 @@ const ADD_NEW_RULE_KEY = '__add-new-rule__';
  * 3. A selectable list with "Add a new rule…" at the top, followed by
  *    alphabetically sorted permission rules
  */
+// /permissions の許可・確認・拒否タブの内容。
+// タブの動作説明、常に見えて文字入力またはスラッシュで有効になる検索欄、先頭にルール追加項目を置き、その下にルールを名前順に並べた選択一覧を表示する。
 export function PermissionRulesTab({
   tab,
   allRules,
@@ -89,11 +95,13 @@ export function PermissionRulesTab({
   });
 
   // Intercept printable chars (and '/') to activate search from the list
+  // 一覧にフォーカスがあるときに文字やスラッシュの入力を受け、検索を開始する。
   const handleKeyForSearch = useCallback(
     (key: Key) => {
-      if (isSearchFocused) return false; // Let TextInput handle it
+      if (isSearchFocused) return false; // Let TextInput handle it（ここからは TextInput に処理を任せる。）
 
       // Any printable character activates search and seeds the query
+      // 表示可能な文字が入力されたら検索を開始し、その文字を最初の検索語にする。
       if (key.insertable && !key.ctrl && !key.alt && !key.cmd) {
         setIsSearchFocused(true);
         searchBuffer.setText(key.sequence);
@@ -110,6 +118,7 @@ export function PermissionRulesTab({
   });
 
   // Get rules for this tab
+  // このタブに対応するルールを取得する。
   const rules: PermissionRule[] = useMemo(() => {
     switch (tab) {
       case 'allow':
@@ -124,6 +133,7 @@ export function PermissionRulesTab({
   }, [tab, allRules]);
 
   // Sort rules: source priority (high→low) first, then tool name alphabetically
+  // 定義元の優先順位が高い順に並べ、同じ順位ならツール名のアルファベット順にする。
   const sortedRuleItems = useMemo(() => {
     const SOURCE_PRIORITY: Record<PermissionRuleSource, number> = {
       policySettings: 0,
@@ -152,6 +162,7 @@ export function PermissionRulesTab({
         return a.label.toLowerCase().localeCompare(b.label.toLowerCase());
       })
       // Deduplicate by tool name: keep only the highest-priority source.
+      // ツール名の重複を除き、優先順位が最も高い定義元だけを残す。
       .filter(
         (item, _idx, arr) =>
           arr.find((candidate) => candidate.label === item.label) === item,
@@ -167,6 +178,8 @@ export function PermissionRulesTab({
   }, [sortedRuleItems]);
 
   // Filter by search query (cheap operation on each keystroke)
+  // 打鍵ごとに、検索語で一覧を絞り込む。
+  // ここでの処理負荷は小さい。
   const items = useMemo(() => {
     const lowerQuery = searchQuery.toLowerCase();
 
@@ -177,6 +190,7 @@ export function PermissionRulesTab({
       : sortedRuleItems;
 
     // Only show "Add a new rule…" when NOT searching
+    // ルールの追加項目は検索していないときだけ表示する。
     if (!searchQuery) {
       return [
         {
@@ -213,6 +227,7 @@ export function PermissionRulesTab({
   }, [searchBuffer]);
 
   // Compute initial index for cursor restoration after deletion
+  // 削除後のカーソル復元に使う初期位置を計算する。
   const initialIndex = useMemo(() => {
     if (!lastFocusedRuleKey) return 0;
     const idx = items.findIndex((i) => i.label === lastFocusedRuleKey);
@@ -263,7 +278,7 @@ export function PermissionRulesTab({
     <Box flexDirection="column">
       <Text color={theme.text.secondary}>{getTabDescription(tab)}</Text>
 
-      {/* Search input — always visible, matches SettingsListPanel styling */}
+      {/* Search input — always visible, matches SettingsListPanel styling（検索欄を常に表示し、SettingsListPanel と同じ見た目にする。） */}
       <Box marginBottom={1} flexDirection="column">
         <InputField
           buffer={searchBuffer}
@@ -273,7 +288,7 @@ export function PermissionRulesTab({
         />
       </Box>
 
-      {/* Rules list */}
+      {/* Rules list（ルール一覧） */}
       {items.length === 0 ? (
         <Text dimColor>
           {searchQuery ? 'No matching rules found.' : 'No rules configured.'}

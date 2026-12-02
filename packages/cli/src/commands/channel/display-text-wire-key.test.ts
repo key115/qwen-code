@@ -6,6 +6,8 @@ import { DAEMON_PROMPT_DISPLAY_TEXT_META_KEY } from '@qwen-code/acp-bridge/bridg
 // and the daemon-side Session reads it under the acp-bridge key; the packages
 // have no dependency path between them, so pin the wire contract here where
 // both packages are importable.
+// チャネルのブリッジは表示用のデータを channel-base のキーで書き、デーモンの Session は acp-bridge のキーで読む。
+// 互いに依存しない両パッケージをインポートできるここで通信の取り決めを検証する。
 describe('channel prompt display text wire key', () => {
   it('is identical across channel-base and acp-bridge', () => {
     expect(CHANNEL_PROMPT_DISPLAY_TEXT_META_KEY).toBe(

@@ -5,6 +5,10 @@
  */
 
 /**
+ *
+ * 日本語
+ * ワークフロースクリプトを実行せずに調べます。承認ダイアログは、1,200 文字の抜粋だけから推測せずに済むよう、エージェントがステップ、parallel() や pipeline() の並列処理、ループのどこで呼ばれるかを示します。起動前の判定は、時刻や乱数を参照するスクリプトを、エージェントがトークンを使う前に拒否します。
+ * 字句解析で文字列、テンプレート本文、コメントをマスクし、その中の agent( や Date.now( をコードとして扱いません。テンプレートの式はコードとして残します。正規表現リテラルやローカル変数の束縛、データフローは完全には解析しません。別の箇所で組み立てた関数を並列実行する場合、並列処理の行は独立して表示し、関数内の agent( は実際に書かれたステップやループの行に残します。
  * @fileoverview A static read of a workflow script, for two consumers that must
  * not run it:
  *
@@ -35,13 +39,16 @@ export interface WorkflowShapeRow {
    * `agent(` call sites in this row — not a count of agents: a loop or a
    * fan-out runs each many times. `0` on a fan-out over functions built
    * elsewhere, whose call sites are counted where they are written.
+   *
+   * 日本語
+   * この行にある agent( の呼び出し箇所の数です。ループや並列処理は各箇所を複数回実行できるため、実行したエージェントの件数とは異なります。ほかの場所で作った関数を並列実行する行は 0 で、呼び出し箇所は記述した場所で数えます。
    */
   count: number;
-  /** The loop head, e.g. `while (budget.remaining() > 50_000)`. Loops only. */
+  /** The loop head, e.g. `while (budget.remaining() > 50_000)`. Loops only. （while (budget.remaining() > 50_000) など、ループの先頭部分です。ループにだけ付きます。） */
   readonly condition?: string;
-  /** Leading string-literal prompts, summarised. At most two. */
+  /** Leading string-literal prompts, summarised. At most two. （引数の先頭にある文字列リテラルのプロンプトの要約です。最大二件です。） */
   readonly prompts: string[];
-  /** 1-based line of the row's first call site. */
+  /** 1-based line of the row's first call site. （この行が表す最初の呼び出し箇所の行番号です。1 から数えます。） */
   readonly line: number;
 }
 
@@ -55,7 +62,7 @@ export type WorkflowNonDeterministicCall =
 
 export interface WorkflowDeterminismViolation {
   readonly call: WorkflowNonDeterministicCall;
-  /** 1-based line in the script as written. */
+  /** 1-based line in the script as written. （元のスクリプトでの行番号です。1 から数えます。） */
   readonly line: number;
 }
 
@@ -66,6 +73,9 @@ export interface WorkflowScriptShape {
   /**
    * 1-based lines of `workflow(` call sites on the injected global; a
    * member call (`x.workflow(`) is not the injected global and is absent.
+   *
+   * 日本語
+   * 注入したグローバル関数 workflow( の呼び出し箇所を示す、1 始まりの行番号です。x.workflow( などのメンバー呼び出しはこのグローバル関数ではないため含めません。
    */
   readonly nestedWorkflowCalls: readonly number[];
   /**
@@ -73,13 +83,16 @@ export interface WorkflowScriptShape {
    * reaches the dispatching host (tools, agentType, isolation, workingDir),
    * in source order. Lexical only: options built elsewhere are not seen,
    * so the runtime refusal stays the boundary and this is its early echo.
+   *
+   * 日本語
+   * 実行先のホストに関わるキー（tools、agentType、isolation、workingDir）がオプションのリテラルにある agent( の呼び出し箇所を、ソース順で返します。字句解析による早期検出であり、実際の制限は実行時にも適用します。
    */
   readonly hostBoundAgentOptions: readonly WorkflowHostBoundAgentOption[];
 }
 
 export interface WorkflowHostBoundAgentOption {
   readonly option: (typeof HOST_BOUND_AGENT_OPTION_KEYS)[number];
-  /** 1-based line of the option key. */
+  /** 1-based line of the option key. （オプションキーの行番号です。1 から数えます。） */
   readonly line: number;
 }
 
@@ -94,7 +107,7 @@ const PROMPT_SUMMARY_CHARS = 60;
 const LOOP_HEAD_CHARS = 40;
 const MAX_PROMPTS_PER_ROW = 2;
 const MAX_VIOLATIONS_LISTED = 5;
-/** Prompt text read past this is never shown; stop accumulating it. */
+/** Prompt text read past this is never shown; stop accumulating it. （ここより先のプロンプトは表示しないため、テキストの蓄積を止めます。） */
 const PROMPT_READ_LIMIT = 400;
 
 const IDENT_START = /[A-Za-z_$]/;
@@ -104,6 +117,9 @@ const SPACE = /\s/;
 /**
  * The source with every character that is not code replaced by a space.
  * Newlines survive, so indexes and line numbers match the original.
+ *
+ * 日本語
+ * ソースからコード以外の文字を空白に置き換えます。改行は残すので、位置と行番号は元のソースと一致します。
  */
 function maskNonCode(source: string): string {
   const n = source.length;
@@ -114,11 +130,18 @@ function maskNonCode(source: string): string {
     }
   };
   // Brace depth just outside each open `${`, innermost last.
+  //
+  // 日本語
+  // 開いている各テンプレート式の開始直前の波括弧の深さです。最も内側の式を末尾に置きます。
   const templateStack: number[] = [];
   let braceDepth = 0;
 
   // Template text from `from` (past a backtick, or past the `}` closing an
   // expression) up to where code resumes.
+  //
+  // 日本語
+  // from からコードが再開する位置までのテンプレート本文です。
+  // from はバッククォートの直後か、式を閉じる } の直後です。
   const scanTemplateText = (from: number): number => {
     let j = from;
     while (j < n) {
@@ -151,6 +174,9 @@ function maskNonCode(source: string): string {
       // ECMAScript ends a single-line comment at any LineTerminator, not
       // just \n — a script whose comment ends in CR/LS/PS with no later
       // \n would otherwise be blanked to end-of-source.
+      //
+      // 日本語
+      // ECMAScript では、どの LineTerminator でも一行コメントが終わります。
       let j = i + 2;
       while (
         j < n &&
@@ -216,6 +242,9 @@ function collapse(text: string, max: number): string {
  * A summary of the string literal starting at the first non-space character at
  * or after `from` in the original source, or `undefined` when the argument is
  * not a literal. Template expressions are shown as `…`.
+ *
+ * 日本語
+ * 元のソースで、from 以降の最初の空白でない文字から始まる文字列リテラルの要約です。引数がリテラルでなければ undefined を返します。テンプレートの式は … で示します。
  */
 function readPromptSummary(source: string, from: number): string | undefined {
   let p = from;
@@ -256,23 +285,23 @@ function readPromptSummary(source: string, from: number): string | undefined {
 interface Context {
   readonly kind: 'parallel' | 'loop';
   readonly id: number;
-  /** 1-based line of the keyword that opened the context. */
+  /** 1-based line of the keyword that opened the context. （このコンテキストを開始するキーワードの行番号です。1 から数えます。） */
   readonly line: number;
-  /** `rows.length` when the context opened: no row since means none inside. */
+  /** `rows.length` when the context opened: no row since means none inside. （コンテキストを開いたときの rows.length です。その後に行が追加されなければ、中には一行もありません。） */
   readonly rowsAtOpen: number;
-  /** Bracket depth outside the context. */
+  /** Bracket depth outside the context. （コンテキストの外側での括弧の深さです。） */
   readonly openDepth: number;
-  /** Index where the body starts; calls before it (a loop head) are outside. */
+  /** Index where the body starts; calls before it (a loop head) are outside. （本体が始まる位置です。それより前のループの先頭などにある呼び出しは、ループの本体に含めません。） */
   readonly bodyStart: number;
-  /** A braceless loop body ends with its statement, not with a bracket. */
+  /** A braceless loop body ends with its statement, not with a bracket. （波括弧のないループの本体は、括弧ではなく文の終端で終わります。） */
   readonly statement: boolean;
   readonly condition?: string;
-  /** Statement bodies only: whether any token of the body has been seen. */
+  /** Statement bodies only: whether any token of the body has been seen. （本体が単一の文の場合に、その本体のトークンを一つでも読み取ったかを示します。） */
   consumed: boolean;
   readonly isDo: boolean;
 }
 
-/** Read a workflow script's agent layout and its non-deterministic calls. */
+/** Read a workflow script's agent layout and its non-deterministic calls. （ワークフロースクリプトでのエージェント呼び出しの配置と、非決定的な呼び出しを読み取ります。） */
 export function scanWorkflowScriptShape(source: string): WorkflowScriptShape {
   const code = maskNonCode(source);
   const n = code.length;
@@ -284,6 +313,10 @@ export function scanWorkflowScriptShape(source: string): WorkflowScriptShape {
   const stack: Context[] = [];
   // Indexes of the `}` that closed a `do { }` body, so its `while (...)` tail
   // is not read as a new loop around the next statement.
+  //
+  // 日本語
+  // do { } の本体を閉じた } の位置です。これによって後続の while (...) を、
+  // 次の文を囲む新しいループと誤認しません。
   const doBodyCloses = new Set<number>();
   let lastRow: WorkflowShapeRow | undefined;
   let lastRowWasTopLevel = false;
@@ -348,6 +381,11 @@ export function scanWorkflowScriptShape(source: string): WorkflowScriptShape {
   // A fan-out with no `agent(` call site in its own span runs functions built
   // elsewhere. It still gets a row, so the dialog does not present its agents
   // as a sequential step only; an enclosing fan-out takes the row instead.
+  //
+  // 日本語
+  // 自分の範囲に agent( の呼び出し箇所を持たない並列処理は、ほかの場所で作った関数を実行します。
+  // ダイアログでエージェントが逐次ステップにしか見えないことを防ぐため、この並列処理にも行を作ります。
+  // 外側に並列処理がある場合は、外側の処理がその行を受け持ちます。
   const recordEmptyFanOut = (closed: Context): void => {
     if (rows.length !== closed.rowsAtOpen) return;
     if (stack.some((context) => context.kind === 'parallel')) return;
@@ -403,6 +441,10 @@ export function scanWorkflowScriptShape(source: string): WorkflowScriptShape {
 
   // Keys of an object literal that sits directly in the argument list:
   // nested objects (a schema's own `tools` property) are not options.
+  //
+  // 日本語
+  // 引数の一覧に直接置いたオブジェクトリテラルのキーです。
+  // スキーマ自身の tools プロパティなど、入れ子のオブジェクトのキーはオプションに含めません。
   const recordHostBoundOptions = (open: number): void => {
     const close = matchingClose(open);
     if (close < 0) return;
@@ -472,6 +514,12 @@ export function scanWorkflowScriptShape(source: string): WorkflowScriptShape {
         // never pinned; the hosted profile refuses the script at admission
         // on this signal, so the launched bytes stay exactly the pinned
         // ones.
+        //
+        // 日本語
+        // 入れ子の起動処理では、親の起動設定で固定していないスクリプトを読み込むことになります。
+        // ホスト型のプロファイルは、この検出結果を使って起動前に拒否します。
+        // これにより、実際に起動するスクリプトは
+        // 固定した内容とバイト単位で一致します。
         if (code[skipSpace(end)] === '(') nestedWorkflowCalls.push(line);
         return;
       }
@@ -550,6 +598,10 @@ export function scanWorkflowScriptShape(source: string): WorkflowScriptShape {
       case 'Date': {
         // `Date()` called bare returns the current time as a string; the
         // `new Date(` spelling is reported by the `new` case instead.
+        //
+        // 日本語
+        // new を付けずに Date() を呼ぶと、現在時刻を文字列で返します。
+        // new Date( は new を扱う分岐で報告します。
         if (code[skipSpace(end)] === '(') {
           if (!followsNew(start)) violations.push({ call: 'Date()', line });
           return;
@@ -618,6 +670,9 @@ export function scanWorkflowScriptShape(source: string): WorkflowScriptShape {
  * The launch refusal for a script that reads a clock or a random source. A
  * resume replays agent results keyed on the call sequence, and a script whose
  * sequence depends on the time or a random draw cannot be replayed.
+ *
+ * 日本語
+ * 時刻や乱数を参照するスクリプトを起動前に拒否する理由です。再開では呼び出し順をキーにエージェントの結果を再生するため、その順序が時刻や乱数で変わるスクリプトは再現できません。
  */
 export function describeWorkflowDeterminismViolations(
   violations: readonly WorkflowDeterminismViolation[],

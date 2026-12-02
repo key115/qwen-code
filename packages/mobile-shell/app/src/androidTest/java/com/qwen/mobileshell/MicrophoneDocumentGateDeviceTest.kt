@@ -81,6 +81,8 @@ class MicrophoneDocumentGateDeviceTest {
                 setField(activity, "webView", view)
                 setField(activity, "activeProfile", ConnectionProfile.create("Document gate test", "https://example.test", null))
                 // This suite verifies ActivityResult routing; real capture is covered by the HTML acceptance harness.
+                // このテストでは ActivityResult の受け渡しを確認する。実際の録音は HTML の受け入れ
+                // テストで検証する。
                 setField(activity, "microphoneAuthorized", true)
                 launcher = activity.activityResultRegistry.register("microphone-document-test", ActivityResultContracts.StartActivityForResult()) {
                     results.add(it.resultCode)

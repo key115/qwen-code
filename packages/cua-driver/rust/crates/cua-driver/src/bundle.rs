@@ -4,6 +4,13 @@
 //! Deriving the channel from the canonical executable path keeps every runtime
 //! entry point (MCP proxy, daemon, status, autostart) in the same namespace
 //! without a mutable "active version" switch.
+//!
+//! インストールされた製品を識別する。
+//!
+//! リリース版とソースからのビルドでは、意図的に実行ファイル名とアプリ名を
+//! 分けている。正規化した実行ファイルのパスからチャネルを判定し、
+//! 切り替え可能な「有効バージョン」の設定を持たずに、MCP プロキシ、
+//! デーモン、状態照会、自動起動など、すべての実行経路で同じ名前空間を使う。
 
 use std::path::Path;
 
@@ -28,6 +35,8 @@ pub(crate) fn path_is_local(path: &Path) -> bool {
 }
 
 /// Whether this process is the explicitly-installed source-build product.
+///
+/// このプロセスが、明示的にインストールしたソースビルドの製品に属するかどうか。
 pub fn is_local_installation() -> bool {
     std::env::current_exe()
         .ok()
@@ -99,6 +108,9 @@ pub fn bundle_id() -> &'static str {
 
 /// A bundled daemon already has its stable TCC responsibility identity and
 /// must not disclaim it during startup.
+///
+/// バンドル内のデーモンにはすでに安定した TCC の責任主体が
+/// 割り当てられている。起動時にその責任を放棄してはならない。
 #[cfg(target_os = "macos")]
 pub fn is_executable_inside_cuadriver_app() -> bool {
     std::env::current_exe()
@@ -114,6 +126,9 @@ pub fn is_executable_inside_cuadriver_app() -> bool {
 
 /// Returns `true` when the env var is one of `1|true|yes|on`
 /// (case-insensitive). Anything else, including unset, is falsy.
+///
+/// 環境変数の値が大文字・小文字を区別せず `1|true|yes|on` の
+/// いずれかなら `true` を返す。未設定を含め、ほかはすべて偽とみなす。
 #[cfg(target_os = "windows")]
 pub fn is_env_truthy(name: &str) -> bool {
     match std::env::var(name) {

@@ -21,6 +21,7 @@ export function createHooksCommand(): Command {
   });
 
   // migrate is NOT deferred in the original
+  // 元の実装でも migrate は遅延読み込みしない。
   cmd.addCommand(createMigrateCommand());
 
   cmd.action(async () => {

@@ -22,6 +22,7 @@ interface ToolFailureScope {
 }
 
 /** Associates headless tool results with their names for the run log. */
+// 実行ログに記録できるよう、ヘッドレスのツール実行結果と名前を関連付ける。
 export class ToolFailureLog {
   private readonly toolNames = new Map<string, string>();
   private readonly settledToolIds = new Set<string>();
@@ -90,6 +91,7 @@ export class ToolFailureLog {
         if (scope.settledToolIds.has(toolUseId)) continue;
         const toolName = scope.toolNames.get(toolUseId);
         // Release names for successful results too; dedupe lasts until the owner ends.
+        // 成功結果の名前も解放する。重複の判定は所有者の終了まで有効にする。
         scope.toolNames.delete(toolUseId);
         scope.settledToolIds.add(toolUseId);
         if (block.is_error !== true) continue;
@@ -103,6 +105,7 @@ export class ToolFailureLog {
   }
 
   /** Background agents can continue after the main turn's terminal message. */
+  // メインのターンが最後のメッセージを返した後も、バックグラウンドエージェントは処理を続けられる。
   clearTurn(): void {
     this.toolNames.clear();
     this.settledToolIds.clear();

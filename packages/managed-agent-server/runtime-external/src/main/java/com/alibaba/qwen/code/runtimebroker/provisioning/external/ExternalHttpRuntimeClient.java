@@ -15,7 +15,7 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.TimeUnit;
 
-/** Bounded JSON POST client for the external provider contract. */
+/** Bounded JSON POST client for the external provider contract. （外部プロバイダー契約用の、サイズ制限付き JSON POST クライアント。） */
 public final class ExternalHttpRuntimeClient implements ExternalRuntimeClient {
     static final String PROVISION_PATH = "provision";
     static final String OBSERVE_PATH = "observe";
@@ -90,6 +90,9 @@ public final class ExternalHttpRuntimeClient implements ExternalRuntimeClient {
             int status = response.statusCode();
             if (status != 200) {
                 // Only 408/429/5xx are retryable; every other non-200 (3xx, 4xx) is a permanent answer.
+                //
+                // 日本語
+                // 再試行できるのは 408、429、5xx だけである。ほかの 200 以外の応答（3xx、4xx）は確定した結果として扱う。
                 throw failure(status, status == 408 || status == 429 || status >= 500);
             }
             if (response.body().overflow()) {

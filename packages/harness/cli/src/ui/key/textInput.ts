@@ -9,6 +9,7 @@ import type { Key } from '../contexts/KeypressContext.js';
 
 // Single-line fields must not consume C0/C1 control characters that happen to
 // be coalesced into an otherwise insertable PTY text chunk.
+// 1 行の入力欄では、挿入可能なテキストと一緒に PTY の同じチャンクに届いた C0/C1 制御文字を取り込まない。
 // eslint-disable-next-line no-control-regex
 const CONTROL_CHARACTER_PATTERN = /[\x00-\x1f\x7f-\x9f]/u;
 

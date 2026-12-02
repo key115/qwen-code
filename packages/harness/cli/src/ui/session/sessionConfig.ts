@@ -23,6 +23,8 @@ import type { SessionHandle, SessionSettings } from '../../session/session.js';
 import { sessionModelToOptionsModel } from '../commands/modelOptionsCommandUtils.js';
 
 /** Compatibility for existing UI/command Config calls; never given to an executor. */
+// 既存の UI やコマンドによる Config の呼び出しとの互換性を保つためのもの。
+// 実行器には渡さない。
 export function createSessionConfig(
   config: Config,
   binding: MutableRefObject<{
@@ -114,6 +116,7 @@ export function createSessionConfig(
   const view = new Proxy(config, {
     get(target, property) {
       // Native model selection and preferences keep their original Config methods.
+      // ネイティブのモデル選択と設定には、従来の Config メソッドを使う。
       if (
         binding.current.kind === 'local' &&
         property !== 'config' &&

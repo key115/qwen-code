@@ -23,6 +23,8 @@ import {
  * reached before the dialog renders; the classifier is there so the stub is
  * honest about what the component receives.
  */
+// ダイアログにはセッションの権限モジュールと自動モードを渡すため、Config のスタブにも両方を持たせる。
+// 描画前に呼ぶのは規則を読む２つの関数だけだが、実際にコンポーネントが受け取る構造に合わせて分類器も用意する。
 function permissionStub() {
   return {
     autoClassifier: new AutoClassifier(),
@@ -91,6 +93,7 @@ describe('policiesCommand (now /permissions)', () => {
       const result = await listCommand.action!(mockContext, '');
 
       // Even with empty rules, we show the interactive panel (with "No active policies" message)
+      // 規則が空でも対話式パネルを開き、「No active policies」と表示する。
       expect(result).toMatchObject({ type: 'custom_dialog' });
     });
 

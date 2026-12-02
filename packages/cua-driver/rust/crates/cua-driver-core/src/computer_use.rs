@@ -244,6 +244,7 @@ fn validate(name: &str, args: &Value) -> Result<(), ToolResult> {
             Some("boolean") => value.is_boolean(),
             Some("array") => {
                 // The JS click API also accepts one modifier as a string.
+                // JS のクリック API では、単一の修飾キーを文字列でも指定できる。
                 name == "click" && field == "key" && value.is_string()
                     || value
                         .as_array()
@@ -910,6 +911,7 @@ impl ComputerUseRuntime {
                 false,
             )?;
             // Keep native pixel coordinates while fitting the Node REPL image budget.
+            // ピクセル座標をネイティブのまま保ちつつ、Node REPL が扱える画像の容量に収める。
             for part in &mut result.content {
                 if let Content::Image {
                     data, mime_type, ..

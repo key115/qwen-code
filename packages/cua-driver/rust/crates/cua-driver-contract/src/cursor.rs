@@ -5,6 +5,11 @@
 //!
 //! Tool implementations emit these semantics as best-effort visual telemetry.
 //! They never affect authorization, dispatch, input delivery, or tool results.
+//!
+//! 通信方式に依存しないエージェントカーソルの意味付け。
+//!
+//! ツールがこれらの情報を送るのは、動作を視覚的に伝えるためであり、送信は
+//! ベストエフォートとする。認可、ディスパッチ、入力の送達、ツールの結果には影響しない。
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -201,6 +206,12 @@ impl CursorSemantics {
 /// The mapping deliberately uses the resolved route in `args` where the
 /// runtime exposes it. Unknown and cursor-management tools return `None`
 /// rather than inventing a misleading cue.
+///
+/// 公開ツールの呼び出しを、カーソルで表現可能な限られた種類の合図に変換する。
+///
+/// ランタイムが解決後の経路を `args` に示す場合は、
+/// それを使って変換する。未知のツールとカーソル管理用の
+/// ツールには、誤解を招く合図を作らず `None` を返す。
 pub fn classify_cursor_semantics(name: &str, args: &Value) -> Option<CursorSemantics> {
     let action = match name {
         "get_desktop_state"

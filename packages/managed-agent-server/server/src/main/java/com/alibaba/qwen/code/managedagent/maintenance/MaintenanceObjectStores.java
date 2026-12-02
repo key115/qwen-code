@@ -17,19 +17,27 @@ import java.net.URI;
  * pack; when they are absent the factory returns null and the caller keeps a null bundle, so every
  * evicted read stays fail-closed. The returned client is {@link AutoCloseable}; the entry point must
  * shut it down.
+ *
+ * 日本語
+ * Spring の管理外で手動構築するメンテナンスの入口では、{@code ToolPublicationObjectStore} の
+ * Bean を注入できないため、ここでオブジェクトストアを構築する。各ファクトリーは
+ * {@code AliyunToolPublicationStorageAutoConfiguration} と同じ動作を採る。
+ * ツール公開用の OSS 設定があれば実ストアを構築し、退避済みのジャーナルのバイト列を公開済みパックから解決する。
+ * 未設定なら null を返し、呼び出し側もバンドルを null に保つため、退避済みのデータを安全に読めない場合は必ず拒否する。
+ * 返すクライアントは {@link AutoCloseable} であり、終了時に入口側で閉じる必要がある。
  */
 final class MaintenanceObjectStores {
     private MaintenanceObjectStores() {
     }
 
-    /** K2 CSI operators read the same tool-publication OSS environment as the worker ACK command. */
+    /** K2 CSI operators read the same tool-publication OSS environment as the worker ACK command. （K2 の CSI 運用処理はワーカー ACK コマンドと同じツール公開用 OSS 環境を読む。） */
     static AliyunObjectStoreClient k2Oss() throws Exception {
         return regional("QWEN_MANAGED_AGENT_TOOL_PUBLICATION_OSS_ENDPOINT",
                 "QWEN_MANAGED_AGENT_TOOL_PUBLICATION_OSS_REGION",
                 "QWEN_MANAGED_AGENT_TOOL_PUBLICATION_OSS_BUCKET");
     }
 
-    /** W1 offline operators read the recovery OSS environment. */
+    /** W1 offline operators read the recovery OSS environment. （W1 のオフライン運用処理は復旧用の OSS 環境を読む。） */
     static AliyunObjectStoreClient w1Oss() throws Exception {
         return regional("W1_OSS_ENDPOINT", "W1_OSS_REGION", "W1_OSS_BUCKET");
     }
@@ -37,6 +45,10 @@ final class MaintenanceObjectStores {
     /**
      * Spring-context maintenance commands already bind {@link ManagedAgentSettings}; build the store
      * exactly as the auto-configuration does, gated on tool-publication being enabled and configured.
+     *
+     * 日本語
+     * Spring コンテキストを使うメンテナンスコマンドでは {@link ManagedAgentSettings} が
+     * すでにバインドされている。自動設定と同様、ツール公開が有効かつ設定済みのときだけストアを構築する。
      */
     static AliyunObjectStoreClient settingsOss(
             ManagedAgentSettings settings) throws Exception {
@@ -54,6 +66,11 @@ final class MaintenanceObjectStores {
      * Read-only journal-pack bundle for a binding repository: null when no store is configured, so
      * admission stays fail-closed. Settings are null because these entry points only resolve reads;
      * {@code resolveBytes} never consults the compaction settings.
+     *
+     * 日本語
+     * 紐付けリポジトリ用の読み取り専用ジャーナルパックのバンドル。ストア未設定時は null とし、
+     * 安全を確認できない場合は受け入れを拒否する。これらの入口は読み取りの解決だけを行い、
+     * {@code resolveBytes} は圧縮設定を参照しないため、設定は null である。
      */
     static JdbcJournalPacks readPacks(JdbcTemplate jdbc, ToolPublicationObjectStore objects) {
         return objects == null ? null : new JdbcJournalPacks(jdbc, objects, null);

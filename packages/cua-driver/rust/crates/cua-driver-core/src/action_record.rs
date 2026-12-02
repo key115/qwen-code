@@ -3,8 +3,16 @@
 //! This deliberately has no serde derives: it is the driver's source of truth,
 //! not a protocol contract. Callers that need to publish an outcome should use
 //! [`ActionExecutionRecord::stable_projection`] after validation.
+//!
+//! アクションが実際に行ったことを表す内部表現。通信には使わない。
+//!
+//! ドライバーはこの記録を正とする。プロトコルの契約ではないので、
+//! 意図的に serde のトレイトを自動導出しない。結果を公開する呼び出し元は、
+//! 検証後に [`ActionExecutionRecord::stable_projection`] を使う。
 
 /// The strongest truthful statement the driver can make about an action.
+///
+/// アクションの効果について、ドライバーが根拠をもって断言できる範囲を表す。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ActionEffect {
     Confirmed,
@@ -17,6 +25,10 @@ pub enum ActionEffect {
 /// Classify an idempotent native mutation using an independent value readback.
 /// A missing readback never confirms success, while a readable unchanged value
 /// is stronger evidence of a no-op than of an unknown outcome.
+///
+/// ネイティブ側での冪等な変更を、値を別途読み戻して判定する。読み戻せなければ
+/// 成功を確認したことにはならない。読み戻した値が変わらなければ、
+/// 結果不明とするよりも、変更が起きなかったと判断する根拠になる。
 pub fn effect_from_value_readback(
     confirmed: bool,
     changed: bool,
@@ -32,6 +44,8 @@ pub fn effect_from_value_readback(
 }
 
 /// The delivery mode requested by the caller.
+///
+/// 呼び出し元が要求した配信モード。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RequestedDelivery {
     Background,
@@ -44,6 +58,12 @@ pub enum RequestedDelivery {
 /// `Unknown` means an attempt was made but the actuator could not determine
 /// whether it delivered in the requested mode. `None` means no delivery was
 /// attempted (for example, a refusal).
+///
+/// 操作の実行機構が実際に使用した配信モード。
+///
+/// `Unknown` は配信を試みたものの、要求されたモードで
+/// 配信したか実行機構が判定できなかったことを表す。
+/// `None` は拒否時など、配信を試みていないことを表す。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ActualDelivery {
     Background,
@@ -56,6 +76,11 @@ pub enum ActualDelivery {
 ///
 /// Keep this exhaustive rather than accepting arbitrary strings so a new
 /// actuator must choose both its internal identity and published route.
+///
+/// ドライバーが認識する、具体的なアクションの伝送手段。
+///
+/// 任意の文字列を受け付けず、取り得る手段を列挙する。実行機構を
+/// 追加する際には、内部での識別子と公開する経路を両方選ぶ必要がある。
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ActionTransport {
     AgentCursorOverlay,
@@ -165,6 +190,8 @@ impl ActionTransport {
 }
 
 /// A stable route label suitable for projecting internal action truth.
+///
+/// 実行記録に基づいて外部に提示できる、安定した経路名。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ActionRoute {
     Accessibility,
@@ -176,6 +203,8 @@ pub enum ActionRoute {
 }
 
 /// Evidence supporting an action effect, intentionally without request data.
+///
+/// アクションの効果を裏付ける証拠。要求のデータは含めない。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ActionEvidence {
     pub kind: EvidenceKind,
@@ -195,6 +224,8 @@ pub enum EvidenceKind {
 }
 
 /// A failed or superseded transport attempt.
+///
+/// 失敗したか、後続の試行で置き換えられた伝送の試行。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ActionAttempt {
     pub transport: ActionTransport,
@@ -203,6 +234,8 @@ pub struct ActionAttempt {
 }
 
 /// A deliberate transition between transports.
+///
+/// ある伝送手段から別の手段への意図的な切り替え。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ActionFallback {
     pub from: ActionTransport,
@@ -211,6 +244,8 @@ pub struct ActionFallback {
 }
 
 /// Escalation undertaken while trying to complete an action.
+///
+/// アクションを完了するため、より強い手段に切り替えた記録。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ActionEscalation {
     pub kind: EscalationKind,
@@ -231,6 +266,8 @@ pub enum EscalationKind {
 }
 
 /// Complete internal accounting for one action execution.
+///
+/// 1 回のアクション実行についての完全な内部記録。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ActionExecutionRecord {
     pub effect: ActionEffect,
@@ -313,6 +350,11 @@ impl ActionExecutionRecord {
     /// record. This is intentionally constructive: request data, raw
     /// transports, diagnostic detail, and non-publishable evidence never
     /// enter the value that is serialized for MCP or SDK clients.
+    ///
+    /// 検証済みの内部記録から、公開を認めた項目だけでアクションの
+    /// 結果を組み立てる。MCP や SDK クライアント向けに
+    /// シリアライズする値には、要求データ、生の伝送手段、
+    /// 診断の詳細、公開できない証拠を最初から含めない。
     pub fn public_result(
         &self,
     ) -> Result<cua_driver_contract::ActionResult, ActionRecordValidationError> {
@@ -424,6 +466,14 @@ impl ActionExecutionRecord {
     /// `Unknown` rather than copying a requested delivery mode when the old
     /// payload did not prove what actually happened. Platform producers can
     /// attach a richer record directly as they are migrated.
+    ///
+    /// 共通のディスパッチ地点で従来の手書きペイロードを
+    /// 正規化し、定義済みの項目だけを持つ公開結果に置き換える。
+    ///
+    /// この互換アダプターは慎重に判定する。旧ペイロードから
+    /// 実際の動作を裏付けられない場合、要求の配信モードを
+    /// 転記せず `Unknown` を返す。各プラットフォームの
+    /// 実装は移行時に、より詳しい記録を直接添付できる。
     pub fn from_legacy(
         tool_name: &str,
         args: &serde_json::Value,
@@ -499,6 +549,8 @@ impl ActionExecutionRecord {
         if effect == ActionEffect::Confirmed && projected_evidence(&record.evidence).is_none() {
             // A legacy string claiming "confirmed" without a trusted readback
             // is not enough to preserve that stronger statement.
+            // 信頼できる読み戻しがなければ、旧形式の文字列に
+            // 「confirmed」とあっても、確認済みと判断するには足りない。
             record.effect = ActionEffect::Unverifiable;
         }
         record.validate().ok()?;
@@ -508,6 +560,10 @@ impl ActionExecutionRecord {
     /// Explicit internal-only representation for recording and diagnostics.
     /// Keeping this constructor here prevents serde derives from accidentally
     /// turning the rich record into a protocol surface.
+    ///
+    /// 記録と診断専用の内部表現を明示する。このコンストラクターを
+    /// ここに置くことで、serde の自動導出により詳細な記録が
+    /// 誤って公開プロトコルに加わるのを防ぐ。
     pub fn debug_json(&self) -> serde_json::Value {
         serde_json::json!({
             "effect": effect_name(self.effect),
@@ -543,6 +599,12 @@ impl ActionExecutionRecord {
     /// boundary still publishes only [`Self::public_result`]. Keeping the
     /// codec explicit prevents a blanket serde derive from accidentally
     /// exposing the internal truth layer through `ToolResult`.
+    ///
+    /// 認証済みの非公開ワーカー接続で送信した内部記録を
+    /// 厳密に復元する。通常の MCP／SDK の境界で公開する
+    /// のは引き続き [`Self::public_result`] だけである。
+    /// 変換処理を明示し、serde の一律の自動導出を通じて内部の
+    /// 実行記録が `ToolResult` に露出するのを防ぐ。
     #[doc(hidden)]
     pub fn from_private_json(value: &serde_json::Value) -> Result<Self, String> {
         let required = |key: &str| {
@@ -871,6 +933,8 @@ fn browser_refusal_escalation(code: &str) -> Option<ActionEscalation> {
         | "browser_action_unavailable" => EscalationKind::RefreshPageState,
         // A delivered prefix is already represented by `effect: partial` and
         // `delivery.delivered_count`; verification decides whether to stop.
+        // 先頭の一部だけを配信したことはすでに `effect: partial` と
+        // `delivery.delivered_count` で表している。処理を止めるかどうかは検証時に判断する。
         "browser_input_incomplete" => return None,
         _ => return None,
     };
@@ -884,6 +948,14 @@ fn browser_refusal_escalation(code: &str) -> Option<ActionEscalation> {
 /// explicit accessibility read-back evidence, as the macOS collection-item
 /// selection fallback does after observing `AXSelected`.
 /// Native Apple Events save also compares the document's modified state.
+///
+/// 従来の `verified` フラグだけでは効果を証明できなかった。配信の
+/// 受領確認に使う実装もあったためである。値を変えるツールでは、
+/// プラットフォーム側で新たに読み出した値を要求と照合していれば、
+/// 効果の確認に使える。クリックの場合は、アクセシビリティ API で
+/// 読み戻した証拠を実装が明示した場合に限る。macOS でコレクション項目を
+/// 代替手段で選択し、`AXSelected` を観測するのがその例である。
+/// ネイティブの Apple Events による保存も、文書の変更状態を照合する。
 fn legacy_has_publishable_readback(tool_name: &str, structured: &serde_json::Value) -> bool {
     let value_readback_tool = matches!(tool_name, "type_text" | "type_text_chars" | "set_value");
     #[cfg(target_os = "macos")]
@@ -1149,6 +1221,12 @@ fn actual_delivery_from_legacy(
 /// branch even when the old payload omitted a path or reused a background path
 /// label such as Windows `pixel`. Prefer an explicit producer-emitted mode when
 /// one exists.
+///
+/// 旧形式のフォアグラウンド処理では、アクティブ化と
+/// ディスパッチを完了するかエラーを返す。成功時は、経路が
+/// ペイロードにない場合や Windows の `pixel` など背景処理の
+/// ラベルを再利用した場合でも、要求から実行経路を特定できる。
+/// 実装が明示的にモードを返したときはそちらを優先する。
 fn structured_delivery_mode(
     args: &serde_json::Value,
     structured: &serde_json::Value,
@@ -1165,6 +1243,9 @@ fn structured_delivery_mode(
         // A requested background mode alone is not proof when the legacy
         // producer returned no route. Keep it unknown until the path branch
         // below establishes background delivery.
+        // 旧実装が経路を返していない場合、バックグラウンドモードを
+        // 要求した事実だけでは配信を裏付けられない。
+        // 以下の経路別判定で確認できるまでは不明とする。
         _ => None,
     }
 }
@@ -1295,6 +1376,8 @@ fn transport_name(transport: ActionTransport) -> &'static str {
 }
 
 /// Builder that requires callers to state both effect and selected transport.
+///
+/// 呼び出し元に、効果と選択した伝送手段の両方の指定を求めるビルダー。
 #[derive(Clone, Debug)]
 pub struct ActionExecutionRecordBuilder(ActionExecutionRecord);
 
@@ -1353,6 +1436,8 @@ impl ActionExecutionRecordBuilder {
 }
 
 /// Projection deliberately excludes request target, coordinates, and scope.
+///
+/// 公開する項目からは要求先、座標、スコープを意図的に除く。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ActionOutcomeProjection {
     pub effect: ActionEffect,
@@ -1363,6 +1448,8 @@ pub struct ActionOutcomeProjection {
 }
 
 /// Published delivery accounting; the original request is intentionally absent.
+///
+/// 公開用の配信記録。元の要求は含めない。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ActionDeliveryProjection {
     pub actual: ActualDelivery,
@@ -1370,6 +1457,8 @@ pub struct ActionDeliveryProjection {
 }
 
 /// Evidence families that may appear in the stable projection.
+///
+/// 安定した公開形式に含められる証拠の種類。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ActionEvidenceProjection {
     pub kind: ProjectedEvidenceKind,

@@ -22,6 +22,9 @@ export async function readStdin(): Promise<string> {
       // stop reading if input is not available yet, this is needed
       // in terminals where stdin is never TTY and nothing's piped
       // which causes the program to get stuck expecting data from stdin
+      // 入力がまだなければ読み取りを打ち切る。
+      // 標準入力が常に TTY でない端末では、パイプからも何も
+      // 届かないとプログラムがデータを待ち続けてしまうため。
       onEnd();
     }, pipedInputShouldBeAvailableInMs);
 
@@ -39,7 +42,7 @@ export async function readStdin(): Promise<string> {
           runLogger.warn(
             `Warning: stdin input truncated to ${MAX_STDIN_SIZE} bytes.`,
           );
-          process.stdin.destroy(); // Stop reading further
+          process.stdin.destroy(); // Stop reading further （以降の読み取りを止める。）
           onEnd();
           break;
         }
@@ -70,6 +73,9 @@ export async function readStdin(): Promise<string> {
       // Add a no-op error listener if no other error listeners are present to prevent
       // unhandled 'error' events (like EIO) from crashing the process after we stop reading.
       // This is especially important for background execution where TTY might cause EIO.
+      // 他のエラーリスナーがなければ何もしないリスナーを追加し、読み取りを止めた後に
+      // EIO などの 'error' イベントを処理できずプロセスが異常終了するのを防ぐ。
+      // 特にバックグラウンド実行では TTY で EIO が発生し得るため、この処理が重要になる。
       if (process.stdin.listenerCount('error') === 0) {
         process.stdin.on('error', noopErrorHandler);
       }

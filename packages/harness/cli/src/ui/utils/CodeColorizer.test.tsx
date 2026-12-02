@@ -78,6 +78,7 @@ afterEach(() => {
 });
 
 // The shared test alias discards colors. Exercise the real ANSI tokenizer.
+// 共通のテスト用エイリアスは色を取り除くため、実際の ANSI トークナイザーを使う。
 vi.mock('@alcalzone/ansi-tokenize', async () => {
   const { createRequire } = await import('node:module');
   const { pathToFileURL } = await import('node:url');
@@ -333,10 +334,16 @@ describe('colorizeCode', () => {
     // We expect the output to preserve the empty line.
     // If the bug exists, it might look like "line 1\nline 3"
     // If fixed, it should look like "line 1\n \nline 3" (if we use space) or just have the newline.
+    // 出力で空行を保つことを期待する。
+    // 不具合があると「line 1\nline 3」のようになる。
+    // 修正後は空白を使えば「line 1\n \nline 3」、使わない場合も改行そのものは残る。
 
     // We can check if the output matches the code (ignoring color codes if any, but lastFrame returns plain text usually unless configured otherwise)
     // Actually lastFrame() returns string with ANSI codes stripped by default in some setups, or not.
     // But ink-testing-library usually returns the visual representation.
+    // 出力がコードに一致するかを調べる。
+    // 色コードがあれば除外する。
+    // lastFrame() で ANSI が取り除かれるかは設定によるが、ink-testing-library は通常、画面に現れる表現を返す。
 
     expect(lastFrame()).toMatch(/line 1\s*\n\s*\n\s*line 3/);
     unmount();

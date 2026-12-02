@@ -14,6 +14,8 @@ import { c as _c } from 'react/compiler-runtime';
 /**
  * Adds one or more newline (\n) characters. Must be used within <Text> components.
  */
+// 一つ以上の改行文字を加える。
+// Text コンポーネント内で使用する。
 export default function Newline(t0: any) {
   const $ = _c(4);
   const { count: t1 } = t0;

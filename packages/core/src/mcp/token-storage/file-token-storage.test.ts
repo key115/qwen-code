@@ -40,7 +40,7 @@ vi.mock('node:os', () => ({
   userInfo: vi.fn(() => ({ username: 'test-user' })),
 }));
 
-/** Bearer credentials; the token carries `expiresAt` only when given. */
+/** Bearer credentials; the token carries `expiresAt` only when given. （Bearer 認証情報です。トークンには、渡された場合にだけ `expiresAt` を含めます。） */
 const bearer = ({
   serverName,
   accessToken,
@@ -76,11 +76,11 @@ describe('FileTokenStorage', () => {
     updatedAt: Date.now() - 10000,
   });
 
-  /** The file holds `data`, encrypted by this storage. */
+  /** The file holds `data`, encrypted by this storage. （ファイルはこのストレージが暗号化した `data` を保持します。） */
   const mockFile = (data: object) =>
     mockFs.readFile.mockResolvedValue(storage['encrypt'](JSON.stringify(data)));
 
-  /** The decrypted JSON of the first atomic write. */
+  /** The decrypted JSON of the first atomic write. （最初のアトミックな書き込みの内容を復号した JSON です。） */
   const firstWrite = () =>
     JSON.parse(
       storage['decrypt'](vi.mocked(atomicWriteFile).mock.calls[0][1] as string),
@@ -204,6 +204,13 @@ describe('FileTokenStorage', () => {
     // regression that silently swallowed the failure or left the in-memory
     // token map out of sync with disk would have gone undetected — sibling
     // sharedTokenManager.test.ts got the same regression test in round 1.
+    //
+    // 日本語
+    // saveTokens は atomicWriteFile を try/catch で囲まないため、ディスクのエラー
+    // （ENOSPC、EROFS、EPERM）は setCredentials の呼び出し元に伝わります。
+    // 失敗を気付かれず握りつぶしたり、メモリ上のトークンマップとディスクの状態が
+    // ずれたりする回帰は、以前は検出できませんでした。隣の
+    // sharedTokenManager.test.ts にも、最初の確認で同じ回帰テストを追加しています。
     it('should propagate atomicWriteFile failures', async () => {
       mockFile({ 'existing-server': existingCredentials });
       mockFs.mkdir.mockResolvedValue(undefined);

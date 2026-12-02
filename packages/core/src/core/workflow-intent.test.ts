@@ -86,6 +86,9 @@ describe('DW03: keyword matching', () => {
   });
 
   // Frozen behavioral cases, not a runtime dependency on another CLI.
+  //
+  // 日本語
+  // 動作を固定したテストケースで、別の CLI を実行時の依存先にしているわけではありません。
   const ultracodeCases: Array<[string, string, boolean]> = [
     ['plain', 'ultracode', true],
     ['case', 'ULTRACODE: audit', true],

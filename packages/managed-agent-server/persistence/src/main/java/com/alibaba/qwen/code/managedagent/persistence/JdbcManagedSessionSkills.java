@@ -293,6 +293,10 @@ public class JdbcManagedSessionSkills
     // which would blame the caller's definition for a fault in the server's own
     // committed row. The caller-supplied definition path keeps that admission
     // code; only readers of stored bytes normalize through here.
+    // 保存済みスナップショットの破損には、このクラスが定める競合コードを使う。sessionSkills は受け入れ
+    // 用の agent_definition_unsupported を返すが、サーバー自身のコミット済み行の不備を呼び出し元の定義
+    // の誤りにしてしまう。呼び出し元が指定した定義の経路は元の受け入れコードを保ち、保存済みバイト列の
+    // 読み取り側だけがここで正規化する。
     private static ManagedAgentException inConflictVocabulary(ManagedAgentException error) {
         return "session_skills_conflict".equals(error.getCode()) ? error : conflict(error);
     }

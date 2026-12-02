@@ -11,6 +11,12 @@
 // This is safe because `ink` (and thus `is-in-ci`) is only used in the
 // interactive code path of the CLI.
 // See issue #1563 for more details.
+// `is-in-ci` の代替で、常に false を返す。
+// `ink` が CI 環境と判定すると UI を
+// 描画しなくなる問題を避けるため。
+// `ink` と、それが使う `is-in-ci` は CLI の対話経路だけで
+// 利用するため、この扱いで問題ない。
+// 詳しくは issue #1563 を参照。
 
 const isInCi = false;
 

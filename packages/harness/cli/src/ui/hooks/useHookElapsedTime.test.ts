@@ -27,6 +27,7 @@ describe('useHookElapsedTime', () => {
     act(() => vi.advanceTimersByTime(1));
     expect(result.current).toBe(2);
     // A delayed callback derives elapsed from timestamps rather than counting ticks.
+    // コールバックが遅延しても、経過時間はタイマーの呼び出し回数と無関係にタイムスタンプから計算されます。
     vi.setSystemTime(1_010_000);
     act(() => vi.advanceTimersByTime(1000));
     expect(result.current).toBe(11);

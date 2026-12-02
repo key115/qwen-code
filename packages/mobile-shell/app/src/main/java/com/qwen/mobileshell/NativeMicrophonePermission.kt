@@ -19,6 +19,7 @@ internal class NativeMicrophonePermission(
 
     fun begin(web: PermissionRequest, origin: String, isCurrent: () -> Boolean): Boolean {
         // Use the same strict parser as OriginPolicy; legacy Android Uri misparses IPv6 hosts.
+        // 古い Android の Uri は IPv6 ホストを誤って解析するため、OriginPolicy と同じ厳密なパーサーを使う。
         val uri = try { URI(origin) } catch (_: URISyntaxException) {
             web.deny()
             return false
@@ -65,6 +66,7 @@ internal class NativeMicrophonePermission(
         val request = pending ?: return
         pending = null
         // A late Android result retains its slot after cancellation; it cannot grant a new page.
+        // 取り消した後に届いた Android の結果も元の要求に対応づけ、新しいページに許可が移らないようにする。
         if (allowed && request.isCurrent() && hasPermission()) {
             onGranted()
             request.web.grant(arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE))

@@ -13,6 +13,10 @@
 // for — no receipts, no tiling guarantee, and the orchestrator left to improvise
 // line ranges. Those two paths now capture their diff to a file (redirection
 // bypasses Shell model-output truncation) and run this.
+// qwen review plan-diff は取得済みの差分ファイルをチャンクに分け、fetch-pr と同じレビュー計画を出力する。
+// ステップ 3B は chunks[] の各要素に 1 人ずつ担当者を割り当てるが、以前は fetch-pr しか計画を作らず、ローカル差分や別リポジトリの軽量レビューでは分割一覧なしでその段階に入っていた。
+// その結果、担当範囲の記録も全体を覆う保証もなく、取りまとめ役が行範囲を決めていた。
+// 現在は両経路とも差分をファイルへ直接出力し、シェルツールがモデルに返す出力の切り詰めを避けてから、このコマンドを実行する。
 
 import type { CommandModule } from 'yargs';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -52,14 +56,22 @@ interface PlanDiffArgs {
   diff_path: string;
   out: string;
   /** yargs camelCases `--max-chunk-lines`; the snake_case form does not exist. */
+  // yargs は --max-chunk-lines をキャメルケースに変換する。
+  // スネークケースのフィールドはない。
   maxChunkLines: number;
   /** The PR this diff came from — passed ONLY after `pr-context` succeeded. */
+  // 差分の取得元の PR。
+  // pr-context に成功した場合だけ渡す。
   pr?: number;
   repo?: string;
   /** The PR's host — recorded so Agent 0's evidence fetch is welded with it. */
+  // PR のホスト。
+  // 担当者 0 が証拠取得に使うコマンドに同じホストを組み込むため記録する。
   host?: string;
   effort?: ReviewEffort;
   /** `--deadline`: minutes, or `none`; omitted for the tier's default wall. */
+  // --deadline は分単位または none。
+  // 省略すればその段階の既定の制限時間を使う。
   deadline?: string;
 }
 
@@ -67,14 +79,18 @@ interface PlanDiffArgs {
  *  the caller resolved one (--pr/--repo, lightweight cross-repo mode). Declared
  *  here so a refactor away from the conditional spread cannot silently drop the
  *  fields the roster's Agent-0 requirement reads. */
+// fetch-pr を使わない差分の計画にはワークツリーがなく、呼び出し側が --pr と --repo で取得元を特定した場合だけ PR 識別情報がある（別リポジトリの軽量モード）。
+// ここで宣言し、条件付きスプレッドを別の実装に変えても、担当者 0 の要否に使うフィールドが知られずに消えないようにする。
 type PlanDiffResult = PlanReport & {
   diffPath: string;
   diffPathAbsolute: string;
   prNumber?: string;
   ownerRepo?: string;
   /** The PR's host, when the caller passed one (GitHub Enterprise). */
+  // 呼び出し側が指定した場合の PR ホスト（GitHub Enterprise など）。
   host?: string;
   /** The review's effort, recorded so the roster reads one value everywhere. */
+  // すべての場所で同じ値から担当者を選べるよう、レビューの effort を記録する。
   effort?: ReviewEffort;
 };
 
@@ -85,6 +101,10 @@ function runPlanDiff(args: PlanDiffArgs): void {
   // planned, not at the plan write after that work is done — both bars, the
   // env-free floor and this shell's pricing. The same validation runs again
   // inside `captureDeadline`; it is pure given the environment.
+  // 形式が不正または短すぎる --deadline は下の --host と同じ引数エラー（終了コード 2）。
+  // 環境によらない下限と、このシェルで必要な時間の両方を、差分を読んで計画する前に検証する。
+  // 書き出し時点まで処理を進めないためである。
+  // captureDeadline 内でも同じ検証を行い、環境が同じなら結果も同じになる。
   validateDeadlineFlag(process.env, args.deadline);
 
   let diffText: string;
@@ -100,6 +120,9 @@ function runPlanDiff(args: PlanDiffArgs): void {
   // when the plan carries both, and a plan with half an identity would silently
   // drop the requirement the caller meant to add. (No `plan-diff:` prefix here
   // — the handler's catch prepends it once; a doubled prefix is a bug.)
+  // 組の一方だけを指定するのは呼び出しエラー。
+  // 両方が計画にある場合だけ担当者 0 を必要とするため、片方だけなら呼び出し側の意図と異なり要件が黙って外れる。
+  // plan-diff: はハンドラーの catch が 1 回付けるので、ここでは付けず二重の接頭辞を防ぐ。
   if ((args.pr === undefined) !== (args.repo === undefined)) {
     throw new TypeError(
       '--pr and --repo go together — the roster requires the ' +
@@ -112,6 +135,9 @@ function runPlanDiff(args: PlanDiffArgs): void {
   // recording, as fetch-pr's handler does via setGhHost's HOSTNAME_RE.
   // A NON-EMPTY all-whitespace `--host` must be rejected, not dropped from
   // the plan (dropping would route the welded evidence fetch at github.com).
+  // 計画のホスト名はディスクに保存され、その後、担当者 0 がそのまま実行するシェルコマンドに引用符なしで組み込まれる。
+  // fetch-pr が setGhHost の HOSTNAME_RE を使うのと同様、記録前に検証する。
+  // 空でなく空白だけの --host を指定なしとして落とすと証拠の取得先が github.com に変わるため、拒否する。
   const host =
     args.host === undefined || args.host === '' ? undefined : args.host.trim();
   if (host !== undefined && !HOSTNAME_RE.test(host)) {
@@ -130,6 +156,10 @@ function runPlanDiff(args: PlanDiffArgs): void {
     // plan without it cannot demand an agent nobody could build. Passed only
     // when `pr-context` succeeded, so its presence doubles as the
     // context-availability signal.
+    // 呼び出し側が解決した PR の識別情報。
+    // これにより別リポジトリの軽量レビューでも担当者 0 を必須にできる。
+    // 識別情報もワークツリーもない差分だけの計画では、用意できない担当者を要求しない。
+    // pr-context の成功時だけ渡すため、コンテキストが利用できることも示す。
     ...(args.pr !== undefined && args.repo !== undefined
       ? {
           prNumber: String(args.pr),
@@ -137,12 +167,17 @@ function runPlanDiff(args: PlanDiffArgs): void {
           // The host rides along so the welded Agent 0 command routes at the
           // Enterprise host — a lightweight run never executes fetch-pr, the
           // other writer of this fact. Validated above (HOSTNAME_RE).
+          // Enterprise ホスト上の PR なら、担当者 0 用に組み立てたコマンドもそのホストに向ける。
+          // 軽量実行では、通常この情報を書く fetch-pr を実行しない。
+          // ホストは上で HOSTNAME_RE による検証済み。
           ...(host !== undefined ? { host } : {}),
         }
       : {}),
     // No `git show` is possible here — there is no ref to resolve a path
     // against — so per-file line counts and heaviness are unavailable. Chunk
     // coverage, which is what Step 3B needs, is not.
+    // パスを解決する元の ref がなく git show は使えないため、ファイル別の行数や重さは分からない。
+    // 一方、ステップ 3B に必要なチャンクの網羅性は確認できる。
     ...buildPlanReport(
       plan,
       null,
@@ -161,6 +196,8 @@ function runPlanDiff(args: PlanDiffArgs): void {
   // there, like the sibling entry points. Guarding unconditionally refused
   // a hand-run whose artifacts stay outside the tree entirely, for a
   // directory it then never touched.
+  // 単独の plan-diff はこのラウンドで初めて作業用ディレクトリに書く場合があるため、他の入り口と同じく --out が実際にそこを指すときだけ検査する。
+  // 常に検査すると、成果物をすべてツリー外に置く手動実行まで、使用しないディレクトリを理由に拒否してしまう。
   if (writesIntoReviewTmp(out)) ensureReviewTmpDir('plan-diff');
   mkdirSync(dirname(resolve(out)), { recursive: true });
   writeFileSync(out, stringifyPlanReport(result), 'utf8');
@@ -170,6 +207,9 @@ function runPlanDiff(args: PlanDiffArgs): void {
     // the chunk agents nothing to read, and a review over nothing returns a
     // clean verdict. The skill has a no-diff branch; say so loudly in case it
     // is skipped.
+    // 指定したファイルに変更がない場合の経路。
+    // 計画が空ならチャンク担当者は何も読めず、そのままでは空の対象に問題なしの判定が出る。
+    // スキルには差分なしの分岐があるが、そこに入らなかった場合にも伝わるよう明示する。
     writeStderrLine(
       `WARNING: the diff is empty — 0 chunks. Reviewing from this plan would ` +
         `examine no code. Review the file's current contents instead.`,
@@ -229,12 +269,17 @@ export const planDiffCommand: CommandModule = {
     // The sibling handlers' contract: usage errors (a TypeError — the
     // malformed --host above) exit 2, everything else exits 1 — never an
     // uncaught crash banner for a repairable invocation.
+    // 他のハンドラーと同じ契約。
+    // 引数の誤り（不正な --host などの TypeError）は終了コード 2、それ以外は 1 とする。
+    // 呼び直して修正できる誤りで未捕捉のクラッシュ表示を出さない。
     try {
       runPlanDiff(argv as unknown as PlanDiffArgs);
     } catch (err) {
       // writeStderrLineSafe, not writeStderrLine: a broken stderr (an
       // early-exited reader) must not let the throw escape the catch and
       // lose the exit-2/exit-1 classification this handler exists to give.
+      // writeStderrLineSafe を使う。
+      // 標準エラーの読み手が先に終了しても、書き込み例外が catch の外へ漏れて、本来知らせる終了値 2 と 1 の区別が失われないようにする。
       writeStderrLineSafe(commandPrefixed('plan-diff', (err as Error).message));
       process.exitCode = err instanceof TypeError ? 2 : 1;
     }

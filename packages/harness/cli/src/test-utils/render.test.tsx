@@ -61,6 +61,7 @@ describe('renderHook', () => {
     await waitFor(() => expect(result.current.count).toBe(1));
 
     // Rerender with new props
+    // 新しい props で再描画する。
     await act(async () => rerender({ value: 2 }));
     await waitUntilReady();
     expect(result.current.value).toBe(2);
@@ -68,10 +69,13 @@ describe('renderHook', () => {
 
     // Rerender without arguments should use previous props (value: 2)
     // This would previously crash or pass undefined if not fixed
+    // 引数なしの再描画には直前の props（value: 2）を使う。
+    // 修正前はここで異常終了するか undefined が渡っていた。
     await act(async () => rerender());
     await waitUntilReady();
     expect(result.current.value).toBe(2);
     // Count should not increase because value didn't change
+    // value は変化していないため、回数は増えない。
     await waitFor(() => expect(result.current.count).toBe(2));
     unmount();
   });

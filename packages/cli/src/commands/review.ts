@@ -7,6 +7,8 @@
 // Parent command for 'qwen review'. Hosts the internal helpers used by
 // the /review skill (presubmit checks, post-review cleanup) so the prompt
 // can stay short and the logic stays testable.
+// qwen review の親コマンド。
+// /review スキルが使う提出前の確認やレビュー後の後片付けをまとめ、プロンプトを短く保ちながら処理をテストできるようにする。
 
 import type { Argv, CommandModule } from 'yargs';
 import { parseArgsCommand } from './review/parse-args.js';
@@ -111,5 +113,6 @@ export const reviewCommand: CommandModule = {
       .version(false),
   handler: () => {
     // yargs handles this via demandCommand(1) above.
+    // 上の demandCommand(1) によって yargs が処理する。
   },
 };

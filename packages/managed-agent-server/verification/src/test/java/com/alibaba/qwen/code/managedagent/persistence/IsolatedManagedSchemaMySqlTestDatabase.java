@@ -7,7 +7,10 @@ import javax.sql.DataSource;
 import java.sql.SQLException;
 import java.util.UUID;
 
-/** Each test owns one database; no existing test or application tables are cleared. */
+/** Each test owns one database; no existing test or application tables are cleared.
+ * 各テストが専用のデータベースを1つ持ち、既存のテスト用・アプリケーション用テーブルを空にする
+ * ことはない。
+ */
 public final class IsolatedManagedSchemaMySqlTestDatabase implements AutoCloseable {
     private final DriverManagerDataSource admin;
     private final String name;
@@ -39,7 +42,9 @@ public final class IsolatedManagedSchemaMySqlTestDatabase implements AutoCloseab
         return source;
     }
 
-    /** The JDBC URL of the owned database, for a process that opens its own pool. */
+    /** The JDBC URL of the owned database, for a process that opens its own pool.
+     * 自前の接続プールを開くプロセスに渡す、専用データベースの JDBC URL。
+     */
     public String url() {
         return url;
     }

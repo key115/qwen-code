@@ -16,11 +16,20 @@ import java.util.function.BooleanSupplier;
  * validator, and managed-session-command-record.ts there replays the same
  * cases. H4e-b3's runtime produces it: the member board tools and the
  * session message relay's command pass.
+ *
+ * 日本語
+ * {@code managed-session_command} の本体（#12827 の H4e-b3）。
+ * メンバーの Session がリーダーに送る 1 件のコマンドを、それぞれのジャーナルの書き手が
+ * 一度ずつ確定する。メンバー側に {@code outbound} の送信キュー項目、リーダー側に
+ * {@code inbound} の受領記録を置き、両方のキーに同じ {@code commandId} を使う。
+ * packages/core の共有フィクスチャで検証規則を固定し、同じ場所の
+ * managed-session-command-record.ts でも同じケースを検証する。H4e-b3 の
+ * ランタイムではメンバー用ボードツールと Session メッセージ中継のコマンド処理がこの記録を生成する。
  */
 public final class ManagedSessionCommandRecords {
-    /** Bytes of stored arguments, bound exactly like a message's content. */
+    /** Bytes of stored arguments, bound exactly like a message's content. （保存する引数のバイト数。メッセージの本文と同じ上限を適用する。） */
     public static final long MAX_ARGS_BYTES = 64 * 1024;
-    /** Bytes of the stored reply document, bound never refused. */
+    /** Bytes of the stored reply document, bound never refused. （保存する返信文書のバイト数。上限に収め、上限を理由に返信を拒否しない。） */
     public static final long MAX_REPLY_BYTES = 64 * 1024;
 
     private static final Set<String> KEYS = Set.of("argsDigest", "argsRef",
@@ -28,6 +37,9 @@ public final class ManagedSessionCommandRecords {
             "replyRef", "route", "run", "senderSessionId",
             "targetSessionId");
     /** Every key but the run is fixed across revisions, except
+     *
+     * 日本語
+     * run 以外のキーはリビジョンをまたいで固定する。ただし targetSessionId と返信の 2 フィールドは一度だけ設定できる。
      * targetSessionId and the reply pair, which are set once. */
     private static final List<String> FIXED = List.of("argsDigest",
             "argsRef", "childRunId", "commandId", "direction", "kind",
@@ -44,6 +56,11 @@ public final class ManagedSessionCommandRecords {
      * so the run is settled from its first revision and only its session
      * delivery moves. The outbound run names the commanding call; the
      * inbound run, the receipt of an executed command, names nothing.
+     *
+     * 日本語
+     * managed-session_command ドメインのレコード本体を検査する。ボードに対する操作を実行するのはリーダーで、
+     * コマンドレコードそのものには実行がない。このため最初のリビジョンから run は確定済みで、Session 配送だけが進む。
+     * 送信側の run はコマンドを発行した呼び出しを示す。受信側の run は実行済みコマンドの受領記録で、呼び出しを指定しない。
      */
     public static void requireCommand(JsonNode record) {
         ManagedExtensionRecords.closed(record, KEYS, "Session command");
@@ -69,6 +86,9 @@ public final class ManagedSessionCommandRecords {
                 "Session command run must be settled");
         JsonNode delivery = run.get("delivery");
         // The run carries no deliveryId, so the delivery is a session one.
+        //
+        // 日本語
+        // run には deliveryId がないため、配送種別は Session 配送になる。
         require(!delivery.isNull(),
                 "Session command delivery must be a session delivery");
         String state = delivery.get("state").textValue();
@@ -140,6 +160,10 @@ public final class ManagedSessionCommandRecords {
      * Whether {@code record} may open a command chain: an outbox entry
      * still planned, or a receipt that opens consumed — the only inbound
      * state.
+     *
+     * 日本語
+     * {@code record} がコマンドのリビジョン列を開始できるかを判定する。
+     * 送信キューの項目は planned、受領記録は受信側で唯一許される consumed で始まる。
      */
     public static boolean isCommandStart(JsonNode record) {
         return accepts(() -> {
@@ -159,6 +183,11 @@ public final class ManagedSessionCommandRecords {
      * reply pair are set once, and the delivery takes one shared step at
      * a time. A receipt opens consumed, so only an identical restatement
      * follows it.
+     *
+     * 日本語
+     * {@code after} が {@code before} に続けるかを判定する。コマンド、
+     * Session 間の関係、送信者、引数は変わらず、宛先と返信の 2 フィールドは一度だけ設定できる。
+     * 配送は共通規則で 1 段階ずつ進む。受領記録は consumed から始まるため、その後は同じ内容の再記録だけが可能。
      */
     public static boolean isCommandSuccessor(JsonNode before,
             JsonNode after) {

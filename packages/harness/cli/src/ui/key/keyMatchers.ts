@@ -16,6 +16,7 @@ import {
 /**
  * Checks if a key matches any of the bindings for a command
  */
+// キーがコマンドのいずれかの割り当てに一致するか確認する。
 function matchCommand(
   command: Command,
   key: Key,
@@ -29,11 +30,13 @@ function matchCommand(
 /**
  * Key matcher function type
  */
+// キーを照合する関数の型。
 type KeyMatcher = (key: Key) => boolean;
 
 /**
  * Type for key matchers mapped to Command enum
  */
+// Command の列挙値とキー照合関数を対応付ける型。
 export type KeyMatchers = {
   readonly [C in Command]: KeyMatcher;
 };
@@ -41,6 +44,7 @@ export type KeyMatchers = {
 /**
  * Creates key matchers from a key binding configuration
  */
+// キー割り当ての設定から照合関数を作る。
 export function createKeyMatchers(
   config: KeyBindingConfig = defaultKeyBindingConfig,
 ): KeyMatchers {
@@ -56,16 +60,19 @@ export function createKeyMatchers(
 /**
  * Default key binding matchers using the default configuration
  */
+// 既定の設定を使ったキー割り当ての照合関数。
 export const defaultKeyMatchers: KeyMatchers = createKeyMatchers(
   defaultKeyBindingConfig,
 );
 
 // Re-export Command for convenience
+// 利用しやすいよう Command を再エクスポートする。
 export { Command };
 
 /**
  * Loads and creates key matchers including user customizations.
  */
+// ユーザーのカスタム設定を含めてキー割り当てを読み込み、照合関数を作る。
 export async function loadKeyMatchers(): Promise<{
   matchers: KeyMatchers;
   config: KeyBindingConfig;

@@ -334,6 +334,7 @@ export const useSessionBrowser = (
     /**
      * Loads a conversation by ID, and reinitializes the chat recording service with it.
      */
+    // ID で会話を読み込み、その会話を使ってチャット記録サービスを再初期化する。
     handleResumeSession: useCallback(
       async (
         session: SessionInfo,
@@ -364,6 +365,7 @@ export const useSessionBrowser = (
     /**
      * Deletes a session transcript file by ID.
      */
+    // ID を指定してセッション記録ファイルを削除する。
     handleDeleteSession: useCallback(
       async (session: SessionInfo) => {
         try {

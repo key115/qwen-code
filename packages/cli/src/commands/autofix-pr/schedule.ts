@@ -9,6 +9,8 @@
 // the task from them as they are, and a later session starts the same task
 // again (`/autofix-pr resume`) instead of rebuilding it from the user's
 // arguments.
+// qwen autofix-pr schedule は監視の定期タスクを状態ファイルに記録し、cron、gate、prompt を出力する。
+// スキルはそれらからそのままタスクを作り、後のセッションは元の引数から組み直さず /autofix-pr resume で同じタスクを再開できる。
 
 import { randomBytes } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync } from 'node:fs';
@@ -29,10 +31,13 @@ import {
 import { assertNoFixInFlight } from './fix.js';
 
 /** The interval a watch uses when the user gives none (Section 10). */
+// 利用者が間隔を指定しないときに監視で使う値（第10節）。
 export const DEFAULT_EVERY = 2;
 
 // The session id goes into the gate command as it is, and as a value: it
 // must not read as an option.
+// gate コマンドにはセッション ID をそのまま値として渡す。
+// オプションとして解釈されてはいけない。
 const SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
 export interface ScheduledTask {
@@ -42,11 +47,14 @@ export interface ScheduledTask {
   prompt: string;
   /** A daemon session's watch must outlive the idle reclaim of its session:
    * see `scheduledTask`'s `daemon` argument. */
+  // デーモンセッションの監視はアイドルセッションの回収後も続ける必要がある。
+  // scheduledTask の daemon 引数を参照。
   durable?: true;
   sessionMode?: 'current';
 }
 
 /** `qwen serve` marks every child it spawns, and reclaims an idle session. */
+// qwen serve は起動した子プロセスすべてにマーカーを付け、アイドルのセッションを回収する。
 function inDaemonSession(): boolean {
   return process.env['QWEN_CODE_SERVE'] === '1';
 }
@@ -62,6 +70,12 @@ function inDaemonSession(): boolean {
  * scheduled-tasks page lists it. A terminal session has nothing to survive,
  * so it keeps the session-only task.
  */
+// 監視用タスクの gate は所有セッション名を指定する。
+// 他のセッションが残したタスクは次の実行時に停止する。
+// daemon はタスクをこの会話にひも付けて永続化する。
+// 誰も監視しないアイドルセッションはデーモンが期限後に回収するため、セッション内のメモリーだけのスケジューラーでは監視が通知なく止まる。
+// ひも付けた永続タスクならセッションを保持し、Web Shell の定期タスク一覧にも載る。
+// 端末セッションでは回収を考慮する必要がなく、セッション内のタスクのままとする。
 export function scheduledTask(
   state: AutofixPrState,
   watch: AutofixPrWatchOptions,
@@ -84,6 +98,8 @@ export function scheduledTask(
       (watch.task ? ` --task ${watch.task}` : ''),
     // The round checks with its first helper that its task still drives
     // the watch: a fire queued before a later schedule is not acted on.
+    // その周期の最初のヘルパーで、自身のタスクがまだ監視を担当するか確かめる。
+    // 後の再設定より前にキューに入っていた実行には対応しない。
     prompt:
       `Run /autofix-pr tick ${repo}#${state.prNumber}` +
       (watch.task ? ` --task ${watch.task}` : '') +
@@ -98,16 +114,19 @@ export function scheduledTask(
 }
 
 /** The user's instructions on one line: a task's prompt is one. */
+// タスクのプロンプトは1行なので、利用者の指示を1行にまとめる。
 export function readInstructions(path: string): string {
   if (!existsSync(path)) {
     throw new Error(`no instructions file at ${path}`);
   }
   // A FIFO planted under the name would block, with the watch's lock held.
+  // この名前の FIFO を読むと、監視のロックを持ったまま処理が止まる。
   if (!lstatSync(path).isFile()) {
     throw new Error(`${path} is not a regular file`);
   }
   // Format characters (bidi controls, zero-width ones) would make the
   // prompt say other than it shows.
+  // 双方向制御文字や幅ゼロの文字などの書式文字があると、プロンプトの見た目と内容が食い違うおそれがある。
   const text = readFileSync(path, 'utf8')
     .replace(/\p{Cf}/gu, '')
     .replace(/[\s\p{Cc}]+/gu, ' ')
@@ -126,9 +145,12 @@ export interface ScheduleArgs {
   noReply?: boolean;
   noResolve?: boolean;
   /** Read the instructions from the watch's instructions file. */
+  // 監視の指示ファイルから指示を読む。
   instructions?: boolean;
   /** Schedule the task recorded already again, for a session that took the
    * watch over: its options, under a new task id. */
+  // 監視を引き継いだセッション用に、記録済みのタスクを改めて登録する。
+  // 各オプションは再利用し、タスク ID は新しくする。
   again?: boolean;
 }
 
@@ -154,16 +176,20 @@ export function runSchedule(
     );
   }
   // Read before the lock is taken.
+  // ロックの取得前に読み取る。
   const instructions = args.instructions
     ? readInstructions(paths.instructionsPath)
     : '';
   return withWatchLock(paths, args.pr, () => {
     const state = requireState(paths.statePath, args.pr);
     // A watch `cleanup` ended is started again by a start, not here.
+    // cleanup が終了した監視を再び動かすのは開始処理の役割で、ここでは行わない。
     assertWatching(state);
     assertNoFixInFlight(paths, args.pr);
     // One-shot --in-place starts never consented to scheduled rounds; require
     // `prepare --in-place --watch` (or an already-scheduled in-place watch).
+    // 1回限りの --in-place による開始は定期実行への同意を含まない。
+    // prepare --in-place --watch、またはすでに定期登録された in-place の監視が必要。
     if (state.inPlace && state.inPlaceWatch !== true && !state.watch) {
       throw new Error(
         `PR #${args.pr} is a one-shot in-place watch; start a scheduled watch with \`/autofix-pr ${args.pr} --in-place --watch\`.`,
@@ -173,6 +199,8 @@ export function runSchedule(
     // confirmed for one round at a time (`--once` / `--audit` / one-shot
     // `--in-place`), never for a watch; a state that does not say the author
     // can push is no permission either.
+    // 利用者の認証情報が利用できる状態で他者のコードを実行する許可は、--once、--audit、1回限りの --in-place のいずれも1周期ごとに確認し、継続監視には持ち越さない。
+    // 作成者がプッシュできると状態に明記されていない場合も、許可があるとは判断しない。
     if (state.authorCanPush !== true) {
       const hint = state.inPlace
         ? 'only --once, --audit, or a one-shot --in-place (without --watch or --every)'
@@ -192,6 +220,7 @@ export function runSchedule(
         );
       }
       // Field by field: nothing else the file holds reaches the task.
+      // フィールドを個別に渡し、ファイル内の他の値はタスクへ届かないようにする。
       options = {
         every: state.watch.every,
         reply: state.watch.reply,
@@ -208,12 +237,16 @@ export function runSchedule(
     }
     // A new id each time: the task made from this output is the watch's
     // only one, and any other's gate answers stop.
+    // 毎回新しい ID を発行する。
+    // この出力から作ったものだけが現在の監視タスクになり、他のタスクの gate は stop を返す。
     const watch: AutofixPrWatchOptions = {
       ...options,
       task: randomBytes(6).toString('hex'),
     };
     // Checked before anything is recorded: a task that cannot be made is
     // not one to start again.
+    // 何か記録する前に確認する。
+    // 作成できないタスクを再開対象として記録しない。
     const task = scheduledTask(state, watch, inDaemonSession());
     writeState(paths.statePath, { ...state, watch });
     return { ...task, ...watch };

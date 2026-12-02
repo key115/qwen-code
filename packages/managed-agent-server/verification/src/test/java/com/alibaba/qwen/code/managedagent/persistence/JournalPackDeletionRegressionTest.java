@@ -37,6 +37,14 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * pack-aware readers (tool-result source verification, admission replay and the activity
  * diagnostic projection) resolve through the same {@code resolveBytes} path but need heavier
  * operation/claim fixtures than this journal-only harness provides.
+ *
+ * C1 の回帰テスト。compactOnce() がパックを公開し、猶予ゼロの deleteCoveredBlobs() が対象 SQL
+ * BLOB を null にした後も、ジャーナル全体を走査する処理はパックからバイト列を解決する必要が
+ * ある。修正前は削除済みの先頭部分の record_bytes が null で NPE などの例外になった。
+ * ここで検証するのは起床時の復旧、Workspace のライフサイクル、サイドクエリのキャプチャ、
+ * 子結果のリレー、元の権限主体による復旧読み取り、コンテキスト圧縮の補完。ツール結果の出所検証、
+ * 受付の再現、活動診断の投影も同じ resolveBytes を通るが、このジャーナル専用の環境より複雑な
+ * 操作・操作権のフィクスチャが必要である。
  */
 class JournalPackDeletionRegressionTest {
     private static final ObjectMapper JSON = new ObjectMapper();
@@ -172,6 +180,8 @@ class JournalPackDeletionRegressionTest {
         relay.setJournalPacks(packs);
         // journalTurnText walks the whole journal via forEachJournalEvent; with no
         // assistant message committed it answers null rather than failing on null bytes.
+        // journalTurnText は forEachJournalEvent でジャーナル全体をたどる。アシスタントのメッセージが
+        // コミットされていなければ、null のバイト列で失敗せず null を返す。
         assertThat(relay.journalTurnText(TENANT, SESSION, "turn-1")).isNull();
     }
 
@@ -208,12 +218,16 @@ class JournalPackDeletionRegressionTest {
         compactAndDelete();
         // backfillCompactionProjection only touches jdbc, packs and storeRows; the other
         // collaborators are unused on this path.
+        // backfillCompactionProjection がこの経路で使用するのは jdbc、packs、storeRows だけで、
+        // ほかの依存先は使わない。
         AgentStoreRows storeRows = new AgentStoreRows(null, jdbc, JSON);
         AgentExecutionOperations operations = new AgentExecutionOperations(
                 null, null, null, null, storeRows, null, jdbc, null, null, false, packs);
         operations.backfillCompactionProjection(TENANT, SESSION);
         // With no context.compacted event the backfill still walks the deleted prefix and
         // lands the empty compaction-state resource instead of failing on null bytes.
+        // context.compacted イベントがなくても、補完処理は削除済みの先頭部分をたどり、null のバイト列で
+        // 失敗せず、空の圧縮状態リソースを記録する。
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_resource WHERE resource_id LIKE"
                 + " 'compaction-state:%'", Long.class)).isEqualTo(1);
     }
@@ -249,6 +263,8 @@ class JournalPackDeletionRegressionTest {
                 "w".repeat(32), new ManagedSessionStoreModels.AcquireWriterRequest("workspace", "original", 60_000L)));
         // A real genesis header with a durable definitionRef and no hookCatalog: the
         // receipt synthesizes from the header alone, with no hook effects to settle.
+        // 永続的な definitionRef があり hookCatalog がない本物の初期ヘッダー。確定すべきフックの効果は
+        // なく、受領記録はヘッダーだけから生成する。
         byte[] definition = "{\"toolProfile\":\"hosted-workspace-files/1\"}".getBytes(StandardCharsets.UTF_8);
         String digest = DigestUtils.sha256Hex(definition);
         var header = fixture.json.createObjectNode().put("subtype", "managed_session_header_v1");
@@ -269,11 +285,15 @@ class JournalPackDeletionRegressionTest {
         fixture.jdbc.update("UPDATE ma_session_head SET state = 'SEALED'");
         // The first pack covers the genesis; eviction nulls its SQL bytes while the
         // head rests SEALED between writer leases.
+        // 最初のパックは初期記録を含む。書き込みリースの合間で先頭レコードが SEALED のとき、退避によって
+        // 初期記録の SQL バイト列が null になる。
         assertThat(fixturePacks.deleteCoveredBlobs()).isGreaterThan(0);
         assertThat(fixture.jdbc.queryForObject("SELECT COUNT(*) FROM ma_session_journal_tx"
                 + " WHERE record_bytes IS NULL", Long.class)).isEqualTo(1L);
         // CLOSE recovery must synthesize the receipt from the pack-resolved header;
         // before the fallback this threw NPE on the null genesis bytes.
+        // CLOSE の復旧はパックから解決したヘッダーで受領記録を合成する必要がある。代替の読み取りを導入
+        // する前は初期記録のバイト列が null で NPE になった。
         var receipt = fixture.transactions.execute(ignored -> fixture.lifecycle.recoverEffects(operation));
         assertThat(receipt).isNotNull();
         assertThat(receipt.path("storeSynthesized").asBoolean()).isTrue();
@@ -283,6 +303,8 @@ class JournalPackDeletionRegressionTest {
 
     // A single renewActivation record whose first line is the activation.changed event the lease
     // lookup parses; is_activation_record is a generated column keyed on the operation name.
+    // 更新リースの検索が解析する activation.changed イベントを先頭行に持つ renewActivation の記録1件。
+    // is_activation_record は操作名で決まる生成列である。
     private void appendActivation() {
         String event = "{\"managedSession\":{\"kind\":\"activation.changed\",\"payload\":{\"phase\":\"active\","
                 + "\"activationId\":\"current\",\"epoch\":2,\"renewalSeq\":1,\"expiresAt\":" + EXPIRES_AT

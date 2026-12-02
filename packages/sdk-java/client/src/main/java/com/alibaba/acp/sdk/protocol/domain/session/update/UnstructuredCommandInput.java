@@ -6,6 +6,7 @@ public class UnstructuredCommandInput extends Meta {
     private String hint;
 
     // Getters and setters
+    // ゲッターとセッター
     public String getHint() {
         return hint;
     }

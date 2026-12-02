@@ -29,6 +29,7 @@ vi.mock('../utils/clipboardUtils.js', async (importOriginal) => {
 });
 
 // Helper to write to stdin with proper act() wrapping
+// act() で適切に囲んで標準入力に書き込むテスト用関数。
 const writeKey = (stdin: { write: (data: string) => void }, key: string) => {
   act(() => {
     stdin.write(key);
@@ -38,6 +39,8 @@ const writeKey = (stdin: { write: (data: string) => void }, key: string) => {
 describe('AskUserDialog', () => {
   // Ensure keystrokes appear spaced in time to avoid bufferFastReturn
   // converting Enter into Shift+Enter during synchronous test execution.
+  // 同期的にテストを実行するときも、各打鍵の間に時間が空いたようにする。
+  // bufferFastReturn が Enter を Shift+Enter と解釈するのを防ぐため。
   let mockTime: number;
   beforeEach(() => {
     mockTime = 0;
@@ -518,6 +521,7 @@ describe('AskUserDialog', () => {
       expect(frame).toContain('GPU busy < 1%');
       expect(frame.split('\n').length).toBeLessThan(20);
       // The short preview stays compact even on a very wide terminal.
+      // 横幅の広い端末でも、短いプレビューは内容に合った小さな幅で表示する。
       const border = frame.split('\n').find((line) => line.includes('┌'))!;
       expect(border.indexOf('┐') - border.indexOf('┌')).toBeLessThanOrEqual(43);
       await expect(result).toMatchSvgSnapshot();
@@ -616,7 +620,7 @@ describe('AskUserDialog', () => {
     });
     writeKey(result.stdin, 'Prefer compact spacing');
     await result.waitUntilReady();
-    writeKey(result.stdin, '\x1b'); // Keep the notes and return to the selected preview.
+    writeKey(result.stdin, '\x1b'); // Keep the notes and return to the selected preview. （メモを保存し、選択中のプレビューに戻る。）
     await result.waitUntilReady();
     expect(result.lastFrame()).toContain('Prefer compact spacing');
     expect(onSubmit).not.toHaveBeenCalled();
@@ -802,13 +806,13 @@ describe('AskUserDialog', () => {
         },
       ] as Question[],
       actions: (stdin: { write: (data: string) => void }) => {
-        writeKey(stdin, '\r'); // Toggle TS
-        writeKey(stdin, '\x1b[B'); // Down
-        writeKey(stdin, '\r'); // Toggle ESLint
-        writeKey(stdin, '\x1b[B'); // Down to custom input
-        writeKey(stdin, '\x1b[B'); // Down to Submit
-        writeKey(stdin, '\r'); // Done → advances to Review tab
-        writeKey(stdin, '\r'); // Submit from Review
+        writeKey(stdin, '\r'); // Toggle TS（TS の選択を切り替える。）
+        writeKey(stdin, '\x1b[B'); // Down （下へ）
+        writeKey(stdin, '\r'); // Toggle ESLint（ESLint の選択を切り替える。）
+        writeKey(stdin, '\x1b[B'); // Down to custom input （カスタム入力の項目まで下に移動する。）
+        writeKey(stdin, '\x1b[B'); // Down to Submit（下へ移動して送信を選ぶ。）
+        writeKey(stdin, '\r'); // Done → advances to Review tab（完了を選ぶと確認タブに進む。）
+        writeKey(stdin, '\r'); // Submit from Review（確認タブから送信する。）
       },
       expectedSubmit: { 'Which features?': 'TypeScript, ESLint' },
     },
@@ -958,6 +962,7 @@ describe('AskUserDialog', () => {
     );
 
     // Navigate directly to Review tab without answering
+    // 回答せずに確認タブへ移動する。
     writeKey(stdin, '\x1b[C');
     writeKey(stdin, '\x1b[C');
 
@@ -1019,14 +1024,18 @@ describe('AskUserDialog', () => {
   });
 
   // "submits with unanswered questions" — removed (same context routing timing issue)
+  // 未回答の質問を残したまま送信するテストも、同じ入力コンテキストの切り替えタイミングの問題で除いた。
 
   // NOTE: Tests involving multi-step answer→navigate flows with "Other" text input
   // removed due to context routing timing issues in test environment.
   // Backspace, Ctrl+C clear, mixed questions with Other, rapid sequential answers,
   // single-select Other with custom text, paste placeholders — all work in manual testing
   // but fail in vitest due to keyboard context re-registration timing between steps.
+  // 「Other」への文字入力と回答後の移動を組み合わせるテストは、テスト環境でキー操作のコンテキストを再登録するタイミングの問題があるため除いた。
+  // Backspace、Ctrl+C での消去、「Other」を含む複数形式の質問、続けて素早く回答する操作、単一選択の「Other」への自由記入、貼り付け時の仮表示はいずれも手動確認では動くが、Vitest では手順の切り替わりで失敗する。
 
   // "paste placeholders in multi-select" — removed (same context routing timing issue)
+  // 複数選択での貼り付け時の仮表示も、同じ入力コンテキストの切り替えタイミングの問題でテストから除いた。
 
   it('allows the question to exceed 15 lines in a tall terminal', async () => {
     const longQuestion = Array.from(
@@ -1052,7 +1061,7 @@ describe('AskUserDialog', () => {
         onSubmit={vi.fn()}
         onCancel={vi.fn()}
         width={80}
-        availableHeight={40} // Tall terminal
+        availableHeight={40} // Tall terminal（縦に長い端末）
       />,
       { width: 80 },
     );
@@ -1061,9 +1070,11 @@ describe('AskUserDialog', () => {
       await waitUntilReady();
       const frame = lastFrame();
       // Should show more than 15 lines of the question
+      // 質問の本文が15行を超えて表示されること。
       expect(frame).toContain('Line 20');
       expect(frame).toContain('Line 25');
       // Should still show the options (RadioButtonSelect style)
+      // 質問の下に RadioButtonSelect 形式の選択肢も表示されること。
       expect(frame).toContain('Option 1');
     });
   });
@@ -1097,6 +1108,7 @@ describe('AskUserDialog', () => {
         await waitUntilReady();
         const frame = lastFrame();
         // Plain text should be rendered as bold
+        // プレーンテキストも太字で表示する。
         expect(frame).toContain('Which option do you prefer?');
       });
     });
@@ -1129,6 +1141,7 @@ describe('AskUserDialog', () => {
         await waitUntilReady();
         const frame = lastFrame();
         // Question text is rendered as-is (no markdown processing)
+        // 質問文は Markdown として解釈せず、そのまま表示する。
         expect(frame).toContain('Is ');
         expect(frame).toContain('this');
         expect(frame).toContain('working?');
@@ -1163,6 +1176,7 @@ describe('AskUserDialog', () => {
         await waitUntilReady();
         const frame = lastFrame();
         // Question text rendered as-is
+        // 質問文をそのまま表示する。
         expect(frame).toContain('this');
         expect(frame).toContain('working?');
       });
@@ -1196,6 +1210,7 @@ describe('AskUserDialog', () => {
         await waitUntilReady();
         const frame = lastFrame();
         // Question text rendered as-is including backticks
+        // バッククォートも含めて質問文をそのまま表示する。
         expect(frame).toContain('Run');
         expect(frame).toContain('npm start');
       });
@@ -1227,7 +1242,7 @@ describe('AskUserDialog', () => {
           questions={questions}
           onSubmit={vi.fn()}
           onCancel={vi.fn()}
-          width={40} // Small width to force wrapping
+          width={40} // Small width to force wrapping（折り返しが発生するように横幅を狭くする。）
         />
       </UIStateContext.Provider>,
       {
@@ -1237,9 +1252,11 @@ describe('AskUserDialog', () => {
     );
 
     // Should NOT contain the truncation message
+    // 本文を省略したことを示すメッセージが出ていないこと。
     await waitUntilReady();
     expect(lastFrame()).not.toContain('hidden ...');
     // Should contain the full long question (or at least its parts)
+    // 長い質問の全文、または折り返された各部分が描画結果に含まれていること。
     await waitUntilReady();
     expect(lastFrame()).toContain('This is a very long question');
   });

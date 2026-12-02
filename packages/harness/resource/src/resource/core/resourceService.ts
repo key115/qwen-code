@@ -21,8 +21,10 @@ import {
 export interface ResourceHandle {
   readonly project: ProjectResource;
   /** Resolves once this context's project scope has loaded. */
+  // このコンテキストのプロジェクトスコープの読み込みが終わると解決する。
   readonly ready: Promise<void>;
   /** Resolves once the project watcher is ready; rejects on failure. */
+  // プロジェクトの監視準備が整うと解決し、失敗時は拒否する。
   readonly watcherReady: Promise<void>;
   isForContext(options: ProjectResourceOptions): boolean;
   release(): Promise<void>;
@@ -38,6 +40,7 @@ interface ResourceEntry {
 
 function contextKey(options: ProjectResourceOptions): string {
   // Resolve paths without folding case: case sensitivity is filesystem-specific.
+  // 大文字小文字を区別するかはファイルシステムごとに異なるため、文字の大小を変えずにパスを解決する。
   const directory = (value: string | undefined) =>
     value === undefined ? undefined : resolve(value);
   return JSON.stringify({
@@ -49,6 +52,7 @@ function contextKey(options: ProjectResourceOptions): string {
       options.projectAgentSkillsDirOverride,
     ),
     // Preserve directory precedence: later roots can override earlier Skills.
+    // ディレクトリの優先順を保つ。後のルートで、それ以前のスキルを上書きできる。
     additionalDirectories: options.additionalDirectories
       ? [...new Set(options.additionalDirectories.map((dir) => resolve(dir)))]
       : undefined,
@@ -65,6 +69,10 @@ function contextKey(options: ProjectResourceOptions): string {
  * context. Sessions own project handles; the service owns the single user
  * Skill snapshot for its entire lifetime.
  */
+// プロセス内のスコープ別リソースを管理する。ユーザーリソースは起動時のルートに結び付い
+// た単一のインスタンスで、プロジェクトリソースはコンテキストごとにキャッシュする。
+// プロジェクトのハンドルは各セッションが持ち、ユーザーのスキルのスナップショットは
+// サービスが生存期間を通じて 1 つだけ保持する。
 export class ResourceService {
   private userResource?: UserResource;
   private userResourceOptions?: Readonly<UserResourceOptions>;
@@ -75,6 +83,7 @@ export class ResourceService {
   private cacheUnavailable = false;
 
   /** Startup preload setting; sessions may activate the shared source later. */
+  // 起動時に事前読み込みするかどうか。後からセッションが共有の読み込み元を有効にすることもできる。
   get loadFromAgentsDirectory(): boolean | undefined {
     return this.userResourceOptions
       ? (this.userResourceOptions.loadFromAgentsDirectory ?? false)
@@ -82,6 +91,7 @@ export class ResourceService {
   }
 
   /** Host startup fixes one user root before any workspace is acquired. */
+  // ホストは起動時に、ワークスペースを取得する前にユーザールートを 1 つ確定する。
   async initializeUserResources(options: UserResourceOptions): Promise<void> {
     if (this.disposed) throw new Error('ResourceService is disposed');
     if (this.userResource && !this.userResource.hasSamePaths(options))
@@ -97,6 +107,9 @@ export class ResourceService {
    * Embedded consumers may pass user options on the first call to bind the
    * root lazily; later calls with a different root are rejected.
    */
+  // プロセス全体で共有するユーザーリソース。個々のワークスペースのコンテキストには依存しない。
+  // 組み込み先は最初の呼び出しでユーザーオプションを渡し、その時点で
+  // ルートを確定できる。以降、別のルートを指定すると拒否する。
   getUserResource(options?: UserResourceOptions): UserResource {
     if (this.disposed) throw new Error('ResourceService is disposed');
     if (options) {
@@ -110,6 +123,7 @@ export class ResourceService {
   }
 
   /** Capture user resource options independently of later workspace options. */
+  // 後から渡されるワークスペースの設定とは独立に、ユーザーリソースのオプションを保持する。
   private bindUserResourceOptions(options: UserResourceOptions): void {
     this.userResourceOptions ??= {
       homeDir: options.homeDir,
@@ -127,6 +141,7 @@ export class ResourceService {
   }
 
   /** Returns this session's handle to the shared or isolated project scope. */
+  // 共有または分離されたプロジェクトスコープに対する、このセッションのハンドルを返す。
   getProjectResource(options: ProjectResourceOptions): ResourceHandle {
     if (this.disposed) throw new Error('ResourceService is disposed');
     const key = contextKey(options);
@@ -164,6 +179,7 @@ export class ResourceService {
       watcherState.entry = created;
       if (shared) {
         // Cache invalidation is passive; polling avoids per-file OS watch limits.
+        // キャッシュは変更時に無効化するだけ。ポーリングを使い、OS のファイルごとの監視数の上限を避ける。
         this.cacheWatcher ??= createFileWatcher({
           usePolling: true,
           onError: () => this.disableCache(),
@@ -171,6 +187,8 @@ export class ResourceService {
         const paths = createProjectResourcePaths(options);
         // These domains refresh explicitly. Invalidate only future acquisitions;
         // never change an active session's output style or agent snapshot here.
+        // これらの領域は明示的に再読み込みする。無効化の対象は今後の取得に限定し、
+        // 実行中のセッションの出力スタイルやエージェントのスナップショットはここで変更しない。
         for (const target of [
           paths.project.agentsDir,
           paths.project.outputStylesDir,
@@ -206,6 +224,8 @@ export class ResourceService {
       project: current.project,
       // Lazy so unobserved reads never surface as unhandled rejections; the
       // underlying promises are memoized by the project resource.
+      // 呼ばれなかった読み込みが未処理の拒否になるのを防ぐため、必要になってから実行する。
+      // 内部の Promise はプロジェクトリソースが記憶する。
       get ready() {
         return current.project.ready;
       },
@@ -251,6 +271,7 @@ export class ResourceService {
         unwatch();
       } catch {
         // Attempt every detach even if a backend registration is already broken.
+        // バックエンドの登録がすでに壊れていても、すべての登録解除を試みる。
       }
     }
   }
@@ -272,6 +293,8 @@ export class ResourceService {
       this.detachWatches(entry);
       // General cleanup can precede session hooks/Config.dispose. Active handles
       // keep their resources until their session releases them.
+      // セッションのフックや Config.dispose より先に全体の後片付けが始まることがある。
+      // 使用中のハンドルのリソースは、セッションが解放するまで維持する。
       if (entry.users > 0) this.privateEntries.add(entry);
       else this.privateEntries.delete(entry);
     }

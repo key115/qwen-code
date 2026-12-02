@@ -22,6 +22,8 @@ const ghMock = vi.hoisted(() => ({
   gh: vi.fn((..._args: string[]) => ''),
   // The bare remote is a local path the real matcher cannot read: say which
   // remote serves the head repository.
+  // ベアリポジトリのリモートはローカルパスなので、実際の照合処理では識別できない。
+  // PR の先端側リポジトリをどのリモートが提供するか指定する。
   matched: vi.fn((): string[] => ['origin']),
 }));
 vi.mock('../review/lib/remote-match.js', async (importOriginal) => ({
@@ -47,6 +49,8 @@ import {
 import type { RefusalCode } from './refusal.js';
 
 /** A refusal with its code: what the skill acts on. */
+// 拒否の内容とコード。
+// スキルはこのコードに従って動く。
 const refused = (code: RefusalCode, message: RegExp) =>
   expect.objectContaining({ code, message: expect.stringMatching(message) });
 
@@ -178,6 +182,7 @@ describe('runPush (real git, bare remote)', () => {
       lastPush: { sha: fix, snapshotRoundId: 'round-push-1' },
     });
     // Omitting --snapshot-round still pushes but withholds lastPush (fail-closed).
+    // --snapshot-round を省略してもプッシュできるが、安全のため lastPush を記録しない。
     const again = commitIn(paths.worktreePath, 'fix2.txt');
     expect(runPush(7)).toMatchObject({ pushed: true, sha: again, pushes: 2 });
     expect(state().pushedShas).toEqual([fix, again]);
@@ -185,6 +190,8 @@ describe('runPush (real git, bare remote)', () => {
 
     // Passing round-1 after round-2 already replaced snapshot.json before push
     // starts also withholds lastPush so neither round can mis-authorize resolution.
+    // プッシュ開始前に snapshot.json が round-2 に置き換わっているのに round-1 を指定した場合も lastPush を残さない。
+    // どちらの周期にも誤ってスレッド解決を許可しないため。
     writeFileSync(
       paths.snapshotPath,
       JSON.stringify({ headSha: again, roundId: 'round-push-2', events: [] }),
@@ -211,6 +218,7 @@ describe('runPush (real git, bare remote)', () => {
     const hook = join(hooksDir, 'pre-push');
     // Simulate a second `snapshot` replacing snapshot.json with `round-2`
     // while round 1's real `git push` is paused inside the pre-push hook.
+    // round-1 の実際の git push が pre-push フック内で止まっている間に、別の snapshot が snapshot.json を round-2 に置き換える状況を再現する。
     writeFileSync(
       hook,
       `#!/bin/sh\nprintf '%s' '{"headSha":"${featSha}","roundId":"round-2","events":[]}' > ${JSON.stringify(paths.snapshotPath)}\n`,
@@ -224,6 +232,7 @@ describe('runPush (real git, bare remote)', () => {
       sha: fix,
     });
     // Push receipt stays bound to round-1 so round-2 (now in snapshot.json) cannot resolve threads.
+    // プッシュの受領記録は round-1 にひも付けたままにし、現在の snapshot.json にある round-2 がそれを使ってスレッドを解決できないようにする。
     expect(state().lastPush).toEqual({
       sha: fix,
       snapshotRoundId: 'round-1',
@@ -273,6 +282,8 @@ describe('runPush (real git, bare remote)', () => {
     // The watch's fix builds on featSha; the author resets the branch to its
     // parent. Without the lease the push would fast-forward the remote and
     // put back the commit the author removed.
+    // 監視の修正は featSha の上にあるが、作成者はブランチをその親に戻した。
+    // リースがなければリモートを早送りして作成者が取り除いたコミットまで復活させてしまう。
     const fix = commitIn(paths.worktreePath, 'fix.txt');
     run(repo, 'push', '-q', '--force', 'origin', 'main:refs/heads/feat');
     const rolledBack = remoteFeat();
@@ -284,6 +295,8 @@ describe('runPush (real git, bare remote)', () => {
   it('reads a lease the remote no longer holds from the remote, whatever language git prints in', () => {
     // A localized git could print the porcelain summary in another
     // language; the remote's own head says the same thing.
+    // Git の表示言語によって porcelain の要約が異なる可能性がある。
+    // リモート上の先端から同じことを確認できる。
     expect(remoteHeadMoved(paths.worktreePath, 'origin', 'feat', featSha)).toBe(
       false,
     );
@@ -298,6 +311,7 @@ describe('runPush (real git, bare remote)', () => {
 
   it('records a push the remote took although its answer was lost', () => {
     // The remote dies right after the ref update commits.
+    // リモート側で参照の更新が確定した直後に接続が切れる場合。
     const hook = join(remote, 'hooks', 'reference-transaction');
     writeFileSync(
       hook,
@@ -312,6 +326,7 @@ describe('runPush (real git, bare remote)', () => {
 
   it('does not count as its own push a commit someone else pushed already', () => {
     // Someone pushed X on top of the known head; the worktree was moved to X.
+    // 別の人が既知の先端に X を重ねてプッシュし、作業ツリーも X に移動した。
     run(repo, 'switch', '-q', 'feat');
     const theirs = commitIn(repo, 'theirs.txt');
     run(repo, 'push', '-q', 'origin', 'feat');
@@ -328,6 +343,7 @@ describe('runPush (real git, bare remote)', () => {
     expect(() => runPush(7)).toThrow(/default branch \(feat\)/);
     expect(remoteFeat()).toBe(featSha);
     // A fork's branch of that name is not the base repository's.
+    // フォークにある同名ブランチをベースリポジトリのものと取り違えない。
     live.isCrossRepository = true;
     expect(runPush(7)).toMatchObject({ pushed: true });
     expect(
@@ -357,6 +373,7 @@ describe('runPush (real git, bare remote)', () => {
   it('runs pre-push hooks and reports their refusal', () => {
     // Named in the repository's own config, so a global `core.hooksPath` on
     // the machine running the test does not replace it.
+    // テストを実行するマシンのグローバルな core.hooksPath で置き換わらないよう、リポジトリ自身の設定で指定する。
     const hooks = join(base, 'hooks');
     mkdirSync(hooks);
     run(repo, 'config', 'core.hooksPath', hooks);
@@ -374,6 +391,7 @@ describe('runPush (real git, bare remote)', () => {
     ghMock.gh.mockImplementation((...args: string[]) => {
       if (args[0] === 'pr') {
         // Meanwhile the worktree is moved to a commit off the PR history.
+        // その間に作業ツリーが PR の履歴から外れたコミットへ移動する。
         run(paths.worktreePath, 'reset', '-q', '--hard', 'main');
         commitIn(paths.worktreePath, 'rewrite.txt');
         return JSON.stringify(live);
@@ -445,6 +463,7 @@ describe('runPush (real git, bare remote)', () => {
   });
 
   /** A pre-push hook, named in the repository's own config. */
+  // リポジトリ自身の設定で指定された pre-push フック。
   const prePushHook = (script: string) => {
     const hooks = join(base, 'hooks');
     mkdirSync(hooks, { recursive: true });
@@ -467,6 +486,7 @@ describe('runPush (real git, bare remote)', () => {
     run(repo, 'push', '-q', 'origin', 'feat:refs/heads/side');
     run(repo, 'switch', '-q', 'main');
     // Someone pushes while the hook runs, and the hook refuses.
+    // フックの実行中に別の人がプッシュし、フックもプッシュを拒否する。
     prePushHook(
       `git --git-dir="${remote}" update-ref refs/heads/feat ${theirs}\necho "hook says no" >&2\nexit 1\n`,
     );
@@ -480,6 +500,7 @@ describe('runPush (real git, bare remote)', () => {
     mkdirSync(paths.worktreePath);
     writeFileSync(join(repo, '.git', 'info', 'exclude'), '.qwen/\n');
     // The user checked the watch's branch out in their own clone.
+    // 利用者自身のクローンで監視用ブランチをチェックアウトしている。
     run(repo, 'switch', '-q', paths.branch);
     commitIn(repo, 'user-work.txt');
     expect(() => runPush(7)).toThrow(/is not a git worktree/);
@@ -488,6 +509,7 @@ describe('runPush (real git, bare remote)', () => {
 
   it('refuses a worktree reached through a symlinked directory above it', () => {
     // Another clone watching the same PR, with unpushed work of its own.
+    // 同じ PR を監視している別のクローンには、まだプッシュしていない独自の作業がある。
     const other = join(base, 'other');
     run(base, 'clone', '-q', remote, other);
     run(other, 'config', 'user.email', 't@example.com');
@@ -507,6 +529,7 @@ describe('runPush (real git, bare remote)', () => {
     );
     const theirWork = commitIn(otherWorktree, 'their-work.txt');
     // This clone's `.qwen/tmp` now leads there.
+    // このクローンの `.qwen/tmp` は今はその場所を指す。
     writeState(join(otherTmp, 'autofix-pr-7-state.json'), state());
     run(repo, 'worktree', 'remove', '--force', paths.worktreePath);
     rmSync(dirname(paths.worktreePath), { recursive: true });
@@ -572,6 +595,7 @@ describe('runPush (real git, bare remote)', () => {
   it("reaches the remote with the user's own ssh command", () => {
     // An ssh remote, served through an ssh command of the user's that runs
     // the git command it is handed locally.
+    // SSH リモートのテスト用に、ユーザーの SSH コマンドが受け取った Git コマンドをローカルで実行する。
     const ssh = join(base, 'fake-ssh');
     writeFileSync(ssh, '#!/bin/sh\nfor last; do :; done\nexec sh -c "$last"\n');
     chmodSync(ssh, 0o755);
@@ -598,6 +622,7 @@ describe('runPush (real git, bare remote)', () => {
   describe('in place', () => {
     beforeEach(() => {
       // Turn the fixture's watch into an in-place one on repo itself.
+      // テストの監視を、repo 自体を使う in-place 形式に変える。
       run(repo, 'worktree', 'remove', '--force', paths.worktreePath);
       run(repo, 'branch', '-D', paths.branch);
       run(repo, 'switch', '-q', 'feat');
@@ -611,6 +636,7 @@ describe('runPush (real git, bare remote)', () => {
 
     it("pushes the user's commits along, under the lease", () => {
       // The watch's own files under .qwen/tmp are not uncommitted work.
+      // .qwen/tmp にある監視自身のファイルは利用者の未コミット作業には含めない。
       const mine = commitIn(repo, 'mine.txt');
       expect(runPush(7)).toMatchObject({ pushed: true, sha: mine, pushes: 1 });
       expect(remoteFeat()).toBe(mine);

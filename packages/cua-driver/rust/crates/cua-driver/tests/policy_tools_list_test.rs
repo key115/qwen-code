@@ -1,4 +1,6 @@
 //! Permission policy must shape the MCP tool roster as well as invocation.
+//!
+//! 権限ポリシーを MCP ツールの実行と一覧の両方に反映する必要がある。
 
 #![cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 
@@ -16,6 +18,10 @@ fn tools_list_hides_policy_denied_tools_and_calls_stay_denied() {
     // constraint.  Both must appear in `tools/list` because `tools/list`
     // should not hide tools that are *potentially* allowed.
     // `list_apps` is explicitly denied and must be absent.
+    // `get_config` は `allow.tools` により無条件で許可される。
+    // `get_window_state` は `allow.rules` の制約付きで許可される。
+    // 許可される可能性があるツールを `tools/list` で隠してはいけないため、
+    // どちらも `tools/list` に含める。明示的に拒否された `list_apps` は一覧から除く。
     std::fs::write(
         &policy_path,
         "allow:\n  tools: [get_config]\n  rules:\n    - tool: get_window_state\n      constraints:\n        pid: {allowed: [0]}\ndeny:\n  tools: [list_apps]\n",

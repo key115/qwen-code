@@ -37,6 +37,9 @@ describe('Migration Framework Integration', () => {
       });
 
       // Check V2 structure was created
+      //
+      // 日本語
+      // V2 の構造が作られたことを確認する。
       const settings = result.settings as Record<string, unknown>;
       expect(settings['$version']).toBe(SETTINGS_VERSION);
       expect(settings['ui']).toEqual({
@@ -46,6 +49,9 @@ describe('Migration Framework Integration', () => {
       expect(settings['model']).toEqual({ name: 'gemini' });
 
       // Check disableAutoUpdate was inverted to enableAutoUpdate: false
+      //
+      // 日本語
+      // disableAutoUpdate が反転されて enableAutoUpdate: false になったことを確認する。
       expect(
         (settings['general'] as Record<string, unknown>)['enableAutoUpdate'],
       ).toBe(false);
@@ -132,6 +138,9 @@ describe('Migration Framework Integration', () => {
       };
 
       // V2 settings should be migrated to V3 to update the version number
+      //
+      // 日本語
+      // バージョン番号を進めるため、V2 の設定を V3 に移行する必要がある。
       expect(needsMigration(cleanV2Settings)).toBe(true);
     });
 
@@ -203,9 +212,15 @@ describe('Migration Framework Integration', () => {
       };
 
       // needsMigration should report that migration is needed
+      //
+      // 日本語
+      // needsMigration は移行が必要と報告するはず。
       expect(needsMigration(v1Settings)).toBe(true);
 
       // runMigrations should actually execute migrations
+      //
+      // 日本語
+      // runMigrations は実際に移行を実行するはず。
       const result = runMigrations(v1Settings, 'user');
       expect(result.executedMigrations.length).toBeGreaterThan(0);
     });
@@ -217,9 +232,15 @@ describe('Migration Framework Integration', () => {
       };
 
       // needsMigration should report that no migration is needed
+      //
+      // 日本語
+      // needsMigration は移行不要と報告するはず。
       expect(needsMigration(current)).toBe(false);
 
       // runMigrations should execute no migrations
+      //
+      // 日本語
+      // runMigrations は移行を実行しないはず。
       const result = runMigrations(current, 'user');
       expect(result.executedMigrations).toHaveLength(0);
     });
@@ -231,9 +252,15 @@ describe('Migration Framework Integration', () => {
       };
 
       // needsMigration should report that migration is needed
+      //
+      // 日本語
+      // needsMigration は移行が必要と報告するはず。
       expect(needsMigration(cleanV2Settings)).toBe(true);
 
       // runMigrations should execute migrations forward to the current version
+      //
+      // 日本語
+      // runMigrations は現在のバージョンまで順に移行するはず。
       const result = runMigrations(cleanV2Settings, 'user');
       expect(result.executedMigrations.length).toBeGreaterThan(0);
       expect(result.finalVersion).toBe(SETTINGS_VERSION);
@@ -291,33 +318,52 @@ describe('Migration Framework Integration', () => {
   describe('single source of truth for version constant', () => {
     it('should use SETTINGS_VERSION from settings module', () => {
       // The last migration's toVersion should match SETTINGS_VERSION
+      //
+      // 日本語
+      // 最後の移行の toVersion は SETTINGS_VERSION と一致するはず。
       const lastMigration = ALL_MIGRATIONS[ALL_MIGRATIONS.length - 1];
       expect(lastMigration.toVersion).toBe(SETTINGS_VERSION);
     });
 
     it('needsMigration should use SETTINGS_VERSION for version comparison', () => {
       // Create settings with version equal to SETTINGS_VERSION
+      //
+      // 日本語
+      // SETTINGS_VERSION と同じバージョンの設定を作る。
       const currentVersionSettings = {
         $version: SETTINGS_VERSION,
         general: { enableAutoUpdate: true },
       };
 
       // needsMigration should return false for current version
+      //
+      // 日本語
+      // 現在のバージョンでは needsMigration が false を返すはず。
       expect(needsMigration(currentVersionSettings)).toBe(false);
 
       // Create settings with version less than SETTINGS_VERSION
+      //
+      // 日本語
+      // SETTINGS_VERSION より前のバージョンの設定を作る。
       const oldVersionSettings = {
         $version: SETTINGS_VERSION - 1,
         general: { disableAutoUpdate: true },
       };
 
       // needsMigration should return true for old version
+      //
+      // 日本語
+      // 古いバージョンでは needsMigration が true を返すはず。
       expect(needsMigration(oldVersionSettings)).toBe(true);
     });
 
     it('should have SETTINGS_VERSION defined exactly once in codebase', () => {
       // SETTINGS_VERSION is imported from settings.js
       // This test verifies the wiring is correct
+      //
+      // 日本語
+      // SETTINGS_VERSION は settings.js からインポートする。
+      // このテストでその接続が正しいことを確認する。
       expect(SETTINGS_VERSION).toBeDefined();
       expect(typeof SETTINGS_VERSION).toBe('number');
       expect(SETTINGS_VERSION).toBeGreaterThan(0);
@@ -333,9 +379,15 @@ describe('Migration Framework Integration', () => {
       };
 
       // Should detect migration needed based on V1 shape
+      //
+      // 日本語
+      // V1 の構造から移行が必要だと判断するはず。
       expect(needsMigration(settingsWithInvalidVersion)).toBe(true);
 
       // Should run migrations
+      //
+      // 日本語
+      // 移行を実行するはず。
       const result = runMigrations(settingsWithInvalidVersion, 'user');
       expect(result.executedMigrations.length).toBeGreaterThan(0);
       expect(result.finalVersion).toBe(SETTINGS_VERSION);
@@ -349,11 +401,18 @@ describe('Migration Framework Integration', () => {
 
       // needsMigration returns false because no migration applies to this shape
       // The settings loader will handle version normalization separately
+      //
+      // 日本語
+      // この構造に該当する移行処理がないため、needsMigration は false を返す。
+      // バージョンの正規化は設定ローダーで別に処理する。
       expect(needsMigration(settingsWithInvalidVersionButMigratedShape)).toBe(
         false,
       );
 
       // No migrations should execute
+      //
+      // 日本語
+      // 移行は実行されないはず。
       const result = runMigrations(
         settingsWithInvalidVersionButMigratedShape,
         'user',
@@ -363,17 +422,26 @@ describe('Migration Framework Integration', () => {
 
     it('should avoid repeated no-op migration loops', () => {
       // Settings that might cause repeated migrations
+      //
+      // 日本語
+      // 移行が繰り返される可能性のある設定。
       const current = {
         $version: SETTINGS_VERSION,
         general: { enableAutoUpdate: true },
       };
 
       // First check
+      //
+      // 日本語
+      // 1 回目の確認。
       expect(needsMigration(current)).toBe(false);
       const result1 = runMigrations(current, 'user');
       expect(result1.executedMigrations).toHaveLength(0);
 
       // Second check should be consistent
+      //
+      // 日本語
+      // 2 回目の確認も同じ結果になるはず。
       expect(needsMigration(result1.settings)).toBe(false);
       const result2 = runMigrations(result1.settings, 'user');
       expect(result2.executedMigrations).toHaveLength(0);

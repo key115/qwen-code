@@ -19,6 +19,9 @@ import static com.alibaba.qwen.code.managedagent.repository.WorkspaceExecutionSt
  * Session-attachment eligibility, split out of WorkspaceExecutionStore along
  * the authorization seam. The predicates, SQL and verdict order are the ones
  * the store enforced inline.
+ *
+ * セッションをアタッチできるかどうかの判定。WorkspaceExecutionStore の認可部分から切り出した。
+ * 条件式、SQL、判定順序は元のストアが直接適用していたものを使う。
  */
 final class WorkspaceAttachmentAuthorizer {
     private final JdbcWorkspaceExecutionStore store;
@@ -71,6 +74,8 @@ final class WorkspaceAttachmentAuthorizer {
         }
         // Verdicts per matched row: 0 structural mismatch, 1 refused only by
         // operator-mutable grant or registry state, 2 authorized.
+        // 一致した行ごとの判定値。0 は構造の不一致、1 は運用者が変更できる許可またはレジストリ状態だけが
+        // 原因の拒否、2 は認可済みを表す。
         String executionActor = cancellation || committedStop ? null
                 : external ? externalExecutionActor(binding, session.sessionId())
                         : inheritedExecutionActor(jdbc, binding, session.sessionId());
@@ -125,6 +130,8 @@ final class WorkspaceAttachmentAuthorizer {
                                     row.getString("workspace_policy_ref"))
                             // Cancellation was authorized when it was persisted;
                             // retries must not depend on mutable creation grants.
+                            // キャンセルは永続化時点で認可済みであり、再試行が変更可能な作成時の許可に依存しては
+                            // ならない。
                             && (cancellation
                                     ? session.tenantId().equals(row.getString("cancellation_tenant"))
                                             && session.sessionId().equals(row.getString("cancellation_session"))
@@ -143,6 +150,8 @@ final class WorkspaceAttachmentAuthorizer {
                     // Grants and registry state are operator-mutable: a
                     // refusal stemming only from them is not the structural
                     // verdict the terminal exit promises.
+                    // 許可とレジストリ状態は運用者が変更できる。それだけが理由の拒否は、終端の終了処理が返すと
+                    // 定めた構造上の判定には当たらない。
                     return cancellation || committedStop
                             || ("ACTIVE".equals(row.getString("state"))
                                     && WorkspaceAccess.valueOf(row.getString("role"))
@@ -222,6 +231,7 @@ final class WorkspaceAttachmentAuthorizer {
     }
 
     // qwen-code, or a Session that pinned a compiled definition (D8c-1).
+    // qwen-code、またはコンパイル済みの定義を固定したセッション（D8c-1）。
     private static boolean executableAgent(String agentId,
             String agentDefinitionDigest) {
         return "qwen-code".equals(agentId) || agentDefinitionDigest != null;

@@ -28,6 +28,7 @@ export function getCompactErrorText(
 ): string {
   if (compressionStatus === CompressionStatus.COMPRESSION_FAILED_MODEL_REQUEST) {
     // The SDK result and -p text share this legacy projection.
+    // SDK の結果と -p のテキスト出力は、この従来形式への変換を共有する。
     return formatCompressionFailureText(
       failure,
       getFailureReasonText(failure.failureReason),

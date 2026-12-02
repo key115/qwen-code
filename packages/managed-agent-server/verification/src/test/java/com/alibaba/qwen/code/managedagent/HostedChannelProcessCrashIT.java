@@ -38,6 +38,10 @@ import static org.assertj.core.api.Assertions.assertThat;
 // runs in its own JVM (HostedChannelCrashFixtureMain) so the IT can SIGKILL
 // and reboot it mid-flight; the adapter driver is itself the killable,
 // stoppable channel worker. JDBC stays with the IT across every bounce.
+// FG7c（#13802）。チャネルのプロセス異常終了検査。コントロールプレーンは
+// HostedChannelCrashFixtureMain の専用 JVM で実行し、統合テストが処理途中で SIGKILL と再起動を行える
+// ようにする。アダプタードライバー自体も停止・強制終了可能なチャネルワーカーである。JDBC 接続は各再
+// 起動をまたいで統合テスト側に維持する。
 class HostedChannelProcessCrashIT {
     private static final String MODEL = "fg7-model";
     private static final String TOKEN = "fg7-harness-token";
@@ -79,7 +83,9 @@ class HostedChannelProcessCrashIT {
         }
     }
 
-    /** All four cases must run on a POSIX host: the kills are signals. */
+    /** All four cases must run on a POSIX host: the kills are signals.
+     * プロセスの強制終了にシグナルを使うため、4 ケースとも POSIX ホストで実行する必要がある。
+     */
     @Test
     @Timeout(600)
     void fg7cProcessCrashesNeverReplayChannelEffectsOnMySql()
@@ -103,16 +109,21 @@ class HostedChannelProcessCrashIT {
                 System.getProperty("mysql.password", "")));
         jdbc.setQueryTimeout(10);
         // Workspace mounts demand a canonical directory; macOS /var is a link.
+        // Workspace のマウントには正規化したディレクトリが必要であり、macOS の /var はリンクである。
         temporary = temporary.toRealPath();
         support = new HostedChannelGateSupport(jdbc, required("node.executable"),
                 repoRoot());
         startModel();
         // One broker port per method: the control plane re-binds it across
         // every kill, so the long-lived harness keeps one live broker URL.
+        // メソッドごとに Broker のポートを一つ割り当てる。コントロールプレーンが強制終了のたびに同じ
+        // ポートで再起動するので、長時間稼働する Harness は有効な Broker URL を一つだけ保持すればよい。
         harnessPort = reservePort();
         brokerPort = reservePort();
         // Per-class subroot: wiping it here cannot erase a letter method's
         // evidence, and the fault class wipes only its own letter subtrees.
+        // サブディレクトリをクラス単位で分ける。ここを空にしても文字別の各メソッドの証跡は消えず、
+        // 障害試験クラスも自身の文字別サブツリーだけを空にする。
         Path casesRoot = Path.of(System.getProperty("user.dir"), "target",
                 "fg7-cases", "crash");
         deleteRecursively(casesRoot);
@@ -145,6 +156,8 @@ class HostedChannelProcessCrashIT {
         // A case that dies before its directory exists (e.g. killFixture's
         // assertion) must never mask the original failure — and neither may
         // an I/O error reading its logs.
+        // ディレクトリ作成前にケースが失敗した場合（たとえば killFixture のアサーション）や、
+        // ログの読み取りで入出力エラーが発生した場合も、元の失敗を隠してはいけない。
         if (!Files.isDirectory(caseDir)) {
             return "<no case directory>";
         }
@@ -176,6 +189,7 @@ class HostedChannelProcessCrashIT {
     }
 
     // --- child-JVM control plane ---
+    // 子 JVM のコントロールプレーン
 
     private void startFixture(Path root, String tenant, int internalPort)
             throws Exception {
@@ -218,12 +232,15 @@ class HostedChannelProcessCrashIT {
     }
 
     // --- cases ---
+    // テストケース
 
     private void runCrashCase(String tenant, String fault, Path casesRoot)
             throws Exception {
         if (fixture != null) {
             // One living control plane at a time: the previous case's last
             // generation still holds this method's shared broker port.
+            // 同時に稼働させるコントロールプレーンは一つだけとする。前のケースの最終世代がこのメソッドの
+            // 共有 Broker ポートをまだ保持しているためである。
             killFixture();
         }
         Path caseDir = Files.createDirectories(casesRoot.resolve(fault));
@@ -239,6 +256,8 @@ class HostedChannelProcessCrashIT {
         if (harness == null) {
             // The long-lived harness boots behind the first control plane,
             // carrying the broker URL every later generation re-binds.
+            // 長時間稼働する Harness は最初のコントロールプレーンの後ろで起動し、後続の各世代が再び利用
+            // する同じ Broker URL を保持する。
             startHarness("http://127.0.0.1:" + brokerPort);
         }
         switch (fault) {
@@ -246,6 +265,8 @@ class HostedChannelProcessCrashIT {
                 // holdUntilFile keeps the deceived adapter ticking across
                 // the bounce so its warm retries can only succeed on the
                 // restarted generation; the file is the release after boot.
+                // holdUntilFile は応答消失を経験したアダプターを再起動の間も動かし、ウォーム状態での再試行が
+                // 再起動後の世代だけで成功するようにする。起動後にファイルを作成して解放する。
                 HostedChannelGateSupport.DriverLaunch launch = support
                         .startDriver(caseDir, "full-turn", base, Map.of(
                                 "dropVerb", "claim", "expectDelivery", false,
@@ -277,6 +298,8 @@ class HostedChannelProcessCrashIT {
                     for (JsonNode relay : results.path("relays")) {
                         // A relay records its answer's status; liveness past
                         // the bounce means a healthy answer, not any answer.
+                        // リレーは応答ステータスを記録する。再起動後の稼働確認には、何らかの応答ではなく正常な
+                        // 応答を必要とする。
                         if ("claim".equals(relay.path("verb").asText())
                                 && !relay.path("dropped").asBoolean()
                                 && relay.path("status").asInt() < 400
@@ -370,6 +393,8 @@ class HostedChannelProcessCrashIT {
                 for (JsonNode relay : results.path("relays")) {
                     // A relay records its answer's status; liveness past
                     // the bounce means a healthy answer, not any answer.
+                    // リレーは応答ステータスを記録する。再起動後の稼働確認には、何らかの応答ではなく正常な応答
+                    // を必要とする。
                     if ("receipt".equals(relay.path("verb").asText())
                             && !relay.path("dropped").asBoolean()
                             && relay.path("status").asInt() < 400
@@ -514,6 +539,7 @@ class HostedChannelProcessCrashIT {
     }
 
     // --- fixture ---
+    // フィクスチャー
 
     private void startModel() throws IOException {
         model = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
@@ -651,6 +677,9 @@ class HostedChannelProcessCrashIT {
                 // --profile hosted-harness exits on EADDRINUSE instead of
                 // moving, so a collision surfaces as a harness exit; this check
                 // keeps the pre-baked harness.base-url honest should it move.
+                // --profile hosted-harness は EADDRINUSE 時に別ポートへ移らず終了するため、競合は Harness
+                // の終了として分かる。この検査は、将来ポートを変更する動作になっても、あらかじめ設定した
+                // harness.base-url が正しいことを確認する。
                 if (Integer.parseInt(match.group(1)) != harnessPort) {
                     return new IllegalStateException("harness bound port "
                             + match.group(1) + " instead of the reserved "
@@ -703,6 +732,8 @@ class HostedChannelProcessCrashIT {
             } catch (RuntimeException failure) {
                 // A persistently failing probe must reach the timeout
                 // report, not burn the deadline as a bare timeout.
+                // 失敗し続ける検査の内容をタイムアウトのレポートまで届ける。単に期限に達したという結果だけに
+                // しない。
                 lastFailure = failure;
                 outcome = null;
             }

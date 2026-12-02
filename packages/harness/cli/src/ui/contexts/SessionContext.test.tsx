@@ -45,6 +45,8 @@ class ErrorBoundary extends Component<
  * via a mutable ref. This allows us to interact with the context's functions
  * and assert against its state directly in our tests.
  */
+// フックを使い、書き換え可能な ref を通してコンテキストの値を公開するテスト用コンポーネント。
+// コンテキストの関数を呼んで、その状態をテストから直接検証できるようにする。
 const TestHarness = ({
   contextRef,
 }: {
@@ -271,6 +273,7 @@ describe('SessionStatsContext', () => {
   it('should throw an error when useSessionStats is used outside of a provider', async () => {
     const onError = vi.fn();
     // Suppress console.error from React for this test
+    // このテストでは React の console.error を抑止する。
     const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
 
     const { unmount } = await render(

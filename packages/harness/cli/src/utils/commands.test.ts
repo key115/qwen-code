@@ -10,6 +10,7 @@ import { parseSlashCommand } from './commands.js';
 import { CommandKind, type SlashCommand } from '../ui/commands/types.js';
 
 // Mock command structure for testing
+// テスト用の模擬コマンド構造。
 const mockCommands: readonly SlashCommand[] = [
   {
     name: 'help',
@@ -227,6 +228,7 @@ describe('parseSlashCommand', () => {
         noActionCommands,
       );
       // It stays with the subcommand because parent can't handle it
+      // 親コマンドは処理できないので、サブコマンドで扱う。
       expect(result.commandToExecute?.name).toBe('notakes');
       expect(result.args).toBe('some args');
       expect(result.canonicalPath).toEqual(['parent', 'notakes']);
@@ -292,6 +294,9 @@ describe('parseSlashCommand', () => {
     // Intentional edge case (matches upstream behavior): the merge happens
     // purely lexically, so "(MCP)" after a non-MCP command still gets merged
     // into the command token, which then matches nothing.
+    // 上流実装に合わせた境界例。字句だけを見て結合するので、
+    // MCP 以外のコマンドの後に "(MCP)" があってもコマンドトークンに
+    // 結合され、どのコマンドとも一致しなくなる。
     it('should merge "(MCP)" even when the preceding token is not an MCP prompt', () => {
       const result = parseSlashCommand('/help (MCP) hi', mcpCommands);
       expect(result.commandToExecute).toBeUndefined();

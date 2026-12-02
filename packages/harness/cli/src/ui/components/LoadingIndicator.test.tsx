@@ -16,6 +16,7 @@ import * as useTerminalSize from '../hooks/useTerminalSize.js';
 import { createMockSettings } from '../../test-utils/settings.js';
 
 // Mock ModelRespondingSpinner
+// ModelRespondingSpinner をテスト用の実装に置き換える。
 vi.mock('./ModelRespondingSpinner.js', () => ({
   ModelRespondingSpinner: ({
     nonRespondingDisplay,
@@ -148,7 +149,7 @@ describe('<LoadingIndicator />', () => {
     );
     await waitUntilReady();
     const output = lastFrame();
-    expect(output).toContain('⠏'); // Static char for WaitingForConfirmation
+    expect(output).toContain('⠏'); // Static char for WaitingForConfirmation（確認待ちの状態では動かない記号を表示する。）
     expect(output).toContain('Confirm action');
     expect(output).not.toContain('(esc to cancel)');
     expect(output).not.toContain(', 10s');
@@ -245,9 +246,10 @@ describe('<LoadingIndicator />', () => {
       StreamingState.Idle,
     );
     await waitUntilReady();
-    expect(lastFrame({ allowEmpty: true })?.trim()).toBe(''); // Initial: Idle (no loading phrase)
+    expect(lastFrame({ allowEmpty: true })?.trim()).toBe(''); // Initial: Idle (no loading phrase)（初期状態は待機中で、読み込み中の文言は表示しない。）
 
     // Transition to Responding
+    // 応答中の状態に移る。
     await act(async () => {
       setStateExternally?.({
         state: StreamingState.Responding,
@@ -262,6 +264,7 @@ describe('<LoadingIndicator />', () => {
     expect(output).toContain('(esc to cancel, 2s)');
 
     // Transition to WaitingForConfirmation
+    // 確認待ちの状態に移る。
     await act(async () => {
       setStateExternally?.({
         state: StreamingState.WaitingForConfirmation,
@@ -277,6 +280,7 @@ describe('<LoadingIndicator />', () => {
     expect(output).not.toContain(', 15s');
 
     // Transition back to Idle
+    // 待機状態に戻る。
     await act(async () => {
       setStateExternally?.({
         state: StreamingState.Idle,
@@ -285,7 +289,7 @@ describe('<LoadingIndicator />', () => {
       });
     });
     await waitUntilReady();
-    expect(lastFrame({ allowEmpty: true })?.trim()).toBe(''); // Idle with no loading phrase and no spinner
+    expect(lastFrame({ allowEmpty: true })?.trim()).toBe(''); // Idle with no loading phrase and no spinner（待機中は読み込み中の文言もスピナーも表示しない。）
     unmount();
   }, 15_000);
 
@@ -343,6 +347,7 @@ describe('<LoadingIndicator />', () => {
       await waitUntilReady();
       const output = lastFrame();
       // Check for single line output
+      // 出力が1行に収まることを確かめる。
       expect(output?.trim().includes('\n')).toBe(false);
       expect(output).toContain('Thinking...');
       expect(output).toContain('(esc to cancel, 5s)');
@@ -366,6 +371,7 @@ describe('<LoadingIndicator />', () => {
       // 1. Spinner + Primary Text
       // 2. Cancel + Timer
       // 3. Right Content
+      // 2. キャンセル + タイマー
       expect(lines).toHaveLength(3);
       if (lines) {
         expect(lines[0]).toContain('Thinking...');
@@ -412,6 +418,7 @@ describe('<LoadingIndicator />', () => {
       await waitUntilReady();
       const output = lastFrame();
       // Sequence should be: Primary Text -> Cancel/Timer -> Witty Phrase
+      // メインの文言、取り消し操作とタイマー、軽いひと言の順に並ぶこと。
       expect(output).toContain('Thinking... (esc to cancel, 5s) I am witty');
       unmount();
     });
@@ -452,6 +459,7 @@ describe('<LoadingIndicator />', () => {
       // 1. Spinner + Primary Text
       // 2. Cancel + Timer
       // 3. Witty Phrase
+      // 2. キャンセル + タイマー
       expect(lines).toHaveLength(3);
       if (lines) {
         expect(lines[0]).toContain('Thinking...');

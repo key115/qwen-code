@@ -51,6 +51,8 @@ export const OverflowProvider: React.FC<{ children: React.ReactNode }> = ({
    * oscillation) where showing an overflow hint causes a layout shift that
    * hides the hint, which then restores the layout and shows the hint again.
    */
+  // 現在オーバーフローしている ID の集合を ref で追跡し、タイムアウトで更新を次のティックにまとめる。
+  // ヒントを表示するとレイアウトがずれてヒントが隠れ、元のレイアウトに戻ると再表示される、という無限描画を防ぐ。
   const idsRef = useRef(new Set<string>());
   const timeoutRef = useRef<NodeJS.Timeout | null>(null);
 
@@ -59,10 +61,13 @@ export const OverflowProvider: React.FC<{ children: React.ReactNode }> = ({
 
     // Use a microtask to batch updates and break synchronous recursive loops.
     // This prevents "Maximum update depth exceeded" errors during layout shifts.
+    // マイクロタスクで更新をまとめ、同期的な再帰を断ち切る。
+    // レイアウトがずれた際の「Maximum update depth exceeded」エラーを防ぐ。
     timeoutRef.current = setTimeout(() => {
       timeoutRef.current = null;
       setOverflowingIds((prevIds) => {
         // Optimization: only update state if the set has actually changed
+        // 集合が実際に変化したときだけ状態を更新する。
         if (
           prevIds.size === idsRef.current.size &&
           [...prevIds].every((id) => idsRef.current.has(id))

@@ -12,6 +12,7 @@ import type {
 } from './settingsTypes.js';
 
 // Only defaults needed by the first command readers; this is not the CLI schema.
+// 初期に移行したコマンドの読み込みに必要な既定値だけを定義する。CLI 全体のスキーマは別にある。
 const DEFAULTS: SettingsValues = {
   mcpServers: {},
   mcp: {
@@ -120,6 +121,7 @@ function mergeInto(
       target[key] = next;
     } else {
       // Other arrays replace; scalars/null use the highest-priority value.
+      // その他の配列は置き換える。スカラー値と null には最も優先順位の高い値を使う。
       target[key] = structuredClone(value);
     }
   }

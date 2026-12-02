@@ -53,6 +53,8 @@ const writeKey = (stdin: { write: (data: string) => void }, key: string) => {
   });
   // Advance timers to simulate time passing between keystrokes.
   // This avoids bufferFastReturn converting Enter to Shift+Enter.
+  // 打鍵の間に時間が経った状態をタイマーで再現する。
+  // bufferFastReturn が Enter を Shift+Enter と解釈するのを防ぐ。
   if (vi.isFakeTimers()) {
     act(() => {
       vi.advanceTimersByTime(50);
@@ -201,6 +203,7 @@ Implement a comprehensive authentication system with multiple providers.
         );
 
         // Advance timers to pass the debounce period
+        // タイマーを進め、連続入力をまとめる待ち時間を経過させる。
         await act(async () => {
           vi.runAllTimers();
         });
@@ -245,7 +248,7 @@ Implement a comprehensive authentication system with multiple providers.
           expect(lastFrame()).toContain('Add user authentication');
         });
 
-        writeKey(stdin, '\x1b[B'); // Down arrow
+        writeKey(stdin, '\x1b[B'); // Down arrow （下矢印キー）
         writeKey(stdin, '\r');
 
         await waitFor(() => {
@@ -267,10 +270,12 @@ Implement a comprehensive authentication system with multiple providers.
         });
 
         // Navigate to feedback option
-        writeKey(stdin, '\x1b[B'); // Down arrow
-        writeKey(stdin, '\x1b[B'); // Down arrow
+        // フィードバックを入力する選択肢に移動する。
+        writeKey(stdin, '\x1b[B'); // Down arrow （下矢印キー）
+        writeKey(stdin, '\x1b[B'); // Down arrow （下矢印キー）
 
         // Type feedback
+        // フィードバックを入力する。
         for (const char of 'Add tests for option 123') {
           writeKey(stdin, char);
         }
@@ -301,7 +306,7 @@ Implement a comprehensive authentication system with multiple providers.
           expect(lastFrame()).toContain('Add user authentication');
         });
 
-        writeKey(stdin, '\x1b'); // Escape
+        writeKey(stdin, '\x1b'); // Escape （エスケープ）
 
         await act(async () => {
           vi.runAllTimers();
@@ -409,6 +414,7 @@ Implement a comprehensive authentication system with multiple providers.
         });
 
         // Press '2' to select second option directly
+        // 2 を押して2番目の選択肢を直接選ぶ。
         writeKey(stdin, '2');
 
         await waitFor(() => {
@@ -430,11 +436,13 @@ Implement a comprehensive authentication system with multiple providers.
         });
 
         // Navigate to feedback option and start typing
-        writeKey(stdin, '\x1b[B'); // Down arrow
-        writeKey(stdin, '\x1b[B'); // Down arrow
-        writeKey(stdin, '\r'); // Select to focus input
+        // フィードバックの選択肢に移動して入力を始める。
+        writeKey(stdin, '\x1b[B'); // Down arrow （下矢印キー）
+        writeKey(stdin, '\x1b[B'); // Down arrow （下矢印キー）
+        writeKey(stdin, '\r'); // Select to focus input（選択して入力欄にフォーカスを移す。）
 
         // Type some feedback
+        // フィードバックを入力する。
         for (const char of 'test feedback') {
           writeKey(stdin, char);
         }
@@ -444,6 +452,7 @@ Implement a comprehensive authentication system with multiple providers.
         });
 
         // Press Ctrl+C to clear
+        // Ctrl+C を押して入力を消去する。
         writeKey(stdin, '\x03'); // Ctrl+C
 
         await waitFor(() => {
@@ -452,6 +461,7 @@ Implement a comprehensive authentication system with multiple providers.
         });
 
         // Dialog should still be open (not cancelled)
+        // 入力を消去した段階では取り消さず、画面が開いたままであること。
         expect(onCancel).not.toHaveBeenCalled();
       });
 
@@ -527,10 +537,12 @@ Implement a comprehensive authentication system with multiple providers.
         });
 
         // Navigate to feedback option
-        writeKey(stdin, '\x1b[B'); // Down arrow
-        writeKey(stdin, '\x1b[B'); // Down arrow
+        // フィードバックを入力する選択肢に移動する。
+        writeKey(stdin, '\x1b[B'); // Down arrow （下矢印キー）
+        writeKey(stdin, '\x1b[B'); // Down arrow （下矢印キー）
 
         // Type some feedback
+        // フィードバックを入力する。
         for (const char of 'test') {
           writeKey(stdin, char);
         }
@@ -540,6 +552,7 @@ Implement a comprehensive authentication system with multiple providers.
         });
 
         // First Ctrl+C to clear text
+        // 最初の Ctrl+C は入力した文字を消去する。
         writeKey(stdin, '\x03'); // Ctrl+C
 
         await waitFor(() => {
@@ -548,6 +561,7 @@ Implement a comprehensive authentication system with multiple providers.
         expect(onBubbledQuit).not.toHaveBeenCalled();
 
         // Second Ctrl+C to exit (should bubble)
+        // 2回目の Ctrl+C は上位に伝わり、画面を終了する。
         writeKey(stdin, '\x03'); // Ctrl+C
 
         await waitFor(() => {
@@ -570,13 +584,16 @@ Implement a comprehensive authentication system with multiple providers.
         });
 
         // Navigate to feedback option
-        writeKey(stdin, '\x1b[B'); // Down arrow
-        writeKey(stdin, '\x1b[B'); // Down arrow
+        // フィードバックを入力する選択肢に移動する。
+        writeKey(stdin, '\x1b[B'); // Down arrow （下矢印キー）
+        writeKey(stdin, '\x1b[B'); // Down arrow （下矢印キー）
 
         // Press Enter without typing anything
+        // 文字を入力せずに Enter を押す。
         writeKey(stdin, '\r');
 
         // Wait a bit to ensure no callback was triggered
+        // 少し待ち、コールバックが呼ばれていないことを確かめる。
         await act(async () => {
           vi.advanceTimersByTime(50);
         });
@@ -599,18 +616,22 @@ Implement a comprehensive authentication system with multiple providers.
         });
 
         // Navigate to feedback option and start typing
-        writeKey(stdin, '\x1b[B'); // Down arrow
-        writeKey(stdin, '\x1b[B'); // Down arrow
+        // フィードバックの選択肢に移動して入力を始める。
+        writeKey(stdin, '\x1b[B'); // Down arrow （下矢印キー）
+        writeKey(stdin, '\x1b[B'); // Down arrow （下矢印キー）
 
         // Type some feedback
+        // フィードバックを入力する。
         for (const char of 'test') {
           writeKey(stdin, char);
         }
 
         // Now use up arrow to navigate back to a different option
-        writeKey(stdin, '\x1b[A'); // Up arrow
+        // 上キーで別の選択肢に戻る。
+        writeKey(stdin, '\x1b[A'); // Up arrow （上矢印キー）
 
         // Press Enter to select the second option (start goal)
+        // Enter を押し、目標の実行を開始する2番目の選択肢を選ぶ。
         writeKey(stdin, '\r');
 
         await waitFor(() => {
@@ -633,6 +654,7 @@ Implement a comprehensive authentication system with multiple providers.
         });
 
         // Press Ctrl+X
+        // Ctrl+X を押す。
         await act(async () => {
           writeKey(stdin, '\x18'); // Ctrl+X
         });

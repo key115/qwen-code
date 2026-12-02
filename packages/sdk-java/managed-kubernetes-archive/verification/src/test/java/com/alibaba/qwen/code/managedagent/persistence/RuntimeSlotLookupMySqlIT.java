@@ -24,6 +24,11 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * Session reads its Runtime slots and bindings several times a minute. Those
  * reads must stay bounded by an index as the tenant's slots grow, and the
  * fence's locking variant must lock only the Session it reads.
+ *
+ * 通常のセッションの書き込みでは毎回 CSI マーカーを調べるため、各常駐セッションは
+ * 自身のランタイムスロットとバインディングを 1 分に数回読み取る。テナントの
+ * スロットが増えてもインデックスで読み取り範囲を限定でき、保護処理で
+ * ロック付き読み取りを行う場合も、対象のセッションだけをロックしなければならない。
  */
 class RuntimeSlotLookupMySqlIT {
     private static final String TENANT = "tenant";
@@ -76,12 +81,15 @@ class RuntimeSlotLookupMySqlIT {
                 assertThat(JdbcCsiFilesRetirementGuard.lockManagedSession(fence, TENANT, "session-a")).isNull();
 
                 // Another Session's slot stays writable while the fence is held.
+                // 保護用ロックを保持している間も、別のセッションのスロットには書き込める。
                 try (var update = other.prepareStatement(
                         "UPDATE ma_runtime_slot SET last_generation = last_generation + 1 WHERE request_key = ?")) {
                     update.setString(1, slotKey("session-b"));
                     assertThat(update.executeUpdate()).isEqualTo(1);
                 }
                 // A second slot for the fenced Session still waits for the fence.
+                // 保護対象のセッションに二つ目のスロットを
+                // 作る処理では、引き続き保護用ロックの解放を待つ。
                 assertThatThrownBy(() -> insertSlot(other, "session-a", "second"))
                         .isInstanceOfSatisfying(SQLException.class,
                                 error -> assertThat(error.getErrorCode()).isEqualTo(1205));
@@ -135,6 +143,8 @@ class RuntimeSlotLookupMySqlIT {
         assertThat(plan.tableScan()).as(plan.text()).isFalse();
         // MariaDB reports an index merge's keys inside the merge, which
         // Plan.usesIndex does not collect; the plan text names them on both.
+        // MariaDB はインデックスマージに使うキーをマージの内部に示すため、Plan.usesIndex では
+        // 収集できない。実行計画のテキストには両方のデータベースでキー名が出る。
         assertThat(plan.text()).contains(index);
         assertThat(plan.rowCounts()).as(plan.text()).isNotEmpty();
         for (double count : plan.rowCounts()) {
@@ -154,7 +164,7 @@ class RuntimeSlotLookupMySqlIT {
         }
     }
 
-    /** Records each prepared statement's SQL and positional arguments, then delegates. */
+    /** Records each prepared statement's SQL and positional arguments, then delegates. （プリペアドステートメントごとに SQL と位置引数を記録してから、実際の処理に委譲する。） */
     private static Connection capturing(Connection target, List<Statement> statements) {
         return (Connection) Proxy.newProxyInstance(RuntimeSlotLookupMySqlIT.class.getClassLoader(),
                 new Class<?>[] {Connection.class}, (proxy, method, arguments) -> {

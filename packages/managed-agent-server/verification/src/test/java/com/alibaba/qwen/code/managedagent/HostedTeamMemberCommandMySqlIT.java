@@ -81,6 +81,16 @@ import static org.awaitility.Awaitility.await;
  * alice's in-progress auto-claim and bob's plain create. A third member
  * commits a command and parks, her Harness dies, the new worker wakes
  * her wait, and the relay's answer after that lands her report anyway.
+ *
+ * H4e-b3。メンバーのボード操作を端から端まで検証する。MySQL 上の Spring サーバーが自身の
+ * HarnessConnector で同梱 Hosted Harness を動かし、リレーのコマンド処理の先には組み込み Runtime
+ * Broker を置く。モデルだけはスクリプトで動かす。リーダーがチームと名前付きメンバー二人を作成
+ * する。各メンバーのモデル応答はボードツールをコマンドとして含み、メンバーがリレー経由でボードに
+ * 書き込み、読み戻す。メンバー側の planned、リーダー側の H4e-b3 の受領記録、メンバー側の
+ * accepted と consumed を経て、リーダーの読み取りにも双方の書き込みが見える。alice
+ * の進行中タスクの自動取得、bob の通常の作成の順に行う。三人目はコマンドをコミットして保留した
+ * 後に Harness が停止するが、新しいワーカーが待機を再開し、リレーの応答でそのメンバーの報告が
+ * 届く。
  */
 class HostedTeamMemberCommandMySqlIT {
     private static final String TOKEN = "h4eb3-fixture";
@@ -99,6 +109,9 @@ class HostedTeamMemberCommandMySqlIT {
     // wake turn's request names only the report that woke it — the tags
     // never accumulate across turns, so the record of "every report has
     // arrived" is a cross-request accumulation, not a per-request parse.
+    // スクリプトで動くリーダーが複数のウェイクターンを通して観測したメンバーの報告。
+    // 各要求が示すのはその起動の原因となった報告だけで、ターン間でタグは蓄積しない。「全報告が届いた」
+    // という記録は要求ごとの解析ではなく、複数の要求をまたいで集約する。
     private final Set<String> seenReports = new CopyOnWriteArraySet<>();
     private final AtomicBoolean bobLaunched = new AtomicBoolean();
     private final AtomicBoolean boardReadFired = new AtomicBoolean();
@@ -149,6 +162,11 @@ class HostedTeamMemberCommandMySqlIT {
      * lead's own board read shows both. The members' outbox entries all
      * settle consumed on their journals, and the lead never sees a
      * session_command it did not receipt.
+     *
+     * alice と bob がメンバーコマンドでボードに書き込み、読み戻す。alice のタスクは pending
+     * で作成され、自身が取得すると所有者 alice の in-progress になる。bob の二番目のタスクは
+     * pending のままで、リーダーの読み取りには両方が現れる。メンバーの送信箱はそれぞれのジャーナル
+     * で consumed まで確定し、リーダーが受領していない session_command を見ることはない。
      */
     @Test
     // Kept below the ~295 s its waits add up to: every Hosted*IT class
@@ -158,6 +176,11 @@ class HostedTeamMemberCommandMySqlIT {
     // wait goes through waiting(), which fails on the @Timeout's
     // interrupt, and the raw waits left (Process.waitFor, the relay
     // hold's latch, HttpClient.send) throw on that interrupt too.
+    // 待機時間の合計は約 295 秒だが、ケースの上限はそれより短くする。すべての Hosted*IT が一つの
+    // Failsafe フォークを使い、このクラスの上限の合計もフォーク全体の時間内に収めるためである
+    // （scripts/tests/hosted-process-ci.test.js）。打ち切られても待機中だった条件を報告できる。
+    // Awaitility の待機はすべて waiting() を通り、@Timeout の割り込みで失敗する。
+    // 残る Process.waitFor、リレー保留のラッチ、HttpClient.send も割り込み時は例外を投げる。
     @Timeout(240)
     void membersReadAndWriteTheBoardTheirLeadReads() throws Exception {
         boot();
@@ -191,6 +214,8 @@ class HostedTeamMemberCommandMySqlIT {
 
         // Every member's command did the full pass: handover → execute →
         // answered → consumed, never left pending.
+        // 各メンバーのコマンドは引き渡し、実行、answered、consumed の全段階を通過し、保留中には残ら
+        // ない。
         int stalled = jdbc.queryForObject(
                 "SELECT COUNT(*) FROM ma_session_record"
                         + " WHERE tenant_id = ? AND domain = 'session_command'"
@@ -211,10 +236,18 @@ class HostedTeamMemberCommandMySqlIT {
      * nothing), and it is released only after a new writer generation
      * holds her Session, so the reply folds into the wait the dead
      * generation parked.
+     *
+     * carol がコマンドをコミットして保留し、planned の間に Harness を停止する。新しいワーカーが
+     * Session を引き継いで待機を再開し、リレーがコマンドを引き渡して実行した後に報告も届く。
+     * 応答を得るために停止したプロセスへは問い合わせない。最初からリレーを保留して必ず待機中に停止
+     * させる。保留しなければリーダーの Turn が確定する前に carol が完了し、再起動が何も中断しない。
+     * 新しい書き込み世代が Session を保持してから解放し、停止した世代が保留した待機に応答を反映
+     * する。
      */
     @Test
     // Kept below the ~465 s its waits add up to, for the fork budget
     // described on the board case.
+    // ボードのケースで示したフォークの時間配分に従い、各待機の合計約 465 秒より短い上限を設定する。
     @Timeout(180)
     void memberHarnessRestartDuringCommandWait() throws Exception {
         boot();
@@ -226,6 +259,9 @@ class HostedTeamMemberCommandMySqlIT {
             // input re-drives as a fresh one), and a FAILED row would
             // break the acceptance below. carol's command cannot move
             // while the relay is held, so it is still planned.
+            // リーダー自身の Turn は強制終了前に確定する必要がある。モデルのラウンド中に Harness
+            // が停止すると元の Turn は失われ、入力は新しい Turn として再試行される。FAILED 行は後続の
+            // 受け入れ条件を満たさない。リレーを保留している間、carol のコマンドは planned のままである。
             waiting().atMost(Duration.ofSeconds(60))
                     .pollInterval(Duration.ofMillis(200)).untilAsserted(() -> {
                         assertNoModelFailure();
@@ -251,6 +287,10 @@ class HostedTeamMemberCommandMySqlIT {
             // that wins the load race instead gets the takeover's load
             // refused (409 hosted_session_already_attached) and deferred a
             // full backoff step — a separate race this case does not pin.
+            // リレーを進めるのは、引き継ぎ側が carol の Session を保持した後に限る。リレーの保留中に古い
+            // 世代を排除できるのはコーディネーターの引き継ぎロードだけである。リレーの接続がロード競合に
+            // 勝つと、引き継ぎロードは 409 hosted_session_already_attached となり、バックオフ一回分延期さ
+            // れる。この別の競合はここでは検査しない。
             waiting().atMost(Duration.ofSeconds(100))
                     .pollInterval(Duration.ofMillis(500)).untilAsserted(() ->
                             assertThat(writerGeneration(carol))
@@ -265,6 +305,8 @@ class HostedTeamMemberCommandMySqlIT {
                         // Her report after the dead generation is durable on
                         // the lead's journal: the result was accepted, never
                         // asked of the dead process.
+                        // 旧世代の停止後の carol の報告が、リーダーのジャーナルに永続化されている。
+                        // 結果は受け入れ済みで、停止したプロセスへの問い合わせはない。
                         assertThat(childResultAccepted(lead)).isTrue();
                         List<JsonNode> commands = commandsOf(lead, "carol");
                         assertThat(commands).hasSize(1);
@@ -281,6 +323,9 @@ class HostedTeamMemberCommandMySqlIT {
      * Holds the session message relay: its scheduler runs one thread, so a
      * task parked on it keeps every scan, and with it every command
      * handover, from running until the latch is released.
+     *
+     * Session メッセージリレーを保留する。スケジューラーは単一スレッドなので、その上のタスクを待機
+     * させるとラッチ解放まですべてのスキャンとコマンドの引き渡しが止まる。
      */
     private CountDownLatch holdMessageRelay() throws InterruptedException {
         return SchedulerHold.hold(spring.getBean(
@@ -288,7 +333,7 @@ class HostedTeamMemberCommandMySqlIT {
                 Duration.ofSeconds(30));
     }
 
-    /** The writer generation of a Session's journal head. */
+    /** The writer generation of a Session's journal head. （Session のジャーナルヘッドを保持する書き込み側の世代。） */
     private long writerGeneration(String session) {
         Long generation = jdbc.queryForObject(
                 "SELECT writer_generation FROM ma_session_head"
@@ -298,6 +343,7 @@ class HostedTeamMemberCommandMySqlIT {
     }
 
     // ------------------------------------------------------------ scenario plumbing
+    // シナリオの準備
 
     private String createLead(String marker) throws Exception {
         TransactionTemplate transaction = new TransactionTemplate(
@@ -308,6 +354,9 @@ class HostedTeamMemberCommandMySqlIT {
             // the internal team-lead profile ships with its own line
             // (#13674's public Shell gate admits only externally created
             // Shell Session lanes).
+            // 信頼済みの内部 TeamLead 経路。内部のチームリーダープロファイルは専用の経路を持ち、公開
+            // Shell のゲートを使用しない。#13674 の公開ゲートが受け入れるのは外部で作成した Shell Session
+            // の経路に限る。
             var created = store.insertInternalTeamLeadSessionCommand(tenant,
                     "actor", "create-" + marker, DIGEST, null,
                     new WorkspaceSelection("workspace-0", "child"));
@@ -331,6 +380,9 @@ class HostedTeamMemberCommandMySqlIT {
         // broker's workspace execution, unavailable under this suite's
         // macOS opt-out (durable-local-process=false); Linux CI answers
         // 202 and runs the operation through.
+        // Workspace Session のクローズは Runtime Broker の Workspace 実行を必要とする。macOS 向けに
+        // durable-local-process=false としたこのスイートでは利用できず、Linux CI では 202 を返して操作が
+        // 完了まで進む。
         JsonNode closed = null;
         try {
             closed = request("POST", "/v1/agents/sessions/" + lead
@@ -362,6 +414,9 @@ class HostedTeamMemberCommandMySqlIT {
                     // terminal shape that path can take anywhere this
                     // fixture's runtime broker keeps workspace execution
                     // off, macOS and CI alike.
+                    // close_debt はメンバーの結果は配送済みで、Workspace のクローズだけが残っていることを
+                    // 示す。フィクスチャーの Runtime Broker で Workspace 実行が無効なら、この経路が取れる終端
+                    // の形は macOS、CI のどちらでもこれだけである。
                     assertThat(jdbc.queryForList(
                             "SELECT operation_id AS child_run_id, state FROM"
                                     + " ma_operation WHERE operation_kind IN ('CHILD_SESSION_START', 'CHILD_SESSION_CLOSE') AND"
@@ -377,6 +432,7 @@ class HostedTeamMemberCommandMySqlIT {
     }
 
     // ------------------------------------------------------------ the model
+    // モデル
 
     private void modelReply(HttpExchange exchange) throws IOException {
         try {
@@ -402,6 +458,8 @@ class HostedTeamMemberCommandMySqlIT {
             try {
                 // Never synthesize a tool call on the way out: a fixture
                 // failure ends the Turn quietly while the latch reports it.
+                // 終了時にツール呼び出しを合成してはいけない。フィクスチャーが失敗したら Turn は静かに終わら
+                // せ、ラッチで失敗を報告する。
                 reply(exchange, List.of());
             } catch (Exception ignored) {
             }
@@ -419,6 +477,12 @@ class HostedTeamMemberCommandMySqlIT {
      * but unrendered, so every member wake must find the lead idle for
      * its tag to reach a model request (and the lead-list that reads the
      * board after both).
+     *
+     * リーダーはチームを作成し、各メンバーを規則に従って起動し、すべての報告がそろったらボードを読
+     * んで終了する。チーム作成と同じバッチでのメンバー起動は拒否される。bob は alice の報告が届いた
+     * 後に起動する。処理中の Turn と同時にウェイクが来ると、その followUp に入り、タグは付くが
+     * レンダリングされないまま確定するためである。タグをモデル要求に含め、両方の報告後にボードを読む
+     * には、各メンバーのウェイク時にリーダーがアイドルである必要がある。
      */
     private Step leadPlan(String kind, JsonNode body) {
         long rounds = countRoleTool(body);
@@ -465,7 +529,7 @@ class HostedTeamMemberCommandMySqlIT {
         return new Step(List.of(), null);
     }
 
-    /** The member names whose reports have reached the lead in this body. */
+    /** The member names whose reports have reached the lead in this body. （この本体でリーダーに報告が届いたメンバーの名前。） */
     private static Set<String> reportedIn(JsonNode body) {
         Set<String> names = new LinkedHashSet<>();
         for (JsonNode message : body.path("messages")) {
@@ -481,6 +545,10 @@ class HostedTeamMemberCommandMySqlIT {
      * A member's Turn plan: first its board calls, then its report text.
      * Alice claims the task her own create minted — her create's reply is
      * read for its number, so bob's write in flight never re-homes it.
+     *
+     * メンバーの Turn はボード操作に続いて報告テキストを返す。alice は自分の作成結果からタスク番号を
+     * 読み取り、そのタスクを取得する。これで bob の書き込みが同時進行しても、担当タスクが入れ替わら
+     * ない。
      */
     private Step memberPlan(String name, JsonNode body) {
         long results = countRoleTool(body);
@@ -524,7 +592,9 @@ class HostedTeamMemberCommandMySqlIT {
     private record Step(List<Map<String, Object>> calls, String text) {
     }
 
-    /** A tool answer as plain text, whatever JSON escaping carried it. */
+    /** A tool answer as plain text, whatever JSON escaping carried it.
+     * JSON でのエスケープ形式にかかわらず、ツールの応答をプレーンテキストとして取得する。
+     */
     private static String plain(String text) {
         String out = text;
         for (int pass = 0; pass < 4; pass++) {
@@ -534,7 +604,9 @@ class HostedTeamMemberCommandMySqlIT {
         return out;
     }
 
-    /** The number a member's own task_create opened, from its reply. */
+    /** The number a member's own task_create opened, from its reply.
+     * メンバー自身の task_create が開いたタスクの番号を、その応答から取得する。
+     */
     private String createdNumber(JsonNode body) {
         for (JsonNode message : body.path("messages")) {
             if (!"tool".equals(message.path("role").asText())) {
@@ -550,7 +622,7 @@ class HostedTeamMemberCommandMySqlIT {
         throw new AssertionError("member task_create reply lacks its number");
     }
 
-    /** A member's final text after its calls: her result to the leader. */
+    /** A member's final text after its calls: her result to the leader. （メンバーが一連の呼び出しの後に返す最終テキスト。リーダー宛ての結果である。） */
     private static String reportFor(String name) {
         return name.toUpperCase() + "_REPORT all clean";
     }
@@ -617,6 +689,7 @@ class HostedTeamMemberCommandMySqlIT {
     }
 
     // ------------------------------------------------------------- queries
+    // 照会処理
 
     private static String firstUserText(JsonNode body) {
         for (JsonNode message : body.path("messages")) {
@@ -643,7 +716,9 @@ class HostedTeamMemberCommandMySqlIT {
         return names;
     }
 
-    /** Every command chain a member committed, newest revision each. */
+    /** Every command chain a member committed, newest revision each.
+     * メンバーがコミットしたすべてのコマンド系列について、それぞれの最新リビジョンを返す。
+     */
     private List<JsonNode> commandsOf(String lead, String member) {
         List<String> children = jdbc.queryForList(
                 "SELECT session_id FROM ma_session"
@@ -730,6 +805,9 @@ class HostedTeamMemberCommandMySqlIT {
     /**
      * The session's in-flight Turns: every terminal write (SETTLED,
      * FAILED, CANCELLED) sets completed_at.
+     *
+     * セッションの進行中のターン。終端状態（SETTLED、FAILED、CANCELLED）を書き込むと必ず
+     * completed_at が設定される。
      */
     private List<Map<String, Object>> openTurns(String session) {
         return jdbc.queryForList(
@@ -739,7 +817,7 @@ class HostedTeamMemberCommandMySqlIT {
                 tenant, session);
     }
 
-    /** The restart fixture's single member: the lead's only child. */
+    /** The restart fixture's single member: the lead's only child. （再起動テストに登場する唯一のメンバー。リーダーの子はこのメンバーだけである。） */
     private String onlyChildOf(String lead) {
         List<String> children = jdbc.queryForList(
                 "SELECT session_id FROM ma_session"
@@ -752,7 +830,7 @@ class HostedTeamMemberCommandMySqlIT {
         return children.get(0);
     }
 
-    /** Whether the lead's journal accepted a member result durably. */
+    /** Whether the lead's journal accepted a member result durably. （リーダーのジャーナルがメンバーの結果を永続的に受理したかどうか。） */
     private boolean childResultAccepted(String lead) {
         Integer accepted = jdbc.queryForObject(
                 "SELECT COUNT(*) FROM ma_session_journal_tx"
@@ -762,7 +840,9 @@ class HostedTeamMemberCommandMySqlIT {
         return accepted != null && accepted > 0;
     }
 
-    /** Whether the Session parks a Turn on an `await_command` checkpoint. */
+    /** Whether the Session parks a Turn on an `await_command` checkpoint.
+     * セッションが await_command チェックポイントでターンを保留するかどうか。
+     */
     private boolean parkedOnCommand(String session) {
         Integer parked = jdbc.queryForObject(
                 "SELECT COUNT(*) FROM ma_resource"
@@ -775,6 +855,7 @@ class HostedTeamMemberCommandMySqlIT {
     }
 
     // ------------------------------------------------------------- the stack
+    // テストを構成するサービス
 
     private void boot() throws Exception {
         Path cli = Path.of(System.getProperty("qwen.cli.entry",
@@ -795,6 +876,8 @@ class HostedTeamMemberCommandMySqlIT {
         Files.createDirectory(workspace.resolve("child"));
         // The Runtime Broker resolves its workspace cwd eagerly; the decoy
         // directory must exist before the Spring context asks for it.
+        // Runtime Broker は起動時にワークスペースの作業ディレクトリを解決する。Spring コンテキストが参照
+        // する前に、おとりのディレクトリを作成しておく。
         Files.createDirectory(temporary.resolve("harness-decoy"));
         port = reservePort();
         harnessPort = reservePort();
@@ -837,6 +920,8 @@ class HostedTeamMemberCommandMySqlIT {
                 // A dead writer's lease lapses within the member command's
                 // own 2-minute bound with room to spare, so the restart
                 // case's takeover resumes a wait that is still open.
+                // 停止した書き込み元のリースは、メンバーのコマンド自体に定めた 2 分の期限より十分に早く
+                // 切れる。このため、再起動後に引き継ぐ時点でも元の待機は続いている。
                 "--qwen.managed-agent.session-store.writer-lease-duration=15s",
                 "--qwen.managed-agent.harness.enabled=true",
                 "--qwen.managed-agent.harness.workspace-files-enabled=true",
@@ -935,6 +1020,8 @@ class HostedTeamMemberCommandMySqlIT {
             try {
                 // --require-auth gates every route too — the loopback
                 // /health probe needs the same bearer as the routes.
+                // --require-auth は全ルートに適用される。ループバックの /health プローブにも他のルートと
+                // 同じ Bearer 認証情報が必要になる。
                 HttpResponse<String> ready = http.send(
                         HttpRequest.newBuilder(URI.create("http://127.0.0.1:"
                                 + harnessPort + "/health"))

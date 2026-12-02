@@ -122,6 +122,8 @@ describe('peerRoster', () => {
 
     // A fresh array of fresh objects with identical content — identity
     // comparison would report a change here and start a dispatch loop.
+    // 内容が同じ新しいオブジェクトから、新しい配列を作ります。
+    // 参照の同一性で比較すると変化があると判定し、ディスパッチを繰り返します。
     vi.advanceTimersByTime(PEER_ROSTER_THROTTLE_MS + 1);
     mocks.listAllPeers.mockResolvedValue([peer('reviewer', '/tmp/socks/1.sock')]);
     await refreshPeerRoster();
@@ -134,6 +136,8 @@ describe('peerRoster', () => {
     // The key ignores `status`, so an early return before the assignment would
     // pin every row to the first enumeration's record and a peer going
     // busy → idle would never update for the life of the process.
+    // キーは `status` を含まないため、代入より前に返ると、各行が最初の列挙で得たレコードに固定されます。
+    // ピアが busy から idle に戻っても、プロセスの終了まで更新されません。
     await refreshPeerRoster();
     expect(cachedPeerRoster()[0].session.status).toBe('idle');
 

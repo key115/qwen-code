@@ -21,12 +21,18 @@ describe('jsonc editor', () => {
 
   beforeEach(() => {
     // Create a temporary directory for test files
+    //
+    // 日本語
+    // テストファイル用の一時ディレクトリを作る。
     tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'preserve-format-test-'));
     testFilePath = path.join(tempDir, 'settings.json');
   });
 
   afterEach(() => {
     // Clean up temporary directory
+    //
+    // 日本語
+    // 一時ディレクトリを片付ける。
     if (fs.existsSync(tempDir)) {
       fs.rmSync(tempDir, { recursive: true, force: true });
     }
@@ -140,11 +146,17 @@ describe('jsonc editor', () => {
       const updatedContent = fs.readFileSync(testFilePath, 'utf-8');
 
       // Verify comments preserved
+      //
+      // 日本語
+      // コメントが残っていることを確認する。
       expect(updatedContent).toContain('// Settings');
       expect(updatedContent).toContain('// Active server');
       expect(updatedContent).toContain('// API key');
 
       // Verify updates applied
+      //
+      // 日本語
+      // 更新が適用されたことを確認する。
       expect(updatedContent).toContain('"model": "gemini-2.5-flash"');
       expect(updatedContent).toContain('"newSection"');
       expect(updatedContent).toContain('"API_KEY": "new-test-key"');
@@ -420,6 +432,9 @@ describe('migration write-back via updateSettingsFilePreservingFormat', () => {
     fs.writeFileSync(testFilePath, original, 'utf-8');
 
     // Runtime update: only changes model, keeps ui
+    //
+    // 日本語
+    // 実行時更新では model だけを変え、ui は保持する。
     const updates = {
       model: 'gemini-2.5-flash',
       ui: {
@@ -432,9 +447,15 @@ describe('migration write-back via updateSettingsFilePreservingFormat', () => {
     const result = fs.readFileSync(testFilePath, 'utf-8');
 
     // Comments on preserved keys survive
+    //
+    // 日本語
+    // 保持したキーのコメントも残る。
     expect(result).toContain('// My model choice');
     expect(result).toContain('// Theme preference');
     // Updated value applied
+    //
+    // 日本語
+    // 更新した値が適用される。
     expect(result).toContain('"model": "gemini-2.5-flash"');
   });
 
@@ -456,8 +477,14 @@ describe('migration write-back via updateSettingsFilePreservingFormat', () => {
     const result = fs.readFileSync(testFilePath, 'utf-8');
 
     // Original comment preserved
+    //
+    // 日本語
+    // 元のコメントが残る。
     expect(result).toContain('// API configuration');
     // New key added
+    //
+    // 日本語
+    // 新しいキーが追加される。
     expect(result).toContain('$version');
   });
 
@@ -483,8 +510,14 @@ describe('migration write-back via updateSettingsFilePreservingFormat', () => {
     const result = fs.readFileSync(testFilePath, 'utf-8');
 
     // Inline comment preserved
+    //
+    // 日本語
+    // インラインコメントが残る。
     expect(result).toContain('// inline comment');
     // Values updated
+    //
+    // 日本語
+    // 値が更新される。
     expect(result).toContain('"model": "gemini-2.5-flash"');
     expect(result).toContain('"theme": "light",');
     expect(result.trimEnd().endsWith(',\n}')).toBe(true);
@@ -492,6 +525,9 @@ describe('migration write-back via updateSettingsFilePreservingFormat', () => {
 
   it('should remove nested zombie keys in sync mode', () => {
     // Simulate a V2 settings file with deprecated disable* keys inside nested objects
+    //
+    // 日本語
+    // 入れ子のオブジェクトに非推奨の disable* キーがある V2 の設定ファイルを再現する。
     const v2Settings = `{
   "general": {
     // Auto-update setting
@@ -507,6 +543,9 @@ describe('migration write-back via updateSettingsFilePreservingFormat', () => {
     fs.writeFileSync(testFilePath, v2Settings, 'utf-8');
 
     // Migrated V3 settings: disable* keys removed, enable* keys added
+    //
+    // 日本語
+    // 移行した V3 の設定では、disable* キーを削除し、enable* キーを追加する。
     const migratedSettings = {
       general: {
         enableAutoUpdate: false,
@@ -527,12 +566,21 @@ describe('migration write-back via updateSettingsFilePreservingFormat', () => {
     const content = fs.readFileSync(testFilePath, 'utf-8');
 
     // Deprecated nested keys must be removed
+    //
+    // 日本語
+    // 非推奨の入れ子のキーは削除される必要がある。
     expect(content).not.toContain('disableAutoUpdate');
     expect(content).not.toContain('disableUpdateNag');
     // New keys must be present
+    //
+    // 日本語
+    // 新しいキーが存在する必要がある。
     expect(content).toContain('enableAutoUpdate');
     expect(content).toContain('$version');
     // Unrelated keys preserved
+    //
+    // 日本語
+    // 無関係なキーは保持される。
     expect(content).toContain('"theme": "dark"');
   });
 
@@ -560,9 +608,15 @@ describe('migration write-back via updateSettingsFilePreservingFormat', () => {
     const content = fs.readFileSync(testFilePath, 'utf-8');
 
     // Top-level zombie removed
+    //
+    // 日本語
+    // トップレベルに残っていた不要なキーが削除される。
     expect(content).not.toContain('theme');
     expect(content).not.toContain('deprecatedKey');
     // Migrated keys present
+    //
+    // 日本語
+    // 移行後のキーが存在する。
     expect(content).toContain('"model": "gemini-2.5-flash"');
     expect(content).toContain('$version');
   });
@@ -570,6 +624,10 @@ describe('migration write-back via updateSettingsFilePreservingFormat', () => {
   it('should preserve unrelated keys in nested objects during sync', () => {
     // The migrated object represents the full desired state — migrations
     // preserve unrelated keys, so they appear in the migrated output.
+    //
+    // 日本語
+    // 移行後のオブジェクトは、設定全体のあるべき状態を表す。
+    // 移行は無関係なキーを保持するので、移行の出力にも含まれる。
     const original = `{
   "general": {
     "disableAutoUpdate": true,
@@ -581,6 +639,10 @@ describe('migration write-back via updateSettingsFilePreservingFormat', () => {
 
     // After migration: disableAutoUpdate removed, enableAutoUpdate added,
     // someOtherSetting preserved (migrations carry forward unrelated keys)
+    //
+    // 日本語
+    // 移行後は disableAutoUpdate が削除され、enableAutoUpdate が追加される。
+    // 無関係なキーは引き継がれるため、someOtherSetting は残る。
     const migratedSettings = {
       general: {
         enableAutoUpdate: false,
@@ -598,10 +660,19 @@ describe('migration write-back via updateSettingsFilePreservingFormat', () => {
     const content = fs.readFileSync(testFilePath, 'utf-8');
 
     // Deprecated key removed
+    //
+    // 日本語
+    // 非推奨のキーは削除される。
     expect(content).not.toContain('disableAutoUpdate');
     // New key added
+    //
+    // 日本語
+    // 新しいキーが追加される。
     expect(content).toContain('enableAutoUpdate');
     // Unrelated key in same nested object preserved
+    //
+    // 日本語
+    // 同じ入れ子オブジェクトの無関係なキーは保持される。
     expect(content).toContain('someOtherSetting');
     expect(content).toContain('keep-me');
   });
@@ -609,6 +680,10 @@ describe('migration write-back via updateSettingsFilePreservingFormat', () => {
   it('should remove all keys when sync=true with empty updates object', () => {
     // Documents the behavior: sync mode with empty updates wipes all keys.
     // This is intentional for migrations that restructure the entire file.
+    //
+    // 日本語
+    // 同期モードで更新が空なら、すべてのキーを削除する動作を記録する。
+    // ファイル全体の構造を変える移行のための意図した動作。
     const original = `{
   "a": 1,
   "b": { "c": 2 }

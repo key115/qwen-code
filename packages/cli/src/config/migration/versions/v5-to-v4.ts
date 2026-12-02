@@ -12,6 +12,11 @@ import type { SettingsMigration } from '../types.js';
  * Mirrors the forward V4 -> V5 mapping. Used only to detect (and warn about)
  * an explicit V5 `protocol` that V4 cannot represent, so the downgrade is not
  * silently lossy.
+ *
+ * 日本語
+ * V4 が組み込みの modelProviders キーごとに暗黙に選ぶプロトコル。
+ * V4 -> V5 の正方向の対応と同じ。V4 では表現できない明示的な V5 の `protocol` を
+ * 検出して警告するためだけに用い、ダウングレードで情報が黙って失われないようにする。
  */
 const PROVIDER_KEY_TO_PROTOCOL: Record<string, string> = {
   openai: 'openai',
@@ -26,6 +31,11 @@ const PROVIDER_KEY_TO_PROTOCOL: Record<string, string> = {
  * In V4 every `modelProviders` value is a `ModelConfig[]` (array), so a
  * non-array object is unambiguously the V5 `{ protocol, models }` wrapper
  * (or a malformed remnant of it).
+ *
+ * 日本語
+ * V5 の `ProviderConfig` は、`modelProviders` 内にある配列以外のオブジェクト。
+ * V4 の `modelProviders` の値はすべて `ModelConfig[]` 配列なので、配列以外のオブジェクトは
+ * V5 の `{ protocol, models }` のラッパーか、その不正な残骸だと判別できる。
  */
 function isWrappedProviderConfig(
   value: unknown,
@@ -45,6 +55,14 @@ function isWrappedProviderConfig(
  * This migration unwraps each `{ protocol, models }` back to its `models`
  * array and resets `$version` to 4. The `protocol` field is dropped because
  * V4 re-derives the protocol from the provider key.
+ *
+ * 日本語
+ * V5 から V4 への移行で、ProviderConfig オブジェクトを modelProviders の配列に戻す。
+ * #5089 で提供した後に取り消した V4 から V5 への移行の逆。V5 は `modelProviders` の配列を
+ * `{ protocol, models }` で包んでいた。元の V4 のコードは直接配列を使うため、
+ * `$version: 5` の設定が残ると読み込み時に "models is not iterable" が発生する。
+ * 各 `{ protocol, models }` を `models` 配列に戻し、`$version` を 4 にする。
+ * V4 はプロバイダーのキーからプロトコルを決めるため、`protocol` は除去する。
  */
 export class V5ToV4Migration implements SettingsMigration {
   readonly fromVersion = 5;
@@ -60,6 +78,10 @@ export class V5ToV4Migration implements SettingsMigration {
     }
     // Only inspect the shape for untagged settings; never touch settings that
     // explicitly declare a different version.
+    //
+    // 日本語
+    // バージョンが未指定の場合だけ値の形を調べる。
+    // 別のバージョンを明示した設定には触れない。
     if (s['$version'] !== undefined) {
       return false;
     }
@@ -88,10 +110,10 @@ export class V5ToV4Migration implements SettingsMigration {
       const providers = modelProviders as Record<string, unknown>;
       for (const [key, value] of Object.entries(providers)) {
         if (Array.isArray(value)) {
-          continue; // already a V4 array
+          continue; // already a V4 array（すでに V4 の配列になっている。）
         }
         if (!isWrappedProviderConfig(value)) {
-          continue; // primitive/unknown — leave untouched
+          continue; // primitive/unknown — leave untouched（プリミティブ値または未知の形式なので、そのまま残す。）
         }
 
         const derivedProtocol = Object.hasOwn(PROVIDER_KEY_TO_PROTOCOL, key)

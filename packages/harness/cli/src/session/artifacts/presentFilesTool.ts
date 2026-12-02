@@ -110,6 +110,9 @@ class PresentFilesInvocation extends BaseToolInvocation<
  * The presenter validates paths, updates the authoritative artifact snapshot,
  * and flushes that snapshot before this invocation returns its tool result.
  */
+// ルートセッションでファイルを提示するツール。
+// 提示処理ではパスを検証し、正式な成果物スナップショットを更新する。
+// この呼び出しがツール結果を返す前にスナップショットを反映する。
 export class PresentFilesTool extends BaseDeclarativeTool<
   PresentFilesParams,
   ToolResult

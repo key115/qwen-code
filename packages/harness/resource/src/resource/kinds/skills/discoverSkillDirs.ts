@@ -70,6 +70,7 @@ export async function discoverSkillDirsForPaths(
             }
           } catch {
             // Directory does not exist.
+            // ディレクトリは存在しない。
           }
           return null;
         }),

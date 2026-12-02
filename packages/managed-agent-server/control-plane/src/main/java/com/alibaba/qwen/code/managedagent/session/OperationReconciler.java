@@ -35,13 +35,23 @@ import java.util.concurrent.RejectedExecutionException;
  * lists due rows and hands each to the executor: evidence may block (an SSH
  * probe waits on its node), and it must never hold up another coordinator's
  * recovery tick. A row still being reconciled is not handed out again.
+ *
+ * #14122 の D7-2。コマンドの受理結果が不明な操作には1つの規則を適用する。
+ * 操作を recovery_blocked で保留し、誰にも処理権を渡さず再送しない。この照合処理だけが種別固有
+ * の AcceptanceEvidence により確定する。コミットの証拠があれば完了、もはや成立し得ない証拠があれ
+ * ば確認済みのコードで失敗、それ以外は次の RECHECK まで保留する。ライフサイクル操作の
+ * recovery_blocked は、ライフサイクルコーディネーターが再実行する公開の待機状態であり、
+ * この走査の対象外である。Session に属する種類は共通の Session 単位の走査で取得し、SSH
+ * Workspace 登録など Session 外の種類は自身の保留行を列挙する。共有の復旧スケジューラーでは期限
+ * に達した行だけを列挙して実行器へ渡す。SSH プローブがノードを待つ場合など、証拠の取得で別の
+ * コーディネーターの復旧周期を止めないためである。照合中の行は再配布しない。
  */
 @Component
 public class OperationReconciler {
     private static final Logger LOG = LoggerFactory.getLogger(
             OperationReconciler.class);
     private static final int SCAN_LIMIT = 50;
-    /** How often a parked operation reads its evidence again. */
+    /** How often a parked operation reads its evidence again. （保留中の操作が証拠を読み直す間隔。） */
     static final Duration RECHECK = Duration.ofMinutes(5);
 
     private final SessionLifecycleStore store;
@@ -106,12 +116,15 @@ public class OperationReconciler {
                     : source.read(parked).orElse(null);
             // Empty is a row that left the parked state since the scan; the
             // settle itself applies only to a row that is still parked.
+            // 空の結果は、走査後に行が保留状態を離れたことを意味する。確定処理は現在も保留中の行だけに適用
+            // する。
             if (verdict != null) {
                 settle(source, parked, verdict);
             }
         } catch (RuntimeException error) {
             // Unreadable evidence must not pin the row at the head of the
             // page: it waits a whole recheck like any unproven one.
+            // 証拠が読めない行をページの先頭に留めない。他の未確定の行と同じく再検査の間隔を1回分待つ。
             LOG.warn("Parked operation reconciliation failed tenant={}"
                             + " session={} operation={} kind={} failure={}",
                     parked.tenantId(), parked.sessionId(),
@@ -120,6 +133,7 @@ public class OperationReconciler {
                 settle(source, parked, AcceptanceVerdict.unknown());
             } catch (RuntimeException ignored) {
                 // The next scan retries the whole reconciliation.
+                // 次の走査で照合全体を再試行する。
             }
         }
     }

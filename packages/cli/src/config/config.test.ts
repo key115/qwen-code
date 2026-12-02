@@ -122,6 +122,11 @@ vi.mock('../commands/update.js', () => ({
 // The real handler resolves credentials and calls the Batch API, so leaving it
 // unmocked would turn the `batch` exit-list case into a live HTTPS request on
 // any machine with OPENAI_API_KEY + model + base URL set.
+//
+// 日本語
+// 実際のハンドラーは認証情報を解決して Batch API を呼ぶ。このままモックしないと、
+// OPENAI_API_KEY、モデル、ベース URL が設定済みのマシンで、
+// 終了対象の一覧に `batch` がある場合に実際の HTTPS リクエストが発生する。
 vi.mock('../commands/batch.js', () => ({
   batchCommand: {
     command: 'batch',
@@ -167,7 +172,7 @@ const createNativeLspServiceInstance = () => ({
 });
 
 vi.mock('./trustedFolders.js', () => ({
-  isWorkspaceTrusted: vi.fn(() => ({ isTrusted: true, source: 'file' })), // Default to trusted
+  isWorkspaceTrusted: vi.fn(() => ({ isTrusted: true, source: 'file' })), // Default to trusted（既定では信頼済みとして扱う。）
   getTrustFileDecisionBelowIdeRoot: vi.fn(() => undefined),
 }));
 
@@ -249,6 +254,14 @@ vi.mock('command-exists', () => ({
 // for real and the suite fails on any non-macOS host without a running daemon
 // (macOS is masked because the sandbox-exec branch returns before probing).
 // Report the runtime probe healthy; leave every other spawnSync call real.
+//
+// 日本語
+// #7734 では、サンドボックスの選択時に実際の `docker version` を
+// 子プロセスで実行するランタイム確認処理が追加された。このテストはイメージの優先順位を
+// 調べるためにサンドボックスを有効にしており、どのランタイムを選ぶかは調べない。
+// 確認処理をモックしないと実際に実行され、macOS 以外でデーモンが動いていなければ失敗する。
+// macOS では sandbox-exec の分岐が確認前に戻るため、この問題が表れない。
+// ランタイムの確認だけ正常と返し、ほかの spawnSync は実際に呼び出す。
 vi.mock('node:child_process', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:child_process')>();
   const spawnSync = vi.fn(
@@ -303,6 +316,10 @@ vi.mock('@qwen-code/qwen-code-core', async (importOriginal) => {
     SkillManager: SkillManagerMock,
     // Reset to `undefined` per test, which resolveOutputStyle treats as
     // "built-ins only"; the output-style tests below install a catalog.
+    //
+    // 日本語
+    // テストごとに `undefined` に戻す。resolveOutputStyle はこれを
+    // 組み込みだけと解釈する。下の出力スタイルのテストではカタログを設定する。
     loadOutputStyleCatalog: vi.fn(),
     IdeClient: {
       getInstance: vi.fn().mockResolvedValue({
@@ -316,6 +333,9 @@ vi.mock('@qwen-code/qwen-code-core', async (importOriginal) => {
       // Match the real signature: (cwd, includeDirs, fileService,
       // extensionContextFilePaths, folderTrust, importFormat,
       // contextRuleExcludes, options)
+      //
+      // 日本語
+      // 実際のシグネチャに合わせる。 (cwd, includeDirs, fileService,
       (cwd, _dirs, _fileService, extensionContextFilePaths) =>
         Promise.resolve({
           memoryContent: extensionContextFilePaths?.join(',') || '',
@@ -350,6 +370,10 @@ describe('isValidSessionId', () => {
 
   // These shapes are paste-into-shell payloads for the exit-time resume
   // echo, so the production gate must reject them.
+  //
+  // 日本語
+  // これらは、終了時に表示する再開コマンドをシェルに貼り付けると解釈される入力。
+  // 実際の処理では拒否する必要がある。
   it.each([
     ['newline', 'evil\nrm -rf ~'],
     ['escape sequence', 'evil\u001B]52;c;pwned\u0007session'],
@@ -783,6 +807,12 @@ describe('parseArguments', () => {
     // the synthetic structured_output terminal contract. The yargs check
     // must reject the combination at parse time so users get an actionable
     // error instead of silently watching the run never terminate.
+    //
+    // 日本語
+    // ACP では独立したターンループ runAcpAgent が動き、
+    // 合成ツール structured_output によるセッション終了の取り決めを適用しない。
+    // yargs の解析段階で組み合わせを拒否して、実行が終わらないままになる前に、
+    // 対処方法が分かるエラーをユーザーに出す。
     process.argv = [
       'node',
       'script.js',
@@ -809,6 +839,11 @@ describe('parseArguments', () => {
     // --experimental-acp is the deprecated alias; the same mutual-
     // exclusion logic must apply or users get the silent-no-terminate
     // behaviour the --acp check was added to prevent.
+    //
+    // 日本語
+    // --experimental-acp は非推奨の別名。同じ排他チェックを適用しなければ、
+    // --acp のチェックで防いだ問題と同様に、
+    // エラーの表示もないまま実行が終了しなくなる。
     process.argv = [
       'node',
       'script.js',
@@ -837,6 +872,13 @@ describe('parseArguments', () => {
     // leave the chat alive. The yargs check must reject this at parse
     // time so users get an actionable message instead of a silently
     // misbehaving run.
+    //
+    // 日本語
+    // 対話経路では、合成ツールによるセッション終了の取り決めが適用されない。
+    // `structured_output` は "accepted" と出すだけで、
+    // チャットは続く。yargs の解析時に拒否し、
+    // 何も知らせず意図しない動作を続ける前に、
+    // 対処方法が分かるメッセージをユーザーに出す。
     process.argv = [
       'node',
       'script.js',
@@ -870,6 +912,15 @@ describe('parseArguments', () => {
     // branch explicitly relies on this rejection holding. Pair with
     // --output-format stream-json because input/output formats must
     // match (a separate yargs check fires first otherwise).
+    //
+    // 日本語
+    // 最初の有効な structured_output 呼び出しでセッションを終了する取り決めは、
+    // 長時間の stream-json 入力プロトコルと両立しない。
+    // llm.tsx の stream-json 分岐で使う
+    // `process.exit(process.exitCode ?? 0)` も、この組み合わせが拒否されることを
+    // 前提にしている。入出力の形式は一致させる必要があるため、
+    // --output-format stream-json と組み合わせる。
+    // そうしないと、別の yargs チェックが先に発動する。
     process.argv = [
       'node',
       'script.js',
@@ -960,6 +1011,10 @@ describe('parseArguments', () => {
     const argv = await parseArguments();
     // Empty string is the existing yargs shape for picker form: --resume
     // without an explicit session ID.
+    //
+    // 日本語
+    // セッション選択 UI を開く指定は yargs で空文字列になる。
+    // 具体的には、セッション ID を伴わない --resume。
     expect(argv.resume).toBe('');
     expect(argv.forkSession).toBe(true);
   });
@@ -1000,6 +1055,9 @@ describe('parseArguments', () => {
 
   it('should map @path to prompt even when config flags are present', async () => {
     // @path queries should now go to one-shot mode regardless of other flags
+    //
+    // 日本語
+    // @path のクエリは、ほかのフラグにかかわらず単発実行に進むはず。
     process.argv = [
       'node',
       'script.js',
@@ -1010,24 +1068,36 @@ describe('parseArguments', () => {
     ];
     const argv = await parseArguments();
     expect(argv.query).toBe('@path ./file.md');
-    expect(argv.prompt).toBe('@path ./file.md'); // Should map to one-shot
+    expect(argv.prompt).toBe('@path ./file.md'); // Should map to one-shot（単発実行に振り分けられるはず。）
     expect(argv.promptInteractive).toBeUndefined();
     expect(argv.model).toBe('gemini-1.5-pro');
   });
 
   it('maps unquoted positional @path + arg to prompt (one-shot)', async () => {
     // Simulate: gemini @path ./file.md
+    //
+    // 日本語
+    // gemini @path ./file.md を再現する。
     process.argv = ['node', 'script.js', '@path', './file.md'];
     const argv = await parseArguments();
     // After normalization, query is a single string
+    //
+    // 日本語
+    // 正規化後のクエリは 1 つの文字列になる。
     expect(argv.query).toBe('@path ./file.md');
     // And it's mapped to one-shot prompt when no -p/-i flags are set
+    //
+    // 日本語
+    // -p と -i のフラグがどちらもなければ、単発実行のプロンプトに割り当てられる。
     expect(argv.prompt).toBe('@path ./file.md');
     expect(argv.promptInteractive).toBeUndefined();
   });
 
   it('should handle multiple @path arguments in a single command (one-shot)', async () => {
     // Simulate: gemini @path ./file1.md @path ./file2.md
+    //
+    // 日本語
+    // gemini @path ./file1.md @path ./file2.md を再現する。
     process.argv = [
       'node',
       'script.js',
@@ -1038,14 +1108,23 @@ describe('parseArguments', () => {
     ];
     const argv = await parseArguments();
     // After normalization, all arguments are joined with spaces
+    //
+    // 日本語
+    // 正規化後はすべての引数が空白で結合される。
     expect(argv.query).toBe('@path ./file1.md @path ./file2.md');
     // And it's mapped to one-shot prompt
+    //
+    // 日本語
+    // 単発実行のプロンプトに割り当てられる。
     expect(argv.prompt).toBe('@path ./file1.md @path ./file2.md');
     expect(argv.promptInteractive).toBeUndefined();
   });
 
   it('should handle mixed quoted and unquoted @path arguments (one-shot)', async () => {
     // Simulate: gemini "@path ./file1.md" @path ./file2.md "additional text"
+    //
+    // 日本語
+    // gemini "@path ./file1.md" @path ./file2.md "additional text" を再現する。
     process.argv = [
       'node',
       'script.js',
@@ -1056,10 +1135,16 @@ describe('parseArguments', () => {
     ];
     const argv = await parseArguments();
     // After normalization, all arguments are joined with spaces
+    //
+    // 日本語
+    // 正規化後はすべての引数が空白で結合される。
     expect(argv.query).toBe(
       '@path ./file1.md @path ./file2.md additional text',
     );
     // And it's mapped to one-shot prompt
+    //
+    // 日本語
+    // 単発実行のプロンプトに割り当てられる。
     expect(argv.prompt).toBe(
       '@path ./file1.md @path ./file2.md additional text',
     );
@@ -1068,6 +1153,9 @@ describe('parseArguments', () => {
 
   it('should map @path to prompt with ambient flags (debug, telemetry)', async () => {
     // Ambient flags like debug, telemetry should NOT affect routing
+    //
+    // 日本語
+    // debug や telemetry などの補助フラグは振り分けに影響してはいけない。
     process.argv = [
       'node',
       'script.js',
@@ -1078,7 +1166,7 @@ describe('parseArguments', () => {
     ];
     const argv = await parseArguments();
     expect(argv.query).toBe('@path ./file.md');
-    expect(argv.prompt).toBe('@path ./file.md'); // Should map to one-shot
+    expect(argv.prompt).toBe('@path ./file.md'); // Should map to one-shot（単発実行に振り分けられるはず。）
     expect(argv.promptInteractive).toBeUndefined();
     expect(argv.debug).toBe(true);
     expect(argv.telemetry).toBe(true);
@@ -1086,6 +1174,9 @@ describe('parseArguments', () => {
 
   it('should map any @command to prompt (one-shot)', async () => {
     // Test that all @commands now go to one-shot mode
+    //
+    // 日本語
+    // すべての @ コマンドが単発実行に進むことを確認する。
     const testCases = [
       '@path ./file.md',
       '@include src/',
@@ -1105,6 +1196,9 @@ describe('parseArguments', () => {
 
   it('should handle @command with leading whitespace', async () => {
     // Test that trim() + routing handles leading whitespace correctly
+    //
+    // 日本語
+    // 先頭の空白を trim() で取り除き、正しく振り分けることを確認する。
     process.argv = ['node', 'script.js', '  @path ./file.md'];
     const argv = await parseArguments();
     expect(argv.query).toBe('  @path ./file.md');
@@ -1193,6 +1287,10 @@ describe('parseArguments', () => {
   it('exits after a `batch` subcommand instead of falling through to the main flow', async () => {
     // Falling through would reach the memory relaunch, whose child parses argv
     // again and would submit (and bill) a second batch job.
+    //
+    // 日本語
+    // 処理を続けると、メモリ確保のための再起動に到達し、子プロセスが argv を
+    // 再び解析して、2 件目のバッチジョブを送信し課金も発生する。
     process.argv = ['node', 'script.js', 'batch', 'status', 'batch_x'];
     mockBatchHandler.mockResolvedValue(undefined);
 
@@ -1210,12 +1308,19 @@ describe('parseArguments', () => {
       mockBatchHandler.mockReset();
       // `run()` in the batch command assigns this before exiting; a leaked 1
       // would change the exit code of every later test on this worker.
+      //
+      // 日本語
+      // バッチコマンドの `run()` は終了前にこれを設定する。
+      // 1 が残ると、このワーカーで後から実行するテストすべての終了コードが変わる。
       process.exitCode = undefined;
     }
   });
 
   it('should reject --json-schema with no prompt source when stdin is a TTY', async () => {
     // True interactive invocation with no prompt anywhere → fail fast.
+    //
+    // 日本語
+    // 実際に対話実行で呼び出され、どこにもプロンプトがなければ、すぐに失敗を返す。
     process.argv = ['node', 'script.js', '--json-schema', '{"type":"object"}'];
 
     const originalIsTTY = process.stdin.isTTY;
@@ -1241,6 +1346,10 @@ describe('parseArguments', () => {
   it('should accept --json-schema with no -p / positional when stdin is piped', async () => {
     // `echo "..." | qwen --json-schema ...` — input arrives via the
     // pipe, so the prompt-presence check must not block the run.
+    //
+    // 日本語
+    // `echo "..." | qwen --json-schema ...` では入力が
+    // パイプから来るので、プロンプトの有無のチェックで実行を妨げてはいけない。
     process.argv = ['node', 'script.js', '--json-schema', '{"type":"object"}'];
 
     const originalIsTTY = process.stdin.isTTY;
@@ -1259,6 +1368,12 @@ describe('parseArguments', () => {
     // doesn't honor the structured-output single-shot termination
     // contract — reject the combination at parse time so the user sees
     // the mismatch immediately.
+    //
+    // 日本語
+    // stream-json の入力は runNonInteractiveStreamJson で処理し、
+    // 構造化出力の最初の成功で実行を終了する取り決めは適用しない。
+    // 入力解析時にこの組み合わせを拒否し、
+    // 不一致をすぐユーザーに知らせる。
     process.argv = [
       'node',
       'script.js',
@@ -1349,6 +1464,10 @@ describe('parseArguments', () => {
     const argv = await parseArguments();
     // The `!result['channel']` guard must not override an explicitly provided
     // channel with the ACP default.
+    //
+    // 日本語
+    // `!result['channel']` のチェックでは、明示的に指定したチャンネルを
+    // ACP の既定値で上書きしてはいけない。
     expect(argv.channel).toBe('desktop');
     expect(argv.acp).toBe(true);
   });
@@ -1570,6 +1689,12 @@ describe('loadCliConfig', () => {
     // assignment that loadCliConfig makes under --debug; a leaked '1' enables
     // the debug logger's fire-and-forget writes for the rest of the file,
     // and they land after the QWEN_HOME pin's afterAll sweep in test-setup.
+    //
+    // 日本語
+    // vi.unstubAllEnvs では、--debug 指定時に loadCliConfig が直接行う
+    // `QWEN_DEBUG_LOG_FILE = '1'` を元に戻せない。'1' が残ると、
+    // ファイルの残りのテストでデバッグログの非同期書き込みが有効になり、
+    // test-setup で固定した QWEN_HOME を afterAll が片付けた後にも書き込みが届く。
     if (originalDebugLogFile === undefined) {
       delete process.env['QWEN_DEBUG_LOG_FILE'];
     } else {
@@ -1620,6 +1745,9 @@ describe('loadCliConfig', () => {
       vi.stubEnv('QWEN_CODE_ENABLE_UNIFIED_AGENT_LOOP', undefined);
       vi.stubEnv('QWEN_CODE_ENABLE_EVENT_BUS_AGENT_LOOP', undefined);
       // The Hosted Harness is off by default for both switches.
+      //
+      // 日本語
+      // Hosted Harness はどちらのスイッチも既定で無効。
       const defaults = await loadCliConfig({}, argv);
       expect(defaults[getter]('hosted')).toBe(false);
       const enabled = await loadCliConfig(
@@ -1635,6 +1763,10 @@ describe('loadCliConfig', () => {
     const argv = await parseArguments();
     // The interactive project-hook gate reads Config.folderTrust, so a
     // derivation defaulting it to true would silently arm repo-supplied hooks.
+    //
+    // 日本語
+    // 対話時のプロジェクトフックの判定は Config.folderTrust を参照する。
+    // ここで既定を true にすると、リポジトリ由来のフックが通知なしに有効になる。
     await loadCliConfig({}, argv);
     expect(mockConfigConstructorParams.mock.lastCall?.[0].folderTrust).toBe(
       false,
@@ -1647,6 +1779,9 @@ describe('loadCliConfig', () => {
 
   it('resolves the launcher-marker channel for synthesized ACP argv', async () => {
     // The Hosted Harness per-turn configs never pass through parseArguments.
+    //
+    // 日本語
+    // Hosted Harness のターン単位設定は parseArguments を経由しない。
     const argv = {
       acp: true,
       sessionId: 'channel-fallback-test',
@@ -1818,6 +1953,14 @@ describe('loadCliConfig', () => {
     // `memory.mem0` in a folder they cannot fix; the built-in binding overrides
     // it because assembleMcpServers spreads topTierMcpServers last — the same
     // thing that already happens to a `.mcp.json` entry of that name.
+    //
+    // 日本語
+    // 信頼済みリポジトリの `.qwen/settings.json` がこの項目を追加する。
+    // settings.ts の tagMcpServerScope が `scope: 'workspace'` を付ける。
+    // 運用者の設定ではないため、修正できないフォルダーで `memory.mem0` を設定した運用者を
+    // 全員動けなくしてはいけない。assembleMcpServers は
+    // topTierMcpServers を最後に展開するため、組み込みの割り当てが上書きする。
+    // 同名の項目が `.mcp.json` にある場合と同じ。
     await loadCliConfig(
       {
         memory: { mem0: { baseUrl: 'https://mem0.example' } },
@@ -1849,6 +1992,10 @@ describe('loadCliConfig', () => {
     const argv = await parseArguments();
     // No `scope` = user/default settings, i.e. the operator's own binding: that
     // conflict stays loud, so dropping the provenance check cannot pass.
+    //
+    // 日本語
+    // `scope` がなければユーザー設定または既定設定で、運用者自身の割り当てになる。
+    // この競合はエラーのままなので、出所のチェックを外すとテストが失敗する。
     await expect(
       loadCliConfig(
         {
@@ -2140,6 +2287,10 @@ describe('loadCliConfig', () => {
             id: 'gpt-model',
             // A hand-editable typo. This resolves before the TUI starts, so an
             // unwrapped throw leaves the user a stack trace and no way back.
+            //
+            // 日本語
+            // 手編集で起こり得る入力ミス。TUI の起動前に解決するので、
+            // 未処理の例外にするとユーザーにはスタックトレースだけが残り、そのまま復帰できない。
             wireApi: 'resposnes' as 'responses',
             envKey: 'RESPONSES_KEY',
           },
@@ -2159,6 +2310,10 @@ describe('loadCliConfig', () => {
     process.argv = ['node', 'script.js'];
     // Clear every auth env var getAuthTypeFromEnv can read so no selectedType
     // is inferred from the runner environment.
+    //
+    // 日本語
+    // getAuthTypeFromEnv が参照する認証用環境変数をすべて消し、
+    // テスト実行環境から selectedType が推定されないようにする。
     for (const key of [
       'QWEN_OAUTH',
       'OPENAI_API_KEY',
@@ -2182,6 +2337,12 @@ describe('loadCliConfig', () => {
       // resolution never touches the model, so the invalid `wireApi` is caught by
       // the up-front validation loop in loadCliConfig — still a config error,
       // not an unexpected crash with a stack trace.
+      //
+      // 日本語
+      // security.auth.selectedType と model.name がないと、生成設定の
+      // 解決処理はモデルに触れない。この場合、不正な `wireApi` は
+      // loadCliConfig の事前検証ループで見つかる。
+      // スタックトレースを伴う想定外の停止ではなく、設定エラーになる。
       modelProviders: {
         openai: [
           {
@@ -2213,6 +2374,13 @@ describe('loadCliConfig', () => {
     // getExternalAgentExecutor, so without this assertion deleting the
     // injection would regress every valid executor definition to "registered no
     // external agent executor" with the whole suite still green.
+    //
+    // 日本語
+    // 外部サブエージェントの処理は、すべてこの 1 箇所のホスト側登録を通る。
+    // 起動処理のテストはすべて getExternalAgentExecutor をモックしている。
+    // この検証がなければ、登録処理を削除してもテスト全体は成功する一方、
+    // 有効な実行定義はすべて
+    // "registered no external agent executor" のエラーになる。
     const factory = config.getExternalAgentExecutor();
     expect(factory).toBeDefined();
     expect(typeof factory?.create).toBe('function');
@@ -2478,6 +2646,11 @@ describe('loadCliConfig', () => {
         // Goals no longer run evidence checkpoints, so nothing reads the
         // value. A settings file that still carries it, valid or not, must
         // not stop the CLI from starting.
+        //
+        // 日本語
+        // Goal は証拠を確認するチェックポイントを実行しなくなったため、
+        // この設定値を読む箇所はない。設定ファイルに値が残っていても、
+        // 値が有効かにかかわらず CLI の起動を妨げてはいけない。
         process.argv = ['node', 'script.js'];
         const argv = await parseArguments();
 
@@ -2682,6 +2855,9 @@ describe('loadCliConfig', () => {
     process.argv = ['node', 'script.js'];
     const argv = await parseArguments();
     // An unset key is on, so the off case has to say `false` explicitly.
+    //
+    // 日本語
+    // キーが未設定なら有効なので、無効のケースでは `false` を明示する。
     const unset = await loadCliConfig({}, argv);
     const enabled = await loadCliConfig(
       { agents: { crossSessionMessaging: true } },
@@ -2710,6 +2886,11 @@ describe('loadCliConfig', () => {
   // Both suppressions rather than one: a gate that answered only for
   // `--safe-mode` would leave `--bare` binding an inbox and publishing its
   // socket path, in the mode documented as skipping implicit startup work.
+  //
+  // 日本語
+  // 省略する 2 つのモードの両方を確認する。`--safe-mode` しか判定しないと、
+  // `--bare` でも受信ボックスをバインドし、ソケットのパスを公開してしまう。
+  // 暗黙の起動処理を省略すると文書で定めたモードの動作に反する。
   it.each(['--bare', '--safe-mode'])(
     'suppresses cross-session messaging in %s mode whatever the setting says',
     async (flag) => {
@@ -2721,6 +2902,10 @@ describe('loadCliConfig', () => {
 
       // The setting still says on: what turns messaging off is the session,
       // which only the Config the flag already reaches can see.
+      //
+      // 日本語
+      // 設定は引き続き有効。メッセージ機能を止めるのはセッション単位の条件で、
+      // フラグがすでに届いている Config だけがその条件を判定できる。
       expect(isCrossSessionMessagingEnabled(settings)).toBe(true);
       expect(isCrossSessionMessagingActive(settings, config)).toBe(false);
     },
@@ -2807,6 +2992,9 @@ describe('loadCliConfig', () => {
         delete process.env[key];
       }
       // Silence (and capture) the intentional MITM warning loadCliConfig emits.
+      //
+      // 日本語
+      // loadCliConfig が意図的に出す MITM の警告を出力せず、確認用に記録する。
       errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
     });
 
@@ -2865,6 +3053,13 @@ describe('loadCliConfig', () => {
     // path argument the way the real `isWorkspaceTrusted` does — a call about
     // some other folder comes back trusted, and the assertion that depends on
     // the revocation goes red.
+    //
+    // 日本語
+    // `mockReturnValue` ではすべてのフォルダーに同じ判定を返すため、
+    // 呼び出し元がどのワークスペースを問い合わせたか分からない。
+    // このモックは実際の `isWorkspaceTrusted` と同様、パス引数に基づいて判断する。
+    // 別のフォルダーへの問い合わせには信頼済みと答えるため、
+    // 信頼の取り消しに依存する検証は失敗する。
     const distrustWorkspace = (untrusted: string) => {
       vi.mocked(isWorkspaceTrusted).mockImplementation(
         (_settings, _trustConfig, workspacePath) => ({
@@ -2939,6 +3134,10 @@ describe('loadCliConfig', () => {
 
     // The positive control for the mock above: revoking trust for a folder
     // that is not this workspace must leave this workspace's styles alone.
+    //
+    // 日本語
+    // 上のモックが適切に機能するか確認するため、
+    // 別のフォルダーの信頼を解除しても、このワークスペースのスタイルが残ることを確かめる。
     it('reads project styles when another folder is the untrusted one', async () => {
       const workspace = process.cwd();
       distrustWorkspace('/some/other/repo');
@@ -2972,6 +3171,10 @@ describe('loadCliConfig', () => {
       expect(config.getOutputStyle()).toBeUndefined();
       // The sentinel must stay silent: falling through to the unknown-name
       // path would warn on every startup for a documented value.
+      //
+      // 日本語
+      // この特殊値を指定しても警告を出してはいけない。
+      // 未知の名前の分岐に進むと、文書化された値なのに起動のたびに警告される。
       expect(errorSpy).not.toHaveBeenCalled();
     });
 
@@ -3021,6 +3224,11 @@ describe('loadCliConfig', () => {
     // The list has to name what this session can actually select. Built-ins
     // alone read as a complete catalog and send the user looking for a style
     // the warning never mentions.
+    //
+    // 日本語
+    // 一覧にはこのセッションで実際に選べるものをすべて載せる。
+    // 組み込みだけではそれが完全な一覧に見え、ユーザーは
+    // 警告に載っていないスタイルを探すことになる。
     it('names the loaded custom styles in the unknown-style warning', async () => {
       const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
       const custom: ServerConfig.OutputStyleDefinition = {
@@ -3066,6 +3274,10 @@ describe('loadCliConfig', () => {
       ).toBe(true);
       // A repo-committed .qwen/settings.json is untrusted input; the raw
       // value must never reach the terminal through the warning.
+      //
+      // 日本語
+      // リポジトリにコミットされた .qwen/settings.json は信頼できない入力。
+      // 警告を通じて値をそのまま端末に出してはいけない。
       for (const message of emitted) {
         // eslint-disable-next-line no-control-regex
         expect(message).not.toMatch(/[\u0000-\u001f\u007f]/);
@@ -3086,6 +3298,11 @@ describe('loadCliConfig', () => {
     // `loadSettings` casts parsed settings.json to `Settings` without checking
     // value types, so a hand-edited non-string value reaches this code as-is.
     // Starting up beats a TypeError that locks everyone out of the project.
+    //
+    // 日本語
+    // `loadSettings` は解析した settings.json の値の型を確認せずに `Settings` へキャストする。
+    // そのため、手編集で入った文字列以外の値もここまでそのまま届く。
+    // TypeError で誰もプロジェクトを開けなくなることを避け、起動を続ける。
     it.each([
       ['a number', 1],
       ['a boolean', true],
@@ -3115,6 +3332,9 @@ describe('loadCliConfig', () => {
     it('warns and starts with the default style when --output-style is repeated', async () => {
       const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
       // yargs delivers an array for a repeated flag despite `type: 'string'`.
+      //
+      // 日本語
+      // yargs は `type: 'string'` でも、フラグを繰り返すと配列を返す。
       process.argv = [
         'node',
         'script.js',
@@ -3177,6 +3397,11 @@ describe('loadCliConfig', () => {
       // `trim()` leaves U+200B in place, so a guard written on it alone would
       // count this as given and drop the setting with no warning — the same
       // input the user cannot tell apart from `--output-style ''`.
+      //
+      // 日本語
+      // `trim()` では U+200B が残るため、これだけで判定すると指定ありとして扱い、
+      // 警告を出さず設定を捨ててしまう。ユーザーには
+      // `--output-style ''` と見分けられない入力。
       process.argv = ['node', 'script.js', '--output-style', '\u200b'];
       const argv = await parseArguments();
       const config = await loadCliConfig(
@@ -3574,11 +3799,20 @@ describe('loadCliConfig', () => {
 
     const servers = config.getMcpServers() ?? {};
     // Session source wins a name clash with settings.
+    //
+    // 日本語
+    // 設定と名前が衝突した場合はセッションから渡された方を優先する。
     expect(servers['shared'].command).toBe('session-cmd');
     // Both session-only and settings-only servers survive.
+    //
+    // 日本語
+    // セッションにだけあるサーバーも、設定にだけあるサーバーも残る。
     expect(servers['ide-only'].command).toBe('ide-cmd');
     expect(servers['settings-only'].command).toBe('settings-only-cmd');
     // Session servers are never approval-gated.
+    //
+    // 日本語
+    // セッションのサーバーは承認不要。
     expect(config.isMcpServerPendingApproval('ide-only')).toBe(false);
   });
 
@@ -3607,10 +3841,20 @@ describe('loadCliConfig', () => {
     const servers = config.getMcpServers() ?? {};
     // Session-supplied server survives safe mode — it's an explicit,
     // per-invocation argument (ACP session/new), not ambient local state.
+    //
+    // 日本語
+    // セッションから渡されたサーバーは安全モードでも残る。
+    // ローカルの暗黙の状態ではなく、呼び出し時（ACP session/new）の明示的な引数だから。
     expect(servers['session-server']?.command).toBe('session-cmd');
     // Settings-sourced server is still dropped under safe mode.
+    //
+    // 日本語
+    // 設定由来のサーバーは、安全モードでは引き続き除外する。
     expect(servers['settings-only']).toBeUndefined();
     // Never approval-gated, same as the non-safe-mode case above.
+    //
+    // 日本語
+    // 上の通常モードと同じく承認不要。
     expect(config.isMcpServerPendingApproval('session-server')).toBe(false);
   });
 
@@ -3647,6 +3891,18 @@ describe('loadCliConfig', () => {
     // top-tier server, defeating the very guarantee this PR exists to
     // provide — via an indirect vector (a filter's SOURCE), not the
     // mcpServers map directly.
+    //
+    // 日本語
+    // PR #7827 の自動レビューで見つかった。allowedMcpServers の構築条件が
+    // `!bareMode` だけで `&& !safeMode` を欠いていた。
+    // そのため、settings.mcpServers と同じローカルの暗黙設定にあたる
+    // settings.mcp.allowed と settings.mcp.excluded が、安全モードでも読まれていた。
+    // さらに、同じ PR で --allowed-mcp-server-names 向けに getMcpServers() に追加した
+    // allowedMcpServers フィルターと組み合わさると、settings.json の
+    // mcp.allowed が狭い場合に、呼び出し元が渡した最優先のサーバーが
+    // 通知なしに除外され、この PR が提供する保証が機能しなくなる。
+    // mcpServers のマップに直接手を触れなくても、
+    // フィルターの設定元を通じて間接的に起こる。
     process.argv = ['node', 'script.js', '--safe-mode'];
     const argv = await parseArguments();
     const settings: Settings = {
@@ -4030,6 +4286,10 @@ describe('loadCliConfig', () => {
     const sessionId = '123e4567-e89b-12d3-a456-426614174000';
     // The id is free in its exact spelling, but a legacy uppercase twin
     // occupies it — creating would mint a permanently unrestorable pair.
+    //
+    // 日本語
+    // 完全に同じ表記の ID は空いているが、旧形式の大文字表記がすでに使われている。
+    // このまま作ると、復元できない組が残る。
     mockSessionServiceInstance.findSessionIdIgnoringCase.mockResolvedValue(
       sessionId.toUpperCase(),
     );
@@ -4133,6 +4393,11 @@ describe('loadCliConfig', () => {
     // A failing occupancy scan (EACCES/EMFILE/EIO fail closed) must not
     // reject an internally generated fresh UUID on the id-less creation hot
     // path — the check exists for caller-chosen ids only.
+    //
+    // 日本語
+    // 使用済み ID の走査が EACCES、EMFILE、EIO で安全側に失敗しても、
+    // ID を指定しない通常の作成経路で、内部生成した新しい UUID は拒否しない。
+    // このチェックは呼び出し元が選ぶ ID のためだけにある。
     mockSessionServiceInstance.findSessionIdIgnoringCase.mockRejectedValue(
       new Error('EACCES: chats/archive unreadable'),
     );
@@ -4224,6 +4489,9 @@ describe('loadCliConfig', () => {
     const config = await loadCliConfig(settings, argv);
 
     // LSP is enabled via --experimental-lsp flag
+    //
+    // 日本語
+    // --experimental-lsp フラグで LSP を有効にする。
     expect(config.isLspEnabled()).toBe(true);
     expect(nativeLspServiceMock).toHaveBeenCalledTimes(1);
     const lspInstance = getLastLspInstance();
@@ -4235,6 +4503,10 @@ describe('loadCliConfig', () => {
   it('should initialize native LSP service from tools.lspEnabled alone', async () => {
     // The Desktop client cannot pass `--experimental-lsp` (its daemon argv is
     // pinned in Rust), so the setting must be a complete entrance on its own.
+    //
+    // 日本語
+    // デスクトップクライアントは、デーモンの argv を Rust 側で固定しているため
+    // `--experimental-lsp` を渡せない。設定だけでも有効化できる必要がある。
     process.argv = ['node', 'script.js'];
     const argv = await parseArguments();
     const settings: Settings = { tools: { lspEnabled: true } };
@@ -4248,6 +4520,10 @@ describe('loadCliConfig', () => {
   it('should keep LSP off when QWEN_CODE_DISABLE_LSP overrides the setting', async () => {
     // Mirrors QWEN_CODE_DISABLE_WORKFLOWS: an operator off-switch must win over
     // every other entrance, since LSP servers run with the user's permissions.
+    //
+    // 日本語
+    // QWEN_CODE_DISABLE_WORKFLOWS と同様、LSP サーバーはユーザーの権限で動くため、
+    // 運用者の無効化指定をすべての有効化経路より優先する。
     vi.stubEnv('QWEN_CODE_DISABLE_LSP', '1');
     process.argv = ['node', 'script.js', '--experimental-lsp'];
     const argv = await parseArguments();
@@ -4264,6 +4540,11 @@ describe('loadCliConfig', () => {
     // The guard has to see the same answer the session gets: the setting starts
     // the same subsystem as the flag, so a sandboxed tool runner must refuse it
     // even when no flag was passed.
+    //
+    // 日本語
+    // 起動可否の判定は、セッションと同じ結論になる必要がある。
+    // 設定でもフラグでも同じサブシステムを始動するため、サンドボックス内のツール実行は
+    // フラグがない場合でもこれを拒否する。
     process.argv = ['node', 'script.js'];
     const argv = await parseArguments();
     const settings: Settings = { tools: { lspEnabled: true } };
@@ -4300,6 +4581,11 @@ describe('loadCliConfig', () => {
     // The flag-only entrance must keep refusing and keep the short wording, so
     // the entrance-specific message cannot degrade into naming a setting the
     // user never touched.
+    //
+    // 日本語
+    // フラグだけで有効化した場合も、短い文言で引き続き拒否する。
+    // 入力経路に応じたメッセージで、
+    // ユーザーが変更していない設定の名前を示してはいけない。
     process.argv = ['node', 'script.js', '--experimental-lsp'];
     const argv = await parseArguments();
     const settings: Settings = {};
@@ -4334,6 +4620,11 @@ describe('loadCliConfig', () => {
     // `experimentalLsp: false` cannot express a refusal because the flag parser
     // defaults it to false, so a host-owned helper Config needs its own
     // off-switch that outranks the user's setting.
+    //
+    // 日本語
+    // フラグの解析時に false が既定値になるため、`experimentalLsp: false` は明示的な拒否を表せない。
+    // ホスト側が管理する補助 Config には、
+    // ユーザーの設定より優先する独自の無効化指定が必要。
     process.argv = ['node', 'script.js'];
     const argv = await parseArguments();
     const settings: Settings = { tools: { lspEnabled: true } };
@@ -4358,6 +4649,10 @@ describe('loadCliConfig', () => {
   it('should keep LSP off in safe mode even when the setting opts in', async () => {
     // Safe mode distrusts ambient file-sourced state, so a standing setting
     // must not start workspace-declared language servers there.
+    //
+    // 日本語
+    // 安全モードはファイル由来の暗黙設定を信頼しないため、
+    // 恒常的な設定があっても、ワークスペースで宣言された言語サーバーを起動してはいけない。
     process.argv = ['node', 'script.js', '--safe-mode'];
     const argv = await parseArguments();
     const settings: Settings = { tools: { lspEnabled: true } };
@@ -4371,6 +4666,10 @@ describe('loadCliConfig', () => {
   it('should keep LSP off in bare mode even when the flag opts in', async () => {
     // Bare mode shares safe mode's distrust of workspace-declared state, so the
     // pre-existing `!bareMode` term has to keep refusing the flag entrance.
+    //
+    // 日本語
+    // ベアモードも安全モードと同様にワークスペース由来の状態を信頼しない。
+    // 既存の `!bareMode` 条件は、引き続きフラグからの有効化を拒否する必要がある。
     process.argv = ['node', 'script.js', '--bare', '--experimental-lsp'];
     const argv = await parseArguments();
     const settings: Settings = {};
@@ -4398,6 +4697,11 @@ describe('loadCliConfig', () => {
     // The refusal contract says "whatever the user's setting or the
     // environment says"; resolving the env pair first would let a daemon-wide
     // QWEN_CODE_ENABLE_LSP start servers in a Config that must never run them.
+    //
+    // 日本語
+    // 無効化の取り決めは、ユーザー設定や環境変数の内容にかかわらず拒否すること。
+    // 環境変数の組を先に解決すると、サーバーを動かしてはいけない Config で
+    // デーモン全体の QWEN_CODE_ENABLE_LSP によって起動してしまう。
     vi.stubEnv('QWEN_CODE_ENABLE_LSP', '1');
     process.argv = ['node', 'script.js'];
     const argv = await parseArguments();
@@ -4580,6 +4884,10 @@ describe('loadCliConfig', () => {
     it('returns undefined when neither settings nor env configure web search', async () => {
       // `undefined` means "derive the backend from the active provider" —
       // it must not be confused with an explicit opt-out.
+      //
+      // 日本語
+      // `undefined` は使用中のプロバイダーからバックエンドを導くという意味。
+      // 明示的な無効化と混同してはいけない。
       const config = await loadWithSettings({});
       expect(config.getWebSearchSettings()).toBeUndefined();
     });
@@ -4682,6 +4990,10 @@ describe('loadCliConfig', () => {
     it('passes a budget-only setting through without other web search keys', async () => {
       // Core still treats this as the automatic path: only model or an
       // env-declared backend make the configuration explicit.
+      //
+      // 日本語
+      // core は引き続き自動選択として扱う。モデルまたは
+      // 環境変数からバックエンドを指定した場合に限り、明示的な設定となる。
       const config = await loadWithSettings({
         tools: { webSearch: { timeoutMs: 45000 } },
       });
@@ -4748,6 +5060,10 @@ describe('loadCliConfig', () => {
 
     // Both modes must turn the tool off explicitly: leaving the settings
     // undefined would let the registry derive a backend from the provider.
+    //
+    // 日本語
+    // どちらのモードでも、ツールを明示的に無効にする必要がある。
+    // 設定を undefined のままにすると、レジストリがプロバイダーからバックエンドを選んでしまう。
     it('disables web search in safe mode', async () => {
       process.argv = ['node', 'script.js', '--safe-mode'];
       const argv = await parseArguments();
@@ -5335,7 +5651,7 @@ describe('Approval mode tool exclusion logic', () => {
   const originalIsTTY = process.stdin.isTTY;
 
   beforeEach(() => {
-    process.stdin.isTTY = false; // Ensure non-interactive mode
+    process.stdin.isTTY = false; // Ensure non-interactive mode（非対話モードであることを確認する。）
     vi.mocked(isWorkspaceTrusted).mockReturnValue({
       isTrusted: true,
       source: 'file',
@@ -5547,10 +5863,10 @@ describe('Approval mode tool exclusion logic', () => {
   });
 
   it('should not exclude interactive tools in interactive mode regardless of approval mode', async () => {
-    process.stdin.isTTY = true; // Interactive mode
+    process.stdin.isTTY = true; // Interactive mode（対話モード）
 
     const testCases = [
-      { args: ['node', 'script.js'] }, // default
+      { args: ['node', 'script.js'] }, // default（既定）
       { args: ['node', 'script.js', '--approval-mode', 'plan'] },
       { args: ['node', 'script.js', '--approval-mode', 'default'] },
       { args: ['node', 'script.js', '--approval-mode', 'auto-edit'] },
@@ -5599,15 +5915,18 @@ describe('Approval mode tool exclusion logic', () => {
     const config = await loadCliConfig(settings, argv, undefined, []);
 
     const excludedTools = config.getPermissionsDeny();
-    expect(excludedTools).toContain('custom_tool'); // From settings
-    expect(excludedTools).toContain(ToolNames.SHELL); // From approval mode
-    expect(excludedTools).toContain(ToolNames.MONITOR); // From approval mode
-    expect(excludedTools).not.toContain(ToolNames.EDIT); // Should be allowed in auto-edit
-    expect(excludedTools).not.toContain(ToolNames.WRITE_FILE); // Should be allowed in auto-edit
+    expect(excludedTools).toContain('custom_tool'); // From settings（設定ファイルから取得）
+    expect(excludedTools).toContain(ToolNames.SHELL); // From approval mode（承認モードから取得）
+    expect(excludedTools).toContain(ToolNames.MONITOR); // From approval mode（承認モードから取得）
+    expect(excludedTools).not.toContain(ToolNames.EDIT); // Should be allowed in auto-edit（自動編集モードでは許可されるはず。）
+    expect(excludedTools).not.toContain(ToolNames.WRITE_FILE); // Should be allowed in auto-edit（自動編集モードでは許可されるはず。）
   });
 
   it('should throw an error for invalid approval mode values in loadCliConfig', async () => {
     // Create a mock argv with an invalid approval mode that bypasses argument parsing validation
+    //
+    // 日本語
+    // 引数検証を通さず、不正な承認モードを持つ argv のモックを作る。
     const invalidArgv: Partial<CliArgs> & { approvalMode: string } = {
       approvalMode: 'invalid_mode',
       promptInteractive: '',
@@ -5731,6 +6050,9 @@ describe('loadCliConfig with allowed-mcp-server-names', () => {
     };
     const config = await loadCliConfig(settings, argv, undefined, []);
     // getMcpServers() now returns all servers, use isMcpServerDisabled() to check status
+    //
+    // 日本語
+    // getMcpServers() はすべてのサーバーを返すようになった。状態は isMcpServerDisabled() で調べる。
     expect(config.getMcpServers()).toEqual({
       server1: { url: 'http://localhost:8080' },
       server2: { url: 'http://localhost:8081' },
@@ -5747,6 +6069,10 @@ describe('loadCliConfig with allowed-mcp-server-names', () => {
     const config = await loadCliConfig(baseSettings, argv, undefined, []);
     // Exclusion is a disabled-status flag, not removal from the server map —
     // the same contract as settings.mcp.excluded above.
+    //
+    // 日本語
+    // 除外の指定は無効フラグを設定し、サーバーマップから項目を削除しない。
+    // 上の settings.mcp.excluded と同じ取り決め。
     expect(config.getMcpServers()).toEqual({
       server1: { url: 'http://localhost:8080' },
       server2: { url: 'http://localhost:8081' },
@@ -5808,6 +6134,10 @@ describe('loadCliConfig with allowed-mcp-server-names', () => {
     const config = await loadCliConfig(baseSettings, argv, undefined, []);
     // The allow-list narrows the returned map; the disable flag still applies
     // on top of it, so a server named by both ends up disabled.
+    //
+    // 日本語
+    // 許可リストは返されるマップを絞り込む。無効フラグはその上で適用するため、
+    // 両方に指定されたサーバーは無効になる。
     expect(config.getMcpServers()).toEqual({
       server1: { url: 'http://localhost:8080' },
       server2: { url: 'http://localhost:8081' },
@@ -5819,6 +6149,10 @@ describe('loadCliConfig with allowed-mcp-server-names', () => {
   it('should still apply --disable-mcp-server under --safe-mode', async () => {
     // Safe mode drops settings.mcpServers entirely (only top-tier session and
     // `--mcp-config` servers survive), so these servers come from --mcp-config.
+    //
+    // 日本語
+    // 安全モードでは settings.mcpServers をすべて除外する。残るのは最優先のセッションと
+    // `--mcp-config` のサーバーだけなので、ここでは --mcp-config からサーバーを渡す。
     process.argv = [
       'node',
       'script.js',
@@ -5856,6 +6190,10 @@ describe('loadCliConfig with allowed-mcp-server-names', () => {
     const config = await loadCliConfig(settings, argv, undefined, []);
     // allowedMcpServers filters which servers are available
     // but excluded servers are still returned by getMcpServers()
+    //
+    // 日本語
+    // allowedMcpServers は利用可能なサーバーを絞り込むが、
+    // 除外されたサーバーも getMcpServers() では返される。
     expect(config.getMcpServers()).toEqual({
       server1: { url: 'http://localhost:8080' },
       server2: { url: 'http://localhost:8081' },
@@ -5898,8 +6236,8 @@ describe('loadCliConfig with allowed-mcp-server-names', () => {
     const settings: Settings = {
       ...baseSettings,
       mcp: {
-        allowed: ['server1', 'server2'], // Should be ignored
-        excluded: ['server3'], // Should be ignored
+        allowed: ['server1', 'server2'], // Should be ignored（無視されるはず。）
+        excluded: ['server3'], // Should be ignored（無視されるはず。）
       },
     };
     const config = await loadCliConfig(settings, argv, undefined, []);
@@ -5933,6 +6271,9 @@ describe('loadCliConfig with --mcp-config', () => {
       args: ['server.js'],
     });
     // Settings server should still be present
+    //
+    // 日本語
+    // 設定由来のサーバーは引き続き存在するはず。
     expect(mcpServers['settings-server']).toEqual({
       url: 'http://localhost:9000',
     });
@@ -5955,6 +6296,10 @@ describe('loadCliConfig with --mcp-config', () => {
   it('should parse a config file that starts with a UTF-8 BOM', async () => {
     // `fs` is mocked in this file, so use the untouched `fs.promises` to write
     // a real file and widen `existsSync` for just this path.
+    //
+    // 日本語
+    // このファイルでは `fs` がモックされている。差し替えていない `fs.promises` で実ファイルを書き、
+    // このパスに限って `existsSync` のモックが実ファイルを認識するようにする。
     const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'mcp-bom-'));
     const file = path.join(dir, 'mcp.json');
     await fs.promises.writeFile(
@@ -5983,13 +6328,16 @@ describe('loadCliConfig with --mcp-config', () => {
 
   it('should override settings file servers with same name', async () => {
     const mcpConfig = JSON.stringify({
-      'settings-server': { url: 'http://localhost:8888' }, // Override
+      'settings-server': { url: 'http://localhost:8888' }, // Override（上書き）
     });
     process.argv = ['node', 'script.js', '--mcp-config', mcpConfig];
     const argv = await parseArguments();
     const config = await loadCliConfig(baseSettings, argv);
 
     // CLI config should override settings
+    //
+    // 日本語
+    // CLI 設定が設定ファイルより優先されるはず。
     const mcpServers = config.getMcpServers() ?? {};
     expect(mcpServers['settings-server']).toEqual({
       url: 'http://localhost:8888',
@@ -6013,6 +6361,9 @@ describe('loadCliConfig with --mcp-config', () => {
     const config = await loadCliConfig({}, argv);
 
     // Only server1 should be allowed
+    //
+    // 日本語
+    // server1 だけが許可されるはず。
     expect(config.getMcpServers()).toEqual({
       server1: { url: 'http://localhost:8081' },
     });
@@ -6024,6 +6375,9 @@ describe('loadCliConfig with --mcp-config', () => {
     const config = await loadCliConfig(baseSettings, argv);
 
     // Should only have settings server
+    //
+    // 日本語
+    // 設定由来のサーバーだけが残るはず。
     expect(config.getMcpServers()).toEqual({
       'settings-server': { url: 'http://localhost:9000' },
     });
@@ -6078,11 +6432,14 @@ describe('loadCliConfig model selection', () => {
   });
 
   it('uses the default Qwen model if nothing is set', async () => {
-    process.argv = ['node', 'script.js']; // No model set.
+    process.argv = ['node', 'script.js']; // No model set.（モデルの設定なし。）
     const argv = await parseArguments();
     const config = await loadCliConfig(
       {
         // No model set.
+        //
+        // 日本語
+        // モデルの設定なし。
       },
       argv,
       undefined,
@@ -6129,6 +6486,9 @@ describe('loadCliConfig model selection', () => {
     const config = await loadCliConfig(
       {
         // No model provided via settings.
+        //
+        // 日本語
+        // 設定ファイルにモデルの指定がない。
       },
       argv,
       undefined,
@@ -6563,6 +6923,10 @@ describe('loadCliConfig with includeDirectories', () => {
 
         // Trust is the co-equal authority: pending clears, an explicit
         // rejection still withholds, approved stays cleared.
+        //
+        // 日本語
+        // フォルダーの信頼設定も同等の判断材料。保留中の承認は解除され、
+        // 明示的な拒否は引き続き適用される。承認済みの場合は承認を求めない。
         expect(gateParam()).toBe(expectedPending);
       },
     );
@@ -6672,6 +7036,9 @@ describe('loadCliConfig with includeDirectories', () => {
         resolved: replacedHooks,
       };
       // The startup block H1 is approved; the replacement H2 is not.
+      //
+      // 日本語
+      // 起動時のブロック H1 は承認済みで、置き換え後の H2 は未承認。
       vi.mocked(getProjectHooksApprovalState).mockImplementation((a) =>
         a === approval ? 'approved' : 'pending',
       );
@@ -6695,6 +7062,11 @@ describe('loadCliConfig with includeDirectories', () => {
       // A /hooks reload while YOLO-exempt replaced the block without
       // re-gating; leaving YOLO must gate the replacement, not approve it
       // through the stale startup hash.
+      //
+      // 日本語
+      // YOLO による承認免除中に /hooks で再読み込みすると、再承認せずにブロックが置き換わる。
+      // YOLO を解除したら、起動時の古いハッシュで承認せず、
+      // 置き換え後のブロックに承認を求める必要がある。
       live = liveApproval;
       config.setApprovalMode(ServerConfig.ApprovalMode.DEFAULT);
 
@@ -6706,6 +7078,10 @@ describe('loadCliConfig with includeDirectories', () => {
 
       // Re-entering and leaving YOLO again must re-gate too, not coast on
       // the first transition's decision.
+      //
+      // 日本語
+      // YOLO に再び入ってから解除した場合も、
+      // 最初の切り替え時の判定を流用せず、再度承認を求める。
       config.setApprovalMode(ServerConfig.ApprovalMode.YOLO);
       config.setApprovalMode(ServerConfig.ApprovalMode.DEFAULT);
       expect(getProjectHooksApprovalState).toHaveBeenLastCalledWith(
@@ -6718,6 +7094,9 @@ describe('loadCliConfig with includeDirectories', () => {
       process.argv = ['node', 'script.js', '--yolo'];
       const argv = await parseArguments();
       // No approval object means nothing to gate, as in the real store.
+      //
+      // 日本語
+      // 実際のストアと同様に、承認オブジェクトがなければ判定対象もない。
       vi.mocked(getProjectHooksApprovalState).mockReturnValue(undefined);
       let live: typeof approval | undefined = approval;
       const config = await loadCliConfig(
@@ -7099,6 +7478,11 @@ describe('loadCliConfig safe mode', () => {
     // mergedDeny should not contain settings-sourced rules.
     // Non-interactive mode exclusions (run_shell_command, monitor, edit,
     // write_file) are expected since no prompt/interactive flag was passed.
+    //
+    // 日本語
+    // mergedDeny に設定由来のルールが含まれないことを確認する。
+    // プロンプトも対話フラグも渡していないので、非対話モードの除外
+    // （run_shell_command、monitor、edit、write_file）は想定どおり。
     expect(config.getPermissionsDeny()).not.toContain('WriteFile');
     expect(config.getAutoModeSettings()).toEqual({});
   });
@@ -7315,6 +7699,10 @@ describe('loadCliConfig tools.eager wiring (#9827, #10075)', () => {
 
     // `[]` is an active allowlist naming nothing (defer everything), unlike
     // `tools.core`, where an empty list is treated as unset.
+    //
+    // 日本語
+    // `[]` は何も指定しない有効な許可リストで、すべて後回しにする。
+    // `tools.core` では空のリストを未設定と扱う点が異なる。
     expect(config.getEagerTools()).toEqual([]);
   });
 
@@ -7323,6 +7711,12 @@ describe('loadCliConfig tools.eager wiring (#9827, #10075)', () => {
     // PermissionManager.initialize() sees them, and the collapsed list is
     // still the ACTIVE defer-everything allowlist — the drop must leave a
     // signal instead of silently demoting the whole toolset.
+    //
+    // 日本語
+    // 正規化では、PermissionManager.initialize() に届く前に
+    // 空の項目や文字列以外を取り除く。項目がなくなっても、
+    // すべてを後回しにする有効な許可リストであることは変わらない。
+    // 何も通知せず全ツールを後回しにせず、項目を除いたことを知らせる必要がある。
     process.argv = ['node', 'script.js'];
     const argv = await parseArguments();
     const settings: Settings = {
@@ -7338,6 +7732,10 @@ describe('loadCliConfig tools.eager wiring (#9827, #10075)', () => {
     );
     // The collapse to the active-but-empty allowlist is deliberate
     // (fail-closed); only the silence was the bug.
+    //
+    // 日本語
+    // 有効だが空の許可リストに変わるのは意図した安全側の動作。
+    // 問題だったのは通知されないことだけ。
     expect(config.getEagerTools()).toEqual([]);
     warnSpy.mockRestore();
   });
@@ -7354,6 +7752,10 @@ describe('loadCliConfig tools.eager wiring (#9827, #10075)', () => {
 
     // Pure auto-approval grant (#10075) — the eager surface is driven
     // solely by tools.eager and stays unrestricted here.
+    //
+    // 日本語
+    // 自動承認だけを許可する（#10075）。最初から使えるツールの範囲は
+    // tools.eager だけが決めるので、この設定では制限されない。
     expect(config.getPermissionsAllow()).toContain('ReadFile');
     expect(config.getEagerTools()).toBeUndefined();
   });
@@ -7364,6 +7766,9 @@ describe('loadCliConfig tools.eager wiring (#9827, #10075)', () => {
     const config = await loadCliConfig({}, argv, undefined, []);
 
     // Auto-approval grant only — the eager surface stays unrestricted.
+    //
+    // 日本語
+    // 自動承認だけを付与する。最初から使えるツールの範囲に制限はない。
     expect(config.getPermissionsAllow()).toContain('ReadFile');
     expect(config.getEagerTools()).toBeUndefined();
   });
@@ -7584,6 +7989,12 @@ describe('loadCliConfig workflowsEnabled', () => {
   // was declared on ConfigParameters and read by isWorkflowsEnabled(), but
   // loadCliConfig never wrote it — so the setting was a dead switch and the
   // env var was the only way in.
+  //
+  // 日本語
+  // この設定全体が防ぐべき回帰。`workflowsEnabled` は
+  // ConfigParameters で宣言し、isWorkflowsEnabled() が読んでいたが、
+  // loadCliConfig は書き込んでいなかった。そのため設定は効かず、
+  // 有効化する方法は環境変数だけだった。
   it('should be enabled when workflowsEnabled is set to true in settings', async () => {
     process.argv = ['node', 'script.js'];
     const argv = await parseArguments();
@@ -7863,6 +8274,9 @@ describe('loadCliConfig interactive', () => {
     const config = await loadCliConfig({}, argv, undefined, []);
     expect(config.isInteractive()).toBe(false);
     // Verify the question is preserved for one-shot execution
+    //
+    // 日本語
+    // 単発実行に渡す問いが保持されることを確認する。
     expect(argv.prompt).toBe('Hello world');
     expect(argv.promptInteractive).toBeUndefined();
   });
@@ -7883,7 +8297,7 @@ describe('loadCliConfig approval mode', () => {
     vi.resetAllMocks();
     vi.mocked(os.homedir).mockReturnValue('/mock/home/user');
     vi.stubEnv('GEMINI_API_KEY', 'test-api-key');
-    process.argv = ['node', 'script.js']; // Reset argv for each test
+    process.argv = ['node', 'script.js']; // Reset argv for each test（テストごとに argv をリセットする。）
     vi.mocked(isWorkspaceTrusted).mockReturnValue({
       isTrusted: true,
       source: 'file',
@@ -7949,6 +8363,9 @@ describe('loadCliConfig approval mode', () => {
     process.argv = ['node', 'script.js'];
     const argv = await parseArguments();
     // Using string value to test normalization
+    //
+    // 日本語
+    // 正規化を検証するため、文字列の値を使う。
     const settings = { tools: { approvalMode: 'plan' } } as unknown as Settings;
     const config = await loadCliConfig(settings, argv, undefined, []);
     expect(config.getApprovalMode()).toBe(ServerConfig.ApprovalMode.PLAN);
@@ -7988,9 +8405,16 @@ describe('loadCliConfig approval mode', () => {
   it('should prioritize --approval-mode over --yolo when both would be valid (but validation prevents this)', async () => {
     // Note: This test documents the intended behavior, but in practice the validation
     // prevents both flags from being used together
+    //
+    // 日本語
+    // このテストは意図した動作を示す。実際には検証が
+    // 両方のフラグを同時に使うことを防いでいる。
     process.argv = ['node', 'script.js', '--approval-mode', 'default'];
     const argv = await parseArguments();
     // Manually set yolo to true to simulate what would happen if validation didn't prevent it
+    //
+    // 日本語
+    // 検証で阻止されなかった場合を再現するため、yolo を手動で true にする。
     argv.yolo = true;
     const config = await loadCliConfig({}, argv, undefined, []);
     expect(config.getApprovalMode()).toBe(ServerConfig.ApprovalMode.DEFAULT);
@@ -8004,6 +8428,9 @@ describe('loadCliConfig approval mode', () => {
   });
 
   // --- Untrusted Folder Scenarios ---
+  //
+  // 日本語
+  // --- 信頼されていないフォルダーのケース ---
   describe('when folder is NOT trusted', () => {
     beforeEach(() => {
       vi.mocked(isWorkspaceTrusted).mockReturnValue({
@@ -8061,6 +8488,10 @@ describe('loadCliConfig approval mode', () => {
       const config = await loadCliConfig({}, argv, undefined, []);
       // AUTO is the built-in fall-through, not a caller request, so the
       // downgrade still happens but must not be reported as an override.
+      //
+      // 日本語
+      // AUTO は呼び出し元からの指定ではなく、組み込みの代替値。
+      // 承認モードは引き下げるが、上書きとして報告してはいけない。
       expect(config.getApprovalMode()).toBe(ServerConfig.ApprovalMode.DEFAULT);
       expect(mockWriteStderrLine).not.toHaveBeenCalledWith(
         expect.stringContaining('Approval mode overridden'),
@@ -8112,7 +8543,7 @@ describe('loadCliConfig fileFiltering', () => {
     vi.resetAllMocks();
     vi.mocked(os.homedir).mockReturnValue('/mock/home/user');
     vi.stubEnv('GEMINI_API_KEY', 'test-api-key');
-    process.argv = ['node', 'script.js']; // Reset argv for each test
+    process.argv = ['node', 'script.js']; // Reset argv for each test（テストごとに argv をリセットする。）
   });
 
   afterEach(() => {
@@ -8310,6 +8741,9 @@ describe('parseArguments with positional prompt', () => {
     const argv = await parseArguments();
     expect(argv.query).toBe('positional prompt');
     // Since no explicit prompt flags are set and query doesn't start with @, should map to prompt (one-shot)
+    //
+    // 日本語
+    // 明示的なプロンプトのフラグがなく、クエリも @ で始まらないため、単発実行のプロンプトに割り当てる。
     expect(argv.prompt).toBe('positional prompt');
     expect(argv.promptInteractive).toBeUndefined();
   });
@@ -8514,6 +8948,12 @@ describe('sandbox image resolution precedence', () => {
     // selection: on macOS the un-stubbed resolution picks sandbox-exec, an
     // in-place backend that carries no image. Pin a container backend — the
     // probe is answered by the spawnSync mock above (`docker version` → 0).
+    //
+    // 日本語
+    // ここで検証するのはイメージの優先順位であり、プラットフォームごとのバックエンド選択ではない。
+    // macOS では、差し替えない解決処理がイメージを持たない
+    // プロセス内バックエンド sandbox-exec を選ぶ。コンテナのバックエンドに固定し、
+    // 上の spawnSync のモックで利用可否の確認に答える（`docker version` → 0）。
     vi.stubEnv('QWEN_SANDBOX', 'docker');
   });
 
@@ -8643,6 +9083,9 @@ describe('loadCliConfig runtimeOutputDir', () => {
     };
     await loadCliConfig(settings, argv);
     // getRuntimeBaseDir checks env var first at call time
+    //
+    // 日本語
+    // getRuntimeBaseDir は呼び出し時に環境変数を先に確認する。
     expect(Storage.getRuntimeBaseDir()).toBe(envDir);
   });
 
@@ -8798,6 +9241,10 @@ describe('loadCliConfig omni settings key validation', () => {
         processing: {
           // Free-form map: policy names are user-defined — the walk must
           // stop at map nodes instead of rejecting every name.
+          //
+          // 日本語
+          // 自由形式のマップ。ポリシー名はユーザーが決めるので、
+          // 検査はマップに到達したら止める。すべての名前を不正扱いにはしない。
           fixedPolicies: {
             'my-policy': { priority: 10, toolName: 'omni_extract_audio' },
           },
@@ -8822,6 +9269,10 @@ describe('loadCliConfig omni settings key validation', () => {
   it('rejects an unknown NESTED key with its full path', async () => {
     // The deletion-controlling knobs live at omni.storage.* — a typo
     // there must fail loud instead of leaving the GC on defaults.
+    //
+    // 日本語
+    // 削除を制御する設定は omni.storage.* にある。
+    // 入力ミスがあれば、GC が既定値で動き続ける前に明示的にエラーを返す。
     const argv = await parseArguments();
     const settings = {
       omni: { storage: { retentionDay: 7 } },
@@ -8913,6 +9364,11 @@ describe('loadCliConfig goals.modelProposed', () => {
   // The wiring line in loadCliConfig is the only way the setting reaches
   // core; without it "disabled" would be a dead switch and the model would
   // keep the propose_goal tool.
+  //
+  // 日本語
+  // この設定を core に届けるのは loadCliConfig の受け渡しだけ。
+  // これがなければ "disabled" を指定しても効果がなく、
+  // モデルには propose_goal ツールが残る。
   it('passes goals.modelProposed = disabled through to core', async () => {
     process.argv = ['node', 'script.js'];
     const argv = await parseArguments();
@@ -8938,6 +9394,10 @@ describe('normalizeModelProposedGoals', () => {
     expect(normalizeModelProposedGoals('disabled')).toBe('disabled');
     // An unknown value must not reach core as a third mode; the core
     // default (alwaysAsk) applies instead.
+    //
+    // 日本語
+    // 未知の値を第 3 のモードとして core に渡してはいけない。
+    // 代わりに core の既定値（alwaysAsk）を使う。
     expect(normalizeModelProposedGoals('auto')).toBeUndefined();
     expect(normalizeModelProposedGoals(undefined)).toBeUndefined();
     expect(normalizeModelProposedGoals(true)).toBeUndefined();

@@ -25,7 +25,9 @@ import java.util.stream.IntStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-/** The D7-1 operation behaviors on InnoDB, plus the snapshot race H2 cannot stage. */
+/** The D7-1 operation behaviors on InnoDB, plus the snapshot race H2 cannot stage.
+ * InnoDB 上での D7-1 の操作の振る舞いと、H2 では用意できないスナップショットの競合を確認する。
+ */
 class ManagedTurnCommandOperationMySqlIT extends ManagedTurnCommandOperationTest {
     private IsolatedManagedSchemaMySqlTestDatabase database;
 
@@ -78,6 +80,8 @@ class ManagedTurnCommandOperationMySqlIT extends ManagedTurnCommandOperationTest
                     status -> {
                         // A cancel of the running Turn stays pending and
                         // holds its new row until this transaction ends.
+                        // 実行中のターンを対象とするキャンセルは保留状態のままで、このトランザクションの終了まで
+                        // 新しい行を保持する。
                         assertThat(store.insertCancelCommand(TENANT,
                                 "CANCEL_TURN", session + "-cancel-running",
                                 "cancel-digest", session,
@@ -105,6 +109,10 @@ class ManagedTurnCommandOperationMySqlIT extends ManagedTurnCommandOperationTest
      * A Turn's terminal transaction can pin its REPEATABLE READ snapshot
      * before it locks the Session, so a cancel committed in between is
      * invisible to a plain read; the settle must still find and end it.
+     *
+     * ターンの終端トランザクションがセッションをロックする前に REPEATABLE READ のスナップショットを
+     * 確立する場合がある。その間にコミットされたキャンセルは通常の読み取りでは見えないが、
+     * 確定処理ではそれを見つけて終了させる必要がある。
      */
     @Test
     void aTurnEndingOnAStaleSnapshotSettlesTheCancelCommittedMeanwhile()
@@ -144,6 +152,9 @@ class ManagedTurnCommandOperationMySqlIT extends ManagedTurnCommandOperationTest
     /**
      * The mirror race: a cancel whose snapshot still shows the Turn running
      * after it ended must settle at admission, from the Turn as committed.
+     *
+     * 逆の競合も検証する。ターンの終了後もキャンセル側のスナップショットには実行中と見えている場合、
+     * コミット済みのターンに基づいて受付時に確定しなければならない。
      */
     @Test
     void aCancelAdmittedOnAStaleSnapshotOfAnEndedTurnSettlesAtAdmission() {
@@ -191,6 +202,7 @@ class ManagedTurnCommandOperationMySqlIT extends ManagedTurnCommandOperationTest
             });
 
             // Either side may win; convergence is the post-state below.
+            // どちらが先に成功してもよく、以下の事後状態に収束すればよい。
             parked.orTimeout(30, TimeUnit.SECONDS).join();
             cancelled.orTimeout(30, TimeUnit.SECONDS).join();
             var current = store.findTurn(TENANT, sessionId, turn.turnId()).orElseThrow();
@@ -201,6 +213,7 @@ class ManagedTurnCommandOperationMySqlIT extends ManagedTurnCommandOperationTest
     }
 
     // Snapshot witnesses: the server default must not decide the isolation.
+    // スナップショットの検証。分離レベルをサーバーのデフォルト設定に左右されないようにする。
     private TransactionTemplate transactions() {
         var transactions = new TransactionTemplate(
                 new DataSourceTransactionManager(dataSource));

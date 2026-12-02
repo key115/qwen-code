@@ -10,7 +10,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
-/** The package-aware body of the existing config_install domain. */
+/** The package-aware body of the existing config_install domain. （既存の config_install ドメインでパッケージを扱うレコード本体。） */
 public final class ManagedConfigInstall {
     public static final String KIND = "hosted-extension-config";
     private static final long MAX = 9_007_199_254_740_991L;

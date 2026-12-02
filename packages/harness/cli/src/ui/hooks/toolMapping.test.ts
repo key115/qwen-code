@@ -692,19 +692,21 @@ describe('toolMapping', () => {
 
     it('does not render unstructured error message content', () => {
       // e.g. "TOOL_NOT_REGISTERED" errors
+      // たとえば "TOOL_NOT_REGISTERED" エラーです。
       const toolCall: ToolCall = {
         status: CoreToolCallStatus.Error,
         request: mockRequest, // name: 'test_tool'
         response: { ...mockResponse, error: new Error('Tool not found') },
         // notice: no `tool` or `invocation` defined here
+        // ここでは `tool` と `invocation` のどちらも定義されていません。
       };
 
       const result = mapToDisplay(toolCall);
       const displayTool = result.tools[0];
 
       expect(displayTool.status).toBe(CoreToolCallStatus.Error);
-      expect(displayTool.name).toBe('test_tool'); // falls back to request.name
-      expect(displayTool.description).toBe('{"arg1":"val1"}'); // falls back to stringified args
+      expect(displayTool.name).toBe('test_tool'); // falls back to request.name（request.name にフォールバックします。）
+      expect(displayTool.description).toBe('{"arg1":"val1"}'); // falls back to stringified args（引数を文字列にした値にフォールバックします。）
       expect(displayTool.resultDisplay).toBeUndefined();
       expect(displayTool.renderOutputAsMarkdown).toBe(false);
     });

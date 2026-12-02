@@ -9,6 +9,8 @@
  * @fileoverview Helpers shared by the SDK goal control requests
  * (`set_goal` / `get_goal` / `clear_goal`) in headless sessions.
  */
+// 概要：ヘッドレスセッションで SDK の目標制御要求を扱う共通処理
+// （`set_goal` / `get_goal` / `clear_goal`）。
 
 import { randomUUID } from 'node:crypto';
 import {
@@ -25,6 +27,7 @@ import {
 } from '@qwen-code/core';
 
 /** Type guard for the wire goal status enum. */
+// 通信上の目標状態を表す列挙値の型ガード。
 export function isSdkGoalStatus(value: unknown): value is SDKGoalStatus {
   return (
     typeof value === 'string' &&
@@ -36,6 +39,8 @@ export function isSdkGoalStatus(value: unknown): value is SDKGoalStatus {
  * Compile-time-checked mapping from the internal enum to the wire union —
  * keeps the two in lockstep without casts (Record exhaustiveness).
  */
+// 内部の列挙値と通信上の共用体の対応をコンパイル時に検査する。
+// Record の網羅性によりキャストなしで両者を同期させる。
 const GOAL_STATUS_TO_WIRE: Record<GoalStatus, SDKGoalStatus> = {
   [GoalStatus.Active]: 'active',
   [GoalStatus.Paused]: 'paused',
@@ -50,6 +55,9 @@ const GOAL_STATUS_TO_WIRE: Record<GoalStatus, SDKGoalStatus> = {
  * enum. Used by the set_goal handler after `isSdkGoalStatus` validates the
  * value, so the cast is gone from the call site.
  */
+// GOAL_STATUS_TO_WIRE の逆対応（通信上の状態 → 内部の列挙値）をコンパイル時に
+// 検査する。set_goal ハンドラーでは `isSdkGoalStatus` で
+// 検証後にこれを使い、呼び出し箇所でのキャストを不要にする。
 export function toGoalStatus(status: SDKGoalStatus): GoalStatus {
   switch (status) {
     case 'active':
@@ -72,6 +80,7 @@ export function toGoalStatus(status: SDKGoalStatus): GoalStatus {
 }
 
 /** Serialize the internal Goal record into the wire snapshot shape. */
+// 内部の Goal レコードを通信上のスナップショット形式にシリアライズする。
 export function buildGoalSnapshot(goal: Goal): SDKGoalSnapshot {
   const snapshot: SDKGoalSnapshot = {
     id: goal.id,
@@ -94,6 +103,9 @@ export function buildGoalSnapshot(goal: Goal): SDKGoalSnapshot {
  * Writes goal_updated / goal_cleared system messages to the NDJSON stream
  * and returns an unsubscribe function for cleanup.
  */
+// SDK の stream-json セッションに目標のライフサイクルイベントを渡すブリッジを設定する。
+// NDJSON ストリームに goal_updated / goal_cleared
+// システムメッセージを書き、後片付け用の購読解除関数を返す。
 export function installGoalEventBridge(deps: {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   writeNdjson: (msg: any) => void;

@@ -56,6 +56,8 @@ class ManagedExtensionConfigurationAdmissionTest {
         publicJournal(id, workspace);
         // Every public Shell revision creation admits must also apply: shell/3
         // dropped from this set is admitted at creation and refused at apply.
+        // 作成時に受け付ける公開 Shell リビジョンは、すべて適用時にも受け付けなければならない。
+        // この集合から shell/3 を落とすと、作成時には通るのに適用時に拒否される。
         for (String profile : List.of(WorkspaceToolProfiles.FILES, WorkspaceToolProfiles.READ,
                 WorkspaceToolProfiles.SHELL, WorkspaceToolProfiles.SHELL_V3)) {
             jdbc.update("UPDATE ma_session SET tool_profile = ? WHERE tenant_id = ? AND session_id = ?", profile, "tenant",
@@ -245,6 +247,9 @@ class ManagedExtensionConfigurationAdmissionTest {
         // prepared commit re-projects a resource the preparing commit already
         // retained and its id appears a second time — projection growth would
         // then track the revision count instead of the delta.
+        // R2-8／R2-5。保持する初期データは、リビジョンをまたいでも各復旧リソースを正確に 1 回だけ投影
+        // する。重複排除が失われると、preparing のコミットで保持済みのリソースを prepared のコミットで再
+        // 投影し、同じ ID が 2 回現れる。投影の大きさが差分ではなくリビジョン数に応じて増えてしまう。
         assertThat(secondIds).doesNotHaveDuplicates();
     }
 

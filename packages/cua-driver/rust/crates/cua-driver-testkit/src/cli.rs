@@ -5,6 +5,14 @@
 //! the daemon just as they do in production.
 //! Args are piped via **stdin** rather than a positional arg, which the CLI
 //! accepts and which dodges PowerShell 5.1's quote-stripping on JSON (see #1637).
+//!
+//! CLI による通信。テストが所有する共通のデーモンに対して、
+//! 操作ごとに `cua-driver call <tool>` を 1 プロセス起動する。
+//!
+//! シェル呼び出しごとにプロセスを分け、ツールの状態管理と
+//! 規則の適用は本番と同じくデーモンが担う。引数は、CLI が
+//! 受け付ける**標準入力**からパイプで渡す。位置引数を使うと PowerShell
+//! 5.1 が JSON の引用符を取り除いてしまうためである（#1637）。
 
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -18,6 +26,8 @@ use crate::reaper::ChildReaper;
 use crate::response::ToolResponse;
 
 /// Drives cua-driver over the stateless CLI surface.
+///
+/// 状態を持たない CLI を通じて cua-driver を操作する。
 pub struct CliDriver {
     bin: std::path::PathBuf,
     _reaper: Option<ChildReaper>,
@@ -32,6 +42,10 @@ impl CliDriver {
     /// Start a test-owned daemon with explicit immutable startup settings.
     /// This is used for permission-mode and policy tests; tool-call child
     /// processes remain ordinary clients and do not receive these values.
+    ///
+    /// 起動設定を明示的に固定した、テスト所有のデーモンを起動する。
+    /// 権限モードやポリシーのテストに使う。ツールを呼び出す子プロセスは
+    /// 通常のクライアントとして動き、これらの値は受け取らない。
     pub fn with_daemon_env(env: &[(&str, &str)]) -> Self {
         let bin = driver_binary();
         if !bin.exists() {
@@ -51,6 +65,8 @@ impl CliDriver {
     }
 
     /// Whether the driver binary exists (caller should skip the test if not).
+    ///
+    /// ドライバーのバイナリが存在するかどうか。存在しなければ呼び出し元はテストをスキップする。
     pub fn available(&self) -> bool {
         self.bin.exists() && self.daemon.is_some()
     }
@@ -107,6 +123,8 @@ impl Driver for CliDriver {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         // The CLI prints structuredContent (pretty JSON) or plain text — parse
         // when it's JSON, else keep it as text.
+        // CLI が出力するのは structuredContent（整形済み JSON）かプレーンテキスト。
+        // JSON なら解析し、それ以外ならテキストのまま保持する。
         let structured = serde_json::from_str::<Value>(&stdout).unwrap_or(Value::Null);
         let is_error = !out.status.success();
         let text = if stdout.is_empty() && is_error {

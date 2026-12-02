@@ -398,6 +398,7 @@ public class JdbcSessionWorktreeStore
 
     private static long blockIdentity(JdbcTemplate jdbc, Row row, String code) {
         // The refused caller may roll back its own admission transaction.
+        // 拒否された呼び出し元は、自身の受け入れトランザクションをロールバックする場合がある。
         var update = new TransactionTemplate(new DataSourceTransactionManager(
                 Objects.requireNonNull(jdbc.getDataSource())));
         update.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);

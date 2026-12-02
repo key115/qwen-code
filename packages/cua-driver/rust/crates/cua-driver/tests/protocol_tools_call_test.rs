@@ -8,6 +8,16 @@
 //! one fn and branch only where the platforms differ (list_apps `apps` vs
 //! `processes`, get_config platform string, check_permissions keys, type_text
 //! target app, hotkey modifier, etc.).
+//!
+//! 個々のツールについて `tools/call` の統合テストを行う。
+//!
+//! JSON-RPC で実際のツールを呼ぶ。アプリ一覧、設定と権限の確認、アクセシビリティーツリー、
+//! ウィンドウ一覧、画面サイズとカーソル位置、AX モードでのウィンドウ状態、スクロール、
+//! テキスト入力、ショートカットや単一キー、クリック・ダブルクリック・右クリック、
+//! set_value を通して検証する。かつての一体化した `mcp_protocol_test.rs` から分離し、
+//! macOS と Windows の対になったテストを一つの関数にまとめた。list_apps の `apps`
+//! と `processes`、get_config のプラットフォーム名、check_permissions のキー、
+//! type_text の対象アプリ、hotkey の修飾キーなど、OS による差がある場所だけ分岐する。
 
 #![cfg(any(target_os = "macos", target_os = "windows"))]
 
@@ -30,10 +40,12 @@ fn tools_call_list_apps() {
     };
 
     // Initialize.
+    // 初期化する。
     d.send(&serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}));
     d.recv();
 
     // Call list_apps.
+    // list_apps を呼ぶ。
     d.send(&serde_json::json!({
         "jsonrpc": "2.0",
         "id": 2,
@@ -57,6 +69,7 @@ fn tools_call_list_apps() {
             text
         );
         // Windows backend returns "processes" key.
+        // Windows バックエンドは「processes」キーを返す。
         assert!(
             resp["result"]["structuredContent"]["processes"].is_array(),
             "Expected processes array: {:?}",
@@ -67,6 +80,7 @@ fn tools_call_list_apps() {
         assert_eq!(content["type"], "text");
         let text = content["text"].as_str().unwrap();
         // Should contain some running apps.
+        // 実行中のアプリがいくつか含まれるはず。
         assert!(
             text.contains("Found"),
             "Expected app list text, got: {}",
@@ -189,6 +203,7 @@ fn get_config_and_check_permissions() {
     if cfg!(target_os = "windows") {
         let sc = &resp["result"]["structuredContent"];
         // Windows returns elevated, uia, post_message booleans.
+        // Windows は elevated、uia、post_message の各値を真偽値で返す。
         assert!(
             sc["uia"].as_bool().unwrap_or(false),
             "uia should be true: {sc:?}"
@@ -203,6 +218,7 @@ fn get_config_and_check_permissions() {
         );
     } else {
         // Returns structured content with accessibility and screen_recording booleans.
+        // accessibility と screen_recording の真偽値を含む構造化コンテンツを返す。
         assert!(resp["result"]["structuredContent"]["accessibility"].is_boolean());
     }
 
@@ -210,6 +226,9 @@ fn get_config_and_check_permissions() {
     // capture_mode / capture_scope are no longer persistent settings on macOS
     // (capture_scope is per-session); max_image_dimension is the
     // cross-platform persisted field this exercises.
+    // set_config で max_image_dimension を変え、その結果が get_config に反映されることを
+    // 確認する。macOS では capture_mode と capture_scope は永続設定から外れ、capture_scope は
+    // セッション単位になった。ここでは OS 共通の永続化フィールド max_image_dimension を使う。
     d.send(&serde_json::json!({
         "jsonrpc":"2.0","id":4,"method":"tools/call",
         "params":{"name":"set_config","arguments":{"max_image_dimension": 1920}}
@@ -225,6 +244,7 @@ fn get_config_and_check_permissions() {
     }
 
     // get_config should now reflect the updated value.
+    // get_config が更新後の値を返すはず。
     d.send(&serde_json::json!({
         "jsonrpc":"2.0","id":5,"method":"tools/call",
         "params":{"name":"get_config","arguments":{}}
@@ -240,6 +260,8 @@ fn get_config_and_check_permissions() {
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 fn get_accessibility_tree() {
     //! get_accessibility_tree returns a lightweight process+window snapshot.
+    //!
+    //! get_accessibility_tree はプロセスとウィンドウの軽量なスナップショットを返す。
     let Some(mut d) = spawn_unrestricted() else {
         return;
     };
@@ -261,6 +283,7 @@ fn get_accessibility_tree() {
     let sc = &resp["result"]["structuredContent"];
     if cfg!(target_os = "windows") {
         // Windows backend returns both "processes" and "windows" keys.
+        // Windows バックエンドは「processes」と「windows」の両方のキーを返す。
         assert!(
             sc["processes"].is_array(),
             "Expected processes array: {sc:?}"
@@ -268,6 +291,7 @@ fn get_accessibility_tree() {
         assert!(sc["windows"].is_array(), "Expected windows array: {sc:?}");
     } else {
         // macOS backend returns "apps"; Linux returns "processes". Either key is valid.
+        // macOS は「apps」、Linux は「processes」を返す。どちらのキーも有効。
         let has_apps = sc["apps"].is_array() || sc["processes"].is_array();
         assert!(
             has_apps,
@@ -283,6 +307,9 @@ fn get_accessibility_tree() {
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 fn list_windows_structured_content() {
     //! Verify list_windows returns structuredContent.windows array with expected fields.
+    //!
+    //! list_windows が structuredContent.windows に
+    //! 想定するフィールドを持つ配列を返すことを確認する。
     let Some(mut d) = spawn_unrestricted() else {
         return;
     };
@@ -308,6 +335,7 @@ fn list_windows_structured_content() {
     );
 
     // If there are any windows, verify the expected fields are present.
+    // ウィンドウがあれば、想定するフィールドがあることを確認する。
     if let Some(wins) = sc["windows"].as_array() {
         if let Some(w) = wins.first() {
             assert!(
@@ -360,6 +388,8 @@ fn get_screen_size_and_cursor_position() {
         "get_cursor_position failed: {resp:?}"
     );
     // x and y may be 0,0 or any value — just verify the keys exist and are numbers.
+    // x と y は (0,0) でもそれ以外でもよい。
+    // それぞれキーが存在して値が数値であることを確認する。
     assert!(
         resp["result"]["structuredContent"]["x"].is_number(),
         "x should be a number"
@@ -376,6 +406,10 @@ fn get_window_state_returns_both_with_opt_out() {
     //! Perception is mode-agnostic: get_window_state returns BOTH the tree AND a
     //! screenshot by default (the deprecated `capture_mode` arg is ignored), and
     //! `include_screenshot:false` is the opt-out that returns the tree only.
+    //!
+    //! 観測結果はモードに依存しない。既定の get_window_state はツリーと
+    //! スクリーンショットの両方を返し、非推奨の `capture_mode` 引数は
+    //! 無視する。`include_screenshot:false` を指定するとツリーだけを返す。
     let Some(mut d) = spawn_unrestricted() else {
         return;
     };
@@ -402,6 +436,7 @@ fn get_window_state_returns_both_with_opt_out() {
     let wid = win["window_id"].as_u64().unwrap();
 
     // DEFAULT (no capture_mode): both tree AND a screenshot come back.
+    // 既定では capture_mode を省き、ツリーとスクリーンショットの両方が返る。
     d.send(&serde_json::json!({
         "jsonrpc":"2.0","id":3,"method":"tools/call",
         "params":{"name":"get_window_state","arguments":{
@@ -433,6 +468,8 @@ fn get_window_state_returns_both_with_opt_out() {
     );
     // The screenshot is delivered by default (skip the strict image assertion on
     // Windows, whose capture can vary, and when screen-recording isn't granted).
+    // 既定ではスクリーンショットも届く。キャプチャー結果が一定しないことが
+    // ある Windows や、画面収録が許可されていない場合は、画像に関する厳密な検証を省く。
     if !cfg!(target_os = "windows") && !sc["screenshot_width"].is_null() {
         let has_image = content.iter().any(|c| c["type"] == "image");
         assert!(
@@ -446,6 +483,8 @@ fn get_window_state_returns_both_with_opt_out() {
     }
 
     // OPT-OUT: include_screenshot:false → tree only, NO image / no screenshot_width.
+    // 省略指定の include_screenshot:false では、ツリーだけ
+    // を返し、画像も screenshot_width も含めない。
     d.send(&serde_json::json!({
         "jsonrpc":"2.0","id":4,"method":"tools/call",
         "params":{"name":"get_window_state","arguments":{
@@ -471,6 +510,7 @@ fn get_window_state_returns_both_with_opt_out() {
     );
 
     // DEPRECATED `capture_mode:"vision"` must be IGNORED — still returns the tree.
+    // 非推奨の `capture_mode:"vision"` は無視され、ツリーを引き続き返す必要がある。
     d.send(&serde_json::json!({
         "jsonrpc":"2.0","id":5,"method":"tools/call",
         "params":{"name":"get_window_state","arguments":{
@@ -493,6 +533,9 @@ fn get_window_state_returns_both_with_opt_out() {
 fn scroll_tool() {
     //! scroll with direction=down, by=line, amount=1 against the first available window.
     //! Verifies the tool is accepted and returns content, not a protocol error.
+    //!
+    //! 最初に利用可能なウィンドウに direction=down、by=line、amount=1 で scroll を実行する。
+    //! ツールが呼び出しを受け付け、プロトコルエラーにならずコンテンツが返ることを確認する。
     let Some(mut d) = spawn_unrestricted() else {
         return;
     };
@@ -501,6 +544,7 @@ fn scroll_tool() {
     d.recv();
 
     // Find a pid with a window.
+    // ウィンドウを持つ PID を探す。
     d.send(&serde_json::json!({
         "jsonrpc":"2.0","id":2,"method":"tools/call",
         "params":{"name":"list_apps","arguments":{}}
@@ -508,6 +552,7 @@ fn scroll_tool() {
     let resp = d.recv();
     let pid = if cfg!(target_os = "windows") {
         // Windows list_apps returns "processes".
+        // Windows の list_apps は「processes」を返す。
         let procs = resp["result"]["structuredContent"]["processes"].as_array();
         let Some(proc_) = procs.and_then(|a| a.iter().find(|p| p["pid"].as_i64().is_some())) else {
             eprintln!("No processes found — skipping scroll test");
@@ -524,6 +569,7 @@ fn scroll_tool() {
     };
 
     // scroll with minimal parameters — window_id is auto-resolved from pid.
+    // 最小限の引数で scroll を呼ぶ。window_id は pid から自動的に特定される。
     d.send(&serde_json::json!({
         "jsonrpc":"2.0","id":3,"method":"tools/call",
         "params":{"name":"scroll","arguments":{"pid": pid, "direction": "down", "amount": 1}}
@@ -542,6 +588,9 @@ fn scroll_tool() {
 fn type_text_tool() {
     //! Opens TextEdit (or reuses it if already running) and types a short string via type_text.
     //! Skips gracefully if TextEdit is not available or has no window.
+    //!
+    //! TextEdit を開き（すでに実行中なら再利用）、type_text で短い文字列を
+    //! 入力する。TextEdit が利用できない場合やウィンドウがない場合はスキップする。
     let Some(mut d) = spawn_unrestricted() else {
         return;
     };
@@ -550,6 +599,7 @@ fn type_text_tool() {
     d.recv();
 
     // Launch TextEdit (no-op if already running).
+    // TextEdit を起動する。すでに起動していれば何もしない。
     d.send(&serde_json::json!({
         "jsonrpc":"2.0","id":2,"method":"tools/call",
         "params":{"name":"launch_app","arguments":{"name":"TextEdit"}}
@@ -558,6 +608,7 @@ fn type_text_tool() {
     std::thread::sleep(std::time::Duration::from_millis(800));
 
     // Find TextEdit's pid.
+    // TextEdit の PID を調べる。
     d.send(&serde_json::json!({
         "jsonrpc":"2.0","id":3,"method":"tools/call",
         "params":{"name":"list_apps","arguments":{}}
@@ -578,6 +629,7 @@ fn type_text_tool() {
     let pid = app["pid"].as_i64().unwrap();
 
     // Find TextEdit's first on-screen window.
+    // TextEdit の画面上の最初のウィンドウを探す。
     d.send(&serde_json::json!({
         "jsonrpc":"2.0","id":4,"method":"tools/call",
         "params":{"name":"list_windows","arguments":{"pid": pid, "on_screen_only": true}}
@@ -591,6 +643,7 @@ fn type_text_tool() {
     let wid = win["window_id"].as_u64().unwrap();
 
     // type_text into TextEdit's window.
+    // TextEdit のウィンドウに type_text で入力する。
     d.send(&serde_json::json!({
         "jsonrpc":"2.0","id":5,"method":"tools/call",
         "params":{"name":"type_text","arguments":{"pid": pid, "window_id": wid, "text": "cua-test"}}
@@ -608,6 +661,8 @@ fn type_text_tool() {
 #[cfg(target_os = "windows")]
 fn type_text_notepad() {
     //! Launch Notepad, type a short string via type_text. Skips if Notepad unavailable.
+    //!
+    //! メモ帳を起動し、type_text で短い文字列を入力する。利用できない場合はスキップする。
     let Some(mut d) = spawn_unrestricted() else {
         return;
     };
@@ -616,6 +671,7 @@ fn type_text_notepad() {
     d.recv();
 
     // Launch Notepad.
+    // メモ帳を起動する。
     d.send(&serde_json::json!({
         "jsonrpc":"2.0","id":2,"method":"tools/call",
         "params":{"name":"launch_app","arguments":{"name":"notepad.exe"}}
@@ -624,6 +680,7 @@ fn type_text_notepad() {
     std::thread::sleep(std::time::Duration::from_millis(1000));
 
     // Find Notepad in running processes.
+    // 実行中のプロセスからメモ帳を探す。
     d.send(&serde_json::json!({
         "jsonrpc":"2.0","id":3,"method":"tools/call",
         "params":{"name":"list_apps","arguments":{}}
@@ -644,6 +701,7 @@ fn type_text_notepad() {
     let pid = proc_["pid"].as_i64().unwrap();
 
     // Find Notepad's window.
+    // メモ帳のウィンドウを探す。
     d.send(&serde_json::json!({
         "jsonrpc":"2.0","id":4,"method":"tools/call",
         "params":{"name":"list_windows","arguments":{"pid":pid,"on_screen_only":true}}
@@ -677,6 +735,10 @@ fn type_text_chars_tool() {
     //! Verify type_text_chars with delay_ms is accepted without error (dry-run via TextEdit or
     //! a pid that accepts WM_CHAR). We just verify the tool responds with a non-error.
     //! Skips gracefully if no visible TextEdit window.
+    //!
+    //! delay_ms を伴う type_text_chars がエラーなく受け付けられることを確かめる。
+    //! TextEdit または WM_CHAR を受け付ける PID で試し、ツールがエラーを返さないこと
+    //! だけを確認する。表示中の TextEdit ウィンドウがない場合はスキップする。
     let Some(mut d) = spawn_unrestricted() else {
         return;
     };
@@ -685,6 +747,7 @@ fn type_text_chars_tool() {
     d.recv();
 
     // list_apps to find a target (e.g. TextEdit).
+    // list_apps で TextEdit などの対象を特定する。
     d.send(&serde_json::json!({
         "jsonrpc":"2.0","id":2,"method":"tools/call",
         "params":{"name":"list_apps","arguments":{}}
@@ -704,6 +767,8 @@ fn type_text_chars_tool() {
 
     // Resolve an exact on-screen window. PID-only targeting is deliberately
     // refused when an app owns multiple eligible windows.
+    // 対象となる画面上のウィンドウを一つに特定する。候補となるウィンドウを
+    // 同じアプリが複数持つときは、PID だけの指定を意図的に拒否する。
     d.send(&serde_json::json!({
         "jsonrpc":"2.0","id":3,"method":"tools/call",
         "params":{"name":"list_windows","arguments":{"pid":pid,"on_screen_only":true}}
@@ -719,6 +784,7 @@ fn type_text_chars_tool() {
     };
 
     // type_text_chars with delay_ms=5 — just verify the tool invocation is accepted.
+    // delay_ms=5 で type_text_chars を呼ぶ。ツールが呼び出しを受け付けることだけを確かめる。
     d.send(&serde_json::json!({
         "jsonrpc":"2.0","id":4,"method":"tools/call",
         "params":{"name":"type_text_chars","arguments":{
@@ -746,6 +812,10 @@ fn type_text_chars_tool() {
     // "Sent (unverified)" when it dispatched but couldn't confirm (e.g. the field
     // wasn't focused/frontmost) — both are accepted invocations. "Typed" covers
     // the standalone type_text_chars wording.
+    // AX から読み返してテキストを確認できた場合に type_text は「Inserted」を
+    // 返す。送信したもののフォーカスや最前面の状態などで確認できなければ
+    // 「Sent (unverified)」を返す。どちらの場合も呼び出し自体は受け付けられている。
+    // 単独の type_text_chars では「Typed」という文言も対象になる。
     assert!(
         msg.contains("Typed") || msg.contains("Inserted") || msg.contains("Sent"),
         "Unexpected message: {msg}"
@@ -756,6 +826,8 @@ fn type_text_chars_tool() {
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 fn hotkey_keys_array() {
     //! Verify hotkey accepts a keys array without a protocol error.
+    //!
+    //! hotkey が keys 配列をプロトコルエラーなしに受け付けることを確認する。
     let Some(mut d) = spawn_unrestricted() else {
         return;
     };
@@ -781,6 +853,9 @@ fn hotkey_keys_array() {
     // keys array should be parsed and the tool invoked; result may succeed or fail depending
     // on whether the target app accepts the hotkey, but there must be no protocol error.
     // Windows uses ["ctrl","a"]; macOS uses ["cmd","a"].
+    // keys 配列が解析され、ツールが実行されることを確かめる。対象アプリが
+    // ショートカットを受け付けるかどうかで結果は成功にも失敗にもなり得るが、
+    // プロトコルエラーにはならない。Windows は ["ctrl","a"]、macOS は ["cmd","a"] を使う。
     let keys = if cfg!(target_os = "windows") {
         serde_json::json!(["ctrl", "a"])
     } else {
@@ -806,6 +881,9 @@ fn hotkey_keys_array() {
 fn press_key_harmless() {
     //! press_key with a harmless key (F24 — virtually no app responds to it) sent to the
     //! first available window. Just verifies the tool doesn't return a protocol error.
+    //!
+    //! 利用可能な最初のウィンドウに対し、ほぼどのアプリにも割り当てられていない
+    //! F24 を press_key で送る。ツールがプロトコルエラーを返さないことだけを確認する。
     let Some(mut d) = spawn_unrestricted() else {
         return;
     };
@@ -814,6 +892,7 @@ fn press_key_harmless() {
     d.recv();
 
     // Find a window to target.
+    // 対象のウィンドウを探す。
     d.send(&serde_json::json!({
         "jsonrpc":"2.0","id":2,"method":"tools/call",
         "params":{"name":"list_windows","arguments":{}}
@@ -828,6 +907,7 @@ fn press_key_harmless() {
     let wid = win["window_id"].as_u64().unwrap();
 
     // F24 is a function key that virtually no app binds — safe to send.
+    // F24 に機能を割り当てているアプリはほぼないため、安全に送ることができる。
     d.send(&serde_json::json!({
         "jsonrpc":"2.0","id":3,"method":"tools/call",
         "params":{"name":"press_key","arguments":{"pid": pid, "window_id": wid, "key": "F24"}}
@@ -838,6 +918,7 @@ fn press_key_harmless() {
         "Protocol error from press_key: {resp:?}"
     );
     // Tool may succeed or return an app error, but must NOT be a protocol-level error.
+    // 成功またはアプリ側のエラーは許容する。プロトコル層のエラーは認めない。
     let content = resp["result"]["content"].as_array().expect("content array");
     assert!(!content.is_empty(), "press_key returned empty content");
 }
@@ -847,6 +928,9 @@ fn press_key_harmless() {
 fn click_pixel_path() {
     //! click at window-local (5, 5) — title bar area, safe to click without disrupting UI.
     //! Verifies the pixel-coordinate path for click works without a protocol error.
+    //!
+    //! ウィンドウ内の (5, 5) はタイトルバーの領域に当たり、UI を乱さずにクリックできる。
+    //! ピクセル座標による click がプロトコルエラーなしに機能することを確認する。
     let Some(mut d) = spawn_unrestricted() else {
         return;
     };
@@ -855,6 +939,7 @@ fn click_pixel_path() {
     d.recv();
 
     // Find an on-screen window.
+    // 画面上のウィンドウを探す。
     d.send(&serde_json::json!({
         "jsonrpc":"2.0","id":2,"method":"tools/call",
         "params":{"name":"list_windows","arguments":{"on_screen_only": true}}
@@ -869,6 +954,7 @@ fn click_pixel_path() {
     let wid = win["window_id"].as_u64().unwrap();
 
     // Click at (5, 5) in window-local coords — title bar, harmless.
+    // ウィンドウを基準とする座標 (5, 5) をクリックする。タイトルバー上の影響のない位置。
     d.send(&serde_json::json!({
         "jsonrpc":"2.0","id":3,"method":"tools/call",
         "params":{"name":"click","arguments":{"pid": pid, "window_id": wid, "x": 5.0, "y": 5.0}}
@@ -938,6 +1024,9 @@ fn double_click_and_right_click() {
 #[cfg(target_os = "macos")]
 fn double_click_and_right_click_pixel_path() {
     //! double_click and right_click at title-bar coords — verifies both tools accept pixel path.
+    //!
+    //! タイトルバーの座標で double_click と right_click を呼び、
+    //! どちらもピクセル座標指定を受け付けることを確かめる。
     let Some(mut d) = spawn_unrestricted() else {
         return;
     };
@@ -959,6 +1048,7 @@ fn double_click_and_right_click_pixel_path() {
     let wid = win["window_id"].as_u64().unwrap();
 
     // double_click at safe coords.
+    // 影響のない座標で double_click を呼ぶ。
     d.send(&serde_json::json!({
         "jsonrpc":"2.0","id":3,"method":"tools/call",
         "params":{"name":"double_click","arguments":{"pid": pid, "window_id": wid, "x": 5.0, "y": 5.0}}
@@ -977,6 +1067,7 @@ fn double_click_and_right_click_pixel_path() {
     );
 
     // right_click at same coords.
+    // 同じ座標で right_click を呼ぶ。
     d.send(&serde_json::json!({
         "jsonrpc":"2.0","id":4,"method":"tools/call",
         "params":{"name":"right_click","arguments":{"pid": pid, "window_id": wid, "x": 5.0, "y": 5.0}}
@@ -1000,6 +1091,9 @@ fn double_click_and_right_click_pixel_path() {
 fn set_value_via_element_index() {
     //! get_window_state on TextEdit → find a text-area element → set_value on it.
     //! Skips gracefully if TextEdit is not available.
+    //!
+    //! TextEdit で get_window_state を呼び、テキスト領域の要素を探し、
+    //! set_value を実行する。TextEdit が利用できなければスキップする。
     let Some(mut d) = spawn_unrestricted() else {
         return;
     };
@@ -1008,6 +1102,7 @@ fn set_value_via_element_index() {
     d.recv();
 
     // Ensure TextEdit is running.
+    // TextEdit が起動していることを確認する。
     d.send(&serde_json::json!({
         "jsonrpc":"2.0","id":2,"method":"tools/call",
         "params":{"name":"launch_app","arguments":{"name":"TextEdit"}}
@@ -1016,6 +1111,7 @@ fn set_value_via_element_index() {
     std::thread::sleep(std::time::Duration::from_millis(800));
 
     // Find TextEdit.
+    // TextEdit を探す。
     d.send(&serde_json::json!({
         "jsonrpc":"2.0","id":3,"method":"tools/call",
         "params":{"name":"list_apps","arguments":{}}
@@ -1036,6 +1132,7 @@ fn set_value_via_element_index() {
     let pid = app["pid"].as_i64().unwrap();
 
     // Get first window.
+    // 最初のウィンドウを取得する。
     d.send(&serde_json::json!({
         "jsonrpc":"2.0","id":4,"method":"tools/call",
         "params":{"name":"list_windows","arguments":{"pid": pid, "on_screen_only": true}}
@@ -1049,6 +1146,7 @@ fn set_value_via_element_index() {
     let wid = win["window_id"].as_u64().unwrap();
 
     // Walk AX tree to get element_count — we'll target element_index 0.
+    // AX ツリーをたどって element_count を取得する。element_index 0 を対象にする。
     d.send(&serde_json::json!({
         "jsonrpc":"2.0","id":5,"method":"tools/call",
         "params":{"name":"get_window_state","arguments":{"pid": pid, "window_id": wid, "capture_mode": "ax"}}
@@ -1071,12 +1169,16 @@ fn set_value_via_element_index() {
         .to_owned();
 
     // set_value on element 0 — this is the document / text area in a new TextEdit document.
+    // 要素 0 に set_value を呼ぶ。TextEdit の
+    // 新規文書では、これが文書のテキスト領域に当たる。
     d.send(&serde_json::json!({
         "jsonrpc":"2.0","id":6,"method":"tools/call",
         "params":{"name":"set_value","arguments":{"pid": pid, "window_id": wid, "element_index": 0, "snapshot_id": snapshot_id, "value": "cua-test-value"}}
     }));
     let resp = d.recv();
     // set_value may fail if element 0 is not settable; accept tool-level errors but not protocol errors.
+    // 要素 0 に値を設定できない場合、set_value が失敗することが
+    // ある。ツール側のエラーは許容し、プロトコルエラーは認めない。
     assert!(
         resp["error"].is_null(),
         "Protocol error from set_value: {resp:?}"

@@ -783,6 +783,7 @@ describe('ThreadSession fork transcript mirror', () => {
         } else order.push('commit');
       });
       // Keep real start/create/close lifecycle; isolate unrelated model, auth and bridge phases.
+      // 開始・作成・終了は実際のライフサイクルを使い、無関係なモデル、認証、ブリッジの各段階を切り離す。
       const phaseLog = {
         phase: async (name: string, _detail: string, run: () => unknown) =>
           ['构造会话 Config', 'Config 初始化'].includes(name)
@@ -1103,6 +1104,7 @@ describe('ThreadSession managed mode admission', () => {
       ).mockResolvedValue(undefined);
       vi.spyOn(session, 'getQueryRunner').mockResolvedValue({} as never);
       // Stop ordinary input just after admission, without calling a real model.
+      // 通常の入力処理は受け付けた直後に止め、実際のモデルを呼ばない。
       const admitted = new Error('model admission reached');
       const emitInit = vi
         .spyOn(

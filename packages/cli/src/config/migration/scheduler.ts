@@ -13,6 +13,11 @@ const debugLogger = createDebugLogger('SETTINGS_MIGRATION');
  * Formats a SettingScope enum value to a human-readable string.
  * - Converts to lowercase
  * - Special case: 'SystemDefaults' -> 'system default'
+ *
+ * 日本語
+ * SettingScope の列挙値を分かりやすい文字列に整形する。
+ * - 小文字化する。
+ * - 'SystemDefaults' は 'system default' にする。
  */
 export function formatScope(scope: string): string {
   if (scope === 'SystemDefaults') {
@@ -33,13 +38,29 @@ export function formatScope(scope: string): string {
  * - Idempotent: already-migrated versions return false from shouldMigrate
  * - Adjacent versions only: each migration handles N → N+1
  * - Pure functions: migrations don't modify input objects
+ *
+ * 日本語
+ * 設定の移行処理を順に実行するスケジューラー。
+ * MigrationScheduler は、バージョンの判定を各移行処理の `shouldMigrate` に任せる。
+ * スケジューラーは共通の判定を持たず、各処理が自分で適用可否を決める。
+ * - 登録した順に適用する。
+ * - 移行済みのバージョンでは shouldMigrate が false を返すため冪等。
+ * - 各移行処理は隣接する N → N+1 の変更だけを扱う。
+ * - 移行処理は純粋関数で、渡されたオブジェクトを変更しない。
  */
 export class MigrationScheduler {
   /**
    * Creates a new MigrationScheduler with the given migrations.
    *
+   *
+   * 日本語
+   * 指定の移行処理を持つ MigrationScheduler を作る。
    * @param migrations - Array of migrations in execution order (typically ascending version)
+   *
+   * 実行順の移行処理の配列。通常はバージョンの昇順。
    * @param scope - The scope of settings being migrated
+   *
+   * 移行対象の設定スコープ
    */
   constructor(
     private readonly migrations: SettingsMigration[],
@@ -57,8 +78,20 @@ export class MigrationScheduler {
    * The scheduler itself has no version awareness - all version detection
    * is delegated to the individual migrations.
    *
+   *
+   * 日本語
+   * 指定の設定に対して一連の移行を実行する。
+   * 登録済みの移行処理を順番にたどり、各処理で次を行う。
+   * 1. 現在の設定を渡して `shouldMigrate` を呼ぶ。
+   * 2. true なら `migrate` を呼んで設定を変換する。
+   * 3. 実行を記録する。
+   * スケジューラーはバージョンを判定せず、各移行処理に任せる。
    * @param settings - The settings object to migrate
+   *
+   * 移行対象の設定オブジェクト
    * @returns MigrationResult containing the final settings, version, and execution log
+   *
+   * 最終的な設定、バージョン、実行記録を含む MigrationResult。
    */
   migrate(settings: unknown): MigrationResult {
     debugLogger.debug('MigrationScheduler: Starting migration chain');
@@ -98,6 +131,9 @@ export class MigrationScheduler {
     }
 
     // Determine final version from the settings object
+    //
+    // 日本語
+    // 設定オブジェクトから最終的なバージョンを取得する。
     const finalVersion =
       ((current as Record<string, unknown>)['$version'] as number) ?? 1;
 

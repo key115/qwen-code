@@ -48,11 +48,21 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  *
  * <p>{@link ExternalShellCloseRecoveryMySqlIT} runs these same cases on MySQL
  * 8.4; this class is the H2 leg.
+ *
+ * 外部のフォアグラウンド Shell 経路のクローズと回復を実際のリポジトリで検証する（#15512、区分
+ * C）。この配置は、元のワーカーが自らドレインを終えて停止した証拠があるときだけ退役する。
+ * 実行中の Shell、LOST のバインディング、実体の不在の確認だけでは、キャプチャしたバイト列が
+ * コントロールプレーンに届いたとは分からない。クローズはアクティブな実行行、バインディング状態、
+ * 回復の証拠を SQL から読むので、実際の読み取り経路を使って初めてフェンスを検証できる。
+ * 同じケースを ExternalShellCloseRecoveryMySqlIT は MySQL 8.4 で、このクラスは H2 で実行する。
  */
 class ExternalShellCloseRecoveryTest {
     private Fixture fixture;
 
-    /** The leg supplies its database; each test owns one and clears nothing else. */
+    /** The leg supplies its database; each test owns one and clears nothing else.
+     * テストの各実行環境がデータベースを提供する。各テストが一つを所有し、それ以外のデータを消去
+     * しない。
+     */
     protected DataSource dataSource() {
         var source = new org.h2.jdbcx.JdbcDataSource();
         source.setURL("jdbc:h2:mem:external-shell-close-" + UUID.randomUUID()
@@ -78,6 +88,8 @@ class ExternalShellCloseRecoveryTest {
         // No publication can be finished for an unsettled execution, so the
         // close cannot reach a stop the worker could prove. Releasing here
         // would hand the storage back with the capture still on the worker.
+        // 実行が未確定なら公開を完了できないため、クローズはワーカーが証明できる停止に到達できない。
+        // ここで解放すると、キャプチャがまだワーカーにある状態でストレージを返すことになる。
         var refused = assertThrows(CompletionException.class, fixture::drain);
         assertEquals("workspace_close_execution_unsettled", code(refused));
         assertNull(fixture.binding().getDrainReceipt());
@@ -88,6 +100,7 @@ class ExternalShellCloseRecoveryTest {
 
         // The refusal releases its own operation claim, so the next attempt is
         // not wedged behind it.
+        // 拒否時にはその試行自身の操作権を解放し、次の試行がそれを待ち続けないようにする。
         assertNull(fixture.binding().getOperationOwner());
         assertEquals(execution.getExecutionCallId(),
                 fixture.executions.findByExecutionCallId(execution.getExecutionCallId())
@@ -119,9 +132,12 @@ class ExternalShellCloseRecoveryTest {
         fixture.settle(execution);
         // The worker is gone. That proves the process ended, not that its
         // captured bytes arrived, so the storage holder must survive.
+        // ワーカーは消えている。プロセスの終了は分かるが、キャプチャしたバイトの到着は証明できないため、
+        // ストレージの保持者は残す必要がある。
         fixture.lose();
         // The maintenance route that observed the loss hands the claim back;
         // the close then claims it and reads the same LOST row.
+        // 消失を観測した保守ルートは操作権を返す。続いてクローズが操作権を取り、同じ LOST 行を読む。
         fixture.releaseOperation();
 
         var refused = assertThrows(CompletionException.class, fixture::drain);
@@ -143,6 +159,9 @@ class ExternalShellCloseRecoveryTest {
         // The journal is gone with the worker, so no result may be invented for
         // a call whose capture never arrived. Abandonment is the honest record,
         // and it still settles the row so a later generation can be admitted.
+        // ワーカーとともにジャーナルも消えたので、キャプチャが届かなかった呼び出しの結果を作り出しては
+        // ならない。実情に合うのは放棄の記録であり、それによって行も確定するため、後続世代を受け付け
+        // られる。
         assertEquals(RuntimeBindingRecord.State.LOST, pinned.getState());
         var abandoned = fixture.executions.findByExecutionCallId(execution.getExecutionCallId());
         assertEquals(ToolExecutionRecord.State.ABANDONED, abandoned.getState());
@@ -165,6 +184,8 @@ class ExternalShellCloseRecoveryTest {
         var pinned = fixture.bindings.recoverLost(fixture.sessions, fixture.executions, lost);
         // The writers-stopped proof comes from the provisioner clearing the
         // physical holders; only then may recovery release the generation.
+        // 書き込み元の停止の証拠は、プロビジョナーが物理的な保持者を解除することから得る。その後に限り、
+        // 回復処理が世代を解放できる。
         var proved = fixture.bindings.compareAndSet(pinned, pinned.withRecoveryEvidence(
                 RuntimeRecoveryContract.evidence(pinned, RuntimeRecoveryEvidence.Fact.JOURNAL_LOST),
                 RuntimeRecoveryContract.evidence(pinned, RuntimeRecoveryEvidence.Fact.WRITERS_STOPPED),
@@ -173,6 +194,9 @@ class ExternalShellCloseRecoveryTest {
         // A managed placement's physical holders belong to the provider, so
         // only the explicit finish — the provisioner having cleared them —
         // retires the generation. Plain recovery keeps it LOST on purpose.
+        // Managed の配置で物理的な保持者を管理するのはプロバイダーである。したがって、プロビジョナーが
+        // それらを解除した後の明示的な完了処理だけが世代を退役させる。通常の回復は意図的に LOST
+        // のままとする。
         assertEquals(RuntimeBindingRecord.State.LOST,
                 fixture.bindings.recoverLost(fixture.sessions, fixture.executions, proved).getState());
         var released = fixture.bindings.finishLostRecovery(fixture.sessions, fixture.executions, proved);
@@ -181,6 +205,8 @@ class ExternalShellCloseRecoveryTest {
         // A new generation is a new worker with its own capture store. The
         // retired generation's rows must not answer for it, and the new one
         // starts with no drain receipt of its own.
+        // 新たな世代は独自のキャプチャストアを持つ新しいワーカーである。以前の世代の行をこのワーカーの
+        // 根拠にしてはならず、新しい世代自身のドレイン受領記録も開始時には存在しない。
         var next = fixture.bindings.findOrCreate(fixture.request());
         assertTrue(next.getGeneration() > released.getGeneration());
         assertNull(next.getDrainReceipt());
@@ -200,6 +226,9 @@ class ExternalShellCloseRecoveryTest {
         // the dispatch is gone, but the Shell's row is still active, so the
         // close must refuse exactly as it did before the restart: a new process
         // proves nothing about bytes that never arrived.
+        // 交代後の Broker プロセスは同じ永続行を読み直す。ディスパッチに関するプロセス内の記憶は消えた
+        // が、Shell の行はアクティブなままなので、再起動前と同じようにクローズを拒否しなければならない。
+        // 新しいプロセスになっても未着のバイトが届いた証拠にはならない。
         fixture.restart();
         var refused = assertThrows(CompletionException.class, fixture::drain);
         assertEquals("workspace_close_execution_unsettled", code(refused));
@@ -209,6 +238,8 @@ class ExternalShellCloseRecoveryTest {
 
         // The recovered dispatch re-ran the idempotent begin, moved the bytes
         // and settled the published envelope. Only now may the close retire.
+        // 回復したディスパッチは冪等な begin を再実行し、データを移送して公開済みのエンベロープを確定
+        // した。この時点で初めてクローズが退役を進められる。
         fixture.finished = true;
         fixture.settle(fixture.executions.findByExecutionCallId(execution.getExecutionCallId()));
         fixture.drain();
@@ -228,6 +259,10 @@ class ExternalShellCloseRecoveryTest {
      * The provider is a stand-in that answers the drained stop with a receipt
      * for the exact binding it was handed; the publication verifier is the one
      * fact these cases vary, because it is what decides the close.
+     *
+     * 実際の JDBC リポジトリで受付済みの外部 Shell 配置を一つ作る。プロバイダーは代替実装で、
+     * ドレイン済みの停止に対し、渡されたバインディングと完全に一致する受領記録を返す。
+     * 各ケースで変更する事実は、クローズの可否を決める公開結果の検証だけである。
      */
     private static final class Fixture implements AutoCloseable {
         private static final Instant START = Instant.parse("2026-11-01T00:00:00Z");
@@ -265,6 +300,8 @@ class ExternalShellCloseRecoveryTest {
                     claimed.withAttestation(lease, handle, clock.instant(), clock.instant()));
             // The close's own operation claim is released by the fixture's
             // setup so the drain under test has to claim it itself.
+            // テストの準備でクローズの操作権を解放しておくため、検証対象のドレインは自分で操作権を取得する
+            // 必要がある。
             bindings.releaseOperation(binding.getBindingId(), "broker", binding.getOperationGeneration());
             var acquiring = bindings.admitSession(sessions, new RuntimeSessionRecord(
                     new RuntimeSession("harness", "runtime", "bootstrap", scope),
@@ -287,7 +324,7 @@ class ExternalShellCloseRecoveryTest {
                     LEASE, LEASE, clock, () -> UUID.randomUUID().toString(), verifier());
         }
 
-        /** A replaced Broker process over the same durable rows. */
+        /** A replaced Broker process over the same durable rows. （同じ永続行を使う、交代後の Broker プロセス。） */
         private void restart() {
             service.close();
             service = newService();
@@ -297,7 +334,10 @@ class ExternalShellCloseRecoveryTest {
             return bindings.findById(binding.getBindingId());
         }
 
-        /** One claimed, authorized Shell the worker has started but not settled. */
+        /** One claimed, authorized Shell the worker has started but not settled.
+         * 操作権を取得し認可された Shell を一つ用意する。ワーカーは起動済みだが、まだ結果を確定してい
+         * ない。
+         */
         private ToolExecutionRecord executingShell() {
             var reference = Map.<String, Object>of(
                     "sessionId", "runtime", "promptId", "turn", "callId", "call",
@@ -333,6 +373,9 @@ class ExternalShellCloseRecoveryTest {
         /**
          * Marks the worker LOST under a live operation claim: recovery acts only
          * on a claim it can still prove, exactly as the maintenance route does.
+         *
+         * 有効な操作権を保持してワーカーに LOST を記録する。保守ルートと同じく、回復処理は有効性をまだ
+         * 証明できる操作権にだけ作用する。
          */
         private RuntimeBindingRecord lose() {
             var claimed = bindings.claimOperation(binding.getBindingId(), "recovery", LEASE);
@@ -389,6 +432,7 @@ class ExternalShellCloseRecoveryTest {
                     events.add("reconcile");
                     // The close re-reads the original worker through its own
                     // lease before it may stop it; the same worker answers.
+                    // クローズは停止前に自分のリースを通して元のワーカーを読み直す。同じワーカーが応答する。
                     return CompletableFuture.completedFuture(RuntimeObservation.ready(handle,
                             previous.getEndpoint(), previous.getRuntimeInstanceId(),
                             previous.getLeaseId(), previous.getEpoch()));

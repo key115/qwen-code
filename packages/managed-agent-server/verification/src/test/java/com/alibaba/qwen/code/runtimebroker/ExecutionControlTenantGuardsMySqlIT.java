@@ -52,6 +52,7 @@ class ExecutionControlTenantGuardsMySqlIT extends ExecutionControlTenantGuardsTe
                     Duration.ofMinutes(1)));
         }
         // The fixture keeps its provisioning claim; release it so control can claim.
+        // テスト環境がプロビジョニングの操作権を保持しているので、制御側が取得できるよう解放する。
         bindings.releaseOperation(fixture.binding.getBindingId(), "recovery", fixture.binding.getOperationGeneration());
         var admin = new JdbcTemplate(source);
         long deadlocks = MySqlLockProbe.innodbDeadlocks(admin);
@@ -95,6 +96,11 @@ class ExecutionControlTenantGuardsMySqlIT extends ExecutionControlTenantGuardsTe
      * Binding control takes the root before the binding behind both guards,
      * and the drain takes the root behind placement, so the three never close
      * a cycle. Once the drain commits, every later admission is refused.
+     *
+     * 配置ロックを使わない受付はセッションルートからバインディングの順にロックする。
+     * バインディング制御は両方のガードを取ってからルート、バインディングと進み、ドレインは配置、
+     * ルートの順に取るため、3 者の間に待機の循環はできない。ドレインのコミット後は、その後のすべての
+     * 受付を拒否する。
      */
     @org.junit.jupiter.api.Test
     void admissionBesideDrainAndBindingControlOfTheSameSessionDoesNotDeadlock() throws Exception {

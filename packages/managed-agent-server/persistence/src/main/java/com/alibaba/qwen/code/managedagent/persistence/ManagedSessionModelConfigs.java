@@ -43,6 +43,8 @@ public class ManagedSessionModelConfigs {
             // model_id is a VARCHAR(128) column counted in characters; the
             // catalog bound matches it (Java length counts UTF-16 units, the
             // stricter of the two engines' length semantics).
+            // model_id は文字数で数える VARCHAR(128) 列で、カタログの上限もこれに合わせる。Java の length
+            // は UTF-16 コード単位を数え、二つのデータベースの長さ判定のうち厳しい方に相当する。
             if (StringUtils.isBlank(id) || id.length() > 128
                     || id.chars().anyMatch(Character::isISOControl) || !modelIds.add(id)
                     || StringUtils.isBlank(label) || label.length() > 512

@@ -24,6 +24,10 @@ type MainToolRegistryProvider =
  * host layer remains absent from Config and therefore cannot leak into normal
  * CLI sessions or subagent registry construction.
  */
+// メインレジストリの最新の内容とホスト専用ツールをまとめて参照する。
+// メインレジストリに処理を委譲するので、後から入った MCP の更新も見える。
+// ホスト層は Config に含めず、通常の CLI セッションやサブ
+// エージェントのレジストリ生成に混入するのを防ぐ。
 export class RootToolRegistry extends ToolRegistry {
   constructor(
     config: Config,
@@ -53,6 +57,9 @@ export class RootToolRegistry extends ToolRegistry {
     // Host tools are mounted by the runtime after the SDK/CLI main-tool
     // allowlist has been resolved. Keep normal active/deny filtering, but do
     // not let that main-agent allowlist hide the host-owned surface.
+    // ホストのツールは、SDK/CLI のメインツール許可リストが確定した
+    // 後でランタイムが追加する。有効化と拒否の規則は通常どおり適用するが、
+    // メインエージェントの許可リストを理由にホストのツールを隠さない。
     const hostDeclarations = super.getFunctionDeclarationsFiltered(
       super.getAllKnownTools().map((tool) => tool.name),
       modelId,

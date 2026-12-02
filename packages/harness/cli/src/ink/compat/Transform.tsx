@@ -19,12 +19,18 @@
  * still work but produce plain (un-transformed) text. This is acceptable since
  * gradient effects are purely cosmetic.
  */
+// Transform の互換実装。
+// 元の Ink は描画結果の各行に文字列変換を適用するが、このエンジンは行別の文字列ではなく Int32Array に詰めたフレームバッファーを使うため、その仕組みに対応しない。
+// 子はそのまま描き、ink-gradient のような外部プラグインも動作するが、テキストは変換されない。
+// グラデーションは装飾だけなのでこの扱いを許容する。
 import { type ReactNode } from 'react';
 
 interface TransformProps {
   /**
    * Function to transform each line of output (ignored in the ink engine).
    */
+  // 出力の各行を変換する関数。
+  // Ink エンジンでは使用しない。
   transform: (line: string, index: number) => string;
   children?: ReactNode;
 }

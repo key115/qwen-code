@@ -22,6 +22,8 @@ import { UIStateContext, useUIState } from '../contexts/UIStateContext.js';
 import { AppHeader } from './AppHeader.js';
 
 // The shared test alias discards ANSI styles. Color assertions need the real parser.
+// 共通のテスト用エイリアスは ANSI の装飾を落とす。
+// 色を検証するには実際のパーサーを使う。
 vi.mock('@alcalzone/ansi-tokenize', async () => {
   const { createRequire } = await import('node:module');
   const { pathToFileURL } = await import('node:url');
@@ -100,6 +102,8 @@ describe('QwenCodeWelcomeHeader through AppHeader', () => {
       try {
         // Do not settle ResizeObservers: startup and transcript replay must
         // already contain the complete header before any later layout update.
+        // ResizeObserver の処理完了を待たない。
+        // 起動時と履歴の再表示時には、後続のレイアウト更新を待たずに完全なヘッダーが出ている必要がある。
         const expectHeader = () => {
           const frame = rendered.lastFrame();
           expect(frame).toContain('Qwen Code');

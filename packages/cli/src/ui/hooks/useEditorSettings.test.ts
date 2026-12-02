@@ -57,6 +57,9 @@ describe('useEditorSettings', () => {
     mockAddItem = vi.fn();
 
     // Reset mock implementations to default
+    //
+    // 日本語
+    // モックの実装を既定の状態に戻します。
     mockCheckHasEditorType.mockReturnValue(true);
     mockAllowEditorTypeInSandbox.mockReturnValue(true);
   });

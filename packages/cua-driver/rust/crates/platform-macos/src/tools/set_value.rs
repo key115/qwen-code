@@ -9,6 +9,18 @@
 //!
 //! * **Everything else**: Write `AXValue` directly (sliders, steppers, native
 //!   text fields that expose a settable AXValue).
+//!
+//! set_value ツール。SetValueTool.swift の Swift 参照実装に合わせる。
+//!
+//! 要素の AXRole に応じて2つの方式を使い分ける。
+//!
+//! AXPopUpButton の場合は、AXTitle または AXValue が `value` に大文字・小文字を
+//! 区別せず一致する子項目を探し、AXPress を実行する。閉じている間に項目を
+//! 取得できない場合は先にメニューを開く。Safari の最前面文書を使う代替処理は、
+//! 要求されたウィンドウがすでにフォーカスされている場合だけ使う。
+//!
+//! それ以外では `AXValue` を直接書き込む。スライダー、ステッパー、
+//! 書き込み可能な AXValue を公開するネイティブのテキストフィールドなどが該当する。
 
 use async_trait::async_trait;
 use cua_driver_core::{
@@ -106,6 +118,8 @@ impl Tool for SetValueTool {
         // Surface 6: element_token / element_index precedence. Neither
         // is now schema-required so the resolver can centralize the
         // "missing addressing" error message.
+        // Surface 6 における element_token と element_index の優先順位。どちらも
+        // スキーマ上は必須にせず、対象指定が欠けた場合のエラーを解決処理で一元化する。
         let element_token_arg = args.opt_str("element_token");
         let window_id_arg = args.opt_u64("window_id").map(|v| v as u32);
         let element_index_arg = args.opt_u64("element_index").map(|v| v as usize);
@@ -147,6 +161,9 @@ impl Tool for SetValueTool {
         // Retain out of the cache so a concurrent get_window_state can't free
         // the element mid-action (use-after-free → daemon crash). Guard lives
         // to the end of this method, past the AX write below.
+        // キャッシュから参照を取得して保持し、並行する get_window_state が
+        // 進んでも操作中の要素が有効であるようにする。ガードは
+        // 下の AX 書き込み後も、このメソッドが終了するまで保持する。
         let element_guard = match element_cache.get_element_retained(pid, window_id, element_index)
         {
             Some(e) => e,
@@ -162,6 +179,10 @@ impl Tool for SetValueTool {
         // that the retained element still belongs to the requested exact
         // window immediately before any cursor or AX work; a cache hit alone
         // is not delivery proof after a window lifecycle or Space change.
+        // set_value は常にバックグラウンドで行う、AX による要素の値の変更。
+        // カーソルや AX の操作を始める直前に、保持した要素が指定されたウィンドウに
+        // 今も属することを確認し直す。ウィンドウの状態や操作スペースが変わったあと
+        // では、キャッシュに要素があるだけでは正しい配送の根拠にならない。
         let _mutation_lease = match super::gate_background_window_action(
             pid,
             window_id,
@@ -253,6 +274,10 @@ impl Tool for SetValueTool {
         // the renderer never observes it. Reuse type_text's bounded ancestor
         // check so native browser chrome stays trusted but rendered content is
         // always reported as unverified.
+        // AXValue を読み戻すだけでは Web コンテンツでの変更を確認できない。Chromium、
+        // WebKit、Electron はアクセシビリティ経由で書き込んだ値を返しても、レンダラーに
+        // 変更が届かない場合がある。type_text と同じ上限付き祖先判定を使い、ブラウザーの
+        // ネイティブ UI は信頼しつつ、レンダラーのコンテンツは常に未検証として報告する。
         let ax_echo_surface = super::type_text::target_in_web_area(
             pid,
             Some((element_ptr, Some(element_index))),
@@ -263,6 +288,10 @@ impl Tool for SetValueTool {
         // AXValue writes on popups / sliders can cause reflex activations
         // in Chromium-based apps; the AXPopUpButton path also AXPresses a
         // child option which can trigger app activation in some setups.
+        // Swift の WindowChangeDetector と FocusGuard に対応する、フォーカス移動を抑える処理。
+        // Chromium ベースのアプリでは、ポップアップやスライダーへの AXValue の書き込みが、
+        // 自動的なアプリのアクティブ化を引き起こすことがある。AXPopUpButton 経路は子項目に
+        // も AXPress を実行するので、環境によってはこちらもアクティブ化のきっかけになる。
         let prior_front = apps::frontmost_pid();
         let snapshot = WindowChangeDetector::snapshot(prior_front);
 
@@ -313,6 +342,7 @@ impl Tool for SetValueTool {
 }
 
 // ── Blocking implementation (runs on spawn_blocking thread) ─────────────────
+// spawn_blocking スレッドで実行する同期処理。
 
 /// Outcome of a `set_value` write.
 ///
@@ -323,11 +353,23 @@ impl Tool for SetValueTool {
 /// evidence that the value landed: web content behind an AXWebArea accepts the
 /// write and echoes it back through AXValue while the renderer never observes
 /// it — the same trap `type_text` already documents.
+///
+/// `set_value` による値の書き込み結果。
+///
+/// `verified` は読み戻しを行わない場合に `None`。AXPopUpButton は AXValue を
+/// 書く代わりにメニュー項目を操作するのでこれに該当する。読み戻しを試しても
+/// 書き込みを確認できなければ `Some(false)`。`AXUIElementSetAttributeValue` の
+/// 成功コードだけでは、実際に値が反映された証拠にならない。AXWebArea 配下の
+/// コンテンツは書き込みを受け付けて AXValue から同じ値を返しても、レンダラーが
+/// 変更を認識しないことがある。`type_text` でも同じ制約を説明している。
 struct SetValueOutcome {
     detail: String,
     verified: Option<bool>,
     /// `Some(false)` when the element already held the requested value, so the
     /// write was a no-op. Lets callers distinguish "idempotent" from "applied".
+    ///
+    /// 要素がすでに指定の値だった場合は `Some(false)`。実質的に何も変更し
+    /// なかった場合と、値を新しく適用した場合を呼び出し元で区別できる。
     changed: Option<bool>,
 }
 
@@ -403,6 +445,7 @@ fn set_value_blocking(
     if role == "AXPopUpButton" {
         let element_title = unsafe { copy_string_attr(element, "AXTitle") }.unwrap_or_default();
         // Menu-item selection, not an AXValue write — no read-back to report.
+        // AXValue への書き込みではなくメニュー項目を選択したので、読み戻しの結果は報告しない。
         select_popup_option(
             element,
             element_index,
@@ -430,9 +473,17 @@ fn set_value_blocking(
         // direct writes are rejected (SwiftUI AXSlider rejects every AXValue
         // write with -25200 yet exposes a readable AXValue + increment/decrement
         // actions).
+        // 通常は AXValue に直接書き込む。AXSlider や AXStepper などの数値コントロール
+        // では CFString を渡すと -25201 で拒否され、CFNumber が必要になる。一方、
+        // テキストフィールドは CFString を受け付ける。入力を数値として解析できれば数値の
+        // 書き込みを先に試し、失敗すれば文字列として試す。いずれも拒否された場合に目標値に
+        // 向けて段階的に動かせるよう、数値の目標を引き継ぐ。SwiftUI の AXSlider は AXValue への
+        // 書き込みをすべて -25200 で拒否するが、値の読み取りと増減アクションには対応する。
         let numeric_target = value.trim().parse::<f64>().ok();
         // Read the value before writing so an unchanged field can be reported as
         // idempotent rather than silently indistinguishable from a fresh write.
+        // 書き込む前に元の値を取得し、最初から同じだった場合と、
+        // 新しく書き込まれた場合を区別して報告できるようにする。
         let before = unsafe { copy_string_attr(element, "AXValue") };
         let err = match numeric_target {
             Some(n) => {
@@ -478,6 +529,8 @@ fn set_value_blocking(
         } else if let Some(target) = numeric_target {
             // Both direct writes failed for a numeric target — fall back to
             // stepping the control via AXIncrement / AXDecrement actions.
+            // 数値の目標に対する2通りの直接書き込みが失敗したため、
+            // AXIncrement または AXDecrement でコントロールを段階的に動かす。
             if step_to_value(element, target) {
                 let after = unsafe { copy_string_attr(element, "AXValue") };
                 let (verified, changed) =
@@ -510,6 +563,16 @@ fn set_value_blocking(
 ///   i.e. the element's value did not move. Combined with `verified` this
 ///   separates "already had the requested value" (verified + unchanged) from
 ///   "the write did not take" (unverified + unchanged).
+///
+/// 書き込み後に読み取った AXValue から、何を確認できるか判定する。
+///
+/// `(verified, changed)` の組を返す。
+/// AXValue を読み取れず、書き込みの成功も失敗も確かめられない場合は `verified = None`。
+/// 読み戻した値が要求値と等しければ `verified = Some(true)`。数値コントロールは
+/// 数値として比較するため、要求値 `"25"` はスライダーから返った `"25.0"` にも一致する。
+/// 読み戻した値が書き込み前と等しく、要素の値が変わっていなければ `changed = Some(false)`。
+/// `verified` と組み合わせ、「要求された値をすでに持っていた」（確認済み・
+/// 変化なし）と「書き込みが反映されなかった」（未確認・変化なし）を区別する。
 fn classify_write(
     before: Option<&str>,
     after: Option<&str>,
@@ -543,6 +606,7 @@ fn classify_write(
 }
 
 // ── AXIncrement / AXDecrement stepping fallback ──────────────────────────────
+// AXIncrement／AXDecrement による段階的な代替処理。
 
 /// Step a numeric control toward `target` using its `AXIncrement` /
 /// `AXDecrement` actions. Used only when direct `AXValue` writes are rejected
@@ -551,8 +615,17 @@ fn classify_write(
 ///
 /// Returns `true` once the control's value lands within half of the last
 /// observed step of `target`, `false` if it can't be read or can't be moved.
+///
+/// 数値コントロールを `AXIncrement` または `AXDecrement` で `target` に近付ける。
+/// `AXValue` の直接書き込みが拒否された場合だけ使う。たとえば SwiftUI の
+/// `AXSlider` は `AXValue` を読み取れても設定できず、値を増減するアクションを公開する。
+///
+/// 現在値が `target` から直近に観測したステップ幅の半分以内に
+/// 入ったら `true` を返す。読み取りや移動ができない場合は `false` を返す。
 fn step_to_value(element: AXUIElementRef, target: f64) -> bool {
     // Can't target precisely without feedback — bail if AXValue is unreadable.
+    // 読み戻しがなければ目標値に正確に合わせられないので、
+    // AXValue を読めない場合はここで終了する。
     let mut current = match unsafe { copy_number_attr(element, "AXValue") } {
         Some(v) => v,
         None => return false,
@@ -563,9 +636,15 @@ fn step_to_value(element: AXUIElementRef, target: f64) -> bool {
     // AXIncrement/AXDecrement — otherwise a slider at 0.0 targeting 0.5 would
     // report success without ever moving. The radius widens only after we learn
     // the control's actual step size from an observed value change.
+    // 直近に観測したステップ幅の半分を許容誤差にする。実際に AXIncrement か
+    // AXDecrement で動かして確認する前に「到達」と誤認しないよう、初期値を
+    // ほぼ 0 にする。たとえば現在値 0.0 から 0.5 を目指す際に1回も動かずに成功する
+    // ことを防ぐ。実際の変化からステップ幅が判明したあとで許容範囲を広げる。
     let mut step_radius = f64::EPSILON;
 
     // Hard cap to prevent runaway on a control that never quite converges.
+    // いつまでも目標に収束しないコントロールに対して
+    // 繰り返し続けないよう、回数に上限を設ける。
     for _ in 0..500 {
         if (current - target).abs() <= step_radius {
             return true;
@@ -585,11 +664,14 @@ fn step_to_value(element: AXUIElementRef, target: f64) -> bool {
 
         // The action didn't move the value — the control can't be stepped (or
         // has hit a min/max bound short of target). Stop to avoid looping.
+        // アクションを実行しても値が動かない。段階的な変更に対応しないか、
+        // 目標値に届く前に最小値／最大値に達しているので、ループを打ち切る。
         if next == current {
             return false;
         }
 
         // Refine the stop threshold to half of the actual step the control took.
+        // 直近の操作が実際に値を動かした幅の半分を、停止のしきい値にする。
         let step = (next - current).abs();
         if step > 0.0 {
             step_radius = step / 2.0;
@@ -598,26 +680,42 @@ fn step_to_value(element: AXUIElementRef, target: f64) -> bool {
     }
 
     // Exhausted the iteration cap without converging.
+    // 目標値に収束する前に繰り返し回数の上限に達した。
     (current - target).abs() <= step_radius
 }
 
 // ── AXPopUpButton path ───────────────────────────────────────────────────────
+// AXPopUpButton の処理。
 
 // Popup selection ported from upstream 0.35.4.
+// 上流のバージョン 0.35.4 から移植したポップアップ選択処理。
 /// How long to wait for a popup's menu to publish its items after AXPress.
+///
+/// AXPress のあと、ポップアップメニューが項目を公開するのを待つ時間。
 const POPUP_OPEN_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(2500);
 /// Consecutive unchanged polls that mean the menu has finished filling in.
+///
+/// メニューの読み込みが終わったと判断するために、
+/// 一覧が変化しないことを連続で確認する回数。
 const POPUP_STABLE_POLLS: u32 = 3;
 /// How long a dismissed menu may take to close before Escape is sent.
+///
+/// 閉じるように指示したメニューに Escape を送る前に、自然に閉じるのを待つ時間。
 const POPUP_CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(300);
 const POPUP_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
 /// AX messaging timeout while opening the menu. The target app enters its
 /// menu-tracking loop inside the AXPress, so the call would otherwise block
 /// for the full default timeout (~1.5 s) with the menu already open.
+///
+/// メニューを開く際の AX メッセージのタイムアウト。AXPress の中で
+/// 対象アプリがメニューの追跡ループに入るので、これを設定しないとメニューが
+/// 開いているのに既定のタイムアウト（約1.5秒）まで呼び出しが待たされる。
 const POPUP_PRESS_TIMEOUT_SECONDS: f32 = 0.5;
 
 /// One selectable entry of a popup: the retained AX element plus the title
 /// and value it reports.
+///
+/// ポップアップの選択可能な1項目。保持した AX 要素と、その要素が返すタイトル・値を含む。
 struct PopupOption {
     element: AXUIElementRef,
     title: String,
@@ -625,6 +723,8 @@ struct PopupOption {
 }
 
 /// Release every retained option.
+///
+/// 保持していた全選択肢の参照を解放する。
 fn release_options(options: &[PopupOption]) {
     for option in options {
         unsafe { CFRelease(option.element as _) };
@@ -635,6 +735,11 @@ fn release_options(options: &[PopupOption]) {
 /// child is an `AXMenu` (AppKit `NSPopUpButton`, Chromium `<select>`), that
 /// menu's `AXMenuItem` children. Menus without items yield nothing, so an
 /// unopened popup reads as empty instead of as one untitled option.
+///
+/// AX が公開するポップアップの選択肢を取得する。直接の子が選択肢である場合と、
+/// 子が `AXMenu` でその下の `AXMenuItem` が選択肢である場合（AppKit の
+/// `NSPopUpButton` や Chromium の `<select>`）がある。項目がないメニューは何も
+/// 返さないので、閉じたポップアップが無名の選択肢1件でなく空として読まれる。
 fn popup_options(popup: AXUIElementRef) -> Vec<PopupOption> {
     let mut options = Vec::new();
     for child in unsafe { copy_children(popup) } {
@@ -670,6 +775,9 @@ fn describe_option(element: AXUIElementRef) -> PopupOption {
 
 /// Index of the option whose title or value equals `value`, ignoring case and
 /// surrounding whitespace.
+///
+/// タイトルまたは値が `value` に一致する選択肢の
+/// インデックス。前後の空白と大文字・小文字は区別しない。
 fn matching_option(options: &[(String, String)], value: &str) -> Option<usize> {
     let wanted = value.trim().to_lowercase();
     let mut matches = options
@@ -707,6 +815,10 @@ fn describe_available(options: &[PopupOption]) -> String {
 /// Whether the popup's menu is open right now: an `AXMenu` child that already
 /// lists items. A closed AppKit popup has an empty `AXMenu` (or none), and a
 /// closed Chromium popup lists only its selected item directly.
+///
+/// ポップアップが現在開いているかどうかは、子の `AXMenu` に項目が並んで
+/// いるかで判定する。閉じた AppKit のポップアップは `AXMenu` が空または
+/// 存在せず、閉じた Chromium のポップアップは選択中の1項目だけを直接表示する。
 fn popup_menu_is_open(popup: AXUIElementRef) -> bool {
     let mut open = false;
     for child in unsafe { copy_children(popup) } {
@@ -725,6 +837,10 @@ fn popup_menu_is_open(popup: AXUIElementRef) -> bool {
 /// Close a menu this call opened, without choosing anything. `AXCancel` is
 /// enough for AppKit; Chromium's menu ignores it, so fall back to Escape sent
 /// to the app (the open menu is what receives it).
+///
+/// 今回の呼び出しで開いたメニューを、項目を選ばずに閉じる。
+/// AppKit は `AXCancel` で閉じられる。Chromium のメニューはこれを無視する
+/// ので、アプリに Escape を送って、開いているメニューに受け取らせる。
 fn dismiss_popup_menu(popup: AXUIElementRef, pid: i32) {
     for child in unsafe { copy_children(popup) } {
         let role = unsafe { copy_string_attr(child, "AXRole") }.unwrap_or_default();
@@ -759,6 +875,8 @@ fn select_popup_option(
     if matching_option(&option_pairs(&options), value).is_none() {
         // Safari/WebKit: no AX children while the popup is closed. Set the
         // <select> through the DOM instead of opening a menu.
+        // Safari／WebKit では閉じたポップアップに AX の子要素がないため、
+        // メニューを開かずに DOM 経由で select 要素の値を設定する。
         if options.is_empty() {
             let app_name = crate::apps::get_app_name_for_pid(pid).unwrap_or_default();
             if app_name == "Safari" {
@@ -786,6 +904,15 @@ fn select_popup_option(
         // the messaging timeout fires), so run it on its own thread and read
         // the items as soon as they appear: the menu, and with it the key
         // focus it holds, stays open for the shortest time.
+        // AppKit の NSPopUpButton と Chromium の select 要素は、メニューが開いている間だけ
+        // 一覧を公開する（閉じた Chromium のポップアップは選択中の項目だけ）。メニューを
+        // 開き、一覧が揃うのを待って一致した項目を押し、成否にかかわらず再び閉じる。
+        // メニューの追跡中はキーフォーカスが移るため、バックグラウンドでは
+        // 呼び出し元で設定したガードが利用者の最前面のウィンドウへすぐに戻す。
+        //
+        // AXPress はメニューの追跡ループが終わるか、メッセージの期限に達するまで
+        // 戻らない。そのため専用のスレッドで実行し、項目が現れたらすぐ読み取る。
+        // メニューを開いてキーフォーカスを占める時間を最短にするため。
         let already_open = popup_menu_is_open(element);
         let closed_titles = if already_open {
             Vec::new()
@@ -796,6 +923,8 @@ fn select_popup_option(
         opened_menu = true;
         // A menu left open by an earlier click is already showing its items;
         // pressing again would close it.
+        // 以前のクリックで開いたままのメニューには、すでに
+        // 項目が表示されている。もう一度押すと閉じてしまう。
         if !already_open {
             let popup_address = element as usize;
             press_thread = Some(std::thread::spawn(move || unsafe {
@@ -819,6 +948,8 @@ fn select_popup_option(
             }
             // The menu is open once the list differs from the closed one; it
             // is complete once the list stops changing.
+            // 一覧が閉じた状態と異なれば、メニューは開いたと判断する。
+            // その後、一覧の変化が止まれば項目がすべて揃ったと判断する。
             if !seen.is_empty() && seen != closed_titles {
                 stable_polls = if seen == last_seen {
                     stable_polls + 1
@@ -890,6 +1021,8 @@ fn select_popup_option(
     };
     // The opening AXPress returns once the menu is closed or its timeout
     // fires; wait for it so no AX call outlives this tool call.
+    // メニューを開く AXPress は、メニューが閉じるかタイムアウトすると復帰する。
+    // このツールの呼び出しが終わっても AX 呼び出しだけが残らないよう、復帰を待つ。
     if let Some(press) = press_thread {
         let _ = press.join();
     }
@@ -929,10 +1062,15 @@ mod popup_option_tests {
 }
 
 // ── Safari JavaScript fallback ───────────────────────────────────────────────
+// Safari 用の JavaScript 代替処理。
 
 /// Set an HTML `<select>` value in Safari via `osascript do JavaScript`.
 /// Searches all `<select>` elements for an `<option>` whose text or value matches
 /// `value` (case-insensitive), then sets it and dispatches a `change` event.
+///
+/// Safari の HTML の `<select>` 要素を `osascript do JavaScript` 経由で設定する。
+/// すべての `<select>` から、テキストまたは値が `value` に大文字・小文字を
+/// 区別せず一致する `<option>` を探し、値を設定して `change` イベントを送る。
 fn set_select_via_js(
     element_index: usize,
     element_title: &str,
@@ -942,10 +1080,14 @@ fn set_select_via_js(
     // as the allowed set, matching the Swift reference's percent-encoding approach.
     // This makes the string safe to embed in both a JS single-quoted string
     // (via decodeURIComponent) and an AppleScript double-quoted string.
+    // Swift 参照実装に合わせ、小文字にした値を URL の非予約文字だけを許容する方法で
+    // パーセントエンコードする。これで、JS のシングルクォート文字列（decodeURIComponent で
+    // 復号）と AppleScript のダブルクォート文字列に安全に埋め込める。
     let v_low = value.to_lowercase();
     let v_encoded = percent_encode_unreserved(&v_low);
 
     // JavaScript that matches the Swift reference verbatim.
+    // Swift 参照実装と同一の JavaScript。
     let js = format!(
         "(function(){{\
          var v=decodeURIComponent('{v_encoded}');\
@@ -969,6 +1111,9 @@ fn set_select_via_js(
     // Spawn osascript with a 10-second deadline. A stuck Safari permission
     // prompt or unresponsive renderer can cause wait() to block indefinitely,
     // which would stall the MCP tool handler permanently.
+    // osascript を10秒の制限時間で起動する。Safari の許可ダイアログが
+    // 応答しない場合や、レンダラーが停止している場合には wait() が
+    // 戻らず、MCP のツール処理が止まり続けるおそれがあるため。
     let mut child = std::process::Command::new("osascript")
         .arg("-e")
         .arg(&apple_script)
@@ -1019,9 +1164,13 @@ fn set_select_via_js(
 }
 
 // ── Percent-encoding helper ──────────────────────────────────────────────────
+// パーセントエンコードの補助処理。
 
 /// Percent-encode a string, leaving only unreserved URL characters (`-._~` +
 /// alphanumerics) unencoded.  Matches the Swift reference's approach.
+///
+/// 文字列をパーセントエンコードし、URL の非予約文字（`-._~` と
+/// 英数字）だけをそのまま残す。Swift 参照実装と同じ方式。
 fn percent_encode_unreserved(s: &str) -> String {
     let mut out = String::with_capacity(s.len() * 3);
     for b in s.bytes() {
@@ -1063,6 +1212,8 @@ mod tests {
     fn unreadable_value_reports_neither_verified_nor_changed() {
         // AXValue is not exposed: the write can be neither confirmed nor denied,
         // so the tool must not claim success on the return code alone.
+        // AXValue が公開されていないと、書き込みが成功したか失敗した
+        // か確認できない。戻りコードだけで成功を報告してはならない。
         assert_eq!(
             classify_write(Some("old"), None, "new", false),
             (None, None)
@@ -1082,6 +1233,9 @@ mod tests {
         // Web content behind an AXWebArea accepts the write and echoes a value
         // the renderer never took. A success return code must not be reported
         // as a verified write.
+        // AXWebArea 配下の Web コンテンツは書き込みを受け付け、
+        // レンダラーには適用されていない値をそのまま読み戻せる場合がある。
+        // 戻りコードが成功でも、検証済みの書き込みと報告してはならない。
         assert_eq!(
             classify_write(Some("old"), Some("old"), "new", false),
             (Some(false), Some(false))
@@ -1099,6 +1253,7 @@ mod tests {
     #[test]
     fn numeric_controls_compare_numerically() {
         // AXSlider reports "25.0" for a requested "25".
+        // スライダーが要求値「25」に対して「25.0」を返す場合。
         assert_eq!(
             classify_write(Some("10"), Some("25.000000001"), "25", true),
             (Some(true), Some(true))

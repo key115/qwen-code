@@ -19,6 +19,8 @@ export interface PendingAiTitleCadence {
  * A failed generation resets the committed count so the next meaningful
  * prompt can retry without overwriting a title that already exists.
  */
+// まだタイトルに反映されていない最初のユーザープロンプトから、ローカルでのタイトル生成を始める。
+// 失敗時は確定済みの件数をリセットし、既存のタイトルを上書きせず、次の有意なプロンプトで再試行できるようにする。
 export function getAiTitleCheckOptionsForHumanPromptCount(
   promptCount: number,
 ): AiTitleCheckOptions | null {

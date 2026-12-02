@@ -32,6 +32,12 @@ import static org.mockito.Mockito.verify;
  * through the binding assertions (and the coupling guard for durable); a
  * silent scan-configuration regression (coordinator never reaching the
  * candidate query) turns it red through the batch-read verification.
+ *
+ * 実際の Linux ホストで、周囲の QWEN_MANAGED_AGENT_RUNTIME_* 環境変数を除いて本番の既定構成を
+ * 起動する。構成は local-process、永続登録、信頼済みの再起動復旧である。ここでは 2 つのフラグを
+ * 明示設定しない。どちらかの YAML プレースホルダーの既定値を戻せば、バインディングの検査と、
+ * 永続登録に関しては組み合わせのガードでも失敗する。コーディネーターが候補照会に到達しなくなる
+ * ような走査設定の退行は、バッチ読み取りの検査で検出する。
  */
 @SpringBootTest(properties = {
         "spring.datasource.url=jdbc:h2:mem:runtime-broker-default-on;MODE=MySQL;"
@@ -74,6 +80,7 @@ class RuntimeBrokerDefaultOnTest {
         assertThat(broker.isDurableLocalProcess()).isTrue();
         assertThat(broker.isTrustedLocalRebootRecovery()).isTrue();
         // The scan must actually reach the candidate query, not just no-op.
+        // 走査が何もせず終わることなく、実際に候補を照会したことを確認する。
         ((EmbeddedRuntimeBroker) runtimeWarmer).recoverSavedRuntimes();
         verify(bindingRepository, atLeastOnce()).findRecoveryCandidates(
                 eq("local-process"), isNull(), eq(8));
@@ -84,13 +91,16 @@ class RuntimeBrokerDefaultOnTest {
         // R2-2: the resolver the Broker builds must be registered as a bean, or
         // ManagedAgentService's ObjectProvider yields null and capabilities.terminal
         // is pinned to false in every real deployment.
+        // R2-2。Broker が構築するリゾルバーは Bean として登録する必要がある。登録しないと
+        // ManagedAgentService の ObjectProvider が null を返し、本番のどのデプロイでも
+        // capabilities.terminal が false に固定される。
         var brokerResolver =
                 ((EmbeddedRuntimeBroker) runtimeWarmer).workspaceRuntimeResolver();
         assertThat(brokerResolver).isNotNull();
         assertThat(terminalResolvers.getIfAvailable()).isSameAs(brokerResolver);
     }
 
-    /** Removes the ambient copies of the two documented opt-out variables. */
+    /** Removes the ambient copies of the two documented opt-out variables. （ドキュメントに記載された無効化用の 2 つの変数を周囲の環境から除く。） */
     static class ScrubRuntimeEnv implements ApplicationContextInitializer<ConfigurableApplicationContext> {
         @Override
         public void initialize(ConfigurableApplicationContext context) {
@@ -113,6 +123,10 @@ class RuntimeBrokerDefaultOnTest {
      * finds no {@code ServerContainer} to bind its buffer ceiling to. Publish
      * a stub before the context refreshes; the production defaults under test
      * are untouched.
+     *
+     * モックのサーブレットコンテキストではコンテナの WebSocket 初期化処理が実行されず、ターミナルの
+     * ServletServerContainerFactoryBean はバッファ上限を設定する ServerContainer を見つけられない。
+     * 検証対象である本番の既定値はそのままに、コンテキスト更新前にスタブを公開する。
      */
     static void publishWebSocketContainer(ConfigurableApplicationContext context) {
         if (context instanceof ConfigurableWebApplicationContext webContext

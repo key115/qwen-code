@@ -10,10 +10,13 @@ import url from 'node:url';
 /**
  * Details about a deceptive URL.
  */
+// 見た目が紛らわしい URL の詳細。
 export interface DeceptiveUrlDetails {
   /** The Unicode version of the visually deceptive URL. */
+  // 見た目が紛らわしい URL の Unicode 表記。
   originalUrl: string;
   /** The ASCII-safe Punycode version of the URL. */
+  // ASCII で安全に表せる URL の Punycode 表記。
   punycodeUrl: string;
 }
 
@@ -23,6 +26,7 @@ export interface DeceptiveUrlDetails {
  * @param hostname The hostname to check.
  * @returns true if deceptive markers are found, false otherwise.
  */
+// hostname に非 ASCII 文字または Punycode の目印があるか調べ、見つかれば true を返す。
 function containsDeceptiveMarkers(hostname: string): boolean {
   return (
     // eslint-disable-next-line no-control-regex
@@ -39,6 +43,8 @@ function containsDeceptiveMarkers(hostname: string): boolean {
  * @param urlInput The URL string or URL object to convert.
  * @returns The reconstructed URL string with the hostname in Unicode.
  */
+// URL の文字列またはオブジェクトを、紛らわしさを確認できる Unicode 表記に変換する。
+// WHATWG の URL クラスはホスト名の設定時に自動で Punycode にするため、手作業で組み立て、Unicode のホスト名を持つ URL 文字列を返す。
 export function toUnicodeUrl(urlInput: string | URL): string {
   try {
     const urlObj = typeof urlInput === 'string' ? new URL(urlInput) : urlInput;
@@ -47,6 +53,7 @@ export function toUnicodeUrl(urlInput: string | URL): string {
 
     // Reconstruct the URL manually because the WHATWG URL class automatically
     // Punycodes the hostname if we try to set it.
+    // WHATWG の URL クラスではホスト名を設定すると自動的に Punycode になるため、ここでは URL を手作業で組み立てる。
     const protocol = urlObj.protocol + '//';
     const credentials = urlObj.username
       ? `${urlObj.username}${urlObj.password ? ':' + urlObj.password : ''}@`
@@ -66,6 +73,8 @@ export function toUnicodeUrl(urlInput: string | URL): string {
  * @param urlString The URL string to check.
  * @returns DeceptiveUrlDetails if a potential deceptive URL is detected, otherwise null.
  */
+// urlString のホスト名に非 ASCII 文字がある場合、またはすでに Punycode の場合、紛らわしい URL の可能性を示す DeceptiveUrlDetails を返す。
+// 該当しなければ null。
 export function getDeceptiveUrlDetails(
   urlString: string,
 ): DeceptiveUrlDetails | null {
@@ -86,6 +95,7 @@ export function getDeceptiveUrlDetails(
     };
   } catch {
     // If URL parsing fails, it's not a valid URL we can safely analyze.
+    // 解析に失敗した場合は、安全に調べられる有効な URL ではない。
     return null;
   }
 }
@@ -94,6 +104,8 @@ export function getDeceptiveUrlDetails(
  * Extracts the hostname from a URL string.
  * Returns the raw string if URL parsing fails.
  */
+// URL 文字列からホスト名を取り出す。
+// 解析に失敗したら元の文字列を返す。
 export function safeHostname(urlString: string): string {
   try {
     return new URL(urlString).hostname;

@@ -6,6 +6,9 @@ import java.util.Collection;
  * The Hosted Harness feature tokens behind the connectors' capability checks,
  * each with the feature it builds on, so the single and pooled connectors read
  * one definition.
+ *
+ * 日本語
+ * 各コネクターの機能チェックが使う Hosted Harness の機能トークンと、それぞれが前提とする機能。単独構成とプール構成で同じ定義を参照する。
  */
 enum HarnessFeature {
     APPROVAL_SELECTION("approval-selection/1", null),

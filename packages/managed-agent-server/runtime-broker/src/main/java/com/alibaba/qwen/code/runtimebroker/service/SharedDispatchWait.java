@@ -34,9 +34,14 @@ import static com.alibaba.qwen.code.runtimebroker.service.RuntimeBrokerSupport.u
  *
  * <p>A wait owns its PREPARED row: every exit that cannot hand the row to a
  * dispatch settles it, because nothing else reconciles a PREPARED execution.
+ *
+ * 共有 Workspace のディスパッチ枠を期限付きで待つ処理。RuntimeExecutionDispatcher を定められた
+ * サイズ上限内に保つため、このクラスに分離した。待機処理は自分の PREPARED 行を所有する。
+ * この行をディスパッチに引き渡せない場合は、どの終了経路でも自分で確定する。PREPARED
+ * の実行を照合する処理は他にないためである。
  */
 final class SharedDispatchWait {
-    /** Dispatches a claim this wait owns and completes with its outcome. */
+    /** Dispatches a claim this wait owns and completes with its outcome. （この待機処理が所有する操作権をディスパッチし、その結果で完了する。） */
     interface ClaimDispatcher {
         CompletionStage<Void> dispatch(SessionContext context,
                 ToolExecutionRecord claimed, Map<String, Object> payload,
@@ -83,6 +88,9 @@ final class SharedDispatchWait {
      * Close rejects every queued tick with shutdownNow(), so settle the rows
      * those waits own before unblocking them, or they stay active and fence
      * the binding's release.
+     *
+     * クローズ時には shutdownNow() がキュー内の定期処理をすべて拒否する。待機を解除する前に各待機
+     * 処理が所有する行を確定しないと、アクティブなまま残り、バインディングの解放を妨げる。
      */
     void cancelPendingRequests() {
         awaiting.values().forEach(wait -> {
@@ -91,6 +99,7 @@ final class SharedDispatchWait {
                         "Shared Workspace dispatch failed before claim");
             } catch (RuntimeException | Error ignored) {
                 // Close still has to unblock the caller's wait below.
+                // クローズ処理では引き続き、下で待機中の呼び出し元を解除する必要がある。
             }
             wait.queued().completeExceptionally(unavailable(
                     "runtime_admission_closed", "Runtime broker is closing"));
@@ -106,6 +115,9 @@ final class SharedDispatchWait {
         // the v3 result poll: backoff between attempts and a deadline, so an
         // occupant that never settles answers a conflict instead of retrying
         // forever on the shared coordination thread.
+        // 待機する要求ごとに Future は一つだけ保持し、UNKNOWN の占有者が長く残っても再帰的なチェーンを作
+        // らない。v3 の結果ポーリングと同様に、試行の間隔を徐々に広げ、待機全体に期限を設ける。
+        // 占有者がいつまでも確定しなければ共有の調整スレッドで再試行を続けず競合を返す。
         CompletableFuture<Void> queued = new CompletableFuture<>();
         Awaiting wait = new Awaiting(queued, prepared);
         awaiting.put(prepared.getExecutionCallId(), wait);
@@ -116,6 +128,10 @@ final class SharedDispatchWait {
         // tick discarded by shutdownNow() and never settle its PREPARED row,
         // so re-read closed here: every close either swept this entry or is
         // already visible.
+        // close() は closed を設定し、awaiting を走査してからスケジューラーを停止する。
+        // 走査後に登録された待機処理は、最初の定期処理を shutdownNow() に捨てられると自分の PREPARED
+        // 行を確定できない。そのためここで closed を再度読む。クローズがこの記録を走査済みか、すでに
+        // closed の値を読み取れるかのいずれかになる。
         if (closed.get()) {
             awaiting.remove(prepared.getExecutionCallId(), wait);
             settleStrandedPrepared(prepared, "dispatch_failed",
@@ -141,6 +157,10 @@ final class SharedDispatchWait {
                         // execution first, so the record the caller polls
                         // carries the refusal instead of hanging PREPARED with
                         // no dispatch owner.
+                        // 枠が最後まで空かなかった。下の競合は書き込むだけの Future に渡される（dispatches
+                        // を利用するのは cancelPendingOperations だけ）ため、それだけでは呼び出し側に伝わら
+                        // ない。取り残された PREPARED の実行を先に確定し、呼び出し側がポーリングする記録に拒否を
+                        // 載せる。ディスパッチの所有者がいないまま PREPARED にとどめない。
                         settleStrandedPrepared(prepared, "dispatch_timeout",
                                 "Shared Workspace dispatch slot did not free in time");
                         throw conflict("runtime_execution_conflict",
@@ -160,6 +180,11 @@ final class SharedDispatchWait {
                     // the call over a dispatch that never ran: re-drive it. A
                     // DISPATCHING row under another owner is that attempt's
                     // work, and the wait completes as before.
+                    // この待機処理が操作権をコミットした後、行が EXECUTING になる前にディスパッチが再試行可能
+                    // な形で失敗すると、この Broker の所有する DISPATCHING 行が残る。その更新や照合をするもの
+                    // はない。ここで成功を報告すると、実行されなかったディスパッチで呼び出しが完了してしまう
+                    // ので、改めてディスパッチする。他の所有者に属する DISPATCHING 行ならそれはその所有者の
+                    // 試行の仕事であり、待機処理は従来どおり完了する。
                     if (waiting.getState()
                             == ToolExecutionRecord.State.DISPATCHING
                             && brokerOwnerId.equals(waiting.getDispatchOwner())) {
@@ -205,6 +230,12 @@ final class SharedDispatchWait {
                     // must reschedule like an occupied slot, not terminally
                     // settle a tool that was never attempted. The deadline is
                     // still the single ceiling: every tick re-reads it above.
+                    // 期限前に一時的なストア障害や受付失敗が起きるのは、この待機処理が扱う競合状態に含まれる。
+                    // 枠を占有するディスパッチは、この定期処理が SELECT ... FOR UPDATE で取得しようとする
+                    // バインディング行そのものを保持している。したがってロック待ちタイムアウトが最も起きやすい
+                    // のは、ちょうど枠が使用中のときである。まだ試行していないツールを終端状態にせず、
+                    // 枠が使用中の場合と同様に次の試行をスケジュールする。上限は引き続き唯一の期限で、
+                    // 各定期処理が上で読み直す。
                     if (retryableWaitFailure(error)
                             && clock.instant().isBefore(deadline)
                             && rescheduleTick(this, attempt)) {
@@ -214,6 +245,9 @@ final class SharedDispatchWait {
                     // so the stranded PREPARED row must settle here too or it
                     // hangs the caller's poll and fences the binding's release
                     // forever (the reconciler skips PREPARED rows).
+                    // 例外による終了はいずれも同じ書き込み専用の Future に届く。ここでも取り残された PREPARED
+                    // 行を確定しないと、呼び出し側のポーリングが進まず、バインディングを解放できない状態が
+                    // 続く。照合処理は PREPARED 行を対象にしないためである。
                     try {
                         settleStrandedPrepared(prepared, "dispatch_failed",
                                 "Shared Workspace dispatch failed before claim");
@@ -232,6 +266,10 @@ final class SharedDispatchWait {
             // PREPARED row would otherwise stay active with no owner and fence
             // the binding's release forever. Settle it before propagating,
             // exactly like the tick's own exceptional exit.
+            // 操作権が null と分かった時点から最初のスケジュールまでの間に、ディスパッチと Broker
+            // のクローズが競合することがある。スケジューラーが停止すると、何もしなければ PREPARED
+            // 行が所有者のいないアクティブな状態に残り、バインディングをずっと解放できなくなる。
+            // 定期処理自体の例外終了と同じく、例外を伝える前に行を確定する。
             awaiting.remove(prepared.getExecutionCallId(), wait);
             try {
                 settleStrandedPrepared(prepared, "dispatch_failed",
@@ -248,6 +286,10 @@ final class SharedDispatchWait {
      * Drives a claim this wait owns and completes the wait with its outcome. A
      * claim whose dispatch fails retryably stays DISPATCHING; the next tick
      * re-enters here with the re-read row instead of reporting success.
+     *
+     * この待機処理が所有する操作権でディスパッチを進め、その結果で待機を完了する。
+     * ディスパッチが再試行可能な失敗になれば操作権は DISPATCHING のまま残る。次の定期処理では成功を
+     * 報告せず、読み直した行でここから再び処理する。
      */
     private void redrive(SessionContext context, ToolExecutionRecord claimed,
             Map<String, Object> payload, RuntimePublicationGrant grant,
@@ -268,6 +310,11 @@ final class SharedDispatchWait {
      * retryable 503. Anything else — an unclassified invariant violation, a
      * non-retryable broker refusal or a JVM error — is terminal for this wait,
      * because the waiter owns the PREPARED row.
+     *
+     * ストア障害と再試行可能な拒否は契約上一時的なものとして扱う。最初の試行で同じ失敗が起きた場合も
+     * 行を PREPARED に保ち、再試行可能な 503 を返す。それ以外（未分類の不変条件違反、Broker
+     * による再試行不可の拒否、JVM エラー）は、この待機処理にとっては終端である。待機処理自身が
+     * PREPARED 行を所有するためである。
      */
     private static boolean retryableWaitFailure(Throwable error) {
         Throwable cause = unwrap(error);
@@ -279,6 +326,9 @@ final class SharedDispatchWait {
     /**
      * A closed broker shuts the scheduler down, so a rejected reschedule is
      * itself the terminal signal and the caller must settle the row.
+     *
+     * 閉じた Broker はスケジューラーを停止するため、再スケジュールの拒否がそれ自体で終端を示す。
+     * 呼び出し側が行を確定する必要がある。
      */
     private boolean rescheduleTick(Runnable tick, AtomicInteger attempt) {
         try {

@@ -17,6 +17,7 @@ import {
 /**
  * Creates a mocked Config object with default values and allows overrides.
  */
+// 必要な値だけを上書きできる、既定値付きの Config モックを作る。
 export const createMockConfig = (overrides: Partial<Config> = {}): Config => {
   const getQuestion =
     overrides.getQuestion ?? vi.fn<() => string | undefined>(() => '');
@@ -186,6 +187,7 @@ export const createMockConfig = (overrides: Partial<Config> = {}): Config => {
 /**
  * Creates a mocked LoadedSettings object for tests.
  */
+// テスト用に LoadedSettings のモックを作る。
 export function createMockSettings(
   overrides: Record<string, unknown> = {},
 ): LoadedSettings {

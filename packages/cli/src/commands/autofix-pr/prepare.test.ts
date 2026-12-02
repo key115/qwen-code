@@ -7,6 +7,9 @@
 // Real git (a bare "remote" carrying refs/pull/7/head, a clone of it) around
 // a mocked `gh`. Remote matching is steered because `git remote -v` prints
 // the local path of the bare repository; lib/remote-match.test.ts covers it.
+// gh をテスト用に差し替え、refs/pull/7/head を持つベアの「リモート」とそのクローンには実際の git を使う。
+// git remote -v はベアリポジトリのローカルパスを表示するので、リモートの照合結果をテスト側で指定する。
+// 照合自体は lib/remote-match.test.ts が検証する。
 
 import {
   describe,
@@ -38,12 +41,17 @@ const mocks = vi.hoisted(() => ({
   // Steers `matchRemotes` for a real `git remote -v` listing (several lines:
   // the clone's remotes are local paths); null hands a call to the real
   // matcher, which the push-URL validation uses one synthesized line at a time.
+  // 複数のローカルパスが並ぶ実際の git remote -v の一覧に対する matchRemotes の結果を指定する。
+  // null なら本物の照合処理に渡す。
+  // プッシュ URL の検証では組み立てた行を1つずつこの処理に渡す。
   matched: vi.fn((_owner: string, _remoteV: string): string[] | null => [
     'origin',
   ]),
   stdout: vi.fn((_line: string) => {}),
   // Runs right after a real networkGit call: a concurrent fetch in the
   // user's checkout, for the FETCH_HEAD race.
+  // 実際の networkGit の直後に呼ぶ。
+  // 利用者のチェックアウトでの並行フェッチを再現し、FETCH_HEAD の競合を調べる。
   afterFetch: null as (() => void) | null,
 }));
 
@@ -112,6 +120,8 @@ import { requireWorktree } from './worktree.js';
 import { refusalOf, type RefusalCode } from './refusal.js';
 
 /** A refusal with its code: what the skill acts on. */
+// 拒否の内容とコード。
+// スキルはこのコードに従って動く。
 const refused = (code: RefusalCode, message: RegExp) =>
   expect.objectContaining({ code, message: expect.stringMatching(message) });
 
@@ -242,6 +252,8 @@ describe('runPrepare (real git)', () => {
   // The runner may have no git identity of its own: a commit the test
   // makes in a repository it configures none for (a submodule's checkout)
   // takes this one, while a repository's own config still wins over it.
+  // ランナー自身に Git のユーザー情報がない場合がある。
+  // サブモジュールのチェックアウトなどリポジトリに設定がない場所でテストがコミットするときはこちらを使い、リポジトリ固有の設定があればそちらが優先される。
   const gitHome = mkdtempSync(join(tmpdir(), 'autofix-git-'));
   const gitConfig = join(gitHome, 'config');
   writeFileSync(gitConfig, '[user]\n\tname = t\n\temail = t@example.com\n');
@@ -281,6 +293,8 @@ describe('runPrepare (real git)', () => {
     // The clone's remotes are local paths the real matcher cannot read, so
     // the listing and their push-URL lines are steered; a synthesized line
     // with a GitHub URL goes to the real matcher.
+    // クローンのリモートは実際の照合処理で判別できないローカルパスなので、リモート一覧とプッシュ URL の各行に対する結果をテスト側で決める。
+    // GitHub URL の行を組み立てた場合は本物の照合処理に渡す。
     mocks.matched.mockImplementation((_owner, remoteV) =>
       !remoteV.includes('\n') && remoteV.includes('github.com')
         ? null
@@ -291,11 +305,14 @@ describe('runPrepare (real git)', () => {
     savedSession = process.env['QWEN_CODE_SESSION_ID'];
     process.env['QWEN_CODE_SESSION_ID'] = 'session-a';
     // `runPrepare` without a host falls back to an exported GH_HOST.
+    // ホストを指定しない runPrepare は、環境変数 GH_HOST が公開されていれば使う。
     savedHost = process.env['GH_HOST'];
     delete process.env['GH_HOST'];
     // `watchRoot` roots a daemon session's watch at its own worktree, so a
     // runner that itself runs under `qwen serve` must not leak that into the
     // non-daemon tests: each daemon test sets it explicitly.
+    // watchRoot はデーモンセッションの監視を自身の作業ツリーに置く。
+    // qwen serve 下でテストを実行してもその環境が非デーモン用ケースに漏れないようにし、デーモン用の各テストでは明示的に設定する。
     savedServe = process.env['QWEN_CODE_SERVE'];
     delete process.env['QWEN_CODE_SERVE'];
     process.chdir(clone);
@@ -327,6 +344,9 @@ describe('runPrepare (real git)', () => {
     // its own: the watch roots there, inside it, where the daemon runs the
     // fix agent's commands — not under the clone's main worktree, outside it,
     // where every command would be refused (the b1887512 dead end).
+    // 同じクローンにリンクした作業ツリーも独立したセッションの作業場所になる。
+    // 監視はその中、すなわちデーモンが修正エージェントのコマンドを実行できる場所に置く。
+    // セッションの外にあるメイン作業ツリーの下ではすべてのコマンドを拒否され、b1887512 のように先へ進めない。
     const elsewhere = join(dir, 'elsewhere');
     run(
       clone,
@@ -347,6 +367,7 @@ describe('runPrepare (real git)', () => {
       expect(run(paths.worktreePath, 'rev-parse', 'HEAD')).toBe(headSha);
       expect(lastReport()).toMatchObject({ worktreePath: paths.worktreePath });
       // Nothing was rooted under the main worktree, outside this session.
+      // このセッションの外のメイン作業ツリー配下には、監視のために何も作られていない。
       expect(existsSync(autofixPrPaths(clone, 7).worktreePath)).toBe(false);
     } finally {
       process.chdir(clone);
@@ -372,6 +393,9 @@ describe('runPrepare (real git)', () => {
     // A resume reports the worktree already there, so the refusal has to come
     // before the state is read: otherwise this session is handed a watch whose
     // every command the daemon will refuse.
+    // 監視の基準は作業ツリーの最上位。
+    // 配下のディレクトリで開いたセッションは、自身より上にある監視用作業ツリーでコマンドを実行できない。
+    // 再開は既存の作業ツリーを返すので、状態を読む前に拒否しないと、すべてのコマンドをデーモンが拒否する監視を渡してしまう。
     runPrepare({ pr: 7, repo: 'o/r' });
     const paths = autofixPrPaths(clone, 7);
     const sub = join(clone, 'src', 'deep');
@@ -396,6 +420,9 @@ describe('runPrepare (real git)', () => {
     // The supported migration: cleanup in the old owning worktree keeps the
     // history beside the old state, then a daemon session prepares in a linked
     // worktree. The fresh watch must not forget the comments it already handled.
+    // 対応している移行の流れ。
+    // 旧所有者の作業ツリーで cleanup が元の状態の横に履歴を残し、デーモンセッションがリンクした作業ツリーから新たに監視を準備する。
+    // 新しい監視でも対応済みのコメントを忘れない。
     runPrepare({ pr: 7, repo: 'o/r' });
     const mainPaths = autofixPrPaths(clone, 7);
     writeState(mainPaths.statePath, {
@@ -428,6 +455,8 @@ describe('runPrepare (real git)', () => {
   it('merges PR history across two relocation hops', () => {
     // main handles X; linked A imports X, handles Y; linked B must union both
     // histories ([X, Y]), not import the stale main copy ([X]) first-match.
+    // メインで X に対応し、リンク先 A が X を取り込んで Y に対応したとする。
+    // リンク先 B は最初に見つかったメイン側の古い [X] だけを使わず、両方の履歴を合わせた [X, Y] を取り込む。
     runPrepare({ pr: 7, repo: 'o/r' });
     const mainPaths = autofixPrPaths(clone, 7);
     writeState(mainPaths.statePath, {
@@ -467,11 +496,15 @@ describe('runPrepare (real git)', () => {
     const genuine = realpathSync(clone);
     const repository = { host: 'github.com', owner: 'o', repo: 'r' };
     // prepare confirmed the anchor in the external store, keyed by this clone.
+    // prepare が、このクローンをキーとして外部ストアに信頼の基準を確認・記録した。
     expect(readAnchor(repository, 7)?.trustRoot).toBe(genuine);
     expect(trustAnchor(state)).toBe(genuine);
     // The anchor is clone-specific: a different main worktree resolves to a
     // different, unconfirmed key and fails closed rather than borrowing this
     // clone's confirmation (defense-in-depth against a repointed cwd).
+    // 確認はクローン固有のもの。
+    // 別のメイン作業ツリーは未確認の別キーになるため、元のクローンの確認を流用できず拒否される。
+    // cwd の参照先が変更された場合への追加の保護。
     const other = join(dir, 'other-clone');
     run(dir, 'init', '-q', '-b', 'main', other);
     process.chdir(other);
@@ -483,6 +516,8 @@ describe('runPrepare (real git)', () => {
     }
     // Tampering the state's repository redirects to another unconfirmed key,
     // which fails closed; it cannot borrow the genuine clone's anchor.
+    // 状態にあるリポジトリが変われば、確認に使うキーも別のものになり拒否される。
+    // 元のクローンの信頼情報は流用できない。
     expect(() => trustAnchor({ ...state, repo: 'other' })).toThrow(
       /no confirmed trust anchor/,
     );
@@ -528,6 +563,7 @@ describe('runPrepare (real git)', () => {
     // The production write path validates against trustAnchor(state), which
     // reads the external store (the genuine clone), so the compromised watch is
     // rejected even though the watch gitfile names the replacement.
+    // 本番の書き込み経路は外部ストアにある元のクローンを trustAnchor(state) から取得して検証するため、監視側の参照が変わっていても不正な作業ツリーを拒否する。
     expect(() =>
       requireWorktree(paths, 7, clone, false, trustAnchor(state)),
     ).toThrow(/not to this clone's own entry/);
@@ -541,10 +577,13 @@ describe('runPrepare (real git)', () => {
     expect(readAnchor(repository, 7)?.trustRoot).toBe(genuine);
     // A clone move orphans the anchor keyed by the old root: the current root
     // has none, so the watch fails closed until a resume re-confirms it.
+    // クローンを移動すると旧ルートをキーとした確認が残り、現在のルートには確認がない。
+    // 再開時に改めて確認するまでは安全側に倒して監視を拒否する。
     rmSync(anchorPath(repository, 7, clone), { force: true });
     expect(readAnchor(repository, 7)).toBeNull();
     expect(() => trustAnchor(state)).toThrow(/no confirmed trust anchor/);
     // Resume re-confirms from the current cwd, re-establishing the anchor.
+    // 再開時に現在の cwd から確認し直し、信頼の基準を再設定する。
     runPrepare({ pr: 7, repo: 'o/r' });
     expect(readAnchor(repository, 7)?.trustRoot).toBe(genuine);
   });
@@ -555,17 +594,21 @@ describe('runPrepare (real git)', () => {
     const genuineA = realpathSync(clone);
     expect(readAnchor(repository, 7)?.trustRoot).toBe(genuineA);
     // A second, independent clone confirms its own anchor for the same PR.
+    // 同じ PR について、別の独立したクローンは自分用の基準を確認する。
     const cloneB = join(dir, 'clone-b');
     run(dir, 'init', '-q', '-b', 'main', cloneB);
     const genuineB = realpathSync(cloneB);
     writeAnchor(repository, 7, genuineB);
     // Distinct keys: confirming B neither revokes nor overwrites A's anchor
     // (the repo+PR-only key let the second prepare revoke the first).
+    // クローンごとにキーが異なるため、B の確認で A の基準を取り消したり上書きしたりしない。
+    // リポジトリと PR だけをキーにすると2回目の prepare が最初の確認を無効にしていた。
     expect(anchorPath(repository, 7, genuineA)).not.toBe(
       anchorPath(repository, 7, genuineB),
     );
     expect(readAnchor(repository, 7)?.trustRoot).toBe(genuineA);
     // B reads its own confirmation from its own cwd.
+    // B は自身がいる cwd から、自分の確認記録を読む。
     process.chdir(cloneB);
     try {
       expect(readAnchor(repository, 7)?.trustRoot).toBe(genuineB);
@@ -604,6 +647,7 @@ describe('runPrepare (real git)', () => {
     try {
       runPrepare({ pr: 7, repo: 'o/r' });
       // The newer linked settlement (B) wins over the stale main marker (A).
+      // リンク先の新しい確定状態 B を、メイン側の古いマーカー A より優先する。
       expect(
         readState(autofixPrPaths(linkedN, 7).statePath)!.handledConflictSha,
       ).toBe(headB);
@@ -634,6 +678,8 @@ describe('runPrepare (real git)', () => {
     runCleanup(7, false);
     // Return to main, which still holds its old [X] history: reconciliation
     // must union A's [X,Y], not skip because main has a local history.
+    // 古い履歴 [X] をまだ持つメイン側に戻る。
+    // 履歴があることを理由に飛ばさず、A の [X,Y] との和集合を取る必要がある。
     process.chdir(clone);
     delete process.env['QWEN_CODE_SERVE'];
     runPrepare({ pr: 7, repo: 'o/r' });
@@ -655,6 +701,7 @@ describe('runPrepare (real git)', () => {
     });
     runCleanup(7, false);
     // Age main's history so the linked copy is unambiguously the newest.
+    // リンク側のコピーが明らかに最新になるよう、メイン側の履歴の時刻を古くする。
     const old = new Date(Date.now() - 60_000);
     utimesSync(historyPath(mainPaths, repository), old, old);
     const linkedA = join(dir, 'linkedA');
@@ -664,6 +711,7 @@ describe('runPrepare (real git)', () => {
     runPrepare({ pr: 7, repo: 'o/r' });
     const aPaths = autofixPrPaths(linkedA, 7);
     // A spends the hold: the floor settles into rerunChecks, the hold clears.
+    // A が確保していた枠を使用し、基準となる実行が rerunChecks に確定して保留が解除される。
     writeState(aPaths.statePath, {
       ...readState(aPaths.statePath)!,
       rerunChecks: [floor],
@@ -702,6 +750,7 @@ describe('runPrepare (real git)', () => {
 
   it('takes the worktree and branch back when a hook fails the worktree add', () => {
     // A post-checkout hook that fails leaves the worktree made.
+    // post-checkout フックが失敗しても作成済みの作業ツリーは残る。
     const hooks = join(dir, 'hooks');
     mkdirSync(hooks);
     writeFileSync(join(hooks, 'post-checkout'), '#!/bin/sh\nexit 1\n', {
@@ -714,6 +763,7 @@ describe('runPrepare (real git)', () => {
     expect(existsSync(paths.statePath)).toBe(false);
     expect(run(clone, 'branch', '--list', paths.branch)).toBe('');
     // With the hook fixed, the next prepare works.
+    // フックを直した後の prepare は成功する。
     run(clone, 'config', '--unset', 'core.hooksPath');
     runPrepare({ pr: 7, repo: 'o/r' });
     expect(run(paths.worktreePath, 'rev-parse', 'HEAD')).toBe(headSha);
@@ -771,6 +821,7 @@ describe('runPrepare (real git)', () => {
 
   it('pushes to the head repository URL when the matched remote pushes elsewhere', () => {
     // The fetch side matches the head repository; the push side does not.
+    // フェッチ元は先端側のリポジトリと一致するが、プッシュ先は一致しない。
     run(
       clone,
       'remote',
@@ -791,6 +842,8 @@ describe('runPrepare (real git)', () => {
   it('pushes to the head repository URL when a second remote URL points elsewhere', () => {
     // Two `remote.fork.url` entries and no `pushurl`: git fetches from the
     // first, which the matcher sees, and pushes to both.
+    // remote.fork.url が2件、pushurl が未指定の場合、git は最初の URL からフェッチする。
+    // 照合処理が見るのもその URL だが、プッシュは両方の URL に対して行う。
     run(clone, 'remote', 'add', 'fork', 'https://github.com/contributor/r.git');
     run(
       clone,
@@ -877,6 +930,8 @@ describe('runPrepare (real git)', () => {
   it('reports no uncommitted work on the head branch no checkout has', () => {
     // The local branch whose upstream is the head branch stays, but nothing
     // has it checked out: work in another checkout is not work on that copy.
+    // 先端ブランチを上流とするローカルブランチは残っていても、それをチェックアウトしている作業ツリーはない。
+    // 別のチェックアウト内の変更をこのコピーの作業に数えない。
     run(clone, 'checkout', '-q', '-b', 'scratch');
     writeFileSync(join(clone, 'scratch.txt'), 'work in progress\n');
     runPrepare({ pr: 7, repo: 'o/r' });
@@ -991,6 +1046,7 @@ describe('runPrepare (real git)', () => {
   it('reads a linked checkout of the head branch', () => {
     // The work belongs to a checkout beside this one, so a scan that asked
     // the directory prepare ran in would miss it.
+    // 作業は並んでいる別のチェックアウトにあるので、prepare を実行したディレクトリだけを走査すると見つけられない。
     run(clone, 'checkout', '-q', 'main');
     const linked = join(dir, 'linked');
     run(clone, 'worktree', 'add', '-q', linked, 'feat');
@@ -1014,6 +1070,7 @@ describe('runPrepare (real git)', () => {
     const pushed = run(clone, 'rev-parse', 'HEAD');
     run(clone, 'push', '-q', 'origin', 'feat');
     // GitHub moves the PR head with the branch.
+    // GitHub はブランチが進むと PR の先端も進める。
     run(join(dir, 'bare.git'), 'update-ref', 'refs/pull/7/head', pushed);
     mocks.gh.mockImplementation((...args: string[]) => {
       if (args[0] === 'pr') {
@@ -1034,6 +1091,7 @@ describe('runPrepare (real git)', () => {
     runPrepare({ pr: 7, repo: 'o/r' });
     const answer = mocks.gh.getMockImplementation()!;
     // A resume asks GitHub only about the PR's author and head repository.
+    // 再開時に GitHub に尋ねるのは、PR の作成者と先端側のリポジトリだけ。
     mocks.gh.mockImplementation((...args: string[]) => {
       if (
         args[0] !== 'pr' ||
@@ -1085,6 +1143,8 @@ describe('runPrepare (real git)', () => {
     );
     // An open PR: `failed`, never the `pr_closed` a resume stops a watch
     // on.
+    // 開いている PR の失敗は failed。
+    // 再開時に監視を終了する pr_closed とは区別する。
     let thrown: unknown;
     try {
       runPrepare({ pr: 7, repo: 'o/r' });
@@ -1102,6 +1162,7 @@ describe('runPrepare (real git)', () => {
     const paths = autofixPrPaths(clone, 7);
     const state = readState(paths.statePath)!;
     // The PR's own code wrote the file beside its worktree.
+    // PR 自身のコードが、その作業ツリーの隣にこのファイルを書き込んだ。
     writeState(paths.statePath, {
       ...state,
       remote: 'evil',
@@ -1113,6 +1174,7 @@ describe('runPrepare (real git)', () => {
       pushTarget: state.pushTarget,
     });
     // A repository this clone does not serve is no watch to resume.
+    // このクローンが扱っていないリポジトリの監視は再開しない。
     writeState(paths.statePath, { ...state, owner: 'evil', repo: 'x' });
     mocks.matched.mockImplementation((owner) => (owner === 'evil' ? [] : null));
     expect(() => runPrepare({ pr: 7, repo: 'evil/x' })).toThrow(
@@ -1139,6 +1201,8 @@ describe('runPrepare (real git)', () => {
     expect(readState(paths.statePath)!.authorCanPush).toBe(true);
     // A rate limit says nothing of the author: the resume is refused, and
     // the watch keeps what it recorded.
+    // レート制限からは作成者の権限を判断できない。
+    // 再開を拒否し、それまでの監視記録を保つ。
     permission = () => {
       throw Object.assign(new Error('Command failed: gh api'), {
         stderr: 'gh: API rate limit exceeded (HTTP 403)',
@@ -1149,6 +1213,7 @@ describe('runPrepare (real git)', () => {
     );
     expect(readState(paths.statePath)!.authorCanPush).toBe(true);
     // A take-over that cannot ask GitHub leaves the watch where it was.
+    // 引継ぎ時に GitHub へ問い合わせられなければ、監視は元の所有者に残る。
     process.env['QWEN_CODE_SESSION_ID'] = 'session-b';
     mocks.gh.mockImplementation((...args: string[]) => {
       if (args[0] === 'pr') throw new Error('connection reset');
@@ -1159,6 +1224,7 @@ describe('runPrepare (real git)', () => {
     );
     expect(readState(paths.statePath)!.sessionId).toBe('session-a');
     // A 404 is the answer for someone who is not a collaborator.
+    // コラボレーターではない利用者についての応答は 404。
     process.env['QWEN_CODE_SESSION_ID'] = 'session-a';
     mocks.gh.mockImplementation(answer);
     permission = () => {
@@ -1186,6 +1252,7 @@ describe('runPrepare (real git)', () => {
     runPrepare({ pr: 7, repo: 'o/r' });
     expect(readState(paths.statePath)!.authorCanPush).toBe(false);
     // The PR's own code ran beside the state file and wrote it.
+    // PR 自身のコードが状態ファイルの隣で実行され、そのファイルを書き込んだ。
     writeState(paths.statePath, {
       ...readState(paths.statePath)!,
       authorCanPush: true,
@@ -1250,6 +1317,7 @@ describe('runPrepare (real git)', () => {
       handledConflictSha: headSha,
       pushCount: 4,
       // The head is the watch's own push: the checks keep their count.
+      // PR の先端は監視自身がプッシュしたもので、各チェックの回数はそのまま維持する。
       pushedShas: [headSha],
       summarizedSha: headSha,
       failingChecks: [
@@ -1263,6 +1331,7 @@ describe('runPrepare (real git)', () => {
         },
       ],
       // `resume` starts this task again after the rebuild.
+      // 作業ツリーを作り直した後、resume はこのタスクを再開する。
       watch: { every: 5, reply: false, instructions: 'keep the API' },
       needsHuman: [{ sha: headSha, at: '2026-10-25T00:00:00.000Z', text: 'x' }],
     };
@@ -1275,11 +1344,14 @@ describe('runPrepare (real git)', () => {
     expect(existsSync(paths.worktreePath)).toBe(true);
     // The history and the budgets survive: a removed worktree must not
     // reset the push count or the re-runs already spent.
+    // 作業ツリーを削除しても履歴と回数枠は保持する。
+    // プッシュ回数やすでに使った再実行枠をリセットしない。
     expect(readState(paths.statePath)).toMatchObject({
       handledCommentIds: ['C1'],
       ...budgets,
     });
     // A start that is cancelled now must not clean the watch up.
+    // この時点で開始を取り消しても、監視を片付けない。
     expect(lastReport()).toMatchObject({ resumed: false, recreated: true });
   });
 
@@ -1305,6 +1377,8 @@ describe('runPrepare (real git)', () => {
       ],
     });
     // The PR head is no push of the watch's, as `sync` adopting it would see.
+    // PR の先端は監視自身のプッシュではない。
+    // sync がその先端を採用する場合と同じ状態。
     runPrepare({ pr: 7, repo: 'o/r' });
     expect(readState(paths.statePath)).toMatchObject({
       lastKnownHeadSha: headSha,
@@ -1326,6 +1400,7 @@ describe('runPrepare (real git)', () => {
   it("reports whether the PR's author could push", () => {
     runPrepare({ pr: 7, repo: 'o/r' });
     // The user's own PR.
+    // 利用者自身の PR。
     expect(lastReport()).toMatchObject({ authorCanPush: true });
     const paths = autofixPrPaths(clone, 7);
     const restart = () => {
@@ -1400,6 +1475,7 @@ describe('runPrepare (real git)', () => {
       deferredRuns: [50],
     });
     // Not another repository's PR of the same number.
+    // 同じ番号でも別のリポジトリの PR ではないことを確認する。
     execFileSync('git', ['worktree', 'remove', '--force', paths.worktreePath], {
       cwd: clone,
     });
@@ -1430,6 +1506,7 @@ describe('runPrepare (real git)', () => {
       't <t@example.com>',
     );
     // The user's clone has the submodule checked out.
+    // 利用者のクローンではサブモジュールがチェックアウト済み。
     run(clone, 'config', 'user.email', 't@example.com');
     run(clone, 'config', 'user.name', 't');
     run(
@@ -1450,6 +1527,7 @@ describe('runPrepare (real git)', () => {
       'always',
     );
     // The PR records a submodule commit its author never pushed.
+    // PR が参照しているサブモジュールのコミットを作成者はプッシュしていない。
     const src = join(dir, 'src');
     run(
       src,
@@ -1583,6 +1661,7 @@ describe('runPrepare (real git)', () => {
       pushCount: 3,
     });
     // A /clear started a new session.
+    // /clear によって新しいセッションが開始された。
     process.env['QWEN_CODE_SESSION_ID'] = 'session-b';
     runPrepare({ pr: 7, repo: 'o/r', takeOver: true });
     expect(lastReport()).toMatchObject({ resumed: true, tookOver: true });
@@ -1592,11 +1671,13 @@ describe('runPrepare (real git)', () => {
       pushCount: 3,
     });
     // The session it was taken from is refused now.
+    // 監視を引き渡した元のセッションからの操作は以後拒否される。
     process.env['QWEN_CODE_SESSION_ID'] = 'session-a';
     expect(() => runPrepare({ pr: 7, repo: 'o/r' })).toThrow(
       /watched by another session \(session-b\)/,
     );
     // Another repository's PR of the same number is never taken over.
+    // 番号が同じでも別のリポジトリの PR の監視は引き継がない。
     expect(() => runPrepare({ pr: 7, repo: 'x/r', takeOver: true })).toThrow(
       /is a watch of/,
     );
@@ -1608,6 +1689,8 @@ describe('runPrepare (real git)', () => {
     const state = readState(paths.statePath)!;
     expect(Date.parse(state.preparedAt!)).not.toBeNaN();
     // Reported as recorded: a later prepare of the PR is another watch.
+    // 記録されたとおりの結果を報告する。
+    // 後で同じ PR を prepare したものは別の監視。
     expect(lastReport()).toMatchObject({
       preparedAt: state.preparedAt,
       host: 'github.com',
@@ -1650,6 +1733,7 @@ describe('runPrepare (real git)', () => {
     });
     // A refusal leaves the watch with the session that has it, whose gate
     // goes on as before.
+    // 拒否されたら監視は元の所有セッションに残り、その gate は従来どおり動く。
     expect(() => runPrepare({ pr: 7, repo: 'o/r', takeOver: true })).toThrow(
       /is merged/,
     );
@@ -1665,11 +1749,13 @@ describe('runPrepare (real git)', () => {
     runPrepare({ pr: 7, repo: 'o/r' });
     const paths = autofixPrPaths(clone, 7);
     // The worktree is gone, so prepare goes on to make it again.
+    // 作業ツリーがなくなっているので prepare はそのまま再作成へ進む。
     run(clone, 'worktree', 'remove', '--force', paths.worktreePath);
     const answer = mocks.gh.getMockImplementation()!;
     mocks.gh.mockImplementation((...args: string[]) => {
       if (args[0] === 'pr') {
         // Another session takes the watch over while this one reads the PR.
+        // このセッションが PR を読んでいる間に、別のセッションが監視を引き継ぐ。
         writeState(paths.statePath, {
           ...readState(paths.statePath)!,
           sessionId: 'session-b',
@@ -1719,6 +1805,8 @@ describe('runPrepare (real git)', () => {
   describe('--in-place', () => {
     // The bare's HEAD is feat (src was on it when the bare was cloned), so
     // the clone already sits on feat, tracking origin/feat, at the PR head.
+    // ベアクローンを作った時点で元の src は feat にいたため、ベア側の HEAD は feat。
+    // クローンもすでに PR の先端で origin/feat を追跡する feat をチェックアウトしている。
     const statePath = () => autofixPrPaths(clone, 7).statePath;
 
     it("prepares the user's checkout: no worktree, no branch of its own", () => {
@@ -1731,6 +1819,7 @@ describe('runPrepare (real git)', () => {
         lastKnownHeadSha: headSha,
       });
       // One-shot --in-place does not record watch consent, so schedule refuses it.
+      // 1回だけの --in-place は継続監視の同意を記録しないため、schedule は拒否する。
       expect(state.inPlaceWatch).toBeUndefined();
       expect(() => runSchedule({ pr: 7, every: 5 })).toThrow(
         /one-shot in-place watch/,
@@ -1743,6 +1832,7 @@ describe('runPrepare (real git)', () => {
       expect(existsSync(autofixPrPaths(clone, 7).worktreePath)).toBe(false);
       expect(run(clone, 'branch', '--list', 'qwen-autofix/pr-7')).toBe('');
       // The checkout did not move.
+      // チェックアウトは移動していない。
       expect(run(clone, 'rev-parse', 'HEAD')).toBe(headSha);
     });
 
@@ -1793,6 +1883,8 @@ describe('runPrepare (real git)', () => {
       const behind = run(clone, 'rev-parse', 'HEAD');
       runPrepare({ pr: 7, repo: 'o/r', inPlace: true });
       // The first round's sync fast-forwards; prepare itself moves nothing.
+      // 最初の周期の sync が早送りする。
+      // prepare 自体は何も動かさない。
       expect(run(clone, 'rev-parse', 'HEAD')).toBe(behind);
       expect(readState(statePath())!.lastKnownHeadSha).toBe(headSha);
     });
@@ -1839,6 +1931,7 @@ describe('runPrepare (real git)', () => {
       }
       expect(message).toMatch(/in-place watch/);
       // Cleanup is the only way forward; a bare --in-place retry is not.
+      // 次へ進むには cleanup が必要で、--in-place だけで再試行しても解決しない。
       expect(message).toMatch(/cleanup 7/);
       expect(message).toMatch(/then prepare again/);
       expect(readState(statePath())!.inPlace).toBe(true);
@@ -1847,6 +1940,7 @@ describe('runPrepare (real git)', () => {
     it('reads the PR head from a private ref, not the shared FETCH_HEAD', () => {
       // A concurrent fetch in the user's checkout (an IDE's autofetch)
       // overwrites FETCH_HEAD between prepare's fetch and its read.
+      // 利用者のチェックアウトで IDE の自動フェッチなどが並行して走り、prepare のフェッチと読み取りの間に FETCH_HEAD を上書きする。
       mocks.afterFetch = () => {
         run(clone, 'fetch', '-q', 'origin', 'main');
       };
@@ -1874,6 +1968,8 @@ describe('runPrepare (real git)', () => {
       });
       // No remote of this clone serves the contributor's fork: pushTarget
       // falls back to a URL, which git can never track as an upstream.
+      // このクローンでコントリビューターのフォークを指すリモートがなければ、pushTarget は URL になる。
+      // git は URL をそのまま上流ブランチとして追跡できない。
       mocks.matched.mockImplementation((owner) =>
         owner === 'contributor' ? [] : ['origin'],
       );
@@ -1891,6 +1987,7 @@ describe('runPrepare (real git)', () => {
           injected = true;
           // A full in-place start completes while the classic call is
           // between its first state read and its lock.
+          // 従来形式の呼び出しが最初の状態読み取りからロック取得へ進む間に、in-place の開始処理が最後まで完了する。
           runPrepare({ pr: 7, repo: 'o/r', inPlace: true });
         }
         return answer(...args);
@@ -1950,6 +2047,7 @@ describe('runPrepare (real git)', () => {
       runPrepare({ pr: 7, repo: 'o/r', inPlace: true });
       const first = readState(statePath())!;
       // Preserve recorded watch options and history across resume.
+      // 再開しても記録済みの監視オプションと履歴を維持する。
       writeFileSync(
         statePath(),
         JSON.stringify({
@@ -1989,6 +2087,7 @@ describe('runPrepare (real git)', () => {
         handledCommentIds: ['IC_1'],
       });
       // Neither HEAD nor the uncommitted file was touched.
+      // HEAD も未コミットのファイルも変わっていない。
       expect(run(clone, 'rev-parse', 'HEAD')).toBe(localTip);
       expect(existsSync(join(clone, 'wip.txt'))).toBe(true);
     });
@@ -1997,6 +2096,7 @@ describe('runPrepare (real git)', () => {
       runPrepare({ pr: 7, repo: 'o/r', inPlace: true });
       const first = readState(statePath())!;
       // Same-session --take-over does not report tookOver.
+      // 同じセッションで --take-over を指定しても tookOver とは報告しない。
       runPrepare({ pr: 7, repo: 'o/r', inPlace: true, takeOver: true });
       expect(lastReport()).toMatchObject({
         inPlace: true,
@@ -2059,6 +2159,7 @@ describe('runPrepare (real git)', () => {
       ).toThrow(/watch of github\.com\/o\/r/);
 
       // A linked worktree of the same clone cannot hijack the main checkout's in-place watch.
+      // 同じクローンのリンク先の作業ツリーが、メインチェックアウトの in-place 監視を引き継がないようにする。
       const linked = join(dir, 'linked');
       run(clone, 'worktree', 'add', '-q', linked, 'main');
       process.chdir(linked);
@@ -2074,6 +2175,7 @@ describe('runPrepare (real git)', () => {
     it('refreshes headRefName and branch when resuming after a PR head-branch rename', () => {
       runPrepare({ pr: 7, repo: 'o/r', inPlace: true });
       // Rename the PR head branch on remote and locally to feat2.
+      // リモートとローカルの両方で PR の先端ブランチを feat2 に改名する。
       const bare = join(dir, 'bare.git');
       run(bare, 'branch', '-m', 'feat', 'feat2');
       run(clone, 'fetch', '-q', 'origin', '--prune');
@@ -2107,6 +2209,7 @@ describe('runPrepare (real git)', () => {
         branch: 'feat2',
       });
       // Subsequent worktree/branch verification matches the renamed branch.
+      // 以後の作業ツリー・ブランチの確認は改名後のブランチに一致する。
       expect(() =>
         requireWorktree(
           {
@@ -2128,6 +2231,7 @@ describe('runPrepare (real git)', () => {
       expect(readState(statePath())!.authorCanPush).toBe(true);
       expect(readState(statePath())!.inPlaceWatch).toBe(true);
       // PR author is now an external contributor without write access.
+      // PR の作成者は書き込み権限のない外部のコントリビューターになっている。
       mocks.gh.mockImplementation((...args: string[]) => {
         if (args[0] === 'pr') {
           return JSON.stringify(
@@ -2156,6 +2260,7 @@ describe('runPrepare (real git)', () => {
 
     it('refuses under the lock when a watch lands in a sibling worktree during in-place prepare', () => {
       // Switch main checkout off feat so a linked worktree can hold feat.
+      // リンク先の作業ツリーで feat を使えるように、メインのチェックアウトを別のブランチに切り替える。
       run(clone, 'checkout', '-q', 'main');
       const linked = join(dir, 'linked-race');
       run(clone, 'worktree', 'add', '-q', linked, 'feat');
@@ -2167,6 +2272,7 @@ describe('runPrepare (real git)', () => {
           if (!planted) {
             planted = true;
             // Another process starts a watch in the main worktree mid-flight.
+            // 処理中に別のプロセスがメイン作業ツリーで監視を開始する。
             mkdirSync(dirname(mainStatePath), { recursive: true });
             writeState(mainStatePath, {
               version: 1,
@@ -2220,6 +2326,7 @@ describe('runPrepare (real git)', () => {
         );
 
         // Move the checkout directory: the old anchor key no longer matches.
+        // チェックアウトのディレクトリを移動すると、以前の信頼情報のキーは一致しなくなる。
         process.chdir(dir);
         renameSync(movedBase, movedDest);
         process.chdir(movedDest);
@@ -2325,6 +2432,7 @@ describe('runPrepare (real git)', () => {
     it('fetches an advanced remote PR head on in-place resume so localCopy distinguishes behind from unknown', () => {
       runPrepare({ pr: 7, repo: 'o/r', inPlace: true, watch: true });
       // Advance PR head in the bare remote from a second clone while our checkout stays behind.
+      // 手元のチェックアウトは遅れたまま、別のクローンからベアリモートの PR の先端を進める。
       const bare = join(dir, 'bare.git');
       const other = join(dir, 'other-adv');
       run(dir, 'clone', '-q', '-b', 'feat', bare, other);
@@ -2349,6 +2457,7 @@ describe('runPrepare (real git)', () => {
         localWorkUnknown: false,
       });
       // Private ref received the new head while state.lastKnownHeadSha stayed at the old one for sync to adopt.
+      // 非公開の参照は新しい先端を受け取るが、state.lastKnownHeadSha は以前の値を保ち、sync が後から新しい先端を取り込む。
       expect(
         run(clone, 'rev-parse', `${autofixPrPaths(clone, 7).headRef}^{commit}`),
       ).toBe(newHead);
@@ -2428,6 +2537,8 @@ describe('runPrepare (real git)', () => {
       }
 
       // Negative control: a tracked file for PR #70 must not block PR #7.
+      // 番号の異なる場合の対照。
+      // PR #70 用の追跡ファイルが PR #7 を妨げることはない。
       run(clone, 'rm', '-q', prev);
       mkdirSync(join(clone, '.qwen', 'tmp'), { recursive: true });
       writeFileSync(
@@ -2546,6 +2657,7 @@ describe('runPrepare (real git)', () => {
         /tracked by git/,
       );
       // State was not updated inside the lock after the mid-flight stage.
+      // 途中でステージされた後は、ロック内でも状態を更新していない。
       expect(readState(statePath())!.baseRefName).toBe(before.baseRefName);
     });
   });

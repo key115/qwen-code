@@ -143,6 +143,13 @@ describe('modelConfigUtils', () => {
       // `openai` selection to openai-responses, which has no DEFAULT_MODELS
       // entry — the session would then run a wire and fallback model id that
       // no config file contains.
+      //
+      // 日本語
+      // model.name、--model、モデル用の環境変数がいずれもない場合、通信方式の解決処理の
+      // モデル未指定の分岐では、無関係な wireApi:'responses' の項目によって
+      // `openai` が DEFAULT_MODELS に存在しない openai-responses に切り替わり得る。
+      // そうなると、セッションはどの設定ファイルにもない通信方式と
+      // 代替モデル ID の組み合わせを使う。
       const result = resolveCliGenerationConfig({
         argv: {},
         settings: {
@@ -300,6 +307,9 @@ describe('modelConfigUtils', () => {
     beforeEach(() => {
       vi.resetModules();
       // Start with a clean env - getAuthTypeFromEnv only checks auth-related vars
+      //
+      // 日本語
+      // 環境変数を空の状態から始める。getAuthTypeFromEnv が確認するのは認証関連の変数だけ。
       process.env = {};
     });
 
@@ -357,6 +367,10 @@ describe('modelConfigUtils', () => {
     it('should return USE_OPENAI when the model is given via QWEN_MODEL', () => {
       // QWEN_MODEL is a valid USE_OPENAI model var (see AUTH_ENV_MODEL_VARS),
       // so a config that sets it instead of OPENAI_MODEL must still resolve.
+      //
+      // 日本語
+      // AUTH_ENV_MODEL_VARS にあるとおり、QWEN_MODEL は USE_OPENAI で有効なモデル用の変数。
+      // OPENAI_MODEL の代わりに指定する設定でも、モデルを解決できる必要がある。
       process.env['OPENAI_API_KEY'] = 'test-key';
       process.env['QWEN_MODEL'] = 'qwen3-coder-plus';
       process.env['OPENAI_BASE_URL'] =
@@ -369,6 +383,9 @@ describe('modelConfigUtils', () => {
       process.env['OPENAI_API_KEY'] = 'test-key';
       process.env['OPENAI_MODEL'] = 'gpt-4';
       // Missing OPENAI_BASE_URL
+      //
+      // 日本語
+      // OPENAI_BASE_URL がない。
 
       expect(getAuthTypeFromEnv()).toBeUndefined();
     });
@@ -389,6 +406,9 @@ describe('modelConfigUtils', () => {
     it('should return undefined when Gemini env vars are incomplete', () => {
       process.env['GEMINI_API_KEY'] = 'test-key';
       // Missing GEMINI_MODEL
+      //
+      // 日本語
+      // GEMINI_MODEL がない。
 
       expect(getAuthTypeFromEnv()).toBeUndefined();
     });
@@ -446,6 +466,9 @@ describe('modelConfigUtils', () => {
     it('should return undefined when Google env vars are incomplete', () => {
       process.env['GOOGLE_API_KEY'] = 'test-key';
       // Missing GOOGLE_MODEL
+      //
+      // 日本語
+      // GOOGLE_MODEL がない。
 
       expect(getAuthTypeFromEnv()).toBeUndefined();
     });
@@ -462,6 +485,9 @@ describe('modelConfigUtils', () => {
       process.env['ANTHROPIC_API_KEY'] = 'test-key';
       process.env['ANTHROPIC_MODEL'] = 'claude-3';
       // Missing ANTHROPIC_BASE_URL
+      //
+      // 日本語
+      // ANTHROPIC_BASE_URL がない。
 
       expect(getAuthTypeFromEnv()).toBeUndefined();
     });
@@ -473,6 +499,9 @@ describe('modelConfigUtils', () => {
       process.env['OPENAI_BASE_URL'] = 'https://api.openai.com';
 
       // QWEN_OAUTH is checked first, so it should be returned even when other auth vars are set
+      //
+      // 日本語
+      // QWEN_OAUTH は最初に確認されるため、ほかの認証変数が設定されていても返されるはず。
       expect(getAuthTypeFromEnv()).toBe(AuthType.QWEN_OAUTH);
     });
 
@@ -834,6 +863,9 @@ describe('modelConfigUtils', () => {
         generationConfig: { samplingParams: { temperature: 0.5 } },
       };
       // Stored under the custom key `idealab`, NOT under `openai`.
+      //
+      // 日本語
+      // `openai` ではなく、カスタムキーの `idealab` に保存される。
       const settings = makeMockSettings({
         modelProviders: {
           idealab: [modelProvider],
@@ -857,6 +889,10 @@ describe('modelConfigUtils', () => {
 
       // Without the reverse lookup, modelProviders['openai'] is empty and the
       // custom provider's envKey would be lost.
+      //
+      // 日本語
+      // 逆引きがなければ modelProviders['openai'] は空で、
+      // カスタムプロバイダーの envKey が失われる。
       expect(vi.mocked(resolveModelConfig)).toHaveBeenCalledWith(
         expect.objectContaining({ modelProvider }),
       );
@@ -869,6 +905,9 @@ describe('modelConfigUtils', () => {
           idealab: [{ id: 'qwen3.7-max' }],
         } as unknown as Settings['modelProviders'],
         // No providerProtocol entry for `idealab`.
+        //
+        // 日本語
+        // `idealab` に対応する providerProtocol 項目がない。
       });
 
       vi.mocked(resolveModelConfig).mockReturnValue({
@@ -1037,6 +1076,11 @@ describe('modelConfigUtils', () => {
         // The IdeaLab provider (not the first-listed Token Plan) must be passed
         // to resolveModelConfig, which is what makes sources.baseUrl.kind become
         // 'modelProviders' and lets syncAfterAuthRefresh keep it after refresh.
+        //
+        // 日本語
+        // 最初に列挙された Token Plan ではなく、IdeaLab プロバイダーを
+        // resolveModelConfig に渡す必要がある。これで sources.baseUrl.kind が
+        // 'modelProviders' になり、認証の更新後も syncAfterAuthRefresh で維持できる。
         expect(vi.mocked(resolveModelConfig)).toHaveBeenCalledWith(
           expect.objectContaining({ modelProvider: ideaLab }),
         );
@@ -1096,6 +1140,12 @@ describe('modelConfigUtils', () => {
         // stale lower-scope value on merge; the resolver must treat '' as "no
         // baseUrl" and fall back to the first id match rather than matching a
         // provider whose baseUrl is literally empty.
+        //
+        // 日本語
+        // 選択を解除すると model.baseUrl: '' を保存する。マージ時に下位スコープの
+        // 古い値を上書きするため。解決処理では '' をベース URL なしとして扱い、
+        // 文字どおりベース URL が空のプロバイダーを探すのではなく、
+        // ID が最初に一致した項目を使う。
         mockResolved();
         const settings = makeMockSettings({
           model: { name: 'qwen3.7-max', baseUrl: '' },
@@ -1134,6 +1184,9 @@ describe('modelConfigUtils', () => {
         });
 
         // argv-resolved model uses id-only lookup → first match.
+        //
+        // 日本語
+        // argv から解決したモデルは ID だけで検索し、最初に一致した項目を使う。
         expect(vi.mocked(resolveModelConfig)).toHaveBeenCalledWith(
           expect.objectContaining({ modelProvider: tokenPlan }),
         );
@@ -1166,6 +1219,10 @@ describe('modelConfigUtils', () => {
 
       // Both read-side strip sites: the bare id is used for the provider
       // lookup and passed through to resolveModelConfig as settings.model.
+      //
+      // 日本語
+      // 読み取り側の両方で接尾部を除く。プロバイダーの検索には ID の本体を使い、
+      // resolveModelConfig にはその ID を settings.model として渡す。
       expect(vi.mocked(resolveModelConfig)).toHaveBeenCalledWith(
         expect.objectContaining({
           modelProvider,
@@ -1609,6 +1666,9 @@ describe('modelConfigUtils', () => {
       });
 
       // process.env is filtered: model env vars stripped since model came from settings
+      //
+      // 日本語
+      // モデルが設定ファイルから得られたため、process.env からモデル関連の変数を除く。
       expect(vi.mocked(resolveModelConfig)).toHaveBeenCalledWith(
         expect.objectContaining({
           env: expect.not.objectContaining({
@@ -1753,6 +1813,9 @@ describe('modelConfigUtils', () => {
     });
 
     // Case A: settings.model.name wins over OPENAI_MODEL when it matches a modelProvider
+    //
+    // 日本語
+    // ケース A。settings.model.name が modelProvider と一致する場合は、OPENAI_MODEL より優先する。
     it('Case A: should use settings.model.name for modelProvider lookup even when OPENAI_MODEL is set', () => {
       const argv = {};
       const settingsProvider: ProviderModelConfig = {
@@ -1787,6 +1850,9 @@ describe('modelConfigUtils', () => {
       });
 
       // settings.model.name should win - modelProvider should be settingsProvider
+      //
+      // 日本語
+      // settings.model.name が優先され、modelProvider は settingsProvider になるはず。
       expect(vi.mocked(resolveModelConfig)).toHaveBeenCalledWith(
         expect.objectContaining({
           modelProvider: settingsProvider,
@@ -1795,6 +1861,9 @@ describe('modelConfigUtils', () => {
     });
 
     // Case B: OPENAI_MODEL is honored when settings.model.name is not set
+    //
+    // 日本語
+    // ケース B。settings.model.name が未設定なら OPENAI_MODEL を使う。
     it('Case B: should use OPENAI_MODEL when settings.model.name is not set', () => {
       const argv = {};
       const envProvider: ProviderModelConfig = {
@@ -1827,6 +1896,9 @@ describe('modelConfigUtils', () => {
       });
 
       // OPENAI_MODEL should be used since settings.model.name is not set
+      //
+      // 日本語
+      // settings.model.name が未設定なので OPENAI_MODEL を使うはず。
       expect(vi.mocked(resolveModelConfig)).toHaveBeenCalledWith(
         expect.objectContaining({
           modelProvider: envProvider,
@@ -1835,6 +1907,9 @@ describe('modelConfigUtils', () => {
     });
 
     // Edge Case 1: argv.model overrides everything including settings.model.name and OPENAI_MODEL
+    //
+    // 日本語
+    // 境界例 1。argv.model は settings.model.name や OPENAI_MODEL を含むすべての指定より優先する。
     it('Edge Case 1: argv.model should override settings.model.name and OPENAI_MODEL', () => {
       const argv = { model: 'cli-model' };
       const cliProvider: ProviderModelConfig = {
@@ -1874,6 +1949,9 @@ describe('modelConfigUtils', () => {
     });
 
     // Edge Case 2: QWEN_MODEL is used as final fallback when OPENAI_MODEL is not set
+    //
+    // 日本語
+    // 境界例 2。OPENAI_MODEL が未設定なら、最後の代替として QWEN_MODEL を使う。
     it('Edge Case 2: QWEN_MODEL should be used as fallback when OPENAI_MODEL is not set', () => {
       const argv = {};
       const qwenProvider: ProviderModelConfig = {
@@ -1912,6 +1990,9 @@ describe('modelConfigUtils', () => {
     });
 
     // Edge Case 3: OPENAI_MODEL over QWEN_MODEL when both are set and settings.model.name is not set
+    //
+    // 日本語
+    // 境界例 3。settings.model.name が未設定で、OPENAI_MODEL と QWEN_MODEL が両方あれば OPENAI_MODEL を優先する。
     it('Edge Case 3: OPENAI_MODEL should win over QWEN_MODEL when both set', () => {
       const argv = {};
       const openAIProvider: ProviderModelConfig = {
@@ -1958,6 +2039,9 @@ describe('modelConfigUtils', () => {
     });
 
     // Edge Case 4: Non-OpenAI auth should ignore OPENAI_MODEL
+    //
+    // 日本語
+    // 境界例 4。OpenAI 以外の認証では OPENAI_MODEL を無視する。
     it('Edge Case 4: non-OpenAI auth should ignore OPENAI_MODEL', () => {
       const argv = {};
       const settingsProvider: ProviderModelConfig = {
@@ -1993,6 +2077,9 @@ describe('modelConfigUtils', () => {
     });
 
     // Edge Case 5: settings.model.name does NOT fall back to OPENAI_MODEL when unmatched
+    //
+    // 日本語
+    // 境界例 5。settings.model.name に一致する項目がなくても OPENAI_MODEL に切り替えない。
     it('Edge Case 5: settings.model.name should NOT fall back to OPENAI_MODEL when unmatched', () => {
       const argv = {};
       const envProvider: ProviderModelConfig = {
@@ -2024,6 +2111,9 @@ describe('modelConfigUtils', () => {
       });
 
       // settings.model.name takes precedence even when unmatched - no provider fallback
+      //
+      // 日本語
+      // 一致するプロバイダーがなくても settings.model.name を優先し、別のプロバイダーには切り替えない。
       expect(vi.mocked(resolveModelConfig)).toHaveBeenCalledWith(
         expect.objectContaining({
           modelProvider: undefined,
@@ -2032,6 +2122,9 @@ describe('modelConfigUtils', () => {
     });
 
     // Integration test: settings.model.name unmatched + OPENAI_MODEL matched
+    //
+    // 日本語
+    // 結合テスト。settings.model.name には一致せず、OPENAI_MODEL には一致する場合。
     it('Integration: settings.model.name wins over OPENAI_MODEL even when unmatched', () => {
       const argv = {};
       const settings = makeMockSettings({
@@ -2050,6 +2143,9 @@ describe('modelConfigUtils', () => {
 
       // Mock resolveModelConfig to simulate real behavior:
       // modelProvider.id > cli.model > env > settings.model
+      //
+      // 日本語
+      // resolveModelConfig をモックして、実際の優先順位を再現する。
       vi.mocked(resolveModelConfig).mockImplementation((input) => {
         const model =
           input?.modelProvider?.id ||
@@ -2077,6 +2173,9 @@ describe('modelConfigUtils', () => {
       });
 
       // settings.model.name should be used (no provider found, so modelProvider is undefined)
+      //
+      // 日本語
+      // settings.model.name を使うはず。プロバイダーが見つからないため、modelProvider は undefined。
       expect(result.model).toBe('custom-model');
     });
 
@@ -2084,6 +2183,10 @@ describe('modelConfigUtils', () => {
       it('[Regression] settings.model.name must NOT be overridden by OPENAI_MODEL', () => {
         // This is the core bug: settings.model.name (set via /model)
         // must take precedence over OPENAI_MODEL.
+        //
+        // 日本語
+        // 不具合の中心は、/model で設定した settings.model.name が
+        // OPENAI_MODEL より優先されなければならない点。
         const settings = makeMockSettings({
           model: { name: 'settings-model' },
         });
@@ -2091,6 +2194,9 @@ describe('modelConfigUtils', () => {
         const env = { OPENAI_MODEL: 'env-model', OPENAI_API_KEY: 'key' };
 
         // Mock: settings.model.name should be used, not OPENAI_MODEL
+        //
+        // 日本語
+        // モックでは OPENAI_MODEL ではなく settings.model.name を使う。
         vi.mocked(resolveModelConfig).mockImplementation(() => ({
           config: { model: 'settings-model', apiKey: 'key', baseUrl: '' },
           sources: {
@@ -2108,6 +2214,9 @@ describe('modelConfigUtils', () => {
 
         expect(result.model).toBe('settings-model');
         // Verify OPENAI_MODEL was filtered from env passed to resolveModelConfig
+        //
+        // 日本語
+        // resolveModelConfig に渡す env から OPENAI_MODEL が除かれたことを確認する。
         const callArgs = vi.mocked(resolveModelConfig).mock.calls[0][0];
         expect(callArgs.env?.['OPENAI_MODEL']).toBeUndefined();
       });
@@ -2133,6 +2242,9 @@ describe('modelConfigUtils', () => {
         });
 
         // OPENAI_MODEL should NOT be filtered (it's the source of the model)
+        //
+        // 日本語
+        // OPENAI_MODEL がモデルの指定元なので、除外してはいけない。
         const callArgs = vi.mocked(resolveModelConfig).mock.calls[0][0];
         expect(callArgs.env?.['OPENAI_MODEL']).toBe('env-model');
       });
@@ -2160,6 +2272,9 @@ describe('modelConfigUtils', () => {
 
         expect(result.model).toBe('argv-model');
         // Both settings and env should be filtered when argv.model is set
+        //
+        // 日本語
+        // argv.model を設定した場合は、設定と環境変数の両方からモデル指定を除外する。
         const callArgs = vi.mocked(resolveModelConfig).mock.calls[0][0];
         expect(callArgs.env?.['OPENAI_MODEL']).toBeUndefined();
       });
@@ -2183,6 +2298,9 @@ describe('modelConfigUtils', () => {
         });
 
         // QWEN_MODEL should be passed to resolveModelConfig
+        //
+        // 日本語
+        // resolveModelConfig に QWEN_MODEL が渡るはず。
         const callArgs = vi.mocked(resolveModelConfig).mock.calls[0][0];
         expect(callArgs.env?.['QWEN_MODEL']).toBe('qwen-model');
       });
@@ -2217,6 +2335,9 @@ describe('modelConfigUtils', () => {
         });
 
         // For non-OpenAI auth, OPENAI_MODEL should not be in the model resolution
+        //
+        // 日本語
+        // OpenAI 以外の認証では、モデルの解決に OPENAI_MODEL を含めない。
         expect(result.model).toBe('claude-3');
         const callArgs = vi.mocked(resolveModelConfig).mock.calls[0][0];
         expect(callArgs.env?.['OPENAI_MODEL']).toBeUndefined();

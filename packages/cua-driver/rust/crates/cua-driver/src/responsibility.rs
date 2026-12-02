@@ -140,6 +140,11 @@ pub fn reexec_disclaimed_if_needed() {
     // terminal signals to the foreground process group, or read `$?` still see
     // the same behavior. The child shares our process group (no
     // POSIX_SPAWN_SETPGROUP), so Ctrl-C reaches it directly.
+    // 責任プロセスの継承を解除した子が実際に `serve` を実行する。子の終了を待ち、
+    // その終了状態を返すことで、前面で起動したときの意味を維持する。`serve` の終了を
+    // 待つ呼び出し元、前面のプロセスグループに端末シグナルを転送する呼び出し元、
+    // `$?` を読む呼び出し元からは同じ動作に見える。子は親と同じプロセスグループに
+    // 属する（POSIX_SPAWN_SETPGROUP を指定しない）ので、Ctrl-C は子に直接届く。
     let mut status: libc::c_int = 0;
     loop {
         let waited = unsafe { libc::waitpid(child_pid, &mut status, 0) };
@@ -151,6 +156,9 @@ pub fn reexec_disclaimed_if_needed() {
             // Can't reap the child (already reaped, or ECHILD). The child owns
             // the daemon either way; exit cleanly rather than fall through and
             // double-run `serve` in this process.
+            // 子の終了状態を回収できない場合（すでに回収済み、または ECHILD）。
+            // どちらでもデーモンの実行は子が引き受けているため、ここでは
+            // 正常終了する。親プロセスで `serve` を重ねて実行するのを避ける。
             tracing::debug!("responsibility disclaim: waitpid failed: {err}");
             std::process::exit(0);
         }

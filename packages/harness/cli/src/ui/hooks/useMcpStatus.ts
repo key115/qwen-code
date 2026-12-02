@@ -45,6 +45,7 @@ export function useMcpStatus(config: Config) {
   }, [config]);
 
   // We are ready if discovery has completed, OR if it hasn't even started and there are no servers.
+  // 検出が終わった場合、または検出がまだ始まっておらずサーバーもない場合は準備完了。
   const isMcpReady =
     discoveryState === MCPDiscoveryState.COMPLETED ||
     (discoveryState === MCPDiscoveryState.NOT_STARTED && mcpServerCount === 0);

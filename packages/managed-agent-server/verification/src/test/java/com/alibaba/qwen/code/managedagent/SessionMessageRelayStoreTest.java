@@ -24,6 +24,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** H4d-b: the message relay's ledger and the journal reads behind the
+ *
+ * H4d-b。メッセージリレーの台帳と、子リレーの完了判定が根拠とするジャーナルの読み取りを H2 の
+ * MySQL モードで検証する。
  * child relay's completion rule, over H2 in MySQL mode. */
 @SpringBootTest(properties = {
         "spring.datasource.url=jdbc:h2:mem:session-message-relay;"
@@ -52,7 +55,7 @@ class SessionMessageRelayStoreTest {
         extension("session_message", sessionId, messageId, state, body);
     }
 
-    /** A member's outbound command entry, as the open team tools commit it. */
+    /** A member's outbound command entry, as the open team tools commit it. （チーム用ツールがコミットする形式の、メンバーが送信したコマンドの項目。） */
     private void command(String sessionId, String commandId, String state,
             String body) {
         extension("session_command", sessionId, commandId, state, body);
@@ -64,6 +67,7 @@ class SessionMessageRelayStoreTest {
         resource(sessionId, resource, body.getBytes(StandardCharsets.UTF_8));
         // Each record opens at its own journal sequence, in insert order,
         // as a Session's commits do.
+        // セッションのコミットと同様に、各レコードは挿入順に固有のジャーナルシーケンスで開く。
         long sequence = IDS.incrementAndGet();
         jdbc.update("INSERT INTO ma_session_record"
                         + " (tenant_id,"
@@ -99,7 +103,7 @@ class SessionMessageRelayStoreTest {
                 TENANT, sessionId, resourceId, bytes.length, "a".repeat(64), bytes);
     }
 
-    /** One journal transaction holding the given event lines. */
+    /** One journal transaction holding the given event lines. （指定されたイベント行を収めた 1 つのジャーナルトランザクション。） */
     private void journal(String sessionId, long revision, String... events) {
         StringBuilder lines = new StringBuilder();
         for (String event : events) {
@@ -162,6 +166,7 @@ class SessionMessageRelayStoreTest {
         assertThat(page).containsExactlyInAnyOrder("msg_planned",
                 "msg_waiting");
         // Another worker's live lease hides the rows from it.
+        // 別のワーカーの有効なリースによって、これらの行はこのワーカーからは見えない。
         assertThat(store.findPendingMessages("owner-b", 1_000, 50).stream()
                 .map(PendingMessage::messageId))
                 .doesNotContain("msg_waiting");
@@ -201,6 +206,9 @@ class SessionMessageRelayStoreTest {
     // A cancelled entry's leftover relaying row never gets another scan
     // (HANDOVER_SQL no longer sees the record), so it must not hold the
     // younger command behind it; a classified row never holds either.
+    // 同一送信元のコマンドは、未分類の行が planned または accepting のレコードに対応する間だけ厳密な
+    // 順序で通る。キャンセル済み項目に残った relaying 行は、HANDOVER_SQL がすでにレコードを検出しない
+    // ため再走査されない。後発のコマンドを待たせてはならず、分類済みの行も同様である。
     @Test
     void ordersCommandsByTheirOpenWindowOnly() {
         String sender = UUID.randomUUID().toString();
@@ -226,6 +234,9 @@ class SessionMessageRelayStoreTest {
     // is a digest, so a later command may sort before an earlier one. And
     // an older entry discovery has not opened a row for yet still holds
     // the younger one back.
+    // 古さはハッシュ ID の表記でなくコミット順で決める。コマンド ID はダイジェストなので後のコマンドが
+    // 辞書順で先になることがある。また、発見処理がまだ台帳行を開いていない先行項目も後発項目を待
+    // たせる。
     @Test
     void ordersCommandsByCommitOrderAndCountsAnEntryWithoutARow() {
         String sender = UUID.randomUUID().toString();
@@ -250,7 +261,7 @@ class SessionMessageRelayStoreTest {
                 + "\"childRunId\":\"r\",\"messageId\":\"" + messageId + "\"}";
     }
 
-    /** The ids of the sender's older messages the store reports owed. */
+    /** The ids of the sender's older messages the store reports owed. （ストアが未処理と判定した、この送信元の先行メッセージの ID。） */
     private List<String> olderOwed(String sender, String messageId) {
         return store.olderOwedMessages(TENANT, sender, messageId).stream()
                 .map(resource -> records.readResource(TENANT, sender,
@@ -263,6 +274,9 @@ class SessionMessageRelayStoreTest {
     // A message waits behind the sender's older ones that still owe their
     // handover or receipt: older by commit order, never the hashed id's
     // spelling, and only while the record and its row are both open.
+    // メッセージは、同一送信元の先行メッセージが引き渡しまたは受領を待つ間、その後ろで待機する。
+    // 先後はハッシュ ID の表記でなくコミット順で決まり、待つのはレコードとその行が両方とも未完了の間
+    // だけである。
     @Test
     void listsTheSendersOlderMessagesStillOwedByCommitOrder() {
         String sender = UUID.randomUUID().toString();
@@ -273,6 +287,8 @@ class SessionMessageRelayStoreTest {
         message(sender, "msg_w_unknown", "unknown", owed("msg_w_unknown"));
         // Rows the relay finished with, over records still owing: a closed
         // sender's or target's leftovers, never scanned again.
+        // 未処理のレコードに対応していても、リレー側の処置は完了した行。終了した送信元または宛先の残存行
+        // で、再走査されない。
         message(sender, "msg_v_done", "accepting", owed("msg_v_done"));
         message(sender, "msg_u_orphaned", "planned", owed("msg_u_orphaned"));
         command(sender, "cmd_open", "planned", "{\"route\":\"to_parent\"}");
@@ -295,6 +311,8 @@ class SessionMessageRelayStoreTest {
         assertThat(olderOwed(sender, "msg_y_accepting")).isEmpty();
         // An entry past the attempt bound holds nothing, even before its
         // give-up landed on a sender that takes no further revision.
+        // 試行上限を超えた項目は何も待たせない。それ以上のリビジョンを受け入れない送信元に断念の記録が
+        // まだ届いていない場合も同じである。
         String bound = "UPDATE ma_delivery SET attempt_count = ?"
                 + " WHERE source_session_id = ? AND delivery_id = ?";
         byte[] accepting = "msg_y_accepting".getBytes(StandardCharsets.UTF_8);
@@ -311,6 +329,8 @@ class SessionMessageRelayStoreTest {
     // One commit can open several entries at the same millisecond: the
     // handover page then takes them in commit order, so the younger one
     // never meets the older one still owed.
+    // 1 コミットが同じミリ秒に複数の項目を開始することがある。引き渡しページはコミット順に取り出す
+    // ため、後発項目を処理する時点で先行項目が未処理のまま残ることはない。
     @Test
     void pagesASendersSameMillisecondEntriesInCommitOrder() {
         String sender = UUID.randomUUID().toString();
@@ -345,8 +365,10 @@ class SessionMessageRelayStoreTest {
         assertThat(advanced.state()).isEqualTo("delivered");
         assertThat(advanced.targetSessionId()).isEqualTo("target-1");
         // A forward step keeps the failures it was preceded by counted.
+        // 処理が次の段階に進んでも、それまでの失敗回数を保持する。
         assertThat(advanced.attempts()).isEqualTo(1);
         // An expired lease yields the row to the next worker.
+        // リースが失効すると、次のワーカーが行を取得できる。
         assertThat(store.claim(TENANT, sender, "msg_1", "owner-b", 64_000,
                 40_000)).isNotNull();
     }
@@ -354,6 +376,8 @@ class SessionMessageRelayStoreTest {
     // Two workers read the same expired lease; the first renews it. The
     // second, deciding from its stale read, must meet that fresh lease
     // rather than take the row over as well.
+    // 2 ワーカーが同じ失効済みリースを読み、先のワーカーが更新する。古い読み取り結果で判断している後の
+    // ワーカーにも更新後のリースが適用され、同じ行を引き継いではならない。
     @Test
     void anExpiredLeaseIsWonByOneOfTwoWorkersThatReadIt() {
         String sender = UUID.randomUUID().toString();
@@ -407,12 +431,14 @@ class SessionMessageRelayStoreTest {
         message(parent, "msg_c", "accepted",
                 received("run-1", "msg_c:message"));
         // A given-up entry the relay ended on its sender holds nothing.
+        // リレーが送信元で断念済みとして終えた項目は何も待たせない。
         message(parent, "msg_d", "unknown", outbound("to_child", "run-1"));
         message(parent, "msg_f", "accepted",
                 "{\"direction\":\"inbound\",\"route\":\"to_parent\","
                         + "\"childRunId\":\"run-1\"}");
         message(child, "msg_e", "accepting", outbound("to_parent", "run-1"));
         // The received one names its input, for the journal cross-check.
+        // 受信済みの項目には入力が明記され、ジャーナルとの照合に使える。
         assertThat(records.edgeMessages(TENANT, parent, "run-1", child))
                 .isEqualTo(new JdbcChildResultRelayStore.EdgeMessages(2, 3,
                         List.of("msg_c:message")));
@@ -420,6 +446,8 @@ class SessionMessageRelayStoreTest {
         // An entry the message relay gave up on holds nothing, even when
         // the give-up's own sender step never landed (a child that takes no
         // further revision): past the bound, then classified.
+        // メッセージリレーが断念した項目は何も待たせない。それ以上のリビジョンを受け入れない子で、
+        // 断念を送信元に記録する段階が成立しなかった場合も同じである。上限を超えた後、分類済みとなる。
         store.claim(TENANT, child, "msg_e", "owner-a", 31_000, 1_000);
         jdbc.update("UPDATE ma_delivery SET attempt_count"
                 + " = ? WHERE source_session_id = ? AND delivery_id = 'msg_e'",
@@ -441,6 +469,7 @@ class SessionMessageRelayStoreTest {
         assertThat(records.childOwesHandover(TENANT, child)).isTrue();
         // A closed child's outbox is orphaned and never moves again: it
         // holds neither the settlement nor the close.
+        // 終了済みの子の送信箱は処理元を失い、以後進まない。確定もクローズも待たせない。
         session(child, "CLOSED");
         assertThat(records.edgeMessages(TENANT, parent, "run-1", child)
                 .undelivered()).isEqualTo(1);
@@ -469,6 +498,8 @@ class SessionMessageRelayStoreTest {
 
     // A ledger row still `relaying` over an accepted entry lost its advance
     // after the sender's step committed: it is waiting, never stranded.
+    // 受理済み項目に対する台帳行が relaying のままなら、送信元側の段階はコミットされたが、その後の状態
+    // 更新を失ったことを表す。待機状態として扱い、回復不能とはみなさない。
     @Test
     void pagesAnAcceptedEntryWhoseLedgerAdvanceWasLost() {
         String sender = UUID.randomUUID().toString();
@@ -485,6 +516,7 @@ class SessionMessageRelayStoreTest {
                 settled("turn-api", "completed", 10));
         journal(child, 2, input("msg_1:message", "session_message"));
         // A Monitor's waiting input neither holds the child nor decides it.
+        // Monitor の待機中の入力は子を待たせず、その結果を決める根拠にもならない。
         journal(child, 3, input("mon:notify:1", "monitor"));
         JournalTurns pending = records.journalTurns(TENANT, child);
         assertThat(pending.pendingMessageInputs()).isEqualTo(1);
@@ -504,12 +536,16 @@ class SessionMessageRelayStoreTest {
         assertThat(idle.lastActivityAt()).isEqualTo(30);
         // Any event is activity, not only inputs and settlements: a long
         // turn's model attempts and tool steps keep it alive.
+        // 入力や確定に限らず、すべてのイベントを活動とみなす。長いターンでも、モデル呼び出しの試行や
+        // ツールの各段階が続く限り活動中である。
         journal(child, 5, "{\"kind\":\"model.attempt\",\"occurredAt\":50,"
                 + "\"payload\":{\"attemptId\":\"a\",\"state\":\"started\"}}");
         assertThat(records.journalTurns(TENANT, child).lastActivityAt())
                 .isEqualTo(50);
         // A resident Session's lease renewal is not the child's work: it
         // would keep a blocked child alive forever.
+        // 常駐セッションのリース更新は子自身の作業ではない。活動として扱うと、ブロックされた子を永久に
+        // 活動中とみなしてしまう。
         journal(child, 6, "{\"kind\":\"activation.changed\",\"occurredAt\":90,"
                 + "\"payload\":{\"phase\":\"active\"}}");
         assertThat(records.journalTurns(TENANT, child).lastActivityAt())
@@ -538,6 +574,8 @@ class SessionMessageRelayStoreTest {
                 settled("msg_3:message", "completed", 5));
         // As the API Turn's output_text parts join: adjacent text runs
         // concatenate, a thought between them starts a new line.
+        // API のターンで output_text の各パートを結合する規則と同じで、隣り合うテキストは連結し、
+        // 間に思考のパートがあれば改行する。
         assertThat(records.journalTurnText(TENANT, child, "msg_3:message"))
                 .isEqualTo("first half\nsecond");
     }
@@ -547,6 +585,7 @@ class SessionMessageRelayStoreTest {
         String child = UUID.randomUUID().toString();
         byte[] whole = chatRecord("msg_2:message", "审阅通过");
         // Split inside a multi-byte character: parts join as bytes.
+        // マルチバイト文字の途中で分割した場合も、各パートをバイト列として結合する。
         int cut = new String(whole, StandardCharsets.UTF_8)
                 .indexOf("审") + 4;
         resource(child, "part-1", Arrays.copyOfRange(whole, 0, cut));

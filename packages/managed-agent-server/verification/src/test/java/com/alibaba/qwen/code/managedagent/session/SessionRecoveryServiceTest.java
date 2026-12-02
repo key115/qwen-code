@@ -68,10 +68,13 @@ class SessionRecoveryServiceTest {
                 null);
         // The obligation projections the sealed-head proof reads. Empty by
         // default: a cleanly suspended Session owes nothing.
+        // 封印された先頭レコードを根拠に判定するときに読む、未処理の義務の投影。正常に休止したセッション
+        // には義務がないため、既定では空にする。
         jdbc.execute("CREATE TABLE ma_turn (tenant_id VARCHAR, session_id VARCHAR, status VARCHAR,"
                 + " is_submission_attempted BOOLEAN, harness_event_epoch VARCHAR)");
         // The record and ref arms are keyed by (tenant_id, session_id), the
         // prefix every index on those tables leads with.
+        // 記録と参照を扱う両分岐のキーは (tenant_id, session_id)。各テーブルの全索引もこの組で始まる。
         jdbc.execute("CREATE TABLE ma_session_record (tenant_id VARCHAR, session_id VARCHAR,"
                 + " record_kind VARCHAR, runtime_state VARCHAR)");
         jdbc.execute("CREATE TABLE ma_resource_ref (resource_id VARCHAR,"
@@ -121,6 +124,10 @@ class SessionRecoveryServiceTest {
     // presence or absence of a Harness cache entry. A sealed head alone is not
     // that proof — a refused load closes its writer the same way — so the
     // ready arm also needs the wake projection and the obligation checks.
+    // 休止状態の永続的な証明（docs/design/2026-11-18-managed-suspension-recovery-view.md）。
+    // 表示の根拠は永続状態であり、Harness にキャッシュがあるかどうかではない。読み込み拒否でも同様に
+    // 書き込み主体が閉じるため、封印済みの先頭レコードだけでは証明にならない。準備完了の分岐では起床の
+    // 投影と未処理の義務も確認する。
     private void sealCleanly() {
         jdbc.update("UPDATE ma_session_head SET state = 'SEALED', activation_phase = 'released',"
                 + " activation_head_revision = 5, journal_revision = 5,"
@@ -138,6 +145,8 @@ class SessionRecoveryServiceTest {
 
     // A parked Turn reads as running whether its seal certificate is current
     // or a later writer acquisition has already cleared it.
+    // 保留中のターンは、封印の証明が最新の場合も、後から書き込み権を取得した主体がすでに証明を消した
+    // 場合も、実行中として表示する。
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
     void anActionParkedTurnReportsItsActiveTurnWithoutHarnessEvidence(boolean certified) {
@@ -179,6 +188,8 @@ class SessionRecoveryServiceTest {
         sealCleanly();
         // The refused load's acquisition cleared the stamp; its bare seal
         // leaves the same sealed, released, current-projection head.
+        // 拒否された読み込みが書き込み権を取得した際に印を消した。その後単に封印しただけでも、
+        // 先頭レコードは同じく封印・解放済みで投影が最新の状態になる。
         jdbc.update("UPDATE ma_session_head SET is_wake_pending = 1, wake_seal_revision = NULL");
         var recovery = service.query("tenant", "actor", "session");
         assertThat(recovery.nextTurnAllowed()).isFalse();
@@ -223,6 +234,9 @@ class SessionRecoveryServiceTest {
     // certifies it at the sealed revision, so the control plane may call a
     // Session ready while its certified background run and cleanup debt are
     // still unsettled. Without the certificate the same rows still block.
+    // フェーズ3b §4.8。バックグラウンドの証拠を実行単位で調べた書き込み主体が、封印したリビジョンで
+    // その結果を証明する。そのため証明済みのバックグラウンド実行と後片付け義務が未確定でも、
+    // 制御プレーンはセッションを準備完了と判定できる。証明がなければ同じ行は引き続き準備完了を妨げる。
     private void oweBackgroundWork() {
         jdbc.update("INSERT INTO ma_session_record VALUES ('tenant', 'session', 'DOMAIN', 'ready')");
         jdbc.update("INSERT INTO ma_resource VALUES ('tenant', 'session', 'debt', 'REFERENCED')");
@@ -242,6 +256,8 @@ class SessionRecoveryServiceTest {
 
     // S4 (#18149): a parked wake-started Turn has no Turn row, and the wake
     // scan resumes it at its due time; its own owed cleanup is certified work.
+    // S4（#18149）。起床処理で開始され保留中のターンにはターン行がなく、予定時刻に起床の走査が再開
+    // する。自身に残った後片付けは証明の対象に含まれる作業である。
     @Test
     void aWakeParkedSealIsReadyWhileItsTurnOwesCleanup() {
         sealCleanly();
@@ -290,6 +306,8 @@ class SessionRecoveryServiceTest {
         sealCleanly();
         // A terminal run projects a null runtime_state, and a confirmed debt
         // drops its REFERENCED ref: neither is owed work any more.
+        // 終端の実行は runtime_state が null として投影され、確認済みの義務からは REFERENCED
+        // の参照が外れる。どちらも以後は未処理の作業に数えない。
         jdbc.update("INSERT INTO ma_session_record VALUES (\'tenant\', \'session\', \'DOMAIN\', NULL)");
         jdbc.update("INSERT INTO ma_resource VALUES ('tenant', 'session', 'debt', 'RELEASED')");
         jdbc.update("INSERT INTO ma_resource_ref VALUES (\'debt\', \'tenant\', \'session\', \'HOSTED_CLEANUP\')");
@@ -300,6 +318,8 @@ class SessionRecoveryServiceTest {
 
     // #17538: when a replica has no live evidence, a native terminal can
     // still prove that the Harness settled this Turn.
+    // #17538。レプリカに稼働中の証拠がなくても、ネイティブの終端記録があれば Harness がこのターンを
+    // 確定したことを証明できる。
     private void terminalEvent(String sourceKey) {
         jdbc.update("INSERT INTO ma_public_event VALUES ('tenant', 'session', 'turn', 'SESSION', 1, ?)",
                 sourceKey);
@@ -483,6 +503,8 @@ class SessionRecoveryServiceTest {
     void aSealedHeadWithoutAReleasedActivationKeepsTheEvidenceDrivenArms() {
         // A bare writers:seal reaches this shape too, so it is not a sequence
         // violation the view can name: it stays on the conservative arms.
+        // writers:seal だけでもこの形に達するため、表示側で特定できる順序違反とは言えない。
+        // 慎重な判定の分岐にとどめる。
         jdbc.update("UPDATE ma_session_head SET state = 'SEALED', activation_phase = 'active',"
                 + " activation_head_revision = 5, journal_revision = 5,"
                 + " is_wake_pending = 0, wake_head_revision = 5");
@@ -586,6 +608,9 @@ class SessionRecoveryServiceTest {
     // A warm replica's Harness observation must not change what the operator
     // recheck answers for an active Turn, nor whether it offers a recheck at
     // all: both replicas decide from the durable native terminal.
+    // 稼働中のターンについて、Harness を観測できるレプリカであることが、運用者の再確認結果や再確認操作
+    // を提示するかどうかに影響してはならない。両レプリカとも永続化したネイティブの終端記録から判断
+    // する。
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void activeTurnRecheckAgreesOnColdAndWarmReplicas(boolean warm) {
@@ -609,6 +634,8 @@ class SessionRecoveryServiceTest {
     // The public view of an active Turn that already has a journaled native
     // terminal must not let a warm replica's Harness observation decide it:
     // settlement pending follows the journal on both replicas.
+    // ネイティブの終端がジャーナルに記録済みの有効ターンでは、キャッシュを持つレプリカの Harness
+    // 観測で公開表示を決めてはならない。両レプリカで確定待ちの判定はジャーナルに従う。
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void anActiveTurnWithAJournaledNativeTerminalReadsSettlementPendingOnBothReplicas(boolean warm) {
@@ -628,6 +655,8 @@ class SessionRecoveryServiceTest {
 
     // The durable native terminal outranks a Harness report on both replicas,
     // so the settlement reason cannot depend on who can see the attachment.
+    // どちらのレプリカでも永続化したネイティブの終端記録が Harness の報告に優先する。
+    // したがって確定理由は、どちらが接続を参照できるかに依存しない。
     @Test
     void aJournaledNativeTerminalOutranksAHarnessReportOnTheActiveTurn() {
         turn("RUNNING", AgentStateStore.RUNTIME_RECOVERY_BLOCKED);
@@ -644,6 +673,8 @@ class SessionRecoveryServiceTest {
     // Without a journaled terminal, an active Turn's view is the same on both
     // replicas even when one of them can read a verifiable Harness settlement:
     // every public view decides from durable state, on both replicas.
+    // ジャーナルに終端記録がない場合、一方のレプリカだけが検証可能な Harness の確定結果を読めても、
+    // 有効ターンの表示は両方で同じになる。すべての公開表示はどちらのレプリカでも永続状態から判断する。
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void anActiveTurnWithoutAJournaledTerminalDoesNotUseHarnessEvidence(boolean warm) {

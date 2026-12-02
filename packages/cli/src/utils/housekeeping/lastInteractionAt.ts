@@ -7,6 +7,11 @@
 // Tracks the wall-clock time of the user's last keyboard interaction so the
 // background housekeeping scheduler can defer work when the user is active.
 // Updated from the Ink keypress dispatcher (see KeypressContext.tsx).
+//
+// 日本語
+// ユーザーが最後にキーを入力した実時刻を記録する。
+// バックグラウンドの掃除処理は、ユーザーが操作中なら作業を後回しにできる。
+// Ink のキー入力ディスパッチャーから更新する（KeypressContext.tsx を参照）。
 
 let lastInteractionAt = Date.now();
 

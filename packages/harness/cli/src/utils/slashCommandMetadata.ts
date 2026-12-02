@@ -12,6 +12,8 @@ import { buildSlashCommandMetadata } from '@qwen-code/core';
  * The command name is always the first token; every remaining token belongs to
  * the arguments field, including nested subcommands.
  */
+// スラッシュコマンドの入力を、会話記録への保存と SDK での再生のために整形する。
+// 常に先頭トークンがコマンド名で、以降のトークンは入れ子のサブコマンドも含めてすべて引数フィールドに入れる。
 export function buildSlashCommandMetadataFromRawInvocation(
   rawInvocation: string,
 ): string | null {

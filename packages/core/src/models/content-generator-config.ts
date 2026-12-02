@@ -5,6 +5,9 @@
  */
 
 /**
+ *
+ * 日本語
+ * エージェントごとの ContentGeneratorConfig を組み立てる共通処理です。エージェントが親プロセスと異なるモデルやプロバイダーを使う場合、InProcessBackend（Arena のエージェント）と SubagentManager（通常のサブエージェント）の両方が、エージェント専用の ContentGenerator を作るために使います。
  * @fileoverview Shared utilities for building per-agent ContentGeneratorConfig.
  *
  * Used by both InProcessBackend (Arena agents) and SubagentManager (regular
@@ -62,6 +65,9 @@ export interface AgentContentGeneratorOptions {
    * tier. A thinking knob fixed in the provider settings (`extra_body`,
    * `samplingParams`) is left alone and still outranks the tier on the wire,
    * exactly as it outranks the session tier set by `/effort`.
+   *
+   * 日本語
+   * このエージェント専用の推論レベルです。セッション設定には書き込まず、エージェント側のコピーに適用します。適用するレベルは {@link resolveAgentReasoningTier} が決めます。Anthropic はレベルより明示された推論予算を優先するため、レベルを明示した場合はコピーが継承した予算も取り除きます。プロバイダー設定の `extra_body` と `samplingParams` で固定した思考設定には触れません。`/effort` で設定したセッションのレベルと同じく、リクエスト上はプロバイダー設定が優先されます。
    */
   reasoningEffort?: ReasoningEffort;
   /**
@@ -69,6 +75,9 @@ export interface AgentContentGeneratorOptions {
    * derived per-agent generator runs headless, so missing credentials must
    * fail fast instead of opening a device-authorization flow; a refresh of
    * cached credentials still happens.
+   *
+   * 日本語
+   * このジェネレーターの組み立て中に対話ログインを開始しません。派生するエージェント専用のジェネレーターはヘッドレスで動くため、認証情報がなければデバイス認可フローを開かず即座に失敗させます。キャッシュ済みの認証情報は引き続き更新されます。
    */
   requireCachedCredentials?: boolean;
 }
@@ -82,6 +91,10 @@ export interface AgentContentGeneratorOptions {
  * so we resolve credentials from the provider-specific environment
  * variables (e.g. ANTHROPIC_API_KEY, ANTHROPIC_BASE_URL). This mirrors
  * what a PTY subprocess does during its own initialization.
+ *
+ * 日本語
+ * エージェント専用の ContentGenerator 用に ContentGeneratorConfig を組み立てます。親の設定からタイムアウト、再試行、プロキシ、サンプリングなどの動作設定を引き継ぎ、エージェント固有の認証フィールドを重ねます。
+ * プロバイダーが異なるエージェントでは親の API キーとベース URL を使えないため、ANTHROPIC_API_KEY や ANTHROPIC_BASE_URL などのプロバイダー専用の環境変数から認証情報を解決します。PTY サブプロセスが自身を初期化するときと同じ処理です。
  */
 export function buildAgentContentGeneratorConfig(
   base: Config,
@@ -116,6 +129,11 @@ export function buildAgentContentGeneratorConfig(
  * config: a per-agent tier never re-enables thinking that was switched off,
  * including across a provider switch that cleared the session's
  * `reasoning: false` from the copy.
+ *
+ * 日本語
+ * `target` と同じ構造の設定に、エージェントごとの `reasoningEffort` がどのレベルで適用されるかを返します。適用できず、エージェントが既存のレベルを使い続ける場合は `undefined` です。
+ * 選べるレベルは、対象モデルに対して `/effort` が提示するものに限ります（{@link reasoningEffortsForCapability}）。モデル設定にレベルの宣言がなければ、プロバイダーの組み込みの表を使います。Responses の通信形式はレベルをそのまま転送し、プロバイダー側で範囲内に補正しないためです。`/effort` は範囲外の指定を拒否しますが、エージェントには、モデルが提供する最も近いレベル（次に強いもの、なければ最も強いもの）を適用します。これによって、あるモデル向けのスクリプトを別のモデルでも実行できます。
+ * モデルがレベルを提供しない場合や、セッションまたは対象設定で思考を無効にしている場合は適用しません。プロバイダー切り替えでセッションの `reasoning: false` がコピーから消えた場合も含め、無効化された思考をエージェント別のレベルで再び有効にすることはありません。
  */
 export function resolveAgentReasoningTier(
   base: Config,
@@ -170,6 +188,11 @@ function offeredReasoningEfforts(
     // Exact id + baseUrl first, then any entry with the same id: a gateway or
     // proxy base URL must not hide the tiers the registry declares (the same
     // fallback modelsConfig applies to this miss).
+    //
+    // 日本語
+    // 最初に ID と baseUrl の完全一致を探し、次に同じ ID の任意の項目を探します。
+    // ゲートウェイやプロキシのベース URL によって、レジストリが宣言するレベルが取得できなくならないようにします。
+    // modelsConfig も同じ不一致時のフォールバックを使います。
     const resolved =
       (target.baseUrl !== undefined
         ? models.getResolvedModel(target.authType, target.model, target.baseUrl)
@@ -190,6 +213,9 @@ function offeredReasoningEfforts(
  * authoritative on this copy: an inherited `budget_tokens` would otherwise
  * outrank it, because Anthropic honours an explicit budget before the tier, so
  * the copy drops it. The session's own block is never touched.
+ *
+ * 日本語
+ * セッションの設定処理と同じ規則で、採用したレベルを `target` に格納し、このコピーで優先されるようにします。Anthropic はレベルより明示された予算を尊重するため、コピーが継承した `budget_tokens` があれば取り除きます。セッション自体の設定ブロックには触れません。
  */
 function applyAgentReasoningEffort(
   base: Config,
@@ -255,6 +281,10 @@ function buildInheritedAgentContentGeneratorConfig(
 
   // When switching providers, clear generation config fields so parent
   // settings (samplingParams, reasoning, extra_body, etc.) don't leak.
+  //
+  // 日本語
+  // プロバイダーを切り替える場合、親の設定（samplingParams、reasoning、extra_body など）が
+  // 持ち越されないよう、生成設定のフィールドを消去します。
   if (!sameProvider) {
     for (const field of MODEL_GENERATION_CONFIG_FIELDS) {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -313,6 +343,10 @@ function buildInheritedAgentContentGeneratorConfig(
  * `contentGeneratorOwner` is the Config instance the new ContentGenerator
  * should bind to for cwd / workspace / telemetry purposes — typically the
  * per-agent override Config when one exists, or the parent Config otherwise.
+ *
+ * 日本語
+ * `buildAgentContentGeneratorConfig` と `createContentGenerator` を組み合わせ、1つの {@link RuntimeContentGeneratorView} を作ります。InProcessBackend と SubagentManager が同じ3段階の手順を使うため、経路ごとに処理がずれないように、ここにまとめます。
+ * `contentGeneratorOwner` は、作業ディレクトリ、ワークスペース、テレメトリーの参照先として、新しい ContentGenerator が紐付く Config インスタンスです。通常はエージェント個別の Config がある場合はそれを、なければ親の Config を使います。
  */
 export async function createRuntimeContentGeneratorView(
   base: Config,
@@ -332,6 +366,9 @@ export async function createRuntimeContentGeneratorView(
         contentGeneratorConfig,
         contentGeneratorOwner,
         // isInitialAuth: refuse an interactive login for a derived generator.
+        //
+        // 日本語
+        // isInitialAuth では、派生ジェネレーターの対話ログインを拒否します。
         true,
       )
     : await createContentGenerator(
@@ -348,12 +385,19 @@ function openAiApiPrefix(
   if (authType === AuthType.USE_OPENAI) {
     // DashScope supplies a URL when the setting is absent. An explicit empty
     // string goes to the OpenAI SDK, which uses its native default instead.
+    //
+    // 日本語
+    // 設定がなければ DashScope が URL を補います。
+    // 空文字列を明示した場合は OpenAI SDK に渡し、SDK 独自の既定値を使います。
     const sdkBaseUrl =
       baseUrl === undefined ? DEFAULT_DASHSCOPE_BASE_URL : baseUrl;
     return (sdkBaseUrl || DEFAULT_OPENAI_BASE_URL).replace(/\/$/, '');
   }
   if (authType === AuthType.USE_OPENAI_RESPONSES) {
     // Responses appends /v1 even when the configured URL has another prefix.
+    //
+    // 日本語
+    // Responses は設定済みの URL に別の接頭部分があっても /v1 を追加します。
     return `${normalizeOpenAiWireBaseUrl(baseUrl)}/v1`;
   }
   return undefined;
@@ -379,6 +423,9 @@ function matchesIsolatedEndpoint(
   if (authType === AuthType.USE_GEMINI || authType === AuthType.USE_VERTEX_AI) {
     const useVertex = authType === AuthType.USE_VERTEX_AI;
     // The isolated transport fixes the protocol and rejects ambient URLs.
+    //
+    // 日本語
+    // 分離された通信経路はプロトコルを固定し、実行環境から得た URL を拒否します。
     const ambientMode =
       process.env['GOOGLE_GENAI_USE_ENTERPRISE'] ??
       process.env['GOOGLE_GENAI_USE_VERTEXAI'];
@@ -443,6 +490,10 @@ function applyResolvedModelConfig(
       );
       // Block implicit credential reuse across endpoints before validation can
       // choose a different principal (e.g. Vertex ADC).
+      //
+      // 日本語
+      // 検証処理が別の認証主体（Vertex ADC など）を選ぶ前に、
+      // 異なるエンドポイント間での暗黙の認証情報の再利用を防ぎます。
       if (
         apiKey !== undefined &&
         apiKey.trim() === parentConfig.apiKey?.trim() &&
@@ -469,6 +520,10 @@ function applyResolvedModelConfig(
 
   // Two rows for the same model can share a URL and API key but use different
   // custom auth headers or request fields.
+  //
+  // 日本語
+  // 同じモデルの2つの項目は URL と API キーが共通でも、
+  // カスタム認証ヘッダーやリクエストのフィールドが異なる場合があります。
   const differentRowForSameModel =
     resolvedModel.id === parentConfig.model &&
     targetConfig.reasoningRouteBaseUrl !== parentConfig.reasoningRouteBaseUrl;
@@ -481,6 +536,12 @@ function applyResolvedModelConfig(
   // model capabilities such as thinkingMandatory, which must not leak, and
   // enableRequestMetadata, which is a per-model decision: an inherited true
   // would ship the DashScope tracing object to a vendor-forwarded side model.
+  //
+  // 日本語
+  // 同じプロバイダーの他のフィールドは、レジストリで上書きしなければ継承します。
+  // ただし thinkingMandatory などのモデルの能力は引き継がず、
+  // enableRequestMetadata もモデルごとに決めます。true を引き継ぐと
+  // DashScope のトレース用オブジェクトを、他社経由のサイドモデルに送るためです。
   for (const field of MODEL_GENERATION_CONFIG_FIELDS) {
     const registryValue = resolvedModel.generationConfig[field];
     if (
@@ -498,6 +559,9 @@ function applyResolvedModelConfig(
 /**
  * Resolve a credential field (apiKey or baseUrl) with the following
  * priority: explicit override → same-provider parent value → env var.
+ *
+ * 日本語
+ * 認証フィールド（apiKey または baseUrl）は、明示的な上書き、同じプロバイダーの親設定、環境変数の順で解決します。
  */
 export function resolveCredentialField(
   explicitValue: string | undefined,

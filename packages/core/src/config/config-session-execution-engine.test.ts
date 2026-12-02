@@ -53,6 +53,10 @@ function createConfig(params: Partial<ConfigParameters>): Config {
 
 // Stops initialization where hooks, MCP and tools would start, and reports
 // what the transcript held at that point.
+//
+// 日本語
+// フック、MCP、ツールの初期化が始まる直前で停止し、
+// その時点のトランスクリプトの内容を返す。
 async function initializeUntilSideEffects(
   config: Config,
 ): Promise<{ reached: boolean; transcript?: string }> {

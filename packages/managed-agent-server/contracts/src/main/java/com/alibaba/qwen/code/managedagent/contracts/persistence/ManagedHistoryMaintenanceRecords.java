@@ -12,7 +12,7 @@ import static com.alibaba.qwen.code.managedagent.contracts.persistence.ManagedEx
 import static com.alibaba.qwen.code.managedagent.contracts.persistence.ManagedExtensionRecords.id;
 import static com.alibaba.qwen.code.managedagent.contracts.persistence.ManagedExtensionRecords.oneOf;
 
-/** The context-compression slice of the reserved history_maintenance domain. */
+/** The context-compression slice of the reserved history_maintenance domain. （予約済み history_maintenance ドメインのうち、コンテキスト圧縮に関する部分。） */
 public final class ManagedHistoryMaintenanceRecords {
     private static final long MAX_SAFE = 9_007_199_254_740_991L;
     private static final List<String> PHASES = List.of("admitted", "generating", "candidate", "settled");

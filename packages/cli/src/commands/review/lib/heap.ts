@@ -5,12 +5,15 @@
  */
 
 /** V8's heap-limit flag, in the spellings V8 accepts. */
+// V8 が受け付ける各表記のヒープ上限フラグ。
 export const MAX_OLD_SPACE_FLAG = '--max[-_]old[-_]space[-_]size';
 
 /**
  * The flag as one token of an options string, with its value: `=6144`, or
  * the next word.
  */
+// オプション文字列の中から、フラグとその値をひとまとまりとして見つける。
+// 値は「=6144」のような指定か、次の単語に入る。
 const HEAP_TOKEN_RE = new RegExp(
   `(?:^|\\s)${MAX_OLD_SPACE_FLAG}(?:=(\\d*)|\\s+(\\d+))?(?=\\s|$)`,
   'g',
@@ -20,6 +23,9 @@ const HEAP_TOKEN_RE = new RegExp(
  * The heap (MB) an options string sets, or undefined when it sets none. With
  * several, the last: it is the one V8 applies.
  */
+// オプション文字列で指定されたヒープ容量（MB）。
+// 指定がなければ undefined。
+// 複数あるときは、V8 が採用する最後の指定を返す。
 export function heapFlagMb(options: string): number | undefined {
   let mb: number | undefined;
   for (const m of options.matchAll(HEAP_TOKEN_RE)) {
@@ -30,6 +36,7 @@ export function heapFlagMb(options: string): number | undefined {
 }
 
 /** An options string with every heap flag (and its value) taken out. */
+// ヒープのフラグとその値をすべて取り除いたオプション文字列。
 export function withoutHeapFlag(options: string): string {
   return options.replace(HEAP_TOKEN_RE, '').trim();
 }
@@ -38,12 +45,15 @@ export function withoutHeapFlag(options: string): string {
  * `options` with its heap raised to `mb` — every other option kept as written
  * — or undefined when it already sets at least that much.
  */
+// options の他のオプションは表記をそのまま保ち、ヒープを mb まで増やす。
+// すでにそれ以上が指定されていれば undefined。
 export function raiseHeap(options: string, mb: number): string | undefined {
   if ((heapFlagMb(options) ?? 0) >= mb) return undefined;
   return `${withoutHeapFlag(options)} --max-old-space-size=${mb}`.trim();
 }
 
 /** npm's `${VAR}`, with the backslashes that escape it (`@npmcli/config`). */
+// npm の ${VAR} と、それをエスケープするバックスラッシュ（@npmcli/config）。
 const NPM_ENV_REF_RE = /(?<!\\)(\\*)\$\{([^${}]+)\}/g;
 
 /**
@@ -53,6 +63,9 @@ const NPM_ENV_REF_RE = /(?<!\\)(\\*)\$\{([^${}]+)\}/g;
  * escaped the way npm unescapes it: the script gets the value as npm
  * computed it, not a second expansion of it.
  */
+// npm 自身の node-options に raiseHeap を適用し、npm_config_node_options で戻す値を作る。
+// npm はここから読んだ ${VAR} を展開する一方、options は npmNodeOptions ですでに展開済みである。
+// npm がエスケープを外す規則に合わせて個々の表記をエスケープし、スクリプトには二重展開せず、npm が算出した値を渡す。
 export function raiseNpmHeap(options: string, mb: number): string | undefined {
   return raiseHeap(options, mb)?.replace(
     NPM_ENV_REF_RE,
@@ -71,9 +84,13 @@ export function raiseNpmHeap(options: string, mb: number): string | undefined {
  * 1 and the banner at a line start, so the exit status cannot tell the two
  * apart.
  */
+// Node プロセスがヒープ枯渇で終了するとき V8 が出力する「FATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory」などの行を識別する。
+// V8 が出力する行頭に限定すれば、テストランナーのアサーション差分、期待値、ソース抜粋に同じ文言が現れても、先頭に別の文字が付くため、プロセスの異常終了と取り違えずに済む。
+// Vitest 3 ではワーカーのヒープが枯渇すると行頭にこのメッセージが出て実行全体はステータス 1 で終わるため、終了ステータスだけでは区別できない。
 const HEAP_BANNER_RE = /^FATAL ERROR: [^\n]*JavaScript heap out of memory/m;
 
 /** Whether a command's raw output carries V8's heap-exhaustion banner. */
+// コマンドの生の出力に、V8 がヒープ枯渇時に出すメッセージが含まれるか。
 export function heapBannerIn(raw: string): boolean {
   return HEAP_BANNER_RE.test(raw);
 }
@@ -85,6 +102,10 @@ export function heapBannerIn(raw: string): boolean {
  * kept tail follows it. Absent means no measurement (an injected result), and
  * the trimmed output is read instead.
  */
+// コマンドの失敗がヒープ枯渇によるものかを調べる。
+// run() が省略前の出力から判定した heapExhausted を使う。
+// メッセージの後に大量の出力が続くと、末尾だけを残す際に中央と一緒にメッセージも消えるためである。
+// この値がない場合は未測定（外部から渡された結果）なので、省略後の出力を調べる。
 export function ranOutOfHeap(r: {
   exitCode: number | null;
   output: string;
@@ -104,6 +125,12 @@ export function ranOutOfHeap(r: {
  * (`spawnError` ENOENT/EACCES), a crash (SIGSEGV), and the boxed spawn's own
  * SIGKILL when the output overran its buffer (`spawnError` ENOBUFS).
  */
+// コマンドが期限切れ以外の理由で SIGKILL されたかを調べる。
+// 終了値 137（128 + 9。
+// npm はスクリプトの終了値を引き継ぐ）、またはコマンドを包むシェル自体が SIGKILL された場合が該当する。
+// 多くはカーネルの OOM キラーやコンテナのメモリ上限によるもので、ヒープ枯渇のメッセージは出ない。
+// ステータスが null というだけでは足りない。
+// 起動失敗（spawnError が ENOENT/EACCES）、クラッシュ（SIGSEGV）、出力がバッファを超えて起動処理自身が送った SIGKILL（spawnError が ENOBUFS）も null になる。
 export function killedFromOutside(r: {
   exitCode: number | null;
   timedOut: boolean;

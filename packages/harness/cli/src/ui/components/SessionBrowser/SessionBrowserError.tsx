@@ -14,6 +14,7 @@ import { useI18nService } from '../../i18n/index.js';
 /**
  * Error state component displayed when session loading fails.
  */
+// セッションの読み込みに失敗したときのエラー表示。
 export const SessionBrowserError = ({
   state,
 }: {

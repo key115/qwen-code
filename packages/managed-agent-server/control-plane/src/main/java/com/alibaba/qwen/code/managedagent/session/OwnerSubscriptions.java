@@ -34,6 +34,19 @@ import java.util.Set;
  * delivery for it — its Harness runs the wake input from the journal.
  * Subscription is fallible (a quota may refuse it), so a refused call is
  * retried on the next tick.
+ *
+ * 2026-10-04-managed-agent-event-transport の経路決定（11節、MQ2c）の所有者側。
+ * このノードの所有者コンシューマーは、ノードが保持する各 Session の LiteTopic を購読し、
+ * 解放した Session は購読解除する。定常状態では所有者だけが購読し、そこにディスパッチされる。
+ * すべての接続・切断にフックする代わりに各周期で保持集合を計算し直し、取りこぼした遷移も1周期
+ * 以内に反映する。Harness コネクターの接続一覧のうち、SQL でこのノードの Harness
+ * が実際に書き込みを行うと確認できるものだけを残す。つまり ACTIVE なジャーナルの書き込み主体が
+ * この Harness で、リースがまだ有効なものに限る。接続はキャッシュであり、リースの失効や引き継ぎ
+ * 後も残り得るためである。引き継ぎ中には一時的なずれを許す。旧所有者の次の周期またはブローカー側
+ * の非アクティブ化で古い購読が外れるまでは旧所有者に通知され得るが、別の書き込み主体が保持して
+ * いることを確認し、起動せず確認応答する。新所有者にはその通知は届かないものの、Harness
+ * がジャーナルのウェイク入力を実行するため MQ 配送は不要である。購読は割当上限などで失敗し得る
+ * ので、拒否された呼び出しは次の周期で再試行する。
  */
 public class OwnerSubscriptions {
     private static final Logger LOG = LoggerFactory.getLogger(
@@ -49,12 +62,12 @@ public class OwnerSubscriptions {
         this.store = store;
     }
 
-    /** Binds the owner consumer, which is built after its listener. */
+    /** Binds the owner consumer, which is built after its listener. （リスナーより後で作成される所有者コンシューマーを結び付ける。） */
     public void bind(EventSubscriptions consumer) {
         this.consumer = consumer;
     }
 
-    /** Subscribes at once to a Session this node just activated. */
+    /** Subscribes at once to a Session this node just activated. （このノードが起動したばかりの Session をただちに購読する。） */
     public void subscribe(String sessionId) {
         EventSubscriptions current = consumer;
         if (current == null) {
@@ -75,6 +88,10 @@ public class OwnerSubscriptions {
      * unsubscribe from every Session it no longer holds. Never throws, so the
      * scheduled task survives any single failure; a tick that cannot read the
      * held set changes nothing.
+     *
+     * 1周期の照合で、現在保持している全 Session を購読し、手放した全 Session を購読解除する。
+     * 単発の失敗で定期タスクを止めないよう例外を外へ出さない。保持集合を読めない周期は何も変更
+     * しない。
      */
     public void reconcile() {
         EventSubscriptions current = consumer;
@@ -84,6 +101,7 @@ public class OwnerSubscriptions {
         try {
             // Subscribed first: a Session activated in between is then never
             // mistaken for a released one.
+            // 先に購読集合を取得する。途中で起動した Session を解放済みと取り違えないようにする。
             Set<String> subscribed = Set.copyOf(current.getLiteTopicSet());
             Set<String> owned = held();
             int refused = 0;
@@ -118,6 +136,7 @@ public class OwnerSubscriptions {
             }
             if (refused > 0) {
                 // One line per tick, however many Sessions a quota refused.
+                // 割当上限で拒否された Session の件数にかかわらず、ログは1周期に1行とする。
                 LOG.warn("owner subscription reconcile left {} changes for the"
                         + " next tick; first: {}", refused, firstRefusal);
             }

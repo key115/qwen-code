@@ -30,6 +30,10 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
  * AgentDefinition revisions (D8a): creation and replay, append-only
  * revisions with an unchanged update adding none, revision reads, the
  * idempotency conflicts, tenant scope and request validation.
+ *
+ * D8a の AgentDefinition リビジョンを検証する。作成と再実行、追記専用のリビジョン、内容が変わら
+ * ない更新では追加されないこと、リビジョンの読み取り、冪等性キーの競合、テナントスコープ、
+ * 要求検証が対象となる。
  */
 @SpringBootTest(properties = {
         "spring.datasource.url=jdbc:h2:mem:managed-agent-definition;"
@@ -95,6 +99,7 @@ class ManagedAgentDefinitionTest {
         String agentId = first.get("id").asText();
 
         // Same content, reordered keys: no new revision.
+        // 内容が同じでキーの順序だけが違う場合はリビジョンを追加しない。
         JsonNode same = json(update(tenant, agentId, "same", """
                 {"permission_policy":{"mode":"default"},
                  "tools":[{"name":"read_file"}],
@@ -201,12 +206,15 @@ class ManagedAgentDefinitionTest {
                 .andExpect(status().isConflict())
                 .andExpect(jsonPath("$.error.code").value("idempotency_conflict"));
         // The create command owns the key, so an update cannot reuse it.
+        // このキーは作成コマンドが所有するため、更新では再利用できない。
         update(tenant, agentId, "key", DEFINITION)
                 .andExpect(status().isConflict())
                 .andExpect(jsonPath("$.error.code").value("idempotency_conflict"));
         // The request digest covers the agent ID: an update key reused on
         // another agent with the same body conflicts instead of replaying
         // the first agent's revision.
+        // 要求ダイジェストにはエージェント ID も含まれる。同じ本文でも別のエージェントで更新キーを再利用
+        // すると、元のエージェントのリビジョンを再生せず競合を返す。
         String otherId = json(create(tenant, "other", DEFINITION)
                 .andExpect(status().isAccepted())).get("id").asText();
         update(tenant, agentId, "update-key", DEFINITION)
@@ -227,9 +235,11 @@ class ManagedAgentDefinitionTest {
         update(other, agentId, "scoped", DEFINITION)
                 .andExpect(status().isNotFound());
         // The same key in another tenant is a separate command.
+        // 同じキーでもテナントが異なれば別のコマンドである。
         create(other, "scoped", DEFINITION).andExpect(status().isAccepted())
                 .andExpect(header().string("X-Qwen-Idempotent-Replay", "false"));
         // Only server-generated IDs name a definition.
+        // 定義を指定する ID はサーバーが生成したものに限る。
         read(tenant, "qwen-code", null).andExpect(status().isNotFound());
         update(tenant, "qwen-code", "named", DEFINITION)
                 .andExpect(status().isNotFound());
@@ -280,6 +290,7 @@ class ManagedAgentDefinitionTest {
                     .andExpect(status().isBadRequest());
         }
         // Array items must be objects; a null item is refused, not stored.
+        // 配列の各要素はオブジェクトでなければならない。null の要素は拒否され、保存されない。
         create(tenant, "null-tool", DEFINITION.replace(
                 "[{\"name\":\"read_file\"}]", "[null]"))
                 .andExpect(status().isBadRequest());
@@ -300,6 +311,11 @@ class ManagedAgentDefinitionTest {
         // transaction-bound JdbcTemplate over the shared DataSource bean, so
         // dropping FOR UPDATE from the production query turns this red: the
         // contender would read immediately instead of blocking.
+        // 設計第 8 節が求める「並行更新中に一部だけ更新された状態を読み取らないこと」を検証する。
+        // 通常の latest() はロックを取らないため、別トランザクションの処理が割り込める。latestForUpdate
+        // はコミットまで行ロックを保持する必要がある。両スレッドは共有の DataSource Bean
+        // とトランザクションに結び付いた JdbcTemplate を使い、本番ストアの読み取りを実行する。
+        // 本番クエリから FOR UPDATE を外せば、競合側が待たずに読めてテストが失敗する。
         String tenant = tenant();
         String agentId = json(create(tenant, "for-update", DEFINITION)
                 .andExpect(status().isAccepted())).path("id").asText();
@@ -336,6 +352,8 @@ class ManagedAgentDefinitionTest {
             try {
                 // The contender enters its transaction right after the
                 // latch; give it time to reach the blocked locking read.
+                // 競合側はラッチの直後にトランザクションに入る。ロック待ちになる読み取りまで到達する時間を
+                // 与える。
                 assertThat(contenderEntered.await(5,
                         java.util.concurrent.TimeUnit.SECONDS)).isTrue();
                 Thread.sleep(300);
@@ -351,6 +369,8 @@ class ManagedAgentDefinitionTest {
         assertThat(contender.isAlive()).isFalse();
         // The contender's locking read must block on the holder's row lock
         // for most of the holder's remaining hold, not return immediately.
+        // 競合側のロック付き読み取りはすぐに戻らず、保持側に残った保持時間の大半を行ロック待ちで過ごす
+        // 必要がある。
         assertThat(contenderReadMillis.get()).isGreaterThanOrEqualTo(150);
     }
 

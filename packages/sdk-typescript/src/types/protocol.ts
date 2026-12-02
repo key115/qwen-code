@@ -237,6 +237,9 @@ export interface SDKPartialAssistantMessage {
 /**
  * Authentication types supported by the CLI.
  * Aligns with CLI's --auth-type parameter.
+ *
+ * 日本語
+ * CLI が対応する認証方式。CLI の --auth-type で指定する値に対応する。
  */
 export type AuthType =
   | 'openai'
@@ -249,6 +252,9 @@ export type AuthType =
 
 /**
  * TODO: Align with `ToolCallConfirmationDetails`
+ *
+ * 日本語
+ * TODO: `ToolCallConfirmationDetails` と定義をそろえる。
  */
 export interface PermissionSuggestion {
   type: 'allow' | 'deny' | 'modify';
@@ -277,6 +283,10 @@ export interface CLIControlInterruptRequest {
  * Continue the most recent unfinished turn from existing history without
  * sending a new user message. The reply reports whether a continuation was
  * accepted; the resumed turn's output then flows as regular stream messages.
+ *
+ * 日本語
+ * ユーザーメッセージを追加せず、履歴内で最後に未完了となったターンを再開する。
+ * 応答には再開要求の受理結果が含まれ、再開したターンの出力は通常のストリームメッセージとして届く。
  */
 export interface CLIControlContinueLastTurnRequest {
   subtype: 'continue_last_turn';
@@ -326,24 +336,41 @@ export interface MCPServerConfig {
  *
  * SDK MCP servers run in the SDK process and are connected via in-memory transport.
  * Tool calls are routed through the control plane between SDK and CLI.
+ *
+ * 日本語
+ * SDK に組み込む MCP サーバーの設定。
+ * サーバーは SDK プロセス内で稼働し、メモリ内のトランスポートで接続する。
+ * ツール呼び出しは SDK と CLI の間の制御経路を通る。
  */
 export interface SDKMcpServerConfig {
   /**
    * Type identifier for SDK MCP servers
+   *
+   * 日本語
+   * SDK 内の MCP サーバーを識別する種別。
    */
   type: 'sdk';
   /**
    * Server name for identification and routing
+   *
+   * 日本語
+   * サーバーの識別と要求の振り分けに使う名前。
    */
   name: string;
   /**
    * The MCP Server instance created by createSdkMcpServer()
+   *
+   * 日本語
+   * createSdkMcpServer() で作成した MCP サーバーのインスタンス。
    */
   instance: McpServer;
 }
 
 /**
  * Wire format for SDK MCP servers sent to the CLI
+ *
+ * 日本語
+ * SDK 内の MCP サーバーを CLI に通知する際のデータ形式。
  */
 export type WireSDKMcpServerConfig = Omit<SDKMcpServerConfig, 'instance'>;
 
@@ -357,16 +384,27 @@ export interface CLIControlInitializeRequest {
    * SDK MCP servers config
    * These are MCP servers running in the SDK process, connected via control plane.
    * External MCP servers are configured separately in settings, not via initialization.
+   *
+   * 日本語
+   * SDK 内の MCP サーバーの設定。サーバーは SDK プロセス内で動作し、制御経路を通じて接続する。
+   * 外部の MCP サーバーは別途設定ファイルで指定する。
    */
   sdkMcpServers?: Record<string, WireSDKMcpServerConfig>;
   /**
    * External MCP servers that should be managed by the CLI.
+   *
+   * 日本語
+   * CLI が管理する外部 MCP サーバー。
    */
   mcpServers?: Record<string, MCPServerConfig>;
   agents?: SubagentConfig[];
   /**
    * Initial reasoning effort tier: 'low' | 'medium' | 'high' | 'xhigh' | 'max'.
    * Applied at session start via config.setReasoningEffort().
+   *
+   * 日本語
+   * 開始時の推論レベル。'low' | 'medium' | 'high' | 'xhigh' | 'max' のいずれかを指定する。
+   * セッション開始時に config.setReasoningEffort() で適用する。
    */
   effort?: string;
   workflowMode?: boolean;
@@ -495,6 +533,9 @@ export type ControlMessage =
 
 /**
  * Union of all SDK message types
+ *
+ * 日本語
+ * SDK のすべてのメッセージ型をまとめた共用体。
  */
 export type SDKMessage =
   | SDKUserMessage
@@ -620,7 +661,7 @@ export interface SubagentConfig {
   model?: string;
   runConfig?: Partial<RunConfig>;
   color?: string;
-  /** Requires container execution; cannot lower the operator's backend policy. */
+  /** Requires container execution; cannot lower the operator's backend policy. （コンテナ内での実行を要求する。運用者が定めたバックエンドの要件は緩和できない。） */
   executionBackend?: 'container';
   readonly isBuiltin?: boolean;
 }
@@ -640,9 +681,16 @@ export interface SubagentConfig {
  * - packages/cli/src/services/control/controllers/permissionController.ts
  * - packages/cli/src/services/control/controllers/mcpController.ts
  * - packages/cli/src/services/control/controllers/hookController.ts
+ *
+ * 日本語
+ * 制御要求の種類。
+ * CLI が受け付ける制御要求のサブタイプを定義する。以下のコントローラーと定義をそろえる。
  */
 export enum ControlRequestType {
   // SystemController requests
+  //
+  // 日本語
+  // SystemController が扱う要求
   INITIALIZE = 'initialize',
   INTERRUPT = 'interrupt',
   CONTINUE_LAST_TURN = 'continue_last_turn',
@@ -656,13 +704,22 @@ export enum ControlRequestType {
   GET_USAGE_INFO = 'get_usage_info',
 
   // PermissionController requests
+  //
+  // 日本語
+  // PermissionController が扱う要求
   CAN_USE_TOOL = 'can_use_tool',
   SET_PERMISSION_MODE = 'set_permission_mode',
 
   // MCPController requests
+  //
+  // 日本語
+  // MCPController が扱う要求
   MCP_MESSAGE = 'mcp_message',
   MCP_SERVER_STATUS = 'mcp_server_status',
 
   // HookController requests
+  //
+  // 日本語
+  // HookController が扱う要求
   HOOK_CALLBACK = 'hook_callback',
 }

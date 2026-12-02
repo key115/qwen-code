@@ -141,7 +141,7 @@ function stripAnalysisOutsideSummary(text: string): string {
   }
 }
 
-/** Keeps successful subagent scratchpad tags out of the parent model context. */
+/** Keeps successful subagent scratchpad tags out of the parent model context. （成功したサブエージェントの作業メモのタグを、親のモデルのコンテキストから除きます。） */
 export function toModelVisibleSubagentResult(
   text: string,
   terminateMode = AgentTerminateMode.GOAL,

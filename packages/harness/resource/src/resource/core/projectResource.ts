@@ -48,6 +48,7 @@ export interface ResourceAgentSettings {
 }
 
 /** Mutable workspace state shared by file-backed resource domains. */
+// ファイルを読み込む各リソース領域で共有する、変更可能なワークスペース状態。
 export interface ResourceWorkspaceContext {
   isTrusted?: boolean;
   additionalDirectories: readonly string[];
@@ -55,6 +56,7 @@ export interface ResourceWorkspaceContext {
 
 export interface ProjectResourceOptions extends ProjectResourcePathOptions {
   /** OS user home, used only to avoid treating cwd == home as a project source. */
+  // OS のユーザーホーム。cwd がホームと一致する場合に、そこをプロジェクトの読み込み元とみなさないためだけに使う。
   homeDir?: string;
   additionalDirectories?: readonly string[];
   isTrusted?: boolean;
@@ -66,6 +68,7 @@ export interface ProjectResourceOptions extends ProjectResourcePathOptions {
 }
 
 /** Owns workspace paths, source gates, watcher policy and domain lifetimes. */
+// ワークスペースのパス、読み込み元の使用条件、監視方針、各領域の生存期間を管理する。
 export class ProjectResource {
   readonly skills: SkillResourceView;
   readonly agents: AgentResourceView;
@@ -161,6 +164,7 @@ export class ProjectResource {
     return this.ready.then(() => this.watcherStartPromise ?? Promise.resolve());
   }
   /** Update mutable context; callers reload the affected domain snapshots. */
+  // 変更可能なコンテキストを更新する。影響を受ける領域のスナップショットは呼び出し元が再読み込みする。
   async updateWorkspaceContext(
     context: ResourceWorkspaceContext,
   ): Promise<void> {

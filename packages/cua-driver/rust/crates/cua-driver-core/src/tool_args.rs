@@ -25,6 +25,34 @@
 //!
 //! See `packages/cua-driver/rust/docs/dedup-audit.md` for the audit trail
 //! that motivated this extraction.
+//!
+//! ツールの引数を取り出す共通の補助関数。
+//!
+//! 各プラットフォームのツールは、受け
+//! 取った JSON の `Value` から pid、window_id、
+//! element_index、text などを取り出す。
+//! 従来は同じ4行の `match` がコード全体で
+//! 200回以上繰り返され、エラー文言に少しずつ違いが
+//! あった。以下のトレイトで形式を統一する。
+//!
+//! アクセサーは次の2種類。
+//!
+//! - `require_*` は、フィールドがない場合や型が異なる場合
+//! に `ToolResult::error` を返して終了する。i64 → i32 や
+//! u64 → u32 の縮小変換は `try_from` で範囲を検査し、値を
+//! 黙って切り詰めず範囲エラーを返す。PR #1666 の page ツールで
+//! の CodeRabbit の指摘に対する修正を、ここですべてのツールに適用する。
+//! - `opt_*` は妥当な既定値を持つ呼び出し元に
+//! `Option<T>` または `Result<Option<T>>` を返す。
+//! 範囲を検査する版が `Result<Option<T>>` を
+//! 返すのは、指定した値が範囲外ならエラーに
+//! するため。フィールドの省略は認める。
+//!
+//! エラーメッセージの形式は `"Missing required {kind} field: {name}"` に
+//! 統一する。MCP クライアントはこの文言でエラーの種類を判別できる。
+//!
+//! 共通処理を切り出すきっかけとなった調査の記録は
+//! `packages/cua-driver/rust/docs/dedup-audit.md` を参照。
 
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
@@ -35,6 +63,11 @@ use crate::protocol::ToolResult;
 ///
 /// Published SDK tools use this before invoking platform behavior, so the
 /// generated schema and the live parser share the same Rust definition.
+///
+/// MCP の引数から、トランスポートに依存しない Rust の入力型を1つ復元する。
+///
+/// 公開 SDK のツールは、プラットフォーム固有の処理を呼び出す前にこれを使う。
+/// 生成されるスキーマと実行時のパーサーが同じ Rust 型定義に従うようにするため。
 pub fn parse_typed_input<T: DeserializeOwned>(
     tool_name: &str,
     mut args: Value,
@@ -42,6 +75,9 @@ pub fn parse_typed_input<T: DeserializeOwned>(
     // Public callers cannot supply reserved arguments: ingress strips them
     // before trusted session/approval context is injected. Keep that internal
     // transport metadata out of the transport-free contract types as well.
+    // 公開 API の呼び出し元は予約済みの引数を指定できない。入口でそれらを取り除いてから、
+    // 信頼できるセッションや承認の情報を追加する。この内部的なトランスポートの
+    // メタデータは、トランスポートから独立した契約の型にも含めない。
     sanitize_reserved_args(&mut args);
     serde_json::from_value(args).map_err(|error| {
         ToolResult::error(format!("{tool_name}: invalid arguments: {error}")).with_structured(
@@ -61,6 +97,14 @@ pub fn parse_typed_input<T: DeserializeOwned>(
 /// projects only fields owned by the portable Rust type, then deserializes that
 /// type so both surfaces share field names, types, enums, and defaults without
 /// rejecting legitimate platform-rich arguments.
+///
+/// より多くのフィールドを持つ実行時のツール入力から、移植可能な部分を取り出して復元する。
+///
+/// プラットフォーム固有のハンドラーは、共通 SDK の生成メソッドに
+/// はあえて含めないウィンドウ指定や診断用のフィールドも
+/// 受け取ることがある。移植可能な Rust 型が定義するフィールドだけ
+/// を抽出してから復元することで、正当な追加引数を拒否せず、
+/// 両方でフィールド名、型、列挙値、既定値を共用する。
 pub fn parse_typed_projection<T: cua_driver_contract::ToolInput>(
     tool_name: &str,
     args: &Value,
@@ -81,6 +125,10 @@ pub fn parse_typed_projection<T: cua_driver_contract::ToolInput>(
 /// Remove transport-reserved arguments supplied by a public caller. Trusted
 /// ingress code calls this before injecting session or approval context, so a
 /// tool request cannot forge underscore-prefixed transport evidence.
+///
+/// 公開 API の呼び出し元が指定したトランスポート予約引数を取り除く。
+/// 信頼済みの入口はセッションや承認情報を加える前にこれを呼び、ツールの
+/// 要求がアンダースコアで始まるトランスポート側の根拠情報を装うことを防ぐ。
 pub fn sanitize_reserved_args(args: &mut Value) {
     if let Some(object) = args.as_object_mut() {
         object.retain(|key, _| !key.starts_with('_'));
@@ -192,6 +240,8 @@ mod reserved_args_tests {
 }
 
 /// Format the canonical "missing required field" error.
+///
+/// 必須フィールドが欠けた場合の標準エラーメッセージを組み立てる。
 #[inline]
 fn missing(kind: &str, name: &str) -> ToolResult {
     ToolResult::error(format!("Missing required {kind} field: {name}"))
@@ -199,12 +249,17 @@ fn missing(kind: &str, name: &str) -> ToolResult {
 
 /// Format the canonical "wrong type" error. Used when the field IS
 /// present but a different JSON type than the caller asked for.
+///
+/// 型が異なる場合の標準エラーメッセージを組み立てる。フィールドは存在し
+/// ているが、呼び出し元が要求したものと異なる JSON 型のときに使う。
 #[inline]
 fn wrong_type(kind: &str, name: &str) -> ToolResult {
     ToolResult::error(format!("Field {name} has wrong type — expected {kind}"))
 }
 
 /// Format the canonical out-of-range error for narrowing casts.
+///
+/// 縮小変換で値が範囲外になる場合の標準エラーメッセージを組み立てる。
 #[inline]
 fn out_of_range(kind: &str, name: &str, raw: i128) -> ToolResult {
     ToolResult::error(format!("Field {name} is out of range for {kind}: {raw}"))
@@ -213,8 +268,13 @@ fn out_of_range(kind: &str, name: &str, raw: i128) -> ToolResult {
 /// Extension trait on `&serde_json::Value` (the MCP `arguments` blob)
 /// that provides typed, error-formatted accessors for every field
 /// shape the tool surface uses.
+///
+/// `&serde_json::Value`（MCP の `arguments` オブジェクト）に対する
+/// 拡張トレイト。ツールが使う各種フィールドを型付きで
+/// 取り出し、一貫した形式のエラーを返すアクセサーを提供する。
 pub trait ArgsExt {
     // ── Required scalars ──────────────────────────────────────────────────
+    // ── 必須のスカラー値 ──────────────────────────────────────────────────
     fn require_i32(&self, name: &str) -> Result<i32, ToolResult>;
     fn require_i64(&self, name: &str) -> Result<i64, ToolResult>;
     fn require_u32(&self, name: &str) -> Result<u32, ToolResult>;
@@ -224,9 +284,14 @@ pub trait ArgsExt {
     fn require_bool(&self, name: &str) -> Result<bool, ToolResult>;
 
     // ── Optional scalars ──────────────────────────────────────────────────
+    // ── 省略可能なスカラー値 ──────────────────────────────────────────────────
     /// Returns `None` if the field is absent. Returns `Err` if the
     /// field is present but doesn't fit in i32 — silent truncation
     /// is the bug class this trait exists to prevent.
+    ///
+    /// フィールドがなければ `None` を返す。存在するが i32 に
+    /// 収まらない場合は `Err` を返す。このトレイトの目的は、
+    /// 値が黙って切り詰められる不具合を防ぐことにある。
     fn opt_i32(&self, name: &str) -> Result<Option<i32>, ToolResult>;
     fn opt_u32(&self, name: &str) -> Result<Option<u32>, ToolResult>;
     fn opt_u64(&self, name: &str) -> Option<u64>;
@@ -236,6 +301,7 @@ pub trait ArgsExt {
     fn opt_bool(&self, name: &str) -> Option<bool>;
 
     // ── Default-fallback scalars (the most common pattern) ────────────────
+    // ── 省略時に既定値を使うスカラー値（最も一般的な形式） ────────────────
     fn u64_or(&self, name: &str, default: u64) -> u64;
     fn i64_or(&self, name: &str, default: i64) -> i64;
     fn f64_or(&self, name: &str, default: f64) -> f64;
@@ -243,9 +309,14 @@ pub trait ArgsExt {
     fn bool_or(&self, name: &str, default: bool) -> bool;
 
     // ── Arrays ────────────────────────────────────────────────────────────
+    // ── 配列 ────────────────────────────────────────────────────────────
     /// Extract an array of strings (for `modifiers`, `keys`, `urls`,
     /// `attributes`, etc.). Returns an empty vec if the field is
     /// absent or not an array. Non-string elements are skipped.
+    ///
+    /// `modifiers`、`keys`、`urls`、`attributes` などの
+    /// 文字列配列を取り出す。フィールドがない場合や配列で
+    /// ない場合は空の Vec を返す。文字列以外の要素は読み飛ばす。
     fn str_array(&self, name: &str) -> Vec<String>;
 }
 
@@ -374,6 +445,7 @@ impl ArgsExt for Value {
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────
+// ── テスト ─────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
@@ -397,6 +469,7 @@ mod tests {
     #[test]
     fn require_i32_out_of_range_rejected() {
         // i32::MAX + 1 doesn't fit in i32.
+        // i32::MAX + 1 は i32 に収まらない。
         let args = json!({ "pid": (i32::MAX as i64) + 1 });
         let err = args.require_i32("pid").unwrap_err();
         let body = format!("{:?}", err.content[0]);

@@ -29,8 +29,11 @@ type OutputStyleTabKey = 'project' | 'user' | 'built-in' | 'plugin';
 
 export interface OutputStyleBrowserProps {
   /** Effective styles after name-based precedence is applied. */
+  // 同名の定義間の優先順位を適用した後の、有効なスタイル。
   styles: Readonly<Record<string, OutputStyleConfig | null>>;
   /** Visible definitions before precedence, including shadowed duplicates. */
+  // 優先順位を適用する前に表示対象となる定義。
+  // 同名で優先順位が低いものも含む。
   definitions: readonly OutputStyleConfig[];
   activeStyleName: string;
   configuredStyleName?: string;

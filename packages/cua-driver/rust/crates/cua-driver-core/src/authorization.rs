@@ -4,6 +4,13 @@
 //! ceiling. Permission mode answers whether an otherwise-permitted operation
 //! also needs trusted human consent. The mode is resolved once at daemon
 //! startup and cannot be changed by a tool call or transport argument.
+//!
+//! デーモンで起動後は変更できない権限モードの設定。
+//!
+//! 機能ポリシーは、操作が設定上の許可範囲に収まるかを決める。
+//! 権限モードは、その範囲にある操作に信頼できる人の
+//! 同意も必要かを決める。モードはデーモン起動時に一度だけ
+//! 確定し、ツール呼び出しや通信引数では変更できない。
 
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
@@ -22,6 +29,11 @@ static LAUNCH_GRANTS: OnceLock<BTreeSet<String>> = OnceLock::new();
 ///
 /// These grants are process-local trusted configuration. They are never read
 /// from environment variables or accepted from tool arguments.
+///
+/// アクションのランタイムを作成する前に、起動側が与えた変更不可の許可を設定する。
+///
+/// これらの許可はプロセス内だけで有効な信頼済みの設定である。
+/// 環境変数から読み取ったり、ツールの引数として受け取ったりはしない。
 pub fn configure_launch_grants(grants: &[String]) -> Result<(), String> {
     let mut normalized = BTreeSet::new();
     for grant in grants {
@@ -46,6 +58,9 @@ pub fn launch_grant_enabled(grant: &str) -> bool {
 
 /// Reviewed risk attached to a typed tool operation. `Unclassified` is a
 /// fail-closed sentinel and is never an executable risk tier.
+///
+/// 型で区別されるツール操作に、レビュー時に割り当てたリスク。`Unclassified` は
+/// 安全側に倒して拒否するための値であり、操作を実行できるリスク区分ではない。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RiskClass {
@@ -74,6 +89,11 @@ impl RiskClass {
 /// semantics for this exact operation. Metadata-only entries are visible to
 /// clients and policy authors but intentionally retain compatibility until
 /// their resource, output, egress, and revocation adapters are complete.
+///
+/// リソースアダプターが、この操作に対する同意と許可の
+/// 規則をすでに適用するかどうか。メタデータだけの項目も
+/// クライアントとポリシーの作成者には見えるが、リソース、出力、
+/// 外部送信、失効の各アダプターが揃うまでは互換動作を保つ。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RiskEnforcement {
@@ -96,6 +116,11 @@ impl RiskEnforcement {
 /// adapter. This inventory is the source for status and tool discovery; it
 /// deliberately distinguishes shipped enforcement from reviewed metadata and
 /// capabilities that are not exposed at all.
+///
+/// 権限モードを適用するアダプターの説明。安定した形式で、
+/// 利用者のコンテンツは含まない。この一覧をステータスと
+/// ツール探索の情報源とし、適用済みの規則、レビュー済みの
+/// メタデータ、まったく公開しない機能を区別する。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct EnforcementAdapterDescriptor {
     pub id: &'static str,
@@ -113,9 +138,15 @@ pub struct EnforcementAdapterDescriptor {
     pub authorization_source: &'static str,
     /// Mode-specific truth. `state` remains the standard-mode value for
     /// backward-compatible inventory consumers.
+    ///
+    /// モードごとの実際の状態。従来の一覧利用者との
+    /// 互換性を保つため、`state` には標準モードの値を残す。
     pub enforcement_by_mode: AdapterEnforcement,
     /// Factored profile behavior selected after hard invariants, configured
     /// policy, and optional capability-manifest scope admission.
+    ///
+    /// 必須の不変条件、設定されたポリシー、および任意の機能マニフェストによる
+    /// スコープ検査を通過した後に適用する、プロファイル別の挙動。
     #[serde(rename = "profile_behavior_class")]
     pub profile_behavior: AdapterProfileBehavior,
 }
@@ -154,6 +185,10 @@ pub enum ModeBehavior {
     /// Bounded-profile compatibility spelling on the public inventory. The
     /// factored profile class explains that the manifest is a separate scope
     /// ceiling rather than the approval behavior itself.
+    ///
+    /// 制限付きプロファイルについて、公開一覧に残す互換用の
+    /// 名称。分離したプロファイルの区分は、マニフェストが
+    /// 承認の挙動とは別にスコープの上限を設定することを示す。
     #[serde(rename = "manifest")]
     AllowWithoutGrant,
 }
@@ -686,6 +721,14 @@ pub fn adapter_ids_with_state_for_mode(
 /// observation and file output; arbitrary page script is both consequential
 /// and explicitly unbounded. Admission must satisfy the conjunction rather
 /// than picking the highest-risk adapter and dropping the other boundary.
+///
+/// この呼び出しを構成するリソースアダプターをすべて返す。
+///
+/// 一つの呼び出しが複数のアダプターを必要とすることがある。
+/// スクリーンショットの出力は非公開情報の観測とファイル書き込みを兼ね、
+/// 操作履歴の記録も観測とファイル出力を兼ねる。任意のページスクリプトには
+/// 重大な影響があり、その範囲も明示的に無制限である。実行を受け付けるには、
+/// 最も高いリスクだけを選ぶのでなく、関係する条件をすべて満たす必要がある。
 pub fn enforcement_adapters_for_call(
     tool: &str,
     args: &Value,
@@ -832,9 +875,13 @@ fn advertised_enforcement_for(tool: &str) -> RiskEnforcement {
 
 /// Highest reviewed risk advertised for a tool. Runtime authorization uses
 /// [`classify_tool_call`] so compound tools can narrow to a typed operation.
+///
+/// ツールについて公開する、レビュー済みの最大リスク。実行時の認可は [`classify_tool_call`] を
+/// 使い、複数の操作を持つツールでも型付きの個別操作まで絞り込む。
 pub fn advertised_risk_for(tool: &str) -> RiskAssessment {
     let class = match tool {
         // Public driver/OS metadata with no user-content payload.
+        // 利用者のコンテンツを含まない、公開のドライバー／OS メタデータ。
         "get_screen_size"
         | "get_cursor_position"
         | "get_config"
@@ -848,6 +895,7 @@ pub fn advertised_risk_for(tool: &str) -> RiskAssessment {
         | "probe" => RiskClass::R0,
 
         // Local reversible control and lifecycle operations.
+        // ローカルで元に戻せる制御とライフサイクル操作。
         "click"
         | "double_click"
         | "right_click"
@@ -883,6 +931,9 @@ pub fn advertised_risk_for(tool: &str) -> RiskAssessment {
         // Surfaces that can reveal or control sensitive local/authenticated
         // state. Active adapters still decide their exact resource scope at
         // the canonical registry boundary before platform dispatch.
+        // ローカルの機密状態や認証済みの状態を読み取ったり操作した
+        // りできる機能。稼働中の各アダプターは、プラットフォームに処理を
+        // 渡す前に共通のレジストリ境界で対象リソースの範囲を確定する。
         "zoom"
         | "clipboard_read"
         | "list_apps"
@@ -907,6 +958,7 @@ pub fn advertised_risk_for(tool: &str) -> RiskAssessment {
         | "browser_pointer" => RiskClass::R2,
 
         // External/file side effects or generic compound action surfaces.
+        // 外部やファイルに副作用を及ぼす操作、または複数の操作をまとめた汎用機能。
         "get_desktop_state"
         | "get_window_state"
         | "kill_app"
@@ -925,6 +977,9 @@ pub fn advertised_risk_for(tool: &str) -> RiskAssessment {
         // Tool discovery cannot see the future arguments of a compound tool.
         // Advertise the strongest shipped enforcement for any of its typed
         // operations, then let classify_tool_call narrow the exact request.
+        // ツール探索時点では、複合ツールに後から渡される引数は分から
+        // ない。型付き操作に対して実装済みの最も厳しい規則を公開し、
+        // 実際の要求に対しては classify_tool_call で適用範囲を絞る。
         enforcement: advertised_enforcement_for(tool),
         operation_sensitive: matches!(class, RiskClass::R2 | RiskClass::R3 | RiskClass::R4),
     }
@@ -933,6 +988,10 @@ pub fn advertised_risk_for(tool: &str) -> RiskAssessment {
 /// Risk for the exact typed operation available at the canonical dispatch
 /// boundary. No page text, selectors, typed text, paths, or other content is
 /// retained by the returned value.
+///
+/// 共通のディスパッチ境界で特定できる、型付きの
+/// 個別操作のリスク。戻り値にはページの本文、セレクター、
+/// 入力テキスト、パスなどのコンテンツを保持しない。
 pub fn classify_tool_call(tool: &str, args: &Value) -> RiskAssessment {
     match tool {
         "browser_prepare" => {
@@ -994,6 +1053,8 @@ pub fn classify_tool_call(tool: &str, args: &Value) -> RiskAssessment {
             },
             // Screenshot-to-file composes the active observation and exact
             // file-output adapters at the canonical dispatch boundary.
+            // 共通のディスパッチ境界では、スクリーンショットのファイル保存に、
+            // 観測用アダプターと指定先ファイル出力用のアダプターを組み合わせる。
             enforcement: RiskEnforcement::Active,
             operation_sensitive: true,
         },
@@ -1082,6 +1143,11 @@ pub fn risk_metadata_json(tool: &str) -> Value {
 /// evaluated first. Unknown/unreviewed tools then fail closed before registry
 /// dispatch; migrated resource adapters perform their typed grant check after
 /// this coordinator admits the call into the adapter.
+///
+/// デーモン側で認可を行う共通の入口。まず機能ポリシーを評価し、
+/// 未知または未レビューのツールはレジストリに渡す前に拒否する。
+/// 移行済みのリソースアダプターは、この調整処理が呼び出し
+/// を受け入れた後に、操作の型に応じて許可を検査する。
 pub fn authorize_tool_call(
     tool: &str,
     args: &Value,
@@ -1095,6 +1161,10 @@ pub fn authorize_tool_call(
 /// Context-aware authorization entry point. The context must originate from
 /// the process-owned registry; caller-supplied session strings or tool
 /// arguments are never authorization inputs.
+///
+/// コンテキストを受け取る認可処理の入口。そのコンテキストは
+/// プロセスが所有するレジストリから取得する。呼び出し元が
+/// 与えたセッション文字列やツール引数を認可の根拠にはしない。
 pub fn authorize_tool_call_with_context(
     tool: &str,
     args: &Value,
@@ -1152,6 +1222,11 @@ fn enforce_hard_invariants(
     // controls from its PID-bound tools. It does not turn an ordinary
     // same-desktop window into a secure-desktop boundary: coordinate-only
     // input from Cua or another automation runtime remains a separate threat.
+    // ランタイムがホストするプロバイダーやインジケーターのアダプターを、プロセスを
+    // 指定する通常の Cua 操作の対象にしてはならない。この制約はランタイムの
+    // 制御機能を、自身の PID 指定ツールから守る。同じデスクトップ上の通常の
+    // ウィンドウにセキュアデスクトップ相当の分離が得られるわけではないため、
+    // Cua や他の自動化ランタイムから座標だけで行う入力は別に考慮する必要がある。
     let process_targeting_tool = matches!(
         tool,
         "click"
@@ -1262,6 +1337,8 @@ fn env_flag(name: &str) -> bool {
 static CONFIGURED_PERMISSION_MODE: OnceLock<Result<PermissionMode, String>> = OnceLock::new();
 
 /// Return the immutable process permission mode. An unset mode is `standard`.
+///
+/// プロセスで固定された権限モードを返す。未設定なら `standard` とする。
 pub fn configured_permission_mode() -> Result<PermissionMode, String> {
     CONFIGURED_PERMISSION_MODE
         .get_or_init(|| {
@@ -1275,6 +1352,10 @@ pub fn configured_permission_mode() -> Result<PermissionMode, String> {
 /// Validate every immutable authorization input before an action endpoint is
 /// bound. An unset user policy remains compatible; an explicitly configured
 /// invalid policy or mode is fatal.
+///
+/// アクションのエンドポイントをバインドする前に、変更不可の認可入力を
+/// すべて検証する。利用者ポリシーが未設定なら従来どおり動作し、
+/// 明示的に設定されたポリシーやモードが無効なら致命的エラーとする。
 pub fn validate_startup_authorization() -> anyhow::Result<()> {
     crate::policy::validate_configured_policy()?;
     let mode = configured_permission_mode().map_err(anyhow::Error::msg)?;
@@ -1303,6 +1384,8 @@ pub fn validate_startup_authorization() -> anyhow::Result<()> {
 }
 
 /// Content-free authorization state suitable for status/health output.
+///
+/// ステータスやヘルス情報として出力できる、コンテンツを含まない認可状態。
 pub fn status_json() -> serde_json::Value {
     status_json_with_provider(None)
 }
@@ -1311,6 +1394,11 @@ pub fn status_json() -> serde_json::Value {
 ///
 /// Provider identity is runtime state, never a process-global first-writer
 /// value: multiple direct runtimes may install different trusted hosts.
+///
+/// ランタイムが所有するプロバイダー 1 件の、コンテンツを含まない認可状態。
+///
+/// プロバイダーの識別情報はランタイムごとに保持する。直接実行するランタイムごとに
+/// 別々の信頼済みホストを登録できるため、プロセス全体で最初に書き込んだ値を共用しない。
 pub fn status_json_with_provider(authorization_host: Option<&'static str>) -> serde_json::Value {
     let authorization_host_assurance = match authorization_host {
         Some(_) => "host_provided",
@@ -1385,6 +1473,7 @@ pub fn status_json_with_provider(authorization_host: Option<&'static str>) -> se
         "capability_manifest_valid": capability_manifest.is_ok(),
         "capability_manifest": capability_manifest_status,
         // Deprecated status aliases retained for one compatibility window.
+        // 一定の互換期間だけ残す、非推奨のステータスの別名。
         "session_policy_configured": crate::session_manifest::capability_manifest_configured(),
         "session_policy_approved_at_startup": crate::session_manifest::capability_manifest_approved(),
         "session_policy_valid": capability_manifest.is_ok(),
@@ -1751,6 +1840,10 @@ mod tests {
         // behavior. Exhaust every adapter and every manifest decision: an
         // in-scope allow preserves the profile result, while deny, legacy ask,
         // and undeclared scope all reduce it to deny.
+        // マニフェストに基づく受付判定を先に行い、その後は従来どおりプロファイルの
+        // 規則を適用する。全アダプターと全マニフェスト判定を検証する。
+        // スコープ内の許可ならプロファイルの結果を維持し、拒否、
+        // 従来の確認要求、未宣言のスコープではいずれも拒否する。
         for mode in [PermissionMode::Standard, PermissionMode::Unrestricted] {
             for adapter in ENFORCEMENT_ADAPTERS {
                 let baseline = adapter.profile_behavior.for_mode(mode);

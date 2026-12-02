@@ -43,6 +43,9 @@ export class HybridTokenStorage
         }
       } catch (_e) {
         // Fallback to file storage if keychain fails to initialize
+        //
+        // 日本語
+        // キーチェーンの初期化に失敗したらファイルストレージにフォールバックします。
       }
     }
 
@@ -57,11 +60,17 @@ export class HybridTokenStorage
     }
 
     // Use a single initialization promise to avoid race conditions
+    //
+    // 日本語
+    // 競合を避けるため、初期化の Promise を1つだけ使います。
     if (!this.storageInitPromise) {
       this.storageInitPromise = this.initializeStorage();
     }
 
     // Wait for initialization to complete
+    //
+    // 日本語
+    // 初期化の完了を待ちます。
     return await this.storageInitPromise;
   }
 
@@ -103,6 +112,11 @@ export class HybridTokenStorage
   // Secret API — delegates to whichever backend is active (keychain when
   // available, otherwise the encrypted file). This is what lets sensitive
   // extension settings degrade gracefully to file storage without a keychain.
+  //
+  // 日本語
+  // シークレット API は稼働中のバックエンドに処理を委ねます。
+  // キーチェーンを使用できる場合はそちらへ、使えない場合は暗号化ファイルへ委ねます。
+  // これにより、キーチェーンがない環境でも、機密性のある拡張機能の設定をファイルへ保存できます。
   async isAvailable(): Promise<boolean> {
     const storage = await this.getStorage();
     return storage.isAvailable();

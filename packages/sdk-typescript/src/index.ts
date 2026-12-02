@@ -5,6 +5,9 @@ export { SdkLogger } from './utils/logger.js';
 export { PERMISSION_MODES } from './types/permission-mode.js';
 
 // Daemon HTTP client (talks to `qwen serve`)
+//
+// 日本語
+// デーモン（`qwen serve`）へ HTTP で接続するクライアント。
 export {
   DAEMON_APPROVAL_MODES,
   DAEMON_ERROR_KINDS,
@@ -186,6 +189,10 @@ export {
   type DaemonSendMidTurnMessagesNowResult,
   // Daemon-emitted resync
   // signal for SSE reconnects past the ring eviction boundary.
+  //
+  // 日本語
+  // SSE 再接続時に、再送に必要なイベントがリングバッファーから失われている場合、
+  // デーモンは再同期を求める通知を送る。
   type DaemonStateResyncRequiredData,
   type DaemonStateResyncRequiredEvent,
   type DaemonClientOptions,
@@ -195,6 +202,9 @@ export {
   type DaemonEventEnvelope,
   type DaemonKnownEventType,
   // MCP guardrail push-event types.
+  //
+  // 日本語
+  // MCP の保護機能が配信するプッシュイベントの型。
   type DaemonMcpBudgetWarningData,
   type DaemonMcpBudgetWarningEvent,
   type DaemonMcpChildRefusedBatchData,
@@ -386,6 +396,9 @@ export {
   type DaemonStreamErrorEvent,
   type DaemonStreamLifecycleEvent,
   // Daemon assist push (server-side ghost-text suggestion)
+  //
+  // 日本語
+  // デーモンから配信する入力候補（サーバー側のインライン補完）
   type DaemonAssistEvent,
   type DaemonFollowupSuggestionData,
   type DaemonFollowupSuggestionEvent,
@@ -453,6 +466,17 @@ export {
   // The SDK is Stage-1-experimental with no shipping consumers, so
   // breaking the alias is cheaper than carrying inconsistent naming
   // forward into Stage 2.
+  //
+  // 日本語
+  // BRSCv では、従来の `Daemon` 接頭辞付きの別名を廃止した。
+  // ほかに公開しているデーモンの型と命名をそろえるためである。
+  // CreateSessionRequest、DaemonSession、PromptResult などは
+  // デーモンの型名のまま公開している。この 2 型に接頭辞を付けた当時は、
+  // 同名の旧来の型がデーモン以外にも存在していた。
+  // 現在はその名前が衝突することはない。
+  // SDK はステージ 1 の実験段階にあり、出荷済みの利用製品はまだない。
+  // そのため、不統一な名前をステージ 2 に持ち越すより、
+  // この時点で別名を廃止する方が移行の負担が小さい。
   type PromptRequest,
   type PromptResult,
   type PromptTextContent,
@@ -505,6 +529,16 @@ export {
 // SDK surface and `client.auth.start()` works only because
 // `DaemonClient` (already exported above) constructs `DaemonAuthFlow`
 // internally; every other API path was unreachable.
+//
+// 日本語
+// 認証 API の公開。
+// `./daemon/index.js` では公開済みだった型と関数が、
+// パッケージの公開エントリーポイントであるこのファイルからは抜けており、
+// `import { DaemonAuthFlow } from '@qwen-code/sdk'` で取得した値は
+// undefined だった。PR では `reduceDaemonAuthEvent` を SDK の公開 API としている。
+// `client.auth.start()` が動作していたのは、
+// ここで公開済みの `DaemonClient` が内部で `DaemonAuthFlow` を生成していたためで、
+// ほかの経路からはこの API を利用できなかった。
 export {
   DaemonAuthFlow,
   DEVICE_FLOW_EXPIRY_GRACE_MS,
@@ -536,6 +570,9 @@ export {
 } from './daemon/index.js';
 
 // SDK MCP Server exports
+//
+// 日本語
+// SDK 内で動作する MCP サーバーの公開 API
 export { tool } from './daemon-mcp/tool.js';
 export { createSdkMcpServer } from './daemon-mcp/createSdkMcpServer.js';
 export { createServeBridgeMcpServer } from './daemon-mcp/serve-bridge/index.js';

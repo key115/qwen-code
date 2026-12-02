@@ -42,6 +42,11 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
  * Last-Event-ID, switching from catch-up to live, falling back to the store
  * after the hub overflows, and expiring cursors below a floor that the test
  * advances. Every stream must deliver each sequence exactly once and in order.
+ *
+ * コミット済みイベントを JSON のページと両ストリームで再生する。Last-Event-ID からの再開、
+ * 蓄積分の取得からライブ配信への切り替え、ハブがあふれた際のストアへの切り替え、テストで進めた
+ * 下限より古いカーソルの失効を検証する。どのストリームも各シーケンスを順番どおり一度だけ配送する
+ * 必要がある。
  */
 @SpringBootTest(properties = {
         "spring.datasource.url=jdbc:h2:mem:managed-event-replay;MODE=MySQL;"
@@ -53,17 +58,22 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
         // A stream reads the store only to catch up or after an overflow, so
         // live events must come through the hub. An idle stream also reads
         // the store after a heartbeat.
+        // ストリームがストアを読むのは蓄積分に追い付くときとオーバーフロー後なので、ライブイベントはハブ
+        // 経由で届く必要がある。アイドル時にはハートビート後にもストアを読む。
         "qwen.managed-agent.events.poll-interval=60s",
         "qwen.managed-agent.events.heartbeat-interval=60s",
         "qwen.managed-agent.events.materialize-interval=10ms"
 })
 // Streaming flows write the Mock response from a background thread while a
 // printing handler would walk the same headers.
+// ストリーム処理はバックグラウンドスレッドからモックの応答に書き込む。同時に出力用ハンドラーがあれば
+// 同じヘッダーを走査してしまう。
 @AutoConfigureMockMvc(print = MockMvcPrint.NONE)
 class ManagedEventReplayTest {
     private static final String TENANT = TenantContextFilter.HEADER;
     private static final Pattern ID = Pattern.compile("(?m)^id:(\\d+)$");
     // More events than SessionEventHub buffers for one Session.
+    // 1セッションについて SessionEventHub がバッファリングできる数より多くイベントを用意する。
     private static final int OVERFLOW = 600;
     private static final long RESUME_AFTER = 5;
 
@@ -91,6 +101,7 @@ class ManagedEventReplayTest {
         String tenant = tenant();
         String sessionId = session(tenant);
         // 245 events fill exactly 35 pages of 7, so the last page is full.
+        // 245イベントは7件ずつの35ページをちょうど埋めるため、最終ページも満杯になる。
         long last = append(tenant, sessionId, 244);
         assertThat(last).isEqualTo(245);
 
@@ -139,6 +150,7 @@ class ManagedEventReplayTest {
                         .accept(MediaType.TEXT_EVENT_STREAM))
                 .andReturn().getResponse();
         // Append only after catch-up, so these events arrive live.
+        // 蓄積分に追い付いた後で追加し、これらがライブで届くようにする。
         await().atMost(Duration.ofSeconds(10))
                 .until(() -> ids(stream).contains(caughtUp));
         append(tenant, sessionId, 3);
@@ -191,6 +203,7 @@ class ManagedEventReplayTest {
             append(tenant, sessionId, 1);
             assertThat(emitter.blocked.await(5, TimeUnit.SECONDS)).isTrue();
             // The hub drops the oldest events while the client is stuck.
+            // クライアントが停止している間、ハブは最も古いイベントから捨てる。
             append(tenant, sessionId, OVERFLOW);
             emitter.release.countDown();
             long last = close(tenant, sessionId);
@@ -201,6 +214,7 @@ class ManagedEventReplayTest {
                     EventStreams.range(RESUME_AFTER + 1, last));
             assertThat(emitter.failed).isEmpty();
             // Catching up from the store needs no Snapshot reload.
+            // ストアから蓄積分に追い付く場合、Snapshot を読み直す必要はない。
             assertThat(emitter.resync).isEmpty();
         } finally {
             executor.shutdownNow();
@@ -317,6 +331,7 @@ class ManagedEventReplayTest {
     }
 
     // The only frame of the stream, without an id.
+    // ストリームで唯一のフレームで、ID は持たない。
     private JsonNode resyncFrame(MockHttpServletResponse stream)
             throws Exception {
         String prefix = "event:" + ManagedEventStreamService.RESYNC
@@ -329,6 +344,7 @@ class ManagedEventReplayTest {
     }
 
     // Both transports have their own delivery loop; resume from a cursor.
+    // 両方のトランスポートが独自の配送ループを持つ。カーソルから再開する。
     private static void open(ManagedEventStreamService streams,
             boolean webShell, String tenant, String sessionId) {
         if (webShell) {
@@ -363,6 +379,7 @@ class ManagedEventReplayTest {
     }
 
     // A stream ends after the deletion event.
+    // 削除イベントの後にストリームが終了する。
     private long close(String tenant, String sessionId) {
         store.appendPublicEventIfAbsent(tenant, sessionId, null,
                 "session.deleted", Map.of(), true, "replay:end");

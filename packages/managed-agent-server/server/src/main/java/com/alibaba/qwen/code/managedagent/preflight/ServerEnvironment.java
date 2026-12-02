@@ -84,18 +84,41 @@ import java.util.regex.Pattern;
  * connection. Relative locations, such as the default {@code ./config/}, are
  * read in the working directory, as the server reads them, so the result is
  * the server's only when it runs with the unit's working directory.
+ *
+ * 日本語
+ * サーバーの実行環境。{@link SpringApplication} がコンテキストの生成前に行うのと
+ * 同じ方法で、引数、プロセスの環境変数、クラスパス上のすべての環境ポストプロセッサー（Spring
+ * Boot の既定および指定の設定ファイル、インポート、プロファイル、
+ * {@code SPRING_APPLICATION_JSON}）と緩やかなバインドを適用する。コンテキストを起動せず、
+ * ログも出さず、接続も開かない。既定の {@code ./config/} などの相対パスはサーバーと
+ * 同じく作業ディレクトリを基準に読むため、ユニットと同じ作業ディレクトリで実行した場合にだけ結果がサーバーと一致する。
  */
 final class ServerEnvironment {
     // The one of Spring Boot's default locations it lists rather than looks
     // a file up in, relative to the working directory.
+    //
+    // 日本語
+    // Spring Boot の既定の場所のうち、特定のファイル名を
+    // 探さずディレクトリの内容を列挙する場所。作業ディレクトリからの相対パス。
     private static final String DEFAULT_WILDCARD = "config/*";
     // Those of the property source loaders Spring Boot registers.
+    //
+    // 日本語
+    // Spring Boot が登録するプロパティソースローダーが扱うもの。
     private static final List<String> EXTENSIONS = List.of("yml", "yaml", "properties", "xml");
     // A location Spring reads as written rather than beside the file that
     // imports it, as its StandardConfigDataLocationResolver tells one.
+    //
+    // 日本語
+    // インポート元ファイルの隣にあるものとして解決せず、Spring が表記どおりに読む場所。
+    // StandardConfigDataLocationResolver と同じ基準で判定する。
     private static final Pattern FIXED = Pattern.compile("^[a-zA-Z][a-zA-Z0-9*]*?:");
     // A file name with the extension it is read by, as Spring's
     // FileExtensionHint tells one: app.conf[.properties].
+    //
+    // 日本語
+    // Spring の FileExtensionHint と同じく、
+    // 読み取りに使う拡張子を指定したファイル名。例は app.conf[.properties]。
     private static final Pattern HINT = Pattern.compile("^(.*)\\[(\\.\\w+)](?!\\[)$");
     private static final String IMPORT = "spring.config.import";
     private static final String LOOKED_UP = "qwen-managed-agent-preflight-looked-up";
@@ -108,6 +131,11 @@ final class ServerEnvironment {
      * its location names, by the file's extension or the one the location
      * hints, as YAML or as .properties, whose loader reads a file whose name
      * ends in .xml as XML.
+     *
+     * 日本語
+     * Spring による設定ファイルの読み方。場所が示すプロパティソースローダーを使い、
+     * ファイルの拡張子または場所の拡張子ヒントによって YAML か .properties として読む。
+     * .properties のローダーは名前が .xml で終わるファイルを XML として読む。
      */
     enum Format {
         YAML, PROPERTIES, XML;
@@ -116,7 +144,7 @@ final class ServerEnvironment {
             return yaml ? YAML : fileName.endsWith(".xml") ? XML : PROPERTIES;
         }
 
-        /** The format of a file by the loader that reads it, or null for another loader. */
+        /** The format of a file by the loader that reads it, or null for another loader. （読み取りに使われたローダーによるファイル形式。それ以外のローダーなら null。） */
         static Format read(Class<?> loader, String fileName) {
             boolean yaml = YamlPropertySourceLoader.class.isAssignableFrom(loader);
             return yaml || PropertiesPropertySourceLoader.class.isAssignableFrom(loader)
@@ -127,6 +155,10 @@ final class ServerEnvironment {
          * The formats Spring reads a file of this name in at a location that
          * hints no extension: the one its extension names, in any case, or
          * either for a name with none, which a hint must have named.
+         *
+         * 日本語
+         * 拡張子ヒントのない場所で、この名前のファイルを Spring が読む形式。拡張子が示す形式は
+         * 大文字・小文字を区別しない。拡張子がない場合はヒントによる指定が必要なため、どちらの形式の可能性もある。
          */
         static Set<Format> named(String fileName) {
             String lower = fileName.toLowerCase(Locale.ROOT);
@@ -144,12 +176,19 @@ final class ServerEnvironment {
      * Prepares {@code environment}, whose process variables and system
      * properties a test may replace. Throws what Spring would throw at start:
      * for a named location that does not exist, or a file it cannot read.
+     *
+     * 日本語
+     * {@code environment} を準備する。テストはプロセスの環境変数とシステムプロパティを置き換えられる。
+     * 指定した場所が存在しない、ファイルを読めないなどの場合、実際の Spring の起動時と同じ例外を送出する。
      */
     static ConfigurableEnvironment prepare(String[] args,
             ConfigurableEnvironment environment) {
         SpringApplication application = new SpringApplication();
         application.setWebApplicationType(WebApplicationType.SERVLET);
         // Kept before Spring reads a file, so a failure leaves what it looked for.
+        //
+        // 日本語
+        // Spring がファイルを読む前に記録し、失敗したときも探していた場所が残るようにする。
         LookedUp lookedUp = new LookedUp();
         environment.getPropertySources().addLast(lookedUp);
         application.setResourceLoader(lookedUp.loader());
@@ -176,6 +215,12 @@ final class ServerEnvironment {
      * loader that read it, which the location names, none where Spring read
      * nothing there. It holds no property; it keeps them with the
      * environment for {@link #files} and the rest.
+     *
+     * 日本語
+     * Spring が環境を準備するときに設定を探したファイルを、存在の有無を問わず記録する。名前は Spring 自身の
+     * リゾルバーが場所の表記から決め、拡張子ヒント、有効化した各プロファイルの派生名、相対指定の場合の作業ディレクトリを反映する。
+     * 各ファイルには、その場所で指定されたローダーが読んだ形式を残す。Spring が何も読まなかった場合は形式なし。
+     * ここにはプロパティを置かず、{@link #files} などが使えるよう環境と一緒にこれらの情報を保持する。
      */
     private static final class LookedUp extends EnumerablePropertySource<Map<Path, Set<Format>>> {
         LookedUp() {
@@ -183,6 +228,9 @@ final class ServerEnvironment {
         }
 
         // Enumerable and empty, so a binder skips it for every name.
+        //
+        // 日本語
+        // 列挙可能だが中身は空なので、バインダーはどの名前を調べるときも読み飛ばす。
         @Override
         public String[] getPropertyNames() {
             return new String[0];
@@ -200,6 +248,10 @@ final class ServerEnvironment {
                     Resource resource = super.getResource(location);
                     // A directory is one Spring lists for a wildcard, or
                     // checks is there when it found no file in it.
+                    //
+                    // 日本語
+                    // ディレクトリは、ワイルドカードを展開するため Spring が
+                    // 列挙するか、中にファイルが見つからず存在を確認する対象である。
                     Path file = location.endsWith("/") ? null : path(resource);
                     if (file == null) {
                         return resource;
@@ -210,6 +262,9 @@ final class ServerEnvironment {
                         return resource;
                     }
                     // The loader that reads it is the one opening it.
+                    //
+                    // 日本語
+                    // リソースを開くのは、実際にそれを読むローダーである。
                     return new FileUrlResource(url.getURL()) {
                         @Override
                         public InputStream getInputStream() throws IOException {
@@ -225,7 +280,7 @@ final class ServerEnvironment {
         }
     }
 
-    /** The format of the property source loader on the stack, or null for none. */
+    /** The format of the property source loader on the stack, or null for none. （スタック上にあるプロパティソースローダーの形式。該当するローダーがなければ null。） */
     private static Format reader(Path file) {
         String name = String.valueOf(file.getFileName());
         return StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE).walk(
@@ -239,6 +294,9 @@ final class ServerEnvironment {
     /**
      * The files Spring looked up for this environment, in the working
      * directory, each with the formats it read it in.
+     *
+     * 日本語
+     * この環境について Spring が作業ディレクトリで探したファイルと、それぞれの読み取り形式。
      */
     private static Map<Path, Set<Format>> lookedUp(ConfigurableEnvironment environment,
             Path workingDirectory) {
@@ -251,7 +309,7 @@ final class ServerEnvironment {
         return files;
     }
 
-    /** The file a resource names, as relative as its location, or null for none. */
+    /** The file a resource names, as relative as its location, or null for none. （リソースが示すファイル。場所が相対指定ならその相対パスを使い、該当するファイルがなければ null。） */
     private static Path path(Resource resource) {
         if (resource instanceof ClassPathResource || !resource.isFile()) {
             return null;
@@ -260,6 +318,9 @@ final class ServerEnvironment {
             return resource.getFile().toPath();
         } catch (IOException | RuntimeException error) {
             // Nor can Spring read a file there.
+            //
+            // 日本語
+            // Spring もその場所のファイルを読めない。
             return null;
         }
     }
@@ -271,12 +332,17 @@ final class ServerEnvironment {
      * Spring reads at a location without finding a setting, such as a copy
      * of the example with every line commented out. The packaged defaults
      * and other class path resources are left out.
+     *
+     * 日本語
+     * サーバーがファイルシステムから読む設定ファイル。優先順位の高い順に、正規化した絶対パスで重複なく返す。
+     * 先に設定を持つファイル（設定ツリーの各値ファイルを含む）、次にすべての行がコメントのサンプルなど、
+     * Spring が読み込んだが設定が見つからなかったファイルを並べる。同梱の既定値やほかのクラスパスリソースは含めない。
      */
     static List<Path> files(ConfigurableEnvironment environment) {
         return files(environment, Path.of(""));
     }
 
-    /** As above, with the working directory the default locations are in. */
+    /** As above, with the working directory the default locations are in. （上と同じ処理に、既定の場所の基準となる作業ディレクトリを渡す。） */
     static List<Path> files(ConfigurableEnvironment environment, Path workingDirectory) {
         return files(environment, workingDirectory, true);
     }
@@ -287,12 +353,17 @@ final class ServerEnvironment {
      * as application.yml is under a config tree imported over config/. Each
      * has the formats Spring reads it in, by the loader that read it, which
      * its location names; by its extension where no loader was seen to.
+     *
+     * 日本語
+     * {@link #files} のうち、Spring が設定ファイルとして読むもの。設定ツリーの値ファイルは通常対象外だが、
+     * config/ をツリーとしてインポートしたときの application.yml のように 1 つのパスが両方を
+     * 兼ねる場合もある。形式は場所が指定する実際のローダーから得る。読み取ったローダーを確認できなければ拡張子を使う。
      */
     static Map<Path, Set<Format>> configurationFiles(ConfigurableEnvironment environment) {
         return configurationFiles(environment, Path.of(""));
     }
 
-    /** As above, with the working directory the default locations are in. */
+    /** As above, with the working directory the default locations are in. （上と同じ処理に、既定の場所の基準となる作業ディレクトリを渡す。） */
     static Map<Path, Set<Format>> configurationFiles(ConfigurableEnvironment environment,
             Path workingDirectory) {
         Map<Path, Set<Format>> read = new LinkedHashMap<>();
@@ -320,7 +391,7 @@ final class ServerEnvironment {
         return new ArrayList<>(files);
     }
 
-    /** The files the property sources came from, each value file among them or not. */
+    /** The files the property sources came from, each value file among them or not. （プロパティソースの元ファイル。その中にある値ファイルと、それ以外のファイルを含む。） */
     private static Set<Path> sources(ConfigurableEnvironment environment, boolean values) {
         Set<Path> files = new LinkedHashSet<>();
         for (PropertySource<?> source : environment.getPropertySources()) {
@@ -343,6 +414,10 @@ final class ServerEnvironment {
      * where one cannot be read: the files the property sources came from,
      * each value file of a config tree among them, and those a loader was
      * seen to read.
+     *
+     * 日本語
+     * {@link #files} のうち、場所を調べなくても（照会できない場合などに）特定できるもの。
+     * プロパティソースの元ファイル、その中の設定ツリーの各値ファイル、およびローダーが実際に読んだことを確認できたファイルが対象。
      */
     static List<Path> sourceFiles(ConfigurableEnvironment environment) {
         Set<Path> files = sources(environment, true);
@@ -354,6 +429,10 @@ final class ServerEnvironment {
      * As {@link #configurationFiles}, of {@link #sourceFiles}; where no loader
      * was seen to read a file, in each format it may be read in, as a
      * wildcard's hint may name either.
+     *
+     * 日本語
+     * {@link #sourceFiles} を対象に {@link #configurationFiles} と同様の処理を行う。
+     * 読み取ったローダーを確認できないファイルでは、ワイルドカードのヒントがどちらの形式も指定し得るため、読み取りの可能性がある各形式を使う。
      */
     static Map<Path, Set<Format>> sourceConfigurations(ConfigurableEnvironment environment) {
         Map<Path, Set<Format>> read = read(environment);
@@ -368,7 +447,7 @@ final class ServerEnvironment {
         return files;
     }
 
-    /** The files a loader was seen to read, absolute, with its formats. */
+    /** The files a loader was seen to read, absolute, with its formats. （ローダーが実際に読んだファイルの絶対パスと形式。） */
     private static Map<Path, Set<Format>> read(ConfigurableEnvironment environment) {
         Map<Path, Set<Format>> read = new LinkedHashMap<>();
         lookedUp(environment, Path.of("")).forEach((file, formats) -> {
@@ -386,6 +465,12 @@ final class ServerEnvironment {
      * aliases and recursive keys that Spring lifts; otherwise it lifts the
      * one on aliases too, for composing nodes, which share an alias rather
      * than expand it.
+     *
+     * 日本語
+     * Spring の YAML ローダーと同じ設定の SnakeYAML。安全なコンストラクターを使い、
+     * タイムスタンプ変換と重複キーを無効にし、コードポイント数は制限しない。Spring が
+     * 構築しなかった内容を構築するなど上限が必要な場合は、Spring が解除するエイリアスと再帰キーの制限も残す。
+     * それ以外のノードを組み立てる段階では、エイリアスを展開せず共有するため、その上限も解除する。
      */
     static Yaml yaml(boolean bounded) {
         LoaderOptions options = new LoaderOptions();
@@ -418,27 +503,38 @@ final class ServerEnvironment {
      * would read none there, though the service account may. Listed when
      * Spring lists it rather than looks a name up in it, as it lists config/
      * for the wildcard location under it.
+     *
+     * 日本語
+     * サーバーが設定を探す可能性があるが、このプロセスでは調べられないディレクトリ。Spring は見えない任意ファイルを
+     * 読み飛ばすので、このプロセスからは何も読まないように見えてもサービスアカウントは読める場合がある。config/
+     * 配下のワイルドカードのように Spring が名前の照会でなくディレクトリの列挙を行う場合は、その旨も記録する。
      */
     record Hidden(Path directory, boolean listed) {
     }
 
-    /** The directories of {@link #files} this process cannot look in. */
+    /** The directories of {@link #files} this process cannot look in. （{@link #files} に関係するディレクトリのうち、このプロセスの権限で調べられないもの。） */
     static List<Hidden> hidden(ConfigurableEnvironment environment) {
         return hidden(environment, Path.of(""));
     }
 
-    /** As above, with the working directory the default locations are in. */
+    /** As above, with the working directory the default locations are in. （上と同じ処理に、既定の場所の基準となる作業ディレクトリを渡す。） */
     static List<Hidden> hidden(ConfigurableEnvironment environment, Path workingDirectory) {
         Set<Path> unlisted = new LinkedHashSet<>();
         List<Path> paths = new ArrayList<>(locationFiles(environment, workingDirectory,
                 profiles(environment), unlisted).keySet());
         // A config tree Spring cannot see is skipped as an optional file is.
+        //
+        // 日本語
+        // Spring から見えない設定ツリーは、任意のファイルと同様、読み飛ばす。
         for (Location named : named(environment, workingDirectory)) {
             if (named.tree()) {
                 paths.addAll(expand(named.path(), unlisted));
             }
         }
         // Each directory, with whether only listing it is denied.
+        //
+        // 日本語
+        // 各ディレクトリと、拒否された操作が内容の列挙だけかを示す情報。
         Map<Path, Boolean> hidden = new LinkedHashMap<>();
         for (Path path : paths) {
             Path barrier = barrier(path);
@@ -460,6 +556,9 @@ final class ServerEnvironment {
     }
 
     // A directory it can reach, named as barrier names one, after its links.
+    //
+    // 日本語
+    // リンクをたどった後に到達可能なディレクトリを、barrier と同じ表記で示す。
     private static Path realPath(Path directory) {
         try {
             return directory.toRealPath();
@@ -473,6 +572,10 @@ final class ServerEnvironment {
      * where it can look the path up, whether or not anything is there. It
      * looks each name up as the kernel does, in the directory a symbolic link
      * on the way leads to, as ServiceAccount does for the service account.
+     *
+     * 日本語
+     * パスをたどる途中でこのプロセスが進入できないディレクトリ。存在の有無を問わず対象を照会できる場合は null。途中にシンボリックリンクがあれば、
+     * カーネルやサービスアカウント用の ServiceAccount と同じく、リンク先のディレクトリで次の名前を照会する。
      */
     private static Path barrier(Path path) {
         Path absolute = path.toAbsolutePath();
@@ -487,6 +590,9 @@ final class ServerEnvironment {
             }
             if (name.toString().equals("..")) {
                 // The current directory is already resolved, so this is its real parent.
+                //
+                // 日本語
+                // 現在のディレクトリはすでに解決済みなので、これは実際の親ディレクトリである。
                 current = current.getParent() == null ? current : current.getParent();
                 continue;
             }
@@ -499,6 +605,9 @@ final class ServerEnvironment {
                 return current;
             } catch (IOException absent) {
                 // Not there, or no directory on the way: Spring sees none either.
+                //
+                // 日本語
+                // 対象が存在しないか、途中の要素がディレクトリではない。Spring からも見えない。
                 return null;
             }
             if (!attributes.isSymbolicLink()) {
@@ -514,6 +623,9 @@ final class ServerEnvironment {
             }
             if (target == null) {
                 // A loop, which Spring cannot follow either.
+                //
+                // 日本語
+                // シンボリックリンクが循環しており、Spring もたどれない。
                 return null;
             }
             if (target.isAbsolute()) {
@@ -532,6 +644,9 @@ final class ServerEnvironment {
      * The config tree value files among {@link #files}, each with the
      * property it holds the value of, as its name is all that says whether
      * the value is a secret.
+     *
+     * 日本語
+     * {@link #files} に含まれる設定ツリーの値ファイルと、それぞれが値を提供するプロパティ。値が機密情報かどうかを示すのはファイル名だけである。
      */
     static Map<Path, String> valueFiles(ConfigurableEnvironment environment) {
         Map<Path, String> values = new LinkedHashMap<>();
@@ -553,6 +668,10 @@ final class ServerEnvironment {
      * directory, or a wildcard, whose last name is *, which Spring lists,
      * with the name of the file it looks for in each directory of it, or
      * null where it looks for each configuration file's.
+     *
+     * 日本語
+     * Spring がファイルの照会をせずに読む場所。設定ツリーのディレクトリ、または末尾の名前が * で Spring が内容を
+     * 列挙するワイルドカードを指す。後者には各ディレクトリで探すファイル名を付け、設定ファイル名をそれぞれ探す場合は null とする。
      */
     private record Location(Path path, boolean tree, String file) {
     }
@@ -562,6 +681,10 @@ final class ServerEnvironment {
      * arguments or the process environment, and those imported, at the top
      * level or by a file Spring read. Spring looks up the files of every
      * other location, which prepare records.
+     *
+     * 日本語
+     * 引数またはプロセス環境が最上位で指定する設定ツリーとワイルドカード、および最上位や読み込み済みのファイルからインポートされるもの。
+     * それ以外の場所では Spring が個別にファイルを照会し、prepare が記録する。
      */
     private static List<Location> named(ConfigurableEnvironment environment,
             Path workingDirectory) {
@@ -580,6 +703,14 @@ final class ServerEnvironment {
         // lookup, and the wildcard where it read it through one, as config/*/
         // for config/*/application.yml, which makes the import a wildcard too.
         // Another location may look a file up that a wildcard read first.
+        //
+        // 日本語
+        // Spring がファイル内で指定された場所のうち利用するのはインポートだけである。
+        // 単なる相対指定はインポート元の場所を基準に読む。個別の照会で見つけたファイルならその
+        // ディレクトリ、ワイルドカードで見つけたものならそのワイルドカードが基準になる。
+        // たとえば config/*/application.yml の基準は
+        // config/*/ で、インポート自体もワイルドカードになる。
+        // ワイルドカードが先に読んだファイルを、別の場所が個別に照会する場合もある。
         Set<Path> looked = new HashSet<>();
         lookedUp(environment, Path.of("")).forEach((file, formats) -> {
             if (!formats.isEmpty()) {
@@ -605,6 +736,16 @@ final class ServerEnvironment {
                     // here as an import key. The config row then says the
                     // check cannot tell which other files the server reads,
                     // and why.
+                    //
+                    // 日本語
+                    // 場所がディレクトリをファイルとして指す場合（たとえば
+                    // application.properties というディレクトリ）、
+                    // Spring はその内容の名前をキーとして読む。親を持たないのは
+                    // ルートだけで、これをファイルとして指せるのは
+                    // file:/[.properties] のような拡張子ヒントだけである。
+                    // そのため / の中に spring.config.import と
+                    // いう名前があると、ここにはインポートキーとして届く。この場合、
+                    // 設定の検査項目はほかにサーバーが読むファイルを判定できないことと、その理由を示す。
                     Path directory = Objects.requireNonNull(declaring.getParent(),
                             () -> "Spring reads the directory " + declaring + " as a file ("
                                     + tracked.getName() + ")");
@@ -613,6 +754,9 @@ final class ServerEnvironment {
                             ? directory.toUri().toString()
                             : above.toUri() + "*/";
                     // Spring resolves a placeholder in it as in any value.
+                    //
+                    // 日本語
+                    // 値に含まれるプレースホルダーは、ほかの値と同じように Spring が解決する。
                     for (String value : environment.resolvePlaceholders(
                             String.valueOf(entry.getValue())).split(",")) {
                         locations(value, workingDirectory, base, named);
@@ -629,6 +773,11 @@ final class ServerEnvironment {
      * configtree: location, in the working directory when relative; and one
      * whose last directory is named *, opened as Spring opens a location,
      * after base, the importing file's location, when Spring reads it there.
+     *
+     * 日本語
+     * 1 つの場所指定を Spring と同様にセミコロンで分け、含まれる設定ツリーとワイルドカードを追加する。
+     * configtree: の相対指定は作業ディレクトリを基準とする。最後のディレクトリ名が * の場所も
+     * Spring と同様に開き、インポート元が基準となる場合はその場所である base を基準にする。
      */
     private static void locations(String value, Path workingDirectory, String base,
             List<Location> named) {
@@ -644,6 +793,10 @@ final class ServerEnvironment {
             }
             // Spring takes a wildcard as the last directory, of a directory
             // location or of a file's.
+            //
+            // 日本語
+            // Spring がワイルドカードとして扱うのは、ディレクトリを
+            // 指定した場合もファイルを指定した場合も最後のディレクトリ部分である。
             String resource = location.getNonPrefixedValue("resource:");
             if (base != null && !resource.startsWith("/") && !FIXED.matcher(resource).lookingAt()) {
                 resource = (base.endsWith("/") ? base : base + "/") + resource;
@@ -663,6 +816,9 @@ final class ServerEnvironment {
     }
 
     // As Spring's LocationResourceLoader opens a location.
+    //
+    // 日本語
+    // Spring の LocationResourceLoader と同じ方法で場所を開く。
     private static Resource open(String location) {
         String cleaned = StringUtils.cleanPath(location);
         return new DefaultResourceLoader().getResource(ResourceUtils.isUrl(cleaned) ? cleaned
@@ -673,6 +829,10 @@ final class ServerEnvironment {
      * A binder over the sources Spring reads before any file, as it reads
      * the locations and spring.config.name: the arguments, the process
      * environment and the other sources no configuration file adds.
+     *
+     * 日本語
+     * Spring がファイルを読む前に使うソースに対するバインダー。場所と spring.config.name を
+     * 読むときと同様に、引数、プロセスの環境変数、設定ファイル以外から追加されたソースを対象とする。
      */
     private static Binder topLevel(ConfigurableEnvironment environment) {
         List<PropertySource<?>> sources = new ArrayList<>();
@@ -684,6 +844,10 @@ final class ServerEnvironment {
         }
         // from() skips the attached view of every source, files' included;
         // a placeholder resolves against the same sources, as Spring's.
+        //
+        // 日本語
+        // from() は、ファイル由来を含む全ソースの結合済みビューを読み飛ばす。
+        // プレースホルダーは Spring と同じソースに対して解決する。
         return new Binder(ConfigurationPropertySources.from(sources),
                 new PropertySourcesPlaceholdersResolver(sources));
     }
@@ -702,6 +866,14 @@ final class ServerEnvironment {
      * variants for these profiles, or for any profile when profiles is null,
      * each with its profile. Adds to unlisted each directory a wildcard
      * names whose directories this process may not list.
+     *
+     * 日本語
+     * Spring が探すファイルを列挙する。まず、表記の種類を問わず各場所と有効化した各プロファイルについて、
+     * prepare が照会を確認したファイルを含める。ワイルドカードのディレクトリは Spring 自身が列挙するため、
+     * それが示す各ディレクトリ内のファイルも含める。spring.config.location を指定しない限り既定の
+     * config/* も対象となる。名前と拡張子の各組み合わせに加え、各プロファイルの派生名（profiles が
+     * null ならすべてのプロファイル）をプロファイル名とともに記録する。ワイルドカードが示すディレクトリのうち、
+     * このプロセスが下位ディレクトリを列挙できないものは unlisted に追加する。
      */
     private static Map<Path, Found> locationFiles(ConfigurableEnvironment environment,
             Path workingDirectory, List<String> profiles, Set<Path> unlisted) {
@@ -722,6 +894,9 @@ final class ServerEnvironment {
         }
         Binder binder = topLevel(environment);
         // An empty spring.config.location replaces the defaults too.
+        //
+        // 日本語
+        // spring.config.location の値が空であっても既定の場所を置き換える。
         if (!binder.bind("spring.config.location", Bindable.listOf(String.class)).isBound()) {
             wildcards.add(new Location(workingDirectory.resolve(DEFAULT_WILDCARD), false, null));
         }
@@ -744,6 +919,13 @@ final class ServerEnvironment {
                 // none where a location hints it; with none, Spring reads
                 // nothing. A name that is only an extension leaves Spring a
                 // location that is no wildcard, which it refuses.
+                //
+                // 日本語
+                // Spring と同じ方法で名前を決める。末尾の拡張子に最初に
+                // 一致するローダーを大文字・小文字を区別せず選び、そのローダーの拡張子を使う。
+                // 場所が拡張子をヒントで指定する場合、ファイル名自体の拡張子は空となる。
+                // ローダーがなければ Spring は何も読まない。名前全体が拡張子だけの場合、
+                // 残る場所がワイルドカードにならず Spring は拒否する。
                 Matcher hint = HINT.matcher(wildcard.file());
                 String name = hint.matches() ? hint.group(1) + hint.group(2) : wildcard.file();
                 for (String extension : EXTENSIONS) {
@@ -778,6 +960,11 @@ final class ServerEnvironment {
      * none, and the formats it reads it in, none where Spring read nothing.
      * What a loader was seen to read it in stands; otherwise each wildcard
      * that names the file adds the format Spring would read it in.
+     *
+     * 日本語
+     * Spring が探すファイルと、対応するプロファイル（派生形でなければ null）、
+     * 読み取り形式（Spring がその場所を読まなければ形式なし）。ローダーが実際に読んだ形式を確認できれば、
+     * それを使う。それ以外では、そのファイルを指す各ワイルドカードについて Spring が読むはずの形式を追加する。
      */
     private record Found(String profile, Set<Format> formats) {
         Found and(Found other) {
@@ -791,6 +978,9 @@ final class ServerEnvironment {
     /**
      * The directory, or for a last name of *, each directory in its parent,
      * which goes to unlisted when this process may not list it.
+     *
+     * 日本語
+     * 対象ディレクトリ。末尾の名前が * の場合は親の直下の各ディレクトリ。親の内容をこのプロセスが列挙できなければ unlisted に追加する。
      */
     private static List<Path> expand(Path location, Set<Path> unlisted) {
         Path name = location.getFileName();
@@ -806,6 +996,9 @@ final class ServerEnvironment {
             unlisted.add(parent);
         } catch (IOException error) {
             // No such directory: Spring finds none either.
+            //
+            // 日本語
+            // そのディレクトリは存在せず、Spring も何も見つけない。
         }
         directories.sort(null);
         return directories;
@@ -817,6 +1010,11 @@ final class ServerEnvironment {
      * process cannot look at, as in a directory it may list but not enter,
      * counts, since the service account may; hidden() then names the
      * directory.
+     *
+     * 日本語
+     * ワイルドカードのディレクトリ内のエントリを、Spring が検索先ディレクトリとみなすかを判定する。「..」で始まる名前は
+     * Spring がスキップするため除く。列挙はできてもディレクトリに入れないなど、このプロセスが確認できないエントリも、
+     * サービスアカウントなら確認できる可能性があるため対象に含める。この場合 hidden() がディレクトリを示す。
      */
     private static boolean listedDirectory(Path entry) {
         if (entry.getFileName().toString().startsWith("..")) {
@@ -835,6 +1033,10 @@ final class ServerEnvironment {
      * A file as Spring names it: its directory, its name without the
      * extension, which a variant's profile follows, the extension, empty
      * where a location hints it, and whether the YAML loader reads it.
+     *
+     * 日本語
+     * Spring の命名規則に従うファイル。ディレクトリ、拡張子なしの名前（派生形では後ろにプロファイル名が続く）、
+     * 拡張子（場所のヒントで指定する場合は空）、YAML ローダーが読むかどうかを保持する。
      */
     private record Named(Path directory, String root, String extension, boolean yaml) {
         Set<Format> formats(Path file) {
@@ -846,6 +1048,10 @@ final class ServerEnvironment {
      * The profile variants of a file, as application-edge.yml is of
      * application.yml and app.conf-edge of app.conf[.properties], each with
      * its profile.
+     *
+     * 日本語
+     * ファイルのプロファイル別の派生形とそのプロファイル。例として application.yml に対する
+     * application-edge.yml、app.conf[.properties] に対する app.conf-edge がある。
      */
     private static Map<Path, String> variants(Named file, List<String> profiles) {
         Path directory = file.directory();
@@ -867,6 +1073,9 @@ final class ServerEnvironment {
             each.forEach(found::add);
         } catch (IOException error) {
             // No such directory, or none to read.
+            //
+            // 日本語
+            // 該当するディレクトリが存在しないか、読み取れるものがない。
         }
         found.sort(null);
         for (Path variant : found) {
@@ -885,10 +1094,13 @@ final class ServerEnvironment {
         return null;
     }
 
-    /** The file a resource reads, or null for one on the class path. */
+    /** The file a resource reads, or null for one on the class path. （リソースが読むファイル。クラスパス上のリソースなら null。） */
     private static Path file(Resource resource) {
         Resource each = resource;
         // Spring wraps each loaded resource with the origin of its location.
+        //
+        // 日本語
+        // Spring は読み込んだ各リソースを、その場所の由来の情報とともにラップする。
         while (each instanceof OriginTrackedResource tracked) {
             each = tracked.getResource();
         }
@@ -906,6 +1118,10 @@ final class ServerEnvironment {
      * What a config row says of a failure of {@link #prepare}, and its fix;
      * the file this process cannot read when that is the failure, which the
      * server may read as another account.
+     *
+     * 日本語
+     * {@link #prepare} の失敗について設定の検査項目で示す説明と対処方法。
+     * ファイルを読めなかった場合はそのファイルを示す。サーバーが別アカウントであれば読める可能性がある。
      */
     record Failure(String detail, String fix, Path unreadable) {
         Failure(String detail, String fix) {
@@ -920,6 +1136,12 @@ final class ServerEnvironment {
      * names; or Spring's own message with the cause that explains it.
      * {@code environment} is the one prepare was given, which still holds
      * the arguments and the process environment.
+     *
+     * 日本語
+     * {@link #prepare} の失敗理由を運用者向けに示す。存在しないファイルや場所、
+     * このプロセスが読めないファイル、YAML エラーのファイルと行（後二者は Spring のメッセージに
+     * 出ない）、または Spring 自身のメッセージとそれを説明する原因を使う。
+     * {@code environment} は prepare に渡したもので、引数とプロセスの環境変数を引き続き保持する。
      */
     static Failure failure(RuntimeException error, ConfigurableEnvironment environment) {
         return failure(error, environment, Files::isReadable, Files::notExists, Path.of(""));
@@ -929,6 +1151,10 @@ final class ServerEnvironment {
      * As above, with whether this process reads a file, whether it can tell
      * that a file does not exist, and the working directory the default
      * locations are in, which a test may decide.
+     *
+     * 日本語
+     * 上記に加えて、このプロセスがファイルを読めるか、存在しないことを確認できるか、
+     * 既定の場所の基準となる作業ディレクトリを指定する。テストでこれらの条件を決められる。
      */
     static Failure failure(RuntimeException error, ConfigurableEnvironment environment,
             Predicate<Path> readable, Predicate<Path> missing, Path workingDirectory) {
@@ -938,6 +1164,9 @@ final class ServerEnvironment {
                     && resource.getResource() instanceof StandardConfigDataResource standard
                     ? file(standard.getResource()) : null;
             // Spring cannot tell a file from none behind a directory it may not enter.
+            //
+            // 日本語
+            // Spring 自身も、入れないディレクトリの先にファイルがあるかどうかは判別できない。
             if (file != null && !missing.test(file)) {
                 return unreadable(file, user);
             }
@@ -950,6 +1179,10 @@ final class ServerEnvironment {
         } catch (RuntimeException unlisted) {
             // Spring's own error stands, and the files it looked up; a
             // second throw would end the check.
+            //
+            // 日本語
+            // Spring 自身のエラーと、実際に探したファイルの情報を残す。
+            // ここで再び例外を送出すると検査が終わってしまう。
             located = new LinkedHashMap<>();
             for (Map.Entry<Path, Set<Format>> looked
                     : lookedUp(environment, workingDirectory).entrySet()) {
@@ -962,6 +1195,11 @@ final class ServerEnvironment {
             // The file the error names, which an import inside another file
             // may have led to; else the first of those Spring reads that
             // this process cannot.
+            //
+            // 日本語
+            // エラーが指すファイル。他ファイル内のインポートがそこを
+            // 参照した場合もある。特定できなければ、Spring が
+            // 読む候補のうちこのプロセスが読めない最初のファイルを使う。
             Path named = ioFile(io, workingDirectory);
             if (named != null && Files.isRegularFile(named) && !readable.test(named)) {
                 return unreadable(named.toAbsolutePath().normalize(), user);
@@ -978,6 +1216,12 @@ final class ServerEnvironment {
             // those Spring reads for certain, one it looked up or a variant of
             // a profile the arguments or the environment activate, else every
             // one, since a file may activate a profile too.
+            //
+            // 日本語
+            // 同じ場所で同じ問題があるファイルをそれぞれ 1 回だけ返す。
+            // Spring が確実に読むもの、実際に照会したもの、または引数・プロセス環境で
+            // 有効になったプロファイルの派生形を選ぶ。これらで決められない場合は
+            // ファイル自体がプロファイルを有効にすることもあるため、すべてを対象とする。
             Set<String> active = new LinkedHashSet<>(topLevel(environment, "spring.profiles.active"));
             active.addAll(topLevel(environment, "spring.profiles.include"));
             Set<String> matches = new LinkedHashSet<>();
@@ -997,6 +1241,10 @@ final class ServerEnvironment {
             if (matches.isEmpty()) {
                 // In a file Spring found without a lookup, as an import beside
                 // a file a wildcard found.
+                //
+                // 日本語
+                // ワイルドカードで見つけたファイルの隣からインポートした場合など、
+                // Spring が個別に照会せず見つけたファイルの中にある。
                 return yamlFailure("a configuration file", marked);
             }
             return yamlFailure(String.join(" or ", read.isEmpty() ? matches : read), marked);
@@ -1004,6 +1252,9 @@ final class ServerEnvironment {
         String message = oneLine(error.getMessage());
         String cause = oneLine(ManagedAgentPreflight.rootMessage(error));
         // A wrapper's message often repeats its cause.
+        //
+        // 日本語
+        // ラッパー例外のメッセージには原因例外と同じ内容が繰り返されることが多い。
         return new Failure(message.isEmpty() || message.contains(cause) ? cause
                 : message + ": " + cause, "correct the configuration Spring names");
     }
@@ -1013,13 +1264,16 @@ final class ServerEnvironment {
                 ManagedAgentPreflight.unreadableFix(user, file.toString()), file);
     }
 
-    /** The file an I/O error is about, as the process opened it, or null. */
+    /** The file an I/O error is about, as the process opened it, or null. （I/O エラーの対象となったファイルを、プロセスが開いたときの表記で返す。不明なら null。） */
     private static Path ioFile(IOException error, Path workingDirectory) {
         String name = null;
         if (error instanceof FileSystemException system) {
             name = system.getFile();
         } else if (error instanceof FileNotFoundException && error.getMessage() != null) {
             // "<path> (<reason>)", as FileInputStream words it.
+            //
+            // 日本語
+            // FileInputStream が使う「<path> (<reason>)」という表記。
             String message = error.getMessage();
             int reason = message.lastIndexOf(" (");
             name = reason > 0 && message.endsWith(")") ? message.substring(0, reason) : message;
@@ -1037,6 +1291,9 @@ final class ServerEnvironment {
     private static <T extends Throwable> T cause(Throwable error, Class<T> type) {
         Throwable each = error;
         // A cause chain may loop.
+        //
+        // 日本語
+        // 原因例外の連鎖には循環があり得る。
         for (int depth = 0; each != null && depth < 32; depth++, each = each.getCause()) {
             if (type.isInstance(each)) {
                 return type.cast(each);
@@ -1069,6 +1326,10 @@ final class ServerEnvironment {
     /**
      * The YAML error a file holds, or null for a file that parses or that
      * Spring reads as no YAML: by the loader seen to read it, else by its name.
+     *
+     * 日本語
+     * ファイルの YAML エラーを返す。正しく解析できる場合や Spring が YAML と
+     * して読まない場合は null。読み取ったローダーを確認できればそれに従い、不明なら名前で判断する。
      */
     private static MarkedYAMLException yamlError(Path file, Set<Format> formats) {
         String name = file.getFileName().toString();
@@ -1078,8 +1339,15 @@ final class ServerEnvironment {
         }
         // Read within bounds: a file Spring did not get to may hold an alias
         // that Spring's own loader would follow without end.
+        //
+        // 日本語
+        // 読み取りには上限を設ける。Spring が読み取りに到達しなかったファイルには、
+        // Spring 自身のローダーではたどり終わらないエイリアスが含まれ得る。
         try (Reader reader = new UnicodeReader(Files.newInputStream(file))) {
             // Each document is built as it is reached.
+            //
+            // 日本語
+            // 各 YAML 文書は、読み取りがその文書に達した時点で構築される。
             Iterator<Object> documents = yaml(true).loadAll(reader).iterator();
             while (documents.hasNext()) {
                 documents.next();
@@ -1089,6 +1357,9 @@ final class ServerEnvironment {
             return cause(error, MarkedYAMLException.class);
         } catch (IOException | StackOverflowError error) {
             // A key that holds a deep chain of aliases overflows as it is hashed.
+            //
+            // 日本語
+            // 深いエイリアスの連鎖を持つキーは、ハッシュ計算時にスタックがあふれる。
             return null;
         }
     }

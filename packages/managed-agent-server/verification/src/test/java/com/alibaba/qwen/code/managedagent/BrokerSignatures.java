@@ -11,6 +11,9 @@ import java.util.HexFormat;
  * Produces broker signatures for the integration tests. SignatureAuthFilterTest
  * deliberately keeps its own independent copy so the canonical layout is
  * pinned from two directions.
+ *
+ * 統合テスト用に Broker の署名を生成する。SignatureAuthFilterTest は独立した実装を意図して保持
+ * し、正規の形式を両方から検証する。
  */
 public final class BrokerSignatures {
     private BrokerSignatures() {

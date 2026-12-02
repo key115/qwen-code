@@ -75,6 +75,8 @@ describe('npmProvider', () => {
     expect(result.suggestions[0].label).toBe('build(prod)');
 
     // Windows does not escape spaces/parens in cmds by default in our function, but Unix does.
+    // この関数では、Windows のコマンド内の空白や括弧を既定でエスケープしません。
+    // Unix ではエスケープします。
     const isWin = process.platform === 'win32';
     expect(result.suggestions[0].value).toBe(
       isWin ? 'build(prod)' : 'build\\(prod\\)',

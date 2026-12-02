@@ -80,6 +80,9 @@ describe('resolveEndpoint', () => {
     // `wireApi: "responses"` turns an `openai` startup into
     // `openai-responses`, which has no Batch API. Refusing the selected type
     // alone would upload a body the provider rejects per line, hours later.
+    // 指定内容を解決する際にプロトコルが切り替わる場合がある。
+    // wireApi: "responses" のモデルは openai で起動しても Batch API のない openai-responses になる。
+    // 選択時の種類だけで判定するとアップロードに成功しても、数時間後にプロバイダーが全行を拒否する。
     mockLoadSettings.mockReturnValue({
       merged: { security: { auth: { selectedType: AuthType.USE_OPENAI } } },
     });
@@ -136,6 +139,7 @@ describe('prepareEndpoint', () => {
   it('installs the proxy dispatcher from settings before resolving', async () => {
     // This command path never builds a Config, so without this the global
     // fetch ignores HTTPS_PROXY/settings.proxy and dials out directly.
+    // このコマンド経路は Config を構築しないので、これがなければグローバルの fetch は HTTPS_PROXY や settings.proxy を無視して直接接続する。
     mockLoadSettings.mockReturnValue({
       merged: {
         security: { auth: { selectedType: AuthType.USE_OPENAI } },
@@ -161,6 +165,8 @@ describe('prepareEndpoint', () => {
     // source everywhere else; dropping it here would send every upload,
     // create, poll and download of a paid job around the proxy the operator
     // explicitly named.
+    // --proxy は CLI 全体のオプションで、他の経路でも最優先。
+    // ここで落とすと、有料ジョブのアップロード、作成、状態確認、ダウンロードのすべてが運用者の明示したプロキシを通らなくなる。
     mockLoadSettings.mockReturnValue({
       merged: {
         security: { auth: { selectedType: AuthType.USE_OPENAI } },
@@ -229,6 +235,7 @@ describe('batch-client', () => {
   it('leaves nothing under the final name when a download is cut short', async () => {
     // A truncated body written straight to the target looks complete: its
     // last line is still valid JSON, so a short paid result reads as whole.
+    // 不完全な本文でも保存先に直接書くと、最終行が有効な JSON のままのことがあるため、欠けた課金済みの結果が完全に見えてしまう。
     fetchMock.mockResolvedValueOnce(
       new Response(
         new ReadableStream({
@@ -252,6 +259,8 @@ describe('batch-client', () => {
   it('refuses an id that would move a status query off /batches', async () => {
     // Ids come from a task ledger or a provider response and sit in the URL
     // next to the API key; `../../x` would otherwise reach GET /x with it.
+    // ID はタスク台帳やプロバイダーの応答に由来し、API キーを伴う URL に入る。
+    // 指定された範囲の外の GET へキーを送らないことを確かめる。
     await expect(getBatchJob(ep, '../../escaped-namespace')).rejects.toThrow(
       /outside the Batch API paths/,
     );
@@ -308,6 +317,8 @@ describe('batch list command', () => {
     // time, so `batch list 2>&1 | head -1` used to exit 1 on a listing that
     // had already succeeded: the reader leaves, EPIPE lands on a stream with
     // no error listener, and the process dies after the work is done.
+    // 読み取れない記録があると batch list は標準エラーにも出力する。
+    // 以前の batch list 2>&1 | head -1 では一覧取得が成功していても、読み手が先に閉じてエラーリスナーのないストリームに EPIPE が届き、処理後に終了コード1になっていた。
     await (listWorkflowCommand.handler as () => Promise<void>)();
 
     expect(mockIgnoreBrokenPipe).toHaveBeenCalledTimes(1);

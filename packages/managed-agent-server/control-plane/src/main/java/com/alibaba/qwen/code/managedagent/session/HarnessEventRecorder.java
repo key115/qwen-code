@@ -15,6 +15,9 @@ import java.util.Map;
  * Records one Turn's Hosted Harness source events, whether they arrive on
  * the Harness event stream or in ingest requests: filtering, retraction,
  * projection and batching are the same for both.
+ *
+ * 1つの Turn の Hosted Harness ソースイベントを記録する。Harness のイベントストリームからでも取
+ * 込要求からでも、フィルタリング、撤回、投影、バッチ化の規則は同じである。
  */
 final class HarnessEventRecorder {
     private final AgentStateStore store;
@@ -44,7 +47,9 @@ final class HarnessEventRecorder {
         this.beforeWrite = beforeWrite;
     }
 
-    /** Accepts the next source event; true once the Turn's terminal event is recorded. */
+    /** Accepts the next source event; true once the Turn's terminal event is recorded.
+     * 次のソースイベントを受け付け、Turn の終端イベントを記録したら true を返す。
+     */
     boolean accept(SourceEvent source) {
         if (source.id() == null
                 || source.promptId() != null
@@ -56,6 +61,9 @@ final class HarnessEventRecorder {
             // one published (#13319). Flush the pending batch first:
             // the retraction range covers deltas this stream already
             // read but has not recorded yet.
+            // 再起動したモデル試行は、失敗した前の試行が公開した先頭部分を撤回する（#13319）。
+            // 撤回範囲にはこのストリームがすでに読んだ未記録の差分も含まれるため、先に待機中のバッチを
+            // 書き出す。
             flush();
             Map<?, ?> retraction = source.data() instanceof Map<?, ?> data ? data : Map.of();
             if (retraction.containsKey("throughSequence")) {
@@ -75,6 +83,8 @@ final class HarnessEventRecorder {
 
             // The replay's first chunk is the new first visible text:
             // the transcript it replaces was just blanked.
+            // 置換対象のトランスクリプトは消去済みなので、再生の最初の断片が新たに表示する先頭テキストに
+            // なる。
             flushFirstVisibleText = true;
             return false;
         }
@@ -124,6 +134,8 @@ final class HarnessEventRecorder {
     // The journal sequence of the retracted message's first delta (#13319).
     // Fail closed on a malformed event: skipping it would keep the orphaned
     // prefix in the public transcript.
+    // 撤回するメッセージの最初の差分のジャーナルシーケンス（#13319）。不正なイベントは拒否する。
+    // 読み飛ばすと置き去りになった先頭部分が公開トランスクリプトに残るためである。
     private static long retractionFromSequence(SourceEvent event) {
         Object data = event.data();
         if (data instanceof Map<?, ?> map) {

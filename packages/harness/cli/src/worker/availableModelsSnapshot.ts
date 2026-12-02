@@ -19,6 +19,7 @@ interface AvailableModelsSnapshot {
  * Read the Worker-owned model state once so every projection observes the
  * same catalog/current-model pair.
  */
+// どの出力でも同じカタログと現在のモデルの組を参照するよう、Worker が管理するモデル状態を一度だけ読む。
 export async function buildAvailableModelsSnapshot(
   config: Config,
   prebuiltModels?: SessionModelInfo[],

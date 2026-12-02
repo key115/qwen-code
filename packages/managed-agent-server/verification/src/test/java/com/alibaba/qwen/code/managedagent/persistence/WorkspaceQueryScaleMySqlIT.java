@@ -154,6 +154,10 @@ class WorkspaceQueryScaleMySqlIT {
             // empties HEAD_AUTHORITY before the = 1 marker is ever evaluated.
             // A live, un-collected root with a null storage scope exercises the
             // marker itself: registered = 1 admits the row, = 0 excludes it.
+            // 正の対照。上のフィクスチャはすべて is_resource_gc_completed = TRUE かつ
+            // workspace_storage_id が null 以外なので、= 1 の印を判定する前に外側の WHERE が
+            // HEAD_AUTHORITY を空にする。ストレージのスコープが null の未回収の生きたルートを使うと、
+            // この印自体を検証できる。registered = 1 なら行を含め、= 0 なら除外する。
             jdbc.update("INSERT INTO ma_session (tenant_id, session_id, session_kind, workspace_storage_id,"
                     + " is_resource_gc_completed, is_publication_retention_registered, retirement_generation, retired_at, gmt_create, gmt_modified)"
                     + " VALUES ('other-tenant', 'head-authority-live', 'CONTROL', NULL, FALSE, 1, 1, 1, 1, 1)");

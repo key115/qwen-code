@@ -2,6 +2,11 @@
 //!
 //! Each /proc/<pid>/status file contains Name:, Pid:, PPid: etc.
 //! /proc/<pid>/cmdline is the full command line (NUL-separated).
+//!
+//! /proc ファイルシステムを使って Linux のプロセスを列挙する。
+//!
+//! 各 /proc/<pid>/status ファイルには Name:、Pid:、PPid: などが
+//! ある。/proc/<pid>/cmdline は NUL 区切りの完全なコマンドラインを保持する。
 
 use std::fs;
 use std::path::Path;
@@ -28,6 +33,12 @@ fn is_process_live_state(status: &str) -> bool {
 /// A zombie remains visible under `/proc` until its parent reaps it, so an
 /// existence check alone is not enough for callers that may query AT-SPI or
 /// X11 state for the process. Treat zombies and dead processes as gone.
+///
+/// PID が稼働中のプロセスを指しているかを返す。
+///
+/// ゾンビプロセスは親が回収するまで `/proc` に残る。プロセスの AT-SPI や X11 の
+/// 状態を問い合わせる呼び出し元にとっては、項目が存在するかを調べるだけ
+/// では足りない。ゾンビと終了済みのプロセスは消滅したものとして扱う。
 pub fn is_process_live(pid: u32) -> bool {
     let status = match fs::read_to_string(format!("/proc/{pid}/status")) {
         Ok(status) => status,
@@ -38,6 +49,8 @@ pub fn is_process_live(pid: u32) -> bool {
 }
 
 /// Return all running processes by reading /proc/<pid>/status.
+///
+/// /proc/<pid>/status を読み、実行中のプロセスをすべて返す。
 pub fn list_processes() -> Vec<ProcessInfo> {
     let mut result = Vec::new();
     let proc_dir = Path::new("/proc");
@@ -52,6 +65,7 @@ pub fn list_processes() -> Vec<ProcessInfo> {
         let pid: u32 = match pid_str.parse() {
             Ok(p) => p,
             Err(_) => continue, // Skip non-numeric entries.
+                                // 数字以外の項目は読み飛ばす。
         };
 
         let status_path = proc_dir.join(&*pid_str).join("status");
@@ -75,6 +89,7 @@ pub fn list_processes() -> Vec<ProcessInfo> {
             .ok()
             .map(|b| {
                 // cmdline is NUL-separated; first entry is argv[0].
+                // cmdline は NUL 区切りで、先頭の項目は argv[0]。
                 let s = String::from_utf8_lossy(&b);
                 s.split('\0').next().unwrap_or("").trim().to_owned()
             })

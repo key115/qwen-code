@@ -10,6 +10,10 @@
  * dispose owns the result even if initialization fails. Initialization must honor
  * its cancellation signal; disposal waits for its actual completion.
  */
+// 事前に起動する 1 つのリソースの作成、初期化、破棄を管理する。
+// 作成に失敗したら、途中までできたリソースは作成側で片付ける。
+// 作成に成功してからは、初期化が失敗しても dispose が破棄を担当する。
+// 初期化は中止シグナルに従い、破棄処理は初期化が実際に終わるまで待つ。
 export class AsyncInitializer<T> {
   private readonly createPromise: Promise<T>;
   private readonly initPromise: Promise<T>;
@@ -38,6 +42,8 @@ export class AsyncInitializer<T> {
     });
     // Starting work without an immediate consumer must not cause an unhandled
     // rejection. Keep the original rejected promise for every eventual waiter.
+    // すぐに受け取る側がいない状態で処理を開始しても、未処理の拒否を発生させない。
+    // 後から待つすべての呼び出し元が同じ失敗を受け取れるよう、元の拒否された Promise を保持する。
     void this.initPromise.catch(() => {});
   }
 
@@ -48,6 +54,7 @@ export class AsyncInitializer<T> {
   }
 
   /** Only preparation operations, such as supplying a host, are safe at this stage. */
+  // この段階で安全に行えるのは、ホストを渡すなどの準備処理だけ。
   whenCreated(): Promise<T> {
     if (this.disposed) throw new Error('Resource is disposed');
     return this.createPromise;
@@ -67,6 +74,8 @@ export class AsyncInitializer<T> {
     this.disposed = true;
     // Publish the promise before invoking user cleanup, including synchronous
     // cleanup that re-enters dispose().
+    // 利用側の後片付けを呼ぶ前に Promise を公開する。同期の後片付けが
+    // dispose() を再び呼ぶ場合も同様。
     this.disposePromise = this.initPromise
       .catch(() => {})
       .then(() =>
@@ -81,6 +90,7 @@ export class AsyncInitializer<T> {
           },
           () => {
             /* A failed creator owns its partial-result cleanup. */
+            // 作成途中で失敗した場合の後片付けは、作成側が担う。
           },
         ),
       );

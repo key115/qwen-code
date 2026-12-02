@@ -129,6 +129,8 @@ public class ManagedAgentPropertiesTest {
         properties.getClientFiles().setEnabled(true);
         // No relay-url and no environment to derive one from: the boot must
         // refuse rather than answer 503 on every registration silently.
+        // relay-url がなく、そこから URL を導出できる環境設定もない場合、登録のたびに黙って 503
+        // を返すのでなく起動時に拒否する必要がある。
         assertThatThrownBy(properties::validateWorkspaceFiles)
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("client-files.relay-url");
@@ -153,6 +155,8 @@ public class ManagedAgentPropertiesTest {
         properties.getClientFiles().setRelayUrl("http://127.0.0.1:4170");
         // A zero queue-depth would refuse every admission and silently disable
         // the feature; the boot must refuse it instead.
+        // キューの深さが 0 ならすべての受付を拒否し、機能が暗黙に無効になる。この値は起動時に拒否する
+        // 必要がある。
         properties.getClientFiles().setQueueDepth(0);
         assertThatThrownBy(properties::validateWorkspaceFiles)
                 .isInstanceOf(IllegalStateException.class)
@@ -208,6 +212,8 @@ public class ManagedAgentPropertiesTest {
         var values = applicationYmlValues();
         // The named contract itself: reverting either fallback flips the
         // binding below red; renaming or typoing either variable shows up here.
+        // 名前を含めて契約として確認する。いずれかの代替値を戻せば下のバインド検査が失敗し、どちらかの
+        // 変数の改名や誤記も検出する。
         assertThat(values).containsEntry(DURABLE_KEY,
                 "${QWEN_MANAGED_AGENT_RUNTIME_DURABLE_LOCAL_PROCESS:true}");
         assertThat(values).containsEntry(TRUSTED_KEY,
@@ -268,6 +274,8 @@ public class ManagedAgentPropertiesTest {
         // The named contract itself: renaming or typoing a variable shows up
         // here, and dropping the '2m' unit flips the startup bind to PT2S
         // instead of PT2M while every duration floor keeps passing.
+        // 名前を含めて契約として確認する。変数の改名や誤記を検出するほか、2m の単位が落ちると、
+        // すべての期間の下限検査が通っても、起動時のバインドは PT2M でなく PT2S になる。
         assertThat(values).containsEntry(PROVIDER_ID_KEY,
                 "${QWEN_MANAGED_AGENT_EXTERNAL_RUNTIME_PROVIDER_ID:external}");
         assertThat(values).containsEntry(REQUEST_TIMEOUT_KEY,
@@ -308,6 +316,8 @@ public class ManagedAgentPropertiesTest {
 
     // Retention.maxAge uses DAYS; these fields use MILLIS, and every other
     // Duration field binds suffix-less numbers as seconds.
+    // Retention.maxAge は DAYS、ここに挙げるフィールドは MILLIS を使う。ほかのすべての Duration
+    // フィールドで単位なしの数値は秒としてバインドする。
     private static final java.util.Set<String> MILLIS_BINDINGS =
             java.util.Set.of(
                     "Auth.allowedDrift",
@@ -330,6 +340,10 @@ public class ManagedAgentPropertiesTest {
         // so walk the graph transitively, starting at the outer class
         // itself (a top-level Duration, or one on a depth-2 type such as
         // RuntimeBroker.WorkspaceMount, must not slip the sweep).
+        // フィールドで単位を宣言しなければ、単位のない数値の上書きはミリ秒としてバインドされる。
+        // 将来のフィールドも検査に含める。getDeclaredClasses() が返すのは直接のメンバーだけなので、
+        // 一番外側のクラス自身を起点にグラフを再帰的にたどる。最上位の Duration も、
+        // RuntimeBroker.WorkspaceMount のように深さ 2 の型にあるものも見逃さない。
         var pending = new java.util.ArrayDeque<Class<?>>();
         var seen = java.util.Collections.newSetFromMap(
                 new java.util.IdentityHashMap<Class<?>, Boolean>());
@@ -348,6 +362,9 @@ public class ManagedAgentPropertiesTest {
                     // table: only the documented millisecond
                     // exceptions expect MILLIS, and flipping
                     // SessionStore.writerLeaseDuration to MILLIS goes red.
+                    // 宣言が存在するだけでは足りず、宣言された値がバインドの契約となる。各フィールドを表と照合
+                    // し、文書にミリ秒の例外として記載したものだけに MILLIS を期待する。
+                    // SessionStore.writerLeaseDuration を MILLIS に切り替えれば検査が失敗する。
                     String name = current.getSimpleName() + "."
                             + field.getName();
                     visited.add(name);
@@ -369,6 +386,9 @@ public class ManagedAgentPropertiesTest {
         // exceptions would go unchecked. 41 is the current field
         // inventory — update it in the same change that adds or
         // removes a Duration field.
+        // 対象がなくなって検査が素通りしてはならない。プロパティクラスからグループを切り出すと中身がなく
+        // なり、ミリ秒の例外が未検査になり得る。現在のフィールド総数は 41 で、Duration フィールドを
+        // 追加・削除する変更でこの値も更新する。
         assertThat(visited).containsAll(MILLIS_BINDINGS).hasSize(41);
     }
 
@@ -419,6 +439,8 @@ public class ManagedAgentPropertiesTest {
         // A bare 1800000 meant as 30 minutes in milliseconds binds PT500H
         // under the seconds convention — the stale-override signature the
         // startup warning names.
+        // 30 分を意図してミリ秒で書かれた単位なしの 1800000 は、秒の規約では PT500H としてバインドさ
+        // れる。起動警告が指摘する古い上書き設定の特徴である。
         new ApplicationContextRunner()
                 .withUserConfiguration(PropertiesConfiguration.class)
                 .run(started -> {
@@ -438,6 +460,8 @@ public class ManagedAgentPropertiesTest {
         // A stale 600000 (10 minutes in milliseconds) for the approval
         // timeout is past the 24h range ceiling, so the sweep runs first
         // and the boot still fails with the range message.
+        // 承認タイムアウトの古い値 600000（ミリ秒で 10 分）は 24 時間の上限を超える。走査を先に実行した
+        // うえで、起動は引き続き範囲のメッセージで失敗する。
         new ApplicationContextRunner()
                 .withPropertyValues(
                         "qwen.managed-agent.harness.approval-timeout=600000")
@@ -456,6 +480,8 @@ public class ManagedAgentPropertiesTest {
         // A stale 300000 (5 minutes in milliseconds) binds PT83H20M: past
         // the 24h ceiling, so the boot refuses and the message itself must
         // carry the unit convention.
+        // 古い値 300000（ミリ秒で 5 分）は PT83H20M としてバインドされ、24 時間の上限を超える。
+        // 起動を拒否し、メッセージ自体で単位の規約を説明する必要がある。
         new ApplicationContextRunner()
                 .withPropertyValues(
                         "qwen.managed-agent.harness.approval-timeout=300000")
@@ -471,6 +497,8 @@ public class ManagedAgentPropertiesTest {
                 });
         // The required publication deadlines ship no default to compare
         // against; a bare value warns on its written shape like any other.
+        // 必須の公開期限には比較できる既定値がない。他の項目と同様、単位なしの値なら記載形式に基づいて
+        // 警告する。
         new ApplicationContextRunner()
                 .withPropertyValues(
                         "qwen.managed-agent.tool-publication.operation-timeout=1800000")
@@ -483,6 +511,8 @@ public class ManagedAgentPropertiesTest {
         // The mirror band: a bare 30 meant as minutes binds PT30S, 60x
         // below the 30m default — the direction that settles slow v3 tool
         // results UNKNOWN.
+        // 小さすぎる側の判定範囲。分を意図した単位なしの 30 は PT30S としてバインドされ、既定の 30m の
+        // 60 分の 1 となる。この方向の誤りは、遅い v3 のツール結果を UNKNOWN で確定させる。
         new ApplicationContextRunner()
                 .withPropertyValues(
                         "qwen.managed-agent.runtime-broker.v3-result-window=30")
@@ -501,6 +531,8 @@ public class ManagedAgentPropertiesTest {
         // 600000 binds PT166H40M — only ~333x the 30m default, inside no
         // magnitude band, so the written shape is the only signal that
         // names it stale.
+        // 600000 は PT166H40M としてバインドされる。既定の 30m の約 333 倍で、どちらの大きさの判定範囲に
+        // も入らない。古い設定だと指摘できる根拠は記載形式だけである。
         new ApplicationContextRunner()
                 .withPropertyValues(
                         "qwen.managed-agent.harness.turn-deadline=600000")
@@ -513,6 +545,8 @@ public class ManagedAgentPropertiesTest {
         // Suffixed overrides never warn, however far below the default
         // they land — these are this repository's own E2E failover
         // settings, which the mirror band used to warn on.
+        // 接尾辞を明記した上書き設定は、既定値よりどれだけ小さくても警告しない。ここにあるのは、
+        // このリポジトリ自身の E2E フェイルオーバー設定で、以前は小さすぎる側の判定で警告されていた。
         new ApplicationContextRunner()
                 .withPropertyValues(
                         "qwen.managed-agent.dispatch.lease-duration=2s",
@@ -536,6 +570,8 @@ public class ManagedAgentPropertiesTest {
             CapturedOutput output) {
         // PT0S is the documented per-chunk / per-event re-verification
         // setting; the sweep must never name it.
+        // PT0S はチャンクごと、またはイベントごとの再検証を指定する正式な設定で、走査の警告対象にしては
+        // ならない。
         new ApplicationContextRunner()
                 .withPropertyValues(
                         "qwen.managed-agent.artifacts.read-revalidation-interval=0s",
@@ -551,6 +587,8 @@ public class ManagedAgentPropertiesTest {
         // With no Environment the magnitude bands are the fallback, and
         // PT0S satisfies 0 <= default / 10 — only the zero guard keeps it
         // out of the mirror band.
+        // Environment がない場合は値の大きさによる判定範囲を使う。PT0S は 0 が既定値の 10 分の 1
+        // 以下という条件を満たすので、小さすぎる側の警告から除外するのは 0 専用のガードだけである。
         ManagedAgentProperties plain = new ManagedAgentProperties();
         plain.getArtifacts().setReadRevalidationInterval(
                 java.time.Duration.ZERO);
@@ -567,17 +605,25 @@ public class ManagedAgentPropertiesTest {
         // ManagedArtifactConfiguration.messageMaterializerTask schedules
         // the pass with it on the dedicated single-thread scheduler, and a
         // property-less boot keeps the shipped 100 ms default.
+        // 間隔を決めるのは型付きフィールドだけである。
+        // ManagedArtifactConfiguration.messageMaterializerTask はこの値で専用の単一
+        // スレッドスケジューラーに処理を登録する。プロパティ指定なしの起動では配布時の既定値 100
+        // ミリ秒を保つ。
         assertThat(new ManagedAgentProperties().getEvents()
                 .getMaterializeInterval())
                 .isEqualTo(java.time.Duration.ofMillis(100));
         // A property-less boot never sees the yml, so pin the shipped
         // entry too — it, not the field default, is the deployed
         // cadence.
+        // プロパティ指定なしで起動するテストは yml を読まないため、配布時の設定項目も確認する。
+        // 実デプロイの間隔を決めるのはこちらの値である。
         assertThat(applicationYmlValues()).containsEntry(
                 "qwen.managed-agent.events.materialize-interval", "100ms");
         // An empty fragment matches every schedule attribute on every
         // declared method, so any reintroduced @Scheduled — package-private
         // or repeated — fails here.
+        // 空の断片はすべての宣言済みメソッドの全スケジュール属性に一致するため、パッケージ限定メソッド
+        // 上のものや繰り返し指定も含め、@Scheduled を再導入すると失敗する。
         assertThat(schedulesOn(MessageMaterializer.class, "")).isEmpty();
     }
 
@@ -590,6 +636,10 @@ public class ManagedAgentPropertiesTest {
         // qualifier and the unit are pinned together: adding
         // timeUnit = SECONDS stretches the pass to ~17 minutes and must go
         // red here.
+        // 設定リファレンスの :1000 は投影間隔の既定値で、ミリ秒として読むため周期は 1 秒である。
+        // @Scheduled は単位なしの数値を timeUnit()（既定はミリ秒）で読むので、プレースホルダー、
+        // スケジューラーの修飾子、単位をまとめて確認する。timeUnit = SECONDS を加えると周期が約 17
+        // 分になるため、失敗しなければならない。
         var schedules = schedulesOn(ManagedToolResultProjector.class,
                 "artifacts.projection-interval");
         assertThat(schedules).hasSize(1).allSatisfy(scheduled -> {
@@ -609,6 +659,9 @@ public class ManagedAgentPropertiesTest {
         // is the deployed default and the startup sweep can never see
         // an override — placeholder, dedicated scheduler and the
         // millisecond timeUnit are pinned together.
+        // README の単位規則で挙げる 3 番目の @Scheduled プレースホルダーによる周期。型付きフィールドが
+        // ないため、注釈の代替値がデプロイ時の既定値で、起動時の走査では上書きを検出できない。
+        // プレースホルダー、専用スケジューラー、ミリ秒の timeUnit を合わせて確認する。
         var schedules = schedulesOn(ChildResultRelay.class,
                 "child-relay.scan-delay");
         assertThat(schedules).hasSize(1).allSatisfy(scheduled -> {
@@ -644,10 +697,19 @@ public class ManagedAgentPropertiesTest {
         // hasSize(1) is load-bearing: getDeclaredMethods() order is
         // unspecified, so a second scan-delay sweep on one coordinator
         // must fail here, not slip past a sampled first match.
+        // Dispatch のコメントは 4 箇所が同じ ${...scan-delay:1s} プレースホルダーを読むと説明している。
+        // どこか 1 箇所だけ代替値が変更された場合、この検査で食い違いを防ぐ。単位もこの契約の一部で、
+        // @Scheduled は単位なしの数値を timeUnit()（既定はミリ秒）で読む。そのため、
+        // これらのプレースホルダーは型付き Duration と一緒には秒に変更しておらず、一方だけの timeUnit
+        // の変更も失敗する。hasSize(1) の確認は必須である。getDeclaredMethods() の順序は未指定なので、
+        // 同じコーディネーターに scan-delay の走査が 2 つあれば、最初の一致だけで通さず必ず失敗する必要
+        // がある。
         String expected = "${qwen.managed-agent.dispatch.scan-delay:1s}";
         // application.yml supplies the key in a packaged server, making
         // the annotation fallback inert there — pin the shipped value
         // the Dispatch comment names as the deployed default.
+        // 配布版サーバーでは application.yml がキーを設定するため、注釈の代替値は使われない。Dispatch
+        // のコメントが実デプロイの既定値として示す配布設定の値を確認する。
         assertThat(applicationYmlValues()).containsEntry(
                 "qwen.managed-agent.dispatch.scan-delay", "1s");
         for (Class<?> coordinator : List.of(ActionResponseCoordinator.class,
@@ -678,6 +740,12 @@ public class ManagedAgentPropertiesTest {
         // out. The exact swept set is pinned too: a new placeholder
         // cadence fails here until the README and this set are updated
         // in the same change.
+        // README の単位規則は、@Scheduled のプレースホルダーにだけ存在する周期を列挙する。
+        // 手作業の一覧は新しい周期の追加時に古くなり、実際に一度説明との不一致が生じた。
+        // そこで、モジュール中のすべての ${qwen.managed-agent.*} のスケジュール用プレースホルダーを走査
+        // し、説明文と照合する。対象は型付き Duration フィールドがなく起動時警告では検出できないキーだけ
+        // で、automation.scan-delay のような型付き周期は除く。走査結果の集合全体も固定し、
+        // プレースホルダー追加時に README と集合を同時に更新するまでテストを失敗させる。
         var swept = new java.util.TreeSet<String>();
         var placeholder = java.util.regex.Pattern.compile(
                 "\\$\\{(qwen\\.managed-agent\\.[^}:]+)");
@@ -732,6 +800,10 @@ public class ManagedAgentPropertiesTest {
         // `automation.lookback` from the sentence, annotating another field
         // MILLIS without documenting it, or naming a seconds-bound key in
         // the span all turn this red.
+        // 単位規則のミリ秒の例外が正しいのは、MILLIS でバインドするすべてのフィールドを説明文が列挙して
+        // いる間だけである。名前を直接固定せず、プロパティのグラフから期待集合を導出する。説明文から
+        // automation.lookback を落とす、別のフィールドを文書更新なしに MILLIS とする、該当箇所に秒単位の
+        // キーを書く、いずれも検出する。
         var millisKeys = new java.util.TreeSet<String>();
         collectMillisKeys(ManagedAgentProperties.class, "", millisKeys);
         assertThat(readmeNamedMillisSettings())
@@ -774,6 +846,8 @@ public class ManagedAgentPropertiesTest {
         // Walk the properties graph segment by segment: a placeholder key
         // with a matching field at every hop is a typed setting, however
         // its cadence is driven.
+        // プロパティのグラフをパスの区切りごとにたどる。各段階に対応フィールドがあるプレースホルダーキー
+        // は、周期の駆動方法にかかわらず型付き設定である。
         Class<?> current = ManagedAgentProperties.class;
         for (String segment : key.split("\\.")) {
             var camel = new StringBuilder(segment);
@@ -806,6 +880,10 @@ public class ManagedAgentPropertiesTest {
         // everyDurationFieldDeclaresABindingUnit already pins the full
         // inventory and each field's declared unit; this collects the
         // MILLIS-declared keys only.
+        // getDeclaredClasses でなくフィールドのパスをたどる。README が示すのはプロパティキーで、
+        // キーの元はフィールドの経路である。深さ 2 の RuntimeBroker.WorkspaceMount のようなグループは
+        // そのフィールド名の下にバインドされる。everyDurationFieldDeclaresABindingUnit が全件数と各宣言
+        // 単位を確認済みであり、ここでは MILLIS を宣言したキーだけを集める。
         for (java.lang.reflect.Field field : type.getDeclaredFields()) {
             if (java.lang.reflect.Modifier.isStatic(field.getModifiers())) {
                 continue;
@@ -864,12 +942,16 @@ public class ManagedAgentPropertiesTest {
     private static String readmeText() throws java.io.IOException {
         // Surefire runs from the module directory; an IDE run from the
         // repository root needs the module path spelled out.
+        // Surefire はモジュールのディレクトリから実行する。IDE でリポジトリルートから実行するときには、
+        // モジュールのパスの明示が必要になる。
         var path = java.nio.file.Path.of("..", "README.md");
         if (!java.nio.file.Files.exists(path)) {
             path = java.nio.file.Path.of("packages", "managed-agent-server", "README.md");
         }
         // Whitespace-normalized: the sentence wraps mid-list, so a raw
         // indexOf would miss a phrase split across lines.
+        // 説明文は一覧の途中で改行しているため、空白を正規化する。そのまま indexOf を使うと行をまたぐ句
+        // を検出できない。
         return java.nio.file.Files.readString(path)
                 .replaceAll("\\s+", " ");
     }
@@ -902,6 +984,7 @@ public class ManagedAgentPropertiesTest {
                 .matcher(text.substring(start, end));
         while (backtick.find()) {
             // "@Scheduled" carries no dot; the setting keys all do.
+            // @Scheduled にドットはなく、設定キーにはすべてドットがある。
             if (backtick.group(1).contains(".")) {
                 named.add(backtick.group(1));
             }
@@ -918,6 +1001,10 @@ public class ManagedAgentPropertiesTest {
         // entirely. Matching every schedule attribute keeps a
         // fixedRateString or cron twin on the same placeholder visible to
         // hasSize(1) too.
+        // Spring はパッケージ限定のメソッドもスケジュールするので getDeclaredMethods を使う。また javac
+        // は繰り返し注釈を @Schedules コンテナだけで表すため、getAnnotation では二重の走査を見落とす。
+        // そこで getAnnotationsByType を使う。スケジュールの全属性と照合し、同じプレースホルダーを使う
+        // fixedRateString や cron の重複も hasSize(1) で検出する。
         return java.util.Arrays.stream(owner.getDeclaredMethods())
                 .map(method -> method.getAnnotationsByType(Scheduled.class))
                 .flatMap(java.util.Arrays::stream)
@@ -938,6 +1025,10 @@ public class ManagedAgentPropertiesTest {
         // @Scheduled placeholders, which read a bare number as
         // milliseconds — a typed field would only certify a unit the
         // placeholder never reads.
+        // kubernetes* と cliEntry の各設定には利用元がなかったため、対応するプロビジョナーや起動処理と
+        // 一緒にだけ戻す。削除したほかの設定は Dispatch と Channels の scanDelay フィールドである。
+        // 実際の周期は application.yml と、単位なし数値をミリ秒で読む @Scheduled のプレースホルダーだけ
+        // にあり、型付きフィールドを置いてもプレースホルダーが読まない単位を検証するだけになる。
         assertThat(ManagedAgentProperties.Dispatch.class
                 .getDeclaredFields()).noneMatch(field -> field.getName()
                         .equals("scanDelay"));
@@ -1021,6 +1112,8 @@ public class ManagedAgentPropertiesTest {
         // A definition Session publishes instructions through the Session
         // Store at Harness create, so the Harness implies the Store even
         // when Workspace files are off.
+        // 定義を使うセッションは Harness での作成時に Session Store を通して instructions を公開する
+        // ため、Workspace ファイルが無効でも、Harness を有効にするなら Store が必要である。
         context.withPropertyValues(
                 "qwen.managed-agent.harness.enabled=true",
                 "qwen.managed-agent.session-store.enabled=false")
@@ -1057,6 +1150,8 @@ public class ManagedAgentPropertiesTest {
         properties.getRuntimeBroker().setProvisioner("ssh-process");
         // D5′: the SSH arm mirrors the sshFiles capability expression — a
         // configured node and session isolation on both classes.
+        // D5′。SSH 分岐は sshFiles の機能条件を反映する。両クラスとも設定済みのノードとセッションの分離
+        // を必要とする。
         assertThat(properties.admitsPublicChildAgents()).isFalse();
         properties.getRuntimeBroker().getSsh().setNodes(List.of(new SshRuntimeSettings.Node(
                 "remote", "Remote", "remote-host", "/node", "/cli.js", "/state",
@@ -1070,6 +1165,7 @@ public class ManagedAgentPropertiesTest {
         properties.getRuntimeBroker().setBoundSessionIsolationClass("session");
         assertThat(properties.admitsPublicChildAgents()).isTrue();
         // durable-local-process belongs to the local arm only.
+        // durable-local-process はローカル側の分岐だけに属する。
         properties.getRuntimeBroker().setDurableLocalProcess(false);
         assertThat(properties.admitsPublicChildAgents()).isTrue();
         properties.getRuntimeBroker().setProvisioner("external-scratch");
@@ -1226,6 +1322,7 @@ public class ManagedAgentPropertiesTest {
         assertThat(properties.getArtifacts().getReadRevalidationInterval())
                 .isEqualTo(java.time.Duration.ofSeconds(5));
         // ... and the shipped application.yml mirrors the same values.
+        // 配布される application.yml にも同じ値が設定されている。
         var yaml = new org.springframework.boot.env.YamlPropertySourceLoader()
                 .load("application.yml",
                         new org.springframework.core.io.ClassPathResource(
@@ -1233,6 +1330,8 @@ public class ManagedAgentPropertiesTest {
         // The flattened keys must exist: a renamed or dropped key would
         // bind nothing, and the value assertions below would pass on the
         // Java defaults.
+        // フラット化された設定キーが存在することを確認する。キーが改名・削除されると何もバインドされず、
+        // 以下の値の検査だけでは Java の既定値で通ってしまう。
         assertThat(yaml).anySatisfy(source -> {
             assertThat(source.containsProperty("qwen.managed-agent.events"
                     + ".read-grant-recheck-interval")).isTrue();
@@ -1244,6 +1343,8 @@ public class ManagedAgentPropertiesTest {
                 .withInitializer(ctx -> {
                     // The yaml's ${QWEN_*} placeholders must resolve to
                     // their shipped defaults regardless of the ambient shell.
+                    // YAML の ${QWEN_*} プレースホルダーは、周囲のシェル環境にかかわらず配布時の既定値に解決さ
+                    // れる必要がある。
                     java.util.Map<String, Object> ambient =
                             new java.util.LinkedHashMap<>(System.getenv());
                     ambient.keySet().removeIf(name -> name
@@ -1308,6 +1409,8 @@ public class ManagedAgentPropertiesTest {
                                 "application.yml"));
         // The flattened keys must exist: a renamed or dropped key binds
         // nothing, and the Java defaults below would silently win.
+        // フラット化されたキーが存在しなければならない。改名・削除されたキーは何もバインドせず、下の
+        // Java の既定値が黙って使われてしまう。
         assertThat(yaml).anySatisfy(source -> {
             assertThat(source.containsProperty("qwen.managed-agent.automation"
                     + ".enabled")).isTrue();
@@ -1383,6 +1486,7 @@ public class ManagedAgentPropertiesTest {
         for (Consumer<ManagedAgentProperties> change : invalid) {
             ManagedAgentProperties properties = new ManagedAgentProperties();
             // The complete values bind cleanly: the offender alone throws.
+            // すべてを指定した正常な値はバインドでき、例外が出るのは問題の項目だけである。
             assertThatCode(properties::validateWorkspaceFiles)
                     .doesNotThrowAnyException();
             change.accept(properties);
@@ -1390,6 +1494,7 @@ public class ManagedAgentPropertiesTest {
                     .isInstanceOf(IllegalStateException.class);
         }
         // And automation OFF may carry any values untouched.
+        // 自動化が無効なら、どの値を指定してもそのまま保持できる。
         ManagedAgentProperties off = new ManagedAgentProperties();
         off.getAutomation().setEnabled(false);
         off.getAutomation().setMaxSlotsPerTick(0);
@@ -1398,6 +1503,8 @@ public class ManagedAgentPropertiesTest {
 
     // #13753 I3: snapshots are read-only child Workspaces, so their own
     // switch needs the capability's.
+    // #13753 I3。スナップショットは読み取り専用の子ワークスペースであるため、そのスイッチは子
+    // ワークスペース機能自体が有効であることを必要とする。
     @Test
     public void childSnapshotsAreOffByDefaultAndNeedChildWorkspaces() {
         assertThat(new ManagedAgentProperties().getRuntimeBroker().isChildSnapshotsEnabled()).isFalse();
@@ -1406,6 +1513,7 @@ public class ManagedAgentPropertiesTest {
         assertThatThrownBy(properties::validateWorkspaceFiles).isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("Child snapshots require child Workspaces");
         // Beside a valid child-Workspaces configuration, the switch boots.
+        // 有効な子ワークスペース構成と組み合わせた場合は、このスイッチを設定しても起動できる。
         properties.getRuntimeBroker().setEnabled(true);
         properties.getRuntimeBroker().setChildWorkspacesEnabled(true);
         properties.getRuntimeBroker().setWorkspaceMounts(List.of(
@@ -1426,6 +1534,7 @@ public class ManagedAgentPropertiesTest {
                 p -> p.getRuntimeBroker().setProvisioner("static"),
                 p -> p.getRuntimeBroker().setIsolationClass("workspace"),
                 // A merge waits for the child's close, which only a durable Broker runs.
+                // マージは子のクローズを待つ。このクローズを実行できるのは永続的な Broker だけである。
                 p -> p.getRuntimeBroker().setDurableLocalProcess(false),
                 p -> p.getRuntimeBroker().setWorkspaceMounts(List.of()));
         for (Consumer<ManagedAgentProperties> change : invalid) {

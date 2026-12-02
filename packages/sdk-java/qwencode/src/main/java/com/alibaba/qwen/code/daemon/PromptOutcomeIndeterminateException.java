@@ -1,6 +1,6 @@
 package com.alibaba.qwen.code.daemon;
 
-/** The SDK cannot prove whether or how the admitted prompt ended. */
+/** The SDK cannot prove whether or how the admitted prompt ended. （受け付けられたプロンプトが終了したかどうか、またどのように終了したかを SDK が確定できない。） */
 public class PromptOutcomeIndeterminateException extends DaemonException {
     private final String partialText;
 

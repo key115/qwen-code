@@ -51,6 +51,15 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  *
  * <p>The always-on Java mirror checks the same closed shape, so a skipped
  * cross-language run still fails when the document drifts.
+ *
+ * external-workspace プロビジョナーが生成する起動文書の言語横断契約テスト（#15512、手順 3a）。
+ * 判定基準は現行ワーカーのパーサーである。Java 側は実際の provision 起動文書と、ローテーション後
+ * も等価な registration.json 記述子を非公開ディレクトリに書く。既存の TypeScript 関数
+ * readManagedRuntimeContainerBoot を tsx で呼び、受付または拒否を判定する。単一セッションの外部
+ * 起動は session 分離、常駐共有の外部 Workspace の起動は workspace 分離であり、両方を検証する。
+ * 現行ワーカーは外部起動の経路で両方を受け付け、通常の v1 起動ではセッションの要件を維持する。
+ * 常に実行する Java 側の検査でも同じ限定された形式を確認し、言語横断の実行がスキップされても文書
+ * のずれを検出する。
  */
 class ExternalWorkspaceBootContractTest {
     private static final String TENANT = "tenant-a";
@@ -58,7 +67,9 @@ class ExternalWorkspaceBootContractTest {
     private static final String PROVIDER = "provider-a";
     private static final String PHYSICAL = "physical-a";
     private static final String ALIAS_PATH = "/external/workspace-a";
-    /** The sixteen managed-context/1 boot keys, sorted, as the worker checks them. */
+    /** The sixteen managed-context/1 boot keys, sorted, as the worker checks them.
+     * ワーカーが検査する managed-context/1 の起動キー 16 個をソートしたもの。
+     */
     private static final List<String> CONTEXT_KEYS = List.of("capabilityDigest", "epoch",
             "isolationClass", "leaseId", "managedContext", "mountRoot", "provisionRequestId",
             "runtimeIncarnation", "runtimeInstanceId", "storageId", "tenantId", "token", "type",
@@ -89,6 +100,8 @@ class ExternalWorkspaceBootContractTest {
                 Duration.ofSeconds(5))) {
             // A shared resident Workspace is workspace-isolated with a null
             // isolation key; a single-Session external boot keeps its key.
+            // 常駐の共有 Workspace は workspace 分離で分離キーは null。単一セッションの外部起動はキーを
+            // 保持する。
             RuntimeProvisionRequest request = provisioner.createRequest(scope(mountRoot, isolationClass),
                     "workspace".equals(isolationClass) ? null : "isolation-a");
             RuntimeProvisionSeed seed = new RuntimeProvisionSeed("request-a", "runtime-a",
@@ -129,6 +142,9 @@ class ExternalWorkspaceBootContractTest {
     // R3-9: the ephemeral boot's storage member set is the shipped worker's
     // exact six-key shape; pin it on an always-on run so the shape cannot drift
     // behind the @DisabledOnOs cross-language parser check.
+    // R3-9。一時的な起動文書の storage メンバーは、現行ワーカーのちょうど 6 キーの形式に従う。
+    // DisabledOnOs により一部の OS で無効になる言語横断のパーサー検査に隠れて形式がずれないよう、
+    // 常に実行するテストでも検証する。
     @Test
     void theMintedEphemeralBootKeepsTheShippedStorageShape() throws Exception {
         Map<String, Object> boot = mintedBoot("/mnt/external/workspace-a", "workspace", true);
@@ -159,6 +175,8 @@ class ExternalWorkspaceBootContractTest {
         Path directory = Files.createDirectory(temporary.toRealPath().resolve("boot"));
         // The worker admits the boot only from an owner-only private directory, and
         // its mount root must already be private (it creates a missing one as 0700).
+        // ワーカーが起動を受け付けるのは所有者だけがアクセスできる非公開ディレクトリからに限る。
+        // マウントルートも既存なら非公開である必要があり、存在しなければ 0700 で作成する。
         privateDirectory(directory, Set.of(PosixFilePermission.OWNER_READ,
                 PosixFilePermission.OWNER_WRITE, PosixFilePermission.OWNER_EXECUTE));
         Path mountRoot = Files.createDirectory(directory.resolve("workspace"));
@@ -176,6 +194,8 @@ class ExternalWorkspaceBootContractTest {
 
         // Negative control: a descriptor for another physical key must be refused,
         // which proves the run above compared something instead of accepting bytes.
+        // 陰性対照。別の物理キーを指定する記述子は拒否されなければならない。これにより、上の実行が単に
+        // バイト列を受け入れたのではなく実際に照合したことが分かる。
         writeDescriptor(directory, "physical-other");
         Run refused = runParser(repoRoot, bootFile);
         assertNotEquals(0, refused.exitCode(), "a foreign registration must be refused");
@@ -201,6 +221,8 @@ class ExternalWorkspaceBootContractTest {
                 PosixFilePermission.OWNER_WRITE, PosixFilePermission.OWNER_EXECUTE));
         // No registration.json: sandbox-owned storage carries its identity in
         // the trusted boot envelope itself.
+        // registration.json は存在しない。サンドボックス所有のストレージは、信頼済みの起動エンベロープ
+        // 自体に識別情報を持つ。
         Map<String, Object> boot = mintedBoot(mountRoot.toString(), "workspace", true);
         Path bootFile = writeBoot(directory, boot);
 
@@ -210,6 +232,8 @@ class ExternalWorkspaceBootContractTest {
 
         // Negative control: identity drift against the boot envelope must be
         // refused, proving the ephemeral arm fences something.
+        // 陰性対照。起動エンベロープに対する識別情報のずれを拒否することで、一時配置の分岐でも
+        // フェンシングが働くことを確認する。
         @SuppressWarnings("unchecked")
         Map<String, Object> storage = (Map<String, Object>) boot.get("storage");
         Map<String, Object> drifted = new java.util.LinkedHashMap<>(boot);
@@ -236,7 +260,7 @@ class ExternalWorkspaceBootContractTest {
         return file;
     }
 
-    /** The adapter-authored descriptor: closed keys, no boot discriminator. */
+    /** The adapter-authored descriptor: closed keys, no boot discriminator. （アダプターが生成する記述子。キーの集合は固定で、起動用の種別フィールドはない。） */
     private static void writeDescriptor(Path directory, String physicalKey) throws IOException {
         Path file = directory.resolve("registration.json");
         Files.writeString(file, new com.fasterxml.jackson.databind.ObjectMapper().writeValueAsString(
@@ -255,6 +279,9 @@ class ExternalWorkspaceBootContractTest {
     /**
      * Runs the shipped parser through the repository's TypeScript loader. The
      * fixture calls the parser directly; no repository script is added.
+     *
+     * リポジトリの TypeScript ローダーを通して現行パーサーを実行する。フィクスチャからパーサーを直接
+     * 呼び出すため、リポジトリにはスクリプトを追加しない。
      */
     private Run runParser(Path repoRoot, Path bootFile) throws Exception {
         String parser = repoRoot.resolve(

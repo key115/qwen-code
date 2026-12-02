@@ -11,6 +11,7 @@ import { createMockCommandContext } from '../../test-utils/mockCommandContext.js
 
 describe('usageCommand', () => {
   // Like /status, the panel is a dialog: non-interactive runners reject it.
+  // /status と同じく、パネルはダイアログなので非対話型のランナーでは拒否する。
   it('opens the session panel on the usage tab', () => {
     const context = createMockCommandContext({
       services: {

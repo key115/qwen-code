@@ -47,72 +47,105 @@ import { useRegisterHints } from '../../contexts/HintRegistryContext.js';
 /**
  * Represents a single item in the settings list panel.
  */
+// 設定一覧パネルの1項目を表す。
 export interface SettingsDialogItem {
   /** Non-selectable heading shared by contiguous rows. */
+  // 連続する複数行が共有する、選択対象外の見出し。
   groupLabel?: string;
   /** Unique identifier for the item */
+  // 項目を一意に識別する値。
   key: string;
   /** Display label */
+  // 表示用のラベル。
   label: string;
   /**
    * Optional colored segments replacing the label text. The label string is
    * still used for filtering and width measurement.
    */
+  // ラベルの代わりに表示する、色を個別に指定したテキスト断片。
+  // 省略できる。
+  // 絞り込みと幅の計測には元のラベル文字列を使う。
   labelSegments?: readonly SettingsSuffixSegment[];
   /** Optional label color when the item is not focused. */
+  // 項目にフォーカスがないときのラベル色。
+  // 省略できる。
   labelColor?: string;
   /** Optional product gradient for an active item's label. */
+  // 有効な項目のラベルに適用する、製品固有のグラデーション。
+  // 省略できる。
   labelGradient?: string[];
   /**
    * Optional colored icon/badge rendered right after the label (e.g. a promo
    * marker). Rendered in its own color, independent of the label color.
    */
+  // ラベルのすぐ後ろに置く、キャンペーンの印などの任意のアイコンやバッジ。
+  // ラベル色とは独立して自身の色で描く。
   labelSuffix?: { text: string; color: string };
   /** Optional description below label */
+  // ラベルの下に表示する任意の説明。
   description?: string;
   /** Item type for determining interaction behavior */
+  // 操作時の動作を決める項目の種類。
   type: SettingsType;
   /** Pre-formatted display value (with * if modified) */
+  // 表示用に整形済みの値。
+  // 変更された場合は * を含む。
   displayValue: string;
   /**
    * Whether the display value should use the focus color when the row is
    * focused. Defaults to true.
    */
+  // 行にフォーカスがあるとき、表示値にもフォーカス色を使うか。
+  // 既定は true。
   highlightValueOnFocus?: boolean;
   /** Grey out value (at default) */
+  // 既定値の場合は値を灰色で表示する。
   isGreyedOut?: boolean;
   /** Scope message e.g., "(Modified in Workspace)" */
+  // ワークスペースで変更されたことなど、設定の適用範囲を示すメッセージ。
   scopeMessage?: string;
   /** Raw value for edit mode initialization */
+  // 編集モードの初期化に使う、整形前の値。
   rawValue?: SettingsValue;
   /** Optional pre-formatted edit buffer value for complex types */
+  // 複合型などのために任意で指定する、編集バッファ用に整形済みの値。
   editValue?: string;
   /**
    * Optional colored prefix rendered before displayValue.
    * Example: `{ text: "[Security Restricted]", color: "red" }`
    */
+  // displayValue の直前に表示する、色を指定できる任意の接頭辞。
+  // 例ではセキュリティ上の制限を赤で示す。
   displayValuePrefix?: { text: string; color: string };
   /**
    * Optional value rendered struck-through immediately before displayValue.
    */
+  // displayValue のすぐ前に取り消し線付きで表示する任意の値。
   displayValueStrike?: string;
   /**
    * Optional warning text shown below the description when this item is focused.
    * Rendered in the specified color.
    */
+  // この項目にフォーカスがあるとき、説明の下に指定した色で表示する任意の警告文。
   focusedWarning?: { text: string; color: string };
   /**
    * Optional inline detail appended right after the label regardless of focus.
    * Use it for state that should stay visible while navigating elsewhere.
    */
+  // フォーカスにかかわらずラベルのすぐ後ろに加える任意の補足。
+  // 別の項目へ移動しても見えているべき状態に使う。
   suffix?: string;
   /** Optional suffix color. Defaults to secondary text. */
+  // 任意の接尾辞の色。
+  // 既定は補助テキストの色。
   suffixColor?: string;
   /**
    * Optional inline detail appended right after the label, but ONLY while this
    * item is focused. Use it for focus-only context (e.g. a model's default
    * thinking depth / context window). Rendered in the secondary text color.
    */
+  // この項目にフォーカスがある間だけラベルのすぐ後ろに加える任意の補足。
+  // モデルの既定の思考深度やコンテキストウィンドウなど、選択中だけ必要な情報を補助テキストの色で表示する。
   focusedSuffix?: string;
   /**
    * Optional multi-segment replacement for `suffix` / `focusedSuffix`, drawn in
@@ -124,12 +157,19 @@ export interface SettingsDialogItem {
    * the rest dim. Segments are concatenated verbatim, so callers own their own
    * padding and spacing.
    */
+  // suffix や focusedSuffix の代わりに、ラベルと値の列の間に複数のテキスト断片を並べられる。
+  // 1つの Text として描く suffix と異なり、断片ごとに色を持てる。
+  // たとえばモデル選択では矢印で操作する列だけを強調し、残りを薄くする。
+  // 断片はそのまま連結するので、余白や区切りの空白は呼び出し側が含める。
   suffixSegments?: SettingsSuffixSegment[];
   /**
    * Focused-row variant of `suffixSegments`, mirroring how `focusedSuffix`
    * varies `suffix`. Used when the focused row must mark which part of the
    * group the keyboard is currently driving.
    */
+  // フォーカス中の行で suffixSegments の代わりに使う。
+  // suffix に対する focusedSuffix と同じ関係。
+  // 現在キーボードで操作できる部分を行内で示す場合に使う。
   focusedSuffixSegments?: SettingsSuffixSegment[];
 }
 
@@ -140,6 +180,9 @@ export interface SettingsDialogItem {
  * travel still needs its own hue — the model picker greys a caret at the end
  * of its range while the caret that can still move keeps the focus color.
  */
+// 行のラベルの後に置き、個別にスタイルを指定できるテキスト断片。
+// 端まで移動したコントロールでも独自の色が必要なので dimColor は color と分ける。
+// モデル選択では範囲の端の矢印を灰色にし、まだ動ける側の矢印にはフォーカス色を保つ。
 export interface SettingsSuffixSegment {
   text: string;
   color?: string;
@@ -154,13 +197,22 @@ export interface SettingsSuffixSegment {
  * searchable, inline-editable settings list. It is designed to be placed
  * INSIDE a BaseTabDialog — it never wraps one itself.
  */
+// SettingsListPanel のプロパティ。
+// スクロール、検索、その場での編集ができる設定一覧の本文を描画する。
+// BaseTabDialog の内側に置く想定で、パネル自身がダイアログを包むことはない。
 export interface SettingsListPanelProps {
   // Search (optional feature)
+  // 任意で有効にする検索機能。
   /** Whether to show the search input. Default: true */
+  // 検索欄を表示するか。
+  // 既定は true。
   searchEnabled?: boolean;
   /** Placeholder text for search input. Default: "Search to filter" */
+  // 検索欄が空のときに表示する案内。
+  // 既定は Search to filter。
   searchPlaceholder?: string;
   /** Message shown when filtering produces no items. */
+  // 絞り込みの結果、項目が1つもなかった場合のメッセージ。
   emptyMessage?: string;
   /**
    * External search buffer. When provided, the parent is responsible for
@@ -169,6 +221,9 @@ export interface SettingsListPanelProps {
    * and filters items internally using `filterFn` (or a default includes match
    * on label, description, and displayValue).
    */
+  // 外部の検索バッファ。
+  // 指定した場合、items の絞り込みは親に任せ、パネルは検索欄だけを描く。
+  // 指定がなく searchEnabled が true なら、パネルが自分でバッファを作り、filterFn または既定の条件でラベル、説明、displayValue の部分一致を調べる。
   searchBuffer?: TextBuffer;
   /**
    * Custom filter predicate used by the built-in search.
@@ -176,58 +231,83 @@ export interface SettingsListPanelProps {
    * Only used when `searchBuffer` is NOT provided (i.e. internal search mode).
    * Defaults to case-insensitive includes on label + description + displayValue.
    */
+  // 内蔵検索用の独自の絞り込み条件。
+  // 外部の searchBuffer がない場合に限り、内部の検索文字列が空でなければ項目ごとに呼ぶ。
+  // 既定ではラベル、説明、displayValue について大文字と小文字を区別せず部分一致を調べる。
   filterFn?: (item: SettingsDialogItem, query: string) => boolean;
 
   /** Keep this action visible above the scrolling items and search. */
+  // 一覧と検索欄がスクロールしても、その上にこの操作を表示しておく。
   pinnedItemKey?: string;
   /** Color for the focused row's indicator, label and value. */
+  // フォーカス中の行の目印、ラベル、値に使う色。
   selectionColor?: string;
   selectionGradient?: string[];
 
   // Items - parent provides the list
+  // 一覧の項目は親から渡す。
   /** List of items to display */
+  // 表示する項目の一覧。
   items: SettingsDialogItem[];
 
   // Layout
+  // レイアウト
   /** Maximum number of items to show at once */
+  // 一度に表示する項目数の上限。
   maxItemsToShow: number;
   /** Fixed label width for cross-list alignment. */
+  // 一覧どうしの位置をそろえるための固定ラベル幅。
   labelWidth?: number;
   /** Maximum label width for alignment */
+  // 位置をそろえる際のラベル幅の上限。
   maxLabelWidth?: number;
   /**
    * Lines per item for height calculation and description rendering.
    * Default: 2 (1 label row + 1 description row).
    * Set to 3 for richer items (1 label row + 2 description rows), etc.
    */
+  // 高さの計算と説明の表示に使う、項目あたりの行数。
+  // 既定はラベル1行と説明1行の計2行。
+  // 詳しい項目は3にしてラベル1行と説明2行にするなど調整できる。
   itemHeight?: number;
 
   // Action callbacks
+  // 操作時に呼び出すコールバック。
   /** Called when a boolean/enum item is toggled */
+  // 真偽値または列挙型の項目を切り替えたときに呼ぶ。
   onItemToggle: (key: string, item: SettingsDialogItem) => void;
   /** Called when edit mode is committed with new value */
+  // 編集モードで新しい値を確定したときに呼ぶ。
   onEditCommit: (
     key: string,
     newValue: string,
     item: SettingsDialogItem,
   ) => boolean | void;
   /** Called when Ctrl+C is pressed to clear/reset an item */
+  // Ctrl+C で項目を消去またはリセットするときに呼ぶ。
   onItemClear: (key: string, item: SettingsDialogItem) => void;
   /** Called when dialog should close */
+  // ダイアログを閉じる必要があるときに呼ぶ。
   onClose: () => void;
   /**
    * When true, the list is read-only: Enter does not start inline editing,
    * and toggle/clear callbacks are never invoked from keyboard input.
    * Default: false.
    */
+  // true なら一覧は読み取り専用。
+  // Enter で編集を開始せず、キー入力から切り替えや消去のコールバックを呼ぶこともない。
+  // 既定は false。
   readOnly?: boolean;
   /** Optional custom key handler for parent-specific keys. Return true if handled. */
+  // 親固有のキーを処理する任意のハンドラー。
+  // 処理したら true を返す。
   onKeyPress?: (
     key: Key,
     currentItem: SettingsDialogItem | undefined,
   ) => boolean;
 
   /** Optional P1-localized replacement for the default navigation hint. */
+  // 既定の移動案内を、P1 で翻訳した文言に差し替えるための任意指定。
   navigationHint?: string;
 
   /**
@@ -236,9 +316,13 @@ export interface SettingsListPanelProps {
    * item keys change. This lets callers refresh a list in place without
    * discarding the user's query while still clearing it on tab/source changes.
    */
+  // 現在の検索元を識別する安定した値。
+  // 指定すると、項目のキーが変わっても検索語を維持し、この値が変わったときだけ内蔵検索を消去する。
+  // 同じ一覧を更新する間はユーザーの検索を保ち、タブや検索元を切り替えたら消去できる。
   searchResetKey?: string;
 
   /** Available terminal height for dynamic windowing */
+  // 表示範囲を動的に決める際に利用できる端末の行数。
   availableHeight?: number;
 
   /**
@@ -248,9 +332,14 @@ export interface SettingsListPanelProps {
    * Capped by terminal constraints and maxItemsToShow.
    * When omitted, falls back to items.length (height tracks current tab).
    */
+  // コンテナーの高さの基準となる項目枠の数。
+  // 全タブで最も多い項目数を指定すると、タブの切り替えでコンテナーの高さが変わらない。
+  // 端末の制約と maxItemsToShow が上限。
+  // 省略した場合は items.length を使い、現在のタブに応じた高さになる。
   minItemSlots?: number;
 
   /** Optional footer configuration */
+  // フッターの任意の設定。
   footer?: {
     content:
       | React.ReactNode
@@ -265,6 +354,9 @@ export interface SettingsListPanelProps {
    * height jumps when the footer dynamically appears.
    * Defaults to `footer.height` when footer is provided, 0 otherwise.
    */
+  // フッター用に確保する行数。
+  // 指定すると footer がまだ表示されていなくてもその行数を確保し、後からフッターが現れたときに高さが急に変わるのを防ぐ。
+  // 既定は footer があればその height、なければ 0。
   reservedFooterHeight?: number;
 
   /**
@@ -274,6 +366,10 @@ export interface SettingsListPanelProps {
    * Only relevant when `searchEnabled` is true.
    * Default: true.
    */
+  // 検索欄にフォーカスしてキーボード入力を受けるか。
+  // false でも検索欄は表示されるが、キー入力はコンテナー側に渡す。
+  // searchEnabled が true の場合だけ有効。
+  // 既定は true。
   searchFocused?: boolean;
 
   /**
@@ -290,6 +386,12 @@ export interface SettingsListPanelProps {
    * Only meaningful when SLP owns the search (`searchEnabled` and no external
    * `searchBuffer`).
    */
+  // 内蔵検索の開始方法。
+  // 既定の always では従来どおり、検索欄にフォーカスがある間は印字可能なキーをすべて検索入力に使う。
+  // slash では最初はフォーカスせず、スラッシュで検索を開始する。
+  // 単独の英字はパネル固有のショートカットに使え、モデル選択では s で現在のセッションにだけ適用する。
+  // このモードでは単独の英字を呼び出し側に任せるので、後述の c での切り替えも無効になる。
+  // searchEnabled が有効で、外部の searchBuffer がなくパネル自身が検索する場合にだけ意味がある。
   searchTrigger?: 'always' | 'slash';
 
   /**
@@ -301,6 +403,9 @@ export interface SettingsListPanelProps {
    * Deliberately not fired per keystroke: `hasQuery` is a flag, not the text,
    * so typing does not re-render the parent.
    */
+  // スラッシュでの検索の開始・終了、または検索文字列が空かどうかの変化を、アンマウント時も含めて通知する。
+  // BaseTabDialog の案内を使わずフッターを独自に描く親が正しい状態を表示するために使う。
+  // hasQuery は文字列そのものではなく真偽値で、打鍵ごとに通知して親を再描画することはない。
   onSearchStateChange?: (state: { active: boolean; hasQuery: boolean }) => void;
 
   /**
@@ -317,12 +422,20 @@ export interface SettingsListPanelProps {
    * and without it the caller keeps pointing at the outgoing tab's row for a
    * frame, long enough for the footer to blank and come back.
    */
+  // キーボードフォーカスがある行のキーを通知し、アンマウント時には undefined を渡す。
+  // パネル外のフッターで選択中の行を説明する呼び出し側が使う。
+  // footer.content が届くのはパネル内のフッターだけ。
+  // items は親の描画ごとに作り直されることが多いため、項目オブジェクトを渡すと毎回参照が変わって再描画が止まらなくなる。
+  // 文字列のキーなら React が同じ値への更新を省ける。
+  // タブごとにパネルを持つため、アンマウント時の通知がないと切り替え直後の1フレームで古い行を参照し続け、フッターが一瞬消えて戻る。
   onActiveKeyChange?: (key: string | undefined) => void;
 
   /**
    * Optional key of the item to focus initially.
    * If not found, falls back to the first item.
    */
+  // 初期フォーカスを置く項目のキー。
+  // 省略でき、見つからなければ最初の項目を使う。
   initialActiveKey?: string;
 
   /**
@@ -332,6 +445,9 @@ export interface SettingsListPanelProps {
    * search text (internal or external) for highlighting.
    * Pass an empty string to explicitly disable highlighting.
    */
+  // ラベルや説明で一致箇所の背景を黄色にするための任意の検索語。
+  // 省略した場合は、パネルが現在の内部または外部の検索テキストを使う。
+  // 強調を明示的に無効にするには空文字列を渡す。
   highlightQuery?: string;
 
   /**
@@ -341,6 +457,9 @@ export interface SettingsListPanelProps {
    * doesn't need to preserve conversation visibility like a popover).
    * Defaults to 0.5 (half-screen).
    */
+  // パネルの高さを端末全体に対する割合で制限する。
+  // 既定の上限は 0.5 で画面の半分。
+  // /settings のように、ポップオーバーと異なり会話を見せ続ける必要がなく、専用画面を意図して使う呼び出し側は割合を上げられる。
   heightCapRatio?: number;
 
   /**
@@ -349,10 +468,14 @@ export interface SettingsListPanelProps {
    * - `'left'`: values start immediately after the label column, so they stay
    *   next to their label instead of being stranded across a wide terminal.
    */
+  // 値の列を置く位置。
+  // 既定の right はパネル右端にそろえる。
+  // left はラベル列のすぐ後から値を表示し、幅の広い端末で値とラベルが離れすぎないようにする。
   valueAlign?: 'left' | 'right';
 }
 
 /** Pad a string to a fixed width with trailing spaces. */
+// 末尾に空白を加えて文字列を指定幅にそろえる。
 function padRight(s: string, width: number): string {
   const length = getCachedStringWidth(s);
   return length >= width ? s : s + ' '.repeat(width - length);
@@ -367,6 +490,9 @@ function padRight(s: string, width: number): string {
  * `\u001b[43m` (bgYellow) markers via component-level frame assertions.
  * Testing this function directly is the most reliable coverage.
  */
+// 大文字と小文字を区別せず text 内の query をすべて探し、背景を黄色にした chalk 形式の文字列を返す。
+// ink-testing-library の lastFrame() は ANSI エスケープコードを消すため、コンポーネントの描画結果から bgYellow を検出できない。
+// この関数を公開し、単体テストで直接確認するのが最も確実。
 export function highlightText(text: string, query: string): string {
   if (!query || !text) return text;
   const lowerText = text.toLowerCase();
@@ -395,6 +521,8 @@ export function highlightText(text: string, query: string): string {
  * Maximum half-screen height cap for the settings dialog.
  * The dialog never occupies more than half the terminal.
  */
+// 設定ダイアログの高さの上限。
+// 端末の半分を超えない。
 const HALF_SCREEN_CAP_RATIO = 0.5;
 
 /**
@@ -402,15 +530,19 @@ const HALF_SCREEN_CAP_RATIO = 0.5;
  * The label column is only as wide as the longest label, so without a gutter
  * that longest row would render its value flush against the label text.
  */
+// valueAlign が left のときの、ラベル列と値の列の間隔。
+// ラベル列は一番長いラベルの幅しかないため、余白がないとその行はラベルと値が接してしまう。
 const LEFT_ALIGN_VALUE_GUTTER = 2;
 
 /**
  * In left-aligned mode the label column may take at most this fraction of the
  * row, so the value column always keeps usable space on narrow terminals.
  */
+// 左揃え時はラベル列を行幅のこの割合までに抑え、狭い端末でも値を表示する幅を残す。
 const LEFT_ALIGN_LABEL_WIDTH_RATIO = 0.5;
 
 /** Floor for the left-aligned label column on very narrow terminals. */
+// 非常に狭い端末で左揃えにする場合の、ラベル列の最小幅。
 const MIN_LEFT_ALIGN_LABEL_WIDTH = 12;
 
 /**
@@ -421,6 +553,9 @@ const MIN_LEFT_ALIGN_LABEL_WIDTH = 12;
  * (which provides the tab bar, title, separator, footer hints, and escape
  * handling). It never wraps a BaseTabDialog itself.
  */
+// スクロール、検索、その場での編集ができる設定一覧の描画、配置、キーボード移動を担うパネル。
+// 本文専用であり、タブバー、タイトル、区切り、フッターの操作案内、Esc の処理を提供する BaseTabDialog の内側に置く。
+// パネル自身がダイアログを包むことはない。
 export function SettingsListPanel({
   searchEnabled = true,
   searchPlaceholder = 'Search to filter',
@@ -462,6 +597,7 @@ export function SettingsListPanel({
   const terminalWidth = stdout?.columns ?? 80;
 
   // ── Internal search state (used when parent does not supply searchBuffer) ──
+  // 親が searchBuffer を渡さない場合の内部検索状態。
   const [internalQuery, setInternalQuery] = useState('');
   const internalSearchBuffer = useSearchBuffer({
     initialText: '',
@@ -469,6 +605,7 @@ export function SettingsListPanel({
   });
 
   // Decide which buffer to render and whether SLP owns the filtering
+  // どのバッファを表示するか、パネル自身で絞り込むかを決める。
   const isInternalSearch = searchEnabled && !externalSearchBuffer;
   const searchBuffer =
     externalSearchBuffer ?? (searchEnabled ? internalSearchBuffer : undefined);
@@ -478,6 +615,9 @@ export function SettingsListPanel({
   // handlers decide synchronously: `/` and the next key can arrive in one stdin
   // chunk, before React commits, and a render-closure read would still say
   // "inactive" and fire the caller's letter shortcut mid-query.
+  // パネル自身で検索する場合の、スラッシュによる検索開始。
+  // キー処理時に同期的に判定できるよう、状態を ref にも写す。
+  // スラッシュと次の文字が React のコミット前に同じ stdin チャンクで届くと、描画時の値のままでは検索がまだ無効と見なされ、入力中に親の英字ショートカットが発動してしまう。
   const slashSearch = isInternalSearch && searchTrigger === 'slash';
   const [searchActive, setSearchActive] = useState(false);
   const searchActiveRef = useRef(false);
@@ -509,6 +649,8 @@ export function SettingsListPanel({
    * therefore the filter) intact. Returns whether it did anything, so callers
    * can use it as a "was this key spent leaving search?" test.
    */
+  // 検索語と絞り込みを維持しながら、検索欄から一覧にフォーカスを戻す。
+  // 実際に移動したかを返すので、呼び出し側はこの打鍵が検索欄を離れるために使われたかを判定できる。
   const blurSearch = useCallback((): boolean => {
     if (!searchActiveRef.current) return false;
     setSearchActiveSynced(false);
@@ -517,6 +659,7 @@ export function SettingsListPanel({
 
   // Leaving search must also reach a parent that renders its own footer, even
   // when the panel goes away without an Escape (tab switch unmounts it).
+  // タブ切り替えによるアンマウントなど、Esc なしでパネルが消えた場合も、検索を抜けたことを独自のフッターを描く親に通知する。
   useEffect(
     () => () => {
       if (searchActiveRef.current || hasQueryRef.current) {
@@ -529,6 +672,7 @@ export function SettingsListPanel({
   );
 
   // The search input owns printable keys only while it is actually focused.
+  // 印字可能なキーを検索欄が受け持つのは、実際にフォーカスがある間だけ。
   const effectiveSearchFocused =
     searchEnabled &&
     searchFocused &&
@@ -540,6 +684,9 @@ export function SettingsListPanel({
   // The filter is deliberately independent of focus: in slash mode, leaving the
   // search box keeps the list filtered (and the highlight rendered against it).
   // Only Escape and a source change clear the query.
+  // 強調用の検索語が明示されていなければ、内部検索では internalQuery、外部検索では externalSearchBuffer.text を使う。
+  // 絞り込みはフォーカスとは独立しているので、スラッシュモードで検索欄から離れても一覧の絞り込みと強調は保つ。
+  // 検索語を消すのは Esc または検索元の変更時だけ。
   const effectiveHighlightQuery =
     highlightQuery !== undefined
       ? highlightQuery
@@ -549,6 +696,8 @@ export function SettingsListPanel({
 
   // Track "is a filter applied" as a flag rather than pushing the text up, so
   // the parent re-renders at most twice per search session instead of per key.
+  // 絞り込みが適用されているかだけをフラグで渡し、親に検索文字列を送らない。
+  // これにより、親の再描画は打鍵ごとでなく、一連の検索中に最大2回で済む。
   useEffect(() => {
     const hasQuery = internalQuery.length > 0;
     if (hasQueryRef.current === hasQuery) return;
@@ -563,6 +712,9 @@ export function SettingsListPanel({
   // change and before the next render is committed to the terminal — this
   // avoids a single-frame flash where new items would be filtered by the
   // stale query (potentially showing an empty list for one frame).
+  // タブを切り替えるなどして項目の取得元が変わったときは、内部検索を消去する。
+  // 項目のキーの集合で取得元を識別し、その集合が変われば新しい取得元と判定する。
+  // items の props が変わった後、次の描画が端末に出る前に useLayoutEffect で同期的に消去し、古い検索語で新しい一覧が一瞬絞り込まれたり空になったりするのを防ぐ。
   const itemKeysFingerprint = useMemo(
     () => items.map((i) => i.key).join('\0'),
     [items],
@@ -579,6 +731,8 @@ export function SettingsListPanel({
       }
       // Deliberately outside the query guard: `/` with nothing typed still
       // leaves search mode armed, and a tab switch must not carry it over.
+      // スラッシュの後に何も入力していなくても検索モードは有効なので、検索語がある場合の条件の外で処理する。
+      // タブを替えたときにそのモードを持ち越さない。
       setSearchActiveSynced(false);
     }
   }, [
@@ -593,6 +747,8 @@ export function SettingsListPanel({
   // Note: we intentionally do NOT search item.key — keys are internal identifiers
   // that users don't see in the UI; searching them would produce confusing
   // "why did this appear?" results.
+  // 既定の絞り込みはラベル、displayValue、説明を大文字と小文字を区別せず部分一致で探す。
+  // item.key は画面に出ない内部識別子なので、なぜ一致したのか分からない項目を結果に出さないよう検索から外す。
   const defaultFilter = useMemo(
     () =>
       (item: SettingsDialogItem, query: string): boolean => {
@@ -609,6 +765,8 @@ export function SettingsListPanel({
   // Apply internal filtering when SLP owns the search, with label-priority
   // sorting: items matching on label/displayValue appear before items that
   // only match on description, so the most relevant result is always first.
+  // パネル自身が検索するときは内部で絞り込み、ラベルまたは displayValue に一致した項目を、説明だけに一致した項目より先に並べる。
+  // 関連度の高い結果が先頭に来るようにする。
   const filteredItems = useMemo(() => {
     if (!isInternalSearch || !internalQuery) return items;
     const fn = filterFn ?? defaultFilter;
@@ -618,6 +776,7 @@ export function SettingsListPanel({
 
     // When using the default filter, sort by match quality:
     // label/displayValue matches first, description-only matches after.
+    // 既定の条件では、ラベルや displayValue に一致した項目を先に、説明だけに一致した項目を後に並べる。
     if (!filterFn && !pinnedItemKey) {
       const q = internalQuery.toLowerCase();
       const labelMatches: SettingsDialogItem[] = [];
@@ -655,11 +814,15 @@ export function SettingsListPanel({
   // Calculate effective max items based on terminal height
   // layoutMaxItems: stable upper bound for container height (ignores items.length)
   // effectiveMaxItemsToShow: actual window size for navigation (clamped to items.length)
+  // InputPrompt と同じ、背景色または代替の線を使う表示処理を再現する。
+  // 端末の高さから表示可能数を決め、layoutMaxItems は items.length に左右されないコンテナーの高さの上限、effectiveMaxItemsToShow は実際の項目数を超えない移動用の表示枠とする。
   const { effectiveMaxItemsToShow, layoutMaxItems } = useMemo(() => {
     const ITEM_HEIGHT = itemHeightProp ?? 2;
 
     // Height cap: never exceed this fraction of the terminal height.
     // Callers can raise this (e.g. `/settings`) via `heightCapRatio`.
+    // パネルの高さは、端末の高さのこの割合を超えない。
+    // /settings などの呼び出し側は heightCapRatio で上限を引き上げられる。
     const capRatio = heightCapRatio ?? HALF_SCREEN_CAP_RATIO;
     const cappedByRatio = Math.floor(terminalHeight * capRatio);
     const cappedAvailableHeight = availableHeight
@@ -668,10 +831,15 @@ export function SettingsListPanel({
 
     // Layout constants (compact, no border, no title):
     // Search: 3 lines (border-box) + 0 margin, or 0 if disabled
+    // 枠とタイトルのないコンパクトなレイアウトの定数。
+    // 検索欄は枠を含めて3行で、外側の余白は 0。
+    // 無効なら 0 行。
     const SEARCH_SECTION_HEIGHT = searchEnabled ? 3 : 0;
     // Scroll arrows: now inline with first/last item, no extra lines
+    // スクロール矢印は最初と最後の項目と同じ行に置くので、追加の行を使わない。
     const SCROLL_ARROWS_HEIGHT = 0;
     // Footer hint line
+    // フッターの操作案内に使う行。
     const HELP_TEXT_HEIGHT = 1;
     const FOOTER_CONTENT_HEIGHT = reservedFooterHeight ?? footer?.height ?? 0;
 
@@ -691,6 +859,7 @@ export function SettingsListPanel({
     );
 
     // Upper bound from terminal constraints
+    // 端末の制約で決まる上限。
     const terminalMax = Math.min(maxItems, maxItemsToShow);
 
     // Stable layout height across tab switches:
@@ -698,6 +867,10 @@ export function SettingsListPanel({
     //   (capped by terminal constraints) so the container never resizes.
     //   Never let a stale/undercounted minimum collapse visible item rows.
     // - Otherwise, fall back to the current tab's item count.
+    // タブを切り替えても高さを安定させる。
+    // minItemSlots があれば、端末の制約内で全タブの最大項目数を確保し、コンテナーのサイズを保つ。
+    // 古かったり少なく見積もられたりした最小値で、表示できる行を減らさない。
+    // 指定がなければ現在のタブの項目数に従う。
     const currentSlots = Math.min(filteredItems.length, terminalMax);
     const stableSlots =
       minItemSlots === undefined
@@ -706,9 +879,12 @@ export function SettingsListPanel({
 
     return {
       // Navigation window: clamped to actual item count
+      // 移動用の表示枠は実際の項目数までに収める。
       effectiveMaxItemsToShow: Math.min(terminalMax, filteredItems.length),
       // Container height: stable across tab switches. Always keep at least one
       // row so the "No matches found." message isn't clipped on an empty list.
+      // コンテナーの高さはタブを替えても保つ。
+      // 空の一覧で一致なしのメッセージが切れないよう、常に1行以上を確保する。
       layoutMaxItems: Math.max(1, stableSlots),
     };
   }, [
@@ -729,6 +905,7 @@ export function SettingsListPanel({
   ]);
 
   // Internal state
+  // パネル内部の状態。
   const {
     activeItemKey,
     activeIndex,
@@ -745,6 +922,8 @@ export function SettingsListPanel({
   // Reset active selection to the first item whenever search text changes.
   // This ensures the arrow always points to the highest-priority match
   // (e.g. label matches appear before description-only matches).
+  // 検索語が変わったら、選択を最初の項目に戻す。
+  // 説明だけの一致よりラベルの一致を優先するなど、最優先の候補を常に矢印が指すようにする。
   const searchText = isInternalSearch
     ? internalQuery
     : (searchBuffer?.text ?? '');
@@ -766,8 +945,13 @@ export function SettingsListPanel({
     // the arrow to the top on every keystroke. The row stays put as long as it
     // still matches, and `activeIndex` falls back to the first row while it
     // doesn't — see useSettingsNavigation.
+    // スラッシュモードでは基準にした行を保つ。
+    // 入力に応じて一覧を絞るが、打鍵のたびに矢印を先頭に戻さない。
+    // その行が一致する間は位置を保持し、一致しない間は activeIndex が先頭行を使う。
+    // useSettingsNavigation を参照。
     if (slashSearch) {
       // Pinned Add is an action, never the preferred result of a model search.
+      // 先頭に固定した追加項目は操作であり、モデル検索の優先候補にはしない。
       if (
         pinnedItemKey &&
         searchText &&
@@ -813,6 +997,7 @@ export function SettingsListPanel({
   } = editState;
 
   // Calculate visible items based on scroll offset
+  // スクロール位置から表示対象の項目を求める。
   const visibleItems = filteredItems.slice(
     windowStart,
     windowStart +
@@ -828,6 +1013,7 @@ export function SettingsListPanel({
       .size * groupRowHeight;
 
   // Show scroll indicators if there are more items than can be displayed
+  // 一度に表示できる数より項目が多い場合は、スクロール可能な方向を示す。
   const canScrollUp =
     filteredItems.length > effectiveMaxItemsToShow &&
     windowStart > (pinnedItem ? 1 : 0);
@@ -836,15 +1022,21 @@ export function SettingsListPanel({
     windowStart + visibleItems.length < filteredItems.length;
 
   // Get current item
+  // 現在の項目を取得する。
   const currentItem = filteredItems[activeIndex];
 
   // Report focus outward by key. Keyed on the string, not the item, so a caller
   // that rebuilds `items` every render doesn't get a fresh identity each frame
   // (and an endless setState loop with it).
+  // フォーカス中の行を、そのキーで外部に通知する。
+  // items を描画ごとに作り直す呼び出し側で項目自体を使うと、毎フレーム参照が変わり setState が繰り返されるため、文字列を使う。
   const reportedActiveItemKey = currentItem?.key;
   // Layout effects, not passive ones: a parent that renders the focused row's
   // keys in its own footer has to have the key before Ink flushes, or the hint
   // (and any line wrap it causes) pops in one frame late on open.
+  // 通常のエフェクトではなくレイアウトエフェクトを使う。
+  // 親が自分のフッターに選択行のキー操作を表示する場合、Ink の出力前に行のキーを取得する必要がある。
+  // そうしないと、開いたときに案内と、それによる行の折り返しが1フレーム遅れて現れる。
   useLayoutEffect(() => {
     onActiveKeyChangeRef.current?.(reportedActiveItemKey);
   }, [reportedActiveItemKey]);
@@ -861,6 +1053,8 @@ export function SettingsListPanel({
     : undefined;
 
   // Max label name width for alignment (like ModelSelector's nameWidth)
+  // 位置合わせに使うラベル名の最大幅。
+  // ModelSelector の nameWidth と同様。
   const nameWidth = useMemo(() => {
     if (labelWidth !== undefined) {
       return labelWidth;
@@ -876,6 +1070,8 @@ export function SettingsListPanel({
     // Left-aligned rows reserve the label column up front, so on narrow
     // terminals an unbounded label column squeezes the value out. Keep the
     // label to at most a fraction of the row.
+    // 左揃えでは先にラベル列を確保するため、狭い端末でその幅を制限しないと値が表示できない。
+    // ラベル列は行幅の一定割合までとする。
     const terminalCap = Math.max(
       MIN_LEFT_ALIGN_LABEL_WIDTH,
       Math.floor(terminalWidth * LEFT_ALIGN_LABEL_WIDTH_RATIO),
@@ -900,11 +1096,14 @@ export function SettingsListPanel({
   }, [filteredItems]);
 
   // --- Edit mode action handlers ---
+  // 編集モードのアクションハンドラー。
   const editActionHandlers = useMemo((): Record<string, ActionHandler> => {
     if (!editingKey) return {};
 
     return {
       // Cursor movement (left/right rebound from dialog:navigate:left/right)
+      // カーソルを左右に移動する。
+      // dialog:navigate:left と dialog:navigate:right の割り当てを読み替える。
       'dialog:navigate:left': () => {
         editDispatch({ type: 'MOVE_LEFT' });
         return true;
@@ -922,6 +1121,7 @@ export function SettingsListPanel({
         return true;
       },
       // Delete
+      // 削除操作。
       'edit:deleteLeft': () => {
         editDispatch({ type: 'DELETE_LEFT' });
         return true;
@@ -931,6 +1131,7 @@ export function SettingsListPanel({
         return true;
       },
       // Kill / word delete (ctrl+k / ctrl+u / ctrl+w)
+      // Ctrl+K、Ctrl+U、Ctrl+W による行の一部や単語の削除。
       'edit:deleteRightAll': () => {
         editDispatch({ type: 'KILL_RIGHT' });
         return true;
@@ -944,6 +1145,7 @@ export function SettingsListPanel({
         return true;
       },
       // Commit edit (Escape or Enter)
+      // Esc または Enter で編集を確定する。
       'dialog:escape': () => {
         commitEdit();
         return true;
@@ -953,6 +1155,7 @@ export function SettingsListPanel({
         return true;
       },
       // Arrow up/down: commit and navigate
+      // 上下の矢印で編集を確定して移動する。
       'dialog:navigate:up': () => {
         if (!commitEdit()) return true;
         moveUp();
@@ -964,6 +1167,7 @@ export function SettingsListPanel({
         return true;
       },
       // Tab switches: commit and let tab switch happen (return false to cascade)
+      // タブ切り替え時は編集を確定し、false を返して切り替え操作を後続へ渡す。
       'dialog:tab:next': () => {
         if (!commitEdit()) return true;
         return false;
@@ -973,11 +1177,13 @@ export function SettingsListPanel({
         return false;
       },
       // Ctrl+L: no-op in edit mode (don't clear while editing)
+      // 編集中に値を消さないよう、編集モードの Ctrl+L は何もしない。
       'dialog:clearItem': () => true,
     };
   }, [editingKey, editDispatch, commitEdit, moveUp, moveDown]);
 
   // --- Navigation mode action handlers ---
+  // 移動モードのアクションハンドラー。
   const navActionHandlers = useMemo((): Record<string, ActionHandler> => {
     if (editingKey) return {};
 
@@ -985,6 +1191,8 @@ export function SettingsListPanel({
       'dialog:navigate:up': () => {
         // Arrows hand focus back to the list rather than moving within it —
         // the highlight is already somewhere, so the *next* press moves it.
+        // 矢印の最初の押下で検索欄から一覧にフォーカスを戻す。
+        // 行はすでに強調されているので、一覧内の移動は次に押したときに行う。
         if (blurSearch()) return true;
         moveUp();
         return true;
@@ -998,6 +1206,7 @@ export function SettingsListPanel({
         // Before the `currentItem` guard on purpose: with a filter matching
         // nothing there is no current item, and Enter still has to be a way
         // out of the search box.
+        // 絞り込み結果が空だと currentItem がないが、それでも Enter で検索欄を抜けられるよう、この処理は currentItem の判定より前に置く。
         if (blurSearch()) return true;
         if (!currentItem) return false;
         // Enter 优先让父组件处理（如 drill-down 进详情页）
@@ -1027,6 +1236,9 @@ export function SettingsListPanel({
       // handler decides — because useRegisterActionHandlers re-registers (and
       // re-appends) the whole set whenever the action-name set changes, which
       // would push this panel's escape handler behind BaseTabDialog's closer.
+      // スラッシュモードではスラッシュで絞り込みを開く。
+      // 登録は常に行い、実際の処理の要否はハンドラー内で決める。
+      // useRegisterActionHandlers はアクション名の集合が変わるたびに全ハンドラーを末尾に登録し直すので、条件付き登録ではパネルの Esc 処理が BaseTabDialog の閉じる処理より後になってしまう。
       'dialog:search': () => {
         if (!slashSearch || searchActiveRef.current) return false;
         setSearchActiveSynced(true);
@@ -1054,12 +1266,15 @@ export function SettingsListPanel({
   ]);
 
   // Merge edit + nav handlers (only one set is non-empty at a time)
+  // 編集と移動のハンドラーを統合する。
+  // 同時に中身があるのは片方だけ。
   const actionHandlers = useMemo(
     () => ({ ...navActionHandlers, ...editActionHandlers }),
     [navActionHandlers, editActionHandlers],
   );
 
   // Register all action handlers on the Dialog context
+  // すべてのアクションハンドラーを Dialog コンテキストに登録する。
   useRegisterActionHandlers('Dialog', actionHandlers, true);
 
   // Cancelling the filter has to beat every enclosing Escape handler, and
@@ -1069,12 +1284,18 @@ export function SettingsListPanel({
   // closer. A prepended, single-action registration sits at the head of the
   // stack in both cases. Its action set never changes, so it is never
   // re-appended.
+  // 絞り込みの取り消しは、外側のどの Esc ハンドラーより先に処理する必要がある。
+  // ModelSelector はパネルを作る前の読み込み画面ですでに閉じる操作を登録し、タブ切り替え後の再マウントではパネルが BaseTabDialog の閉じる操作より後に登録されるため、通常の登録順だけでは保証できない。
+  // 単一のアクションを先頭に登録すれば、どちらの場合もスタックの先頭に来る。
+  // アクションの集合が変わらないので末尾への再登録もない。
   /**
    * The arrows leave the search box, claimed before the buffer sees them.
    * Necessary because the focused input runs ahead of context routing, and the
    * buffer would otherwise spend them moving the cursor across the wrapped
    * visual rows of a long query instead of handing focus back.
    */
+  // 検索欄を抜ける矢印キーは、バッファが受け取る前に処理する。
+  // フォーカス中の入力欄はコンテキストへの振り分けより先に動くため、そのままでは長い検索語の折り返し行の間でカーソルが移動し、一覧へフォーカスが戻らない。
   const handleSearchKeyBeforeInput = useCallback(
     (key: Key): boolean => {
       if (!searchActiveRef.current) return false;
@@ -1105,10 +1326,12 @@ export function SettingsListPanel({
   });
 
   // Fallback handler: printable character insertion (edit mode) + parent custom keys
+  // フォールバックは編集時の印字可能な文字の挿入と、親固有のキーを処理する。
   const fallbackHandler = useCallback(
     (key: Key): boolean | void => {
       if (editingKey) {
         // Printable character insertion in edit mode
+        // 編集モードで印字可能な文字を挿入する。
         if (key.insertable && key.sequence && !key.ctrl && !key.cmd) {
           const item = filteredItems.find((i) => i.key === editingKey);
           const type = item?.type ?? 'string';
@@ -1131,6 +1354,10 @@ export function SettingsListPanel({
       // Scoped to slash mode on purpose. In 'always' mode the search box is
       // permanently focused, so this guard would disable the shortcuts below
       // outright — a behavior change no caller asked for.
+      // 絞り込みを開いている間、印字可能なキーはすべて検索欄が受け持ち、ショートカットに読み替えない。
+      // アプリとテスト環境でこのフォールバックと TextInput の購読者に届く順が異なるため、最初に状態を確認して誤作動を防ぐ。
+      // この判定はスラッシュモードに限定する。
+      // always モードでは検索欄が常時フォーカスを持ち、同じ判定を入れると後続のショートカットが常に無効になるため。
       if (slashSearch && searchActiveRef.current && key.insertable) {
         return false;
       }
@@ -1141,6 +1368,9 @@ export function SettingsListPanel({
       // navigation) does with arrows — silently switching tabs mid-search.
       // Consume them here instead. The ref, not the render closure, is what
       // makes this correct when `/` and an arrow arrive in one stdin chunk.
+      // 絞り込みを開いている間の左右キーは、検索欄のキャレット移動に使う。
+      // バッファが空または端にあると TextInput は処理を見送るため、ここで消費しないと親やタブ移動にまで届き、検索途中でタブが切り替わってしまう。
+      // スラッシュと矢印が同じ stdin チャンクで届いた場合にも正しく判定するため、描画時に取り込んだ値ではなく ref を読む。
       if (
         slashSearch &&
         searchActiveRef.current &&
@@ -1150,6 +1380,7 @@ export function SettingsListPanel({
       }
 
       // Navigation mode: number keys for quick edit on number fields
+      // 移動モードでは、数字キーで数値項目をすぐ編集できる。
       if (
         !readOnly &&
         currentItem?.type === 'number' &&
@@ -1161,6 +1392,9 @@ export function SettingsListPanel({
 
       // 'c' key toggles boolean/enum items. Slash mode leaves bare letters to
       // the caller (see `searchTrigger`), so this panel must not claim one.
+      // c キーで真偽値や列挙型の項目を切り替える。
+      // スラッシュモードでは単独の英字を呼び出し側に任せるため、パネルで受け取らない。
+      // searchTrigger を参照。
       if (
         !slashSearch &&
         key.sequence === 'c' &&
@@ -1176,6 +1410,7 @@ export function SettingsListPanel({
       }
 
       // Parent custom key handler
+      // 親固有のキーハンドラー。
       if (onKeyPress?.(key, currentItem)) {
         return true;
       }
@@ -1200,6 +1435,8 @@ export function SettingsListPanel({
   // Navigation hints that this panel owns.
   // The Enter action's label varies by context (e.g. "Enter select", "Enter
   // details") so parents declare that via extraHints on the container BTD.
+  // パネルが受け持つ移動の操作案内。
+  // Enter の説明は選択や詳細表示など場面で変わるため、親がコンテナーの BaseTabDialog の extraHints で指定する。
   const navigationHints = useMemo(
     () =>
       !editingKey
@@ -1215,6 +1452,7 @@ export function SettingsListPanel({
 
   // Always bubble hints up to the parent's HintRegistryProvider so
   // they appear in the parent BTD footer.
+  // 親の BaseTabDialog のフッターに表示されるよう、案内は必ず親の HintRegistryProvider に伝える。
   useRegisterHints('SettingsListPanel', navigationHints);
 
   return (
@@ -1243,7 +1481,7 @@ export function SettingsListPanel({
           </SelectionGradient>
         </Box>
       )}
-      {/* Search input (if enabled) -- matches InputPrompt styling */}
+      {/* Search input (if enabled) -- matches InputPrompt styling（有効な場合に表示する検索欄。InputPrompt のスタイルに合わせる。） */}
       {searchEnabled && searchBuffer && (
         <InputField
           focus={!editingKey && effectiveSearchFocused}
@@ -1255,7 +1493,7 @@ export function SettingsListPanel({
         />
       )}
 
-      {/* Items list -- fixed height to prevent layout jumps when switching tabs */}
+      {/* Items list -- fixed height to prevent layout jumps when switching tabs（タブの切り替えで配置が跳ねないよう、項目一覧の高さを固定する。） */}
       <Box
         flexDirection="column"
         height={
@@ -1282,9 +1520,11 @@ export function SettingsListPanel({
               const isLastVisible = idx === visibleItems.length - 1;
 
               // Compute display value with edit mode cursor
+              // 編集モードのカーソルを含めた表示値を求める。
               let displayValue: string;
               if (editingKey === item.key) {
                 // Show edit buffer with cursor highlighting
+                // 編集バッファを表示し、カーソル位置を強調する。
                 if (cursorVisible && editCursorPos < cpLen(editBuffer)) {
                   const beforeCursor = cpSlice(editBuffer, 0, editCursorPos);
                   const atCursor = cpSlice(
@@ -1306,6 +1546,8 @@ export function SettingsListPanel({
               }
 
               // Determine left indicator: scroll arrows on first/last, or selection arrow
+              // 左側の目印を決める。
+              // 最初と最後の行にはスクロール矢印、それ以外では選択の矢印を使う。
               let indicator: string;
               let indicatorColor: string;
               if (isFirstVisible && canScrollUp) {
@@ -1334,6 +1576,8 @@ export function SettingsListPanel({
               // The struck-through original (e.g. "1.60x ") is rendered before
               // the value, so it must count toward the column width and the
               // right-align padding — otherwise the value wraps.
+              // 取り消し線を付けた元の値は、値の前に描く。
+              // その幅を値の列と右揃え用の余白の計算に含めないと、値が折り返される。
               const valueStrikeForWidth =
                 editingKey === item.key || !item.displayValueStrike
                   ? ''
@@ -1348,11 +1592,13 @@ export function SettingsListPanel({
               const isValueLeftAligned = valueAlign === 'left';
               // Right-aligned rows pad the value out to the panel edge.
               // Left-aligned rows sit flush after the padded label column.
+              // 右揃えでは値に余白を足してパネルの端までそろえ、左揃えでは幅をそろえたラベル列の直後に置く。
               const valueLeftPadding = isValueLeftAligned
                 ? 0
                 : Math.max(0, rowValueColumnWidth - valueContentWidth);
 
               // Number of description rows below the label line
+              // ラベルの下に割り当てる説明の行数。
               const descLineCount = (itemHeightProp ?? 2) - 1;
               const inlineSuffix =
                 item.suffix ?? (isFocused ? item.focusedSuffix : undefined);
@@ -1363,6 +1609,8 @@ export function SettingsListPanel({
               // has to sit flush against the name), which would leave anything
               // after it starting at a different column on every badged row.
               // Pad past the badge so the inline slot lines up down the list.
+              // labelSuffix がある行では、バッジが名前に密着するようラベル自体には余白を足さない。
+              // そのままだとバッジ付きの行ごとに後続内容の開始位置がずれるため、バッジの後に余白を足し、一覧内でそろえる。
               const labelSuffixPad = item.labelSuffix
                 ? Math.max(
                     0,
@@ -1383,7 +1631,7 @@ export function SettingsListPanel({
                       </Text>
                     </Box>
                   )}
-                  {/* Main row: border + indicator + label + value */}
+                  {/* Main row: border + indicator + label + value（本体の行を、枠、目印、ラベル、値の順に描く。） */}
                   <Box flexDirection="row" width="100%">
                     <Box flexShrink={0} flexDirection="row">
                       <Text> </Text>
@@ -1545,7 +1793,7 @@ export function SettingsListPanel({
                       )}
                     </Box>
                   </Box>
-                  {/* Description rows -- natural wrap then truncate */}
+                  {/* Description rows -- natural wrap then truncate（説明行は自然に折り返してから、収まらない部分を切り詰める。） */}
                   {descLineCount > 0 && (
                     <Box
                       height={descLineCount}
@@ -1575,7 +1823,7 @@ export function SettingsListPanel({
         )}
       </Box>
 
-      {/* Footer content (e.g., restart prompt) */}
+      {/* Footer content (e.g., restart prompt)（再起動の案内など、フッターに表示する内容。） */}
       {footer ? (
         <Box height={reservedFooterHeight ?? footer.height} overflow="hidden">
           {footerContent}

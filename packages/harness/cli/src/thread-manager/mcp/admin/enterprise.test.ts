@@ -91,6 +91,7 @@ async function setup(
     });
   }
   // Real settings loader and writes; only the product identity/cache boundary is supplied.
+  // 設定のローダーと書き込みには実装本体を使う。製品の識別情報とキャッシュの境界に相当する部分だけをテストで用意する。
   const service = new SettingsService(undefined, { homeDir: root });
   let generation = 'identity:1';
   let current = initial;
@@ -800,6 +801,7 @@ it('automatic Connector updates connect only changed A and leave failed B untouc
     s.pool.getUserRegistrations().find((r) => r.key.name === b.name),
   ).toEqual(previous);
   // Check through the production key encoder, not the display name.
+  // 表示名ではなく、本番のキーエンコーダーを使って確認する。
   const { mcpServerKeyId } = await import('@qwen-code/core');
   expect(
     reload.mock.calls.some((call) =>

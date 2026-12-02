@@ -323,8 +323,11 @@ class ConnectionRecoveryDeviceTest {
                             }
                         } catch (_: java.net.SocketTimeoutException) {
                             // Chromium may preconnect without sending an HTTP request.
+                            // Chromium は HTTP 要求を送る前に接続だけを確立することがある。
                         } catch (_: java.net.SocketException) {
                             // Activity/renderer teardown may cancel a connection mid-response.
+                            // Activity やレンダラーの終了処理によって、応答の途中で接続が切れる場合が
+                            // ある。
                         }
                     }
                     activeSocket = null

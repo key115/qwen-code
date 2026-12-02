@@ -174,6 +174,7 @@ class DaemonServeE2ETest {
                     assertEquals(204, response.statusCode());
                 } catch (java.io.IOException ignored) {
                     // The terminal below proves that the ambiguous DELETE ran.
+                    // 以下の終端状態により、成否が不明だった DELETE が実行されたと分かる。
                 }
 
                 PromptTerminal terminal = call.completionFuture()

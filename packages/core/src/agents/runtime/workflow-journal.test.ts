@@ -33,6 +33,11 @@ describe('canonicalizeAgentOpts', () => {
   // The same prompt run against two worktrees is two different questions.
   // Projecting workingDir away would let a resume that changed only the
   // directory replay the previous tree's answers as if they were this one's.
+  //
+  // 日本語
+  // 同じプロンプトでも、異なるワークツリーを対象に実行すれば質問の意味は異なります。
+  // workingDir をキーの計算から除くと、ディレクトリだけ変えて再開したときに、
+  // 以前のツリーの回答を今回のツリーに対する回答として再利用してしまいます。
   it('keeps workingDir, so a resume cannot hit across directories', () => {
     const a = deriveAgentKey('', 'review it', {
       workingDir: '.qwen/tmp/review-pr-1',
@@ -47,6 +52,11 @@ describe('canonicalizeAgentOpts', () => {
     // Symmetric HIT direction: the same workingDir must derive the SAME key,
     // or resumeFromRunId silently misses the journal and re-spends every
     // dispatch of a workingDir-using workflow.
+    //
+    // 日本語
+    // 一致する場合も検証します。同じ workingDir からは同じキーが得られる必要があります。
+    // そうでなければ resumeFromRunId が気づかないうちにジャーナルのキャッシュを使えず、
+    // workingDir を使うワークフローの全起動分を再び消費します。
     expect(
       deriveAgentKey('', 'review it', {
         workingDir: '.qwen/tmp/review-pr-1',
@@ -73,6 +83,10 @@ describe('canonicalizeAgentOpts', () => {
       model: 'm',
       // A function is structurally an `object`, so this needs no type
       // suppression — the test asserts the *runtime* strip of callable values.
+      //
+      // 日本語
+      // 構造上、関数も object なので、型エラーを抑制する必要はありません。
+      // このテストは実行時に呼び出し可能な値を除去することを確認します。
       schema: () => {},
     });
     expect(c).toBe(JSON.stringify({ model: 'm' }));
@@ -139,7 +153,7 @@ describe('buildReplay', () => {
     const entries: JournalEntry[] = [
       { type: 'started', key: 'k1', agentId: '1' },
       { type: 'result', key: 'k1', agentId: '1', result: 'first' },
-      { type: 'started', key: 'k1', agentId: '2' }, // respawn
+      { type: 'started', key: 'k1', agentId: '2' }, // respawn（再起動）
       { type: 'result', key: 'k1', agentId: '2', result: 'second' },
       { type: 'started', key: 'k2', agentId: '3' },
     ];
@@ -147,18 +161,23 @@ describe('buildReplay', () => {
     expect(replay.results.get('k1')?.result).toBe('second');
     expect(replay.started.get('k1')).toHaveLength(2);
     expect(replay.started.get('k2')).toHaveLength(1);
-    expect(replay.results.has('k2')).toBe(false); // started but never resulted
+    expect(replay.results.has('k2')).toBe(false); // started but never resulted（起動しましたが、結果は返りませんでした。）
     expect(replay.failed.size).toBe(0);
   });
 
   // The record that separates "this agent failed" from "the run stopped with
   // this agent in flight". Both leave a `started` with no `result`; only the
   // first leaves a `failed`.
+  //
+  // 日本語
+  // エージェント自身の失敗と、エージェントの実行中に
+  // ワークフローが中断した場合を区別する記録です。どちらも result のない started が残りますが、
+  // failed が残るのは前者だけです。
   it('uses the latest attempt to classify a key while retaining its result', () => {
     const entries: JournalEntry[] = [
       { type: 'started', key: 'k1', agentId: '1' },
       { type: 'failed', key: 'k1', agentId: '1' },
-      { type: 'started', key: 'k1', agentId: '2' }, // retried on a resume
+      { type: 'started', key: 'k1', agentId: '2' }, // retried on a resume（再開時に再試行した場合）
       { type: 'result', key: 'k1', agentId: '2', result: 'recovered' },
       { type: 'started', key: 'k2', agentId: '3' },
       { type: 'failed', key: 'k2', agentId: '3' },
@@ -167,6 +186,11 @@ describe('buildReplay', () => {
     // A later start supersedes the earlier failure classification. That
     // attempt can succeed or remain interrupted, but it is no longer the
     // failed attempt represented by the older record.
+    //
+    // 日本語
+    // 後から開始した試行が、それ以前の失敗の分類を置き換えます。
+    // 新しい試行が成功する場合も、中断される場合もありますが、
+    // 古い記録の失敗した試行とは別です。
     expect(replay.results.get('k1')?.result).toBe('recovered');
     expect(replay.failed.has('k1')).toBe(false);
     expect(replay.failed.has('k2')).toBe(true);
@@ -175,6 +199,10 @@ describe('buildReplay', () => {
 
   // A journal written by a newer build must not break this one: unknown
   // records are ignored, and everything else in the file still replays.
+  //
+  // 日本語
+  // 新しいビルドが書いたジャーナルも現在のビルドで扱えます。
+  // 未知の記録は飛ばし、それ以外はファイルから再生します。
   it('skips entry types it does not know', () => {
     const entries = [
       { type: 'started', key: 'k1', agentId: '1' },
@@ -241,6 +269,9 @@ describe('WorkflowJournal', () => {
       )?.result,
     ).toBeNull();
     // The old reader also cannot find a removed suffix result.
+    //
+    // 日本語
+    // 古い読み取り処理でも、削除した後続部分の結果を取得できません。
     expect(
       retained.filter((r) => r.type === 'result').map((r) => r.key),
     ).toEqual(['a']);
@@ -503,6 +534,10 @@ describe('WorkflowJournal', () => {
     expect(replay.results.has('k1')).toBe(false);
     // The record is on disk in the same one-JSON-object-per-line shape as
     // the others — this file is documented for humans to read.
+    //
+    // 日本語
+    // ディスク上の記録は、ほかの記録と同じく一行に JSON オブジェクト一つの形式です。
+    // このファイルは人が読めるよう仕様を記載しています。
     const written = await fs.readFile(
       path.join(dir, 'sub', 'journal.jsonl'),
       'utf8',
@@ -538,6 +573,11 @@ describe('WorkflowJournal', () => {
   // A resume has to tell these three apart: an empty journal belongs to a run
   // with nothing cached yet, a missing one leaves nothing to resume, and an
   // unreadable one must not pass for either.
+  //
+  // 日本語
+  // 再開時に三つの状態を区別します。空のジャーナルはまだ結果をキャッシュしていない実行で、
+  // ジャーナルがなければ再開する内容はありません。
+  // 読み取り不能な状態はそのどちらとしても扱いません。
   it('reports a missing file as missing, not as an empty replay', async () => {
     const j = new WorkflowJournal(path.join(dir, 'nope.jsonl'));
     await expect(j.load()).resolves.toEqual({ kind: 'missing' });
@@ -555,6 +595,10 @@ describe('WorkflowJournal', () => {
   it('reports a path that cannot be read as unreadable', async () => {
     // A directory where the journal file should be: it is there, and it is
     // not a journal.
+    //
+    // 日本語
+    // ジャーナルファイルの位置にディレクトリがあります。
+    // パスは存在しますが、ジャーナルとしては読めません。
     const journalPath = path.join(dir, 'sub', 'journal.jsonl');
     await fs.mkdir(journalPath, { recursive: true });
     const loaded = await new WorkflowJournal(journalPath).load();
@@ -583,6 +627,10 @@ describe('WorkflowJournal', () => {
   it('does not fail a launch whose record cannot be written', async () => {
     // The parent of the run directory is a file, so the append cannot create
     // the directory it needs.
+    //
+    // 日本語
+    // 実行ディレクトリの親がファイルのため、追記に必要なディレクトリを
+    // 作成できません。
     const blocker = path.join(dir, 'blocker');
     await fs.writeFile(blocker, '');
     const j = new WorkflowJournal(path.join(blocker, 'run', 'journal.jsonl'));
@@ -640,6 +688,10 @@ describe('WorkflowJournal', () => {
 
 // #7: the resume prefix chain is seeded with the run's args, so a resume with
 // different args yields a disjoint key space (cache misses → live re-run).
+//
+// 日本語
+// #7 の検証です。再開に使う接頭ハッシュの連鎖は実行の引数から始まるため、
+// 引数が変わるとキーが重ならず、キャッシュに当たらず実行し直します。
 describe('deriveArgsSeed', () => {
   it('is deterministic for equal args and differs for different args', () => {
     expect(deriveArgsSeed({ a: 1 })).toBe(deriveArgsSeed({ a: 1 }));
@@ -650,13 +702,18 @@ describe('deriveArgsSeed', () => {
   it('changes the first agent key when args change', () => {
     const k1 = deriveAgentKey(deriveArgsSeed({ topic: 'a' }), 'do x', {});
     const k2 = deriveAgentKey(deriveArgsSeed({ topic: 'b' }), 'do x', {});
-    expect(k1).not.toBe(k2); // same prompt+opts, different args → different key
+    expect(k1).not.toBe(k2); // same prompt+opts, different args → different key（プロンプトとオプションが同じでも、実行の引数が異なればキーも異なります。）
   });
 });
 
 // A resume that changed how hard an agent thinks, or what it may call, has to
 // run that agent live. The sandbox normalizes spellings before the key is
 // derived; that half is pinned end to end in workflow-orchestrator.test.ts.
+//
+// 日本語
+// エージェントの思考の深さや利用できるツールを変えて再開する場合は、
+// エージェントを実際に起動します。キーを導出する前にサンドボックスが表記を正規化することは、
+// workflow-orchestrator.test.ts で一連の処理を通して確認します。
 describe('resume key for effort and disallowedTools', () => {
   it('projects both into the canonical opts', () => {
     expect(
@@ -692,6 +749,11 @@ describe('resume key for effort and disallowedTools', () => {
 // An allowlist changes what the agent may call. The sandbox folds built-in
 // spellings, order and duplicates before the key is derived (pinned in
 // workflow-sandbox.test.ts); what it leaves alone reaches the key as written.
+//
+// 日本語
+// 許可リストはエージェントが呼べるツールを変えます。キーを導出する前に、サンドボックスは
+// 組み込みツールの異なる表記や順序、重複を正規化します。workflow-sandbox.test.ts で確認し、
+// 正規化の対象外の項目は指定されたままキーの計算に渡します。
 describe('resume key for tools', () => {
   it('projects the allowlist into the canonical opts', () => {
     expect(
@@ -715,6 +777,10 @@ describe('resume key for tools', () => {
 
   // Two names that reach one MCP tool are not folded, so they are two keys.
   // The skill says so; this keeps the sentence honest.
+  //
+  // 日本語
+  // 同じ MCP ツールを指す二つの名前も正規化ではまとめないため、異なるキーになります。
+  // スキルの説明にそう記載しているので、テストで実際の動作と一致することを確かめます。
   it('keys two spellings of one MCP tool apart', () => {
     expect(
       deriveAgentKey('', 'scan', { tools: ['mcp__warehouse__query'] }),

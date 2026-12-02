@@ -19,6 +19,7 @@ export interface SaveNewMcpServerOptions extends McpCommandOptions {
 }
 
 /** Persist a newly built server config; exits on duplicate or write failure. */
+// 組み立てたサーバー設定を保存する。重複または書き込み失敗の場合は終了する。
 export async function saveNewMcpServer(
   name: string,
   serverConfig: MCPServerConfig,

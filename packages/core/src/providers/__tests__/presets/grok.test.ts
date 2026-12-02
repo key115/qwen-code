@@ -37,6 +37,9 @@ describe('grokProvider', () => {
       { id: 'grok-4.20-0309-non-reasoning', contextWindowSize: 1000000 },
       { id: 'grok-4.20-multi-agent-0309', contextWindowSize: 1000000 },
       // 256K bucket -> power-of-two, matching LIMITS['256k'] in tokenLimits.ts.
+      //
+      // 日本語
+      // 256K の区分は2の累乗にして tokenLimits.ts の LIMITS['256k'] と揃えます。
       { id: 'grok-build-0.1', contextWindowSize: 262144 },
     ]);
   });
@@ -53,6 +56,9 @@ describe('grokProvider', () => {
       findProviderByCredentials('https://api.x.ai/v1', 'XAI_API_KEY')?.id,
     ).toBe('grok');
     // Wrong base URL for the right key must not match.
+    //
+    // 日本語
+    // 正しいキーでも、ベース URL が違えば一致してはいけません。
     expect(
       findProviderByCredentials('https://wrong.example.com/v1', 'XAI_API_KEY'),
     ).toBeUndefined();
@@ -76,6 +82,9 @@ describe('grokProvider', () => {
       envKey: 'XAI_API_KEY',
     });
     // Standard OpenAI format: only the context window, no extra_body.
+    //
+    // 日本語
+    // 標準的な OpenAI の形式です。コンテキストウィンドウだけを指定し、extra_body は含めません。
     expect(models?.[0]?.generationConfig).toEqual({
       contextWindowSize: 500000,
     });

@@ -49,6 +49,7 @@ afterEach(async () => {
 });
 
 /** Keep persistence in memory; exercise the real Config, CRUD, providers and SSE path. */
+// 永続化の部分はメモリ内に保ち、Config、作成・取得・更新・削除、プロバイダー、SSE の経路には実際のものを使う。
 async function setup(
   initial: Settings = {},
   projectSettings: Settings = {},

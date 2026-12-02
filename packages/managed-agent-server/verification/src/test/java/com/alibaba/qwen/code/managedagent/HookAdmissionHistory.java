@@ -33,6 +33,12 @@ import java.util.function.Supplier;
  *
  * <p>Execution {@code i} is ordinal {@code i % 4} of occurrence {@code i / 4}, and odd executions
  * consume a once key, so two admissions whose indexes agree modulo 4 run the same checks.
+ *
+ * Session の権限を持つ側と同じく、増え続ける Hook 履歴を Session ストア経由でコミットし、
+ * 追加の実行を一つ受け入れるための SQL 文の件数を測る。受け入れ時に蓄積済みの履歴を読み取るべき
+ * ではないので、後半の受け入れに要する件数は初期と同じになる。実行 i は発生予定 i / 4 のうち i
+ * % 4 番目で、奇数の実行が一回限りのキーを消費する。このため添字を 4 で割った余りが同じ受け入れ
+ * 同士は、同じ検査を行う。
  */
 final class HookAdmissionHistory {
     record Admission(int history, int selects, int statements, long nanos) {}
@@ -102,6 +108,8 @@ final class HookAdmissionHistory {
     /**
      * Settles a registration of another catalog, as a catalog replacement does, and returns an
      * execution body bound to it.
+     *
+     * カタログ置換時と同じく別カタログの登録を確定し、その登録に紐付く実行本体を返す。
      */
     ObjectNode replaceCatalog(String registrationId, String catalogId) {
         ObjectNode replacement = registration.deepCopy();
@@ -120,7 +128,7 @@ final class HookAdmissionHistory {
         return execution;
     }
 
-    /** The execution body with history index {@code index}. */
+    /** The execution body with history index {@code index}. （履歴上の添字が index の実行本体。） */
     ObjectNode execution(int index) {
         String id = "execution-" + index;
         ObjectNode execution = template.deepCopy();
@@ -140,6 +148,9 @@ final class HookAdmissionHistory {
     /**
      * Admits executions until the Session holds {@code total} of them, and returns what admitting
      * the last one cost.
+     *
+     * Session の実行数が total に達するまで受け入れ、最後の 1 件を受け入れるのにかかったコストを
+     * 返す。
      */
     Admission admitUntil(int total) {
         Admission last = null;
@@ -157,12 +168,12 @@ final class HookAdmissionHistory {
         return last;
     }
 
-    /** Every distinct statement text the store has run for this history. */
+    /** Every distinct statement text the store has run for this history. （この履歴に対してストアが実行した、重複しないすべての SQL 文のテキスト。） */
     Set<String> sql() {
         return Set.copyOf(sql);
     }
 
-    /** Commits a revision; a refusal leaves the history unchanged. */
+    /** Commits a revision; a refusal leaves the history unchanged. （リビジョンをコミットする。拒否された場合は履歴を変更しない。） */
     void commit(String commandId, String domain, JsonNode record, List<CommitResource> resources) {
         CommitTransactionRequest request =
                 journal.requestDomain(commandId, domain, record, resources, 1_000);
@@ -185,6 +196,8 @@ final class HookAdmissionHistory {
 
     // Counts each statement text a connection prepares, or that a plain
     // statement it created executes.
+    // 接続が準備する SQL、またはそこから生成した通常の Statement が実行する SQL を、文のテキストごとに
+    // 数える。
     private Connection count(Connection connection) {
         return proxy(
                 Connection.class,

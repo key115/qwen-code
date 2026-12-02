@@ -187,6 +187,7 @@ class ManagedRuntimeCapacityTest {
             return new RuntimeResourceHandle("local-process", version, Map.of("provider", "local-process"));
         }
         // Use the real producer so a changed placeholder cannot silently disable retries.
+        // プレースホルダーの変更で知らないうちに再試行が無効にならないよう、実際の生成側を使う。
         try (var local = new LocalProcessRuntimeProvisioner(List.of("unused-worker"),
                 Path.of("."), new HttpRuntimeTransport())) {
             return local.ensureResource(REQUEST, ManagedContextProtocolTest.seed(), null).toCompletableFuture().join();

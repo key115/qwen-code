@@ -97,6 +97,12 @@ describe('board tasks', () => {
     // `already claimed by` guard each serialized writer re-reads an
     // in_progress record and overwrites its owner, so all eight "win" and the
     // board hands the same work to eight agents.
+    //
+    // 日本語
+    // 全ての取得側が、同じ未着手のタスクを同時に引き受けようとします。
+    // already claimed by の検査がなければ、直列に処理する各書き込みが
+    // in_progress のレコードを読み直して所有者を上書きし、八件全てが成功したと判断します。
+    // その結果、同じ作業を八件のエージェントに割り当てます。
     const results = await Promise.allSettled(
       Array.from({ length: 8 }, (_, index) =>
         claimBoardTask('demo', task.id, `worker-${index}`),
@@ -122,6 +128,11 @@ describe('board tasks', () => {
     // `listBoardTasks` reads in bounded batches so a large board cannot exhaust
     // the process fd budget; a batch loop that drops or double-counts a slice
     // shows up here as a short listing.
+    //
+    // 日本語
+    // listBoardTasks は件数を制限して分割読み込みするため、大きなボードでも
+    // プロセスのファイル記述子を使い切りません。分割処理で一部を読み落としたり、二重に数えたりすると、
+    // このテストで一覧の件数のずれを検出します。
     const total = 70;
     const created = await Promise.all(
       Array.from({ length: total }, (_, index) =>
@@ -144,6 +155,10 @@ describe('board tasks', () => {
   it('treats board names that differ only by case as one board', async () => {
     // APFS and NTFS fold case, ext4 does not, so the storage layer folds it
     // itself: the same board name has to mean the same board everywhere.
+    //
+    // 日本語
+    // APFS と NTFS は大文字小文字を区別せず、ext4 は区別するので、
+    // ストレージ層で小文字に統一し、どの環境でも同じ名前が同じボードを指すようにします。
     const task = await createBoardTask({
       board: 'Sprint',
       createdBy: 'author',
@@ -180,6 +195,10 @@ describe('board tasks', () => {
     await fs.writeFile(malformedPath, '{broken');
     // A valid UUIDv4 filename so this record reaches content validation
     // (all-zero names are rejected by the filename filter before parsing).
+    //
+    // 日本語
+    // 内容の検証まで進むよう、このレコードのファイル名には有効な UUIDv4 を使います。
+    // 全ての桁が 0 の名前は、解析前のファイル名の検査で除かれます。
     await fs.writeFile(
       path.join(
         getCollectionDir('demo', 'tasks'),
@@ -273,6 +292,9 @@ describe('board tasks', () => {
     await claimBoardTask('demo', claimed.id, 'worker');
 
     // Nothing is old enough yet.
+    //
+    // 日本語
+    // まだ保持期間を過ぎた項目はありません。
     const completed = (await listBoardTasks('demo')).find(
       (task) => task.id === done.id,
     );
@@ -280,6 +302,9 @@ describe('board tasks', () => {
     await expect(pruneBoardTasks('demo', 60_000)).resolves.toEqual([]);
 
     // Past the window: only the completed task goes.
+    //
+    // 日本語
+    // 保持期間を過ぎると、完了済みのタスクだけを削除します。
     await expect(
       pruneBoardTasks('demo', 0, (completed?.updatedAt ?? 0) + 1),
     ).resolves.toEqual([done.id]);

@@ -10,6 +10,13 @@ import { describe, expect, it } from 'vitest';
 // @qwen-code/qwen-code-core package main points at dist/ on a fresh
 // branch). The provider was deleted from the CLI side in this PR and not
 // rebuilt in core's test folder until now.
+//
+// 日本語
+// 相対的なソースパスからインポートし直し、dist/ を再ビルドする前でも
+// リポジトリ内の実装をテストします。新しいブランチでは
+// @qwen-code/qwen-code-core パッケージの main は dist/ を指します。
+// この PR でプロバイダーを CLI 側から削除し、
+// コア側のテストディレクトリでの作り直しはここで行いました。
 import { AuthType } from '../../../core/contentGenerator.js';
 import { modelscopeProvider } from '../../presets/modelscope.js';
 import { buildInstallPlan } from '../../provider-config.js';
@@ -57,6 +64,10 @@ describe('modelscopeProvider', () => {
     expect(models).toHaveLength(2);
     // Known model: contextWindowSize is preserved, plus modelscope's
     // enableThinking=true adds extra_body.enable_thinking.
+    //
+    // 日本語
+    // 既知のモデルでは contextWindowSize を維持し、modelscope の
+    // enableThinking=true では extra_body.enable_thinking を追加します。
     expect(models?.[0]?.generationConfig).toMatchObject({
       contextWindowSize: 1000000,
     });

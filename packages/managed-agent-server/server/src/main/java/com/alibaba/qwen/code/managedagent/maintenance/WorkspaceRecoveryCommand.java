@@ -37,7 +37,7 @@ import java.util.Arrays;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 
-/** Offline maintenance entry point; it never opens a listener or starts a worker. */
+/** Offline maintenance entry point; it never opens a listener or starts a worker. （オフラインメンテナンスの入口。リスナーの開始やワーカーの起動は行わない。） */
 public final class WorkspaceRecoveryCommand {
     private WorkspaceRecoveryCommand() {
     }

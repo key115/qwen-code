@@ -115,6 +115,13 @@ export type { Settings, MemoryImportFormat };
 // `loadSettings()`, which runs after this module is imported. A const
 // captured here would freeze the pre-bootstrap value and split state across
 // callers.
+//
+// 日本語
+// 必要時に値を求めるゲッターにし、トップレベルの const にはしない。`QWEN_HOME` は
+// `~/.env` や `~/.qwen/.env` から `preResolveHomeEnvOverrides()` で解決される場合がある。
+// それを実行する `loadSettings()` は、このモジュールのインポートより後に動く。
+// ここで const に固定すると初期化前の値が残り、呼び出し元の間で
+// 参照する状態が分かれる。
 export function getUserSettingsPath(): string {
   return Storage.getGlobalSettingsPath();
 }
@@ -123,6 +130,9 @@ export function getUserSettingsDir(): string {
 }
 
 // Settings version to track migration state
+//
+// 日本語
+// 移行の進み具合を記録する設定バージョン。
 export const SETTINGS_VERSION = 4;
 export const SETTINGS_VERSION_KEY = '$version';
 
@@ -148,6 +158,12 @@ export const SETTINGS_VERSION_KEY = '$version';
  * docs/users/configuration/settings.md.
  *
  * Returns the updated settings object, or null if no migration is needed.
+ *
+ * 日本語
+ * 旧ツール権限設定（tools.core、tools.allowed、tools.exclude）を、新形式（permissions.allow、permissions.ask、permissions.deny）に移行する。
+ * tools.allowed は確認を省く permissions.allow、tools.exclude はツールを拒否する permissions.deny に対応する。tools.core では一覧にあるツールだけを有効にするため、permissions.allow と必要に応じてワイルドカードで全拒否する permissions.deny を使う、という規則になっている。
+ * この関数は意図的にどこからも呼び出していない。settings.md にあるとおり、旧キーは自動移行せず起動時に引き続き適用する。この実装をそのまま使うと、tools.core を permissions.allow に変える分岐が、#10075 で報告され #10098 で取り除かれた混同を持ち込む。permissions.allow は自動承認に限られ、登録を制限できないため、ユーザーの tools.core の許可リストが実質的に無効になる。実際に移行するなら、一覧外のツールの登録を遅らせる tools.eager か、一覧外のツールを除く permissions.deny に対応させる。docs/users/configuration/settings.md の移行表を参照。
+ * 更新済みの設定オブジェクトを返す。移行が不要なら null を返す。
  */
 export function migrateLegacyPermissions(
   settings: Record<string, unknown>,
@@ -176,12 +192,18 @@ export function migrateLegacyPermissions(
   };
 
   // tools.allowed → permissions.allow
+  //
+  // 日本語
+  // tools.allowed を permissions.allow に移す。
   if (Array.isArray(resultTools['allowed'])) {
     mergeInto('allow', resultTools['allowed'] as string[]);
     delete resultTools['allowed'];
   }
 
   // tools.exclude → permissions.deny
+  //
+  // 日本語
+  // tools.exclude を permissions.deny に移す。
   if (Array.isArray(resultTools['exclude'])) {
     mergeInto('deny', resultTools['exclude'] as string[]);
     delete resultTools['exclude'];
@@ -197,6 +219,18 @@ export function migrateLegacyPermissions(
   // Instead we just migrate to allow (auto-approve) and let the coreTools
   // semantics continue to work through the Config.getCoreTools() path until
   // the old API is fully removed.
+  //
+  // 日本語
+  // 明示的に有効にする tools.core を permissions.allow に移す。
+  // tools.core は、一覧にあるツールだけを実行できる許可リストである。
+  // その意味を維持するため、一覧にないすべてのツールを拒否するルールも加える。
+  // ワイルドカードで全拒否した後に個別の許可を置く構成は、
+  // 評価時に個別の許可が包括的な拒否より優先される場合に成立する。
+  // deny は一覧外のすべて、allow は一覧にあるツール。
+  // ただし実際には拒否が許可より優先されるので、包括的な拒否は使えない。
+  // ここでは allow（自動承認）だけに移行し、旧 API を完全に廃止するまでは
+  // Config.getCoreTools() を経由して coreTools の
+  // 従来の動作を維持する。
   if (Array.isArray(resultTools['core'])) {
     mergeInto('allow', resultTools['core'] as string[]);
     delete resultTools['core'];
@@ -274,6 +308,9 @@ function getSettingsFileKeyWarnings(
   const ignoredLegacyKeys = new Set<string>();
 
   // Ignored legacy keys (V1 top-level keys that moved to a nested V2 path).
+  //
+  // 日本語
+  // 無視する旧キー。入れ子になった V2 のパスへ移った V1 のトップレベルキーが該当する。
   for (const [oldKey, newPath] of Object.entries(V1_TO_V2_MIGRATION_MAP)) {
     if (oldKey === newPath) {
       continue;
@@ -286,6 +323,10 @@ function getSettingsFileKeyWarnings(
 
     // If this key is a V2 container (like 'model') and it's already an object,
     // it's likely already in V2 format. Don't warn.
+    //
+    // 日本語
+    // キーが 'model' のような V2 のコンテナで、値がすでにオブジェクトなら、
+    // V2 形式と考えられるため、警告しない。
     if (
       V2_CONTAINER_KEYS.has(oldKey) &&
       typeof oldValue === 'object' &&
@@ -313,6 +354,9 @@ function getSettingsFileKeyWarnings(
   }
 
   // Unknown top-level keys — log silently to debug output.
+  //
+  // 日本語
+  // 未知のトップレベルキーはデバッグログだけに記録する。
   const schemaKeys = new Set(Object.keys(getSettingsSchema()));
   for (const key of Object.keys(settings)) {
     if (key === SETTINGS_VERSION_KEY) {
@@ -352,6 +396,9 @@ function getModelProvidersOverrideWarnings(
   loadedSettings: LoadedSettings,
 ): string[] {
   // Untrusted workspaces are ignored in merge, so they cannot shadow user modelProviders.
+  //
+  // 日本語
+  // 信頼されていないワークスペースはマージから除外されるため、ユーザーの modelProviders を上書きできない。
   if (!loadedSettings.isTrusted) {
     return [];
   }
@@ -394,11 +441,18 @@ function getModelProvidersOverrideWarnings(
  *
  * For `$version: 2` settings files, we do not apply implicit migrations.
  * Instead, we surface actionable, de-duplicated warnings in the terminal UI.
+ *
+ * 日本語
+ * 無視した旧キーや不明キーに関する警告と、移行時の警告を収集する。
+ * `$version: 2` の設定ファイルは暗黙には移行しない。ターミナル UI に重複を取り除いた警告を表示し、対処方法を伝える。
  */
 export function getSettingsWarnings(loadedSettings: LoadedSettings): string[] {
   const warningSet = new Set<string>();
 
   // Add migration warnings first
+  //
+  // 日本語
+  // 最初に移行警告を加える。
   for (const warning of loadedSettings.migrationWarnings) {
     warningSet.add(`Warning: ${warning}`);
   }
@@ -408,6 +462,9 @@ export function getSettingsWarnings(loadedSettings: LoadedSettings): string[] {
     if (settingsFile.rawJson === undefined) {
       continue;
       // File not present / not loaded.
+      //
+      // 日本語
+      // ファイルが存在しないか、読み込まれていない。
     }
     const settingsObject = settingsFile.originalSettings as unknown as Record<
       string,
@@ -430,6 +487,12 @@ export function getSettingsWarnings(loadedSettings: LoadedSettings): string[] {
   // the merge; warn so the user knows their workspace setting has no effect.
   // Driven by WORKSPACE_RESTRICTED_SETTINGS so the warning cannot drift from
   // the strip that produces it.
+  //
+  // 日本語
+  // 信頼済みスコープに限る設定はマージ時に Workspace から除く。
+  // ワークスペースの設定が無効であることを警告で知らせる。
+  // WORKSPACE_RESTRICTED_SETTINGS を参照するため、
+  // 値の除去と警告の対象が食い違わない。
   const workspaceFile = loadedSettings.forScope(SettingScope.Workspace);
   if (workspaceFile.rawJson !== undefined) {
     for (const key of WORKSPACE_RESTRICTED_ROOT_SETTINGS) {
@@ -465,6 +528,12 @@ export function getSettingsWarnings(loadedSettings: LoadedSettings): string[] {
     // warning and the strip cannot disagree about a value. A value that
     // merely repeats what is already in force is dropped without a
     // warning — it lost nothing.
+    //
+    // 日本語
+    // 制限の強化だけを許すキーには、マージ時と同じ判定を使う。
+    // これにより、ある値を除去するかどうかと警告が食い違わない。
+    // すでに有効な値を繰り返す設定は除いても効果が変わらないため、
+    // 警告を出さない。
     for (const entry of WORKSPACE_TIGHTEN_ONLY_SETTINGS) {
       const verdict = tightenOnlyVerdict(entry, workspaceFile.settings, {
         system: loadedSettings.system.settings,
@@ -486,6 +555,10 @@ export function getSettingsWarnings(loadedSettings: LoadedSettings): string[] {
   }
   // Core falls back to unlimited for an invalid value instead of refusing to
   // start; say so, since the user asked for a limit.
+  //
+  // 日本語
+  // コアは不正な値で起動を拒否せず、無制限に戻す。
+  // ユーザーは上限を設定しようとしていたので、その結果を知らせる。
   const advisorMaxUses: unknown = loadedSettings.merged.advisorMaxUses;
   if (
     advisorMaxUses !== undefined &&
@@ -507,6 +580,9 @@ export function getSettingsWarnings(loadedSettings: LoadedSettings): string[] {
  * `.mcp.json` server). User/default scopes are left unstamped (trusted, lower
  * precedence than `.mcp.json`). Returns a shallow copy — never mutates input.
  * See issue #4615.
+ *
+ * 日本語
+ * マージする前に、各スコープの設定に含まれる MCP サーバーすべてに、出自を示す `scope` を付ける。こうして `mcpServers` の浅いマージで選ばれた要素に、実際のスコープが付く。この値は承認判定（`'workspace'` は要確認）と優先順位（`'workspace'` と `'system'` は `.mcp.json` より優先）の両方に使う。User と既定のスコープはマークしない。これらは信頼済みで、優先度は `.mcp.json` より低い。浅いコピーを返し、入力は変更しない。#4615 を参照。
  */
 function tagMcpServerScope(
   settings: Settings,
@@ -539,6 +615,9 @@ function isSettingDefined(
 /**
  * Return `settings` without the given keys. Returns a shallow copy, and the
  * input unchanged when it carries none of them.
+ *
+ * 日本語
+ * 指定されたキーを除いた `settings` の浅いコピーを返す。該当するキーが一つもなければ、入力をそのまま返す。
  */
 function stripSettingKeys(
   settings: Settings,
@@ -559,6 +638,9 @@ function stripSettingKeys(
 /**
  * Strip the workspace-restricted settings before merging so a repository
  * cannot opt the user into those capabilities.
+ *
+ * 日本語
+ * ワークスペースで指定できない設定をマージ前に除去する。リポジトリからユーザーにその機能を有効化させないため。
  */
 function stripWorkspaceRestrictedSettings(settings: Settings): Settings {
   let stripped = settings;
@@ -576,6 +658,9 @@ function stripWorkspaceRestrictedSettings(settings: Settings): Settings {
  * hooks send data, but it must never replace a whitelist the user or
  * platform configured: an empty whitelist means "allow all", so a replaced
  * list is a widened one.
+ *
+ * 日本語
+ * 上位スコープでも指定されている WORKSPACE_NON_OVERRIDING_SETTINGS の値を、ワークスペース側から除く。リポジトリは自身の HTTP フックの送信先を絞れるが、ユーザーやプラットフォームが指定した許可リストの置き換えはできない。空のリストはすべて許可する意味なので、置き換えで許可範囲が広がり得る。
  */
 function stripWorkspaceOverrides(
   workspace: Settings,
@@ -614,6 +699,10 @@ type TightenOnlyVerdict =
  * SystemDefaults instead would call a workspace value "equal" to a
  * SystemDefaults value that User already loosened, and drop the one
  * tightening that would have taken effect.
+ *
+ * 日本語
+ * 制限の強化だけを許すキーについて、ワークスペースの値を判定する。ワークスペースが未設定なら `undefined` を返す。
+ * ほかの設定と同様、System があれば必ず優先する。それ以外は、ワークスペースの設定がなければ有効になる値と比べる。マージ時に User が SystemDefaults を上書きするので、User の値、SystemDefaults の値、機能の既定値の順に使う。この基準より厳しい値を残し、同じ値は警告なしで、緩い値は警告付きで除く。単に User と SystemDefaults の厳しい方を基準にすると、User が SystemDefaults より緩めた場合に、制限を実際に強めるワークスペースの値を「同じ」と判定して除いてしまう。
  */
 function tightenOnlyVerdict(
   entry: TightenOnlyEntry,
@@ -649,6 +738,9 @@ function tightenOnlyVerdict(
 /**
  * Drop the workspace's tighten-only values that would not make the
  * setting stricter than the operator scopes already have it.
+ *
+ * 日本語
+ * 制限を強める場合だけ許可するキーについて、運用者スコープの有効値より厳しくならないワークスペースの値を除く。
  */
 function stripWorkspaceLoosenings(
   workspace: Settings,
@@ -690,9 +782,17 @@ function mergeSettings(
   // 2. User Settings
   // 3. Workspace Settings
   // 4. System Settings (as overrides)
+  //
+  // 日本語
+  // 以下の順に設定をマージする。単一の値では、
+  // 後のスコープが優先される。
+  // 1. システムの既定設定
+  // 2. ユーザー設定
+  // 3. ワークスペース設定
+  // 4. システム設定による上書き
   const merged = customDeepMerge(
     getMergeStrategyForPath,
-    {}, // Start with an empty object
+    {}, // Start with an empty object（空のオブジェクトから始める。）
     systemDefaults,
     user,
     safeWorkspace,
@@ -751,6 +851,10 @@ function mergeSettings(
   >((current, scope) => scope.tools?.sandbox ?? current, undefined);
   // Restore the complete operator object even if a project replaced `tools`
   // with null, a scalar, or an array during the ordinary settings merge.
+  //
+  // 日本語
+  // 通常の設定マージで、プロジェクトから `tools` を
+  // null、スカラー、配列に置き換えられても、運用者のオブジェクト全体を復元する。
   if (executionSandbox) {
     const tools = merged.tools;
     merged.tools = {
@@ -774,6 +878,10 @@ function mergeSettings(
   );
   // Same shape as the executionSandbox restore: a project that replaces the
   // whole `model` section cannot reset the operator's refresh opt-out.
+  //
+  // 日本語
+  // executionSandbox の復元と同様に扱う。プロジェクトで
+  // `model` 全体を置き換えても、運用者が更新を無効にした設定は解除できない。
   if (operatorCatalogRefresh !== undefined) {
     const model = merged.model;
     merged.model = {
@@ -863,6 +971,9 @@ export class LoadedSettings {
     opts: { throwOnWriteFailure?: boolean } = {},
   ): void {
     // Never persist a runtime snapshot ID to model.name (it re-wraps on restart).
+    //
+    // 日本語
+    // ランタイムのスナップショット ID は model.name に保存しない。再起動時にさらにラップされるため。
     if (key === 'model.name' && typeof value === 'string') {
       value = stripRuntimeSnapshotPrefix(value);
     }
@@ -1026,6 +1137,9 @@ export class LoadedSettings {
    * gated by folder trust, exactly like user hooks. Returns undefined, not an
    * empty object, when neither file configures hooks, so callers can tell a
    * scope with no data apart from one with data.
+   *
+   * 日本語
+   * システムスコープのフックを取得する。SystemDefaults と System の設定ファイルを、全体のマージと同じ戦略で、SystemDefaults を先にしてマージする。`hooks.<Event>` のリストはイベントごとに連結する。ユーザーのフックと同様に、管理者の設定はフォルダーの信頼判定の対象外。どちらのファイルにもフックがなければ `undefined` を返し、呼び出し元がデータのないスコープを区別できるようにする。
    */
   getSystemHooks(): Record<string, unknown> | undefined {
     const merged = customDeepMerge(
@@ -1041,6 +1155,9 @@ export class LoadedSettings {
   /**
    * Get user-level hooks from user settings (not merged with workspace).
    * These hooks should always be loaded regardless of folder trust.
+   *
+   * 日本語
+   * ユーザー設定から、ワークスペースとのマージ前のフックを取得する。フォルダーの信頼状態にかかわらず読み込む。
    */
   getUserHooks(): Record<string, unknown> | undefined {
     return this.user.settings.hooks;
@@ -1049,9 +1166,15 @@ export class LoadedSettings {
   /**
    * Get project-level hooks from workspace settings (not merged).
    * Returns undefined if workspace is not trusted (hooks filtered out).
+   *
+   * 日本語
+   * ワークスペース設定から、マージ前のプロジェクトフックを取得する。信頼されていない場合はフックを除外し、undefined を返す。
    */
   getProjectHooks(): Record<string, unknown> | undefined {
     // Only return project hooks if workspace is trusted
+    //
+    // 日本語
+    // ワークスペースが信頼されている場合だけ、プロジェクトのフックを返す。
     if (!this.isTrusted) {
       return undefined;
     }
@@ -1062,6 +1185,9 @@ export class LoadedSettings {
 /**
  * Creates a minimal LoadedSettings instance with empty settings.
  * Used in stream-json mode where settings are ignored.
+ *
+ * 日本語
+ * 設定が空の最小限の LoadedSettings を作成する。設定を無視する stream-json モードで使用する。
  */
 export function createMinimalSettings(): LoadedSettings {
   const operator = readBareModeOperatorSettings();
@@ -1109,6 +1235,9 @@ export function createMinimalSettings(): LoadedSettings {
  * user hasn't migrated their existing global state. Auto-copying OAuth
  * tokens / settings / memory is intentionally skipped, but silently starting
  * fresh is a footgun. Returns null when there's nothing to warn about.
+ *
+ * 日本語
+ * QWEN_HOME が変更されたものの、既存のグローバル状態が移行されていない場合に一度だけ警告する。OAuth トークン、設定、メモリを自動でコピーすることは避けるが、何も知らせず初期状態で始めると混乱を招く。警告の必要がなければ null を返す。
  */
 function detectQwenHomeRedirectWithoutMigration(
   activeUserSettingsPath: string,
@@ -1119,6 +1248,11 @@ function detectQwenHomeRedirectWithoutMigration(
   // Compute the legacy path by briefly unsetting QWEN_HOME so Storage uses
   // its homedir-based default — same homedir resolution as the rest of the
   // storage layer. try/finally restores the env on any throw.
+  //
+  // 日本語
+  // QWEN_HOME を一時的に解除し、Storage にホームディレクトリ基準の
+  // 既定値を使わせて旧パスを求める。ホームの解決はほかのストレージ処理と同じ。
+  // 例外が出ても try/finally で環境変数を元に戻す。
   const activeQwenDir = Storage.getGlobalQwenDir();
   const savedQwenHome = process.env['QWEN_HOME'];
   delete process.env['QWEN_HOME'];
@@ -1151,6 +1285,9 @@ export const CORRUPTED_SUFFIX = '.corrupted';
 /**
  * Load and merge settings from all scopes:
  * System Defaults → User (~/.qwen/settings.json) → Workspace → System.
+ *
+ * 日本語
+ * すべてのスコープから設定を読み込み、システムの既定設定、ユーザー（~/.qwen/settings.json）、ワークスペース、システムの順にマージする。
  */
 export interface LoadSettingsOptions {
   consumeCorruptionEnvVars?: boolean;
@@ -1161,6 +1298,9 @@ export interface LoadSettingsOptions {
    * Throw on invalid workspace-scope JSON instead of recovering it. Recovery
    * rewrites the file to `{}`, which a caller polling a setting would read as
    * the user having turned it off — and the rewrite makes that permanent.
+   *
+   * 日本語
+   * ワークスペーススコープの JSON が不正なら、復旧せず例外を投げる。復旧はファイルを `{}` に書き換えるため、監視中の呼び出し元が、ユーザーが設定をオフにしたと受け取る。その書き換えによって変更が永続化される。
    */
   preserveInvalidWorkspaceSettings?: boolean;
 }
@@ -1186,6 +1326,9 @@ export function loadSettings(
  * only source for `${VAR}` placeholders; without one, nothing is read. It is
  * read as a spawned session host receives it, and one that the host would not
  * receive as it is throws.
+ *
+ * 日本語
+ * 全スコープを `loadSettings` と同じマージ、移行、信頼、変数展開の規則で読み取るが、何も書き込まない。設定の移行やバージョンの正規化、バックアップ、破損からの復旧、環境の変更は行わない。スコープ全体を読み取れない場合、JSON オブジェクトでない場合、このビルドで移行できないバージョンの場合には例外を投げる。`loadSettings` はそれらの一部を修復、無視、または受理する。`environment` はユーザーとシステムのファイルを特定し、`${VAR}` の展開値を提供する唯一の情報源である。指定がなければ読み込みを行わない。起動されたセッションホストが受け取る状態で読み、ホストにそのまま渡せない場合は例外になる。
  */
 export function readSettingsSnapshot(
   workspaceDir: string,
@@ -1214,6 +1357,9 @@ export function readSettingsSnapshot(
  * The real path of the home directory, as settings loading resolves it to tell
  * whether the workspace is the home directory. Throws when it cannot be
  * resolved, for example because it does not exist.
+ *
+ * 日本語
+ * 設定の読み込みが、ワークスペースとホームが同じか判定するために求める、ホームディレクトリの実パス。ディレクトリが存在しないなど、解決できない場合は例外を投げる。
  */
 export function resolveHomeDirectory(home: string = homedir()): string {
   return fs.realpathSync(path.resolve(home));
@@ -1227,15 +1373,30 @@ function readSettingsLayers(
   // A snapshot reads through the given environment and writes nothing. Every
   // step below that writes a file or `process.env` must be skipped when
   // `snapshot` is set; the snapshot tests compare the whole tree to hold it.
+  //
+  // 日本語
+  // スナップショット取得は指定された環境を通じて読み込み、何も書き込まない。
+  // `snapshot` が指定されたら、以下のファイルまたは `process.env` への
+  // 書き込みをすべてスキップする。テストではファイルツリー全体を比較して確かめる。
   const snapshot = snapshotOf !== undefined;
   const snapshotEnvironment = snapshotOf?.environment;
   // Apply any QWEN_HOME / QWEN_RUNTIME_DIR set in user-level `.env` files
   // BEFORE any code reads a path derived from them. After this call, the
   // lazy `getUserSettingsPath()` / `Storage.getGlobalQwenDir()` getters
   // return the post-bootstrap value.
+  //
+  // 日本語
+  // ユーザーの `.env` ファイルに QWEN_HOME や QWEN_RUNTIME_DIR があれば、
+  // それらから組み立てるパスを参照する前に適用する。この呼び出し後、
+  // 必要になってからパスを解決する `getUserSettingsPath()` と
+  // `Storage.getGlobalQwenDir()` は初期化後の値を返す。
   if (!snapshot) preResolveHomeEnvOverrides();
   // A malformed operator file cannot silently reset a confinement policy.
   // Validate literals before environment substitution and corruption recovery.
+  //
+  // 日本語
+  // 運用者の設定ファイルが不正でも、制限ポリシーを黙ってリセットしてはいけない。
+  // 環境変数の展開や破損からの復旧に先立って、リテラル値を検証する。
   const operatorSandbox = snapshot
     ? undefined
     : readOperatorSandboxSettings().tools?.executionSandbox;
@@ -1256,24 +1417,41 @@ function readSettingsLayers(
   const migratedInMemoryScopes = new Set<SettingScope>();
 
   // Resolve paths to their canonical representation to handle symlinks
+  //
+  // 日本語
+  // シンボリックリンクを扱うためにパスを正規化する。
   const resolvedWorkspaceDir = path.resolve(workspaceDir);
 
   let realWorkspaceDir = resolvedWorkspaceDir;
   try {
     // fs.realpathSync gets the "true" path, resolving any symlinks
+    //
+    // 日本語
+    // fs.realpathSync はシンボリックリンクを解決し、実際のパスを返す。
     realWorkspaceDir = fs.realpathSync(resolvedWorkspaceDir);
   } catch (_e) {
     // This is okay. The path might not exist yet, and that's a valid state.
+    //
+    // 日本語
+    // パスがまだ存在しなくても正常な状態として扱う。
   }
 
   // The home directory may not exist (e.g. a container user created without
   // `-m`); like the workspace path above, that's a valid state. Fall back to
   // the unresolved path so the home-vs-workspace comparison still works.
+  //
+  // 日本語
+  // `-m` なしで作成されたコンテナのユーザーなど、ホームディレクトリが存在しない場合がある。
+  // 上記のワークスペースパスと同様に、これも正常な状態として扱う。
+  // ホームとワークスペースを引き続き比較できるよう、解決前のパスを使う。
   let realHomeDir = path.resolve(homedir());
   try {
     realHomeDir = resolveHomeDirectory();
   } catch (_e) {
     // This is okay. The path might not exist yet, and that's a valid state.
+    //
+    // 日本語
+    // パスがまだ存在しなくても正常な状態として扱う。
   }
 
   const workspaceSettingsPath = new Storage(
@@ -1300,6 +1478,10 @@ function readSettingsLayers(
         let rawSettings: unknown;
         // Carry corruption state through to the final return so it
         // can be attached after the migration pipeline runs.
+        //
+        // 日本語
+        // 破損状態を最終的な戻り値まで引き継ぎ、
+        // 移行処理を実行した後に付加できるようにする。
         const corruptedPath = `${filePath}${CORRUPTED_SUFFIX}`;
         let corruptedSaved = false;
         let recoveredFromEnvVar: boolean | null = null;
@@ -1315,6 +1497,9 @@ function readSettingsLayers(
           )
             throw parseError;
           // Workspace-only recovery preserves a copy for the existing dialog.
+          //
+          // 日本語
+          // ワークスペースのみを復旧する場合、既存のダイアログ用にコピーを保存する。
           debugLogger.warn(
             `Workspace settings ${filePath} have invalid JSON (${getErrorMessage(parseError)}).`,
           );
@@ -1421,6 +1606,16 @@ function readSettingsLayers(
         // backup can be offered for restoration.
         // Clear env vars after reading so subsequent loadSettings calls
         // don't re-trigger this path.
+        //
+        // 日本語
+        // 親プロセスの破損状態を環境変数で引き継ぐ。
+        // relaunchAppInChildProcess() は子プロセスを起動して
+        // settings.json を読み直す。親プロセスが復旧した後なので有効な JSON になっている。
+        // 環境変数により、プロセスをまたいで破損マーカーを保持する。
+        // 運用者の設定はこの処理に入らない。復元対象として提示できるのは
+        // 対応するワークスペースのバックアップだけである。
+        // 読み終えたら環境変数を消し、それ以降の loadSettings で
+        // 同じ処理が再度動かないようにする。
         const envCorruptedPath = process.env[ENV_CORRUPTED_PATH];
         if (
           (opts.consumeCorruptionEnvVars ?? true) &&
@@ -1481,6 +1676,12 @@ function readSettingsLayers(
             // while preserving comments and formatting from the original file.
             // updateSettingsFilePreservingFormat handles atomicity internally
             // via temp-file + rename writes.
+            //
+            // 日本語
+            // sync モードを使って非推奨のキーを削除し、設定に残らないようにする。
+            // 元のファイルのコメントと書式は保持する。
+            // updateSettingsFilePreservingFormat は内部で一時ファイルに書いてから
+            // 名前を変更し、更新の原子性を確保する。
             const written = updateSettingsFilePreservingFormat(
               filePath,
               settingsObject,
@@ -1500,6 +1701,12 @@ function readSettingsLayers(
         // must persist. The disk-write branches below (version normalization)
         // are guarded by !corruptedSaved to avoid creating recovery copies
         // of freshly-reset settings.
+        //
+        // 日本語
+        // 復旧後の設定も移行する。移行結果は永続化する必要がある。
+        // 以下のバージョン正規化でディスクに書き込む分岐は、設定をリセットした直後に
+        // 復旧用コピーが作られないように、
+        // !corruptedSaved で制御する。
         if (needsMigration(settingsObject)) {
           const migrationResult = runMigrations(settingsObject, scope);
           if (migrationResult.executedMigrations.length > 0) {
@@ -1515,6 +1722,10 @@ function readSettingsLayers(
           ) {
             // Migration was deemed needed but nothing executed. Normalize version metadata
             // to avoid repeated no-op checks on startup.
+            //
+            // 日本語
+            // 移行が必要と判定されたものの何も実行しなかった場合は、バージョンのメタデータを正規化する。
+            // 起動するたびに結果の変わらないチェックを繰り返さないようにするため。
             settingsObject[SETTINGS_VERSION_KEY] = SETTINGS_VERSION;
             debugLogger.warn(
               `Settings version metadata in ${filePath} could not be migrated by any registered migration. Normalizing ${SETTINGS_VERSION_KEY} to ${SETTINGS_VERSION}.`,
@@ -1530,6 +1741,13 @@ function readSettingsLayers(
           // Skip if we just recovered from corruption — the next startup will
           // handle normalization, avoiding an unnecessary writeWithBackupSync
           // that would back up the freshly reset settings.
+          //
+          // 日本語
+          // 移行が不要か実行できず、バージョンのメタデータがないか不正な場合。
+          // 現行バージョンに正規化して、起動のたびに同じ処理をしないようにする。
+          // 破損から復旧した直後は行わない。次回起動時に正規化を行い、
+          // リセットした直後の設定を writeWithBackupSync で
+          // 不要にバックアップするのを避ける。
           settingsObject[SETTINGS_VERSION_KEY] = SETTINGS_VERSION;
           persistSettingsObject('Error normalizing settings version on disk');
         }
@@ -1543,6 +1761,9 @@ function readSettingsLayers(
         }
 
         // Attach corruption state propagated from the parent via env vars.
+        //
+        // 日本語
+        // 親プロセスから環境変数で引き継いだ破損状態を付加する。
         const result: ReturnType<typeof loadAndMigrate> = {
           settings: settingsObject as Settings,
           rawJson: content,
@@ -1598,6 +1819,16 @@ function readSettingsLayers(
   // A snapshot environment is the environment of the session hosts it
   // describes and carries the user-level `.env` values its runtime applied, so
   // it is the only source, read as a host spawned with it sees it.
+  //
+  // 日本語
+  // 設定の ${VAR} プレースホルダーは、フォールバックとしてホームの .env を使って解決する。
+  // getHomeEnvFallbackVars() はすでに process.env にあるキーを除外するため、
+  // 有効な優先順は process.env、ホームの .env、未解決のプレースホルダーになる。
+  // リゾルバーは process.env より先に customEnv を確認するが、
+  // customEnv には process.env のキーが入らないため、常に process.env が優先される。
+  // スナップショットに渡す環境は、対象のセッションホストが使う環境であり、
+  // 対象ランタイムが適用したユーザーレベルの `.env` の値を含む。
+  // それを唯一の情報源とし、その環境で起動したホストから見える形で読み取る。
   const homeEnvFallback = snapshotOf
     ? spawnedEnvironmentView(snapshotOf.environment)
     : getHomeEnvFallbackVars((message) => debugLogger.warn(message));
@@ -1624,6 +1855,9 @@ function readSettingsLayers(
   );
 
   // Support legacy theme names
+  //
+  // 日本語
+  // 旧テーマ名にも対応する。
   if (userSettings.ui?.theme === 'VS') {
     userSettings.ui.theme = DEFAULT_LIGHT_THEME_NAME;
   } else if (userSettings.ui?.theme === 'VS2015') {
@@ -1641,6 +1875,14 @@ function readSettingsLayers(
   // answer the final merged settings (and `loadCliConfig`'s `trustedFolder`)
   // use; the workspace scope stays out, since a workspace file that only a
   // trusted workspace may contribute cannot decide its own trust.
+  //
+  // 日本語
+  // 最初の信頼判定には、求めようとしている判定に依存しないスコープだけを使える。
+  // `system-defaults` も含めることで、運用者がそこで
+  // `security.folderTrust` を有効にしたとき、最終マージ済み設定と
+  // `loadCliConfig` の `trustedFolder` と同じく、信頼判定が有効になる。
+  // ワークスペースの設定は信頼済みの場合にしか反映できず、
+  // 自らの信頼状態を決めることはできないので、ここでは除外する。
   const initialTrustCheckSettings = mergeTrustCheckSettings(
     systemDefaultSettings,
     userSettings,
@@ -1653,6 +1895,9 @@ function readSettingsLayers(
     false;
 
   // Create a temporary merged settings object to pass to loadEnvironment.
+  //
+  // 日本語
+  // loadEnvironment に渡すため、一時的にマージした設定オブジェクトを作る。
   const tempMergedSettings = mergeSettings(
     systemSettings,
     systemDefaultSettings,
@@ -1663,14 +1908,25 @@ function readSettingsLayers(
 
   // loadEnvironment depends on settings so we have to create a temp version of
   // the settings to avoid a cycle
+  //
+  // 日本語
+  // loadEnvironment は設定に依存するため、循環を避けるために
+  // 一時的な設定を用意する。
   if (!opts.skipLoadEnvironment) {
     loadEnvironment(tempMergedSettings, workspaceDir);
     // `verifyPr` is a workspace-restricted root, so the merged value already
     // excludes a cloned repository's choice of publishing target.
+    //
+    // 日本語
+    // `verifyPr` はワークスペースで指定できないトップレベル設定なので、
+    // マージ後の値にはクローンしたリポジトリが指定する公開先が含まれない。
     applyVerifyPrCoordinateEnv(tempMergedSettings.verifyPr);
   }
 
   // Create LoadedSettings first
+  //
+  // 日本語
+  // 先に LoadedSettings を作る。
 
   if (settingsErrors.length > 0) {
     const errorMessages = settingsErrors.map(
@@ -1682,6 +1938,9 @@ function readSettingsLayers(
   }
 
   // Collect all migration warnings from all scopes
+  //
+  // 日本語
+  // すべてのスコープから移行警告を集める。
   const allMigrationWarnings: string[] = [
     ...(qwenHomeRedirectWarning ? [qwenHomeRedirectWarning] : []),
     ...(systemResult.migrationWarnings ?? []),
@@ -1744,12 +2003,18 @@ export function saveSettings(
 ): void {
   try {
     // Ensure the directory exists
+    //
+    // 日本語
+    // ディレクトリが存在することを確認する。
     const dirPath = path.dirname(settingsFile.path);
     if (!fs.existsSync(dirPath)) {
       fs.mkdirSync(dirPath, { recursive: true });
     }
 
     // Use the format-preserving update function
+    //
+    // 日本語
+    // 書式を保持する更新関数を使う。
     const written = updateSettingsFilePreservingFormat(
       settingsFile.path,
       updates,

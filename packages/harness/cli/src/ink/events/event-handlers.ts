@@ -28,6 +28,8 @@ type HoverEventHandler = () => void;
  * - onEventName: handler for bubble phase
  * - onEventNameCapture: handler for capture phase
  */
+// Box などホストコンポーネントのイベントハンドラー用プロパティ。
+// React/DOM の命名規則に従い、onEventName はバブリング、onEventNameCapture はキャプチャー段階に使う。
 export type EventHandlerProps = {
   onKeyDown?: KeyboardEventHandler;
   onKeyDownCapture?: KeyboardEventHandler;
@@ -51,6 +53,8 @@ export type EventHandlerProps = {
  * Reverse lookup: event type string → handler prop names.
  * Used by the dispatcher for O(1) handler lookup per node.
  */
+// イベント種別の文字列からハンドラーのプロパティ名を逆引きする。
+// ディスパッチャーがノードごとに定数時間でハンドラーを探せる。
 export const HANDLER_FOR_EVENT: Record<
   string,
   { bubble?: keyof EventHandlerProps; capture?: keyof EventHandlerProps }
@@ -67,6 +71,7 @@ export const HANDLER_FOR_EVENT: Record<
  * Set of all event handler prop names, for the reconciler to detect
  * event props and store them in _eventHandlers instead of attributes.
  */
+// リコンサイラーがイベント用プロパティを識別し、通常の属性と分けて _eventHandlers に保存するための、全プロパティ名の集合。
 export const EVENT_HANDLER_PROPS = new Set<string>([
   'onKeyDown',
   'onKeyDownCapture',

@@ -9,7 +9,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Map;
 
-/** Offline renderer; output must be reviewed and validated against the target API. */
+/** Offline renderer; output must be reviewed and validated against the target API. （オフラインで出力を生成する。出力はレビューし、対象の API に照らして検証しなければならない。） */
 public final class WorkspaceCsiProtectionMain {
     private WorkspaceCsiProtectionMain() {
     }

@@ -21,6 +21,7 @@ import {
 /**
  * Migrate a Claude Code hook configuration to Gemini format
  */
+// Claude Code のフック 1 件の設定を Gemini 形式に移行する。
 function migrateClaudeHook(claudeHook: unknown): unknown {
   if (!claudeHook || typeof claudeHook !== 'object') {
     return claudeHook;
@@ -30,6 +31,7 @@ function migrateClaudeHook(claudeHook: unknown): unknown {
   const migrated: Record<string, unknown> = {};
 
   // Map command field
+  // command フィールドを対応付ける。
   if ('command' in hook) {
     migrated['command'] = (hook['command'] as string).replace(
       /\$CLAUDE_PROJECT_DIR/g,
@@ -38,11 +40,13 @@ function migrateClaudeHook(claudeHook: unknown): unknown {
   }
 
   // Map type field
+  // type フィールドを対応付ける。
   if ('type' in hook && hook['type'] === 'command') {
     migrated['type'] = 'command';
   }
 
   // Map timeout field (Claude uses seconds, Gemini uses seconds)
+  // timeout フィールドを対応付ける。Claude と Gemini はどちらも秒単位。
   // eslint-disable-next-line eslint-js/no-restricted-syntax
   if ('timeout' in hook && typeof hook['timeout'] === 'number') {
     migrated['timeout'] = hook['timeout'];
@@ -54,6 +58,7 @@ function migrateClaudeHook(claudeHook: unknown): unknown {
 /**
  * Migrate Claude Code hooks configuration to Gemini format
  */
+// Claude Code のフック構成を Gemini 形式に移行する。
 function migrateClaudeHooks(claudeConfig: unknown): Record<string, unknown> {
   if (!claudeConfig || typeof claudeConfig !== 'object') {
     return {};
@@ -63,6 +68,7 @@ function migrateClaudeHooks(claudeConfig: unknown): Record<string, unknown> {
   const geminiHooks: Record<string, unknown> = {};
 
   // Check if there's a hooks section
+  // hooks の節があるか確認する。
   const hooksSection = config['hooks'] as Record<string, unknown> | undefined;
   if (!hooksSection || typeof hooksSection !== 'object') {
     return {};
@@ -70,6 +76,7 @@ function migrateClaudeHooks(claudeConfig: unknown): Record<string, unknown> {
 
   for (const [eventName, eventConfig] of Object.entries(hooksSection)) {
     // CC event names are natively supported — keep as-is
+    // CC のイベント名にはそのまま対応しているため、変更せず使う。
     const geminiEventName = eventName;
 
     if (!Array.isArray(eventConfig)) {
@@ -77,6 +84,7 @@ function migrateClaudeHooks(claudeConfig: unknown): Record<string, unknown> {
     }
 
     // Migrate each hook definition
+    // 各フックの定義を移行する。
     const migratedDefinitions = eventConfig.map((def: unknown) => {
       if (!def || typeof def !== 'object') {
         return def;
@@ -86,6 +94,7 @@ function migrateClaudeHooks(claudeConfig: unknown): Record<string, unknown> {
       const migratedDef: Record<string, unknown> = {};
 
       // Copy matcher (CC matchers are natively supported — keep as-is)
+      // CC の matcher にはそのまま対応しているため、値を変えずにコピーする。
       if (
         'matcher' in definition &&
         // eslint-disable-next-line eslint-js/no-restricted-syntax
@@ -95,11 +104,13 @@ function migrateClaudeHooks(claudeConfig: unknown): Record<string, unknown> {
       }
 
       // Copy sequential flag
+      // sequential フラグをコピーする。
       if ('sequential' in definition) {
         migratedDef['sequential'] = definition['sequential'];
       }
 
       // Migrate hooks array
+      // hooks 配列を移行する。
       if ('hooks' in definition && Array.isArray(definition['hooks'])) {
         migratedDef['hooks'] = definition['hooks'].map(migrateClaudeHook);
       }
@@ -116,6 +127,7 @@ function migrateClaudeHooks(claudeConfig: unknown): Record<string, unknown> {
 /**
  * Handle migration from Claude Code
  */
+// Claude Code からの移行を処理する。
 export async function handleMigrateFromClaude(): Promise<boolean> {
   const { SettingScope } = await import('../../config/settings.js');
   const stripJsonComments = (await import('strip-json-comments')).default;
@@ -123,6 +135,7 @@ export async function handleMigrateFromClaude(): Promise<boolean> {
   const workingDir = process.cwd();
 
   // Look for Claude settings in .claude directory
+  // .claude ディレクトリで Claude の設定を探す。
   const claudeDir = path.join(workingDir, '.claude');
   const claudeSettingsPath = path.join(claudeDir, 'settings.json');
   const claudeLocalSettingsPath = path.join(claudeDir, 'settings.local.json');
@@ -131,6 +144,7 @@ export async function handleMigrateFromClaude(): Promise<boolean> {
   let sourceFile = '';
 
   // Try to read settings.local.json first, then settings.json
+  // settings.local.json を先に試し、次に settings.json を読む。
   if (fs.existsSync(claudeLocalSettingsPath)) {
     sourceFile = claudeLocalSettingsPath;
     try {
@@ -171,6 +185,7 @@ export async function handleMigrateFromClaude(): Promise<boolean> {
   runLogger.log(`Found Claude Code settings in: ${sourceFile}`);
 
   // Migrate hooks
+  // フックを移行する。
   const migratedHooks = migrateClaudeHooks(claudeSettings);
 
   if (Object.keys(migratedHooks).length === 0) {
@@ -183,6 +198,7 @@ export async function handleMigrateFromClaude(): Promise<boolean> {
   );
 
   // Load current settings
+  // 現在の設定を読み込む。
   const settings = await resolveCommandSettings(workingDir);
   const saved = settings.mutateScope(SettingScope.Project, (editor) => {
     for (const [event, definitions] of Object.entries(migratedHooks)) {

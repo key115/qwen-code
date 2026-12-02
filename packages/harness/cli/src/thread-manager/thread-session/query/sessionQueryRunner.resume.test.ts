@@ -220,6 +220,7 @@ describe('SessionQueryRunner.resume 的恢复语义', () => {
         };
         const first = exchange('one', [codeMode('kept')]);
         // Positional results: only the CodeMode entry carries writes.
+        // 結果は位置で対応する。書き込みを含むのは CodeMode の項目だけ。
         const second = exchange('two', [
           {
             type: 'tool_result',
@@ -240,6 +241,7 @@ describe('SessionQueryRunner.resume 的恢复语义', () => {
           [{ key: 'later', value: true }],
         ]);
         // Rewinding to the first exchange drops writes made after it.
+        // 最初のやり取りまで戻すと、それ以降の書き込みは取り消される。
         engine.replaceMessages(first);
         expect(await load()).toEqual([[{ key: 'kept', value: true }]]);
         engine.dispose();

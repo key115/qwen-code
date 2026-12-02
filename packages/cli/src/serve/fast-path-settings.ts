@@ -137,7 +137,7 @@ function readHomeEnvIntoFastPath(file: string): void {
   }
 }
 
-/** Test-only: reset the home-env bootstrap latch. */
+/** Test-only: reset the home-env bootstrap latch. （テスト専用。ホームの環境変数を初期化済みとするフラグをリセットする。） */
 export function resetServeFastPathHomeEnvBootstrapForTesting(): void {
   homeEnvBootstrapped = false;
   cachedTrustedFoldersPath = undefined;
@@ -179,6 +179,9 @@ function findEnvFilesFastPath(
     realStartDir = fs.realpathSync(realStartDir);
   } catch {
     // Match loadSettings(): use the resolved path when realpath is unavailable.
+    //
+    // 日本語
+    // loadSettings() と同じ扱い。realpath が得られなければ解決済みのパスを使う。
   }
   const globalQwenDir = getGlobalQwenDirLite();
   const legacyQwenDir = path.normalize(
@@ -847,6 +850,9 @@ export function loadServeFastPathSettings(
     realWorkspaceDir = fs.realpathSync(resolvedWorkspaceDir);
   } catch {
     // Match loadSettings(): use the resolved path when realpath is unavailable.
+    //
+    // 日本語
+    // loadSettings() と同じ扱い。realpath が得られなければ解決済みのパスを使う。
   }
 
   const system = readSettingsSummary(getSystemSettingsPath(), false, true);

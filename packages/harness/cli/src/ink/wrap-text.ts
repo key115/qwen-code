@@ -70,6 +70,8 @@ function visibleIndexAtColumn(
 function sliceFit(text: string, start: number, end: number): string {
   // ANSI escape bytes are ASCII, so a fully-ASCII raw string is also plain
   // ASCII. Test the raw text first to skip stripAnsi on the common path.
+  // ANSI のエスケープも ASCII のバイトなので、生の文字列がすべて ASCII なら装飾を除いたテキストも ASCII になる。
+  // よく通る経路で stripAnsi を省くため先に生テキストを調べる。
   if (isAscii(text)) {
     return sliceAnsi(text, start, end);
   }
@@ -117,6 +119,9 @@ export default function wrapText(
   // widthMode is Undefined. Bun.wrapAnsi (native) does not handle these and
   // would call String.prototype.repeat() with an invalid argument, causing a
   // RangeError.
+  // maxWidth が 0 以下または有限でない値の場合に備える。
+  // Yoga の計算幅から内余白と枠線を引くと負になることがあり、widthMode が Undefined の場合は NaN が渡ることもある。
+  // ネイティブの Bun.wrapAnsi はこれらに対応せず、不正な引数で String.prototype.repeat() を呼んで RangeError を起こす。
   if (!(maxWidth > 0) || !Number.isFinite(maxWidth)) {
     return '';
   }

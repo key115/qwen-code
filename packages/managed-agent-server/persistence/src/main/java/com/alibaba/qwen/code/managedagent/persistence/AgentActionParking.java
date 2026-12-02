@@ -93,6 +93,9 @@ final class AgentActionParking {
     /**
      * Makes a wake-started Turn's park due now: it has no Turn row to
      * unpark, so the wake-recovery scan claims its head on the next pass.
+     *
+     * ウェイクで開始した Turn の保留を今すぐ再開可能にする。保留を解除する Turn 行がないので、
+     * 次回のウェイク復旧走査がそのヘッドの処理権を取る。
      */
     static void dueWakeParks(JdbcTemplate jdbc, String tenantId,
             String sessionId, long now) {
@@ -109,6 +112,11 @@ final class AgentActionParking {
      * requested Action, and the sole active Turn row is the parked one, or,
      * for a wake-started Turn, which has no row, there is none. Only such a
      * certificate may exempt an approval change from the busy gates.
+     *
+     * ヘッドに有効な Action の保留証明があり、その Turn だけが Session 内で進行中かを調べる。
+     * 他のプロンプトに要求中の Action がなく、唯一のアクティブな Turn 行が保留されたもの自身である
+     * ことが必要である。ウェイク起動の Turn は行を持たないので、その場合はアクティブ行が1件もない
+     * ことを要する。この証明がある場合だけ、使用中の検査を例外として承認設定を変更できる。
      */
     static boolean certificateMatches(JdbcTemplate jdbc, String tenantId,
             String sessionId) {

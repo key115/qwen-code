@@ -160,12 +160,12 @@ describe('formatters', () => {
     });
 
     it('should handle string dates', () => {
-      const past = '2025-01-01T11:00:00Z'; // 1 hour ago
+      const past = '2025-01-01T11:00:00Z'; // 1 hour ago（1 時間前。）
       expect(formatTimeAgo(past)).toBe('1h ago');
     });
 
     it('should handle number timestamps', () => {
-      const past = NOW.getTime() - 10 * 60 * 1000; // 10 minutes ago
+      const past = NOW.getTime() - 10 * 60 * 1000; // 10 minutes ago（10 分前。）
       expect(formatTimeAgo(past)).toBe('10m ago');
     });
     it('should handle invalid timestamps', () => {

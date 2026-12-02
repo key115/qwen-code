@@ -5,11 +5,13 @@ import com.alibaba.qwen.code.managedagent.repository.AutomationLedgerStore.Sched
 import com.alibaba.qwen.code.runtimebroker.managedschema.ManagedSchemaProjection;
 import org.springframework.jdbc.core.RowMapper;
 
-/** SQL fragments, row mappers, and the shared lease/fence proof for the automation ledger. */
+/** SQL fragments, row mappers, and the shared lease/fence proof for the automation ledger.
+ * 自動処理の台帳に使う SQL 断片、行マッパー、共通のリース・フェンスの所有権確認。
+ */
 final class AutomationLedgerRows {
     private AutomationLedgerRows() { }
 
-    /** The holder's proof: the definition row under this owner and fence. */
+    /** The holder's proof: the definition row under this owner and fence. （保有者の証拠は、指定された所有者とフェンスが付いた定義行である。） */
     static final String HELD = " AND EXISTS (SELECT 1 FROM"
             + " ma_schedule s WHERE s.tenant_id = ?"
             + " AND s.schedule_id = ? AND s.lease_owner = ? AND s.fence = ?)";

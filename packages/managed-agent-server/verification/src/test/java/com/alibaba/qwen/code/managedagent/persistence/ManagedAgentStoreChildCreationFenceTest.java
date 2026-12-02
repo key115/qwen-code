@@ -30,6 +30,11 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * lease-losing creator is still about to mint. The same entry mints on a
  * live run and on no record row at all, and the replay of a minted
  * admission always answers.
+ *
+ * ManagedAgentStore.insertChildSessionCommand での子作成フェンス。実行記録が終端に確定済みなら子
+ * セッションの作成義務はない。作成側がリースを失い、なお作成しようとしている間に、リレーの断念
+ * 処理がその判定をコミットして台帳を廃止する可能性がある。同じ入口は生きている実行や記録行自体が
+ * ない場合には作成し、既に作成した受付の再送には常に応答する。
  */
 class ManagedAgentStoreChildCreationFenceTest {
     private JdbcTemplate jdbc;
@@ -79,6 +84,8 @@ class ManagedAgentStoreChildCreationFenceTest {
         // idempotent admission derives — so keeping the fence on exactly
         // that key proves it evaluates the run's own row and not a
         // physically-near but unrelated record.
+        // フェンスは、冪等な受付が導出するのと同じキーで親の実際の起動行を読む。そのキーに限定して検証
+        // することで、物理的に近い無関係な行でなく、その実行自身の行を評価することを確認する。
         jdbc.update("INSERT INTO ma_session_record"
                         + " (record_kind, tenant_id,"
                         + " workspace_id, session_id, domain, record_id,"
@@ -109,6 +116,8 @@ class ManagedAgentStoreChildCreationFenceTest {
                 .isEqualTo("child_run_settled");
         // And no Session row was minted for it: the fence rolls the
         // whole transaction back, never a half-created child.
+        // 対応するセッション行も作成されていない。フェンスがトランザクション全体をロールバックするため、
+        // 中途半端な子は残らない。
         assertThat(jdbc.query("SELECT session_id FROM ma_session"
                         + " WHERE tenant_id = 'tenant' AND parent_child_run_id = 'run-settled'",
                 (result, row) -> result.getString(1))).isEmpty();

@@ -24,7 +24,7 @@ const xcodeColors: ColorsTheme = {
   Comment: '#007400',
   Gray: '#c0c0c0',
   DarkGray: interpolateColor('#c0c0c0', '#fff', 0.5),
-  FocusColor: '#1c00cf', // AccentBlue for more vibrance
+  FocusColor: '#1c00cf', // AccentBlue for more vibrance（より鮮やかにするため AccentBlue を使う。）
   GradientColors: ['#1c00cf', '#007400'],
 };
 

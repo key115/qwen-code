@@ -5,6 +5,13 @@
  */
 
 /**
+ *
+ * 日本語
+ * エージェントのイベント型、エミッター、ライフサイクルのフックです。
+ * エージェントランタイムの監視と通知の契約を定義します。
+ * - 実行中に発行するイベント（ストリーミング、ツール呼び出しなど）の型
+ * - EventEmitter を型付きで包む AgentEventEmitter
+ * - 同期的なコールバック用のライフサイクルフック（ツール実行の前後と停止時）
  * @fileoverview Agent event types, emitter, and lifecycle hooks.
  *
  * Defines the observation/notification contracts for the agent runtime:
@@ -33,6 +40,9 @@ export type AgentConfirmationDetails =
   WithoutConfirmationCallback<ToolCallConfirmationDetails>;
 
 // ─── Event Types ────────────────────────────────────────────
+//
+// 日本語
+// イベント型です。
 
 export type AgentEvent =
   | 'start'
@@ -57,7 +67,7 @@ export enum AgentEventType {
   START = 'start',
   ROUND_START = 'round_start',
   ROUND_END = 'round_end',
-  /** Complete round text, emitted once after streaming before tool calls. */
+  /** Complete round text, emitted once after streaming before tool calls. （ラウンドのテキスト全体です。ストリーム終了後、ツール呼び出しに先立って1回発行します。） */
   ROUND_TEXT = 'round_text',
   STREAM_TEXT = 'stream_text',
   TOOL_CALL = 'tool_call',
@@ -67,9 +77,9 @@ export enum AgentEventType {
   TOOL_WAITING_APPROVAL = 'tool_waiting_approval',
   TOOL_APPROVAL_RESOLVED = 'tool_approval_resolved',
   USAGE_METADATA = 'usage_metadata',
-  /** Start/end of a retry-owned backoff sleep inside the round's request. */
+  /** Start/end of a retry-owned backoff sleep inside the round's request. （ラウンドの要求内で再試行が行うバックオフ待機の開始と終了です。） */
   RETRY_WAIT = 'retry_wait',
-  /** External user message injected mid-run (e.g. via send_message). */
+  /** External user message injected mid-run (e.g. via send_message). （実行中に send_message などで挿入された外部のユーザーメッセージです。） */
   EXTERNAL_MESSAGE = 'external_message',
   FINISH = 'finish',
   ERROR = 'error',
@@ -77,6 +87,9 @@ export enum AgentEventType {
 }
 
 // ─── Event Payloads ─────────────────────────────────────────
+//
+// 日本語
+// イベントのペイロードです。
 
 export interface AgentStartEvent {
   subagentId: string;
@@ -108,7 +121,7 @@ export interface AgentStreamTextEvent {
   runId?: string;
   round: number;
   text: string;
-  /** Whether this text is reasoning/thinking content (as opposed to regular output) */
+  /** Whether this text is reasoning/thinking content (as opposed to regular output) （通常の出力ではなく、推論や思考の内容を表すテキストかどうかを示します。） */
   thought?: boolean;
   timestamp: number;
 }
@@ -130,7 +143,7 @@ export interface AgentToolCallEvent {
   modelFacingName?: string;
   modelFacingArgs?: Record<string, unknown>;
   description: string;
-  /** Whether the tool's output should be rendered as markdown. */
+  /** Whether the tool's output should be rendered as markdown. （ツールの出力を Markdown として表示するかどうかを示します。） */
   isOutputMarkdown?: boolean;
   timestamp: number;
 }
@@ -145,7 +158,7 @@ export interface AgentToolResultEvent {
   error?: string;
   responseParts?: Part[];
   resultDisplay?: ToolResultDisplay;
-  /** Path to the temp file where oversized output was saved. */
+  /** Path to the temp file where oversized output was saved. （大きすぎる出力を保存した一時ファイルのパスです。） */
   outputFile?: string;
   boundaryArtifact?: ToolResultBoundaryArtifact;
   durationMs?: number;
@@ -168,15 +181,19 @@ export interface AgentToolOutputUpdateEvent {
   subagentId: string;
   round: number;
   callId: string;
-  /** Latest accumulated output for this tool call (replaces previous). */
+  /** Latest accumulated output for this tool call (replaces previous). （このツール呼び出しの、現時点までに蓄積した出力です。前回の値を置き換えます。） */
   outputChunk: ToolResultDisplay;
-  /** PTY process PID — present when the tool runs in an interactive shell. */
+  /** PTY process PID — present when the tool runs in an interactive shell. （対話シェルで動くツールに設定する、PTY プロセスの PID です。） */
   pid?: number;
   /**
    * Wall-clock timestamp (ms since epoch) when the tool transitioned into
    * `executing` in the scheduler. Emitted once per call, from the first
    * scheduler update that sees the transition. Consumers should keep the
    * first value they see and ignore later events that re-carry it.
+   *
+   * 日本語
+   * スケジューラーでツールが executing に移った時刻です。エポックからのミリ秒で表します。
+   * 遷移を最初に検出したスケジューラー更新が、呼び出しごとに一度発行します。利用側は最初に受け取った値を使い、後続イベントに同じ値があっても無視します。
    */
   executionStartTime?: number;
   timestamp: number;
@@ -193,6 +210,10 @@ export interface AgentApprovalRequestEvent {
    * — when forwarding to a permission policy, since
    * `confirmationDetails` is the UI-rendering shape (e.g. `fileDiff`,
    * `command`) which differs from the raw tool arguments.
+   *
+   * 日本語
+   * ツール呼び出しの元の引数です。権限ポリシーに渡すときはこの値を使います。
+   * confirmationDetails は fileDiff や command を持つ UI 描画用の形式であり、ツールの生の引数とは異なります。
    */
   args: Record<string, unknown>;
   confirmationDetails: AgentConfirmationDetails;
@@ -203,7 +224,7 @@ export interface AgentApprovalRequestEvent {
   timestamp: number;
 }
 
-/** The active approval was retired, before the tool batch returns results. */
+/** The active approval was retired, before the tool batch returns results. （ツールのバッチが結果を返す前に、有効だった承認が取り下げられました。） */
 export interface AgentApprovalResolvedEvent {
   subagentId: string;
   round: number;
@@ -213,9 +234,9 @@ export interface AgentApprovalResolvedEvent {
 
 export interface AgentExternalMessageEvent {
   subagentId: string;
-  /** Source kind for observability; messages are parent send_message text. */
+  /** Source kind for observability; messages are parent send_message text. （監視用の送信元の種類です。メッセージは親の send_message から届いたテキストです。） */
   kind?: 'message' | 'notification';
-  /** Raw message text (without any framing prefix). */
+  /** Raw message text (without any framing prefix). （接頭辞を付ける前のメッセージ本文です。） */
   text: string;
   timestamp: number;
 }
@@ -227,6 +248,10 @@ export interface AgentFinishEvent {
    * Which loop detector fired when terminateReason is LOOP_DETECTED
    * (issue #9450), so stops are attributable in journals/telemetry instead
    * of collapsing into one generic label.
+   *
+   * 日本語
+   * terminateReason が LOOP_DETECTED の場合、どのループ検出器が作動したかを示します（issue #9450）。
+   * ジャーナルやテレメトリーでは、単一の汎用ラベルにまとめず停止条件を識別できます。
    */
   loopType?: string;
   timestamp: number;
@@ -257,15 +282,21 @@ export interface AgentStatusChangeEvent {
   agentId: string;
   previousStatus: AgentStatus;
   newStatus: AgentStatus;
-  /** True when the transition to IDLE was caused by user cancelling the round. */
+  /** True when the transition to IDLE was caused by user cancelling the round. （ユーザーのラウンドのキャンセルで IDLE に遷移した場合は true です。） */
   roundCancelledByUser?: boolean;
   timestamp: number;
 }
 
 // ─── Event Map ──────────────────────────────────────────────
+//
+// 日本語
+// イベントと型の対応表です。
 
 /**
  * Maps each event type to its payload type for type-safe emit/on.
+ *
+ * 日本語
+ * 各イベント型をペイロード型に対応づけ、emit や on を型安全にします。
  */
 export interface AgentEventMap {
   [AgentEventType.START]: AgentStartEvent;
@@ -292,6 +323,9 @@ export type AgentEventListener<E extends keyof AgentEventMap> = (
 ) => void;
 
 // ─── Event Emitter ──────────────────────────────────────────
+//
+// 日本語
+// イベントエミッターです。
 
 export class AgentEventEmitter {
   private ee = new EventEmitter();
@@ -325,10 +359,13 @@ export class AgentEventEmitter {
 }
 
 // ─── Lifecycle Hooks ────────────────────────────────────────
+//
+// 日本語
+// ライフサイクルのフックです。
 
 export interface PreToolUsePayload {
   subagentId: string;
-  name: string; // subagent name
+  name: string; // subagent name（サブエージェントの名前です。）
   toolName: string;
   args: Record<string, unknown>;
   timestamp: number;
@@ -342,7 +379,7 @@ export interface PostToolUsePayload extends PreToolUsePayload {
 
 export interface AgentStopPayload {
   subagentId: string;
-  name: string; // subagent name
+  name: string; // subagent name（サブエージェントの名前です。）
   terminateReason: string;
   summary: Record<string, unknown>;
   timestamp: number;

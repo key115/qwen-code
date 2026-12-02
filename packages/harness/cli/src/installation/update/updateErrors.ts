@@ -6,6 +6,7 @@
  */
 
 /** Step an update attempt failed in, reported as error_stage. */
+// 更新に失敗した工程。error_stage として報告する。
 export type UpdateStage =
   | 'check'
   | 'lock'
@@ -26,6 +27,8 @@ const errorStages = new WeakMap<object, UpdateStage>();
  * Remember the step an error was thrown from, so the caller's terminal event
  * reports the same stage as the updater's own. The innermost tag wins.
  */
+// 例外が発生した工程を記録し、呼び出し元の終了イベントと更新処理自身が
+// 同じ段階を報告できるようにする。最も内側で付けた印を優先する。
 export function tagUpdateStage<T>(error: T, stage: UpdateStage): T {
   if (typeof error === 'object' && error !== null && !errorStages.has(error)) {
     errorStages.set(error, stage);
@@ -52,6 +55,9 @@ export function readErrorCode(error: unknown): string | undefined {
  * message stays at the front so substring-based classifiers keep matching, and
  * name / code are carried over so error_code still resolves.
  */
+// 補足情報を括弧で追記し、エラーを投げ直す。部分文字列を使った分類が
+// 引き続き機能するように元のメッセージを先頭に残し、error_code を
+// 解決できるように name と code も引き継ぐ。
 export function withErrorContext(error: unknown, context: string): Error {
   const base = error instanceof Error ? error : new Error(String(error));
   if (!context) return base;

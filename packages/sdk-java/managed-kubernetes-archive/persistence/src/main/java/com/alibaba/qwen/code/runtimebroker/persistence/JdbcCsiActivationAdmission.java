@@ -27,7 +27,7 @@ import java.util.Objects;
 
 import static com.alibaba.qwen.code.runtimebroker.persistence.JdbcRepositorySupport.statement;
 
-/** Shared native CSI journal semantics for live admission and read-only historical inspection. */
+/** Shared native CSI journal semantics for live admission and read-only historical inspection. （実行時の受け入れ判定と読み取り専用の履歴検査で共用する、ネイティブ CSI ジャーナルの解釈規則。） */
 public final class JdbcCsiActivationAdmission {
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final int MAX_HISTORY = 4096;

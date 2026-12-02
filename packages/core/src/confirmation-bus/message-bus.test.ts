@@ -39,7 +39,7 @@ describe('MessageBus', () => {
     bus.removeAllListeners();
   });
 
-  /** Subscribes to `type` and returns the array the messages land in. */
+  /** Subscribes to `type` and returns the array the messages land in. （type を購読して、届いたメッセージを格納する配列を返します。） */
   const receive = <T extends Message>(type: MessageBusType): T[] => {
     const out: T[] = [];
     bus.subscribe<T>(type, (msg) => out.push(msg));
@@ -161,6 +161,10 @@ describe('MessageBus', () => {
 
   describe('request', () => {
     /** Answers each hook request with `replies`, in order; a reply without
+     *
+     * 日本語
+     * 各フック要求に、replies の要素を順番に返します。
+     * 応答自身に correlationId がなければ、要求側の値を付けます。
      * its own correlationId carries the request's. */
     const respondWith = (
       ...replies: Array<Partial<HookExecutionResponse> & { success: boolean }>
@@ -188,6 +192,9 @@ describe('MessageBus', () => {
 
     it('should ignore responses with non-matching correlationId', async () => {
       // A wrong correlation ID first, then the correct one.
+      //
+      // 日本語
+      // 先に誤った相関 ID を、次に正しい相関 ID を使います。
       respondWith(
         { correlationId: 'wrong-id', success: false },
         { success: true },
@@ -213,7 +220,7 @@ describe('MessageBus', () => {
     it('should reject when signal is aborted during wait', async () => {
       const controller = new AbortController();
       const promise = requestHook(5000, controller.signal);
-      setTimeout(() => controller.abort(), 10); // abort after a tick
+      setTimeout(() => controller.abort(), 10); // abort after a tick（次の処理周期で中断します。）
 
       await expect(promise).rejects.toThrow('Request aborted');
     });

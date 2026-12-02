@@ -186,6 +186,7 @@ describe('statusCommand', () => {
     function mockRouteFiles(files: Record<string, unknown>) {
       // Every candidate file exists, so the directory-entry filter is the only
       // thing keeping a stray non-directory out of the read path.
+      // 候補ファイルがすべて存在する条件にしているので、ディレクトリでない余分な項目が読み取り経路に入るのを防ぐのはディレクトリエントリーの絞り込みだけ。
       mockExistsSync.mockImplementation((target) =>
         String(target).endsWith('.json'),
       );
@@ -209,6 +210,7 @@ describe('statusCommand', () => {
     it('counts daemon-persisted routes for a single-workspace serve pidfile', async () => {
       // A single-workspace daemon writes no workers[]/workspaceCwd, so the
       // count must not depend on resolving a workspace from the pidfile.
+      // 単一ワークスペースのデーモンは workers[] や workspaceCwd を書かないので、件数の集計を PID ファイルからのワークスペース解決に依存させない。
       mockReadServiceInfo.mockReturnValue(serveInfo(['wechat-bot']));
       mockReaddirSync.mockReturnValue([
         { name: 'ws-a', isDirectory: () => true },

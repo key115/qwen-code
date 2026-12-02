@@ -12,6 +12,9 @@ import type { SDKArtifactInfo } from '@qwen-code/core';
  * Artifact shape. Filesystem/root validation is performed by
  * SessionArtifactRuntime before the snapshot becomes authoritative.
  */
+// SDK コールバックが公開するキャメルケースの形式を、Worker/RM が通信に
+// 使う Artifact 形式に変換する。スナップショットの確定前に、
+// SessionArtifactRuntime がファイルシステムとルートを検証する。
 
 import * as path from 'node:path';
 

@@ -211,6 +211,7 @@ class HarnessEventIngestTest {
         assertThat(store.paceHeldCancel(TENANT, sessionId, turn.turnId(), Duration.ofSeconds(5))).isFalse();
         assertThat(store.findPullHeldCancels(now.get(), 10)).isEmpty();
         // The cancel's terminal still arrives through the holder's pusher.
+        // キャンセルの終端イベントは引き続き保持者のプッシュ処理を通じて届く。
         assertThat(ingest(0, 1, null, text(1, "a")).cursor()).isEqualTo(1);
 
         now.addAndGet(5_000);
@@ -218,6 +219,7 @@ class HarnessEventIngestTest {
         assertThat(store.paceHeldCancel(TENANT, sessionId, turn.turnId(), Duration.ofSeconds(5))).isTrue();
 
         // A released placement is no longer pull-held, so the take-back lane applies again.
+        // 解放した配置はプル側が保持していないため、再び取り戻す経路を適用できる。
         jdbc.update("UPDATE ma_session SET harness_placement_state = 'RELEASED' WHERE session_id = ?", sessionId);
         assertThat(store.findPullHeldCancels(now.get() + 5_000, 10)).isEmpty();
         assertThat(store.findDispatchable(now.get(), 10)).hasSize(1);

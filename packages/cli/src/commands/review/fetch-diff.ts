@@ -9,6 +9,9 @@
 // redirecting through the subcommand keeps the host routing (`--host`) in
 // code and gives the caller back the size facts it needs for paging
 // decisions without a second read of the file.
+// `qwen review fetch-diff` は PR 全体の unified diff をファイルに書く。
+// 以前の軽量モードの説明にあった `gh pr diff <n> --repo <o/r> > file` を引き受け、ホストのルーティング（`--host`）をコード側で処理する。
+// ページ分割の判断に必要なサイズも返すので、呼び出し元がファイルを読み直さずに済む。
 
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
@@ -31,8 +34,12 @@ interface FetchDiffArgs {
   repo: string;
   /** As yargs gave it: a repeated --out is an array, ruled by
    * `assertWritableOutPath` before any use. */
+  // yargs が渡した値をそのまま保持する。
+  // --out を繰り返した場合は配列になるので、使用する前に `assertWritableOutPath` で検査する。
   out: unknown;
   /** The `--host` flag, fed to platform detection (an Aone host selects a1). */
+  // プラットフォーム判定に渡す `--host` フラグ。
+  // Aone のホストなら a1 を選ぶ。
   host?: string;
 }
 
@@ -46,6 +53,8 @@ export function runFetchDiff(args: FetchDiffArgs): FetchDiffResult {
   // Usage errors (a malformed --repo) precede the auth gate — `gh auth
   // login` can never fix the invocation, and exit 2 is the caller's
   // "repair the invocation" signal.
+  // --repo の形式不正などの引数エラーは認証確認より前に報告する。
+  // `gh auth login` では引数は直らず、終了コード 2 は呼び出し方を修正すべきことを示す。
   if (!isOwnerRepo(args.repo)) {
     throw new TypeError(
       `expected owner/repo, got ${JSON.stringify(args.repo)}`,
@@ -53,17 +62,24 @@ export function runFetchDiff(args: FetchDiffArgs): FetchDiffResult {
   }
   // An empty or directory --out resolves to the cwd or dies EISDIR AFTER the
   // fetch — classify it before fetching.
+  // 空の --out は cwd に解決され、ディレクトリ指定のままではフェッチ後に EISDIR で失敗する。
+  // フェッチの前に判定する。
   assertWritableOutPath(args.out);
   // Lightweight mode's first writer into `.qwen/tmp`: refused before the
   // auth gate and the fetch, like every other guarded command — a
   // redirected scratch directory is not a round that can run, and nothing
   // it costs should be paid first.
+  // 軽量モードで最初に `.qwen/tmp` に書く処理。
+  // 他の検査対象コマンドと同様に、作業用ディレクトリが転送されていれば認証や取得の前に拒否する。
+  // その状態ではラウンドを実行できないため、先に時間を費やさない。
   if (writesIntoReviewTmp(args.out)) ensureReviewTmpDir('fetch-diff');
   const platform = getPlatformReader({ host: args.host });
   platform.ensureAuthenticated();
 
   // ghRaw keeps the diff's trailing bytes; normalise exactly one trailing
   // newline so the written file ends cleanly without dropping content.
+  // ghRaw は差分の末尾のバイトも保持する。
+  // 内容を落とさずファイルの終端を整えるため、末尾の改行一つだけを正規化する。
   const diff = platform.fetchDiff(args.prNumber, args.repo).replace(/\n+$/, '');
 
   const diffPath = resolve(args.out);
@@ -73,6 +89,9 @@ export function runFetchDiff(args: FetchDiffArgs): FetchDiffResult {
   // coverage-hole error instead of taking the designed empty-plan branch.
   // 'latin1' re-encodes each char code back to its byte — ghRaw's byte
   // fidelity holds end to end (a Latin-1/Shift-JIS diff survives intact).
+  // 差分が空なら改行も書かず、0バイトのファイルにする。
+  // 空行一つでは plan-diff が差分一行、ファイルゼロと数え、空の計画を扱う分岐に入らず未確認部分のエラーになる。
+  // latin1 で各文字コードを元の一バイトに戻すことで、ghRaw から書き込みまで Latin-1 や Shift-JIS の差分もそのまま保つ。
   writeFileSync(diffPath, diff === '' ? '' : diff + '\n', 'latin1');
 
   return {
@@ -129,6 +148,9 @@ export const fetchDiffCommand: CommandModule = {
         // As yargs gave it: a repeated --out is an array, which the shared
         // ruling refuses as a usage error. `String()` joined it into one
         // comma path and wrote there.
+        // yargs が返した値をそのまま渡す。
+        // --out の重複による配列は、共有の判定が引数エラーとして拒否する。
+        // 以前は `String()` がカンマでつながった一つのパスに変換し、そこに書き込んでいた。
         out: argv['out'],
         host,
       });

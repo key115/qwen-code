@@ -92,7 +92,7 @@ function okResponse(
   };
 }
 
-/** A client whose Nth send streams `rounds[N]`. */
+/** A client whose Nth send streams `rounds[N]`. （N 回目の送信で rounds[N] をストリームに流すクライアントです。） */
 function fakeClient(rounds: ServerLlmStreamEvent[][]) {
   const sends: Array<{
     parts: PartListUnion;
@@ -134,7 +134,7 @@ function fakeClient(rounds: ServerLlmStreamEvent[][]) {
   };
 }
 
-/** Runs every launched call successfully, in order. */
+/** Runs every launched call successfully, in order. （開始した呼び出しをすべて、順番に成功させます。） */
 function fakeExecutor(
   respond: (request: ToolCallRequestInfo) => ToolCallResponseInfo = (r) =>
     okResponse(r),
@@ -343,6 +343,9 @@ describe('runAgentLoop', () => {
 
   it('ends the round as the model left it when only a merged signal cancelled it', async () => {
     // A Goal pause aborts the Goal signal the client merges into the stream's.
+    //
+    // 日本語
+    // ゴールを一時停止すると、クライアントがストリームに統合したゴールのシグナルが中断されます。
     const { client } = fakeClient([
       [
         requestEvent(toolRequest('call-1')),
@@ -558,6 +561,9 @@ describe('runAgentLoop', () => {
       response: okResponse(request, { error: new Error('Invalid params.') }),
     });
     // The scheduler rejects `bad` and `last` and launches only `one`.
+    //
+    // 日本語
+    // スケジューラーは bad と last を拒否し、one だけを起動します。
     const executor: AgentLoopToolExecutor = {
       async run(_requests, _signal, hooks) {
         const settled = [rejected(bad), rejected(last)];
@@ -774,6 +780,10 @@ describe('runAgentLoop', () => {
     const { client } = fakeClient([[requestEvent(one), requestEvent(two)]]);
     // Both calls are asked about before either starts; the abort then
     // cancels the one that was let through before it runs.
+    //
+    // 日本語
+    // どちらも起動する前に、2つの呼び出しについて確認します。
+    // 許可した呼び出しを、実行される前に中断します。
     const executor: AgentLoopToolExecutor = {
       async run(requests, _signal, hooks) {
         for (const request of requests) hooks.beforeLaunch(request, []);
@@ -1124,6 +1134,9 @@ describe('createSchedulerExecutor', () => {
     expect(completed.map((call) => call.request.callId)).toEqual(['c1']);
     expect(onToolCallsUpdate).toHaveBeenCalled();
     // The executor resolves with the same calls handed to the callback.
+    //
+    // 日本語
+    // 実行器は、コールバックに渡したのと同じ呼び出しの一覧で解決します。
     expect(onAllToolCallsComplete).toHaveBeenCalledOnce();
   });
 
@@ -1217,10 +1230,16 @@ describe('runModelRound on a round source', () => {
       'agent-prompt',
       undefined,
       // turnModelRound is a background round: no session-turn ledger flag.
+      //
+      // 日本語
+      // turnModelRound はバックグラウンドのラウンドなので、セッションのターン台帳のフラグは設定しません。
       {},
     );
     expect(result.turn).toBeInstanceOf(Turn);
     // The attempt the retry replaced is dropped.
+    //
+    // 日本語
+    // 再試行で置き換えた試行は破棄します。
     expect(result.calls.map((request) => request.callId)).toEqual(['call-1']);
     expect(result.stop).toBeUndefined();
     expect(events).toContainEqual(

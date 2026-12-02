@@ -15,6 +15,11 @@ import com.alibaba.acp.sdk.utils.Timeout;
  * that performs minimal processing for content-related events, primarily serving as a base
  * implementation that can be extended or used as-is for basic functionality.
  *
+ *
+ * 日本語
+ * コンテンツイベントの基本実装。
+ *
+ * ContentEventConsumer の各イベントに最低限の処理を用意する。そのまま使うことも、継承して必要な処理を追加することもできる。
  * @author SkyFire
  * @version 0.0.1
  */
@@ -22,31 +27,37 @@ public class ContentEventSimpleConsumer implements ContentEventConsumer {
     @Override
     public void onAgentMessageChunkSessionUpdate(AgentMessageChunkSessionUpdate sessionUpdate) {
         // Simple implementation - does nothing
+        // 既定の実装では何も行わない。
     }
 
     @Override
     public void onAvailableCommandsUpdateSessionUpdate(AvailableCommandsUpdateSessionUpdate sessionUpdate) {
         // Simple implementation - does nothing
+        // 既定の実装では何も行わない。
     }
 
     @Override
     public void onCurrentModeUpdateSessionUpdate(CurrentModeUpdateSessionUpdate sessionUpdate) {
         // Simple implementation - does nothing
+        // 既定の実装では何も行わない。
     }
 
     @Override
     public void onPlanSessionUpdate(PlanSessionUpdate sessionUpdate) {
         // Simple implementation - does nothing
+        // 既定の実装では何も行わない。
     }
 
     @Override
     public void onToolCallUpdateSessionUpdate(ToolCallUpdateSessionUpdate sessionUpdate) {
         // Simple implementation - does nothing
+        // 既定の実装では何も行わない。
     }
 
     @Override
     public void onToolCallSessionUpdate(ToolCallSessionUpdate sessionUpdate) {
         // Simple implementation - does nothing
+        // 既定の実装では何も行わない。
     }
 
     @Override
@@ -79,6 +90,6 @@ public class ContentEventSimpleConsumer implements ContentEventConsumer {
         return defaultTimeout;
     }
 
-    /** Default timeout for event processing is 60 seconds */
+    /** Default timeout for event processing is 60 seconds （イベント処理のタイムアウトは既定で 60 秒。） */
     Timeout defaultTimeout = Timeout.TIMEOUT_60_SECONDS;
 }

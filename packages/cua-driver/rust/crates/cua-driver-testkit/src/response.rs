@@ -1,4 +1,6 @@
 //! Normalized tool response — the common shape both transports return.
+//!
+//! 正規化したツール応答。どちらの通信方式もこの共通形式で結果を返す。
 
 use serde_json::Value;
 
@@ -8,14 +10,29 @@ use serde_json::Value;
 /// "isError":bool}}`; the CLI prints `structuredContent` (or the text) directly.
 /// Each transport builds a `ToolResponse` with the same accessors below, so test
 /// assertions never branch on transport.
+///
+/// MCP と CLI の間で形式の違いを吸収したツール呼び出しの結果。
+///
+/// MCP は `{"result":{"content":[{"text":…}],"structuredContent":{…}, "isError":bool}}` を
+/// 返し、CLI は `structuredContent` またはテキストを直接出力する。
+/// どちらも以下の共通の取得メソッドを持つ `ToolResponse` を
+/// 作るので、テストの検証処理が通信方式によって分岐することはない。
 pub struct ToolResponse {
     /// Human-readable text (the MCP `content[0].text`, or CLI stdout).
+    ///
+    /// 人が読むためのテキスト。MCP の `content[0].text` または CLI の標準出力。
     text: String,
     /// The structured payload (`structuredContent`), or `Null` if none.
+    ///
+    /// 構造化されたペイロード（`structuredContent`）。存在しなければ `Null`。
     structured: Value,
     /// Whether the call reported an error.
+    ///
+    /// 呼び出しでエラーが報告されたかどうか。
     is_error: bool,
     /// The raw underlying value, for the rare assertion that needs it.
+    ///
+    /// 応答の元の値。これ自体を検証する場合に使う。
     pub raw: Value,
 }
 
@@ -30,6 +47,8 @@ impl ToolResponse {
     }
 
     /// Build from an MCP JSON-RPC response envelope.
+    ///
+    /// MCP の JSON-RPC 応答エンベロープから構築する。
     pub(crate) fn from_mcp(raw: Value) -> Self {
         let text = raw["result"]["content"][0]["text"]
             .as_str()
@@ -44,12 +63,17 @@ impl ToolResponse {
     }
 
     /// The result text. Empty string when absent.
+    ///
+    /// 結果のテキスト。存在しなければ空文字列。
     pub fn text(&self) -> &str {
         &self.text
     }
 
     /// The structured payload. `Null` when the tool returned none — index into
     /// it directly (`resp.structured()["screen_width"]`).
+    ///
+    /// 構造化ペイロード。ツールが返さなかったときは `Null`。
+    /// `resp.structured()["screen_width"]` のように直接インデックスを指定できる。
     pub fn structured(&self) -> &Value {
         &self.structured
     }
@@ -59,6 +83,12 @@ impl ToolResponse {
     /// Older/direct MCP responses often put the rendered tree in the text content,
     /// while daemon-proxied responses carry a short summary in text and the tree
     /// in `structuredContent.tree_markdown`.
+    ///
+    /// `get_window_state` が返すアクセシビリティツリーの全文。
+    ///
+    /// 古い MCP や直接実行型の MCP は、レンダリング済みツリーをテキストコンテンツに
+    /// 含めることが多い。デーモンを経由する応答は短い概要をテキストに
+    /// 格納し、ツリーを `structuredContent.tree_markdown` に格納する。
     pub fn tree_text(&self) -> &str {
         self.structured
             .get("tree_markdown")
@@ -68,6 +98,8 @@ impl ToolResponse {
     }
 
     /// Whether the call errored (MCP `isError`/`error`, or CLI nonzero exit).
+    ///
+    /// エラーになったかどうか。MCP では `isError` または `error`、CLI ではゼロ以外の終了コードで判定する。
     pub fn is_error(&self) -> bool {
         self.is_error
     }
@@ -76,18 +108,28 @@ impl ToolResponse {
     // Action tools expose only the narrow public truth contract. Tests assert
     // the stable semantic route/effect instead of depending on platform
     // transport names or a lossy verification boolean.
+    // ── アクション結果の取得 ── アクションツールが公開する
+    // のは、実行記録で裏付けられる限られた項目だけである。
+    // テストでは安定した経路と効果を確認し、プラットフォーム固有の
+    // 伝送手段名や、情報を十分に表せない検証フラグに依存しない。
 
     /// The strongest effect the driver can substantiate for an action.
+    ///
+    /// ドライバーが根拠を示せる範囲で、最も確度の高いアクションの効果。
     pub fn action_effect(&self) -> Option<&str> {
         self.structured.get("effect").and_then(Value::as_str)
     }
 
     /// The stable semantic route used by the action.
+    ///
+    /// 実際のアクションに使われた経路を表す安定した名称。
     pub fn action_route(&self) -> Option<&str> {
         self.structured.get("route").and_then(Value::as_str)
     }
 
     /// The delivery mode the driver actually used, when applicable.
+    ///
+    /// 配信モードが適用される場合に、ドライバーが実際に使ったモード。
     pub fn action_delivery_mode(&self) -> Option<&str> {
         self.structured
             .get("delivery")
@@ -97,6 +139,9 @@ impl ToolResponse {
 
     /// `get_window_state` degraded flag: an AX walk that ran but returned zero
     /// actionable elements (non-AX surface / tree not ready). `false` when absent.
+    ///
+    /// `get_window_state` の縮退フラグ。AX ツリーを走査したものの、操作可能な要素が一つも
+    /// 得られなかった状態（AX 非対応の画面または未準備のツリー）を示す。省略時は `false`。
     pub fn degraded(&self) -> bool {
         self.structured
             .get("degraded")
@@ -106,6 +151,9 @@ impl ToolResponse {
 
     /// Snapshot handle paired with numeric element indices. Element-targeted
     /// calls in the 0.17 contract must send this value with `element_index`.
+    ///
+    /// 数値で指定する要素インデックスと対になるスナップショットのハンドル。0.17 の
+    /// 契約では、要素を対象にする呼び出しはこの値を `element_index` とともに送信する。
     pub fn snapshot_id(&self) -> &str {
         self.structured
             .get("snapshot_id")

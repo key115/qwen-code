@@ -272,6 +272,10 @@ function recordSpecialMode(
  * — `git show`, the heaviness metrics, the filename an agent is told it is
  * reviewing — then refers to a file that does not exist.
  */
+// 差分のパストークンの引用を外す。
+// 8進エスケープを個々のバイトに戻してから全体を UTF-8 としてデコードする。
+// 346、226、207 の各8進バイトが並ぶ例は、3文字でなく「文」1文字である。
+// バックスラッシュだけを取ると名前に 346226207 が残り、git show、変更量の指標、担当に伝えるファイル名のいずれも存在しないファイルを指す。
 export function unquote(raw: string): string {
   // No trim: git keeps edge whitespace as part of the path (a path ending in a
   // space is emitted unquoted, with a TAB after it to delimit). Trimming here

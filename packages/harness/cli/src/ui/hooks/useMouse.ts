@@ -21,6 +21,9 @@ export type { MouseEvent };
  * @param options - Options to control the hook's behavior.
  * @param options.isActive - Whether the hook should be actively listening for input.
  */
+// 標準入力からのマウスイベントを監視するフック。
+// onMouseEvent は各イベントで呼ぶコールバック。
+// options で動作を指定し、options.isActive で入力を監視するかどうかを決める。
 export function useMouse(
   onMouseEvent: MouseHandler,
   { isActive }: { isActive: boolean },

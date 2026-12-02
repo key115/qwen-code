@@ -76,6 +76,8 @@ class ManagedInputAttachmentTest {
                 List.of(new InputBlock("input_text", "hello")));
         // CLOSED keeps deletedAt null, so only the ACTIVE conjunct can refuse;
         // a DELETED row would pass for the wrong reason (visible is false).
+        // CLOSED なら deletedAt は null のままで、拒否できるのは ACTIVE の条件だけである。DELETED
+        // 行を使うと visible が false という別の理由で検査が通ってしまう。
         jdbc.update("UPDATE ma_session SET status = 'CLOSED' WHERE tenant_id = ? AND session_id = ?",
                 "tenant", admission.sessionId());
         var summary = service.getWebShellSession("tenant", null, admission.sessionId());

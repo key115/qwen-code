@@ -33,6 +33,7 @@ class ManagedClientFilesRetirementTest {
         }
         jdbc.update("UPDATE ma_session SET retired_at = 1 WHERE tenant_id = ? AND session_id = ?", "tenant", "retiring");
         // Drain the bounded retirement batches until nothing is left to delete.
+        // 削除するものがなくなるまで、上限付きの廃止バッチを処理する。
         boolean deleted = true;
         for (int round = 0; round < 100 && deleted; round++) {
             deleted = Boolean.TRUE.equals(tx.execute(status ->
@@ -45,6 +46,7 @@ class ManagedClientFilesRetirementTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_client_files_binding WHERE tenant_id = ? AND session_id = ?",
                 Long.class, "tenant", "retiring")).isZero();
         // A session that is not retired keeps its relay rows.
+        // 廃止していないセッションのリレー行は維持する。
         String protectedScope = ManagedSessionStore.sessionScopeKey("tenant", "protected");
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_client_files_request WHERE tenant_id = ? AND session_id = ?",
                 Long.class, "tenant", "protected")).isEqualTo(1);

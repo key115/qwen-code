@@ -3,6 +3,12 @@
 //! A public session is not browser identity. Reconnect callers therefore
 //! single-flight on the approved process fingerprint and endpoint while
 //! unrelated browsers remain independent.
+//!
+//! ブラウザー単位で再接続処理の担当を決める。
+//!
+//! 公開セッションはブラウザーの識別子ではない。再接続の呼び出しが
+//! 重なった場合、承認済みのプロセスの識別情報とエンドポイントが同じもの
+//! は1回の再接続にまとめ、関係のないブラウザーでは独立に処理を進める。
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};

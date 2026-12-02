@@ -10,6 +10,9 @@ import type { ProviderConfig, ModelSpec } from '../types.js';
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------
+//
+// 日本語
+// 定数の定義
 
 export const TOKEN_PLAN_ENV_KEY = 'BAILIAN_TOKEN_PLAN_API_KEY';
 export const TOKEN_PLAN_CHINA_BASE_URL =
@@ -279,6 +282,9 @@ const TOKEN_PLAN_MODELS: ModelSpec[] = [
 // ---------------------------------------------------------------------------
 // Provider config
 // ---------------------------------------------------------------------------
+//
+// 日本語
+// プロバイダー設定
 
 export const tokenPlanProvider: ProviderConfig = {
   id: 'token-plan',
@@ -320,6 +326,11 @@ export const tokenPlanProvider: ProviderConfig = {
   // Same server-side search tools as the Standard endpoints, billed against
   // the plan's quota (probe 2026-09-08: `web_search` + `web_extractor` both
   // execute and are reported under `usage.x_tools`).
+  //
+  // 日本語
+  // Standard エンドポイントと同じサーバー側の検索ツールで、プランの利用枠から消費されます。
+  // 2026年9月8日の確認では `web_search` と `web_extractor` の両方が
+  // 実行され、`usage.x_tools` に計上されました。
   webSearch: { backend: 'dashscope' },
   uiGroup: 'alibaba',
   uiLabels: { flowTitle: 'Alibaba ModelStudio', baseUrlStepTitle: 'Region' },

@@ -53,6 +53,8 @@ interface ToolActionsProviderProps {
    * PermissionRequestItem. When provided, the confirm() flow uses direct
    * item.onAllow/onReject callbacks.
    */
+  // callId または correlationId から PermissionRequestItem を引く省略可能な関数。
+  // 指定時は confirm() の処理から各項目の onAllow または onReject コールバックを直接呼ぶ。
   permissionQueueLookup?: (id: string) => QueuedPermissionPrompt | undefined;
 }
 
@@ -81,6 +83,7 @@ export const ToolActionsProvider: React.FC<ToolActionsProviderProps> = (
       }
 
       // Settle the prompt the module raised for this call.
+      // この呼び出しについてモジュールが表示したプロンプトへの応答を確定する。
       if (permissionQueueLookup) {
         const lookupId = tool.correlationId ?? callId;
         const prompt = permissionQueueLookup(lookupId);

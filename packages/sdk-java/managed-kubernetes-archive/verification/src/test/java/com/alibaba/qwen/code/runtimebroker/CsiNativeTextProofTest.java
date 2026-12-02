@@ -138,6 +138,8 @@ class CsiNativeTextProofTest {
         ObjectNode metadata = request(6).deepCopy();
         metadata.put("contentDigest", CsiNativeActivationProof.sha256(CsiNativeActivationProof.utf8(digest.toString())));
         // Derived atomic framing, retaining the original route, usage and assistant body bytes.
+        // 元の経路、使用量、アシスタントメッセージの本体のバイト列を
+        // 保持したまま、不可分な処理単位の枠組みを導出する。
         var after = CsiNativeActivationProof.advance(new CsiNativeActivationProof.Transaction(List.of(terminal, message),
                 transaction(7).lastRecordUuid()), metadata, original, writer, genesis, activation,
                 metadata.path("expectedJournalRevision").longValue(), metadata.path("expectedCommittedSequence").longValue(),
@@ -462,6 +464,8 @@ class CsiNativeTextProofTest {
         }
         String changedId = ref.path("resourceId").textValue();
         // Original transaction framing is parsed before rebinding the derived semantic body/ref.
+        // 元のトランザクションの枠組みを解析してから、
+        // そこから導出した意味上の本体と参照を結び直す。
         return () -> CsiNativeActivationProof.advance(tx, metadata, original, writer, genesis, activation, metadata.path("expectedJournalRevision").longValue(),
                 metadata.path("expectedCommittedSequence").longValue(), prefix(index),
                 candidate -> changedId.equals(candidate.path("resourceId").textValue()) ? bytes : reader.apply(candidate));

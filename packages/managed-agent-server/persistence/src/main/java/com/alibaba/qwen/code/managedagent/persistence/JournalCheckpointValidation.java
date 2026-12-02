@@ -18,7 +18,10 @@ import java.util.List;
 import java.util.Set;
 import java.util.function.Function;
 
-/** Checkpoint-history closure validation, extracted from JournalCommit (class-size ratchet). */
+/** Checkpoint-history closure validation, extracted from JournalCommit (class-size ratchet).
+ * チェックポイント履歴からの参照がすべて満たされるかを検証する。クラスサイズ制限に合わせ
+ * JournalCommit から切り出した。
+ */
 final class JournalCheckpointValidation {
     private final JdbcTemplate jdbc;
 
@@ -123,6 +126,8 @@ final class JournalCheckpointValidation {
     Long priorCheckpointResourceRevision(String tenant, String workspace, String session,
             String resourceId, long maximum) {
         // Repeated checkpoint references otherwise favor a Session-wide owner-index scan in H2.
+        // 同じチェックポイントへの繰り返しの参照は、そのままだと H2 が Session 全体を対象とする所有者
+        // 索引の走査を選びやすい。
         List<Long> origins = jdbc.query("SELECT x.owner_revision FROM ma_resource_ref x USE INDEX (idx_ma_ref_resource) JOIN ma_session_journal_tx t"
                         + " ON t.tenant_id = x.tenant_id AND t.workspace_id = x.workspace_id AND t.session_id = x.session_id"
                         + " AND t.journal_revision = x.owner_revision WHERE x.tenant_id = ?"

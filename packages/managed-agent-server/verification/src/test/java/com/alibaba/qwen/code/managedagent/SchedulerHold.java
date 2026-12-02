@@ -12,7 +12,7 @@ import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-/** Parks a task on a single-thread scheduler until the caller lets it go. */
+/** Parks a task on a single-thread scheduler until the caller lets it go. （呼び出し元が解放するまで、単一スレッドのスケジューラーでタスクを保留する。） */
 final class SchedulerHold {
     private SchedulerHold() {
     }
@@ -21,6 +21,9 @@ final class SchedulerHold {
      * Returns the latch that lets the parked task go, once that task has
      * taken the scheduler's only thread. Fails if it has not taken it
      * within {@code takeWithin}.
+     *
+     * 保留対象がスケジューラーの唯一のスレッドを取得したら、そのタスクを解放するラッチを返す。
+     * takeWithin 以内に取得できなければ失敗する。
      */
     static CountDownLatch hold(Executor scheduler, Duration takeWithin) throws InterruptedException {
         CountDownLatch held = new CountDownLatch(1);
@@ -40,6 +43,8 @@ final class SchedulerHold {
             // A hold that never took is still queued: released here, it
             // returns as soon as it runs instead of parking the scheduler's
             // only thread with no caller left to let it go.
+            // 保持を開始できなかったタスクもまだキューにある。ここで解放しておけば、後で実行されてもすぐに
+            // 戻り、解放する呼び出し元がいないまま唯一のスレッドを占有してしまうことを防げる。
             if (!taken) {
                 release.countDown();
             }

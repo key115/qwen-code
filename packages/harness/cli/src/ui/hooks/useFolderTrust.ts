@@ -39,6 +39,8 @@ export const useFolderTrust = (
   const folderTrust = settings.merged.security.folderTrust.enabled ?? true;
   // Trust gates project resources, which remain rooted in the original project
   // when the session runs inside a worktree.
+  // 信頼設定に応じてプロジェクトのリソースの利用を制御する。
+  // セッションが作業ツリー内で動作していても、それらのリソースは元のプロジェクトを基準とする。
   const projectRoot = config.storage.getProjectRoot();
 
   useEffect(() => {
@@ -58,6 +60,8 @@ export const useFolderTrust = (
         .catch(() => {
           // Silently ignore discovery errors as they are handled within the service
           // and reported via results.discoveryErrors if successful.
+          // 検出中のエラーはここでは何もせずに無視する。
+          // サービス内で処理し、成功時の results.discoveryErrors で報告するため。
         });
     }
 
@@ -135,6 +139,8 @@ export const useFolderTrust = (
       // Reactively update trust state on Config and Settings without restart.
       // Config.isTrustedFolder() will now return the updated value, which
       // downstream callers (approval mode, skills, MCP, etc.) will pick up.
+      // 再起動せずに Config と Settings の信頼状態を更新する。
+      // Config.isTrustedFolder() は更新後の値を返し、承認モード、スキル、MCP などの呼び出し側はその値を参照する。
       settings.setTrusted(currentIsTrusted);
       config.setTrustedFolder(currentIsTrusted);
 

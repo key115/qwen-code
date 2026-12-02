@@ -69,6 +69,7 @@ describe('managed-email command workspace resolution', () => {
   it('threads --cwd through channel config resolution, matching the Legacy daemon', async () => {
     // Keep the resolved config cwd distinct from the raw --cwd so a swap of the
     // two in the adapter factory is observable (R1-5).
+    // 解決済み設定の cwd と --cwd の生の値を分け、アダプター生成時に両者を取り違えるとテストで分かるようにする（R1-5）。
     vi.mocked(parseConfiguredChannels).mockResolvedValueOnce([
       {
         name: 'mail',

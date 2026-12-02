@@ -1,6 +1,9 @@
 //! Run explicitly on Linux with Xvfb installed:
 //! cargo test -p platform-linux --test x11_focus -- --ignored --nocapture --test-threads=1
 //! Each case starts its own Xvfb and never connects to the caller's display.
+//!
+//! Xvfb をインストールした Linux で上記のコマンドを明示的に実行する。
+//! 各ケースが専用の Xvfb を起動し、呼び出し元のディスプレイには接続しない。
 
 #![cfg(target_os = "linux")]
 
@@ -186,6 +189,8 @@ fn observe(scenario: &'static str) -> Observation {
     let wm_requests = requests.clone();
     // A minimal EWMH responder makes activation acceptance deterministic.
     // X focus and input delivery still use the real Xvfb/Xlib/XTest stack.
+    // 最小限の EWMH 応答処理を置き、ウィンドウのアクティブ化要求を受理するかどうかを
+    // 確定的に制御する。X のフォーカスと入力の配送には実際の Xvfb・Xlib・XTest を使う。
     let wm = std::thread::spawn(move || unsafe {
         let wm_display = xlib::XOpenDisplay(ptr::null());
         assert!(!wm_display.is_null());
@@ -360,6 +365,8 @@ fn x11_foreground_preserves_child_focus_and_bounds_activation_recovery() {
                 .unwrap()
                 .contains("no input was sent"));
             // Allow scheduler variance while detecting an accidentally unbounded retry.
+            // スケジューラーによる実行時間のばらつきを許容しつつ、
+            // 意図せず上限なしで再試行を続ける場合を検出する。
             assert!(observation.elapsed_ms < 1500);
         } else {
             let expected = if scenario == "child" { 2 } else { 1 };

@@ -65,6 +65,7 @@ const COMMANDS = [
 
 describe('nextStep', () => {
   // Every code of every helper: its step, then the helpers that differ.
+  // すべてのヘルパーの全コードについて、まず共通の次の手順を確認し、その後に異なるヘルパーを調べる。
   const ROUND = ['snapshot', 'ci-log', 'push', 'sync', 'reply', 'rerun'];
   const SPEC: Record<
     RefusalCode,
@@ -121,34 +122,42 @@ describe('nextStep', () => {
 
   it.each<[string, RefusalCode, RefusalNext]>([
     // Another helper holds the lock: it did nothing, so the call is run again.
+    // 他のヘルパーがロックを持つ場合、こちらは何もしていないため同じ呼び出しをやり直す。
     ['sync', 'busy', 'retry'],
     ['prepare', 'busy', 'retry'],
     ['fix-end', 'busy', 'retry'],
     ['snapshot', 'partial', 'retry'],
     // A merged or closed PR stops a watch; a start has none to stop.
+    // マージ済みかクローズ済みの PR なら監視を終了する。
+    // 開始処理では終了対象の監視がまだない。
     ['sync', 'pr_closed', 'stop'],
     ['reply', 'pr_closed', 'stop'],
     ['rerun', 'pr_closed', 'stop'],
     ['prepare', 'pr_closed', 'report'],
     // A round's helper refused for its task ends that task.
+    // 周期処理のヘルパーがそのタスクに関して拒否した場合は、そのタスクを終える。
     ['sync', 'not_prepared', 'end_task'],
     ['snapshot', 'watch_stopped', 'end_task'],
     ['push', 'task_replaced', 'end_task'],
     ['ci-log', 'watched_elsewhere', 'end_task'],
     // Outside a round, the same refusals are reported.
+    // 周期処理の外では同じ拒否を報告する。
     ['schedule', 'watched_elsewhere', 'report'],
     ['cleanup', 'watched_elsewhere', 'report'],
     ['status', 'not_prepared', 'report'],
     ['fix-end', 'task_replaced', 'report'],
     // A start asks whether to take the watch over.
+    // 開始時には監視を引き継ぐか尋ねる。
     ['prepare', 'watched_elsewhere', 'take_over'],
     // Work an earlier round left: sync discards it, push answers for it.
+    // 前の周期が残した作業は、sync が破棄し、push がその結果に応じて応答する。
     ['sync', 'worktree_dirty', 'discard'],
     ['push', 'worktree_dirty', 'needs_human'],
     ['snapshot', 'worktree_dirty', 'report'],
     ['sync', 'fix_in_flight', 'report'],
     ['cleanup', 'fix_in_flight', 'report'],
     // A fix in flight is no failure of the push's or the re-run's items.
+    // 実行中の修正は push や再実行の対象項目の失敗を意味しない。
     ['push', 'fix_in_flight', 'report'],
     ['rerun', 'fix_in_flight', 'report'],
     ['ci-log', 'no_failed_job', 'rerun'],
@@ -158,6 +167,7 @@ describe('nextStep', () => {
     ['reply', 'plan_invalid', 'fix_plan'],
     // Anything else stops a push or a re-run for its items, and is
     // reported elsewhere.
+    // それ以外なら対象項目の push や再実行を止め、その他の場所では報告する。
     ['push', 'failed', 'needs_human'],
     ['rerun', 'failed', 'needs_human'],
     ['reply', 'failed', 'retry'],
@@ -171,6 +181,8 @@ describe('refusalOf', () => {
   it('keeps the longest line well inside the 16 KiB of stderr the tool keeps', () => {
     // packages/core/src/tools/autofix-pr.ts: STDERR_CAP_CHARS = 16 * 1024,
     // the tail of a helper's stderr the tool reads the coded line from.
+    // packages/core/src/tools/autofix-pr.ts の STDERR_CAP_CHARS は 16 * 1024。
+    // ツールはヘルパーの標準エラーの末尾からコード付きの行を読む。
     const STDERR_CAP_CHARS = 16 * 1024;
     for (const worst of ['"', '\\', 'x', '\n', '\u2603']) {
       const line = JSON.stringify(
@@ -202,6 +214,8 @@ describe('refusalOf', () => {
   it('drops terminal controls, and fits the message as JSON, not as text', () => {
     // A pre-push hook's output: colours and `\r` progress, six characters
     // each in JSON, and quotes, two.
+    // pre-push フックの出力を想定する。
+    // 色指定や復帰で進捗を示す文字は JSON では各6文字、引用符は2文字になる。
     const noisy = `git push to feat failed:\n${'\u001b[31m"x"\r'.repeat(3000)}remote: denied`;
     const { message } = refusalOf('push', new Error(noisy));
     expect(
@@ -213,6 +227,8 @@ describe('refusalOf', () => {
     expect(message.startsWith('git push to feat failed:\n')).toBe(true);
     expect(message.endsWith('remote: denied')).toBe(true);
     // Short as text, twice as long as JSON: still cut.
+    // 元の文字列は短くても JSON では倍の長さになる。
+    // これも切り詰める。
     const quoted = refusalOf('push', new Error('"'.repeat(7000))).message;
     expect(quoted.length).toBeLessThan(7000);
     expect(JSON.stringify(quoted).length).toBeLessThanOrEqual(
@@ -322,6 +338,8 @@ describe('the refusals of the watch checks', () => {
     }) as AutofixPrState;
   /** The code `fn` refused with: anything else it throws is the test's
    * failure, not a refusal. */
+  // fn が拒否したときのコード。
+  // ほかの例外は拒否として扱わず、テストの失敗にする。
   const codeOf = (fn: () => unknown) => {
     try {
       fn();
@@ -364,6 +382,8 @@ describe('the refusals of the watch checks', () => {
     vi.stubEnv('QWEN_CODE_SESSION_ID', 'session-b');
     // Stopped by session A, asked about by B: stopped, not someone else's
     // to take over.
+    // セッション A が監視を止め、その後 B が状態を尋ねた場合、監視は停止済み。
+    // 他のセッションから引き継ぐ対象ではない。
     expect(
       codeOf(() =>
         assertWatching(
@@ -373,6 +393,7 @@ describe('the refusals of the watch checks', () => {
       ),
     ).toBe('watch_stopped');
     // Another session's watch, with its very task: still that session's.
+    // 他のセッションの監視タスクそのものを指定しても、その監視の所有者は元のセッションのまま。
     expect(codeOf(() => assertWatching(state(), 'aaaaaaaaaaaa'))).toBe(
       'watched_elsewhere',
     );
@@ -430,6 +451,10 @@ describe('the autofix-pr command', () => {
   // Windows, where `execFile` runs no script named `gh`, a row that asked
   // would reach the host's.
   // The two that refuse nothing in an empty clone get what makes them.
+  // 監視がないクローンで全ヘルパーをコマンドから実行し、どれも gh へ問い合わせる前にコード付きの行で拒否することを確かめる。
+  // PATH 先頭の gh は呼び出しを記録して失敗するが、記録は0件であるべき。
+  // Windows では execFile が gh という名前のスクリプトを実行しないため、問い合わせるとホストの gh に届く。
+  // 空のクローンでは拒否しない2件には、拒否される条件を用意する。
   const fixInFlight = (root: string) => {
     const paths = autofixPrPaths(root, 7);
     mkdirSync(dirname(paths.fixPath), { recursive: true });
@@ -445,6 +470,7 @@ describe('the autofix-pr command', () => {
     );
   };
   // The clone's own `.qwen/tmp` a file: nothing there can be listed.
+  // クローン内の .qwen/tmp がファイルなので、その配下を列挙できない。
   const unreadableState = (root: string) => {
     mkdirSync(join(root, '.qwen'), { recursive: true });
     writeFileSync(join(root, '.qwen', 'tmp'), '');

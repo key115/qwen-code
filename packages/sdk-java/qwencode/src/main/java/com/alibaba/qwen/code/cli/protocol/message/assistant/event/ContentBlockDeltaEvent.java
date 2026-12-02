@@ -14,6 +14,9 @@ import com.alibaba.qwen.code.cli.protocol.data.AssistantContent.ToolUseAssistant
 /**
  * Represents a content block delta event during streaming.
  *
+ *
+ * 日本語
+ * ストリーミング中のコンテンツブロックの差分イベントを表す。
  * @author skyfire
  * @version $Id: 0.0.1
  */
@@ -21,17 +24,28 @@ import com.alibaba.qwen.code.cli.protocol.data.AssistantContent.ToolUseAssistant
 public class ContentBlockDeltaEvent extends StreamEvent {
     /**
      * The index of the content block.
+     *
+     * 日本語
+     * コンテンツブロックのインデックス。
      */
     private int index;
     /**
      * The content block delta.
+     *
+     * 日本語
+     * コンテンツブロックの差分。
      */
     private ContentBlockDelta<?> delta;
 
     /**
      * Gets the index of the content block.
      *
+     *
+     * 日本語
+     * コンテンツブロックのインデックスを取得する。
      * @return The index of the content block
+     *
+     * コンテンツブロックのインデックス
      */
     public int getIndex() {
         return index;
@@ -40,7 +54,12 @@ public class ContentBlockDeltaEvent extends StreamEvent {
     /**
      * Sets the index of the content block.
      *
+     *
+     * 日本語
+     * コンテンツブロックのインデックスを設定する。
      * @param index The index of the content block
+     *
+     * コンテンツブロックのインデックス
      */
     public void setIndex(int index) {
         this.index = index;
@@ -49,7 +68,12 @@ public class ContentBlockDeltaEvent extends StreamEvent {
     /**
      * Gets the content block delta.
      *
+     *
+     * 日本語
+     * コンテンツブロックの差分を取得する。
      * @return The content block delta
+     *
+     * コンテンツブロックの差分
      */
     public ContentBlockDelta<?> getDelta() {
         return delta;
@@ -58,7 +82,12 @@ public class ContentBlockDeltaEvent extends StreamEvent {
     /**
      * Sets the content block delta.
      *
+     *
+     * 日本語
+     * コンテンツブロックの差分を設定する。
      * @param delta The content block delta
+     *
+     * コンテンツブロックの差分
      */
     public void setDelta(ContentBlockDelta<?> delta) {
         this.delta = delta;
@@ -67,17 +96,28 @@ public class ContentBlockDeltaEvent extends StreamEvent {
     /**
      * Abstract base class for content block deltas.
      *
+     *
+     * 日本語
+     * コンテンツブロックの差分を表す抽象基底クラス。
      * @param <C> The type of content
+     *
+     * コンテンツの型
      */
     @JSONType(typeKey = "type", typeName = "ContentBlockDelta",
             seeAlso = {ContentBlockDeltaText.class, ContentBlockDeltaThinking.class, ContentBlockDeltaInputJson.class})
     public abstract static class ContentBlockDelta<C> implements AssistantContent<C> {
         /**
          * The type of the content block delta.
+         *
+         * 日本語
+         * コンテンツブロックの差分の種類。
          */
         protected String type;
         /**
          * The message ID.
+         *
+         * 日本語
+         * メッセージ ID。
          */
         protected String messageId;
 
@@ -89,7 +129,12 @@ public class ContentBlockDeltaEvent extends StreamEvent {
         /**
          * Sets the type of the content block delta.
          *
+         *
+         * 日本語
+         * コンテンツブロックの差分の種類を設定する。
          * @param type The type of the content block delta
+         *
+         * コンテンツブロックの差分の種類
          */
         public void setType(String type) {
             this.type = type;
@@ -103,7 +148,12 @@ public class ContentBlockDeltaEvent extends StreamEvent {
         /**
          * Sets the message ID.
          *
+         *
+         * 日本語
+         * メッセージ IDを設定する。
          * @param messageId The message ID
+         *
+         * メッセージ ID
          */
         public void setMessageId(String messageId) {
             this.messageId = messageId;
@@ -116,18 +166,29 @@ public class ContentBlockDeltaEvent extends StreamEvent {
 
     /**
      * Represents a text delta.
+     *
+     * 日本語
+     * テキストの差分を表す。
      */
     @JSONType(typeKey = "type", typeName = "text_delta")
     public static class ContentBlockDeltaText extends ContentBlockDelta<String> implements TextAssistantContent {
         /**
          * The text content.
+         *
+         * 日本語
+         * テキストの内容。
          */
         private String text;
 
         /**
          * Gets the text content.
          *
+         *
+         * 日本語
+         * テキストの内容を取得する。
          * @return The text content
+         *
+         * テキストの内容
          */
         public String getText() {
             return text;
@@ -136,7 +197,12 @@ public class ContentBlockDeltaEvent extends StreamEvent {
         /**
          * Sets the text content.
          *
+         *
+         * 日本語
+         * テキストの内容を設定する。
          * @param text The text content
+         *
+         * テキストの内容
          */
         public void setText(String text) {
             this.text = text;
@@ -150,18 +216,29 @@ public class ContentBlockDeltaEvent extends StreamEvent {
 
     /**
      * Represents a thinking delta.
+     *
+     * 日本語
+     * 思考内容の差分を表す。
      */
     @JSONType(typeKey = "type", typeName = "thinking_delta")
     public static class ContentBlockDeltaThinking extends ContentBlockDelta<String> implements ThinkingAssistantContent {
         /**
          * The thinking content.
+         *
+         * 日本語
+         * 思考内容。
          */
         private String thinking;
 
         /**
          * Gets the thinking content.
          *
+         *
+         * 日本語
+         * 思考内容を取得する。
          * @return The thinking content
+         *
+         * 思考内容
          */
         public String getThinking() {
             return thinking;
@@ -170,7 +247,12 @@ public class ContentBlockDeltaEvent extends StreamEvent {
         /**
          * Sets the thinking content.
          *
+         *
+         * 日本語
+         * 思考内容を設定する。
          * @param thinking The thinking content
+         *
+         * 思考内容
          */
         public void setThinking(String thinking) {
             this.thinking = thinking;
@@ -184,11 +266,17 @@ public class ContentBlockDeltaEvent extends StreamEvent {
 
     /**
      * Represents an input JSON delta.
+     *
+     * 日本語
+     * ツールへの入力 JSON の差分を表す。
      */
     @JSONType(typeKey = "type", typeName = "input_json_delta")
     public static class ContentBlockDeltaInputJson extends ContentBlockDelta<Map<String, Object>> implements ToolUseAssistantContent {
         /**
          * The partial JSON content.
+         *
+         * 日本語
+         * 受信済みの JSON 断片。
          */
         @JSONField(name = "partial_json")
         private String partialJson;
@@ -196,7 +284,12 @@ public class ContentBlockDeltaEvent extends StreamEvent {
         /**
          * Gets the partial JSON content.
          *
+         *
+         * 日本語
+         * 受信済みの JSON 断片を取得する。
          * @return The partial JSON content
+         *
+         * 受信済みの JSON 断片
          */
         public String getPartialJson() {
             return partialJson;
@@ -205,7 +298,12 @@ public class ContentBlockDeltaEvent extends StreamEvent {
         /**
          * Sets the partial JSON content.
          *
+         *
+         * 日本語
+         * 受信済みの JSON 断片を設定する。
          * @param partialJson The partial JSON content
+         *
+         * 受信済みの JSON 断片
          */
         public void setPartialJson(String partialJson) {
             this.partialJson = partialJson;

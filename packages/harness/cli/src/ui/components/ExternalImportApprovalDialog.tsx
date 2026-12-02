@@ -35,6 +35,8 @@ interface ExternalImportApprovalDialogProps {
  * Dialog for approving/rejecting external @import references in AGENTS.md files.
  * Shows all blocked imports and provides approve/always-approve/reject options.
  */
+// AGENTS.md から外部を参照する @import の許可を確認する画面。
+// 保留した参照をすべて示し、今回のみ許可、常に許可、拒否から選べるようにする。
 export const ExternalImportApprovalDialog: React.FC<
   ExternalImportApprovalDialogProps
 > = ({ pendingImports, onComplete }) => {

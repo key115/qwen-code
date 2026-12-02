@@ -22,6 +22,13 @@ import { appendAppPluginSlashCommands } from '../app-plugins/commands.js';
  * all commands are uniquely addressable via source-specific prefixes while
  * allowing built-in commands to retain their primary names.
  */
+// CLI の全スラッシュコマンドの探索と読み込みを取りまとめる。
+// 組み込みコードやローカルファイルなど、
+// 読み込み元ごとに `ICommandLoader` を
+// 用意し、その配列でサービスを初期化する。
+// 名前の衝突は専用の解決処理に委ねる。
+// 組み込みコマンドは主名を維持しつつ、読み込み元別の接頭辞で
+// 全コマンドを一意に指定できるようにする。
 export class CommandService {
   private static readonly sources = new WeakMap<readonly SlashCommand[], CommandService>();
 
@@ -41,6 +48,9 @@ export class CommandService {
    * @param commands Original declarations, before plugin overrides or conflict renaming.
    * @param conflicts A readonly array of conflicts that occurred during loading.
    */
+  // 非同期ファクトリーからの生成を必須にするための非公開コンストラクター。
+  // 引数：commands：プラグインによる上書きや、衝突による改名前の元の宣言。
+  // 引数：conflicts：読み込み時に発生した衝突を格納する読み取り専用の配列。
   private constructor(
     private readonly commands: readonly SlashCommand[],
     private readonly conflicts: readonly CommandConflict[],
@@ -58,6 +68,12 @@ export class CommandService {
    * @param signal An AbortSignal to allow cancellation.
    * @returns A promise that resolves to a fully initialized CommandService.
    */
+  // CommandService の新しいインスタンスを非同期で作成し、初期化する。
+  // このファクトリーメソッドが読み込みを取りまとめ、衝突の解決は
+  // SlashCommandResolver に委ねる。
+  // 引数：loaders：コマンドを取得するローダーの配列。
+  // 引数：signal：中止を許可する AbortSignal。
+  // 戻り値：初期化済みの CommandService に解決する Promise。
   static async create(
     loaders: ICommandLoader[],
     signal: AbortSignal,
@@ -99,6 +115,7 @@ export class CommandService {
   }
 
   /** A fallback catalog cannot validate dynamic commands against all command sources. */
+  // 代替カタログだけでは、すべてのコマンドの読み込み元を対象に動的コマンドを検証できない。
   static resolveFallbackCommands(
     loadedCommands: SlashCommand[],
     signal: AbortSignal,
@@ -146,6 +163,7 @@ export class CommandService {
   }
 
   /** Fallback declarations fill gaps and never displace a registered command. */
+  // 代替の宣言は不足分だけを補い、登録済みのコマンドを置き換えない。
   private static registerMissingCommands(
     candidates: SlashCommand[],
     registered: readonly SlashCommand[],
@@ -167,6 +185,7 @@ export class CommandService {
   }
 
   /** Plugin dynamic commands are rejected on conflict, never renamed. */
+  // 動的なプラグインコマンドの名前が衝突した場合は、改名せず拒否する。
   private static resolvePluginDynamicCommands(
     commands: SlashCommand[],
     regularCommands: SlashCommand[],
@@ -193,6 +212,7 @@ export class CommandService {
       return true;
     });
     // Record transitions, not every read of an unchanged rejected declaration.
+    // 拒否済みの同じ宣言を読むたびではなく、状態が変わったときに記録する。
     previouslyRejected.clear();
     for (const key of rejected) previouslyRejected.add(key);
     return accepted;
@@ -201,6 +221,7 @@ export class CommandService {
   /**
    * Invokes all loaders in parallel and flattens the results.
    */
+  // すべてのローダーを並行して呼び出し、結果を 1 つの配列にまとめる。
   private static async loadAllCommands(
     loaders: ICommandLoader[],
     signal: AbortSignal,
@@ -223,6 +244,7 @@ export class CommandService {
   /**
    * Reports command conflicts to the UI feedback handler.
    */
+  // コマンド名の衝突を UI の通知ハンドラーに報告する。
   private static emitConflictEvents(conflicts: readonly CommandConflict[]): void {
     coreEvents.emitSlashCommandConflicts(
       conflicts.flatMap((c) =>
@@ -248,6 +270,10 @@ export class CommandService {
    *
    * @returns A readonly, unified array of available `SlashCommand` objects.
    */
+  // アプリのプラグインが現在提供する項目を読み、読み込み済みのホストコマンドと合わせる。
+  // プラグインの getter はメモリー内の状態を読むだけで、ホストのローダーをここで再実行することはない。
+  // ホストのカタログを基に再構築すると、削除された宣言と上書きも取り除かれる。
+  // 戻り値：利用可能な `SlashCommand` をまとめた、読み取り専用の配列。
   getCommands(): readonly SlashCommand[] {
     const commands = CommandService.resolveCommands(
       appendAppPluginSlashCommands(this.commands, this.contributions),
@@ -262,6 +288,8 @@ export class CommandService {
    *
    * @returns A readonly array of command conflicts.
    */
+  // コマンドの読み込み時に発生した衝突の一覧を取得する。
+  // 戻り値：コマンド名の衝突を格納する読み取り専用の配列。
   getConflicts(): readonly CommandConflict[] {
     return this.conflicts;
   }

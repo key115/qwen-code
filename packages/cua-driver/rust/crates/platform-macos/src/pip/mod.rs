@@ -1,4 +1,7 @@
 //! Local, read-only previews of successfully observed, authorized windows.
+//!
+//! 許可されたウィンドウを正常に観測できた場合に、
+//! その読み取り専用プレビューをローカルに表示する。
 
 mod native;
 mod state;
@@ -73,6 +76,7 @@ struct SampleJob {
     session: String,
     generation: u64,
     // Drop the target snapshots before acknowledging this capture's cleanup.
+    // このキャプチャの後片付け完了を通知する前に、対象のスナップショットを破棄する。
     _lease: Arc<SampleLease>,
 }
 
@@ -191,6 +195,7 @@ impl Controller {
             };
             if jobs.is_empty() {
                 // Take locks in observe's order so a new observation cannot miss startup.
+                // 新しい観測が起動を見落とさないよう、observe と同じ順番でロックを取得する。
                 let sessions = self.sessions.lock().unwrap();
                 let mut sampling = self.sampling.lock().unwrap();
                 if sessions.entries.is_empty() {

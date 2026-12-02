@@ -13,7 +13,9 @@ import java.util.Map;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/** Shares the real original-publication fixture without widening the maintenance API. */
+/** Shares the real original-publication fixture without widening the maintenance API.
+ * 保守 API を広げずに、本物の元の公開用フィクスチャを共有する。
+ */
 public final class WorkspaceRecoveryReaderAssertions {
     private static final com.fasterxml.jackson.databind.ObjectMapper JSON = new com.fasterxml.jackson.databind.ObjectMapper();
 

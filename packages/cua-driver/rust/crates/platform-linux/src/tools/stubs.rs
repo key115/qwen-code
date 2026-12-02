@@ -1,5 +1,8 @@
 //! Non-Linux stubs — return a helpful "not implemented" message.
 //! Schemas match the macOS platform-macos implementations (cross-platform interface).
+//!
+//! Linux 以外の環境では、未実装であることを伝えるスタブを返す。プラットフォーム共通の
+//! インターフェースとして、スキーマを macOS の platform-macos 実装と揃える。
 
 use async_trait::async_trait;
 use cua_driver_core::{
@@ -279,6 +282,7 @@ stub_tool!(
 );
 
 // move_cursor and set_agent_cursor_enabled route through the overlay channel.
+// move_cursor と set_agent_cursor_enabled はオーバーレイのチャネルを経由する。
 
 mod move_cursor_m {
     use super::*;
@@ -355,6 +359,9 @@ pub fn build_registry() -> cua_driver_core::tool::ToolRegistry {
     // health_report is cross-platform — the Linux provider here lets
     // non-Linux hosts running the stubbed registry still advertise
     // the documented schema_version="1" contract.
+    // health_report は複数のプラットフォームで共通。
+    // ここの Linux プロバイダーにより、Linux 以外でスタブのレジストリを
+    // 使うホストも、文書化された schema_version="1" の契約を公開できる。
     r.register(Box::new(
         cua_driver_core::health_report::HealthReportTool::new(std::sync::Arc::new(
             crate::health_report::LinuxHealthProvider,
@@ -366,6 +373,8 @@ pub fn build_registry() -> cua_driver_core::tool::ToolRegistry {
     r.register(Box::new(ZoomTool));
     // `type_text_chars` remains accepted as an invoke-time alias, but is not
     // advertised as a separate tool on any platform.
+    // `type_text_chars` は呼び出し時の別名として引き続き受け付ける。
+    // 独立したツールとしては、どのプラットフォームでも一覧に載せない。
     let _: &TypeTextCharsTool = &TypeTextCharsTool;
     r.register_recording_tools();
     r.register_session_tools();

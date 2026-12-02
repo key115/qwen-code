@@ -19,6 +19,8 @@ use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 /// `pidfd_open(2)` — a handle to `pid` usable with `pidfd_getfd`.
 fn pidfd_open(pid: u32) -> Option<OwnedFd> {
     // SAFETY: thin syscall wrapper; returns a fresh fd or -1 on error.
+    // 安全性の前提。システムコールをそのまま包み、
+    // 新しいファイル記述子を返す。エラーの場合は -1。
     let ret = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
     (ret >= 0).then(|| unsafe { OwnedFd::from_raw_fd(ret as i32) })
 }
@@ -26,6 +28,8 @@ fn pidfd_open(pid: u32) -> Option<OwnedFd> {
 /// `pidfd_getfd(2)` — duplicate `remote_fd` out of the target into our process.
 fn pidfd_getfd(pidfd: &OwnedFd, remote_fd: i32) -> Option<OwnedFd> {
     // SAFETY: thin syscall wrapper; returns a fresh fd or -1 on error.
+    // 安全性の前提。システムコールをそのまま包み、
+    // 新しいファイル記述子を返す。エラーの場合は -1。
     let ret = unsafe { libc::syscall(libc::SYS_pidfd_getfd, pidfd.as_raw_fd(), remote_fd, 0) };
     (ret >= 0).then(|| unsafe { OwnedFd::from_raw_fd(ret as i32) })
 }

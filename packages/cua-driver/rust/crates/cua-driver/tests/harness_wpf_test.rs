@@ -33,6 +33,30 @@
 //! rather than combined: each binary's first ~30s falls inside the
 //! foreground-lock window and stays green. The sandbox runner does this
 //! automatically.
+//!
+//! .NET 8 の CuaTestHarness.Wpf アプリを対象とした統合テスト。
+//!
+//! 対になるテストアプリは `packages/cua-driver/tests/fixtures/` 以下にある。
+//! `packages/cua-driver/rust/test-apps/harness-{wpf,winui3}/` にビルド結果を
+//! 配置し、従来の Windows Sandbox ランナーがサンドボックス内に割り当てる。
+//!
+//! 各シナリオでは、エージェントが扱うべき Win32 の UI 構成を検証する。
+//! - counter は通常の WPF ボタンで UIA Invoke を実行する。
+//! - text_body は get_window_state で既知のマーカーテキストを取得する。
+//! - message_box はモーダルな MessageBox を列挙する。
+//! - bottom_strip は UIA ツリーに Save と Cancel のボタンがあることを確認する。#1696 で
+//! 修正した、キャプチャ時の GetClientRect と GetWindowRect の取り違えに対する回帰テスト。
+//! - owned_popup は list_windows で所有関係のある二次ウィンドウを見つける。
+//! - layered_popup は WS_EX_LAYERED のウィンドウを列挙し、キャプチャする。
+//! - child_hwnd はネイティブの Win32 BUTTON の子 HWND がツリーに現れることを確認する。
+//!
+//! 上記のコマンドでサンドボックスランナーから実行する。
+//!
+//! ローカルでも上記の Cargo コマンドで実行できる。.NET
+//! 8 SDK と `tests/fixtures/build/windows.ps1` が必要。
+//!
+//! テストには `#[ignore]` が付いており、通常の `cargo test` では実行されない。
+//! サンドボックスランナーは `--ignored` 引数を指定して明示的に実行する。
 
 #![cfg(target_os = "windows")]
 
@@ -52,6 +76,7 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{IsIconic, ShowWindow, SW_MINIMIZE};
 
 // ── harness launcher ─────────────────────────────────────────────────────────
+// ハーネスの起動
 
 fn harness_exe() -> PathBuf {
     if let Ok(p) = std::env::var("HARNESS_WPF_EXE") {
@@ -71,6 +96,13 @@ fn harness_exe() -> PathBuf {
 /// pid — defensive against the corner case where a previous test's harness
 /// hasn't been fully reaped and there are briefly two CuaTestHarness.Wpf
 /// windows on the desktop.
+///
+/// `driver` の終了処理（Windows のジョブオブジェクトを閉じると所属プロセスを終了する
+/// 仕組み）に寿命を結び付けて WPF ハーネスを起動し、その PID を返す。ビルドされていなければ、
+/// スキップメッセージとともに `None` を返す。`spawn_in_job` で起動して PID を取得して
+/// から子プロセスを終了処理に預けるので、その後の `list_windows` と `find_window` の
+/// 対象を起動した PID に限定できる。前のテストのハーネスが終了し切らず、
+/// 一時的にデスクトップ上に CuaTestHarness.Wpf が二つあっても取り違えない。
 fn launch_harness(driver: &mut McpDriver) -> Option<u32> {
     launch_harness_with_state_file(driver, None)
 }
@@ -99,6 +131,11 @@ fn launch_harness_with_state_file(
     // foreground reliably under test-batch load, which caused
     // SetForegroundWindow-needing tests (delivery_mode:foreground) to
     // fail with a foreground-lock rejection.
+    // コールドスタート時のウィンドウ作成と、起動直後の前面への切り替えが
+    // 落ち着くまで、短い固定時間を置く。その後は find_window のポーリングで
+    // 準備完了を待つ。テストをまとめて実行する負荷のもとでは 200 ミリ秒の
+    // 待機だけで確実にハーネスを最前面にできず、SetForegroundWindow を必要とする
+    // テスト（delivery_mode:foreground）がフォーカスの制限により失敗していた。
     std::thread::sleep(Duration::from_millis(800));
     Some(pid)
 }
@@ -106,6 +143,9 @@ fn launch_harness_with_state_file(
 // Get a UIA snapshot's flat element list — used to assert AutomationIds
 // exist in the tree without depending on tree-walk order, and to read the
 // harness's marker/status text.
+// UIA のスナップショットから平坦な要素一覧を得る。ツリーを
+// たどる順序に依存せず AutomationId の存在を確かめたり、ハーネスの
+// マーカーや状態表示のテキストを読み取ったりするために使う。
 fn snapshot(driver: &mut McpDriver, pid: u32, window_id: u64) -> ToolResponse {
     driver.call(
         "get_window_state",
@@ -252,6 +292,7 @@ fn wait_for_fixture_file_text(path: &std::path::Path, id: &str, expected: &str) 
 }
 
 // ── tests ────────────────────────────────────────────────────────────────────
+// テスト
 
 #[test]
 #[ignore]
@@ -376,11 +417,16 @@ fn harness_wpf_stale_element_token_fails_closed() {
 }
 
 // ── shared driver session helper ─────────────────────────────────────────────
+// 共通のドライバーセッション補助関数
 
 /// Spin up a fresh cua-driver + harness pair, run the closure, then tear
 /// everything down (the harness app is reaped with the driver via the Job
 /// Object). Returns whatever the closure returns. The closure receives the
 /// harness pid, a pre-resolved main window_id, and the driver.
+///
+/// cua-driver とハーネスを新しく起動し、クロージャーを実行してからすべて終了する。
+/// ジョブオブジェクトを通じてハーネスもドライバーとともに終了する。クロージャーには
+/// ハーネスの PID、解決済みのメイン window_id、ドライバーを渡し、その結果をそのまま返す。
 fn with_named_session<F, R>(label: &str, f: F) -> Option<R>
 where
     F: FnOnce(u32, u64, &mut McpDriver) -> R,
@@ -723,6 +769,9 @@ fn harness_wpf_type_text() {
             // The fixture deliberately starts with txt-deferred-input focused.
             // A single indexed type_text call must atomically activate the WPF
             // window, focus txt-input, confirm that focus, and only then inject.
+            // フィクスチャーは意図的に txt-deferred-input にフォーカスを置いて起動する。インデックスを
+            // 指定した 1 回の type_text 呼び出しで WPF ウィンドウをアクティブにし、txt-input に
+            // フォーカスを移して確認し、それから入力するまでを一つの操作として行う必要がある。
             let resp = driver.call(
                 "type_text",
                 serde_json::json!({
@@ -897,6 +946,9 @@ fn harness_wpf_right_click() {
             // Same delivery_mode:foreground rationale as type_text — PostMessage
             // WM_RBUTTONDOWN doesn't always reach WPF's MouseRightButtonDown
             // routed-event chain (intermittent in batch runs).
+            // type_text と同じ理由で delivery_mode:foreground を使う。
+            // テストの一括実行時には、PostMessage の WM_RBUTTONDOWN が WPF の
+            // MouseRightButtonDown のルーティングイベントに届かない場合がある。
             let resp = driver.call(
                 "right_click",
                 serde_json::json!({
@@ -941,6 +993,9 @@ fn harness_wpf_double_click() {
             // delivery_mode:foreground for the same reason as right_click —
             // PostMessage WM_LBUTTONDOWN ×2 doesn't always reach WPF's
             // MouseDoubleClick / ClickCount=2 path under test-batch load.
+            // right_click と同じ理由で delivery_mode:foreground を使う。一括実行時の
+            // 負荷のもとでは、PostMessage で WM_LBUTTONDOWN を 2 回送っても、
+            // WPF の MouseDoubleClick または ClickCount=2 の経路に届かないことがある。
             let resp = driver.call(
                 "double_click",
                 serde_json::json!({
@@ -976,6 +1031,9 @@ fn harness_wpf_press_key_accelerator() {
     // WPF's InputManager ignores posted key messages while another native
     // window owns foreground, even for an unmodified F5 binding. The driver
     // must refuse before posting instead of returning an unverifiable success.
+    // ほかのネイティブウィンドウが最前面にある場合、WPF の InputManager は
+    // 投稿されたキーイベントを無視する。修飾キーを使わない F5 のバインドも同様。
+    // ドライバーは検証不能な成功を返すことなく、送る前に操作を拒否する必要がある。
     execute_case(
         background_case("keyboard", DriverRoute::PostMessage)
             .expecting_refusal(vec![RefusalCode::BackgroundUnavailable]),
@@ -1060,6 +1118,7 @@ fn harness_wpf_scroll() {
             with_named_session("windows-wpf-scroll-ax-background", |pid, wid, driver| {
                 *evidence = recording_evidence(driver.recording_dir());
                 // Pre-snapshot to populate the cache + read initial offset.
+                // 最初にスナップショットを取得してキャッシュを用意し、初期オフセットを読み取る。
                 let pre = snapshot(driver, pid, wid);
                 let pre_text = pre.text();
                 assert!(
@@ -1074,6 +1133,8 @@ fn harness_wpf_scroll() {
 
                 // Click into the ScrollViewer so it gets focus / its descendants
                 // become the WM_VSCROLL target.
+                // ScrollViewer 内をクリックしてフォーカスを当て、
+                // 子孫要素が WM_VSCROLL の対象になるようにする。
                 let idx = ax::element_index_by_id(pre.text(), "scroll-tall")
                     .expect("scroll-tall not in snapshot");
                 let _ = driver.call(
@@ -1091,6 +1152,8 @@ fn harness_wpf_scroll() {
                 // Scroll down 5 lines. Keep this on the default background rung: the
                 // WPF harness translates the driver's WM_VSCROLL messages into the
                 // ScrollViewer movement we assert below.
+                // 5 行下にスクロールする。既定のバックグラウンド経路を使い、WPF ハーネスがドライバー
+                // の WM_VSCROLL メッセージを ScrollViewer の移動に変換する。その移動を下で確認する。
                 let (resp, passed) = observe_background(driver, pid, wid, |driver| {
                     driver.call(
                         "scroll",
@@ -1151,6 +1214,8 @@ fn harness_wpf_modal_messagebox() {
 
             // List windows — the modal MessageBox should be a new top-level window
             // owned by the same pid.
+            // ウィンドウを列挙する。モーダルな MessageBox が
+            // 同じ PID の所有する別の最上位ウィンドウとして現れるはず。
             let resp = driver.call(
                 "list_windows",
                 serde_json::json!({
@@ -1173,6 +1238,7 @@ fn harness_wpf_modal_messagebox() {
             println!("modal window_id={}", modal_wid);
 
             // Walk the modal's UIA tree — expect OK and Cancel buttons.
+            // モーダルダイアログの UIA ツリーをたどり、OK と Cancel のボタンがあることを確認する。
             let modal_snap = driver.call(
                 "get_window_state",
                 serde_json::json!({
@@ -1191,6 +1257,7 @@ fn harness_wpf_modal_messagebox() {
             );
 
             // Dismiss by clicking Cancel in the modal.
+            // モーダルダイアログ内の Cancel をクリックして閉じる。
             let cancel_idx = modal_text
                 .lines()
                 .find(|l| l.contains("\"Cancel\"") && l.contains('['))
@@ -1329,6 +1396,9 @@ fn harness_wpf_layered_popup_capture() {
             // Capture-only path — assert the screenshot is not all-black, which
             // is the failure mode for PrintWindow against layered windows
             // without the WGC fallback.
+            // キャプチャだけを検証する経路。スクリーンショットが全面黒に
+            // なっていないことを確認する。WGC の代替経路がないときに
+            // レイヤードウィンドウで PrintWindow を使うと、この不具合が起きる。
             let cap = driver.call(
                 "get_window_state",
                 serde_json::json!({
@@ -1348,6 +1418,7 @@ fn harness_wpf_layered_popup_capture() {
                 })
                 .expect("layered window capture returned no image");
             // Decode the PNG and look for any non-black pixel.
+            // PNG をデコードして、黒以外のピクセルが一つでもあるか調べる。
             let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, img_b64)
                 .expect("base64");
             let img = image::load_from_memory(&bytes).expect("png decode");
@@ -1372,6 +1443,7 @@ fn harness_wpf_layered_popup_capture() {
 }
 
 // ── slider / checkable / combo / list / menu coverage ────────────────────────
+// スライダー、チェックや選択が可能な項目、コンボボックス、リスト、メニューの検証
 
 #[test]
 #[ignore]
@@ -1409,6 +1481,8 @@ fn harness_wpf_slider_drag() {
                     "pid": pid as i64, "window_id": wid,
                     // Resolve the live UIA frame so fixture reordering and DPI
                     // scaling cannot silently move this drag onto another control.
+                    // フィクスチャーの配置や DPI 倍率が変わって別のコントロールを
+                    // ドラッグしてしまわないよう、実行中の UIA から対象の枠を特定する。
                     "from_x": x + width * 0.05, "from_y": y + height / 2.0,
                     "to_x": x + width * 0.90, "to_y": y + height / 2.0,
                     "duration_ms": 700, "steps": 40,
@@ -1501,6 +1575,8 @@ fn harness_wpf_slider_increase_large() {
     // Companion to slider_drag — exercises UIA Invoke on the Slider's
     // internal IncreaseLarge "page-up" button. Doesn't depend on screen
     // coords, so it's the more robust slider integration test.
+    // slider_drag と対になるテスト。Slider 内部の IncreaseLarge（page-up）ボタンに UIA Invoke を
+    // 実行する。画面座標に依存しないので、スライダーの統合テストとしてより安定する。
     run_background_case(
         "slider_increase_large",
         DriverRoute::UiaInvoke,
@@ -1601,6 +1677,8 @@ fn harness_wpf_radio_select() {
             let idx = ax::element_index_by_id(snap.text(), "rdo-high").expect("rdo-high missing");
             // RadioButton exposes SelectionItem pattern (actions=[select]).
             // Same delivery_mode:foreground rationale as the checkbox test.
+            // RadioButton は SelectionItem パターン（actions=[select]）を公開する。
+            // チェックボックスのテストと同じ理由で delivery_mode:foreground を使う。
             let response = driver.call(
                 "click",
                 serde_json::json!({
@@ -1640,6 +1718,10 @@ fn harness_wpf_combo_select() {
             // but not ValuePattern — set_value at the parent is a no-op. Standard
             // recipe: invoke the combo to expand the dropdown, re-snapshot so the
             // item AIDs land in the element cache, then click the target item.
+            // WPF ComboBox の UIA ピアは ExpandCollapsePattern（actions=[expand]）を公開する
+            // が、ValuePattern は公開しないため、親要素に対する set_value は効果がない。
+            // 通常はコンボボックスを操作してドロップダウンを開き、スナップショットを
+            // 取り直して項目の AID をキャッシュに入れてから対象の項目をクリックする。
             let expand = driver.call(
                 "click",
                 serde_json::json!({

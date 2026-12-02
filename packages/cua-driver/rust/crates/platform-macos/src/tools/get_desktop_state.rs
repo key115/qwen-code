@@ -9,6 +9,17 @@
 //! Mirrors `get_window_state.rs`'s vision ToolResult shape: an `image_png`
 //! content part (or a written-out file path), a text summary line, and a
 //! `structuredContent` object.
+//!
+//! `get_desktop_state` は macOS のディスプレイ全体を画像として取得する。
+//!
+//! メインディスプレイの全域を縮小せず、ネイティブのピクセル寸法でキャプチャする。
+//! これで画面上の絶対ピクセル座標が正確に対応する。実際の画面サイズと
+//! バッキングスケールも返す。AX ツリーは走査せず、pid と window_id も使わない。
+//! プライマリディスプレイ全体を対象に絶対座標で行う操作に使う画像を提供する。
+//!
+//! `get_window_state.rs` の画像取得時と同じ ToolResult の形式を使う。
+//! `image_png` のコンテンツパート（または書き出したファイルの
+//! パス）、1行の要約、`structuredContent` オブジェクトを返す。
 
 use async_trait::async_trait;
 use cua_driver_contract::GetDesktopStateInput;
@@ -61,6 +72,7 @@ impl Tool for GetDesktopStateTool {
         };
         let screenshot_out_file = input.screenshot_out_file.map(|s| {
             // Expand ~ prefix (mirrors get_window_state).
+            // get_window_state と同じように、パス先頭の ~ をホームディレクトリに展開する。
             if let Some(relative) = s.strip_prefix("~/") {
                 let home = std::env::var("HOME").unwrap_or_default();
                 format!("{home}/{relative}")
@@ -70,6 +82,8 @@ impl Tool for GetDesktopStateTool {
         });
 
         // True screen geometry (points + backing scale). Safe off the main thread.
+        // 実際の画面寸法をポイント単位で取得し、バッキングスケールも
+        // 取得する。メインスレッド以外からも安全に呼び出せる。
         let (screen_width, screen_height, scale_factor) = match main_screen_size() {
             Some(t) => t,
             None => return ToolResult::error("No main display detected."),
@@ -77,6 +91,8 @@ impl Tool for GetDesktopStateTool {
 
         // Capture the FULL display at native size — no resize. Run the
         // blocking screencapture subprocess off the async runtime.
+        // ディスプレイ全体をネイティブ寸法で取得し、リサイズは行わない。
+        // screencapture の同期サブプロセスを非同期ランタイムの外で実行する。
         let out_file = screenshot_out_file.clone();
         let res = tokio::task::spawn_blocking(
             move || -> anyhow::Result<(Option<String>, Option<String>, u32, u32)> {

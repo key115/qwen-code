@@ -18,6 +18,9 @@ import { randomUUID } from 'node:crypto';
 
 /**
  * Copy-on-write overlay filesystem for speculation safety.
+ *
+ * 日本語
+ * 先行実行の書き込みを隔離する、コピーオンライト方式のオーバーレイファイルシステムです。
  */
 export class OverlayFs {
   private readonly overlayDir: string;
@@ -33,7 +36,7 @@ export class OverlayFs {
     );
   }
 
-  /** Get the overlay directory path */
+  /** Get the overlay directory path （オーバーレイのディレクトリパスを取得します。） */
   getOverlayDir(): string {
     return this.overlayDir;
   }
@@ -41,6 +44,10 @@ export class OverlayFs {
   /**
    * Resolve a read path: return overlay path if the file was previously written,
    * otherwise return the real path.
+   *
+   * 日本語
+   * 読み取りパスを解決します。先に書き込んだファイルならオーバーレイ上のパスを返し、
+   * それ以外は実ファイルのパスを返します。
    */
   resolveReadPath(realPath: string): string {
     const rel = this.toRelative(realPath);
@@ -53,6 +60,10 @@ export class OverlayFs {
   /**
    * Redirect a write to the overlay. On first write to a file, copies the
    * original to the overlay (if it exists). Returns the overlay path to write to.
+   *
+   * 日本語
+   * 書き込みをオーバーレイへ振り向けます。ファイルに初めて書き込むときは、実ファイルがあればオーバーレイへコピーします。
+   * 書き込み先のオーバーレイパスを返します。
    */
   async redirectWrite(realPath: string): Promise<string> {
     const rel = this.toRelative(realPath);
@@ -61,6 +72,9 @@ export class OverlayFs {
     }
 
     // Already in overlay
+    //
+    // 日本語
+    // すでにオーバーレイにあります。
     if (this.writtenFiles.has(rel)) {
       return this.writtenFiles.get(rel)!;
     }
@@ -69,15 +83,24 @@ export class OverlayFs {
     await mkdir(dirname(overlayPath), { recursive: true });
 
     // Copy-on-write: copy original to overlay if it exists
+    //
+    // 日本語
+    // コピーオンライト方式で、実ファイルが存在する場合はオーバーレイへコピーします。
     const originalPath = join(this.realCwd, rel);
     if (existsSync(originalPath)) {
       try {
         await copyFile(originalPath, overlayPath);
       } catch {
         // Original may be a directory or unreadable — proceed without copy
+        //
+        // 日本語
+        // 元のパスがディレクトリの場合や読み取れない場合は、コピーせずに処理を続けます。
       }
     }
     // For new files: the overlay path is created but empty — the tool will write to it
+    //
+    // 日本語
+    // 新規ファイル用のオーバーレイパスを作ります。内容は空のままで、ツールが書き込みます。
 
     this.writtenFiles.set(rel, overlayPath);
     return overlayPath;
@@ -85,6 +108,9 @@ export class OverlayFs {
 
   /**
    * Get all files that were written to the overlay.
+   *
+   * 日本語
+   * オーバーレイに書き込まれたすべてのファイルを取得します。
    */
   getWrittenFiles(): Map<string, string> {
     return new Map(this.writtenFiles);
@@ -93,6 +119,10 @@ export class OverlayFs {
   /**
    * Copy all overlay files back to the real filesystem.
    * Returns the list of real paths that were updated.
+   *
+   * 日本語
+   * オーバーレイ上のすべてのファイルを実ファイルシステムへ書き戻します。
+   * 更新した実ファイルのパス一覧を返します。
    */
   async applyToReal(): Promise<string[]> {
     const applied: string[] = [];
@@ -105,6 +135,9 @@ export class OverlayFs {
         applied.push(realPath);
       } catch {
         // Best-effort — ignore errors and continue
+        //
+        // 日本語
+        // 可能な範囲で処理します。エラーになった項目は飛ばして続けます。
       }
     }
 
@@ -113,21 +146,34 @@ export class OverlayFs {
 
   /**
    * Clean up the overlay directory.
+   *
+   * 日本語
+   * オーバーレイのディレクトリを削除します。
    */
   async cleanup(): Promise<void> {
     try {
       await rm(this.overlayDir, { recursive: true, force: true });
     } catch {
       // Best-effort cleanup
+      //
+      // 日本語
+      // 可能な範囲で後片付けします。
     }
   }
 
   /**
    * Convert an absolute path to a relative path within cwd.
    * Returns null if the path is outside cwd.
+   *
+   * 日本語
+   * 絶対パスを cwd 内の相対パスに変換します。
+   * cwd の外にあるパスなら null を返します。
    */
   private toRelative(inputPath: string): string | null {
     // Resolve relative paths against realCwd (not process.cwd())
+    //
+    // 日本語
+    // 相対パスは realCwd を基準に解決します。process.cwd() は使いません。
     const abs = isAbsolute(inputPath)
       ? inputPath
       : join(this.realCwd, inputPath);

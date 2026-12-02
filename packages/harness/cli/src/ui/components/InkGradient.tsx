@@ -59,12 +59,16 @@ export type Props = {
    *
    * Mutually exclusive with `colors`.
    */
+  // 組み込みのグラデーション名。
+  // colors との同時指定はできない。
   readonly name?: GradientName;
   /**
    * [Colors to use to make the gradient.](https://github.com/bokub/gradient-string#initialize-a-gradient)
    *
    * Mutually exclusive with `name`.
    */
+  // グラデーションを作る色の配列。
+  // name との同時指定はできない。
   readonly colors?: GradientColors;
 };
 
@@ -78,6 +82,8 @@ const Gradient: FC<Props> = (props) => {
     gradient = gradientString[props.name];
   } else if (props.colors) {
     // Upstream passes the colors through untyped (TODO: Make stronger type).
+    // 上流の実装では色を型指定なしで渡している。
+    // 将来は型をより厳密にする。
     gradient = gradientString(props.colors as string[]);
   } else {
     throw new Error('Either `name` or `colors` prop must be provided');

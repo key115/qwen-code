@@ -16,6 +16,10 @@
  * 3. Environment variables - OPENAI_API_KEY, OPENAI_MODEL, etc.
  * 4. Settings - User/workspace settings file
  * 5. Defaults - Built-in default values
+ *
+ * 日本語
+ * モデル関連の設定を一か所で解決する ModelConfigResolver です。CLI とコアで重複していたモデル設定の解決処理をまとめます。
+ * 優先順位が高い順に、1. ModelProviders の設定から明示的に選択した modelProvider、2. --model や --openaiApiKey などの CLI 引数、3. OPENAI_API_KEY や OPENAI_MODEL などの環境変数、4. ユーザーまたはワークスペースの設定ファイル、5. 組み込みの既定値です。
  */
 
 import { AuthType } from '../core/contentGenerator.js';
@@ -57,6 +61,9 @@ export {
 
 /**
  * CLI-provided configuration values
+ *
+ * 日本語
+ * CLI から渡された設定値
  */
 export interface ModelConfigCliInput {
   model?: string;
@@ -66,50 +73,59 @@ export interface ModelConfigCliInput {
 
 /**
  * Settings-provided configuration values
+ *
+ * 日本語
+ * 設定ファイルから渡された設定値
  */
 export interface ModelConfigSettingsInput {
-  /** Model name from settings.model.name */
+  /** Model name from settings.model.name （settings.model.name のモデル名） */
   model?: string;
-  /** API key from settings.security.auth.apiKey */
+  /** API key from settings.security.auth.apiKey （settings.security.auth.apiKey の API キー） */
   apiKey?: string;
-  /** Base URL from settings.security.auth.baseUrl */
+  /** Base URL from settings.security.auth.baseUrl （settings.security.auth.baseUrl のベース URL） */
   baseUrl?: string;
-  /** Generation config from settings.model.generationConfig */
+  /** Generation config from settings.model.generationConfig （settings.model.generationConfig の生成設定） */
   generationConfig?: Partial<ContentGeneratorConfig>;
 }
 
 /**
  * All input sources for model configuration resolution
+ *
+ * 日本語
+ * モデル設定の解決に使うすべての入力元
  */
 export interface ModelConfigSourcesInput {
-  /** Authentication type */
+  /** Authentication type （認証の種類） */
   authType?: AuthType;
 
-  /** CLI arguments (highest priority for user-provided values) */
+  /** CLI arguments (highest priority for user-provided values) （CLI 引数。ユーザーが渡した値の中で最も優先されます。） */
   cli?: ModelConfigCliInput;
 
-  /** Settings file configuration */
+  /** Settings file configuration （設定ファイルの構成） */
   settings?: ModelConfigSettingsInput;
 
-  /** Environment variables (injected for testability) */
+  /** Environment variables (injected for testability) （環境変数。テストで差し替えられるように注入します。） */
   env: Record<string, string | undefined>;
 
-  /** Model from ModelProviders (explicit selection, highest priority) */
+  /** Model from ModelProviders (explicit selection, highest priority) （ModelProviders からのモデル。明示的な選択であり、最も優先します。） */
   modelProvider?: ModelProviderConfig;
 
-  /** Proxy URL (computed from Config) */
+  /** Proxy URL (computed from Config) （Config から求めたプロキシ URL） */
   proxy?: string;
 }
 
 /**
  * Result of model configuration resolution
+ *
+ * 日本語
+ * モデル設定の解決結果
  */
 export interface ModelConfigResolutionResult {
-  /** The fully resolved configuration */
+  /** The fully resolved configuration （すべての項目を解決した設定） */
   config: ContentGeneratorConfig;
-  /** Source attribution for each field */
+  /** Source attribution for each field （各フィールドの設定値の出所） */
   sources: ConfigSources;
-  /** Warnings generated during resolution */
+  /** Warnings generated during resolution （解決時に発生した警告） */
   warnings: string[];
 }
 
@@ -117,6 +133,9 @@ export interface ModelConfigResolutionResult {
  * Applies QWEN_CODE_API_TIMEOUT_MS env override if modelProvider has not set a timeout.
  * Precedence: modelProvider > env > settings > default
  * Mutates generationConfig and sources in-place.
+ *
+ * 日本語
+ * modelProvider がタイムアウトを指定していなければ、QWEN_CODE_API_TIMEOUT_MS 環境変数で上書きします。優先順位は modelProvider、環境変数、設定ファイル、既定値の順です。generationConfig と sources をその場で変更します。
  */
 function applyTimeoutEnvOverride(
   env: Record<string, string | undefined>,
@@ -132,6 +151,10 @@ function applyTimeoutEnvOverride(
   const trimmed = raw.trim();
   // Accept a non-negative integer; `0` disables the request timeout downstream
   // (see resolveRequestTimeout). Malformed values are ignored (keep default).
+  //
+  // 日本語
+  // 非負の整数を受け付けます。`0` にすると後段のリクエストタイムアウトを無効にします。
+  // resolveRequestTimeout を参照してください。形式が不正なら無視し、既定値を維持します。
   if (!/^\d+$/.test(trimmed)) return;
   const parsed = Number(trimmed);
   if (!Number.isSafeInteger(parsed)) return;
@@ -150,8 +173,16 @@ function applyTimeoutEnvOverride(
  * - packages/cli/src/utils/modelProviderUtils.ts (resolveCliGenerationConfig)
  * - packages/core/src/core/contentGenerator.ts (resolveContentGeneratorConfigWithSources)
  *
+ *
+ * 日本語
+ * すべての入力元からモデル設定を解決します。
+ * モデル設定を解決する唯一の入口です。上に示す resolveCliGenerationConfig と resolveContentGeneratorConfigWithSources の重複ロジックを置き換えます。
  * @param input - All configuration sources
+ *
+ * すべての設定入力元
  * @returns Resolved configuration with source tracking
+ *
+ * 解決済みの設定と設定値の出所
  */
 export function resolveModelConfig(
   input: ModelConfigSourcesInput,
@@ -212,20 +243,34 @@ export function resolveModelConfig(
   }
 
   // Special handling for Qwen OAuth
+  //
+  // 日本語
+  // Qwen OAuth の特別な処理
   if (authType === AuthType.QWEN_OAUTH) {
     return resolveQwenOAuthConfig(input, warnings);
   }
 
   // Get auth-specific env var mappings.
   // If authType is not provided, do not read any auth env vars.
+  //
+  // 日本語
+  // 認証方式ごとの環境変数の対応を取得します。
+  // authType が指定されていなければ、認証用の環境変数は読み取りません。
   const envMapping = authType
     ? AUTH_ENV_MAPPINGS[authType]
     : { model: [], apiKey: [], baseUrl: [] };
 
   // Build layers for each field in priority order
   // Priority: modelProvider > cli > env > settings > default
+  //
+  // 日本語
+  // 各フィールドの設定候補を優先順位の高い順に組み立てます。
+  // 優先順位は modelProvider、CLI、環境変数、設定ファイル、既定値の順です。
 
   // ---- Model ----
+  //
+  // 日本語
+  // モデルの解決
   const modelLayers: Array<ConfigLayer<string>> = [];
 
   if (authType && modelProvider) {
@@ -255,9 +300,15 @@ export function resolveModelConfig(
   sources['model'] = modelResult.source;
 
   // ---- API Key ----
+  //
+  // 日本語
+  // API キーの解決
   const apiKeyLayers: Array<ConfigLayer<string>> = [];
 
   // For modelProvider, read from the specified envKey
+  //
+  // 日本語
+  // modelProvider では、指定した envKey の環境変数を読み取ります。
   if (authType && modelProvider?.envKey) {
     const apiKeyFromEnv = env[modelProvider.envKey];
     if (apiKeyFromEnv) {
@@ -288,6 +339,9 @@ export function resolveModelConfig(
   }
 
   // ---- Base URL ----
+  //
+  // 日本語
+  // ベース URL の解決
   const baseUrlLayers: Array<ConfigLayer<string>> = [];
 
   if (authType && modelProvider?.baseUrl) {
@@ -316,6 +370,9 @@ export function resolveModelConfig(
   }
 
   // ---- API Key Env Key (for error messages) ----
+  //
+  // 日本語
+  // API キーの環境変数名（エラーメッセージ用）
   let apiKeyEnvKey: string | undefined;
   if (authType && modelProvider?.envKey) {
     apiKeyEnvKey = modelProvider.envKey;
@@ -326,6 +383,9 @@ export function resolveModelConfig(
   }
 
   // ---- Generation Config (from settings or modelProvider) ----
+  //
+  // 日本語
+  // 設定ファイルまたは modelProvider による生成設定
   const generationConfig = resolveGenerationConfig(
     settings?.generationConfig,
     modelProvider?.generationConfig,
@@ -335,9 +395,15 @@ export function resolveModelConfig(
   );
 
   // ---- Env override: QWEN_CODE_API_TIMEOUT_MS ----
+  //
+  // 日本語
+  // QWEN_CODE_API_TIMEOUT_MS 環境変数による上書き
   applyTimeoutEnvOverride(env, generationConfig, sources, modelProvider);
 
   // Build final config
+  //
+  // 日本語
+  // 最終的な設定を組み立てます。
   const config: ContentGeneratorConfig = {
     authType,
     model: modelResult.value || '',
@@ -349,11 +415,17 @@ export function resolveModelConfig(
   };
 
   // Add proxy source
+  //
+  // 日本語
+  // プロキシの設定元を追加します。
   if (proxy) {
     sources['proxy'] = computedSource('Config.getProxy()');
   }
 
   // Add authType source
+  //
+  // 日本語
+  // authType の設定元を追加します。
   sources['authType'] = computedSource('provided by caller');
 
   return { config, sources, warnings };
@@ -362,6 +434,9 @@ export function resolveModelConfig(
 /**
  * Special resolver for Qwen OAuth authentication.
  * Qwen OAuth has fixed model options and uses dynamic tokens.
+ *
+ * 日本語
+ * Qwen OAuth 認証専用の解決処理です。Qwen OAuth では、モデルの選択肢が固定され、トークンは動的です。
  */
 function resolveQwenOAuthConfig(
   input: ModelConfigSourcesInput,
@@ -371,9 +446,15 @@ function resolveQwenOAuthConfig(
   const sources: ConfigSources = {};
 
   // Qwen OAuth only allows specific models
+  //
+  // 日本語
+  // Qwen OAuth で利用できるのは特定のモデルだけです。
   const allowedModels = new Set<string>(QWEN_OAUTH_ALLOWED_MODELS);
 
   // Determine requested model
+  //
+  // 日本語
+  // 要求されたモデルを確定します。
   const requestedModel = cli?.model || settings?.model;
   let resolvedModel: string;
   let modelSource: ConfigSource;
@@ -407,6 +488,9 @@ function resolveQwenOAuthConfig(
   }
 
   // Resolve generation config from settings and modelProvider
+  //
+  // 日本語
+  // 設定ファイルと modelProvider から生成設定を解決します。
   const generationConfig = resolveGenerationConfig(
     settings?.generationConfig,
     modelProvider?.generationConfig,
@@ -416,6 +500,9 @@ function resolveQwenOAuthConfig(
   );
 
   // ---- Env override: QWEN_CODE_API_TIMEOUT_MS ----
+  //
+  // 日本語
+  // QWEN_CODE_API_TIMEOUT_MS 環境変数による上書き
   applyTimeoutEnvOverride(input.env, generationConfig, sources, modelProvider);
 
   const config: ContentGeneratorConfig = {
@@ -431,6 +518,9 @@ function resolveQwenOAuthConfig(
 
 /**
  * Resolve generation config fields (samplingParams, timeout, etc.)
+ *
+ * 日本語
+ * samplingParams、timeout などの生成設定のフィールドを解決します。
  */
 function resolveGenerationConfig(
   settingsConfig: Partial<ContentGeneratorConfig> | undefined,
@@ -443,6 +533,9 @@ function resolveGenerationConfig(
 
   for (const field of MODEL_GENERATION_CONFIG_FIELDS) {
     // ModelProvider config takes priority over settings config
+    //
+    // 日本語
+    // ModelProvider の設定を設定ファイルより優先します。
     if (authType && modelProviderConfig && field in modelProviderConfig) {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       (result as any)[field] = modelProviderConfig[field];
@@ -463,6 +556,13 @@ function resolveGenerationConfig(
   // unknown models keep `undefined` so downstream `?? DEFAULT_TOKEN_LIMIT`
   // consumers apply the generic default without a misleading
   // 'auto-detected' source label.
+  //
+  // 日本語
+  // contextWindowSize のフォールバックです。modelProvider と設定ファイルのどちらにも指定がなければ、
+  // モデルから自動検出します。既知のモデルだけに値を設定し、
+  // 未知のモデルでは `undefined` を保ちます。後続の `?? DEFAULT_TOKEN_LIMIT` を使う処理が、
+  // 誤解を招く「自動検出」の出所ラベルを付けずに、
+  // 共通の既定値を適用するためです。
   if (result.contextWindowSize === undefined && modelId) {
     const knownLimit = knownTokenLimit(modelId, 'input');
     if (knownLimit !== undefined) {
@@ -483,6 +583,20 @@ function resolveGenerationConfig(
   // on `modalities === undefined` to mean "unresolved" — use the sources map
   // (kind === 'computed' vs 'modelProviders'/'settings') if that distinction
   // matters.
+  //
+  // 日本語
+  // modalities のフォールバックです。modelProvider と設定ファイルのどちらにも値がなければ、
+  // モデルから自動検出します。modelRegistry.resolveModelConfig と
+  // modelsConfig.applyResolvedModelDefaults と同じ規則で、マルチモーダル対応を揃えます。
+  // この処理がなければ、環境変数だけで設定した場合に、画像対応モデルの @image 添付が
+  // 気付かれずに除外されます（#4219）。
+  //
+  // 常に成り立つ条件です。未知のモデルでも defaultModalities() は `{}`（テキスト専用）を返し、
+  // `undefined` は返しません。既知の modelId に対し、このフォールバックを実行した後は、
+  // `result.modalities` が必ず設定されています。後続の処理では、
+  // `modalities === undefined` を「未解決」の判定に使ってはいけません。
+  // 区別する必要がある場合は、出所を記録したマップを使います。
+  // kind が 'computed' か、'modelProviders' や 'settings' かを確認できます。
   if (result.modalities === undefined && modelId) {
     result.modalities = defaultModalities(modelId);
     sources['modalities'] = computedSource('auto-detected from model');

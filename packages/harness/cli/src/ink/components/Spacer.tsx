@@ -15,6 +15,8 @@ import Box from './Box.js';
  * A flexible space that expands along the major axis of its containing layout.
  * It's useful as a shortcut for filling all the available spaces between elements.
  */
+// 親レイアウトの主軸方向に伸びる可変の余白。
+// 要素の間の空き領域をすべて埋めたいときに使う。
 export default function Spacer() {
   const $ = _c(1);
   let t0;

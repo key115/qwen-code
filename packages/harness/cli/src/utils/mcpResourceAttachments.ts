@@ -12,6 +12,7 @@ import {
 } from '@qwen-code/core';
 
 /** Called explicitly by hosts that support user-authored @server:uri mentions. */
+// ユーザー入力の @server:uri メンションに対応するホストが明示的に呼ぶ。
 export function createMcpResourceAttachmentSource(
   config: Config,
 ): NonNullable<AttachmentExternalContext['mcpResources']> {

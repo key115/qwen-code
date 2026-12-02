@@ -105,6 +105,8 @@ class JdbcParkedMcpOwnersTest {
 
     // Reclaiming the owner would drop the catalog the parked Turn's continuation
     // pins, so the Turn could no longer resume.
+    // 所有者を回収すると、保留されたターンの継続処理が固定しているカタログも消え、ターンを再開でき
+    // なくなる。
     @Test
     void aSealThatParksATurnKeepsItsOwner() {
         head("SEALED", Duration.ofHours(2).toMillis(), "prompt");

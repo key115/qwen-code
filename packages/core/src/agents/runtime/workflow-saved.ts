@@ -5,6 +5,12 @@
  */
 
 /**
+ *
+ * 日本語
+ * 保存済みワークフローを解決します。プロジェクトの .qwen/workflows/<name>.js とユーザーの ~/.qwen/workflows/<name>.js は、どちらも CLI の SavedWorkflowLoader がスラッシュコマンドとして公開します。実行中のワークフローからは、コアの WorkflowOrchestrator が提供するグローバル関数 workflow('<name>') で名前を指定して読み込めます。このモジュールが、両方で使うディレクトリ構成、ファイル名の規則、読み取りと一覧取得を定義します。
+ * 同じ <name>.js が両方にあれば、FileCommandLoader のカスタムコマンドと同じく、プロジェクト側がユーザー側より優先されます。
+ * 三つ目の供給元は有効な拡張機能が同梱する .js ファイルです。workflow-extension.ts が拡張機能の読み込み時に検出します。常に <extension name>:<meta.name> で指定し、プロジェクトやユーザーの名前はこの形式を使えないため、拡張機能の名前と衝突しません。ファイルを読めるのは正確なパスを指定した場合だけで、拡張機能のディレクトリ全体はスクリプトの読み取りルートに含めません。getWorkflowScriptRoots を参照してください。
+ * 生成用のルート <projectDir>/workflows/generated（Storage.getGeneratedWorkflowsDir）は {scriptPath} による読み込み専用です。ツールが一回の実行用に生成したスクリプトをここに置きます。スラッシュコマンドには表示せず、名前でも解決しないため、完了済みの実行用のコマンドをユーザーへ渡すことはありません。
  * @fileoverview Saved-workflow resolution. Workflow scripts persisted at
  * `.qwen/workflows/<name>.js` (project) or `~/.qwen/workflows/<name>.js`
  * (user) are both surfaced as slash commands (CLI: `SavedWorkflowLoader`)
@@ -50,40 +56,49 @@ const debugLogger = createDebugLogger('WORKFLOW_SAVED');
  * with a letter. The name doubles as the `.js` filename stem AND the slash
  * command name (`deep-research.js` → `/deep-research`), so it must be safe
  * for both a path segment and a command token (no spaces, dots, slashes).
+ *
+ * 日本語
+ * 保存済みワークフローの名前は、小文字の英字、数字、ハイフンで構成し、先頭は英字にします。名前は .js の拡張子を除いたファイル名とスラッシュコマンドの両方に使います。たとえば deep-research.js は /deep-research になります。パスとコマンドの両方に使うため、空白、ピリオド、スラッシュは認めません。
  */
 export const WORKFLOW_NAME_PATTERN = /^[a-z][a-z0-9-]{0,40}$/;
 
-/** The scopes a saved workflow can be written to. */
+/** The scopes a saved workflow can be written to. （保存済みワークフローを書き込めるスコープです。） */
 export type SavedWorkflowScope = 'project' | 'user';
 
-/** Where a discovered saved workflow comes from. Extensions are read-only. */
+/** Where a discovered saved workflow comes from. Extensions are read-only. （検出した保存済みワークフローの提供元です。拡張機能は読み取り専用です。） */
 export type SavedWorkflowSource = SavedWorkflowScope | 'extension';
 
-/** One discovered saved-workflow script (metadata only — no source read). */
+/** One discovered saved-workflow script (metadata only — no source read). （検出した保存済みワークフロースクリプト一件です。メタデータだけを保持し、ソースは読み込みません。） */
 export interface SavedWorkflowEntry {
   /**
    * Filename stem, e.g. `deep-research`, or `<extension>:<meta.name>` for an
    * extension workflow. Doubles as the slash command name.
+   *
+   * 日本語
+   * deep-research などの、拡張子を除いたファイル名です。拡張機能のワークフローでは <extension>:<meta.name> になります。スラッシュコマンド名にも使います。
    */
   name: string;
-  /** Absolute path to the `.js` file. */
+  /** Absolute path to the `.js` file. （.js ファイルへの絶対パスです。） */
   scriptPath: string;
-  /** Which tier the file was found in. */
+  /** Which tier the file was found in. （ファイルを検出したスコープです。） */
   source: SavedWorkflowSource;
-  /** Owning extension's manifest name; extension workflows only. */
+  /** Owning extension's manifest name; extension workflows only. （所有する拡張機能のマニフェスト上の名前です。拡張機能のワークフローに限ります。） */
   extensionName?: string;
-  /** Owning extension's display name, when it declares one. */
+  /** Owning extension's display name, when it declares one. （宣言されている場合に使う、所有する拡張機能の表示名です。） */
   extensionDisplayName?: string;
-  /** `meta.description`, parsed when the extension loaded; extension workflows only. */
+  /** `meta.description`, parsed when the extension loaded; extension workflows only. （拡張機能を読み込む際に解析した meta.description です。拡張機能のワークフローに限ります。） */
   description?: string;
   /**
    * `meta.whenToUse`, parsed when the extension loaded; extension workflows
    * only. When present, the workflow's command is listed for the model.
+   *
+   * 日本語
+   * 拡張機能を読み込む際に解析した meta.whenToUse です。拡張機能のワークフローに限ります。指定されていれば、モデル向けのコマンド一覧に掲載します。
    */
   whenToUse?: string;
 }
 
-/** A resolved saved workflow with its script source loaded. */
+/** A resolved saved workflow with its script source loaded. （名前やパスを解決し、スクリプトのソースを読み込んだ保存済みワークフローです。） */
 export interface ResolvedSavedWorkflow {
   name: string;
   scriptPath: string;
@@ -92,7 +107,7 @@ export interface ResolvedSavedWorkflow {
   source?: SavedWorkflowSource;
 }
 
-/** Result of a {@link saveWorkflowScript} attempt. */
+/** Result of a {@link saveWorkflowScript} attempt. （saveWorkflowScript の実行結果です。） */
 export type WorkflowSaveResult =
   | { status: 'saved'; name: string; scope: SavedWorkflowScope; path: string }
   | { status: 'exists'; name: string; scope: SavedWorkflowScope; path: string }
@@ -103,6 +118,9 @@ export type WorkflowSaveResult =
  * Validate a saved-workflow name. Returns an error string when invalid,
  * `null` when OK. Shared by the save dialog (CLI) and any caller that
  * accepts a user-supplied name.
+ *
+ * 日本語
+ * 保存済みワークフローの名前を検証します。無効ならエラーの文字列、有効なら null を返します。CLI の保存ダイアログと、ユーザー指定の名前を受け取る呼び出し元で共有します。
  */
 export function validateWorkflowName(name: string): string | null {
   if (!name) return 'Workflow name is required.';
@@ -118,17 +136,20 @@ export function validateWorkflowName(name: string): string | null {
 /**
  * Extension-name part of a qualified workflow name. Mirrors the extension
  * manifest's `validateName` so every installable extension can prefix one.
+ *
+ * 日本語
+ * 修飾されたワークフロー名のうち、拡張機能の名前に当たる部分です。拡張機能のマニフェストの validateName と同じ規則を使い、インストール可能な拡張機能が名前の接頭辞を付けられるようにします。
  */
 const EXTENSION_NAME_SOURCE = '[A-Za-z0-9._-]+';
 
-/** `<extension name>:<meta.name>` — how an extension workflow is addressed. */
+/** `<extension name>:<meta.name>` — how an extension workflow is addressed. （拡張機能のワークフローを <extension name>:<meta.name> で指定します。） */
 export const EXTENSION_WORKFLOW_NAME_PATTERN = new RegExp(
   `^(${EXTENSION_NAME_SOURCE}):(${WORKFLOW_NAME_PATTERN.source.slice(1, -1)})$`,
 );
 
 const EXTENSION_NAME_PATTERN = new RegExp(`^${EXTENSION_NAME_SOURCE}$`);
 
-/** Whether an extension name can prefix its workflows' names. */
+/** Whether an extension name can prefix its workflows' names. （拡張機能の名前をワークフロー名の接頭辞として使えるかを返します。） */
 export function isValidWorkflowExtensionName(extensionName: string): boolean {
   return EXTENSION_NAME_PATTERN.test(extensionName);
 }
@@ -141,7 +162,7 @@ export function qualifyExtensionWorkflowName(
   return `${extensionName}:${workflowName}`;
 }
 
-/** Split `<extension>:<meta.name>`; `null` when the name does not have that shape. */
+/** Split `<extension>:<meta.name>`; `null` when the name does not have that shape. （<extension>:<meta.name> を分割します。この形式に合わない場合は null を返します。） */
 export function parseExtensionWorkflowName(
   name: string,
 ): { extensionName: string; workflowName: string } | null {
@@ -153,6 +174,9 @@ export function parseExtensionWorkflowName(
  * Workflow definitions of the active extensions. The single place this tier
  * reads extension state from, so listing, name resolution, and the file
  * allowlist cannot disagree. Tolerates configs without extension support.
+ *
+ * 日本語
+ * 有効な拡張機能のワークフロー定義です。拡張機能の状態はここだけで読み、一覧、名前の解決、ファイルの許可リストが食い違わないようにします。拡張機能をサポートしない設定も扱えます。
  */
 export function getActiveExtensionWorkflows(
   config: Config,
@@ -175,6 +199,10 @@ export function getActiveExtensionWorkflows(
  * (macOS `/var` → `/private/var`) misses the lexical comparison and is retried
  * against its real path. The disk is touched only when an active extension
  * workflow exists and the lexical spelling did not match.
+ *
+ * 日本語
+ * scriptPath が指す有効な拡張機能のワークフローを取得し、同期的にラベルを付けます。承認ダイアログは findActiveExtensionWorkflowByPathCanonical を使います。ここはラベルを決めるだけで、アクセスの可否はローダーの許可リストで検証します。
+ * 検出したパスは実パスです。祖先ディレクトリがシンボリックリンクの場合（macOS の /var から /private/var など）、文字列比較では一致しないため実パスで再確認します。ディスクにアクセスするのは、有効な拡張機能のワークフローがあり、パスの表記が一致しなかった場合だけです。
  */
 export function findActiveExtensionWorkflowByPath(
   config: Config,
@@ -196,7 +224,7 @@ export function findActiveExtensionWorkflowByPath(
   return workflows.find((workflow) => workflow.scriptPath === real);
 }
 
-/** Like {@link findActiveExtensionWorkflowByPath}, comparing real paths. */
+/** Like {@link findActiveExtensionWorkflowByPath}, comparing real paths. （findActiveExtensionWorkflowByPath と同様に検索し、パスの比較には実パスを使います。） */
 export async function findActiveExtensionWorkflowByPathCanonical(
   config: Config,
   scriptPath: string,
@@ -219,7 +247,7 @@ function getProjectWorkflowsDir(config: Config): string {
     : config.storage.getProjectWorkflowsDir();
 }
 
-/** Base scope directories only, project first. Ancestors require host trust. */
+/** Base scope directories only, project first. Ancestors require host trust. （基本スコープのディレクトリだけを、プロジェクトを先にして返します。祖先にはホストの信頼が必要です。） */
 export function getSavedWorkflowDirs(config: Config): Array<{
   dir: string;
   source: SavedWorkflowScope;
@@ -230,7 +258,7 @@ export function getSavedWorkflowDirs(config: Config): Array<{
   ];
 }
 
-/** Base path roots only; ancestor admission is limited to exact saved files. */
+/** Base path roots only; ancestor admission is limited to exact saved files. （基本の読み取りルートだけを返します。祖先では、保存済みファイルの正確なパスだけを許可します。） */
 export function getWorkflowScriptRoots(config: Config): string[] {
   return [
     ...getSavedWorkflowDirs(config).map(({ dir }) => dir),
@@ -408,6 +436,10 @@ async function listSnapshot(
       debugLogger.warn(`Could not list ${diagnostic}`);
       // Commands may execute listed paths directly. Do not expose farther
       // namesakes when this root's contents could not be determined.
+      //
+      // 日本語
+      // コマンドは一覧に含まれるパスを直接実行できます。
+      // このルートの内容を確かめられなかった場合は、優先順位の低い同名のコマンドを公開しません。
       break;
     }
   }
@@ -500,6 +532,9 @@ async function readWorkflowFile(
           : lexical.indexOf(marker);
       if (index !== -1) {
         // Preserve workflow-directory links while resolving aliases of their owner.
+        //
+        // 日本語
+        // 所有元となるディレクトリの別名を解決する際も、ワークフローディレクトリがリンクかどうかを保持します。
         const owner = lexical.slice(0, index + 1);
         spelling = path.join(
           await fs.realpath(owner),
@@ -629,7 +664,7 @@ async function readWorkflowFile(
   }
 }
 
-/** Target, trusted ancestors, user, and namespaced active extensions. */
+/** Target, trusted ancestors, user, and namespaced active extensions. （対象のディレクトリ、信頼済みの祖先、ユーザー、有効な拡張機能の名前空間付きワークフローを対象にします。） */
 export async function listSavedWorkflows(
   config: Config,
 ): Promise<SavedWorkflowEntry[]> {
@@ -637,7 +672,7 @@ export async function listSavedWorkflows(
   return entries;
 }
 
-/** Hex characters of the SHA-256 kept by {@link computeWorkflowScriptDigest}. */
+/** Hex characters of the SHA-256 kept by {@link computeWorkflowScriptDigest}. （computeWorkflowScriptDigest が保持する SHA-256 の十六進文字数です。） */
 export const WORKFLOW_SCRIPT_DIGEST_CHARS = 16;
 
 /**
@@ -645,6 +680,9 @@ export const WORKFLOW_SCRIPT_DIGEST_CHARS = 16;
  * {@link WORKFLOW_SCRIPT_DIGEST_CHARS} hex characters of its SHA-256. An
  * "always allow" grant for a saved or extension workflow and an extension's
  * install consent both record it, so a change to the script's code asks again.
+ *
+ * 日本語
+ * ワークフロースクリプトの短い内容ダイジェストです。SHA-256 の先頭 WORKFLOW_SCRIPT_DIGEST_CHARS 個の十六進文字を使います。保存済みワークフローや拡張機能のワークフローの「常に許可」と、拡張機能のインストールへの同意の両方に記録するため、スクリプトのコードが変わると改めて確認します。
  */
 export function computeWorkflowScriptDigest(script: string): string {
   return createHash('sha256')
@@ -663,6 +701,10 @@ export function computeWorkflowScriptDigest(script: string): string {
  * Throws with an actionable, available-names message on a miss — the
  * message text mirrors upstream so scripts written against either runtime
  * see the same error.
+ *
+ * 日本語
+ * workflow('<name>') または workflow({scriptPath}) が指すスクリプトを解決し、読み込みます。名前を渡すと、プロジェクト、ユーザーの順に <name>.js を探します。<extension>:<meta.name> の場合は、有効な拡張機能のワークフローを探します。{scriptPath} では指定されたパスから直接読み込み、そのパスは保存済みのいずれかのスコープか生成用のルートに置けます。
+ * 見つからなければ、使える名前を含む対処可能なメッセージを付けて例外を投げます。上流と文言をそろえ、どちらのランタイム用に書いたスクリプトも同じエラーを受け取ります。
  */
 export async function resolveSavedWorkflowScript(
   nameOrRef: string | { scriptPath: string },
@@ -752,6 +794,10 @@ export async function resolveSavedWorkflowScript(
  * result rather than throwing on the expected user-facing failures
  * (invalid name, empty script, name collision). Unverifiable or unsafe roots
  * and genuine I/O failures reject.
+ *
+ * 日本語
+ * ワークフロースクリプトを、プロジェクトの .qwen/workflows/<name>.js またはユーザーの ~/.qwen/workflows/<name>.js に保存します。/workflows の保存ダイアログが使います。
+ * 名前を検証し、overwrite が設定されていなければ既存のファイルを上書きしません。ダイアログは exists の結果を受けると上書きの確認を出し、overwrite: true で再試行します。無効な名前、空のスクリプト、名前の衝突など、想定内の利用者向けエラーでは種類を判別できる結果を返します。検証不能または安全でないルートや、実際の入出力エラーでは処理が失敗します。
  */
 export async function saveWorkflowScript(
   config: Config,
@@ -852,6 +898,9 @@ export async function saveWorkflowScript(
  * becomes a path segment under the runs and inline-script directories, so an
  * id from outside — a client's `taskId`, a directory name — is checked with
  * this before it is joined into a path.
+ *
+ * 日本語
+ * value が生成した実行 ID の形式 wf_<hex> に合うかを返します。実行 ID は実行用ディレクトリやインラインスクリプトのパスの一部になります。クライアントからの taskId やディレクトリ名など、外部から来る値は、パスに結合する前にここで検証します。
  */
 export function isWorkflowRunId(value: string): boolean {
   return /^wf_[0-9a-f]+$/.test(value);
@@ -873,6 +922,11 @@ export function isWorkflowRunId(value: string): boolean {
  * path), `forceMode` so a resume heals a copy some earlier state left more
  * permissive than 0600, and `noFollow` so a symlink planted at the target is
  * replaced rather than written through.
+ *
+ * 日本語
+ * インラインの Workflow({script}) で実行したソースを <generated>/inline/<runId>.js に保存し、そのパスを返します。
+ * 保存できなくても実行を優先し、例外を投げたり起動を妨げたりしません。storage がない、ルートがシンボリックリンクである、ディスクに空きがない場合はいずれも null を返し、呼び出し元は結果からスクリプトのパスを省きます。書き込むことで、モデルはソース全体を再送せず、必要に応じて編集した上で実行を再開できます。ユーザーは実際に実行した内容を確認できます。
+ * atomicWriteFile が一時ファイルに書いてから名前を変更します。renameWithRetry は Windows の一時的な EPERM でスクリプトのパスを失わないようにします。forceMode は過去に 0600 より緩い権限で残ったコピーを再開時に直します。noFollow により、書き込み先がシンボリックリンクの場合は、そのリンクをたどらず置き換えます。
  */
 export async function persistInlineWorkflowScript(
   config: Config,
@@ -891,6 +945,10 @@ export async function persistInlineWorkflowScript(
     // Same refusal the loader makes: a symlinked generated root (or a
     // symlinked `inline/` inside it) would carry the write outside the
     // trusted root, and the loader would refuse to read back what we wrote.
+    //
+    // 日本語
+    // ローダーと同じ条件で、生成ルートまたはその内側の保存先がシンボリックリンクなら拒否します。
+    // 読み込み側も拒否する場所への書き込みを防ぎます。
     if (
       (await isSymlinkedRoot(storage.getGeneratedWorkflowsDir())) ||
       (await isSymlinkedRoot(dir))
@@ -916,7 +974,7 @@ export async function persistInlineWorkflowScript(
   }
 }
 
-/** Best-effort cleanup for a persisted inline workflow script. */
+/** Best-effort cleanup for a persisted inline workflow script. （保存したインラインワークフロースクリプトを、可能な範囲で後片付けします。） */
 export async function deleteInlineWorkflowScript(
   config: Config,
   runId: string,

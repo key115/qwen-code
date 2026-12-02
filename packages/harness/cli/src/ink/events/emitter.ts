@@ -13,17 +13,21 @@ import { Event } from './event.js';
 
 // Similar to node's builtin EventEmitter, but is also aware of our `Event`
 // class, and so `emit` respects `stopImmediatePropagation()`.
+// Node 組み込みの EventEmitter に似るが、このプロジェクトの Event も扱い、emit は stopImmediatePropagation() に従う。
 export class EventEmitter extends NodeEventEmitter {
   constructor() {
     super();
     // Disable the default maxListeners warning. In React, many components
     // can legitimately listen to the same event (e.g., useInput hooks).
     // The default limit of 10 causes spurious warnings.
+    // 既定の maxListeners 警告を無効にする。
+    // React では複数の useInput など多数のコンポーネントが同じイベントを正当に購読するため、上限 10 では不要な警告が出る。
     this.setMaxListeners(0);
   }
 
   override emit(type: string | symbol, ...args: unknown[]): boolean {
     // Delegate to node for `error`, since it's not treated like a normal event
+    // error は通常のイベントと異なる扱いなので Node に委ねる。
     if (type === 'error') {
       return super.emit(type, ...args);
     }

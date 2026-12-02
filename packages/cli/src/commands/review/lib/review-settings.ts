@@ -8,6 +8,7 @@ import { loadSettings } from '../../../config/settings.js';
 import { writeStderrLineSafe } from '../../../utils/stdioHelpers.js';
 
 /** What every field reads as when the settings cannot be loaded at all. */
+// 設定をまったく読み込めない場合に使う各フィールドの値。
 const SAFE_DEFAULTS: OperatorReviewSettings = {
   attribution: true,
   comment: false,
@@ -25,8 +26,13 @@ export interface OperatorReviewSettings {
    * loading performs no per-value enum validation, so possibly not a level
    * at all. Callers normalize.
    */
+  // 設定済みの場合の `review.effort` の生の値。
+  // `'auto'` のままのこともあり、設定の読み込み時には列挙値を個別に検証しないため、有効なレベルとは限らない。
+  // 正規化は呼び出し元で行う。
   effort?: string;
   /** The raw `review.severityFloor` value when set — same caveats as effort. */
+  // 指定されていれば `review.severityFloor` の生の値。
+  // 注意点は effort と同じ。
   severityFloor?: string;
   /**
    * The raw `review.sandbox` value when set — `off` | `auto` | `required`,
@@ -36,6 +42,9 @@ export interface OperatorReviewSettings {
    * repository cannot ship a `.qwen/settings.json` that switches off the
    * containment which exists to contain that repository's own code.
    */
+  // 指定されていれば `review.sandbox` の生の値（`off`、`auto`、`required`）。
+  // 上の二項目と同じ理由でここでは未検証。
+  // このローダーはワークスペースのスコープを除外するので、リポジトリ自身の `.qwen/settings.json` が、そのリポジトリ内のコードを隔離する機能を無効化できない。
   sandbox?: string;
   /**
    * The operator's reverse-audit round ceiling, when they set a real one.
@@ -51,6 +60,11 @@ export interface OperatorReviewSettings {
    * what the operator asked for, and `reviewBudget` decides what the plan's
    * topology can honour (it may only lower a tier, never raise it).
    */
+  // 運用者が明示した逆監査のラウンド数の上限。
+  // 正の整数だけを有効とし、0（スキーマの既定値で「未指定」）、小数、負数、文字列、NaN は未指定とみなす。
+  // 壊れた値が 0 として渡ると、運用者がゼロ回を指示したことになり、「値を選んだ」と「何も選ばなかった」の区別が消えてしまう。
+  // ここでは要求された数を返し、計画の構成で実現できるかどうかは `reviewBudget` が判断する。
+  // 区分を下げることはできても上げることはできない。
   reverseAuditRounds?: number;
   /**
    * How many rounds a PR must reach before the review may say the approach
@@ -60,6 +74,9 @@ export interface OperatorReviewSettings {
    * absent and the built-in default applies. Raising it makes the signal
    * later; a large value effectively silences it.
    */
+  // レビュー方針そのものを検討すべきという合図を出せるようになるまでの PR のラウンド数。
+  // 運用者が設定した正の整数を再検査して使い、それ以外なら未指定として既定値を適用する。
+  // 大きくすると合図が遅くなり、非常に大きい値なら実質的に出なくなる。
   approachRounds?: number;
 }
 
@@ -71,6 +88,9 @@ export interface OperatorReviewSettings {
  * it, whether findings publish (`comment`), whether the posted review names
  * its model (`attribution`), or how deeply the pipeline verifies (`effort`).
  */
+// 運用者が管理する範囲（システム既定 → ユーザー → システム）だけから解決した `review.*` の方針設定。
+// レビューが読むリポジトリ自身の `.qwen/settings.json` は対象外とする。
+// 開いた人全員について、指摘を投稿するか（`comment`）、モデル名を表示するか（`attribution`）、どの程度詳しく検証するか（`effort`）を、レビュー対象が決められないようにするため。
 export function operatorReviewSettings(): OperatorReviewSettings {
   // `loadSettings` throws a FatalConfigError when a settings file cannot be
   // READ (or its migration fails) — malformed JSON does not reach that path,
@@ -85,6 +105,13 @@ export function operatorReviewSettings(): OperatorReviewSettings {
   // operator's `high` returns the built-in rule, which is medium on a local
   // target, so that one field can degrade to LESS work. It is disclosed on
   // stderr for exactly that reason rather than being silently absorbed.
+  // `loadSettings` は設定ファイルを読めない場合や移行失敗時に FatalConfigError を投げる。
+  // 壊れた JSON はこの経路ではなく退避して復旧する（「Never crash due to a corrupted settings file」）。
+  // 設定はレビューの最初の計画取得時に読むので、その設定を含むとは限らないファイルの権限一つでレビュー全体が終了しかねない。
+  // そこで既定値に戻し、その旨を知らせる。
+  // 大半はモデル名の表示あり、自動投稿なし、回数上限なしといった保守的な値で、作業は多めになり公開先には書き込まない。
+  // 例外は `effort`。
+  // 運用者の `high` が失われると組み込み規則に戻り、ローカルの対象では medium になって作業量が減り得るため、黙って続けず標準エラーに知らせる。
   let review;
   try {
     review = loadSettings(undefined, { skipWorkspaceSettings: true }).merged
@@ -94,6 +121,9 @@ export function operatorReviewSettings(): OperatorReviewSettings {
     // EPIPE or a closed fd, and this NOTE is incidental to the degrade — a
     // throw here would propagate out of the catch and end the review by the
     // very path added to stop a broken settings file from ending it.
+    // 例外を捕捉する標準エラー出力を使う。
+    // `process.stderr.write` は EPIPE や閉じたファイル記述子で例外になり得る。
+    // 既定値に戻したことを知らせる補足の通知で例外を投げると、壊れた設定からレビューを救うための catch 自体を抜けてレビューを終了させてしまう。
     writeStderrLineSafe(
       `NOTE: review settings could not be loaded (${
         error instanceof Error ? error.message.split('\n')[0] : String(error)
@@ -107,6 +137,9 @@ export function operatorReviewSettings(): OperatorReviewSettings {
   // string is the classic mistake), so each value is re-checked here. A
   // non-boolean `attribution` falls back to the schema default (on); a
   // non-boolean `comment` never enables auto-posting.
+  // 設定の読み込みではフィールドごとの型を検証しない。
+  // 手編集したファイルでは推論上の `boolean` と実際の値が違う場合があり、引用符付きの `"false"` は典型例なので、各値をここで再検査する。
+  // `attribution` が真偽値でなければスキーマの既定値（有効）を使い、`comment` が真偽値でなければ自動投稿を有効にしない。
   const rounds = review?.reverseAuditRounds;
   const approach = review?.approachRounds;
   return {

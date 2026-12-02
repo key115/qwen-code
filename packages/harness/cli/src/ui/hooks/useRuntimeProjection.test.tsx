@@ -606,6 +606,7 @@ describe('useRuntimeProjection', () => {
       delta: { type: 'thinking_delta', thinking },
     });
     // Must match FRAME_INTERVAL_MS / 2 in useRuntimeProjection.ts.
+    // useRuntimeProjection.ts の FRAME_INTERVAL_MS / 2 に合わせる必要があります。
     const WINDOW_MS = 16;
 
     async function setup(toolCalls: ExecutingToolCall[] = []) {
@@ -631,6 +632,10 @@ describe('useRuntimeProjection', () => {
       // the primitives the batcher uses are faked — faking setImmediate or
       // queueMicrotask would hijack React's scheduler and produce spurious
       // act() warnings.
+      // 偽タイマーはマウント後に有効にします。
+      // renderHook 自体は実際のタイマーで動かし、バッチ処理は Date.now と setTimeout を実行時に参照します。
+      // 置き換えるのはバッチ処理が使う関数だけです。
+      // setImmediate や queueMicrotask まで置き換えると React のスケジューラーに影響して、無関係な act() 警告が出ます。
       vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
       act(() => {
         rendered.result.current.controller.startTurn();
@@ -659,6 +664,7 @@ describe('useRuntimeProjection', () => {
         result.current.controller.handleStreamEvent(textDelta('ld'));
       });
       // Buffered: still the leading-edge text.
+      // バッファリング中なので、表示はまだ周期の先頭で反映したテキストのままです。
       expect(result.current.pendingHistoryItems[0]).toMatchObject({
         text: 'Hello',
       });
@@ -688,6 +694,8 @@ describe('useRuntimeProjection', () => {
         result.current.controller.handleStreamEvent(textDelta('ok'));
       });
       // Text start clears the thought synchronously (kind-switch bypass).
+      // テキストの開始は同期的に思考表示を消去します。
+      // 種類が切り替わるため、通常の更新間隔を待ちません。
       expect(result.current.thought).toBeNull();
       expect(result.current.pendingHistoryItems[0]).toMatchObject({
         type: 'gemini',
@@ -700,6 +708,7 @@ describe('useRuntimeProjection', () => {
         );
       });
       // Accumulated thinking was reset by the text apply: no "A" residue.
+      // テキストを反映した時点で思考の蓄積はリセットされ、以前の "A" は残りません。
       expect(result.current.thought).toEqual({
         subject: 'B',
         description: 'fresh',
@@ -734,6 +743,7 @@ describe('useRuntimeProjection', () => {
         vi.advanceTimersByTime(WINDOW_MS * 4);
       });
       // The trailing timer must not resurrect the pending item.
+      // 周期末のタイマーで保留項目が復活しないことを確認します。
       expect(result.current.pendingHistoryItems).toHaveLength(0);
     });
 
@@ -984,6 +994,7 @@ describe('useRuntimeProjection', () => {
         result.current.controller.handleStreamEvent(textDelta('first'));
       });
       // New request starts inside the same throttle window.
+      // 同じスロットリング期間内に新しいリクエストが始まります。
       act(() => {
         result.current.controller.handleRequestStart();
       });
@@ -1008,6 +1019,7 @@ describe('useRuntimeProjection', () => {
         result.current.controller.finishTurn();
       });
       // flushPendingToHistory drained the buffer into history first.
+      // flushPendingToHistory が先にバッファーの内容を履歴へ移しました。
       expect(addItem).toHaveBeenCalledWith({
         type: 'gemini',
         text: 'shown dropped',

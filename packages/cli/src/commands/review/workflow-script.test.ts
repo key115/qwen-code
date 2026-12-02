@@ -37,6 +37,16 @@ import {
 //
 // The runtime's option allowlist (workflow-sandbox.ts): a key outside it is
 // a typo the sandbox refuses at dispatch, so it must be refused here.
+// 生成スクリプトを解析するだけでなく実際に動かすため、ロジックを定数として固定し、担当者一覧だけを差し込む。
+// 各テストは buildReviewWorkflowScript の実出力を使い、ループの異常も一覧のシリアライズの誤りも検出する。
+// core が公開していない createWorkflowSandbox をテストのためだけにパッケージ越しに公開せず、workflow-sandbox.ts の実行形式を再現する。
+// meta ブロックは純粋なリテラルとして解析後に取り除き、本文に実行可能な meta を渡さない。
+// 本文は厳格モードの非同期即時実行関数で動かし、未宣言変数への代入は実際と同じく例外にする。
+// vm コンテキストにはテストで代用したグローバルだけを与え、ホスト専用の setTimeout などは実環境と同じく使えない。
+// agent スタブも実際のオプション検査を使う。
+// 新しい vm には本物の Date があるため、日付・乱数の禁止はソースを検査する。
+// また非公開の meta パーサーは再現せず、リテラルの純粋性を下でソースに対して確認する。
+// オプションは実環境の許可リストに合わせ、未知のキーをここでも拒否する。
 const KNOWN_AGENT_OPTS = [
   'label',
   'phase',
@@ -67,6 +77,8 @@ async function runScript(
   // The runtime's gates: an unknown option is refused, an empty workingDir
   // is not "no pin", and workingDir together with isolation is a
   // contradiction about who owns the directory's lifetime.
+  // 実環境と同様、未知のオプションを拒否し、空の workingDir は作業先の指定なしと見なさない。
+  // workingDir と isolation の併用はディレクトリの寿命をどちらが管理するか矛盾する。
   const agent = async (prompt: string, opts: Record<string, unknown>) => {
     const options = opts ?? {};
     for (const key of Object.keys(options)) {
@@ -92,6 +104,8 @@ async function runScript(
   };
   // Mirrors the runtime's errors-as-data contract: a thunk that rejects
   // becomes a `null` element, and the call itself never rejects.
+  // 実環境と同じくエラーをデータとして扱う。
+  // 遅延実行する関数が失敗するとその要素を null にし、全体の呼び出しは reject しない。
   const parallel = async (thunks: Array<() => Promise<unknown>>) =>
     Promise.all(thunks.map((t) => t().catch(() => null)));
   const phase = (title: string): void => {
@@ -104,8 +118,11 @@ async function runScript(
   // Strip the meta block exactly like the runtime does — it is parsed as a
   // pure literal there, never executed, so the body must run with no `meta`
   // binding either.
+  // 実環境と同じく meta ブロックを取り除く。
+  // そこで純粋なリテラルとして解析し実行はしないので、本文でも meta という束縛を参照できないようにする。
   const body = script.slice(script.indexOf('\n};') + '\n};'.length);
   // The runtime's wrapper: an async IIFE under 'use strict'.
+  // 実環境のラッパーは 'use strict' で動作する非同期の即時実行関数。
   const wrapped = `(async () => {'use strict';\n${body}\n})()`;
   const context = vm.createContext({ agent, parallel, phase, log });
   const result: unknown = await new vm.Script(wrapped).runInContext(context);
@@ -125,6 +142,7 @@ describe('the generated review batch script', () => {
     const metaBlock = script.slice(0, script.indexOf('\n};') + 3);
     // `meta` is read before anything executes, so it may hold no variable,
     // call, spread or interpolation.
+    // meta は何も実行する前に読むため、変数、関数呼び出し、スプレッド、文字列補間を含められない。
     expect(metaBlock).not.toMatch(/\$\{|\bfunction\b|\.\.\./);
   });
 
@@ -135,6 +153,7 @@ describe('the generated review batch script', () => {
     expect(script).not.toContain('new Date');
     // The sandbox's safeDate throws on these forms too, and the vm harness
     // cannot stand in for it — a fresh context carries a working Date.
+    // サンドボックスの safeDate はこれらの形式でも例外を送出するが、新しい vm コンテキストでは Date が動作するため、このテスト用の仕組みで代用できない。
     expect(script).not.toContain('Date.parse');
     expect(script).not.toContain('Date.UTC');
     expect(script).not.toMatch(/\bDate\s*\(/);
@@ -170,6 +189,8 @@ describe('the generated review batch script', () => {
     try {
       // Neither dispatch can finish until the test releases the barrier.
       // A serial await loop reaches this assertion with only its first agent.
+      // テスト側が待機を解除するまでどちらの起動も終了できない。
+      // 直列に await するループなら、ここに到達した時点では最初の担当者しか起動していない。
       expect(started).toEqual(['PROMPT-1a', 'PROMPT-2']);
       expect(completed).toEqual([]);
     } finally {
@@ -186,6 +207,9 @@ describe('the generated review batch script', () => {
     // awkward characters are here because the roster reaches the script
     // through JSON embedded in JavaScript source, where a stray backtick,
     // backslash or `${` would previously have ended the literal.
+    // プロンプトは CLI が算出した値としてファイルに格納する。
+    // スクリプトはその内容を読み直したり、前後の空白を取り除いたり、囲んだり注釈を加えたりしない。
+    // JavaScript ソース中に JSON として埋め込む際、バッククォート、バックスラッシュ、補間の開始記号などがリテラルを途中で終わらせていたため、そのような文字を含めて確認する。
     const tricky: WorkflowAgentSpec[] = [
       {
         key: 'x',
@@ -211,6 +235,9 @@ describe('the generated review batch script', () => {
     // prompts and makes the A/B between the two paths unreadable. Both
     // dispatch branches are exercised: the worktree-pinned shape and the
     // shape a review without a worktree takes.
+    // 手動起動では SKILL.md、TYPE_NOTE、レジストリの明示的ツール一覧に従い、subagent_type に review-agent を指定する。
+    // 全能力を引き継ぐ既定の general-purpose など別の型では、同じプロンプトでも違うエージェントが走り、両方式を比較できない。
+    // 専用ワークツリーに固定する場合と、ワークツリーがない場合の両方で確かめる。
     for (const script of [
       buildReviewWorkflowScript(AGENTS),
       buildReviewWorkflowScript(AGENTS, '/tmp/review-pr-42'),
@@ -233,6 +260,8 @@ describe('the generated review batch script', () => {
   // The pin is the whole reason a worktree review may take this path at all.
   // Without it every dispatched agent reads the user's main checkout and
   // reports findings that describe the wrong tree — plausibly, and at length.
+  // 作業先を固定できるからこそ、ワークツリーを使うレビューもこの経路を選べる。
+  // 指定がなければ各担当者が利用者のメインのチェックアウトを読み、もっともらしく詳しくても違うツリーに対する指摘を返してしまう。
   it('pins every agent to the review worktree when the plan has one', async () => {
     const { dispatched } = await runScript(
       buildReviewWorkflowScript(AGENTS, '/tmp/review-pr-42'),
@@ -244,6 +273,7 @@ describe('the generated review batch script', () => {
         '/tmp/review-pr-42',
       );
       // Mutually exclusive with the pin; passing both fails every dispatch.
+      // 作業先の固定とは相互に排他的で、両方を渡すとすべての起動が失敗する。
       expect((d.opts as { isolation?: unknown }).isolation).toBeUndefined();
     }
   });
@@ -251,6 +281,8 @@ describe('the generated review batch script', () => {
   // `agent({workingDir})` refuses an empty string rather than reading it as
   // "no pin", so a review with no worktree must omit the key entirely — not
   // pass null, '' or undefined under it.
+  // agent({workingDir}) は空文字列を作業先の指定なしと扱わずに拒否する。
+  // ワークツリーがない場合は null、空文字列、undefined を渡すのでなく、キー自体を省く。
   it('omits the pin entirely for a review with no worktree', async () => {
     for (const absent of [undefined, '']) {
       const { dispatched } = await runScript(
@@ -269,10 +301,16 @@ describe('the generated review batch script', () => {
   // dimension. The coverage gate cannot see this class — it asserts
   // launches, and a dead agent WAS launched — so the script itself is the
   // consumer, and names the missing role.
+  // 必須の担当者が停止したら、その人の分だけ結果を減らすのではなく工程全体を失敗にする。
+  // 計画の担当者一覧は必要な観点を表すので、一つ抜けたまま返せば、その観点を欠くレビューが完了したように見える。
+  // 確認処理が検査するのは起動の有無であり、停止した担当者も起動はしている。
+  // このためスクリプト自身が検出し、欠けた役割名を知らせる。
   it('rejects, naming the agent, when a dispatched agent returned nothing', async () => {
     // parallel() reports a dead dispatch as a null element rather than
     // throwing. A script that ignored that would return a short findings list
     // with no sign a dimension went unreviewed.
+    // parallel() は起動した処理の停止を例外でなく null 要素で表す。
+    // 見逃すと、未確認の観点があったことを示さずに短い指摘一覧を返す。
     await expect(
       runScript(buildReviewWorkflowScript(AGENTS), async (prompt) => {
         if (prompt === 'PROMPT-2') throw new Error('agent died');
@@ -298,6 +336,9 @@ describe('the generated review batch script', () => {
     // assert a complete fan-out while one dimension contributed nothing, and
     // Step 3D cannot catch it — the agent was launched, so a transcript
     // exists.
+    // GOAL モードでは、作業メモだけの最終メッセージや分析途中の打ち切りなど、内部用の文面を取り除くと何も残らない状態で正常終了しうる。
+    // null 判定では通ってしまうが、配布完了と数えれば成果のない観点を含む分担を完了扱いにする。
+    // 起動自体はされて記録があるため、ステップ 3D では検出できない。
     for (const empty of ['', '   ']) {
       await expect(
         runScript(buildReviewWorkflowScript(AGENTS), async (prompt) =>
@@ -338,6 +379,7 @@ describe('the generated review batch script', () => {
     // `buildReviewWorkflowScript([])` is not reachable from the command
     // today, but the guard is what makes "nobody ran" impossible to read as
     // "nothing to report" if it ever becomes reachable.
+    // 現時点でコマンドから buildReviewWorkflowScript([]) を呼ぶ経路はないが、将来呼ばれても「誰も実行されていない」を「報告事項なし」と誤読させないための検査である。
     await expect(
       runScript(buildReviewWorkflowScript([]), async () => 'unused'),
     ).rejects.toThrow(/roster is empty/);
@@ -346,6 +388,7 @@ describe('the generated review batch script', () => {
   it('splices the subagent type as a literal rather than spelling it', () => {
     // The literal comes from the same constant the hand-launched path's
     // TYPE_NOTE reads, so a rename of the builtin agent moves both.
+    // 手動起動時の TYPE_NOTE と同じ定数からリテラルを得るため、組み込みエージェントを改名すると両方に反映される。
     const script = buildReviewWorkflowScript(AGENTS);
     expect(script).toContain(
       `const AGENT_TYPE = ${JSON.stringify(REVIEW_BUILTIN_SUBAGENT_TYPE)};`,
@@ -356,6 +399,9 @@ describe('the generated review batch script', () => {
     // Only the roster literal varies between reviews. If generation ever
     // starts emitting logic, this fails — and the executable guarantee above
     // stops covering what actually ships.
+    // レビューごとに変わるのは担当者一覧のリテラルだけ。
+    // 生成側がロジックを書き出すようになればここで失敗する。
+    // 上のテストで実行したロジックが、実際に配布するものを保証できなくなるためである。
     const script = buildReviewWorkflowScript(AGENTS);
     expect(script.endsWith(FAN_OUT_BODY)).toBe(true);
     const generated = script.slice(0, script.length - FAN_OUT_BODY.length);
@@ -367,6 +413,8 @@ describe('the generated review batch script', () => {
 // The harness mirrors the runtime allowlist, so it has to accept what the
 // runtime accepts: otherwise the first generated script to use one of these
 // options fails here while production runs it.
+// テスト用の実行環境は実環境の許可リストを再現するので、実環境が認める値を受理する必要がある。
+// そうでなければ本番で使えるオプションを生成スクリプトが初めて使ったところで、テストだけが失敗する。
 describe('the review harness option mirror', () => {
   it('accepts the effort and disallowedTools options the runtime accepts', async () => {
     const script = [

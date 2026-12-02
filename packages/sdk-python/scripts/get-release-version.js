@@ -140,6 +140,9 @@ async function getAllVersionsFromPyPI() {
   // Yanked versions still occupy PyPI slots (re-upload fails), so allVersions
   // includes them for conflict detection. The filtered list excludes yanked
   // versions so base-version computation uses only live releases.
+  // 取り下げられたバージョンも PyPI では再アップロードできないため、競合を検出する
+  // allVersions には含める。基準バージョンの計算に使う一覧からは除き、公開中のリリースだけ
+  // を対象とする。
   const versions = allVersions.filter((version) => {
     const files = releases[version];
     if (Array.isArray(files) && files.length > 0) {
@@ -222,6 +225,8 @@ function getNextBaseVersion(versions) {
 
   // On first release (no stable versions on PyPI), use the pyproject.toml
   // version directly instead of incrementing it.
+  // PyPI に安定版がまだない初回リリースでは、pyproject.toml のバージョンを繰り上げず、
+  // そのまま使う。
   if (stableVersions.length === 0) {
     return stableBaseline;
   }
@@ -263,6 +268,9 @@ function isTimeoutError(error) {
   // Node.js execSync timeout: `code` is 'ETIMEDOUT' on POSIX; on some
   // versions/platforms `killed` is true with signal 'SIGTERM' or null.
   // Match the pattern used in packages/core/src/utils/pdf.ts.
+  // Node.js の execSync がタイムアウトした場合、POSIX では code が 'ETIMEDOUT' となる。
+  // 一部のバージョンやプラットフォームでは killed が true で、signal が 'SIGTERM' または
+  // null となる。packages/core/src/utils/pdf.ts と同じ判定を使う。
   return (
     error.code === 'ETIMEDOUT' ||
     (error.killed === true &&
@@ -313,6 +321,8 @@ async function getReleaseState(
   } catch (error) {
     // Timeout check must precede isExpectedMissingGitHubRelease — a timed-out
     // process may emit partial stderr matching "release not found".
+    // タイムアウトしたプロセスの不完全な標準エラー出力が "release not found" に一致すること
+    // がある。isExpectedMissingGitHubRelease を呼ぶ前にタイムアウトを確認する。
     if (isTimeoutError(error)) {
       throw new Error(
         `gh release view timed out after ${NETWORK_COMMAND_TIMEOUT_MS / 1000}s checking "${fullTag}" — GitHub API may be unavailable`,

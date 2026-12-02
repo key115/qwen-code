@@ -20,15 +20,21 @@ import {
 } from '../../services/commandMetadata.js';
 
 // Type alias for improved type safety based on actual fzf result structure
+//
+// 日本語
+// fzf の実際の結果の構造に合わせ、型安全性を高めるための型エイリアス。
 type FzfCommandResult = {
   item: string;
   start: number;
   end: number;
   score: number;
-  positions?: number[]; // Optional - fzf doesn't always provide match positions depending on algorithm/options used
+  positions?: number[]; // Optional - fzf doesn't always provide match positions depending on algorithm/options used（fzf が一致位置を返すかどうかはアルゴリズムやオプションに依存するため、省略できる。）
 };
 
 // Interface for FZF command cache entry
+//
+// 日本語
+// FZF のコマンドキャッシュ項目のインターフェース。
 interface FzfCommandCacheEntry {
   fzf: AsyncFzf<string[]>;
   commandMap: Map<string, SlashCommand>;
@@ -37,9 +43,15 @@ interface FzfCommandCacheEntry {
 const debugLogger = createDebugLogger('SLASH_COMPLETION');
 
 // Utility function to safely handle errors without information disclosure
+//
+// 日本語
+// 情報を不用意に開示せず、エラーを安全に処理するための補助関数。
 function logErrorSafely(error: unknown, context: string): void {
   if (error instanceof Error) {
     // Log full error details securely for debugging
+    //
+    // 日本語
+    // デバッグ用にエラーの詳細を安全にログへ記録する。
     debugLogger.error(`[${context}]`, error);
   } else {
     debugLogger.error(`[${context}] Non-error thrown:`, error);
@@ -364,6 +376,9 @@ function useCommandSuggestions(
         if (signal.aborted) return;
 
         // Safety check: ensure leafCommand and completion exist
+        //
+        // 日本語
+        // leafCommand と completion がともに存在することを確かめる。
         if (!leafCommand?.completion) {
           debugLogger.warn(
             'Attempted argument completion without completion function',
@@ -442,6 +457,9 @@ function useCommandSuggestions(
             });
         } else {
           // Use fuzzy search for non-empty partial queries with fallback
+          //
+          // 日本語
+          // 部分入力があればあいまい検索を使い、必要に応じて代替手段に切り替える。
           const fzfInstance = getFzfForCommands(commandsToSearch);
           if (fzfInstance) {
             try {
@@ -489,6 +507,9 @@ function useCommandSuggestions(
             }
           } else {
             // Fallback to prefix-based filtering when fzf instance creation fails
+            //
+            // 日本語
+            // fzf インスタンスを作成できなければ、前方一致で絞り込む。
             rankedSuggestions = getPrefixSuggestions(commandsToSearch, partial);
           }
         }
@@ -554,6 +575,9 @@ function useCompletionPositions(
     const { hasTrailingSpace, partial, exactMatchAsParent } = parserResult;
 
     // Set completion start/end positions
+    //
+    // 日本語
+    // 補完範囲の開始位置と終了位置を設定する。
     if (hasTrailingSpace || exactMatchAsParent) {
       return { start: query.length, end: query.length };
     } else if (partial) {
@@ -630,12 +654,18 @@ export function useSlashCompletion(props: UseSlashCompletionProps): {
   const [completionEnd, setCompletionEnd] = useState(-1);
 
   // Simplified cache for AsyncFzf instances - WeakMap handles automatic cleanup
+  //
+  // 日本語
+  // AsyncFzf インスタンスの簡易キャッシュ。WeakMap が自動で後片付けする。
   const fzfInstanceCache = useMemo(
     () => new WeakMap<readonly SlashCommand[], FzfCommandCacheEntry>(),
     [],
   );
 
   // Helper function to create or retrieve cached AsyncFzf instance for a command level
+  //
+  // 日本語
+  // コマンドの各階層の AsyncFzf をキャッシュから取得し、なければ作成する補助関数。
   const getFzfForCommands = useMemo(
     () => (commands: readonly SlashCommand[]) => {
       if (!commands || commands.length === 0) {
@@ -643,6 +673,9 @@ export function useSlashCompletion(props: UseSlashCompletionProps): {
       }
 
       // Check if we already have a cached instance
+      //
+      // 日本語
+      // キャッシュにインスタンスがすでにあるかを調べる。
       const cached = fzfInstanceCache.get(commands);
       if (cached) {
         return cached;
@@ -680,6 +713,9 @@ export function useSlashCompletion(props: UseSlashCompletionProps): {
         };
 
         // Cache the instance - WeakMap will handle automatic cleanup
+        //
+        // 日本語
+        // インスタンスをキャッシュし、後片付けは WeakMap に任せる。
         fzfInstanceCache.set(commands, instance);
 
         return instance;
@@ -692,6 +728,9 @@ export function useSlashCompletion(props: UseSlashCompletionProps): {
   );
 
   // Memoized helper function for prefix-based filtering to improve performance
+  //
+  // 日本語
+  // 前方一致の絞り込みを高速にするため、補助関数をメモ化する。
   const getPrefixSuggestions = useMemo(
     () => (commands: readonly SlashCommand[], partial: string) => {
       const rankedMatches = commands.flatMap((cmd, index) => {
@@ -735,6 +774,9 @@ export function useSlashCompletion(props: UseSlashCompletionProps): {
   );
 
   // Use extracted hooks for better separation of concerns
+  //
+  // 日本語
+  // 処理ごとに抽出したフックに分け、役割を明確にする。
   const parserResult = useCommandParser(query, slashCommands);
   const { suggestions: hookSuggestions, isLoading } = useCommandSuggestions(
     parserResult,
@@ -750,6 +792,9 @@ export function useSlashCompletion(props: UseSlashCompletionProps): {
   const { isPerfectMatch } = usePerfectMatch(parserResult);
 
   // Clear internal state when disabled
+  //
+  // 日本語
+  // 無効になったら内部状態をクリアする。
   useEffect(() => {
     if (!enabled) {
       setSuggestions([]);
@@ -761,6 +806,9 @@ export function useSlashCompletion(props: UseSlashCompletionProps): {
   }, [enabled, setSuggestions, setIsLoadingSuggestions, setIsPerfectMatch]);
 
   // Update external state only when enabled
+  //
+  // 日本語
+  // 有効な場合にだけ外部の状態を更新する。
   useEffect(() => {
     if (!enabled || query === null) {
       return;

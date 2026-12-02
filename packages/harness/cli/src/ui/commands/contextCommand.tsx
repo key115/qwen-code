@@ -9,6 +9,7 @@
  * @fileoverview /context slash command — visualizes the current context
  * window usage as a coloured progress bar with per-category token breakdown.
  */
+// /context はコンテキストウィンドウの使用率を色付きの進捗バーで示し、分類別のトークン数も表示する。
 
 import { systemPromptToText } from '@qwen-code/core';
 import {

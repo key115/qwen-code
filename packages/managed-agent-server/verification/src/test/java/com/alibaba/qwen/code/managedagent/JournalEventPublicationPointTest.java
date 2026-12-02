@@ -66,6 +66,8 @@ class JournalEventPublicationPointTest {
 
     // The store-side handoff is pinned here with a stand-in; the LiteTopic
     // mapping of the published record is covered by LiteTopicEventTransportTest.
+    // ここでは代替実装でストア側の引き渡しを検証する。公開されたレコードを LiteTopic にマッピングする
+    // 処理は LiteTopicEventTransportTest で確認する。
     @MockitoBean
     private JournalEventTransport journalEventTransport;
 
@@ -111,6 +113,8 @@ class JournalEventPublicationPointTest {
 
         // A replayed commit returns the original receipt before the
         // publication point, so the transport is not invoked a second time.
+        // 再生したコミットは公開処理に到達する前に元の受領記録を返すため、トランスポートが 2
+        // 度目に呼ばれることはない。
         mvc.perform(post(base + "/transactions:commit")
                         .header(TenantContextFilter.HEADER, TENANT)
                         .header(ManagedSessionStoreModels.WRITER_TOKEN_HEADER,

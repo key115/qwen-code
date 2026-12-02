@@ -61,6 +61,9 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
  * H5b/H5c: the control plane's channel service against the real stores on
  * H2 and a recording Hosted Harness that answers the channel operations
  * the way the hosted funnel does.
+ *
+ * H5b／H5c。H2 上の本物のストアと呼び出しを記録する Hosted Harness を使い、コントロールプレーン
+ * のチャネルサービスを検証する。Harness はホスト型の共通経路と同じようにチャネル操作に応答する。
  */
 @SpringBootTest(properties = {
         "spring.datasource.url=jdbc:h2:mem:managed-channel-service;"
@@ -74,7 +77,9 @@ class ManagedChannelServiceTest {
     private static final String TENANT = UUID.randomUUID().toString();
     private static final String WORKSPACE = "ws-channel";
     private static final String ACTOR = "channel-owner";
-    /** Per test: the H2 database outlives the test, and generations only move forward. */
+    /** Per test: the H2 database outlives the test, and generations only move forward.
+     * H2 データベースはテスト終了後も残り、世代は前にしか進まないので、テストごとに設定する。
+     */
     private String channel;
 
     @Autowired
@@ -121,6 +126,10 @@ class ManagedChannelServiceTest {
                 // receipts in the record body; the recording Harness mirrors
                 // both projections. The partial revision carries the receipts
                 // committed so far, not only the delivered one.
+                // セッションストアは、コミットしたリビジョンの配送行を同じトランザクションで反映し、
+                // 各セグメントの受領記録はレコード本体に書く。記録用 Harness はこの両方の投影を再現する。
+                // partial のリビジョンには最後に配送した分だけでなく、その時点までにコミットされた受領記録が
+                // すべて入る。
                 jdbc.update("UPDATE ma_session_record"
                                 + " SET delivery_state = ? WHERE tenant_id = ?"
                                 + " AND session_id = ? AND record_id = ?",
@@ -176,6 +185,8 @@ class ManagedChannelServiceTest {
                 .isEqualTo(first.inputId());
         // The route's Session exists, bound to the registered Workspace,
         // and the binding row names it.
+        // ルートのセッションが存在し、登録済みワークスペースに関連付けられている。また、バインディング行
+        // がそのセッションを指している。
         assertThat(instances.findBinding(TENANT, channel, first.routeId()))
                 .isPresent()
                 .get()
@@ -184,10 +195,13 @@ class ManagedChannelServiceTest {
         assertThat(instances.sessionStatus(TENANT, first.sessionId()))
                 .isEqualTo("ACTIVE");
         // The ingress row is admitted with the input it committed.
+        // 受信行は、自身がコミットした入力とともに受理される。
         assertThat(route("1700:42").state()).isEqualTo("admitted");
 
         // A provider redelivery: the same identity, the same input, no
         // second Session and no second ingress row.
+        // プロバイダーからの再配送では同じ識別情報で同じ入力に解決され、2 つ目のセッションも受信行も作ら
+        // れない。
         InboundAdmission again = service.submitInbound(TENANT, channel,
                 event(1, "1700:42", "check the build"));
         assertThat(again.inputId()).isEqualTo(first.inputId());
@@ -197,6 +211,7 @@ class ManagedChannelServiceTest {
 
         // A second real message with identical text is a second input on
         // the same Session.
+        // 実際に別のメッセージなら、本文が同じでも同じセッションの 2 件目の入力となる。
         InboundAdmission second = service.submitInbound(TENANT, channel,
                 event(1, "1700:43", "check the build"));
         assertThat(second.inputId()).isNotEqualTo(first.inputId());
@@ -281,6 +296,8 @@ class ManagedChannelServiceTest {
         // The Harness committed, the control plane died before marking the
         // row admitted: the retry re-drives the same operation and the
         // Harness answers the original admission.
+        // Harness がコミットした後、行を受理済みにする前にコントロールプレーンが停止した。
+        // 再試行は同じ操作を再送し、Harness は最初の受付結果を返す。
         harness.loseAnswerOnce = true;
         assertThatThrownBy(() -> service.submitInbound(TENANT, channel,
                 event(1, "1700:50", "hello")))
@@ -301,6 +318,7 @@ class ManagedChannelServiceTest {
                 .isInstanceOf(ManagedAgentException.class)
                 .hasMessageContaining("account generation");
         // A re-key is registered first; then the old generation is stale.
+        // 新しいキーで登録を先に済ませると、それまでの世代が古くなる。
         service.register(TENANT, channel, register(2));
         InboundAdmission rolled = service.submitInbound(TENANT, channel,
                 event(2, "1800:1", "two"));
@@ -362,6 +380,7 @@ class ManagedChannelServiceTest {
         assertThat(instances.findClaim(TENANT, channel, deliveryId))
                 .isPresent();
         // The record is sending now, so a second claim finds nothing.
+        // レコードはすでに sending なので、2 回目の処理権取得では対象が見つからない。
         assertThat(service.claimDeliveries(TENANT, channel, 16).deliveries())
                 .isEmpty();
 
@@ -373,6 +392,7 @@ class ManagedChannelServiceTest {
         assertThat(harness.operations.getLast().get("kind"))
                 .isEqualTo("segment_receipt");
         // A replayed receipt answers the same state.
+        // 同じ受領記録を再送しても、同じ状態を返す。
         assertThat(service.receipt(TENANT, channel, deliveryId,
                 new ReceiptRequest("accepted", 0, "<m1@example.com>",
                         1_750_000_000_000L)).state()).isEqualTo("delivered");
@@ -403,6 +423,7 @@ class ManagedChannelServiceTest {
         assertThat(claimed.deliveries()).hasSize(1);
         assertThat(claimed.deliveries().getFirst().segments()).hasSize(3);
         // The claim plans every segment, not just the first unsent one.
+        // 処理権取得時には、最初の未送信分だけでなく全セグメントを計画する。
         assertThat(segmentLedger.list(TENANT, channel, deliveryId))
                 .extracting(SegmentLedger::segmentId)
                 .containsExactly(deliveryId + ":0", deliveryId + ":1",
@@ -413,6 +434,8 @@ class ManagedChannelServiceTest {
 
         // Each receipt lands on its own segment; the line stays partial
         // until the last segment is receipted.
+        // 各受領記録は該当するセグメントに反映し、最後のセグメントの受領を確認するまで配送行は partial
+        // を維持する。
         assertThat(service.receipt(TENANT, channel, deliveryId,
                 new ReceiptRequest("accepted", 0, "<m0@example.com>", null))
                 .state()).isEqualTo("partial");
@@ -430,6 +453,7 @@ class ManagedChannelServiceTest {
                 .containsExactly("<m0@example.com>", "<m1@example.com>",
                         "<m2@example.com>");
         // The public read model exposes every segment with its own receipt.
+        // 公開の読み取りモデルでは、各セグメントと、それぞれに対応する受領記録を確認できる。
         PublicChannelDelivery viewed = service.getDelivery(TENANT, ACTOR,
                 channel, deliveryId);
         assertThat(viewed.segments())
@@ -444,6 +468,7 @@ class ManagedChannelServiceTest {
                 .extracting(PublicChannelDeliverySegment::ordinal)
                 .containsExactly(0, 1, 2);
         // The singular fields name the first segment of the array.
+        // 単数形のフィールドは配列の先頭セグメントを表す。
         assertThat(viewed.segmentId())
                 .isEqualTo(viewed.segments().getFirst().segmentId());
         assertThat(viewed.ordinal())
@@ -452,6 +477,8 @@ class ManagedChannelServiceTest {
                 .data().getFirst().segments()).hasSize(3);
         // The mirrored record body carries one provider id per ordinal, as
         // the adapter sent them, not a single constant on every segment.
+        // 反映されたレコード本体には、アダプターが送ったとおりに各通し番号ごとのプロバイダー ID
+        // を記録する。全セグメントに同じ定数を入れない。
         assertThat(recordSegmentReceipts(admitted.sessionId(), deliveryId))
                 .containsExactly("<m0@example.com>", "<m1@example.com>",
                         "<m2@example.com>");
@@ -509,6 +536,9 @@ class ManagedChannelServiceTest {
         // A counting wrapper over the real ledger: the page read must batch the
         // segments in one listByDelivery call, never fall back to a per-row
         // list. Reverting listDeliveries to per-row reads reds this case.
+        // 本物の台帳を呼び出し回数を数えるラッパーで囲む。ページ読み取りは 1 回の listByDelivery
+        // で各セグメントをまとめて読み、行ごとの一覧取得には戻らない。listDeliveries を行ごとの読み取り
+        // に戻すと失敗する。
         java.util.concurrent.atomic.AtomicInteger listCalls =
                 new java.util.concurrent.atomic.AtomicInteger();
         java.util.concurrent.atomic.AtomicInteger batchCalls =
@@ -563,6 +593,8 @@ class ManagedChannelServiceTest {
         // The Harness committed every segment receipt and the delivered
         // line, but the control plane died before mirroring them into the
         // segment ledger.
+        // Harness は全セグメントの受領記録と delivered の行をコミットしたが、コントロールプレーンは
+        // セグメント台帳への反映前に停止した。
         mirrorSegmentReceipts(admitted.sessionId(), deliveryId, 3);
         jdbc.update("UPDATE ma_session_record SET delivery_state='delivered'"
                         + " WHERE tenant_id=? AND session_id=? AND record_id=?",
@@ -580,6 +612,8 @@ class ManagedChannelServiceTest {
                 .extracting(row -> row.state()).isEqualTo("delivered");
         // The delivery-level representative receipt is the last segment's,
         // not the first: a first-wins fold would persist m0 here.
+        // 配送全体を代表する受領記録は最後のセグメントのものである。先頭を優先する集約なら、ここに m0
+        // が保存されてしまう。
         assertThat(service.ledger(TENANT, channel, deliveryId)).get()
                 .extracting(row -> row.providerReceipt())
                 .isEqualTo("<m2@example.com>");
@@ -597,16 +631,23 @@ class ManagedChannelServiceTest {
                 new ReceiptRequest("accepted", 0, "<m0@example.com>", null));
         // The committed record now holds segment 0's receipt, as the Session
         // store writes it with the partial revision.
+        // セッションストアが partial のリビジョンとともに書く形式で、コミット済みレコードにセグメント 0
+        // の受領記録が入った。
         mirrorSegmentReceipts(admitted.sessionId(), deliveryId, 1);
         // A reconnecting adapter polls again: the partial delivery must be
         // handed back, not rejected because its first unsent segment moved
         // past ordinal 0 while the delivery row still names ordinal 0.
+        // 再接続したアダプターがもう一度ポーリングしたら、途中まで配送した項目を再び渡す必要がある。
+        // 配送行がまだ通し番号 0 を指し、最初の未送信セグメントはすでに 0 より先でも、その理由で拒否して
+        // はならない。
         ClaimResponse resumed = service.claimDeliveries(TENANT, channel, 16);
         assertThat(resumed.deliveries()).hasSize(1);
         assertThat(resumed.deliveries().getFirst().deliveryId())
                 .isEqualTo(deliveryId);
         // The re-claim hands back only the segments still unsent; the
         // receipted ordinal 0 is never re-handled to the adapter.
+        // 処理権の再取得では未送信のセグメントだけを返す。受領記録がある通し番号 0 を再びアダプターに
+        // 渡すことはない。
         assertThat(resumed.deliveries().getFirst().segments())
                 .extracting(ClaimedSegment::ordinal)
                 .containsExactly(1, 2);
@@ -625,6 +666,8 @@ class ManagedChannelServiceTest {
         // The record carries receipts on the first two segments; the segment
         // rows the claim created are gone, as for a delivery claimed before
         // the segment ledger existed.
+        // レコードは先頭 2 セグメントの受領記録を持つが、処理権取得で作られたセグメント行は存在しない。
+        // セグメント台帳の導入前に取得した配送に相当する。
         mirrorSegmentReceipts(admitted.sessionId(), deliveryId, 2);
         jdbc.update("DELETE FROM ma_channel_segment WHERE tenant_id=?"
                         + " AND channel_id=?",
@@ -662,6 +705,10 @@ class ManagedChannelServiceTest {
         // COALESCE(?, provider_receipt_json), so a preset value would survive
         // whatever the gate forwards and the assertion below would not pin the
         // gate's one durable write.
+        // クラッシュ時の途中状態。全セグメントの受領記録が成立したが、配送行を delivered にする最後の
+        // 段階だけ失敗し、台帳は partial のままである。走査は partial の行も取得する。配送全体の受領記録
+        // も消去しておく。遷移では COALESCE(?, provider_receipt_json) で書くため、以前の値が残るとガード
+        // が何を渡しても残り、下の検査がガードによる唯一の永続書き込みを検証できなくなる。
         jdbc.update("UPDATE ma_delivery SET transport_state = 'partial',"
                         + " provider_receipt_json = NULL"
                         + " WHERE tenant_id = ? AND delivery_id = ?",
@@ -672,6 +719,7 @@ class ManagedChannelServiceTest {
                         "<m2@example.com>");
         expire(deliveryId);
         // A plain store, not the autowired CGLIB proxy, so Mockito can spy it.
+        // Mockito でスパイにできるよう、自動配線の CGLIB プロキシでなくストア自体を使う。
         JdbcChannelInstanceStore observing = org.mockito.Mockito.spy(
                 new JdbcChannelInstanceStore(jdbc));
         ManagedChannelService observingService = new ManagedChannelService(
@@ -685,6 +733,10 @@ class ManagedChannelServiceTest {
         // and never reads this delivery's record body. Removing the gate reds
         // here: the LONGTEXT read would run on every sweep. Scoped to this
         // session — the sweep also converges other tests' expired claims.
+        // 台帳に全セグメントと各受領記録がそろっているため、照合処理はその情報だけで遅れている配送行を
+        // 同期し、この配送のレコード本体は読まない。ガードを外すと毎回の走査が LONGTEXT を読み、
+        // この検査が失敗する。他のテストが残した期限切れ処理権も走査されるので、検証はこのセッションに
+        // 限る。
         org.mockito.Mockito.verify(observing, org.mockito.Mockito.never())
                 .readResource(org.mockito.ArgumentMatchers.eq(TENANT),
                         org.mockito.ArgumentMatchers.eq(admitted.sessionId()),
@@ -708,6 +760,8 @@ class ManagedChannelServiceTest {
                 new ReceiptRequest("accepted", 0, "<m0@example.com>", null));
         // A null receipt on segment 1 means the record still has something to
         // converge, so the gate keeps the read.
+        // セグメント 1 の受領記録が null なら、レコードから同期すべき内容がまだあり得るため、
+        // ガードは読み取りを省略しない。
         mirrorSegmentReceipts(admitted.sessionId(), deliveryId, 1);
         expire(deliveryId);
         JdbcChannelInstanceStore observing = org.mockito.Mockito.spy(
@@ -739,6 +793,8 @@ class ManagedChannelServiceTest {
         // An interrupted plan write left a receipted PREFIX: the tail row is
         // gone while the record is still partial. The ledger's row set alone
         // is not proof of completeness (R5-1).
+        // 計画の書き込みが中断し、先頭の受領済み部分だけが残った。末尾の行はなく、レコードは partial
+        // のままである。台帳に現在ある行だけでは全件がそろっていることを証明できない（R5-1）。
         jdbc.update("DELETE FROM ma_channel_segment WHERE tenant_id = ?"
                         + " AND channel_id = ? AND segment_ordinal = 2",
                 TENANT, channel);
@@ -756,6 +812,9 @@ class ManagedChannelServiceTest {
         // the gate keeps the read and planSegments re-creates the missing row.
         // Removing the gate's completeness check reds here: the prefix would
         // close delivered with 2 rows.
+        // 台帳にあるのは不変の 3 セグメント計画の先頭部分だけなので、ガードは読み取りを行い、
+        // planSegments が欠けた行を作り直す。完全性の検査を削ると先頭 2 行だけで delivered として閉じる
+        // ため、ここで失敗する。
         org.mockito.Mockito.verify(observing, org.mockito.Mockito.atLeastOnce())
                 .readResource(org.mockito.ArgumentMatchers.eq(TENANT),
                         org.mockito.ArgumentMatchers.eq(admitted.sessionId()),
@@ -785,6 +844,8 @@ class ManagedChannelServiceTest {
         // The record already says delivered, but an interrupted plan left only
         // a receipted prefix in the ledger and the line lags. The rows the
         // ledger happens to hold are not proof the plan is whole (R5-1).
+        // レコードはすでに delivered だが、計画の中断で台帳には受領済みの先頭部分しかなく、配送行の状態
+        // も遅れている。台帳にたまたま存在する行は計画全体がそろった証拠にはならない（R5-1）。
         jdbc.update("UPDATE ma_delivery SET transport_state = 'partial',"
                         + " provider_receipt_json = NULL"
                         + " WHERE tenant_id = ? AND delivery_id = ?",
@@ -806,6 +867,9 @@ class ManagedChannelServiceTest {
         // the line closes on the plan's last receipt, not the prefix's.
         // Removing the gate's completeness check reds here: the prefix would
         // close delivered with 2 rows and <m1@example.com>, read never run.
+        // 台帳が不完全なら読み取りを行い、planSegments が末尾を作り直す。配送行は先頭部分の最後でなく、
+        // 計画全体の最後の受領記録で閉じる。完全性の検査を削れば読み取りが起きず、2 行と m1@example.com
+        // に対応する受領記録だけで delivered として閉じ、この検査が失敗する。
         org.mockito.Mockito.verify(observing, org.mockito.Mockito.atLeastOnce())
                 .readResource(org.mockito.ArgumentMatchers.eq(TENANT),
                         org.mockito.ArgumentMatchers.eq(admitted.sessionId()),
@@ -831,6 +895,7 @@ class ManagedChannelServiceTest {
         service.claimDeliveries(TENANT, channel, 16);
         // A delivery claimed before the segment ledger existed: its segment
         // rows are absent when the receipts arrive.
+        // セグメント台帳導入前に処理権を取得した配送。受領記録が届いた時点でセグメント行が存在しない。
         jdbc.update("DELETE FROM ma_channel_segment WHERE tenant_id=?"
                         + " AND channel_id=?",
                 TENANT, channel);
@@ -844,6 +909,7 @@ class ManagedChannelServiceTest {
                 .state()).isEqualTo("delivered");
         // The receipts are durable on the re-planned rows even though the
         // delivery reached a terminal state the reconciler will not revisit.
+        // 配送は終端となり照合処理が再訪しないが、再計画した行に受領記録が永続化されている。
         assertThat(segmentLedger.list(TENANT, channel, deliveryId))
                 .extracting(SegmentLedger::providerReceipt)
                 .containsExactly("<m0@example.com>", "<m1@example.com>",
@@ -867,6 +933,8 @@ class ManagedChannelServiceTest {
         // The crash window with a terminal refusal: every segment receipt
         // landed and the ledger lags at partial, but the record's own settle
         // committed rejected. The record stays the authority.
+        // 終端の拒否を伴うクラッシュ時の状態。全セグメントの受領記録は成立し、台帳は partial
+        // のままだが、レコード自体は rejected で確定している。正本は引き続きレコードである。
         jdbc.update("UPDATE ma_delivery SET transport_state = 'partial',"
                         + " provider_receipt_json = NULL"
                         + " WHERE tenant_id = ? AND delivery_id = ?",
@@ -885,6 +953,8 @@ class ManagedChannelServiceTest {
         observingService.reconcile();
         // A complete receipted ledger does not outrank a terminal refusal: the
         // record read runs and the ledger mirrors rejected, not delivered.
+        // 台帳の受領記録がすべてそろっても、終端の拒否より優先することはない。レコード本体を読み、
+        // 台帳も delivered でなく rejected に合わせる。
         org.mockito.Mockito.verify(observing, org.mockito.Mockito.atLeastOnce())
                 .readResource(org.mockito.ArgumentMatchers.eq(TENANT),
                         org.mockito.ArgumentMatchers.eq(admitted.sessionId()),
@@ -904,6 +974,8 @@ class ManagedChannelServiceTest {
         String deliveryId = admitted.inputId() + ":reply";
         // A pending record whose first segment is deliveryId:0, but a stored
         // delivery row already names a different first segment.
+        // pending のレコードが最初のセグメントを deliveryId:0 としている一方、保存済み配送行は別の先頭
+        // セグメントを示している。
         plannedDelivery(admitted.sessionId(), deliveryId, admitted.routeId(),
                 "The build is green.", 2);
         new JdbcChannelDeliveryRepository(jdbc).findOrCreate(
@@ -913,6 +985,8 @@ class ManagedChannelServiceTest {
                 List.of(new SegmentLedger("other:0", 0, null)));
         // The claim sweep must refuse the conflicting record before planning,
         // so no orphan segment rows persist under the key.
+        // 処理権の走査は計画前に競合するレコードを拒否し、そのキーの下に孤立したセグメント行を残しては
+        // ならない。
         ClaimResponse claimed = service.claimDeliveries(TENANT, channel, 16);
         assertThat(claimed.deliveries()).isEmpty();
         assertThat(segmentLedger.list(TENANT, channel, deliveryId))
@@ -921,6 +995,8 @@ class ManagedChannelServiceTest {
         // The refusal must be durable: the first-segment pre-check settles the
         // record out of the pending set, so a later sweep does not re-import it
         // (verify-pr F1). Removing the pre-check's settle call reds here.
+        // 拒否を永続化する必要がある。先頭セグメントの事前検査でレコードを確定して pending 集合から除外
+        // し、後の走査で取り込み直さない（verify-pr F1）。この確定呼び出しを削ればテストが失敗する。
         assertThat(jdbc.queryForObject("SELECT delivery_state FROM ma_session_record"
                         + " WHERE tenant_id = ? AND session_id = ? AND record_id = ?",
                 String.class, TENANT, admitted.sessionId(), deliveryId))
@@ -937,6 +1013,9 @@ class ManagedChannelServiceTest {
         // The record is partial (segment 0 receipted) while a stored delivery
         // row names a different first segment, so the claim sweep's pre-check
         // refuses it. The partial arm must settle unknown, not cancel.
+        // セグメント 0 の受領が済んでレコードは partial だが、保存済みの配送行は異なる先頭セグメントを
+        // 示すため、処理権走査の事前検査で拒否する。partial の場合はキャンセルせず unknown で確定する
+        // 必要がある。
         mirrorSegmentReceipts(admitted.sessionId(), deliveryId, 1);
         jdbc.update("UPDATE ma_session_record SET delivery_state = 'partial'"
                         + " WHERE tenant_id = ? AND session_id = ? AND record_id = ?",
@@ -950,6 +1029,8 @@ class ManagedChannelServiceTest {
         // partial -> unknown is the admitted step; partial -> cancelled is not
         // in the delivery table. Collapsing the partial arm to cancel_delivery
         // reds here (verify-pr F4).
+        // 配送の遷移表は partial から unknown を認め、partial から cancelled は認めない。partial
+        // の分岐まで cancel_delivery にまとめると失敗する（verify-pr F4）。
         assertThat(jdbc.queryForObject("SELECT delivery_state FROM ma_session_record"
                         + " WHERE tenant_id = ? AND session_id = ? AND record_id = ?",
                 String.class, TENANT, admitted.sessionId(), deliveryId))
@@ -975,6 +1056,7 @@ class ManagedChannelServiceTest {
                 new ReceiptRequest("accepted", 1, "<m1@example.com>", null));
         // The last receipt's record commit lands, but its ledger write fails
         // before the delivery line can move.
+        // 最後の受領記録はレコードにコミットされたが、配送行を進める前に台帳への書き込みが失敗した。
         failing.failNextReceipt = true;
         assertThatThrownBy(() -> failingService.receipt(TENANT, channel,
                 deliveryId, new ReceiptRequest("accepted", 2,
@@ -983,6 +1065,8 @@ class ManagedChannelServiceTest {
         // The delivery must not reach a terminal state: the reconciler skips
         // terminal deliveries, so closing the line here would strand the
         // missing receipt beyond every recovery entry.
+        // 配送をまだ終端にしてはならない。照合処理は終端の配送を読み飛ばすため、ここで閉じると欠けた受領
+        // 記録はどの復旧経路からも取得できなくなる。
         assertThat(service.ledger(TENANT, channel, deliveryId)).get()
                 .extracting(row -> row.state()).isEqualTo("partial");
         assertThat(segmentLedger.list(TENANT, channel, deliveryId))
@@ -990,6 +1074,7 @@ class ManagedChannelServiceTest {
                 .containsExactly("<m0@example.com>", "<m1@example.com>", null);
         // The reconciler still reaches the open delivery and converges the
         // missing receipt from the committed record.
+        // 照合処理は未完了の配送に到達し、欠けた受領記録をコミット済みレコードから復元できる。
         mirrorSegmentReceipts(admitted.sessionId(), deliveryId, 3);
         expire(deliveryId);
         failingService.reconcile();
@@ -1011,6 +1096,8 @@ class ManagedChannelServiceTest {
         service.claimDeliveries(TENANT, channel, 16);
         // The adapter died after sending: the lease settles the delivery
         // unknown without a single segment receipt.
+        // 送信後にアダプターが停止したため、セグメントの受領記録が 1 件もないまま、リースに基づいて配送
+        // を unknown で確定する。
         expire(deliveryId);
         service.reconcile();
         assertThat(service.ledger(TENANT, channel, deliveryId)).get()
@@ -1020,6 +1107,8 @@ class ManagedChannelServiceTest {
         assertThat(resent.possibleDuplicate()).isTrue();
         // The new chain carries every proven-unsent segment, none receipted,
         // keeping each carried segmentId (not a resentId-derived one).
+        // 新しい配送列には未送信と確認できた全セグメントが含まれ、いずれにも受領記録はない。
+        // 各 segmentId は元の値を維持し、resentId から作り直さない。
         assertThat(segmentLedger.list(TENANT, channel, resent.deliveryId()))
                 .extracting(SegmentLedger::segmentId)
                 .containsExactly(deliveryId + ":0", deliveryId + ":1",
@@ -1033,10 +1122,13 @@ class ManagedChannelServiceTest {
         // The persisted plan size is the gate's completeness proof, so the
         // resend path must write the carried count, not zero or the original
         // chain's length.
+        // 永続化する計画件数はガードが完全性を判断する根拠なので、再送時は 0 や元の配送列の全長では
+        // なく、引き継ぐ件数を書く必要がある。
         assertThat(service.ledger(TENANT, channel, resent.deliveryId())).get()
                 .extracting(row -> row.segmentCount()).isEqualTo(3);
         // A replayed resend under the same id matches the stored row and
         // converges rather than conflicting or appending.
+        // 同じ ID で再送をやり直すと保存済みの行に一致し、競合や追加書き込みをせず同じ状態に収束する。
         ResendResponse replayed = service.resend(TENANT, channel, deliveryId);
         assertThat(replayed.deliveryId()).isEqualTo(resent.deliveryId());
         assertThat(segmentLedger.list(TENANT, channel, resent.deliveryId()))
@@ -1058,10 +1150,14 @@ class ManagedChannelServiceTest {
         // body — the data the reconciler rebuilds ledger receipts from. The
         // record body is the only evidence here: deleting the projection's
         // partial arm reds this assertion.
+        // partial のリビジョンでは、コミットした受領記録を本体にも反映する。照合処理はこのデータで台帳の
+        // 受領記録を再構築する。ここでの唯一の証拠はレコード本体であり、投影の partial 分岐を削るとこの
+        // 検査が失敗する。
         assertThat(recordSegmentReceipts(admitted.sessionId(), deliveryId))
                 .containsExactly("<m0@example.com>", null, null);
         // The adapter died mid-send and reports the rest unknown; the partial
         // delivery settles unknown.
+        // 送信中にアダプターが停止して残りを unknown と報告すると、部分配送も unknown で確定する。
         service.receipt(TENANT, channel, deliveryId,
                 new ReceiptRequest("unknown", null, null, null));
         assertThat(service.ledger(TENANT, channel, deliveryId)).get()
@@ -1070,6 +1166,8 @@ class ManagedChannelServiceTest {
         ResendResponse resent = service.resend(TENANT, channel, deliveryId);
         // Only the proven-unsent segments 1 and 2 are carried, keeping their
         // original ids and renumbered densely from 0.
+        // 未送信と確認できたセグメント 1、2 だけを引き継ぐ。元の ID を保持しつつ、通し番号は 0
+        // から隙間なく付け直す。
         assertThat(segmentLedger.list(TENANT, channel, resent.deliveryId()))
                 .extracting(SegmentLedger::segmentId)
                 .containsExactly(deliveryId + ":1", deliveryId + ":2");
@@ -1085,6 +1183,9 @@ class ManagedChannelServiceTest {
         // original chain's length: receipting both carried segments steps
         // partial then delivered. A threshold reading the original chain's
         // length would leave the last answer partial and strand the chain.
+        // 再送の配送列が確定する基準は元の全長でなく、引き継いだ件数である。2 セグメントの受領により
+        // partial、delivered の順に進む。元の全長を使えば最後の応答が partial のままとなり、配送列を完了
+        // できない。
         assertThat(service.receipt(TENANT, channel, resent.deliveryId(),
                 new ReceiptRequest("accepted", 0, "<m1@example.com>", null))
                 .state()).isEqualTo("partial");
@@ -1105,11 +1206,15 @@ class ManagedChannelServiceTest {
                 new ReceiptRequest("accepted", 0, "<m0@example.com>", null));
         // Segment 1's receipt commits to the record while its answer is lost:
         // only the mirror sees it, never the double's receipt-call log.
+        // セグメント 1 の受領記録はレコードにコミットされたが応答を失った。これを確認できるのは反映側
+        // だけで、テスト用代替実装の呼び出しログには現れない。
         mirrorSegmentReceipts(admitted.sessionId(), deliveryId, 2);
         ClaimResponse resumed = service.claimDeliveries(TENANT, channel, 16);
         assertThat(resumed.deliveries()).hasSize(1);
         // The re-claim filters on the committed record, so both receipted
         // ordinals (0 and 1) are withheld — not just the one the double logged.
+        // 処理権の再取得はコミット済みレコードで絞るので、代替実装がログに残したものだけでなく、
+        // 受領済みの通し番号 0 と 1 をどちらも除外する。
         assertThat(resumed.deliveries().getFirst().segments())
                 .extracting(ClaimedSegment::ordinal)
                 .containsExactly(2);
@@ -1125,11 +1230,16 @@ class ManagedChannelServiceTest {
         service.claimDeliveries(TENANT, channel, 16);
         // Two receipts commit to the record while their answers are lost: only
         // the mirror sees them, never a segment_receipt call.
+        // 2 つの受領記録がレコードにコミットされ、両方の応答を失った。これらを確認できるのは反映側だけ
+        // で、segment_receipt の呼び出しには現れない。
         mirrorSegmentReceipts(admitted.sessionId(), deliveryId, 2);
         // The third receipt arrives through the service. The threshold counts
         // the two mirror-committed receipts plus this one and answers
         // delivered; a threshold reading the receipt-call log would only see
         // ordinal 2 and answer partial, stranding a fully-receipted line.
+        // 3 件目はサービス経由で届く。確定判定は、反映側でコミット済みの 2 件とこの 1 件を合わせ、
+        // delivered を返す。呼び出しログを基準にすると通し番号 2 しか数えられず、すべて受領済みでも
+        // partial のまま残ってしまう。
         assertThat(service.receipt(TENANT, channel, deliveryId,
                 new ReceiptRequest("accepted", 2, "<m2@example.com>", null))
                 .state()).isEqualTo("delivered");
@@ -1150,6 +1260,8 @@ class ManagedChannelServiceTest {
         ResendResponse resent = service.resend(TENANT, channel, deliveryId);
         // The resent chain's record is committed, so the sweep hands it back,
         // and the claim reports the carried segmentIds — not resentId-derived.
+        // 再送の配送列のレコードがコミット済みなので、走査で再び渡せる。処理権の応答には、resentId
+        // から導出した ID でなく引き継いだ segmentId が入る。
         ClaimResponse claimed = service.claimDeliveries(TENANT, channel, 16);
         assertThat(claimed.deliveries()).hasSize(1);
         assertThat(claimed.deliveries().getFirst().deliveryId())
@@ -1179,6 +1291,8 @@ class ManagedChannelServiceTest {
         // deterministic 409 conflict — not a retryable 5xx an adapter would
         // retry forever — and the service translates it instead of
         // dereferencing an empty list.
+        // 未送信分がないため、共通処理は確定的な 409 競合として再送を拒否する。アダプターが永久に再試行
+        // する 5xx にはしない。サービスは空リストの参照に進まず、この拒否を変換する。
         assertThatThrownBy(() -> service.resend(TENANT, channel, deliveryId))
                 .isInstanceOfSatisfying(ManagedAgentException.class, error -> {
                     assertThat(error.getStatus()).isEqualTo(409);
@@ -1199,6 +1313,8 @@ class ManagedChannelServiceTest {
         service.claimDeliveries(TENANT, channel, 16);
         // The stored row keeps the carried first segment's id but a different
         // ordinal: the ordinal clause of the identity guard must reject it.
+        // 保存済みの行は引き継いだ先頭セグメントと同じ ID だが、通し番号が異なる。同一性ガードの通し番号
+        // 条件が拒否する必要がある。
         String resentId = deliveryId + ":r1";
         new JdbcChannelDeliveryRepository(jdbc).findOrCreate(
                 new ChannelDeliveryRepository.ChannelDelivery(TENANT, channel,
@@ -1224,14 +1340,20 @@ class ManagedChannelServiceTest {
         }
         // The guard must reject on the ordinal before planning: findOrCreate
         // would also reject, but only after orphan segment rows were written.
+        // ガードでは計画前に通し番号の不一致を検出して拒否する必要がある。findOrCreate も拒否できるが、
+        // その段階では孤立したセグメント行がすでに書き込まれてしまう。
         assertThat(segmentLedger.list(TENANT, channel, resentId)).isEmpty();
         // No claim row may survive the refusal either: the reconciler converges
         // from claim rows without consulting this guard, so a stray claim would
         // import the refused chain on the next sweep.
+        // 拒否後に処理権の行も残してはならない。照合処理はこのガードを使わず処理権の行から状態を合わせる
+        // ため、残すと次の走査で拒否した配送列を取り込んでしまう。
         assertThat(instances.findClaim(TENANT, channel, resentId)).isEmpty();
         // An ordinal-only divergence keeps the segment ids identical, so the
         // conflict WARN must carry both ordinals to say what diverged, and name
         // the old chain as delivery= and the new one as resent=.
+        // 通し番号だけが異なる場合、セグメント ID は同じである。競合の WARN には両方の通し番号を記録し、
+        // 何が異なるか分かるようにする。旧配送列は delivery=、新配送列は resent= と記す。
         assertThat(logged.list).anySatisfy(event -> {
             assertThat(event.getLevel())
                     .isEqualTo(ch.qos.logback.classic.Level.WARN);
@@ -1253,6 +1375,8 @@ class ManagedChannelServiceTest {
         service.claimDeliveries(TENANT, channel, 16);
         // The Harness mints deliveryId + ":r1"; pre-create that id naming a
         // different first segment, as an already-issued conflicting chain.
+        // Harness は deliveryId に ":r1" を付けた ID を生成する。すでに発行済みで競合する配送列として、
+        // この ID に別の先頭セグメントを持つ行を先に用意する。
         String resentId = deliveryId + ":r1";
         new JdbcChannelDeliveryRepository(jdbc).findOrCreate(
                 new ChannelDeliveryRepository.ChannelDelivery(TENANT, channel,
@@ -1279,16 +1403,22 @@ class ManagedChannelServiceTest {
             logged.stop();
         }
         // The refused chain planned nothing: only the original row remains.
+        // 拒否した配送列では何も計画されず、元の行だけが残る。
         assertThat(segmentLedger.list(TENANT, channel, resentId))
                 .extracting(SegmentLedger::segmentId)
                 .containsExactly("other:0");
         // No claim row may survive the refusal: the reconciler converges from
         // claim rows without this guard, so a stray claim would import the
         // refused chain on the next sweep.
+        // 拒否後は処理権の行を残してはならない。照合処理はこのガードを通さず処理権の行から同期するため、
+        // 残すと次の走査で拒否した配送列を取り込んでしまう。
         assertThat(instances.findClaim(TENANT, channel, resentId)).isEmpty();
         // The two segment ids genuinely differ here, so the WARN must name
         // which side is the stored truth; swapping the two id arguments reds.
         // It must also name the old chain as delivery= and the new as resent=.
+        // ここでは 2 つのセグメント ID が実際に異なる。WARN で保存済みの正本がどちらかを明示し、
+        // 両引数を取り違えれば検査が失敗するようにする。旧配送列は delivery=、新配送列は resent=
+        // と示す必要もある。
         assertThat(logged.list).anySatisfy(event -> {
             assertThat(event.getLevel())
                     .isEqualTo(ch.qos.logback.classic.Level.WARN);
@@ -1343,12 +1473,16 @@ class ManagedChannelServiceTest {
         }
         // The divergent segment was refused, not spliced: the stored chain is
         // intact and the answer's second segment was never planned.
+        // 不一致のセグメントは混ぜ込まず拒否した。保存済みの配送列は元どおりで、応答の 2
+        // つ目のセグメントは計画されていない。
         assertThat(segmentLedger.list(TENANT, channel, resentId))
                 .extracting(SegmentLedger::segmentId)
                 .containsExactly(deliveryId + ":0", "other:1");
         assertThat(instances.findClaim(TENANT, channel, resentId)).isEmpty();
         // The WARN names the diverging position and both segment identities —
         // the counts alone would be equal here and say nothing.
+        // WARN には不一致の位置と両方のセグメント識別子を含める。ここでは両方の件数が等しいため、
+        // 件数だけでは違いを示せない。
         assertThat(logged.list).anySatisfy(event -> {
             assertThat(event.getLevel())
                     .isEqualTo(ch.qos.logback.classic.Level.WARN);
@@ -1366,6 +1500,11 @@ class ManagedChannelServiceTest {
         // Assert the named retirement state, not merely "not pending": a
         // claim_delivery would also leave the pending set but is not the step
         // the authority admits for a never-dispatched chain (verify-pr F6).
+        // 拒否は永続化する必要がある。共通処理は再送レコードを planned でコミットし、走査はジャーナル
+        // から未処理の作業を探すため、このままでは不一致のセグメントを再度取り込んで混ぜてしまう。
+        // 走査が拒否して確定し、pending の集合から除く必要がある。単に pending でないことではなく、
+        // 所定の退役状態を検証する。claim_delivery でも集合からは外れるが、未ディスパッチの配送列
+        // に対して正本が許す遷移ではない（verify-pr F6）。
         service.claimDeliveries(TENANT, channel, 16);
         assertThat(segmentLedger.list(TENANT, channel, resentId))
                 .extracting(SegmentLedger::segmentId)
@@ -1388,6 +1527,9 @@ class ManagedChannelServiceTest {
         // at ordinal 5: the segmentId comparison alone matches at every position,
         // so the ordinal half of firstChainDivergence must reject. Dropping the
         // ordinal comparison reds here (verify-pr F5).
+        // 保存済み配送列は引き継いだ 2 つの ID を保つが、2 つ目を通し番号 5 に置く。全位置で segmentId
+        // の比較が一致するため、firstChainDivergence の通し番号の比較が拒否しなければならない。
+        // これを削ると検査が失敗する（verify-pr F5）。
         String resentId = deliveryId + ":r1";
         new JdbcChannelDeliveryRepository(jdbc).findOrCreate(
                 new ChannelDeliveryRepository.ChannelDelivery(TENANT, channel,
@@ -1418,6 +1560,9 @@ class ManagedChannelServiceTest {
         // by row and the claim sweep may have written segment 0 of the resent
         // record before resend() reads the guard. The stored prefix must
         // converge (the plan completes it), not be refused as a divergence.
+        // 配送列が途中まで生成された状態は正当な一時状態である。plan() は 1 行ずつ挿入するため、
+        // resend() がガードを読むまでに処理権の走査が再送レコードのセグメント 0 を書いている場合がある。
+        // 保存済みの先頭部分は不一致として拒否せず、計画を完了して状態を一致させる。
         String resentId = deliveryId + ":r1";
         new JdbcChannelDeliveryRepository(jdbc).findOrCreate(
                 new ChannelDeliveryRepository.ChannelDelivery(TENANT, channel,
@@ -1441,6 +1586,8 @@ class ManagedChannelServiceTest {
         service.claimDeliveries(TENANT, channel, 16);
         // The stored chain has an extra segment beyond the plan: a divergence,
         // refused as 409 — not an index past the plan's end.
+        // 保存済みの配送列に計画より余分な末尾セグメントがあれば不一致である。計画の末尾を超えて参照せ
+        // ず、409 で拒否する。
         String resentId = deliveryId + ":r1";
         new JdbcChannelDeliveryRepository(jdbc).findOrCreate(
                 new ChannelDeliveryRepository.ChannelDelivery(TENANT, channel,
@@ -1471,6 +1618,8 @@ class ManagedChannelServiceTest {
         ResendResponse resent = service.resend(TENANT, channel, deliveryId);
         // The stored chain gains a receipt; the replayed resend carries none.
         // The chain comparison ignores receipts, so the replay converges.
+        // 保存済みの配送列に受領記録が加わり、再送の再生側には記録がなくても、配送列の比較は受領記録を
+        // 無視するため同じ状態に収束する。
         service.receipt(TENANT, channel, resent.deliveryId(),
                 new ReceiptRequest("accepted", 0, "<m0@example.com>", null));
         ResendResponse replayed = service.resend(TENANT, channel, deliveryId);
@@ -1547,6 +1696,8 @@ class ManagedChannelServiceTest {
         service.claimDeliveries(TENANT, channel, 16);
         // The adapter died after the send: the lease expires, the
         // reconciler settles unknown, and nothing resends.
+        // アダプターが送信後に停止した場合、リースが失効し、照合処理は unknown で確定させる。
+        // 再送は起きない。
         int before = (int) harness.operations.stream()
                 .filter(op -> deliveryId.equals(op.get("deliveryId")))
                 .count();
@@ -1591,6 +1742,7 @@ class ManagedChannelServiceTest {
                 .extracting(row -> row.state()).isEqualTo("unknown");
 
         // A definitive refusal settles rejected through the same step.
+        // 確定的な拒否なら同じ段階を通して rejected で確定する。
         String other = admitted.inputId() + ":other";
         plannedDelivery(admitted.sessionId(), other, admitted.routeId(),
                 "Again.");
@@ -1605,6 +1757,8 @@ class ManagedChannelServiceTest {
         // A deterministic input refusal is not a server failure: widening
         // the hop's 400 to 503 would hide it from the adapter's
         // permanent-refusal branch, so the classification must survive.
+        // 入力が規則上受理できないことはサーバー障害ではない。中継時に 400 を一律に 503 にすると、
+        // アダプターの恒久的な拒否の分岐に届かないため、分類を維持する必要がある。
         com.alibaba.qwen.code.managedagent.harness.contracts.HarnessHttpFailure refused =
                 org.mockito.Mockito.mock(
                         com.alibaba.qwen.code.managedagent.harness.contracts.HarnessHttpFailure.class);
@@ -1622,6 +1776,7 @@ class ManagedChannelServiceTest {
                 });
         // The ingress row stays staged for no second drive: the adapter
         // treats this class as final.
+        // アダプターはこの分類を最終結果とみなす。受信行は staged のままで、2 回目の処理は行われない。
         assertThat(route("1700:98").state()).isEqualTo("staged");
     }
 
@@ -1631,6 +1786,9 @@ class ManagedChannelServiceTest {
         // re-attach answers 409 until the lease lapses. The adapter drops
         // every 409, so this one must cross as the retryable 503, while a
         // deterministic channel 409 keeps its class.
+        // 停止した Harness の書き込みリースは期間満了まで残り、再接続はそれまで 409 を返す。
+        // アダプターはすべての 409 を破棄するため、この場合は再試行可能な 503 に変換する。
+        // 一方、チャネルの確定的な 409 はそのまま保つ。
         harness.submitErrors.add(harnessError(409,
                 "{\"error\":\"managed_session_writer_conflict\","
                         + "\"code\":\"managed_session_writer_conflict\"}"));
@@ -1654,6 +1812,7 @@ class ManagedChannelServiceTest {
                             .isEqualTo("channel_operation_conflict");
                 });
         // Once the lease lapses the same event admits: nothing was lost.
+        // リースが失効すれば同じイベントが受理され、何も失われない。
         assertThat(service.submitInbound(TENANT, channel,
                 event(1, "1700:97", "hello")).replayed()).isFalse();
     }
@@ -1665,6 +1824,10 @@ class ManagedChannelServiceTest {
         // Workspace, while the new connection's read authority would answer
         // their routes and receipts (R8 P1). A binding-less re-registration
         // keeps working.
+        // Workspace や実行主体を変更しても、以前の所有者に見えていた内容を引き継いではならない。
+        // 保持済みのバインディングは以前の Workspace のセッションを指し続ける一方、新しい接続の読み取り
+        // 権限でルートや受領記録に応答してしまうためである（R8 P1）。バインディングがなければ通常どおり
+        // 再登録できる。
         service.submitInbound(TENANT, channel, event(1, "1700:90", "hi"));
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM"
                         + " ma_channel_binding WHERE tenant_id = ?"
@@ -1682,6 +1845,7 @@ class ManagedChannelServiceTest {
                             .isEqualTo("channel_ownership_conflict");
                 });
         // The refusal changed nothing: the connection keeps its owner.
+        // 拒否によって状態は変わらず、接続は元の所有者を維持する。
         assertThat(instances.findInstance(TENANT, channel)).get()
                 .extracting(JdbcChannelInstanceStore.ChannelInstance::workspaceId)
                 .isEqualTo(WORKSPACE);
@@ -1690,6 +1854,7 @@ class ManagedChannelServiceTest {
                 .isEqualTo(ACTOR);
         // With no binding yet, the same move class is ordinary
         // re-registration.
+        // バインディングがまだなければ、同じ種類の移動は通常の再登録となる。
         String fresh = "mail-" + UUID.randomUUID();
         service.register(TENANT, fresh, moved);
         assertThat(instances.findInstance(TENANT, fresh)).get()
@@ -1733,6 +1898,7 @@ class ManagedChannelServiceTest {
                         assertThat(error.getMessage()).isEqualTo(
                                 "channel_generation_stale"));
         // The stored row never regressed.
+        // 保存済みの行の状態は以前の世代に戻っていない。
         assertThat(instances.findInstance(TENANT, channel)).get()
                 .extracting(
                         JdbcChannelInstanceStore.ChannelInstance::accountGeneration)
@@ -1800,6 +1966,7 @@ class ManagedChannelServiceTest {
         }
         // The bind raced in mid-check, and the stored connection still
         // names its original owner.
+        // 検査中に関連付けが入っても、保存済みの接続が示すのは元の所有者のままである。
         assertThat(instances.findInstance(TENANT, channel)).get()
                 .extracting(JdbcChannelInstanceStore.ChannelInstance::actorId)
                 .isEqualTo(ACTOR);
@@ -1851,6 +2018,8 @@ class ManagedChannelServiceTest {
                 TENANT, lateDelivery);
         // One sweep settles every unprogressed row unknown; the live claim
         // takes its turn on the next one instead of never.
+        // 進行しなかった全行を 1 回の走査で unknown として確定する。生きている処理権は永久に待たされず、
+        // 次の走査で順番が回る。
         service.reconcile();
         List<String> unknowns = jdbc.queryForList(
                 "SELECT delivery_id FROM ma_delivery"
@@ -1860,6 +2029,8 @@ class ManagedChannelServiceTest {
         // Every stalled row advanced; the sweep may also carry an expired
         // planned claim an earlier test of this suite left behind — the
         // page bound is proven by the live claim remaining next.
+        // 停滞した各行はすべて進んだ。この走査には同じスイートの以前のテストが残した期限切れの planned
+        // の処理権が含まれる場合もある。生きている処理権が次に残ることから、ページの上限を確認できる。
         assertThat(unknowns).containsAll(stalled);
         assertThat(service.ledger(TENANT, channel2, lateDelivery)).get()
                 .extracting(row -> row.state()).isEqualTo("sending");
@@ -1883,6 +2054,8 @@ class ManagedChannelServiceTest {
         // A generation clash at the Hosted Harness is a transient daemon
         // failure, not an HTTP answer: the adapter still takes the same
         // retryable envelope an HTTP refusal produces.
+        // Hosted Harness での世代の衝突は HTTP 応答ではなくデーモンの一時的な障害である。アダプターには
+        // HTTP で拒否された場合と同じ再試行可能なエンベロープを返す。
         harness.throwDaemonOnceOnSubmit = true;
         assertThatThrownBy(() -> service.submitInbound(TENANT, channel,
                 event(1, "1700:99", "hello")))
@@ -1894,6 +2067,7 @@ class ManagedChannelServiceTest {
                 });
         assertThat(route("1700:99").state()).isEqualTo("staged");
         // The retry lands clean: the staged row admits on the second drive.
+        // 再試行が正常に成立し、staged の行は 2 回目の処理で受理される。
         InboundAdmission retried = service.submitInbound(TENANT, channel,
                 event(1, "1700:99", "hello"));
         assertThat(retried.replayed()).isFalse();
@@ -1909,6 +2083,7 @@ class ManagedChannelServiceTest {
                 admitted.routeId(), "Done.");
         // The claim_delivery commit landed; its answer died on the wire, so
         // the ledger never stepped past planned.
+        // claim_delivery のコミットは成立したが通信中に応答を失い、台帳は planned から進んでいない。
         harness.loseClaimAnswerOnce = true;
         assertThat(service.claimDeliveries(TENANT, channel, 16).deliveries())
                 .isEmpty();
@@ -1926,6 +2101,10 @@ class ManagedChannelServiceTest {
         // hid the claim from an unreconciled scan. The lease expiry routes
         // it through the ledger — converged to sending, then settled
         // unknown, never offered to another adapter.
+        // コミット済みの処理権がどちらの復旧経路にも見えない状態だった。レコードは sending なので
+        // pending のポーリングは対象とせず、planned の台帳状態が未照合行の走査からも隠していた。
+        // リースの失効で台帳経由の処理に進み、sending に同期してから unknown で確定し、別のアダプターに
+        // は渡さない。
         assertThat(service.claimDeliveries(TENANT, channel, 16).deliveries())
                 .isEmpty();
         expire(deliveryId);
@@ -1950,6 +2129,7 @@ class ManagedChannelServiceTest {
                 .extracting(row -> row.state()).isEqualTo("sending");
         // The accepted receipt committed, with the provider id, but its
         // answer died before the ledger stepped.
+        // 受理した受領記録はプロバイダー ID を含めコミットされたが、台帳が進む前に応答を失った。
         harness.loseReceiptAnswerOnce = true;
         assertThatThrownBy(() -> service.receipt(TENANT, channel, deliveryId,
                 new ReceiptRequest("accepted", 0, "<m1@example.com>",
@@ -1965,6 +2145,8 @@ class ManagedChannelServiceTest {
         // The reconciler converges from the committed record — delivered
         // with its provider receipt — and never asks the authority to
         // settle the delivered delivery unknown.
+        // 照合処理はコミット済みのレコードを基準に、プロバイダーの受領記録付きの delivered へ同期する。
+        // 配送済みのものを unknown で確定するよう正本に依頼することはない。
         expire(deliveryId);
         int before = harness.operations.size();
         service.reconcile();
@@ -1974,6 +2156,8 @@ class ManagedChannelServiceTest {
         // The ledger copies the committed record's reported id (<m1>), not
         // one synthesized from the ordinal (<m0>): a record-to-ledger path
         // that derives the id from the ordinal reds here.
+        // 台帳にコピーするのは通し番号から合成した ID（<m0>）でなく、コミット済みレコードに報告された
+        // ID（<m1>）である。レコードから台帳に移す際に通し番号から導出する実装では失敗する。
         assertThat(service.ledger(TENANT, channel, deliveryId)).get()
                 .extracting(row -> row.providerReceipt())
                 .isEqualTo("<m1@example.com>");
@@ -1985,6 +2169,8 @@ class ManagedChannelServiceTest {
                 event(1, "1700:83", "please reply"));
         // Sixty-four newer threads crowd the route's binding out of any
         // newest-first window, and none of them owes a delivery.
+        // より新しい 64 個のスレッドによりルートのバインディングが新しい順の検索枠から外れる。
+        // それらのスレッドにはいずれも未処理の配送がない。
         for (int i = 0; i < 64; i++) {
             String crowdSession = "crowd-" + i + '-' + channel;
             jdbc.update("INSERT IGNORE INTO ma_session"
@@ -2023,6 +2209,8 @@ class ManagedChannelServiceTest {
         assertThat(listedChannel.state()).isEqualTo("connected");
         // Two bindings created inside one database millisecond tie on
         // gmt_create and order by route key, so only the set is pinned.
+        // 同じデータベース時刻の 1 ミリ秒内に作成した 2 つのバインディングは gmt_create が同じで、
+        // ルートキーで順序が決まる。ここでは集合だけを確認する。
         assertThat(listedChannel.routes())
                 .extracting(r -> r.platformEventId())
                 .containsExactlyInAnyOrder("1700:90", "1700:91");
@@ -2070,7 +2258,9 @@ class ManagedChannelServiceTest {
         assertThat(sent.getFirst().get("fileName")).isEqualTo("notes.txt");
     }
 
-    /** A planned channel_delivery row as the Session store projects it. */
+    /** A planned channel_delivery row as the Session store projects it.
+     * セッションストアが投影する形の、planned の channel_delivery 行。
+     */
     private void plannedDelivery(String sessionId, String deliveryId,
             String routeId, String text) {
         plannedDelivery(sessionId, deliveryId, routeId, text, 1);
@@ -2102,6 +2292,9 @@ class ManagedChannelServiceTest {
 
     /** Inserts the delivery record — the ma_resource body plus its
      * ma_session_record line — that the claim sweep selects, as the funnel's
+     *
+     * 共通処理の計画コミットと同じく、処理権の走査が取得する配送レコードを挿入する。
+     * 内容は ma_resource の本体と、それに対応する ma_session_record の行である。
      * plan commit does. */
     private void writeDeliveryRecord(String sessionId, String deliveryId,
             String routeId, String segmentsJson) {
@@ -2131,6 +2324,9 @@ class ManagedChannelServiceTest {
     }
 
     /** Commits a resent chain's record carrying the given segments, so the
+     *
+     * 指定セグメントを含む再送配送列のレコードをコミットする。これによりほかの planned の配送と同じ
+     * ように処理権の走査から返せる。
      * claim sweep can hand the chain back like any planned delivery. */
     private void commitDeliveryRecord(String sessionId, String deliveryId,
             List<Map<String, Object>> segments) {
@@ -2152,6 +2348,9 @@ class ManagedChannelServiceTest {
     }
 
     /** The record body gains one committed receipt per segment, as the
+     *
+     * コントロールプレーンへの応答を失う間にもセッションストアが書き込むのと同様、レコード本体には各
+     * セグメントのコミット済み受領記録が 1 件ずつ加わる。
      * Session store writes them while the control plane's answers are lost. */
     private void mirrorSegmentReceipts(String sessionId, String deliveryId,
             int segmentCount) {
@@ -2162,6 +2361,10 @@ class ManagedChannelServiceTest {
     /** The record body gains the committed segment receipts, as the Session
      * store writes them with the partial or delivered revision: each receipt
      * echoes the provider id the adapter reported for that ordinal, and an
+     *
+     * partial または delivered のリビジョンでセッションストアが書くのと同様に、レコード本体に
+     * コミット済みのセグメント受領記録を追加する。各記録はその通し番号についてアダプターが報告した
+     * プロバイダー ID を保持し、未送信セグメントには受領記録を付けない。
      * unsent segment keeps no receipt. */
     private void mirrorReceiptIntoRecord(String sessionId,
             String deliveryId) {
@@ -2172,6 +2375,10 @@ class ManagedChannelServiceTest {
     /** Stamps the record's segments below {@code segmentCount} with the
      * receipt id the policy supplies (null leaves the segment unsent),
      * rewriting the resource body exactly as the Session store does and
+     *
+     * segmentCount 未満の位置の各セグメントに、ポリシーが指定する受領 ID を記録する。null の場合は未
+     * 送信のままとする。セッションストアと同じ方法でリソース本体を書き換え、配送列のセグメント状態を
+     * 一致させる。
      * keeping the chain's segment state current with it. */
     private void mirrorReceipts(String sessionId, String deliveryId,
             int segmentCount, java.util.function.IntFunction<String> receiptId) {
@@ -2207,6 +2414,9 @@ class ManagedChannelServiceTest {
     }
 
     /** The provider message ids the committed record body holds, in ordinal
+     *
+     * コミット済み本体が保持するプロバイダーメッセージ ID を通し番号順に返す。未受領のセグメントは
+     * null となる。
      * order (null for a segment without a receipt). */
     private List<String> recordSegmentReceipts(String sessionId, String deliveryId) {
         RecordBody body = recordBody(sessionId, deliveryId);
@@ -2225,6 +2435,9 @@ class ManagedChannelServiceTest {
 
     /** The committed delivery record body and its resource id, located by the
      * deliveryId the body carries — one session can hold several delivery
+     *
+     * 本体にある deliveryId で位置を特定した、コミット済み配送レコード本体とリソース ID。
+     * 1 セッションには複数の配送リソースがあり得る。一致する行がなければ null を返す。
      * resources. Null when no row matches. */
     private RecordBody recordBody(String sessionId, String deliveryId) {
         for (Map<String, Object> row : jdbc.query(
@@ -2260,7 +2473,7 @@ class ManagedChannelServiceTest {
         return routes().stream().filter(route -> eventId.equals(route.platformEventId())).findFirst().orElseThrow();
     }
 
-    /** Back-dates the claim so the reconciler sees it as expired. */
+    /** Back-dates the claim so the reconciler sees it as expired. （処理権の日付を過去にして、照合処理が失効済みとして検出できるようにする。） */
     private void expire(String deliveryId) {
         jdbc.update("UPDATE ma_delivery SET claimed_at = ?"
                         + " WHERE tenant_id = ? AND delivery_id = ?",
@@ -2268,7 +2481,7 @@ class ManagedChannelServiceTest {
                 deliveryId);
     }
 
-    /** Answers the channel operations the way the hosted funnel does. */
+    /** Answers the channel operations the way the hosted funnel does. （ホスト型の共通処理経路と同じようにチャネル操作に応答する。） */
     interface Projection {
         void deliveryState(String sessionId, String deliveryId, String state);
 
@@ -2283,6 +2496,9 @@ class ManagedChannelServiceTest {
         // segmentId and the provider id once receipted (null while unsent).
         // Both the receipt path and the record mirror keep this current, so
         // the claim filter and the delivery view read one source of truth.
+        // コミット済みレコードが保持する各配送列のセグメント。通し番号、segmentId、受領後はプロバイダー
+        // ID を持ち、未送信の間は ID が null である。受領処理とレコードの反映がともにこれを更新する
+        // ので、処理権のフィルターと配送表示は同じ正本を読む。
         final Map<String, List<Map<String, Object>>> chainSegments =
                 new LinkedHashMap<>();
         private final Map<String, Map<String, Object>> inputs =
@@ -2390,6 +2606,9 @@ class ManagedChannelServiceTest {
                     // segment state is that record here, kept current by both
                     // the receipt path and the mirror, so a receipted segment
                     // is never re-handled to the adapter.
+                    // 共通処理はコミット済みレコードの受領欄で絞り、未送信のセグメントだけを、保存済み
+                    // segmentId とともに渡す。ここでの配送列のセグメント状態はこのレコードで、受領処理と反映
+                    // 処理の両方が更新するため、受領済みのものをアダプターに渡し直すことはない。
                     List<Map<String, Object>> claimedSegments = new ArrayList<>();
                     for (Map<String, Object> segment : chainSegments.getOrDefault(
                             deliveryId, List.of())) {
@@ -2408,6 +2627,8 @@ class ManagedChannelServiceTest {
                     int ordinal = ((Number) body.get("ordinal")).intValue();
                     // Keep the id the adapter reported, not one derived from
                     // the ordinal: the committed record carries this value.
+                    // 通し番号から導出せずアダプターが報告した ID を保持する。コミット済み本体が記録するのは
+                    // この値である。
                     Object reportedId = body.get("providerMessageId");
                     if (reportedId != null) {
                         setSegmentReceipt(deliveryId, ordinal,
@@ -2417,6 +2638,9 @@ class ManagedChannelServiceTest {
                     // claim filter and the delivery view read, not a log of
                     // receipt calls, so a mirror-committed receipt counts too.
                     // An absent chain is not "every segment receipted".
+                    // 確定の基準は受領呼び出しのログでなく、処理権のフィルターや配送表示と同じコミット済み
+                    // セグメント状態から読む。反映側でコミットされた受領記録も数える。配送列がない場合に、
+                    // 全セグメントが受領済みと判定してはならない。
                     List<Map<String, Object>> chain = chainSegments.getOrDefault(
                             deliveryId, List.of());
                     boolean complete = !chain.isEmpty() && chain.stream()
@@ -2453,11 +2677,14 @@ class ManagedChannelServiceTest {
                     if (chainSegments.containsKey(resent)) {
                         // A replayed resend converges on the chain already
                         // opened, rather than committing its record twice.
+                        // 再送の再実行は、すでに開いた配送列に同期し、同じレコードを二重にコミットしない。
                         carried = chainSegments.get(resent);
                     } else {
                         // The funnel carries only the unreceipted segments,
                         // keeps each carried segmentId, and renumbers densely
                         // from 0.
+                        // 共通処理は未受領のセグメントだけを引き継ぐ。各 segmentId を保持し、通し番号は 0
+                        // から隙間なく振り直す。
                         carried = new ArrayList<>();
                         int dense = 0;
                         for (Map<String, Object> segment : chainSegments.getOrDefault(
@@ -2477,6 +2704,10 @@ class ManagedChannelServiceTest {
                         // failure: an adapter must not retry a chain that can
                         // never be resent. Answer the same shape so the service
                         // translates it, instead of dereferencing an empty list.
+                        // 未送信分のない配送列の再送を、共通処理は channelDeliveryResendable の判定により確定的
+                        // な 409 channel_operation_conflict で拒否する。アダプターが決して再送できない配送列を再
+                        // 試行しないようにする。ここでも同じ形式で応答し、サービスが空リストを参照せず拒否を変換
+                        // できるようにする。
                         if (carried.isEmpty()) {
                             throw harnessError(409,
                                     "{\"code\":\"channel_operation_conflict\"}");
@@ -2486,6 +2717,8 @@ class ManagedChannelServiceTest {
                         chainSegments.put(resent, carried);
                         // Commit the resent chain's record so the claim sweep
                         // can hand it back, as the funnel's plan commit does.
+                        // 共通経路の計画コミットと同じように再送配送列のレコードをコミットし、処理権の走査がその
+                        // 列を再び渡せるようにする。
                         projection.commitDelivery(sessionId, resent, carried);
                     }
                     answer.put("delivery",
@@ -2500,6 +2733,10 @@ class ManagedChannelServiceTest {
         /** The delivery line is a two-language contract: refuse a step the
          * real successor table forbids, not only a terminal freeze — the
          * latter alone would let planned -> rejected through and hide the
+         *
+         * 配送行は 2 言語にまたがる契約であり、終端の固定だけでなく、実際の後続状態表が禁じている遷移も
+         * 拒否する。終端だけを検査すると planned から rejected が通り、再取り込みのループを隠して
+         * しまう。同一状態の再生は共通処理と同じく何もしない。
          * re-import loop. A same-state replay is a no-op, as in the funnel. */
         private void requireDeliveryStep(String current, String target) {
             if (current == null || current.equals(target)) {
@@ -2562,6 +2799,9 @@ class ManagedChannelServiceTest {
     }
 
     /** A segment ledger that fails one receipt write, to inject the crash
+     *
+     * 受領記録の書き込みを 1 回失敗させるセグメント台帳を使い、レコードのコミット後、台帳の書き込み
+     * 前に停止する状況を作る。
      * window between the record commit and the ledger write. */
     private static final class FailingSegments implements ChannelSegmentRepository {
         private final ChannelSegmentRepository delegate;

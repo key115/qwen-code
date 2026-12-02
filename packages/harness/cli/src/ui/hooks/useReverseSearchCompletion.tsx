@@ -52,10 +52,12 @@ export function useReverseSearchCompletion(
   const debouncedQuery = useDebouncedValue(buffer.text, 100);
 
   // incremental search
+  // 逐次検索。
   const prevQueryRef = useRef<string>('');
   const prevMatchesRef = useRef<Suggestion[]>([]);
 
   // Clear incremental cache when activating reverse search
+  // 逆方向検索を有効にするときは、逐次検索のキャッシュを消去する。
   useEffect(() => {
     if (reverseSearchActive) {
       prevQueryRef.current = '';
@@ -64,6 +66,7 @@ export function useReverseSearchCompletion(
   }, [reverseSearchActive]);
 
   // Also clear cache when history changes so new items are considered
+  // 履歴の変更時にもキャッシュを消去し、新しい項目が検索対象に入るようにする。
   useEffect(() => {
     prevQueryRef.current = '';
     prevMatchesRef.current = [];

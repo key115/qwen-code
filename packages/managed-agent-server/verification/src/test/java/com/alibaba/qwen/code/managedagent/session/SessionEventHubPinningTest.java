@@ -46,6 +46,9 @@ class SessionEventHubPinningTest {
     // every waiter (pinned by publishWakesEveryParkedSubscriber in
     // SessionEventHubTest). Bounded well under the test timeout as a
     // last resort.
+    // 実際の実行ではこの時間制限には達しない。全待機者を起こすのは公開用ラッチであり、
+    // SessionEventHubTest の publishWakesEveryParkedSubscriber で検証している。最後の手段として、
+    // テスト全体のタイムアウトより十分短い上限を設ける。
     private static final Duration AWAIT_TIMEOUT = Duration.ofMinutes(1);
 
     @Test
@@ -85,6 +88,7 @@ class SessionEventHubPinningTest {
                         }
                         // An empty delivery is a spurious wake or a
                         // timeout: await the same position again.
+                        // 空の配送結果は理由のない起床かタイムアウトである。同じ位置でもう一度待つ。
                         if (!delivery.events().isEmpty()) {
                             sequence = delivery.events()
                                     .get(delivery.events().size() - 1)
@@ -104,12 +108,16 @@ class SessionEventHubPinningTest {
         try {
             // Best effort: on a pinning runtime the tail of the waiter
             // queue only runs once the publishes below free carriers.
+            // 可能な範囲で確認する。キャリアが固定されるランタイムでは、以下の公開でキャリアが解放されて
+            // 初めて待機キューの末尾まで実行される。
             arrived.await(30, TimeUnit.SECONDS);
             // Let every scheduled waiter reach the parked await(); on a
             // pinning runtime that is when each carrier is captured.
             Thread.sleep(2000);
             // A sleeping probe must be scheduled again and again, not
             // once: one leaked slot cannot carry it to 200 ticks.
+            // スリープする検査用タスクは1回だけでなく繰り返しスケジュールされる必要がある。
+            // 偶然空いた枠が1つあるだけでは200回の定期実行に到達できない。
             Thread probe = Thread.ofVirtual().start(() -> {
                 for (int tick = 0; tick < 200; tick++) {
                     probeProgress.incrementAndGet();
@@ -126,6 +134,8 @@ class SessionEventHubPinningTest {
         } finally {
             // Open the publish latch: three Turn batches commit and every
             // subscriber must settle, on either locking shape.
+            // 公開用のラッチを開く。ロックの方式にかかわらず、ターンのバッチ3つがコミットされ、全購読者の
+            // 待機が完了する必要がある。
             for (long sequence = 1; sequence <= ROUNDS; sequence++) {
                 hub.publish(List.of(event(sequence)));
             }

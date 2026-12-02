@@ -14,6 +14,7 @@ import type { SubmitPromptActionReturn } from '@qwen-code/core';
 import type { ReactElement } from 'react';
 
 // Mock the 'fs' module
+// fs モジュールをモックにする。
 vi.mock('fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>();
   return {
@@ -41,6 +42,7 @@ describe('initCommand', () => {
     });
 
     // Make setCustomDialog capture the element and auto-trigger onSelect with 'quick'
+    // setCustomDialog で渡された要素を記録し、'quick' を選んだときの onSelect を自動で呼ぶ。
     vi.mocked(mockContext.ui.setCustomDialog).mockImplementation(
       (element: unknown) => {
         if (element !== null && typeof element === 'object') {
@@ -48,6 +50,7 @@ describe('initCommand', () => {
           const props = (element as any).props;
           if (props?.onSelect) {
             // Simulate user selecting 'quick' mode
+            // ユーザーが 'quick' モードを選ぶ操作を再現する。
             setTimeout(() => props.onSelect('quick'), 0);
           }
         }
@@ -77,6 +80,7 @@ describe('initCommand', () => {
 
   it('should close without submitting a prompt when onClose is triggered', async () => {
     // Override to trigger onClose instead of onSelect
+    // onSelect の代わりに onClose が呼ばれるよう差し替える。
     vi.mocked(mockContext.ui.setCustomDialog).mockImplementation(
       (element: unknown) => {
         if (element !== null && typeof element === 'object') {
@@ -121,6 +125,8 @@ describe('initCommand', () => {
     await initCommand.action!(mockContext, '');
 
     // setCustomDialog should be called twice: once to show, once to clear (null)
+    // setCustomDialog は表示時と消去時の２回呼ばれる。
+    // 消去時に渡すのは null。
     expect(mockContext.ui.setCustomDialog).toHaveBeenCalledTimes(2);
     expect(mockContext.ui.setCustomDialog).toHaveBeenLastCalledWith(null);
   });

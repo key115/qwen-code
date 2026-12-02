@@ -14,16 +14,41 @@
 //!    matches remain ambiguous.
 //! 5. No bounds match → a unique title match degrades to **Heuristic**
 //!    (read-only); otherwise **None**.
+//!
+//! ネイティブウィンドウと CDP ターゲットを対応付ける。副作用のない純粋な処理である。
+//!
+//! ネイティブ側の指定には `pid + window_id` を使う。CDP はページターゲット
+//! （タブ）を公開しており、それぞれ `Browser.getWindowForTarget` と
+//! 次のメソッドで CDP ウィンドウに対応付けられる。
+//! さらに `Browser.getWindowBounds` を使う。一意に
+//! 対応を確認できなければ拒否する手順は次のとおり。
+//!
+//! 1. 同一と確認できた CDP ウィンドウごとにページターゲットを一つの代表に
+//! まとめる。タブを、それぞれ別のネイティブウィンドウの候補とはみなさない。
+//! 2. CDP ウィンドウの境界が、ネイティブの境界と
+//! `tolerance` デバイスピクセル以内で一致する候補に絞る。
+//! 3. 境界の一致する候補が一つだけなら、バインディングの確度は Exact。
+//! 4. 最大化した複数の CDP ウィンドウが同じ境界を持つことがある。
+//! アクティブタブのタイトルで一つだけ一致すれば区別できる。
+//! 同じタイトルが複数ある場合や一致しない場合は、あいまいなままである。
+//! 5. 境界が一致しない場合、タイトルが一つだけ一致すれば
+//! 確度を Heuristic（読み取り専用）に落とす。それ以外は None。
 
 use super::types::{BindingQuality, NativeWindowInfo, Rect};
 
 /// One CDP page target with its resolved CDP window geometry.
+///
+/// 解決済みの CDP ウィンドウの位置とサイズを持つ、一つの CDP ページターゲット。
 #[derive(Debug, Clone, PartialEq)]
 pub struct CdpWindowCandidate {
     pub cdp_target_id: String,
     /// Absent only when an embedded Chromium endpoint does not implement
     /// Browser.getWindowForTarget. Core may use the bounded single-page /
     /// single-native-window fallback in that case.
+    ///
+    /// 埋め込みの Chromium エンドポイントが Browser.getWindowForTarget を実装し
+    /// ていない場合だけ値がない。その場合、コアはページとネイティブウィンドウが
+    /// 一つずつであることを条件に、限られた代替手段を利用できる。
     pub cdp_window_id: Option<i64>,
     pub title: String,
     pub url: String,
@@ -31,6 +56,8 @@ pub struct CdpWindowCandidate {
 }
 
 /// Outcome of correlating one native window against the CDP candidates.
+///
+/// 一つのネイティブウィンドウと各 CDP 候補を照合した結果。
 #[derive(Debug, Clone, PartialEq)]
 pub enum BindingOutcome {
     Bound {
@@ -39,14 +66,23 @@ pub enum BindingOutcome {
     },
     /// Multiple candidates survived; refuse rather than guess. Carries
     /// only the count so native CDP target ids never escape the core.
+    ///
+    /// 候補が複数残った場合は推測で選ばず拒否する。CDP 自体の
+    /// ターゲット ID をコアの外に出さないよう、候補の数だけを持つ。
     Ambiguous(usize),
     /// Nothing correlates at all.
+    ///
+    /// 対応する候補が一つもない。
     None,
 }
 
 /// Select the bounded fallback for embedded Chromium endpoints that omit the
 /// Browser window APIs. Exactness comes from two independent cardinality
 /// proofs: one CDP page and exactly one native window for the endpoint owner.
+///
+/// Browser ドメインのウィンドウ API がない埋め込み Chromium エンドポイント向けに、制限付きの
+/// 代替経路を選ぶ。対象を厳密に判定する根拠は独立した二つの件数確認で、CDP ページが一つ、
+/// エンドポイントの所有者のネイティブウィンドウがちょうど一つであることを確かめる。
 pub fn embedded_single_page_candidate(
     candidates: &[CdpWindowCandidate],
     is_only_exact_native_window: Option<bool>,
@@ -63,6 +99,11 @@ pub fn embedded_single_page_candidate(
 /// endpoint owner has exactly one native window. This remains exact when a
 /// tiling compositor overrides Chromium's requested bounds: one owned native
 /// window and one owned CDP window form a proven one-to-one mapping.
+///
+/// エンドポイントの所有者にネイティブウィンドウが一つしかないとプラットフォーム側で
+/// 独立に確認できれば、唯一の CDP ウィンドウを選ぶ。タイル型コンポジターが Chromium の
+/// 要求したウィンドウ境界を上書きしても、所有が確認されたネイティブウィンドウ
+/// 一つと CDP ウィンドウ一つの対応は一対一なので、確度は Exact のままとなる。
 pub fn cardinality_exact_candidate(
     native_title: &str,
     candidates: &[CdpWindowCandidate],
@@ -82,6 +123,10 @@ pub fn cardinality_exact_candidate(
 /// Whether the native window title plausibly displays this tab's title.
 /// Browsers render "<tab title> - <product>", so containment (not
 /// equality) is the tie-break; empty tab titles never match.
+///
+/// ネイティブウィンドウのタイトルに、このタブのタイトルが表示されていると判断できるか。
+/// ブラウザーは「タブのタイトル - 製品名」の形式で表示するため、候補を絞る際は文字列全体の
+/// 一致ではなく、タイトルを含むかどうかを使う。空のタブタイトルは一致とみなさない。
 fn title_matches(native_title: &str, candidate_title: &str) -> bool {
     !candidate_title.is_empty() && native_title.contains(candidate_title)
 }
@@ -91,6 +136,12 @@ fn title_matches(native_title: &str, candidate_title: &str) -> bool {
 /// browser-level selected-tab bit. A unique title match is therefore proof;
 /// duplicate, empty, absent, or substring-colliding titles remain unknown.
 /// Embedded single-page endpoints are selected by cardinality.
+///
+/// すでに対応付けたブラウザーウィンドウ内で、ターゲットをアクティブにせず、どの
+/// ページが選択されているかを確かめる。Chromium はネイティブウィンドウのタイトルを
+/// 公開するが、ブラウザーレベルではタブの選択状態を示すビットはない。タイトルが
+/// 一つだけ一致すれば選択の根拠となる一方、重複、空、一致なし、部分文字列の衝突の場合
+/// は不明のままとする。埋め込みの単一ページエンドポイントは件数から選択を確定できる。
 pub fn selected_tab_target_id<'a>(
     native_title: &str,
     candidates: &'a [CdpWindowCandidate],
@@ -121,6 +172,12 @@ pub fn selected_tab_target_id<'a>(
 /// the engine retains every original page target as a tab capability.
 /// Candidates without a CDP window id remain independent because they
 /// cannot prove they share a native surface.
+///
+/// 同一と確認できた CDP ウィンドウごとに、ページターゲットを一つの代表に
+/// まとめる。ネイティブウィンドウで表示中のタイトルを持つタブを優先するが、
+/// そのターゲット ID は選んだウィンドウのハンドルにすぎない。エンジンは元の
+/// ページターゲットをすべてタブの操作権限として保持する。CDP ウィンドウ ID が
+/// ない候補は同じネイティブ画面を共有すると証明できないため、別々に残す。
 fn window_representatives(
     native_title: &str,
     candidates: &[CdpWindowCandidate],
@@ -150,6 +207,9 @@ fn window_representatives(
 
 /// Correlate `native` against `candidates` with unique-or-refuse
 /// semantics. `tolerance` is in device pixels (see [`Rect::approx_eq`]).
+///
+/// `native` と `candidates` を照合し、一意に確定できない場合は拒否する。
+/// `tolerance` の単位はデバイスピクセル（[`Rect::approx_eq`] を参照）。
 pub fn correlate(
     native: &NativeWindowInfo,
     candidates: &[CdpWindowCandidate],
@@ -177,6 +237,8 @@ pub fn correlate(
         0 => {
             // No geometric evidence — title-only fallback is heuristic
             // and therefore read-only downstream.
+            // 座標による裏付けがない場合、タイトルだけの照合は
+            // 推定にとどまり、後続の操作も読み取り専用となる。
             let title_hits: Vec<&CdpWindowCandidate> = candidates
                 .iter()
                 .filter(|c| title_matches(&native.title, &c.title))
@@ -290,6 +352,8 @@ mod tests {
         ));
         // Same shift with a tighter tolerance → no geometric evidence,
         // and the title still rescues it as heuristic only.
+        // ずれの量が同じでも許容差を狭めると、座標による裏付けはなくなる。
+        // タイトルにより照合自体は成立するが、確度は Heuristic に限られる。
         assert!(matches!(
             correlate(&n, &cands, 2.0),
             BindingOutcome::Bound {
@@ -333,6 +397,8 @@ mod tests {
     #[test]
     fn multiple_tabs_in_one_window_are_one_exact_candidate() {
         // Multiple page targets are tabs, not competing native windows.
+        // 複数のページターゲットは複数のタブに当たるもの
+        // で、別々のネイティブウィンドウの候補ではない。
         let n = native("Checkout — Shop - Chrome", B);
         let cands = [cand("t1", "Checkout — Shop", B), cand("t2", "Cart", B)];
         match correlate(&n, &cands, 4.0) {
@@ -517,6 +583,8 @@ mod tests {
     fn empty_candidate_titles_never_title_match() {
         // An about:blank tab with an empty title must not win a
         // containment tie-break (every string contains "").
+        // 空文字列はどの文字列にも含まれるため、タイトルが空の about:blank
+        // タブを、部分文字列による候補選択で採用してはならない。
         let n = native("Docs - Chrome", B);
         let cands = [cand("t1", "", B), cand("t2", "Docs", B)];
         match correlate(&n, &cands, 4.0) {

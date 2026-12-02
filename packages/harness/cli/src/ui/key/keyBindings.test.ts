@@ -142,6 +142,7 @@ describe('keyBindings config', () => {
     expect(defaultKeyBindingConfig.get(Command.SEND_NOW)).toEqual([ctrlEnter]);
     // Outside a responding model turn Ctrl+Enter must still insert a newline,
     // in the prompt and in every dialog text field that shares NEWLINE.
+    // モデルが応答中のターン以外では、プロンプトでも、NEWLINE を共用するすべてのダイアログのテキスト欄でも、Ctrl+Enter で引き続き改行を挿入する必要がある。
     expect(
       defaultKeyBindingConfig
         .get(Command.NEWLINE)
@@ -210,6 +211,7 @@ describe('loadCustomKeybindings', () => {
 
   it('returns default bindings when file does not exist', async () => {
     // We don't write the file.
+    // テストではファイルを書き込まない。
     const { config, errors } = await loadCustomKeybindings();
 
     expect(errors).toHaveLength(0);
@@ -259,13 +261,14 @@ describe('loadCustomKeybindings', () => {
 
     expect(errors[0]).toMatch(/error at 0.command: Invalid command: "unknown"/);
     // Should still have defaults
+    // 既定の割り当てが残ること。
     expect(config.get(Command.RETURN)).toEqual([new KeyBinding('enter')]);
   });
 
   it('returns validation errors for invalid key patterns but loads valid ones', async () => {
     const mixedJson = JSON.stringify([
-      { command: Command.RETURN, key: 'super+a' }, // invalid
-      { command: Command.QUIT, key: 'ctrl+y' }, // valid
+      { command: Command.RETURN, key: 'super+a' }, // invalid（無効な値。）
+      { command: Command.QUIT, key: 'ctrl+y' }, // valid（有効な値。）
     ]);
     await fs.writeFile(tempFilePath, mixedJson, 'utf8');
 
@@ -290,6 +293,7 @@ describe('loadCustomKeybindings', () => {
 
     expect(errors).toHaveLength(0);
     // 'enter' should be gone, only 'ctrl+a' should remain
+    // 'enter' は消え、'ctrl+a' だけが残ること。
     expect(config.get(Command.RETURN)).toEqual([new KeyBinding('ctrl+a')]);
   });
 
@@ -306,6 +310,7 @@ describe('loadCustomKeybindings', () => {
       /Invalid keybinding for command "-basic.confirm": Error: cannot remove "ctrl\+z" since it is not bound/,
     );
     // Defaults should still be present
+    // 既定の割り当てが引き続き存在すること。
     expect(config.get(Command.RETURN)).toEqual([new KeyBinding('enter')]);
   });
 });

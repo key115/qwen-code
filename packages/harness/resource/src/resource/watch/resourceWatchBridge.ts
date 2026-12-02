@@ -32,12 +32,17 @@ export interface WatchTarget {
  * Refresh policy for a set of resource kinds: file events are queued and
  * coalesced for `debounceMs` before refreshing the corresponding snapshot.
  */
+// 複数のリソース種別に適用する更新方針。ファイルイベントをキューに入れて
+// `debounceMs` の間まとめてから、対応するスナップショットを更新する。
 export interface KindRefreshPolicy {
   /** Resource kinds this policy applies to. */
+  // この方針の対象になるリソース種別。
   kinds: ResourceKind[];
   /** Debounce window to coalesce bursts (e.g. git checkout) before refreshing. Default 0. */
+  // 連続したイベント（git checkout など）をまとめてから更新するまでの待ち時間。既定は 0。
   debounceMs?: number;
   /** Refresh the snapshot covering the batched events. */
+  // まとめたイベントに対応するスナップショットを更新する。
   refresh(events: ResourceChangeEvent[]): void | Promise<void>;
 }
 
@@ -46,8 +51,10 @@ export interface ResourceWatchBridgeOptions {
   internalWriteWindowMs?: number;
   debounceMs?: number;
   /** Inject a custom file watcher (e.g. shared service or noop in tests). */
+  // 独自のファイル監視を注入する。共有サービスやテスト用の何もしない監視など。
   fileWatcher?: FileWatcher;
   /** Per-kind refresh policies; kinds without a policy are ignored. */
+  // 種別ごとの更新方針。方針がない種別は無視する。
   refreshPolicies?: KindRefreshPolicy[];
 }
 
@@ -75,6 +82,8 @@ interface PolicyState {
  * Resource-layer change watcher: a subscriber of the generic file watcher
  * that translates raw path events into resource-semantic refresh batches.
  */
+// リソース層の変更監視。汎用ファイル監視を購読し、
+// パス単位のイベントを対応するリソースの更新にまとめる。
 export class ResourceWatchBridge {
   private options: ResourceWatchBridgeOptions;
   private readonly fileWatcher: FileWatcher;
@@ -205,6 +214,8 @@ export class ResourceWatchBridge {
     } catch {
       // Keep the last complete snapshot. A later file event or explicit reload
       // can retry the refresh.
+      // 直近の完全なスナップショットを維持する。後続のファイルイベントや明示的な再
+      // 読み込みで再試行できる。
     } finally {
       for (const resolve of waiters) resolve();
     }

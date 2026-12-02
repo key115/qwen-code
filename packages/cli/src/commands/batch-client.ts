@@ -9,6 +9,9 @@
 // HTTP status on every failure so callers can tell a definite provider
 // refusal (4xx) from an ambiguous one (5xx or a dropped socket after the
 // provider accepted the work) — the two need opposite recovery behaviour.
+// エージェントが用意する Batch ワークフロー（batch-workflow.ts）用の DashScope Batch API の HTTP クライアント。
+// 共通の fetch 処理で失敗時の HTTP ステータスを伝える。
+// プロバイダーによる明確な拒否（4xx）と、受理後にソケットが切れた場合や 5xx など成否不明の場合では復旧方法が正反対なので、両者を区別できるようにする。
 import fs from 'node:fs';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
@@ -27,10 +30,16 @@ export const SETTLED_STATUSES = new Set([
 // user doc states (docs/users/features/batch.md); if the provider raises them,
 // both move together. The provider's documents disagree on the line limit
 // (1 MB vs 6 MB), so the lower one is enforced.
+// バッチ入力ファイル1つに対するプロバイダー側の上限。
+// 時間も料金もかかるアップロードの前にローカルで検証する。
+// docs/users/features/batch.md と同じ数値なので、プロバイダーが上限を引き上げたら両方を更新する。
+// 1行あたりの上限はプロバイダーの資料に1 MB と6 MB の両方の記述があるため、小さい方を採用する。
 export const MAX_REQUESTS_PER_FILE = 50_000;
 export const MAX_FILE_BYTES = 500 * 1024 * 1024;
 export const MAX_LINE_BYTES = 1024 * 1024;
 // `completion_window` bounds, in hours: the provider offers 24h to 14d.
+// completion_window の下限と上限を時間で表す。
+// プロバイダーが用意しているのは24時間から14日まで。
 const MIN_WINDOW_HOURS = 24;
 const MAX_WINDOW_HOURS = 14 * 24;
 
@@ -39,6 +48,8 @@ const MAX_WINDOW_HOURS = 14 * 24;
  * uploaded. Forwarding it verbatim costs a full upload to learn that `12h` is
  * not a window.
  */
+// プロバイダーが提供しない完了期限はアップロード前に拒否する。
+// たとえば 12h をそのまま渡すと、受け付けられないと分かるまでにファイル全体を送る費用がかかる。
 export function assertValidWindow(window: string): void {
   const match = /^(\d+)([hd])$/.exec(window);
   if (!match) {
@@ -63,6 +74,8 @@ export interface BatchApiError extends Error {
 // provider response that smuggled in `/`, `..` or `?` — would send the key to
 // another path on the host, so it is refused before sending, whichever
 // caller assembled it.
+// 以下のリクエストはすべて API キーを伴う。
+// このクライアントが生成するルートの形だけを許可し、引数、台帳、プロバイダーの応答に由来する ID に余分なパスやクエリの区切りが入っても、同じホストの別のパスへキーを送らないよう、呼び出し元を問わず送信前に拒否する。
 const BATCH_ROUTE =
   /^\/(?:batches|files)(?:\/[A-Za-z0-9][A-Za-z0-9._-]*(?:\/(?:cancel|content))?)?(?:\?[A-Za-z0-9_=&.-]*)?$/;
 
@@ -90,6 +103,7 @@ export async function batchRequest(
 }
 
 /** Upload an already-assembled JSONL payload as a batch input file. */
+// 組み立て済みの JSONL データをバッチ入力ファイルとしてアップロードする。
 export async function uploadBatchJsonl(
   ep: BatchEndpoint,
   jsonl: string,
@@ -139,6 +153,8 @@ export async function cancelBatchJob(
 
 /** Page through the account's recent batches (used to reconcile an
  * ambiguous create: the job may exist even though its id never reached us). */
+// アカウントの最近のバッチをページごとに取得する。
+// 作成結果が不明なときは ID が届かなくてもジョブは存在し得るので、その照合に使う。
 export async function listBatchJobs(
   ep: BatchEndpoint,
   limit = 100,
@@ -166,6 +182,9 @@ export async function listBatchJobs(
  * last line can still be valid JSON, so nothing about it announces that the
  * paid result is short.
  */
+// リモートファイル1つを target にダウンロードする。
+// まず .part に書き、本文を最後まで読み切ってから名前を変更する。
+// 途中で切れたファイルでも最終行が有効な JSON の場合があり、完成品の名前で残すと課金済みの結果が欠けていることを見分けられない。
 export async function downloadRemoteFile(
   ep: BatchEndpoint,
   fileId: string,
@@ -188,6 +207,8 @@ export async function downloadRemoteFile(
 
 /** Deletion is best-effort by contract: callers report failures and move on
  * because the downloaded results are already safe locally. */
+// 削除は可能な範囲で行う。
+// ダウンロードした結果はローカルに保存済みなので、呼び出し側は失敗を報告して次へ進む。
 export async function deleteRemoteFile(
   ep: BatchEndpoint,
   fileId: string,

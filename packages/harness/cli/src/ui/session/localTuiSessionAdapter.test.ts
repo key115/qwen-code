@@ -960,6 +960,7 @@ describe('local TUI session adapter', () => {
     await h.adapter.restore(input);
     expect(h.operations.restore).toHaveBeenCalledExactlyOnceWith(input);
     // The UI publishes its committed view separately from the restore operation.
+    // UI は確定した表示内容を、復元操作と別に公開する。
     h.adapter.sync();
     expect(updates.at(-1)).toMatchObject({
       type: 'snapshot',
@@ -1136,6 +1137,7 @@ describe('local TUI session adapter', () => {
       expect(h.permissionQueue.getById('native-approval')).toBe(prompt);
       stop();
       // Ending one display observation must leave the executor's prompt alive.
+      // 表示の監視を一つ終了しても、実行器のプロンプトは生きている必要がある。
       expect(h.permissionQueue.getById('native-approval')).toBe(prompt);
       if (first === 'local') {
         prompt.approve();

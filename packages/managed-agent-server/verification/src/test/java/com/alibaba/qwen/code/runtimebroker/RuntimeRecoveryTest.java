@@ -150,6 +150,12 @@ class RuntimeRecoveryTest {
      * behind, and the same compensation must not resume a binding an operator
      * deliberately blocked. Mock repositories cannot show either: they return
      * whatever the stub hands them, so a store refusal looks like success.
+     *
+     * R3-1/R4-1。回復用のフェンスは永続的な書き込みなので、取り消し処理も実際の永続行で検証する必要
+     * がある。READY のバインディングをフェンスしてから観測に結論が出なかった場合は READY
+     * に戻す一方、運用者が明示的にブロックしたバインディングをこの取り消しで再開してはならない。
+     * スタブの返した値をそのまま返すモックリポジトリでは、ストアが拒否しても成功に見えるため、
+     * どちらも確認できない。
      */
     @Test
     @org.junit.jupiter.api.Timeout(120)
@@ -185,6 +191,8 @@ class RuntimeRecoveryTest {
                     RuntimeResourceHandle handle, RuntimeLease lease) {
                 // No verdict: the worker is neither identified nor lost, so
                 // the attempt's fence is all there is to undo.
+                // 判定不能。ワーカーの識別も消失の確認もできず、取り消すべき変更はこの試行のフェンスだけで
+                // ある。
                 return java.util.concurrent.CompletableFuture.completedFuture(
                         RuntimeObservation.starting(handle));
             }
@@ -213,7 +221,9 @@ class RuntimeRecoveryTest {
         }
     }
 
-    /** A READY workspace-isolated external placement over the real store. */
+    /** A READY workspace-isolated external placement over the real store.
+     * 実際のストア上にある、Workspace 単位で分離された READY の外部配置。
+     */
     private static RuntimeBindingRecord externalWorkspaceBinding(
             JdbcRuntimeBindingRepository bindings, String id) {
         var scope = new RuntimeScope("tenant-" + id, id, "1", "/workspace",
@@ -237,11 +247,13 @@ class RuntimeRecoveryTest {
                         java.time.Instant.now(), java.time.Instant.now()));
         // Recovery claims the row itself; the fixture's seed claim must be
         // gone or the attempt would be refused as already in progress.
+        // 回復処理自身が行の操作権を取るため、フィクスチャの初期操作権は事前に解放する。
+        // 残っていれば進行中として試行が拒否される。
         bindings.releaseOperation(ready.getBindingId(), "seed", ready.getOperationGeneration());
         return bindings.findById(ready.getBindingId());
     }
 
-    /** The same placement after an operator blocked its recovery. */
+    /** The same placement after an operator blocked its recovery. （運用者が回復をブロックした後の同じ配置。） */
     private static RuntimeBindingRecord blockBinding(
             JdbcRuntimeBindingRepository bindings, RuntimeBindingRecord binding) {
         var claimed = bindings.claimOperation(binding.getBindingId(), "operator", Duration.ofMinutes(5));

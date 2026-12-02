@@ -35,6 +35,7 @@ interface EditorDialogProps {
 }
 
 // Scope tabs — identical to SettingsDialog pattern
+// SettingsDialog と同じ構成で、設定範囲をタブに分ける。
 const scopeTabs: TabItem[] = [
   { key: SettingScope.User, label: 'User' },
   { key: SettingScope.Project, label: 'Project' },
@@ -79,6 +80,7 @@ export function EditorSettingsDialog({
   };
 
   // Info message about other scope
+  // もう一方の範囲にある設定を知らせるメッセージ。
   let otherScopeModifiedMessage = '';
   const otherScope =
     selectedScope === SettingScope.User

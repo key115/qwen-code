@@ -13,6 +13,10 @@
 // whose summary said `Test Files 11 failed` reached `test-delta` with exactly
 // one FAIL line surviving the trim, so ten failing files could be neither
 // measured as pre-existing nor attributed to the PR).
+// 一つのコマンドの出力から、テストランナーが失敗として挙げたファイルを抽出する。
+// 差分比較の両側で異なる時点に解析が必要なので test-delta ではなくここに置く。
+// ベースを再実行する側は自身の生の出力を解析し、PR 側は `build-test` がレポートを `trimOutput` で短くする前に解析する。
+// PR #9113 の実測では packages/core の要約に「Test Files 11 failed」とあっても、短縮後に test-delta へ届いた FAIL 行は一件だけで、残り十件が既存の失敗か PR によるものか調べられなかった。
 
 // eslint-disable-next-line no-control-regex -- ESC is the character under test
 const ANSI_SGR_RE = /\x1b\[[0-9;]*m/g;
@@ -27,6 +31,10 @@ const ANSI_SGR_RE = /\x1b\[[0-9;]*m/g;
  * output trimming simply does not match — an unparsed failure surfaces as a
  * count mismatch in the caller's disclosure, never as an invented path.
  */
+// 一回のコマンド出力でランナーが失敗と示したテストファイルを取り出す。
+// build-test が扱う Vitest と Jest の失敗欄の `FAIL  src/x.test.ts > name`、および Vitest のファイル単位の進捗行 `❯ src/x.test.ts (12 tests | 3 failed)` に対応する。
+// パスを一つのトークンとして照合するため、途中で切れた FAIL 行のパスは採用しない。
+// 解析できない失敗は呼び出し側で件数の不一致として明示し、架空のパスを作らない。
 export function failingFilesOf(output: string, root = ''): string[] {
   const text = output.replace(ANSI_SGR_RE, '');
   const files = new Set<string>();
@@ -34,10 +42,13 @@ export function failingFilesOf(output: string, root = ''): string[] {
     // `\\` and `:` in the path class: a Windows runner prints
     // `FAIL  C:\\repo\\src\\x.test.ts`, which the POSIX-only class missed —
     // and a missed parse is an unattributed failure, not a loud error.
+    // Windows のランナーが `FAIL  C:\\repo\\src\\x.test.ts` のように出力するため、許可するパス文字にはバックスラッシュとコロンを含める。
+    // POSIX だけに合わせると、エラーを出さずに失敗ファイルの特定を取りこぼしてしまう。
     /(?:^|\s)(?:FAIL\s+|❯\s+)(?:\|([^|]+)\|\s+)?([\w@.:\\/-]+\.(?:test|spec)\.[cm]?[jt]sx?)\b([^\n]*)/gm;
   let m: RegExpExecArray | null;
   while ((m = re.exec(text))) {
     // The `❯` progress line lists every file; only a failing one counts.
+    // `❯` の進捗行にはすべてのファイルが並ぶので、失敗したものだけを数える。
     if (m[0].trimStart().startsWith('❯') && !/failed/.test(m[3] ?? ''))
       continue;
     // ROOT-RELATIVE, and keyed by project. The two sides run in DIFFERENT
@@ -46,12 +57,16 @@ export function failingFilesOf(output: string, root = ''): string[] {
     // project token is part of the identity too: dropping it collapsed
     // same-named files across workspaces, suppressing a real Critical as a
     // "measurement" — the worse of the two failure directions.
+    // プロジェクトごとに、各ルートを基準とする相対パスで識別する。
+    // PR の作業ツリーとベースツリーは異なる場所にあるため、絶対パスをそのまま比べると既存の失敗まですべて新規と誤判定していた。
+    // Vitest のプロジェクト名も含めないと、複数ワークスペースの同名ファイルが一つになり、実際の Critical 指摘を測定結果の扱いで取り落とすため、こちらの誤りの方が深刻である。
     files.add(`${m[1] ? `${m[1].trim()}::` : ''}${relativeToRoot(m[2], root)}`);
   }
   return [...files].sort();
 }
 
 /** Strip the run's own root (and any leading `./`) so the two sides compare. */
+// 現在の実行のルートと、先頭の `./` があればそれも取り除き、両側のパスを比較できるようにする。
 export function relativeToRoot(file: string, root: string): string {
   const norm = (v: string) => v.replace(/\\/g, '/').replace(/\/+$/, '');
   const f = norm(file);

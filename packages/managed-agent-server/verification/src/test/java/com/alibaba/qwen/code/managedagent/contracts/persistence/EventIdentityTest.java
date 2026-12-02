@@ -46,6 +46,7 @@ class EventIdentityTest {
         assertThat(of("item.output_text.delta", 5, text("b"), tool)
                 .contentPartId()).isEqualTo("part_turn_a_output_text_5");
         // The projection skips empty text, so it names nothing.
+        // 投影は空のテキストを飛ばすので、それをもとに識別する対象はない。
         assertThat(empty).isEqualTo(new Identity("item.output_text.delta",
                 null, null));
         assertThat(of("item.output_text.delta", 6, text("c"), empty)

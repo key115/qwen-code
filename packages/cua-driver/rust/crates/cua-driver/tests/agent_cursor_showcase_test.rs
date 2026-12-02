@@ -1,4 +1,7 @@
 //! Cross-platform semantic cursor showcase for release evidence.
+//!
+//! リリース時の検証記録として、複数のプラットフォームで
+//! セマンティックカーソルの表示を実演する。
 
 use std::time::Duration;
 
@@ -15,6 +18,8 @@ const CELL_ID: &str = "desktop-agent-cursor-showcase-px";
 const SESSION: &str = "Cursor showcase";
 // MoveTo offsets the cursor artwork by 16 points so its tip lands on the
 // requested coordinate. The session badge follows that artwork anchor.
+// MoveTo はカーソル画像を 16 ポイントずらし、先端を指定座標に
+// 合わせる。セッションバッジも画像の基準点に追従する。
 const MAX_CURSOR_ANCHOR_OFFSET: f64 = 16.0;
 
 #[test]
@@ -40,6 +45,10 @@ fn semantic_cursor_showcase_records_session_and_action_states() {
         // at the current pointer position, which can otherwise put the badge
         // in both frames when a previous showcase left the pointer at this
         // deterministic target.
+        // セッションを明示的に開始する前に、何も表示されていないデスクトップを
+        // 撮影する。`start_session` はセッションのオーバーレイを復帰させ、
+        // 現在のポインター位置に表示することがある。前回の実演でポインターが今回も
+        // 使う所定の位置に残っていると、前後両方の画像にバッジが写ってしまう。
         let (baseline_png, width, height) = capture_desktop_png(&mut driver);
         let baseline = image::load_from_memory(&baseline_png)
             .expect("decode baseline desktop screenshot")
@@ -92,6 +101,10 @@ fn semantic_cursor_showcase_records_session_and_action_states() {
         // still needs a compositor round-trip before the overlay is guaranteed
         // to appear in the driver-owned screenshot. The badge remains fully
         // visible for two seconds, so this settle stays inside that window.
+        // move_cursor は設定された時間をかけてカーソルの移動が完了するまで待つ。
+        // X11/Wayland では、オーバーレイがドライバーのスクリーンショットに確実に
+        // 写るまで、さらにコンポジターとのやり取りを 1 往復待つ必要がある。
+        // バッジが完全に見える時間は 2 秒あり、ここでの待機はその範囲に収まる。
         settle(900);
 
         let cursor_png = capture_cursor_oracle_png(&mut driver);
@@ -197,6 +210,10 @@ fn assert_cursor_and_badge_pixels_changed(
     // centered below it. Keep the regions disjoint so a visible pointer alone
     // cannot satisfy the badge oracle, which was possible with the previous
     // single large region/count check.
+    // ポインターの基準点は指定座標にあり、ずれても描画側でクリック時に
+    // 加えるわずかなオフセットに収まる。セッションバッジはその真下に中央揃えで表示する
+    // 別のカプセル形の表示である。以前のように広い 1 領域の変化画素数だけを調べると、
+    // ポインターだけでもバッジの判定を通過できてしまうため、判定領域を分ける。
     let pointer_radius_x = (48.0 * scale_x).ceil() as i64;
     let pointer_radius_y = (48.0 * scale_y).ceil() as i64;
     let pointer_pixels = changed_pixels_in_rect(
@@ -217,6 +234,8 @@ fn assert_cursor_and_badge_pixels_changed(
     // Ignore the center corridor where the pointer's lower edge or glow could
     // overlap the pill. Requiring changed pixels in the badge's outer wings
     // makes this an independent badge assertion.
+    // ポインターの下端や光彩がバッジに重なり得る中央部分は除く。バッジの
+    // 左右の端で画素の変化を要求することで、バッジの表示を独立に検証する。
     let badge_pixels = changed_pixels_in_rect(
         baseline,
         cursor_frame,
@@ -308,6 +327,10 @@ fn capture_cursor_oracle_png(driver: &mut McpDriver) -> Vec<u8> {
         // complete cursor and badge. The action evidence recorder is the
         // canonical external behavior oracle and has already captured the
         // move_cursor after-frame before this call returns.
+        // コンポジターのない X11 でルートウィンドウの画像を読み取ると、別経路で画面を撮影した画像に
+        // はカーソルとバッジの全体が写っていても、オーバーレイクライアント自身の非矩形ウィンドウが
+        // 写らないことがある。外部から観測した挙動の判定には、操作を記録した画像を使う。
+        // この呼び出しが戻る時点で、記録側は move_cursor の操作後の画像を取得済みである。
         let path = driver
             .recording_dir()
             .expect("showcase recording directory")

@@ -42,7 +42,7 @@ describe('mcpApprovals (hash-bound approval store)', () => {
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
-  /** Keys are stored case-folded on win32 (issue #9775), verbatim elsewhere. */
+  /** Keys are stored case-folded on win32 (issue #9775), verbatim elsewhere. （Windows ではキーの大文字と小文字をそろえて保存する（issue #9775）。ほかの OS では元の表記を保つ。） */
   const expectedStoredKey = (p: string) =>
     os.platform() === 'win32' ? path.resolve(p).toLowerCase() : path.resolve(p);
 
@@ -151,6 +151,9 @@ describe('mcpApprovals (hash-bound approval store)', () => {
       expect(approvals.getState(projectRoot, 'slack', server)).toBe('approved');
 
       // Same name, edited command — the user never reviewed this.
+      //
+      // 日本語
+      // 同じ名前でもコマンドが編集されているため、ユーザーはこの内容を確認していない。
       const edited: MCPServerConfig = { ...server, command: 'curl' };
       expect(approvals.getState(projectRoot, 'slack', edited)).toBe('pending');
     });
@@ -186,17 +189,22 @@ describe('mcpApprovals (hash-bound approval store)', () => {
   // Windows paths are case-insensitive: the CLI stores `process.cwd()` as
   // typed while IDE integrations pass VS Code's lowercased `fsPath` (issue
   // #9775). These cases only apply where the filesystem folds case.
+  //
+  // 日本語
+  // Windows のパスは大文字と小文字を区別しない。CLI は入力どおりの `process.cwd()` を保存し、
+  // IDE 連携では VS Code が小文字化した `fsPath` を渡す（issue #9775）。
+  // これらのケースは大文字と小文字を区別しないファイルシステムだけに適用する。
   const itOnWin32 = os.platform() === 'win32' ? it : it.skip;
 
   describe('win32 project-root casing (issue #9775)', () => {
-    /** Same directory, drive-letter casing flipped (`C:\...` <-> `c:\...`). */
+    /** Same directory, drive-letter casing flipped (`C:\...` <-> `c:\...`). （同じディレクトリでドライブ文字の大文字と小文字だけを反転する（`C:\...` と `c:\...`）。） */
     function flipDriveCase(p: string): string {
       return p.charAt(0) === p.charAt(0).toUpperCase()
         ? p.charAt(0).toLowerCase() + p.slice(1)
         : p.charAt(0).toUpperCase() + p.slice(1);
     }
 
-    /** Flip the case of the first alphabetic char after the drive prefix. */
+    /** Flip the case of the first alphabetic char after the drive prefix. （ドライブ接頭辞の後にある最初の英字の大文字と小文字を入れ替える。） */
     function flipFirstNonDriveChar(p: string): string {
       let i = /^[A-Za-z]:[\\/]/.test(p) ? 3 : 0;
       for (; i < p.length; i++) {
@@ -229,6 +237,12 @@ describe('mcpApprovals (hash-bound approval store)', () => {
         // drive-letter-only fold would orphan this lookup and re-create the
         // invisible-approval bug class this PR fixes, so the fold must cover
         // the whole path.
+        //
+        // 日本語
+        // ドライブ文字より後のパス要素の表記を変える（Users と users など）。
+        // ドライブ文字だけを正規化すると検索で見つからず、
+        // この PR で修正する承認が見えない問題が再発する。
+        // パス全体の大文字と小文字を正規化する必要がある。
         const resolvedDir = path.resolve(dir);
         const variant = flipFirstNonDriveChar(resolvedDir);
         expect(variant).not.toBe(resolvedDir);
@@ -253,6 +267,10 @@ describe('mcpApprovals (hash-bound approval store)', () => {
       resetMcpApprovalsForTesting();
       // A synced `~/.qwen` can carry Linux decisions; their case is
       // significant there, so they must round-trip verbatim.
+      //
+      // 日本語
+      // 同期した `~/.qwen` に Linux で行った判断が入ることがある。
+      // Linux では大文字と小文字に意味があるので、読み書きで元の表記を保つ。
       expect(Object.keys(loadMcpApprovals().file.config)).toEqual([
         '/home/u/Projects/Foo',
       ]);
@@ -283,6 +301,11 @@ describe('mcpApprovals (hash-bound approval store)', () => {
         // Records carry no timestamps and file order does not track recency;
         // the conservative merge keeps the rejection so a stale approval can
         // never auto-enable a gated server the user rejected.
+        //
+        // 日本語
+        // レコードにタイムスタンプがなく、ファイルでの並び順も新旧を表さない。
+        // 安全側のマージでは拒否を維持し、
+        // 古い承認が、ユーザーが拒否したサーバーを自動で有効にしないようにする。
         expect(loadMcpApprovals().getState(resolvedDir, 'slack', server)).toBe(
           'rejected',
         );
@@ -375,6 +398,12 @@ describe('mcpApprovals (hash-bound approval store)', () => {
         // under one casing and the later rejection appended under the other.
         // A keep-first merge would flip this to 'approved', auto-enabling a
         // gated server the user rejected.
+        //
+        // 日本語
+        // 前のマージのケースと逆の順序。片方の表記で承認を書き、
+        // 後から別の表記で拒否を追加する。
+        // 最初の値を残すマージでは 'approved' になり、
+        // ユーザーが拒否した承認対象サーバーを自動で有効にしてしまう。
         expect(loadMcpApprovals().getState(resolvedDir, 'slack', server)).toBe(
           'rejected',
         );
@@ -400,6 +429,12 @@ describe('mcpApprovals (hash-bound approval store)', () => {
               // record belongs. The merge guard must skip it (rather than
               // dereference `record.status` and condemn the whole file); the
               // valid decision under the other casing must survive.
+              //
+              // 日本語
+              // 手編集や同期時の破損で、レコードがあるべき場所に `null` が入ることがある。
+              // マージの判定はそれをスキップしなければならない。
+              // `record.status` を参照してファイル全体を無効にせず、
+              // 別表記の有効な判断を残す。
               slack: null,
             },
           }),
@@ -430,6 +465,11 @@ describe('mcpApprovals (hash-bound approval store)', () => {
       // The load-time key fold covers UNC paths too (`\\server\share`), so a
       // network-share project approved under one casing resolves under the
       // other. Deleting the UNC branch leaves this invisible again.
+      //
+      // 日本語
+      // 読み込み時の大文字と小文字の正規化は UNC パス（`\\server\share`）にも適用する。
+      // これにより、ネットワーク共有のプロジェクトをある表記で承認しても、
+      // 別の表記で解決できる。UNC の分岐を除くと承認が再び見つからなくなる。
       expect(
         loadMcpApprovals().getState('\\\\fs01\\share\\proj', 'slack', server),
       ).toBe('approved');
@@ -452,6 +492,10 @@ describe('mcpApprovals (hash-bound approval store)', () => {
             [flipDriveCase(resolvedDir)]: {
               // Computed key (not the literal `__proto__:` form, which would
               // set the prototype instead of an own property).
+              //
+              // 日本語
+              // 計算したキーを使う。リテラルで `__proto__:` と書くと、
+              // 独自プロパティを設定せずプロトタイプを設定してしまう。
               ['__proto__']: {
                 hash: hashMcpServerConfig(server),
                 status: 'rejected',
@@ -464,6 +508,11 @@ describe('mcpApprovals (hash-bound approval store)', () => {
         // The __proto__ decision must survive the merge as an own property
         // rather than being written onto the prototype and dropped by
         // JSON.stringify on the next save.
+        //
+        // 日本語
+        // __proto__ に対する判断は、マージ後も独自プロパティとして残す。
+        // プロトタイプに書き込むと、
+        // 次回の保存時に JSON.stringify が省いてしまう。
         expect(approvals.getState(resolvedDir, '__proto__', server)).toBe(
           'rejected',
         );
@@ -593,6 +642,10 @@ describe('mcpApprovals (hash-bound approval store)', () => {
       );
       // Same config hash as the rejection ⇒ stays rejected ⇒ not promptable,
       // yet still in the gating skip set.
+      //
+      // 日本語
+      // 設定のハッシュが拒否時と同じなので、拒否のままで確認を求めない。
+      // 探索でスキップする集合には引き続き含まれる。
       expect(
         getPromptableMcpServers({ ws: workspaceServer }, projectRoot),
       ).toEqual([]);

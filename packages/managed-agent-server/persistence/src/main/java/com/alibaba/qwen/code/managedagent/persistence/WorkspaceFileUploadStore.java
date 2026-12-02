@@ -229,6 +229,9 @@ public class WorkspaceFileUploadStore {
     // Admission takes no tenant guard. It locks the alias, directory and new operation rows in the
     // directory-membership order; a concurrent receipt for the same upload ID loses on the unique
     // operation key and then replays the committed receipt.
+    // 受付ではテナントロックを取らない。ディレクトリへの所属を扱う順序に従い、別名、ディレクトリ、
+    // 新しい操作の各行をロックする。同じアップロード ID の受領記録が並行して登録されると、一方は操作
+    // キーの一意制約で競合し、コミット済みの受領記録を再現して返す。
     private Operation admit(String tenant, String actor, WorkspaceFileStore.Locator locator, String path,
             String revision, String uploadId, int size, String sha256, String digest) {
         try {
@@ -364,6 +367,7 @@ public class WorkspaceFileUploadStore {
     private UploadStatus finish(Operation operation, UploadStatus result) {
         return transaction.execute(status -> {
             // No tenant guard: lock the directory row before the operation row, as admission does.
+            // テナントのロックは取らず、受付と同様に操作行よりも先にディレクトリ行をロックする。
             Frozen target = operation.target();
             jdbc.queryForList("SELECT member_count FROM ma_storage_owner WHERE physical_id = ? FOR UPDATE",
                     ManagedSchemaKeys.identity(target.physical()));

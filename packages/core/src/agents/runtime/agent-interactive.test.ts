@@ -60,6 +60,11 @@ function createMockCore(
   // Simulate the observable state that the real AgentCore now owns.
   // AgentInteractive delegates its state accessors to these, so the mock
   // needs to reflect mutations made via `pushMessage` / approval helpers.
+  //
+  // 日本語
+  // 実際の AgentCore が管理する監視可能な状態を再現します。
+  // AgentInteractive は状態の取得をこれらに委ねるため、
+  // モックにも pushMessage や承認のヘルパーで行った変更を反映します。
   const messages: Array<Record<string, unknown>> = [];
   const pendingApprovals = new Map<string, unknown>();
   const liveOutputs = new Map<string, unknown>();
@@ -107,6 +112,9 @@ function createMockCore(
     getEventEmitter: () => emitter,
     getExecutionSummary: vi.fn().mockReturnValue(summary()),
     // Observable state surface (mirrors real AgentCore API).
+    //
+    // 日本語
+    // 実際の AgentCore API と同じように状態を参照できます。
     getMessages: () => messages,
     getPendingApprovals: () => pendingApprovals,
     getLiveOutputs: () => liveOutputs,
@@ -120,6 +128,10 @@ function createMockCore(
 
   // Mirror AgentCore.setupStateListeners (wired in the real constructor) so
   // tests that drive behavior by emitting events observe the same state.
+  //
+  // 日本語
+  // 本体のコンストラクターで呼ぶ AgentCore.setupStateListeners を再現し、
+  // イベントを発行して挙動を確かめるテストでも同じ状態を参照できるようにします。
   emitter.on(AgentEventType.ROUND_TEXT, (event: AgentRoundTextEvent) => {
     if (event.thoughtText) {
       pushMessage('assistant', event.thoughtText, { thought: true });
@@ -176,7 +188,7 @@ function loopResult(text: string) {
   return { text, terminateMode: null, turnsUsed: 1 };
 }
 
-/** Replaces the mock core's reasoning-loop implementation. */
+/** Replaces the mock core's reasoning-loop implementation. （モックのコアで推論ループの実装を差し替えます。） */
 function mockLoop(core: AgentCore, impl: (...args: never[]) => unknown) {
   (core.runReasoningLoop as ReturnType<typeof vi.fn>).mockImplementation(impl);
 }
@@ -195,7 +207,7 @@ function emitRoundText(
   });
 }
 
-/** Emits round text, then a `read_file` call-1 tool call and its success. */
+/** Emits round text, then a `read_file` call-1 tool call and its success. （ラウンドのテキストを発行した後、read_file の call-1 とその成功を通知します。） */
 function emitToolRound(
   emitter: AgentEventEmitter,
   text: string,
@@ -244,7 +256,7 @@ describe('AgentInteractive', () => {
     context = new ContextState();
   });
 
-  /** Builds an agent from `createConfig(overrides)` and starts it. */
+  /** Builds an agent from `createConfig(overrides)` and starts it. （createConfig(overrides) からエージェントを作成し、起動します。） */
   const startAgent = async (
     core: AgentCore,
     overrides: Partial<AgentInteractiveConfig> = {},
@@ -253,7 +265,7 @@ describe('AgentInteractive', () => {
     await agent.start(context);
     return agent;
   };
-  /** Starts an agent with `initialTask` and waits for the round to settle. */
+  /** Starts an agent with `initialTask` and waits for the round to settle. （initialTask を設定してエージェントを起動し、ラウンドの結果が確定するまで待ちます。） */
   const runInitialTask = async (core: AgentCore, initialTask: string) => {
     const agent = new AgentInteractive(createConfig({ initialTask }), core);
     await agent.start(context);
@@ -262,11 +274,18 @@ describe('AgentInteractive', () => {
   };
 
   // ─── Lifecycle ──────────────────────────────────────────────
+  //
+  // 日本語
+  // ライフサイクルです。
 
   it('should initialize and complete cleanly without initialTask', async () => {
     const agent = await startAgent(createMockCore().core);
     // No initialTask → agent is waiting on queue, status is still initializing.
     // Shutdown drains queue, loop exits normally → completed.
+    //
+    // 日本語
+    // initialTask がないので、エージェントはキューを待ち、状態は初期化中のままです。
+    // シャットダウンはキューを処理し、ループが正常に抜けて完了状態になります。
     await agent.shutdown();
     expect(agent.getStatus()).toBe('completed');
   });
@@ -277,6 +296,12 @@ describe('AgentInteractive', () => {
     // in-process teammates) were depth-gated as the top-level session —
     // receiving the `agent` tool even at maxSubagentDepth=1 — and their
     // later `agent` calls were counted as top-level spawns.
+    //
+    // 日本語
+    // Codex のレビューで見つかった、start() のフレーム設定の回帰テストです。
+    // 同一プロセスで動く Arena やチームメイトでも、prepareTools() を
+    // runWithAgentContext で包み、エージェントの深さに合ったツールを用意します。
+    // その後の呼び出しにも同じ起動制限を適用します。
     const { core } = createMockCore();
     let prepId: string | null = null;
     let prepDepth = -1;
@@ -297,6 +322,10 @@ describe('AgentInteractive', () => {
 
     // Spawned from the top-level session → the agent's own frame is depth 0
     // (a level-1 agent), for schema preparation and reasoning rounds alike.
+    //
+    // 日本語
+    // 最上位セッションから起動したエージェント自身のフレームは、深さ0です。
+    // レベル1のエージェントとして、スキーマ準備と推論ラウンドで同じ深さを使います。
     expect(prepId).toBe('agent-1');
     expect(prepDepth).toBe(0);
     expect(loopId).toBe('agent-1');
@@ -349,6 +378,12 @@ describe('AgentInteractive', () => {
     // construction. start() runs OUTSIDE the parent's frame here, so a
     // measured depth of 1 proves the pin — without it the agent would be
     // framed as depth 0 (top-level spawn) and regain spawn capacity.
+    //
+    // 日本語
+    // 入れ子になった同一プロセスの対話エージェントは、構築時に childLaunchDepth() を取得します。
+    // このケースの start() は親のフレームの外で実行します。
+    // 測定した深さが1なら、構築時に保存した値が使われたと分かります。
+    // 起動時の深さに基づく制限を維持するための確認です。
     const { core } = createMockCore();
     let prepDepth = -1;
     let loopDepth = -1;
@@ -403,6 +438,12 @@ describe('AgentInteractive', () => {
     // visible info message and lastRoundError both carry the LoopType, so a
     // future regression collapsing stops back into the generic label fails
     // here instead of shipping unattributable stops.
+    //
+    // 日本語
+    // ループによる停止時は、作動した検出器を特定できる必要があります（issue #9450 の要件7）。
+    // ユーザーに見える情報メッセージと lastRoundError の両方に LoopType を含めます。
+    // 今後すべての停止が汎用ラベルに戻ってしまった場合、
+    // 検出器を識別できない状態で出荷する前にこのテストが失敗します。
     const { core } = createMockCore({
       loopResult: {
         text: '',
@@ -412,6 +453,9 @@ describe('AgentInteractive', () => {
       },
     });
     // Built inline: an extra async hop before the waitFor shifts its timing.
+    //
+    // 日本語
+    // ここで直接構築します。waitFor の前に非同期処理を挟むと呼び出しのタイミングが変わります。
     const agent = new AgentInteractive(
       createConfig({ initialTask: 'go' }),
       core,
@@ -419,6 +463,10 @@ describe('AgentInteractive', () => {
     await agent.start(context);
     // A loop-detected round settles the agent as failed (the round error
     // path); the stop message must already have been pushed by then.
+    //
+    // 日本語
+    // ループを検出したラウンドは、エラーの経路でエージェントを失敗状態に確定します。
+    // その時点で停止メッセージがすでに記録されている必要があります。
     await vi.waitFor(() => {
       expect(['idle', 'failed']).toContain(agent.getStatus());
     });
@@ -460,6 +508,11 @@ describe('AgentInteractive', () => {
       // The wording lives in terminate-reason.ts and the severity in this
       // file's table; nothing else asserts a level, so a wrong one would
       // ship green even though the user sees it.
+      //
+      // 日本語
+      // 文言は terminate-reason.ts にあり、重大度はこのファイルの対応表で決めます。
+      // ほかにレベルを確かめるテストがないので、
+      // ユーザーに誤ったレベルを表示しても検出できません。
       const { core } = createMockCore({
         loopResult: { text: '', terminateMode, turnsUsed: 1 },
       });
@@ -522,6 +575,9 @@ describe('AgentInteractive', () => {
   });
 
   // ─── Error Recovery ────────────────────────────────────────
+  //
+  // 日本語
+  // エラーからの復旧です。
 
   it('should survive round errors and recover', async () => {
     const { core } = createMockCore();
@@ -544,6 +600,9 @@ describe('AgentInteractive', () => {
     });
 
     // Error recorded as info message with error level
+    //
+    // 日本語
+    // エラーレベルの情報メッセージとして記録されます。
     const errorMsg = agent
       .getMessages()
       .find(
@@ -555,6 +614,9 @@ describe('AgentInteractive', () => {
     expect(errorMsg).toBeDefined();
 
     // Second message works fine
+    //
+    // 日本語
+    // 2番目のメッセージは正常に処理されます。
     agent.enqueueMessage('recover');
     await vi.waitFor(() => {
       expect(agent.getStatus()).toBe('idle');
@@ -565,6 +627,9 @@ describe('AgentInteractive', () => {
   });
 
   // ─── Cancellation ──────────────────────────────────────────
+  //
+  // 日本語
+  // キャンセルです。
 
   it('should cancel current round without killing the agent', async () => {
     const { core } = createMockCore();
@@ -600,6 +665,14 @@ describe('AgentInteractive', () => {
     // its final empty-queue check but `processing` is still true, so
     // enqueueMessage won't restart the loop; without the run-loop
     // re-check the message strands in a dead queue forever.
+    //
+    // 日本語
+    // 回帰テストです。TeamManager の状態通知の橋渡しは、チームメイトが IDLE になった瞬間に、
+    // 保留したメッセージを同期的に送ります。
+    // STATUS_CHANGE を発行している途中で送るため、実行ループはその時点ですでに
+    // キューが空かを最後に確認した後ですが、processing はまだ true です。
+    // enqueueMessage はループを再起動しません。
+    // 実行ループでキューを再確認しないと、メッセージを処理できません。
     const { core, emitter } = createMockCore();
     const processed: string[] = [];
     mockLoop(
@@ -636,6 +709,11 @@ describe('AgentInteractive', () => {
     // Regression: abort() on an agent with no run loop in flight used to
     // only set the signal — nothing observed it, so the agent never
     // reached a terminal status and terminal-status cleanup never fired.
+    //
+    // 日本語
+    // 回帰テストです。実行中のループがないエージェントへの abort() は、
+    // 以前はシグナルを設定するだけでした。シグナルを監視する処理がないため、
+    // エージェントは終了状態にならず、終了時の後片付けも実行されませんでした。
     const agent = await startAgent(createMockCore().core);
 
     agent.enqueueMessage('task');
@@ -679,6 +757,9 @@ describe('AgentInteractive', () => {
   });
 
   // ─── Accessors ─────────────────────────────────────────────
+  //
+  // 日本語
+  // 状態を参照するアクセサーです。
 
   it('should provide stats via getStats()', async () => {
     const agent = new AgentInteractive(createConfig(), createMockCore().core);
@@ -696,6 +777,9 @@ describe('AgentInteractive', () => {
   });
 
   // ─── Message Recording ─────────────────────────────────────
+  //
+  // 日本語
+  // メッセージの記録です。
 
   it('should record assistant text from ROUND_TEXT events', async () => {
     const { core, emitter } = createMockCore();
@@ -816,6 +900,9 @@ describe('AgentInteractive', () => {
   });
 
   // ─── Chat History ────────────────────────────────────────────
+  //
+  // 日本語
+  // チャットの履歴です。
 
   const chatHistory = [
     userText('earlier question'),
@@ -868,6 +955,9 @@ describe('AgentInteractive', () => {
   });
 
   // ─── Events ────────────────────────────────────────────────
+  //
+  // 日本語
+  // イベントです。
 
   it('should emit status_change events', async () => {
     const { core, emitter } = createMockCore();

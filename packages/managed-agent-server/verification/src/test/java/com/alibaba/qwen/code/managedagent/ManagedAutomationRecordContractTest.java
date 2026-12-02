@@ -58,6 +58,8 @@ class ManagedAutomationRecordContractTest {
         // The run block holds no definition pin of its own, so an
         // automation_run task row always reads definitionRevision: null;
         // the authoritative revision lives on the record itself.
+        // 実行ブロック自体には定義の固定情報がなく、automation_run のタスク行で読む definitionRevision
+        // は常に null になる。正となるリビジョンはレコード自体にある。
         assertEquals(null, ManagedExtensionProjection
                 .project(null, run.get("run"), 1_000).definitionRevision());
         assertEquals(3, run.get("definitionRevision").intValue());
@@ -98,6 +100,8 @@ class ManagedAutomationRecordContractTest {
                         () -> body.require().accept(record), id);
                 // Every invalid case names the clause that must refuse it,
                 // so a masked guard can never slip a fixture green.
+                // 各無効ケースは拒否すべき検査項目を指定する。別の検査が先に拒否して、本来のガードの不備を
+                // 見逃すことを防ぐ。
                 assertTrue(refused.getMessage().contains(fixture.get("error").textValue()),
                         id + ": " + refused.getMessage());
             }
@@ -119,7 +123,9 @@ class ManagedAutomationRecordContractTest {
         }
     }
 
-    /** Drops {@code keys}' top-level fields: a record missing a required key. */
+    /** Drops {@code keys}' top-level fields: a record missing a required key.
+     * 最上位にある keys 指定のフィールドを省き、必須キーが欠けたレコードを作る。
+     */
     static JsonNode omit(JsonNode record, JsonNode keys) {
         if (keys != null) {
             keys.forEach(key -> ((ObjectNode) record).remove(key.textValue()));

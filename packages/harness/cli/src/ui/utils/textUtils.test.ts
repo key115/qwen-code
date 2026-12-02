@@ -46,6 +46,7 @@ describe('textUtils', () => {
   describe('getCachedStringWidth', () => {
     it('should handle unicode characters that crash string-width', () => {
       // U+0602 caused string-width to crash (see #16418)
+      // U+0602 が原因で string-width が異常終了していた（#16418 参照）。
       const char = '؂';
       expect(() => getCachedStringWidth(char)).not.toThrow();
       expect(typeof getCachedStringWidth(char)).toBe('number');
@@ -254,6 +255,7 @@ describe('textUtils', () => {
     describe('stripped C1 control characters (0x80-0x9F)', () => {
       it('should strip all C1 control characters', () => {
         // Test a few representative C1 control chars
+        // 代表的な C1 制御文字をいくつか検証する。
         expect(stripUnsafeCharacters('hello\x80world')).toBe('helloworld');
         expect(stripUnsafeCharacters('hello\x85world')).toBe('helloworld'); // NEL
         expect(stripUnsafeCharacters('hello\x8Aworld')).toBe('helloworld');
@@ -263,6 +265,7 @@ describe('textUtils', () => {
 
       it('should preserve characters at 0xA0 and above (non-C1)', () => {
         // 0xA0 is non-breaking space, should be preserved
+        // 0xA0 は改行を禁止する空白であり、保持すること。
         expect(stripUnsafeCharacters('hello\xA0world')).toBe('hello\xA0world');
       });
     });
@@ -323,6 +326,7 @@ describe('textUtils', () => {
 
       it('should handle surrogate pairs correctly', () => {
         // 𝌆 is outside BMP (U+1D306)
+        // 𝌆（U+1D306）は基本多言語面の外にある。
         const input = '𝌆hello𝌆';
         expect(stripUnsafeCharacters(input)).toBe('𝌆hello𝌆');
       });
@@ -337,6 +341,7 @@ describe('textUtils', () => {
       it('should strip BiDi override characters', () => {
         const input = 'safe\u202Etxt.sh';
         // When stripped, it should be 'safetxt.sh'
+        // 制御文字を取り除いた結果が「safetxt.sh」になること。
         expect(stripUnsafeCharacters(input)).toBe('safetxt.sh');
       });
 
@@ -365,6 +370,7 @@ describe('textUtils', () => {
     describe('performance: regex vs array-based', () => {
       it('should handle real-world terminal output with control chars', () => {
         // Simulate terminal output with various control sequences
+        // さまざまな制御シーケンスを含む端末出力を模擬する。
         const terminalOutput =
           '\x1b[32mSuccess:\x1b[0m File saved\x07\n\x1b[?25hDone';
         expect(stripUnsafeCharacters(terminalOutput)).toBe(
@@ -542,6 +548,8 @@ describe('textUtils', () => {
     it('rejects DEL, unlike stripUnsafeCharacters which preserves it', () => {
       // Deliberate divergence: DEL is functional for text editing but is never
       // legitimate submit text.
+      // 意図的に扱いを分ける。
+      // DEL はテキスト編集では機能するが、送信する本文に含める文字としては認めない。
       expect(containsControlCharacters('\x7f')).toBe(true);
       expect(stripUnsafeCharacters('hello\x7Fworld')).toBe('hello\x7Fworld');
     });

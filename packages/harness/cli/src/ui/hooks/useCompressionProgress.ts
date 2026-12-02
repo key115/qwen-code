@@ -59,6 +59,7 @@ function viewForPayload(
 }
 
 /** Keep the displayed percent monotonic — never let a new stage regress it. */
+// 新しい段階に入っても表示中の進捗率が後戻りしないようにする。
 function clampBackward(next: number, previous: number | undefined): number {
   return Math.min(next, previous ?? next);
 }
@@ -67,6 +68,8 @@ function clampBackward(next: number, previous: number | undefined): number {
  * Projects main-thread compression events into a small TUI-only progress
  * model. Percentages are phase progress, never token usage.
  */
+// メインスレッドの圧縮イベントを、TUI のみに使う小さな進捗モデルに変換する。
+// パーセントは処理段階の進捗で、トークンの使用率ではない。
 export function useCompressionProgress(
   sessionScopeId: string,
 ): CompressionProgressView | null {
@@ -114,6 +117,8 @@ export function useCompressionProgress(
         // User cancellation is not a compaction failure. Clear any visible or
         // pending progress immediately while the Abort error continues through
         // the request lifecycle.
+        // ユーザーによる中止は圧縮失敗とは扱わない。
+        // 表示中または待機中の進捗はすぐ消し、Abort エラーは引き続き要求の処理経路に渡す。
         cancelShowTimer();
         cancelClearTimer();
         clearVisibleView();
@@ -136,6 +141,7 @@ export function useCompressionProgress(
         if (!visibleRef.current) {
           // Fast compactions are represented by the persistent completion row;
           // avoid flashing a transient 100% panel for a few milliseconds.
+          // 素早く終わった圧縮は残り続ける完了行で示し、数ミリ秒だけ 100% のパネルを出してちらつかせない。
           clearVisibleView();
           return;
         }
@@ -159,6 +165,8 @@ export function useCompressionProgress(
         // Unlike success, failure may not produce a persistent history row.
         // Surface it immediately even if the operation failed within the
         // anti-flicker delay.
+        // 成功時と違い、失敗時は履歴行が残らない場合がある。
+        // ちらつき防止用の待ち時間内に失敗しても直ちに表示する。
         cancelShowTimer();
         visibleRef.current = true;
         setView(nextView);
@@ -212,6 +220,9 @@ export function useCompressionProgress(
     // slow asymptotic curve so short runs still move while long runs never
     // race to the post-processing boundary. The spinner communicates liveness
     // when the rounded percentage holds for several seconds.
+    // プロバイダーからは要約の進み具合を割合で得られないため、ゆっくり上限に近づく曲線を使う。
+    // 短時間でも表示が進み、長時間かかっても後処理との境界に早く到達しすぎない。
+    // 丸めた割合が数秒変わらない間はスピナーで処理中と伝える。
     const startedAt = Date.now();
 
     const interval = setInterval(() => {
@@ -232,6 +243,8 @@ export function useCompressionProgress(
         // Only re-render when the displayed integer percent advances; the
         // asymptotic curve creeps by sub-integer amounts every tick and the
         // spinner already communicates liveness between visible steps.
+        // 表示する整数のパーセントが増えたときだけ再描画する。
+        // 曲線の値は毎回わずかに増えるが、目に見える変化の間はスピナーで進行中と分かる。
         if (Math.floor(targetPercent) <= Math.floor(current.percent)) {
           return current;
         }
@@ -269,6 +282,7 @@ export function useCompressionProgress(
         if (!current || current.stage !== stage) return current;
         // Skip ticks that don't advance the displayed integer percent, but
         // always apply the final frame so the bar lands exactly on target.
+        // 整数での表示が進まない更新は省くが、バーを目標値に正確に合わせるため最終フレームは必ず適用する。
         if (
           progress < 1 &&
           Math.floor(nextPercent) <= Math.floor(current.percent)

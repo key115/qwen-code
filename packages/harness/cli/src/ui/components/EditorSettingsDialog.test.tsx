@@ -17,11 +17,12 @@ vi.mock('@qwen-code/core', async (importOriginal) => {
     await importOriginal<typeof import('@qwen-code/core')>();
   return {
     ...actual,
-    isEditorAvailable: () => true, // Mock to behave predictably in CI
+    isEditorAvailable: () => true, // Mock to behave predictably in CI（CI でも一定の結果になるよう、テスト用の実装に置き換える。）
   };
 });
 
 // Mock editorSettingsManager
+// editorSettingsManager をテスト用の実装に置き換える。
 vi.mock('../editors/editorSettingsManager.js', () => ({
   editorSettingsManager: {
     getAvailableEditorDisplays: () => [
@@ -65,13 +66,16 @@ describe('EditorSettingsDialog', () => {
     );
     const frame = lastFrame() || '';
     // Should show Editor title and scope tabs
+    // エディターの見出しと設定範囲のタブが表示されること。
     expect(frame).toContain('Editor');
     expect(frame).toContain('User');
     expect(frame).toContain('Project');
     // Should show editor options
+    // 選べるエディターが表示されること。
     expect(frame).toContain('VS Code');
     expect(frame).toContain('Vim');
     // Should show editor preference info
+    // 優先エディターの設定情報が表示されること。
     expect(frame).toContain('Editor Preference');
     expect(frame).toMatchSnapshot();
   });
@@ -99,20 +103,24 @@ describe('EditorSettingsDialog', () => {
     );
 
     // Initial state: User tab should be active
+    // 初期状態ではユーザーのタブを選択する。
     const initialFrame = lastFrame() || '';
     expect(initialFrame).toContain('User');
     expect(initialFrame).toContain('Project');
 
     // Press Tab to switch to Workspace tab
+    // Tab を押してワークスペースのタブへ移る。
     await act(async () => {
       stdin.write('\t');
     });
     await waitUntilReady();
 
     // Workspace tab should now be active — the editor list re-renders for workspace scope
+    // ワークスペースのタブが選ばれ、その設定範囲でエディターの一覧が描き直される。
     await waitFor(() => {
       const frame = lastFrame() || '';
       // Verify the dialog still renders properly after tab switch
+      // タブを切り替えた後も画面が正しく表示されることを確かめる。
       expect(frame).toContain('Editor');
       expect(frame).toContain('VS Code');
     });
@@ -133,6 +141,8 @@ describe('EditorSettingsDialog', () => {
     // behavior is registered via BaseTabDialog's onClose prop.
     // Actual Escape key dispatch depends on CC Ink's internal escape sequence
     // disambiguation timer which is difficult to trigger reliably in tests.
+    // 閉じる操作のヒントが描画されれば、BaseTabDialog の onClose を介して Esc の処理が登録されている。
+    // 実際の Esc の判定は CC Ink のエスケープシーケンスを識別するタイマーに依存し、テストで安定して発火させるのが難しい。
     const frame = lastFrame() || '';
     expect(frame).toContain('Editor');
     expect(frame).toMatch(/close/i);
@@ -143,7 +153,7 @@ describe('EditorSettingsDialog', () => {
       forScope: (_scope: string) => ({
         settings: {
           general: {
-            preferredEditor: 'vscode', // Both scopes have it set
+            preferredEditor: 'vscode', // Both scopes have it set（両方の設定範囲で値が指定されている。）
           },
         },
       }),
@@ -179,9 +189,12 @@ describe('EditorSettingsDialog', () => {
     const frame = lastFrame() || '';
     // BaseTabDialog auto-generates hints from behaviors + extraHints
     // Should include navigation and select hints
+    // BaseTabDialog は登録された操作と extraHints からヒントを作る。
+    // 移動と選択のヒントが含まれることを確かめる。
     expect(frame).toMatch(/navigate/);
     expect(frame).toMatch(/select/);
     // Should include close hint from onClose behavior
+    // onClose の登録による、閉じる操作のヒントも含まれること。
     expect(frame).toMatch(/close/i);
   });
 });

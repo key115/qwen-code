@@ -58,8 +58,10 @@ describe('useSnowfall', () => {
     );
 
     // Should contain holiday trees
+    // クリスマスツリーが含まれているはずです。
     expect(result.current).toContain('|_|');
     // Should have started animation
+    // アニメーションが始まっているはずです。
     expect(debugState.debugNumAnimatedComponents).toBeGreaterThan(0);
   });
 
@@ -78,8 +80,10 @@ describe('useSnowfall', () => {
     });
 
     // Animation should be stopped
+    // アニメーションが止まっているはずです。
     expect(debugState.debugNumAnimatedComponents).toBe(0);
     // Should no longer contain trees
+    // ツリーがなくなっているはずです。
     expect(result.current).toBe(mockArt);
   });
 

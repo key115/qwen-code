@@ -24,6 +24,10 @@ const MAX_LOW_PRIORITY_SHOW_COUNT = 3;
  * Low-priority warnings retain the existing cross-session display limit. High
  * priority warnings are shown once whenever a new UI session starts.
  */
+// 起動時の警告を各 UI セッションにつき一度、会話履歴に追加する。
+// 警告は表示専用の履歴で、キーボードフォーカスを奪ったり、起動後にユーザーが最初に打ったキーを消費したりしてはならない。
+// 低優先度の警告には従来のセッション横断の表示回数制限を適用する。
+// 高優先度の警告は新しい UI セッションを開始するたびに一度表示する。
 export function useStartupWarningHistory(
   warnings: readonly StartupWarning[],
   addItem: (item: HistoryItemWithoutId, baseTimestamp?: number) => number,

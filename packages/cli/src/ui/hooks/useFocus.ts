@@ -9,10 +9,16 @@ import { useEffect, useState } from 'react';
 import { useKeypress } from './useKeypress.js';
 
 // ANSI escape codes to enable/disable terminal focus reporting
+//
+// 日本語
+// 端末のフォーカス通知を有効化または無効化する ANSI エスケープコード。
 export const ENABLE_FOCUS_REPORTING = '\x1b[?1004h';
 export const DISABLE_FOCUS_REPORTING = '\x1b[?1004l';
 
 // ANSI escape codes for focus events
+//
+// 日本語
+// フォーカスイベントを表す ANSI エスケープコード。
 export const FOCUS_IN = '\x1b[I';
 export const FOCUS_OUT = '\x1b[O';
 
@@ -40,6 +46,9 @@ export const useFocus = () => {
 
     return () => {
       // Disable focus reporting on cleanup
+      //
+      // 日本語
+      // 終了処理でフォーカス通知を無効にする。
       stdout?.write(DISABLE_FOCUS_REPORTING);
       stdin?.removeListener('data', handleData);
     };

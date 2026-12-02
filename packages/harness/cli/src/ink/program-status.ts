@@ -20,6 +20,10 @@ export const ENV_PROGRAM_STATUS = `${BRAND_FIXED_ENV_PREFIX}PROGRAM_STATUS`;
  * raw mode enables, and a reply arriving first marks the terminal as
  * supported. Until then reporting stays off.
  */
+// このプロセスにおける OSC 7501 の対応状態。
+// プログラム状態の変数を 1 にすると問い合わせを省いて報告を有効にし、0 なら無効にする。
+// それ以外では App.tsx が raw モード有効時に DA1 の目印より先に問い合わせを送り、先に応答が届けば対応と判定する。
+// それまでは報告しない。
 
 export type ProgramStatusOverride = 'on' | 'off' | undefined;
 
@@ -36,6 +40,7 @@ export function getProgramStatusOverride(
  * VTE before 0.53 prints unknown OSC sequences as text, so neither the probe
  * nor reports may be written there.
  */
+// 0.53 より古い VTE は未知の OSC をテキストとして表示するため、問い合わせも報告も書き込まない。
 export function hasUnknownOscPrintingBug(
   env: NodeJS.ProcessEnv = process.env,
 ): boolean {
@@ -46,6 +51,7 @@ export function hasUnknownOscPrintingBug(
 }
 
 /** Whether the startup probe should be sent at all. */
+// 起動時の機能問い合わせを送信するか。
 export function shouldProbeProgramStatus(
   env: NodeJS.ProcessEnv = process.env,
 ): boolean {
@@ -56,6 +62,8 @@ let probeSupported = false;
 const listeners = new Set<() => void>();
 
 /** Records a probe reply. Only upgrades: a later re-probe never revokes. */
+// 機能問い合わせへの応答を記録する。
+// 一度対応を確認した結果は、後で再び問い合わせても取り消さない。
 export function setProgramStatusSupported(): void {
   if (probeSupported) return;
   probeSupported = true;
@@ -76,6 +84,8 @@ export function subscribeProgramStatus(listener: () => void): () => void {
 }
 
 /** Whether a report was written, so exit cleanup knows to send a clear. */
+// 報告を書いたことがあるか。
+// 終了時に消去を送る必要があるかの判断に使う。
 let reported = false;
 
 export function markProgramStatusReported(value: boolean): void {

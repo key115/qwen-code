@@ -14,6 +14,15 @@
  *
  * Output: ~/.qwen/cpu-profiles/qwen-code-cpu-<pid>-<timestamp>.cpuprofile
  * Zero overhead when disabled (single env var check at init).
+ *
+ * 日本語
+ * Chrome DevTools 用の .cpuprofile ファイルを生成する CPU プロファイラー。
+ * 起動方法は 3 つ。
+ * 1. 環境変数を QWEN_CODE_CPU_PROFILE=1 にすると、プロセスの起動から終了まで記録する。
+ * 2. SIGUSR1 の 1 回目で記録を開始し、2 回目で停止してファイルに書き込む。
+ * 3. /doctor cpu-profile [--duration N] で N 秒間記録する。
+ * 出力先は ~/.qwen/cpu-profiles/qwen-code-cpu-<pid>-<timestamp>.cpuprofile。
+ * 無効時は初期化で環境変数を 1 回確認するだけ。
  */
 
 import * as fs from 'node:fs';
@@ -25,6 +34,9 @@ import { registerCleanup } from './cleanup.js';
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
+//
+// 日本語
+// 型定義
 
 type ProfilerState = 'idle' | 'recording' | 'stopping';
 
@@ -37,6 +49,11 @@ export type CpuProfileStopResult =
 // Custom interface rather than importing from node:inspector/promises because
 // the official Session.post() generic overload returns Promise<void>, making
 // dynamic method dispatch (Profiler.start/stop) cumbersome without per-call casts.
+//
+// 日本語
+// 公式の Session.post() のジェネリックオーバーロードは Promise<void> を返すため、
+// node:inspector/promises からインポートすると、Profiler.start/stop のように
+// メソッドを動的に選ぶたびに型アサーションが必要になる。ここでは専用のインターフェースを使う。
 interface InspectorSession {
   connect(): void;
   disconnect(): void;
@@ -46,16 +63,22 @@ interface InspectorSession {
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------
+//
+// 日本語
+// 定数
 
 const MAX_PROFILES = 5;
 const RATE_LIMIT_MS = 30_000;
 const MIN_FREE_BYTES_AFTER_WRITE = 256 * 1024 * 1024;
 const DEFAULT_SAMPLING_INTERVAL_US = 1000; // 1ms
-const ESTIMATED_PROFILE_BYTES = 10 * 1024 * 1024; // 10 MiB conservative estimate
+const ESTIMATED_PROFILE_BYTES = 10 * 1024 * 1024; // 10 MiB conservative estimate（余裕を見積もって 10 MiB）
 
 // ---------------------------------------------------------------------------
 // Module state
 // ---------------------------------------------------------------------------
+//
+// 日本語
+// モジュールの状態
 
 let state: ProfilerState = 'idle';
 let session: InspectorSession | null = null;
@@ -66,20 +89,34 @@ const lastWriteByDir = new Map<string, number>();
 // ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
+//
+// 日本語
+// 公開 API
 
 /**
  * Initialize CPU profiler. Call once at process start.
  * Registers the SIGUSR1 handler (for ad-hoc profiling) on non-Windows platforms.
  * When QWEN_CODE_CPU_PROFILE=1, also starts recording immediately.
+ *
+ * 日本語
+ * CPU プロファイラーを初期化する。プロセス起動時に 1 回呼び出す。
+ * Windows 以外では、必要に応じて計測できるよう SIGUSR1 ハンドラーを登録する。
+ * QWEN_CODE_CPU_PROFILE=1 の場合は、すぐに記録も開始する。
  */
 export function initCpuProfiler(): void {
   if (initialized) return;
   initialized = true;
 
   // Always register signal handler for ad-hoc profiling (non-Windows)
+  //
+  // 日本語
+  // Windows 以外では、必要なときに計測できるようシグナルハンドラーを常に登録する。
   registerSignalHandler();
 
   // Always register cleanup to flush any in-progress profile on exit
+  //
+  // 日本語
+  // 終了時に記録中のプロファイルを書き出せるよう、後片付け処理を常に登録する。
   registerCleanup(async () => {
     if (state === 'recording') {
       const result = await stopCpuProfile();
@@ -95,6 +132,9 @@ export function initCpuProfiler(): void {
   if (!enabled) return;
 
   // Start recording immediately in env-var mode
+  //
+  // 日本語
+  // 環境変数で有効にした場合はすぐに記録を始める。
   void startCpuProfile().then((result) => {
     if (!result.ok) {
       process.stderr.write(`[cpu-profiler] Failed to start: ${result.error}\n`);
@@ -104,7 +144,12 @@ export function initCpuProfiler(): void {
 
 /**
  * Start CPU profiling.
+ *
+ * 日本語
+ * CPU のプロファイリングを開始する。
  * @param opts.samplingInterval - Sampling interval in microseconds (default 1000 = 1ms)
+ *
+ * サンプリング間隔をマイクロ秒で指定する。既定値は 1000（1 ms）。
  */
 export async function startCpuProfile(opts?: {
   samplingInterval?: number;
@@ -121,6 +166,10 @@ export async function startCpuProfile(opts?: {
 
   // Set state eagerly before the first await to prevent concurrent callers
   // (e.g., rapid SIGUSR1 signals) from both passing the idle guard.
+  //
+  // 日本語
+  // 最初の await より前に状態を更新する。これにより、
+  // SIGUSR1 が短時間に続けて届くなど並行呼び出しがあっても、両方がアイドル状態のチェックを通らない。
   state = 'recording';
 
   try {
@@ -140,7 +189,12 @@ export async function startCpuProfile(opts?: {
 
 /**
  * Stop CPU profiling and write the .cpuprofile file.
+ *
+ * 日本語
+ * CPU プロファイリングを停止し、.cpuprofile ファイルに書き込む。
  * @returns File path on success.
+ *
+ * 成功時はファイルのパス。
  */
 export async function stopCpuProfile(options?: {
   outputDir?: string;
@@ -166,6 +220,11 @@ export async function stopCpuProfile(options?: {
   // Check rate limit BEFORE writing to avoid excessive output.
   // If rate-limited, tear down the V8 profiler (data is discarded) and reset
   // state to 'idle' so the user can start a fresh recording later.
+  //
+  // 日本語
+  // 過剰な出力を防ぐため、書き込む前に頻度制限を確認する。
+  // 制限に達していれば、データを破棄して V8 プロファイラーを終了し、状態を
+  // 'idle' に戻して、後から新たに記録できるようにする。
   try {
     enforceRateLimit(outputDir, now, rateLimitMs);
   } catch (error) {
@@ -202,6 +261,9 @@ export async function stopCpuProfile(options?: {
       fs.chmodSync(outputDir, 0o700);
     } catch {
       // Best-effort hardening on filesystems without POSIX chmod.
+      //
+      // 日本語
+      // POSIX の chmod を使えないファイルシステムでは、可能な範囲でアクセスを制限する。
     }
 
     checkDiskSpace(outputDir);
@@ -220,6 +282,9 @@ export async function stopCpuProfile(options?: {
         fs.rmSync(filePath, { force: true });
       } catch {
         // Best-effort cleanup of partial file.
+        //
+        // 日本語
+        // 途中まで書いたファイルを可能な範囲で削除する。
       }
       throw writeError;
     }
@@ -238,6 +303,9 @@ export async function stopCpuProfile(options?: {
 
 /**
  * Whether the profiler is currently recording.
+ *
+ * 日本語
+ * プロファイラーが現在記録中かどうか。
  */
 export function isCpuProfileRecording(): boolean {
   return state === 'recording';
@@ -247,6 +315,11 @@ export function isCpuProfileRecording(): boolean {
  * Register SIGUSR1 signal handler for toggle mode.
  * Safe to call multiple times; only registers once.
  * No-op on Windows (SIGUSR1 does not exist).
+ *
+ * 日本語
+ * 開始と停止を切り替える SIGUSR1 ハンドラーを登録する。
+ * 複数回呼び出しても登録は 1 回だけ。
+ * Windows には SIGUSR1 がないので何もしない。
  */
 export function registerSignalHandler(): void {
   if (signalHandlerRegistered) return;
@@ -259,8 +332,11 @@ export function registerSignalHandler(): void {
 // ---------------------------------------------------------------------------
 // Test helpers
 // ---------------------------------------------------------------------------
+//
+// 日本語
+// テスト用ヘルパー
 
-/** Reset all module state. Test-only. */
+/** Reset all module state. Test-only. （モジュールの状態をすべてリセットする。テスト専用。） */
 export function _resetCpuProfilerForTest(): void {
   state = 'idle';
   initialized = false;
@@ -269,7 +345,7 @@ export function _resetCpuProfilerForTest(): void {
   lastWriteByDir.clear();
 }
 
-/** Clear rate limit state. Test-only. */
+/** Clear rate limit state. Test-only. （頻度制限の状態をクリアする。テスト専用。） */
 export function clearCpuProfileRateLimit(): void {
   lastWriteByDir.clear();
 }
@@ -277,6 +353,9 @@ export function clearCpuProfileRateLimit(): void {
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
+//
+// 日本語
+// 内部ヘルパー
 
 function defaultOutputDir(): string {
   return path.join(os.homedir(), '.qwen', 'cpu-profiles');
@@ -291,9 +370,12 @@ function formatError(error: unknown): string {
 }
 
 // Overridable factory for testing (avoids mocking ESM dynamic imports)
+//
+// 日本語
+// テストで差し替えられるファクトリー。ESM の動的インポートをモックせずに済む。
 let sessionFactory: (() => Promise<InspectorSession>) | null = null;
 
-/** Override session creation for testing. */
+/** Override session creation for testing. （テスト用にセッションの作成処理を差し替える。） */
 export function _setSessionFactoryForTest(
   factory: (() => Promise<InspectorSession>) | null,
 ): void {
@@ -309,6 +391,9 @@ async function getOrCreateSession(): Promise<InspectorSession> {
   }
 
   // Dynamic import to avoid any overhead when profiling is disabled
+  //
+  // 日本語
+  // プロファイリングが無効なときに追加処理が発生しないよう、動的インポートにする。
   const inspectorModule = await import('node:inspector/promises');
   const newSession =
     new inspectorModule.Session() as unknown as InspectorSession;
@@ -323,6 +408,9 @@ function disconnectSession(): void {
       session.disconnect();
     } catch {
       // Ignore disconnect errors during cleanup.
+      //
+      // 日本語
+      // 後片付け中の切断エラーは無視する。
     }
     session = null;
   }
@@ -355,6 +443,9 @@ function handleSigusr1(): void {
     });
   }
   // state === 'stopping': ignore, already in progress
+  //
+  // 日本語
+  // state === 'stopping' なら、すでに停止処理中なので何もしない。
 }
 
 function enforceRateLimit(
@@ -397,6 +488,10 @@ function checkDiskSpace(outputDir: string): void {
     }
     // statfsSync is not available on all platforms (e.g. Windows).
     // Log a warning so it's not completely silent, but proceed anyway.
+    //
+    // 日本語
+    // statfsSync は Windows など一部のプラットフォームでは使えない。
+    // 状況が分かるよう警告を記録し、処理は続ける。
     process.stderr.write(
       '[cpu-profiler] Disk space check unavailable on this platform; skipping.\n',
     );
@@ -423,6 +518,9 @@ function cleanupOldProfiles(outputDir: string, maxProfiles: number): void {
           );
         } catch {
           // Fall back to filename comparison if stat fails
+          //
+          // 日本語
+          // stat に失敗したら、代わりにファイル名で比較する。
           return path.basename(b).localeCompare(path.basename(a));
         }
       });
@@ -435,6 +533,9 @@ function cleanupOldProfiles(outputDir: string, maxProfiles: number): void {
       fs.rmSync(filePath, { force: true });
     } catch {
       // Cleanup is best effort.
+      //
+      // 日本語
+      // 可能な範囲で後片付けする。
     }
   }
 }

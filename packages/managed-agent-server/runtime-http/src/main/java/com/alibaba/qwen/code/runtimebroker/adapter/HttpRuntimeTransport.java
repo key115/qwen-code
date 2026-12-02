@@ -70,6 +70,13 @@ import java.util.function.Function;
  * the Broker's closed state and result. Prepared provider invocations use
  * their separate Session control protocol. MCP controls have their own
  * bounded envelope.
+ *
+ * 日本語
+ * 非公開の Runtime アテステーション、コンテキスト、ツールの各経路用の HTTP クライアント。
+ *
+ * <p>アテステーションとツールの execute、status、cancel を扱い、元の呼び出し参照で照合する。
+ * status と cancel の応答からは Broker が定める状態と結果だけを取り出す。
+ * 準備済みのプロバイダー呼び出しは別の Session 制御プロトコルを使う。MCP 制御には専用のサイズ制限付きエンベロープがある。
  */
 public final class HttpRuntimeTransport implements WorkspacePhysicalTransport {
     static final int BODY_LIMIT_BYTES = 16 * 1024;
@@ -90,7 +97,7 @@ public final class HttpRuntimeTransport implements WorkspacePhysicalTransport {
     static final String EXTERNAL_PUBLICATION_READ_PATH = "/internal/managed-runtime/v2/publication:read";
     static final String EXTERNAL_PUBLICATION_RENEW_PATH = "/internal/managed-runtime/v2/publication:renew";
     private static final int EXTERNAL_STOP_LIMIT = 64 * 1024;
-    /** The worker answers publication reads in 32 KiB blocks; the envelope adds base64 and receipts. */
+    /** The worker answers publication reads in 32 KiB blocks; the envelope adds base64 and receipts. （ワーカーは公開データの読み取りに 32 KiB のブロックで応答する。エンベロープには base64 表現と受領情報の分が加わる。） */
     static final int EXTERNAL_READ_BYTES = 32 * 1024;
     private static final int EXTERNAL_PUBLICATION_LIMIT = 64 * 1024;
     private static final Set<String> EXTERNAL_BEGIN_REQUEST_FIELDS = Set.of(
@@ -266,6 +273,9 @@ public final class HttpRuntimeTransport implements WorkspacePhysicalTransport {
                     .exceptionallyCompose(error -> {
                         long remaining = requestTimeout.toNanos() - (System.nanoTime() - started);
                         // Read-only confirmation can race an idle SSH connection closing.
+                        //
+                        // 日本語
+                        // 読み取り専用の確認が、アイドル状態の SSH 接続のクローズと重なることがある。
                         if (remaining > 0 && causedByEof(error)) {
                             var retry = post(lease, path, encoded, BODY_LIMIT_BYTES, null,
                                     Duration.ofNanos(remaining)).toCompletableFuture();
@@ -336,6 +346,11 @@ public final class HttpRuntimeTransport implements WorkspacePhysicalTransport {
         // A deadline completes the stage on the shared CompletableFuture delay
         // thread, and cancelling the exchange closes a socket: keep that off
         // the caller's completion path and off the timer thread.
+        //
+        // 日本語
+        // 期限に達したステージを完了させるのは CompletableFuture の
+        // 共有遅延スレッドであり、通信のキャンセルはソケットを閉じる。
+        // この処理は呼び出し側の完了処理およびタイマースレッドの外で行う。
         returned.whenCompleteAsync((value, error) -> {
             if (error != null || returned.isCancelled()) {
                 exchange.cancel(true);
@@ -345,7 +360,7 @@ public final class HttpRuntimeTransport implements WorkspacePhysicalTransport {
         return returned;
     }
 
-    /** Attests and retires only the saved external worker; the private proof bytes are not fetched. */
+    /** Attests and retires only the saved external worker; the private proof bytes are not fetched. （保存済みの外部ワーカーだけをアテステーションで検証して廃止する。非公開の証明バイト列は取得しない。） */
     public CompletionStage<Void> stopExternalWorkspaceDrained(RuntimeLease lease,
             RuntimeProvisionRequest request, RuntimeProvisionSeed seed, long registrationRevision) {
         requireExternalPublicationIdentity(lease, request, seed, registrationRevision);
@@ -363,6 +378,11 @@ public final class HttpRuntimeTransport implements WorkspacePhysicalTransport {
      * execution. The Broker, not the worker, is the producer towards the
      * control plane, so this returns the worker-local channel the Broker reads
      * from; it never installs a control-plane grant on the worker.
+     *
+     * 日本語
+     * フォアグラウンド Shell の 1 実行に対して、元のワーカー自身の収録チャネルを開く。
+     * コントロールプレーンに対してプロデューサーを務めるのは Broker なので、ここでは Broker が
+     * 読むワーカーのローカルチャネルを返す。ワーカーにコントロールプレーンの許可情報を設定しない。
      */
     public CompletionStage<String> externalPublicationBegin(RuntimeLease lease,
             RuntimeProvisionRequest request, RuntimeProvisionSeed seed, long registrationRevision,
@@ -406,6 +426,10 @@ public final class HttpRuntimeTransport implements WorkspacePhysicalTransport {
      * sequence up to {@code acknowledgedSequence}. The worker's EOF is its own
      * empty sequence, so a stream is drained only once that sequence has been
      * acknowledged too.
+     *
+     * 日本語
+     * 元の収録からサイズ制限付きのブロックを 1 つ読み、{@code acknowledgedSequence} までの全シーケンスを
+     * 確認応答する。ワーカーの EOF 自体が空のシーケンスを 1 つ持つため、それも確認応答して初めてストリームがドレイン済みとなる。
      */
     public CompletionStage<Map<String, Object>> externalPublicationRead(RuntimeLease lease,
             RuntimeProvisionRequest request, RuntimeProvisionSeed seed, long registrationRevision,
@@ -417,6 +441,11 @@ public final class HttpRuntimeTransport implements WorkspacePhysicalTransport {
                     // Re-reading a delivered sequence to acknowledge it is the
                     // only way to acknowledge the last one — the EOF included —
                     // so equality is legal and only a future ack is not.
+                    //
+                    // 日本語
+                    // 最後のシーケンス（EOF を含む）に確認応答するには、
+                    // 配信済みの同じシーケンスを再度読み取る必要がある。
+                    // そのため値が等しい確認応答を許し、未来のシーケンスの確認だけを拒否する。
                     || acknowledgedSequence < -1 || acknowledgedSequence > sequence) {
             throw new IllegalArgumentException("External publication cursor is invalid.");
         }
@@ -462,6 +491,10 @@ public final class HttpRuntimeTransport implements WorkspacePhysicalTransport {
                     || !(receipt.get("eof") instanceof Boolean eof)
                     // The EOF is its own empty sequence: every earlier sequence
                     // carries bytes, and the EOF carries none.
+                    //
+                    // 日本語
+                    // EOF は独立した空のシーケンスである。
+                    // それ以前の各シーケンスにはバイト列があり、EOF 自体はバイト列を持たない。
                     || block.length > 0 == eof) {
                 throw protocol("External publication receipt is invalid.");
             }
@@ -503,6 +536,11 @@ public final class HttpRuntimeTransport implements WorkspacePhysicalTransport {
      * so the worker's own closed-lane refusal is the positive answer; a
      * transport, identity or protocol failure is absence of evidence, never
      * evidence that the worker is gone.
+     *
+     * 日本語
+     * 外部フォアグラウンド Shell の準備を確認するには、正確にこのリース、ストレージのリビジョン、ワーカー世代に対して、
+     * ワーカー自身の公開プロトコルが応答する必要がある。存在し得ないチャネルを指定するため、ワーカー固有の「経路は閉じている」と
+     * いう拒否が正常なチェック結果となる。通信・識別・プロトコルの失敗は証拠が得られなかったことを示し、ワーカーが消えた証拠にはならない。
      */
     public CompletionStage<Boolean> externalPublicationReady(RuntimeLease lease,
             RuntimeProvisionRequest request, RuntimeProvisionSeed seed, long registrationRevision) {
@@ -523,6 +561,11 @@ public final class HttpRuntimeTransport implements WorkspacePhysicalTransport {
      * bounded by the writer lease, which the Harness renews, while a foreground
      * Shell may run longer than one lease; a channel frozen at its opening
      * horizon would close mid-command and no drain could ever complete.
+     *
+     * 日本語
+     * ワーカーの 1 つのチャネルの期限を、現在の公開許可の期限まで延ばす。許可の上限は Harness が
+     * 更新する書き手のリースに従うが、フォアグラウンド Shell は 1 リースより長く実行されることがある。
+     * 開始時の期限で固定するとコマンドの途中でチャネルが閉じ、ドレインを完了できない。
      */
     public CompletionStage<Void> externalPublicationRenew(RuntimeLease lease,
             RuntimeProvisionRequest request, RuntimeProvisionSeed seed, long registrationRevision,
@@ -579,6 +622,9 @@ public final class HttpRuntimeTransport implements WorkspacePhysicalTransport {
 
     private static Map<String, Object> parseExternalPublication(byte[] bytes) {
         // Reuse only the strict JSON reader, not the protocol validators.
+        //
+        // 日本語
+        // 厳格な JSON リーダーだけを再利用する。プロトコルの検証処理は共有しない。
         Map<String, Object> response;
         try {
             response = ManagedContextProtocol.parseCanonical(bytes, EXTERNAL_PUBLICATION_LIMIT);
@@ -595,11 +641,17 @@ public final class HttpRuntimeTransport implements WorkspacePhysicalTransport {
      * Attests the original lease and only then performs the publication
      * exchange on the same origin, so a resolver cannot switch workers between
      * the proof and the request.
+     *
+     * 日本語
+     * 元のリースをアテステーションで検証した後にだけ、同じオリジンで公開用の通信を行う。証明の取得と要求の間にリゾルバーがワーカーを切り替えられないようにする。
      */
     private <T> CompletionStage<T> externalExchange(RuntimeLease lease,
             RuntimeProvisionRequest request, RuntimeProvisionSeed seed, HttpRequest exchangeRequest,
             int responseLimit, Function<byte[], T> parse) {
         // Pin the attestation too: a resolver must not switch origins between the two requests.
+        //
+        // 日本語
+        // アテステーションにも同じオリジンを固定し、2 つの要求の間にリゾルバーが別のオリジンへ切り替えられないようにする。
         var attestation = new HttpRuntimeTransport(client, requestTimeout).attest(lease, request, seed, true)
                 .toCompletableFuture();
         var active = new AtomicReference<CompletableFuture<?>>(attestation);
@@ -728,6 +780,9 @@ public final class HttpRuntimeTransport implements WorkspacePhysicalTransport {
             throw new IllegalArgumentException("runtime and session are required");
         }
         // The record ties the lease and seed to the placement they serve.
+        //
+        // 日本語
+        // このレコードによってリースとシードを対象の配置に紐付ける。
         RuntimeProvisionRequest request = runtime.getRequest();
         RuntimeLease lease = runtime.getLease();
         RuntimeProvisionSeed seed = runtime.getProvisionSeed();
@@ -738,6 +793,11 @@ public final class HttpRuntimeTransport implements WorkspacePhysicalTransport {
         // Acquisition installs the context while the Session is still
         // ACQUIRING. A Session being released takes none, and neither does
         // a binding asked to drain, which admits no new Session either.
+        //
+        // 日本語
+        // 取得では、Session がまだ ACQUIRING の間に
+        // コンテキストを設定する。解放中の Session と、
+        // ドレインを要求された紐付けは受け付けない。後者は新しい Session も受理しない。
         if (!sessionRecord.isAcquirable()) {
             throw new IllegalArgumentException(
                     "session must be acquiring or ready");
@@ -769,7 +829,7 @@ public final class HttpRuntimeTransport implements WorkspacePhysicalTransport {
                 });
     }
 
-    /** Activates or closes the installed fixed-profile Session gate. */
+    /** Activates or closes the installed fixed-profile Session gate. （設定済みの固定プロファイルの Session 受け付けを有効にするか、閉じる。） */
     public CompletionStage<Void> activateWorkspace(RuntimeBindingRecord runtime,
             RuntimeSessionRecord sessionRecord, ContextBinding binding, boolean active) {
         RuntimeSession session = sessionRecord.getSession();
@@ -820,6 +880,18 @@ public final class HttpRuntimeTransport implements WorkspacePhysicalTransport {
      * dispatches over the provider control protocol and settles to an
      * {@code executionStatus}/{@code result}/{@code error}/{@code postHook}/
      * {@code failureHook} map. Nothing else may ride along in either mode.
+     *
+     * 日本語
+     * ツール呼び出し 1 件を確定まで実行する。参照の形式で 2 つのプロトコルを選ぶ。呼び出し元の参照（識別情報
+     * 4 項目と {@code toolName}、{@code input}）は Tool v2 でディスパッチし、
+     * {@code executionStatus}、{@code responseParts}、
+     * {@code error} のマップとして確定する。{@code ProviderRuntimeProtocol.REFERENCE_FIELDS} の
+     * 7 フィールド（{@code sessionId}、{@code promptId}、{@code callId}、
+     * {@code capabilityDigest}、{@code policyRevision}、
+     * {@code invocationId}、{@code argsDigest}）だけを持つ準備済みの
+     * 参照はプロバイダー制御プロトコルでディスパッチし、{@code executionStatus}、
+     * {@code result}、{@code error}、{@code postHook}、
+     * {@code failureHook} のマップとして確定する。どちらのモードにもこれ以外の項目を付け加えてはならない。
      */
     public CompletionStage<Map<String, Object>> execute(RuntimeLease lease,
             RuntimeSession session, Map<String, Object> reference) {
@@ -879,6 +951,9 @@ public final class HttpRuntimeTransport implements WorkspacePhysicalTransport {
      * Read-only lookup of one call by its original reference. An
      * {@code unknown} state is a valid answer and never evidence that the
      * call did not run.
+     *
+     * 日本語
+     * 元の参照で 1 件の呼び出しを読み取り専用で照会する。{@code unknown} は有効な応答であり、実行されなかったことの証拠ではない。
      */
     public CompletionStage<Map<String, Object>> status(RuntimeLease lease,
             RuntimeSession session, Map<String, Object> reference,
@@ -907,7 +982,7 @@ public final class HttpRuntimeTransport implements WorkspacePhysicalTransport {
                         parseToolResponse(bytes, "status"), "status"));
     }
 
-    /** Asks the Runtime to cancel one call by its original reference. */
+    /** Asks the Runtime to cancel one call by its original reference. （元の参照を使い、1 件の呼び出しのキャンセルを Runtime に依頼する。） */
     public CompletionStage<Map<String, Object>> cancel(RuntimeLease lease,
             RuntimeSession session, Map<String, Object> reference) {
         if (lease == null || session == null) {
@@ -955,6 +1030,10 @@ public final class HttpRuntimeTransport implements WorkspacePhysicalTransport {
                 .thenApply(bytes -> {
                     // Phase 3b: the worker may signal observation ownership;
                     // it is optional, so verify the closed core without it.
+                    //
+                    // 日本語
+                    // 段階 3b ではワーカーが観測の所有権を通知する場合がある。
+                    // この情報は省略可能なので、除いたうえで必須項目の構造を厳密に検証する。
                     Map<String, Object> parsed =
                             new LinkedHashMap<>(ManagedContextProtocol.parse(bytes));
                     Object observation = parsed.remove("observation");
@@ -1044,7 +1123,7 @@ public final class HttpRuntimeTransport implements WorkspacePhysicalTransport {
                 });
     }
 
-    /** Explicit Tool v3 call; selection belongs to the saved Broker reference. */
+    /** Explicit Tool v3 call; selection belongs to the saved Broker reference. （明示的な Tool v3 呼び出し。選択は保存済みの Broker 参照に従う。） */
     public CompletionStage<Map<String, Object>> executeV3(RuntimeLease lease,
             RuntimeSession session, Map<String, Object> reference,
             Map<String, Object> capture) {
@@ -1112,7 +1191,7 @@ public final class HttpRuntimeTransport implements WorkspacePhysicalTransport {
                 .thenApply(bytes -> parseV3Response(bytes, "execute"));
     }
 
-    /** Read-only Tool v3 lookup by the original invocation reference. */
+    /** Read-only Tool v3 lookup by the original invocation reference. （元の呼び出し参照による Tool v3 の読み取り専用照会。） */
     public CompletionStage<Map<String, Object>> statusV3(RuntimeLease lease,
             RuntimeSession session, Map<String, Object> reference,
             long afterSequence) {
@@ -1128,7 +1207,7 @@ public final class HttpRuntimeTransport implements WorkspacePhysicalTransport {
                 .thenApply(bytes -> parseV3Response(bytes, "status"));
     }
 
-    /** Requests cancellation without assuming the physical call was undone. */
+    /** Requests cancellation without assuming the physical call was undone. （実際に行われた呼び出しが取り消されたとは仮定せず、キャンセルを要求する。） */
     public CompletionStage<Map<String, Object>> cancelV3(RuntimeLease lease,
             RuntimeSession session, Map<String, Object> reference) {
         requireV3Context(lease, session);
@@ -1138,7 +1217,7 @@ public final class HttpRuntimeTransport implements WorkspacePhysicalTransport {
                 .thenApply(bytes -> parseV3Response(bytes, "cancel"));
     }
 
-    /** Replays the exact Session receipt; a changed ACK is a conflict. */
+    /** Replays the exact Session receipt; a changed ACK is a conflict. （Session の受領記録をそのまま再生する。ACK の内容が変わった場合は競合とする。） */
     public CompletionStage<Map<String, Object>> acknowledgeV3(RuntimeLease lease,
             RuntimeSession session, Map<String, Object> reference,
             Map<String, Object> receipt) {
@@ -1570,7 +1649,7 @@ public final class HttpRuntimeTransport implements WorkspacePhysicalTransport {
         return result;
     }
 
-    /** Session acquisition is Broker-local until the provider is used. */
+    /** Session acquisition is Broker-local until the provider is used. （プロバイダーを使うまでは、Session の取得は Broker 内で完結する。） */
     @Override
     public CompletionStage<Void> acquire(RuntimeLease lease,
             RuntimeSession session) {
@@ -1671,6 +1750,10 @@ public final class HttpRuntimeTransport implements WorkspacePhysicalTransport {
         ProviderRuntimeProtocol.control(immutable, session.getHarnessSessionId(), session.getRuntimeSessionId());
         // Workspace context reads the Session's files directly, as file history
         // does: neither needs a provider Session acquired first.
+        //
+        // 日本語
+        // Workspace のコンテキストは、ファイル履歴と同様に Session の
+        // ファイルを直接読む。どちらも先にプロバイダー Session を取得する必要はない。
         if (Set.of("history", "raw-file-history", "workspace-context").contains(immutable.get("kind"))) {
             return provider(lease, session, immutable);
         }
@@ -1714,6 +1797,11 @@ public final class HttpRuntimeTransport implements WorkspacePhysicalTransport {
             // An oversized operation can never succeed; answer the definitive
             // 413 shape instead of letting a runtime exception degrade to a
             // retryable 503 downstream.
+            //
+            // 日本語
+            // 上限を超えた操作は再試行しても成功しない。
+            // 実行時例外が後続で再試行可能な 503 に変換されるのを避け、
+            // 確定した 413 の形式で応答する。
             throw new RuntimeBrokerException(413, "runtime_control_operation_too_large",
                     "Runtime provider operation exceeds its size limit.", false);
         }
@@ -1794,6 +1882,11 @@ public final class HttpRuntimeTransport implements WorkspacePhysicalTransport {
      * state is {@code settled}. Wire fields such as {@code protocolVersion}
      * and {@code lastSequence} stay on the HTTP response and are validated
      * before this projection.
+     *
+     * 日本語
+     * Broker が受け付けるのは {@code state} と、状態が {@code settled} の場合の
+     * {@code result} だけである。{@code protocolVersion} や
+     * {@code lastSequence} などの通信フィールドは HTTP 応答に残し、必要な項目を取り出す前に検証する。
      */
     private static Map<String, Object> projectClosedStatus(
             Map<String, Object> response, String operation) {
@@ -1847,6 +1940,10 @@ public final class HttpRuntimeTransport implements WorkspacePhysicalTransport {
 
     // The writer would send an unpaired surrogate as '?', and the Worker
     // would run that tool name or input instead of the caller's.
+    //
+    // 日本語
+    // 対応する片割れがないサロゲートをライターが '?' として送ると、
+    // Worker が呼び出し元の指定と異なるツール名や入力を実行してしまう。
     private static String referenceToolName(Map<String, Object> reference) {
         return BrokerValues.requireWellFormed(
                 referenceString(reference, "toolName"), "reference toolName");
@@ -1880,6 +1977,9 @@ public final class HttpRuntimeTransport implements WorkspacePhysicalTransport {
         Map<String, Object> fields;
         try {
             // Keep fractional cursors exact before validating integer fields.
+            //
+            // 日本語
+            // 整数フィールドの検証前に、小数のカーソルも精度を落とさず保持する。
             fields = BrokerValues.immutableMap(JSON.parseObject(
                     new String(bytes, StandardCharsets.UTF_8),
                     JSONReader.Feature.DisableReferenceDetect,
@@ -2057,6 +2157,11 @@ public final class HttpRuntimeTransport implements WorkspacePhysicalTransport {
         // A deadline completes the stage on the shared CompletableFuture delay
         // thread, and cancelling the exchange closes a socket: keep that off
         // the caller's completion path and off the timer thread.
+        //
+        // 日本語
+        // 期限に達したステージを完了させるのは CompletableFuture の
+        // 共有遅延スレッドであり、通信のキャンセルはソケットを閉じる。
+        // この処理は呼び出し側の完了処理およびタイマースレッドの外で行う。
         returned.whenCompleteAsync((value, error) -> {
             if (error != null || returned.isCancelled()) {
                 exchange.cancel(true);
@@ -2100,6 +2205,9 @@ public final class HttpRuntimeTransport implements WorkspacePhysicalTransport {
             }
         } catch (RuntimeBrokerException | IllegalArgumentException ignored) {
             // Unrecognized responses supply no provider-specific error evidence.
+            //
+            // 日本語
+            // 識別できない応答からはプロバイダー固有のエラーを判断できない。
         }
         return null;
     }
@@ -2147,6 +2255,9 @@ public final class HttpRuntimeTransport implements WorkspacePhysicalTransport {
                 }
             } catch (RuntimeBrokerException ignored) {
                 // An unrecognized error body supplies no Session-scoped evidence.
+                //
+                // 日本語
+                // 識別できないエラー本文は、Session 単位の判断の証拠にはならない。
             }
         }
         return failure(response.statusCode());
@@ -2276,6 +2387,9 @@ public final class HttpRuntimeTransport implements WorkspacePhysicalTransport {
     /**
      * The preview broker accepts a proof only when the seed's gateway
      * incarnation is the runtime incarnation echoed by attestation.
+     *
+     * 日本語
+     * プレビュー版 Broker が証明を受理するのは、シードのゲートウェイ世代とアテステーションで返された Runtime 世代が一致する場合だけである。
      */
     private static boolean matches(RuntimeAttestation attestation,
             RuntimeLease lease, RuntimeProvisionRequest request,
@@ -2409,6 +2523,11 @@ public final class HttpRuntimeTransport implements WorkspacePhysicalTransport {
      * so a small answer under a large cap stays small. A body that stalls
      * after the response headers is bounded by the stage deadline
      * ({@code orTimeout}), not by {@code HttpRequest.timeout}.
+     *
+     * 日本語
+     * サイズ上限を超えた時点で読み取りを止める。バッファーは本文に応じて増やすため、上限が大きくても
+     * 小さな応答のメモリ使用量は小さい。ヘッダー受信後に本文の転送が止まった場合は、
+     * {@code HttpRequest.timeout} ではなくステージの期限（{@code orTimeout}）で打ち切る。
      */
     public static final class BoundedBodySubscriber
             implements HttpResponse.BodySubscriber<BoundedBody> {
@@ -2475,6 +2594,9 @@ public final class HttpRuntimeTransport implements WorkspacePhysicalTransport {
                 return;
             }
             // onNext never passes more than limit - size.
+            //
+            // 日本語
+            // onNext が渡す量は常に limit - size 以下である。
             if (count > bytes.length - size) {
                 bytes = Arrays.copyOf(bytes, (int) Math.min(limit,
                         Math.max(2L * bytes.length, (long) size + count)));

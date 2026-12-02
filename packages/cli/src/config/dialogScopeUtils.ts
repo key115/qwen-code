@@ -10,6 +10,9 @@ import { settingExistsInScope } from './settingsUtils.js';
 
 /**
  * Shared scope labels for dialog components that need to display setting scopes
+ *
+ * 日本語
+ * 設定の適用範囲を表示するダイアログで共通のラベル。
  */
 export const SCOPE_LABELS = {
   [SettingScope.User]: 'User Settings',
@@ -19,10 +22,18 @@ export const SCOPE_LABELS = {
   // we don't want to save settings to system scope, it is a troublemaker
   // comment it out for now.
   // [SettingScope.System]: 'System Settings',
+  //
+  // 日本語
+  // TODO: システム設定をユーザー設定に移す。
+  // システムスコープへの設定保存は問題が起きるため、
+  // いったんコメントアウトしておく。
 } as const;
 
 /**
  * Helper function to get scope items for radio button selects
+ *
+ * 日本語
+ * ラジオボタンで選べるスコープの項目を取得するヘルパー。
  */
 export function getScopeItems() {
   return [
@@ -37,6 +48,9 @@ export function getScopeItems() {
 
 /**
  * Generate scope message for a specific setting
+ *
+ * 日本語
+ * 指定した設定の適用範囲を示すメッセージを生成する。
  */
 export function getScopeMessageForSetting(
   settingKey: string,

@@ -137,7 +137,10 @@ final class LocalStorageOwners {
         }
     }
 
-    /** The column is VARBINARY; row-reading callers decode it to text, others keep the bytes. */
+    /** The column is VARBINARY; row-reading callers decode it to text, others keep the bytes.
+     * 列の型は VARBINARY。行を読み取る呼び出し元はテキストにデコードし、それ以外はバイト列のまま
+     * 使う。
+     */
     private static boolean samePhysicalRef(Object stored, String key) {
         return stored instanceof byte[] bytes
                 ? java.util.Arrays.equals(bytes, key.getBytes(java.nio.charset.StandardCharsets.UTF_8))
@@ -211,6 +214,14 @@ final class LocalStorageOwners {
         // alias registered after that read is locked by the scan alone, which
         // never locks its alias record; a recovery of another alias that
         // already saw it can then deadlock with this one.
+        // 後続の走査が主キー側のレコードに達する前に、(tenant_id, storage_id) を使ってエイリアスを同じ
+        // キー順でロックする。ストレージの受け入れ判定は主キー側より先にエイリアスのレコードをロックし
+        // （WorkspaceMigrationAdmission.owner）、同じストレージの別々のエイリアスを二つの復旧処理が扱う
+        // 際にも取得順がそろう。接続プールを使う DataSource では committedRead によるコミット済み
+        // 読み取りで一覧を取得し、現在のトランザクションのスナップショットは使わない。
+        // 単一接続のオフライン経路では、そのトランザクションの最初のスナップショットになる。
+        // 一覧の読み取り後に登録されたエイリアスは後続の走査でしかロックされず、この走査はエイリアス側の
+        // レコードをロックしない。その登録をすでに認識した別エイリアスの復旧処理とはデッドロックし得る。
         List<String[]> listed = committedRead(jdbc, current -> current.query(
                 "SELECT tenant_id, storage_id FROM ma_storage WHERE physical_id = ? ORDER BY tenant_id, storage_id LIMIT 129",
                 (row, index) -> new String[] {row.getString("tenant_id"), row.getString("storage_id")}, physical),
@@ -224,6 +235,10 @@ final class LocalStorageOwners {
         // and physical_id is read so it is never a scan of the whole alias
         // index either, which a covering read becomes once the list is as long
         // as the estimated row count, locking every gap of the index.
+        // エイリアスの一意インデックスを範囲読み取りし、(tenant_id, storage_id) 順で行を得る。
+        // インデックスを明示してテーブル全体の走査を防ぎ、physical_id も読むことでエイリアスインデックス
+        // 全体の走査を防ぐ。インデックスだけで値を得られる読み取りでは、一覧の長さが推定行数に達すると
+        // インデックス全体を走査し、すべてのギャップをロックするためである。
         List<Object> locks = new ArrayList<>();
         for (String[] alias : known) {
             locks.add(alias[0]);
@@ -235,6 +250,9 @@ final class LocalStorageOwners {
         // Through the physical index: a table scan, which the optimizer picks
         // when one storage holds most rows, would lock other storages' primary
         // records in id order and cross another recovery's alias locks.
+        // 物理ストレージ用のインデックスを使う。行の大部分が一つのストレージに属するとオプティマイザーは
+        // テーブル走査を選ぶが、それでは他のストレージの主キー側レコードも ID 順にロックし、別の復旧処理
+        // が取ったエイリアスロックと競合する。
         var aliases = jdbc.query("SELECT tenant_id, storage_id, storage_kind FROM ma_storage"
                 + " /*! FORCE INDEX (idx_ma_storage_physical) */ WHERE physical_id = ? ORDER BY tenant_id, storage_id LIMIT 129 FOR UPDATE",
                 (row, index) -> new String[] {row.getString("tenant_id"), row.getString("storage_id"), row.getString("storage_kind")}, physical);
@@ -253,6 +271,9 @@ final class LocalStorageOwners {
         }
         // The caller may already hold a RR snapshot. Admissions wait on the locked aliases;
         // a committed, nonlocking read (committedRead) sees authorities without reversing binding locks.
+        // 呼び出し元がすでに REPEATABLE READ のスナップショットを保持している場合がある。
+        // 受け入れ処理はロックされたエイリアスを待つ。committedRead でコミット済みの権限情報をロックせず
+        // に読み、バインディングのロック順を逆転させない。
         committedRead(jdbc, current -> {
             for (var candidate : aliases) {
                 if (sourceAlias[0].equals(candidate[0]) && sourceAlias[1].equals(candidate[1])) {
@@ -281,6 +302,15 @@ final class LocalStorageOwners {
      * sees the transaction's first consistent snapshot instead. With the server stopped, only
      * another maintenance entry on a sibling alias can commit beside it, and the later
      * transactions of the recovery recheck its boundary on fresh snapshots.
+     *
+     * 独立した接続でロックなしの読み取りを実行するため、呼び出し元の REPEATABLE READ
+     * スナップショットに限らず、コミット済みの状態を確認できる。オフライン復旧の入口
+     * WorkspaceRecoveryMain は単一の SingleConnectionDataSource で動作し、そこで取得できる接続は
+     * すべてそのトランザクション自身の接続である。自動コミットを有効にすると呼び出し元の作業まで
+     * コミットされ、読み取り専用フラグを設定すると後続のロック読み取りが拒否される。
+     * この場合は呼び出し元の接続を使い、トランザクションの最初の一貫したスナップショットを読む。
+     * サーバー停止中に並行してコミットできるのは、同じストレージの別エイリアスに対する保守処理だけで
+     * ある。後続の復旧トランザクションが、新しいスナップショットで復旧境界を確認し直す。
      */
     private static <T> T committedRead(JdbcTemplate jdbc, Function<JdbcTemplate, T> read, String failure) {
         var source = Objects.requireNonNull(jdbc.getDataSource());

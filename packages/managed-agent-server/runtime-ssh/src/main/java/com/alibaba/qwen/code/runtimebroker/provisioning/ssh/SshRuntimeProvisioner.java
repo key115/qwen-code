@@ -43,7 +43,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
-/** Places one Session-isolated generation on a trusted SSH host. */
+/** Places one Session-isolated generation on a trusted SSH host. （信頼済み SSH ホストに、Session 単位で分離した 1 世代を配置する。） */
 public final class SshRuntimeProvisioner implements RuntimeProvisioner {
     public static final String KIND = "ssh-process";
     private static final Set<String> HANDLE_FIELDS = Set.of("nodeId", "resourceId", "storageId", "mountRoot", "registration");
@@ -263,6 +263,9 @@ public final class SshRuntimeProvisioner implements RuntimeProvisioner {
     public void close() {
         closed = true;
         // Let queued control futures run their closed checks instead of abandoning them.
+        //
+        // 日本語
+        // キューにある制御操作の Future を放棄せず、それぞれのクローズ済みチェックまで実行させる。
         executor.shutdown();
         owned.clear();
     }

@@ -33,6 +33,10 @@ export type StdinInternalProps = {
  * can cause direct relative imports to resolve to a different module instance
  * than the one used by App's StdinContext.Provider, breaking context propagation.
  */
+// internal_eventEmitter を含む StdinContext 全体を公開する内部フック。
+// 公開版 useStdin() は意図的に内部フィールドを除くため、KeypressContext がエンジンの App から解析済みキーイベントを購読するのに使う。
+// インポートは必ず ink の集約モジュールから行う。
+// テストの Vitest の別名解決では、内部への直接の相対パスは App の StdinContext.Provider とは別のモジュールインスタンスを指すことがあり、コンテキストが伝わらない。
 const useStdinInternal = (): StdinInternalProps => {
   const {
     stdin,

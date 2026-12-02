@@ -78,6 +78,8 @@ class ManagedSchemaCatalogTest {
     void acceptsMariaDbNumericBooleansInPlanChecksWithoutAcceptingDrift() throws Exception {
         // MariaDB stores a bare FALSE as 0 and drops the grouping parentheses
         // it can infer from precedence; both V10 plan checks hit this shape.
+        // MariaDB は単独の FALSE を 0 で保存し、優先順位から推測できるグループ化の括弧を削除する。
+        // V10 の計画を検査する 2 件がこの形になる。
         String sessionBody = "\n    CONSTRAINT ck_probe CHECK (is_plan_enabled = FALSE"
                 + " OR (selected_approval_mode IS NOT NULL AND approval_revision >= 1))\n";
         String sessionStored = "`is_plan_enabled` = 0 or `selected_approval_mode` is not null"
@@ -256,6 +258,7 @@ class ManagedSchemaCatalogTest {
         }
 
         // Canonical V1 DDL remains valid when arbitrary 4-space indentation is collapsed or tabs are used.
+        // 正本の V1 DDL は、任意の 4 スペースインデントを詰めたりタブに置き換えたりしても有効である。
         String unindentedDdl = ManagedSchema.ddl().replaceAll("(?m)^    ", "\t");
         var statements = ManagedSchemaDdlParser.splitStatements(
                 "CREATE TABLE ma_probe (id BIGINT COMMENT 'semi;colon') ENGINE=InnoDB;\n-- trailing\n");

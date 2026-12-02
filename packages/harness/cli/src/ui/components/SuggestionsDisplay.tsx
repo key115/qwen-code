@@ -26,6 +26,9 @@ export interface Suggestion {
    * scope tag (session / project / user / …) keeps the same colour as in
    * the Trust tab listing.
    */
+  // 説明欄に指定する任意の色。
+  // 指定があれば選択状態に対応した行のタイトル色を引き継がず、この色で説明を表示する。
+  // ディレクトリ選択画面ではセッション、プロジェクト、ユーザーなどの範囲のタグを信頼設定タブと同じ色に保つために使う。
   descriptionColor?: string;
   matchedIndex?: number;
   commandKind?: CommandKind;
@@ -35,6 +38,8 @@ export interface Suggestion {
    * description in slash-command popups. Used to disambiguate same-name
    * commands from different plugins / MCP servers.
    */
+  // スラッシュコマンドのポップアップで、ラベルと説明の間に丸括弧で表示する任意の提供元名。
+  // 別のプラグインや MCP サーバーから来た同名コマンドを区別する。
   sourceLabel?: string;
 }
 export interface SuggestionsDisplayProps {
@@ -74,10 +79,11 @@ export function SuggestionsDisplay({
   }
 
   if (suggestions.length === 0) {
-    return null; // Don't render anything if there are no suggestions
+    return null; // Don't render anything if there are no suggestions（入力候補がなければ何も表示しない。）
   }
 
   // Calculate the visible slice based on scrollOffset
+  // scrollOffset を基に表示する範囲を求める。
   const startIndex = scrollOffset;
   const endIndex = Math.min(
     scrollOffset + MAX_SUGGESTIONS_TO_SHOW,
@@ -131,6 +137,7 @@ export function SuggestionsDisplay({
         const isLong = suggestion.label.length >= MAX_WIDTH;
 
         // Inline scroll arrow or selection indicator (mirrors SettingsListPanel)
+        // SettingsListPanel と同じく、スクロール方向か選択位置を示す記号を行内に置く。
         let indicator: string;
         let indicatorColor: string;
         if (isFirstVisible && canScrollUp) {

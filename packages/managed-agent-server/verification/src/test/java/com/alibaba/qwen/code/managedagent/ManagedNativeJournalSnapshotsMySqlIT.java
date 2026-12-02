@@ -96,6 +96,10 @@ class ManagedNativeJournalSnapshotsMySqlIT extends ManagedNativeJournalSnapshots
      * The second publication arrives after the first has claimed the manifest
      * row and before it writes any page; one publishes, the other replays
      * without upserting the row, and no claim is rolled back.
+     *
+     * 最初の公開がマニフェスト行の処理権を取得してからページを書き込むまでの間に、2 番目の公開が
+     * 届く。一方が公開し、もう一方は行を upsert せず再生する。どちらの処理権取得もロールバック
+     * しない。
      */
     private void lateSecondPublication(ManagedNativeJournalSnapshots.PublishRequest request) throws Exception {
         var claimed = new java.util.concurrent.CountDownLatch(1);
@@ -122,6 +126,8 @@ class ManagedNativeJournalSnapshotsMySqlIT extends ManagedNativeJournalSnapshots
         assertThat(jdbc.claimDeadlocks).as("claims rolled back by InnoDB").hasValue(0);
         // The level the claim's comment relies on; these outcomes would also
         // hold at REPEATABLE READ, so only this check notices a change to it.
+        // 処理権取得についてのコメントが前提とする分離レベルを確認する。これらの結果は REPEATABLE READ
+        // でも同じになるため、分離レベルの変更そのものを検出するのはこの検査だけである。
         assertThat(isolation).as("the publication's isolation level").hasValue("READ-COMMITTED");
         assertThat(jdbc.claimReads).as("claim locking reads").hasValue(2);
         assertThat(jdbc.claimUpserts).as("claim upserts").hasValue(1);
@@ -132,6 +138,8 @@ class ManagedNativeJournalSnapshotsMySqlIT extends ManagedNativeJournalSnapshots
         // The first publication fails right after its claim while the second
         // waits on the manifest row; the second's locking read then finds no
         // row, so it claims the snapshot and publishes it.
+        // 最初の公開が処理権取得直後に失敗する間、2 番目はマニフェスト行を待つ。その後のロック付き
+        // 読み取りで行がないことを確認し、スナップショットの処理権を取得して公開する。
         var request = request("concurrent");
         var claimed = new java.util.concurrent.CountDownLatch(1);
         jdbc.afterClaim = () -> {

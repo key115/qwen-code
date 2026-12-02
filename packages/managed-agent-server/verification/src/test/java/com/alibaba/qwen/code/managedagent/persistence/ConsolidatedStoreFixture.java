@@ -8,7 +8,10 @@ import javax.sql.DataSource;
 
 import java.util.UUID;
 
-/** The explicit port enables task-local MySQL tests with a new owned database per test. */
+/** The explicit port enables task-local MySQL tests with a new owned database per test.
+ * ポートを明示すると、テストごとに新しい専用データベースを作る、作業環境内の MySQL
+ * テストを実行できる。
+ */
 final class ConsolidatedStoreFixture implements AutoCloseable {
     private final DataSource source;
     private final JdbcTemplate administrator;

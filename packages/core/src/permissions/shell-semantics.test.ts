@@ -17,6 +17,9 @@ const SETTINGS = `${CWD}/.qwen/settings.json`;
 const REPO_SETTINGS = '/repo/.qwen/settings.json';
 
 // Helper: sort ops for stable comparison
+//
+// 日本語
+// 比較結果を安定させるために操作を並べ替える補助関数です。
 function sorted(ops: ShellOperation[]) {
   return [...ops].sort((a, b) =>
     `${a.virtualTool}:${a.filePath ?? ''}:${a.domain ?? ''}`.localeCompare(
@@ -36,7 +39,7 @@ const web = (domain: string): ShellOperation => ({
   virtualTool: 'web_fetch',
   domain,
 });
-/** A write whose path was resolved against a cwd the analysis cannot know. */
+/** A write whose path was resolved against a cwd the analysis cannot know. （解析で特定できない作業ディレクトリを基準にパスを解決した、書き込み操作です。） */
 const uncertainWrite = (
   filePath: string,
   pathMayDependOnCwd = true,
@@ -84,6 +87,10 @@ describe('extractShellOperations', () => {
     ['grep: -r becomes list_directory', 'grep -r secret /etc', [dir('/etc')]],
     // -f consumes patterns.txt and sets hasPatternFlag, so every positional
     // is a file path (no slice(1)).
+    //
+    // 日本語
+    // -f は patterns.txt を消費して hasPatternFlag を設定するため、
+    // 位置引数はすべてファイルパスになり、slice(1) は使いません。
     [
       'grep: -f patternfile — positionals are file paths',
       'grep -f patterns.txt /etc/hosts',
@@ -186,6 +193,10 @@ describe('extractShellOperations', () => {
     ],
     // `>|` is the clobber override: the same write as `>`, spelled to defeat
     // `noclobber`. Not reading it loses a write to a protected path.
+    //
+    // 日本語
+    // `>|` は上書き禁止を無視する演算子で、`>` と同じ書き込みを
+    // `noclobber` にかかわらず行います。認識しなければ保護対象パスへの書き込みを見落とします。
     [
       'redirect >|: write_file',
       'echo hello >| /tmp/out.txt',
@@ -236,6 +247,13 @@ describe('extractShellOperations', () => {
     // file called `|`. Masking `|` along with `<>&` keeps the quoted forms on
     // the plain `>` branch (base parity) instead of reading them as `>|` and
     // dropping the leading `|` from the reported target.
+    //
+    // 日本語
+    // 演算子に隣接する `|` はファイル名のリテラル文字です。シェルのパイプではありません。
+    // 上の例では、最初が `|file` に、2番目が
+    // `|` という名前のファイルに書き込みます。`<>&` と一緒に `|` をマスクすると、
+    // 引用した形式は変更の基点と同じ通常の `>` の分岐に入ります。`>|` と解釈して
+    // 報告対象名の先頭の `|` を削ることを防ぎます。
     [
       'redirect: a quoted pipe in the target is part of the filename',
       'echo \'{}\' >"|"file',
@@ -259,6 +277,11 @@ describe('extractShellOperations', () => {
     // The other spellings: a single-quoted `|` keeps `|x/` in the resolved
     // path, and a quoted word ending in `>` must not turn the plain redirect
     // that follows it into a clobber.
+    //
+    // 日本語
+    // ほかの表記です。`|` を単一引用符で囲むと、解決したパスに `|x/` が残ります。
+    // また、`>` で終わる引用した単語によって、
+    // 後続の通常のリダイレクトを上書き演算子に変えてはいけません。
     [
       'redirect: a single-quoted pipe is part of the filename',
       "echo '{}' >'|x/'.qwen/settings.json",
@@ -300,6 +323,9 @@ describe('extractShellOperations', () => {
       [web('example.com')],
     ],
     // $SECRET_FILE starts with $, filtered by looksLikePath
+    //
+    // 日本語
+    // $SECRET_FILE は $ で始まるので looksLikePath で除外します。
     ['$VAR paths are not included', 'cat $SECRET_FILE', []],
   ])('%s', (_title, command, expected) => {
     expect(ops(command)).toEqual(expected);
@@ -422,6 +448,10 @@ describe('extractShellOperations', () => {
 
   // Device paths are never file operations; each row lists what must be
   // absent and, where a real file is also named, the op still reported.
+  //
+  // 日本語
+  // デバイスのパスはファイル操作になりません。各行には報告しない項目と、
+  // 実際のファイルも指定した場合は報告する操作を並べます。
   it.each<
     [
       title: string,
@@ -524,6 +554,11 @@ describe('extractShellOperations', () => {
   // `N>&M`, `>&M`, `N<&M` and `N>&-` duplicate or close a descriptor; bash
   // opens no file. They used to come back as a write to `<cwd>/&1`, which a
   // bare Edit/Write deny (the headless -p default) turned into a denial.
+  //
+  // 日本語
+  // `N>&M`、`>&M`、`N<&M`、`N>&-` は記述子を複製またはクローズし、Bash はファイルを開きません。
+  // 以前は `<cwd>/&1` への書き込みとして返り、
+  // ヘッドレス -p の既定である指定子なしの Edit/Write の deny がこれを拒否していました。
   it.each<[command: string, expected: ShellOperation[]]>([
     ['df -hT / 2>&1', []],
     ['df -hT / 1>&2', []],
@@ -546,6 +581,9 @@ describe('extractShellOperations', () => {
   });
 
   // Bash writes a file named `&1` when the `&` is quoted or escaped.
+  //
+  // 日本語
+  // `&` を引用またはエスケープすると、Bash は `&1` という名前のファイルに書き込みます。
   it.each<[command: string, file: string]>([
     ['printf TXT >"&1"', '&1'],
     ["printf TXT >'&1'", '&1'],
@@ -571,6 +609,11 @@ describe('extractShellOperations', () => {
   // Only a whole number or `-` is a descriptor; anything else names a file.
   // (`2>&file` and `<&file` are errors in bash; reporting them keeps the
   // check strict.)
+  //
+  // 日本語
+  // 記述子を表すのは整数全体または `-` だけです。それ以外はファイル名です。
+  // `2>&file` と `<&file` は Bash ではエラーになりますが、
+  // 厳密に判定するために操作を報告します。
   it.each<[command: string, expected: ShellOperation[]]>([
     ['printf TXT >&1.log', [write(`${CWD}/1.log`)]],
     ['printf TXT >&2fa-notes.md', [write(`${CWD}/2fa-notes.md`)]],
@@ -587,6 +630,14 @@ describe('extractShellOperations', () => {
   // whole word also stays a file operation (`&-word`), because the parser
   // doesn't know every command and drops numbers and `$` words as arguments:
   // `tee >&-2` writes `2`, `my-tool >&-notes.txt` may write notes.txt.
+  //
+  // 日本語
+  // 引用していない `>&`、`N>&`、`<&` の直後では、Bash は引用していない `-` を
+  // 「閉じる」と解釈し、後続から新しい単語を始めます。上の rm の例では標準出力を閉じ、
+  // notes.txt を削除します。コマンドは単語の残りを引数として受け取り、
+  // 元の単語全体（`&-word`）もファイル操作として保ちます。
+  // パーサーは全コマンドを把握しておらず、引数の数値や `$` を含む単語を落とすためです。
+  // 上の例では tee が `2` に書き込み、my-tool は notes.txt に書き込む場合があります。
   it.each<[command: string, expected: ShellOperation[]]>([
     [
       'rm >&-notes.txt',
@@ -620,6 +671,10 @@ describe('extractShellOperations', () => {
     ['printf X >&->&"-x"', [write(`${CWD}/-x`), write(`${CWD}/&->&-x`)]],
     // A closed descriptor can close again: each `>&-` starts a new word, and
     // only the first redirect reports the whole word.
+    //
+    // 日本語
+    // すでに閉じた記述子は再び閉じられます。`>&-` ごとに新しい単語を開始し、
+    // 単語全体を報告するのは最初のリダイレクトだけです。
     [
       'rm >&->&-notes.txt',
       [edit(`${CWD}/notes.txt`), write(`${CWD}/&->&-notes.txt`)],
@@ -642,6 +697,10 @@ describe('extractShellOperations', () => {
 
   // A long chain of closes in one word is walked in a loop: it must not
   // overflow the stack, and the whole word is reported once.
+  //
+  // 日本語
+  // 1つの単語に記述子を閉じる操作が長く連続する場合はループで処理します。
+  // スタックオーバーフローを起こさず、単語全体は1回だけ報告する必要があります。
   it.each(['>&-', '<&-', '2>&-'])('a long chain of %s returns', (unit) => {
     const command = `rm ${unit.repeat(20000)}notes.txt`;
     const result = ops(command);
@@ -650,6 +709,9 @@ describe('extractShellOperations', () => {
   });
 
   // A quoted or escaped `)` is part of the word; a bare one closes a subshell.
+  //
+  // 日本語
+  // 引用またはエスケープした `)` は単語の一部です。単独の記号はサブシェルを閉じます。
   it.each<[command: string, expected: ShellOperation[]]>([
     ['(echo hi >out.txt)', [write(`${CWD}/out.txt`)]],
     ['(echo hi > out.txt)', [write(`${CWD}/out.txt`)]],
@@ -661,6 +723,10 @@ describe('extractShellOperations', () => {
 
   // `>&` and `<&` aimed at a device: bash discards the output or opens a
   // socket, so no file operation.
+  //
+  // 日本語
+  // デバイス宛ての `>&` または `<&` では、Bash は出力を捨てるかソケットを開くため、
+  // ファイル操作はありません。
   it.each<string>([
     'df -hT / >&/dev/null',
     'df -hT / 1>&/dev/null',
@@ -673,12 +739,21 @@ describe('extractShellOperations', () => {
   // A quoted `>` is not a redirect, so `2">"&1` is not fd duplication; bash
   // reads the unquoted `&` as "run in background" and then runs `1`, so no
   // file is written.
+  //
+  // 日本語
+  // 引用された `>` はリダイレクトにならないため、上の例は記述子を複製しません。
+  // Bash は引用していない `&` をバックグラウンド実行と解釈し、その後で `1` を実行するため、
+  // ファイルに書き込みません。
   it('2">"&1 is not fd duplication', () => {
     expect(ops('printf X 2">"&1')).toEqual([]);
   });
 
   // A quoted or escaped `>` ends the word; an adjacent unquoted `>` is still
   // a redirect: `echo x '>'>file` passes `>` to echo and writes `file`.
+  //
+  // 日本語
+  // 引用またはエスケープした `>` は単語の末尾です。隣接する引用していない `>` は
+  // 引き続きリダイレクトで、上の例は echo に `>` を渡し、`file` に書き込みます。
   it.each<[command: string, file: string]>([
     ["echo x '>'>.qwen/settings.json", '.qwen/settings.json'],
     ['echo x \\>>out2.txt', 'out2.txt'],
@@ -693,6 +768,11 @@ describe('extractShellOperations', () => {
     // `|` belongs to the same set: a quoted or escaped pipe ends the word and
     // the adjacent unquoted `>` is still a redirect. Without it bash wrote the
     // file while the analysis reported nothing at all.
+    //
+    // 日本語
+    // `|` も同じ文字集合に含まれます。引用またはエスケープしたパイプ記号は単語の末尾で、
+    // 隣接する引用していない `>` はリダイレクトのままです。含めない場合は Bash が
+    // ファイルに書き込んでも、解析結果に操作が何も現れませんでした。
     ['echo x "|">out11.txt', 'out11.txt'],
     ["echo x '|'>out12.txt", 'out12.txt'],
     ['echo x \\|>out13.txt', 'out13.txt'],
@@ -705,6 +785,9 @@ describe('extractShellOperations', () => {
   );
 
   // A quoted word before a descriptor operation keeps its fd semantics.
+  //
+  // 日本語
+  // 記述子を操作する構文の前に引用された単語があっても、後続の記述子操作の意味は維持されます。
   it('keeps fd redirects after a quoted word', () => {
     expect(ops("echo hi '>'>&1")).toEqual([]);
     expect(ops("echo hi '>'>&-")).toEqual([]);
@@ -712,6 +795,9 @@ describe('extractShellOperations', () => {
   });
 
   // A quoted or escaped `-` is part of the file name: `>&"-x"` writes `-x`.
+  //
+  // 日本語
+  // 引用またはエスケープした `-` はファイル名の一部です。上の例は `-x` に書き込みます。
   it.each<[command: string, file: string]>([
     ['printf TXT >&"-x"', '-x'],
     ["printf TXT >&'-x'", '-x'],
@@ -730,6 +816,9 @@ describe('extractShellOperations', () => {
 });
 
 // Shared compound shell analysis for permission rules and AUTO review.
+//
+// 日本語
+// 権限ルールと AUTO の審査で共用する複合シェル解析です。
 describe('extractShellOperationsAcrossCommand', () => {
   it.each<Row>([
     [
@@ -754,6 +843,10 @@ describe('extractShellOperationsAcrossCommand', () => {
     ],
     // The foreground form below cannot know where it landed; the backgrounded
     // one can, because it did not move the cwd at all.
+    //
+    // 日本語
+    // 下のフォアグラウンドの形式では移動先を特定できません。バックグラウンドの形式では
+    // 作業ディレクトリが変わらないため、書き込み先を特定できます。
     [
       'does not mark later paths uncertain for a backgrounded dynamic `cd`',
       'cd "$TARGET" & echo {} > settings.json',
@@ -761,6 +854,10 @@ describe('extractShellOperationsAcrossCommand', () => {
     ],
     // Over-correction guards: only the backgrounded `cd` is exempt. Both of
     // these pass before and after the change.
+    //
+    // 日本語
+    // 修正の影響を広げすぎないことを確かめます。対象外はバックグラウンドの `cd` だけです。
+    // この2つのテストは変更前後の両方で通過します。
     [
       'keeps a foreground `cd` moving the cwd',
       'cd /tmp && echo {} > settings.json',
@@ -777,6 +874,9 @@ describe('extractShellOperationsAcrossCommand', () => {
       [write('/var/settings.json')],
     ],
     // The actual write is nested two wrapper levels deep.
+    //
+    // 日本語
+    // 実際の書き込みは、2層のラッパーの内側にあります。
     [
       'recursively unwraps nested shell wrappers',
       'bash -lc "sh -c \'echo hi > .mcp.json\'"',
@@ -869,6 +969,9 @@ describe('extractShellOperationsAcrossCommand', () => {
       [uncertainWrite('/repo/settings.local.json')],
     ],
     // Keep the guessed path, but mark it unsafe to trust as final.
+    //
+    // 日本語
+    // 推測したパス自体は残しますが、確定したパスとしては信頼できないと示します。
     [
       'marks relative writes after dynamic `cd` targets as cwd-unknown',
       'cd $TARGET && echo hi > out.txt',
@@ -897,6 +1000,11 @@ describe('extractShellOperationsAcrossCommand', () => {
     // bash runs `echo … >| file` as ONE command. Splitting at the `|` of the
     // clobber override handed the permission path two segments and neither
     // carried the write, so a protected-path write went unseen.
+    //
+    // 日本語
+    // Bash は `echo … >| file` を1つのコマンドとして実行します。
+    // 上書き禁止を無視する演算子の `|` で分割すると、権限判定に2つの区間が渡り、
+    // どちらにも書き込みが現れず、保護されたパスへの書き込みを見落とします。
     [
       'reports the clobber redirect as a write to a protected path',
       "echo '{}' >| .qwen/settings.json",
@@ -915,6 +1023,11 @@ describe('extractShellOperationsAcrossCommand', () => {
     // A lone CR right after the clobber operator is the whole redirect target:
     // bash writes a file named `\r`, so it must not be trimmed as a line
     // ending. `1>|` and `2>|` name it exactly as `>|` does.
+    //
+    // 日本語
+    // 上書き禁止を無視する演算子の直後にある単独の CR は、それだけでリダイレクト先です。
+    // Bash は `\r` という名前のファイルに書き込むため、改行の一部として取り除いてはいけません。
+    // `1>|` と `2>|` は `>|` と同じファイル名を指定します。
     [
       'reports the CR target behind `>|` as a write',
       'cat >|\r\necho hi',
@@ -953,6 +1066,12 @@ describe('extractShellOperationsAcrossCommand', () => {
   // and the next segment's relative write lands in the *original* directory —
   // which is exactly where a protected settings file lives. Attributing the
   // write to the `cd` target instead would check the wrong path.
+  //
+  // 日本語
+  // バックグラウンドの `cd` はサブシェルで動くため、親の作業ディレクトリは変わりません。
+  // 次の区間の相対書き込みは元のディレクトリに届きます。
+  // そこに保護対象の設定ファイルがあります。書き込み先を
+  // `cd` の移動先として扱うと、別のパスを判定してしまいます。
   it.each([
     ['cd /tmp & echo {} > settings.json'],
     ['cd .qwen & echo {} > settings.json'],
@@ -979,6 +1098,11 @@ describe('extractShellOperationsAcrossCommand', () => {
       // bare `>` alternative matched first here and left `|/tmp/out.txt`
       // behind, which is not shell-absolute, so this form alone came out
       // `pathMayDependOnCwd: true`.
+      //
+      // 日本語
+      // `>|` は `>` と同じ書き込みなので、判定も同じでなければなりません。
+      // ここでは単独の `>` が先に一致して `|/tmp/out.txt` が残っていました。
+      // これはシェル上の絶対パスではなく、この表記だけで異なる判定になりました。
       'cd "$QWEN_HOME" && echo hi >|/tmp/out.txt',
       'cd "$QWEN_HOME" && echo hi 1>|/tmp/out.txt',
       'cd "$QWEN_HOME" && echo hi 2>|/tmp/out.txt',
@@ -994,6 +1118,9 @@ describe('extractShellOperationsAcrossCommand', () => {
       },
     ]);
     // A quoted `&` is part of a relative name: `&/tmp/out.txt` in the cwd.
+    //
+    // 日本語
+    // 引用された `&` は相対パスの一部です。上の例では作業ディレクトリ以下の `&/tmp/out.txt` になります。
     expect(across('cd "$QWEN_HOME" && echo hi >"&"/tmp/out.txt')).toEqual([
       uncertainWrite('/repo/&/tmp/out.txt'),
     ]);
@@ -1003,6 +1130,11 @@ describe('extractShellOperationsAcrossCommand', () => {
     // A pathological chain hits MAX_SHELL_UNWRAP_DEPTH (4) and the remainder
     // is analysed as-is instead of recursing forever. The result does not
     // matter, only that the call returns without throwing or hanging.
+    //
+    // 日本語
+    // 極端に長い連鎖は MAX_SHELL_UNWRAP_DEPTH（4）に達し、
+    // 再帰を続けず、残りをそのまま解析します。ここで確認するのは結果の内容より、
+    // 例外を出さず停止もせずに呼び出しが返ることです。
     const deep = 'bash -lc "bash -lc \\"bash -lc \'bash -lc echo > x.txt\'\\""';
     expect(() => across(deep)).not.toThrow();
   });
@@ -1013,6 +1145,11 @@ describe('line continuations before a `$` construct', () => {
     // The shell removes `\`+newline before it lexes, so the ANSI-C opener it
     // interrupts is the word bash runs; `$` + continuation + `'` is not a
     // dangling `$` followed by an unrelated quoted word.
+    //
+    // 日本語
+    // シェルは字句解析の前にバックスラッシュと改行の組を除去します。
+    // ANSI-C 引用の開始記号の途中に行継続を置いても、Bash が実行するのはつながった単語です。
+    // `$` の後に無関係な引用済みの単語が続く形にはなりません。
     const literal = ops("mv /tmp/a $'/tmp/protected/x'");
     expect(literal).not.toEqual([]);
     expect(ops("mv /tmp/a $\\\n'/tmp/protected/x'")).toEqual(literal);
@@ -1038,6 +1175,11 @@ describe('ANSI-C words ending in a literal trailing \\c', () => {
 // A multi-unit ANSI-C escape appends one `bare` entry per UTF-16 unit of its
 // decoded text, so positional syntax trimming stays aligned and the unquoted
 // `)` after an astral filename is dropped, not kept in the path.
+//
+// 日本語
+// ANSI-C エスケープをデコードして複数のコード単位になった場合、UTF-16 の各単位に `bare` の項目を1つ追加します。
+// これでトークンの各位置に基づく構文の切り詰めがずれず、
+// 基本多言語面の外の文字を含むファイル名の後ろにある、引用されていない `)` をパスに残さず取り除けます。
 describe('ANSI-C astral escape keeps bare aligned with current', () => {
   it('trims the closing paren after a multi-unit escape', () => {
     expect(
@@ -1054,6 +1196,10 @@ describe('ANSI-C astral escape keeps bare aligned with current', () => {
 
 // Invalid UTF-8 keeps one lone surrogate per byte: two different byte paths
 // must never collapse into the same string.
+//
+// 日本語
+// 不正な UTF-8 では1バイトごとに対応する単独サロゲートを保持します。
+// バイト列の異なるパスが同じ文字列になってはいけません。
 describe('ANSI-C bytes that are not valid UTF-8', () => {
   it.each<[command: string, path: string]>([
     [String.raw`cat $'\xff'`, '/repo/\udcff'],
@@ -1100,6 +1246,11 @@ describe('ANSI-C wrapper payloads', () => {
   // The script word is the word the shell resolves: an ANSI-C, locale or
   // continuation-split payload carries the operations that run, so the write
   // inside it must reach the permission scan.
+  //
+  // 日本語
+  // スクリプトの単語は、シェルが実際に解決した単語です。ANSI-C 形式、ロケール引用、行継続で分割した
+  // 入力にも実際に動く操作が含まれるため、
+  // その内側の書き込みも権限判定に渡す必要があります。
   it.each([
     ['an ANSI-C payload', "bash -c $'cat > /etc/motd'"],
     ['a locale payload', 'sh -c $"cat > /etc/motd"'],
@@ -1121,6 +1272,10 @@ describe('ANSI-C wrapper payloads', () => {
   it('treats a decoded operator as data, not a redirect', () => {
     // `$'\x3e'` decodes to `>` and is a `>` argument to `cat`: the read of
     // the file named `>` plus the real write, not a phantom write to `>`.
+    //
+    // 日本語
+    // 上の ANSI-C 引用は `>` にデコードされ、`cat` の `>` 引数になります。
+    // `>` というファイルの読み取りと、実際の書き込みが生じます。`>` への書き込みは発生しません。
     expect(sorted(across(String.raw`cat $'\x3e' > /tmp/t`))).toEqual([
       read('/repo/>'),
       write('/tmp/t'),
@@ -1133,6 +1288,12 @@ describe('quoted and decoded tilde targets', () => {
   // `cat > $'\x7e/x'` both decode to `~/x` and write under a literal directory
   // named `~`, so expanding them invented a path under $HOME that no rule can
   // match (#16075 review, R2-8).
+  //
+  // 日本語
+  // Bash が `~` を展開するのは、引用なしで入力した場合だけです。
+  // 上の2つの例はどちらも `~/x` となり、リテラルの `~` というディレクトリの下に
+  // 書き込みます。展開すると、どのルールにも一致しない $HOME の下のパスを
+  // 作ってしまいます（#16075 のレビュー、R2-8）。
   it.each([
     ['a quoted tilde', 'cat > "~/x"'],
     ['an empty quote before the tilde', 'cat > ""~/x'],
@@ -1155,6 +1316,10 @@ describe('quoted and decoded tilde targets', () => {
   it('keeps a decoded cd target uncertain', () => {
     // `cd $'\x7e'` is the literal `~` directory and may not exist at all, so
     // the rest of the segment runs in a cwd the analysis cannot know.
+    //
+    // 日本語
+    // 上の cd の例はリテラルの `~` ディレクトリを指し、そのディレクトリが存在しないこともあります。
+    // そのため区間の残りは、解析で特定できない作業ディレクトリで実行されます。
     expect(across(String.raw`cd $'\x7e' ; cat > settings.json`)).toEqual([
       uncertainWrite('/repo/~/settings.json'),
     ]);

@@ -12,6 +12,8 @@ class HostedMySqlIsolationActivationTest {
     // The probe fails only if service discovery, autodetection and the
     // configuration parameter all reach the extension. Without mysql.url the
     // extension throws before touching a database.
+    // サービス検出、自動検出、設定パラメーターのすべてが拡張に届いた場合だけ、この検査は失敗する。
+    // mysql.url がなければ、拡張はデータベースに触れる前に例外を投げる。
     @Test
     void theHostedProfileArmsTheExtensionThroughServiceDiscovery() {
         String originalUrl = System.getProperty("mysql.url");

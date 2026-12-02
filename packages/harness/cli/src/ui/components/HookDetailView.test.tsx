@@ -17,6 +17,7 @@ import {
 import { createMockSettings } from '../../test-utils/settings.js';
 
 // ─── Test Helpers ──────────────────────────────────────────────────────────
+// テスト用の補助関数
 
 function makeHookEntry(
   overrides: Partial<HookRegistryEntry> & {
@@ -48,6 +49,7 @@ function makeMockConfig(): Config {
 }
 
 // ─── Tests ──────────────────────────────────────────────────────────────────
+// ─── テスト ──────────────────────────────────────────────────────────────────
 
 describe('HookDetailView', () => {
   let mockSettings: ReturnType<typeof createMockSettings>;

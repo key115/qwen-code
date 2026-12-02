@@ -31,6 +31,8 @@ vi.mock('./lib/gh.js', async (importOriginal) => {
     ...actual,
     // getCommentBody reads `.body` off the JSON-parsed response (the ghApi
     // seam) — NOT a `--jq` raw-text fetch, which appends a trailing newline.
+    // getCommentBody は ghApi が返した JSON を解析して `.body` を読む。
+    // 末尾に改行を追加する `--jq` の生テキスト出力は使わない。
     ghApi: ghApiMock,
     ensureAuthenticated: ensureAuthenticatedMock,
     setGhHost: setGhHostMock,
@@ -46,6 +48,8 @@ vi.mock('node:fs', async (importOriginal) => {
     // assertWritableOutPath must not consult AMBIENT filesystem state through
     // the partial mock: a stray directory at the shared /tmp path would fail
     // the suite for a reason invisible in the repo.
+    // 部分モックを通じて assertWritableOutPath が実際のファイルシステムを参照しないようにする。
+    // 共有の /tmp の該当パスにたまたまディレクトリがあるだけで、リポジトリからは分からない理由でテストが失敗してしまう。
     existsSync: () => false,
     statSync: () => {
       throw new Error('statSync: path does not exist (mocked)');
@@ -83,6 +87,9 @@ describe('runCommentBody', () => {
   it('keeps both edges exactly — leading indent AND no invented trailing newline', () => {
     // A leading indent puts a pasted log inside its code block; a body that
     // does not end in '\n' must not gain one (the --jq form appended it).
+    // 行頭のインデントは貼り付けたログをコードブロックに入れるために必要。
+    // 末尾に改行のない本文には改行を足さない。
+    // 以前の --jq 形式では改行が追加されていた。
     ghApiMock.mockReturnValue({ body: '    indented first line\nrest' });
     const { body } = runCommentBody({
       id: 1,
@@ -136,6 +143,8 @@ describe('runCommentBody', () => {
       out: '/tmp/body.md',
     });
     // resolve()d on both sides: a literal '/tmp/...' fails on Windows.
+    // 比較の両側で resolve() する。
+    // '/tmp/...' の文字列をそのまま使うと Windows で失敗する。
     expect(mkdirSyncMock).toHaveBeenCalledWith(
       dirname(resolve('/tmp/body.md')),
       { recursive: true },
@@ -159,6 +168,9 @@ describe('commentBodyCommand handler', () => {
     // The stdout path uses process.stdout.write, not writeStdoutLine — a body
     // without a trailing newline must not gain one (an empty body would
     // otherwise print exactly '\n').
+    // 標準出力には writeStdoutLine ではなく process.stdout.write を使う。
+    // 元の本文にない末尾改行を加えないため。
+    // 行単位の出力では、本文が空でも改行一文字を出力してしまう。
     ghApiMock.mockReturnValue({ body: 'the body' });
     const stdoutSpy = vi.spyOn(process.stdout, 'write').mockReturnValue(true);
     try {
@@ -172,6 +184,7 @@ describe('commentBodyCommand handler', () => {
       expect(stdoutSpy).toHaveBeenCalledWith('the body');
       expect(setGhHostMock).toHaveBeenCalledWith(undefined);
       // And never the newline-appending line writer for the body.
+      // 本文に改行を付け足す行単位の出力関数を使わないことも確認する。
       expect(writeStdoutLineMock).not.toHaveBeenCalledWith('the body');
       expect(process.exitCode).toBeUndefined();
     } finally {
@@ -196,10 +209,14 @@ describe('commentBodyCommand handler', () => {
     // ensureAuthenticated spawns the first real gh process (`gh auth
     // status`), so the ordering must hold against it too, not just the
     // data call.
+    // ensureAuthenticated が最初の実際の gh プロセス（`gh auth status`）を起動する。
+    // データの取得だけでなく、その起動に対しても呼び出し順を確認する。
     expect(hostOrder).toBeLessThan(Math.min(authOrder, ghOrder));
     // The other half of the invariant (#9194): the data fetch must not
     // precede authentication — a gh call that beats `gh auth status` races
     // the very credential it depends on.
+    // 条件のもう一方（#9194）は、認証より先にデータを取得しないこと。
+    // `gh auth status` を追い越して gh を呼ぶと、自身が必要とする認証の確認と競合する。
     expect(authOrder).toBeLessThan(ghOrder);
   });
 
@@ -215,6 +232,8 @@ describe('commentBodyCommand handler', () => {
     expect(ghApiMock).not.toHaveBeenCalled();
     // The usage error must preempt the auth check — on an unauthenticated
     // machine "log in" can never fix a missing --pr.
+    // 引数の誤りを認証確認より先に報告する。
+    // 未ログインの環境でも、ログインして --pr の指定忘れが直るわけではない。
     expect(ensureAuthenticatedMock).not.toHaveBeenCalled();
   });
 
@@ -245,6 +264,7 @@ describe('commentBodyCommand handler', () => {
     expect(process.exitCode).toBe(2);
     // Reset so the second assertion verifies the guard assigns the code,
     // not that it rides the first invocation's residue.
+    // 二度目の検証で、前の呼び出しが残した終了コードではなく、検査自身が設定した値を確認できるようリセットする。
     process.exitCode = undefined;
     (commentBodyCommand.handler as (a: unknown) => void)({
       _: [],
@@ -263,6 +283,8 @@ describe('commentBodyCommand handler', () => {
     // The non-positive cases above exercise `<= 0`; the `Number.isInteger`
     // half used to be untested, so a guard that only checked positivity
     // would ship green and let `1.5` reach the gh call.
+    // 上の正でない値のケースが確かめるのは `<= 0` の部分。
+    // `Number.isInteger` が未検証では、正かどうかだけを調べる変更がテストを通り、`1.5` が gh に渡ってしまう。
     (commentBodyCommand.handler as (a: unknown) => void)({
       _: [],
       $0: 'qwen',
@@ -342,6 +364,8 @@ describe('commentBodyCommand handler', () => {
     expect(ghApiMock).not.toHaveBeenCalled();
     // The usage error must preempt the auth gate — `gh auth login` can
     // never repair the invocation.
+    // 引数の誤りは認証確認より先に報告する。
+    // `gh auth login` を実行しても引数の誤りは解消しない。
     expect(ensureAuthenticatedMock).not.toHaveBeenCalled();
   });
 

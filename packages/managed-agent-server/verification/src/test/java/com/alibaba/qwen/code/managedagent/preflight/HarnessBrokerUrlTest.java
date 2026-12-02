@@ -20,6 +20,9 @@ class HarnessBrokerUrlTest {
     // own wherever its URL parser keeps the host. The CLI fixture test runs
     // the same rows, narrowed to invalid where its parser refuses an xn--
     // host.
+    // 期待値は事前検査による判定で、Harness の URL パーサーがホストを保持する場合には Harness
+    // 自身の判定と一致する。CLI のフィクスチャも同じ各行を使うが、そのパーサーが xn-- のホストを拒否
+    // した場合は invalid に限定する。
     @Test
     void readsEveryUrlTheWayTheHarnessDoes() throws IOException {
         JsonNode cases = fixtures().get("cases");
@@ -49,6 +52,8 @@ class HarnessBrokerUrlTest {
         // An https host with an xn-- label goes through IDNA, which the
         // Harness may accept or refuse; text outside the credentials file's
         // characters never reaches the row.
+        // xn-- ラベルを持つ HTTPS ホストは IDNA によって処理され、Harness が受け入れる場合と拒否する場合
+        // がある。認証情報ファイルで許されない文字を含むテキストはこの行に到達しない。
         for (String url : new String[] {"https://xn--bcher-kva.example:8443",
                 "https://xn--a:8443", "https://xn--localhost-:8443",
                 "http://127.0.0.1:4182/?x"}) {
@@ -61,6 +66,8 @@ class HarnessBrokerUrlTest {
     void refusesAnXnHostEndingInANumberWithoutIdna() {
         // IDNA keeps the label or refuses the URL, so the IPv4 parser always
         // fails on it.
+        // IDNA はラベルを保つか URL 自体を拒否するので、そのラベルを IPv4 として解析する処理は常に失敗
+        // する。
         assertEquals(HarnessBrokerUrl.Verdict.INVALID,
                 HarnessBrokerUrl.read("https://xn--bcher-kva.1:8443").verdict());
     }
@@ -70,6 +77,9 @@ class HarnessBrokerUrlTest {
         // An https xn-- host stays unclassified only against an accepting
         // verdict, and a scheme read before the host may name the refusal
         // the fixture records for an invalid URL.
+        // xn-- を含む HTTPS ホストを未分類のままにするのは期待値が受理の場合だけである。
+        // ホストより先に読んだスキームが、無効な URL についてフィクスチャに記録された拒否理由を示すこと
+        // もある。
         assertTrue(declaredApproximation("accepted",
                 HarnessBrokerUrl.Verdict.UNCLASSIFIED, "https://xn--a:8443"));
         assertFalse(declaredApproximation("invalid",
@@ -83,6 +93,8 @@ class HarnessBrokerUrlTest {
                 HarnessBrokerUrl.Verdict.NOT_ORIGIN, "ftp://127.0.0.1:4182"));
         // One negative per remaining decision point, so that loosening any
         // arm fails here rather than in readsEveryUrlTheWayTheHarnessDoes.
+        // 残る判定箇所ごとに拒否ケースを1つ置く。いずれかを緩めたときは
+        // readsEveryUrlTheWayTheHarnessDoes に至る前にここで失敗する。
         assertFalse(declaredApproximation("accepted",
                 HarnessBrokerUrl.Verdict.UNCLASSIFIED, "https://broker.example:8443"));
         assertFalse(declaredApproximation("accepted",
@@ -103,6 +115,10 @@ class HarnessBrokerUrlTest {
     // unclassified, since IDNA alone decides whether the Harness takes it.
     // For an xn-- host the fixture records the verdict where the URL parser
     // keeps the label, which is how preflight reads it without IDNA.
+    // HarnessBrokerUrl が明記する例外は2つだけ。http(s) 以外のスキームをホストより先に読む場合、
+    // Harness が無効とする URL に別の拒否理由を返しうる。また xn-- の HTTPS ホストは受理の可否を IDNA
+    // だけが決めるため未分類とする。xn-- ホストについては URL パーサーがラベルを保持する場合の結果を
+    // フィクスチャに記録する。これは IDNA を使わない事前検査での読み方に相当する。
     static boolean declaredApproximation(String expected,
             HarnessBrokerUrl.Verdict verdict, String url) {
         boolean idna = url.toLowerCase(Locale.ROOT).contains("xn--");

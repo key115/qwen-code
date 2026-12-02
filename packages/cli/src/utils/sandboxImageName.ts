@@ -6,6 +6,10 @@
 
 // Docker does not allow container names to contain ':' or '/', so parse
 // registry paths and image tags into a short container-name prefix.
+//
+// 日本語
+// Docker のコンテナ名には ':' や '/' を含められないため、
+// レジストリのパスとイメージのタグを短いコンテナ名の接頭辞に変換する。
 export function parseSandboxImageName(image: string): string {
   const imageWithoutDigest = image.split('@')[0] ?? image;
   const lastSlash = imageWithoutDigest.lastIndexOf('/');

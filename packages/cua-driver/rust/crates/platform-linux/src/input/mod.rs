@@ -11,9 +11,18 @@
 //! `crate::tty`. We deliberately do NOT fall back to the XTest extension for
 //! them, because XTest delivers to the *focused* window and would break the
 //! no-focus-steal contract.
+//!
+//! X11 の XSendEvent で、Linux のバックグラウンドウィンドウに入力を送る。
+//!
+//! XSendEvent は入力フォーカスを変えず、合成したイベントを
+//! 直接ウィンドウに送る。Windows の PostMessage に相当し、
+//! プラットフォーム共通の「フォーカスを奪わない」という取り決めを支える。
 
 /// Shared `delivery_mode` contract (background|foreground) — mirrors macOS
 /// `tools::DeliveryMode` and Windows `input::delivery`.
+///
+/// 共通の `delivery_mode` の仕様（background と foreground）。
+/// macOS の `tools::DeliveryMode` と Windows の `input::delivery` に対応する。
 pub mod delivery;
 pub mod focus_guard;
 mod keymap_barrier;
@@ -60,12 +69,19 @@ pub struct VirtualPointerDrag {
     /// once at the last point — a single continuous held drag, so a curved
     /// path (e.g. a sampled y = f(x)) draws as one smooth stroke rather than
     /// a chain of press/release dabs. Must contain >= 2 points.
+    ///
+    /// 画面座標での経由点。ポインターは `path[0]` で一度だけボタンを押し、弧長で
+    /// 補間しながら全経由点を通り、最後で一度だけボタンを離す。一連のドラッグ中は
+    /// ボタンを押したままなので、たとえば y = f(x) をサンプリングした曲線は、
+    /// 短い押下と解放の連続ではなく、滑らかな一筆として描かれる。経由点は2点以上必要。
     pub path: Vec<(i32, i32)>,
     pub duration_ms: u64,
     pub steps: usize,
 }
 
 /// Cumulative segment lengths along `path` and its total length.
+///
+/// `path` に沿った各区間の累積長と全長。
 fn path_cumulative(path: &[(i32, i32)]) -> (Vec<f64>, f64) {
     let mut cum = Vec::with_capacity(path.len());
     let mut total = 0.0;
@@ -83,6 +99,10 @@ fn path_cumulative(path: &[(i32, i32)]) -> (Vec<f64>, f64) {
 /// waypoints. Evaluated with meval (sin/cos/^/etc.); non-finite outputs
 /// (ln of a negative, 1/0, …) are dropped. Errors on a bad expression or
 /// fewer than 2 finite points.
+///
+/// `[x_from, x_to]` の範囲で `y = f(x)` をサンプリングし、ウィンドウ内座標の
+/// 経由点を `samples` 個求める。式は meval（sin、cos、べき乗の ^ など）で評価し、
+/// 負数の ln や 1/0 など有限でない結果は除く。式が不正か、有限の点が2個未満ならエラーとする。
 pub fn sample_function(
     expr: &str,
     x_from: f64,
@@ -111,6 +131,8 @@ pub fn sample_function(
 }
 
 /// Point at arc-length fraction `t` (0..1) along `path`.
+///
+/// `path` に沿った弧長の割合 `t`（0～1）に対応する点。
 fn point_on_path(path: &[(i32, i32)], cum: &[f64], total: f64, t: f64) -> (i32, i32) {
     if path.len() == 1 || total <= 0.0 {
         return *path.last().unwrap();
@@ -135,6 +157,11 @@ fn point_on_path(path: &[(i32, i32)], cum: &[f64], total: f64, t: f64) -> (i32, 
 /// keyboard) plus the uinput slaves attached to it. The keyboard slave is
 /// created lazily by `mpx_keyboard::ensure_master_keyboard`, so a pointer-only
 /// click never pays for a second device hotplug.
+///
+/// 一つのセッションに属する XI2 のマスターデバイスのペアと、接続された uinput の
+/// スレーブデバイス。XIAddMaster はポインターとキーボードを必ず対で作成する。
+/// スレーブ側のキーボードは `mpx_keyboard::ensure_master_keyboard` が必要になったときに
+/// 作成するため、ポインターだけを使うクリックには 2 台目を接続するコストがかからない。
 #[derive(Clone, Copy, Debug)]
 struct MasterPointerIds {
     pointer_id: i32,
@@ -149,6 +176,9 @@ static UINPUT_POINTERS: OnceLock<Mutex<HashMap<String, Arc<Mutex<VirtualDevice>>
 static XLIB_THREADS_READY: OnceLock<Result<(), String>> = OnceLock::new();
 /// Serialises every MPX operation against the idle reaper (and each other),
 /// so a retained master pair is never torn down while a call is using it.
+///
+/// 各 MPX 操作をほかの操作やアイドル時の回収処理と直列化し、
+/// 呼び出しが使用中のマスターペアが解体されるのを防ぐ。
 static MPX_OP_LOCK: Mutex<()> = Mutex::new(());
 static MPX_LAST_USE: OnceLock<Mutex<HashMap<String, std::time::Instant>>> = OnceLock::new();
 static MPX_IDLE_REAPER: std::sync::Once = std::sync::Once::new();
@@ -165,11 +195,16 @@ const MPX_IDLE_REAPER_PERIOD: Duration = Duration::from_secs(60);
 static MPX_NAME_COUNTER: AtomicU64 = AtomicU64::new(1);
 // evdev 0.12.2 asserts `name.len() + 1 < UINPUT_MAX_NAME_SIZE` while building
 // a device. Linux defines UINPUT_MAX_NAME_SIZE as 80, leaving 78 usable bytes.
+// evdev 0.12.2 はデバイス構築時に `name.len() + 1 < UINPUT_MAX_NAME_SIZE` をアサートする。
+// Linux の UINPUT_MAX_NAME_SIZE は 80 なので、使用可能な名前は78バイトとなる。
 const EVDEV_UINPUT_NAME_MAX_BYTES: usize = 78;
 const UINPUT_POINTER_SUFFIX: &str = " uinput pointer";
 pub const UINPUT_UNAVAILABLE_CODE: &str = "uinput_unavailable";
 /// Result `path` for pointer actions delivered as real button events from the
 /// session's MPX virtual master pointer.
+///
+/// セッションの MPX 仮想マスターポインターから実際の
+/// ボタンイベントとして配送したポインター操作の結果に入る `path`。
 pub const MPX_POINTER_PATH: &str = "mpx_pointer";
 
 #[derive(Debug, thiserror::Error)]
@@ -189,6 +224,9 @@ fn mpx_last_use() -> &'static Mutex<HashMap<String, std::time::Instant>> {
 /// Take the MPX operation lock for one call on `cursor_id`, stamp its last
 /// use, and make sure the idle reaper is running. Hold the guard for the
 /// whole operation.
+///
+/// `cursor_id` を使う1回の呼び出しについて MPX 操作のロックを取り、最終使用時刻を
+/// 記録し、アイドル時の回収処理が動いていることを確認する。ガードは操作全体で保持する。
 fn mpx_op_guard(cursor_id: &str) -> std::sync::MutexGuard<'static, ()> {
     let guard = MPX_OP_LOCK
         .lock()
@@ -220,6 +258,8 @@ fn mpx_op_guard(cursor_id: &str) -> std::sync::MutexGuard<'static, ()> {
 }
 
 /// Sessions whose last MPX use is older than `ttl`.
+///
+/// 最後に MPX を使ってから `ttl` を超える時間が経過したセッション。
 fn stale_cursor_ids(
     last_use: &HashMap<String, std::time::Instant>,
     now: std::time::Instant,
@@ -243,6 +283,8 @@ fn master_pointer_name(cursor_id: &str) -> String {
     }
     // Unknown procfs identity cannot safely participate in automatic recovery.
     // Preserve ordinary operation, with the legacy name and cleanup behavior.
+    // procfs で所有元を識別できない場合、自動回収の対象にするのは安全では
+    // ない。通常の動作は維持し、従来の名前と後片付けの方法を使う。
     let prefix = "CUA ";
     let suffix = format!(" mp-{}-{nonce}", std::process::id());
     let max_cursor_bytes = EVDEV_UINPUT_NAME_MAX_BYTES
@@ -392,6 +434,8 @@ fn supports_parallel_pointer_injection(display: *mut x11::xlib::Display) -> Resu
 fn is_xtigervnc_process_running() -> bool {
     let display = std::env::var("DISPLAY").unwrap_or_default();
     // Extract display number from DISPLAY (e.g., ":0" -> "0", "host:1.0" -> "1")
+    // DISPLAY からディスプレイ番号を取り出す。
+    // たとえば「:0」なら「0」、「host:1.0」なら「1」。
     let display_num = display
         .rsplit(':')
         .next()
@@ -404,6 +448,7 @@ fn is_xtigervnc_process_running() -> bool {
         return false;
     }
     // The X server writes its PID to the standard lock file /tmp/.X{N}-lock
+    // X サーバーは標準のロックファイル /tmp/.X{N}-lock に自身の PID を書き込む。
     let lock_path = format!("/tmp/.X{display_num}-lock");
     let Ok(contents) = fs::read_to_string(&lock_path) else {
         return false;
@@ -413,10 +458,13 @@ fn is_xtigervnc_process_running() -> bool {
         return false;
     }
     // Check the executable path of the X server process directly
+    // X サーバープロセスの実行ファイルのパスを直接確認する。
     if let Ok(exe) = fs::read_link(format!("/proc/{pid}/exe")) {
         return exe.file_name().and_then(|n| n.to_str()) == Some("Xtigervnc");
     }
     // Fallback: check the process name via comm (limited to 15 chars, but "Xtigervnc" fits)
+    // 取得できなければ comm でプロセス名を調べる。
+    // 名前は 15 文字までだが「Xtigervnc」は収まる。
     if let Ok(comm) = fs::read_to_string(format!("/proc/{pid}/comm")) {
         return comm.trim() == "Xtigervnc";
     }
@@ -433,6 +481,10 @@ pub fn check_parallel_pointer_support() -> Result<()> {
 /// The file name of the X server binary backing `DISPLAY`, read from the PID in
 /// the server's standard `/tmp/.X{N}-lock` file. Used to recognise servers that
 /// can't expose uinput/libinput pointers as real X input slaves.
+///
+/// `DISPLAY` を提供する X サーバーの実行ファイル名。サーバーの標準ロックファイル
+/// `/tmp/.X{N}-lock` に記録された PID から調べる。uinput/libinput の
+/// ポインターを実際の X 入力スレーブとして公開できないサーバーの識別に使う。
 fn x_server_exe_name() -> Option<String> {
     let display = std::env::var("DISPLAY").unwrap_or_default();
     let display_num = display
@@ -480,6 +532,10 @@ fn is_xvfb_process_running() -> bool {
 /// NOTE: this only rules out the servers known to lack uinput→X-slave hotplug.
 /// A `true` result means "worth attempting"; the per-action call still fails
 /// gracefully (and the caller falls back) if the slave never binds.
+///
+/// ここで除外するのは、uinput デバイスを X のスレーブとしてホットプラグできないと
+/// 判明しているサーバーだけ。`true` は試す価値があるという意味にとどまる。スレーブが
+/// 接続されなければ個々の操作はエラーを返し、呼び出し元が別の経路に切り替える。
 fn real_pointer_capabilities_available(
     server_supported: bool,
     xvfb: bool,
@@ -621,6 +677,9 @@ fn ensure_master_pointer_for_session(
     // inexpensive availability probe above handles the normal permission
     // denial; this ordering also prevents a race or late open failure from
     // leaking a newly created master pair.
+    // XInput のデバイス階層を変更する前に、X の外部で管理されるリソースを取得する。
+    // 通常の権限不足は上の簡易チェックで検出できる。この順序にすれば、競合や、後に
+    // なってデバイスを開けないと分かった場合にも、新たに作ったマスターペアを残さずに済む。
     let uinput_device = match create_uinput_pointer(&device_name) {
         Ok(device) => device,
         Err(error) => {
@@ -679,6 +738,9 @@ fn ensure_master_pointer_for_session(
             // Never leave the fresh master pair behind when the slave never
             // hotplugs (no udev/libinput on this server): a stray master with
             // nothing attached is exactly the leak the startup reaper exists for.
+            // スレーブデバイスが接続されない場合（サーバーに udev/libinput が
+            // ない場合）は、作ったばかりのマスターペアを残さない。起動時の回収処理が
+            // 対象にしているのは、こうして何も接続されずに残ったマスターである。
             let _ = remove_master_pointer(display, pointer_id);
             unsafe { x11::xlib::XCloseDisplay(display) };
             return Err(error);
@@ -717,6 +779,9 @@ fn forget_master_pointer_inner(cursor_id: &str) {
     // Drop the uinput slaves first: closing the fds unplugs them, so the master
     // removal below never has to hand a live slave back to the user's core
     // devices (XIAttachToMaster only re-homes slaves that still exist).
+    // uinput のスレーブデバイスを先に破棄する。ファイル記述子を閉じるとデバイスが切断される
+    // ため、その後でマスターを削除しても、ユーザーのコアデバイスに稼働中のスレーブを
+    // 付け替える必要がない。XIAttachToMaster が付け替えるのは現存するスレーブだけ。
     uinput_pointers().lock().unwrap().remove(cursor_id);
     mpx_keyboard::forget_uinput_keyboard(cursor_id);
     let Some(ids) = mpx_pointers().lock().unwrap().remove(cursor_id) else {
@@ -768,6 +833,10 @@ fn remove_master_pointer(display: *mut x11::xlib::Display, pointer_id: i32) -> R
 
 /// Recover only versioned masters whose local owner is provably gone. A PID
 /// alone cannot identify an owner on a shared/remote X server or across restarts.
+///
+/// バージョン情報のあるマスターのうち、ローカルの所有プロセスが既に終了した
+/// と確認できたものだけを回収する。共有またはリモートの X サーバーや、
+/// 再起動をまたぐ場合、PID だけでは所有元を特定できない。
 pub(crate) fn reap_orphaned_master_pointers() {
     let Ok(owner) = mpx_owner::Owner::current() else {
         return;
@@ -784,6 +853,9 @@ pub(crate) fn reap_orphaned_master_pointers() {
     // A panic while the server is grabbed would freeze every other X client
     // (the whole desktop) until this process dies. Catch it so the ungrab
     // below always runs, and report it like any other incomplete recovery.
+    // サーバーを占有中にパニックが起きると、このプロセスが終了するまですべての
+    // ほかの X クライアント、つまりデスクトップ全体が停止する。パニックを捕捉し、この
+    // 後の解放処理が必ず実行されるようにして、ほかの復旧未完了のケースと同じく報告する。
     let result = catch_unwind(AssertUnwindSafe(|| -> Result<()> {
         for (id, use_, name) in xi2_query_devices(display)? {
             if use_ != x11::xinput2::XIMasterPointer {
@@ -985,6 +1057,10 @@ fn is_override_redirect(display: *mut x11::xlib::Display, window: x11::xlib::Win
 
 /// Direct child of the root window under screen point `(x, y)`: the WM frame
 /// of a managed toplevel, or an override-redirect popup (menu, tooltip).
+///
+/// 画面上の点 `(x, y)` にあるルートウィンドウの直下の子。
+/// ウィンドウマネージャーが管理する最上位ウィンドウのフレームか、
+/// 管理対象外の override-redirect ポップアップ（メニューやツールチップ）に当たる。
 fn root_child_under_point(
     display: *mut x11::xlib::Display,
     x: i32,
@@ -1001,6 +1077,9 @@ fn root_child_under_point(
 }
 
 /// The root child (WM frame or the window itself) that contains `window`.
+///
+/// `window` を含むルート直下の子。ウィンドウマネージャーの
+/// フレーム、またはそのウィンドウ自体を指す。
 fn root_child_of(
     display: *mut x11::xlib::Display,
     window: x11::xlib::Window,
@@ -1068,10 +1147,16 @@ fn xinput_opcode(display: *mut x11::xlib::Display) -> Option<std::os::raw::c_int
 }
 
 /// Modifier evdev codes the virtual keyboard may hold mid-chord.
+///
+/// キーの組み合わせを入力している途中に、仮想キーボードで
+/// 押下状態になり得る修飾キーの evdev コード。
 const MODIFIER_EVDEV_CODES: [u16; 8] = [42, 54, 29, 97, 56, 100, 125, 126];
 
 /// Buttons (1..=3) currently held on the master pointer `pointer_id`, plus the
 /// paired master keyboard's modifier state, via `XIQueryPointer`.
+///
+/// `XIQueryPointer` で取得する、マスターポインター `pointer_id` の
+/// 押下中のボタン（1～3）と、対になるマスターキーボードの修飾キーの状態。
 fn virtual_master_input_state(
     display: *mut x11::xlib::Display,
     pointer_id: i32,
@@ -1124,6 +1209,10 @@ fn virtual_master_input_state(
 /// at-spi2 forwards verbatim and Orca reads as its `ORCA_MODIFIER_MASK`
 /// (`1 << 8`) — a plain space becomes "Orca+space" and opens the Screen
 /// Reader Preferences. Returns what was released, for the tool's report.
+///
+/// 前回の操作が中断され、セッションの仮想マスターに押下状態が
+/// 残っていれば解除する。対象は、保護用の再送処理がタイムアウトして解放前に
+/// 戻ったポインターボタンと、組み合わせの入力が途中で中断された修飾キー。
 fn release_stuck_virtual_input(
     cursor_id: &str,
     display: *mut x11::xlib::Display,
@@ -1157,6 +1246,8 @@ fn release_stuck_virtual_input(
     if mods.locked != 0 || mods.latched != 0 {
         // A locked/latched modifier on the virtual master (CapsLock leaked
         // from an interrupted chord) would shift every later character.
+        // 仮想マスターで修飾キーがロックまたはラッチされたままだと（入力途中で中断された
+        // 組み合わせの CapsLock など）、以後のすべての文字にシフトがかかってしまう。
         unsafe {
             let prev = x11::xlib::XSetErrorHandler(Some(ignore_x_error));
             x11::xlib::XkbLockModifiers(display, ids.keyboard_id as u32, 0xff, 0);
@@ -1297,6 +1388,9 @@ fn ewmh_activate_window(
 }
 
 /// Prepare the exact X11 window without resetting an already focused child.
+///
+/// 子ウィンドウに既にあるフォーカスを外さずに、
+/// 指定された X11 ウィンドウを操作できるようにする。
 fn prepare_x11_focus(display: *mut x11::xlib::Display, target: x11::xlib::Window) {
     let active = ewmh_active_window(display);
     if active != Some(target) {
@@ -1304,6 +1398,8 @@ fn prepare_x11_focus(display: *mut x11::xlib::Display, target: x11::xlib::Window
     }
     // Preserve widget-local X focus when it already belongs to the target.
     // Focusing its toplevel instead can route keys away from that widget.
+    // 対象のウィジェットが既に X のフォーカスを持っている場合は、その状態を保つ。
+    // 最上位ウィンドウにフォーカスを移すと、キー入力が元のウィジェットに届かなくなることがある。
     if !x11_focus_is_within(display, target) {
         unsafe {
             let previous_handler = x11::xlib::XSetErrorHandler(Some(ignore_x_error));
@@ -1393,6 +1489,8 @@ pub fn with_x11_foreground<T>(
         }
         // Only preparation is retried. The input callback still runs at most
         // once, even when it fails after dispatching part of an action.
+        // 再試行するのは準備だけ。操作を一部送信した後に失敗し
+        // ても、入力コールバックを実行するのは最大 1 回。
         if !retried && std::time::Instant::now() >= retry_at {
             retried = true;
             prepare_x11_focus(display, target);
@@ -1624,6 +1722,9 @@ fn emit_button(device: &mut VirtualDevice, button: u8, press: bool) -> Result<()
 /// Emit a release for `button` regardless of state; the kernel drops a
 /// release for a button that is not held, so this is safe to call on every
 /// exit path of a press train or gesture.
+///
+/// 現在の状態にかかわらず `button` の解放を通知する。押されていないボタンの解放はカーネルが
+/// 捨てるので、一連の押下やジェスチャーが終了するときは、どの経路でも安全に呼び出せる。
 fn release_button_best_effort(device: &Arc<Mutex<VirtualDevice>>, button: u8) {
     if let Ok(mut device) = device.lock() {
         if let Err(error) = emit_button(&mut device, button, false) {
@@ -1658,6 +1759,10 @@ fn emit_relative_motion(device: &mut VirtualDevice, dx: i32, dy: i32) -> Result<
 /// Emit one wheel detent on the uinput slave. `horizontal` selects REL_HWHEEL
 /// (positive = right) over REL_WHEEL (positive = up); `value` is the signed
 /// detent count. libinput translates these into the XI2 scroll events GTK reads.
+///
+/// uinput のスレーブデバイスからホイールを 1 目盛り動かす。`horizontal` で REL_HWHEEL（正の
+/// 値は右）と REL_WHEEL（正の値は上）を選び、`value` で符号付きの目盛り数を
+/// 指定する。libinput がこれを GTK の読み取る XI2 のスクロールイベントに変換する。
 fn emit_scroll(device: &mut VirtualDevice, horizontal: bool, value: i32) -> Result<()> {
     let axis = if horizontal {
         RelativeAxisType::REL_HWHEEL
@@ -1794,6 +1899,8 @@ pub fn send_parallel_virtual_pointer_drags(drags: &[(String, VirtualPointerDrag)
                         emit_relative_motion(&mut device, dx, dy)?;
                         // Keep the agent cursor overlay tracking the drag so
                         // the gesture is visible, not just its endpoints.
+                        // エージェントのカーソルオーバーレイをドラッグに
+                        // 追従させ、両端だけでなく途中の動きも見えるようにする。
                         crate::overlay::send_command_for(
                             item.cursor_id.clone(),
                             cursor_overlay::OverlayCommand::SnapTo {
@@ -1834,6 +1941,8 @@ pub fn send_parallel_virtual_pointer_drags(drags: &[(String, VirtualPointerDrag)
     })();
     // Whatever happened above, no virtual master may keep a button held
     // (a stuck Button1 poisons the core modifier state for later chords).
+    // 前の処理の成否にかかわらず、仮想マスターのボタンを押したままにしない。Button1 の
+    // 押下状態が残ると、後続のキーの組み合わせで使うコアの修飾キー状態に影響する。
     for (cursor_id, drag) in drags {
         if let Some(device) = uinput_pointers().lock().unwrap().get(cursor_id).cloned() {
             release_button_best_effort(&device, drag.button);
@@ -1883,6 +1992,9 @@ pub struct VirtualPointerClick {
 /// The screen point the caller aimed at is covered by another toplevel, so a
 /// real pointer press there would land on the covering window, not the
 /// target. Refused before any input is sent.
+///
+/// 呼び出し元が指定した画面上の点が別の最上位ウィンドウに覆われている。この位置で
+/// ポインターを押すと、対象ではなく手前のウィンドウに届くため、入力を送る前に拒否する。
 #[derive(Debug, Clone)]
 pub struct TargetOccluded {
     pub target_window: u64,
@@ -1920,6 +2032,11 @@ impl std::error::Error for TargetOccluded {}
 /// or tooltip. The WM does not manage it, so it is absent from
 /// `list_windows`; the pointer tools name it so a caller can walk it with
 /// `get_window_state(pid, window_id=<window>)`.
+///
+/// マップされた最上位の override-redirect ウィンドウ。ポップアップメニュー、ポップオーバー、
+/// コンボボックスの一覧、ツールチップなどが該当する。ウィンドウマネージャーの
+/// 管理対象外なので `list_windows` には含まれない。ポインターツールがそのウィンドウを示すこと
+/// で、呼び出し元は `get_window_state(pid, window_id=<window>)` を使って内容をたどれる。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PopupWindow {
     pub window: u64,
@@ -1962,6 +2079,10 @@ impl PopupWindow {
 /// The caller's window-local point does not lie inside the window: a
 /// coordinate-frame mistake (screen pixels passed as window pixels, or the
 /// wrong window_id), refused before any input is sent.
+///
+/// 呼び出し元が指定したウィンドウ内の座標が、そのウィンドウの外にある。
+/// 画面座標をウィンドウ座標として渡したり、別の window_id を指定した
+/// りするなど、座標の基準が違うためで、入力を送る前に拒否する。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PointOutsideWindow {
     pub target_window: u64,
@@ -1970,6 +2091,8 @@ pub struct PointOutsideWindow {
     pub window_x: i32,
     pub window_y: i32,
     /// Screen-space `(x, y, width, height)` of the window.
+    ///
+    /// 画面座標で表したウィンドウの `(x, y, width, height)`。
     pub bounds: (i32, i32, u32, u32),
 }
 
@@ -1988,6 +2111,9 @@ impl std::error::Error for PointOutsideWindow {}
 
 /// Screen-space `(x, y, width, height)` of `window`, or `None` when it is
 /// gone.
+///
+/// 画面座標で表した `window` の `(x, y, width, height)`。
+/// そのウィンドウが既になければ `None`。
 fn window_screen_bounds(
     display: *mut x11::xlib::Display,
     window: x11::xlib::Window,
@@ -2035,6 +2161,9 @@ fn bounds_contain(bounds: (i32, i32, u32, u32), x: i32, y: i32) -> bool {
 }
 
 /// Describe a mapped override-redirect root child as a [`PopupWindow`].
+///
+/// ルート直下にあるマップ済みの override-redirect
+/// ウィンドウを [`PopupWindow`] として記述する。
 fn popup_info(display: *mut x11::xlib::Display, child: x11::xlib::Window) -> Option<PopupWindow> {
     let mut attrs: x11::xlib::XWindowAttributes = unsafe { std::mem::zeroed() };
     let previous_handler = unsafe { x11::xlib::XSetErrorHandler(Some(ignore_x_error)) };
@@ -2066,6 +2195,9 @@ fn popup_info(display: *mut x11::xlib::Display, child: x11::xlib::Window) -> Opt
 }
 
 /// Every mapped override-redirect child of the root, bottom to top.
+///
+/// ルート直下にあるマップ済みの override-redirect
+/// ウィンドウをすべて、背面から前面への順で列挙する。
 fn mapped_popups(display: *mut x11::xlib::Display) -> Vec<PopupWindow> {
     let root = unsafe { x11::xlib::XDefaultRootWindow(display) };
     window_children(display, root)
@@ -2076,6 +2208,9 @@ fn mapped_popups(display: *mut x11::xlib::Display) -> Vec<PopupWindow> {
 
 /// The mapped override-redirect popup (menu, popover, combo list) under the
 /// screen point, if any.
+///
+/// 画面上の指定位置に、マップ済みの override-redirect ポップアップ（メニュー、
+/// ポップオーバー、コンボボックスの一覧）があれば、それを返す。
 pub fn popup_under_screen_point(x: i32, y: i32) -> Option<PopupWindow> {
     let display = open_display().ok()?;
     let popup = root_child_under_point(display, x, y).and_then(|child| popup_info(display, child));
@@ -2086,6 +2221,8 @@ pub fn popup_under_screen_point(x: i32, y: i32) -> Option<PopupWindow> {
 }
 
 /// `xid` described as a popup when it is a mapped override-redirect window.
+///
+/// `xid` がマップ済みの override-redirect ウィンドウなら、ポップアップとして記述する。
 pub fn popup_window_info(xid: u64) -> Option<PopupWindow> {
     let display = open_display().ok()?;
     let popup = popup_info(display, xid as x11::xlib::Window);
@@ -2097,6 +2234,9 @@ pub fn popup_window_info(xid: u64) -> Option<PopupWindow> {
 
 /// Mapped popups on the screen right now (bottom to top), for a caller that
 /// wants "the menu that is open" without a window id.
+///
+/// 現在画面にマップされているポップアップを背面から前面への順で列挙する。
+/// ウィンドウ ID を持たない呼び出し元が「今開いているメニュー」を探すときに使う。
 pub fn mapped_popup_windows() -> Vec<PopupWindow> {
     let Ok(display) = open_display() else {
         return Vec::new();
@@ -2110,6 +2250,10 @@ pub fn mapped_popup_windows() -> Vec<PopupWindow> {
 
 /// `_NET_WM_WINDOW_TYPE` says the popup is a tooltip / notification / DND
 /// icon: mapped and override-redirect, but nobody's grab.
+///
+/// `_NET_WM_WINDOW_TYPE` によると、このポップアップはツールチップ、
+/// 通知、またはドラッグ＆ドロップのアイコンである。マップ済みの
+/// override-redirect ウィンドウだが、入力をグラブしている相手はいない。
 fn popup_is_passive(display: *mut x11::xlib::Display, window: x11::xlib::Window) -> bool {
     let type_atom = intern_atom(display, "_NET_WM_WINDOW_TYPE");
     let passive: Vec<x11::xlib::Atom> = [
@@ -2311,34 +2455,64 @@ pub fn send_keys_under_popup_grab(
 }
 
 /// Dispatch metadata. Effects are checked by the next observation, not by input calls.
+///
+/// 入力の送信に関するメタデータ。操作の効果は、
+/// 入力の呼び出し時ではなく、次回の観測で確認する。
 #[derive(Clone, Debug, Default)]
 pub struct PointerEffect {
     /// `_NET_ACTIVE_WINDOW` and the core input focus were the same after the
     /// action as before it (sampled before the safety-net restore).
+    ///
+    /// 操作の前後で `_NET_ACTIVE_WINDOW` とコアの入力フォーカスがともに
+    /// 変わらなかったかどうか。操作後の状態は、念のためにフォーカスを復元する前に調べる。
     pub focus_unchanged: bool,
     /// Legacy diagnostic field; actions no longer capture pixels to infer effects.
+    ///
+    /// 旧版との互換性のための診断フィールド。現在の操作は、
+    /// 効果を推定するために画面のピクセルを取得することはない。
     pub region_diff_pct: Option<f64>,
     /// Real screen point the pointer acted at.
+    ///
+    /// ポインターが実際に操作した画面上の座標。
     pub x: i32,
     pub y: i32,
     /// Mapped override-redirect toplevels (menus, popovers, combo lists,
     /// tooltips) that appeared between the press and the post-check. A
     /// context menu opening is a window change the contract accepts as
     /// evidence of a landed click.
+    ///
+    /// ボタンの押下から事後確認までの間に出現した、マップ済みの最上位 override-redirect ウィンドウ
+    /// （メニュー、ポップオーバー、コンボボックスの一覧、ツールチップ）。コンテキストメニューが
+    /// 開くことは、クリックが届いた証拠として契約上認められるウィンドウの変化である。
     pub popups_appeared: usize,
     /// Background focus-guard outcome when the tool ran the action under
     /// [`focus_guard`]: whether the application moved the desktop focus after
     /// the press (a menu grab, a dialog) and whether it was restored.
+    ///
+    /// [`focus_guard`] のもとで操作を実行した場合の、バックグラウンドでのフォーカス保護の
+    /// 結果。ボタンを押した後にアプリがデスクトップのフォーカスを移したか（メニューの
+    /// 入力グラブやダイアログなど）、またその後フォーカスを復元できたかを示す。
     pub focus_guard: Option<FocusGuardReport>,
     /// The point was under another window of the target's own pid (its
     /// dialog over its main window) and the press went to that window.
+    ///
+    /// 指定位置の手前に対象と同じ PID の別ウィンドウがあり（たとえば
+    /// メインウィンドウを覆うダイアログ）、押下はそのウィンドウに届いた。
     pub retargeted_to: Option<SameAppCover>,
     /// The popups behind `popups_appeared`, so the tool can name them.
+    ///
+    /// `popups_appeared` として数えたポップアップの一覧。
+    /// ツールが各ポップアップを識別して示すために保持する。
     pub popups: Vec<PopupWindow>,
     /// The window-local point the caller asked for, when it had one.
+    ///
+    /// 呼び出し元がウィンドウ内の座標を指定していれば、その位置。
     pub window_point: Option<(i32, i32)>,
     /// A toplevel of ANOTHER pid under the action point (a drop target, the
     /// window a drag ended on): what it did during the action.
+    ///
+    /// 操作した位置にある別の PID の最上位ウィンドウ（ドロップ先、
+    /// ドラッグを終えたウィンドウなど）が、操作中にどう変化したか。
     pub foreign_window: Option<ForeignWindowEffect>,
 }
 
@@ -2346,6 +2520,11 @@ pub struct PointerEffect {
 /// action: its title before/after and the windows its pid mapped meanwhile.
 /// The focus guard only watches the target pid, so a file dropped onto VLC
 /// (auto-played, title changed) would otherwise be invisible.
+///
+/// 操作した位置にある別の PID の最上位ウィンドウについて、操作前後の
+/// タイトルと、その間に同じ PID がマップしたウィンドウを記録する。
+/// フォーカス保護は対象の PID だけを監視するので、これがないと VLC に
+/// ファイルをドロップして自動再生が始まり、タイトルが変わっても分からない。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ForeignWindowEffect {
     pub window: u64,
@@ -2371,6 +2550,8 @@ impl ForeignWindowEffect {
     }
 
     /// One sentence for the tool text.
+    ///
+    /// ツールが表示する文章を 1 文にまとめる。
     pub fn describe(&self) -> String {
         let mut parts = Vec::new();
         if self.title_before != self.title_after {
@@ -2406,6 +2587,10 @@ impl PointerEffect {
     /// A region that changed more than this has plainly reacted to the click
     /// (a menu, a caret, a selection, a pressed button). Below it the click
     /// may still have landed without a visible reaction.
+    ///
+    /// この値を超えて領域が変化した場合は、メニュー、キャレット、選択範囲、
+    /// 押されたボタンなど、クリックへの反応が明らかに見えている。それを
+    /// 下回っても、見た目が変わらないままクリックは届いている可能性がある。
     pub const LANDED_THRESHOLD_PCT: f64 = 0.4;
 
     pub fn landed(&self) -> bool {
@@ -2417,6 +2602,8 @@ impl PointerEffect {
 }
 
 /// Debug overrides for the multi-click cadence (milliseconds), read once.
+///
+/// デバッグ時に複数回のクリックの間隔を上書きする値（ミリ秒）。一度だけ読み取る。
 fn click_cadence() -> (u64, u64) {
     fn env_ms(name: &str, default: u64) -> u64 {
         std::env::var(name)
@@ -2432,6 +2619,10 @@ fn click_cadence() -> (u64, u64) {
 
 /// Best-effort `_NET_WM_NAME` / `WM_NAME` of a window (or of a child, for a
 /// WM frame), for naming a covering window in a refusal.
+///
+/// 拒否理由を示す際に、指定位置を覆っているウィンドウを識別できるよう、
+/// 可能なら `_NET_WM_NAME` または `WM_NAME` を取得する。
+/// ウィンドウマネージャーのフレームであれば、子ウィンドウの名前を調べる。
 fn window_title_for_report(display: *mut x11::xlib::Display, window: x11::xlib::Window) -> String {
     fn name_of(display: *mut x11::xlib::Display, window: x11::xlib::Window) -> Option<String> {
         unsafe {
@@ -2498,6 +2689,9 @@ fn window_title_for_report(display: *mut x11::xlib::Display, window: x11::xlib::
 
 /// Direct children of `window` (empty on error). Caller installs the error
 /// handler.
+///
+/// `window` の直下の子を返す。エラーなら空になる。
+/// エラーハンドラーの設定は呼び出し元が担当する。
 fn window_children(
     display: *mut x11::xlib::Display,
     window: x11::xlib::Window,
@@ -2529,6 +2723,12 @@ fn window_children(
 /// target itself (its WM frame) or over an override-redirect popup (a menu or
 /// combo list the click is meant to reach, or the agent-cursor overlay);
 /// `Ok(Some(_))` names the window that covers the point instead.
+///
+/// 呼び出し元が `window` を対象にしていても、仮想ポインターが `(x, y)` で実際に
+/// 押すことになる最上位ウィンドウ（ルート直下の子）を調べる。指定位置が対象自身の
+/// フレームか、押下を受ける想定の override-redirect ポップアップ（メニューや
+/// コンボボックスの一覧、またはエージェントのカーソルオーバーレイ）なら `Ok(None)`。
+/// 別のウィンドウが覆っていれば `Ok(Some(_))` でそのウィンドウを示す。
 fn occluding_window(
     display: *mut x11::xlib::Display,
     window: x11::xlib::Window,
@@ -2566,6 +2766,9 @@ fn occluding_window(
             // The app's own window (a dialog, a file chooser) sits over the
             // point: the press goes where the caller can see it, on that
             // window, and the effect reports the retarget.
+            // アプリ自身の別ウィンドウ（ダイアログやファイル選択画面）が
+            // 指定位置を覆っている。押下は呼び出し元から見えるそのウィンドウに
+            // 届き、操作結果には対象が切り替わったことが記録される。
             if target_pid.is_some() && covering_pid == target_pid {
                 return Ok(PointCover::SameApp(SameAppCover {
                     window: covering_client.unwrap_or(under),
@@ -2587,29 +2790,48 @@ fn occluding_window(
 }
 
 /// What sits over the screen point a background pointer action aims at.
+///
+/// バックグラウンドのポインター操作で指定した画面上の点を覆っているもの。
 #[derive(Debug, Clone)]
 enum PointCover {
     /// The target (or a popup meant to receive the press).
+    ///
+    /// 対象ウィンドウ、またはその押下を受け取るポップアップ。
     Clear,
     /// A window of the target's own pid; the press is retargeted to it.
+    ///
+    /// 対象と同じ PID のウィンドウ。押下先はこのウィンドウに切り替わる。
     SameApp(SameAppCover),
     /// Another application's window; refused.
+    ///
+    /// 別のアプリケーションのウィンドウなので拒否する。
     Occluded(TargetOccluded),
     /// The point is not inside the target window at all; refused.
+    ///
+    /// そもそも点が対象ウィンドウの中にないので拒否する。
     Outside(PointOutsideWindow),
 }
 
 /// The target application's own window that received a press aimed at a
 /// point of another of its windows (its dialog over its main window).
+///
+/// 対象アプリのあるウィンドウを指していた押下を、同じアプリの別ウィンドウが
+/// 受け取った場合の受け取り先。たとえばメインウィンドウの上にあるダイアログ。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SameAppCover {
     /// Client window id (the `list_windows` id, not the WM frame).
+    ///
+    /// クライアントウィンドウの ID。ウィンドウマネージャーの
+    /// フレームの ID ではなく、`list_windows` に出るもの。
     pub window: u64,
     pub title: String,
 }
 
 /// True when neither the EWMH active window nor the core focus moved since
 /// `saved` was taken.
+///
+/// `saved` に状態を保存してから、EWMH のアクティブウィンドウと
+/// コアのフォーカスがどちらも変化していなければ真。
 fn focus_state_unchanged(display: *mut x11::xlib::Display, saved: &SavedFocus) -> bool {
     unsafe { x11::xlib::XSync(display, 0) };
     let mut core_focus: x11::xlib::Window = 0;
@@ -2686,12 +2908,17 @@ pub fn send_virtual_pointer_click_report(
                     emit_button(&mut device, click.button, true)?;
                     // A real press and release are separate evdev frames; give
                     // the toolkit a press it can see before the release lands.
+                    // 実際の押下と解放は別々の evdev フレームになる。
+                    // 解放が届く前にツールキットが押下を認識できるようにする。
                     sleep(Duration::from_millis(press_ms));
                     emit_button(&mut device, click.button, false)?;
                 }
                 // Multi-click cadence: keep press→press well under the toolkit
                 // double-click threshold (GTK default 250 ms) so count=2 lands
                 // as a real double-click, not two singles.
+                // 複数回クリックするときは、押下から次の押下までの間隔を、ツールキットの
+                // ダブルクリックのしきい値（GTK の既定は 250 ミリ秒）よりも十分短く保つ。count=2 を
+                // 独立した 2 回のクリックでなく、1 回のダブルクリックとして認識させるため。
                 if count > 1 && i + 1 < count {
                     sleep(Duration::from_millis(gap_ms));
                 }
@@ -2768,6 +2995,8 @@ pub fn send_virtual_pointer_drag(
             }
             // Let the toolkit register the press (and arm its drag threshold)
             // before the first motion.
+            // 最初にポインターを動かす前に、ツールキットが押下を認識し、
+            // ドラッグ開始を判定するしきい値を有効にできるようにする。
             sleep(Duration::from_millis(40));
             let (mut last_x, mut last_y) = start;
             for step in 1..=steps {
@@ -2792,6 +3021,8 @@ pub fn send_virtual_pointer_drag(
             }
             // Relative motion accumulates libinput rounding; pin the release
             // to the exact end point before letting go.
+            // 相対移動を重ねると libinput の丸め誤差が累積するので、
+            // ボタンを離す前に、解放位置を正確な終点に合わせる。
             warp_master_pointer(display, ids, end.0, end.1)?;
             sleep(Duration::from_millis(20));
             let mut device = device.lock().unwrap();
@@ -2799,6 +3030,7 @@ pub fn send_virtual_pointer_drag(
             Ok(())
         })();
         // Release on every exit path (see `send_virtual_pointer_click`).
+        // どの終了経路でもボタンを解放する（`send_virtual_pointer_click` 参照）。
         release_button_best_effort(&device, drag.button);
         gesture?;
         let mut effect = pointer_effect(display, &saved_focus, end.0, end.1);
@@ -2869,6 +3101,7 @@ pub fn send_virtual_pointer_scroll(cursor_id: &str, scroll: &VirtualPointerScrol
     })();
 
     let _ = cursor_id; // master pair retained for reuse (see the drag path).
+                       // マスターペアは再利用のため保持する。ドラッグ処理も参照。
     restore_focus_state(display, &saved_focus);
     unsafe {
         x11::xlib::XCloseDisplay(display);
@@ -2878,6 +3111,10 @@ pub fn send_virtual_pointer_scroll(cursor_id: &str, scroll: &VirtualPointerScrol
 
 /// Pre-drag focus snapshot: the EWMH active window when a conforming WM is
 /// running, plus the core input focus as a WM-agnostic fallback.
+///
+/// ドラッグ前のフォーカスの記録。EWMH に準拠するウィンドウマネージャーが
+/// 動いていればアクティブウィンドウを記録し、ウィンドウマネージャーに
+/// 依存しない予備の情報としてコアの入力フォーカスも記録する。
 struct SavedFocus {
     ewmh_active: Option<x11::xlib::Window>,
     core_focus: x11::xlib::Window,
@@ -3159,6 +3396,8 @@ fn settle_synthetic_events(conn: &RustConnection) {
 }
 
 /// Send a button click (down + up) to a window at window-local coordinates.
+///
+/// ウィンドウ内の座標を指定し、ボタンの押下と解放の組をクリックとして送る。
 pub fn send_click(xid: u64, x: i32, y: i32, count: usize, button: u8) -> Result<()> {
     send_click_with_modifiers(xid, x, y, count, button, &[])
 }
@@ -3166,6 +3405,10 @@ pub fn send_click(xid: u64, x: i32, y: i32, count: usize, button: u8) -> Result<
 /// Send a target-addressed X11 click whose event-state mask carries the named
 /// modifiers. Unlike a plain AT-SPI action, this preserves multi-selection
 /// semantics without changing the X input focus.
+///
+/// 指定した修飾キーをイベントの状態マスクに含め、対象ウィンドウ
+/// 宛ての X11 クリックを送る。単純な AT-SPI アクションとは
+/// 異なり、X の入力フォーカスを移さず複数選択の意味を保てる。
 pub fn send_click_with_modifiers(
     xid: u64,
     x: i32,
@@ -3217,6 +3460,9 @@ pub fn send_click_with_modifiers(
         // The event mask selects recipients independently of the payload type.
         // Select the press client for both payloads so a press-only toolkit
         // binding (such as Tk's <Button-1>) receives one coherent click.
+        // イベントマスクは、ペイロードの種類とは独立に受信先を選ぶ。押下だけに
+        // バインドしたツールキット（Tk の <Button-1> など）にもまとまったクリックが
+        // 一つ届くよう、押下と解放の両方で押下イベントのクライアントを選ぶ。
         conn.send_event(false, target.window, EventMask::BUTTON_PRESS, press)?
             .check()?;
         sleep(Duration::from_millis(CLICK_DELAY_MS));
@@ -3236,6 +3482,13 @@ pub fn send_click_with_modifiers(
 /// `xid` — target window XID. `from_x/y`, `to_x/y` — window-local coords.
 /// `duration_ms` — total budget. `steps` — interpolated MotionNotify events.
 /// `button` — X11 button number (1=left, 2=middle, 3=right).
+///
+/// XSendEvent で、ボタンを押してドラッグし離すジェスチャーを送る。
+/// ButtonPress、複数の MotionNotify、ButtonRelease の順に送る。
+///
+/// `xid` は対象ウィンドウの XID。`from_x/y` と `to_x/y` はウィンドウ内の座標、
+/// `duration_ms` は操作全体の所要時間、`steps` は補間した MotionNotify の
+/// イベント数、`button` は X11 のボタン番号（1＝左、2＝中央、3＝右）である。
 pub fn send_drag(
     xid: u64,
     from: (i32, i32),
@@ -3256,6 +3509,7 @@ pub fn send_drag(
     let press_target = resolve_event_target(&conn, xid, from_x, from_y)?;
 
     // ButtonPress at start.
+    // 始点で ButtonPress を送る。
     let press = ButtonPressEvent {
         response_type: BUTTON_PRESS_EVENT,
         detail: button,
@@ -3276,6 +3530,7 @@ pub fn send_drag(
     sleep(Duration::from_millis(CLICK_DELAY_MS));
 
     // Interpolated MotionNotify steps.
+    // 補間した各経由点で MotionNotify を送る。
     for i in 1..=steps {
         let t = i as f64 / steps as f64;
         let ix = from_x + ((to_x - from_x) as f64 * t).round() as i32;
@@ -3304,6 +3559,7 @@ pub fn send_drag(
     }
 
     // ButtonRelease at end.
+    // 終点で ButtonRelease を送る。
     let release_target = resolve_event_target(&conn, xid, to_x, to_y)?;
     let release = ButtonReleaseEvent {
         response_type: BUTTON_RELEASE_EVENT,
@@ -3409,11 +3665,15 @@ pub fn send_button_up(xid: u64, x: i32, y: i32, button: u8) -> Result<()> {
 }
 
 /// Type a string by sending KeyPress/KeyRelease events for each character.
+///
+/// 各文字につき KeyPress と KeyRelease を送り、文字列を入力する。
 pub fn send_type_text(xid: u64, text: &str) -> Result<()> {
     send_type_text_with_delay(xid, text, 0)
 }
 
 /// Type a string with an additional `inter_char_ms` delay between each character.
+///
+/// 各文字の間に追加の `inter_char_ms` の待機を挟んで文字列を入力する。
 fn keysym_for_char(ch: char) -> u32 {
     match ch {
         '\n' | '\r' => 0xff0d,
@@ -3469,6 +3729,8 @@ fn type_text_with_preflight<G>(
         Ok(())
     });
     // Even a partial dispatch must keep its mappings while the client drains.
+    // イベントの一部しか送れなかった場合でも、クライアントが
+    // キューを処理し終える間はキーのマッピングを保持する。
     let finished = finish();
     let result = sent.and(finished);
     if dispatched {
@@ -3539,6 +3801,7 @@ pub fn send_type_text_with_delay(xid: u64, text: &str, inter_char_ms: u64) -> Re
 
                 conn.send_event(false, window, EventMask::KEY_PRESS, press)?;
                 // Start the hold interval after sending the press, not while it is buffered.
+                // 押下イベントがまだバッファー内にある間ではなく、送信した後から押し続ける時間を数える。
                 conn.flush()?;
                 sleep(Duration::from_millis(KEY_DELAY_MS));
                 conn.send_event(false, window, EventMask::KEY_RELEASE, release)?;
@@ -3576,6 +3839,7 @@ pub fn send_type_text_xtest(text: &str) -> Result<()> {
     let mapping = conn.get_keyboard_mapping(8, 248)?.reply()?;
     let barrier = KeymapBarrier::prepare(&conn, None, &mapping, text.chars().map(keysym_for_char))?;
     // Shift keycode (modifier index 0) for shifted characters.
+    // Shift が必要な文字に使う Shift のキーコード。修飾キーのインデックスは 0。
     let modmap = conn.get_modifier_mapping()?.reply()?;
     let kpm = modmap.keycodes_per_modifier() as usize;
     let shift_kc = modmap
@@ -3648,6 +3912,8 @@ pub fn send_key_xtest(key: &str, modifiers: &[&str]) -> Result<()> {
 
     // Resolve modifier keycodes first. Keep any spare-keycode remap guards alive
     // until after the events are delivered (drop at end of fn).
+    // 先に修飾キーのキーコードを解決する。空きキーコードの再マッピングで
+    // 使ったガードは、イベントの配送後、関数の終了時まで保持する。
     let mut guards = Vec::new();
     let mut mod_keycodes = Vec::new();
     for m in modifiers {
@@ -3666,6 +3932,12 @@ pub fn send_key_xtest(key: &str, modifiers: &[&str]) -> Result<()> {
     // the slot-0/slot-1 lookup (`char_to_keycode_shift`); fall back to the
     // spare-keycode remap (which binds the keysym across all levels, so no shift)
     // only when the keysym is absent from the map.
+    // 主キーの解決では Shift の有無を考慮する。US 配列の「*」「+」「(」や、
+    // それらを名前で指定する asterisk、plus、parenleft など、Shift 側（スロット1）に
+    // ある keysym は Shift を押しながら入力する必要がある。キーコードだけを押すと、
+    // たとえば「*」ではなく「8」、「+」ではなく「=」と、スロット0の文字が出る。スロット0と1を
+    // 調べる `char_to_keycode_shift` を優先し、マップにその keysym がない場合だけ空きキーコードを
+    // 再割り当てする。再割り当てでは全レベルに同じ keysym を対応させるので Shift は不要。
     let keysym = key_name_to_keysym(key)?;
     let (keycode, needs_shift) = match char_to_keycode_shift(&mapping, keysym) {
         Some(found) => found,
@@ -3681,6 +3953,9 @@ pub fn send_key_xtest(key: &str, modifiers: &[&str]) -> Result<()> {
     // Hold Shift around the key when it lives at the shifted level and the caller
     // didn't already pass Shift as a modifier. Resolve the Shift keycode from the
     // server's modifier map so the mask actually engages.
+    // 対象のキーが Shift 側にあり、呼び出し元が修飾キーに Shift を指定し
+    // ていなければ、キーの前後で Shift を押して離す。実際にマスクが有効に
+    // なるよう、サーバーの修飾キーマップから Shift のキーコードを解決する。
     let shift_requested = modifiers.iter().any(|m| m.eq_ignore_ascii_case("shift"));
     let auto_shift_kc = if needs_shift && !shift_requested {
         let modmap = conn.get_modifier_mapping()?.reply()?;
@@ -3694,6 +3969,8 @@ pub fn send_key_xtest(key: &str, modifiers: &[&str]) -> Result<()> {
     };
 
     // Press modifiers (+ auto-Shift), tap the key, release in reverse order.
+    // 修飾キー（必要に応じて自動追加した Shift を含む）を押し、
+    // 対象のキーを押して離した後、修飾キーを逆順で離す。
     if let Some(barrier) = &barrier {
         barrier.check_focus()?;
     }
@@ -3806,6 +4083,9 @@ pub fn send_click_xtest_desktop_with_modifiers(
                 // Chromium needs the first pair to reach the server before the
                 // second pair. A zero-gap batch produces two click events but
                 // no DOM dblclick event under Xvfb/Openbox.
+                // Chromium では1組目の押下と解放がサーバーに届いた後で2組目を
+                // 送る必要がある。Xvfb/Openbox では間隔なしにまとめて送ると
+                // クリックは2回発生するが、DOM の dblclick イベントは発生しない。
                 conn.flush()?;
                 sleep(Duration::from_millis(DOUBLE_CLICK_DELAY_MS));
             }
@@ -3816,6 +4096,9 @@ pub fn send_click_xtest_desktop_with_modifiers(
     // Always attempt to release every modifier that was successfully queued,
     // including when a later pointer request fails. A failed gesture must not
     // leave the desktop with a logically stuck Ctrl/Shift/Alt/Super key.
+    // 後続のポインター要求が失敗しても、それまでにキューへ入れた修飾キーは
+    // すべて解放を試みる。ジェスチャーが失敗したために Ctrl、Shift、
+    // Alt、Super のどれかが論理的に押されたままになってはならない。
     let mut release_result: Result<()> = Ok(());
     if button_pressed {
         let _ = conn.xtest_fake_input(BUTTON_RELEASE_EVENT, button, 0, root, 0, 0, 0);
@@ -3842,6 +4125,8 @@ pub fn send_click_xtest_desktop_with_modifiers(
 }
 
 /// Move the real X11 pointer to a screen-absolute desktop coordinate.
+///
+/// 実際の X11 ポインターをデスクトップの画面絶対座標へ移動する。
 pub fn send_move_xtest_desktop(x: i32, y: i32) -> Result<()> {
     user_input::checkpoint()?;
     use x11rb::protocol::xtest::ConnectionExt as _;
@@ -3855,6 +4140,9 @@ pub fn send_move_xtest_desktop(x: i32, y: i32) -> Result<()> {
 
 /// Scroll the window under a screen-absolute point via real XTest wheel-button
 /// events. X11 buttons 4/5 are vertical up/down and 6/7 horizontal left/right.
+///
+/// XTest のホイール用ボタンイベントを使って、画面絶対座標の指定点の下に
+/// あるウィンドウをスクロールする。X11 のボタン4と5は上下、6と7は左右に対応する。
 pub fn send_scroll_xtest_desktop(x: i32, y: i32, direction: &str, amount: usize) -> Result<()> {
     user_input::checkpoint()?;
     use x11rb::protocol::xtest::ConnectionExt as _;
@@ -3993,6 +4281,8 @@ pub fn send_drag_xtest_desktop_with_modifiers(
 }
 
 /// Send a named key press to a window.
+///
+/// 指定した名前のキーの押下をウィンドウに送る。
 pub fn send_key(xid: u64, key: &str, modifiers: &[&str]) -> Result<()> {
     send_key_to_target(xid, None, key, modifiers)
 }
@@ -4112,6 +4402,10 @@ fn send_key_to_target(
 /// keysym sits in the shifted column of the keyboard map). Prefers the
 /// unshifted column when a keysym appears in both. Keysym for ASCII / Latin-1
 /// is just the codepoint.
+///
+/// `keysym` を出力するキーコードと、Shift を押す必要があるか（キーボードマップ
+/// の Shift 列にあるか）を求める。両方の列に同じ keysym があるなら Shift なし
+/// を優先する。ASCII と Latin-1 の keysym はコードポイントそのものである。
 fn char_to_keycode_shift(mapping: &GetKeyboardMappingReply, keysym: u32) -> Option<(u8, bool)> {
     let per = mapping.keysyms_per_keycode as usize;
     if per == 0 {
@@ -4135,8 +4429,15 @@ fn char_to_keycode_shift(mapping: &GetKeyboardMappingReply, keysym: u32) -> Opti
 /// unknown name. Exposed crate-wide so input-adjacent paths (e.g. the
 /// press_key terminal short-circuit gate) can test key identity against
 /// this canonical mapping instead of a local string comparison.
+///
+/// 「Return」「F5」「a」など人が指定するキー名を X11 の keysym に変換する。サーバーと
+/// はやり取りしない純粋な名前解決で、キーコードの検索から分けているため、キーマップに
+/// ない keysym を空きキーコードへ割り当てられる。共通の X keysym の語彙から解決し、
+/// 不明な名前はエラーにする。クレート全体に公開し、press_key のターミナル向け早期分岐などの
+/// 入力関連処理が、独自の文字列比較に頼らずこの共通のマッピングでキーを識別できるようにする。
 pub(crate) fn key_name_to_keysym(key: &str) -> Result<u32> {
     // Common X11 keysym names.
+    // 一般的な X11 の keysym 名。
     let keysym: u32 = match key.to_lowercase().as_str() {
         "return" | "enter" => 0xFF0D,
         "tab" => 0xFF09,
@@ -4175,6 +4476,9 @@ pub(crate) fn key_name_to_keysym(key: &str) -> Result<u32> {
         // already resolves the literal glyph ("+", "=", "*", "/"), but callers
         // that speak the X keysym-name vocabulary may pass the spelled-out name.
         // For the ASCII range the keysym value equals the codepoint.
+        // 記号の一般的な X keysym 名。後続の1文字を処理する分岐で「+」「=」「*」「/」などの
+        // 文字自体はすでに解決できるが、X keysym の名前を使う呼び出し側はつづりで
+        // 指定する場合もある。ASCII の範囲では keysym の値とコードポイントが一致する。
         "plus" => 0x2B,
         "minus" | "dash" => 0x2D,
         "equal" | "equals" => 0x3D,
@@ -4466,6 +4770,9 @@ mod key_name_alias_tests {
         // Page_Up / Page_Down: the underscore form is the literal X11 keysym
         // name and a common cross-platform prompt spelling; only the
         // no-underscore "pageup"/"pgup" aliases existed before.
+        // Page_Up と Page_Down で使うアンダースコア入りの形式は X11 の keysym
+        // 名そのもので、プラットフォーム共通のプロンプトでもよく使われる。
+        // 以前は「pageup」「pgup」のようなアンダースコアなしの別名しかなかった。
         assert_eq!(key_name_to_keysym("Page_Up").unwrap(), 0xFF55);
         assert_eq!(key_name_to_keysym("page_up").unwrap(), 0xFF55);
         assert_eq!(
@@ -4479,6 +4786,8 @@ mod key_name_alias_tests {
         );
         // "cmd": common cross-platform prompt name for the Super/Meta/Windows
         // key; must alias to the same keysym as "super"/"meta"/"win".
+        // 「cmd」は Super、Meta、Windows キーを表すプラットフォーム共通のプロンプトで
+        // よく使う名前で、「super」「meta」「win」と同じ keysym の別名にする必要がある。
         assert_eq!(key_name_to_keysym("cmd").unwrap(), 0xFFEB);
         assert_eq!(
             key_name_to_keysym("cmd").unwrap(),
@@ -4656,8 +4965,10 @@ exit 0"#,
 
     if let Some(mut stdin) = child.stdin.take() {
         // Ignore write errors: if wish already exited we observe it via wait().
+        // 書き込みエラーは無視する。wish が既に終了していれば wait() で分かる。
         let _ = stdin.write_all(tcl_script.as_bytes());
         // stdin drops here → EOF, so wish runs the script to completion.
+        // ここで stdin を解放すると EOF が届き、wish がスクリプトを最後まで実行する。
     }
 
     // Wall-clock backstop: poll for exit and hard-kill if wish overruns the
@@ -4730,6 +5041,7 @@ mod path_tests {
         });
         // The second guard cannot have been acquired yet — it is blocked on
         // the lock we are still holding.
+        // まだ1個目のロックを保持しているため、2個目のガードは取得できず待機しているはずである。
         std::thread::sleep(std::time::Duration::from_millis(50));
         assert!(
             !entered_second.load(Ordering::SeqCst),
@@ -4998,6 +5310,7 @@ mod path_tests {
             assert!((y - (2.0 * x + 1.0)).abs() < 1e-9);
         }
         // sin(x) parses and yields finite, bounded values.
+        // sin(x) を解析でき、有限で範囲内の値が得られる。
         let s = sample_function("100+50*sin(x)", 0.0, std::f64::consts::TAU, 40).unwrap();
         assert!(s.iter().all(|(_, y)| (49.9..=150.1).contains(y)));
     }
@@ -5006,11 +5319,14 @@ mod path_tests {
     fn invalid_expression_errors() {
         assert!(sample_function("x +", 0.0, 1.0, 4).is_err());
         assert!(sample_function("3*z", 0.0, 1.0, 4).is_err()); // unknown var
+                                                               // 未知の変数。
     }
 
     #[test]
     fn non_finite_points_are_dropped() {
         // ln(x) is -inf/NaN for x<=0; the finite tail must still sample.
+        // x が0以下のとき ln(x) は負の無限大または NaN になる。末尾の
+        // 有限値の部分からは、引き続きサンプリングできなければならない。
         let pts = sample_function("ln(x)", -2.0, 5.0, 50).unwrap();
         assert!(pts.iter().all(|(_, y)| y.is_finite()));
         assert!(pts.len() >= 2);
@@ -5019,6 +5335,7 @@ mod path_tests {
     #[test]
     fn cumulative_lengths_and_total() {
         // 3-4-5 triangle then a zero-length repeat.
+        // 辺の長さが3、4、5の直角三角形と、続いて同じ点を繰り返す長さ0の区間。
         let path = [(0, 0), (3, 4), (3, 4)];
         let (cum, total) = path_cumulative(&path);
         assert_eq!(cum.len(), 3);
@@ -5040,12 +5357,15 @@ mod path_tests {
     #[test]
     fn multi_segment_follows_arc_length() {
         // L-shape: (0,0)->(10,0)->(10,10), total length 20.
+        // L 字型に (0,0) から (10,0)、(10,10) と進む。全長は20。
         let path = [(0, 0), (10, 0), (10, 10)];
         let (cum, total) = path_cumulative(&path);
         assert!((total - 20.0).abs() < 1e-9);
         // Halfway by arc length lands exactly on the corner.
+        // 弧長で半分の位置は、ちょうど曲がり角に当たる。
         assert_eq!(point_on_path(&path, &cum, total, 0.5), (10, 0));
         // 3/4 of the way is 5px down the second segment.
+        // 弧長の4分の3の位置は、2番目の区間を5ピクセル進んだ点。
         assert_eq!(point_on_path(&path, &cum, total, 0.75), (10, 5));
     }
 
@@ -5054,6 +5374,7 @@ mod path_tests {
         let path = [(2, 2), (8, 2), (8, 8)];
         let (cum, total) = path_cumulative(&path);
         // t past the ends clamps to the terminal points (no overshoot).
+        // t が両端を越えた場合は始点または終点に丸め、経路をはみ出さない。
         assert_eq!(point_on_path(&path, &cum, total, -0.5), (2, 2));
         assert_eq!(point_on_path(&path, &cum, total, 2.0), (8, 8));
     }

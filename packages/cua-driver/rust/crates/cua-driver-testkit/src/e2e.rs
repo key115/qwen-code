@@ -1,4 +1,6 @@
 //! Typed contracts and result reporting for desktop E2E cells.
+//!
+//! デスクトップ E2E の各テスト条件に対する型付きの契約と結果報告。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
@@ -1005,6 +1007,9 @@ pub fn write_result_from_env(result: &CaseResult) -> io::Result<()> {
 
 /// Execute one declared E2E cell, persist its typed result even when the body
 /// panics, and preserve Cargo's failing-test signal.
+///
+/// 宣言済みの E2E ケースを 1 件実行する。本体がパニックになっても
+/// 型付きの結果を保存し、テストの失敗は Cargo にそのまま伝える。
 pub fn execute_case(case: CaseSpec, test: impl FnOnce(&mut Evidence) -> Observation) -> CaseResult {
     write_declaration_from_env(&case).expect("write E2E case declaration");
     let started = Instant::now();

@@ -76,6 +76,8 @@ public class ManagedToolResultProjector {
         } catch (RuntimeException error) {
             // Sibling collectors' shape: a held tenant guard refuses the claim (503) and the
             // claim lapses back to due, so the next tick retries instead of an ERROR per pass.
+            // 他のコレクターと同じく、テナントガードが保持されていれば取得を 503 で拒否し、期限が切れると
+            // 再び実行予定に戻す。毎回 ERROR にすることなく、次の巡回で再試行する。
             LOG.warn("Managed tool result projection will retry: {}", error.getClass().getSimpleName());
         }
     }

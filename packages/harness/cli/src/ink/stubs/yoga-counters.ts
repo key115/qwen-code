@@ -11,6 +11,8 @@
 // Yoga counter tracking stub
 // The engine's custom yoga fork tracks layout stats internally.
 // With npm yoga-layout, we provide no-op counters.
+// Yoga の計測カウンターの代替実装。
+// エンジンの独自フォークは内部でレイアウト統計を記録するが、npm の yoga-layout では何もしないカウンターを用意する。
 
 let _visited = 0;
 let _measured = 0;
@@ -33,4 +35,5 @@ export function getYogaCounters(): {
 
 export function recordYogaMs(_ms: number): void {
   // No-op: npm yoga-layout doesn't expose per-layout timing
+  // npm の yoga-layout はレイアウトごとの計測時間を公開しないので何もしない。
 }

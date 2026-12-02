@@ -17,6 +17,10 @@
  * core helpers this module calls — never by the caller — because this is the one
  * peer-facing surface with no approval gate in front of it.
  */
+// 他セッションから届いたメッセージをフィードに表示する行。
+// ピアのメッセージは isMeta プロンプトとして届き、通常のユーザーメッセージの経路では描画されないため、この行がないとユーザーが見ていない質問にモデルが答えることになる。
+// 設計文書は原文のパスを参照。
+// 表示内容はすべて送信元が作成したもので、事前に承認画面を通らない唯一のピア向け表示なので、このモジュール自身がコアの補助関数を使って無害化と長さの制限を行う。
 
 import type { FC } from 'react';
 import { Box, Text } from 'ink';
@@ -32,22 +36,27 @@ import { theme } from '../../semantic-colors.js';
 import { figures } from '../../utils/figures.js';
 
 /** The parts of a peer origin this row reads, from a command or a message. */
+// コマンドまたはメッセージの送信元情報のうち、この行が読み取る部分。
 export interface PeerOriginLike {
   from?: string;
   name?: string;
   body?: string;
   attachmentCount?: number;
   /** Registry membership of `from` on arrival; absent on older transcripts. */
+  // 到着時に from がレジストリーに登録されていたかを示す。
+  // 古い会話記録には含まれない。
   knownPeer?: boolean;
 }
 
 export interface PeerMessageProps {
   /** Sanitized and bounded by {@link boundPeerBodyForFeed}. */
+  // boundPeerBodyForFeed で無害化し、長さを制限した内容。
   body: string;
   attribution: PeerAttribution;
   attachmentCount?: number;
   omittedLines?: number;
   /** The sender's address named no registered session when it arrived. */
+  // 到着時、送信元アドレスに対応する登録済みセッションがなかった。
   unregistered?: boolean;
 }
 
@@ -62,6 +71,8 @@ function Attribution({
       {attribution.handleSuffix ? (
         // A correction, not the subject: the handle only appears when it
         // disagrees with — or is missing from — what the sender called itself.
+        // ハンドルは名乗りを補正するための補足。
+        // 送信者が名乗った名前と食い違う場合や、その名前にハンドルが含まれない場合だけ表示する。
         <Text dimColor> {attribution.handleSuffix}</Text>
       ) : null}
     </>
@@ -85,6 +96,9 @@ export const PeerMessage: FC<PeerMessageProps> = ({
   // could not identify, and prefixing that reads `@ @peer`. The test is on the
   // name rather than a comparison against the constant, which core owns — so a
   // later `@`-leading label is covered without this layer knowing its value.
+  // 印は一つだけにする。
+  // formatPeerAttribution は送信者を識別できないと @peer を返すので、さらに @ を付けると二重になる。
+  // コアが持つ定数との等価比較ではなく名前の先頭を調べることで、将来別の @ 始まりのラベルが増えても、この層に値を持たずに対応できる。
   const sigil = attribution.name.startsWith('@') ? '' : '@ ';
 
   // No fold state is read, deliberately. A `custom_content` item stores an
@@ -93,6 +107,9 @@ export const PeerMessage: FC<PeerMessageProps> = ({
   // is what makes the stored element safe to replay, and it is why the row can
   // no longer claim to be expandable — see the overflow registration this
   // replaced.
+  // 意図的に折りたたみ状態を参照しない。
+  // custom_content は構築済みの要素を保存するため、ここで条件分岐すると、メッセージ到着時の状態が固定されてしまう。
+  // 常に描くことで保存後に再表示できるようにし、以前のあふれた内容の登録方式と異なり、展開できる行とは表示しない。
   return (
     <Box flexDirection="column">
       <Text color={theme.ui.focus}>
@@ -129,6 +146,10 @@ export const PeerMessage: FC<PeerMessageProps> = ({
  * has to unwrap first because the stored text carries the header and safety
  * notice that `wrapPeerMessage` adds for the model.
  */
+// ピアが実際に書いた本文を取得する。
+// origin.body は通信処理が添付ファイル参照を先頭に付ける前の内容で、実行中のコマンドでは常に、また現行版が保存したメッセージでも存在するため、あればプロンプトより優先する。
+// 古い版の記録では解析に戻す。
+// 保存テキストには wrapPeerMessage がモデル向けに加えたヘッダーと注意書きが含まれるので、先に外側を取り除く。
 function bodyOf(text: string, origin?: PeerOriginLike): string | undefined {
   if (typeof origin?.body === 'string') return origin.body;
   const envelope = parseCrossSessionEnvelope(unwrapPeerMessageText(text).trim());
@@ -143,6 +164,9 @@ function bodyOf(text: string, origin?: PeerOriginLike): string | undefined {
  * ran, and nothing on screen said so. Every fallback above exists to keep that
  * unreachable, and the return type is what enforces it.
  */
+// 受信したピアメッセージ 1 件の表示行を組み立て、必ず項目を返す。
+// 従来、メッセージはモデルに届くのに表示側が null を返せたことが、処理されても画面に何も現れない原因だった。
+// どの代替経路もこの状態を避けるためにあり、戻り値の型で保証する。
 export function buildPeerMessageHistoryItem(source: {
   text: string;
   origin?: PeerOriginLike;
@@ -153,6 +177,8 @@ export function buildPeerMessageHistoryItem(source: {
   // treating that as "nothing to show" walked the fallback chain all the way
   // down to the envelope markup — putting the frame the model reads on screen
   // in place of the message that had none.
+  // 空の本文も正当な値なので、論理和ではなく null 合体演算子を使う。
+  // 空を「表示するものがない」とみなすと代替経路の末尾まで進み、本文の代わりにモデル用の外枠のマークアップが画面に出てしまう。
   const raw =
     bodyOf(source.text, origin) ?? source.displaySummary ?? source.text;
   const { body, omittedLines } = boundPeerBodyForFeed(raw);

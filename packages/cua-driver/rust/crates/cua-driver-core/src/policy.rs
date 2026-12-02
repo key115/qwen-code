@@ -1,4 +1,6 @@
 //! Optional permission-policy enforcement for MCP tool calls.
+//!
+//! MCP ツールの呼び出しに、設定された場合だけ権限ポリシーを適用する。
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -36,6 +38,12 @@ impl PolicyEngine {
     /// Callers represent an *unset* policy as `None` before invoking this
     /// function. Once a path is supplied, a missing path is a configuration
     /// error rather than an implicit request to disable enforcement.
+    ///
+    /// 明示的に設定したポリシーファイルまたは Rego のポリシーディレクトリを読み込む。
+    ///
+    /// 呼び出し元は*未設定*のポリシーを `None` としてこの関数に渡す。
+    /// パスが指定されていれば、対象が存在しないのは設定エラーで
+    /// あり、ポリシー適用を暗黙に無効化する指示とは扱わない。
     pub fn load(path: &Path) -> Result<Option<Self>> {
         if !path.exists() {
             bail!(
@@ -114,6 +122,14 @@ impl PolicyEngine {
     /// rule-constrained).  For Rego, the policy is evaluated with empty
     /// arguments as an approximation; Rego rules can implement their own
     /// "no-args" sentinel if finer control is needed.
+    ///
+    /// ツールを `tools/list` に掲載すべき場合は `true` を返す。
+    ///
+    /// YAML ポリシーでは、ツールが明示的な拒否対象でなく、
+    /// 無条件か規則付きの許可経路が一つ以上あれば一覧に
+    /// 掲載できる。Rego は空の引数で評価して
+    /// 近似する。より細かく区別したい場合は、
+    /// Rego 規則側で引数なしを表す専用値を導入できる。
     pub fn is_potentially_listable(&self, tool: &str) -> bool {
         let tool = canonical_tool_name(tool);
         match self {
@@ -223,6 +239,10 @@ fn load_configured_layer(env_name: &str) -> Result<Option<ConfiguredPolicyLayer>
 /// Return the process-wide policy configured through [`POLICY_FILE_ENV`].
 /// The file is loaded once so stdio and HTTP requests use the same immutable
 /// policy snapshot for the lifetime of the driver process.
+///
+/// [`POLICY_FILE_ENV`] で設定するプロセス共通のポリシーを返す。
+/// ファイルは一度だけ読み込み、標準入出力と HTTP の要求が
+/// プロセスの存続中に同じ変更不能なポリシースナップショットを使う。
 pub fn configured_policy() -> Result<Option<&'static PolicyEngine>, String> {
     match CONFIGURED_POLICY.get_or_init(|| load_configured_layer(POLICY_FILE_ENV)) {
         Ok(policy) => Ok(policy.as_ref().map(|layer| &layer.engine)),
@@ -232,6 +252,9 @@ pub fn configured_policy() -> Result<Option<&'static PolicyEngine>, String> {
 
 /// Return the immutable administrator-owned ceiling. A user policy is always
 /// intersected with this layer and can never widen it.
+///
+/// 管理者が所有する変更不能な上限を返す。利用者のポリシーは常に
+/// この層との共通部分に制限され、許可範囲を広げることはできない。
 pub fn configured_managed_policy() -> Result<Option<&'static PolicyEngine>, String> {
     match CONFIGURED_MANAGED_POLICY.get_or_init(|| load_configured_layer(MANAGED_POLICY_FILE_ENV)) {
         Ok(policy) => Ok(policy.as_ref().map(|layer| &layer.engine)),
@@ -297,6 +320,12 @@ fn authorize_policy_layers<'a>(
 /// Every daemon dispatch path must call this function immediately before
 /// registry lookup/invocation. A proxy may also call it as an early denial,
 /// but the daemon remains authoritative.
+///
+/// 一つのツール呼び出しについて、プロセス全体で共通の機能ポリシー判定を行う。
+///
+/// デーモンのどのディスパッチ経路でも、レジストリの検索・呼び出し
+/// の直前にこの関数を呼ぶ必要がある。プロキシが早期の拒否に
+/// 使うこともできるが、最終的な権限判断はデーモンが行う。
 pub fn authorize_tool_call(tool: &str, args: &Value) -> Result<(), AuthorizationError> {
     let managed = configured_managed_policy()
         .map_err(|message| AuthorizationError::Loading(format!("managed policy: {message}")))?;
@@ -323,6 +352,18 @@ pub fn authorize_tool_call(tool: &str, args: &Value) -> Result<(), Authorization
 /// On a policy loading error, this returns `true` (fail-open for listing).
 /// The error will surface at invocation time through [`authorize_tool_call`],
 /// and [`validate_configured_policy`] is expected to have caught it at startup.
+///
+/// ツールを `tools/list` で公開すべき場合は `true` を返す。
+///
+/// [`authorize_tool_call`] と異なり、完全な引数の組は不要。
+/// 無条件に拒否されず、許可に至り得る経路があるかだけを
+/// 調べる。`allow.rules` で条件付きで許可するツールも、
+/// 呼び出し元が条件内の操作を試せるよう一覧に残す。
+/// ポリシーが未設定ならすべてのツールを掲載できる。
+///
+/// ポリシーの読み込みに失敗しても、一覧の表示については `true` を返して
+/// 許可する。エラー自体は呼び出し時に [`authorize_tool_call`] で表面化し、
+/// 通常は起動時の [`validate_configured_policy`] ですでに検出される。
 pub fn is_tool_listable(tool: &str) -> bool {
     let managed = match configured_managed_policy() {
         Ok(policy) => policy,
@@ -343,6 +384,10 @@ pub fn is_tool_listable(tool: &str) -> bool {
 /// Eagerly validate the immutable process policy before any action endpoint is
 /// exposed. This prevents a configured typo from producing a listening daemon
 /// that only discovers the error after clients begin issuing calls.
+///
+/// アクションのエンドポイントを公開する前に、変更不能なプロセスポリシーを
+/// 検証する。設定のタイプミスを見落としたデーモンが待ち受けを
+/// 始め、クライアントが呼び出してから初めて失敗することを防ぐ。
 pub fn validate_configured_policy() -> Result<(), AuthorizationError> {
     configured_managed_policy()
         .map_err(|message| AuthorizationError::Loading(format!("managed policy: {message}")))?;
@@ -423,6 +468,13 @@ impl YamlPolicy {
     /// a tool in `tools/list`: the tool may be conditionally allowed, so we
     /// must not hide it just because a call with empty arguments would be
     /// denied by unsatisfied constraints.
+    ///
+    /// ツールが明示的な拒否対象でなく、許可経路が
+    /// 一つ以上あれば `true` を返す。許可経路は `allow.tools` の
+    /// 無条件の項目か `allow.rules` の項目である。
+    /// `tools/list` で公開できるかはこの条件で決める。
+    /// 条件付きで許可されたツールであれば、空の引数が制約を
+    /// 満たさず拒否されるという理由だけで一覧から隠してはならない。
     fn is_potentially_listable(&self, tool: &str) -> bool {
         if self.denied_tools.iter().any(|denied| denied == tool) {
             return false;

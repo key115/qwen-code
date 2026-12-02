@@ -227,6 +227,7 @@ describe('writeHeadlessTextResult', () => {
 });
 
 // Structured authentication errors must keep their identity after their public message is simplified.
+// 公開メッセージを簡略化しても、構造化された認証エラーの識別情報は維持する。
 describe('buildSyntheticErrorResultMessage', () => {
   it('preserves job_token_invalid with a general sign-in message', () => {
     const error = Object.assign(

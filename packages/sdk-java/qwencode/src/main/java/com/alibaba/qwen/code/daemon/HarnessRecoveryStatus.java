@@ -4,7 +4,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.Map;
 import java.util.Set;
 
-/** Affirmative recovery evidence for one original Hosted input. */
+/** Affirmative recovery evidence for one original Hosted input. （Hosted の元の入力 1 件について、復旧状態を裏付ける明示的な証跡。） */
 public final class HarnessRecoveryStatus {
     private static final Set<String> STATES = Set.of("recovering", "awaiting_evidence",
             "cleanup_pending", "ready", "operator_required");

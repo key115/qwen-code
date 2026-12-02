@@ -187,6 +187,12 @@ describe('WorkflowDispatchScheduler', () => {
     // keeps status 'paused' on an aborted scheduler (abortPending emits
     // no state transition). Without the signal guard, resume() would
     // flip the dead, draining run's registry entry back to 'running'.
+    //
+    // 日本語
+    // R11-13 の検証です。ユーザーが一時停止した実行の親ターンをその後キャンセルすると、
+    // abortPending は状態遷移を通知しないため、中止済みのスケジューラーに状態 'paused' が残ります。
+    // このときシグナルを確認しなければ、resume() が終了処理中の実行の
+    // レジストリ項目を 'running' に戻してしまいます。
     const controller = new AbortController();
     const scheduler = new WorkflowDispatchScheduler(1, controller.signal);
     expect(scheduler.pause()).toBe(true);
@@ -201,6 +207,10 @@ describe('WorkflowDispatchScheduler', () => {
   it('refuses pause() after the abort signal fired on a running scheduler', async () => {
     // Symmetric guard: an aborted running run must not transition into
     // pausing/paused.
+    //
+    // 日本語
+    // 逆向きの遷移も防ぎます。中止した実行が 'running' のままでも、
+    // 一時停止中や停止済みの状態へ遷移させてはいけません。
     const controller = new AbortController();
     const scheduler = new WorkflowDispatchScheduler(1, controller.signal);
     expect(scheduler.snapshot().state).toBe('running');

@@ -1,6 +1,7 @@
 package com.alibaba.acp.sdk.protocol.domain.permission;
 
 // Inner class for RequestPermissionOutcome
+// 権限の確認結果と、選ばれた選択肢の ID。
 public class RequestPermissionOutcome {
     private PermissionOutcomeKind outcome;
     private String optionId;
@@ -14,6 +15,7 @@ public class RequestPermissionOutcome {
     }
 
     // Getters and setters
+    // ゲッターとセッター
     public PermissionOutcomeKind getOutcome() {
         return outcome;
     }

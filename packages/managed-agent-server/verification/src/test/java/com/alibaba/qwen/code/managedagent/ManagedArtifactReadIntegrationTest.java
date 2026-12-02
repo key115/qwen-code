@@ -177,6 +177,7 @@ class ManagedArtifactReadIntegrationTest {
                     }
                 };
         // A zero revalidation window re-verifies access on every chunk.
+        // 再検証期間が 0 の場合はチャンクごとにアクセス権を確認する。
         fixture.properties().getArtifacts()
                 .setReadRevalidationInterval(java.time.Duration.ZERO);
         var mvc =
@@ -235,6 +236,7 @@ class ManagedArtifactReadIntegrationTest {
                 .andExpect(status().isPartialContent())
                 .andExpect(content().string("abc"));
         // Admission plus the first guard; the window covered the rest.
+        // 確認は受付時と最初のガードで行う。その後は再検証期間内である。
         assertThat(calls.get()).isEqualTo(2);
     }
 
@@ -261,6 +263,7 @@ class ManagedArtifactReadIntegrationTest {
             }
         });
         // A zero revalidation window re-verifies access on every chunk.
+        // 再検証期間が 0 の場合はチャンクごとにアクセス権を確認する。
         fixture.properties().getArtifacts()
                 .setReadRevalidationInterval(java.time.Duration.ZERO);
         var service =
@@ -285,6 +288,7 @@ class ManagedArtifactReadIntegrationTest {
                 .isInstanceOf(java.io.IOException.class)
                 .hasMessage("Artifact stream interrupted");
         // The flipping stub really fired its state change.
+        // 状態を切り替えるスタブが実際に変更を発火したことを確認する。
         if (deleteSession) {
             assertThat(fixture.jdbc().queryForObject(
                     "SELECT status FROM ma_session"
@@ -311,6 +315,8 @@ class ManagedArtifactReadIntegrationTest {
         // A 60s window: the DELETING lifecycle gate is evaluated by the
         // throttled access check, so a stage-1 deletion lands only when the
         // window lapses - here, after the stream has completed.
+        // 期間が 60 秒の場合、DELETING のライフサイクル判定は頻度を制限したアクセス検査で行われる。
+        // 第 1 段階の削除を検出するのは期間満了時で、このケースではストリームの完了後になる。
         fixture.properties().getArtifacts()
                 .setReadRevalidationInterval(java.time.Duration.ofSeconds(60));
         var service =
@@ -334,6 +340,8 @@ class ManagedArtifactReadIntegrationTest {
         assertThat(failure).isNull();
         // The deferral is real: the stage-1 transition really happened
         // mid-stream, and the window is what let the stream complete.
+        // 延期が起きたことを確認する。第 1 段階への遷移は実際にストリームの途中で起きており、再検証期間
+        // があるためストリームが完了した。
         assertThat(fixture.jdbc().queryForObject(
                 "SELECT status FROM ma_session"
                         + " WHERE session_id = 'session-1'",
@@ -351,6 +359,8 @@ class ManagedArtifactReadIntegrationTest {
         var calls = new AtomicInteger();
         // Revoked once the window has armed; a third call would fail, and
         // the window must not make it.
+        // 再検証期間の開始後に権限を取り消す。3 回目に呼べば失敗するが、期間中はその呼び出しを行っては
+        // ならない。
         var policy = readingPolicy(fixture, () -> calls.incrementAndGet() <= 2);
         var reader = oneBytePerReadReader(fixture, 0);
         var response = new org.springframework.mock.web.MockHttpServletResponse();
@@ -372,10 +382,13 @@ class ManagedArtifactReadIntegrationTest {
         // The whole content arrives although any access check after the
         // first chunk's revalidation would be denied: the window defers it,
         // so the stream is not re-verified per chunk.
+        // 最初のチャンクの再検証後にアクセスを確認すれば拒否される状態でも、コンテンツ全体が届く。
+        // 期間中は検査を延期し、チャンクごとの再確認をしないためである。
         assertThat(response.getContentAsByteArray())
                 .isEqualTo("abc".getBytes(StandardCharsets.UTF_8));
         // Admission plus the first chunk's revalidation; the window covers
         // the remaining chunk reads.
+        // 受付と最初のチャンクでの再検証の後、残りのチャンクの読み取りは再検証期間内に収まる。
         assertThat(calls.get()).isEqualTo(2);
     }
 
@@ -418,6 +431,8 @@ class ManagedArtifactReadIntegrationTest {
         // Both in-window chunks ship; the stream never completes because
         // the recheck at the window's end denies. Per-chunk
         // re-verification (no window) would ship only the first.
+        // 期間内の 2 チャンクが届くが、期間終了時の再検証で拒否されるためストリームは完了しない。
+        // 期間を設けずチャンクごとに確認する場合、送られるのは最初のチャンクだけである。
         byte[] delivered = response.getContentAsByteArray();
         assertThat(delivered).isEqualTo(new byte[] {'a', 'b'});
         assertThat(response.isCommitted()).isTrue();

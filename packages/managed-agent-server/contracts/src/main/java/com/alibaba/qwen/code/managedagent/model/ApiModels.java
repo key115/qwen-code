@@ -703,6 +703,10 @@ public final class ApiModels {
      * H6b: the definition fields a create or revise request carries. The
      * gate is a JsonNode so an explicit null — which clears a committed
      * gate — stays distinct from an absent field, which keeps it.
+     *
+     * 日本語
+     * H6b。作成または改訂の要求に含める定義フィールド。gate を JsonNode にして、
+     * 確定済みゲートを解除する明示的な null と、維持するためのフィールド省略を区別する。
      */
     @JsonInclude(JsonInclude.Include.NON_NULL)
     public record AutomationDefinitionRequest(
@@ -721,7 +725,7 @@ public final class ApiModels {
         }
     }
 
-    /** The recent outcomes of a definition's gate probe. */
+    /** The recent outcomes of a definition's gate probe. （定義に設定したゲートの直近のプローブ結果。） */
     @JsonInclude(JsonInclude.Include.NON_NULL)
     public record PublicAutomationGateStatus(
             @JsonProperty("last_outcome") String lastOutcome,
@@ -731,7 +735,7 @@ public final class ApiModels {
             @JsonProperty("last_error") String lastError) {
     }
 
-    /** H6b: one automation definition at its current revision. */
+    /** H6b: one automation definition at its current revision. （H6b。現在のリビジョンにおける自動化定義 1 件。） */
     @JsonInclude(JsonInclude.Include.NON_NULL)
     public record PublicAutomation(String id, String object,
             @JsonProperty("session_id") String sessionId,
@@ -746,7 +750,7 @@ public final class ApiModels {
             @JsonProperty("gate_status") PublicAutomationGateStatus gateStatus) {
     }
 
-    /** H5c: one route binding of a channel connection (PublicChannelRoute). */
+    /** H5c: one route binding of a channel connection (PublicChannelRoute). （H5c。チャネル接続のルートの紐付け 1 件（PublicChannelRoute）。） */
     @JsonInclude(JsonInclude.Include.NON_NULL)
     public record PublicChannelRoute(
             @JsonProperty("platform_event_id") String platformEventId,
@@ -763,7 +767,7 @@ public final class ApiModels {
             @JsonProperty("created_at") long createdAt) {
     }
 
-    /** H5c: one channel connection with its newest route bindings. */
+    /** H5c: one channel connection with its newest route bindings. （H5c。チャネル接続 1 件とその最新のルートの紐付け。） */
     @JsonInclude(JsonInclude.Include.NON_NULL)
     public record PublicChannel(String id, String object, String platform,
             @JsonProperty("account_generation") long accountGeneration,
@@ -771,7 +775,7 @@ public final class ApiModels {
             @JsonProperty("created_at") long createdAt) {
     }
 
-    /** H5c: one outbound delivery of a channel. */
+    /** H5c: one outbound delivery of a channel. （H5c。チャネルの外向き配送 1 件。） */
     @JsonInclude(JsonInclude.Include.NON_NULL)
     public record PublicChannelDelivery(String id, String object,
             @JsonProperty("channel_id") String channelId,
@@ -783,7 +787,7 @@ public final class ApiModels {
             @JsonProperty("updated_at") long updatedAt) {
     }
 
-    /** H5: one segment of a channel delivery with its write-once receipt. */
+    /** H5: one segment of a channel delivery with its write-once receipt. （H5。チャネル配送のセグメント 1 件と、一度だけ書き込める受領記録。） */
     @JsonInclude(JsonInclude.Include.NON_NULL)
     public record PublicChannelDeliverySegment(
             @JsonProperty("segment_id") String segmentId,
@@ -791,7 +795,7 @@ public final class ApiModels {
             @JsonProperty("provider_receipt") String providerReceipt) {
     }
 
-    /** H6b: one occurrence decision of an automation, with its run's state. */
+    /** H6b: one occurrence decision of an automation, with its run's state. （H6b。自動化の実行予定 1 回分についての判断と、その run の状態。） */
     @JsonInclude(JsonInclude.Include.NON_NULL)
     public record PublicAutomationRun(String id, String object,
             @JsonProperty("automation_id") String automationId,
@@ -1029,6 +1033,11 @@ public final class ApiModels {
      * missing key is {@code 400 invalid_request}; a blank or overlong one
      * reaches the service, whose check answers the contract's {@code 400
      * invalid_idempotency_key}.
+     *
+     * 日本語
+     * H4f。{@code requestId} は追跡専用で、ダイジェストには含めない。キーが未指定なら
+     * {@code 400 invalid_request}。空白だけのキーや長すぎるキーはサービスで検査し、
+     * 契約どおり {@code 400 invalid_idempotency_key} を返す。
      */
     public record WebShellTaskCancelRequest(@Size(max = 128) String requestId,
             @NotBlank String sessionId, @NotBlank @Size(max = 128) String taskId,
@@ -1093,6 +1102,10 @@ public final class ApiModels {
      * An AgentDefinition revision's content (D8a). The server stores and
      * digests it; a Session pinned to a revision executes its
      * permission_policy, tools, model and instructions (D8b/D8c).
+     *
+     * 日本語
+     * AgentDefinition の各リビジョンの内容（D8a）。サーバーが保存してダイジェストを計算し、リビジョンを
+     * 固定した Session がその permission_policy、ツール、モデル、指示に従って実行する（D8b/D8c）。
      */
     public record AgentDefinitionRequest(
             @NotNull Map<String, Object> model,

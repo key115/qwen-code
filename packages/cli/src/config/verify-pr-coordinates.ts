@@ -14,6 +14,9 @@ export interface VerifyPrCoordinates {
  * `applyVerifyPrCoordinateEnv` is the only writer: the skill resolves
  * `--assets-repo`/`--assets-branch`, then these variables, then its own
  * defaults.
+ *
+ * 日本語
+ * `verify-pr` スキルが公開先の情報として読む変数。`applyVerifyPrCoordinateEnv` だけが書き込み、スキルは `--assets-repo` および `--assets-branch`、これらの変数、自身の既定値の順に参照する。
  */
 export const VERIFY_PR_COORDINATE_ENV = {
   assetsRepo: 'QWEN_VERIFY_ASSETS_REPO',
@@ -26,6 +29,9 @@ export const VERIFY_PR_COORDINATE_ENV = {
  * or a deletion; a value we wrote is replaced when the setting changes and
  * dropped when it disappears. Without this the bridge was add-only, and a
  * long-lived process kept publishing to a host the operator had since changed.
+ *
+ * 日本語
+ * この関数が各環境オブジェクトに書いた変数名の集合。運用者がエクスポートした値は含まれないため、設定を変更または削除しても残る。この関数が書いた値は設定が変われば置き換え、消えれば除去する。以前は追加だけだったため、運用者の設定変更後も、長時間動くプロセスは古いホストに公開し続けた。
  */
 const writtenByBridge = new WeakMap<NodeJS.ProcessEnv, Set<string>>();
 
@@ -38,6 +44,10 @@ const writtenByBridge = new WeakMap<NodeJS.ProcessEnv, Set<string>>();
  * Callers pass operator-scope settings only. These values decide where a
  * maintainer's verification evidence is published, which is not a decision a
  * cloned repository's settings file may make.
+ *
+ * 日本語
+ * settings.json から供給できる公開先の変数を設定する。エクスポート済みの変数は後続の呼び出しでも優先する。この関数が以前書いた値は、次回の呼び出しで更新または削除する。環境ローダーが空のエクスポートに適用する扱いと同じく、空値は未設定とみなす。
+ * 呼び出し元が渡せるのは運用者スコープの設定だけ。これらの値はメンテナーの検証結果の公開先を決めるもので、クローンしたリポジトリの設定ファイルからは決定させない。
  */
 export function applyVerifyPrCoordinateEnv(
   coordinates: VerifyPrCoordinates | undefined,

@@ -29,6 +29,10 @@ import com.alibaba.acp.sdk.utils.Timeout;
  * This class manages a subprocess that communicates with an ACP-compatible agent,
  * handling message exchange, process lifecycle, and error handling.
  *
+ *
+ * 日本語
+ * サブプロセスを介して ACP エージェントと通信する Transport の実装。
+ * ACP 対応エージェントのサブプロセスを管理し、メッセージの送受信、プロセスの起動と終了、エラーの処理を担う。
  * @author SkyFire
  * @version 0.0.1
  */
@@ -53,7 +57,12 @@ public class ProcessTransport implements Transport {
     /**
      * Constructs a new ProcessTransport with the specified options.
      *
+     *
+     * 日本語
+     * 指定のオプションで ProcessTransport を作成する。
      * @param transportOptions The transport options to configure the process transport
+     *
+     * プロセスとの通信に使う設定
      */
     public ProcessTransport(ProcessTransportOptions transportOptions) {
         Validate.notNull(transportOptions, "transportOptions can not be null");

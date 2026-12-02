@@ -91,8 +91,10 @@ export interface ThreadSessionDeclarations {
   readonly mcpServers?: unknown;
   readonly mcpToolOverrides?: unknown;
   /** Runtime config overrides for injected SDK servers, keyed by server name. */
+  // 注入した SDK サーバー用の実行時設定の上書き。キーはサーバー名。
   readonly mcpServerConfigOverrides?: unknown;
   /** Per-query `_meta` merged into this session's MCP requests. */
+  // このセッションの MCP 要求に統合する、クエリごとの `_meta`。
   readonly mcpRequestMeta?: unknown;
   readonly agents?: unknown;
   readonly [key: string]: unknown;
@@ -243,6 +245,7 @@ export interface ThreadTaskResult {
 export type ThreadMcpResult = McpControlResult;
 
 /** One session's outcome of a daemon-wide MCP reload (`reloadMcpForAllSessions`). */
+// デーモン全体の MCP 再読み込み（`reloadMcpForAllSessions`）に対する１セッションの結果。
 export type ThreadMcpReloadOutcome =
   | {
       readonly sessionId: string;

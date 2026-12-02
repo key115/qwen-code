@@ -14,7 +14,7 @@ import org.springframework.jdbc.datasource.DriverManagerDataSource;
 
 import java.util.List;
 
-/** Private offline entry point; the native host observation is the stop authority. */
+/** Private offline entry point; the native host observation is the stop authority. （非公開のオフライン用の入口。停止の判断はホストから得られるネイティブな観測結果に従う。） */
 public final class WorkspaceMaintenanceRecoveryMain {
     private WorkspaceMaintenanceRecoveryMain() {
     }

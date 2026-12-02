@@ -12,6 +12,7 @@ import { DaemonMcpService } from './daemonMcpService.js';
 import type { McpPoolDiff } from './poolSync.js';
 
 // The service's own job is orchestration; the parts it composes are faked.
+// このサービスが担当するのは各処理の調整なので、組み合わせる構成要素はテスト用の代替実装を使う。
 const order = vi.hoisted(() => [] as string[]);
 const fakes = vi.hoisted(() => ({
   diff: undefined as unknown as McpPoolDiff,

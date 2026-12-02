@@ -22,6 +22,7 @@ public class WriteTextFileRequest extends Request<WriteTextFileRequestParams> {
         private String content;
 
         // Getters and setters
+        // ゲッターとセッター
         public String getSessionId() {
             return sessionId;
         }

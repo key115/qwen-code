@@ -223,6 +223,7 @@ describe('BuiltinCommandLoader', () => {
     expect(renameCmd).toBeDefined();
 
     // Other commands should still be present.
+    // 他のコマンドも引き続き存在するはず。
     const aboutCmd = commands.find((c) => c.name === 'about');
     expect(aboutCmd).toBeDefined();
   });

@@ -156,6 +156,9 @@ describe('parseDiff', () => {
     // Verbatim `git diff` output for a file named `sub/中文文件.ts`. Each
     // `\NNN` is one UTF-8 byte; stripping the backslashes would yield
     // `sub/344270255...ts`, and every later `git show` on that name fails.
+    // sub/中文文件.ts というファイル名に対する git diff の実出力。
+    // バックスラッシュと8進数3桁の各組は UTF-8 の1バイトを表す。
+    // 単にバックスラッシュを取り除くと sub/344270255...ts となり、それ以降にその名前で呼ぶ git show はすべて失敗する。
     const diff = [
       'diff --git "a/sub/\\344\\270\\255\\346\\226\\207\\346\\226\\207\\344\\273\\266.ts" "b/sub/\\344\\270\\255\\346\\226\\207\\346\\226\\207\\344\\273\\266.ts"',
       'index 7898192..de98044 100644',

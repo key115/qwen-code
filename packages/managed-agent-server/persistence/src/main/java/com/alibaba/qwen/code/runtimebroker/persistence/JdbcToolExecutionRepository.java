@@ -33,7 +33,7 @@ import static com.alibaba.qwen.code.runtimebroker.persistence.ToolExecutionRows.
 import static com.alibaba.qwen.code.runtimebroker.persistence.ToolExecutionRows.selectByIdempotencyKey;
 import static com.alibaba.qwen.code.runtimebroker.persistence.ToolExecutionRows.updateExecution;
 
-/** JDBC ledger for idempotent Tool executions. */
+/** JDBC ledger for idempotent Tool executions. （冪等なツール実行のための JDBC 台帳。） */
 public final class JdbcToolExecutionRepository
         implements ToolExecutionRepository {
     static final String EXECUTION_COLUMNS = String.join(", ",
@@ -203,6 +203,9 @@ public final class JdbcToolExecutionRepository
             // the read-only lookup as a miss. The write path (findOrCreate)
             // re-validates the key at entry, so a forbidden key is refused
             // there rather than written unvalidated.
+            // 不正なキーは保存済みの正しいキーに一致しえないため、読み取り専用の照会では該当なしとして
+            // 扱う。書き込み経路の findOrCreate は入口でキーを再検査するので、禁止されたキーが未検証で書き
+            // 込まれることはなく、そこで拒否される。
             return null;
         }
         return JdbcRepositorySupport.read(dataSource,
@@ -327,6 +330,10 @@ public final class JdbcToolExecutionRepository
                     // renewal re-claim, cancel dispatch, non-shared profiles)
                     // of an already-admitted execution; judging it as a writer
                     // would strand it behind any in-flight shared read.
+                    // 共有スロットのフェンスは新しいディスパッチの受付だけを判定する。ペイロードのない操作権の
+                    // 取得は、すでに受け付けた実行のライフサイクル保守（引き継ぎ、更新時の再取得、キャンセルの
+                    // ディスパッチ、非共有プロファイル）である。これを書き込み元として判定すると、共有読み取り
+                    // が進行中なだけで保守処理がその後ろに取り残される。
                     if (payload != null) {
                         boolean verifiedRead = payload.readOnly();
                         if (!claimSharedExternalSlot(connection, hint, verifiedRead)) {
@@ -638,6 +645,9 @@ public final class JdbcToolExecutionRepository
                     // pages the ownership-and-state window and the filter runs row
                     // by row; the scan stops as soon as a page of matches is full
                     // or the window is exhausted, keeping "short page means done".
+                    // ディスパッチモードは参照のペイロード内にある。そのため SQL では所有関係と状態で絞った
+                    // 範囲をページ単位で読み、行ごとに最終的な条件を判定する。一致した行が 1 ページ分集まるか
+                    // 範囲を読み切れば走査を終了し、要求件数に満たないページは最終ページという契約を保つ。
                     for (; ; ) {
                         String sql =
                                 "SELECT "
@@ -708,6 +718,12 @@ public final class JdbcToolExecutionRepository
             // mapExecution would parse the result payload and re-verify three
             // digests for every scanned row, almost all of them non-hold
             // (#13986 review R1-7).
+            // findBackgroundProcesses と同じ方式でページを区切るが、一つの Runtime セッションではなく
+            // Harness セッション全体を対象にし、終端状態では絞らない。保持行が確定しても何も解放されず、
+            // Runtime セッションの解放記録だけが根拠になる。その絞り込みは呼び出し側が行う（#13930 R1-2
+            // レビュー）。取得する列は呼び出し側が読む 2 項目に限る。完全な mapExecution を使うと、
+            // 走査行の大半は保持行でないにもかかわらず、各行で結果ペイロードの解析と 3 つのダイジェストの
+            // 再検証を行うことになる（#13986 レビュー R1-7）。
             for (;;) {
                 String sql = "SELECT execution_call_id, harness_session_id, "
                         + "runtime_session_id, reference_json FROM ma_tool_execution "
@@ -729,6 +745,9 @@ public final class JdbcToolExecutionRepository
                             // exact; this fence keeps the exact Harness
                             // identity guarantee independent of the store's
                             // comparison semantics (#13986 review).
+                            // 正本のスキーマは識別情報をバイト単位で厳密に比較するため、SQL の等号だけでも完全一致
+                            // になる。このフェンスにより、ストアの比較規則に依存せず Harness の識別情報の完全一致
+                            // を保証する（#13986 レビュー）。
                             if (!harnessSessionId.equals(
                                     result.getString("harness_session_id"))) {
                                 continue;

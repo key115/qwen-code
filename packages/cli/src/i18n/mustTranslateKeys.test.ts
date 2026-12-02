@@ -98,6 +98,12 @@ function flattenCommandDescriptions(
 // imports plus full command-tree construction, which is slow on cold Windows
 // CI runners — the default 5s per-test budget intermittently times out there.
 // Sibling i18n suites (index.test.ts) already use this same generous timeout.
+//
+// 日本語
+// 言語の切り替えと組み込みコマンドの読み込みでは、辞書を動的に取り込み、
+// コマンドツリー全体を組み立てる。実行直後の Windows の
+// CI では時間がかかり、1 テストあたりの既定の上限 5 秒を超えることがある。
+// 同じ翻訳機能のテスト（index.test.ts）でも、この長いタイムアウトを使っている。
 const SLOW_LOCALE_TEST_TIMEOUT_MS = 20000;
 
 describe('must-translate locale coverage', () => {

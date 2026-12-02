@@ -43,6 +43,9 @@ export default defineConfig({
     testTimeout: testTimeoutMs,
     hookTimeout: 10000,
     // RPC-timeout exemption; see scripts/tests/unit-vitest-configs.test.ts.
+    //
+    // 日本語
+    // RPC のタイムアウトに関する例外。対象と条件は scripts/tests/unit-vitest-configs.test.ts を参照。
     dangerouslyIgnoreUnhandledErrors: process.platform !== 'linux',
   },
   resolve: {

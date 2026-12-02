@@ -146,11 +146,13 @@ class LocalRuntimeStoreTest {
     }
 
     // The store owns Posix permissions; Windows has none to validate against.
+    // ストアが管理するのは POSIX の権限であり、Windows には検証対象となるその権限がない。
     @org.junit.jupiter.api.condition.DisabledOnOs(org.junit.jupiter.api.condition.OS.WINDOWS)
     @Test
     void brokerUserNeedNotResolveByNameInThePasswdDatabase(
             @org.junit.jupiter.api.io.TempDir Path directory) throws Exception {
         // LocalRuntimeStore rejects symlinked ancestors (e.g. /var on macOS).
+        // LocalRuntimeStore は、macOS の /var など、シンボリックリンクを含む上位パスを拒否する。
         Path state = directory.toRealPath().resolve("state");
         String user = System.getProperty("user.name");
         System.setProperty("user.name", "qwen-unresolvable-user-4242");

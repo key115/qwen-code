@@ -7,6 +7,12 @@
 //!
 //! Run with:
 //! `cargo test -p cua-driver --test bring_to_front_macos_test -- --ignored --nocapture --test-threads=1`
+//!
+//! macOS の `bring_to_front` が指定されたウィンドウを正確に前面に出すか検証する。
+//!
+//! 判定には cua-driver の `list_windows` や内部の検証処理を使わない。どのプロセスが
+//! 最前面にあるか、AX 上でどのウィンドウにフォーカスがあるかは System Events から独立に
+//! 取得し、WindowServer での手前から奥への並び順は CoreGraphics に直接問い合わせる。
 
 #![cfg(target_os = "macos")]
 
@@ -188,6 +194,8 @@ fn wait_for_window_ids(fixture: &Fixture, names: &[&str]) -> HashMap<String, u32
 
 fn cg_windows() -> Vec<OracleWindow> {
     // On-screen only | exclude desktop elements. CoreGraphics returns front to back.
+    // 画面に表示されているウィンドウだけを対象とし、
+    // デスクトップ要素を除く。CoreGraphics は手前から奥の順に返す。
     let raw = unsafe { CGWindowListCopyWindowInfo(1 | 16, 0) };
     assert!(!raw.is_null(), "CGWindowListCopyWindowInfo returned null");
     let array: CFArray<CFTypeRef> = unsafe { CFArray::wrap_under_create_rule(raw) };
@@ -302,6 +310,10 @@ fn exact_secondary_window_is_verified_and_prior_app_can_recover_focus() {
     // copy of the AppKit fixture lets AX and WindowServer select that process's
     // window while NSWorkspace continues to report the other same-bundle
     // instance as frontmost, which is not representative app recovery.
+    // 直前まで前面にあったアプリには別のバンドル識別子を使う。AppKit のテスト用アプリを
+    // 直接もう一つ起動すると、AX と WindowServer がそのプロセスのウィンドウを
+    // 選んでも、NSWorkspace は同じバンドルのもう一方を最前面と報告し続ける場合
+    // がある。これでは、アプリが再びフォーカスを得る通常の状況を検証できない。
     let occluder = launch_occluder(&mut driver);
     let occluder_main = wait_for_ordinary_window(occluder.pid);
 

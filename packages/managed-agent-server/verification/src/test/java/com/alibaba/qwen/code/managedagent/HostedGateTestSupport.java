@@ -62,6 +62,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 // mechanics — the relay's loop control, the fault arms, the case
 // choreography — stay in the letters; only the byte-identical machinery
 // lives here.
+// #14147。以前は各 Hosted 検査や統合テストがクラス内に同じヘルパーを保持していた（FG6e、FG8、FG10a。
+// docs/design/2026-10-17-hosted-gate-shared-helpers.md 参照）。リレーのループ制御、障害分岐、
+// ケースごとの進行は各ケースに残し、バイト単位で同一だった仕組みだけを共有する。
 public final class HostedGateTestSupport {
     private static final ObjectMapper JSON = new ObjectMapper();
 
@@ -89,21 +92,29 @@ public final class HostedGateTestSupport {
 
     // Bounds of reservePort's window: below the default ephemeral ranges of
     // Linux (32768-60999) and macOS (49152-65535).
+    // reservePort が使う範囲の上下限。Linux の既定の動的ポート範囲 32768～60999、macOS の 49152～
+    // 65535 よりも下に置く。
     static final int PORT_FLOOR = 20_000;
     static final int PORT_CEILING = 28_000;
 
     // Every consumer binds this address, so the probes do too.
+    // すべての利用側がこのアドレスにバインドするので、事前確認も同じアドレスを使う。
     private static final String LOOPBACK = "127.0.0.1";
 
     // One counter for the fork. Two forks on one host can walk overlapping
     // numbers; the random start makes it unlikely that both hand out the same
     // one at the same moment, and the probe skips one already listening.
+    // フォーク内でカウンターを一つ共有する。同一ホスト上の別フォークが同じ番号帯をたどることはあるが、
+    // 開始点をランダムにして同時に同じ番号を渡す可能性を下げ、すでに待ち受け中のポートは事前確認で
+    // 飛ばす。
     private static final AtomicInteger NEXT_PORT = new AtomicInteger(PORT_FLOOR
             + ThreadLocalRandom.current().nextInt(PORT_CEILING - PORT_FLOOR));
 
     // The window helps only while it lies below the host's ephemeral range.
     // Linux publishes that range; a host tuned to start it lower falls back
     // to kernel-chosen ports.
+    // この範囲が有効なのはホストの動的ポート範囲より下にある場合だけである。Linux はその設定値を公開し
+    // ている。動的ポートの開始値を低く設定したホストではカーネルによる選択に戻す。
     private static final boolean WINDOW_BELOW_EPHEMERAL = windowBelow(ephemeralFloor(
             Path.of("/proc/sys/net/ipv4/ip_local_port_range")));
     private static final AtomicBoolean FALLBACK_REPORTED = new AtomicBoolean();
@@ -126,6 +137,14 @@ public final class HostedGateTestSupport {
     // On a host whose ephemeral range starts below the window's ceiling, the
     // numbers come from the kernel as they used to, still never one handed
     // out before in the fork.
+    // Hosted 統合テストでは、起動時に Spring と Harness が互いのアドレスを必要とするため、バインドする
+    // プロセスの起動前にポートを知らせる。ポート 0 で確認してソケットを閉じる方法では、その番号は
+    // カーネルの動的ポート範囲内にあるため、本来の所有者のバインド前に外向き接続や別のポート 0
+    // のバインドに再割り当てされ、Address already in use で起動に失敗し得る。動的範囲より下なら明示的
+    // に番号を指定しない限り使われず、同一フォークのカウンターも 8000 件で一周するまでは同じ番号を二度
+    // 予約しない。利用側がバインドする 127.0.0.1、または Linux のワイルドカードアドレスですでに待ち
+    // 受け中の番号は飛ばす。ホストの動的範囲の開始値が予約範囲の上限より低い場合は従来どおりカーネルに
+    // 選択させるが、この場合もフォーク内で発行済みの番号は選ばない。
     static int reservePort() {
         if (WINDOW_BELOW_EPHEMERAL) {
             return reservePort(NEXT_PORT);
@@ -148,6 +167,7 @@ public final class HostedGateTestSupport {
                 return candidate;
             } catch (BindException occupied) {
                 // Bound by a process outside this counter; try the next one.
+                // このカウンターとは別のプロセスがバインド済みなので、次の番号を試す。
                 last = occupied;
             } catch (IOException error) {
                 throw new UncheckedIOException(error);
@@ -163,6 +183,8 @@ public final class HostedGateTestSupport {
 
     // The kernel can return a number it returned a moment ago once that
     // probe has closed; skip any number already handed out in the fork.
+    // 直前の事前確認用ソケットを閉じると、カーネルが同じ番号を返すことがある。同一フォークで発行済みの
+    // 番号は飛ばす。
     static int kernelPort(Set<Integer> handedOut, IntSupplier kernel) {
         for (int attempt = 0; attempt < 1000; attempt++) {
             int port = kernel.getAsInt();
@@ -190,6 +212,9 @@ public final class HostedGateTestSupport {
     // there is none to read. Integer sysctls answer only a read at offset 0,
     // and Files.readString starts a size-0 file with a one-byte read, so read
     // with a buffer that takes the whole line at once.
+    // Linux の ip_local_port_range ファイルの下限値。読み取れるものがない環境では MAX_VALUE を返す。
+    // 整数の sysctl はオフセット 0 での読み取りにしか応答せず、Files.readString はファイルサイズが 0
+    // だと最初に 1 バイトだけ読み取るため、ここでは一行全体を一度に読めるバッファを使う。
     static int ephemeralFloor(Path range) {
         try (InputStream in = Files.newInputStream(range)) {
             String text = new String(in.readAllBytes(), StandardCharsets.US_ASCII);
@@ -204,6 +229,10 @@ public final class HostedGateTestSupport {
     // takes the kernel fallback, anything binding port 0 or connecting out.
     // Retry such a boot with fresh ports a bounded number of times; a bind
     // conflict is the only retried failure.
+    // 事前確認とアプリケーションのバインドの間には、予約した番号がすでに使われている可能性が残る。
+    // フォーク外のプロセスや、カーネルが番号を選ぶホストではポート 0 のバインドや外向き接続が該当
+    // する。この場合だけ、新しいポートを選んで回数を制限して起動を再試行する。バインド競合以外の失敗は
+    // 再試行しない。
     static ConfigurableApplicationContext bootWithFreshPorts(Runnable probe,
             java.util.function.Supplier<ConfigurableApplicationContext> boot) {
         for (int attempt = 1; ; attempt++) {
@@ -245,6 +274,7 @@ public final class HostedGateTestSupport {
     }
 
     // Keep a newly admitted close invisible until the fixture owns its claim.
+    // 新しく受け入れたクローズは、フィクスチャーがその処理権を取得するまで見えないようにする。
     static OperationRecord admitAndClaimClose(TransactionTemplate transactions,
             ManagedAgentStore store, String tenant, String sessionId,
             String key, String owner) {
@@ -262,6 +292,9 @@ public final class HostedGateTestSupport {
     // carried it verbatim apart from the fixture name;
     // HostedPublicWorkspaceIT's header-driven variant is a different
     // mechanism — per-request actor — and stays there).
+    // テナントを固定した認証フィルター。FG6e と FG8 の検査でフィクスチャー名以外が同一だったものを共有
+    // する。HostedPublicWorkspaceIT がヘッダーでリクエストごとのアクターを決める仕組みは異なるため、
+    // そちらに残す。
     static FilterRegistrationBean<Filter> authentication(String tenant,
             String fixtureName) {
         AuthenticatedTenantActor actor = new AuthenticatedTenantActor() {
@@ -299,6 +332,9 @@ public final class HostedGateTestSupport {
     // capability check, the parseSession reflection bridge, and the event
     // stream built from the Session's own resume cursors. The probes keep
     // the loop control (FG6e's terminal latch, FG8's stop-and-close).
+    // リレーの共通処理。フィクスチャーのトークンを使うクライアント、起動 ID の機能確認、parseSession
+    // へのリフレクション経由の橋渡し、Session 自身の再開カーソルから作るイベントストリームをまとめる。
+    // FG6e の終端ラッチや FG8 の停止・クローズなどのループ制御は各検査に残す。
     record RelayStream(HostedHarnessClient client, HarnessSessionRef ref,
             HarnessEventStream stream) implements AutoCloseable {
         @Override
@@ -308,6 +344,9 @@ public final class HostedGateTestSupport {
             // DaemonTransportException from the underlying input) must
             // still close the client, or its scheduler, heartbeat and
             // HTTP executors never shut down.
+            // 各検査の入れ子の try-with-resources と同じく、ストリームのクローズが下層の入力由来の
+            // DaemonTransportException で失敗してもクライアントを閉じる。閉じなければスケジューラー、
+            // ハートビート、HTTP の各実行機構が終了しない。
             try {
                 stream.close();
             } finally {
@@ -352,6 +391,7 @@ public final class HostedGateTestSupport {
     }
 
     // The append with the relay's idempotency key shape. Returns the key.
+    // リレーの冪等性キー形式で追記する。使用したキーを返す。
     static String appendProjected(ManagedAgentStore store, String tenant,
             String sessionId, RelayStream relay, DaemonEvent event,
             ProjectedEvent projected, String turnId) {
@@ -364,6 +404,7 @@ public final class HostedGateTestSupport {
     }
 
     // The 16 tool-publication property lines the publication fixtures tune.
+    // 公開用フィクスチャーが調整する、ツール公開のプロパティ 16 行。
     static List<String> toolPublicationArgs(int servicePort, String bucket,
             long executionBytes) {
         return List.of(
@@ -395,6 +436,11 @@ public final class HostedGateTestSupport {
     // before the object is stored; `afterPut` runs after it but before the
     // caller sees the ack, so a committed object can be paired with a lost
     // acknowledgement without adding a second store implementation.
+    // 両方の公開フィクスチャーが組み込む OSS スタブ。両者が使うメソッドをすべて備え、実際に公開する
+    // 統合テストにはメモリ上のオブジェクト処理を提供する。公開しない FG8 はそれらを呼ばない。
+    // 他のメソッドは従来どおりフィクスチャー名を含む例外を投げる。実際の書き込みに障害を設定する際、
+    // beforePut は保存前、afterPut は保存後かつ呼び出し元への受領通知前に実行する。
+    // 別のストア実装を用意せず、オブジェクトはコミット済みで受領確認が失われた場合を表せる。
     interface PublicationFaults {
         default void beforePut(String key, byte[] bytes) {
         }
@@ -479,6 +525,9 @@ public final class HostedGateTestSupport {
     // The extension-record JDBC read, led by the Session's (tenant_id, session_id): the
     // unindexed tenant+session-only form scans every byte the lane has
     // written so far, so the record read leads with the same key.
+    // 拡張レコードの JDBC 読み取りでは Session の (tenant_id, session_id) を先頭に使う。
+    // インデックスを使わずテナントと Session だけで調べると、その経路がそれまでに書いた全データを走査
+    // するため、レコード読み取りも同じキーを先頭に置く。
     static List<JsonNode> extensionRecords(JdbcTemplate jdbc, String tenant,
             String sessionId, String domain) {
         try {
@@ -515,6 +564,9 @@ public final class HostedGateTestSupport {
     // attach minted and the process generation it attached to; the connector
     // keeps both on its private attachment ref for the Session. Null when
     // Spring holds no attachment to it.
+    // Harness の内部ルートは接続時に発行したクライアント ID と接続先のプロセス世代で呼び出し元を識別
+    // する。コネクターは Session の内部接続参照に両方を保持する。Spring がその Session への接続を保持
+    // していなければ null。
     static HarnessSessionRef attachment(HarnessConnector connector,
             String sessionId) {
         for (Object value : attachmentsOf(connector).values()) {
@@ -534,6 +586,11 @@ public final class HostedGateTestSupport {
     // itself null falls back to the connector we started from, for the same
     // reason: getField(null, …) complains about the missing target instead of
     // naming the field the caller asked for.
+    // Spring が返す Bean は、検査対象の非公開状態を所有するコネクターを包むデコレーターである場合が
+    // ある。最初に所有者を一度解決し、すべての読み取りで共有する。接続マップのない連鎖は末尾の
+    // コネクターで止め、呼び出し元の getField が本当にないフィールドを示せるようにする。委譲先自体が
+    // null の場合も元のコネクターに戻す。getField(null, …) では要求したフィールド名に代わって対象自体
+    // の欠落が報告されるためである。
     public static HarnessConnector connectorOwning(HarnessConnector connector) {
         HarnessConnector owner = connector;
         while (owner != null && declaredField(owner, "attachments", Map.class) == null) {
@@ -556,6 +613,9 @@ public final class HostedGateTestSupport {
     // assignability, so a delegate declared as a concrete connector would be
     // missed. Match on the name and check assignability instead. A field that
     // exists and holds null is still a field: the caller reads its value.
+    // findField の型引数は代入可能性でなく宣言型との完全一致で判定するため、具象コネクター型で宣言した
+    // 委譲先を見落とす。名前を照合してから代入可能か確認する。存在しているフィールドの値が null でも、
+    // フィールド自体は見つかったものとして呼び出し元が値を読み取る。
     private static Field declaredField(HarnessConnector owner, String name,
             Class<?> type) {
         Field field = ReflectionUtils.findField(owner.getClass(), name);

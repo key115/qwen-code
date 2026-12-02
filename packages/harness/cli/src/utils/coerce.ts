@@ -8,6 +8,7 @@
 /**
  * Helper to coerce comma-separated or multiple flag values into a flat array.
  */
+// コンマ区切りの値や複数指定したフラグの値を１つの配列にまとめる補助関数。
 export const coerceCommaSeparated = (values: string[]): string[] => {
   if (values.length === 1 && values[0] === '') {
     return [''];
@@ -25,6 +26,9 @@ export const coerceCommaSeparated = (values: string[]): string[] => {
  * value is given. Normalize to `''` so callers can detect "flag present" with
  * `!== undefined`, and trim strings.
  */
+// Commander は省略可能な `[value]` を持つフラグに値がなければ `true` を返す。
+// `!== undefined` でフラグ自体の指定を検出できるよう `''` に
+// 変換し、文字列の前後の空白を取り除く。
 export const coerceOptionalStringFlag = (
   value: unknown,
 ): string | undefined => {

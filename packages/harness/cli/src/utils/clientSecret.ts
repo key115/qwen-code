@@ -14,6 +14,12 @@
  * non-interactive SDK / pipe invocations). Non-interactive callers should
  * set `MCP_CLIENT_SECRET` instead.
  */
+// OAuth クライアントシークレットを読み取る。
+// 1. 環境変数 `MCP_CLIENT_SECRET` が設定されていれば、その値を返す。
+// 2. それ以外の場合は raw モードの TTY で対話的に入力を求める。
+// 環境変数がなく、標準入力も TTY でない場合（非対話の SDK や
+// パイプ経由の呼び出しなど）は例外を投げる。非対話の呼び出し元では
+// `MCP_CLIENT_SECRET` を設定する。
 export async function readClientSecret(): Promise<string> {
   const envSecret = process.env['MCP_CLIENT_SECRET'];
   if (envSecret) {

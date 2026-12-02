@@ -16,6 +16,7 @@ import type { MessageActionReturn } from '@qwen-code/core';
 /**
  * Open the hooks management panel
  */
+// フック管理画面を開く。
 function panelAction(
   context: CommandContext,
 ): MessageActionReturn | OpenDialogActionReturn {

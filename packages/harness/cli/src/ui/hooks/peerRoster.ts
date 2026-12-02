@@ -16,6 +16,11 @@
  *
  * See docs/designs/2026-08-17-at-mention-peer-sessions.md §6.5.
  */
+// @ 補完用のピア一覧は更新頻度を制限する。
+// 送信時の名前解決とは意図的に共有しない。
+// 古い候補はユーザーが無視できるが、送信時に終了済みの相手へ解決すると、モデルが指定された宛先に送っても届かない。
+// 補完はキャッシュを使い、添付情報の生成時には一覧を取り直す。
+// docs/designs/2026-08-17-at-mention-peer-sessions.md の 6.5 節を参照。
 
 import {
   addressLabel,
@@ -26,6 +31,7 @@ import {
 } from '@qwen-code/core';
 
 /** Trailing window inside which repeated refreshes collapse into one listing. */
+// 繰り返しの更新を一度の列挙にまとめる時間幅。
 export const PEER_ROSTER_THROTTLE_MS = 5_000;
 
 type Listener = () => void;
@@ -50,6 +56,11 @@ const listeners = new Set<Listener>();
  * completion list — the value itself is current, because the roster adopts the
  * fresh objects either way. Do not "fix" this by adding those fields.
  */
+// 一覧の変更判定には識別情報とラベルだけを使う。
+// listAllPeers() は毎回新しい配列とオブジェクトを作るため、参照や浅い比較では常に変更扱いになり、補完の描画が次の更新を始めて頻度制限付きのループになる。
+// 経過時間は描画時の Date.now() から求めるため、status とともに判定から除く。
+// 処理中から待機中へ変わるだけでは開いている一覧を再描画しないが、最新のオブジェクトは常に取り込むので値自体は更新される。
+// この二項目を比較に加えない。
 function keyOf(peers: readonly PeerEntry[]): string {
   return peers
     .map(
@@ -61,6 +72,8 @@ function keyOf(peers: readonly PeerEntry[]): string {
 }
 
 /** The last loaded listing. Empty until the first refresh resolves. */
+// 最後に取得した一覧。
+// 最初の更新が完了するまでは空。
 export function cachedPeerRoster(): readonly PeerEntry[] {
   return roster;
 }
@@ -72,6 +85,9 @@ export function cachedPeerRoster(): readonly PeerEntry[] {
  * previous one — never once per {@link refreshPeerRoster} call, so a throttled
  * or deduplicated call notifies nobody.
  */
+// 一覧の内容の変化を購読する。
+// 更新が完了して前回と内容が違うときだけ最大一度通知し、refreshPeerRoster の呼び出しごとには通知しない。
+// 頻度制限中や重複した呼び出しでは通知はない。
 export function subscribeToPeerRoster(listener: Listener): () => void {
   listeners.add(listener);
   return () => listeners.delete(listener);
@@ -85,6 +101,9 @@ export function subscribeToPeerRoster(listener: Listener): () => void {
  * roster never delays the rows already in hand. Never rejects — a failed
  * refresh leaves the previous listing in place rather than clearing rows.
  */
+// 時間幅内で最大一度だけ一覧を再取得する。
+// 呼び出し側は cachedPeerRoster の内容をすぐ描き、変更は購読で知るので、最初の取得を待つ間も手元の行を表示できる。
+// 失敗で Promise を reject せず、行を消さずに以前の一覧を維持する。
 export function refreshPeerRoster(): Promise<void> {
   if (!isCrossSessionMessagingEnabled()) return Promise.resolve();
   if (inFlight) return inFlight;
@@ -103,6 +122,9 @@ export function refreshPeerRoster(): Promise<void> {
       // would pin every row to the *first* enumeration's session record and a
       // peer going busy → idle would never update for as long as the process
       // ran. What the key gates is the notification, not the data.
+      // キーが変わらないときにも最新のオブジェクトを取り込む。
+      // キーには意図的に status を含めないので、代入前に戻ると各行が最初のセッション記録に固定され、処理中から待機中に変わってもプロセスが続く限り反映されない。
+      // キーで制限するのは通知だけ。
       roster = peers;
       if (key === contentKey) return;
       contentKey = key;
@@ -120,6 +142,7 @@ export function refreshPeerRoster(): Promise<void> {
     } catch (error) {
       // Keep the previous listing: a failed enumeration is not evidence that
       // the peers are gone.
+      // 列挙の失敗はピアが消えた証拠ではないので、以前の一覧を保持する。
       lastLoadedAt = Date.now();
       runLogger.debug(
         `[peerRoster] refresh failed: ${
@@ -135,6 +158,7 @@ export function refreshPeerRoster(): Promise<void> {
 }
 
 /** Test seam: drops the cache, the throttle and every listener. */
+// キャッシュ、頻度制限、全リスナーをリセットするテスト用の呼び出し口。
 export function resetPeerRosterForTesting(): void {
   roster = [];
   lastLoadedAt = 0;

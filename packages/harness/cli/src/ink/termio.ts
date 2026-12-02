@@ -29,10 +29,13 @@
  * // => [{ type: 'text', graphemes: [...], style: { fg: { type: 'named', name: 'red' }, ... } }]
  * ```
  */
+// 使い方
 
 // Parser
+// 解析
 export { Parser } from './termio/parser.js';
 // Types
+// 型
 export type {
   Action,
   Color,

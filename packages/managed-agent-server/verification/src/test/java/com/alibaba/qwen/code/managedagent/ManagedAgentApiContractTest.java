@@ -149,6 +149,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
         "qwen.managed-agent.artifacts.projection-interval=86400000"
 })
 // SSE responses are still being written when MockMvc runs its result printer.
+// MockMvc が結果を出力するときも、SSE のレスポンスにはまだ書き込みが続いている。
 @AutoConfigureMockMvc(print = MockMvcPrint.NONE)
 @Import(ManagedAgentServerIntegrationTest.FixtureConfiguration.class)
 class ManagedAgentApiContractTest {
@@ -421,6 +422,9 @@ class ManagedAgentApiContractTest {
     // The context has no publication data store, so the real reader answers
     // supported()=false; the mock keeps that default for every other probe
     // and only the admitted workspace-page exchange stubs it live.
+    // このコンテキストには公開データストアがないため、実際の読み取り側の supported() は false を返す。
+    // モックも他のすべての検査ではこの既定値を保ち、受け入れ済みの Workspace ページを取得する
+    // リクエストに限って対応済みとして応答する。
     @MockitoBean
     private ToolPublicationArtifactReader artifactReader;
 
@@ -512,6 +516,9 @@ class ManagedAgentApiContractTest {
         // 16 enabled + 17 disabled = 33 live: exercises the disabled arm of
         // the live-only predicate, which a narrow "enabled"-only `contains`
         // enum would let through while the implementation rejects it.
+        // 有効 16 件と無効 17 件の計 33 件はいずれも現存する。現存する項目だけを対象とする述語のうち、
+        // 無効な項目の分岐を確認する。contains の列挙値を enabled だけに限定すると、このケースを通して
+        // しまい、拒否する実装と一致しない。
         ObjectNode tooManyLive = mcpManagementSnapshot(33, 0);
         assertThat(CONTRACT.validate(
                 "/components/schemas/ManagedMcpManagementSnapshot",
@@ -570,6 +577,8 @@ class ManagedAgentApiContractTest {
     void everyMappedPublicRouteIsCoveredByTheSharedSurfacePredicate() {
         // A controller method added outside the predicate's prefixes would
         // silently skip both the tenant filter and the signature filter.
+        // コントローラーに追加するメソッドにもテナントと署名の両フィルターが必ず適用されるよう、
+        // 述語が対象とするプレフィックスの網羅性を確かめる。
         Set<String> uncovered = new TreeSet<>();
         handlerMapping.getHandlerMethods().keySet().forEach(info -> {
             for (String pattern : info.getPatternValues()) {
@@ -597,6 +606,10 @@ class ManagedAgentApiContractTest {
         // halves: enumerate the responder operations structurally so a
         // reworded or newly added responder cannot escape the
         // qualification.
+        // 所有者レコードがない紐付け済み Session では、ManagedActionStore.admit は作成コマンドに記録され
+        // たアクターか、Workspace ロールに基づいて応答を許可する。両方がない未紐付けの Session
+        // ではテナントの呼び出し元を受け入れる。契約には両方の条件を残し、応答を返す操作を構造に基づいて
+        // 列挙する。説明文が変わった操作や新しい操作にもこの条件が適用される。
         Set<String> responderPaths = Set.of(
                 "/v1/agents/sessions/{sessionId}/actions/{actionId}/responses",
                 "/api/agent/web-shell/v1/actions/respond");
@@ -620,6 +633,9 @@ class ManagedAgentApiContractTest {
             // action_forbidden is documented only where requireOwner can
             // fire, and a 403 sibling description overrides the shared
             // Forbidden component, so it must name its other code.
+            // action_forbidden を文書に含めるのは requireOwner が拒否し得る箇所だけである。同じ 403
+            // に個別の説明を付けると共通の Forbidden コンポーネントの説明が上書きされるので、もう一方の
+            // エラーコードもその説明に明記する。
             assertThat((description + forbidden).contains("action_forbidden"))
                     .as(operation.operationId()).isEqualTo(responder);
             if (!forbidden.isEmpty()) {
@@ -926,6 +942,9 @@ class ManagedAgentApiContractTest {
         // schema-validated down to ArtifactResponse.access, not just the
         // envelope. The reader mock stands in for the publication data
         // store this context does not provision.
+        // 受け入れられるページには射影行を 1 件用意し、200 のレスポンスを外枠だけでなく
+        // ArtifactResponse.access までスキーマで検証する。このコンテキストに用意していない公開
+        // データストアの代わりに、読み取り側のモックを使う。
         String artifactWorkspace = "workspace-artifacts";
         String artifactSession = "session-contract-artifact";
         String resultId = "result-contract-artifact";
@@ -1119,6 +1138,8 @@ class ManagedAgentApiContractTest {
                 null);
         // The Harness fails every close, so the close waits and the Session
         // reads closing until the Harness closes it.
+        // Harness はクローズを毎回失敗させるため、クローズ処理は待機し、Harness が閉じるまで Session
+        // の読み取り結果は closing のままである。
         String closeId;
         harness.failCloses(Integer.MAX_VALUE);
         try {
@@ -1234,6 +1255,8 @@ class ManagedAgentApiContractTest {
         settleCancelledTurn(tenant, cancelledId, cancels);
         // D7-1: the input and its cancel each read back as their own
         // command operation, settled from the Turn the Harness cancelled.
+        // D7-1。入力とそのキャンセルはそれぞれ別のコマンド操作として読み戻せる。Harness がキャンセル
+        // した Turn に基づいて両方の結果が確定する。
         for (String kind : List.of("SUBMIT_INPUT", "CANCEL")) {
             JsonNode command = json(exchange(drift, "getSessionCwdOperation",
                     200, get("/v1/agents/sessions/{id}/operations/{op}",
@@ -1292,6 +1315,9 @@ class ManagedAgentApiContractTest {
         // is both served (202) and schema-valid. exchange() validates
         // sub-300 request bodies, so re-tightening WebShellMetadata to
         // additionalProperties: false turns this arm red.
+        // 拡張後のメタデータ契約では clientId 以外のキーを含む本体も受け付け（202）、スキーマ検証を通過
+        // する。exchange() は応答が 300 未満の場合にリクエスト本体を検証するため、WebShellMetadata
+        // を再び additionalProperties: false に制限するとこのケースが失敗する。
         exchange(drift, "webShellCreateSession", 202,
                 post(WEB_SHELL + "/sessions/create").principal(actor(tenant)).header(TENANT, tenant),
                 """
@@ -1404,6 +1430,7 @@ class ManagedAgentApiContractTest {
             exchange(drift, operation.getKey(), 200,
                     post(WEB_SHELL + operation.getValue()).header(TENANT, tenant), liveRead);
             // The removed selector is tolerated by MVC, outside the current request schema.
+            // 現在のリクエストスキーマから削除されたセレクターも MVC は許容する。
             var legacy = mvc.perform(post(WEB_SHELL + operation.getValue()).header(TENANT, tenant)
                     .contentType(MediaType.APPLICATION_JSON)
                     .content(liveRead.replace("\"limit\":1", "\"view\":\"messages\",\"limit\":1")))
@@ -1778,6 +1805,8 @@ class ManagedAgentApiContractTest {
         exchangeDiagnostics(drift, workspaceTenant, otherTenant, actor, publicBoundId);
         // This fixture keeps Workspace files disabled, so compression
         // admission reports workspace_unavailable for a bound Session.
+        // このフィクスチャーでは Workspace ファイルを無効にしているため、紐付け済み Session
+        // の圧縮を受け付ける際は workspace_unavailable を返す。
         exchange(drift, "compressSessionContext", 400,
                 post("/v1/agents/sessions/{id}/compress", publicBoundId)
                         .header(TENANT, workspaceTenant).principal(actor)
@@ -1934,6 +1963,8 @@ class ManagedAgentApiContractTest {
         }
         // The ticket route is mounted with the Broker; the web-terminal opt-in
         // is off here, so admission refuses with workspace_unavailable.
+        // チケットのルートは Broker と一緒に登録する。この設定では Web ターミナルを有効にしていない
+        // ので、受け入れを workspace_unavailable で拒否する。
         exchange(drift, "webShellTerminalTicket", 409,
                 post(WEB_SHELL + "/sessions/terminal-ticket").header(TENANT, tenant)
                         .principal(actor(tenant)),
@@ -2105,6 +2136,7 @@ class ManagedAgentApiContractTest {
         var operation = sshWorkspaces.begin(tenant, "actor-a", "original", "mac", "/work/project", "Project");
         var intent = sshWorkspaces.claim(tenant, "actor-a", operation.operationId(), "fixture");
         // D7-2: only a reserved registration parks recovery_blocked.
+        // D7-2。予約済みの登録だけが recovery_blocked の状態で待機する。
         sshWorkspaces.reserve(intent, "fixture", SurfaceAdmissionAcceptanceTest.reservedRegistration(intent, tenant));
         sshWorkspaces.fail(intent, "fixture", "ssh_runtime_identity_conflict", false);
         String body = objectMapper.writeValueAsString(Map.of("operationId", operation.operationId()));
@@ -2193,6 +2225,9 @@ class ManagedAgentApiContractTest {
     /**
      * Commits a settled and a pending monitor for a new Session through its
      * Session store, then reads them back on both surfaces.
+     *
+     * 新しい Session のストアを通じて、確定済みと保留中のモニターを一つずつコミットし、
+     * 両方のインターフェースで読み戻す。
      */
     private void exchangeTasks(Map<String, String> drift, String tenant,
             String otherTenant) throws Exception {
@@ -2371,6 +2406,8 @@ class ManagedAgentApiContractTest {
 
         // The served task bodies say exactly what the shared fixture views
         // say, down to the settled task's start and settle times.
+        // 応答で返すタスク本体は、確定したタスクの開始・確定時刻まで含めて、共通フィクスチャーのビューと
+        // 一致する。
         JsonNode finalView = chain.get(chain.size() - 1).required("view");
         assertThat(rest.at("/data/0/state").asText()).isEqualTo(
                 finalView.required("state").textValue());
@@ -2395,6 +2432,9 @@ class ManagedAgentApiContractTest {
         // A Session with no Stage H record lists no task at all, the only
         // response today's production offers, and the detail of another
         // Session's task is the documented 404, not an error.
+        // Stage H のレコードがない Session のタスク一覧は空であり、現時点の本番実装が返すのはこの結果
+        // だけである。別の Session のタスク詳細を照会すると、契約に明記された 404 が返る。
+        // これは想定どおりの応答である。
         String emptySession = json(mvc.perform(post("/v1/agents/sessions").principal(actor(tenant))
                         .header(TENANT, tenant)
                         .header(IDEMPOTENCY_KEY, "contract-empty-tasks")
@@ -2420,7 +2460,7 @@ class ManagedAgentApiContractTest {
                                 rest.at("/data/0/id").asText()));
     }
 
-    /** A committed record body for a synthetic child_run row. */
+    /** A committed record body for a synthetic child_run row. （テスト用の child_run 行に対応するコミット済みレコード本体。） */
     private void childRunResource(String tenant, String sessionId,
             String resourceId, String json) {
         byte[] body = json.getBytes(StandardCharsets.UTF_8);
@@ -2442,6 +2482,10 @@ class ManagedAgentApiContractTest {
      * running child-agent task row. Delivery is the coordinator's and is
      * asserted elsewhere; here the admission answers and the read-back of
      * the admitted task_cancel operation meet the contract.
+     *
+     * H4f。キャンセル操作を持たないモニタータスクと、実行中の子エージェントタスクを対象に
+     * キャンセルルートを確認する。配送はコーディネーターの担当で、別のテストで確認する。
+     * ここでは受け入れ時の応答と、受け付けた task_cancel 操作の読み戻しが契約に合うことを確かめる。
      */
     private void exchangeTaskCancels(Map<String, String> drift, String tenant,
             String otherTenant, String sessionId, String monitorTask)
@@ -2461,6 +2505,8 @@ class ManagedAgentApiContractTest {
                 tenant, sessionId, "d".repeat(64));
         // #13746 F2: the run's committed record names its child Session,
         // and both task views carry that link inside their schemas.
+        // #13746 F2。実行のコミット済みレコードは子 Session を示し、両方のタスクビューがスキーマに従って
+        // そのリンクを含む。
         String childSession = UUID.randomUUID().toString();
         childRunResource(tenant, sessionId, "resource-run-contract",
                 "{\"kind\":\"child_agent\",\"childSessionId\":\""
@@ -2504,11 +2550,13 @@ class ManagedAgentApiContractTest {
                 "{\"sessionId\":\"%s\",\"operationId\":\"%s\"}"
                         .formatted(sessionId, admitted.get("id").asText()));
         // The same key for another task is another request.
+        // 同じキーでも別のタスクを指定すれば別のリクエストである。
         exchange(drift, "cancelSessionTask", 409,
                 post(cancelPath, sessionId, monitorTask).header(TENANT, tenant)
                         .header(IDEMPOTENCY_KEY, "contract-task-cancel"),
                 null);
         // A monitor task has no cancel path: a new key is refused.
+        // モニタータスクにはキャンセル経路がないので、新しいキーは拒否される。
         exchange(drift, "cancelSessionTask", 409,
                 post(cancelPath, sessionId, monitorTask).header(TENANT, tenant)
                         .header(IDEMPOTENCY_KEY, "contract-monitor-cancel"),
@@ -2552,6 +2600,8 @@ class ManagedAgentApiContractTest {
                         .formatted(sessionId, childTask));
         // The closed request object refuses an unknown field, and an
         // overlong key is the contract's malformed-key refusal.
+        // 追加フィールドを許可しないリクエストオブジェクトは未知のフィールドを拒否する。
+        // 長すぎるキーは契約で定めたキー形式不正として拒否する。
         exchange(drift, "cancelWebShellTask", 400,
                 post(WEB_SHELL + "/tasks/cancel").header(TENANT, tenant),
                 ("{\"sessionId\":\"%s\",\"taskId\":\"%s\","
@@ -2578,6 +2628,8 @@ class ManagedAgentApiContractTest {
 
         // H4f-b: a workflow task serves the same cancel on both surfaces,
         // and its view advertises the action.
+        // H4f-b。ワークフロータスクでは両インターフェースから同じキャンセルができ、その操作が可能なこと
+        // もビューに表示される。
         String workflowKey = com.alibaba.qwen.code.managedagent.contracts.persistence.ManagedExtensionProjection
                 .recordKey(sessionId, "child_run", "run-contract-wf");
         jdbc.update("INSERT INTO ma_session_record (tenant_id, workspace_id, session_id, domain, record_id, operation_id, revision, record_resource_id, task_kind, task_state, runtime_state, delivery_target, delivery_state, gmt_create, started_at) VALUES (?, 'workspace-contract', ?, 'child_run', 'run-contract-wf', ?, 1, 'resource-run-contract-wf', 'workflow', 'running', 'ready', 'session', 'planned', 1, 2)",
@@ -2591,9 +2643,12 @@ class ManagedAgentApiContractTest {
         assertThat(workflowView.get("action_capabilities").toString())
                 .isEqualTo("[\"cancel\"]");
         // Before its child is known, a child task names none.
+        // 子タスクは子を特定できるようになるまで、子の識別子を返さない。
         assertThat(workflowView.has("child_session_id")).isFalse();
         // The child_agent cancel above stays open in this fixture, and the
         // one open operation per Session rule spans task kinds.
+        // このフィクスチャーでは先ほどの child_agent のキャンセルが未完了である。Session ごとの未完了
+        // 操作を一つに限る規則は、タスク種別をまたいで適用する。
         assertThat(json(exchange(drift, "cancelSessionTask", 409,
                 post(cancelPath, sessionId, workflowTask).header(TENANT,
                         tenant).header(IDEMPOTENCY_KEY,
@@ -2665,10 +2720,16 @@ class ManagedAgentApiContractTest {
     /**
      * Pages through the Turns of a new Session: the Turn its creation ran and
      * a failed Turn written after it.
+     *
+     * 新しい Session の Turn をページ単位で読み取る。対象には、作成時に実行した Turn と、
+     * その後に書き込んだ失敗済み Turn がある。
      */
     /**
      * Creates a definition, adds a second revision and reads both, with the
      * idempotency, validation and cross-tenant refusals.
+     *
+     * 定義を作成して 2 番目のリビジョンを追加し、両方を読み取る。冪等性、入力検証、別テナントからの
+     * 要求の拒否も確かめる。
      */
     private void exchangeAgents(Map<String, String> drift, String tenant,
             String otherTenant) throws Exception {
@@ -2725,6 +2786,10 @@ class ManagedAgentApiContractTest {
      * funnel — a definition created, read, revised and retired under the
      * bound Session its creator owns, a manual run with its replay and the
      * overlap refusal, and the occurrence list.
+     *
+     * H6b。フィクスチャーの Harness の自動処理経路で公開されるリソースを確認する。作成者が所有する紐
+     * 付け済み Session 内での定義の作成・照会・改訂・廃止、手動実行とその再生、実行の重複の拒否、
+     * 実行予定の一覧を対象とする。
      */
     private void exchangeAutomations(Map<String, String> drift, String tenant,
             String otherTenant, AuthenticatedTenantActor actor,
@@ -2735,6 +2800,8 @@ class ManagedAgentApiContractTest {
                 """.formatted(sessionId);
         // The bound Session becomes ACTIVE when its creation operation has
         // attached the fixture Harness; automation admission requires it.
+        // 作成操作によってフィクスチャーの Harness が接続すると、紐付け済み Session は ACTIVE になる。
+        // 自動処理を受け付けるにはこの状態が必要である。
         await().atMost(Duration.ofSeconds(10)).until(() -> store
                 .findSession(tenant, sessionId)
                 .map(session -> "ACTIVE".equals(session.status()))
@@ -2752,6 +2819,8 @@ class ManagedAgentApiContractTest {
         assertThat(created.has("gate_status")).isFalse();
         // A gated definition: the command is carried and mirrored, an
         // explicit null clears it, and the request's own bounds refuse.
+        // ゲート付きの定義ではコマンドが引き渡されて複製され、null を明示すると消去される。
+        // リクエスト自体の範囲制限を超えるものは拒否する。
         JsonNode gatedCreate = json(exchange(drift, "createAgentAutomation", 202,
                 post("/v1/agent-automations").header(TENANT, tenant)
                         .principal(actor)
@@ -2811,6 +2880,9 @@ class ManagedAgentApiContractTest {
         // (cron VARCHAR(400), OpenAPI maxLength 400): the service refuses
         // before the funnel commits, instead of answering 500 from the
         // mirror INSERT with the Idempotency-Key already burned.
+        // cron の文法として正しくても、複製先で宣言された上限（VARCHAR(400)、OpenAPI の maxLength
+        // 400）を超える場合を扱う。Idempotency-Key を消費した後の複製先の INSERT で 500 を返す事態を避
+        // け、サービスがコミット前に拒否する。
         String longCron = String.join(",", java.util.Collections.nCopies(300, "0"))
                 + " 0 1 1 0";
         JsonNode longCronRefusal = json(exchange(drift, "createAgentAutomation",
@@ -2906,6 +2978,8 @@ class ManagedAgentApiContractTest {
                 .path("id").asText()).isEqualTo(run.path("id").asText());
         // The first run has not settled, and the definition's overlap policy
         // is skip: a second manual run is dropped and recorded.
+        // 最初の実行は未確定で、定義の重複時ポリシーは skip である。2 回目の手動実行は見送られ、
+        // その事実が記録される。
         exchange(drift, "runAgentAutomation", 409,
                 post("/v1/agent-automations/{id}/runs", automationId)
                         .header(TENANT, tenant).principal(actor)
@@ -2972,6 +3046,9 @@ class ManagedAgentApiContractTest {
      * H5c: the three channel resources, served over seeded rows exactly as
      * the channel service writes them — a registered connection, an
      * admitted ingress row and a delivered ledger row.
+     *
+     * H5c。チャネルサービスが書き込む形で初期行を用意し、チャネルの三つのリソースの応答を確認する。
+     * 対象は登録済み接続、受け入れ済みの受信行、配送済みの台帳行である。
      */
     private void exchangeChannels(Map<String, String> drift, String tenant,
             String otherTenant) throws Exception {
@@ -3026,6 +3103,8 @@ class ManagedAgentApiContractTest {
         segmentRepository.receipt(channelTenant, "mail-1", "delivery-1", 0, "<m1@example.com>");
         // A second delivery still in flight: segment 0 receipted, segment 1
         // not — its wire shape must omit provider_receipt for the latter.
+        // もう一つの配送は進行中で、セグメント 0 のみ受領済み、セグメント 1 は未受領である。
+        // 後者の通信上の表現からは provider_receipt を省く。
         deliveryRepository.findOrCreate(new com.alibaba.qwen.code.managedagent.contracts.persistence.ChannelDeliveryRepository.ChannelDelivery(
                 channelTenant, "mail-1", "delivery-2", "delivery-2:0", 0, "planned", null, 1000, 1000, 2));
         deliveryRepository.transition(channelTenant, "mail-1", "delivery-2", "planned", "sending", null);
@@ -3059,6 +3138,9 @@ class ManagedAgentApiContractTest {
         // gmt_create and the route orders by delivery_id DESC, so data[0] is
         // delivery-2. A list projection serving a wrong-but-valid state must
         // red here, not pass on row count alone.
+        // 通信上の状態は配列の位置ではなく ID で確認する。フィクスチャーの 2 行は gmt_create が同じで、
+        // ルートは delivery_id DESC で並べるため data[0] は delivery-2 になる。有効な値でも実際とは
+        // 異なる状態を返す一覧射影は、件数だけで合格せず、ここで失敗する必要がある。
         JsonNode listed = StreamSupport.stream(
                 deliveries.path("data").spliterator(), false)
                 .filter(row -> "delivery-1".equals(row.path("id").asText()))
@@ -3066,6 +3148,8 @@ class ManagedAgentApiContractTest {
         assertThat(listed.path("state").asText()).isEqualTo("delivered");
         // The in-flight row's state must be pinned too: a projection serving a
         // constant "delivered" would otherwise survive on the terminal row alone.
+        // 進行中の行の状態も明示的に確かめる。終端行だけでは、常に delivered を返す誤った射影を検出でき
+        // ない。
         JsonNode inflightRow = StreamSupport.stream(
                 deliveries.path("data").spliterator(), false)
                 .filter(row -> "delivery-2".equals(row.path("id").asText()))
@@ -3096,6 +3180,8 @@ class ManagedAgentApiContractTest {
                 .isEqualTo("<m1@example.com>");
         // The in-flight delivery serves a non-empty segments array, and the
         // unreceipted segment omits provider_receipt entirely (NON_NULL).
+        // 進行中の配送は空でない segments 配列を返し、受領前のセグメントでは provider_receipt フィールド
+        // 自体を省略する（NON_NULL）。
         JsonNode inflight = json(exchange(drift, "getAgentChannelDelivery",
                 200, get("/v1/agent-channels/{id}/deliveries/{d}", "mail-1",
                         "delivery-2").header(TENANT, channelTenant)
@@ -3138,6 +3224,8 @@ class ManagedAgentApiContractTest {
                         .get(sessionId));
         // The fixture Harness runs one Turn per Session, so the second Turn
         // is written as a failed dispatch would leave it.
+        // フィクスチャーの Harness が実行するのは Session ごとに一つの Turn なので、二つ目はディスパッチ
+        // に失敗した場合と同じ状態で書き込む。
         String second = "turn_" + UUID.randomUUID().toString()
                 .replace("-", "");
         jdbc.update("INSERT INTO ma_turn (tenant_id, session_id,"
@@ -3262,6 +3350,7 @@ class ManagedAgentApiContractTest {
                 .getContentAsString(StandardCharsets.UTF_8));
         long snapshotThrough = items.get("snapshot_through_sequence").asLong();
         // Events name the Items and Parts that the Snapshot holds.
+        // イベントは Snapshot が保持する Item と Part を識別する。
         Map<String, Set<String>> parts = new TreeMap<>();
         items.get("data").forEach(item -> {
             Set<String> ids = parts.computeIfAbsent(item.get("id").asText(),
@@ -3341,6 +3430,9 @@ class ManagedAgentApiContractTest {
         // the metadata widening must conform to the published
         // WebShellSubmitRequest: re-tightening WebShellMetadata (or the
         // request's additionalProperties) turns this red.
+        // メタデータ拡張の統合テストが /turns/submit に送る本体は、そのまま公開中の
+        // WebShellSubmitRequest に適合する必要がある。WebShellMetadata またはリクエストの
+        // additionalProperties を再び制限すると、ここで失敗する。
         assertThat(CONTRACT.validate(
                 "#/components/schemas/WebShellSubmitRequest",
                 objectMapper.readTree("""
@@ -3388,6 +3480,8 @@ class ManagedAgentApiContractTest {
         // Every published copy of the budget states the same three
         // enforced numbers: the aggregate, the per-block cap and the
         // durable-record ceiling.
+        // 公開されているすべての上限の説明が、実際に適用する三つの数値（合計、ブロックごとの上限、
+        // 永続レコードの上限）で一致する。
         long publishedAggregate = 0, publishedBlock = 0, publishedKib = 0;
         for (String schema : List.of("CreateSessionRequest",
                 "InputMessageEventRequest", "WebShellCreateRequest",
@@ -3424,6 +3518,8 @@ class ManagedAgentApiContractTest {
 
         // The enforced numbers are read out of the 400s the server
         // returns, so no copy of either constant lives in this test.
+        // 実際に適用された数値は、サーバーが返す 400 応答から取得する。このテストにはどちらの定数も複製
+        // しない。
         String block = "{\"type\":\"input_text\",\"text\":\""
                 + "x".repeat((int) publishedBlock) + "\"}";
         String oversizedInput = (block + ",").repeat(4) + block;
@@ -3444,6 +3540,8 @@ class ManagedAgentApiContractTest {
         // The public events route enforces the same budget, not just the
         // WebShell one; there the idempotency key travels in the
         // Idempotency-Key header instead of the body.
+        // 同じ上限は WebShell だけでなく公開イベントのルートにも適用する。公開イベントでは冪等性キーを
+        // 本体ではなく Idempotency-Key ヘッダーに載せる。
         MockHttpServletResponse publicRefusal = mvc.perform(
                         post("/v1/agents/sessions/{id}/events", sessionId)
                                 .header(TENANT, tenant)
@@ -3467,6 +3565,8 @@ class ManagedAgentApiContractTest {
 
         // One block at published+1 characters stays under the aggregate,
         // so this 400 can only come from the per-block cap.
+        // 一つのブロックを公開上限より 1 文字長くしても合計の上限には達しない。この場合の 400 はブロック
+        // 単位の制限によるものと特定できる。
         String overCap = "{\"idempotencyKey\":\"budget-block\","
                 + "\"sessionId\":\"" + sessionId + "\",\"input\":["
                 + "{\"type\":\"input_text\",\"text\":\""
@@ -3488,6 +3588,10 @@ class ManagedAgentApiContractTest {
         // String.length()-based cap would refuse what the schema admits.
         // Each arm submits to its own session: a second submit while a Turn
         // is active is a 409, not a budget decision.
+        // 計数単位は公開済みの maxLength と同じコードポイントである。絵文字 600,000 個のブロックは
+        // UTF-16 で 1,200,000 コード単位になるため、String.length() で上限を判定するとスキーマが認める
+        // ものまで拒否してしまう。各ケースは別々の Session に送信する。進行中の Turn がある状態で再送
+        // すると 409 になり、サイズ制限の判定を確認できないためである。
         String emojiBlock = "{\"type\":\"input_text\",\"text\":\""
                 + "\uD83D\uDE00".repeat(600_000) + "\"}";
         mvc.perform(post(WEB_SHELL + "/turns/submit").header(TENANT, tenant)
@@ -3499,6 +3603,8 @@ class ManagedAgentApiContractTest {
         // 2,000,001 code points stay inside the 4,000,000 aggregate but are
         // 4,000,002 UTF-16 units: admitted only when the aggregate counts
         // code points too.
+        // 2,000,001 コードポイントは合計上限 4,000,000 以内だが、UTF-16 では 4,000,002 コード単位に
+        // なる。合計もコードポイントで数えている場合だけ受け入れられる。
         String emojiThird = "{\"type\":\"input_text\",\"text\":\""
                 + "\uD83D\uDE00".repeat(666_667) + "\"}";
         mvc.perform(post(WEB_SHELL + "/turns/submit").header(TENANT, tenant)
@@ -3639,6 +3745,7 @@ class ManagedAgentApiContractTest {
         String turnId = input.get("turn_id").asText();
         int cancels = awaitHeldTurn();
         // A lost response replays the same operation, whatever its latest stage.
+        // 応答が失われても、操作が現在どの段階にあっても、同じ操作を再生する。
         JsonNode retry = json(exchange(drift, "postSessionEvent", 202,
                 post("/v1/agents/sessions/{id}/events", sessionId)
                         .header(TENANT, tenant)
@@ -3661,6 +3768,7 @@ class ManagedAgentApiContractTest {
         assertThat(cancel.get("delivery_state").asText()).isEqualTo("pending");
         settleCancelledTurn(tenant, sessionId, cancels);
         // Each id resolves through the operation query to its own command.
+        // 各 ID から操作を照会すると、それぞれのコマンドを取得できる。
         for (var expected : Map.of(operationId, "submit_input", cancelId,
                 "cancel").entrySet()) {
             JsonNode operation = json(exchange(drift, "getSessionCwdOperation",
@@ -3672,6 +3780,7 @@ class ManagedAgentApiContractTest {
             assertThat(operation.get("status").asText()).isEqualTo("completed");
         }
         // The fixture Harness serves one Turn per Session, so use a fresh Session.
+        // フィクスチャーの Harness は Session ごとに一つの Turn を処理するため、新しい Session を使う。
         String plainId = json(exchange(drift, "createSession", 202,
                 post("/v1/agents/sessions").principal(actor(tenant)).header(TENANT, tenant)
                         .header(IDEMPOTENCY_KEY, "durable-on-plain-create"),
@@ -3717,6 +3826,8 @@ class ManagedAgentApiContractTest {
         String id = "ext_11111111-1111-4111-8111-111111111111";
         // Must stay unknown to the seeded configuration, whose fixture command
         // carries the 11111111 operationId.
+        // 初期設定のフィクスチャーコマンドが持つ operationId は 11111111 である。ここで使う識別子はその
+        // 設定にとって未知でなければならない。
         String operation = "22222222-2222-4222-8222-222222222222";
         String digest = "a".repeat(64);
         String encodedManifest = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(("{\"schemaVersion\":1,\"compilerVersion\":1,"
@@ -3821,6 +3932,10 @@ class ManagedAgentApiContractTest {
      * its hook component as degraded, so the management snapshot exchanges
      * schema-validate the additive degradedComponents map against the closed
      * published schema.
+     *
+     * 唯一のパッケージがフックコンポーネントを劣化状態と報告する、有効な拡張設定をコミットする。
+     * 管理用 Snapshot をやり取りする際、追加された degradedComponents マップが、未定義のフィールドを
+     * 許さない公開スキーマに適合するかを検証する。
      */
     private void seedDegradedExtensionConfiguration(String tenant, String sessionId) throws Exception {
         ExtensionRecordJournal journal = new ExtensionRecordJournal(
@@ -3929,6 +4044,7 @@ class ManagedAgentApiContractTest {
         if (body != null) {
             request.contentType(MediaType.APPLICATION_JSON).content(body);
             // Error probes send invalid bodies on purpose.
+            // エラーの検査では、意図的に不正なリクエスト本体を送る。
             if (expectedStatus < 300) {
                 collect(drift, "request " + operationId, CONTRACT.validate(
                         CONTRACT.requestPointer(operation),
@@ -4027,6 +4143,7 @@ class ManagedAgentApiContractTest {
     }
 
     // An expired cursor gets one resync frame, after which the stream ends.
+    // 期限切れのカーソルには再同期用フレームを一つ返し、その後ストリームを終了する。
     private void checkResync(Map<String, String> drift, String operationId,
             String eventSchema, MockHttpServletResponse response)
             throws Exception {
@@ -4087,6 +4204,7 @@ class ManagedAgentApiContractTest {
     }
 
     // Raises the floor of a fresh Session to its Snapshot and reads below it.
+    // 新しい Session の読み取り可能な下限をその Snapshot まで引き上げ、その下限より前を読み取る。
     private void checkReplayFloor(Map<String, String> drift, String tenant)
             throws Exception {
         String sessionId = json(exchange(drift, "createSession", 202,
@@ -4300,6 +4418,9 @@ class ManagedAgentApiContractTest {
     // mutate anonymously afterwards: restore the historical shared state right
     // after the create so the anonymous arms keep exercising the legacy
     // tenant-wide authority instead of the new owner-only one.
+    // 作成には信頼済みのアクターが必要だが、従来の契約の読み取りと更新を検証する後続のケースは匿名で
+    // 実行する。作成直後にフィクスチャーを従来の共有状態へ戻し、これらのケースが以前からあるテナント
+    // 全体の権限を引き続き検査するようにする。新しい所有者限定の権限は別の条件である。
     private void legacyState(String tenant, String sessionId) {
         jdbc.update("UPDATE ma_session SET owner_only = 0 WHERE tenant_id = ? AND session_id = ?"
                 + " AND memory_store_id IS NULL", tenant, sessionId);
@@ -4312,6 +4433,10 @@ class ManagedAgentApiContractTest {
         // mapped for the spec-drift assertions. The relay runs the real
         // Session admission; only the binding lookup is mocked. The actor-scope
         // 403 probe is answered by TenantContextFilter before routing.
+        // ターミナルチケットのルートには Broker が必要だが、このコンテキストでは Runtime Broker
+        // を無効にしている。仕様とのずれを検出するためコントローラーをここで登録し、ルートを利用できる
+        // ようにする。リレーは実際の Session の受け入れ処理を使い、バインディングの検索だけをモックに
+        // する。アクタースコープの 403 はルーティングの前に TenantContextFilter が返す。
         @Bean
         public TerminalTicketController contractTerminalTicket(
                 com.alibaba.qwen.code.managedagent.session.ManagedAgentService sessions,

@@ -31,6 +31,9 @@ describe('resolveWorkflowSizeGuidelineSetting', () => {
       isDefault: true,
     });
     // A typo in a settings file must not silently drop the guideline.
+    //
+    // 日本語
+    // 設定ファイルの入力ミスで、知らないうちに目安が適用されなくなることを防ぎます。
     expect(resolveWorkflowSizeGuidelineSetting('huge')).toEqual({
       size: 'medium',
       isDefault: true,
@@ -80,6 +83,10 @@ describe('buildWorkflowSizeGuidelineParagraph', () => {
 describe('buildWorkflowSizeGuidelineChangeNotice', () => {
   // The description was built at startup and still carries the old value, so
   // the reminder has to say which one wins.
+  //
+  // 日本語
+  // 説明は起動時に組み立てており古い値のままなので、
+  // 通知ではどちらの値を優先するか明示する必要があります。
   it('says the new guideline replaces the one in the description', () => {
     const notice = buildWorkflowSizeGuidelineChangeNotice({
       size: 'large',
@@ -185,6 +192,10 @@ describe('evaluateWorkflowSize', () => {
 
   // A fan-out queues everything before anything settles; the assumption is
   // what lets it be flagged before it has spent the tokens it will spend.
+  //
+  // 日本語
+  // 並列処理では、一件も完了していない時点で全ての実行をキューに入れます。
+  // この前提で、実際に消費するトークンを使い切る前に規模の警告を出せます。
   it('projects with the per-agent assumption before any agent settles', () => {
     const warning = evaluateWorkflowSize(
       { scheduledAgents: 22, settledAgents: 0, tokensSpent: 0 },

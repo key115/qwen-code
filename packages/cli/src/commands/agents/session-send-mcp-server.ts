@@ -9,6 +9,9 @@
  * `qwen agents session-send-mcp` runs (see session-send-mcp.ts). Nothing
  * here writes to stdout except the MCP transport.
  */
+// session_send の標準入出力 MCP サーバー本体。
+// qwen agents session-send-mcp を実行したときだけ読み込む（session-send-mcp.ts 参照）。
+// 標準出力に書き込むのは MCP の通信処理だけ。
 
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
@@ -64,6 +67,7 @@ function createSessionSendMcpServer(
 }
 
 /** Serves `session_send` on stdio until the client goes away. */
+// クライアントが切断するまで、標準入出力経由で session_send を提供する。
 export async function runSessionSendMcp(
   url: string,
   env: NodeJS.ProcessEnv = process.env,
@@ -72,6 +76,7 @@ export async function runSessionSendMcp(
   const transport = new StdioServerTransport();
   // Resolve only when the client goes away: the CLI exits as soon as a
   // subcommand handler returns.
+  // サブコマンドのハンドラーが戻ると CLI が終了するため、クライアントが切断するまで完了させない。
   const closed = new Promise<void>((resolve) => {
     server.server.onclose = () => resolve();
     process.stdin.once('end', () => resolve());

@@ -19,6 +19,16 @@ import org.junit.jupiter.api.Test;
 // test tree. The property is restored after each test because surefire
 // reuses one fork for the module and the witness sizes its fleet from
 // carrierCount() at call time.
+// 検証用コードがスケジューラーのプロパティを 10 進数で読むことを確認する。
+// JDK は jdk.virtualThreadScheduler.parallelism を 10 進数で解釈するが、
+// Integer.getInteger は Integer.decode を使うため、「0100」を正しく 100 と読めることが
+// 重要になる。ストリーム数の過小評価だけは、このピン留め検証では検出できない。
+// 不正な値なら NumberFormatException を送出する。JDK 自身もスケジューラー初期化
+// 時に parseInt を直接呼び出し、その場で失敗するため、ここだけ寛容に読んでも検証を
+// 実行できない JVM でストリーム数を誤るだけである。runtime-broker の CarrierCountTest でも
+// 同じ読み取りを確認しているが、このモジュールからはそのテストを参照できない。
+// Surefire はモジュール内で同じフォークを再利用し、検証コードは呼び出し
+// 時の carrierCount() からストリーム数を決めるため、各テスト後にプロパティを元に戻す。
 final class HarnessEventStreamCarrierCountTest {
     private static final String KEY =
             "jdk.virtualThreadScheduler.parallelism";
@@ -42,6 +52,7 @@ final class HarnessEventStreamCarrierCountTest {
     void readsTheSchedulerPropertyBaseTen() {
         System.setProperty(KEY, "0100");
         // Integer.getInteger would decode this as octal 64.
+        // Integer.getInteger ならこの値を 8 進数とみなし、64 と読む。
         assertEquals(100, HarnessEventStreamPinningTest.carrierCount());
     }
 

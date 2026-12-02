@@ -40,7 +40,9 @@ import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.*;
 
-/** Same physical-holder assertions run on Spring/H2 and the MySQL integration channel. */
+/** Same physical-holder assertions run on Spring/H2 and the MySQL integration channel.
+ * 物理的な保持者に関する同じ検査を Spring/H2 と MySQL の統合経路で実行する。
+ */
 public final class WorkspaceRecoveryContract {
     private WorkspaceRecoveryContract() { }
 
@@ -92,6 +94,7 @@ public final class WorkspaceRecoveryContract {
         assertThat(authority.hasPendingRewind(second.session())).isTrue();
         other.endRewind(fixture.session.workspace(), second.session());
         // A locally released lifecycle row does not prove its physical membership ended.
+        // ライフサイクル行がローカルで解放されたことは、物理的なメンバーシップの終了を証明しない。
         fixture.sessions.compareAndSet(second.session(), second.session().withState(RuntimeSessionRecord.State.RELEASED, Instant.now()));
         assertThatThrownBy(() -> authority.holdForMaintenance(fixture.session.workspace(), maintenance.childWorkspaceId(), 1))
                 .isInstanceOf(RuntimeBrokerException.class);
@@ -292,6 +295,9 @@ public final class WorkspaceRecoveryContract {
         // names the original storage. Its live claim survives the later
         // registry change; that change cannot authorize a new child.
         // Unique per run: the contract may run twice against one database.
+        // 親が元のストレージを指す間に独立した保守作業を受け付ける。有効な操作権は後のレジストリ変更を
+        // またいで存続するが、その変更は新しい子を認可しない。契約を同一 DB に2回実行する可能性がある
+        // ため、値は実行ごとに一意にする。
         var childStore = new JdbcChildWorkspaceStore(jdbc,
                 new org.springframework.jdbc.datasource.DataSourceTransactionManager(source));
         var admitted = childStore.admit(fixture.tenant, fixture.session.sessionId(), UUID.randomUUID().toString(),
@@ -322,6 +328,8 @@ public final class WorkspaceRecoveryContract {
 
         // A child Workspace maintenance hold (#13753 I1) is not the lost
         // binding's: a retried release passes it by and leaves it held.
+        // 子 Workspace の保守用保持（#13753 I1）は失われたバインディングのものではない。
+        // 再試行した解放はそれを飛ばし、保持を維持する。
         String maintenance = claimed.childWorkspaceId();
         String maintenanceStep = authority.holdForMaintenance(fixture.session.workspace(), maintenance, 1);
         authority.releaseLost(nextClaim);
@@ -334,6 +342,8 @@ public final class WorkspaceRecoveryContract {
         authority.releaseMaintenance(fixture.session.workspace(), maintenance, 1, maintenanceStep);
 
         // The first clear is committed. Retry after a new holder arrives must not erase it.
+        // 最初の解除はコミット済みである。新たな保持者が現れた後の再試行で、その保持者を消してはなら
+        // ない。
         authority.claim(fixture.session.workspace(), rival.session());
         authority.releaseLost(nextClaim);
         authority.assertHeld(fixture.session.workspace(), rival.session());

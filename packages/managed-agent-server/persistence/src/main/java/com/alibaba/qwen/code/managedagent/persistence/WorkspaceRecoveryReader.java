@@ -26,7 +26,7 @@ import static com.alibaba.qwen.code.managedagent.contracts.workspace.WorkspaceRe
 import static com.alibaba.qwen.code.managedagent.contracts.workspace.WorkspaceRecoveryProtocol.positive;
 import static com.alibaba.qwen.code.managedagent.contracts.workspace.WorkspaceRecoveryProtocol.text;
 
-/** Original authority reads without acquiring, renewing or quarantining anything. */
+/** Original authority reads without acquiring, renewing or quarantining anything. （取得、更新、隔離のいずれも行わずに元の権限を読み取る。） */
 final class WorkspaceRecoveryReader {
     private static final ObjectMapper JSON = new ObjectMapper();
 
@@ -111,6 +111,8 @@ final class WorkspaceRecoveryReader {
                                 "managed-tool-result-page").contains(text(ref, "kind"))
                         // Digest-addressed agent configuration resources never
                         // commit; they stay PUBLISHED for their whole life.
+                        // ダイジェストで指定するエージェント設定リソースはコミットされず、存続期間を通じて
+                        // PUBLISHED のままである。
                         || "managed-agent-instructions".equals(text(ref, "kind"))
                                 && number(row, "byte_length") >= 0
                                 && number(row, "byte_length") <= ManagedSessionStoreModels.MAX_AGENT_INSTRUCTIONS_BYTES
@@ -132,6 +134,10 @@ final class WorkspaceRecoveryReader {
                     // REFERENCED and marks the cataloged object COLLECTED in the same
                     // transaction; that marker is the positive evidence separating a
                     // collected row from an unexplained byte loss, which stays fail-closed.
+                    // 公開の回収処理は状態を REFERENCED に保ってインラインのバイト列を解放し、
+                    // 同じトランザクションでカタログ上のオブジェクトを COLLECTED にする。この印が回収済みの行
+                    // を識別する積極的な証拠になる。理由の分からないデータ消失とは区別し、後者では引き続き安全
+                    // 側に倒す。
                     Long collected = jdbc.queryForObject("SELECT COUNT(*) FROM ma_resource"
                                     + " WHERE scope_ref = ? AND resource_id = ? AND capture_state = 'COLLECTED'",
                             Long.class, scope(head), text(ref, "resourceId"));
@@ -187,6 +193,9 @@ final class WorkspaceRecoveryReader {
         // A COLLECTED object is the publication collector's positive freed-marker, so the
         // byte loss is permanent: name the terminal resource_collected rather than
         // publication_object_unverified, which never moves the capture out of CAPTURING.
+        // COLLECTED は公開の回収処理が実際にデータを解放した印であり、失われたバイト列は復元できない。
+        // 終端の resource_collected として伝える。publication_object_unverified のままではキャプチャが
+        // CAPTURING から抜け出せない。
         check("VERIFIED".equals(row.get("state")),
                 "COLLECTED".equals(row.get("state")) ? "resource_collected" : "publication_object_unverified");
         long length = number(row, "byte_length");

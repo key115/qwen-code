@@ -201,6 +201,8 @@ const ExpandedSubagentProgress: React.FC<{
   // Start retaining the live suffix before the disk-read effect below runs.
   // This closes the window where a message could arrive after the snapshot but
   // before the expanded view subscribes to live task updates.
+  // 後続のディスク読み込みエフェクトより先に、新しく届く末尾のメッセージを保持し始める。
+  // スナップショット取得後、展開表示がタスクの更新を購読するまでの到着分も取りこぼさないようにする。
   useEffect(() => {
     if (!registry || !registryTaskId || !hasRegistryTask) return undefined;
     return registry.acquireTranscriptViewer(registryTaskId);
@@ -230,6 +232,10 @@ const ExpandedSubagentProgress: React.FC<{
   // and cannot be patched in place. Track all viewers sharing this renderer and
   // replay once after their initial load batch settles. Terminal refreshes,
   // newly added viewers, and live messages stay on the normal diff path.
+  // 展開時の仮表示だけですでに端末より高くなることがある。
+  // 完全な記録が届いたとき、画面より上の行は端末のスクロール履歴に入っており、その場では書き換えられない。
+  // 同じ描画先を使うビューをすべて追跡し、一連の初回読み込みが落ち着いた後で一度だけ再描画する。
+  // 端末の再表示、新たに追加したビュー、新着メッセージは通常の差分経路を使う。
   useLayoutEffect(() => {
     if (!shouldLoadTranscript || initialTranscriptLoadCompleteRef.current) {
       return;
@@ -398,6 +404,7 @@ export const SubagentGroupDisplay: React.FC<SubagentGroupDisplayProps> = ({
     if (isExpandable && overflowActions) {
       // Register with the global overflow system so the detailed transcript
       // hint appears in the sticky footer.
+      // 固定フッターに詳細な会話記録の案内を出すため、全体のあふれ表示の仕組みに登録する。
       overflowActions.addOverflowingId(overflowId);
     }
     return () => {
@@ -419,6 +426,7 @@ export const SubagentGroupDisplay: React.FC<SubagentGroupDisplayProps> = ({
   );
 
   // Progress events use the agent color for the group border and name badge.
+  // 進捗イベントでは、グループの枠線と名前のバッジにエージェントの色を使う。
   const agentColor = (() => {
     for (const tc of toolCalls) {
       if (isSubagentProgress(tc.resultDisplay) && tc.resultDisplay.color) {
@@ -667,6 +675,7 @@ export const SubagentGroupDisplay: React.FC<SubagentGroupDisplayProps> = ({
         const collapsedState = getCollapsedAgentState(toolCall);
 
         // Collapsed View: Show single compact line per agent
+        // 折りたたみ表示では各エージェントを簡潔な 1 行で示す。
         if (!isExpanded) {
           let content = 'Starting...';
           let formattedArgs: string | undefined;
@@ -695,9 +704,11 @@ export const SubagentGroupDisplay: React.FC<SubagentGroupDisplayProps> = ({
           } else if (lastActivity) {
             // Match expanded view logic exactly:
             // Primary text: displayName || content
+            // 展開表示と同じ規則を使い、主要テキストは displayName があればそれを、なければ content を使う。
             content = lastActivity.displayName || lastActivity.content;
 
             // Secondary text: description || formatToolArgs(args)
+            // 補足テキストは description があればそれを、なければ formatToolArgs(args) を使う。
             if (lastActivity.description) {
               formattedArgs = lastActivity.description;
             } else if (lastActivity.type === 'tool_call' && lastActivity.args) {
@@ -728,6 +739,7 @@ export const SubagentGroupDisplay: React.FC<SubagentGroupDisplayProps> = ({
         }
 
         // Expanded View: Render full history
+        // 展開時は履歴全体を描画する。
         return (
           <Box
             key={toolCall.callId}

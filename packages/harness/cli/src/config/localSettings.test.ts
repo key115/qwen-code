@@ -240,6 +240,8 @@ describe('settings-backed MCP writes', () => {
   it('returns the entry the transaction actually deleted after a concurrent rewrite', () => {
     // Loaded as A; another process has since rewritten it to B, which is
     // what the delete transaction reads and removes.
+    // 最初の読み込み時の値は A だが、その後ほかのプロセスが B に書き換えている。
+    // 削除トランザクションが読み込んで削除するのは B。
     const loaded = {
       settings: { mcpServers: { svc: { url: 'https://a.example.com' } } },
       originalSettings: { mcpServers: { svc: { url: 'https://a.example.com' } } },

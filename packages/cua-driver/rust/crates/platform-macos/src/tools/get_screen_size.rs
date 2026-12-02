@@ -14,6 +14,7 @@ static DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
 fn def() -> &'static ToolDef {
     DEF.get_or_init(|| ToolDef {
         // Matches `GetScreenSizeTool.swift` description verbatim.
+        // `GetScreenSizeTool.swift` の説明文と一字一句同じ。
         name: "get_screen_size".into(),
         description: "Return the logical size of the main display in points plus its backing \
             scale factor. Agents click in points; Retina displays have scale_factor 2.0. \
@@ -42,6 +43,7 @@ impl Tool for GetScreenSizeTool {
         match main_screen_size() {
             Some((w, h, scale)) => {
                 // Matches Swift text format 1:1.
+                // テキスト形式は Swift と完全に一致する。
                 ToolResult::text(format!("✅ Main display: {w}x{h} points @ {scale}x"))
                     .with_structured(serde_json::json!({
                         "width": w, "height": h, "scale_factor": scale,
@@ -58,10 +60,18 @@ impl Tool for GetScreenSizeTool {
 /// The previous NSScreen-based implementation required `MainThreadMarker::new()`
 /// which always returns `None` on async tokio threads, causing the tool to
 /// return an error even when a display is attached.
+///
+/// CoreGraphics から `(width_points, height_points, backing_scale_factor)` を
+/// 返す。どのスレッドからでも安全に呼べる（AppKit のメインスレッドは不要）。
+///
+/// 以前の NSScreen を使う実装では `MainThreadMarker::new()` が
+/// 必要だったが、非同期の tokio スレッドでは常に `None` が返った。
+/// このためディスプレイが接続されていてもツールがエラーを返していた。
 pub(crate) fn main_screen_size() -> Option<(i64, i64, f64)> {
     use core_graphics::display::{CGDisplayBounds, CGMainDisplayID};
 
     // SAFETY: CGMainDisplayID / CGDisplayBounds are thread-safe CG APIs.
+    // CGMainDisplayID と CGDisplayBounds はスレッドセーフな CG API である。
     let display_id = unsafe { CGMainDisplayID() };
     if display_id == 0 {
         return None;
@@ -78,6 +88,8 @@ pub(crate) fn main_screen_size() -> Option<(i64, i64, f64)> {
 }
 
 /// Return the current display mode's backing-pixel to point ratio.
+///
+/// 現在のディスプレイモードの、1ポイント当たりの実ピクセル数を返す。
 pub(crate) fn get_backing_scale(display_id: u32) -> f64 {
     use core_graphics::display::CGDisplay;
 
@@ -93,6 +105,7 @@ fn backing_scale_from_widths(point_width: u64, pixel_width: u64) -> f64 {
     }
     let ratio = pixel_width as f64 / point_width as f64;
     // Round to nearest 0.5 to avoid floating point noise.
+    // 浮動小数点演算の誤差を避けるため、最も近い 0.5 刻みの値に丸める。
     (ratio * 2.0).round() / 2.0
 }
 

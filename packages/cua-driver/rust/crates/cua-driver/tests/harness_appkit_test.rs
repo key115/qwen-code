@@ -21,6 +21,32 @@
 //!
 //! The macOS lane preflight verifies the installed daemon identity and TCC
 //! grants before these tests run. Missing fixtures or AX trees fail here too.
+//!
+//! Swift 製アプリ CuaTestHarness.AppKit を対象とした統合テスト。
+//!
+//! macOS 上で AppKit を使うアプリについて、`harness_wpf_test.rs` に相当するテストを行う。
+//! ハーネスアプリのソースは `packages/cua-driver/tests/fixtures/apps/macos/appkit` に
+//! あり、`packages/cua-driver/tests/fixtures/build/macos.sh` が
+//! ビルド結果を `packages/cua-driver/rust/test-apps/harness-appkit/` に配置する。
+//!
+//! テストシナリオ（`packages/cua-driver/tests/fixtures/shared/scenarios.json`
+//! の `appkit` セクションを参照）。
+//! - counter は NSButton の AXPress を実行し、カウンターが増えることを確認する。
+//! - text_body は get_window_state で既知のマーカーテキストを取得する。
+//! - text_input は NSTextField に type_text で入力し、
+//! 同じ内容を表示するラベルが更新されることを確認する。
+//! - click_target は NSView が right_click と double_click を認識することを確認する。
+//! - scroll_target はスクロールで VerticalOffset ラベルが更新されることを確認する。
+//! - ns_menubar はメインメニューバーの項目を
+//! 列挙できることを確認する。macOS 固有のシナリオ。
+//!
+//! ローカルでは `packages/cua-driver/tests/fixtures/build/macos.sh`
+//! によるビルド後、上記の Cargo コマンドで実行する。
+//!
+//! テストには `#[ignore]` が付いており、通常の `cargo test` では実行されない。
+//!
+//! macOS のテスト環境は事前確認で、インストールされたデーモンの識別情報と TCC の許可を
+//! 検証する。フィクスチャーや AX ツリーを取得できない場合もこのテストは失敗する。
 
 #![cfg(target_os = "macos")]
 
@@ -38,6 +64,7 @@ use cua_driver_testkit::sentinel::run_with_background_oracles;
 use cua_driver_testkit::{Driver, McpDriver, ToolResponse};
 
 // ── paths ────────────────────────────────────────────────────────────────────
+// パス
 
 fn harness_app() -> PathBuf {
     if let Ok(p) = std::env::var("HARNESS_APPKIT_APP") {
@@ -54,6 +81,7 @@ fn harness_exe() -> PathBuf {
 }
 
 // ── harness fixture ──────────────────────────────────────────────────────────
+// ハーネスのフィクスチャー
 
 struct Harness {
     _app: Child,
@@ -74,6 +102,8 @@ impl Harness {
         // Launch the binary directly (not via `open`) so we control the pid
         // and can kill it cleanly on Drop. The app still installs an AppKit
         // window via NSApp.run().
+        // `open` を介さずバイナリを直接起動することで、PID を把握し、Drop 時に確実に
+        // 終了できる。アプリはこの場合も NSApp.run() で AppKit ウィンドウを開く。
         let mut command = Command::new(&exe);
         command.stdout(Stdio::null()).stderr(Stdio::null());
         if let Some(path) = command_oracle {
@@ -84,6 +114,7 @@ impl Harness {
             .unwrap_or_else(|error| panic!("launch AppKit harness {exe:?}: {error}"));
         let pid = app.id();
         // Settle for window creation + activation.
+        // ウィンドウの作成とアクティブ化が完了するまで少し待つ。
         std::thread::sleep(Duration::from_millis(800));
         Self { _app: app, pid }
     }
@@ -98,6 +129,7 @@ impl Drop for Harness {
 }
 
 // ── window / element helpers ─────────────────────────────────────────────────
+// ウィンドウと要素の補助関数
 
 fn snapshot_elements(driver: &mut McpDriver, pid: u32, window_id: u64) -> ToolResponse {
     driver.call(
@@ -208,6 +240,7 @@ fn run_background_case_targeting(
 }
 
 // ── tests ────────────────────────────────────────────────────────────────────
+// テスト
 
 #[test]
 #[ignore]
@@ -240,11 +273,18 @@ fn harness_appkit_smoke() {
             // identifiers are actually propagated (Buttons and TextFields).
             // NSMenuItem behaves like the static leaves here: its title is
             // exposed, but setAccessibilityIdentifier is not.
+            // AppKit の AX には、harness_wpf_test.rs::harness_wpf_smoke に記載した WPF と
+            // 同様の特性がある。ラベルとして使う NSTextField やほかの AXStaticText の
+            // 末端要素では、setAccessibilityIdentifier の値が AX ツリーの識別子に
+            // 反映されない。ラベルは表示テキストを確認し、AX の ID は実際に識別子が反映される
+            // 操作可能なボタンとテキストフィールドだけで検証する。NSMenuItem も同様で、
+            // タイトルは取得できるが setAccessibilityIdentifier の値は取得できない。
             for aid in [
                 "wnd-main", // NSWindow
                 "btn-increment",
                 "btn-reset", // NSButton
                 "txt-input", // editable NSTextField
+                // 編集可能な NSTextField。
                 "btn-exit",
             ] {
                 assert!(
@@ -254,12 +294,15 @@ fn harness_appkit_smoke() {
             }
 
             // text_body marker carried by the visible string of the NSTextField
+            // text_body のマーカーを含むのは NSTextField の表示文字列。
             assert!(
                 text.contains("HARNESS_TEXT_MARKER_v1"),
                 "text_body marker not in AppKit snapshot"
             );
             // The two label-mode NSTextFields under click_target render as
             // AXStaticText nodes — assert on their starting text instead of ids.
+            // click_target にあるラベル用の NSTextField 二つは AXStaticText
+            // ノードとして現れるため、初期表示の文字列を検証する。
             assert!(text.contains("counter=0"), "counter label missing");
             assert!(text.contains("clicks=0"), "click_count label missing");
             assert!(
@@ -387,6 +430,9 @@ fn harness_appkit_invoke_menu_live_path() {
             // A second native process deliberately steals AppKit activation
             // and key-window status. The target menu item validates against
             // both, so an AXFocused-only implementation cannot pass this cell.
+            // 別のネイティブプロセスを意図的にアクティブにし、AppKit の
+            // キーウィンドウもそちらに移す。対象のメニュー項目は両方の状態を
+            // 確認するため、AXFocused だけに依存する実装はこのテストに合格できない。
             let _distractor = Harness::launch();
 
             let invoked = driver.call(
@@ -418,6 +464,10 @@ fn harness_appkit_invoke_menu_live_path() {
 /// text_input: type_text into the NSTextField, verify the mirror label
 /// shows the typed string. Exercises the AX type_text path
 /// (AXSetAttribute on AXValue, or CGEvent fallback).
+///
+/// text_input は NSTextField に type_text で入力し、入力内容が
+/// ラベルに反映されることを確認する。AXValue に対する AXSetAttribute、
+/// または代替の CGEvent を使う AX の type_text 経路を検証する。
 #[test]
 #[ignore]
 fn harness_appkit_text_input() {
@@ -435,6 +485,8 @@ fn harness_appkit_text_input() {
 
             // set_value via AX is the deterministic background path; type_text would
             // also work but races with cursor focus on cold-launched windows.
+            // バックグラウンドでは AX の set_value で確実に値を設定できる。type_text でも入力できるが、
+            // 新しく起動したウィンドウでは、カーソルのフォーカスが定まるタイミングと競合する。
             let resp = driver.call(
                 "set_value",
                 serde_json::json!({
@@ -636,6 +688,9 @@ fn harness_appkit_px_background_press_key_reports_honest_delivery_truth() {
                         // this negative oracle reaches the posting preflight. Without
                         // one, the earlier and equally truthful result is
                         // window_target_not_found because /usr/bin/true owns no window.
+                        // 明示的な対象を渡すと PID だけによるウィンドウの解決を通らず、送信前の検証まで進むため、
+                        // この拒否ケースを確認できる。対象を指定しなければ、/usr/bin/true はウィンドウを
+                        // 持たないので、それより前に window_target_not_found が返る。それも正しい結果である。
                         "window_id": wid,
                         "key": "return",
                         "delivery_mode": "background"
@@ -752,6 +807,9 @@ fn harness_appkit_modified_click_preserves_selection() {
 /// type_text: synthesize a keystroke into the NSTextField (CGEvent
 /// path, distinct from set_value's AX path). Verifies the keyboard
 /// dispatch chain reaches a backgrounded Cocoa text input.
+///
+/// type_text で NSTextField にキー入力を送る。set_value の AX 経路とは別の CGEvent 経路を
+/// 通り、バックグラウンドの Cocoa テキスト入力欄まで入力が届くことを確認する。
 #[test]
 #[ignore]
 fn harness_appkit_type_text_background() {
@@ -770,6 +828,9 @@ fn harness_appkit_type_text_background() {
             // Address the field through type_text itself. AXTextField does not
             // advertise AXPress, so a preparatory click would test an invalid
             // action and fail before the keyboard/value delivery path runs.
+            // type_text 自体でフィールドを指定する。AXTextField が対応する
+            // アクションに AXPress は含まれないので、先にクリックすると、
+            // キー入力や値の設定を試す前に無効なアクションとして失敗してしまう。
             let resp = driver.call(
                 "type_text",
                 serde_json::json!({
@@ -880,6 +941,9 @@ fn harness_appkit_scroll_background() {
 
 /// counter: click the increment button via element_index, verify the
 /// counter label flips from 0 to 1.
+///
+/// counter は element_index を指定して加算ボタンをクリックし、
+/// カウンターラベルが 0 から 1 に変わることを確認する。
 #[test]
 #[ignore]
 fn harness_appkit_counter() {
@@ -920,6 +984,7 @@ fn harness_appkit_counter() {
             println!("click resp: {}", click_resp.text());
 
             // Let the AppKit run-loop process the press and refresh the label.
+            // AppKit の実行ループがボタンの押下を処理し、ラベルを更新するまで待つ。
             std::thread::sleep(Duration::from_millis(200));
 
             let snap_post = snapshot_elements(driver, pid, wid);
@@ -935,6 +1000,9 @@ fn harness_appkit_counter() {
 /// Resolve the native AppKit button from a screenshot-space PX target, then
 /// deliver through the background-safe AX hit-test bridge while another app
 /// remains fully foreground.
+///
+/// スクリーンショット上のピクセル座標からネイティブの AppKit ボタンを特定し、ほかのアプリを
+/// 最前面に保ったまま、バックグラウンドで使える AX のヒットテスト経路を通じて操作する。
 #[test]
 #[ignore]
 fn harness_appkit_counter_px_background() {

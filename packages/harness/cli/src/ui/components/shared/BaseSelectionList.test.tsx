@@ -44,6 +44,7 @@ describe('BaseSelectionList', () => {
   ];
 
   // Helper to render the component with default props
+  // 既定の props でコンポーネントを描画する補助関数。
   const renderComponent = async (
     props: Partial<
       BaseSelectionListProps<
@@ -105,6 +106,7 @@ describe('BaseSelectionList', () => {
       const output = lastFrame();
 
       // Use regex to assert the structure: Indicator + Whitespace + Number + Label
+      // 印、空白、番号、ラベルの順に並ぶことを正規表現で検証する。
       expect(output).toMatch(/●\s+1\.\s+Item A/);
       expect(output).toMatch(/\s+2\.\s+Item B/);
       expect(output).toMatch(/\s+3\.\s+Item C/);
@@ -145,7 +147,7 @@ describe('BaseSelectionList', () => {
     });
 
     it('should use the activeIndex returned by the hook', async () => {
-      const { unmount } = await renderComponent({}, 2); // Active index is C
+      const { unmount } = await renderComponent({}, 2); // Active index is C（現在選択中のインデックスは C。）
 
       expect(mockRenderItem).toHaveBeenCalledWith(
         items[0],
@@ -161,9 +163,10 @@ describe('BaseSelectionList', () => {
 
   describe('Styling and Colors', () => {
     it('should apply success color to the selected item', async () => {
-      const { unmount } = await renderComponent({}, 0); // Item A selected
+      const { unmount } = await renderComponent({}, 0); // Item A selected（項目 A が選択中。）
 
       // Check renderItem context colors against the mocked theme
+      // renderItem のコンテキストが渡す色をモックテーマと照合する。
       expect(mockRenderItem).toHaveBeenCalledWith(
         items[0],
         expect.objectContaining({
@@ -176,9 +179,10 @@ describe('BaseSelectionList', () => {
     });
 
     it('should apply primary color to unselected, enabled items', async () => {
-      const { unmount } = await renderComponent({}, 0); // Item A selected, Item C unselected/enabled
+      const { unmount } = await renderComponent({}, 0); // Item A selected, Item C unselected/enabled（項目 A が選択中。項目 C は有効で、選択されていない。）
 
       // Check renderItem context colors for Item C
+      // 項目 C について renderItem のコンテキストの色を確認する。
       expect(mockRenderItem).toHaveBeenCalledWith(
         items[2],
         expect.objectContaining({
@@ -191,9 +195,10 @@ describe('BaseSelectionList', () => {
     });
 
     it('should apply secondary color to disabled items (when not selected)', async () => {
-      const { unmount } = await renderComponent({}, 0); // Item A selected, Item B disabled
+      const { unmount } = await renderComponent({}, 0); // Item A selected, Item B disabled（項目 A が選択中。項目 B は無効。）
 
       // Check renderItem context colors for Item B
+      // 項目 B について renderItem のコンテキストの色を確認する。
       expect(mockRenderItem).toHaveBeenCalledWith(
         items[1],
         expect.objectContaining({
@@ -207,9 +212,11 @@ describe('BaseSelectionList', () => {
 
     it('should apply success color to disabled items if they are selected', async () => {
       // The component should visually reflect the selection even if the item is disabled.
-      const { unmount } = await renderComponent({}, 1); // Item B (disabled) selected
+      // 無効な項目でも、選択されていれば表示に反映すること。
+      const { unmount } = await renderComponent({}, 1); // Item B (disabled) selected（無効な項目 B が選択中。）
 
       // Check renderItem context colors for Item B
+      // 項目 B について renderItem のコンテキストの色を確認する。
       expect(mockRenderItem).toHaveBeenCalledWith(
         items[1],
         expect.objectContaining({
@@ -253,6 +260,7 @@ describe('BaseSelectionList', () => {
       }));
 
       // We must increase maxItemsToShow (default 10) to see the 10th item and beyond
+      // 10 番目以降の項目まで確認するために、maxItemsToShow を既定の 10 より大きくする必要がある。
       const { lastFrame, unmount } = await renderComponent({
         items: longList,
         maxItemsToShow: 15,
@@ -261,6 +269,8 @@ describe('BaseSelectionList', () => {
 
       // Check formatting for single and double digits.
       // The implementation uses padStart, resulting in " 1." and "10.".
+      // 1 桁と 2 桁の番号の書式を確認する。
+      // 実装は padStart を使うため、「 1.」と「10.」になる。
       expect(output).toContain(' 1.');
       expect(output).toContain('10.');
       unmount();
@@ -309,10 +319,12 @@ describe('BaseSelectionList', () => {
       const output = lastFrame();
 
       // Numbered items should be 1, 2, 3 (not 2, 3, 5)
+      // 項目番号が 2、3、5 ではなく、1、2、3 と連続すること。
       expect(output).toContain('1.');
       expect(output).toContain('2.');
       expect(output).toContain('3.');
       // Should not contain numbers for headers
+      // 見出しには番号を付けないこと。
       expect(output).not.toContain('4.');
       expect(output).not.toContain('5.');
       unmount();
@@ -343,6 +355,7 @@ describe('BaseSelectionList', () => {
 
     const renderScrollableList = async (initialActiveIndex: number = 0) => {
       // Define the props used for the initial render and subsequent rerenders
+      // 初回描画とその後の再描画で使用する props を定義する。
       const componentProps: BaseSelectionListProps<
         string,
         { value: string; label: string; key: string }
@@ -369,6 +382,7 @@ describe('BaseSelectionList', () => {
         await renderWithProviders(<BaseSelectionList {...componentProps} />);
 
       // Function to simulate the activeIndex changing over time
+      // 時間の経過に伴う activeIndex の変化を模擬する関数。
       const updateActiveIndex = async (newIndex: number) => {
         vi.mocked(useSelectionList).mockReturnValue({
           activeIndex: newIndex,
@@ -399,6 +413,8 @@ describe('BaseSelectionList', () => {
 
       // Move to index 3 (Item 4). Should trigger scroll.
       // New visible window should be Items 2, 3, 4 (scroll offset 1).
+      // インデックス 3（項目 4）に移るとスクロールが発生する。
+      // 新しい表示範囲は項目 2、3、4 で、スクロールオフセットは 1。
       await updateActiveIndex(3);
 
       const output = lastFrame();
@@ -417,18 +433,20 @@ describe('BaseSelectionList', () => {
       await updateActiveIndex(4);
 
       let output = lastFrame();
-      expect(output).toContain('Item 3'); // Should see items 3, 4, 5
+      expect(output).toContain('Item 3'); // Should see items 3, 4, 5（項目 3、4、5 が見えること。）
       expect(output).toContain('Item 5');
       expect(output).not.toContain('Item 2');
 
       // Now test scrolling up: move to index 1 (Item 2)
       // This should trigger scroll up to show items 2, 3, 4
+      // 次に上方向へのスクロールを検証する。
+      // インデックス 1（項目 2）に移ると上にスクロールし、項目 2、3、4 が表示される。
       await updateActiveIndex(1);
 
       output = lastFrame();
       expect(output).toContain('Item 2');
       expect(output).toContain('Item 4');
-      expect(output).not.toContain('Item 5'); // Item 5 should no longer be visible
+      expect(output).not.toContain('Item 5'); // Item 5 should no longer be visible（項目 5 は表示されなくなること。）
       unmount();
     });
 
@@ -436,6 +454,9 @@ describe('BaseSelectionList', () => {
       // List length 10. Max items 3. Active index 9 (last item).
       // Scroll offset should be 10 - 3 = 7.
       // Visible items: 8, 9, 10.
+      // 一覧は 10 件、表示上限は 3 件。
+      // 選択中のインデックスは 9（最後の項目）。
+      // スクロールオフセットは 10 - 3 = 7 で、項目 8、9、10 が見えること。
       const { lastFrame, unmount } = await renderScrollableList(9);
 
       const output = lastFrame();
@@ -454,16 +475,17 @@ describe('BaseSelectionList', () => {
       expect(lastFrame()).toContain('Item 3');
 
       // Scroll down gradually
-      await updateActiveIndex(2); // Still within window
+      // 少しずつ下にスクロールする。
+      await updateActiveIndex(2); // Still within window（まだ表示範囲内。）
       expect(lastFrame()).toContain('Item 1');
 
-      await updateActiveIndex(3); // Should trigger scroll
+      await updateActiveIndex(3); // Should trigger scroll（スクロールが発生すること。）
       let output = lastFrame();
       expect(output).toContain('Item 2');
       expect(output).toContain('Item 4');
       expect(output).not.toContain('Item 1');
 
-      await updateActiveIndex(5); // Scroll further
+      await updateActiveIndex(5); // Scroll further（さらにスクロールする。）
       output = lastFrame();
       expect(output).toContain('Item 4');
       expect(output).toContain('Item 6');
@@ -472,7 +494,7 @@ describe('BaseSelectionList', () => {
     });
 
     it('should correctly identify the selected item within the visible window', async () => {
-      const { unmount } = await renderScrollableList(1); // activeIndex 1 = Item 2
+      const { unmount } = await renderScrollableList(1); // activeIndex 1 = Item 2（activeIndex の 1 は項目 2 を指す。）
 
       expect(mockRenderItem).toHaveBeenCalledTimes(MAX_ITEMS);
 
@@ -493,12 +515,14 @@ describe('BaseSelectionList', () => {
       const { unmount } = await renderScrollableList(5);
 
       // Item 6 (index 5) should be selected
+      // 項目 6（インデックス 5）が選択されること。
       expect(mockRenderItem).toHaveBeenCalledWith(
         expect.objectContaining({ value: 'Item 6' }),
         expect.objectContaining({ isSelected: true }),
       );
 
       // Item 4 (index 3) should not be selected
+      // 項目 4（インデックス 3）は選択されないこと。
       expect(mockRenderItem).toHaveBeenCalledWith(
         expect.objectContaining({ value: 'Item 4' }),
         expect.objectContaining({ isSelected: false }),
@@ -510,6 +534,8 @@ describe('BaseSelectionList', () => {
       // Verify that the component correctly calculates the scroll offset during the
       // initial render pass when starting with a high activeIndex.
       // List length 10, max items 3, activeIndex 9 (last item).
+      // 大きな activeIndex を指定した初回の描画で、スクロールオフセットが正しく求まることを確認する。
+      // 一覧は 10 件、表示上限は 3 件、activeIndex は 9（最後の項目）。
       const { unmount } = await renderScrollableList(9);
 
       const renderedItemValues = mockRenderItem.mock.calls.map(
@@ -518,9 +544,11 @@ describe('BaseSelectionList', () => {
 
       // Item 1 (index 0) should not be rendered if the scroll offset is correctly
       // synchronized with the activeIndex from the start.
+      // スクロールオフセットが最初から activeIndex と揃っていれば、項目 1（インデックス 0）は描画されない。
       expect(renderedItemValues).not.toContain('Item 1');
 
       // The items at the end of the list should be rendered.
+      // 一覧の末尾の項目が描画されること。
       expect(renderedItemValues).toContain('Item 8');
       expect(renderedItemValues).toContain('Item 9');
       expect(renderedItemValues).toContain('Item 10');
@@ -536,6 +564,7 @@ describe('BaseSelectionList', () => {
       const output = lastFrame();
 
       // Should show all available items (10 items)
+      // 利用可能な全 10 件の項目を表示すること。
       expect(output).toContain('Item 1');
       expect(output).toContain('Item 10');
       expect(mockRenderItem).toHaveBeenCalledTimes(10);

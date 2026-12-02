@@ -25,8 +25,10 @@ export interface SkillDefinition {
   description: string;
   location: string;
   /** Base directory for skill-relative resources and branded skill-dir substitution. */
+  // スキルからの相対パスで指定するリソースと、ブランド別のスキルディレクトリ変数を展開する際の基準ディレクトリ。
   skillRoot: string;
   /** Facts captured from the actual file source, independent of skillRoot. */
+  // skillRoot とは独立に、実際の読み込み元ファイルから取得した情報。
   resourceLocation?: {
     readonly base: string;
     readonly relativePath: string;

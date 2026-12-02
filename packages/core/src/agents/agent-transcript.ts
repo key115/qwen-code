@@ -5,6 +5,10 @@
  */
 
 /**
+ *
+ * 日本語
+ * バックグラウンドのサブエージェントごとの会話記録です。
+ * 各エージェントのファイルは <projectDir>/subagents/<sessionId>/ に並びます。agent-<id>.jsonl は ChatRecord 形式の正式なイベントログです。モデルが進捗を知るために read_file で読み、通知 XML の <output-file> もこのファイルを指します。agent-<id>.meta.json は agentType、description、親セッションと親エージェントの ID、createdAt を保持する補助ファイルです。agent-<id>.jsonl.stream は配信中の一時テキストで、記録処理を閉じると削除します。
  * @fileoverview Per-agent transcript for background subagents.
  *
  * Each background subagent produces two sibling files under
@@ -59,13 +63,18 @@ const MAX_PENDING_STREAM_BYTES = 64 * 1024;
 // Kept in sync by hand with MAX_RECENT_ACTIVITIES in background-tasks.ts.
 // That module imports patchAgentMeta from this one, so importing the constant
 // back would turn a type-only edge into a runtime import cycle.
+//
+// 日本語
+// background-tasks.ts の MAX_RECENT_ACTIVITIES と手動でそろえます。
+// メタデータを更新する patchAgentMeta をそのモジュールがここから読み込むため、
+// 逆方向に定数を読み込むと、型の依存だけだった関係が実行時の循環インポートになります。
 const MAX_PERSISTED_RECENT_ACTIVITIES = 10;
 
 export function sanitizeFilenameComponent(value: string): string {
   return value.replace(/[^a-zA-Z0-9_-]/g, '_');
 }
 
-/** Root dir holding every session's subagent transcripts: `<projectDir>/subagents/`. */
+/** Root dir holding every session's subagent transcripts: `<projectDir>/subagents/`. （全セッションのサブエージェント会話記録があるルートは <projectDir>/subagents/ です。） */
 export function getSubagentsRootDir(projectDir: string): string {
   return path.join(projectDir, 'subagents');
 }
@@ -78,6 +87,10 @@ export function getSubagentsRootDir(projectDir: string): string {
  * the task-notification XML. When a second background task kind lands (e.g. a
  * shell pool), migrate to `<projectDir>/tasks/<sessionId>/<kind>-<id>.jsonl`
  * so the namespace generalizes. Update `read-file.ts` auto-allow accordingly.
+ *
+ * 日本語
+ * 指定のセッションで全サブエージェントの会話記録を保持するディレクトリを返します。配置は <projectDir>/subagents/<sessionId>/ です。
+ * このパスはタスク通知 XML の <output-file> を通じてモデルが利用します。シェルのプールなど二種類目のバックグラウンドタスクを追加する際は、種類ごとに区別できるよう <projectDir>/tasks/<sessionId>/<kind>-<id>.jsonl へ移し、read-file.ts の自動許可も更新します。
  */
 export function getSubagentSessionDir(
   projectDir: string,
@@ -85,13 +98,17 @@ export function getSubagentSessionDir(
 ): string {
   // Sanitize sessionId defensively (UUIDs are safe; resumed/external IDs
   // could carry path-traversal bytes).
+  //
+  // 日本語
+  // sessionId をファイルパスに使う前に処理します。
+  // UUID は問題ありませんが、再開時や外部から受け取った ID でもディレクトリの範囲を守るためです。
   return path.join(
     getSubagentsRootDir(projectDir),
     sanitizeFilenameComponent(sessionId),
   );
 }
 
-/** Returns the canonical JSONL transcript path. */
+/** Returns the canonical JSONL transcript path. （正式な JSONL 会話記録のパスを返します。） */
 export function getAgentJsonlPath(
   projectDir: string,
   sessionId: string,
@@ -103,7 +120,7 @@ export function getAgentJsonlPath(
   );
 }
 
-/** Returns the sidecar metadata file path. */
+/** Returns the sidecar metadata file path. （補助メタデータファイルのパスを返します。） */
 export function getAgentMetaPath(
   projectDir: string,
   sessionId: string,
@@ -119,42 +136,54 @@ export interface AgentMeta {
   agentId: string;
   agentType: string;
   description: string;
-  /** SessionId of the user session that launched this agent. */
+  /** SessionId of the user session that launched this agent. （このエージェントを起動したユーザーセッションの SessionId です。） */
   parentSessionId: string;
-  /** Tool call in the parent session that launched this agent. */
+  /** Tool call in the parent session that launched this agent. （このエージェントを起動した親セッション内のツール呼び出しです。） */
   toolUseId?: string;
-  /** AgentId of the launching subagent for nested forks; null for top-level. */
+  /** AgentId of the launching subagent for nested forks; null for top-level. （入れ子の分岐を起動したサブエージェントの AgentId です。最上位では null です。） */
   parentAgentId: string | null;
-  /** ISO 8601 creation time. */
+  /** ISO 8601 creation time. （ISO 8601 形式の作成時刻です。） */
   createdAt: string;
   /**
    * Persisted lifecycle status. Background-resume discovery treats
    * `running` as resumable work that was interrupted by process exit.
+   *
+   * 日本語
+   * 永続化したライフサイクルの状態です。バックグラウンドの再開対象を探すとき、running はプロセスの終了で中断され、再開できる作業として扱います。
    */
   status?: 'running' | 'completed' | 'failed' | 'cancelled' | 'paused';
   /**
    * Whether the original launch ran asynchronously. Completed entries are
    * restored only when this is explicitly true so legacy foreground sidecars
    * are never exposed as reusable background agents.
+   *
+   * 日本語
+   * 当初の起動を非同期で実行したかどうかです。完了済みの項目は明示的に true の場合にだけ復元し、従来の前景起動の補助ファイルを再利用可能なバックグラウンドエージェントとして公開しないようにします。
    */
   isBackgrounded?: boolean;
-  /** Workflow children have no background registry entry to attest liveness. */
+  /** Workflow children have no background registry entry to attest liveness. （ワークフローの子には、動作中であることを確認できるバックグラウンドのレジストリ項目がありません。） */
   workflowOwner?: { pid: number; hostname: string };
-  /** Container launches use this legacy field so older readers refuse resume. */
+  /** Container launches use this legacy field so older readers refuse resume. （コンテナー内で起動した場合はこの旧フィールドを使い、古い読み取り処理も再開を拒否できるようにします。） */
   isolation?: 'worktree' | 'container';
   executionBackend?: 'container';
   workspaceIsolation?: 'worktree';
-  /** ISO 8601 timestamp of the latest lifecycle transition. */
+  /** ISO 8601 timestamp of the latest lifecycle transition. （ライフサイクルが最後に変化した時点の ISO 8601 形式の日時です。） */
   lastUpdatedAt?: string;
-  /** Resolved approval mode used when the agent was launched. */
+  /** Resolved approval mode used when the agent was launched. （エージェントの起動時に解決した承認モードです。） */
   resolvedApprovalMode?: string;
   /** Set at launch for a run that is never continued: a restart restores
+   *
+   * 日本語
+   * 続行できない実行を起動するときに理由を設定します。再起動後はこの理由を持つ、再開できないタスクとして復元します。
    * it as a task that cannot be resumed, for this reason. */
   resumeBlockedReason?: string;
   /**
    * Immutable launch-time execution policy for a restricted fork.
    * Legacy absence allows every tool except the mandatory interaction-tool
    * exclusion; an empty list means deny-all.
+   *
+   * 日本語
+   * 制限付きの分岐に対し、起動時に確定した実行ポリシーです。従来の記録で値がなければ、常に除く対話ツール以外を許可します。空のリストは全て拒否する指定です。
    */
   executionAllowedTools?: string[];
   /**
@@ -163,35 +192,44 @@ export interface AgentMeta {
    * from this sidecar alone, so dropping it would let a backgrounded fork
    * resume past the blocklist — the only thing bounding a wildcard allowlist
    * entry such as `mcp__*`. Legacy absence means no blocklist.
+   *
+   * 日本語
+   * 分岐の起動時にエージェント単位で適用したツール拒否リストです。executionAllowedTools と同じ補助ファイルに書き込みます。再開時はそのファイルだけで分岐の toolConfig を再構築するので、拒否リストを落とすとバックグラウンドから再開したときに元の制限が失われます。許可リストがワイルドカードを含む場合も制限を維持します。従来の記録で値がなければ拒否リストはありません。
    */
   disallowedTools?: string[];
-  /** Launch-time CLI/runtime flags that should survive process restart. */
+  /** Launch-time CLI/runtime flags that should survive process restart. （プロセスの再起動後も保持する、起動時の CLI とランタイムのフラグです。） */
   persistedCliFlags?: AgentPersistedCliFlags;
-  /** Canonical subagent config name used to recreate this agent. */
+  /** Canonical subagent config name used to recreate this agent. （このエージェントを再構築する際に使うサブエージェント設定の正式名です。） */
   subagentName?: string;
-  /** External launch provenance; transcript replay cannot restore its session. */
+  /** External launch provenance; transcript replay cannot restore its session. （外部から起動した経緯を保持します。会話記録を再生してもそのセッションを復元できません。） */
   executor?: SubagentExecutorSpec['kind'];
-  /** UI hint preserved for resumed task rows. */
+  /** UI hint preserved for resumed task rows. （再開したタスクの行に保持する UI の表示用情報です。） */
   agentColor?: string;
-  /** Number of explicit resume attempts performed so far. */
+  /** Number of explicit resume attempts performed so far. （これまでに明示的に試した再開の回数です。） */
   resumeCount?: number;
   /**
    * Nesting depth at launch time; restored on background/foreground resume
    * via {@link normalizeResumedAgentDepth} — never trust the raw value.
+   *
+   * 日本語
+   * 起動時の入れ子の深さです。前景およびバックグラウンドの再開では normalizeResumedAgentDepth で値を検証してから復元します。
    */
   depth?: number;
   /**
    * Concrete model ID this agent runs with. Persisted so a process-restart
    * recovery can enforce per-model concurrency caps on the revive path.
+   *
+   * 日本語
+   * このエージェントを実行する具体的なモデル ID です。プロセスの再起動後に復元する際もモデル単位の同時実行数の上限を適用できるように、永続化します。
    */
   model?: string;
-  /** Last terminal error, if any. */
+  /** Last terminal error, if any. （終了時の最後のエラーです。エラーがあった場合に保持します。） */
   lastError?: string;
-  /** This run belongs to an opted-in Session Workflow revision. */
+  /** This run belongs to an opted-in Session Workflow revision. （この実行は明示的に有効にした Session Workflow のリビジョンに属します。） */
   sessionWorkflow?: boolean;
-  /** Terminal execution summary, when the run reached a known terminal state. */
+  /** Terminal execution summary, when the run reached a known terminal state. （既知の終了状態に達した実行の、終了時の要約です。） */
   stats?: AgentCompletionStats;
-  /** Capped terminal snapshot of the most recent tool activities. */
+  /** Capped terminal snapshot of the most recent tool activities. （終了時に直近のツール操作を件数上限付きで控えた値です。） */
   recentActivities?: BackgroundActivity[];
 }
 
@@ -363,7 +401,7 @@ export async function readAgentTrace(
 }
 
 export interface AgentPersistedCliFlags {
-  /** Mirrors resolvedApprovalMode; kept here so the restored flag set is explicit. */
+  /** Mirrors resolvedApprovalMode; kept here so the restored flag set is explicit. （resolvedApprovalMode と同じ値です。復元するフラグの一覧にも明示します。） */
   approvalMode?: string;
   bare?: boolean;
   safeMode?: boolean;
@@ -382,6 +420,10 @@ export interface AgentPersistedCliFlags {
    * Always a normalized 1–100 integer when written by this codebase; the
    * resume path still re-normalizes because the sidecar is a plain JSON
    * file a malformed or hand-edited copy of which can carry anything.
+   *
+   * 日本語
+   * 起動時の入れ子の上限です。保存済みの depth を解釈する際に使います。起動時の上限が低かったエージェントに、再起動後の新しいセッションの上限や既定値を適用してしまうと、子の起動が再び可能になります。
+   * このコードが書き込む値は正規化済みの 1～100 の整数です。補助ファイルは通常の JSON で、破損や手作業の変更もあり得るため、再開時に正規化し直します。
    */
   maxSubagentDepth?: number;
 }
@@ -398,6 +440,10 @@ export interface AgentPersistedCliFlags {
  * MAX_SUBAGENT_DEPTH_LIMIT} fails CLOSED to the limit: the resumed agent
  * keeps running but cannot spawn — clamping a corrupt value down to 0 would
  * fail open by granting full spawn capacity.
+ *
+ * 日本語
+ * エージェントの補助ファイルに保存した起動時の深さを、runWithAgentContext の depthOverride に渡す前に正規化します。破損や手動編集による値で、子の起動権限が増えないようにします。
+ * 値がなければ undefined を返し、再開時のコンテキストは新規起動と同じように深さを計算します。0 から MAX_SUBAGENT_DEPTH_LIMIT までの整数以外は安全側に倒して上限を適用します。再開したエージェントは実行を続けられますが、子は起動できません。
  */
 export function normalizeResumedAgentDepth(
   value: number | undefined,
@@ -412,6 +458,9 @@ export function normalizeResumedAgentDepth(
 
 /**
  * Best-effort — a failed sidecar write must not break the agent launch path.
+ *
+ * 日本語
+ * 補助ファイルの書き込みに失敗しても、エージェントの起動は続けます。
  */
 export function writeAgentMeta(metaPath: string, meta: AgentMeta): void {
   const tempPath = `${metaPath}.${process.pid}.${randomUUID()}.tmp`;
@@ -424,6 +473,9 @@ export function writeAgentMeta(metaPath: string, meta: AgentMeta): void {
       fs.unlinkSync(tempPath);
     } catch {
       // Best-effort cleanup after the write failed.
+      //
+      // 日本語
+      // 書き込み失敗後に可能な範囲で片付けます。
     }
     debugLogger.warn(`Failed to write agent meta sidecar ${metaPath}:`, error);
     return;
@@ -489,6 +541,9 @@ export function patchAgentMeta(
 /**
  * Returns the JSON-safe terminal summary persisted in an agent sidecar.
  * Legacy sidecars simply omit these optional fields.
+ *
+ * 日本語
+ * 補助ファイルに保存した、JSON で表現できる終了時の要約を返します。従来のファイルはこれらの任意フィールドを持ちません。
  */
 export function getAgentMetaTerminalSummary(
   stats?: AgentCompletionStats,
@@ -565,45 +620,60 @@ export function readLastTranscriptRecordUuidSync(
 }
 
 export interface AttachJsonlOptions {
-  /** Subagent identifier — populated on every record. */
+  /** Subagent identifier — populated on every record. （サブエージェント ID です。各記録に設定します。） */
   agentId: string;
-  /** Display name (subagent type), e.g. "explore". */
+  /** Display name (subagent type), e.g. "explore". （サブエージェント種別の表示名です。たとえば "explore" です。） */
   agentName?: string;
-  /** UI hint. */
+  /** UI hint. （UI の表示用情報です。） */
   agentColor?: string;
-  /** Parent user-session UUID — recorded as `sessionId` on every record. */
+  /** Parent user-session UUID — recorded as `sessionId` on every record. （親のユーザーセッションの UUID です。各記録に sessionId として保存します。） */
   sessionId: string;
-  /** cwd at launch time, for resume context. */
+  /** cwd at launch time, for resume context. （起動時の作業ディレクトリです。再開時のコンテキストに使います。） */
   cwd: string;
-  /** CLI version for compatibility tracking. */
+  /** CLI version for compatibility tracking. （互換性の確認に使う CLI のバージョンです。） */
   version: string;
-  /** Optional git branch at launch time. */
+  /** Optional git branch at launch time. （起動時の Git ブランチです。指定がない場合もあります。） */
   gitBranch?: string;
   /**
    * Launching prompt — recorded as the first `user`-role record so the
    * transcript is self-describing. Empty/omitted seeds nothing.
+   *
+   * 日本語
+   * 起動時のプロンプトです。会話記録だけで依頼内容が分かるよう、最初の user ロールの記録として保存します。空または未指定なら記録を作りません。
    */
   initialUserPrompt?: string;
   /**
    * Exact bootstrap history that seeded the agent before its first runtime
    * turn. Used by transcript-first resume to reconstruct fork context.
+   *
+   * 日本語
+   * ランタイムの最初のターンより前にエージェントへ渡した、初期化用の履歴です。会話記録を優先して再開するときに分岐のコンテキストを再構築します。
    */
   bootstrapHistory?: Content[];
   /**
    * Launching prompt that should be treated as the first model-facing task
    * prompt during transcript-based resume. For forks this may differ from the
    * bootstrap's visible user directive (e.g. `Begin.` vs full boilerplate).
+   *
+   * 日本語
+   * 会話記録から再開する際に、モデルへ最初の作業依頼として渡す起動プロンプトです。分岐では、初期化時にユーザーへ表示する指示と異なる場合があります。たとえば表示上の指示が Begin. で、実際の依頼が定型文を含む全文である場合です。
    */
   launchTaskPrompt?: string;
   /**
    * When true, continue appending onto an existing transcript rather than
    * starting a fresh UUID chain.
+   *
+   * 日本語
+   * true の場合は UUID の連鎖を新しく始めず、既存の会話記録に追記します。
    */
   appendToExisting?: boolean;
   /**
    * Optional explicit parent UUID to use for the first appended record.
    * Resume flows pass the last stable transcript UUID here so new records
    * branch away from any dangling tail produced by an interrupted turn.
+   *
+   * 日本語
+   * 最初に追記する記録の親 UUID を明示できます。再開処理は最後に確定した会話記録の UUID を渡します。中断したターンの随伴記録が末尾に残っていても、新しい記録は最後に確定した位置から分岐します。
    */
   initialParentUuid?: string | null;
   /**
@@ -611,11 +681,14 @@ export interface AttachJsonlOptions {
    * failed attempt (2+). Seeds an `agent_retry` system marker at the seam so
    * the retry is visible on disk. Not implied by `appendToExisting` —
    * background resume also appends without being a retry.
+   *
+   * 日本語
+   * 失敗後の再試行で記録処理を取り付け直す場合に渡す、1 から数えた試行番号です。2 以上の値になります。切り替わる箇所に agent_retry のシステム記録を入れ、再試行がディスク上で分かるようにします。バックグラウンドの再開は再試行でなくても追記するため、appendToExisting だけでは決まりません。
    */
   retryAttempt?: number;
 }
 
-/** Path + options pair for {@link attachJsonlTranscriptWriter}. */
+/** Path + options pair for {@link attachJsonlTranscriptWriter}. （attachJsonlTranscriptWriter に渡すパスとオプションの組です。） */
 export interface AgentTranscriptAttachTarget {
   jsonlPath: string;
   options: AttachJsonlOptions;
@@ -630,6 +703,10 @@ export interface AgentTranscriptAttachTarget {
  *
  * The path follows the merged `sessionId` — the live session by default;
  * background resume overrides it with the persisted parent session.
+ *
+ * 日本語
+ * 会話記録の取り付けで共有する JSONL のパスと起動メタデータを一か所で定義します。AgentTool の前景とバックグラウンドの起動、ワークフローからの起動、バックグラウンドの再開のそれぞれが、共通部分の上に個別の値を加えます。起動メタデータのフィールドをここに足すと、更新した呼び出し箇所だけでなくすべての会話記録に反映されます。
+ * パスは統合した sessionId を基にします。既定は進行中のセッションで、バックグラウンドの再開では保存済みの親セッションを指定します。
  */
 export function buildAgentTranscriptAttach(
   config: Config,
@@ -656,7 +733,7 @@ export function buildAgentTranscriptAttach(
 }
 
 export interface AttachJsonlTranscriptResult {
-  /** Removes the event listeners and closes the file handle. Idempotent. */
+  /** Removes the event listeners and closes the file handle. Idempotent. （イベントリスナーの登録を解除し、ファイルハンドルを閉じます。繰り返し呼んでも同じ結果です。） */
   cleanup: () => void;
 }
 
@@ -670,6 +747,10 @@ export interface AttachJsonlTranscriptResult {
  * an open+write+close syscall storm. The fd is opened lazily on the first
  * write so callers that attach but never produce a record don't materialize
  * an empty file.
+ *
+ * 日本語
+ * AgentEventEmitter を購読して、ChatRecord 形式の JSONL を jsonlPath へ追記します。parentUuid の連鎖を保存し、メインセッションのログと同じ方法で会話記録のツリーをたどれるようにします。
+ * 記録処理が動く間は追記用のファイル記述子を一つだけ保持します。一ラウンドに多数の TOOL_CALL イベントを送るツールでも、書くたびにファイルを開いて閉じずに済みます。最初の書き込みまでファイルを開かないため、記録が一件も発生しなければ空のファイルは作りません。
  */
 export function attachJsonlTranscriptWriter(
   emitter: AgentEventEmitter,
@@ -824,7 +905,7 @@ export function attachJsonlTranscriptWriter(
       try {
         fs.closeSync(fd);
       } catch {
-        /* best effort */
+        /* best effort （失敗しても処理を続けます。） */
       }
       fd = null;
     }
@@ -989,6 +1070,9 @@ export function attachJsonlTranscriptWriter(
         fs.closeSync(streamFd);
       } catch {
         // Best-effort cleanup; the process will release the descriptor.
+        //
+        // 日本語
+        // 後片付けの失敗は許容します。プロセスの終了時にファイル記述子が解放されます。
       }
       streamFd = null;
     }

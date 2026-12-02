@@ -24,6 +24,7 @@ import { createMockSettings } from '../../test-utils/settings.js';
 import type { TextBuffer } from './shared/text-buffer.js';
 
 // Mock child components to simplify testing
+// テストの対象を絞るため、子コンポーネントを簡単な実装に置き換える。
 vi.mock('./ContextSummaryDisplay.js', () => ({
   ContextSummaryDisplay: (props: {
     skillCount: number;
@@ -35,15 +36,18 @@ vi.mock('./ContextSummaryDisplay.js', () => ({
     </Text>
   ),
   // Non-empty so StatusDisplay renders the native summary.
+  // StatusDisplay が組み込みの要約を描画するよう、空でない値を指定する。
   buildContextSummaryString: () => 'mock summary',
 }));
 
 // Use a type that allows partial buffer for mocking purposes
+// バッファの必要な一部だけを用意してテストできる型を使う。
 type UIStateOverrides = Partial<Omit<UIState, 'buffer'>> & {
   buffer?: Partial<TextBuffer>;
 };
 
 // Create mock context providers
+// テスト用のコンテキストプロバイダーを作る。
 const createMockUIState = (overrides: UIStateOverrides = {}): UIState =>
   ({
     ctrlCPressedOnce: false,

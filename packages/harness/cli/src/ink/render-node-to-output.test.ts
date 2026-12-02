@@ -20,6 +20,8 @@ const SESSION_URL =
 
 // Mirrors what InfoMessage produces for the /remote-control banner: leading
 // indent, prose, the space before the link, then the link itself.
+// /remote-control のバナーで InfoMessage が生成する並びに合わせる。
+// 先頭のインデント、説明文、リンクの前の空白、最後にリンク本体が続く。
 const segments: StyledSegment[] = [
   { text: '    ', styles: { color: '#73b78e' } },
   { text: 'Scan the QR or visit:', styles: { color: '#73b78e' } },
@@ -52,6 +54,7 @@ function styleWrapped(
 }
 
 /** Text covered by the OSC 8 hyperlink on the given styled line. */
+// 指定した装飾付きの行で OSC 8 のリンク範囲に入るテキスト。
 function hyperlinkText(styledLine: string): string | undefined {
   const match = /\u001B]8;;[^\u0007]*\u0007([\s\S]*?)\u001B]8;;\u0007/.exec(
     styledLine,
@@ -71,6 +74,8 @@ describe('applyStylesToWrappedText', () => {
     // drops the space it breaks on used to shift the continuation line by one
     // character, leaving the leading `h` outside the OSC 8 range so the
     // clickable text became `ttps://…`.
+    // /remote-control バナーの回帰テスト。
+    // 折り返し位置の空白を捨てる実装では続きの行が 1 文字ずれ、先頭の h が OSC 8 の範囲から外れて、クリックできる部分が「ttps://…」になっていた。
     const lines = styleWrapped(`    Scan the QR or visit:\n${SESSION_URL}`);
 
     expect(hyperlinkText(lines[1]!)).toBe(SESSION_URL);

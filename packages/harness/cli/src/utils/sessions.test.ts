@@ -22,6 +22,7 @@ const mocks = vi.hoisted(() => ({
 }));
 
 // Mock the SessionSelector and transcript store deletion.
+// SessionSelector とトランスクリプトストアの削除処理をモックにする。
 vi.mock('./sessionUtils.js', async () => {
   const actual =
     await vi.importActual<typeof import('./sessionUtils.js')>(
@@ -53,6 +54,7 @@ describe('listSessions', () => {
 
   beforeEach(() => {
     // Create mock config
+    // テスト用の設定を作る。
     mockConfig = {
       storage: {
         getProjectTempDir: vi.fn().mockReturnValue('/tmp/test-project'),
@@ -61,9 +63,11 @@ describe('listSessions', () => {
     } as unknown as Config;
 
     // Create mock listSessions method
+    // listSessions のモックメソッドを作る。
     mockListSessions = vi.fn();
 
     // Mock SessionSelector constructor to return object with listSessions method
+    // SessionSelector のコンストラクターをモックにし、listSessions を持つオブジェクトを返す。
     vi.mocked(SessionSelector).mockImplementation(
       () =>
         ({
@@ -80,12 +84,15 @@ describe('listSessions', () => {
 
   it('should display message when no previous sessions were found', async () => {
     // Arrange: Return empty array from listSessions
+    // 準備として listSessions から空の配列を返す。
     mockListSessions.mockResolvedValue([]);
 
     // Act
+    // 操作
     await listSessions(mockConfig);
 
     // Assert
+    // 結果の検証
     expect(mockListSessions).toHaveBeenCalledOnce();
     expect(mocks.writeToStdout).toHaveBeenCalledWith(
       'No previous sessions found for this project.',
@@ -94,6 +101,7 @@ describe('listSessions', () => {
 
   it('should list sessions when sessions are found', async () => {
     // Arrange: Create test sessions
+    // テスト用のセッションを作る。
     const now = new Date('2025-01-20T12:00:00.000Z');
     const oneHourAgo = new Date(now.getTime() - 60 * 60 * 1000);
     const twoDaysAgo = new Date(now.getTime() - 2 * 24 * 60 * 60 * 1000);
@@ -140,17 +148,21 @@ describe('listSessions', () => {
     mockListSessions.mockResolvedValue(mockSessions);
 
     // Act
+    // 操作
     await listSessions(mockConfig);
 
     // Assert
+    // 結果の検証
     expect(mockListSessions).toHaveBeenCalledOnce();
 
     // Check that the header was displayed
+    // ヘッダーが表示されたことを確認する。
     expect(mocks.writeToStdout).toHaveBeenCalledWith(
       '\nAvailable sessions for this project (3):\n',
     );
 
     // Check that each session was logged
+    // 各セッションが出力されたことを確認する。
     expect(mocks.writeToStdout).toHaveBeenCalledWith(
       expect.stringContaining('1. First user message'),
     );
@@ -178,6 +190,7 @@ describe('listSessions', () => {
 
   it('should preserve selector ordering by lastUpdated descending', async () => {
     // Arrange: Create sessions in non-display order
+    // 表示順と異なる順でセッションを作る。
     const session1Time = new Date('2025-01-18T12:00:00.000Z');
     const session2Time = new Date('2025-01-19T12:00:00.000Z');
     const session3Time = new Date('2025-01-20T12:00:00.000Z');
@@ -187,8 +200,8 @@ describe('listSessions', () => {
         id: 'session-3',
         file: 'session-3',
         fileName: 'session-3.jsonl',
-        startTime: session1Time.toISOString(), // Oldest created
-        lastUpdated: session3Time.toISOString(), // Most recently updated
+        startTime: session1Time.toISOString(), // Oldest created （作成が最も古い。）
+        lastUpdated: session3Time.toISOString(), // Most recently updated （最終更新が最も新しい。）
         messageCount: 5,
         displayName: 'Most recently updated',
         firstUserMessage: 'Most recently updated',
@@ -199,8 +212,8 @@ describe('listSessions', () => {
         id: 'session-2',
         file: 'session-2',
         fileName: 'session-2.jsonl',
-        startTime: session3Time.toISOString(), // Newest created
-        lastUpdated: session2Time.toISOString(), // Middle updated
+        startTime: session3Time.toISOString(), // Newest created （作成が最も新しい。）
+        lastUpdated: session2Time.toISOString(), // Middle updated （最終更新が中間。）
         messageCount: 5,
         displayName: 'Middle updated',
         firstUserMessage: 'Middle updated',
@@ -211,8 +224,8 @@ describe('listSessions', () => {
         id: 'session-1',
         file: 'session-1',
         fileName: 'session-1.jsonl',
-        startTime: session2Time.toISOString(), // Middle created
-        lastUpdated: session1Time.toISOString(), // Least recently updated
+        startTime: session2Time.toISOString(), // Middle created （作成が中間。）
+        lastUpdated: session1Time.toISOString(), // Least recently updated （最終更新が最も古い。）
         messageCount: 5,
         displayName: 'Least recently updated',
         firstUserMessage: 'Least recently updated',
@@ -224,10 +237,13 @@ describe('listSessions', () => {
     mockListSessions.mockResolvedValue(mockSessions);
 
     // Act
+    // 操作
     await listSessions(mockConfig);
 
     // Assert
     // Get all the session log calls (skip the header)
+    // ヘッダーを
+    // 除いたセッション出力の呼び出しをすべて取得して検証する。
     const sessionCalls = mocks.writeToStdout.mock.calls.filter(
       (call): call is [string] =>
         // eslint-disable-next-line eslint-js/no-restricted-syntax
@@ -237,6 +253,7 @@ describe('listSessions', () => {
     );
 
     // Verify they match selector order (latest updated first)
+    // 選択画面と同じ順序（更新の新しい順）であることを確認する。
     expect(sessionCalls[0][0]).toContain('1. Most recently updated');
     expect(sessionCalls[1][0]).toContain('2. Middle updated');
     expect(sessionCalls[2][0]).toContain('3. Least recently updated');
@@ -244,6 +261,7 @@ describe('listSessions', () => {
 
   it('should format session output with relative time and session ID', async () => {
     // Arrange
+    // 事前準備
     const now = new Date('2025-01-20T12:00:00.000Z');
     const mockSessions: SessionInfo[] = [
       {
@@ -263,9 +281,11 @@ describe('listSessions', () => {
     mockListSessions.mockResolvedValue(mockSessions);
 
     // Act
+    // 操作
     await listSessions(mockConfig);
 
     // Assert
+    // 結果の検証
     expect(mocks.writeToStdout).toHaveBeenCalledWith(
       expect.stringContaining('1. Test message'),
     );
@@ -279,6 +299,7 @@ describe('listSessions', () => {
 
   it('should handle single session', async () => {
     // Arrange
+    // 事前準備
     const now = new Date('2025-01-20T12:00:00.000Z');
     const mockSessions: SessionInfo[] = [
       {
@@ -298,9 +319,11 @@ describe('listSessions', () => {
     mockListSessions.mockResolvedValue(mockSessions);
 
     // Act
+    // 操作
     await listSessions(mockConfig);
 
     // Assert
+    // 結果の検証
     expect(mocks.writeToStdout).toHaveBeenCalledWith(
       '\nAvailable sessions for this project (1):\n',
     );
@@ -314,6 +337,7 @@ describe('listSessions', () => {
 
   it('should display summary as title when available instead of first user message', async () => {
     // Arrange
+    // 事前準備
     const now = new Date('2025-01-20T12:00:00.000Z');
     const mockSessions: SessionInfo[] = [
       {
@@ -323,7 +347,7 @@ describe('listSessions', () => {
         startTime: now.toISOString(),
         lastUpdated: now.toISOString(),
         messageCount: 10,
-        displayName: 'Add dark mode to the app', // Summary
+        displayName: 'Add dark mode to the app', // Summary （要約）
         firstUserMessage:
           'How do I add dark mode to my React application with CSS variables?',
         isCurrentSession: false,
@@ -335,9 +359,11 @@ describe('listSessions', () => {
     mockListSessions.mockResolvedValue(mockSessions);
 
     // Act
+    // 操作
     await listSessions(mockConfig);
 
     // Assert: Should show the summary (displayName), not the first user message
+    // 最初のユーザーメッセージではなく、要約（displayName）を表示することを確認する。
     expect(mocks.writeToStdout).toHaveBeenCalledWith(
       expect.stringContaining('1. Add dark mode to the app'),
     );
@@ -354,6 +380,7 @@ describe('deleteSession', () => {
 
   beforeEach(() => {
     // Create mock config
+    // テスト用の設定を作る。
     mockDeleteTranscript = vi.fn();
     mockConfig = {
       storage: {
@@ -369,9 +396,11 @@ describe('deleteSession', () => {
     } as unknown as Config;
 
     // Create mock methods
+    // モックメソッドを作る。
     mockFindSession = vi.fn();
 
     // Mock SessionSelector constructor
+    // SessionSelector のコンストラクターをモックにする。
     vi.mocked(SessionSelector).mockImplementation(
       () =>
         ({
@@ -388,12 +417,15 @@ describe('deleteSession', () => {
 
   it('should display error when no sessions are found', async () => {
     // Arrange
+    // 事前準備
     mockFindSession.mockRejectedValue(SessionError.noSessionsFound());
 
     // Act
+    // 操作
     await deleteSession(mockConfig, '1');
 
     // Assert
+    // 結果の検証
     expect(mockFindSession).toHaveBeenCalledWith('1');
     expect(mocks.writeToStderr).toHaveBeenCalledWith(
       'No previous sessions found for this project.',
@@ -403,6 +435,7 @@ describe('deleteSession', () => {
 
   it('should delete session by UUID', async () => {
     // Arrange
+    // 事前準備
     const now = new Date('2025-01-20T12:00:00.000Z');
     const session: SessionInfo = {
       id: 'session-uuid-123',
@@ -422,9 +455,11 @@ describe('deleteSession', () => {
     mockDeleteTranscript.mockResolvedValue(undefined);
 
     // Act
+    // 操作
     await deleteSession(mockConfig, 'session-uuid-123');
 
     // Assert
+    // 結果の検証
     expect(mockFindSession).toHaveBeenCalledWith('session-uuid-123');
     expect(mockDeleteTranscript).toHaveBeenCalledWith(
       '/tmp/session-file-123.jsonl',
@@ -511,6 +546,7 @@ describe('deleteSession', () => {
 
   it('should delete session by index', async () => {
     // Arrange
+    // 事前準備
     const now = new Date('2025-01-20T12:00:00.000Z');
     const session: SessionInfo = {
       id: 'session-2',
@@ -530,9 +566,11 @@ describe('deleteSession', () => {
     mockDeleteTranscript.mockResolvedValue(undefined);
 
     // Act
+    // 操作
     await deleteSession(mockConfig, '2');
 
     // Assert
+    // 結果の検証
     expect(mockFindSession).toHaveBeenCalledWith('2');
     expect(mockDeleteTranscript).toHaveBeenCalledWith(
       '/tmp/session-file-2.jsonl',
@@ -544,14 +582,17 @@ describe('deleteSession', () => {
 
   it('should display error for invalid session identifier (non-numeric)', async () => {
     // Arrange
+    // 事前準備
     mockFindSession.mockRejectedValue(
       SessionError.invalidSessionIdentifier('invalid-id'),
     );
 
     // Act
+    // 操作
     await deleteSession(mockConfig, 'invalid-id');
 
     // Assert
+    // 結果の検証
     expect(mocks.writeToStderr).toHaveBeenCalledWith(
       expect.stringContaining('Invalid session identifier "invalid-id"'),
     );
@@ -560,14 +601,17 @@ describe('deleteSession', () => {
 
   it('should display error for invalid session identifier (out of range)', async () => {
     // Arrange
+    // 事前準備
     mockFindSession.mockRejectedValue(
       SessionError.invalidSessionIdentifier('999'),
     );
 
     // Act
+    // 操作
     await deleteSession(mockConfig, '999');
 
     // Assert
+    // 結果の検証
     expect(mocks.writeToStderr).toHaveBeenCalledWith(
       expect.stringContaining('Invalid session identifier "999"'),
     );
@@ -576,14 +620,17 @@ describe('deleteSession', () => {
 
   it('should display error for invalid session identifier (zero)', async () => {
     // Arrange
+    // 事前準備
     mockFindSession.mockRejectedValue(
       SessionError.invalidSessionIdentifier('0'),
     );
 
     // Act
+    // 操作
     await deleteSession(mockConfig, '0');
 
     // Assert
+    // 結果の検証
     expect(mocks.writeToStderr).toHaveBeenCalledWith(
       expect.stringContaining('Invalid session identifier "0"'),
     );
@@ -592,6 +639,7 @@ describe('deleteSession', () => {
 
   it('should prevent deletion of current session', async () => {
     // Arrange
+    // 事前準備
     const now = new Date('2025-01-20T12:00:00.000Z');
     const session: SessionInfo = {
       id: 'current-session-id',
@@ -610,9 +658,11 @@ describe('deleteSession', () => {
     mockFindSession.mockResolvedValue(session);
 
     // Act - try to delete by index
+    // 一覧番号を指定して削除を試みる。
     await deleteSession(mockConfig, '1');
 
     // Assert
+    // 結果の検証
     expect(mocks.writeToStderr).toHaveBeenCalledWith(
       'Cannot delete the current active session.',
     );
@@ -621,6 +671,7 @@ describe('deleteSession', () => {
 
   it('should prevent deletion of current session by UUID', async () => {
     // Arrange
+    // 事前準備
     const now = new Date('2025-01-20T12:00:00.000Z');
     const session: SessionInfo = {
       id: 'current-session-id',
@@ -639,9 +690,11 @@ describe('deleteSession', () => {
     mockFindSession.mockResolvedValue(session);
 
     // Act - try to delete by UUID
+    // UUID を指定して削除を試みる。
     await deleteSession(mockConfig, 'current-session-id');
 
     // Assert
+    // 結果の検証
     expect(mocks.writeToStderr).toHaveBeenCalledWith(
       'Cannot delete the current active session.',
     );
@@ -650,6 +703,7 @@ describe('deleteSession', () => {
 
   it('should handle deletion errors gracefully', async () => {
     // Arrange
+    // 事前準備
     const now = new Date('2025-01-20T12:00:00.000Z');
     const session: SessionInfo = {
       id: 'session-1',
@@ -669,9 +723,11 @@ describe('deleteSession', () => {
     mockDeleteTranscript.mockRejectedValue(new Error('File deletion failed'));
 
     // Act
+    // 操作
     await deleteSession(mockConfig, '1');
 
     // Assert
+    // 結果の検証
     expect(mockDeleteTranscript).toHaveBeenCalledWith(
       '/tmp/session-file-1.jsonl',
     );
@@ -682,6 +738,7 @@ describe('deleteSession', () => {
 
   it('should handle non-Error deletion failures', async () => {
     // Arrange
+    // 事前準備
     const now = new Date('2025-01-20T12:00:00.000Z');
     const session: SessionInfo = {
       id: 'session-1',
@@ -704,9 +761,11 @@ describe('deleteSession', () => {
     });
 
     // Act
+    // 操作
     await deleteSession(mockConfig, '1');
 
     // Assert
+    // 結果の検証
     expect(mocks.writeToStderr).toHaveBeenCalledWith(
       'Failed to delete session: Unknown error',
     );
@@ -714,6 +773,7 @@ describe('deleteSession', () => {
 
   it('should delegate to findSession for index resolution', async () => {
     // Arrange
+    // 事前準備
     const now = new Date('2025-01-20T12:00:00.000Z');
     const session: SessionInfo = {
       id: 'session-3',
@@ -733,9 +793,11 @@ describe('deleteSession', () => {
     mockDeleteTranscript.mockResolvedValue(undefined);
 
     // Act - delete index 1
+    // 一覧番号 1 を削除する。
     await deleteSession(mockConfig, '1');
 
     // Assert - findSession handles the resolution
+    // 対象の特定を findSession が担当することを検証する。
     expect(mockFindSession).toHaveBeenCalledWith('1');
     expect(mockDeleteTranscript).toHaveBeenCalledWith(
       '/tmp/session-file-3.jsonl',

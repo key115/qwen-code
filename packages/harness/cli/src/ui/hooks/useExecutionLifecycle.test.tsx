@@ -27,7 +27,7 @@ const mockShellSubscribe = vi.hoisted(() =>
   vi.fn<
     (pid: number, listener: (event: ShellOutputEvent) => void) => () => void
   >(() => vi.fn()),
-); // Returns unsubscribe
+); // Returns unsubscribe（購読解除の関数を返します。）
 const mockShellOnExit = vi.hoisted(() =>
   vi.fn<
     (
@@ -420,7 +420,7 @@ describe('useExecutionLifecycle', () => {
     });
 
     expect(setPendingHistoryItemMock).toHaveBeenCalledWith(null);
-    expect(addItemToHistoryMock).toHaveBeenCalledTimes(2); // Initial + final
+    expect(addItemToHistoryMock).toHaveBeenCalledTimes(2); // Initial + final（初回と最終回です。）
     expect(addItemToHistoryMock.mock.calls[1][0]).toEqual(
       expect.objectContaining({
         tools: [
@@ -504,16 +504,20 @@ describe('useExecutionLifecycle', () => {
 
       // Wait for the async PID update to happen.
       // Call 1: Initial, Call 2: PID update
+      // 非同期の PID 更新を待ちます。
+      // 1回目は初期状態、2回目は PID の更新です。
       await waitFor(() => {
         expect(setPendingHistoryItemMock).toHaveBeenCalledTimes(2);
       });
 
       // Get the state after the PID update to feed into the stream updaters
+      // PID 更新後の状態を取得し、ストリームの更新処理に渡します。
       const pidUpdateFn = setPendingHistoryItemMock.mock.calls[1][0];
       const initialState = setPendingHistoryItemMock.mock.calls[0][0];
       const stateAfterPid = pidUpdateFn(initialState);
 
       // Simulate first output chunk
+      // 最初の出力チャンクを再現します。
       act(() => {
         mockShellOutputCallback({
           type: 'data',
@@ -521,6 +525,7 @@ describe('useExecutionLifecycle', () => {
         });
       });
       // A UI update should have occurred.
+      // UI が更新されているはずです。
       expect(setPendingHistoryItemMock).toHaveBeenCalledTimes(3);
 
       const streamUpdateFn1 = setPendingHistoryItemMock.mock.calls[2][0];
@@ -528,6 +533,8 @@ describe('useExecutionLifecycle', () => {
       expect(stateAfterStream1.tools[0].resultDisplay).toBe('hello');
 
       // Simulate second output chunk (full snapshot replaces previous)
+      // 2番目の出力チャンクを再現します。
+      // スナップショット全体で前回の内容を置き換えます。
       act(() => {
         mockShellOutputCallback({
           type: 'data',
@@ -535,6 +542,7 @@ describe('useExecutionLifecycle', () => {
         });
       });
       // Another UI update should have occurred.
+      // UI がもう一度更新されているはずです。
       expect(setPendingHistoryItemMock).toHaveBeenCalledTimes(4);
 
       const streamUpdateFn2 = setPendingHistoryItemMock.mock.calls[3][0];
@@ -552,16 +560,19 @@ describe('useExecutionLifecycle', () => {
       });
 
       // Wait for the async PID update
+      // 非同期の PID 更新を待ちます。
       await waitFor(() => {
         expect(setPendingHistoryItemMock).toHaveBeenCalledTimes(2);
       });
 
       // Get the state after the PID update
+      // PID 更新後の状態を取得します。
       const pidUpdateFn = setPendingHistoryItemMock.mock.calls[1][0];
       const initialState = setPendingHistoryItemMock.mock.calls[0][0];
       const stateAfterPid = pidUpdateFn(initialState);
 
       // Send a data event with progress snapshot
+      // 進行状況のスナップショットを含むデータイベントを送ります。
       act(() => {
         mockShellOutputCallback({ type: 'data', chunk: 'line1\n' });
       });
@@ -581,6 +592,8 @@ describe('useExecutionLifecycle', () => {
       );
 
       // Send a second data event (full snapshot replaces previous)
+      // 2番目のデータイベントを送ります。
+      // スナップショット全体で前回の内容を置き換えます。
       act(() => {
         mockShellOutputCallback({
           type: 'data',
@@ -628,6 +641,7 @@ describe('useExecutionLifecycle', () => {
 
     // With the new logic, cancelled commands are not added to history by this hook
     // to avoid duplication/flickering, as they are handled by the run loop.
+    // キャンセルされたコマンドは実行ループが扱うため、履歴の重複や画面のちらつきを避けるよう、このフックでは履歴に追加しません。
     expect(addItemToHistoryMock).toHaveBeenCalledTimes(1);
     expect(setPendingHistoryItemMock).toHaveBeenCalledWith(null);
     expect(outcome).toMatchObject({
@@ -800,6 +814,7 @@ describe('useExecutionLifecycle', () => {
   describe('ActiveShellId management', () => {
     beforeEach(() => {
       // The real service returns a promise that resolves with the pid and result promise
+      // 実際のサービスが返す Promise は、PID と結果を表す Promise を含む値で解決します。
       mockShellExecutionService.mockImplementation((_cmd, _cwd, callback) => {
         mockShellOutputCallback = callback;
         return Promise.resolve({
@@ -841,14 +856,17 @@ describe('useExecutionLifecycle', () => {
 
       await waitFor(() => {
         // Wait for the second call which is the functional update
+        // 更新関数が渡される2回目の呼び出しを待ちます。
         expect(setPendingHistoryItemMock).toHaveBeenCalledTimes(2);
       });
 
       // The state update is functional, so we test it by executing it.
+      // 状態更新には関数が渡されるので、実際に呼び出して検証します。
       const updaterFn = setPendingHistoryItemMock.mock.lastCall?.[0];
       expect(typeof updaterFn).toBe('function');
 
       // The initial state is the first call to setPendingHistoryItem
+      // setPendingHistoryItem の初回呼び出しが初期状態です。
       const initialState = setPendingHistoryItemMock.mock.calls[0][0];
       const stateAfterPid = updaterFn(initialState);
 
@@ -940,7 +958,7 @@ describe('useExecutionLifecycle', () => {
       });
       const { result } = await renderProcessorHook();
 
-      expect(result.current.activeShellId).toBeNull(); // Pre-condition
+      expect(result.current.activeShellId).toBeNull(); // Pre-condition（前提条件を確認します。）
 
       let execPromise!: ReturnType<typeof result.current.handleShellCommand>;
       act(() => {
@@ -951,13 +969,15 @@ describe('useExecutionLifecycle', () => {
       });
 
       // The hook's state should not have changed to a PID
+      // フックの状態は PID に切り替わっていないはずです。
       expect(result.current.activeShellId).toBeNull();
 
       await act(async () => {
         await execPromise;
-      }); // Let the promise resolve
+      }); // Let the promise resolve（Promise が解決するまで待ちます。）
 
       // And it should still be null after everything is done
+      // すべての処理が終わった後も null のままです。
       expect(result.current.activeShellId).toBeNull();
     });
 
@@ -965,7 +985,7 @@ describe('useExecutionLifecycle', () => {
       mockShellExecutionService.mockImplementation((_cmd, _cwd, callback) => {
         mockShellOutputCallback = callback;
         return Promise.resolve({
-          pid: undefined, // No PID
+          pid: undefined, // No PID（PID はありません。）
           result: new Promise((resolve) => {
             resolveExecutionPromise = resolve;
           }),
@@ -982,6 +1002,7 @@ describe('useExecutionLifecycle', () => {
       });
 
       // Let microtasks run
+      // マイクロタスクの実行を待ちます。
       await act(async () => {});
 
       expect(result.current.activeShellId).toBeNull();

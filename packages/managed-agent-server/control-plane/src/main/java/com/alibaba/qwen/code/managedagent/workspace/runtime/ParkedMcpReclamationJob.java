@@ -12,11 +12,13 @@ import java.util.Set;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 
-/** Retires MCP connections of Sessions suspended for the configured idle period. */
+/** Retires MCP connections of Sessions suspended for the configured idle period.
+ * 設定されたアイドル期間にわたって中断している Session の MCP 接続を終了する。
+ */
 public final class ParkedMcpReclamationJob {
     private static final Logger LOG = LoggerFactory.getLogger(ParkedMcpReclamationJob.class);
 
-    /** What one tick found among the owners it examined. */
+    /** What one tick found among the owners it examined. （1周期で調査した所有者について分かったこと。） */
     public record Sweep(int scanned, int parked, int reclaimed) {
     }
 
@@ -33,7 +35,9 @@ public final class ParkedMcpReclamationJob {
         this.settings = properties.getRuntimeBroker().getMcpParking();
     }
 
-    /** Reclaims this storage's parked owners on the next tick, whatever their idle time. */
+    /** Reclaims this storage's parked owners on the next tick, whatever their idle time.
+     * アイドル期間にかかわらず、次の周期でこのストレージに保留されている所有者を回収する。
+     */
     public void expedite(String storageKey) {
         expedited.add(storageKey);
     }
@@ -83,6 +87,7 @@ public final class ParkedMcpReclamationJob {
                     () -> owners.sealedFor(owner).isPresent()).toCompletableFuture().join();
         } catch (CompletionException error) {
             // Pending work or a reopened Session refuses; the next tick looks again.
+            // 未処理作業がある場合や Session が再び開いている場合は拒否する。次の周期で再確認する。
             LOG.debug("Parked MCP owner {} was not reclaimed", owner.runtimeSessionId(), error);
             return false;
         }

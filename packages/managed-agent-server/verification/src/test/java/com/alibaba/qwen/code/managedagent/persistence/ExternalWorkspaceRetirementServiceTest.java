@@ -376,6 +376,8 @@ class ExternalWorkspaceRetirementServiceTest {
         // Move only the active slot: the pre-transaction binding snapshot and
         // expected version remain valid, so the transaction lock must catch
         // the generation swap itself.
+        // 有効なスロットだけを移す。トランザクション前のバインディングのスナップショットと期待バージョン
+        // は有効なままなので、トランザクション内のロックで世代の入れ替わり自体を検出する必要がある。
         jdbc.update("UPDATE ma_runtime_slot SET active_binding_id = ? WHERE active_binding_id = ?",
                 "replacement", original.getBindingId());
 
@@ -392,6 +394,8 @@ class ExternalWorkspaceRetirementServiceTest {
         makeReady();
         // An unsettled journal entry makes requireIdleJournal refuse with its
         // own code; retirement must answer its documented refusal instead.
+        // ジャーナルに未確定のエントリがあると requireIdleJournal は固有のコードで拒否するが、
+        // 廃止処理からは仕様に定めた廃止用の拒否を返す必要がある。
         jdbc.update("INSERT INTO ma_session_head (tenant_id, session_id, harness_session_id, head_kind,"
                 + " state, writer_generation,"
                 + " journal_revision, committed_sequence, activation_epoch,"
@@ -420,6 +424,8 @@ class ExternalWorkspaceRetirementServiceTest {
     // R18-83: a session that ever projected a tool result or reclaimed a
     // capture keeps a permanent-success operation row. Those rows are not
     // live work, so they must not fence retirement forever.
+    // R18-83。ツール結果の投影やキャプチャの回収を一度でも行ったセッションには、永続的に成功を示す操作
+    // 行が残る。これらは稼働中の作業ではないため、廃止を永久に妨げてはならない。
     @ParameterizedTest
     @ValueSource(strings = {"READY", "SUCCEEDED", "RETURNED", "SUPPRESSED", "REMOVED"})
     void permanentSuccessOperationDoesNotFenceRetirement(String state) {
@@ -440,6 +446,9 @@ class ExternalWorkspaceRetirementServiceTest {
     // R5-3: a channel-messaged Session keeps its route admission row forever.
     // `admitted` is CHANNEL_INGRESS's permanent outcome — the receipt and the
     // session input are written with it — so it must not fence retirement.
+    // R5-3。チャネル経由でメッセージを受けたセッションには配送経路の受付行が永久に残る。admitted は
+    // CHANNEL_INGRESS の永続的な結果で、受領記録とセッション入力が同時に書かれる。この行が廃止を止めて
+    // はならない。
     @Test
     void admittedChannelIngressDoesNotFenceRetirement() {
         insertChannelIngress("admitted", "ADMITTED");
@@ -453,6 +462,8 @@ class ExternalWorkspaceRetirementServiceTest {
 
     // The other half of that fence: a `staged` route is an event the relay may
     // still admit into this Session, so it is not terminal and still blocks.
+    // 同じ条件の逆の場合。staged の経路は、リレーがこれからこのセッションに受け付ける可能性のある
+    // イベントなので、終端扱いせず廃止を引き続き止める。
     @Test
     void stagedChannelIngressStillFencesRetirement() {
         insertChannelIngress("staged", "STAGING");
@@ -493,6 +504,10 @@ class ExternalWorkspaceRetirementServiceTest {
         // approval was decided. None of that is live work: the operation fence
         // proves the named operation terminal, so the head shape must not
         // fence retirement of the lost Worker.
+        // セッションを閉じると先頭レコードは DRAINING に確定し、指定の操作が残る。後の名前変更がその操作
+        // に取って代わり、保留されていた承認も決定済みである。いずれも稼働中の処理ではない。
+        // 操作フェンスが指定操作の終端を証明するため、この先頭レコードの形が失われたワーカーの廃止を止め
+        // てはならない。
         jdbc.update("INSERT INTO ma_operation (operation_ref, scope_kind, scope_id, operation_id, operation_kind,"
                 + " tenant_id, session_id, target_kind, target_id, request_digest, request_json, state, phase, delivery_state,"
                 + " gmt_create, gmt_modified) VALUES (?, 'SESSION', ?, ?, 'RENAME', ?, 'user-session', 'SESSION', ?,"
@@ -518,6 +533,9 @@ class ExternalWorkspaceRetirementServiceTest {
     // done/orphaned/unknown (JdbcChildResultRelayStore.classify). Those rows
     // are the finished record of a child run, never live work, so they must
     // not fence retirement of the Workspace forever.
+    // R3-1。子のリレーは自身の操作種別を小文字の done、orphaned、unknown で確定する
+    // （JdbcChildResultRelayStore.classify）。これらは終了した子の実行の記録で、稼働中の作業ではない。
+    // Workspace の廃止を永久に妨げてはならない。
     @ParameterizedTest
     @ValueSource(strings = {"CHILD_SESSION_START:done", "CHILD_SESSION_START:orphaned",
         "CHILD_SESSION_START:unknown", "CHILD_SESSION_CLOSE:done"})
@@ -539,6 +557,7 @@ class ExternalWorkspaceRetirementServiceTest {
 
     // The exemption is scoped to the child relay's settled tokens: every live
     // child-relay state keeps fencing retirement.
+    // 例外は子のリレーの確定済み状態に限る。稼働中のどの状態も引き続き廃止を止める。
     @ParameterizedTest
     @ValueSource(strings = {"creating", "binding", "watching", "delivering", "close_debt"})
     void liveChildRelayOperationStillFencesRetirement(String state) {
@@ -558,6 +577,9 @@ class ExternalWorkspaceRetirementServiceTest {
     // with state='DELETED' and a compaction point at its journal revision. That
     // head is reclaimed — no journal revision can be pending — so it must not
     // fence retirement of the Workspace forever.
+    // R4-1。メンバーのセッションを削除すると ma_session.status='DELETED' の行、state='DELETED'
+    // の先頭レコード、ジャーナルのリビジョンに達した圧縮位置が残る。この先頭レコードは回収済みで、
+    // 保留中のリビジョンは存在し得ないため、Workspace の廃止を永久に止めてはならない。
     @Test
     void deletedMemberWithFullyReclaimedHeadRetires() {
         reclaimDeletedHead(5);
@@ -574,6 +596,8 @@ class ExternalWorkspaceRetirementServiceTest {
 
     // The narrowing is exactly "no pending revision can exist": a deleted head
     // whose compaction point is still behind its journal revision keeps the 409.
+    // 除外する条件は「保留中のリビジョンが存在し得ないこと」に限る。削除済みの先頭レコードでも、
+    // 圧縮位置がジャーナルのリビジョンより後れていれば 409 を維持する。
     @Test
     void deletedHeadShortOfItsJournalRevisionStillFencesRetirement() {
         reclaimDeletedHead(3);
@@ -593,6 +617,9 @@ class ExternalWorkspaceRetirementServiceTest {
     // no `ma_session` row of its own can never be observed as idle, because
     // nothing would remove it afterwards. The deleted-head narrowing above must
     // not swallow it.
+    // 孤立した先頭レコードのフェンス。Workspace のメンバーを所有したまま、対応する ma_session
+    // 行がない先頭レコードは、後で削除するものがないためアイドルとは認定できない。削除済みの先頭行への
+    // 上の例外に含めてはならない。
     @Test
     void orphanManagedSessionHeadFencesRetirement() {
         jdbc.update("INSERT INTO ma_session_head (tenant_id, workspace_id, session_id,"

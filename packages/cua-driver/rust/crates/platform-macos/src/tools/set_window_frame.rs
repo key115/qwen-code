@@ -100,6 +100,8 @@ enum FrameMutation {
 // Position must precede size. On macOS Tahoe, writing AXPosition immediately
 // after AXSize can silently restore the window's previous size even though both
 // accessibility writes return success.
+// 位置をサイズより先に設定する。macOS Tahoe では AXSize を設定した直後に AXPosition を
+// 書き込むと、どちらの書き込みも成功したまま、サイズだけ以前の値に戻ることがある。
 const FRAME_MUTATION_ORDER: [FrameMutation; 2] = [FrameMutation::Position, FrameMutation::Size];
 
 const POSITION_ONLY: [FrameMutation; 1] = [FrameMutation::Position];
@@ -229,6 +231,8 @@ fn mutate_and_verify(input: &SetWindowFrameInput) -> Result<FrameOutcome, String
                         // Tahoe can settle either mutation while rolling the other one
                         // back. Correct only the component that still differs so the two
                         // writes converge instead of continually undoing each other.
+                        // Tahoe では一方の変更が確定し、もう一方が元に戻る場合がある。書き込みが互いを
+                        // 繰り返し打ち消さず、目的の値に収束するよう、まだ違っている方だけを修正する。
                         if attempt < 6 {
                             if let Some(rect) = element_screen_rect(target) {
                                 let corrections =
@@ -239,6 +243,7 @@ fn mutate_and_verify(input: &SetWindowFrameInput) -> Result<FrameOutcome, String
 
                         // Confirmation comes from WindowServer, not the AX values written
                         // above. This is also the coordinate source exposed by list_windows.
+                        // 確認には書き込んだ AX 値でなく、list_windows と同じ WindowServer の座標を使う。
                         if let Some(frame) = window_server_frame(window_id) {
                             observed = Some(frame);
                             if frame.approximately_eq(requested, 2.0) {

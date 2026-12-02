@@ -20,6 +20,7 @@ import {
 } from '@qwen-code/core';
 
 // Mock os.homedir to control the home directory in tests
+// テストのホームディレクトリを指定できるよう os.homedir をモックにする。
 vi.mock('os', async (importOriginal) => {
   const actualOs = await importOriginal<typeof os>();
   return {
@@ -179,6 +180,8 @@ describe('getUserStartupWarnings', () => {
       // The home and root checks realpath the workspace. On a network location
       // that either repeats a handshake the launch already performed or throws,
       // which used to surface as a spurious "could not verify" warning.
+      // ホームとルートの検査では、ワークスペースの実パスを取得する。
+      // ネットワーク上の場所では起動時のハンドシェイクを繰り返すか例外が発生し、以前は誤って「検証できない」と警告していた。
       const warnings = await getUserStartupWarnings(
         {},
         '\\\\fileserver\\share\\project',

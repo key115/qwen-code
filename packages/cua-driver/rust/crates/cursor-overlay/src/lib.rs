@@ -5,6 +5,14 @@
 //! - `MotionConfig` — glide duration, spring, dwell, idle-hide timings
 //! - `CubicBezier` + `PathPlanner` — Bezier path math (ported 1:1 from C#)
 //! - `OverlayCommand` — messages sent from MCP tools to the overlay thread
+//!
+//! cursor-overlay は、cua-driver のカーソルオーバーレイで共用する型と計算処理を提供する。
+//!
+//! macOS、Windows、Linux のレンダラーがこのクレートの次の機能を使う。
+//! - `CursorConfig` はテーマ、アクセシビリティ、表示、動きの設定をまとめる。
+//! - `MotionConfig` は移動時間、ばね、停止時間、アイドル時の非表示までの時間を定める。
+//! - `CubicBezier` と `PathPlanner` はベジェ曲線の経路を計算する。C# の実装をそのまま移植したもの。
+//! - `OverlayCommand` は MCP ツールからオーバーレイスレッドに送るメッセージ。
 
 pub mod badge_glyphs;
 pub mod bezier;
@@ -50,22 +58,36 @@ pub use z_order::ZOrderEnforcer;
 
 /// Configuration assembled from CLI arguments and passed to every
 /// platform backend when it initialises the overlay window.
+///
+/// CLI 引数から構築し、オーバーレイウィンドウの
+/// 初期化時に各プラットフォームのバックエンドに渡す設定。
 #[derive(Debug, Clone)]
 pub struct CursorConfig {
     /// Multi-cursor instance identifier. Defaults to `"default"`.
+    ///
+    /// 複数カーソルのうち、このインスタンスを示す識別子。既定は `"default"`。
     pub cursor_id: String,
 
     /// Installed theme selected at launch.
+    ///
+    /// 起動時に選ばれた、インストール済みのテーマ。
     pub theme_id: String,
 
     /// Accessibility motion preference.
+    ///
+    /// アクセシビリティ上の動きに関する設定。
     pub reduced_motion: ReducedMotion,
 
     /// Initial motion config (can be updated at runtime via MCP tool).
+    ///
+    /// 動きの初期設定。実行中に MCP ツールで更新できる。
     pub motion: MotionConfig,
 
     /// Whether the overlay is visible at startup.
     /// Pass `--no-overlay` to disable.
+    ///
+    /// 起動時にオーバーレイを表示するかどうか。
+    /// `--no-overlay` を指定すると無効になる。
     pub enabled: bool,
 }
 
@@ -93,6 +115,10 @@ impl CursorConfig {
     /// --dwell-ms     <f64>        (dwellAfterClickMs override)
     /// --idle-hide-ms <f64>        (idleHideMs override)
     /// ```
+    ///
+    /// `std::env::args()` から設定を読み取る。
+    ///
+    /// 受け付けるフラグ。
     pub fn from_args() -> Self {
         let args: Vec<String> = std::env::args().collect();
         Self::parse(&args[1..])
@@ -153,12 +179,15 @@ impl CursorConfig {
 }
 
 // ── Shared cursor instance registry ──────────────────────────────────────────
+// ── カーソルインスタンスの共有レジストリ ──
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Mutex;
 
 /// Per-instance cursor configuration.
+///
+/// インスタンスごとのカーソル設定。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CursorInstanceConfig {
     pub cursor_id: String,
@@ -179,6 +208,8 @@ impl Default for CursorInstanceConfig {
 }
 
 /// Runtime state for a cursor instance (config + last known position).
+///
+/// カーソルインスタンスの実行時状態（設定と最後に確認した位置）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CursorInstanceState {
     pub config: CursorInstanceConfig,
@@ -187,6 +218,8 @@ pub struct CursorInstanceState {
 }
 
 /// Global registry of cursor instances, keyed by `cursor_id`.
+///
+/// `cursor_id` をキーとするカーソルインスタンスのグローバルレジストリ。
 pub struct CursorRegistry {
     inner: Mutex<HashMap<String, CursorInstanceState>>,
 }
@@ -223,6 +256,8 @@ impl CursorRegistry {
     }
 
     /// Read one cursor without materializing a new registry entry.
+    ///
+    /// レジストリに新しい項目を作らず、カーソルを一つ読み取る。
     pub fn get(&self, cursor_id: &str) -> Option<CursorInstanceState> {
         self.inner.lock().unwrap().get(cursor_id).cloned()
     }
@@ -280,6 +315,10 @@ impl CursorRegistry {
     /// Drop a session's cursor metadata entry (fired from the `session_end`
     /// hook). The `"default"` key backs the anonymous / one-shot path and is
     /// guarded against removal; an empty or absent key is a harmless no-op.
+    ///
+    /// `session_end` フックがセッションのカーソルメタデータを
+    /// 削除する。匿名呼び出しや単発実行が使う `"default"` は
+    /// 削除から保護する。キーが空または存在しなければ何も起きない。
     pub fn remove(&self, cursor_id: &str) {
         if cursor_id.is_empty() || cursor_id == "default" {
             return;
@@ -301,6 +340,14 @@ impl Default for CursorRegistry {
 /// The render side treats it as an opaque insertion-ordered map key; the
 /// `"default"` key is special-cased (never removed) so the anonymous /
 /// one-shot `cua-driver call` path is backward compatible.
+///
+/// キー付き描画コレクションが所有する一つのカーソルの識別子。
+///
+/// macOS のツール層（`resolve_cursor_key` を参照）が、
+/// 明示した `cursor_id` 引数、注入された `_session_id`、`"default"` の
+/// 順に選ぶ。描画側はこの値を内部構造を解釈しない挿入順マップの
+/// キーとして扱う。`"default"` は削除せず、匿名または
+/// 単発の `cua-driver call` が以前と同じように動くようにする。
 pub type CursorKey = String;
 
 /// A render command tagged with the cursor it targets. Wrapping the key
@@ -308,6 +355,12 @@ pub type CursorKey = String;
 /// the shared `apply_command_base` / `render_frame` API untouched, so the
 /// Windows and Linux overlays — which never see a key — keep compiling
 /// and behaving exactly as before.
+///
+/// 対象カーソルのキーを付けた描画コマンド。キーを [`OverlayCommand`]
+/// 自体ではなくここで包むことで、`OverlayCommand` および
+/// 共有 API の `apply_command_base` と `render_frame` を
+/// 維持する。キーを受け取らない Windows／Linux の
+/// オーバーレイは従来どおりコンパイルでき、挙動も変わらない。
 #[derive(Debug, Clone)]
 pub struct KeyedOverlayCommand {
     pub key: CursorKey,
@@ -318,6 +371,11 @@ pub struct KeyedOverlayCommand {
 /// command or an explicit session-lifecycle transition. A separate lifecycle
 /// enum (rather than `OverlayCommand` variants) keeps render commands
 /// render-only.
+///
+/// プラットフォームのオーバーレイ用チャネルに流すメッセージ。
+/// キー付き描画コマンドと、セッションの明示的なライフサイクル遷移の
+/// いずれかを送る。後者は `OverlayCommand` に追加せず別の
+/// 列挙型にして、描画コマンドを描画だけに限定する。
 #[derive(Debug, Clone)]
 pub enum OverlayMsg {
     Cmd(KeyedOverlayCommand),
@@ -325,52 +383,84 @@ pub enum OverlayMsg {
     /// Clear the render-side tombstone for an explicitly revived session.
     /// This deliberately does not recreate a cursor; the next command does so
     /// lazily after the successful `start_session` boundary.
+    ///
+    /// 明示的に再開したセッションについて、描画側の削除印を消す。
+    /// ここではカーソルを作り直さない。`start_session` の
+    /// 成功後、次のコマンドが必要に応じて作成する。
     Revive(CursorKey),
 }
 
 /// Commands sent from MCP tool handlers to the overlay's render thread.
+///
+/// MCP ツールのハンドラーからオーバーレイの描画スレッドに送るコマンド。
 #[derive(Debug, Clone)]
 pub enum OverlayCommand {
     /// Animate the cursor to a new screen position.
+    ///
+    /// アニメーションでカーソルを画面上の新しい位置に移動する。
     MoveTo {
         x: f64,
         y: f64,
         end_heading_radians: f64,
     },
     /// Snap the cursor immediately to a screen position, optionally updating heading.
+    ///
+    /// カーソルを指定の画面位置に即座に移し、必要に応じて向きも更新する。
     SnapTo {
         x: f64,
         y: f64,
         heading_radians: Option<f64>,
     },
     /// Start the click-press visual.
+    ///
+    /// クリックでボタンを押したときの表示を開始する。
     ClickPulse { x: f64, y: f64 },
     /// Toggle the held-button visual state.
+    ///
+    /// ボタンを押し続けていることを示す表示を切り替える。
     SetPressed(bool),
     /// Show or hide the overlay.
+    ///
+    /// オーバーレイの表示・非表示を切り替える。
     SetEnabled(bool),
     /// Update the motion/timing config live.
+    ///
+    /// 動きとタイミングの設定を実行中に更新する。
     SetMotion(MotionConfig),
     /// Pin the overlay above a specific window (by platform window id).
+    ///
+    /// プラットフォームのウィンドウ ID を使い、指定したウィンドウの上にオーバーレイを固定する。
     PinAbove(u64),
     /// Begin a best-effort semantic cursor cue.
+    ///
+    /// 操作の意味を伝えるカーソル表示をベストエフォートで開始する。
     BeginAction {
         action: CursorAction,
         delivery: Option<DeliveryModifier>,
         target: Option<TargetModifier>,
     },
     /// End a held or looping cue if it still owns the visual state.
+    ///
+    /// 保持または繰り返し中の表示が、まだ表示状態を所有していれば終了する。
     EndAction(CursorAction),
     /// Select an already-installed cursor theme for this cursor instance.
+    ///
+    /// このカーソルインスタンスに適用するテーマを、インストール済みのものから選ぶ。
     SetTheme {
         theme_id: String,
         reduced_motion: ReducedMotion,
     },
     /// Set the sanitized public label shown beneath this cursor.
+    ///
+    /// このカーソルの下に表示するサニタイズ済みの公開ラベルを設定する。
     SetSessionLabel(String),
     /// Show a focus-highlight rectangle around an AX-targeted element.
     /// `[x, y, width, height]` in screen coordinates (top-left origin).
     /// `None` clears the highlight.
+    ///
+    /// AX で指定した要素を囲むフォーカス強調枠を
+    /// 表示する。`[x, y, width, height]` は左上を
+    /// 原点とする画面座標。`None` を渡すと強調を消す。
     ShowFocusRect(Option<[f64; 4]>),
 }
 
@@ -380,6 +470,13 @@ pub enum OverlayCommand {
 /// cursor artwork is centred 16 points down-right so its tip lands on that
 /// coordinate. Keeping this transform here prevents platform-specific drag
 /// loops from drifting apart.
+///
+/// ネイティブポインターの 1 地点に対する共通のオーバーレイコマンドを作る。
+///
+/// ネイティブのドラッグ実装が報告するのは実際のイベント座標である。
+/// カーソル画像の中心は右下に 16 ポイントずらし、その先端が
+/// イベント座標に合うようにする。この変換をここに集約し、
+/// プラットフォームごとのドラッグループでずれないようにする。
 pub fn track_pointer_command(x: f64, y: f64) -> OverlayCommand {
     const CLICK_OFFSET: f64 = 16.0;
     let heading = std::f64::consts::FRAC_PI_4;

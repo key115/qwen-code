@@ -22,6 +22,11 @@ import static org.assertj.core.api.Assertions.assertThat;
  * {@link SurfaceRegistry} does not register, so the mounted-without-entry
  * drift message must name it alone; the synthetic sets pin the
  * registered-without-handler arm.
+ *
+ * D6 ゲートの A2/A3 側。対応関係にずれがあればテストが確実に失敗することを継続して検査する。
+ * 正常系と同じルート集合に、SurfaceRegistry にないコントローラールートを一つ加えて起動し、
+ * 登録漏れの診断にはそのルートだけが示されることを確かめる。逆に登録されていてハンドラーがない
+ * 場合は、テスト用の集合で確認する。
  */
 @SpringBootTest(properties = {
         "spring.datasource.url=jdbc:h2:mem:surface-gate-negative;MODE=MySQL;"
@@ -56,6 +61,8 @@ class SurfaceRegistryGateNegativeTest {
                         // A method-level @RequestMapping with no method
                         // attribute mounts every HTTP method and must not
                         // pass the scan silently.
+                        // メソッド属性のないメソッドレベルの @RequestMapping はすべての HTTP メソッドを対象に
+                        // するため、走査で黙って見逃してはいけない。
                         .contains("* /v1/agents/__surface_gate_probe_any__")
                         .contains("mounted by a controller")
                         .contains("missing from SurfaceRegistry"));

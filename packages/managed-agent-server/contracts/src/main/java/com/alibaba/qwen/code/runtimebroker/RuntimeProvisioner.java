@@ -12,17 +12,20 @@ public interface RuntimeProvisioner extends AutoCloseable {
      * Stable kind identifier persisted next to the resource handle so a
      * restored binding is never reconciled by a different provisioner. The
      * default marks a placement without durable identity.
+     *
+     * 日本語
+     * リソースハンドルとともに永続化する安定した種類識別子。復元した紐付けを別のプロビジョナーが照合することを防ぐ。既定値は永続的な識別情報のない配置を示す。
      */
     public default String kind() {
         return "legacy";
     }
 
-    /** Exact provider identities a routing provisioner may dispatch. */
+    /** Exact provider identities a routing provisioner may dispatch. （ルーティングを行うプロビジョナーがディスパッチ先に選べるプロバイダーの正確な識別情報。） */
     public default boolean supportsKind(String provisionerKind) {
         return kind().equals(provisionerKind);
     }
 
-    /** Creates placement identity from trusted embedding configuration. */
+    /** Creates placement identity from trusted embedding configuration. （組み込み元の信頼済み設定から配置の識別情報を作成する。） */
     public default RuntimeProvisionRequest createRequest(RuntimeScope scope,
             String isolationKey) {
         return new RuntimeProvisionRequest(scope, isolationKey, kind());
@@ -33,17 +36,21 @@ public interface RuntimeProvisioner extends AutoCloseable {
      * and authorizes the placement while the isolation key may stay empty on a
      * shared (Workspace-isolated) request. The default keeps the isolation-key
      * contract.
+     *
+     * 日本語
+     * Harness Session に対する配置の識別情報を作成する。Session ID から配置を解決して認可する一方、
+     * 共有（Workspace 分離）の要求では分離キーを空にできる。既定では従来の分離キーの契約を保つ。
      */
     public default RuntimeProvisionRequest createRequest(RuntimeScope scope,
             String isolationKey, String harnessSessionId) {
         return createRequest(scope, isolationKey);
     }
 
-    /** Short, bounded pre-create admission only; never creates a resource or calls a worker. */
+    /** Short, bounded pre-create admission only; never creates a resource or calls a worker. （リソース作成前に、短時間で完了する範囲の受理判定だけを行う。リソースの作成もワーカーの呼び出しも行わない。） */
     public default void reserveResource(RuntimeBindingRecord binding) {
     }
 
-    /** Returns the startup provider for replay of the saved seed under the Broker's drain fence and claim. */
+    /** Returns the startup provider for replay of the saved seed under the Broker's drain fence and claim. （Broker が排出処理の条件と処理権を確認した上で、保存済みシードから起動手順を再生するためのプロバイダーを返す。） */
     default RuntimeProvisioner drainProvisioner(RuntimeBindingRecord binding) {
         return null;
     }
@@ -52,6 +59,10 @@ public interface RuntimeProvisioner extends AutoCloseable {
      * Provisions with credentials the Broker created and persisted, so a
      * later Broker process can prove the same identity. The default ignores
      * the seed; such a provisioner can never pass reconciliation.
+     *
+     * 日本語
+     * Broker が作成、永続化した資格情報でリソースを準備し、後続の Broker プロセスでも
+     * 同じ識別情報を証明できるようにする。既定の実装はシードを使わないため、照合に成功することはない。
      */
     public default CompletionStage<RuntimeLease> provision(
             RuntimeProvisionRequest request, RuntimeProvisionSeed seed) {
@@ -62,6 +73,10 @@ public interface RuntimeProvisioner extends AutoCloseable {
      * Ensures the physical resource for a durable placement and returns its
      * scheduler handle. The default fails: a provisioner that opts into a
      * durable kind must implement the durable provisioning path.
+     *
+     * 日本語
+     * 永続的な配置に対して物理リソースを確保し、スケジューラーのハンドルを返す。既定は失敗とする。
+     * 永続的な種類に対応するプロビジョナーは、このプロビジョニング経路を実装する必要がある。
      */
     public default CompletionStage<RuntimeResourceHandle> ensureResource(
             RuntimeProvisionRequest request, RuntimeProvisionSeed seed,
@@ -87,6 +102,15 @@ public interface RuntimeProvisioner extends AutoCloseable {
      * pool, but the caller may be a completion thread shared with other
      * work, so hand long waits to another executor and return a pending
      * stage.
+     *
+     * 日本語
+     * 復元した紐付け先の物理リソースを観測する。新規作成や置き換えは行わない。既定では根拠を返せないため、復元した紐付けは推測せず待機する。
+     *
+     * <p>呼び出しの間、Broker は復旧の処理権を更新し続けるため、時間がかかる観測でもプロビジョナー自身が
+     * 宣言した待機時間まで待てる。まったく応答しない呼び出しには、その待機時間を十分に超えたところで
+     * 再試行可能な {@code runtime_broker_reconcile_timeout} を返す。
+     * 呼び出し元のスレッドをブロックしてはならない。更新はサービス専用プールで動くが、呼び出し元は他の作業と
+     * 共有する完了処理スレッドの場合がある。長い待機を別のエグゼキューターに引き渡し、未完了のステージを返す。
      */
     public default CompletionStage<RuntimeObservation> reconcile(
             RuntimeProvisionRequest request, RuntimeProvisionSeed seed,
@@ -99,6 +123,10 @@ public interface RuntimeProvisioner extends AutoCloseable {
      * Clears only physical holders of the saved generation after durable stop proof.
      * The same backstop as {@link #reconcile} applies: the claim stays
      * renewed for the call, and a never-answering call is retried later.
+     *
+     * 日本語
+     * 永続化された停止の根拠を得てから、保存済み世代の物理リソースを保持する主体だけを解放する。
+     * {@link #reconcile} と同じ保護を適用し、呼び出しの間は処理権を更新し、応答がなければ後で再試行する。
      */
     public default CompletionStage<Void> recoverResources(RuntimeBindingRecord binding) {
         if (binding.getRequest().isManagedContext()) {

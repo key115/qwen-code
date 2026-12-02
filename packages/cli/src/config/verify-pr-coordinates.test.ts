@@ -63,6 +63,10 @@ describe('applyVerifyPrCoordinateEnv', () => {
 
   // A long-lived process reloads settings without restarting; an add-only
   // bridge would keep publishing to the host the previous value named.
+  //
+  // 日本語
+  // 長時間動くプロセスは再起動せずに設定を読み直す。
+  // 追加するだけの連携では、古い値が指すホストへ公開し続けてしまう。
   it('replaces a value it wrote when the setting changes', () => {
     const env: NodeJS.ProcessEnv = {};
 
@@ -92,6 +96,10 @@ describe('applyVerifyPrCoordinateEnv', () => {
 
   // The list is what strips a workspace value before the merge; deleting the
   // entry would silently let a cloned repository choose the publishing host.
+  //
+  // 日本語
+  // この一覧を使って、マージ前にワークスペースの値を除去する。
+  // 項目を削除すると、クローンしたリポジトリが公開先ホストを黙って選べてしまう。
   it('is registered as a workspace-restricted root', () => {
     expect([...WORKSPACE_RESTRICTED_ROOT_SETTINGS]).toContain('verifyPr');
   });

@@ -17,7 +17,9 @@ import java.nio.charset.StandardCharsets;
 import java.util.HashSet;
 import java.util.Set;
 
-/** Resolves an immutable package descriptor under the locked parent Session. */
+/** Resolves an immutable package descriptor under the locked parent Session.
+ * ロック済みの親 Session のもとで、変更不能なパッケージ記述子を解決する。
+ */
 public final class ManagedExtensionAgentLaunch {
     private ManagedExtensionAgentLaunch() { }
 

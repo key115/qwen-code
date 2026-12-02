@@ -17,6 +17,7 @@ import { MAX_SUGGESTIONS_TO_SHOW } from '../components/SuggestionsDisplay.js';
 import { CommandKind } from '../commands/types.js';
 
 // Test harness to capture the state from the hook's callbacks.
+// フックのコールバックから状態を取得するためのテスト基盤です。
 function useTestHarnessForAtCompletion(
   enabled: boolean,
   pattern: string,

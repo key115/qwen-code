@@ -16,6 +16,10 @@ export const REPOSITORY_CONTEXT_VERSION = 1 as const;
 // review-context manifest, whose merged relatedPaths expansion already
 // resolves more files than the old 128 bound allowed — a calibration sitting
 // exactly at the repository's own worst case breaks on the next landed file.
+// コンテキストの契約と、コンテキストを生成するすべての提供側で共通に使う上限。
+// 提供側の検証器は validateRepositoryContext が受け付ける値だけを出す必要があるので、別々のコピーの同期に頼らず同じ定数を読む。
+// このリポジトリのマニフェストから統合した relatedPaths の展開結果は以前の上限128をすでに超える。
+// 最大実績値に密着させると次にファイルを追加しただけで壊れるため、MAX_ARRAY_ITEMS には余裕を持たせる。
 export const MAX_ARRAY_ITEMS = 256;
 const MAX_PROVIDER_LENGTH = 64;
 export const MAX_LABEL_LENGTH = 120;
@@ -32,6 +36,10 @@ export const MAX_NOTE_LENGTH = 512;
  * far beyond any honest manifest and far below the heap damage a
  * near-push-limit file demonstrably causes.
  */
+// 識別ファイル1件の読み取り上限。
+// 通常は小さなマーカーかマニフェストであり、数メガバイトの入力では、先に動く JSON.parse がスキーマ検証で拒否できる前に負荷を負う。
+// 作業ツリーの読み取り側は stat のサイズを、解析側は内容の長さを調べ、両モードで同じ制限を課す。
+// 1 MB は通常のマニフェストより十分大きく、プッシュ上限に近いファイルで実際にヒープに影響が出る大きさより十分小さい。
 export const MAX_IDENTITY_BYTES = 1024 * 1024;
 
 export interface RepositoryContext {
@@ -63,6 +71,10 @@ export interface RepositoryContextProviderInput {
    * THROWS, fail-closed, so a broken read cannot pose as "not this
    * repository".
    */
+  // 提供側がリポジトリの識別に使うファイルを読む。
+  // CRLF を LF にそろえ、前後の空白を削るので、マーカーを完全一致で比較する場合も、信頼するマージベースから読むPRレビューと、作業ツリーから読むローカルレビューで同じ値になる。
+  // null はファイルがない場合だけを表す。
+  // 読み取り失敗は例外にして、別リポジトリと誤認しないようにする。
   readIdentityFile(relativePath: string): string | null;
 }
 
@@ -93,6 +105,11 @@ const SAFE_PROVIDER = /^[a-z0-9][a-z0-9._-]*$/;
 // the validator rejects them. Zero-width JOINERS (0x200C/0x200D) stay
 // allowed: they carry emoji ZWJ sequences and several living scripts, and
 // neither reorder nor hide on their own.
+// Unicode の双方向テキストの方向制御文字は、バイト順と違う順序で文字を表示させる。
+// ここで対象とするゼロ幅文字は内容を目視できなくする。
+// マニフェストにあるとレビューの投稿本文と全担当のプロンプトへそのまま届き、表示の偽装につながるため、検証器で拒否する。
+// ただし U+200C と U+200D は許可する。
+// 絵文字の ZWJ シーケンスや現用の複数の文字体系で使い、これら単独では順序を変えたり内容を隠したりしない。
 const SPOOFING_FORMAT_CODE_UNITS = (code: number): boolean =>
   code === 0x61c ||
   code === 0x200b ||
@@ -149,6 +166,9 @@ export function isSafeRepositoryRelativePath(path: string): boolean {
  * manifest's own wording for manifest parsing), so one validator serves both
  * without their bounds drifting apart.
  */
+// 所定の長さ内で、空でなく、制御文字のない文字列を検証する。
+// prefix はエラーで示す項目の所属で、転送形式なら repositoryContext.、マニフェストの解析ならその形式の言い回しを使う。
+// 同じ検証器で両者の上限をそろえる。
 export function validateBoundedString(
   value: unknown,
   field: string,
@@ -168,6 +188,8 @@ export function validateBoundedString(
 }
 
 /** Item-shape half of {@link validateBoundedString}; ordering is the caller's. */
+// validateBoundedString のうち、個々の項目の形を検証する部分。
+// 順序は呼び出し側が検証する。
 export function validateBoundedStringArray(
   value: unknown,
   field: string,
@@ -192,6 +214,7 @@ export function validateBoundedStringArray(
 }
 
 /** Validate repository context before any downstream consumer trusts it. */
+// 後段がリポジトリコンテキストを利用する前に検証する。
 export function validateRepositoryContext(value: unknown): RepositoryContext {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
     throw new Error('repositoryContext must be an object');
@@ -212,6 +235,8 @@ export function validateRepositoryContext(value: unknown): RepositoryContext {
   // The wire format every downstream consumer trusts is deterministic by
   // construction: sorted and unique. Providers earn that shape on the way in
   // (the manifest provider sorts and dedupes); the validator enforces it.
+  // 後段が信頼する転送形式は、ソート済みで重複がなく、順序が一意に定まる。
+  // 提供側がこの形式を作り（マニフェスト提供側はソートと重複除去を行う）、検証器が条件を強制する。
   const requireSortedUnique = (values: readonly string[], field: string) => {
     if (!isSortedUnique(values)) {
       throw new Error(`${prefix}${field} must be sorted and unique`);
@@ -248,6 +273,8 @@ export function validateRepositoryContext(value: unknown): RepositoryContext {
   }
   // requiredAgents carries no token pattern: the role allow-list membership
   // check below is strictly tighter than any shape check.
+  // requiredAgents は役割の許可リストへの所属を下で検証する。
+  // その方が形式だけを調べるどのパターンより厳しいので、トークンのパターンは設けない。
   validateBoundedStringArray(
     context['requiredAgents'],
     'requiredAgents',

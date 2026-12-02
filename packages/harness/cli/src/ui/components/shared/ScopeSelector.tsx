@@ -13,12 +13,16 @@ import { RadioButtonSelect } from './RadioButtonSelect.js';
 
 interface ScopeSelectorProps {
   /** Callback function when a scope is selected */
+  // 適用範囲を選択したときのコールバック。
   onSelect: (scope: LoadableSettingScope) => void;
   /** Callback function when a scope is highlighted */
+  // 適用範囲が強調表示されたときのコールバック。
   onHighlight: (scope: LoadableSettingScope) => void;
   /** Whether the component is focused */
+  // コンポーネントにフォーカスがあるか。
   isFocused: boolean;
   /** The initial scope to select */
+  // 最初に選択する適用範囲。
   initialScope: LoadableSettingScope;
 }
 

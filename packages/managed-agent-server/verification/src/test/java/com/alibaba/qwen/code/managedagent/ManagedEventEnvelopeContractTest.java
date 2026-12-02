@@ -22,6 +22,10 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
  * reads the TypeScript fixtures and proves the Java mirror
  * ({@link ManagedEventEnvelopes}) derives, validates and dedupes identically.
  * The contract-first house pattern (see ManagedMcpRecordContractTest).
+ *
+ * 固定済みの managed-event-envelope/1 契約を Java 側で検証する。TypeScript のフィクスチャを
+ * 読み、Java 実装の ManagedEventEnvelopes が同じ導出、検証、重複排除を行うことを確かめる。
+ * ManagedMcpRecordContractTest と同じ、契約を先に定める方式である。
  */
 class ManagedEventEnvelopeContractTest {
     private static final ObjectMapper JSON = new ObjectMapper();
@@ -78,6 +82,10 @@ class ManagedEventEnvelopeContractTest {
      * The producer derives the row from the committed EventRecord, not from
      * JSON: the row it builds — data through the store's mapper — must be the
      * frozen row, so the producer's digest is the fixture's.
+     *
+     * プロデューサーが行を導出する元は JSON ではなくコミット済みの EventRecord である。data
+     * をストアのマッパーに通して構築した行が固定済みの行と一致すれば、プロデューサーのダイジェストも
+     * フィクスチャと一致する。
      */
     @Test
     void publicRowFromACommittedRecordMatchesTheFrozenRow()
@@ -104,6 +112,8 @@ class ManagedEventEnvelopeContractTest {
 
             // Compared as JSON text re-read, so an int and a long node of the
             // same value are the same row.
+            // JSON テキストを読み直して比較するため、値が同じなら int ノードと long ノードを同じ行として
+            // 扱う。
             assertEquals(JSON.readTree(row.toString()),
                     JSON.readTree(built.toString()), id);
             assertEquals(fixture.get("envelope").get("payloadRef")
@@ -143,6 +153,10 @@ class ManagedEventEnvelopeContractTest {
      * from the same fixture limit: {@code data} sits two levels inside the
      * digested {@code [row]}, so a chain of maxJsonDepth - 1 objects is the
      * deepest accepted.
+     *
+     * 同じフィクスチャの上限から、TypeScript の解析と導出と同じ深さの境界を作る。ダイジェストの対象
+     * となる行配列の中で data は 2 階層下に位置するため、オブジェクトを maxJsonDepth - 1
+     * 個連ねたものが受理できる最大の深さとなる。
      */
     @Test
     void publicDerivationRefusesDataTooDeepToDigest() throws IOException {

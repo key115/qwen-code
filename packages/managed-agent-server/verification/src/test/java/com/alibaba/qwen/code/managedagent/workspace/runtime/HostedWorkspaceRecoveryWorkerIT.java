@@ -35,6 +35,9 @@ import static org.assertj.core.api.Assertions.*;
 // Closed after the class, like every Hosted*IT Spring test context: the
 // classes share one failsafe fork, and a cached context keeps its
 // schedulers running for the rest of it.
+// Hosted*IT の各 Spring テストコンテキストと同様、クラス終了後に閉じる。クラスは Failsafe
+// の1つのフォークを共有し、キャッシュしたコンテキストを残すと、それ以後もスケジューラーが動き続ける
+// ためである。
 @SpringBootTest(properties = {
         "spring.datasource.url=jdbc:h2:mem:workspace-recovery-worker;MODE=MySQL;DB_CLOSE_DELAY=-1;DATABASE_TO_LOWER=TRUE",
         "spring.datasource.driver-class-name=org.h2.Driver", "spring.datasource.username=sa", "spring.datasource.password=",
@@ -51,6 +54,8 @@ class HostedWorkspaceRecoveryWorkerIT {
 
     // The Hosted*IT classes share one fork, budgeted by each case's
     // ceiling; every wait below is bounded in seconds.
+    // Hosted*IT の各クラスは1つのフォークを共用し、各ケースには時間上限がある。以下のすべての待機に秒
+    // 単位の制限を設ける。
     @Test
     @Timeout(120)
     void realWorkerAndSpringSqlRecoverSavedHolderAfterSyntheticReboot() throws Exception {

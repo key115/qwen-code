@@ -79,6 +79,9 @@ describe('useMemoryMonitor', () => {
     expect(addItem).toHaveBeenCalledTimes(1);
 
     // Rerender and advance timers, should not warn again
+    //
+    // 日本語
+    // 再描画してタイマーを進めても、警告は繰り返されないはずです。
     memoryUsageSpy.mockReturnValue({
       rss: MEMORY_WARNING_THRESHOLD * 1.5,
     } as NodeJS.MemoryUsage);

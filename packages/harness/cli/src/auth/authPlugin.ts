@@ -32,6 +32,7 @@ export interface AuthPluginDeps {
 }
 
 /** `/auth` and `/logout` for the accounts. */
+// 各アカウント向けの `/auth` と `/logout`。
 export class AuthPlugin implements AppPlugin {
   readonly apiVersion = 1 as const;
   readonly id = 'qoder-auth';
@@ -147,6 +148,9 @@ function createLogoutCommand(deps: AuthPluginDeps): SlashCommand {
  * Credentials are removed so the account's models stop being listed; the
  * current model selection is left untouched, matching Qwen Code.
  */
+// Qwen メンバーシップのログアウトは、現在有効なサブスクリプションの接続だけを対象にする。
+// 認証情報を消去し、そのアカウントのモデルを一覧から外す。
+// Qwen Code と同様、現在選択中のモデルは変更しない。
 async function logoutSubscription(
   context: CommandContext,
   deps: AuthPluginDeps,

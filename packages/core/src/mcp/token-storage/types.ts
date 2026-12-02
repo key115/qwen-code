@@ -6,6 +6,9 @@
 
 /**
  * Interface for OAuth tokens.
+ *
+ * 日本語
+ * OAuth トークンのインターフェイスです。
  */
 export interface OAuthToken {
   accessToken: string;
@@ -17,6 +20,9 @@ export interface OAuthToken {
 
 /**
  * Interface for stored OAuth credentials.
+ *
+ * 日本語
+ * 保存済みの OAuth 認証情報のインターフェイスです。
  */
 export interface OAuthCredentials {
   serverName: string;
@@ -41,6 +47,9 @@ export interface TokenStorage {
  * scoped to the backing store's service name. Implemented by both the keychain
  * and the encrypted-file backends so that secrets degrade gracefully to file
  * storage when the OS keychain is unavailable.
+ *
+ * 日本語
+ * 任意の名前付きシークレット（機密性のある拡張機能の設定など）のストレージです。バックエンドのサービス名の範囲に限定します。キーチェーンと暗号化ファイルの両方が実装するため、OS のキーチェーンを使えない場合はファイルストレージに切り替えられます。
  */
 export interface SecretStorage {
   isAvailable(): Promise<boolean>;

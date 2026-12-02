@@ -5,6 +5,11 @@
  */
 
 /**
+ *
+ * 日本語
+ * 起動経路のテストスイートが共有する AgentCore のモックです。
+ * InProcessBackend.test.ts と TeamManager.model-routing.test.ts は実際の InProcessBackend でエージェントを起動し、実際のモデルを呼ばないよう AgentCore をモックします。モックは getMessages、pendingApprovals、liveOutputs、shellPids、pushMessage など、AgentInteractive が状態の読み書きを委譲する実装と同じ窓口を持つ必要があります。足りない場合は abort() や addMessage() などのライフサイクルの処理が失敗します。ファクトリーを共通化することで、実際の AgentCore と AgentInteractive の仕様が変わったとき、別々のコピーでずれが生じず一か所で更新できます。
+ * vi.mock のファクトリーは先に評価され、テストファイルの変数をクロージャーに取り込めません。各スイートは下の例のように、このモジュールを動的に読み込みます。
  * @fileoverview Shared AgentCore mock for spawn-path test suites.
  *
  * Both `InProcessBackend.test.ts` and `TeamManager.model-routing.test.ts`
@@ -32,6 +37,9 @@ import { vi } from 'vitest';
 /**
  * Shared reasoning-loop mock. Suites reset or re-implement it per test;
  * the default resolves one uneventful turn.
+ *
+ * 日本語
+ * 共通の推論ループのモックです。各スイートはテストごとに初期化または再実装し、既定では一ターンで何も追加せずに完了します。
  */
 export const runReasoningLoopMock = vi.fn().mockResolvedValue({
   text: 'Done',
@@ -39,7 +47,7 @@ export const runReasoningLoopMock = vi.fn().mockResolvedValue({
   turnsUsed: 1,
 });
 
-/** Build the observable mock state one mocked AgentCore instance owns. */
+/** Build the observable mock state one mocked AgentCore instance owns. （モックした AgentCore の各インスタンスが所有する、監視できる状態を構築します。） */
 export function createAgentCoreMock(): Record<string, unknown> {
   const messages: Array<Record<string, unknown>> = [];
   const pendingApprovals = new Map<string, unknown>();
@@ -92,6 +100,9 @@ export function createAgentCoreMock(): Record<string, unknown> {
 /**
  * Module shape for `vi.mock('<path>/agent-core.js', ...)`: a fresh mock
  * AgentCore instance per construction.
+ *
+ * 日本語
+ * vi.mock('<path>/agent-core.js', ...) に渡すモジュールの形式です。構築するたびに新しい AgentCore のモックを作ります。
  */
 export function agentCoreMockModule(): { AgentCore: unknown } {
   return {
@@ -102,6 +113,9 @@ export function agentCoreMockModule(): { AgentCore: unknown } {
 /**
  * Positional AgentCore constructor parameters, destructured by name so a
  * new parameter cannot silently shift assertions onto the wrong slot.
+ *
+ * 日本語
+ * AgentCore のコンストラクターの位置引数を、名前で分割して受け取ります。引数を追加しても、気づかないうちに別の位置を検証しないようにします。
  */
 export function destructureAgentCoreCall(call: unknown[]) {
   return {
@@ -124,7 +138,7 @@ export function destructureAgentCoreCall(call: unknown[]) {
   };
 }
 
-/** Mock ToolRegistry covering the surface spawn paths exercise. */
+/** Mock ToolRegistry covering the surface spawn paths exercise. （起動経路が使う機能を備えた ToolRegistry のモックです。） */
 export function createMockToolRegistry() {
   return {
     getFunctionDeclarations: vi.fn().mockReturnValue([]),

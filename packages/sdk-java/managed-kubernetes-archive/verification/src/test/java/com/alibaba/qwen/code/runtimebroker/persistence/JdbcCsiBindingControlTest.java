@@ -37,6 +37,11 @@ class JdbcCsiBindingControlTest {
     // or catalog probe may name the other schema, and no probe may span schemas
     // with a wildcard/null schemaPattern (the shape that would enumerate the
     // decoy without naming it). A re-introduced cross-schema read reds this test.
+    // おとりのスキーマは検証に必要である。記録処理が実際に動いており、
+    // 記録された SQL 文やカタログ照会に別スキーマの名前が含まれず、複数のスキーマを
+    // 横断するワイルドカードまたは null の schemaPattern も使っていないことを
+    // 確かめる。そのようなパターンなら、おとりを名指ししなくても列挙してしまうため
+    // である。スキーマをまたいで読み取る処理が再び入れば、このテストは失敗する。
     @Test
     void ordinarySessionControlsIgnoreADecoySessionTableInAnotherSchema() throws Exception {
         var source = source();
@@ -70,6 +75,10 @@ class JdbcCsiBindingControlTest {
         // readPin derives the pin from one full locking read; restoring the narrow
         // pre-gate probe would make lockManagedSession/requireProvisionPin lock the
         // same root twice. The renewal case never reaches readPin, so pin it here.
+        // readPin は 1 回の完全なロック付き読み取りで固定情報を判断する。
+        // 事前に一部だけを調べるかつての処理を戻すと、lockManagedSession と
+        // requireProvisionPin はそれぞれ同じルートを 2 回ロックしてしまう。
+        // 更新のケースでは readPin に到達しないため、ここでこの動作を検証する。
         var fixture = fixture();
         var calls = new java.util.ArrayList<String>();
         var traced = new JdbcRuntimeBindingRepository(recording(fixture.source(), calls),
@@ -309,7 +318,7 @@ class JdbcCsiBindingControlTest {
         return new JdbcRuntimeBindingRepository(source, new AesGcmSecretProtector("test", new byte[32]));
     }
 
-    /** Records prepared SQL and catalog probes (schema-qualified) without changing either. */
+    /** Records prepared SQL and catalog probes (schema-qualified) without changing either. （プリペアドステートメントの SQL と、スキーマを明示したカタログ照会の内容を、どちらも変えずに記録する。） */
     private static javax.sql.DataSource recording(javax.sql.DataSource source, List<String> calls) {
         return new org.springframework.jdbc.datasource.DelegatingDataSource(source) {
             @Override

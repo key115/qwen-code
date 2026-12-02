@@ -10,6 +10,12 @@ use std::time::Duration;
 /// Web fixtures POST their current DOM state to this loopback endpoint. Tests
 /// may still use AX or pixels to target an action, but delivery is judged from
 /// this state rather than by reading the driver's own accessibility snapshot.
+///
+/// テスト用アプリが所有する状態の受信処理。cua-driver の応答と独立に結果を判定できる。
+///
+/// Web テストページは現在の DOM 状態をこのループバックエンドポイントに POST する。
+/// テストで操作先を選ぶ際には AX やピクセルも使えるが、配信の成否はドライバー自身の
+/// アクセシビリティスナップショットを読み返すのではなく、この状態から判定する。
 pub struct FixtureJournal {
     url: String,
     latest: Arc<Mutex<serde_json::Value>>,

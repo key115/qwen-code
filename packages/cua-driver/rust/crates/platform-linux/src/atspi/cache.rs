@@ -5,6 +5,13 @@
 //! `docs/dedup-audit.md` item #3. This module owns the Linux-specific
 //! `CacheKey` and `CachedSnapshot` (no Drop needed — the map frees
 //! itself).
+//!
+//! Linux 用の AT-SPI 要素キャッシュ。(pid, xid) の組ごとに、
+//! element_index から要素のキー（u64 のハッシュ）を引けるよう保存する。
+//!
+//! ロック付き HashMap の共通処理は `cua_driver_core::element_cache` にある。
+//! `docs/dedup-audit.md` の項目 #3 を参照。このモジュールが持つのは Linux 固有の
+//! `CacheKey` と `CachedSnapshot`。マップが自動解放されるので Drop の独自実装は必要ない。
 
 use super::{AtspiIdentity, AtspiNode};
 use cua_driver_core::element_cache::ElementCacheCore;

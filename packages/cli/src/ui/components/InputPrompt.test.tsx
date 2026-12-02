@@ -2877,6 +2877,9 @@ describe('InputPrompt', () => {
       vi.mocked(clipboardUtils.saveClipboardImage).mockResolvedValue(imagePath);
 
       // Set initial text and cursor position
+      //
+      // 日本語
+      // 最初の本文とカーソル位置を設定する。
       mockBuffer.text = 'Hello world';
       mockBuffer.cursor = [0, 5]; // Cursor after "Hello"
       mockBuffer.lines = ['Hello world'];
@@ -3022,6 +3025,9 @@ describe('InputPrompt', () => {
     await wait();
 
     // The app should autocomplete the text, NOT submit.
+    //
+    // 日本語
+    // テキストを入力欄に補完し、送信は行わないこと。
     expect(mockCommandCompletion.handleAutocomplete).toHaveBeenCalledWith(0);
 
     expect(props.onSubmit).not.toHaveBeenCalled();
@@ -4340,6 +4346,9 @@ describe('InputPrompt', () => {
 
   it('should add a newline on enter when the line ends with a backslash', async () => {
     // This test simulates multi-line input, not submission
+    //
+    // 日本語
+    // 複数行の本文を入力するテスト。送信操作は行わない。
     mockBuffer.text = 'first line\\';
     mockBuffer.cursor = [0, 11];
     mockBuffer.lines = ['first line\\'];
@@ -5182,10 +5191,16 @@ describe('InputPrompt', () => {
       await wait();
 
       // Simulate a bracketed paste event from the terminal
+      //
+      // 日本語
+      // 端末から括弧付き貼り付けのイベントが届く状況を再現する。
       stdin.write(`\x1b[200~${pastedText}\x1b[201~`);
       await wait();
 
       // Verify that the buffer's handleInput was called once with the full text
+      //
+      // 日本語
+      // バッファの handleInput に文章全体を渡す呼び出しが1回だけ行われたことを確かめる。
       expect(props.buffer.handleInput).toHaveBeenCalledTimes(1);
       expect(props.buffer.handleInput).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -5210,14 +5225,23 @@ describe('InputPrompt', () => {
       await wait();
 
       // Simulate a paste operation (this should set the paste protection)
+      //
+      // 日本語
+      // 貼り付け操作を再現し、貼り付け直後の誤送信防止が有効になるようにする。
       stdin.write(`\x1b[200~\npasted content\x1b[201~`);
       await wait();
 
       // Simulate an Enter key press immediately after paste
+      //
+      // 日本語
+      // 貼り付けの直後に Enter が届く状況を再現する。
       stdin.write('\r');
       await wait();
 
       // Verify that onSubmit was NOT called due to recent paste protection
+      //
+      // 日本語
+      // 貼り付け直後の誤送信防止により、onSubmit が呼ばれなかったことを確かめる。
       expect(props.onSubmit).not.toHaveBeenCalled();
 
       unmount();
@@ -5235,6 +5259,9 @@ describe('InputPrompt', () => {
       vi.useFakeTimers();
       try {
         // Simulate a paste operation (this sets the protection)
+        //
+        // 日本語
+        // 貼り付け操作を再現し、誤送信防止を有効にする。
         act(() => {
           stdin.write(`\x1b[200~\npasted\x1b[201~`);
         });
@@ -5244,6 +5271,9 @@ describe('InputPrompt', () => {
         await advanceTimers(500);
 
         // Now Enter should work normally
+        //
+        // 日本語
+        // ここからは Enter で通常どおり送信できること。
         act(() => {
           stdin.write('\r');
         });
@@ -5264,6 +5294,9 @@ describe('InputPrompt', () => {
 
     it('should not interfere with normal Enter key submission when no recent paste', async () => {
       // Set up buffer with text before rendering to ensure submission works
+      //
+      // 日本語
+      // 送信できる状態を作るため、描画前にバッファへ本文を入れておく。
       props.buffer.text = 'normal command';
 
       const { stdin, unmount } = renderWithProviders(
@@ -5272,10 +5305,16 @@ describe('InputPrompt', () => {
       await wait();
 
       // Press Enter without any recent paste
+      //
+      // 日本語
+      // 直前に貼り付け操作をせずに Enter を押す。
       stdin.write('\r');
       await wait();
 
       // Verify that onSubmit was called normally
+      //
+      // 日本語
+      // 通常どおり onSubmit が呼ばれたことを確かめる。
       expect(props.onSubmit).toHaveBeenCalledWith('normal command', {
         deferUntilIdle: false,
         submittedPrompt: 'normal command',
@@ -5421,6 +5460,9 @@ describe('InputPrompt', () => {
 
     it('invokes reverse search on Ctrl+R', async () => {
       // Mock the reverse search completion to return suggestions
+      //
+      // 日本語
+      // 履歴の逆方向検索で候補を返すようにモックを設定する。
       mockedUseReverseSearchCompletion.mockReturnValue({
         ...mockReverseSearchCompletion,
         suggestions: [
@@ -5438,6 +5480,9 @@ describe('InputPrompt', () => {
       await wait();
 
       // Trigger reverse search with Ctrl+R
+      //
+      // 日本語
+      // Ctrl+R で履歴の逆方向検索を始める。
       act(() => {
         stdin.write('\x12');
       });
@@ -5480,6 +5525,9 @@ describe('InputPrompt', () => {
         invalidateSubmittedPromptProvenance,
       } as unknown as ReturnType<typeof useUIActions>);
       // Mock the reverse search completion
+      //
+      // 日本語
+      // 逆方向検索の補完をテスト用の実装に置き換える。
       const mockHandleAutocomplete = vi.fn(() => {
         props.buffer.setText('echo hello');
       });
@@ -5505,15 +5553,24 @@ describe('InputPrompt', () => {
       );
 
       // Enter reverse search mode with Ctrl+R
+      //
+      // 日本語
+      // Ctrl+R で履歴の逆方向検索モードに入る。
       act(() => {
         stdin.write('\x12');
       });
       await wait();
 
       // Verify reverse search is active
+      //
+      // 日本語
+      // 履歴の逆方向検索が有効になったことを確かめる。
       expect(stdout.lastFrame()).toContain('(r:)');
 
       // Press Tab to complete the highlighted entry
+      //
+      // 日本語
+      // Tab で強調表示中の項目を補完する。
       act(() => {
         stdin.write('\t');
       });
@@ -5537,6 +5594,9 @@ describe('InputPrompt', () => {
         invalidateSubmittedPromptProvenance,
       } as unknown as ReturnType<typeof useUIActions>);
       // Mock the reverse search completion to return suggestions
+      //
+      // 日本語
+      // 履歴の逆方向検索で候補を返すようにモックを設定する。
       mockedUseReverseSearchCompletion.mockReturnValue({
         ...mockReverseSearchCompletion,
         suggestions: [
@@ -8104,6 +8164,9 @@ describe('InputPrompt', () => {
 function clean(str: string | undefined): string {
   if (!str) return '';
   // Remove ANSI escape codes and trim whitespace
+  //
+  // 日本語
+  // ANSI エスケープコードを取り除き、前後の空白を削る。
   return stripAnsi(str).trim();
 }
 

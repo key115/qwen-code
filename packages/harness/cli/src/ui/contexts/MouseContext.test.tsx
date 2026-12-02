@@ -13,6 +13,7 @@ import { useStdin } from 'ink';
 import { EventEmitter } from 'node:events';
 
 // Mock the 'ink' module to control stdin
+// 標準入力を制御するため 'ink' モジュールをモックにする。
 vi.mock('ink', async (importOriginal) => {
   const original = await importOriginal<typeof import('ink')>();
   return {
@@ -162,19 +163,19 @@ describe('MouseContext', () => {
       {
         sequence: '\x1b[<4;10;20M',
         expected: { name: 'left-press', shift: true },
-      }, // Shift + left press
+      }, // Shift + left press（Shift を押しながら左ボタンを押す。）
       {
         sequence: '\x1b[<8;10;20M',
         expected: { name: 'left-press', meta: true },
-      }, // Alt + left press
+      }, // Alt + left press（Alt を押しながら左ボタンを押す。）
       {
         sequence: '\x1b[<20;10;20M',
         expected: { name: 'left-press', shift: true, ctrl: true },
-      }, // Ctrl + Shift + left press
+      }, // Ctrl + Shift + left press（Ctrl と Shift を押しながら左ボタンを押す。）
       {
         sequence: '\x1b[<68;10;20M',
         expected: { name: 'scroll-up', shift: true },
-      }, // Shift + scroll up
+      }, // Shift + scroll up（Shift を押しながら上にスクロールする。）
     ])(
       'should recognize sequence "$sequence" as $expected.name',
       async ({ sequence, expected }) => {
@@ -208,6 +209,7 @@ describe('MouseContext', () => {
     });
 
     // First click
+    // 最初のクリック
     act(() => {
       stdin.write('\x1b[<0;10;20M');
     });
@@ -218,11 +220,13 @@ describe('MouseContext', () => {
     );
 
     // Second click (within threshold)
+    // しきい値内での 2 回目のクリック。
     act(() => {
       stdin.write('\x1b[<0;10;20M');
     });
 
     // Should have called for the second left-press AND the double-click
+    // 2 回目の左ボタン押下とダブルクリックの両方で呼び出されること。
     expect(handler).toHaveBeenCalledTimes(3);
     expect(handler).toHaveBeenCalledWith(
       expect.objectContaining({ name: 'double-click', col: 10, row: 20 }),
@@ -241,11 +245,14 @@ describe('MouseContext', () => {
     });
 
     // First click
+    // 最初のクリック
     act(() => {
       stdin.write('\x1b[<0;10;20M');
     });
 
     // Second click (too far)
+    // 2 回目のクリック。
+    // 最初の位置から離れすぎている。
     act(() => {
       stdin.write('\x1b[<0;15;25M');
     });
@@ -269,15 +276,17 @@ describe('MouseContext', () => {
     });
 
     // First click
+    // 最初のクリック
     act(() => {
       stdin.write('\x1b[<0;10;20M');
     });
 
     await act(async () => {
-      vi.advanceTimersByTime(500); // Threshold is 400ms
+      vi.advanceTimersByTime(500); // Threshold is 400ms（しきい値は 400 ミリ秒。）
     });
 
     // Second click
+    // 2 回目のクリック。
     act(() => {
       stdin.write('\x1b[<0;10;20M');
     });

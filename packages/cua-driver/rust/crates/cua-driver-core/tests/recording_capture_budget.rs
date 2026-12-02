@@ -1,4 +1,7 @@
 //! The real recording API with a controlled native provider; no desktop is opened.
+//!
+//! 制御可能なネイティブプロバイダーで実際の
+//! 記録 API を試す。デスクトップを開く操作は行わない。
 use cua_driver_core::recording::{
     now_ms, set_ax_snapshot_fn, PendingTurn, RecordingCaller, RecordingSession,
 };
@@ -104,6 +107,8 @@ fn bounded_native_capture_releases_locks_and_rejects_late_generations() {
     let mut releases = ReleaseAll(Vec::new());
 
     // Four slow providers time out for their callers but retain all four slots.
+    // 応答の遅い4つのプロバイダーでは、呼び出し元が
+    // タイムアウトしても、4つの実行枠はすべて使用中のままになる。
     let mut captures = Vec::new();
     for pid in 1..=4 {
         let gate = Gate::new(1);
@@ -158,6 +163,7 @@ fn bounded_native_capture_releases_locks_and_rejects_late_generations() {
         session.stop_owner(None).unwrap();
     }
     // Wait for a slot to be released by the worker, not by its timed-out caller.
+    // タイムアウトした呼び出し元ではなく、ワーカー自身が実行枠を解放するまで待つ。
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
         let pending = begin(&spare, 5, None).unwrap();
@@ -180,6 +186,8 @@ fn bounded_native_capture_releases_locks_and_rejects_late_generations() {
     }
 
     // An after capture must neither hold the session lock nor outlive its owner/generation.
+    // 操作後のキャプチャーは、セッションのロックを保持したり、
+    // 所有者やその世代の寿命を超えて存続したりしてはならない。
     for (pid, replacement_owner) in [(10, "owner-a"), (11, "owner-b")] {
         let gate = Gate::new(2);
         releases.0.push(gate.clone());

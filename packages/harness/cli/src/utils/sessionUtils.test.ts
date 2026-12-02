@@ -767,6 +767,7 @@ describe('convertMessagesToHistoryFormats', () => {
       const synthetic = makeApiErrorAssistant();
       synthetic.displayErrorCode = '122';
       // Older records can still contain the boolean. Rendering uses only the source.
+      // 以前のレコードにはこの真偽値が残っている場合がある。描画では取得元だけを使う。
       const legacyMetadata = providerSource === undefined ? { isCustomProvider: false } : {};
       synthetic.modelError = { ...legacyMetadata, kind, status: 403, providerSource };
       const restored = JSON.parse(JSON.stringify(synthetic)) as AssistantMessage;
@@ -1241,6 +1242,7 @@ describe('convertMessagesToHistoryFormats', () => {
         { id: toolId, name: 'Bash', input: { command: 'echo hi' } },
       ]),
       // User message with tool_result but no toolUseResult field
+      // tool_result を持ち、toolUseResult フィールドがないユーザーメッセージ。
       {
         type: 'user',
         uuid: randomUUID(),

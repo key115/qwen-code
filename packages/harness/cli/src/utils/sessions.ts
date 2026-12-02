@@ -65,6 +65,7 @@ export async function deleteSession(
   }
 
   // Prevent deleting the current session
+  // 使用中のセッションを削除できないようにする。
   if (sessionToDelete.isCurrentSession) {
     writeToStderr('Cannot delete the current active session.');
     return;

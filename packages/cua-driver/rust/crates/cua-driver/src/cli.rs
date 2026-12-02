@@ -461,6 +461,8 @@ pub fn parse_command() -> Command {
 
     // Handle --version / -V before any other parsing so they are never
     // silently stripped as "bare flags" and swallowed by MCP mode.
+    // --version と -V は他の引数より先に処理する。
+    // 値を取らないフラグとして黙って取り除かれ、MCP モードに入ってしまうことを防ぐ。
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!("{cli_name} {}", env!("CARGO_PKG_VERSION"));
         std::process::exit(0);
@@ -629,6 +631,7 @@ pub fn parse_command() -> Command {
     }
 
     // Collect named flag values we care about.
+    // 必要な名前付きフラグの値を集める。
     let screenshot_out_file = flag_value(&args, "--screenshot-out-file");
     let mcp_client = flag_value(&args, "--client");
     let socket = flag_value(&args, "--socket");
@@ -653,14 +656,17 @@ pub fn parse_command() -> Command {
     }
 
     // Strip cursor-overlay flags (and their values) to expose the subcommand.
+    // サブコマンドを取り出すため、カーソルオーバーレイ用のフラグとその値を取り除く。
     let mut positionals: Vec<&str> = Vec::new();
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
         if VALUE_FLAGS.contains(&a) {
             i += 2; // skip flag + value
+                    // フラグと値の両方を読み飛ばす。
         } else if a.starts_with('-') {
             i += 1; // skip bare flag
+                    // 値を取らないフラグを読み飛ばす。
         } else {
             positionals.push(a);
             i += 1;
@@ -689,6 +695,11 @@ pub fn parse_command() -> Command {
             // stdio), surface a hint and exit. Piped / redirected stdin —
             // the normal MCP client case — falls through to MCP mode.
             // Explicit `qwen-cua-driver mcp` bypasses the check entirely.
+            // 引数なしの qwen-cua-driver は既定で MCP に入り、標準入力から JSON-RPC を待ち続ける。
+            // 端末では応答が止まったように見えるので、標準入力が TTY の場合、つまりクライアントが
+            // パイプで接続していない対話シェルの場合は、案内を出して終了する。
+            // 通常の MCP クライアントのように標準入力がパイプやリダイレクトなら MCP モードに進む。
+            // mcp を明示した場合はこの判定自体を省く。
             use std::io::IsTerminal as _;
             if std::io::stdin().is_terminal() {
                 eprintln!(
@@ -789,6 +800,8 @@ pub fn parse_command() -> Command {
             // Default to compact output to match other JSON-emitting commands
             // (`check-update --json`, `doctor --json`); `--pretty` is opt-in for
             // shell-debug use.
+            // JSON を出す他のコマンドとそろえ、既定では詰めた形式で出力する。
+            // シェルでデバッグする場合は --pretty を指定すると整形できる。
             let pretty = args.iter().any(|a| a == "--pretty" || a == "-p");
             Command::Manifest { pretty }
         }
@@ -822,6 +835,8 @@ pub fn parse_command() -> Command {
         Some("doctor") => {
             // `--json` switches to machine-readable output for scripting.
             // Bare flag — no value, position-independent.
+            // --json はスクリプトで読める形式に出力を切り替える。
+            // 値を取らないフラグで、引数のどの位置にあってもよい。
             let json = args.iter().any(|a| a == "--json");
             Command::Doctor { json }
         }
@@ -859,6 +874,16 @@ pub fn parse_command() -> Command {
             // multi-field JSON — `'{"a":1,"b":2}'` arrives as `{a:1,b:2}`
             // which serde_json rejects. The error message points users at
             // the stdin-pipe workaround.
+            // 位置引数を省略した場合と、指定した位置引数を JSON として解析できなかった場合を区別する。
+            // 前者では標準入力を使い、後者では解析エラーを表示する。
+            // 後者でも黙って標準入力に切り替えると、後で必須フィールドの
+            // 検証が通らず、原因とは違うフィールド不足のメッセージが出る。
+            // #1637 を参照。
+            //
+            // 位置引数を解析できないよくある原因は、複数フィールドを持つ JSON を
+            // PowerShell 5.1 からネイティブコマンドに渡すと引用符が取り除かれること。
+            // キーが引用符なしで届くと serde_json は受け付けない。
+            // エラーメッセージでは、標準入力のパイプで渡す方法を案内する。
             let json_args = match pos.next() {
                 Some(s) => match serde_json::from_str(s) {
                     Ok(v) => Some(v),
@@ -913,6 +938,8 @@ pub fn parse_command() -> Command {
             // No `qwen-cua-driver autostart` (no subcommand) shortcut today —
             // every operation is destructive enough that we want the
             // user to be explicit about which one.
+            // 現時点では、autostart の後に操作名を省略する呼び方は用意していない。
+            // いずれも状態の変更を伴うため、ユーザーにどの操作を行うか明示してもらう。
             let subcommand = pos.next().unwrap_or("").to_string();
             if subcommand.is_empty() {
                 eprintln!("Usage: qwen-cua-driver autostart {{enable|disable|status|kick}}");
@@ -923,11 +950,16 @@ pub fn parse_command() -> Command {
         Some("skills") => {
             // Skills subcommand. Default is `status` so plain `qwen-cua-driver
             // skills` is a read-only probe — won't ever modify user state.
+            // skills サブコマンドの既定は status。
+            // 引数なしの qwen-cua-driver skills は状態の読み取りだけを行い、ユーザーの状態を変えない。
             let subcommand = pos.next().unwrap_or("status").to_string();
             // Pass through any other flags / args after the subcommand for
             // the verb's own parsing (e.g. `--force`, `--from main`,
             // `--agent claude-code`, `--local`, `--all`). Collect from `pos`
             // and dotted long-form flags from the raw args too.
+            // サブコマンドの後にある残りのフラグや引数はそのまま渡し、各操作側で解析する。
+            // たとえば --force、--from main、--agent claude-code、--local、--all がある。
+            // pos から集めるほか、元の引数にあるドット付きの長い形式のフラグも取り込む。
             let mut flags: Vec<String> = pos.map(str::to_owned).collect();
             for a in &args {
                 if a.starts_with("--") && !flags.contains(a) {
@@ -948,6 +980,9 @@ pub fn parse_command() -> Command {
         Some(first) => {
             // Implicit call: unrecognised first positional → treat as tool name.
             // Same parse-error handling as the explicit `call` branch above. See #1637.
+            // 最初の位置引数が既知のコマンドでなければツール名として扱い、暗黙に呼び出す。
+            // 解析エラーは上の明示的な call と同じ扱いにする。
+            // #1637 を参照。
             let tool = first.to_string();
             let json_args = match pos.next() {
                 Some(s) => match serde_json::from_str(s) {
@@ -989,6 +1024,7 @@ fn flag_value(args: &[String], flag: &str) -> Option<String> {
             return it.next().cloned();
         }
         // Also handle --flag=value form.
+        // --flag=value 形式にも対応する。
         if let Some(rest) = a.strip_prefix(flag) {
             if let Some(val) = rest.strip_prefix('=') {
                 return Some(val.to_owned());
@@ -1039,6 +1075,7 @@ fn flag_values(args: &[String], flag: &str) -> Vec<String> {
 pub fn run_list_tools(tools_list: &serde_json::Value) {
     // Sort alphabetically by name to match Swift's
     // `ListToolsCommand.run()` `tools.sorted(by: { $0.name < $1.name })`.
+    // Swift の ListToolsCommand.run() と同じ順序になるよう、ツール名のアルファベット順に並べる。
     let mut entries = tools_list
         .get("tools")
         .and_then(serde_json::Value::as_array)
@@ -1080,6 +1117,7 @@ pub fn run_describe(tools_list: &serde_json::Value, name: &str) {
             eprintln!("Available tools:");
             // Sort alphabetically to match Swift's `printUnknownTool`
             // (`registry.allTools.map(\.name).sorted()`).
+            // Swift の printUnknownTool に合わせ、ツール名のアルファベット順に並べる。
             let mut names = tools
                 .iter()
                 .filter_map(|tool| tool.get("name").and_then(serde_json::Value::as_str))
@@ -1276,6 +1314,7 @@ pub fn launch_daemon_and_wait(
 /// `run_*` helpers in this file that own their event loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)] // Some outcomes are platform-specific.
+                    // プラットフォーム固有の結果もある。
 pub enum McpDaemonStartup {
     AlreadyRunning,
     Launched,
@@ -1425,6 +1464,9 @@ pub fn build_manifest() -> serde_json::Value {
     // Resolve the binary path the way `run_mcp_config` already does so the
     // emitted `mcp_invocation.command` is the actually-runnable path, not
     // a bare "qwen-cua-driver" the caller has to resolve.
+    // run_mcp_config と同じ方法でバイナリのパスを解決する。
+    // 出力する mcp_invocation.command に、呼び出し元で検索する必要の
+    // ある実行ファイル名だけでなく、そのまま実行できるパスを設定するため。
     let binary = std::env::current_exe()
         .ok()
         .and_then(|p| p.to_str().map(str::to_owned))
@@ -1434,6 +1476,9 @@ pub fn build_manifest() -> serde_json::Value {
         // `schema_version` is bumped only on a breaking change to the
         // manifest shape itself. Additive field changes don't bump it.
         // Consumers branch on this when reading the document.
+        // schema_version を上げるのはマニフェストの構造自体に互換性を壊す変更がある場合だけ。
+        // フィールドの追加では上げない。
+        // 利用側は文書を読むとき、この値で処理を切り替える。
         "schema_version": "1",
         "binary_version": env!("CARGO_PKG_VERSION"),
         "binary_path": binary,
@@ -1445,6 +1490,9 @@ pub fn build_manifest() -> serde_json::Value {
         // `args` is a hint shape for consumers; the canonical source is
         // `--help` text. Each entry follows the same JSON shape so the
         // consumer can render uniformly.
+        // サブコマンドの一覧は上の parse_command と一致させる。
+        // args は利用側のための目安で、正式な引数の説明は --help の文面。
+        // どの項目も同じ JSON 形式にし、利用側が一様に表示できるようにする。
         "subcommands": [
             { "name": "mcp",
               "description": "Run the MCP stdio server: direct runtime on Windows/Linux, app-daemon proxy on macOS, or explicit service with --socket.",
@@ -1895,6 +1943,9 @@ pub fn run_call(
     // When `socket_override` is Some (i.e. caller passed `--socket <path>`),
     // route directly to that path and skip the platform default. Used by
     // integration tests to drive a tempfile-socketed daemon.
+    // 呼び出し元が --socket でパスを指定し、socket_override が Some なら、
+    // そのパスへ直接接続し、プラットフォームの既定値を使わない。
+    // 統合テストで一時ファイルのソケットを使うデーモンを操作する際に利用する。
     let socket_path = socket_override.unwrap_or_else(crate::serve::default_socket_path);
     if !crate::serve::is_daemon_listening(&socket_path) {
         eprintln!(
@@ -1930,6 +1981,8 @@ pub fn run_call(
             // Every one-shot call owns one disposable implicit transport
             // session. The daemon closes all lifecycle state attached to it
             // synchronously after the response is received.
+            // 単発の呼び出しごとに、その呼び出し専用の暗黙の一時セッションを一つ持つ。
+            // 応答の受け取り後、デーモンがそのセッションに紐付く状態をすべて同期的に閉じる。
             session_id: Some(transport_session.clone()),
             observation_origin: Some(crate::serve::ToolObservationOrigin::Direct),
             client_kind: Some(cua_driver_core::daemon::DaemonClientKind::Cli),
@@ -1956,6 +2009,8 @@ pub fn run_call(
                         // Walk the content array once: pick up any Image
                         // payloads (either to write to --screenshot-out-file
                         // or to merge into structuredContent below).
+                        // content 配列を一度だけ走査して画像のペイロードを取り出す。
+                        // 画像は --screenshot-out-file の指定先に書くか、下で structuredContent に統合する。
                         let mut printed = false;
                         let mut image_b64: Option<(String, String)> = None;
                         if let Some(content) = result.get("content").and_then(|v| v.as_array()) {
@@ -1987,6 +2042,7 @@ pub fn run_call(
                                             }
                                         } else {
                                             // Stash for the structuredContent merge below.
+                                            // 下で structuredContent に統合できるよう、一時的に保持する。
                                             image_b64 = Some((b64, mime));
                                         }
                                     }
@@ -2000,6 +2056,9 @@ pub fn run_call(
                             // `screenshot_png_b64`. Previously this path
                             // dropped the image entirely when no
                             // --screenshot-out-file was given.
+                            // 画像データを構造化したペイロードに統合し、デーモンのソケット経由で call
+                            // screenshot を実行したときも screenshot_png_b64 を出力できるようにする。
+                            // 以前は --screenshot-out-file を指定しないと、この経路では画像が丸ごと失われていた。
                             let mut obj = sc.clone();
                             if let Some((b64, mime)) = image_b64 {
                                 if let serde_json::Value::Object(ref mut map) = obj {
@@ -2059,6 +2118,8 @@ pub fn run_recording_cmd(subcommand: &str, args: &[String], socket: Option<&str>
     // `render` is pure file-to-file work that doesn't need the daemon;
     // dispatch it before the daemon-running check so it works without
     // a running `qwen-cua-driver serve`.
+    // render はファイルを読み込んで別のファイルに書き出すだけで、デーモンを必要としない。
+    // qwen-cua-driver serve を起動していなくても使えるよう、デーモンの稼働確認より先に処理する。
     if subcommand == "render" {
         run_recording_render(args);
         return;
@@ -2082,6 +2143,7 @@ pub fn run_recording_cmd(subcommand: &str, args: &[String], socket: Option<&str>
             let output_dir = match args.first() {
                 Some(d) => {
                     // Expand ~ manually.
+                    // チルダを明示的に展開する。
                     if d.starts_with('~') {
                         let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
                         d.replacen('~', &home, 1)
@@ -2096,6 +2158,7 @@ pub fn run_recording_cmd(subcommand: &str, args: &[String], socket: Option<&str>
             };
 
             // Create the directory if it doesn't exist.
+            // ディレクトリがなければ作成する。
             if let Err(e) = std::fs::create_dir_all(&output_dir) {
                 eprintln!("Failed to create output directory {output_dir}: {e}");
                 process::exit(1);
@@ -2109,6 +2172,8 @@ pub fn run_recording_cmd(subcommand: &str, args: &[String], socket: Option<&str>
                 })),
                 // CLI `recording start` is anonymous — the recording is owned by
                 // nobody, so only an unconditional stop (CLI / manual) reaps it.
+                // CLI の recording start は匿名で、記録に所有者を設定しない。
+                // そのため、この記録を終了できるのは CLI からの手動停止など、所有者を条件にしない停止操作だけ。
                 session_id: None,
                 observation_origin: Some(crate::serve::ToolObservationOrigin::Direct),
                 client_kind: Some(cua_driver_core::daemon::DaemonClientKind::Cli),
@@ -2117,6 +2182,7 @@ pub fn run_recording_cmd(subcommand: &str, args: &[String], socket: Option<&str>
                 Ok(resp) if resp.ok => {
                     println!("Recording started → {output_dir}");
                     // Query state to show next_turn.
+                    // next_turn を表示するために状態を照会する。
                     let state_req = crate::serve::DaemonRequest {
                         method: "call".into(),
                         name: Some("get_recording_state".into()),
@@ -2239,6 +2305,7 @@ pub fn run_recording_cmd(subcommand: &str, args: &[String], socket: Option<&str>
 /// values are inline (no separate value token).
 fn run_recording_render(args: &[String]) {
     // First positional = input dir, second positional = output mp4.
+    // 1番目の位置引数が入力ディレクトリ、2番目が出力先の MP4。
     let positionals: Vec<&String> = args.iter().filter(|s| !s.starts_with("--")).collect();
     let input_dir = match positionals.first() {
         Some(s) if !s.is_empty() => std::path::PathBuf::from(s),
@@ -2320,6 +2387,10 @@ pub fn run_update_cmd(apply: bool, json: bool) {
     // get a parseable payload regardless of `--apply`. The check itself
     // routes through the same `check_update_state` the `check-update`
     // verb and the MCP tool use, so all three surfaces agree.
+    // --json を指定するとテキスト表示の経路をすべて省き、
+    // --apply の有無にかかわらずスクリプトで解析できる結果を返す。
+    // 更新確認には check-update と MCP ツールと同じ check_update_state を
+    // 使うため、三つの呼び出し方で結果が一致する。
     if json {
         let state = crate::version_check::check_update_state(false);
         let val = serde_json::to_value(&state).unwrap_or_else(|_| serde_json::json!({}));
@@ -2328,6 +2399,9 @@ pub fn run_update_cmd(apply: bool, json: bool) {
         // `--apply` still installs when JSON is on — the JSON is just the
         // pre-install snapshot. Returning here when apply is false keeps
         // the existing "check + suggest" behaviour off the JSON path.
+        // --json の指定時も --apply があればインストールする。
+        // JSON が示すのはインストール前の状態だけ。
+        // apply が false ならここで戻り、従来の確認結果と提案を返す処理が JSON の経路で実行されないようにする。
         if !apply {
             crate::version_check::capture_update_state(
                 &state,
@@ -2372,6 +2446,8 @@ pub fn run_update_cmd(apply: bool, json: bool) {
             // The shared helper returns a human-readable error string for
             // the CLI surface — pass it through so the user can see why
             // (timeout, parse error, etc.) instead of just "unreachable".
+            // 共通の補助関数が CLI 向けに人が読めるエラーを返す。
+            // そのまま表示し、単に接続不能とするのではなく、タイムアウトや解析エラーなどの理由が分かるようにする。
             tracing::debug!(target: "cua_driver::update", "fetch failed: {e}");
             if !json {
                 println!("Could not reach GitHub — check your connection and try again.");
@@ -3023,6 +3099,8 @@ pub fn run_check_update_cmd(json: bool, no_cache: bool) {
             (None, None) => {
                 // Network failed AND no cache existed — `error` should be set;
                 // fall through with a generic message in case it isn't.
+                // 通信に失敗し、キャッシュも存在しない。
+                // 通常は error が設定されるが、設定されていない場合も後続の汎用メッセージで扱う。
                 println!("Latest:  <unavailable>");
             }
         }
@@ -3429,6 +3507,8 @@ pub fn run_dump_docs_with_type(tools_list: &serde_json::Value, pretty: bool, doc
     // Each MCP tool: `{name, description, input_schema}` (Swift's MCPToolDoc
     // shape — Rust adds read_only/destructive/idempotent as intentional
     // extras).
+    // 各 MCP ツールの項目は、Swift の MCPToolDoc と同じ name、description、input_schema を持つ。
+    // Rust 版では追加情報として read_only、destructive、idempotent も意図的に出力する。
     let tools: Vec<serde_json::Value> = tools_list
         .get("tools")
         .and_then(serde_json::Value::as_array)
@@ -3522,6 +3602,7 @@ fn diagnose_signature_section() -> String {
 
     if let Ok(out) = out {
         // codesign prints to stderr
+        // codesign は標準エラー出力に書き出す。
         let text = String::from_utf8_lossy(&out.stderr);
         for line in text.lines() {
             if let Some(rest) = line.strip_prefix("CDHash=") {
@@ -3530,6 +3611,7 @@ fn diagnose_signature_section() -> String {
                 team_id = rest.trim().to_owned();
             } else if let Some(rest) = line.strip_prefix("Authority=") {
                 // Only take the first (leaf certificate) authority line.
+                // 証明機関を示す行のうち、末端の証明書に対応する先頭行だけを使う。
                 if authority == "<none — ad-hoc signed?>" {
                     authority = rest.trim().to_owned();
                 }
@@ -3596,6 +3678,7 @@ fn diagnose_install_layout_section() -> String {
     lines.push(format!("bundle:  {app_path}   exists={app_exists}"));
     if app_exists {
         // Codesign info for the bundle.
+        // バンドルのコード署名情報。
         if let Ok(out) = std::process::Command::new("codesign")
             .args(["-dvvv", &app_path])
             .output()
@@ -3811,6 +3894,7 @@ pub fn run_config_cmd(
             }
             let config = get_config();
             // Support dotted key paths like "agent_cursor.enabled".
+            // agent_cursor.enabled のようにドットで区切ったキーパスを扱う。
             let v = if key.contains('.') {
                 let (parent, child) = key.split_once('.').unwrap();
 
@@ -3858,6 +3942,7 @@ pub fn run_config_cmd(
                 }
             };
             // Parse value: try JSON, fall back to string.
+            // 値はまず JSON として解析し、解析できなければ文字列として扱う。
             let parsed_value: serde_json::Value = serde_json::from_str(value)
                 .unwrap_or_else(|_| serde_json::Value::String(value.to_owned()));
             call("set_config", serde_json::json!({ key: parsed_value }));
@@ -3873,6 +3958,8 @@ pub fn run_config_cmd(
             // Reset to defaults by calling set_config with empty args.
             // The set_config tool keeps existing values if keys are absent,
             // so we send the known defaults explicitly.
+            // 引数を空にして set_config を呼び出し、既定値に戻す。
+            // set_config はキーを省略すると既存値を維持するため、分かっている既定値は明示的に渡す。
             let defaults = serde_json::json!({
                 "capture_mode": "ax",
                 "max_image_dimension": 0
@@ -3918,6 +4005,7 @@ pub fn run_doctor_cmd(json: bool) {
 }
 
 // ── helpers ──────────────────────────────────────────────────────────────────
+// 補助処理。
 
 /// Read JSON from stdin when stdin is a pipe (non-interactive). Returns `None`
 /// when stdin is a terminal or the input isn't valid JSON.
@@ -3940,6 +4028,8 @@ fn read_stdin_json() -> Option<serde_json::Value> {
     let trimmed = buf.trim();
     // U+FEFF is one character (3 bytes UTF-8) — `str::strip_prefix` matches by
     // chars, so a single `'\u{feff}'` is the right comparand.
+    // U+FEFF は1文字で、UTF-8 では3バイト。
+    // str::strip_prefix は文字単位で照合するので、比較対象はこの1文字でよい。
     let stripped = trimmed.strip_prefix('\u{feff}').unwrap_or(trimmed);
     serde_json::from_str(stripped).ok()
 }
@@ -4219,6 +4309,8 @@ mod tests {
     fn sanitize_tool_name_strips_punctuation_and_path_separators() {
         // Path-like input would otherwise leak directory names into event
         // names — strip everything that's not [a-z0-9_].
+        // パスのような入力をそのまま使うとイベント名にディレクトリ名が
+        // 漏れるため、ASCII の小文字、数字、アンダースコア以外を取り除く。
         assert_eq!(sanitize_tool_name("foo.bar/baz"), "foobarbaz");
         assert_eq!(sanitize_tool_name("../etc/passwd"), "etcpasswd");
         assert_eq!(sanitize_tool_name("click-element!"), "clickelement");
@@ -4229,6 +4321,9 @@ mod tests {
         // Non-ASCII characters are dropped entirely — without a fallback
         // we'd emit `cua_driver_api_` (empty suffix), which collides with
         // the bare `cua_driver_call` event.
+        // ASCII 以外の文字はすべて除く。
+        // 代替の名前がなければ接尾辞が空の cua_driver_api_ が
+        // 出力され、単独の cua_driver_call イベントと衝突する。
         assert_eq!(sanitize_tool_name("クリック"), "unknown");
         assert_eq!(sanitize_tool_name("🚀"), "unknown");
     }
@@ -4249,6 +4344,7 @@ mod tests {
     }
 
     // ── Surface 8: manifest shape ───────────────────────────────────────────
+    // Surface 8 のマニフェストの構造。
 
     /// The manifest must carry the four documented top-level keys so a
     /// consumer can branch on `schema_version` and read the canonical
@@ -4259,12 +4355,14 @@ mod tests {
         let obj = m.as_object().expect("manifest is an object");
 
         // schema_version — stable string; consumers branch on this.
+        // schema_version は安定した文字列で、利用側はこの値で処理を分ける。
         assert_eq!(
             obj.get("schema_version").and_then(|v| v.as_str()),
             Some("1")
         );
 
         // binary_version — must equal CARGO_PKG_VERSION (current build).
+        // binary_version は現在のビルドの CARGO_PKG_VERSION と一致しなければならない。
         let bv = obj
             .get("binary_version")
             .and_then(|v| v.as_str())
@@ -4272,6 +4370,7 @@ mod tests {
         assert_eq!(bv, env!("CARGO_PKG_VERSION"));
 
         // mcp_invocation — { command: <bin path>, args: ["mcp"] }
+        // mcp_invocation には実行ファイルのパスを表す command と、mcp を指定する args 配列が入る。
         let inv = obj
             .get("mcp_invocation")
             .and_then(|v| v.as_object())
@@ -4288,6 +4387,7 @@ mod tests {
         assert_eq!(args[0].as_str(), Some("mcp"));
 
         // subcommands — non-empty array with the canonical entries.
+        // subcommands は正規のサブコマンドを並べた空でない配列。
         let subs = obj
             .get("subcommands")
             .and_then(|v| v.as_array())

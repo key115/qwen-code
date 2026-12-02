@@ -70,6 +70,8 @@ describe('useCompressionProgress', () => {
 
     // The summarizing curve only pushes a re-render once the displayed integer
     // percent advances, so give it enough time to cross the first step.
+    // 要約の進捗は、表示する整数の百分率が上がったときだけ再描画します。
+    // 最初の段階を超えるまで十分に時間を進めます。
     act(() => {
       vi.advanceTimersByTime(1_000);
     });

@@ -19,6 +19,7 @@ describe('mcp command', () => {
 
   it('should have exactly one option (help flag)', async () => {
     // Test to ensure that the global 'gemini' flags are not added to the mcp command
+    // gemini 全体に適用されるフラグが mcp コマンドに加わらないことを確かめる。
     const yargsInstance = yargs();
     const builder = mcpCommand.builder;
     if (typeof builder !== 'function') {
@@ -28,6 +29,7 @@ describe('mcp command', () => {
     const options = builtYargs.getOptions();
 
     // Should have exactly 1 option (help flag)
+    // オプションはヘルプ用の1つだけ。
     expect(Object.keys(options.key).length).toBe(1);
     expect(options.key).toHaveProperty('help');
   });
@@ -48,6 +50,7 @@ describe('mcp command', () => {
     expect(mockYargs.command).toHaveBeenCalledTimes(6);
 
     // Verify that the specific subcommands are registered
+    // 対象のサブコマンドが登録されていることを確認する。
     const commandCalls = mockYargs.command.mock.calls;
     const commandNames = commandCalls.map((call) => call[0].command);
 

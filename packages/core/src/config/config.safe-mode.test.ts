@@ -330,6 +330,13 @@ describe('Config safe mode', () => {
       // `topTierMcpServers` stands in for the caller's own explicit,
       // per-invocation request (ACP `session/new`, `--mcp-config`) — an
       // explicit argument, not ambient local state, so it survives.
+      //
+      // 日本語
+      // `mcpServers` は `loadCliConfig` が settings.json と .mcp.json から組み立てる
+      // ローカルのマップに相当し、セーフモードでは除外する。
+      // `topTierMcpServers` は呼び出し元が今回の呼び出しに明示する
+      // ACP `session/new` や `--mcp-config` の指定に相当する。
+      // ローカルにあるだけの設定ではなく明示引数なので、セーフモードでも残す。
       const config = safeConfig({
         mcpServers: { local: { command: 'local', args: [] } },
         topTierMcpServers: { probe: { command: 'probe', args: [] } },
@@ -347,6 +354,12 @@ describe('Config safe mode', () => {
       // --allowed-mcp-server-names upper bound: a caller-supplied server
       // outside that allow-list is filtered out, exactly like the
       // non-safe-mode path a few lines below does.
+      //
+      // 日本語
+      // セーフモードでもセッション固有の --allowed-mcp-server-names による制限は適用する。
+      // 許可リストにないサーバーは、呼び出し元が指定したものであっても、
+      // 数行下にある通常モードと同じように
+      // 除外する。
       const config = safeConfig({
         allowedMcpServers: ['probe'],
         topTierMcpServers: {
@@ -372,6 +385,16 @@ describe('Config safe mode', () => {
     // `getMcpServers()` but was never discovered/connected — confirmed live
     // against a real ACP session (the agent reported the tool as
     // configured-but-absent).
+    //
+    // 日本語
+    // `getMcpServers()` が高優先度のサーバーを返すだけでは足りない。
+    // そこに接続してツールを登録する処理も必要である。`initialize()` には、
+    // `!this.isSafeMode()` の裏で `startMcpDiscoveryInBackground` を動かす判定がある。
+    // これはセーフモードの `getMcpServers()` が常に `{}` を返し、
+    // 探索対象がなかった時代のもの。修正前は明示した高優先度のサーバーが
+    // `getMcpServers()` には残ったものの、発見も接続もされなかった。
+    // 実際の ACP セッションで確かめたところ、エージェントはそのツールを
+    // 設定済みだが存在しないと報告した。
     const discoverMock = (config: Config) =>
       (
         config.getToolRegistry() as unknown as {
@@ -416,6 +439,19 @@ describe('Config safe mode', () => {
     // sources dropped" guarantee lives in that CLI assembly, so these tests
     // set `mcpServers` directly (what `loadCliConfig` produces before `Config`
     // is built), not `topTierMcpServers` (read only by the safe-mode branch).
+    //
+    // 日本語
+    // この判定では、セーフモード側の修正（`!this.isSafeMode()` または
+    // getMcpServers() の結果が空でない）が先に入った。一方、常に
+    // `!this.getBareMode()` を要求するベアモード側は修正されなかった。
+    // `loadCliConfig` はベアモードの `mcpServers` に高優先度のサーバーを渡し、
+    // セーフモードでは同じサーバーを `topTierMcpServers` に渡している。
+    // 該当する分岐は packages/cli/src/config/config.ts にあり、
+    // 実際に `qwen --bare --mcp-config` で試すと、サーバーに接続されない同じ症状が出た。
+    // ベアモードには `getMcpServers()` 内の短絡処理がない。
+    // ローカルの入力元を除くことは CLI の組み立て処理で保証する。
+    // このためテストでは、`Config` の前に `loadCliConfig` が作る `mcpServers` を直接設定し、
+    // セーフモードの分岐だけが読む `topTierMcpServers` は設定しない。
     it('still kicks off background MCP discovery in bare mode when a top-tier server is present', async () => {
       const config = await initialized({
         bareMode: true,

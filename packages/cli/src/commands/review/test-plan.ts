@@ -44,6 +44,22 @@
 // make them un-Approvable forever, and "write fewer sentences" is not a fix the
 // author can apply. It is the same disclosed-but-not-capping treatment
 // `script-lint` gives a deferred checker, for the same reason.
+// qwen review test-plan は PR の作者自身が書いた主張を判定する。
+// Test Plan には、何を実行し、何を観測したかという検証可能な記述が並ぶ。
+// それまでこのパイプラインはその内容を確認していなかった。
+// pr-context が出す本文を読む Agent 0 の問いは「リンク先の問題の根本原因を正しく直しているか」であり、「本当に471テストが通るか」ではない。
+// そのため、存在しないファイルや npm スクリプト、3コミット前の件数が書かれた計画でもレビューを通り得た。
+// 証拠を機械的に確定できる範囲では、その採取を決定的な処理に任せ、証拠が何を意味するかの判断を分ける。
+// モデルを使わずに誤検出なく決着できる主張は2種類。
+// 追加したとされるパスを差分にも作業ツリーにも見つけられなければ、記述は別コミットのもの。
+// 指定された npm スクリプトを定義するワークスペースがなければ、書かれた手順を読者が再現できない。
+// 開発のきっかけになった3種類目の主張はテスト件数だが、件数差を矛盾とは判定しない。
+// 計画には対象スイートがほとんど明記されず、build-test は変更されたワークスペースとその依存元を実行するため、比較対象が違うことが多い。
+// 471対472を矛盾とすれば、確認できない前提で欠陥を指摘してしまう。
+// 誤った指摘は指摘漏れより代償が大きいので、differs として申告値と観測値を並べ、承認を妨げない注記にとどめる。
+// それ以外の判定できないものは unchecked と明示し、総合判定に上限を設けない。
+// 文章を含む計画の全 PR が永久に承認不能になり、作者には文章を減らす以外に対処できないからだ。
+// script-lint が実行を見送った検査を明示しつつ判定を制限しないのも同じ理由による。
 
 import type { CommandModule } from 'yargs';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -69,37 +85,53 @@ import type { BuildTestReport } from './build-test.js';
 import type { FileMetric } from './lib/report.js';
 
 /** What kind of assertion a claim is, which decides how it can be ruled. */
+// 主張をどう判定できるかを決める、主張の種類。
 export type ClaimKind = 'path' | 'command' | 'count';
 
 export type ClaimVerdict =
   /** Checked, and the tree agrees. */
+  // 確認済みで、ツリーの状態と一致した。
   | 'reproduces'
   /** Checked, and the tree disagrees. Sound: a real defect in the Test Plan. */
+  // 確認済みで、ツリーの状態と食い違った。
+  // Test Plan に実際の誤りがあると判断できる。
   | 'contradicted'
   /**
    * Checked against something adjacent, and the numbers are not equal. NOT a
    * contradiction — see the header: the claim and the observation may be about
    * different suites, and this command cannot tell. Reported, never blocking.
    */
+  // 関連する観測値と比較した結果、数字が一致しなかった。
+  // 冒頭で述べたように別のスイートについての数値かもしれず、このコマンドには区別できない。
+  // 差は報告するが、矛盾や承認を妨げる理由とはしない。
   | 'differs'
   /** Nothing here can settle it. Disclosed as scope, never capping. */
+  // この処理で確かめられることはない。
+  // 確認範囲として開示し、総合判定を制限しない。
   | 'unchecked';
 
 export interface TestPlanClaim {
   kind: ClaimKind;
   /** The claim as the author wrote it, for quoting back. */
+  // 引用できるよう、作者の記述どおりに保持した主張。
   text: string;
   verdict: ClaimVerdict;
   /** What this command observed, when it observed anything. */
+  // 観測があった場合に、このコマンドが実際に観測した内容。
   observed?: string;
   /** One line: why the verdict is what it is. Rendered to the reader verbatim. */
+  // その判定に至った理由を1行で表す。
+  // 読者にはそのまま表示する。
   note?: string;
 }
 
 export interface TestPlanReport {
   /** False when the PR body has no Test Plan section — not a finding. */
+  // PR 本文に Test Plan 節がなければ false。
+  // これ自体は指摘として扱わない。
   found: boolean;
   /** The heading the section was found under, verbatim. */
+  // 節を見つけた見出しの原文。
   heading?: string;
   claims: TestPlanClaim[];
   /**
@@ -107,8 +139,12 @@ export interface TestPlanReport {
    * current diff and refuses a report that does not match, exactly as it does
    * for `script-lint` — a report from an earlier commit is not this review's.
    */
+  // 今回確認した差分のハッシュ。
+  // compose-review は script-lint と同様、計画の現在の差分を再ハッシュし、一致しないレポートを拒否する。
+  // 前のコミットで得た結果は今回のレビューに属さない。
   diffHash?: string;
   /** Why the run did what it did, in one line. */
+  // 今回の実行がその動作になった理由を1行で示す。
   note: string;
 }
 
@@ -123,6 +159,10 @@ export interface TestPlanReport {
  * on the very PRs it was built for, which is indistinguishable from an author
  * who wrote none. Other templates prefix with `Manual`, `QA`, `How I`.
  */
+// このリポジトリのPRに合わせ、英語・中国語の両方でテスト計画の見出しを探す。
+// 節を見つけられなければコマンドは黙って検査を省くため、見出しの先頭に限らず本文中のどこにあっても一致させる。
+// 以前はリポジトリ自身のテンプレートにある「Reviewer Test Plan」「Reviewer 测试计划」さえ見つからず、計画を書いていない場合と同じメッセージを返していた。
+// 別のテンプレートでは Manual、QA、How I などを先頭に付ける。
 const PLAN_NAME_RE =
   /(test\s*plan|\btesting\b|how\s+(?:has\s+this|to)\s+(?:been\s+)?test(?:ed)?|测试计划|测试方案|测试步骤)/i;
 
@@ -132,12 +172,19 @@ const PLAN_NAME_RE =
  * same quadratic shape the bold pattern below was rewritten to remove, on the
  * same untrusted line.
  */
+// # 形式の見出しのレベルと、それ以降の文字列。
+// 余白は利用時に取り除く。
+// 信頼できない入力行を扱うため、下の太字パターンと同様、二次時間になる従来のパターンを避け、構造上バックトラックが発生しないようにする。
 // `#` must be followed by whitespace or end-of-line (the ATX rule GitHub
 // applies): `#tag`, `#!/bin/bash` outside a fence, `#8176` are prose, and a
 // spaceless line once ended the Test Plan section mid-body.
+// GitHub と同じ ATX の規則に従い、# の直後は空白か行末に限る。
+// #tag、フェンス外のシバン、#8176 は通常の本文。
+// 以前は空白のない行で計画の途中でも節が終わっていた。
 const HEADING_LINE_RE = /^(#{1,6})(?:[ \t](.*))?$/;
 
 /** A standalone bold line: `**Test Plan**`, the same heading in another shape. */
+// 太字だけの独立した行は、Test Plan を示すもう1つの見出し形式。
 // No `\s*` on either side of the capture and no lazy quantifier: with all
 // three able to match a space, a line opening `**` that never closes made the
 // engine walk every split of a whitespace run — measured 3.2s at 3,000 spaces,
@@ -153,6 +200,9 @@ const BOLD_LINE_RE = /^\*\*([^*\n]+)\*\*:?\s*$/;
  * bold form ends at the next heading of any level or the next standalone bold
  * line, which is as much structure as that form carries.
  */
+// PR 本文から Test Plan 節を取り出す。
+// 同じレベルか上位の次の見出しで終えるので、レベル3の見出しの下のレベル4は節内に残り、次のレベル3や2で閉じる。
+// 太字形式には階層情報がないため、次の見出しか、次の太字だけの行で閉じる。
 export function extractTestPlanSection(
   body: string,
 ): { heading: string; content: string } | null {
@@ -161,6 +211,8 @@ export function extractTestPlanSection(
   // shebang, and a Test Plan's repro steps are full of both. Scanning without
   // this ends the section at the first `#!/usr/bin/env bash` and reports a Test
   // Plan that stops one line into its own repro.
+  // コードフェンス内の # はシェルのコメントやシバンであり、計画の再現手順によく現れる。
+  // これを区別せずに走査すると、最初のシバンで節が終わり、計画の再現手順が1行しか報告されなくなる。
   const fenced = new Array<boolean>(lines.length).fill(false);
   let fenceMarker: string | null = null;
   for (let i = 0; i < lines.length; i++) {
@@ -182,12 +234,16 @@ export function extractTestPlanSection(
     if (!name || !PLAN_NAME_RE.test(name)) continue;
     // The bold form has no level, so nothing deeper can nest under it; `Infinity`
     // makes every `#` heading close it, which is the only sound reading.
+    // 太字見出しには階層レベルがなく、その下により深い見出しを入れられない。
+    // Infinity を使い、どの # 見出しでも節を閉じる。
     const level = hash ? hash[1].length : Infinity;
     const out: string[] = [];
     for (let j = i + 1; j < lines.length; j++) {
       if (!fenced[j]) {
         const next = HEADING_LINE_RE.exec(lines[j]);
         // A bare `#` run with no text is not a heading (the old `\s*\S` bar).
+        // # の並びだけでテキストがなければ見出しにしない。
+        // 従来の空白の後に非空白が必要という条件に相当する。
         if (next && !next[2]?.trim()) {
           out.push(lines[j]);
           continue;
@@ -203,10 +259,12 @@ export function extractTestPlanSection(
 }
 
 /** Runners whose presence makes a backticked span a command, not prose. */
+// バッククォート内の文字列が文章ではなくコマンドであると判断するためのランナー名。
 const RUNNER_RE =
   /^(npm|npx|yarn|pnpm|bun|make|node|go|cargo|python3?|pytest)\b/;
 
 /** `foo/bar.ts`, `packages/cli/src/x.tsx:42` — a path, not a sentence. */
+// ディレクトリ付きファイル名や行番号付きのファイル名など、文ではなくパスを表す形式。
 const PATH_RE = /^[\w.@-]+(?:\/[\w.@-]+)+\/?(?::\d+(?::\d+)?)?$/;
 
 /**
@@ -224,11 +282,18 @@ const PATH_RE = /^[\w.@-]+(?:\/[\w.@-]+)+\/?(?::\d+(?::\d+)?)?$/;
  * PR reference (`#13,881 passed`) — while an ordinary separator comma
  * (`1 failed,471 passed`) still reads.
  */
+// ランナーや人が実際に書くテスト件数を拾う。
+// 数値の隣にテストに関する語がある形式に限定する。
+// 単独の (42) は件数より PR 参照や行番号の可能性が高く、拾うと不要な differs が出る。
+// 人が使う千の位のカンマも含めて数全体を読み、2,239 の末尾だけを239件としない。
+// 後読み条件で時刻や比の途中の数、# 付きの PR 番号を除外し、1 failed,471 passed の項目区切りのカンマは許す。
 const COUNT_RES = [
   // A Test Plan states its count in the future tense as often as the past:
   // "expect all four files and 471 tests **to pass**". Dropping the modal was
   // measured against this repo's own PR #8176, where the exact claim this
   // command exists to check went unextracted.
+  // 計画では過去形と同じくらい、テストが合格する見込みを述べる形で件数が書かれる。
+  // 該当する表現を外すと、このコマンドが検証するために作られた PR #8176 の471件の主張を拾えないことを確認した。
   /\b(?<!\d[^\w\s])(?<!#)(\d{1,3}(?:,\d{3})+|\d+)\s+(?:tests?|specs?|assertions?)\s+(?:(?:to|should|will|would|must)\s+)?(?:pass(?:ed|ing|es)?|green|ok)\b/gi,
   /\btests?:?\s+(\d{1,3}(?:,\d{3})+|\d+)\s+pass(?:ed|ing)?\b/gi,
   /\b(?<!\d[^\w\s])(?<!#)(\d{1,3}(?:,\d{3})+|\d+)\s+pass(?:ed|ing)\b/gi,
@@ -254,12 +319,21 @@ const COUNT_RES = [
  * caught it. A rule that silences claims is worth exactly as much as its
  * narrowness.
  */
+// これらのラベル以降の数字はすべてファイル数。
+// この PR の本文では45ファイルの成功をテスト件数の不一致と誤報していた。
+// 最初の後読みの修正は全件成功にしか効かず、失敗と成功が混在すればラベルと件数が離れたままになる。
+// 結果を示すために集計を貼る計画では、この混在形式の方が一般的。
+// 行の残りをマスクすれば距離に依存せず、Jest の Test Suites の複数項目も扱える。
+// 両ランナーのラベルに共通する Test の語を必須にする。
+// 通常の本文にある files だけで消すと、4ファイルと471テストの合格を見込む既存テストの主張まで隠してしまう。
+// 主張を隠す規則は対象を狭く保つ必要がある。
 const FILE_COUNT_LABEL_RE = /\btest\s+(?:files|suites)\b/gi;
 
 /**
  * Blank out file-count segments, preserving length so match offsets still
  * index into the original section.
  */
+// ファイル数の区間を同じ長さの空白に置き換え、一致位置を元の節の位置として使えるようにする。
 function maskFileCounts(section: string): string {
   let out = '';
   let cursor = 0;
@@ -272,12 +346,15 @@ function maskFileCounts(section: string): string {
     cursor = stop;
     // Resume past the blanked run: the label matches again inside it
     // (`Test Files ... 3 files`), and stop > m.index keeps this terminating.
+    // マスクした範囲の後から再開する。
+    // その範囲内で同じラベルが再度一致することがあるが、stop は常に m.index より大きいため処理は終了する。
     FILE_COUNT_LABEL_RE.lastIndex = stop;
   }
   return out + section.slice(cursor);
 }
 
 /** Extract every backticked span, including fenced-block bodies. */
+// フェンスで囲まれたブロックの本文も含め、バッククォートで囲んだ範囲をすべて取り出す。
 function codeSpans(section: string): string[] {
   const spans: string[] = [];
   const add = (line: string) => {
@@ -286,15 +363,23 @@ function codeSpans(section: string): string[] {
     // would otherwise shed false path claims (`+++ b/<path>` → `b/<path>`,
     // `diff --git a/x b/x` → both). Drop them whole; a diff's body lines
     // carry no runner and match no claim shape on their own.
+    // テンプレートは証拠としてログやテスト出力を計画内に貼るよう促しており、そこに unified diff が入ることもある。
+    // その構文行をパスの主張として誤認しないよう、行ごと除く。
+    // 差分の本文行自体にはランナーがなく、それだけでは主張の形式に一致しない。
     if (/^(?:diff --git |\+\+\+ |--- |@@ |index )/.test(line.trim())) return;
     // A diff BODY line is a claim-shedder too: `-packages/old/gone.ts` matches
     // PATH_RE (its class admits a leading -/+) and ruled a false contradicted
     // on a realistic pasted diff. Inside a ```diff fence every content line is
     // prefixed, so dropping +/- prefixed lines loses no repro command — a
     // command line in a Test Plan is never itself diff content.
+    // 差分の本文でも、行の先頭のマイナス・プラス記号を PATH_RE が許すため、削除行をパスとして誤認していた。
+    // diff フェンス内の内容行にはすべて接頭辞があり、計画の実行コマンド自体が差分の内容になることはない。
+    // プラス・マイナスで始まる行を除いても再現コマンドは失われない。
     if (/^[+-]/.test(line.trim())) return;
     // Strip a prompt marker, then anything after a `#` comment: a repro line is
     // written `npm test   # 471 pass`, and the comment is not part of the command.
+    // シェルのプロンプト記号を外してから、# コメント以降を除く。
+    // テストの実行行の末尾に書かれた件数コメントはコマンドの一部ではない。
     const t = line
       .trim()
       .replace(/^[$>]\s+/, '')
@@ -304,6 +389,8 @@ function codeSpans(section: string): string[] {
   };
   // Backreference: a ``` fence closes only on ``` and ~~~ only on ~~~ — the
   // alternation form let a ~~~ line inside a ``` block end the span early.
+  // 後方参照により、フェンスを開いたのと同じ記号でのみ閉じる。
+  // 選択肢の形ではバッククォートのブロック内にあるチルダの行で範囲が途切れていた。
   const fence = /(```|~~~)[^\n]*\n([\s\S]*?)\1/g;
   let m: RegExpExecArray | null;
   while ((m = fence.exec(section))) m[2].split('\n').forEach(add);
@@ -324,6 +411,10 @@ function codeSpans(section: string): string[] {
  * claim of a checkable KIND that this run could not settle — a count with no
  * observed count to compare against — which is a fact about the run.
  */
+// 計画を判定可能な主張に変換する。
+// 抽出するのは3種類だけで、通常の文章に決定的な判定は下せないので抽出しない。
+// すべて unchecked として並べても、計画自体を読めば分かることが増えるだけ。
+// unchecked は件数の比較対象がない場合など、原則として確認できる種類の主張を今回の実行では確定できなかったことを伝える。
 export function extractClaims(section: string): Array<{
   kind: ClaimKind;
   text: string;
@@ -341,6 +432,9 @@ export function extractClaims(section: string): Array<{
   // absent at the reviewed commit by construction. Applied to both standalone
   // path tokens (via isPathClaim) and cd bases (which legitimately carry no
   // file extension, so the evidence bar below does not apply to them).
+  // レビューの一時ルートや Git の追跡対象外のビルド出力は対象コミットに存在しないため、あらかじめ除く。
+  // isPathClaim 経由の単独のパストークンにも cd の基準にも適用する。
+  // ディレクトリに拡張子は不要なので、後述の根拠の条件は cd の基準に適用しない。
   const isExcludedPath = (bare: string): boolean =>
     bare.startsWith('.qwen/') ||
     /(?:^|\/)(?:dist|build|out|bundle|coverage|node_modules)\//.test(bare);
@@ -350,6 +444,9 @@ export function extractClaims(section: string): Array<{
   // `owner/repo` is far more often a slug (`--repo QwenLM/qwen-code`), and
   // `origin/main` a ref — this PR's own Test Plan produced two false
   // `contradicted` notes before this bar existed.
+  // スラッシュのあるトークンをリポジトリ内パスとみなすには、最後の要素の拡張子か明示的な ./ が必要。
+  // owner/repo は --repo のリポジトリ識別名、origin/main は Git 参照であることが多い。
+  // この条件以前は、この PR の計画自体で2件を誤って contradicted と判定していた。
   const isPathClaim = (t: string): boolean => {
     const bare = t.replace(/:\d+(?::\d+)?$/, '').replace(/\/$/, '');
     if (isExcludedPath(bare)) return false;
@@ -359,6 +456,7 @@ export function extractClaims(section: string): Array<{
   for (const span of codeSpans(section)) {
     // A unified diff pasted into the Test Plan (the template's Evidence
     // section invites it) is not a set of path claims about the tree.
+    // テンプレートの Evidence 節の指示で貼り付けられた unified diff は、ツリー内のパスについての主張の一覧ではない。
     if (/^(?:diff --git|---|\+\+\+|@@)\s/.test(span)) continue;
     if (RUNNER_RE.test(span)) push('command', span);
     if (PATH_RE.test(span)) {
@@ -376,11 +474,18 @@ export function extractClaims(section: string): Array<{
     // correct. Anything more exotic than the leading-`cd` shape keeps its tokens
     // unresolved, which is why they are only extracted when there is no `cd` to
     // misread.
+    // 再現コマンドに引数として渡すパスを取り出す。
+    // たとえば4ファイルを指定して vitest を実行する手順は、それぞれが存在するという検証可能な主張になる。
+    // 先頭の cd は重要で、packages/core に移動してから src 配下のファイルを指定するなら、対象はパッケージからの相対パス。
+    // リポジトリ直下から探せば、正しい計画を4件とも矛盾扱いしてしまう。
+    // 先頭の単純な cd 以外の形式では基準を解決できないので、解釈を誤り得る cd がない場合だけトークンを取り出す。
     const cd = /^cd\s+([^\s&;|]+)\s*(?:&&|;)\s*(.*)$/.exec(span);
     if (!cd && /(^|\s)cd\s/.test(span)) continue;
     // A CHAINED cd (`cd a && cd b && …`) matches the leading-cd shape but the
     // single-hop resolver would join file tokens against the FIRST directory
     // only — a wrong base is worse than none. Bail like the exotic case.
+    // cd を連続してつなぐ形式も先頭の cd に一致するが、1回分しか扱えない解決処理では最初の移動先を基準にしてしまう。
+    // 誤った基準を使うよりよいので、複雑な cd と同様に処理を打ち切る。
     if (cd && /(^|\s)cd\s/.test(cd[2])) continue;
     const base = cd?.[1] ?? '';
     if (base && PATH_RE.test(base)) {
@@ -391,11 +496,16 @@ export function extractClaims(section: string): Array<{
     // `cd`'s twin: a path token after one is relative to the flag's value,
     // not the repo root. Bail like the exotic-`cd` case — the `cd` directory
     // above was already pushed.
+    // --root のようなフラグも cd と同様、後続の相対パスの基準をその値に変える。
+    // 複雑な cd と同様ここで打ち切る。
+    // 上で扱った cd の移動先自体はすでに登録済み。
     const rest = cd?.[2] ?? span;
     if (/(?:^|\s)(?:--root|--prefix|--cwd|--project|-C)(?:\s|=)/.test(rest))
       continue;
     // Strip quoted arguments before tokenizing: `-t 'covers write/edit tools'`
     // is prose inside a flag value, not a path claim about the tree.
+    // トークンに分ける前に引用符で囲んだ引数を除く。
+    // -t に渡すテスト名内のスラッシュはファイルパスの主張を表していない。
     const tokens = rest
       .replace(/'[^']*'/g, '')
       .replace(/"[^"]*"/g, '')
@@ -406,6 +516,8 @@ export function extractClaims(section: string): Array<{
       // not about this tree. The inline `--flag=value` form is the exception:
       // it carries its value in the same token and does NOT consume the next
       // one, so a positional path after it is still a claim about the tree.
+      // フラグ直後のトークンはその値であり、ツリーに関する主張ではなくツールへの引数。
+      // 例外は --flag=value のように同一トークンに値がある形式で、次の位置引数のパスも引き続き主張として扱う。
       if (
         i > 0 &&
         tokens[i - 1].startsWith('-') &&
@@ -423,9 +535,12 @@ export function extractClaims(section: string): Array<{
   // both the runner-summary shape and the bare `<n> passed` shape. Matched
   // spans are claimed so the more specific pattern (listed first) wins, and one
   // statement produces one claim instead of two near-identical ones.
+  // 件数のパターンは意図的に重なり、たとえば471件合格というランナーの集計は単純な合格数にも一致する。
+  // 具体的なパターンを先に処理して一致した範囲を使用済みにし、1つの記述からほぼ同じ主張が2件出ないようにする。
   const taken: Array<[number, number]> = [];
   // Length-preserving and byte-identical outside the blanked spans, so a match
   // found here carries the original text and indexes the original section.
+  // マスクした範囲以外はバイト単位で同一で長さも保つため、一致した位置で元の節を参照し、元のテキストを扱える。
   const forCounts = maskFileCounts(section);
   for (const re of COUNT_RES) {
     re.lastIndex = 0;
@@ -442,12 +557,14 @@ export function extractClaims(section: string): Array<{
 }
 
 /** A test count a runner printed, beside the command that printed it. */
+// ランナーが出力したテスト件数と、それを出力したコマンドの組。
 export interface ObservedTestCount {
   command: string;
   count: number;
 }
 
 /** Every test count the runners actually printed, per command. */
+// ランナーが実際に出力したテスト件数をコマンド別に保持する。
 export function observedTestCountsByCommand(
   report: BuildTestReport | null,
 ): ObservedTestCount[] {
@@ -455,6 +572,7 @@ export function observedTestCountsByCommand(
   const counts: ObservedTestCount[] = [];
   for (const cmd of report.test ?? []) {
     // vitest: `Tests  472 passed (472)`. jest: `Tests:  12 passed, 12 total`.
+    // Vitest と Jest が出力する、テストの合格数と総数の例。
     let total = 0;
     let saw = false;
     // `Tests  472 passed (472)`, `Tests: 12 passed, 12 total`, and multi-
@@ -462,6 +580,10 @@ export function observedTestCountsByCommand(
     // vitest separates with ` | `, jest with `, `. The number class also
     // admits comma-grouped thousands; there is no lookbehind here because
     // a `,` before a segment count is jest's separator, not a grouping comma.
+    // 成功数だけの形式や失敗・スキップ・成功が並ぶ形式に対応する。
+    // 項目区切りは Vitest が縦棒、Jest がカンマ。
+    // 千の位をカンマで区切った件数も許す。
+    // Jest では件数直前のカンマが項目区切りになり得るため、ここに後読み条件は設けない。
     const re =
       /^\s*Tests:?\s+(?:(?:\d{1,3}(?:,\d{3})+|\d+)\s+\w+\s*[,|]\s*)*(\d{1,3}(?:,\d{3})+|\d+)\s+passed/gim;
     // Strip ANSI SGR sequences first. A real runner writes its summary through
@@ -470,6 +592,9 @@ export function observedTestCountsByCommand(
     // the tokens, and no token-level regex survives that. Measured on a live
     // review of PR #8176: the count claim fell to `unchecked` with the summary
     // line right there in the report.
+    // ANSI の SGR 制御シーケンスを最初に取り除く。
+    // 色を有効にしたランナーのパイプではトークン間に制御コードが入るので、トークン単位の正規表現が一致しない。
+    // PR #8176 の実レビューで、レポートに集計行があるのに件数が unchecked になっていた。
     // eslint-disable-next-line no-control-regex -- ESC is the character under test
     const text = (cmd.output ?? '').replace(/\x1b\[[0-9;]*m/g, '');
     let m: RegExpExecArray | null;
@@ -483,11 +608,13 @@ export function observedTestCountsByCommand(
 }
 
 /** Every test count the runners printed, as bare numbers. */
+// ランナーが出力した全テスト件数を数値だけで返す。
 export function observedTestCounts(report: BuildTestReport | null): number[] {
   return observedTestCountsByCommand(report).map((c) => c.count);
 }
 
 /** A path claim's own text reduced to a repo-relative path. */
+// パスの主張のテキストをリポジトリからの相対パスに整理する。
 function normalizeClaimPath(text: string): string {
   return normalize(text.replace(/:\d+(?::\d+)?$/, '').replace(/\/$/, ''));
 }
@@ -513,6 +640,14 @@ function normalizeClaimPath(text: string): string {
  * ignored", which turns a gitignored build output into a false `contradicted`
  * ruling in the presubmit report.
  */
+// worktree 内で path が Git の除外対象かを確認する。
+// プロセス内では別々のパスごとに Git を1回だけ起動し、計画の複数の節に同じ成果物があっても再実行しない。
+// 共有ヘルパーは監査時の対処後の状態変化を観測するので、キャッシュは呼び出し側に持つ。
+// パスの前の -- は将来抽出条件が変わった場合の備え。
+// 現状、PATH_RE 自体が先頭のハイフンを許しても抽出全体はそのような入力を残さず、check-ignore のオプション位置には届かない。
+// 非ゼロ終了は除外対象外か Git が使えない場合で、どちらも通常の判定に進むため真偽値で十分。
+// 作業ツリーはレビュー側で制御できないので、他の Git 処理と同じ GIT_TIMEOUT_MS を使う。
+// 短い期限で中断すると除外対象外と読まれ、生成物への参照を提出前のレポートで誤って矛盾扱いしてしまう。
 function isGitIgnoredCached(worktree: string, path: string): boolean {
   const key = `${worktree}\0${path}`;
   const memo = ignoreCache.get(key);
@@ -543,6 +678,9 @@ function rulePath(
   // contradiction would be a finding about the reviewer's filesystem. (Absolute
   // paths never reach here: `PATH_RE` does not admit a leading `/`, precisely
   // because `/tmp/x.json` is never a claim about the repository.)
+  // リポジトリの外を指すパスはツリーの主張ではないので、見つからないとせず unchecked とする。
+  // レビュー担当者のローカルファイルの有無を指摘してはいけない。
+  // 絶対パスはリポジトリ内を指す主張にならないため、先頭のスラッシュを許さない PATH_RE により手前で除外済み。
   if (path.startsWith('..')) {
     return {
       kind: 'path',
@@ -557,6 +695,10 @@ function rulePath(
   // unreachable and silently retired its note, which is the distinction a
   // reader needs: a tracked file that is present is state at the reviewed
   // commit, an ignored file that is present is something this run produced.
+  // 存在確認は1回だけにする。
+  // 除外状態は説明文の選択か、本来矛盾になる場合の判定を弱めるのにのみ使い、reproduces を失わせない。
+  // 除外確認の前後で存在を2回調べた実装では後段とその説明に到達できなかった。
+  // 存在する追跡ファイルは対象コミットの状態、存在する除外ファイルは今回の生成物という区別が読者には重要。
   const ignored = isGitIgnoredCached(worktree, path);
   if (existsSync(join(worktree, path))) {
     return {
@@ -571,6 +713,8 @@ function rulePath(
   // A gitignored path (a build output the Environment section names — the
   // template's own example is a dist/ entry point) is absent at the reviewed
   // commit BY CONSTRUCTION, the same reasoning that excludes `.qwen/` paths.
+  // Environment 節で参照されるビルド出力など、Git の除外対象のパスはもともと対象コミットにない。
+  // テンプレート自体に dist/ のエントリーポイントが例示されており、.qwen/ のパスを除外するのと同じ理由による。
   if (ignored) {
     return {
       kind: 'path',
@@ -589,6 +733,8 @@ function rulePath(
 }
 
 /** `npm run build` / `npm test` / `npm run x --workspace=y` → the script name. */
+// npm run や npm test の呼び出しからスクリプト名を得る。
+// ワークスペース指定付きも対象。
 export function npmScriptOf(command: string): string | null {
   // ALLOWLIST, not denylist: only the `<runner> run <name>` form and npm's own
   // script aliases are ruled. A denylist of four verbs read every OTHER npm
@@ -596,11 +742,16 @@ export function npmScriptOf(command: string): string | null {
   // name and filed `no package defines this script` on correct Test Plans —
   // measured on real PR bodies. The true positive this exists for
   // ("`npm run test:unit` was renamed") lives entirely in the allowed forms.
+  // 許可リストにより、ランナーの run と名前を指定する形式と、npm 自身のスクリプト別名だけを判定する。
+  // 4動詞の拒否リストでは、npm audit など約50種のほかの組み込みをスクリプト名と誤認し、実際の正しい計画に「定義するパッケージがない」と指摘していた。
+  // 検出したいスクリプト名変更は許可する形式だけですべて扱える。
   const m = /^(?:npm|pnpm|yarn|bun)\s+run\s+([\w:.-]+)/.exec(command);
   if (m && !m[1].startsWith('-')) return m[1];
   // `bun test` is bun's own built-in runner, not a package-script alias — it
   // runs whether or not any manifest defines `test`, so ruling it against the
   // scripts table filed a false contradicted.
+  // bun test は bun 自身の組み込みテストランナーで、マニフェストに test がなくても動く。
+  // パッケージのスクリプト名として調べると誤って contradicted になる。
   const alias = /^(?:npm|pnpm|yarn)\s+(test|start|stop|restart)(?=\s|$)/.exec(
     command,
   );
@@ -614,10 +765,14 @@ function ruleCommand(
 ): TestPlanClaim {
   // A command this review actually ran is settled by its exit code — the
   // strongest evidence available, and it needs no manifest lookup.
+  // レビューが実行したコマンドは、その終了コードで判定する。
+  // 最も直接的な証拠なのでマニフェストを引く必要はない。
   const claimed = text.trim();
   // A workspace-scoped run (`npm run build --workspace=...`) still settles
   // the plan's bare command, so match it plus any extra flags — not only an
   // exact string. The space guard keeps `build` from matching `build:all`.
+  // ワークスペース指定付きの実行も計画に記載されたフラグなしのコマンドを判定できる。
+  // 後ろにフラグが加わった場合も一致させ、間に空白を要求して build と build:all は区別する。
   const settles = (command: string): boolean =>
     command === claimed ||
     (command.startsWith(claimed) && command[claimed.length] === ' ');
@@ -629,6 +784,8 @@ function ruleCommand(
   // script narrowed to the diff, read as the whole-suite command it stands
   // in for. It settles a claim by its exit code too, and the note says it
   // was narrowed: a pass is not the whole suite passing.
+  // 差分に関連するものだけを vitest related で実行した場合も、スイートの test コマンドに対応付けて終了コードを使う。
+  // ただし成功してもスイート全体の成功は示さないので、絞って実行したことを説明に明記する。
   const related = (buildTest?.test ?? []).filter((c) => {
     const suite = suiteCommandOf(c.command);
     return (
@@ -636,6 +793,7 @@ function ruleCommand(
       settles(suite) &&
       // A related run that collected nothing exits 0 having executed zero
       // tests; its exit code says nothing about the claimed suite.
+      // 関連テストが収集されなければ1件も実行せずに終了コード0になるため、申告されたスイートの判定には使えない。
       !(c.exitCode === 0 && foundNoTests(c.output))
     );
   });
@@ -645,12 +803,17 @@ function ruleCommand(
   // scoped run failed, the phase failed, and the bare claim must read
   // `contradicted` — the first match could be a green package that merely
   // sorted first, stating the opposite of the authoritative `ok: false`.
+  // build-test はパッケージごとにコマンドを記録し、失敗しても続行するため、範囲を指定しない主張に複数の結果が一致し得る。
+  // いずれかが失敗すればフェーズは失敗なので、失敗を優先して contradicted とする。
+  // 最初の一致だけを使うと、並び順が先だった成功パッケージを選び、確定結果 ok: false と逆になる。
   const ran =
     runs.find((c) => !c.timedOut && c.exitCode !== 0) ??
     runs.find((c) => !c.timedOut);
   if (ran) {
     // The qualifier belongs to the run that settled the claim: a whole-suite
     // run beside another suite's narrowed run settled it whole.
+    // 補足の説明は主張を実際に判定した実行に付ける。
+    // 別のスイートの絞り込み実行が並んでいても、全体実行で判定したなら全体を実行したものとして扱う。
     const ranDir = relatedTestDir(ran.command);
     return ran.exitCode === 0
       ? {
@@ -689,6 +852,8 @@ function ruleCommand(
   // when the root defines neither `build` nor `test` (it is scoped to those),
   // which would drop a root-only `lint`/`format` from `defined` and rule a
   // correct `npm run lint` claim `contradicted`.
+  // ルートのスクリプトは直接マニフェストから読む。
+  // readRootPackage は build と test のどちらもなければ null を返すため、ルートだけに定義した lint や format が defined から落ち、正しい npm run lint の主張が contradicted になってしまう。
   let rootScripts: string[] = [];
   try {
     const rootPkg = JSON.parse(
@@ -697,6 +862,7 @@ function ruleCommand(
     rootScripts = Object.keys(rootPkg.scripts ?? {});
   } catch {
     // No readable root manifest; workspace packages may still define scripts.
+    // ルートのマニフェストが読めなくても、ワークスペース内のパッケージがスクリプトを定義している可能性がある。
   }
   const defined = new Set<string>(rootScripts);
   const { packages, skipped } = readWorkspacePackages(worktree);
@@ -708,6 +874,8 @@ function ruleCommand(
   // `name` to enumerate), and discarding it would rule `unchecked` on evidence
   // this check actually holds. Merge those scripts; reserve `unchecked` for
   // the genuinely unreadable manifests.
+  // name が使えなかったり後続の glob に隠れたりして除かれたディレクトリでも、マニフェスト自体を解析できれば name がなくてもスクリプト表を列挙できる。
+  // その証拠を捨てずに取り込み、実際にマニフェストを読めない場合だけ unchecked とする。
   const unreadable: string[] = [];
   for (const dir of skipped) {
     try {
@@ -721,6 +889,8 @@ function ruleCommand(
   }
   // No manifest could be read at all (a tree this command cannot inspect):
   // absent evidence, not evidence of absence.
+  // マニフェストを1つも読めず、ツリーを調べられない。
+  // スクリプトがないという根拠も得られていない。
   if (defined.size === 0) {
     return {
       kind: 'command',
@@ -741,6 +911,9 @@ function ruleCommand(
   // prefix star) hides whole packages from the walker — they land in NEITHER
   // `packages` nor `skipped`, so the script table may be silently incomplete.
   // Absent evidence, not evidence of absence.
+  // packages/** や途中・先頭に星印がある形式など、この検査が扱えない配置では探索からパッケージごと漏れる。
+  // packages にも skipped にも入らないので、知らないうちにスクリプト表が不完全になり得る。
+  // 証拠が足りず、不在を断定できない。
   if (hasUnmodeledWorkspaceGlob(readWorkspaceGlobs(worktree))) {
     return {
       kind: 'command',
@@ -753,6 +926,8 @@ function ruleCommand(
   }
   // A member the graph could not read may still define it — the same rule as
   // the total absence above: absent evidence, not evidence of absence.
+  // グラフ構築時に読めなかったメンバーがそのスクリプトを定義しているかもしれない。
+  // 何も読めない場合と同じく、不在の根拠は得られていない。
   if (unreadable.length > 0) {
     return {
       kind: 'command',
@@ -791,6 +966,8 @@ function ruleCount(
   }
   // Only a narrowed run that PRINTED one of the compared counts can explain
   // them; a killed related run contributed nothing to the comparison.
+  // 比較結果の説明に使える絞り込み実行は、比較した件数のいずれかを実際に出力したものだけ。
+  // 途中で終了した関連テストは比較に寄与していない。
   const qualifier = narrowed.length
     ? ` (in ${narrowed.map(dirName).join(', ')}, this review ran only the tests related to the diff, so its count covers part of the suite)`
     : '';
@@ -810,6 +987,8 @@ function ruleCount(
     observed: `${observed.join(', ')} passed`,
     // The header's reason, restated where the reader meets the verdict: this is
     // not a contradiction, because the two numbers may be about different suites.
+    // 判定を読む場所でも冒頭の理由を示す。
+    // 2つの数字が別のスイートのものかもしれないため、矛盾とはしない。
     note:
       'the suites this review ran reported a different count — they may not be the suite the Test Plan means' +
       qualifier,
@@ -827,11 +1006,15 @@ export interface TestPlanArgs {
    * the field for the flag would read `undefined` on every real invocation and
    * silently downgrade every count claim to `unchecked`.
    */
+  // yargs は --build-test をキャメルケースの buildTest に変換する。
+  // フラグの綴りでフィールドを読めば実際の起動では常に undefined になり、すべての件数の主張が気づかないうちに unchecked になる。
   buildTest?: string;
   host?: string;
 }
 
 /** Production reader for GitHub: one `gh pr view` for the description body. */
+// GitHub 用の本番の読み取り処理。
+// gh pr view を1回呼んで説明本文を取得する。
 export function fetchPrBody(ownerRepo: string, prNumber: string): string {
   return gh(
     'pr',
@@ -853,6 +1036,10 @@ export function fetchPrBody(ownerRepo: string, prNumber: string): string {
  * it adds no new API surface; on GitHub, the `gh pr view` above. Detection
  * is the registry's (`--host` hint, else the cwd clone's origin).
  */
+// 対象プラットフォームの本文取得処理。
+// Aone では既存の a1 repo mr view の取得メタデータにある MR の説明を使い、新しい API を加えずに計画を読める。
+// GitHub は上の gh pr view を使う。
+// レジストリは --host のヒント、なければカレントディレクトリのクローンの origin から判定する。
 export function platformBodyFetcher(
   host?: string,
 ): (ownerRepo: string, prNumber: string) => string {
@@ -865,6 +1052,10 @@ export function platformBodyFetcher(
   // states fail with the actionable install/upgrade/login messages the user
   // docs promise ("at authentication time"). The GitHub arm keeps its
   // historical degrade (a failed `gh pr view` reads as the unchecked note).
+  // 他の a1 利用経路と同様、プラットフォーム呼び出し前に導入状況、最低バージョン、ログインを調べる。
+  // 単独起動でこの確認がなければ、未導入・旧版・未ログインでも一般的な取得失敗を示して終了コード0になり、対処が分からない。
+  // 各状態に応じて、利用者向け文書で認証時に示すとしたインストール・更新・ログイン方法を伝える。
+  // GitHub は従来どおり gh pr view の失敗時に未確認の注記を返す。
   platform.ensureAuthenticated();
   return (ownerRepo: string, prNumber: string): string => {
     // The a1 seam is addressed by number; classify a malformed id before
@@ -873,6 +1064,10 @@ export function platformBodyFetcher(
     // ' 7 ' and would silently fetch a DIFFERENT MR; isSafeInteger (the
     // pipeline's isDiffLine gate) rejects a digit run past 2^53 that would
     // double-round the same way.
+    // a1 は番号で MR を取得するため、取得前に不正な ID を区別し、プラットフォーム側の失敗に見えないようにする。
+    // 先に十進表記かを調べる。
+    // Number() だけでは十六進、指数表記、前後の空白を受け付け、別の MR を取得し得る。
+    // 2^53 を超す長い数字の丸めも、パイプラインの isDiffLine と同じく isSafeInteger で拒否する。
     const n = Number(prNumber);
     if (!/^\d+$/.test(prNumber) || !Number.isSafeInteger(n) || n <= 0) {
       throw new TypeError(
@@ -904,6 +1099,8 @@ export function runTestPlan(
     // A body we could not fetch is not a body with no Test Plan. Say which one
     // happened — `found: false` on a failed fetch would read as "the author
     // wrote no Test Plan", which is a different (and unearned) statement.
+    // 本文の取得失敗と、本文に計画がない場合を区別する。
+    // 取得失敗で found: false を返すと、確認していないのに作者が計画を書かなかったと伝わってしまう。
     return {
       found: false,
       claims: [],
@@ -935,6 +1132,8 @@ export function runTestPlan(
     } catch {
       // Absent build/test evidence downgrades count and command claims to
       // `unchecked` on their own paths; it is not an error here.
+      // ビルドやテストの証拠がなければ、件数やコマンドの主張は個々の判定経路で unchecked になる。
+      // ここではエラーにしない。
       buildTest = null;
     }
   }
@@ -943,6 +1142,8 @@ export function runTestPlan(
   // Only a narrowed run that PRINTED a count contributed to the comparison;
   // naming one that printed nothing (killed, crashed) would attribute the
   // difference to a run the claim was never measured against.
+  // 絞り込み実行のうち、件数を出力したものだけが比較に寄与する。
+  // 強制終了や異常終了で何も出力しなかった実行を挙げると、比較していないものが件数差の原因に見える。
   const narrowedCounted = [
     ...new Set(
       counted
@@ -1026,6 +1227,8 @@ export const testPlanCommand: CommandModule = {
       // A missing/invalid plan makes `runTestPlan` throw. Emit the one-line
       // message and a non-zero exit (matching build-test and script-lint), not
       // yargs' stack trace — the orchestrator reads a clean error.
+      // 計画がないか不正なら runTestPlan が例外を投げる。
+      // build-test や script-lint と同様、yargs のスタックトレースではなく、1行のメッセージと非ゼロ終了コードを返し、オーケストレーターがエラーを明確に読めるようにする。
       writeStderrLine((err as Error).message);
       process.exitCode = 1;
     }

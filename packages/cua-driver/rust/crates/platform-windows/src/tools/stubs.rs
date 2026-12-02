@@ -1,5 +1,8 @@
 //! Non-Windows stubs — return a helpful "not implemented" message.
 //! Schemas match the macOS platform-macos implementations (cross-platform interface).
+//!
+//! Windows 以外の環境では、未実装であることを伝えるスタブを返す。プラットフォーム共通の
+//! インターフェースとして、スキーマを macOS の platform-macos 実装と揃える。
 
 use async_trait::async_trait;
 use cua_driver_core::{
@@ -251,6 +254,7 @@ stub_tool!(
 );
 
 // move_cursor and set_agent_cursor_enabled route through the overlay channel.
+// move_cursor と set_agent_cursor_enabled はオーバーレイのチャネルを経由する。
 
 mod move_cursor_m {
     use super::*;
@@ -331,6 +335,9 @@ pub fn build_registry() -> cua_driver_core::tool::ToolRegistry {
     // health_report is cross-platform — the Windows provider here lets
     // non-Windows hosts running the stubbed registry still advertise
     // the documented schema_version="1" contract.
+    // health_report は複数のプラットフォームで共通。ここの Windows
+    // プロバイダーにより、Windows 以外でスタブのレジストリを
+    // 使うホストも、文書化された schema_version="1" の契約を公開できる。
     r.register(Box::new(
         cua_driver_core::health_report::HealthReportTool::new(std::sync::Arc::new(
             crate::health_report::WindowsHealthProvider,

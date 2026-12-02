@@ -23,6 +23,8 @@ import {
  * The plugin's enabled flag only decides whether a server is disabled; every
  * other state comes from the session MCP manager.
  */
+// MCP の現在の状態を /plugins の表示用の状態に変換する。
+// プラグインの有効フラグから判定するのはサーバーが無効かどうかだけで、それ以外の状態はセッションの MCP マネージャーから得る。
 export function collectPluginMcpServerStatuses(
   config: Config | null | undefined,
   serverNames: Iterable<string>,
@@ -78,6 +80,7 @@ function toPluginStatus(
 }
 
 /** Subscribe to MCP connection and enablement changes for the given listener. */
+// 指定したリスナーで、MCP の接続状態と有効・無効の変更を購読する。
 export function subscribeToPluginMcpChanges(listener: () => void): () => void {
   coreEvents.on(CoreEvent.McpClientUpdate, listener);
   const unsubscribeEnablement =

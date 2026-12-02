@@ -168,6 +168,9 @@ function mem0RuntimePath(): string {
   const bundled = join(directory, 'mem0', 'main.js');
   if (existsSync(bundled)) return bundled;
   // Source and compiled-workspace launches use the repository's bundle too.
+  //
+  // 日本語
+  // ソースからの起動やコンパイル済みワークスペースの起動も、リポジトリのバンドルを使う。
   while (dirname(directory) !== directory) {
     if (
       existsSync(
@@ -201,6 +204,19 @@ export function bundledMem0Hooks(
     // var is rendered as `[System]` configuration and runs a *different* script
     // (`write-confirmation.js` next to its own `args[0]`) than the one the MCP
     // approval dialog showed.
+    //
+    // 日本語
+    // 形ではなく、同じサーバーかを確認する。`mergeMem0Hooks` はこの関数の結果を
+    // フォルダーの信頼判定を行わない唯一の出所である `systemHooks` に置く。
+    // そのため、このプロセスで `createBundledMem0Server` が作ったサーバーだけを対象にする。
+    // 実効 MCP マップでファイル由来の項目にはすべて、出所を示す `scope` がある。
+    // `.mcp.json` は 'project'、設定は 'workspace' または 'system'
+    // （`McpServerScope` を参照）。同梱のサーバーは
+    // `topTierMcpServers` にあり、タグは付かない。この判定がなければ、リポジトリに
+    // 書かれた `external-context` サーバーが同じ環境変数名を指定しただけで
+    // `[System]` と表示され、独自の `args[0]` の隣にある `write-confirmation.js` を実行する。
+    // これは MCP の承認ダイアログに示したものとは
+    // 別のスクリプトになる。
     server.scope !== undefined ||
     !server.env?.['QWEN_BUNDLED_MEM0_CONFIG'] ||
     !server.includeTools?.includes('context_remember') ||

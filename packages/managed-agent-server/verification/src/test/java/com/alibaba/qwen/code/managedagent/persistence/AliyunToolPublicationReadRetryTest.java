@@ -33,6 +33,8 @@ class AliyunToolPublicationReadRetryTest {
             }
             // One fault plus one recovery per operation: the versioning fault lands
             // in the constructor probe, and open no longer re-probes versioning.
+            // 操作ごとに障害1回と復旧1回。バージョン管理の障害はコンストラクターでの検査時に起き、open
+            // はバージョン管理を再検査しない。
             assertThat(fixture.attempts.get()).isEqualTo(2);
         }
     }

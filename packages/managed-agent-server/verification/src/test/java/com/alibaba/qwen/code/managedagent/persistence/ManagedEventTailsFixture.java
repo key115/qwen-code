@@ -15,7 +15,7 @@ import static com.alibaba.qwen.code.managedagent.persistence.ManagedEventTailsTe
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.entry;
 
-/** Event tail scenarios shared by the H2 and real-MySQL suites. */
+/** Event tail scenarios shared by the H2 and real-MySQL suites. （H2 と実際の MySQL のテストで共有する、イベントの末尾に関するケース。） */
 final class ManagedEventTailsFixture {
     private final ManagedAgentStore store;
     private final TransactionTemplate transactions;

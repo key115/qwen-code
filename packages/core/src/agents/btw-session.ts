@@ -11,6 +11,10 @@
  * accumulates streamed text and retry state, and records an answered exchange
  * exactly once. Answered exchanges are threaded into later side questions.
  * Nothing here enters the transcript; a new session id starts empty.
+ *
+ * 日本語
+ * TUI、ACP、デーモンが共有する、セッション単位の /btw の状態です。
+ * 各補助質問のリクエストはセッションが所有します。分岐した問い合わせを実行し、ストリームのテキストと再試行の状態を蓄積し、回答済みのやり取りを一度だけ記録します。そのやり取りは以降の補助質問にも引き継ぎます。ここで扱う内容は会話記録に追加しないため、新しいセッション ID では空の状態から始まります。
  */
 
 import { randomUUID } from 'node:crypto';
@@ -19,7 +23,7 @@ import { runForkedAgent } from './forkedAgent.js';
 import { buildBtwCacheSafeParams, buildBtwPrompt } from '../utils/btwUtils.js';
 import type { RetryInfo } from '../utils/rateLimit.js';
 
-/** Answered exchanges kept per session, and settled requests kept for display. */
+/** Answered exchanges kept per session, and settled requests kept for display. （セッションごとの回答済みのやり取りと、表示用に保持する終了済みのリクエストです。） */
 export const BTW_HISTORY_LIMIT = 20;
 
 export interface BtwExchange {
@@ -32,16 +36,16 @@ export interface BtwRetryState {
   readonly attempt: number;
   readonly maxRetries: number;
   readonly message?: string;
-  /** Absolute time of the next attempt, so a late viewer counts down correctly. */
+  /** Absolute time of the next attempt, so a late viewer counts down correctly. （次の試行の絶対時刻です。途中から表示した場合も正しい残り時間を出せます。） */
   readonly retryAt: number;
 }
 
 export type BtwOutcome =
   | { readonly kind: 'answered'; readonly response: string }
-  /** The model tried to call a tool instead of answering. */
+  /** The model tried to call a tool instead of answering. （モデルが回答する代わりにツールを呼ぼうとしました。） */
   | { readonly kind: 'tool-call'; readonly toolName: string }
   | { readonly kind: 'empty' }
-  /** The session has no conversation context to fork yet. */
+  /** The session has no conversation context to fork yet. （セッションには、分岐した問い合わせに使う会話の文脈がまだありません。） */
   | { readonly kind: 'unavailable' }
   | { readonly kind: 'failed'; readonly error: string; readonly cause: unknown }
   | { readonly kind: 'cancelled' };
@@ -51,21 +55,21 @@ export interface BtwRequest {
   readonly question: string;
   readonly streamingText: string;
   readonly retry: BtwRetryState | null;
-  /** `null` while the request is running. */
+  /** `null` while the request is running. （リクエストの実行中は null です。） */
   readonly outcome: BtwOutcome | null;
 }
 
 export interface BtwSnapshot {
-  /** Answered exchanges in completion order. The id matches the request id. */
+  /** Answered exchanges in completion order. The id matches the request id. （回答済みのやり取りを完了順に保持します。ID はリクエストの ID と一致します。） */
   readonly exchanges: readonly BtwExchange[];
-  /** Requests in submission order: every running one plus recent settled ones. */
+  /** Requests in submission order: every running one plus recent settled ones. （実行中の全件と最近終了したものを、送信順に保持します。） */
   readonly requests: readonly BtwRequest[];
 }
 
 export interface BtwAskOptions {
   signal?: AbortSignal;
   onText?: (text: string) => void | Promise<void>;
-  /** Text already passed to `onText` was discarded by a restarting retry. */
+  /** Text already passed to `onText` was discarded by a restarting retry. （最初からやり直す再試行によって、onText へ渡したテキストが破棄されました。） */
   onReset?: () => void | Promise<void>;
 }
 
@@ -93,10 +97,10 @@ export interface BtwRunResult {
   usage?: BtwUsage;
 }
 
-/** What `ask()` settles with: the outcome plus usage when the model ran. */
+/** What `ask()` settles with: the outcome plus usage when the model ran. （ask() は結果と、モデルを実行した場合の使用量を返します。） */
 export type BtwAskResult = BtwOutcome & { readonly usage?: BtwUsage };
 
-/** Returns null when the session has no conversation context to fork. */
+/** Returns null when the session has no conversation context to fork. （セッションに分岐元の会話の文脈がなければ null を返します。） */
 export type BtwRunner = (params: BtwRunParams) => Promise<BtwRunResult | null>;
 
 export const runBtwQuery: BtwRunner = async (params) => {
@@ -152,7 +156,7 @@ export class BtwSession {
     return this.snapshot.requests.find((request) => request.id === id);
   }
 
-  /** The newest running request, else the newest answered exchange. */
+  /** The newest running request, else the newest answered exchange. （進行中の最新のリクエストです。進行中のものがなければ最新の回答済みのやり取りです。） */
   getReopenTargetId(): string | undefined {
     const running = this.snapshot.requests.findLast(
       (request) => request.outcome === null,
@@ -245,7 +249,7 @@ export class BtwSession {
     return { id, done };
   }
 
-  /** Cancels a running request. Settled requests and unknown ids are ignored. */
+  /** Cancels a running request. Settled requests and unknown ids are ignored. （実行中のリクエストをキャンセルします。終了済みのリクエストと不明な ID は無視します。） */
   abort(id: string): void {
     if (!this.getRunning(id)) return;
     this.controllers.get(id)?.abort();
@@ -261,7 +265,7 @@ export class BtwSession {
     this.commit({ ...this.snapshot, exchanges });
   }
 
-  /** Cancels running requests and drops history. */
+  /** Cancels running requests and drops history. （実行中のリクエストをキャンセルし、履歴を破棄します。） */
   dispose(): void {
     for (const controller of this.controllers.values()) {
       controller.abort();
@@ -330,7 +334,7 @@ function describeError(error: unknown): string {
   return message.trim() || 'Unknown error';
 }
 
-/** Keeps every running request and the newest settled ones. */
+/** Keeps every running request and the newest settled ones. （実行中のリクエスト全件と、終了済みのうち新しいものを保持します。） */
 function pruneSettledRequests(
   requests: readonly BtwRequest[],
 ): readonly BtwRequest[] {
@@ -356,6 +360,9 @@ const sessions = new WeakMap<
 /**
  * Returns the /btw session for the config's current session id. A changed id
  * (/clear, /new, resume) disposes the previous session's requests and history.
+ *
+ * 日本語
+ * 設定の現在のセッション ID に対応する /btw セッションを返します。/clear、/new、再開などにより ID が変わった場合は、以前のセッションのリクエストと履歴を破棄します。
  */
 export function getBtwSession(config: Config): BtwSession {
   const sessionId = config.getSessionId();

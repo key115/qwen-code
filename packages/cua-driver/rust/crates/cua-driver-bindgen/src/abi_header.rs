@@ -24,6 +24,9 @@ fn main() {
     // `Option<extern "C" fn>` is ABI-compatible with a nullable C function
     // pointer. cbindgen currently emits an opaque Option typedef for an alias;
     // present the actual callback type in the public C declaration instead.
+    // `Option<extern "C" fn>` の ABI は null を許容する C の関数ポインターと
+    // 互換性がある。現行の cbindgen は型エイリアスから不透明な Option の typedef を
+    // 生成するため、公開する C 宣言には実際のコールバック型を示す。
     let generated = generated
         .replace(
             "typedef struct Option_CuaDriverCompletionV1 Option_CuaDriverCompletionV1;\n\n",

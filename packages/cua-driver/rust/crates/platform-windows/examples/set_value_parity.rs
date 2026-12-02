@@ -4,6 +4,12 @@
 //! real `set_value` call against a live element because that requires a
 //! freshly-walked UIA cache; the response-shape verification on the error
 //! paths is sufficient to lock the parity.
+//!
+//! `set_value` の動作を参照実装と照合する。
+//!
+//! Swift 版に合わせたエラー文言とテキスト形式を検証する。実在する要素に `set_value` を
+//! 呼ぶには直前に走査した UIA キャッシュが必要。エラー時の応答形式を
+//! 確認すれば互換性を検証できるので、ここでは実際の要素への呼び出しは行わない。
 
 use std::io::{Read, Write};
 use std::time::{Duration, Instant};
@@ -48,6 +54,9 @@ fn main() {
     // Missing value error (with all three integers present).  Note: pid /
     // window_id / element_index are schema-required; we pick a real pid +
     // window_id to ensure the schema doesn't reject before our tool runs.
+    // 3個の整数をすべて渡し、value を省いたときのエラー。スキーマ上は pid、
+    // window_id、element_index が必須。ツールが実行される前に
+    // スキーマが拒否しないよう、実在する pid と window_id を選ぶ。
     let lw = req(
         &mut pipe,
         r#"{"method":"call","name":"list_windows","args":{}}"#,
@@ -77,6 +86,8 @@ fn main() {
     // schema layer requires `value` — daemon rejects with its own wording;
     // either Swift's tool-layer wording or schema-layer wording is acceptable
     // as long as `value` is named.
+    // スキーマ層では `value` が必須。デーモン自身の文言で拒否される。`value` がエラー内で
+    // 明示されていれば、Swift 版に合わせたツール側の文言とスキーマ側の文言のどちらでもよい。
     let r1 = req(
         &mut pipe,
         &format!(
@@ -92,6 +103,8 @@ fn main() {
 
     // Element-not-in-cache (we haven't run get_window_state). Should fail
     // with an "Element X not in cache" wording, not a schema error.
+    // get_window_state を呼んでいないので要素がキャッシュにない。
+    // 「Element X not in cache」に相当するエラーを求め、スキーマエラーは認めない。
     let r2 = req(
         &mut pipe,
         &format!(

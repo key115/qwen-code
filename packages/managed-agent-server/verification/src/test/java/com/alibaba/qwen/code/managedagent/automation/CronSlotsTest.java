@@ -20,6 +20,9 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /**
  * H6b: the Java slot evaluator replays the shared slots fixture, so the
  * scanner's slots are exactly the ones the TypeScript twin derives.
+ *
+ * H6b。Java のスロット評価器は共有のスロットフィクスチャを再生し、スキャナーが導出するスロット
+ * が TypeScript の対応実装と完全に一致することを確認する。
  */
 class CronSlotsTest {
     private static final ObjectMapper JSON = new ObjectMapper();
@@ -30,6 +33,8 @@ class CronSlotsTest {
     void refusesUnicodeDigitsTheContractWay() {
         // The contract grammar takes ASCII digits only: ARABIC-INDIC and
         // other UNICODE digits that Character.isDigit admits are refused.
+        // 契約の文法が受け付ける数字は ASCII のみである。Character.isDigit が認めるアラビア・インド数字
+        // などの Unicode 数字は拒否する。
         assertThatThrownBy(() -> CronSlots.compile("٣ * * * *"))
                 .isInstanceOf(IllegalArgumentException.class);
     }

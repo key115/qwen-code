@@ -59,6 +59,11 @@ import static org.junit.jupiter.api.Assertions.assertAll;
 // the record's original owner and settle honestly; a worker loss cannot,
 // and must stay unknown. These cells kill the packaged Harness, the
 // durable worker and the Hook command for real against JDBC ground truth.
+// FG13c（#14054、#14449）。Hook 所有者の再起動パターンを確認する。管理対象のコマンド Hook は、
+// Runtime ワーカーに委譲した cgroup ユニット内のプロセスを使う判定ゲートで、受領記録はワーカーの
+// メモリにある。Harness の再起動後はレコードの元の所有者を通して受領記録を読み、結果を確定できる。
+// ワーカー自体が失われれば確認できないので不明のままとする。テストは同梱の Harness、永続ワーカー、
+// Hook コマンドを実際に終了させ、JDBC の状態と照合する。
 @EnabledOnOs(OS.LINUX)
 class HostedHookFaultGatesIT {
     private static final String PROFILE = "hosted-workspace-files/1";
@@ -113,11 +118,15 @@ class HostedHookFaultGatesIT {
         // The kill must land while the gate still holds: a command that had
         // already allowed would let the old Harness settle the record, and
         // the later status read would pass without proving anything.
+        // ゲートの保留中に停止させる必要がある。コマンドが先に許可済みなら、以前の Harness がレコードを
+        // 確定でき、後の状態照会が検証したい事実を示さないまま成功してしまう。
         assertThat(events("hook.allow")).as("Hook still holding at the kill").isEmpty();
         replaceHarness();
         // The public POST can be refused by the control plane's active-Turn
         // check before it reaches the Harness, so it is a refusal probe, not
         // the reconciliation trigger.
+        // 公開 POST は Harness に届く前にコントロールプレーンの実行中 Turn 検査で拒否され得る。
+        // これは拒否の確認であり、照合を開始する契機ではない。
         submitRefused(session, "FG13_AFTER");
         waitFor(() -> assertThat(events("hook.allow")).hasSize(1));
         waitFor(() -> assertThat(running(hook)).isFalse());
@@ -131,6 +140,10 @@ class HostedHookFaultGatesIT {
         // worker's memory. The status route is also the attachment probe —
         // a 404 means this Harness does not serve the Session yet, and only
         // then is a passive re-attach worth asking for.
+        // 後継 Harness 自身は受領記録を持たないが、レコードの runtimeSessionId はそれを保持している元の
+        // ワーカーを指す。Harness の状態ルートで操作を照会すると、元の所有者に問い合わせてワーカーの
+        // メモリ内の受領記録からレコードを確定する。同じ状態ルートは接続の確認にも使い、404 ならこの
+        // Harness はまだ Session を提供していない。その場合だけ受動的な再接続を要求する。
         HarnessConnector connector = spring.getBean(HarnessConnector.class);
         long[] attachedAt = {0};
         waitFor(() -> {
@@ -144,6 +157,8 @@ class HostedHookFaultGatesIT {
                 // A missing Session and a stale process generation both mean
                 // this attachment cannot serve the route; anything else is a
                 // real refusal and should fail with its own body.
+                // Session の不在も古いプロセス世代も、この接続ではルートを提供できないことを表す。
+                // それ以外は実際の拒否なので、固有の応答本体で失敗させる。
                 assertThat(json.readTree(status.body()).path("code").asText())
                         .as("hook status: %s", status.body())
                         .isIn("hosted_session_not_found", "hosted_harness_generation_mismatch");
@@ -151,6 +166,8 @@ class HostedHookFaultGatesIT {
             // A Session the coordinator already attached is resident with a
             // Hook-pending Turn, and a second passive load of it is refused;
             // retry at most once a second so that attachment can win.
+            // コーディネーターが接続済みの Session は Hook 待ちの Turn とともに常駐しており、二度目の受動
+            // ロードは拒否される。その接続が成立できるよう、再試行は毎秒一度までにする。
             String refusal = null;
             if (System.nanoTime() - attachedAt[0] > 1_000_000_000L) {
                 attachedAt[0] = System.nanoTime();
@@ -206,6 +223,8 @@ class HostedHookFaultGatesIT {
         // #14502's parent-death reaper empties the unit even though no
         // survivor can settle the record: the orphan can no longer change
         // the Workspace after its owner is gone.
+        // #14502 の親プロセス終了時の回収処理は、レコードを確定できる生存者がいない場合にもユニットを空
+        // にする。所有者が失われた後、孤立したプロセスが Workspace を変更し続けることはない。
         waitFor(() -> {
             assertThat(running(hook)).isFalse();
             assertThat(running(child)).isFalse();
@@ -245,6 +264,8 @@ class HostedHookFaultGatesIT {
         assertThat(hookResult(session).path("outcome").asText()).isEqualTo("non_blocking_error");
         // The decision gate turned the killed command into a block: the tool
         // never reached the model as an executed read.
+        // 判定ゲートは強制終了したコマンドを拒否として扱った。ツールが実行済みの読み取りとしてモデルに
+        // 届くことはない。
         waitFor(() -> assertThat(modelRequests.toString()).contains("Hook evaluation failed."));
         assertThat(modelRequests.toString()).doesNotContain(PROOF);
         assertHookUnitsEmpty();
@@ -361,7 +382,7 @@ class HostedHookFaultGatesIT {
                 "input", List.of(Map.of("type", "input_text", "text", prompt))), prompt, 202).path("turn_id").asText();
     }
 
-    /** The post-kill admission is refused while the Hook still runs. */
+    /** The post-kill admission is refused while the Hook still runs. （強制終了後も Hook が稼働中の間は受け入れを拒否する。） */
     private void submitRefused(String session, String prompt) throws Exception {
         api("POST", "/v1/agents/sessions/" + session + "/events", Map.of("type", "agent.session.input.message",
                 "input", List.of(Map.of("type", "input_text", "text", prompt))), prompt, 409);

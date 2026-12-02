@@ -39,6 +39,14 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * of the attempt ({@code runtime_execution_evidence_unavailable} while the
  * binding is being retired, {@code runtime_admission_closed} once it is
  * LOST). The record stays UNKNOWN and nothing is dispatched a second time.
+ *
+ * UNKNOWN と記録された実行については、元の Runtime に問い合わせられない、または応答を得られない
+ * 理由にかかわらず、Broker HTTP の読み取り、開始、キャンセルの観測ルートで一貫して 409
+ * runtime_broker_execution_unknown を返す（issue #13060）。元の Runtime への照会は可能な範囲で
+ * 行う。ワーカーが消えれば最初の観測でリース失効が判明してバインディングが退役するが、どの観測も
+ * 試行時のエラー（退役中の runtime_execution_evidence_unavailable や LOST 後の
+ * runtime_admission_closed）ではなく、記録自身の UNKNOWN を返す。記録は UNKNOWN のままで、
+ * 再ディスパッチは行わない。
  */
 class UnknownExecutionObservationTest {
     @Test
@@ -58,6 +66,7 @@ class UnknownExecutionObservationTest {
                     "requestId", "start", "harnessSessionId", "harness",
                     "runtimeSessionId", runtime);
             // The worker ran the call, but its execute answer is lost.
+            // ワーカーは呼び出しを実行したが、execute の応答は失われた。
             HttpResponse<String> started = fixture.post(
                     "/executions/" + id + ":start", start);
             assertEquals(409, started.statusCode(), started.body());
@@ -70,6 +79,8 @@ class UnknownExecutionObservationTest {
 
             // The worker is lost: the lease behind the binding no longer
             // answers, exactly as a SIGKILLed worker looks to the Broker.
+            // ワーカーは失われ、このバインディングのリース先は応答しない。Broker から見るとワーカーが
+            // SIGKILL で終了した場合と同じである。
             fixture.provisioner.alive = false;
 
             Map<String, String> observed = new LinkedHashMap<>();
@@ -97,6 +108,8 @@ class UnknownExecutionObservationTest {
             // Nothing is started a second time and the record stays UNKNOWN.
             // The repository is read directly because the service-level read
             // is itself part of what is being observed.
+            // 再度開始するものはなく、記録は UNKNOWN のままである。サービス経由の読み取り自体が検証対象の
+            // 一部なので、リポジトリを直接読む。
             assertEquals(1, fixture.transport.executions.get());
             ToolExecutionRecord record = fixture.executions
                     .findByExecutionCallId(id);
@@ -104,12 +117,16 @@ class UnknownExecutionObservationTest {
             // The first read is what discovered the dead lease: it retired
             // the binding, so the later observations ran against a LOST
             // generation, not a merely unreachable one.
+            // 最初の読み取りが失効したリースを発見し、バインディングを退役させた。その後の観測は、
+            // 単に到達不能な世代ではなく LOST の世代を対象として行われた。
             assertEquals(RuntimeBindingRecord.State.LOST,
                     fixture.bindings.findById(record.getBindingId()).getState());
 
             // The expected contract: every observation of the UNKNOWN record
             // answers runtime_broker_execution_unknown, whatever the reason
             // the Broker could not learn more.
+            // 期待する契約は、Broker が詳細を得られなかった理由によらず、UNKNOWN 記録のすべての観測に
+            // runtime_broker_execution_unknown を返すことである。
             Map<String, String> expected = new LinkedHashMap<>();
             for (String key : observed.keySet()) {
                 expected.put(key, "409 runtime_broker_execution_unknown");
@@ -126,6 +143,8 @@ class UnknownExecutionObservationTest {
                     .toCompletableFuture().join();
             // A provider execution retires the binding when the first
             // observation after the loss discovers the dead lease.
+            // プロバイダー実行では、消失後の最初の観測でリース失効を発見した時点でバインディングが退役
+            // する。
             String provider = prepareProvider(fixture, runtime, "worker-call");
             fixture.post("/executions/" + provider + ":start",
                     providerStart(runtime));
@@ -133,6 +152,8 @@ class UnknownExecutionObservationTest {
             // A deferred raw execution on the same session, whose execute
             // answer is lost the same way. The service marks the reference
             // deferred itself.
+            // 同じセッションに遅延扱いの生の実行を追加し、同じように execute の応答を失わせる。
+            // 参照を遅延扱いに指定するのはサービス自身である。
             String payload = "{\"toolName\":\"write_file\",\"input\":{\"content\":\"x\"}}";
             String digest = "sha256:" + HexFormat.of().formatHex(
                     MessageDigest.getInstance("SHA-256")
@@ -155,6 +176,8 @@ class UnknownExecutionObservationTest {
 
             // The worker is lost and the provider observation retires the
             // binding, so the deferred record's generation is no longer live.
+            // ワーカーが失われ、プロバイダー経由の観測がバインディングを退役させるため、遅延扱いの記録の
+            // 世代はすでに稼働していない。
             fixture.provisioner.alive = false;
             HttpResponse<String> read = fixture.client.send(
                     HttpRequest.newBuilder(fixture.uri("/executions/" + provider
@@ -168,6 +191,8 @@ class UnknownExecutionObservationTest {
 
             // The start retry that must carry its payload answers the
             // record's own UNKNOWN, exactly like the reference-shape retry.
+            // ペイロードを必要とする start の再試行でも、参照形式の再試行と同様に、その記録自身の UNKNOWN
+            // を返す。
             HttpResponse<String> retried = fixture.post(
                     "/executions/" + deferred + ":start", start);
             assertEquals(409, retried.statusCode(), retried.body());
@@ -196,6 +221,7 @@ class UnknownExecutionObservationTest {
                     providerStart(other));
 
             // The loss retires only the first session's binding.
+            // この消失によって退役するのは最初のセッションのバインディングだけである。
             fixture.provisioner.alive = false;
             fixture.client.send(HttpRequest.newBuilder(fixture.uri(
                     "/executions/" + own + "?requestId=read&harnessSessionId=harness&runtimeSessionId=" + runtime))
@@ -204,12 +230,14 @@ class UnknownExecutionObservationTest {
 
             // A start naming another session's UNKNOWN record is not answered
             // with that record: the admission error stands.
+            // 別のセッションの UNKNOWN 記録を指定した start には、その記録を返さず、受付エラーを維持する。
             HttpResponse<String> cross = fixture.post(
                     "/executions/" + foreign + ":start", providerStart(runtime));
             assertEquals(409, cross.statusCode(), cross.body());
             assertTrue(cross.body().contains("runtime_admission_closed"),
                     cross.body());
             // So is a record that never started: PREPARED is not UNKNOWN.
+            // 一度も開始していない記録も同じである。PREPARED は UNKNOWN には該当しない。
             HttpResponse<String> fresh = fixture.post(
                     "/executions/" + prepared + ":start", providerStart(runtime));
             assertEquals(409, fresh.statusCode(), fresh.body());
@@ -288,7 +316,7 @@ class UnknownExecutionObservationTest {
         }
     }
 
-    /** A static lease whose backing worker can be reported dead. */
+    /** A static lease whose backing worker can be reported dead. （背後のワーカーを停止済みとして報告できる固定リース。） */
     private static final class FlappingProvisioner implements RuntimeProvisioner {
         private final RuntimeLease lease;
         private volatile boolean alive = true;

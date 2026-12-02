@@ -26,6 +26,13 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  * owner-private (rwx------), matching the durable store's convention; an
  * existing directory is not re-moded (the workspace-upload bootstrap still
  * requires it to be canonical and owner-private).
+ *
+ * 一時的なプロビジョナーが状態ディレクトリを作るのはプロセス生成の直前であり、構築時や失敗処理
+ * ではない。実際の子プロセスが作業ディレクトリからの相対パスにマーカーを作成することで、
+ * ProcessBuilder.start より先にディレクトリが存在したことを確認する。存在しないディレクトリは
+ * 永続ストアの規則と同じく所有者だけが使える rwx------ で作成し、既存ディレクトリのモードは変更
+ * しない。Workspace アップロードのブートストラップでは引き続き、正規のパスで所有者だけが利用
+ * できることを要求する。
  */
 class LocalProcessRuntimeProvisionerStateDirectoryTest {
     @TempDir
@@ -40,6 +47,10 @@ class LocalProcessRuntimeProvisionerStateDirectoryTest {
         // after a real start. The marker can only exist if the directory was
         // created before start; an ensure on the failure path leaves no child
         // and no marker.
+        // 子プロセスは作業ディレクトリからの相対パスにマーカーを書き、起動プロトコルを実行せず終了する
+        // ので、実際に起動した後でプロビジョニングが失敗する。マーカーが存在するのは、
+        // 起動前にディレクトリを作った場合だけである。失敗経路で初めてディレクトリを用意しても子プロセス
+        // もマーカーも存在しない。
         try (var provisioner = new LocalProcessRuntimeProvisioner(
                 List.of("node", "-e", "require('fs').writeFileSync('spawn-marker.txt','ok')"),
                 state, new HttpRuntimeTransport())) {

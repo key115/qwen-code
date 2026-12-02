@@ -101,6 +101,8 @@ public class HostedRecoveryWedgeGate {
         // Runs share this fixed evidence directory; a stale wedged run's
         // artifacts must not survive into a later green run's bundle, so the
         // subtree this invocation owns is wiped before any write.
+        // 複数のテスト実行で同じ証跡ディレクトリを使う。停止した古い実行の成果物が後の成功時の証跡一式に
+        // 混入しないよう、書き込みの前に今回の実行が所有するサブツリーを空にする。
         try (var stale = Files.walk(evidence)) {
             stale.sorted(java.util.Comparator.reverseOrder()).forEach(entry -> {
                 try {
@@ -292,6 +294,8 @@ public class HostedRecoveryWedgeGate {
                             // Regression expectation: with α recovery-blocked, the
                             // probes' turns complete. Anything else is the A2
                             // wedge returning.
+                            // 回帰の有無を確認する。Session α が復旧ブロック中でも、検査する他の Session
+                            // の各ターンは完了する必要がある。完了しなければ A2 の処理停止が再発している。
                             dumpAll(jdbc, evidence, sessions, tenant, "not-wedged");
                             return;
                         }
@@ -310,6 +314,7 @@ public class HostedRecoveryWedgeGate {
                 }
 
                 // --- A2 reproduced: capture the full park-point evidence --------
+                // A2 を再現した時点で、処理が保留された位置の検証資料をすべて記録する。
                 Files.writeString(evidence.resolve("java-threads.txt"), threadDump());
                 dumpAll(jdbc, evidence, sessions, tenant, "before-clear");
 
@@ -428,7 +433,9 @@ public class HostedRecoveryWedgeGate {
         }
     }
 
-    /** Every table row keyed by any probe session id, through any session-ish column. */
+    /** Every table row keyed by any probe session id, through any session-ish column.
+     * セッションに相当するいずれかの列がプローブセッションの ID をキーとする、すべてのテーブル行。
+     */
     private static void dumpSessionRows(JdbcTemplate jdbc, StringBuilder out,
             List<Map<String, Object>> sessions) throws Exception {
         List<String> ids = sessions.stream()

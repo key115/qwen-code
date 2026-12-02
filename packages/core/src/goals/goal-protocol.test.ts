@@ -35,6 +35,12 @@ describe('goal pause reasons', () => {
   // Nothing else in the tree exercises both sides, so an off-by-one on either
   // would let an in-tree host write a reason the daemon and ACP control routes
   // reject -- the two paths would disagree on what a legal reason is.
+  //
+  // 日本語
+  // ビルダーは上限まで切り詰め、検証処理は上限を超えるものを拒否します。
+  // 両方の処理を確認するのはここだけです。どちらかで1文字ずれると、
+  // リポジトリ内のホストが書いた理由をデーモンと ACP の制御経路が拒否し、
+  // 有効な理由について2つの処理が食い違います。
   it('accepts every shared constant', () => {
     for (const reason of [
       GOAL_PAUSE_REASON_USER_INTERRUPT,
@@ -64,6 +70,10 @@ describe('goal pause reasons', () => {
   it('measures the bound in code points, not UTF-16 units', () => {
     // 500 astral code points are 1000 UTF-16 units. A length-only check would
     // refuse a reason the truncator just produced.
+    //
+    // 日本語
+    // 基本多言語面の外の500コードポイントは、UTF-16 の1000コード単位になります。
+    // 長さだけで確認すると、切り詰め処理が生成した理由を拒否します。
     const emoji = '\u{1F600}'.repeat(GOAL_PAUSE_REASON_MAX_CHARACTERS);
     expect(emoji.length).toBe(GOAL_PAUSE_REASON_MAX_CHARACTERS * 2);
     expect(codePoints(emoji)).toBe(GOAL_PAUSE_REASON_MAX_CHARACTERS);
@@ -105,6 +115,10 @@ describe('goal pause reasons', () => {
   it('keeps the headless register free of slash commands', () => {
     // A headless process has already exited by the time a user reads these,
     // so none of them may point at a slash command.
+    //
+    // 日本語
+    // ユーザーがこれらを読む時点でヘッドレスプロセスはすでに終了しているため、
+    // どの表示にもスラッシュコマンドを案内してはいけません。
     for (const reason of [
       GOAL_PAUSE_REASON_HEADLESS_RUN_ENDED,
       GOAL_PAUSE_REASON_NO_PROGRESS,
@@ -129,6 +143,10 @@ describe('legacy evidence limit reasons', () => {
   it('recognises a record an earlier build stopped by its reason alone', () => {
     // Records written before `limitKind` existed carry only the prose, and
     // resume still has to give them a fresh evidence window.
+    //
+    // 日本語
+    // `limitKind` が導入される前に書いたレコードには説明文だけが含まれます。
+    // 再開時には、それらにも新しい証拠ウィンドウを用意する必要があります。
     expect(goalLimitKindForReason(GOAL_EVIDENCE_CATALOG_EXHAUSTED_REASON)).toBe(
       'evidence_catalog',
     );

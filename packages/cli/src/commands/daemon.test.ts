@@ -26,6 +26,8 @@ vi.mock('node:child_process', async (importOriginal) => ({
 
 // A record only names a process inside the namespace it was written in, so
 // the decision table is pinned against a fixed local namespace here.
+// 記録の PID がプロセスを指すのは、その記録を書いた名前空間内だけ。
+// このテストではローカルの名前空間を固定して判定表を検証する。
 vi.mock('../serve/daemon-discovery.js', async (importOriginal) => {
   const actual =
     await importOriginal<typeof import('../serve/daemon-discovery.js')>();
@@ -448,6 +450,8 @@ describe('qwen daemon command', () => {
           false,
         );
         // Only a 401 proves a mismatch; another gate's 403 does not.
+        // トークンの不一致を確定できるのは 401 だけ。
+        // 他の制限が返す 403 はその根拠にならない。
         await expect(daemonRejectsToken(record, 'right', true)).resolves.toBe(
           false,
         );
@@ -806,6 +810,8 @@ describe('qwen daemon command', () => {
 
   // The record is published from the listener callback, before the daemon
   // builds its runtime, so a published record alone is not a started daemon.
+  // 記録はリスナーのコールバックで公開され、その後にデーモンがランタイムを構築する。
+  // 記録が公開されただけではデーモンの起動完了を確認できない。
   it('fails a published record whose child dies during runtime startup', async () => {
     const probe = vi.fn(async () => 'unavailable');
     await expect(
@@ -875,6 +881,7 @@ describe('qwen daemon command', () => {
 
   it('keeps the published-record contract while the listener says it is booting', async () => {
     // A summary that is not ready is still an answer: the listener is up.
+    // 準備中を示す状態の要約でも、応答が届けばリスナーが動いていることは分かる。
     const probe = vi.fn(async () => ({
       status: 'warning',
       issues: ['channel restore failed'],
@@ -1433,11 +1440,16 @@ describe('qwen daemon command', () => {
     const at = Date.parse(recorded);
     // A slow start may predate the record, but a much older process cannot
     // be the daemon (e.g. a pid reused across a namespace).
+    // 起動に時間がかかるとプロセスの開始が記録より先になる。
+    // ただし、はるかに古いプロセスはそのデーモンではない。
+    // 別の名前空間で同じ PID が使われる場合などが該当する。
     expect(processStartMatchesRecord(recorded, at - 60_000)).toBe(true);
     expect(processStartMatchesRecord(recorded, at - 3_600_000)).toBe(false);
     // Clock precision inside the tolerance is still the recorded daemon.
+    // 許容範囲内の時計の精度差なら、記録されたデーモンとみなす。
     expect(processStartMatchesRecord(recorded, at + 1_000)).toBe(true);
     // A later start cannot be the daemon that wrote the record.
+    // 記録より後に開始したプロセスは、その記録を書いたデーモンではない。
     expect(processStartMatchesRecord(recorded, at + 60_000)).toBe(false);
     expect(processStartMatchesRecord(recorded, undefined)).toBe(true);
     expect(processStartMatchesRecord('not-a-date', at)).toBe(true);
@@ -1467,10 +1479,12 @@ describe('qwen daemon command', () => {
       pidResolvableHere({ ...record, pidNamespace: 'pid:[1]' }, 'pid:[1]'),
     ).toBe(true);
     // A record from a container sharing the runtime dir names another process.
+    // ランタイムのディレクトリを共有する別のコンテナが書いた記録は、他のプロセスを指す。
     expect(
       pidResolvableHere({ ...record, pidNamespace: 'pid:[2]' }, 'pid:[1]'),
     ).toBe(false);
     // The writing kernel is not this one, so its pid means nothing here.
+    // 記録を書いた側が別のカーネルなら、その PID はここでは意味を持たない。
     expect(
       pidResolvableHere({ ...record, pidNamespace: 'pid:[1]' }, undefined),
     ).toBe(false);
@@ -1484,6 +1498,8 @@ describe('qwen daemon command', () => {
     try {
       // A private PID namespace hides the daemon's pid, which is not evidence
       // that the daemon is gone: the answered listener is the proof.
+      // 独立した PID 名前空間からデーモンが見えなくても、終了した証拠にはならない。
+      // リスナーからの応答で生存を確認する。
       await expect(
         probeHealth({ ...entry(4170).record, pidNamespace: 'pid:[2]' }),
       ).resolves.toBe('running');
@@ -1500,6 +1516,8 @@ describe('qwen daemon command', () => {
     try {
       // Another application may hold the port; inside the namespace the
       // recorded pid is addressable, so its absence still vetoes the answer.
+      // ポートを別のアプリケーションが使っている場合がある。
+      // 同じ名前空間では記録の PID を直接確認できるので、プロセスが存在しなければ応答だけでは生存とみなさない。
       await expect(
         probeHealth({ ...entry(4170).record, pidNamespace: 'pid:[1]' }),
       ).resolves.toBe('stale');
@@ -1518,6 +1536,7 @@ describe('qwen daemon command', () => {
     try {
       // Removing the record here would lose a daemon that is merely
       // unreachable from this namespace.
+      // ここで記録を削除すると、この名前空間から到達できないだけのデーモンを見失ってしまう。
       await expect(
         probeHealth({ ...entry(4170).record, pidNamespace: 'pid:[2]' }),
       ).resolves.toBe('unreachable');
@@ -1549,6 +1568,8 @@ describe('qwen daemon command', () => {
     try {
       // process.kill there is TerminateProcess: it runs no handler and leaves
       // the daemon's children behind, so the tree goes through taskkill.
+      // この環境の process.kill は TerminateProcess に相当し、ハンドラーを通さず子プロセスを残す。
+      // そこで taskkill でツリー全体を終了する。
       terminateTree(999_998, false);
       expect(kill).not.toHaveBeenCalled();
     } finally {
@@ -1571,6 +1592,8 @@ describe('qwen daemon command', () => {
       });
       // A reader that exits (`| head`) closes the pipe; the follow must end
       // instead of re-reading the same bytes forever.
+      // 読み手が終了する（例 | head）とパイプが閉じる。
+      // 同じバイトを読み続けず、追跡表示を終了する必要がある。
       await vi.waitFor(() => expect(settled).toBe(true), { timeout: 5_000 });
     } finally {
       write.mockRestore();

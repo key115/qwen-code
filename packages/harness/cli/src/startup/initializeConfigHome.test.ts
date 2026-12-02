@@ -35,6 +35,7 @@ beforeEach(() => {
   vi.stubEnv('BRAND_USER_CONFIG_DIR_NAME', undefined);
   vi.stubEnv('BRAND_PROJECT_CONFIG_DIR_NAME', undefined);
   // Existing environment fixtures now supply their product prefix.
+  // 既存の環境フィクスチャで製品の接頭辞を指定する。
   vi.stubEnv('BRAND_ENV_PREFIX', 'EXAMPLE_');
   vi.stubEnv('QWEN_CONFIG_DIR', undefined);
   vi.stubEnv('QWEN_CONFIG_DIR_NAME', undefined);

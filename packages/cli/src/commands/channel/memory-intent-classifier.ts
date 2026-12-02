@@ -243,6 +243,7 @@ export class BridgeChannelMemoryIntentClassifier
         }
       } catch (error) {
         // session cleanup must not mask a successful classification
+        // セッションの後始末で分類成功の結果を失わないようにする。
         process.stderr.write(
           `[classifier] session cleanup failed: ${sanitizeLogText(
             error instanceof Error ? error.message : String(error),

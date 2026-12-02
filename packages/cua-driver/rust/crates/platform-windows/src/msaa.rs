@@ -17,6 +17,25 @@
 //! Discovery context: `flash-repro/ia2_pixel_click.ps1` proved the path —
 //! `accLocation("Font Color")` → click `(rect.right - 4, center_y)` →
 //! `SALTMPSUBFRAME 'Font Color'` popup appears.
+//!
+//! MSAA（Microsoft Active Accessibility）の要素ツリーを走査する。
+//!
+//! LibreOffice や OpenOffice の SAL／VCL ウィンドウでは、UIA の
+//! 走査が `BuildUpdatedCache(Subtree)` で停止することがあり、その代わりに使う。
+//! MSAA は oleacc.dll の `AccessibleObjectFromWindow` と再帰的な `accChild` で
+//! 走査する。デーモンの MTA プール上で SAL の UIA プロバイダーがデッドロックする
+//! 一括キャッシュ用 RPC を経由しないため、これらのウィンドウも走査できる。
+//!
+//! MSAA では `ROLE_SYSTEM_BUTTONDROPDOWN` ロール（0x38）が保たれる。
+//! Windows 組み込みの MSAA→UIA プロキシでは、これは `ExpandCollapse` パターンも独立した
+//! ドロップダウン子要素もない `SplitButton` に丸められる。ここでは BUTTONDROPDOWN に
+//! `actions=["invoke","expand"]` を返す。`click` ツールは `action:"expand"` を
+//! 右端への SendInput クリックに振り分け、通常ボタンをもう一度押すことなくドロップダウン側を
+//! 開く。たとえば LibreOffice Writer の「Font Color」から色の選択画面を開ける。
+//!
+//! `flash-repro/ia2_pixel_click.ps1` で実際の挙動を確認した。`accLocation("Font Color")` で
+//! フォント色ボタンの位置を取得し、`(rect.right - 4, center_y)` を
+//! クリックすると `SALTMPSUBFRAME 'Font Color'` のポップアップが現れた。
 
 use std::ptr::null_mut;
 
@@ -29,6 +48,7 @@ use crate::uia::{UiaBackend, UiaNode, UiaTreeResult};
 const OBJID_CLIENT: u32 = 0xFFFFFFFC;
 
 // MSAA role codes (subset; full list in oleacc.h).
+// MSAA ロールコードの抜粋。全リストは oleacc.h を参照。
 const ROLE_SYSTEM_TITLEBAR: i32 = 0x01;
 const ROLE_SYSTEM_MENUBAR: i32 = 0x02;
 const ROLE_SYSTEM_SCROLLBAR: i32 = 0x03;
@@ -65,6 +85,9 @@ const MAX_TOTAL_ELEMENTS: usize = 5000;
 
 /// Walk the MSAA tree for the window with the given HWND. Used as fallback
 /// for SAL/VCL targets where the UIA walker would hang.
+///
+/// 指定された HWND のウィンドウで MSAA ツリーを走査する。
+/// UIA での走査が止まる SAL／VCL 系ウィンドウの代替経路に使う。
 pub fn walk_msaa_tree(hwnd: u64) -> UiaTreeResult {
     unsafe { walk_unsafe(hwnd) }
 }
@@ -74,6 +97,8 @@ unsafe fn walk_unsafe(hwnd: u64) -> UiaTreeResult {
     let mut raw_root: *mut std::ffi::c_void = null_mut();
     // AccessibleObjectFromWindow returns IAccessible (as `*mut c_void` typed
     // via the IID we pass). We pass IID_IAccessible.
+    // AccessibleObjectFromWindow は渡した IID で型を指定した
+    // `*mut c_void` を通じて IAccessible を返す。ここでは IID_IAccessible を渡す。
     let iid_iaccessible = IAccessible::IID;
     let hr = AccessibleObjectFromWindow(
         hwnd_win,
@@ -139,6 +164,8 @@ unsafe fn walk(
     let self_var: VARIANT = VARIANT::from(0i32); // CHILDID_SELF
 
     // Properties — each call wrapped to swallow per-element COM errors.
+    // プロパティを読む。個別要素の COM エラーが
+    // 走査全体に及ばないよう、呼び出しごとに処理する。
     let role_int: Option<i32> = acc
         .get_accRole(&self_var)
         .ok()
@@ -155,6 +182,7 @@ unsafe fn walk(
         .filter(|s| !s.trim().is_empty());
 
     // accLocation: out left, top, width, height (screen coords).
+    // accLocation の出力は、画面座標系の左端、上端、幅、高さ。
     let rect: Option<(i32, i32, i32, i32)> = {
         let mut l = 0i32;
         let mut t = 0i32;
@@ -181,6 +209,9 @@ unsafe fn walk(
         // Retain the IAccessible pointer for the cache. Mirror what the UIA
         // walker does: clone, get raw, forget the local — the cache's Drop
         // releases via IUnknown.
+        // キャッシュが使う IAccessible ポインターを保持する。UIA の走査と同様に
+        // 複製して生ポインターを取り出し、ローカルの参照のデストラクターは
+        // 実行しない。キャッシュの Drop が IUnknown を通じて解放する。
         let retained: IAccessible = acc.clone();
         let ptr = retained.as_raw() as usize;
         std::mem::forget(retained);
@@ -237,15 +268,19 @@ unsafe fn walk(
         // Track this node as the parent_index for its descendants only when
         // it received an element_index (mirrors what the markdown shows:
         // only indexed rows are addressable).
+        // このノードに element_index を割り当てた場合だけ、子孫の parent_index として記録する。
+        // Markdown 表示と同じく、操作対象として指定できるのはインデックスのある行だけ。
         let next_parent = node.element_index.or(parent_index);
         lines.push((depth, crate::uia::format_node_line(&node)));
         nodes.push(node);
 
         // Recurse via accChildCount + get_accChild.
+        // accChildCount と get_accChild を使って子を再帰的にたどる。
         let child_count: i32 = acc.accChildCount().unwrap_or(0);
         for i in 1..=child_count {
             let child_var = VARIANT::from(i);
             // accChild returns IDispatch — query for IAccessible.
+            // accChild の戻り値は IDispatch なので、IAccessible を問い合わせる。
             if let Ok(child_disp) = acc.get_accChild(&child_var) {
                 if let Ok(child_acc) = child_disp.cast::<IAccessible>() {
                     walk(
@@ -265,6 +300,8 @@ unsafe fn walk(
 
     // Non-emitting path (filtered out by !is_actionable && !has_content):
     // still recurse, propagating the same parent_index.
+    // !is_actionable && !has_content で除かれて自身の行を
+    // 出力しない場合も、同じ parent_index を渡して子孫の走査を続ける。
     let child_count: i32 = acc.accChildCount().unwrap_or(0);
     for i in 1..=child_count {
         let child_var = VARIANT::from(i);
@@ -286,6 +323,9 @@ unsafe fn walk(
 
 /// Extract i32 from a VARIANT — accRole returns VT_I4 in practice (sometimes
 /// VT_BSTR for custom roles, which we map to 0 = unknown).
+///
+/// VARIANT から i32 を取り出す。通常 accRole は VT_I4 を返す。
+/// カスタムロールは VT_BSTR を返すこともあるので、ここでは 0（不明）に対応付ける。
 unsafe fn variant_to_i32(v: &VARIANT) -> Option<i32> {
     let raw = v.as_raw();
     let vt = raw.Anonymous.Anonymous.vt;
@@ -299,6 +339,9 @@ unsafe fn variant_to_i32(v: &VARIANT) -> Option<i32> {
 
 /// Map MSAA role id → control_type string. For roles not in this list we
 /// emit `Role_<hex>` so the agent at least sees something diagnostic.
+///
+/// MSAA ロール ID を control_type の文字列に変換する。リストにないロールは
+/// `Role_<hex>` として出力し、エージェントに少なくとも診断に使える情報が残るようにする。
 fn role_to_control_type(role: i32) -> String {
     match role {
         ROLE_SYSTEM_TITLEBAR => "TitleBar",
@@ -342,6 +385,11 @@ fn role_to_control_type(role: i32) -> String {
 /// so callers can address the dropdown half separately — the click tool
 /// routes `action:"expand"` to a right-edge SendInput click rather than
 /// just calling `accDoDefaultAction` (which fires the press half).
+///
+/// MSAA 要素の `actions=[...]` を求める。意味のある既定のアクションがあるロールに
+/// は `invoke` を付け、ドロップダウンを持つものにはその部分だけを指定できるよう `expand` も
+/// 付ける。クリックツールは `action:"expand"` を右端への SendInput クリックに
+/// 振り分ける。`accDoDefaultAction` を呼ぶだけでは通常ボタン側が押されてしまうため。
 fn actions_for(role: i32, default_action: Option<&str>) -> Vec<String> {
     let has_action = default_action
         .map(|s| !s.trim().is_empty())

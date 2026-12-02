@@ -30,6 +30,8 @@ function getNativeClipboard(): NativeClipboardModule | null {
   try {
     // Bun standalone binaries extract native packages before loading them.
     // Revalidate that tree because the module is loaded lazily on first paste.
+    // Bun の単体バイナリは、ネイティブパッケージを展開してから読み込む。
+    // このモジュールは初回の貼り付け時に遅延ロードするため、展開先のツリーを再検証する。
     repairBunNativesRuntime();
     nativeClipboard = requireFromHere(
       '@crosscopy/clipboard',
@@ -50,6 +52,8 @@ function getNativeClipboard(): NativeClipboardModule | null {
  * `undefined` means the native module is unavailable and the caller should use
  * the existing AppleScript path.
  */
+// ネイティブのクリップボードに画像があるかどうかを返す。
+// undefined はネイティブモジュールを利用できないことを示し、呼び出し側で既存の AppleScript 経路を使用する。
 export function hasNativeMacOSClipboardImage(): boolean | undefined {
   const clipboard = getNativeClipboard();
   if (!clipboard) return undefined;
@@ -72,6 +76,8 @@ export function hasNativeMacOSClipboardImage(): boolean | undefined {
  * - `null`: native clipboard is available but contains no image
  * - `undefined`: native access failed; use the AppleScript fallback
  */
+// ネイティブのペーストボード API を通してクリップボード画像の PNG バイト列を読む。
+// 成功時は Buffer、クリップボードにアクセスできても画像がない場合は null、ネイティブ側でアクセスに失敗した場合は undefined を返して AppleScript に切り替える。
 export async function readNativeMacOSClipboardImage(): Promise<
   Buffer | null | undefined
 > {
@@ -82,6 +88,8 @@ export async function readNativeMacOSClipboardImage(): Promise<
     if (!clipboard.hasImage()) return null;
     // The binary API materializes every byte as a JavaScript number. Base64
     // keeps the native/JS boundary compact, then decodes directly to Buffer.
+    // バイナリ API では各バイトが個別の JavaScript の数値になる。
+    // Base64 を使ってネイティブ側から JS に渡す表現を小さく保ち、受け取った値を直接 Buffer にデコードする。
     const base64 = await clipboard.getImageBase64();
     if (base64.length === 0) {
       throw new Error('Native clipboard returned empty image data');

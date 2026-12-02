@@ -12,6 +12,9 @@ import {
 } from './apiPreconnect.js';
 
 // Mock the shared dispatcher functions from core
+//
+// 日本語
+// core の共有ディスパッチャー関数をモックする。
 const { mockGetOrCreateSharedDispatcher, mockDebugLogger } = vi.hoisted(() => {
   const dispatcher = { fake: 'dispatcher' };
   const mockDebugLogger = { debug: vi.fn() };
@@ -24,6 +27,11 @@ const { mockGetOrCreateSharedDispatcher, mockDebugLogger } = vi.hoisted(() => {
 // Mock fetch. apiPreconnect.ts now uses `import { fetch } from 'undici'`
 // rather than the global fetch, so we have to intercept the module export —
 // vi.stubGlobal('fetch', …) would not catch the named import.
+//
+// 日本語
+// fetch をモックする。apiPreconnect.ts は現在 `import { fetch } from 'undici'` を
+// 使っているので、グローバルの fetch ではなくモジュールのエクスポートを差し替える。
+// vi.stubGlobal('fetch', …) では名前付きインポートに届かない。
 const { mockFetch } = vi.hoisted(() => ({
   mockFetch: vi.fn().mockResolvedValue(undefined),
 }));
@@ -258,12 +266,18 @@ describe('apiPreconnect', () => {
 
     it('should retry when targetUrl was unavailable on first call', async () => {
       // First call: unknown authType, no resolvedBaseUrl → no targetUrl
+      //
+      // 日本語
+      // 1 回目は認証種別が不明で resolvedBaseUrl もなく、targetUrl が得られない。
       preconnectApi('unknown-auth', {
         proxy: 'http://proxy.example.com:8080',
       });
       expect(mockFetch).not.toHaveBeenCalled();
 
       // Second call: valid authType → should fire
+      //
+      // 日本語
+      // 2 回目は有効な認証種別なので、事前接続が実行されるはず。
       preconnectApi('qwen-oauth', {
         proxy: 'http://proxy.example.com:8080',
       });
@@ -286,10 +300,16 @@ describe('apiPreconnect', () => {
 
     it('should allow a later proxy preconnect after a no-proxy skip', async () => {
       // First call: no proxy, no useful undici pool to warm.
+      //
+      // 日本語
+      // 1 回目はプロキシがなく、事前接続しても使われる undici のプールがない。
       preconnectApi('qwen-oauth');
       expect(mockFetch).not.toHaveBeenCalled();
 
       // Second call: proxy is now available, so preconnect should still fire.
+      //
+      // 日本語
+      // 2 回目はプロキシを利用できるので、事前接続が実行されるはず。
       preconnectApi('qwen-oauth', { proxy: 'http://proxy.example.com:8080' });
       await waitForPreconnect();
       expect(mockFetch).toHaveBeenCalledTimes(1);
@@ -301,6 +321,9 @@ describe('apiPreconnect', () => {
     it('should handle fetch errors gracefully', async () => {
       mockFetch.mockRejectedValue(new Error('Network error'));
       // Should not throw
+      //
+      // 日本語
+      // 例外を投げないこと。
       expect(() =>
         preconnectApi('qwen-oauth', { proxy: 'http://proxy.example.com:8080' }),
       ).not.toThrow();

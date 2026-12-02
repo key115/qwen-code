@@ -24,6 +24,8 @@ export function createClock(tickIntervalMs: number): Clock {
   let startTime = 0;
   // Snapshot of the current tick's time, ensuring all subscribers in the same
   // tick see the same value (keeps animations synchronized)
+  // 現在の刻みの時刻のスナップショット。
+  // 同じ刻みでは全購読者が同じ値を読み、アニメーションのタイミングがそろう。
   let tickTime = 0;
   function tick(): void {
     tickTime = Date.now() - startTime;
@@ -64,6 +66,8 @@ export function createClock(tickIntervalMs: number): Clock {
       // so all subscribers in the same tick see the same value.
       // When paused (no keepAlive subscribers), return real-time to avoid
       // returning a stale tickTime from the last tick before the pause.
+      // 時計が動いている間は全購読者に同じ tickTime を返す。
+      // keepAlive の購読者がいない一時停止中は、停止直前の古い tickTime を返さず実際の現在時刻を使う。
       if (interval && tickTime) {
         return tickTime;
       }
@@ -82,6 +86,8 @@ const BLURRED_TICK_INTERVAL_MS = FRAME_INTERVAL_MS * 2;
 // Own component so App.tsx doesn't re-render when the clock is created.
 // The clock value is stable (created once via useState), so the provider
 // never causes consumer re-renders on its own.
+// 時計を作る際に App.tsx を再描画しないよう、専用のコンポーネントにする。
+// 時計の値は useState で一度だけ作り変わらないので、プロバイダーがそれ自体で利用側の再描画を起こすこともない。
 export function ClockProvider(t0: any) {
   const $ = _c(7);
   const { children } = t0;

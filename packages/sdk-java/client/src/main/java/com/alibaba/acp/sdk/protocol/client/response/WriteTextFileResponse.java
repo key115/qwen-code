@@ -7,5 +7,6 @@ import static com.alibaba.acp.sdk.protocol.client.response.WriteTextFileResponse
 public class WriteTextFileResponse extends Response<WriteTextFileResponseResult> {
     public static class WriteTextFileResponseResult {
         // Empty result class as per schema
+        // スキーマでフィールドが定義されていない結果を表すクラス。
     }
 }

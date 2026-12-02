@@ -48,6 +48,8 @@ public final class ExternalWorkspaceMaterializationStore {
             }
             // The grantee is the operator's actor, not an authenticated
             // request actor; it passes the same identity admission.
+            // 権限を受けるのは運用者の操作主体で、認証済みの要求元の主体ではない。同じ識別情報の受け入れ
+            // 検査に通す。
             ManagedWorkspaceRegistry.actorKey(tenant, ownerActorId);
         } catch (IllegalArgumentException error) {
             throw new RuntimeBrokerException(400, "invalid_external_workspace_materialization",
@@ -76,6 +78,8 @@ public final class ExternalWorkspaceMaterializationStore {
             // The shared strict decoder is the one every other reader of this
             // column uses; a lenient scalar coercion here would commit an
             // ACTIVE Workspace that every later consumer permanently refuses.
+            // この列の他の読取処理と同じ厳格なデコーダーを使う。ここでスカラー値を寛容に型変換すると、
+            // 以降のすべての利用側が恒久的に拒否する ACTIVE の Workspace をコミットしてしまう。
             final ExternalStorageRegistry.RegisteredExternalStorage registration;
             try {
                 registration = ExternalStorageRegistry

@@ -47,6 +47,7 @@ import {
 } from './shared/configErrorItems.js';
 
 // ─── Types ───────────────────────────────────────────────────────────────────
+// ─── 型 ───────────────────────────────────────────────────────────────────
 
 export interface HooksBrowserProps {
   config: Config;
@@ -55,16 +56,19 @@ export interface HooksBrowserProps {
   onCreateHook?: (prompt: string) => void;
   onExit: () => void;
   /** When true, all hooks are globally disabled via the "disableAllHooks" setting */
+  // 真の場合は disableAllHooks の設定により、すべてのフックが無効になる。
   allHooksDisabled?: boolean;
 }
 
 // ─── Constants ──────────────────────────────────────────────────────────────
+// ─── 定数 ──────────────────────────────────────────────────────────────
 
 const HOOK_CONFIG_COMMAND = '/hook-config';
 
 type SourceTabKey = 'project' | 'local' | 'user' | 'plugin' | 'flag';
 
 /** Scopes where the user can create new hooks */
+// ユーザーが新しいフックを作成できるスコープ
 type CreatableTabKey = 'local' | 'project' | 'user';
 
 const MAX_ITEMS_TO_SHOW = 8;
@@ -100,8 +104,10 @@ function isCreatableTab(tab: SourceTabKey): tab is CreatableTabKey {
 }
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
+// ─── 補助関数 ─────────────────────────────────────────────────────────────────
 
 /** Map ConfigSource to our tab keys */
+// ConfigSource を対応するタブのキーに変換する。
 function sourceToTabKey(source: ConfigSource): SourceTabKey | null {
   switch (source) {
     case ConfigSource.Project:
@@ -120,11 +126,13 @@ function sourceToTabKey(source: ConfigSource): SourceTabKey | null {
 }
 
 /** Generate a unique key for a hook entry */
+// フック項目ごとに一意のキーを作る。
 function getEntryKey(entry: HookRegistryEntry, index: number): string {
   return `${entry.eventName}:${entry.source}:${getHookKey(entry.config)}:${entry.matcher ?? ''}:${index}`;
 }
 
 /** Truncate a string with ellipsis */
+// 長い文字列を切り詰め、末尾に省略記号を付ける。
 function truncate(str: string, maxLen: number): string {
   return str.length > maxLen ? str.slice(0, maxLen - 1) + '…' : str;
 }
@@ -132,6 +140,7 @@ function truncate(str: string, maxLen: number): string {
 const MAX_LABEL_LENGTH = 40;
 
 /** Build the [event · type · matcher? · if?] tag */
+// イベントと種類に、一致条件と if 条件があれば加えて表示タグを組み立てる。
 function buildHookTag(entry: HookRegistryEntry): string {
   const parts: string[] = [entry.eventName as string, entry.config.type];
   if (entry.matcher) parts.push(entry.matcher);
@@ -143,6 +152,7 @@ function buildHookTag(entry: HookRegistryEntry): string {
 }
 
 /** Build a description line based on what the label already shows */
+// ラベルにすでに表示されている内容に応じて説明行を組み立てる。
 function buildHookDescription(entry: HookRegistryEntry): string {
   const config = entry.config;
   const ifCondition = getHookIfCondition(config);
@@ -162,6 +172,7 @@ function buildHookDescription(entry: HookRegistryEntry): string {
 }
 
 /** Get the primary content field of a hook config */
+// フック設定のうち、実行内容を表す主な項目を取得する。
 function getHookContent(config: HookRegistryEntry['config']): string {
   switch (config.type) {
     case HookType.Command:
@@ -179,6 +190,7 @@ function getHookContent(config: HookRegistryEntry['config']): string {
 }
 
 /** Load hook entries from config */
+// 設定からフックの項目を読み込む。
 function loadHookEntries(config: Config): HookRegistryEntry[] {
   const hookSystem = config.getHookSystem();
   if (!hookSystem) return [];
@@ -188,6 +200,7 @@ function loadHookEntries(config: Config): HookRegistryEntry[] {
 }
 
 // ─── Main Component ─────────────────────────────────────────────────────────
+// ─── メインコンポーネント ─────────────────────────────────────────────────────────
 
 export function HooksBrowser({
   config,
@@ -202,14 +215,17 @@ export function HooksBrowser({
   const { openConfigErrorDetail } = useUIActions();
 
   // Global state
+  // グローバル状態
   const [localHooks, setLocalHooks] = useState<HookRegistryEntry[]>([]);
 
   // Source tab state
+  // ソースタブの状態
   const [activeSourceTab, setActiveSourceTab] =
     useState<SourceTabKey>('project');
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
 
   // Create hook input mode
+  // 新しいフックの入力モード
   const [isCreateMode, setIsCreateMode] = useState(false);
   const createQueryBuffer = useTextBuffer({
     initialText: '',
@@ -218,12 +234,14 @@ export function HooksBrowser({
   });
 
   // Load hooks
+  // フックを読み込む。
   useEffect(() => {
     const data = loadHookEntries(config);
     setLocalHooks(data);
   }, [config]);
 
   // Collect hook load errors from the registry (must be above sourceTabs so counts include errors)
+  // タブの件数にエラーも含めるため、sourceTabs を作る前にレジストリからフックの読み込みエラーを集める。
   const hookErrors: readonly ConfigLoadError[] = useMemo(
     () => config.getHookSystem()?.getLoadErrors() ?? [],
     [config],
@@ -236,6 +254,8 @@ export function HooksBrowser({
       if (tabKey) counts[tabKey]++;
     }
     // Include fatal error items in tab counts (not warnings — those attach to normal items)
+    // タブの件数には致命的なエラーの項目も含める。
+    // 警告は通常の項目に付けて表示する。
     for (const err of hookErrors) {
       if (err.severity === 'warning') continue;
       const errTabKey = err.source
@@ -265,6 +285,8 @@ export function HooksBrowser({
   }, [localHooks, hookErrors]);
 
   // Filter by source tab (search filtering is handled internally by SLP)
+  // 提供元のタブで絞り込む。
+  // 検索による絞り込みは SettingsListPanel が行う。
   const filteredHooks = useMemo(
     () =>
       localHooks.filter((h) => sourceToTabKey(h.source) === activeSourceTab),
@@ -272,6 +294,7 @@ export function HooksBrowser({
   );
 
   // Convert hooks to SettingsDialogItem[]
+  // フックを SettingsDialogItem の配列に変換する。
   const hookItems: SettingsDialogItem[] = useMemo(() => {
     const warningsByName = buildWarningsByName(hookErrors);
 
@@ -292,6 +315,8 @@ export function HooksBrowser({
     });
 
     // Append fatal load-error items (not warnings) for the active source tab
+    // 選択中の提供元で読み込みに失敗した項目を末尾に加える。
+    // 警告は通常の項目に表示する。
     items.push(
       ...buildErrorListItems(hookErrors, activeSourceTab, (source) =>
         source ? sourceToTabKey(source as ConfigSource) : null,
@@ -299,6 +324,7 @@ export function HooksBrowser({
     );
 
     // Prepend "+ New Hook" for creatable tabs (local/project/user)
+    // フックを作成できるローカル、プロジェクト、ユーザーの各タブの先頭に「+ New Hook」を表示する。
     if (isCreatableTab(activeSourceTab)) {
       const {
         displayLabel,
@@ -320,10 +346,12 @@ export function HooksBrowser({
   }, [filteredHooks, activeSourceTab, hookErrors]);
 
   // ─── List Operations ──────────────────────────────────────────────────────
+  // ─── 一覧の操作 ──────────────────────────────────────────────────────
 
   const handleItemToggle = useCallback(
     (_key: string, _item: SettingsDialogItem) => {
       // Per-hook toggle removed — aligned with CC
+      // CC の挙動に合わせ、フックごとの有効・無効の切り替えを廃止した。
     },
     [],
   );
@@ -331,6 +359,7 @@ export function HooksBrowser({
   const handleItemClear = useCallback(
     (_key: string, _item: SettingsDialogItem) => {
       // No-op for hook list
+      // フック一覧ではこの操作を行わない。
     },
     [],
   );
@@ -338,11 +367,13 @@ export function HooksBrowser({
   const handleEditCommit = useCallback(
     (_key: string, _newValue: string, _item: SettingsDialogItem) => {
       // No-op for hook list — boolean items use toggle
+      // フック一覧の真偽値は切り替え操作で変更するため、ここでは何もしない。
     },
     [],
   );
 
   // Open hook detail view via parent callback
+  // 親のコールバックを呼んでフックの詳細画面を開く。
   const openHookConfig = useCallback(
     (entryKey: string) => {
       const hook = filteredHooks.find(
@@ -355,6 +386,7 @@ export function HooksBrowser({
   );
 
   // Custom key handler: Enter opens detail view or create mode
+  // Enter を押すと、選んだ項目に応じて詳細画面か作成画面を開く。
   const handleListKeyPress = useCallback(
     (key: Key, currentItem: SettingsDialogItem | undefined): boolean => {
       if (keyMatchers[Command.RETURN](key) && currentItem) {
@@ -363,6 +395,7 @@ export function HooksBrowser({
           return true;
         }
         // Open error detail view for load-error items
+        // 読み込みに失敗した項目ならエラーの詳細を開く。
         if (
           handleErrorItemKeyPress(
             currentItem.key,
@@ -383,20 +416,25 @@ export function HooksBrowser({
 
   // Extra hints for capabilities handled by the SettingsListPanel
   // that are not auto-registered (↑↓ navigate is auto-registered by SLP).
+  // SettingsListPanel が処理する操作のうち、ヒントが自動登録されないものを追加する。
+  // 上下キーでの移動はパネルが自動登録する。
   const hookListExtraHints = useMemo(
     (): ShortcutHint[] => [{ label: SHORTCUT_HINTS.ENTER_DETAILS, order: 30 }],
     [],
   );
 
   // Exit create mode and clear input
+  // 作成画面を閉じ、入力内容を消去する。
   const exitCreateMode = useCallback(() => {
     setIsCreateMode(false);
     createQueryBuffer.setText('');
   }, [createQueryBuffer]);
 
   // ─── Render ───────────────────────────────────────────────────────────────
+  // ─── 描画 ───────────────────────────────────────────────────────────────
 
   // Create mode: render text input form
+  // 作成画面ではテキスト入力フォームを表示する。
   if (isCreateMode && isCreatableTab(activeSourceTab)) {
     const {
       label,
@@ -440,7 +478,7 @@ export function HooksBrowser({
 
   return (
     <Box flexDirection="column">
-      {/* Security Warning Banner */}
+      {/* Security Warning Banner（セキュリティ警告バナー） */}
       <Box marginBottom={1} flexDirection="column" paddingLeft={1}>
         <Text color={theme.status.warning} bold underline>
           Security Warning:
@@ -451,7 +489,7 @@ export function HooksBrowser({
         </Text>
       </Box>
 
-      {/* Global Disable Banner */}
+      {/* Global Disable Banner（すべてのフックが無効であることを知らせるバナー） */}
       {allHooksDisabled && (
         <Box marginBottom={1} paddingLeft={1}>
           <Text color={theme.status.error} bold>

@@ -54,6 +54,8 @@ def test_rejects_invalid_resume() -> None:
 def test_rejects_non_canonical_session_id(value: str) -> None:
     # uuid.UUID() accepts these spellings, but the value is passed to the CLI
     # verbatim as --session-id, so only the canonical 8-4-4-4-12 form works.
+    # uuid.UUID() はこれらの表記を受け付けるが、値は --session-id としてそのまま CLI
+    # に渡る。そのため利用できるのは正規の 8-4-4-4-12 形式だけである。
     with pytest.raises(ValidationError, match="canonical"):
         validate_query_options(QueryOptions(session_id=value))
 
@@ -73,6 +75,7 @@ def test_rejects_non_canonical_resume(value: str) -> None:
 
 def test_accepts_canonical_session_id_in_either_case() -> None:
     # Case is not part of canonical form; an uppercase UUID is valid input.
+    # 大文字・小文字は正規形式の条件に含まれず、大文字の UUID も有効な入力である。
     validate_query_options(QueryOptions(session_id=VALID_UUID))
     validate_query_options(QueryOptions(session_id=VALID_UUID.upper()))
 
@@ -120,6 +123,9 @@ def test_accepts_every_cli_auth_type(auth_type: str) -> None:
     # Pins the SDK's auth-type set against the CLI's --auth-type choices. An
     # auth type the CLI accepts but the SDK omits is rejected here with no
     # other signal, so enumerate the whole set rather than spot-checking one.
+    # SDK が認める認証方式と CLI の --auth-type の選択肢が一致することを確かめる。
+    # CLI が受け付ける方式を SDK が漏らすと、ここで拒否されるだけでほかに手掛かりがない
+    # ため、1 例の抜き取りではなく全種類を列挙する。
     validate_query_options(QueryOptions.from_mapping({"auth_type": auth_type}))
 
 
@@ -264,6 +270,8 @@ def test_rejects_non_integer_max_tool_calls(value: object) -> None:
     # The error message promises "-1 or a non-negative integer", and the value
     # is stringified straight onto the CLI, so `True` would become
     # `--max-tool-calls True`.
+    # エラーメッセージが受理可能とするのは「-1 または非負の整数」で、値は文字列化して
+    # そのまま CLI に渡る。そのため True なら --max-tool-calls True になってしまう。
     with pytest.raises(ValidationError, match="max_tool_calls"):
         validate_query_options(QueryOptions(max_tool_calls=cast(Any, value)))
 
@@ -276,6 +284,8 @@ def test_rejects_non_integer_max_subagent_depth(value: object) -> None:
 
 def test_accepts_valid_integer_limits() -> None:
     # The in-range integers these options are documented to take must survive.
+    # 各オプションが受け付けると文書で定めた範囲内の整数は、すべて有効なままでなければなら
+    # ない。
     validate_query_options(
         QueryOptions(max_tool_calls=-1, max_session_turns=-1, max_subagent_depth=1)
     )

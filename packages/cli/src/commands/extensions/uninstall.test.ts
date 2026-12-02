@@ -89,6 +89,8 @@ describe('extensions uninstall command', () => {
     });
     // The real resolvers consult the ambient env; pin it out of the
     // assertion so the test decides the outcome, not the runner's env.
+    // 本物の関数は実行環境の環境変数を参照する。
+    // ランナーの環境で結果が変わらないよう、テストでその値を固定する。
     const envKeys = [
       'QWEN_USAGE_STATISTICS_ENABLED',
       'HTTPS_PROXY',
@@ -124,6 +126,9 @@ describe('extensions uninstall command', () => {
     // `uninstall.ts` with raw `settings.privacy?.usageStatisticsEnabled ??
     // true` / `settings.proxy` reads reds this case. The winners are opposite
     // on purpose — consent is env-then-settings, proxy settings-then-env.
+    // 設定だけなら利用統計は無効、プロキシは未指定なので、期待値は環境変数を参照した場合だけ得られる。
+    // uninstall.ts の2つの呼び出しを settings.privacy?.usageStatisticsEnabled ?? true と settings.proxy の直接参照にすると、このケースが失敗する。
+    // 利用統計への同意は環境変数、設定の順で、プロキシは設定、環境変数の順と、意図的に優先順位が異なる。
     mockLoadSettings.mockReturnValue({
       merged: { privacy: { usageStatisticsEnabled: false } },
     });

@@ -15,6 +15,9 @@ import { useState } from 'react';
 import type { Suggestion } from '../components/SuggestionsDisplay.js';
 
 // Test utility type and helper function for creating test SlashCommands
+//
+// 日本語
+// テスト用の SlashCommands を作るための型とヘルパー関数です。
 type TestSlashCommand = Omit<SlashCommand, 'kind'> &
   Partial<Pick<SlashCommand, 'kind'>>;
 
@@ -26,6 +29,9 @@ function createTestCommand(command: TestSlashCommand): SlashCommand {
 }
 
 // Track AsyncFzf constructor calls for cache testing
+//
+// 日本語
+// キャッシュをテストするため、AsyncFzf のコンストラクター呼び出しを記録します。
 let asyncFzfConstructorCalls = 0;
 const resetConstructorCallCount = () => {
   asyncFzfConstructorCalls = 0;
@@ -44,6 +50,9 @@ function simulateFuzzyMatching(items: readonly string[], query: string) {
       const lowerItem = item.toLowerCase();
 
       // Exact match gets highest score
+      //
+      // 日本語
+      // 完全一致には最高点を付けます。
       if (lowerItem === lowerQuery) {
         results.push({
           item,
@@ -56,6 +65,9 @@ function simulateFuzzyMatching(items: readonly string[], query: string) {
       }
 
       // Prefix match gets high score
+      //
+      // 日本語
+      // 前方一致には高い点数を付けます。
       if (lowerItem.startsWith(lowerQuery)) {
         results.push({
           item,
@@ -68,6 +80,9 @@ function simulateFuzzyMatching(items: readonly string[], query: string) {
       }
 
       // Fuzzy matching: check if query chars appear in order
+      //
+      // 日本語
+      // あいまい一致では、検索語の文字が同じ順序で現れるか確認します。
       let queryIndex = 0;
       let score = 0;
       for (
@@ -77,11 +92,14 @@ function simulateFuzzyMatching(items: readonly string[], query: string) {
       ) {
         if (lowerItem[i] === lowerQuery[queryIndex]) {
           queryIndex++;
-          score += 10 - i; // Earlier matches get higher scores
+          score += 10 - i; // Earlier matches get higher scores（一致位置が先頭に近いほど高い点数を付けます。）
         }
       }
 
       // If all query characters were found in order, include this item
+      //
+      // 日本語
+      // 検索語の文字がすべて順番どおりに見つかったら、この項目を結果に含めます。
       if (queryIndex === lowerQuery.length) {
         results.push({
           item,
@@ -95,11 +113,17 @@ function simulateFuzzyMatching(items: readonly string[], query: string) {
   }
 
   // Sort by score descending (better matches first)
+  //
+  // 日本語
+  // 点数の降順で並べ、一致の度合いが高いものを先にします。
   results.sort((a, b) => b.score - a.score);
   return Promise.resolve(results);
 }
 
 // Mock the fzf module to provide a working fuzzy search implementation for tests
+//
+// 日本語
+// テストであいまい検索を利用できるよう、動作する検索処理を持つモックに fzf モジュールを差し替えます。
 vi.mock('fzf', async () => {
   const actual = await vi.importActual<typeof import('fzf')>('fzf');
   return {
@@ -119,6 +143,9 @@ vi.mock('fzf', async () => {
 });
 
 // Default mock behavior helper - now uses centralized logic
+//
+// 日本語
+// 共通の照合処理を使う、モックの既定動作用ヘルパーです。
 const createDefaultAsyncFzfMock =
   () => (items: readonly string[], _options: unknown) => {
     asyncFzfConstructorCalls++;
@@ -176,6 +203,9 @@ function useTestHarnessForSlashCompletion(
 
 describe('useSlashCompletion', () => {
   // A minimal mock is sufficient for these tests.
+  //
+  // 日本語
+  // これらのテストには最小限のモックで十分です。
   const mockCommandContext = {} as CommandContext;
 
   describe('Top-Level Commands', () => {
@@ -1114,10 +1144,16 @@ describe('useSlashCompletion', () => {
     mockSetIsPerfectMatch.mockClear();
 
     // Change query while disabled (simulating @ completion typing)
+    //
+    // 日本語
+    // 無効な状態で query を変更し、@ 補完で入力している状況を再現します。
     rerender({ enabled: false, query: '@src/file.ts' });
     rerender({ enabled: false, query: '@src/file.tsx' });
 
     // Should not have called shared callbacks during @ completion typing
+    //
+    // 日本語
+    // @ 補完の入力中は、共有コールバックを呼び出していないはずです。
     expect(mockSetSuggestions).not.toHaveBeenCalled();
     expect(mockSetIsLoadingSuggestions).not.toHaveBeenCalled();
     expect(mockSetIsPerfectMatch).not.toHaveBeenCalled();

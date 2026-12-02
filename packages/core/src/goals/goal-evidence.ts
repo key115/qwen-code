@@ -18,6 +18,9 @@ import { projectUserTranscriptForDisplay } from '../utils/transcript-records.js'
  * the command and ends with its summary line ("Tests 412 passed"), and a user
  * message ends with the decision, so the cut is taken out of the middle,
  * marked, and the tail gets the larger share.
+ *
+ * 日本語
+ * 検証者のウィンドウに残す1件のレコードの量です。ツール結果は先頭にコマンド、末尾に「Tests 412 passed」などの結果要約があり、ユーザーメッセージは末尾に決定を含みます。そのため中ほどを省いて印を付け、末尾に多めの容量を割り当てます。
  */
 const VERIFIER_EVIDENCE_CONTENT_BYTE_LIMIT = 8_000;
 const VERIFIER_EVIDENCE_HEAD_BYTES = 3_000;
@@ -29,6 +32,9 @@ const VERIFIER_EVIDENCE_MIDDLE_TRUNCATION_MARKER =
  * plus its keys and ids. Under this the window holds a stub or nothing, the
  * verifier can only reject, and the model can only propose again; what has
  * to shrink is the objective, so the runtime says that instead.
+ *
+ * 日本語
+ * 検証リクエストで証拠に残す必要がある最小容量です。本文が上限に達した1件について、すべてのバイトが JSON のエスケープで2倍になった分と、キーや ID の分を見込みます。これより小さいと、ウィンドウは断片しか含まないか空になります。検証者は拒否しかできず、モデルは同じように再提案するだけなので、ランタイムは目的を短くする必要があると伝えます。
  */
 export const VERIFIER_EVIDENCE_WINDOW_MIN_BYTES =
   VERIFIER_EVIDENCE_CONTENT_BYTE_LIMIT * 2 + 512;
@@ -46,8 +52,15 @@ type GoalRecordProvenance =
   | 'system'
   // Session multi-agent records (agent_mention/agent_message) share the
   // transcript; they carry no Goal context and are never evidence.
+  //
+  // 日本語
+  // セッションのマルチエージェント用レコード（agent_mention と agent_message）は、
+  // トランスクリプトを共用します。ゴールの文脈を持たず、証拠にはなりません。
   | 'external_agent'
   // A Mod's own prompt is not the person's words, so it is never evidence.
+  //
+  // 日本語
+  // Mod 自体のプロンプトはユーザー本人の言葉ではないため、証拠にはなりません。
   | 'mod_prompt';
 
 export interface GoalEvidenceRecord {
@@ -62,7 +75,7 @@ export interface GoalEvidenceRecord {
 
 export type { GoalEvidenceProofKind } from './goal-protocol.js';
 
-/** One transcript record as the terminal verifier receives it. */
+/** One transcript record as the terminal verifier receives it. （終端判定を行う検証者が受け取る、トランスクリプトのレコード1件です。） */
 export interface GoalVerifierEvidenceRecord {
   uuid: string;
   provenance: GoalEvidenceProvenance;
@@ -80,15 +93,21 @@ export interface GoalVerifierEvidenceRecord {
  * provenance and nothing is reserved: a small closing turn lets the window
  * reach into earlier turns on its own, and a long one fills it with what
  * was done last, which is where a completion's checks are run.
+ *
+ * 日本語
+ * 終端への遷移の提案を判定するための証拠で、ゴールのトランスクリプトの末尾部分です。証拠カーソルより後で、このゴールのリビジョンに属し、出所が矛盾していない各レコードを候補にします。検証リクエストの残りバイト数に次のレコードが収まらなくなるまで、新しい順に採用します。ターンや出所ごとの割り当てはなく、容量をあらかじめ取り置きしません。最後のターンが短ければ自然に以前のターンまで含まれます。長ければ、完了の確認を実行した最後の作業がウィンドウを埋めます。
  */
 export interface GoalVerifierEvidenceWindow {
-  /** Newest record first. */
+  /** Newest record first. （新しいレコードから順に並びます。） */
   evidence: GoalVerifierEvidenceRecord[];
-  /** The Goal turns the records present belong to, oldest first. */
+  /** The Goal turns the records present belong to, oldest first. （含まれるレコードが属するゴールのターンを、古い順に並べます。） */
   turnIds: string[];
   /**
    * Older candidates the byte budget left out. They are counted without
    * being rendered, so one with nothing visible in it is counted too.
+   *
+   * 日本語
+   * バイト予算の制限で省略した古い候補です。描画せずに数えるため、表示できる内容のないレコードも数えます。
    */
   omitted: number;
 }
@@ -97,6 +116,9 @@ export interface BuildGoalVerifierEvidenceWindowOptions {
   /**
    * Serialized bytes the verifier request has left for evidence once its
    * envelope (objective, proposal, policy) is counted.
+   *
+   * 日本語
+   * 目的、提案、ポリシーを含む外側の構造を差し引いて、検証リクエストが証拠に使えるシリアライズ後のバイト数です。
    */
   budgetBytes: number;
 }
@@ -141,6 +163,10 @@ interface ParsedGoalContext {
  * record uuid. A Goal that has recorded nothing yet is not an error: its
  * window is empty, and the verifier answers that with a rejection the model
  * can act on.
+ *
+ * 日本語
+ * 終端への遷移の提案を検証する際に使う証拠ウィンドウを組み立てます。
+ * ウィンドウの起点を確定できない場合は {@link EvidenceSourceUnavailableError} を送出します。実行許可がゴールのリビジョンに一致しない、証拠カーソルが未設定またはチェーンにない、同じレコードの UUID がチェーン内に繰り返し現れる場合です。何も記録していないゴールはエラーにしません。ウィンドウを空にし、検証者はモデルが対応できる理由を付けて拒否します。
  */
 export function buildGoalVerifierEvidenceWindow(
   input: GoalEvidenceContext,
@@ -169,6 +195,10 @@ export function buildGoalVerifierEvidenceWindow(
     if (full) {
       // Counted, not rendered: a long session holds thousands of tool
       // results behind the window, and none of them is going to be sent.
+      //
+      // 日本語
+      // 送信する内容は描画せず、件数だけを数えます。長いセッションではウィンドウより前に
+      // 数千件のツール結果があり、そこから送信するレコードはありません。
       omitted += 1;
       continue;
     }
@@ -187,6 +217,10 @@ export function buildGoalVerifierEvidenceWindow(
     };
     // The comma that separates records in the request array counts too, and
     // so does the entry a turn not seen yet adds to the request's turn list.
+    //
+    // 日本語
+    // リクエスト配列のレコードを区切るカンマも数えます。
+    // 初めて出現したターンがリクエストのターン一覧に加える項目も数えます。
     const bytes =
       Buffer.byteLength(JSON.stringify(entry), 'utf8') +
       1 +
@@ -197,6 +231,11 @@ export function buildGoalVerifierEvidenceWindow(
       // The window is a contiguous tail: once a record does not fit,
       // everything older is left out with it, so `omitted` always means
       // "older than every record present".
+      //
+      // 日本語
+      // ウィンドウは末尾から連続する区間です。レコードが1件でも収まらなくなったら、
+      // それより古いすべてのレコードも省略し、`omitted` を常に
+      // 「表示されたすべてのレコードより古い」という意味に保ちます。
       full = true;
       omitted += 1;
       continue;
@@ -206,6 +245,9 @@ export function buildGoalVerifierEvidenceWindow(
     evidence.push(entry);
   }
   // Sets iterate in insertion order, which here is newest turn first.
+  //
+  // 日本語
+  // Set は挿入順で走査するため、ここでは新しいターンから順に並びます。
   return { evidence, turnIds: [...seenTurnIds].reverse(), omitted };
 }
 
@@ -225,6 +267,9 @@ function assertPermitMatchesGoal(input: GoalEvidenceContext): void {
 /**
  * The Goal's evidence cursor in the active transcript chain, with the index
  * of every record: a chain that repeats a record uuid cannot be anchored.
+ *
+ * 日本語
+ * 有効なトランスクリプトのチェーンにある、ゴールの証拠カーソルと全レコードの位置です。レコードの UUID が重複するチェーンでは起点を確定できません。
  */
 function locateEvidenceCursor(input: GoalEvidenceContext): {
   cursorIndex: number;
@@ -290,6 +335,9 @@ function coherentEvidenceProvenance(
 ): GoalEvidenceProvenance | undefined {
   if (record.type === 'system') return undefined;
   // Never the person's words, though its record has a typed prompt's shape.
+  //
+  // 日本語
+  // レコードの形がユーザー入力に見えても、ユーザー本人の言葉として扱いません。
   if (record.provenance === 'mod_prompt') return undefined;
   const provenance = record.provenance ?? legacySafeProvenance(record);
   if (provenance === 'real_user') {
@@ -334,6 +382,9 @@ function legacySafeProvenance(
 
 /**
  * Cut `value` to at most `limit` UTF-8 bytes without splitting a code point.
+ *
+ * 日本語
+ * コードポイントを分割せずに、`value` を UTF-8 の最大 `limit` バイトに切り詰めます。
  */
 export function capPreviewBytes(value: string, limit: number): string {
   if (Buffer.byteLength(value, 'utf8') <= limit) {
@@ -353,6 +404,9 @@ export function capPreviewBytes(value: string, limit: number): string {
 /**
  * Keeps the first {@link VERIFIER_EVIDENCE_HEAD_BYTES} and the last of the
  * remaining budget of a record, with a marker where the middle was.
+ *
+ * 日本語
+ * レコードの先頭 {@link VERIFIER_EVIDENCE_HEAD_BYTES} バイトと、残りの予算で収まる末尾部分を残します。取り除いた中ほどには印を入れます。
  */
 function capVerifierEvidenceContent(content: string): string {
   if (
@@ -371,6 +425,9 @@ function capVerifierEvidenceContent(content: string): string {
  * The longest suffix of `value` within `budget` UTF-8 bytes, on a code point
  * boundary. Walks back from the end one UTF-16 unit at a time, so the cost
  * is the budget, not the size of a pasted log.
+ *
+ * 日本語
+ * `value` の末尾から UTF-8 で `budget` バイト以内に収まる最長の文字列です。コードポイントの境界を守ります。末尾から UTF-16 コード単位を1つずつさかのぼるので、処理量を決めるのは貼り付けたログの長さではなく予算です。
  */
 function takeTrailingBytes(value: string, budget: number): string {
   let byteLength = 0;
@@ -445,6 +502,9 @@ function proofKindOf(
   if (
     provenance === 'execution_output' ||
     // Older transcripts have no script/wrapper-specific provenance stamp.
+    //
+    // 日本語
+    // 古いトランスクリプトには、スクリプトやラッパー専用の出所を示す印がありません。
     record.message?.parts?.some(
       (part) =>
         (part.functionResponse?.name !== undefined &&

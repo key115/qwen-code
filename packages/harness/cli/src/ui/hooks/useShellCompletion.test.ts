@@ -351,8 +351,10 @@ describe('useShellCompletion utilities', () => {
 
     it('should handle tilde expansion', async () => {
       // Just ensure ~ doesn't throw
+      // ~ を入力しても例外が出ないことだけを確認します。
       const results = await resolvePathCompletions('~/', '/tmp');
       // We can't assert specific files since it depends on the test runner's home
+      // テスト実行環境のホームディレクトリによって内容が変わるため、特定のファイルが含まれるかは検証できません。
       expect(Array.isArray(results)).toBe(true);
     });
 
@@ -386,6 +388,7 @@ describe('useShellCompletion utilities', () => {
       const results = await scanPathExecutables();
       expect(Array.isArray(results)).toBe(true);
       // Very basic sanity check: common commands should be found
+      // 基本的な動作確認として、一般的なコマンドが見つかることを確かめます。
       if (process.platform !== 'win32') {
         expect(results).toContain('ls');
       } else {
@@ -400,6 +403,7 @@ describe('useShellCompletion utilities', () => {
       controller.abort();
       const results = await scanPathExecutables(controller.signal);
       // May return empty or partial depending on timing
+      // タイミングによっては空または一部の結果が返ります。
       expect(Array.isArray(results)).toBe(true);
     });
 

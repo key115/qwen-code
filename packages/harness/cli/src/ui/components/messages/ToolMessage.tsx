@@ -33,6 +33,8 @@ export interface ToolMessageProps extends IndividualToolCallDisplay {
   executionId?: number;
   config?: Config;
   /** Maximum lines of output to show (truncation). Undefined = no limit. */
+  // 表示する出力の最大行数。
+  // undefined なら制限しない。
   maxOutputLines?: number;
 }
 
@@ -81,6 +83,7 @@ export const ToolMessage: React.FC<ToolMessageProps> = ({
     // It is crucial we don't replace this <> with a Box because otherwise the
     // sticky header inside it would be sticky to that box rather than to the
     // parent component of this ToolMessage.
+    // このフラグメントを Box に置き換えると、中の固定見出しが ToolMessage の親ではなくその Box に固定されるため、フラグメントのままにする必要がある。
     <ToolContainer
       header={header}
       terminalWidth={terminalWidth}

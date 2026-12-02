@@ -18,6 +18,7 @@ import { createCliSettingsService } from '../config/createCliSettingsService.js'
 import { createMockSettings } from './mockConfig.js';
 
 /** Legacy test adapter only. Production entries never own Settings or change modes. */
+// 従来のテスト専用のアダプター。本番のエントリーが Settings を管理したり、モードを変更したりすることはない。
 export class FrameworkFixture extends TuiAppFramework {
   declare input: FrameworkInitInput;
   threadManager?: AsyncInitializer<ThreadManager>;

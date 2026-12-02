@@ -17,34 +17,43 @@ import type { ShortcutHint } from '../hooks/useContainerKeyboard.js';
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
+// 型
 
 interface HintRegistryAPI {
   /**
    * Register hints from a child component. Returns an unregister function.
    * The `id` should be stable (e.g. component name or unique key).
    */
+  // 子コンポーネントからヒントを登録し、登録を解除する関数を返す。
+  // id にはコンポーネント名や一意のキーなど、変化しない値を使う。
   register: (id: string, hints: ShortcutHint[]) => () => void;
   /** Subscribe to hint changes (for useSyncExternalStore) */
+  // useSyncExternalStore 用にヒントの変更を購読する。
   subscribe: (listener: () => void) => () => void;
   /** Get current snapshot of all registered hints */
+  // 登録されている全ヒントの現在のスナップショットを取得する。
   getSnapshot: () => ShortcutHint[];
 }
 
 // ---------------------------------------------------------------------------
 // Context
 // ---------------------------------------------------------------------------
+// ヒント登録用のコンテキスト。
 
 const HintRegistryContext = createContext<HintRegistryAPI | null>(null);
 
 // ---------------------------------------------------------------------------
 // Provider
 // ---------------------------------------------------------------------------
+// コンテキストのプロバイダー。
 
 /**
  * Provides a HintRegistry to child components. Parent containers (e.g. BTD)
  * wrap their children with this provider and read registered hints via
  * `useRegisteredHints()`.
  */
+// HintRegistry を子に提供する。
+// BTD などの親コンテナは子をこのプロバイダーで囲み、useRegisteredHints() で登録済みのヒントを読む。
 export function HintRegistryProvider({
   children,
 }: {
@@ -56,12 +65,14 @@ export function HintRegistryProvider({
 
   const notify = useCallback(() => {
     // Rebuild snapshot
+    // スナップショットを作り直す。
     const all: ShortcutHint[] = [];
     for (const hints of registryRef.current.values()) {
       all.push(...hints);
     }
     snapshotRef.current = all.sort((a, b) => a.order - b.order);
     // Notify subscribers
+    // 購読者に通知する。
     for (const listener of listenersRef.current) {
       listener();
     }
@@ -100,6 +111,7 @@ export function HintRegistryProvider({
 // ---------------------------------------------------------------------------
 // Consumer hooks
 // ---------------------------------------------------------------------------
+// コンテキストを利用する側のフック。
 
 /**
  * Register hints from a child component into the nearest HintRegistry.
@@ -109,9 +121,13 @@ export function HintRegistryProvider({
  * @param id - Stable identifier for dedup (e.g. "SettingsListPanel")
  * @param hints - The hints to register
  */
+// 子コンポーネントのヒントを最も近い HintRegistry に登録する。
+// たとえば BaseTabDialog 内の SettingsListPanel から呼ぶと、親コンテナのフッターにそのヒントを載せられる。
+// id は重複排除用の変化しない識別子で、hints に登録内容を渡す。
 export function useRegisterHints(id: string, hints: ShortcutHint[]): void {
   const registry = useContext(HintRegistryContext);
   // Serialize hints for dependency comparison
+  // 依存値を比較するため、ヒントを直列化する。
   const hintsKey = JSON.stringify(hints);
 
   React.useEffect(() => {
@@ -127,6 +143,8 @@ export function useRegisterHints(id: string, hints: ShortcutHint[]): void {
  * Used by parent containers (e.g. BTD) to include child hints
  * in their footer.
  */
+// 最も近い HintRegistry から子が登録したヒントをすべて読む。
+// BTD などの親コンテナが自分のフッターに子のヒントも載せるために使う。
 export function useRegisteredHints(): ShortcutHint[] {
   const registry = useContext(HintRegistryContext);
   return useSyncExternalStore(

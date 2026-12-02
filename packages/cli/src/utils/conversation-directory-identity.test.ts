@@ -29,6 +29,10 @@ import {
 
 // fs-interception seam: lets a test commit a rename exactly between two fs
 // calls inside the module under test.
+//
+// 日本語
+// ファイルシステム操作を差し替え、テスト対象モジュール内の 2 つの呼び出しの
+// ちょうど間で名前変更を確定できるようにする。
 vi.mock('node:fs/promises', { spy: true });
 
 const realFsPromises =
@@ -150,6 +154,10 @@ describe('conversation directory identity', () => {
     if (original.identity.inode === 0) return;
     // Keep the original inode alive under a sibling name so the replacement
     // cannot reuse it (ext4/overlayfs recycle freed inodes immediately).
+    //
+    // 日本語
+    // 元の inode を同じ階層の別名で残して、置き換え先が再利用できないようにする。
+    // ext4 と overlayfs は、解放済みの inode をすぐ再利用するため。
     const preserved = `${original.identity.canonicalPath}.preserved`;
     await rename(original.identity.canonicalPath, preserved);
     await mkdir(original.identity.canonicalPath, { mode: 0o700 });
@@ -216,6 +224,10 @@ describe('conversation directory identity', () => {
 
     // Fire after the child's post-realpath stat, before the trailing root
     // revalidation: rename the validated root aside and recreate it empty.
+    //
+    // 日本語
+    // 子に対する realpath 後の stat と、最後にルートを再検証する処理との間で実行する。
+    // 検証済みのルートを別名に移し、元のパスに空のルートを作り直す。
     const realLstat = realFsPromises.lstat;
     let hits = 0;
     vi.mocked(lstat).mockImplementation((async (path: string) => {

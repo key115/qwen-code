@@ -30,6 +30,8 @@ describe('<VirtualizedList />', () => {
     const longData = Array.from({ length: 100 }, (_, i) => `Item ${i}`);
     // We use 1px for items. Container is 10px.
     // Viewport shows 10 items. Overscan adds 10 items.
+    // 各項目の高さを 1 px、コンテナを 10 px とする。
+    // 表示領域には 10 件入り、範囲の外も先読みしてさらに 10 件を描画する。
     const itemHeight = 1;
     const renderItem1px = ({ item }: { item: string }) => (
       <Box height={itemHeight}>
@@ -95,6 +97,7 @@ describe('<VirtualizedList />', () => {
       expect(lastFrame()).toContain('Item 99');
 
       // Add items
+      // 項目を追加する。
       const newData = [...longData, 'Item 100', 'Item 101'];
       await act(async () => {
         rerender(
@@ -106,6 +109,8 @@ describe('<VirtualizedList />', () => {
               estimatedItemHeight={() => itemHeight}
               // We don't need to pass initialScrollIndex again for it to stick,
               // but passing it doesn't hurt. The component should auto-stick because it was at bottom.
+              // 追従を保つために initialScrollIndex を渡し直す必要はないが、渡しても問題ない。
+              // 元の位置が最下部だったので、自動で追従すること。
             />
           </Box>,
         );
@@ -136,6 +141,7 @@ describe('<VirtualizedList />', () => {
       expect(lastFrame()).toContain('Item 0');
 
       // Scroll to bottom via ref
+      // ref を介して最下部までスクロールする。
       await act(async () => {
         ref.current?.scrollToEnd();
       });
@@ -239,7 +245,7 @@ describe('<VirtualizedList />', () => {
               estimatedItemHeight={() => 1}
             />
           </Box>
-          {/* Expose setter for testing */}
+          {/* Expose setter for testing（テストで使えるよう setter を公開する。） */}
           <TestControl setFirstItemHeight={setFirstItemHeight} />
         </SizeContext.Provider>
       );
@@ -260,16 +266,19 @@ describe('<VirtualizedList />', () => {
     );
 
     // Initially, only Item 0 (height 10) fills the 10px viewport
+    // 初めは項目 0（高さ 10）だけが 10 px の表示領域を埋める。
     expect(lastFrame()).toContain('Item 0');
     expect(lastFrame()).not.toContain('Item 1');
 
     // Shrink Item 0 to 1px via context
+    // コンテキストを通して項目 0 の高さを 1 px に縮める。
     await act(async () => {
       setHeightFn(1);
     });
     await waitUntilReady();
 
     // Now Item 0 is 1px, so Items 1-9 should also be visible to fill 10px
+    // 項目 0 が 1 px になったため、残りを埋める項目 1～9 も 10 px の表示領域内に現れること。
     await waitFor(() => {
       expect(lastFrame()).toContain('Item 0');
       expect(lastFrame()).toContain('Item 1');

@@ -19,6 +19,7 @@ import { type IndividualToolCallDisplay } from '../types.js';
 
 describe('ToolActionsContext', () => {
   // Prompts keyed by correlationId, recording how each one was settled.
+  // correlationId をキーにプロンプトを管理し、それぞれの応答がどう確定したかを記録する。
   type RecordingPrompt = QueuedPermissionPrompt & {
     _approvals: Array<{ remember?: unknown; input?: unknown } | undefined>;
     _rejections: number;
@@ -90,6 +91,7 @@ describe('ToolActionsContext', () => {
     vi.clearAllMocks();
     mockItems.clear();
     // Create default mock items for the default tool calls
+    // 既定のツール呼び出し用にモック項目を作る。
     createMockItem('corr-123', 'test-tool', {
       type: 'info',
       title: 'title',
@@ -207,6 +209,7 @@ describe('ToolActionsContext', () => {
     });
 
     // Should not throw — just warn
+    // 例外を投げず、警告を出すだけであること。
     await act(async () => {
       await result.current.confirm(
         'orphan-call',

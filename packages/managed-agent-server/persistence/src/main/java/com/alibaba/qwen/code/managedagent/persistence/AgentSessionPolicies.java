@@ -43,6 +43,8 @@ final class AgentSessionPolicies {
     // The public Shell members must track WorkspaceToolProfiles.isPublicShell:
     // creation admits extension pins for every public Shell, so apply must not
     // refuse a revision (shell/3) that creation accepted.
+    // 公開 Shell の構成要素は WorkspaceToolProfiles.isPublicShell と一致させる。作成時にすべての公開
+    // Shell に拡張機能の固定を許すため、その際に受理したリビジョン shell/3 を適用時に拒否しない。
     private static final Set<String> EXTENSION_APPLY_PROFILES = Set.of(WorkspaceToolProfiles.SHELL,
             WorkspaceToolProfiles.SHELL_V3, WorkspaceToolProfiles.SHELL_V4, WorkspaceToolProfiles.MCP,
             WorkspaceToolProfiles.FILES, WorkspaceToolProfiles.READ);
@@ -120,6 +122,10 @@ final class AgentSessionPolicies {
      * The execution identity a new Session pins (D8b): for the built-in {@code qwen-code} agent the
      * deployment revision with no definition digest; for a stored definition the resolved revision,
      * its digest and the approval mode and tool profile compiled from its content (D8c-1).
+     *
+     * 新規 Session が固定する実行識別情報（D8b）。組み込みの qwen-code エージェントならデプロイの
+     * リビジョンを使い、定義ダイジェストは持たない。保存済み定義なら解決済みのリビジョンとその
+     * ダイジェスト、および内容から構築した承認モードとツールプロファイルを使う（D8c-1）。
      */
     record AgentPin(String revision, String digest,
             String approvalMode, String toolProfile, boolean hooks, boolean mcp,
@@ -135,6 +141,8 @@ final class AgentSessionPolicies {
         // The loop revision shell/3 is a public shell too: its journal-based
         // loop_wakeup/cron union is runtime-agnostic, so the SSH lane admits it
         // exactly like shell/1 (D3).
+        // ループのリビジョン shell/3 も公開 Shell である。ジャーナルに基づく loop_wakeup／cron
+        // の組み合わせは Runtime に依存しないため、SSH 経路でも shell/1 と同じく受理する（D3）。
         if (!WorkspaceToolProfiles.FILES.equals(profile) && !WorkspaceToolProfiles.isPublicShell(profile)) {
             throw workspaceExecutionUnavailable();
         }
@@ -166,11 +174,15 @@ final class AgentSessionPolicies {
 
     // Called only for a new admission; a retry has already replayed and
     // never resolves a definition again.
+    // 新規の受け入れ時だけ呼ぶ。再試行はすでに結果を再生しており、再度定義を解決しない。
     AgentPin resolveAgentPin(String tenantId, String agentId,
             String requested, boolean workspaceBound) {
         // The caller names the agent; the VARCHAR(64) column admits only a
         // bounded, well-formed identity without trailing spaces, so a PAD SPACE
         // fold can never resolve a stored definition under a different id.
+        // エージェントの識別子は呼び出し元が指定する。VARCHAR(64) 列に保存できる範囲の、形式が正しく末尾
+        // に空白のないものだけを受け付ける。PAD SPACE により別の ID の保存済み定義と同一視されるのを
+        // 防ぐ。
         if (agentId != null) {
             BrokerValues.requireShortId(agentId, "agentId");
         }
@@ -329,6 +341,9 @@ final class AgentSessionPolicies {
         }
         // Every phase observes the same locked Session row as Turn admission.
         // A precommit stage may lose its idle window; it cannot commit over a new Turn.
+        // すべての段階が、Turn 受け入れと同じロック済み Session 行を見る。コミット前の準備後にアイドル
+        // 期間が終わることはあるが、新しい Turn が始まった後にその内容を上書きしてコミットすることはでき
+        // ない。
         requireMcpManagementIdle(session);
     }
 
@@ -377,6 +392,9 @@ final class AgentSessionPolicies {
         String sessionId = session.sessionId();
         // The journal may already have a consistent-read snapshot; these reads must observe the
         // Plan/Turn admission that won the same Session row before this settings commit.
+        // ジャーナルがすでに一貫性読み取りのスナップショットを持っている可能性がある。
+        // これらの読み取りでは、この設定のコミット前に同じ Session 行を獲得した Plan／Turn の受け入れを
+        // 確認できなければならない。
         if (Boolean.TRUE.equals(jdbc.queryForObject("SELECT is_plan_enabled FROM ma_session WHERE tenant_id=? AND session_id=? FOR UPDATE",
                 Boolean.class, tenantId, sessionId))) {
             throw new ManagedAgentException(409, "unsupported_feature", "Disable Plan mode before managing MCP servers.");
@@ -448,6 +466,8 @@ final class AgentSessionPolicies {
 
     // Hook owners can outlive their Turn with an immutable worker context.
     // Only confirmed release permits changing that context's cwd/revision.
+    // フックの所有者は、不変のワーカーコンテキストを保持したまま Turn より長く存続し得る。
+    // 解放が確認できて初めて、そのコンテキストの cwd／リビジョンを変更できる。
     boolean hasRetainedRuntimeSession(String tenantId, String sessionId) {
         return !jdbc.queryForList("SELECT runtime_session_id FROM ma_runtime_session"
                 + " WHERE tenant_id = ? AND harness_session_id = ?"
@@ -458,6 +478,9 @@ final class AgentSessionPolicies {
     // pending command rows, permission-action operations and task cancels
     // (which stop one task and change no Session context) are excluded,
     // matching the recovery scan's own population.
+    // バインド済み Session での後続 Turn のバリアーは、コンテキストを変える操作だけに適用する。
+    // 保留中のコマンド行、権限 Action の操作、1タスクを止めるだけで Session コンテキストを変えない
+    // タスク取消は除く。復旧走査の対象範囲と一致させる。
     boolean hasOpenExecutionOperation(String tenantId,
             String sessionId) {
         if (ManagedConfigStore.blocked(jdbc, tenantId, sessionId)) {
@@ -490,6 +513,8 @@ final class AgentSessionPolicies {
         // A recovery_blocked task cancel is parked, not open (H4f): its
         // acceptance is reconciled from the task's committed record and
         // it must never hold the Session's lifecycle hostage meanwhile.
+        // recovery_blocked のタスク取消は保留中で、未完了操作の枠を占めない（H4f）。受理結果はタスクの
+        // コミット済み記録から照合し、その間 Session のライフサイクルを妨げない。
         Integer operations =
                 jdbc.queryForObject(
                         "SELECT COUNT(*) FROM"
@@ -604,6 +629,8 @@ final class AgentSessionPolicies {
         var scopeKind = ManagedSchemaContract.ReceiptScope.ACTOR;
         long now = clock.millis();
         // A locking read of a missing receipt can gap-lock unrelated Sessions.
+        // 存在しない受領記録のロック付き読み取りは、無関係な Session にまでギャップロックを取るおそれが
+        // ある。
         try {
             ManagedReceipts.insert(jdbc, namespace, tenantId, scopeKind, scope, key, digest,
                     "SET_APPROVAL", actorId.getBytes(StandardCharsets.UTF_8), sessionId, null,

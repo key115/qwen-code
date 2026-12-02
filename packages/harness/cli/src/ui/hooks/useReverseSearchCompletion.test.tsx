@@ -64,6 +64,7 @@ describe('useReverseSearchCompletion', () => {
         );
 
         // Simulate reverseSearchActive becoming false
+        // reverseSearchActive が false になる状況を再現します。
         rerender({ text: 'echo', active: false });
 
         expect(result.current.suggestions).toEqual([]);
@@ -247,6 +248,7 @@ describe('useReverseSearchCompletion', () => {
       );
 
       // should only return the two entries containing "foo"
+      // "foo" を含む2項目だけが返るはずです。
       expect(result.current.suggestions.map((s) => s.value)).toEqual([
         'foo',
         'barfoo',

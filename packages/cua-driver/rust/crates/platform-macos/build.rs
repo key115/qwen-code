@@ -7,6 +7,9 @@ fn main() {
     // objc2-app-kit's empty extern block is not enough to propagate
     // framework links through Cargo's dependency graph on all toolchain
     // versions, so we emit the directives explicitly here.
+    // AppKit、Foundation、QuartzCore、CoreGraphics を確実にリンクする。objc2-app-kit の
+    // 空の extern ブロックだけでは、ツールチェーンの版によっては Cargo の依存関係を通して
+    // フレームワークのリンクが伝わらないため、ここでディレクティブを明示的に出力する。
     println!("cargo:rustc-link-lib=framework=AppKit");
     println!("cargo:rustc-link-lib=framework=Foundation");
     println!("cargo:rustc-link-lib=framework=QuartzCore");
@@ -16,8 +19,13 @@ fn main() {
     // `#[link(name = "dispatch", kind = "dylib")]` can find libdispatch.tbd.
     // The path is stable across Xcode / CLT installs; SDKROOT takes precedence
     // if set (Xcode builds set it automatically).
+    // `#[link(name = "dispatch", kind = "dylib")]` から libdispatch.tbd を
+    // 見つけられるよう、SDK 内のシステムサブライブラリのディレクトリを
+    // リンカーに指定する。Xcode と CLT のどちらでインストールしてもパスは共通。
+    // SDKROOT が設定されていれば優先し、Xcode ビルドでは自動的に設定される。
     let sdk_root = std::env::var("SDKROOT").unwrap_or_else(|_| {
         // Fall back to the active CLT SDK.
+        // 代替として現在有効な CLT の SDK を使う。
         let out = std::process::Command::new("xcrun")
             .args(["--sdk", "macosx", "--show-sdk-path"])
             .output()
@@ -37,6 +45,10 @@ fn main() {
     // libswift_Concurrency.dylib. The cua-driver binary emits these rpaths in
     // its own build.rs, but platform-macos' unit-test binary is linked from
     // this package, so it needs the same runtime search paths here.
+    // ScreenCaptureKit バインディングは libswift_Concurrency.dylib など
+    // の Swift ランタイムライブラリに依存する。cua-driver バイナリ自身の
+    // build.rs も rpath を出力するが、platform-macos の単体テスト用バイナリは
+    // このパッケージからリンクされるため、ここでも同じランタイム検索パスが要る。
     emit_swift_runtime_link_args();
 }
 

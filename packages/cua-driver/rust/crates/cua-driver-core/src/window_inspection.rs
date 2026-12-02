@@ -5,6 +5,14 @@
 //! surface which is visible only in a desktop capture. A single-window backend
 //! therefore cannot always prove that no browser-owned blocker exists. Keep
 //! that platform-specific limitation explicit and machine-readable.
+//!
+//! ウィンドウのスナップショットで観測できる範囲を示す、プラットフォーム共通の情報。
+//!
+//! ブラウザーの許可ポップアップはページの内容ではなく、ブラウザー自身の UI に
+//! 属する。Chromium は要求対象のウィンドウに合成することも、デスクトップ全体を
+//! 撮影したときだけ見える子ウィンドウなどに表示することもある。そのため
+//! 単一ウィンドウのバックエンドでは、操作を妨げるブラウザー UI が存在しないと
+//! 常に証明できるわけではない。この OS ごとの制約を機械で読み取れる形で示す。
 
 use serde_json::{json, Value};
 
@@ -33,6 +41,14 @@ impl BrowserChromeCaptureCoverage {
 /// not reliably complete from a single native-window surface on every
 /// supported platform. It also carries no prompt text or choices, so routine
 /// traces can retain the recovery signal without retaining permission content.
+///
+/// Chromium 系のブラウザーで、ウィンドウのスナップショットに
+/// ブラウザー自身の UI がどこまで含まれるかを説明する。
+///
+/// プロンプトが実際に表示されているとは**断定しない**。
+/// どの OS でもネイティブウィンドウ一つからすべての表示を確実に
+/// 把握できるわけではないためである。プロンプトの文言や選択肢も
+/// 含めず、通常のトレースには復旧判断に必要な情報だけを残す。
 pub fn mark_browser_chrome_capture_coverage(
     structured: &mut Value,
     coverage: Option<BrowserChromeCaptureCoverage>,
@@ -82,6 +98,9 @@ mod tests {
         // Even when the page-owned state is byte-for-byte unchanged, callers
         // receive an explicit recovery branch instead of treating the window
         // snapshot as proof that the action was ignored.
+        // ページが所有する状態がバイト単位で変わらなくても、
+        // 呼び出し元には明示的な復旧手順の分岐が届く。ウィンドウの
+        // スナップショットだけを根拠に、操作が無視されたと判断せずに済む。
         assert_eq!(before, after_visible_browser_blocker);
         assert_eq!(
             before["capture_coverage"]["browser_chrome"]["status"],

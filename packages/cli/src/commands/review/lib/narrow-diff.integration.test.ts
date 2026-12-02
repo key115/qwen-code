@@ -13,6 +13,10 @@
 // scenario rather than argued per shape — including the shapes that defeated
 // the oracle, which now cannot arise because the delta's bytes never reach the
 // output.
+// 実際の履歴に対し fetch-pr と同じフラグで Git から取得した差分を使って絞り込みを試す。
+// 公開する範囲のすべての行が PR 自身の差分に表示されることは、以前の包含判定が6回のレビューでも証明しきれなかった性質である。
+// ここでは個々の形から推測せず、以前判定をすり抜けた形も含め、各シナリオで同じ不変条件を直接検査する。
+// 現方式では増分側のバイトが出力に入らない。
 
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { execFileSync } from 'node:child_process';
@@ -63,6 +67,9 @@ const lines = (n: number, tag = 'L') =>
  * records the mode on every platform; the filesystem chmod keeps the
  * worktree consistent with the index where `core.fileMode` IS true.
  */
+// 実行ビットの変更を Git で記録してからコミットする。
+// Windows では libuv が実行ビットを設定できず core.fileMode も偽なので、chmodSync だけだと Windows CI の差分にモード変更が現れない。
+// インデックスへ直接記録すれば全プラットフォームで反映でき、core.fileMode が真の環境ではファイルにも chmod してインデックスと整合させる。
 const commitModeChange = (
   msg: string,
   file: string,
@@ -83,6 +90,8 @@ const commitModeChange = (
  * The invariant, checked directly: every line of the narrowed text appears in
  * the full capture. Not a sample of shapes — the whole output.
  */
+// 絞り込んだテキストの各行が完全な差分にもあることを直接確かめる。
+// 一部の例だけでなく出力全体を対象にする。
 const everyLineIsDisplayed = (narrowed: string, full: string) => {
   const displayed = new Set(full.split('\n'));
   return narrowed
@@ -118,6 +127,8 @@ describe('narrowToDelta on real-git captures', () => {
   it('keeps only the PR hunks the anchor round did not already cover', () => {
     // Two files edited before the anchor, a third edited after it. The round
     // should review the third and nothing else.
+    // 基準点より前に2ファイルを編集し、その後で3番目を編集する。
+    // 今回のレビュー対象は3番目だけになる。
     const base = commit('base', {
       'a.ts': lines(40, 'A'),
       'b.ts': lines(40, 'B'),
@@ -144,9 +155,11 @@ describe('narrowToDelta on real-git captures', () => {
     expect(narrowed).toContain('c.ts');
     expect(narrowed).toContain('+C20-EDIT');
     // The two files the anchor round already reviewed are gone…
+    // 基準のラウンドで確認済みの2ファイルが外れる。
     expect(narrowed).not.toContain('a.ts');
     expect(narrowed).not.toContain('b.ts');
     // …and every surviving line came from the PR's own diff.
+    // 残った各行はすべて PR 自身の差分にある。
     expect(everyLineIsDisplayed(narrowed!, full)).toBe(true);
   });
 
@@ -154,6 +167,8 @@ describe('narrowToDelta on real-git captures', () => {
     // The shape that defeated the oracle six times: round 1 adds lines, round
     // 2 takes them back out, so the delta deletes text that stood at neither
     // the base nor the head and the PR's diff displays it on neither side.
+    // 以前の包含判定が6回見逃した形。
+    // 第1ラウンドで行を追加し、第2で取り消すと、増分では base にも head にもない行を削除するが、PR 自身の差分にはどちら側にもその行が現れない。
     const base = commit('undo base', { 'u.ts': lines(30, 'U') });
     const anchor = commit('undo round 1', {
       'u.ts': lines(30, 'U').replace('U10\n', 'U10\nX1\nX2\nX3\n'),
@@ -164,8 +179,8 @@ describe('narrowToDelta on real-git captures', () => {
 
     const full = capture(base, head);
     const deltaBytes = captureBytes(anchor, head);
-    expect(deltaBytes.toString('utf8')).toContain('-X1'); // really carries it
-    expect(full).not.toContain('X1'); // and the PR's diff never mentions it
+    expect(deltaBytes.toString('utf8')).toContain('-X1'); // really carries it（増分にはその行が確かにある。）
+    expect(full).not.toContain('X1'); // and the PR's diff never mentions it（PR 自身の差分にはその行がまったく出ない。）
 
     const narrowed =
       narrowToDelta(captureBytes(base, head), deltaBytes)?.toString('utf8') ??
@@ -174,9 +189,13 @@ describe('narrowToDelta on real-git captures', () => {
     // overlaps the full capture's one hunk — so assert it outright. A
     // regression refusing on ANY missed delta range (all-or-nothing emission
     // instead of per-hunk) must not ship green behind a null-tolerant check.
+    // 増分に残る変更が完全な差分の唯一のハンクに重なり、絞り込みが成立するように構成したので、その成立を直接検査する。
+    // 一つでも範囲が一致しないと全体を拒否する変更が、null を許す検査を通るのを防ぐ。
     expect(narrowed).not.toBeNull();
     // Whatever it narrowed to, the deleted lines cannot be in it: the output
     // is assembled from `full`, which does not contain them.
+    // どう絞り込んでも、削除された行は結果に現れない。
+    // 出力元の full にそれらの行がないためである。
     expect(narrowed!).not.toContain('X1');
     expect(everyLineIsDisplayed(narrowed!, full)).toBe(true);
   });
@@ -184,6 +203,7 @@ describe('narrowToDelta on real-git captures', () => {
   it('narrows to a post-anchor file the PR diff also carries', () => {
     // The anchor round covered the original file; the only work since it is a
     // brand-new file, which both captures carry.
+    // 元のファイルは基準のラウンドで確認済みで、それ以降の変更は両方の差分にある新規ファイルだけ。
     const base = commit('quiet base', { 'q.ts': lines(30, 'Q') });
     const anchor = commit('quiet round 1', {
       'q.ts': lines(30, 'Q').replace('Q5\n', 'Q5-EDIT\n'),
@@ -201,9 +221,13 @@ describe('narrowToDelta on real-git captures', () => {
     // The scenario is constructed to narrow, so assert it outright: a
     // regression returning null for new-file delta sections must not pass
     // with zero assertions executed behind a null guard.
+    // 絞り込みが成立するシナリオなので直接確かめる。
+    // 新規ファイルの増分に誤って null を返したとき、null 判定の内側で検査が一つも走らず合格するのを防ぐ。
     expect(narrowed).not.toBeNull();
     // `untracked-elsewhere.txt` IS in both captures, so this narrows to it —
     // and the assertion that matters is the invariant, not the emptiness.
+    // untracked-elsewhere.txt は両方の差分にあり、これ一つに絞れる。
+    // 重要なのは空かどうかでなく、残った各行が元の差分にあること。
     expect(narrowed).toContain('untracked-elsewhere.txt');
     expect(narrowed).not.toContain('q.ts');
     expect(everyLineIsDisplayed(narrowed!, full)).toBe(true);
@@ -215,6 +239,9 @@ describe('narrowToDelta on real-git captures', () => {
     // would write bytes git never produced, and `diffSha256` would then name
     // a file nobody captured. Checked by refusing to decode, not by hunting
     // U+FFFD.
+    // 選択はデコード済みテキストを使うので、不正な UTF-8 のバイトを含む差分は忠実に組み直せない。
+    // 再エンコードすると Git が出力していないバイトが入り、diffSha256 が取得していないファイルを指してしまう。
+    // U+FFFD を検索するのではなく、デコード自体が失敗することを確かめる。
     const invalid = Buffer.concat([
       Buffer.from('diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1,1 +1,1 @@\n-'),
       Buffer.from([0xff, 0xfe, 0x80]),
@@ -240,6 +267,11 @@ describe('narrowToDelta on real-git captures', () => {
     // the delta's range — so a lossily decoded delta would pass the path
     // guard and publish: the assertion answers null only while the fatal
     // guard stands.
+    // 完全な差分側と同様、増分側のデコード失敗も拒否する。
+    // 増分のパスは条件判定と照合に使うので、不正バイトを U+FFFD に置換すると、完全な差分にある本物の U+FFFD のパスと衝突し、未変更ファイルのハンクを公開し得る。
+    // 不正なデコードを拒否してラウンドは全範囲に戻す。
+    // 完全な差分には有効な U+FFFD（EF BF BD）を含み、ハンクの範囲が増分と重なるパスを用意する。
+    // 置換を許した場合だけパス検査を通り公開されるので、null の検査は区別できる。
     const delta = Buffer.concat([
       Buffer.from('diff --git a/f'),
       Buffer.from([0xff]),
@@ -269,6 +301,10 @@ describe('narrowToDelta on real-git captures', () => {
     // performed and the PR's diff displays sits under a key the delta does
     // not carry, so narrowing would silently drop it — refuse instead. The
     // round keeps the full range, which still displays it.
+    // 第1ラウンドで old.ts を new.ts に改名し、第2で new.ts を削除して other.ts を編集する。
+    // base..head には old.ts の単純削除が、anchor..head には new.ts の削除が残る。
+    // PR に表示され今回実際に行われた変更が、増分にないキーにある。
+    // このまま絞ると削除が黙って消えるため、拒否して削除の見える全範囲を使う。
     const base = commit('rename-fallback base', {
       'old.ts': lines(8, 'O'),
       'other.ts': lines(8, 'T'),
@@ -302,6 +338,11 @@ describe('narrowToDelta on real-git captures', () => {
     // the addition and silently drop the deletion, so the rename guard
     // refuses instead: the round keeps the full range, which still displays
     // it.
+    // 第1ラウンドで old.ts を Git の改名判定の類似度を下回るまで書き換え、第2で改名して別ファイルも編集する。
+    // base..head は new.ts の追加と old.ts の削除に分かれるが、anchor..head は新パスをキーとする類似度100%の改名になる。
+    // 新パスは完全な差分にも追加としてあるため、パスの有無だけでは違いが分からない。
+    // 削除側は旧パスにしかなく、絞ると追加だけが公開され削除が落ちる。
+    // 改名の検査が拒否し、両方の見える全範囲を保つ。
     const base = commit('rewrite-rename base', {
       'rw-old.ts': lines(8, 'O'),
       'rw-other.ts': lines(8, 'T'),
@@ -323,9 +364,10 @@ describe('narrowToDelta on real-git captures', () => {
     const deltaBytes = captureBytes(anchor, 'HEAD');
     const delta = deltaBytes.toString('utf8');
     // The scenario's premise: the two captures key the move differently.
+    // このシナリオでは、二つの差分が同じ移動に別々のキーを付けることが前提。
     expect(delta).toContain('rename from rw-old.ts');
     expect(full).not.toContain('rename from');
-    expect(full).toContain('-O1'); // the deletion the PR's diff displays
+    expect(full).toContain('-O1'); // the deletion the PR's diff displays（PR の差分に表示される削除。）
     expect(narrowToDelta(captureBytes(base, 'HEAD'), deltaBytes)).toBeNull();
   });
 
@@ -334,6 +376,9 @@ describe('narrowToDelta on real-git captures', () => {
     // The delta's m.sh section is mode-only — no hunks — and the change
     // lives in the full section's header, so the section is emitted whole.
     // A security-relevant executable-bit change must not drop from scope.
+    // 第1ラウンドで m.sh の内容を変え、第2でモードを変更して other.ts も編集する。
+    // 増分の m.sh はモード変更だけでハンクがなく、その情報は完全な節の見出しにあるので節全体を出す。
+    // セキュリティにも関わる実行ビットの変更を対象から落とさない。
     const base = commit('mode base', {
       'm.sh': lines(8, 'M'),
       'other.ts': lines(8, 'T'),
@@ -364,6 +409,9 @@ describe('narrowToDelta on real-git captures', () => {
     // hunk-less pure rename keyed on the new path; the full capture carries
     // the same path with hunks. The rename — this round's work — must not
     // drop.
+    // 第1ラウンドで1行を編集し、第2でファイルを改名する。
+    // 増分は新パスをキーにしたハンクなしの改名で、完全な差分には同じパスとハンクがある。
+    // 今回行った改名が消えてはならない。
     const base = commit('pure-rename base', {
       'old.ts': lines(8, 'O'),
       'keep.ts': 'k\n',
@@ -394,6 +442,10 @@ describe('narrowToDelta on real-git captures', () => {
     // content hunks; the touch carries the section whole. Over-inclusion
     // (re-reviewing those hunks) is the chosen semantics — every emitted
     // line is still displayed.
+    // 第1ラウンドでモードと内容を変更し、第2ではモードだけを元に戻す。
+    // 増分はモードだけ、完全な節には最初の内容変更のハンクが残る。
+    // この節に触れたので全体を出す。
+    // 確認済みのハンクも含めて再確認するのが意図した動作で、出力の全行は PR に表示される。
     const base = commit('mode-revert base', {
       'c.sh': lines(8, 'C'),
       'other.ts': lines(8, 'T'),
@@ -425,6 +477,10 @@ describe('narrowToDelta on real-git captures', () => {
     // section — no hunks — while the delta carries the content reversion's
     // hunk. The emission must carry the full section whole; a hunkless full
     // section must not be skipped because the delta has ranges at the path.
+    // ハンクのない増分の裏返し。
+    // 第1ラウンドで m.sh のモードと内容を変え、第2で内容だけを戻す。
+    // base..head はモードだけのハンクなしの節、増分側は内容を戻すハンクを持つ。
+    // 増分側に行範囲があっても、ハンクのない完全な節を飛ばさず、そのまま出す。
     const base = commit('mode-net base', { 'mode-net.sh': lines(8, 'M') });
     const anchor = commitModeChange('mode-net round 1', 'mode-net.sh', true, {
       'mode-net.sh': lines(8, 'M').replace('M4\n', 'M4-EDIT\n'),
@@ -433,6 +489,7 @@ describe('narrowToDelta on real-git captures', () => {
 
     const full = capture(base, 'HEAD');
     // The scenario's premise: full nets to mode-only, delta carries hunks.
+    // 完全な差分にはモード変更だけが残り、増分には内容のハンクがあることが前提。
     expect(full).toContain('new mode 100755');
     expect(full).not.toContain('@@');
     const deltaBytes = captureBytes(anchor, 'HEAD');
@@ -453,6 +510,10 @@ describe('narrowToDelta on real-git captures', () => {
     // hunk. The hunk miss must not drop the header-level change with it:
     // the exec-bit flip sits in no other review chunk, and the ledger
     // certifies head, so a dropped section never re-enters any later scope.
+    // 第1ラウンドで5行目と15行目を編集し、第2で5行目を戻し、15行目を残して実行ビットを反転する。
+    // 増分の節にはモード変更と、完全な差分のどのハンクとも変更後の行範囲が重ならない取り消しハンクがある。
+    // ハンクが一致しないために見出しのモード変更まで消してはならない。
+    // その変更は他のチャンクになく、台帳が head を認定すると以後の範囲にも戻らない。
     const base = commit('mode-miss base', {
       'mm.sh': lines(20, 'M'),
       'mm-other.ts': lines(8, 'T'),
@@ -472,6 +533,7 @@ describe('narrowToDelta on real-git captures', () => {
     const deltaBytes = captureBytes(anchor, 'HEAD');
     // The scenario's premise: the mode flip rides a section whose only
     // hunk — the line-5 revert — nets out of the full capture.
+    // モード変更を含む節で、唯一のハンクである5行目の取り消しが完全な差分では相殺されることが前提。
     expect(full).toContain('new mode 100755');
     expect(deltaBytes.toString('utf8')).toContain('-M5-EDIT');
     expect(full).not.toContain('M5-EDIT');
@@ -491,6 +553,9 @@ describe('narrowToDelta on real-git captures', () => {
     // rename guard passes — and the delta's revert hunk then misses every
     // full hunk exactly as in the mode-flip sibling. The rename — this
     // round's work — must not drop with the missed hunks.
+    // 第1ラウンドで5行目と15行目を編集し、第2でファイルを改名し、5行目だけを戻す。
+    // 両差分が同じ改名を記録するので改名の検査は通るが、取り消しハンクはモード変更の場合と同様、完全な差分のどのハンクにも当たらない。
+    // この不一致で、今回行った改名まで落とさない。
     const base = commit('rename-miss base', {
       'rn-old.ts': lines(20, 'O'),
       'rn-other.ts': lines(8, 'T'),
@@ -518,6 +583,7 @@ describe('narrowToDelta on real-git captures', () => {
     // The scenario's premise: BOTH captures key the move as the same
     // rename, and the delta's only hunk — the line-5 revert — nets out of
     // the full capture.
+    // 両差分が移動を同じ改名として扱い、増分の唯一のハンクである5行目の取り消しは完全な差分で相殺されることが前提。
     expect(deltaBytes.toString('utf8')).toContain('rename from rn-old.ts');
     expect(full).toContain('rename from rn-old.ts');
     expect(deltaBytes.toString('utf8')).toContain('-O5-EDIT');
@@ -539,6 +605,10 @@ describe('narrowToDelta on real-git captures', () => {
     // must skip the section and narrow — refusing here would answer
     // nothing-to-narrow on every later round of such a PR, permanently
     // losing the incremental optimization with no error surface.
+    // 改名検査が素通りさせる場合。
+    // 第1ラウンドで移動したため完全な差分では改名だが、第2の増分は新パスへの通常の編集で renameFrom がない。
+    // この節の改名検査を飛ばして絞り込む。
+    // 拒否すると、この種のPRの以後のラウンドは毎回「絞る対象なし」となり、エラーも出ないまま増分処理を使えなくなる。
     const base = commit('pass-through base', { 'pt-old.ts': lines(20, 'O') });
     git('mv', 'pt-old.ts', 'pt-new.ts');
     git('commit', '-qm', 'pass-through round 1', '--no-verify');
@@ -550,6 +620,7 @@ describe('narrowToDelta on real-git captures', () => {
     const full = capture(base, 'HEAD');
     const deltaBytes = captureBytes(anchor, 'HEAD');
     // The scenario's premise: full keys a rename; the delta is a plain edit.
+    // 完全な差分は改名として記録し、増分は通常の編集であることが前提。
     expect(full).toContain('rename to pt-new.ts');
     expect(deltaBytes.toString('utf8')).not.toContain('rename from');
     const narrowed =
@@ -566,6 +637,9 @@ describe('narrowToDelta on real-git captures', () => {
     // emission cell (guard equality passes) × (non-empty ranges → header +
     // matching hunks), distinct from the hunk-less pass and the
     // rewrite-rename refusal.
+    // 第1ラウンドで3行目を編集し、第2でファイルを改名して15行目も編集する。
+    // 増分の節は改名と内容のハンクの両方を持つ。
+    // 改名が一致する検査を通り、範囲が空でないので見出しと対応ハンクを出す場合であり、ハンクなしで通す場合、全面書き換え後の改名を拒否する場合とは異なる。
     const base = commit('rename-edit base', { 're-old.ts': lines(20, 'O') });
     const anchor = commit('rename-edit round 1', {
       're-old.ts': lines(20, 'O').replace('O3\n', 'O3-EDIT\n'),
@@ -595,6 +669,9 @@ describe('narrowToDelta on real-git captures', () => {
     // section arrives whole — including hunks the anchor round already
     // covered. Over-inclusion inside a touched file is the deliberate price
     // of never dropping one.
+    // 元の説明では、範囲が空でない節は一致したハンクだけを出すため第1ラウンドの編集は外れるとしていた。
+    // 現在はファイル単位で絞るので、その編集も含めて変更された節全体が届く。
+    // すでに基準のラウンドで見たハンクも再確認するのは、変更を決して落とさないために選んだ扱いである。
     expect(narrowed).toContain('+O3-EDIT');
     expect(everyLineIsDisplayed(narrowed!, full)).toBe(true);
   });
@@ -605,6 +682,9 @@ describe('narrowToDelta on real-git captures', () => {
     // overlaps BOTH surviving full hunks — a first-match-per-range emission
     // would drop the second edit from the published scope while the report
     // still says the round narrowed.
+    // 第1ラウンドで5行目と25行目を編集し、9～21行目を置き換える。
+    // 第2で置き換えを取り消すと、増分の一つのハンクの変更後の範囲が、完全な差分に残る二つのハンク両方に重なる。
+    // 範囲ごとに最初の一致だけ出すと、絞り込み成功と報告しながら二つ目の編集が公開範囲から落ちる。
     const base = commit('two-overlap base', { 'ov.ts': lines(30, 'F') });
     const anchor = commit('two-overlap round 1', {
       'ov.ts': lines(30, 'F')
@@ -625,6 +705,7 @@ describe('narrowToDelta on real-git captures', () => {
     const deltaBytes = captureBytes(anchor, 'HEAD');
     // The scenario's premise: full carries both edits and no replacement;
     // the delta is the single revert hunk.
+    // 完全な差分は二つの編集を持ち、置き換えはなく、増分は一つの取り消しハンクであることが前提。
     expect(full).toContain('+F5-EDIT');
     expect(full).toContain('+F25-EDIT');
     expect(full).not.toContain('Y1');
@@ -648,6 +729,12 @@ describe('narrowToDelta on real-git captures', () => {
     // section whole: over-inclusion re-reviews the round-1 edit, while a
     // dropped change would be certified unreviewed by the ledger. The
     // treatment stays per-section: the corroborated sibling still narrows.
+    // 第1ラウンドで f.ts の10行目を変え、25行目の後に X1～X3 を挿入する。
+    // 第2で挿入を戻し、10行目の変更は残し、g.ts の15行目を編集する。
+    // f.ts の取り消しハンクは完全な差分と範囲も内容も一致しない。
+    // 実際には相殺された変更だが、二つの差分だけでは Myers の整列位置がずれた場合と区別できないので節全体を残す。
+    // 第1ラウンドの編集まで再確認するが、変更が落ちて台帳で確認済みになるのを防ぐ。
+    // 扱いは節単位なので、一致する別の節は絞り込める。
     const base = commit('section-drop base', {
       'sd-f.ts': lines(30, 'F'),
       'sd-g.ts': lines(20, 'G'),
@@ -669,6 +756,7 @@ describe('narrowToDelta on real-git captures', () => {
     const deltaBytes = captureBytes(anchor, 'HEAD');
     // The scenario's premise: full carries the f.ts edit but no insertion;
     // the delta carries the revert.
+    // 完全な差分には f.ts の編集が残って挿入はなく、増分には取り消しがあることが前提。
     expect(full).toContain('+F10-EDIT');
     expect(full).not.toContain('X1');
     expect(deltaBytes.toString('utf8')).toContain('-X1');
@@ -678,11 +766,14 @@ describe('narrowToDelta on real-git captures', () => {
     expect(narrowed).not.toBeNull();
     // The uncorroborated section is carried whole — round-1 edit included
     // — while the corroborated sibling narrows to its post-anchor hunk.
+    // 対応を確認できない節は第1ラウンドの編集を含む全体を残し、対応する別の節は基準点以降のハンクに絞る。
     expect(narrowed).toContain('sd-f.ts');
     expect(narrowed).toContain('+F10-EDIT');
     expect(narrowed).toContain('+G15-EDIT');
     // Same file, so the whole section is carried — the sibling narrowing
     // that matters is the FILE the round did not touch, asserted below.
+    // 同じファイルなので節全体を残す。
+    // 絞り込みで重要なのは今回触れていない別ファイルが外れることで、下でそれを確かめる。
     expect(narrowed).toContain('+G5-EDIT');
     expect(narrowed!).not.toContain('X1');
     expect(everyLineIsDisplayed(narrowed!, full)).toBe(true);
@@ -697,6 +788,10 @@ describe('narrowToDelta on real-git captures', () => {
     // now fails closed instead and carries the section whole. Every line
     // of it is displayed by the PR's diff — and a dropped change here
     // would be certified unreviewed by the ledger.
+    // 第1ラウンドで X1～X3 を挿入して U25 を編集し、第2で編集は残して挿入だけ戻す。
+    // 増分のX削除ハンクは、完全な差分に残る U25 のハンクと範囲も内容も一致しない。
+    // 以前は「絞る対象なし」として全範囲に戻したが、今は不確かな対応を無理に選ばず、この節を丸ごと残す。
+    // すべての行は PR の差分にあり、ここで変更を落とすと台帳が未確認のまま認定してしまう。
     const base = commit('no-overlap base', { 'u.ts': lines(30, 'U') });
     const anchor = commit('no-overlap round 1', {
       'u.ts': lines(30, 'U')
@@ -729,6 +824,10 @@ describe('narrowToDelta on real-git captures', () => {
     // `anchor..head` places the same deletion at the BACK. The ranges are
     // disjoint for a change both captures display, and the ledger certifies
     // head — a dropped change here would never re-enter any later scope.
+    // 第1ラウンドで同じ行が20行続く手前を編集し、第2でその連続中の1行を削除して別のファイルも編集する。
+    // Myers は前後の内容を使って位置を決めるが、二つの差分では変更前の側が違う。
+    // base..head では削除が連続部分の前にある第1ラウンドの編集にまとまり、anchor..head では同じ削除が末尾に来る。
+    // 両方にある変更の範囲が重ならず、ここで落とすと台帳が head を認定して次回以降も対象に戻らない。
     const run = Array.from({ length: 20 }, () => 'R').join('\n') + '\n';
     const base = commit('disjoint base', {
       'dj-run.ts': 'E\n' + run,
@@ -748,6 +847,7 @@ describe('narrowToDelta on real-git captures', () => {
     const deltaBytes = captureBytes(anchor, 'HEAD');
     // The scenario's premise: the SAME deletion, displayed by BOTH
     // captures, positioned disjointly on the head side.
+    // 両方の差分が同じ削除を表示し、head 側の位置が互いに重なっていないことが前提。
     expect(full).toContain('@@ -1,5 +1,4 @@');
     expect(deltaBytes.toString('utf8')).toContain('@@ -18,4 +18,3 @@');
 
@@ -757,6 +857,7 @@ describe('narrowToDelta on real-git captures', () => {
     expect(narrowed).not.toBeNull();
     // The divergent section is carried whole — over-inclusion is the
     // chosen semantics — while the clean sibling still narrows.
+    // 位置がずれる節は広めに含める方針で全体を残し、変更のない別ファイルは引き続き絞り込みで外す。
     expect(narrowed).toContain('dj-run.ts');
     expect(narrowed).toContain('-R\n');
     expect(narrowed).toContain('+S2-EDIT');
@@ -771,6 +872,11 @@ describe('narrowToDelta on real-git captures', () => {
     // aligns identically in both captures. One delta hunk matches, one
     // misses disjointly — a per-section emission of header + matched hunks
     // would drop the deletion while the file stays visible.
+    // 同じ行の連続で一部のハンクだけがずれる場合。
+    // 第1ラウンドで連続の前を編集し、第2で連続中の1行を削除して離れた F20 も編集する。
+    // 完全な差分は削除を先頭のハンクに含め、増分では末尾に置く。
+    // F20 のハンクは両方の位置が同じ。
+    // 節内の一方だけが一致し、他方が重ならないため、見出しと一致ハンクだけを出すとファイルは残っても削除が消える。
     const run = Array.from({ length: 20 }, () => 'R').join('\n') + '\n';
     const front = 'F1\nF2\nF3\nF4\nF5\n';
     const tail =
@@ -794,6 +900,7 @@ describe('narrowToDelta on real-git captures', () => {
     const deltaBytes = captureBytes(anchor, 'HEAD');
     // The scenario's premise: the deletion folded into the front hunk in
     // full, positioned at the back in the delta; the F20 hunk matches.
+    // 完全な差分は削除を前のハンクにまとめ、増分は後ろに置く一方、F20 のハンクは一致することが前提。
     expect(full).toContain('@@ -3,8 +3,7 @@');
     expect(deltaBytes.toString('utf8')).toContain('@@ -23,7 +23,6 @@');
 
@@ -801,9 +908,9 @@ describe('narrowToDelta on real-git captures', () => {
       narrowToDelta(captureBytes(base, 'HEAD'), deltaBytes)?.toString('utf8') ??
       null;
     expect(narrowed).not.toBeNull();
-    expect(narrowed).toContain('+F20-EDIT'); // the matched hunk stays
-    expect(narrowed).toContain('-R\n'); // the divergent hunk is carried
-    expect(narrowed).toContain('+B-LEAD-EDIT'); // whole section: over-inclusion
+    expect(narrowed).toContain('+F20-EDIT'); // the matched hunk stays（一致したハンクが残る。）
+    expect(narrowed).toContain('-R\n'); // the divergent hunk is carried（位置のずれたハンクも残る。）
+    expect(narrowed).toContain('+B-LEAD-EDIT'); // whole section: over-inclusion（広めに含めるため節全体が残る。）
     expect(everyLineIsDisplayed(narrowed!, full)).toBe(true);
   });
 
@@ -817,6 +924,9 @@ describe('narrowToDelta on real-git captures', () => {
     //
     // Stated as a property rather than a shape: for every file the delta
     // touched, the narrowed output contains that section's every line.
+    // 位置のずれを4回指摘された根本の問題は、完全な差分と増分が独立した Myers の整列結果であり、同じ編集のハンクが安定しないことだった。
+    // ハンク照合の試みは別の形が出るたびに破れたが、変更の属するファイルは安定しており、パスや改名の違いは上の検査で拒否できる。
+    // そこでファイルを単位とし、増分で触れたすべてのファイルについて、完全な節の全行が絞り込み後にもあることを性質として検証する。
     const base = commit('inv base', {
       'inv-a.ts': lines(30, 'A'),
       'inv-b.ts': lines(30, 'B'),
@@ -827,6 +937,8 @@ describe('narrowToDelta on real-git captures', () => {
     });
     // Round 2 touches only inv-a, and does so near a run of identical lines —
     // the shape that makes Myers place the same edit differently.
+    // 第2ラウンドで変更するのは inv-a だけ。
+    // 同一行の連続付近を編集し、Myers が同じ編集を違う位置に置き得る形を作る。
     const head = commit('inv round 2', {
       'inv-a.ts': lines(30, 'A')
         .replace('A4\n', 'A4-EDIT\n')
@@ -841,10 +953,14 @@ describe('narrowToDelta on real-git captures', () => {
     )!.toString('utf8');
 
     // The untouched FILE is gone — that is the whole saving.
+    // 変更していないファイルが除かれる。
+    // ここが絞り込みによる節約分である。
     expect(narrowed).not.toContain('inv-b.ts');
     // The touched file arrives entire: every line of its full section, not a
     // selection of it. Checked by containment of the section, not by naming
     // hunks, so no future alignment change can quietly narrow it further.
+    // 変更したファイルは完全な節の全行がそのまま届く。
+    // ハンク名を挙げず、節全体が含まれることを確かめるので、今後整列方法が変わって暗黙に範囲が狭まるのを検出できる。
     const sectionOf = (text: string, path: string) => {
       const all = text.split('\n');
       const start = all.findIndex((l) => l.startsWith(`diff --git a/${path}`));
@@ -871,6 +987,11 @@ describe('narrowToDelta on real-git captures', () => {
     // keyed on either conjunct alone misses it too. The section must still
     // be carried — a dropped change here is certified unreviewed by the
     // ledger.
+    // R9-1 のケースA。
+    // 第1ラウンドで同一行の列の手前の行を列と同じ内容にして列を1行延ばし、第2で列の1行を削除する。
+    // base..head は先行行を削除する唯一の1操作の編集としてファイルの先頭に表示し、anchor..head は列内の1行の削除を末尾に表示する。
+    // 両方が示す同じ変更でも head 側の範囲が重ならず、変更テキストも -B と -R で異なる。
+    // 範囲での照合も片方の条件だけの検査も見逃すが、この節を落とすと台帳が未確認の変更を確認済みにするので保持する。
     const runOf = (n: number) =>
       Array.from({ length: n }, () => 'R').join('\n') + '\n';
     const base = commit('disjoint-text base', {
@@ -892,6 +1013,7 @@ describe('narrowToDelta on real-git captures', () => {
     const deltaBytes = captureBytes(anchor, 'HEAD');
     // The scenario's premise: the SAME deletion displayed by BOTH
     // captures, at disjoint head-side ranges under disjoint changed texts.
+    // 同じ削除が両差分に表示され、head 側の範囲も変更テキストも一致しないことが前提。
     expect(full).toContain('@@ -1,4 +1,3 @@');
     expect(full).toContain('-B');
     expect(deltaBytes.toString('utf8')).toContain('@@ -22,4 +22,3 @@');
@@ -903,12 +1025,15 @@ describe('narrowToDelta on real-git captures', () => {
     expect(narrowed).not.toBeNull();
     // The divergent section is carried whole — over-inclusion is the
     // chosen semantics — while the clean sibling still narrows.
+    // 位置がずれる節は広めに含める方針で全体を残し、変更のない別ファイルは引き続き絞り込みで外す。
     expect(narrowed).toContain('dt-run.ts');
     expect(narrowed).toContain('-B');
     expect(narrowed).toContain('+S10-EDIT');
     // The divergent change is what must survive, and it does — carried
     // inside the whole section rather than selected by a position match that
     // two independent Myers alignments cannot be trusted to agree on.
+    // 位置のずれた変更を確実に残す。
+    // 独立した Myers の整列が同じ位置を選ぶと仮定せず、節全体を含めることで保つ。
     expect(narrowed).toContain('+S2-EDIT');
     expect(everyLineIsDisplayed(narrowed!, full)).toBe(true);
   });
@@ -923,6 +1048,11 @@ describe('narrowToDelta on real-git captures', () => {
     // bystander and stands down; the range join then carries the bystander
     // alone and drops the front hunk that actually displays the deletion.
     // The divergent hunk must still be carried.
+    // R9-1 のケースB。
+    // 第1ラウンドで同一行の連続の前を編集して末尾付近にも1行挿入し、第2で連続中の1行を削除する。
+    // 完全な差分は削除を列の先頭のハンクにまとめるが、増分は末尾に置き、その範囲が基準点以前の無関係な挿入ハンクと重なる。
+    // 重なりを条件にするとその挿入だけが対応しているように見え、本当に削除を表示する前のハンクが落ちる。
+    // 位置のずれたハンクも残す必要がある。
     const run = Array.from({ length: 20 }, () => 'R').join('\n') + '\n';
     const front = 'F1\nF2\nF3\nF4\nF5\n';
     const tail =
@@ -947,6 +1077,7 @@ describe('narrowToDelta on real-git captures', () => {
     const deltaBytes = captureBytes(anchor, 'HEAD');
     // The scenario's premise: the deletion folded into the front hunk in
     // full, the delta's divergent hunk overlapping the bystander's range.
+    // 完全な差分では削除が前のハンクにまとまり、増分で位置のずれたハンクが無関係な変更の範囲と重なることが前提。
     expect(full).toContain('@@ -3,8 +3,7 @@');
     expect(full).toContain('@@ -25,6 +24,7 @@');
     expect(deltaBytes.toString('utf8')).toContain('@@ -23,7 +23,6 @@');
@@ -956,9 +1087,9 @@ describe('narrowToDelta on real-git captures', () => {
       narrowToDelta(captureBytes(base, 'HEAD'), deltaBytes)?.toString('utf8') ??
       null;
     expect(narrowed).not.toBeNull();
-    expect(narrowed).toContain('-R\n'); // the divergent hunk is carried
-    expect(narrowed).toContain('+B-LEAD-EDIT'); // whole section: over-inclusion
-    expect(narrowed).toContain('+INSERTED'); // the bystander stays
+    expect(narrowed).toContain('-R\n'); // the divergent hunk is carried（位置のずれたハンクも残る。）
+    expect(narrowed).toContain('+B-LEAD-EDIT'); // whole section: over-inclusion（広めに含めるため節全体が残る。）
+    expect(narrowed).toContain('+INSERTED'); // the bystander stays（無関係なハンクも残る。）
     expect(everyLineIsDisplayed(narrowed!, full)).toBe(true);
   });
 
@@ -973,6 +1104,13 @@ describe('narrowToDelta on real-git captures', () => {
     // stands down; the range join then carries the bystander alone and
     // drops the front hunk that actually displays the deletion. The
     // divergent hunk must still be carried.
+    // R9-1 のケースC。
+    // 第1ラウンドで連続の前を編集し、区切りの後の R 行も削除する。
+    // 第2で連続中の1行を削除する。
+    // 完全な差分は今回の削除を先頭のハンクにまとめ、増分では末尾に置く。
+    // その範囲が第1ラウンドの削除ハンクに重なり、両者の変更テキストは同じ -R だが変更後の接合位置は異なる。
+    // 文字列だけの照合は無関係な変更で成立し、範囲で結合すると今回の削除を本当に表示する前のハンクが落ちる。
+    // 位置のずれたハンクも保つ。
     const run = Array.from({ length: 20 }, () => 'R').join('\n') + '\n';
     const front = 'F1\nF2\nF3\nF4\nF5\n';
     const tail = 'T1\nT2\nT3\nT4\nT5\n';
@@ -998,6 +1136,8 @@ describe('narrowToDelta on real-git captures', () => {
     // in full, the round-1 deletion as a tail hunk that shares the
     // delta's changed text; the delta places the run deletion at the
     // back, overlapping the bystander's range.
+    // 完全な差分では連続内の削除が前のハンクにまとまり、第1ラウンドの削除は増分と変更テキストが同じ末尾のハンクにある。
+    // 増分は連続内の削除を末尾に置き、無関係な変更の範囲と重なることが前提。
     expect(full).toContain('@@ -3,8 +3,7 @@');
     expect(full).toContain('@@ -25,7 +24,6 @@');
     expect(full.match(/^-R$/gm)).toHaveLength(2);
@@ -1011,6 +1151,8 @@ describe('narrowToDelta on real-git captures', () => {
     // The front hunk — the only display of the round-2 deletion — is
     // carried, and the bystander stays: the guard fails closed, so the
     // whole section comes along. Over-inclusion is the chosen semantics.
+    // 第2ラウンドの削除を表示する唯一の前のハンクが残り、無関係なハンクも残る。
+    // 判定が不確かなら節全体を含めるという方針どおりである。
     expect(narrowed).toContain('@@ -3,8 +3,7 @@');
     expect(narrowed).toContain('@@ -25,7 +24,6 @@');
     expect(narrowed).toContain('+B-LEAD-EDIT');
@@ -1021,6 +1163,9 @@ describe('narrowToDelta on real-git captures', () => {
     // The control for the deletion shape: head deletes lines that stood at
     // the base, so the delta's deletion hunk and the full capture's are the
     // same hunk — the scope must carry it, not refuse it.
+    // 削除に関する対照例。
+    // head は base に存在した行を消すので、増分の削除ハンクは完全な差分のハンクと同じ。
+    // 範囲を拒否せず、そのハンクを含める必要がある。
     const base = commit('deletion base', {
       'd.ts': lines(30, 'D'),
       'e.ts': lines(10, 'E'),
@@ -1053,6 +1198,9 @@ describe('narrowToDelta on real-git captures', () => {
     // file deletions from the incremental scope while the PR diff displays
     // them — the mid-file deletion control above cannot see it, its range
     // shape is different.
+    // ファイル全体の削除では、parseDiff が +0,0 のハンクを点の範囲 [0, 0] にすることと、overlaps が両端を含むことの両方に依存する。
+    // どちらかに1行のずれがあっても、PR に表示されるファイル削除を増分の対象から黙って落とし得る。
+    // 上のファイル中ほどの削除は範囲の形が違うので検出できない。
     const base = commit('rm base', {
       'f.ts': lines(10, 'F'),
       'g.ts': lines(10, 'G'),
@@ -1090,6 +1238,8 @@ describe('narrowToDelta on real-git captures', () => {
     // membership-only and stays green when the marker drops or relocates (a
     // trim, or a range off-by-one at the hunk's last line); pin its presence
     // and position directly.
+    // 両ラウンドとも末尾に改行のないファイルの最終行を編集するので、完全なハンクにも絞った結果にも Git の末尾改行なしのマーカーが付く。
+    // everyLineIsDisplayed は行が含まれるかだけを調べ、trim や最終行の範囲ずれでマーカーが消えたり移動したりしても通るため、存在と位置を直接検査する。
     const base = commit('no-newline base', {
       'nl.ts': 'N1\nN2',
       'nl-keep.ts': lines(8, 'K'),
@@ -1114,6 +1264,7 @@ describe('narrowToDelta on real-git captures', () => {
     expect(narrowed).not.toContain('nl-keep.ts');
     expect(narrowed).toContain('+N2-EDIT2');
     // Presence AND position: the marker follows the hunk's last line.
+    // マーカーが存在し、ハンクの最終行の直後にあることを確かめる。
     expect(narrowed).toContain('+N2-EDIT2\n\\ No newline at end of file');
     expect(everyLineIsDisplayed(narrowed!, full)).toBe(true);
   });
@@ -1125,6 +1276,10 @@ describe('narrowToDelta on real-git captures', () => {
     // capture renders the same change as a binary section. A battery that
     // never commits binary content cannot see a regression that skips
     // binary sections or mis-keys them.
+    // 第1ラウンドでテキストファイルを編集し、第2で NUL を含む blob を置き換える。
+    // 増分のバイナリ節に行範囲はなく、空の範囲一覧はハンクのない節として全体を出す意味になる。
+    // 完全な差分でも同じ変更がバイナリ節として現れる。
+    // 実際のバイナリ内容をコミットしないテストでは、バイナリ節の取りこぼしやキーの誤りは検出できない。
     writeFileSync(
       join(repo, 'bin.dat'),
       Buffer.from([0x47, 0x49, 0x00, 0x01, 0xff, 0x00]),
@@ -1144,6 +1299,7 @@ describe('narrowToDelta on real-git captures', () => {
     const deltaBytes = captureBytes(anchor, 'HEAD');
     // The scenario's premise: both captures render the blob change as a
     // binary section with no hunks.
+    // 両方の差分で blob の変更がハンクのないバイナリ節として表示されることが前提。
     expect(full).toContain('Binary files a/bin.dat and b/bin.dat differ');
     expect(deltaBytes.toString('utf8')).toContain(
       'Binary files a/bin.dat and b/bin.dat differ',
@@ -1162,6 +1318,8 @@ describe('narrowToDelta on real-git captures', () => {
     // spreading it into a single `push` — crashing the whole fetch-pr round
     // instead of degrading. A regenerated lockfile on a large long-lived PR
     // is exactly such a hunk.
+    // 以前は選んだハンクが約12万5千行を超えると、一度の push に展開して RangeError になり、代替処理に戻れず fetch-pr ラウンド全体が止まった。
+    // 長く続く大型PRで再生成したロックファイルはこの大きさになり得る。
     const N = 150_000;
     const base = commit('huge base', { 'keep.ts': 'keep\n' });
     const anchor = commit('huge round 1', {
@@ -1209,6 +1367,7 @@ describe('narrowToDelta on real-git captures', () => {
     expect(narrowed).not.toBeNull();
 
     // It is still a well-formed diff: git itself accepts it.
+    // 結果も正しい差分形式で、Git 自身が受理する。
     writeFileSync(join(repo, 'narrowed.patch'), narrowed);
     expect(() =>
       git('apply', '--check', '--reverse', 'narrowed.patch'),
@@ -1217,6 +1376,8 @@ describe('narrowToDelta on real-git captures', () => {
     // EVERY matching hunk survives, not just the first: p2.ts carries two
     // post-anchor edit regions, and a first-match-only emission would drop
     // the second from the scope while every check above stayed green.
+    // 最初だけでなく一致するハンクがすべて残る。
+    // p2.ts には基準点以降の編集が2か所あり、最初の一致だけ出すと2か所目が範囲から落ちるが、ここまでの検査はすべて通ってしまう。
     expect(narrowed).toContain('+R10-EDIT');
     expect(narrowed).toContain('+R40-EDIT');
   });
@@ -1228,6 +1389,9 @@ describe('the two halves narrowToDelta composes', () => {
   // guards have already passed, and asks for a LARGER set of paths. Exercised
   // through the wrapper alone, a change that broke the emit for any set other
   // than `selection.touched` would leave every scenario above green.
+  // narrowToDelta は薄いラッパーとなり、もう一つの利用側は構成要素を直接使う。
+  // 範囲拡張は検査を通った選択を受け、二つの処理の間でパス集合を広げる。
+  // ラッパーだけを通したテストでは、selection.touched 以外の集合で出力が壊れても、上の全シナリオが通る。
   let base: string;
   let anchor: string;
   let head: string;
@@ -1253,6 +1417,8 @@ describe('the two halves narrowToDelta composes', () => {
     // `b.ts` changed in the PR but not since the anchor: it is a section of
     // the full capture and NOT touched, which is exactly the state the
     // widening needs to see to consider it at all.
+    // b.ts は PR 中には変わったが基準点以降は変わっていない。
+    // 完全な差分に節があり今回の変更対象にはないことが、範囲拡張で候補にする条件である。
     expect([...selection!.touched]).toEqual(['a.ts']);
     expect(selection!.sections.map((f) => f.path).sort()).toEqual([
       'a.ts',
@@ -1269,6 +1435,7 @@ describe('the two halves narrowToDelta composes', () => {
     const full = capture(base, head);
 
     // The set the wrapper passes reproduces the wrapper's own answer…
+    // ラッパーが渡すのと同じ集合なら、ラッパー自身と同じ結果になる。
     expect(
       assembleSections(selection, selection.touched)?.toString('utf8'),
     ).toBe(
@@ -1280,6 +1447,8 @@ describe('the two halves narrowToDelta composes', () => {
     // …a WIDER set adds the other section whole, still out of the full
     // capture — the emit the widening depends on and the wrapper never asks
     // for.
+    // 集合を広げると、もう一つの節が完全な差分から丸ごと加わる。
+    // これは拡張側が使い、ラッパー自身は要求しない出力である。
     const widened = assembleSections(
       selection,
       new Set(['a.ts', 'b.ts']),
@@ -1290,6 +1459,7 @@ describe('the two halves narrowToDelta composes', () => {
     expect(everyLineIsDisplayed(widened, full)).toBe(true);
     // …and a set naming nothing the capture carries is the same "nothing to
     // publish" the wrapper reports as null.
+    // 完全な差分にあるものを一つも指定しない集合は「公開するものなし」で、ラッパーと同じく null になる。
     expect(assembleSections(selection, new Set(['nope.ts']))).toBeNull();
   });
 });

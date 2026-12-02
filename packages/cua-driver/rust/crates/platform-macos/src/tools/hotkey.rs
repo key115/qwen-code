@@ -92,6 +92,8 @@ fn def() -> &'static ToolDef {
 }
 
 /// Modifier key names — split the keys array into modifiers + base key.
+///
+/// 修飾キーの名前。keys 配列を修飾キーと基本キーに分ける。
 fn is_modifier(k: &str) -> bool {
     matches!(
         k.to_lowercase().as_str(),
@@ -251,6 +253,10 @@ impl Tool for HotkeyTool {
         // the window — passing window_id only targets the combo. foreground is the
         // explicit NSMenu-activation rung for menu shortcuts that ignore a
         // background combo (matches click/type_text).
+        // ウィンドウを前面に出すかどうかは delivery_mode で決まる。既定の background では
+        // ウィンドウを前面に出さず、window_id はキーの組み合わせを送る先だけを指定する。
+        // foreground は、バックグラウンドでは反応しないメニューショートカット用に NSMenu を
+        // アクティブにする明示的な経路で、click や type_text と同様である。
         let delivery_mode = super::DeliveryMode::parse(args.opt_str("delivery_mode").as_deref());
         let fg = delivery_mode.is_foreground();
         let px = args.get("x").and_then(|value| value.as_f64());
@@ -290,6 +296,12 @@ impl Tool for HotkeyTool {
         // destination) BEFORE anything is sent — including the px focus
         // click. delivery_mode:"foreground" stays the caller's explicit last
         // resort and is not gated here.
+        // バックグラウンド入力で配送先ウィンドウを確認する（macOS バックグラウンド入力 v1）。
+        // ウィンドウ宛てに指定したキーの組み合わせも実際にはプロセス単位で送信される。
+        // 座標指定のフォーカス用クリックを含め何かを送る前に、対象が現在の AXWindows に
+        // 属し、最小化も非表示もされておらず、同じ PID に競合するキー入力先がないことを
+        // 確認して、指定のウィンドウに届くことを確かめる。delivery_mode が「foreground」の
+        // 場合は呼び出し元が明示的に選ぶ最後の手段であり、この判定の対象外となる。
         let _mutation_lease = if !fg {
             if let Some(wid) = window_id {
                 match super::gate_background_window_action(
@@ -326,6 +338,7 @@ impl Tool for HotkeyTool {
                     .is_some_and(crate::browser::BrowserJs::supports)
                     && !crate::browser::electron_js::ElectronJs::is_electron(pid);
                 // Modal panels handle their own shortcuts while the app menu is disabled.
+                // アプリのメニューが無効な間、モーダルパネルはショートカットを自分で処理する。
                 if native && !crate::ax::dialogs::dialog_window_ids(pid).contains(&wid) {
                     let result = tokio::task::spawn_blocking(move || {
                         super::menu_equivalent::find(pid, &combo)
@@ -355,6 +368,13 @@ impl Tool for HotkeyTool {
         // ladder for web areas. The request remains snapshot-bound AX
         // targeting; only the focus transport falls back through a hit-test
         // and, on the explicit foreground rung, a real click when required.
+        // Web コンテンツの AX ノードは、レンダラーの実際のファーストレスポンダーが変わらなくても
+        // AXFocused の設定に成功することがある。そのため Chromium や WebKit のホットキーの
+        // 対象を、フォーカス属性への書き込みだけで判定できない。続く PID または HID 宛てのキーの
+        // 組み合わせが、レンダラーが記憶している別のコントロールに届く可能性がある。Web 領域では
+        // 指定の AX ノードの中心を求め、実績のあるピクセル座標指定のフォーカス処理を再利用する。
+        // 対象は引き続きスナップショットで指定した AX 要素で、フォーカスの移動方法だけがヒットテストに
+        // 切り替わる。明示的に選んだフォアグラウンド経路では、必要に応じて実際にクリックする。
         let web_ax_focus_xy =
             if let (Some(ptr), Some(wid), Some(index)) = (element_ptr, window_id, element_index) {
                 let is_web = tokio::task::spawn_blocking(move || {
@@ -386,6 +406,10 @@ impl Tool for HotkeyTool {
         // before sending the combo. Foreground delivery still needs to front
         // the target for the chord itself because the focus helper restores
         // the previous app before returning.
+        // ピクセル座標の指定時と前述の Web コンテンツ向け AX 代替処理では、
+        // キーの組み合わせを送る前にフィールドにフォーカスを移す。フォーカス用の
+        // 補助関数は戻る前に元のアプリを復元するので、フォアグラウンド経路では
+        // キーの組み合わせを送る時点で対象を再び前面に出す必要がある。
         let coordinate_focus = {
             let focus_xy = match ((px, py), web_ax_focus_xy) {
                 ((Some(cx), Some(cy)), _) => Some((cx, cy)),
@@ -422,6 +446,9 @@ impl Tool for HotkeyTool {
         // ── Focus-suppression wrap (Swift WindowChangeDetector + FocusGuard) ──
         // The foreground HID guard owns activation and restoration; suppression
         // must not restore the prior app while the chord is still in flight.
+        // フォーカス変化の抑制（Swift の WindowChangeDetector と FocusGuard）。
+        // フォアグラウンド HID ガードが対象のアクティブ化と元の状態の復元を担当する。
+        // キーの組み合わせを送信している途中で抑制処理が元のアプリに戻してはならない。
         let prior_front = apps::frontmost_pid();
         let foreground = fg && window_id.is_some();
         let snapshot = if foreground {
@@ -442,6 +469,10 @@ impl Tool for HotkeyTool {
                         // delivery as renderer inputs. Brief NSMenu activation can
                         // lose Cmd+A when another app was frontmost. Hold the exact
                         // window through dispatch and restore only after it drains.
+                        // ネイティブのテキスト編集ショートカットにも、レンダラーへの入力と
+                        // 同じガード付き HID 配送が必要となる。別のアプリが最前面にあった場合、
+                        // NSMenu を一時的にアクティブにするだけでは Cmd+A が届かないことがある。
+                        // 送信中は指定のウィンドウを維持し、イベントが処理されてから元に戻す。
                         (true, _, Some(wid), _) => {
                             crate::input::skylight::with_foreground_hid_activation(
                                 pid as libc::pid_t,
@@ -455,6 +486,8 @@ impl Tool for HotkeyTool {
                                     if screen_sharing_target {
                                         // The remote input forwarder needs bare physical
                                         // transitions; ordinary apps also need base flags.
+                                        // リモート入力の転送先には物理キーの押下と解放そのもの
+                                        // が必要で、通常のアプリには基本フラグも必要となる。
                                         crate::input::keyboard::press_key_bare_global(&key, &m)
                                     } else {
                                         crate::input::keyboard::press_key_global(&key, &m)
@@ -465,6 +498,8 @@ impl Tool for HotkeyTool {
                         }
                         // background (default): auth-envelope post to the pid, no
                         // raise — even when window_id was supplied for targeting.
+                        // 既定の background では認証用エンベロープを使って PID 宛てに送る。
+                        // 対象指定用の window_id があってもウィンドウを前面に出さない。
                         (false, _, _, _) => {
                             if !coordinate_focus {
                                 if let Some(ptr) = element_ptr {
@@ -510,6 +545,9 @@ impl Tool for HotkeyTool {
                 // A combo is never read-back-verifiable. On the background rung,
                 // point the agent at the foreground escalation for menu shortcuts
                 // an app drops in the background — same contract as type_text.
+                // キーの組み合わせは、結果を読み戻して確認できない。バックグラウンドで
+                // アプリがメニューショートカットを受け付けない場合は、フォアグラウンド経路を
+                // 明示的に選べることをエージェントに伝える。type_text と同じ取り決めである。
                 let mut structured = serde_json::json!({
                     "path": if fg { "key_events_fg" } else { "key_events" },
                     "verified": false,

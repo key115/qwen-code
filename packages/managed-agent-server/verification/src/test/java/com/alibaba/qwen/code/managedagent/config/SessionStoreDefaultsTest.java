@@ -41,6 +41,7 @@ class SessionStoreDefaultsTest {
             assertThat(store(started).isEnabled()).isFalse();
         });
         // The conditional beans read the Environment, not the bound value.
+        // 条件付き Bean が読むのはバインド後の値でなく Environment である。
         shippedDefault.withPropertyValues("qwen.managed-agent.harness.enabled=true")
                 .run(started -> {
                     assertThat(started).hasNotFailed().hasBean("storeRoutes");
@@ -61,11 +62,13 @@ class SessionStoreDefaultsTest {
         assertBaseUrl("http://127.0.0.1:8080", "server.address=::");
         assertBaseUrl("http://[::1]:8080", "server.address=::1");
         // The store routes move to the dedicated listener when it exists.
+        // 専用リスナーがあれば、ストアのルートはそちらへ移る。
         assertBaseUrl("http://127.0.0.1:4190", "server.port=9090",
                 "qwen.managed-agent.internal-server.port=4190");
         assertBaseUrl("http://[::1]:4190", "qwen.managed-agent.internal-server.port=4190",
                 "qwen.managed-agent.internal-server.address=::1");
         // The internal listener stays plaintext behind a TLS public one.
+        // 公開側リスナーが TLS の場合も、背後の内部リスナーは平文のままである。
         assertBaseUrl("http://127.0.0.1:4190", "server.ssl.bundle=web",
                 "qwen.managed-agent.internal-server.port=4190");
         assertBaseUrl("http://127.0.0.1:8080", "server.ssl.key-store=classpath:server.p12",
@@ -78,6 +81,8 @@ class SessionStoreDefaultsTest {
         assertBaseUrl("", "server.port=0");
         // A TLS public listener refuses plaintext; its URL must name a host
         // the certificate covers.
+        // TLS の公開リスナーは平文の接続を拒否する。URL に指定するホストは証明書の対象でなければなら
+        // ない。
         assertBaseUrl("", "server.ssl.key-store=classpath:server.p12");
         assertBaseUrl("", "server.ssl.bundle=web");
         assertBaseUrl("", "qwen.managed-agent.internal-server.port=4190",

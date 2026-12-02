@@ -234,6 +234,9 @@ impl WindowsObservationRevisions {
         // UIA provider calls can block. Serialize only this lineage while
         // comparing native elements so target/session cleanup and unrelated
         // observations never wait on a provider-owned COM call.
+        // UIA プロバイダーの呼び出しはブロックすることがある。ネイティブ要素の
+        // 比較はこの系統だけで直列化し、対象やセッションの後片付け、
+        // 無関係な観測がプロバイダー側の COM 呼び出しを待たないようにする。
         let mut lineage = lineage_state.lock().unwrap();
 
         let previous = lineage

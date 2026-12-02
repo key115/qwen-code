@@ -1,6 +1,6 @@
 package com.alibaba.qwen.code.daemon;
 
-/** Paging request for persisted Hosted Harness transcript records. */
+/** Paging request for persisted Hosted Harness transcript records. （永続化した Hosted Harness の会話記録をページ単位で取得する要求。） */
 public final class GetHarnessTranscript {
     private final HarnessSessionRef session;
     private final Integer limit;

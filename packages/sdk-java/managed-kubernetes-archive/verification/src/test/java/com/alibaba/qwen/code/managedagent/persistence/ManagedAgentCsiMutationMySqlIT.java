@@ -139,6 +139,8 @@ class ManagedAgentCsiMutationMySqlIT {
                         assertThat(System.nanoTime()).isLessThan(deadline);
                         // InnoDB information-schema lock views need over 100 ms between cache
                         // reads.
+                        // InnoDB の information_schema にあるロック情報のビューでは、
+                        // キャッシュを読み直すまでに 100 ms を超える間隔が必要である。
                         Thread.sleep(150);
                     }
                     continueInsert.countDown();
@@ -309,6 +311,8 @@ class ManagedAgentCsiMutationMySqlIT {
             try (var pool = Executors.newSingleThreadExecutor()) {
                 // The writer's snapshot predates the original Session, so only
                 // a locking read of its root can see the pin.
+                // 書き込み側のスナップショットは元のセッションより古いため、
+                // 固定情報が見えるのはルートをロック付きで読み取ったときだけである。
                 var writer = pool.submit(() -> transaction.execute(status -> {
                     assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_session", Integer.class)).isZero();
                     warmed.countDown();
@@ -352,6 +356,12 @@ class ManagedAgentCsiMutationMySqlIT {
      * acquisitions are bounded and named like every other per-turn lane: a
      * held guard answers tenant_guard_contended within the hot-path bound
      * instead of out-waiting the caller on InnoDB's lock wait (#13800).
+     *
+     * CSI に固定したセッションで、テナントガードをまだ持っていない経路（更新、
+     * コミット、復旧状態の取得）は、ルートの後でテナントガードを取る。この取得も
+     * 他のターン単位の経路と同じく、待機時間に上限を設け、競合に名前を付けて返す。
+     * ガードが保持中なら、InnoDB のロック待ちで呼び出し元より長く待ち続けず、
+     * 通常の処理経路の制限時間内に tenant_guard_contended を返す（#13800）。
      */
     @ParameterizedTest
     @ValueSource(strings = {"runtime_placement", "output_publication"})
@@ -403,6 +413,9 @@ class ManagedAgentCsiMutationMySqlIT {
                         // the server's own lock wait cannot answer first
                         // and pass for it, whatever the server's default
                         // (#13800 R2-11).
+                        // サーバーのロック待ちを、以下で待つ 20 秒よりも長く設定する。
+                        // サーバーの既定値が何であっても、5 秒の上限が働かなければサーバー側が
+                        // 先に応答して上限が機能したように見えることはない（#13800 R2-11）。
                         jdbc.execute("SET SESSION innodb_lock_wait_timeout = 30");
                         return journal.blockRecovery("tenant",
                                 session, "csi-original-writer-token-for-test",
@@ -421,6 +434,9 @@ class ManagedAgentCsiMutationMySqlIT {
                 // raised bound fails here too, and the floor shows the
                 // refusal came from a wait on the held row that actually
                 // ran to the bound rather than from an earlier failure.
+                // 上限付きの待機 1 回分（5 秒）に余裕を持たせる。値を固定しているため、上限を
+                // 延ばしてもこのテストは失敗する。下限も検証することで、先行する別のエラーでは
+                // なく、保持中の行を実際に上限まで待った結果として拒否されたことを確認する。
                 long elapsedMillis = (System.nanoTime() - before) / 1_000_000;
                 assertThat(elapsedMillis).isGreaterThanOrEqualTo(4_000).isLessThan(15_000);
             } finally {

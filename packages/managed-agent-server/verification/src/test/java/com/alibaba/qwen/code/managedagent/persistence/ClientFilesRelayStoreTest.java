@@ -212,6 +212,7 @@ class ClientFilesRelayStoreTest {
         tx(() -> store.enqueue(tenant, session, 1L, "req-1", "{}", 1_500L, 1_000L));
         // Still state=queued (the sweep has not run), but past its deadline: it
         // must not occupy a queue slot.
+        // 走査前で state=queued のままだが期限を過ぎているため、キューの枠を消費してはならない。
         assertThat(tx(() -> store.queuedCount(tenant, session, 1L, 2_000L))).isZero();
         assertThat(tx(() -> store.queuedCount(tenant, session, 1L, 1_000L))).isEqualTo(1);
     }
@@ -227,6 +228,7 @@ class ClientFilesRelayStoreTest {
         assertThat(tx(() -> store.find(tenant, session)).state()).isEqualTo(ClientFilesModels.STATE_CLOSED);
         assertThat(tx(() -> store.find(tenant, "session-2")).state()).isEqualTo(ClientFilesModels.STATE_ACTIVE);
         // Idempotent: a closed binding is not returned again.
+        // 冪等性を確認する。閉じたバインディングを再び返さない。
         assertThat(tx(() -> store.closeExpiredBindings(10_000L, 10))).isEmpty();
     }
 
@@ -242,6 +244,7 @@ class ClientFilesRelayStoreTest {
         tx(() -> store.enqueue(tenant, session, 1L, "queued", "{}", 9_000L, 1_000L));
         // Cutoff 5_000: the rows settled at 1_000 go; the row settled at 8_000
         // and the still-queued row stay.
+        // 境界を 5_000 とする。1_000 で確定した行は削除し、8_000 で確定した行とキューにある行は残す。
         assertThat(tx(() -> store.deleteSettledBefore(5_000L, 10))).isEqualTo(2);
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_client_files_request", Integer.class))
                 .isEqualTo(2);
@@ -259,6 +262,8 @@ class ClientFilesRelayStoreTest {
         // A re-registered Harness restarts its JSON-RPC ids: "0" must land in a
         // new row, not attach to the previous generation's row, and a read by
         // generation must return that generation's payload.
+        // 再登録した Harness は JSON-RPC の ID を先頭から使う。ID「0」は旧世代の行に結び付けず新しい行に
+        // 記録し、世代を指定した読み取りではその世代のペイロードを返す。
         tx(() -> store.enqueue(tenant, session, 2L, "0", "{\"gen\":2}", 19_000L, 2_000L));
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_client_files_request WHERE request_id='0'",
                 Integer.class)).isEqualTo(2);
@@ -284,6 +289,8 @@ class ClientFilesRelayStoreTest {
         // Past the deadline but before the sweep flips the row: a resumed
         // downlink must not receive the work, and a late answer must not settle
         // it (the Runtime has already been told it failed).
+        // 期限後、走査が行を書き換える前の状態。再開した下りストリームに作業を渡さず、遅れて届いた応答も
+        // 確定に使わない。Runtime にはすでに失敗を通知している。
         assertThat(tx(() -> store.queued(tenant, session, 1L, 10, 2_000L))).isEmpty();
         assertThat(tx(() -> store.answer(tenant, session, 1L, "conn", "req-1", "{}", 2_000L))).isFalse();
         assertThat(tx(() -> store.fail(tenant, session, 1L, "conn", "req-1", ClientFilesModels.ERROR_OFFLINE, 2_000L))).isFalse();
@@ -299,11 +306,14 @@ class ClientFilesRelayStoreTest {
                 "b".repeat(64), 19_000L, 2_000L, "conn-b"));
         assertThat(failed.generation()).isEqualTo(2L);
         // The failed attempt left a request row in its own generation.
+        // 失敗した試行が、その試行自身の世代に要求行を残した。
         tx(() -> store.enqueue(tenant, session, 2L, "0", "{}", 19_000L, 2_000L));
         // Compensation rewinds to the generation the previous client's downlink
         // was opened with (so it keeps draining) and drops the failed attempt's
         // request rows (so the next registration re-allocating that generation
         // does not attach to them).
+        // 補償処理は、旧クライアントの下りストリームが開いた世代へ戻して配送を続けられるようにし、
+        // 失敗した試行の要求行を削除する。次の登録でその世代を再割り当てしても古い要求行には接続しない。
         assertThat(tx(() -> store.restore(tenant, session, 2L, first, 3_000L))).isTrue();
         Binding restored = tx(() -> store.find(tenant, session));
         assertThat(restored.generation()).isEqualTo(first.generation());
@@ -314,6 +324,8 @@ class ClientFilesRelayStoreTest {
                 + " WHERE binding_generation=2", Integer.class)).isZero();
         // A late compensation for the same failed attempt is a no-op: the
         // binding no longer sits at that generation.
+        // 同じ試行に対する補償が遅れて再度届いても、バインディングは既にその世代を離れているため何も
+        // しない。
         assertThat(tx(() -> store.restore(tenant, session, 2L, first, 4_000L))).isFalse();
         assertThat(tx(() -> store.find(tenant, session)).generation()).isEqualTo(first.generation());
     }
@@ -326,11 +338,14 @@ class ClientFilesRelayStoreTest {
                 "b".repeat(64), 19_000L, 2_000L, "conn-b"));
         // An unregister committed after the failed attempt: compensation must
         // not reopen the revoked binding.
+        // 失敗した試行の後に登録解除がコミットされた。補償処理は取り消されたバインディングを再び開いては
+        // ならない。
         tx(() -> store.close(tenant, session, 2L, 3_000L));
         assertThat(tx(() -> store.restore(tenant, session, 2L, first, 4_000L))).isFalse();
         assertThat(tx(() -> store.find(tenant, session)).active()).isFalse();
         // A newer registration committed after the failed attempt: compensation
         // must not clobber its credential.
+        // 失敗した試行の後に新しい登録がコミットされた。補償処理がその認証情報を上書きしてはならない。
         tx(() -> store.register(tenant, session, actor, "local-files",
                 "c".repeat(64), 29_000L, 5_000L, "conn-c"));
         assertThat(tx(() -> store.restore(tenant, session, 2L, first, 6_000L))).isFalse();
@@ -350,6 +365,8 @@ class ClientFilesRelayStoreTest {
         // The compensation target for the third attempt is the binding it actually
         // replaced (generation 2), not the generation-1 snapshot an earlier read
         // outside the lock would have returned.
+        // 3回目の試行で補償の対象になるのは、実際に置き換えた世代2のバインディングである。
+        // それより前にロックの外で読めた世代1のスナップショットではない。
         assertThat(third.previous().generation()).isEqualTo(second.binding().generation());
         assertThat(third.previous().tokenHash()).isEqualTo("b".repeat(64));
         assertThat(tx(() -> store.restore(tenant, session, third.binding().generation(),
@@ -368,6 +385,7 @@ class ClientFilesRelayStoreTest {
                 19_000L, 2_000L));
         // The refused attempt is compensated; the next registration re-allocates
         // its generation with a fresh connection identity.
+        // 拒否した試行を補償した後、次の登録は新しい接続識別子でその世代を再割り当てする。
         tx(() -> store.restore(tenant, session, failed.binding().generation(), failed.previous(),
                 3_000L));
         ClientFilesModels.RegisterOutcome fresh = tx(() -> store.registerCapturingPrevious(
@@ -377,6 +395,8 @@ class ClientFilesRelayStoreTest {
                 "{\"new\":true}", 29_000L, 4_000L));
         // The failed attempt's in-flight response must not settle the fresh
         // connection's request even though the generation and request id match.
+        // 失敗した試行から遅れて届く応答は、世代と要求 ID が一致しても新しい接続の要求を確定してはなら
+        // ない。
         assertThat(tx(() -> store.answer(tenant, session, fresh.binding().generation(), "conn-b",
                 "0", "{\"old\":true}", 5_000L))).isFalse();
         assertThat(tx(() -> store.fail(tenant, session, fresh.binding().generation(), "conn-b",

@@ -1,16 +1,23 @@
 //! MCP JSON-RPC 2.0 protocol types.
+//!
+//! MCP の JSON-RPC 2.0 プロトコル型。
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 // ── Request ──────────────────────────────────────────────────────────────────
+// ── 要求 ──
 
 /// An incoming JSON-RPC 2.0 request or notification.
+///
+/// 受信した JSON-RPC 2.0 の要求または通知。
 #[derive(Debug, Deserialize)]
 pub struct Request {
     #[allow(dead_code)]
     pub jsonrpc: String,
     /// Absent on notifications.
+    ///
+    /// 通知では指定しない。
     pub id: Option<Value>,
     pub method: String,
     pub params: Option<Value>,
@@ -52,6 +59,11 @@ impl Request {
     /// transport observer may use. The complete initialize payload is never
     /// retained or forwarded: arbitrary `_meta`, capability payloads, and
     /// client-defined extension values are deliberately ignored.
+    ///
+    /// 通信の観測側に渡してよい、宣言済みの MCP 初期化
+    /// メタデータだけを抽出する。初期化ペイロード全体は
+    /// 保持も転送もせず、任意の `_meta`、機能のペイロード、
+    /// クライアント独自の拡張値は意図的に無視する。
     pub fn initialize_metadata(&self) -> Option<InitializeMetadata> {
         if self.method != "initialize" {
             return None;
@@ -120,6 +132,11 @@ impl Request {
 ///
 /// Values remain self-reported. A product telemetry layer must normalize them
 /// through its own allowlists before emission.
+///
+/// 一つの MCP 初期化要求から取得した、宣言済みで範囲の限定されたメタデータ。
+///
+/// 値は自己申告にすぎない。製品のテレメトリ層は、
+/// 送信前に独自の許可リストを使って正規化する必要がある。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct InitializeMetadata {
     pub protocol_version: Option<String>,
@@ -130,6 +147,8 @@ pub struct InitializeMetadata {
 }
 
 /// Presence-only capability flags. Capability values themselves are ignored.
+///
+/// 機能の有無だけを示すフラグ。機能の値自体は無視する。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ClientCapabilityFlags {
     pub tools: bool,
@@ -142,6 +161,9 @@ pub struct ClientCapabilityFlags {
 
 /// Values explicitly reported under
 /// `initialize.params._meta["ai.cua/agent-context"]`.
+///
+/// `initialize.params._meta["ai.cua/agent-context"]` に
+/// 明示的に報告された値。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReportedAgentContext {
     pub provider: Option<String>,
@@ -193,6 +215,7 @@ pub struct ToolCall {
 }
 
 // ── Response ─────────────────────────────────────────────────────────────────
+// ── 応答 ──
 
 #[derive(Debug, Serialize)]
 pub struct Response {
@@ -266,8 +289,11 @@ impl Response {
 }
 
 // ── Tool result content ───────────────────────────────────────────────────────
+// ── ツール結果の内容 ──
 
 /// A single item in the `content` array of a `tools/call` result.
+///
+/// `tools/call` の結果の `content` 配列に含まれる 1 項目。
 #[derive(Debug, Serialize, Clone)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum Content {
@@ -278,6 +304,7 @@ pub enum Content {
     },
     Image {
         data: String, // base64-encoded PNG
+        // Base64 でエンコードした PNG。
         #[serde(rename = "mimeType")]
         mime_type: String,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -311,6 +338,8 @@ impl Content {
 }
 
 /// The value placed in `result` for a `tools/call` response.
+///
+/// `tools/call` の応答の `result` に格納する値。
 #[derive(Debug, Serialize, Default)]
 pub struct ToolResult {
     pub content: Vec<Content>,
@@ -321,6 +350,10 @@ pub struct ToolResult {
     /// Rich actuator facts retained inside the daemon. This is deliberately
     /// skipped by serde so the nonbreaking truth-layer migration cannot alter
     /// the MCP result envelope or its legacy structured payload.
+    ///
+    /// デーモン内部で保持する、実行機構から得た詳しい事実。
+    /// 実行記録の互換性を保った移行が MCP の結果エンベロープや従来の
+    /// 構造化ペイロードを変えないよう、serde の処理対象から除外する。
     #[serde(skip)]
     pub action_record: Option<crate::action_record::ActionExecutionRecord>,
 }
@@ -368,6 +401,7 @@ impl ToolResult {
 }
 
 // ── Initialize result ─────────────────────────────────────────────────────────
+// ── 初期化結果 ──
 
 pub fn initialize_result() -> Value {
     serde_json::json!({
@@ -389,6 +423,18 @@ pub fn initialize_result() -> Value {
 /// agent only sees the path that applies, not all three. Same pattern
 /// Goose uses in its `ComputerController` extension and Open
 /// Interpreter uses for its system message.
+///
+/// 接続する各クライアントに送る MCP の `instructions`
+/// （`InitializeResult.instructions`）。仕様ではシステムプロンプトに
+/// 追加してもよいヒントとされており、毎ターンその分のコストが
+/// かかる。コミュニティが目安とする約 200 語の上限内に収め、
+/// 詳しい手順は `Skills/cua-driver/SKILL.md` に置く。
+///
+/// ホストごとのテンプレートに、アクセシビリティツリーの
+/// プロバイダー名（macOS は AX、Windows は UIA、Linux は AT-SPI）を
+/// 埋め込む。接続したエージェントには自分に該当する経路だけ
+/// が見える。Goose の `ComputerController` 拡張と Open
+/// Interpreter のシステムメッセージも同じ方式を使う。
 fn agent_instructions() -> String {
     if std::env::var("CUA_DRIVER_EXTRA_TOOLS").as_deref() == Ok("1") {
         legacy_agent_instructions()
@@ -526,6 +572,11 @@ mod image_mime_type_tests {
     /// (not `mime_type`, not `format`) so MCP consumers don't have to sniff
     /// magic bytes off the base64 PNG/JPEG to know what they're holding.
     /// This locks in the JSON shape — any rename or drop breaks here first.
+    ///
+    /// Surface 7 の契約。画像項目は `mime_type` や `format` では
+    /// なく `mimeType` を明示的にシリアライズするため、MCP の
+    /// 利用側が Base64 形式の PNG／JPEG の先頭バイトから種類を推測せずに済む。
+    /// ここで JSON の形を固定し、名前の変更やフィールドの削除を検出する。
     #[test]
     fn image_png_serializes_with_explicit_mime_type() {
         let c = Content::image_png("ZmFrZQ==".into());
@@ -552,6 +603,10 @@ mod image_mime_type_tests {
     /// Text parts must not grow a mimeType field — the field belongs to
     /// image parts only. Guards against an accidental serde_json renamer
     /// that emits a shared shape across the enum.
+    ///
+    /// テキスト項目に mimeType を追加してはならない。このフィールドは
+    /// 画像項目だけに属する。serde_json の名前変換により、
+    /// 列挙型の全項目が意図せず同じ形で出力される回帰を防ぐ。
     #[test]
     fn text_does_not_carry_mime_type() {
         let c = Content::text("hi");

@@ -1,6 +1,6 @@
 package com.alibaba.qwen.code.daemon;
 
-/** One Java attachment to a Hosted Harness session. */
+/** One Java attachment to a Hosted Harness session. （Java から Hosted Harness セッションへの接続 1 件。） */
 public final class HarnessSessionRef {
     private final String harnessSessionId;
     private final String harnessClientId;

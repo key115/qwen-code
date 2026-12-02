@@ -22,12 +22,15 @@ interface ModelRespondingSpinnerProps {
    * Optional string to display when not in Responding state.
    * If not provided and not Responding, renders null.
    */
+  // 応答中以外に表示する任意の文字列。
+  // 指定がなく応答中でもない場合は、何も描画しない。
   nonRespondingDisplay?: string;
   spinnerType?: SpinnerName;
   /**
    * If true, we prioritize showing the nonRespondingDisplay (hook icon)
    * even if the state is Responding.
    */
+  // 真の場合は、応答中であっても nonRespondingDisplay のフックアイコンを優先する。
   isHookActive?: boolean;
   forceSpinner?: boolean;
   color?: string;
@@ -45,6 +48,8 @@ export const ModelRespondingSpinner: React.FC<ModelRespondingSpinnerProps> = ({
 
   // If a hook is active, we want to show the hook icon (nonRespondingDisplay)
   // to be consistent, instead of the rainbow spinner which means "the model is talking".
+  // フックの動作中は一貫した表示にするため、nonRespondingDisplay のフックアイコンを使う。
+  // 虹色のスピナーは「モデルが応答中」を意味するため、ここでは表示しない。
   if (
     (streamingState === StreamingState.Responding || forceSpinner) &&
     !isHookActive

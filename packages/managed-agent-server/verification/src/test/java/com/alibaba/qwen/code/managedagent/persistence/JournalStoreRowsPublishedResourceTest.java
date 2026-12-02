@@ -28,6 +28,10 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * already do; admission only promotes them to REFERENCED once the
  * completed capture is VERIFIED, while the child-run journal references
  * the manifest mid-run.
+ *
+ * コミットの検査は、読み取り側とストレージ検証側と同じく、実行中のバックグラウンドキャプチャが
+ * 公開したツール結果リソースを受け付ける必要がある。子実行のジャーナルは実行途中でマニフェストを
+ * 参照するが、完了したキャプチャが VERIFIED になって初めて受付側がそれらを REFERENCED に進める。
  */
 class JournalStoreRowsPublishedResourceTest {
     private static final ObjectMapper JSON = new ObjectMapper();

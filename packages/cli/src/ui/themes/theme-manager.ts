@@ -228,6 +228,9 @@ class ThemeManager {
     }
 
     // Fallback to default if no active theme or if it's no longer valid.
+    //
+    // 日本語
+    // 有効なテーマが選ばれていない場合や、選んだテーマが無効になった場合は既定のテーマを使う。
     this.activeTheme = DEFAULT_THEME;
     return this.activeTheme;
   }
@@ -259,6 +262,9 @@ class ThemeManager {
 
   /**
    * Returns a list of available theme names.
+   *
+   * 日本語
+   * 利用できるテーマ名の一覧を返す。
    */
   getAvailableThemes(): ThemeDisplay[] {
     const builtInThemes = this.availableThemes.map((theme) => ({
@@ -295,7 +301,7 @@ class ThemeManager {
             case 'ansi':
               return 3;
             case 'custom':
-              return 4; // Custom themes at the end
+              return 4; // Custom themes at the end（カスタムテーマを末尾に並べる。）
             default:
               return 5;
           }
@@ -333,9 +339,15 @@ class ThemeManager {
   private loadThemeFromFile(themePath: string): Theme | undefined {
     try {
       // realpathSync resolves the path and throws if it doesn't exist.
+      //
+      // 日本語
+      // realpathSync はパスを解決し、実在しなければ例外を送出する。
       const canonicalPath = fs.realpathSync(path.resolve(themePath));
 
       // 1. Check cache using the canonical path.
+      //
+      // 日本語
+      // 1. 正規化したパスでキャッシュを調べる。
       if (this.customThemes.has(canonicalPath)) {
         return this.customThemes.get(canonicalPath);
       }
@@ -351,6 +363,9 @@ class ThemeManager {
       }
 
       // 3. Read, parse, and validate the theme file.
+      //
+      // 日本語
+      // 3. テーマファイルを読み込み、解析して内容を検証する。
       const themeContent = fs.readFileSync(canonicalPath, 'utf-8');
       const customThemeConfig = JSON.parse(themeContent) as CustomTheme;
 
@@ -367,6 +382,9 @@ class ThemeManager {
       }
 
       // 4. Create and cache the theme.
+      //
+      // 日本語
+      // 4. テーマを作成してキャッシュに保存する。
       const themeWithDefaults: CustomTheme = {
         ...DEFAULT_THEME.colors,
         ...customThemeConfig,
@@ -421,4 +439,7 @@ class ThemeManager {
 }
 
 // Export an instance of the ThemeManager
+//
+// 日本語
+// ThemeManager のインスタンスをエクスポートする。
 export const themeManager = new ThemeManager();

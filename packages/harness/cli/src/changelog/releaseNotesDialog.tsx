@@ -21,8 +21,10 @@ import { useChangelog } from './useChangelog.js';
 
 interface ReleaseNotesDialogProps {
   /** Parsed version entries (newest first) */
+  // 解析済みのバージョン別エントリー（新しい順）。
   entries: readonly VersionEntry[];
   /** Called when the user presses Esc to close the dialog */
+  // ユーザーが Esc でダイアログを閉じるときに呼ぶ。
   onClose?: () => void;
 }
 
@@ -33,6 +35,9 @@ const SEP = '·';
  * tabs. The last entry (e.g. "...") is always pinned; front entries fill the
  * remaining space.
  */
+// 全エントリーと端末幅から、タブとして表示するエントリーを決める。
+// 末尾のエントリー（例："..."）を固定し、残りの幅に先頭から
+// 収まるだけ並べる。
 function computeVisibleEntries(
   entries: readonly VersionEntry[],
   terminalWidth: number,
@@ -41,16 +46,20 @@ function computeVisibleEntries(
   if (entries.length <= 1) return entries;
 
   // Fixed: "Release Notes · " — title(13) + gap(1) + sep(1) + gap(1) = 16
+  // 固定部分の幅："Release Notes · " は見出し（13）+ 余白（1）+ 区切り（1）+ 余白（1）で 16。
   const fixedWidth = stringWidth(title) + 1 + stringWidth(SEP) + 1;
   const itemW = (label: string) => stringWidth(label) + 2;
 
   // Check if everything fits as-is
+  // すべてのエントリーがそのまま収まるか調べる。
   const totalW =
     entries.reduce((s, e) => s + itemW(e.version), 0) + (entries.length - 1);
   if (fixedWidth + totalW <= terminalWidth) return entries;
 
   // Always keep the last entry; fill front entries greedily.
   // Budget: fixedWidth + frontW + 1(gap) + itemW(last) <= terminalWidth
+  // 末尾のエントリーを必ず残し、残った幅に先頭から順に詰める。
+  // 幅の上限：fixedWidth + frontW + 1（間隔）+ itemW(last) <= terminalWidth
   const lastEntry = entries[entries.length - 1];
   const budget = terminalWidth - fixedWidth - 1 - itemW(lastEntry.version);
 
@@ -81,6 +90,12 @@ function computeVisibleEntries(
  * - Esc to close
  *
  */
+// CLI のバージョンごとにリリースノートを表示するタブ付きダイアログ。
+// 各タブが 1 つの CLI バージョンに対応する。タブの本文は
+// `MarkdownDisplay` で Markdown として描画する。
+// キー操作
+// - 左右の矢印、または Tab / Shift+Tab でバージョンのタブを切り替える。
+// - Esc で閉じる。
 export const ReleaseNotesDialog: React.FC<ReleaseNotesDialogProps> = ({
   entries,
   onClose,
@@ -91,18 +106,21 @@ export const ReleaseNotesDialog: React.FC<ReleaseNotesDialogProps> = ({
   const terminalWidth = stdout?.columns ?? 80;
 
   // Compute visible entries based on terminal width (last entry always pinned)
+  // 端末幅に合わせて表示するエントリーを決める。末尾のエントリーは常に表示する。
   const visibleEntries = useMemo(
     () => computeVisibleEntries(entries, terminalWidth, title),
     [entries, terminalWidth, title],
   );
 
   // Build tab items from visible entries
+  // 表示対象のエントリーからタブの項目を作る。
   const tabs: TabItem[] = useMemo(
     () => visibleEntries.map((e) => ({ key: e.version, label: e.version })),
     [visibleEntries],
   );
 
   // Default to first (newest) version
+  // 初期選択は先頭（最新）のバージョン。
   const [activeKey, setActiveKey] = useState<string>(tabs[0]?.key ?? '');
 
   useEffect(() => {
@@ -116,6 +134,7 @@ export const ReleaseNotesDialog: React.FC<ReleaseNotesDialogProps> = ({
   }, []);
 
   // Build tabPanels map — only for visible entries
+  // 表示するエントリーだけで tabPanels の対応表を作る。
   const tabPanels: Record<string, React.ReactNode> = useMemo(() => {
     const panels: Record<string, React.ReactNode> = {};
     for (const entry of visibleEntries) {
@@ -124,7 +143,7 @@ export const ReleaseNotesDialog: React.FC<ReleaseNotesDialogProps> = ({
           <MarkdownDisplay
             text={entry.content}
             isPending={false}
-            terminalWidth={terminalWidth - 2} // account for paddingLeft/Right in BaseTabDialog
+            terminalWidth={terminalWidth - 2} // account for paddingLeft/Right in BaseTabDialog （BaseTabDialog の左右の余白（paddingLeft/Right）を考慮する。）
           />
         </Box>
       );
@@ -133,6 +152,7 @@ export const ReleaseNotesDialog: React.FC<ReleaseNotesDialogProps> = ({
   }, [visibleEntries, terminalWidth]);
 
   // Empty state — no cached changelog yet
+  // 変更履歴がまだキャッシュされていない場合の表示。
   if (entries.length === 0) {
     return (
       <BaseTabDialog
@@ -172,6 +192,7 @@ export const ReleaseNotesDialog: React.FC<ReleaseNotesDialogProps> = ({
 };
 
 /** Store-connected dialog used by the slash command. */
+// スラッシュコマンドから使う、ストアと連動したダイアログ。
 export const ConnectedReleaseNotesDialog: React.FC<{
   onClose?: () => void;
   getUrl?: typeof getChangelogUrl;

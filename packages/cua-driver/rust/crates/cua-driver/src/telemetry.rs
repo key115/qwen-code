@@ -11,6 +11,19 @@
 //! properties. They never receive prompts, tool arguments/results, typed text,
 //! screenshots, accessibility trees, application/window names, URLs, paths,
 //! raw cursor identifiers/configuration values, or raw errors.
+//!
+//! Qwen Cua Driver の利用状況を、利用者が扱った内容を含めずに記録するテレメトリ。
+//!
+//! Qwen 配布版では通常のテレメトリは既定で無効。環境変数または永続設定で
+//! 明示的に同意すると、上流の、利用者が扱った内容を含まないイベント配信を
+//! 有効にする。無効にするとローカルのインストール ID を残したまま、すべての
+//! リクエストを止める。通常のアンインストールでも状態を保持し、識別情報の
+//! 明示的な削除には `telemetry reset-id` または `uninstall --purge` を使う。
+//!
+//! このモジュールのイベント構築処理は、決まったイベント名と値の範囲が限定された
+//! プロパティだけを受け付ける。プロンプト、ツールの引数や結果、入力テキスト、
+//! スクリーンショット、アクセシビリティツリー、アプリ名やウィンドウ名、
+//! URL、パス、カーソルの生の識別子や設定値、生のエラーは受け取らない。
 
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -449,6 +462,8 @@ pub fn inspect_event(event_name: &str) -> Result<Value, String> {
 }
 
 /// Transitional fixed start events for long-running processes only.
+///
+/// 長時間稼働するプロセスだけで使う、移行期間用の固定の開始イベント。
 pub fn capture_start(event_name: &'static str, transport: Transport) {
     if event_name != event::SERVE_START_LEGACY {
         return;
@@ -1381,6 +1396,10 @@ pub fn ensure_first_run_registration() {
 /// Run lifecycle delivery in a hidden worker before CLI parsing. The normal
 /// process only spawns this worker, so a blackholed telemetry endpoint cannot
 /// delay MCP initialization, daemon startup, or finite CLI commands.
+///
+/// CLI の引数解析前に、ライフサイクルイベントの配信を非公開ワーカーで実行する。通常の
+/// プロセスはこのワーカーを起動するだけなので、テレメトリの送信先から一切応答がなくても、
+/// MCP の初期化、デーモンの起動、実行後に終了する CLI コマンドのいずれも遅延しない。
 pub(crate) fn run_lifecycle_worker_if_requested() -> bool {
     if !parse_env_bool(ENV_LIFECYCLE_WORKER).unwrap_or(false) {
         return false;
@@ -1561,6 +1580,10 @@ pub(crate) fn capture_bounded(
 /// Record an explicit or freshness-bounded update check. A detached worker
 /// owns delivery because CLI checks are one-shot processes and must not wait
 /// on PostHog before returning to the user.
+///
+/// 明示的な更新確認、または前回の確認からの経過時間を条件とする更新確認を
+/// 記録する。CLI の確認は単発で実行されるため、PostHog の応答を待たずに
+/// 利用者に結果を返す必要がある。配信は切り離したワーカーが担当する。
 pub(crate) fn capture_update_checked(
     source: UpdateCheckSource,
     outcome: UpdateCheckOutcome,
@@ -1665,6 +1688,9 @@ fn spawn_update_event_worker(
 /// Run the hidden update-event delivery worker before CLI parsing. Every
 /// environment value is revalidated into a closed enum or strict SemVer before
 /// it can enter a payload.
+///
+/// CLI の引数解析前に更新イベント配信用の非公開ワーカーを実行する。環境変数の値はすべて、
+/// ペイロードに入れる前に、定義済みの列挙値または厳密な SemVer として再検証する。
 pub(crate) fn run_update_event_worker_if_requested() -> bool {
     if !parse_env_bool(ENV_UPDATE_EVENT_WORKER).unwrap_or(false) {
         return false;
@@ -1758,6 +1784,9 @@ pub(crate) fn run_update_event_worker_if_requested() -> bool {
 /// Record a finite CLI command only after its outcome is known. This is
 /// synchronous with a short timeout because one-shot processes may exit before
 /// a detached request is delivered.
+///
+/// 実行後に終了する CLI コマンドは、結果が確定してから記録する。単発プロセスは切り離した
+/// リクエストの配信前に終了することがあるので、短いタイムアウトを設けて同期的に処理する。
 pub(crate) fn capture_cli_completed(
     command: &'static str,
     tool_name: Option<&str>,
@@ -1846,6 +1875,10 @@ pub(crate) fn cli_wrapped_child_env() -> &'static str {
 /// Run the hidden delivery worker before CLI parsing. The foreground parent
 /// never waits on this process, so telemetry delivery cannot add network
 /// latency to one-shot commands.
+///
+/// CLI の引数解析前に配信用の非公開ワーカーを実行する。
+/// フォアグラウンドの親プロセスはワーカーを待たないので、単発コマンドに
+/// テレメトリ配信のネットワーク待ち時間が加わることはない。
 pub(crate) fn run_cli_completion_worker_if_requested() -> bool {
     if !parse_env_bool(ENV_CLI_COMPLETION_WORKER).unwrap_or(false) {
         return false;
@@ -1957,6 +1990,9 @@ fn fixed_tool_name(tool_name: &str) -> String {
         // capability entry. Returning the original value is therefore safe:
         // arbitrary argv can reach this branch only when it matches that
         // compile-time registry vocabulary exactly.
+        // コアのテストで、正式なツールはすべて機能の一覧に登録されていることを確認し
+        // ている。そのため元の値を返しても安全で、任意の argv の値がこの分岐に到達する
+        // のは、コンパイル時に決まるレジストリの語彙と完全に一致するときだけである。
         tool_name.to_owned()
     }
 }
@@ -2125,6 +2161,9 @@ fn finish_pending_send() {
 
 /// Give already-enqueued telemetry a bounded chance to finish when a
 /// long-running MCP process is about to force-exit.
+///
+/// 長時間稼働した MCP プロセスを強制終了する直前に、すでにキューに
+/// 入っているテレメトリの送信を、上限時間の範囲で完了させる。
 pub(crate) fn flush_pending(timeout: Duration) {
     if PENDING_SENDS.load(Ordering::SeqCst) == 0 {
         return;

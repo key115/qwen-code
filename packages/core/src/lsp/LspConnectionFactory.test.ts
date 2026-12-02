@@ -11,9 +11,9 @@ type StubServer = Awaited<
   ReturnType<typeof LspConnectionFactory.createStdioConnection>
 >;
 
-/** Writes are spaced out so the pipe cannot coalesce them into a single read. */
+/** Writes are spaced out so the pipe cannot coalesce them into a single read. （パイプが複数の書き込みを1回の読み取りにまとめないよう、間隔を空けて書き込みます。） */
 const CHUNK_GAP_MS = 20;
-/** Must stay below the 15s LSP request timeout so a dropped frame is visible. */
+/** Must stay below the 15s LSP request timeout so a dropped frame is visible. （フレームが失われたことを検出できるよう、LSP リクエストの15秒のタイムアウト未満にします。） */
 const FRAME_DEADLINE_MS = 3000;
 const TEST_TIMEOUT_MS = 10000;
 
@@ -26,7 +26,7 @@ afterEach(() => {
   }
 });
 
-/** Frames a JSON-RPC body exactly the way a real LSP server does. */
+/** Frames a JSON-RPC body exactly the way a real LSP server does. （実際の LSP サーバーと同じように JSON-RPC の本文をフレームにします。） */
 function frame(body: string): Buffer {
   const payload = Buffer.from(body, 'utf8');
   return Buffer.concat([
@@ -38,6 +38,9 @@ function frame(body: string): Buffer {
 /**
  * `node -e` payload for a stub LSP server: it waits for the client's first
  * request, then writes `chunks` to stdout one write per chunk.
+ *
+ * 日本語
+ * LSP サーバーのスタブ用の `node -e` のコードです。クライアント最初のリクエストを待ち、`chunks` をチャンクごとに1回ずつ標準出力へ書き込みます。
  */
 function stubServerScript(chunks: Buffer[]): string {
   return [
@@ -66,6 +69,9 @@ async function startStubServer(chunks: Buffer[]): Promise<StubServer> {
 /**
  * Awaits a request, but fails with a framing-specific error instead of hanging
  * until the LSP request timeout when the response frame is never parsed.
+ *
+ * 日本語
+ * リクエストの完了を待ちます。応答のフレームを解析できない場合、LSP リクエストのタイムアウトまで待たず、フレームに固有のエラーで失敗します。
  */
 async function awaitFrame<T>(request: Promise<T>): Promise<T> {
   void request.catch(() => undefined);
@@ -160,6 +166,10 @@ describe('LspConnectionFactory', () => {
         const bytes = frame(SYMBOLS_BODY);
         // Lead byte of the three-byte UTF-8 sequence for 标; the ASCII framing
         // around it contains no byte >= 0x80, so this is the body's first one.
+        //
+        // 日本語
+        // 「标」を表す UTF-8 の3バイト列の先頭バイトです。前後の ASCII のフレームには
+        // 0x80 以上のバイトがないため、本文で最初に現れる該当バイトです。
         const leadByte = bytes.indexOf(0xe6);
         expect(leadByte).toBeGreaterThan(0);
 
@@ -239,6 +249,10 @@ describe('LspConnectionFactory', () => {
       async () => {
         // A stray header block ahead of the real frame must be skipped whole,
         // so the framing that follows it is still parsed.
+        //
+        // 日本語
+        // 正しいフレームの前にある無関係なヘッダーブロックは丸ごと飛ばし、
+        // その後のフレームを引き続き解析する必要があります。
         const server = await startStubServer([
           Buffer.concat([
             Buffer.from('X-Banner: hi\r\n\r\n', 'utf8'),

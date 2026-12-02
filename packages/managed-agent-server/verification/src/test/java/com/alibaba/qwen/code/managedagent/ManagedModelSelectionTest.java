@@ -272,6 +272,11 @@ class ManagedModelSelectionTest {
     // later commands rather than a daily path: it must fail if the gate
     // tightens back to hasOpenOperation. The change must also leave the
     // receipt belonging to the pending command unsettled.
+    // モデルの変更が影響するのは以降の受付だけなので、稼働中の経路では未確定の SESSION_COMMAND
+    // 受領記録を除外する。現在この状態を作る実装はない。RENAME_SESSION は 1 トランザクションで同期的に
+    // 確定し、UNARCHIVE は ACTIVE の状態判定で止まる。ここでは日常的な経路より、将来のコマンドにも適用
+    // する除外規則を確認する。判定を hasOpenOperation に戻せば失敗する必要がある。
+    // 変更後も保留中のコマンドの受領記録は未確定のままとする。
     @Test
     void pendingSessionCommandReceiptDoesNotBlockFutureModelSelectionOrSettleTheReceipt() {
         change("actor", "first", "model-a", 0);
@@ -300,6 +305,9 @@ class ManagedModelSelectionTest {
     // A worker can hold its Runtime Session while an immutable Turn snapshot
     // runs; switching the model for later admissions must leave that binding
     // and its lifecycle state exactly as it found them.
+    // 不変のターンスナップショットを実行している間、ワーカーが自身の Runtime Session を保持することが
+    // ある。後続受付用のモデルを切り替えても、このバインディングとそのライフサイクル状態を変えてはなら
+    // ない。
     @Test
     void retainedRuntimeSessionDoesNotBlockFutureModelSelectionOrReleaseTheRuntimeSession() {
         change("actor", "first", "model-a", 0);

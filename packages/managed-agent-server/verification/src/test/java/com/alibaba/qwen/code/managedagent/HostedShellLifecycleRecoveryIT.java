@@ -108,6 +108,7 @@ class HostedShellLifecycleRecoveryIT {
             root = Files.createDirectory(temporary.resolve(cut)).toRealPath();
             Files.createDirectories(root.resolve("workspace/child"));
             // Keep initialized-root mtime distinct from birth time without relying on sleeps.
+            // sleep に頼らず、初期化済みルートの更新時刻と作成時刻を区別できるようにする。
             Files.setLastModifiedTime(root.resolve("workspace"), FileTime.fromMillis(1));
             Files.createDirectory(root.resolve("broker"), PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
             Files.createDirectory(root.resolve("decoy"));
@@ -238,6 +239,9 @@ class HostedShellLifecycleRecoveryIT {
             // head's writer identity with it, so only the writer generation column still
             // witnesses the writer count: the pre-delete writer alone, plus the reload
             // that re-acquired the session after the detach-ack cut lost the first reply.
+            // DELETE の完了トランザクションが Session を廃止すると、ヘッドの書き込み側の識別情報は null
+            // になる。その後、書き込み側の数を示すのは世代列だけである。対象は削除前の書き込み側一つと、
+            // 切り離し応答の消失後に Session を再取得したロード一つである。
             if (cut.equals("detach-ack")) {
                 assertThat(((Number) writerIdentity().get("writer_generation")).longValue())
                         .isEqualTo(((Number) writer.get("writer_generation")).longValue() + 1);
@@ -256,6 +260,7 @@ class HostedShellLifecycleRecoveryIT {
             assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_session WHERE retired_at IS NOT NULL AND session_kind = 'PUBLIC' AND tenant_id = ? AND session_id = ?",
                     Integer.class, tenant, session)).isEqualTo(1);
             // The restarted ledger scan and capture GC each retry on a one-minute cadence.
+            // 再起動後の台帳走査とキャプチャーの GC は、いずれも 1 分間隔で再試行する。
             try {
                 await().atMost(Duration.ofSeconds(150)).untilAsserted(() -> {
                     var collections = jdbc.queryForList("SELECT completed_at AS collected_at, CAST(JSON_UNQUOTE(JSON_EXTRACT(result_json, '$.collectedBytes')) AS UNSIGNED) AS collected_bytes FROM ma_operation WHERE operation_kind = 'SESSION_RESOURCE_GC'"
@@ -441,7 +446,9 @@ class HostedShellLifecycleRecoveryIT {
             return Boolean.TRUE.equals(jdbc.queryForObject("SELECT writer_lease_until > " + ManagedSchemaTime.SQL_NOW + " FROM ma_session_head WHERE tenant_id = ? AND session_id = ?", Boolean.class, tenant, session));
         }
 
-        /** The durable blocker the collectors persisted; survives a lost Spring log. */
+        /** The durable blocker the collectors persisted; survives a lost Spring log.
+         * コレクターが永続化したブロック理由。Spring のログが失われても残る。
+         */
         private Map<String, Object> collectionState() {
             var state = new LinkedHashMap<String, Object>();
             state.put("capture", jdbc.queryForList("SELECT retention_state, collected_at, is_write_evidence,"
@@ -676,6 +683,7 @@ class HostedShellLifecycleRecoveryIT {
                 Path evidence = Path.of("target/l4-shell-lifecycle", cut);
                 Files.createDirectories(evidence);
                 // Walk, not list: the daemon log sits under runtime/debug/daemon/.
+                // Daemon のログは runtime/debug/daemon/ の下にあるため、ディレクトリを再帰的にたどる。
                 try (var files = Files.walk(root)) {
                     for (Path file : files.filter(Files::isRegularFile).filter(file -> file.toString().endsWith(".log") || file.getFileName().toString().equals("evidence.json")).toList()) {
                         Path target = evidence.resolve(root.relativize(file).toString());

@@ -8,6 +8,7 @@
 import { writeSync } from 'node:fs';
 
 /** Report cwd failures before configuration, Core, or stdio initialization. */
+// 設定、Core、標準入出力を初期化する前に、作業ディレクトリの異常を報告する。
 export function checkWorkingDirectory(): boolean {
   try {
     process.cwd();
@@ -23,6 +24,8 @@ export function checkWorkingDirectory(): boolean {
         : '';
     // Core and even lazy stdio initialization can require a usable cwd. Write
     // directly to fd 2 before loading either, including the fatal-error path.
+    // Core や遅延初期化する標準入出力でさえ、有効な作業ディレクトリを必要とする場合がある。
+    // 致命的なエラー経路も含め、どちらも読み込む前にファイル記述子 2 に直接書き込む。
     writeSync(
       2,
       `Error: Cannot access the current working directory${code ? ` (${code})` : ''}.\n` +

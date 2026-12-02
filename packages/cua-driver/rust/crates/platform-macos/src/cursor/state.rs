@@ -1,19 +1,31 @@
 //! Cursor configuration and runtime state.
+//!
+//! カーソルの設定と実行時の状態。
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Mutex;
 
 /// Per-instance cursor configuration.
+///
+/// インスタンスごとのカーソル設定。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CursorConfig {
     /// Session-owned cursor identifier.
+    ///
+    /// セッションが所有するカーソルの識別子。
     pub cursor_id: String,
     /// Installed cursor theme id.
+    ///
+    /// インストール済みカーソルテーマの ID。
     pub theme_id: String,
     /// Accessibility motion preference.
+    ///
+    /// アクセシビリティのためのアニメーション設定。
     pub reduced_motion: cursor_overlay::ReducedMotion,
     /// Whether the overlay is currently visible.
+    ///
+    /// 現在オーバーレイが表示されているか。
     pub enabled: bool,
 }
 
@@ -29,6 +41,8 @@ impl Default for CursorConfig {
 }
 
 /// Runtime position of the agent cursor.
+///
+/// 実行中のエージェントのカーソル位置。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CursorPosition {
     pub x: f64,
@@ -36,6 +50,8 @@ pub struct CursorPosition {
 }
 
 /// Full state for a cursor instance.
+///
+/// カーソルインスタンスの全状態。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CursorState {
     pub config: CursorConfig,
@@ -43,6 +59,8 @@ pub struct CursorState {
 }
 
 /// Global registry of cursor instances, keyed by `cursor_id`.
+///
+/// `cursor_id` をキーとする、カーソルインスタンスのグローバルレジストリ。
 pub struct CursorRegistry {
     inner: Mutex<HashMap<String, CursorState>>,
 }
@@ -72,6 +90,16 @@ impl CursorRegistry {
         // and any explicit non-session cursor_id are never in ENDED_SESSIONS, so
         // they pass through unchanged. Return the live entry if one survives,
         // else a transient default so callers get a sane value without a write.
+        // 書き込み時に終了済みカーソルの再作成を防ぐ。セッション別の
+        // カーソルは session_id をキーとする。たとえば遅い AX クリックの
+        // 処理中にプロキシが終了し、回収処理がカーソルを削除した場合、
+        // session_end の後にそのクリックが届いても項目を作り直し
+        // てはならない。作り直すと見えないまま二度と回収されない。
+        // `fire_session_end` は削除フックを呼び出す**前に
+        // ** ENDED_SESSIONS に記録するので、ここで確実に判定できる。
+        // 初期値の「default」や明示指定されたセッション以外の cursor_id は
+        // この集合に入らず、そのまま通る。項目が残っていればそれを
+        // 返し、なければ一時的な既定値を返す。値は書き込まない。
         if cua_driver_core::session::is_session_ended(cursor_id) {
             return inner
                 .get(cursor_id)
@@ -99,6 +127,10 @@ impl CursorRegistry {
     /// Non-creating read of a single cursor's state. Returns None when the id
     /// has no entry (used by get_agent_cursor_state to scope its result to the
     /// caller's session without materialising a phantom cursor).
+    ///
+    /// 項目を新たに作らず、1つのカーソルの状態を読む。指定 ID の項目が
+    /// なければ None を返す。get_agent_cursor_state はこの関数を使い、
+    /// 実在しないカーソルを作らず、呼び出し元のセッションに結果を限定する。
     pub fn get(&self, cursor_id: &str) -> Option<CursorState> {
         self.inner.lock().unwrap().get(cursor_id).cloned()
     }
@@ -107,6 +139,9 @@ impl CursorRegistry {
         // Write-boundary resurrection guard (see get_or_create): no-op for an
         // ended session id so a post-session_end set_config can't resurrect the
         // cursor metadata. "default" / non-session ids are never ended.
+        // 終了済みセッション ID への書き込みを無視する（get_or_create を参照）。
+        // session_end 後の set_config でカーソルのメタデータが復活するの
+        // を防ぐ。「default」やセッション以外の ID は終了扱いにならない。
         if config.cursor_id.is_empty()
             || cua_driver_core::session::is_session_ended(&config.cursor_id)
         {
@@ -126,12 +161,17 @@ impl CursorRegistry {
         // Write-boundary resurrection guard (see get_or_create): no-op for an
         // ended session id so an in-flight move after session_end can't
         // re-create the cleared cursor. "default" / non-session ids never ended.
+        // 終了済みセッション ID への書き込みを無視する（get_or_create を参照）。
+        // 進行中の移動が session_end の後に届いても、消去済みカーソルを
+        // 再作成しない。「default」やセッション以外の ID は終了扱いにならない。
         if cursor_id.is_empty() || cua_driver_core::session::is_session_ended(cursor_id) {
             return;
         }
         let mut inner = self.inner.lock().unwrap();
         // Get-or-create so a per-session cursor that moves before any explicit
         // enable/style call still shows up in get_agent_cursor_state.
+        // 明示的に有効化したりスタイルを設定したりする前に移動したセッション別
+        // カーソルも get_agent_cursor_state に現れるよう、必要ならここで作成する。
         let state = inner
             .entry(cursor_id.to_owned())
             .or_insert_with(|| CursorState {
@@ -148,6 +188,9 @@ impl CursorRegistry {
         // Write-boundary resurrection guard (see get_or_create): no-op for an
         // ended session id so a post-session_end enable/disable can't resurrect
         // the cleared cursor. "default" / non-session ids are never ended.
+        // 終了済みセッション ID への書き込みを無視する（get_or_create を参照）。
+        // session_end 後に有効・無効を切り替えても、消去済みカーソルを
+        // 再作成しない。「default」やセッション以外の ID は終了扱いにならない。
         if cursor_id.is_empty() || cua_driver_core::session::is_session_ended(cursor_id) {
             return;
         }
@@ -172,6 +215,11 @@ impl CursorRegistry {
     /// when a session disconnects). The `"default"` cursor backs the
     /// anonymous / one-shot path and is never removed — guarding here AND in
     /// the overlay Remove arm keeps the backward-compatibility contract intact.
+    ///
+    /// カーソルインスタンスのメタデータを削除する。セッション
+    /// 切断時に `session_end` フックから呼ぶ。匿名・単発呼び出し
+    /// 用の `"default"` カーソルは削除してはならない。互換性を維持する
+    /// ため、こことオーバーレイ側の Remove 分岐の両方で保護する。
     pub fn remove(&self, cursor_id: &str) {
         if cursor_id == "default" {
             return;
@@ -193,6 +241,8 @@ mod tests {
 
     // Each test uses a unique session id so the process-global ENDED_SESSIONS
     // set never collides across tests running in the same process.
+    // 各テストで固有のセッション ID を使い、同じプロセスで実行する
+    // テストが共通の ENDED_SESSIONS 集合で衝突しないようにする。
 
     #[test]
     fn ended_session_id_is_not_resurrected_by_mutators() {
@@ -200,6 +250,10 @@ mod tests {
         // reaper's remove hook runs), then drive every guarded mutator with that
         // session id. None may create an entry — proving the in-flight write
         // that lands after session_end cannot resurrect the cleared cursor.
+        // 修正の確認。回収処理の削除フックを呼ぶ前の fire_session_end と
+        // 同様にセッションを終了扱いにし、その ID ですべての
+        // 書き込み処理を呼ぶ。どの処理も項目を作成できなければ、進行中の
+        // 書き込みが session_end 後に届いても消去済みカーソルは復活しない。
         let reg = CursorRegistry::new();
         let sid = "wb-cursor-ended-A1B2C3";
         fire_session_end(sid);
@@ -214,6 +268,7 @@ mod tests {
         let got = reg.get_or_create(sid);
 
         // get_or_create returns a transient default value, but must NOT persist.
+        // get_or_create は一時的な既定値を返すが、保存してはならない。
         assert_eq!(got.config.cursor_id, sid);
         assert!(
             reg.get(sid).is_none(),
@@ -228,6 +283,7 @@ mod tests {
     #[test]
     fn default_cursor_unaffected_by_guard() {
         // "default" is seeded and is never tombstoned — its mutators still work.
+        // 「default」は初期登録され、終了扱いにならないので、その状態を更新する操作は引き続き機能する。
         let reg = CursorRegistry::new();
         assert!(!cua_driver_core::session::is_session_ended("default"));
         reg.set_enabled("default", false);
@@ -241,6 +297,8 @@ mod tests {
     fn explicit_non_session_cursor_id_unaffected_by_guard() {
         // A user-supplied cursor_id that is not a session id is never in
         // ENDED_SESSIONS, so the plain is_session_ended check leaves it working.
+        // ユーザー指定の cursor_id がセッション ID でなければ ENDED_SESSIONS に
+        // 入ることはない。is_session_ended で調べても通常どおり利用できる。
         let reg = CursorRegistry::new();
         let cid = "wb-explicit-user-cursor-XYZ";
         assert!(!cua_driver_core::session::is_session_ended(cid));
@@ -254,6 +312,7 @@ mod tests {
     #[test]
     fn live_session_cursor_writes_still_take_effect() {
         // A live (not-ended) session id writes normally.
+        // 終了していないセッション ID には通常どおり書き込める。
         let reg = CursorRegistry::new();
         let sid = "wb-cursor-live-LMNOP";
         assert!(!cua_driver_core::session::is_session_ended(sid));

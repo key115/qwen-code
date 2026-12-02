@@ -29,6 +29,10 @@ public final class ToolPublicationContract {
     /** The tool families a capture publication may bind to. Every reserve-path
      * gate must take the family list from here — a second hard-coded copy is
      * how the Monitor reserve came to be refused one layer below the payload
+     *
+     * 日本語
+     * キャプチャーの公開時に紐付けられるツールのファミリー。予約経路のすべてのゲートがここから一覧を取得する。他の箇所にも一覧を
+     * 直接記述したために、ペイロード契約の 1 層下で Monitor の予約が拒否されたことがある（#13533、A1）。
      * contract (#13533, A1). */
     public static final Set<String> PUBLISHABLE_TOOL_NAMES = Set.of(
             "run_shell_command", "monitor");
@@ -166,6 +170,14 @@ public final class ToolPublicationContract {
         // place — the store's checkpoint gate reads the same constant, and a
         // second hard-coded copy is what refused the Monitor reserve one layer
         // below this contract (#13533).
+        //
+        // 日本語
+        // H3。分離実行用のキャプチャーで、フォアグラウンド Shell に
+        // 加えてバックグラウンド Shell と Monitor のペイロードを
+        // 公開する。各ファミリーに許す入力形式は個別に定義する。
+        // 受理時のファミリー一覧は一元化し、ストアのチェックポイントゲートも
+        // 同じ定数を参照する。以前は別の箇所でも一覧を直接記述していたため、
+        // この契約の 1 層下で Monitor の予約が拒否された（#13533）。
         require(PUBLISHABLE_TOOL_NAMES.contains(toolName),
                 "Only Shell and Monitor payloads can publish");
         if ("run_shell_command".equals(toolName)) {
@@ -220,6 +232,11 @@ public final class ToolPublicationContract {
      * accepts after JSON.parse normalization — the wire spelling is pinned
      * again by the request digest, so accepting the integral form here keeps
      * the two implementations' accepted families identical.
+     *
+     * 日本語
+     * 1 以上の整数値を取る任意の数値フィールド。6e5 や 600000.0 など、整数に等しい double も、
+     * TypeScript 側で JSON.parse が正規化した後に受け付ける整数と同じ値。
+     * 通信上の表記は要求ダイジェストで別途固定されるため、ここで整数値を受け付ければ両実装が同じ範囲を受理する。
      */
     private static void boundedIntField(JsonNode input, String key, long maximum, String reason) {
         JsonNode value = input.get(key);
@@ -432,6 +449,10 @@ public final class ToolPublicationContract {
      * Plaintext tenant/workspace/session segments of a publication scope key,
      * joined for OSS object paths. SQL scope keys keep the hashed form; only
      * externalized object keys use this layout.
+     *
+     * 日本語
+     * 公開スコープキーを成すテナント、Workspace、Session の平文セグメント。OSS オブジェクトのパス用に
+     * 連結する。SQL のスコープキーはハッシュ形式で保持し、外部に保存するオブジェクトのキーだけがこの構成を使う。
      */
     public static String ossScope(JsonNode key) {
         return text(key, "tenantId") + "/" + text(key, "workspaceId") + "/" + text(key, "sessionId");

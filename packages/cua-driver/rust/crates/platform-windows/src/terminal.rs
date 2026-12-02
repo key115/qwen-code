@@ -13,6 +13,19 @@
 //!
 //! Adding a new terminal: append a class-name prefix to
 //! [`TERMINAL_CLASS_PREFIXES`] and a coverage entry in the tests.
+//!
+//! Windows の `type_text` で使うターミナルエミュレーターの判定。
+//!
+//! Windows Terminal、mintty／Git Bash、Vim、NeoVim、従来の `cmd.exe` などの
+//! 端末は GUI の WM_CHAR キューでなく、コンソールまたは conpty 経由でキー入力を受け取る。
+//! これらのホストに PostMessage(WM_CHAR) を送ると黙って破棄され、「入力は受理されたのに何も
+//! 表示されない」という症状になる。ウィンドウのクラス名で判別し、バックグラウンドの type_text では
+//! 前面化せず `background_unavailable` を返す。`delivery_mode:"foreground"` で再実行すると
+//! SendInput の Unicode 入力経由で配送できる。ただし ARM64 のネイティブ ConsoleHost は
+//! イベントを受理しても入力先に届かないことがあるため、どちらのモードも拒否する。
+//!
+//! 新しい端末に対応するには、クラス名の接頭辞を
+//! [`TERMINAL_CLASS_PREFIXES`] に追加し、テストにも確認用の例を加える。
 
 /// Window class names (or class-name prefixes) of Windows terminal
 /// hosts. PostMessage(WM_CHAR) is unreliable against any class on
@@ -30,6 +43,19 @@
 /// Match is a `starts_with` against the HWND's class name (case-
 /// sensitive — class names are registered case-significantly on
 /// Windows).
+///
+/// Windows の端末ホストで使用するウィンドウクラス名またはその接頭辞。これらの
+/// クラスでは PostMessage(WM_CHAR) の動作を保証できないので、対象 HWND が一致する
+/// 場合、`type_text` は SendInput による Unicode キーイベントの経路を使う。
+///
+/// `CASCADIA_HOSTING_WINDOW_CLASS` は Windows Terminal（wt.exe）および新しい conhost。
+/// `mintty` は Git Bash、Cygwin、MSYS2 で使われる。
+/// `ConsoleWindowClass` は cmd.exe や powershell.exe が使う従来のコンソールホスト。
+/// `Vim` と `nvim` は GVim と NeoVim のウィンドウ。どちらも
+/// 独自の VT 入力経路でキーを受け取るので、WM_CHAR で送った文字は届かない。
+///
+/// HWND のクラス名に対し `starts_with` で比較する。
+/// Windows のクラス名登録に合わせ、大文字・小文字を区別する。
 pub const TERMINAL_CLASS_PREFIXES: &[&str] = &[
     "CASCADIA_HOSTING_WINDOW_CLASS",
     "ConsoleWindowClass",
@@ -39,6 +65,9 @@ pub const TERMINAL_CLASS_PREFIXES: &[&str] = &[
 ];
 
 /// Whether `type_text` has a known honest delivery route for a window class.
+///
+/// このクラスのウィンドウに `type_text` の入力が
+/// 届くと判断できる、既知の配送経路があるかどうか。
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum TypeTextPolicy {
     Supported,
@@ -48,6 +77,9 @@ pub(crate) enum TypeTextPolicy {
 
 /// Returns `true` when `class_name` (typically the result of
 /// `GetClassNameW`) matches a known terminal-host class via prefix.
+///
+/// `class_name`（通常は `GetClassNameW` の結果）が既知の
+/// 端末ホストのクラス名に前方一致すれば `true` を返す。
 pub fn class_matches_terminal(class_name: &str) -> bool {
     if class_name.is_empty() {
         return false;
@@ -64,6 +96,13 @@ pub fn class_matches_terminal(class_name: &str) -> bool {
 /// prompt remains unchanged. Since the driver has no independent delivery
 /// oracle for that surface, foreground delivery must refuse instead of
 /// returning a false success.
+///
+/// PostMessage や SendInput を呼ぶ前に、端末向けの経路を決める。
+///
+/// `ConsoleWindowClass` はネイティブの ConsoleHost。Windows 11 ARM64 では
+/// プロンプトに変化がなくても、入力キューがすべての `KEYEVENTF_UNICODE` パケットを
+/// 受理済みと報告する場合がある。ドライバーにはこの画面への配送を独立して
+/// 確かめる手段がないので、フォアグラウンドでも成功とはせず、操作を拒否する。
 pub(crate) fn type_text_policy_for_class(
     class_name: &str,
     foreground: bool,
@@ -79,6 +118,8 @@ pub(crate) fn type_text_policy_for_class(
 }
 
 /// Resolve [`TypeTextPolicy`] for a live HWND.
+///
+/// 実在する HWND について [`TypeTextPolicy`] を決定する。
 #[cfg(target_os = "windows")]
 pub(crate) fn type_text_policy(hwnd: u64, foreground: bool) -> TypeTextPolicy {
     if hwnd == 0 {
@@ -95,6 +136,9 @@ pub(crate) fn type_text_policy(_hwnd: u64, _foreground: bool) -> TypeTextPolicy 
 
 /// Hard refusal for native ConsoleHost, whose Unicode SendInput acceptance is
 /// not evidence that the prompt received the requested text.
+///
+/// ネイティブ ConsoleHost では Unicode の SendInput を受理しても、要求された
+/// テキストがプロンプトに届いた証拠にならないので、明示的に拒否する。
 #[cfg(target_os = "windows")]
 pub(crate) fn native_consolehost_type_text_error(
     hwnd: u64,
@@ -129,6 +173,10 @@ fn native_consolehost_type_text_error_for_class(
 /// Returns `true` if the HWND at `hwnd` belongs to a known terminal
 /// host. Uses the existing `input::delivery::read_class_name` helper
 /// (cheap: one `GetClassNameW` call into a 256-WCHAR buffer).
+///
+/// `hwnd` の HWND が既知の端末ホストに属する場合に `true` を返す。
+/// 既存の `input::delivery::read_class_name` を使い、256 WCHAR の
+/// バッファに `GetClassNameW` を1回呼ぶだけで判定できる。
 #[cfg(target_os = "windows")]
 pub fn is_terminal_hwnd(hwnd: u64) -> bool {
     if hwnd == 0 {
@@ -141,6 +189,9 @@ pub fn is_terminal_hwnd(hwnd: u64) -> bool {
 /// Non-Windows build: there are no HWNDs, so the detector is a
 /// constant `false`. Lets cross-target unit tests for
 /// [`class_matches_terminal`] live in the same module.
+///
+/// Windows 以外のビルドには HWND がないため判定結果は常に `false`。これによりターゲットを
+/// またいで実行する [`class_matches_terminal`] の単体テストを同じモジュール内に置ける。
 #[cfg(not(target_os = "windows"))]
 pub fn is_terminal_hwnd(_hwnd: u64) -> bool {
     false
@@ -153,9 +204,11 @@ mod tests {
     #[test]
     fn matches_documented_terminal_classes() {
         // Real-world class names observed in the wild.
+        // 実際の環境で観測されたウィンドウクラス名。
         for name in [
             "CASCADIA_HOSTING_WINDOW_CLASS",
             "CASCADIA_HOSTING_WINDOW_CLASS_0", // suffixed instance
+            // 接尾辞の付いたインスタンス。
             "mintty",
             "mintty_window",
             "ConsoleWindowClass",
@@ -194,6 +247,8 @@ mod tests {
         // Spot-check the trio called out in the bug report so the
         // regression that motivated this list can't quietly slip back
         // out during a refactor.
+        // 元の報告で挙げられた3種類を個別に確認し、
+        // リファクタリングで誤って一覧から外れることを防ぐ。
         assert!(class_matches_terminal("CASCADIA_HOSTING_WINDOW_CLASS"));
         assert!(class_matches_terminal("mintty"));
         assert!(class_matches_terminal("ConsoleWindowClass"));

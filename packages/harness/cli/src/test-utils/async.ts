@@ -13,6 +13,11 @@ import { vi } from 'vitest';
 // or @testing-library/react-native
 // The version of waitFor from vitest is still fine to use if you aren't waiting
 // for React state updates.
+// vitest の waitFor は act() で正しく囲まないため、
+// @testing-library/react や @
+// testing-library/react-native と
+// 同じように自前で実装する。React の状態更新を待たない場合は vitest の
+// waitFor も使える。
 export async function waitFor(
   assertion: () => void | Promise<void>,
   { timeout = 2000, interval = 50 } = {},

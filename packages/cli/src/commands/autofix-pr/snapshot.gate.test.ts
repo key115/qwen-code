@@ -40,6 +40,8 @@ import {
 import type { RefusalCode } from './refusal.js';
 
 /** A refusal with its code: what the skill acts on. */
+// 拒否理由とそのコード。
+// スキルが対応を決める際に使う。
 const refused = (code: RefusalCode, message: RegExp) =>
   expect.objectContaining({ code, message: expect.stringMatching(message) });
 
@@ -198,6 +200,7 @@ describe('buildGateSnapshot', () => {
     );
     expect(full.cursor.reportedChecks).toHaveLength(2);
     // GitHub was slow: the run read the first page only.
+    // GitHub の応答が遅く、最初のページしか読めなかった。
     const partial = buildGateSnapshot(cut, full.cursor, {
       knownHeads: [],
       seenCommentIds: [],
@@ -207,6 +210,7 @@ describe('buildGateSnapshot', () => {
     expect(partial.cursor.reportedChecks).toEqual(full.cursor.reportedChecks);
     expect(partial.cursor.reportedTruncated).toEqual([]);
     // The next run reads it all, and has nothing new.
+    // 次の実行ではすべて読めたが、新着はない。
     expect(
       buildGateSnapshot(
         pr({}, [failed('Test', 1), failed('Lint', 2)]),
@@ -222,6 +226,7 @@ describe('buildGateSnapshot', () => {
       endCursor: 'c10',
     };
     // Test was reported: the cap is all there is to wake for.
+    // Test の失敗は報告済みなので、今回セッションを起こす理由はページ上限に達したことだけ。
     const before = cursor({ reportedChecks: [`Test@${HEAD}@#1`] });
     const result = buildGateSnapshot(capped, before, {
       knownHeads: [],
@@ -232,6 +237,7 @@ describe('buildGateSnapshot', () => {
     expect(result.snapshot?.truncated).toContain('checks');
     expect(result.cursor.reportedTruncated).toEqual(['checks']);
     // Its cut is kept by the next run the time cuts in the checks.
+    // 次の実行でチェックの読み取りが時間切れになっても、前回の打ち切りの記録は残る。
     const slower = buildGateSnapshot(capped, result.cursor, {
       knownHeads: [],
       seenCommentIds: [],
@@ -266,10 +272,12 @@ describe('buildGateSnapshot', () => {
     expect(result.snapshot).toMatchObject({ action: 'wait', events: [] });
     expect(result.cursor.reportedTruncated).toEqual(['checks']);
     // A failure to start on a suite page it did not read stays reported.
+    // 読めなかったスイート一覧のページにある起動失敗は、引き続き報告済みとして扱う。
     expect(result.cursor.reportedChecks).toEqual(
       expect.arrayContaining([`Test@${HEAD}@#1`, startup]),
     );
     // With every check run read, the suites' cut is the time's alone.
+    // すべてのチェック実行を読めたので、スイートの打ち切りは時間切れだけによるもの。
     const whole = pr({}, [failed('Test', 1)]);
     whole.commits.nodes[0]!.commit.checkSuites = commit.checkSuites;
     const quiet = buildGateSnapshot(
@@ -304,6 +312,7 @@ describe('buildGateSnapshot', () => {
       },
     });
     // The round deferred run 456's re-run, holding B's check run 5.
+    // ラウンドが実行 456 の再実行を後回しにし、B のチェック実行 5 を保留した。
     const watch = {
       knownHeads: [],
       seenCommentIds: [],
@@ -318,6 +327,8 @@ describe('buildGateSnapshot', () => {
     expect(going.snapshot).toBeNull();
     expect(going.cursor.reportedChecks).toEqual([]);
     // C failed in the run after the deferral, which held nothing of it.
+    // C は保留後に同じ実行で失敗した。
+    // 保留時点では C は含まれていない。
     const late = buildGateSnapshot(
       pr({}, [job(5, 456, 'IN_PROGRESS'), job(6, 456, 'IN_PROGRESS', 'C')]),
       going.cursor,
@@ -330,6 +341,10 @@ describe('buildGateSnapshot', () => {
     // it under the key a run of C on this head carries: a run of its own,
     // and the round has not answered the key, so it is reported again; B's
     // later run is the deferral's answer.
+    // 最初の実行が終了する前に、レビューが再びワークフローを起動した。
+    // その実行で C が失敗した。
+    // キーは同じ先端のすべての C に共通だが、これは別の実行であり、ラウンドはそのキーにまだ対処していないため、再報告する。
+    // B の後続の実行が、保留した再実行の結果を示す。
     const later = buildGateSnapshot(
       pr({}, [
         job(5, 456, 'IN_PROGRESS'),
@@ -346,6 +361,7 @@ describe('buildGateSnapshot', () => {
       ),
     ).toEqual(['B:457', 'C:457']);
     // Answered, C stays quiet in the next run.
+    // C に対処すると次の実行ではもう報告されない。
     const answered = buildGateSnapshot(
       pr({}, [job(10, 458, 'COMPLETED', 'C')]),
       later.cursor,
@@ -369,6 +385,7 @@ describe('buildGateSnapshot', () => {
     const result = buildGateSnapshot(ended, cursor(), watch);
     expect(result.snapshot).toBeNull();
     // Not answered, its end is reported, once.
+    // まだ対処していない場合、その実行の終了を一度報告する。
     const open = buildGateSnapshot(ended, cursor({ reportedChecks: [key] }), {
       ...watch,
       handledChecks: [],
@@ -379,6 +396,8 @@ describe('buildGateSnapshot', () => {
     expect(open.cursor.reportedChecks).toEqual([key, `${key}@ended~1`]);
     // A job of the run re-run in it (check run 7): the run went again, the
     // round deferred it again, and its end is reported once more.
+    // 同じワークフロー実行内でジョブを再実行した（チェック実行 7）。
+    // ワークフローが再び動いてラウンドが改めて保留したため、その終了ももう一度報告する。
     const rerunJob = {
       ...(failed('Build', 7) as Extract<
         Contexts[number],
@@ -424,6 +443,7 @@ describe('buildGateSnapshot', () => {
       `Gate@${HEAD}@#on:9:pull_request_review~5`,
     ]);
     // GitHub was slow: the read listed run 1 only.
+    // GitHub が遅く、実行 1 しか取得できなかった。
     const cut = buildGateSnapshot(pr({}, [gate(1)]), whole.cursor, {
       ...watch,
       partial: 'checks',
@@ -456,6 +476,8 @@ describe('buildGateSnapshot', () => {
     );
     expect(red.snapshot).not.toBeNull();
     // The author re-ran it, green: a whole read forgets the failure.
+    // 作者が再実行して成功した。
+    // 最後のページまで読み取ると失敗の記録が消える。
     const green = buildGateSnapshot(
       pr({}, [gate(100, 'FAILURE'), gate(105, 'SUCCESS')]),
       red.cursor,
@@ -463,6 +485,7 @@ describe('buildGateSnapshot', () => {
     );
     expect(green.snapshot).toBeNull();
     // GitHub was slow: the read listed the old run only.
+    // GitHub が遅く、古い実行しか取得できなかった。
     for (let fire = 0; fire < 3; fire++) {
       const cut = buildGateSnapshot(
         pr({}, [gate(100, 'FAILURE')]),
@@ -485,6 +508,7 @@ describe('buildGateSnapshot', () => {
     const key = `Test@${HEAD}@#1`;
     const before = cursor({ reportedChecks: [key] });
     // The read the time cut lists Test, not the run's later job.
+    // 時間切れで Test は一覧に入ったが、同じ実行内の後続のジョブは取得できなかった。
     const cut = buildGateSnapshot(pr({}, [failed('Test', 1)]), before, {
       ...watch,
       partial: 'checks',
@@ -515,6 +539,8 @@ describe('buildGateSnapshot', () => {
     // The held failure left the cursor while its run went: a cut read does
     // not report it on its own, and the whole read reports it once, end
     // and all.
+    // 実行中に保留した失敗はいったんカーソルから消えた。
+    // 部分読み取りでその失敗だけを報告せず、すべて読めたときに終了も含めて一度だけ報告する。
     const fresh = buildGateSnapshot(pr({}, [failed('Test', 1)]), cursor(), {
       ...watch,
       partial: 'checks',
@@ -535,6 +561,8 @@ describe('buildGateSnapshot', () => {
     const red = buildGateSnapshot(pr({}, [failed('Test', 1)]), cursor());
     expect(red.cursor.reportedChecks).toHaveLength(1);
     // Every check was read, and Test is green: only the threads were cut.
+    // チェックはすべて読めて Test は成功している。
+    // 打ち切られたのはスレッドだけ。
     const green = buildGateSnapshot(pr(), red.cursor, {
       knownHeads: [],
       seenCommentIds: [],
@@ -553,10 +581,12 @@ describe('buildGateSnapshot', () => {
     expect(first.cursor.reportedChecks).toEqual([`Test@${HEAD}@#1`]);
 
     // Still failing on the same head: quiet.
+    // 同じ先端で失敗が続いているので、新しい報告はない。
     const second = buildGateSnapshot(pr({}, [failed('Test')]), first.cursor);
     expect(second.snapshot).toBeNull();
 
     // Re-run in progress: the failure leaves the cursor…
+    // 再実行中は失敗がカーソルから消える。
     const rerun = buildGateSnapshot(
       pr({}, [
         failed('Test', 1),
@@ -579,6 +609,7 @@ describe('buildGateSnapshot', () => {
     expect(rerun.snapshot).toBeNull();
     expect(rerun.cursor.reportedChecks).toEqual([]);
     // …so a second failure is a new event.
+    // そのため、二回目の失敗は新しいイベントになる。
     expect(
       buildGateSnapshot(
         pr({}, [failed('Test', 1), failed('Test', 2)]),
@@ -587,6 +618,7 @@ describe('buildGateSnapshot', () => {
     ).not.toBeNull();
 
     // A new head starts over.
+    // 新しい先端では最初から数える。
     const moved = buildGateSnapshot(
       pr({ headRefOid: NEXT_HEAD, commits: { nodes: [] } }, []),
       second.cursor,
@@ -601,6 +633,7 @@ describe('buildGateSnapshot', () => {
   it('reports a re-run that failed again between two polls', () => {
     // No poll saw the re-run in progress: the run's id tells the failures
     // apart.
+    // 再実行中の状態をどのポーリングでも見ていないが、実行 ID で二つの失敗を区別できる。
     const first = buildGateSnapshot(pr({}, [failed('Test', 100)]), cursor());
     expect(first.snapshot?.events).toEqual([
       expect.objectContaining({ type: 'ci_failed', check: 'Test' }),
@@ -650,6 +683,8 @@ describe('buildGateSnapshot', () => {
         .snapshot,
     ).toBeNull();
     // Re-run and failed again between two polls: a new post.
+    // 二回のポーリングの間に再実行して再び失敗した。
+    // 新しい投稿として扱う。
     expect(
       buildGateSnapshot(pr({}, [status('2026-10-21T00:05:00Z')]), first.cursor)
         .snapshot?.events,
@@ -661,6 +696,8 @@ describe('buildGateSnapshot', () => {
   it('keeps every reported id the query still returns, and bounds only the rest', () => {
     // 21 unresolved threads of 100 reportable comments: more ids than the
     // off-page bound, all still on the page on the next identical poll.
+    // 報告対象のコメントを100件ずつ含む未解決スレッドが21件ある。
+    // ID 数はページ外の保持数の上限を超えるが、次に同じ内容を取得したときもすべてページに残っている。
     const nodes = Array.from({ length: 21 }, (_, t) =>
       thread(
         `T${t}`,
@@ -678,6 +715,7 @@ describe('buildGateSnapshot', () => {
     expect(second.cursor.reportedCommentIds).toHaveLength(2100);
 
     // Ids that left the page keep only their newest 2000.
+    // ページ外になった ID は新しいものから2,000件だけ保持する。
     const stale = cursor({
       reportedCommentIds: [
         ...Array.from({ length: 2500 }, (_, i) => `old${i}`),
@@ -747,6 +785,7 @@ describe('buildGateSnapshot', () => {
       }
       if (run === 0) {
         // The failure goes first; the comments that do not fit wait.
+        // 先に失敗を表示し、収まらないコメントは次回に回す。
         expect(result.snapshot.events[0]).toMatchObject({ type: 'ci_failed' });
         expect(result.snapshot.deferred).toBeGreaterThan(0);
       }
@@ -878,6 +917,7 @@ describe('buildGateSnapshot', () => {
     const first = buildGateSnapshot(thread9([stranger, bot]), cursor());
     expect(first.cursor.reportedCommentIds).toContain('C2');
     // The stranger deletes their comment; the bot's reply is not new.
+    // 第三者が自分のコメントを削除しても、ボットの返信は新着にならない。
     expect(buildGateSnapshot(thread9([bot]), first.cursor).snapshot).toBeNull();
   });
 
@@ -910,6 +950,7 @@ describe('buildGateSnapshot', () => {
         .snapshot,
     ).toBeNull();
     // Unknown keeps the mark; mergeable clears it.
+    // マージ可能か不明なら印を保持し、マージ可能なら消す。
     const unknown = buildGateSnapshot(
       pr({ mergeable: 'UNKNOWN' }),
       first.cursor,
@@ -927,6 +968,9 @@ describe('buildGateSnapshot', () => {
     // Replies are the viewer's comments ending with the marker: a marker in
     // anyone else's comment is a quote and hides nothing, and the viewer's
     // own words — an answer to "Needs a human decision" — are a request.
+    // ツールの返信は認証ユーザーが投稿し、末尾にマーカーがあるもの。
+    // 他の人のコメントにあるマーカーは引用であり、何も除外しない。
+    // 認証ユーザー自身が「人による判断が必要」に答えた言葉も依頼として扱う。
     const data = pr({
       comments: {
         pageInfo: { hasPreviousPage: false },
@@ -1027,6 +1071,7 @@ describe('buildGateSnapshot', () => {
 
   it('reports a cut once even when nothing else changed', () => {
     // Past the last page of threads, a new request leaves no trace but the cut.
+    // スレッド一覧の最終取得ページより先に新しい依頼がある場合、その存在をうかがえるのは打ち切りの記録だけ。
     const data = pr();
     data.reviewThreads.pageInfo.hasNextPage = true;
     const first = buildGateSnapshot(data, cursor());
@@ -1038,6 +1083,7 @@ describe('buildGateSnapshot', () => {
     expect(first.cursor.reportedTruncated).toEqual(['reviewThreads']);
     expect(buildGateSnapshot(data, first.cursor).snapshot).toBeNull();
     // Once the cut is gone, a later one is new again.
+    // 打ち切りが解消した後で再び打ち切られたら、新しい変化として扱う。
     const whole = buildGateSnapshot(pr(), first.cursor);
     expect(whole.snapshot).toBeNull();
     expect(whole.cursor.reportedTruncated).toEqual([]);
@@ -1054,6 +1100,7 @@ describe('buildGateSnapshot', () => {
     expect(result.cursor.headSha).toBe(NEXT_HEAD);
 
     // A failure on the pushed head is still a fix, not a resync.
+    // 監視がプッシュした先端での失敗は引き続き修正対象であり、再同期の理由にはならない。
     const data = pr({ headRefOid: NEXT_HEAD }, [failed('Test')]);
     data.commits.nodes[0].commit.oid = NEXT_HEAD;
     expect(
@@ -1077,8 +1124,11 @@ describe('buildGateSnapshot', () => {
     });
     expect(result.snapshot).toBeNull();
     // Adopted while on the page; an id off the page cannot be an event.
+    // ページに残っている間に取り込む。
+    // ページ外の ID はイベントにならない。
     expect(result.cursor.reportedCommentIds).toEqual(['C1']);
     // `cleanup` removed the state; the cursor alone keeps the gate quiet.
+    // `cleanup` が状態を削除した後も、カーソルだけでゲートの再報告を防げる。
     expect(buildGateSnapshot(data, result.cursor)).toEqual({
       snapshot: null,
       cursor: result.cursor,
@@ -1095,6 +1145,7 @@ describe('buildGateSnapshot', () => {
     });
     expect(result.snapshot).toBeNull();
     // Remembered, so the gate stays quiet once the state file is gone.
+    // 覚えておくことで、状態ファイルが消えた後もゲートは再報告しない。
     expect(result.cursor).toMatchObject({
       reportedChecks: [`Test@${HEAD}@#5`],
       conflictSha: HEAD,
@@ -1120,6 +1171,7 @@ describe('buildGateSnapshot', () => {
     expect(first.snapshot).toMatchObject({ action: 'fix' });
     const watch = { knownHeads: [], seenCommentIds: [], deferredRuns: [123] };
     // Still running: nothing new.
+    // まだ実行中なので、新着はない。
     expect(
       buildGateSnapshot(pr({}, [running]), first.cursor, watch).snapshot,
     ).toBeNull();
@@ -1130,10 +1182,12 @@ describe('buildGateSnapshot', () => {
       events: [{ type: 'ci_failed', check: 'Lint', runId: 123 }],
     });
     // Once.
+    // 報告は一度だけ。
     expect(
       buildGateSnapshot(pr({}, [ended]), second.cursor, watch).snapshot,
     ).toBeNull();
     // A run nobody deferred is not reported again when it ends.
+    // 誰も再実行を保留していない実行は、終了しても再報告しない。
     expect(
       buildGateSnapshot(pr({}, [ended]), first.cursor).snapshot,
     ).toBeNull();
@@ -1240,6 +1294,8 @@ describe('fetchPrData', () => {
   it("asks REST whether a bot's comment that opens a thread answers a deleted one", () => {
     // GraphQL drops `replyTo` once the parent is deleted, and lists the
     // reply as the thread's first comment; REST keeps `in_reply_to_id`.
+    // 親コメントが削除されると、GraphQL は `replyTo` を返さず、返信をスレッドの先頭のコメントとして列挙する。
+    // REST には `in_reply_to_id` が残る。
     const botThread = (id: string, databaseId: number) => ({
       id: `T${databaseId}`,
       isResolved: false,
@@ -1299,6 +1355,8 @@ describe('fetchPrData', () => {
     const { pr: fetched } = fetchPrData(target, check(true, kept));
     // The two not known yet, each asked about on its own; not the seen
     // one, nor the resolved thread.
+    // まだ分かっていない二件をそれぞれ照会する。
+    // 確認済みのものや解決済みのスレッドは問い合わせない。
     expect(mockGh).toHaveBeenCalledTimes(3);
     expect(mockGh.mock.calls[1]).toContain(
       'repos/o/r/pulls/comments/3764221067',
@@ -1314,6 +1372,7 @@ describe('fetchPrData', () => {
     );
     expect(ids).toEqual(['REAL', 'SEEN']);
     // The answers are kept: never asked about again.
+    // 回答は保存するので、同じものは再照会しない。
     expect(JSON.parse(readFileSync(kept, 'utf8'))).toEqual({
       ORPHAN: '3763973590',
       REAL: null,
@@ -1328,6 +1387,7 @@ describe('fetchPrData', () => {
 
     // A comment deleted between the two reads is no request, and fails
     // nothing.
+    // 二回の読み取りの間に削除されたコメントは依頼として扱わず、処理も失敗させない。
     mockGh.mockReset();
     respondWith(
       () => {
@@ -1348,6 +1408,9 @@ describe('fetchPrData', () => {
     // GitHub does not answer. A round fails rather than drop a request the
     // gate reported; the gate goes on, with the bot comments neither
     // requests nor seen, asked about at its next fire.
+    // GitHub が応答しない場合。
+    // ゲートが報告した依頼を落とさないよう、ラウンドは失敗する。
+    // ゲートは処理を続け、該当のボットコメントを依頼とも確認済みともせず、次回起動時に問い合わせる。
     const refuse = () => {
       throw new Error('HTTP 403: API rate limit exceeded');
     };
@@ -1358,6 +1421,7 @@ describe('fetchPrData', () => {
     respondWith(refuse, refuse);
     const { pr: unanswered } = fetchPrData(target, check(false));
     // The gate stops asking at the first failure.
+    // ゲートは最初の照会が失敗したら残りを問い合わせない。
     expect(mockGh).toHaveBeenCalledTimes(2);
     const quiet = buildGateSnapshot(unanswered, cursor());
     expect(
@@ -1369,6 +1433,8 @@ describe('fetchPrData', () => {
     expect(quiet.cursor.reportedCommentIds).not.toContain('REAL');
 
     // A merged PR asks nothing over REST: its stop must get through.
+    // マージ済みの PR は REST で照会しない。
+    // 停止の通知が確実に届く必要がある。
     mockGh.mockReset();
     mockGh.mockReturnValueOnce(
       JSON.stringify({
@@ -1384,6 +1450,7 @@ describe('fetchPrData', () => {
     expect(mockGh).toHaveBeenCalledTimes(1);
 
     // Nor does a resolved thread, which no round reads.
+    // 解決済みのスレッドもどのラウンドでも読まないため、照会しない。
     mockGh.mockReset();
     mockGh.mockReturnValueOnce(
       JSON.stringify({
@@ -1454,6 +1521,8 @@ describe('fetchPrData', () => {
     };
     // A repository and a comment named 404 do not make a refusal a
     // deleted comment; what was learned before it stays.
+    // リポジトリやコメントに 404 という名前が付いていても、アクセス拒否をコメント削除と見なさない。
+    // それまでに得た結果は残す。
     respond(() => 'null\n', rateLimited);
     const strict = { known: () => false, strict: true, cachePath };
     expect(() =>
@@ -1462,6 +1531,7 @@ describe('fetchPrData', () => {
     expect(JSON.parse(readFileSync(cachePath, 'utf8'))).toEqual({ A: null });
 
     // A round over its time stops with the answers kept, saying so.
+    // ラウンドの制限時間を超えたら、回答を保存した状態で停止し、その旨を伝える。
     rmSync(cachePath);
     const roundNow = vi.spyOn(Date, 'now');
     let roundClock = 1_000_000;
@@ -1483,6 +1553,8 @@ describe('fetchPrData', () => {
 
     // The gate stops asking once its time is spent, and keeps answers
     // where no `.qwen/tmp` was made yet.
+    // ゲートは時間を使い切ると照会を止める。
+    // `.qwen/tmp` がまだ作られていない場所でも回答を保持する。
     rmSync(cacheDir, { recursive: true, force: true });
     const now = vi.spyOn(Date, 'now');
     let clock = 1_000_000;
@@ -1557,6 +1629,7 @@ describe('fetchPrData', () => {
       ),
     ).toHaveLength(1);
     // The next fire asks about the one left, the others being kept.
+    // 他の回答が保存されているので、次回起動時に問い合わせるのは残りの一件だけ。
     respond21();
     fetchPrData(
       { owner: 'o', repo: 'r', prNumber: 7 },
@@ -1564,6 +1637,7 @@ describe('fetchPrData', () => {
     );
     expect(mockGh).toHaveBeenCalledTimes(2);
     // A round asks about every one it does not know.
+    // ラウンドは、まだ回答を持っていないすべての対象を問い合わせる。
     respond21();
     const { pr: round } = fetchPrData(
       { owner: 'o', repo: 'r', prNumber: 7 },
@@ -1624,6 +1698,8 @@ describe('fetchPrData', () => {
 
     // Every page the cap allows was read before the time ran out: the cut
     // is the cap's, which every run meets alike.
+    // 時間切れになる前に、上限まで全ページを読み取った。
+    // この打ち切りは、どの実行にも同じように適用されるページ上限によるもの。
     const now = vi.spyOn(Date, 'now');
     let clock = 1_000;
     now.mockImplementation(() => clock);
@@ -1654,6 +1730,7 @@ describe('fetchPrData', () => {
       expect(capped.partial).toBeUndefined();
 
       // The same, with suites left to read when the time ran out.
+      // 時間切れになった時点で未読のスイートが残っていても同様。
       clock = 1_000;
       mockGh.mockClear();
       const suited: PrData = { ...pr(), ...page([failed('A')], 'c1') };
@@ -1733,6 +1810,7 @@ describe('fetchPrData', () => {
     firstPage.commits.nodes[0]!.commit.checkSuites = {
       pageInfo: { hasPreviousPage: true, startCursor: 's1' },
       // The newest: one per review comment.
+      // 最も新しいものは、各レビューコメントにつき一件。
       nodes: [suite(200, 'SUCCESS', 'pull_request_review_comment')],
     };
     mockGh
@@ -1915,6 +1993,7 @@ describe('fetchPrData', () => {
       );
     fetchPrData({ owner: 'o', repo: 'r', prNumber: 7 });
     // A reply past the 100th comment of a thread is the one that can be new.
+    // スレッドの100件目を超えた後の返信こそが新着になり得る。
     for (const call of mockGh.mock.calls) {
       const query = (call as string[]).find((arg) => arg.startsWith('query='));
       expect(query).toMatch(/root: comments\(first: 1\)/);
@@ -1984,6 +2063,7 @@ describe('runSnapshot --gate', () => {
     const written = readFileSync(gatePath(), 'utf8');
 
     // Later fires name no repository: the cursor does.
+    // 以後の起動ではリポジトリを指定せず、カーソルの記録を使う。
     respond(withComments('I1'));
     runSnapshot({ pr: 7, gate: true });
     expect(printedIds()).toEqual([['I1']]);
@@ -2001,6 +2081,8 @@ describe('runSnapshot --gate', () => {
       (JSON.parse(readFileSync(gatePath(), 'utf8')) as { reportedAt?: string })
         .reportedAt;
     // When it finished reading: GitHub answers ten seconds after it asked.
+    // 読み取り完了の時刻。
+    // GitHub は問い合わせの10秒後に応答する。
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(new Date('2026-10-26T10:00:00.000Z'));
     const answer = JSON.stringify({
@@ -2021,6 +2103,7 @@ describe('runSnapshot --gate', () => {
     const first = reportedAt()!;
     expect(first).toBe('2026-10-26T10:00:10.000Z');
     // Quiet, though the cursor moves: a check run queued since.
+    // 新たにキューに入ったチェック実行でカーソルは進むが、出力はない。
     respond(
       pr({
         comments: {
@@ -2104,6 +2187,8 @@ describe('runSnapshot --gate', () => {
     const old = new Date('2026-10-01T00:00:00.000Z');
     utimesSync(paths.checkedPath, old, old);
     // A quiet run counts: the cursor stays as it was.
+    // 出力のない実行も確認として数える。
+    // カーソルの内容は変わらない。
     const written = readFileSync(gatePath(), 'utf8');
     respond(withComments('I1'));
     own();
@@ -2111,6 +2196,7 @@ describe('runSnapshot --gate', () => {
     expect(statSync(paths.checkedPath).mtimeMs).toBeGreaterThan(old.getTime());
     // A Managed automation's gate, or a probe run by hand, is no sign that
     // the watch is running, though it moves the cursor.
+    // Managed の自動処理のゲートや手動プローブがカーソルを進めても、監視自体が稼働している証拠にはならない。
     utimesSync(paths.checkedPath, old, old);
     respond(withComments('I1', 'I2'));
     runSnapshot({ pr: 7, gate: true });
@@ -2165,6 +2251,8 @@ describe('runSnapshot --gate', () => {
     );
     // Fresh: GitHub is not asked, nothing prints, the cursor stays; the
     // check is marked all the same, for `status`.
+    // マーカーが新しければ、GitHub に照会せず、出力もカーソルの変更も行わない。
+    // ただし `status` には確認を行ったと記録する。
     mockGh.mockClear();
     const before = new Date('2026-10-01T00:00:00.000Z');
     utimesSync(paths.checkedPath, before, before);
@@ -2176,6 +2264,7 @@ describe('runSnapshot --gate', () => {
       before.getTime(),
     );
     // Its session stopped refreshing it: one round, though nothing changed.
+    // セッションがマーカーを更新しなくなったので、状態に変化がなくても一度ラウンドを起動する。
     const old = new Date(Date.now() - 5 * 60_000);
     utimesSync(paths.fixPath, old, old);
     respond(withComments('I1'));
@@ -2188,6 +2277,7 @@ describe('runSnapshot --gate', () => {
     own();
     expect(mocks.stdout).toHaveBeenCalledTimes(2);
     // Beside what changed, and a later attempt's again.
+    // ほかの変化と合わせて報告し、後の試行でも放棄されたら改めて報告する。
     writeFileSync(
       paths.fixPath,
       JSON.stringify({
@@ -2266,6 +2356,7 @@ describe('runSnapshot --gate', () => {
 
     it("is another clone's when no watch here names this repository: the gate reads and prints", () => {
       // The marker's path names the PR number alone.
+      // マーカーのパスには PR 番号だけが含まれる。
       plantMarker();
       respond(withComments('I1'));
       runSnapshot({ pr: 7, repo: 'o/r', gate: true });
@@ -2309,6 +2400,7 @@ describe('runSnapshot --gate', () => {
       expect(mockGh).toHaveBeenCalledTimes(1);
       expect(mocks.stdout).toHaveBeenCalledTimes(1);
       // What changed meanwhile is the next round's.
+      // その間の状態変化は、次のラウンドで扱う。
       expect(readFileSync(gatePath(), 'utf8')).toBe(written);
       expect(statSync(paths().checkedPath).mtimeMs).toBeGreaterThan(
         old.getTime(),
@@ -2321,6 +2413,7 @@ describe('runSnapshot --gate', () => {
       own();
       plantMarker(5 * 60_000);
       // A probe run by hand: it wakes no round.
+      // 手動のプローブはラウンドを起こさない。
       respond(withComments('I1'));
       runSnapshot({ pr: 7, gate: true });
       expect(mocks.stdout).toHaveBeenCalledTimes(1);
@@ -2374,6 +2467,7 @@ describe('runSnapshot --gate', () => {
       ],
     });
     // A cleanup that kept the worktree ended the watch.
+    // 作業ツリーを残す cleanup によって監視は終了した。
     const { watch: _w, ...kept } = state;
     writeState(paths.statePath, {
       ...kept,
@@ -2393,6 +2487,7 @@ describe('runSnapshot --gate', () => {
       });
     }
     // A task made by schedule, of a watch that no longer records one.
+    // schedule が作ったタスクだが、監視側にはもうタスクの記録がない。
     writeState(paths.statePath, kept);
     runSnapshot({
       pr: 7,
@@ -2403,6 +2498,7 @@ describe('runSnapshot --gate', () => {
     });
     expect(out()).toMatchObject({ events: [{ type: 'watch_ended' }] });
     // A state of another repository's PR of the number is no watch of it.
+    // 番号が一致しても、別のリポジトリの PR の状態は、この PR を監視していることを示さない。
     writeState(paths.statePath, { ...state, owner: 'fork' });
     runSnapshot({
       pr: 7,
@@ -2419,17 +2515,20 @@ describe('runSnapshot --gate', () => {
   });
 
   // FIFOs are POSIX only.
+  // FIFO が使えるのは POSIX 環境だけ。
   it.skipIf(process.platform === 'win32')(
     'never blocks on a cursor or a reply cache that is not a regular file',
     () => {
       const paths = autofixPrPaths(mocks.root, 7);
       mkdirSync(dirname(paths.gatePath), { recursive: true });
       // A cache in the way is asked again, not read.
+      // キャッシュの場所に読めない種類のファイルがある場合は、読み取らずに再照会する。
       execFileSync('mkfifo', [paths.repliesPath]);
       respond(withComments('I1'));
       runSnapshot({ pr: 7, repo: 'o/r', gate: true });
       expect(printedIds()).toEqual([['I1']]);
       // A cursor in the way fails the gate, which the scheduler reports.
+      // カーソルの場所に処理できないファイルがある場合はゲートを失敗させ、スケジューラーがそれを報告する。
       rmSync(paths.gatePath);
       execFileSync('mkfifo', [paths.gatePath]);
       expect(() => runSnapshot({ pr: 7, repo: 'o/r', gate: true })).toThrow(
@@ -2474,6 +2573,7 @@ describe('runSnapshot --gate', () => {
     expect(mockGh).toHaveBeenCalledTimes(2);
 
     // The default port is no port at all.
+    // 既定ポートの明示は、ポート指定なしと同じ扱い。
     rmSync(gatePath());
     respond(withComments());
     runSnapshot({ pr: 7, repo: 'o/r', gate: true });
@@ -2546,6 +2646,7 @@ describe('runSnapshot --gate', () => {
     const whole = readFileSync(paths.snapshotPath, 'utf8');
     // Every line within what `read_file` shows of one: the body is its
     // lines, the long one folded.
+    // 本文を行単位にし、長い行は折り返して、すべての行を `read_file` が一行として表示できる長さに収める。
     expect(Math.max(...whole.split('\n').map((l) => l.length))).toBeLessThan(
       2_100,
     );
@@ -2558,9 +2659,11 @@ describe('runSnapshot --gate', () => {
       events: [{ type: 'issue_comment', id: 'I1' }],
     });
     // The long line is one entry: the array of its pieces.
+    // 長い行は分割した断片の配列を一つの項目として保持する。
     expect(written.events[0]!.body).toHaveLength(1);
     expect((written.events[0]!.body[0] as string[]).join('')).toBe(long);
     // No task's round: no background fix starts from it.
+    // タスクのラウンドではないので、ここからバックグラウンド修正は始まらない。
     expect(written).not.toHaveProperty('task');
     const state = JSON.parse(readFileSync(paths.statePath, 'utf8'));
     writeState(paths.statePath, {
@@ -2568,6 +2671,7 @@ describe('runSnapshot --gate', () => {
       watch: { every: 2, reply: true, instructions: '', task: 'aaaaaaaaaaaa' },
     });
     // GitHub answers ten seconds after it was asked.
+    // GitHub は問い合わせの10秒後に応答する。
     const answer = JSON.stringify({
       data: { viewer: { login: 'me' }, repository: { pullRequest: data } },
     });
@@ -2587,6 +2691,7 @@ describe('runSnapshot --gate', () => {
     expect(JSON.parse(readFileSync(paths.snapshotPath, 'utf8'))).toMatchObject({
       task: 'aaaaaaaaaaaa',
       // When it began to read the PR, not when GitHub answered.
+      // GitHub が応答した時刻ではなく、PR の読み取りを始めた時刻。
       readAt: '2026-10-26T10:00:00.000Z',
     });
   });
@@ -2615,6 +2720,7 @@ describe('runSnapshot --gate', () => {
       postedCommentIds: [],
     });
     // The task of session-a names its session; the watch is session-b's.
+    // session-a のタスクは自分のセッションを指定しているが、監視の所有者は session-b。
     runSnapshot({ pr: 7, repo: 'o/r', gate: true, session: 'session-a' });
     expect(JSON.parse(mocks.stdout.mock.calls[0]![0])).toEqual({
       action: 'stop',
@@ -2631,6 +2737,7 @@ describe('runSnapshot --gate', () => {
 
     // A gate that names no session — a Managed automation's, run as a
     // session of its own — asks nothing of the owner.
+    // セッションを指定しないゲート（独自のセッションで動く Managed の自動処理）は、監視の所有者を照会しない。
     const saved = process.env['QWEN_CODE_SESSION_ID'];
     process.env['QWEN_CODE_SESSION_ID'] = 'derived-runtime-session';
     try {
@@ -2723,6 +2830,7 @@ describe('runSnapshot --gate', () => {
         task,
       });
     // The watch's own task reads the PR.
+    // 監視自身のタスクが PR を読む。
     respond(pr());
     gate('aaaaaaaaaaaa');
     expect(mockGh).toHaveBeenCalledTimes(1);
@@ -2731,6 +2839,8 @@ describe('runSnapshot --gate', () => {
     // A task the watch's latest schedule replaced — one in a second
     // process of the same session, say — stops without asking GitHub, and
     // leaves the cursor's time to the gate that drives the watch.
+    // 監視の直近のスケジュール設定で置き換えられたタスク（同じセッションの別プロセスにあるものなど）は、GitHub に問い合わせずに停止する。
+    // カーソルの時刻の更新は、実際に監視を駆動するゲートに任せる。
     mocks.stdout.mockClear();
     gate('bbbbbbbbbbbb');
     expect(JSON.parse(mocks.stdout.mock.calls[0]![0])).toEqual({
@@ -2747,6 +2857,7 @@ describe('runSnapshot --gate', () => {
     expect(mockGh).toHaveBeenCalledTimes(1);
     expect(statSync(gatePath()).mtimeMs).toBe(old.getTime());
     // Once cleanup removed the watch, its task stops too.
+    // cleanup で監視を削除すると、そのタスクも停止する。
     rmSync(statePath);
     mocks.stdout.mockClear();
     gate('aaaaaaaaaaaa');
@@ -2810,6 +2921,7 @@ describe('runSnapshot --gate', () => {
         ),
       );
     // The round saw Lint fail and deferred its re-run.
+    // ラウンドが Lint の失敗を確認し、再実行を保留した。
     respond(pr({ mergeable: 'CONFLICTING' }, [failed('Test', 5)]));
     runSnapshot({ pr: 7, repo: 'o/r', gate: true });
     expect(mocks.stdout).not.toHaveBeenCalled();
@@ -2820,9 +2932,11 @@ describe('runSnapshot --gate', () => {
       ]),
     );
     // Its run is still going: the round has nothing to do with it yet.
+    // ワークフロー実行はまだ進行中なので、現時点でラウンドが処理するものはない。
     runSnapshot({ pr: 7, gate: true });
     expect(mocks.stdout).not.toHaveBeenCalled();
     // Its run ended: reported once more, from the state file's deferredRuns.
+    // 実行が終了したため、状態ファイルの deferredRuns に基づきもう一度報告する。
     respond(
       pr({ mergeable: 'CONFLICTING' }, [failed('Test', 5), lint('COMPLETED')]),
     );
@@ -2856,12 +2970,14 @@ describe('runSnapshot --gate', () => {
     respond(withComments('I1'));
     runSnapshot({ pr: 7, repo: 'o/r', gate: true });
     // The documented gate command carries no --host.
+    // 文書に記載されたゲートのコマンドには --host がない。
     expect(getGhHost()).toBe('ghe.corp');
     expect(mocks.stdout).not.toHaveBeenCalled();
     const stored = JSON.parse(readFileSync(gatePath(), 'utf8'));
     expect(stored).toMatchObject({ host: 'ghe.corp', headSha: HEAD });
 
     // The watch's own push is not someone else's.
+    // 監視自身のプッシュを別の人のプッシュとして扱わない。
     const pushed = withComments('I1');
     pushed.headRefOid = NEXT_HEAD;
     pushed.commits = { nodes: [] };
@@ -2871,6 +2987,8 @@ describe('runSnapshot --gate', () => {
 
     // `cleanup` removes the state and keeps the cursor: the handled comment
     // stays handled, and the recorded host is still the one asked.
+    // `cleanup` は状態ファイルを削除してもカーソルを残す。
+    // 対処済みのコメントは引き続き対処済みとなり、問い合わせ先も記録したホストのまま。
     rmSync(statePath);
     setGhHost(undefined);
     respond(pushed);

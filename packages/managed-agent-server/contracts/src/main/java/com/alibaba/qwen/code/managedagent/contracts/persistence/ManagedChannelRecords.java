@@ -16,6 +16,14 @@ import java.util.function.BooleanSupplier;
  * segment. The shared fixtures in packages/core pin both validators, and
  * managed-channel-record.ts there replays the same cases. Both domains stay
  * disabled for submission until the slices that ship their producers.
+ *
+ * 日本語
+ * Channel ドメインのレコード本体（#12827 の H5a）。{@code managed-channel_route} は、
+ * 認証済みの (instance, account, sender, chat, thread) の組を 1
+ * つの Session に永続的に紐付ける。{@code managed-channel_delivery} は
+ * この紐付け経由で送信する正式な結果 1 件で、セグメントごとに受領記録を持つ。packages/core の
+ * 共有フィクスチャで両バリデーターの挙動を固定し、同じ場所の managed-channel-record.ts でも
+ * 同じケースを検証する。各ドメインのレコードを生成する機能が導入されるまで、両ドメインとも送信を受け付けない。
  */
 public final class ManagedChannelRecords {
     public static final int MAX_DELIVERY_SEGMENTS = 64;
@@ -33,7 +41,7 @@ public final class ManagedChannelRecords {
             "ordinal", "contentRef", "receipt");
     private static final Set<String> RECEIPT_KEYS = Set.of(
             "providerMessageId", "acceptedAt", "proofRef");
-    /** The route fields a rebind revision may change, and only then. */
+    /** The route fields a rebind revision may change, and only then. （再紐付けを記録するリビジョンでのみ変更できるルートのフィールド。） */
     private static final List<String> REBIND_KEYS = List.of(
             "accountGeneration", "routeRevision", "rootSessionId",
             "sessionId", "policyRef");
@@ -41,7 +49,7 @@ public final class ManagedChannelRecords {
     private ManagedChannelRecords() {
     }
 
-    /** Checks the body of a managed-channel_route domain record. */
+    /** Checks the body of a managed-channel_route domain record. （managed-channel_route ドメインのレコード本体を検査する。） */
     public static void requireRoute(JsonNode record) {
         ManagedExtensionRecords.closed(record, ROUTE_KEYS, "channelRoute");
         String routeId = ManagedExtensionRecords.id(record.get("routeId"),
@@ -80,6 +88,9 @@ public final class ManagedChannelRecords {
         String thread = nullableId(scope.get("threadId"), "scope.threadId");
         boolean carries = switch (kind == null ? "" : kind) {
             // The carriers the Legacy routing key derives per scope.
+            //
+            // 日本語
+            // Legacy のルーティングキーが各スコープから導き出す識別情報。
             case "user" -> sender != null && chat != null && thread == null;
             case "thread" -> sender == null && (chat == null) != (thread == null);
             case "chat_thread" -> sender == null && chat != null;
@@ -90,7 +101,7 @@ public final class ManagedChannelRecords {
                 + " does not carry its identity");
     }
 
-    /** Checks the body of a managed-channel_delivery domain record. */
+    /** Checks the body of a managed-channel_delivery domain record. （managed-channel_delivery ドメインのレコード本体を検査する。） */
     public static void requireDelivery(JsonNode record) {
         ManagedExtensionRecords.closed(record, DELIVERY_KEYS,
                 "channelDelivery");
@@ -163,6 +174,10 @@ public final class ManagedChannelRecords {
         boolean pin = switch (line) {
             // A delivery exists only once it is planned; the run block
             // refuses a reserved state with a delivery.
+            //
+            // 日本語
+            // 配送の記録が存在するのは計画の確定後に限る。配送があるのに
+            // 状態が reserved の run ブロックは拒否する。
             case "planned" -> "admitted".equals(state) && settled == 0;
             case "sending" -> inFlight && settled < segments.size();
             case "partial" -> inFlight && settled > 0
@@ -175,6 +190,10 @@ public final class ManagedChannelRecords {
                     && settled < segments.size();
             // A cancellation is always someone's committed act, so the
             // request flag is part of the cancelled fact.
+            //
+            // 日本語
+            // キャンセルは必ず誰かが要求して確定した結果なので、
+            // キャンセル済みの記録には要求フラグも含める。
             case "cancelled" -> "cancelled".equals(state) && settled == 0
                     && record.get("cancelRequested").booleanValue();
             default -> false;
@@ -183,7 +202,7 @@ public final class ManagedChannelRecords {
                 + " does not match its run and segment receipts");
     }
 
-    /** Whether {@code record} may be the first revision of a route. */
+    /** Whether {@code record} may be the first revision of a route. （{@code record} がルートの最初のリビジョンになれるかを判定する。） */
     public static boolean isRouteStart(JsonNode record) {
         return accepts(() -> {
             requireRoute(record);
@@ -194,6 +213,10 @@ public final class ManagedChannelRecords {
     /**
      * Whether {@code record} may open a delivery: planned, without a cancel
      * request, and with no segment proven yet.
+     *
+     * 日本語
+     * {@code record} が配送の最初のリビジョンになれるかを判定する。
+     * 状態が planned で、キャンセル要求がなく、送達を確認済みのセグメントが 1 つもないことが条件。
      */
     public static boolean isDeliveryStart(JsonNode record) {
         return accepts(() -> {
@@ -215,6 +238,11 @@ public final class ManagedChannelRecords {
      * of one route: its identity and scope are fixed, its run moves
      * forward, and only a binding revision one higher than the last may
      * rebind — a rollover never moves the account generation backwards.
+     *
+     * 日本語
+     * {@code next} を同じルートの {@code previous} に続くリビジョンと
+     * して受け付けられるかを判定する。ID とスコープは固定で、run は後戻りしない。再紐付けを許すのは
+     * 紐付けのリビジョンが直前より 1 大きい場合だけで、切り替え時にアカウントの世代が戻ることもない。
      */
     public static boolean isRouteSuccessor(JsonNode previous, JsonNode next) {
         return accepts(() -> {
@@ -258,6 +286,11 @@ public final class ManagedChannelRecords {
      * of one delivery: the plan and its pinned route revision are fixed,
      * each segment's receipt is set once and never rewritten, the cancel
      * request is never revoked, and an ended delivery changes nothing.
+     *
+     * 日本語
+     * {@code next} を同じ配送の {@code previous} に続くリビジョンと
+     * して受け付けられるかを判定する。計画と固定済みのルートリビジョンは変更できない。
+     * 各セグメントの受領記録は一度だけ設定でき、キャンセル要求は取り消せない。配送終了後は何も変更できない。
      */
     public static boolean isDeliverySuccessor(JsonNode previous,
             JsonNode next) {
@@ -307,6 +340,10 @@ public final class ManagedChannelRecords {
             }
             // Leaving unknown takes proof: the partial revision must
             // settle a segment the unknown one did not (decision 5).
+            //
+            // 日本語
+            // unknown から抜けるには根拠が必要。partial のリビジョンで、
+            // unknown の時点で未確定だったセグメントを少なくとも 1 つ確定させる（決定 5）。
             if ("unknown".equals(previous.at("/run/delivery/state").textValue())
                     && "partial".equals(next.at("/run/delivery/state").textValue())
                     && settled(next) <= settled(previous)) {

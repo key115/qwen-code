@@ -9,4 +9,5 @@
  */
 
 // Auto-generated stub — replace with real implementation
+// 自動生成されたスタブ。実際の実装に置き換える。
 export type PasteEvent = any;

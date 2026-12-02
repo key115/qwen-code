@@ -36,6 +36,8 @@ function versionsDiffer(currentVersion: string, latestUpdate: string): boolean {
  * Wraps a promise with a timeout. Rejects with a timeout error if the
  * promise does not settle within `ms` milliseconds.
  */
+// Promise にタイムアウトを設定する。`ms` ミリ秒以内に
+// 完了しなければ、タイムアウトエラーで拒否する。
 function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     const timer = setTimeout(
@@ -63,6 +65,7 @@ export async function checkForUpdates(
       return null;
     }
     // Skip update check when running from source (development mode)
+    // ソースから実行する開発モードでは、更新の確認を省く。
     if (process.env['DEV'] === 'true') {
       return null;
     }

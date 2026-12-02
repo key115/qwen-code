@@ -217,6 +217,8 @@ fn project(branch: Branch) -> Vec<Branch> {
     }
     // All addressable nodes survive projection, so their retained pointers and
     // snapshot indices remain in the same order as the native element cache.
+    // 指定可能なノードはすべて投影後にも残る。そのため、保持したポインターと
+    // スナップショットのインデックスは、ネイティブ要素キャッシュと同じ順序を維持する。
     node.depth = 0;
     vec![Branch {
         node,
@@ -895,6 +897,9 @@ mod approved_regressions {
         // This fixture models an AXSelected-settable item; ba1a833 stores only the
         // combined focusable_or_selectable flag. The final in-module fixture must
         // set the separate captured selectability flag when it is introduced.
+        // このテストデータは AXSelected を設定できる項目を表す。ba1a833 の時点では、
+        // フォーカス可能・選択可能をまとめた focusable_or_selectable フラグだけを保存する。選択可能性を
+        // 単独で記録するフラグを導入したら、モジュール内の最終的なテストデータでそれも設定する。
         let mut item = node("AXGroup", "Inbox", 1, Some(7));
         item.focusable_or_selectable = true;
         item.selectable = true;

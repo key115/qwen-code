@@ -22,10 +22,19 @@ import java.util.TreeSet;
  * semantics, a wall-clock minute a DST gap skipped fires once at the first
  * instant after the gap, and a minute a DST fold repeats fires once, at
  * its first instant (design decision 9).
+ *
+ * H6b の Schedule 定義における実行枠の評価器。IANA タイムゾーンで5フィールドの cron が発火する
+ * 時刻を、指定期間内で分単位に求める。TypeScript 側の managed-automation-slots.ts
+ * も共有フィクスチャ managed-automation-slots-v1 で同じ意味を固定する。UTC の各分を現地時刻に
+ * 変換して Vixie の日指定の規則で照合する。夏時間への移行で飛ばされた分は空白期間の直後に一度
+ * だけ実行し、時刻が巻き戻って重複する分は最初の到来時に一度だけ実行する（設計の決定事項9）。
  */
 public final class CronSlots {
     private static final long MINUTE_MS = 60_000L;
-    /** The offset probe behind a candidate instant; no zone folds twice in it. */
+    /** The offset probe behind a candidate instant; no zone folds twice in it.
+     * 候補時刻から過去にさかのぼってタイムゾーンのオフセットを調べる幅。この範囲で時計が2回巻き
+     * 戻るゾーンはない。
+     */
     private static final int FOLD_PROBE_MINUTES = 180;
     private static final int[][] BOUNDS = {{0, 59}, {0, 23}, {1, 31}, {1, 12},
         {0, 7}};
@@ -35,17 +44,19 @@ public final class CronSlots {
     private CronSlots() {
     }
 
-    /** The compiled cron: matched values per field and the Vixie wild flags. */
+    /** The compiled cron: matched values per field and the Vixie wild flags.
+     * コンパイル済みの cron 式。各フィールドの許容値と Vixie のワイルドカードフラグを持つ。
+     */
     public record Matcher(Set<Integer> minute, Set<Integer> hour,
             Set<Integer> dayOfMonth, Set<Integer> month, Set<Integer> dayOfWeek,
             boolean dayOfMonthWild, boolean dayOfWeekWild) {
     }
 
-    /** The slots of one window, oldest first, and whether the oldest were cut. */
+    /** The slots of one window, oldest first, and whether the oldest were cut. （ある期間の実行枠を古い順に並べたものと、先頭の古い枠を切り捨てたかを表す値。） */
     public record Slots(List<Long> slots, boolean truncated) {
     }
 
-    /** Whether the host's tz database resolves the zone name exactly. */
+    /** Whether the host's tz database resolves the zone name exactly. （ホストのタイムゾーンデータベースでゾーン名を完全一致で解決できるかどうか。） */
     public static Optional<ZoneId> resolve(String timezone) {
         if (timezone == null || !ZoneId.getAvailableZoneIds().contains(timezone)) {
             return Optional.empty();
@@ -53,7 +64,7 @@ public final class CronSlots {
         return Optional.of(ZoneId.of(timezone));
     }
 
-    /** Compiles a five-field cron the H6a contract accepted. */
+    /** Compiles a five-field cron the H6a contract accepted. （H6a の契約で受理された5フィールドの cron 式をコンパイルする。） */
     public static Matcher compile(String cron) {
         String[] fields = cron.split(" ", -1);
         if (fields.length != 5) {
@@ -94,6 +105,8 @@ public final class CronSlots {
                 from = parseLong(range[0], atom);
                 to = parseLong(range[1], atom);
                 // The contract refuses a range that wraps or has equal ends.
+                // 開始値が終了値より大きく、フィールドの上限から下限へ折り返す範囲と、両端が等しい範囲は
+                // 受け付けない。
                 if (!(from < to)) {
                     throw new IllegalArgumentException(
                             "cron atom " + atom + " is not an ascending range.");
@@ -101,6 +114,7 @@ public final class CronSlots {
             } else {
                 from = parseLong(base, atom);
                 // Vixie: `N/step` runs from N to the field maximum.
+                // Vixie の N/step は N からそのフィールドの最大値までを対象とする。
                 to = parts.length == 2 ? max : from;
             }
             if (step < 1 || from < min || to > max || from > to) {
@@ -118,6 +132,8 @@ public final class CronSlots {
         // The contract grammar takes ASCII digits only: Character.isDigit
         // admits (and Long.parseLong resolves) ARABIC-INDIC and other
         // UNICODE digits the paired validators refuse.
+        // 契約の文法が受け付ける数字は ASCII のみである。Character.isDigit と Long.parseLong
+        // はアラビア・インド数字をはじめ、対になる検証器が拒否する Unicode 数字も認識・解析する。
         if (text.isEmpty() || !text.chars()
                 .allMatch(ch -> ch >= '0' && ch <= '9')
                 || text.length() > 10) {
@@ -126,7 +142,7 @@ public final class CronSlots {
         return Long.parseLong(text);
     }
 
-    /** Whether one wall-clock minute matches, under Vixie day semantics. */
+    /** Whether one wall-clock minute matches, under Vixie day semantics. （現地時刻のある1分が Vixie の日指定の規則に一致するかを判定する。） */
     public static boolean matches(Matcher matcher, LocalDateTime wall) {
         if (!matcher.minute().contains(wall.getMinute())
                 || !matcher.hour().contains(wall.getHour())
@@ -144,6 +160,9 @@ public final class CronSlots {
      * The instants in {@code (afterMs, untilMs]} at which the cron fires in
      * the zone, each a whole minute; when the window holds more than
      * {@code limit} slots the oldest are cut.
+     *
+     * 開区間端 afterMs より後、閉区間端 untilMs までの間に、そのゾーンで cron が発火する分境界の
+     * 一覧。枠が limit 件を超えた場合は古い順に切り捨てる。
      */
     public static Slots between(Matcher matcher, ZoneId zone, long afterMs,
             long untilMs, int limit) {
@@ -165,13 +184,17 @@ public final class CronSlots {
         return new Slots(List.copyOf(slots), false);
     }
 
-    /** Whether one whole-minute instant is a slot of the cron in the zone. */
+    /** Whether one whole-minute instant is a slot of the cron in the zone.
+     * 指定した分境界の時刻が、このタイムゾーンで cron の実行枠に当たるかどうか。
+     */
     public static boolean isSlot(Matcher matcher, ZoneId zone, long instantMs) {
         ZonedDateTime wall = at(instantMs, zone);
         int offset = offsetMinutes(wall);
         // A fold repeats wall-clock minutes: this instant is the second
         // reading of its minute when an earlier instant, one pre-transition
         // offset back, read the same wall clock.
+        // 時計の巻き戻しでは同じ現地時刻の分が繰り返される。移行前のオフセットを使って求めた以前の時点で
+        // 同じ現地時刻になっていれば、現在はその分の2回目の到来である。
         int probe = offsetMinutes(at(instantMs - FOLD_PROBE_MINUTES * MINUTE_MS,
                 zone));
         int drop = probe - offset;
@@ -184,6 +207,8 @@ public final class CronSlots {
         }
         // A gap skips wall-clock minutes: the first instant after it fires
         // for any skipped minute the cron names, once.
+        // 時計が進んで現地時刻が飛ぶときは、cron が指定した分がその空白期間にあれば、移行直後の最初の
+        // 時点で一度だけ実行する。
         long local = localMinutes(wall.toLocalDateTime());
         long previous = localMinutes(at(instantMs - MINUTE_MS, zone)
                 .toLocalDateTime());
@@ -196,7 +221,7 @@ public final class CronSlots {
         return false;
     }
 
-    /** The canonical {@code schedule:<slot>} occurrence key of a slot instant. */
+    /** The canonical {@code schedule:<slot>} occurrence key of a slot instant. （接頭辞 schedule: に枠の時刻を続けた正規のオカレンスキー。） */
     public static String occurrenceKey(long slotMs) {
         if (Math.floorMod(slotMs, MINUTE_MS) != 0) {
             throw new IllegalArgumentException("a slot is a whole-minute epoch instant.");

@@ -72,6 +72,7 @@ public final class WorkspaceRuntimeProvisioner implements RuntimeProvisioner {
     @Override
     public RuntimeProvisioner drainProvisioner(RuntimeBindingRecord binding) {
         // The Broker already holds the drain fence and uses the saved boot identity.
+        // Broker はすでに排出処理のフェンスを保持し、保存済みの起動識別情報を使う。
         return delegate.drainProvisioner(binding);
     }
 
@@ -108,6 +109,8 @@ public final class WorkspaceRuntimeProvisioner implements RuntimeProvisioner {
         }
         // A shared (Workspace-isolated) request has no owning Session: the
         // workspace/storage mount mapping itself must still be current.
+        // 共有要求（Workspace 単位の分離）には所有 Session がない。Workspace とストレージのマウント対応
+        // 自体が今も有効である必要がある。
         resolver.requireMountCurrent(request.getScope(), request.getStorageId());
     }
 

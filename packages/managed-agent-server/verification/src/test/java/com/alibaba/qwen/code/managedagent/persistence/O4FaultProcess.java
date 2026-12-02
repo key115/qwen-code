@@ -13,7 +13,9 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 
-/** Child JVM exits only after the parent releases it, or is killed at a durable boundary. */
+/** Child JVM exits only after the parent releases it, or is killed at a durable boundary.
+ * 子 JVM は親から解放されたときだけ終了するか、永続化の境界で強制終了される。
+ */
 public final class O4FaultProcess {
     private O4FaultProcess() {}
     public static void main(String[] args) throws Exception {

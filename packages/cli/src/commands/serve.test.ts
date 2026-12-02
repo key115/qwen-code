@@ -211,6 +211,7 @@ describe('serve command args', () => {
   it('documents the complete IPv4 loopback range', async () => {
     // Remove whitespace before checking so a long option name forcing yargs
     // to wrap the description does not split the CIDR literal across lines.
+    // 長いオプション名に押されて yargs が説明を折り返しても、CIDR のリテラルを正しく比較できるよう、確認前に空白を除く。
     expect((await buildParser().getHelp()).replace(/\s/g, '')).toContain(
       '127.0.0.0/8',
     );
@@ -220,6 +221,8 @@ describe('serve command args', () => {
     // yargs hard-wraps the description column mid-word at its 80-column
     // default, so compare with whitespace and type hints removed. The next
     // row starts with "--", so stale text appended to a row cannot hide.
+    // yargs は既定の80列で説明を単語の途中でも折り返すため、空白と型のヒントを取り除いて比較する。
+    // 次の行は -- で始まるので、行に古い文言が足された場合も見落とさない。
     const squash = (text: string) => text.replace(/\[string\]|\s+/g, '');
     const help = squash(await buildParser().getHelp());
     expect(help).toContain(
@@ -406,6 +409,8 @@ describe('serve command args', () => {
   it('leaves the journal caps undefined unless the operator pins them', () => {
     // Adaptive growth is disabled only for PINNED caps: yargs defaults here
     // would make every unpinned boot look pinned and silently disable it.
+    // 上限に合わせた自動拡張を無効にするのは、その上限を明示的に固定した場合だけ。
+    // ここで yargs の既定値を設定すると、指定していない起動まで固定扱いになり、自動拡張が無効になる。
     const parsed = buildParser().parseSync('');
     expect(parsed['max-journal-events']).toBeUndefined();
     expect(parsed['max-journal-bytes']).toBeUndefined();
@@ -424,6 +429,8 @@ describe('serve command args', () => {
   it('rejects valueless journal cap flags instead of silently unpinning', () => {
     // Presence pins the caps and disables adaptive growth; without nargs a
     // bare flag parses as undefined and the pin never reaches runQwenServe.
+    // オプションを指定すると上限が固定され、自動拡張が無効になる。
+    // nargs がなければ値を付けない指定は undefined になり、runQwenServe に固定の指定が伝わらない。
     for (const input of [
       '--max-journal-events',
       '--max-journal-bytes',
@@ -580,6 +587,8 @@ describe('serve rate limit env parsing', () => {
   // Call this at most once per test: it waits on `toHaveBeenCalled()`, which a
   // previous call in the same test already satisfies, so a second invocation
   // returns before its own args land and assertions read the first call's.
+  // 1つのテストで呼ぶのは1回まで。
+  // 待機条件 toHaveBeenCalled() は1回目の呼び出しで満たされるので、2回目は新しい引数が届く前に戻り、アサーションが最初の引数を読んでしまう。
   async function startServeHandlerWithArgs(args: string) {
     const handler = serveCommand.handler;
     if (!handler) throw new Error('serve handler missing');
@@ -703,6 +712,7 @@ describe('serve rate limit env parsing', () => {
     await startServeHandlerWithArgs('--open-with-auth');
     // Wait out the fire-and-forget handler's browser-open phase so its
     // openBrowserSecurely call cannot land in the next test.
+    // 待ち合わせなしで起動したハンドラーがブラウザーを開き終わるのを待ち、openBrowserSecurely の呼び出しが次のテストに入り込まないようにする。
     await vi.waitFor(() => expect(mockOpenBrowserSecurely).toHaveBeenCalled());
 
     expect(mockApplyOpenWithAuth).toHaveBeenCalledWith(expect.any(Object));
@@ -784,6 +794,8 @@ describe('serve rate limit env parsing', () => {
   it('forwards a single pinned entry cap without the byte cap', async () => {
     // The two conditional spreads are independent; pinning ONE flag must
     // forward it alone. Coupling them would silently drop the pinned cap.
+    // 条件付きで追加する2つのオプションは独立している。
+    // 片方だけを固定したらそれだけを渡す必要があり、両方を同じ条件で扱うと指定済みの上限が失われる。
     mockRunQwenServe.mockResolvedValueOnce({
       url: 'http://127.0.0.1:4170/',
       webShellMounted: false,
@@ -925,6 +937,8 @@ describe('serve rate limit env parsing', () => {
     );
     // Wait out the fire-and-forget handler's pairing phase so it cannot
     // consume the one-shot QR mock the next test installs.
+    // 待ち合わせなしで起動したハンドラーのペアリング処理が終わるのを待つ。
+    // 次のテストが用意した1回限りの QR の代替実装を使ってしまうのを防ぐ。
     await vi.waitFor(() => expect(mockQr.generate).toHaveBeenCalled());
 
     const options = mockRunQwenServe.mock.calls[0]?.[0];
@@ -1021,6 +1035,8 @@ describe('serve rate limit env parsing', () => {
 
     // The flag is what distinguishes the operator's explicit pick from an
     // HTTP-posted string; the service records it as the standing grant.
+    // CLI のフラグによる指定と HTTP で送信された文字列を区別する。
+    // 前者は運用者が明示的に選んだものとして、サービスが継続して使える許可を記録する。
     expect(enable).toHaveBeenCalledWith({
       address: '203.0.113.10',
       allowExplicitAddress: true,
@@ -1037,6 +1053,8 @@ describe('serve rate limit env parsing', () => {
     // No private candidate exists; the escape hatch is exactly the flag the
     // CLI must name. The shared error message stays client-neutral, so the
     // hint is added here and not in NoLanInterfaceError itself.
+    // プライベートアドレスの候補がない場合、使える手段は CLI のフラグなのでその名前を案内する。
+    // 共通の NoLanInterfaceError はどのクライアントでも使えるメッセージにしておき、ヒントはここで加える。
     const enable = vi.fn().mockRejectedValue(
       Object.assign(new Error('No private IPv4 address is available.'), {
         code: 'no_lan_interface',
@@ -1077,6 +1095,8 @@ describe('serve rate limit env parsing', () => {
     // The named address is gone (typo, or the network changed after the hint
     // was read): the retry must not be a blind guess. The shared error stays
     // client-neutral; the candidate list is the CLI-only remedy, added here.
+    // 指定のアドレスが存在しないのは誤入力や案内表示後のネットワーク変更の可能性がある。
+    // 再試行で当てずっぽうの指定をしなくて済むよう、共通エラーはクライアントを限定せず、CLI 専用の対処方法として候補一覧をここで加える。
     const enable = vi
       .fn()
       .mockRejectedValue(
@@ -1125,6 +1145,8 @@ describe('serve rate limit env parsing', () => {
     // public-range intranet — have an EMPTY automatic candidate list; listing
     // only that list would tell the operator nothing about what the host
     // holds. The hint enumerates the acceptance space instead.
+    // --local-control-address を拡張した対象には、VPN のみのホストや公開アドレス帯を使うイントラネットがある。
+    // これらの自動候補一覧は空で、そのままでは利用可能なアドレスが分からないので、案内には実際に指定可能なアドレスを列挙する。
     const stderrWrites: string[] = [];
     vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
     vi.spyOn(process.stderr, 'write').mockImplementation((chunk) => {
@@ -1335,6 +1357,8 @@ describe('serve rate limit env parsing', () => {
     // Without this, deleting the `memoryPressureMode` line in the handler
     // leaves every other suite green: the fast path parses the flag in its
     // own module, and the status builder supplies the same default itself.
+    // この検証がないと、ハンドラーから memoryPressureMode の行を削除しても他のテストがすべて通る。
+    // 高速経路は自身のモジュールでフラグを解析し、状態の組み立て処理は同じ既定値を自分で補うため。
     mockRunQwenServe.mockResolvedValueOnce({
       url: 'http://127.0.0.1:4170/',
       webShellMounted: false,
@@ -1445,6 +1469,7 @@ describe('serve rate limit env parsing', () => {
     });
     // The runtime snapshots process.env for every process it starts, so the
     // pair must already be gone when it begins.
+    // ランタイムはプロセスを起動するたびに process.env を複製するため、開始時点ですでにこの2つを取り除いておく。
     let brokerEnvAtRuntimeStart: Array<string | undefined> = [];
     mockRunQwenServe.mockImplementationOnce(async () => {
       brokerEnvAtRuntimeStart = [
@@ -1492,6 +1517,7 @@ describe('serve rate limit env parsing', () => {
       managedRuntimeBrokerToken: 'flag-broker-secret',
     });
     // The unused environment copy is removed too.
+    // 使っていない環境変数のコピーも取り除く。
     expect(process.env['QWEN_MANAGED_RUNTIME_BROKER_TOKEN']).toBeUndefined();
     const stderr = stderrWrites.join('');
     expect(stderr).toContain(
@@ -1646,6 +1672,9 @@ describe('serve startup import boundary', () => {
   // so this wait is CPU-bound, not a fixed cost: measured 12s on an idle host
   // and 88s on a shared one running several jobs at once. RUNNER_NAME is unset
   // on some shared pools, so the budget cannot be keyed to it.
+  // 開発用の起動経路はデーモンが待ち受ける前に初回の tsx 変換を行う。
+  // 待ち時間は CPU 負荷次第で、実測はアイドルのホストで12秒、複数のジョブを実行する共用ホストで88秒だった。
+  // 共有プールでも RUNNER_NAME が未設定の場合があるので、それを基準に制限時間を決められない。
   const startupMs = 180_000;
   const testMs = 200_000;
 
@@ -1724,6 +1753,7 @@ describe('serve startup import boundary', () => {
           signalProcessTree('SIGTERM');
         } catch {
           // Process may have already exited.
+          // プロセスがすでに終了している場合がある。
         }
         if (!childExited) {
           await waitForExit(2_000);
@@ -1733,6 +1763,7 @@ describe('serve startup import boundary', () => {
             signalProcessTree('SIGKILL');
           } catch {
             // Process may have already exited.
+            // プロセスがすでに終了している場合がある。
           }
           if (!childExited) {
             await waitForExit(2_000);

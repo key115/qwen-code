@@ -12,6 +12,10 @@ import { LspConfigWatcher } from './lsp-config-watcher.js';
 
 // Keep chokidar fully in-process so watcher lifecycle tests can trigger file
 // events deterministically without arming real filesystem watchers.
+//
+// 日本語
+// chokidar を完全にプロセス内で扱い、監視のライフサイクルのテストで
+// 実際のファイル監視を起動せず決まった順にファイルイベントを発生させる。
 const chokidarMock = vi.hoisted(() => {
   const handlers = new Map<string, (...args: unknown[]) => void>();
   const watcher = {
@@ -45,6 +49,11 @@ vi.mock('@qwen-code/qwen-code-core', async (importOriginal) => ({
 // The watcher intentionally keeps its refresh pipeline private. These tests
 // exercise it directly to cover semantic diffing and timeout behavior without
 // waiting on real chokidar scheduling.
+//
+// 日本語
+// 監視処理は更新の一連の処理を意図的に外部公開しない。
+// ここではその処理を直接検証し、chokidar の実際のスケジューリングを待たずに
+// 意味のある差分の検出とタイムアウト時の動作を確認する。
 type TestableWatcher = {
   listener?: (event: unknown) => void | Promise<void>;
   handleChange(): Promise<void>;
@@ -118,6 +127,9 @@ describe('LspConfigWatcher', () => {
     });
 
     // Dropping the BOM leaves the same config, so nothing is reloaded.
+    //
+    // 日本語
+    // BOM を除いても設定の内容は同じなので、再読み込みは行わない。
     fs.writeFileSync(configPath, '{"typescript":{"command":"tsserver"}}');
     await watcher.handleChange();
     expect(listener).toHaveBeenCalledTimes(1);
@@ -125,6 +137,10 @@ describe('LspConfigWatcher', () => {
 
   // Invalid JSON should be visible to the user, but it must not replace the
   // current runtime state. A later delete still needs to reconcile to empty.
+  //
+  // 日本語
+  // 不正な JSON はユーザーに通知するが、現在の実行時の状態と
+  // 置き換えてはいけない。その後に削除された場合は、空の状態を反映する。
   it('notifies invalid config and notifies on later deletion', async () => {
     const dir = makeTempDir();
     const configPath = path.join(dir, '.lsp.json');
@@ -363,6 +379,10 @@ describe('LspConfigWatcher', () => {
 
   // Listener timeout is the isolation boundary between file watching and the
   // running CLI session: a hung reload callback should be logged and swallowed.
+  //
+  // 日本語
+  // リスナーのタイムアウトはファイル監視を稼働中の CLI セッションから隔離する境界。
+  // 再読み込みのコールバックが止まったら、ログに残し、以降の監視を妨げない。
   it('times out a hanging listener without throwing', async () => {
     vi.useFakeTimers();
     const dir = makeTempDir();

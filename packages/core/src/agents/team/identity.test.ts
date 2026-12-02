@@ -37,6 +37,9 @@ const LEADER_IDENTITY: TeammateIdentity = {
 
 describe('identity', () => {
   // ─── Outside any context ────────────────────────────────────
+  //
+  // 日本語
+  // コンテキストの外
 
   describe('outside teammate context', () => {
     it('getTeammateContext returns undefined', () => {
@@ -69,6 +72,9 @@ describe('identity', () => {
   });
 
   // ─── runWithTeammateIdentity ────────────────────────────────
+  //
+  // 日本語
+  // runWithTeammateIdentity による実行
 
   describe('runWithTeammateIdentity', () => {
     it('provides identity inside callback', () => {
@@ -118,6 +124,9 @@ describe('identity', () => {
         });
 
         // Outer context restored
+        //
+        // 日本語
+        // 外側のコンテキストを復元します。
         expect(getAgentName()).toBe('worker');
       });
     });
@@ -132,6 +141,9 @@ describe('identity', () => {
         });
         expect(seen).toBe(false);
         // The caller's own context is untouched.
+        //
+        // 日本語
+        // 呼び出し元自身のコンテキストには影響しません。
         expect(getAgentName()).toBe('worker');
       });
     });
@@ -142,6 +154,9 @@ describe('identity', () => {
   });
 
   // ─── Raw store access ──────────────────────────────────────
+  //
+  // 日本語
+  // ストアへの直接アクセス
 
   describe('teammateIdentityStore', () => {
     it('is an AsyncLocalStorage instance', () => {

@@ -294,6 +294,7 @@ class SessionWorktreeGitTest {
         Path container = Files.createDirectory(root.resolve(SessionWorktreeGit.CONTAINER));
         Files.write(container.resolve(plan.worktreeId() + ".json"), new ObjectMapper().writeValueAsBytes(plan));
         // Own the checkout directly: a failed worktree add removes its partial files.
+        // チェックアウトを直接所有する。worktree add に失敗すると、作りかけのファイルが削除される。
         run(repository, "worktree", "add", "--no-checkout", "-b", plan.branch(),
                 "--", target(plan).toString(), plan.baseCommit());
         Process checkout = new ProcessBuilder("git", "-c", "core.hooksPath=/dev/null", "-C", target(plan).toString(),

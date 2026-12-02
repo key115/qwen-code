@@ -3,6 +3,12 @@
 //! The agent may propose this file, but selecting and approving it is a
 //! launcher responsibility. The manifest only narrows the built-in,
 //! managed, and user policy layers; it cannot introduce unreviewed tools.
+//!
+//! 信頼済みのデーモン起動時に読み込む、変更不能な機能マニフェスト。
+//!
+//! エージェントはこのファイルを提案できるが、選択と承認はランチャーが
+//! 担う。マニフェストができるのは組み込み・管理者・利用者の
+//! 各ポリシーをさらに絞ることだけで、未レビューのツールは導入できない。
 
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
@@ -114,6 +120,10 @@ impl SessionManifest {
     /// Enforce resource fields for adapters that have completed migration.
     /// An allow-list entry for a tool never implies access to an undeclared
     /// browser process, native window, or origin.
+    ///
+    /// 移行が完了したアダプターにはリソースフィールドの制約を適用する。
+    /// ツールが許可リストに入っていても、未宣言のブラウザープロセス、
+    /// ネイティブウィンドウ、オリジンへのアクセスは許可しない。
     pub fn authorize_call(&self, tool: &str, args: &serde_json::Value) -> Result<(), String> {
         match tool {
             "browser_prepare"
@@ -153,6 +163,8 @@ impl SessionManifest {
     }
 
     /// Validate a live top-level document after redirects and before input.
+    ///
+    /// リダイレクト後、入力の送信前に、現在のトップレベル文書を検証する。
     pub fn authorize_browser_url(&self, raw: &str) -> Result<(), String> {
         let origin = canonical_origin(raw)?;
         if self.browser_origins.contains(&origin) {
@@ -165,6 +177,10 @@ impl SessionManifest {
     /// Match the implementation-attested resource of an active adapter
     /// against the immutable capability manifest. A tool allow-list entry alone
     /// never widens the resources approved at launch.
+    ///
+    /// 有効なアダプターの実装が確認したリソースを、変更不能な機能
+    /// マニフェストと照合する。ツールが許可リストに入っているだけ
+    /// で、起動時に承認したリソースの範囲が広がることはない。
     pub fn authorize_protected_resource(
         &self,
         adapter_id: &str,
@@ -194,6 +210,11 @@ impl SessionManifest {
                 // argument. Require the immutable manifest's display grant
                 // directly instead of keying enforcement on a field the tool
                 // can never send.
+                // `escalate_session` はブラウザー限定の
+                // セッションを必ずデスクトップスコープへ拡張し、
+                // 呼び出し元が capture_scope を選ぶ引数はない。
+                // ツールから送れないフィールドで判断せず、変更不能な
+                // マニフェストのディスプレイに対する許可を直接求める。
                 "session_capture_scope" => self.desktop_display.then_some(()).ok_or_else(|| {
                     "desktop capture escalation is outside the capability manifest".to_owned()
                 }),
@@ -408,6 +429,9 @@ impl SessionManifest {
             // The exact dependency and confirmation bit are fixed by the
             // typed install_ffmpeg route; the manifest's tool allow is the
             // reviewed bounded decision.
+            // 必要な依存関係と確認フラグは型付きの install_ffmpeg
+            // 経路で確定する。マニフェストのツール許可が、
+            // レビュー済みの範囲に限定した判断を表す。
             "dependency_install" => Ok(()),
             _ => Err(format!(
                 "file resource kind '{kind}' is outside the capability manifest"
@@ -443,6 +467,8 @@ impl SessionManifest {
     }
 
     /// Check the optional idle lease without refreshing it.
+    ///
+    /// 任意のアイドルリースを、有効期間を更新せずに確認する。
     pub fn check_lifetime(&self) -> Result<(), String> {
         if self.is_expired() {
             return Err("capability manifest expired".to_owned());
@@ -464,6 +490,10 @@ impl SessionManifest {
     /// Refresh the capability-manifest idle lease only after a call passed every
     /// manifest decision and resource check. Once the idle lease expires it is
     /// terminal for this daemon instance; a tool call cannot revive it.
+    ///
+    /// マニフェストのすべての判断とリソース検査を呼び出しが通過してから、
+    /// 機能マニフェストのアイドルリースを更新する。一度期限が切れたら、この
+    /// デーモンインスタンスでは失効が確定し、ツール呼び出しで復活させることはできない。
     pub fn commit_authorized_dispatch(&self) -> Result<(), String> {
         self.check_lifetime()?;
         let Some(idle_timeout) = self.idle_timeout else {
@@ -480,6 +510,8 @@ impl SessionManifest {
     }
 
     /// Compatibility alias retained for downstream callers during migration.
+    ///
+    /// 移行期間中、下流の呼び出し元向けに残す互換用の別名。
     pub fn authorize_dispatch(&self) -> Result<(), String> {
         self.commit_authorized_dispatch()
     }
@@ -706,6 +738,9 @@ fn load_configured_manifest() -> Result<Option<SessionManifest>, String> {
 
 /// Load and validate an immutable capability manifest for a trusted
 /// runtime/session constructor.
+///
+/// 信頼済みランタイムまたはセッションのコンストラクター用に、
+/// 変更不能な機能マニフェストを読み込んで検証する。
 pub fn load_manifest(path: &Path) -> Result<SessionManifest, String> {
     let bytes = std::fs::read(path).map_err(|error| {
         format!(
@@ -1238,6 +1273,8 @@ fn canonical_manifest_path(path: &Path) -> Result<String, String> {
     }
     // Follow a symlinked deepest ancestor (macOS `/tmp` -> `/private/tmp`);
     // `canonicalize` below records its resolved target.
+    // 最も深い既存の祖先がシンボリックリンクならたどる（macOS の `/tmp`
+    // → `/private/tmp`）。下の `canonicalize` が解決後のパスを記録する。
     let metadata = std::fs::metadata(existing).map_err(|error| error.to_string())?;
     if !metadata.is_dir() {
         return Err("deepest existing ancestor is not a directory".to_owned());

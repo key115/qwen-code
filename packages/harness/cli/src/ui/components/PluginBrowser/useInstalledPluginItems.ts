@@ -38,6 +38,7 @@ function buildUnifiedList(
     installedState = loadInstalledPluginsFromDisk();
   } catch {
     // Runtime-only plugins can still be rendered if installed state is bad.
+    // インストール状態の記録に問題があっても、実行時に読み込まれているプラグインは表示できる。
   }
 
   return createCorePluginManager(undefined, {
@@ -77,6 +78,7 @@ export function useInstalledPluginItems({
   }, []);
 
   // All loaded plugins
+  // 読み込み済みのすべてのプラグイン
   const allPlugins = useMemo(
     () => config?.getPlugins?.() ?? [],
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -84,6 +86,7 @@ export function useInstalledPluginItems({
   );
 
   // Plugin errors from Config (populated during load/reload)
+  // 読み込みや再読み込み時に Config に記録したプラグインエラー。
   const pluginErrors = useMemo<PluginError[]>(
     () => config?.getPluginErrors?.() ?? [],
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -97,6 +100,8 @@ export function useInstalledPluginItems({
 
   // MCP connections settle (and can reconnect) while this dialog is open;
   // re-read them on manager updates instead of showing the mount-time snapshot.
+  // ダイアログを開いている間にも MCP の接続が完了したり再接続したりする。
+  // マウント時の情報を表示し続けず、マネージャーの更新時に状態を読み直す。
   const [mcpStatusNonce, setMcpStatusNonce] = useState(0);
   const mcpStatusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => {

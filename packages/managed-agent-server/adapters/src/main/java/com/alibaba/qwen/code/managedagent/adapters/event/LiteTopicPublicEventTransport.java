@@ -42,6 +42,20 @@ import java.util.function.BiFunction;
  * notice only delays a materialization. A Session with no workspace yet
  * (neither a binding nor a journal) has no envelope identity; its rows are
  * left to the scheduled SQL pass.
+ *
+ * 日本語
+ * 公開 {@code managed_agent_event} ストリームを {@code public_event}
+ * エンベロープとして Session ごとの LiteTopic に公開する（設計
+ * 2026-10-04-managed-agent-event-transport、段階 MQ2c）。
+ * MQ1 のコミット後の接続点を通る 2 つ目の EventTransport の配信経路である。
+ * Session のジャーナルと公開エンベロープは同じ LiteTopic を使い、{@code stream} で区別する。
+ *
+ * <p>コミット中のスレッドでバッチを受け取るため、このアダプターは上限付きの単一スレッドキューにバッチを
+ * コピーするだけにする。エンベロープの生成には、公開レコードにない Session のワークスペース紐付けの読み取りと、
+ * レコードのダイジェスト計算が必要だが、どちらもローカルのコミット後 SSE を遅らせてはならない。キューが満杯なら、
+ * 再生時に特定できる識別情報をログに残してバッチを破棄する。利用側は SQL と照合でき、通知の欠落は具体化を
+ * 遅らせるだけなので、配信は一貫して可能な範囲で行う。紐付けもジャーナルもなく、ワークスペースがまだ決まっていない
+ * Session にはエンベロープの識別情報がないため、そのレコードは SQL の定期処理に委ねる。
  */
 public class LiteTopicPublicEventTransport implements EventTransport, Closeable {
     private static final Logger LOG = LoggerFactory.getLogger(
@@ -58,6 +72,11 @@ public class LiteTopicPublicEventTransport implements EventTransport, Closeable 
     // Found workspaces only, which never change; a Session without one yet is
     // looked up again, since its journal may appear later. Read and written
     // only by the executor's single thread.
+    //
+    // 日本語
+    // 一度確定したワークスペースは変わらないので、見つかったものだけを保持する。
+    // まだ見つからない Session は後からジャーナルが現れ得るため、
+    // 再度照会する。読み書きするのはエグゼキューターの単一スレッドだけである。
     private final Map<String, String> workspaceCache = new LinkedHashMap<>(
             16, 0.75F, true) {
         @Override
@@ -77,6 +96,9 @@ public class LiteTopicPublicEventTransport implements EventTransport, Closeable 
     }
 
     // The executor is injectable so a test can distribute synchronously.
+    //
+    // 日本語
+    // テストが配信を同期的に実行できるよう、エグゼキューターを注入可能にする。
     LiteTopicPublicEventTransport(Producer producer,
             ClientServiceProvider provider, String topic, ObjectMapper mapper,
             BiFunction<String, String, Optional<String>> workspaces,
@@ -89,7 +111,7 @@ public class LiteTopicPublicEventTransport implements EventTransport, Closeable 
         this.executor = executor;
     }
 
-    /** Stops the distribution thread; the shared producer is the config's. */
+    /** Stops the distribution thread; the shared producer is the config's. （配信スレッドを停止する。共有プロデューサーは構成側が所有する。） */
     @Override
     public void close() {
         if (executor instanceof ExecutorService service) {
@@ -108,6 +130,9 @@ public class LiteTopicPublicEventTransport implements EventTransport, Closeable 
             return;
         }
         // The seam lends the list for the duration of the call only.
+        //
+        // 日本語
+        // リストはこの呼び出しの間だけ借り受ける。
         List<EventRecord> batch = List.copyOf(events);
         try {
             executor.execute(() -> distribute(batch));
@@ -136,6 +161,10 @@ public class LiteTopicPublicEventTransport implements EventTransport, Closeable 
             } catch (RuntimeException failure) {
                 // The cause's class only: a contract or JSON message may quote
                 // the row, and the body never leaves the SQL record.
+                //
+                // 日本語
+                // 原因となった例外のクラスだけを残す。契約や JSON のエラーメッセージには
+                // レコード内容が引用され得るため、本文は SQL レコード外に出さない。
                 LOG.warn("could not derive the public_event envelope"
                         + " tenant={} session={} sequence={} eventId={}"
                         + " cause={}", event.tenantId(), event.sessionId(),

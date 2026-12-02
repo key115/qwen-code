@@ -67,6 +67,7 @@ describe('getToolGroupBorderAppearance', () => {
     );
 
     // It should match the pendingItem appearance
+    // pendingItem の見た目と一致すること。
     expect(appearance.borderColor).toBe(theme.status.warning);
     expect(appearance.borderDimColor).toBe(true);
   });

@@ -21,6 +21,11 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 // plain (or merely quoted) map key — legacy/v1 binds as legacyv1 — and the
 // ring then matches no persisted row. This pins the documented bracket
 // shape from the YAML loader through property binding to the protector.
+// 鍵ローテーションの手順書では、previous-credential-keys の項目に Spring の角括弧形式を使う。
+// 既存のキー ID にスラッシュ、コロン、空白がある場合、通常のマップキーにすると引用符で囲んでも、
+// 緩いバインダーが黙って正規化する。例えば legacy/v1 が legacyv1 となり、キーリングが保存済みのどの
+// 行にも一致しなくなる。YAML の読み込みからプロパティのバインド、保護処理まで、手順書の角括弧形式を
+// 検証する。
 class RuntimeBrokerBracketKeyBindingTest {
     @Test
     void bindsBracketWrappedPreviousKeysByTheirExactId() throws Exception {
@@ -54,6 +59,8 @@ class RuntimeBrokerBracketKeyBindingTest {
 
         // A ring bound this way reads rows written under the original ID
         // and keeps writing under the active one.
+        // この形式でバインドしたキーリングは元の ID で書かれた行を読み取れ、新規の書き込みには引き続き
+        // 現在の有効な ID を使う。
         AesGcmSecretProtector protector = AesGcmSecretProtector.fromBase64(
                 "reference-v2",
                 "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",

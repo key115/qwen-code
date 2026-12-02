@@ -206,6 +206,8 @@ final class AgentStoreRows {
                     (rows, rowNumber) -> {
                         // H2 can retain pre-wait outer-join values after locking the Session.
                         // Read its stream only after acquiring that lock.
+                        // H2 は Session ロック取得後も、ロック待ち前の外部結合の値を保持し得る。
+                        // ストリームはそのロックを取得してから読み取る。
                         List<StreamCounters> streams = jdbc.query(
                                 "SELECT last_sequence, replay_floor_sequence, gmt_modified FROM ma_event_stream"
                                         + " WHERE tenant_id = ? AND session_id = ? AND stream_kind ="
@@ -312,6 +314,8 @@ final class AgentStoreRows {
     // The cwd columns arrive with V46; an operation read against an
     // additive-upgrade schema that predates them must treat the columns as
     // absent instead of erroring the whole query.
+    // cwd の列は V46 で導入される。追加型アップグレードの途中でこれらの列がまだないスキーマから操作を
+    // 読むときは、クエリ全体をエラーにせず、列が存在しないものとして扱う。
     static String additiveString(ResultSet result,
             String name) throws SQLException {
         return hasColumn(result, name) ? result.getString(name) : null;

@@ -17,10 +17,17 @@ import { Event } from './event.js';
  * Bubbles from the deepest hit node up through parentNode. Call
  * stopImmediatePropagation() to prevent ancestors' onClick from firing.
  */
+// マウス追跡を有効にした AlternateScreen 内で、ドラッグを伴わずに左ボタンを離すと発火するクリックイベント。
+// 最深の対象ノードから parentNode を伝って上へ伝播する。
+// 祖先の onClick を発火させたくないときは stopImmediatePropagation() を呼ぶ。
 export class ClickEvent extends Event {
   /** 0-indexed screen column of the click */
+  // クリックされた画面の列番号。
+  // 0 から数える。
   readonly col: number;
   /** 0-indexed screen row of the click */
+  // クリックされた画面の行番号。
+  // 0 から数える。
   readonly row: number;
 
   /**
@@ -29,6 +36,9 @@ export class ClickEvent extends Event {
    * ignore clicks on blank space to the right of text, so accidental
    * clicks on empty terminal space don't toggle state.
    */
+  // クリックしたセルに表示内容がなければ true。
+  // 画面バッファーで未書き込みのセルは格納された 2 語がともに 0。
+  // この値を見れば、本文の右側の空白を誤ってクリックしても状態が切り替わらないようにできる。
   readonly cellIsBlank: boolean;
 
   constructor(col: number, row: number, cellIsBlank: boolean) {

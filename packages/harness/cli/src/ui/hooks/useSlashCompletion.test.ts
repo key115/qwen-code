@@ -19,17 +19,19 @@ import {
 import type { Suggestion } from '../components/SuggestionsDisplay.js';
 
 // Test utility type and helper function for creating test SlashCommands
+// テスト用の SlashCommands を作るための型とヘルパー関数です。
 type TestSlashCommand = Omit<SlashCommand, 'kind'> &
   Partial<Pick<SlashCommand, 'kind'>>;
 
 function createTestCommand(command: TestSlashCommand): SlashCommand {
   return {
-    kind: CommandKind.BUILT_IN, // default for tests
+    kind: CommandKind.BUILT_IN, // default for tests（テストの既定値です。）
     ...command,
   };
 }
 
 // Track AsyncFzf constructor calls for cache testing
+// キャッシュをテストするため、AsyncFzf のコンストラクター呼び出しを記録します。
 let asyncFzfConstructorCalls = 0;
 const resetConstructorCallCount = () => {
   asyncFzfConstructorCalls = 0;
@@ -40,11 +42,15 @@ const getConstructorCallCount = () => asyncFzfConstructorCalls;
 // Note: This is a simplified reimplementation that may diverge from real fzf behavior.
 // Integration tests in useSlashCompletion.integration.test.ts use the real fzf library
 // to catch any behavioral differences and serve as our "canary in a coal mine."
+// あいまい一致を再現するロジックを一か所にまとめます。
+// 簡略化した実装のため、実際の fzf と挙動が異なる可能性があります。
+// useSlashCompletion.integration.test.ts では実際の fzf を使い、そうした違いを検出します。
 
 let deferredMatch: { resolve: (val?: unknown) => void } | null = null;
 
 export const resolveMatch = async () => {
   // Wait up to 1s for deferredMatch to be set by the hook
+  // フックが deferredMatch を設定するまで最大1秒待ちます。
   const start = Date.now();
   while (!deferredMatch && Date.now() - start < 1000) {
     await new Promise((resolve) => setTimeout(resolve, 10));
@@ -72,6 +78,7 @@ function simulateFuzzyMatching(items: readonly SimItem[], query: string) {
       const lowerItem = item.searchText.toLowerCase();
 
       // Exact match gets highest score
+      // 完全一致には最高点を付けます。
       if (lowerItem === lowerQuery) {
         results.push({
           item,
@@ -84,6 +91,7 @@ function simulateFuzzyMatching(items: readonly SimItem[], query: string) {
       }
 
       // Prefix match gets high score
+      // 前方一致には高い点数を付けます。
       if (lowerItem.startsWith(lowerQuery)) {
         results.push({
           item,
@@ -96,6 +104,7 @@ function simulateFuzzyMatching(items: readonly SimItem[], query: string) {
       }
 
       // Fuzzy matching: check if query chars appear in order
+      // あいまい一致では、検索語の文字が同じ順序で現れるか確認します。
       let queryIndex = 0;
       let score = 0;
       for (
@@ -105,11 +114,12 @@ function simulateFuzzyMatching(items: readonly SimItem[], query: string) {
       ) {
         if (lowerItem[i] === lowerQuery[queryIndex]) {
           queryIndex++;
-          score += 10 - i; // Earlier matches get higher scores
+          score += 10 - i; // Earlier matches get higher scores（一致位置が先頭に近いほど高い点数を付けます。）
         }
       }
 
       // If all query characters were found in order, include this item
+      // 検索語の文字がすべて順番どおりに見つかったら、この項目を結果に含めます。
       if (queryIndex === lowerQuery.length) {
         results.push({
           item,
@@ -123,6 +133,7 @@ function simulateFuzzyMatching(items: readonly SimItem[], query: string) {
   }
 
   // Sort by score descending (better matches first)
+  // 点数の降順で並べ、一致の度合いが高いものを先にします。
   results.sort((a, b) => b.score - a.score);
   return new Promise((resolve) => {
     deferredMatch = {
@@ -134,6 +145,7 @@ function simulateFuzzyMatching(items: readonly SimItem[], query: string) {
 }
 
 // Mock the fzf module to provide a working fuzzy search implementation for tests
+// テストであいまい検索を利用できるよう、動作する検索処理を持つモックに fzf モジュールを差し替えます。
 vi.mock('fzf', async () => {
   const actual = await vi.importActual<typeof import('fzf')>('fzf');
   return {
@@ -153,6 +165,7 @@ vi.mock('fzf', async () => {
 });
 
 // Default mock behavior helper - now uses centralized logic
+// 共通の照合処理を使う、モックの既定動作用ヘルパーです。
 const createDefaultAsyncFzfMock =
   () => (items: readonly SimItem[], _options: unknown) => {
     asyncFzfConstructorCalls++;
@@ -167,6 +180,7 @@ const createDefaultAsyncFzfMock =
   };
 
 // Export test utilities
+// テスト用のユーティリティーを公開します。
 export {
   resetConstructorCallCount,
   getConstructorCallCount,
@@ -174,6 +188,7 @@ export {
 };
 
 // Test harness to capture the state from the hook's callbacks.
+// フックのコールバックから状態を取得するテスト用の仕組みです。
 function useTestHarnessForSlashCompletion(
   enabled: boolean,
   query: string | null,
@@ -212,6 +227,7 @@ function useTestHarnessForSlashCompletion(
 
 describe('useSlashCompletion', () => {
   // A minimal mock is sufficient for these tests.
+  // これらのテストには最小限のモックで十分です。
   const mockCommandContext = {} as CommandContext;
 
   describe('Top-Level Commands', () => {
@@ -462,8 +478,10 @@ describe('useSlashCompletion', () => {
 
       await waitFor(() => {
         // All three should match 'review' in our fuzzy mock or as prefix/exact
+        // 3件とも、モックのあいまい一致、前方一致、完全一致のいずれかで 'review' に一致するはずです。
         expect(result.current.suggestions.length).toBe(3);
         // 'review' should be first because it is an exact match
+        // 'review' は完全一致なので、先頭に来るはずです。
         expect(result.current.suggestions[0].label).toBe('review');
 
         const labels = result.current.suggestions.map((s) => s.label);
@@ -534,6 +552,7 @@ describe('useSlashCompletion', () => {
 
       await waitFor(() => {
         // 'help' should be first because '?' is an exact altName match
+        // '?' は altName に完全一致するため、'help' が先頭になるはずです。
         expect(result.current.suggestions[0].label).toBe('help');
         expect(result.current.isPerfectMatch).toBe(true);
       });
@@ -565,9 +584,11 @@ describe('useSlashCompletion', () => {
 
       await waitFor(() => {
         // Should show 'chat' as the suggestion, NOT its subcommands
+        // サブコマンドは表示せず、'chat' が候補に出ることを確認します。
         expect(result.current.suggestions).toHaveLength(1);
         expect(result.current.suggestions[0].label).toBe('chat');
         // completionStart should be at 1 (to replace 'chat')
+        // 'chat' を置き換えられるよう、completionStart は1になるはずです。
         expect(result.current.completionStart).toBe(1);
       });
       unmount();
@@ -578,7 +599,7 @@ describe('useSlashCompletion', () => {
         createTestCommand({
           name: 'stats',
           description: 'Check session stats',
-          action: vi.fn(), // Has action
+          action: vi.fn(), // Has action（実行アクションがあります。）
           subCommands: [
             createTestCommand({
               name: 'session',
@@ -601,9 +622,12 @@ describe('useSlashCompletion', () => {
 
       await waitFor(() => {
         // Should show 'stats' as the suggestion, NOT 'session'
+        // 候補には 'stats' が表示されるはずです。
+        // 'session' は表示されません。
         expect(result.current.suggestions).toHaveLength(1);
         expect(result.current.suggestions[0].label).toBe('stats');
         // isPerfectMatch should be true because it has an action
+        // 実行アクションがあるため、isPerfectMatch は true になるはずです。
         expect(result.current.isPerfectMatch).toBe(true);
       });
       unmount();
@@ -635,6 +659,9 @@ describe('useSlashCompletion', () => {
       // Tab always leaves a trailing space. The sub-commands stay listed for
       // discovery, while the perfect match keeps Enter on `/memory` itself
       // until the user arrows down to one of them.
+      // Tab で補完すると末尾に必ず空白が入ります。
+      // サブコマンドは見つけやすいように表示し続けます。
+      // 下矢印でサブコマンドに移動するまでは、完全一致した /memory 自体が Enter の実行対象です。
       const slashCommands = [
         createTestCommand({
           name: 'memory',
@@ -699,6 +726,8 @@ describe('useSlashCompletion', () => {
       // useCommandParser runs unconditionally, so a disabled hook must not
       // report a slash-command verdict — `query` belongs to another completion
       // mode (e.g. an `@` path fragment) in that state.
+      // useCommandParser は無条件に動くため、フックが無効な間はスラッシュコマンドの判定結果を返さないようにします。
+      // query は @ 付きパスの途中入力など、別の補完モードで使われています。
       const slashCommands = [
         createTestCommand({
           name: 'plugins',
@@ -727,6 +756,7 @@ describe('useSlashCompletion', () => {
     it('should not treat a non-runnable parent followed by a space as a perfect match', async () => {
       // No action means the parent cannot be executed on its own, so Enter
       // must stay with the sub-command list.
+      // 実行アクションを持たない親は単独で実行できないため、Enter の対象はサブコマンド一覧に留めます。
       const slashCommands = [
         createTestCommand({
           name: 'chat',
@@ -868,6 +898,8 @@ describe('useSlashCompletion', () => {
       await waitFor(() => {
         // 'stats' should be first because 'stat' is a prefix match on its name
         // while 'footer' only matches 'stat' via its alias 'statusline'
+        // 'stat' は名前 'stats' の前方に一致します。
+        // 一方、'footer' は別名 'statusline' を通じてのみ一致するため、'stats' が先頭になるはずです。
         expect(result.current.suggestions[0].label).toBe('stats');
         expect(result.current.suggestions[1].label).toBe('footer');
       });
@@ -948,6 +980,7 @@ describe('useSlashCompletion', () => {
       await resolveMatch();
 
       // Should verify that we see BOTH 'memory' and 'memory-leak'
+      // 'memory' と 'memory-leak' の両方が表示されることを確認します。
       await waitFor(() => {
         expect(result.current.suggestions).toHaveLength(2);
         expect(result.current.suggestions).toEqual(
@@ -1420,6 +1453,7 @@ describe('useSlashCompletion', () => {
       });
 
       // Normal path: completion inserts the canonical internal name.
+      // 通常の経路では、補完によって正式な内部名が挿入されます。
       const suggestion = result.current.suggestions[0];
       expect(suggestion.value).toBe('mcp__test-server__test-prompt');
       expect(result.current.getCommandFromSuggestion(suggestion)).toBe(
@@ -1429,6 +1463,7 @@ describe('useSlashCompletion', () => {
       // Fallback path: a suggestion whose value carries the display form
       // (e.g. a manually typed display name) still resolves via the
       // second-pass displayName lookup.
+      // フォールバック経路では、手入力した表示名など、候補の値が表示形式であっても、2回目の displayName 検索で解決できます。
       expect(
         result.current.getCommandFromSuggestion({
           ...suggestion,
@@ -1441,6 +1476,7 @@ describe('useSlashCompletion', () => {
     it('should prefer a canonical name match over an earlier displayName match', async () => {
       // A non-MCP command whose displayName collides with another command's
       // canonical name and precedes it in the list must not win the lookup.
+      // 他のコマンドの正式名と displayName が同じ MCP 以外のコマンドは、リスト内で先にあっても検索結果に優先されないことを確認します。
       const shadowingCommand = createTestCommand({
         name: 'alpha',
         displayName: 'clear',
@@ -1504,6 +1540,7 @@ describe('useSlashCompletion', () => {
       await waitFor(() => {
         expect(result.current.isPerfectMatch).toBe(true);
         // Completion range must span the whole merged token after the slash.
+        // 補完で置き換える範囲には、スラッシュの後に結合されたトークン全体を含める必要があります。
         expect(result.current.completionStart).toBe(1);
         expect(result.current.completionEnd).toBe(query.length);
       });
@@ -1630,20 +1667,24 @@ describe('useSlashCompletion', () => {
     );
 
     // Clear any initial calls
+    // 初期化時の呼び出し履歴を消去します。
     mockSetSuggestions.mockClear();
     mockSetIsLoadingSuggestions.mockClear();
     mockSetIsPerfectMatch.mockClear();
 
     // Change query while disabled (simulating @ completion typing)
+    // 無効な状態で query を変更し、@ 補完で入力している状況を再現します。
     rerender({ enabled: false, query: '@src/file.ts' });
     rerender({ enabled: false, query: '@src/file.tsx' });
 
     // Wait for any internal async operations to settle to avoid act warnings
+    // act 警告を避けるため、内部の非同期処理が終わるまで待ちます。
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
 
     // Should not have called shared callbacks during @ completion typing
+    // @ 補完の入力中は、共有コールバックを呼び出していないはずです。
     await waitFor(() => {
       expect(mockSetSuggestions).not.toHaveBeenCalled();
       expect(mockSetIsLoadingSuggestions).not.toHaveBeenCalled();

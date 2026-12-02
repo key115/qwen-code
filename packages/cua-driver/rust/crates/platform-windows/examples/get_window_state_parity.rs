@@ -1,4 +1,6 @@
 //! Parity check for `get_window_state` error wording + validation guards.
+//!
+//! `get_window_state` のエラー文言と入力検証を参照実装と照合する。
 
 use std::io::{Read, Write};
 use std::time::{Duration, Instant};
@@ -41,6 +43,7 @@ fn main() {
     }
 
     // 1. Missing pid.
+    // 1. pid を省略する。
     let r1 = req(
         &mut pipe,
         r#"{"method":"call","name":"get_window_state","args":{}}"#,
@@ -53,6 +56,7 @@ fn main() {
     println!("Missing-pid err OK");
 
     // 2. Missing window_id (with valid pid).
+    // 2. 有効な pid を渡し、window_id を省略する。
     let lw = req(
         &mut pipe,
         r#"{"method":"call","name":"list_windows","args":{}}"#,
@@ -91,6 +95,7 @@ fn main() {
     println!("Missing-window_id err OK");
 
     // 3. Mismatched pid + window_id (pick another window's pid).
+    // 3. 別のウィンドウの pid を選び、pid と window_id が対応しない組を指定する。
     let other = wins.iter().find(|w| {
         let p = w.pointer("/pid").and_then(|n| n.as_u64()).unwrap_or(0);
         p != pid
@@ -112,6 +117,7 @@ fn main() {
     }
 
     // 4. Bogus window_id.
+    // 4. 不正な window_id を指定する。
     let r4 = req(
         &mut pipe,
         &format!(

@@ -63,6 +63,8 @@ describe('useHistorySearch', () => {
     });
     // While search is active the user typically types a query that mutates
     // the buffer; simulate that here.
+    // 検索中は通常、検索語の入力によってバッファーが変化します。
+    // その操作を再現します。
     act(() => {
       result.current.buffer.setText('echo');
     });
@@ -94,6 +96,7 @@ describe('useHistorySearch', () => {
 
     expect(result.current.search.active).toBe(false);
     // Buffer is NOT restored.
+    // バッファーは復元されません。
     expect(result.current.buffer.text).toBe('echo world');
   });
 
@@ -123,6 +126,7 @@ describe('useHistorySearch', () => {
 
     rerender({ active: true });
     // Allow useReverseSearchCompletion's debounced effect to settle.
+    // useReverseSearchCompletion のデバウンスされた副作用が実行されるまで待ちます。
     act(() => {
       vi.advanceTimersByTime(300);
     });

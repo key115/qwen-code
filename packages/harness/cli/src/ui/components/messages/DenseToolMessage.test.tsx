@@ -372,6 +372,7 @@ describe('DenseToolMessage', () => {
     const output = lastFrame();
     expect(output).toContain('└ Found 2 matches');
     // Matches are rendered in a secondary list for high-signal summaries
+    // 概要で重要な情報を把握しやすいよう、一致した項目は別の一覧に表示する。
     expect(output).toContain('file1.ts:10: match 1');
     expect(output).toContain('file2.ts:20: match 2');
     expect(output).toMatchSnapshot();
@@ -613,6 +614,7 @@ describe('DenseToolMessage', () => {
       await waitUntilReady();
 
       // Verify it shows the diff when expanded
+      // 展開時に差分が表示されることを確認する。
       expect(lastFrame()).toContain('new line');
     });
   });

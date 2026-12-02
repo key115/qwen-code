@@ -29,6 +29,7 @@ import { theme } from '../../semantic-colors.js';
 import { useKeypress, type Key } from '../../hooks/useKeypress.js';
 
 // ── Types ────────────────────────────────────────────────────────────────────
+// ── 型 ────────────────────────────────────────────────────────────────────
 
 const SOURCES: readonly EditableSettingSource[] = [
   'localSettings',
@@ -52,13 +53,17 @@ interface AddPermissionRulesProps {
   ruleValues: PermissionRuleValue[];
   ruleBehavior: PermissionBehavior;
   /** Applies the chosen rules to the live module and re-renders the dialog. */
+  // 選んだルールを実行中の権限モジュールに反映し、画面を描き直す。
   applyUpdates: (...updates: PermissionUpdate[]) => void;
   /** The rule set after the write, for the shadowed-rule check below. */
+  // 書き込み後のルール一覧。
+  // 下の処理で優先順位の高いルールに隠れていないかを確認する。
   rulesAfterApply: () => PermissionRules;
   settingsWriter?: SettingsWriter;
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
+// ── 補助関数 ──────────────────────────────────────────────────────────────────
 
 function getOptionForSaveDestination(
   source: EditableSettingSource,
@@ -93,6 +98,7 @@ function getOptionForSaveDestination(
 }
 
 // ── Component ────────────────────────────────────────────────────────────────
+// ── コンポーネント ────────────────────────────────────────────────────────────────
 
 /**
  * Sub-screen for choosing where to save a new permission rule.
@@ -103,6 +109,8 @@ function getOptionForSaveDestination(
  *  - Project settings — committed
  *  - User settings — global
  */
+// 新しい権限ルールの保存先を選ぶ画面。
+// PermissionRuleInput で入力したルールの詳細を示し、Git の管理外に置くローカルのプロジェクト設定、リポジトリで共有するプロジェクト設定、全体に使うユーザー設定から選べるようにする。
 export function AddPermissionRules({
   onAddRules,
   onCancel,
@@ -164,6 +172,7 @@ export function AddPermissionRules({
   );
 
   // Handle Esc key to cancel and go back
+  // Esc で取り消して前の画面に戻る。
   const handleKey = useCallback(
     (key: Key) => {
       if (key.name === 'escape') {

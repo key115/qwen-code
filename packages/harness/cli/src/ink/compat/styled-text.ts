@@ -12,9 +12,12 @@
  */
 
 // StyledLine class — span-based representation of styled terminal text
+// StyledLine クラス。
+// 書式区間で端末の装飾テキストを表す。
 export { StyledLine } from './styled-text/styled-line.js';
 
 // Measurement / conversion utilities
+// 計測と変換の補助処理。
 export {
   toStyledCharacters,
   styledCharsWidth,
@@ -23,7 +26,9 @@ export {
 } from './styled-text/measure.js';
 
 // Text wrapping
+// テキストの折り返し。
 export { wrapStyledChars } from './styled-text/wrap.js';
 
 // Serialization
+// 直列化。
 export { styledLineToString } from './styled-text/sgr-tokenize.js';

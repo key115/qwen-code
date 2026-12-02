@@ -182,6 +182,9 @@ import { Box, measureElement } from 'ink';
 import type { Content } from '@google/genai';
 
 // Mock useStdout to capture terminal title writes
+//
+// 日本語
+// 端末タイトルの書き込みを記録するために useStdout をモックにする。
 let mockStdout: { write: ReturnType<typeof vi.fn> };
 vi.mock('ink', async (importOriginal) => {
   const actual = await importOriginal<typeof import('ink')>();
@@ -438,6 +441,9 @@ describe('AppContainer State Management', () => {
   let mockInitResult: InitializationResult;
 
   // Create typed mocks for all hooks
+  //
+  // 日本語
+  // すべてのフックについて型付きのモックを作る。
   const mockedUseHistory = useHistory as Mock;
   const mockedUseThemeCommand = useThemeCommand as Mock;
   const mockedUseAuthCommand = useAuthCommand as Mock;
@@ -498,6 +504,9 @@ describe('AppContainer State Management', () => {
     });
 
     // Initialize mock stdout for terminal title tests
+    //
+    // 日本語
+    // 端末タイトルのテスト用に標準出力のモックを初期化する。
     mockStdout = { write: vi.fn() };
 
     capturedUIState = null!;
@@ -507,6 +516,9 @@ describe('AppContainer State Management', () => {
     mockClearPendingState = vi.fn();
 
     // **Provide a default return value for EVERY mocked hook.**
+    //
+    // 日本語
+    // モックにするすべてのフックに必ず既定の戻り値を設定する。
     mockedUseHistory.mockReturnValue({
       history: [],
       addItem: vi.fn(),
@@ -699,6 +711,9 @@ describe('AppContainer State Management', () => {
     startSpeculationMock.mockResolvedValue({ status: 'idle' });
 
     // Mock config's getTargetDir to return consistent workspace directory
+    //
+    // 日本語
+    // config の getTargetDir をモックにし、毎回同じワークスペースディレクトリを返すようにする。
     vi.spyOn(mockConfig, 'getTargetDir').mockReturnValue('/test/workspace');
 
     // Mock LlmClient to prevent unhandled errors from AgentTool.refreshSubagents
@@ -2116,6 +2131,9 @@ describe('AppContainer State Management', () => {
       );
 
       // Should render and unmount cleanly
+      //
+      // 日本語
+      // 正常に描画してアンマウントできること。
       expect(() => unmount()).not.toThrow();
     });
 
@@ -7220,6 +7238,9 @@ describe('AppContainer State Management', () => {
       );
 
       // Assert: Check that no title-related writes occurred
+      //
+      // 日本語
+      // タイトルに関する書き込みがなかったことを確認する。
       const titleWrites = (
         process.stdout.write as ReturnType<typeof vi.fn>
       ).mock.calls.filter((call: string[]) => call[0].includes('\x1b]2;'));
@@ -7229,6 +7250,9 @@ describe('AppContainer State Management', () => {
 
     it('should not update terminal title when hideWindowTitle is true', () => {
       // Arrange: Set up mock settings with hideWindowTitle enabled
+      //
+      // 日本語
+      // 準備として、hideWindowTitle を有効にした設定をモックに用意する。
       const mockSettingsWithHideTitleTrue = {
         ...mockSettings,
         merged: {
@@ -7252,6 +7276,9 @@ describe('AppContainer State Management', () => {
       );
 
       // Assert: Check that no title-related writes occurred
+      //
+      // 日本語
+      // タイトルに関する書き込みがなかったことを確認する。
       const titleWrites = (
         process.stdout.write as ReturnType<typeof vi.fn>
       ).mock.calls.filter((call: string[]) => call[0].includes('\x1b]2;'));
@@ -7323,6 +7350,9 @@ describe('AppContainer State Management', () => {
       } as unknown as LoadedSettings;
 
       // Mock the streaming state as Idle with no thought
+      //
+      // 日本語
+      // ストリーミングの状態を、思考内容のない Idle に設定する。
       mockedUseLlmStream.mockReturnValue({
         streamingState: 'idle',
         submitQuery: vi.fn(),
@@ -7442,6 +7472,9 @@ describe('AppContainer State Management', () => {
       );
 
       // Assert: Check that title is padded to exactly 80 characters
+      //
+      // 日本語
+      // 空白で埋めたタイトルがちょうど 80 文字であることを確認する。
       const titleWrites = (
         process.stdout.write as ReturnType<typeof vi.fn>
       ).mock.calls.filter((call: string[]) => call[0].includes('\x1b]2;'));
@@ -7496,6 +7529,9 @@ describe('AppContainer State Management', () => {
       );
 
       // Assert: Check that the correct ANSI escape sequence is used
+      //
+      // 日本語
+      // 正しい ANSI エスケープシーケンスを使ったことを確認する。
       const titleWrites = (
         process.stdout.write as ReturnType<typeof vi.fn>
       ).mock.calls.filter((call: string[]) => call[0].includes('\x1b]2;'));
@@ -7524,6 +7560,9 @@ describe('AppContainer State Management', () => {
       vi.stubEnv('CLI_TITLE', 'Custom Title');
 
       // Mock the streaming state as Idle with no thought
+      //
+      // 日本語
+      // ストリーミングの状態を、思考内容のない Idle に設定する。
       mockedUseLlmStream.mockReturnValue({
         streamingState: 'idle',
         submitQuery: vi.fn(),

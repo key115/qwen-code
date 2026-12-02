@@ -68,6 +68,7 @@ describe('Ink main-screen recovery', () => {
     vi.useRealTimers();
     for (const { ink, stdout } of instances.splice(0)) {
       // Avoid writing terminal-mode cleanup to the real test process stdout.
+      // 端末モードを解除する出力が、実際のテストプロセスの標準出力に書き込まれるのを避ける。
       stdout.isTTY = false;
       ink.unmount();
     }
@@ -120,6 +121,7 @@ describe('Ink main-screen recovery', () => {
     const { ink, stdout } = createInk();
     // The interactive CLI patches process.stdout.write to keep stray output
     // off the UI; the DEC 1049 switch must still reach the terminal.
+    // 対話 CLI は意図しない出力が UI に混ざらないよう process.stdout.write を差し替えるが、DEC 1049 の画面切り替えは端末まで届く必要がある。
     const patchedWrite = vi
       .spyOn(process.stdout, 'write')
       .mockImplementation(() => true);

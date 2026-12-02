@@ -35,7 +35,7 @@ function fill(count: number, make: (index: number) => TestItem): TestItem[] {
 const MAX = MAX_BACKGROUND_NOTIFICATION_QUEUE;
 const decide = decideNotificationAdmission;
 
-/** A queue of `count` shell items `bg_0`, `bg_1`, …; full by default. */
+/** A queue of `count` shell items `bg_0`, `bg_1`, …; full by default. （bg_0、bg_1、… の形式で count 件のシェルタスクを持つキューです。既定では満杯です。） */
 const shells = (count = MAX) => fill(count, (i) => shell(`bg_${i}`));
 
 const evict = (index: number, evicted: TestItem) => ({
@@ -126,6 +126,10 @@ describe('decideNotificationAdmission', () => {
     });
     // A protected incoming item is dropped too: evicting a protected peer
     // would trade one irreplaceable result for another.
+    //
+    // 日本語
+    // 新着の通知が保護対象でも、キューが全て保護済みなら新着を破棄します。
+    // キュー内の保護済みの通知を除いても、取り替えのきかない別の結果を一つ失います。
     expect(decide(queue, agent('a_new'), { isProtected })).toEqual({
       action: 'drop',
       reason: 'all-protected',
@@ -137,11 +141,18 @@ describe('decideNotificationAdmission', () => {
 
     // A pulse is superseded by the monitor's next poll, so evicting the only
     // copy of a shell result to make room for one trades the wrong way.
+    //
+    // 日本語
+    // モニターの途中経過は次のポーリング結果に置き換わります。
+    // その間の通知を受け付けるために、シェルの結果の唯一のコピーを除いてはいけません。
     expect(decide(queue, pulse('mon_new'))).toEqual({
       action: 'drop',
       reason: 'superseded-pulse',
     });
     // But a queued pulse is still the first thing an arriving pulse displaces.
+    //
+    // 日本語
+    // 新着も途中経過なら、すでにキューにある途中経過を最初の除去候補にします。
     const withPulse = fill(MAX, (i) =>
       i === 4 ? pulse('mon_old') : shell(`bg_${i}`),
     );
@@ -346,6 +357,10 @@ describe('DroppedNotificationTally', () => {
     expect(summary?.modelText).toContain(PEER_NOT_REDELIVERED);
     // A peer message has no entry in the task registry, so the line that
     // tells the model to go and read one would send it nowhere.
+    //
+    // 日本語
+    // 別セッションから届いたメッセージにはタスクレジストリの項目がありません。
+    // 項目を読むようモデルへ案内しても、読む対象がありません。
     expect(summary?.modelText).not.toContain('/tasks');
   });
 

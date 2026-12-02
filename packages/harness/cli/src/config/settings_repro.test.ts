@@ -9,6 +9,7 @@ import { loadSettings } from '../test-utils/resolveSettings.js';
 /// <reference types="vitest/globals" />
 
 // Mock 'os' first.
+// 最初に 'os' をモックにする。
 import * as osActual from 'node:os';
 
 vi.mock('os', async (importOriginal) => {
@@ -21,6 +22,7 @@ vi.mock('os', async (importOriginal) => {
 });
 
 // Mock './settings.js' to ensure it uses the mocked 'os.homedir()' for its internal constants.
+// './settings.js' をモックに置き換え、内部の定数がモックの 'os.homedir()' を使うようにする。
 vi.mock('./settings.js', async (importActual) => {
   const originalModule = await importActual<typeof import('../test-utils/resolveSettings.js')>();
   return {
@@ -30,6 +32,7 @@ vi.mock('./settings.js', async (importActual) => {
 });
 
 // Mock trustedFolders
+// trustedFolders をモックにする。
 vi.mock('./trustedFolders.js', () => ({
   isWorkspaceTrusted: vi
     .fn()
@@ -175,6 +178,7 @@ describe('Settings Repro', () => {
     const settings = loadSettings(MOCK_WORKSPACE_DIR);
 
     // If it doesn't throw, check if it merged correctly.
+    // 例外がなければ、正しくマージされたか確認する。
     expect(typeof settings.merged.model?.name).not.toBe('object');
   });
 });

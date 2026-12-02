@@ -105,6 +105,7 @@ public class WorkspaceStorageGuard {
             identityStatus = "match";
         } catch (RuntimeException error) {
             // Keep unreadable identity distinct from a verified mismatch.
+            // 識別情報を読み取れない場合と、読み取って不一致を確認した場合を区別する。
         }
         String markerStatus = "match";
         try {
@@ -536,6 +537,11 @@ public class WorkspaceStorageGuard {
     // keeps the terminal unavailable(), and the shared acquire path above
     // is deliberately untouched: re-classifying inside verify() would flip
     // tool-turn verdicts.
+    // 状態照会専用の検証。構造の検査自体は verify() と同じだが、cwd の確定を調べる照会では判定結果
+    // によって分類する。識別情報やマーカーの読み取り、またはディレクトリの生存確認での一時的な I/O
+    // 障害は、原因付きの再試行可能な結果とする。配信の状態機械は操作を再び実行可能にし、拒否ログには
+    // 原因が残る。構造上の問題はすべて終端の unavailable() のままとする。上の共通の取得経路は意図的に
+    // 変えない。verify() 自体で分類し直すとツールターンの判定まで変わるためである。
     public void verifyProbe(ContextBinding binding) {
         if (ssh != null && ssh.verify(binding)) {
             return;

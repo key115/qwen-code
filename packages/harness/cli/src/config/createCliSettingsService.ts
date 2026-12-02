@@ -42,6 +42,7 @@ let settingsServiceFactory: FactoryBinding = {
 };
 
 /** Override future CLI service creation; schema reads never consume the factory. */
+// 以降に CLI サービスを作成する方法を差し替える。スキーマの読み取りにはこのファクトリーを使わない。
 export function setCliSettingsServiceFactory(
   create: SettingsServiceFactory,
 ): () => void {
@@ -63,6 +64,9 @@ export function setCliSettingsServiceFactory(
  * Environment policy stays explicit: command readers filter project .env by
  * source/trust; sessions retain CLI injection/restoration and protected keys.
  */
+// 選択中の製品のファクトリーを使って独立したサービスを作る。
+// 環境変数を扱う方針は明示する。コマンドは読み込み元と信頼状態でプロジェクトの
+// .env を絞り込む。セッションは CLI の環境変数の注入・復元とキーの保護を維持する。
 export function createCliSettingsService(
   options: {
     service?: SettingsService;
@@ -163,6 +167,7 @@ export function createCliSettingsService(
 }
 
 /** The scoped read/write surface shared by commands and legacy session settings. */
+// コマンドと従来のセッション設定が共用する、スコープ別の読み書きインターフェース。
 export type CommandSettings = Pick<
   import('./settings.js').LoadedSettings,
   | 'merged'
@@ -175,6 +180,7 @@ export type CommandSettings = Pick<
 >;
 
 /** Resolve one standalone command's settings without creating a session. */
+// セッションを作成せず、単体で実行するコマンドの設定を解決する。
 export async function resolveCommandSettings(
   projectPath = process.cwd(),
 ): Promise<CommandSettings> {

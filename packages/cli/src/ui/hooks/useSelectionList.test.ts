@@ -321,6 +321,9 @@ describe('useSelectionList', () => {
         press('down');
       });
       // 2. Press Down again. Should move 2 (C) -> 3 (D).
+      //
+      // 日本語
+      // 2. もう一度下矢印を押します。2（C）から3（D）に移動するはずです。
       act(() => {
         press('down');
       });
@@ -479,7 +482,7 @@ describe('useSelectionList', () => {
       const { result } = renderHook(() =>
         useSelectionList({
           items: longList,
-          initialIndex: 1, // Start at index 1 so pressing "1" (index 0) causes a change
+          initialIndex: 1, // Start at index 1 so pressing "1" (index 0) causes a change（"1"（インデックス0）を押すと選択位置が変わるよう、インデックス1から始めます。）
           onSelect: mockOnSelect,
           onHighlight: mockOnHighlight,
           showNumbers: true,
@@ -554,6 +557,9 @@ describe('useSelectionList', () => {
       expect(result.current.activeIndex).toBe(0);
       expect(mockOnSelect).not.toHaveBeenCalled();
       // Timer should be running to clear the '0' input buffer
+      //
+      // 日本語
+      // 入力バッファーの '0' を消去するタイマーが動いているはずです。
       expect(vi.getTimerCount()).toBe(1);
 
       // Press '1', then '0' (Item 10, index 9)
@@ -577,7 +583,7 @@ describe('useSelectionList', () => {
       act(() => vi.advanceTimersByTime(1000)); // Timeout the '0' input
 
       pressNumber('1');
-      expect(mockOnSelect).not.toHaveBeenCalled(); // Should be waiting for second digit
+      expect(mockOnSelect).not.toHaveBeenCalled(); // Should be waiting for second digit（2桁目の入力を待っているはずです。）
 
       act(() => vi.advanceTimersByTime(1000)); // Timeout '1'
       expect(mockOnSelect).toHaveBeenCalledWith('Item 1');
@@ -599,11 +605,17 @@ describe('useSelectionList', () => {
       expect(mockOnHighlight).toHaveBeenCalledWith('B');
 
       // Should not select immediately, even though 20 > 4
+      //
+      // 日本語
+      // 20 が4を超えていても、即座には選択されないはずです。
       expect(mockOnSelect).not.toHaveBeenCalled();
     });
 
     it('should highlight but not select a disabled item (timeout case)', () => {
       // Create a list where the ambiguous prefix points to a disabled item
+      //
+      // 日本語
+      // 複数桁の先頭にもなり得る入力が、無効な項目を指すリストを作成します。
       const disabledAmbiguousList = [
         { value: 'Item 1 Disabled', disabled: true, key: 'Item 1 Disabled' },
         ...longList.slice(1),
@@ -626,6 +638,9 @@ describe('useSelectionList', () => {
       });
 
       // Should not select after timeout
+      //
+      // 日本語
+      // タイムアウト後も選択されないはずです。
       expect(mockOnSelect).not.toHaveBeenCalled();
     });
 
@@ -702,13 +717,22 @@ describe('useSelectionList', () => {
       );
 
       // User navigates, changing the active index
+      //
+      // 日本語
+      // ユーザーが移動操作を行い、現在のインデックスが変わります。
       pressKey('down');
       expect(result.current.activeIndex).toBe(2);
 
       // The component re-renders with a new initial index
+      //
+      // 日本語
+      // 新しい初期インデックスでコンポーネントが再描画されます。
       rerender({ initialIndex: 3 });
 
       // The hook should now respect the new initial index
+      //
+      // 日本語
+      // フックは新しい初期インデックスを反映するはずです。
       expect(result.current.activeIndex).toBe(3);
     });
 
@@ -748,6 +772,9 @@ describe('useSelectionList', () => {
       rerender({ items: shorterItems }); // Length 2
 
       // The useEffect syncs based on the initialIndex (3) which is now out of bounds. It defaults to 0.
+      //
+      // 日本語
+      // useEffect は initialIndex に合わせて状態を更新します。現在の3は範囲外なので、既定値の0を使用します。
       expect(result.current.activeIndex).toBe(0);
     });
 
@@ -823,6 +850,9 @@ describe('useSelectionList', () => {
       mockOnHighlight.mockClear();
 
       // Create new array with same content (deeply equal but not identical)
+      //
+      // 日本語
+      // 同じ内容で参照だけが異なる新しい配列を作ります。
       const newItems = [
         { value: 'A', key: 'A' },
         { value: 'B', disabled: true, key: 'B' },
@@ -833,8 +863,14 @@ describe('useSelectionList', () => {
       rerender({ items: newItems });
 
       // Active index should remain the same since items are deeply equal
+      //
+      // 日本語
+      // 項目の内容が深い比較で等しいので、現在のインデックスは変わらないはずです。
       expect(result.current.activeIndex).toBe(3);
       // onHighlight should NOT be called since the index didn't change
+      //
+      // 日本語
+      // インデックスが変わっていないため、onHighlight は呼ばれないはずです。
       expect(mockOnHighlight).not.toHaveBeenCalled();
     });
 
@@ -861,6 +897,9 @@ describe('useSelectionList', () => {
       mockOnHighlight.mockClear();
 
       // Change item values (not deeply equal)
+      //
+      // 日本語
+      // 項目の値を変更し、深い比較で等しくないようにします。
       const newItems = [
         { value: 'X', key: 'X' },
         { value: 'Y', key: 'Y' },
@@ -870,6 +909,9 @@ describe('useSelectionList', () => {
       rerender({ items: newItems });
 
       // Active index should update based on initialIndex and new items
+      //
+      // 日本語
+      // 初期インデックス initialIndex と新しい項目に合わせて、現在のインデックスが更新されるはずです。
       expect(result.current.activeIndex).toBe(0);
     });
 
@@ -893,6 +935,9 @@ describe('useSelectionList', () => {
       expect(result.current.activeIndex).toBe(1);
 
       // Change only one item's disabled status
+      //
+      // 日本語
+      // 1項目だけ無効状態を切り替えます。
       const newItems = [
         { value: 'A', key: 'A' },
         { value: 'B', disabled: true, key: 'B' },
@@ -902,6 +947,9 @@ describe('useSelectionList', () => {
       rerender({ items: newItems });
 
       // Should find next valid index since current became disabled
+      //
+      // 日本語
+      // 現在の項目が無効になったため、次に有効なインデックスが選ばれるはずです。
       expect(result.current.activeIndex).toBe(2);
     });
 

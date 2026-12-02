@@ -107,6 +107,9 @@ export async function bridgeAgentViewTerminal(
         disposable.dispose();
       } catch {
         // Keep tearing down the rest of the bridge.
+        //
+        // 日本語
+        // ブリッジの残りの部分も引き続き後片付けする。
       }
     }
   }

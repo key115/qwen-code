@@ -131,6 +131,11 @@ function resolveNpmGlobalConfigPath(): string {
     // npm refuses to print a value that looks like a secret, such as a prefix
     // path containing a UUID, and redacts it from other commands' output. Its
     // child processes still receive the resolved configuration.
+    //
+    // 日本語
+    // npm は UUID を含むプレフィックスパスなど、秘密情報に見える値の表示を拒否し、
+    // ほかのコマンドの出力でもその値を伏せる。
+    // 子プロセスには解決済みの設定が引き続き渡る。
     output =
       runNpm([
         'exec',
@@ -201,13 +206,23 @@ async function smokeTest(prefix: string): Promise<void> {
 // ripgrep probe still falls back to a system rg or the JS grep tool. It is
 // metadata-only (chmod, never copies or replaces a binary), so it is also safe
 // on a version directory a live older session may still be importing.
+//
+// 日本語
+// pnpm pack が実行ビットを保持するのは `bin` の項目だけなので、公開済みの
+// tarball はすべての `vendor/ripgrep/*/rg` を 0644 で配布する（#12668）。
+// 公開マニフェストには実行ビットを戻す postinstall を意図的に入れていない。
+// #6164 で外したため、ここでインストール内容を復旧する。
+// ソースツリーの postinstall と同様、復旧失敗で更新を止めない。
+// 実行時の ripgrep の確認は、システムの rg や JS の grep ツールに切り替えられる。
+// 変更するのはメタデータだけ（chmod）。バイナリーのコピーや置き換えをしないため、
+// 古いセッションがまだ読み込むバージョンディレクトリでも安全に実行できる。
 async function restoreVendoredRipgrepExecBits(prefix: string): Promise<void> {
   const ripgrepDir = path.join(packageDir(prefix), 'vendor', 'ripgrep');
   let names: string[];
   try {
     names = await fsPromises.readdir(ripgrepDir);
   } catch {
-    return; // This package ships no vendored ripgrep; nothing to heal.
+    return; // This package ships no vendored ripgrep; nothing to heal.（このパッケージには同梱の ripgrep がないため、復旧対象がない。）
   }
   for (const name of names) {
     try {
@@ -219,6 +234,14 @@ async function restoreVendoredRipgrepExecBits(prefix: string): Promise<void> {
       // a still-broken binary. Deliberately not logged: this runs in the update
       // worker, which returns before route dispatch and so never binds a
       // debug-log session, leaving a warn here nowhere to go.
+      //
+      // 日本語
+      // `name` が Unix 用の rg を含むプラットフォームディレクトリでない場合、失敗は想定内。
+      // COPYING も同じ階層にあり、x64-win32 には rg.exe がある。
+      // ほかの失敗も更新を妨げない。修復できなかったバイナリーは実行時の確認で処理する。
+      // ここでは意図的にログを出さない。この処理は更新ワーカーで動く。
+      // ワーカーはルートの振り分け前に戻るため、
+      // デバッグログのセッションに接続せず、警告を出しても届かない。
     }
   }
 }
@@ -411,11 +434,19 @@ export async function activateManagedNpmUpdate(
         // Heal the payload that stays active, not only the staged one: the
         // existing pointer keeps this version in use, and it may have been
         // activated by a build without the heal.
+        //
+        // 日本語
+        // ステージング中のファイルに加え、有効な配布ファイルも復旧する。
+        // 既存のポインターはこのバージョンを参照し続け、
+        // 復旧処理がなかったビルドで有効化された可能性がある。
         await restoreVendoredRipgrepExecBits(activeDir);
         await cleanupManagedNpmUpdate(update);
         return;
       } catch {
         // Replace a pointer whose payload is missing or incomplete.
+        //
+        // 日本語
+        // 参照先の配布ファイルがないか不完全なポインターを置き換える。
       }
     }
 
@@ -426,6 +457,10 @@ export async function activateManagedNpmUpdate(
       await validateInstallation(update.versionDir, version);
       // The healed staging tree is discarded here, so heal the payload that
       // survives the collision instead.
+      //
+      // 日本語
+      // この分岐では復旧済みのステージングツリーを破棄するので、
+      // 競合の後に残る配布ファイルを復旧する。
       await restoreVendoredRipgrepExecBits(update.versionDir);
       await cleanupManagedNpmUpdate(update);
     }
@@ -465,3 +500,7 @@ export async function cleanupManagedNpmUpdate(
 
 // ponytail: immutable versions are retained because a live older session may
 // still import them; add measured, lease-based GC only if disk use warrants it.
+//
+// 日本語
+// ponytail: 変更不可のバージョンは、稼働中の古いセッションが読み込む可能性があるため保持する。
+// ディスク使用量を測定し、必要と分かった場合だけリースに基づく GC を追加する。

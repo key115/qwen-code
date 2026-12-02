@@ -294,6 +294,7 @@ class LocalStorageAliasTest {
         var collector = new SessionResourceCollectionCollector(jdbc, manager, config);
         for (int page = 0; page < 20 && collector.runOnce(); page++) {
             // collector.runOnce() in the condition does the work; the body stays empty.
+            // 条件式の collector.runOnce() が処理を行うため、ループ本体は空にする。
         }
         assertThat(jdbc.queryForObject("SELECT is_resource_gc_completed FROM ma_session WHERE tenant_id = ? AND session_id = ?", Boolean.class, tenant, session)).isTrue();
         assertThat(jdbc.queryForObject("SELECT state FROM ma_operation WHERE operation_kind = 'SESSION_RESOURCE_GC'", String.class)).isEqualTo("SUCCEEDED");
@@ -373,12 +374,16 @@ class LocalStorageAliasTest {
         // Route the session through its head's workspace scope so the marker
         // predicate (HEAD_AUTHORITY_SQL), not the direct storage-scoped one,
         // is the authority that blocks the handover.
+        // セッションを先頭レコードの Workspace スコープ経由で扱い、直接のストレージスコープ判定でなく
+        // マーカー条件 HEAD_AUTHORITY_SQL が引き渡しを止めるようにする。
         jdbc.update("UPDATE ma_session SET workspace_storage_id = NULL WHERE tenant_id = ? AND session_id = ?", tenant, session);
         assertThat(jdbc.queryForObject("SELECT is_publication_retention_registered FROM ma_session WHERE tenant_id = ? AND session_id = ?", Boolean.class, tenant, session)).isTrue();
         assertThat(jdbc.queryForObject("SELECT is_resource_gc_completed FROM ma_session WHERE tenant_id = ? AND session_id = ?", Boolean.class, tenant, session)).isFalse();
         assertUncovered(() -> guard.fence("tenant", "storage", 1, UUID.randomUUID().toString()));
         // Flip only the marker; gc_completed stays FALSE. If the marker clause
         // were not load-bearing the authority would persist and this would throw.
+        // マーカーだけを切り替え、gc_completed は FALSE のままにする。マーカー条件が効いていなければ権限
+        // が残り、ここで例外となる。
         jdbc.update("UPDATE ma_session SET is_publication_retention_registered = 0 WHERE tenant_id = ? AND session_id = ?", tenant, session);
         guard.fence("tenant", "storage", 1, UUID.randomUUID().toString());
     }

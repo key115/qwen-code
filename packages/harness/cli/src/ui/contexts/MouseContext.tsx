@@ -87,6 +87,8 @@ export function MouseProvider({
 
     // Ink emits wheel reports as input events after joining split sequences.
     // A separate stdin reader would compete with Ink's readable handler.
+    // Ink は分割されたシーケンスを結合した後、ホイール操作の通知を入力イベントとして送る。
+    // 標準入力を別に読み取ると、Ink の readable ハンドラーと競合する。
     const handleInput = (input: InputEvent) => {
       const event = parseMouseEvent(input.keypress.sequence ?? '')?.event;
       if (!event) return;

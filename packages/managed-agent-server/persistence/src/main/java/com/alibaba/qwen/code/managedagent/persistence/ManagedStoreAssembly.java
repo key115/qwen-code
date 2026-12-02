@@ -19,6 +19,11 @@ import java.util.Locale;
  * order and catalog validation ManagedAgentStore's autowired constructor ran
  * inline, moved verbatim so the facade stays under the class-size ratchet.
  * An ordinary immutable object — Spring wiring stays on the facade.
+ *
+ * Managed Agent ファサードが使う各オブジェクトを組み立てる。ManagedAgentStore の自動注入
+ * コンストラクターが直接行っていた生成順序とカタログの検証をそのまま移し、ファサードを
+ * クラスサイズの制約内に保つ。これは通常の不変オブジェクトで、Spring の依存注入はファサードに
+ * 残す。
  */
 final class ManagedStoreAssembly {
     private final AgentEventJournal eventJournal;

@@ -8,6 +8,14 @@
 //! direction: every value accepted by the portable schema is also accepted by
 //! the live schema. Encountering an unknown validation keyword is an error, not
 //! an invitation to silently claim parity.
+//!
+//! 移植可能な SDK スキーマと稼働中のツールの互換性を機械的に検査する。
+//!
+//! このモジュールが実装するのは、現行の共通デスクトップ契約で
+//! 使う JSON Schema の方言だけである。共通スキーマが
+//! 受け付ける値はすべて実行時スキーマも受け付ける、
+//! という一方向の包含関係を検証する。未知の検証キーワードに
+//! 出会った場合は互換とみなさず、エラーにする。
 
 use std::collections::BTreeSet;
 
@@ -36,6 +44,12 @@ const ANNOTATION_KEYWORDS: &[&str] = &["description", "default", "title", "examp
 /// An empty result proves that any input accepted by `portable` is accepted by
 /// `live` for the supported dialect. This is not a general JSON Schema
 /// implication engine.
+///
+/// `portable` が `live` の部分集合にならない理由をすべて返す。
+///
+/// 結果が空なら、対応する方言の範囲で `portable` が
+/// 受け付けるすべての入力を `live` も受け付けると証明できたことを
+/// 示す。任意の JSON Schema の包含関係を判定するものではない。
 pub fn schema_subset_violations(portable: &Value, live: &Value) -> Vec<String> {
     let mut violations = Vec::new();
     compare_schema("$", portable, live, &mut violations);
@@ -47,6 +61,10 @@ fn compare_schema(path: &str, portable: &Value, live: &Value, violations: &mut V
     // when the shared schema contains a construct (for example a generated
     // tagged-union `anyOf`) that this intentionally small implication engine
     // does not otherwise interpret.
+    // 両方のスキーマが完全一致すれば、それだけで
+    // 包含関係を証明できる。生成されたタグ付きユニオン
+    // の `anyOf` など、この小規模な検証処理が単体では
+    // 解釈しない構造を両方が含む場合も同様である。
     if portable == live {
         return;
     }

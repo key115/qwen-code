@@ -138,6 +138,8 @@ class ToolPublicationAcknowledgementTest {
         var lease = new RuntimeLease(seed.getProvisionalRuntimeId(), URI.create("http://127.0.0.1:9"),
                 seed.getToken(), seed.getLeaseId(), seed.getEpoch());
         // This component fixture qualifies SQL authorities, not trusted Pod provenance or a durable ACK.
+        // このコンポーネントテストのデータで検証するのは SQL 側の権限の根拠である。
+        // Pod の出所が信頼できることや、ACK が永続化されたことまでは証明しない。
         runtime = bindings.compareAndSet(runtime, runtime.withAttestation(lease,
                 new RuntimeResourceHandle("kubernetes-workspace", 1, Map.of("fixture", "sql-only")), Instant.now(), Instant.now()));
         var acquiring = bindings.admitSession(runtimeSessions, new RuntimeSessionRecord(new RuntimeSession(

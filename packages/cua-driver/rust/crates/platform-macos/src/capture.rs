@@ -31,6 +31,37 @@
 //!
 //! `screencapture -x <file>` still captures the full main display (unchanged
 //! in this slice).
+//!
+//! macOS のウィンドウおよびディスプレイのスクリーンショット取得。
+//!
+//! ## ウィンドウのキャプチャー（主に ScreenCaptureKit を使用）
+//!
+//! ウィンドウを1フレーム取得する際は、デスクトップから独立したウィンドウフィルターで
+//! ネイティブの ScreenCaptureKit の `SCScreenshotManager::capture_image` を
+//! 呼び、メモリ内で PNG にエンコードする経路を優先する。この
+//! 経路が成功すればサブプロセス、一時ファイル、base64 変換は不要。
+//!
+//! プロセス内に有効期限2秒、上限32件のキャッシュを持つ。同じウィンドウ ID を
+//! 相次いで取得するときは `SCContentFilter` と `SCStreamConfiguration` の
+//! 組を再利用し、`SCShareableContent::get` と構成の組み立てを省く。
+//! `SCStream` を常時接続したり、フレーム自体をキャッシュしたりするものではない。
+//!
+//! Metal のない macOS 仮想マシンでは、ディスプレイでフィルターしたキャプチャーで WindowServer がクラッシュする
+//! 場合がある。その環境の親に付属するウィンドウには対象ウィンドウだけの CoreGraphics 画像を使い、
+//! フレームの範囲に切り抜く。通常のウィンドウでは引き続きデスクトップから独立した SCK キャプチャーを使う。
+//!
+//! 参照資料
+//!
+//! ネイティブ経路がエラーまたは空のバイト列を返したら、互換経路の
+//! `screencapture -l <windowID> -x -o <file>` を使う。別の操作スペースにあると
+//! 分かっているウィンドウは、まず SkyLight の対象ウィンドウだけのバッキングストア画像を
+//! 試す。現在の操作スペースにあるか不明な場合は、公開 API による一連の取得に失敗して
+//! から使う。両方のネイティブバックエンドは1つのワーカーと3秒の制限時間を共有する。
+//!
+//! ## ディスプレイのキャプチャー
+//!
+//! メインディスプレイ全体のキャプチャーは、
+//! この変更後も `screencapture -x <file>` を使う。
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use std::collections::HashMap;
@@ -42,6 +73,9 @@ use std::time::{Duration, Instant};
 
 /// Bounded TTL map keyed by insertion time. Std-only; used for the warm SCK
 /// window filter/config cache and unit-tested independently of ScreenCaptureKit.
+///
+/// 挿入時刻に基づく、容量と有効期間のあるマップ。標準ライブラリだけを使う。SCK ウィンドウの
+/// フィルター・設定の再利用に使い、ScreenCaptureKit から独立して単体テストする。
 struct TimedCache<K, V> {
     ttl: Duration,
     capacity: usize,
@@ -53,6 +87,8 @@ struct TimedCacheEntry<V> {
     value: V,
     inserted_at: Instant,
     /// Monotonic insertion sequence for oldest-first eviction (stable ties).
+    ///
+    /// 挿入順を表す単調増加番号。時刻が一致しても、挿入の古い順に取り除ける。
     seq: u64,
 }
 
@@ -77,6 +113,10 @@ where
     /// Insert or replace `key`. Capacity 0 stores nothing. At capacity, a new
     /// key evicts the oldest insertion. Replacing an existing key refreshes
     /// its timestamp and insertion order.
+    ///
+    /// `key` を挿入または置換する。容量 0 なら何も保存しない。
+    /// 容量に達してから新しいキーを入れる場合は、挿入が最も古いもの
+    /// を取り除く。既存のキーを置換した場合は時刻と挿入順を更新する。
     fn insert_at(&mut self, key: K, value: V, now: Instant) {
         if self.capacity == 0 {
             return;
@@ -84,6 +124,8 @@ where
 
         // Do not let expired entries occupy capacity merely because their
         // individual keys have not been queried again.
+        // 個々のキーが再検索されなくても期限切れの
+        // 項目が容量を占有し続けないようにする。
         self.map.retain(|_, entry| {
             now.checked_duration_since(entry.inserted_at)
                 .unwrap_or(Duration::ZERO)
@@ -93,6 +135,7 @@ where
         if self.map.contains_key(&key) {
             let seq = self.alloc_seq();
             // Key present: refresh value, timestamp, and insertion order.
+            // 既存のキーなら値、時刻、挿入順を更新する。
             let entry = self.map.get_mut(&key).expect("contains_key just true");
             entry.value = value;
             entry.inserted_at = now;
@@ -128,6 +171,10 @@ where
     /// Clone a fresh value for `key`. Removes the entry when its age is
     /// greater than or equal to TTL. If `now` is earlier than insertion, age is
     /// treated as zero (still fresh).
+    ///
+    /// `key` の値が有効なら複製する。経過時間が TTL 以上の
+    /// 場合は項目を削除する。`now` が挿入時刻より早い場合
+    /// は経過時間を 0 とみなし、有効として扱う。
     fn get_cloned_at(&mut self, key: &K, now: Instant) -> Option<V>
     where
         V: Clone,
@@ -152,6 +199,9 @@ where
 
     /// Remove `key` only when `pred` accepts the stored value. Used to drop a
     /// stale plan without clobbering a concurrently refreshed entry.
+    ///
+    /// 保存した値について `pred` が真の場合のみ `key` を削除する。
+    /// 並行して更新された項目を消さず、古い設定だけを取り除くために使う。
     fn remove_if<F>(&mut self, key: &K, pred: F) -> bool
     where
         F: FnOnce(&V) -> bool,
@@ -207,6 +257,12 @@ impl Drop for SecureCapturePath {
 /// On non-empty native success, returns those bytes without invoking
 /// fallback. When both paths fail, the error message preserves both
 /// contexts. Closures are not required to be `Send`/`Sync`.
+///
+/// `native` を優先し、エラーまたは空のバイト列なら `fallback` を呼ぶ。
+///
+/// ネイティブ経路が空でないバイト列を返したら、代替経路を
+/// 呼ばずそのまま返す。両方失敗したときのエラーには双方の
+/// 経緯を残す。クロージャーに `Send` や `Sync` は要求しない。
 fn capture_window_with_backends<N, F>(
     window_id: u32,
     native: N,
@@ -236,6 +292,8 @@ where
 }
 
 /// Shell compatibility path: `screencapture -l <id> -x -o <tmp.png>`.
+///
+/// シェルを使う互換経路は `screencapture -l <id> -x -o <tmp.png>`。
 fn screenshot_window_bytes_shell(window_id: u32) -> anyhow::Result<Vec<u8>> {
     let capture = SecureCapturePath::new("window.png")?;
     let tmp_path = capture.file.to_string_lossy().into_owned();
@@ -245,7 +303,9 @@ fn screenshot_window_bytes_shell(window_id: u32) -> anyhow::Result<Vec<u8>> {
             "-l",
             &window_id.to_string(),
             "-x", // no sound
+            // 音を鳴らさない。
             "-o", // no shadow
+            // 影を含めない。
             &tmp_path,
         ])
         .output()?;
@@ -273,6 +333,8 @@ fn screenshot_window_bytes_shell(window_id: u32) -> anyhow::Result<Vec<u8>> {
 }
 
 /// Hard ceiling on capture dimensions to avoid unbounded allocations.
+///
+/// 割り当て量が無制限にならないよう、キャプチャーの寸法に上限を設ける。
 const MAX_CAPTURE_DIM: u32 = 16384;
 
 fn content_rect_usable(rect: screencapturekit::cg::CGRect) -> bool {
@@ -282,6 +344,8 @@ fn content_rect_usable(rect: screencapturekit::cg::CGRect) -> bool {
 }
 
 /// Round a positive finite pixel extent into `1..=MAX_CAPTURE_DIM` as `u32`.
+///
+/// 正の有限なピクセル寸法を `1..=MAX_CAPTURE_DIM` の範囲の `u32` に丸める。
 fn rounded_pixel_dim(value: f64, label: &str) -> anyhow::Result<u32> {
     if !value.is_finite() || value <= 0.0 {
         anyhow::bail!("invalid capture {label}: {value}");
@@ -291,6 +355,7 @@ fn rounded_pixel_dim(value: f64, label: &str) -> anyhow::Result<u32> {
         anyhow::bail!("capture {label} {rounded} out of allowed range 1..={MAX_CAPTURE_DIM}");
     }
     // After the range check the value fits in u32.
+    // 範囲を調べた後なので値は u32 に収まる。
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let dim = rounded as u32;
     if dim == 0 || dim > MAX_CAPTURE_DIM {
@@ -307,6 +372,8 @@ fn checked_image_dim(value: usize, label: &str) -> anyhow::Result<u32> {
 }
 
 /// Owned ScreenCaptureKit filter + stream config for one window id.
+///
+/// 1つのウィンドウ ID について所有する ScreenCaptureKit のフィルターとストリーム設定。
 struct WindowCapturePlan {
     filter: screencapturekit::prelude::SCContentFilter,
     config: screencapturekit::prelude::SCStreamConfiguration,
@@ -317,6 +384,11 @@ struct WindowCapturePlan {
 /// resize/move, owner change, layer change, or CGWindowID reuse. Float fields
 /// are kept as their exact bit patterns because both CGWindowList and
 /// ScreenCaptureKit report the same WindowServer frame.
+///
+/// WindowServer から低コストで取得する識別情報。移動やリサイズ、
+/// 所有者・レイヤーの変更、CGWindowID の再利用があれば、キャッシュ済みの
+/// フィルターを拒否する。CGWindowList と ScreenCaptureKit は共通の WindowServer の
+/// フレームを返すため、浮動小数点値は正確なビットパターンとして保持する。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct WindowCaptureIdentity {
     pid: i32,
@@ -357,6 +429,8 @@ fn current_window_capture_identity(window_id: u32) -> anyhow::Result<WindowCaptu
     );
     // AX-unreadable apps can still be captured with screen-recording access.
     // Use conservative display cropping rather than requiring AX permission.
+    // AX で読み取れないアプリも画面収録の権限があればキャプチャーできる。
+    // AX の許可を必須にせず、ディスプレイの切り抜き範囲を保守的に選ぶ。
     identity.requires_display_crop =
         crate::ax::sheets::window_is_in_attached_group(info.pid, window_id).unwrap_or(true);
     identity.is_on_screen = info.is_on_screen;
@@ -367,12 +441,20 @@ const WINDOW_PLAN_CACHE_TTL: Duration = Duration::from_secs(2);
 const WINDOW_PLAN_CACHE_CAPACITY: usize = 32;
 /// Keep native capture below the public observation deadline after the AX
 /// walk's own 20-second bound. The shell fallback retains its prior behavior.
+///
+/// AX の走査自体に20秒の上限がある。その後のネイティブキャプチャーも
+/// 公開の観測 API の期限内に収める。シェルを使う互換経路は従来どおり。
 const WINDOW_CAPTURE_NATIVE_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Each capture lane permits at most one native worker. If an Apple completion callback
 /// never fires, the timed-out worker keeps this permit, and every later request
 /// goes straight to the compatibility fallback instead of leaking more
 /// blocked threads.
+///
+/// 各キャプチャー経路でネイティブワーカーは最大1つ。
+/// Apple の完了コールバックが返らない場合、タイムアウトした
+/// ワーカーが許可枠を持ち続ける。それ以降の要求は
+/// 互換経路に直接進み、停止したスレッドを増やさない。
 struct NativeCaptureGate {
     active: AtomicBool,
 }
@@ -409,6 +491,7 @@ fn native_capture_gate() -> &'static NativeCaptureGate {
 
 fn preview_capture_gate() -> &'static NativeCaptureGate {
     // Sampling cannot occupy the worker needed by an explicit observation.
+    // サンプリングが、明示的に要求された観測用のワーカーを占有することはできない。
     static GATE: NativeCaptureGate = NativeCaptureGate::new();
     &GATE
 }
@@ -474,6 +557,9 @@ fn lock_window_plan_cache(
 
 /// Look up shareable content, build desktop-independent filter + pixel config.
 /// Runs outside the cache lock.
+///
+/// 共有可能なコンテンツを調べ、デスクトップから独立した
+/// フィルターとピクセル設定を作る。キャッシュのロック外で実行する。
 fn build_window_capture_plan(
     window_id: u32,
     expected_identity: WindowCaptureIdentity,
@@ -522,6 +608,10 @@ fn build_window_capture_plan(
     // Single-window mode scales the entire AppKit attachment group into the
     // requested sheet size. sourceRect is ignored in that mode. A display
     // filter restricted to this window preserves its actual point coordinates.
+    // 指定ウィンドウだけを取得する、デスクトップから独立したフィルター。
+    // 単一ウィンドウモードは AppKit の付属ウィンドウ群全体を要求した
+    // シートの寸法に拡縮し、sourceRect を無視する。このウィンドウだけに
+    // 限定したディスプレイフィルターなら、実際のポイント座標を保持できる。
     let filter = if expected_identity.requires_display_crop {
         if !window.is_on_screen() {
             anyhow::bail!("window {window_id} is not on screen for display-relative capture");
@@ -543,6 +633,8 @@ fn build_window_capture_plan(
 
     // Pixel output size = content_rect * point_pixel_scale (macOS 14+ filter info).
     // https://docs.rs/screencapturekit/6.0.1/screencapturekit/
+    // 出力サイズ（ピクセル）= content_rect * point_pixel_scale（macOS 14 以降の
+    // フィルター情報）。https://docs.rs/screencapturekit/6.0.1/screencapturekit/
     let scale = f64::from(filter.point_pixel_scale());
     let (width_pts, height_pts) = {
         let rect = filter.content_rect();
@@ -567,6 +659,7 @@ fn build_window_capture_plan(
         config = config.with_source_rect(source).with_shows_cursor(false);
     } else {
         // SCK may otherwise scale a GTK attachment group into this window's frame.
+        // 制限しないと、SCK が GTK の付属ウィンドウ群をこのウィンドウの枠に合わせて拡縮する場合がある。
         config = config.with_includes_child_windows(false);
     }
 
@@ -607,6 +700,8 @@ fn relative_capture_rect(
 /// Single-frame capture + RGBA/PNG encode from an existing plan.
 ///
 /// https://developer.apple.com/documentation/screencapturekit/scscreenshotmanager
+///
+/// 既存の設定で1フレームを取得し、RGBA から PNG にエンコードする。
 fn capture_window_from_plan(window_id: u32, plan: &WindowCapturePlan) -> anyhow::Result<Vec<u8>> {
     use screencapturekit::screenshot_manager::SCScreenshotManager;
 
@@ -651,6 +746,7 @@ fn has_metal_device() -> bool {
     static AVAILABLE: OnceLock<bool> = OnceLock::new();
     *AVAILABLE.get_or_init(|| unsafe {
         // The Create function transfers one retain; release it after the probe.
+        // Create 関数から所有参照が1つ移る。検査後に解放する。
         objc2::rc::Retained::from_raw(MTLCreateSystemDefaultDevice()).is_some()
     })
 }
@@ -679,6 +775,9 @@ fn capture_window_without_metal(
     // A null/infinite frame would capture the whole attachment group. An explicit
     // screen-space frame clips that group without scaling it into the sheet.
     // IncludingWindow restricts the source; no desktop or foreign window is read.
+    // フレームが null または無限大だと付属ウィンドウ群全体を取得してしまう。
+    // 画面座標のフレームを明示すると、シートの大きさに拡縮せずにその範囲で切り抜ける。
+    // IncludingWindow で取得元を限定するので、デスクトップや別のウィンドウは読み取らない。
     let image = create_image(
         CGRect::new(&CGPoint::new(x, y), &CGSize::new(width, height)),
         kCGWindowListOptionIncludingWindow,
@@ -688,6 +787,8 @@ fn capture_window_without_metal(
     .ok_or_else(|| anyhow::anyhow!("CoreGraphics could not capture window {window_id}"))?;
     // Both wrappers own CGImageRef. Transfer its +1 retain to the existing PNG
     // encoder so pixel format, color conversion and dimension bounds stay shared.
+    // どちらのラッパーも CGImageRef を所有する。保持参照1つ（+1）を
+    // 既存の PNG エンコーダーへ移し、ピクセル形式、色変換、寸法制限の実装を共有する。
     let image = unsafe { screencapturekit::CGImage::from_raw(image.into_ptr().cast()) };
     let bytes = encode_window_image(window_id, &image)?;
     if current_window_capture_identity(window_id)? != identity {
@@ -704,6 +805,10 @@ enum CaptureIdentityValidation {
 /// Do not release bytes until WindowServer confirms that the window still has
 /// the identity the plan was built for. The injected form keeps the TOCTOU
 /// contract deterministic and independently testable.
+///
+/// 設定の構築時と同じウィンドウであると WindowServer が確認するまで、バイト列を
+/// 呼び出し元に渡さない。判定処理を外から渡せる形にすることで、確認から
+/// 使用までの間に状態が変わった場合の仕様を、決定的かつ独立してテストできる。
 fn capture_then_validate_identity<C, I>(
     expected_identity: WindowCaptureIdentity,
     capture: C,
@@ -741,6 +846,10 @@ fn evict_window_capture_plan(window_id: u32, plan: &std::sync::Arc<WindowCapture
 /// A successful capture discovered that the window mutated. Rebuild once for
 /// the observed identity; a second mutation fails closed so stale bytes can
 /// never escape and the shell compatibility path can take over.
+///
+/// キャプチャー自体は成功しても対象ウィンドウの識別情報が変わっていれば、
+/// 観測した新しい情報で一度だけ設定を作り直す。もう一度変化したら
+/// 取得を拒否し、古いバイト列を渡さずシェルの互換経路に委ねる。
 fn retry_after_identity_change(
     window_id: u32,
     stale_plan: &std::sync::Arc<WindowCapturePlan>,
@@ -776,11 +885,20 @@ fn retry_after_identity_change(
 /// Uses a desktop-independent window filter and `SCScreenshotManager` —
 /// see module docs for Apple + crate source URLs. No subprocess/temp/base64.
 /// Warm hits reuse a bounded two-second filter/config plan cache.
+///
+/// ネイティブの ScreenCaptureKit でウィンドウを1フレーム取得する（PNG はプロセス内で生成）。
+///
+/// デスクトップから独立したウィンドウフィルターと `SCScreenshotManager` を使う。Apple および
+/// 使用クレートの資料はモジュールの説明に記載。サブプロセス、一時ファイル、base64 変換は
+/// 不要。キャッシュにあれば、容量を制限し2秒間保持するフィルターと設定を再利用する。
 fn screenshot_window_bytes_sck_inner(window_id: u32) -> anyhow::Result<Vec<u8>> {
     let identity = current_window_capture_identity(window_id)?;
     // Sonoma's software compositor crashes in WSSelectiveSharingUpdateDisplayStreamSurface
     // when SCK starts a display filter including a window. Select the compatibility
     // path before creating that stream; an error fallback would be too late.
+    // Sonoma のソフトウェアコンポジターは、SCK がウィンドウを含むディスプレイフィルターを
+    // 開始した際に WSSelectiveSharingUpdateDisplayStreamSurface でクラッシュする。
+    // エラー後に切り替えては遅いので、ストリーム作成前に互換経路を選ぶ。
     if identity.requires_display_crop && !has_metal_device() {
         return capture_window_without_metal(window_id, identity);
     }
@@ -801,6 +919,7 @@ fn screenshot_window_bytes_sck_inner(window_id: u32) -> anyhow::Result<Vec<u8>> 
                 }
                 Err(first_err) => {
                     // Drop only this Arc if it is still the cached value.
+                    // この Arc 自体が今もキャッシュの値である場合に限り削除する。
                     evict_window_capture_plan(window_id, &plan);
 
                     let rebuilt = match build_window_capture_plan(window_id, identity) {
@@ -843,6 +962,9 @@ fn screenshot_window_bytes_sck_inner(window_id: u32) -> anyhow::Result<Vec<u8>> 
     // Cache miss: build outside the lock, then insert, then capture.
     // Failed builds are never inserted. Capture failure returns as-is (no
     // pointless second rebuild) so the shell fallback can run.
+    // キャッシュにない場合はロック外で設定を構築し、登録してから取得する。
+    // 構築に失敗した設定は登録しない。キャプチャー失敗時は無意味に設定を
+    // 作り直さず、そのエラーを返してシェルの互換経路に進めるようにする。
     let plan = build_window_capture_plan(window_id, identity)?;
     {
         let mut cache = lock_window_plan_cache();
@@ -863,6 +985,10 @@ fn screenshot_window_bytes_sck_inner(window_id: u32) -> anyhow::Result<Vec<u8>> 
 /// Bound the dependency's synchronous callback wrappers without permitting an
 /// unbounded number of detached workers. Ownership of the gate permit and all
 /// ScreenCaptureKit/CF objects stays on the worker until it really returns.
+///
+/// 依存ライブラリが同期的に待つコールバックに制限を設け、切り離した
+/// ワーカーが際限なく増えるのを防ぐ。ワーカーが実際に戻るまで、許可枠と
+/// すべての ScreenCaptureKit／CF オブジェクトの所有権はワーカーにある。
 fn screenshot_window_bytes_sck(window_id: u32, timeout: Duration) -> anyhow::Result<Vec<u8>> {
     run_native_capture_worker(native_capture_gate(), timeout, move || {
         screenshot_window_bytes_sck_inner(window_id)
@@ -879,6 +1005,11 @@ fn screenshot_window_bytes_sck(window_id: u32, timeout: Duration) -> anyhow::Res
 /// Returns raw PNG bytes or an error.
 ///
 /// Off-Space windows try the backing store first; others prefer SCK and shell.
+///
+/// `window_id`（CGWindowID）でウィンドウを
+/// キャプチャーし、PNG の生バイト列またはエラーを返す。
+///
+/// 別の操作スペースにあるウィンドウはバッキングストアを先に試し、ほかは SCK とシェルを優先する。
 pub fn screenshot_window_bytes(window_id: u32) -> anyhow::Result<Vec<u8>> {
     let deadline = Instant::now() + WINDOW_CAPTURE_NATIVE_TIMEOUT;
     let off_space = crate::windows::window_on_current_space_by_id(window_id) == Some(false);
@@ -915,11 +1046,14 @@ pub fn screenshot_window_bytes(window_id: u32) -> anyhow::Result<Vec<u8>> {
 }
 
 /// Continuous previews must not enter the subprocess compatibility path.
+///
+/// 継続的なプレビューでは、サブプロセスを使う互換経路に入ってはならない。
 pub(crate) fn screenshot_window_bytes_native(
     window_id: u32,
     lifetime: std::sync::Arc<dyn Send + Sync>,
 ) -> anyhow::Result<Vec<u8>> {
     // A timed-out worker must keep its cleanup receipt until its result is dropped.
+    // タイムアウトしたワーカーは、その結果が破棄されるまで後処理の確認用トークンを保持しなければならない。
     let sck_lifetime = lifetime.clone();
     let deadline = Instant::now() + WINDOW_CAPTURE_NATIVE_TIMEOUT;
     let off_space = crate::windows::window_on_current_space_by_id(window_id) == Some(false);
@@ -1059,6 +1193,9 @@ fn unpremultiply_rgba(rgba: &mut [u8]) -> bool {
 
 /// Capture a window by its `window_id` (CGWindowID).
 /// Returns (base64-encoded PNG, width, height) or an error.
+///
+/// `window_id`（CGWindowID）でウィンドウをキャプチャーし、
+/// (base64 エンコードした PNG, 幅, 高さ) またはエラーを返す。
 pub fn screenshot_window(window_id: u32) -> anyhow::Result<(String, u32, u32)> {
     let bytes = screenshot_window_bytes(window_id)?;
     let (w, h) = png_dimensions(&bytes)?;
@@ -1068,6 +1205,9 @@ pub fn screenshot_window(window_id: u32) -> anyhow::Result<(String, u32, u32)> {
 
 /// Capture the full main display.
 /// Returns raw PNG bytes or an error.
+///
+/// メインディスプレイ全体をキャプチャーし、
+/// PNG の生バイト列またはエラーを返す。
 pub fn screenshot_display_bytes() -> anyhow::Result<Vec<u8>> {
     let capture = SecureCapturePath::new("display.png")?;
     let tmp_path = capture.file.to_string_lossy().into_owned();
@@ -1099,6 +1239,8 @@ pub fn screenshot_display_bytes() -> anyhow::Result<Vec<u8>> {
 }
 
 /// Capture the main display and return (base64-encoded PNG, width, height).
+///
+/// メインディスプレイをキャプチャーし、(base64 エンコードした PNG, 幅, 高さ) を返す。
 pub fn screenshot_display() -> anyhow::Result<(String, u32, u32)> {
     let bytes = screenshot_display_bytes()?;
     let (w, h) = png_dimensions(&bytes)?;
@@ -1111,8 +1253,15 @@ pub fn screenshot_display() -> anyhow::Result<(String, u32, u32)> {
 // near-identical to the Windows and Linux versions; the dedup-audit
 // (2026-05) moved them all to one place. See
 // `CUA_DRIVER_RS_DEDUP_AUDIT.md` for the audit trail.
+// PNG、JPEG、縮小、十字マーカーの補助関数。
+// 共通モジュール `cua_driver_core::image_utils` から
+// 再公開する。以前の実装は Windows 版および Linux 版と
+// ほぼ同じだったため、2026年5月の重複調査で1か所に
+// 集約した。経緯は `CUA_DRIVER_RS_DEDUP_AUDIT.md` を参照。
 
 /// Convert raw PNG bytes to JPEG at the given quality (1-95).
+///
+/// PNG のバイト列を指定品質（1～95）の JPEG に変換する。
 pub fn png_bytes_to_jpeg(png_bytes: &[u8], quality: u8) -> anyhow::Result<Vec<u8>> {
     cua_driver_core::image_utils::png_bytes_to_jpeg(png_bytes, quality)
 }
@@ -1120,6 +1269,10 @@ pub fn png_bytes_to_jpeg(png_bytes: &[u8], quality: u8) -> anyhow::Result<Vec<u8
 /// Downscale `png_bytes` so neither dimension exceeds `max_dim`.
 /// If `max_dim == 0` or the image already fits, returns the original
 /// bytes unchanged.
+///
+/// `png_bytes` の縦横がいずれも `max_dim` 以下に
+/// なるように縮小する。`max_dim == 0` の場合や画像が
+/// すでに収まる場合は、元のバイト列をそのまま返す。
 pub fn resize_png_if_needed(png_bytes: &[u8], max_dim: u32) -> anyhow::Result<Vec<u8>> {
     cua_driver_core::image_utils::resize_png_if_needed(png_bytes, max_dim)
 }
@@ -1128,6 +1281,11 @@ pub fn resize_png_if_needed(png_bytes: &[u8], max_dim: u32) -> anyhow::Result<Ve
 /// `path`. Used by `click`'s `debug_image_out` param to verify
 /// coordinate spaces. The crosshair uses top-left-origin coords
 /// matching the click tool's convention.
+///
+/// PNG のピクセル (cx, cy) に赤い十字を描いて `path` に
+/// 保存する。`click` の `debug_image_out` 引数で
+/// 座標系の確認に使う。十字にはクリックツールの
+/// 規則に合わせて左上原点の座標を使う。
 pub fn write_crosshair_png(png_bytes: &[u8], cx: f64, cy: f64, path: &str) -> anyhow::Result<()> {
     cua_driver_core::image_utils::write_crosshair_png(png_bytes, cx, cy, path)
 }
@@ -1135,11 +1293,17 @@ pub fn write_crosshair_png(png_bytes: &[u8], cx: f64, cy: f64, path: &str) -> an
 /// Draw a red crosshair at pixel (cx, cy) on a PNG image and return the
 /// modified PNG bytes. Used by recording's click-marker callback to
 /// produce click.png.
+///
+/// PNG 画像のピクセル (cx, cy) に赤い十字を描き、
+/// 変更後の PNG バイト列を返す。録画のクリックマーカー
+/// 用コールバックが click.png を生成するために使う。
 pub fn crosshair_png_bytes(png_bytes: &[u8], cx: f64, cy: f64) -> anyhow::Result<Vec<u8>> {
     cua_driver_core::image_utils::crosshair_png_bytes(png_bytes, cx, cy)
 }
 
 /// Parse width and height from a PNG file's IHDR chunk.
+///
+/// PNG ファイルの IHDR チャンクから幅と高さを読み取る。
 pub fn png_dimensions(data: &[u8]) -> anyhow::Result<(u32, u32)> {
     cua_driver_core::image_utils::png_dimensions(data)
 }
@@ -1160,6 +1324,7 @@ mod tests {
         let source = relative_capture_rect(sheet, display).unwrap();
         assert_eq!(source, rect(162.0, 378.0, 880.0, 448.0));
         // A sheet wider than its parent is valid; coverage is by the display.
+        // 親より幅が広いシートも有効。収まるかどうかはディスプレイの範囲で決まる。
         assert!(relative_capture_rect(sheet, rect(-1242.0, 443.0, 663.0, 518.0)).is_none());
         for frame in [
             rect(-1600.0, 478.0, 880.0, 448.0),
@@ -1508,6 +1673,8 @@ mod tests {
 
         // Model another capture refreshing the same key before this stale
         // attempt handles its post-capture identity mismatch.
+        // 古いキャプチャーが取得後の識別情報の不一致を処理する前に、
+        // 別のキャプチャーが同じキーを更新する状況を再現する。
         cache.insert_at(42, std::sync::Arc::clone(&replacement), now);
         assert!(!cache.remove_if(&42, |stored| { std::sync::Arc::ptr_eq(stored, &stale) }));
 

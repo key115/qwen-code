@@ -23,7 +23,7 @@ import java.util.List;
 import java.util.Set;
 import java.util.function.Function;
 
-/** Physical checkpoint pages; logical execution state remains Harness v1. */
+/** Physical checkpoint pages; logical execution state remains Harness v1. （物理チェックポイントのページ。論理上の実行状態には引き続き Harness v1 を使う。） */
 public final class ManagedCheckpointHistory {
     public static final String PROFILE = "managed-checkpoint-paged/1";
     public static final String KIND = "managed-checkpoint-history";

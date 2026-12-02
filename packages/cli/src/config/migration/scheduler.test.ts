@@ -11,6 +11,9 @@ import type { SettingsMigration } from './types.js';
 
 describe('MigrationScheduler', () => {
   // Mock migration for testing
+  //
+  // 日本語
+  // テスト用の移行処理のモック。
   const createMockMigration = (
     fromVersion: number,
     toVersion: number,
@@ -73,6 +76,9 @@ describe('MigrationScheduler', () => {
 
   it('should be idempotent - running migrations twice produces same result', () => {
     // Create a migration that checks the version to determine if migration is needed
+    //
+    // 日本語
+    // バージョンを確認して移行の必要性を決める処理を作る。
     const migration1: SettingsMigration = {
       fromVersion: 1,
       toVersion: 2,

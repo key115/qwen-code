@@ -68,6 +68,7 @@ function toModelEntry(model: Model): ModelEntry {
 }
 
 /** Local custom models keep their editable entries; provider models fill the rest. */
+// ローカルのカスタムモデルについては編集可能な項目を保ち、残りをプロバイダーのモデルで埋める。
 function mergeModelEntries(
   registryModels: readonly ModelEntry[],
   providerModels: readonly ModelEntry[],
@@ -81,6 +82,7 @@ function mergeModelEntries(
 }
 
 /** Shared /model and /agents model rows, including local registry entries. */
+// ローカルのレジストリ項目を含め、/model と /agents で共用するモデルの一覧行。
 export function useModelSelectionEntries(
   config: Config | undefined,
   modelListRevision: number,
@@ -90,6 +92,8 @@ export function useModelSelectionEntries(
   // The registry is the metadata source for protocol labels and local model
   // edits. Sessions started straight on a custom provider never go through
   // the Qoder runtime path that populates it.
+  // プロトコルの表示名やローカルでモデルを編集するためのメタデータはレジストリから取得する。
+  // カスタムプロバイダーで直接開始したセッションは、レジストリに値を登録する Qoder ランタイムの処理を通らない。
   useEffect(() => {
     if (!config) return;
     const providers = config.getLoadedSettings().merged.providers;
@@ -102,6 +106,7 @@ export function useModelSelectionEntries(
       },
       () => {
         // Keep the manager-backed rows; labels fall back to the provider id.
+        // マネージャーから取得した行は残し、ラベルがなければプロバイダー ID を使う。
       },
     );
     return () => {
@@ -149,6 +154,7 @@ export function useModelSelectionEntries(
     models: merged,
     customProviderModels,
     // Qwen order: Qoder catalog entries first, then local/provider models.
+    // Qwen の表示順は Qoder のカタログ項目が先、続いてローカルやプロバイダーのモデル。
     selectableModels: [...qoderModels, ...customProviderModels],
   };
 }

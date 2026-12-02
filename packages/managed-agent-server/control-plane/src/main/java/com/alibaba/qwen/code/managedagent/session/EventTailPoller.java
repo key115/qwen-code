@@ -21,6 +21,11 @@ import java.util.concurrent.TimeUnit;
  * every tick reads the public event tail of each locally subscribed Session
  * in one query and tells the hub about every tail that moved; a stream then
  * re-reads the store within one tick instead of its poll interval.
+ *
+ * 別の制御プレーンインスタンスがコミットしたイベントについて、このインスタンスの
+ * イベントストリームを起こす。ハブに届くのは同じインスタンスのコミットだけなので、
+ * 各周期にローカル購読中の全 Session の公開イベント末尾を1クエリで読み、末尾が進んだものをすべて
+ * ハブへ知らせる。ストリームは自身のポーリング間隔を待たず、1周期以内にストアを読み直す。
  */
 @Component
 public class EventTailPoller {
@@ -30,6 +35,7 @@ public class EventTailPoller {
     private final EventProjectionStore store;
     private final SessionEventHub hub;
     // Touched only by the polling thread.
+    // ポーリングスレッドだけがアクセスする。
     private final Map<SessionKey, Long> tails = new HashMap<>();
     private final ScheduledExecutorService poller =
             Executors.newSingleThreadScheduledExecutor(runnable -> {
@@ -57,6 +63,8 @@ public class EventTailPoller {
     void poll() {
         // A throw would cancel every later tick; streams fall back to their
         // own poll interval until the store answers again.
+        // 例外を外へ出すと後続の周期がすべて中止される。ストアが再び応答するまでは、各ストリームが自身の
+        // ポーリング間隔で読み取る。
         try {
             Set<SessionKey> subscribed = hub.subscribedSessions();
             tails.keySet().retainAll(subscribed);

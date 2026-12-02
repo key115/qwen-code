@@ -51,6 +51,7 @@ class WorkspaceProfileLifecycleTest {
         assertThat(WorkspaceToolProfiles.isPublicShell(WorkspaceToolProfiles.SHELL_V4)).isTrue();
         assertThat(WorkspaceToolProfiles.lifecycleProtocol(WorkspaceToolProfiles.SHELL_V4)).isEqualTo(2);
         // The retired shell/2 stays refused by the canonical vocabulary.
+        // 廃止済みの shell/2 は引き続き正規の語彙で拒否する。
         assertThat(WorkspaceToolProfiles.isPublicShell("hosted-workspace-shell/2")).isFalse();
         assertThat(WorkspaceToolProfiles.lifecycleProtocol("hosted-workspace-shell/2")).isEqualTo(0);
     }
@@ -58,6 +59,8 @@ class WorkspaceProfileLifecycleTest {
     @ParameterizedTest
     // D3: FILES joins the v2 settlement witnesses — its verifyResources branch
     // settles like MCP (no Shell capture/publication/monitor).
+    // D3。v2 の確定の検証に FILES を加える。verifyResources の分岐は MCP と同様に確定し、Shell
+    // のキャプチャ・公開・監視は使わない。
     @ValueSource(strings = {WorkspaceToolProfiles.SHELL, WorkspaceToolProfiles.SHELL_V3,
             WorkspaceToolProfiles.SHELL_V4, WorkspaceToolProfiles.MCP, WorkspaceToolProfiles.FILES})
     void closesWithoutResourcesAndDeletesAtomicallyWithPrivateRetirement(String profile) {
@@ -143,6 +146,7 @@ class WorkspaceProfileLifecycleTest {
                 new ManagedSessionStoreModels.AcquireWriterRequest("workspace", "expired", 60_000L)));
         f.jdbc.update("UPDATE ma_session_head SET writer_lease_until = 0");
         // D3: ordinary files is v2 now; external-files keeps the v1 witness.
+        // D3。通常の files は現在 v2 であり、v1 の検証には external-files を引き続き使う。
         f.jdbc.update("UPDATE ma_session SET tool_profile = ?", protocol == 2 ? WorkspaceToolProfiles.SHELL : WorkspaceToolProfiles.EXTERNAL_FILES);
         f.transactions.execute(ignored -> f.store.beginWorkspaceLifecycle("tenant", f.session, OperationKind.CLOSE,
                 "owner", "a".repeat(64), "close", "digest", true, protocol));
@@ -210,6 +214,8 @@ class WorkspaceProfileLifecycleTest {
         var f = fixture();
         // D3: ordinary files moved to v2; external-files keeps the v1 draining
         // path, so the expired-writer witness rides external-files now.
+        // D3。通常の files は v2 に移行したが external-files は v1 のドレイン経路を維持するため、
+        // 失効した書き込み主体の検証には現在 external-files を使う。
         f.jdbc.update("UPDATE ma_session SET tool_profile = ?", WorkspaceToolProfiles.EXTERNAL_FILES);
         var journal = com.alibaba.qwen.code.managedagent.VerificationFixtures.managedSessionStore(f.jdbc);
         var writer = f.transactions.execute(ignored -> journal.acquireWriter("tenant", f.session, "w".repeat(32),
@@ -705,6 +711,9 @@ class WorkspaceProfileLifecycleTest {
      * An ordinary duplicate commit against a v2-claimed Session is refused
      * with the claim's name, like a first attempt; it must not replay the
      * earlier receipt and read the drained Session as writable (#13800).
+     *
+     * v2 の操作権があるセッションへの通常の重複コミットも、初回と同様に操作権を示す拒否コードを
+     * 返す。以前の受領記録を返してドレイン済みセッションを書き込み可能に見せてはならない（#13800）。
      */
     @Test
     void duplicateOrdinaryCommitIsFencedByAVersionTwoClaim() throws Exception {

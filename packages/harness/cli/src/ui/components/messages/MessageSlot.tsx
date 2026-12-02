@@ -14,10 +14,15 @@ import {
 
 export interface MessageSlotProps {
   /** The spacing category of this message (defaults to 'system-notice') */
+  // このメッセージで用いる余白の区分。
+  // 既定は system-notice。
   category?: SpacingCategory;
   /** The spacing category of the previous message (undefined if first) */
+  // 直前のメッセージの余白の区分。
+  // 先頭のメッセージなら未定義。
   prevCategory?: SpacingCategory;
   /** Terminal width for the outer Box */
+  // 一番外側の Box に割り当てる端末幅。
   terminalWidth: number;
   children: React.ReactNode;
 }
@@ -29,6 +34,9 @@ export interface MessageSlotProps {
  * Message components themselves must NOT set external margin (M1 rule).
  * All spacing decisions are made here via getSpacingGap().
  */
+// メッセージ間の余白は MessageSlot が一元管理する。
+// HistoryItemDisplay が描画するすべてのメッセージをこれで囲み、メッセージ自身には外余白を設定しない（規則 M1）。
+// 必要な間隔はここで getSpacingGap() から求める。
 export const MessageSlot: React.FC<MessageSlotProps> = ({
   category,
   prevCategory,

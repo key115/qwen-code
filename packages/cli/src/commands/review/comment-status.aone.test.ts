@@ -10,6 +10,10 @@
 // `outdated`, NO commit anchors) into the same report contract the GitHub
 // path writes, and keeps the degradation harness (an index failure is a
 // warning + empty report, never a dead review).
+// comment-status の Aone 対応。
+// Aone の --host または Aone の origin を持つ作業ディレクトリの場合、ハンドラーは gh の代わりに a1 から読み取る。
+// a1 の平坦なコメント一覧（parentNoteId でスレッド化し、outdated は明示、コミットのアンカーはない）を GitHub と同じレポート形式に変換する。
+// 索引の取得失敗時も警告と空のレポートを返し、レビュー自体は続ける。
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
@@ -48,6 +52,9 @@ vi.mock('./lib/git.js', () => ({
 // moment the handler's import graph reached `REVIEW_TMP_DIR` through the
 // worktree gate. `importOriginal` keeps the module's real surface behind the
 // one value the fixtures choose.
+// 差し替えるのは worktreePath だけなので部分モックを使う。
+// 全体を置き換えると他のエクスポートが消え、ワークツリーの検査を通じてハンドラーが REVIEW_TMP_DIR を参照した時点でスイートが壊れた。
+// importOriginal で、フィクスチャが指定する 1 値以外の実際の API を残す。
 vi.mock('./lib/paths.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('./lib/paths.js')>()),
   worktreePath: (n: string | number) => `/repo/.qwen/tmp/review-pr-${n}`,
@@ -109,6 +116,8 @@ describe('comment-status handler (Aone backing)', () => {
     // clearAllMocks clears call history only — without this, the throwing
     // auth stub installed by the degradation test below leaks into every
     // later test that exercises the authenticated path.
+    // clearAllMocks が消すのは呼び出し履歴だけ。
+    // ここで戻さないと、下の機能制限テストが設定する認証エラーのスタブが、その後に認証済み経路を使うすべてのテストに残る。
     mocks.ensureAoneAuthenticated.mockReset();
     mocks.listMrComments.mockReturnValue([]);
     mocks.getMrAuthorAndHead.mockReturnValue({
@@ -117,6 +126,7 @@ describe('comment-status handler (Aone backing)', () => {
     });
     mocks.aoneWhoami.mockReturnValue('reviewer');
     // Worktree present, HEAD matching the (stable) live head: no drift.
+    // ワークツリーが存在し、HEAD が変化していない実際の先端と一致するため、ずれはない。
     mocks.gitOpt.mockImplementation((...args: string[]) => {
       if (args.includes('--is-inside-work-tree')) return 'true';
       if (args.includes('rev-parse')) return 'headA';
@@ -193,6 +203,8 @@ describe('comment-status handler (Aone backing)', () => {
     expect(thread(21).anchor.line).toBe(7);
     // The live shape (path + line, not outdated) is line-scoped — every
     // posted line-anchored Aone finding rides this branch.
+    // 実際に使われる、パスと行があり outdated でない形式は行単位。
+    // 行に紐付けて投稿した Aone の指摘はすべてここを通る。
     expect(thread(21).anchor.isFileLevel).toBe(false);
     expect(report.summary.outdated).toBe(1);
   });
@@ -207,6 +219,7 @@ describe('comment-status handler (Aone backing)', () => {
       {
         // The platform flag on a pathless comment must not fabricate a
         // rewrite — there is no path to be outdated against.
+        // パスのないコメントにプラットフォームのフラグが付いていても、比較して古くなったといえるパスがないため、コードが書き換わったと見なさない。
         id: 31,
         note: 'an MR-level summary the platform calls outdated',
         outdated: true,
@@ -238,6 +251,7 @@ describe('comment-status handler (Aone backing)', () => {
     expect(report.threads[0].code.changedSinceComment).toBe('unknown');
     expect(report.threads[0].code.touchedBy).toEqual([]);
     // The git probe was never handed a SHA to test ancestry against.
+    // Git の調査には、祖先関係を照合する SHA が一度も渡されていない。
     const logCalls = mocks.gitOpt.mock.calls.filter((c) => c.includes('log'));
     expect(logCalls).toEqual([]);
   });
@@ -300,6 +314,7 @@ describe('comment-status handler (Aone backing)', () => {
     });
     // A marker-carrying root needs a real marker string; build one via the
     // same constant the writer uses.
+    // 印を持つルートコメントに使う値は、投稿側と同じ定数から構築して本物の印にする。
     const { commentMarker } = await import('./lib/review-footer.js');
     mocks.listMrComments.mockReturnValue([
       {
@@ -320,6 +335,8 @@ describe('comment-status handler (Aone backing)', () => {
     // The gate already answered whoami; a transient a1 outage AFTER it must
     // not re-run the lookup inside the identity gate and discard a fully
     // fetched index over a query whose answer was already in hand.
+    // 利用者の照会 whoami は前段ですでに完了している。
+    // その後に a1 が一時的に止まっても、識別情報の検査で同じ照会を繰り返して取得済みの索引を捨てない。
     mocks.ensureAoneAuthenticated.mockReturnValue('reviewer');
     mocks.aoneWhoami.mockImplementation(() => {
       throw new Error('Command failed: a1 auth whoami — connection reset');
@@ -366,6 +383,8 @@ describe('comment-status handler (Aone backing)', () => {
     // the worktree path and the report carry the caller's label — the
     // exact label/content divergence fetch-pr's /^[1-9]\d*$/ grammar
     // refuses (its validation comment names the '1e3' case).
+    // Number() だけではこれらの値も通し、実際に照会する MR と、呼び出し側の表記を引き継ぐワークツリーパスやレポートが食い違う。
+    // fetch-pr の整数表記の検証も同じ理由で 1e3 などを拒否する。
     for (const token of ['012', '1e3', '0x1f', ' 12', '12.0']) {
       await expect(run({ pr_number: token })).rejects.toThrow(
         /positive integer/,
@@ -397,6 +416,8 @@ describe('aoneCommentToStatusComment (a1 → GitHub-shaped input)', () => {
     // reads '' when a1 serializes the tolerated empty body as `body: ''`
     // (`??` does not coalesce empty strings), blanking the recognition
     // signals the thread classification keys on.
+    // presubmit 側のマッピングと対になる検証。
+    // a1 で空の body が許容されるとき、c.body ?? c.note の順で読むと、?? は空文字列を読み飛ばさないため結果も空になり、スレッド分類が見る識別情報が消えてしまう。
     const mapped = aoneCommentToStatusComment({
       id: 5,
       note: '**[Critical]** both keys',
@@ -412,6 +433,8 @@ describe('aoneCommentToStatusComment (a1 → GitHub-shaped input)', () => {
     // The core derives `outdated` from a null line on non-file-level
     // threads; riding `line` here would fabricate a rewrite the platform
     // never reported.
+    // 共通処理はファイル全体向けでないスレッドにおいて、行が null なら outdated と導出する。
+    // ここで line を引き継ぐと、プラットフォームが報告していない書き換えを作り出してしまう。
     const mapped = aoneCommentToStatusComment({
       id: 2,
       note: 'a file-scoped discussion',

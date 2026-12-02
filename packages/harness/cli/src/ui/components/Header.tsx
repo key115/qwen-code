@@ -14,7 +14,7 @@ import { useTerminalSize } from '../hooks/useTerminalSize.js';
 import { useSnowfall } from '../hooks/useSnowfall.js';
 
 interface HeaderProps {
-  customAsciiArt?: string; // For user-defined ASCII art
+  customAsciiArt?: string; // For user-defined ASCII art（ユーザーが指定した ASCII アートに使う。）
   version: string;
   nightly: boolean;
 }

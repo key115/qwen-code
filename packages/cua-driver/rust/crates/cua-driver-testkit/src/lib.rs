@@ -32,6 +32,41 @@
 //! workspace can override the paths with `CUA_TEST_DRIVER_BIN`,
 //! `CUA_TEST_APPS_ROOT`, and `CUA_TEST_WORKSPACE_ROOT`. These variables affect
 //! tests only; they are never read by the shipped driver.
+//!
+//! cua-driver の統合テストで共用するハーネス。
+//!
+//! このクレートの導入前は、`tests/*.rs` ごとに同じ処理を実装していた。
+//! `workspace_root()` と `driver_binary()` は 9 か所、標準入出力で JSON-RPC を
+//! 扱うクライアント（`send`、`call`、`init`）は 10 か所、Windows で Job Object を
+//! 閉じるときに子を回収する処理は 2 か所に重複していた。応答から
+//! `result_text` や `is_error` を取り出す処理も含め、このクレートに集約した。
+//!
+//! ## 二つの通信方式で共通の応答を扱う
+//! cua-driver を操作する方法は二つあり、どちらも同じテストの対象にできる。
+//!   - **MCP**（[`McpDriver`]）では、テストが所有するデーモンに長時間接続
+//! する `cua-driver` の標準入出力プロキシを一つ使う。状態はデーモンに残り、
+//! 応答は `{"result":{"content",…,"structuredContent"}}` のエンベロープに入る。
+//!   - **CLI**（[`CliDriver`]）では、同じテスト用デーモンに対して操作ごと
+//! に新しい `cua-driver call <tool> <json>` プロセスを起動する。JSON-RPC
+//! エンベロープは出力せず、`structuredContent` またはテキストを直接出力する。
+//!
+//! どちらも [`Driver`] を実装し、異なる形式のペイロードを
+//! 一つの [`ToolResponse`] に正規化する。シナリオでは通信方式に
+//! 関係なく `resp.text()`、`resp.structured()`、`resp.is_error()` を
+//! 使えるため、MCP だけでなく CLI でも同じ動作を検証できる。
+//!
+//! ## 子プロセスの後始末
+//! [`ChildReaper`] は破棄時に、起動した子プロセスをすべて終了させる。Windows では
+//! `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` を設定したジョブにも登録するため、パニック、SIGKILL、
+//! Ctrl-C で終了しても OS がプロセスツリー全体を回収する。ウィンドウや使用中のポートを残さない。
+//!
+//! ## 成果物が別の場所にあるランナー
+//!
+//! 通常、テストキットは Cargo ワークスペース内でドライバーと
+//! 準備済みのアプリを探す。変更できないワークスペースやリモートの
+//! ワークスペースでビルドする CI ランナーは、`CUA_TEST_DRIVER_BIN`、
+//! `CUA_TEST_APPS_ROOT`、`CUA_TEST_WORKSPACE_ROOT` で場所を指定できる。
+//! これらはテスト専用であり、配布されるドライバーが読み取ることはない。
 
 pub mod ax;
 mod browser_fixture;
@@ -63,4 +98,7 @@ use std::time::Duration;
 
 /// Hard ceiling on any single tool call: a hung driver becomes a fast, localized
 /// failure instead of an indefinite wall-clock hang.
+///
+/// 個々のツール呼び出しに設ける厳格な時間上限。ドライバーが応答し
+/// なくなっても無期限に待たず、問題の呼び出しを早期に失敗として報告する。
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(25);

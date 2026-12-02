@@ -195,6 +195,7 @@ describe('McpBrowser', () => {
         }) as never,
       );
       // Lazy loading can leave the model registry empty or partially populated.
+      // 遅延読み込みにより、モデルのレジストリが空だったり、一部だけ登録されていたりする場合がある。
       const registry = new ToolRegistry(config, true);
       if (partiallyPopulated) registry.registerTool(entries[0].tool);
       vi.spyOn(config, 'getToolRegistry').mockReturnValue(registry);
@@ -366,11 +367,13 @@ describe('McpBrowser', () => {
         await waitFor(() => expect(lastFrame()).toContain('Failed'));
 
         // The lifecycle boundary clears state BEFORE reconnection succeeds.
+        // ライフサイクルの切り替わりで状態を消去するのは、再接続が成功する前。
         await act(async () => {
           invalidateAuthorization(name);
         });
         expect(getMcpAuthSession(name).state).toBe('idle');
         // Enable/reload recovers the client without starting another UI auth task.
+        // 有効化や再読み込みでは、画面から新しい認証タスクを始めずにクライアントを復帰させる。
         clientStatus = MCPServerStatus.CONNECTED;
         mcpStatusByName.set(name, MCPServerStatus.CONNECTED);
         mcpServerRequiresOAuth.delete(name);
@@ -647,6 +650,7 @@ describe('McpBrowser', () => {
             type: 'http',
             url: 'https://example.com/mcp',
             // Deliberately differs from the live client to catch config-based guesses.
+            // 設定から状態を誤って推測する実装を検出するため、動作中のクライアントとは意図的に値を変えている。
             ...(!managed
               ? { hostEndpoint: 'https://gateway.example/mcp' }
               : {}),
@@ -718,6 +722,7 @@ describe('McpBrowser', () => {
         expect(lastFrame()).toMatchSnapshot('direct connection');
 
         // A stale global status must not override the live client's state.
+        // 全体に記録された古い状態より、動作中のクライアントが示す状態を優先する必要がある。
         for (const status of [
           MCPServerStatus.CONNECTING,
           MCPServerStatus.DISCONNECTED,

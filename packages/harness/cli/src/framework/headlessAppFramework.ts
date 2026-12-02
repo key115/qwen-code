@@ -163,6 +163,7 @@ export class HeadlessAppFramework extends AppFramework {
     });
     await this.customProviderManager.whenReady();
     // The source must be available to Client/login before identity-dependent start.
+    // 製品の識別に依存する起動処理の前に、Client/login が読み込み元を利用できる必要がある。
     this.configService ??= new AsyncInitializer({
       create: () => this.createConfigService(),
       dispose: (source) =>
@@ -173,6 +174,7 @@ export class HeadlessAppFramework extends AppFramework {
     await this.configService.whenReady();
   }
   // Product services may depend on resources prepared by the derived Framework.
+  // 製品のサービスは、Framework の派生クラスが準備したリソースに依存できる。
   protected async prepareI18nService(): Promise<void> {
     this.i18nService ??= new AsyncInitializer({
       create: () => this.createI18nService(),
@@ -331,6 +333,7 @@ export class HeadlessAppFramework extends AppFramework {
     );
   }
   // Commands such as remote-control request MCP only when they actually use it.
+  // remote-control などのコマンドは、実際に使うときだけ MCP を要求する。
   startMcp(): AsyncInitializer<McpManager> {
     this.assertStarting();
     return (this.mcpManager ??= new AsyncInitializer({

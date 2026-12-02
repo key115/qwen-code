@@ -26,11 +26,16 @@ import static com.alibaba.qwen.code.runtimebroker.service.RuntimeBrokerSupport.v
 /**
  * Renews one binding operation claim while a provision or drain leg is in
  * flight, and settles stopped Sessions under the persisted drain receipt.
+ *
+ * プロビジョニングまたはドレインの各処理が進行する間、一つのバインディングの操作権を更新する。
+ * 停止済みのセッションは、永続化したドレイン受領記録に基づいて確定する。
  */
 final class BindingRenewal implements AutoCloseable {
     // A monitor here would pin a virtual-thread carrier whenever a
     // guarded repository call blocks on the database (JDK 21);
     // the lock parks without pinning instead.
+    // JDK 21 では、ここでモニターを使うと、保護対象のリポジトリ呼び出しがデータベースを待つたびに仮想
+    // スレッドのキャリアが固定される。ロックならキャリアを固定せずに待機できる。
     private final ReentrantLock monitor = new ReentrantLock();
     private final AtomicReference<RuntimeBindingRecord> current;
     private final AtomicBoolean valid = new AtomicBoolean(true);
@@ -39,6 +44,9 @@ final class BindingRenewal implements AutoCloseable {
     // commits, so that state is this claim's legitimate resting point —
     // not a rival's. The stop proof, not a DRAINING transition, is what
     // licenses the close.
+    // LOST のバインディングで取得したドレインの操作権では、停止の証拠をコミットするまで状態は LOST
+    // のままである。ここでの LOST は競合相手によるものではなく、この操作権で正当に維持する状態である。
+    // クローズを許す根拠は DRAINING への遷移ではなく、停止の証拠である。
     private final boolean lostClaim;
     private final RuntimeBindingRepository bindingRepository;
     private final ToolExecutionRepository executionRepository;
@@ -85,7 +93,7 @@ final class BindingRenewal implements AutoCloseable {
         }
     }
 
-    /** The latest renewed claim, read without the monitor as the drain leg does. */
+    /** The latest renewed claim, read without the monitor as the drain leg does. （ドレイン処理と同様、モニターを取らずに直近の更新済み操作権を読む。） */
     RuntimeBindingRecord currentRecord() {
         return current.get();
     }
@@ -208,6 +216,13 @@ final class BindingRenewal implements AutoCloseable {
             // (DurableRuntimeRecoveryTest.stoppedFlagRetractsATickQueuedBehindClose);
             // the LOST-branch shape has no third monitor holder, so
             // there it remains a timing-only guarantee.
+            // stopped はインスタンスごとのフラグである。cancel(false) ではすでにこのモニターを待っている
+            // 定期処理を取り消せないため、close() の実行後にその処理がここに来たら終了する。
+            // 所有者が自ら更新を始めた操作権を重ねて更新してはならない。プロビジョニング経路では
+            // persistResourceHandle がモニターを保持している間に定期処理をその後ろで待機させ、
+            // このタイミングを再現して検証している
+            // （DurableRuntimeRecoveryTest.stoppedFlagRetractsATickQueuedBehindClose）。LOST の分岐には
+            // モニターを取る第三者がおらず、この順序を実際に観測できるかはタイミング次第である。
             if (stopped.get() || closed.get()) {
                 closeLocked();
                 return;

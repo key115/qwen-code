@@ -12,6 +12,11 @@ import { dirname } from 'node:path';
  * only when the file is really absent: a dangling link on the path, a
  * non-regular file, a read failure or a file that changes while it is read
  * throws, so a caller never mistakes unreadable configuration for none.
+ *
+ * 日本語
+ * 修復を行わず設定ファイルを読む。ファイルが実際に存在しない場合だけ `undefined` を返す。
+ * パス途中のリンク切れ、通常ファイル以外、読み取り失敗、読み取り中の変更は例外にし、
+ * 呼び出し元が読めない設定を未設定と誤認しないようにする。
  */
 export function readConfigFile(filePath: string): string | undefined {
   let before: fs.Stats;
@@ -34,6 +39,10 @@ export function readConfigFile(filePath: string): string | undefined {
       }
       // The closest existing entry must be a directory reached without a
       // dangling link; statting a dangling link throws.
+      //
+      // 日本語
+      // 既存の最も近い親は、リンク切れを経由せずに到達できるディレクトリである必要がある。
+      // 切れたリンクの stat は例外を投げる。
       if (!fs.statSync(ancestor).isDirectory()) {
         throw error;
       }

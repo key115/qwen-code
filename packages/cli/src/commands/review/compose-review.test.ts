@@ -1867,6 +1867,9 @@ describe('composeReview — event caps (round-7 Critical #2: caps must reach eve
     // SAYS so — an unmarked all-English sentence under 中文说明 read as a
     // broken translation (#10567's posted body). The payload keeps its own
     // English full stop.
+    // 呼び出し側の文章を翻訳できない仕様であることを、中国語側でも明示する。
+    // #10567 で投稿した本文では「中文说明」の下に何の断りもなく英文が置かれ、翻訳に失敗したように見えた。
+    // 引用部分の末尾には元の英語のピリオドを残す。
     expect(r.body).toContain(
       "未审查（原文为英文）：reverse audit — chunk 2's auditor returned nothing substantive twice.",
     );

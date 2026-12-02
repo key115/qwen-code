@@ -232,6 +232,9 @@ describe('<ShellToolMessage />', () => {
     // Note: ShellToolMessage uses FoldLevel (via FoldStateContext) to control
     // compact vs expanded view. The test provider defaults to FullyExpanded.
     // Compact view (3 lines) is tested via the fold-controlled path.
+    // ShellToolMessage は FoldStateContext 経由の FoldLevel で簡易表示と展開表示を切り替える。
+    // テスト用のプロバイダーは FullyExpanded が既定。
+    // 3 行の簡易表示は折りたたみ状態を制御する経路で検証する。
 
     it('shows elapsed time and the background hint only after two seconds', async () => {
       const startedAt = Date.now();
@@ -624,6 +627,7 @@ describe('<ShellToolMessage />', () => {
 
       const frame = lastFrame();
       // FullyExpanded mode shows all output via ToolResultDisplay
+      // FullyExpanded では ToolResultDisplay を通して出力全体を表示する。
       expect(frame.match(/Line \d+/g)?.length).toBe(100);
       expect(frame).toMatchSnapshot();
       unmount();
@@ -650,6 +654,7 @@ describe('<ShellToolMessage />', () => {
 
       const frame = lastFrame();
       // constrainHeight=false → expanded mode → all lines shown
+      // constrainHeight=false なら展開モードになり、すべての行を表示する。
       expect(frame.match(/Line \d+/g)?.length).toBe(100);
       unmount();
     });
@@ -675,6 +680,7 @@ describe('<ShellToolMessage />', () => {
 
       const frame = lastFrame();
       // constrainHeight=false → expanded mode → all 100 lines
+      // constrainHeight=false なら展開モードになり、100 行すべてを表示する。
       expect(frame.match(/Line \d+/g)?.length).toBe(100);
       expect(lastFrame()).toMatchSnapshot();
       unmount();

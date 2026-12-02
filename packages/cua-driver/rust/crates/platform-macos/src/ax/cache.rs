@@ -1,6 +1,10 @@
 //! Native AX snapshots owned by element-token bindings. The per-target directory
 //! holds weak references; only current tokens and resolved actions keep payloads
 //! alive. Walked pointers transfer their extra CFRetain into CachedSnapshot.
+//!
+//! 要素トークンのバインディングが所有するネイティブ AX スナップショット。対象ごとの
+//! 一覧は弱参照を保持し、現在のトークンと解決済みのアクションだけが実体の寿命を延ばす。
+//! ツリーの走査時にポインターへ追加した CFRetain の所有権は CachedSnapshot に移る。
 
 use super::bindings::AXUIElementRef;
 use super::tree::AXNode;
@@ -10,10 +14,14 @@ use cua_driver_core::element_token::{ResolvedElement, SnapshotBinding};
 use std::sync::{Arc, Weak};
 
 /// An extra retain for an action that can outlive its resolved snapshot view.
+///
+/// 解決済みのスナップショットのビューよりも長く続く操作のために、参照をもう一つ保持する。
 pub struct RetainedElement(usize);
 
 impl RetainedElement {
     /// The raw pointer, valid for as long as this guard is held.
+    ///
+    /// このガードが保持されている間だけ有効な生ポインター。
     pub fn as_ptr(&self) -> usize {
         self.0
     }
@@ -22,6 +30,9 @@ impl RetainedElement {
 // The raw AXUIElementRef is already shuttled across threads as a `usize` into
 // `spawn_blocking`; wrapping it in a retain guard doesn't change that, and CF
 // reference counting is thread-safe, so the guard is safe to Send.
+// 生の AXUIElementRef はすでに `usize` としてスレッドをまたいで `spawn_blocking` に
+// 渡している。参照を保持するガードで包んでもその性質は変わらず、CF の
+// 参照カウントはスレッドセーフなので、ガードを安全に Send として扱える。
 unsafe impl Send for RetainedElement {}
 
 impl Drop for RetainedElement {
@@ -33,6 +44,8 @@ impl Drop for RetainedElement {
 }
 
 /// Key for the element cache.
+///
+/// 要素キャッシュのキー。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CacheKey {
     pub pid: i32,
@@ -40,14 +53,21 @@ pub struct CacheKey {
 }
 
 /// Cached snapshot for one (pid, window_id) pair.
+///
+/// 一つの (pid, window_id) の組に対応するキャッシュ済みスナップショット。
 pub struct CachedSnapshot {
     /// element_index → raw AXUIElementRef pointer (retained, as usize for Send).
+    ///
+    /// element_index と、保持済みの生の AXUIElementRef ポインターの
+    /// 対応。スレッド間で渡せるよう usize で格納する。
     pub elements: Vec<usize>,
 }
 
 impl Drop for CachedSnapshot {
     fn drop(&mut self) {
         // Release the extra CFRetain that walk_element added for each cached ptr.
+        // キャッシュした各ポインターについて、
+        // walk_element が追加した CFRetain の参照を解放する。
         for ptr in &self.elements {
             if *ptr != 0 {
                 unsafe { CFRelease(*ptr as AXUIElementRef as CFTypeRef) };
@@ -57,6 +77,8 @@ impl Drop for CachedSnapshot {
 }
 
 /// Global element cache.
+///
+/// グローバルな要素キャッシュ。
 pub struct ElementCache {
     core: ElementCacheCore<CacheKey, Weak<CachedSnapshot>>,
 }
@@ -69,6 +91,8 @@ impl ElementCache {
     }
 
     /// Replace the snapshot for (pid, window_id) with the nodes from a fresh walk.
+    ///
+    /// (pid, window_id) のスナップショットを、直近の走査で得たノードで置き換える。
     pub fn update(&self, pid: i32, window_id: u32, nodes: &[AXNode]) -> u32 {
         self.publish(pid, window_id, Self::prepare(nodes))
     }
@@ -106,6 +130,8 @@ impl ElementCache {
     }
 
     /// Number of indexed elements for (pid, window_id), or 0 if not cached.
+    ///
+    /// (pid, window_id) に対してインデックスが付いた要素の数。キャッシュになければ 0。
     pub fn element_count(&self, pid: i32, window_id: u32) -> usize {
         self.core
             .with_snapshot(&CacheKey { pid, window_id }, |s| {
@@ -149,6 +175,9 @@ impl BoundElementCache {
     }
 
     /// Retain from this immutable snapshot, never from a newer window snapshot.
+    ///
+    /// 参照を保持する対象はこの不変のスナップショットから取得し、
+    /// その後のウィンドウスナップショットからは取得しない。
     pub fn get_element_retained(
         &self,
         pid: i32,
@@ -159,6 +188,7 @@ impl BoundElementCache {
             let ptr = s.elements.get(element_index).copied()?;
             if ptr != 0 {
                 // The binding owns the snapshot throughout this retain.
+                // 参照を保持するこの処理の間、バインディングがスナップショットを所有する。
                 unsafe { CFRetain(ptr as AXUIElementRef as CFTypeRef) };
             }
             Some(RetainedElement(ptr))
@@ -228,6 +258,8 @@ mod tests {
 
         // walk_element's contract: the producer retains before handing the ptr
         // to the cache, and CachedSnapshot::drop releases that retain.
+        // walk_element の取り決めでは、生成側が参照を保持してからポインターを
+        // キャッシュに渡す。その参照は CachedSnapshot::drop が解放する。
         unsafe { CFRetain(ptr as CFTypeRef) };
         let cache = ElementCache::new();
         let sid = cache.update(721_500, 2, &[node_with_ptr(ptr)]);
@@ -238,6 +270,7 @@ mod tests {
         );
 
         // Borrow the element out for an action.
+        // アクションのために要素を借用する。
         let (_, _, binding) = cua_driver_core::element_token::global()
             .resolve_bound(721_500, &cua_driver_core::element_token::token_for(sid, 0))
             .unwrap();
@@ -253,6 +286,9 @@ mod tests {
 
         // Concurrent get_window_state replaces the snapshot → old one dropped →
         // CFRelease of the cache's retain. The guard's retain must remain.
+        // 並行する get_window_state がスナップショットを差し替えると、
+        // 古いスナップショットが破棄され、キャッシュの保持分が CFRelease で
+        // 解放される。ガードの保持分は残らなければならない。
         drop(bound);
         cache.update(721_500, 2, &[]);
         assert_eq!(

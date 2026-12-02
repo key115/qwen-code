@@ -212,6 +212,10 @@ describe('real git capture', () => {
     // green — while every consumer that reads the raw capture rather than the
     // parse tree starts seeing a shape it was never written against. So the
     // two shapes are asserted against the raw text, on both sides of the pin.
+    // 上のパスについての検査だけでは、この固定設定を検証できない。
+    // parseDiff は必要に応じて引用を外すので、どちらの設定でも sub中文.ts を返し、PINNED_DIFF_CONFIG から core.quotePath=false を削っても全テストが通る。
+    // しかし解析結果でなく生の取得内容を使う処理には、想定外の表記が届く。
+    // そのため固定の有無による両方の表記を、生のテキストで確かめる。
     const octal = 'sub\\344\\270\\255\\346\\226\\207.ts';
     const unpinned = execFileSync(
       'git',

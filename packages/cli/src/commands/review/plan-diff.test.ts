@@ -48,6 +48,8 @@ beforeEach(() => {
   // The settings mock is module-level, so a test that sets a ceiling leaves it
   // set for every test after it — including the whole trailing describe, which
   // would then run the real handler with an undeclared ceiling in play.
+  // 設定のモックはモジュール単位で共有するため、あるテストが設定した上限は後続のテストにも残る。
+  // 最後の describe 全体でも、意図していない上限のまま本物のハンドラーを動かすことになりうる。
   settingsMock.mockReturnValue({ merged: {} });
   dir = mkdtempSync(join(tmpdir(), 'plan-diff-'));
   cwd = process.cwd();
@@ -66,12 +68,15 @@ describe('plan-diff — the scratch directory guard', () => {
       // A standalone plan-diff is a round's first writer into `.qwen/tmp`;
       // the shared entry guard runs here too, so a workspace-planted link
       // refuses the command with nothing landed through it.
+      // 単独実行の plan-diff はそのラウンドで初めて .qwen/tmp に書くコマンドになる。
+      // 共通の入口検査をここでも行い、ワークスペース内のリンクを経由して書き込む前に拒否する。
       const victim = realpathSync(mkdtempSync(join(tmpdir(), 'victim-')));
       try {
         writeFileSync(join(dir, 'diff.txt'), makeDiff('src/a.ts', 3));
         mkdirSync(join(dir, '.qwen'), { recursive: true });
         symlinkSync(victim, join(dir, '.qwen', 'tmp'));
         // The handler reports refusals as a non-zero exit code, not a throw.
+        // ハンドラーは拒否を例外ではなく、0 以外の終了コードで知らせる。
         run(join(dir, 'diff.txt'), join('.qwen', 'tmp', 'plan.json'));
         expect(process.exitCode).toBe(1);
         expect(readdirSync(victim)).toEqual([]);
@@ -79,6 +84,8 @@ describe('plan-diff — the scratch directory guard', () => {
         // …and an `--out` that stays outside the scratch directory is not
         // this command's business: it writes nothing there, so a redirect
         // it never touches must not refuse the round.
+        // --out が作業用の一時ディレクトリ外を指し、そこへ何も書き込まない場合、その一時ディレクトリはこのコマンドの対象外である。
+        // 触れないパスに転送があってもラウンドを拒否しない。
         process.exitCode = undefined;
         run(join(dir, 'diff.txt'), join(dir, 'elsewhere', 'plan.json'));
         expect(process.exitCode).toBeUndefined();
@@ -97,6 +104,9 @@ describe('plan-diff — the round cap the handler actually records', () => {
   // context directly, so a handler that forgot to read the environment would
   // have kept every one of them green. This drives the real handler with a
   // real env and reads the number out of the file it wrote.
+  // マシン固有の 2 条件は取得ハンドラーから計画に入るが、その受け渡しは検証されていなかった。
+  // 時間枠の単体テストは context を直接渡すので、ハンドラーで環境を読み忘れても成功する。
+  // ここでは実際の環境変数で本物のハンドラーを実行し、書き出したファイルから数値を読む。
   const hugeDiff = () => makeDiff('src/huge.ts', 9000);
 
   it('records the huge tier only under an explicit clock — here the environment’s', () => {
@@ -112,6 +122,7 @@ describe('plan-diff — the round cap the handler actually records', () => {
       expect(a.budget.reverseAuditRounds).toBe(5);
       // The default wall rides along, and is why the tier still reads 5: a
       // default is not an explicit clock.
+      // 既定の制限時間も引き継ぐが、明示指定とは見なさないので、この段階の値は 5 のまま。
       expect(a.deadlineSeconds).toBe(DEFAULT_DEADLINE_SECONDS.huge);
       expect(a.deadlineSource).toBe('default');
 
@@ -140,6 +151,8 @@ describe('plan-diff — the round cap the handler actually records', () => {
     // The shell-priced leg reads the reserve / compose-floor overrides from
     // the ambient environment — this repository's own review job exports a
     // reserve — so isolate them beside the epoch.
+    // シェルの時間枠を算出する経路は、予約時間と投稿内容作成に残す最短時間の上書き値を実行環境から取る。
+    // このリポジトリのレビュージョブも予約時間を設定するため、期限の絶対時刻とともにテストから切り離す。
     const before = process.env[DEADLINE_ENV];
     const beforeReserve = process.env[RESERVE_ENV];
     const beforeFloor = process.env[COMPOSE_FLOOR_ENV];
@@ -184,6 +197,9 @@ describe('plan-diff — the round cap the handler actually records', () => {
     // No diff file at all: a handler that validated the flag only at the
     // plan write would die on the missing diff first (an ordinary error,
     // exit 1). The usage ruling must come first, so exit 2 pins the order.
+    // 差分ファイル自体がない状態。
+    // 計画を書き出すまでフラグを検証しない実装なら、先にファイル欠落に遭い、通常エラーの終了値 1 となる。
+    // 引数の誤りを先に判定する順序を終了値 2 で確かめる。
     const out = join(dir, 'bad.json');
     (planDiffCommand.handler as (a: unknown) => void)({
       diff_path: join(dir, 'missing.diff'),
@@ -201,6 +217,9 @@ describe('plan-diff — the round cap the handler actually records', () => {
     // ceiling in directly, so a handler that never read the setting would
     // have kept them all green. This drives the handler with the setting
     // mocked at its source and reads the number out of the file it wrote.
+    // review.reverseAuditRounds の書き込み側にあたる、取得コマンドから buildPlanReport を経由して reviewBudget に届く経路。
+    // 時間枠の単体テストでは上限を直接渡すため、ハンドラーで設定を読み忘れても分からない。
+    // 設定の取得元をモックし、実際のハンドラーが書いたファイル内の値を確認する。
     const diffPath = join(dir, 'small.diff');
     writeFileSync(diffPath, makeDiff('src/small.ts', 120));
     const out = join(dir, 'ceiling.json');
@@ -218,6 +237,7 @@ describe('plan-diff — the round cap the handler actually records', () => {
       JSON.parse(readFileSync(capped, 'utf8')).budget.reverseAuditRounds,
     ).toBe(4);
     // …and a ceiling above the tier still buys nothing, through the handler.
+    // この段階の上限を超える値を指定しても、ハンドラーを経由した結果が増えないことも確かめる。
     settingsMock.mockReturnValue({
       merged: { review: { reverseAuditRounds: 20 } },
     });
@@ -231,6 +251,8 @@ describe('plan-diff — the round cap the handler actually records', () => {
   it('reads a malformed deadline as no deadline, exactly as the gates do', () => {
     // `hasReviewDeadline` shares the gates' parse on purpose: a value the gate
     // will not enforce must not make the budget behave as though it would.
+    // hasReviewDeadline は期限を実際に適用する判定と同じ方法で値を解析する。
+    // 適用されない値を根拠に予算側だけが期限ありとして動かないようにするためである。
     const diffPath = join(dir, 'huge2.diff');
     writeFileSync(diffPath, hugeDiff());
     const before = process.env[DEADLINE_ENV];
@@ -255,6 +277,8 @@ describe('plan-diff', () => {
     // This is what makes Step 3B reachable for a local-diff review: the
     // territory fan-out needs a `chunks[]` list, and only `fetch-pr` used to
     // produce one.
+    // ローカル差分レビューでもステップ 3B を使えるようにするための処理。
+    // 領域別の分担には chunks[] 一覧が必要で、以前は fetch-pr だけが生成していた。
     const diffPath = join(dir, 'local.diff');
     const out = join(dir, 'plan.json');
     writeFileSync(diffPath, makeDiff('src/a.ts', 1200));
@@ -274,6 +298,8 @@ describe('plan-diff', () => {
     // compares it to this, so it must digest the text this command read —
     // any other string at the call site type-checks and reads as drift on
     // every run.
+    // 確認範囲の読み取り側は diffPathAbsolute のファイルを再ハッシュしてこの値と比較するため、コマンドが読んだテキストをハッシュする必要がある。
+    // 呼び出し箇所で別の文字列を渡しても型検査は通るが、毎回ずれが報告される。
     const diffPath = join(dir, 'local.diff');
     const out = join(dir, 'plan.json');
     writeFileSync(diffPath, makeDiff('src/a.ts', 1200));
@@ -293,6 +319,10 @@ describe('plan-diff', () => {
     // and check-coverage blesses the omission — the skill's own lightweight path
     // says Agent 0 runs whenever pr-context succeeded. Presence of the pair IS
     // the context-availability signal: the skill passes the flags only then.
+    // 別リポジトリの軽量レビューには PR があるが、ワークツリーはない。
+    // この 2 フィールドがないと差分だけの計画として扱い、Issue と変更内容の対応を確認する担当者が外れ、check-coverage もその欠落を認めてしまう。
+    // スキルでは pr-context が成功したら担当者 0 を実行する。
+    // 成功時だけ両フラグを渡すので、この組み合わせがコンテキスト取得済みの印となる。
     const diffPath = join(dir, 'local.diff');
     const out = join(dir, 'plan.json');
     writeFileSync(diffPath, makeDiff('src/a.ts', 60));
@@ -310,8 +340,11 @@ describe('plan-diff', () => {
     expect(plan.ownerRepo).toBe('QwenLM/qwen-code');
     // The host rides along — Agent 0's welded issue-context command routes
     // at it (a lightweight run has no fetch-pr to carry it otherwise).
+    // ホスト名も引き継ぎ、担当者 0 用に組み立てた issue-context コマンドの取得先に使う。
+    // 軽量実行では fetch-pr がこの情報を渡す経路がない。
     expect(plan.host).toBe('ghe.example.com');
     // And no worktree appears — the identity does not fake a tree.
+    // PR の識別情報が分かっても、実在しないワークツリーは追加しない。
     expect(plan.worktreePath).toBeUndefined();
   });
 
@@ -352,6 +385,8 @@ describe('plan-diff', () => {
     // The effort belongs IN the plan, not in a flag to `requiredAgents`: the
     // roster, check-coverage and compose-review then all read one value and
     // cannot disagree, and no caller can shrink the roster by omitting a flag.
+    // effort は requiredAgents へ渡す個別のフラグでなく計画に保存する。
+    // 担当者選定、check-coverage、compose-review が同じ値を参照し、フラグを省いて構成を縮小することもできない。
     const diffPath = join(dir, 'local.diff');
     const out = join(dir, 'plan.json');
     writeFileSync(diffPath, makeDiff('src/a.ts', 60));
@@ -369,7 +404,7 @@ describe('plan-diff', () => {
     const diffPath = join(dir, 'local.diff');
     const out = join(dir, 'plan.json');
     writeFileSync(diffPath, makeDiff('src/a.ts', 60));
-    run(diffPath, out); // note: no effort passed
+    run(diffPath, out); // note: no effort passed（このケースでは effort を指定していない。）
 
     expect(JSON.parse(readFileSync(out, 'utf8')).effort).toBe('medium');
   });
@@ -397,12 +432,15 @@ describe('plan-diff', () => {
       pr: 6998,
     });
     // A usage error, so exit 2 under the sibling-handler contract.
+    // 引数の使い方の誤りなので、他のハンドラーと同じく終了コード 2。
     expect(process.exitCode).toBe(2);
   });
 
   it('cannot decide heaviness without a tree, and says so by omission', () => {
     // A bare diff file has no ref to resolve a post-image against, so no file
     // is heavy and no `addedRanges` are emitted. Chunk coverage still holds.
+    // 差分ファイルだけでは変更後の状態を特定する ref がなく、heavy と判定するファイルも addedRanges の出力もない。
+    // チャンクが差分を覆うことは依然として保証できる。
     const diffPath = join(dir, 'local.diff');
     const out = join(dir, 'plan.json');
     writeFileSync(diffPath, makeDiff('src/big.ts', 2000));
@@ -427,7 +465,7 @@ describe('plan-diff', () => {
     run(diffPath, out);
 
     const plan = JSON.parse(readFileSync(out, 'utf8'));
-    expect(plan.srcDiffLines).toBe(14); // 4 header lines + 10 body
+    expect(plan.srcDiffLines).toBe(14); // 4 header lines + 10 body（ヘッダー 4 行と本文 10 行。）
     expect(plan.testDiffLines).toBe(24);
     expect(plan.docsDiffLines).toBe(34);
     expect(plan.generatedDiffLines).toBe(44);
@@ -437,19 +475,25 @@ describe('plan-diff', () => {
     // The report is read with `read_file` and truncates at the same ~25 000
     // chars a chunk does. Only heavy files feed invariant agents, so only they
     // carry the ranges — and a bare diff has no heavy files at all.
+    // レポートは read_file で読み、チャンクと同じ約 25,000 文字で切り詰められる。
+    // 不変条件の担当者に渡すのは heavy ファイルだけなので、範囲を付けるのもそのファイルに限る。
+    // 差分ファイルしかない場合は heavy のファイルはない。
     const diffPath = join(dir, 'local.diff');
     const out = join(dir, 'plan.json');
     writeFileSync(diffPath, makeDiff('src/a.ts', 50));
     run(diffPath, out);
     const raw = readFileSync(out, 'utf8');
     expect(raw).not.toContain('addedRanges');
-    expect(raw).toContain('"hunks"'); // anchors still need these
+    expect(raw).toContain('"hunks"'); // anchors still need these（コメントの行位置を決めるには、これらの範囲が引き続き必要。）
   });
 
   it('refuses a diff whose chunks would not tile it', () => {
     // `buildDiffPlan` asserts the tiling invariant. `plan-diff` has no worktree
     // to protect, so it fails loudly rather than degrading — exit 1, a real
     // content failure, not a usage error.
+    // buildDiffPlan は範囲が差分全体を隙間なく覆うことを検査する。
+    // plan-diff には保護すべきワークツリーがないため、機能を落として続けずに失敗を明示する。
+    // 内容に関する実エラーなので、引数エラーとは区別して終了値は 1。
     const diffPath = join(dir, 'junk.diff');
     const out = join(dir, 'plan.json');
     writeFileSync(diffPath, 'this is not a diff\nnot at all\n');
@@ -461,6 +505,8 @@ describe('plan-diff', () => {
     // A file-path review of an unchanged file lands here. The plan is empty and
     // valid; what must not happen is a clean verdict over nothing, so the
     // command says so and the skill has a no-diff branch.
+    // 変更のないファイルをパスで指定したレビューがこの経路に入る。
+    // 空の計画は有効だが、確認対象がないまま問題なしと結論しないよう、コマンドで知らせ、スキルの差分なしの分岐へ進める。
     const diffPath = join(dir, 'empty.diff');
     const out = join(dir, 'plan.json');
     writeFileSync(diffPath, '');

@@ -131,6 +131,7 @@ export interface ThreadOpenRequest {
    */
   readonly forked?: boolean;
   /** Already-created fork data; avoids reading the target transcript again. */
+  // 作成済みのフォークデータ。対象トランスクリプトの再読み込みを省く。
   readonly resumeData?: ThreadResumeData;
   /** 同进程普通恢复候选，不进入任何宿主协议，且与 fork 互斥。 */
   readonly resumeCandidate?: ResumeTranscriptResult;
@@ -182,8 +183,10 @@ export interface ThreadManagerParams {
   readonly modelTransportManager: ModelTransportManager;
   readonly customProviderManager?: CustomProviderManager;
   /** Process-level MCP pool owned by the application framework. */
+  // アプリケーションの Framework が管理するプロセス共通の MCP プール。
   readonly mcpManager?: McpManager;
   /** Process-level query event runtime owned by the application framework. */
+  // アプリケーションの Framework が管理する、プロセス単位のクエリイベントの実行基盤。
   readonly queryEventRuntime?: QueryEventRuntime;
 }
 

@@ -54,14 +54,23 @@ describe('getHeadlessYoloSafetyWarning', () => {
   it('does not warn when SANDBOX env is set to the value the sandbox transport actually writes', () => {
     const cfg = makeConfig(ApprovalMode.YOLO, undefined);
     // macOS seatbelt
+    //
+    // 日本語
+    // macOS の seatbelt
     expect(
       getHeadlessYoloSafetyWarning(cfg, { SANDBOX: 'sandbox-exec' }),
     ).toBeNull();
     // Docker / Podman container name
+    //
+    // 日本語
+    // Docker または Podman のコンテナ名
     expect(
       getHeadlessYoloSafetyWarning(cfg, { SANDBOX: 'qwen-code-sandbox' }),
     ).toBeNull();
     // Generic truthy values
+    //
+    // 日本語
+    // 真とみなされる一般的な値
     expect(getHeadlessYoloSafetyWarning(cfg, { SANDBOX: '1' })).toBeNull();
     expect(getHeadlessYoloSafetyWarning(cfg, { SANDBOX: 'true' })).toBeNull();
   });

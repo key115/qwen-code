@@ -65,6 +65,12 @@ describe('resolveExternalWorktreeDir', () => {
   // worktree's own root; the resolver anchors at the main working tree so
   // the registry gate and labels stay scoped to the repository. A registered
   // sibling worktree is the documented review-pipeline setup.
+  //
+  // 日本語
+  // リンクされた worktree 内の `--show-toplevel` はその worktree 自身のルートを返しますが、
+  // 解決処理ではメインの作業ツリーを基点にします。これにより登録の判定と
+  // ラベルの対象がリポジトリ単位で一致します。登録済みの兄弟 worktree は
+  // レビュー用パイプラインで想定し、文書化している構成です。
   it('accepts a sibling worktree when the parent runs inside a linked worktree', async () => {
     svc.getRepoTopLevel.mockResolvedValue('/repo/.qwen/tmp/review-pr-1');
     const insideWorktree = {
@@ -82,6 +88,11 @@ describe('resolveExternalWorktreeDir', () => {
   // The gate is the repository's worktree registry, not directory
   // containment: a registered linked worktree may live anywhere on disk
   // (leader-owned teammate worktrees rely on that).
+  //
+  // 日本語
+  // 判定の基準は、このリポジトリの Git worktree 登録簿です。
+  // 正式に登録されたリンク先の worktree に対し、リポジトリディレクトリの配下にあることは要求しません。
+  // リーダーが所有するチームメイト用の worktree で必要な仕様です。
   it('accepts a registered worktree outside the repository directory', async () => {
     const result = await resolveExternalWorktreeDir(config, '/elsewhere/wt');
     expect(result).toEqual({
@@ -94,6 +105,10 @@ describe('resolveExternalWorktreeDir', () => {
 
   // The authoritative gate: an unregistered directory is not isolation, it is
   // a directory that happens to exist — inside OR outside the repository.
+  //
+  // 日本語
+  // 隔離された作業場所として認めるには登録済みであることが必要です。未登録なら
+  // リポジトリの内外を問わず、単にそのディレクトリが存在するだけです。
   it('refuses a directory git does not know as a linked worktree', async () => {
     svc.isRegisteredLinkedWorktree.mockResolvedValue(false);
     const result = await resolveExternalWorktreeDir(config, 'plain-subdir');
@@ -113,6 +128,10 @@ describe('resolveExternalWorktreeDir', () => {
 
   // Without this preflight a non-repo parent produced the confusing "not a
   // registered worktree" message instead of naming the real cause.
+  //
+  // 日本語
+  // 親が Git リポジトリでない場合、この事前確認がなければ本当の原因が分からず、
+  // "not a registered worktree" という紛らわしいメッセージになっていました。
   it('names a non-repository parent rather than the registration check', async () => {
     svc.isGitRepository.mockResolvedValue(false);
     const result = await resolveExternalWorktreeDir(config, 'wt');
@@ -123,6 +142,10 @@ describe('resolveExternalWorktreeDir', () => {
 
   // A detached-HEAD worktree is legitimate and has no branch; the branch is a
   // label, never a gate.
+  //
+  // 日本語
+  // detached HEAD の worktree にはブランチがありませんが、有効な worktree です。
+  // ブランチは表示用のラベルであり、許可判定の条件には使いません。
   it('accepts a worktree with no branch label', async () => {
     svc.getRegisteredWorktreeBranch.mockResolvedValue(
       null as unknown as { branch: string },
@@ -136,6 +159,10 @@ describe('resolveExternalWorktreeDir', () => {
 
   // The same resolver serves AgentTool's `working_dir` and a workflow's
   // `workingDir`; the caller says which name the reader will recognise.
+  //
+  // 日本語
+  // AgentTool の `working_dir` とワークフローの workingDir は同じ解決処理を使います。
+  // エラーを読む人になじみのある方の名前を呼び出し元が指定します。
   it('names the caller parameter in its errors', async () => {
     svc.isRegisteredLinkedWorktree.mockResolvedValue(false);
     const asTool = await resolveExternalWorktreeDir(config, 'wt');

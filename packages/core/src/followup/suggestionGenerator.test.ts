@@ -71,7 +71,7 @@ describe('generatePromptSuggestion', () => {
     mockRunSideQuery.mockReset();
   });
 
-  /** Cache-safe params for this session and a fork that suggests "run tests". */
+  /** Cache-safe params for this session and a fork that suggests "run tests". （このセッションで利用してよいキャッシュ向けパラメーターと、"run tests" を提案する分岐を用意します。） */
   function mockCacheFork(): void {
     mockGetCacheSafeParams.mockReturnValue(cacheSafeParams());
     mockRunForkedAgent.mockResolvedValue({
@@ -88,7 +88,7 @@ describe('generatePromptSuggestion', () => {
     });
   }
 
-  /** Runs the generator with a config whose main model is `main-model`. */
+  /** Runs the generator with a config whose main model is `main-model`. （メインモデルが main-model の設定で候補生成器を実行します。） */
   function suggest({
     fastModel,
     sessionId = 'test-session',
@@ -152,16 +152,31 @@ describe('generatePromptSuggestion', () => {
     // suggestion must NOT fork from a foreign session's params (cross-session
     // content leak) — it falls back to the session-safe base-LLM path
     // (#9233).
+    //
+    // 日本語
+    // キャッシュ向けパラメーターの保持場所はプロセス全体で共有されます。
+    // 複数セッションを扱うデーモンでは、別セッションのトランスクリプトや systemInstruction が入ることがあります。
+    // セッション間の内容漏えいを防ぐため、他のセッションのパラメーターから処理を分岐しません。
+    // セッションに属するベース LLM の経路に戻ります。
     mockGetCacheSafeParamsSessionId.mockReturnValue('session-B');
     mockBaseLlm();
 
-    const result = await suggest({ sessionId: 'session-A' }); // this session is different
+    const result = await suggest({ sessionId: 'session-A' }); // this session is different（このセッションは別のセッションです。）
 
     // The cache API rejects the foreign slot before cloning its payload.
+    //
+    // 日本語
+    // キャッシュ API は中身を複製する前に、別セッションの値を拒否します。
     expect(mockGetCacheSafeParams).toHaveBeenCalledWith('session-A');
     // The fork must NOT be used for a foreign session's params.
+    //
+    // 日本語
+    // 別セッションのパラメーターでは、分岐した処理を使わないことを確認します。
     expect(mockRunForkedAgent).not.toHaveBeenCalled();
     // The session-safe base-LLM path is used instead.
+    //
+    // 日本語
+    // 現在のセッション内で安全なベース LLM の経路を使います。
     expect(mockRunSideQuery).toHaveBeenCalled();
     expect(result.suggestion).toBe('from base llm');
   });
@@ -580,13 +595,20 @@ describe('shouldFilterSuggestion', () => {
   it('counts words with a segmenter for Thai, Lao, Khmer and Myanmar suggestions', () => {
     // These scripts are written without spaces between words, so a whole
     // suggestion is one whitespace-delimited "word".
-    expect(getFilterReason('รันเทสต์อีกครั้ง')).toBeNull(); // Thai
-    expect(getFilterReason('แก้บั๊กนี้ให้หน่อย')).toBeNull(); // Thai
-    expect(getFilterReason('ແລ່ນການທົດສອບ')).toBeNull(); // Lao
-    expect(getFilterReason('ដំណើរការតេស្ត')).toBeNull(); // Khmer
-    expect(getFilterReason('စမ်းသပ်မှုလုပ်ပါ')).toBeNull(); // Myanmar
-    expect(getFilterReason('ใช่')).toBeNull(); // "yes"
+    //
+    // 日本語
+    // これらの文字体系では単語を空白で区切りません。
+    // 空白で区切って数えると、候補全体が1語になります。
+    expect(getFilterReason('รันเทสต์อีกครั้ง')).toBeNull(); // Thai（タイ語です。）
+    expect(getFilterReason('แก้บั๊กนี้ให้หน่อย')).toBeNull(); // Thai（タイ語です。）
+    expect(getFilterReason('ແລ່ນການທົດສອບ')).toBeNull(); // Lao（ラオ語です。）
+    expect(getFilterReason('ដំណើរការតេស្ត')).toBeNull(); // Khmer（クメール語です。）
+    expect(getFilterReason('စမ်းသပ်မှုလုပ်ပါ')).toBeNull(); // Myanmar（ビルマ語です。）
+    expect(getFilterReason('ใช่')).toBeNull(); // "yes"（「はい」という意味です。）
     // Long but within 12 words: the CJK 30-char cap would reject these.
+    //
+    // 日本語
+    // 文字数が多くても12語以内です。CJK 向けの30文字の上限を使うと拒否されます。
     expect(getFilterReason('ช่วยรันเทสต์ทั้งหมดอีกครั้งหนึ่ง')).toBeNull();
     expect(
       getFilterReason('ช่วยรันเทสต์ทั้งหมด แล้ว commit ให้หน่อย'),
@@ -600,10 +622,18 @@ describe('shouldFilterSuggestion', () => {
     // Cases where the word count and the 60-character fallback disagree, so
     // they fail if the segmenter is silently disabled.
     // 37 characters, 13 words: over the 12-word window.
+    //
+    // 日本語
+    // 単語数の上限と、フォールバックの60文字上限で判定結果が異なるケースです。
+    // セグメンターが無効になっていた場合はテストが失敗します。
+    // 37文字、13語です。12語の上限を超えます。
     expect(getFilterReason('กดปุ่มนี้แล้วรอสักครู่นะครับผมจะไปเอง')).toBe(
       'too_many_words',
     );
     // 76 characters, 11 words: over the fallback cap, within the window.
+    //
+    // 日本語
+    // 76文字、11語です。フォールバックの文字数上限を超えますが、単語数の範囲内です。
     expect(
       getFilterReason(
         'ปรับปรุงประสิทธิภาพการประมวลผลฐานข้อมูลอิเล็กทรอนิกส์ของมหาวิทยาลัยเทคโนโลยี',
@@ -613,6 +643,10 @@ describe('shouldFilterSuggestion', () => {
 
   // Thai mixed with paths or commands: few whitespace words, but many
   // segments and over the 60-character fallback.
+  //
+  // 日本語
+  // タイ語にパスやコマンドを混ぜると、空白で区切った単語数は少なくても、
+  // セグメント数は多くなり、フォールバックの60文字も超えます。
   const MIXED_WITH_SPACES = [
     'รันเทสต์ใน packages/core/src/followup และ packages/cli/src/ui ให้หน่อย',
     'รัน npx vitest run src/followupแล้วรายงานผลให้ฟังหน่อยนะครับ',
@@ -620,6 +654,9 @@ describe('shouldFilterSuggestion', () => {
 
   it('keeps the slash command exemption for these scripts', () => {
     // 61 characters and 15 segments: over both bounds without the exemption.
+    //
+    // 日本語
+    // 61文字、15セグメントです。例外規則がなければ両方の上限を超えます。
     const slash =
       '/อธิบายโค้ดส่วนนี้ให้ละเอียดหน่อยนะครับผมอยากเข้าใจมันมากขึ้น';
     expect(getFilterReason(slash)).toBeNull();
@@ -659,6 +696,10 @@ describe('shouldFilterSuggestion', () => {
   it('does not create a segmenter on a small-icu build', () => {
     // process.config.variables is frozen, but process.config itself is
     // reconfigurable (see withIcuSmall in packages/cli/src/startup/icu-check.test.ts).
+    //
+    // 日本語
+    // process.config.variables は凍結されていますが、process.config 自体は
+    // 再定義できます。packages/cli/src/startup/icu-check.test.ts の withIcuSmall を参照してください。
     const original = Object.getOwnPropertyDescriptor(process, 'config')!;
     const withIcuSmall = (value: unknown, fn: () => void) => {
       const variables = {
@@ -678,6 +719,9 @@ describe('shouldFilterSuggestion', () => {
       }
     };
     // 76 characters, 11 words: only the segmenter lets it through.
+    //
+    // 日本語
+    // 76文字、11語です。セグメンターを使う場合だけ通過します。
     const long =
       'ปรับปรุงประสิทธิภาพการประมวลผลฐานข้อมูลอิเล็กทรอนิกส์ของมหาวิทยาลัยเทคโนโลยี';
     withIcuSmall(true, () => {
@@ -705,13 +749,22 @@ describe('shouldFilterSuggestion', () => {
     expect(shouldFilterSuggestion('Hello! How are you?')).toBe(true);
     expect(shouldFilterSuggestion('Do this. Then do that.')).toBe(true);
     // Abbreviation skipped, then real sentence boundary detected
+    //
+    // 日本語
+    // 略語を飛ばした後、実際の文の終わりを検出します。
     expect(shouldFilterSuggestion('Check Dr. Smith. Then commit.')).toBe(true);
     // Non-word char before punctuation — still detected as sentence boundary
+    //
+    // 日本語
+    // 句読点の前が単語構成文字でなくても、文の終わりとして検出します。
     expect(shouldFilterSuggestion('Run (see docs). Then deploy')).toBe(true);
   });
 
   it('does not filter abbreviations as multiple sentences', () => {
     // Issue #6077 — "vs." followed by a capitalized word should pass.
+    //
+    // 日本語
+    // #6077 のケースです。"vs." の後に大文字で始まる単語が来ても通過するはずです。
     expect(
       shouldFilterSuggestion(
         "Let's start with the Weeds vs. Wildflowers audit.",
@@ -719,6 +772,9 @@ describe('shouldFilterSuggestion', () => {
     ).toBe(false);
     expect(shouldFilterSuggestion('Weeds vs. Wildflowers audit')).toBe(false);
     // Common honorifics and abbreviations
+    //
+    // 日本語
+    // よく使われる敬称と略語です。
     expect(shouldFilterSuggestion('Check Dr. Smith notes')).toBe(false);
     expect(shouldFilterSuggestion('Ask Mr. Jones for help')).toBe(false);
     expect(shouldFilterSuggestion('Talk to Ms. Patel next')).toBe(false);
@@ -729,9 +785,15 @@ describe('shouldFilterSuggestion', () => {
       false,
     );
     // Latin shorthands with an internal period
+    //
+    // 日本語
+    // 途中にピリオドを含むラテン語由来の略語です。
     expect(shouldFilterSuggestion('Use e.g. Docker to build')).toBe(false);
     expect(shouldFilterSuggestion('Use i.e. Docker to build')).toBe(false);
     // Capitalized variants still recognized as abbreviations
+    //
+    // 日本語
+    // 大文字で始まる表記も略語として扱います。
     expect(shouldFilterSuggestion('Use E.g. Docker to build')).toBe(false);
     expect(shouldFilterSuggestion('Use I.e. Docker to build')).toBe(false);
   });
@@ -742,9 +804,9 @@ describe('shouldFilterSuggestion', () => {
   });
 
   it('filters control characters and ANSI escapes', () => {
-    expect(shouldFilterSuggestion('run\rtests')).toBe(true); // carriage return
+    expect(shouldFilterSuggestion('run\rtests')).toBe(true); // carriage return（復帰の制御文字です。）
     expect(shouldFilterSuggestion('run\x1b[31mtests')).toBe(true); // ESC/CSI
-    expect(shouldFilterSuggestion('run\ttests')).toBe(true); // tab (C0)
+    expect(shouldFilterSuggestion('run\ttests')).toBe(true); // tab (C0)（C0 制御文字のタブです。）
     expect(shouldFilterSuggestion('run\x7ftests')).toBe(true); // DEL
     expect(shouldFilterSuggestion('run\x9btests')).toBe(true); // C1 CSI
     expect(getFilterReason('run\x1b[31mtests')).toBe('control_chars');

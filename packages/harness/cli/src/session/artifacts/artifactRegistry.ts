@@ -39,6 +39,7 @@ export interface ArtifactRegistryObservation {
   readonly snapshot: SDKArtifactInfo[] | null;
   readonly presented: SDKArtifactInfo[];
   /** Artifacts changed by this exact structured file-tool result. */
+  // この構造化ファイルツールの結果によって変更された成果物。
   readonly changedArtifacts: SDKArtifactInfo[];
 }
 
@@ -47,6 +48,8 @@ export interface ArtifactPresentationOptions {
    * Current-turn working artifacts superseded by this explicit delivery.
    * Entries are removed only when their complete metadata is still unchanged.
    */
+  // この明示的な受け渡しで置き換えられた、現在のターンの作業中の成果物。
+  // メタデータがすべて以前のままの項目だけを削除する。
   readonly supersededArtifacts?: readonly SDKArtifactInfo[];
 }
 
@@ -289,6 +292,8 @@ export class ArtifactRegistry {
         for (const event of historicalEvents) {
           // The restored snapshot supersedes only these historical tool results.
           // observeEvent still processes every new live result normally.
+          // 復元したスナップショットが置き換えるのは、ここにある過去のツール結果だけ。
+          // observeEvent はそれ以降のライブ結果をすべて通常どおり処理する。
           const uuid = isRecord(event) ? event['uuid'] : undefined;
           if (typeof uuid === 'string' && this.coveredToolResultUuids.has(uuid))
             continue;
@@ -347,6 +352,12 @@ export class ArtifactRegistry {
    * returned even when every entry was already registered so the remote index
    * can be flushed before the corresponding tool result.
    */
+  // ルートエージェントが選択したファイル一式を明示的に提示する。
+  // 検証は全件一括で行う。存在しないパスや通常ファイル以外のパスが
+  // あれば呼び出しを拒否し、どのファイルも追加しない。
+  // 明示的な受け渡しでは自動検出の対象外でも通常ファイルを登録できる。
+  // 全項目が登録済みでも完全なスナップショットを返し、対応するツール結果より先に
+  // リモートの索引を反映できるようにする。
   async present(
     paths: readonly string[],
     options: ArtifactPresentationOptions = {},
@@ -410,6 +421,10 @@ export class ArtifactRegistry {
    * external display fields, canonical paths, and file metadata come from
    * Worker filesystem validation.
    */
+  // CLI レジストリを置き換えずに、アプリが管理する完全なスナップショットを検証する。
+  // ワークスペース内の表示用フィールドと分類は維持する。外部ファイルの表示用フィールド、
+  // 正規化済みパス、ファイルのメタデータには Worker が
+  // ファイルシステムで検証した値を使う。
   async validateExternalSnapshot(
     artifacts: readonly SDKArtifactInfo[],
     options: { readonly skipMissingFiles?: boolean } = {},
@@ -422,6 +437,9 @@ export class ArtifactRegistry {
         // App snapshots carry absolute filesystem paths, not Markdown hrefs.
         // Resolve the value literally so legal filename characters such as
         // "%" and "#" are not decoded or rejected as URL syntax.
+        // アプリのスナップショットにあるのはファイルシステムの絶対パスであり、Markdown リンクの参照先ではない。
+        // 「%」や「#」などファイル名として有効な文字が URL 構文としてデコード
+        // されたり拒否されたりしないよう、値をそのままパスとして解決する。
         const entry = await this.referenceResolver.resolveCandidate(
           artifact.path,
           classificationFromArtifactEntry(artifact),
@@ -431,6 +449,9 @@ export class ArtifactRegistry {
           // Recovery must not block a Session because an old file was deleted.
           // Only ENOENT is omitted; invalid paths, non-files and access errors
           // still follow the existing snapshot rejection path below.
+          // 過去のファイルが削除されていてもセッションの復元を妨げない。
+          // 無視するのは ENOENT だけ。不正なパス、通常ファイル以外のパス、
+          // アクセスエラーは引き続き以下の処理でスナップショットを拒否する。
           try {
             await stat(artifact.path);
           } catch (error) {
@@ -449,6 +470,9 @@ export class ArtifactRegistry {
         // The Worker owns file access and upload consistency. Keep App-owned
         // presentation metadata for workspace files, but refresh filesystem
         // metadata from stat so stale callback values cannot affect uploads.
+        // ファイルアクセスとアップロードの整合性は Worker が管理する。ワークスペース内の
+        // ファイルの表示メタデータはアプリの値を維持し、ファイルシステムのメタデータは
+        // stat で更新する。これにより、コールバックの古い値がアップロードに影響しない。
         const size = entry.size;
         const mime = artifact.mime ?? entry.mime;
         const mtime = entry.mtime;

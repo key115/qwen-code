@@ -42,6 +42,10 @@ export const moonshotProvider: ProviderConfig = {
       contextWindowSize: 1000000,
       // K3 always thinks: the API exposes `reasoning_effort` but no way to
       // turn thinking off, so never emit a disable shape on the wire.
+      //
+      // 日本語
+      // K3 は常に思考を行います。API は `reasoning_effort` を公開しますが、無効にする方法はありません。
+      // そのため、無効化を表す形式はリクエストに含めません。
       thinkingMandatory: true,
       modalities: { image: true, video: true },
     },

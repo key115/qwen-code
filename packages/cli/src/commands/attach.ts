@@ -167,6 +167,7 @@ async function handleAttach(argv: AttachArgs): Promise<void> {
     const client = new DaemonClient({
       baseUrl: target.record.url,
       // Empty string suppresses the SDK's ambient QWEN_SERVER_TOKEN fallback.
+      // 空文字列を渡すと、SDK は環境の QWEN_SERVER_TOKEN を代わりに使わない。
       token: resolved.token ?? '',
     });
     session = await DaemonSessionClient.load(client, argv.session, {
@@ -248,6 +249,7 @@ async function handleAttach(argv: AttachArgs): Promise<void> {
         process.exitCode = 1;
       } else {
         // Text-only client: structured tool, diff, and lifecycle items are ignored.
+        // テキスト専用のクライアントなので、構造化されたツール項目、差分、ライフサイクルの項目は読み飛ばす。
       }
     }
     if (settled) notifyTurnSettled();

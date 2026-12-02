@@ -42,13 +42,16 @@ interface MemoryListItem extends SelectionListItem<MemoryEntry | null> {
   isHeader?: boolean;
   headerType?: string;
   /** When true, this is a scope-level header (rendered emphasized). */
+  // 真の場合は、設定範囲の見出しとして強調表示する。
   isScopeHeader?: boolean;
 }
 
 /** One memory root (USER or PROJECT) with its loaded entries. */
+// ユーザーまたはプロジェクトのメモリのルートと、そこから読み込んだ項目。
 export interface MemoryManagerRoot {
   scope: MemoryScope;
   /** Absolute path to the root directory (holds MEMORY.md + topic files). */
+  // MEMORY.md とトピック別のファイルがあるルートディレクトリの絶対パス。
   dir: string;
   entries: MemoryEntry[];
 }
@@ -73,6 +76,7 @@ function buildListItems(
     if (root.entries.length === 0) continue;
 
     // Label dual-scope views and the otherwise ambiguous USER-only view.
+    // 両方の範囲を表示する場合と、ユーザー範囲だけで出所を見分けにくい場合に、範囲のラベルを付ける。
     if (multiRoot || root.scope === 'user') {
       items.push({
         key: `scope-header-${root.scope}`,
@@ -97,6 +101,7 @@ function buildListItems(
       if (!typeEntries || typeEntries.length === 0) continue;
 
       // Type header (disabled, not selectable)
+      // 種類を示す見出しは無効な項目として表示し、選択できないようにする。
       items.push({
         key: `header-${root.scope}-${type}`,
         value: null,
@@ -154,9 +159,12 @@ export const MemoryManager: React.FC<MemoryManagerProps> = ({
       } catch {
         // Already surfaced by openFileInEditor. Swallow so a failed launch
         // doesn't become an unhandled rejection.
+        // エディターを開けなかったことは openFileInEditor ですでに通知している。
+        // 未処理の Promise 拒否が残らないよう、ここで受け止める。
         return;
       }
       // Refresh after editing in case user changed content
+      // 編集で内容が変わった場合に備えて読み直す。
       await refreshEntries();
     },
     [stdin, setRawMode, refreshEntries],
@@ -169,6 +177,8 @@ export const MemoryManager: React.FC<MemoryManagerProps> = ({
         const filename = basename(entry.filePath);
         // The entry's own root directory holds its MEMORY.md index — derive it
         // so deletes update the correct scope's index in the dual-root case.
+        // 各項目のルートディレクトリには、その範囲の索引である MEMORY.md がある。
+        // 2つのルートを表示する場合も削除時に正しい索引を更新できるよう、項目からルートを求める。
         const rootDir = dirname(entry.filePath);
         await deleteMemoryFile(entry.filePath);
         await removeIndexEntry(rootDir, filename);
@@ -176,6 +186,7 @@ export const MemoryManager: React.FC<MemoryManagerProps> = ({
         setStatusMessage(`Deleted: ${entry.name}`);
         setDeleteConfirm(null);
         // Clear status after a moment
+        // 少し待ってから状態メッセージを消す。
         setTimeout(() => setStatusMessage(null), 2000);
       } catch (err) {
         setStatusMessage(`Failed to delete: ${(err as Error).message}`);
@@ -186,11 +197,13 @@ export const MemoryManager: React.FC<MemoryManagerProps> = ({
   );
 
   // Fallback handler: delete confirmation and 'd' to initiate delete
+  // フォールバックで、d キーによる削除の開始と、その後の削除確認を扱う。
   useRegisterFallbackHandler(
     'Dialog',
     useCallback(
       (key: Key) => {
         // Delete confirmation mode
+        // 削除の確認モード
         if (deleteConfirm) {
           if (key.name === 'y') {
             void handleDelete(deleteConfirm);
@@ -201,10 +214,12 @@ export const MemoryManager: React.FC<MemoryManagerProps> = ({
             return true;
           }
           // Swallow all other keys during confirmation
+          // 削除を確認している間は、他のキーもここで受け取り、背後の画面に伝えない。
           return true;
         }
 
         // 'd' to initiate delete
+        // d キーで削除の確認を始める。
         if (key.name === 'd' && highlightedEntry) {
           setDeleteConfirm(highlightedEntry);
           return true;
@@ -292,7 +307,7 @@ export const MemoryManager: React.FC<MemoryManagerProps> = ({
         />
       )}
 
-      {/* Delete confirmation */}
+      {/* Delete confirmation（削除の確認） */}
       {deleteConfirm && (
         <Box marginTop={1}>
           <Text color={theme.status.warning}>
@@ -301,7 +316,7 @@ export const MemoryManager: React.FC<MemoryManagerProps> = ({
         </Box>
       )}
 
-      {/* Status message */}
+      {/* Status message（状態メッセージ） */}
       {statusMessage && (
         <Box marginTop={1}>
           <Text color={theme.text.secondary}>{statusMessage}</Text>

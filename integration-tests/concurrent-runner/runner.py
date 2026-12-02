@@ -61,15 +61,15 @@ class ModelSpec:
 class RunConfig:
     """Configuration for the concurrent execution."""
     tasks: List[Task]
-    models: List[ModelSpec]  # name + optional auth_type per model
+    models: List[ModelSpec]  # name + optional auth_type per model（モデルごとの名前と、省略可能な auth_type。）
     concurrency: int = 4
     yolo: bool = True
     source_repo: Path = field(default_factory=lambda: Path.cwd())
     worktree_base: Path = field(default_factory=lambda: Path.home() / ".qwen" / "worktrees")
     outputs_dir: Path = field(default_factory=lambda: Path("./outputs"))
     results_file: Path = field(default_factory=lambda: Path("./results.json"))
-    branch: Optional[str] = None  # Git branch to checkout (uses default if not set)
-    keep_worktree: bool = False  # If true, don't remove git worktree after run
+    branch: Optional[str] = None  # Git branch to checkout (uses default if not set)（チェックアウトする Git ブランチ。未指定の場合はデフォルトを使う。）
+    keep_worktree: bool = False  # If true, don't remove git worktree after run（true のときは実行後も Git の worktree を残す。）
 
 
 @dataclass
@@ -80,7 +80,7 @@ class PromptResult:
     stdout_file: str
     stderr_file: str
     exit_code: int
-    status: str  # "succeeded" or "failed"
+    status: str  # "succeeded" or "failed"（実行結果は "succeeded" または "failed"。）
 
 
 @dataclass
@@ -91,7 +91,7 @@ class RunRecord:
     task_name: str
     model: str
     status: RunStatus
-    auth_type: Optional[str] = None  # e.g. "anthropic" for qwen --auth-type
+    auth_type: Optional[str] = None  # e.g. "anthropic" for qwen --auth-type（qwen の --auth-type に渡す値。例えば "anthropic"。）
     worktree_path: Optional[str] = None
     output_dir: Optional[str] = None
     logs_dir: Optional[str] = None
@@ -100,10 +100,10 @@ class RunRecord:
     exit_code: Optional[int] = None
     error_message: Optional[str] = None
     prompt_results: List[PromptResult] = field(default_factory=list)
-    diff_file: Optional[str] = None  # Path to git diff output
-    session_log_file: Optional[str] = None  # Path to session log (chat recording)
-    session_html_file: Optional[str] = None  # Path to rendered chat HTML
-    session_id: Optional[str] = None  # Session ID (UUID from chat recording)
+    diff_file: Optional[str] = None  # Path to git diff output（Git 差分の出力ファイルへのパス。）
+    session_log_file: Optional[str] = None  # Path to session log (chat recording)（セッションログ（チャットの記録）へのパス。）
+    session_html_file: Optional[str] = None  # Path to rendered chat HTML（チャットを HTML に変換したファイルへのパス。）
+    session_id: Optional[str] = None  # Session ID (UUID from chat recording)（チャットの記録に含まれる UUID がセッション ID となる。）
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -209,14 +209,14 @@ class GitWorktreeManager:
         """Create a new git worktree from the source repository."""
         worktree_dir.parent.mkdir(parents=True, exist_ok=True)
 
-        # Build worktree command
+        # Build worktree command（worktree を作成するコマンドを組み立てる。）
         if branch:
-            # Create a unique branch for this worktree based on the specified branch
+            # Create a unique branch for this worktree based on the specified branch（指定されたブランチを基に、この worktree 専用のブランチを作る。）
             worktree_branch = f"{branch}-{worktree_dir.name}"
             cmd = ["git", "worktree", "add", "-b", worktree_branch, str(worktree_dir), branch]
             self.console.print(f"[dim]Git: Creating worktree with branch '{worktree_branch}' from '{branch}'...[/dim]")
         else:
-            # Create worktree from HEAD (default branch)
+            # Create worktree from HEAD (default branch)（HEAD（デフォルトブランチ）から worktree を作成する。）
             cmd = ["git", "worktree", "add", str(worktree_dir)]
 
         self.console.print(f"[dim]Git: {' '.join(cmd)}[/dim]")
@@ -240,7 +240,7 @@ class GitWorktreeManager:
 
         if result.returncode != 0:
             self.console.print(f"[yellow]Warning: Failed to remove worktree {worktree_dir}: {result.stderr}[/yellow]")
-            # Fallback to manual removal
+            # Fallback to manual removal（自動で削除できなければ手動で取り除く。）
             try:
                 shutil.rmtree(worktree_dir, ignore_errors=True)
             except Exception:
@@ -250,10 +250,10 @@ class GitWorktreeManager:
         """Get git diff showing all changes in the worktree."""
         self.console.print(f"[dim]Capturing git diff from {worktree_dir.name}...[/dim]")
 
-        # First, stage all changes (including untracked files) so we can get a complete diff
+        # First, stage all changes (including untracked files) so we can get a complete diff（完全な差分を取得するため、未追跡のファイルを含む変更を先にすべてステージする。）
         await self._run_command(["git", "add", "-A"], cwd=worktree_dir)
 
-        # Get the diff (staged changes)
+        # Get the diff (staged changes)（ステージ済みの変更の差分を取得する。）
         result = await self._run_command(["git", "diff", "--cached", "--no-color"], cwd=worktree_dir)
 
         if result.returncode != 0:
@@ -275,10 +275,10 @@ class GitWorktreeManager:
         """
         import re
 
-        # Compute projectId by sanitizing the worktree path (same as storage.ts)
+        # Compute projectId by sanitizing the worktree path (same as storage.ts)（storage.ts と同じ規則で worktree のパスを整形し、projectId を求める。）
         project_id = re.sub(r'[^a-zA-Z0-9]', '-', str(worktree_dir))
 
-        # Build the chats directory path
+        # Build the chats directory path（chats ディレクトリのパスを組み立てる。）
         qwen_dir = Path.home() / ".qwen"
         chats_dir = qwen_dir / "projects" / project_id / "chats"
 
@@ -286,26 +286,26 @@ class GitWorktreeManager:
             self.console.print(f"[dim]No chats directory found at {chats_dir}[/dim]")
             return None
 
-        # Find all .jsonl files in the chats directory
+        # Find all .jsonl files in the chats directory（chats ディレクトリ内のすべての .jsonl ファイルを探す。）
         jsonl_files = list(chats_dir.glob("*.jsonl"))
         if not jsonl_files:
             self.console.print(f"[dim]No session log files found in {chats_dir}[/dim]")
             return None
 
-        # Get the most recently modified file (the one just created)
+        # Get the most recently modified file (the one just created)（変更日時が最も新しい、作成直後のファイルを取得する。）
         session_log = max(jsonl_files, key=lambda f: f.stat().st_mtime)
 
-        # Extract session ID from filename (remove .jsonl extension)
+        # Extract session ID from filename (remove .jsonl extension)（ファイル名から拡張子 .jsonl を取り除き、セッション ID を取得する。）
         session_id = session_log.stem
 
         # Copy to output directory with original filename (preserves session ID)
-        # Place in 'chats' subdir to match the actual session log structure
+        # Place in 'chats' subdir to match the actual session log structure（セッション ID を保つため、元のファイル名のまま出力先にコピーする。実際のセッションログと同じ構造になるよう、chats サブディレクトリに置く。）
         chats_output_dir = output_dir / "chats"
         chats_output_dir.mkdir(parents=True, exist_ok=True)
         output_log = chats_output_dir / session_log.name
 
         # Read the original file, modify cwd field, and write to output
-        # cwd should be the actual current working dir (where runner is executed)
+        # cwd should be the actual current working dir (where runner is executed)（元のファイルを読み、cwd フィールドを変更して出力先に書く。cwd にはランナーを実行している実際のカレントディレクトリを使う。）
         actual_cwd = str(Path.cwd())
         messages = []
         start_time = None
@@ -321,17 +321,17 @@ class GitWorktreeManager:
                             start_time = record['time']
                         await dst.write(json.dumps(record, ensure_ascii=False) + '\n')
                     except json.JSONDecodeError:
-                        # If line is not valid JSON, write it as-is
+                        # If line is not valid JSON, write it as-is（有効な JSON ではない行は、そのまま書き出す。）
                         await dst.write(line + '\n')
 
         self.console.print(f"[dim]Session log copied: {session_log.name}[/dim]")
 
-        # Generate rendered HTML using the JS exporter script
+        # Generate rendered HTML using the JS exporter script（JavaScript のエクスポートスクリプトを使い、チャットを HTML に変換する。）
         rendered_html_path = chats_output_dir / f"{session_id}.html"
         try:
             exporter_script = Path(__file__).parent / "export-html-from-chatrecord-jsonl.js"
             if exporter_script.exists():
-                # Call the JS script to generate the HTML
+                # Call the JS script to generate the HTML（HTML を生成する JavaScript スクリプトを呼び出す。）
                 result = await self._run_command(
                     ["node", str(exporter_script), str(output_log)],
                     cwd=exporter_script.parent,
@@ -417,47 +417,47 @@ class StatusTracker:
             "runs": [run.to_dict() for run in self._runs.values()],
         }
         
-        # Write JSON atomically
+        # Write JSON atomically（JSON を不可分な操作として書き込む。）
         temp_file = self.results_file.with_suffix('.tmp')
         async with aiofiles.open(temp_file, 'w') as f:
             await f.write(json.dumps(data, indent=2))
         
         temp_file.replace(self.results_file)
 
-        # Generate HTML report
+        # Generate HTML report（HTML レポートを生成する。）
         await self._generate_html(data)
 
     async def _generate_html(self, data: Dict[str, Any]) -> None:
         """Generate a beautiful HTML report."""
         html_file = self.results_file.with_name("index.html")
         
-        # Calculate summary
+        # Calculate summary（集計値を計算する。）
         total = len(data["runs"])
         succeeded = sum(1 for r in data["runs"] if r["status"] == "succeeded")
         failed = sum(1 for r in data["runs"] if r["status"] == "failed")
         running = sum(1 for r in data["runs"] if r["status"] in ["preparing", "running"])
         
-        # Build rows
+        # Build rows（表の各行を組み立てる。）
         rows = []
         for run in sorted(data["runs"], key=lambda x: x.get("started_at") or "", reverse=True):
             status = run["status"]
             status_class = f"status-{status}"
             
-            # Links
+            # Links（リンク）
             links = []
             
-            # Output Directory
+            # Output Directory（出力ディレクトリ）
             if run.get("output_dir"):
-                # Make path absolute for local viewing
+                # Make path absolute for local viewing（ローカルで開けるよう、パスを絶対パスに変換する。）
                 abs_output_dir = os.path.abspath(run["output_dir"])
                 links.append(f'<a href="file://{abs_output_dir}">Outputs</a>')
             
-            # Diff File
+            # Diff File（差分ファイル）
             if run.get("diff_file"):
                 abs_diff_file = os.path.abspath(run["diff_file"])
                 links.append(f'<a href="file://{abs_diff_file}">Diff</a>')
                 
-            # Session Log
+            # Session Log（セッションログ）
             if run.get("session_html_file"):
                 abs_session_html = os.path.abspath(run["session_html_file"])
                 links.append(f'<a href="file://{abs_session_html}">Chat</a>')
@@ -465,12 +465,12 @@ class StatusTracker:
                 abs_session_log = os.path.abspath(run["session_log_file"])
                 links.append(f'<a href="file://{abs_session_log}">Chat (Raw)</a>')
 
-            # Worktree
+            # Worktree（作業ツリー）
             if run.get("worktree_path"):
                 abs_worktree = os.path.abspath(run["worktree_path"])
                 links.append(f'<a href="file://{abs_worktree}">Worktree</a>')
 
-            # Prompt results (stdout/stderr)
+            # Prompt results (stdout/stderr)（各プロンプトの実行結果（標準出力と標準エラー出力）。）
             prompt_links = []
             for i, p in enumerate(run.get("prompt_results", []), 1):
                 p_links = []
@@ -613,7 +613,7 @@ class ProgressDisplay:
         if not self.live:
             return
 
-        # Summary panel
+        # Summary panel（集計パネル）
         summary = Table.grid(expand=True)
         summary.add_column()
         summary.add_column()
@@ -626,7 +626,7 @@ class ProgressDisplay:
             f"[red bold]Failed:[/red bold] {state.failed}"
         )
 
-        # Active runs table
+        # Active runs table（実行中の処理の一覧）
         active_runs = [r for r in state.runs if r.status not in (RunStatus.SUCCEEDED, RunStatus.FAILED, RunStatus.QUEUED)]
         
         runs_table = Table(
@@ -640,10 +640,10 @@ class ProgressDisplay:
         runs_table.add_column("Status", style="yellow")
         runs_table.add_column("Started", style="dim")
 
-        for run in active_runs[:10]:  # Show up to 10 active runs
+        for run in active_runs[:10]:  # Show up to 10 active runs（実行中の処理を最大 10 件まで表示する。）
             started = run.started_at or "N/A"
             if len(started) > 19:
-                started = started[11:19]  # Extract time portion
+                started = started[11:19]  # Extract time portion（時刻の部分を取り出す。）
             runs_table.add_row(
                 run.task_name[:30],
                 run.model[:25],
@@ -651,7 +651,7 @@ class ProgressDisplay:
                 started,
             )
 
-        # Recent completed runs
+        # Recent completed runs（最近完了した実行）
         completed_runs = sorted(
             [r for r in state.runs if r.status in (RunStatus.SUCCEEDED, RunStatus.FAILED)],
             key=lambda r: r.ended_at or "",
@@ -688,7 +688,7 @@ class ProgressDisplay:
                 duration,
             )
 
-        # Combine everything
+        # Combine everything（各部分をまとめる。）
         layout = Table.grid(expand=True)
         layout.add_column()
         layout.add_row(Panel(summary, title="Execution Summary", border_style="blue"))
@@ -729,33 +729,33 @@ class QwenRunner:
         output_dir.mkdir(parents=True, exist_ok=True)
         run.output_dir = str(output_dir)
 
-        # Get the task and its prompts
+        # Get the task and its prompts（タスクとそれに対応するプロンプトを取得する。）
         task = next((t for t in self.config.tasks if t.id == run.task_id), None)
         if not task or not task.prompts:
             raise ValueError(f"No prompts found for task {run.task_id}")
 
-        # Setup logs directory
+        # Setup logs directory（ログディレクトリを準備する。）
         run_logs_dir = (output_dir / "openai-logs").resolve()
         run_logs_dir.mkdir(parents=True, exist_ok=True)
         run.logs_dir = str(run_logs_dir)
 
-        # Create outputs subdirectory for cleaner structure
+        # Create outputs subdirectory for cleaner structure（出力を整理するため、outputs サブディレクトリを作成する。）
         outputs_subdir = output_dir / "outputs"
         outputs_subdir.mkdir(parents=True, exist_ok=True)
 
-        # Run each prompt sequentially
+        # Run each prompt sequentially（各プロンプトを順番に実行する。）
         for prompt_index, prompt_text in enumerate(task.prompts, start=1):
             self.console.print(f"[blue]Executing prompt {prompt_index}/{len(task.prompts)}...[/blue]")
 
-            # Build command for this prompt
+            # Build command for this prompt（このプロンプトに対するコマンドを組み立てる。）
             cmd = self._build_command(run, prompt_text, prompt_index > 1)
             self.console.print(f"[dim]Command: {' '.join(cmd)}[/dim]")
 
-            # Prepare output files for this prompt
+            # Prepare output files for this prompt（このプロンプト用の出力ファイルを準備する。）
             stdout_file = outputs_subdir / f"stdout-{prompt_index}.txt"
             stderr_file = outputs_subdir / f"stderr-{prompt_index}.txt"
 
-            # Run the CLI
+            # Run the CLI（CLI を実行する。）
             env = os.environ.copy()
             worktree_dir_resolved = worktree_dir.resolve()
             env["QWEN_CODE_ROOT"] = str(worktree_dir_resolved)
@@ -768,7 +768,7 @@ class QwenRunner:
                 env=env,
             )
 
-            # Capture output
+            # Capture output（出力を取得する。）
             async def read_stream(stream, file_path):
                 async with aiofiles.open(file_path, 'w') as f:
                     while True:
@@ -786,7 +786,7 @@ class QwenRunner:
 
             returncode = await proc.wait()
 
-            # Record result for this prompt
+            # Record result for this prompt（このプロンプトの実行結果を記録する。）
             prompt_result = PromptResult(
                 prompt_index=prompt_index,
                 prompt_text=prompt_text,
@@ -797,14 +797,14 @@ class QwenRunner:
             )
             run.prompt_results.append(prompt_result)
 
-            # Stop on failure
+            # Stop on failure（失敗した時点で処理を止める。）
             if returncode != 0:
                 run.exit_code = returncode
                 raise RuntimeError(f"Prompt {prompt_index} failed with exit code {returncode}")
 
-        # All prompts succeeded
+        # All prompts succeeded（すべてのプロンプトが正常に完了した。）
         run.exit_code = 0
-        # Set legacy stdout/stderr files to first prompt's files for backwards compatibility
+        # Set legacy stdout/stderr files to first prompt's files for backwards compatibility（後方互換性のため、従来の標準出力・標準エラー出力のファイルは最初のプロンプトのものを指すようにする。）
         if run.prompt_results:
             run.stdout_file = run.prompt_results[0].stdout_file
             run.stderr_file = run.prompt_results[0].stderr_file
@@ -813,26 +813,26 @@ class QwenRunner:
         """Build the qwen CLI command for a single prompt."""
         cmd = ["qwen"]
 
-        # Add model
+        # Add model（モデルを指定する。）
         cmd.extend(["--model", run.model])
 
-        # Add auth-type when model uses non-OpenAI protocol (e.g. anthropic for glm-4.7)
+        # Add auth-type when model uses non-OpenAI protocol (e.g. anthropic for glm-4.7)（モデルが OpenAI 以外のプロトコルを使う場合は auth-type を指定する。例えば glm-4.7 には anthropic を使う。）
         if run.auth_type:
             cmd.extend(["--auth-type", run.auth_type])
 
-        # Add yolo if enabled
+        # Add yolo if enabled（有効な場合は yolo を追加する。）
         if self.config.yolo:
             cmd.append("--yolo")
 
-        # Always enable OpenAI logging to run-specific logs directory
+        # Always enable OpenAI logging to run-specific logs directory（OpenAI のログは常に有効にし、この実行専用のログディレクトリに記録する。）
         cmd.append("--openai-logging")
         cmd.extend(["--openai-logging-dir", run.logs_dir])
 
-        # Add --continue flag for follow-up prompts (to pick up chat history)
+        # Add --continue flag for follow-up prompts (to pick up chat history)（後続のプロンプトではチャット履歴を引き継ぐために --continue を指定する。）
         if use_continue:
             cmd.append("--continue")
 
-        # Add the prompt
+        # Add the prompt（プロンプトを追加する。）
         cmd.extend(["--prompt", prompt_text])
 
         return cmd
@@ -901,19 +901,19 @@ async def execute_single_run(
     worktree_dir = None
     
     try:
-        # Step 1: Create worktree
+        # Step 1: Create worktree（手順 1。worktree を作成する。）
         await tracker.update_status(run.run_id, RunStatus.PREPARING)
         worktree_dir = config.worktree_base / f"run-{run.run_id}"
         await worktree_manager.create(config.source_repo, worktree_dir, config.branch)
         run.worktree_path = str(worktree_dir)
         run.started_at = datetime.now().isoformat()
         
-        # Step 2: Run CLI
+        # Step 2: Run CLI（手順 2。CLI を実行する。）
         await tracker.update_status(run.run_id, RunStatus.RUNNING)
         output_dir = config.outputs_dir / run.run_id
         await qwen_runner.run(run, worktree_dir, output_dir)
         
-        # Step 3: Success
+        # Step 3: Success（手順 3。成功を記録する。）
         run.ended_at = datetime.now().isoformat()
         await tracker.update_status(
             run.run_id, 
@@ -934,7 +934,7 @@ async def execute_single_run(
         console.print(f"[red]✗[/red] {run.task_name} / {run.model}: {e}")
 
     finally:
-        # Step 4: Capture git diff (before cleanup)
+        # Step 4: Capture git diff (before cleanup)（手順 4。片付ける前に Git の差分を保存する。）
         output_dir = config.outputs_dir / run.run_id
         output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -950,7 +950,7 @@ async def execute_single_run(
             except Exception as e:
                 console.print(f"[yellow]Warning: Failed to capture diff: {e}[/yellow]")
 
-        # Step 5: Collect session log (before cleanup)
+        # Step 5: Collect session log (before cleanup)（手順 5。片付ける前にセッションログを収集する。）
         if worktree_dir:
             try:
                 result = await worktree_manager.collect_session_log(worktree_dir, output_dir)
@@ -963,7 +963,7 @@ async def execute_single_run(
             except Exception as e:
                 console.print(f"[yellow]Warning: Failed to collect session log: {e}[/yellow]")
 
-        # Update tracker with all captured files
+        # Update tracker with all captured files（収集したすべてのファイルをトラッカーに反映する。）
         await tracker.update_status(
             run.run_id,
             run.status,
@@ -973,7 +973,7 @@ async def execute_single_run(
             session_id=run.session_id,
         )
 
-        # Step 7: Cleanup
+        # Step 7: Cleanup（手順 7。後片付けを行う。）
         if worktree_dir:
             if config.keep_worktree:
                 console.print(f"[dim]Keeping worktree: {worktree_dir}[/dim]")
@@ -983,15 +983,15 @@ async def execute_single_run(
 
 async def run_all(config: RunConfig, console: Console) -> ExecutionState:
     """Run all task/model combinations concurrently."""
-    # Setup directories
+    # Setup directories（ディレクトリを準備する。）
     config.worktree_base.mkdir(parents=True, exist_ok=True)
     config.outputs_dir.mkdir(parents=True, exist_ok=True)
     
-    # Generate all runs
+    # Generate all runs（すべての実行パターンを生成する。）
     runs = generate_run_matrix(config)
     console.print(f"[bold]Generated {len(runs)} runs:[/bold] {len(config.tasks)} tasks × {len(config.models)} models")
     
-    # Initialize components
+    # Initialize components（各コンポーネントを初期化する。）
     tracker = StatusTracker(config.results_file, console)
     await tracker.initialize(runs)
     
@@ -1000,10 +1000,10 @@ async def run_all(config: RunConfig, console: Console) -> ExecutionState:
     qwen_runner = QwenRunner(config, console)
     display = ProgressDisplay(console)
 
-    # Start progress display
+    # Start progress display（進捗表示を開始する。）
     display.start()
 
-    # Progress update task
+    # Progress update task（進捗を更新するタスク。）
     stop_event = asyncio.Event()
 
     async def update_progress():
@@ -1018,7 +1018,7 @@ async def run_all(config: RunConfig, console: Console) -> ExecutionState:
             except asyncio.TimeoutError:
                 continue
 
-    # Execute runs with semaphore-controlled concurrency
+    # Execute runs with semaphore-controlled concurrency（セマフォで同時実行数を制御しながら、各実行を進める。）
     semaphore = asyncio.Semaphore(config.concurrency)
 
     async def execute_with_limit(run: RunRecord):
@@ -1027,7 +1027,7 @@ async def run_all(config: RunConfig, console: Console) -> ExecutionState:
                 run, config, tracker, worktree_manager, qwen_runner, console
             )
 
-    # Run everything
+    # Run everything（全体を実行する。）
     try:
         await asyncio.gather(
             update_progress(),
@@ -1037,7 +1037,7 @@ async def run_all(config: RunConfig, console: Console) -> ExecutionState:
         stop_event.set()
         display.stop()
 
-    # Show final summary
+    # Show final summary（最終的な集計を表示する。）
     final_state = tracker.get_state()
     display.show_final_summary(final_state)
     

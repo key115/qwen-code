@@ -3,6 +3,13 @@
 //! Swift's ToolRegistry.swift resolves `type_text_chars` to `type_text` at
 //! invoke time AND emits a stderr deprecation warning. The aliased name
 //! is NOT in `tools/list`. Rust now does the same.
+//!
+//! `type_text_chars` を `type_text` に解決する
+//! 非推奨の別名について、参照実装と動作を照合する。
+//!
+//! Swift の ToolRegistry.swift は、実行時に `type_text_chars` を
+//! `type_text` に解決するとともに、非推奨の警告を標準エラーに出す。
+//! 別名は `tools/list` には含めない。現在 Rust も同じ動作をする。
 
 use std::io::{Read, Write};
 use std::time::{Duration, Instant};
@@ -47,6 +54,9 @@ fn main() {
     // 1. `tools/list` (or equivalent) should NOT include `type_text_chars`.
     //    The daemon's pipe has a `list` method that returns all registered
     //    tools — we look for the alias and assert it's absent.
+    // 1. `tools/list` または同等の一覧には `type_text_chars` を含めない。
+    // デーモンのパイプには登録済みの全ツールを返す `list` メソッドが
+    // あるので、この別名がリストにないことを確認する。
     let r1 = req(&mut pipe, r#"{"method":"list"}"#);
     println!(
         "list resp (first 1000 chars): {:?}",
@@ -63,6 +73,7 @@ fn main() {
     println!("tools/list excludes type_text_chars ✓");
 
     // 2. Invoking `type_text_chars` should still work — resolves to `type_text`.
+    // 2. `type_text_chars` を呼び出すことはでき、`type_text` に解決される。
     let lw = req(
         &mut pipe,
         r#"{"method":"call","name":"list_windows","args":{}}"#,
@@ -98,6 +109,8 @@ fn main() {
     println!("type_text_chars resp: {t2:?}");
     // Should produce the same response as `type_text` (which uses
     // "✅ Typed N char(s) on pid X via PostMessage (Yms delay).").
+    // `type_text` と同じ応答（「✅ Typed N char(s) on
+    // pid X via PostMessage (Yms delay).」）になるはず。
     assert!(
         t2.starts_with("✅ Typed 1 char(s) on pid "),
         "type_text_chars should resolve to type_text response: {t2:?}"

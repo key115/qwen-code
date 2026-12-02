@@ -30,6 +30,14 @@ import java.util.concurrent.ConcurrentHashMap;
  * every row it reads, including ones whose descriptor is unreadable, so a
  * stuck prefix cannot wedge the page and starve later debts; the caller wraps
  * the cursor back to the start once a page comes up short.
+ *
+ * 稼働中の Turn では解消できない未完了の後処理を列挙する。ma_resource_ref の HOSTED_CLEANUP
+ * 行が未処理を示す永続的な投影で、その記述子に、元の Runtime の解放確認をまだ必要とする Turn
+ * がある。アクティブな Turn のある Session は除く。その Turn の処理主体がまだ後処理を所有して
+ * おり、後処理専用の読み込みが Session の書き込みリースを取り合ってしまうためである。
+ * 実際の行をキーセット方式でページに分け、記述子が読めないものも含め、読んだ全行の先までカーソル
+ * を進める。先頭の行が停滞しても後ろの未処理分を妨げず、ページが件数に満たなければ呼び出し元が
+ * 先頭へ戻す。
  */
 @Component
 public class JdbcHostedCleanupDebtStore implements HostedCleanupDebtStore {
@@ -52,6 +60,10 @@ public class JdbcHostedCleanupDebtStore implements HostedCleanupDebtStore {
                     // that parked a Turn owns that Turn's own debt the same way:
                     // the resumed Turn releases it when it settles, and a load
                     // here would only reopen the park.
+                    // 後処理をバックグラウンドの保持作業として認定した封印があれば、排出専用のウェイクがその
+                    // 解消を担う。ここで後処理用ロードを行うとそのウェイクと競合するだけである。Turn
+                    // を保留した封印もその Turn の後処理を同じように所有する。再開した Turn が確定時に解放する
+                    // ので、ここでのロードは保留を開き直すだけになる。
                     + " AND NOT EXISTS (SELECT 1 FROM ma_session_head h"
                     + " WHERE h.head_kind = 'MANAGED_SESSION' AND h.tenant_id = r.tenant_id"
                     + " AND h.session_id = r.session_id AND h.state = 'SEALED'"
@@ -94,6 +106,10 @@ public class JdbcHostedCleanupDebtStore implements HostedCleanupDebtStore {
      * but foreign descriptor is not this Session's debt, and an unreadable one
      * must not erase it: both keep the projection untouched and leave the debt
      * for an operator.
+     *
+     * 未完了の Turn を特定できる永続的な情報は記述子だけである。読めても別の Session の記述子なら
+     * この Session の後処理ではなく、読めない記述子を理由に未処理分を消してもいけない。
+     * どちらも投影を維持し、運用者に委ねる。
      */
     private String promptId(String tenant, String workspace, String session,
             String owner, byte[] bytes) {
@@ -107,6 +123,8 @@ public class JdbcHostedCleanupDebtStore implements HostedCleanupDebtStore {
                 || !session.equals(key.path("sessionId").asText())) {
             // The debt is unreadable, not gone: the scan will see it again on
             // every cycle, so name it once per process instead of per scan.
+            // 後処理の記録は読めないだけで消失したわけではなく、走査のたびに見つかる。ログは走査ごとでなく
+            // プロセスにつき一度だけ出す。
             String warnedKey = tenant + "\n" + owner;
             if (warned.size() < 1024 && warned.add(warnedKey)) {
                 LOG.warn("Hosted cleanup debt has an unreadable descriptor tenant={}"

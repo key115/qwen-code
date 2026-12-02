@@ -50,6 +50,9 @@ describe('boundToolHookContext', () => {
   it('never splits a surrogate pair', () => {
     const notice = TOOL_HOOK_CONTEXT_TRUNCATION_NOTICE.length;
     // Cut lands between the halves of the emoji.
+    //
+    // 日本語
+    // 絵文字のサロゲートペアの途中に切り詰め位置が来ます。
     const text = 'a'.repeat(9) + '😀' + 'b'.repeat(50);
     const result = boundToolHookContext([text], 10 + notice)!;
     expect(result).toBe('a'.repeat(9) + TOOL_HOOK_CONTEXT_TRUNCATION_NOTICE);

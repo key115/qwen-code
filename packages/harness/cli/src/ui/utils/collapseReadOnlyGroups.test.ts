@@ -60,7 +60,7 @@ describe('collapseReadOnlyGroups', () => {
       makeGeminiItem(3),
     ];
     const result = collapseReadOnlyGroups(history);
-    expect(result).toBe(history); // Same reference
+    expect(result).toBe(history); // Same reference（同じ参照。）
   });
 
   it('returns the same array for empty input', () => {
@@ -90,13 +90,13 @@ describe('collapseReadOnlyGroups', () => {
     ];
 
     const result = collapseReadOnlyGroups(history);
-    expect(result.length).toBe(3); // user, merged group, gemini
+    expect(result.length).toBe(3); // user, merged group, gemini（user、まとめたグループ、gemini の順。）
     expect(result[1].type).toBe('tool_group');
     if (result[1].type === 'tool_group') {
       expect(result[1].tools).toHaveLength(2);
       expect(result[1].tools[0]).toBe(tool1);
       expect(result[1].tools[1]).toBe(tool2);
-      expect(result[1].id).toBe(2); // Uses first group's id
+      expect(result[1].id).toBe(2); // Uses first group's id（最初のグループの ID を使う。）
     }
   });
 
@@ -122,7 +122,7 @@ describe('collapseReadOnlyGroups', () => {
     ];
 
     const result = collapseReadOnlyGroups(history);
-    expect(result.length).toBe(3); // No collapsing
+    expect(result.length).toBe(3); // No collapsing（折りたたみは行わない。）
     expect(result).toBe(history);
   });
 
@@ -140,6 +140,7 @@ describe('collapseReadOnlyGroups', () => {
 
     const result = collapseReadOnlyGroups(history);
     // Group 2 is executing so breaks the chain. 1 and 3 are isolated singles.
+    // グループ 2 が実行中なので連続が途切れ、1 と 3 はそれぞれ単独で残る。
     expect(result.length).toBe(3);
     expect(result).toBe(history);
   });
@@ -154,7 +155,7 @@ describe('collapseReadOnlyGroups', () => {
     ];
 
     const result = collapseReadOnlyGroups(history);
-    expect(result.length).toBe(3); // merged group, gemini, merged group
+    expect(result.length).toBe(3); // merged group, gemini, merged group（まとめたグループ、gemini、まとめたグループの順。）
     if (result[0].type === 'tool_group') {
       expect(result[0].tools).toHaveLength(2);
     }
@@ -254,6 +255,7 @@ describe('collapseReadOnlyGroups', () => {
 
     const result = collapseReadOnlyGroups(history);
     // Unrelated hook breaks the chain — no merge
+    // 無関係なフックが途中にあるため、前後をまとめない。
     expect(result.length).toBe(3);
   });
 
@@ -276,6 +278,7 @@ describe('collapseReadOnlyGroups', () => {
 
     const result = collapseReadOnlyGroups(history);
     // Empty toolCallId means session-level — should not be absorbed
+    // toolCallId が空ならセッション全体に関する項目なので、グループに取り込まないこと。
     expect(result.length).toBe(3);
   });
 });

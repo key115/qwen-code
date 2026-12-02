@@ -25,9 +25,11 @@ vi.mock('../utils/terminalCapabilityManager.js', () => ({
 }));
 
 // Mock useMouse hook
+// useMouse フックをモックにする。
 const mockUseMouseCallbacks = new Set<(event: MouseEvent) => void | boolean>();
 vi.mock('../hooks/useMouse.js', async () => {
   // We need to import React dynamically because this factory runs before top-level imports
+  // このファクトリーはトップレベルのインポートより前に実行されるため、React を動的にインポートする必要がある。
   const React = await import('react');
   return {
     useMouse: (callback: (event: MouseEvent) => void | boolean) => {
@@ -42,6 +44,7 @@ vi.mock('../hooks/useMouse.js', async () => {
 });
 
 // Mock ink's getBoundingBox
+// Ink の getBoundingBox をモックにする。
 vi.mock('ink', async (importOriginal) => {
   const actual = await importOriginal<typeof import('ink')>();
   return {
@@ -132,6 +135,7 @@ describe('ScrollProvider', () => {
     it('returns false when scroll event is ignored (cannot scroll further)', async () => {
       const scrollBy = vi.fn();
       // Already at bottom
+      // 既に最下部にある。
       const getScrollState = vi.fn(() => ({
         scrollTop: 90,
         scrollHeight: 100,
@@ -232,6 +236,10 @@ describe('ScrollProvider', () => {
     // Current thumb Y = 0.
     // Click at row 5 (relative Y = 5). This is outside the thumb (0).
     // It's a track click.
+    // スクロールバーは x + width = 0 + 10 = 10 の位置にあり、高さは 10、y は 0。
+    // 列 10、行 5 をクリックする。
+    // つまみの高さは 10/100 × 10 = 1、最大 Y は 10 - 1 = 9、現在の Y は 0。
+    // クリックした行 5（相対 Y = 5）はつまみの位置 0 の外なので、トラックのクリックに当たる。
 
     for (const callback of mockUseMouseCallbacks) {
       callback({
@@ -301,6 +309,7 @@ describe('ScrollProvider', () => {
     );
 
     // Simulate multiple scroll events
+    // 複数のスクロールイベントを模擬する。
     const mouseEvent: MouseEvent = {
       name: 'scroll-down',
       col: 5,
@@ -317,12 +326,15 @@ describe('ScrollProvider', () => {
     }
 
     // Should not have called scrollBy yet
+    // この時点では scrollBy をまだ呼んでいないこと。
     expect(scrollBy).not.toHaveBeenCalled();
 
     // Advance timers to trigger the batched update
+    // タイマーを進めてまとめて更新する。
     await vi.runAllTimersAsync();
 
     // Should have called scrollBy once with accumulated delta (3)
+    // 合算した変化量 3 を引数に scrollBy を一度だけ呼ぶこと。
     expect(scrollBy).toHaveBeenCalledTimes(1);
     expect(scrollBy).toHaveBeenCalledWith(3);
   });
@@ -346,6 +358,7 @@ describe('ScrollProvider', () => {
     );
 
     // Simulate mixed scroll events: down (1), down (1), up (-1)
+    // 下（1）、下（1）、上（-1）の順にスクロールイベントを送る。
     for (const callback of mockUseMouseCallbacks) {
       callback({
         name: 'scroll-down',
@@ -387,6 +400,7 @@ describe('ScrollProvider', () => {
   it('respects scroll limits during batching', async () => {
     const scrollBy = vi.fn();
     // Start near bottom
+    // 最下部に近い位置から始める。
     const getScrollState = vi.fn(() => ({
       scrollTop: 89,
       scrollHeight: 100,
@@ -404,6 +418,7 @@ describe('ScrollProvider', () => {
     );
 
     // Try to scroll down 3 times, but only 1 is allowed before hitting bottom
+    // 3 回下にスクロールしようとするが、あと 1 回で最下部に達する。
     for (const callback of mockUseMouseCallbacks) {
       callback({
         name: 'scroll-down',
@@ -441,6 +456,10 @@ describe('ScrollProvider', () => {
     // scrollTop=89, max=90.
     // 1st scroll: pending=1, effective=90. Allowed.
     // 2nd scroll: pending=1, effective=90. canScrollDown checks effective < 90. 90 < 90 is false. Blocked.
+    // 2 回目以降が遮断され、合計は 1 になること。
+    // ScrollProvider は effectiveScrollTop で範囲を調べる。
+    // scrollTop=89、上限=90 で、1 回目は pending=1、effective=90 となり許可される。
+    // 2 回目は pending=1、effective=90 で、canScrollDown が調べる 90 < 90 が偽になるため遮断される。
     expect(scrollBy).toHaveBeenCalledTimes(1);
     expect(scrollBy).toHaveBeenCalledWith(1);
   });
@@ -466,6 +485,7 @@ describe('ScrollProvider', () => {
     );
 
     // Start drag on thumb
+    // つまみをドラッグし始める。
     for (const callback of mockUseMouseCallbacks) {
       callback({
         name: 'left-press',
@@ -479,11 +499,12 @@ describe('ScrollProvider', () => {
     }
 
     // Move mouse down
+    // マウスを下に動かす。
     for (const callback of mockUseMouseCallbacks) {
       callback({
         name: 'move',
         col: 10,
-        row: 5, // Move down 5 units
+        row: 5, // Move down 5 units（下に 5 単位移動する。）
         shift: false,
         ctrl: false,
         meta: false,
@@ -492,6 +513,7 @@ describe('ScrollProvider', () => {
     }
 
     // Release
+    // 解放する
     for (const callback of mockUseMouseCallbacks) {
       callback({
         name: 'left-release',
@@ -527,6 +549,7 @@ describe('ScrollProvider', () => {
     );
 
     // Start drag on thumb
+    // つまみをドラッグし始める。
     for (const callback of mockUseMouseCallbacks) {
       callback({
         name: 'left-press',
@@ -540,6 +563,7 @@ describe('ScrollProvider', () => {
     }
 
     // Move mouse down
+    // マウスを下に動かす。
     for (const callback of mockUseMouseCallbacks) {
       callback({
         name: 'move',
@@ -601,17 +625,20 @@ describe('ScrollProvider', () => {
       };
 
       // Perform 60 rapid scrolls (within 50ms of each other)
+      // 互いの間隔が 50 ミリ秒以内になるよう、素早く 60 回スクロールする。
       for (let i = 0; i < 60; i++) {
         for (const callback of mockUseMouseCallbacks) {
           callback(mouseEvent);
         }
         // Advance time by 10ms for each scroll
+        // スクロールごとに時間を 10 ミリ秒進める。
         vi.advanceTimersByTime(10);
       }
 
       await vi.runAllTimersAsync();
 
       // We sum all calls to scrollBy as they might have been flushed individually due to advanceTimersByTime
+      // advanceTimersByTime で更新が個別に反映された可能性があるので、scrollBy の全呼び出しの値を合計する。
       const totalDelta = scrollBy.mock.calls.reduce(
         (sum, call) => sum + call[0],
         0,
@@ -662,6 +689,7 @@ describe('ScrollProvider', () => {
       await vi.runAllTimersAsync();
 
       // No acceleration means 60 scrolls = delta 60
+      // 加速がない場合、60 回のスクロールで変化量は 60。
       const totalDelta = scrollBy.mock.calls.reduce(
         (sum, call) => sum + call[0],
         0,
@@ -702,6 +730,7 @@ describe('ScrollProvider', () => {
       };
 
       // Perform scrolls with 100ms gap (greater than 50ms threshold)
+      // 50 ミリ秒のしきい値より長い、100 ミリ秒間隔でスクロールする。
       for (let i = 0; i < 60; i++) {
         for (const callback of mockUseMouseCallbacks) {
           callback(mouseEvent);
@@ -712,6 +741,7 @@ describe('ScrollProvider', () => {
       await vi.runAllTimersAsync();
 
       // No acceleration because gaps were too large
+      // 間隔が長すぎるため加速しない。
       const totalDelta = scrollBy.mock.calls.reduce(
         (sum, call) => sum + call[0],
         0,

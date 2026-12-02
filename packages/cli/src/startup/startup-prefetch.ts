@@ -34,6 +34,10 @@ const postRenderStarted = new WeakSet<Config>();
  * The original promise can still complete after the timeout branch wins the
  * race. We keep observing that late result so a late IDE success can be cleaned
  * up and a late rejection does not become an unhandled rejection.
+ *
+ * 日本語
+ * 起動時の任意の処理に待機時間の上限を設ける。元の Promise はキャンセルしない。
+ * タイムアウトの方が先に完了しても、元の Promise は後から完了できる。その結果の監視を続け、IDE 接続が遅れて成功した場合は片付け、遅れて失敗した場合は未処理の拒否を防ぐ。
  */
 function withTimeout<T>(
   promise: Promise<T>,
@@ -61,6 +65,10 @@ function withTimeout<T>(
 
   // This rejection handler intentionally mirrors `catch()`: it handles the
   // underlying promise if it rejects after the timeout has already been reported.
+  //
+  // 日本語
+  // この拒否ハンドラーは意図的に `catch()` と同じ役割を持つ。
+  // タイムアウトを報告した後に元の Promise が失敗した場合に処理する。
   void promise.then(
     () => {
       if (timedOut) {
@@ -85,6 +93,10 @@ function withTimeout<T>(
  * Starts a best-effort startup task without adding it to the caller's
  * critical path. Failures are recorded for diagnostics and otherwise
  * swallowed so optional prefetch work cannot break REPL startup.
+ *
+ * 日本語
+ * 呼び出し元の起動に必須の経路から外して、可能な範囲で起動時の処理を始める。
+ * 失敗は診断用に記録する。任意の先読み処理が REPL の起動を妨げないようにする。
  */
 function runDeferredTask(name: string, task: () => Promise<void> | void): void {
   recordStartupEvent('startup_prefetch_started', { name });
@@ -106,6 +118,10 @@ function runDeferredTask(name: string, task: () => Promise<void> | void): void {
  * the singleton client. If the original connect later succeeds, `withTimeout`
  * invokes this cleanup again to avoid leaving an active IDE connection behind a
  * stale startup failure state.
+ *
+ * 日本語
+ * 遅延させた IDE 接続がタイムアウトした際の処理を、画面に出す失敗の状態と一致させる。
+ * 遅延した接続は直接中断できないため、タイムアウトしたら単一のクライアントを閉じる。元の接続が後から成功した場合は `withTimeout` が再び片付けを呼び出し、画面が接続失敗を示したまま裏で IDE 接続が動く状態を防ぐ。
  */
 async function disconnectIdeAfterDeferredTimeout(): Promise<void> {
   const ideClient = await IdeClient.getInstance();
@@ -118,6 +134,10 @@ async function disconnectIdeAfterDeferredTimeout(): Promise<void> {
  * This runs after `loadCliConfig()` has produced a Config, but before
  * `initializeApp()` and UI rendering. Keep this phase limited to work that is
  * cheap to start, independent of Ink/React, and safe to ignore on failure.
+ *
+ * 日本語
+ * 画面を出すより早く始めると効果のある先読みを開始する。
+ * `loadCliConfig()` が Config を作った後、`initializeApp()` と画面描画の前に実行する。この段階では、起動コストが小さく、Ink や React に依存せず、失敗しても起動を続けられる処理だけを行う。
  */
 export function startEarlyStartupPrefetches(config: Config): void {
   if (earlyStarted.has(config)) return;
@@ -145,6 +165,10 @@ export const UPDATE_CHECK_DELAY_MS = 3_000;
  * here may load heavier modules or perform network/IPC work, but they must not
  * affect `startInteractiveUI()` success. `connectIde` is opt-in so headless,
  * stream-json, and ACP/Zed paths can keep their awaited IDE startup semantics.
+ *
+ * 日本語
+ * 通常の対話 TUI セッションで、初回描画後の先読みを開始する。
+ * Ink の `render()` が返った直後（`first_paint`）に実行する。重いモジュールの読み込みやネットワーク・IPC は可能だが、`startInteractiveUI()` の成否には影響させない。`connectIde` は明示的に指定した場合だけ有効にする。headless、stream-json、ACP/Zed で IDE の起動を待つ既存の動作を維持するためである。
  */
 export function startPostRenderPrefetches(
   config: Config,
@@ -162,6 +186,10 @@ export function startPostRenderPrefetches(
     runDeferredTask('update_check', async () => {
       // The check spawns npm (a second Node process); keep it off the
       // window where the session is still starting up.
+      //
+      // 日本語
+      // 確認処理は npm を起動するため、別の Node プロセスが必要になる。
+      // セッションの起動中にはこの負荷を加えない。
       await new Promise<void>((resolve) => {
         setTimeout(resolve, UPDATE_CHECK_DELAY_MS).unref?.();
       });
@@ -181,6 +209,11 @@ export function startPostRenderPrefetches(
       // The startup check is best-effort background work: surface failures as
       // a soft warning with the concrete reason instead of an alarming error
       // (#7049), while keeping the failure visible (#6857).
+      //
+      // 日本語
+      // 起動時の更新確認は、可能な範囲で行うバックグラウンド処理である。
+      // 失敗時は理由を添えた控えめな警告を出す（深刻なエラーに見せない。#7049）。
+      // ただし失敗を見落とさないよう、通知は残す（#6857）。
       const updateCheckSkippedMessage = (error: unknown) =>
         t('Update check skipped ({{reason}}) — run /update to retry.', {
           reason: describeUpdateCheckFailure(error),
@@ -285,6 +318,12 @@ export function startPostRenderPrefetches(
     // that finished while no session was open). HTTP only, no model call;
     // results arrive as info notices through the update-notice channel,
     // which defers them while a response is streaming.
+    //
+    // 日本語
+    // このプロジェクトの `/batch-api` のタスクを、完了するたびに取り込む。
+    // セッションを閉じている間に終わったタスクも対象。HTTP を使い、モデルは呼ばない。
+    // 結果は更新通知の経路で情報として伝える。
+    // 応答がストリーミング中なら通知を保留する。
     runDeferredTask('batch_auto_collect', async () => {
       const [
         { startBatchAutoCollect },

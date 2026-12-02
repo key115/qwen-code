@@ -192,8 +192,10 @@ describe('ToolConfirmationMessage', () => {
     const output = lastFrame();
     expect(output).toContain('Deceptive URL(s) detected');
     // It should extract "https://еxample.com" and NOT "https://еxample.com;ls"
+    // URL の抽出範囲はホスト名の末尾までとし、後続のコマンドが URL に含まれないこと。
     expect(output).toContain('Original: https://еxample.com/');
     // The command itself still contains 'ls', so we check specifically that 'ls' is not part of the URL line.
+    // 元のコマンドには後続の命令名が残るため、URL の表示行にその名前が含まれないことを確認する。
     expect(output).not.toContain('Original: https://еxample.com/;ls');
     unmount();
   });
@@ -631,6 +633,7 @@ return args.scope;
 
       const output = lastFrame();
       // Exec type shows persistent "Always allow" option for the root command
+      // Exec 種別では、ルートコマンドを継続的に許可する「Always allow」を表示する。
       expect(output).toContain('Always allow "npm"');
       expect(output).toMatchSnapshot();
       unmount();
@@ -701,6 +704,7 @@ return args.scope;
 
     const output = lastFrame();
     // BiDi characters \u202E and \u202D should be stripped
+    // 双方向テキストの制御文字 U+202E と U+202D は取り除く必要がある。
     expect(output).not.toContain('\u202E');
     expect(output).not.toContain('\u202D');
     expect(output).toContain('Allow execution of MCP tool "testtool"');
@@ -1049,6 +1053,7 @@ return args.scope;
     await waitUntilReady();
 
     // Q1: select 3-5 years (2nd option)
+    // 第 1 問では「3-5 years」（2 番目の選択肢）を選ぶ。
     act(() => {
       stdin.write('\x1b[B');
     });
@@ -1064,6 +1069,7 @@ return args.scope;
     });
 
     // Q2: select Python (2nd option)
+    // 第 2 問では「Python」（2 番目の選択肢）を選ぶ。
     act(() => {
       stdin.write('\x1b[B');
     });
@@ -1079,6 +1085,7 @@ return args.scope;
     });
 
     // Q3: select Chinese (1st option, default)
+    // 第 3 問では「Chinese」（先頭の既定の選択肢）を選ぶ。
     act(() => {
       stdin.write('\r');
     });
@@ -1088,6 +1095,7 @@ return args.scope;
     });
 
     // Review: submit
+    // レビューを送信する。
     act(() => {
       stdin.write('\r');
     });
@@ -1401,6 +1409,7 @@ return args.scope;
     await waitUntilReady();
 
     // Q1: select CLI tool (2nd option)
+    // 第 1 問では「CLI tool」（2 番目の選択肢）を選ぶ。
     act(() => {
       stdin.write('\x1b[B');
       stdin.write('\r');
@@ -1410,6 +1419,7 @@ return args.scope;
     });
 
     // Q2: select Python (2nd option)
+    // 第 2 問では「Python」（2 番目の選択肢）を選ぶ。
     act(() => {
       stdin.write('\x1b[B');
       stdin.write('\r');
@@ -1419,6 +1429,7 @@ return args.scope;
     });
 
     // Q3: select Yes (1st option, default)
+    // 第 3 問では「Yes」（先頭の既定の選択肢）を選ぶ。
     act(() => {
       stdin.write('\r');
     });
@@ -1427,6 +1438,7 @@ return args.scope;
     });
 
     // Q4: select High (1st option, default)
+    // 第 4 問では「High」（先頭の既定の選択肢）を選ぶ。
     act(() => {
       stdin.write('\r');
     });
@@ -1436,6 +1448,7 @@ return args.scope;
     });
 
     // Review: submit
+    // レビューを送信する。
     act(() => {
       stdin.write('\r');
     });
@@ -1521,6 +1534,7 @@ return args.scope;
     await waitUntilReady();
 
     // Q1: select Fix bugs (default)
+    // 第 1 問では既定の「Fix bugs」を選ぶ。
     act(() => {
       stdin.write('\r');
     });
@@ -1529,6 +1543,7 @@ return args.scope;
     });
 
     // Q2: select src (default)
+    // 第 2 問では既定の「src」を選ぶ。
     act(() => {
       stdin.write('\r');
     });
@@ -1537,6 +1552,7 @@ return args.scope;
     });
 
     // Q3: select Verbose (default)
+    // 第 3 問では既定の「Verbose」を選ぶ。
     act(() => {
       stdin.write('\r');
     });
@@ -1545,6 +1561,7 @@ return args.scope;
     });
 
     // Q4: select 中文 (default)
+    // 第 4 問では既定の「中文」を選ぶ。
     act(() => {
       stdin.write('\r');
     });
@@ -1554,6 +1571,7 @@ return args.scope;
     });
 
     // Review: submit
+    // レビューを送信する。
     act(() => {
       stdin.write('\r');
     });
@@ -1615,6 +1633,7 @@ return args.scope;
     await waitUntilReady();
 
     // Select default (Fix bugs)
+    // 既定の「Fix bugs」を選ぶ。
     act(() => {
       stdin.write('\r');
     });
@@ -1654,10 +1673,13 @@ return args.scope;
 
     const output = lastFrame();
     // Should show the static question without duplicating displayPath
+    // 固定の質問文には displayPath を重ねて表示しない。
     expect(output).toContain('Allow reading this file?');
     // The displayPath should NOT appear in the question/body text
+    // 質問文や本文には displayPath が出ないこと。
     expect(output).not.toContain('Allow reading src/app.ts');
     // Should show session-allow option
+    // セッション中の許可を選ぶ項目が表示されること。
     expect(output).toContain('Allow for this session');
     unmount();
   });

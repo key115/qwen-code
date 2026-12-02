@@ -21,7 +21,7 @@ import { loadSettings } from '../../config/settings.js';
 import { t, getCurrentLanguage } from '../../i18n/index.js';
 
 interface UninstallArgs {
-  name: string; // can be extension name or source URL.
+  name: string; // can be extension name or source URL.（拡張機能の名前か取得元の URL を指定できる。）
 }
 
 export async function handleUninstall(args: UninstallArgs) {

@@ -26,7 +26,9 @@ import java.util.regex.Pattern;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-/** Test-only observation; never issues a query or changes transaction configuration. */
+/** Test-only observation; never issues a query or changes transaction configuration.
+ * テスト用の観測だけを行い、クエリを発行せずトランザクションの設定も変更しない。
+ */
 public final class StoreLockTrace extends DelegatingDataSource {
     enum Phase { ATTEMPT, SUCCEEDED, FAILED, BEGIN, COMMIT, ROLLBACK, CLOSE }
 

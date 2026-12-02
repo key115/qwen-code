@@ -24,7 +24,7 @@ import java.util.Set;
 import static com.alibaba.qwen.code.managedagent.contracts.workspace.WorkspaceRecoveryProtocol.check;
 import static com.alibaba.qwen.code.managedagent.contracts.workspace.WorkspaceRecoveryProtocol.text;
 
-/** Private offline entry; it never boots the application or a Runtime. */
+/** Private offline entry; it never boots the application or a Runtime. （非公開のオフライン用の入口。アプリケーションや Runtime を起動しない。） */
 public final class WorkspaceRecoveryMain {
     private WorkspaceRecoveryMain() {
     }
@@ -40,6 +40,9 @@ public final class WorkspaceRecoveryMain {
         JsonNode request = WorkspaceRecoveryProtocol.parse(bytes);
         AliyunObjectStoreClient oss = null;
         // The private RPC loop is single-threaded; transactions still commit separately.
+        //
+        // 日本語
+        // 非公開の RPC ループは単一スレッドで動作するが、各トランザクションは個別にコミットする。
         try (var source = new SingleConnectionDataSource(required("W1_JDBC_URL"), required("W1_JDBC_USER"),
                 requiredPresent("W1_JDBC_PASSWORD"), true)) {
             var jdbc = new ManagedSchemaJdbcTemplate(source);

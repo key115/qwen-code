@@ -11,7 +11,7 @@ import java.net.URI;
 import java.util.Set;
 import java.util.UUID;
 
-/** Creates and drops only a fresh, explicitly named O4 test database. */
+/** Creates and drops only a fresh, explicitly named O4 test database. （明示的に名前を付けた新しい O4 テスト用データベースだけを作成・削除する。） */
 final class O4MySqlDatabase implements AutoCloseable {
     private final JdbcTemplate admin;
     private final String database;

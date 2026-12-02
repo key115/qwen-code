@@ -1,4 +1,6 @@
 //! Discover directly attached sheets without walking each window's controls.
+//!
+//! 各ウィンドウ内のコントロールを走査せず、直接付属するシートを探す。
 
 use core_foundation::base::{CFEqual, CFRelease, CFTypeRef};
 use std::time::{Duration, Instant};
@@ -14,6 +16,9 @@ pub struct AttachedSheet {
 
 /// The roots remain borrowed; each returned sheet owns its AX retain.
 /// Incomplete discovery must not establish a unique target or capture geometry.
+///
+/// ルート要素は引き続き借用のままで、返す各シートは自身の AX 参照を保持する。
+/// 探索が不完全な場合は、対象が一意であることやキャプチャ領域を確定してはならない。
 pub unsafe fn copy_attached_sheets(roots: &[AXUIElementRef]) -> (Vec<AttachedSheet>, bool) {
     let deadline = Instant::now() + Duration::from_millis(500);
     let mut sheets: Vec<AttachedSheet> = Vec::new();
@@ -87,6 +92,9 @@ pub unsafe fn copy_attached_sheets(roots: &[AXUIElementRef]) -> (Vec<AttachedShe
 
 /// Read-only classification for capture. Ordinary windows keep their existing
 /// capture path; only proven attached groups select display-relative cropping.
+///
+/// キャプチャのための読み取り専用の分類。通常のウィンドウには従来の取得方法を
+/// 使い、付属関係を確認できたグループだけをディスプレイ基準で切り抜く。
 pub fn window_is_in_attached_group(pid: i32, window_id: u32) -> anyhow::Result<bool> {
     unsafe {
         let app = AXUIElementCreateApplication(pid);

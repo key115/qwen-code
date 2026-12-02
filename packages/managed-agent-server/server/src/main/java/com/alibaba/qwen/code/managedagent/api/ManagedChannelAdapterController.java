@@ -33,6 +33,11 @@ import org.springframework.web.bind.annotation.RestController;
  * qwen.managed-agent.channels.enabled. The tenant comes from the tenant
  * header; the adapter deployment is the trusted connection the reference
  * design names.
+ *
+ * 日本語
+ * H5b/H5c の信頼済みチャネルアダプター向け経路。Session ストアと同じく内部リスナーだけで提供し、
+ * qwen.managed-agent.channels.enabled で明示的に有効にする。
+ * テナントはテナントヘッダーから得る。参照設計が信頼済みの接続とするのはアダプターのデプロイである。
  */
 @RestController
 @ConditionalOnProperty(prefix = "qwen.managed-agent.channels",

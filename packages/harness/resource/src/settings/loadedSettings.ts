@@ -54,6 +54,7 @@ export interface LoadedSettingsFile {
   rawJson?: string;
   readOnly?: boolean;
   /** Existing loader rejected this layer; diagnostics consumers must not treat it as empty. */
+  // 既存のローダーはこの層を拒否した。診断情報の利用側で、空の層とみなさないようにする。
   loadRejected?: boolean;
 }
 export interface LoadedSettingsSnapshot {
@@ -72,6 +73,7 @@ export interface SettingsFileSources {
 }
 
 /** Product rules and host effects; no Core or CLI dependency is retained. */
+// 製品の規則とホストでの副作用。Core にも CLI にも依存しない。
 export interface LoadedSettingsHost {
   merge(
     user: Settings,
@@ -95,13 +97,16 @@ export interface LoadedSettingsHost {
     loadRejected?: boolean;
   };
   /** Command projections recompute user-derived trust after mutations. Sessions adopt trust explicitly. */
+  // コマンド用の設定では、変更後にユーザー設定由来の信頼状態を再計算する。セッションでは信頼状態を明示的に採用する。
   resolveTrust?(user: Settings): boolean;
   /** Raw command views predate the session's hidden-project view. */
+  // コマンド用の生の設定ビューは、セッション側でプロジェクト設定を隠すビューより先に導入された。
   hideUntrustedProject?: boolean;
   onChanged?(): void;
   onPersisted?(): void;
   onReload?(): void;
   /** Return true if attaching the service changes the projection's merge rules. */
+  // サービスを関連付けることで、この設定ビューのマージ規則が変わる場合は true を返す。
   onServiceAttached?(service: SettingsService): boolean;
   onWriteError?(operation: 'save' | 'update', error: unknown): void;
   onWarning?(message: string): void;
@@ -114,6 +119,7 @@ function getErrorMessage(error: unknown): string {
 }
 
 /** A context's adopted settings, independent of the host's runtime Config. */
+// 各コンテキストが採用した設定。ホストの実行時 Config とは独立している。
 export class LoadedSettings {
   constructor(
     private host: LoadedSettingsHost,
@@ -171,11 +177,13 @@ export class LoadedSettings {
   };
 
   /** The service that resolved or was attached to this settings projection. */
+  // この設定ビューを解決したサービス、または後から関連付けられたサービス。
   getSettingsService(): SettingsService | undefined {
     return this.settingsService;
   }
 
   /** Refresh a projection resolved before its service had validation rules. */
+  // サービスに検証規則を設定する前に解決したビューを更新する。
   refreshSettingsRules(): void {
     if (!this.resolveWithRules || !this.settingsService?.getDefinition()) return;
     const refreshed = this.resolveWithRules();
@@ -206,6 +214,7 @@ export class LoadedSettings {
   }
 
   /** Adopt the service's rules and optionally share its file sources. */
+  // サービスの規則を採用し、必要に応じてそのファイル読み込み元も共有する。
   attachSettingsService(
     service: SettingsService,
     { bindFileSources = true } = {},
@@ -260,6 +269,7 @@ export class LoadedSettings {
   }
 
   /** Update the flag projection without replacing the Config-bound manager. */
+  // Config に関連付けたマネージャーを置き換えずに、フラグ由来の設定ビューを更新する。
   setFlagSettings(
     flag: LoadedSettingsFile,
     flagErrors: readonly SettingsError[] = [],
@@ -328,6 +338,9 @@ export class LoadedSettings {
   // Passing this along with getSnapshot to useSyncExternalStore allows for idiomatic reactivity on settings changes
   // React will pass a listener fn into this subscribe fn
   // that listener fn will perform an object identity check on the snapshot and trigger a React re render if the snapshot has changed
+  // これを getSnapshot とともに useSyncExternalStore に渡すと、設定変更を
+  // React の仕組みで購読できる。
+  // React がこの購読関数に渡すリスナーは、スナップショットのオブジェクトが入れ替わったかを参照で判定し、変更時に再描画を促す。
   subscribe(listener: () => void): () => void {
     this._subscribers.add(listener);
 
@@ -513,6 +526,8 @@ export class LoadedSettings {
         if (result.writeId) {
           // IDs are unique, so retaining only a bounded recent set cannot make
           // a later external edit look internal.
+          // ID は一意なので、保持する履歴を直近の一定数に絞っても、
+          // 後の外部編集を内部書き込みと誤認しない。
           if (this.ownWriteIds.size >= 128) {
             const oldest = this.ownWriteIds.values().next().value;
             if (oldest) this.ownWriteIds.delete(oldest);
@@ -541,6 +556,8 @@ export class LoadedSettings {
       (Array.isArray(path) && path.length === 1 && path[0] === 'mcpServers');
     // Reject malformed maps before cloning or opening a write transaction.
     // Undefined retains the existing delete semantics.
+    // 不正なマップは、複製したり書き込みトランザクションを開いたりする前に拒否する。
+    // undefined は従来どおり削除を意味する。
     if (isMcpServers && value !== undefined) {
       if (!value || typeof value !== 'object' || Array.isArray(value)) {
         return false;
@@ -595,6 +612,7 @@ export class LoadedSettings {
   }
 
   /** Keep this session's projection current using the SettingsService watcher. */
+  // SettingsService の監視を使い、このセッションの設定ビューを最新に保つ。
   async watchChanges(callbacks: {
     acceptChange: (
       source: 'user_settings' | 'project_settings' | 'local_settings',
@@ -684,6 +702,8 @@ export class LoadedSettings {
   ): void {
     // Prepare every layer before publishing any of them. Strict consumers
     // must not lose a working snapshot when one file cannot be read.
+    // すべての層の準備が整ってから公開する。厳密な読み込みで 1 ファイルが
+    // 読めなくても、動作していたスナップショットを失わないようにする。
     const candidates = files
       .filter(({ file }) => !file.readOnly && file.path)
       .map(({ file, source }) => {
@@ -760,11 +780,37 @@ export class LoadedSettings {
    * `rejectInvalid` rejects a failed disk layer before adopting any layer;
    * ordinary reloads retain the existing warning-and-recovery behavior.
    */
+  // 永続化可能なスコープ（user/project/local）をディスクから
+  // 読み直してメモリー上のビューを更新し、マージ済みの設定を再計算する。
+  // 明示的な再読み込みでは ConfigChange フックを実行しない。監視で検出した変更には、
+  // 引き続き別の承認手順を使う。
+  // ディスク上の変更を手動で読み直す経路。別のプロセスが書いた設定（単体で
+  // 実行した `qwen plugins install` が
+  // `enabledPlugins` に追加した内容など）を、起動中の
+  // セッションで再起動せずに取り込める。
+  // 再読み込みの対象は意図的に次の範囲に限定する。
+  // - ディスクから読み直すのは永続化可能な 3 スコープだけ。`flag` スコープ（
+  // `--settings` またはヘッドレスの `apply_flag_settings`）は
+  // 読み取り専用でメモリー内にしか存在しないため、そのまま維持する。
+  // - 信頼状態、readOnly フラグ、ファイルパスを維持する。
+  // 未信頼のワークスペースでは、プロジェクト層が空のビューを保つ。
+  // - 対象を絞った更新なので、起動時に一度だけ行う副作用（
+  // `migrateDeprecatedSettings`、`loadEnvironment`）は
+  // 意図的に実行しない。
+  // `setValue` は変更のたびにディスクへ保存するため、永続化可能なスコープを
+  // すべて読み直しても、メモリーにしかない未保存の状態は失われない。
+  // `rejectInvalid` は
+  // いずれかのディスク層に失敗があれば、どの層も採用する
+  // 前に拒否する。通常の再読み込みは従来どおり警告を出して回復を試みる。
   reload(options: { rejectInvalid?: boolean } = {}): void {
     // A manual reload can refresh one session while other callers still hold
     // ordinary loadSettings() entries for the same user file under another
     // project key. Clear the process cache so those callers cannot keep the
     // stale user snapshot until its TTL expires.
+    // あるセッションが手動で再読み込みしても、別のプロジェクトキーで
+    // 同じユーザーファイルを読む呼び出し元には、以前の loadSettings() の
+    // 結果が残ることがある。TTL の満了まで古い値を使い続けないよう、
+    // プロセスのキャッシュを消去する。
     this.host.onReload?.();
     this.reloadFiles(
       [

@@ -6,6 +6,15 @@
 //! directly to the daemon, bound to the exact request digest. Out-of-process
 //! implementations must authenticate their private channel before adapting it
 //! to this interface.
+//!
+//! 信頼済みホストが認可を提供するためのインターフェース。
+//!
+//! 通常の MCP の入力要求、ツール引数、継承した標準入出力、
+//! ファイル、環境変数がこのトレイトを実装することはない。
+//! 信頼済みホストまたはプラットフォームのアダプターがプロバイダーを
+//! プロセス内に設定し、要求の正確なダイジェストに結び付いた判断を
+//! デーモンへ直接返す。別プロセスで実装する場合は、まず非公開の
+//! 通信路を認証してからこのインターフェースに接続する。
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -38,6 +47,9 @@ pub struct ProviderDecision {
 
 /// Exact, bounded request rendered by a protected provider. `resource` is
 /// typed by the caller and never copied into telemetry or refusal strings.
+///
+/// 保護されたプロバイダーが表示する、対象と範囲を限定した要求。呼び出し元が
+/// 型付きで指定する `resource` は、テレメトリや拒否理由の文字列にコピーしない。
 #[derive(Debug, Clone, Serialize)]
 pub struct ConsentRequest {
     pub schema: &'static str,
@@ -59,6 +71,9 @@ pub struct ConsentRequest {
 
 /// Trusted integration contract. The embedding host decides how to obtain
 /// authorization. Cua never requires the host to render a particular UI.
+///
+/// 信頼済みの統合先との契約。認可を得る方法は組み込みホストが
+/// 決める。Cua が特定の UI の表示をホストに要求することはない。
 #[async_trait]
 pub trait ProtectedConsentProvider: Send + Sync + 'static {
     fn provider_id(&self) -> &'static str;
@@ -267,6 +282,12 @@ impl ResourceGrant {
 ///
 /// Only canonical resource digests become map keys. Raw paths, text, page
 /// content, selectors, and typed input are never retained by this store.
+///
+/// 既存プロファイルへの接続以外のすべての保護対象リソースアダプターについて、
+/// ランタイムごとに状態を保管し、要求の受付を調整する。
+///
+/// マップのキーに使うのは正規化したリソースのダイジェストだけである。
+/// 生のパス、テキスト、ページ内容、セレクター、入力内容をここに保持しない。
 pub struct ProtectedResourceGrants {
     broker: Arc<ApprovalBroker>,
     grants: Mutex<HashMap<ResourceGrantKey, ResourceGrant>>,
@@ -278,6 +299,12 @@ pub struct ProtectedResourceGrants {
 /// Tool arguments can select a PID but can never populate this store. Every
 /// record includes an OS-attested fingerprint so PID reuse cannot inherit
 /// ownership. The caller must re-attest the process at each use.
+///
+/// プロセスが Cua によって作成され、現在も管理下にあることを示す、ランタイム所有の証拠。
+///
+/// ツール引数で PID を選ぶことはできるが、このストアに記録を追加することはできない。
+/// 全記録に OS が裏付ける指紋を含め、PID の再利用によって所有権が引き継がれるの
+/// を防ぐ。呼び出し元は使用時に毎回プロセスの身元を再確認する必要がある。
 #[derive(Default)]
 pub struct ProtectedResourceOwnershipStore {
     processes_by_session: Mutex<HashMap<String, HashMap<i64, crate::browser::ProcessFingerprint>>>,
@@ -300,6 +327,10 @@ impl ProtectedResourceOwnershipStore {
     /// Transitional helper for tests and adapters that have not yet learned a
     /// complete fingerprint. A PID-only record never validates against a
     /// platform fingerprint that contains a start time.
+    ///
+    /// 完全な指紋をまだ扱えないテストやアダプター向けの
+    /// 移行用処理。PID しか持たない記録は、開始時刻を
+    /// 含むプラットフォームの指紋とは決して一致しない。
     pub fn mark_driver_owned_pid(&self, session: &str, pid: i64) {
         self.mark_driver_owned_process(
             session,
@@ -321,6 +352,9 @@ impl ProtectedResourceOwnershipStore {
 
     /// Re-prove ownership against a fresh platform fingerprint. Identity drift
     /// is terminal for the record and removes it immediately.
+    ///
+    /// プラットフォームから得た最新の指紋で所有者を再確認する。
+    /// 同一性が失われた記録はその時点で無効となり、直ちに削除する。
     pub fn reprove_driver_owned_process(
         &self,
         session: &str,
@@ -392,6 +426,10 @@ impl ProtectedResourceGrants {
             // an attested runtime-launched process remains available, while a
             // foreign process is denied before approval. Manifest scope is an
             // additional ceiling and never replaces that ownership proof.
+            // 標準モードのプロセス制御は所有権に依存する。ランタイムが
+            // 起動したと確認できるプロセスは操作できるが、他の所有者の
+            // プロセスは承認を求める前に拒否する。マニフェストの範囲は
+            // 追加の上限であり、所有権の証明に代わるものではない。
             ModeBehavior::Allow
         } else {
             descriptor.profile_behavior.for_mode(context.mode())
@@ -423,6 +461,9 @@ impl ProtectedResourceGrants {
         // Collapse concurrent requests for the same or different protected
         // resources into a single provider turn. Re-check after waiting so a
         // peer that just approved the same exact scope supplies the grant.
+        // 同じリソースでも異なるリソースでも、保護対象への要求が並行した
+        // 場合はプロバイダーが一度に一つだけ扱う。待機後に再確認し、
+        // 他の要求が同じ範囲で承認を得ていれば、その許可を使う。
         let _admission = self.admission.lock().await;
         if let Some(grant) = self.lookup(&key, context) {
             return Ok(Some(grant));

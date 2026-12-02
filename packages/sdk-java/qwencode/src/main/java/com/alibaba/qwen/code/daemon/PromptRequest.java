@@ -7,7 +7,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
-/** Prompt content plus daemon and local observation deadlines. */
+/** Prompt content plus daemon and local observation deadlines. （プロンプトの内容と、デーモン側の期限およびローカルでの観測期限。） */
 public final class PromptRequest {
     private static final long MAX_DAEMON_DEADLINE_MILLIS = Integer.MAX_VALUE;
 

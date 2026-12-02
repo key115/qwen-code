@@ -18,6 +18,12 @@
 // included; 6d needs a PR identity, which a local run has none of). The fix is
 // deterministic: when `--effort` is not given, read the level `parse-args`
 // already wrote to its conventional report. No model action required.
+// レビューの計画に記録する作業量を、オーケストレーターが転記する手順を介さずに決める。
+// roster、check-coverage、compose-review は `capture-local`、`plan-diff`、`fetch-pr` が書いた `plan.effort` を参照する。
+// 従来はスキルの指示に従い、モデルが parse-args の出力から `--effort <level>` へ値を写す必要があった。
+// 実測ではローカルの `/review --effort medium` でこのフラグが抜け、plan.effort が未設定になり、安全側の既定として全エージェントが動いた。
+// 利用者が求めた中規模の編成を超えて 6a/6b/6c も含まれた（6d はローカル実行にない PR 識別情報が必要）。
+// 現在は --effort が省略されれば、parse-args が標準のレポートに保存したレベルを直接読む。
 
 import { readFileSync } from 'node:fs';
 import { writeStderrLine } from '../../../utils/stdioHelpers.js';
@@ -32,6 +38,10 @@ import type { ReviewEffort } from '../parse-args.js';
  * when neither is available — the roster then fail-safes to the full set, exactly as
  * before, so a missing report never *reduces* coverage.
  */
+// 作成するレビュー計画に記録する作業量。
+// 明示した `--effort` を優先し、それ以外ではスキルがレポートを書いたのと同じ cwd を基準に `PARSE_ARGS_REPORT` から parse-args の値を読む。
+// どちらもなければ undefined とし、従来どおり全エージェントを使う。
+// レポートの欠落で確認範囲が狭まることはない。
 export function resolveEffort(
   explicit: string | undefined,
 ): ReviewEffort | undefined {
@@ -45,6 +55,8 @@ export function resolveEffort(
     }
   } catch {
     /* no report, or unreadable/unparseable — undefined (roster fail-safe to full) */
+    // レポートがない、読めない、または解析できない場合は undefined。
+    // 安全側の既定として全エージェントを使う。
   }
   return undefined;
 }
@@ -55,6 +67,9 @@ export function resolveEffort(
  * The three capture commands spread this verbatim, so the conditional spread lives
  * here once rather than being re-spelled at each call site.
  */
+// 作成する計画にそのまま展開できる作業量の情報。
+// レベルが決まれば `{ effort }`、決まらなければ `{}` として全エージェントを使う。
+// 三つのコマンドが同じ値を展開し、条件分岐を各所で書き直さずに済む。
 export function planEffortField(explicit: string | undefined): {
   effort?: ReviewEffort;
 } {
@@ -64,6 +79,9 @@ export function planEffortField(explicit: string | undefined): {
   // where it came from so a review that ran at an unexpected effort is one stderr
   // line to diagnose, not a hunt for the parse-args report. Quiet when nothing
   // resolves: the full-roster fail-safe is the long-standing default, not news.
+  // この PR で追加した代替経路は、何も知らせなければ分からない。
+  // 決まった作業量と値の取得元を標準エラーに一行出し、想定外のレベルで動いたときに parse-args のレポートを探し回らず診断できるようにする。
+  // 何も決まらず従来の既定どおり全員を使う場合は出力しない。
   writeStderrLine(
     `effort: ${effort} (from ${
       explicit && EFFORT_LEVELS.has(explicit) ? '--effort' : 'parse-args report'

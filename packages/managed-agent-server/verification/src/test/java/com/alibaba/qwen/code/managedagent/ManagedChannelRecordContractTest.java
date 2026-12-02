@@ -26,6 +26,8 @@ class ManagedChannelRecordContractTest {
             var body = ManagedExtensionProjection.RECORD_BODIES.get(domain);
             // A delivery projects as a task of its route Session (#13746
             // F3); a route projects none.
+            // 配送はそのルートのセッションのタスクとして投影される（#13746 F3）。ルート自体はタスクを投影
+            // しない。
             assertEquals("channel_delivery".equals(domain)
                     ? "channel_delivery" : null,
                     body.taskKindOf().apply(null), id);

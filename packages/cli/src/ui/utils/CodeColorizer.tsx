@@ -87,17 +87,26 @@ function renderHastNode(
 ): React.ReactNode {
   if (node.type === 'text') {
     // Use the color passed down from parent element, or the theme's default.
+    //
+    // 日本語
+    // 親要素から受け継いだ色、またはテーマの既定色を使う。
     const color = inheritedColor || theme.defaultColor;
     return <Text color={color}>{node.value}</Text>;
   }
 
   // Handle Element Nodes: Determine color and pass it down, don't wrap
+  //
+  // 日本語
+  // 要素ノードでは色を決めて子に渡すだけで、別の要素で囲まない。
   if (node.type === 'element') {
     const nodeClasses: string[] =
       (node.properties?.['className'] as string[]) || [];
     let elementColor: string | undefined = undefined;
 
     // Find color defined specifically for this element's class
+    //
+    // 日本語
+    // この要素のクラスに対して明示された色を探す。
     for (let i = nodeClasses.length - 1; i >= 0; i--) {
       const color = theme.getInkColor(nodeClasses[i]);
       if (color) {
@@ -126,8 +135,14 @@ function renderHastNode(
   }
 
   // Handle Root Node: Start recursion with initially inherited color
+  //
+  // 日本語
+  // ルートノードでは、最初に受け継いだ色を使って再帰を始める。
   if (node.type === 'root') {
     // Check if children array is empty - this happens when lowlight can't detect language – fall back to plain text
+    //
+    // 日本語
+    // 子配列が空かを調べる。lowlight が言語を判定できないとこの状態になるので、プレーンテキストに切り替える。
     if (!node.children || node.children.length === 0) {
       return null;
     }
@@ -142,6 +157,9 @@ function renderHastNode(
   }
 
   // Handle unknown or unsupported node types
+  //
+  // 日本語
+  // 未知または未対応のノード型を扱う。
   return null;
 }
 
@@ -268,6 +286,9 @@ export function colorizeCode(
     let hiddenLinesCount = 0;
 
     // Optimization to avoid highlighting lines that cannot possibly be displayed.
+    //
+    // 日本語
+    // 表示される可能性のない行の構文強調を省くための最適化。
     if (availableHeight !== undefined) {
       availableHeight = Math.max(availableHeight, MINIMUM_MAX_HEIGHT);
       if (lines.length > availableHeight) {
@@ -316,6 +337,9 @@ export function colorizeCode(
     );
     // Fall back to plain text with default color on error
     // Also display line numbers in fallback
+    //
+    // 日本語
+    // エラー時は既定色のプレーンテキストに切り替える。
     const lines = codeToHighlight.split('\n');
     const padWidth = String(lines.length + firstLineNumber - 1).length;
     return (

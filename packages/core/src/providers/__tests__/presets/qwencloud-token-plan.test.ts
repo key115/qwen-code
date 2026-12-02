@@ -81,6 +81,9 @@ describe('qwencloudTokenPlanProvider', () => {
       validate('sk-sp-abc123', QWENCLOUD_TOKEN_PLAN_CHINA_BASE_URL),
     ).toBeNull();
     // A pay-as-you-go key cannot draw down the subscription quota.
+    //
+    // 日本語
+    // 従量課金のキーではサブスクリプションの利用枠を消費できません。
     expect(validate('sk-abc123', QWENCLOUD_TOKEN_PLAN_CHINA_BASE_URL)).toMatch(
       /sk-sp-/,
     );
@@ -131,6 +134,9 @@ describe('qwencloudTokenPlanProvider', () => {
       tokenPlanProvider.envKey,
     );
     // A saved ModelStudio Token Plan config must keep resolving to ModelStudio.
+    //
+    // 日本語
+    // 保存済みの ModelStudio Token Plan の設定は、引き続き ModelStudio に解決する必要があります。
     expect(
       providerMatchesCredentials(
         qwencloudTokenPlanProvider,
@@ -148,6 +154,11 @@ describe('qwencloudTokenPlanProvider', () => {
     // The negatives above differ in both envKey and URL, so they short-circuit
     // on envKey and never exercise the URL gate. These cases pass the correct
     // envKey with a wrong URL, proving the URL check works independently.
+    //
+    // 日本語
+    // 上の不一致例は envKey と URL が両方異なるため、
+    // envKey の判定で打ち切り、URL の条件を検証していません。ここでは
+    // 正しい envKey と異なる URL を渡し、URL の確認が独立して機能することを確かめます。
     expect(
       providerMatchesCredentials(
         qwencloudTokenPlanProvider,
@@ -198,6 +209,11 @@ describe('qwencloudTokenPlanProvider', () => {
     // Every negative above differs in envKey, so the baseUrl conjunct was
     // never the deciding factor. The pay-as-you-go endpoint shares the host
     // family but not the subscription quota.
+    //
+    // 日本語
+    // 上の不一致例はすべて envKey が異なり、baseUrl の条件が
+    // 判定を決めることはありませんでした。従量課金のエンドポイントは
+    // ホストの系列が同じでも、サブスクリプションの利用枠を共有しません。
     expect(
       qwencloudTokenPlanProvider.ownsModel!({
         id: 'qwen3.8-max',

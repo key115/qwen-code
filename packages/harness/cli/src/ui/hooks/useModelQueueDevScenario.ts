@@ -43,6 +43,8 @@ const MODEL_QUEUE_STEPS: readonly ModelQueueProps[] = [
  * reproduce locally. It is inert unless both DEV=true and the explicit
  * scenario name are present.
  */
+// ローカル環境では再現しにくいバックエンド状態を、毎回同じ条件で表示するためのフィクスチャ。
+// DEV=true と明示的なシナリオ名の両方を指定した場合だけ動作する。
 export function useModelQueueDevScenario(): ModelQueueProps | null {
   const enabled =
     process.env['DEV'] === 'true' &&

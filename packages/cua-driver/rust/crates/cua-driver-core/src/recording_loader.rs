@@ -10,6 +10,19 @@
 //! with zero clicks (output = raw input re-encoded, no zoom). Missing
 //! structurally-required files (session.json, recording.mp4) return
 //! a hard `LoadError` since a render with no video has nothing to do.
+//!
+//! `start_recording` の出力ディレクトリから、描画に
+//! 必要な `SessionMetadata` と、ソートした `[ClickEvent]`、
+//! `[CursorSample]`、`[ActionSpan]` を読み込む。ファイル
+//! 入出力と JSON 解析だけなのでプラットフォームに依存しない。
+//!
+//! 参照実装は `packages/cua-driver/swift/Sources/CuaDriverCore/Recording/Render/TrajectoryLoader.swift`。
+//!
+//! 任意のファイル（cursor.jsonl など）やクリック系ターンが
+//! なくても、空のベクターとして扱う。クリックが 0 件でも、
+//! レンダラーは元の映像をズームせず再エンコードできる。
+//! 構造上必須の session.json や recording.mp4 がない場合
+//! は `LoadError` を返す。映像がなければ描画できないためである。
 
 use std::path::{Path, PathBuf};
 
@@ -19,6 +32,7 @@ use thiserror::Error;
 use crate::recording_zoom::{ActionSpan, ClickEvent, CursorSample, WindowBounds};
 
 // ── public types ─────────────────────────────────────────────────────────────
+// ── 公開型 ──
 
 #[derive(Debug, Clone)]
 pub struct SessionMetadata {
@@ -27,8 +41,13 @@ pub struct SessionMetadata {
     pub cursor_sample_count: usize,
     /// Display backing-scale factor (1.0 on non-Retina, 2.0 on Retina).
     /// Multiplies cursor-space points → video pixels.
+    ///
+    /// ディスプレイの描画倍率（通常のディスプレイは 1.0、Retina は 2.0）。
+    /// カーソル座標のポイントに掛けて映像のピクセルに換算する。
     pub display_scale_factor: f64,
     /// Source mp4 path (absolute), as recorded by the recording session.
+    ///
+    /// 記録セッションが保存した入力 mp4 の絶対パス。
     pub video_path: PathBuf,
 }
 
@@ -40,6 +59,10 @@ pub struct LoadedTrajectory {
     /// All action turns (click/type-class) projected as spans, for
     /// variable-speed playback. Empty when the trajectory has no
     /// addressable timing data.
+    ///
+    /// 可変速再生のために、クリック・入力系の
+    /// 全操作ターンを時間区間に変換したもの。
+    /// 操作履歴に使える時刻がなければ空になる。
     pub action_spans: Vec<ActionSpan>,
 }
 
@@ -54,6 +77,7 @@ pub enum LoadError {
 }
 
 // ── entry point ──────────────────────────────────────────────────────────────
+// ── 入口 ──
 
 pub fn load(dir: &Path) -> Result<LoadedTrajectory, LoadError> {
     let session_path = dir.join("session.json");
@@ -94,6 +118,9 @@ fn load_session_metadata(
     // Width/height may not yet exist in session.json (the recorder we
     // just shipped doesn't write them — that's a follow-up). Probe the
     // recording.mp4 directly with ffprobe to learn the dimensions.
+    // リリースしたばかりの記録器は幅と高さをまだ書き込まないため、
+    // session.json にその値がないことがある。記録器の対応は今後の作業となる。
+    // ffprobe で recording.mp4 を直接調べ、寸法を取得する。
     let (mut video_width, mut video_height) = (0u32, 0u32);
     if let Some(vid) = v.get("video") {
         video_width = vid.get("width").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
@@ -130,6 +157,11 @@ fn load_session_metadata(
 /// Returns `None` if ffprobe isn't available or the output isn't
 /// parseable — the renderer falls back to 1920×1080 only as an
 /// absolute last resort.
+///
+/// `ffprobe` を別プロセスで実行し、録画した mp4 の
+/// ピクセル寸法を取得する。コマンドがない場合や出力を
+/// 解析できない場合は `None` を返す。レンダラーは
+/// 他に手段がない場合だけ 1920×1080 を使う。
 fn probe_video_dimensions(video_path: &Path) -> Option<(u32, u32)> {
     use std::process::Command;
     let ffprobe = crate::video_ffmpeg::find_ffprobe()?;
@@ -198,6 +230,7 @@ fn load_cursor_samples(path: &Path) -> Vec<CursorSample> {
 }
 
 // ── turn-*/action.json → clicks ──────────────────────────────────────────────
+// ── turn-*/action.json からクリックを抽出 ──
 
 fn load_clicks(dir: &Path) -> Vec<ClickEvent> {
     let mut out = Vec::new();
@@ -245,6 +278,15 @@ fn parse_click_turn(action_path: &Path) -> Option<ClickEvent> {
     //      (screen (745,679))". Parsing that out keeps zoom working for
     //      the element_index workflow until the session is updated to
     //      record click_point for that path too.
+    // 次の優先順で座標を復元する。
+    //   1. `arguments.{x,y}`。ピクセル指定のクリックは座標を直接渡す。
+    //   2. `click_point.{x,y}`。一部のクリック経路ではセッションが座標を記録する。
+    //   3. `result_summary` のテキストから読み取る。要素インデックスで
+    // 指定したクリックではまだ click_point を記録しないが、
+    // 結果には「Performed UIA Invoke on [28] (screen (745,679))」の
+    // ように画面座標がある。この経路でも click_point を
+    // 記録するようになるまで、テキストを解析し
+    // て element_index を使う操作でもズームできるようにする。
     let (x, y) = if let Some(args) = v.get("arguments") {
         let ax = double_value(args.get("x"));
         let ay = double_value(args.get("y"));
@@ -273,9 +315,16 @@ fn parse_click_turn(action_path: &Path) -> Option<ClickEvent> {
 /// when the pattern is present and parses as numbers. Used as last-
 /// resort coord recovery for element-indexed clicks whose action.json
 /// doesn't yet carry click_point.
+///
+/// ツール結果のテキストに「(screen (X,Y))」があり、
+/// 数値を解析できれば `(x, y)` を返す。action.json に
+/// まだ click_point を持たない要素インデックス指定の
+/// クリックで、最後の手段として座標を復元するために使う。
 fn parse_screen_from_summary(summary: &str) -> Option<(f64, f64)> {
     // Looking for: "...(screen (123,456))..." — find the inner parens
     // right after "screen ".
+    // 「...(screen (123,456))...」という表記から、
+    // 「screen 」の直後にある内側の括弧を探す。
     let idx = summary.find("(screen (")?;
     let rest = &summary[idx + "(screen (".len()..];
     let close = rest.find("))")?;
@@ -298,6 +347,7 @@ fn is_click_or_type_class_tool(name: &str) -> bool {
 }
 
 // ── turn-*/action.json → action spans ────────────────────────────────────────
+// ── turn-*/action.json から操作の時間区間を抽出 ──
 
 fn load_action_spans(dir: &Path) -> Vec<ActionSpan> {
     let mut spans = Vec::new();
@@ -371,6 +421,7 @@ fn parse_action_span(action_path: &Path) -> Option<ActionSpan> {
 }
 
 // ── helpers ──────────────────────────────────────────────────────────────────
+// ── 補助処理 ──
 
 fn double_value(v: Option<&Value>) -> Option<f64> {
     let v = v?;

@@ -144,6 +144,8 @@ final class JournalResourceWrites {
         }
         // Ordinary inline publication queues on its Session, like commit;
         // lifecycle authority retains its tenant guards.
+        // 通常のインライン公開はコミットと同じく、自身の Session で順番を待つ。ライフサイクル権限での
+        // 処理はテナントのガードを引き続き取得する。
         fencing.lockSessionFirst(tenantId, sessionId);
         fencing.requirePlacement(tenantId, request.workspaceId(), sessionId, writerToken, request.writerId(), false);
         if (authority == null) {
@@ -156,6 +158,8 @@ final class JournalResourceWrites {
         // Unlike the other writer paths, a v2 claim fences this lane even
         // for the claiming lifecycle authority: tool results are never
         // published against a Session claimed under lifecycle protocol v2.
+        // 他の書き込み経路と異なり、v2 による取得は、そのライフサイクル権限自身に対してもこの経路を
+        // 閉じる。ライフサイクルプロトコル v2 で取得した Session にはツール結果を公開しない。
         fencing.requireNoLifecycleClaim(tenantId, sessionId);
         Timestamp now = storeRows.databaseNow();
         fencing.requireWriter(head, request.writerId(), request.writerGeneration(), writerToken, now, true);
@@ -221,10 +225,15 @@ final class JournalResourceWrites {
             // that two Sessions inserting into one gap deadlock. Probe first;
             // lock only a row that exists (a record lock), and let the unique
             // key decide a racing insert.
+            // 異なる Session のコミットは並行する。存在しないキーをロック読み取りすると、共有の一意
+            // インデックスにギャップロックがかかり、同じギャップへ挿入する二つの Session がデッドロック
+            // する。まず存在を確認し、既存行だけにレコードロックを取る。挿入が競合した場合は一意キーの制約
+            // で決着させる。
             JournalStoreRows.ResourceRow existing = storeRows.findResource(tenantId, sessionId,
                     resource.resourceId(), false);
             if (existing != null || input.bytes() == null) {
                 // A miss without bytes fails below and inserts nothing.
+                // 該当行がなく本体のバイト列もなければ、後続処理で失敗し、何も挿入しない。
                 existing = storeRows.findResource(tenantId, sessionId, resource.resourceId());
             }
             if (existing == null) {
@@ -233,6 +242,9 @@ final class JournalResourceWrites {
                     // with that path disabled a missing external reference fails closed
                     // with 501 rather than the generic missing-resource 409. A captured
                     // publication resource already exists above and never reaches here.
+                    // サイズ上限を超える本体を保存できるのは OSS の割り当て経路だけである。
+                    // その経路が無効で外部参照が見つからない場合、一般のリソース不在を示す 409 ではなく 501
+                    // で拒否する。キャプチャーで公開したリソースはすでに上で見つかるため、ここには到達しない。
                     if (resource.byteLength()
                             > ManagedSessionStoreModels.inlineResourceBytes(resource.kind())
                             && !ossEnabled()) {
@@ -282,6 +294,8 @@ final class JournalResourceWrites {
     // Inserts a new resource and answers null, or, when another writer
     // committed the same key first, the winner's row under a lock for the
     // caller to verify like any existing resource.
+    // 新規リソースを挿入した場合は null を返す。別の書き込み側が同じキーを先にコミットしていれば、
+    // その行をロックした状態で返し、呼び出し元が既存リソースと同じ手順で検証できるようにする。
     private JournalStoreRows.ResourceRow insertResource(String tenantId,
             String sessionId, CommitTransactionRequest request, Timestamp now,
             ValidatedResource input) {

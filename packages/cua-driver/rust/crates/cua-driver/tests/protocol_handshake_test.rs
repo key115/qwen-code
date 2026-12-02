@@ -5,6 +5,13 @@
 //! unknown-action error surfaces. Split out of the old monolithic
 //! `mcp_protocol_test.rs`; mac/windows pairs are merged into one fn that
 //! branches only where the platforms genuinely differ.
+//!
+//! MCP JSON-RPC のハンドシェイクと tools/list の取り決めを検証するテスト。
+//!
+//! initialize のハンドシェイク、登録済みツールの一覧、ツールごとの機能の宣言、機能と
+//! スキーマのバージョンを包む応答形式、未知のツールやアクションに対するエラーを扱う。
+//! 従来の一体化した `mcp_protocol_test.rs` から分離した。macOS と Windows の対に
+//! なっていたテストは一つの関数にまとめ、実際に OS 差があるところだけ分岐する。
 
 #![cfg(any(target_os = "macos", target_os = "windows"))]
 
@@ -18,6 +25,7 @@ fn initialize_handshake() {
     };
 
     // 1. Send initialize request.
+    // 1. initialize 要求を送る。
     d.send(&serde_json::json!({
         "jsonrpc": "2.0",
         "id": 1,
@@ -33,15 +41,19 @@ fn initialize_handshake() {
     assert!(resp["result"]["protocolVersion"].is_string());
     // The server reports "cua-driver" on every platform. (The old Windows
     // mirror asserted a stale "cua-driver-rs"; it had never been run.)
+    // サーバー名はどのプラットフォームでも「cua-driver」。以前の Windows 版のテストでは
+    // 古い「cua-driver-rs」を期待していたが、そのテストは一度も実行されていなかった。
     assert_eq!(resp["result"]["serverInfo"]["name"], "cua-driver");
 
     // 2. Send notifications/initialized (no response expected).
+    // 2. notifications/initialized を送る。応答は返らない。
     d.send(&serde_json::json!({
         "jsonrpc": "2.0",
         "method": "notifications/initialized"
     }));
 
     // 3. Request tool list.
+    // 3. ツール一覧を要求する。
     d.send(&serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}));
     let resp = d.recv();
     assert_eq!(resp["id"], 2);
@@ -49,6 +61,7 @@ fn initialize_handshake() {
     assert!(!tools.is_empty(), "Should have at least one tool");
 
     // Verify tool names match reference implementation.
+    // ツール名が参照実装と一致することを確認する。
     let tool_names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
     for expected in &[
         "list_apps",
@@ -67,6 +80,7 @@ fn initialize_handshake() {
     }
 
     // 4. Verify unknown method returns -32601.
+    // 4. 未知のメソッドで -32601 が返ることを確認する。
     d.send(&serde_json::json!({"jsonrpc": "2.0", "id": 3, "method": "unknown/method"}));
     let resp = d.recv();
     assert_eq!(resp["id"], 3);
@@ -78,6 +92,9 @@ fn initialize_handshake() {
 fn all_expected_tools_registered() {
     //! Verify that all tools from the reference implementation are registered.
     //! Adding a new tool to the reference requires adding it to this list.
+    //!
+    //! 参照実装のすべてのツールが登録されていることを確認する。
+    //! 参照実装に新しいツールを加えたときは、このリストにも加える。
     let Some(mut d) = RawDriver::spawn() else {
         return;
     };
@@ -94,6 +111,9 @@ fn all_expected_tools_registered() {
     // Baseline roster that must be registered on every platform. (The old
     // Windows mirror additionally listed type_text_chars + screenshot, which
     // the Windows build does NOT register — a stale, never-run assertion.)
+    // すべてのプラットフォームで登録されるべき基本のツール群。以前の Windows 版の
+    // テストには type_text_chars と screenshot もあったが、Windows ビルドは
+    // それらを登録しない。その古い検証は一度も実行されていなかった。
     let expected: &[&str] = &[
         "list_apps",
         "list_windows",
@@ -141,6 +161,11 @@ fn tools_list_includes_per_tool_capabilities() {
     //! by capability instead of hardcoding tool names, so this is the
     //! wire contract. Additive-only — existing keys must still be
     //! present.
+    //!
+    //! Surface 4 の取り決め（その1）。`tools/list` の各項目には、ドット区切りの
+    //! 名前空間を持つトークンを並べた `capabilities` 配列が必要。利用側（Hermes の
+    //! cua_backend.py や Codex）はツール名を固定せず、機能によって処理を振り分けるため、
+    //! 通信上の取り決めになる。変更は追加だけとし、既存のキーも維持する。
     let Some(mut d) = RawDriver::spawn() else {
         return;
     };
@@ -157,6 +182,8 @@ fn tools_list_includes_per_tool_capabilities() {
 
     // Every entry has a `capabilities` array (may be empty for tools
     // without a mapping in `default_capabilities_for`).
+    // すべての項目に `capabilities` 配列がある。
+    // `default_capabilities_for` に対応付けのないツールでは空でもよい。
     for tool in tools {
         let name = tool["name"].as_str().unwrap_or("<no name>");
         assert!(
@@ -168,6 +195,8 @@ fn tools_list_includes_per_tool_capabilities() {
     // Specifically: `click` claims input.pointer.click + .left, and
     // `type_text` claims input.keyboard.type — these are the contracts
     // Hermes' cua_backend.py is expected to route by.
+    // 具体的には、`click` は input.pointer.click と .left を、`type_text` は input.keyboard.type を
+    // 宣言する。Hermes の cua_backend.py がこれらを使って呼び先を選ぶ想定。
     let click = tools
         .iter()
         .find(|t| t["name"] == "click")
@@ -204,6 +233,8 @@ fn tools_list_includes_per_tool_capabilities() {
 
     // Regression guard for additive-only contract: every pre-existing
     // top-level field on a tool entry must still be present.
+    // 取り決めは追加のみという条件の回帰テスト。ツールの項目には、
+    // 従来の最上位フィールドがすべて残っていなければならない。
     for tool in tools {
         let name = tool["name"].as_str().unwrap_or("<no name>");
         assert!(tool["name"].is_string(), "{name}: name missing");
@@ -230,6 +261,11 @@ fn tools_list_includes_capability_and_schema_versions() {
     //! downstream consumers (Hermes' cua_backend.py, Codex) can gate
     //! strict-vs-tolerant capability matching by version. Both pinned
     //! at "1" on first ship.
+    //!
+    //! Surface 4 の取り決め（その2）。`tools/list` の応答の最上位に
+    //! `capability_version` と `schema_version` を含める。これにより利用側（Hermes
+    //! の cua_backend.py や Codex）が、機能の厳密な照合と互換性を重視した照合を
+    //! バージョンによって切り替えられる。初回リリースでは両方とも「1」に固定する。
     let Some(mut d) = RawDriver::spawn() else {
         return;
     };
@@ -243,6 +279,8 @@ fn tools_list_includes_capability_and_schema_versions() {
 
     // Both version fields default to "1" on first ship — the surface
     // is brand new, so there's no pre-existing contract to bump.
+    // 追加されたばかりで変更対象となる既存の取り決めがないため、
+    // 初回リリースでの二つのバージョンフィールドの既定値はどちらも「1」。
     assert_eq!(
         result["capability_version"], "1",
         "capability_version must default to \"1\" on first ship"
@@ -255,6 +293,8 @@ fn tools_list_includes_capability_and_schema_versions() {
     // Additive guard: tools array must still be there alongside the
     // new envelope keys — old consumers that only read `tools` keep
     // working.
+    // 追加だけであることを確かめる。新しく追加した応答のキーと並んでツール配列も
+    // 残っていなければならない。`tools` しか読まない従来の利用側も引き続き動作する。
     assert!(
         result["tools"].is_array(),
         "tools array must still be present alongside version envelope"
@@ -283,6 +323,8 @@ fn tools_call_unknown_tool() {
     }));
     let resp = d.recv();
     // Error should be in the content with isError=true, not a protocol error.
+    // エラーの詳細が isError=true のコンテンツとして
+    // 返ることを確認する。プロトコル自体のエラーとは区別する。
     let is_error = resp["result"]["isError"].as_bool().unwrap_or(false);
     assert!(is_error, "Expected isError=true for unknown tool");
 }
@@ -292,6 +334,9 @@ fn tools_call_unknown_tool() {
 fn page_unknown_action_error() {
     //! Verify the cross-platform `page` tool is registered and rejects an
     //! unknown action with a meaningful error.
+    //!
+    //! 共通の `page` ツールが登録され、未知のアクションを
+    //! 理由の分かるエラーで拒否することを確認する。
     let Some(mut d) = RawDriver::spawn() else {
         return;
     };

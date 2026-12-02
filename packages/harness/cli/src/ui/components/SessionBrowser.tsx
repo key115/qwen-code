@@ -42,6 +42,8 @@ import type { Key } from '../contexts/KeypressContext.js';
 // in the SessionBrowser parent component, OUTSIDE BaseTabDialog's
 // HintRegistryProvider. Instead, hints are returned and passed to
 // SessionBrowserView as extraHints prop for BTD.
+// useSessionBrowserInput が動くのは、BaseTabDialog の HintRegistryProvider の外側にある親の SessionBrowser。
+// ここでは useRegisterHints を使わず、ヒントを戻り値として SessionBrowserView に渡し、BaseTabDialog の extraHints として表示する。
 import { useKeyMatchers } from '../hooks/useKeyMatchers.js';
 import { useTerminalSize } from '../hooks/useTerminalSize.js';
 import { useI18nService } from '../i18n/index.js';
@@ -49,21 +51,28 @@ import { useI18nService } from '../i18n/index.js';
 /**
  * Props for the main SessionBrowser component.
  */
+// セッション一覧の本体コンポーネントに渡すプロパティ。
 export interface SessionBrowserProps {
   /** Application configuration object */
+  // アプリケーションの設定オブジェクト。
   config: Config;
   /** Git branch captured when the browser opens. */
+  // セッション一覧を開いた時点の Git ブランチ。
   currentGitBranch?: string;
   /** Optional initial search query when opening the browser */
+  // 一覧を開いたときにあらかじめ検索欄へ設定する、任意の検索語。
   initialSearchQuery?: string;
   /** Callback when user selects a session to resume */
+  // ユーザーが再開するセッションを選んだときに呼ぶコールバック。
   onResumeSession: (
     session: SessionInfo,
     resolvedSession?: SessionSelectionResult,
   ) => void;
   /** Callback when user deletes a session */
+  // ユーザーがセッションを削除したときに呼ぶコールバック。
   onDeleteSession: (session: SessionInfo) => Promise<void>;
   /** Callback when user exits the session browser */
+  // ユーザーがセッション一覧を閉じたときに呼ぶコールバック。
   onExit: () => void;
 }
 
@@ -71,99 +80,150 @@ export interface SessionBrowserProps {
  * Centralized state interface for SessionBrowser component.
  * Eliminates prop drilling by providing all state in a single object.
  */
+// セッション一覧の状態を1つにまとめるインターフェース。
+// 個々の値をプロパティとして何段も渡す必要がなくなる。
 export interface SessionBrowserState {
   // Data state
+  // セッションデータの状態
   /** Independently deduplicated current/all worktree sessions */
+  // 現在のワークツリーの一覧と、全ワークツリーの一覧。
+  // 重複はそれぞれの一覧内で取り除く。
   sessionScopes: SessionScopes;
   /** Replace both loaded session scopes */
+  // 読み込み済みの両方の範囲のセッションを差し替える。
   setSessionScopes: React.Dispatch<React.SetStateAction<SessionScopes>>;
   /** Currently visible worktree scope */
+  // 現在表示するワークツリーの範囲。
   worktreeScope: WorktreeScope;
   /** Toggle current/all worktree scope and reset selection */
+  // 表示を現在のワークツリーと全ワークツリーの間で切り替え、選択位置をリセットする。
   toggleWorktreeScope: () => void;
   /** Resumable sessions in the active worktree scope */
+  // 選択中のワークツリーの範囲で再開できるセッション。
   sessions: SessionInfo[];
   /** Current repository or all stored transcript projects. */
+  // 現在のリポジトリか、履歴を保存したすべてのプロジェクトかを表す。
   projectScope: ProjectScope;
   /** Cached all-project sessions, loaded only after Ctrl+A. */
+  // 全プロジェクトのセッションのキャッシュ。
+  // Ctrl+A が押されて初めて読み込む。
   allProjectSessions: SessionInfo[] | null;
   /** Update the cached all-project session list. */
+  // 全プロジェクトのセッションのキャッシュを更新する。
   setAllProjectSessions: React.Dispatch<
     React.SetStateAction<SessionInfo[] | null>
   >;
   /** Change project scope and reset list selection. */
+  // プロジェクトの範囲を変え、一覧の選択位置をリセットする。
   selectProjectScope: (scope: ProjectScope) => void;
   /** Branch used by the current-branch filter. */
+  // 現在のブランチで絞り込むときに使うブランチ名。
   currentGitBranch?: string;
   /** Currently visible branch scope. */
+  // 現在表示するブランチの範囲。
   branchScope: BranchScope;
   /** Toggle all/current branch scope and reset selection. */
+  // すべてのブランチと現在のブランチを切り替え、選択位置をリセットする。
   toggleBranchScope: () => void;
   /** Whether any resumable session exists in the same repository */
+  // 同じリポジトリ内に再開可能なセッションがあるかどうか。
   hasAnyResumableSessions: boolean;
   /** Whether the all scope contains a resumable cross-worktree session */
+  // 全ワークツリーを表示する範囲に、別のワークツリーで再開できるセッションが含まれるかどうか。
   hasCrossWorktreeSessions: boolean;
   /** Sessions after filtering and sorting */
+  // 絞り込みと並べ替えを適用したセッションの一覧。
   filteredAndSortedSessions: SessionInfo[];
   /** Lazy-loaded preview for the selected session. */
+  // 選択したセッションのプレビュー。
+  // 必要になった時点で読み込む。
   preview: SessionPreviewState | null;
   /** Update or close the selected session preview. */
+  // 選択したセッションのプレビューを更新するか閉じる。
   setPreview: React.Dispatch<React.SetStateAction<SessionPreviewState | null>>;
 
   // UI state
+  // 画面の状態
   /** Whether sessions are currently loading */
+  // セッションを読み込んでいる最中かどうか。
   loading: boolean;
   /** Error message if loading failed */
+  // 読み込みに失敗したときのエラーメッセージ。
   error: string | null;
   /** Index of currently selected session */
+  // 現在選択しているセッションの位置。
   activeIndex: number;
   /** Current scroll offset for pagination */
+  // ページ表示に使う現在のスクロール位置。
   scrollOffset: number;
   /** Whether secondary session shortcuts are visible in the footer */
+  // フッターに補助的なセッション操作のショートカットを表示するかどうか。
   showShortcutHelp: boolean;
   /** Session awaiting explicit deletion confirmation. */
+  // 削除してよいという明示的な確認を待っているセッション。
   pendingDeleteSessionId: string | null;
   /** Whether the confirmed session is currently being deleted. */
+  // 確認済みのセッションを削除している最中かどうか。
   isDeletingSession: boolean;
   /** Raw deletion failure detail. */
+  // 削除に失敗した場合の元のエラー情報。
   deleteError: string | null;
 
   // Search state
+  // 検索の状態
   /** Current search query string */
+  // 現在の検索文字列。
   searchQuery: string;
   /** Whether user is in search input mode */
+  // ユーザーが検索語を入力するモードにいるかどうか。
   isSearchMode: boolean;
   /** Whether full content has been loaded for search */
+  // 検索用にセッションの全文を読み込み済みかどうか。
   hasLoadedFullContent: boolean;
 
   // Sort state
+  // 並べ替えの状態
   /** Current sort criteria */
+  // 現在の並べ替え基準。
   sortOrder: 'date' | 'messages' | 'name';
   /** Whether sort order is reversed */
+  // 並び順を反転しているかどうか。
   sortReverse: boolean;
 
   // Computed values
+  // 状態から計算する値
   /** Total number of filtered sessions */
+  // 絞り込み後のセッションの総数。
   totalSessions: number;
   /** Start index for current page */
+  // 現在のページの先頭位置。
   startIndex: number;
   /** End index for current page */
+  // 現在のページの末尾位置。
   endIndex: number;
   /** Sessions visible on current page */
+  // 現在のページに表示するセッション。
   visibleSessions: SessionInfo[];
   /** Number of sessions that fit in the current terminal height */
+  // 現在の端末の高さに収まるセッションの件数。
   sessionsPerPage: number;
 
   // State setters
+  // 状態を更新する関数
   /** Update loading state */
+  // 読み込み状態を更新する。
   setLoading: React.Dispatch<React.SetStateAction<boolean>>;
   /** Update error state */
+  // エラーの状態を更新する。
   setError: React.Dispatch<React.SetStateAction<string | null>>;
   /** Update active session index */
+  // 選択中のセッションの位置を更新する。
   setActiveIndex: React.Dispatch<React.SetStateAction<number>>;
   /** Update scroll offset */
+  // スクロール位置を更新する。
   setScrollOffset: React.Dispatch<React.SetStateAction<number>>;
   /** Show or hide secondary session shortcuts in the footer */
+  // フッターに補助的なセッション操作のショートカットを表示するか、隠すかを切り替える。
   setShowShortcutHelp: React.Dispatch<React.SetStateAction<boolean>>;
   setPendingDeleteSessionId: React.Dispatch<
     React.SetStateAction<string | null>
@@ -171,14 +231,18 @@ export interface SessionBrowserState {
   setIsDeletingSession: React.Dispatch<React.SetStateAction<boolean>>;
   setDeleteError: React.Dispatch<React.SetStateAction<string | null>>;
   /** Update search query */
+  // 検索語を更新する。
   setSearchQuery: React.Dispatch<React.SetStateAction<string>>;
   /** Update search mode state */
+  // 検索モードの状態を更新する。
   setIsSearchMode: React.Dispatch<React.SetStateAction<boolean>>;
   /** Update sort order */
+  // 並べ替え順を更新する。
   setSortOrder: React.Dispatch<
     React.SetStateAction<'date' | 'messages' | 'name'>
   >;
   /** Update sort reverse flag */
+  // 並び順を反転するかどうかを更新する。
   setSortReverse: React.Dispatch<React.SetStateAction<boolean>>;
   setHasLoadedFullContent: React.Dispatch<React.SetStateAction<boolean>>;
 }
@@ -228,6 +292,7 @@ import {
 /**
  * Match snippet display component for search results.
  */
+// 検索結果のうち一致箇所の前後を表示するコンポーネント。
 const MatchSnippetDisplay = ({
   session,
   textColor,
@@ -290,6 +355,7 @@ const MatchSnippetDisplay = ({
 /**
  * Individual session row component.
  */
+// セッション1件を一覧の1行に表示するコンポーネント。
 const SessionItem = ({
   session,
   state,
@@ -315,11 +381,13 @@ const SessionItem = ({
   let titleSuffix = '';
 
   // Add "(current)" label for the current session
+  // 現在のセッションには「(current)」を付ける。
   if (session.isCurrentSession) {
     titleSuffix = ` ${i18n.get('session.current')}`;
   }
 
   // Mark loop sessions (CC behavior: isLoopSession)
+  // CC の isLoopSession と同様に、ループ実行のセッションに目印を付ける。
   if (session.isLoopSession || session.firstUserMessage?.startsWith('/loop')) {
     titleSuffix += ` ${i18n.get('session.loop')}`;
   }
@@ -340,6 +408,8 @@ const SessionItem = ({
 
   // Show match snippets if searching and matches exist.
   // Keep the session title visible so body hits don't hide which session matched.
+  // 検索中で一致箇所がある場合は前後の抜粋を表示する。
+  // 本文に一致した場合も、どのセッションの結果か分かるようタイトルを残す。
   const hasMatchSnippet =
     state.searchQuery &&
     session.matchSnippets &&
@@ -455,6 +525,7 @@ const SessionItem = ({
 /**
  * Session list container component.
  */
+// セッション一覧をまとめるコンポーネント。
 const SessionList = ({
   state,
   formatRelativeTime,
@@ -516,6 +587,7 @@ const SessionList = ({
 /**
  * Hook to manage all SessionBrowser state.
  */
+// セッション一覧が使うすべての状態を管理するフック。
 export const useSessionBrowserState = (
   initialSessions: SessionInfo[] = [],
   initialLoading = true,
@@ -619,6 +691,7 @@ export const useSessionBrowserState = (
   ]);
 
   // Reset full content flag when search is cleared
+  // 検索語を消去したら、全文読み込み済みのフラグを戻す。
   useEffect(() => {
     if (!searchQuery) {
       setHasLoadedFullContent(false);
@@ -721,6 +794,7 @@ export const useSessionBrowserState = (
 /**
  * Hook to load sessions on mount.
  */
+// 画面を初めて表示したときにセッションを読み込むフック。
 const useLoadSessions = (
   config: Config,
   state: SessionBrowserState,
@@ -860,6 +934,7 @@ const useLoadSessions = (
 /**
  * Hook to handle selection movement.
  */
+// 選択位置の移動を扱うフック。
 export const useMoveSelection = (state: SessionBrowserState) => {
   const {
     totalSessions,
@@ -879,6 +954,7 @@ export const useMoveSelection = (state: SessionBrowserState) => {
       setActiveIndex(newIndex);
 
       // Adjust scroll offset if needed
+      // 必要に応じてスクロール位置を調整する。
       if (newIndex < scrollOffset) {
         setScrollOffset(newIndex);
       } else if (newIndex >= scrollOffset + sessionsPerPage) {
@@ -899,6 +975,7 @@ export const useMoveSelection = (state: SessionBrowserState) => {
 /**
  * Hook to handle sort order cycling.
  */
+// 並べ替えの基準を順に切り替えるフック。
 export const useCycleSortOrder = (state: SessionBrowserState) => {
   const { sortOrder, setSortOrder } = state;
 
@@ -925,6 +1002,9 @@ export const useCycleSortOrder = (state: SessionBrowserState) => {
  * We can't use useRegisterHints here because this hook runs OUTSIDE
  * BaseTabDialog's HintRegistryProvider.
  */
+// キー入力の振り分けを通じて、Dialog に操作とフォールバックのハンドラーを直接登録する。
+// このフックは BaseTabDialog の HintRegistryProvider より外側で動くため、useRegisterHints を呼ばず、表示中のヒントを返す。
+// 呼び出し元の SessionBrowserView から BaseTabDialog の extraHints に渡す。
 export const useSessionBrowserInput = (
   state: SessionBrowserState,
   moveSelection: (delta: number) => void,
@@ -1020,6 +1100,7 @@ export const useSessionBrowserInput = (
   useRegisterActionHandlers('Dialog', previewHandlers, !!state.preview);
 
   // ---- Search mode action handlers ----
+  // 検索モードの操作ハンドラー
   const searchHandlers = useMemo<Record<string, ActionHandler>>(
     () => ({
       'dialog:confirm': () => {
@@ -1064,6 +1145,7 @@ export const useSessionBrowserInput = (
   );
 
   // Search mode rawHandlers → fallback
+  // 検索モードの生のキー入力はフォールバックで扱う。
   const searchFallback = useCallback(
     (key: Key) => {
       if (key.name === 'backspace') {
@@ -1090,6 +1172,7 @@ export const useSessionBrowserInput = (
   );
 
   // Search mode hints
+  // 検索モードの操作ヒント
   const searchHints = useMemo(
     (): ShortcutHint[] => [
       {
@@ -1113,8 +1196,10 @@ export const useSessionBrowserInput = (
 
   // (searchHints will be returned below — not registered via useRegisterHints
   // because this hook runs outside BTD's HintRegistryProvider)
+  // このフックは BaseTabDialog の HintRegistryProvider の外にあるため、searchHints は useRegisterHints で登録せず、下の戻り値で返す。
 
   // ---- Navigation mode action handlers ----
+  // 一覧の移動モードの操作ハンドラー
   const navHandlers = useMemo<Record<string, ActionHandler>>(
     () => ({
       'dialog:escape': () => {
@@ -1166,6 +1251,7 @@ export const useSessionBrowserInput = (
   );
 
   // Navigation mode rawHandlers → fallback (letter shortcuts)
+  // 移動モードの文字キーのショートカットは、未処理のキーを受けるフォールバックで扱う。
   const navFallback = useCallback(
     (key: Key) => {
       if (state.pendingDeleteSessionId || state.isDeletingSession) {
@@ -1298,6 +1384,7 @@ export const useSessionBrowserInput = (
   );
 
   // Navigation mode hints
+  // 一覧の移動モードの操作ヒント
   const navHints = useMemo((): ShortcutHint[] => {
     const hints: ShortcutHint[] =
       state.sessions.length > 0
@@ -1403,6 +1490,7 @@ export const useSessionBrowserInput = (
 
   // (navHints returned below — not registered via useRegisterHints
   // because this hook runs outside BTD's HintRegistryProvider)
+  // このフックは BaseTabDialog の HintRegistryProvider の外にあるため、navHints は useRegisterHints で登録せず、下の戻り値で返す。
 
   const previewHints = useMemo((): ShortcutHint[] => {
     const hints: ShortcutHint[] = [];
@@ -1601,6 +1689,7 @@ export function SessionBrowser({
   onExit,
 }: SessionBrowserProps): React.JSX.Element {
   // Use all our custom hooks
+  // セッション一覧用の各フックを呼ぶ。
   const state = useSessionBrowserState(
     [],
     true,

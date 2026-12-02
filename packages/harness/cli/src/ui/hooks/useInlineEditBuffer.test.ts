@@ -49,7 +49,7 @@ describe('useEditBuffer', () => {
 
     expect(result.current.editState.editingKey).toBe('my-key');
     expect(result.current.editState.buffer).toBe('initial');
-    expect(result.current.editState.cursorPos).toBe(7); // End of string
+    expect(result.current.editState.cursorPos).toBe(7); // End of string（文字列の末尾です。）
   });
 
   it('should commit edit and reset state', async () => {
@@ -91,7 +91,7 @@ describe('useEditBuffer', () => {
     const { result } = await renderHook(() =>
       useInlineEditBuffer({ onCommit: mockOnCommit }),
     );
-    act(() => result.current.startEditing('key', 'ab')); // cursor at 2
+    act(() => result.current.startEditing('key', 'ab')); // cursor at 2（カーソル位置は2です。）
 
     act(() => result.current.editDispatch({ type: 'MOVE_LEFT' }));
     expect(result.current.editState.cursorPos).toBe(1);
@@ -100,6 +100,7 @@ describe('useEditBuffer', () => {
     expect(result.current.editState.cursorPos).toBe(0);
 
     // Shouldn't go below 0
+    // 位置は0未満になりません。
     act(() => result.current.editDispatch({ type: 'MOVE_LEFT' }));
     expect(result.current.editState.cursorPos).toBe(0);
 
@@ -111,7 +112,7 @@ describe('useEditBuffer', () => {
     const { result } = await renderHook(() =>
       useInlineEditBuffer({ onCommit: mockOnCommit }),
     );
-    act(() => result.current.startEditing('key', 'testing')); // cursor at 7
+    act(() => result.current.startEditing('key', 'testing')); // cursor at 7（カーソル位置は7です。）
 
     act(() => result.current.editDispatch({ type: 'HOME' }));
     expect(result.current.editState.cursorPos).toBe(0);
@@ -124,13 +125,15 @@ describe('useEditBuffer', () => {
     const { result } = await renderHook(() =>
       useInlineEditBuffer({ onCommit: mockOnCommit }),
     );
-    act(() => result.current.startEditing('key', 'abc')); // cursor at 3
+    act(() => result.current.startEditing('key', 'abc')); // cursor at 3（カーソル位置は3です。）
 
     act(() => result.current.editDispatch({ type: 'DELETE_LEFT' }));
     expect(result.current.editState.buffer).toBe('ab');
     expect(result.current.editState.cursorPos).toBe(2);
 
     // Move to start, shouldn't delete
+    // 先頭に移動します。
+    // この位置では削除されません。
     act(() => result.current.editDispatch({ type: 'HOME' }));
     act(() => result.current.editDispatch({ type: 'DELETE_LEFT' }));
     expect(result.current.editState.buffer).toBe('ab');
@@ -141,7 +144,7 @@ describe('useEditBuffer', () => {
       useInlineEditBuffer({ onCommit: mockOnCommit }),
     );
     act(() => result.current.startEditing('key', 'abc'));
-    act(() => result.current.editDispatch({ type: 'HOME' })); // cursor at 0
+    act(() => result.current.editDispatch({ type: 'HOME' })); // cursor at 0（カーソル位置は0です。）
 
     act(() => result.current.editDispatch({ type: 'DELETE_RIGHT' }));
     expect(result.current.editState.buffer).toBe('bc');
@@ -150,6 +153,7 @@ describe('useEditBuffer', () => {
 
   // Shared kill/word-delete contract — same table as text-buffer.test.ts, so
   // the Settings value editor and the shared buffer cannot drift.
+  // 設定の値エディターと共通バッファーで削除の挙動が揃うよう、範囲削除と単語削除を text-buffer.test.ts と同じケース表で検証します。
   describe('kill / word-delete shortcuts (shared fixture)', () => {
     const setup = async (text: string, cursor: number) => {
       const { result } = await renderHook(() =>
@@ -195,6 +199,7 @@ describe('useEditBuffer', () => {
     act(() => result.current.editDispatch({ type: 'KILL_LEFT' }));
     expect(result.current.editState.buffer).toBe('');
     // Commit of an empty value behaves as today's repeated-backspace path.
+    // 空の値を確定すると、現行の Backspace 連打による消去と同じ挙動になります。
     act(() => result.current.commitEdit());
     expect(mockOnCommit).toHaveBeenCalledWith('key', '');
   });
@@ -204,7 +209,7 @@ describe('useEditBuffer', () => {
       useInlineEditBuffer({ onCommit: mockOnCommit }),
     );
     act(() => result.current.startEditing('key', 'ab'));
-    act(() => result.current.editDispatch({ type: 'MOVE_LEFT' })); // cursor at 1
+    act(() => result.current.editDispatch({ type: 'MOVE_LEFT' })); // cursor at 1（カーソル位置は1です。）
 
     act(() =>
       result.current.editDispatch({
@@ -224,6 +229,7 @@ describe('useEditBuffer', () => {
     act(() => result.current.startEditing('key', '12'));
 
     // Valid number char
+    // 数値入力で有効な文字です。
     act(() =>
       result.current.editDispatch({
         type: 'INSERT_CHAR',
@@ -234,6 +240,7 @@ describe('useEditBuffer', () => {
     expect(result.current.editState.buffer).toBe('12.');
 
     // Invalid number char
+    // 数値入力で無効な文字です。
     act(() =>
       result.current.editDispatch({
         type: 'INSERT_CHAR',
@@ -241,7 +248,7 @@ describe('useEditBuffer', () => {
         isNumberType: true,
       }),
     );
-    expect(result.current.editState.buffer).toBe('12.'); // Unchanged
+    expect(result.current.editState.buffer).toBe('12.'); // Unchanged（値に変化はありません。）
   });
 
   it('should accept single CJK character input', async () => {
@@ -268,6 +275,7 @@ describe('useEditBuffer', () => {
     act(() => result.current.startEditing('key', ''));
 
     // IME commits multiple characters at once (e.g. "你好")
+    // IME が「你好」のように複数の文字を一度に確定する。
     act(() =>
       result.current.editDispatch({
         type: 'INSERT_CHAR',
@@ -284,7 +292,7 @@ describe('useEditBuffer', () => {
       useInlineEditBuffer({ onCommit: mockOnCommit }),
     );
     act(() => result.current.startEditing('key', 'ab'));
-    act(() => result.current.editDispatch({ type: 'MOVE_LEFT' })); // cursor at 1
+    act(() => result.current.editDispatch({ type: 'MOVE_LEFT' })); // cursor at 1（カーソル位置は1です。）
 
     act(() =>
       result.current.editDispatch({
@@ -294,6 +302,6 @@ describe('useEditBuffer', () => {
       }),
     );
     expect(result.current.editState.buffer).toBe('a世界b');
-    expect(result.current.editState.cursorPos).toBe(3); // 1 + 2 inserted codepoints
+    expect(result.current.editState.cursorPos).toBe(3); // 1 + 2 inserted codepoints（追加したコードポイントは1個と2個です。）
   });
 });

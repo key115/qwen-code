@@ -35,7 +35,9 @@ import java.util.Objects;
 import static com.alibaba.qwen.code.managedagent.contracts.persistence.ToolPublicationContract.require;
 import static com.alibaba.qwen.code.managedagent.contracts.persistence.ToolPublicationContract.text;
 
-/** Reserves publication capacity and fences producer grants against the Session owner. */
+/** Reserves publication capacity and fences producer grants against the Session owner.
+ * 公開容量を予約し、生成側の許可をセッションの所有者に基づいてフェンスする。
+ */
 public final class ToolPublicationStore {
     public record Capacity(long executionBytes, long sessionBytes, long tenantBytes,
             long activeCaptures) {
@@ -78,6 +80,8 @@ public final class ToolPublicationStore {
         this.jdbc = Objects.requireNonNull(jdbc);
         this.transactions = new TransactionTemplate(manager);
         // Discovery precedes the head lock; evidence must see the commits observed by that lock.
+        // 対象の特定はヘッドのロックより先に行う。証拠の読み取りには、そのロックが観測したコミットが
+        // 見える必要がある。
         this.transactions.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
         this.sessions = Objects.requireNonNull(sessions);
         this.executions = Objects.requireNonNull(executions);
@@ -106,7 +110,9 @@ public final class ToolPublicationStore {
         return transactions.execute(status -> applyLocked(request, writerToken, hash));
     }
 
-    /** Rechecks the saved grant and original execution before installing it on a worker. */
+    /** Rechecks the saved grant and original execution before installing it on a worker.
+     * ワーカーに許可を設定する前に、保存済みの許可と元の実行を再検査する。
+     */
     public JsonNode verifyDispatch(ToolExecutionRecord execution,
             String publicationId, String publicationToken) {
         return verifyDispatchGrant(execution, publicationId, publicationToken).binding();
@@ -118,6 +124,11 @@ public final class ToolPublicationStore {
      * grant, so the Broker needs that horizon to bound the channel it opens
      * there. It comes from the read this method already locks and validates,
      * so a second unlocked read could only be weaker.
+     *
+     * 同じディスパッチの再検査を行い、許可自体の期限も返す。キャプチャストアをローカルに保管する
+     * ワーカーはコントロールプレーンの許可を見ることがないため、Broker はそこで開くチャネルの期間を
+     * 制限するのにこの期限を必要とする。この値はすでにロックして検証する読み取りから得られ、
+     * 別途ロックなしで読み直しても保証は弱まるだけである。
      */
     public ProducerBinding verifyDispatchGrant(ToolExecutionRecord execution,
             String publicationId, String publicationToken) {
@@ -167,6 +178,8 @@ public final class ToolPublicationStore {
             require(bindingDigest != null && tokenHash != null, "Accepted verification identity is missing");
             // Completing an accepted claim. CLAIM still allows a settled CSI execution
             // after retirement; PRODUCE would fail that claim permanently.
+            // 受付済みの操作権を完了する。退役後に確定済みとなった CSI 実行も CLAIM なら引き続き許容される
+            // が、PRODUCE を使うとその操作権は恒久的に失敗する。
             return producerBindingWithHashLocked(scope, publicationId, tokenHash, bindingDigest,
                     Access.CLAIM, true);
         } catch (IllegalArgumentException error) {
@@ -195,6 +208,8 @@ public final class ToolPublicationStore {
         } catch (RuntimeException error) {
             // Accepted tasks must leave the queue when their original
             // authority is gone; credential/SQL failures may recover elsewhere.
+            // 受付済みタスクは、元の権限を失えばキューから外さなければならない。資格情報や SQL の障害は別
+            // の場所で回復できる可能性がある。
             boolean missingRuntime = error instanceof IllegalStateException && error.getCause() == null
                     && ("Runtime binding slot is unavailable".equals(error.getMessage())
                     || "Original Runtime binding is unavailable".equals(error.getMessage()));
@@ -254,6 +269,9 @@ public final class ToolPublicationStore {
         // The grant expiry is min(writer lease, activation horizon), so a
         // real activation lapse expires the grant on the same clock and
         // this check runs before the activation deferral below.
+        // 許可の失効時刻は書き込みリースとアクティベーション期限の早い方である。
+        // そのため実際にアクティベーションが失効すれば同じ時計で許可も失効し、この検査が下の
+        // アクティベーションに関する保留より先に行われる。
         if (access != Access.SETTLE && ((Number) current.get("expires_at")).longValue() <= nowEpoch) {
             if (deferActivationLapse) {
                 throw new ActivationLapsedException();
@@ -280,6 +298,8 @@ public final class ToolPublicationStore {
         if (activationUntil <= nowEpoch) {
             // Renewal keeps the activation id and epoch, so a lapsed horizon can
             // recover. An expired writer lease is not renewable and stays above.
+            // 更新ではアクティベーション ID と epoch を保持するため、期限が過ぎても回復できる。
+            // 失効済みの書き込みリースは更新できず、上の判定で処理する。
             if (deferActivationLapse) {
                 throw new ActivationLapsedException();
             }
@@ -314,6 +334,13 @@ public final class ToolPublicationStore {
         // briefly pass the tenant byte and active-capture limits together;
         // that bounded, self-correcting overshoot is accepted (design
         // 2026-11-04-managed-publication-tenant-guards).
+        // 開始しなかった処理の容量解放を含め、すべての変更は回収処理と同じく Session ルート、ヘッド、
+        // 公開行の順でロックする。通常の公開はテナント全体の公開ガードを取らない。同じ Session
+        // の予約はそのルートで直列化するため、Session のバイト数上限は厳密に守られる。この経路はコミット
+        // 済みのデータを読み取るため、各予約の集計には、その時点までにコミットされた予約がすべて含ま
+        // れる。異なる Session の予約は並行でき、テナント全体のバイト数と実行中キャプチャー数は一時的に
+        // 上限を超えることがある。超過が限定的で自然に解消されることを設計上許容する（設計
+        // 2026-11-04-managed-publication-tenant-guards）。
         JsonNode owner = request.get("owner");
         var writer = sessions.lockPublicationWriter(tenant, workspace, session,
                 text(owner, "writerId"), owner.get("writerGeneration").longValue(), writerToken, target.placement(), false);
@@ -531,6 +558,8 @@ public final class ToolPublicationStore {
         RuntimeBindingRecord runtime = publicationRuntime(binding);
         // The lane's first lock: placement, or the Session root for an ordinary original
         // (design 2026-11-04-managed-publication-placement). Later locks follow it.
+        // この経路の最初のロックは配置ロック、または通常の元実行ならセッションルートである（設計
+        // 2026-11-04-managed-publication-placement）。以降のロックはその後に取る。
         return new PublicationTarget(row, binding, runtime, ToolPublicationPlacement.lockEntry(jdbc, bindings,
                 runtime, text(key, "tenantId"), text(key, "sessionId"), requirePlacement));
     }
@@ -574,7 +603,9 @@ public final class ToolPublicationStore {
         return binding;
     }
 
-    /** Locks placement and verifies the finished binding; always returns false (CSI removed). */
+    /** Locks placement and verifies the finished binding; always returns false (CSI removed).
+     * 配置ロックを取り、完了済みのバインディングを検証する。CSI の削除後は常に false を返す。
+     */
     boolean lockOriginalSettledResult(JsonNode key, String publicationId, JsonNode finished) {
         PublicationTarget target = lockPublicationPlacement(key, publicationId, null, false);
         require(target.binding().equals(finished.path("binding")), "Original finished binding conflicts");
@@ -583,6 +614,8 @@ public final class ToolPublicationStore {
 
     // The admission lanes' entry: placement or the Session root, then root
     // and head, as collection does (design 2026-11-04-managed-publication-placement).
+    // 受付経路の入口。最初に配置ロックまたはセッションルートを取り、続いて回収処理と同様にルート、
+    // ヘッドの順にロックする（設計 2026-11-04-managed-publication-placement）。
     void lockAdmissionLane(JsonNode key, String publicationId, JsonNode original,
             String writerId, long writerGeneration, String writerToken) {
         boolean placement = lockPublicationPlacement(key, publicationId, false);

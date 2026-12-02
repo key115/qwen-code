@@ -55,6 +55,7 @@ import {
 } from '../utils/messageNoticeProjection.js';
 
 /** Inputs used by the terminal's response-state render cache. */
+// 端末の応答状態の描画キャッシュで使う入力。
 export interface CliSessionResponseState {
   readonly pendingAssistantText: string;
   readonly pendingApprovalCount: number;
@@ -62,6 +63,8 @@ export interface CliSessionResponseState {
 }
 
 /** Current terminal display; formal history remains owned by historyManager. */
+// 端末での現在の表示。
+// 正式な履歴は引き続き historyManager が管理する。
 export interface CliSessionDisplaySnapshot extends CliSessionResponseState {
   readonly thought: ThoughtSummary | null;
   readonly pendingHistoryItems: HistoryItemWithoutId[];
@@ -81,6 +84,8 @@ type ApprovalToolsUpdate =
   | ((previous: IndividualToolCallDisplay[]) => IndividualToolCallDisplay[]);
 
 /** CLI display input, not the SessionPort or remote wire protocol. */
+// CLI の表示用入力。
+// SessionPort やリモート通信のプロトコルとは区別する。
 export type CliSessionDisplayChange =
   | {
       type: 'assistant_stream_delta';
@@ -128,6 +133,7 @@ export interface CliSessionBridge {
     allowDurableDisplayFallback?: boolean;
   }) => boolean;
   // The caller caches this calculation using the input fields from its render.
+  // 呼び出し元が、その描画時の入力フィールドを使って計算結果をキャッシュする。
   getStreamingState: (response: CliSessionResponseState) => StreamingState;
   getIsResponding: () => boolean;
   dispose: () => void;
@@ -139,6 +145,8 @@ interface DisplayState
 }
 
 /** Owns one session's display state without React, transport or execution. */
+// 一つのセッションの表示状態を管理する。
+// React、通信、実行処理には依存しない。
 export function createCliSessionBridge({
   initialState,
   addHistoryItem,
@@ -172,6 +180,7 @@ export function createCliSessionBridge({
     thought: null,
   };
   // Like the original ref, submission alone does not invalidate display caches.
+  // 従来の参照と同様、送信だけでは表示キャッシュを無効化しない。
   let isSubmitting = false;
   let snapshot: CliSessionDisplaySnapshot;
   let previousState: DisplayState | undefined;
@@ -240,6 +249,8 @@ export function createCliSessionBridge({
 
   // Coalesce display work before parsing thinking or building React snapshots.
   // Session facts and Core/SDK events remain lossless and unthrottled.
+  // 思考の解析や React 用スナップショットの構築に先立ち、表示用の作業をまとめる。
+  // セッションの事実や Core/SDK のイベントは取りこぼさず、頻度にも制限を設けない。
   const streamBatcher = createStreamDeltaBatcher({
     windowMs: FRAME_INTERVAL_MS / 2,
     now: () => Date.now(),
@@ -326,6 +337,7 @@ export function createCliSessionBridge({
           break;
         case 'worker_idle':
           // Status was applied by the caller; this entry only clears display.
+          // 状態は呼び出し側が適用済みなので、この項目は表示だけを消す。
           clearActiveDisplay();
           update({ pendingDisplayHistory: null });
           break;
@@ -382,6 +394,7 @@ export function createCliSessionBridge({
           update({ thought: parseThought(change.state.pendingThinkingText) });
         } else if (change.reason === 'observe') {
           // Observation reads current facts; restore retains the old thought display.
+          // 観測時は現在の事実を読み、復元時はそれまでの思考の表示を維持する。
           update({ thought: null });
         }
         isSubmitting = change.state.isSending;
@@ -556,6 +569,7 @@ export function createCliSessionBridge({
       });
       thinkingText.reset();
       // The original restore effect does not clear the current thought or submission ref.
+      // 元の復元エフェクトは、現在の思考や送信の参照を消去しない。
       publish();
     },
     prepareHistory: (options) => {
@@ -576,6 +590,8 @@ export function createCliSessionBridge({
       isSubmitting,
     // Cleanup must also tolerate React's setup/cleanup/setup subscription cycle.
     // No connection or execution resource is owned by this display bridge.
+    // 後片付けは React の購読の設定、解除、再設定という順序にも対応する。
+    // この表示用ブリッジは接続や実行用の資源を所有しない。
     dispose: () => {
       streamBatcher.discard();
       stopSessionObservation?.();

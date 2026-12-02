@@ -16,6 +16,7 @@ import { getSessionDisplayState } from './sessionDisplayState.js';
 type HistoryWriter = (item: HistoryItemWithoutId) => void;
 export interface SessionUiBinding {
   /** Local execution owns paste preparation and permission-mode events. */
+  // 貼り付けの準備と権限モードのイベントはローカル実行側が担当する。
   readonly kind?: 'local' | 'external';
   readonly session: SessionHandle;
   readonly uiSession: CliSessionBridge;
@@ -23,6 +24,8 @@ export interface SessionUiBinding {
   dispose(): Promise<void>;
 }
 /** Bind the product's session to the existing UI. Local creation stays unchanged. */
+// 製品のセッションを既存の UI に結び付ける。
+// ローカルでの作成手順は従来どおり。
 export function prepareSessionUi(
   session?: SessionHandle,
 ): SessionUiBinding | undefined {

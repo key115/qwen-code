@@ -13,6 +13,7 @@ interface UpdateArgs {
 }
 
 /** Longest rejected --target-version value echoed to stderr. */
+// 拒否した --target-version の値を標準エラーに表示する際の長さの上限。
 const UPDATE_ERROR_ECHO_LIMIT = 500;
 
 /**
@@ -20,6 +21,8 @@ const UPDATE_ERROR_ECHO_LIMIT = 500;
  * failure carries a manual-recovery command, so the argv-sized bound above
  * would cut off the only actionable part of the message.
  */
+// 更新処理の失敗を標準エラーに表示する際の長さの上限。
+// ロールバック失敗のメッセージには手動復旧用のコマンドが含まれるため、引数用の上限では実際の復旧方法が切れてしまう。
 const UPDATE_FAILURE_ECHO_LIMIT = 4096;
 
 export const updateCommand: CommandModule<object, UpdateArgs> = {
@@ -62,6 +65,9 @@ export const updateCommand: CommandModule<object, UpdateArgs> = {
     // Collapse whitespace, strip terminal escapes, control and Unicode
     // format characters, then bound the length. Truncation runs after
     // stripping, so a cut cannot leave an escape sequence's tail behind.
+    // 拒否したフラグは生の引数で、ロールバックのメッセージにミラーやファイルシステム由来の文字列が入ることもある。
+    // 表示前に連続する空白をまとめ、エスケープシーケンス、制御文字、Unicode の書式制御文字を除いてから長さを制限する。
+    // この順序なら切り詰めた位置にエスケープシーケンスの断片が残らない。
     const sanitizeUpdateEcho = (text: string, limit: number): string => {
       const clean = stripAnsiAndControl(text.replace(/\s+/g, ' '))
         .replace(/\p{Cf}/gu, '')

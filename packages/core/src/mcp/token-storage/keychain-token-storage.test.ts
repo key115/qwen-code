@@ -9,6 +9,9 @@ import type { KeychainTokenStorage } from './keychain-token-storage.js';
 import type { OAuthCredentials } from './types.js';
 
 // Hoist the mock to be available in the vi.mock factory
+//
+// 日本語
+// vi.mock のファクトリーで参照できるよう、モックを先に初期化します。
 const mockKeytar = vi.hoisted(() => ({
   getPassword: vi.fn(),
   setPassword: vi.fn(),
@@ -24,6 +27,9 @@ const probe = [
 ] as const;
 
 // Stubs the availability probe: write, read back `readBack`, delete.
+//
+// 日本語
+// 使用可否の確認をスタブに差し替えます。書き込み、`readBack` の読み戻し、削除を行います。
 function mockProbe(readBack = 'test') {
   mockKeytar.setPassword.mockResolvedValue(undefined);
   mockKeytar.getPassword.mockResolvedValue(readBack);
@@ -34,6 +40,9 @@ const accounts = (...names: string[]) =>
   names.map((account) => ({ account, password: '' }));
 
 // Mock the dynamic import of 'keytar'
+//
+// 日本語
+// 'keytar' の動的インポートをモックに差し替えます。
 vi.mock('keytar', () => ({
   default: mockKeytar,
 }));
@@ -50,6 +59,9 @@ describe('KeychainTokenStorage', () => {
   beforeEach(async () => {
     vi.resetAllMocks();
     // Reset the internal state of the keychain-token-storage module
+    //
+    // 日本語
+    // keychain-token-storage モジュールの内部状態をリセットします。
     vi.resetModules();
     const { KeychainTokenStorage } = await import(
       './keychain-token-storage.js'
@@ -111,6 +123,9 @@ describe('KeychainTokenStorage', () => {
   describe('with keychain unavailable', () => {
     beforeEach(async () => {
       // Force keychain to be unavailable
+      //
+      // 日本語
+      // キーチェーンを意図的に利用できない状態にします。
       mockKeytar.setPassword.mockRejectedValue(new Error('keychain error'));
       await storage.checkKeychainAvailability();
     });
@@ -137,6 +152,9 @@ describe('KeychainTokenStorage', () => {
       mockProbe();
       await storage.checkKeychainAvailability();
       // Reset mocks after availability check
+      //
+      // 日本語
+      // 使用可否の確認後にモックをリセットします。
       vi.resetAllMocks();
     });
 

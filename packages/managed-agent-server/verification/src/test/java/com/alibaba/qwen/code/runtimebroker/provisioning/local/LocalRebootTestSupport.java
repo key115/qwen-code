@@ -5,7 +5,9 @@ import com.alibaba.qwen.code.runtimebroker.adapter.HttpRuntimeTransport;
 import java.nio.file.Path;
 import java.util.List;
 
-/** Test-jar-only synthetic boot transition; never shipped in the production artifact. */
+/** Test-jar-only synthetic boot transition; never shipped in the production artifact.
+ * テスト用 JAR だけに含まれる合成の起動遷移。本番成果物には含めない。
+ */
 public final class LocalRebootTestSupport {
     private LocalRebootTestSupport() { }
 

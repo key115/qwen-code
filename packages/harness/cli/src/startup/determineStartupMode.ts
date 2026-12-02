@@ -9,6 +9,8 @@
  * Startup mode determination - pure function.
  * Consolidates the scattered mode detection from the TUI entry module into one place.
  */
+// 起動モードを判定する純粋関数。
+// TUI のエントリーモジュール内に散らばっていたモード判定を一か所にまとめる。
 
 import { isHeadlessMode } from '@qwen-code/core';
 import type { CliArgs } from '../config/config.js';
@@ -65,19 +67,30 @@ export function usesSharedRuntime(
  * 4. headless - explicit non-interactive flags without SDK entrypoint
  * 5. interactive - default REPL/TUI
  */
+// 解析済みの引数と SDK のエントリーポイントの環境変数から起動モードを決める。
+// 優先順位。
+// 1. daemon は製品が提供するデーモンフラグで選ぶ（商用 SDK のエントリーでは --sdk）。
+// 2. acp は --acp で選ぶ。
+// 3. sdk は Agent SDK 用のエントリーポイント環境変数、--print、stream-json の入出力がそろっている場合。
+// 4. headless は SDK 用エントリーポイントを使わず、非対話フラグを明示した場合。
+// 5. interactive は既定の REPL/TUI。
 export function determineStartupMode(argv: CliArgs): StartupMode {
   // 1. Product daemon (the commercial SDK entry supplies --sdk).
+  // 1. 製品のデーモン（商用 SDK のエントリーでは --sdk を指定する）。
   if (argv.sdk) {
     return { kind: 'daemon' };
   }
 
   // 2. ACP mode
+  // 2. ACP モード。
   if (argv.acp) {
     return { kind: 'acp' };
   }
 
   // 3. Headless. Keep route selection aligned with Config's interactive
   // setting, including CI and stdin/stdout TTY detection.
+  // 3. ヘッドレス。CI や標準入出力の TTY 判定も含め、
+  // 経路の選択を Config の対話設定と一致させる。
   if (
     isHeadlessMode({
       prompt: argv.prompt,
@@ -89,5 +102,6 @@ export function determineStartupMode(argv: CliArgs): StartupMode {
   }
 
   // 5. Interactive (default)
+  // 5. 対話モード（既定）。
   return { kind: 'interactive' };
 }

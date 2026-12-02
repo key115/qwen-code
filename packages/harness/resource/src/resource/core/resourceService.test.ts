@@ -390,6 +390,7 @@ describe('ResourceService', () => {
     expect(next.project).not.toBe(first.project);
     expect(findProjectSkill(next, 'new-skill')).toBeDefined();
     // Late errors from the old watcher must not evict its replacement.
+    // 置き換え前の監視から遅れてエラーが届いても、新しい監視を解除しない。
     onError?.(new Error('late error'));
     const later = service.getProjectResource(options);
     expect(later.project).toBe(next.project);
@@ -427,6 +428,7 @@ describe('ResourceService', () => {
       await second.release();
       expect(dispose).toHaveBeenCalledOnce();
       // A late failure signal must not revive an already disposed entry.
+      // 遅れて届いた失敗通知で、破棄済みのエントリーを復活させない。
       state.skillErrors[0]?.(new Error('late failure'));
       await next.release();
       await service.dispose();
@@ -464,6 +466,8 @@ describe('ResourceService', () => {
     expect(reversed.project).not.toBe(first.project);
     // Candidates stay in load order; the later additional root wins in the
     // host's last-wins precedence.
+    // 候補は読み込み順を保つ。ホストは後勝ちなので、
+    // 後の追加ルートの定義を採用する。
     expect(
       first.project.skills
         .getAllDiscoveredSkills()

@@ -50,12 +50,21 @@ vi.mock('../../config/storage.js', async (importOriginal) => {
 
 // Mock node:fs/promises to allow per-test override of fs.rm.
 // All other functions pass through to the real implementation.
+//
+// 日本語
+// テストごとに fs.rm を置き換えられるよう、node:fs/promises をモックにします。
+// 他の関数は全て実際の実装を呼びます。
 let rmMockOverride:
   | ((...args: Parameters<typeof fs.rm>) => Promise<unknown>)
   | null = null;
 // Optional readFile hook for simulating mid-reclaim I/O failures.
 // While a hook is installed and returns a value, that value is used;
 // otherwise the real readFile runs.
+//
+// 日本語
+// 引き取り処理中の入出力失敗を再現する、省略可能な readFile フックです。
+// フックが設定され、値を返した場合はその値を使います。
+// それ以外は実際の readFile を実行します。
 vi.mock('node:fs/promises', async (importOriginal) => {
   const original = await importOriginal<typeof import('node:fs/promises')>();
   type ReadFileHook = (
@@ -92,6 +101,9 @@ const { __setReadFileHook } = (await import('node:fs/promises')) as unknown as {
 };
 
 // ─── Fixtures ─────────────────────────────────────────────────
+//
+// 日本語
+// フィクスチャー
 
 function makeMember(
   overrides: Partial<TeamMember> & { name: string },
@@ -119,6 +131,9 @@ function makeTeamFile(overrides?: Partial<TeamFile>): TeamFile {
 }
 
 // ─── Tests ────────────────────────────────────────────────────
+//
+// 日本語
+// テスト
 
 describe('sanitizeName', () => {
   it('lowercases and replaces special characters', () => {
@@ -217,6 +232,9 @@ describe('assignTeammateColor', () => {
       makeMember({ name: `m${i}`, color }),
     );
     // 10 members using all 10 colors → wraps to index 0
+    //
+    // 日本語
+    // 10 人のメンバーが 10 色を全て使うと、次はインデックス 0 に戻ります。
     expect(assignTeammateColor(members)).toBe(TEAMMATE_COLORS[0]);
   });
 });
@@ -285,6 +303,10 @@ describe('findMemberByName', () => {
   it('finds member when lookup uses unsanitized human name', () => {
     // Stored names are sanitized (e.g. spawning "QA Tester" stores
     // "qa-tester"). Lookups should match the sanitized form too.
+    //
+    // 日本語
+    // 保存する名前は正規化します。たとえば「QA Tester」で起動すると、
+    // qa-tester を保存します。検索も正規化後の表記に一致させます。
     const members = [makeMember({ name: 'qa-tester' })];
     expect(findMemberByName(members, 'QA Tester')?.agentId).toBe(
       'qa-tester@test-team',
@@ -302,6 +324,9 @@ describe('classifyShutdownResponse', () => {
       'shutdown_approved',
     );
     // Verbose lead-in form an exact-string match would miss.
+    //
+    // 日本語
+    // 前置きが付くため、文字列の完全一致では見落とす形式です。
     expect(classifyShutdownResponse('shutdown_approved, work finished')).toBe(
       'shutdown_approved',
     );
@@ -319,6 +344,10 @@ describe('classifyShutdownResponse', () => {
   it('does not classify a mid-prose mention of the token', () => {
     // The false-abort bug: a token mentioned mid-report is not a
     // response.
+    //
+    // 日本語
+    // 誤って中断する不具合を検証します。報告の途中にトークンが現れても、
+    // それだけで応答とはみなしません。
     expect(
       classifyShutdownResponse(
         'I reviewed the shutdown_approved handler and it looks correct.',
@@ -336,6 +365,9 @@ describe('classifyShutdownResponse', () => {
 });
 
 // ─── File I/O tests ─────────────────────────────────────────
+//
+// 日本語
+// ファイル入出力のテスト
 
 describe('file I/O', () => {
   let tmpDir: string;
@@ -439,6 +471,10 @@ describe('file I/O', () => {
       expect((err as AggregateError).errors).toHaveLength(2);
       // Member errno/path detail must survive in the wrapper message —
       // serializers reading only `.message`/`.stack` never see `.errors`.
+      //
+      // 日本語
+      // 各エラーの errno とパスの情報は、外側のエラーメッセージにも含める必要があります。
+      // .message や .stack だけを読むシリアライザーには .errors が見えません。
       expect((err as AggregateError).message).toContain('permission denied');
     });
 
@@ -471,7 +507,7 @@ describe('file I/O', () => {
       vi.restoreAllMocks();
     });
 
-    /** PID of a process that has already exited. */
+    /** PID of a process that has already exited. （すでに終了したプロセスの PID です。） */
     function deadPid(): number {
       const child = spawnSync(process.execPath, ['-e', '']);
       return child.pid!;
@@ -488,6 +524,11 @@ describe('file I/O', () => {
       // The caller can only be creating a new team because it no
       // longer holds a manager for the old one — its own leftover
       // is stale by definition.
+      //
+      // 日本語
+      // 呼び出し元が新しいチームを作ろうとしている時点で、
+      // 古いチームのマネージャーはすでに保持していません。
+      // そのプロセス自身が残した古いチームは、引き取り対象になります。
       await writeTeamFile('own', makeTeamFile({ leadPid: process.pid }));
 
       await expect(tryReclaimStaleTeam('own')).resolves.toBe(true);
@@ -496,6 +537,9 @@ describe('file I/O', () => {
 
     it('does not reclaim a team whose lead process is alive', async () => {
       // The test runner's parent process is alive for the duration.
+      //
+      // 日本語
+      // テストランナーの親プロセスは、テスト中ずっと稼働しています。
       await writeTeamFile('live', makeTeamFile({ leadPid: process.ppid }));
 
       await expect(tryReclaimStaleTeam('live')).resolves.toBe(false);
@@ -522,6 +566,12 @@ describe('file I/O', () => {
       // other-user errno, alongside EPERM) means the process exists —
       // the duplicate local copy this replaced treated it as dead and
       // would have reclaimed a live team.
+      //
+      // 日本語
+      // teamHelpers が共通の isPidAlive を使うことを検証します。EACCES は Windows で別ユーザーの
+      // プロセスに対して返ることがあり、EPERM と同じく、プロセスの存在を示します。
+      // 置き換え前の独自の実装はそれを終了済みと見なしたため、
+      // 稼働中のチームを引き取っていたはずです。
       vi.spyOn(process, 'kill').mockImplementation(() => {
         throw Object.assign(new Error('access denied'), {
           code: 'EACCES',
@@ -539,6 +589,13 @@ describe('file I/O', () => {
       // guard must reject it instead of throwing on
       // `existing.leadPid`. Like any unreadable/corrupt file, it
       // can't prove its owner is gone — leave it for manual recovery.
+      //
+      // 日本語
+      // 設定ファイルの内容が、有効な JSON リテラル null だけの場合、
+      // JSON.parse の catch に入らず解析できます。
+      // そのため、形式の検証で拒否し、
+      // existing.leadPid を読んで例外にしないようにします。
+      // 読み取り不能または壊れたファイルと同様、所有プロセスの終了を証明できないため、手動復旧用に残します。
       await writeTeamFile('nullcfg', makeTeamFile({ leadPid: deadPid() }));
       const tasksDir = getTasksDir('nullcfg');
       await fs.mkdir(tasksDir, { recursive: true });
@@ -555,6 +612,10 @@ describe('file I/O', () => {
     it('aborts when the config is unparseable at inspection', async () => {
       // Corrupt/torn config: ownership liveness cannot be proven, so
       // the dirs must be left for manual recovery instead of deleted.
+      //
+      // 日本語
+      // 設定ファイルが壊れているか書きかけなら、所有プロセスの稼働状況を判断できません。
+      // ディレクトリは削除せず、手動復旧用に残します。
       await writeTeamFile('corrupt', makeTeamFile({ leadPid: deadPid() }));
       const tasksDir = getTasksDir('corrupt');
       await fs.mkdir(tasksDir, { recursive: true });
@@ -573,6 +634,12 @@ describe('file I/O', () => {
       // the byte-equality re-read, a by-name delete could hit a
       // generation this reclaim never inspected — abort and leave the
       // dirs intact.
+      //
+      // 日本語
+      // 古い設定かを調べた後、バイト単位で照合するための再読み込みまでの間に設定が消えた場合は、
+      // 名前だけでは、引き取り処理が確認したのと同じチームを指すか判断できません。
+      // 確認していないチームの削除を防ぐため、
+      // 引き取りを中止してディレクトリを残します。
       await writeTeamFile('flaky', makeTeamFile({ leadPid: deadPid() }));
       const tasksDir = getTasksDir('flaky');
       await fs.mkdir(tasksDir, { recursive: true });
@@ -583,6 +650,9 @@ describe('file I/O', () => {
         readCount += 1;
         if (readCount === 2) {
           // The re-read before the delete fails with ENOENT.
+          //
+          // 日本語
+          // 削除直前の再読み取りが ENOENT で失敗します。
           return Promise.reject(
             Object.assign(new Error('ENOENT: no such file or directory'), {
               code: 'ENOENT',

@@ -27,6 +27,10 @@ import java.util.UUID;
  * ready-child-Workspace binding check, plus the shared creation-receipt
  * command read. The SQL, lock order and verdicts are the ones the admissions
  * ran inline.
+ *
+ * AgentSessionAdmissions から切り出した子 Session の受け入れ処理。内部・公開の子作成の受領記録、
+ * 子の行の挿入、準備済み子 Workspace のバインディング検査、共有の作成受領コマンドの読取を含む。
+ * SQL、ロック順、判定は従来の受け入れ処理と同じである。
  */
 final class ChildSessionAdmissions {
     private final JdbcTemplate jdbc;
@@ -175,6 +179,12 @@ final class ChildSessionAdmissions {
         // is the same key the idempotent admission derives, so the
         // locking read never becomes a cross-tenant table scan under
         // REPEATABLE READ.
+        // 終端の結果を守るフェンス。中継が停滞した作成を打ち切り、creation_failed などの終端結果を
+        // コミットして終了した後でも、処理権を失ったワーカーがここを呼び出す直前で止まっていた場合が
+        // ある。行ロックで終端の判定とこの読み取りを直列化し、確定済みの記録なら同じトランザクションで
+        // Session 作成を拒否する。親の起動行には冪等な受け入れと同じ一意の業務キーでアクセスし、
+        // REPEATABLE READ でのロック付き読み取りがテナントをまたぐテーブル全体の走査にならないように
+        // する。
         List<String> runState = jdbc.query("SELECT task_state FROM"
                 + " ma_session_record"
                 + " WHERE tenant_id = ? AND session_id = ? AND domain = 'child_run' AND record_id = ?"
@@ -192,6 +202,9 @@ final class ChildSessionAdmissions {
         // whatever its parent's is (#13753 I3): the mode comes from the row
         // this transaction locks, so no caller can bind a snapshot copy to
         // a profile that writes. Only the profile differs from the parent.
+        // スナップショットにバインドされた子は、親のプロファイルによらず読み取り専用プロファイルを使う
+        // （#13753 I3）。モードをこのトランザクションがロックした行から読むため、呼び出し元が書き込み
+        // 可能なプロファイルを指定することはできない。親と異なるのはプロファイルだけである。
         String toolProfile = null;
         if (childCwdRelative != null
                 && JdbcChildWorkspaceStore.SNAPSHOT.equals(requireReadyChildWorkspace(
@@ -294,6 +307,11 @@ final class ChildSessionAdmissions {
      * Workspace prepared from the parent's current Workspace and storage. The locking read
      * serializes the creation against a finish request, which locks the same row. Answers
      * the row's mode (#13753 I3), which its operation's request fixed when it was admitted.
+     *
+     * 分離実装の決定事項13。分離された子は、親の現行 Workspace とストレージから準備した、
+     * 準備完了かつ終了処理前の子 Workspace にだけバインドする。終了要求も同じ行をロックするので、
+     * ロック付き読み取りにより作成と直列化する。受理時に要求が固定した行のモードを返す（#13753
+     * I3）。
      */
     String requireReadyChildWorkspace(String tenantId,
             String parentSessionId, String childRunId, ContextBinding parent,
@@ -324,6 +342,7 @@ final class ChildSessionAdmissions {
         }
         // The request is written once, when the row is admitted, so the
         // locked row's mode needs no lock of its own.
+        // 要求は行の受理時に一度だけ書かれる。行がロック済みなら、そのモードを別途ロックする必要はない。
         List<String> requests = jdbc.queryForList("SELECT o.request_json FROM ma_workspace w"
                         + " JOIN ma_operation o ON o.tenant_id = w.tenant_id"
                         + " AND o.operation_id = w.child_workspace_id AND o.operation_kind = 'CHILD_WORKSPACE'"
@@ -338,6 +357,8 @@ final class ChildSessionAdmissions {
     }
 
     // H2 truncates bare BINARY casts; the suffix also prevents NUL-padding aliases.
+    // H2 の長さ指定なしの BINARY キャストは値を切り詰める。接尾辞により NUL 埋めで別の値が同一視される
+    // ことも防ぐ。
     List<WorkspaceCommand> findWorkspaceCommand(String tenantId,
             String actorId, String idempotencyKey) {
         ManagedReceipts.Receipt row = ManagedReceipts.creation(jdbc, tenantId,

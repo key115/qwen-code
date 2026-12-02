@@ -89,6 +89,7 @@ final class AgentLifecycleOperations {
                                 ? result.getInt("lifecycle_protocol_version") : 0,
                         // NULL on a pre-V56 operation: those operations settle
                         // against the creator-keyed facts alone.
+                        // V56 より前の操作では NULL となり、作成者単位の条件だけで結果を確定する。
                         AgentStoreRows.hasColumn(result, "actor_id")
                                 ? actorBytes(result.getString("actor_id")) : null,
                         AgentStoreRows.additiveString(result, "task_id"));
@@ -104,6 +105,8 @@ final class AgentLifecycleOperations {
 
     // The raw actor column reads back as the actor key bytes the Workspace
     // access table still indexes.
+    // 未加工の操作主体列を読み戻すと、Workspace アクセステーブルが現在も索引に使う操作主体キーのバイト
+    // 列になる。
     private static byte[] actorBytes(String actor) {
         return actor == null ? null : actor.getBytes(StandardCharsets.UTF_8);
     }
@@ -125,6 +128,8 @@ final class AgentLifecycleOperations {
     OperationAdmission beginWorkspaceLifecycle(String tenantId, String sessionId, OperationKind kind, String actorId, String actorDigest, String key, String digest, boolean closeSupported) {
         // H4b child close is the only production caller. Public lifecycle uses
         // the protocol overload and requires v2 for an active Shell or MCP Session.
+        // 本番で呼び出すのは H4b の子の閉鎖だけである。公開ライフサイクルはプロトコルを受け取る
+        // オーバーロードを使い、稼働中の Shell または MCP Session に v2 を要求する。
         return beginLifecycle(tenantId, sessionId, kind, actorDigest, key, digest, actorId, closeSupported, 0, false);
     }
 
@@ -135,6 +140,9 @@ final class AgentLifecycleOperations {
     // The lifecycle owner gate: the Session's recorded owner (with the
     // pre-V40 creator fallback) holding a current read grant. Unreadable is
     // invisible; a readable non-owner gets the sibling family's 403.
+    // ライフサイクルの所有者検査では、記録済みの Session 所有者（V40 より前は作成者で代替）が現在も
+    // 読み取り権限を持つことを求める。読めない Session は存在を示さず、読み取り可能な非所有者には同種
+    // の経路と同じ 403 を返す。
     void requireWorkspaceCreator(SessionRecord session, String actorId) {
         AgentSessionAccess.requireWorkspaceCreator(session, actorId, workspaces);
     }
@@ -146,6 +154,8 @@ final class AgentLifecycleOperations {
         String namespace = "UNARCHIVE_WORKSPACE_SESSION";
         // Replay first, like every other mutation path: a recorded success
         // must not 404 after a later delete.
+        // 他の変更経路と同じく最初に結果を再生する。記録済みの成功は、その後の削除を理由に 404
+        // にしてはならない。
         Optional<CommandRecord> existing = sessionCommands.findCommand(tenantId, namespace, scopedKey, true);
         if (existing.isPresent()) {
             if (!existing.get().requestDigest().equals(requestDigest) || !existing.get().sessionId().equals(sessionId)) {
@@ -157,6 +167,8 @@ final class AgentLifecycleOperations {
         // The tombstone 404 precedes the migration fence and the shell
         // refusal: a fresh key against a deleted Session must not answer
         // a retryable 409 for a Session that will never come back.
+        // 削除済みであることによる 404 を移行のフェンスや Shell の拒否より先に返す。新しいキーで要求して
+        // も戻ってこない Session に、再試行可能な 409 を返さない。
         if ("DELETED".equals(session.status())) {
             throw new ManagedAgentException(404, "session_not_found", "The Session was not found.");
         }
@@ -198,11 +210,17 @@ final class AgentLifecycleOperations {
     // Session, so no Session barrier above counts it: the Turn row is its
     // barrier, and the Turn dispatcher, which holds the only lease that may
     // act on the Turn, is its only deliverer.
+    // D7-1。Turn 入力・取消コマンドの対象は Session でなく当該 Turn なので、上の Session バリアーの
+    // 件数には含まない。バリアーは Turn 行自身であり、その Turn を操作できる唯一のリースを持つ Turn
+    // ディスパッチャーだけが配送する。
     static final String TURN_COMMAND_KINDS = "('SUBMIT_INPUT', 'CANCEL')";
 
     // For these it is a published wait on a precondition of an operation
     // whose acceptance is known: the lifecycle coordinator re-drives it, and
     // keyed effect receipts keep the re-drive from repeating an effect.
+    // これらの種別は、受理済みと分かっている操作の前提条件待ちを公開する。
+    // ライフサイクルコーディネーターが再実行し、キー付きの副作用の受領記録により同じ副作用が繰り返さ
+    // れるのを防ぐ。
     static final String LIFECYCLE_WAIT_KINDS =
             "('CLOSE', 'ARCHIVE', 'DELETE', 'CWD_CHANGE')";
 
@@ -328,6 +346,9 @@ final class AgentLifecycleOperations {
         // protocol (below), so the tenant lock keys on the prospect of
         // that pin too — otherwise the resumed lifecycle admission's
         // journal-idleness read would race the retention sweep.
+        // 再受理では失敗した操作のプロトコルを新しい操作にも固定するため、テナントのロック要否はそれが
+        // 固定される可能性も考慮する。さもないと再開時のジャーナルがアイドルかを調べる読み取りが保持期間
+        // の走査と競合する。
         if (WorkspaceToolProfiles.lifecycleProtocol(protocolVersion)
                 || latestFailedLifecycleOperation(tenantId, sessionId, kind)
                         .filter(failed -> WorkspaceToolProfiles.lifecycleProtocol(
@@ -367,6 +388,14 @@ final class AgentLifecycleOperations {
         // round 9 re-review, R9-3). The no-open-operation guard below still
         // runs before the insert: a Session with a live operation cannot
         // double-close.
+        // 終端の FAILED 操作は Session を保留状態に残すため、Workspace 状態検査と
+        // validateOperationStart が永久に拒否し、データベースを直接修正しない限り Session を閉じたり削除
+        // したりできなくなる（レビュー第9回 R9-3、Workspace の DELETE の例は第13回 R13-2）。
+        // 許される再開を先に認識し、失敗した操作のプロトコルを最初に固定する。サービスが呼び出し元の
+        // プロトコルを求める基準は現在の Session 状態で、失敗により保留された状態はライフサイクル検査を
+        // 通らない。固定しないとプロトコル0で再開して保留中のフェンス行が結び直されない（第9回の再
+        // レビュー R9-3）。挿入前には後続の未完了操作の検査も行うので、進行中の操作がある Session
+        // を重ねて閉じることはない。
         var failedBefore =
                 kind != OperationKind.ACTION_RESPONSE
                         && kind != OperationKind.CWD_CHANGE
@@ -421,6 +450,9 @@ final class AgentLifecycleOperations {
             // attempt was owed: an ACTIVE-before close asks the Harness to
             // stop again, and a CLOSED-before delete still makes no Runtime
             // calls.
+            // 新しい操作には、失敗した操作を始める前の Session 状態を引き継ぎ、当初必要だった段階を確定
+            // 時に実行する。閉鎖前が ACTIVE なら再び Harness に停止を依頼し、削除前が CLOSED なら引き続き
+            // Runtime を呼ばない。
             sessionStatusBefore = failedBefore.get().sessionStatusBefore();
         } else {
             validateOperationStart(session, kind);
@@ -437,6 +469,7 @@ final class AgentLifecycleOperations {
         Map<String, Object> data = Map.of("sessionId", sessionId,
                 "operationId", operationId);
         // Java is the only authority an archive needs, so it completes here.
+        // アーカイブの確定に必要な権限は Java 側だけにあるので、ここで完了する。
         boolean archive = kind == OperationKind.ARCHIVE;
         jdbc.update(
                 "INSERT INTO ma_operation (operation_ref, scope_kind, scope_id,"
@@ -495,6 +528,13 @@ final class AgentLifecycleOperations {
             // Both parked shapes rebind here: the claim-released
             // LIFECYCLE_ONLY row, and the DRAINING row that still names the
             // failed operation whose validated effects the resume inherits.
+            // failOperation はフェンス行を残して終了済み操作の処理権を解放したため、再受理した操作は重複
+            // 挿入せずその行を結び直す。解放が届くのはフェンスが LIFECYCLE_ONLY の間だけで、副作用が保存さ
+            // れた後は以前の操作を指したまま DRAINING に移る。LIFECYCLE_ONLY だけを再バインドの対象に
+            // すると該当せず、後の処理権検査が他操作のフェンスとみなして workspace_lifecycle_claim_fenced
+            // を返し続ける（レビュー第13回 R13-1）。ここでは処理権を解放済みの LIFECYCLE_ONLY と、
+            // 失敗した操作を指し続ける DRAINING の双方を再バインドする。再開した操作は検証済みの副作用も
+            // 引き継ぐ。
             jdbc.update("UPDATE ma_session_head SET"
                             + " operation_id = ? WHERE"
                             + " tenant_id = ? AND"
@@ -507,6 +547,8 @@ final class AgentLifecycleOperations {
             // resume: the receipt moves to the new operation with them, and
             // verification reads the hook-execution namespace from the
             // receipt's own operation id.
+            // 失敗した操作で検証済みの副作用は、再開しても引き続き有効である。受領記録も一緒に新しい操作へ
+            // 移し、検証では受領記録自身の操作 ID からフック実行の名前空間を読み取る。
             String carriedEffects = jdbc.queryForObject(
                     "SELECT lifecycle_effects_receipt_json FROM"
                             + " ma_operation WHERE tenant_id = ?"
@@ -528,6 +570,8 @@ final class AgentLifecycleOperations {
             if (protocolVersion == 2) {
                 // Admission fences ordinary renewals before the Harness receives its claim.
                 // Preserve a live writer once, without reviving an expired owner on retries.
+                // Harness に処理権が届く前に、受け入れ時のフェンスが通常の更新を止める。有効な書き込み主体を
+                // 一度だけ保持し、再試行で期限切れの所有者を復活させない。
                 jdbc.update("UPDATE ma_session_head SET writer_lease_until = GREATEST(writer_lease_until, ("
                                 + ManagedSchemaTime.SQL_NOW + ") + ?), gmt_modified = " + ManagedSchemaTime.SQL_NOW
                                 + " WHERE tenant_id = ? AND harness_session_id = ?"
@@ -570,6 +614,10 @@ final class AgentLifecycleOperations {
                                 // waits, and a cwd change stays bounded by
                                 // its own attempt budget in the coordinator
                                 // (review round 2, R2-15).
+                                // 保留中のすべてのライフサイクル状態を再実行する。配送対象は CLOSE、DELETE、
+                                // CWD_CHANGE で、アーカイブは受理時に完了する。CLOSE と DELETE は稼働中の書き込み
+                                // 主体待ちと古い起動世代待ちを公開し、cwd 変更にはコーディネーターの固有の試行上限が
+                                // 引き続き適用される（レビュー第2回 R2-15）。
                                 "SELECT tenant_id, session_id, operation_id FROM ma_operation WHERE"
                                     + " operation_kind IN ('CLOSE', 'ARCHIVE', 'DELETE',"
                                     + " 'CWD_CHANGE') AND state IN ('PENDING', 'RUNNING',"
@@ -731,6 +779,10 @@ final class AgentLifecycleOperations {
         // status failed and the failure code carry the outcome.
         // delivery_state CONFIRMED keeps every recovery scan from re-driving
         // the row.
+        // 完了時の completeOperation と同じフェンスを適用する。以下の処理権ミラーの解放以外に Session
+        // への副作用を生じさせない。確定には成功していないので、Session 行は保留状態を維持し、
+        // 完了イベントを追記しない。契約が確認済みの全行に要求する受領記録は何も証明せず、結果は failed
+        // 状態と失敗コードで示す。delivery_state を CONFIRMED とすることで復旧走査での再実行を防ぐ。
         int updated = jdbc.update("UPDATE ma_operation SET"
                         + " state = 'FAILED', phase = 'FAILED',"
                         + " delivery_state = 'CONFIRMED', failure_code = ?,"
@@ -761,6 +813,14 @@ final class AgentLifecycleOperations {
             // deliberately only NULL the lease — a rescheduled operation is
             // still in flight and must stay admission-closed to everyone
             // else.
+            // 終端の書き込みでは、v1 の受け入れが設定したライフサイクル処理権のミラーも解放する。
+            // この操作は再実行されないため、フェンス行を終了済みの操作 ID に結び付けたままにしない。
+            // ただしフェーズは LIFECYCLE_ONLY を維持する。副作用の検証を条件に DRAINING へ移せるのは完了
+            // 経路だけであり、drainHarnessSession の唯一の前提条件 isHarnessDraining はフェーズだけを
+            // 読む。ここで DRAINING を書くとワーカーの停止を確認していない Session の排出が許可されて
+            // しまう（レビュー第6回 R5-5）。retryOperation と blockLifecycleOperation は意図してリースだけ
+            // を NULL にする。再予定された操作はまだ進行中で、他の主体からの受け入れを引き続き閉じる必要が
+            // ある。
             jdbc.update("UPDATE ma_session_head SET"
                             + " operation_id = NULL, claim_lease_until = NULL"
                             + " WHERE"
@@ -829,6 +889,9 @@ final class AgentLifecycleOperations {
         // attempt_count: a wait refunds no already-charged attempt, so
         // attempt_count - budget_exempt_attempt stays the count of attempts
         // that could have made progress regardless of interleaving order.
+        // 免除回数は attempt_count を基にせず、自身を1つ増やす。待機で過去に計上した試行を払い戻さない
+        // ので、介在する順番によらず attempt_count - budget_exempt_attempt は実際に進められた可能性の
+        // ある試行数を表す。
         int updated =
                 jdbc.update(
                         "UPDATE ma_operation SET phase = 'RECOVERY_BLOCKED', state ="
@@ -873,6 +936,9 @@ final class AgentLifecycleOperations {
         // attempt_count: a wait refunds no already-charged attempt, so
         // attempt_count - budget_exempt_attempt stays the count of attempts
         // that could have made progress regardless of interleaving order.
+        // 免除回数は attempt_count を基にせず、自身を1つ増やす。待機で過去に計上した試行を払い戻さない
+        // ので、介在する順番によらず attempt_count - budget_exempt_attempt は実際に進められた可能性の
+        // ある試行数を表す。
         int updated =
                 jdbc.update(
                         "UPDATE ma_operation SET delivery_state = 'PENDING', claim_owner = NULL,"
@@ -906,6 +972,8 @@ final class AgentLifecycleOperations {
     private void lockOperationSession(String tenantId, String sessionId) {
         // Match lifecycle admission's Session -> operation -> head order without
         // creating a root when a stale caller names a missing Session.
+        // ライフサイクルの受け入れと同じ Session → 操作 → ヘッドの順序を守る。古い呼び出し元が存在
+        // しない Session を指定したときはルートを作成しない。
         jdbc.queryForList("SELECT 1 FROM ma_session WHERE tenant_id = ?"
                         + " AND session_id = ? FOR UPDATE", Integer.class, tenantId, sessionId);
     }
@@ -917,6 +985,10 @@ final class AgentLifecycleOperations {
         // what happens next. The point is that the answered fact is durable
         // before any recovery read can throw it away (review round 14,
         // R14-3).
+        // 処理済み位置だけを記録する。行のリースは保持したままで、ここでは再予定しない。
+        // 後続処理は例外処理側の retryOperation が決め、例外でそこに達しない可能性もある。
+        // 目的は、復旧用の読み取りが例外になっても、応答を受けた事実が失われないよう先に永続化することで
+        // ある（レビュー第14回 R14-3）。
         jdbc.update(
                 "UPDATE ma_operation SET budget_exempt_attempt ="
                     + " budget_exempt_attempt + 1, gmt_modified = ? WHERE scope_kind = 'SESSION' AND scope_id = ? AND"
@@ -938,8 +1010,13 @@ final class AgentLifecycleOperations {
 
     // One lifecycle change at a time: a pending unarchive command blocks an
     // operation, and an open operation blocks the command.
+    // ライフサイクル変更は一度に1つ。保留中のアーカイブ解除コマンドは操作を妨げ、未完了の操作は逆に
+    // そのコマンドを妨げる。
     /** The latest terminally failed lifecycle operation of the kind: the
      * status the Session carried when it began and the protocol it ran
+     *
+     * 該当種別のうち直近に終端失敗したライフサイクル操作。その開始時の Session 状態と実行時の
+     * プロトコルを再受理時に両方固定し直す。
      * under — both re-pinned by a resumed admission. */
     Optional<FailedLifecycleOperation> latestFailedLifecycleOperation(
             String tenantId, String sessionId, OperationKind kind) {
@@ -984,6 +1061,10 @@ final class AgentLifecycleOperations {
      * Only a permanently refused workflow leaves this lifecycle gate.
      * Runtime and Harness parks still await authoritative settlement;
      * closing them could discard a later result. Cancellation also waits.
+     *
+     * このライフサイクル検査を抜けるのは恒久的に拒否されたワークフローだけである。Runtime または
+     * Harness の保留は、権限を持つ側の確定を引き続き待つ。ここで閉じると後から届く結果を捨てかね
+     * ない。取消も待機する。
      */
     boolean hasLiveTurn(String tenantId, String sessionId) {
         Integer count = jdbc.queryForObject("SELECT COUNT(*) FROM"

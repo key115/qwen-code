@@ -23,6 +23,9 @@ import type { Diff } from './frame.js';
  * - Cancel cursor hide/show pairs
  * - Remove clear patches with count 0
  */
+// 一度の走査で差分の最適化規則をすべて適用し、端末へ書くパッチを減らす。
+// 空の標準出力、移動量 0 のカーソル移動、件数 0 の消去を省き、連続する相対移動と隣り合うスタイル差分を結合する。
+// 同じ URI の連続リンクをまとめ、カーソルの非表示・表示の対を相殺する。
 export function optimize(diff: Diff): Diff {
   if (diff.length <= 1) {
     return diff;
@@ -35,6 +38,7 @@ export function optimize(diff: Diff): Diff {
     const type = patch.type;
 
     // Skip no-ops
+    // 何も変えないパッチは省く。
     if (type === 'stdout') {
       if (patch.content === '') continue;
     } else if (type === 'cursorMove') {
@@ -44,12 +48,14 @@ export function optimize(diff: Diff): Diff {
     }
 
     // Try to merge with previous patch
+    // 直前のパッチとの結合を試す。
     if (len > 0) {
       const lastIdx = len - 1;
       const last = result[lastIdx]!;
       const lastType = last.type;
 
       // Merge consecutive cursorMove
+      // 連続する cursorMove を結合する。
       if (type === 'cursorMove' && lastType === 'cursorMove') {
         result[lastIdx] = {
           type: 'cursorMove',
@@ -60,6 +66,8 @@ export function optimize(diff: Diff): Diff {
       }
 
       // Collapse consecutive cursorTo (only the last one matters)
+      // 連続する cursorTo をまとめる。
+      // 最後の指定だけが意味を持つ。
       if (type === 'cursorTo' && lastType === 'cursorTo') {
         result[lastIdx] = patch;
         continue;
@@ -70,12 +78,16 @@ export function optimize(diff: Diff): Diff {
       // the first is only sound if its undo-codes are a subset of the
       // second's, which is NOT guaranteed. e.g. [\e[49m, \e[2m]: dropping
       // the bg reset leaks it into the next \e[2J/\e[2K via BCE.
+      // 隣り合うスタイルのパッチを連結する。
+      // styleStr は diffAnsiCodes(from, to) で求めた状態間の差分なので、先の解除コードがすべて後にも含まれる場合しか先のパッチを落とせない。
+      // たとえば背景色のリセットを落とすと、後続の画面や行の消去で BCE により古い背景色が残る。
       if (type === 'styleStr' && lastType === 'styleStr') {
         result[lastIdx] = { type: 'styleStr', str: last.str + patch.str };
         continue;
       }
 
       // Dedupe hyperlinks
+      // 同じリンクの重複を取り除く。
       if (
         type === 'hyperlink' &&
         lastType === 'hyperlink' &&
@@ -85,6 +97,7 @@ export function optimize(diff: Diff): Diff {
       }
 
       // Cancel cursor hide/show pairs
+      // カーソルを隠して表示し直す対を相殺する。
       if (
         (type === 'cursorShow' && lastType === 'cursorHide') ||
         (type === 'cursorHide' && lastType === 'cursorShow')

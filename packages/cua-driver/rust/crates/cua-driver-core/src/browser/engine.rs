@@ -22,6 +22,28 @@
 //!   that session (containment beneath the proven tab target).
 //! - Whenever a frame's identity cannot be proven, its content is
 //!   omitted from the snapshot — never guessed.
+//!
+//! BrowserEngine は、五つのブラウザーツールの挙動を定義するコア。
+//!
+//! ターゲットと参照のストア、CDP の接続プール、対象を厳密に確認できなければ拒否するすべての
+//! 判定を所有する。プラットフォームアダプターに問い合わせるのは OS の識別情報だけで、変更操作を
+//! またいでキャッシュ済みの事実を信用しない。[`BrowserEngine::revalidate_for_mutation`] は
+//! 入力やナビゲーションの前に、プロセスの識別情報、ネイティブウィンドウの所有者と
+//! 境界、エンドポイントの所有者、CDP ターゲットの種類とウィンドウという一連の根拠を
+//! すべて確認し直す。さらに [`BrowserEngine::frame_session_for_mutation`] は、
+//! 参照先に触る前にフレームと文書の識別情報（フレーム ID とローダー ID、
+//! OOPIF の場合は確認済みタブ配下に接続した子ターゲット）を再検証する。
+//!
+//! v2 の DOM 参照で使うスナップショットの構成。
+//! シャドウ DOM は `pierce: true` を指定してメインフレームの走査に
+//! 組み込み、ユーザーエージェントのシャドウルートは除外する。
+//! 同一プロセスの iframe は `contentDocument` を介して走査し、その
+//! 参照には `Page.getFrameTree` で取得した子フレームの識別情報を含める。
+//! OOPIF に到達できるのは、タブ自身のセッションで `Target.setAutoAttach` による機能検査が
+//! 成功した場合だけである。そのセッションを対象とした `Target.attachedToTarget` イベントが
+//! 通知した子セッションだけを受け付け、確認済みタブのターゲット配下に限定する。
+//! フレームの識別情報を証明できなければ、その内容を
+//! スナップショットから除外し、推測で補わない。
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, Weak};
@@ -63,13 +85,22 @@ use super::types::{
 
 /// Bounds tolerance (device pixels) for native ↔ CDP window correlation.
 /// Absorbs window-shadow and DIP-rounding differences.
+///
+/// ネイティブウィンドウと CDP ウィンドウを対応付ける際の境界の許容差。
+/// 単位はデバイスピクセルで、ウィンドウの影と DIP の丸めによるずれを吸収する。
 pub const BOUNDS_TOLERANCE_PX: f64 = 8.0;
 
 /// Cap on refs minted per snapshot — keeps snapshots bounded on
 /// pathological pages. The truncation is reported in the tool output.
+///
+/// スナップショット一つで発行する参照数の上限。極端に要素が多いページでも
+/// スナップショットの大きさを抑えられる。打ち切った場合はツールの出力で知らせる。
 pub const MAX_REFS_PER_SNAPSHOT: usize = 300;
 /// Hard cap for decoded tab screenshots returned through MCP. This bounds a
 /// compromised or malformed endpoint before its response reaches consumers.
+///
+/// MCP が返す、デコード後のタブのスクリーンショットに設ける厳格な上限。不正または
+/// 侵害されたエンドポイントからの応答を、利用者に届く前にこの範囲に制限する。
 const MAX_BROWSER_SCREENSHOT_BYTES: usize = 16 * 1024 * 1024;
 
 pub struct BrowserEngine {
@@ -122,6 +153,9 @@ fn protected_live_origin_scope(raw: &str) -> Result<String, BrowserRefusal> {
     // Opaque origins (for example file: and data:) cannot safely share one
     // generic "null" grant. Bind them to a one-way document digest without
     // sending the full path/query/fragment to the consent provider.
+    // file: や data: などの不透明なオリジンに対する許可を、一律に「null」として
+    // 共有するのは安全でない。文書の一方向ダイジェストに結び付け、パス、
+    // クエリー、フラグメントの全体が同意プロバイダーに送られないようにする。
     let digest = Sha256::digest(raw.as_bytes());
     let digest = digest
         .iter()
@@ -175,6 +209,9 @@ pub(super) fn unsupported_engine_refusal(
 /// Everything revalidation proves before a mutation proceeds. The
 /// `record`/`tab` evidence rides along for future callers even though
 /// the v1 tools only need the attached connection.
+///
+/// 変更を進める前に再検証で確認できた事柄の一式。v1 のツールが使うのは接続済みの
+/// コネクションだけだが、将来の利用のため `record` と `tab` の根拠も一緒に持つ。
 #[allow(dead_code)]
 pub(crate) struct ValidatedTab {
     pub conn: Arc<CdpConnection>,
@@ -182,8 +219,13 @@ pub(crate) struct ValidatedTab {
     pub tab: TabRecord,
     /// Live native metadata from this mutation's revalidation, rather than
     /// the bind-time geometry retained in `record`.
+    ///
+    /// `record` が保持するバインド時の位置情報の代わりに、今回の
+    /// 変更操作の再検証で取得した現在のネイティブメタデータを使う。
     pub native: NativeWindowInfo,
     /// Flattened CDP session id attached to the tab's target.
+    ///
+    /// タブのターゲットへフラットモードで接続した CDP セッションの ID。
     pub cdp_session: String,
 }
 
@@ -217,6 +259,10 @@ fn viewport_point_to_screen(
     // Chromium centers the content viewport horizontally and places its
     // browser chrome above it. A negative inset means the geometry is not
     // trustworthy enough for visual feedback, so skip rather than mislead.
+    // CDP のビューポート座標とネイティブまたは CDP のウィンドウ境界は、
+    // すべて DIP 単位である。Chromium はコンテンツのビューポートを水平方向に
+    // 中央揃えし、ブラウザーの操作部分をその上に配置する。余白が負なら表示の
+    // 根拠として位置情報の信頼性が足りないため、誤った位置を示さず表示を省く。
     let horizontal_inset = (native.width - width) / 2.0;
     let top_inset = native.height - height;
     if !horizontal_inset.is_finite()
@@ -235,6 +281,9 @@ fn viewport_point_to_screen(
 /// Whether a CDP error is Chromium's "method not implemented" shape.
 /// Everything else stays a hard failure — a transient error must never
 /// be misread as a capability gap.
+///
+/// CDP エラーが Chromium の「メソッド未実装」の形式かどうか。それ以外は通常の
+/// 失敗として扱う。一時的なエラーを機能がないことと取り違えてはならない。
 fn is_method_unsupported(error: &anyhow::Error) -> bool {
     error.to_string().contains("(-32601)")
 }
@@ -337,6 +386,9 @@ fn replace_dom_node(value: &mut Value, backend_node_id: i64, replacement: &Value
 
 /// Result of one tab snapshot: minted refs plus what was (and was not)
 /// composable.
+///
+/// 一つのタブのスナップショット結果。発行した参照に
+/// 加え、組み込めた内容と組み込めなかった内容を示す。
 pub(crate) struct SnapshotOutcome {
     pub snapshot_id: u64,
     pub url: String,
@@ -433,13 +485,21 @@ fn browser_screenshot_viewport(
 }
 
 /// Whether OOPIF content could be composed into the snapshot.
+///
+/// OOPIF の内容をスナップショットに組み込めたかどうか。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OopifStatus {
     /// Capability proven; `n` child frames were snapshotted beneath the
     /// tab's own session.
+    ///
+    /// 機能が利用可能と確認でき、タブ自身のセッション配下に
+    /// ある `n` 個の子フレームをスナップショットに収録した。
     Attached(usize),
     /// The capability (auto-attach and/or frame-tree identity) could
     /// not be proven — OOPIF content was omitted, not guessed.
+    ///
+    /// 自動接続またはフレームツリーの識別情報、あるいはその両方について
+    /// 機能を裏付けられなかった。OOPIF の内容は推測せず除外した。
     Unsupported,
 }
 
@@ -462,6 +522,10 @@ impl OopifStatus {
 /// One CDP session's local frame tree: frame id → loader id. OOPIF
 /// children live in their own sessions and do NOT appear here — each
 /// session proves exactly its own frames.
+///
+/// 一つの CDP セッションのローカルフレームツリーで、フレーム ID と
+/// ローダー ID を対応付ける。OOPIF の子はそれぞれ独自のセッションに存在し、
+/// ここには現れない。各セッションが確認するのは自身のフレームだけである。
 pub(crate) struct LocalFrameTree {
     main_frame_id: String,
     frames: HashMap<String, String>,
@@ -483,6 +547,8 @@ impl LocalFrameTree {
     }
 
     /// Whether a snapshot-time identity still names a live document.
+    ///
+    /// スナップショット時点の識別情報が、現在も存在する同じ文書を指すかどうか。
     fn proves(&self, identity: &FrameIdentity) -> bool {
         self.frames.get(&identity.frame_id) == Some(&identity.loader_id)
     }
@@ -504,6 +570,10 @@ impl LocalFrameTree {
 /// Parse a `Page.getFrameTree` result. Frames missing an id or loader
 /// id are omitted (their refs will be omitted / refused, never
 /// guessed); a malformed root fails the whole parse.
+///
+/// `Page.getFrameTree` の結果を解析する。ID またはローダー ID が
+/// ないフレームは除外し、その参照も除外するか拒否し、推測は
+/// 行わない。ルートの形式が壊れていれば解析全体を失敗にする。
 fn parse_frame_tree(v: &Value) -> Option<LocalFrameTree> {
     fn walk(node: &Value, frames: &mut HashMap<String, String>) -> Option<String> {
         let frame = node.get("frame")?;
@@ -529,12 +599,19 @@ pub(crate) enum FrameTreeError {
     /// The endpoint does not implement `Page.getFrameTree` (embedded
     /// engines). Frame identity is unprovable; composition degrades to
     /// the v1 main-frame-only behavior.
+    ///
+    /// エンドポイントが `Page.getFrameTree` を実装していない（埋め込みエンジン）。
+    /// フレーム識別情報が裏付けられないので、v1 と同じメインフレーム限定の構成に戻る。
     Unsupported,
     /// A real failure (transport, malformed reply).
+    ///
+    /// トランスポートの障害や応答の形式不正など、実際の失敗。
     Failed(anyhow::Error),
 }
 
 /// One OOPIF child target attached (flattened) beneath a tab session.
+///
+/// タブのセッション配下にフラットモードで接続した、一つの OOPIF 子ターゲット。
 pub(crate) struct AttachedChildFrame {
     pub session_id: String,
     pub target_id: String,
@@ -544,6 +621,8 @@ pub(crate) struct AttachedChildFrame {
 
 pub(crate) enum AttachError {
     /// `Target.setAutoAttach` is not implemented on this session.
+    ///
+    /// このセッションでは `Target.setAutoAttach` を実装していない。
     Unsupported,
     Failed(anyhow::Error),
 }
@@ -552,6 +631,9 @@ impl BrowserEngine {
     /// Create the engine and wire session-end cleanup for the
     /// capability store. Platform crates call this once and register
     /// the five tools via `register_browser_tools`.
+    ///
+    /// エンジンを作り、セッションの終了時に権限ストアを片付ける処理を登録する。プラットフォーム別の
+    /// クレートはこれを1回呼び、`register_browser_tools` 経由で五つのツールを登録する。
     pub fn new(platform: Arc<dyn BrowserPlatform>) -> Arc<Self> {
         Self::new_with_runtime_services(
             platform,
@@ -563,6 +645,10 @@ impl BrowserEngine {
     /// Create an engine with a provider installed by a trusted embedding host
     /// or platform adapter. Ordinary MCP/CLI callers cannot register or replace
     /// this provider after daemon startup.
+    ///
+    /// 信頼された埋め込みホストまたはプラットフォームアダプターが設定した
+    /// プロバイダーを使ってエンジンを作る。通常の MCP や CLI の呼び出し元は、
+    /// デーモンの起動後にこのプロバイダーを登録したり入れ替えたりできない。
     pub fn new_with_protected_consent_provider(
         platform: Arc<dyn BrowserPlatform>,
         provider: Option<Arc<dyn crate::consent::ProtectedConsentProvider>>,
@@ -576,6 +662,9 @@ impl BrowserEngine {
 
     /// Create an engine using the runtime-owned broker shared by every
     /// protected resource adapter.
+    ///
+    /// 保護対象リソースのすべてのアダプターが共有する、
+    /// ランタイム所有の仲介機構を使用してエンジンを作る。
     pub fn new_with_approval_broker(
         platform: Arc<dyn BrowserPlatform>,
         approval_broker: Arc<crate::consent::ApprovalBroker>,
@@ -634,6 +723,7 @@ impl BrowserEngine {
     }
 
     // ── Endpoint / CDP plumbing ─────────────────────────────────────────
+    // エンドポイントと CDP 接続の内部処理。
 
     pub(crate) async fn existing_profile_grant(
         &self,
@@ -689,6 +779,8 @@ impl BrowserEngine {
             Err(first_err) => {
                 // One redial after eviction covers a browser restart on
                 // the same port; a second failure is a real refusal.
+                // 接続をプールから取り除いた後、再接続を1回試すことで同じポートでの
+                // ブラウザー再起動に対応する。2回目の失敗はそのまま拒否結果となる。
                 self.pool.evict(ws_url).await;
                 self.pool
                     .get(ws_url)
@@ -724,6 +816,9 @@ impl BrowserEngine {
         // One leader owns endpoint reproof and bounded redial. Followers
         // re-check the generation after acquiring this gate and reuse its
         // socket rather than opening another browser-level connection.
+        // 代表となる一つの処理が、エンドポイントの再検証と上限付きの再接続を
+        // 担当する。後続の処理はこのガードを取得してから世代を確認し直し、
+        // ブラウザーレベルの接続を別に開かず、そのソケットを再利用する。
         let _leader = self
             .reconnect_gates
             .lock(&grant.fingerprint, &grant.endpoint_ws_url)
@@ -830,6 +925,8 @@ impl BrowserEngine {
                             // The reconnect future may be waiting on browser
                             // consent. Cancel it before grant revocation so no
                             // socket-pool resource can outlive this refusal.
+                            // 再接続の Future はブラウザーの同意待ちの場合がある。この拒否の後も
+                            // ソケットプールのリソースが残らないよう、許可の取り消し前にキャンセルする。
                             drop(reconnect);
                             if error.code == BrowserRefusalCode::BrowserConsentRevoked {
                                 self.revoke_existing_profile_grant(session, transport_session, pid)
@@ -895,6 +992,8 @@ impl BrowserEngine {
     }
 
     /// Discover + ownership-check the endpoint for `pid`.
+    ///
+    /// `pid` のエンドポイントを検出し、所有者を確認する。
     pub(crate) async fn owned_endpoint(&self, pid: i64) -> Result<OwnedEndpoint, BrowserRefusal> {
         let endpoint = self
             .platform
@@ -952,6 +1051,8 @@ impl BrowserEngine {
     }
 
     /// List page-type CDP targets with their window geometry.
+    ///
+    /// ページ型の CDP ターゲットを、対応するウィンドウの位置とサイズとともに列挙する。
     async fn window_candidates(
         &self,
         conn: &CdpConnection,
@@ -1057,6 +1158,10 @@ impl BrowserEngine {
                 // method entirely. Retain only that explicit unsupported
                 // shape; every transient/vanished-target error fails the
                 // whole proof rather than shrinking it to a false unique set.
+                // Electron のブラウザーエンドポイントは、Browser ドメインのこの
+                // メソッド自体を備えていない場合がある。未対応と明示された場合だけを
+                // 例外として扱い、一時的な障害やターゲット消失では確認全体を失敗させる。
+                // 候補集合を誤って縮め、残り一つを唯一の候補と取り違えないためである。
                 Err(error) if is_method_unsupported(&error) => None,
                 Err(error) => {
                     return Err(route_err(
@@ -1077,6 +1182,8 @@ impl BrowserEngine {
     }
 
     /// Attach (flattened) to a tab's target and return the CDP session id.
+    ///
+    /// タブのターゲットにフラットモードで接続し、CDP のセッション ID を返す。
     async fn attach(
         &self,
         conn: &CdpConnection,
@@ -1108,9 +1215,13 @@ impl BrowserEngine {
     }
 
     // ── Binding (get_browser_state, pid + window_id mode) ──────────────
+    // バインディング。get_browser_state で pid と window_id を指定するモード。
 
     /// Classify, inspect, discover, correlate — and mint a target
     /// capability on success. `session` must already be explicit.
+    ///
+    /// 分類、調査、検出、対応付けを順に行い、成功したらターゲットの
+    /// 操作権限を発行する。`session` はすでに明示されている必要がある。
     pub(crate) async fn bind_native(
         &self,
         session: &str,
@@ -1212,6 +1323,9 @@ impl BrowserEngine {
         // Tabs = page targets living in the bound CDP window. Selection is a
         // separate proof from native-window correlation: a representative CDP
         // target is only a window handle and must never be reported as active.
+        // タブは、バインド済み CDP ウィンドウ内のページターゲットに対応する。選択状態の
+        // 証明はネイティブウィンドウとの対応付けとは別である。代表の CDP ターゲットは
+        // ウィンドウのハンドルにすぎず、アクティブなタブとして報告してはならない。
         let selected_cdp_target_id =
             selected_tab_target_id(&native.title, &candidates, candidate.cdp_window_id);
         let mut tabs = HashMap::new();
@@ -1275,10 +1389,14 @@ impl BrowserEngine {
     }
 
     // ── Revalidation (before every mutation) ────────────────────────────
+    // 変更操作の前に毎回行う再検証。
 
     /// Re-prove the entire binding chain for a mutation on one tab.
     /// Exact-or-refused: heuristic bindings never reach the mutation
     /// path.
+    ///
+    /// 一つのタブの変更に先立ち、バインディングの根拠を最初から最後まで再確認する。対象を
+    /// 厳密に確認できなければ拒否し、推定だけのバインディングが変更経路に進むことはない。
     pub(crate) async fn revalidate_for_mutation(
         &self,
         session: &str,
@@ -1337,6 +1455,7 @@ impl BrowserEngine {
         }
 
         // 1. Process fingerprint — pid reuse / restart detection.
+        // 1. プロセスの識別情報で PID の再利用や再起動を検出する。
         let fp_now = self.platform.process_fingerprint(record.pid).await?;
         if !record.fingerprint.matches(&fp_now) {
             return Err(refuse(
@@ -1350,11 +1469,13 @@ impl BrowserEngine {
         }
 
         // 2. Native window still exists and is still owned by the pid.
+        // 2. ネイティブウィンドウがまだ存在し、引き続き同じ PID が所有している。
         let native = self
             .native_window_checked(record.pid, record.window_id)
             .await?;
 
         // 3. Endpoint still owned and unchanged.
+        // 3. エンドポイントの所有者が変わらず、エンドポイント自体にも変更がない。
         let endpoint = if record.generation > 0 {
             self.existing_profile_endpoint(record.pid, &record.ws_url)
                 .await?
@@ -1371,6 +1492,8 @@ impl BrowserEngine {
 
         // 4. CDP target still a page in the bound CDP window, with either
         //    matching geometry or the same singleton cardinality proof.
+        // 4. CDP ターゲットが引き続きバインド済みの CDP ウィンドウ内のページであり、
+        // 位置とサイズが一致するか、ウィンドウが一つだけであることを同じ根拠で確認できる。
         let conn = self.connection_for_record(session, &record).await?;
         let candidates = self.window_candidates(&conn).await?;
         let live = candidates
@@ -1434,6 +1557,9 @@ impl BrowserEngine {
             // that exact session's capability manifest. Falling back to the
             // process compatibility manifest would let a missing task-local
             // context borrow unrelated authority.
+            // 委譲セッションとして受け付けたブラウザー操作は、そのセッション自身の
+            // 権限マニフェストを使わなければならない。プロセスの互換用マニフェストを代用すると、
+            // タスク固有のコンテキストが欠けているときに無関係な権限を借りてしまう。
             let manifest = dispatch_context
                 .as_deref()
                 .ok_or_else(|| {
@@ -1498,6 +1624,11 @@ impl BrowserEngine {
     /// delivery. Only main-frame viewport points are mapped: child-frame CDP
     /// coordinates are not necessarily in the top-level viewport space, and a
     /// misleading cursor is worse than no cursor.
+    ///
+    /// 入力の配送とは独立に、プラットフォームが所有するブラウザーの
+    /// 視覚的なフィードバックをアニメーションで示す。変換するのはメインフレームの
+    /// ビューポートの点だけで、子フレームの CDP 座標はトップレベルのビューポートと
+    /// 同じ座標系とは限らない。誤ったカーソル表示より非表示の方がよい。
     pub(crate) async fn visualize_browser_action(
         &self,
         session: &str,
@@ -1511,6 +1642,10 @@ impl BrowserEngine {
         // focusing its native window or invoking any CDP activation command.
         // Treat an unavailable or malformed proof as inactive: omitting
         // feedback is safer than drawing a cursor over another tab.
+        // `document.visibilityState` を使えば、ネイティブウィンドウに
+        // フォーカスを移さず、CDP のアクティブ化コマンドも呼ばずに選択中のタブを
+        // 区別できる。確認できない場合や形式不正なら非アクティブとして扱う。
+        // 別のタブの上にカーソルを描くよりフィードバックを省く方が安全である。
         let tab_is_active = validated
             .conn
             .call(
@@ -1545,6 +1680,8 @@ impl BrowserEngine {
             // Child-frame coordinates are not necessarily in the top-level
             // viewport. Still update active-tab gating, but do not guess a
             // pointer position.
+            // 子フレームの座標はトップレベルのビューポートの座標とは限らない。
+            // アクティブタブの表示可否は更新するが、ポインターの位置を推測してはならない。
             None
         };
         let (screen_x, screen_y) = screen_point
@@ -1565,6 +1702,9 @@ impl BrowserEngine {
 
     /// Serialize the full revalidate-dispatch-verify interval by the real CDP
     /// target rather than by a caller-controlled session id.
+    ///
+    /// 再検証、送信、結果の確認までの全区間を、呼び出し元が制御する
+    /// セッション ID ではなく実際の CDP ターゲットごとに直列化する。
     pub(crate) async fn lock_mutation(
         &self,
         session: &str,
@@ -1585,8 +1725,11 @@ impl BrowserEngine {
     }
 
     // ── Frame identity / OOPIF plumbing ─────────────────────────────────
+    // フレームの識別情報と OOPIF に関する内部処理。
 
     /// Fetch and parse one session's local frame tree.
+    ///
+    /// 一つのセッションのローカルフレームツリーを取得して解析する。
     async fn local_frame_tree(
         &self,
         conn: &CdpConnection,
@@ -1616,6 +1759,15 @@ impl BrowserEngine {
     /// page target) is ignored. Each operation attaches its own fresh
     /// tab session, so the parent-session filter is per-operation
     /// unique even on the shared pooled connection.
+    ///
+    /// OOPIF の検出時には機能が使えることを確認する。`tab_session` で
+    /// フラットモードの自動接続を有効にし、setAutoAttach の応答前に Chromium が
+    /// 既存ターゲットについて通知した iframe の子を収集する。
+    ///
+    /// 範囲を制限するため、対象のタブセッションに属する `Target.attachedToTarget` イベントの
+    /// うち `type == "iframe"` のターゲットだけを扱う。別セッションで通知された
+    /// 子やポップアップページのターゲットは無視する。各操作は新しいタブセッションに接続する
+    /// ため、プールした接続を共有していても、親セッションの絞り込み条件は操作ごとに異なる。
     async fn attached_iframe_children(
         &self,
         conn: &CdpConnection,
@@ -1623,6 +1775,8 @@ impl BrowserEngine {
     ) -> Result<Vec<AttachedChildFrame>, AttachError> {
         // Subscribe BEFORE issuing the command so pre-ack events are
         // guaranteed to be queued when the call returns.
+        // 応答前のイベントが呼び出しから戻る時点で確実にキューに
+        // 入っているよう、コマンドを発行する前に購読する。
         let mut events = conn.subscribe();
         match conn
             .call(
@@ -1643,10 +1797,12 @@ impl BrowserEngine {
             }
             if event.session_id.as_deref() != Some(tab_session) {
                 continue; // not contained beneath the proven tab session
+                          // 確認済みタブのセッション配下に含まれていない。
             }
             let info = &event.params["targetInfo"];
             if info["type"].as_str() != Some("iframe") {
                 continue; // OOPIF slice covers iframes only, never popups/workers
+                          // OOPIF として扱うのは iframe だけで、ポップアップとワーカーは対象外。
             }
             let (Some(session_id), Some(target_id)) = (
                 event.params["sessionId"].as_str(),
@@ -1668,6 +1824,11 @@ impl BrowserEngine {
     /// [`Self::revalidate_for_mutation`], before the ref is touched.
     /// Any identity that cannot be re-proven is a refusal, and a stale
     /// document additionally invalidates the tab's snapshots.
+    ///
+    /// 参照先のフレームと文書の識別情報を再確認し、その `backendNodeId` が
+    /// 有効な CDP セッションを返す。[`Self::revalidate_for_mutation`] の後、
+    /// 参照に触れる前に呼ぶ。再確認できない識別情報があれば操作を拒否し、
+    /// 文書が古くなっていた場合はさらにそのタブのスナップショットを無効にする。
     pub(crate) async fn frame_session_for_mutation(
         &self,
         session: &str,
@@ -1698,6 +1859,9 @@ impl BrowserEngine {
                 // v1-compat main-frame refs minted without a frame tree
                 // carry no identity to re-check; node liveness (box
                 // model / focus failures map to stale) is the backstop.
+                // フレームツリーなしで発行した v1 互換のメインフレーム参照には、
+                // 再確認できる識別情報がない。ノードがまだ存在するかどうかを最後の確認手段とし、
+                // ボックスモデルの取得やフォーカスの設定に失敗したものは古い参照とみなす。
                 let Some(identity) = &frame.identity else {
                     return Ok(validated.cdp_session.clone());
                 };
@@ -1718,6 +1882,7 @@ impl BrowserEngine {
                 let Some(identity) = &frame.identity else {
                     // Unreachable by construction (OOPIF refs are only
                     // minted with identity); refuse defensively.
+                    // OOPIF 参照は識別情報を伴う場合にだけ発行されるので、本来到達しない。念のため拒否する。
                     return Err(refuse(
                         BrowserRefusalCode::BrowserRefStale,
                         "the OOPIF ref carries no provable frame identity",
@@ -1760,11 +1925,17 @@ impl BrowserEngine {
     }
 
     // ── Read-side: page snapshot (ref minting) ──────────────────────────
+    // 読み取り側のページスナップショットと参照の発行。
 
     /// Capture the exact page target's current viewport through its attached
     /// CDP session. This route never calls `Target.activateTarget`,
     /// `Page.bringToFront`, or a native foreground API, so an already-open
     /// inactive tab stays inactive.
+    ///
+    /// 厳密に指定したページターゲットの現在のビューポートを、そのターゲットへ接続
+    /// した CDP セッションからキャプチャする。この経路は `Target.activateTarget`、
+    /// `Page.bringToFront`、ネイティブのフォアグラウンド API を呼ばない。
+    /// すでに開いている非アクティブなタブは非アクティブなままである。
     pub(crate) async fn capture_tab_screenshot(
         &self,
         session: &str,
@@ -1862,6 +2033,10 @@ impl BrowserEngine {
     /// same-process iframes + capability-tested OOPIFs) and mint
     /// `p<snap>:<index>` refs for interactive elements. Read-only
     /// against the page.
+    ///
+    /// 一つのタブの合成済み DOM（メインフレーム、シャドウ DOM、同一プロセスの iframe、
+    /// 機能確認済みの OOPIF）をスナップショットに取り、操作可能な要素に
+    /// `p<snap>:<index>` 形式の参照を発行する。ページに対しては読み取り専用である。
     pub(crate) async fn snapshot_tab(
         &self,
         session: &str,
@@ -1895,6 +2070,8 @@ impl BrowserEngine {
 
         // Frame/document identity for the tab session's local frames.
         // Unsupported degrades to the v1-compat main-frame-only path.
+        // タブセッションのローカルフレームについて、フレームと文書の識別情報を
+        // 持つ。未対応の場合は、v1 互換のメインフレームだけを扱う経路に戻る。
         let local_tree = match self.local_frame_tree(&conn, &cdp_session).await {
             Ok(tree) => Some(tree),
             Err(FrameTreeError::Unsupported) => None,
@@ -1924,6 +2101,7 @@ impl BrowserEngine {
                         .and_then(|frame_id| tree.identity_of(frame_id))
                     else {
                         continue; // frame identity unprovable → omit
+                                  // フレームの識別情報を証明できないので除外する。
                     };
                     FrameRef {
                         kind: FrameKind::Iframe,
@@ -1932,6 +2110,7 @@ impl BrowserEngine {
                     }
                 }
                 // No frame tree → iframe identity unprovable → omit.
+                // フレームツリーがなく iframe の識別情報を証明できないので、除外する。
                 (false, None) => continue,
             };
             entries.push(RefEntry {
@@ -1948,6 +2127,8 @@ impl BrowserEngine {
         // OOPIF children (C2): only with a provable frame tree AND a
         // successful capability test, contained beneath this tab's own
         // session. Anything unprovable is omitted, never guessed.
+        // OOPIF の子（C2）は、このタブ自身のセッション配下にあり、フレームツリーの根拠が
+        // あり、機能検査にも成功した場合にのみ扱う。裏付けのないものは推測せず除外する。
         let oopif = if local_tree.is_some() {
             match self.attached_iframe_children(&conn, &cdp_session).await {
                 Ok(children) => {
@@ -1956,6 +2137,7 @@ impl BrowserEngine {
                         let Ok(child_tree) = self.local_frame_tree(&conn, &child.session_id).await
                         else {
                             continue; // identity unprovable → omit this frame
+                                      // 識別情報を証明できないので、このフレームを除外する。
                         };
                         let Ok(child_doc) = conn
                             .call(
@@ -2006,6 +2188,8 @@ impl BrowserEngine {
                     }
                     // Contain the child sessions this read minted:
                     // stop auto-attaching (best effort).
+                    // 今回の読み取りで作った子セッションをその範囲に
+                    // とどめるため、可能な範囲で自動接続を停止する。
                     let _ = conn
                         .call(
                             Some(&cdp_session),
@@ -2056,6 +2240,8 @@ impl BrowserEngine {
         // A new snapshot supersedes prior ones for the tab: only the
         // latest namespace stays resolvable, so refs can never mix
         // across snapshots of a mutating page.
+        // 新しいスナップショットはそのタブの古いものに取って代わる。解決可能なのは最新の
+        // 名前空間だけなので、ページが変化しても異なるスナップショットの参照が混ざることはない。
         self.store.update_target(session, target_id, |rec| {
             if let Some(tab) = rec.tabs.get_mut(tab_id) {
                 tab.snapshots.clear();
@@ -2272,6 +2458,8 @@ impl BrowserEngine {
 
     // These values form one semantic snapshot envelope; keeping them explicit
     // makes the stored reference index and reported metadata auditable together.
+    // これらの値は一つの意味的スナップショットの応答形式を構成する。各値を明示して、
+    // 保存した参照のインデックスと報告するメタデータを突き合わせて確認できるようにする。
     #[allow(clippy::too_many_arguments)]
     fn semantic_outcome(
         &self,
@@ -2610,12 +2798,18 @@ impl BrowserEngine {
 }
 
 /// Attribute names that make an element interactive-enough to ref.
+///
+/// 存在すれば要素を参照の発行に足る操作対象とみなす属性名。
 const INTERACTIVE_ATTRS: &[&str] = &["onclick", "role", "contenteditable", "tabindex", "href"];
 /// Element names always considered interactive.
+///
+/// 常に操作可能とみなす要素名。
 const INTERACTIVE_TAGS: &[&str] = &[
     "a", "button", "input", "select", "textarea", "option", "summary", "label",
 ];
 /// Attributes surfaced into the human-readable ref label.
+///
+/// 人が読める参照のラベルに表示する属性。
 const LABEL_ATTRS: &[&str] = &[
     "aria-label",
     "placeholder",
@@ -2629,15 +2823,24 @@ const LABEL_ATTRS: &[&str] = &[
 
 /// One interactive element found by the composed DOM walk, before
 /// frame identity has been resolved against the frame tree.
+///
+/// 合成した DOM の走査で見つかった操作可能な要素一つ。
+/// フレームツリーと照合してフレームの識別情報を確定する前の状態である。
 struct CollectedNode {
     backend_node_id: i64,
     node_name: String,
     label: Option<String>,
     /// Frame id of the containing frame when known (from the iframe
     /// element's / document's `frameId`).
+    ///
+    /// 判明している場合、要素を含むフレームの ID。
+    /// iframe 要素または文書の `frameId` から取得する。
     frame_id: Option<String>,
     /// Whether the node lives in the session's root frame (as opposed
     /// to a descended same-process `contentDocument`).
+    ///
+    /// ノードがセッションのルートフレームに属するかどうか。走査で
+    /// 降りた同一プロセスの `contentDocument` 内にある場合と区別する。
     in_root_frame: bool,
 }
 
@@ -2650,6 +2853,15 @@ struct CollectedNode {
 /// - OOPIF placeholders (iframe elements without a `contentDocument`)
 ///   are NOT descended here — they are reached only through
 ///   capability-tested child sessions.
+///
+/// `DOM.getDocument` で境界をまたいで取得したノードツリーを走査し、
+/// 操作可能な要素を文書順に集める。次の規則で内容を組み合わせる。
+/// `shadowRoots` は配下までたどり、ホストのフレームに組み込む。
+/// コントロールの内部 UI に当たるユーザーエージェントのシャドウルートは除く。
+/// 同一プロセスの iframe は `contentDocument` を通じて
+/// 配下までたどり、子フレームの ID を付ける。
+/// `contentDocument` がない iframe 要素、すなわち OOPIF のプレースホルダーに
+/// は、ここでは降りない。機能を検査した子セッションを通じてのみ到達する。
 fn collect_interactive(
     node: &Value,
     frame_id: Option<&str>,
@@ -2715,6 +2927,8 @@ fn collect_interactive(
         // Same-process iframe. The child frame id lives on the iframe
         // element (and again on the content document); without it the
         // frame's identity is unprovable and its refs get omitted.
+        // 同一プロセスの iframe。子フレームの ID は iframe 要素とそのコンテンツ文書の
+        // 両方にある。それがなければフレームを識別する根拠が得られず、その参照は除外する。
         let child_frame_id = node
             .get("frameId")
             .or_else(|| content_document.get("frameId"))

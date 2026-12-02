@@ -27,6 +27,7 @@ export function createAgentsCommand(): Command {
   cmd.addCommand(createListCommand());
 
   // Default handler (no subcommand) calls handleList()
+  // サブコマンドを省略すると、既定のハンドラーが handleList() を呼ぶ。
   cmd.action(async (options) => {
     const { handleList } = await import('./list.js');
     const { coerceCommaSeparated } = await import('../../utils/coerce.js');

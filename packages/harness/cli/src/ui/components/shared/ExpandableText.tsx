@@ -39,6 +39,7 @@ const ExpandableTextComponent: React.FC<ExpandableTextProps> = ({
     userInput.length > 0;
 
   // Render the plain label if there's no match
+  // 一致箇所がなければラベルをそのまま描く。
   if (!hasMatch) {
     let display = label;
 
@@ -46,10 +47,12 @@ const ExpandableTextComponent: React.FC<ExpandableTextProps> = ({
       if (maxLines !== undefined) {
         const lines = label.split('\n');
         // 1. Truncate by logical lines
+        // 1. 論理行の数で切り詰める。
         let truncated = lines.slice(0, maxLines).join('\n');
         const hasMoreLines = lines.length > maxLines;
 
         // 2. Truncate by characters (visual approximation) to prevent massive wrapping
+        // 2. 長大な折り返しを避けるため、表示上の長さを文字数で近似して切り詰める。
         if (truncated.length > maxWidth) {
           truncated = truncated.slice(0, maxWidth) + '...';
         } else if (hasMoreLines) {
@@ -74,16 +77,19 @@ const ExpandableTextComponent: React.FC<ExpandableTextProps> = ({
   let after = '';
 
   // Case 1: Show the full string if it's expanded or already fits
+  // 1. 展開中か、もともと収まる場合は文字列全体を表示する。
   if (isExpanded || label.length <= maxWidth) {
     before = label.slice(0, matchedIndex);
     match = label.slice(matchedIndex, matchedIndex + matchLength);
     after = label.slice(matchedIndex + matchLength);
   }
   // Case 2: The match itself is too long, so we only show a truncated portion of the match
+  // 2. 一致部分自体が長すぎる場合は、その一部だけを表示する。
   else if (matchLength >= maxWidth) {
     match = label.slice(matchedIndex, matchedIndex + maxWidth - 1) + '...';
   }
   // Case 3: Truncate the string to create a window around the match
+  // 3. 文字列を切り詰め、一致部分の周辺を表示する。
   else {
     const contextSpace = maxWidth - matchLength;
     const beforeSpace = Math.floor(contextSpace / 2);
@@ -93,11 +99,11 @@ const ExpandableTextComponent: React.FC<ExpandableTextProps> = ({
     let end = matchedIndex + matchLength + afterSpace;
 
     if (start < 0) {
-      end += -start; // Slide window right
+      end += -start; // Slide window right（表示範囲を右にずらす。）
       start = 0;
     }
     if (end > label.length) {
-      start -= end - label.length; // Slide window left
+      start -= end - label.length; // Slide window left（表示範囲を左にずらす。）
       end = label.length;
     }
     start = Math.max(0, start);

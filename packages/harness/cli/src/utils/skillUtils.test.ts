@@ -15,6 +15,7 @@ import { CONFIG_DIR, ENV_CLI_HOME } from '@qwen-code/core';
 const zipMocks = vi.hoisted(() => ({
   // Called by the mocked archive extractor: (zipPath, { dir }) => void.
   // Tests set this to populate the extraction directory.
+  // アーカイブ展開のモックから (zipPath, { dir }) => void の形で呼ばれる。
   extractImpl: vi.fn(
     async (
       _zipPath: string,
@@ -22,6 +23,7 @@ const zipMocks = vi.hoisted(() => ({
     ): Promise<void> => {},
   ),
   // Called by the mocked Downloader.download: (url, destPath) => void.
+  // Downloader.download のモックから (url, destPath) => void の形で呼ばれる。
   downloadImpl: vi.fn(
     async (_url: string, _destPath: string): Promise<void> => {},
   ),
@@ -76,6 +78,7 @@ describe('skillUtils', () => {
   describe('linkSkill', () => {
     it('should successfully link from a local directory', async () => {
       // Create a mock skill directory
+      // テスト用のスキルディレクトリを作る。
       const mockSkillSourceDir = path.join(tempDir, 'mock-skill-source');
       const skillSubDir = path.join(mockSkillSourceDir, 'test-skill');
       await fs.mkdir(skillSubDir, { recursive: true });
@@ -139,6 +142,7 @@ describe('skillUtils', () => {
       expect(requestConsent).toHaveBeenCalled();
 
       // Verify it was NOT linked
+      // リンクされていないことを確認する。
       const linkedPath = path.join(
         tempDir,
         `${CONFIG_DIR}/skills`,
@@ -151,6 +155,9 @@ describe('skillUtils', () => {
     it('should link a directory that is itself the skill package', async () => {
       // Install-style input: the source root holds SKILL.md directly, with no
       // <name>/ subdirectory. Skills roots are containers, but this is not one.
+      // インストール形式の入力。
+      // 取得元のルート直下に SKILL.md があり、<name>/ サブディレクトリはない。
+      // 通常のスキルルートは複数スキルの格納先だが、これは単独のスキル。
       const mockSkillSourceDir = path.join(tempDir, 'my-local-skill');
       await fs.mkdir(mockSkillSourceDir, { recursive: true });
       await fs.writeFile(
@@ -188,6 +195,7 @@ describe('skillUtils', () => {
 
   it('should successfully install from a local directory', async () => {
     // Create a mock skill directory
+    // テスト用のスキルディレクトリを作る。
     const mockSkillDir = path.join(tempDir, 'mock-skill-source');
     const skillSubDir = path.join(mockSkillDir, 'test-skill');
     await fs.mkdir(skillSubDir, { recursive: true });
@@ -313,6 +321,7 @@ describe('skillUtils', () => {
     expect(requestConsent).toHaveBeenCalled();
 
     // Verify it was NOT copied
+    // コピーされていないことを確認する。
     const installedPath = path.join(
       tempDir,
       `${CONFIG_DIR}/skills`,
@@ -407,6 +416,7 @@ describe('skillUtils', () => {
       expect(skills.length).toBe(1);
       expect(skills[0].name).toBe('deep-research');
       // Local archives are not downloaded.
+      // ローカルアーカイブはダウンロードしない。
       expect(zipMocks.downloadImpl).not.toHaveBeenCalled();
       expect(zipMocks.extractImpl).toHaveBeenCalledWith(
         localZip,
@@ -578,6 +588,7 @@ describe('skillUtils', () => {
     // skip: 现存失败
     it.skip('should successfully uninstall a skill even if its name was updated after linking', async () => {
       // 1. Create source skill
+      // ① 取得元のスキルを作る。
       const sourceDir = path.join(tempDir, 'source-skill');
       await fs.mkdir(sourceDir, { recursive: true });
       const skillMdPath = path.join(sourceDir, 'SKILL.md');
@@ -587,6 +598,7 @@ describe('skillUtils', () => {
       );
 
       // 2. Link it
+      // ② そのスキルへのリンクを作る。
       const skillsDir = path.join(tempDir, `${CONFIG_DIR}/skills`);
       await fs.mkdir(skillsDir, { recursive: true });
       const destPath = path.join(skillsDir, 'original-name');
@@ -597,12 +609,15 @@ describe('skillUtils', () => {
       );
 
       // 3. Update name in source
+      // ③ 取得元の名前を更新する。
       await fs.writeFile(
         skillMdPath,
         '---\nname: updated-name\ndescription: test\n---\nbody',
       );
 
       // 4. Uninstall by NEW name (this is the bug fix)
+      // ④ 新しい名前でアンインストールする。
+      // これが今回修正した動作。
       const result = await uninstallSkill('updated-name', 'user');
       expect(result).not.toBeNull();
       expect(result?.location).toBe(destPath);
@@ -617,6 +632,7 @@ describe('skillUtils', () => {
       const skillDir = path.join(skillsDir, 'test-skill-dir');
       await fs.mkdir(skillDir, { recursive: true });
       // No SKILL.md here
+      // ここに SKILL.md はない。
 
       const result = await uninstallSkill('test-skill-dir', 'user');
       expect(result?.location).toBe(skillDir);
@@ -627,6 +643,8 @@ describe('skillUtils', () => {
 
     // Workspace scope on purpose: it resolves through the mocked process.cwd(),
     // unlike user scope which goes through the cached global config dir.
+    // テストでは意図的にワークスペーススコープを使う。
+    // キャッシュ済みのグローバル設定ディレクトリを使うユーザースコープと違い、モックにした process.cwd() から解決されるため。
     it('never resolves to the skills root itself when a stray SKILL.md sits there', async () => {
       const skillsDir = path.join(tempDir, `${CONFIG_DIR}/skills`);
       const realSkillDir = path.join(skillsDir, 'keeper');
@@ -636,6 +654,7 @@ describe('skillUtils', () => {
         '---\nname: keeper\ndescription: must survive\n---\nbody',
       );
       // An installer dropped a skill package flat into the skills root.
+      // インストーラーがスキルのパッケージをスキルのルート直下に展開した場合。
       await fs.writeFile(
         path.join(skillsDir, 'SKILL.md'),
         '---\nname: a1\ndescription: flat install\n---\nbody',
@@ -644,6 +663,8 @@ describe('skillUtils', () => {
       // 'skills' is the basename of the root; before container semantics it was
       // a loadable skill whose location was <root>/SKILL.md, so uninstalling it
       // deleted the entire skills root.
+      // 'skills' はルートのディレクトリ名。
+      // ルートを格納先として扱う前は <root>/SKILL.md が読み込み可能なスキルとして扱われ、アンインストールでルート全体が消えていた。
       const result = await uninstallSkill(
         path.basename(skillsDir),
         'workspace',
@@ -678,6 +699,7 @@ describe('skillUtils', () => {
 
       // SkillDefinition.location for a symlinked skill is the path inside
       // the symlinked directory.
+      // シンボリックリンクを使ったスキルの SkillDefinition.location は、リンクしたディレクトリ内のパス。
       const skillLocation = path.join(linkedDir, 'SKILL.md');
 
       await safeDeleteSkill(skillLocation);

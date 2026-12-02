@@ -172,6 +172,9 @@ describe('Color Utils', () => {
   describe('Consistency between validation and resolution', () => {
     it('should have consistent behavior between isValidColor and resolveColor', () => {
       // Test that any color that isValidColor returns true for can be resolved
+      //
+      // 日本語
+      // isValidColor が true を返すすべての色を解決できることを検証する。
       const testColors = [
         '#ff0000',
         '#00ff00',
@@ -205,6 +208,9 @@ describe('Color Utils', () => {
       }
 
       // Test that invalid colors are consistently rejected
+      //
+      // 日本語
+      // 無効な色を一貫して拒否することを検証する。
       const invalidColors = [
         'invalidcolor',
         'notacolor',

@@ -21,6 +21,11 @@ import static org.assertj.core.api.Assertions.assertThat;
  * does not happen to produce in that test — have no other gate.
  * Every instance is written in the public shape and also checked, renamed
  * to camelCase, against the WebShell mirror, whose conditionals are copied.
+ *
+ * 有効例と無効例で Stage H のタスクスキーマを検証する。API 契約テストは実際にマッピングされた
+ * タスクルートの戻り値だけを確認するため、そこでたまたま生成されない task_cancel の各結果を含
+ * め、無効例にはほかの検証がない。各例は公開形式で記述し、名前をキャメルケースに変えて、
+ * 同じ条件を持つ WebShell 側のスキーマでも確認する。
  */
 class PlannedTaskContractTest {
     private static final OpenApiContract CONTRACT = OpenApiContract.load();
@@ -99,6 +104,8 @@ class PlannedTaskContractTest {
 
     // #13746 F2: only a child Session kind names its child Session, and the
     // name is a Session id.
+    // #13746 F2。自身の子セッションを示すのは子セッションの種別だけで、その名前はセッション ID
+    // である。
     @Test
     void onlyAChildTaskNamesItsChildSession() {
         for (String kind : List.of("child_agent", "workflow")) {
@@ -184,6 +191,8 @@ class PlannedTaskContractTest {
                 false);
         // Make the instance valid again before the unknown field lands,
         // or the check answers the cursor rule, not the schema rule.
+        // 未知のフィールドを追加する前に例を有効な状態に戻す。そうしないと、確認したいスキーマ規則より
+        // 先にカーソル規則が判定される。
         tasks.put("next_cursor", "cursor-1");
         tasks.put("unknown_field", "x");
         check("PublicTaskList", "task list with an unknown field", tasks,
@@ -209,6 +218,8 @@ class PlannedTaskContractTest {
                 events, false);
         // Make the instance valid again before the unknown field lands,
         // or the check answers the cursor rule, not the schema rule.
+        // 未知のフィールドを追加する前に例を有効な状態に戻す。そうしないと、確認したいスキーマ規則より
+        // 先にカーソル規則が判定される。
         events.put("next_cursor", "cursor-1");
         events.put("unknown_field", "x");
         check("PublicTaskEventList", "event list with an unknown field",
@@ -313,6 +324,9 @@ class PlannedTaskContractTest {
         // this gate also checks it without starting one. H4f serves cancel
         // as partial: 403 is both the tenant filter's refusal and
         // task_forbidden.
+        // API 契約テストは Spring コンテキスト内でこの宣言を確認するが、ここではコンテキストを起動せずに
+        // も確認する。H4f のキャンセルは部分対応として提供され、403 はテナントフィルターの拒否と
+        // task_forbidden の両方を表す。
         for (String operationId : List.of("cancelSessionTask",
                 "cancelWebShellTask")) {
             assertThat(CONTRACT.operation(operationId).status())
@@ -325,6 +339,8 @@ class PlannedTaskContractTest {
         }
         // H3 serves the events routes and H4f cancel: no schema-level flip
         // may demote them.
+        // イベントルートは H3 で、キャンセルは H4f で提供済みである。スキーマ側の切り替えで対応レベルを
+        // 下げてはならない。
         for (String operationId : List.of("listSessionTaskEvents",
                 "queryWebShellTaskEvents", "cancelSessionTask",
                 "cancelWebShellTask")) {
@@ -344,6 +360,7 @@ class PlannedTaskContractTest {
                 cancel, false);
         cancel.put("idempotencyKey", "key-1");
         // B12 of #12847: a trace-only request id, null or absent alike.
+        // #12847 の B12。トレースにだけ使う要求 ID は null でも省略でも同じである。
         cancel.put("requestId", "request-1");
         checkPublic("WebShellTaskCancelRequest", "cancel with a request id",
                 cancel, true);
@@ -403,7 +420,7 @@ class PlannedTaskContractTest {
                 .put("delivery_state", "pending").put("replayed", false);
     }
 
-    /** A task_cancel that will not be delivered again: delivery is blocked. */
+    /** A task_cancel that will not be delivered again: delivery is blocked. （再配送しない task_cancel。配送はブロックされている。） */
     private static ObjectNode settledCancel(String status) {
         return operation("task_cancel").put("task_id", "task-1")
                 .put("status", status).put("delivery_state", "blocked");
@@ -426,6 +443,12 @@ class PlannedTaskContractTest {
      * instead of silently widening every known type. The WebShell mirror must
      * carry the same property set and no other conditional's type, so the
      * guarantee holds on both surfaces.
+     *
+     * イベント種別固有の任意の付随フィールドを除き、すべての任意プロパティは既知の各種別の条件で必須
+     * または禁止に定める（設計 4.3）。各種別の最小の有効イベントをバリデーターに渡して確認するため、
+     * 禁止をどのように記述していても検査できる。条件を更新せずプロパティを追加すれば、すべての既知
+     * 種別が黙って拡張される前にここで失敗する。WebShell 側も同じプロパティ集合を持ち、ほかの条件の
+     * 種別が混じらないことを確認して、両インターフェースで同じ保証を保つ。
      */
     private void pinEventFieldTotality() {
         Map<String, Set<String>> companions = Map.of("state_changed",
@@ -495,7 +518,9 @@ class PlannedTaskContractTest {
         }
     }
 
-    /** Checks the public instance and its camelCase WebShell mirror. */
+    /** Checks the public instance and its camelCase WebShell mirror.
+     * 公開形式の例と、対応するキャメルケースの WebShell 形式の両方を検証する。
+     */
     private void check(String schema, String label, ObjectNode instance,
             boolean valid) {
         checkPublic(schema, label, instance, valid);
@@ -516,6 +541,9 @@ class PlannedTaskContractTest {
     /**
      * Renames a public instance to the WebShell shape: camelCase names, the
      * resource ID under its WebShell name, and no {@code object}.
+     *
+     * 公開形式の例を WebShell 用に変換する。名前をキャメルケースにし、リソース ID には WebShell
+     * 側の名前を使い、object は除く。
      */
     private static JsonNode webShell(JsonNode node, String id) {
         if (node.isArray()) {

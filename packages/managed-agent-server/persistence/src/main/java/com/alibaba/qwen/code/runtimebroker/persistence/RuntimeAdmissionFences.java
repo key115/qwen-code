@@ -27,6 +27,11 @@ import static com.alibaba.qwen.code.runtimebroker.persistence.JdbcRuntimeBinding
  * static and runs on the caller's {@link Connection}: this class owns no
  * transactions and no state, so transaction and lock ownership stay with
  * the repository wrappers and the existing callers.
+ *
+ * Harness の受付とフェンシングを処理し、共通のフェンスの用語を定義する（設計
+ * 2026-11-11-managed-binding-admission-fences）。すべてのメソッドは static で、呼び出し元の
+ * Connection を使う。このクラスは状態もトランザクションも所有しないため、トランザクションと
+ * ロックの所有権はリポジトリのラッパーと既存の呼び出し元に残る。
  */
 public final class RuntimeAdmissionFences {
     private RuntimeAdmissionFences() {
@@ -186,12 +191,15 @@ public final class RuntimeAdmissionFences {
         requireHarnessAdmission(connection, scope, harnessSessionId, authority, fence(false));
     }
 
-    /** What a Harness fence admits beyond ordinary new work. */
+    /** What a Harness fence admits beyond ordinary new work. （通常の新規処理に加えて Harness フェンスが許容するもの。） */
     enum HarnessFence {
         LEGACY_HOOK,
         RETIREMENT,
         CLEANUP,
-        /** Fences a shared binding by the admitted Runtime Session's own Harness Session. */
+        /** Fences a shared binding by the admitted Runtime Session's own Harness Session.
+         * 受付済みの Runtime セッション自身が属する Harness セッションに基づき、共有バインディングを
+         * フェンスする。
+         */
         RUNTIME_SESSION_OWNER
     }
 
@@ -208,6 +216,10 @@ public final class RuntimeAdmissionFences {
      * Lifecycle authority over a shared binding is fenced by the Runtime
      * Session's own Harness Session lifecycle claim: Hook placement and
      * cleanup proceed only while that claim matches.
+     *
+     * 共有バインディングへのライフサイクル権限は、Runtime セッション自身が属する Harness セッション
+     * のライフサイクル操作権でフェンスする。Hook の配置と後始末は、その操作権が一致する間だけ進め
+     * られる。
      */
     static void requireHarnessAdmission(Connection connection, RuntimeScope scope,
             String harnessSessionId, RuntimeLifecycleAuthority authority, Set<HarnessFence> fence) throws SQLException {
@@ -227,6 +239,7 @@ public final class RuntimeAdmissionFences {
         String claimLock = "";
         if (authority != null) {
             // Claim updates queue on the Session, independently of tenant placement.
+            // 操作権の更新は、テナントの配置ロックとは独立してセッション上で順番に処理する。
             claimLock = "H2".equals(connection.getMetaData().getDatabaseProductName())
                     ? " FOR UPDATE" : " FOR SHARE";
         }
@@ -311,7 +324,10 @@ public final class RuntimeAdmissionFences {
         }
     }
 
-    /** Whether any Runtime Session of the Harness Session was placed on a shared binding. */
+    /** Whether any Runtime Session of the Harness Session was placed on a shared binding.
+     * Harness セッションに属するいずれかの Runtime セッションが共有バインディングに配置されたか
+     * どうか。
+     */
     public static boolean hasSharedRuntimeSessions(Connection connection, String tenantId, String harnessSessionId)
             throws SQLException {
         try (PreparedStatement statement = connection.prepareStatement("SELECT " + REQUEST_COLUMNS_AS_B

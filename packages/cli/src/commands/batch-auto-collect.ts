@@ -10,6 +10,11 @@
 // polls the provider over plain HTTP and runs the same `collectTask` the CLI
 // runs — no model call, so waiting costs nothing. Retries are never
 // automatic: they bill again, so the notice only says how.
+// 対話セッションを開いている間、エージェントが用意した Batch タスクの結果を自動で回収する。
+// 起動時にも一度実行し、端末を閉じる前に送った分を拾う。
+// ローカルの記録を読み、通常の HTTP でプロバイダーへ問い合わせ、CLI と同じ collectTask を実行する。
+// モデルを呼び出さないので待機に料金はかからない。
+// 再試行は再び課金されるため自動化せず、通知には方法だけを示す。
 import fs from 'node:fs';
 import path from 'node:path';
 import type { BatchEndpoint } from './batch.js';
@@ -28,11 +33,16 @@ import { isWithinRoot } from '../config/path-comparison.js';
 
 export interface BatchAutoCollectOptions {
   /** Project root of this session; only its tasks are collected. */
+  // このセッションのプロジェクトルート。
+  // 回収するのはそのプロジェクトのタスクだけ。
   projectRoot: string;
   /** Shows one line in the session (an info notice). */
+  // セッションに情報通知を1行表示する。
   notify: (message: string) => void;
   /** Resolved on each pass that has a task due; throwing postpones polling
    * (and says so once). */
+  // 確認時刻に達したタスクがある走査ごとに解決する。
+  // 例外が出たらポーリングを延期し、その旨を一度だけ伝える。
   resolveEndpoint: () => BatchEndpoint;
   log?: (message: string) => void;
   env?: Record<string, string | undefined>;
@@ -42,6 +52,8 @@ export interface BatchAutoCollectOptions {
 
 // Local scans are cheap (a directory read); provider polls back off per task
 // because a batch can queue for hours.
+// ローカルの走査はディレクトリを読むだけなので負荷が小さい。
+// バッチが何時間も待機することがあるため、プロバイダーへの問い合わせ間隔はタスクごとに延ばす。
 const IDLE_SCAN_MS = 60_000;
 const FIRST_POLL_DELAY_MS = 60_000;
 const MAX_POLL_DELAY_MS = 5 * 60_000;
@@ -49,6 +61,7 @@ const MAX_LISTED = 3;
 
 export interface BatchAutoCollector {
   /** One pass; resolves to the delay before the next pass. */
+  // 1回分を処理し、次の処理までの待ち時間を返す。
   tick(): Promise<number>;
 }
 
@@ -60,11 +73,14 @@ const realPath = (p: string) => {
     resolved = path.resolve(p);
   }
   // Windows paths compare case-insensitively (`c:\` vs `C:\`).
+  // Windows のパスはドライブ文字などの大文字・小文字を区別せずに比較する。
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
 };
 
 /** The task belongs to this session: its root is the session root or below
  * it (the agent's shell may have run `qwen batch run` from a subdirectory). */
+// タスクのルートがセッションのルートと同じかその下なら、このセッションのタスクとして扱う。
+// エージェントのシェルがサブディレクトリから qwen batch run を実行した場合も含む。
 const belongsTo = (sessionRoot: string, taskRoot: string) =>
   isWithinRoot(realPath(taskRoot), realPath(sessionRoot));
 
@@ -82,6 +98,8 @@ const list = (names: string[]) =>
   (names.length > MAX_LISTED ? ` and ${names.length - MAX_LISTED} more` : '');
 
 /** One notice line for what a collect changed, or undefined if nothing did. */
+// 回収による変化を通知する1行を作る。
+// 変化がなければ undefined。
 export function describeCollect(summary: CollectSummary): string | undefined {
   if (summary.settled === 0 && summary.delivered.length === 0) {
     return undefined;
@@ -125,9 +143,11 @@ export function createBatchAutoCollector(
   const pollDelay = new Map<string, number>();
   // One-time warnings: a submission that cannot be reconciled, and a
   // session that cannot reach the Batch API at all.
+  // 照合できない送信と、Batch API 自体に到達できないセッションに対して、一度ずつ警告する。
   const warnedAmbiguous = new Set<string>();
   // Consecutive failed passes per task, and tasks already told why they are
   // not being collected (a switched endpoint or key, or repeated failures).
+  // タスクごとの連続失敗回数と、回収できない理由（エンドポイント・キーの切り替えや繰り返す失敗）をすでに知らせたタスクを記録する。
   const failures = new Map<string, number>();
   const warnedFailure = new Set<string>();
   let warnedNoEndpoint = false;
@@ -174,11 +194,14 @@ export function createBatchAutoCollector(
       );
     } catch (error) {
       // A partial collect still reports what it delivered.
+      // 一部しか回収できなくても、実際に渡せた結果を報告する。
       summary = (error as { summary?: CollectSummary }).summary;
       if (!summary) throw error;
       const partial = describeCollect(summary);
       // One that delivered nothing has nothing to report: keep throwing so the
       // pass counts as a failure and the user is told once it repeats.
+      // 何も渡せていなければ報告する成果はない。
+      // 例外を伝えてその回を失敗に数え、繰り返したときは利用者へ通知する。
       if (!partial) throw error;
       log(`batch auto-collect: ${task.id}: ${String(error)}`);
       options.notify(partial);
@@ -196,6 +219,8 @@ export function createBatchAutoCollector(
         // a line — logged rather than notified, because from here an archived
         // or hand-edited record is indistinguishable from a paid batch, and
         // `qwen batch list` is the surface that names it to the user.
+        // このビルドで解析できない記録は回収対象にならないので、ログに1行記録する。
+        // 保管済み・手編集の記録と課金済みのバッチをここでは区別できず、利用者向けには qwen batch list が該当の記録を示すため、ここでは通知を出さない。
         .list(records, (detail) =>
           log(`batch auto-collect: unreadable task record ${detail}`),
         )
@@ -208,6 +233,7 @@ export function createBatchAutoCollector(
       return IDLE_SCAN_MS;
     }
     // A task reconciled by hand since its warning is polled again.
+    // 警告後に手動で照合できたタスクは再びポーリングする。
     for (const task of tasks) {
       if (warnedAmbiguous.has(task.id) && !task.attempts.some(isAmbiguous)) {
         warnedAmbiguous.delete(task.id);
@@ -218,6 +244,8 @@ export function createBatchAutoCollector(
         (nextPollAt.get(task.id) ?? 0) <= now() &&
         // Already told the user to reconcile by hand; polling it would only
         // page through the provider's batch list every few minutes.
+        // 手動での照合をすでに案内した場合は再度ポーリングしない。
+        // 続けても数分おきにプロバイダーのバッチ一覧をたどるだけになる。
         !warnedAmbiguous.has(task.id),
     );
     if (due.length > 0 && now() >= nextResolveAt) {
@@ -225,6 +253,7 @@ export function createBatchAutoCollector(
       try {
         // Resolved per pass, not cached: the user may switch keys or
         // regions mid-session.
+        // セッション中にキーやリージョンが切り替わるため、キャッシュせず走査ごとに解決する。
         ep = options.resolveEndpoint();
       } catch (error) {
         nextResolveAt = now() + MAX_POLL_DELAY_MS;
@@ -244,6 +273,9 @@ export function createBatchAutoCollector(
           // Only a pass whose reconcile really ran and found nothing may
           // warn "may be billing" — not a lock held by a `run` still
           // submitting, not a transient network error.
+          // 別のエンドポイントやキーに固定されたタスクも他の失敗と同様に拒否し、セッションの設定が戻るまで確認間隔を延ばす。
+          // 「課金中の可能性あり」と警告できるのは実際に照合しても見つからなかった場合だけ。
+          // まだ送信中の run がロックを保持する場合や一時的なネットワーク障害は含めない。
           let reconciled = true;
           try {
             await collectOne(ep, task);
@@ -256,6 +288,8 @@ export function createBatchAutoCollector(
             // A switched endpoint or key lasts until the user switches back,
             // and three failed passes in a row are not a blip: say it once,
             // rather than leave the user waiting for a notice that cannot come.
+            // キーやエンドポイントの切り替えは戻すまで続くし、3回連続の失敗は一時的な揺らぎともいえない。
+            // 届かない通知をいつまでも待たせないよう、一度だけ理由を伝える。
             if (
               (/was submitted (to|with)/.test(message) || failed >= 3) &&
               !warnedFailure.has(task.id)
@@ -276,6 +310,8 @@ export function createBatchAutoCollector(
 
     // Only future polls of tasks still being polled shorten the wait; a
     // stale timestamp (a warned task, a pass with no endpoint) must not.
+    // 次の走査までの待ち時間を縮めるのは、継続してポーリングするタスクの将来の実行時刻だけ。
+    // 警告済みのタスクやエンドポイントのない走査に残った過去の時刻は使わない。
     const upcoming = tasks
       .filter((task) => !warnedAmbiguous.has(task.id))
       .map((task) => nextPollAt.get(task.id))
@@ -293,6 +329,9 @@ export function createBatchAutoCollector(
  * pass immediately (startup catch-up), then as `tick` asks. Never keeps the
  * process alive and never throws into the caller.
  */
+// プロセスの生存中、unref したタイマーで結果を回収する。
+// 起動直後に未回収分を確認し、以降は tick が返す間隔で実行する。
+// この処理だけでプロセスを生存させず、例外を呼び出し側に伝えない。
 export function startBatchAutoCollect(options: BatchAutoCollectOptions): void {
   const collector = createBatchAutoCollector(options);
   const run = async () => {

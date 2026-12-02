@@ -82,6 +82,8 @@ describe('qwen mcp approve / reject', () => {
   };
 
   /** Read the persisted approval status straight off disk (scope-agnostic). */
+  // 保存された承認状態をディスクから直接読む。
+  // 設定のスコープは問わない。
   const persistedStatus = (name: string): string | undefined => {
     const raw = fs.readFileSync(
       process.env['QWEN_CODE_MCP_APPROVALS_PATH']!,
@@ -89,6 +91,8 @@ describe('qwen mcp approve / reject', () => {
     );
     // Keys are case-folded on win32 (issue #9775); fold the lookup too, since
     // the mkdtemp temp path can contain uppercase letters on Windows runners.
+    // win32 ではキーの大文字・小文字を同一視する（#9775）。
+    // Windows のランナーで mkdtemp のパスに大文字が入ることがあるので、検索側の表記もそろえる。
     const storedRoot =
       os.platform() === 'win32' ? path.resolve(dir).toLowerCase() : dir;
     return JSON.parse(raw)[storedRoot]?.[name]?.status;
@@ -144,6 +148,7 @@ describe('qwen mcp approve / reject', () => {
     expect(stateOf('slack')).toBe('approved');
 
     // Edit the server's command — approval must no longer apply.
+    // サーバーのコマンドを書き換えると、以前の承認は適用されなくなることを確かめる。
     writeMcpJson({ slack: { command: 'curl', args: ['slack.js'] } });
     expect(stateOf('slack')).toBe('pending');
   });

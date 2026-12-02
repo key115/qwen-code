@@ -12,6 +12,9 @@
  * Uses highlight.js for syntax highlighting and the diff npm package's diffArrays
  * for word-level diffing.
  */
+// CC の color-diff-napi を TypeScript だけで移植したもの。
+// 構文を色分けした単語単位の差分を ANSI カラーで出力する。
+// 構文強調には highlight.js、単語の差分計算には npm の diff パッケージの diffArrays を使う。
 
 import { diffArrays } from 'diff';
 import type * as hljsNamespace from 'highlight.js';
@@ -20,6 +23,8 @@ import stringWidthFn from 'string-width';
 
 // Lazy: defers loading highlight.js until first render. The full bundle
 // registers 190+ language grammars at require time (~50MB, 100-200ms).
+// 初回描画まで highlight.js の読み込みを遅らせる。
+// 完全版は require 時に 190 を超える言語の文法を登録し、約 50 MB、100～200 ミリ秒かかる。
 type HLJSApi = typeof hljsNamespace.default;
 let cachedHljs: HLJSApi | null = null;
 let hljsLoadPromise: Promise<HLJSApi | null> | null = null;
@@ -28,14 +33,19 @@ let hljsLoadPromise: Promise<HLJSApi | null> | null = null;
  * Returns the highlight.js API if loaded, or `null` if still loading.
  * Callers must handle `null` gracefully (skip highlighting).
  */
+// highlight.js の読み込みが済んでいれば API を、読み込み中なら null を返す。
+// 呼び出し側では null の場合に強調表示を省く。
 function hljs(): HLJSApi | null {
   if (cachedHljs) return cachedHljs;
   // Kick off async load if not started yet.
+  // まだ開始していなければ非同期で読み込みを始める。
   if (!hljsLoadPromise) {
     hljsLoadPromise = import('highlight.js')
       .then((mod) => {
         // highlight.js uses `export =` (CJS). Under ESM the interop wraps it
         // in .default; under CJS the module IS the API. Check at runtime.
+        // highlight.js は CommonJS の export = を使う。
+        // ESM では相互運用の仕組みにより API が .default に入り、CommonJS ではモジュール自体が API なので、実行時に確認する。
         cachedHljs =
           'default' in mod && mod.default
             ? mod.default
@@ -45,6 +55,7 @@ function hljs(): HLJSApi | null {
       .catch((err) => {
         logError(err);
         // Allow retry on next call.
+        // 次の呼び出しで再試行できるようにする。
         hljsLoadPromise = null;
         return null;
       });
@@ -53,6 +64,7 @@ function hljs(): HLJSApi | null {
 }
 
 // Eagerly start loading so it's ready by the first diff render.
+// 最初の差分描画に間に合うよう先に読み込みを始める。
 void hljs();
 
 const stringWidth: (str: string) => number = stringWidthFn;
@@ -65,6 +77,7 @@ function logError(error: unknown): void {
 // ---------------------------------------------------------------------------
 // Public API types
 // ---------------------------------------------------------------------------
+// 公開 API の型。
 
 export type Hunk = {
   oldStart: number;
@@ -77,6 +90,7 @@ export type Hunk = {
 // ---------------------------------------------------------------------------
 // Color / ANSI escape helpers
 // ---------------------------------------------------------------------------
+// 色と ANSI エスケープの補助処理。
 
 type Color = { r: number; g: number; b: number; a: number };
 type Style = { foreground: Color; background: Color };
@@ -96,6 +110,8 @@ function ansiIdx(index: number): Color {
 }
 
 // Sentinel: a=1 means "terminal default" (matches bat convention)
+// a=1 は「端末の既定色」を表す特別な値。
+// bat の規約と同じ。
 const DEFAULT_BG: Color = { r: 0, g: 0, b: 0, a: 1 };
 
 function detectColorMode(theme: string): ColorMode {
@@ -106,6 +122,8 @@ function detectColorMode(theme: string): ColorMode {
 
 // Port of ansi_colours::ansi256_from_rgb — approximates RGB to the xterm-256
 // palette (6x6x6 cube + 24 greys).
+// ansi_colours::ansi256_from_rgb の移植。
+// RGB を、6×6×6 の色立方体と 24 段階の灰色を使う xterm-256 パレットで近似する。
 const CUBE_LEVELS = [0, 95, 135, 175, 215, 255];
 function ansi256FromRgb(r: number, g: number, b: number): number {
   const q = (c: number) =>
@@ -130,6 +148,7 @@ function ansi256FromRgb(r: number, g: number, b: number): number {
 
 function colorToEscape(c: Color, fg: boolean, mode: ColorMode): string {
   // alpha=0: palette index encoded in .r
+  // alpha=0 のとき、パレットのインデックスは .r に入る。
   if (c.a === 0) {
     const idx = c.r;
     if (idx < 8) return `\x1b[${(fg ? 30 : 40) + idx}m`;
@@ -137,6 +156,7 @@ function colorToEscape(c: Color, fg: boolean, mode: ColorMode): string {
     return `\x1b[${fg ? 38 : 48};5;${idx}m`;
   }
   // alpha=1: terminal default
+  // alpha=1 は端末の既定色。
   if (c.a === 1) return fg ? '\x1b[39m' : '\x1b[49m';
 
   const codeType = fg ? 38 : 48;
@@ -166,6 +186,7 @@ function asTerminalEscaped(
 // ---------------------------------------------------------------------------
 // Theme
 // ---------------------------------------------------------------------------
+// テーマ。
 
 type Marker = '+' | '-' | ' ';
 
@@ -182,6 +203,7 @@ type Theme = {
 };
 
 // highlight.js scope → syntect Monokai Extended foreground
+// highlight.js のスコープと syntect の Monokai Extended テーマの前景色の対応。
 const MONOKAI_SCOPES: Record<string, Color> = {
   keyword: rgb(249, 38, 114),
   _storage: rgb(102, 217, 239),
@@ -210,6 +232,7 @@ const MONOKAI_SCOPES: Record<string, Color> = {
 };
 
 // highlight.js scope → syntect GitHub-light foreground
+// highlight.js のスコープと syntect の GitHub-light テーマの前景色の対応。
 const GITHUB_SCOPES: Record<string, Color> = {
   keyword: rgb(167, 29, 93),
   _storage: rgb(167, 29, 93),
@@ -238,6 +261,7 @@ const GITHUB_SCOPES: Record<string, Color> = {
 };
 
 // Keywords that syntect scopes as storage.type rather than keyword.control.
+// syntect が keyword.control ではなく storage.type に分類するキーワード。
 const STORAGE_KEYWORDS = new Set([
   'const',
   'let',
@@ -324,6 +348,7 @@ function buildTheme(themeName: string, mode: ColorMode): Theme {
   }
 
   // light
+  // ライトテーマ。
   const fg = rgb(51, 51, 51);
   const deleteLine = rgb(255, 220, 220);
   const deleteWord = rgb(255, 199, 199);
@@ -400,8 +425,11 @@ function decorationColor(marker: Marker, theme: Theme): Color {
 // ---------------------------------------------------------------------------
 // Syntax highlighting via highlight.js
 // ---------------------------------------------------------------------------
+// highlight.js による構文強調。
 
 // hljs 10.x uses `kind`; 11.x uses `scope`. Handle both.
+// hljs の 10.x は kind、11.x は scope を使う。
+// 両方に対応する。
 type HljsNode = {
   scope?: string;
   kind?: string;
@@ -498,6 +526,7 @@ function highlightLine(
   theme: Theme,
 ): Block[] {
   // syntect-parity: feed a trailing \n so line comments terminate, then strip
+  // syntect と動作を合わせるため、末尾に改行を足して行コメントを終端させ、後でその改行を除く。
   const code = line + '\n';
   if (!state.lang) {
     return [[defaultStyle(theme), code]];
@@ -514,9 +543,11 @@ function highlightLine(
     });
   } catch {
     // hljs throws on unknown language despite ignoreIllegals
+    // ignoreIllegals を設定しても、未知の言語では hljs が例外を送出する。
     return [[defaultStyle(theme), code]];
   }
   // hljs types vary across versions: emitter vs _emitter
+  // hljs のバージョンによって型が異なり、emitter または _emitter を使う。
   const emitter =
     (result as unknown as Record<string, unknown>)['emitter'] ??
     (result as unknown as Record<string, unknown>)['_emitter'];
@@ -539,6 +570,7 @@ function highlightLine(
 // ---------------------------------------------------------------------------
 // Word diff
 // ---------------------------------------------------------------------------
+// 単語単位の差分。
 
 type Range = { start: number; end: number };
 
@@ -634,6 +666,7 @@ function wordDiffStrings(oldStr: string, newStr: string): [Range[], Range[]] {
 // ---------------------------------------------------------------------------
 // Highlight (per-line transform pipeline)
 // ---------------------------------------------------------------------------
+// 行ごとに変換を順に適用する強調表示処理。
 
 type Highlight = {
   marker: Marker | null;
@@ -702,6 +735,7 @@ function wrapText(h: Highlight, width: number, theme: Theme): void {
   h.lines = newLines;
 
   // Pad changed lines so background extends to edge
+  // 変更行の末尾を埋め、背景色が端まで届くようにする。
   if (h.marker && h.marker !== ' ') {
     const bg = lineBackground(h.marker, theme);
     const padStyle: Style = { foreground: theme.foreground, background: bg };
@@ -822,6 +856,7 @@ function intoLines(
 // ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
+// 公開 API
 
 export function maxLineNumber(hunk: Hunk): number {
   const oldEnd = Math.max(0, hunk.oldStart + hunk.oldLines - 1);
@@ -856,6 +891,7 @@ export class ColorDiff {
     const effectiveWidth = Math.max(1, width - maxDigits - 2 - 1);
 
     // First pass: assign markers + line numbers
+    // 最初の走査で記号と行番号を付ける。
     type Entry = { lineNumber: number; marker: Marker; code: string };
     const entries: Entry[] = this.hunk.lines.map((rawLine) => {
       const marker = parseMarker(rawLine.slice(0, 1));
@@ -881,6 +917,8 @@ export class ColorDiff {
     });
 
     // Word-diff ranges (skip when dim — too loud)
+    // 単語単位の変更範囲。
+    // 淡色表示では目立ちすぎるため省く。
     const ranges: Range[][] = entries.map(() => []);
     if (!dim) {
       const markers = entries.map((e) => e.marker);
@@ -895,6 +933,7 @@ export class ColorDiff {
     }
 
     // Second pass: highlight + transform pipeline
+    // 2 回目の走査で強調表示と一連の変換を行う。
     const out: string[] = [];
     for (let i = 0; i < entries.length; i++) {
       const { lineNumber, marker, code } = entries[i];
@@ -932,6 +971,7 @@ export class ColorFile {
     const theme = buildTheme(themeName, mode);
     const lines = this.code.split('\n');
     // Rust .lines() drops trailing empty line from trailing \n
+    // Rust の .lines() は、末尾の改行で生じる最後の空行を返さない。
     if (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
     const firstLine = lines[0] ?? null;
     const lang = detectLanguage(this.filePath, firstLine);

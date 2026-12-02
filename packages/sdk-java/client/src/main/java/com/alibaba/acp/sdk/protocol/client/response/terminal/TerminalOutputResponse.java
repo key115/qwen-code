@@ -11,6 +11,7 @@ public class TerminalOutputResponse extends Response<TerminalOutputResponseResul
         private TerminalExitStatus exitStatus;
 
         // Getters and setters
+        // ゲッターとセッター
         public String getOutput() {
             return output;
         }
@@ -40,6 +41,7 @@ public class TerminalOutputResponse extends Response<TerminalOutputResponseResul
             private String signal;
 
             // Getters and setters
+            // ゲッターとセッター
             public Long getExitCode() {
                 return exitCode;
             }

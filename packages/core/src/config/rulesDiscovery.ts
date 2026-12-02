@@ -13,6 +13,17 @@
 // - Rules WITH `paths:` are deferred and injected on-demand when the model
 //   reads or edits a matching file (turn-level lazy loading).
 // - HTML comments are stripped to save tokens.
+//
+// 日本語
+// パスに基づくコンテキストルールの挿入。
+//
+// 任意の YAML フロントマターを持つ .qwen/rules/ のファイルを、再帰的に探す。
+// ルールは `paths:` の glob パターンで対象のファイルパスを宣言する。
+//
+// `paths:` のないルールは、セッション開始時に常に読み込む。
+// `paths:` のあるルールは後回しにし、モデルが一致するファイルを
+// 読み取るか編集したターンで必要に応じて挿入する。
+// トークンを節約するため、HTML コメントは取り除く。
 
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
@@ -29,6 +40,9 @@ const logger = createDebugLogger('RULES_DISCOVERY');
 // ─────────────────────────────────────────────────────────────────────────────
 // Types
 // ─────────────────────────────────────────────────────────────────────────────
+//
+// 日本語
+// 型。
 
 export interface RuleFile {
   filePath: string;
@@ -40,30 +54,36 @@ export interface RuleFile {
    * the project, where a path relative to the project root would be a stack of
    * `../` segments: an extension's rule is shown as `<extension>:rules/<file>`
    * so the model — and anyone reading a transcript — can tell whose rule it is.
+   *
+   * 日本語
+   * プロンプト上のルールの表示名。プロジェクトの外にあり、ルートからの相対パスでは `../` が何段も並ぶルールに設定する。拡張機能のルールは `<extension>:rules/<file>` と表示し、モデルやトランスクリプトを読む人が提供元を識別できるようにする。
    */
   displayPath?: string;
 }
 
-/** An active extension's rules directory, as `loadRules` reads it. */
+/** An active extension's rules directory, as `loadRules` reads it. （`loadRules` が読む、有効な拡張機能のルールディレクトリ。） */
 export interface ExtensionRuleSource {
-  /** Extension name, used to label the rules it contributes. */
+  /** Extension name, used to label the rules it contributes. （拡張機能が提供するルールの表示に使う、拡張機能名。） */
   name: string;
-  /** Absolute path of the extension's `rules/` directory. */
+  /** Absolute path of the extension's `rules/` directory. （拡張機能の `rules/` ディレクトリの絶対パス。） */
   dir: string;
 }
 
 export interface LoadRulesResponse {
-  /** Formatted baseline rules (no `paths:`) for the system prompt. */
+  /** Formatted baseline rules (no `paths:`) for the system prompt. （システムプロンプト用に整形した、`paths:` のない常時適用ルール。） */
   content: string;
-  /** Number of baseline rules injected at session start. */
+  /** Number of baseline rules injected at session start. （セッション開始時に挿入した常時適用ルールの件数。） */
   ruleCount: number;
-  /** Conditional rules (with `paths:`) for turn-level lazy injection. */
+  /** Conditional rules (with `paths:`) for turn-level lazy injection. （ターンごとに必要になってから挿入する、`paths:` 付きの条件付きルール。） */
   conditionalRules: RuleFile[];
   /**
    * Extension rules that were dropped for having no `paths:`, by display path.
    * An extension's rule is conditional-only: a baseline one would be resident
    * on every request, which is the cost this mechanism exists to avoid
    * (#12030). Surfaced so the author is told rather than left guessing.
+   *
+   * 日本語
+   * `paths:` がないため除外した拡張機能ルールの、表示用パスごとの一覧。拡張機能は条件付きのルールだけを提供できる。常時適用のものを受け入れると全リクエストに入り、この仕組みで避けたい費用が発生する（#12030）。除外理由が作成者に分かるよう表示する。
    */
   ignoredExtensionRules: string[];
 }
@@ -71,12 +91,18 @@ export interface LoadRulesResponse {
 // ─────────────────────────────────────────────────────────────────────────────
 // Parsing
 // ─────────────────────────────────────────────────────────────────────────────
+//
+// 日本語
+// 解析。
 
 const FRONTMATTER_REGEX = /^---\n([\s\S]*?)\n---(?:\n|$)([\s\S]*)$/;
 
 /**
  * Parse a rule file's YAML frontmatter and body content.
  * Returns null if the file has no usable content after processing.
+ *
+ * 日本語
+ * ルールファイルの YAML フロントマターと本文を解析する。処理後に使える内容がなければ null を返す。
  */
 export function parseRuleFile(
   rawContent: string,
@@ -122,10 +148,16 @@ export function parseRuleFile(
 // ─────────────────────────────────────────────────────────────────────────────
 // Directory scanning (recursive)
 // ─────────────────────────────────────────────────────────────────────────────
+//
+// 日本語
+// ディレクトリを再帰的に走査する。
 
 /**
  * Recursively collect all .md file paths under a directory.
  * Returns sorted absolute paths for deterministic ordering.
+ *
+ * 日本語
+ * ディレクトリ配下の .md ファイルのパスを再帰的に収集する。順序が常に同じになるよう、並べ替えた絶対パスを返す。
  */
 async function collectMdFiles(dir: string): Promise<string[]> {
   let entries;
@@ -151,7 +183,12 @@ async function collectMdFiles(dir: string): Promise<string[]> {
  * Discover and load rule files from a single `.qwen/rules/` directory.
  * Scans recursively; files are sorted alphabetically for deterministic ordering.
  *
+ *
+ * 日本語
+ * 一つの `.qwen/rules/` ディレクトリからルールファイルを検出して読み込む。再帰的に走査し、順序を一定にするためファイルを名前順に並べる。
  * @param excludes - Glob patterns to skip (matched against absolute paths).
+ *
+ * 除外する glob パターン。絶対パスに対して照合する。
  */
 async function loadRulesFromDir(
   rulesDir: string,
@@ -163,9 +200,17 @@ async function loadRulesFromDir(
   // Sort for deterministic ordering. Use Array.sort() default (UTF-16 code
   // point comparison) rather than localeCompare — locale-dependent sorting
   // can produce different orders on machines with different locales.
+  //
+  // 日本語
+  // 常に同じ順序になるように並べる。Array.sort() の既定の比較（UTF-16 の
+  // コード単位の比較）を使う。localeCompare では
+  // マシンのロケールによって順序が変わり得る。
   allPaths.sort();
 
   // Compile exclude matchers once
+  //
+  // 日本語
+  // 除外パターンの照合関数を一度だけ組み立てる。
   const excludeMatchers =
     excludes.length > 0 ? excludes.map((p) => picomatch(p, { dot: true })) : [];
 
@@ -173,6 +218,9 @@ async function loadRulesFromDir(
 
   for (const filePath of allPaths) {
     // Gap 2: check excludes
+    //
+    // 日本語
+    // ギャップ2。除外パターンを確認する。
     if (excludeMatchers.some((m) => m(filePath))) {
       logger.debug(`Excluding rule by setting: ${filePath}`);
       continue;
@@ -195,10 +243,16 @@ async function loadRulesFromDir(
 // ─────────────────────────────────────────────────────────────────────────────
 // Formatting
 // ─────────────────────────────────────────────────────────────────────────────
+//
+// 日本語
+// 整形。
 
 /**
  * Format loaded rules into a single string with source markers,
  * consistent with the `--- Context from: ... ---` format used for QWEN.md.
+ *
+ * 日本語
+ * 読み込んだルールを、取得元の印を含む一つの文字列にまとめる。QWEN.md の `--- Context from: ... ---` と同じ形式に揃える。
  */
 export function formatRules(rules: RuleFile[], projectRoot: string): string {
   return rules
@@ -212,6 +266,12 @@ export function formatRules(rules: RuleFile[], projectRoot: string): string {
       // system prompt. Glob patterns in `paths:` use forward slashes, so
       // display paths should match — otherwise Windows shows `.qwen\rules\foo.md`
       // and Linux shows `.qwen/rules/foo.md`, which is confusing in diffs/tests.
+      //
+      // 日本語
+      // OS が違ってもシステムプロンプトの表示が一致するよう、スラッシュに統一する。
+      // `paths:` の glob パターンもスラッシュを使うため、表示用のパスも揃える。
+      // 揃えないと Windows は `.qwen\rules\foo.md`、Linux は
+      // `.qwen/rules/foo.md` を表示し、差分やテストが分かりにくくなる。
       const displayPath = rawDisplayPath.replace(/\\/g, '/');
       return (
         `--- Rule from: ${displayPath} ---\n` +
@@ -225,6 +285,9 @@ export function formatRules(rules: RuleFile[], projectRoot: string): string {
 // ─────────────────────────────────────────────────────────────────────────────
 // ConditionalRulesRegistry (Gap 3: turn-level lazy loading)
 // ─────────────────────────────────────────────────────────────────────────────
+//
+// 日本語
+// ConditionalRulesRegistry。ギャップ3に対応し、ターン単位で必要になってから読み込む。
 
 interface CompiledRule {
   rule: RuleFile;
@@ -237,6 +300,10 @@ interface CompiledRule {
  *
  * Each rule is injected at most once per session. Patterns are pre-compiled
  * with picomatch for efficient repeated matching.
+ *
+ * 日本語
+ * 条件付きルールを保持するレジストリ。モデルがルールの `paths:` に合うファイルにアクセスすると、その場で挿入する。
+ * 各ルールはセッション内で最大一度だけ挿入する。繰り返す照合を効率化するため、picomatch でパターンを事前にコンパイルする。
  */
 export class ConditionalRulesRegistry {
   private readonly compiledRules: CompiledRule[];
@@ -259,13 +326,23 @@ export class ConditionalRulesRegistry {
    * injected yet. Matched rules are marked as consumed and their formatted
    * content is returned for injection into the conversation context.
    *
+   *
+   * 日本語
+   * まだ挿入していない条件付きルールのいずれかに、ファイルパスが一致するか調べる。一致したルールは使用済みにし、会話のコンテキストに挿入できるよう整形して返す。
    * @param filePath - Absolute path of the file being accessed.
+   *
+   * アクセス対象ファイルの絶対パス。
    * @returns Formatted rule content, or undefined if no new rules match.
+   *
+   * 整形済みのルール本文。新しく一致するものがなければ undefined。
    */
   async matchAndConsume(filePath: string): Promise<string | undefined> {
     if (this.compiledRules.length === 0) return undefined;
 
     // Resolve symlinks and check both original and realpath-resolved paths
+    //
+    // 日本語
+    // シンボリックリンクを解決し、元のパスと realpath で解決したパスの両方を確認する。
     const relativePaths = await resolveSymlinkAwareRelativePaths(
       filePath,
       this.projectRoot,
@@ -304,6 +381,9 @@ export class ConditionalRulesRegistry {
 // ─────────────────────────────────────────────────────────────────────────────
 // Main entry point
 // ─────────────────────────────────────────────────────────────────────────────
+//
+// 日本語
+// 主な入口。
 
 /**
  * Load rules from both global (`~/.qwen/rules/`) and project-level
@@ -313,9 +393,19 @@ export class ConditionalRulesRegistry {
  * injection into the system prompt. Conditional rules (with `paths:`) are
  * returned separately in `conditionalRules` for turn-level lazy loading.
  *
+ *
+ * 日本語
+ * グローバル（`~/.qwen/rules/`）とプロジェクト（`.qwen/rules/`）の両方からルールを読み込む。
+ * `paths:` のない常時適用ルールは、システムプロンプトにすぐ挿入できるよう `content` で返す。`paths:` 付きの条件付きルールは、ターン内で必要になってから読み込めるよう `conditionalRules` で別に返す。
  * @param projectRoot - Absolute path to the project root (git root or CWD).
+ *
+ * Git のルートまたは現在の作業ディレクトリを示す絶対パス。
  * @param folderTrust - Whether the project folder is trusted.
+ *
+ * プロジェクトフォルダーが信頼済みかどうか。
  * @param excludes - Glob patterns to skip (matched against absolute paths).
+ *
+ * 除外する glob パターン。絶対パスに対して照合する。
  */
 export async function loadRules(
   projectRoot: string,
@@ -328,6 +418,9 @@ export async function loadRules(
   const allRules: RuleFile[] = [];
 
   // 1. Global rules: <QWEN_HOME or ~/.qwen>/rules/
+  //
+  // 日本語
+  // 1. グローバルのルール。<QWEN_HOME または ~/.qwen>/rules/。
   const globalRulesDir = path.join(Storage.getGlobalQwenDir(), 'rules');
   const globalRules = await loadRulesFromDir(globalRulesDir, excludes);
   allRules.push(...globalRules);
@@ -335,6 +428,10 @@ export async function loadRules(
 
   // 2. Project-level rules: <projectRoot>/.qwen/rules/  (trusted only)
   //    Skip if it resolves to the same directory as global rules.
+  //
+  // 日本語
+  // 2. プロジェクトのルール。<projectRoot>/.qwen/rules/。信頼済みの場合のみ。
+  // グローバルルールと同じディレクトリに解決されたら省く。
   if (folderTrust) {
     const projectRulesDir = path.join(projectRoot, QWEN_DIR, 'rules');
     if (path.resolve(projectRulesDir) !== path.resolve(globalRulesDir)) {
@@ -362,6 +459,22 @@ export async function loadRules(
   //    and an ungated context file, so requiring project trust for the one
   //    mechanism that is strictly cheaper and narrower than the context file
   //    would push authors back to the expensive path.
+  //
+  // 日本語
+  // 3. 有効な拡張機能のルール。<extensionPath>/rules/。条件付きだけが対象。
+  //
+  // 拡張機能の `contextFileName` は、関連性にかかわらず、
+  // その拡張が有効なセッションの全リクエストに連結される。9件で
+  // 9,989トークン、あるセッションの常時コンテキストの65%を占めた（#12030）。
+  // 条件付きのままならルールの方が低コスト。拡張機能の常時適用ルールは、
+  // 新しい仕組みでも同じ負担を生むため、
+  // 読み込まずに除外し、そのことを報告する。
+  //
+  // `folderTrust` による判定はしない。拡張機能はユーザーが明示的に導入し、
+  // すでに MCP サーバー、コマンド、スキル、
+  // 信頼判定の対象外のコンテキストファイルを提供できる。
+  // それより費用が少なく対象も狭いルールにプロジェクトの信頼を求めると、
+  // 作成者が費用の大きい方法に戻ってしまう。
   const ignoredExtensionRules: string[] = [];
   for (const source of extensionRuleSources) {
     const extensionRules = await loadRulesFromDir(source.dir, excludes);
@@ -386,6 +499,9 @@ export async function loadRules(
   }
 
   // Split into baseline (no paths) and conditional (has paths)
+  //
+  // 日本語
+  // `paths` のない常時適用ルールと、`paths` のある条件付きルールに分ける。
   const baselineRules: RuleFile[] = [];
   const conditionalRules: RuleFile[] = [];
   for (const rule of allRules) {

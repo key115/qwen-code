@@ -16,6 +16,9 @@ import java.util.Set;
 /**
  * Per-Session policy selection and management guards: model, approval,
  * MCP and extension configuration.
+ *
+ * 日本語
+ * Session ごとのポリシー選択と管理操作の条件。モデル、承認、MCP、拡張機能の設定を扱う。
  */
 public interface SessionPolicyStore {
     public default Map<String, WebShellModelContext> findModelContexts(
@@ -46,6 +49,10 @@ public interface SessionPolicyStore {
      * the Workspace can never admit extension pins (external storage).
      * Read-only: takes no Workspace locks, so an omitted default selection
      * keeps its tenant-scan lock order until admission.
+     *
+     * 日本語
+     * Workspace を新規作成する場合のツールプロファイルを解決する。外部ストレージなど拡張の固定参照を受け付けられない場合は null。
+     * 読み取り専用で Workspace をロックしないため、選択が省略された既定の場合も受理まではテナント走査のロック順序を保つ。
      */
     public default String creationToolProfile(String tenantId, String actorId,
             String agentId, String requestedRevision, String workspaceId) {

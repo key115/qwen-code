@@ -18,6 +18,7 @@ import {
 import { InputEvent } from './events/input-event.js';
 
 /** Helper: parse a raw string and return the first ParsedKey. */
+// 未加工の文字列を解析し、最初の ParsedKey を返す補助関数。
 function parse(raw: string): ParsedKey {
   const [keys] = parseMultipleKeypresses(INITIAL_STATE, raw);
   const first = keys[0];
@@ -93,6 +94,8 @@ describe('parseKeypress – Kitty CSI u text codepoints', () => {
   it('restores a single CJK character sent as CSI u (IME commit path)', () => {
     // A terminal may encode text as CSI u. This verifies decoding that input,
     // independently of which keyboard protocol flags the terminal requires.
+    // 端末は CSI u でテキストを符号化することがある。
+    // 端末が必要とするキーボードプロトコルのフラグとは独立に、その入力をデコードできるかを検証する。
     const key = parse('\x1b[19968u');
     expect(key.name).toBe('一');
     expect(key.ctrl).toBe(false);
@@ -102,6 +105,8 @@ describe('parseKeypress – Kitty CSI u text codepoints', () => {
 
   it('restores a CJK character with a NumLock-modified modifier param', () => {
     // modifier 129 = 1 + NumLock bit (128); the bit is stripped before decode
+    // 修飾値 129 は 1 に NumLock のビット（128）を加えたもの。
+    // デコード前にこのビットを取り除く。
     const key = parse('\x1b[19968;129u');
     expect(key.name).toBe('一');
     expect(new InputEvent(key).input).toBe('一');
@@ -122,6 +127,8 @@ describe('parseKeypress – Kitty CSI u text codepoints', () => {
   it('still swallows unmapped Kitty functional keys in the private-use block', () => {
     // 57358 = CAPS_LOCK (mapped to undefined on purpose); 57450 sits in the
     // PUA functional-key block without an individual mapping.
+    // 57358 は CAPS_LOCK で、意図的に undefined に対応付ける。
+    // 57450 は私用領域のファンクションキーブロック内にあるが、個別の割り当てはない。
     expect(parse('\x1b[57358u').name).toBeUndefined();
     const unmapped = parse('\x1b[57450u');
     expect(unmapped.name).toBeUndefined();
@@ -146,14 +153,15 @@ describe('parseKeypress – legacy ESC+letter meta keys', () => {
     const key = parse('\x1bb');
     // Note: iTerm natural text editing maps ESC+b to left arrow with meta,
     // but the underlying parsed name should still be captured
+    // iTerm のナチュラルテキスト編集では ESC+b が Meta 付き左矢印に割り当てられるが、解析で得た元のキー名は引き続き取得できる必要がある。
     expect(key.meta).toBe(true);
-    expect(key.name).toBe('left'); // remapped by iTerm handler
+    expect(key.name).toBe('left'); // remapped by iTerm handler（iTerm のハンドラーで再割り当てされる。）
   });
 
   it('should parse ESC+f as meta=true, name="f"', () => {
     const key = parse('\x1bf');
     expect(key.meta).toBe(true);
-    expect(key.name).toBe('right'); // remapped by iTerm handler
+    expect(key.name).toBe('right'); // remapped by iTerm handler（iTerm のハンドラーで再割り当てされる。）
   });
 
   it('should parse ESC+d as meta=true, name="d"', () => {
@@ -204,6 +212,8 @@ describe('parseKeypress – legacy ESC+control meta keys', () => {
   // Option+Enter as ESC CR. Left unhandled, it parses as a nameless insertable
   // key whose sequence still holds the ESC, which the coalesced-submit path
   // then sends as a message.
+  // Kitty キーボードプロトコルにも modifyOtherKeys にも対応しない端末は、Option+Enter を ESC CR として送る。
+  // 個別に扱わないと、ESC を含むシーケンスが名前のない挿入可能なキーとして解析され、まとめて受け取った入力の送信処理でメッセージとして送られてしまう。
   it('should parse ESC+CR as meta+return (Option+Enter)', () => {
     const key = parse('\x1b\r');
     expect(key.name).toBe('return');
@@ -224,6 +234,8 @@ describe('parseKeypress – legacy ESC+control meta keys', () => {
     // Terminals whose Enter emits CRLF send ESC CR LF for Option+Enter. Bare
     // CRLF is normalized to CR upstream, but the ESC-prefixed form is not, so
     // it has to be matched here.
+    // Enter を CRLF で送る端末では、Option+Enter は ESC CR LF になる。
+    // CRLF 単独は上流で CR に正規化されるが、ESC 付きの形式は変換されないので、ここで照合する。
     const key = parse('\x1b\r\n');
     expect(key.name).toBe('return');
     expect(key.meta).toBe(true);
@@ -235,6 +247,8 @@ describe('parseKeypress – legacy ESC+control meta keys', () => {
     // handlers that check `key.name === 'tab'` without looking at modifiers
     // (InputPrompt ghost-text acceptance, ModelDialog persist toggle, …) would
     // then act on. Leaving it nameless keeps Option+Tab inert, as it was.
+    // 名前を付けると Option+Tab が {name:'tab', alt:true} となり、修飾キーを見ずに key.name === 'tab' だけを判定する処理（InputPrompt の薄い補完候補の確定、ModelDialog の永続化の切り替えなど）が反応してしまう。
+    // 名前を付けず、従来どおり Option+Tab で何も起きないようにする。
     const key = parse('\x1b\t');
     expect(key.name).toBe('');
     expect(key.meta).toBe(false);
@@ -245,6 +259,7 @@ describe('parseKeypress – legacy ESC+control meta keys', () => {
     expect(cr.name).toBe('return');
     expect(cr.meta).toBe(false);
     // Cleared for bare CR only (the ESC-prefixed forms keep their raw bytes).
+    // CR 単独の場合だけ消去し、ESC が付く形式は元のバイト列を保つ。
     expect(cr.raw).toBeUndefined();
 
     const lf = parse('\n');
@@ -263,6 +278,8 @@ describe('parseKeypress – legacy ESC+control meta keys', () => {
 
     // ESC ESC never reaches parseKeypress as a two-byte sequence: the tokenizer
     // emits the first ESC on its own, so this is a plain escape key.
+    // ESC ESC が 2 バイトのシーケンスとして parseKeypress に届くことはない。
+    // トークナイザーが最初の ESC を単独で出力するため、これは通常の Escape キーになる。
     const esc = parse('\x1b\x1b');
     expect(esc.name).toBe('escape');
     expect(esc.sequence).toBe('\x1b');
@@ -281,6 +298,8 @@ describe('parseKeypress – legacy ESC+control meta keys', () => {
   it('should parse ESC and CR arriving in separate chunks as one meta+return', () => {
     // The tokenizer holds an incomplete ESC and prepends it to the next chunk,
     // so Option+Enter split across reads still lands as a single key.
+    // トークナイザーは未完の ESC を保持し、次のチャンクの先頭に付ける。
+    // 読み取りが分かれた Option+Enter も一つのキーとして届く。
     const [firstKeys, state] = parseMultipleKeypresses(INITIAL_STATE, '\x1b');
     expect(firstKeys).toHaveLength(0);
     expect(state.incomplete).toBe('\x1b');
@@ -295,6 +314,7 @@ describe('parseKeypress – legacy ESC+control meta keys', () => {
 
 describe('parseMultipleKeypresses – flush-split terminal responses', () => {
   /** Feed chunks, flushing (input=null) between them like App's 50ms timer. */
+  // App の 50 ミリ秒のタイマーと同じように、チャンクを順に渡し、その間に input=null で保留分を送り出す。
   function feedWithFlushes(...chunks: Array<string | null>) {
     let state = INITIAL_STATE;
     const all: ParsedInput[] = [];
@@ -331,6 +351,7 @@ describe('parseMultipleKeypresses – flush-split terminal responses', () => {
   it('reassembles an OSC 11 reply split by a flush instead of leaking it', () => {
     // Windows Terminal over SSH delivers the reply in two reads more than
     // 50ms apart, so the flush timer fires between them.
+    // SSH 経由の Windows Terminal では、応答が 50 ミリ秒以上離れた 2 回の読み取りに分かれ、その間に保留分を送り出すタイマーが発火する。
     const { keys } = feedWithFlushes(
       '\x1b]11;r',
       null,
@@ -392,6 +413,8 @@ describe('parseMultipleKeypresses – flush-split terminal responses', () => {
   it('does not re-arm the flush timer while a response head is pending', () => {
     // App re-arms its timer from `incomplete`; a pending head must not keep it
     // spinning when the terminal never sends the tail.
+    // App は incomplete に従ってタイマーを設定し直す。
+    // 末尾が届かないときに、保留中の先頭部分だけでタイマーが回り続けてはいけない。
     const { state } = feedWithFlushes('\x1b]11;r', null);
     expect(state.incomplete).toBe('');
     expect(state.pendingResponse).toBe('\x1b]11;r');
@@ -546,6 +569,7 @@ describe('parseMultipleKeypresses – flush-split terminal responses', () => {
   it('gives up on a truncated reply after the carry limit', () => {
     // Terminal sent a head and never terminated it: the head is dropped after
     // a bounded number of chunks so typing keeps working.
+    // 端末が先頭だけを送ってシーケンスを終了しない場合でも、一定数のチャンクを処理したら先頭部分を破棄し、キー入力を続けられるようにする。
     const { keys, state } = feedWithFlushes(
       '\x1b]11;r',
       null,

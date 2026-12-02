@@ -8,6 +8,9 @@ import { runExitCleanup } from './cleanup.js';
 
 /**
  * Exit code used to signal that the CLI should be relaunched.
+ *
+ * 日本語
+ * CLI に起動し直す必要があることを伝える終了コード。
  */
 export const RELAUNCH_EXIT_CODE = 42;
 
@@ -35,6 +38,10 @@ let updatingOnExit = false;
 /**
  * Marks this process as running without a supervising parent: restarts
  * re-exec this process in place and updates run here instead of in a parent.
+ *
+ * 日本語
+ * 親の監視プロセスなしで実行していることを記録する。再起動ではこのプロセスを
+ * その場で置き換え、更新処理も親ではなくここで実行する。
  */
 export function superviseInProcess(onUpdateRelaunch: UpdateRelaunchHandler) {
   supervisedInProcess = true;
@@ -45,6 +52,11 @@ export function superviseInProcess(onUpdateRelaunch: UpdateRelaunchHandler) {
  * Node flags to relaunch this process with. On POSIX the bin launcher exposes
  * gc at runtime rather than via argv, so `process.execArgv` alone would start
  * the relaunched CLI without the gc the memory-pressure monitor calls.
+ *
+ * 日本語
+ * このプロセスを再起動するときに渡す Node.js のフラグ。POSIX の bin ランチャーは
+ * argv ではなく実行時に gc を使えるようにする。`process.execArgv` だけでは、
+ * 再起動した CLI からメモリ使用量の監視が呼び出す gc を利用できない。
  */
 export function getRelaunchExecArgv(): string[] {
   const needsExposeGc =
@@ -57,10 +69,16 @@ export function getRelaunchExecArgv(): string[] {
 
 /**
  * Exits the process with a special code to signal that the parent process should relaunch it.
+ *
+ * 日本語
+ * 親プロセスに再起動を求める特別な終了コードで、このプロセスを終了する。
  */
 export async function relaunchApp(): Promise<void> {
   await runExitCleanup();
   // Read loosely: some workspaces' @types/node predate process.execve.
+  //
+  // 日本語
+  // 一部のワークスペースの @types/node は process.execve の追加より古いため、型を限定せず取得する。
   const proc = process as typeof process & {
     execve?: (file: string, args: string[]) => never;
   };
@@ -78,9 +96,17 @@ export async function relaunchApp(): Promise<void> {
  * Exits a session that ended on its own, after its exit cleanup has run. A
  * process that supervises itself first installs an update requested for exit,
  * as a supervising parent does after a clean child exit.
+ *
+ * 日本語
+ * 自然に完了したセッションを、終了時の後片付けが終わってから終了させる。
+ * 自身を監視するプロセスでは、親の監視プロセスが子の正常終了後に行うのと同様、
+ * 終了時にインストールするよう指定された更新を先に適用する。
  */
 export async function exitCleanly(code: number): Promise<never> {
   // A second quit (e.g. another Ctrl+C) must not cut the install short.
+  //
+  // 日本語
+  // もう一度終了を要求しても（たとえば Ctrl+C を再度押しても）、更新を途中で打ち切らない。
   if (updatingOnExit) return new Promise<never>(() => {});
   if (code === 0 && updateOnExitRequested && inProcessUpdateRelaunch) {
     updateOnExitRequested = false;

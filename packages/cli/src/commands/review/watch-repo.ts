@@ -12,6 +12,10 @@
 // only to review or verify what changed. Filters decide which pull requests
 // are events; the cursor follows every one, so changing a filter later does
 // not replay history.
+// qwen review watch-repo は、スケジュール済みタスクの実行条件を調べるレビュー用コマンドである（docs/design/2026-10-21-scheduled-task-gate.md）。
+// 1 つのリポジトリのオープンな PR を読み、前回のカーソルと先端を比較し、新しく開いた PR、プッシュされた PR、レビュー可能になった PR を出力する。
+// 該当がなければ出力せず、変更のレビューや検証が必要なときだけセッションを起こす。
+// フィルターは通知対象を選ぶが、カーソルはすべての PR を記録するため、後からフィルターを変えても過去の変化は再通知されない。
 
 import type { CommandModule } from 'yargs';
 import { createHash } from 'node:crypto';
@@ -77,8 +81,11 @@ export interface WatchRepoCursor {
   repo: string;
   viewer: string;
   /** Set by the first run, which records the open PRs without reporting them. */
+  // 初回実行で設定する。
+  // その時点のオープンな PR は通知せず記録だけする。
   initialized: boolean;
   /** Head and draft flag of every open PR seen, by number. */
+  // 把握しているすべてのオープンな PR について、番号ごとに先端とドラフト状態を保持する。
   heads: Record<string, { sha: string; draft: boolean }>;
 }
 
@@ -86,10 +93,13 @@ export interface WatchRepoFilters {
   authors: string[];
   labels: string[];
   /** Only PRs whose review was requested from the viewer (team requests do not count). */
+  // 閲覧者本人にレビュー依頼がある PR だけを対象にする。
+  // チームへの依頼は含めない。
   reviewRequested: boolean;
   excludeDrafts: boolean;
   excludeBots: boolean;
   /** Skip the viewer's own PRs. */
+  // 閲覧者自身の PR は対象外。
   excludeMine: boolean;
 }
 
@@ -118,6 +128,7 @@ function matches(
   filters: WatchRepoFilters,
 ): boolean {
   // Logins and label names are case-insensitive on GitHub.
+  // GitHub のログイン名とラベル名は大文字と小文字を区別しない。
   const fold = (value: string) => value.toLowerCase();
   const author = pr.author?.login ?? '';
   const labels = pr.labels.nodes.map((label) => fold(label.name));
@@ -147,6 +158,13 @@ function matches(
  * Events past the gate's output budget are `deferred`: their PRs keep the
  * head the cursor had, so the next run reports them.
  */
+// オープンな PR とカーソルを比較する。
+// listCut はクエリの上限で一覧が打ち切られたことを示し、欠けた PR もまだ開いている可能性があるので持ち越す。
+// 全件を取得できた場合は、一覧にない番号はクローズまたはマージ済みとして除く。
+// 持ち越すのは番号が大きい順にもう 1 ページ分までとする。
+// 一覧は最終更新順なので、ページ外の PR は最近更新されておらず、上限がなければ閉じた PR がカーソルに蓄積する。
+// 除いた PR が再登場した場合は pr_opened と見なす。
+// 出力上限を超えたイベントは deferred にし、対象 PR のカーソルを以前の先端に据え置いて次回通知する。
 export function diffRepoWatch(
   prs: RepoPr[],
   cursor: WatchRepoCursor,
@@ -219,6 +237,9 @@ export function diffRepoWatch(
  * push one of them recorded without reporting it, because its filters left
  * the PR out, would never be a transition for the other.
  */
+// フィルターセットに対応するカーソル名。
+// フィルターなしなら null。
+// 同じリポジトリに異なるフィルターのタスクが 2 つあるとき、一方がフィルター外として通知せずに記録したプッシュを他方が検出できなくなるため、カーソルを共有しない。
 function filterKey(filters: WatchRepoFilters): string | null {
   const fold = (values: string[]) =>
     [...new Set(values.map((value) => value.toLowerCase()))].sort();
@@ -252,6 +273,11 @@ function filterKey(filters: WatchRepoFilters): string | null {
  * no host contains. Filters add `@<key>` to the name; no repository name
  * contains `@`.
  */
+// リポジトリとフィルターセットの組み合わせごとに 1 ファイルを割り当てる。
+// GitHub はホスト、所有者、名前の大文字と小文字を区別しないため、表記違いも同じファイルにする。
+// 所有者と名前にはどちらもハイフンが入るので別のディレクトリ階層とし、Windows のファイル名に使えないホストのポート区切りは、ホスト名に現れないアンダースコアに置き換える。
+// フィルターがあれば名前に @<key> を付ける。
+// リポジトリ名に @ は含まれない。
 export function watchRepoCursorPath(
   root: string,
   host: string,
@@ -300,6 +326,8 @@ export function runWatchRepo(args: WatchRepoArgs): void {
   const [owner, repo] = args.repo.split('/');
   // Validates the flag (a blank one is refused, not read as no host) and
   // the resolved host before it becomes part of a path.
+  // フラグと解決済みのホスト名をパスに組み込む前に検証する。
+  // 空白だけのフラグをホスト指定なしとして扱わず拒否する。
   setGhHost(args.host);
   const host = resolveGhHost(args.host) ?? 'github.com';
   setGhHost(host);
@@ -336,6 +364,8 @@ export function runWatchRepo(args: WatchRepoArgs): void {
   }
   const { pageInfo, nodes: prs } = data.data.repository.pullRequests;
   // A copy: `existing` is what the write below compares with.
+  // コピーを使う。
+  // existing は後の書き込み時に比較する元の値である。
   const cursor: WatchRepoCursor = {
     ...(existing ?? {
       version: 1,
@@ -350,6 +380,8 @@ export function runWatchRepo(args: WatchRepoArgs): void {
   const result = diffRepoWatch(prs, cursor, args, pageInfo.hasNextPage);
   // The cursor lands before the output, so a probe that prints and then dies
   // cannot report the same transitions again on the next fire.
+  // 出力する前にカーソルを保存する。
+  // 出力直後に処理が終了しても、次回に同じ変化を再通知せずに済む。
   if (JSON.stringify(result.cursor) !== JSON.stringify(existing)) {
     mkdirSync(dirname(path), { recursive: true });
     atomicWriteFileSync(path, `${JSON.stringify(result.cursor, null, 2)}\n`);

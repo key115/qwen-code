@@ -19,7 +19,7 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.UUID;
 
-/** Offline reconciliation of the original Git step after a proven host reboot. */
+/** Offline reconciliation of the original Git step after a proven host reboot. （ホストの再起動が確認された後に、元の Git 操作をオフラインで照合する。） */
 public final class WorkspaceMaintenanceRecovery {
     private static final ObjectMapper JSON = new ObjectMapper()
             .enable(DeserializationFeature.USE_LONG_FOR_INTS)

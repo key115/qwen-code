@@ -7,5 +7,6 @@ import static com.alibaba.acp.sdk.protocol.client.response.terminal.ReleaseTermi
 public class ReleaseTerminalResponse extends Response<ReleaseTerminalResponseResult> {
     public static class ReleaseTerminalResponseResult {
         // Empty result class as per schema
+        // スキーマでフィールドが定義されていない結果を表すクラス。
     }
 }

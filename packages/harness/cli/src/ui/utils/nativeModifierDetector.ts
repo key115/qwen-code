@@ -56,6 +56,8 @@ function nativeBindingCandidates(): string[] {
   // Source runs resolve under packages/cli/src/native-modifiers. The package
   // build copies the same tree under dist/src/native-modifiers, so this path
   // also works for the published Node.js CLI.
+  // ソースからの実行では packages/cli/src/native-modifiers を基準に解決する。
+  // パッケージのビルド時に同じツリーを dist/src/native-modifiers にコピーするため、公開版の Node.js CLI でもこのパスを使用できる。
   candidates.push(
     fileURLToPath(
       new URL(`../../native-modifiers/${relativePath}`, import.meta.url),
@@ -114,6 +116,7 @@ function disableBindingAfterError(action: string, error: unknown): void {
 }
 
 /** Loads the native binding and performs one modifier-state query. */
+// ネイティブバインディングを読み込み、修飾キーの状態を一度問い合わせる。
 export function prewarmNativeModifierDetector(): boolean {
   const binding = getNativeBinding();
   if (!binding) return false;

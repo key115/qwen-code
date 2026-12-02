@@ -22,7 +22,9 @@ import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-/** Fixed worker/page budgets against ten times more terminal history on real MySQL. */
+/** Fixed worker/page budgets against ten times more terminal history on real MySQL.
+ * 実際の MySQL で終端履歴を10倍に増やしても、ワーカーとページの処理上限を固定する。
+ */
 class ManagedSchemaPublicationLoadMySqlIT {
     private static final String TENANT = "publication-load-tenant";
     private static final String HEALTHY = "healthy";
@@ -187,6 +189,8 @@ class ManagedSchemaPublicationLoadMySqlIT {
                         "PUBLICATION", unknownScope, unknownTarget, "put");
                 insertOperation(jdbc, unknownRef, "PUBLICATION", unknownScope, "put", "OBJECT_PUT", "unknown-put", unknownTarget, "UNKNOWN", 0);
                 // Retirement queued the three scoped operations; claim must still observe both blockers.
+                // 廃止処理はスコープ内の3つの操作をキューに入れた。操作権の取得では両方の阻害要因を引き続き
+                // 検出する必要がある。
                 assertThat(collector.runOnce()).isTrue();
                 assertThat(collector.runOnce()).isFalse();
                 assertThat(jdbc.queryForObject("SELECT failure_code FROM ma_operation WHERE session_id = ?"
@@ -199,6 +203,8 @@ class ManagedSchemaPublicationLoadMySqlIT {
                         ManagedSchemaTime.NEVER_DUE_MILLIS);
                 // The page orders by raw resource_id, so the probe ids must sort before the
                 // history rows to be encountered within the first bounded page.
+                // ページは生の resource_id 順なので、検査用の ID は最初の件数制限付きページで見つかるよう
+                // 履歴行より前に並ぶ値にする。
                 String protectedId = "a-protected";
                 byte[] body = "immutable-body".getBytes(java.nio.charset.StandardCharsets.UTF_8);
                 insertResource(jdbc, protectedId, "REFERENCED", body);

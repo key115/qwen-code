@@ -26,6 +26,11 @@ import java.util.Optional;
  * revision unless its content digest equals the latest one, and no revision is ever rewritten. Each
  * create or update command is recorded under its Idempotency-Key, so a replay returns the revision
  * it produced the first time.
+ *
+ * テナントごとの AgentDefinition リビジョン（D8a）。追記専用で、更新時は内容のダイジェストが最新
+ * リビジョンと同じならそれを使い、異なるなら次のリビジョンを追加する。既存のリビジョンは書き換え
+ * ない。作成・更新コマンドはそれぞれの Idempotency-Key で記録し、再生時は初回の操作で得られた
+ * リビジョンを返す。
  */
 @Repository
 @Qualifier("managedAgentTransactionManager")
@@ -44,8 +49,11 @@ public class JdbcManagedAgentDefinitionStore
      * A concurrent request committed first. The losing transaction rolls
      * back; the caller then reads the committed command and replays it when
      * it is the same request, or answers {@link #code()}.
+     *
+     * 並行する要求が先にコミットした。後からのトランザクションをロールバックし、呼び出し元が先に
+     * コミットされたコマンドを読む。同一要求なら結果を再生し、異なるなら code() を返す。
      */
-    /** Creates a definition with revision 1 under a new agent ID. */
+    /** Creates a definition with revision 1 under a new agent ID. （新しいエージェント ID の下にリビジョン1の定義を作成する。） */
     @Transactional
     public Admission create(String tenantId, String idempotencyKey,
             String requestDigest, String agentId, String digest,
@@ -64,6 +72,9 @@ public class JdbcManagedAgentDefinitionStore
     /**
      * Adds the next revision of an existing definition. Content equal to the
      * latest revision adds nothing and answers with that revision.
+     *
+     * 既存定義の次のリビジョンを追加する。最新リビジョンと同じ内容なら何も追加せず、そのリビジョンを
+     * 返す。
      */
     @Transactional
     public Admission update(String tenantId, String idempotencyKey,
@@ -85,6 +96,8 @@ public class JdbcManagedAgentDefinitionStore
             } catch (DuplicateKeyException error) {
                 // A concurrent update took this revision number first. The
                 // command was not recorded, so the same key can be retried.
+                // 並行する更新が先にこのリビジョン番号を取得した。コマンドは記録されていないため、同じキーで
+                // 再試行できる。
                 throw new ConcurrentWriteException("agent_revision_conflict",
                         "The agent definition changed concurrently;"
                                 + " retry the update.");
@@ -128,6 +141,10 @@ public class JdbcManagedAgentDefinitionStore
      * agent's rows write-locked (D8b): a Session pinned to "latest" cannot
      * interleave with a concurrent update writing that same next revision.
      * FOR UPDATE stands for both engines: H2 has no FOR SHARE.
+     *
+     * 呼び出し元のトランザクション内でエージェントの行に書き込みロックを取り、最新リビジョンを読む
+     * （D8b）。「latest」を指定した Session と、同じ次のリビジョンを書く更新を割り込ませない。
+     * H2 には FOR SHARE がないため、どちらのエンジンでも FOR UPDATE を使う。
      */
     public Optional<DefinitionRevision> latestForUpdate(String tenantId,
             String agentId) {
@@ -150,6 +167,9 @@ public class JdbcManagedAgentDefinitionStore
     /**
      * Reads the command a concurrent request committed under this key. A
      * different request answers {@code 409 idempotency_conflict}.
+     *
+     * 並行する要求がこのキーでコミットしたコマンドを読む。別の要求なら 409 idempotency_conflict
+     * を返す。
      */
     public Optional<Admission> replayCommitted(String tenantId,
             String idempotencyKey, String requestDigest) {
@@ -192,6 +212,7 @@ public class JdbcManagedAgentDefinitionStore
                     ManagedSchemaKeys.key(idempotencyKey), requestDigest, revision.agentId(), revision.revision(), now, now);
         } catch (DuplicateKeyException error) {
             // A concurrent request recorded this key first.
+            // 並行する要求がこのキーを先に記録した。
             throw new ConcurrentWriteException("idempotency_conflict",
                     "The Idempotency-Key was used by a concurrent request.");
         }

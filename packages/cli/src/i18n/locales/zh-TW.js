@@ -8,6 +8,12 @@
 // Bootstrapped from en.js structure with opencc(zh.js s2t),
 // then extensively hand-corrected for Taiwan vocabulary conventions.
 // This file is the authoritative source — do not overwrite with auto-generated output.
+//
+// 日本語
+// Qwen Code CLI の繁体字中国語（zh-TW）訳
+// en.js の構造に合わせ、zh.js を OpenCC（s2t）で変換して下訳を作った。
+// その後、台湾で一般的な語彙に合わせて手作業で調整した。
+// このファイルを正本とし、自動生成した出力で上書きしない。
 export default {
   user: '使用者',
   assistant: '助手',
@@ -93,6 +99,9 @@ export default {
   // ==========================================================================
   // Extensions manager dialog (Installed / Discover / Sources tabs)
   // ==========================================================================
+  //
+  // 日本語
+  // 拡張機能の管理画面（インストール済み、検索、取得元の各タブ）
   ' · {{marketplace}} (Tab to clear)': ' · {{marketplace}}（Tab 清除）',
   '"{{name}}" {{state}}.': '"{{name}}" {{state}}。',
   '(Tab / ←→ to switch)': '（Tab / ←→ 切換）',
@@ -235,6 +244,13 @@ export default {
   // via `localizeToolDisplayName`. A product name (e.g. `Notebook`) is kept
   // verbatim inside an otherwise-translated label.
   // ============================================================================
+  //
+  // 日本語
+  // ツールの表示名（チャットのバッジ）
+  // キーには `toolDisplayName.<English display name>` を使用する。対応する定義はコアの
+  // `ToolDisplayNames` にある。キーがない場合、英語の表示名を返す処理は
+  // `localizeToolDisplayName` が行う。`Notebook` などの製品名は、
+  // ラベルのほかの部分を翻訳した場合も原文の表記を使う。
   'toolDisplayName.Exec': '執行程式碼',
   'toolDisplayName.Edit': '編輯',
   'toolDisplayName.WriteFile': '寫入檔案',
@@ -1430,6 +1446,9 @@ export default {
   Server: '伺服器',
 
   // MCP Resource List/Detail
+  //
+  // 日本語
+  // MCP リソースの一覧と詳細
   'No resources available for this server.': '此伺服器沒有可用資源。',
   'Resources for {{serverName}}': '{{serverName}} 的資源',
   'No resource selected': '未選擇資源',
@@ -1564,6 +1583,9 @@ export default {
   'No models available for the current authentication type ({{authType}}).':
     '當前認證類型 ({{authType}}) 沒有可用的模型',
   // Needs translation
+  //
+  // 日本語
+  // 要翻訳
   'Starting a new session, resetting chat, and clearing terminal.':
     '正在開始新會話，重置聊天並清屏。',
   'Starting a new session and clearing.': '正在開始新會話並清屏。',
@@ -2224,6 +2246,9 @@ export default {
     '阻止完成待辦事項並向模型顯示原因',
 
   // === Core: added from PR #3328 ===
+  //
+  // 日本語
+  // === PR #3328 で追加したコアの項目 ===
   'Open the memory manager.': '打開記憶管理器。',
   'Show current process memory diagnostics': '顯示目前程序的內存診斷。',
   'Record a CPU profile for Chrome DevTools analysis':
@@ -2373,6 +2398,9 @@ export default {
     '排程門控未看到本次記憶整理的時間戳；下一輪記憶整理可能會比平時更早重新觸發。',
 
   // Stats Dashboard — Category 2 (missing from zh-TW)
+  //
+  // 日本語
+  // 統計ダッシュボードのカテゴリ 2（zh-TW で不足していた項目）
   'Activity Heatmap': '活動熱力圖',
   Less: '少',
   More: '多',
@@ -2392,12 +2420,18 @@ export default {
   'Show usage statistics dashboard.': '顯示使用統計面板。',
 
   // Stats Dashboard — keyboard hints (not translated)
+  //
+  // 日本語
+  // 統計ダッシュボードのキーボード案内（翻訳対象外）
   'tab \xB7 esc': 'tab \xB7 esc',
   'tab \xB7 r dates \xB7 \u2190\u2192 month \xB7 esc':
     'tab \xB7 r dates \xB7 \u2190\u2192 month \xB7 esc',
   'tab \xB7 r dates \xB7 esc': 'tab \xB7 r dates \xB7 esc',
 
   // Stats Dashboard — missing labels
+  //
+  // 日本語
+  // 統計ダッシュボードで不足していたラベル
   'API Requests': 'API 請求',
   'Tool Calls': '工具呼叫',
   'Success rate': '成功率',
@@ -2408,6 +2442,9 @@ export default {
   out: '輸出',
 
   // statsCommand non-interactive output
+  //
+  // 日本語
+  // statsCommand の非対話モードの出力
   'API requests: {{count}}': 'API 請求：{{count}}',
   'Code changes': '程式碼變更',
   Cost: '費用',
@@ -2433,6 +2470,9 @@ export default {
     '\u2191 tab 切換標籤 \u00B7 r 切換時間範圍 \u00B7 esc 關閉',
 
   // === History collapse/expand commands ===
+  //
+  // 日本語
+  // === 履歴を折りたたむ・展開するコマンド ===
   'Set history to collapse by default when resuming a session':
     '恢復會話時預設摺疊歷史記錄',
   'Set history to expand by default when resuming a session':
@@ -2451,10 +2491,16 @@ export default {
     '歷史記錄已摺疊：{{n}} 條訊息已隱藏。使用 /history expand-now 展開。',
 
   // === Same-as-English optimization ===
+  //
+  // 日本語
+  // === 英語と同じ文言の重複を省く ===
   ' (not in model registry)': '（不在模型註冊表中）',
   'start server': '啟動伺服器',
   'No compression needed.': '無需壓縮。',
   // Update command
+  //
+  // 日本語
+  // アップデートのコマンド
   'Exact-version updates require a standalone installation. Install version {{version}} manually using your installation method.':
     '指定版本升級需要獨立安裝。請使用目前的安裝方式手動安裝 {{version}} 版本。',
   'Check for Qwen Code updates and install if available':

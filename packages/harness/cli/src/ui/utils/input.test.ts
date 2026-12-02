@@ -11,19 +11,23 @@ describe('input utils', () => {
   describe('SGR_MOUSE_REGEX', () => {
     it('should match valid SGR mouse sequences', () => {
       // Press left button at 10, 20
+      // 座標 (10, 20) で左ボタンを押す。
       expect('\x1b[<0;10;20M').toMatch(SGR_MOUSE_REGEX);
       // Release left button at 10, 20
+      // 座標 (10, 20) で左ボタンを放す。
       expect('\x1b[<0;10;20m').toMatch(SGR_MOUSE_REGEX);
       // Move with left button held at 30, 40
+      // 左ボタンを押したまま座標 (30, 40) で移動する。
       expect('\x1b[<32;30;40M').toMatch(SGR_MOUSE_REGEX);
       // Scroll up at 5, 5
+      // 座標 (5, 5) で上にスクロールする。
       expect('\x1b[<64;5;5M').toMatch(SGR_MOUSE_REGEX);
     });
 
     it('should not match invalid sequences', () => {
       expect('hello').not.toMatch(SGR_MOUSE_REGEX);
-      expect('\x1b[A').not.toMatch(SGR_MOUSE_REGEX); // Arrow up
-      expect('\x1b[<0;10;20').not.toMatch(SGR_MOUSE_REGEX); // Incomplete
+      expect('\x1b[A').not.toMatch(SGR_MOUSE_REGEX); // Arrow up（上矢印。）
+      expect('\x1b[<0;10;20').not.toMatch(SGR_MOUSE_REGEX); // Incomplete（未完の入力。）
     });
   });
 

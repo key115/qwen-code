@@ -12,6 +12,7 @@ const MIN_WIDTH: u32 = 900;
 const MIN_HEIGHT: u32 = 600;
 // Same step and bounds as the Electron shell this one replaced, whose zoom
 // handlers moved the webContents zoom factor by 0.1 within [0.5, 3.0].
+// 従来の Electron シェルと同じく、webContents のズーム倍率を 0.5～3.0 の範囲で 0.1 ずつ変更する。
 pub const DEFAULT_ZOOM: f64 = 1.0;
 const MIN_ZOOM: f64 = 0.5;
 const MAX_ZOOM: f64 = 3.0;
@@ -78,6 +79,9 @@ impl SettingsStore {
     /// repeats far faster than the settings file should be rewritten, so the
     /// caller marks the window dirty and the existing flusher persists it
     /// together with the window geometry.
+    ///
+    /// 新しいズーム倍率をメモリに記録する。ショートカットを押し続けるたびにファイルを書き換えず、
+    /// 変更を記録したウィンドウの位置・サイズと一緒に既存の定期保存処理で書き込む。
     pub fn stage_zoom(&self, zoom: f64) {
         self.with_settings_mut(|settings| settings.zoom = Some(zoom));
     }
@@ -111,6 +115,8 @@ impl SettingsStore {
         // releasing the guard before the rename lets two writers land their
         // snapshots in the opposite order and persist the older settings over
         // the newer one.
+        // ロックを保持したままシリアライズとファイルの置換を完了する。定期保存、終了時の保存、set_workspace は
+        // いずれも update を呼ぶので、リネーム前にロックを解放すると古い設定で新しい設定を上書きする恐れがある。
         self.with_settings_mut(|settings| {
             update(settings);
             let serialized = serde_json::to_string_pretty(&*settings)
@@ -170,6 +176,8 @@ pub fn default_window_size() -> (f64, f64) {
 
 /// Applies `steps` zoom steps to `current`, snapping the result back onto the
 /// 0.1 grid so repeated steps do not accumulate binary float drift.
+///
+/// current に steps 段階のズームを適用する。操作を繰り返しても浮動小数点の誤差が蓄積しないよう、0.1 刻みに丸める。
 pub fn zoom_after(current: f64, steps: i32) -> f64 {
     let next = current + f64::from(steps) * ZOOM_STEP;
     ((next * ZOOM_GRID).round() / ZOOM_GRID).clamp(MIN_ZOOM, MAX_ZOOM)

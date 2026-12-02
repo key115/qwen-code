@@ -14,6 +14,8 @@ interface ParsedVersion {
  * Parse a version string into numeric segments and an optional pre-release tag.
  * Strips a leading 'v' / 'V' prefix if present.
  */
+// バージョン文字列を数値の要素と任意のプレリリースタグに分解する。
+// 先頭に 'v' または 'V' があれば取り除く。
 function parseVersion(v: string): ParsedVersion {
   const cleaned = v.replace(/^[vV]/, '');
   const [core, ...rest] = cleaned.split('-');
@@ -32,6 +34,11 @@ function parseVersion(v: string): ParsedVersion {
  *   – Numeric identifiers always have lower precedence than alphanumeric.
  *   – Fewer identifiers → lower precedence when all preceding are equal.
  */
+// semver §11 に従って
+// プレリリース識別子を比較する。数字だけなら数値順、
+// 英数字なら ASCII の辞書順で、
+// 数字だけの識別子を英数字より低く扱う。
+// 先行する要素がすべて等しければ、識別子が少ない方が低い。
 function comparePrerelease(a: string, b: string): -1 | 0 | 1 {
   const partsA = a.split('.');
   const partsB = b.split('.');
@@ -81,11 +88,22 @@ function comparePrerelease(a: string, b: string): -1 | 0 | 1 {
  *
  * Exported for unit testing.
  */
+// semver に似た形式の 2 つのバージョン文字列を比較する。
+// a が
+// b より新しければ 1、
+// 等しければ 0、
+// 古ければ -1 を返す。
+// … の数値比較、
+// semver §11 のプレリリース順（例：1.0.0-alpha < 1.0.0-beta <
+// 1.0.0）、先頭の 'v' の
+// 除去に対応する。要素数が違う場合、欠けている要素は 0 とみなす。
+// 単体テスト用に公開する。
 export function compareVersions(a: string, b: string): -1 | 0 | 1 {
   const parsedA = parseVersion(a);
   const parsedB = parseVersion(b);
 
   // Compare numeric segments (major.minor.patch…)
+  // 数値部分（major.minor.patch…）を比較する。
   const maxLen = Math.max(parsedA.segments.length, parsedB.segments.length);
   for (let i = 0; i < maxLen; i++) {
     const segA = parsedA.segments[i] ?? 0;
@@ -96,6 +114,8 @@ export function compareVersions(a: string, b: string): -1 | 0 | 1 {
 
   // Numeric parts are equal — compare pre-release.
   // No pre-release > has pre-release (e.g. 1.0.0 > 1.0.0-beta).
+  // 数値部分がすべて等しいので、プレリリース部分を比較する。
+  // プレリリース識別子がない方が優先される（例：1.0.0 > 1.0.0-beta）。
   if (!parsedA.prerelease && parsedB.prerelease) return 1;
   if (parsedA.prerelease && !parsedB.prerelease) return -1;
   if (parsedA.prerelease && parsedB.prerelease) {
@@ -108,3 +128,4 @@ export function compareVersions(a: string, b: string): -1 | 0 | 1 {
 // ---------------------------------------------------------------------------
 // Local version file helpers
 // ---------------------------------------------------------------------------
+// ローカルのバージョンファイルを扱う補助関数

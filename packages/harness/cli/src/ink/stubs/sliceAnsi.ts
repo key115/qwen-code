@@ -13,6 +13,8 @@
 // ANSI escape code context — active styles at the slice start point
 // are prepended so the sliced text renders identically to the
 // corresponding region of the original.
+// ANSI スタイルを保ちながら、表示上の文字位置で文字列を切り出す。
+// 開始位置ですでに有効なスタイルを先頭に補うので、切り出した部分は元の文字列の同じ範囲と同じ見た目になる。
 
 const ESC = 0x1b;
 const ANSI_RE = /\x1b\[[0-9;]*m/y;
@@ -23,8 +25,10 @@ export default function sliceAnsi(
   end?: number,
 ): string {
   // Single pass: collect visible-char positions and ANSI codes.
+  // 一度の走査で、表示する文字の位置と ANSI コードを集める。
   const visibleToRaw: number[] = [];
   // ANSI codes encountered, grouped by the visible-char index they precede.
+  // 見つけた ANSI コードを、その直後に来る表示文字のインデックスごとにまとめる。
   const ansiBeforeVisible: Array<{
     code: string;
     visibleIndex: number;
@@ -57,6 +61,8 @@ export default function sliceAnsi(
   // Determine which ANSI styles are active at the slice start.
   // Replay all codes whose visibleIndex <= actualStart to compute
   // the cumulative SGR state.  We track: endCode → most-recent startCode.
+  // 切り出し開始位置で有効な ANSI スタイルを特定する。
+  // visibleIndex が actualStart 以下のコードを順に適用して SGR の状態を求め、終了コードに対応する最新の開始コードを記憶する。
   const activeStyles = new Map<string, string>();
 
   for (const entry of ansiBeforeVisible) {
@@ -65,6 +71,7 @@ export default function sliceAnsi(
   }
 
   // Extract the raw substring for the visible range.
+  // 表示する範囲の元の部分文字列を取り出す。
   const rawStart = visibleToRaw[actualStart] ?? 0;
   const rawEnd =
     actualEnd >= visible ? str.length : (visibleToRaw[actualEnd] ?? str.length);
@@ -74,6 +81,7 @@ export default function sliceAnsi(
   if (activeStyles.size === 0) return slice;
 
   // Prepend the active styles so the slice renders correctly.
+  // 切り出した部分を正しく描けるよう、有効なスタイルを先頭に補う。
   let prefix = '';
   for (const [, startCode] of activeStyles) {
     prefix += startCode;
@@ -83,8 +91,10 @@ export default function sliceAnsi(
 }
 
 /** Apply a single SGR code to the active-styles map. */
+// 一つの SGR コードを適用中のスタイルの対応表に反映する。
 function applyCode(code: string, active: Map<string, string>): void {
   // Full reset: \x1b[0m or \x1b[m
+  // SGR 0、または引数を省いた SGR は、すべてのスタイルをリセットする。
   if (code === '\x1b[0m' || code === '\x1b[m') {
     active.clear();
     return;
@@ -95,6 +105,7 @@ function applyCode(code: string, active: Map<string, string>): void {
 
   if (endCode === code) {
     // The code IS a reset — remove the style it closes.
+    // コード自体がリセットなので、対応するスタイルを外す。
     active.delete(code);
   } else {
     active.set(endCode, code);
@@ -105,14 +116,18 @@ function applyCode(code: string, active: Map<string, string>): void {
  * Return the SGR reset code that turns off `code`, or `code` itself if
  * `code` is already a reset.  Returns null for unrecognised codes.
  */
+// code の効果を解除する SGR リセットコードを返す。
+// すでにリセットコードならその code を、未知のコードなら null を返す。
 function sgrEndCode(code: string): string | null {
   const match = code.match(/^\x1b\[([0-9;]*)m$/);
   if (!match) return null;
   const params = match[1]!;
 
   // 24-bit / 256-colour foreground: \x1b[38;2;R;G;Bm / \x1b[38;5;Nm
+  // 24 ビットまたは 256 色パレットの前景色。
   if (params.startsWith('38;') || params === '38') return '\x1b[39m';
   // 24-bit / 256-colour background
+  // 24 ビットまたは 256 色パレットの背景色。
   if (params.startsWith('48;') || params === '48') return '\x1b[49m';
 
   const n = parseInt(params, 10);
@@ -121,16 +136,18 @@ function sgrEndCode(code: string): string | null {
   // prettier-ignore
   switch (n) {
     // ── style toggles ────────────────────────────────────
-    case  1: return '\x1b[22m'  // bold
-    case  2: return '\x1b[22m'  // dim
-    case  3: return '\x1b[23m'  // italic
-    case  4: return '\x1b[24m'  // underline
-    case  7: return '\x1b[27m'  // inverse
-    case  8: return '\x1b[28m'  // hidden
-    case  9: return '\x1b[29m'  // strikethrough
-    case 53: return '\x1b[55m'  // overline
+    // スタイルの有効化と解除。
+    case  1: return '\x1b[22m'  // bold（太字。）
+    case  2: return '\x1b[22m'  // dim（淡色表示。）
+    case  3: return '\x1b[23m'  // italic（斜体。）
+    case  4: return '\x1b[24m'  // underline（下線。）
+    case  7: return '\x1b[27m'  // inverse（前景色と背景色の反転。）
+    case  8: return '\x1b[28m'  // hidden（非表示。）
+    case  9: return '\x1b[29m'  // strikethrough（取り消し線。）
+    case 53: return '\x1b[55m'  // overline（上線。）
 
     // ── 3/4-bit foreground ───────────────────────────────
+    // 3 ビットまたは 4 ビットの前景色。
     case 30: case 31: case 32: case 33:
     case 34: case 35: case 36: case 37:
     case 90: case 91: case 92: case 93:
@@ -138,6 +155,7 @@ function sgrEndCode(code: string): string | null {
       return '\x1b[39m'
 
     // ── 3/4-bit background ───────────────────────────────
+    // 3 ビットまたは 4 ビットの背景色。
     case 40: case 41: case 42: case 43:
     case 44: case 45: case 46: case 47:
     case 100: case 101: case 102: case 103:
@@ -145,6 +163,7 @@ function sgrEndCode(code: string): string | null {
       return '\x1b[49m'
 
     // ── reset codes (the code IS its own end) ────────────
+    // リセットコードは自身が終了コードとなる。
     case  0: return '\x1b[0m'
     case 22: return '\x1b[22m'
     case 23: return '\x1b[23m'

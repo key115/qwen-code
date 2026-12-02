@@ -200,6 +200,8 @@ describe('permissionModeToSdk', () => {
 
   // The one name that differs. Clients have always sent and read
   // `bypassPermissions`; only the internal name moved.
+  // 通信上の名前と異なるのはこの項目だけ。クライアントはこれまでどおり
+  // `bypassPermissions` を送受信し、内部名だけが変わった。
   it('sends yolo out under its wire name', () => {
     expect(permissionModeToSdk('yolo')).toBe('bypassPermissions');
   });

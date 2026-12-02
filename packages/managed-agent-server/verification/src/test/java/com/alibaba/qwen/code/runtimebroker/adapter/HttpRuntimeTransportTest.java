@@ -658,6 +658,8 @@ class HttpRuntimeTransportTest {
         List<Runnable> refused = List.of(
                 // Another binding of the same placement, as when two storages
                 // serve one scope, and this binding at a later generation.
+                // 一つのスコープに二つのストレージが対応する場合のような、同じ配置の別のバインディングと、
+                // このバインディングの後続世代。
                 () -> transport.installContext(runtime, new RuntimeSessionRecord(session,
                         "binding-2", runtime.getGeneration(), RuntimeSessionRecord.State.READY, 0,
                         Instant.now()), "op", binding),
@@ -666,15 +668,20 @@ class HttpRuntimeTransportTest {
                         RuntimeSessionRecord.State.READY, 0, Instant.now()), "op", binding),
                 // The same Workspace and storage mounted at another root, which
                 // only the placement check can tell apart.
+                // 同じ Workspace とストレージを別のルートにマウントした場合。区別できるのは配置の検査だけで
+                // ある。
                 () -> transport.installContext(otherRootRuntime, on(otherRootRuntime, session),
                         "op", binding),
                 // The Runtime of another Workspace.
+                // 別の Workspace の Runtime。
                 () -> transport.installContext(otherRuntime, on(otherRuntime, session), "op",
                         binding),
                 // Under session isolation, the Runtime of another Harness Session.
+                // セッション分離時の、別の Harness セッションの Runtime。
                 () -> transport.installContext(harnessBRuntime,
                         on(harnessBRuntime, isolatedSession), "op", binding),
                 // A binding that keeps its lease but no longer serves.
+                // リースを保持しているがサービスを提供しなくなったバインディング。
                 () -> transport.installContext(runtime.withState(
                         RuntimeBindingRecord.State.RECOVERY_BLOCKED, lease, Instant.now()),
                         on(runtime, session), "op", binding),
@@ -682,6 +689,7 @@ class HttpRuntimeTransportTest {
                         RuntimeBindingRecord.State.LOST, lease, Instant.now()),
                         on(runtime, session), "op", binding),
                 // A READY binding asked to drain admits no new Session.
+                // ドレインを要求された READY のバインディングは、新しいセッションを受け付けない。
                 () -> transport.installContext(runtime.withDrainRequested(true,
                         Instant.now()), on(runtime, session), "op", binding));
         captured.set(null);
@@ -690,6 +698,7 @@ class HttpRuntimeTransportTest {
                     assertThrows(IllegalArgumentException.class, call::run).getMessage());
         }
         // A Session on its way out of the binding it names.
+        // 指定したバインディングから離脱中のセッション。
         for (RuntimeSessionRecord.State state : List.of(RuntimeSessionRecord.State.RELEASING,
                 RuntimeSessionRecord.State.RELEASED, RuntimeSessionRecord.State.FAILED)) {
             assertEquals("session must be acquiring or ready",
@@ -699,6 +708,7 @@ class HttpRuntimeTransportTest {
         }
         assertNull(captured.get());
         // Acquisition installs while the Session is still ACQUIRING.
+        // 取得処理は、セッションがまだ ACQUIRING の間に設定を行う。
         Map<String, Object> acquiring = ManagedContextProtocol.receipt(seed, "op", "session",
                 binding);
         reply.set(json(200, JsonCodec.encode(acquiring)));
@@ -710,6 +720,7 @@ class HttpRuntimeTransportTest {
         captured.set(null);
         // Under session isolation, the Runtime of the Session's own Harness
         // Session installs.
+        // セッション分離時は、そのセッション自身が属する Harness セッションの Runtime が設定する。
         RuntimeBindingRecord harnessARuntime = ready(new RuntimeProvisionRequest(isolated,
                 "harness", request.getProvisionerKind(), request.getStorageId()), seed, lease);
         Map<String, Object> receipt = ManagedContextProtocol.receipt(seed, "op", "session", binding);
@@ -727,6 +738,7 @@ class HttpRuntimeTransportTest {
         RuntimeSession session = session("session", ManagedContextProtocolTest.request());
         captured.set(null);
         // A lone high and a lone low surrogate: the writer sends each as '?'.
+        // 上位・下位の単独サロゲートを一つずつ。ライターはいずれも「?」として送る。
         for (String surrogate : List.of("\ud800", "\udc00")) {
             for (String field : List.of("sessionId", "promptId", "callId", "argsDigest")) {
                 Map<String, Object> reference = new LinkedHashMap<>(Map.of("sessionId",
@@ -741,6 +753,7 @@ class HttpRuntimeTransportTest {
                         () -> transport.cancel(lease, session, reference), field);
             }
             // The Worker would run the rewritten tool name or input.
+            // Worker は書き換わったツール名または入力のまま実行してしまう。
             List<Map<String, Object>> calls = List.of(
                     Map.of("toolName", "read" + surrogate),
                     Map.of("input", Map.of("command", "rm file" + surrogate)),
@@ -748,6 +761,7 @@ class HttpRuntimeTransportTest {
                     Map.of("input", Map.of("nested", List.of(Map.of("args",
                             List.of("x", "y" + surrogate))))),
                     // Not JSON, though the writer would serialize it.
+                    // ライターならシリアライズできるが、JSON 値ではない。
                     Map.of("input", Map.of("command", new String[] {"rm file" + surrogate})));
             for (Map<String, Object> call : calls) {
                 Map<String, Object> reference = new LinkedHashMap<>(Map.of("sessionId",
@@ -821,7 +835,9 @@ class HttpRuntimeTransportTest {
         }
     }
 
-    /** A READY durable binding whose Runtime holds this lease. */
+    /** A READY durable binding whose Runtime holds this lease.
+     * Runtime がこのリースを保持する、永続化済みの READY バインディング。
+     */
     private static RuntimeBindingRecord ready(RuntimeProvisionRequest request,
             RuntimeProvisionSeed seed, RuntimeLease lease) {
         Instant now = Instant.now();
@@ -835,7 +851,7 @@ class HttpRuntimeTransportTest {
         return new RuntimeSession("harness", id, "bootstrap", request.getScope());
     }
 
-    /** The Session as acquired on this binding at its generation. */
+    /** The Session as acquired on this binding at its generation. （このバインディングとその世代で取得されたセッション。） */
     private static RuntimeSessionRecord on(RuntimeBindingRecord runtime, RuntimeSession session) {
         return new RuntimeSessionRecord(session, runtime.getBindingId(), runtime.getGeneration(),
                 RuntimeSessionRecord.State.READY, 0, Instant.now());
@@ -2032,6 +2048,7 @@ class HttpRuntimeTransportTest {
                     .get(2, TimeUnit.SECONDS), invalid);
         }
         // An exact cursor of any magnitude stays valid.
+        // 正確に表現されたカーソルは大きさによらず有効である。
         reply.set(json(200, ("{\"protocolVersion\":3,\"toolResult\":"
                 + "\"managed-tool-result/1\",\"state\":\"unknown\","
                 + "\"lastSequence\":18446744073709551616}")
@@ -2082,6 +2099,8 @@ class HttpRuntimeTransportTest {
         Map<String, Object> reference = toolReference();
         // The background start settles its delivery blocked: the handle
         // reaches the model through the session history, not the store.
+        // バックグラウンド起動では配信がブロックされた状態で確定する。ハンドルはストアではなくセッション
+        // 履歴を経由してモデルに届く。
         Map<String, Object> capturedResult = new LinkedHashMap<>();
         capturedResult.put("captureStatus", "detached");
         capturedResult.put("captureReason", null);
@@ -2204,6 +2223,9 @@ class HttpRuntimeTransportTest {
         // exchange can outlast a short wait, so budget past the transport's
         // own 30 s request deadline and let a wedge surface as the client's
         // classified failure instead of a bare test timeout.
+        // ループバックで各 1 MiB の通信を 6 回行う。混雑した CI ホストでは正常な通信にも時間がかかる
+        // ため、通信層自身の要求期限 30 秒を超える待ち時間を確保する。本当に応答しない場合は、テスト自体
+        // のタイムアウトよりも先にクライアントが分類したエラーを得る。
         transport.execute(lease, session, reference)
                 .toCompletableFuture().get(60, TimeUnit.SECONDS);
         transport.status(lease, session, reference, 0)
@@ -2439,6 +2461,8 @@ class HttpRuntimeTransportTest {
             try {
                 // Keep the declared body coming: only the client closing
                 // its side can end this exchange early.
+                // 宣言した本文を送り続ける。この通信を途中で終了できるのはクライアント側が接続を閉じた場合
+                // だけである。
                 while (!release.await(5, TimeUnit.MILLISECONDS)) {
                     out.write(new byte[HttpRuntimeTransport.BODY_LIMIT_BYTES
                             + 1]);
@@ -2468,6 +2492,7 @@ class HttpRuntimeTransportTest {
     @Test
     void growsTheResponseBufferWithTheBodyInsteadOfReservingTheCap() {
         // A checkpoint answer is a few hundred bytes under an 8 MiB cap.
+        // チェックポイントの応答は数百バイトで、上限は 8 MiB。
         byte[] answer = pattern(183);
         AtomicBoolean cancelled = new AtomicBoolean();
         HttpRuntimeTransport.BoundedBodySubscriber subscriber = deliver(
@@ -2487,6 +2512,8 @@ class HttpRuntimeTransportTest {
     void keepsExactlyTheCapOfAnOversizedBodyAndCancelsTheRest() {
         // The delivery that crosses the cap fits only in part: without
         // growth, after doubling, and in one delivery past double.
+        // 上限をまたぐ回のデータは一部しか収まらない。容量を増やさない場合、倍増した後、倍増後の容量を
+        // 1 回の配信で超える場合を扱う。
         assertTruncatedAtTheCap(0, 5, 5);
         assertTruncatedAtTheCap(10, 12, 6);
         assertTruncatedAtTheCap(20_000, 3 * 8192, 8192);
@@ -2532,6 +2559,7 @@ class HttpRuntimeTransportTest {
 
     private static byte[] pattern(int length) {
         // Period 251 divides no chunk size here, so a misplaced chunk shows.
+        // 周期 251 で割り切れるチャンクサイズはここでは使わないので、チャンク位置のずれが分かる。
         byte[] bytes = new byte[length];
         for (int index = 0; index < length; index++) {
             bytes[index] = (byte) (index % 251);
@@ -2648,6 +2676,7 @@ class HttpRuntimeTransportTest {
         ObjectNode body = successBody();
         body.required(field);
         // Jackson would normalize the spelling, so splice the literal in.
+        // Jackson は表記を正規化するため、リテラルを直接差し込む。
         body.put(field, "@");
         return JSON.writeValueAsString(body).replace("\"@\"", number)
                 .getBytes(StandardCharsets.UTF_8);

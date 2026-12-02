@@ -75,6 +75,8 @@ async function createMinimalConfig(): Promise<Config> {
   // throwaway Config still reaches servers the user excluded in settings
   // (`mcp.excluded`) or kept off the `mcp.allowed` list — connections a
   // normal session would never attempt.
+  // config.ts の loadCliConfig と同じ settings.mcp から許可と除外の条件を読み取る。
+  // 一時 Config に渡さないと、mcp.excluded で除外したサーバーや mcp.allowed の対象外にも、通常のセッションでは行わない接続を試してしまう。
   const allowedMcpServers = settings.merged.mcp?.allowed
     ? new Set(settings.merged.mcp.allowed.filter(Boolean))
     : undefined;
@@ -103,11 +105,16 @@ async function createMinimalConfig(): Promise<Config> {
     // state. Without it `isTrustedFolder()` defaults to true here, the
     // untrusted-skip reporting below becomes unreachable, and this command
     // would attempt connections a normal session would not (issue #9944).
+    // 通常のセッションと同じ信頼判定に従う。
+    // 信頼していないワークスペースでは MCP サーバーを検出しないので、一時 Config にも実際の信頼状態が必要。
+    // 省略するとここでは isTrustedFolder() が true になり、後のスキップ理由を表示できず、通常のセッションでは行わない接続を試してしまう（#9944）。
     trustedFolder: isWorkspaceTrusted(settings.merged).isTrusted ?? true,
     // Mirror loadCliConfig's usage-statistics resolution (env ?? settings ??
     // true): without it this throwaway Config defaults
     // `usageStatisticsEnabled` to true, so `initialize()` flushes a
     // session_start event even for users who opted out (issue #12844).
+    // 利用統計は loadCliConfig と同じく、環境変数、設定、true の順に決める。
+    // 一時 Config で usageStatisticsEnabled を既定の true にすると、無効にした人についても initialize() が session_start を送ってしまう（#12844）。
     usageStatisticsEnabled:
       parseBooleanEnvFlag(process.env['QWEN_USAGE_STATISTICS_ENABLED']) ??
       settings.merged.privacy?.usageStatisticsEnabled ??
@@ -118,6 +125,9 @@ async function createMinimalConfig(): Promise<Config> {
     // `https://models.dev/api.json` even when the user disabled it (issue
     // #16006). The env var has no catalog equivalent, so only the settings
     // value is mirrored.
+    // カタログ更新の判定を loadCliConfig とそろえる。
+    // 一時 Config の modelCatalogRefreshEnabled を未定義にすると更新は既定で有効になり、無効にした人についても https://models.dev/api.json に接続してしまう（#16006）。
+    // カタログ用の環境変数はないので、ここでは設定値だけを反映する。
     modelCatalogRefreshEnabled:
       typeof settings.merged.model?.catalogRefresh === 'boolean'
         ? settings.merged.model.catalogRefresh
@@ -125,6 +135,9 @@ async function createMinimalConfig(): Promise<Config> {
     // Mirror loadCliConfig's proxy resolution (minus the --proxy flag this
     // command does not take): without it the session_start flush above
     // bypasses the proxy the user configured (issue #12844).
+    // loadCliConfig と同じ優先順位でプロキシを選ぶ。
+    // ただしこのコマンドが受け付けない --proxy フラグは除く。
+    // ここで反映しないと、前述の session_start を指定のプロキシを経由せずに送ってしまう（#12844）。
     proxy:
       settings.merged.proxy ||
       process.env['HTTPS_PROXY'] ||
@@ -139,6 +152,9 @@ async function createMinimalConfig(): Promise<Config> {
   // pass `initialize()` would otherwise start. Skipping it removes the race
   // where that background pass re-arms health-check timers after
   // `config.shutdown()` and leaves the process hanging (issue #9944).
+  // このコマンドは後で discoverToolsForServer を使い、指定したサーバーを個別に検出する。
+  // initialize() が通常起動するバックグラウンドの増分検出は不要。
+  // 省略すれば config.shutdown() の後でヘルスチェックのタイマーを再設定してしまう競合がなくなり、プロセスが終了できる（#9944）。
   await config.initialize({
     skipMcpDiscovery: true,
     skipFileWatching: true,
@@ -159,6 +175,9 @@ interface ReconnectError extends Error {
  * connection attempt: `--all` must not count skips toward its failure total,
  * or one intentionally-skipped server would force exit code 1 forever.
  */
+// 無効、.mcp.json の承認待ち、ワークスペースが未信頼などの理由で、接続を試す前に検出を取りやめたことを示す。
+// 結果を集計する側が例外の型でスキップと接続失敗を区別できるようにする。
+// スキップを --all の失敗件数に含めると、意図的に対象外にした1台のために毎回終了コード1になってしまう。
 class SkippedConnectionError extends Error {
   readonly skipReason: string;
 
@@ -175,6 +194,9 @@ class SkippedConnectionError extends Error {
  * Qwen Code session. Say so plainly in the success output so it is not read
  * as "your running session's MCP tools are back" (issue #9944).
  */
+// 再接続コマンドは専用の短命なプロセスで動き、そのプロセスの接続を確認・更新する。
+// 実行中の Qwen Code セッションとは通信しない。
+// 成功表示にはこの範囲を明記し、セッション内の MCP ツールが復旧したと誤解されないようにする（#9944）。
 const SESSION_SCOPE_NOTE =
   'Note: this command reconnects in a separate process; it cannot refresh the MCP tools of an already-running Qwen Code session. Restart that session if its tools remain unavailable.';
 
@@ -203,6 +225,12 @@ function createReconnectError(
  * (issue #9944). (Budget-refused slots are decided inside the client
  * manager and stay on the generic failure message.)
  */
+// 検出が接続前に意図的に除外するものには、mcp.allowed の対象外、mcp.excluded に含まれるもの、無効なサーバー、.mcp.json の承認待ち、未信頼のワークスペースがある。
+// getMCPServerStatus の既定値は未確認でも DISCONNECTED なので、理由を確かめないと、そもそも接続を試していないサーバーのネットワーク障害を調べることになる。
+// スキップ理由は低コストで分かるため、こちらを報告する。
+// 許可・除外の判定はツールが見つからない場合と同じ getMcpServerUnavailableReason を使う。
+// これがないと許可リストの対象外は毎回接続失敗と報告され、mcp.excluded の指定はサーバー単位の無効化と取り違えられる（#9944）。
+// 接続枠の上限による拒否はクライアントマネージャー内で決まるので、一般の失敗メッセージの対象となる。
 function describeSkippedConnectionReason(
   config: Config,
   serverName: string,
@@ -240,6 +268,10 @@ function describeSkippedConnectionReason(
  * best-effort catch swallows it. Append it so the failure output tells the
  * user WHY instead of a bare status enum.
  */
+// サーバー1台の検出を実行し、実際に接続できたかを確かめる。
+// discoverToolsForServer は接続エラーがあっても戻るため、状態を確かめないと、別のセッションが唯一の HTTP 接続枠を使っている場合やサーバー自体が止まっている場合でも「Reconnected successfully」と表示してしまう（#9944）。
+// 検出処理がエラーを処理する前にクライアントが原因を状態レジストリに記録するので、検証失敗時は getMCPServerLastError から ECONNREFUSED、OAuth の 401、起動エラーなどを取り出せる。
+// 状態の値だけでなく原因も失敗出力に添える。
 async function discoverAndVerifyConnection(
   config: Config,
   serverName: string,
@@ -276,6 +308,9 @@ async function reconnectMcpServer(serverName: string): Promise<void> {
   // and `process.exit` does not terminate stdio MCP servers the failed
   // attempt spawned — each retry would orphan another process. Mirror the
   // `--all` try/finally structure (issue #9944).
+  // 接続状態が CONNECTED でなければ discoverAndVerifyConnection は例外を出し、ハンドラーは process.exit(1) を呼ぶ。
+  // しかし途中で起動した標準入出力 MCP サーバーはこれでは終了せず、再試行ごとにプロセスが残ってしまう。
+  // --all と同じ try/finally を使って、失敗時もシャットダウンする（#9944）。
   let config: Config | undefined;
   try {
     config = await createMinimalConfig();
@@ -288,6 +323,9 @@ async function reconnectMcpServer(serverName: string): Promise<void> {
     // reconnect is precisely when the user's running session still has
     // broken tools and the "separate process" caveat matters. `--all`
     // prints it on failure too; the two paths must stay consistent.
+    // このコマンドが別プロセスで動くことは成功時も失敗時も同じ。
+    // 特に再接続の失敗時は実行中のセッションでツールが使えないので、この説明が重要になる。
+    // 失敗時にも表示する --all と動作をそろえる。
     writeStdoutLine(SESSION_SCOPE_NOTE);
     throw createReconnectError(
       `Failed to reconnect to server "${serverName}": ${message}`,
@@ -334,6 +372,8 @@ async function reconnectAllMcpServers(): Promise<void> {
           // counting it would force exit code 1 on every run (alerting
           // `qwen mcp reconnect --all || alert` wrappers forever) even though
           // nothing actually failed.
+          // 意図的なスキップではクライアントは接続を試していないため、情報として報告して failedCount から除く。
+          // 失敗扱いにすると実際の失敗がなくても毎回終了コード1になり、qwen mcp reconnect --all || alert を使うスクリプトが警報を出し続ける。
           writeStdoutLine(`- ${serverName}: Skipped - ${error.skipReason}`);
           continue;
         }
@@ -355,6 +395,9 @@ async function reconnectAllMcpServers(): Promise<void> {
   // when some (or all) servers failed verification — the single-server path
   // exits 1 for the identical failure. Wrapper scripts running
   // `qwen mcp reconnect --all || alert` would never alert.
+  // サーバー別のエラーはここに来る前に捕捉・報告する。
+  // ここで例外を出さないとハンドラーの process.exit(exitCode) が呼ばれず、--all では一部またはすべての検証が失敗しても0で終了してしまう。
+  // 同じ失敗なら単一指定では1で終了し、qwen mcp reconnect --all || alert のようなスクリプトにも失敗が伝わる必要がある。
   if (failedCount > 0) {
     throw createReconnectError(
       `Failed to reconnect ${failedCount} of ${serverNames.length} configured server(s).`,

@@ -69,7 +69,7 @@ class AgentSessionPoliciesExternalTurnTest {
                 false);
     }
 
-    /** The creation receipt the turn gate reads, in the schema writer shape. */
+    /** The creation receipt the turn gate reads, in the schema writer shape. （ターンの受付判定が読む作成時の受領記録。スキーマの書き込み側と同じ形式にする。） */
     private static JdbcTemplate receiptSchema() {
         var source = new JdbcDataSource();
         source.setURL("jdbc:h2:mem:session-skills-" + UUID.randomUUID()
@@ -100,6 +100,9 @@ class AgentSessionPoliciesExternalTurnTest {
         // read it as an extension lane. The receipt is the writer's own rows, so
         // the gate is exercised against the persisted snapshot, not a stub:
         // re-adding the non-empty check to the refusal reddens the admitted case.
+        // 固定したカタログはターンが提供するコンテンツであり、受付側は拡張機能のレーンとみなしてはなら
+        // ない。受領記録は書き込み側自身が作った行なので、スタブではなく永続化したスナップショットで判定
+        // を検証できる。空でないことを拒否条件に戻すと、受け付けるべきケースが失敗する。
         var skills = new JdbcManagedSessionSkills(receiptSchema(),
                 new ObjectMapper(), new RequestDigests(),
                 mock(JdbcManagedAgentDefinitionStore.class));
@@ -116,6 +119,8 @@ class AgentSessionPoliciesExternalTurnTest {
 
         // An initial selection can only reach an external Session through a
         // path admission refuses, so the turn gate keeps refusing it.
+        // 初期選択が外部セッションに届く経路は受付が拒否するものだけなので、ターンの受付判定も引き続き
+        // これを拒否する。
         skills.saveInitialSelection(TENANT, SESSION_ID, List.of());
         assertThatThrownBy(() -> policies.requireExternalTurnAllowed(
                 TENANT, "actor-a", SESSION_ID, session, input))

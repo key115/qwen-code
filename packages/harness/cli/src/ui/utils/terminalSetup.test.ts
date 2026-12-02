@@ -17,6 +17,7 @@ import {
 import { terminalCapabilityManager } from './terminalCapabilityManager.js';
 
 // Mock dependencies
+// 依存先をモックに置き換える。
 const mocks = vi.hoisted(() => ({
   exec: vi.fn(),
   execFile: vi.fn(),
@@ -116,6 +117,7 @@ describe('terminalSetup', () => {
     vi.stubEnv('XDG_CONFIG_HOME', '');
 
     // Default mocks
+    // 既定のモック。
     mocks.homedir.mockReturnValue('/home/user');
     mocks.platform.mockReturnValue('darwin');
     mocks.nativeModifierAvailable.mockReturnValue(true);
@@ -300,6 +302,8 @@ describe('terminalSetup', () => {
       const writtenContent = JSON.parse(mocks.writeFile.mock.calls[0][1]);
       // Same slot, new sequence, no duplicate entry; the user's own binding
       // right after it is untouched.
+      // 同じ位置のシーケンスが新しくなり、重複する項目は増えない。
+      // その直後にあるユーザー自身のキー割り当ても保持される。
       expect(writtenContent[1]).toEqual({
         key: 'ctrl+enter',
         command: 'workbench.action.terminal.sendSequence',

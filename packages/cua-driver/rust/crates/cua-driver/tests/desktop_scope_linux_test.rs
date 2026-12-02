@@ -16,6 +16,16 @@
 //!
 //! #[ignore] (needs an X11/Xwayland display + AT-SPI + the GTK3 harness). Run:
 //!   cargo test -p cua-driver --test desktop_scope_linux_test -- --ignored --nocapture --test-threads=1
+//!
+//! GTK3 ハーネスの加算ボタンについて、AT-SPI Component が返す画面絶対座標
+//! の `frame` をクリック位置の根拠とし、カウンターが増えたことを検証する。
+//! また、ウィンドウスコープでこの操作が拒否されることも確かめる。
+//!
+//! ウィンドウに限定した別のセッションからテスト用アプリを観測し、変更可能な設定を共有せずに、
+//! 同時に存在する 2 つのセッションで異なるキャプチャ範囲を使えることを確かめる。
+//!
+//! このテストには #[ignore] が付いている。実行には X11 または
+//! Xwayland のディスプレイ、AT-SPI、GTK3 ハーネスが必要である。
 
 #![cfg(target_os = "linux")]
 
@@ -99,6 +109,11 @@ fn ax_snapshot(driver: &mut McpDriver, session: &str, pid: u32, wid: u64) -> ser
 /// (AT-SPI Component extents are screen-absolute). The GTK3 harness sets the
 /// button's accessible NAME to `btn-increment`; match any element whose blob
 /// carries that aid and has a frame, so we're robust to the exact field name.
+///
+/// `elements[].frame` から加算ボタンの中心を画面絶対座標（ピクセル）で
+/// 求める。AT-SPI Component が返す境界も画面絶対座標である。GTK3 ハーネスは
+/// ボタンのアクセシブル名を `btn-increment` に設定するため、フィールド名を
+/// 決め打ちせず、データにこの識別子が含まれ、かつ frame を持つ要素を探す。
 fn increment_center(snap: &serde_json::Value) -> Option<(i64, i64)> {
     let els = snap["elements"].as_array()?;
     let btn = els.iter().find(|e| {
@@ -171,9 +186,13 @@ fn start_scope(driver: &mut McpDriver, session: &str, scope: &str) {
 }
 
 // ── tests ───────────────────────────────────────────────────────────────────────
+// テスト
 
 /// In desktop scope, a window-less screen-absolute click (no pid/window_id)
 /// lands on the increment button — its counter advances.
+///
+/// デスクトップスコープでウィンドウを指定せずに画面絶対座標をクリックする。
+/// pid も window_id も渡さずに加算ボタンに届き、カウンターが増えることを確かめる。
 #[test]
 #[ignore]
 fn desktop_scope_windowless_click_lands_on_control() {
@@ -199,6 +218,7 @@ fn desktop_scope_windowless_click_lands_on_control() {
         let (pid, wid) = launch(&mut driver).expect("required GTK3 harness did not launch");
 
         // Settle for the AT-SPI tree to register the button + its extents.
+        // AT-SPI ツリーにボタンとその境界が登録されるまで待つ。
         let mut snap = ax_snapshot(&mut driver, &window_session, pid, wid);
         let mut center = increment_center(&snap);
         let deadline = Instant::now() + Duration::from_secs(8);
@@ -232,6 +252,13 @@ fn desktop_scope_windowless_click_lands_on_control() {
         // counter further, and `post > pre` still holds. We assert the click was
         // *dispatched as desktop scope* on the first attempt, and that it eventually
         // *lands* within the budget.
+        // カウンターが増えるまで、ウィンドウを指定しないデスクトップクリックを
+        // 繰り返す。表示されたばかりのハーネスは、最初のクリックまでにポインターの
+        // 下で前面に出ていないことがある。X11 でウィンドウが前面に出るタイミングは
+        // ウィンドウマネージャーによって異なり、XFCE や Openbox は GNOME より遅れるため、
+        // 画面絶対座標での XTest クリックが初回に届かない場合がある。同じクリックが
+        // 複数回届いてもカウンターがさらに増えるだけで、`post > pre` は成り立つ。初回に
+        // デスクトップスコープとして送出され、制限時間内に実際に届くことの両方を検証する。
         let (post, first_text) = {
             let mut post = pre;
             let mut first_text = String::new();
@@ -443,6 +470,8 @@ fn desktop_scope_hotkey_releases_modifiers() {
 }
 
 /// Negative gate: a window-less click under `capture_scope=window` is rejected.
+///
+/// 拒否の検証。`capture_scope=window` では、ウィンドウを指定しないクリックは拒否される。
 #[test]
 #[ignore]
 fn window_scope_rejects_windowless_click() {

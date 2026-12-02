@@ -4,6 +4,13 @@
 //! cannot be launched by an unelevated test runner. Keeping the pure policy in
 //! this library lets CI execute the security checks without weakening the
 //! production manifest.
+//!
+//! Windows UIAccess ワーカーの認可ポリシー。単独でテストできる。
+//!
+//! 製品バイナリのマニフェストには `uiAccess=true` があり、
+//! 権限を昇格していないテストランナーでは起動できない。
+//! ポリシー判定だけをこのライブラリに置くことで、製品マニフェストの
+//! 条件を緩めずに CI でセキュリティ検査を実行できる。
 
 pub fn pipe_path(authorized_parent_pid: u32, local: bool) -> String {
     let channel = if local { "-local" } else { "" };

@@ -17,7 +17,7 @@ import java.time.Duration;
 import java.util.Map;
 import java.util.function.BiConsumer;
 
-/** Best-effort signals for work already recorded in MySQL. */
+/** Best-effort signals for work already recorded in MySQL. （MySQL に記録済みの作業について、可能な範囲で通知する。） */
 public final class RocketMqSessionResourceGc implements Closeable {
     private static final Logger LOG = LoggerFactory.getLogger(RocketMqSessionResourceGc.class);
     private static final String TENANT = "tenantId";

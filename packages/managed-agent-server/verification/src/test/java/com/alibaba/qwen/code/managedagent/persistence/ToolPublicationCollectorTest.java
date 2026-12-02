@@ -432,6 +432,7 @@ public class ToolPublicationCollectorTest extends ToolPublicationRetentionStoreT
         assertThat(held()).isEqualTo(3000);
         assertThat(objects.deleted).isEmpty();
         // Test-only evidence change; production has no supported post-retirement repair path.
+        // テスト専用の証拠の変更。本番では廃止後に利用できる修復経路は提供しない。
         jdbc.update("UPDATE ma_output_capture SET is_quarantined = FALSE WHERE scope_ref = ?", scope);
         retryNow();
         assertThat(gc.runOnce()).isTrue();

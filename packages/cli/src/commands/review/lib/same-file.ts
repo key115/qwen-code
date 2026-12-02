@@ -29,6 +29,14 @@ import { basename, dirname, join } from 'node:path';
 // states the same rule and would be equivalent here; it is not imported
 // because this helper is a leaf that imports only node builtins, and one
 // comparison does not justify coupling it to core.
+// `tryStat` は `{ bigint: true }` を要求し、NTFS の64ビットのファイル ID が JavaScript に渡る時点で丸められないようにする。
+// 数値版 Stats では 2^53 を超えると別々のファイルの ino が同じに見え得るため、以前は共通の `hasVerifiableInode` の安全整数判定で除外し、正規化したパス表記に戻していた。
+// 表記ではハードリンクの別名を見分けられない問題があった（#11848）。
+// bigint なら、ボリュームが ID を返す限り正確な dev/ino で決められる。
+// 共通モジュールの数値を前提とした契約は会話の同一性確認でも使われるため変更しない。
+// core の緩い条件（`Number(ino) !== 0`）も維持し、Windows で 2^53 を超える実行記録の inode のために `assertVerifiableTranscriptIdentity` の判定が変わらないようにする。
+// `isSameFile` の非ゼロ条件は意図してローカルに定義し、utils/conversation-directory-identity.ts の宣言箇所に、同期して扱う実装として記録してある。
+// core/src/utils/file-identity.ts の bigint 対応版 `hasVerifiableInode` と同じ意味だが、この末端ヘルパーは Node の組み込みモジュールにしか依存せず、一つの比較のために core との依存を追加しない。
 function tryStat(path: string): BigIntStats | undefined {
   try {
     return statSync(path, { bigint: true });
@@ -41,6 +49,9 @@ function tryStat(path: string): BigIntStats | undefined {
 // spelling of the deepest ancestor that does exist with the missing tail
 // re-appended, so a symlinked directory component is normalised away before
 // the file is created.
+// まだ存在しないパスには inode がない。
+// すでに存在する最も深い親の正規の表記に、未作成の部分をつなぎ直して識別する。
+// ディレクトリ部分にあるシンボリックリンクはファイル作成前にも正規化される。
 function identityOfAbsent(path: string): string {
   const missing: string[] = [basename(path)];
   let current = dirname(path);
@@ -75,6 +86,13 @@ function identityOfAbsent(path: string): string {
  * instead, keeping the comparison honest for files a command is about to
  * create.
  */
+// 二つのパスが同じファイルを示せば true。
+// 両者が存在し、inode を取得できれば dev/ino で判定する。
+// 文字列だけでは区別できないハードリンクや大小文字違いも同じファイルと分かり、statSync は途中のディレクトリのシンボリックリンクもたどる。
+// `{ bigint: true }` で取得するので NTFS の64ビットのファイル ID も正確。
+// 検証できないのは FAT/exFAT/SMB のようにボリュームが ID を返さない ino === 0 の場合であり、そこで ID を比較すると無関係なファイルがすべて同一になる。
+// その場合は正規化した表記を使い、ハードリンクを見分ける能力は失っても異なるファイルを同一とはしない。
+// どちらかが存在しなければ実在する最も深い親を正規化し、これから作るファイルも比較できるようにする。
 export function isSameFile(left: string, right: string): boolean {
   if (left === right) return true;
   const leftStat = tryStat(left);
@@ -88,6 +106,8 @@ export function isSameFile(left: string, right: string): boolean {
     // caller's spelling — and every volume that reports ino 0 is
     // case-insensitive, so the walker is wrong exactly where this branch
     // fires.
+    // realpathSync.native はボリューム自身の方法で大小文字を正規化する（Windows では GetFinalPathNameByHandleW）。
+    // JavaScript による探索は入力の表記を返すため、ino 0 を返すボリュームが大小文字を区別しないこの分岐では適さない。
     return realpathSync.native(left) === realpathSync.native(right);
   }
   const leftIdentity =

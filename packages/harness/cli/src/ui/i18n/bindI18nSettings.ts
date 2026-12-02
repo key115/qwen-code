@@ -19,6 +19,8 @@ export interface I18nSettingsOptions {
 }
 
 /** Bind before mounting UI; the service never reads React or SettingsContext. */
+// UI のマウント前に関連付ける。
+// サービスは React や SettingsContext を参照しない。
 export function bindI18nSettings(
   service: I18nService,
   settings: LoadedSettings,

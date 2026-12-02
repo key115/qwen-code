@@ -102,6 +102,7 @@ class HarnessPoolConnectorTest {
     @ValueSource(booleans = {false, true})
     void publicChildAgentsUseTheNegotiatedPoolCapability(boolean supported) {
         // D5′: a pooled worker that advertises the feature admits children.
+        // D5′。プール内のワーカーがこの機能を公開していれば、子の受付を許す。
         var features = new java.util.ArrayList<>(List.of(
                 "harness-pool-owner/1", "harness-instance-lifecycle/1", "approval-selection/1"));
         if (supported) {
@@ -134,6 +135,7 @@ class HarnessPoolConnectorTest {
                 ignored -> clientA)) {
             pool.refresh();
             // The token builds on approval-selection/1.
+            // この機能トークンは approval-selection/1 を前提とする。
             assertThat(pool.supportsPublicChildAgents()).isFalse();
         }
         when(clientA.capabilities().getFeatures()).thenReturn(
@@ -145,6 +147,7 @@ class HarnessPoolConnectorTest {
                 ignored -> clientA)) {
             pool.refresh();
             // Without the negotiated Shell v2 profile the lifecycle gate refuses.
+            // Shell v2 のプロファイルをネゴシエーションできていなければ、ライフサイクルの検査は拒否する。
             assertThat(pool.supportsPublicChildAgents()).isFalse();
         }
     }
@@ -157,6 +160,9 @@ class HarnessPoolConnectorTest {
         // not the saved v1 protocol. Reverting the files arm to
         // contract.lifecycle()==1 or dropping the isWorkspaceFilesAvailable()
         // conjunct reds these cases.
+        // D3。通常の files の確定には、保存済みの v1 プロトコルでなく、ネゴシエーション済みの
+        // ライフサイクル v2 プロファイルを使う。files 分岐を contract.lifecycle()==1 に戻した場合や、
+        // isWorkspaceFilesAvailable() の条件を外した場合は、これらのテストが失敗する。
         var a = endpoint("a", 4101);
         var clientA = client("a");
         when(clientA.capabilities().getLifecycleV2Profiles()).thenReturn(profiles);
@@ -215,11 +221,14 @@ class HarnessPoolConnectorTest {
                 ignored -> clientA)) {
             // No negotiated contract yet: the feature gate refuses before any
             // member is consulted.
+            // 契約はまだネゴシエーションされていない。どのメンバーにも問い合わせる前に機能検査で拒否する。
             assertThat(pool.supportsClientFiles(session)).isFalse();
             pool.refresh();
             // The pool answers with the reachable member's session-aware verdict
             // (not the parameterless capability), so a foregroundOnly refusal on
             // the member is not masked by the pool.
+            // プールは到達可能なメンバーのセッション別の判定を返す。引数なしの機能判定は使わないので、
+            // メンバーが foregroundOnly として拒否した結果はプールに隠れない。
             when(leafA.supportsClientFiles(session)).thenReturn(false);
             assertThat(pool.supportsClientFiles(session)).isFalse();
             when(leafA.supportsClientFiles(session)).thenReturn(true);
@@ -612,6 +621,7 @@ class HarnessPoolConnectorTest {
         var snapshot = new AtomicReference<>(new HarnessDiscovery.Snapshot(List.of(a), true));
         when(placements.get("tenant", "session")).thenAnswer(call -> saved.get());
         // Another Session still on the draining owner keeps it a member.
+        // ドレイン中の所有者にまだ別のセッションがあるため、その所有者はメンバーに残る。
         when(placements.hasUnreleasedOwnership(owner.instanceId(), owner.bootId())).thenReturn(true);
         when(placements.takeover("tenant", "session", owner, "b", successor.bootId())).thenAnswer(call -> {
             saved.set(successor);
@@ -634,6 +644,8 @@ class HarnessPoolConnectorTest {
             } else {
                 // Nothing holds a released Session: the caller meets the
                 // pool's 503, not the drained owner's not-found (#15795).
+                // 解放したセッションを保持するものはないため、呼び出し元にはドレイン済み所有者の「見つから
+                // ない」ではなくプールの 503 が届く（#15795）。
                 assertThatThrownBy(() -> pool.runAutomationOperation("tenant", "session", body))
                         .isInstanceOfSatisfying(ManagedAgentException.class, error -> {
                             assertThat(error.getStatus()).isEqualTo(503);
@@ -966,6 +978,8 @@ class HarnessPoolConnectorTest {
             pool.enableWorkPull(false);
             pool.refresh();
             // A lapsed holder is no Turn's hand-off target; its Session waits for a claim instead.
+            // 保持権が失効した所有者はターンの引き継ぎ先にならない。そのセッションは新たな操作権取得を
+            // 待つ。
             assertThat(pool.pullHolderBoot("tenant", "session")).isNull();
             assertThatThrownBy(() -> pool.recoverForWake("tenant", "session"))
                     .isInstanceOf(ManagedAgentException.class).extracting("code")
@@ -1009,6 +1023,7 @@ class HarnessPoolConnectorTest {
             verify(placements).recordDemand("tenant", "fresh");
             verify(placements, never()).assign(eq("tenant"), eq("fresh"), anyString(), anyString());
             // A sweep on a platform thread gets the wait code at once.
+            // プラットフォームスレッド上の走査には待機を示すコードが直ちに返る。
             started = System.nanoTime();
             assertThatThrownBy(() -> pool.recoverForWake("tenant", "swept"))
                     .isInstanceOf(ManagedAgentException.class).extracting("code")
@@ -1035,11 +1050,14 @@ class HarnessPoolConnectorTest {
         doAnswer(call -> committed.get() ? new HarnessPlacementStore.Holder(claimed, true, true)
                 : new HarnessPlacementStore.Holder(null, false, true)).when(placements).holder("tenant", "fresh");
         // The poller claims as soon as the demand is recorded.
+        // 需要が記録され次第、ポーラーが操作権を取得する。
         when(placements.recordDemand("tenant", "fresh")).thenAnswer(call -> {
             committed.set(true);
             return 0L;
         });
         // Mockito's static stub is thread-local, so the whole case runs on a virtual thread, where callers wait.
+        // Mockito の静的スタブはスレッドローカルなので、呼び出し元が待機する仮想スレッド上でケース全体を
+        // 実行する。
         virtually(() -> {
             var builder = mock(HostedHarnessClient.Builder.class, RETURNS_SELF);
             when(builder.build()).thenReturn(channelClient);
@@ -1105,6 +1123,8 @@ class HarnessPoolConnectorTest {
                     .isInstanceOf(ManagedAgentException.class).extracting("code")
                     .isEqualTo("client_files_relay_unavailable");
             // Its Turns push their events through the same channel instead of streaming.
+            // そのセッションのターンはイベントストリームを開かず、同じチャネル経由でイベントをプッシュ
+            // する。
             assertThat(pool.pullHolderBoot("tenant", "session")).isEqualTo(boot);
             pool.pushEvents("tenant", "session", "turn", "prompt", "epoch", 4);
             verify(channelLeaf).pushEvents("tenant", "session", "turn", "prompt", "epoch", 4);
@@ -1112,6 +1132,7 @@ class HarnessPoolConnectorTest {
                     anyLong());
 
             // A holder that no longer owns anything gives its channel client back.
+            // 何も所有しなくなった保持者は自身のチャネルクライアントを返却する。
             pool.refresh();
             verify(channelLeaf).close();
         }
@@ -1141,6 +1162,8 @@ class HarnessPoolConnectorTest {
             pool.useHolderChannel(mock(HarnessRequestStore.class));
             pool.enableWorkPull(true);
             // The pool advertises no work-pull/1, yet the gate is on: pollers need not be members.
+            // プールは work-pull/1 を公開していないが、判定は有効である。ポーラーはプールのメンバーでなく
+            // てもよい。
             assertThat(pool.acceptsWorkPullClaims("b", boot)).isFalse();
             assertThatThrownBy(() -> pool.claimLoad("tenant", "session", next))
                     .isInstanceOf(ManagedAgentException.class).extracting("code")
@@ -1159,6 +1182,7 @@ class HarnessPoolConnectorTest {
             verify(leafA, never()).passiveWakeLoad(anyString(), anyString());
 
             // Without ingest the channel is off, so only the member rule applies again.
+            // 取り込みがなければチャネルは無効で、再びメンバーの条件だけを適用する。
             pool.enableWorkPull(false);
             assertThat(pool.acceptsWorkPullClaims("b", boot)).isFalse();
         }
@@ -1168,7 +1192,9 @@ class HarnessPoolConnectorTest {
         void run() throws Exception;
     }
 
-    /** Runs the call on a virtual thread, as the dispatcher does, rethrowing its failure. */
+    /** Runs the call on a virtual thread, as the dispatcher does, rethrowing its failure.
+     * ディスパッチャーと同様に仮想スレッド上で呼び出しを実行し、失敗は投げ直す。
+     */
     private static void virtually(Call call) throws Throwable {
         try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
             executor.submit(() -> {
@@ -1223,7 +1249,9 @@ class HarnessPoolConnectorTest {
         return properties;
     }
 
-    /** A placement store whose holder read follows its stubbed get and is never pull-held. */
+    /** A placement store whose holder read follows its stubbed get and is never pull-held.
+     * 保持者の読み取りがスタブ化した get に従い、プル側が保持した状態にはならない配置ストア。
+     */
     private static JdbcHarnessPlacementStore placementStore() {
         var placements = mock(JdbcHarnessPlacementStore.class);
         when(placements.holder(anyString(), anyString())).thenAnswer(call -> new HarnessPlacementStore.Holder(

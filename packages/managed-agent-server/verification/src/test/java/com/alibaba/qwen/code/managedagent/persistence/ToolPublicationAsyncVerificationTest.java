@@ -390,6 +390,8 @@ public class ToolPublicationAsyncVerificationTest {
                 Timestamp.class)).isNotNull();
         // The deferral lands about a second out; pin it further ahead so the
         // not-yet-due rescan cannot lose that race on a loaded runner.
+        // 延期の期限は約1秒先。負荷の高い環境でも期限前の再走査との競合を避けるため、さらに先に固定
+        // する。
         assertThat(fixture.jdbc.update("UPDATE ma_operation SET verification_next_at = ?"
                 + " WHERE operation_kind IN ('OUTPUT_UPLOAD', 'OUTPUT_VERIFY', 'OUTPUT_FINISH') AND operation_id = ?",
                 Timestamp.valueOf("2100-01-01 00:00:00"), "retry")).isOne();

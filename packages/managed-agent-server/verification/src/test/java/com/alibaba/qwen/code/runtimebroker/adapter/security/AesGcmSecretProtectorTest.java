@@ -63,6 +63,7 @@ class AesGcmSecretProtectorTest {
                 () -> new AesGcmSecretProtector("key-2", key(2))
                         .unprotect("binding-1", protectedSecret));
         // Same key id, different key bytes: only the GCM tag can reject it.
+        // キー ID は同じでキーバイトが異なる。この違いを検出して拒否できるのは GCM タグだけである。
         assertThrows(IllegalStateException.class,
                 () -> new AesGcmSecretProtector("key-1", key(2))
                         .unprotect("binding-1", protectedSecret));

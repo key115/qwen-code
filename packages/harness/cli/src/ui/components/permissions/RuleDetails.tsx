@@ -24,6 +24,7 @@ import { useKeypress, type Key } from '../../hooks/useKeypress.js';
 import { isReadOnlySource } from '../../utils/scopeTag.js';
 
 // ── Types ────────────────────────────────────────────────────────────────────
+// ── 型 ────────────────────────────────────────────────────────────────────
 
 interface RuleDetailsProps {
   rule: PermissionRule;
@@ -32,6 +33,7 @@ interface RuleDetailsProps {
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
+// ── 補助関数 ──────────────────────────────────────────────────────────────────
 
 function getRuleBehaviorLabel(behavior: PermissionBehavior): string {
   switch (behavior) {
@@ -85,6 +87,7 @@ function getSourceDescription(source: PermissionRuleSource): string {
 }
 
 // ── Component ────────────────────────────────────────────────────────────────
+// ── コンポーネント ────────────────────────────────────────────────────────────────
 
 /**
  * Sub-screen for viewing rule details or confirming rule deletion.
@@ -92,6 +95,8 @@ function getSourceDescription(source: PermissionRuleSource): string {
  * For policy-managed rules: shows details with "cannot be modified" message.
  * For editable rules: shows delete confirmation dialog with Yes/No.
  */
+// ルールの詳細と削除確認の画面。
+// ポリシーが管理するルールには詳細と変更不可の案内を示し、編集可能なら削除してよいかを確認する。
 export function RuleDetails({
   rule,
   onDelete,
@@ -120,6 +125,7 @@ export function RuleDetails({
   );
 
   // Handle Esc key to cancel/go back
+  // Esc で取り消し、前の画面に戻る。
   const handleKey = useCallback(
     (key: Key) => {
       if (key.name === 'escape') {
@@ -142,6 +148,7 @@ export function RuleDetails({
   );
 
   // Read-only rules cannot be modified through the UI
+  // 読み取り専用のルールはこの画面から変更できない。
   if (isReadOnlySource(rule.source)) {
     return (
       <Box flexDirection="column">
@@ -170,6 +177,7 @@ export function RuleDetails({
   }
 
   // Editable rules — show delete confirmation
+  // 編集できるルールには削除の確認を表示する。
   return (
     <Box flexDirection="column">
       <Box

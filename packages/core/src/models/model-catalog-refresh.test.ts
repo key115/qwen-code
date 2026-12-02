@@ -73,6 +73,9 @@ const api: ModelsDevApi = {
         ['text', 'image'],
       ),
       // Not an agent model: no tool calling.
+      //
+      // 日本語
+      // ツールを呼び出せないため、エージェント用のモデルではありません。
       'embed-x': {
         id: 'embed-x',
         tool_call: false,
@@ -80,6 +83,9 @@ const api: ModelsDevApi = {
         modalities: { input: ['text'], output: ['text'] },
       },
       // Not an agent model: does not answer in text.
+      //
+      // 日本語
+      // テキストで応答しないため、エージェント用のモデルではありません。
       'tts-x': {
         id: 'tts-x',
         tool_call: true,
@@ -91,6 +97,9 @@ const api: ModelsDevApi = {
   zai: {
     models: {
       // Same id as the alibaba-cn entry below, different serving limits.
+      //
+      // 日本語
+      // 下の alibaba-cn の項目と同じ ID ですが、提供時の上限が異なります。
       'glm-x': chat('glm-x', { context: 204800, output: 131072 }),
     },
   },
@@ -103,9 +112,15 @@ const api: ModelsDevApi = {
       ]),
       'glm-x': chat('glm-x', { context: 202752, output: 16384 }),
       // Both normalize onto `foo`, neither verbatim, and they disagree.
+      //
+      // 日本語
+      // どちらの表記もそのままでは `foo` ではなく、正規化すると同じ `foo` になり、値は異なります。
       'foo-v3': chat('foo-v3', { context: 3000 }),
       'foo-v4': chat('foo-v4', { context: 4000 }),
       // Invalid limits must not become catalog defaults.
+      //
+      // 日本語
+      // 無効な上限をカタログの既定値にしてはいけません。
       'nothing-known': chat('nothing-known', { context: -1, output: 0 }),
       'tiny-context': chat('tiny-context', {
         context: 8_192,
@@ -131,6 +146,10 @@ const api: ModelsDevApi = {
     models: {
       // First-party vendor outside the allowlist (issue #8558): its
       // modalities project, its endpoint limits do not.
+      //
+      // 日本語
+      // 許可リストに含まれないモデル提供元です（#8558）。
+      // モダリティーは取り込みますが、そのエンドポイントの上限は取り込みません。
       inkling: chat('inkling', { context: 65536, output: 65536 }, [
         'text',
         'image',
@@ -149,6 +168,10 @@ const trimmed = {
   inkling: { modalities: { image: true } },
   // Text-only declaration survives as an empty modalities record on an entry
   // that ships limits: fidelity a future narrowing can tell from "unknown".
+  //
+  // 日本語
+  // テキスト専用の宣言は、上限を含む項目では空のモダリティーのレコードとして残ります。
+  // 後の絞り込みの際に「不明」と区別できる状態を保ちます。
   'tiny-context': { output: 4_096, modalities: {} },
   'qwen-x': {
     context: 1000000,
@@ -180,6 +203,13 @@ describe('trimModelsDevCatalog', () => {
     // z.ai entry wins outright instead of the key being dropped for
     // disagreement. A dated alias inside one first-party provider still
     // conflicts and drops.
+    //
+    // 日本語
+    // modelscope は異なる提供上限とベンダー名付きの ID で GLM を再公開しています。
+    // MODELS_DEV_PROVIDERS に含まれないので、
+    // 値の不一致を理由にキーを除外することはなく、提供元の z.ai の項目が優先されます。
+    // 1つの提供元の中で日付付きの別名と上限が食い違う場合は、
+    // 引き続き競合として除外します。
     const models = trimModelsDevCatalog(
       {
         zai: { models: { 'glm-4.6': chat('glm-4.6', { output: 131072 }) } },
@@ -213,6 +243,12 @@ describe('trimModelsDevCatalog', () => {
             // the #10270 narrowing exists for collapses onto the family root,
             // which passes isModelCatalogKey — the guard must key on the
             // family, not the hyphenated prefix.
+            //
+            // 日本語
+            // normalize('deepseek-v3') は 'deepseek' を返します。
+            // #10270 の絞り込みの対象である接尾辞なしのレコードは、系列の根の名前に正規化されます。
+            // その名前は isModelCatalogKey を通るため、確認の対象にするのは、
+            // ハイフン付きの接頭辞ではなく系列の名前です。
             root: chat('deepseek-v3', {}, ['text', 'image']),
           },
         },
@@ -231,6 +267,10 @@ describe('trimModelsDevCatalog', () => {
   it('drops an id whose providers disagree instead of picking one', () => {
     // glm-x is served by zai and alibaba-cn with different output limits, so
     // the regex tables keep their current answer.
+    //
+    // 日本語
+    // glm-x は zai と alibaba-cn で提供され、出力上限が異なるため、
+    // 正規表現の表が返す値を維持します。
     expect(trimModelsDevCatalog(api, NOW).models).not.toHaveProperty('glm-x');
   });
 
@@ -240,6 +280,9 @@ describe('trimModelsDevCatalog', () => {
 
   it('keeps an id two providers agree on', () => {
     // qwen-x is listed identically by alibaba-cn and alibaba.
+    //
+    // 日本語
+    // qwen-x は alibaba-cn と alibaba で同じ内容が掲載されています。
     expect(trimModelsDevCatalog(api, NOW).models['qwen-x']).toBeDefined();
   });
 
@@ -258,6 +301,10 @@ describe('trimModelsDevCatalog', () => {
   it('projects modalities, but not limits, for a first-party vendor outside the allowlist', () => {
     // issue #8558: thinkingmachines/inkling's image support was invisible
     // because the allowlist gated the whole entry.
+    //
+    // 日本語
+    // #8558。thinkingmachines/inkling の画像対応は、許可リストが
+    // 項目全体を制限していたため反映されませんでした。
     expect(trimModelsDevCatalog(api, NOW).models['inkling']).toEqual({
       modalities: { image: true },
     });
@@ -295,6 +342,10 @@ describe('trimModelsDevCatalog', () => {
   it('omits a key that is unreachable by its own normalized spelling', () => {
     // normalize('acme-v3-0324') -> 'acme-v3', which itself normalizes to
     // 'acme': the entry could never be looked up by the id it describes.
+    //
+    // 日本語
+    // normalize('acme-v3-0324') は 'acme-v3' を返し、その値も正規化すると
+    // 'acme' になるため、項目が表す ID 自体では取得できません。
     const models = trimModelsDevCatalog(
       {
         alibaba: {
@@ -336,6 +387,11 @@ describe('trimModelsDevCatalog', () => {
     // #13209: alibaba publishes the dashed spelling only, so the dotted one
     // the vendor and every proxy in front of it also accept missed the
     // catalog and fell through to the `/^qwen/` family rows.
+    //
+    // 日本語
+    // #13209。alibaba が公開するのはハイフン表記だけなので、
+    // ベンダーと手前のプロキシが受け付けるドット表記ではカタログに一致せず、
+    // `/^qwen/` の系列の表にフォールバックしました。
     const models = trimModelsDevCatalog(
       {
         alibaba: {
@@ -372,6 +428,10 @@ describe('trimModelsDevCatalog', () => {
   it('keys a dashed spelling next to the dotted one it committed', () => {
     // zai publishes `glm-5.3-flash`; the reverse direction has to work too
     // or a proxy exposing the dashed spelling misses the same entry.
+    //
+    // 日本語
+    // zai は `glm-5.3-flash` を掲載します。逆方向への変換にも対応しなければ、
+    // ハイフン表記を公開するプロキシが同じ項目を見つけられません。
     const models = trimModelsDevCatalog(
       {
         zai: {
@@ -418,6 +478,10 @@ describe('trimModelsDevCatalog', () => {
   it('never aliases over a key the projection committed itself', () => {
     // Both spellings are real keys with different endpoint limits here, so
     // each keeps its own numbers instead of one aliasing over the other.
+    //
+    // 日本語
+    // この例では両方の表記が実在するキーで、エンドポイントの上限が異なります。
+    // 片方の別名がもう片方を上書きせず、それぞれ自分の値を維持します。
     const models = trimModelsDevCatalog(
       {
         zai: {
@@ -457,6 +521,13 @@ describe('trimModelsDevCatalog', () => {
     // The key stays reserved all the same: volcengine's dated twin normalizes
     // to `glm-5-2` and respells onto `glm-5.2`, and writing there would assert
     // the very numbers the disagreement rule refused to state.
+    //
+    // 日本語
+    // zai と alibaba は glm-5.2 の出力上限で食い違うため、
+    // 上の判定で上限を除外します。テキスト専用のモデルなので、キー自体も除外します。
+    // ただし、そのキーは予約済みのままです。volcengine の日付付きの別表記は
+    // `glm-5-2` に正規化され、別名の変換で `glm-5.2` になります。そこに書き込むと、
+    // 不一致の規則で採用しなかった値を設定することになります。
     const models = trimModelsDevCatalog(
       {
         zai: {
@@ -493,6 +564,12 @@ describe('trimModelsDevCatalog', () => {
     // boundaries: both of these respell onto `1.1-x1.1`. Committing either
     // would let provider iteration order choose the context window a user
     // gets, so the alias goes unwritten and each source keeps its own numbers.
+    //
+    // 日本語
+    // ID にバージョンの区切りが2つあると、versionSpellingAlias() は一対一に対応しません。
+    // これら2件はどちらも `1.1-x1.1` に変換されます。
+    // どちらかを登録すると、プロバイダーの走査順がユーザーに返すコンテキストウィンドウを
+    // 決めてしまいます。別名は登録せず、各項目は元の値を保持します。
     const models = trimModelsDevCatalog(
       {
         zai: {
@@ -528,6 +605,14 @@ describe('trimModelsDevCatalog', () => {
     // from volcengine. Merging in provider order would let sameEntry read the
     // two as a disagreement and drop the alias — the #13209 regex fallback this
     // pass exists to remove, with nothing actually disagreeing.
+    //
+    // 日本語
+    // 同じモデルの両表記で上限とモダリティーの集合は一致しますが、
+    // 値を提供するプロバイダーと順序が異なります。`1.1-x1-1` では zai の pdf の後に
+    // alibaba の image が届き、`1-1-x1.1` では alibaba の image の後に
+    // volcengine の pdf が届きます。プロバイダー順に統合すると sameEntry が
+    // 両者を不一致と見なし、別名を落とします。その結果、どの値も食い違っていないのに、
+    // この処理が解消するはずの #13209 の正規表現へのフォールバックが発生します。
     const models = trimModelsDevCatalog(
       {
         zai: {
@@ -577,6 +662,16 @@ describe('trimModelsDevCatalog', () => {
     // supply modalities. The twin's limits come from the `/^qwen/` regex rows
     // either way, since the entry the alias writes is the limit-less one pinned
     // here — this removes the modality half of the loss #13209 exists to remove.
+    //
+    // 日本語
+    // 上の不一致の判定は上限を除外してもモダリティーの和集合を保持します。
+    // そのため別名処理に届く項目に `modalities` しかない場合があります。
+    // 同梱スナップショットにもこの形があり、`qwen3.7-plus` とその別表記の
+    // `qwen3-7-plus` はどちらも `{image,video}` だけです。処理を省けば次の再生成で
+    // 別表記が落ち、そのモダリティーを提供するカタログ項目がなくなります。
+    // 別名処理が書き込むのはここで確認する上限なしの項目なので、どちらの場合も
+    // 別表記の上限は `/^qwen/` の正規表現の表から得ます。
+    // ここでは、#13209 が解消する情報欠落のうち、モダリティー側の欠落を防ぎます。
     const models = trimModelsDevCatalog(
       {
         alibaba: {
@@ -610,6 +705,12 @@ describe('trimModelsDevCatalog', () => {
     // dotted key is unreachable by its own spelling and isModelCatalogKey
     // rejects it — committing it would resurrect the dead-key class the
     // fixed-point filter exists for.
+    //
+    // 日本語
+    // normalize() は Claude のドット付きマイナーバージョンをハイフンに変えるため、
+    // ドット付きのキーには自身の表記から到達できず、isModelCatalogKey が除外します。
+    // 登録すると、正規化後も変わらない値だけを通すフィルターが
+    // 防いでいる到達不能なキーを復活させます。
     const models = trimModelsDevCatalog(
       {
         anthropic: {
@@ -706,6 +807,11 @@ describe('refreshModelCatalog', () => {
     // Pin the clock just ahead of the bundled snapshot's committed stamp: the
     // fresh cache must win loadModelCatalog's `fetchedAt` compare no matter
     // what the runner's wall clock says about a file generated on another host.
+    //
+    // 日本語
+    // 時計を同梱スナップショットの登録時刻の少し後に固定します。
+    // 別のホストで生成したファイルに対し、実行環境の時計がどうであれ、
+    // loadModelCatalog の `fetchedAt` の比較で新しいキャッシュを選ぶ必要があります。
     vi.useFakeTimers();
     vi.setSystemTime(Date.parse(bundled.fetchedAt) + 60_000);
     fetchMock.mockResolvedValue(jsonResponse(api, { etag: '"abc"' }));
@@ -746,6 +852,9 @@ describe('refreshModelCatalog', () => {
     expect(defaultOutputCeiling(model)).toBe(outputBefore);
 
     // A new process has no memoized catalog.
+    //
+    // 日本語
+    // 新しいプロセスにはメモ化されたカタログがありません。
     invalidateModelCatalog();
     expect(tokenLimit(model)).toBe(131_072);
     expect(defaultOutputCeiling(model)).toBe(64_000);
@@ -755,6 +864,11 @@ describe('refreshModelCatalog', () => {
     // A stamp written by a faster clock must not serve indefinitely: the age
     // is negative, which the freshness check treats as "refetch", and the
     // re-stamp uses the local clock so the skew heals on this fetch.
+    //
+    // 日本語
+    // 進んだ時計で記録した時刻を無期限に有効にしてはいけません。経過時間は負になるため、
+    // 鮮度の確認で再取得します。取得時刻の更新はローカルの時計を使うので、
+    // この取得で時計のずれが解消されます。
     writeJson(getModelCatalogCachePath(), {
       source: MODELS_DEV_URL,
       fetchedAt: new Date(Date.now() + 60_000).toISOString(),
@@ -799,6 +913,10 @@ describe('refreshModelCatalog', () => {
     writeJson(getModelCatalogCachePath(), previous);
     // Valid JSON that would project fine, but larger than the budget: the
     // refresh must refuse it before buffering unboundedly.
+    //
+    // 日本語
+    // 正常に変換できる有効な JSON ですが、サイズの上限を超えています。
+    // 更新処理では無制限にバッファーへ取り込む前に拒否します。
     const oversized = {
       ...api,
       pad: {
@@ -830,6 +948,12 @@ describe('refreshModelCatalog', () => {
     // fine, but every allowlisted provider except one is absent. The refresh
     // must treat it as fatal rather than shadow the bundled snapshot with a
     // partial catalog for a day.
+    //
+    // 日本語
+    // 途中で切れたダウンロードか部分的なミラーです。変換できる有効な JSON ですが、
+    // 許可リストのプロバイダーが1件しか含まれません。
+    // 更新はこの入力を失敗として扱い、1日間、部分的なカタログで
+    // 同梱スナップショットを覆ってはいけません。
     fetchMock.mockResolvedValue(
       jsonResponse({
         anthropic: api['anthropic'],
@@ -874,6 +998,9 @@ describe('refreshModelCatalog', () => {
       projection: MODEL_CATALOG_PROJECTION_VERSION,
       etag: '"old"',
       // Non-empty, so only the source mismatch can force the re-fetch.
+      //
+      // 日本語
+      // 空ではないため、検証で再取得になる理由は取得元の不一致だけです。
       models: { 'kept-model': { context: 7 } },
     });
     fetchMock.mockResolvedValue(jsonResponse(api));
@@ -988,6 +1115,9 @@ describe('refreshModelCatalog', () => {
       models: { 'kept-model': { context: 7 } },
     });
     // Valid JSON with no allowlisted provider, e.g. a gateway error envelope.
+    //
+    // 日本語
+    // 許可リストのプロバイダーが1件もない有効な JSON です。ゲートウェイのエラー応答が一例です。
     fetchMock.mockResolvedValue(jsonResponse({ message: 'rate limited' }));
 
     await expect(refreshModelCatalog()).resolves.toBeUndefined();
@@ -997,6 +1127,10 @@ describe('refreshModelCatalog', () => {
     expect(cache.models).toEqual({ 'kept-model': { context: 7 } });
     // The stale cache stays on disk but is older than the bundle, so the
     // bundled snapshot is what answers.
+    //
+    // 日本語
+    // 古いキャッシュはディスクに残りますが同梱ファイルより古いので、
+    // 同梱スナップショットの値を返します。
     expect(lookupModelCatalog('claude-fable-5')).toEqual(
       bundled.models['claude-fable-5'],
     );

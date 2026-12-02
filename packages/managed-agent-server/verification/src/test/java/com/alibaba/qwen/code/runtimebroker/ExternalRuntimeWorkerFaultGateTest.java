@@ -36,7 +36,9 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-/** Operator allocation is simulated; HTTP, Broker and CLI worker are real. */
+/** Operator allocation is simulated; HTTP, Broker and CLI worker are real.
+ * 運用者による割り当ては模擬し、HTTP、Broker、CLI ワーカーには実物を使う。
+ */
 @Tag("fault-gate")
 @Timeout(120)
 class ExternalRuntimeWorkerFaultGateTest {
@@ -115,6 +117,9 @@ class ExternalRuntimeWorkerFaultGateTest {
                 // recreated Broker adopts the worker first, then callers
                 // re-acquire the Session. The repository dedupe reuses the
                 // READY record instead of re-driving transport.acquire.
+                // 契約上、セッションの生存は Broker プロセス単位で管理する。作り直した Broker は先にワーカー
+                // を引き継ぎ、その後で呼び出し側がセッションを再取得する。リポジトリが重複を排除して READY
+                // の記録を再利用するため、transport.acquire を再実行しない。
                 var reacquired = join(broker.acquire("harness", "runtime-session", "bootstrap"));
                 assertEquals(adopted.getBindingId(), reacquired.getBindingId());
                 assertEquals(RuntimeSessionRecord.State.READY, reacquired.getState());
@@ -125,6 +130,8 @@ class ExternalRuntimeWorkerFaultGateTest {
                 assertEquals(written.getResult(), duplicate.getResult());
                 // A replayed terminal write would land after this receipt;
                 // hold the window the sibling gate uses to catch it.
+                // 終端の書き込みが再生されると、この受領記録より後に到着する。対応する障害ゲートと同じ観測
+                // 期間を設け、それを検出できるようにする。
                 FaultGateRig.hold(() -> {
                     try {
                         return Files.readString(file);
@@ -224,6 +231,8 @@ class ExternalRuntimeWorkerFaultGateTest {
                         request = incoming;
                         startWorker(incoming);
                         // Lose the response only after allocation. Headers prevent the HTTP client retrying a bare EOF.
+                        // 割り当てを終えた後でのみ応答を失わせる。HTTP クライアントが応答のない EOF とみなして再
+                        // 試行しないよう、ヘッダーを送る。
                         exchange.sendResponseHeaders(200, 1);
                         return;
                     }

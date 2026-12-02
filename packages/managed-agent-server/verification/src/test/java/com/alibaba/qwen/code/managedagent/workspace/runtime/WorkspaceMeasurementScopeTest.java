@@ -48,6 +48,9 @@ class WorkspaceMeasurementScopeTest {
             // Enabling the opt-in substitutes the terminal digest on a Session whose
             // binding was recorded at the measured (or pre-measurement) digest; the
             // scope match must tolerate both directions, and disabling it again.
+            // 明示的な有効化により、計測済みまたは計測導入前のダイジェストでバインディングを記録した
+            // セッションでも、端末用ダイジェストへの切り替えが起きる。スコープの照合は両方向と、再び無効に
+            // した場合を許容する必要がある。
             for (String recorded : List.of(old, measured)) {
                 var original = scope("tenant", "workspace", "1", "/workspace", recorded, isolation);
                 var next = scope("tenant", "workspace", "1", "/workspace", terminal, isolation);
@@ -55,6 +58,7 @@ class WorkspaceMeasurementScopeTest {
                 assertThat(WorkspaceRuntimeResolver.matchesRecordedScope(original, next)).isTrue();
             }
             // The tolerance stays closed against non-ordinary profiles in both directions.
+            // 通常のプロファイル以外については、どちら向きの変更も引き続き許容しない。
             var terminalScope = scope("tenant", "workspace", "1", "/workspace", terminal, isolation);
             for (String unrelated : List.of(ManagedExtensionExecutionProfile.LINUX_CAPABILITY_DIGEST)) {
                 var foreign = scope("tenant", "workspace", "1", "/workspace", unrelated, isolation);

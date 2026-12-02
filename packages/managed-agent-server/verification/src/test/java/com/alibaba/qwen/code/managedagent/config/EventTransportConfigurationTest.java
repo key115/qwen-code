@@ -46,6 +46,13 @@ import static org.mockito.Mockito.when;
  * both wires share the one producer, the bootstrap lane subscribes its
  * LiteTopic in its group, the owner lane starts with no subscription, and a
  * broker that refuses the probe or the bootstrap subscription fails startup.
+ *
+ * ブローカーを使わず EventTransport の配線を検証する。フラグが無効な場合、MQ2 の終了時のバイト
+ * 単位の一致は構造によって保証される。プロデューサー、コンシューマー、トランスポート、
+ * コンシューマー用ストアがいずれも存在せず、コミット後の接続箇所に渡すトランスポート一覧は空で
+ * ある。有効時は代替クライアントを使う。最初にプローブを実行し、両経路は 1 つのプロデューサーを
+ * 共有する。起動用経路は専用グループで自身の LiteTopic を購読し、所有者用経路は購読なしで
+ * 始める。ブローカーがプローブまたは起動用購読を拒否すれば起動に失敗する。
  */
 class EventTransportConfigurationTest {
     private static final String TOPIC = "event-parent";
@@ -71,6 +78,7 @@ class EventTransportConfigurationTest {
         when(producerBuilder.build()).thenReturn(producer);
         when(provider.newProducerBuilder()).thenReturn(producerBuilder);
         // Messages are plain values: build them for real.
+        // メッセージは単純な値なので、テストでも実際に構築する。
         ClientServiceProvider real = ClientServiceProvider.loadService();
         when(provider.newMessageBuilder()).thenAnswer(
                 invocation -> real.newMessageBuilder());
@@ -86,6 +94,9 @@ class EventTransportConfigurationTest {
         // One builder per consumer, in bean order: the probe inside the
         // producer bean, then the owner lane, then the bootstrap lane — so
         // each lane's group is pinned to the consumer it built.
+        // コンシューマーごとに 1 つのビルダーを Bean の順に生成する。プロデューサー Bean 内のプローブ、
+        // 所有者用経路、起動用経路の順で、各経路のグループが自身の生成したコンシューマーに対応することを
+        // 固定する。
         when(provider.newLitePushConsumerBuilder()).thenReturn(probeBuilder,
                 ownerBuilder, bootstrapBuilder);
     }
@@ -98,6 +109,7 @@ class EventTransportConfigurationTest {
                         "qwen.managed-agent.event-transport.endpoints=127.0.0.1:8081",
                         "qwen.managed-agent.event-transport.topic=" + TOPIC)
                 // Bound from the property values, as in a deployment.
+                // デプロイ時と同様にプロパティの値からバインドする。
                 .withUserConfiguration(PropertiesConfiguration.class)
                 .withBean(com.alibaba.qwen.code.managedagent.adapters.event.RocketMqEventClients.class, () -> new com.alibaba.qwen.code.managedagent.adapters.event.RocketMqEventClients(provider))
                 .withBean("managedJdbcTemplate", JdbcTemplate.class, () -> mock(JdbcTemplate.class))
@@ -163,6 +175,7 @@ class EventTransportConfigurationTest {
             verify(builder).bindTopic(TOPIC);
         }
         // The send probe went to the probe's own lite topic on the topic.
+        // 送信プローブは、対象トピック上のプローブ自身の LiteTopic に送られた。
         ArgumentCaptor<Message> probeSend = ArgumentCaptor.forClass(Message.class);
         verify(producer).send(probeSend.capture());
         assertThat(probeSend.getValue().getTopic()).isEqualTo(TOPIC);
@@ -176,6 +189,8 @@ class EventTransportConfigurationTest {
     // A group binds to a topic whatever its message type, so the
     // subscription probe passes on a NORMAL topic; the send probe is what
     // refuses it, before any envelope would be dropped at send time.
+    // グループはメッセージ種別にかかわらずトピックに結び付くため、NORMAL トピックでも購読プローブは
+    // 通る。実際の送信時にエンベロープを取りこぼす前に、この誤設定を拒否するのは送信プローブである。
     @Test
     void aTopicThatIsNotLiteFailsStartupAtTheSendProbe() throws Exception {
         when(producer.send(any(Message.class))).thenThrow(new ClientException(
@@ -186,6 +201,7 @@ class EventTransportConfigurationTest {
                         "refused a LiteTopic message"));
         verify(producer).close();
         // The probe consumer was built; no lane consumer ever was.
+        // 生成されたのはプローブのコンシューマーだけで、各経路のコンシューマーは生成されていない。
         verify(ownerBuilder, never()).build();
         verify(bootstrapBuilder, never()).build();
     }

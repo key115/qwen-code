@@ -89,6 +89,10 @@ vi.mock('../utils/runtimeStatus.js');
 vi.mock('../utils/jsonl-utils.js');
 // The storage-boundary fence is exercised against disk in
 // session-archive-write-fence.test.ts, not this mocked filesystem.
+//
+// 日本語
+// ストレージ境界の書き込み制御は session-archive-write-fence.test.ts で
+// 実際のディスクを使って検証します。このスイートはファイルシステムをモックにしています。
 vi.mock('./session-archive-write-fence.js', () => ({
   acquireSessionArchiveWriteLock: vi.fn(async () => ({
     assertHeld: vi.fn(),
@@ -99,12 +103,21 @@ vi.mock('./session-archive-write-fence.js', () => ({
 // The archive-transition move runs real filesystem locks this mocked-fs suite
 // cannot host; its semantics (rename, split-pair merge, lock coverage) are
 // pinned in session-pr-service.test.ts.
+//
+// 日本語
+// アーカイブ状態を変える移動は実際のファイルシステムロックを使うので、
+// このスイートでは実行できません。改名、分離した二つのデータの統合、ロックの範囲は
+// session-pr-service.test.ts で検証します。
 vi.mock('./session-pr-service.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('./session-pr-service.js')>()),
   moveSessionPrSidecar: vi.fn().mockResolvedValue(undefined),
 }));
 // Same rationale: the goal move does real fs/promises I/O this mocked-fs
 // suite cannot host; its semantics are pinned in session-goal-sidecar.test.ts.
+//
+// 日本語
+// ゴールのファイルを移動する処理も、同じ理由で、実際の fs/promises の入出力を使います。
+// その動作は session-goal-sidecar.test.ts で検証します。
 vi.mock('./session-goal-sidecar.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('./session-goal-sidecar.js')>()),
   moveSessionGoalSidecar: vi.fn(() => Promise.resolve()),
@@ -133,6 +146,9 @@ const errno = (message: string, code: string) =>
 const enoent = () => errno('ENOENT', 'ENOENT');
 
 // Real-disk transcript lines: `ts(n)` is n seconds after 2026-04-22T00:00Z.
+//
+// 日本語
+// 実際のディスクに書く会話記録の行です。ts(n) は 2026-04-22T00:00Z から n 秒後を表します。
 const ts = (seconds: number) =>
   new Date(
     Date.parse('2026-04-22T00:00:00.000Z') + seconds * 1000,
@@ -187,6 +203,10 @@ const readJsonl = (file: string) =>
 
 // `goal: null` plus a `clearedGoal` of ids only is what `/goal clear` persists:
 // the record has no objective anywhere on it.
+//
+// 日本語
+// /goal clear は goal: null と、ID だけを含む clearedGoal を保存します。
+// レコードのどこにも目標の本文を含めません。
 const goalPayload = (objective: string | null) => ({
   v: 2,
   cause: objective === null ? 'clear' : 'create',
@@ -215,6 +235,10 @@ const goalPayload = (objective: string | null) => ({
 });
 // Pre-v2 sessions carry no `goal_state` line: their Goal lives in a `/goal`
 // slash-command result. Shape mirrors goal-persistence.test.ts.
+//
+// 日本語
+// v2 より前のセッションには goal_state の行がなく、ゴールは /goal の
+// スラッシュコマンドの結果に入っています。goal-persistence.test.ts と同じ形式です。
 const legacyGoalPayload = (
   condition: string,
   kind: 'checking' | 'aborted' = 'checking',
@@ -266,7 +290,7 @@ const linkRemoved = (artifactId: string) => ({
   artifactId,
   reason: 'explicit',
 });
-/** A `file_history_snapshot` payload: one snapshot backing up `files` (name → backup). */
+/** A `file_history_snapshot` payload: one snapshot backing up `files` (name → backup). （file_history_snapshot のペイロードです。一つのスナップショットが files のバックアップを持ち、名前とバックアップを対応付けます。） */
 const snapshotPayload = (
   promptId: string,
   timestamp: string,
@@ -313,6 +337,10 @@ describe('SessionService', () => {
     sessionService = new SessionService('/test/project/root');
     // Module mocks are not reset by restoreAllMocks; clear the salvage spy
     // so per-test call/order assertions never read stale invocations.
+    //
+    // 日本語
+    // restoreAllMocks はモジュールのモックをリセットしないため、復旧処理のスパイを明示的に消します。
+    // テストごとに呼び出し回数や順序を検証するときに、以前の呼び出しを数えないようにします。
     vi.mocked(prepareUsageBeforeTranscriptDeletion)
       .mockReset()
       .mockResolvedValue({
@@ -355,6 +383,11 @@ describe('SessionService', () => {
     // `parseLineTolerant` defaults to a no-op so line-streaming paths (e.g.
     // countSessionMessages, readLastRecordUuid) do not crash on the automock's
     // `undefined`; tests needing recovery semantics override it.
+    //
+    // 日本語
+    // parseLineTolerant は既定で何もしない処理とし、countSessionMessages や readLastRecordUuid などの
+    // 行を逐次読む処理が、モックの undefined で
+    // 失敗しないようにします。復旧の処理を必要とするテストでは上書きします。
     vi.mocked(jsonl.read).mockResolvedValue([]);
     vi.mocked(jsonl.readLines).mockResolvedValue([]);
     vi.mocked(jsonl.readLinesWithIntegrity).mockImplementation(
@@ -452,7 +485,7 @@ describe('SessionService', () => {
 
   const foreignHead: ChatRecord = { ...recordA1, cwd: '/different/project' };
   const migratedHead: ChatRecord = { ...recordA1, cwd: '/old/project' };
-  /** A system record on `base`'s session carrying no message. */
+  /** A system record on `base`'s session carrying no message. （base のセッションに属し、メッセージを持たない system レコードです。） */
   const sideRecord = (
     base: ChatRecord,
     uuid: string,
@@ -486,7 +519,7 @@ describe('SessionService', () => {
       isFile: () => true,
       ...extra,
     } as fs.Stats);
-  /** Only `state`'s copy of each transcript head is readable; the other is ENOENT. */
+  /** Only `state`'s copy of each transcript head is readable; the other is ENOENT. （各会話記録の先頭は、state のコピーだけを読めます。もう一方は ENOENT です。） */
   const onlyIn = (
     state: 'active' | 'archived',
     head: (filePath: string) => ChatRecord[] = () => [recordA1],
@@ -497,7 +530,7 @@ describe('SessionService', () => {
       }
       return head(filePath);
     });
-  /** statSync reports `mtimes[id]` for files naming `id`, else `fallback`. */
+  /** statSync reports `mtimes[id]` for files naming `id`, else `fallback`. （statSync は id を名前に持つファイルには mtimes[id] を返し、それ以外には fallback を返します。） */
   const byMtime = (mtimes: Record<string, number>, fallback: number) =>
     statSyncSpy.mockImplementation((filePath: fs.PathLike) => {
       const id = Object.keys(mtimes).find((key) =>
@@ -514,7 +547,7 @@ describe('SessionService', () => {
       : filePath.includes(sessionIdB)
         ? [recordB1]
         : [];
-  /** Active A and B transcripts, B modified more recently. */
+  /** Active A and B transcripts, B modified more recently. （A と B のアクティブな会話記録です。B の方が最近更新されています。） */
   const newestB = () => {
     const now = Date.now();
     readdirSyncSpy.mockReturnValue(
@@ -533,7 +566,7 @@ describe('SessionService', () => {
           ? 'test-project-hash'
           : 'other-project-hash',
       );
-  /** Runtime status claiming the session now runs in `workDir`. */
+  /** Runtime status claiming the session now runs in `workDir`. （セッションが現在 workDir で稼働していると示すランタイム状態です。） */
   const migrated = (sessionId = sessionIdA, workDir = '/test/project/root') =>
     vi.mocked(readRuntimeStatus).mockResolvedValue({
       schemaVersion: 1,
@@ -567,14 +600,14 @@ describe('SessionService', () => {
     expect.stringContaining(`/chats/${sessionIdA}${ext}`);
   const inArchive = (ext = '.jsonl') =>
     expect.stringContaining(`/chats/archive/${sessionIdA}${ext}`);
-  /** Rejects with the reason of a later 'abort'; never settles without one. */
+  /** Rejects with the reason of a later 'abort'; never settles without one. （後から 'abort' が発生すると、その理由で拒否します。中断がなければ確定しません。） */
   const untilAborted = (signal: AbortSignal | undefined) =>
     new Promise<void>((_resolve, reject) => {
       signal?.addEventListener('abort', () => reject(signal.reason), {
         once: true,
       });
     });
-  /** A mutation fence that passes once, then reports the generation closed. */
+  /** A mutation fence that passes once, then reports the generation closed. （一回目は通過し、二回目から処理世代の終了を報告する変更前の検査です。） */
   const closesAfterFirst = () =>
     vi
       .fn()
@@ -583,7 +616,7 @@ describe('SessionService', () => {
         throw new Error('generation changed');
       });
 
-  /** Session ids for the real-disk describes; each case has its own tmp dir. */
+  /** Session ids for the real-disk describes; each case has its own tmp dir. （実際のディスクを使う describe 用のセッション ID です。各ケースに個別の一時ディレクトリがあります。） */
   const realDiskIds = [
     '11111111-1111-1111-1111-111111111111',
     '22222222-2222-2222-2222-222222222222',
@@ -599,6 +632,12 @@ describe('SessionService', () => {
   // mocks replace and run in a fresh tmp runtime dir. 'fork' also restores
   // basename, parseLineTolerant, renameSync and QWEN_HOME; 'write' restores
   // writeLineSync and renameSync (a real retitle-then-move).
+  //
+  // 日本語
+  // ディスクを使う describe は、ファイルのモックで置き換えた path、paths、jsonl の実装を戻し、
+  // 新しい一時ランタイムディレクトリで実行します。'fork' では、さらに
+  // basename、parseLineTolerant、renameSync、QWEN_HOME を戻します。
+  // 'write' は、実際に名前を変更してから移動するため、writeLineSync と renameSync を戻します。
   const useRealDisk = (
     prefix: string,
     set: (disk: RealDisk) => void,
@@ -620,6 +659,10 @@ describe('SessionService', () => {
       >('../utils/jsonl-utils.js');
       // Storage.resolveRuntimeBaseDir uses isAbsolute/resolve; automocked, they
       // return undefined and fall back to `~/.qwen`, outside the tmp sandbox.
+      //
+      // 日本語
+      // Storage.resolveRuntimeBaseDir は isAbsolute と resolve を使います。自動モックでは、
+      // これらは undefined を返し、一時ディレクトリの外にある ~/.qwen に戻ってしまいます。
       const pathFns = ['join', 'dirname', 'isAbsolute', 'resolve'] as const;
       for (const name of mode === 'fork'
         ? [...pathFns, 'basename' as const]
@@ -629,6 +672,10 @@ describe('SessionService', () => {
       vi.mocked(getProjectHash).mockImplementation(actualPaths.getProjectHash);
       // Storage.getProjectDir calls sanitizeCwd via a non-spied namespace
       // import; restore it module-globally so getChatsDir() is a real path.
+      //
+      // 日本語
+      // Storage.getProjectDir は、スパイを設定していない名前空間を経由して sanitizeCwd を呼びます。
+      // getChatsDir() が実際のパスを返すよう、その実装をモジュール全体で戻します。
       const mockedPaths = (await import('../utils/paths.js')) as unknown as {
         sanitizeCwd: (cwd: string) => string;
       };
@@ -680,10 +727,13 @@ describe('SessionService', () => {
         fs.rmSync(tmp, { recursive: true, force: true });
       } catch {
         // best-effort
+        //
+        // 日本語
+        // 失敗しても処理を続けます。
       }
     });
     return {
-      /** Writes a transcript (records or raw text) under chats/ or chats/archive/. */
+      /** Writes a transcript (records or raw text) under chats/ or chats/archive/. （chats/ または chats/archive/ に、レコードまたは生のテキストとして会話記録を書き込みます。） */
       write: (
         sessionId: string,
         content: Line[] | string,
@@ -703,7 +753,7 @@ describe('SessionService', () => {
       },
     };
   };
-  /** A u1 'hello' prompt followed by a manual custom_title record (u2). */
+  /** A u1 'hello' prompt followed by a manual custom_title record (u2). （u1 の 'hello' プロンプトに、手動の custom_title レコード u2 が続きます。） */
   const titledLines = (
     sessionId: string,
     title: string,
@@ -722,7 +772,7 @@ describe('SessionService', () => {
   ];
 
   describe('listSessions', () => {
-    /** One active transcript (sessionIdA) whose head holds `records`. */
+    /** One active transcript (sessionIdA) whose head holds `records`. （先頭に records を持つ、アクティブな会話記録 sessionIdA 一件です。） */
     const listOne = (...records: ChatRecord[]) => {
       readdirSyncSpy.mockReturnValue(dirents(`${sessionIdA}.jsonl`));
       stubStat();
@@ -740,6 +790,10 @@ describe('SessionService', () => {
       );
     // path.join is mocked to join with '/', so match '/' rather than path.sep
     // (still the real host separator under the automock).
+    //
+    // 日本語
+    // path.join は '/' で連結するモックなので、path.sep ではなく '/' を照合します。
+    // 自動モックの下でも、path.sep には実行環境の実際の区切り文字が残るためです。
     const chatsListing = (active: string[], archived: string[] = []) =>
       readdirSyncSpy.mockImplementation((dir: fs.PathLike) =>
         dirents(...(dir.toString().endsWith('/archive') ? archived : active)),
@@ -894,6 +948,9 @@ describe('SessionService', () => {
 
       expect(result).toEqual(countsOf(1, 1));
       // Membership scan only needs the first record — never a deep read.
+      //
+      // 日本語
+      // 所属の確認では、深く読み込まず先頭のレコードだけを調べます。
       for (const [, lineLimit] of vi.mocked(jsonl.readLines).mock.calls) {
         expect(lineLimit).toBe(1);
       }
@@ -998,6 +1055,10 @@ describe('SessionService', () => {
     it('should recover a legacy Goal objective from the records', async () => {
       // A pre-v2 transcript has no `goal_state` line for the file scan to
       // match, so this mapping alone keeps it out of `(empty prompt)`.
+      //
+      // 日本語
+      // v2 より前の会話記録には、ファイルの走査で探す goal_state 行がありません。
+      // この対応付けによってだけ、'(empty prompt)' と表示されずに済みます。
       const result = await listOne(legacyGoalRecord('Ship the legacy change'));
 
       expect(result.items[0].goalObjective).toBe('Ship the legacy change');
@@ -1006,6 +1067,10 @@ describe('SessionService', () => {
     it('should not label a session that already has a prompt', async () => {
       // Without this guard the objective also enters the picker's search
       // haystack, so stale goal text starts matching unrelated queries.
+      //
+      // 日本語
+      // この条件がなければ、ゴールの目標までセッション選択画面の検索対象に入り、
+      // 古い目標のテキストが、無関係な検索に一致し始めます。
       const result = await listOne(
         recordA1,
         goalStateRecord('Ship the requested change'),
@@ -1047,6 +1112,11 @@ describe('SessionService', () => {
       // Listing must skip the full-file readline counting needs: counts are
       // lazy (`countSessionMessages`, when a UI such as a preview shows them).
       // Pinned against re-adding the per-file scan that dominated /resume.
+      //
+      // 日本語
+      // 一覧では、件数の集計に必要なファイル全体の行単位の読み取りを省きます。
+      // 件数は、プレビューなどの UI が表示するときに、countSessionMessages で遅延取得します。
+      // /resume の時間の大半を占めていたファイルごとの走査が、戻らないことを検証します。
       const result = await listOne(recordA1);
 
       expect(result.items).toHaveLength(1);
@@ -1086,12 +1156,17 @@ describe('SessionService', () => {
       const result = await sessionService.listSessions({ size: 2 });
 
       expect(result.items).toHaveLength(2);
-      expect(result.items[0].sessionId).toBe(sessionIdC); // newest
+      expect(result.items[0].sessionId).toBe(sessionIdC); // newest（最も新しい項目です。）
       expect(result.items[1].sessionId).toBe(sessionIdB);
       expect(result.hasMore).toBe(true);
       // The boundary mtime is unique here, so this pins the published format:
       // a bare numeric mtime satisfies every shape-agnostic cursor assertion
       // in this suite while breaking the documented cursor.
+      //
+      // 日本語
+      // ここでの境界の mtime は一意なので、公開するカーソルの形式を明示的に検証します。
+      // 数値の mtime だけでも、形式を限定しないカーソルの検証にはすべて通りますが、
+      // 文書化したカーソルの仕様を満たしません。
       expect(result.nextCursor).toMatch(
         /^\d+(\.\d+)?\|[0-9a-f-]{32,36}\.jsonl$/,
       );
@@ -1105,6 +1180,9 @@ describe('SessionService', () => {
       vi.mocked(jsonl.readLines).mockResolvedValue([recordA1]);
 
       // Items older than the cursor
+      //
+      // 日本語
+      // カーソルより古い項目です。
       const result = await sessionService.listSessions({ cursor: cursorMtime });
 
       expect(result.items).toHaveLength(1);
@@ -1117,12 +1195,23 @@ describe('SessionService', () => {
       // boundary: the cursor has to carry the ordering tie-break, not just
       // the timestamp (bulk copies, restores and coarse-timestamp
       // filesystems all produce equal mtimes).
+      //
+      // 日本語
+      // 同じ時刻の項目が一ページより多くても、ページの境界で取りこぼしてはいけません。
+      // カーソルには時刻に加え、同じ時刻の項目を並べる条件を持たせます。
+      // 一括コピー、復元、時刻の精度が粗いファイルシステムでは、
+      // 同じ mtime が生じます。
       const ids = Array.from({ length: 25 }, (_, index) =>
         (index + 1).toString(16).padStart(32, '0'),
       );
       // readdir order is not name order (ext4 returns hash order), so hand the
       // files over reversed: only the sort's tie-break can restore the order
       // the cursor filter assumes.
+      //
+      // 日本語
+      // readdir は名前順を保証しません。ext4 ではハッシュ順で返るため、ファイルを逆順で渡します。
+      // これにより、カーソルの絞り込みが前提とする順序を、
+      // ソート時の同順位の決め方だけで復元します。
       listIds(...ids.slice().reverse());
       byMtime({}, Date.now());
       vi.mocked(jsonl.readLines).mockImplementation(async (filePath) => [
@@ -1165,10 +1254,10 @@ describe('SessionService', () => {
     it('should skip files that do not match session file pattern', async () => {
       readdirSyncSpy.mockReturnValue(
         dirents(
-          `${sessionIdA}.jsonl`, // valid
-          'not-a-uuid.jsonl', // invalid pattern
-          'readme.txt', // not jsonl
-          '.hidden.jsonl', // hidden file
+          `${sessionIdA}.jsonl`, // valid（有効なファイル名です。）
+          'not-a-uuid.jsonl', // invalid pattern（名前の形式に合いません。）
+          'readme.txt', // not jsonl（JSONL ではありません。）
+          '.hidden.jsonl', // hidden file（隠しファイルです。）
         ),
       );
       stubStat();
@@ -1193,7 +1282,7 @@ describe('SessionService', () => {
       });
     const uuidsOf = (loaded: Awaited<ReturnType<typeof load>>) =>
       loaded?.conversation.messages.map((record) => record.uuid);
-    /** A B-session artifact side record linking to a slug of `title`. */
+    /** A B-session artifact side record linking to a slug of `title`. （title からスラッグを作ってリンクする、セッション B の成果物の補助レコードです。） */
     const linkRecord = (
       uuid: string,
       parentUuid: string,
@@ -1216,6 +1305,10 @@ describe('SessionService', () => {
     };
     // `a.txt` snapshots for prompt p1 taken at 2026-06-13T00:0<minute>:00Z,
     // backed up one second later: as persisted, and as loadSession restores.
+    //
+    // 日本語
+    // 2026-06-13T00:0<minute>:00Z に、プロンプト p1 用に作った a.txt のスナップショットです。
+    // 一秒後にバックアップしたものを、永続化時の形式と loadSession で復元する形式で示します。
     const june = (minute: number, second: number) =>
       `2026-06-13T00:0${minute}:0${second}.000Z`;
     const snapshotRecord = (
@@ -1482,7 +1575,7 @@ describe('SessionService', () => {
       expect(loaded?.conversation.projectHash).toBe('test-project-hash');
     });
 
-    /** A 'test'-session record at 00:0<minute>:00 (`fields` may override). */
+    /** A 'test'-session record at 00:0<minute>:00 (`fields` may override). （00:0<minute>:00 の 'test' セッションのレコードです。fields で値を上書きできます。） */
     const testRecord = (
       uuid: string,
       parentUuid: string | null,
@@ -1565,7 +1658,7 @@ describe('SessionService', () => {
     const lifecycleParent = { device: 7, inode: 9, inodeVerifiable: true };
     const dirStats = (ino = 9) =>
       ({ dev: 7, ino, isDirectory: () => true }) as fs.Stats;
-    /** fs.promises.open yields a directory handle whose stat is `stats`. */
+    /** fs.promises.open yields a directory handle whose stat is `stats`. （fs.promises.open はディレクトリのハンドルを返し、その stat は stats を返します。） */
     const openDir = (
       stats: fs.Stats,
       sync: () => Promise<void> = vi.fn(async () => undefined),
@@ -1611,6 +1704,10 @@ describe('SessionService', () => {
       expect(unlinkSyncSpy).toHaveBeenCalled();
       // #7384: the usage salvage must see the transcript BEFORE it is
       // unlinked, or the summary is unrecoverable.
+      //
+      // 日本語
+      // #7384。使用量の回収処理は、ファイルを削除する前に
+      // 会話記録を読む必要があります。削除後は集計を復元できません。
       const salvage = vi.mocked(prepareUsageBeforeTranscriptDeletion);
       expect(salvage).toHaveBeenCalledWith(
         expect.stringContaining(`${sessionIdA}.jsonl`),
@@ -1627,6 +1724,9 @@ describe('SessionService', () => {
 
     it('still deletes the session when the usage salvage fails', async () => {
       // Contract: the salvage must never block deletion.
+      //
+      // 日本語
+      // 使用量の回収を理由に、削除を妨げてはいけません。
       vi.mocked(prepareUsageBeforeTranscriptDeletion).mockRejectedValueOnce(
         new Error('salvage exploded'),
       );
@@ -1670,6 +1770,10 @@ describe('SessionService', () => {
       expect(assertCanMutate).toHaveBeenCalledOnce();
       // One fence check per cleanup step: main's goal + artifact-summary +
       // branch sidecars (11) plus prompt-time sidecar removal (1) → 12.
+      //
+      // 日本語
+      // 後片付けの各段階で一回ずつ、書き込みを許可できるか確認します。
+      // 通常経路のゴール、成果物の集計、分岐の補助ファイルで 11 回、プロンプト時刻の補助ファイルを消す処理で 1 回の、合計 12 回です。
       expect(assertCleanupOwned).toHaveBeenCalledTimes(12);
       expect(removeOrganizationSpy).toHaveBeenCalledWith(sessionIdA, {
         assertCanCommit: assertCleanupOwned,
@@ -1849,6 +1953,11 @@ describe('SessionService', () => {
       // #7425 review follow-up: salvage the archived copy's usage too — with a
       // telemetry-less fresh active copy it holds the session's only history.
       // Pinned so dropping the "redundant-looking" archived salvage fails.
+      //
+      // 日本語
+      // #7425 のレビューに続く確認です。アーカイブ側からも使用量を回収します。
+      // 新しいアクティブ側にテレメトリがない場合、アーカイブ側がこのセッションの履歴を唯一保持するためです。
+      // 一見不要に見えるアーカイブ側の回収を省くと、テストが失敗することを確認します。
       expect(
         vi.mocked(prepareUsageBeforeTranscriptDeletion),
       ).toHaveBeenCalledWith(inArchive());
@@ -2029,13 +2138,17 @@ describe('SessionService', () => {
 
   // archive/unarchiveSessions mirror each other: `mirror(kind)` names the
   // move's paths and runs it on sessionIdA; the cases run once per direction.
+  //
+  // 日本語
+  // archiveSessions と unarchiveSessions は互いに逆の操作です。mirror(kind) は移動するパスを指定し、
+  // sessionIdA で実行します。各ケースを両方向で一度ずつ行います。
   type MoveKind = 'archive' | 'unarchive';
   const mirror = (kind: MoveKind) => {
     const toArchive = kind === 'archive';
     return {
       from: toArchive ? inChats : inArchive,
       to: toArchive ? inArchive : inChats,
-      /** Only the source state's copy of `ext` exists. */
+      /** Only the source state's copy of `ext` exists. （ext は元の状態の側にだけ存在します。） */
       existsAtSource: (ext: string) =>
         existsFor(`/chats/${toArchive ? '' : 'archive/'}${sessionIdA}${ext}`),
       seed: () => onlyIn(toArchive ? 'active' : 'archived'),
@@ -2054,6 +2167,10 @@ describe('SessionService', () => {
             );
         // Read only the key this direction must return, as the original
         // per-direction tests did: a wrong-direction key must fail.
+        //
+        // 日本語
+        // 以前の方向別のテストと同じく、この方向で返さなければならないキーだけを読みます。
+        // 逆方向のキーを返した場合は失敗する必要があります。
         const moved = (result as unknown as Record<string, unknown>)[
           toArchive ? 'archived' : 'unarchived'
         ];
@@ -2061,7 +2178,7 @@ describe('SessionService', () => {
       },
     };
   };
-  /** mirror(kind) with sessionIdA (and `ext`, if given) in the source state. */
+  /** mirror(kind) with sessionIdA (and `ext`, if given) in the source state. （mirror(kind) の元の状態に sessionIdA と、指定されていれば ext を置きます。） */
   const seeded = (kind: MoveKind, ext?: string) => {
     const m = mirror(kind);
     m.seed();
@@ -2083,6 +2200,10 @@ describe('SessionService', () => {
       expect(result.errors).toEqual([]);
       // The move runs through the locked service function: the session
       // child's shell binder may hold a pending write on either half.
+      //
+      // 日本語
+      // 移動はロックを取るサービスの関数を通ります。
+      // セッション子プロセスのシェルのバインダーが、どちらか一方で書き込みを保留している場合があるためです。
       expect(moveSessionPrSidecar).toHaveBeenCalledWith(
         m.from('.pr.json'),
         m.to('.pr.json'),
@@ -2147,6 +2268,11 @@ describe('SessionService', () => {
       // Kept projection present: the dropped lineage is deleted, never
       // renamed over the survivor (which would show the deleted transcript's
       // Goal).
+      //
+      // 日本語
+      // 保持する側に復元データがある場合、破棄する側の補助ファイルは削除します。
+      // 保持する側を改名で上書きすると、削除した会話記録の
+      // ゴールが表示されてしまいます。
       vi.mocked(jsonl.readLines).mockResolvedValue([recordA1]);
       vi.mocked(moveSessionGoalSidecar).mockClear();
       vi.mocked(deleteSessionGoalSidecar).mockClear();
@@ -2165,6 +2291,13 @@ describe('SessionService', () => {
       // so adopting the dropped lineage would resurrect a goal the kept
       // transcript no longer records — and an archived survivor never
       // re-projects to repair it.
+      //
+      // 日本語
+      // 保持する側に復元データがない場合も、破棄する側のデータは引き継がず削除します。
+      // ここでの不在には意味があり、保持する側のゴールが消去済みの可能性があります。
+      // 破棄する側のデータを引き継げば、保持した会話記録に残っていないゴールを
+      // 復活させます。保持したのがアーカイブ側なら、
+      // 再構築で修正する機会もありません。
       vi.mocked(jsonl.readLines).mockResolvedValue([recordA1]);
       vi.mocked(moveSessionGoalSidecar).mockClear();
       vi.mocked(deleteSessionGoalSidecar).mockClear();
@@ -2236,8 +2369,15 @@ describe('SessionService', () => {
       expect(assertCanMutate).toHaveBeenCalledOnce();
       // The goal sidecar move added one fence check to the conflict path (5);
       // this PR's separate branch-sidecar reconcile try adds one more → 6.
+      //
+      // 日本語
+      // ゴールの補助ファイルの移動を追加して、競合経路の検査が一回増え、5 回になりました。
+      // この PR の分岐の補助ファイルを調整する別の try がさらに一回加わり、合計 6 回です。
       expect(assertCleanupOwned).toHaveBeenCalledTimes(6);
       // Conflict reconcile also drops the discarded lineage's prompt-time sidecar.
+      //
+      // 日本語
+      // 競合を解消するときは、破棄する側のプロンプト時刻の補助ファイルも削除します。
       const droppedPromptTime =
         kind === 'archive'
           ? inChats('.prompt-time.json')
@@ -2423,6 +2563,10 @@ describe('SessionService', () => {
       expect(assertCanMutate).toHaveBeenCalledOnce();
       // The locked sidecar move carries the cleanup-ownership fence so an
       // asynchronous commit cannot land after ownership was lost.
+      //
+      // 日本語
+      // ロックを取る補助ファイルの移動は、後片付けの所有権の検査を引き継ぎます。
+      // これにより、所有権を失った後の非同期の書き込みが確定しません。
       expect(moveSessionPrSidecar).toHaveBeenCalledWith(
         inChats('.pr.json'),
         inArchive('.pr.json'),
@@ -2434,6 +2578,10 @@ describe('SessionService', () => {
       bothPrSidecarsExist();
       // The locked move runs the ownership fence inside the lock; a loss
       // surfaces as its rejection and must not be downgraded to a warning.
+      //
+      // 日本語
+      // ロックを取ってから所有権を検査します。
+      // 所有権が失われた場合は拒否として伝え、警告に格下げしてはいけません。
       const ownershipLost = new SessionWriterLostError();
       vi.mocked(moveSessionPrSidecar).mockRejectedValueOnce(ownershipLost);
       const assertCleanupOwned = vi.fn();
@@ -2477,6 +2625,9 @@ describe('SessionService', () => {
         `archiveSessions: failed to move prompt ledger for ${sessionIdA}`,
       );
       // The warning carries the full paths so the split pair is debuggable.
+      //
+      // 日本語
+      // 分離した二つのファイルを調査できるよう、警告に両方の完全なパスを含めます。
       expect(warnings[0]).toContain(`/chats/${sessionIdA}.ledger.jsonl`);
       expect(warnings[0]).toContain(
         `/chats/archive/${sessionIdA}.ledger.jsonl`,
@@ -2493,6 +2644,10 @@ describe('SessionService', () => {
         .mockImplementation(() => undefined);
       // Both ledgers exist (e.g. a partially completed earlier archive
       // cycle): the merge path must run.
+      //
+      // 日本語
+      // 以前のアーカイブ操作が一部だけ完了したときなど、両方の台帳が存在します。
+      // この場合は統合の経路を実行する必要があります。
       existsFor(`${sessionIdA}.ledger.jsonl`);
 
       const result = await sessionService.archiveSessions([sessionIdA]);
@@ -2501,6 +2656,10 @@ describe('SessionService', () => {
       expect(result.errors).toEqual([]);
       // Source records append to the destination (append-only, order kept),
       // the source sidecar is unlinked, and the ledger is never renamed.
+      //
+      // 日本語
+      // 元のレコードを移動先へ順に追記し、既存のレコードは書き換えません。
+      // 元の補助ファイルは削除し、台帳の改名は行いません。
       expect(appendFileSyncSpy).toHaveBeenCalledWith(
         inArchive('.ledger.jsonl'),
         expect.stringContaining('"promptId":"p1"'),
@@ -2704,6 +2863,9 @@ describe('SessionService', () => {
         .spyOn(SessionOrganizationService.prototype, 'removeSessions')
         .mockResolvedValue();
       // A and B belong to this project; C never has a backing record.
+      //
+      // 日本語
+      // A と B はこのプロジェクトに属し、C には対応するレコードがありません。
       onlyIn('active', headsById);
 
       const result = await sessionService.removeSessions([
@@ -2773,6 +2935,12 @@ describe('SessionService', () => {
     // it counts what it promises, skips disk on bad input, returns 0 on any
     // read failure (the picker treats 0 as "unknown", so nothing may throw),
     // and scopes to the project (the first-record cwd check delete/rename use).
+    //
+    // 日本語
+    // listSessions のファイルごとの行走査に代わる遅延集計です。
+    // 意図した対象を数えること、不正な入力ではディスクを読まないこと、
+    // 読み取りに失敗したら常に 0 を返すことを確認します。選択画面は 0 を「不明」とみなすので、例外を投げてはいけません。
+    // 削除と名前変更と同じ所属確認を行い、対象をこのプロジェクトに限定することも確認します。
     const stubCreateReadStream = (
       lines: string[],
     ): MockInstance<typeof fs.createReadStream> =>
@@ -2785,9 +2953,16 @@ describe('SessionService', () => {
 
     it('should count unique user/assistant uuids and ignore other record types', async () => {
       // Project scoping reads the first record before the count stream.
+      //
+      // 日本語
+      // プロジェクトの所属を確認してから、件数の集計を開始します。
       vi.mocked(jsonl.readLines).mockResolvedValue([recordA1]);
       // countSessionMessagesFromPath routes each line through
       // parseLineTolerant, whose default mock is a no-op: decode for real.
+      //
+      // 日本語
+      // countSessionMessagesFromPath は各行を parseLineTolerant に渡します。
+      // 既定のモックは何もしないため、ここでは実際にデコードするようにします。
       vi.mocked(jsonl.parseLineTolerant).mockImplementation((line) => {
         try {
           const parsed = JSON.parse(line);
@@ -2798,13 +2973,22 @@ describe('SessionService', () => {
       });
       const createReadStreamSpy = stubCreateReadStream([
         // Two user records sharing a uuid — counted once
+        //
+        // 日本語
+        // 同じ uuid を持つユーザーレコード二件は、一件として数えます。
         JSON.stringify({ uuid: 'u1', type: 'user' }),
         JSON.stringify({ uuid: 'u1', type: 'user' }),
         JSON.stringify({ uuid: 'a1', type: 'assistant' }),
         // System / summary records aren't messages
+        //
+        // 日本語
+        // system と summary のレコードは、メッセージの件数に含めません。
         JSON.stringify({ uuid: 's1', type: 'system' }),
         JSON.stringify({ uuid: 'sum1', type: 'summary' }),
         // Empty and malformed lines must not throw
+        //
+        // 日本語
+        // 空行や形式の壊れた行があっても例外を投げてはいけません。
         '',
         '   ',
         'not-json',
@@ -2825,6 +3009,10 @@ describe('SessionService', () => {
     it('should return 0 when the session file is missing (ENOENT)', async () => {
       // The first-record read fires before the count stream, so ENOENT
       // surfaces there as a thrown readLines error.
+      //
+      // 日本語
+      // 集計のストリームより前に先頭のレコードを読むため、ENOENT は
+      // readLines の例外として先に発生します。
       vi.mocked(jsonl.readLines).mockRejectedValue(enoent());
 
       expect(await countA()).toBe(0);
@@ -2833,12 +3021,19 @@ describe('SessionService', () => {
     it('should return 0 when the session belongs to a different project', async () => {
       // A valid id can sit in the shared chats dir with a first-record cwd from
       // another project; lazy-count callers must not bypass project scoping.
+      //
+      // 日本語
+      // 共通の chats ディレクトリには、正しい ID でも別のプロジェクトの会話記録が置かれ得ます。
+      // 遅延集計でもプロジェクトの所属を必ず検証します。
       vi.mocked(jsonl.readLines).mockResolvedValue([foreignHead]);
       otherProject();
       const createReadStreamSpy = vi.spyOn(fs, 'createReadStream');
 
       expect(await countA()).toBe(0);
       // The project check short-circuits before the streaming pass.
+      //
+      // 日本語
+      // プロジェクトが一致しない場合は、ストリームの処理に入る前に打ち切ります。
       expect(createReadStreamSpy).not.toHaveBeenCalled();
     });
 
@@ -2904,7 +3099,7 @@ describe('SessionService', () => {
         .mockResolvedValue([] as never);
     });
 
-    /** One active, then one archived directory listing of these ids. */
+    /** One active, then one archived directory listing of these ids. （この ID の一覧を、アクティブ側、アーカイブ側の順に一回ずつ返します。） */
     const listing = (active: string[], archived: string[] = []) =>
       readdirSpy
         .mockResolvedValueOnce(active.map((id) => `${id}.jsonl`) as never)
@@ -2913,7 +3108,7 @@ describe('SessionService', () => {
       vi
         .spyOn(sessionService, 'getSessionLocation')
         .mockImplementation(async (id) => location(id));
-    /** Every spelling except the requested one reads as active. */
+    /** Every spelling except the requested one reads as active. （要求された表記を除き、どの表記もアクティブとして読めます。） */
     const twinsReadable = () =>
       locate((id) => (id === sessionIdA ? undefined : 'active'));
     const find = () => sessionService.findSessionIdIgnoringCase(sessionIdA);
@@ -2944,6 +3139,10 @@ describe('SessionService', () => {
       listing([upper, mixed]);
       // Both twins are readable while the requested spelling resolves
       // nothing — a true conflict.
+      //
+      // 日本語
+      // 大文字小文字だけが異なる二つのファイルは両方とも読めますが、要求された表記では
+      // 解決できません。これは実際の衝突です。
       const getLocation = twinsReadable();
 
       await expectCaseConflict({
@@ -2956,8 +3155,15 @@ describe('SessionService', () => {
     it('rejects case-only duplicates whose heads are all unreadable as occupying the id', async () => {
       // Neither on-disk spelling is the requested one, so minting the request
       // beside them would add a third case-variant of the same id.
+      //
+      // 日本語
+      // ディスク上のどちらの表記も要求された表記と一致しません。
+      // 要求どおりに新規作成すると、同じ ID の大文字小文字違いが三つになります。
       listing([upper, mixed]);
       // Neither head recovers records, but both files persist on disk.
+      //
+      // 日本語
+      // どちらの先頭からもレコードを復元できませんが、ファイルは両方ともディスクに残ります。
       locate(() => undefined);
       existsSyncSpy.mockReturnValue(true);
 
@@ -2982,6 +3188,10 @@ describe('SessionService', () => {
       listing([upper]);
       // The head recovers no records (torn/empty/foreign), but the file
       // still occupies the id — admission must not mint a case-only twin.
+      //
+      // 日本語
+      // ファイルが途中まで、空、または他のプロジェクトのもので先頭からレコードを復元できなくても、
+      // そのファイルは ID を使用しています。新規作成の判定は、大文字小文字だけが違うファイルを作ってはいけません。
       locate(() => undefined);
       existsSyncSpy.mockReturnValue(true);
 
@@ -3003,6 +3213,10 @@ describe('SessionService', () => {
       readdirSpy.mockResolvedValue([`${upper}.jsonl`] as never);
       // getSessionLocation counts only readable copies, so one garbage
       // twin still resolves to the surviving state.
+      //
+      // 日本語
+      // getSessionLocation は読み取れるコピーだけを数えます。
+      // 一方が壊れていても、読み取れる側の状態に解決します。
       locate((id) => (id === upper ? 'active' : undefined));
 
       await expect(find()).resolves.toBe(upper);
@@ -3011,6 +3225,10 @@ describe('SessionService', () => {
     it('returns undefined when the matching transcript disappears during resolution', async () => {
       // The candidate must differ in case from the request, otherwise the
       // self-escape short-circuits and the race loop below it never runs.
+      //
+      // 日本語
+      // 候補と要求は、大文字小文字の表記が異なる必要があります。
+      // 同じ表記では自分自身との照合を省く処理で打ち切られ、下の競合を検査するループに入りません。
       listing([upper]);
       locate(() => undefined);
       existsSyncSpy.mockReturnValue(false);
@@ -3022,6 +3240,11 @@ describe('SessionService', () => {
       // Both files are unreadable. The requested spelling's own file is a
       // twin of nothing, but the *other* spelling still occupies the id:
       // minting the request beside it would make both unrestorable.
+      //
+      // 日本語
+      // 両方のファイルを読み取れません。要求された表記のファイル自体には有効な会話記録がなくても、
+      // 別の表記のファイルが同じ ID を使用しています。
+      // その隣に要求どおり作ると、どちらも復元できなくなります。
       listing([sessionIdA, upper]);
       locate(() => undefined);
       existsSyncSpy.mockReturnValue(true);
@@ -3032,6 +3255,10 @@ describe('SessionService', () => {
     it('reports the requested spelling absent when only its own file survives', async () => {
       // The twin raced away between enumeration and the presence check, so
       // only the request's own unreadable file is left to occupy the id.
+      //
+      // 日本語
+      // 一覧の取得と存在確認の間に、大文字小文字違いのファイルが消えます。
+      // ID を占有するのは、要求された表記の読み取れないファイルだけになります。
       listing([sessionIdA, upper]);
       locate(() => undefined);
       existsSyncSpy.mockImplementation((filePath: fs.PathLike) =>
@@ -3048,6 +3275,11 @@ describe('SessionService', () => {
       // A run that crashed before its first record leaves a 0-byte transcript
       // under the requested spelling: a case-only twin of nothing, so the id
       // stays reusable — `getSessionLocation` already reports it nonexistent.
+      //
+      // 日本語
+      // 最初のレコードより前にクラッシュすると、要求された表記に 0 バイトの会話記録だけが残ります。
+      // 大文字小文字だけが異なる別のファイルがないので、
+      // ID は再利用できます。getSessionLocation もこのファイルを存在しないものと報告します。
       listing([sessionIdA]);
       locate(() => undefined);
       existsSyncSpy.mockReturnValue(true);
@@ -3059,6 +3291,11 @@ describe('SessionService', () => {
       // Agent-suffixed ids are admitted by the CLI and written under the raw
       // session id, but SESSION_FILE_PATTERN excludes them — enumerating them
       // here would report a healthy transcript as occupied-but-unreadable.
+      //
+      // 日本語
+      // エージェントの接尾辞が付いた ID は CLI では使え、そのままのセッション ID で書き込みます。
+      // SESSION_FILE_PATTERN はこれを除くため、ここで一覧に含めると
+      // 正常な会話記録を、ID は使われているのに読み取れないと報告します。
       const agentSessionId = `${sessionIdA}-agent-foo`;
       listing([agentSessionId]);
       const getLocation = vi.spyOn(sessionService, 'getSessionLocation');
@@ -3073,6 +3310,10 @@ describe('SessionService', () => {
     it('collapses case-variant spellings that alias one physical transcript', async () => {
       // On a case-insensitive filesystem both spellings open the same file,
       // so each reports a readable location though only one copy exists.
+      //
+      // 日本語
+      // 大文字小文字を区別しないファイルシステムでは、どちらの表記でも同じファイルを開きます。
+      // 実際のコピーは一つですが、両表記とも読み取り可能な場所を返します。
       listing([upper], [mixed]);
       twinsReadable();
       statSyncSpy.mockReturnValue(inode(42));
@@ -3093,6 +3334,10 @@ describe('SessionService', () => {
     it('reports a conflict rather than collapsing when the filesystem exposes no inode', async () => {
       // FAT/exFAT and some SMB mounts report ino 0 for every file, so `dev:ino`
       // cannot prove the spellings alias one transcript: they stay a conflict.
+      //
+      // 日本語
+      // FAT、exFAT、一部の SMB マウントは全ファイルの ino を 0 と報告します。
+      // dev:ino では別の表記が同じ会話記録を指すことを証明できず、衝突として扱います。
       listing([mixed], [upper]);
       twinsReadable();
       statSyncSpy.mockReturnValue(inode(0));
@@ -3103,6 +3348,10 @@ describe('SessionService', () => {
     it('propagates an I/O failure instead of reporting it as a case conflict', async () => {
       // A transient EACCES/EMFILE says nothing about aliasing; laundering it
       // into `session_conflict` would report a retryable blip as permanent.
+      //
+      // 日本語
+      // 一時的な EACCES や EMFILE では、二つの表記が同じファイルを指すか分かりません。
+      // session_conflict として扱うと、再試行できる一時的な問題を恒久的な衝突として報告します。
       listing([mixed], [upper]);
       twinsReadable();
       statSyncSpy.mockImplementation(() => {
@@ -3115,6 +3364,10 @@ describe('SessionService', () => {
     it('ignores a candidate whose transcript vanishes mid-resolution', async () => {
       // The mixed-case entry races away, so only the uppercase spelling is
       // left to back the readable state and it resolves without a conflict.
+      //
+      // 日本語
+      // 大文字と小文字が混ざった項目が途中で消え、大文字の表記だけが
+      // 読み取れる状態を裏付けるため、衝突なしで解決します。
       listing([mixed], [upper]);
       locate((id) =>
         id === upper ? 'archived' : id === sessionIdA ? undefined : 'active',
@@ -3268,7 +3521,7 @@ describe('SessionService', () => {
     });
   });
 
-  /** A conversation on sessionIdA built from `messages`. */
+  /** A conversation on sessionIdA built from `messages`. （messages から組み立てた sessionIdA の会話です。） */
   const conversationOf = (
     messages: ChatRecord[],
     lastUpdated = '2024-01-01T00:00:00Z',
@@ -3386,7 +3639,7 @@ describe('SessionService', () => {
   });
 
   describe('buildApiHistoryFromConversation', () => {
-    /** A sessionIdA record (cwd /test/project/root, version 1.0.0). */
+    /** A sessionIdA record (cwd /test/project/root, version 1.0.0). （作業ディレクトリ /test/project/root、バージョン 1.0.0 の sessionIdA のレコードです。） */
     const recordAt = (
       uuid: string,
       parentUuid: string | null,
@@ -3423,7 +3676,7 @@ describe('SessionService', () => {
         gitBranch: 'main',
         systemPayload: compressionPayload(100, 50, compressedHistory),
       });
-    /** The tool result's parts followed by the mid-turn message's parts. */
+    /** The tool result's parts followed by the mid-turn message's parts. （ツールの結果の要素に、ターン途中のメッセージの要素が続きます。） */
     const merged = (toolResult: ChatRecord, midTurnMessage: ChatRecord) => ({
       role: 'user',
       parts: [...toolResult.message!.parts!, ...midTurnMessage.message!.parts!],
@@ -3715,6 +3968,10 @@ describe('SessionService', () => {
 
       // compressedHistory holds 2 entries (user, model) with thought parts
       // intact, and no messages follow the compression record.
+      //
+      // 日本語
+      // compressedHistory はユーザーとモデルの二項目を持ち、思考の要素はそのままです。
+      // 圧縮レコードの後にはメッセージがありません。
       expect(history).toHaveLength(2);
       expect(history[1].parts).toEqual([
         { text: 'deep thinking', thought: true },
@@ -3785,6 +4042,10 @@ describe('SessionService', () => {
   describe('forkSession', () => {
     // forkSession does real disk I/O through `jsonl.read` and `fs.*`, so the
     // fork reads and writes tmp files with the real implementations restored.
+    //
+    // 日本語
+    // forkSession は jsonl.read と fs の関数で実際のディスクに入出力するため、
+    // 本来の実装を戻した上で、一時ファイルを読み書きします。
     let realTmpDir: string;
     let realPath: RealDisk['realPath'];
     let service: SessionService;
@@ -3802,6 +4063,9 @@ describe('SessionService', () => {
     const backupDir = (sessionId: string) =>
       realPath.join(realTmpDir, 'file-history', sessionId);
     // Cases fork oldId into newId (newId into nestedId) from oldId seeds.
+    //
+    // 日本語
+    // oldId の初期データから、oldId を newId に、さらに newId を nestedId に分岐するケースです。
     const [oldId, newId, nestedId] = realDiskIds;
     const fork = (options?: Parameters<SessionService['forkSession']>[2]) =>
       service.forkSession(oldId, newId, options);
@@ -3810,7 +4074,7 @@ describe('SessionService', () => {
       : never;
     const msg = (...args: OnOld<typeof msgLine>) => msgLine(oldId, ...args);
     const sys = (...args: OnOld<typeof sysLine>) => sysLine(oldId, ...args);
-    /** Writes `files` (name → content) into oldId's backup dir. */
+    /** Writes `files` (name → content) into oldId's backup dir. （files の名前と内容の組を、oldId のバックアップディレクトリに書き込みます。） */
     const seedBackups = (files: Record<string, string>) => {
       const dir = backupDir(oldId);
       fs.mkdirSync(dir, { recursive: true });
@@ -3819,7 +4083,7 @@ describe('SessionService', () => {
       }
       return dir;
     };
-    /** oldId's transcript: u1 user 'hello', u2 assistant 'hi', then `extra`. */
+    /** oldId's transcript: u1 user 'hello', u2 assistant 'hi', then `extra`. （oldId の会話記録です。u1 のユーザー入力 'hello'、u2 のアシスタントの応答 'hi'、extra の順です。） */
     const seedSession = (extra: Line[] = [], sessionCwd = cwd) => {
       fs.mkdirSync(chatsDir(), { recursive: true });
       const file = transcriptPath(oldId);
@@ -3862,7 +4126,7 @@ describe('SessionService', () => {
         2,
         snapshotPayload(promptId, ts(0), files),
       );
-    /** The u2-parented snapshot backing up `backupNames` as file-<i>.txt. */
+    /** The u2-parented snapshot backing up `backupNames` as file-<i>.txt. （u2 を親とするスナップショットです。backupNames を file-<i>.txt のバックアップとして記録します。） */
     const backupSnapshotLine = (backupNames: string[]) =>
       snapshotLine(
         'snapshot-branch',
@@ -3871,7 +4135,7 @@ describe('SessionService', () => {
           backupNames.map((name, i) => [`file-${i}.txt`, name]),
         ),
       );
-    /** An artifact event creating the `url` link artifact at `seconds`. */
+    /** An artifact event creating the `url` link artifact at `seconds`. （seconds の時点で、url を指すリンクの成果物を作るイベントです。） */
     const linkLine = (
       uuid: string,
       parentUuid: string,
@@ -3913,7 +4177,7 @@ describe('SessionService', () => {
       });
       expect(written[1]).toMatchObject({
         uuid: 'u2',
-        parentUuid: 'u1', // rebuilt in write order
+        parentUuid: 'u1', // rebuilt in write order（書き込んだ順に再構築します。）
         sessionId: newId,
         forkedFrom: { sessionId: oldId, messageUuid: 'u2' },
       });
@@ -4196,6 +4460,9 @@ describe('SessionService', () => {
 
     it('remaps record and chat_compression promptIds into the fork', async () => {
       // Forked ids must remain visible to the new session's seed.
+      //
+      // 日本語
+      // 分岐先に引き継いだプロンプト ID は、新しいセッションの初期化処理からも見える必要があります。
       const { file, lines } = seedSession();
       writeJsonl(file, [
         { ...lines[0], promptId: `${oldId}########0` },
@@ -4665,6 +4932,11 @@ describe('SessionService', () => {
       // The turn's snapshot precedes the checkpoint on the active chain (the
       // recorder appends it first) and a LATER snapshot follows it; that backup
       // must not leak: truncate the transcript before selecting backups.
+      //
+      // 日本語
+      // 記録器はターンのスナップショットを先に追記するため、アクティブな連鎖ではチェックポイントより前にあります。
+      // その後に、より新しい別のスナップショットがあります。そのバックアップを引き継いではいけません。
+      // 対象のバックアップを選ぶより前に、会話記録を切り詰めます。
       seedSession([
         snapshotLine('snapshot-before', 'u2', {
           'file-0.txt': 'backup-a',
@@ -4959,6 +5231,10 @@ describe('SessionService', () => {
       const dir = chatsDir();
       // Fail AFTER a partial write lands on disk so the cleanup path is the
       // thing under test (an open-time failure would leave nothing to clean).
+      //
+      // 日本語
+      // ディスクに部分的な書き込みが残った後で失敗させ、後片付けを検証します。
+      // ファイルを開く時点で失敗させても、片付ける対象がありません。
       const realOpen = fs.promises.open;
       const openSpy = vi
         .spyOn(fs.promises, 'open')
@@ -5029,6 +5305,11 @@ describe('SessionService', () => {
       // Defensive guard: a file in this project's chats dir can carry a record
       // whose cwd hashes elsewhere (manual move, corrupted state); fork must
       // refuse rather than silently cross project boundaries.
+      //
+      // 日本語
+      // プロジェクトの chats ディレクトリにファイルがあっても、
+      // 人が移動した場合や状態が壊れた場合は、レコードが別のプロジェクトに属していることがあります。
+      // 分岐コピーは、別プロジェクトの記録を取り込まずに拒否します。
       fs.mkdirSync(chatsDir(), { recursive: true });
       writeJsonl(transcriptPath(oldId), [
         msg('u1', null, 'user', 0, 'hi', {
@@ -5067,6 +5348,12 @@ describe('SessionService', () => {
       // source's parent_session record would make it report the original's
       // parent as its own. The creation records sit on the active branch
       // (u1 -> parent_session -> session_source -> u2) and would be copied.
+      //
+      // 日本語
+      // 分岐コピーは新しい最上位のセッションです。分岐元の parent_session をコピーすると、
+      // 元の親を新しいセッション自身の親として報告してしまいます。
+      // 作成時のレコードはアクティブな分岐上にあるため、
+      // 除外しなければ u1、parent_session、session_source、u2 の順でコピーされます。
       fs.mkdirSync(chatsDir(), { recursive: true });
       writeJsonl(transcriptPath(oldId), [
         msg('u1', null, 'user', 0, 'hello'),
@@ -5097,6 +5384,9 @@ describe('SessionService', () => {
       }
 
       // The source keeps its lineage; the fork carries none of it.
+      //
+      // 日本語
+      // 分岐元の親セッション情報はそのまま保ち、新しいセッションには含めません。
       expect(await service.readParentSessionId(oldId)).toBe('P');
       expect(await service.readParentSessionId(newId)).toBeUndefined();
       expect(await service.readCreationMetadata(oldId)).toMatchObject({
@@ -5115,6 +5405,10 @@ describe('SessionService', () => {
   describe('findSessionTitlesByPrefix', () => {
     // Real disk like forkSession: readSessionTitleInfoFromFile reads the file
     // tail for the custom_title record, which mocks would defeat.
+    //
+    // 日本語
+    // forkSession と同じく実際のディスクを使います。readSessionTitleInfoFromFile は、
+    // custom_title を探すためにファイルの末尾を読むので、モックではその経路を検証できません。
     let service: SessionService;
     let cwd: string;
     const disk = useRealDisk(
@@ -5161,6 +5455,10 @@ describe('SessionService', () => {
     it('deduplicates a title held by the same session in both active and archived state', async () => {
       // An interrupted move can leave one file in chats/ and chats/archive/
       // (getSessionLocation 'conflict'); both scans must not report it twice.
+      //
+      // 日本語
+      // 移動が中断すると、chats/ と chats/archive/ に一件ずつファイルが残る場合があります。
+      // getSessionLocation は 'conflict' を返します。両方を走査しても同じセッションを二重に報告してはいけません。
       seedTitled(id1, 'my-branch(1)', 'active');
       seedTitled(id1, 'my-branch(1)', 'archived');
 
@@ -5190,6 +5488,10 @@ describe('SessionService', () => {
       seedTitled(id1, 'shared(1)');
       // Same chats dir (sessions are stored under projectHash anyway), but
       // the record's cwd belongs to another project → must be skipped.
+      //
+      // 日本語
+      // セッションは projectHash の下に保存するので、同じ chats ディレクトリに存在します。
+      // レコードの作業ディレクトリが別のプロジェクトに属するものは飛ばします。
       seedTitled(id2, 'shared(2)', 'active', '/some/other/project');
 
       expect(await titlesFor('shared(')).toEqual(['shared(1)']);
@@ -5242,6 +5544,10 @@ describe('SessionService', () => {
   describe('unarchiveSessions title collision', () => {
     // Real disk again: the actual retitle-then-move needs a real renameSync
     // and writeLineSync, which the read-only real-disk setup leaves mocked.
+    //
+    // 日本語
+    // ここでも実際のディスクを使います。実際に名前を変えてから移動するには renameSync と
+    // writeLineSync の本来の実装が必要です。読み取り専用のディスクテストでは両方をモックにしたままです。
     let service: SessionService;
     const disk = useRealDisk(
       'unarchive-title-collision-',
@@ -5329,6 +5635,10 @@ describe('SessionService', () => {
       listFromWorktree('/test/project/root/.qwen/worktrees/my-task');
       // The worktree cwd hashes differently from the repo root, so the first
       // getProjectHash(recordCwd) check fails and marker inference runs.
+      //
+      // 日本語
+      // ワークツリーの作業ディレクトリとリポジトリのルートではハッシュが異なり、
+      // 最初の getProjectHash(recordCwd) の検査では一致せず、マーカーを使った判定に進みます。
       vi.mocked(getProjectHash).mockImplementation((p: string) =>
         p === '/test/project/root' ? 'test-project-hash' : 'worktree-hash',
       );
@@ -5354,6 +5664,10 @@ describe('SessionService', () => {
   describe('listSessions parentSessionId round-trip', () => {
     // Real disk like findSessionTitlesByPrefix: readParentSessionIdFromFile's
     // synchronous tail/head scan can't run on the mocked jsonl.readLines.
+    //
+    // 日本語
+    // findSessionTitlesByPrefix と同様に実際のディスクを使います。readParentSessionIdFromFile は、
+    // 末尾と先頭を同期的に走査するため、jsonl.readLines のモックでは検証できません。
     let service: SessionService;
     let cwd: string;
     const disk = useRealDisk(
@@ -5362,6 +5676,9 @@ describe('SessionService', () => {
     );
 
     // Every case writes one transcript in its own tmp dir, so the id is shared.
+    //
+    // 日本語
+    // 各ケースは独自の一時ディレクトリに会話記録を一件書くため、同じ ID を使えます。
     const sessionId = '21111111-1111-4111-8111-111111111111';
     const write = (content: Line[] | string) => disk.write(sessionId, content);
     const userLine = (text: string) =>
@@ -5399,7 +5716,7 @@ describe('SessionService', () => {
         (item) => item.sessionId === sessionId,
       );
     const creation = { sourceType: 'scheduled_task', sourceId: 'task-123' };
-    /** Truncated transcripts: restore the real integrity-checked reads. */
+    /** Truncated transcripts: restore the real integrity-checked reads. （途中で切れた会話記録を扱います。整合性を検査する実際の読み取り処理を戻します。） */
     const expectTornPrefix = async (file: string) => {
       const actualJsonl = await vi.importActual<
         typeof import('../utils/jsonl-utils.js')
@@ -5421,7 +5738,7 @@ describe('SessionService', () => {
       ).resolves.toMatchObject({ goalObjective: undefined });
     };
 
-    /** A one-prompt transcript for `id`, tagged with `sourceType` if given. */
+    /** A one-prompt transcript for `id`, tagged with `sourceType` if given. （id に対応するプロンプト一件の会話記録です。sourceType を指定した場合はその印を付けます。） */
     const sourced = (id: string, text: string, sourceType?: string) => [
       msgLine(id, 'u1', null, 'user', 0, text),
       ...(sourceType
@@ -5434,6 +5751,10 @@ describe('SessionService', () => {
     it('excludes a source before applying the page size', async () => {
       // A second excluded source (a mesh agent's body session) must be dropped
       // by the same list option, not just the one name it was built for.
+      //
+      // 日本語
+      // メッシュエージェント本体のセッションという、もう一つの除外対象も、
+      // 最初に想定した名前だけに限定せず、一覧の同じオプションで除く必要があります。
       const sessions: Array<[string, string, string?]> = [
         [visibleId, 'visible'],
         [hiddenId, 'hidden', 'agent-host'],
@@ -5477,6 +5798,11 @@ describe('SessionService', () => {
     // Short complete fixtures answer from parsed records before the scan runs.
     // The long and truncated fixtures below drive the real tail-window scan
     // and pin the production marker (`"subtype":"goal_state"`) and field name.
+    //
+    // 日本語
+    // 短く完全なフィクスチャーでは、走査に進む前に読み取ったレコードから結果を返します。
+    // 下の長いフィクスチャーと途中で切れたフィクスチャーは、実際にファイル末尾の範囲を走査し、
+    // 本番で使う "subtype":"goal_state" の印とフィールド名を検証します。
     it('labels a prompt-less session with its Goal objective', async () => {
       write([goalStateLine('Ship the requested change')]);
 
@@ -5495,6 +5821,10 @@ describe('SessionService', () => {
     it('reads the Goal record through the file scan, not the parsed records', async () => {
       // The goal_state record sits past the ten-line parsed prefix, so only the
       // tail-window scan can answer; this pins its marker and field name.
+      //
+      // 日本語
+      // goal_state は先頭の解析対象となる十行より後にあるため、末尾の範囲を走査した場合だけ結果を返せます。
+      // これにより、走査での印とフィールド名を検証します。
       write([...fillerLines(6 * 1024), goalStateLine('😀'.repeat(250))]);
 
       expect((await listed())?.goalObjective).toBe(`${'😀'.repeat(200)}...`);
@@ -5504,6 +5834,11 @@ describe('SessionService', () => {
       // The clear record carries `goal: null` and no objective at all, so a
       // "last objective on any goal_state line" read would answer with the
       // create record's objective instead.
+      //
+      // 日本語
+      // 消去のレコードは goal: null を持ち、目標の本文はありません。
+      // goal_state の行で最後に見つかった目標を返す実装では、
+      // 作成時のレコードの目標を誤って返します。
       write([
         goalStateLine('Write the release notes'),
         goalStateLine(null, 'g2'),
@@ -5556,6 +5891,11 @@ describe('SessionService', () => {
       // whether the reader's own type/subtype check rejected it, because its
       // record has no top-level `systemPayload` to read an objective from; this
       // one does, so only that check keeps the decoy's objective off the label.
+      //
+      // 日本語
+      // 候補となったレコード自体が、ゴールのレコードであることを検証する必要があります。
+      // 上のケースとは別に、読み取り側の type と subtype の検証が実際に働くことを確認します。
+      // この検証により、セッションのラベルに実際のゴール以外の目標を表示しません。
       write([
         ...fillerLines(9 * 400).slice(0, 9),
         msgLine(sessionId, 'payload-bearing-marker', null, 'assistant', 5, '', {
@@ -5624,6 +5964,10 @@ describe('SessionService', () => {
     it('labels nothing when the Goal records fell out of the tail window', async () => {
       // The clear record sits past both the ten-line parsed prefix and the tail
       // window, so only the stale create record at the head is reachable.
+      //
+      // 日本語
+      // 消去のレコードは、先頭十行の解析範囲と末尾の読み取り範囲のどちらにも入らないので、
+      // 先頭の古い作成レコードしか読み取れません。
       write([
         goalStateLine('Write the migration guide'),
         ...fillerLines(8 * 1024),
@@ -5750,10 +6094,17 @@ describe('SessionService', () => {
     it('reads a parent_session record near the head past the tail window', async () => {
       // Written once near the file start, the parent_session record is pushed
       // out of the 64KB tail window by bulk records; the head scan finds it.
+      //
+      // 日本語
+      // parent_session レコードはファイルの先頭近くに一度だけ書きます。
+      // 大きなレコードが続くと末尾の 64 KB から外れますが、先頭の走査で見つかります。
       write([
         userLine('hello'),
         parentSessionLine('parent-head'),
         // 30 * ~4KB comfortably exceeds the 64KB tail window.
+        //
+        // 日本語
+        // 約 4 KB のレコード 30 件は、末尾の読み取り範囲 64 KB を十分に超えます。
         ...Array.from({ length: 30 }, (_, i) =>
           msgLine(
             sessionId,
@@ -5843,6 +6194,10 @@ describe('SessionService', () => {
       fs.writeFileSync(activePrSidecar, '{"prs":[]}\n');
       // Place a regular file at `chats/archive` so lstat on archived sidecars
       // raises ENOTDIR rather than ENOENT.
+      //
+      // 日本語
+      // chats/archive の位置に通常ファイルを置きます。
+      // アーカイブ側の補助ファイルの lstat は、ENOENT ではなく ENOTDIR で失敗します。
       fs.writeFileSync(archivedDir, 'not-a-directory');
 
       expect(await service.removeSession(sessionId)).toBe(true);
@@ -5879,6 +6234,10 @@ describe('SessionService', () => {
         fs.writeFileSync(activePrSidecar, '{"prs":[]}\n');
         // Searchable (lstat succeeds and sees the dangling symlink) but
         // non-writable (unlinkSync raises EACCES).
+        //
+        // 日本語
+        // lstat は成功してリンク先が存在しないシンボリックリンクを検出しますが、
+        // 書き込みはできず、unlinkSync は EACCES を投げます。
         fs.chmodSync(archivedDir, 0o555);
 
         try {

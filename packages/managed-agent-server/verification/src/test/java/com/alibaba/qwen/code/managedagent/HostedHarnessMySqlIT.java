@@ -77,6 +77,10 @@ class HostedHarnessMySqlIT {
     // a 30s settlement poll expires mid-stall (#13780). 60s keeps a fully
     // stalled run of this class inside the shared 900s failsafe fork budget
     // (hosted-harness-mysql profile), so the sibling classes still report.
+    // CI の MySQL サービスコンテナは、フォークの負荷で InnoDB の REDO ログが埋まるとジャーナル書き込み
+    // が数十秒止まる場合がある（MY-014084）。確定を待つ 30 秒のポーリングはその最中に期限切れになる
+    // （#13780）。60 秒なら、このクラスのすべてのケースが停止時間を使い切っても hosted-harness-mysql
+    // プロファイルの Failsafe フォーク共通上限 900 秒に収まり、他クラスも結果を報告できる。
     private static final int SETTLEMENT_POLL_SECONDS = 60;
     private final ObjectMapper json = new ObjectMapper();
     private final List<JsonNode> modelRequests = new CopyOnWriteArrayList<>();
@@ -263,6 +267,8 @@ class HostedHarnessMySqlIT {
         startHarness(cli);
         // The Harness writes to the Store through Spring, so Spring's address
         // must be known before it starts.
+        // Harness は Spring 経由でストアに書くため、Harness の起動前に Spring のアドレスを決める必要が
+        // ある。
         springPort = reservePort();
         spring = startHostedControlPlane(springPort, "100ms");
         try {
@@ -281,6 +287,7 @@ class HostedHarnessMySqlIT {
             JsonNode closed = awaitOperation(id, close.path("id").asText());
             assertThat(closed.path("admission_stage").asText()).isEqualTo("harness_confirmed");
             // The Harness settled the Session before the operation completed.
+            // 操作の完了前に Harness が Session を確定した。
             assertThat(writerState(id)).isEqualTo("SEALED");
             assertThat(api("GET", "/v1/agents/sessions/" + id, null, null, 200)
                     .path("status").asText()).isEqualTo("closed");
@@ -392,6 +399,8 @@ class HostedHarnessMySqlIT {
 
             // Seed a persisted external Session view after the real Harness commits its prompt.
             // This models a control plane that has not projected the Harness terminal yet.
+            // 実際の Harness がプロンプトをコミットした後で、永続化済みの外部 Session ビューを用意する。
+            // これは、Harness の終端状態をコントロールプレーンがまだ射影していない場合に相当する。
             var manager = new DataSourceTransactionManager(source);
             new ExternalStorageRegistrationStore(jdbc, manager).registerExternalStorage(tenant, "register",
                     new ExternalStorageRegistration(
@@ -479,6 +488,8 @@ class HostedHarnessMySqlIT {
                 SETTLEMENT_POLL_SECONDS, "Automation Session ready");
         // Public Automation creation requires a bound Workspace; prepare
         // this text-only fixture through the real Harness instead.
+        // 公開 API で自動処理を作成するには紐付け済み Workspace が必要なので、このテキスト専用
+        // フィクスチャーは実際の Harness を通して準備する。
         HarnessConnector harness = spring.getBean(HarnessConnector.class);
         String schedule = "asch_" + UUID.randomUUID().toString().replace("-", "");
         Map<String, Object> definition = Map.of(
@@ -727,6 +738,8 @@ class HostedHarnessMySqlIT {
     private List<JsonNode> readEvents(HostedHarnessClient client, HarnessSessionRef session,
             long after, String epoch, int count) throws IOException {
         // Stream.close queues on the stream lock and cannot interrupt the client's blocking read.
+        // Stream.close はストリームのロック待ちになるため、クライアントがブロックしている読み取りに割り
+        // 込めない。
         var deadline = watchdog.schedule(this::killChild, 10, TimeUnit.SECONDS);
         try (HarnessEventStream stream = client.streamEvents(StreamHarnessEvents.builder()
                 .session(session).lastEventId(after).eventEpoch(epoch).build())) {

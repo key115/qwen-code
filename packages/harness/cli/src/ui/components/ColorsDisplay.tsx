@@ -65,15 +65,18 @@ interface ColorsDisplayProps {
 /**
  * Determines a contrasting text color (black or white) based on the background color's luminance.
  */
+// 背景色の輝度から、文字が読みやすくなる黒または白を選ぶ。
 function getContrastingTextColor(hex: string): string {
   if (!hex || !hex.startsWith('#') || hex.length < 7) {
     // Fallback for invalid hex codes or named colors
+    // 無効な16進表記や色名が渡された場合の既定値。
     return theme.text.primary;
   }
   const r = parseInt(hex.slice(1, 3), 16);
   const g = parseInt(hex.slice(3, 5), 16);
   const b = parseInt(hex.slice(5, 7), 16);
   // Using YIQ formula to determine luminance
+  // YIQ の式で輝度を求める。
   const yiq = (r * 299 + g * 587 + b * 114) / 1000;
   return yiq >= 128 ? '#000000' : '#FFFFFF';
 }
@@ -98,6 +101,7 @@ export const ColorsDisplay: React.FC<ColorsDisplayProps> = ({
   /**
    * Recursively flattens the semanticColors object.
    */
+  // 入れ子の semanticColors を再帰的にたどり、平らな一覧にする。
   const flattenColors = (obj: object, path: string = '') => {
     for (const [key, value] of Object.entries(obj)) {
       if (value === undefined || value === null) continue;
@@ -105,6 +109,7 @@ export const ColorsDisplay: React.FC<ColorsDisplayProps> = ({
 
       if (key === 'gradient' && Array.isArray(value)) {
         // Gradient handled separately
+        // グラデーションは別に処理する。
         continue;
       }
 
@@ -131,6 +136,7 @@ export const ColorsDisplay: React.FC<ColorsDisplayProps> = ({
   flattenColors(semanticColors);
 
   // Final order: Backgrounds first, then Standards, then Gradient
+  // 背景色、標準色、グラデーションの順に並べる。
   const allRows: ColorRow[] = [
     ...backgroundRows,
     ...standardRows,
@@ -169,7 +175,7 @@ export const ColorsDisplay: React.FC<ColorsDisplayProps> = ({
         </Box>
       </Box>
 
-      {/* Header */}
+      {/* Header（ヘッダー） */}
       <Box flexDirection="row" marginBottom={0} paddingX={1}>
         <Box width={VALUE_COLUMN_WIDTH}>
           <Text bold color={theme.text.link} dimColor>
@@ -183,7 +189,7 @@ export const ColorsDisplay: React.FC<ColorsDisplayProps> = ({
         </Box>
       </Box>
 
-      {/* All Rows */}
+      {/* All Rows（すべての表示行） */}
       <Box flexDirection="column">
         {allRows.map((row) => {
           if (row.type === 'standard') return renderStandardRow(row);

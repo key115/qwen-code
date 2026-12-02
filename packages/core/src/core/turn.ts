@@ -66,10 +66,16 @@ const ERROR_REPORT_HISTORY_TAIL_COUNT = 8;
 const ERROR_REPORT_TEXT_PREVIEW_CHARS = 200;
 
 // Define a structure for tools passed to the server
+//
+// 日本語
+// サーバーへ渡すツールの構造を定義します。
 export interface ServerTool {
   name: string;
   schema: FunctionDeclaration;
   // The execute method signature might differ slightly or be wrapped
+  //
+  // 日本語
+  // execute メソッドのシグネチャは若干異なる場合や、ラッパーを経由する場合があります。
   execute(
     params: Record<string, unknown>,
     signal?: AbortSignal,
@@ -98,35 +104,45 @@ export enum LlmEventType {
   StopHookLoop = 'stop_hook_loop',
   GoalState = 'goal_state',
   /** The system switched to a fallback model after the primary (or prior
+   *
+   * 日本語
+   * 主モデルまたは直前の代替モデルが処理容量や可用性のエラーで再試行回数を使い切り、フォールバックモデルに切り替わりました。
    *  fallback) exhausted retries on a capacity/availability error. */
   ModelFallback = 'model_fallback',
 }
 
-/** @deprecated Use `LlmEventType`; retained until a future major release. */
+/** @deprecated Use `LlmEventType`; retained until a future major release. （LlmEventType を使ってください。今後のメジャーリリースまではこの名前も残します。） */
 export { LlmEventType as GeminiEventType };
 
 export type ServerLlmRetryEvent = {
   type: LlmEventType.Retry;
   retryInfo?: RetryInfo;
   /** Allowlisted scalar classification for headless/operator diagnostics.
+   *
+   * 日本語
+   * ヘッドレスや運用時の診断に使う、許可リストにあるスカラーの分類値です。
+   * ほかの方法では理由を表示しない再試行判定にだけ設定します。
    * Present only on retry decisions that otherwise surface no reason. */
   retryDiagnostics?: RetryDiagnostics;
   /** When true, the retry is a continuation (recovery) rather than a fresh
+   *
+   * 日本語
+   * true の場合は先頭からやり直す再試行ではなく、途中からの続行です。UI は蓄積したテキストを残し、続きの出力をつなぎます。
    *  restart. The UI should keep accumulated text so the continuation appends. */
   isContinuation?: boolean;
-  /** The output-token limit the retry raised to after a truncated attempt. */
+  /** The output-token limit the retry raised to after a truncated attempt. （途中で打ち切られた試行を再試行する際に引き上げた出力トークン上限です。） */
   maxOutputTokensEscalated?: number;
 };
 
 export type ServerLlmModelFallbackEvent = {
   type: LlmEventType.ModelFallback;
-  /** The model that exhausted its retry budget. */
+  /** The model that exhausted its retry budget. （再試行の予算を使い切ったモデルです。） */
   fromModel: string;
-  /** The model the system is switching to. */
+  /** The model the system is switching to. （次に切り替えるモデルです。） */
   toModel: string;
-  /** HTTP status code that triggered the fallback (e.g. 429, 503, 529). */
+  /** HTTP status code that triggered the fallback (e.g. 429, 503, 529). （フォールバックを引き起こした HTTP ステータスコードです。たとえば429、503、529です。） */
   statusCode?: number;
-  /** 1-based index of the fallback in the configured chain. */
+  /** 1-based index of the fallback in the configured chain. （設定されたフォールバック順で、1 から数えた代替モデルの位置です。） */
   fallbackIndex: number;
 };
 
@@ -139,6 +155,9 @@ export interface StructuredError {
    * stamps onto every APIError), resolved here while the original Error is
    * still whole. Downstream formatters only ever receive this structured
    * value, so an id not captured at this point is unrecoverable.
+   *
+   * 日本語
+   * プロバイダーのリクエスト ID です。たとえば openai-node が APIError に付ける x-request-id レスポンスヘッダーが該当します。元の Error が残っているこの時点で解決します。後続の整形処理は構造化されたこの値だけを受け取るため、ここで取得しなければ ID は復元できません。
    */
   requestId?: string;
 }
@@ -152,6 +171,9 @@ const structuredErrorCauses = new WeakMap<StructuredError, unknown>();
 /**
  * The error a `Turn`'s `Error` event was built from, as the provider threw
  * it, for a host that reports it the way a direct `LlmChat` send does.
+ *
+ * 日本語
+ * プロバイダーが投げた、Turn の Error イベントの元になったエラーです。LlmChat に直接送信したときと同じようにエラーを報告するホストが使います。
  */
 export function getStructuredErrorCause(error: StructuredError): unknown {
   return structuredErrorCauses.get(error);
@@ -180,15 +202,19 @@ export interface LlmFinishedEventValue {
  * they bypass the interactive permission flow (no confirmation dialog, no
  * plan/auto classification) but still honor PreToolUse hooks and the
  * PermissionManager tool-enablement check.
+ *
+ * 日本語
+ * ツール呼び出し要求の発行元です。ToolCallRequestInfo を構築する同じプロセス内の呼び出し元だけが設定できます。外部から渡されるデータや isClientInitiated から発行元を決めることはありません。発行元がなければ、権限が最も小さい { kind: 'model' } として扱います。
+ * fixed_policy は、マルチモーダルの固定ポリシーを実行する処理が発行した呼び出しを示します。この経路でも PreToolUse フックと PermissionManager のツール有効化判定を適用します。
  */
 export type ToolExecutionOrigin =
   | { kind: 'model' }
   | { kind: 'client' }
   | {
       kind: 'fixed_policy';
-      /** ID of the fixed policy that issued this call. */
+      /** ID of the fixed policy that issued this call. （呼び出しを発行した固定ポリシーの ID です。） */
       policyId: string;
-      /** Pipeline stage the policy ran in. */
+      /** Pipeline stage the policy ran in. （ポリシーを実行したパイプラインの段階です。） */
       stage: 'preprocessing' | 'transport_guard';
     };
 
@@ -198,23 +224,32 @@ export type ToolExecutionOrigin =
  * must never impersonate policy outputs. Carried on
  * {@link ToolCallResponseInfo.policyArtifacts} for the fixed-policy
  * orchestrator (and the model-call artifact bridge) to consume.
+ *
+ * 日本語
+ * スケジューラーが PostToolUse フックの成果物を結合する前に取得した、成功したメディアポリシーツール自身の成果物です。フック由来の成果物をポリシー出力として扱ってはいけません。ToolCallResponseInfo.policyArtifacts で渡し、固定ポリシーを実行する処理とモデル呼び出しへの成果物の受け渡しで使います。
  */
 export interface PolicyArtifactBatch {
-  /** Canonical tool name that produced the artifacts. */
+  /** Canonical tool name that produced the artifacts. （成果物を生成したツールの正式名です。） */
   toolName: string;
   /** The call id of the invocation (the orchestrator uses its staging
+   *
+   * 日本語
+   * 実行の呼び出し ID です。ポリシー実行側が準備段階の実行 ID を呼び出し ID に使うため、準備用ディレクトリのキーになります。
    * invocation id as the call id, so this keys the staging directory). */
   invocationId: string;
   /** Origin the call executed under (missing origins fail closed to model
+   *
+   * 日本語
+   * 呼び出しを実行した発行元です。この一括処理を組み立てる前に、発行元がない場合は model として扱うため、ここでは必ず具体的な値になります。
    * before this batch is built, so this is always concrete). */
   executionOrigin: ToolExecutionOrigin;
-  /** The tool's own `ToolResult.artifacts`, unmerged and in order. */
+  /** The tool's own `ToolResult.artifacts`, unmerged and in order. （ツール自身の ToolResult.artifacts です。ほかの成果物と混ぜず、元の順に並びます。） */
   artifacts: ToolArtifact[];
 }
-/** @deprecated Use `LlmErrorEventValue`; retained until a future major release. */
+/** @deprecated Use `LlmErrorEventValue`; retained until a future major release. （LlmErrorEventValue を使ってください。今後のメジャーリリースまではこの名前も残します。） */
 export type GeminiErrorEventValue = LlmErrorEventValue;
 
-/** @deprecated Use `LlmFinishedEventValue`; retained until a future major release. */
+/** @deprecated Use `LlmFinishedEventValue`; retained until a future major release. （LlmFinishedEventValue を使ってください。今後のメジャーリリースまではこの名前も残します。） */
 export type GeminiFinishedEventValue = LlmFinishedEventValue;
 
 export interface ToolCallRequestInfo {
@@ -222,6 +257,9 @@ export interface ToolCallRequestInfo {
   /**
    * Original tool-call id emitted by the provider/model. When present, this is
    * the idempotency key for suppressing duplicate provider tool calls.
+   *
+   * 日本語
+   * プロバイダーまたはモデルが発行した元のツール呼び出し ID です。値があれば、プロバイダーが送った重複呼び出しを抑止する冪等性キーとして使います。
    */
   providerCallId?: string;
   name: string;
@@ -229,13 +267,16 @@ export interface ToolCallRequestInfo {
   isClientInitiated: boolean;
   prompt_id: string;
   response_id?: string;
-  /** Set to true when the LLM response was truncated due to max_tokens. */
+  /** Set to true when the LLM response was truncated due to max_tokens. （max_tokens に達して LLM の応答が途中で打ち切られた場合に true になります。） */
   wasOutputTruncated?: boolean;
   /**
    * The output-token budget at the moment a max_tokens cut truncated this
    * call's arguments; present only when `wasOutputTruncated` is true and both
    * numbers were knowable. Lets the scheduler's rejection name the budget so
    * the model can size each part of a split write (#16417).
+   *
+   * 日本語
+   * max_tokens に達して呼び出しの引数が打ち切られた時点の出力トークン使用数と上限です。wasOutputTruncated が true で、両方の値が分かる場合にだけ含まれます。スケジューラーの拒否時に数値を示すことで、モデルは分割して書き込む各部分の大きさを調整できます（#16417）。
    */
   outputBudgetAtTruncation?: { usedTokens: number; limitTokens: number };
   /**
@@ -243,6 +284,9 @@ export interface ToolCallRequestInfo {
    * repaired into shape, but the output token limit was *not* what cut them.
    * The data-loss guard needs this fact; the user-visible wording needs the
    * distinction. See `incomplete-tool-call-args.ts`.
+   *
+   * 日本語
+   * 呼び出しの引数が途中で途切れ、復旧によって形を整えたものの、原因が出力トークン上限ではなかった場合に true になります。データ欠損を防ぐ処理がこの値を使い、ユーザー向けの文言も原因に合わせて変わります。incomplete-tool-call-args.ts を参照してください。
    */
   hadIncompleteArguments?: boolean;
   goalContext?: GoalTurnPermit;
@@ -250,12 +294,15 @@ export interface ToolCallRequestInfo {
    * Provenance of this request. Only set by in-process callers; absent on
    * every request materialized from model output or a wire protocol.
    * Consumers treat a missing value as `{ kind: 'model' }` (fail closed).
+   *
+   * 日本語
+   * この要求の発行元です。同じプロセス内の呼び出し元だけが設定します。モデル出力や通信プロトコルから作った要求には含まれません。受信側では未設定の場合に最小権限の { kind: 'model' } として扱います。
    */
   executionOrigin?: ToolExecutionOrigin;
-  /** Parent model tool call for a programmatically dispatched child call. */
+  /** Parent model tool call for a programmatically dispatched child call. （プログラムから実行した子の呼び出しに対応する、親モデルのツール呼び出しです。） */
   parentCallId?: string;
   source?: 'model' | 'code_mode';
-  /** Exact tools an exec call may dispatch for a restricted agent. */
+  /** Exact tools an exec call may dispatch for a restricted agent. （制限付きエージェントに対して exec 呼び出しが実行できるツールの一覧です。） */
   codeModeAllowedToolNames?: readonly string[];
 }
 
@@ -279,6 +326,9 @@ export interface ToolCallResponseInfo {
   /**
    * A tool hook returned `continue: false` without blocking: the turn ends
    * after this batch, and this is the reason shown to the user.
+   *
+   * 日本語
+   * ツールフックが処理を拒否せずに continue: false を返しました。この一括処理の後にターンを終了し、ユーザーにはこの理由を表示します。
    */
   hookStopReason?: string;
   /**
@@ -287,6 +337,9 @@ export interface ToolCallResponseInfo {
    * ends use it to suggest an approval mode; every other denial, such as a
    * hook block, a deny rule, or a hook or Mod ask that only a person can
    * answer, reports its own reason instead.
+   *
+   * 日本語
+   * ユーザーの承認が必要で、非対話モードのセッションには承認を求める手段がなく、そのために拒否した場合だけ設定します。ヘッドレスのフロントエンドはこの値を承認モードの案内に使います。フックや拒否ルールによる遮断、人しか答えられないフックや Mod からの問い合わせなど、ほかの拒否はそれぞれの理由を報告します。
    */
   approvalRequired?: true;
   visionBridgeNotice?: string;
@@ -295,6 +348,9 @@ export interface ToolCallResponseInfo {
    * Raw successful artifacts of a media-policy tool, captured before
    * PostToolUse hook artifact merging. Absent for non-media-policy tools,
    * failed calls, and calls that produced no artifacts.
+   *
+   * 日本語
+   * 成功したメディアポリシーツール自身の成果物です。PostToolUse フックの成果物を結合する前に取得します。ほかのツール、失敗した呼び出し、成果物を生成しなかった呼び出しにはありません。
    */
   policyArtifacts?: PolicyArtifactBatch;
   boundaryArtifact?: ToolResultBoundaryArtifact;
@@ -349,7 +405,7 @@ function buildApiErrorReportContext(chat: LlmChat, req: PartListUnion) {
       tail: chat
         .getHistoryTailShallow(
           ERROR_REPORT_HISTORY_TAIL_COUNT,
-          /* curated */ true,
+          /* curated （選別済みの履歴） */ true,
         )
         .map(summarizeHistoryEntry),
     },
@@ -416,6 +472,9 @@ export function markDuplicateProviderToolCallResponseSent(
  * not a replay and never trips the breaker. A replay trips it once a
  * synthetic duplicate response was already sent for its provider id, or when
  * the same handled id replays more than once within one batch.
+ *
+ * 日本語
+ * items から、重複の繰り返しを検知する停止条件に該当した最初のツール呼び出しを見つけます。isReplayOfHandled は、同じプロバイダー ID に加え、名前と引数の組も同じ場合に処理済み呼び出しの再送と判定します。詳細は isReplayOfHandledToolCall を参照してください。ID が衝突しても引数が異なれば再送には当たらず、停止しません。同じプロバイダー ID に仮の重複応答をすでに送っていた場合、または同じ処理済み ID が一括処理の中で複数回再送された場合に停止します。
  */
 export function findRepeatedDuplicateProviderToolCall<T>(
   items: readonly T[],
@@ -464,25 +523,25 @@ export type ServerLlmContentPart =
 export type ServerLlmContentEvent = {
   type: LlmEventType.Content;
   value: string;
-  /** Ordered display parts, present only when the chunk contains an image. */
+  /** Ordered display parts, present only when the chunk contains an image. （表示要素を表示順に並べたものです。チャンクに画像がある場合だけ含まれます。） */
   parts?: ServerLlmContentPart[];
 };
 
 export type ServerLlmThoughtEvent = {
   type: LlmEventType.Thought;
   value: ThoughtSummary;
-  /** The chunk's thought text as the model sent it. */
+  /** The chunk's thought text as the model sent it. （モデルが送ったチャンクの思考テキストです。） */
   text?: string;
 };
 
 export type ServerLlmToolCallRequestEvent = {
   type: LlmEventType.ToolCallRequest;
   value: ToolCallRequestInfo;
-  /** The function call the request was built from, as the stream sent it. */
+  /** The function call the request was built from, as the stream sent it. （要求の元になった、ストリームが送ったままの関数呼び出しです。） */
   functionCall?: FunctionCall;
 };
 
-/** A tool call the model started streaming, before its arguments arrive. */
+/** A tool call the model started streaming, before its arguments arrive. （モデルが送信を開始した、引数がまだ届いていないツール呼び出しです。） */
 export type ServerLlmToolCallPreparationEvent = {
   type: LlmEventType.ToolCallPreparation;
   value: ToolCallPreparation;
@@ -508,19 +567,19 @@ export type ServerLlmErrorEvent = {
 };
 
 export enum CompressionStatus {
-  /** The compression was successful */
+  /** The compression was successful （圧縮に成功しました。） */
   COMPRESSED = 1,
 
-  /** The compression failed due to the compression inflating the token count */
+  /** The compression failed due to the compression inflating the token count （圧縮によってトークン数が増えたため、失敗とみなしました。） */
   COMPRESSION_FAILED_INFLATED_TOKEN_COUNT,
 
-  /** The compression failed due to an error counting tokens */
+  /** The compression failed due to an error counting tokens （トークン数の計算でエラーが発生し、圧縮に失敗しました。） */
   COMPRESSION_FAILED_TOKEN_COUNT_ERROR,
 
-  /** The compression failed due to receiving an empty or null summary */
+  /** The compression failed due to receiving an empty or null summary （要約が空か null だったため、圧縮に失敗しました。） */
   COMPRESSION_FAILED_EMPTY_SUMMARY,
 
-  /** The compression was not necessary and no action was taken */
+  /** The compression was not necessary and no action was taken （圧縮は不要だったため、何も実行しませんでした。） */
   NOOP,
 
   /**
@@ -535,6 +594,9 @@ export enum CompressionStatus {
    * prompt-quality failures (empty / nonsensical summary) from capacity
    * failures (output cap hit, may need a higher cap or finer-grained
    * splitter). (R5.2)
+   *
+   * 日本語
+   * 圧縮の呼び出しは要約を生成しましたが、出力が指定した上限に達し、途中で打ち切られた可能性があります。上限は固定の COMPACT_MAX_OUTPUT_TOKENS か、コンテキスト枠で調整したそれより小さい値です（#7960）。要約は破棄し（newHistory=null）、試行は失敗として扱います。isCompressionFailureStatus が true を返し、チャットごとの圧縮停止条件に失敗一回分として計上します。COMPRESSION_FAILED_EMPTY_SUMMARY と分けることで、空または意味の通らない要約というプロンプト品質の問題と、出力上限に達した容量の問題をテレメトリで区別できます。後者では上限の引き上げや、さらに細かな分割が必要になることがあります（R5.2）。
    */
   COMPRESSION_FAILED_OUTPUT_TRUNCATED,
 
@@ -542,6 +604,9 @@ export enum CompressionStatus {
    * The compression side-query failed before producing a summary. Kept
    * distinct from empty summaries so callers can tell API/provider failures
    * apart from model output quality failures.
+   *
+   * 日本語
+   * 圧縮用の補助問い合わせが要約を生成する前に失敗しました。空の要約とは区別し、呼び出し元が API やプロバイダーの失敗とモデル出力の品質を判別できるようにします。
    */
   COMPRESSION_FAILED_API_ERROR,
 
@@ -552,6 +617,9 @@ export enum CompressionStatus {
    * Either it was refused before it was sent, or the provider rejected it for
    * context length and no smaller request could be built, or the one retry
    * was rejected for context length too.
+   *
+   * 日本語
+   * テキストを切り詰めても、受信モデルのコンテキスト枠内で要約に使える出力枠を残せませんでした（#9455）。送信前に拒否されたか、コンテキスト長を理由にプロバイダーが拒否してリクエストをさらに小さくできなかったか、一度だけ行った再試行も同じ理由で拒否されました。
    */
   COMPRESSION_FAILED_INPUT_TOO_LARGE,
 }
@@ -575,6 +643,9 @@ export function isCompressionFailureStatus(
  * limit" and a 413-driven compaction isn't mislabeled as a token overflow
  * (#10380). Undefined on NOOP / failure paths and for callers that don't
  * set it.
+ *
+ * 日本語
+ * 自動圧縮が発生した理由です。通知に反映し、スクリーンショットの上限超過をトークン上限への接近として、HTTP 413 による圧縮をトークン数の超過として誤表示しないようにします（#10380）。NOOP や失敗時、および設定しない呼び出し元では undefined です。
  */
 export type CompactionTriggerReason =
   | 'token_limit'
@@ -583,7 +654,7 @@ export type CompactionTriggerReason =
   | 'manual';
 
 export interface ChatCompressionInfo {
-  /** Synthetic prefix length; retained original operations follow it. */
+  /** Synthetic prefix length; retained original operations follow it. （補った接頭部分の長さです。その後ろに元の操作のうち保持したものが続きます。） */
   summaryPrefixLength?: number;
   originalTokenCount: number;
   newTokenCount: number;
@@ -594,14 +665,17 @@ export interface ChatCompressionInfo {
    * API-reported prompt count (system prompt + tools + history) while a
    * later /compress re-estimates history-only once the stored count is
    * estimate-derived, so UIs must not present the numbers as one chain.
+   *
+   * 日本語
+   * originalTokenCount が API のプロンプトトークン数ではなくローカルの推定値かどうかです。二つの圧縮経路が測る対象は異なります（#9309）。/compress-fast はシステムプロンプト、ツール、履歴を含む直近の API 報告値を基準にします。その後の /compress は保存済みの値が推定由来なら、履歴だけを推定し直します。UI は両者を同じ基準で連続した値として表示してはいけません。
    */
   originalTokenCountIsEstimated?: boolean;
-  /** Whether newTokenCount ultimately came from a local estimate. */
+  /** Whether newTokenCount ultimately came from a local estimate. （newTokenCount が最終的にローカルの推定値から得られたかどうかです。） */
   newTokenCountIsEstimated?: boolean;
   compressionStatus: CompressionStatus;
   triggerReason?: CompactionTriggerReason;
   hookBlockReason?: string;
-  /** Set when the compaction model was swapped for the main model at runtime. */
+  /** Set when the compaction model was swapped for the main model at runtime. （圧縮用モデルを実行時にメインモデルに置き換えた場合に設定します。） */
   warning?: string;
 }
 
@@ -629,6 +703,11 @@ export type ServerLlmLoopDetectedEvent = {
   // The loop type is optional so historical call sites that don't produce one
   // (tests, fixtures) stay valid. Real emissions in client.ts always populate
   // it so downstream consumers can surface a concrete reason to the user.
+  //
+  // 日本語
+  // ループ種別は任意です。従来のテストやフィクスチャなど、
+  // 値を設定しない呼び出し元も使い続けられます。client.ts から実際に通知するときは常に設定し、
+  // 後段で具体的な理由をユーザーへ伝えられるようにします。
   value?: {
     loopType: LoopType;
   } & LoopStopDetail;
@@ -674,6 +753,9 @@ export type ServerLlmGoalStateEvent = {
 };
 
 // The original union type, now composed of the individual types
+//
+// 日本語
+// 個別の型を組み合わせて定義した、従来の共用体型です。
 export type ServerLlmStreamEvent =
   | ServerLlmGoalStateEvent
   | ServerLlmChatCompressedEvent
@@ -700,6 +782,9 @@ export type ServerLlmStreamEvent =
 /**
  * Whether a stream event restarts the current attempt from scratch: the
  * failed attempt's partial output is discarded and streamed again.
+ *
+ * 日本語
+ * ストリームのイベントによって現在の試行を先頭からやり直すかどうかです。失敗した試行の途中出力を破棄し、もう一度ストリームで受け取ります。
  */
 export function isAttemptRestartEvent(event: ServerLlmStreamEvent): boolean {
   return (
@@ -708,51 +793,51 @@ export function isAttemptRestartEvent(event: ServerLlmStreamEvent): boolean {
   );
 }
 
-/** @deprecated Use `ServerLlmRetryEvent`; retained until a future major release. */
+/** @deprecated Use `ServerLlmRetryEvent`; retained until a future major release. （ServerLlmRetryEvent を使ってください。今後のメジャーリリースまではこの名前も残します。） */
 export type ServerGeminiRetryEvent = ServerLlmRetryEvent;
-/** @deprecated Use `ServerLlmModelFallbackEvent`; retained until a future major release. */
+/** @deprecated Use `ServerLlmModelFallbackEvent`; retained until a future major release. （ServerLlmModelFallbackEvent を使ってください。今後のメジャーリリースまではこの名前も残します。） */
 export type ServerGeminiModelFallbackEvent = ServerLlmModelFallbackEvent;
-/** @deprecated Use `ServerLlmContentPart`; retained until a future major release. */
+/** @deprecated Use `ServerLlmContentPart`; retained until a future major release. （ServerLlmContentPart を使ってください。今後のメジャーリリースまではこの名前も残します。） */
 export type ServerGeminiContentPart = ServerLlmContentPart;
-/** @deprecated Use `ServerLlmContentEvent`; retained until a future major release. */
+/** @deprecated Use `ServerLlmContentEvent`; retained until a future major release. （ServerLlmContentEvent を使ってください。今後のメジャーリリースまではこの名前も残します。） */
 export type ServerGeminiContentEvent = ServerLlmContentEvent;
-/** @deprecated Use `ServerLlmThoughtEvent`; retained until a future major release. */
+/** @deprecated Use `ServerLlmThoughtEvent`; retained until a future major release. （ServerLlmThoughtEvent を使ってください。今後のメジャーリリースまではこの名前も残します。） */
 export type ServerGeminiThoughtEvent = ServerLlmThoughtEvent;
-/** @deprecated Use `ServerLlmToolCallRequestEvent`; retained until a future major release. */
+/** @deprecated Use `ServerLlmToolCallRequestEvent`; retained until a future major release. （ServerLlmToolCallRequestEvent を使ってください。今後のメジャーリリースまではこの名前も残します。） */
 export type ServerGeminiToolCallRequestEvent = ServerLlmToolCallRequestEvent;
-/** @deprecated Use `ServerLlmToolCallResponseEvent`; retained until a future major release. */
+/** @deprecated Use `ServerLlmToolCallResponseEvent`; retained until a future major release. （ServerLlmToolCallResponseEvent を使ってください。今後のメジャーリリースまではこの名前も残します。） */
 export type ServerGeminiToolCallResponseEvent = ServerLlmToolCallResponseEvent;
-/** @deprecated Use `ServerLlmToolCallConfirmationEvent`; retained until a future major release. */
+/** @deprecated Use `ServerLlmToolCallConfirmationEvent`; retained until a future major release. （ServerLlmToolCallConfirmationEvent を使ってください。今後のメジャーリリースまではこの名前も残します。） */
 export type ServerGeminiToolCallConfirmationEvent =
   ServerLlmToolCallConfirmationEvent;
-/** @deprecated Use `ServerLlmUserCancelledEvent`; retained until a future major release. */
+/** @deprecated Use `ServerLlmUserCancelledEvent`; retained until a future major release. （ServerLlmUserCancelledEvent を使ってください。今後のメジャーリリースまではこの名前も残します。） */
 export type ServerGeminiUserCancelledEvent = ServerLlmUserCancelledEvent;
-/** @deprecated Use `ServerLlmErrorEvent`; retained until a future major release. */
+/** @deprecated Use `ServerLlmErrorEvent`; retained until a future major release. （ServerLlmErrorEvent を使ってください。今後のメジャーリリースまではこの名前も残します。） */
 export type ServerGeminiErrorEvent = ServerLlmErrorEvent;
-/** @deprecated Use `ServerLlmChatCompressedEvent`; retained until a future major release. */
+/** @deprecated Use `ServerLlmChatCompressedEvent`; retained until a future major release. （ServerLlmChatCompressedEvent を使ってください。今後のメジャーリリースまではこの名前も残します。） */
 export type ServerGeminiChatCompressedEvent = ServerLlmChatCompressedEvent;
-/** @deprecated Use `ServerLlmMaxSessionTurnsEvent`; retained until a future major release. */
+/** @deprecated Use `ServerLlmMaxSessionTurnsEvent`; retained until a future major release. （ServerLlmMaxSessionTurnsEvent を使ってください。今後のメジャーリリースまではこの名前も残します。） */
 export type ServerGeminiMaxSessionTurnsEvent = ServerLlmMaxSessionTurnsEvent;
-/** @deprecated Use `ServerLlmSessionTokenLimitExceededEvent`; retained until a future major release. */
+/** @deprecated Use `ServerLlmSessionTokenLimitExceededEvent`; retained until a future major release. （ServerLlmSessionTokenLimitExceededEvent を使ってください。今後のメジャーリリースまではこの名前も残します。） */
 export type ServerGeminiSessionTokenLimitExceededEvent =
   ServerLlmSessionTokenLimitExceededEvent;
-/** @deprecated Use `ServerLlmFinishedEvent`; retained until a future major release. */
+/** @deprecated Use `ServerLlmFinishedEvent`; retained until a future major release. （ServerLlmFinishedEvent を使ってください。今後のメジャーリリースまではこの名前も残します。） */
 export type ServerGeminiFinishedEvent = ServerLlmFinishedEvent;
-/** @deprecated Use `ServerLlmLoopDetectedEvent`; retained until a future major release. */
+/** @deprecated Use `ServerLlmLoopDetectedEvent`; retained until a future major release. （ServerLlmLoopDetectedEvent を使ってください。今後のメジャーリリースまではこの名前も残します。） */
 export type ServerGeminiLoopDetectedEvent = ServerLlmLoopDetectedEvent;
-/** @deprecated Use `ServerLlmCitationEvent`; retained until a future major release. */
+/** @deprecated Use `ServerLlmCitationEvent`; retained until a future major release. （ServerLlmCitationEvent を使ってください。今後のメジャーリリースまではこの名前も残します。） */
 export type ServerGeminiCitationEvent = ServerLlmCitationEvent;
-/** @deprecated Use `ServerLlmHookSystemMessageEvent`; retained until a future major release. */
+/** @deprecated Use `ServerLlmHookSystemMessageEvent`; retained until a future major release. （ServerLlmHookSystemMessageEvent を使ってください。今後のメジャーリリースまではこの名前も残します。） */
 export type ServerGeminiHookSystemMessageEvent =
   ServerLlmHookSystemMessageEvent;
-/** @deprecated Use `ServerLlmUserPromptSubmitBlockedEvent`; retained until a future major release. */
+/** @deprecated Use `ServerLlmUserPromptSubmitBlockedEvent`; retained until a future major release. （ServerLlmUserPromptSubmitBlockedEvent を使ってください。今後のメジャーリリースまではこの名前も残します。） */
 export type ServerGeminiUserPromptSubmitBlockedEvent =
   ServerLlmUserPromptSubmitBlockedEvent;
-/** @deprecated Use `ServerLlmStopHookLoopEvent`; retained until a future major release. */
+/** @deprecated Use `ServerLlmStopHookLoopEvent`; retained until a future major release. （ServerLlmStopHookLoopEvent を使ってください。今後のメジャーリリースまではこの名前も残します。） */
 export type ServerGeminiStopHookLoopEvent = ServerLlmStopHookLoopEvent;
-/** @deprecated Use `ServerLlmGoalStateEvent`; retained until a future major release. */
+/** @deprecated Use `ServerLlmGoalStateEvent`; retained until a future major release. （ServerLlmGoalStateEvent を使ってください。今後のメジャーリリースまではこの名前も残します。） */
 export type ServerGeminiGoalStateEvent = ServerLlmGoalStateEvent;
-/** @deprecated Use `ServerLlmStreamEvent`; retained until a future major release. */
+/** @deprecated Use `ServerLlmStreamEvent`; retained until a future major release. （ServerLlmStreamEvent を使ってください。今後のメジャーリリースまではこの名前も残します。） */
 export type ServerGeminiStreamEvent = ServerLlmStreamEvent;
 
 function getDisplayContentParts(
@@ -790,19 +875,25 @@ function getDisplayContentParts(
 }
 
 // A turn manages the agentic loop turn within the server context.
-/** Options for one {@link Turn.run} a surface sends on its own `LlmChat`. */
+//
+// 日本語
+// サーバー内のエージェントループを一ターンずつ管理します。
+/** Options for one {@link Turn.run} a surface sends on its own `LlmChat`. （フロントエンドが自身の LlmChat に送信する、一回の Turn.run のオプションです。） */
 export interface TurnRunOptions {
-  /** Request fields the round sends, such as its tools. */
+  /** Request fields the round sends, such as its tools. （ツールなど、この一回の呼び出しで送るリクエストのフィールドです。） */
   requestConfig?: Pick<GenerateContentConfig, 'tools' | 'maxOutputTokens'>;
   /**
    * Propagate request and stream errors unchanged, including rejections
    * caused by cancellation. If a stream event arrives with an aborted signal,
    * the turn yields `UserCancelled`.
+   *
+   * 日本語
+   * キャンセルによる拒否も含め、リクエストとストリームのエラーをそのまま伝えます。中止済みのシグナルでストリームイベントが届いた場合、ターンは UserCancelled を送ります。
    */
   throwErrors?: boolean;
-  /** The stream is ready to iterate after send-time preparation. */
+  /** The stream is ready to iterate after send-time preparation. （送信時の準備が済み、ストリームを読み始められる状態です。） */
   onStreamReady?: () => void;
-  /** Each chunk's parsed text and metadata, before yielding its events. */
+  /** Each chunk's parsed text and metadata, before yielding its events. （各チャンクから解析したテキストとメタデータです。イベントを送る前に渡します。） */
   onChunk?: (chunk: {
     text: string;
     thoughtText: string;
@@ -836,6 +927,9 @@ export class Turn {
     this.goalContext = goalContext ? { ...goalContext } : undefined;
   }
   // The run method yields simpler events suitable for server logic
+  //
+  // 日本語
+  // run メソッドは、サーバー側の処理で扱いやすい単純なイベントを送ります。
   async *run(
     model: string,
     req: PartListUnion,
@@ -850,6 +944,13 @@ export class Turn {
       // (LlmClient sets isSessionTurn for the live turn's own sends), not
       // inferred from "went through Turn": background rounds built on Turn
       // (turnModelRound) leave it unset. The remaining fields stay conditional.
+      //
+      // 日本語
+      // sendMessageStream が下記のような RETRY または応答付きの CHUNK のイベントを送る前提です。
+      // モデルの可用性台帳の対象かどうかは送信側が決めます。
+      // LlmClient は進行中のターン自身の送信に isSessionTurn を設定します。
+      // Turn を経由しても、それだけでは台帳の対象とは限りません。
+      // Turn を使うバックグラウンドの処理（turnModelRound）はこの値を設定せず、ほかのフィールドも条件を満たすときだけ設定します。
       const sendOptions = {
         ...(this.isSessionTurn ? { isSessionTurn: true } : {}),
         ...(this.onPreparedRequest
@@ -901,6 +1002,10 @@ export class Turn {
 
         // Handle the new RETRY event: clear accumulated state from the
         // previous attempt to avoid duplicate tool calls and stale metadata.
+        //
+        // 日本語
+        // 新しい RETRY イベントを処理し、前の試行から蓄積した状態を消します。
+        // ツール呼び出しの重複や古いメタデータの残存を防ぐためです。
         if (streamEvent.type === 'retry') {
           this.pendingToolCalls.length = 0;
           this.pendingCitations.clear();
@@ -917,14 +1022,22 @@ export class Turn {
                 }
               : {}),
           };
-          continue; // Skip to the next event in the stream
+          continue; // Skip to the next event in the stream（ストリームの次のイベントへ進みます。）
         }
 
         // Surface model fallback transitions from the chat stream as the
         // top-level ModelFallback event. The UI uses this to notify the user
         // that the system switched to a different model due to capacity issues.
+        //
+        // 日本語
+        // チャットストリームでモデルが切り替わったことを
+        // 最上位の ModelFallback イベントとして通知します。
+        // UI はこのイベントで、処理容量の問題によるモデルの切り替えをユーザーへ伝えます。
         if (streamEvent.type === 'model_fallback') {
           // Clear accumulated state from the failed model's partial response
+          //
+          // 日本語
+          // 失敗したモデルの途中応答から蓄積した状態を消去します。
           this.pendingToolCalls.length = 0;
           this.pendingCitations.clear();
           this.finishReason = undefined;
@@ -944,6 +1057,13 @@ export class Turn {
         // connected. This bridge is the primary path for auto-compaction
         // events; manual /compress emits its own ChatCompressed in
         // LlmClient.tryCompressChat.
+        //
+        // 日本語
+        // chat.sendMessageStream 内の自動圧縮を
+        // 最上位の ChatCompressed イベントとして通知し、既存の UI ハンドラーに届けます。
+        // この受け渡しが自動圧縮イベントの主経路です。
+        // 手動の /compress は LlmClient.tryCompressChat から
+        // 独自に ChatCompressed を通知します。
         if (streamEvent.type === 'compressed') {
           yield {
             type: LlmEventType.ChatCompressed,
@@ -953,10 +1073,16 @@ export class Turn {
         }
 
         // Assuming other events are chunks with a `value` property
+        //
+        // 日本語
+        // それ以外のイベントは value プロパティを持つチャンクとして扱います。
         const resp = streamEvent.value as GenerateContentResponse;
-        if (!resp) continue; // Skip if there's no response body
+        if (!resp) continue; // Skip if there's no response body（応答本文がない場合は飛ばします。）
 
         // Track the current response ID for tool call correlation
+        //
+        // 日本語
+        // ツール呼び出しとの対応付けに使う現在の応答 ID を記録します。
         if (resp.responseId) {
           this.currentResponseId = resp.responseId;
         }
@@ -997,6 +1123,9 @@ export class Turn {
         }
 
         // Handle function calls (requesting tool execution)
+        //
+        // 日本語
+        // ツールの実行を要求する関数呼び出しを処理します。
         const functionCalls = resp.functionCalls ?? [];
         for (const fnCall of functionCalls) {
           const event = this.handlePendingFunctionCall(fnCall);
@@ -1010,13 +1139,23 @@ export class Turn {
         }
 
         // Check if response was truncated or stopped for various reasons
+        //
+        // 日本語
+        // 応答が打ち切られたか、ほかの理由で停止したか確認します。
         const finishReason = resp.candidates?.[0]?.finishReason;
         const finishMessage = resp.candidates?.[0]?.finishMessage;
 
         // This is the key change: Only yield 'Finished' if there is a finishReason.
+        //
+        // 日本語
+        // finishReason がある場合にだけ Finished を送ります。
         if (finishReason) {
           // Mark pending tool calls so downstream can distinguish
           // truncation from real parameter errors.
+          //
+          // 日本語
+          // 保留中のツール呼び出しに印を付け、後続の処理が
+          // 打ち切りと実際の引数エラーを区別できるようにします。
           if (finishReason === FinishReason.MAX_TOKENS) {
             for (const tc of this.pendingToolCalls) {
               tc.wasOutputTruncated = true;
@@ -1036,6 +1175,24 @@ export class Turn {
               // output tokens, so both arms refuse to certify a budget
               // nothing was taken from — a zero or non-finite count is a
               // coerced/missing value, not a measurement (#16417 R1-1/R4-1).
+              //
+              // 日本語
+              // 打ち切りの印と一緒に使用トークン数と上限を記録します。
+              // 拒否時に、分割して書き込む各部分の大きさの目安を
+              // モデルへ伝えるためです（#16417）。
+              // コンテキスト枠による調整、引き上げ、ユーザー指定のいずれであっても、
+              // 上限は送信側が実際に使った値です。
+              // 合計からプロンプトのトークン数を引いた値を優先します。
+              // Gemini 系列のプロバイダーは思考のトークンを thoughtsTokenCount に分けて報告し、
+              // 出力上限を消費した量には思考も含まれます。
+              // candidatesTokenCount だけでは使用量が少なく見え、
+              // モデルが次の試行で大きすぎるリクエストを組み立てます。
+              // 合計またはプロンプトの値が欠損、0 への変換、あるいは有限値でない場合は
+              // candidatesTokenCount を代わりに使います。OpenAI の変換処理は
+              // totalTokenCount に常に || 0 を適用します。
+              // MAX_TOKENS に達したときは出力トークンを消費しているため、
+              // どちらの経路でも、計測がないまま使用量を 0 と確定しません。
+              // 0 または有限値でないカウントは変換または欠損に由来する値です（#16417 R1-1、R4-1）。
               const usage = resp.usageMetadata;
               const total = usage?.totalTokenCount;
               const prompt = usage?.promptTokenCount;
@@ -1084,6 +1241,9 @@ export class Turn {
       if (signal.aborted) {
         yield { type: LlmEventType.UserCancelled };
         // Regular cancellation error, fail gracefully.
+        //
+        // 日本語
+        // 通常のキャンセルエラーなので、そのまま終了します。
         return;
       }
 
@@ -1091,6 +1251,11 @@ export class Turn {
       // Resolve against the raw caught error: toFriendlyError() below can
       // return a different Error that no longer carries the SDK's `.headers`,
       // and this is the last point where the request id is still reachable.
+      //
+      // 日本語
+      // 捕捉した元のエラーからリクエスト ID を解決します。後続の toFriendlyError() は
+      // SDK の .headers を持たない別の Error を返す場合があり、
+      // ID を取得できるのはここまでです。
       const requestId = resolveApiErrorRequestId(e);
       const error = toFriendlyError(e);
       if (error instanceof UnauthorizedError) {
@@ -1160,6 +1325,9 @@ export class Turn {
     this.pendingToolCalls.push(toolCallRequest);
 
     // Yield a request for the tool call, not the pending/confirming status
+    //
+    // 日本語
+    // 保留や確認中といった状態ではなく、ツール呼び出しの要求を送ります。
     return {
       type: LlmEventType.ToolCallRequest,
       value: toolCallRequest,

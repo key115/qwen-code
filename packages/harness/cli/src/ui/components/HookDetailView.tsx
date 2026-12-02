@@ -41,8 +41,10 @@ import { SHORTCUT_HINTS } from '../constants/shortcuts.js';
 import { openFileInEditor } from '../utils/editorUtils.js';
 
 // ─── Types ───────────────────────────────────────────────────────────────────
+// ─── 型 ───────────────────────────────────────────────────────────────────
 
 /** Field definition for hook detail panel */
+// フック詳細パネルの項目定義。
 interface HookDetailField {
   key: string;
   label: string;
@@ -60,8 +62,10 @@ export interface HookDetailViewProps {
 }
 
 // ─── Constants ──────────────────────────────────────────────────────────────
+// ─── 定数 ──────────────────────────────────────────────────────────────
 
 /** Map ConfigSource to display label for breadcrumb titles */
+// パンくずに表示する見出し用に ConfigSource を見やすい名前に変換する。
 const SOURCE_LABELS: Record<string, string> = {
   [ConfigSource.Project]: 'Project',
   [ConfigSource.Local]: 'Local',
@@ -71,6 +75,7 @@ const SOURCE_LABELS: Record<string, string> = {
 };
 
 /** Map ConfigSource to descriptive file path string */
+// ConfigSource から、設定ファイルの場所を表す表示用の文字列を求める。
 function getSourceFileDescription(source: ConfigSource): string {
   switch (source) {
     case ConfigSource.Project:
@@ -89,8 +94,10 @@ function getSourceFileDescription(source: ConfigSource): string {
 }
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
+// ─── 補助関数 ─────────────────────────────────────────────────────────────────
 
 /** Whether the hook can be deleted (only Project and User scoped hooks) */
+// 削除できるのはプロジェクトとユーザーの範囲で定義されたフックだけ。
 function isDeletable(source: ConfigSource): boolean {
   return (
     source === ConfigSource.Project ||
@@ -100,11 +107,13 @@ function isDeletable(source: ConfigSource): boolean {
 }
 
 /** Build fields dynamically from hook entry */
+// フックの定義を基に、表示する項目を組み立てる。
 function buildFields(entry: HookRegistryEntry): HookDetailField[] {
   const fields: HookDetailField[] = [];
   const isPlugin = entry.source === ConfigSource.Plugins;
 
   // Event name
+  // イベント名
   fields.push({
     key: 'eventName',
     label: 'Event',
@@ -113,6 +122,7 @@ function buildFields(entry: HookRegistryEntry): HookDetailField[] {
   });
 
   // Source file path
+  // 定義元のファイルパス
   fields.push({
     key: 'source',
     label: 'Source',
@@ -121,6 +131,7 @@ function buildFields(entry: HookRegistryEntry): HookDetailField[] {
   });
 
   // Hook type
+  // フックの種類
   fields.push({
     key: 'type',
     label: 'Type',
@@ -129,6 +140,7 @@ function buildFields(entry: HookRegistryEntry): HookDetailField[] {
   });
 
   // Command or URL based on type
+  // 種類に応じてコマンドか URL を表示する。
   if (entry.config.type === HookType.Command) {
     fields.push({
       key: 'command',
@@ -153,6 +165,7 @@ function buildFields(entry: HookRegistryEntry): HookDetailField[] {
   }
 
   // Conditional fields
+  // 条件付きフィールド
   if (entry.sequential !== undefined) {
     fields.push({
       key: 'sequential',
@@ -190,6 +203,7 @@ function buildFields(entry: HookRegistryEntry): HookDetailField[] {
   }
 
   // If condition
+  // if による実行条件
   const ifCondition = getHookIfCondition(entry.config);
   if (ifCondition) {
     fields.push({
@@ -201,6 +215,8 @@ function buildFields(entry: HookRegistryEntry): HookDetailField[] {
   }
 
   // Edit source action (not available for plugin hooks)
+  // 定義元を編集する操作。
+  // プラグインのフックには表示しない。
   if (!isPlugin) {
     fields.push({
       key: 'editSource',
@@ -211,6 +227,8 @@ function buildFields(entry: HookRegistryEntry): HookDetailField[] {
   }
 
   // Delete action (not available for plugin hooks)
+  // 削除操作。
+  // プラグインのフックには表示しない。
   if (!isPlugin) {
     fields.push({
       key: 'deleteHook',
@@ -224,6 +242,7 @@ function buildFields(entry: HookRegistryEntry): HookDetailField[] {
 }
 
 // ─── Field Row ───────────────────────────────────────────────────────────────
+// 詳細項目の行
 
 const HookDetailFieldRow = ({
   field,
@@ -285,6 +304,7 @@ const HookDetailFieldRow = ({
 };
 
 // ─── Main Component ─────────────────────────────────────────────────────────
+// ─── メインコンポーネント ─────────────────────────────────────────────────────────
 
 export function HookDetailView({
   hookEntry,
@@ -297,13 +317,16 @@ export function HookDetailView({
   const { stdin, setRawMode } = useStdin();
 
   // Field navigation state
+  // 詳細画面でどの項目を選択しているかを管理する。
   const [fieldIndex, setFieldIndex] = useState(0);
   const [isDeleteConfirmMode, setIsDeleteConfirmMode] = useState(false);
 
   // Build fields
+  // 詳細項目を組み立てる。
   const fields = useMemo(() => buildFields(hookEntry), [hookEntry]);
 
   // ─── Operations ────────────────────────────────────────────────────────────
+  // 詳細画面の操作
 
   const handleDelete = useCallback(async () => {
     if (!isDeletable(hookEntry.source)) return;
@@ -311,6 +334,7 @@ export function HookDetailView({
     const result = removeHook(settings, hookEntry);
     if (result.status === 'success') {
       // Config-backed hooks are rebuilt via disk→reload, not direct memory removal.
+      // 設定ファイル由来のフックを削除するときは、ディスク上の設定を更新して再読み込みし、一覧を構築し直す。
       await config.reloadHooks();
       onSave?.();
     }
@@ -318,6 +342,7 @@ export function HookDetailView({
   }, [hookEntry, config, settings, onClose, onSave]);
 
   // ─── Keyboard Handler ────────────────────────────────────────────────────
+  // ─── キー入力の処理 ────────────────────────────────────────────────────
 
   const actionHandlers = useMemo<Record<string, ActionHandler>>(
     () => ({
@@ -357,6 +382,7 @@ export function HookDetailView({
                   })
                   .catch(() => {
                     // Editor errors are already surfaced via coreEvents
+                    // エディターのエラーは coreEvents 経由ですでに通知されている。
                   });
               }
               return true;
@@ -394,6 +420,7 @@ export function HookDetailView({
   );
 
   // ─── Render ───────────────────────────────────────────────────────────────
+  // ─── 描画 ───────────────────────────────────────────────────────────────
 
   const sourceLabel = SOURCE_LABELS[hookEntry.source] ?? 'Built-in';
   const hookName = getHookDisplayName(hookEntry);
@@ -401,7 +428,7 @@ export function HookDetailView({
 
   return (
     <BaseTabDialog title={detailTitle} isActive={true} extraHints={extraHints}>
-      {/* Detail fields */}
+      {/* Detail fields（詳細項目） */}
       {isDeleteConfirmMode ? (
         <DeleteConfirmation
           itemLabel={`hook "${getHookDisplayName(hookEntry)}"`}
@@ -443,7 +470,7 @@ export function HookDetailView({
         </Box>
       )}
 
-      {/* Footer separator and auto-save message */}
+      {/* Footer separator and auto-save message（フッターの区切りと自動保存のメッセージ） */}
       <Box marginTop={1}>
         <Text color={Colors.Gray}>
           {'─'.repeat(Math.min(50, terminalWidth - 4))}

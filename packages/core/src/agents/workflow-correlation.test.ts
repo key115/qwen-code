@@ -56,7 +56,7 @@ async function fixture() {
 
 type StartOptions = Parameters<typeof WorkflowRunner.start>[0];
 
-/** Starts a run; `signal` defaults to a fresh, never-aborted one. */
+/** Starts a run; `signal` defaults to a fresh, never-aborted one. （ワークフローを開始します。signal を省くと、新しい未中断のシグナルを使います。） */
 const start = (
   config: Config,
   opts: Omit<StartOptions, 'config' | 'signal'> & { signal?: AbortSignal },
@@ -67,7 +67,7 @@ const start = (
     ...opts,
   });
 
-/** Starts a `return 1;` run that dispatches nothing, and waits for it. */
+/** Starts a `return 1;` run that dispatches nothing, and waits for it. （エージェントを起動しない return 1; のワークフローを開始し、完了を待ちます。） */
 async function finishedRun(config: Config, extra: Partial<StartOptions> = {}) {
   const handle = await start(config, {
     script: 'return 1;',
@@ -91,6 +91,10 @@ describe('native workflow correlation', () => {
       );
       // Both records are on disk before the first agent is dispatched: the
       // run's `launched` line, then the source it was started from.
+      //
+      // 日本語
+      // 最初のエージェントを起動する前に、二件ともディスク上にあります。
+      // 実行の launched の行が先で、続いて起動に使ったソースです。
       const lines = text.split('\n');
       expect(JSON.parse(lines[0])).toEqual({ type: 'launched', version: 1 });
       expect(JSON.parse(lines[1])).toEqual({
@@ -191,6 +195,9 @@ describe('native workflow correlation', () => {
     );
     const call = { id: 'workflow-call-1', startedAt: 1, endedAt: 2 };
     // 'completed' keeps the snapshot listed; each corrupted status drops it.
+    //
+    // 日本語
+    // 'completed' ならスナップショットが一覧に残り、壊れた状態の値はどれも一覧から除きます。
     for (const status of ['completed', ['completed'], null, 1]) {
       await fs.writeFile(
         file,

@@ -155,6 +155,13 @@ vi.mock('../../skills/skill-manager.js', () => {
   // filesystem path). The unit tests in this file do not exercise
   // activation, but the hook fires unconditionally so the mock must expose
   // the methods or the scheduler crashes on every tool call.
+  //
+  // 日本語
+  // パスを条件にスキルを有効化するフックです。
+  // ツールの入力がファイルシステム上のパスを指定するたびに、
+  // CoreToolScheduler.executeSingleToolCall から呼ばれます。
+  // このファイルの単体テストは有効化そのものを検証しませんが、フックは無条件に呼ばれます。
+  // モックに対応するメソッドがなければ、各ツール呼び出しでスケジューラーが例外になります。
   SkillManagerMock.prototype.matchAndActivateByPath = vi
     .fn()
     .mockResolvedValue([]);
@@ -184,6 +191,9 @@ async function createMockConfig(
     debugMode: false,
     cwd: process.cwd(),
     // Avoid writing any chat recording records from tests (e.g. via tool-call telemetry).
+    //
+    // 日本語
+    // ツール呼び出しのテレメトリーなどが、テスト中にチャット記録を書き込まないようにします。
     chatRecording: false,
   });
   await config.initialize();
@@ -211,6 +221,10 @@ async function createMockConfig(
 
 // Stream events as LlmChat.sendMessageStream yields them. Candidate content
 // carries no role, so modelChunk (which adds one) does not fit.
+//
+// 日本語
+// LlmChat.sendMessageStream が返す形式でイベントを流します。
+// 候補の content には role がないため、role を加える modelChunk は使えません。
 const partsChunk = (parts: Part[], finishReason?: string) => ({
   type: 'chunk',
   value: {
@@ -226,7 +240,7 @@ const callsChunk = (functionCalls: FunctionCall[], extra: object = {}) => ({
   type: 'chunk',
   value: { functionCalls, ...extra },
 });
-/** A bare FunctionCall (fnCall wraps one in a Part); `id` only when given. */
+/** A bare FunctionCall (fnCall wraps one in a Part); `id` only when given. （Part に包む fnCall に対し、こちらは FunctionCall 自体を返します。id は指定された場合だけ付きます。） */
 const call = (
   name: string,
   args: Record<string, unknown>,
@@ -237,6 +251,12 @@ const call = (
 // an empty list and rounds past the end all answer with text, since the
 // subagent only cares that no functionCalls arrive. Resolves to the
 // generator, matching sendMessageStream's signature.
+//
+// 日本語
+// LLM の応答を、ラウンドごとにツール呼び出しか 'stop' で表現して再現します。
+// 'stop'、空の一覧、または一覧の末尾より後のラウンドでは、テキストを返します。
+// サブエージェントが確認するのは functionCalls が来ないことだけです。
+// sendMessageStream のシグネチャーに合わせ、ジェネレーターで解決します。
 const createMockStream = (
   functionCallsList: Array<FunctionCall[] | 'stop'>,
 ) => {
@@ -254,6 +274,9 @@ const createMockStream = (
 /**
  * The loops a test runs on: the current loop, the shared loop, and the shared
  * loop on the event-bus kernel.
+ *
+ * 日本語
+ * テストを実行するループは、現行ループ、共有ループ、イベントバス基盤上の共有ループです。
  */
 type Loop = { name: string; shared: boolean; kernel: boolean };
 const LOOPS: Loop[] = [
@@ -271,6 +294,11 @@ const contextWith = (values: Record<string, unknown> = {}) => {
 // Tool fixtures. Each builder emits exactly the keys the hand-written
 // literals had; display fields, MCP identity and output flags are absent
 // unless passed.
+//
+// 日本語
+// ツールのフィクスチャです。各ビルダーは手書きのリテラルと同じキーだけを生成します。
+// 表示用フィールド、MCP の識別情報、出力フラグは、
+// 明示的に渡した場合だけ含めます。
 const decl = (name: string, description: string): FunctionDeclaration => ({
   name,
   description,
@@ -290,7 +318,7 @@ const invocation = (
 });
 const toolResult = (llmContent: string, returnDisplay = llmContent) =>
   vi.fn().mockResolvedValue({ llmContent, returnDisplay });
-/** A registry tool named after its schema; `build` returns `inv` if given. */
+/** A registry tool named after its schema; `build` returns `inv` if given. （スキーマと同名のレジストリ内ツールです。inv を渡した場合、build はその値を返します。） */
 const mockTool = (
   schema: FunctionDeclaration,
   inv?: object,
@@ -325,7 +353,7 @@ const byName =
   (name: string) =>
     tools.find((tool) => tool.name === name);
 
-/** Records every `type` event the emitter fires, in order. */
+/** Records every `type` event the emitter fires, in order. （エミッターが発行した type のイベントをすべて順番に記録します。） */
 function recordEvents<E extends keyof AgentEventMap>(
   emitter: AgentEventEmitter,
   type: E,
@@ -334,7 +362,7 @@ function recordEvents<E extends keyof AgentEventMap>(
   emitter.on(type, (event) => events.push(event));
   return events;
 }
-/** A fresh emitter, then one recorded-events array per requested type. */
+/** A fresh emitter, then one recorded-events array per requested type. （新しいエミッターと、指定した型ごとのイベント記録配列を返します。） */
 function eventLog<T extends Array<keyof AgentEventMap>>(...types: T) {
   const emitter = new AgentEventEmitter();
   const logs = types.map((type) => recordEvents(emitter, type));
@@ -350,6 +378,10 @@ function eventLog<T extends Array<keyof AgentEventMap>>(...types: T) {
 
 // A registry whose only tool is a built-in READ tool: `def` is the whole
 // filtered declaration list and getTool resolves the tool by name.
+//
+// 日本語
+// 組み込みの READ ツールだけを持つレジストリです。def は絞り込み後の宣言一覧全体で、
+// getTool が名前からツールを解決します。
 async function setupReadTool<I extends object>(
   def: FunctionDeclaration,
   inv: I,
@@ -443,6 +475,11 @@ describe('subagent.ts', () => {
       // Subagent definition bodies are ordinary markdown: a `${identifier}`
       // inside a code fence documents a shell or JS template literal and is
       // not a context key, so it must survive rendering untouched.
+      //
+      // 日本語
+      // サブエージェント定義の本文は通常の Markdown です。
+      // コードフェンス内の ${identifier} はシェルや JavaScript のテンプレートリテラルを説明するためのものです。
+      // コンテキストのキーには当たらないため、レンダリングでも原文を保持します。
       expect(
         templateString(
           'Run `curl ${baseUrl}/v1` with ${task_prompt}.',
@@ -463,6 +500,10 @@ describe('subagent.ts', () => {
     it('should handle mixed numeric and identifier placeholders', () => {
       // ${var} is a known key and is substituted; ${0} is not an identifier
       // and ${_private} is not in the context, so both stay literal.
+      //
+      // 日本語
+      // ${var} は既知のキーなので置き換わります。${0} は識別子ではなく、
+      // ${_private} はコンテキストにないため、どちらもそのまま残ります。
       expect(
         templateString(
           '${var} and ${0} and ${_private}',
@@ -545,6 +586,9 @@ describe('subagent.ts', () => {
         o.emitter,
       );
     // Creates the agent, lets `setup` configure it, then runs one execute().
+    //
+    // 日本語
+    // エージェントを作り、setup で設定した後、execute() を1回実行します。
     const runAgent = async (
       config: Config,
       {
@@ -562,9 +606,12 @@ describe('subagent.ts', () => {
       return scope;
     };
     // Answers each model round in turn (see createMockStream).
+    //
+    // 日本語
+    // モデルの各ラウンドに順番に応答します。createMockStream を参照してください。
     const respond = (...rounds: Array<FunctionCall[] | 'stop'>) =>
       mockSendMessageStream.mockImplementation(createMockStream(rounds));
-    /** The message parts sent to the model on call `n` (0-based). */
+    /** The message parts sent to the model on call `n` (0-based). （0始まりの n 回目の呼び出しで、モデルへ渡したメッセージの parts です。） */
     const sentParts = (n: number) =>
       mockSendMessageStream.mock.calls[n][1].message as Part[];
     /**
@@ -573,6 +620,10 @@ describe('subagent.ts', () => {
      * each round, its model request on a `Turn` and its tool batch, runs in
      * one `runAgentLoop` call, and the current tool step never runs; on the
      * current loop neither the loop nor a `Turn` runs.
+     *
+     * 日本語
+     * テスト用に experimental.unifiedAgentLoop を設定します。返した検証関数で、指定したループを通ったことを確認します。
+     * 共有ループでは、Turn によるモデル要求とツールバッチを含む各ラウンドが、1回の runAgentLoop で動きます。現行のツール処理は呼びません。現行ループでは runAgentLoop も Turn も実行しません。
      */
     const useAgentLoop = ({ shared, kernel }: Loop) => {
       vi.spyOn(Config.prototype, 'isUnifiedAgentLoopEnabled').mockReturnValue(
@@ -614,6 +665,9 @@ describe('subagent.ts', () => {
           agentExecutionBackend: 'container',
         });
       // Creates the agent with `tool` as its only registry tool and tool name.
+      //
+      // 日本語
+      // レジストリに持つツールとツール名が tool だけのエージェントを作ります。
       const createWithTool = async (
         tool: Record<string, unknown> & { name: string },
         registry = {},
@@ -780,6 +834,10 @@ describe('subagent.ts', () => {
 
       // Runs `promptConfig` against a model that stops at once; returns the
       // system instruction and history LlmChat was built with.
+      //
+      // 日本語
+      // すぐに停止するモデルで promptConfig を使って実行します。
+      // LlmChat の構築に使ったシステム指示と履歴を返します。
       const runPrompt = async (
         config: Config,
         promptConfig: PromptConfig,
@@ -797,6 +855,9 @@ describe('subagent.ts', () => {
         };
       };
       // A config with stubbed user memory and, when given, auto-memory prompt.
+      //
+      // 日本語
+      // ユーザーメモリーと、指定した場合は自動メモリーのプロンプトをスタブにした設定です。
       const memoryConfig = async (userMemory: string, autoMemory?: string) => {
         const { config } = await createMockConfig();
         vi.spyOn(config, 'getUserMemory').mockReturnValue(userMemory);
@@ -817,6 +878,9 @@ describe('subagent.ts', () => {
         expect(system).toContain('Hello Agent, your task is Testing.');
         expect(system).toContain('Important Rules:');
         // History should include the environment context.
+        //
+        // 日本語
+        // 履歴に環境のコンテキストが含まれるはずです。
         expect(getInitialChatHistory).toHaveBeenCalledWith(config, undefined, {
           includeDeferredToolsReminder: false,
           includeAvailableSkillsReminder: true,
@@ -834,6 +898,15 @@ describe('subagent.ts', () => {
         // listing it cannot act on — the listing-versus-capability
         // disagreement #12424 exists to remove. A finite allowlist omitting
         // `skill` is one of the two shapes in #12424's measured scope.
+        //
+        // 日本語
+        // 判定関数に加え、利用側の接続も検証します。
+        // スキル判定のスイートは willHaveSkillTool() を直接呼ぶため、
+        // includeAvailableSkillsReminder の呼び出し側で true を固定しても、そのスイートは通ります。
+        // その状態では、スキルを許可されていないすべてのサブエージェントに
+        // 利用できない <available_skills> の一覧が表示されます。
+        // #12424 で解消する、一覧と実際の利用可否の食い違いです。
+        // skill を含まない有限の許可リストは、#12424 の測定対象2ケースのうち1つです。
         const { config } = await createMockConfig();
 
         vi.mocked(LlmChat).mockClear();
@@ -1074,6 +1147,10 @@ describe('subagent.ts', () => {
         expect(system).toContain('You are a test agent.');
         // The volatile auto-memory section must be present as the trailing
         // block, separated by the `---` suffix separator.
+        //
+        // 日本語
+        // 内容が変わる自動メモリーのセクションは、末尾のブロックとして存在する必要があります。
+        // その前に末尾の区切り線 --- を入れます。
         expect(system).toContain('MEMORY_INDEX_MARKER');
         expect(system).toContain('---');
         expect(system.trimEnd().endsWith(autoMemoryContent)).toBe(true);
@@ -1092,9 +1169,15 @@ describe('subagent.ts', () => {
         );
 
         // systemPrompt is templated normally.
+        //
+        // 日本語
+        // systemPrompt のテンプレートは通常どおり展開します。
         expect(system).toContain('System Agent.');
         expect(system).toContain('Important Rules:');
         // Env bootstrap is skipped; history is exactly initialMessages.
+        //
+        // 日本語
+        // 環境の初期化を省き、履歴は initialMessages と完全に一致します。
         expect(history).toEqual(initialMessages);
       });
 
@@ -1120,6 +1203,9 @@ describe('subagent.ts', () => {
           initialMessages: [userText('hi'), modelText('ok')],
         });
         // No ${name} substitution and no non-interactive rules appended.
+        //
+        // 日本語
+        // ${name} は置き換えず、非対話用のルールも追加しません。
         expect(system).toBe(rendered);
       });
 
@@ -1132,6 +1218,10 @@ describe('subagent.ts', () => {
         );
         // Only 'name' is in the context. The unknown keys stay in the rendered
         // prompt, so execute() completes instead of rejecting with ERROR.
+        //
+        // 日本語
+        // コンテキストにあるのは 'name' だけです。不明なキーは描画済みのプロンプトに残り、
+        // execute() は ERROR で拒否されず完了します。
         expect(system).toContain(
           'Hello Agent, missing ${missing} and ${baseUrl}.',
         );
@@ -1162,6 +1252,10 @@ describe('subagent.ts', () => {
         type Waiter = Parameters<AgentHeadless['setExternalMessageWaiter']>[0];
         // Idle-wait wiring: no queued inputs, `waiter` delivers wake-ups and
         // `predicate` decides whether to wait at all.
+        //
+        // 日本語
+        // 待機中の入力受付です。キューに入力がなく、waiter が待機の解除を通知します。
+        // そもそも待機するかは predicate で決めます。
         const idleWaiter =
           (waiter: Waiter, predicate: () => boolean) =>
           (scope: AgentHeadless) => {
@@ -1176,6 +1270,10 @@ describe('subagent.ts', () => {
         const DUP_CALL_1 = 'Duplicate provider tool call id "call_1"';
         // A list_files call reusing provider id 'call_1', normalized as the chat
         // would with `usedIds` already taken.
+        //
+        // 日本語
+        // プロバイダー ID 'call_1' を再利用する list_files 呼び出しです。
+        // usedIds ですでに使われた ID として、チャットと同じように正規化します。
         const collidingCall = (
           args: Record<string, unknown>,
           usedIds = new Set(['call_1']),
@@ -1192,6 +1290,9 @@ describe('subagent.ts', () => {
             ]),
           );
         // The first part sent on model call `n` is the duplicate-id error for `id`.
+        //
+        // 日本語
+        // モデルの n 回目の呼び出しで渡す最初の part は、id の重複エラーです。
         const expectDuplicateResponse = (n: number, id: string) => {
           const response = sentParts(n)[0].functionResponse;
           expect(response?.id).toBe(id);
@@ -1204,6 +1305,10 @@ describe('subagent.ts', () => {
           responseFor(parts, id)?.response?.['error'];
         // Runs a 'fork' agent over one round of `calls` then a stop, with getTool
         // backed by `getTool`; returns the parts sent back on the second call.
+        //
+        // 日本語
+        // 'fork' エージェントで calls のラウンドを1回実行し、その後停止します。
+        // getTool でツールを解決し、2回目の呼び出しでモデルへ返した parts を取得します。
         const runFork = async (
           getTool: (name: string) => unknown,
           calls: FunctionCall[],
@@ -1223,6 +1328,9 @@ describe('subagent.ts', () => {
           return sentParts(1);
         };
         // A fork whose only tool is read_file, called once on README.md.
+        //
+        // 日本語
+        // read_file だけを使う分岐です。README.md に対して1回呼び出します。
         const runReadFileFork = async (executionAllowedTools: string[]) => {
           const toolDef = decl(ToolNames.READ_FILE, 'Reads a file');
           const tool = mockTool(toolDef);
@@ -1233,7 +1341,7 @@ describe('subagent.ts', () => {
           );
           return { tool, response: parts[0]?.functionResponse };
         };
-        /** `count` single-call rounds with ids `${prefix}_1`, `${prefix}_2`, ... */
+        /** `count` single-call rounds with ids `${prefix}_1`, `${prefix}_2`, ... （1回の呼び出しを含むラウンドを count 回用意し、ID は ${prefix}_1、${prefix}_2 のように付けます。） */
         const rounds = (
           count: number,
           name: string,
@@ -1247,7 +1355,7 @@ describe('subagent.ts', () => {
         it('should terminate with GOAL if no outputs are expected and model stops', async () => {
           const { config } = await createMockConfig();
           respond('stop');
-          const scope = await runAgent(config); // No ToolConfig, No OutputConfig
+          const scope = await runAgent(config); // No ToolConfig, No OutputConfig（ToolConfig も OutputConfig も指定しません。）
 
           expect(scope.getTerminateMode()).toBe(AgentTerminateMode.GOAL);
           expect(mockSendMessageStream).toHaveBeenCalledTimes(1);
@@ -1381,10 +1489,16 @@ describe('subagent.ts', () => {
         it('should execute external tools and provide the response to the model', async () => {
           const { config, inv, toolConfig } = await setupListFiles();
           // Turn 1: the model calls the external tool. Turn 2: it stops.
+          //
+          // 日本語
+          // ターン1でモデルが外部ツールを呼び出し、ターン2で停止します。
           respond([call('list_files', { path: '.' }, 'call_1')], 'stop');
           const scope = await runAgent(config, { tools: toolConfig });
 
           // The tool output goes back to the model as a functionResponse part.
+          //
+          // 日本語
+          // ツールの出力は functionResponse の part としてモデルへ返ります。
           const parts = sentParts(1);
           expect(Array.isArray(parts)).toBe(true);
           expect(parts[0].functionResponse?.response?.['output']).toBe(
@@ -1400,6 +1514,9 @@ describe('subagent.ts', () => {
           try {
             mockSendMessageStream.mockImplementation(async () => {
               // The model answers after the agent's time limit has passed.
+              //
+              // 日本語
+              // モデルはエージェントの制限時間を過ぎてから応答します。
               await new Promise((resolve) => setTimeout(resolve, 2 * 60_000));
               return streamOf(callsChunk([call('list_files', {}, 'call_1')]));
             });
@@ -1467,6 +1584,9 @@ describe('subagent.ts', () => {
             {
               emitter,
               // Widening the caller's array after create must not take effect.
+              //
+              // 日本語
+              // 作成後に呼び出し側の配列へ項目を追加しても、許可範囲は変わらないはずです。
               setup: () => executionAllowedTools.push(ToolNames.EDIT),
             },
           );
@@ -1832,6 +1952,10 @@ describe('subagent.ts', () => {
           );
           // Rounds share one usedIds set so the collisions get _2 and _3
           // suffixes, mirroring how normalization accumulates across rounds.
+          //
+          // 日本語
+          // ラウンドで usedIds を共有するため、衝突した ID には _2 と _3 の接尾辞が付きます。
+          // ラウンドをまたいで正規化の履歴を蓄積する実際の挙動に合わせます。
           const usedIds = new Set(['call_1']);
           const round2Call = collidingCall({ path: 'src' }, usedIds);
           const round3Call = collidingCall({ path: '.' }, usedIds);
@@ -1847,6 +1971,12 @@ describe('subagent.ts', () => {
           // round 3 replays the ORIGINAL call under the reused id and must be
           // suppressed — first-occurrence recording keeps the id naming the
           // round-1 call even after the collision executed.
+          //
+          // 日本語
+          // 元のラウンド1と、異なる引数で ID が衝突したラウンド2は実行します。
+          // ラウンド3は再利用した ID で最初の呼び出しを再送するので、実行を抑止する必要があります。
+          // 最初の出現を記録するため、衝突した呼び出しを実行した後も、
+          // ID はラウンド1の呼び出しを指します。
           expect(inv.execute).toHaveBeenCalledTimes(2);
           expect(mockSendMessageStream).toHaveBeenCalledTimes(4);
           expectDuplicateResponse(3, 'call_1__qwen_dup_3');
@@ -1960,10 +2090,16 @@ describe('subagent.ts', () => {
       it('should terminate with MAX_TURNS if the limit is reached', async () => {
         const { config } = await createMockConfig();
         // Model keeps calling tools repeatedly
+        //
+        // 日本語
+        // モデルは繰り返しツールを呼び出します。
         respond(
           [call('list_files', { path: '/test' })],
           [call('list_files', { path: '/test2' })],
           // This turn should not happen
+          //
+          // 日本語
+          // このターンは実行されないはずです。
           [call('list_files', { path: '/test3' })],
         );
         const scope = await runAgent(config, {
@@ -1991,6 +2127,9 @@ describe('subagent.ts', () => {
 
       it('should terminate with TIMEOUT if the time limit is reached during an LLM call', async () => {
         // Use fake timers to reliably test timeouts
+        //
+        // 日本語
+        // タイムアウトを安定して検証するため偽タイマーを使います。
         vi.useFakeTimers();
 
         try {
@@ -1998,6 +2137,9 @@ describe('subagent.ts', () => {
           const runConfig: RunConfig = { max_time_minutes: 5, max_turns: 100 };
 
           // We need to control the resolution of the sendMessageStream promise to advance the timer during execution.
+          //
+          // 日本語
+          // 実行中にタイマーを進められるよう、sendMessageStream の Promise がいつ解決するかを制御します。
           let resolveStream: (
             value: AsyncGenerator<unknown, void, unknown>,
           ) => void;
@@ -2009,6 +2151,9 @@ describe('subagent.ts', () => {
           });
 
           // The LLM call will hang until we resolve the promise.
+          //
+          // 日本語
+          // LLM の呼び出しは、テストが Promise を解決するまで待機します。
           mockSendMessageStream.mockReturnValue(streamPromise);
 
           const scope = await AgentHeadless.create(
@@ -2022,9 +2167,15 @@ describe('subagent.ts', () => {
           const runPromise = scope.execute(new ContextState());
 
           // Advance time beyond the limit (6 minutes) while the agent is awaiting the LLM response.
+          //
+          // 日本語
+          // エージェントが LLM の応答を待つ間に、制限時間の6分を超えるまで時計を進めます。
           await vi.advanceTimersByTimeAsync(6 * 60 * 1000);
 
           // Now resolve the stream. The model returns 'stop'.
+          //
+          // 日本語
+          // ストリームを解決します。モデルは 'stop' を返します。
           // eslint-disable-next-line @typescript-eslint/no-explicit-any
           resolveStream!(createMockStream(['stop'])() as any);
 
@@ -2055,6 +2206,9 @@ describe('subagent.ts', () => {
       it('does not carry a stale failure cause into a re-executed run (#13597)', async () => {
         const { config } = await createMockConfig();
         // Run 1 rejects, so the instance retains a cause.
+        //
+        // 日本語
+        // 1回目の実行が拒否され、インスタンスに原因が残ります。
         mockSendMessageStream.mockRejectedValue(new Error('API Failure'));
         const scope = await createAgent(config);
         await expectExecuteError(scope, 'API Failure');
@@ -2068,6 +2222,16 @@ describe('subagent.ts', () => {
         // reads '(terminate mode: ERROR). API Failure' for a failure that had a
         // different one and debugs the wrong thing. This is the mirror of the
         // stale loopType attribution #9450 fixed for the field reset below it.
+        //
+        // 日本語
+        // 同じインスタンスを使う2回目の実行は、停止フックからの継続や常駐エージェントのターンに相当します。
+        // 例外を投げず戻り値で ERROR を返します。ループの結果にはモードが入り、
+        // executeTurn はメッセージを書き込まず、モードだけをコピーします。
+        // agent-core.ts はツール応答の parts が空の場合に、
+        // この方法で実行を終えます。2回目の実行は1回目の原因を報告してはいけません。
+        // 別の原因なのに親が '(terminate mode: ERROR). API Failure' を読むと、
+        // 調査する対象を誤ります。同様に、古い loopType の紐づけは
+        // #9450 でこのフィールドの下にあるリセット処理によって修正されています。
         vi.spyOn(scope.getCore(), 'runReasoningLoop').mockResolvedValue({
           text: '',
           terminateMode: AgentTerminateMode.ERROR,
@@ -2089,6 +2253,15 @@ describe('subagent.ts', () => {
         // that can tell the parent why the run stopped — without it the reason
         // line regresses to the bare '(terminate mode: ERROR).' that #13597 set
         // out to remove.
+        //
+        // 日本語
+        // プロバイダーや認証の初期化に失敗し、createChat が undefined を返す場合は、
+        // まれな早期終了になります。workflow-orchestrator では、
+        // createChat が早期終了するまれな場合と呼んでいます。戻り値で ERROR を設定するため、
+        // 例外の再送出はなく、この代入だけが
+        // エージェントの停止理由を親へ伝えられます。代入がなければ、
+        // 理由の行は #13597 で解消した、詳細のない
+        // '(terminate mode: ERROR).' の表示に戻ります。
         vi.spyOn(scope.getCore(), 'createChat').mockResolvedValue(
           undefined as unknown as LlmChat,
         );
@@ -2104,6 +2277,12 @@ describe('subagent.ts', () => {
         // into chat history and re-sent on every later turn, so a provider SDK
         // that packs a whole response body into `message` must not be able to
         // grow the parent's context without limit.
+        //
+        // 日本語
+        // 理由の行は親のツール結果に入り、チャット履歴へ保存され、
+        // 後続のすべてのターンで再送されます。
+        // プロバイダー SDK が応答の本文全体を message に入れても、
+        // 親のコンテキストが無制限に増えないようにします。
         const { config } = await createMockConfig();
         mockSendMessageStream.mockRejectedValue(
           new Error(`\u001b[31m${'x'.repeat(5000)}`),
@@ -2115,6 +2294,12 @@ describe('subagent.ts', () => {
         // ellipsis. The exact 500-char outer bound is pinned by the long-cause
         // case below — that is the shape which actually reaches it now that the
         // message is bounded short of the total to leave the cause room.
+        //
+        // 日本語
+        // 上限に収めた後も、省略記号だけでなく実際のメッセージが残ります。
+        // 全体の正確な500文字の上限は、下にある長い原因のケースで検証します。
+        // メッセージには全体より短い上限を設けて原因を入れる余地を確保しているため、
+        // 現在は長い原因のケースで全体の上限に達します。
         expect(retained.length).toBeLessThanOrEqual(500);
         expect(retained).toContain('x'.repeat(50));
         expect(retained.endsWith('…')).toBe(true);
@@ -2126,6 +2311,12 @@ describe('subagent.ts', () => {
         // `stripAnsiAndControl` then deleted: a 2 000-char colourised failure
         // reached the parent as a 40-char stub, which is the unactionable-reason
         // shape #13597 is about.
+        //
+        // 日本語
+        // 生のメッセージに上限を適用すると、後で stripAnsiAndControl が消す
+        // エスケープシーケンスも長さに数えられます。
+        // 色付きの2000文字のエラーが、親には40文字だけで届きました。
+        // #13597 が解消する、判断材料のない停止理由です。
         const { config } = await createMockConfig();
         mockSendMessageStream.mockRejectedValue(
           new Error('\u001b[31mx\u001b[0m'.repeat(200)),
@@ -2141,6 +2332,13 @@ describe('subagent.ts', () => {
         // composed `<message> (cause: …)` at 1 000 RAW characters before the
         // collapse: escape bytes then evicted the folded cause from a message
         // well inside the outer 500-char bound, leaving most of it unused.
+        //
+        // 日本語
+        // 整形後も長いメッセージにだけ上限を適用すると、短い場合は生のエラーを使うことになります。
+        // getErrorMessage は結合済みの <message> (cause: …) を、
+        // 空白などの整形前に、生の先頭1000文字に切り詰めます。
+        // 整形後なら全体の500文字に収まる場合でも、先に数えたエスケープシーケンスにより
+        // 原因が失われ、表示枠の大半が使われませんでした。
         const { config } = await createMockConfig();
         mockSendMessageStream.mockRejectedValue(
           Object.assign(new Error('\u001b[31mx\u001b[0m'.repeat(200)), {
@@ -2163,6 +2361,14 @@ describe('subagent.ts', () => {
         // the 997-character slice landed mid-sequence, and the reason the
         // parent needs to read was evicted long before the outer 500-char
         // bound ever applied: a 9-character message retained a 34-char stub.
+        //
+        // 日本語
+        // message の上限は整形済みのコピーに適用しましたが、結合する cause は
+        // 整形せずに getErrorMessage へ渡していました。
+        // その結果、制御文字が生の1000文字の上限を消費していました。
+        // 997文字での切断がシーケンスの途中に入ることがあり、
+        // 親が確認すべき原因が、全体の500文字の上限を適用するより前に消えます。
+        // このケースでは9文字のメッセージに対し、34文字分しか残りませんでした。
         const { config } = await createMockConfig();
         mockSendMessageStream.mockRejectedValue(
           Object.assign(new Error('short msg'), {
@@ -2187,6 +2393,13 @@ describe('subagent.ts', () => {
         // message for its 1 000-RAW-character head cap to spend on the escape
         // bytes the cleaning removes — evicting the cause and leaving the parent
         // the truthy stub '...', the unactionable-reason shape #13597 is about.
+        //
+        // 日本語
+        // 制御文字だけのメッセージは、整形後に空文字列になります。
+        // 生の Error にフォールバックすると、getErrorMessage には2000文字のメッセージが渡ります。
+        // 先頭の生の1000文字を、後で取り除く文字が消費します。
+        // そのため原因が表示されず、親には
+        // 真と評価される '...' だけが残りました。#13597 が解消する停止理由の形式です。
         const { config } = await createMockConfig();
         mockSendMessageStream.mockRejectedValue(
           Object.assign(new Error('\u0007'.repeat(2000)), {
@@ -2206,6 +2419,13 @@ describe('subagent.ts', () => {
         // an unpaired surrogate serializes as a lone `\udXXX` and renders as
         // U+FFFD — mojibake in the field #13597 added to make failures
         // readable.
+        //
+        // 日本語
+        // 上限は文字列の長さで区切るので、補助平面の文字が境界をまたぐ場合があります。
+        // このテキストはチャット履歴と JSONL のトランスクリプトに永続化します。
+        // サロゲートペアが分断されると \udXXX が単独でシリアライズされ、
+        // U+FFFD として表示されます。
+        // #13597 で失敗を読みやすくするために追加した欄が文字化けすることを防ぎます。
         const { config } = await createMockConfig();
         mockSendMessageStream.mockRejectedValue(
           new Error('a'.repeat(399) + '\u{1f600}' + 'b'.repeat(200)),
@@ -2219,6 +2439,10 @@ describe('subagent.ts', () => {
       it('does not split a surrogate pair at the outer bound either (#13597)', async () => {
         // Same invariant at the second cut, reached when a long cause pushes
         // the composed string past MAX_MODEL_VISIBLE_ERROR_LENGTH.
+        //
+        // 日本語
+        // 長い原因によって結合文字列が MAX_MODEL_VISIBLE_ERROR_LENGTH を超え、
+        // 2回目の切り詰めが発生する場合にも、同じ条件を確認します。
         const { config } = await createMockConfig();
         mockSendMessageStream.mockRejectedValue(
           Object.assign(new Error('a'.repeat(399)), {
@@ -2237,6 +2461,11 @@ describe('subagent.ts', () => {
         // auditing the transcript reads different text than is stored) and a
         // zero-width insertion makes the stored phrase unmatchable for any
         // consumer that greps it. The text is replayed on every later turn.
+        //
+        // 日本語
+        // エスケープと制御文字の除去だけでは、Unicode の書式制御文字は残ります。
+        // 表示、検索、保存のいずれでも、原因の内容を正しく確認できる形式にします。
+        // このテキストは後続の各ターンで再送されます。
         const { config } = await createMockConfig();
         mockSendMessageStream.mockRejectedValue(
           new Error('quota exceeded \u202etni \u200bfor API key'),
@@ -2250,6 +2479,11 @@ describe('subagent.ts', () => {
         // Raw `error.message` drops it, and the cause is the half that tells the
         // parent what to change — without it the reason line names only the
         // mode, which is what #13597 set out to fix.
+        //
+        // 日本語
+        // 生の error.message だけでは原因が失われます。原因があると、
+        // 親は変更すべき箇所を判断できます。原因がなければ、停止理由の行に
+        // モードだけが残ります。#13597 が修正する挙動です。
         const { config } = await createMockConfig();
         mockSendMessageStream.mockRejectedValue(
           Object.assign(new Error('upstream request failed'), {
@@ -2271,6 +2505,14 @@ describe('subagent.ts', () => {
         // parent read 500 chars of opaque body and never learned it was an
         // ECONNRESET. Reserving headroom for the cause is what keeps the two
         // halves of the same fix from working against each other.
+        //
+        // 日本語
+        // 以前は getErrorMessage で組み立てた
+        // <message> (cause: <detail>) の先頭から上限を適用していました。
+        // プロバイダーの本文が長いと、追加した原因が切り落とされます。
+        // 親は意味の分からない本文の500文字を受け取るだけで、
+        // 原因が ECONNRESET だったことを確認できませんでした。
+        // 原因を入れる余地を残し、原因の追加と長さの制限が互いの効果を打ち消さないようにします。
         const { config } = await createMockConfig();
         mockSendMessageStream.mockRejectedValue(
           Object.assign(new Error('M'.repeat(600)), {
@@ -2291,6 +2533,11 @@ describe('subagent.ts', () => {
         // Headroom for the cause must not become an unbounded total: a cause
         // long enough to exceed the budget still lands on the outer 500-char
         // bound, which is the guarantee the model-visible copy exists to give.
+        //
+        // 日本語
+        // 原因を入れる余地を設けても、全体のサイズは制限します。
+        // 原因だけで枠を超える場合も全体の500文字の上限で切り詰めます。
+        // これが、モデル向けのコピーが保証する上限です。
         const { config } = await createMockConfig();
         mockSendMessageStream.mockRejectedValue(
           Object.assign(new Error('M'.repeat(600)), {
@@ -2300,7 +2547,7 @@ describe('subagent.ts', () => {
         const scope = await createAgent(config);
         await expectExecuteError(scope, 'M'.repeat(50));
         const retained = scope.getLastError()!;
-        expect(retained).toHaveLength(501); // the 500-char bound plus the '…'
+        expect(retained).toHaveLength(501); // the 500-char bound plus the '…'（500文字の上限と '…' を合わせた長さです。）
         expect(retained.endsWith('…')).toBe(true);
       });
 
@@ -2311,6 +2558,14 @@ describe('subagent.ts', () => {
         // actionable. Collapsing whitespace to a single space keeps the result
         // single-line without merging tokens (same shape as `sanitizeForStderr`
         // in packages/cli/src/utils/errors.ts).
+        //
+        // 日本語
+        // stripAnsiAndControl は改行、復帰、タブをそのまま削除します。
+        // 'quota exceeded' と '{"code":429}' が連結すると、元にない語が親へ届きます。
+        // この欄は #13597 で、失敗の理由を調査できるように追加しました。
+        // 空白を1つにまとめれば、語を連結せず
+        // 1行に収められます。
+        // packages/cli/src/utils/errors.ts の sanitizeForStderr と同じ形式です。
         const { config } = await createMockConfig();
         mockSendMessageStream.mockRejectedValue(
           new Error('quota exceeded\n{"code":429}'),
@@ -2335,6 +2590,12 @@ describe('subagent.ts', () => {
           // getErrorMessage call to Error instances would leave every Error-only
           // case above green while these collapse to an empty cause, and the
           // parent would again read the bare '(terminate mode: ERROR).'.
+          //
+          // 日本語
+          // プロバイダー SDK が Error 以外の値で拒否することもあります。
+          // getErrorMessage の対象を Error のインスタンスに絞ると、
+          // 上の Error のケースが通っても、ここでは原因が空になり、
+          // 親には詳細のない '(terminate mode: ERROR).' が表示されます。
           const { config } = await createMockConfig();
           mockSendMessageStream.mockRejectedValue(rejection);
           const scope = await createAgent(config);
@@ -2354,6 +2615,10 @@ describe('subagent.ts', () => {
 
       // Mirrors a retry layer's abortable backoff: announces the wait, sleeps,
       // and rejects (ending the wait) when the round's signal aborts.
+      //
+      // 日本語
+      // 中断できる再試行待機を再現します。待機を通知して時間を進め、
+      // ラウンドのシグナルが中断されたら Promise を拒否して待機を終了します。
       let onBackoff: (() => void) | undefined;
       const backoffStarted = () =>
         new Promise<void>((resolve) => (onBackoff = resolve));
@@ -2403,9 +2668,9 @@ describe('subagent.ts', () => {
         vi.useFakeTimers();
         try {
           mockSendMessageStream.mockImplementation(async (_m, params) => {
-            await backoff(1_000, signalOf(params)); // e.g. send-time compaction
+            await backoff(1_000, signalOf(params)); // e.g. send-time compaction（たとえば送信時の圧縮です。）
             return (async function* () {
-              await backoff(2_000, signalOf(params)); // the request's retry
+              await backoff(2_000, signalOf(params)); // the request's retry（リクエストの再試行です。）
               yield doneChunk;
             })();
           });
@@ -2486,6 +2751,10 @@ describe('subagent.ts', () => {
       describe('under the workflow stall watchdog', () => {
         // The single-attempt shape of a workflow dispatch: a fresh agent on
         // the attempt's emitter, failing on any non-GOAL terminate mode.
+        //
+        // 日本語
+        // ワークフローのディスパッチを1回試す形です。試行専用のエミッターに新しいエージェントを作り、
+        // 終了モードが GOAL 以外なら失敗にします。
         const dispatch = (runConfig: RunConfig, stallMs: number) => {
           let attempts = 0;
           const result = runStallResilient(
@@ -2548,6 +2817,12 @@ describe('subagent.ts', () => {
               // runAgentLoop/Turn, the forced-off arm never touches them, so a
               // future default flip cannot silently turn this into shared-vs-
               // shared.
+              //
+              // 日本語
+              // 各経路を実際に通ったことを確認します。共有経路はラウンドごとに
+              // runAgentLoop と Turn を使い、強制的に無効にした経路はどちらも使いません。
+              // 将来既定値が変わっても、両方が共有ループになって
+              // 比較が成立しなくなるのを防ぎます。
               const rounds = shared
                 ? mockSendMessageStream.mock.calls.length
                 : 0;
@@ -2674,6 +2949,10 @@ describe('subagent.ts', () => {
 
           // Each variant waits 2h after spending 30s of a 1-minute budget, so
           // the limit passes 30s into the wait.
+          //
+          // 日本語
+          // 各ケースは1分の上限のうち30秒を費やした後、2時間の待機に入ります。
+          // 待機開始から30秒で時間制限に達します。
           const variants = {
             'the stream rejects': (params: unknown) =>
               (async function* () {
@@ -2752,6 +3031,9 @@ describe('subagent.ts', () => {
               mockSendMessageStream.mockImplementation(async (_m, params) =>
                 (async function* () {
                   // Spent the whole budget inside the round before the retry.
+                  //
+                  // 日本語
+                  // 再試行に入る前に、ラウンドの中ですべての時間を消費しました。
                   await new Promise((r) => setTimeout(r, 61_000));
                   await backoff(7_200_000, signalOf(params));
                   yield doneChunk;
@@ -2766,6 +3048,9 @@ describe('subagent.ts', () => {
               });
               await vi.advanceTimersByTimeAsync(61_000);
               // The guard fires on the next tick, not after the 2h backoff.
+              //
+              // 日本語
+              // 判定は2時間の待機の終了を待たず、次のティックで発火します。
               await vi.advanceTimersByTimeAsync(1);
               await run;
               expect(scope.getTerminateMode()).toBe(AgentTerminateMode.TIMEOUT);
@@ -2797,6 +3082,10 @@ describe('subagent.ts', () => {
               expect(scope.getTerminateMode()).toBe(AgentTerminateMode.TIMEOUT);
               // The third wait is cut as the minute passes: no wait renewed the
               // limit, and no fourth request or wait followed.
+              //
+              // 日本語
+              // 1分で3回目の待機が打ち切られます。各待機は時間制限を延長せず、
+              // 4回目の要求も待機も発生しません。
               expect(waits.filter((w) => w.phase === 'start')).toHaveLength(3);
             } finally {
               vi.useRealTimers();
@@ -2825,6 +3114,10 @@ describe('subagent.ts', () => {
               expect(vi.getTimerCount()).toBe(0);
               // Past the limit with no active wait: only the loop's own
               // cooperative checks apply, so the round is not aborted.
+              //
+              // 日本語
+              // 時間制限を過ぎても、実行中の待機はありません。
+              // ループ内の通常の確認だけが適用され、ラウンドは中断されません。
               await vi.advanceTimersByTimeAsync(120_000);
               release();
               await run;
@@ -2887,6 +3180,9 @@ describe('subagent.ts', () => {
               await vi.advanceTimersByTimeAsync(1_000);
               await run;
               // Checked after the round, as before.
+              //
+              // 日本語
+              // 従来どおり、ラウンドの後で調べます。
               expect(scope.getTerminateMode()).toBe(AgentTerminateMode.TIMEOUT);
             } finally {
               vi.useRealTimers();
@@ -2963,6 +3259,10 @@ describe('subagent.ts', () => {
         const { config } = await createMockConfig();
         // First call: only thought text (no regular text → nudge)
         // Second call: regular text response
+        //
+        // 日本語
+        // 最初の呼び出しでは思考テキストだけが返るので、通常のテキストを返すよう促します。
+        // 2回目の呼び出しでは通常のテキスト応答が返ります。
         mockSendMessageStream
           .mockImplementationOnce(async () =>
             streamOf(partsChunk([{ text: 'Just thinking...', thought: true }])),
@@ -2975,12 +3275,18 @@ describe('subagent.ts', () => {
         expect(scope.getTerminateMode()).toBe(AgentTerminateMode.GOAL);
         expect(scope.getFinalText()).toBe('Actual output.');
         // Should have been called twice: first with thought-only, then nudged
+        //
+        // 日本語
+        // 思考だけの応答と、回答を促した後の応答の2回が呼ばれたはずです。
         expect(mockSendMessageStream).toHaveBeenCalledTimes(2);
       });
     });
 
     describe('execute - Tool Restriction Enforcement (Issue #1121)', () => {
       // A registry whose only tool is a real WriteFileTool (fresh per lookup).
+      //
+      // 日本語
+      // 実際の WriteFileTool だけを持つレジストリです。検索するたびに新しいインスタンスを作ります。
       const setupWriteFile = async () => {
         const { config } = await createMockConfig({
           getFunctionDeclarationsFiltered: vi
@@ -2993,6 +3299,9 @@ describe('subagent.ts', () => {
         return { config, toolConfig: { tools: [WriteFileTool.Name] } };
       };
       // Runs the write_file agent; returns its TOOL_RESULT (asserted present).
+      //
+      // 日本語
+      // write_file を使うエージェントを実行し、存在を確認した TOOL_RESULT を返します。
       const runWrite = async (config: Config, toolConfig: ToolConfig) => {
         const [emitter, results] = eventLog(AgentEventType.TOOL_RESULT);
         await runAgent(config, { tools: toolConfig, emitter });
@@ -3007,9 +3316,15 @@ describe('subagent.ts', () => {
 
       it('should NOT execute tools that are not in the allowed tools list', async () => {
         // Two tools: read_file is allowed, edit_file is not.
+        //
+        // 日本語
+        // ツールは2つです。read_file は許可し、edit_file は許可しません。
         const readFileToolDef = decl('read_file', 'Reads a file');
         const editFileToolDef = decl('edit_file', 'Edits a file');
         // Track which tools were executed
+        //
+        // 日本語
+        // 実行したツールを記録します。
         const executedTools: string[] = [];
         const tracked = (
           name: string,
@@ -3041,10 +3356,16 @@ describe('subagent.ts', () => {
         );
         const { config } = await createMockConfig({
           // Only read_file is in the filtered list (what the subagent should see)
+          //
+          // 日本語
+          // 絞り込んだ一覧には read_file だけがあり、サブエージェントが見る内容もこの一覧です。
           getFunctionDeclarationsFiltered: vi
             .fn()
             .mockReturnValue([readFileToolDef]),
           // But the full registry has both tools (simulating the bug)
+          //
+          // 日本語
+          // レジストリ全体には両方のツールを残し、問題が起きていた状態を再現します。
           getFunctionDeclarations: vi
             .fn()
             .mockReturnValue([readFileToolDef, editFileToolDef]),
@@ -3052,6 +3373,10 @@ describe('subagent.ts', () => {
         });
         // The model calls BOTH read_file (allowed) AND edit_file (NOT
         // allowed), simulating a hallucinated unauthorized tool call.
+        //
+        // 日本語
+        // モデルは許可された read_file と許可されていない edit_file の両方を要求します。
+        // 宣言されていないツールをモデルが誤って呼び出す場合を再現します。
         respond(
           [
             call('read_file', { path: 'test.txt' }, 'call_read'),
@@ -3064,27 +3389,45 @@ describe('subagent.ts', () => {
           'stop',
         );
         // Subscribe to events BEFORE the scope exists.
+        //
+        // 日本語
+        // 範囲が作成される前にイベントを購読します。
         const [emitter, toolCallEvents, toolResultEvents] = eventLog(
           AgentEventType.TOOL_CALL,
           AgentEventType.TOOL_RESULT,
         );
         // Only read_file is allowed in the subagent's tool config.
+        //
+        // 日本語
+        // サブエージェントのツール設定で許可するのは read_file だけです。
         await runAgent(config, { tools: { tools: ['read_file'] }, emitter });
 
         // 1. Only allowed tool should be executed
+        //
+        // 日本語
+        // 1. 許可したツールだけが実行されるはずです。
         expect(executedTools).toContain('read_file');
         expect(executedTools).not.toContain('edit_file');
         expect(editFileInvocation.execute).not.toHaveBeenCalled();
 
         // 2. TOOL_CALL events should be emitted for BOTH tools (for visibility)
+        //
+        // 日本語
+        // 2. 呼び出しを確認できるよう、両ツールで TOOL_CALL が発行されるはずです。
         expect(toolCallEvents).toHaveLength(2);
         expect(toolCallEvents.map((e) => e.name)).toContain('read_file');
         expect(toolCallEvents.map((e) => e.name)).toContain('edit_file');
 
         // 3. TOOL_RESULT events should be emitted for both
+        //
+        // 日本語
+        // 3. 両方に対して TOOL_RESULT が発行されるはずです。
         expect(toolResultEvents).toHaveLength(2);
 
         // 4. Verify blocked tool result has success=false and error message
+        //
+        // 日本語
+        // 4. ブロックしたツールの結果に success=false とエラーメッセージがあることを確認します。
         const editResult = toolResultEvents.find((e) => e.name === 'edit_file');
         expect(editResult).toBeDefined();
         expect(editResult!.success).toBe(false);
@@ -3092,6 +3435,9 @@ describe('subagent.ts', () => {
         expect(editResult!.callId).toBe('call_edit');
 
         // 5. Verify allowed tool result has success=true
+        //
+        // 日本語
+        // 5. 許可したツールの結果が success=true であることを確認します。
         const readResult = toolResultEvents.find((e) => e.name === 'read_file');
         expect(readResult).toBeDefined();
         expect(readResult!.success).toBe(true);
@@ -3133,16 +3479,28 @@ describe('subagent.ts', () => {
           // complete write_file. The scheduler should see wasOutputTruncated=false
           // for the retried response and allow the tool to proceed. The second
           // round's plain text ends the agent loop.
+          //
+          // 日本語
+          // 最初の応答は MAX_TOKENS で打ち切られます。再試行で状態をリセットし、
+          // 2回目は完全な write_file の引数を返します。スケジューラーは再試行後の応答で
+          // wasOutputTruncated=false を確認し、ツール呼び出しを先へ進められるはずです。
+          // 2ラウンド目のプレーンテキストで、エージェントのループを終了します。
           mockSendMessageStream
             .mockImplementationOnce(async () =>
               streamOf<object>(
                 // Truncated response with incomplete write_file args
+                //
+                // 日本語
+                // 打ち切られた応答には不完全な write_file の引数があります。
                 writeCall('call_write_truncated', {
                   file_path: '/tmp/retry-test.txt',
                 }),
                 partsChunk([], 'MAX_TOKENS'),
                 { type: 'retry' },
                 // After retry, complete response with all required args
+                //
+                // 日本語
+                // 再試行後の完全な応答には、必須の引数がすべて揃っています。
                 writeCall('call_write_complete', {
                   file_path: '/tmp/retry-test.txt',
                   content: 'hello',
@@ -3159,6 +3517,12 @@ describe('subagent.ts', () => {
           // the call should NOT be rejected with a truncation error — even if
           // execution fails for unrelated reasons (e.g. mock filesystem).
           // The retry also dropped the truncated attempt's call.
+          //
+          // 日本語
+          // 再試行後は wasOutputTruncated が消去されている必要があります。
+          // モックのファイルシステムでの失敗など別の理由で実行に失敗しても、
+          // 応答の打ち切りを理由に呼び出しを拒否しないことを確認します。
+          // 再試行により、打ち切られた試行の呼び出しも除外されています。
           expect(writeResult.callId).toBe('call_write_complete');
           expect(writeResult.error).not.toContain(
             'truncated due to max_tokens limit',
@@ -3257,11 +3621,14 @@ describe('subagent.ts', () => {
         'executionDurationMs',
         'executionId',
       ]);
-      /** The agent's id, which each run draws anew, inside prompt ids. */
+      /** The agent's id, which each run draws anew, inside prompt ids. （実行ごとに新しく決まるエージェント ID は、プロンプト ID の中に含まれます。） */
       const AGENT_ID = /test-agent-[0-9a-f]+/g;
       /**
        * An event with a placeholder for each field that differs between any
        * two runs, so the field must still be there.
+       *
+       * 日本語
+       * 実行間で値が変わる各フィールドを、プレースホルダーに置き換えたイベントです。フィールド自体は残っている必要があります。
        */
       const stable = (event: object) =>
         JSON.parse(
@@ -3279,6 +3646,9 @@ describe('subagent.ts', () => {
       /**
        * Runs `scenario` on each loop: what the model received, the agent's
        * events and how the run ended.
+       *
+       * 日本語
+       * 各ループで scenario を実行し、モデルが受け取った内容、エージェントのイベント、実行の終了結果を返します。
        */
       const onEachLoop = async (
         scenario: (run: AbortController) => void,
@@ -3467,6 +3837,9 @@ describe('subagent.ts', () => {
             (async function* () {
               yield partsChunk([{ text: 'Started.' }]);
               // The parent cancels the run mid-stream.
+              //
+              // 日本語
+              // 親がストリームの途中で実行をキャンセルします。
               run.abort();
               yield partsChunk([{ text: 'Never seen.' }]);
             })(),
@@ -3484,6 +3857,9 @@ describe('subagent.ts', () => {
             streamOf(callsChunk([listFiles('call_1')])),
           );
           // The parent cancels the run as the batch is scheduled.
+          //
+          // 日本語
+          // バッチを予約するときに親が実行をキャンセルします。
           vi.spyOn(CoreToolScheduler.prototype, 'schedule').mockImplementation(
             function (this: CoreToolScheduler, ...args) {
               run.abort();

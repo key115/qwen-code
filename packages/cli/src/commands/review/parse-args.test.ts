@@ -40,6 +40,8 @@ import { arePermissionBitsEnforced } from '../../test-utils/permission-bits.js';
 // The handler reads the raw string from fd 0 (`--stdin`) and writes the
 // verdict to `--out`; both are intercepted so the wiring tests below can run
 // the real yargs command without a real terminal or filesystem.
+// ハンドラーは --stdin なら fd 0 から生の文字列を読み、--out に判定を書く。
+// どちらもテストで受け止めるため、実際の端末やファイルなしで下のテストから本物の yargs コマンドを呼べる。
 const fsState = vi.hoisted(() => ({
   stdin: '',
   written: new Map<string, string>(),
@@ -103,6 +105,8 @@ vi.mock('../../utils/stdioHelpers.js', () => ({
 // The handler resolves `review.effort` / `review.comment` from the operator's
 // real settings.json — pin it empty, or a developer running with either set
 // reddens the wiring tests below.
+// ハンドラーが利用者の settings.json から取得する review.effort と review.comment は空に固定する。
+// そうしないと、どちらかを設定している開発者の環境で下のテストが失敗する。
 const reviewSettingsMock = vi.hoisted(() =>
   vi.fn((): Record<string, unknown> => ({})),
 );
@@ -116,6 +120,9 @@ vi.mock('../../config/settings.js', async (importOriginal) => {
     // the flag reads the workspace-polluted view below instead, and the
     // wiring assertions redden: a repository's `.qwen/settings.json` must
     // not control them.
+    // 本番は skipWorkspaceSettings: true を渡して、これらの方針の設定を利用者が管理するスコープからだけ取得する。
+    // 渡し忘れると下のモックはワークスペースの値が混じった設定を返し、テストが失敗する。
+    // リポジトリの .qwen/settings.json がこれらを左右しないことを確かめる。
     loadSettings: vi.fn((...callArgs: unknown[]) => {
       const opts = callArgs[1] as
         | { skipWorkspaceSettings?: boolean }
@@ -135,6 +142,8 @@ describe('tokenizeArgs re-export', () => {
   // The tokenizer's own suite is collocated at utils/shell-args.test.ts;
   // this gate pins the re-export so the shared home cannot move without a
   // test noticing.
+  // トークナイザー自身は utils/shell-args.test.ts で検査する。
+  // ここでは再エクスポートを確認し、共有の配置が変われば検知できるようにする。
   it('is the shared utils/shell-args implementation', async () => {
     const shared = await import('../../utils/shell-args.js');
     expect(tokenizeArgs).toBe(shared.tokenizeArgs);
@@ -145,6 +154,8 @@ describe('tokenizeArgs re-export', () => {
  * Table-driven cases. Each row that reproduces a previously-shipped parsing
  * bug names it, so a regression is recognizable at a glance.
  */
+// 表形式のテスト。
+// 過去にリリースされた解析不具合を確認する行はその内容を名前に含め、再発がひと目で分かるようにする。
 interface Case {
   name: string;
   raw: string;
@@ -471,6 +482,8 @@ const CASES: Case[] = [
   {
     // Review R2-1 on #15998: a promoted bare number never grants a public
     // write — comment.effective stays false and the withholding is warned.
+    // #15998 の R2-1。
+    // 繰り上げた番号だけでは公開書き込みを許可せず、comment.effective が偽のまま、見送ったことを警告する。
     name: '--comment beside prose and a promoted number withholds posting authority',
     raw: '--comment 重新评审 6711',
     expect: {
@@ -480,6 +493,7 @@ const CASES: Case[] = [
       effort: 'high',
       extraTokens: ['重新评审'],
       // The promotion-withholding warning plus the disclosed prose extra.
+      // 番号の繰り上げで投稿を見送った警告に、余分だった文章の開示が加わる。
       warningCount: 2,
     },
   },
@@ -498,6 +512,8 @@ const CASES: Case[] = [
     // Review R2-4 on #15998: the sentence's own trailing punctuation does
     // not demote the number — the mark is normalised for classification
     // only, and the original spelling stays in extraTokens.
+    // #15998 の R2-4。
+    // 文末の句読点が番号の分類を変えないよう、記号を正規化するのは分類時だけとし、extraTokens には元の綴りを残す。
     name: 'a PR number carrying trailing sentence punctuation is still PR-shaped',
     raw: '有更新了，重新评审 6711。',
     expect: {
@@ -549,6 +565,9 @@ const CASES: Case[] = [
     // Verification F1 on #15998: a prose LOCAL-write request keeps fix
     // effective on its file target — the routing clause's mechanical guard
     // reads this verdict and must never resolve a PR into it.
+    // #15998 の検証 F1。
+    // 文章でローカル書き込みを求めた場合、ファイル対象で fix は有効のまま。
+    // 振り分け規則の判定がこの結果を使うので、ここにPRを割り当ててはならない。
     name: 'prose local-write request keeps --fix effective (routing guard input)',
     raw: 'review my local changes --fix',
     expect: {
@@ -609,6 +628,8 @@ const CASES: Case[] = [
     // Review P2 on #15998: option-only invocations are supported local
     // reviews. The skill's routing clause must never resolve a PR into
     // them — these pin the parser contract the clause has to leave alone.
+    // #15998 の指摘 P2。
+    // オプションだけの入力は正当なローカルレビューであり、スキルの振り分け規則がそこへPRを割り当てないよう、パーサーの契約を確かめる。
     name: 'option-only --fix stays a local review with fix effective',
     raw: '--fix',
     expect: {
@@ -651,6 +672,9 @@ describe('parseReviewArgs', () => {
     // and lost its specific diagnostic. The invalid-url refusal is now
     // hoisted ahead of the target-assigned branch, so the warning is
     // position-independent.
+    // #15998 で挙がり、テストで実際の退行と分かった指摘。
+    // PRらしい引数を優先する並べ替えで、不正URLが選択済み対象の後ろへ移り、一般の余分な引数という警告にまとめられて専用の診断が消えていた。
+    // 現在は対象が決定済みかを調べる前に invalid-url を拒否し、位置にかかわらず同じ警告を出す。
     const got = parseReviewArgs(
       'https://github.com/QwenLM/qwen-code/pull/42oops 6711',
     );
@@ -665,6 +689,9 @@ describe('parseReviewArgs', () => {
     // the number wins first and the malformed URL lands in trailingExtras
     // with only the generic line — this assertion reds under a full revert,
     // which the forward order alone does not (verification round-5 note).
+    // この順序を逆にしたケースが、検査を手前に移したことを確かめる。
+    // 優先規則のない元の実装は番号を先に選び、不正URLは trailingExtras に入り一般の警告しか出ない。
+    // すべて元に戻したとき、この検査なら失敗するが順方向だけでは検出できない（第5ラウンドの検証）。
     const reversed = parseReviewArgs(
       '6711 https://github.com/QwenLM/qwen-code/pull/42oops',
     );
@@ -684,6 +711,10 @@ describe('parseReviewArgs', () => {
     // public write. Both word orders — mid-sentence count AND sentence-final
     // count — withhold comment.effective; deleting `!promotedNumberFinal`
     // reds the effective assertions.
+    // #15998 の R2-1（Critical）。
+    // 位置から推定した対象には公開書き込みを許可しない。
+    // 数が文の途中でも末尾でも comment.effective は偽。
+    // !promotedNumberFinal を外すと有効状態の検査が失敗する。
     const midSentence = parseReviewArgs('review the last 3 commits --comment');
     expect(midSentence.target).toEqual({ type: 'pr-number', number: 3 });
     expect(midSentence.comment.effective).toBe(false);
@@ -702,6 +733,7 @@ describe('parseReviewArgs', () => {
       ),
     ).toBe(true);
     // The setting-driven arm withholds the same way — no flag typed at all.
+    // フラグを一切入力せず設定から投稿を求めた場合も、同じく投稿を見送る。
     const bySetting = parseReviewArgs('review the last 3', { comment: true });
     expect(bySetting.comment.effective).toBe(false);
     const settingWarning = bySetting.warnings.find((w) =>
@@ -713,6 +745,9 @@ describe('parseReviewArgs', () => {
     // Review R2-2: the warning is decided AFTER the URL preference, from the
     // token that actually became the target — a demoted number never draws
     // it, and a courtesy particle after an unposted re-review costs nothing.
+    // R2-2。
+    // 警告は URL 優先規則を適用した後、実際に対象となったトークンで判断する。
+    // 選択から外れた番号には警告を出さず、投稿しない再レビューで末尾に丁寧な言葉を添えても手間は増えない。
     const urlSupersedes = parseReviewArgs(
       '重新评审 6711 备注 https://github.com/o/r/pull/9000 --comment',
     );
@@ -732,6 +767,7 @@ describe('parseReviewArgs', () => {
       ),
     ).toBe(false);
     // The canonical prose-rescue shape without posting intent stays silent.
+    // 文章から番号を救済する典型例でも、投稿の意図がなければ警告は出ない。
     const canonical = parseReviewArgs('有更新了，重新评审 6711');
     expect(canonical.promotedNumberTarget).toBe(true);
     expect(
@@ -740,6 +776,7 @@ describe('parseReviewArgs', () => {
       ),
     ).toBe(false);
     // A same-number URL confirms the target; no warning either.
+    // 同じ番号の URL で対象が確認できた場合も警告を出さない。
     const urlConfirmed = parseReviewArgs(
       '重新评审 6711 https://github.com/QwenLM/qwen-code/pull/6711',
     );
@@ -815,10 +852,14 @@ describe('parseReviewArgs', () => {
       number: 123,
       // The FULL path rides the target — the identity gates compare it
       // against nested-group remotes (the collapse is non-injective).
+      // 対象にはグループの全パスを載せる。
+      // 末尾に縮めると別のリポジトリが同じ値になり得るので、識別の検査は入れ子のリモートと全要素を照合する。
       groupPath: 'sub/maxcompute/odps_src',
     });
     // The canonicalized URL keeps the full path too — a collapsed spelling
     // would name a different repo to anything that re-reads it.
+    // 正規化後の URL にもパス全体を残す。
+    // 縮めると、その URL を読み直した処理が別のリポジトリを参照してしまう。
     expect((got.target as { url: string }).url).toBe(
       'https://code.alibaba-inc.com/sub/maxcompute/odps_src/codereview/123',
     );
@@ -827,6 +868,9 @@ describe('parseReviewArgs', () => {
   it('a two-segment Aone codereview URL carries its exact path too', () => {
     // The URL pins an exact repo: the gates must not match it against a
     // nested remote sharing the tail (reverse direction of the hazard).
+    // URL は正確に一つのリポジトリを指定する。
+    // 末尾だけ同じ、より深いグループのリモートにも一致させない。
+    // 逆向きの誤一致を調べる場合である。
     const got = parseReviewArgs(
       'https://code.alibaba-inc.com/maxcompute/odps_src/codereview/5',
     );
@@ -840,6 +884,8 @@ describe('parseReviewArgs', () => {
     // Unlike …/pull/<n> (any GHE host legitimately serves it), /codereview/
     // is Aone-only — on any other host it must hit the fail-closed
     // invalid-url refusal, not become a live PR target.
+    // 任意の GHE ホストで使える /pull/<n> と異なり /codereview/ は Aone 専用。
+    // 他のホスト上では invalid-url として拒否し、有効なPR対象にしない。
     const got = parseReviewArgs(
       'https://github.com/QwenLM/qwen-code/codereview/123',
     );
@@ -849,16 +895,20 @@ describe('parseReviewArgs', () => {
 
   it('--deadline warnings say what happened to the value', () => {
     // Consumed: the value is named, so a caller sees what was dropped.
+    // 値を消費した場合はそれを明示し、何を破棄したか呼び出し側に分かるようにする。
     const consumed = parseReviewArgs('--deadline 90');
     expect(consumed.target).toEqual({ type: 'local' });
     expect(consumed.warnings[0]).toContain(
       'not of /review; ignored together with its value "90"',
     );
     // Missing: no value to name.
+    // 値が欠けている場合は、名指しすべき値もない。
     const bare = parseReviewArgs('6711 --deadline');
     expect(bare.target).toEqual({ type: 'pr-number', number: 6711 });
     expect(bare.warnings[0]).toContain('(it had no value)');
     // Not a deadline, rescued: the sibling flags' wording.
+    // 期限の形式ではなく、対象として救済された場合。
+    // 他のフラグと同じ言い回し。
     const rescued = parseReviewArgs(
       '--deadline https://github.com/QwenLM/qwen-code/pull/6711',
     );
@@ -867,6 +917,7 @@ describe('parseReviewArgs', () => {
       'is not a deadline — treating it as the review target',
     );
     // Not a deadline, discarded beside a real target.
+    // 期限の形式でなく、本来の対象が別にあって破棄された場合。
     const discarded = parseReviewArgs('6711 --deadline 90m');
     expect(discarded.target).toEqual({ type: 'pr-number', number: 6711 });
     expect(discarded.warnings[0]).toContain(
@@ -874,6 +925,7 @@ describe('parseReviewArgs', () => {
     );
     expect(discarded.extraTokens).toEqual([]);
     // The `=` form with a non-PR value: reported, not pooled.
+    // PRの形式でない値を等号で指定した場合は、その値を報告し、候補一覧に加えない。
     const eq = parseReviewArgs('--deadline=90m');
     expect(eq.target).toEqual({ type: 'local' });
     expect(eq.warnings[0]).toContain('its value "90m" is not a deadline.');
@@ -883,6 +935,10 @@ describe('parseReviewArgs', () => {
     // target); the `=` form is stricter than the siblings' here, reading an
     // empty value as missing too, since an unknown flag has no resolution
     // to report an invalid value against.
+    // 引用した空文字列は値の欠落として消費し、対象候補にしない。
+    // 空白形式で兄弟フラグと同じ規則を使わないと、空文字列が唯一の候補として残り、空のファイルパスになる。
+    // 等号形式でもここは他のフラグより厳しく、空値を欠落扱いにする。
+    // 未知フラグには、無効値に対応する適用結果を報告する仕組みがないためである。
     for (const raw of ['--deadline ""', '--deadline=']) {
       const empty = parseReviewArgs(raw);
       expect(empty.target).toEqual({ type: 'local' });
@@ -899,6 +955,8 @@ describe('parseReviewArgs', () => {
     // The Aone CR grammar is …/codereview/<global-id>; a /pull/<n> URL on
     // an Aone host is a fabrication and must fail closed, not become a live
     // target routed at the Aone host.
+    // Aone CR の URL は /codereview/<global-id> 形式。
+    // Aone ホストの /pull/<n> を有効な対象と誤認して同ホストへ振り分けず、拒否する。
     const got = parseReviewArgs(
       'https://code.alibaba-inc.com/maxcompute/odps_src/pull/123',
     );
@@ -910,6 +968,8 @@ describe('parseReviewArgs', () => {
     // `code.alibaba-inc.com.` is DNS-identical to the plain host and the
     // URL grammar admits the dot — isAoneHost normalizes it, so the /pull/
     // refusal and the CR-form refusal treat both spellings alike.
+    // 末尾にドットが付いた code.alibaba-inc.com. は DNS 上で通常のホスト名と同じで、URL の文法もドットを許す。
+    // isAoneHost が正規化するので /pull/ と CR 形式の拒否判定で両方を同じに扱う。
     const got = parseReviewArgs(
       'https://code.alibaba-inc.com./maxcompute/odps_src/pull/5',
     );
@@ -922,6 +982,8 @@ describe('parseReviewArgs', () => {
     // as a live target would let detection route the explicit GHE host to
     // GitHub and aim fetch/submit at GHE PR #123 — a target the supplied
     // URL never named as a valid GHE resource.
+    // ghe.alibaba-inc.com に /codereview/ 形式はない。
+    // 有効な対象にすると、明示した GHE ホストを GitHub に振り分けて、URL では有効な GHE 資源として指定していない GHE の123番へ取得・投稿してしまう。
     const got = parseReviewArgs(
       'https://ghe.alibaba-inc.com/group/repo/codereview/123',
     );
@@ -933,6 +995,9 @@ describe('parseReviewArgs', () => {
     // The mirror arm: GHE instances legitimately serve /pull/ pages, so
     // the family host must parse as a pr-url (and its explicit host then
     // routes to the GitHub reader — pinned in registry.test.ts).
+    // 逆の場合。
+    // GHE は正当に /pull/ を提供するため、同系ドメインの GHE ホストでは pr-url と解析する。
+    // 明示ホストが GitHub の読み手に渡ることは registry.test.ts で確認する。
     const got = parseReviewArgs(
       'https://ghe.alibaba-inc.com/group/repo/pull/123',
     );
@@ -972,11 +1037,13 @@ describe('deadlineOption — one grammar, help that names only the flags each co
     expect(plain).not.toMatch(/resume/i);
     // Everything else — the default, `none`, the refusal rule, the
     // environment's precedence, the huge tier's reduction — is shared.
+    // 既定値、none、拒否条件、環境値の優先、huge 段階での短縮など、それ以外の条件は共通である。
     for (const text of [resumable, plain]) {
       expect(text).toContain("Omit for the topology's default");
       expect(text).toContain('`none` records no wall');
       expect(text).toContain('is refused up front');
       // The idle tolerance, quoted from the gate (pinned in deadline.test).
+      // アイドル状態の許容時間は判定処理の値を引用し、deadline.test でも確認する。
       expect(text).toContain(
         'Pauses count against the wall and also price the next round; the Review Deadline section of the code-review docs gives the ceilings (about 3h20m / 5h20m / 7h20m on the 8h / 12h / 16h defaults).',
       );
@@ -1022,6 +1089,8 @@ describe('parseReviewArgs — --severity-floor (the convergence posture knob)', 
     // The typo is discarded when another token is the target — without the
     // disposal rule, `criticl` would classify as a file path and shadow the
     // real PR target that follows it.
+    // 他のトークンが対象なら無効値は誤記として捨てる。
+    // そうしないと criticl がファイルパスとみなされ、その後に指定した本来のPR対象を隠す。
     const got = parseReviewArgs('--severity-floor criticl 6711');
     expect(got.target).toEqual({ type: 'pr-number', number: 6711 });
     expect(got.severityFloor).toBe('auto');
@@ -1039,6 +1108,9 @@ describe('parseReviewArgs — --severity-floor (the convergence posture knob)', 
     // `continue` left the whole suite green — an operator who typed the flag
     // believing round 6 went Critical-only would get Suggestions posted with
     // nothing saying the flag never took effect.
+    // 一部を意図的に改変した検証で見つかった不足。
+    // 無効な等号形式を一覧に追加する処理を単なる continue にしても全テストが通っていた。
+    // 第6ラウンドから Critical のみになると思って指定したユーザーに、指定が効いていないと知らせず Suggestion も投稿することになる。
     const got = parseReviewArgs('6711 --severity-floor=critcl');
     expect(got.target).toEqual({ type: 'pr-number', number: 6711 });
     expect(got.severityFloor).toBe('auto');
@@ -1065,6 +1137,9 @@ describe('parseReviewArgs — --severity-floor (the convergence posture knob)', 
     // `--effort 6711` reviews PR 6711 past a flag mistake; adding a second
     // malformed flag must not silently retarget the review at the local
     // diff. PR-shaped values survive disposal; enum-typo-shaped ones do not.
+    // --effort 6711 はフラグを誤っても6711番のPRを確認する。
+    // 他にもう一つ誤ったフラグがあっても、黙ってローカル差分に切り替えない。
+    // PRらしい値は候補に残し、列挙値の誤記らしいものは除く。
     const got = parseReviewArgs('--severity-floor blocker --effort 6711');
     expect(got.target).toEqual({ type: 'pr-number', number: 6711 });
     expect(
@@ -1078,6 +1153,8 @@ describe('parseReviewArgs — --severity-floor (the convergence posture knob)', 
     // With a real positional target present, `--effort 6712` is a typo, not
     // a second target — keeping it would make the kept-as-target warning
     // lie about which PR is reviewed.
+    // 本来の位置引数で対象がある場合、--effort 6712 の値は誤記であって第2の対象ではない。
+    // 候補に残すと「対象として保持した」という警告が実際のレビュー先と食い違う。
     const got = parseReviewArgs('6711 --effort 6712');
     expect(got.target).toEqual({ type: 'pr-number', number: 6711 });
     expect(got.extraTokens).toEqual([]);
@@ -1090,6 +1167,8 @@ describe('parseReviewArgs — --severity-floor (the convergence posture knob)', 
     // `--severity-floor 6711 --effort 6712`: silently reviewing 6711 would
     // review the wrong PR half the time. Both are discarded with a warning
     // that names them, and the review falls back to the local diff.
+    // --severity-floor 6711 --effort 6712 で黙って6711番を選べば、半分の場合で対象を取り違える。
+    // 両方を名指しして警告・破棄し、レビューはローカル差分に戻る。
     const got = parseReviewArgs('--severity-floor 6711 --effort 6712');
     expect(got.target).toEqual({ type: 'local' });
     expect(got.extraTokens).toEqual([]);
@@ -1108,6 +1187,9 @@ describe('parseReviewArgs — --severity-floor (the convergence posture knob)', 
     // `--severity-floor=6711 --effort 6712` silently targeted 6712 while
     // the all-spaced spelling was loudly refused. All four spellings must
     // land the same place.
+    // 第7ラウンドの検査。
+    // 等号形式は候補一覧に入らず、片方だけを等号にすると6712番が黙って選ばれる一方、両方空白にすると明示的に拒否されていた。
+    // 二つのフラグの区切り方4通りで同じ結果にする。
     for (const raw of [
       '--severity-floor 6711 --effort 6712',
       '--severity-floor=6711 --effort 6712',
@@ -1127,6 +1209,10 @@ describe('parseReviewArgs — --severity-floor (the convergence posture knob)', 
     // these on the collapsed owner/repo + number key (both collapse to
     // `maxcompute/odps_src`… here: shared tail `sub/app`) and silently
     // reviewed the first. The full group path keeps them distinct.
+    // グローバル MR ID が別のリポジトリ間で重なることがある。
+    // 以前は末尾2要素に縮めた所有者・リポジトリと番号だけで重複を取り、一つ目を黙ってレビューしていた。
+    // 例の maxcompute/odps_src と同様、ここでは sub/app が共通の末尾である。
+    // グループパス全体なら区別できる。
     const got = parseReviewArgs(
       '--severity-floor https://code.alibaba-inc.com/groupA/sub/app/codereview/7 ' +
         '--effort https://code.alibaba-inc.com/groupB/sub/app/codereview/7',
@@ -1140,6 +1226,9 @@ describe('parseReviewArgs — --severity-floor (the convergence posture knob)', 
     // spellings of one PR arrive, the URL must be the target regardless of
     // token order — a bare-number target flips detection onto the cwd
     // fallback and silently reviews the cwd clone's same-number PR.
+    // CR URL だけがホスト・プラットフォームを持つ。
+    // 同じPRを2通りで指定したら、順序にかかわらずURLを採る。
+    // 番号だけが勝つと現ディレクトリのクローンに判定が戻り、そこの同番号PRを黙って確認してしまう。
     const url = 'https://code.alibaba-inc.com/maxcompute/odps_src/codereview/7';
     for (const args of [`7 ${url}`, `${url} 7`]) {
       const got = parseReviewArgs(args);
@@ -1156,6 +1245,7 @@ describe('parseReviewArgs — --severity-floor (the convergence posture knob)', 
   it('flag-rescued spellings prefer the CR URL over the bare number too', () => {
     // The rescue pool's one-PR subsumption must pick the repo-qualified
     // spelling whichever order the invalid flag values arrived in.
+    // 救済候補を一つのPRに統合するとき、フラグの無効値がどちらの順序で現れても、リポジトリを含む表記を選ぶ。
     const url = 'https://code.alibaba-inc.com/maxcompute/odps_src/codereview/7';
     for (const args of [
       `--severity-floor 7 --effort ${url}`,
@@ -1177,6 +1267,9 @@ describe('parseReviewArgs — --severity-floor (the convergence posture knob)', 
     // host/platform identity) was discarded as an effort typo and the run
     // retargeted onto the cwd clone's same-number PR. A DIFFERENT number
     // typed positionally still outranks (control at the end).
+    // 第12ラウンドの実例。
+    // 同番号だけの指定よりURLを優先する条件は !hasValidCandidate の内側だったため、位置引数の番号が有効な候補として扱われると、プラットフォームを持つ唯一の URL が effort の誤記として捨てられ、対象が現クローンの同番号PRになった。
+    // 位置引数が別の番号なら、末尾の対照例どおりそちらを優先する。
     const url = 'https://code.alibaba-inc.com/maxcompute/odps_src/codereview/7';
     for (const args of [
       `--effort ${url} 7`,
@@ -1191,6 +1284,8 @@ describe('parseReviewArgs — --severity-floor (the convergence posture knob)', 
       });
     }
     // Control: a DIFFERENT positional number outranks the rescued URL.
+    // 対照例。
+    // 位置引数が別の番号なら救済候補の URL より優先する。
     expect(parseReviewArgs(`--effort ${url} 8`).target).toMatchObject({
       type: 'pr-number',
       number: 8,
@@ -1206,6 +1301,7 @@ describe('parseReviewArgs — --severity-floor (the convergence posture knob)', 
     );
     expect(parseReviewArgs('123').host).toBeUndefined();
     // The value is consumed — it never leaks into the target tokens.
+    // 値はフラグとともに消費し、対象のトークンには入り込まない。
     const got = parseReviewArgs('123 --host gitlab.alibaba-inc.com');
     expect(got.target).toMatchObject({ type: 'pr-number', number: 123 });
     expect(got.extraTokens).toEqual([]);
@@ -1216,6 +1312,10 @@ describe('parseReviewArgs — --severity-floor (the convergence posture knob)', 
     // `--severity-floor 6711` rescued PR 6711 — the guard's invariant
     // ("which codebase is reviewed cannot depend on which syntax happened
     // to be typed") was wired into refusal only. Every spelling converges.
+    // 第8ラウンドの検査。
+    // 以前は --severity-floor=6711 がローカルツリーを対象にするのに、空白形式だと6711番のPRが救済された。
+    // 使用する構文で対象のコードが変わらないという条件は拒否側にしか効いていなかった。
+    // どの表記でも同じ対象になることを確かめる。
     for (const raw of [
       '--severity-floor=6711',
       '--severity-floor 6711',
@@ -1231,6 +1331,8 @@ describe('parseReviewArgs — --severity-floor (the convergence posture knob)', 
     // Two spellings of the SAME PR are one candidate, not an ambiguity —
     // and not an extra argument either: the restated spelling must not
     // surface as `extraTokens` / "Ignoring extra argument(s)" (round-9).
+    // 同じPRの二つの表記は一つの候補で、曖昧にも余分な引数にもならない。
+    // 言い直した方を extraTokens や余分な引数の警告へ出さない（第9ラウンド）。
     const dup = parseReviewArgs('--severity-floor 6711 --effort=6711');
     expect(dup.target).toEqual({ type: 'pr-number', number: 6711 });
     expect(dup.warnings.some((w) => w.includes('Ambiguous'))).toBe(false);
@@ -1239,6 +1341,9 @@ describe('parseReviewArgs — --severity-floor (the convergence posture knob)', 
     // Identity is the resolved TARGET, not the raw string: a bare number and
     // a same-number URL name one PR (round-9 finding — a raw-token Set read
     // them as two and fell back to the local tree).
+    // 識別対象は解決済みのPRで、入力の文字列ではない。
+    // 番号と、その番号のURLは一つのPRを指す。
+    // 第9ラウンドでは生のトークンを入れた Set が二つと数え、ローカルツリーに戻っていた。
     const mixed = parseReviewArgs(
       '--severity-floor 6711 --effort https://github.com/QwenLM/qwen-code/pull/6711',
     );
@@ -1250,6 +1355,7 @@ describe('parseReviewArgs — --severity-floor (the convergence posture knob)', 
   it('an invalid configured floor stays silent on a non-PR target', () => {
     // Round-8 mutant: deleting the `&& isPr` gate warned every file/local
     // review about a floor that is inert there by design.
+    // 第8ラウンドで && isPr を取り除くと、設計上は投稿下限を使わないファイル・ローカルレビューにまで毎回その警告が出た。
     const got = parseReviewArgs('src/foo.ts', { severityFloor: 'blocker' });
     expect(got.severityFloor).toBe('auto');
     expect(got.warnings).toEqual([]);
@@ -1259,6 +1365,8 @@ describe('parseReviewArgs — --severity-floor (the convergence posture knob)', 
     // Mutation-shown gap: dropping 'auto' from SEVERITY_FLOORS shipped
     // green while the documented one-shot override was rejected and, alone,
     // promoted to a bogus `auto` file target.
+    // 意図的な改変で判明した不足。
+    // SEVERITY_FLOORS から auto を削ってもテストは通り、文書にある今回だけの上書きが拒否され、それだけを指定すると auto という架空のファイルを対象にしていた。
     expect(
       parseReviewArgs('6711 --severity-floor auto', {
         severityFloor: 'critical',
@@ -1271,6 +1379,8 @@ describe('parseReviewArgs — --severity-floor (the convergence posture knob)', 
   it('a quoted-empty value is consumed as missing on both flags', () => {
     // Mutation-shown gap: with the consumption branch deleted, '' survived
     // as the sole candidate and became an empty-string file target.
+    // 値を消費する分岐を除いてもテストで検出できていなかった。
+    // 空文字列が唯一の候補となり、空のファイルパスに分類される。
     for (const raw of ['--severity-floor ""', '--effort ""']) {
       const got = parseReviewArgs(raw);
       expect(got.target).toEqual({ type: 'local' });
@@ -1290,6 +1400,9 @@ describe('parseReviewArgs — --severity-floor (the convergence posture knob)', 
     // sole, so both are discarded and the review falls back to the local
     // diff — promoting the first to a file target would send the caller off
     // to stat `blocker`.
+    // 「唯一の対象候補」は文字どおり一つの場合だけ。
+    // 無効なトークンが二つあればどちらも捨ててローカル差分に戻る。
+    // 一つ目をファイルにすると呼び出し側が blocker というパスを stat してしまう。
     const got = parseReviewArgs(
       '--severity-floor blocker --severity-floor warning',
     );
@@ -1405,6 +1518,8 @@ describe('parseReviewArgs — --topology (the minimal-prompt A/B arm)', () => {
     // `fetch-pr --resume` consume an interrupted pipeline run's lease and
     // worktree for a pass that never continues it — destroying resumable
     // state instead of either continuing or leaving it alone.
+    // minimal 方式で無効にする三つ目のフラグ。
+    // 有効なままなら fetch-pr --resume が、中断した処理を継続しない1回読みのためにそのリースと作業ツリーを消費し、再開可能な状態を壊すことになる。
     const got = parseReviewArgs('6711 --topology minimal --resume');
     expect(got.resume.requested).toBe(true);
     expect(got.resume.effective).toBe(false);
@@ -1452,6 +1567,7 @@ describe('parseReviewArgs — --topology (the minimal-prompt A/B arm)', () => {
   it('a PR-shaped value is rescued as the target, not discarded', () => {
     // `--topology 6711` (forgot the value) must review PR 6711, not silently
     // fall back to the local diff — the same rescue --effort/--severity-floor get.
+    // --topology 6711 で方式の値を入れ忘れても、--effort や --severity-floor と同じく番号を救済し、黙ってローカル差分に戻らず6711番のPRを確認する。
     const got = parseReviewArgs('--topology 6711');
     expect(got.target).toEqual({ type: 'pr-number', number: 6711 });
     expect(got.topology).toBe('auto');
@@ -1460,6 +1576,7 @@ describe('parseReviewArgs — --topology (the minimal-prompt A/B arm)', () => {
   it('minimal does not force effort the way --comment does', () => {
     // minimal is terminal-only, so the comment-forces-high rule never fires;
     // a local target's effort stays at its default.
+    // minimal は端末内で完結するため、投稿によって作業量を high にする規則は働かず、ローカル対象の作業量は既定値のまま。
     const got = parseReviewArgs('src/foo.ts --topology minimal');
     expect(got.effort).toBe('medium');
     expect(got.effortSource).toBe('default');
@@ -1469,6 +1586,8 @@ describe('parseReviewArgs — --topology (the minimal-prompt A/B arm)', () => {
     // Sibling probes pin this for --effort/--severity-floor (the round-8
     // regression); the topology copy must not diverge. Deleting the
     // equals-form rescue branch reviews the local tree instead of PR 6711.
+    // --effort と --severity-floor には第8ラウンドの退行に対する検査があり、方式も同じ挙動にそろえる。
+    // 等号形式から値を救済する分岐を除くと、6711番のPRの代わりにローカルツリーを確認してしまう。
     expect(parseReviewArgs('--topology=6711').target).toEqual({
       type: 'pr-number',
       number: 6711,
@@ -1478,6 +1597,7 @@ describe('parseReviewArgs — --topology (the minimal-prompt A/B arm)', () => {
   it('a quoted-empty value is consumed as missing, never an empty-string target', () => {
     // Deleting the consumption branch leaves '' as the sole candidate, and
     // it classifies as an empty-string file target.
+    // 消費する分岐を除くと空文字列だけが候補に残り、空のファイルパスとして分類される。
     const bare = parseReviewArgs('--topology ""');
     expect(bare.target).toEqual({ type: 'local' });
     expect(
@@ -1496,6 +1616,7 @@ describe('parseReviewArgs — --topology (the minimal-prompt A/B arm)', () => {
   it('flag-final or flag-followed is a missing value, never a consumed flag', () => {
     // Deleting the branch eats the following token into the kept pool, so
     // `--comment` never registers.
+    // この分岐を除くと続くトークンが候補一覧に吸収され、--comment の指定が記録されない。
     const flagFinal = parseReviewArgs('6711 --topology');
     expect(flagFinal.target).toEqual({ type: 'pr-number', number: 6711 });
     expect(flagFinal.topology).toBe('auto');
@@ -1520,6 +1641,10 @@ describe('parseReviewArgs — --topology (the minimal-prompt A/B arm)', () => {
     // test stays green. And the warning must name the setting, not a flag
     // the operator never typed — the forced-by-comment warning makes the
     // same distinction.
+    // 抑制条件は設定またはフラグで要求された投稿に適用する。
+    // ここで effective: false を確かめると、フラグだけに制限を狭めた場合を検出できる。
+    // フラグだけのテストはすべて通っても、端末専用の方式が設定経由で投稿できてしまうからである。
+    // 警告には、作業量を強制する警告と同じく、入力されていないフラグでなく要求元の設定を示す。
     const got = parseReviewArgs('6711 --topology minimal', { comment: true });
     expect(got.comment.effective).toBe(false);
     expect(
@@ -1564,6 +1689,7 @@ describe('parseReviewArgs — settings-provided defaults', () => {
     expect(got.comment.requested).toBe(false);
     expect(got.comment.effective).toBe(true);
     // The PR default is already high, so there is nothing to force.
+    // PRの既定値はすでに high なので、強制的に引き上げる必要がない。
     expect(got.effort).toBe('high');
     expect(got.effortSource).toBe('default');
   });
@@ -1573,6 +1699,8 @@ describe('parseReviewArgs — settings-provided defaults', () => {
     expect(got.comment.effective).toBe(true);
     // Posting still requires a verified review — and the warning says it was
     // the setting, not a flag the user never typed.
+    // 投稿には引き続き検証済みのレビューが必要。
+    // 警告は、入力していないフラグでなく実際に効いた設定を示す。
     expect(got.effort).toBe('high');
     expect(got.effortSource).toBe('forced-by-comment');
     expect(got.warnings.some((w) => w.includes('review.comment'))).toBe(true);
@@ -1581,6 +1709,8 @@ describe('parseReviewArgs — settings-provided defaults', () => {
   it('a flag-forced high names the flag in the forcing warning, not the setting', () => {
     // The flag branch of the same ternary: with no setting enabled, the
     // warning must not send the operator hunting a setting that is off.
+    // 同じ条件式でフラグが使われた場合。
+    // 設定を有効にしていないので、警告を読んだユーザーが無効な設定を探すことのないようにする。
     const got = parseReviewArgs('6711 --comment --effort low');
     expect(got.effort).toBe('high');
     expect(got.effortSource).toBe('forced-by-comment');
@@ -1611,6 +1741,8 @@ describe('parseReviewArgs — settings-provided defaults', () => {
     // arm of that ternary is what this pins — every sibling arm is pinned
     // already, and a mutation to 'using the default effort' here must not
     // survive.
+    // 解決結果の説明は実際の適用値を示す。
+    // 条件式の他の分岐はすでに検査されており、ここでは configured の場合を「既定の作業量を使用」と書き換えても検出できるようにする。
     const got = parseReviewArgs('6711 --effort bogus', { effort: 'medium' });
     expect(got.effort).toBe('medium');
     expect(got.effortSource).toBe('configured');
@@ -1625,6 +1757,8 @@ describe('parseReviewArgs — settings-provided defaults', () => {
     // A hand-edited typo must not run every review at the built-in default
     // while the operator believes another level is on — the flag path warns
     // on the identical typo, so the configured path mirrors it.
+    // 設定を手編集したときの誤記を黙って捨てると、別の作業量を選んだつもりでも毎回組み込み既定値で走る。
+    // 同じ誤記をフラグに渡せば警告するので、設定も同様にする。
     const got = parseReviewArgs('6711', { effort: 'hihg' });
     expect(got.effort).toBe('high');
     expect(got.effortSource).toBe('default');
@@ -1636,6 +1770,8 @@ describe('parseReviewArgs — settings-provided defaults', () => {
   it('a setting-forced high names the setting in the resolution, not a flag the user never typed', () => {
     // The invalid-effort warning states what is ACTUALLY in effect; when the
     // forcing came from the standing setting it must not claim `--comment`.
+    // 無効な作業量の警告には実際に使う値を示す。
+    // 常設設定がその値を強制したなら --comment によるものだと書かない。
     const got = parseReviewArgs('6711 --effort bogus', {
       comment: true,
       effort: 'medium',
@@ -1740,12 +1876,16 @@ describe('parseReviewArgs — `--fix` is `--comment` reflected: it needs a tree,
   // warning* on the other's. A PR review's tree is the ephemeral worktree Step 9
   // deletes; "fixed" edits there are discarded minutes later, and a review that
   // reported them as applied would be lying about work that no longer exists.
+  // 二つのフラグは適用対象が逆で、対象外ならそれぞれ警告して無視する。
+  // PRレビューの作業ツリーは Step 9 で削除する一時物で、そこで「修正」しても数分後に消える。
+  // その状態で修正済みと報告すれば、もう存在しない作業について誤った説明になる。
 
   it('is effective on a local review and floors the effort at medium', () => {
     const got = parseReviewArgs('--fix');
     expect(got.target.type).toBe('local');
     expect(got.fix).toEqual({ requested: true, effective: true });
     // Local defaults to medium already — no force, no warning about one.
+    // ローカルの既定はすでに medium なので引き上げず、それについての警告も出さない。
     expect(got.effort).toBe('medium');
     expect(got.effortSource).toBe('default');
     expect(got.warnings).toHaveLength(0);
@@ -1780,6 +1920,7 @@ describe('parseReviewArgs — `--fix` is `--comment` reflected: it needs a tree,
       expect.stringContaining('`--fix` flag is ignored'),
     ]);
     // And an ignored --fix changes nothing about the level.
+    // 無視された --fix は作業量を変えない。
     expect(got.effort).toBe('high');
     expect(got.effortSource).toBe('default');
   });
@@ -1795,6 +1936,8 @@ describe('parseReviewArgs — `--fix` is `--comment` reflected: it needs a tree,
     expect(local.fix.effective).toBe(true);
     // The ignored --comment must not force high; the effective --fix floors at
     // medium, and local's default is already medium.
+    // 対象外の --comment は high を強制しない。
+    // 有効な --fix の下限は medium で、ローカルの既定はすでに medium。
     expect(local.effort).toBe('medium');
   });
 
@@ -1806,6 +1949,7 @@ describe('parseReviewArgs — `--fix` is `--comment` reflected: it needs a tree,
   it('is not a target token', () => {
     // `--fix` is a recognized flag, so it must not fall through to
     // `unknownFlags` (which would warn) nor be classified as a file path.
+    // --fix は認識されるフラグなので、警告対象の unknownFlags に入らず、ファイルパスにも分類されない。
     const got = parseReviewArgs('--fix');
     expect(got.unknownFlags).toEqual([]);
     expect(got.extraTokens).toEqual([]);
@@ -1849,6 +1993,8 @@ describe('parseReviewArgs — repeated --effort warnings state what is actually 
     expect(invalidWarning).not.toContain('default');
     // The flag drove the forcing — the resolution must name the flag, not a
     // setting that is off (both branches contain 'forces high effort').
+    // 引き上げはフラグによるものなので、説明には無効な設定でなくフラグを挙げる。
+    // どちらの分岐にも「作業量を high にする」という表現がある。
     expect(invalidWarning).toContain('`--comment` forces high effort');
     expect(invalidWarning).not.toContain('review.comment');
   });
@@ -1888,6 +2034,9 @@ describe('parseReviewArgs — case and single-dash disposal (bug: guessed where 
  * (`qwen review parse-args '--effort low'` → `Unknown argument`), and every
  * unit test kept passing while it did.
  */
+// 純粋な関数ではなく実際の yargs コマンドを通して接続を確かめる。
+// 関数向けの表形式テストでは引数を渡す経路の不具合を検出できない。
+// 以前は文書にある位置引数の呼び出しで、生の文字列が --effort low のようなフラグから始まるだけで Unknown argument になったが、単体テストはすべて通っていた。
 describe('parseArgsCommand wiring', () => {
   beforeEach(() => {
     fsState.stdin = '';
@@ -1949,6 +2098,8 @@ describe('parseArgsCommand wiring', () => {
     // Post-`--` tokens never bind to [raw]; this used to return
     // {type: local, effort: medium} for `-- '--effort low'` — a wrong
     // verdict that looked valid.
+    // -- の後のトークンは [raw] に入らない。
+    // 以前はその場所に --effort low を渡すと、ローカル対象・作業量 medium という、一見有効だが誤った判定を返していた。
     await expect(runCli(['parse-args', '--', '--effort low'])).rejects.toThrow(
       /--stdin/,
     );
@@ -1970,6 +2121,8 @@ describe('parseArgsCommand wiring', () => {
     // The flag must reach the printed verdict through the real handler, not
     // just the pure function: a wiring drop leaves every pure-function test
     // green while real `/review … --topology minimal` runs the full pipeline.
+    // フラグが実ハンドラーを通って表示される判定に届くことを確かめる。
+    // 途中で欠落すると、純粋な関数のテストは通っても、実際の /review で --topology minimal を指定したときに全工程が走ってしまう。
     fsState.stdin = '6711 --topology minimal --comment\n';
     await runCli(['parse-args', '--stdin']);
     const got = printedVerdict();
@@ -1984,6 +2137,8 @@ describe('parseArgsCommand wiring', () => {
   // ['parse-args']) — the smuggle guard once read that command path as
   // extra arguments and rejected every real invocation, while these
   // top-level tests kept passing.
+  // 実 CLI はコマンドを review の下に置くため、yargs の argv._ は parse-args だけでなく review、parse-args の並びになる。
+  // 以前は区切り後の余分な引数を拒む検査がこのコマンド名まで余分とみなし、トップレベルのテストだけは通りながら、実際の起動をすべて拒否していた。
   describe('nested under the real review command', () => {
     async function runNested(tokens: string[]): Promise<void> {
       await yargs(tokens)
@@ -2019,6 +2174,8 @@ describe('parseArgsCommand wiring', () => {
  * configured effort/comment — so these drive the yargs command with a
  * configurable settings mock.
  */
+// 設定が実ハンドラーまでつながることを、変更可能な設定モックと yargs コマンドで確かめる。
+// ハンドラーから reviewDefaultsFromSettings() を外しても上の関数テストはすべて通るが、実際の /review は設定済みの作業量と投稿指定を黙って無視してしまう。
 describe('parseArgsCommand — configured defaults wiring', () => {
   beforeEach(() => {
     fsState.stdin = '';
@@ -2061,6 +2218,7 @@ describe('parseArgsCommand — configured defaults wiring', () => {
   it('normalizes a case-variant configured effort like the flag path', async () => {
     // `"Low"` unnormalized misses the exact `effort === 'low'` comparisons
     // the forcings run — the `--fix` floor would never fire.
+    // Low を正規化しないと、強制条件の effort === 'low' という厳密比較に一致せず、--fix の下限が働かない。
     reviewSettingsMock.mockReturnValue({ effort: 'Low' });
     const got = await verdictFor('src/foo.ts --fix\n');
     expect(got.effort).toBe('medium');
@@ -2072,6 +2230,8 @@ describe('parseArgsCommand — configured defaults wiring', () => {
     // setting's absence. Deleting the `auto` arm of reviewDefaultsFromSettings
     // leaves the resolved effort correct while every run warns about a value
     // that means the default — nothing else would surface the regression.
+    // スキーマの既定値を明示しても、設定を省いた場合と同じ動作になるべきである。
+    // reviewDefaultsFromSettings の auto の分岐を削っても作業量自体は正しいままだが、既定値という意味の設定に対して毎回警告してしまい、他の検査では検出できない。
     reviewSettingsMock.mockReturnValue({ effort: 'auto' });
     const got = await verdictFor('6711\n');
     expect(got.effort).toBe('high');
@@ -2083,6 +2243,8 @@ describe('parseArgsCommand — configured defaults wiring', () => {
     // `"Auto"` means exactly the built-in default the operator in fact gets;
     // a case-sensitive comparison drew a factually wrong invalid-value
     // warning on every run instead.
+    // Auto が意味する組み込み既定値は、実際に適用する値と同じ。
+    // 大小文字を区別すると毎回、不正な値だという事実に反する警告が出ていた。
     reviewSettingsMock.mockReturnValue({ effort: 'Auto' });
     const got = await verdictFor('6711\n');
     expect(got.effort).toBe('high');
@@ -2106,6 +2268,8 @@ describe('parseArgsCommand — configured defaults wiring', () => {
     // Deleting the severityFloor line of reviewDefaultsFromSettings leaves
     // every pure-parser test green while production silently ignores the
     // setting — same seam as the effort/comment cases above.
+    // reviewDefaultsFromSettings の severityFloor の行を消しても関数としてのパーサーテストはすべて通るが、本番では設定が黙って無視される。
+    // 上の作業量・投稿の設定と同じ接続箇所を検査する。
     reviewSettingsMock.mockReturnValue({ severityFloor: 'critical' });
     const got = await verdictFor('6711\n');
     expect(got.severityFloor).toBe('critical');
@@ -2116,6 +2280,8 @@ describe('parseArgsCommand — configured defaults wiring', () => {
     // Parity with the effort twin: a settings-layer "validation" that
     // silently dropped non-enum values would leave every pure-parser test
     // green while the operator's typo takes effect as silence.
+    // 作業量のテストと同じ条件。
+    // 設定側の「検証」が列挙値以外を無言で捨てると、関数テストはすべて通ったまま、ユーザーは誤記に気付けない。
     reviewSettingsMock.mockReturnValue({ severityFloor: 'bogus' });
     const got = await verdictFor('6711\n');
     expect(got.severityFloor).toBe('auto');
@@ -2139,6 +2305,8 @@ describe('parseArgsCommand — configured defaults wiring', () => {
     // polluted view (comment on, low effort); the handler's
     // skipWorkspaceSettings flag keeps it out. Dropping the flag reddens
     // this for every key at once.
+    // オプションなしで loadSettings を呼ぶと、モックはワークスペースの値（投稿あり、作業量 low）が混じった設定を返す。
+    // ハンドラーが skipWorkspaceSettings を渡すことで除外され、その指定を外すとすべての対象キーで検査が失敗する。
     const got = await verdictFor('6711\n');
     expect(got.comment).toEqual({ requested: false, effective: false });
     expect(got.effort).toBe('high');
@@ -2324,6 +2492,9 @@ describe('parse-args warns when the bundle is not built from these sources', () 
   // `process.argv[1]` to the stamp and the roots, and mocking those reads
   // would test the mock. `node:fs` is mocked for this file, so the real
   // functions are pulled in explicitly.
+  // process.argv[1] から印のファイルとルートの位置を求めるところを実際のツリーで検査する。
+  // 読み取りをモックするとモック自身を試すだけになる。
+  // このテストファイルでは node:fs をモックしているため、実関数を明示的に取得する。
   let fsReal: typeof import('node:fs');
   let repo: string;
   let argv1: string;
@@ -2335,6 +2506,7 @@ describe('parse-args warns when the bundle is not built from these sources', () 
   beforeEach(() => {
     // `node:fs` is mocked for this file, so the fixture builder must write
     // through the real bindings pulled in above.
+    // このファイルは node:fs をモックしているので、テスト用ツリーの生成には上で取得した実際の関数を使う。
     ({ repo, argv1 } = makeStaleBundleFixture(fsReal, 'parse-args-stale-'));
     vi.mocked(writeStderrLineSafe).mockClear();
     vi.mocked(writeStdoutLine).mockClear();
@@ -2360,6 +2532,8 @@ describe('parse-args warns when the bundle is not built from these sources', () 
     run();
     // The full paragraph: this is the first command of the review, and the
     // one-line form belongs to `drive`, which repeats the check.
+    // レビューで最初に呼ぶコマンドなので説明は段落全体を出す。
+    // 1行の形式を使うのは、同じ検査を繰り返す drive の方。
     expect(vi.mocked(writeStderrLineSafe).mock.calls[0]?.[0]).toContain(
       'NOT built from the review sources',
     );
@@ -2369,6 +2543,8 @@ describe('parse-args warns when the bundle is not built from these sources', () 
     // …and BEFORE the first result: relocating the loop below the
     // `writeStdoutLine(json)` keeps every substring assertion green while the
     // warning lands only once the reviewer has already consumed the parse.
+    // 最初の結果が出る前に警告することも確かめる。
+    // ループを writeStdoutLine(json) の後へ移すと文字列の有無だけを見る検査は通るが、読み手は解析結果をすでに受け取った後でしか警告を見られない。
     expect(
       vi.mocked(writeStderrLineSafe).mock.invocationCallOrder[0],
     ).toBeLessThan(vi.mocked(writeStdoutLine).mock.invocationCallOrder[0]);
@@ -2385,6 +2561,9 @@ describe('parse-args warns when the bundle is not built from these sources', () 
     // `ln -s dist/cli.js ~/bin/qwen` must resolve back to the bundle before
     // the layout guard derives `dist/` from it — otherwise the check is
     // silently off for every symlinked entry.
+    // Node は argv[1] を未解決のまま渡す。
+    // 開発中に dist/cli.js へのリンクを ~/bin/qwen に置くような場合、配置検査が dist/ の位置を導く前にバンドルの実パスに解決する必要がある。
+    // そうしないとリンク経由の起動で検査が黙って無効になる。
     stamp(FOREIGN_DIGEST);
     const alias = join(repo, 'qwen-alias');
     fsReal.symlinkSync(argv1, alias);
@@ -2407,12 +2586,17 @@ describe('parse-args warns when the bundle is not built from these sources', () 
     // A checkout whose dist predates the stamp is genuinely stale and
     // unmeasurable — the state of every existing tree the moment this ships.
     // Silence there is the failure this whole check exists to end.
+    // 印の導入より古い dist を持つチェックアウトは、実際に古く、その鮮度を測れない。
+    // 導入時点では既存ツリーがすべてこの状態に当たる。
+    // 何も通知しない動作を改めるための検査である。
     run();
     expect(vi.mocked(writeStderrLineSafe).mock.calls[0]?.[0]).toContain(
       'could not check whether the bundle is current',
     );
     // The remediation tail — the only actionable content of a notice whose
     // whole purpose is telling a pre-stamp checkout how to fix its state.
+    // 通知末尾の復旧方法も確かめる。
+    // 印を持たないチェックアウトの状態を直すために利用者が実際に使えるのは、この手順である。
     expect(vi.mocked(writeStderrLineSafe).mock.calls[0]?.[0]).toContain(
       'npm run bundle',
     );
@@ -2423,6 +2607,8 @@ describe('parse-args warns when the bundle is not built from these sources', () 
     // beside a current build; compared as-is it would report stale on every
     // review until the next one. The shape check routes it to the same
     // 'could not check' as a missing stamp.
+    // バンドル処理が書き込み中に停止すると、現行ビルドの隣に途中までのダイジェストや16進数でない値が残り得る。
+    // そのまま比べれば次のビルドまで毎回古いと報告するため、形式の検査で印の欠落と同じ「確認できなかった」に振り分ける。
     stamp('abc123');
     run();
     expect(vi.mocked(writeStderrLineSafe).mock.calls[0]?.[0]).toContain(
@@ -2435,12 +2621,17 @@ describe('parse-args warns when the bundle is not built from these sources', () 
   // is unreachable there. The case skips rather than running into the OTHER
   // branch — a readable tree, whose digest merely differs — and failing red
   // against assertions that match only the unmeasured message.
+  // このケースで読み取りを失敗させる手段は chmod だけ。
+  // Windows では効かず、DAC の権限を持つ root は読めるので、対象の分岐に到達できない。
+  // そこではテストを飛ばし、単にダイジェストの異なる読み取り可能なツリーの分岐に進んで、測定不能時のメッセージ用検査を誤って失敗させない。
   it.skipIf(!arePermissionBitsEnforced())(
     'says it could not check when a source cannot be read',
     () => {
       // Distinct from an installed package: the roots are on disk, so the
       // check has switched itself off for someone about to read a verdict,
       // and the docstring promises every unmeasurable case names itself.
+      // インストール済みパッケージとは違いルートはディスク上にあるので、判定を読もうとする利用者に対して検査自身が無効になった状態。
+      // 説明コメントが測定不能の全ケースで理由を示すと定めている。
       stamp(FOREIGN_DIGEST);
       const src = join(
         repo,
@@ -2458,6 +2649,7 @@ describe('parse-args warns when the bundle is not built from these sources', () 
       try {
         run();
         // The branch the test names, not merely that something was printed.
+        // 何かが表示されたというだけでなく、テスト名が示す分岐の結果を確認する。
         expect(vi.mocked(writeStderrLineSafe).mock.calls[0]?.[0]).toContain(
           'could not check whether the bundle is current',
         );
@@ -2478,6 +2670,8 @@ describe('parse-args warns when the bundle is not built from these sources', () 
       // which `existsSync` reports as absence. That is a tree whose sources
       // cannot be measured, not a tree with none — and the notice must say
       // so instead of passing silently.
+      // 所有者が誤った状態で展開したアーカイブや、モードなしで戻したキャッシュなどでは、ルートは存在していてもすべての stat が EACCES になり、existsSync は不在と返す。
+      // ソースがないツリーではなく、ソースを測定できないツリーなので、黙って通さずその旨を通知する。
       stamp(FOREIGN_DIGEST);
       const packages = join(repo, 'packages');
       fsReal.chmodSync(packages, 0o000);
@@ -2501,6 +2695,9 @@ describe('parse-args warns when the bundle is not built from these sources', () 
     // docstring promises each unmeasurable case names itself. Every other
     // root comes out of the fixture too, so the zero is complete, not the
     // partial-checkout case.
+    // 存在するルートにテストファイルしかなければダイジェスト対象は0件。
+    // 読めないものがある場合と区別し、「該当なし」という測定不能の理由を示す。
+    // 他のすべてのルートもテスト用ツリーから取り除くため、不完全なチェックアウトの一部だけでなく全体で0件となる。
     stamp(FOREIGN_DIGEST);
     const reviewDir = join(
       repo,
@@ -2544,6 +2741,8 @@ describe('parse-args warns when the bundle is not built from these sources', () 
     // that DIRECTORY — so the derivation would find sources under <root> and
     // no stamp beside them, and print "could not check" on every review
     // forever, with advice that can never make it stop.
+    // npm start は node に packages/cli ディレクトリを渡して起動し、argv[1] にはそのディレクトリが入る。
+    // そのまま導出するとルートにあるソースと隣にない印を検出し、毎回「確認できなかった」と表示して、示された対処でも警告を解消できなくなる。
     const original = process.argv[1];
     process.argv[1] = join(repo, 'packages', 'cli');
     try {
@@ -2563,6 +2762,9 @@ describe('parse-args warns when the bundle is not built from these sources', () 
     // and comparing the survivors would accuse a bundle that may be
     // byte-for-byte correct. The silence of an installed package is the
     // other end of the same spectrum — zero roots present — and stays.
+    // スパースチェックアウトで dist/ を変更せず元のツリーの一部に絞る場合、印は全ルートから作られたものだが現在は一部しかない。
+    // 残ったものだけを比較すると、完全に正しいバンドルに古いと警告し得る。
+    // ルートが一つもないインストール済みパッケージでは、これまでどおり何も表示しない。
     stamp(reviewSourcesDigest(repo, reviewSourceRoots(repo))!);
     fsReal.rmSync(join(repo, 'packages', 'core'), {
       recursive: true,
@@ -2583,6 +2785,7 @@ describe('parse-args warns when the bundle is not built from these sources', () 
   it('stays silent for an installed package, which has no sources either', () => {
     // No `packages/` beside the bundle: nothing to compare, nothing the user
     // could do about it, and no reason to put a line in their terminal.
+    // バンドルの隣に packages/ がなければ比較対象も利用者が取れる対処もなく、端末に通知を出す理由がない。
     fsReal.rmSync(join(repo, 'packages'), { recursive: true, force: true });
     run();
     expect(writeStderrLineSafe).not.toHaveBeenCalled();
@@ -2590,6 +2793,7 @@ describe('parse-args warns when the bundle is not built from these sources', () 
 
   it('still parses the arguments', () => {
     // The warning is a diagnostic; the parse is unaffected by it.
+    // 警告は診断だけで、引数の解析に影響しない。
     stamp(FOREIGN_DIGEST);
     run();
     expect(writeStdoutLine).toHaveBeenCalled();
@@ -2621,6 +2825,8 @@ describe('--resume', () => {
     // local. A gate written as `target.type !== 'local'` reports the flag
     // effective here — on a target shape with no `fetch-pr` call to consume
     // it — and every local-target test stays green.
+    // SKILL.md で local とともに挙げる、PR以外のもう一種。
+    // target.type が local でないことだけを条件にすると、fetch-pr を呼んでフラグを消費する段階がない対象なのに有効と報告し、ローカル対象の全テストは通ったままになる。
     const r = parseReviewArgs('src/foo.ts --resume');
     expect(r.resume).toEqual({ requested: true, effective: false });
     expect(r.warnings.some((w) => w.includes('`--resume`'))).toBe(true);
@@ -2636,6 +2842,8 @@ describe('--resume', () => {
     // and this is the one an effort-forcing mutation on the effective path
     // would slip through — the shape the sibling `--comment` bug took when
     // it shipped.
+    // 条件の組み合わせのうち他の三つは検証済み。
+    // 残るこのケースは、有効な経路で作業量を誤って強制しても見逃し得る場合で、以前の --comment の不具合と同じ形である。
     const r = parseReviewArgs('6711 --resume --effort low');
     expect(r.resume).toEqual({ requested: true, effective: true });
     expect(r.effort).toBe('low');
@@ -2644,19 +2852,20 @@ describe('--resume', () => {
 
   it('does not change the effort resolution', () => {
     const r = parseReviewArgs('6711 --resume');
-    expect(r.effort).toBe('high'); // the PR default, not a resume effect
+    expect(r.effort).toBe('high'); // the PR default, not a resume effect（PRの既定値であり、再開による効果ではない。）
     expect(r.effortSource).toBe('default');
   });
 
   it('an IGNORED --resume must not change the effort either', () => {
     // The sibling `--comment` has this test because the bug shipped once:
     // a flag ignored for the target still forced the level.
+    // --comment にも同じテストがあるのは、対象外で無視したはずのフラグが作業量だけを強制する不具合が以前リリースされたため。
     const r = parseReviewArgs('--resume --effort low');
     expect(r.resume).toEqual({ requested: true, effective: false });
     expect(r.effort).toBe('low');
     expect(r.effortSource).toBe('explicit');
     const d = parseReviewArgs('--resume');
-    expect(d.effort).toBe('medium'); // the local default, untouched
+    expect(d.effort).toBe('medium'); // the local default, untouched（ローカルの既定値から変化しない。）
     expect(d.effortSource).toBe('default');
   });
 });
@@ -2666,6 +2875,8 @@ describe('parse-args — the scratch directory guard', () => {
     // Step 0's write is the round's first into `.qwen/tmp`: the shared
     // entry guard refuses a workspace-planted link before it lands. A
     // `--out` elsewhere is the caller's directory, not the scratch one.
+    // Step 0 がラウンドで最初に .qwen/tmp に書くため、ワークスペースに置かれたリンクは共通の入口の検査で書き込み前に拒否する。
+    // 別の場所にある --out は一時ディレクトリでなく、呼び出し側のディレクトリである。
     const out = join('.qwen', 'tmp', 'qwen-review-parse-args.json');
     ensureReviewTmpDirMock.mockClear();
     fsState.written.delete(out);
@@ -2681,12 +2892,16 @@ describe('parse-args — the scratch directory guard', () => {
     ).toThrow(/symbolic link/);
     expect(ensureReviewTmpDirMock).toHaveBeenCalledWith('parse-args');
     // …and the refusal came BEFORE the write, or the guard is decoration.
+    // 検査が実効性を持つよう、書き込みより前に拒否されたことも確かめる。
     expect(fsState.written.has(out)).toBe(false);
     // …and the spelling a case-insensitive filesystem resolves through:
     // `--out .QWEN/tmp/x` reaches the very directory the guard is about to
     // check, so the predicate folds case. Over-matching on a case-sensitive
     // filesystem is the safe direction — the answer only decides whether to
     // CHECK.
+    // 大小文字を区別しないファイルシステムの綴りも検査する。
+    // .QWEN/tmp/x はこれから確認するディレクトリに届くため、述語は大小文字を区別しない。
+    // 区別する環境で対象を広めに拾っても、この結果が決めるのは追加の確認をするかだけなので、安全な側になる。
     ensureReviewTmpDirMock.mockClear();
     (parseArgsCommand.handler as (a: unknown) => void)({
       raw: '',
@@ -2699,6 +2914,9 @@ describe('parse-args — the scratch directory guard', () => {
     // guard's path rather than under it, and the predicate has to admit
     // that shape. (The write that follows would then die EISDIR — this
     // pins which paths are GUARDED, not which are usable.)
+    // 一時ディレクトリ自身を指定した場合も検査に通す。
+    // その下ではなく同じパスという条件も述語が受け付ける必要がある。
+    // 後の書き込みは EISDIR になるが、ここでは実際に書ける場所でなく、どのパスが検査を受けるかを確認する。
     ensureReviewTmpDirMock.mockClear();
     (parseArgsCommand.handler as (a: unknown) => void)({
       raw: '',

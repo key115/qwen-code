@@ -35,6 +35,7 @@ const settings = {
 } as unknown as LoadedSettings;
 
 /** The listener the hook registered with the gate. */
+// フックがゲートに登録したリスナーです。
 function registeredListener(): (request: HeldApprovalRequest) => boolean {
   const calls = mocks.setHeldMessageListener.mock.calls;
   const listener = calls.map(([fn]) => fn).filter(Boolean).at(-1);
@@ -90,6 +91,8 @@ describe('usePeerInboundApproval', () => {
 
   // [AC13] The queue holds up to 100; prompting is capped at one so a chatty
   // peer cannot produce a stack of dialogs to dismiss.
+  // [AC13] キューは最大100件を保持します。
+  // 頻繁に送信するピアからダイアログが次々に出ないよう、確認は同時に1件までに制限します。
   it('declines a second request while one is open', async () => {
     const { result } = await renderHook(() => usePeerInboundApproval({ settings, canPrompt: true }));
     let firstAsked = false;
@@ -103,6 +106,8 @@ describe('usePeerInboundApproval', () => {
 
     // The refusal is the return value: an entry nobody is being asked about
     // must stay releasable rather than pinned by a question that never opened.
+    // 受け付けなかったことは戻り値で伝えます。
+    // 確認が表示されなかった項目は、存在しない確認に拘束されず、引き続き解放できる必要があります。
     expect(firstAsked).toBe(true);
     expect(secondAsked).toBe(false);
     expect(result.current.peerInboundApprovalRequest?.id).toBe('first');
@@ -148,6 +153,8 @@ describe('usePeerInboundApproval', () => {
 
   // [AC11] Expiry is a distinct outcome: `expired` tells the sending model
   // nobody was there, where `denied` says a human considered it and refused.
+  // [AC11] 期限切れは独立した結果です。
+  // expired は確認する人がいなかったことを、denied は人が内容を確認して拒否したことを、送信側のモデルに伝えます。
   it('expires an unanswered request on the resolved deadline', async () => {
     const { result } = await renderHook(() => usePeerInboundApproval({ settings, canPrompt: true }));
     act(() => registeredListener()(heldRequest('slow').request));
@@ -176,6 +183,8 @@ describe('usePeerInboundApproval', () => {
 
   // [AC14] Released, evicted or settled at shutdown: the question is withdrawn
   // rather than left on screen offering to deny something already delivered.
+  // [AC14] 解放、追い出し、シャットダウン時の確定が起きたら、確認を取り下げます。
+  // すでに配信された内容を拒否できるように見える表示を残さないためです。
   it('withdraws the dialog when the gate aborts the request', async () => {
     const { result } = await renderHook(() => usePeerInboundApproval({ settings, canPrompt: true }));
     const { request, controller } = heldRequest('withdrawn');
@@ -212,6 +221,8 @@ describe('usePeerInboundApproval', () => {
    * claim and correcting it a tick later, and doing a second registry read for an
    * answer the transport already had.
    */
+  // [RA9] 最も弱い識別情報はリクエストと一緒に届きます。
+  // この場所で改めて解決すると、裏付けのない情報でダイアログを表示してから次の処理で訂正し、転送層がすでに持つ情報をレジストリから再取得することになります。
   it('[RA9] marks a sender the registry knew about on arrival', async () => {
     const { result } = await renderHook(() => usePeerInboundApproval({ settings, canPrompt: true }));
     act(() =>
@@ -230,6 +241,9 @@ describe('usePeerInboundApproval', () => {
    * see it. Declining is the same answer a second concurrent hold gets: the
    * message stays queued with its notice and `/peers`.
    */
+  // [RA8] 承認ダイアログは他のすべての画面要素より背面に描画されます。
+  // そのいずれかが表示中に確認を引き受けると、誰にも表示されないまま確認が固定され、期限切れになります。
+  // ここで引き受けない場合は同時に2件目が来たときと同じで、メッセージはキューに残り、通知と /peers で確認できます。
   it('[RA8] declines to ask while another surface owns the screen', async () => {
     const { result } = await renderHook(() =>
       usePeerInboundApproval({ settings, canPrompt: false }),
@@ -248,6 +262,8 @@ describe('usePeerInboundApproval', () => {
   // [RA8] The other half: a tool permission prompt can appear while this dialog
   // is already up, and it renders in front. Holding the claim would leave the
   // message pinned against release with its expiry still running.
+  // [RA8] 逆に、このダイアログの表示中にもツール権限の確認が前面に出ることがあります。
+  // 取得状態を維持すると、期限が進む一方で、メッセージを解放できなくなります。
   it('[RA8] gives the claim back when the screen is taken away', async () => {
     const { result, rerender } = await renderHook(
       ({ canPrompt }: { canPrompt: boolean }) =>
@@ -264,11 +280,13 @@ describe('usePeerInboundApproval', () => {
     expect(mocks.withdrawHeldMessageClaim).toHaveBeenCalledWith('displaced');
     expect(result.current.peerInboundApprovalRequest).toBeNull();
     // Not a denial and not an expiry: the message is still queued.
+    // メッセージはキューに残っており、拒否にも期限切れにもなっていません。
     expect(mocks.resolveHeldMessage).not.toHaveBeenCalled();
     expect(vi.getTimerCount()).toBe(0);
   });
 
   // [AC22] Nothing registers when the feature is off.
+  // [AC22] 機能が無効なら何も登録しません。
   it('registers no listener when cross-session messaging is disabled', async () => {
     mocks.isCrossSessionMessagingEnabled.mockReturnValue(false);
     await renderHook(() => usePeerInboundApproval({ settings, canPrompt: true }));

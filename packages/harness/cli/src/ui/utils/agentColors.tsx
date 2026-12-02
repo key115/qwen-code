@@ -14,6 +14,8 @@ import { theme } from '../semantic-colors.js';
  * Resolves an agent color name to the theme-adapted background color string.
  * Returns undefined if the color is not set.
  */
+// エージェントの色名から、テーマに合わせた背景色の文字列を取得する。
+// 色が未設定なら undefined を返す。
 export function resolveAgentColor(
   color: AgentColor | undefined,
 ): string | undefined {
@@ -25,6 +27,8 @@ export function resolveAgentColor(
  * Renders an agent name as a colored badge when a background color is
  * provided, or as bold text with an optional foreground color otherwise.
  */
+// 背景色を指定した場合はエージェント名を色付きバッジとして描画する。
+// それ以外は太字で表示し、前景色は任意で指定できる。
 export const AgentNameBadge: React.FC<{
   name: string;
   bgColor?: string;

@@ -137,10 +137,12 @@ describe('settings-validation', () => {
       };
 
       // First test with valid structure
+      // 最初に正しい構造で試す。
       let result = validateSettings(invalidSettings);
       expect(result.success).toBe(true);
 
       // Now test with wrong type (string instead of object)
+      // 続いて不正な型（オブジェクトの代わりに文字列）で試す。
       const actuallyInvalidSettings = {
         model: {
           summarizeToolOutput: 'invalid',
@@ -479,6 +481,7 @@ describe('settings-validation', () => {
       const result = validateSettings(settingsWithUnknownKey);
       expect(result.success).toBe(true);
       // Unknown keys are allowed via .passthrough() for migration scenarios
+      // 移行時の互換性を保つため、.passthrough() で未知のキーも許容する。
     });
 
     it('treats the removed model.maxSessionTurns field like any unknown setting', () => {
@@ -636,7 +639,7 @@ describe('settings-validation', () => {
       const invalidSettings = {
         mcpServers: {
           'my-server': {
-            command: 123, // Should be string
+            command: 123, // Should be string （文字列である必要がある。）
             args: ['arg1'],
             env: {
               VAR: 'value',
@@ -650,6 +653,7 @@ describe('settings-validation', () => {
       if (result.error) {
         expect(result.error.issues.length).toBeGreaterThan(0);
         // Path should be mcpServers.my-server.command
+        // 該当パスは mcpServers.my-server.command。
         const issue = result.error.issues.find((i) =>
           i.path.includes('command'),
         );
@@ -740,6 +744,7 @@ describe('settings-validation', () => {
             'my-theme': {
               type: 'custom',
               // Missing 'name' property which is required
+              // 必須の 'name' プロパティがない。
               text: {
                 primary: '#ffffff',
               },
@@ -753,6 +758,7 @@ describe('settings-validation', () => {
       if (result.error) {
         expect(result.error.issues.length).toBeGreaterThan(0);
         // Should complain about missing 'name'
+        // 'name' がないことをエラーで示す必要がある。
         const issue = result.error.issues.find(
           (i) =>
             i.code === 'invalid_type' &&
@@ -817,7 +823,7 @@ describe('settings-validation', () => {
     it('should reference the documentation', () => {
       const invalidSettings = {
         model: {
-          name: { invalid: 'object' }, // model.name should be a string
+          name: { invalid: 'object' }, // model.name should be a string （model.name は文字列でなければならない。）
         },
       };
 
@@ -850,6 +856,7 @@ describe('settings-validation', () => {
         const formatted = formatValidationError(result.error, 'test.json');
 
         // Should have multiple errors listed
+        // エラーが複数列挙されることを確認する。
         expect(formatted.match(/Error in:/g)?.length).toBeGreaterThan(1);
       }
     });
@@ -857,7 +864,7 @@ describe('settings-validation', () => {
     it('should format array paths correctly (e.g. tools.core[0])', () => {
       const invalidSettings = {
         tools: {
-          core: [READ_FILE_TOOL_NAME, 123], // 123 is invalid, expected string
+          core: [READ_FILE_TOOL_NAME, 123], // 123 is invalid, expected string （文字列を期待する箇所なので 123 は無効。）
         },
       };
 
@@ -874,6 +881,7 @@ describe('settings-validation', () => {
       const invalidSettings = {
         tools: {
           // Create 6 invalid items to trigger the limit
+          // 上限を超えるよう、無効な項目を 6 件作る。
           core: [1, 2, 3, 4, 5, 6],
         },
       };
@@ -884,11 +892,14 @@ describe('settings-validation', () => {
       if (result.error) {
         const formatted = formatValidationError(result.error, 'test.json');
         // Should see the first 5
+        // 最初の 5 件は表示される。
         expect(formatted).toContain('tools.core[0]');
         expect(formatted).toContain('tools.core[4]');
         // Should NOT see the 6th
+        // 6 件目は表示されない。
         expect(formatted).not.toContain('tools.core[5]');
         // Should see the summary
+        // 概要は表示される。
         expect(formatted).toContain('...and 1 more errors.');
       }
     });
@@ -901,12 +912,14 @@ describe('settings-validation', () => {
 
     it('should have optional fields', () => {
       // All top-level fields should be optional
+      // 最上位のフィールドはすべて省略できる。
       const shape = getSettingsZodSchema().shape;
       expect(shape['model']).toBeDefined();
       expect(shape['ui']).toBeDefined();
       expect(shape['tools']).toBeDefined();
 
       // Test that empty object is valid (all fields optional)
+      // すべてのフィールドが任意なので、空のオブジェクトも有効であることを確かめる。
       const result = getSettingsZodSchema().safeParse({});
       expect(result.success).toBe(true);
     });

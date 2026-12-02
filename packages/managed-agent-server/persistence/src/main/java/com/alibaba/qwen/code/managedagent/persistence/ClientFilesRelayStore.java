@@ -55,6 +55,10 @@ public class ClientFilesRelayStore implements ClientFilesRelay {
         // (error 1213), surfacing as a 500 instead of a registration. The
         // service only registers sessions it has already resolved, so the root
         // row exists in production.
+        // 最初に Session のルートをロックし、同時の初回登録を既存行のレコードロックで順番に処理する。
+        // 存在しないバインディング行に複数のギャップロックを取ると InnoDB の挿入がデッドロックし、
+        // 登録がエラー 1213 を経て 500 になり得る。サービスが登録するのは解決済み Session だけなので、
+        // 本番にはルート行が存在する。
         jdbc.query("SELECT session_id FROM ma_session WHERE tenant_id=? AND session_id=? FOR UPDATE",
                 rs -> {}, tenantId, sessionId);
         // The read is locked so concurrent registrations serialize their
@@ -62,6 +66,9 @@ public class ClientFilesRelayStore implements ClientFilesRelay {
         // here is returned as the compensation target: a caller that read the
         // binding earlier, outside this lock, may hold a snapshot a concurrent
         // registration has already replaced.
+        // ロック付きで読み取り、並行する登録による世代の増分が失われないよう直列化する。
+        // この時点のスナップショットを補償対象として返す。呼び出し元がロック外で以前読んだものは、
+        // 別の登録ですでに置換されている可能性がある。
         Binding previous = findForUpdate(tenantId, sessionId);
         if (previous == null) {
             try {
@@ -76,6 +83,7 @@ public class ClientFilesRelayStore implements ClientFilesRelay {
                         connectionId), null);
             } catch (DuplicateKeyException raced) {
                 // A concurrent first registration won the insert; advance it.
+                // 先に成功した並行の初回登録があるので、その登録の世代を進める。
                 previous = findForUpdate(tenantId, sessionId);
             }
         }
@@ -96,6 +104,8 @@ public class ClientFilesRelayStore implements ClientFilesRelay {
         // Locked, and fenced on the failed attempt still owning the active
         // binding: a newer registration or an unregister that already committed
         // must not be clobbered or reopened by a late compensation.
+        // ロックの下で、失敗した試行が今も有効なバインディングを所有していることを条件とする。
+        // 遅れて来た補償で新しい登録を上書きしたり、コミット済みの解除を元に戻したりしない。
         Binding current = findForUpdate(tenantId, sessionId);
         if (current == null || current.generation() != failedGeneration || !current.active()) {
             return false;
@@ -105,6 +115,9 @@ public class ClientFilesRelayStore implements ClientFilesRelay {
         // The next registration re-allocates the failed attempt's generation,
         // so drop the failed attempt's retained request rows first — otherwise
         // a fresh client's restarted JSON-RPC ids would attach to them.
+        // 以前のクライアントが受信経路を開いた世代に戻し、409 で拒否されずキューを処理し続けられるように
+        // する。次回の登録では失敗した試行の世代を再度割り当てるため、まずその試行の残存要求行を削除
+        // する。新クライアントが最初から振り直す JSON-RPC ID が古い要求に結び付くのを防ぐ。
         jdbc.update("DELETE FROM ma_client_files_request WHERE tenant_id=? AND session_id=?"
                 + " AND binding_generation=?", tenantId, sessionId, failedGeneration);
         jdbc.update("UPDATE ma_client_files_binding SET actor_id=?,generation=?,state=?,"
@@ -146,6 +159,8 @@ public class ClientFilesRelayStore implements ClientFilesRelay {
         // The key includes the generation: a re-registered Harness restarts
         // its JSON-RPC ids, which must not attach to the old generation's
         // rows (the poll reads by generation).
+        // キーには世代を含める。再登録後の Harness は JSON-RPC ID を振り直すため、旧世代の行に結び付いて
+        // はならない。ポーリングも世代単位で読む。
         jdbc.update("INSERT INTO ma_client_files_request ("
                         + "tenant_id,session_id,binding_generation,request_id,payload_json,state,"
                         + "expires_at,gmt_create,gmt_modified) VALUES (?,?,?,?,?,?,?,?,?)",
@@ -161,6 +176,9 @@ public class ClientFilesRelayStore implements ClientFilesRelay {
         // count-then-insert lets every caller read the same count and insert,
         // over-admitting the depth bound. The lock is held to commit (the store
         // is transactional), so the count and the insert are one atomic step.
+        // バインディング行をロックし、並行する受け入れを直列化する。単に件数を読んでから挿入すると同じ
+        // 件数を読んだ複数の呼び出しで容量上限を超え得る。トランザクションをコミットするまでロックを保持
+        // し、件数の確認と挿入をアトミックにする。
         findForUpdate(tenantId, sessionId);
         if (queuedCount(tenantId, sessionId, generation, now) >= queueDepth) {
             return false;
@@ -173,6 +191,8 @@ public class ClientFilesRelayStore implements ClientFilesRelay {
     public int queuedCount(String tenantId, String sessionId, long generation, long now) {
         // An expired-but-unwalked row must not occupy a queue slot, so the
         // depth check excludes rows past their deadline as well as settled ones.
+        // 期限切れでまだ走査されていない行にキューの枠を占有させない。深さの検査では、確定済みの行に加え
+        // 期限を過ぎた行も除く。
         Integer count = jdbc.queryForObject("SELECT COUNT(*) FROM ma_client_files_request"
                         + " WHERE tenant_id=? AND session_id=? AND binding_generation=? AND state=?"
                         + " AND expires_at>?",
@@ -187,6 +207,8 @@ public class ClientFilesRelayStore implements ClientFilesRelay {
         // Enforce the deadline at delivery, not only at the periodic sweep: a
         // downlink resuming after a request expired must not execute work the
         // Runtime has already been told failed.
+        // 定期走査だけでなく配送時にも期限を検証する。要求の期限切れ後に受信経路が復旧しても、Runtime
+        // に失敗と通知済みの作業を実行しない。
         return jdbc.query("SELECT " + REQUEST_COLUMNS + " FROM ma_client_files_request"
                         + " WHERE tenant_id=? AND session_id=? AND binding_generation=? AND state=?"
                         + " AND expires_at>? ORDER BY id LIMIT ?",
@@ -198,6 +220,8 @@ public class ClientFilesRelayStore implements ClientFilesRelay {
     public QueuedRequest request(String tenantId, String sessionId, long generation, String requestId) {
         // Resolve by the full business key so the waiter poller hits the unique
         // index instead of scanning the Session's whole request history on every tick.
+        // 業務キー全体で解決し、待機用ポーラーが毎周期 Session の要求履歴全体を走査することなく一意索引
+        // を利用できるようにする。
         List<QueuedRequest> rows = jdbc.query("SELECT " + REQUEST_COLUMNS
                         + " FROM ma_client_files_request WHERE tenant_id=? AND session_id=?"
                         + " AND binding_generation=? AND request_id=?",
@@ -213,6 +237,9 @@ public class ClientFilesRelayStore implements ClientFilesRelay {
         // registration identity, atomically with the update: a restore may rewind
         // the generation and a new connection may reuse it, so an old connection's
         // in-flight response must not settle the new connection's request.
+        // 期限後に届く応答で、Runtime に失敗を通知済みの作業を確定しない。現行登録の識別情報も更新と
+        // アトミックに照合する。復元で世代が戻り、新接続が同じ世代を使う場合があるので、旧接続から遅れて
+        // 来た応答で新接続の要求を確定しないようにする。
         return jdbc.update("UPDATE ma_client_files_request SET state=?,response_json=?,gmt_modified=?"
                         + " WHERE tenant_id=? AND session_id=? AND binding_generation=? AND request_id=?"
                         + " AND state=? AND expires_at>?"
@@ -265,6 +292,7 @@ public class ClientFilesRelayStore implements ClientFilesRelay {
         for (Binding binding : expired) {
             // Fence on the generation so a concurrent re-registration that
             // already advanced it is not closed by this sweep.
+            // 世代を照合し、別の再登録ですでに次世代へ進んだバインディングをこの走査で閉じない。
             if (close(binding.tenantId(), binding.sessionId(), binding.generation(), now)) {
                 closed.add(binding);
             }

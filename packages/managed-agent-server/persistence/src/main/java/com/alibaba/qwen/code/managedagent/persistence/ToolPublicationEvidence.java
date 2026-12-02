@@ -18,6 +18,11 @@ import static com.alibaba.qwen.code.managedagent.contracts.persistence.ToolPubli
  * the tool.intent event at its own revision, and the checkpoint and argument
  * resources that authorize the dispatch. The original execution is locked by the
  * store, so the lock order the caller established is unchanged.
+ *
+ * 公開許可で指定すべき、コミット済みのジャーナル上の証拠を扱う。書き込み元が保持する
+ * アクティベーション、そのリビジョンの tool.intent イベント、ディスパッチを許可する
+ * チェックポイントと引数リソースが対象である。証拠の取り扱いを公開ストアから分離した。
+ * 元の実行はストアがロックするため、呼び出し元が確立したロック順序は維持される。
  */
 final class ToolPublicationEvidence {
     private final JdbcTemplate jdbc;
@@ -80,6 +85,10 @@ final class ToolPublicationEvidence {
      * Reads the tool.intent event at the revision its sequence belongs to, keeping the scan's
      * fail-closed checks: the located revision's page must be exactly that revision, and the
      * revisions above it up to the locked head must be gap-free.
+     *
+     * シーケンスが属するリビジョンから tool.intent イベントを読み取る。走査では従来どおり安全側に
+     * 倒す。見つかったリビジョンのページはまさにそのリビジョンに対応し、そこからロック済みヘッドまで
+     * のリビジョンに抜けがないことを要求する。
      */
     private JsonNode readIntent(JsonNode b, JsonNode key, String writerToken,
             long intentSequence,
@@ -98,6 +107,9 @@ final class ToolPublicationEvidence {
         // server-side journal damage: the session store's corruption fault
         // (500). A sequence beyond the committed span means the binding
         // names evidence that was never committed — a client request fault.
+        // コミット済みの区間内で範囲が曖昧、または欠落がある場合は、サーバー側のジャーナル破損であり、
+        // セッションストアの破損エラー（500）とする。一方、シーケンスがコミット済み区間の先なら、
+        // バインディングが一度もコミットされていない証拠を指定しており、クライアントの要求エラーである。
         if (revisions.size() > 1) {
             throw JdbcManagedSessionStore.journalCorrupt();
         }
@@ -105,6 +117,8 @@ final class ToolPublicationEvidence {
             if (intentSequence > writer.committedSequence()) {
                 // The binding names evidence that was never committed —
                 // the requester's fault, not the journal's.
+                // バインディングが一度もコミットされていない証拠を指定している。ジャーナルの障害ではなく、
+                // 要求側の誤りである。
                 throw new IllegalArgumentException(
                         "Committed publication evidence is missing");
             }
@@ -113,6 +127,8 @@ final class ToolPublicationEvidence {
         long revision = revisions.get(0);
         // The committed revisions above the intent must be contiguous
         // and retain their bounded byte lengths.
+        // intent より後のコミット済みリビジョンは連続し、それぞれのバイト長が上限内に保たれていなければ
+        // ならない。
         Long above = jdbc.queryForObject("SELECT COUNT(*) FROM"
                         + " ma_session_journal_tx WHERE tenant_id = ?"
                         + " AND session_id = ? AND journal_revision > ?"

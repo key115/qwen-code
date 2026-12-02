@@ -15,6 +15,7 @@ public class ImageContent extends ContentBlock {
     }
 
     // Getters and setters
+    // ゲッターとセッター
     public String getData() {
         return data;
     }

@@ -35,6 +35,7 @@ import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { resolve, sep } from 'node:path';
 
 /** Reads repo-relative paths under `root`, refusing anything that escapes. */
+// root 配下のリポジトリ相対パスを読み、範囲外に出るものは拒否する。
 export function containedWorktreeReader(
   root: string,
 ): (repoRelPath: string) => string | null {
@@ -44,6 +45,9 @@ export function containedWorktreeReader(
   // Absolutised first: callers pass a repo-relative worktree path, and
   // `resolve(root, rel)` below produces an absolute one — comparing the two
   // as given would never match.
+  // ルートを最初に1回だけ解決する。
+  // ルート自体を解決できない場合は null とし、実在しない範囲と比較せず、すべての読み取りを拒否する。
+  // 呼び出し元からはリポジトリ相対の作業ツリーパスが来るが、下の resolve(root, rel) は絶対パスを返すので、先にルートも絶対化しないと一致しない。
   let rootReal: string | null;
   try {
     rootReal = realpathSync(resolve(root));

@@ -82,7 +82,12 @@ export const getGitRepoRootAsync = async (
 
 /**
  * getLatestGitHubRelease returns the release tag as a string.
+ *
+ * 日本語
+ * getLatestGitHubRelease はリリースのタグを文字列として返す。
  * @returns string of the release tag (e.g. "v1.2.3").
+ *
+ * リリースタグの文字列（例は "v1.2.3"）。
  */
 export const getLatestGitHubRelease = async (
   proxy?: string,
@@ -94,6 +99,9 @@ export const getLatestGitHubRelease = async (
 
     // Lazy-load undici so it stays out of the eager startup closure
     // (issue #7264).
+    //
+    // 日本語
+    // 起動直後の依存関係に含めないよう、undici を遅延読み込みする
     const dispatcher = proxy
       ? new (await loadUndici()).ProxyAgent(proxy)
       : undefined;
@@ -147,11 +155,17 @@ function parseGitHubRepoInfo(remoteUrl: string): {
   repo: string;
 } {
   // Handle SCP-style SSH URLs (git@github.com:owner/repo.git)
+  //
+  // 日本語
+  // SCP 形式の SSH URL（git@github.com:owner/repo.git）を処理する。
   let urlToParse = remoteUrl;
   if (remoteUrl.startsWith('git@github.com:')) {
     urlToParse = remoteUrl.replace('git@github.com:', '');
   } else if (remoteUrl.startsWith('git@')) {
     // SSH URL for a different provider (GitLab, Bitbucket, etc.)
+    //
+    // 日本語
+    // 別のプロバイダー（GitLab、Bitbucket など）の SSH URL。
     throw new Error(
       `Owner & repo could not be extracted from remote URL: ${remoteUrl}`,
     );

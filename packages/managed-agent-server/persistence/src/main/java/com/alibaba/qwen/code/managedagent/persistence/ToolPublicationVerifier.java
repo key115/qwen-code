@@ -11,7 +11,7 @@ import java.util.concurrent.Semaphore;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 
-/** Database-backed verification uses a separate, bounded pool from retention. */
+/** Database-backed verification uses a separate, bounded pool from retention. （データベースを使う検証は、保持処理とは別の上限付きプールで行う。） */
 public final class ToolPublicationVerifier implements AutoCloseable {
     private static final Logger LOG = LoggerFactory.getLogger(ToolPublicationVerifier.class);
     private final ToolPublicationDataStore data;
@@ -39,6 +39,7 @@ public final class ToolPublicationVerifier implements AutoCloseable {
                     try {
                         while (!closed && runOnce()) {
                             // Drain immediately instead of delaying each sequential upload by a tick.
+                            // 連続するアップロードを 1 件ずつ定期処理待ちにせず、直ちにキューを処理する。
                         }
                     } finally {
                         slots.release();

@@ -14,6 +14,8 @@
  * Parses SGR parameters and applies them to a TextStyle.
  * Handles both semicolon (;) and colon (:) separated parameters.
  */
+// 表示属性を選ぶ SGR のパラメーターを解析し、TextStyle に適用する。
+// セミコロン区切りとコロン区切りの両方を扱う。
 
 import type { NamedColor, TextStyle, UnderlineStyle } from './types.js';
 import { defaultStyle } from './types.js';

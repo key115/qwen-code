@@ -122,6 +122,7 @@ describe('SuggestionsDisplay', () => {
   it('highlights active item', async () => {
     // This test relies on visual inspection or implementation details (colors)
     // For now, we just ensure it renders without error and contains the item
+    // 色の違いは目視や描画の実装に依存するため、このテストではエラーなく表示でき、項目が含まれることを確かめる。
     const { lastFrame } = await render(
       <SuggestionsDisplay
         suggestions={mockSuggestions}

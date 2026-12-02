@@ -28,6 +28,9 @@ const MAX_TEXT_LENGTH = 65536;
  * whole listing fails with EMFILE under a low *hard* `RLIMIT_NOFILE` (docker
  * `--ulimit nofile=`, systemd `LimitNOFILE=`, CI runners). Read in batches
  * instead; the final sort keeps the result order unchanged.
+ *
+ * 日本語
+ * 一覧取得ではレコードごとにファイル記述子を一つ開きます。大きいボードを一度の Promise.all で処理すると、同時に開く記述子に上限がなく、最大数は項目数に比例します。docker の --ulimit nofile=、systemd の LimitNOFILE=、CI のランナーなどで RLIMIT_NOFILE のハード上限が低ければ、一覧全体が EMFILE で失敗します。分割して読み込み、最後にソートすることで結果の順序を保ちます。
  */
 const READ_BATCH_SIZE = 32;
 const TASK_FILE =

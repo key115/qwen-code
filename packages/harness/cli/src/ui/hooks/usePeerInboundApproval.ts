@@ -13,6 +13,10 @@
  * the text notice plus `/peers`, which is why the gate treats a listener as
  * optional rather than assuming one.
  */
+// 保留中のセッション間メッセージの承認プロンプト。
+// このセッションを受信確認の画面として登録するのは TUI だけ。
+// 画面のない実行や ACP セッションには入力を求める場所がないため、テキストの通知と /peers を使う。
+// 受信側がリスナーを任意とするのはこのため。
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
@@ -39,11 +43,16 @@ export interface UsePeerInboundApprovalParams {
    * approval dialog renders last of all of them, so a request taken while one of
    * them is up would be pinned and timing out where nobody can see it.
    */
+  // 今プロンプトを出すと実際に画面に表示できるか。
+  // 他のダイアログや権限確認が画面を使う間は false。
+  // この承認ダイアログは最後に描画されるため、その間に引き受けると、見えないまま要求が固定され期限に向かってしまう。
   canPrompt: boolean;
 }
 
 export interface UsePeerInboundApprovalResult {
   /** The message currently being asked about, or null. */
+  // 現在確認中のメッセージ。
+  // なければ null。
   peerInboundApprovalRequest: PeerInboundApprovalRequestState | null;
   handlePeerInboundApproval: (result: PeerInboundApprovalResult) => void;
 }
@@ -58,6 +67,8 @@ export function usePeerInboundApproval({
   // The gate calls the listener from a socket callback and reads back, in the
   // same tick, whether we took the question. React state is too late for that,
   // so the outstanding id is tracked in a ref.
+  // 受信側はソケットのコールバックからリスナーを呼び、同じ処理周期内で質問を引き受けたか読み取る。
+  // React の状態更新では遅いため、応答待ちの ID は参照に保持する。
   const outstandingIdRef = useRef<string | null>(null);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const settingsRef = useRef(settings);
@@ -82,11 +93,16 @@ export function usePeerInboundApproval({
       // notice rather than stacking a dialog behind this one; returning false
       // tells the gate we are not asking, so it does not treat the entry as
       // pinned by a question nobody is being asked.
+      // 一度に一つだけ確認する。
+      // 二つ目はダイアログを背後に重ねずテキスト通知付きでキューに残す。
+      // false を返して質問を担当しないと伝えることで、誰にも表示されていない質問が要求を固定するのを防ぐ。
       if (outstandingIdRef.current !== null) return false;
       // Another surface owns the screen. Taking the question anyway would pin the
       // entry and start its expiry behind a dialog that never renders it.
       // Declining leaves it queued with its text notice and `/peers`, exactly as
       // a second concurrent hold is handled.
+      // 他の画面を表示中に引き受けると、ダイアログの背後で項目が固定され、表示されないまま期限を迎える。
+      // 引き受けず、同時に二つ目の要求が来た場合と同様に、テキスト通知と /peers で確認できるキューに残す。
       if (!canPromptRef.current) return false;
       outstandingIdRef.current = held.id;
 
@@ -99,11 +115,15 @@ export function usePeerInboundApproval({
         // registry lookup, no probe, resolved by the transport when the message
         // arrived. Asking again here rendered the dialog with an unqualified
         // claim first and corrected it a tick later.
+        // 到着時に通信側が登録状況を調べた結果だけを、弱い識別情報として提示する。
+        // 接続して確かめた結果ではない。
+        // ここで再照会すると、最初は無条件に識別できたように表示し、次の処理周期で訂正することになる。
         knownPeer: held.knownPeer,
       });
 
       // Withdrawn when the message leaves the queue some other way — released
       // by a policy change, evicted, or settled at shutdown.
+      // 方針変更で許可された場合、キューから除かれた場合、終了時に処理が確定した場合など、他の経路でメッセージがキューを離れたら確認を取り下げる。
       held.signal.addEventListener(
         'abort',
         () => {
@@ -118,6 +138,8 @@ export function usePeerInboundApproval({
           if (outstandingIdRef.current !== held.id) return;
           // Distinct from a denial: `expired` tells the sending model nobody
           // was there, where `denied` says a human considered it and refused.
+          // expired は応答する人がいなかったことを送信元のモデルに伝える。
+          // 人が確認して拒否したことを示す denied と区別する。
           resolveHeldMessage(held.id, 'expire');
           clear();
         }, timeoutMs);
@@ -137,6 +159,8 @@ export function usePeerInboundApproval({
   // The claim is given back when the screen is taken from us, not merely withheld
   // when it was never ours: a tool permission prompt can appear while this dialog
   // is already up, and it renders in front of this one.
+  // 画面を使えない場合に最初から引き受けないだけでなく、使用中に他の画面が優先された場合も質問の担当を返す。
+  // このダイアログの表示後にツールの権限確認が現れると、その方が手前に描画されるため。
   useEffect(() => {
     if (canPrompt) return;
     const id = outstandingIdRef.current;
@@ -149,6 +173,7 @@ export function usePeerInboundApproval({
     (result: PeerInboundApprovalResult) => {
       const id = outstandingIdRef.current;
       // Cleared first so the abort fired by resolving does not re-enter.
+      // 応答を確定するときに発火する中止通知が再入しないよう、先に消去する。
       clear();
       if (id === null) return;
       resolveHeldMessage(

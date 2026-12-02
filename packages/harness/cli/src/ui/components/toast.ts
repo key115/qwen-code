@@ -22,6 +22,7 @@ export interface ToastMessage {
  * Selects the single transient message that temporarily replaces the normal
  * StatusRow tip or shortcut hint.
  */
+// 通常の StatusRow のヒントやショートカット案内に一時的に代えて表示するメッセージを1件選ぶ。
 export function getToastMessage(
   uiState: UIState,
   inputState: InputState,

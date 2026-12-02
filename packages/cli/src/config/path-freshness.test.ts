@@ -15,6 +15,13 @@ import { getTrustedFoldersPath } from './trustedFolders.js';
 // A top-level `const` would freeze the pre-bootstrap value and split state
 // across callers. Each test mutates `process.env.QWEN_HOME` post-load and
 // asserts the exported path getters reflect the new value.
+//
+// 日本語
+// 回帰チェック。`QWEN_HOME` を解決する `preResolveHomeEnvOverrides()` は、
+// 設定や trustedFolders のパスをインポートするモジュールが読み込まれた後に実行される。
+// トップレベルの `const` で保存すると起動処理前の値に固定され、呼び出し元ごとに状態が分かれる。
+// 各テストで読み込み後に `process.env.QWEN_HOME` を変更し、
+// 公開したパスのゲッターが新しい値を返すことを確認する。
 
 describe('settings/trustedFolders path getters are lazy', () => {
   let originalQwenHome: string | undefined;

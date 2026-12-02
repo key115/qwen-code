@@ -24,6 +24,7 @@ function listedModelSource(model: QoderListedModel): SessionModelSource {
 }
 
 /** Projects a listed server-provider model; direct-connection secrets are not copied. */
+// 一覧にあるサーバープロバイダーのモデルを変換する。直接接続用の秘密情報はコピーしない。
 function listedModelToInfo(model: QoderListedModel): SessionModelInfo {
   const efforts = model.capabilities.reasoning.supportedEfforts;
   const enabledEfforts = efforts.filter((effort) => effort !== 'none');
@@ -82,6 +83,9 @@ function listedModelToInfo(model: QoderListedModel): SessionModelInfo {
  * plus direct-connection models listed by the provider. Custom Provider
  * models stay local to the session.
  */
+// モデルのスナップショットから、サーバーモデルとプロバイダーが列挙した
+// 直接接続モデルでセッションのモデル一覧を作る。カスタムプロバイダーの
+// モデルはセッション内だけで使う。
 export function projectSessionListedModels(
   models: readonly Model[],
   options: { outerProviders?: readonly string[] } = {},
@@ -114,6 +118,10 @@ export function projectSessionListedModels(
  *
  * @param config - Application configuration
  */
+// セッションの ModelProviderManager の
+// スナップショットから、コントローラーに公開するモデルの全一覧を作る。接続用の秘密情報は
+// 出力に含めない。
+// 引数：config：アプリケーション設定
 export async function buildSessionModelList(
   config: Config,
   options: { outerProviders?: readonly string[] } = {},
@@ -129,6 +137,9 @@ export async function buildSessionModelList(
  * ModelProviderManager live (optionally appending external-provider channels)
  * and projects the result like buildSessionModelList(). Errors propagate.
  */
+// SDK からの要求時にモデル一覧を作る。セッションの ModelProviderManager を
+// その場で更新し、必要に応じて外部プロバイダーのチャネルを加え、
+// buildSessionModelList() と同じ方法で結果を変換する。エラーは呼び出し元に伝える。
 export async function buildLiveSessionModelList(
   config: Config,
   options: { outerProviders?: readonly string[] } = {},

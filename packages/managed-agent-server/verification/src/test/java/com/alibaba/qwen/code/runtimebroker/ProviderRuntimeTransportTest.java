@@ -57,7 +57,9 @@ class ProviderRuntimeTransportTest {
     private volatile UnaryOperator<Map<String, Object>> response = body -> body;
     private volatile byte[] rawBody;
     private volatile boolean chunked;
-    /** A result spelled out as JSON text, for number forms a map cannot carry. */
+    /** A result spelled out as JSON text, for number forms a map cannot carry.
+     * Map では表せない数値形式を扱うため、結果を JSON テキストで直接記述する。
+     */
     private volatile String rawResult;
 
     @BeforeEach
@@ -65,6 +67,7 @@ class ProviderRuntimeTransportTest {
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.createContext(ProviderRuntimeProtocol.PATH, exchange -> {
             // Headers are asserted on the test thread; a failure here only drops the exchange.
+            // ヘッダーの検証はテストスレッドで行う。ここで失敗すると通信が途切れるだけである。
             Map<String, Object> request = JsonCodec.parseObject(
                     exchange.getRequestBody().readAllBytes(), "request");
             requests.add(request);
@@ -179,6 +182,7 @@ class ProviderRuntimeTransportTest {
     void stop() {
         server.stop(0);
         // Every request any test sent carried the Broker's credentials.
+        // どのテストが送ったリクエストにも Broker の資格情報が含まれていた。
         for (Headers sent : headers) {
             assertEquals("Bearer secret", sent.getFirst("Authorization"), "Authorization");
             assertEquals("lease", sent.getFirst("X-Qwen-Managed-Lease-Id"), "X-Qwen-Managed-Lease-Id");
@@ -315,6 +319,7 @@ class ProviderRuntimeTransportTest {
         for (String kind : Set.of("acquire", "release", "manifest", "begin-turn", "prepare",
                 "confirmation", "confirm", "preflight", "execute", "status", "cancel",
                 // The TS per-file cap is sized against this tier.
+                // TypeScript 側のファイル単位の上限は、この区分に合わせて設定されている。
                 "workspace-context")) {
             assertEquals(1024 * 1024, ProviderRuntimeProtocol.limit(kind), kind);
         }
@@ -324,15 +329,18 @@ class ProviderRuntimeTransportTest {
     void refusesVoidViolationsMissingResultsAndForeignModificationSources() {
         Map<String, Object> reference = reference();
         // A void control must answer with a null result.
+        // 値を返さない制御操作は結果に null を返す必要がある。
         result = Map.of();
         assertThrows(CompletionException.class, () -> transport.control(lease, session,
                 Map.of("kind", "confirm", "reference", reference, "outcome", "proceed_once"))
                 .toCompletableFuture().join());
         // A result-bearing control must answer with an object.
+        // 結果を返す制御操作にはオブジェクトで応答する。
         result = null;
         assertThrows(CompletionException.class, () -> transport.control(lease, session,
                 Map.of("kind", "manifest")).toCompletableFuture().join());
         // A content modification cannot cite another Session's invocation.
+        // 内容の変更で他のセッションの呼び出しを参照することはできない。
         Map<String, Object> identity = new LinkedHashMap<>(reference);
         identity.remove("invocationId");
         identity.remove("argsDigest");
@@ -345,6 +353,7 @@ class ProviderRuntimeTransportTest {
         assertEquals("runtime_control_operation_invalid", error.getCode());
         // A confirm outcome outside the accepted set and a non-boolean modality
         // are refused before anything is sent.
+        // 許容範囲外の確認結果や、真偽値でないモダリティーは送信前に拒否する。
         assertThrows(RuntimeBrokerException.class,
                 () -> ProviderRuntimeProtocol.control(Map.of("kind", "confirm", "reference",
                         reference, "outcome", "restore_previous"), HARNESS, SESSION));
@@ -378,6 +387,7 @@ class ProviderRuntimeTransportTest {
         assertEquals("runtime_control_operation_too_large", error.getCode());
         assertEquals(false, error.isRetryable());
         // Only the acquire prelude went out; the oversized operation never did.
+        // 送信されたのは取得の前処理だけで、サイズ超過の操作は送信されていない。
         assertEquals(1, requests.size());
         assertEquals(Map.of("kind", "acquire"), requests.getFirst().get("operation"));
     }
@@ -431,6 +441,8 @@ class ProviderRuntimeTransportTest {
     void rejectsMalformedStatusAndForeignOrPayloadBearingReferences() {
         // Every status but the unknown one carries a valid cursor set apart
         // from the single field under test.
+        // 不明を除くすべてのステータスについて、検証対象の一つのフィールド以外には有効なカーソル一式を
+        // 指定する。
         for (Object invalid : List.of(
                 Map.of("state", "settled", "cancelRequested", false, "lastSeq", 1,
                         "firstAvailableSeq", 0, "progressGap", false, "progress", List.of()),
@@ -479,6 +491,7 @@ class ProviderRuntimeTransportTest {
     @Test
     void refusesAProviderAnswerThatIsNotAJsonObjectAsAPermanentFailure() {
         // A gateway page and an array fail to parse; a JSON null parses to nothing.
+        // ゲートウェイのページと配列は解析に失敗し、JSON の null の解析では値が得られない。
         for (String body : List.of("<html>Bad Gateway</html>", "[]", "null")) {
             rawBody = body.getBytes(StandardCharsets.UTF_8);
             assertAttestationInvalid(() -> transport.execute(lease, session, reference()), body);
@@ -489,6 +502,8 @@ class ProviderRuntimeTransportTest {
     void refusesProviderStatusCursorsThatAreNotSafeExactIntegers() {
         // The first three coerce to Short 4, Byte 4 and Double 1.0;
         // the fourth exceeds JavaScript's safe integer ceiling.
+        // 最初の三つはそれぞれ Short の 4、Byte の 4、Double の 1.0 に変換される。四つ目は JavaScript
+        // の安全な整数の上限を超える。
         for (String cursor : List.of("65540S", "260B", "1.0000000000000001D", "9007199254740992")) {
             rawResult = "{\"state\":\"executing\",\"cancelRequested\":false,\"lastSeq\":" + cursor
                     + ",\"firstAvailableSeq\":0,\"progressGap\":false,\"progress\":[]}";
@@ -519,6 +534,7 @@ class ProviderRuntimeTransportTest {
     @Test
     void refusesAnUnpairedSurrogateAnywhereInAControl() {
         // The JSON writer would send one as '?', which a shell reads as a wildcard.
+        // JSON ライターは単独のサロゲートを「?」として送り、Shell はそれをワイルドカードとして解釈する。
         Map<String, Object> identity = new LinkedHashMap<>(reference());
         identity.remove("invocationId");
         identity.remove("argsDigest");
@@ -538,6 +554,7 @@ class ProviderRuntimeTransportTest {
                         "/work/" + text, "snapshots", List.of())));
         for (Function<String, Map<String, Object>> operation : operations) {
             // Well-formed, the same operation passes.
+            // 同じ操作でも形式が正しければ検査を通る。
             ProviderRuntimeProtocol.control(operation.apply("x"), HARNESS, SESSION);
             for (String surrogate : List.of("\uD800", "\uDC00")) {
                 RuntimeBrokerException error = assertThrows(RuntimeBrokerException.class,

@@ -3,6 +3,12 @@
 //! `.cua-theme` files contain zstd-compressed postcard data behind a fixed
 //! header. The privileged overlay never parses Lottie, ZIP, JSON, fonts,
 //! expressions, URLs, or arbitrary source paths.
+//!
+//! 制限付き形式にコンパイルしたカーソルテーマと、ローカルにインストール済みのテーマの保管場所。
+//!
+//! `.cua-theme` は固定ヘッダーに続けて、zstd 圧縮した postcard データを
+//! 格納する。権限を持つオーバーレイは Lottie、ZIP、JSON、
+//! フォント、式、URL、任意のソースパスを一切解析しない。
 
 use crate::{CursorAction, CursorVisualState};
 use anyhow::{anyhow, bail, Context, Result};
@@ -57,6 +63,8 @@ pub struct CompiledTransform {
     pub anchor: [f32; 2],
     pub position: [f32; 2],
     /// Multipliers, where `[1.0, 1.0]` is the Lottie 100% scale.
+    ///
+    /// 倍率。`[1.0, 1.0]` は Lottie で 100% の大きさを表す。
     pub scale: [f32; 2],
     pub rotation_degrees: f32,
 }
@@ -92,6 +100,8 @@ pub struct CompiledDrawCommand {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CompiledFrame {
     /// Bounded vector commands in the theme's 128×128 coordinate space.
+    ///
+    /// テーマの 128×128 の座標空間内で、制限された種類だけを許すベクトル描画命令。
     pub commands: Vec<CompiledDrawCommand>,
 }
 
@@ -501,6 +511,13 @@ pub fn resolve_theme_selection(id: &str) -> Result<Option<Arc<CompiledTheme>>> {
 /// same authoring compiler as custom themes, and embedded in the binary. A
 /// corrupt checked-in artifact is a build/test defect rather than a recoverable
 /// user configuration error.
+///
+/// リポジトリに含まれる既定テーマの成果物をプロセスごとに一度だけデコードする。
+///
+/// `assets/build_default_theme.py` が生成したバイト列を、
+/// カスタムテーマと同じ作成用コンパイラーで検証し、バイナリに埋め込む。
+/// リポジトリ内の成果物が破損している場合は、利用者が設定を直して
+/// 回復するエラーではなく、ビルドやテストで見つけるべき不具合である。
 pub fn embedded_default_theme() -> Arc<CompiledTheme> {
     static DEFAULT: OnceLock<Arc<CompiledTheme>> = OnceLock::new();
     Arc::clone(DEFAULT.get_or_init(|| {
@@ -767,6 +784,12 @@ pub fn paint_compiled_theme(
 ///
 /// Custom themes pass `None` and retain their authored colors. Only the
 /// checked-in `cua.default` path passes a tint.
+///
+/// コンパイル済みテーマを描画する。必要に応じて、組み込みテーマの
+/// 青のパレット項目をセッションごとの固定の塗り色に置き換える。
+///
+/// カスタムテーマは `None` を渡し、作者の指定した色を保つ。
+/// 色味を指定するのはリポジトリ内の `cua.default` の経路だけである。
 #[allow(clippy::too_many_arguments)]
 pub fn paint_compiled_theme_with_tint(
     target: &mut tiny_skia::Pixmap,

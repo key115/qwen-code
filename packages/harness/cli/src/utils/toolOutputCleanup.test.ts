@@ -18,6 +18,7 @@ describe('Tool Output Cleanup', () => {
 
   beforeEach(async () => {
     // Create a unique temp directory for each test
+    // テストごとに固有の一時ディレクトリを作る。
     testTempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'tool-output-test-'));
     vi.spyOn(runLogger, 'error').mockImplementation(() => {});
     vi.spyOn(runLogger, 'warn').mockImplementation(() => {});
@@ -27,10 +28,12 @@ describe('Tool Output Cleanup', () => {
   afterEach(async () => {
     vi.restoreAllMocks();
     // Clean up the temp directory
+    // 一時ディレクトリを削除する。
     try {
       await fs.rm(testTempDir, { recursive: true, force: true });
     } catch {
       // Ignore cleanup errors
+      // 後片付け中のエラーは無視する。
     }
   });
 
@@ -69,6 +72,7 @@ describe('Tool Output Cleanup', () => {
       };
 
       // Don't create the tool-outputs directory
+      // tool-outputs ディレクトリを作らない。
       const result = await cleanupToolOutputFiles(settings, false, testTempDir);
 
       expect(result.disabled).toBe(false);
@@ -88,6 +92,7 @@ describe('Tool Output Cleanup', () => {
       };
 
       // Create tool-outputs directory and files
+      // tool-outputs ディレクトリとファイルを作る。
       const toolOutputDir = path.join(testTempDir, TOOL_OUTPUTS_DIR);
       await fs.mkdir(toolOutputDir, { recursive: true });
 
@@ -96,6 +101,7 @@ describe('Tool Output Cleanup', () => {
       const tenDaysAgo = now - 10 * 24 * 60 * 60 * 1000;
 
       // Create files with different ages
+      // 経過日数が異なるファイルを作る。
       const recentFile = path.join(toolOutputDir, 'shell_recent.txt');
       const oldFile = path.join(toolOutputDir, 'shell_old.txt');
 
@@ -103,6 +109,7 @@ describe('Tool Output Cleanup', () => {
       await fs.writeFile(oldFile, 'old content');
 
       // Set file modification times
+      // ファイルの更新時刻を設定する。
       await fs.utimes(recentFile, fiveDaysAgo / 1000, fiveDaysAgo / 1000);
       await fs.utimes(oldFile, tenDaysAgo / 1000, tenDaysAgo / 1000);
 
@@ -110,10 +117,11 @@ describe('Tool Output Cleanup', () => {
 
       expect(result.disabled).toBe(false);
       expect(result.scanned).toBe(2);
-      expect(result.deleted).toBe(1); // Only the 10-day-old file should be deleted
+      expect(result.deleted).toBe(1); // Only the 10-day-old file should be deleted（10 日前のファイルだけが削除対象になる。）
       expect(result.failed).toBe(0);
 
       // Verify the old file was deleted and recent file remains
+      // 古いファイルは削除され、新しいファイルは残ったことを確認する。
       const remainingFiles = await fs.readdir(toolOutputDir);
       expect(remainingFiles).toContain('shell_recent.txt');
       expect(remainingFiles).not.toContain('shell_old.txt');
@@ -130,6 +138,7 @@ describe('Tool Output Cleanup', () => {
       };
 
       // Create tool-outputs directory and files
+      // tool-outputs ディレクトリとファイルを作る。
       const toolOutputDir = path.join(testTempDir, TOOL_OUTPUTS_DIR);
       await fs.mkdir(toolOutputDir, { recursive: true });
 
@@ -139,6 +148,7 @@ describe('Tool Output Cleanup', () => {
       const threeDaysAgo = now - 3 * 24 * 60 * 60 * 1000;
 
       // Create 3 files with different ages
+      // 経過日数が異なるファイルを 3 件作る。
       const file1 = path.join(toolOutputDir, 'shell_1.txt');
       const file2 = path.join(toolOutputDir, 'shell_2.txt');
       const file3 = path.join(toolOutputDir, 'shell_3.txt');
@@ -148,6 +158,8 @@ describe('Tool Output Cleanup', () => {
       await fs.writeFile(file3, 'content 3');
 
       // Set file modification times (file3 is oldest)
+      // ファイルの更新時刻を設定する。
+      // file3 が最も古い。
       await fs.utimes(file1, oneDayAgo / 1000, oneDayAgo / 1000);
       await fs.utimes(file2, twoDaysAgo / 1000, twoDaysAgo / 1000);
       await fs.utimes(file3, threeDaysAgo / 1000, threeDaysAgo / 1000);
@@ -156,10 +168,11 @@ describe('Tool Output Cleanup', () => {
 
       expect(result.disabled).toBe(false);
       expect(result.scanned).toBe(3);
-      expect(result.deleted).toBe(1); // Should delete 1 file to get down to maxCount of 2
+      expect(result.deleted).toBe(1); // Should delete 1 file to get down to maxCount of 2（上限 maxCount の 2 件まで減らすため、1 件を削除する。）
       expect(result.failed).toBe(0);
 
       // Verify the oldest file was deleted
+      // 最も古いファイルが削除されたことを確認する。
       const remainingFiles = await fs.readdir(toolOutputDir);
       expect(remainingFiles).toHaveLength(2);
       expect(remainingFiles).not.toContain('shell_3.txt');
@@ -176,6 +189,7 @@ describe('Tool Output Cleanup', () => {
       };
 
       // Create empty tool-outputs directory
+      // 空の tool-outputs ディレクトリを作る。
       const toolOutputDir = path.join(testTempDir, TOOL_OUTPUTS_DIR);
       await fs.mkdir(toolOutputDir, { recursive: true });
 
@@ -199,6 +213,7 @@ describe('Tool Output Cleanup', () => {
       };
 
       // Create tool-outputs directory and files
+      // tool-outputs ディレクトリとファイルを作る。
       const toolOutputDir = path.join(testTempDir, TOOL_OUTPUTS_DIR);
       await fs.mkdir(toolOutputDir, { recursive: true });
 
@@ -210,11 +225,12 @@ describe('Tool Output Cleanup', () => {
       const tenDaysAgo = now - 10 * 24 * 60 * 60 * 1000;
 
       // Create 5 files with different ages
-      const file1 = path.join(toolOutputDir, 'shell_1.txt'); // 1 day old - keep
-      const file2 = path.join(toolOutputDir, 'shell_2.txt'); // 2 days old - keep
-      const file3 = path.join(toolOutputDir, 'shell_3.txt'); // 2.5 days old - delete by count
-      const file4 = path.join(toolOutputDir, 'shell_4.txt'); // 5 days old - delete by age
-      const file5 = path.join(toolOutputDir, 'shell_5.txt'); // 10 days old - delete by age
+      // 経過日数が異なるファイルを 5 件作る。
+      const file1 = path.join(toolOutputDir, 'shell_1.txt'); // 1 day old - keep（1 日前なので残す。）
+      const file2 = path.join(toolOutputDir, 'shell_2.txt'); // 2 days old - keep（2 日前なので残す。）
+      const file3 = path.join(toolOutputDir, 'shell_3.txt'); // 2.5 days old - delete by count（2.5 日前。件数の上限を超えるため削除する。）
+      const file4 = path.join(toolOutputDir, 'shell_4.txt'); // 5 days old - delete by age（5 日前。保持期間を超えたため削除する。）
+      const file5 = path.join(toolOutputDir, 'shell_5.txt'); // 10 days old - delete by age（10 日前。保持期間を超えたため削除する。）
 
       await fs.writeFile(file1, 'content 1');
       await fs.writeFile(file2, 'content 2');
@@ -223,6 +239,7 @@ describe('Tool Output Cleanup', () => {
       await fs.writeFile(file5, 'content 5');
 
       // Set file modification times
+      // ファイルの更新時刻を設定する。
       await fs.utimes(file1, oneDayAgo / 1000, oneDayAgo / 1000);
       await fs.utimes(file2, twoDaysAgo / 1000, twoDaysAgo / 1000);
       await fs.utimes(
@@ -238,10 +255,12 @@ describe('Tool Output Cleanup', () => {
       expect(result.disabled).toBe(false);
       expect(result.scanned).toBe(5);
       // file4 and file5 deleted by maxAge, file3 deleted by maxCount
+      // file4 と file5 は maxAge、file3 は maxCount により削除される。
       expect(result.deleted).toBe(3);
       expect(result.failed).toBe(0);
 
       // Verify only the 2 newest files remain
+      // 新しい方の 2 件だけが残ることを確認する。
       const remainingFiles = await fs.readdir(toolOutputDir);
       expect(remainingFiles).toHaveLength(2);
       expect(remainingFiles).toContain('shell_1.txt');
@@ -262,6 +281,7 @@ describe('Tool Output Cleanup', () => {
       };
 
       // Create tool-outputs directory and an old file
+      // tool-outputs ディレクトリと古いファイルを作る。
       const toolOutputDir = path.join(testTempDir, TOOL_OUTPUTS_DIR);
       await fs.mkdir(toolOutputDir, { recursive: true });
 
@@ -307,6 +327,7 @@ describe('Tool Output Cleanup', () => {
       await fs.mkdir(recentSessionDir);
 
       // Set modification times
+      // 更新時刻を設定する。
       await fs.utimes(oldSessionDir, tenDaysAgo / 1000, tenDaysAgo / 1000);
       await fs.utimes(recentSessionDir, oneHourAgo / 1000, oneHourAgo / 1000);
 
@@ -359,6 +380,7 @@ describe('Tool Output Cleanup', () => {
       await fs.mkdir(toolOutputDir, { recursive: true });
 
       // Create an unsafe directory name
+      // 安全でないディレクトリ名を作る。
       const unsafeDir = path.join(toolOutputDir, 'session-.._.._danger');
       await fs.mkdir(unsafeDir, { recursive: true });
 
@@ -373,6 +395,7 @@ describe('Tool Output Cleanup', () => {
       );
 
       // Directory should still exist (it was skipped, not deleted)
+      // このディレクトリは削除対象から除外され、存在し続ける。
       const entries = await fs.readdir(toolOutputDir);
       expect(entries).toContain('session-.._.._danger');
 

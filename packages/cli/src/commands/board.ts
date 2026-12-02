@@ -37,6 +37,8 @@ async function emit(
   // Sanitize without flattening: the `show` panel and `ask --wait` answers
   // are genuinely multi-line, and `sanitizeTerminalText` keeps LF/TAB while
   // neutralizing dangerous control sequences.
+  // show のパネルと ask --wait の回答には複数行が必要になる。
+  // sanitizeTerminalText は改行とタブを残し、危険な制御シーケンスを無効化する。
   const text = `${argv.json ? JSON.stringify(value) : sanitizeTerminalText(human)}\n`;
   // `parseArguments` calls `process.exit` as soon as this handler resolves. A
   // write to a pipe is asynchronous, so resolving before stdout has drained
@@ -47,6 +49,11 @@ async function emit(
   // second one from surfacing as an uncaught exception, and the callback
   // decides the outcome — a closed reader ends the pipeline normally, while
   // any other write failure still has to reach the caller.
+  // このハンドラーが完了すると parseArguments はすぐ process.exit を呼ぶ。
+  // パイプへの書き込みは非同期なので、標準出力を排出する前に完了すると、バッファーを超えた出力が途中で切れても終了コードは0になる。
+  // 読み手が途中で閉じる場合（例 … | head）は、書き込みのコールバックとストリームの error イベントの両方に通知される。
+  // リスナーで後者が未捕捉例外になるのを防ぎ、コールバックで結果を決める。
+  // 読み手が閉じたときはパイプラインを正常終了し、それ以外の書き込みエラーは呼び出し元に伝える。
   if (process.stdout.listenerCount('error') === 0) {
     process.stdout.on('error', () => {});
   }
@@ -199,6 +206,8 @@ export const boardCommand: CommandModule = {
             const board = requireBoardName(a.board);
             // Validate the local wait before creating the ask: a rejected
             // `--timeout` must not leave an orphaned open ask on the board.
+            // ボードに質問を作成する前に、ローカルで待つ時間を検証する。
+            // --timeout を受け付けられない場合に回答待ちの質問だけが残るのを防ぐ。
             const waitMs = a.wait
               ? finiteNumber(a.timeout * 1000, '--timeout', 0)
               : 0;

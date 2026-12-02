@@ -33,12 +33,16 @@ export interface PeerInboundApprovalResult {
 
 export interface PeerInboundApprovalRequestState {
   /** Held-message id, used to resolve the message when the user answers. */
+  // 保留中のメッセージの ID。
+  // ユーザーが回答したとき、処理対象を特定するために使う。
   id: string;
   cause: HoldCause;
   summary: HeldMessageSummary;
   /** Messages held behind this one, which are reviewable only via `/peers`. */
+  // 現在の項目の後ろに保留されていて、/peers からだけ確認できるメッセージ。
   otherHeldCount: number;
   /** True when the claimed address matches a session in the local registry. */
+  // 申告されたアドレスがローカルレジストリのセッションに一致した場合は真。
   knownPeer: boolean;
 }
 
@@ -53,6 +57,7 @@ const CAUSE_EXPLANATIONS: Record<string, string> = {
   'mode-mismatch':
     'The sending session runs with a different permission posture than this one, so it may be asking this session to do something it could not do itself.',
   // Read on access so the explanation names the installed product.
+  // 実際にインストールされている製品名を説明に入れるため、参照時に読み取る。
   get 'unregistered-sender'() {
     return `The sender's address does not match any registered session on this machine, so it may not be a ${BRAND_CLI_NAME} session at all.`;
   },
@@ -68,6 +73,9 @@ const CAUSE_EXPLANATIONS: Record<string, string> = {
  * trustworthy or complete: identity is a claim, and approving delivers the whole
  * message, not just the excerpt on screen.
  */
+// 受信時の判定で保留されたピアのメッセージについて承認を求める画面。
+// 表示する内容は送信側が記述し、受信時に無害化と切り詰めが施されている。
+// 本人情報は自己申告であり、承認すると表示中の抜粋だけでなくメッセージ全体が届くことを明示する。
 export const PeerInboundApprovalDialog: React.FC<
   PeerInboundApprovalDialogProps
 > = ({ request, onComplete }) => {
@@ -101,6 +109,8 @@ export const PeerInboundApprovalDialog: React.FC<
   // The handle inside it is derived from the address rather than read from the
   // message, which is what lines it up with `/peers` — but it is not evidence
   // of who sent this: the address is a claim too.
+  // 送信者を示すすべての画面で書式を共通にし、同じメッセージの確認画面、保留通知、フィード行で表示が食い違うのを防ぐ。
+  // ハンドルは本文から取らずアドレスから導くので /peers と照合できるが、アドレス自体も自己申告であり、送信者を認証する根拠にはならない。
   const attribution = formatPeerAttribution({
     from: summary.claimedAddress,
     ...(summary.claimedName !== undefined && {

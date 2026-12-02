@@ -218,6 +218,7 @@ describe('BatchTaskStore', () => {
   });
 
   /** A task directory whose record this build cannot parse. */
+  // このビルドでは記録を解析できないタスクのディレクトリ。
   const breakRecord = (id: string, content = '{ truncated') => {
     const dir = path.join(root, 'tasks', id);
     fs.mkdirSync(dir, { recursive: true });
@@ -243,6 +244,7 @@ describe('BatchTaskStore', () => {
 
     // The session collector re-scans every minute; one bad record must not be
     // reported again on every pass.
+    // セッションの回収処理は毎分走査するが、同じ読み取り不能の記録を毎回報告しない。
     store.list(undefined, report);
     expect(details).toHaveLength(1);
   });
@@ -273,6 +275,9 @@ describe('BatchTaskStore', () => {
     // create() mkdirs before save() renames and remove() rms recursively, so
     // an empty task directory is a shape a live store really has — the
     // ordering test above builds one on purpose and expects it skipped.
+    // create() は save() が名前を変更する前にディレクトリを作り、remove() は再帰的に削除する。
+    // 稼働中のストアにも空のタスクディレクトリができる。
+    // 前の順序を調べるテストでは意図的に作り、読み飛ばすことを確認している。
     fs.mkdirSync(path.join(root, 'tasks', 'half-created'), { recursive: true });
 
     const details: string[] = [];
@@ -300,6 +305,8 @@ describe('BatchTaskStore', () => {
     // Without the field check this record sorts on an undefined createdAt and
     // then dies inside refreshTaskStatus / the collector's isOpen, taking the
     // healthy task's listing down with it.
+    // フィールドを調べなければこの記録は createdAt が undefined のまま並べ替えられ、その後 refreshTaskStatus や回収側の isOpen で例外が出る。
+    // すると正常なタスクまで一覧に表示できなくなる。
     expect(ids).toEqual([healthy.id]);
     expect(details).toHaveLength(1);
     expect(details[0]).toContain('shape-broken');
@@ -307,12 +314,15 @@ describe('BatchTaskStore', () => {
   });
 
   // A directory name carrying a control character is not expressible on NTFS.
+  // 制御文字を含むディレクトリ名は NTFS では表現できない。
   it.skipIf(process.platform === 'win32')(
     'strips terminal control sequences out of a reported name',
     () => {
       // readdirSync hands the name back verbatim and the detail is echoed to
       // the terminal, so an OSC payload in a directory name must not arrive
       // intact — the load error quotes the same name a second time.
+      // readdirSync は名前をそのまま返し、読み取りエラーにも同じ名前が再度現れる。
+      // 詳細は端末に表示されるので、ディレクトリ名に含まれる OSC シーケンスがそのまま出ないことを確かめる。
       breakRecord('paid\x1b]52;c;c2VjcmV0\x07task');
 
       const details: string[] = [];
@@ -336,6 +346,7 @@ describe('BatchTaskStore', () => {
     expect(details).toHaveLength(1);
 
     // The half-written file is completed by its rename, so the id reads.
+    // 書き込み途中だったファイルが名前変更で完成し、その ID を読み取れるようになる。
     const healthy = store.create(
       validatePlan(validPlan, 'plan.json'),
       root,
@@ -349,6 +360,7 @@ describe('BatchTaskStore', () => {
     expect(details).toHaveLength(1);
 
     // A later genuine failure on the same id is a new fact, said once.
+    // 同じ ID でも後で新たな失敗が起きれば、それは新しい事象として一度だけ報告する。
     breakRecord('flaky');
     store.list(undefined, report);
     expect(details).toHaveLength(2);
@@ -370,7 +382,7 @@ describe('BatchTaskStore', () => {
   });
 
   it('keeps task records private to the user', () => {
-    if (process.platform === 'win32') return; // POSIX modes only
+    if (process.platform === 'win32') return; // POSIX modes only（POSIX のアクセス権だけを対象とする。）
     const task = store.create(
       validatePlan(validPlan, 'plan.json'),
       root,
@@ -394,6 +406,8 @@ describe('BatchTaskStore', () => {
     );
     // A directory where the lock file should be: it exists, but reading it
     // fails, which used to loop without ever reaching the wait deadline.
+    // ロックファイルの位置にディレクトリがあると、存在はするが内容を読めない。
+    // 以前は待機期限の判定に到達せずループしていた。
     fs.mkdirSync(path.join(path.dirname(store.fileOf(task.id)), 'lock'));
     await expect(
       store.withLock(task.id, async () => 'ran', { waitMs: 0 }),
@@ -423,6 +437,8 @@ describe('BatchTaskStore', () => {
     const lock = path.join(path.dirname(store.fileOf(task.id)), 'lock');
     // The file exists before its content does; a reader in that gap must
     // not mistake it for a dead holder and steal it.
+    // 内容が書かれるより前にファイルが存在する。
+    // その間に読み取る側が保持プロセスを終了済みと取り違え、ロックを奪わないようにする。
     fs.writeFileSync(lock, '');
     await expect(store.withLock(task.id, async () => 'ok')).rejects.toThrow(
       /in use by another/,
@@ -439,6 +455,8 @@ describe('BatchTaskStore', () => {
     const lock = path.join(path.dirname(store.fileOf(task.id)), 'lock');
     await store.withLock(task.id, async () => {
       // Someone took over (e.g. after a stale check) while we worked.
+      // こちらが作業中に、別のプロセスがロックを引き継いだ。
+      // 古いロックかどうかを確かめた後などに起こる。
       fs.writeFileSync(lock, `${process.pid}\nother\nsuccessor\n`);
     });
     expect(fs.readFileSync(lock, 'utf8')).toContain('successor');
@@ -466,6 +484,7 @@ describe('BatchTaskStore', () => {
     );
     const lock = path.join(path.dirname(store.fileOf(task.id)), 'lock');
     // Its pid cannot be checked from here, dead-looking or not.
+    // 終了したように見えても、その PID をここから調べることはできない。
     fs.writeFileSync(lock, '2147483646\nsome-other-host\n');
     await expect(store.withLock(task.id, async () => 'ok')).rejects.toThrow(
       /on some-other-host.*delete/,
@@ -481,6 +500,7 @@ describe('BatchTaskStore', () => {
     );
     const lock = path.join(path.dirname(store.fileOf(task.id)), 'lock');
     // Far above any real pid limit, so it cannot name a live process.
+    // 実際の PID 上限を十分に超える値なので、実行中のプロセスは指し得ない。
     fs.writeFileSync(lock, '2147483646');
     await expect(store.withLock(task.id, async () => 'ok')).resolves.toBe('ok');
     expect(fs.existsSync(lock)).toBe(false);
@@ -535,6 +555,8 @@ describe('BatchTaskStore', () => {
     const newer = store.create({ ...plan, name: 'other' }, root, 'qwen-plus');
     // createdAt resolution is milliseconds; set it explicitly so the sort
     // key — not the id, not filesystem order — decides the assertion.
+    // createdAt の精度はミリ秒。
+    // ID やファイルシステムの順序に依存せず、この並べ替えキーで結果が決まるよう値を明示する。
     const olderRaw = JSON.parse(
       fs.readFileSync(store.fileOf(older.id), 'utf8'),
     ) as { createdAt: string };
@@ -595,6 +617,8 @@ describe('refreshTaskStatus', () => {
   it('surfaces an ambiguous submission over partial progress', () => {
     // A retry whose create answer was lost starts from failed/delivered
     // item states; the list must still say reconcile-first, not "partial".
+    // 再試行で作成結果を受け取れなかったとき、各項目は失敗済みか配信済みの状態から始まる。
+    // それでも一覧では「一部完了」より照合が必要なことを先に伝える。
     const task = baseTask();
     task.items[0].state = 'failed';
     task.attempts.push({
@@ -614,6 +638,8 @@ describe('refreshTaskStatus', () => {
   it('treats an attempt stuck in uploaded as ambiguous too', () => {
     // A process that died with the create request in flight leaves the
     // attempt `uploaded`; the batch may exist, so it must be reconciled.
+    // 作成要求を送信中にプロセスが終了すると、試行の記録は uploaded で残る。
+    // バッチが存在する可能性があるため照合が必要。
     const task = baseTask();
     task.attempts.push({
       attempt: 1,
@@ -638,6 +664,8 @@ describe('batchHomeDir', () => {
     // `QWEN_BATCH_HOME=` in an env file is an empty string, not a path. Taken
     // literally it put the task store in the project root, where its
     // `.gitignore` of `*` hid the user's own files from a commit.
+    // 環境ファイルの QWEN_BATCH_HOME= は空文字列で、パスではない。
+    // 以前はそのまま解釈してプロジェクトのルートにタスクストアを置き、ストアの .gitignore の * によって利用者のファイルまでコミット対象から消えていた。
     const dflt = batchHomeDir({});
     expect(batchHomeDir({ QWEN_BATCH_HOME: '' })).toBe(dflt);
     expect(batchHomeDir({ QWEN_BATCH_HOME: '   ' })).toBe(dflt);

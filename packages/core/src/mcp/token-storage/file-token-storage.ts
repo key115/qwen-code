@@ -16,6 +16,10 @@ import { atomicWriteFile } from '../../utils/atomicFileWrite.js';
 
 // Secrets are keyed by service name so a single encrypted file can hold secrets
 // for many callers, mirroring how the keychain backend namespaces by service.
+//
+// 日本語
+// シークレットをサービス名で識別するため、1つの暗号化ファイルに複数の呼び出し元の情報を保存できます。
+// キーチェーンのバックエンドでも、サービスごとに名前空間を分けています。
 type SecretFileContents = Record<string, Record<string, string>>;
 
 export class FileTokenStorage
@@ -95,11 +99,17 @@ export class FileTokenStorage
       return authenticate(this.encryptionKey);
     } catch (error) {
       // Older Bun versions used USER (or "unknown") instead of the OS username.
+      //
+      // 日本語
+      // 古い Bun は OS のユーザー名の代わりに USER、または "unknown" を使っていました。
       for (const username of this.legacyUsernames) {
         try {
           return authenticate(this.deriveEncryptionKey(username));
         } catch {
           // Only authenticated plaintext is accepted; keep the original error.
+          //
+          // 日本語
+          // 認証を確認できた平文だけを受け入れ、失敗時は元のエラーを保持します。
         }
       }
       throw error;
@@ -259,6 +269,9 @@ export class FileTokenStorage
   }
 
   // The encrypted file is always usable, so the file backend is always available.
+  //
+  // 日本語
+  // 暗号化ファイルは常に利用できるため、ファイルのバックエンドは常に利用可能です。
   async isAvailable(): Promise<boolean> {
     return true;
   }
@@ -276,6 +289,10 @@ export class FileTokenStorage
 
   // Idempotent: deleting a missing secret is a no-op (the keychain backend
   // throws, but extension-settings callers do not depend on that signal).
+  //
+  // 日本語
+  // 冪等です。存在しないシークレットを削除しても何もしません。
+  // キーチェーンは例外を出しますが、拡張機能の設定を扱う呼び出し元はその通知に依存しません。
   async deleteSecret(key: string): Promise<void> {
     const secrets = await this.loadSecrets();
     const bucket = secrets[this.serviceName];

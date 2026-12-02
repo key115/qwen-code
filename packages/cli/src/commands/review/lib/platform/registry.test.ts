@@ -13,6 +13,9 @@ const { execFileSyncMock } = vi.hoisted(() => ({
 // The cwd-origin probe shells out to `git remote get-url origin`; mocking it
 // keeps these tests independent of the machine's actual clone origin. The
 // builtin needs both a named and a default export mocked for the graph.
+// cwd の origin を調べる処理は `git remote get-url origin` を実行する。
+// モックにすればテスト結果が実行環境の実際の origin に左右されない。
+// 依存モジュールから利用できるよう、組み込みモジュールの名前付きエクスポートと既定エクスポートを両方モックする。
 vi.mock('node:child_process', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:child_process')>();
   const mocked = { ...actual, execFileSync: execFileSyncMock };
@@ -34,6 +37,7 @@ describe('detectPlatformKind', () => {
       'aone',
     );
     // A NON-default port on the canonical pair still names Aone.
+    // 正規の二つのホストでは、既定以外のポートでも Aone を表す。
     expect(detectPlatformKind({ host: 'code.alibaba-inc.com:8443' })).toBe(
       'aone',
     );
@@ -49,10 +53,15 @@ describe('detectPlatformKind', () => {
     // would authenticate against the wrong platform and read an unrelated
     // same-numbered Aone MR. The family predicate stands only for the
     // no-explicit-signal cwd fallback (pinned below).
+    // レビュースキルは毎回 --host を渡す。
+    // 正規の二つに該当しない `*.alibaba-inc.com` のホスト（実例は `ghe.alibaba-inc.com`）は GitHub Enterprise インスタンス。
+    // ここで Aone を選ぶと別のプラットフォームで認証し、同じ番号の無関係な Aone MR を読んでしまう。
+    // ドメイン系列による判定は、後で検証する、明示指定のない cwd からのフォールバックだけで使う。
     expect(detectPlatformKind({ host: 'GHE.Alibaba-Inc.com:8443' })).toBe(
       'github',
     );
     // The explicit-remote arm follows the same rule.
+    // リモートを明示した場合も同じ規則に従う。
     expect(
       detectPlatformKind({
         remoteUrl: 'git@ghe.alibaba-inc.com:group/repo.git',
@@ -63,6 +72,7 @@ describe('detectPlatformKind', () => {
   it('the cwd origin probe keeps the FAMILY predicate', () => {
     // An origin the caller did not name explicitly is the one place a
     // non-canonical Aone-family host still reads as Aone.
+    // 正規の二つに含まれない Aone 系ホストを Aone と見なすのは、呼び出し元が明示していない origin を調べるときだけ。
     execFileSyncMock.mockReturnValue('git@ghe.alibaba-inc.com:group/repo.git');
     expect(detectPlatformKind({})).toBe('aone');
     execFileSyncMock.mockReturnValue(
@@ -74,9 +84,13 @@ describe('detectPlatformKind', () => {
   it('detects Aone from the trailing-dot FQDN spelling of the same host', () => {
     // DNS-identical to the plain host, admitted by the URL grammar — both
     // spellings must hit the same guards.
+    // DNS 上は通常表記と同一で、URL の構文でも許されるホスト。
+    // どちらの表記でも同じ検査に入る必要がある。
     expect(detectPlatformKind({ host: 'code.alibaba-inc.com.' })).toBe('aone');
     // The remoteUrl arm too — a dotted-spelling clone must route to the
     // same platform its CR-URL twin names.
+    // remoteUrl の経路も同様。
+    // 末尾ドット付きのクローンは、対応するコードレビューの URL が示すプラットフォームと同じところへルーティングする。
     expect(
       detectPlatformKind({
         remoteUrl: 'https://code.alibaba-inc.com./maxcompute/odps_src.git',
@@ -95,6 +109,7 @@ describe('detectPlatformKind', () => {
   it('an explicit non-Aone host/remote beats the cwd probe', () => {
     // Regression guard: from an Aone-origin clone, an explicitly-GitHub
     // target must stay GitHub, not be hijacked to Aone by the cwd probe.
+    // Aone を origin に持つクローンから GitHub を明示したときも、cwd の検出が優先されず GitHub のままになることを確かめる。
     execFileSyncMock.mockReturnValue(
       'git@gitlab.alibaba-inc.com:maxcompute/odps_src.git',
     );
@@ -128,6 +143,12 @@ describe('detectPlatformKind', () => {
     // carry `/`. These shapes therefore carry no Aone identity — detection
     // says GitHub while the parse side fails closed, and the two can never
     // disagree again (one parser, one source of truth).
+    // 第11ラウンドで期待値を再確認。
+    // 判定は正規の aone.parseRemoteUrl に委ね、Git 自身の scp 形式を解釈する。
+    // ホスト情報は最初のコロンまでで、GIT_TRACE で `git ls-remote 'git:S1/xx@…'` がホスト `git` に接続することを確認した。
+    // URL のユーザー情報にスラッシュは入らない。
+    // したがってこれらの形式は Aone を表さず、プラットフォームの判定は GitHub、Aone の解析は不成立になる。
+    // パーサーを一つに統一したため、判定と解析が食い違わない。
     expect(
       detectPlatformKind({
         remoteUrl: 'git:S1/xx@gitlab.alibaba-inc.com:maxcompute/odps_src.git',
@@ -140,6 +161,8 @@ describe('detectPlatformKind', () => {
     ).toBe('github');
     // The `?`-bearing userinfo corner stays consistent in the other
     // direction: the canonical parser accepts it, so detection says Aone.
+    // ユーザー情報に `?` がある場合も判定と解析は一致する。
+    // 正規のパーサーが受け付けるため、判定も Aone になる。
     expect(
       detectPlatformKind({
         remoteUrl: 'https://user:pa?ss@code.alibaba-inc.com/group/proj.git',
@@ -151,6 +174,9 @@ describe('detectPlatformKind', () => {
     // fetch-pr threads both hints; a remoteUrl-first order let an Aone
     // origin hijack an explicitly-GitHub invocation — and because MR ids
     // are global, the hijack can succeed with an unrelated MR's head.
+    // fetch-pr はホストとリモート URL の両方を渡す。
+    // remoteUrl を先にすると、Aone の origin が明示指定した GitHub より優先されてしまった。
+    // MR の ID はグローバルなため、無関係な MR の先端を取得して正常に見えることすらある。
     expect(
       detectPlatformKind({
         host: 'github.com',
@@ -158,6 +184,8 @@ describe('detectPlatformKind', () => {
       }),
     ).toBe('github');
     // The mirror arm: an explicit Aone host beats a non-Aone remote.
+    // 逆の場合も同様。
+    // Aone のホストを明示すれば Aone 以外のリモートより優先する。
     expect(
       detectPlatformKind({
         host: 'gitlab.alibaba-inc.com',

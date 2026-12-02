@@ -9,6 +9,10 @@ import java.util.Map;
  * Pass-through {@link ToolExecutionRepository} base for test doubles, so a
  * double only overrides the calls it instruments. New interface methods land
  * here once instead of in every double.
+ *
+ * ToolExecutionRepository の処理をそのまま委譲するテスト用の基底クラス。各テストダブルは観測対象
+ * の呼び出しだけを上書きする。インターフェースにメソッドを追加した場合もここに 1 回追加すれば
+ * 済む。
  */
 abstract class DelegatingToolExecutionRepository
         implements ToolExecutionRepository {

@@ -35,6 +35,8 @@ describe('repository context validation', () => {
     // repo-context writes literal `null` artifact files, so a corrupted plan
     // can carry the shape; a falsy-check regression would degrade open in
     // every consumer at once instead of failing closed.
+    // repo-context は内容が文字どおり null の成果物を出力するため、破損した計画にその値が入る可能性がある。
+    // 偽値をひとまとめにした判定に戻すと、すべての利用側が同時に不正値を拒否できなくなる。
     expect(() => repositoryContextOf({ repositoryContext: null })).toThrow(
       'repositoryContext must be an object',
     );
@@ -127,6 +129,7 @@ describe('repository context validation', () => {
   it('enforces sorted-and-unique on every array field', () => {
     // The manifest provider pre-sorts today; a future provider or a
     // hand-edited plan would not, so the wire check is pinned per field.
+    // 現在はマニフェストの提供側で事前にソートするが、将来の提供側や人が編集した計画でもそうとは限らないため、転送形式の検証を各項目について確かめる。
     const probes: Record<string, [unsorted: string[], duplicated: string[]]> = {
       recommendedTests: [
         ['test:runtime', 'test:compiler'],
@@ -167,6 +170,10 @@ describe('repository context validation', () => {
     // provider 64, label 120, token 160, path 512, note 512: the accept side
     // pins `>` (a `>=` regression would reject manifests at the documented
     // bounds) and the reject side pins the four remaining constants.
+    // provider は64、label は120、token は160、path と note は512。
+    // 受理する側は上限との比較が厳密な大なりであることを確かめる。
+    // 以上に変わると文書化された上限ぴったりの有効なマニフェストを拒む。
+    // 拒否する側は残り四つの定数の値を確かめる。
     const atBound = {
       ...valid,
       provider: 'p'.repeat(64),
@@ -213,6 +220,8 @@ describe('repository context validation', () => {
     // The reject side pins 257 items; this accept pin sits exactly at
     // MAX_ARRAY_ITEMS, where a `>` → `>=` regression would reject the
     // maximum valid manifest at the documented bound.
+    // 拒否側では257個を検査する。
+    // こちらは MAX_ARRAY_ITEMS ちょうどを受理し、上限以上を拒むよう変更されて文書上許される最大のマニフェストが使えなくなるのを検出する。
     const atBound = {
       ...valid,
       domains: Array.from(
@@ -229,6 +238,9 @@ describe('repository context validation', () => {
     // green (`satisfies readonly RoleId[]` still compiles, the type
     // narrows silently) and every consumer fails closed on a valid
     // manifest's required agent.
+    // 定数を展開せずに15の役割すべてを明記する。
+    // REPOSITORY_CONTEXT_ROLES から一つ消しても satisfies readonly RoleId[] はコンパイルでき、型が暗黙に狭まる。
+    // これを見逃すと、有効なマニフェストが必須にしたエージェントをすべての利用側が拒む。
     const allRoles = [
       '1a',
       '1b',
@@ -293,6 +305,8 @@ describe('repository context validation', () => {
     // The string-type and non-empty gates fail closed today; pin them, or
     // a future simplification ships green and `[object Object]` / `123` /
     // empty entries flow into every reviewer prompt and the posted body.
+    // 現在は文字列以外と空文字列を拒否する。
+    // その条件を確かめておかないと、将来の簡略化ですべてのテストが通ったまま、[object Object] や 123、空の項目が全担当のプロンプトと投稿本文に流れ込む。
     expect(() => validateRepositoryContext({ ...valid, label: 123 })).toThrow(
       'label is invalid',
     );

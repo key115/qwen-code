@@ -14,6 +14,21 @@
 //! Registered by [`register_into`] from `main.rs` immediately after the
 //! per-platform `register_tools()` call, so the result is identical to
 //! the per-platform tools registering it themselves.
+//!
+//! MCP の check_for_update ツール。
+//! プログラムから qwen-cua-driver check-update と同じ更新確認を行える。
+//!
+//! このツールを cua-driver バイナリクレートに置くのは、
+//! 呼び出し先の version_check が ureq と rustls に依存するため。
+//! これらを cua-driver-core に入れると、暗号ライブラリが
+//! 全プラットフォームのクレートに依存関係として加わる。
+//! たとえば macOS ホストに MSVC ツールチェーンがないと、
+//! ring の C コードが MSVC ヘッダーを見つけられずクロスビルドに失敗する。
+//! ここでレジストリにツールを追加すれば、cua-driver の依存関係を
+//! 広げず、全プラットフォームのツール一覧に MCP ツールを公開できる。
+//!
+//! main.rs で各プラットフォームの register_tools() を呼んだ直後に register_into で登録する。
+//! 各プラットフォーム側で直接登録した場合と同じ結果になる。
 
 use async_trait::async_trait;
 use serde_json::Value;
@@ -46,6 +61,8 @@ fn def() -> &'static ToolDef {
         // The check hits GitHub over the network, so the response can
         // change between invocations even though the tool is read-only
         // from the caller's perspective.
+        // 呼び出す側からは読み取り専用のツールだが、ネットワーク越し
+        // に GitHub に問い合わせるので、呼び出すたびに結果が変わり得る。
         open_world: true,
     })
 }
@@ -60,6 +77,9 @@ impl Tool for CheckForUpdateTool {
         // The fetch hits the network with a 4s timeout — run on a
         // blocking pool so the MCP server's tokio runtime keeps
         // multiplexing other tool calls during the round-trip.
+        // ネットワークからの取得には 4 秒の制限時間がある。
+        // 通信の応答待ちの間も MCP サーバーの Tokio ランタイムでほかのツール呼び出し
+        // を処理できるよう、ブロッキング処理用のスレッドプールで実行する。
         let state = tokio::task::spawn_blocking(|| crate::version_check::check_update_state(false))
             .await
             .expect("version_check::check_update_state never panics");
@@ -89,6 +109,9 @@ impl Tool for CheckForUpdateTool {
 /// Register the `check_for_update` tool into a freshly-built platform
 /// registry. Call site lives in `main.rs`; this keeps the per-platform
 /// `register_tools()` signature untouched.
+///
+/// 作成直後のプラットフォーム用レジストリに check_for_update を登録する。
+/// 呼び出し元を main.rs に置くことで、各プラットフォームの register_tools() のシグネチャを維持できる。
 pub fn register_into(registry: &mut ToolRegistry) {
     registry.register(Box::new(CheckForUpdateTool));
 }

@@ -72,6 +72,7 @@ describe('aboutCommand', () => {
   /**
    * Runs the command and returns the props handed to the AboutBox dialog.
    */
+  // コマンドを実行し、AboutBox ダイアログに渡された props を返す。
   async function runAndGetAboutProps(): Promise<Record<string, unknown>> {
     if (!aboutCommand.action) {
       throw new Error('The about command must have an action.');

@@ -26,6 +26,7 @@ describe('classifyError', () => {
 
   it('survives numeric child-process exit codes and falls back to the message', () => {
     // execSync/spawn failures carry the exit status as a numeric `code`.
+    // execSync/spawn の失敗では、数値の `code` に終了状態が格納される。
     expect(classifyError(errorWithCode('Command failed: brew upgrade', 1))).toBe(
       'unknown',
     );

@@ -29,6 +29,38 @@
 //!   `list-tools`, `describe`, `call`, `dump-docs`, etc. are routinely
 //!   piped through `jq` from scripts; a banner would corrupt parseable
 //!   output. The decision lives at the call sites in `main.rs`, not here.
+//!
+//! 新しいバージョンがあることを起動時に知らせるバナー。
+//!
+//! mcp、serve、doctor などの対話的な起動時に GitHub の
+//! リリース API で、新しい cua-driver-rs-v* タグを調べる。
+//! 結果は約 20 時間ディスクにキャッシュする。
+//! 現在より新しいリリースがあり、その版の通知をユーザーが
+//! 非表示にしていなければ、標準エラーに短い 2 行のバナーを出す。
+//!
+//! 設計上の制約
+//!
+//! - 起動を待たせない。
+//!   maybe_announce_update はすぐに戻り、HTTP 通信はバックグラウンドに回す。
+//!   稼働中の Tokio ランタイムがあれば tokio::task::spawn を使い、なければ短時間だけ OS スレッドを使う。
+//!   ネットワークが遅くてもデーモンは起動し、通知はその後の標準エラーか次回の起動時に現れる。
+//! - 失敗時は静かに終える。
+//!   HTTP のタイムアウト、4xx や 5xx の応答、JSON の解析エラー、
+//!   キャッシュを書き込めない場合も、記録するのは tracing::debug! だけ。
+//!   ユーザーの標準エラーに更新確認の失敗を繰り返し出さず、次回起動時に再試行する。
+//! - キャッシュを優先する。
+//!   20 時間前に取得したキャッシュがあれば通信を省く。
+//!   ホットリロードで起動を繰り返しても、外部への要求は 1 台につきおおむね 1 日 1 回に収まる。
+//! - 更新確認を止める条件は三つ。
+//!   環境変数 CUA_DRIVER_RS_UPDATE_CHECK=false は今回の起動だけに適用され、
+//!   ~/.cua-driver/config.json の update_check_enabled = false は以後も有効。
+//!   CARGO_PKG_VERSION にプレリリース接尾辞が付く場合も、自動的に確認を省く。
+//!   ソースビルドや開発ビルドには案内すべき対応リリースがないため。
+//! - 機械処理向けの出力には混ぜない。
+//!   maybe_announce_update を呼ぶのは長時間動作する入口だけ。
+//!   スクリプトは --version、list-tools、describe、call、dump-docs などの
+//!   出力を jq に渡すことが多く、通知が混ざれば解析できなくなる。
+//!   実行するかは main.rs の各呼び出し箇所で決める。
 
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -36,40 +68,68 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// Disk-resident cache file (sibling of the telemetry artifacts under
 /// `~/.cua-driver/`). Holds the last-seen latest version plus the list
 /// of versions the user has actively dismissed.
+///
+/// ~/.cua-driver/ のテレメトリーファイルと並べて保存するディスクキャッシュ。
+/// 直近に確認した最新版と、ユーザーが通知を非表示にしたバージョンの一覧を保持する。
 const CACHE_FILE_NAME: &str = "version_check.json";
 
 /// The pre-rename home. [`migrate_legacy_cache`] moves a cache written
 /// there by an older build into the canonical home and drops the directory
 /// once it is empty — same shape as the telemetry and skill-pack
 /// migrations. Nothing in this module writes here.
+///
+/// 名前変更前のホームディレクトリ。
+/// 旧ビルドがここに保存したキャッシュは migrate_legacy_cache が
+/// 現在のホームに移し、空になったディレクトリを取り除く。
+/// テレメトリーやスキルパックと同じ移行方法で、このモジュールから旧ディレクトリに書き込むことはない。
 const LEGACY_HOME_SUBDIRECTORY: &str = ".cua-driver-rs";
 
 /// Single-invocation opt-out env var. Recognised values mirror the
 /// telemetry opt-out: `0|false|no|off` disables the check, everything
 /// else (including unset) leaves it on.
+///
+/// 1 回の起動だけ更新確認を止めるための環境変数。
+/// テレメトリーの無効化と同じく、0、false、no、off なら確認を無効にする。
+/// それ以外の値や未設定の場合は、この環境変数による無効化は行わない。
 const ENV_UPDATE_CHECK: &str = "CUA_DRIVER_RS_UPDATE_CHECK";
 
 /// Refresh threshold for the on-disk cache. A fresh cache short-circuits
 /// the network call so we hit the GitHub API at most ~1× per machine per
 /// day even when the daemon restarts repeatedly.
+///
+/// ディスクキャッシュを更新するまでの時間。
+/// 新しければ通信を省くので、デーモンを繰り返し起動して
+/// も GitHub API への照会は 1 台につきおおむね 1 日 1 回までに収まる。
 const CACHE_REFRESH_SECONDS: u64 = 20 * 60 * 60; // 20 hours
+                                                 // 20 時間。
 
 /// HTTP timeout for the releases API fetch. Kept tight so the background
 /// task can't linger past the daemon's normal startup window.
+///
+/// リリース API への HTTP 要求の制限時間。
+/// 通常のデーモン起動時間を超えてバックグラウンドタスクが長く残らないよう、短く設定する。
 const HTTP_TIMEOUT_SECONDS: u64 = 4;
 
 /// Tag-name prefix used by the Rust-port releases on the trycua/cua repo.
 /// Releases tagged with anything else (e.g. the Swift port's
 /// `cua-driver-v*`) are filtered out so we never recommend the wrong binary.
+///
+/// trycua/cua で Rust 版のリリースを識別するために使うタグの接頭辞。
+/// Swift 版の cua-driver-v* など、異なる接頭辞のタグは対象外にし、別のバイナリを勧めないようにする。
 pub const RELEASE_TAG_PREFIX: &str = "cua-driver-rs-v";
 pub const NIGHTLY_RELEASE_TAG_PREFIX: &str = "nightly-cua-driver-rs-v";
 
 /// GitHub releases API endpoint. Paginates newest-first; 40 entries is
 /// plenty of headroom past the most recent stable release even when
 /// pre-releases are sprinkled in between.
+///
+/// GitHub のリリース API の取得先。
+/// 新しいリリースから順にページが返る。
+/// プレリリースが間にいくつかあっても、40 件あれば直近の安定版までさかのぼれる想定。
 const RELEASES_URL: &str = "https://api.github.com/repos/QwenLM/qwen-code/releases?per_page=40";
 
 // ── Public API ───────────────────────────────────────────────────────────
+// 公開 API
 
 /// Kick off a background "is there a newer release?" check.
 ///
@@ -84,6 +144,20 @@ const RELEASES_URL: &str = "https://api.github.com/repos/QwenLM/qwen-code/releas
 /// - The persisted config flag `update_check_enabled` is `false`
 /// - `CARGO_PKG_VERSION` has a pre-release suffix (source / dev build —
 ///   nothing on GitHub will be "newer" in a meaningful way)
+///
+/// 新しいリリースがあるかどうかの確認をバックグラウンドで開始する。
+///
+/// 呼び出し元にはすぐに戻る。
+/// 実際の通信は稼働中の Tokio ランタイムの tokio::task::spawn タスク、
+/// または同期呼び出し用の短命な OS スレッドで行う。
+/// 確認が完了し、現在より新しく、ユーザーが通知を非表示にし
+/// ていない版が見つかったら、標準エラーに 2 行のバナーを出す。
+///
+/// 次のいずれかに当てはまれば確認を省く。
+/// - 環境変数 CUA_DRIVER_RS_UPDATE_CHECK に無効化を示す値がある。
+/// - 保存済みの設定 update_check_enabled が false である。
+/// - CARGO_PKG_VERSION にプレリリース接尾辞が付いている。
+///   ソースビルドや開発ビルドでは、GitHub の公開版と比べて新旧を判断しても意味がない。
 pub fn maybe_announce_update() {
     if !is_enabled() {
         tracing::debug!(target: "cua_driver::version_check",
@@ -115,6 +189,14 @@ pub fn maybe_announce_update() {
 /// `getting-started/updating` page; field names use snake_case so a
 /// serde-default JSON serialise round-trips cleanly into typed consumers
 /// without a Deserialize impl on their side.
+///
+/// check_update_state が返す構造化されたスナップショット。
+/// qwen-cua-driver check-update --json と MCP の check_for_update は
+/// どちらもこの形式を使い、Hermes は update_available の値で処理を分ける。
+///
+/// フィールドは利用者向けの getting-started/updating に記載した JSON スキーマと対応する。
+/// snake_case の名前を使うことで、serde の既定の JSON シリアライズでも、
+/// 受信側に専用の Deserialize 実装を用意せず型付きデータとして受け渡せる。
 #[derive(serde::Serialize, Debug, Clone)]
 pub struct UpdateState {
     pub current_version: String,
@@ -122,32 +204,58 @@ pub struct UpdateState {
     pub selected_channel: Option<&'static str>,
     /// `None` when the network fetch failed and no usable cache existed —
     /// the `error` field carries the human-readable reason.
+    ///
+    /// ネットワークで取得できず、利用できるキャッシュもなければ None。
+    /// 理由は error フィールドに人が読める形で入る。
     pub latest_version: Option<String>,
     pub update_available: bool,
     /// Always `"github_releases"` today. A constant on the wire so future
     /// alternate sources (private registries, mirrors) can be slotted in
     /// without breaking existing consumers that key off this string.
+    ///
+    /// 現在の値は常に "github_releases"。
+    /// 通信上の識別子を一定にしておくことで、この値で動作を切り替える既存の利用側を
+    /// 保ったまま、将来は非公開レジストリやミラーなど別の取得元も追加できる。
     pub source: &'static str,
     /// ISO-8601 UTC timestamp of when this check ran (NOT when the cached
     /// result was originally fetched — see `cache_hit`).
+    ///
+    /// 今回の確認を実行した時刻を ISO 8601 の UTC で表す。
+    /// キャッシュにある結果を最初に取得した時刻とは異なる（cache_hit を参照）。
     pub checked_at: String,
     /// `true` when we short-circuited via the on-disk cache (no network
     /// round-trip this invocation). `false` when we actually hit GitHub.
+    ///
+    /// ディスクキャッシュで確認を済ませ、この呼び出しでネットワークに接続していなければ true。
+    /// GitHub に実際に問い合わせた場合は false。
     pub cache_hit: bool,
     /// Shell one-liner to apply the update. `None` when already up-to-date
     /// or the check failed.
+    ///
+    /// 更新を適用するシェルコマンドを 1 行で返す。
+    /// すでに最新版である場合や確認に失敗した場合は None。
     pub install_command: Option<String>,
     /// URL of the release notes page on GitHub. `None` when already
     /// up-to-date or the check failed.
+    ///
+    /// GitHub のリリースノートの URL。
+    /// すでに最新版である場合や確認に失敗した場合は None。
     pub release_notes_url: Option<String>,
     /// Human-readable error string when the network fetch failed AND no
     /// cache was available. `None` on success / cache fallback.
+    ///
+    /// ネットワークで取得できず、利用できるキャッシュもないときの、人が読めるエラーメッセージ。
+    /// 成功時やキャッシュで結果を補えた場合は None。
     pub error: Option<String>,
 }
 
 /// Emit the bounded result of an explicit update check. The structured state
 /// remains the source of truth for CLI/MCP output; telemetry receives only a
 /// closed outcome, a strict public release version, and the cache flag.
+///
+/// 明示的な更新確認の結果から、範囲を限定した情報を記録する。
+/// CLI と MCP の出力には構造化された状態を使い、テレメトリーには定義済みの結果区分、
+/// 形式を検証した公開リリースのバージョン、キャッシュ利用の有無だけを送る。
 pub(crate) fn capture_update_state(
     state: &UpdateState,
     source: crate::telemetry::UpdateCheckSource,
@@ -172,6 +280,11 @@ pub(crate) fn capture_update_state(
 /// Lives here (rather than in the `cua-driver` crate's `updater.rs`) so the
 /// MCP tool in this crate doesn't pull a circular dep. Both call sites
 /// emit the same string as the docs' canonical install URL.
+///
+/// 現在のターゲット用の標準インストールコマンドを 1 行で組み立てる。
+///
+/// このクレートの MCP ツールに循環依存を持ち込まないよう、updater.rs から分離してここに置く。
+/// どちらの呼び出し元でもドキュメントの標準インストール URL と同じ文字列を出力する。
 fn install_one_liner() -> String {
     #[cfg(windows)]
     {
@@ -193,6 +306,16 @@ fn install_one_liner() -> String {
 /// Never panics, never returns an error type — fetch failures land in
 /// `UpdateState.error` with a non-empty `current_version` so consumers
 /// always get a well-formed payload they can branch on.
+///
+/// 更新の有無を確認し、構造化された結果を返す。
+///
+/// 起動時のバナーと同じ取得・キャッシュ処理を使い、どちらでも同じタグが最新版になるようにする。
+/// 通常は CACHE_REFRESH_SECONDS の 20 時間を有効期限とし、no_cache=true なら
+/// 改めて GitHub に問い合わせ、成功時にキャッシュを書き直す。
+///
+/// パニックやエラー型の返却で利用側を分岐させない。
+/// 取得に失敗したときは UpdateState.error に理由を入れ、current_version には必ず値を設定する。
+/// 利用側は常に所定の形式で受け取った結果に基づいて処理できる。
 pub fn check_update_state(no_cache: bool) -> UpdateState {
     let current = env!("CARGO_PKG_VERSION").to_owned();
     let now = unix_now();
@@ -228,6 +351,8 @@ pub fn check_update_state(no_cache: bool) -> UpdateState {
 
     // Honour the cache unless caller explicitly asked us to bypass it.
     // Mirrors `npm outdated --no-cache` / `brew update --force` semantics.
+    // 呼び出し元が明示的にキャッシュの回避を指定した場合にだけ、キャッシュの利用を省く。
+    // npm outdated --no-cache や brew update --force と同様の指定。
     let cache_channel_matches =
         cached.channel.as_deref().unwrap_or("stable") == selected_channel.as_str();
     let use_cache =
@@ -239,6 +364,7 @@ pub fn check_update_state(no_cache: bool) -> UpdateState {
         match fetch_latest_version_for(selected_channel) {
             Ok(v) => {
                 // Persist on success so the next launch can reuse the answer.
+                // 取得に成功したら保存して、次回起動時に結果を再利用できるようにする。
                 let new_cache = VersionCache {
                     last_checked_unix: Some(now),
                     last_checked_at: Some(checked_at.clone()),
@@ -256,6 +382,8 @@ pub fn check_update_state(no_cache: bool) -> UpdateState {
                 // Network failure — fall back to whatever the cache holds
                 // (better a slightly-stale answer than nothing). The error
                 // surfaces only when no cache is available.
+                // 通信に失敗したら、少し古くても利用できるキャッシュがあればその値を返す。
+                // 利用できるキャッシュがない場合だけエラーを表に出す。
                 tracing::debug!(target: "cua_driver::version_check",
                                 "fetch failed: {e}");
                 match cached
@@ -314,6 +442,16 @@ pub fn check_update_state(no_cache: bool) -> UpdateState {
 /// Exposed publicly so a future interactive prompt (TUI, GUI helper) can
 /// wire it in without re-implementing the persistence layer. No call site
 /// in the current binary — the banner today is informational only.
+///
+/// 指定した version の通知を非表示として記録し、そのリリースのバナーを繰り返さない。
+/// さらに新しいタグが公開されたときは、新しい版として案内する。
+///
+/// 何度呼んでも結果は同じ。
+/// ホームがない場合や入出力エラーなどは tracing::debug! に記録するだけ。
+/// 通知の非表示は利便性のための機能であり、記録の失敗で処理を止めない。
+///
+/// 将来の対話プロンプトや TUI、GUI の補助ツールが保存処理を書き直さずに使えるよう公開している。
+/// 現在のバイナリに呼び出し箇所はなく、バナーは情報の表示だけを行う。
 #[allow(dead_code)]
 pub fn dismiss_version(version: &str) {
     let mut cache = read_cache().unwrap_or_default();
@@ -327,6 +465,7 @@ pub fn dismiss_version(version: &str) {
 }
 
 // ── Core logic (testable seam) ───────────────────────────────────────────
+// テストで個別に実行できる更新確認の主要処理
 
 /// Inner routine wired up by [`maybe_announce_update`].
 ///
@@ -334,6 +473,12 @@ pub fn dismiss_version(version: &str) {
 /// against a stubbed fetcher and capture the banner into an in-memory
 /// buffer. Errors here never propagate — the function consumes them
 /// and converts to `tracing::debug!` lines.
+///
+/// maybe_announce_update が呼び出す内部処理。
+///
+/// テストで取得処理をスタブに置き換え、バナーをメモリ内の
+/// バッファーに書き出せるよう、公開関数から切り出した。
+/// ここでのエラーは呼び出し元に伝播させず、tracing::debug! に記録する。
 fn run_check_and_announce<F, W>(current: &str, fetch: F, mut writer: W, capture_telemetry: bool)
 where
     F: FnOnce() -> Result<String, String>,
@@ -345,6 +490,7 @@ where
     };
 
     // Decide whether the cache is still fresh enough to skip the network.
+    // キャッシュがまだ新しく、通信を省略できるかを判定する。
     let cached = read_cache().unwrap_or_default();
     let cache_channel_matches =
         cached.channel.as_deref().unwrap_or("stable") == selected_channel.as_str();
@@ -358,6 +504,7 @@ where
         match fetch() {
             Ok(v) => {
                 // Persist on success so the next launch re-uses the answer.
+                // 成功時の値を保存し、次回の起動でも使えるようにする。
                 let new_cache = VersionCache {
                     last_checked_unix: Some(now),
                     last_checked_at: Some(iso8601(now)),
@@ -376,6 +523,7 @@ where
                                 "fetch failed: {e}");
                 // Fall back to the cached value if any — better an old
                 // banner than none on a brief network blip.
+                // 通信が一時的に不調でも、キャッシュに値があれば古い結果でバナーを表示できる。
                 match cached
                     .latest_version
                     .clone()
@@ -399,6 +547,8 @@ where
 
     // Re-read dismissals: dismiss_version may have run between our cache
     // load and now (e.g. on a separately-spawned task in the same process).
+    // キャッシュを読み込んだ後に、同一プロセスの別タスクなどで
+    // dismiss_version が実行された可能性があるため、非表示の一覧を読み直す。
     let dismissed = read_cache()
         .map(|c| c.dismissed_versions)
         .unwrap_or(cached.dismissed_versions);
@@ -415,6 +565,9 @@ where
 
     // Background entry points can be hot-restarted. Record availability only
     // on the freshness-bounded network check, not on every cached banner.
+    // バックグラウンド動作の入口は続けて再起動されることがある。
+    // 更新があることを記録するのは、キャッシュの期限に従って実際に通信したときだけ。
+    // キャッシュから同じバナーを表示するたびには記録しない。
     if capture_telemetry && !cache_hit {
         crate::telemetry::capture_update_checked(
             crate::telemetry::UpdateCheckSource::Background,
@@ -434,6 +587,10 @@ where
 /// Format the two-line banner. Plain text, no ANSI colours — terminals
 /// without UTF-8 still see the `✨` byte sequence but the text is
 /// readable either way.
+///
+/// 起動時の短い 2 行のバナーをプレーンテキストで整形する。
+/// ANSI の色指定は使わない。
+/// UTF-8 に対応しない端末では「✨」のバイト列が正しく表示されないことがあっても、案内の文章は読める。
 fn format_banner(
     latest: &str,
     current: &str,
@@ -449,6 +606,7 @@ fn format_banner(
 }
 
 // ── Enable / disable logic ───────────────────────────────────────────────
+// 更新確認の有効・無効の判定
 
 /// True when the update check should run on this invocation.
 ///
@@ -456,6 +614,14 @@ fn format_banner(
 /// 1. Env var `CUA_DRIVER_RS_UPDATE_CHECK` (falsy → off)
 /// 2. Persisted config `update_check_enabled` (false → off)
 /// 3. Built `CARGO_PKG_VERSION` is a pre-release (`-dev`, `-rc.1`, …) → off
+///
+/// 今回の起動で更新確認を実行すべきなら真。
+///
+/// 次の順に確認し、いずれかで無効と判定した時点で更新確認を省く。
+///
+/// 1. 環境変数 CUA_DRIVER_RS_UPDATE_CHECK に無効を示す値がある。
+/// 2. 保存済みの設定 update_check_enabled が false である。
+/// 3. ビルド時の CARGO_PKG_VERSION が -dev や -rc.1 などのプレリリースである。
 fn is_enabled() -> bool {
     if let Some(false) = parse_env_bool(ENV_UPDATE_CHECK) {
         return false;
@@ -475,6 +641,9 @@ fn is_enabled() -> bool {
 /// Read the `update_check_enabled` flag out of the same JSON config file
 /// the `qwen-cua-driver config set` subcommand writes to. Returns `None` when
 /// the file is missing, unreadable, or doesn't have the key.
+///
+/// qwen-cua-driver config set が書き込む JSON 設定から update_check_enabled を読む。
+/// ファイルがない、読み取れない、またはキーがない場合は None。
 fn read_config_flag() -> Option<bool> {
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
     let path = PathBuf::from(home)
@@ -498,6 +667,11 @@ fn parse_env_bool(var: &str) -> Option<bool> {
 ///
 /// Returns `true` (skip the check) for unparseable strings too — better
 /// to silently skip than to print a banner against a malformed version.
+///
+/// version に SemVer のプレリリース接尾辞があれば真。
+///
+/// 解釈できない文字列も true として確認を省く。
+/// 不正なバージョンと比較した通知を出さないため。
 pub(crate) fn is_prerelease(version: &str) -> bool {
     match semver::Version::parse(version) {
         Ok(v) => !v.pre.is_empty(),
@@ -506,6 +680,7 @@ pub(crate) fn is_prerelease(version: &str) -> bool {
 }
 
 // ── Semver comparison ────────────────────────────────────────────────────
+// SemVer によるバージョン比較
 
 /// True when `latest` is strictly newer than `current` under semver.
 ///
@@ -513,6 +688,11 @@ pub(crate) fn is_prerelease(version: &str) -> bool {
 /// `CARGO_PKG_VERSION` quirk can never produce a spurious "update
 /// available" banner. We'd rather miss a real update than nag the user
 /// about a phantom one.
+///
+/// SemVer の順序で latest が current より厳密に新しければ真。
+///
+/// 入力を解釈できなければ false。
+/// 不正なリリースタグや想定外の CARGO_PKG_VERSION から、実際には存在しない更新を通知しないようにする。
 pub fn is_newer(latest: &str, current: &str) -> bool {
     let Ok(l) = semver::Version::parse(latest) else {
         return false;
@@ -536,6 +716,7 @@ pub fn update_is_available(
 }
 
 // ── On-disk cache ────────────────────────────────────────────────────────
+// ディスクに保存するキャッシュ
 
 /// Serialised shape of `~/.cua-driver/version_check.json`.
 ///
@@ -543,6 +724,13 @@ pub fn update_is_available(
 /// `last_checked_at` is the same instant rendered as ISO-8601 for human
 /// inspection of the file. Both fields are optional so we can write
 /// partial state (e.g. only a dismissed list) without forcing a sentinel.
+///
+/// ~/.cua-driver/version_check.json にシリアライズするデータの構造。
+///
+/// キャッシュの経過時間は last_checked_unix で判定する。
+/// last_checked_at は同じ時刻を ISO 8601 で表し、人がファイルを確認しやすくする。
+/// どちらも省略可能で、通知を非表示にした一覧だけを
+/// 保存する場合などに、特別な時刻を仮に入れる必要がない。
 #[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct VersionCache {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -559,6 +747,10 @@ pub(crate) struct VersionCache {
 
 /// Read the cache file. Returns `None` when missing / unreadable / not
 /// valid JSON — callers fall back to the default (empty) shape.
+///
+/// キャッシュファイルを読む。
+/// 不在、読み取り不能、無効な JSON のいずれも None を返す。
+/// 呼び出し元は既定の空のキャッシュを使う。
 fn read_cache() -> Option<VersionCache> {
     migrate_legacy_cache();
     let path = cache_path()?;
@@ -569,6 +761,10 @@ fn read_cache() -> Option<VersionCache> {
 /// Write the cache file. Creates the parent directory if missing.
 /// IO errors propagate so the caller can decide whether to log; the
 /// fire-and-forget callers in this module always swallow them.
+///
+/// キャッシュファイルを書き出し、必要なら親ディレクトリを作る。
+/// 入出力エラーは呼び出し元に返して、ログに残すかを選べるようにする。
+/// このモジュールで完了を待たずに呼ぶ箇所ではエラーを無視する。
 fn write_cache(cache: &VersionCache) -> std::io::Result<()> {
     let path = cache_path().ok_or_else(|| {
         std::io::Error::new(
@@ -599,6 +795,9 @@ fn cache_path() -> Option<PathBuf> {
 
 /// Pre-rename cache location. `None` for the source-build product, which
 /// has always used its own `~/.cua-driver-local/` home and never wrote here.
+///
+/// 名前変更前のキャッシュ保存先。
+/// ソースビルド版は当初から専用の ~/.cua-driver-local/ を使い、旧保存先に書いたことがないため None。
 fn legacy_cache_path() -> Option<PathBuf> {
     if crate::bundle::is_local_installation() {
         return None;
@@ -617,6 +816,13 @@ fn legacy_cache_path() -> Option<PathBuf> {
 /// the caller falls back to an empty cache exactly as it would for a missing
 /// file. Keeping the dismissed-version list is the only reason to bother —
 /// losing it would re-nag the user about a release they already dismissed.
+///
+/// 名前変更前のキャッシュを現在のホームに移し、旧ディレクトリに何も残っていなければ取り除く。
+///
+/// 移行は繰り返し実行でき、各段階で失敗してもエラーを表に出さない。
+/// 呼び出し元はファイルがない場合と同じく空のキャッシュで続行する。
+/// 移行で守りたいのは非表示のバージョン一覧で、これが
+/// 失われるとユーザーが閉じたリリースの通知が再び現れる。
 fn migrate_legacy_cache() {
     let (Some(legacy), Some(current)) = (legacy_cache_path(), cache_path()) else {
         return;
@@ -636,6 +842,8 @@ fn migrate_legacy_cache() {
     }
     // The rename already took the source, or a canonical cache was already
     // present and wins. Only the latter path still has a stale copy to remove.
+    // リネームで移行元がすでに消えたか、現在の保存先にキャッシュがあったのでそちらを優先したかのいずれか。
+    // 旧ファイルの削除が必要なのは後者だけ。
     let _ = std::fs::remove_file(&legacy);
     if let Some(parent) = legacy.parent() {
         let _ = std::fs::remove_dir(parent);
@@ -643,6 +851,8 @@ fn migrate_legacy_cache() {
 }
 
 // ── HTTP fetch (shared with the `update` subcommand) ─────────────────────
+// HTTP による取得。
+// update サブコマンドと共有する。
 
 /// Fetch the highest `cua-driver-rs-v*` release tag from GitHub.
 ///
@@ -660,6 +870,22 @@ fn migrate_legacy_cache() {
 /// Returns the bare version string (e.g. `"0.1.4"`) on success, or a
 /// human-readable error string on failure. The caller is expected to
 /// downgrade errors to `tracing::debug!`.
+///
+/// GitHub から、cua-driver-rs-v* のリリースタグのうちバージョンが最も新しいものを取得する。
+///
+/// テレメトリーがすでに使う ureq を利用し、バックグラウンドタスク
+/// から curl を起動せずに各プラットフォームで取得できるようにする。
+/// 次は候補から除く。
+///
+/// - Swift 版など cua-driver-rs-v で始まらないタグ。
+/// - draft が true の下書きリリース。
+///
+/// GitHub の prerelease フラグが true という理由だけでは除外しない。
+/// cua-driver-rs はまだ 1.0 未満で、配布パイプラインは慣例ですべての
+/// リリースにこのフラグを付けるため、除外すると候補が一件も残らなかった。
+///
+/// 成功なら 0.1.4 のように接頭辞のないバージョン文字列、失敗なら人が読める理由を返す。
+/// 呼び出し元ではエラーを tracing::debug! に記録する想定。
 pub fn fetch_latest_version() -> Result<String, String> {
     let channel = crate::release_channel::selected()?;
     fetch_latest_version_for(channel)
@@ -696,6 +922,12 @@ pub fn fetch_latest_version_for(
 /// releases response. Split out so unit tests can feed in canned JSON
 /// without hitting the network. Pre-release flag is intentionally
 /// ignored — see `fetch_latest_version` doc-comment.
+///
+/// 解析済みのリリース一覧から、下書きではない cua-driver-rs-v
+/// * タグのうちバージョンが最も新しいものを取り出す。
+/// 通信を行わずテスト用 JSON を与えて検証できるように切り出した。
+/// GitHub の prerelease フラグは意図的に選別に使わない。
+/// fetch_latest_version の説明を参照。
 pub(crate) fn pick_latest_release(
     body: &serde_json::Value,
     channel: crate::release_channel::ReleaseChannel,
@@ -748,6 +980,7 @@ fn is_canonical_nightly(version: &semver::Version) -> bool {
 }
 
 // ── Time helpers ─────────────────────────────────────────────────────────
+// 時刻を扱う補助関数
 
 fn unix_now() -> u64 {
     SystemTime::now()
@@ -759,6 +992,10 @@ fn unix_now() -> u64 {
 /// Render a unix timestamp as `YYYY-MM-DDTHH:MM:SSZ`. Mirrors the
 /// telemetry module's formatter so the on-disk cache file stays
 /// human-readable without dragging in `chrono`.
+///
+/// UNIX タイムスタンプを YYYY-MM-DDTHH:MM:SSZ の形式にする。
+/// テレメトリーと同じ書式を使うので、chrono を依存関係に
+/// 追加せずに、キャッシュの時刻を人が読める形で保存できる。
 fn iso8601(unix_secs: u64) -> String {
     let (year, month, day, hour, minute, second) = civil_from_unix(unix_secs);
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
@@ -772,6 +1009,8 @@ fn civil_from_unix(unix_secs: u64) -> (i32, u32, u32, u32, u32, u32) {
     let second = secs_of_day % 60;
 
     // Howard Hinnant's civil_from_days, shifted to 0000-03-01 era epoch.
+    // Howard Hinnant の civil_from_days の計算式。
+    // 基準日を 0000-03-01 にずらしている。
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
     let doe = (z - era * 146_097) as u32;
@@ -786,6 +1025,7 @@ fn civil_from_unix(unix_secs: u64) -> (i32, u32, u32, u32, u32, u32) {
 }
 
 // ── Tests ────────────────────────────────────────────────────────────────
+// テスト
 
 #[cfg(test)]
 mod tests {
@@ -794,12 +1034,19 @@ mod tests {
 
     /// All env-mutating tests serialise on this lock — `std::env::set_var`
     /// is process-global, parallel tests would race.
+    ///
+    /// 環境変数を書き換えるテストは、すべてこのロックを取得して順番に実行する。
+    /// std::env::set_var はプロセス全体に作用するため、並列実行すると競合する。
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     /// Redirect `HOME` / `USERPROFILE` to a fresh temp dir for the body
     /// of `f`, then restore. Ensures the cache file lives in an isolated
     /// directory and never touches the developer's real
     /// `~/.cua-driver/version_check.json`.
+    ///
+    /// f の実行中だけ HOME と USERPROFILE が新規の一時ディレクトリを指すようにして、終了時に元へ戻す。
+    /// キャッシュは隔離された場所に置かれ、開発者が実際に
+    /// 使う ~/.cua-driver/version_check.json には触れない。
     fn with_isolated_home<R>(f: impl FnOnce(&std::path::Path) -> R) -> R {
         let tmp = tempfile::tempdir().expect("tempdir");
         let saved_home = std::env::var_os("HOME");
@@ -833,6 +1080,7 @@ mod tests {
     }
 
     // ── is_newer ────────────────────────────────────────────────────────
+    // is_newer による新旧判定
 
     #[test]
     fn is_newer_recognises_strict_patch_bump() {
@@ -842,12 +1090,16 @@ mod tests {
     #[test]
     fn is_newer_recognises_minor_bump_past_double_digit() {
         // 0.2.0 > 0.1.99 — naive lexicographic compare would fail here.
+        // 0.2.0 は 0.1.99 より新しい。
+        // 単純な文字列順ではバージョン番号を正しく比較できない。
         assert!(is_newer("0.2.0", "0.1.99"));
     }
 
     #[test]
     fn is_newer_treats_pre_release_as_lower_than_release() {
         // 0.1.3 > 0.1.3-dev — semver rule: release > pre-release of same triple.
+        // 0.1.3 は 0.1.3-dev より新しい。
+        // SemVer では、メジャー・マイナー・パッチがすべて等しいなら正式版をプレリリースより上に置く。
         assert!(is_newer("0.1.3", "0.1.3-dev"));
     }
 
@@ -883,11 +1135,14 @@ mod tests {
     fn is_newer_returns_false_for_unparseable_input() {
         // Garbage in → false out. Better to miss a real update than nag
         // about a phantom one.
+        // 不正な入力なら false。
+        // 存在しない更新を通知しないようにする。
         assert!(!is_newer("not-a-version", "0.1.3"));
         assert!(!is_newer("0.1.4", "broken"));
     }
 
     // ── Pre-release detection ───────────────────────────────────────────
+    // プレリリースの判定
 
     #[test]
     fn is_prerelease_flags_dev_and_rc_suffixes() {
@@ -906,11 +1161,13 @@ mod tests {
     fn is_prerelease_returns_true_for_garbage() {
         // Unparseable strings count as "pre-release" so the update check
         // skips them rather than blowing up.
+        // 解釈できない文字列もプレリリース扱いにし、エラーで処理を止めずに更新確認を省く。
         assert!(is_prerelease("not-a-version"));
         assert!(is_prerelease(""));
     }
 
     // ── Cache round-trip ────────────────────────────────────────────────
+    // キャッシュの保存と読み戻し
 
     #[test]
     fn cache_round_trips_through_tempdir() {
@@ -942,6 +1199,8 @@ mod tests {
                 .is_file());
             // The pre-rename home must not be re-created behind the
             // installer's back — sweeping it is what the installer does.
+            // 名前変更前のホームを、インストーラーとは別の経路から作り直してはならない。
+            // そこを整理するのはインストーラーの役割。
             assert!(!home.join(LEGACY_HOME_SUBDIRECTORY).exists());
         });
     }
@@ -982,6 +1241,8 @@ mod tests {
 
             // Our file is gone, somebody else's is untouched: the empty-dir
             // removal must never turn into a recursive delete.
+            // 移行したキャッシュだけが消え、ほかのファイルは残る。
+            // 空ディレクトリの削除から再帰的な削除に変わらないことを確認する。
             assert!(!legacy_home.join(CACHE_FILE_NAME).exists());
             assert!(legacy_home.join(".telemetry_id").is_file());
         });
@@ -999,6 +1260,8 @@ mod tests {
 
             // A regular file at the canonical home prevents parent-directory
             // creation, making migration fail deterministically on every platform.
+            // 現在のホームとなるはずのパスに通常ファイルを置いて親ディレクトリを
+            // 作れなくし、どのプラットフォームでも確実に移行を失敗させる。
             std::fs::write(
                 home.join(crate::bundle::user_home_subdirectory()),
                 "not a directory",
@@ -1017,11 +1280,13 @@ mod tests {
         let _g = ENV_LOCK.lock().unwrap();
         with_isolated_home(|_| {
             // First dismissal.
+            // 最初のバージョンの通知を非表示にする。
             dismiss_version("0.1.4");
             let after_first = read_cache().expect("cache after first");
             assert_eq!(after_first.dismissed_versions, vec!["0.1.4".to_owned()]);
 
             // Second dismissal of a different version appends, doesn't replace.
+            // 二つ目の異なるバージョンを非表示にすると、一覧には上書きでなく追記される。
             dismiss_version("0.1.5");
             let after_second = read_cache().expect("cache after second");
             assert_eq!(
@@ -1030,6 +1295,7 @@ mod tests {
             );
 
             // Re-dismissing an already-dismissed version is idempotent.
+            // すでに非表示にしたバージョンをもう一度指定しても一覧は変わらない。
             dismiss_version("0.1.4");
             let after_dup = read_cache().expect("cache after dup");
             assert_eq!(
@@ -1040,17 +1306,20 @@ mod tests {
     }
 
     // ── 20h refresh threshold ───────────────────────────────────────────
+    // 20 時間のキャッシュ更新期限
 
     #[test]
     fn cache_older_than_threshold_triggers_refresh() {
         let _g = ENV_LOCK.lock().unwrap();
         with_isolated_home(|_| {
             // Seed the cache 21 hours in the past.
+            // 21 時間前に取得したことにしてキャッシュに初期値を入れる。
             let now = unix_now();
             let stale = VersionCache {
                 last_checked_unix: Some(now.saturating_sub(21 * 60 * 60)),
                 last_checked_at: Some(iso8601(now.saturating_sub(21 * 60 * 60))),
                 latest_version: Some("0.1.3".into()), // stale data
+                // 古いキャッシュの値。
                 channel: Some("stable".into()),
                 dismissed_versions: vec![],
             };
@@ -1063,6 +1332,7 @@ mod tests {
                 || {
                     fetch_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     Ok("0.1.4".to_owned()) // newer version returned by network
+                                           // 通信を模した取得処理が返す新しいバージョン。
                 },
                 &mut buf,
                 false,
@@ -1084,6 +1354,7 @@ mod tests {
         let _g = ENV_LOCK.lock().unwrap();
         with_isolated_home(|_| {
             // Seed the cache 1 hour in the past with a known-newer version.
+            // 現在より新しいと分かっているバージョンを、1 時間前に取得したキャッシュとして用意する。
             let now = unix_now();
             let fresh = VersionCache {
                 last_checked_unix: Some(now.saturating_sub(60 * 60)),
@@ -1113,6 +1384,8 @@ mod tests {
             );
             let banner = String::from_utf8(buf).unwrap();
             // Banner uses the cached value (0.1.4), not the would-be network value (0.1.5).
+            // バナーに表示するのはキャッシュの 0.1.4。
+            // 取得処理を呼べば返るはずの 0.1.5 は表示しない。
             assert!(banner.contains("v0.1.4 is available"), "got: {banner:?}");
         });
     }
@@ -1123,6 +1396,8 @@ mod tests {
         with_isolated_home(|_| {
             // Cache is fresh and reports a newer version, but the user
             // dismissed exactly that version — banner must stay silent.
+            // キャッシュは新しく、現在より新しい版を記録しているが、その版の通知はユーザーが非表示にしている。
+            // バナーは表示しない。
             let now = unix_now();
             let cache = VersionCache {
                 last_checked_unix: Some(now),
@@ -1140,6 +1415,7 @@ mod tests {
     }
 
     // ── Opt-out paths ───────────────────────────────────────────────────
+    // 更新確認を無効にする各経路
 
     #[test]
     fn env_opt_out_short_circuits_enabled_check() {
@@ -1151,6 +1427,7 @@ mod tests {
         }
         // Use a separately-redirected HOME so any config file present on
         // the developer's machine can't influence the result.
+        // 開発者のマシンにある設定ファイルが結果に影響しないよう、このテスト専用の一時ホームを使う。
         with_isolated_home(|_| {
             assert!(!is_enabled(), "explicit false env var must disable");
         });
@@ -1170,6 +1447,7 @@ mod tests {
         });
 
         // Restore.
+        // 以前の状態に戻す。
         match saved {
             Some(s) => unsafe {
                 std::env::set_var(ENV_UPDATE_CHECK, s);
@@ -1190,6 +1468,7 @@ mod tests {
 
         with_isolated_home(|home| {
             // Write a config that disables the check.
+            // 更新確認を無効にする設定を書き込む。
             let cfg_dir = home.join(crate::bundle::user_home_subdirectory());
             std::fs::create_dir_all(&cfg_dir).unwrap();
             std::fs::write(
@@ -1201,6 +1480,9 @@ mod tests {
             // Build version is a normal release (this crate's pkg version
             // ships as "0.1.3", a stable release — see workspace Cargo.toml).
             // The env var is unset, so the config flag is the only signal.
+            // ビルドのバージョンは通常の正式版。
+            // このクレートのパッケージバージョンは安定版の 0.1.3 である（ワークスペースの Cargo.toml を参照）。
+            // 環境変数を設定していないので、ここで無効化を決めるのは設定ファイルのフラグだけ。
             assert!(
                 !is_enabled(),
                 "persisted update_check_enabled=false must disable the check"
@@ -1228,12 +1510,17 @@ mod tests {
         with_isolated_home(|home| {
             // Case A: no config file at all → enabled.
             // CARGO_PKG_VERSION is "0.1.3" (stable), env unset, no config file.
+            // ケース A。
+            // 設定ファイルなしなら有効。
+            // 前提は CARGO_PKG_VERSION が安定版の 0.1.3 で、環境変数も設定ファイルもない状態。
             assert!(
                 is_enabled(),
                 "no config file + stable version + no env opt-out → enabled"
             );
 
             // Case B: config file present but flag = true → still enabled.
+            // ケース B。
+            // 設定ファイルがあってもフラグが true なら有効のまま。
             let cfg_dir = home.join(crate::bundle::user_home_subdirectory());
             std::fs::create_dir_all(&cfg_dir).unwrap();
             std::fs::write(
@@ -1258,6 +1545,7 @@ mod tests {
     }
 
     // ── Banner formatting ───────────────────────────────────────────────
+    // バナーの表示形式
 
     #[test]
     fn banner_contains_required_lines() {
@@ -1267,17 +1555,20 @@ mod tests {
             crate::release_channel::ReleaseChannel::Stable,
         );
         // Headline.
+        // 見出しの文言。
         assert!(
             banner.contains("Qwen Cua Driver v0.1.4 is available"),
             "got: {banner:?}"
         );
         assert!(banner.contains("you have v0.1.3"), "got: {banner:?}");
         // Update instruction.
+        // 更新コマンドの案内。
         assert!(
             banner.contains("Update with: qwen-cua-driver update"),
             "got: {banner:?}"
         );
         // Release notes URL uses the correct tag prefix.
+        // リリースノートの URL が正しいタグの接頭辞を使っていること。
         assert!(
             banner
                 .contains("https://github.com/QwenLM/qwen-code/releases/tag/cua-driver-rs-v0.1.4"),
@@ -1286,11 +1577,14 @@ mod tests {
     }
 
     // ── pick_latest_release ─────────────────────────────────────────────
+    // pick_latest_release によるタグ選択
 
     #[test]
     fn pick_latest_release_filters_swift_port_tags() {
         // Releases JSON contains both Swift-port tags and Rust-port tags;
         // only the Rust-port (`cua-driver-rs-v*`) tags must be considered.
+        // リリースの JSON には Swift 版と Rust 版の両方のタグが入る。
+        // ここで候補に含めるのは Rust 版の cua-driver-rs-v* タグだけ。
         let body = serde_json::json!([
             {"tag_name": "cua-driver-v0.9.0", "draft": false, "prerelease": false},
             {"tag_name": "cua-driver-rs-v0.1.4", "draft": false, "prerelease": false},
@@ -1309,6 +1603,9 @@ mod tests {
         // cua-driver-rs release on `trycua/cua` is published as a
         // pre-release while the project is pre-1.0, so filtering them
         // out left the check finding zero candidates.
+        // 下書きは常に除外するが、GitHub 上でプレリリースとされた項目は受け入れる。
+        // プロジェクトはまだ 1.0 未満で、trycua/cua の cua-driver-rs リリースは
+        // すべてプレリリースとして公開されるため、それを除くと候補が一件も残らなかった。
         let body = serde_json::json!([
             {"tag_name": "cua-driver-rs-v0.2.0", "draft": true,  "prerelease": false},
             {"tag_name": "cua-driver-rs-v0.1.5", "draft": false, "prerelease": true},
@@ -1369,6 +1666,7 @@ mod tests {
     #[test]
     fn iso8601_round_trips_against_known_unix_timestamp() {
         // 2023-11-14T22:13:20Z = 1_700_000_000 unix seconds.
+        // 2023-11-14T22:13:20Z は UNIX エポックから 1,700,000,000 秒後。
         assert_eq!(iso8601(1_700_000_000), "2023-11-14T22:13:20Z");
     }
 }

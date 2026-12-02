@@ -21,7 +21,7 @@ beforeEach(() => {
   clearSessionCommits();
 });
 
-/** Asserts a block, and that the reason names `reasonPart` when given. */
+/** Asserts a block, and that the reason names `reasonPart` when given. （拒否されることと、`reasonPart` が渡された場合は理由にその文言が含まれることを検証します。） */
 function expectBlocked(cmd: string, prompt: string, reasonPart?: string) {
   const result = isDestructiveCommand(cmd, prompt);
   expect(result).not.toBeNull();
@@ -188,6 +188,10 @@ describe('isDestructiveCommand — git commit --amend', () => {
   it('no longer hard-blocks an amend; it routes to approval', () => {
     // #13570: the block had no escape hatch and fired ahead of the user's own
     // ask rule. The mention now asks instead.
+    //
+    // 日本語
+    // #13570。以前は回復手段のない拒否が、ユーザー自身の ask ルールより先に
+    // 発動していました。現在は該当する言及があれば確認を求めます。
     expectAllowed(['git commit --amend --no-edit'], 'amend the commit');
     expect(amendNeedsApproval('git commit --amend --no-edit')).toBe(true);
   });
@@ -205,11 +209,18 @@ describe('isDestructiveCommand — git commit --amend', () => {
     'git.exe commit --amend',
     'git checkout HEAD~1 && git commit --amend',
     // git accepts any unambiguous prefix of `--amend` from `--am` on.
+    //
+    // 日本語
+    // Git は `--amend` の接頭辞のうち、`--am` 以降で曖昧さのないものを受け付けます。
     'git commit --am',
     'git commit --amen',
     'GIT COMMIT --AMEND',
     // Quote-split spellings: the raw text never contains `commit`, so only the
     // quote-removed reading sees these. bash runs every one as an amend.
+    //
+    // 日本語
+    // 引用符で分割された表記です。加工前の文字列に `commit` は現れないため、
+    // 引用符を取り除く読み方でだけ検出できます。Bash はどの例も amend として実行します。
     "git com''mit --amend",
     'git "commit" --amend',
     'git com""mit --amend',
@@ -221,6 +232,10 @@ describe('isDestructiveCommand — git commit --amend', () => {
   it.each([
     // The issue's own reproductions: text that only mentions the phrase must
     // not hard-block. It still asks; inertness is #16604.
+    //
+    // 日本語
+    // 課題に記載された再現例です。その表現に言及しただけのテキストは、
+    // 即座に拒否せず確認を求めます。実際に実行されるかどうかの判別は #16604 で扱います。
     "grep -rn 'git commit --amend' docs/",
     "echo 'the guard blocks git commit --amend'",
     'node -e "console.log(\'git commit --amend\')"',
@@ -251,6 +266,11 @@ describe('session commit tracking', () => {
     // A no-throw smoke test asserted nothing: the registry has no reader that
     // takes a SHA, so observe it through the exported cwd reader (a real repo)
     // and through the generation counter a deferred writer checks.
+    //
+    // 日本語
+    // 例外が出ないことだけを確認するスモークテストでは、登録結果を検証できません。登録簿に
+    // SHA を受け取る読み取り手段がないため、公開された作業ディレクトリ用の読み取り処理を通して
+    // 実際のリポジトリを確認し、遅れて書き込む処理が参照する世代番号も確認します。
     registerSessionCommit('abc123');
     const generation = getSessionCommitGeneration();
     expect(isAmendOfSessionCommit(process.cwd())).toBe(false);
@@ -262,6 +282,10 @@ describe('session commit tracking', () => {
   it('asks for an amend even when this session made the commit', () => {
     // The registry resolved its target from the decision-time cwd, which
     // wrappers and history moves disagree with, so it no longer waives the ask.
+    //
+    // 日本語
+    // 登録簿は判定時の作業ディレクトリから対象を求めていましたが、
+    // ラッパーや履歴の移動先と食い違うため、登録簿による確認の省略をやめました。
     registerSessionCommit('abc123');
     expect(amendNeedsApproval('git commit --amend')).toBe(true);
   });

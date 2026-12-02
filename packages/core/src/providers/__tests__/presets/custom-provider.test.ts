@@ -25,6 +25,9 @@ describe('generateCustomEnvKey', () => {
     );
     expect(key1).toBe(key2);
     // Readable prefix + 6-hex-char SHA-256 suffix.
+    //
+    // 日本語
+    // 読みやすい接頭辞と、SHA-256 の16進文字6桁の接尾辞です。
     expect(key1).toMatch(
       new RegExp(
         `^${CUSTOM_API_KEY_ENV_PREFIX}OPENAI_HTTPS_API_EXAMPLE_COM_V1_[0-9A-F]{12}$`,
@@ -54,6 +57,11 @@ describe('generateCustomEnvKey', () => {
     // Pre-fix bug: `api.example.com`, `api-example.com`, `api_example.com`
     // all collapsed to `API_EXAMPLE_COM`, so two different custom providers
     // would overwrite each other's API key. The hash suffix prevents that.
+    //
+    // 日本語
+    // 修正前は `api.example.com`、`api-example.com`、`api_example.com` が
+    // すべて `API_EXAMPLE_COM` に変換されました。異なるカスタムプロバイダー同士で
+    // API キーが上書きされますが、ハッシュの接尾辞で防げます。
     const dotted = generateCustomEnvKey(
       AuthType.USE_OPENAI,
       'https://api.example.com',
@@ -74,6 +82,9 @@ describe('generateCustomEnvKey', () => {
   it('normalizes special characters to underscores in the readable part', () => {
     const k1 = generateCustomEnvKey(AuthType.USE_OPENAI, 'http://api.a-b.com');
     // Readable prefix matches; trailing 6-hex suffix is separate.
+    //
+    // 日本語
+    // 読みやすい接頭辞は一致し、末尾の16進文字6桁は別の部分です。
     expect(k1).toMatch(
       new RegExp(
         `^${CUSTOM_API_KEY_ENV_PREFIX}OPENAI_HTTP_API_A_B_COM_[0-9A-F]{12}$`,

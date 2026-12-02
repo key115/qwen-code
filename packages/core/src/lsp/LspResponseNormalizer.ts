@@ -9,6 +9,9 @@
  *
  * Converts raw LSP protocol responses to normalized internal types.
  * Handles various response formats from different language servers.
+ *
+ * 日本語
+ * LSP 応答の正規化処理です。加工前の LSP の応答を正規化した内部型へ変換します。言語サーバーによって異なる複数の応答形式を扱います。
  */
 
 import type {
@@ -36,14 +39,23 @@ import {
 
 /**
  * Normalizes LSP protocol responses to internal types.
+ *
+ * 日本語
+ * LSP プロトコルの応答を内部型へ正規化します。
  */
 export class LspResponseNormalizer {
   // ============================================================================
   // Diagnostic Normalization
   // ============================================================================
+  //
+  // 日本語
+  // 診断情報の正規化
 
   /**
    * Normalize diagnostic result from LSP response
+   *
+   * 日本語
+   * LSP 応答の診断結果を正規化します。
    */
   normalizeDiagnostic(item: unknown, serverName: string): LspDiagnostic | null {
     if (!item || typeof item !== 'object') {
@@ -58,6 +70,10 @@ export class LspResponseNormalizer {
 
     // An empty-string message is a valid diagnostic; only a missing or
     // non-string message makes the item unusable.
+    //
+    // 日本語
+    // メッセージが空文字列でも有効な診断情報です。
+    // メッセージがないか文字列でない場合にだけ、その項目を使用できません。
     const message = itemObj['message'];
     if (typeof message !== 'string') {
       return null;
@@ -99,6 +115,9 @@ export class LspResponseNormalizer {
 
   /**
    * Convert diagnostic back to LSP format for requests
+   *
+   * 日本語
+   * リクエスト用に診断情報を LSP の形式に戻します。
    */
   denormalizeDiagnostic(diagnostic: LspDiagnostic): Record<string, unknown> {
     const severityMap: Record<LspDiagnosticSeverity, number> = {
@@ -121,6 +140,9 @@ export class LspResponseNormalizer {
 
   /**
    * Normalize diagnostic tags
+   *
+   * 日本語
+   * 診断情報のタグを正規化します。
    */
   normalizeDiagnosticTags(tags: unknown): Array<'unnecessary' | 'deprecated'> {
     if (!Array.isArray(tags)) {
@@ -140,6 +162,9 @@ export class LspResponseNormalizer {
 
   /**
    * Normalize diagnostic related information
+   *
+   * 日本語
+   * 診断に関連する情報を正規化します。
    */
   normalizeDiagnosticRelatedInfo(
     info: unknown,
@@ -175,6 +200,9 @@ export class LspResponseNormalizer {
 
   /**
    * Normalize file diagnostics result
+   *
+   * 日本語
+   * ファイルの診断結果を正規化します。
    */
   normalizeFileDiagnostics(
     item: unknown,
@@ -214,9 +242,15 @@ export class LspResponseNormalizer {
   // ============================================================================
   // Code Action Normalization
   // ============================================================================
+  //
+  // 日本語
+  // コードアクションの正規化
 
   /**
    * Normalize code action result
+   *
+   * 日本語
+   * コードアクションの結果を正規化します。
    */
   normalizeCodeAction(item: unknown, serverName: string): LspCodeAction | null {
     if (!item || typeof item !== 'object') {
@@ -226,12 +260,18 @@ export class LspResponseNormalizer {
     const itemObj = item as Record<string, unknown>;
 
     // Check if this is a Command instead of CodeAction
+    //
+    // 日本語
+    // CodeAction ではなく Command かどうかを確認します。
     if (
       itemObj['command'] &&
       typeof itemObj['title'] === 'string' &&
       !itemObj['kind']
     ) {
       // This is a raw Command, wrap it
+      //
+      // 日本語
+      // 加工前の Command なので、形式を包み直します。
       return {
         title: itemObj['title'] as string,
         command: {
@@ -288,9 +328,15 @@ export class LspResponseNormalizer {
   // ============================================================================
   // Workspace Edit Normalization
   // ============================================================================
+  //
+  // 日本語
+  // ワークスペース編集の正規化
 
   /**
    * Normalize workspace edit
+   *
+   * 日本語
+   * ワークスペース編集を正規化します。
    */
   normalizeWorkspaceEdit(edit: unknown): LspWorkspaceEdit | null {
     if (!edit || typeof edit !== 'object') {
@@ -301,6 +347,9 @@ export class LspResponseNormalizer {
     const result: LspWorkspaceEdit = {};
 
     // Handle changes (map of URI to TextEdit[])
+    //
+    // 日本語
+    // URI と TextEdit[] を対応付ける changes を処理します。
     if (editObj['changes'] && typeof editObj['changes'] === 'object') {
       const changes = editObj['changes'] as Record<string, unknown>;
       result.changes = {};
@@ -321,6 +370,9 @@ export class LspResponseNormalizer {
     }
 
     // Handle documentChanges
+    //
+    // 日本語
+    // documentChanges を処理します。
     if (Array.isArray(editObj['documentChanges'])) {
       result.documentChanges = [];
       for (const docChange of editObj['documentChanges']) {
@@ -343,6 +395,9 @@ export class LspResponseNormalizer {
 
   /**
    * Normalize text edit
+   *
+   * 日本語
+   * テキストの編集を正規化します。
    */
   normalizeTextEdit(edit: unknown): LspTextEdit | null {
     if (!edit || typeof edit !== 'object') {
@@ -365,6 +420,9 @@ export class LspResponseNormalizer {
 
   /**
    * Normalize text document edit
+   *
+   * 日本語
+   * テキスト文書への編集を正規化します。
    */
   normalizeTextDocumentEdit(docEdit: unknown): {
     textDocument: { uri: string; version?: number | null };
@@ -419,6 +477,9 @@ export class LspResponseNormalizer {
 
   /**
    * Normalize command
+   *
+   * 日本語
+   * コマンドを正規化します。
    */
   normalizeCommand(
     cmd: unknown,
@@ -449,9 +510,15 @@ export class LspResponseNormalizer {
   // ============================================================================
   // Location and Symbol Normalization
   // ============================================================================
+  //
+  // 日本語
+  // 位置とシンボルの正規化
 
   /**
    * Normalize location result (definitions, references, implementations)
+   *
+   * 日本語
+   * 定義、参照、実装などの位置の結果を正規化します。
    */
   normalizeLocationResult(
     item: unknown,
@@ -500,6 +567,9 @@ export class LspResponseNormalizer {
 
   /**
    * Normalize symbol result (workspace symbols, document symbols)
+   *
+   * 日本語
+   * ワークスペースや文書のシンボルの結果を正規化します。
    */
   normalizeSymbolResult(
     item: unknown,
@@ -523,6 +593,10 @@ export class LspResponseNormalizer {
 
     // Only require uri; range is optional per LSP 3.17 WorkspaceSymbol spec
     // where location may be { uri } without a range.
+    //
+    // 日本語
+    // 必須にするのは uri だけです。LSP 3.17 の WorkspaceSymbol の仕様では range は任意で、
+    // location は範囲のない { uri } の場合があります。
     if (!locationObj['uri']) {
       return null;
     }
@@ -530,6 +604,11 @@ export class LspResponseNormalizer {
     // LSP 3.17 WorkspaceSymbol format may have location with only uri (no range).
     // Servers like jdtls use this format, requiring a workspaceSymbol/resolve call
     // for the full range. Default to file start when range is absent.
+    //
+    // 日本語
+    // LSP 3.17 の WorkspaceSymbol は、location に range がなく、uri だけの場合があります。
+    // jdtls などはこの形式を使い、完全な範囲を得るには workspaceSymbol/resolve を呼ぶ必要があります。
+    // range がない場合は、ファイルの先頭を既定位置にします。
     const start = (range?.start as
       | { line?: number; character?: number }
       | undefined) ?? { line: 0, character: 0 };
@@ -563,9 +642,15 @@ export class LspResponseNormalizer {
   // ============================================================================
   // Range Normalization
   // ============================================================================
+  //
+  // 日本語
+  // 範囲の正規化
 
   /**
    * Normalize a single range
+   *
+   * 日本語
+   * 単独の範囲を正規化します。
    */
   normalizeRange(range: unknown): LspRange | null {
     if (!range || typeof range !== 'object') {
@@ -602,6 +687,9 @@ export class LspResponseNormalizer {
 
   /**
    * Normalize an array of ranges
+   *
+   * 日本語
+   * 範囲の配列を正規化します。
    */
   normalizeRanges(ranges: unknown): LspRange[] {
     if (!Array.isArray(ranges)) {
@@ -621,6 +709,9 @@ export class LspResponseNormalizer {
 
   /**
    * Normalize symbol kind from number to string label
+   *
+   * 日本語
+   * シンボルの種類を、数値から文字列のラベルに正規化します。
    */
   normalizeSymbolKind(kind: unknown): string | undefined {
     if (typeof kind === 'number') {
@@ -643,9 +734,15 @@ export class LspResponseNormalizer {
   // ============================================================================
   // Hover Normalization
   // ============================================================================
+  //
+  // 日本語
+  // ホバー情報の正規化
 
   /**
    * Normalize hover contents to string
+   *
+   * 日本語
+   * ホバーの内容を文字列に正規化します。
    */
   normalizeHoverContents(contents: unknown): string {
     if (!contents) {
@@ -677,6 +774,9 @@ export class LspResponseNormalizer {
 
   /**
    * Normalize hover result
+   *
+   * 日本語
+   * ホバーの結果を正規化します。
    */
   normalizeHoverResult(
     response: unknown,
@@ -713,9 +813,15 @@ export class LspResponseNormalizer {
   // ============================================================================
   // Call Hierarchy Normalization
   // ============================================================================
+  //
+  // 日本語
+  // 呼び出し階層の正規化
 
   /**
    * Normalize call hierarchy item
+   *
+   * 日本語
+   * 呼び出し階層の項目を正規化します。
    */
   normalizeCallHierarchyItem(
     item: unknown,
@@ -749,6 +855,9 @@ export class LspResponseNormalizer {
         : undefined;
 
     // Preserve raw numeric kind for server communication
+    //
+    // 日本語
+    // サーバーとの通信に使うため、種類を表す元の数値を保持します。
     let rawKind: number | undefined;
     if (typeof itemObj['rawKind'] === 'number') {
       rawKind = itemObj['rawKind'];
@@ -779,6 +888,9 @@ export class LspResponseNormalizer {
 
   /**
    * Normalize incoming call
+   *
+   * 日本語
+   * 呼び出し元の情報を正規化します。
    */
   normalizeIncomingCall(
     item: unknown,
@@ -800,6 +912,9 @@ export class LspResponseNormalizer {
 
   /**
    * Normalize outgoing call
+   *
+   * 日本語
+   * 呼び出し先の情報を正規化します。
    */
   normalizeOutgoingCall(
     item: unknown,
@@ -821,11 +936,17 @@ export class LspResponseNormalizer {
 
   /**
    * Convert call hierarchy item back to LSP params format
+   *
+   * 日本語
+   * 呼び出し階層の項目を LSP のパラメーター形式に戻します。
    */
   toCallHierarchyItemParams(
     item: LspCallHierarchyItem,
   ): Record<string, unknown> {
     // Use rawKind (numeric) for server communication
+    //
+    // 日本語
+    // サーバーとの通信には、数値の rawKind を使います。
     let numericKind: number | undefined = item.rawKind;
     if (numericKind === undefined && item.kind !== undefined) {
       const parsed = Number(item.kind);
@@ -848,9 +969,15 @@ export class LspResponseNormalizer {
   // ============================================================================
   // Document Symbol Helpers
   // ============================================================================
+  //
+  // 日本語
+  // 文書シンボルの補助処理
 
   /**
    * Check if item is a DocumentSymbol (has range and selectionRange)
+   *
+   * 日本語
+   * range と selectionRange を持つ DocumentSymbol か確認します。
    */
   isDocumentSymbol(item: Record<string, unknown>): boolean {
     const range = item['range'];
@@ -865,6 +992,9 @@ export class LspResponseNormalizer {
 
   /**
    * Recursively collect document symbols from a tree structure
+   *
+   * 日本語
+   * ツリー構造から文書シンボルを再帰的に集めます。
    */
   collectDocumentSymbol(
     item: Record<string, unknown>,

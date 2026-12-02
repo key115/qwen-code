@@ -55,6 +55,8 @@ export interface CompressionProgressView {
   stage: CompressionProgressStage;
   label: string;
   /** Phase progress for display only; never derived from token usage. */
+  // 表示専用の段階別進捗。
+  // トークン使用量から算出することはない。
   percent: number;
   tone: 'active' | 'warning';
 }
@@ -67,6 +69,7 @@ export interface UIState {
   themeError: string | null;
   isConfigInitialized: boolean;
   /** The product session gate is showing its own UI in the controls area. */
+  // 製品のセッション開始条件を確認する専用 UI が操作領域に出ている。
   sessionGateVisible: boolean;
   editorError: string | null;
   isEditorDialogOpen: boolean;
@@ -103,16 +106,22 @@ export interface UIState {
   memoryMdFileCount: number;
   streamingState: StreamingState;
   /** True while a model-owned turn is active, including tool execution. */
+  // ツール実行中を含め、モデルが担当するターンの進行中は true。
   isModelTurnActive: boolean;
   /** True while a local command provides an explicit progress message. */
+  // ローカルコマンドが明示的な進捗メッセージを示している間は true。
   isCommandProgressActive: boolean;
   compressionProgress: CompressionProgressView | null;
   modelNextActionSuggestions: ModelNextActionSuggestions | null;
   /** Whether the editor is mounted, including command/session transitions. */
+  // コマンドやセッションの切り替え中も含め、エディターがマウントされているかを示す。
   isInputVisible: boolean;
   /** Whether pending stashed input may be restored. */
+  // 一時退避中の入力を復元してよいかを示す。
   isInputActive: boolean;
   /** Sanitized custom session title for the prompt border label; undefined when unnamed. */
+  // プロンプトの枠ラベルに使う、表示用に整えたカスタムセッション名。
+  // 未命名なら undefined。
   sessionName: string | undefined;
   isResuming: boolean;
   isFolderTrustDialogOpen: boolean;
@@ -146,6 +155,9 @@ export interface UIState {
    * Ordinary local TUI uses its existing path without this binding.
    * Existing input and queue guards follow the binding path.
    */
+  // 起動時にこの UI 用の SessionUiBinding が渡されたかを示す。
+  // 通常のローカル TUI はバインディングなしの既存経路を使う。
+  // バインディングを使う経路には、既存の入力と待ち行列のチェックが適用される。
   hasSessionBinding: boolean;
   currentModel: string;
   currentReasoningEffort?: ReasoningEffortLevel;
@@ -159,8 +171,10 @@ export interface UIState {
   staticExtraHeight: number;
   dialogsVisible: boolean;
   /** True when some pending tool call is awaiting approval. */
+  // 保留中のツール呼び出しのいずれかが承認待ちなら true。
   hasPendingToolConfirmation: boolean;
   /** Foreground model-capacity queue phase shown by StatusRow. */
+  // StatusRow が表示する、フォアグラウンドでのモデル処理枠の待機段階。
   activeModelQueue: ModelQueueProps | null;
   nightly: boolean;
   branchName: string | undefined;
@@ -169,6 +183,7 @@ export interface UIState {
   terminalHeight: number;
   mainControlsRef: (node: DOMElement | null) => void;
   // NOTE: This is for performance profiling only.
+  // パフォーマンス計測専用。
   rootUiRef: React.MutableRefObject<DOMElement | null>;
   updateInfo: UpdateObject | null;
   extensionsUpdateState: Map<string, ExtensionUpdateState>;

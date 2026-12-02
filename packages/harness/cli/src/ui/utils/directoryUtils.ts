@@ -56,6 +56,7 @@ function parsePartialPath(partialPath: string): ParsedPath {
     filter = path.basename(expandedPath);
 
     // Special case for ~ because path.dirname('~') can be '.'
+    // path.dirname('~') が . になる場合があるため、~ を個別に扱う。
     if (
       isHomeExpansion &&
       !partialPath.includes('/') &&
@@ -67,6 +68,7 @@ function parsePartialPath(partialPath: string): ParsedPath {
   }
 
   // Calculate result prefix
+  // 結果に付ける接頭辞を求める。
   let resultPrefix = '';
   if (
     partialPath === '' ||
@@ -96,6 +98,8 @@ function parsePartialPath(partialPath: string): ParsedPath {
  * @param partialPath The partial path typed by the user.
  * @returns A promise resolving to an array of directory path suggestions.
  */
+// ユーザーが途中まで入力した partialPath からディレクトリ候補を求める。
+// 大きなディレクトリにも効率よく対応するため fs.opendir の非同期反復を使い、候補パスの配列に解決する Promise を返す。
 export async function getDirectorySuggestions(
   partialPath: string,
 ): Promise<string[]> {
@@ -124,6 +128,7 @@ export async function getDirectorySuggestions(
           matches.push(entry.name);
 
           // Early termination with buffer for sorting
+          // 並べ替え用の余裕を残して、早めに列挙を打ち切る。
           if (matches.length >= MAX_SUGGESTIONS * MATCH_BUFFER_MULTIPLIER) {
             break;
           }
@@ -134,6 +139,7 @@ export async function getDirectorySuggestions(
     }
 
     // Use the separator style from user's input for consistency
+    // 一貫した表記にするため、ユーザーの入力と同じパス区切りを使う。
     const userSep = resultPrefix.includes('/') ? '/' : path.sep;
 
     return matches
@@ -154,6 +160,8 @@ export interface BatchAddResult {
  * Helper to batch add directories to the workspace context.
  * Handles expansion and error formatting.
  */
+// 複数のディレクトリをワークスペースのコンテキストへまとめて追加する。
+// パスの展開とエラーの整形を扱う。
 export function batchAddDirectories(
   workspaceContext: WorkspaceContext,
   paths: string[],

@@ -1,4 +1,7 @@
 //! Content-free physical input detection. Hooks always forward every event.
+//!
+//! 物理入力の内容を記録せず、有無だけを検出する。
+//! フックは常にすべてのイベントを後続へ転送する。
 use anyhow::{anyhow, bail, Result};
 use std::cell::RefCell;
 use std::sync::{

@@ -2,12 +2,16 @@ package com.alibaba.qwen.code.managedagent.persistence;
 
 import com.alibaba.qwen.code.managedagent.model.StoreModels.OperationKind;
 
-/** Session status and journal event names of the lifecycle operation kinds. */
+/** Session status and journal event names of the lifecycle operation kinds.
+ * ライフサイクル操作の種別に対応する Session ステータスとジャーナルのイベント名。
+ */
 final class LifecycleOperationNames {
     private LifecycleOperationNames() {}
 
     // ARCHIVING remains only for an archive admitted before V17, which closes
     // the Harness as archive used to.
+    // ARCHIVING が残るのは V17 より前に受け付けたアーカイブだけであり、この場合は旧来のアーカイブと
+    // 同じく Harness を閉じる。
     static String pendingStatus(OperationKind kind) {
         return switch (kind) {
             case CLOSE -> "CLOSING";

@@ -29,6 +29,9 @@ const FRESH: AutoModeDenialState = {
   totalUnavailable: 0,
 };
 // Total-denial cap and consecutive-block cap reached at the same time.
+//
+// 日本語
+// 拒否の総数と連続拒否回数が、同時に上限に達しています。
 const BOTH_CAPS: AutoModeDenialState = {
   consecutiveBlock: AUTO_MODE_DENIAL_LIMITS.maxConsecutiveBlock,
   consecutiveUnavailable: 0,
@@ -39,7 +42,7 @@ const NO_FALLBACK = { fallback: false };
 const fallbackFor = (reason: string) => ({ fallback: true, reason });
 const RETRY = fallbackFor('classifier_blocked_retry');
 
-/** Applies each transition in order, starting from FRESH. */
+/** Applies each transition in order, starting from FRESH. （FRESH から始め、各状態遷移を順に適用します。） */
 const apply = (
   ...steps: Array<(s: AutoModeDenialState) => AutoModeDenialState>
 ) => steps.reduce((s, step) => step(s), FRESH);
@@ -92,7 +95,7 @@ describe('recordBlock', () => {
     expect(s.consecutiveUnavailable).toBe(1);
     const next = recordBlock(s);
     expect(next.consecutiveUnavailable).toBe(0);
-    expect(next.totalUnavailable).toBe(1); // totals are independent
+    expect(next.totalUnavailable).toBe(1); // totals are independent（総数はそれぞれ独立した値です。）
   });
 
   it('records only a digest for the exact action eligible for manual retry', () => {
@@ -114,7 +117,7 @@ describe('recordUnavailable', () => {
     expect(s.consecutiveBlock).toBe(2);
     const next = recordUnavailable(s);
     expect(next.consecutiveBlock).toBe(0);
-    expect(next.totalBlock).toBe(2); // totals are independent
+    expect(next.totalBlock).toBe(2); // totals are independent（総数はそれぞれ独立した値です。）
   });
 });
 
@@ -123,7 +126,7 @@ describe('recordAllow', () => {
     const s = apply(recordBlock, recordBlock, recordAllow);
     expect(s.consecutiveBlock).toBe(0);
     expect(s.consecutiveUnavailable).toBe(0);
-    expect(s.totalBlock).toBe(2); // totals stay (telemetry only)
+    expect(s.totalBlock).toBe(2); // totals stay (telemetry only)（総数はそのまま残します（テレメトリー専用）。）
   });
 
   it('returns the same reference when nothing changes', () => {
@@ -198,7 +201,7 @@ describe('shouldFallback', () => {
     let s: AutoModeDenialState = FRESH;
     for (let i = 0; i < AUTO_MODE_DENIAL_LIMITS.maxTotalDenials - 1; i++) {
       s = i % 2 === 0 ? recordBlock(s) : recordUnavailable(s);
-      s = recordAllow(s); // cycle block→allow so consecutive resets each round
+      s = recordAllow(s); // cycle block→allow so consecutive resets each round（拒否と許可を交互に適用し、そのたびに連続回数をリセットします。）
     }
     expect(s.totalBlock + s.totalUnavailable).toBe(19);
     expect(shouldFallback(s)).toEqual(NO_FALLBACK);
@@ -226,6 +229,12 @@ describe('recordFallbackApprove', () => {
     // consecutiveUnavailable to its threshold, and recordFallbackApprove used
     // to reset only consecutiveBlock, so the session stayed on manual approval
     // until the user toggled ApprovalMode. Symmetric reset matches recordAllow.
+    //
+    // 日本語
+    // 回帰防止のテストです。分類器の一時的な障害によって
+    // consecutiveUnavailable がしきい値に達した後、recordFallbackApprove が
+    // consecutiveBlock しかリセットせず、ユーザーが ApprovalMode を切り替えるまで
+    // 手動承認のままでした。recordAllow と同じく両方をリセットします。
     const s = apply(recordUnavailable, recordUnavailable);
     expect(shouldFallback(s).fallback).toBe(true);
     const next = recordFallbackApprove(s);
@@ -296,6 +305,13 @@ describe('isApproveOutcome', () => {
   // from the enum because the hand-written list had drifted (it missed
   // `proceed_always_server` and `proceed_always_tool`); a new enum value now
   // fails here instead of silently reading as a denial.
+  //
+  // 日本語
+  // 「ユーザーが承認した」の判定を一か所にまとめ、CLI スケジューラーと ACP Session で共用します。
+  // 以前はその2つの処理が食い違う不具合がありました。
+  // 手書きの一覧では `proceed_always_server` と
+  // `proceed_always_tool` が漏れていたので、列挙型から候補を集めます。新しい列挙値が加わった場合は、
+  // 拒否として黙って扱う代わりに、ここでテストが失敗します。
   const proceedOutcomes = Object.values(ToolConfirmationOutcome).filter(
     (outcome) => outcome.startsWith('proceed_'),
   );
@@ -303,6 +319,10 @@ describe('isApproveOutcome', () => {
   it('covers every proceed_* value the enum declares', () => {
     // Guards the filter: if the naming convention changes, the table below
     // would silently shrink to nothing.
+    //
+    // 日本語
+    // 抽出の条件を検証します。命名規則が変わると、
+    // 下のテーブルが気付かないうちに空になるためです。
     expect(proceedOutcomes.length).toBeGreaterThanOrEqual(7);
   });
 
@@ -323,6 +343,9 @@ describe('isApproveOutcome', () => {
   });
 
   // Restoring the previous approval mode is not an approval of this call.
+  //
+  // 日本語
+  // 承認モードを以前の状態へ戻す操作は、この呼び出しの承認ではありません。
   it('returns false for restore_previous', () => {
     expect(isApproveOutcome(ToolConfirmationOutcome.RestorePrevious)).toBe(
       false,

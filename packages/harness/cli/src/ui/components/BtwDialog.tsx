@@ -17,6 +17,11 @@
  * (wrapping back to the current answer). `x` removes exactly that captured
  * set, so an answer that lands while the panel is open is kept.
  */
+// BtwDialog は /btw の脇の質問を1件表示する。
+// 依頼は btwHistoryStore が保持するため、別の画面に置き換わっても実行は続き、実行中の依頼を取り消す操作は Esc だけ。
+// 画面を開いた時点の過去のやり取りは Shift と左右キーか角括弧キーでたどれ、両端では止まる。
+// Tab と Shift+Tab では現在の回答に循環する。
+// x が削除するのは開いた時点の履歴だけなので、表示中に届いた回答は残る。
 
 import type React from 'react';
 import {
@@ -53,12 +58,15 @@ import {
 } from '../state/btwHistoryStore.js';
 
 /** Earlier exchanges listed above the current question. */
+// 現在の質問の上に表示する、以前のやり取り。
 const HISTORY_WINDOW = 5;
 const SCROLL_STEP_ROWS = 3;
 /**
  * Rows used by everything except the answer body: dialog title and separator,
  * question line, spacing, and the hint footer. Matches the reference layout.
  */
+// タイトルと区切り、質問の行、余白、フッターのヒントが使う行数。
+// 回答本文以外の高さを基準のレイアウトに合わせる。
 const DIALOG_CHROME_ROWS = 11;
 const MIN_BODY_ROWS = 5;
 const COPY_FEEDBACK_MS = 2000;
@@ -67,9 +75,13 @@ const MIN_MARKDOWN_WIDTH = 20;
 
 interface BtwDialogProps {
   /** Request id; for an answered exchange this is also the exchange id. */
+  // 依頼の ID。
+  // 回答済みならやり取りの ID でもある。
   requestId: string;
   onClose: () => void;
   /** Injected in tests; defaults to the session store. */
+  // テスト時に差し替えられる。
+  // 既定ではセッションのストアを使う。
   store?: BtwHistoryStore;
 }
 
@@ -106,6 +118,8 @@ export const BtwDialog: React.FC<BtwDialogProps> = ({
   const [selectedIndex, setSelectedIndexState] = useState<number | null>(null);
   // Mirrors selectedIndex so keys delivered in the same tick build on each
   // other instead of all starting from the last render.
+  // selectedIndex と同じ値を保持する。
+  // 同じイベント処理の間に届いた複数のキー入力が、最後に描画した値から毎回やり直さず、直前の入力の結果を引き継げる。
   const selectedIndexRef = useRef<number | null>(null);
   const setSelectedIndex = useCallback((index: number | null) => {
     selectedIndexRef.current = index;
@@ -121,6 +135,7 @@ export const BtwDialog: React.FC<BtwDialogProps> = ({
   const [copyFeedback, setCopyFeedback] = useState<CopyFeedback>(null);
 
   // A reset (new session) removes the request; there is nothing left to show.
+  // 新しいセッションへの切り替えで依頼が消えると、表示する内容もなくなる。
   const isMissing = question === undefined;
   useEffect(() => {
     if (isMissing) onClose();
@@ -158,10 +173,13 @@ export const BtwDialog: React.FC<BtwDialogProps> = ({
   const actionHandlers = useMemo<Record<string, ActionHandler>>(
     () => ({
       // Bare ←/→ do nothing here; consume them so no other layer sees them.
+      // 修飾キーなしの左右キーはここで受け取って何もせず、他の画面に伝えない。
       'dialog:navigate:left': () => true,
       'dialog:navigate:right': () => true,
       // Consumed even without history: an unhandled Shift+Tab falls through
       // to the global permission-mode cycle behind the panel.
+      // 履歴がなくても Shift+Tab を受け取る。
+      // そのまま伝えると、パネルの背後で全体の権限モードが切り替わってしまう。
       'dialog:tab:next': () => {
         browse('older', true);
         return true;
@@ -192,6 +210,8 @@ export const BtwDialog: React.FC<BtwDialogProps> = ({
       }
       // Match the name: under the kitty protocol the sequence is the raw
       // escape, and a pasted "[" arrives named 'paste'.
+      // 入力の名前で判定する。
+      // kitty プロトコルでのシーケンスは生のエスケープ列であり、貼り付けられた「[」には paste という名前が付く。
       if (!key.shift && (key.name === '[' || key.name === ']')) {
         browse(key.name === '[' ? 'older' : 'newer');
         return true;
@@ -230,6 +250,7 @@ export const BtwDialog: React.FC<BtwDialogProps> = ({
     (window.start > 0 ? 1 : 0) +
     (window.end < history.length ? 1 : 0);
   // Short terminals give the answer body priority over the history list.
+  // 縦の短い端末では、履歴一覧より回答本文の表示領域を優先する。
   const showHistory =
     history.length > 0 &&
     rows - DIALOG_CHROME_ROWS - historyRows >= MIN_BODY_ROWS;
@@ -440,6 +461,9 @@ function retryStatusKey(status: number | null) {
  * (count - 1) and `null` is the current answer. Without `wrap` both ends are
  * sticky; with it, stepping past either end lands on the current answer.
  */
+// 1回の移動後の選択位置を求める。
+// 履歴は古い順に0から count - 1 まで、null は現在の回答を指す。
+// wrap が無効なら両端で止まり、有効なら端を越えた時点で現在の回答に移る。
 function nextHistoryIndex(
   current: number | null,
   count: number,
@@ -456,6 +480,7 @@ function nextHistoryIndex(
 }
 
 /** The slice of history rows to show; it follows the selection. */
+// 選択位置に合わせて表示する履歴行の範囲。
 function historyWindow(
   count: number,
   selectedIndex: number | null,

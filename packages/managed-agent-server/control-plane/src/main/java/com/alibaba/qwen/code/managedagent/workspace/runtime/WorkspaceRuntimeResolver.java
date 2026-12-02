@@ -46,6 +46,9 @@ public final class WorkspaceRuntimeResolver {
     // Optional: when wired, the capability hint also requires the Session's
     // recorded binding to already carry the terminal digest, so it never
     // advertises a terminal the relay's admission would refuse.
+    // この依存関係は任意である。設定されている場合は、記録済みの Session バインディングがすでに
+    // ターミナルのダイジェストを持つことも機能表示の条件に加える。中継の受け入れで拒否されるターミナル
+    // を案内しないためである。
     private volatile RuntimeBindingRepository bindingRepository;
 
     public void setBindingRepository(
@@ -193,6 +196,10 @@ public final class WorkspaceRuntimeResolver {
      * terminal digest is only ever substituted on the local-mount measured
      * path, so ssh and extension placements can never attach; the capability
      * hint must not advertise a terminal they would always refuse.
+     *
+     * この Session の配置が実際に Web ターミナルを接続できるかを判定する。ターミナルのダイジェストに
+     * 差し替えるのは計測済みのローカルマウント経路だけなので、SSH や拡張機能の配置では接続できない。
+     * 必ず拒否されるターミナルを機能表示に含めない。
      */
     public boolean terminalCapable(SessionRecord session) {
         if (!webTerminal || !measuredTools || managedExtensions.isEnabled()) {
@@ -212,11 +219,16 @@ public final class WorkspaceRuntimeResolver {
         } catch (RuntimeBrokerException error) {
             // A capability hint must never turn the session list into a 409:
             // a non-local or unreadable placement is simply not terminal-capable.
+            // 機能表示の判定で Session 一覧全体を 409 にしない。ローカルでない配置や読み取れない配置は、
+            // 単にターミナル非対応とする。
             return false;
         }
         // The relay admits only a binding already recorded at the terminal
         // digest; the hint must not be wider than that admission. Without a
         // wired repository (isolated unit contexts) the placement check stands.
+        // 中継が受け入れるのは、すでにターミナルのダイジェストで記録されたバインディングだけである。
+        // 機能表示も同じ範囲に制限する。リポジトリを組み込まない独立した単体テスト環境では、配置の検査を
+        // そのまま用いる。
         var repository = this.bindingRepository;
         if (repository == null) {
             return true;
@@ -227,6 +239,9 @@ public final class WorkspaceRuntimeResolver {
             // repository caps a page at 100 rows, so a single page would hide
             // the newest READY binding of a long-lived Session and let the
             // hint drift from admission in both directions.
+            // 中継の受け入れ処理（RuntimeBindingRegistry.findLatestBindingByHarnessSession）と同じく、
+            // 最後までページを読む。リポジトリは1ページ100行までなので、1ページだけでは長寿命の Session
+            // の最新 READY バインディングを見逃し、機能の表示と実際の受け入れがどちら向きにもずれ得る。
             RuntimeBindingRecord latest = null;
             String after = null;
             for (;;) {
@@ -263,6 +278,10 @@ public final class WorkspaceRuntimeResolver {
      * the Session's pinned tool profile. A Session pinned to files keeps the
      * files digest for its whole life even after Shell is enabled, so its
      * saved binding, handle and admission never change shape.
+     *
+     * 登録済み外部配置の機能ダイジェストは Session に固定されたツールプロファイルから選ぶ。
+     * ファイル用に固定した Session は、後に Shell を有効にしても存続中ずっとファイルのダイジェストを
+     * 維持するため、保存済みバインディング、ハンドル、受け入れ条件の形は変わらない。
      */
     private static String externalDigest(String toolProfile) {
         return com.alibaba.qwen.code.managedagent.contracts.workspace.WorkspaceToolProfiles
@@ -293,6 +312,9 @@ public final class WorkspaceRuntimeResolver {
         // Existing ordinary leases retain their attested profile across a measurement
         // rollout and across the web-terminal opt-in, which substitutes the terminal
         // digest on the same local-mount measured path.
+        // 既存の通常のリースは、計測方式の展開後も Web ターミナルを有効にした後も、検証済みの
+        // プロファイルを保持する。Web ターミナルは同じ計測済みローカルマウント経路でターミナルの
+        // ダイジェストを使う。
         var ordinary = Set.of(WorkspaceExecutionProfile.CAPABILITY_DIGEST,
                 WorkspaceExecutionProfile.MEASURED_CAPABILITY_DIGEST,
                 WorkspaceExecutionProfile.TERMINAL_CAPABILITY_DIGEST);
@@ -315,6 +337,12 @@ public final class WorkspaceRuntimeResolver {
      * Verifying the candidate instead of the current binding keeps a
      * change *away from* a destroyed directory reachable, the escape this
      * feature exists for.
+     *
+     * W2 の確定検査。cwd 変更先について、後に取得する場合と同じ条件を検証する。管理者のマウント対応
+     * と連続性、有効なら候補バインディングに対するストレージガード、読取可能性を含む acquire()
+     * のディレクトリ規則を確認する。ストレージの処理権取得やワーカーとの通信は行わず、読み取り専用で
+     * 冪等である。現在のバインディングでなく候補を検査するため、破損したディレクトリから別の場所へ
+     * 移るという本機能本来の用途を維持できる。
      */
     public void verifyInstallable(ContextBinding binding, String targetCwdRelative) {
         if (ssh != null && ssh.runtimeStorage(binding) != null) {
@@ -347,6 +375,9 @@ public final class WorkspaceRuntimeResolver {
      * The child Workspace provider's storage root (#13753 I1): the
      * administrator mount of the binding's storage, held to the same
      * continuity check as an acquisition.
+     *
+     * 子 Workspace プロバイダーのストレージルート（#13753 I1）。バインディングのストレージに対する
+     * 管理者のマウントを使い、取得時と同じ連続性を確認する。
      */
     public Path storageRoot(ContextBinding binding) {
         Mount mount = mount(binding);
@@ -361,6 +392,10 @@ public final class WorkspaceRuntimeResolver {
      * The verified-recovery check for a shared (Workspace-isolated) request:
      * the mount for the storage must still resolve to the request's root and
      * stay intact. A shared binding has no owning Session to resolve by.
+     *
+     * 共有要求（Workspace 単位で分離）の検証付き復旧。ストレージのマウントが今も要求のルートに解決さ
+     * れ、損なわれていないことを確認する。共有バインディングには解決に使用できる所有 Session
+     * がない。
      */
     public void requireMountCurrent(RuntimeScope scope, String storageId) {
         if (!local) {
@@ -406,6 +441,8 @@ public final class WorkspaceRuntimeResolver {
     // The acquire-path mount check: every I/O anomaly is the terminal
     // verdict it has always been — only the settlement probe below is
     // allowed to classify a momentary fault as retryable.
+    // 取得経路のマウント検査では、従来どおりすべての I/O 異常を終端の判定として扱う。
+    // 一時的な障害を再試行可能と分類できるのは、以下の確定検査だけである。
     private static void verifyMountIntact(Mount mount) {
         try {
             if (!mount.root().equals(mount.root().toRealPath())
@@ -427,6 +464,8 @@ public final class WorkspaceRuntimeResolver {
             }
         // The mount root itself being gone is a permanent configuration
         // fact, not a momentary blip — only a genuine I/O hiccup retries.
+        // マウントルートそのものの消失は永続的な構成状態であり、一時障害とは扱わない。一過性の I/O
+        // 障害だけを再試行する。
         } catch (NoSuchFileException error) {
             throw WorkspaceExecutionStore.unavailable();
         } catch (IOException error) {
@@ -441,6 +480,11 @@ public final class WorkspaceRuntimeResolver {
     // retry; the acquire path fails the Turn immediately with the
     // accurate code instead (an ENOTDIR-shaped cwd must not surface as
     // hosted_harness_unavailable or park the binding RECOVERY_BLOCKED).
+    // 取得経路のディレクトリ規則は従来のツール Turn の処理と同じで、拒否条件を判定し、すべての I/O
+    // 異常を終端とする。一時的な障害を再試行可能に分類し直すのは、予算内で再試行を手配できる呼び出し元
+    // を持つ確定検査だけである。取得側は正確なコードで Turn をすぐに失敗させる。ENOTDIR に該当する
+    // cwd を hosted_harness_unavailable と報告したり、バインディングを RECOVERY_BLOCKED で保留したり
+    // しない。
     public static void requireDirectory(String root, String cwdRelative) {
         try {
             Path base = Path.of(root);
@@ -454,6 +498,7 @@ public final class WorkspaceRuntimeResolver {
             }
         // The missing-directory shape (NoSuchFileException) and every
         // other I/O anomaly share the terminal verdict.
+        // ディレクトリ欠落（NoSuchFileException）を含むすべての I/O 異常を、同じ終端の判定とする。
         } catch (IOException | IllegalArgumentException
                 | SecurityException error) {
             throw WorkspaceExecutionStore.unavailable();
@@ -469,6 +514,12 @@ public final class WorkspaceRuntimeResolver {
     // instead: a regular file or a dangling/looping symlink in the chain
     // is structural, whatever is left (ESTALE/EIO, ENAMETOOLONG) is
     // momentary and retries through the budget.
+    // 確定検査側では、エラー時に false を返す述語でなく例外を送出する呼び出しを使う。
+    // 各失敗が例外処理に届き、対象の消失、アクセス拒否、構造的な ENOTDIR／ELOOP は終端、それ以外の原因
+    // を特定できない一時障害だけを再試行とする。一部の JDK は ENOTDIR／ELOOP を固有のサブクラスのない
+    // FileSystemException として返すので、最後の分岐では祖先をたどる。途中の通常ファイルや、
+    // リンク切れ・循環したシンボリックリンクは構造的な問題とし、残り（ESTALE／EIO、ENAMETOOLONG）は
+    // 一時的と扱い、予算の範囲で再試行する。
     public static void requireDirectoryForProbe(String root, String cwdRelative) {
         Path base = Path.of(root);
         Path directory = base.resolve(cwdRelative).normalize();

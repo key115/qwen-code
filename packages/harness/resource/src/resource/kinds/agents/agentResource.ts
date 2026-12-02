@@ -17,11 +17,13 @@ import type {
 export interface AgentResourceOptions {
   load: () => Promise<AgentProviderContribution>;
   /** Join an active read or enqueue a fresh read. */
+  // 進行中の読み込みに合流するか、新しい読み込みをキューに入れる。
   reloadMode: 'join' | 'queue';
   disposedError?: string;
 }
 
 /** Agent candidates and explicit refresh state for one scope. */
+// 1 つのスコープのエージェント候補と、明示的な再読み込みの状態。
 export class AgentResource implements AgentResourceView {
   private snapshot: AgentResourceSnapshot = {
     discoveredAgents: [],

@@ -72,6 +72,9 @@ describe('useFocus', () => {
     });
 
     // State should now be unfocused
+    //
+    // 日本語
+    // フォーカスのない状態に切り替わっているはずです。
     expect(result.current).toBe(false);
   });
 
@@ -79,6 +82,9 @@ describe('useFocus', () => {
     const { result } = renderHook(() => useFocus(), { wrapper });
 
     // Simulate focus-out to set initial state to false
+    //
+    // 日本語
+    // フォーカスを失うイベントで、最初の状態を false にします。
     act(() => {
       stdin.emit('data', Buffer.from('\x1b[O'));
     });
@@ -90,6 +96,9 @@ describe('useFocus', () => {
     });
 
     // State should now be focused
+    //
+    // 日本語
+    // フォーカスのある状態に切り替わっているはずです。
     expect(result.current).toBe(true);
   });
 
@@ -97,14 +106,23 @@ describe('useFocus', () => {
     const { unmount } = renderHook(() => useFocus(), { wrapper });
 
     // At this point we should have listeners from both KeypressProvider and useFocus
+    //
+    // 日本語
+    // この時点で KeypressProvider と useFocus の両方にリスナーが登録されているはずです。
     const listenerCountAfterMount = stdin.listenerCount('data');
     expect(listenerCountAfterMount).toBeGreaterThanOrEqual(1);
 
     unmount();
 
     // Assert that the cleanup function was called
+    //
+    // 日本語
+    // クリーンアップ関数が呼び出されたことを確認します。
     expect(stdout.write).toHaveBeenCalledWith('\x1b[?1004l');
     // Ensure useFocus listener was removed (but KeypressProvider listeners may remain)
+    //
+    // 日本語
+    // useFocus のリスナーが解除されたことを確認します。KeypressProvider のリスナーは残る場合があります。
     expect(stdin.listenerCount('data')).toBeLessThan(listenerCountAfterMount);
   });
 

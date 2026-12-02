@@ -65,6 +65,7 @@ describe('useEditorSettings', () => {
     mockAddItem = vi.fn();
 
     // Reset mock implementations to default
+    // モックの実装を既定の状態に戻します。
     mockHasValidEditorCommand.mockReturnValue(true);
   });
 

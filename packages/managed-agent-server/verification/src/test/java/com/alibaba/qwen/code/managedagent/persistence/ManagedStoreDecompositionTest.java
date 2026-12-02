@@ -179,6 +179,8 @@ class ManagedStoreDecompositionTest {
         // The facade may inherit an entry arm from a package-private
         // superclass; the population pin covers the whole hierarchy, so a
         // move between facade and superclass keeps the same contract.
+        // ファサードは入口となる分岐をパッケージプライベートな親クラスから継承できる。
+        // 構成の検証は階層全体を対象とするため、ファサードと親の間で移動しても契約は変わらない。
         List<String> actual = new java.util.ArrayList<>();
         for (Class<?> type = facade; type != null && type != Object.class; type = type.getSuperclass()) {
             Arrays.stream(type.getDeclaredMethods())

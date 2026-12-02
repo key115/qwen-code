@@ -88,6 +88,7 @@ final class WorkspaceLocalDirectories {
                                 directory.relativize(path).toString()));
                     } catch (ManagedAgentException unavailable) {
                         // Inaccessible and private children are not browse targets.
+                        // アクセスできない子ディレクトリや非公開の子ディレクトリは閲覧対象に含めない。
                     }
                 }
             }

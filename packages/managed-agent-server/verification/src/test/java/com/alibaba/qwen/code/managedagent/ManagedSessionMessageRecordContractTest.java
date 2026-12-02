@@ -22,6 +22,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 /**
  * Replays the language-neutral managed-session-message-record/1 fixtures
  * (H4d of #12827) that the TypeScript module replays too.
+ *
+ * TypeScript モジュールと共通の、言語に依存しない managed-session-message-record/1
+ * のフィクスチャを再生する（#12827 の H4d）。
  */
 class ManagedSessionMessageRecordContractTest {
     private static final ObjectMapper JSON = new ObjectMapper();
@@ -60,6 +63,8 @@ class ManagedSessionMessageRecordContractTest {
                         () -> body.require().accept(record), id);
                 // Every invalid case names the clause that must refuse it,
                 // so a masked guard can never slip a fixture green.
+                // 各無効ケースは拒否すべき検査項目を指定する。別の検査が先に拒否して、本来のガードの不備を
+                // 見逃すことを防ぐ。
                 assertTrue(refused.getMessage()
                         .contains(fixture.get("error").textValue()),
                         id + ": " + refused.getMessage());

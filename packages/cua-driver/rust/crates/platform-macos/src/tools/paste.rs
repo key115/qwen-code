@@ -205,6 +205,7 @@ fn pump() {
         CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.025, 0);
     }
     // An empty CFRunLoop can return immediately; do not busy-spin while waiting.
+    // 空の CFRunLoop はすぐに戻ることがあるので、待機中にビジーループしないようにする。
     if let Some(remaining) = Duration::from_millis(25).checked_sub(before.elapsed()) {
         std::thread::sleep(remaining);
     }

@@ -14,6 +14,10 @@ import { assembleMcpServers } from './mcpServers.js';
 /**
  * Precedence contract (#4615), lowest → highest:
  *   user/default settings < project `.mcp.json` < workspace/system settings < CLI
+ *
+ * 日本語
+ * 優先順位の取り決め（#4615）。低い順に、
+ * ユーザーと既定の設定 < プロジェクトの `.mcp.json` < ワークスペースとシステムの設定 < CLI。
  */
 describe('assembleMcpServers (precedence + scope tagging)', () => {
   let dir: string;
@@ -40,12 +44,18 @@ describe('assembleMcpServers (precedence + scope tagging)', () => {
 
   it('lets a `.mcp.json` server override a user-level settings server', () => {
     // user-level server has no scope tag.
+    //
+    // 日本語
+    // ユーザーレベルのサーバーには scope タグがない。
     const userServer: MCPServerConfig = { command: 'user-cmd' };
     writeMcpJson({ shared: { command: 'project-cmd' } });
 
     const result = assembleMcpServers({ shared: userServer }, dir);
 
     // project wins over user (Claude parity: project > user).
+    //
+    // 日本語
+    // プロジェクトがユーザーより優先する。Claude と同じ順序。
     expect(result['shared'].command).toBe('project-cmd');
     expect(result['shared'].scope).toBe('project');
   });

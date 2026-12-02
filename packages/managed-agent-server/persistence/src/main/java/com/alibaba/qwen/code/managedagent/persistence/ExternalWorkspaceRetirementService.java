@@ -115,6 +115,8 @@ public final class ExternalWorkspaceRetirementService {
                 // A concurrent re-provision between the pre-transaction read
                 // and the lock refuses retirement like any other missing
                 // evidence, not as an unmapped 500.
+                // トランザクション前の読み取りからロック取得までの間に再プロビジョニングがあれば、
+                // 他の証拠不足と同じく廃止を拒否する。対応付けのない 500 にはしない。
                 throw blocked();
             }
             require(current.getVersion() == request.expectedVersion());
@@ -126,6 +128,9 @@ public final class ExternalWorkspaceRetirementService {
             // The live provision/recovery lease on the binding itself is the
             // one refusal requireIdle does not cover; it must answer 409 like
             // the others, not surface as the repository's IllegalStateException.
+            // バインディング自身に残る有効なプロビジョニング・復旧リースは、requireIdle だけでは検査しない
+            // 唯一の拒否条件である。他の条件と同じく 409 を返し、リポジトリの IllegalStateException
+            // をそのまま出さない。
             require(!current.hasLiveOperationAt(databaseNow()));
             require(jdbc.update("UPDATE ma_workspace SET state = 'DRAINING' WHERE tenant_id = ? AND workspace_id = ?"
                     + " AND workspace_generation = ? AND state = 'ACTIVE'", request.tenantId(), request.workspaceId(),
@@ -168,6 +173,9 @@ public final class ExternalWorkspaceRetirementService {
             // not block resume: the original binding is pinned to the fenced
             // version above, and this decision is about the workspace state
             // only, not about which generation currently serves it.
+            // 廃止のコミットより後に受理された後継世代があっても再開を妨げない。元のバインディングはすでに
+            // フェンスで保護したバージョンに固定され、ここでは現在どの世代が担当するかでなく Workspace
+            // の状態だけを判断する。
             require(jdbc.update("UPDATE ma_workspace SET state = 'ACTIVE' WHERE tenant_id = ? AND workspace_id = ?"
                     + " AND workspace_generation = ? AND state = 'DRAINING'", request.tenantId(), request.workspaceId(),
                     request.workspaceGeneration()) == 1);
@@ -251,6 +259,10 @@ public final class ExternalWorkspaceRetirementService {
                 // ever reset to OPEN. A head naming an operation is unfinished
                 // only while that operation is nonterminal, which the
                 // operation fence below proves for the whole Session.
+                // 確定したヘッドでも排出・ライフサイクルのフェーズは維持する。閉鎖は DRAINING、
+                // ライフサイクルは LIFECYCLE_ONLY を書き、どちらも OPEN に戻らない。操作を指すヘッドは、
+                // その操作が非終端の場合だけ未完了である。後続の操作フェンスが Session 全体についてこれを
+                // 確認する。
                 require(List.of("OPEN", "DRAINING", "LIFECYCLE_ONLY").contains(head.get("phase"))
                         && (head.get("recovery_status") == null || "READY".equals(head.get("recovery_status")))
                         && (head.get("state") == null || List.of("ACTIVE", "SEALED", "DELETED").contains(head.get("state"))));
@@ -261,6 +273,8 @@ public final class ExternalWorkspaceRetirementService {
                 // An unsettled journal or an active Turn is idle evidence the
                 // documented retirement refusal must answer, not a pass-through
                 // of the journal store's own code.
+                // 未確定のジャーナルや稼働中の Turn はアイドルでない証拠である。ジャーナルストア独自のコード
+                // を流用せず、契約で定めた廃止の拒否として応答する。
                 throw blocked();
             }
             empty("SELECT turn_id FROM ma_turn WHERE tenant_id = ? AND session_id = ?"
@@ -269,6 +283,9 @@ public final class ExternalWorkspaceRetirementService {
             // names can only run behind a nonterminal Turn or operation, and
             // both fences below already refuse those. Only an undecided
             // (requested) approval is unfinished work.
+            // 判定済みの承認は決定を記録済みである。そこからの継続処理が実行可能なのは非終端の Turn
+            // または操作がある場合だけで、どちらも後続のフェンスで拒否する。未完了作業に数えるのは未判定
+            // （requested）の承認だけである。
             empty("SELECT record_id FROM ma_session_record WHERE tenant_id = ? AND session_id = ? AND record_kind = 'ACTION'"
                     + " AND (state IS NULL OR state NOT IN ('decided','expired','cancelled')) LIMIT 1 FOR UPDATE", request.tenantId(), session);
             // FAILED/CANCELLED operations deliberately retain BLOCKED delivery so
@@ -288,6 +305,16 @@ public final class ExternalWorkspaceRetirementService {
             // kinds; its live states (creating, binding, watching, delivering,
             // close_debt) keep fencing.
             // CHANNEL_INGRESS also uses its own terminal outcome, admitted.
+            // FAILED／CANCELLED の操作では、中継が再配送しないよう意図的に配送状態 BLOCKED を維持する。
+            // この印で終端の操作が未完了の副作用になるわけではない。失われたワーカーの廃止を止めるのは
+            // 非終端状態だけである。Session 単位の操作が到達できる恒久的な結果には、SUPERSEDED（名前変更が
+            // 保留中の先行操作を置換）、READY（TOOL_RESULT_PROJECTION／SESSION_WORKTREE の成功）、
+            // SUCCEEDED（CAPTURE_GC／SESSION_RESOURCE_GC）、RETURNED（OBJECT_PUT）、SUPPRESSED（Session
+            // 削除による投影の抑止）、REMOVED（worktree の後処理）がある。未知の状態は引き続き廃止を止め、
+            // 新しい非終端状態を黙って通さない。終端かどうかは操作種別で決まる。
+            // JdbcChildResultRelayStore.classify が書く小文字の done／orphaned／unknown は子の中継に属する
+            // 種別だけを対象外とし、進行中の creating／binding／watching／delivering／close_debt
+            // は引き続き廃止を止める。CHANNEL_INGRESS も独自の終端結果 admitted を使う。
             empty("SELECT operation_id FROM ma_operation WHERE tenant_id = ? AND session_id = ?"
                     + " AND state NOT IN ('COMPLETED','FAILED','CANCELLED','SUPERSEDED',"
                     + "'READY','SUCCEEDED','RETURNED','SUPPRESSED','REMOVED')"
@@ -329,6 +356,8 @@ public final class ExternalWorkspaceRetirementService {
     }
     // The full JDBC row mapping is unnecessary here; the operation columns are
     // exactly what the fenced binding row carries.
+    // JDBC の行全体をマッピングする必要はない。操作の列は、フェンスで保護されたバインディング行に含ま
+    // れるものと同じである。
     private Instant databaseNow() {
         return jdbc.queryForObject(
                 "SELECT UNIX_TIMESTAMP(), EXTRACT(MICROSECOND FROM CURRENT_TIMESTAMP(6))",

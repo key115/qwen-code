@@ -43,12 +43,14 @@ import {
 import { StyledLine } from './styled-line.js';
 
 // ── Inline isFullwidthCodePoint (avoids dep on is-fullwidth-code-point pkg) ──
+// is-fullwidth-code-point パッケージに依存しないよう、isFullwidthCodePoint をここで定義する。
 function isFullwidthCodePoint(codePoint: number): boolean {
   if (!Number.isInteger(codePoint)) return false;
   return eastAsianWidth(codePoint) === 2;
 }
 
 // ── Token types ───────────────────────────────────────────────────────────────
+// トークンの型。
 
 interface AnsiToken {
   type: 'ansi';
@@ -70,6 +72,7 @@ interface CharToken {
 type Token = AnsiToken | ControlToken | CharToken;
 
 // ── OSC / SGR parsers ────────────────────────────────────────────────────────
+// OSC と SGR の解析。
 
 function findOSCTerminatorIndex(string: string, startIndex: number): number {
   for (let i = startIndex; i < string.length; i++) {
@@ -147,11 +150,15 @@ function splitCompoundSGRSequences(code: string): string[] {
 }
 
 // ── Public tokenizer ──────────────────────────────────────────────────────────
+// 公開するトークン化処理。
 
 /**
  * Convert a styled string into a flat array of tokens (ANSI codes + chars).
  * `endChar` limits tokenisation to the first N visible columns (default: ∞).
  */
+// 書式付き文字列を ANSI コードと文字の 1 次元トークン配列に変換する。
+// endChar を指定すると先頭から指定列数までを対象にする。
+// 既定は制限なし。
 export function tokenize(
   str: string,
   endChar = Number.POSITIVE_INFINITY,
@@ -196,8 +203,10 @@ export function tokenize(
     }
 
     // Variation Selector 16 forces emoji presentation (2 cols wide)
+    // 異体字セレクター 16 は、幅 2 列の絵文字表示を指定する。
     const isVariationSelector = charStr.includes('\uFE0F');
     // Regional indicator pairs form flag emoji (2 cols wide)
+    // 地域指示記号の対は幅 2 列の国旗の絵文字を表す。
     const isRegionalIndicator =
       codePoint >= 0x1_f1_e6 && codePoint <= 0x1_f1_ff;
     const fullWidth =
@@ -215,11 +224,14 @@ export function tokenize(
 }
 
 // ── StyledLine builder ────────────────────────────────────────────────────────
+// StyledLine の組み立て。
 
 /**
  * Reconstruct a StyledLine from the token stream produced by `tokenize()`.
  * Tracks open SGR codes and accumulates them as span metadata.
  */
+// tokenize() が生成したトークン列から StyledLine を復元する。
+// 適用中の SGR コードを追跡し、書式区間のメタデータとして蓄積する。
 export function styledLineFromTokens(tokens: Token[]): StyledLine {
   const line = new StyledLine();
   let formatFlags = 0;
@@ -267,6 +279,7 @@ export function styledLineFromTokens(tokens: Token[]): StyledLine {
           break;
         }
         // bold.close and dim.close share \e[22m — clear both
+        // bold.close と dim.close は同じ終了シーケンスを使うため、両方を解除する。
         case SGR.bold.close: {
           formatFlags &= ~BOLD_MASK;
           formatFlags &= ~DIM_MASK;
@@ -331,11 +344,14 @@ export function styledLineFromTokens(tokens: Token[]): StyledLine {
 }
 
 // ── styledLineToString ────────────────────────────────────────────────────────
+// スタイル付きの行を文字列に戻す。
 
 /**
  * Serialise a StyledLine back to an ANSI-escaped string, emitting only the
  * minimal set of open/close codes needed to represent each span transition.
  */
+// StyledLine を ANSI エスケープ付きの文字列に戻す。
+// 書式区間の変わり目ごとに必要最小限の開始・終了コードだけを出力する。
 export function styledLineToString(line: StyledLine): string {
   let ret = '';
   let prevFormatFlags = 0;
@@ -356,6 +372,8 @@ export function styledLineToString(line: StyledLine): string {
 
     // Bold/dim share the same close code (\e[22m).  If either was on and is
     // now off, emit the close, then re-open any that should remain on.
+    // 太字と淡色は終了コードを共用する。
+    // どちらかを解除するときはいったん両方を終了し、引き続き必要な方の開始コードを再出力する。
     let needResetBoldDim = false;
     if (
       (prevFormatFlags & BOLD_MASK && !(formatFlags & BOLD_MASK)) ||
@@ -419,6 +437,7 @@ export function styledLineToString(line: StyledLine): string {
   }
 
   // Reset any styles still active at end of string
+  // 文字列の末尾で、まだ適用中の書式をすべてリセットする。
   if (prevFgColor !== undefined) ret += SGR.colorClose;
   if (prevBgColor !== undefined) ret += SGR.bgColorClose;
   if (prevFormatFlags & (BOLD_MASK | DIM_MASK)) ret += SGR.bold.close;

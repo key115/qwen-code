@@ -61,6 +61,25 @@
 //     the same drive against two trees and diff the request sequences. That
 //     only works if the format is the same on both sides, so it is JSONL here
 //     and not "whatever this session's mock happened to print".
+// qwen review mock-provider は実際の製品を接続して検証できる互換エンドポイントを用意し、受けた全リクエストを JSONL に記録する。
+// このリポジトリの検証セッションで手書きされたモックサーバー94個は、繰り返し作り直された成果物で最も多く、各サイズの中央値は3.3 KB。
+// 共通したのはプロトコルで、SSE が93%、[DONE] 終端が92%、OpenAI の補完経路が73%、使用量が69%、ディスク上のリクエストログが62%だった。
+// 43%がツール呼び出しを返し、41個すべてがチャンクの index を含んだが、ツール名は13種類に分かれ、4つは1回限り。
+// 最多の run_shell_command でも29%。
+// リクエスト分類は20%、シナリオ切り替えは14%だった。
+// 共通の通信形式をフィクスチャにし、どんな応答にするかの判断は呼び出し元に任せる。
+// 応答モジュールがテキストまたはツール名と引数を返せば、data: の枠、チャンク番号、finish_reason、終端はこのコマンドが扱う。
+// 1つの応答関数で /v1/chat/completions の OpenAI 形式と /v1/messages の Anthropic 形式に対応し、製品が接続した方を使う。
+// 調査例では OpenAI が73%、Anthropic は1個だけだったが、製品の anthropicContentGenerator/ は11,618行あり、過去3か月に #8163、#8166 を含む3つの PR で変更された。
+// ある検証は2つのブランチの実際のバイトを実サービスに送り、400と200の差で判定した。
+// 需要がないのではなく、実サービスを使うよりモックを作る方が難しかった。
+// そこで Anthropic の形式は記憶に頼らず、製品が読む6つの SSE イベント、text_delta・input_json_delta・thinking_delta・signature_delta の4種類の差分、キャッシュのカウンターを含む4つの使用量フィールド、3種類の内容ブロックに合わせる。
+// 対象はこの2つのプロトコル。
+// 調査例の23%が起動したプロジェクト自身の HTTP サービスや、少数の MCP/JSON-RPC・OAuth を扱う場合は、任意のプロセスの準備・完了・後始末を管理する drive を使う。
+// 手作業だったポートとログの扱いも揃える。
+// 94個中67個が環境変数で空いていそうな番号を指定し、OS に選ばせたのは2個だけ。
+// ここでは0番で待ち受けて割り当て先を報告し、同居するレビューの衝突を避ける。
+// A/B の証拠は同じ手順で2つのツリーが送ったリクエスト列の差なので、両側を共通の JSONL で記録する。
 
 import type { CommandModule } from 'yargs';
 import {
@@ -74,29 +93,39 @@ import { pathToFileURL } from 'node:url';
 import { writeStdoutLine, writeStderrLine } from '../../utils/stdioHelpers.js';
 
 /** What a responder may ask this command to send back. */
+// 応答関数がこのコマンドに返送を依頼できる値。
 export type MockReply =
   | { text: string }
   | { tool: string; args?: unknown }
   | { status: number; body?: unknown };
 
 /** Which wire the product dialled. The responder may branch on it; most won't. */
+// 製品が使った通信プロトコル。
+// 応答関数は必要に応じてこれで分岐できるが、多くの場合は不要。
 export type MockWire = 'openai' | 'anthropic';
 
 /** One request, as the responder sees it and as the log records it. */
+// 応答関数が受け取り、ログに記録する1件のリクエスト。
 export interface MockRequest {
   /**
    * `openai` for `/v1/chat/completions`, `anthropic` for `/v1/messages`.
    * Recorded as well as passed: an A/B whose two sides dialled different wires
    * is not comparing the same thing, and the log is where that shows.
    */
+  // /v1/chat/completions は openai、/v1/messages は anthropic。
+  // A/B の両側で違うプロトコルを使えば条件が揃わないため、応答関数に渡すとともに記録にも残す。
   wire: MockWire;
   method: string;
   path: string;
   /** Parsed JSON body when there was one, else null. */
+  // JSON 本文があればその解析結果。
+  // なければ null。
   body: Record<string, unknown> | null;
   /** `messages` flattened to text, in order — what a responder branches on. */
+  // 応答関数が内容に応じて分岐できるよう、messages を順番のとおりテキストにまとめたもの。
   text: string;
   /** True when the caller asked for a stream; false for a side query. */
+  // 呼び出し元がストリームを要求したときは true、補助クエリのときは false。
   stream: boolean;
   /**
    * 1-based count of the requests the RESPONDER was asked about — a responder
@@ -110,6 +139,10 @@ export interface MockRequest {
    * keyed on its Nth call reads a sequence like that and fires on the wrong
    * request.
    */
+  // 応答関数が実際に受けたリクエストだけに付ける1始まりの番号。
+  // 何回目かで動作を変える応答関数にとって、自身が受けた順序と一致する必要がある。
+  // それ以外はログで null。
+  // 以前はモデル一覧も数えて2回の呼び出しが1番・3番になり、それを修正した後も、混在時に一覧が直前の番号を再利用し、拒否した要求が番号を進めたため、応答が誤ったリクエストで発動していた。
   n: number | null;
 }
 
@@ -118,6 +151,8 @@ export interface MockRequest {
  * ever called for a request that spent one, which is the invariant the type
  * states rather than leaves to a comment.
  */
+// 応答関数に渡す値。
+// 実際に番号を使ったリクエストだけに応答関数を呼ぶので、ここで n が null にならないことを型で表す。
 export type RespondedRequest = MockRequest & { n: number };
 
 export type Responder = (
@@ -126,6 +161,7 @@ export type Responder = (
 
 export interface MockProviderReport {
   /** The port the OS gave us — never one this command or its caller chose. */
+  // コマンドや呼び出し元で決めず、OS が割り当てたポート。
   port: number;
   baseUrl: string;
   logPath: string;
@@ -133,6 +169,7 @@ export interface MockProviderReport {
 }
 
 /** Flatten `messages[].content` the way every hand-written mock had to. */
+// 手書きの各モックで必要だった変換に従い、messages の各 content をテキストにまとめる。
 export function messagesText(body: Record<string, unknown> | null): string {
   const msgs = Array.isArray(body?.['messages']) ? body['messages'] : [];
   const one = (m: unknown): string => {
@@ -166,6 +203,8 @@ const enc = (o: unknown) => `data: ${JSON.stringify(o)}\n\n`;
  */
 const BODY_MAX_BYTES = 4 * 1024 * 1024;
 /** How much of a request's text the record keeps. The evidence is the SHAPE. */
+// 1件のリクエストのテキストを記録にどこまで残すか。
+// 比較に必要なのはリクエストの形。
 const RECORD_TEXT_MAX = 8 * 1024;
 
 /**
@@ -182,6 +221,10 @@ const RECORD_TEXT_MAX = 8 * 1024;
  * An empty `{}` was worse in its own way — a 200 with an empty completion,
  * indistinguishable from a model that legitimately said nothing.
  */
+// 呼び出し元の応答モジュールが返してよい値かを確認する。
+// 通らなかった分岐から undefined が返ることなどがある。
+// 以前は undefined、null、文字列、数値でない status、循環参照のある args で何も応答せず、待機した製品を drive がタイムアウトと報告して、検証コード側の不具合が差分の挙動に見えてしまった。
+// 空のオブジェクトだと空の200応答になり、モデルが正当に何も返さなかった場合と区別できなかった。
 export function replyProblem(r: unknown): string | null {
   if (r === null || typeof r !== 'object')
     return `responder returned ${r === undefined ? 'undefined' : JSON.stringify(r)}; it must return {text} | {tool, args?} | {status, body?}`;
@@ -204,6 +247,9 @@ export function replyProblem(r: unknown): string | null {
     // hung and the drive around it timed out. One-directional reasoning:
     // whether a reply can be serialised is a property of the reply, not of the
     // branch it arrived on.
+    // ツール用分岐にだけあった直列化の検査を、同じ理由でここにも適用する。
+    // 以前はステータス応答の循環参照のある本文が通り、記録時の JSON.stringify が未処理の拒否になって要求も drive も待ち続けた。
+    // 直列化できるかは応答自体の性質で、どの分岐を通ったかによらない。
     try {
       JSON.stringify(o['body'] ?? {});
     } catch {
@@ -229,6 +275,7 @@ export function replyProblem(r: unknown): string | null {
 }
 
 /** Trim a recorded field, saying so, so a diff of two logs stays honest. */
+// 2つのログを正しく比較できるよう、記録するフィールドを切り詰める際にその事実を示す。
 function forRecord(v: string): string {
   return v.length <= RECORD_TEXT_MAX
     ? v
@@ -244,6 +291,9 @@ function forRecord(v: string): string {
  * wire, which n, streaming or not, and enough text to tell two runs apart — so
  * the parsed body is summarised by its keys rather than copied.
  */
+// ログ向けのリクエスト表現。
+// text だけを切り詰めると、同じ内容の body が残り、200 KB のシステムプロンプトで text が8 KB でもログが205 KB になった。
+// A/B で必要なのはプロトコル、順番、ストリームの有無、2つの実行を区別できるテキストなので、解析済み本文はコピーせずキーで要約する。
 function forRecordReq(r: MockRequest): Record<string, unknown> {
   return {
     method: r.method,
@@ -262,6 +312,8 @@ function forRecordReq(r: MockRequest): Record<string, unknown> {
  * `index` is unanimous across every hand-written mock that emitted a tool call
  * (41 of 41) — which is what makes this a fixture rather than a choice.
  */
+// プロトコルが要求する形式の SSE チャンク1つ。
+// ツール呼び出しを返す手書きモック41個すべてが index を持つので、共通フィクスチャの仕様とする。
 export function chunk(
   delta: Record<string, unknown>,
   finish: string | null = null,
@@ -276,6 +328,8 @@ export function chunk(
 }
 
 /** The chunk sequence for a reply — the half the caller should never write. */
+// 1つの応答を送るチャンクの並び。
+// 呼び出し元が書く必要のない部分。
 export function chunksFor(reply: MockReply): Array<Record<string, unknown>> {
   const out: Array<Record<string, unknown>> = [
     chunk({ role: 'assistant', content: '' }),
@@ -308,6 +362,7 @@ export function chunksFor(reply: MockReply): Array<Record<string, unknown>> {
 }
 
 /** A non-streaming answer, for the side queries 20% of the corpus classified. */
+// 調査対象の20%が区別していた補助クエリに対する、ストリームなしの応答。
 export function completionFor(reply: MockReply): Record<string, unknown> {
   const message =
     'tool' in reply
@@ -342,11 +397,15 @@ export function completionFor(reply: MockReply): Record<string, unknown> {
     // 69% of the corpus carried one, and a client that reads token counts
     // behaves differently without it — an absent usage block is a behaviour
     // difference the mock introduced, not one the diff did.
+    // 調査対象の69%に使用量のブロックがあり、トークン数を読むクライアントではこれがないと挙動が変わる。
+    // 省略すると差分ではなくモック自身が違いを作ってしまう。
     usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
   };
 }
 
 /** One `event:`/`data:` pair. Anthropic names its events; OpenAI does not. */
+// event: と data: の組を1つ出す。
+// Anthropic はイベント名を付け、OpenAI は付けない。
 function sseEvent(type: string, data: Record<string, unknown>): string {
   return `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;
 }
@@ -360,6 +419,11 @@ function sseEvent(type: string, data: Record<string, unknown>): string {
  * `message_stop` would hang on it. The two wires end differently and this is
  * the difference most easily got wrong from memory.
  */
+// このリポジトリの生成器が読む順番で、Anthropic の6イベントを送る。
+// メッセージ開始、内容ブロックの開始・差分・終了、メッセージの差分・終了の順。
+// OpenAI の終端 [DONE] は付けない。
+// Anthropic クライアントは message_stop を待つので、終端を取り違えると停止しない。
+// 記憶に頼ると特に誤りやすい違い。
 export function anthropicStream(reply: MockReply): string {
   const usage = {
     input_tokens: 0,
@@ -391,6 +455,8 @@ export function anthropicStream(reply: MockReply): string {
     // Streamed as `input_json_delta`, not as a finished object: a client that
     // accumulates partial JSON and one that expects it whole behave
     // differently, and the real API streams it.
+    // 完成したオブジェクトではなく input_json_delta として順次送る。
+    // 部分 JSON を蓄積するクライアントと完成形を待つクライアントは異なる動作をし、実際の API は逐次送信する。
     out += sseEvent('content_block_delta', {
       index: 0,
       delta: {
@@ -424,6 +490,8 @@ export function anthropicStream(reply: MockReply): string {
 }
 
 /** The non-streaming Anthropic body — content is a BLOCK ARRAY, not a string. */
+// ストリームなしの Anthropic 応答。
+// content は文字列でなくブロックの配列。
 export function anthropicMessage(reply: MockReply): Record<string, unknown> {
   const content =
     'tool' in reply
@@ -459,6 +527,9 @@ export function anthropicMessage(reply: MockReply): Record<string, unknown> {
  * and "the system prompt says verifier" is how 20% of the corpus classified
  * its requests.
  */
+// Anthropic はシステムプロンプトを messages の外の最上位 system に置く。
+// それも取り出さなければ、プロンプトで分岐する応答関数が内容を認識できない。
+// 調査したモックの20%は、システムプロンプトが検証者を示すかで分類していた。
 export function anthropicText(body: Record<string, unknown> | null): string {
   const sys = body?.['system'];
   const sysText =
@@ -473,11 +544,15 @@ export function anthropicText(body: Record<string, unknown> | null): string {
 
 export interface MockProviderArgs {
   /** Module exporting `respond(req): MockReply`. Absent → a fixed greeting. */
+  // respond(req) から MockReply を返す関数をエクスポートするモジュール。
+  // 省略時は固定のあいさつを返す。
   responder?: string;
   /** Where the JSONL request record goes. */
+  // リクエストを記録する JSONL の出力先。
   log: string;
   out?: string;
   /** Seconds to serve before shutting down on its own. */
+  // 自動で停止するまで待ち受ける秒数。
   ttl: number;
 }
 
@@ -552,6 +627,9 @@ export async function startMockProvider(
         // 5]` — the models call REUSED the previous request's number (it has
         // none of its own), and a refused `/v1/embeddings` incremented to 5. A
         // responder keyed on its Nth call reads that sequence and fires late.
+        // 応答関数を呼んだときだけ番号を消費する。
+        // 第1ラウンドで /v1/models への採番をやめたが、第5ラウンドの混在実行では 1, 2, 2, 3, 4, 5 となった。
+        // 独自の番号を持たないモデル一覧が直前の番号を使い、拒否した embeddings の要求で5まで進んだため、指定回数で分岐する応答が遅くなっていた。
         const chat =
           path.includes('/chat/completions') || path.includes('/v1/messages');
         const willAsk =
@@ -561,6 +639,8 @@ export async function startMockProvider(
           body !== null;
         // The wire is decided by the path the product dialled, not by a flag:
         // whichever endpoint it chose is the one it can parse back.
+        // 通信プロトコルはフラグで指定せず、製品が接続したパスで決める。
+        // 製品が選んだのが、応答を解釈できるプロトコルだから。
         const wire: MockWire = path.includes('/v1/messages')
           ? 'anthropic'
           : 'openai';
@@ -574,6 +654,7 @@ export async function startMockProvider(
           stream: body?.['stream'] === true,
           // Null for anything the responder was never asked about, so the
           // record cannot be read as "the responder saw this".
+          // 応答関数を呼んでいないリクエストには null を記録し、応答関数が受け取ったように見えないようにする。
           n: willAsk ? n : null,
         };
 
@@ -584,6 +665,9 @@ export async function startMockProvider(
         // broken payload looked like it was working. That is the mock hiding
         // the very defect the review is looking for, which is worse than any
         // answer it could give.
+        // 対象は2つのチャット用エンドポイントへの、JSON 本文を持つ POST のみ。
+        // 以前は embeddings への要求、GET、非 JSON や空の本文にも成功したような200の補完結果が返り、接続先・メソッド・ペイロードを誤った製品が正常に見えた。
+        // モックがレビュー対象の欠陥を隠さないようにする。
         if (!isModels) {
           const why = !chat
             ? `this mock serves /v1/chat/completions and /v1/messages only; ${path} is not one of them`
@@ -620,6 +704,8 @@ export async function startMockProvider(
         } catch (err) {
           // A responder that throws is the caller's bug, and hiding it behind a
           // 200 would make the drive look like a product failure.
+          // 応答関数の例外は呼び出し元の不具合。
+          // 200で隠すと drive の結果が製品の失敗に見えてしまう。
           reply = {
             status: 500,
             body: { error: String((err as Error).message) },
@@ -651,6 +737,8 @@ export async function startMockProvider(
         if (wire === 'anthropic') {
           // Ends on `message_stop`. No `[DONE]` — that is OpenAI's terminator,
           // and a client waiting for one would hang on this stream.
+          // message_stop で終了する。
+          // OpenAI の終端 [DONE] は付けず、そちらを待つクライアントはこのストリームでは終了できない。
           res.write(anthropicStream(reply));
         } else {
           for (const c of chunksFor(reply)) res.write(enc(c));
@@ -664,6 +752,8 @@ export async function startMockProvider(
   // Port 0: the OS picks, and this reports what it picked. 67 of 94 mocks read
   // a port from an env var instead — a number the caller chose and hoped was
   // free, which is a collision waiting for the second review on the machine.
+  // ポート0で OS に空きポートを選ばせ、割り当てを報告する。
+  // 以前のモック94個中67個は呼び出し元が環境変数で選んだ番号に頼ったため、同一マシンの2つ目のレビューと衝突する可能性があった。
   await new Promise<void>((ok) => server.listen(0, '127.0.0.1', ok));
   const addr = server.address();
   const port = typeof addr === 'object' && addr ? addr.port : 0;
@@ -712,6 +802,9 @@ export const mockProviderCommand: CommandModule = {
   // printed nothing at all and exited: yargs returned, node found no pending
   // work it could see, and the server it had just bound went with it. Measured
   // — both streams empty, exit 0, a mock that was never reachable.
+  // async 関数が返す Promise によりプロセスが動き続ける。
+  // 以前は非同期処理の完了を待たずに返したため、yargs が終わると Node が保留処理なしとみなし、待ち受けを始めたサーバーごと終了した。
+  // 実測で標準出力・標準エラーは空、終了コード0でモックに一度も接続できなかった。
   handler: async (argv) => {
     try {
       const args = argv as unknown as MockProviderArgs;
@@ -725,6 +818,8 @@ export const mockProviderCommand: CommandModule = {
       // A serving process needs an end, or a review that forgets to kill it
       // leaves it holding a port until the machine reboots. This await is also
       // what holds the process open while it serves.
+      // 待ち受けるプロセスに終了条件を設け、レビュー側が終了処理を忘れても再起動までポートを占有し続けないようにする。
+      // この await は待ち受け中のプロセスを維持する役割も持つ。
       await new Promise<void>((done) => {
         setTimeout(done, Math.max(1, args.ttl) * 1000);
       });

@@ -20,17 +20,17 @@ export interface DescriptiveRadioButtonSelectProps<T> {
   items: Array<DescriptiveRadioSelectItem<T>>;
   /** The initial index selected */
   initialIndex?: number;
-  /** Function called when an item is selected. Receives the `value` of the selected item. */
+  /** Function called when an item is selected. Receives the `value` of the selected item. （項目を選択したときに呼び、その項目の value を渡す関数。） */
   onSelect: (value: T) => void;
-  /** Function called when an item is highlighted. Receives the `value` of the selected item. */
+  /** Function called when an item is highlighted. Receives the `value` of the selected item. （項目が強調表示されたときに呼ぶ関数です。選択した項目の value を渡します。） */
   onHighlight?: (value: T) => void;
-  /** Whether this select input is currently focused and should respond to input. */
+  /** Whether this select input is currently focused and should respond to input. （この選択欄が現在フォーカスを持ち、入力に応じるべきか。） */
   isFocused?: boolean;
-  /** Whether to show numbers next to items. */
+  /** Whether to show numbers next to items. （項目の横に番号を表示するか。） */
   showNumbers?: boolean;
-  /** Whether to show the scroll arrows. */
+  /** Whether to show the scroll arrows. （スクロール矢印を表示するか。） */
   showScrollArrows?: boolean;
-  /** The maximum number of items to show at once. */
+  /** The maximum number of items to show at once. （一度に表示する項目数の上限。） */
   maxItemsToShow?: number;
   /** Gap (in rows) between each item. */
   itemGap?: number;

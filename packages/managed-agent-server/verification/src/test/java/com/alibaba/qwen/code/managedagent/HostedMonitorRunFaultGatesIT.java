@@ -48,6 +48,12 @@ import static org.assertj.core.api.Assertions.assertThat;
 // gates process crashes — the Harness, the managed worker, or the
 // background process killed (or stopped) for real under a live run. Real
 // packaged Harness, real MySQL, JDBC ground truth.
+// FG8（#14054、#14163）。#13889 で有効になり、まだ障害検査を受けていなかった monitor_run と
+// child_run の shell 種別を、複数プロセスで検証する。FG8a は応答消失後に元の識別情報で解決する再
+// 試行、FG8b は実トランザクションでのコミット拒否後に OS 上の副作用が残らないことを確認する。FG8d
+// はキャンセルと通常・ドレイン時の解放の区別、FG8e は SSE の切断・再開時の連続性、FG8f は公開側を失
+// ったときの出力配送を扱う。FG8c は実行中に Harness、管理対象ワーカー、バックグラウンドプロセスを
+// 実際に強制終了または一時停止する。同梱 Harness と実際の MySQL を使い、JDBC で確定状態を確認する。
 class HostedMonitorRunFaultGatesIT {
     private final ObjectMapper json = new ObjectMapper();
 
@@ -69,6 +75,9 @@ class HostedMonitorRunFaultGatesIT {
             // not survive a Spring close that throws — a kill case leaves
             // broker-supervised children alive, so a throwing close is not
             // exotic here.
+            // Spring の終了で例外が出ても、検査サーバーのディスパッチ用スレッドとループバックソケットを残
+            // してはいけない。強制終了のケースでは Broker 管理下の子プロセスが存続するため、終了時の例外も
+            // 想定内である。
             if (gateServer != null) {
                 gateServer.stop(0);
                 gateServer = null;
@@ -125,12 +134,14 @@ class HostedMonitorRunFaultGatesIT {
                 "process-kill", "generation-remint", "monitor-worker-kill"));
     }
 
-    /** Trigger rows this letter installed for FG8b (dropped after it). */
+    /** Trigger rows this letter installed for FG8b (dropped after it). （FG8b のためにこのケースが作成したトリガーの行。終了後に削除する。） */
     private List<String> fg8bTriggers;
 
     // FG8g (H4f-c): the public task cancel of a live background Shell and
     // of a live Monitor watch — the Stage F cancellation gate the H3 kinds
     // owe now that they advertise cancel.
+    // FG8g（H4f-c）。稼働中のバックグラウンド Shell と Monitor の監視を公開タスクとしてキャンセル
+    // する。これら H3 の種別がキャンセル対応を告知するのに伴い、Stage F のキャンセル検査を行う。
     @Test
     @Timeout(600)
     void fg8gPublicTaskCancelStopsTheLiveProcessOnMySql() throws Exception {
@@ -162,6 +173,7 @@ class HostedMonitorRunFaultGatesIT {
         Files.createDirectory(temporary.resolve("runtime"));
         // The publication service base-url must name the public connector
         // before boot, so the port is pinned rather than ephemeral.
+        // 起動前に公開サービスの base-url が公開コネクターを指す必要があるため、固定ポートを使う。
         int port = reservePort();
 
         var arguments = new ArrayList<>(List.of("--server.address=127.0.0.1",
@@ -195,6 +207,8 @@ class HostedMonitorRunFaultGatesIT {
                 "--qwen.managed-agent.runtime-broker.worker-entry=" + cli,
                 // SQL polling outside the receive window forces the live hub
                 // to carry delivery, like FG6e.
+                // 受信の観測区間外に SQL ポーリングが来るようにし、FG6e と同様に稼働中のハブ自身による配送を
+                // 確認する。
                 "--qwen.managed-agent.events.poll-interval=60s",
                 "--qwen.managed-agent.events.heartbeat-interval=60s"));
         List<Path> workspaces = new ArrayList<>();
@@ -202,6 +216,8 @@ class HostedMonitorRunFaultGatesIT {
             // Per-case evidence lives under target/fg8-cases/ — the CI
             // artifact carries it (the FG7 lesson: evidence in @TempDir
             // evaporates before anyone can diagnose a lane failure).
+            // ケースごとの証跡は target/fg8-cases/ に保存し、CI の成果物に含める。FG7 では @TempDir
+            // の証跡が失敗原因を調べられる前に消えてしまったためである。
             Path workspace = Files.createDirectory(
                     casesRoot.resolve(cases.get(index)));
             workspaces.add(workspace);
@@ -213,6 +229,8 @@ class HostedMonitorRunFaultGatesIT {
             Files.createDirectory(workspace.resolve("child"));
             // The storage guard's fail-closed identity check refuses a
             // mount root whose mtime still equals its birth time.
+            // ストレージガードの識別情報の検査は、更新時刻と作成時刻がまだ一致しているマウントルートを、
+            // 安全を確認できないものとして拒否する。
             Files.setLastModifiedTime(workspace, FileTime.fromMillis(1));
         }
         var application = new SpringApplicationBuilder(
@@ -224,6 +242,9 @@ class HostedMonitorRunFaultGatesIT {
             // The publication object store is gated on a real OSS client;
             // the inline-capture fixture proves access control and never
             // touches the network (the HostedPublicWorkspaceIT pattern).
+            // 公開用オブジェクトストアの有効化には実際の OSS クライアントが必要である。
+            // インラインキャプチャーのフィクスチャーは HostedPublicWorkspaceIT と同じくネットワークを使わ
+            // ず、アクセス制御を検証する。
             HostedGateTestSupport.stubPublicationOss(context,
                     new java.util.concurrent.ConcurrentHashMap<>(),
                     "fg8-oss-fixture");
@@ -246,6 +267,9 @@ class HostedMonitorRunFaultGatesIT {
             // else the fixture owes the broker the storage ledger rows a
             // finished registration leaves behind, or claim() refuses every
             // acquire as workspace_unavailable.
+            // register() は Linux 上の識別確認を条件としている。他の環境では、登録完了時に残るストレージ
+            // 台帳行をフィクスチャーが Broker に用意する。これらがないと claim() はすべての取得を
+            // workspace_unavailable で拒否する。
             for (int index = 0; index < cases.size(); index++) {
                 WorkspaceTestStorage.register(jdbc, tenant, "storage-" + index);
             }
@@ -338,6 +362,8 @@ class HostedMonitorRunFaultGatesIT {
             } finally {
                 // The triggers must go down on the failure path too: an
                 // armed BEFORE INSERT survives for the rest of the fork.
+                // 失敗経路でもトリガーを解除する。設定済みの BEFORE INSERT は、放置すると同じフォークの残り
+                // のテストにも効き続ける。
                 if (letter.equals("fg8b")) {
                     dropFg8bTriggers(jdbc);
                 }
@@ -358,6 +384,12 @@ class HostedMonitorRunFaultGatesIT {
     // signalled rollback): the broker flattens this SQLException into
     // runtime_broker_internal_error, so unlike FG7B the marker text never
     // reaches captured output and the fire count is the attribution.
+    // FG8b での障害の発生元。ケースごとにテスト専用のトリガーを用意し、その Session の行に限定して指定
+    // 種別のコミットを実際のトランザクション内で継続して拒否する。一度だけ拒否して解除すると、
+    // 検証対象のブロック状態が次のコミットで解消されてしまう。発生するたびに MyISAM の fg8b_fire
+    // 行も書き、エラーによるロールバックの後にも記録を残す。Broker はこの SQLException を一律
+    // runtime_broker_internal_error にするため、FG7B と異なり目印のテキストは出力に残らない。
+    // 発生回数で拒否の由来を確かめる。
     private void installFg8bTriggers(JdbcTemplate jdbc, String tenant,
             List<Map<String, Object>> sessions) {
         fg8bTriggers = new ArrayList<>();
@@ -390,6 +422,9 @@ class HostedMonitorRunFaultGatesIT {
                     // manifest (executionStatus 'unknown'); it must land,
                     // or the worker never starts. The arm targets the
                     // manifest that closes the run: a settled execution.
+                    // キャプチャーの準備時に executionStatus が unknown の空の初期マニフェストを公開する。
+                    // これが届かないとワーカーは起動しない。本ケースが対象にするのは、実行の確定とともに閉じる
+                    // 最後のマニフェストである。
                     condition = "NEW.session_id = '" + sessionId
                             + "' AND NEW.kind"
                             + " = 'managed-tool-result-manifest'"
@@ -411,6 +446,7 @@ class HostedMonitorRunFaultGatesIT {
             fg8bTriggers.add(trigger);
             // ma_tool_execution has no tenant column: the session scope
             // inside each condition is the fence.
+            // ma_tool_execution にはテナント列がないため、各条件の中で Session のスコープに限定する。
             jdbc.execute("CREATE TRIGGER " + trigger + " BEFORE INSERT ON "
                     + table + " FOR EACH ROW BEGIN IF " + condition
                     + " THEN INSERT INTO fg8b_fire (case_name) VALUES ('"
@@ -434,6 +470,9 @@ class HostedMonitorRunFaultGatesIT {
     // Runtime binding and slot (one generation, never re-minted), and the
     // capability record — which may stay open, but never settles on
     // evidence nobody produced.
+    // FG8c のケースごとの確認事項。ドライバーがシグナルを配送した証拠、実行台帳に一つだけある
+    // :process 行、Session の Runtime バインディングとスロット（世代は一つで再発行なし）、機能レコード
+    // を確認する。レコードは未完了でもよいが、誰も得ていない証跡に基づいて確定してはいけない。
     private void assertCrashCase(JdbcTemplate jdbc, String tenant,
             Map<String, Object> session, JsonNode report) throws Exception {
         String sessionId = session.get("sessionId").toString();
@@ -452,6 +491,7 @@ class HostedMonitorRunFaultGatesIT {
                 + signal.path("signal").asText()).as(name + " fault fired")
                 .isEqualTo(fault);
         // No duplicate dispatch across every boot, reload and later prompt.
+        // どの起動・再ロード・後続プロンプトをまたいでも、ディスパッチは重複しない。
         assertThat(report.path("starts").asInt()).as(name + " one :start")
                 .isEqualTo(1);
         assertProcessRows(jdbc, sessionId, name, 1);
@@ -475,6 +515,8 @@ class HostedMonitorRunFaultGatesIT {
                         + " isolation_key = ?", tenant, sessionId);
         // A dead generation is never silently re-minted: whatever the case
         // killed, the Session holds exactly the one binding it began with.
+        // ケースでどのプロセスを終了させたとしても、Session が持つバインディングは当初の一つだけである。
+        // 失われた世代を黙って再作成しない。
         assertThat(bindings).as(name + " one binding").hasSize(1);
         var binding = bindings.getFirst();
         assertThat(((Number) binding.get("runtime_generation")).longValue())
@@ -502,6 +544,7 @@ class HostedMonitorRunFaultGatesIT {
                         .as(name + " the committed :start reply was lost")
                         .isTrue();
                 // Cold load refuses the unsettled launch turn, by its tag.
+                // コールドロードは、未確定の起動ターンをそのタグに基づいて拒否する。
                 assertThat(report.path("reload").path("status").asInt())
                         .isEqualTo(409);
                 assertThat(report.path("reload").path("code").asText())
@@ -511,6 +554,8 @@ class HostedMonitorRunFaultGatesIT {
                 // The refusal dispatched nothing: its broker traffic is
                 // reads only (the never-started probe's status read), and
                 // the model was never asked to plan again.
+                // 拒否によってディスパッチは生じない。Broker との通信は未開始の検査に対する状態照会だけで、
+                // モデルにも再計画を依頼しない。
                 assertThat(report.path("reloadOps").findValuesAsText("op"))
                         .as(name + " cold load broker traffic")
                         .containsOnly("status");
@@ -518,6 +563,7 @@ class HostedMonitorRunFaultGatesIT {
                 assertThat(report.path("bgAliveAfterReload").asBoolean())
                         .as(name + " the refusal left the run alone").isTrue();
                 // The outcome stays unknown: no terminal event, no settle.
+                // 結果は不明のままであり、終端イベントも結果の確定もない。
                 assertThat(record.path("run").path("state").asText())
                         .isEqualTo("running");
                 assertThat(record.path("run").path("execution").asText())
@@ -533,6 +579,7 @@ class HostedMonitorRunFaultGatesIT {
                 assertThat(report.path("reload").path("status").asInt())
                         .as(name + " a settled launch reloads").isEqualTo(200);
                 // The reload restored the held Runtime and dispatched nothing.
+                // 再ロードは保持していた Runtime を復元し、何もディスパッチしなかった。
                 assertThat(report.path("reloadOps")).hasSize(3);
                 assertThat(report.path("reloadOps").get(0).path("op").asText())
                         .isEqualTo("publisher");
@@ -544,6 +591,8 @@ class HostedMonitorRunFaultGatesIT {
                         .isTrue();
                 // The restored obligation: the reloaded close drained the
                 // run its process never saw, and that drain is what ended it.
+                // 引き継いだ責務を確認する。再ロード後のクローズ処理が、自身のプロセスでは見ていない実行を
+                // ドレインし、そのドレインによって実行が終了した。
                 assertThat(close.path("status").asInt()).isEqualTo(204);
                 assertThat(close.path("releases")).hasSize(1);
                 JsonNode release = close.path("releases").path(0);
@@ -565,12 +614,15 @@ class HostedMonitorRunFaultGatesIT {
                 assertThat(runtimeSessionState).isEqualTo("RELEASED");
                 // Nobody observed that end on the record's side: it stays
                 // open rather than settling on evidence it never received.
+                // レコード側では終了を観測していないため、届いていない証跡で確定せず、未完了の状態を保つ。
                 assertThat(record.path("run").path("state").asText())
                         .isEqualTo("running");
                 assertThat(record.path("stopReason").isNull()).isTrue();
                 // The durable prefix stays byte-identical and readable, and
                 // nothing lands once the dead writer is fenced: the count
                 // taken after the reload opened a new writer is the last.
+                // 永続化済みの先頭部分はバイト単位で同一のまま読み取れる。停止済みの書き込み側が排除された
+                // 後に追加はなく、再ロードで新しい書き込み側を開いた後の件数が最終値になる。
                 assertThat(report.path("segmentsAtReload").asInt())
                         .as(name + " killed mid-capture")
                         .isGreaterThanOrEqualTo(3);
@@ -587,6 +639,8 @@ class HostedMonitorRunFaultGatesIT {
             case "worker-kill", "generation-remint", "monitor-worker-kill" -> {
                 // The close's drain cannot prove the release over a dead
                 // worker: the broker defers it, the Session still retires.
+                // ワーカーが停止するとクローズ時のドレインでは解放を証明できないため、Broker は解放を延期
+                // する。Session 自体の廃止は進む。
                 assertThat(close.path("status").asInt()).isEqualTo(204);
                 assertThat(close.path("releases")).hasSize(1);
                 JsonNode release = close.path("releases").path(0);
@@ -599,6 +653,8 @@ class HostedMonitorRunFaultGatesIT {
                 // The hold is never released without evidence: the binding
                 // is lost with no stop proof, its slot stays pinned, and the
                 // Runtime Session is not released.
+                // 証跡なしに保持は解放しない。バインディングは停止証明のないまま喪失し、そのスロットは固定さ
+                // れ、Runtime Session も解放されない。
                 assertThat(binding.get("binding_state")).isEqualTo("LOST");
                 assertThat(((Number) binding.get("stopped")).intValue())
                         .as(name + " no stop evidence").isZero();
@@ -607,6 +663,8 @@ class HostedMonitorRunFaultGatesIT {
                     // Each later reach for the Runtime meets the loss, first
                     // as the dead worker, then as the lost generation; the
                     // foreground Shells never ran anywhere.
+                    // その後の Runtime への各アクセスは、初めは停止したワーカー、続いて失われた世代として喪失
+                    // を検出する。フォアグラウンドの Shell はどこでも実行されていない。
                     assertThat(refusals(report.path("postCrash").path(0)))
                             .containsExactly(
                                     "warm 503 runtime_provision_failed");
@@ -622,6 +680,8 @@ class HostedMonitorRunFaultGatesIT {
                             .as(name + " loss evidence").isOne();
                     // The lost generation's unsettled hold is abandoned
                     // against the loss — never settled as an exit.
+                    // 失われた世代に属する未確定の保持は、喪失に基づいて断念する。正常な終了として確定すること
+                    // はない。
                     assertThat(process.get("execution_state"))
                             .isEqualTo("ABANDONED");
                     assertThat(process.get("abandoned_at")).isNotNull();
@@ -637,6 +697,8 @@ class HostedMonitorRunFaultGatesIT {
                     // The idle stop asked the worker the Runtime lost; the
                     // refusal parks the watch instead of settling a stop
                     // the physical side never confirmed (#13896).
+                    // アイドル時の停止要求が Runtime の失ったワーカーに向けられた。実プロセスで確認できなかっ
+                    // た停止を確定せず、拒否によって監視を保留する（#13896）。
                     assertThat(report.path("monitorStops")).isNotEmpty();
                     for (JsonNode stop : report.path("monitorStops")) {
                         assertThat(stop.path("status").asInt())
@@ -668,6 +730,8 @@ class HostedMonitorRunFaultGatesIT {
                 // The routine sweep's status read waited out the stopped
                 // worker and still refused as held: an unreachable worker is
                 // neither a stopped run nor a lost Runtime.
+                // 通常スイープの状態照会は一時停止中のワーカーを待ち、保持中として引き続き拒否した。
+                // 到達不能だけでは実行停止も Runtime の喪失も確定しない。
                 JsonNode held = report.path("stoppedRelease");
                 assertThat(held.path("status").asInt()).isEqualTo(409);
                 assertThat(held.path("code").asText())
@@ -686,6 +750,7 @@ class HostedMonitorRunFaultGatesIT {
                         .as(name + " a stopped worker is not a lost Runtime")
                         .isEqualTo("READY");
                 // The resumed worker's own evidence settled the run.
+                // 再開したワーカー自身の証跡で実行が確定した。
                 assertThat(record.path("run").path("state").asText())
                         .isEqualTo("settled");
                 assertThat(record.path("stopReason").asText())
@@ -704,6 +769,8 @@ class HostedMonitorRunFaultGatesIT {
             case "process-kill" -> {
                 // The record carries the real end: the signal, not a status
                 // the process never returned.
+                // レコードには実際の終了理由であるシグナルが残る。プロセスが返していない終了ステータスは記録
+                // しない。
                 assertThat(record.path("run").path("state").asText())
                         .isEqualTo("settled");
                 assertThat(record.path("stopReason").asText())
@@ -729,6 +796,7 @@ class HostedMonitorRunFaultGatesIT {
     }
 
     // One prompt's refused broker answers, as "operation status code".
+    // 一つのプロンプトで Broker が拒否した応答を、操作・ステータス・コードの形式で並べる。
     private static List<String> refusals(JsonNode answers) {
         var refused = new ArrayList<String>();
         for (JsonNode answer : answers) {
@@ -742,6 +810,7 @@ class HostedMonitorRunFaultGatesIT {
     }
 
     // The managed-session event kinds the Session's journal committed.
+    // Session のジャーナルにコミットした managed-session イベントの種別。
     private List<String> journalKinds(JdbcTemplate jdbc, String tenant,
             String sessionId) throws Exception {
         var kinds = new ArrayList<String>();
@@ -783,6 +852,8 @@ class HostedMonitorRunFaultGatesIT {
         // Reply loss always resolves through the original execution
         // identity: exactly one physical process per dispatch, proven by
         // exactly one `:process` row in the execution ledger.
+        // 応答消失後は必ず元の実行識別情報で解決する。ディスパッチ一つにつき実プロセスは一つだけである
+        // ことを、実行台帳の :process 行が一つだけであることから確認する。
         assertProcessRows(jdbc, sessionId, name, 1);
         switch (name) {
             case "dispatch-reply" -> {
@@ -799,6 +870,9 @@ class HostedMonitorRunFaultGatesIT {
                 // runtime) or as an honest not-start where no process could
                 // be isolated (this Runtime is not a Linux + cgroup v2
                 // host). What is forbidden is a fabricated outcome.
+                // :start の応答を失っても二つ目の識別情報を作成しない。cgroup 対応 Runtime では実際の終了
+                // 証跡で確定し、プロセスを隔離できない環境（この Runtime は Linux と cgroup v2
+                // を備えたホストではない）では未開始として確定する。根拠のない結果を作ってはいけない。
                 String stopReason = record.path("stopReason").asText();
                 if ("start_failed".equals(stopReason)) {
                     assertThat(record.path("run").path("state").asText())
@@ -848,6 +922,8 @@ class HostedMonitorRunFaultGatesIT {
                 assertThat(record.path("exitCode").asInt()).isZero();
                 // The re-driven publish is idempotent: the existing chain
                 // walk already refuses duplicated pages or revisions.
+                // 公開の再試行は冪等である。既存の参照系列の走査によって、ページやリビジョンの重複を検出
+                // できる。
                 verifyOutputChain(jdbc, tenant, sessionId, true);
             }
             case "observation-advance-reply" -> {
@@ -879,6 +955,9 @@ class HostedMonitorRunFaultGatesIT {
         // from this case's own trigger. A trigger that silently never
         // armed goes red here, not on an outcome (the broker's flattened
         // runtime_broker_internal_error carries no marker text).
+        // まず、観測した拒否がこのケース自身のトリガーによるものと確認する。Broker が返す一律の
+        // runtime_broker_internal_error に目印の文字列はないため、トリガーが設定されなかった場合は終了
+        // 結果によらずこの検査で失敗させる。
         assertThat(jdbc.queryForObject(
                 "SELECT COUNT(*) FROM fg8b_fire WHERE case_name = ?",
                 Integer.class, name))
@@ -888,6 +967,8 @@ class HostedMonitorRunFaultGatesIT {
                 // The admission's INSERT was rejected inside a real
                 // transaction: there can be no invocation row, no `:process`
                 // row, and no physical process.
+                // 受け入れ用 INSERT は実トランザクション内で拒否された。呼び出し行も :process 行も実プロセス
+                // も存在してはいけない。
                 assertThat(report.path("bgStarted").asBoolean())
                         .as(name + ": a physical process never existed")
                         .isFalse();
@@ -901,6 +982,8 @@ class HostedMonitorRunFaultGatesIT {
                 // The reservation committed before the rejected ledger
                 // insert, so an invocation row may exist; what must never
                 // exist is its `:process` suffix.
+                // 拒否された台帳への挿入より先に予約をコミットしたため、呼び出し行は存在し得る。:process
+                // の接尾辞を持つ行は存在してはいけない。
             }
             case "manifest-commit", "page-envelope-commit" -> {
                 assertThat(report.path("bgStarted").asBoolean())
@@ -929,6 +1012,15 @@ class HostedMonitorRunFaultGatesIT {
         // measured on lane run 38868090681 and the 0.75 Linux rig: three
         // refused advance commits, then silence — including through a
         // drain release) — never cancelled, never re-executed.
+        // 公開の両ケースが結果の確定をブロックする。24 ブロックのキャプチャーは 1 ページの 512
+        // セグメントに満たないので、完了前にページは埋まらない。唯一のページエンベロープはストリーム封印
+        // 時に準備され、出力の進行を記録する次の commitChildRunRecord でコミットする。
+        // 正常終了のマニフェストはさらに次の更新に載り、両方が終わって初めて結果を確定できる。
+        // ページを拒否すると最初の更新と、同じ準備済みページを参照する後続の再試行がすべて拒否される。
+        // マニフェストを拒否すれば二つ目の更新が拒否される。どちらもプロセスが終了した後も実行は未完了で
+        // ブロックされ、終了証跡はジャーナルに残らない。これはイシューの「実行がブロックされる」ケースで
+        // あり、テスト実行 38868090681 と 0.75 の Linux 環境では更新コミットが 3 回拒否され、
+        // その後はドレイン解放時も変化しなかった。キャンセルも再実行もない。
         assertProcessRows(jdbc, sessionId, name, 1);
         JsonNode record = HostedGateTestSupport.extensionRecord(jdbc, tenant, sessionId,
                 "child_run");
@@ -947,6 +1039,8 @@ class HostedMonitorRunFaultGatesIT {
         // The finalize manifest (executionStatus 'success') never persists
         // in either arm: it is refused itself, or it rides behind the
         // refused page advance.
+        // 終了マニフェスト（executionStatus が success）は、どちらのケースでも永続化されない。
+        // マニフェスト自体が拒否されるか、その前のページ更新が拒否されるためである。
         assertThat(jdbc.queryForObject(
                 "SELECT COUNT(*) FROM ma_resource WHERE tenant_id = ?"
                         + " AND session_id = ? AND kind ="
@@ -959,6 +1053,8 @@ class HostedMonitorRunFaultGatesIT {
         if (name.equals("page-envelope-commit")) {
             // The manifest arm's page lands with the seal-time advance;
             // only the page arm keeps every page envelope out.
+            // マニフェストを拒否する場合、ページ自体は封印時の更新でコミットされる。
+            // すべてのページエンベロープが保存されないのはページを拒否する場合だけである。
             assertThat(jdbc.queryForObject(
                     "SELECT COUNT(*) FROM ma_resource WHERE tenant_id = ?"
                             + " AND session_id = ? AND kind ="
@@ -971,6 +1067,9 @@ class HostedMonitorRunFaultGatesIT {
         // the process-ledger variant reserved ones) may never name a
         // page envelope that is not persisted — the read chain's own
         // refusal, asserted here over JDBC rather than on outcomes.
+        // コミットされたマニフェスト（初期の空のもの、およびプロセス台帳のケースでの予約中のもの）は
+        // いずれも、永続化されていないページエンベロープを参照してはいけない。読み取り系列自身のこの拒否
+        // 条件を、結果の状態から推測せず JDBC で確認する。
         var dangling = jdbc.queryForObject(
                 "SELECT COUNT(*) FROM ma_resource m WHERE m.tenant_id = ?"
                         + " AND m.session_id = ? AND m.kind ="
@@ -1028,6 +1127,8 @@ class HostedMonitorRunFaultGatesIT {
                         .isTrue();
                 // The re-drive resends the very command whose reply fell;
                 // a second stop revision would carry another command id.
+                // 再試行では応答が失われたものと同じコマンドを再送する。二つ目の停止リビジョンが作られれば
+                // コマンド ID も異なる。
                 assertThat(report.path("stopRevisionCommandIds").size())
                         .as(name + ": exactly one committed stop revision,"
                                 + " saw %s",
@@ -1045,6 +1146,8 @@ class HostedMonitorRunFaultGatesIT {
         // A run the platform stopped is never settled as `exited` — and a
         // natural exit only ever records its own exit, which is why this
         // invariant is letter-wide rather than per-case wording.
+        // プラットフォームが停止させた実行は exited として確定しない。自然終了した実行も、その実行自身の
+        // 終了だけを記録する。この不変条件は各ケースに応じて表現を変えず、この試験群全体で確認する。
         if (record.path("run").path("state").asText().equals("cancelled")) {
             assertThat(record.path("stopReason").asText())
                     .as(name + ": a platform stop never reads as exited")
@@ -1075,6 +1178,9 @@ class HostedMonitorRunFaultGatesIT {
         // PREPARED for the process's whole life and settles only on the next
         // observation — never synchronously with the run's own settle — so
         // the settled assertion here belongs to the record, not the row.
+        // この機能自身が持つ識別情報で確認する。ディスパッチに対して受け入れた実プロセスは一つだけで
+        // ある。Broker の :process 行はプロセスの存続中 PREPARED のまま、次の観測で確定する。
+        // 実行自身の確定とは同期しないので、ここで確定済みと確認するのはレコードである。
         var processes = jdbc.queryForList(
                 "SELECT execution_call_id, execution_state, execution_status"
                         + " FROM ma_tool_execution WHERE harness_session_id"
@@ -1095,6 +1201,9 @@ class HostedMonitorRunFaultGatesIT {
         // SESSION-stream filter mirrors the serving query — a child task's
         // state_changed audit rows share the sequence space but are never
         // streamed.
+        // 公開射影の完全性を確認する。クライアントが見たすべてのストリームフレームにコミット済み行が対応
+        // し、件数も完全に一致する。SESSION ストリームの絞り込みは配信用クエリと同じである。子タスクの
+        // state_changed 監査行は同じシーケンス空間を共有するが配信されない。
         Integer events = jdbc.queryForObject(
                 "SELECT COUNT(*) FROM ma_public_event WHERE stream_kind ="
                         + " 'SESSION' AND stream_id = '' AND tenant_id = ?"
@@ -1118,6 +1227,8 @@ class HostedMonitorRunFaultGatesIT {
         } else {
             // The background run settled from real exit evidence: the record
             // carries the physical exit, the process is provably gone.
+            // バックグラウンド実行は実際の終了証跡から確定した。レコードに実プロセスの終了が残り、
+            // プロセス自体が存在しないことも確認できる。
             JsonNode record = HostedGateTestSupport.extensionRecord(jdbc, tenant, sessionId,
                     "child_run");
             JsonNode run = record.path("run");
@@ -1135,6 +1246,9 @@ class HostedMonitorRunFaultGatesIT {
     // FG8g per-case ground truth: one task_cancel operation, completed
     // with a receipt; the record settled cancelled by stop_requested; and
     // the process proven gone — its hold row settled from exit evidence.
+    // FG8g の各ケースでは、受領記録付きで完了した task_cancel 操作が一つあること、stop_requested
+    // によりレコードが cancelled で確定したこと、プロセスが実際に消え、終了証跡から保持行が確定した
+    // ことを確認する。
     private void assertCancelCase(JdbcTemplate jdbc, String tenant,
             String sessionId, String name, boolean monitor,
             Map<String, Object> process) throws Exception {
@@ -1161,6 +1275,9 @@ class HostedMonitorRunFaultGatesIT {
     // pages → segments) is re-proved envelope by envelope, and every
     // segment's byte-identity is pinned against the producer's
     // deterministic block pattern by digest — no bytes move gate-side.
+    // FG8f の各ケースは JDBC で出力系列（マニフェスト → ページ → セグメント）をエンベロープごとに再
+    // 検証する。各セグメントが生成側の決定的なブロックパターンにバイト単位で一致することはダイジェスト
+    // で確かめ、テスト側へバイト列自体を移動しない。
     private void assertPublishCase(JdbcTemplate jdbc, String tenant,
             String sessionId, String name, JsonNode report)
             throws Exception {
@@ -1170,6 +1287,8 @@ class HostedMonitorRunFaultGatesIT {
             // Nothing may fabricate a settle for a run whose publisher
             // died: the record stays running, and the manifest the record
             // quotes is a committed one.
+            // 公開側が停止した実行に対し、終端結果を根拠なく作らない。レコードは実行中のままで、
+            // 参照するマニフェストはコミット済みである。
             assertThat(record.path("run").path("state").asText())
                     .as(name + " record never fabricated a settle")
                     .isEqualTo("running");
@@ -1198,6 +1317,8 @@ class HostedMonitorRunFaultGatesIT {
             // Resume re-arms at the 4 MiB watermark: the producer moves
             // again while the stalled backlog is still draining. A
             // resume-at-empty regression would read == stallBlocks.
+            // 再開条件は 4 MiB のウォーターマークである。滞留分をまだ読み出している間に生成側も再び進む。
+            // すべて空になるまで再開しない回帰があれば、観測値は stallBlocks に等しくなる。
             assertThat(report.path("committedAtResume").asInt())
                     .as(name + " resume re-armed before the drain emptied")
                     .isLessThan(report.path("stallBlocks").asInt());
@@ -1210,6 +1331,9 @@ class HostedMonitorRunFaultGatesIT {
             // commit carries the output manifest. A positional misdrop
             // into an unrelated journal commit goes red here instead of
             // passing on the count alone.
+            // 失われた応答の対象は、子の結果確定に連鎖するマニフェストのコミットである必要がある。
+            // child_run レコードの確定コミットが出力マニフェストを運ぶ。位置だけを見て無関係な
+            // ジャーナルコミットに障害が入った場合は、件数が合ってもここで検出する。
             assertThat(report.path("droppedOp").asText())
                     .as(name + " the dropped reply is the manifest commit")
                     .isEqualTo("commitChildRunRecord");
@@ -1218,6 +1342,9 @@ class HostedMonitorRunFaultGatesIT {
             // to its settleTurn commit. A re-drive minting a fresh
             // identity would wedge the writer against the landed original
             // and no later commit would land.
+            // 応答消失後のターンが settleTurn のコミットまで到達したことから、再試行が元の識別情報で解決さ
+            // れ、Session の書き込み側が動き続けたと分かる。新しい識別情報を作ったなら、すでに成立した元の
+            // 書き込みと競合して後続のコミットは成立しない。
             assertThat(report.path("postDropSettled").asBoolean())
                     .as(name + " writer still commits after the drop")
                     .isTrue();
@@ -1225,7 +1352,7 @@ class HostedMonitorRunFaultGatesIT {
         verifyOutputChain(jdbc, tenant, sessionId, true);
     }
 
-    /** The committed tool-result rows of one Session, loaded once. */
+    /** The committed tool-result rows of one Session, loaded once. （一つの Session のコミット済みツール結果行を、一度だけロードする。） */
     private record OutputRows(Map<String, Map<String, Object>> byId,
             Map<String, JsonNode> bodies, List<JsonNode> manifests) {}
 
@@ -1259,6 +1386,9 @@ class HostedMonitorRunFaultGatesIT {
             // only envelopes (manifest, page, seal) are parsed here — the
             // tail's byte-identity is proven by its digest in the prefix
             // walk below.
+            // 生成側の末尾の短いセグメントは生バイト列である。ここで JSON として解析するのはマニフェスト、
+            // ページ、封印の各エンベロープだけで、末尾のバイト列の一致は後続の先頭部分の走査でダイジェスト
+            // から確認する。
             if (!body.startsWith("{")) {
                 continue;
             }
@@ -1275,6 +1405,8 @@ class HostedMonitorRunFaultGatesIT {
         OutputRows rows = loadOutputRows(jdbc, tenant, sessionId);
         assertThat(rows.manifests()).as("manifest revisions").isNotEmpty();
         // One run is one capture: group the manifest revisions by theirs.
+        // 一つの実行が一つのキャプチャーに対応する。マニフェストのリビジョンを各キャプチャーごとに
+        // まとめる。
         var byCapture = new LinkedHashMap<String, List<JsonNode>>();
         for (JsonNode manifest : rows.manifests()) {
             byCapture.computeIfAbsent(manifest.path("captureId").asText(),
@@ -1291,6 +1423,8 @@ class HostedMonitorRunFaultGatesIT {
         if (!complete) {
             // The killed capture never sealed: every committed content row
             // is a full block of the paced producer.
+            // 強制終了したキャプチャーは封印されないため、コミットされた各コンテンツ行は、ペースを制御した
+            // 生成側の完全な 1 ブロックである。
             assertThat(outcome.fullRows())
                     .as("contiguous full-segment prefix")
                     .isEqualTo(outcome.segments());
@@ -1298,6 +1432,8 @@ class HostedMonitorRunFaultGatesIT {
         // Nothing unaccounted: every content row of the Session is either a
         // segment reachable from the contiguous prefix walk or a seal (a
         // complete capture seals stdout and the empty stderr alike).
+        // Session のすべてのコンテンツ行を照合する。各行は連続した先頭部分の走査から到達できるセグメント
+        // か封印のいずれかである。完了したキャプチャーは標準出力と空の標準エラーをどちらも封印する。
         long contentRows = rows.byId().values().stream()
                 .filter(row -> row.get("kind")
                         .equals("managed-tool-result-content"))
@@ -1314,11 +1450,14 @@ class HostedMonitorRunFaultGatesIT {
         String captureId = manifests.getFirst().path("captureId").asText();
         // One capture identity: no revision number repeats — a re-drive
         // never mints a second manifest for one slot.
+        // キャプチャーの識別情報は一つだけで、重複するリビジョン番号はない。再試行は同じ位置に二つ目の
+        // マニフェストを作らない。
         var revisions = new HashSet<Integer>();
         for (JsonNode manifest : manifests) {
             assertThat(revisions.add(manifest.path("revision").asInt()))
                     .as(label + ": one manifest per revision").isTrue();
             // A manifest never names an unpersisted page.
+            // マニフェストは永続化されていないページを参照しない。
             for (JsonNode content : manifest.path("contents")) {
                 for (JsonNode page : content.path("body").path("pages")) {
                     JsonNode ref = page.path("ref");
@@ -1341,6 +1480,9 @@ class HostedMonitorRunFaultGatesIT {
         // Every committed segment is byte-identical to the producer's
         // pattern at its ordinal: the content-addressed resourceId fixes
         // the ordinal, so a gap or a reordering cannot hide.
+        // 各コミット済みセグメントはその順番に対応する生成パターンとバイト単位で一致する。
+        // 内容でアドレス指定する resourceId により順番が特定できるため、欠落や順序の入れ替わりを見逃さ
+        // ない。
         int segments = 0;
         int fullRows = 0;
         while (rows.byId().containsKey(
@@ -1370,6 +1512,9 @@ class HostedMonitorRunFaultGatesIT {
         // envelopes chain in ordinal order and every named segment is a
         // persisted row with the manifest's digest. A complete capture
         // seals every stream — stdout and the empty stderr alike.
+        // 最新リビジョンの記述子から対応するページをたどる。エンベロープは順番どおりにつながり、
+        // 参照される各セグメントはマニフェストのダイジェストを持つ永続行として存在する。
+        // 完全なキャプチャーは標準出力と空の標準エラーを含む全ストリームを封印する。
         JsonNode latest = manifests.stream()
                 .max(Comparator.comparingInt(
                         node -> node.path("revision").asInt()))
@@ -1452,6 +1597,8 @@ class HostedMonitorRunFaultGatesIT {
 
     // The driver's producer pattern, gate-side: block i is one segment of
     // the cyclically repeated index line (Buffer.alloc fill semantics).
+    // ドライバーの生成パターンを検査側でも使う。ブロック i は、添字を示す行を循環して繰り返した一つの
+    // セグメントである。埋め方は Buffer.alloc と同じである。
     private static String blockDigest(int ordinal) {
         byte[] unit = String.format("FG8B%08d;", ordinal)
                 .getBytes(StandardCharsets.UTF_8);
@@ -1463,6 +1610,7 @@ class HostedMonitorRunFaultGatesIT {
     }
 
     // Run 1's finite producers append the done line as the tail segment.
+    // 実行 1 の有限の生成処理は、完了を示す行を末尾セグメントとして追加する。
     private static String runOneDigest(int ordinal) {
         if (ordinal == PRODUCER_BLOCKS) {
             return sha256Hex("FG8_PRODUCER_DONE\n"
@@ -1473,6 +1621,8 @@ class HostedMonitorRunFaultGatesIT {
 
     // The store's content-addressed segment resourceId: sha256 of the JSON
     // triple [captureId, streamId, ordinal-or-"seal"].
+    // ストアが内容から導出するセグメントの resourceId は、captureId、streamId、順序番号または文字列
+    // seal を要素とする JSON 配列の sha256 である。
     private static String segmentId(String captureId, String streamId,
             Object ordinal) {
         String suffix = ordinal instanceof String

@@ -8,6 +8,9 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import type { Mock } from 'vitest';
 
 // Shared mocks needed by Config constructor.
+//
+// 日本語
+// Config のコンストラクターで使う共通モック。
 vi.mock('node:fs');
 vi.mock('node:fs/promises');
 vi.mock('../telemetry/index.js', () => ({
@@ -115,6 +118,9 @@ describe('Config workflows feature gate', () => {
 
   afterEach(() => {
     // Restore env vars touched by tests
+    //
+    // 日本語
+    // テストで変更した環境変数を元に戻す。
     for (const key of [
       'QWEN_CODE_ENABLE_WORKFLOWS',
       'QWEN_CODE_DISABLE_WORKFLOWS',
@@ -143,6 +149,10 @@ describe('Config workflows feature gate', () => {
 
   // TST-I1: "respects setWorkflowsEnabled(true)" was deleted — it is a
   // getter/setter tautology that tests no logic.
+  //
+  // 日本語
+  // TST-I1。「respects setWorkflowsEnabled(true)」は削除した。
+  // ゲッターとセッターが同じ値を使うだけで、実際のロジックを検証しないため。
 
   it('QWEN_CODE_DISABLE_WORKFLOWS=1 overrides everything', () => {
     process.env['QWEN_CODE_DISABLE_WORKFLOWS'] = '1';

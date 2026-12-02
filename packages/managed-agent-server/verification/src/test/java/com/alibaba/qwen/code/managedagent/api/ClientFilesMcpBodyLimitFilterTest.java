@@ -63,6 +63,8 @@ public class ClientFilesMcpBodyLimitFilterTest {
         AtomicBoolean reached = new AtomicBoolean(false);
         // No declared length: the read itself must stay bounded, so the refusal
         // cannot be turned into an unbounded buffer either.
+        // 長さの申告がないので、読み取り自体に上限を設ける必要がある。拒否応答を返す経路も無制限に
+        // バッファリングしてはいけない。
         filter.doFilter(request(MCP_PATH, body, false), response,
                 (wrapped, result) -> reached.set(true));
         assertThat(reached).isFalse();
@@ -103,6 +105,8 @@ public class ClientFilesMcpBodyLimitFilterTest {
         byte[] body = "x".repeat(4096).getBytes(StandardCharsets.UTF_8);
         // A percent-encoded spelling still routes to the MCP handler, so the
         // body bound must decide on the normalized path, not the raw URI.
+        // パーセントエンコードされた表記でも同じ MCP ハンドラーに到達するため、本体長の制限は正規化済み
+        // のパスで判定する。
         MockHttpServletRequest request = new MockHttpServletRequest(
                 "POST", "/%69nternal/managed-client-files/v1/sessions/session-1/mcp");
         request.setContentType("application/json");

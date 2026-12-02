@@ -23,14 +23,15 @@ import { useSettings } from '../contexts/SettingsContext.js';
 import { BaseTabDialog } from './shared/BaseTabDialog.js';
 
 // A more flexible and powerful StatRow component
+// 統計値をさまざまな形式で表示する StatRow コンポーネント。
 interface StatRowProps {
   title: string;
-  children: React.ReactNode; // Use children to allow for complex, colored values
+  children: React.ReactNode; // Use children to allow for complex, colored values（色分けしたり複数要素を組み合わせたりした値を表示できるよう、children で受け取る。）
 }
 
 const StatRow: React.FC<StatRowProps> = ({ title, children }) => (
   <Box>
-    {/* Fixed width for the label creates a clean "gutter" for alignment */}
+    {/* Fixed width for the label creates a clean "gutter" for alignment（ラベル欄の幅を固定し、各行の値の開始位置をそろえる。） */}
     <Box width={28}>
       <Text color={theme.text.link}>{title}</Text>
     </Box>
@@ -39,6 +40,7 @@ const StatRow: React.FC<StatRowProps> = ({ title, children }) => (
 );
 
 // A SubStatRow for indented, secondary information
+// 補足の統計を字下げして表示する SubStatRow。
 interface SubStatRowProps {
   title: string;
   children: React.ReactNode;
@@ -46,7 +48,7 @@ interface SubStatRowProps {
 
 const SubStatRow: React.FC<SubStatRowProps> = ({ title, children }) => (
   <Box paddingLeft={2}>
-    {/* Adjust width for the "» " prefix */}
+    {/* Adjust width for the "» " prefix（先頭に付く「» 」の幅を考慮する。） */}
     <Box width={26}>
       <Text color={theme.text.secondary}>» {title}</Text>
     </Box>
@@ -55,6 +57,7 @@ const SubStatRow: React.FC<SubStatRowProps> = ({ title, children }) => (
 );
 
 // A Section component to group related stats
+// 関連する統計をまとめる Section コンポーネント。
 interface SectionProps {
   title: string;
   children: React.ReactNode;

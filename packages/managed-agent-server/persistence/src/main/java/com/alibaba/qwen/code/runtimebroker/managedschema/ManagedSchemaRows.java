@@ -14,7 +14,9 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
-/** Reads raw SQL rows while decoding only declared UTF-8 identity columns. */
+/** Reads raw SQL rows while decoding only declared UTF-8 identity columns.
+ * SQL 行を生の形式で読み取り、UTF-8 の識別情報として宣言された列だけをデコードする。
+ */
 public final class ManagedSchemaRows {
     private static final Set<String> BOOLEANS = Set.of(
             "has_activity_diagnostics",

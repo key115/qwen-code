@@ -36,6 +36,8 @@ public final class ExternalStorageRegistrationStore implements ExternalStorageRe
     private final TransactionTemplate transaction;
     // Strict parsing (duplicate/unknown/trailing rejection) lives at the controller
     // boundary; this mapper only encodes/decodes payloads this store produced itself.
+    // 重複・未知のフィールドや末尾の余分な値を拒否する厳格な解析はコントローラーの入口で行う。
+    // このマッパーが符号化・復号するのはストア自身が生成したペイロードだけである。
     private final ObjectMapper json = new ObjectMapper();
 
     public ExternalStorageRegistrationStore(@Qualifier("managedJdbcTemplate") JdbcTemplate jdbc, @Qualifier("managedAgentTransactionManager") PlatformTransactionManager manager) {
@@ -65,6 +67,8 @@ public final class ExternalStorageRegistrationStore implements ExternalStorageRe
             WorkspaceStorageKindGuard.lockDomain(jdbc, tenant, 10);
             // Operator registration is infrequent. Serialize its cross-tenant alias check with a
             // deliberate GLOBAL lock row (not a tenant) in tenant-keyed ma_tenant_guard.
+            // 運用者による登録は頻繁ではない。テナントをキーとする ma_tenant_guard に、特定テナントに属さ
+            // ない GLOBAL のロック行を明示的に置き、テナントをまたぐ別名の検査を直列化する。
             WorkspaceStorageKindGuard.lockDomain(jdbc, "external-storage-registration/1", 10);
             var prior = ManagedReceipts.find(jdbc, NAMESPACE, tenant, ReceiptScope.TENANT,
                     tenant, idempotencyKey, true);
@@ -105,6 +109,8 @@ public final class ExternalStorageRegistrationStore implements ExternalStorageRe
                 // The global lock serializes registration, so the pre-checks above
                 // win first; translate any residual duplicate-key race (or a lock
                 // bypass) into the contract 409 instead of leaking a 500.
+                // グローバルロックが登録を直列化するため、通常は上の事前検査で判定できる。
+                // なお残る一意キー競合やロックを経ない書き込みとの競合も、500 とせず契約の 409 に変換する。
                 throw conflict("alias_conflict");
             }
             long now = jdbc.queryForObject("SELECT " + ManagedSchemaTime.SQL_NOW, Long.class);
@@ -193,6 +199,17 @@ public final class ExternalStorageRegistrationStore implements ExternalStorageRe
      * ({@code runtime_external_unavailable}) so the Broker keeps the placement
      * adoptable; a row that was read but disagrees with itself is a permanent
      * refusal instead of a pick-one guess.
+     *
+     * 外部 Workspace プロファイル用に、指定テナントに属する登録を1件読む。読み取り専用で、
+     * ロック・書き込み・冪等性の記録は行わない。書き込み経路が挿入するものと同じ一意の業務キー（元の
+     * テナント ID とストレージ ID の組）を使い、所有者の一意の業務キーで所有者行を結合して、
+     * REGISTERED の行だけを許す。復号した記録の別名 ID が要求の別名と、所有者キーが保存済み実体 ID
+     * 参照と、リビジョンが保存済み registration_revision と、マウントルートが所有者行の mount_root
+     * とそれぞれ一致することを検証する。mount_revision は比較しない。所有者行は登録時のリビジョンを
+     * 追跡し、ma_storage.mount_revision は独自の既定値を持つ別のマウントカウンターである。
+     * 最後まで読めない場合は再試行可能な runtime_external_unavailable とし、Broker がその配置を
+     * 引き継げる状態を保つ。読めた行が内部で矛盾する場合は、推測でどちらかを採用せず恒久的に拒否
+     * する。
      */
     @Override
     public Optional<RegisteredExternalStorage> find(String tenant,
@@ -217,6 +234,7 @@ public final class ExternalStorageRegistrationStore implements ExternalStorageRe
         } catch (RuntimeException failure) {
             // A read that did not complete proves nothing about the registration,
             // so it must not bury a recoverable placement: retry it.
+            // 完了しなかった読み取りは登録の状態を証明しない。復旧可能な配置を失わないよう再試行する。
             throw unavailable();
         }
         if (rows.isEmpty()) {
@@ -232,11 +250,15 @@ public final class ExternalStorageRegistrationStore implements ExternalStorageRe
         } catch (RuntimeException failure) {
             // A record this build cannot decode is indistinguishable from an
             // unreadable one; refusing it permanently would pin the placement.
+            // このビルドで復号できない記録は、読み取れない記録と区別できない。恒久的に拒否すると配置が取り
+            // 残される。
             throw unavailable();
         }
         Object revision = row.get("registration_revision");
         // The primary-key lookup already bound the tenant and alias; these checks
         // catch a row that drifted away from its own persisted record.
+        // 主キーによる取得でテナントと別名はすでに特定済みである。これらの検査では、行が自身の永続化済み
+        // 記録と不一致になっていないかを確かめる。
         if (registration == null || !(revision instanceof Number number)
                 || !registration.storageKind().equals(row.get("storage_kind"))
                 || registration.ephemeral() && !tenant.equals(registration.ephemeralTenantId())
@@ -255,6 +277,10 @@ public final class ExternalStorageRegistrationStore implements ExternalStorageRe
      * The caller evaluates the full registration against its Workspace row;
      * this read only proves that the durable registration is present,
      * unambiguous, and self-consistent.
+     *
+     * Workspace 探索用に find(String, String) を一括実行する版。登録全体と Workspace 行を比較して
+     * 判断するのは呼び出し元である。この読み取りでは永続化済み登録が存在し、一意かつ内部的に整合して
+     * いることだけを確認する。
      */
     Map<String, RegistrationState> states(String tenant,
             Collection<String> tenantWorkspaceIds) {
@@ -305,6 +331,8 @@ public final class ExternalStorageRegistrationStore implements ExternalStorageRe
                 // Workspace discovery is a batch. A record this build cannot
                 // decode disables only its Workspace; one malformed row must
                 // not hide every other readable Workspace on the page.
+                // Workspace 探索は一括処理する。このビルドで復号できない記録は該当 Workspace だけを無効と
+                // し、同じページの他の読み取り可能な Workspace を隠さない。
                 invalid.add(storage);
                 result.remove(storage);
                 continue;
@@ -320,6 +348,8 @@ public final class ExternalStorageRegistrationStore implements ExternalStorageRe
                 // The Workspace eligibility check already treats a missing
                 // state as false. Keep the same outcome for a malformed or
                 // ambiguous row without failing the whole page.
+                // Workspace の適格性検査は状態がなければすでに false とする。不正または曖昧な行についても
+                // 同じ結果とし、ページ全体を失敗にしない。
                 invalid.add(storage);
                 result.remove(storage);
                 continue;

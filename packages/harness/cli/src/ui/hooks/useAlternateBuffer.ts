@@ -11,6 +11,7 @@ import { isAlternateBufferEnabled } from '../../utils/alternateBuffer.js';
 export { isAlternateBufferEnabled } from '../../utils/alternateBuffer.js';
 
 // This is read from Config so that the UI reads the same value per application session
+// 同じアプリケーションセッション内で UI が常に同じ値を読むよう、Config から取得する。
 export const useAlternateBuffer = (): boolean => {
   const config = useConfig();
   return isAlternateBufferEnabled(config);

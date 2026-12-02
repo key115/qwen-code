@@ -22,6 +22,7 @@ import { requireReadable } from './userSettings.js';
 import { waitAtMost } from './waitAtMost.js';
 
 /** Server ids by what a reload changed in the pool's user-level set. */
+// 再読み込みでプールのユーザースコープの集合にどんな変更が生じたかで分類したサーバー ID。
 export interface McpPoolDiff {
   readonly added: string[];
   readonly removed: string[];
@@ -33,10 +34,13 @@ export interface UserPoolSyncDeps {
   getMcpManager(): McpManager | undefined;
   readUserSettings(): LoadedSettings;
   /** What the pool was given at startup: the baseline of the first diff. */
+  // 起動時にプールが受け取った値。最初の差分の基準にする。
   startupServers(): readonly McpServerRegistration[];
   /** How long a caller waits for the pool to connect what changed. */
+  // 変更分のプール接続を呼び出し側が待つ時間。
   readonly waitMs: number;
   /** The product's plugin manager factory; without it, product plugins are skipped. */
+  // 製品のプラグインマネージャー生成関数。なければ製品プラグインを処理しない。
   readonly pluginManagerFactory?: PluginManagerFactory;
 }
 
@@ -47,6 +51,11 @@ export interface UserPoolSyncDeps {
  * no session uses them, unchanged ones are left alone. Syncs run one after
  * another.
  */
+// プールのユーザースコープの集合（ユーザー設定の項目とユーザープラグ
+// インの MCP）を設定と同期する。追加・有効化したサーバーは接続し、
+// 変更したものは再接続する。削除・無効化したものはどのセッションも
+// 使わなくなった時点で解放し、変更のないものは維持する。同期は順番に
+// 実行する。
 export class UserPoolSync {
   private queue: Promise<unknown> = Promise.resolve();
   private enterprise: readonly McpServerRegistration[] = [];
@@ -55,6 +64,7 @@ export class UserPoolSync {
   constructor(private readonly deps: UserPoolSyncDeps) {}
 
   /** The latest coordinated user-level registrations, possibly still connecting. */
+  // 調整済みの最新のユーザースコープ登録。接続中のものもあり得る。
   registrations(): readonly McpServerRegistration[] {
     return this.applied ?? this.deps.startupServers();
   }
@@ -85,6 +95,7 @@ export class UserPoolSync {
   }
 
   /** Resolves once the pool has followed, or after the wait bound. */
+  // プールへの反映が終わるか、待ち時間の上限に達すると解決する。
   async sync(): Promise<void> {
     await this.waitForConnections(
       this.enqueue(false).then(({ applying }) => applying),
@@ -96,6 +107,9 @@ export class UserPoolSync {
    * the pool was last given. The diff is final even if connecting is still
    * under way when the wait bound passes.
    */
+  // 最新のプラグインデータから同じ同期を行い、前回プールに
+  // 渡した内容との差分を報告する。待ち時間の上限でまだ接続中でも、
+  // 差分自体は確定している。
   async reload(targets?: readonly string[]): Promise<McpPoolDiff> {
     const { diff, applying } = await this.prepareReload(targets);
     await this.waitForConnections(applying);
@@ -120,6 +134,8 @@ export class UserPoolSync {
    * Queues one sync. Settles once the diff is known; `applying` settles when
    * the pool has followed. Only actual connection mutations wait for it.
    */
+  // 同期を１件キューに積み、差分が分かった時点で決着する。`applying` は
+  // プールへの反映後に決着する。これを待つのは、実際に接続を変更する処理だけ。
   private enqueue(
     fresh: boolean,
     targets?: ReadonlySet<string>,
@@ -128,11 +144,13 @@ export class UserPoolSync {
       requireManager(this.deps);
       if (fresh) clearAllPluginCaches();
       // A file that cannot be read never tears servers down.
+      // ファイルが読み取れないことを理由にサーバーを切断しない。
       const settings = requireReadable(this.deps.readUserSettings());
       const next = await collectDaemonUserMcpRegistrations(settings, {
         factory: this.deps.pluginManagerFactory,
       });
       // Syncing without the plugins would release their servers.
+      // プラグインなしで同期すると、それらのサーバーが解放されてしまう。
       if (!next) {
         throw new DaemonMcpError(
           'RELOAD_FAILED',
@@ -147,6 +165,8 @@ export class UserPoolSync {
       );
       // Daemon server ids are not pool ids; map the requested targets onto
       // the pool keys so only those connections are awaited.
+      // デーモンのサーバー ID とプールの ID は異なる。
+      // 要求対象をプールのキーに対応付け、該当する接続だけを待つ。
       const waitFor =
         targets === undefined
           ? undefined
@@ -160,6 +180,11 @@ export class UserPoolSync {
       // A write sync only applies what the diff names. Re-awaiting an
       // unchanged server would queue behind another caller's in-flight
       // handshake and make a single toggle wait on an unrelated connection.
+      // 次の状態の算出を、以前の接続完了まで待たせない。
+      // プールがキーごとに処理を直列化する。所有情報の公開は遅い接続を待たずに進める。
+      // 書き込み後の同期は差分にある変更だけを適用する。
+      // 変更のないサーバーを待ち直すと、別の呼び出しで進行中のハンドシェイクの
+      // 後に並び、１つの切り替えが無関係な接続を待つことになる。
       const connectIds =
         targets !== undefined
           ? (waitFor ?? new Set<string>())
@@ -214,6 +239,9 @@ export class UserPoolSync {
  * whose config changed has a new pool key but is the same server. `scope` is
  * runtime-only metadata and is ignored, as the pool does.
  */
+// ２つのユーザースコープの集合を `serverId` 単位で比べた差分。
+// プラグインサーバーは設定変更でプールのキーが変わっても同じサーバーとして扱う。
+// `scope` は実行時専用のメタデータなので、プールと同様に無視する。
 function diffRegistrations(
   previous: readonly McpServerRegistration[],
   next: readonly McpServerRegistration[],

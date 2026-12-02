@@ -91,6 +91,9 @@ describe('processUtils', () => {
   });
 
   // Last: superviseInProcess switches module state for the rest of the file.
+  //
+  // 日本語
+  // superviseInProcess はこのファイルの残りのテストでもモジュール状態を変えたままにするため、最後に実行する。
   describe('without a supervising parent', () => {
     const onUpdateRelaunch = vi.fn().mockResolvedValue(44);
     const execve = vi.fn();

@@ -21,18 +21,26 @@ import { AppEvent, appEvents, TransientMessageType } from '../../utils/events.js
  * keystroke at a time reads as "clearing the composer to ask something else" —
  * the moment stashing is worth teaching.
  */
+// 下書きの一時退避を一度だけ案内するための長さのしきい値。
+// 一度 HINT_PEAK_LENGTH を超えた下書きを 1 キーずつ消して HINT_REMAINING_LENGTH 未満にした場合、別の質問のために入力欄を空にしているとみなし、そのときに一時退避を案内する。
 const HINT_PEAK_LENGTH = 20;
 const HINT_REMAINING_LENGTH = 5;
 
 /** What a ctrl+s press actually did, so callers can stay silent on a no-op. */
+// Ctrl+S が実際に行った操作。
+// 何も起きなかった場合は、呼び出し側が通知を省ける。
 export type StashToggleResult = 'push' | 'pop' | 'noop';
 
 export interface PromptStashState {
   /** Whether a stashed draft is currently held. */
+  // 現在、一時退避した下書きを保持しているかを示す。
   hasStash: boolean;
   /** ctrl+s — push when the composer has text, pop when it is empty. */
+  // Ctrl+S で入力欄にテキストがあれば退避し、空なら取り出す。
   toggleStash: () => StashToggleResult;
   /** Arm one best-effort auto-restore attempt; ignored when nothing is stashed. */
+  // 自動復元を一度だけ試すよう予約する。
+  // 退避中の下書きがなければ何もしない。
   markRestorePending: () => void;
 }
 
@@ -58,6 +66,8 @@ const initialStashState: StashState = {
  * clears `restorePending`. A pending flag that outlives its snapshot would fire
  * against the *next* stash, popping a draft back the instant it was stashed.
  */
+// snapshot を null と非 null の間で切り替える操作では、必ず restorePending も消す。
+// 予約だけが残ると、次の下書きを退避した直後にその下書きを取り出してしまう。
 function stashReducer(state: StashState, action: StashAction): StashState {
   switch (action.type) {
     case 'push':
@@ -87,6 +97,8 @@ export interface UsePromptStashOptions {
    * auto-restore effect must go through the ref to reach the live object —
    * especially across an InputPrompt unmount.
    */
+  // 常に最新のバッファーを指す参照。
+  // メモ化した buffer は編集ごとに作り直すため、自動復元のエフェクトは、特に InputPrompt のアンマウントをまたぐ場合に、この参照から現行のオブジェクトを取得する。
   bufferRef: MutableRefObject<TextBuffer | null>;
 }
 
@@ -97,6 +109,8 @@ export interface UsePromptStashOptions {
  * unmounts while a slash command runs — exactly the window the stash has to
  * survive to be restored afterwards.
  */
+// Ctrl+S で下書き一つをメモリ上に一時退避する。
+// スラッシュコマンドの実行中は InputPrompt がアンマウントされ、その間も下書きを維持して実行後に戻す必要があるため、退避先は InputPrompt の内側ではなくバッファーのそばに置く。
 export function usePromptStash({
   buffer,
   bufferRef,
@@ -107,6 +121,8 @@ export function usePromptStash({
   // Read state through a ref so the callbacks keep a stable identity: they feed
   // InputPrompt's handleSubmitAndClear dependency array, which would otherwise
   // rebuild every frame.
+  // 参照経由で状態を読み、コールバックの参照を一定に保つ。
+  // InputPrompt の handleSubmitAndClear の依存配列に渡すため、そうしないと毎フレーム作り直される。
   const stateRef = useRef(state);
   stateRef.current = state;
 
@@ -137,6 +153,7 @@ export function usePromptStash({
     if (!restorePending || !snapshot) return;
     // Keep the flag armed while the composer is down (slash command in flight);
     // the restore happens when input reactivates.
+    // スラッシュコマンドの実行中で入力欄が表示されない間は予約を維持し、入力が再開されたときに復元する。
     if (!isInputActive) return;
     const live = bufferRef.current;
     if (!live) return;
@@ -145,6 +162,7 @@ export function usePromptStash({
       dispatch({ type: 'pop' });
     } else {
       // The user started a new draft — abandon this attempt, keep the stash.
+      // ユーザーが新しい下書きを始めたので、今回の復元は中止し、退避した内容は保持する。
       dispatch({ type: 'consumeRestore' });
     }
   }, [state, isInputActive, bufferRef]);
@@ -176,6 +194,7 @@ export function usePromptStash({
       peakLength >= HINT_PEAK_LENGTH && length <= HINT_REMAINING_LENGTH;
     // A single-step wipe (ctrl+u, esc esc) is a deliberate discard, not the
     // hesitant backspacing the hint is meant to catch.
+    // Ctrl+U や Esc の 2 回押しによる一括消去は意図的な破棄なので、少しずつ消しているときに出す案内の対象から外す。
     const wasSingleStepClear =
       previousLength >= HINT_PEAK_LENGTH && length <= HINT_REMAINING_LENGTH;
     if (!clearedSubstantialDraft || wasSingleStepClear) return;

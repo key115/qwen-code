@@ -101,6 +101,9 @@ public class ManagedMemoryStore implements MemoryRepository {
         // The client names the Store; the VARCHAR(64) column admits only a
         // bounded, well-formed identity without trailing spaces, never a
         // PAD SPACE fold of a stored id.
+        // Store の名前はクライアントが指定する。VARCHAR(64) 列には長さが範囲内で形式が正しく、末尾に空白
+        // がない識別子だけを受け付ける。PAD SPACE 照合順序で保存済み ID と等しく扱われる別表記は認め
+        // ない。
         try {
             BrokerValues.requireShortId(store, "memoryStoreId");
         } catch (IllegalArgumentException invalid) {
@@ -263,6 +266,7 @@ public class ManagedMemoryStore implements MemoryRepository {
             throw new ManagedAgentException(401, "actor_required", "A trusted actor is required.");
         }
         // The raw actor column keeps the registry's tenant/actor validation.
+        // 生のアクター列にも、レジストリで定めたテナントとアクターの検証を適用する。
         ManagedWorkspaceRegistry.actorKey(tenant, actor);
         return actor;
     }

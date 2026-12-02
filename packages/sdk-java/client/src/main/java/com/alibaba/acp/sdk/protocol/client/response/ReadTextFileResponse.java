@@ -21,6 +21,7 @@ public class ReadTextFileResponse extends Response<ReadTextFileResponseResult> {
         private String content;
 
         // Getters and setters
+        // ゲッターとセッター
         public String getContent() {
             return content;
         }

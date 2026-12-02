@@ -858,6 +858,9 @@ describe('<ToolMessage />', () => {
       StreamingState.Idle,
     );
     // Check that the output contains the MockDiff content as part of the whole message
+    //
+    // 日本語
+    // メッセージ全体の出力内に MockDiff の内容が含まれることを確認する。
     expect(lastFrame()).toMatch(/MockDiff:--- a\/file\.txt/);
   });
 
@@ -1005,6 +1008,9 @@ describe('<ToolMessage />', () => {
       StreamingState.Idle,
     );
     // Check for trailing indicator or specific color if applicable (Colors are not easily testable here)
+    //
+    // 日本語
+    // 該当する場合は末尾の印や特定の色を確認する。ここで色を検証するのは難しい。
     expect(highEmphasisFrame()).toContain('←'); // Trailing indicator for high emphasis
 
     const { lastFrame: lowEmphasisFrame } = renderWithContext(

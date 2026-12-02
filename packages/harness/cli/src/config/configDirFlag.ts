@@ -11,6 +11,9 @@ import path from 'node:path';
 // Keep this key in sync with packages/core/src/utils/paths.ts.
 // This file intentionally avoids importing core because it runs before core
 // modules can safely read the config directory.
+// このキーは packages/core/src/utils/paths.ts と一致させる。
+// Core のモジュールが設定ディレクトリを安全に読める段階より前に実行されるため、
+// このファイルは意図的に Core をインポートしない。
 const CONFIG_HOME_DIR_OVERRIDE_KEY = Symbol.for('cli.configHomeDirOverride');
 const CONFIG_ENV_PREFIX =
   // @ts-expect-error Bun replaces this exact dot-access expression per brand.
@@ -18,6 +21,8 @@ const CONFIG_ENV_PREFIX =
 
 // Keep this validation in sync with packages/core/src/config/configDirectory.ts.
 // Importing core here is unsafe because this module runs before core startup.
+// この検証条件は packages/core/src/config/configDirectory.ts と一致させる。
+// このモジュールは Core の起動前に実行されるため、ここで Core をインポートすると安全に初期化できない。
 const MAX_CONFIG_DIRECTORY_NAME_LENGTH = 64;
 const CONFIG_DIRECTORY_NAME_PATTERN = /^[\p{L}\p{N}\p{M}._ -]+$/u;
 const RESERVED_CONFIG_DIRECTORY_NAME_PATTERN =

@@ -1,4 +1,6 @@
 //! Full-desktop foreground sentinel used by background E2E cells.
+//!
+//! バックグラウンド動作の E2E ケースが、デスクトップ全体の前面に置く監視用ウィンドウ。
 
 use std::fs;
 use std::net::TcpListener;
@@ -11,6 +13,9 @@ use crate::{harness_app, spawn_in_job, BehaviorRecording, ChildReaper, Driver};
 
 /// A foreground Electron window that journals focus and leaked input while it
 /// fully occludes the background target.
+///
+/// バックグラウンドの対象を完全に覆いながら、フォーカスと
+/// 意図せず届いた入力を記録する前面の Electron ウィンドウ。
 pub struct ForegroundSentinel {
     journal_path: std::path::PathBuf,
     target: TargetWindow,
@@ -115,6 +120,11 @@ impl ForegroundSentinel {
             // without emitting a later DOM `focus` event. Require the setup
             // click below to reach the WebContents instead: that proves the
             // renderer is the input target before the journal is reset.
+            // macOS の Electron レンダラーは DOMContentLoaded の
+            // 時点で `document.hasFocus()` を false と報告し、その後 DOM の
+            // `focus` イベントを送らずにネイティブ側でフォーカスを得ることがある。
+            // そのため下の準備用クリックが WebContents に届くことを必須とし、
+            // 記録をリセットする前にレンダラーが入力対象であることを確認する。
             #[cfg(not(target_os = "macos"))]
             wait_for_journal(&journal_path, focus_deadline, r#""kind":"focus""#, "focus");
             #[cfg(target_os = "macos")]
@@ -197,6 +207,10 @@ impl ForegroundSentinel {
     /// Prove once per canonical lane that the foreground guard can detect both
     /// leaked input and transient focus loss. A guard that cannot observe its
     /// deliberate violations must never be trusted to certify background rows.
+    ///
+    /// 標準の各テスト環境で、前面の監視が意図しない入力と一時的なフォーカス喪失の
+    /// 両方を検出できることを一度確認する。意図的に発生させた違反すら観測
+    /// できない仕組みに、バックグラウンド操作の検証を任せてはならない。
     pub fn assert_guard_canaries(
         &self,
         driver: &mut impl Driver,
@@ -273,6 +287,9 @@ impl ForegroundSentinel {
 
     /// Confirm the target is fully behind the ready foreground sentinel before
     /// the behavioral video boundary is crossed.
+    ///
+    /// 動作の録画を開始する前に、準備済みの前面監視ウィンドウが
+    /// 対象を完全に覆っていることを確認する。
     pub fn assert_background_posture(&self, target: TargetWindow) -> Result<(), String> {
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
@@ -290,6 +307,9 @@ impl ForegroundSentinel {
             // Native maximize/fullscreen transitions can report focus before
             // their final geometry. This wait is outside the action boundary;
             // dispatch-time occlusion remains an immediate strict assertion.
+            // ネイティブの最大化や全画面化では、最終的な位置・寸法が確定する前に
+            // フォーカスありと報告されることがある。この待機は操作の対象区間に含めない。
+            // 実際に操作を送る時点では、対象が隠れているかを即時かつ厳密に確認する。
             std::thread::sleep(Duration::from_millis(50));
         }
     }
@@ -297,6 +317,10 @@ impl ForegroundSentinel {
     /// Re-establish the observation boundary after video capture starts.
     /// Capture backends may briefly perturb foreground state while they attach;
     /// those setup events are not part of the action under test.
+    ///
+    /// 映像取得が始まった後、観測の開始点を設定し直す。キャプチャの
+    /// バックエンドが接続する際に前面の状態が一時的に変わることが
+    /// あるが、こうした準備中のイベントはテスト対象の操作に含めない。
     pub fn prepare_background_observation(
         &self,
         driver: &mut impl Driver,
@@ -311,6 +335,11 @@ impl ForegroundSentinel {
         // reset, falsely attributing setup input to the background action.
         // A later heartbeat is an event-loop barrier: once observed, clear the
         // journal again so the action boundary starts from a quiet sentinel.
+        // Windows では物理クリックでフォーカスを設定する。その DOM の `click` が、
+        // ネイティブ側のフォーカス移動と最初の記録リセットの後に到着すると、
+        // 準備時の入力がバックグラウンド操作に由来すると誤判定される。
+        // 次のハートビートを待ち、イベントループがそこまで処理したことを確認し
+        // てから再度記録を消去し、監視が静まった時点を操作の開始点とする。
         wait_for_event(&self.journal_path, "heartbeat", Duration::from_secs(2))?;
         reset_journal(&self.journal_path)?;
         self.assert_background_posture(target)
@@ -319,6 +348,10 @@ impl ForegroundSentinel {
     /// Run one background action while checking the native desktop and the
     /// sentinel journal. The returned oracle list is suitable for a typed E2E
     /// result; any unsupported observation or side effect is an error.
+    ///
+    /// デスクトップのネイティブ状態と監視ウィンドウの記録を確認し
+    /// ながら、バックグラウンド操作を 1 回行う。返す判定項目の一覧は
+    /// 型付きの E2E 結果に使える。観測できない項目や副作用があればエラーとする。
     pub fn observe_background<R>(
         &self,
         target: TargetWindow,
@@ -330,6 +363,10 @@ impl ForegroundSentinel {
     /// Observe a desktop-wide action against the foreground sentinel itself.
     /// Launch and cursor-overlay cells have no pre-existing background target,
     /// so they verify desktop stability without the target-occlusion precondition.
+    ///
+    /// デスクトップ全体に及ぶ操作では、前面の監視ウィンドウ自体を対象として観測する。
+    /// アプリの起動やカーソルオーバーレイを扱うケースは、既存のバックグラウンド対象を
+    /// 持たないため、対象を隠すという前提を設けずデスクトップの安定性を検証する。
     pub fn observe_desktop<R>(
         &self,
         action: impl FnOnce() -> R,
@@ -470,6 +507,10 @@ fn focus_macos_sentinel_contents(
     // focus even though WindowServer reports its window at the front. This
     // bounded setup click lands well inside every canonical sentinel window
     // and is cleared from the journal before any behavioral action begins.
+    // ネイティブアプリをアクティブ化した後は、WindowServer が Electron の
+    // ウィンドウを最前面と報告しても、レンダラーがキーボードフォーカスを
+    // 持たないことがある。準備用クリックを標準の監視ウィンドウすべての
+    // 内側に確実に収まる位置に送り、動作検証の開始前にその記録を消去する。
     let response = driver.call(
         "click",
         serde_json::json!({

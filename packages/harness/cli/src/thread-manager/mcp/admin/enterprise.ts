@@ -38,6 +38,7 @@ export interface EnterpriseIdentity {
 }
 
 /** Cache snapshots describe coordinated changes, never the last list request. */
+// キャッシュのスナップショットが示すのは調整済みの変更内容であり、直近の一覧要求ではない。
 export class EnterpriseMcpAdmin {
   private generation: string | undefined;
   private identity: EnterpriseIdentity | undefined;
@@ -136,6 +137,7 @@ export class EnterpriseMcpAdmin {
   }
 
   /** Policy and identity revocation is synchronous; do not wait behind a connection. */
+  // ポリシーと識別情報の失効は同期処理で行い、接続を待たせない。
   invalidate(context: DaemonMcpContext): void {
     try {
       this.identity?.assertCurrent();
@@ -489,6 +491,7 @@ function rethrowEnterpriseError(error: unknown): never {
 }
 
 /** Enterprise wire errors never include remote bodies, stderr, URLs or credentials. */
+// エンタープライズの通信用エラーには、リモート側の本文、標準エラー出力、URL、認証情報を含めない。
 export function enterpriseMcpError(error: unknown): string {
   const code = (error as { code?: unknown } | null)?.code;
   switch (code) {

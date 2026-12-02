@@ -13,6 +13,10 @@
  * prompt-cache alignment) and opens `BtwDialog` over it. Without a question,
  * reopens the newest running side question, else the last answer.
  */
+// /btw はメインの会話を中断せずに別の質問をするためのコマンド。
+// 質問があれば btwHistoryStore で１ターン限りの問い合わせを開始し、BtwDialog を開く。
+// プロンプトキャッシュを共有できるよう、親のシステムプロンプト、メッセージ履歴、ツールスキーマを使う。
+// 質問がなければ、実行中のうち最新の質問を開き直し、なければ最後の回答を表示する。
 
 import type { Message } from '@qwen-code/core';
 import { CommandKind, type SlashCommand } from './types.js';
@@ -25,9 +29,9 @@ export const btwCommand: SlashCommand = {
   description:
     'Ask a quick side question without interrupting the main conversation',
   kind: CommandKind.BUILT_IN,
-  autoExecute: false, // autocomplete into prompt, user types question after
-  isSafeConcurrent: true, // can run while agent is busy
-  hideInput: true, // don't show /btw input in conversation feed
+  autoExecute: false, // autocomplete into prompt, user types question after（コマンドをプロンプトに補完し、続けてユーザーが質問を入力する。）
+  isSafeConcurrent: true, // can run while agent is busy（エージェントの処理中にも実行できる。）
+  hideInput: true, // don't show /btw input in conversation feed（/btw の入力は会話の履歴に表示しない。）
   takesArgs: true,
   argumentHint: '[question]',
 
@@ -62,6 +66,8 @@ export const btwCommand: SlashCommand = {
     // The request starts before the dialog opens. If another dialog is open
     // the processor rejects this one, but the question keeps running and a
     // bare /btw shows it later.
+    // ダイアログを開く前に問い合わせを開始する。
+    // 他のダイアログが開いていて表示を拒否されても問い合わせは続き、後で引数なしの /btw から表示できる。
     const cacheSafeQuerySnapshot =
       agentContext?.getCacheSafeQuerySnapshot?.() ?? undefined;
     if (!config)

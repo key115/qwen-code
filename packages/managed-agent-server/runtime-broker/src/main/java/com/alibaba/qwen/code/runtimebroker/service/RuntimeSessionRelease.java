@@ -25,6 +25,9 @@ import static com.alibaba.qwen.code.runtimebroker.service.RuntimeBrokerSupport.u
 /**
  * Session-release CAS transitions and the guarded release sweep, shared by
  * the facade's routine release path and the drain cascade.
+ *
+ * セッション解放の CAS による遷移と、保護された解放走査。窓口の通常の解放経路とドレインの連鎖
+ * 処理が共有する。
  */
 final class RuntimeSessionRelease {
     private final RuntimeBindingRepository bindingRepository;
@@ -91,6 +94,8 @@ final class RuntimeSessionRelease {
             } else {
                 // A negative answer keeps the join but frees the latch, so
                 // the next caller gets a fresh attempt, not this one.
+                // 否定の応答ではすでに参加している呼び出しは維持するが、ラッチは解放する。次の呼び出しはこの
+                // 試行ではなく新しい試行を得る。
                 if (!Boolean.TRUE.equals(result)) {
                     context.releaseAttempt(null);
                 }
@@ -130,12 +135,17 @@ final class RuntimeSessionRelease {
             // the designed state, not a wedge — the run holds its Runtime
             // until it is proven gone, and the answer names the hold so the
             // Harness never mistakes it for the unproven busy below.
+            // 通常の解放では走査は何も停止していないため、処理が動いたまま保持されるのは仕様どおりである。
+            // 実行は消滅が確認されるまで Runtime を保持し、応答はその保持を明示する。これにより Harness
+            // は、下の終了未確認による使用中と取り違えない。
             return failed(conflict("runtime_session_held",
                     "Runtime Session is held by a live background run"));
         }
         // The drain sweep issued each row's stop and settled every end it
         // could prove; what it could not prove keeps its hold — busy is the
         // accurate answer here, never a speculative teardown.
+        // ドレインの走査は各行に停止を要求し、終了を証明できたものをすべて確定した。証明できなかった行は
+        // 保持を続けるので、ここでは使用中が正しい応答である。推測による後始末は行わない。
         return failed(conflict("runtime_session_busy",
                 "Runtime Session has an active background process"));
     }
@@ -152,6 +162,8 @@ final class RuntimeSessionRelease {
             // Active executions are rejected inside the transition's own
             // transaction by beginSessionRelease; only the process-local
             // control check stays here.
+            // アクティブな実行があれば、遷移自身のトランザクション内で beginSessionRelease が拒否する。
+            // ここに残すのはプロセス内の制御操作の検査だけである。
             if (context.hasActiveControl()) {
                 throw conflict("runtime_session_busy",
                         "Runtime Session has an active operation");
@@ -217,6 +229,11 @@ final class RuntimeSessionRelease {
                 // now, but completing this release would free a worker that
                 // is still running a tool, so the retry is only idempotent
                 // once nothing active is left.
+                // すでに RELEASING で永続化された行には、ガード付きの遷移を導入する前のものもある。
+                // 旧版のピアで状態確認と実行の間に処理が受け付けられ、ワーカーの解放が失敗したことがある。
+                // 現在は行ロックのもとで READY であることが受け入れの条件なので、新しい処理は参加できない。
+                // ただし以前から実行中のツールがあれば、そのワーカーを解放しない。解放の再試行が冪等になるの
+                // は、進行中の処理がすべてなくなってからである。
                 if (executionRepository.hasActiveByRuntimeSession(
                         current.getBindingId(),
                         current.getRuntimeGeneration(),
@@ -239,6 +256,9 @@ final class RuntimeSessionRelease {
             // transaction under the Session row lock that admission also
             // takes, so a concurrent Broker process cannot admit into the
             // gap between the check and the CAS.
+            // 状態遷移とアクティブな実行がないことの検査は、受付も使うセッション行のロックを取った 1
+            // トランザクション内でコミットする。これにより、検査と CAS の間に並行する Broker
+            // が実行を受け付けることはない。
             RuntimeSessionRecord updated =
                     bindingRepository.beginSessionRelease(sessionRepository,
                             executionRepository, current);

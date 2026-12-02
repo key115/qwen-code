@@ -50,6 +50,9 @@ public final class BrokerServiceTestAccess {
      * A fake clock beside the publication verifier: the external Shell lane's
      * close and recovery arms are decided by both the durable publication and
      * the claim's lease, so a case has to drive each of them independently.
+     *
+     * 公開の検証処理に加えてテスト用時計を用意する。外部 Shell 経路のクローズと回復は永続化済みの
+     * 公開と操作権のリースの両方に左右されるため、各ケースで二つを独立に制御する必要がある。
      */
     public static RuntimeBrokerService create(HarnessSessionResolver sessionResolver,
             RuntimeProvisioner provisioner, RuntimeTransport transport,

@@ -105,6 +105,9 @@ export async function waitForTuiFirstTurnReady(
  * startup milestones on this monotonic clock so wall-clock corrections cannot
  * invert a settled readiness gate and its parent Runtime-ready milestone.
  */
+// 現在の CLI プロセスの時刻原点からの経過ミリ秒。
+// 起動の節目の累積時間をこの単調時計で計測し、実時間の補正で準備完了の
+// 判定と親ランタイムの準備完了時点の前後が逆転するのを防ぐ。
 export function getMonotonicStartupElapsedMs(): number {
   return Math.max(0, Math.round(performance.now()));
 }

@@ -17,7 +17,7 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
-/** Public AgentDefinition routes (D8a): immutable, tenant-scoped revisions. */
+/** Public AgentDefinition routes (D8a): immutable, tenant-scoped revisions. （AgentDefinition の公開ルート（D8a）。リビジョンはテナント単位で、一度作成したら変更できない。） */
 @RestController
 @RequestMapping("/v1/agents")
 public class AgentDefinitionController {

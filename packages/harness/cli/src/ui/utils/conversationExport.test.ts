@@ -92,6 +92,7 @@ describe('conversationExport', () => {
       ];
 
       // Load the renderer first so only the export opt-out keeps the source.
+      // レンダラーを先に読み込み、エクスポートを無効にする設定だけが元の内容を維持する条件になるようにする。
       await loadMermaidRenderer();
       const result = await renderMessagesToPlainText(
         messages,
@@ -190,6 +191,8 @@ describe('conversationExport', () => {
       );
       expect(result).toContain('Let me read that file.');
       // Tool name should appear in some form (the exact format depends on UI rendering)
+      // ツール名が何らかの形で現れること。
+      // 正確な書式は UI の描画によって決まる。
       expect(result).toContain('Read');
     });
 
@@ -211,6 +214,7 @@ describe('conversationExport', () => {
         createMockSettings(),
       );
       // XML tags should NOT appear in output
+      // 出力に XML タグが含まれないこと。
       expect(result).not.toContain('<command-name>');
       expect(result).not.toContain('<command-message>');
       expect(result).not.toContain('<command-args>');

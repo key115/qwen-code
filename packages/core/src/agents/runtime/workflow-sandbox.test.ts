@@ -34,21 +34,21 @@ vi.mock('acorn-walk', async (importOriginal) => {
 type Opts = Partial<SandboxOptions>;
 type Dispatch = SandboxOptions['dispatch'];
 
-/** A bare sandbox: no args, a dispatch answering 'ignored', then `opts`. */
+/** A bare sandbox: no args, a dispatch answering 'ignored', then `opts`. （引数を持たず、ディスパッチが 'ignored' と応答する最小構成のサンドボックスに、最後に `opts` を適用します。） */
 const sb = (opts: Opts = {}) =>
   createWorkflowSandbox({
     args: undefined,
     dispatch: async () => 'ignored',
     ...opts,
   });
-/** Runs `script` in a fresh {@link sb} sandbox. */
+/** Runs `script` in a fresh {@link sb} sandbox. （新しい {@link sb} サンドボックスで `script` を実行します。） */
 const runIn = (script: string, opts?: Opts) => sb(opts).run(script);
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 const rejecting =
   (message: string): Dispatch =>
   () =>
     Promise.reject(new Error(message));
-/** The rejection `script` settles with, in a fresh sandbox. */
+/** The rejection `script` settles with, in a fresh sandbox. （新しいサンドボックスで `script` を実行し、拒否された理由を返します。） */
 const rejectionOf = async (script: string) =>
   (await runIn(script).catch((e: unknown) => e)) as Error;
 
@@ -61,7 +61,7 @@ const DESCRIPTION_ERROR = /^meta\.description must be a non-empty string$/;
 const INVALID_META = /invalid meta object literal/;
 const TERMINATED =
   'Workflow subagent x did not complete (terminate mode: CANCELLED).';
-/** Awaits `slow` before consuming the `flaky` dispatch's rejection. */
+/** Awaits `slow` before consuming the `flaky` dispatch's rejection. （`slow` を待ってから、`flaky` ディスパッチの拒否を受け取ります。） */
 const CONSUME_FLAKY_LATE = `
   const p = agent('flaky');
   await agent('slow');
@@ -72,7 +72,7 @@ const notConsumed = (m: string) =>
 const notHandled = (m: string) =>
   `dispatch failed (rejection not handled): ${m}`;
 
-/** Host-side parallel / pipeline impls; both resolve with HOST-realm arrays. */
+/** Host-side parallel / pipeline impls; both resolve with HOST-realm arrays. （ホスト側の parallel と pipeline の実装です。どちらもホストの実行領域に属する配列を返して完了します。） */
 const parallelAll: SandboxOptions['parallel'] = async (thunks) =>
   Promise.all(thunks.map((t) => t()));
 const pipelineSeq: SandboxOptions['pipeline'] = async (items, ...stages) => {
@@ -115,17 +115,20 @@ async function expectSealed(ctor: string, opts?: Opts, setup?: string) {
 /**
  * Runs a script in a fresh sandbox; returns its result, logs and phases.
  * Curried so the (often multi-line) script is the call's only argument.
+ *
+ * 日本語
+ * 新しいサンドボックスでスクリプトを実行し、結果、ログ、フェーズを返します。複数行になりやすいスクリプトを呼び出し時の唯一の引数にできるよう、関数をカリー化しています。
  */
 const traceWith = (opts?: Opts) => async (script: string) => {
   const sandbox = sb(opts);
   const result = await sandbox.run(script);
   return { result, logs: sandbox.getLogs(), phases: sandbox.getPhases() };
 };
-/** Awaits the run of `script` to reject with `error`. */
+/** Awaits the run of `script` to reject with `error`. （`script` の実行が `error` で拒否されるのを待ちます。） */
 const rejects = (script: string, error: RegExp | string, opts?: Opts) =>
   expect(runIn(script, opts)).rejects.toThrow(error);
 
-/** Runs `script`; dispatch records each call and answers `reply(prompt)`. */
+/** Runs `script`; dispatch records each call and answers `reply(prompt)`. （`script` を実行します。ディスパッチは各呼び出しを記録し、`reply(prompt)` で応答します。） */
 async function runRecording(
   script: string,
   reply: (prompt: string) => string | object = () => 'done',
@@ -139,7 +142,7 @@ async function runRecording(
   });
   return { result, calls, opts: calls.map((c) => c.opts) };
 }
-/** One `agent("x", { <option> })` call; its result and the opts dispatch saw. */
+/** One `agent("x", { <option> })` call; its result and the opts dispatch saw. （`agent("x", { <option> })` を 1 回呼び、その結果とディスパッチが受け取ったオプションを返します。） */
 async function agentWith(option: string) {
   const { result, opts } = await runRecording(
     `return await agent("x", { ${option} });`,
@@ -150,6 +153,9 @@ async function agentWith(option: string) {
 /**
  * Asserts `script` is refused with `message` before any dispatch and, when
  * `phases` is given, that the refusal left exactly those phases.
+ *
+ * 日本語
+ * ディスパッチ前に `script` が `message` で拒否されることを確認します。`phases` を指定した場合は、拒否後に残ったフェーズが指定どおりであることも確認します。
  */
 async function expectRefused(
   script: string,
@@ -163,7 +169,7 @@ async function expectRefused(
   expect(dispatch).not.toHaveBeenCalled();
 }
 
-/** Awaits `body` while collecting process-level unhandled rejections. */
+/** Awaits `body` while collecting process-level unhandled rejections. （プロセスで処理されなかった Promise の拒否を収集しながら、`body` の完了を待ちます。） */
 async function captureUnhandled(body: () => Promise<unknown>) {
   const unhandled: unknown[] = [];
   const onUnhandled = (reason: unknown) => {
@@ -177,7 +183,7 @@ async function captureUnhandled(body: () => Promise<unknown>) {
   }
   return unhandled;
 }
-/** {@link traceWith}, capturing unhandled rejections through `settleMs`. */
+/** {@link traceWith}, capturing unhandled rejections through `settleMs`. （{@link traceWith} と同様に、`settleMs` が経過するまで未処理の拒否を収集します。） */
 const captureWith =
   (opts: Opts, settleMs = 10) =>
   async (script: string) => {
@@ -190,7 +196,7 @@ const captureWith =
     return { result, unhandled, logs: sandbox.getLogs() };
   };
 
-/** A dispatch whose calls stay pending until the test settles them. */
+/** A dispatch whose calls stay pending until the test settles them. （テストが明示的に完了させるまで、各呼び出しを保留するディスパッチです。） */
 function pendingDispatch() {
   const calls: Array<{
     resolve: (v: string) => void;
@@ -201,7 +207,7 @@ function pendingDispatch() {
   return { dispatch, calls };
 }
 
-/** Asserts `run` is still unsettled one macrotask from now. */
+/** Asserts `run` is still unsettled one macrotask from now. （マクロタスクが 1 つ経過しても `run` が決着していないことを確認します。） */
 async function expectPending(run: Promise<unknown>) {
   let settled = false;
   const settle = () => {
@@ -215,6 +221,9 @@ async function expectPending(run: Promise<unknown>) {
 /**
  * The production teardown error (a real aborted scheduler job, not a literal)
  * so a change to abortError()'s message turns the tests using it red.
+ *
+ * 日本語
+ * 本番の後始末で生じるエラーを使います。実際にスケジューラーのジョブを中止して取得するので、abortError() のメッセージを変更すれば、このエラーに依存するテストが失敗します。
  */
 async function abortedJob() {
   const controller = new AbortController();
@@ -226,7 +235,7 @@ async function abortedJob() {
   return { scheduler, teardownError };
 }
 
-/** Extracts from a script whose meta is `literal`, followed by `return 1`. */
+/** Extracts from a script whose meta is `literal`, followed by `return 1`. （meta が `literal` で、その後に `return 1` が続くスクリプトからメタデータを抽出します。） */
 const extractFrom = (literal: string) => () =>
   extractAndStripMeta(`export const meta = ${literal}\nreturn 1`);
 
@@ -284,6 +293,11 @@ phase("plan")`;
   // T16 (Round 1 review Suggestion): line comments must skip their contents,
   // stray quotes and braces included, or an `it's a plan` comment opens a
   // phantom string literal that walks to EOF.
+  //
+  // 日本語
+  // T16（第 1 回レビューの提案）。行コメントは途中に引用符や波括弧があっても、
+  // 内容をすべて読み飛ばす必要があります。そうしないと、`it's a plan` というコメントを
+  // 文字列リテラルの始まりと誤認し、ファイル末尾まで読み進めてしまいます。
   it('handles single-line comments inside meta object', () => {
     const src = `export const meta = {
   // it's the plan
@@ -312,6 +326,9 @@ return 42`;
   });
 
   // T16: regex literals shouldn't be parsed as division on `/`.
+  //
+  // 日本語
+  // T16。正規表現リテラルを、`/` を使った除算と誤認しないことを確認します。
   it('handles regex literals in meta values', () => {
     const src = `export const meta = { name: 'x', pattern: /\\{[a-z]+\\}/g }
 return 1`;
@@ -321,6 +338,11 @@ return 1`;
   // T9 / T17 (Round 1 review Critical): unmatched meta braces must throw, not
   // silently delete the script — the old `""` made the workflow appear to
   // succeed while returning nothing.
+  //
+  // 日本語
+  // T9/T17（第 1 回レビューの重大な指摘）。meta の波括弧が対応しない場合は例外を送出します。
+  // 以前は空文字列 `""` を返してスクリプト全体が通知もなく消え、
+  // 何も返さないままワークフローが成功したように見えていました。
   it('throws on unbalanced meta braces (does not silently delete script)', () =>
     expect(() => stripExportMeta(`export const meta = { name: 'x'`)).toThrow(
       /unbalanced/i,
@@ -334,6 +356,11 @@ return 1`;
   // T33 (PR #4732 R4): the regex anchors at file start, not every line start;
   // otherwise a template literal containing `\nexport const meta = {\n`
   // false-matches and the brace-walker corrupts the string body.
+  //
+  // 日本語
+  // T33（PR #4732 R4）。正規表現は各行の先頭ではなく、ファイルの先頭に固定します。
+  // そうしないと、テンプレートリテラルに含まれる `\nexport const meta = {\n` にも
+  // 誤って一致し、波括弧の走査で文字列の内容を壊してしまいます。
   it('does not strip an export const meta declaration inside a template literal (T33)', () => {
     const src = `const banner = \`
 export const meta = { name: 'fake' }
@@ -350,6 +377,9 @@ return x;`;
   });
 
   // Sanity: leading whitespace at file start is still tolerated.
+  //
+  // 日本語
+  // ファイル先頭の空白を引き続き許容することも確認します。
   it('strips export const meta even with leading whitespace/newlines (T33)', () => {
     const src = `\n\n  export const meta = { name: 'x' }\nphase("plan")\nreturn 1`;
     expect(stripExportMeta(src).trim()).toBe(`phase("plan")\nreturn 1`);
@@ -358,6 +388,11 @@ return x;`;
   // Reported in PR #12245 review: the anchor must tolerate every
   // whitespace spelling Claude Code accepts (`export  const`,
   // `export const meta=`, tabs and newlines around `=`).
+  //
+  // 日本語
+  // PR #12245 のレビューで指摘されたとおり、先頭での照合では、
+  // Claude Code が受け付けるすべての空白の使い方を許容します。`export  const`、
+  // `export const meta=` のほか、`=` の前後のタブや改行も対象です。
   it.each([
     [
       'single space',
@@ -393,6 +428,11 @@ describe('extractAndStripMeta', () => {
   // P4: extracts `export const meta = {...}` into a typed object AND strips
   // it from the source (same brace-walker as stripExportMeta). `meta: null`
   // without a declaration; throws when one is present but malformed.
+  //
+  // 日本語
+  // P4。`export const meta = {...}` を型付きのオブジェクトに取り出し、同時に
+  // stripExportMeta と同じ波括弧の走査でソースから取り除きます。宣言がなければ `meta: null` となり、
+  // 宣言があって形式が正しくなければ例外を送出します。
   it('returns meta: null and unchanged source when no meta declaration', () => {
     const src = `phase("plan")\nreturn 1`;
     const { stripped, meta } = extractAndStripMeta(src);
@@ -407,7 +447,7 @@ describe('extractAndStripMeta', () => {
     expect(meta).toEqual({ name: 'demo', description: 'a demo workflow' });
   });
 
-  /** Carries every optional field: whenToUse, and phases with detail / model. */
+  /** Carries every optional field: whenToUse, and phases with detail / model. （省略可能なフィールドもすべて含めます。whenToUse のほか、phases 内の detail と model が対象です。） */
   const FULL_META = `export const meta = {
       name: 'multi',
       description: 'multi-phase',
@@ -460,6 +500,11 @@ describe('extractAndStripMeta', () => {
   // Security regression: meta is parsed, not executed, so an identifier is
   // not "resolved to undefined" or "not found" — the grammar does not admit
   // it. Pinned for an unknown identifier and the `args` bridge global.
+  //
+  // 日本語
+  // セキュリティ上の回帰を確認します。meta は構文解析するだけで実行しないため、識別子を
+  // 「undefined に解決した」「見つからなかった」とは扱いません。文法で識別子を許容していません。
+  // 未知の識別子と、ブリッジが公開するグローバル変数 `args` の両方で確認します。
   it('rejects meta that references an unknown identifier', () =>
     expect(extractFrom(`{ name: totallyUnknown, description: 'd' }`)).toThrow(
       INVALID_META,
@@ -468,6 +513,11 @@ describe('extractAndStripMeta', () => {
   // Security regression: with no evaluation there is no scope to reach out
   // of — neither the bridge globals (`args` / `agent` / `phase` / `log` / …)
   // nor host primitives like `process` and `require`.
+  //
+  // 日本語
+  // セキュリティ上の回帰を確認します。式を評価しないため、外部のスコープを参照することはありません。
+  // ブリッジのグローバル変数（`args`、`agent`、`phase`、`log` など）も、
+  // ホストの機能である `process` や `require` も参照できません。
   it('meta source cannot reference a workflow-sandbox bridge global (args)', () =>
     expect(extractFrom(`{ name: args.x, description: 'd' }`)).toThrow(
       INVALID_META,
@@ -521,6 +571,10 @@ describe('extractAndStripMeta', () => {
       ).toThrow(INVALID_META);
       // Let any rejection a previous implementation would have scheduled
       // reach the handler before asserting none arrived.
+      //
+      // 日本語
+      // 以前の実装なら発生していた拒否があればハンドラーに届くだけの時間を置いてから、
+      // 何も届かなかったことを確かめます。
       await new Promise((resolve) => setImmediate(resolve));
     });
     expect(unhandled).toEqual([]);
@@ -540,6 +594,12 @@ describe('extractAndStripMeta', () => {
   // ['X','X'] while the registry's onPhaseStarted deduped to ['X'], so the
   // terminal and live UI diverged. Deduping here makes the sandbox the single
   // source of truth, so the safePhase / phase() docstring is honest.
+  //
+  // 日本語
+  // P4 第 7 回（wenshao）。`phase('X'); phase('X')` を実行すると、以前は outcome.phases が
+  // ['X','X'] になり、レジストリの onPhaseStarted は重複を除いて ['X'] を返していました。
+  // そのためターミナルとライブ UI の表示が食い違いました。サンドボックス側で重複を除き、双方の基準とすることで、
+  // 実際の動作が safePhase と phase() の説明に一致します。
   it('consecutive identical phase titles dedup at the sandbox layer', async () => {
     const { phases } = await traceWith()(
       `phase('X'); phase('X'); phase('Y'); phase('X'); return 1`,
@@ -552,6 +612,11 @@ describe('extractAndStripMeta', () => {
   // Refusing is a deliberate narrowing, not a regression: a spread means
   // "evaluate and merge", which meta no longer does, and a literal cannot be
   // cyclic. The message names the rule so authors know what to write.
+  //
+  // 日本語
+  // ここで拒否するのは、受理する形式を意図的に絞ったためです。スプレッド構文には
+  // 値を評価してマージする必要がありますが、meta では評価を行いません。リテラルは
+  // 循環参照も持てません。何を書けばよいか作者に分かるよう、メッセージに規則を示します。
   it('refuses a spread in meta rather than evaluating it', () => {
     const src = `export const meta = {
       name: 'x',
@@ -593,6 +658,11 @@ describe('createWorkflowSandbox', () => {
   // FIX-C6 (UP-2-I1): Date.now() throws (the binary's static-reject intent,
   // like Math.random); the old sentinel let scripts silently compute wrong
   // durations.
+  //
+  // 日本語
+  // FIX-C6（UP-2-I1）。Date.now() は Math.random と同様、バイナリが静的に拒否する意図に沿って例外を送出します。
+  // 以前の番兵値では、エラーを知らせないままスクリプトが誤った
+  // 経過時間を算出していました。
   it('Date.now() throws inside sandbox', () =>
     rejects(`return Date.now()`, /Date\.now/));
 
@@ -604,6 +674,10 @@ describe('createWorkflowSandbox', () => {
 
   // P4: meta is extracted before the body runs and exposed via getMeta();
   // the body sees the stripped source.
+  //
+  // 日本語
+  // P4。本文の実行前に meta を抽出し、getMeta() から参照できるようにします。
+  // 本文の実行には meta 宣言を除いたソースを使います。
   it('getMeta() returns null when no export const meta declaration', async () => {
     const sandbox = sb();
     await sandbox.run(`return 42`);
@@ -629,6 +703,10 @@ describe('createWorkflowSandbox', () => {
 
 // Security PoC tests — every known realm-escape vector must yield
 // 'undefined' / safe values rather than the host `process` object.
+//
+// 日本語
+// セキュリティの検証では、既知のすべてのケースで隔離を維持し、ホストの process オブジェクトを公開しないことを確認します。
+// 期待される結果は 'undefined' または安全な値です。
 describe('createWorkflowSandbox security', () => {
   // Round 1 (PR #4732): all globals are built in the vm realm by an init
   // script, so `args.constructor.constructor` is vm-realm Function, which
@@ -677,6 +755,11 @@ describe('createWorkflowSandbox security', () => {
   // T13 (Round 1 review Suggestion): the `[key: string]: unknown` index
   // signature lets typos like `scema` past TypeScript; the runtime allowlist
   // throws on any unknown opt name.
+  //
+  // 日本語
+  // T13（第 1 回レビューの提案）。`[key: string]: unknown` というインデックス
+  // シグネチャでは、`scema` のようなタイプミスを TypeScript が検出できません。実行時の許可リストで
+  // 未知のオプション名をすべて拒否し、例外を送出します。
   it('agent() rejects unknown opts (typo guard)', () =>
     rejects(
       `return agent("hi", { scema: { type: 'object' } });`,
@@ -686,6 +769,11 @@ describe('createWorkflowSandbox security', () => {
   // T2 (Round 1 review Critical): null-proto args (`setPrototypeOf(out,
   // null)`) broke for...of / .map / .forEach / spread / destructuring; args
   // now come from vm-realm `JSON.parse` and keep vm-realm Array.prototype.
+  //
+  // 日本語
+  // T2（第 1 回レビューの重大な指摘）。以前は args のプロトタイプを setPrototypeOf(out, null) で外していたため、
+  // for...of、.map、.forEach、スプレッド構文、分割代入が動作しませんでした。現在の args は
+  // VM 側の `JSON.parse` で生成し、その実行領域の Array.prototype を保持します。
   it('array args support for...of iteration', async () => {
     const result = await sb({ args: [1, 2, 3] }).run(
       `let sum = 0; for (const x of args) sum += x; return sum;`,
@@ -710,6 +798,9 @@ describe('createWorkflowSandbox security', () => {
   });
 
   // Nested-object args also iterate correctly via Object.entries / keys.
+  //
+  // 日本語
+  // オブジェクトが入れ子になった args も、Object.entries や keys で正しく列挙できます。
   it('object args support Object.keys / entries / spread', async () => {
     const result = await sb({ args: { a: 1, b: 2, c: 3 } }).run(`
       const keys = Object.keys(args);
@@ -734,14 +825,23 @@ describe('createWorkflowSandbox security', () => {
     probeHost('phase.constructor.constructor'));
 
   // SEC-C2: vm timeout kills a synchronous infinite loop within 30s.
+  //
+  // 日本語
+  // SEC-C2。VM のタイムアウトにより、同期的な無限ループが 30 秒以内に終了することを確認します。
   it('synchronous infinite loop is aborted by vm timeout', async () => {
     await rejects(`while(true){}`, /Script execution timed out/i);
-  }, 35_000); // wall clock for the test itself
+  }, 35_000); // wall clock for the test itself（テスト自体の実経過時間の上限です。）
 
   // P3 (PR #5xxx): schema / model / agentType / isolation pass through; the
   // dispatch surfaces "agent type not found", "isolation:'remote' is not
   // available in this build" and the StructuredOutput contract. Only invalid
   // isolation modes are still refused here (security regression above).
+  //
+  // 日本語
+  // P3（PR #5xxx）。schema、model、agentType、isolation はディスパッチに渡します。
+  // ディスパッチ側では "agent type not found" や "isolation:'remote' is not
+  // available in this build" というエラーを伝え、StructuredOutput の仕様を扱います。
+  // ここで引き続き拒否するのは、不正な isolation モードだけです（前述のセキュリティ回帰テスト参照）。
   it('agent({schema}) is passed through to dispatch in P3', async () => {
     const { result, calls } = await runRecording(
       `return await agent("hi", { schema: { type: "object", properties: { ok: { type: "boolean" } } } });`,
@@ -750,10 +850,16 @@ describe('createWorkflowSandbox security', () => {
     expect(calls).toHaveLength(1);
     expect(calls[0].opts.schema).toBeDefined();
     // Result is the revived object payload.
+    //
+    // 日本語
+    // 結果は、復元したオブジェクトのペイロードです。
     expect(result).toEqual({ ok: true, echoed: 'hi' });
   });
 
   // UP-C1: agent({phase}) is honored — pushed to the phases array.
+  //
+  // 日本語
+  // UP-C1。agent({phase}) の指定に従い、フェーズを配列に追加します。
   it('agent() honors opts.phase by appending to phases', async () => {
     const { result, phases } = await traceWith({
       dispatch: async (_p, opts) => `done:${opts.phase ?? 'no-phase'}`,
@@ -764,6 +870,10 @@ describe('createWorkflowSandbox security', () => {
 
   // effort is validated and normalized on the revived copy, so the host (and
   // the resume key) sees one canonical tier for every alias /effort accepts.
+  //
+  // 日本語
+  // 復元したコピー上で effort を検証、正規化します。これにより /effort が受け付ける各別名に対し、
+  // ホストと再開キーには同じ正規のレベルが渡ります。
   it('agent({effort}) hands the host the canonical tier', async () => {
     const { opts } = await runRecording(`
       await agent("a", { effort: "high" });
@@ -790,6 +900,10 @@ describe('createWorkflowSandbox security', () => {
 
   // Order and duplicates are not part of what the list means, so they must
   // not reach the resume key; an empty list denies nothing and is dropped.
+  //
+  // 日本語
+  // 順序や重複はリストの意味に影響しないため、再開キーにも反映しません。
+  // 空のリストは何も拒否しないので省きます。
   it('agent({disallowedTools}) hands the host a sorted, de-duplicated list', async () => {
     const { opts } = await runRecording(`
       await agent("a", { disallowedTools: ["write_file", "run_shell_command", "write_file"] });
@@ -819,6 +933,11 @@ describe('createWorkflowSandbox security', () => {
   // The allowlist gets the deny list's normalization: one built-in named two
   // ways, or the same tools in another order, is one resume key. Other names
   // reach the host as written.
+  //
+  // 日本語
+  // 許可リストにも拒否リストと同じ正規化を適用します。組み込みツールを別名で指定しても、
+  // 同じツール群を別順で列挙しても、再開キーは同じです。そのほかの名前は
+  // 入力どおりにホストへ渡します。
   it('agent({tools}) hands the host a sorted, de-duplicated list of names', async () => {
     const { opts } = await runRecording(`
       await agent("a", { tools: ["run_shell_command", "ReadFile", "Shell"] });
@@ -833,6 +952,9 @@ describe('createWorkflowSandbox security', () => {
   });
 
   // Unlike an empty deny list, an empty allowlist would leave nothing to call.
+  //
+  // 日本語
+  // 空の拒否リストと異なり、空の許可リストでは呼び出せるツールが 1 つもなくなります。
   it.each([['"read_file"'], ['[]'], ['[""]'], ['[" read_file"]'], ['[42]']])(
     'agent({tools: %s}) is rejected before dispatch',
     (literal) =>
@@ -858,6 +980,9 @@ describe('createWorkflowSandbox security', () => {
   );
 
   // The refused entry is script-controlled and echoed in the message.
+  //
+  // 日本語
+  // 拒否された項目はスクリプトが指定した値で、メッセージにも表示されます。
   it('strips control characters from an echoed tools entry', async () => {
     const { message } = await rejectionOf(
       `return agent("x", { tools: ["mcp\u0085__srv__*"] });`,
@@ -868,6 +993,10 @@ describe('createWorkflowSandbox security', () => {
 
   // A rejected call must leave no phase behind: the phase is recorded only
   // after every option gate has passed.
+  //
+  // 日本語
+  // 拒否した呼び出しのフェーズを残してはいけません。すべてのオプションの
+  // 検証を通過してからフェーズを記録します。
   it.each([
     ['effort: "turbo"', /unknown effort tier/],
     ['disallowedTools: "edit"', /must be an array/],
@@ -893,6 +1022,10 @@ describe('createWorkflowSandbox security', () => {
 
   // Built-in display names become tool names before the resume key is
   // derived, so renaming Edit to edit keeps the cache; MCP patterns pass as is.
+  //
+  // 日本語
+  // 再開キーの生成前に組み込みツールの表示名をツール名へ変換するので、
+  // Edit を edit に書き換えてもキャッシュは維持されます。MCP のパターンはそのまま渡します。
   it('hands the host built-in deny names as tool names', async () => {
     const { opts } = await runRecording(
       `return agent("a", { disallowedTools: ["Edit", "edit", "WriteFile", "mcp__github"] });`,
@@ -903,18 +1036,24 @@ describe('createWorkflowSandbox security', () => {
   });
 
   // SEC-I2: log() must cap at MAX_LOG_LINES and add a truncation marker.
+  //
+  // 日本語
+  // SEC-I2。log() は MAX_LOG_LINES で行数を制限し、打ち切ったことを示す印を追加します。
   it('log() caps at MAX_LOG_LINES with a truncation marker', async () => {
     const emitted: string[] = [];
     const { logs } = await traceWith({
       emitter: { logAppended: (line) => emitted.push(line) },
     })(`for (let i = 0; i < 10100; i++) log(i); return 0;`);
-    expect(logs.length).toBe(10_001); // 10_000 entries + 1 truncation marker
+    expect(logs.length).toBe(10_001); // 10_000 entries + 1 truncation marker（内訳はエントリ 10_000 件と打ち切りを示す印 1 件です。）
     expect(logs[10_000]).toMatch(/truncated/);
     expect(emitted.at(-1)).toBe(logs[10_000]);
   });
 
   // FIX-C5 (SEC-2-I1): same cap for the phases array — protects the host
   // from `for(let i=0;i<1e6;i++) phase("p"+i)` style memory bombs.
+  //
+  // 日本語
+  // FIX-C5（SEC-2-I1）。ホストを保護するため、フェーズの配列にも同様の上限を設けます。
   it('phase() caps at MAX_PHASE_ENTRIES with a truncation marker', async () => {
     const { phases } = await traceWith()(
       `for (let i = 0; i < 10100; i++) phase("p"+i); return 0;`,
@@ -956,6 +1095,9 @@ describe('createWorkflowSandbox security', () => {
   // FIX-D (Round 3 TST-C1): Math.abs.constructor reached host Function; now
   // Math.abs is vm-realm, so its constructor cannot see host process.
   // Whether the probe throws or answers 'undefined', no host info leaks.
+  //
+  // 日本語
+  // 確認時に例外となった場合も 'undefined' が返った場合も、ホストの情報が漏れないことを確認します。
   it('Math.abs.constructor cannot reach host process', async () => {
     const result = await probeHost('Math.abs.constructor', {}, '', `'threw'`);
     expect(['undefined', 'threw']).toContain(result);
@@ -1015,6 +1157,9 @@ describe('createWorkflowSandbox security', () => {
   // T23 (PR #4732 R2): the vm `timeout` is sync-only — `return new Promise(()
   // => {})` disarms it at the first `await` and hangs forever. A Promise.race
   // wall clock rejects after maxWallClockMs (tiny here for a fast test).
+  //
+  // 日本語
+  // Promise.race による実時間のタイムアウトは maxWallClockMs 後に拒否されます。テストを短時間で終えるため、ここでは小さい値を使います。
   it('rejects an async never-resolving Promise via wall-clock timeout', () =>
     rejects(HANG, OVER_100, { maxWallClockMs: 100 }));
 
@@ -1027,6 +1172,11 @@ describe('createWorkflowSandbox security', () => {
   // T40 (PR #4732 R4): after R2's timer fires, in-flight subagents (on the
   // dispatch signal) run on until max_time_minutes; `abortOnTimeout` lets the
   // caller link wall-clock fires to dispatch-signal aborts.
+  //
+  // 日本語
+  // T40（PR #4732 R4）。R2 のタイマーが発火しても、ディスパッチのシグナルで動作中の
+  // サブエージェントは max_time_minutes まで継続していました。`abortOnTimeout` により、
+  // 呼び出し元は実時間のタイムアウトをディスパッチのシグナルの中止に連動させられます。
   it('aborts the abortOnTimeout controller when wall-clock timeout fires (T40)', async () => {
     const abortOnTimeout = new AbortController();
     const sandbox = sb({ maxWallClockMs: 100, abortOnTimeout });
@@ -1037,6 +1187,10 @@ describe('createWorkflowSandbox security', () => {
 
   // T40 sibling: normal completion must NOT abort the controller — the
   // caller cleans up in its finally block.
+  //
+  // 日本語
+  // T40 の関連ケース。正常終了時はコントローラーを中止しません。
+  // 呼び出し元が finally ブロックで後始末します。
   it('does not abort the abortOnTimeout controller on normal completion (T40)', async () => {
     const abortOnTimeout = new AbortController();
     const result = await runIn(`return 42`, {
@@ -1048,6 +1202,9 @@ describe('createWorkflowSandbox security', () => {
   });
 
   // T23: env var override is honored when no explicit opt is passed.
+  //
+  // 日本語
+  // T23。オプションを明示しなかった場合は環境変数による上書きを適用します。
   it('QWEN_CODE_MAX_WORKFLOW_SECONDS env var sets the wall-clock cap', async () => {
     process.env['QWEN_CODE_MAX_WORKFLOW_SECONDS'] = '0.1';
     try {
@@ -1060,6 +1217,11 @@ describe('createWorkflowSandbox security', () => {
   // Pause-aware watchdog: `paused` means no dispatch in flight or issued, so
   // paused time must not burn the budget or let the timer kill the run
   // mid-pause (no resume possible while the UI promises "press p to resume").
+  //
+  // 日本語
+  // 一時停止を考慮する監視タイマーです。`paused` ではディスパッチが進行中でも新規発行中でもないので、
+  // 一時停止中の時間は予算から差し引かず、タイマーによって途中で終了させてもいけません。
+  // 終了すれば、UI に「press p to resume」と表示されているのに再開できなくなるためです。
   it('suspends the wall-clock watchdog while the scheduler is paused', async () => {
     const scheduler = new WorkflowDispatchScheduler(1);
     const run = runIn(HANG, { maxWallClockMs: 100, scheduler });
@@ -1067,6 +1229,10 @@ describe('createWorkflowSandbox security', () => {
     expect(scheduler.pause()).toBe(true);
     // Wait out the whole budget while paused — pre-fix the watchdog fired
     // mid-pause and rejected the run.
+    //
+    // 日本語
+    // 一時停止したまま予算の全時間が経過するのを待ちます。修正前は監視タイマーが
+    // 一時停止中に発火し、実行が拒否されました。
     await sleep(150);
     await expectPending(run);
 
@@ -1080,6 +1246,10 @@ describe('createWorkflowSandbox security', () => {
     const sandbox = sb({ dispatch, maxWallClockMs: 200, scheduler });
     // Consume most of the budget BEFORE pausing; only the banked remainder
     // may fire after resume.
+    //
+    // 日本語
+    // 一時停止前に大半の予算を消費します。再開後に使えるのは、
+    // 一時停止時点で残っていた時間だけです。
     const run = sandbox.run(`await agent('a'); ${HANG}`);
     await vi.waitFor(() => expect(calls[0]).toBeDefined());
     await sleep(120);
@@ -1095,6 +1265,11 @@ describe('createWorkflowSandbox security', () => {
     // The banked remainder (~80 ms) fires promptly; a fresh full budget
     // (200 ms) would overshoot the upper bound, and a pause-duration
     // deduction would fire before the lower bound.
+    //
+    // 日本語
+    // 残り時間（約 80 ms）が経過すると速やかに発火します。予算全体を新たに付与すると
+    // （200 ms）期待する上限を超え、一時停止中の時間も差し引くと
+    // 期待する下限より前に発火します。
     expectWithinLatencyBudget(Date.now() - resumedAt, 150);
     expect(Date.now() - resumedAt).toBeGreaterThan(40);
   });
@@ -1103,6 +1278,11 @@ describe('createWorkflowSandbox security', () => {
     // R11-19: other watchdog tests cover one pause→resume cycle; multi-cycle
     // relies on resume() clearing the paused flag (pause() early-returns while
     // set), so a second pause must suspend again without settling the run.
+    //
+    // 日本語
+    // R11-19。他の監視タイマーのテストは一時停止から再開までの 1 サイクルを扱います。複数サイクルでは
+    // resume() が停止フラグを解除する必要があります。フラグが立っている間は pause() がすぐに戻るためです。
+    // 2 度目の一時停止でも、実行を終了させずにタイマーを再び止められることを確認します。
     const scheduler = new WorkflowDispatchScheduler(1);
     const run = runIn(HANG, { maxWallClockMs: 100, scheduler });
     await sleep(20);
@@ -1117,6 +1297,10 @@ describe('createWorkflowSandbox security', () => {
     expect(scheduler.pause()).toBe(true);
     // Wait out the (remaining) budget inside the SECOND pause — pre-fix the
     // watchdog stayed armed and killed the run mid-pause.
+    //
+    // 日本語
+    // 2 度目の一時停止中に残り予算の時間が経過するのを待ちます。修正前は
+    // 監視タイマーが動いたままとなり、一時停止中に実行を終了させていました。
     await sleep(200);
     await expectPending(run);
 
@@ -1128,10 +1312,19 @@ describe('createWorkflowSandbox security', () => {
     // `pausing` = a dispatch still doing real work, the exact hang the
     // backstop exists for; suspending there would leave it unbounded (and
     // resume() returns false in `pausing`, so the backstop could not re-arm).
+    //
+    // 日本語
+    // `pausing` は、ディスパッチがまだ実際の処理を行っている状態です。その処理が止まる場合に備えるための
+    // 監視なので、ここで監視を停止すると時間に上限がなくなります。
+    // `pausing` 中は resume() が false を返すため、それを使って監視を再開することもできません。
     const scheduler = new WorkflowDispatchScheduler(1);
     const run = runIn(`await agent('a');`, {
       // Route through the scheduler like the orchestrator does so the hung
       // thunk counts as in-flight and the pause parks in `pausing`.
+      //
+      // 日本語
+      // オーケストレーターと同様にスケジューラーを経由させます。これにより処理が進まない関数も
+      // 実行中として数えられ、一時停止への移行は `pausing` で待機します。
       dispatch: () => scheduler.run(() => new Promise<string>(() => {})),
       maxWallClockMs: 100,
       scheduler,
@@ -1147,6 +1340,12 @@ describe('createWorkflowSandbox security', () => {
     // no scheduler transition, so settlement waited for the watchdog to re-arm
     // with its banked remainder — a cancelled run refusing to end that long.
     // The abort now settles it immediately; the re-arm stays as a backstop.
+    //
+    // 日本語
+    // 一時停止した実行をキャンセルするとコントローラーは中止されますが、abortPending() は
+    // スケジューラーの状態遷移を発行しません。以前は監視タイマーが残り時間で再開するまで
+    // 決着せず、キャンセルした実行がその間終了しませんでした。
+    // 現在は中止と同時に決着し、タイマーの再設定は予備の保護として残ります。
     vi.useFakeTimers();
     const scheduler = new WorkflowDispatchScheduler(1);
     const abortOnTimeout = new AbortController();
@@ -1186,12 +1385,20 @@ describe('createWorkflowSandbox security', () => {
     // A dispatch settling AFTER the abort still lands `pausing` → `paused`
     // (pump's finally). The run must be settled first: a script catching the
     // abort and hanging in ungated code used to wait out the wall clock.
+    //
+    // 日本語
+    // 中止後にディスパッチが完了しても、実行ループの finally で `pausing` から `paused` に移行します。
+    // その遷移より先に、実行自体は決着している必要があります。
     const scheduler = new WorkflowDispatchScheduler(1);
     const abortOnTimeout = new AbortController();
     const pending = pendingDispatch();
     const run = sb({
       // Route through the scheduler like the orchestrator does so the thunk
       // counts as in-flight and the pause parks in `pausing`.
+      //
+      // 日本語
+      // オーケストレーターと同様にスケジューラーを経由させ、対象の関数が
+      // 実行中として数えられ、一時停止への移行が `pausing` で待機するようにします。
       dispatch: () => scheduler.run(pending.dispatch),
       maxWallClockMs: 150,
       scheduler,
@@ -1206,6 +1413,10 @@ describe('createWorkflowSandbox security', () => {
 
     // The drain still completes its transition afterwards without
     // disturbing the settled run.
+    //
+    // 日本語
+    // その後、処理の終了を待って状態遷移が完了しても、
+    // すでに決着した実行には影響しません。
     pending.calls[0]?.resolve('late');
     await vi.waitFor(() => expect(scheduler.snapshot().state).toBe('paused'));
   });
@@ -1214,12 +1425,21 @@ describe('createWorkflowSandbox security', () => {
     // A nested workflow() sandbox can be created mid-pause; the state
     // subscription only sees FUTURE transitions, so the watchdog must be
     // seeded with the current state or it kills the nested run mid-pause.
+    //
+    // 日本語
+    // 一時停止中にも、入れ子の workflow() サンドボックスを作成できます。状態の購読で
+    // 通知されるのはその後の遷移だけなので、監視タイマーの初期化には現在の状態を使います。
+    // そうしないと、一時停止中に入れ子の実行が終了してしまいます。
     const scheduler = new WorkflowDispatchScheduler(1);
     expect(scheduler.pause()).toBe(true);
     expect(scheduler.snapshot().state).toBe('paused');
     const run = runIn(HANG, { maxWallClockMs: 100, scheduler });
     // Wait out the whole budget while paused — pre-fix the watchdog was
     // armed at creation and fired mid-pause.
+    //
+    // 日本語
+    // 一時停止中に予算の全時間が経過するのを待ちます。修正前はサンドボックスの作成と同時に
+    // 監視タイマーが有効になり、一時停止中に発火していました。
     await sleep(150);
     await expectPending(run);
 
@@ -1232,6 +1452,12 @@ describe('createWorkflowSandbox security', () => {
     // sandbox share one controller, so a user cancel can land before run():
     // scheduler paused AND signal aborted. The run must settle as cancelled
     // without executing a line of model-authored code.
+    //
+    // 日本語
+    // run() が決着する前に実行を登録するレジストリとサンドボックスは、コントローラーを共有します。
+    // そのためユーザーのキャンセルが run() の呼び出し前に届き、スケジューラーは一時停止中で、
+    // かつシグナルは中止済みという状態があり得ます。その場合はキャンセルとして決着し、
+    // モデルが作成したコードは 1 行も実行しません。
     const abortOnTimeout = new AbortController();
     const scheduler = new WorkflowDispatchScheduler(1, abortOnTimeout.signal);
     expect(scheduler.pause()).toBe(true);
@@ -1250,6 +1476,11 @@ describe('createWorkflowSandbox security', () => {
     // The host-side run settles immediately and the script's promise
     // finishes on its own: its dispatches reject on the aborted signal, so
     // a `finally` the author wrote still runs.
+    //
+    // 日本語
+    // ホスト側の実行は直ちに決着し、スクリプトの Promise はそれとは独立に完了します。
+    // スクリプトのディスパッチは中止済みシグナルを受けて拒否されるため、
+    // 作者が書いた `finally` ブロックは引き続き実行されます。
     const controller = new AbortController();
     const sandbox = sb({
       abortOnTimeout: controller,
@@ -1305,6 +1536,12 @@ describe('createWorkflowSandbox security', () => {
   // injects real impls) has throwing parallel/pipeline stubs, so a script
   // gets a clear "unavailable" error, not `ReferenceError: parallel is not
   // defined`, which the model would misdiagnose as a bug in its own script.
+  //
+  // 日本語
+  // FIX-F（第 4 回 UP の重大な指摘）。最小構成のサンドボックスには、例外を送出する
+  // parallel と pipeline のスタブがあります。オーケストレーターは常に実装を注入します。
+  // スタブは "unavailable" と明示し、"ReferenceError: parallel is not
+  // defined" をモデルが自作スクリプトの不具合と誤解することを防ぎます。
   it('parallel() throws an availability error rather than ReferenceError when not injected', () =>
     rejects(
       `return parallel([() => agent("a")]);`,
@@ -1357,6 +1594,11 @@ describe('createWorkflowSandbox security', () => {
   // FIX-H (Round 5 ARCH I1/I2/I3): parallel/pipeline/budget injection seams;
   // P2/P5 provide real impls via SandboxOptions without touching sandbox
   // source.
+  //
+  // 日本語
+  // FIX-H（第 5 回 ARCH I1/I2/I3）。parallel、pipeline、budget の実装を注入する箇所です。
+  // P2/P5 は SandboxOptions を通じて実際の実装を渡せるので、サンドボックスの
+  // ソースを変更する必要がありません。
   it('opts.parallel overrides the throwing stub when provided', async () => {
     const result = await runIn(
       `return await parallel([async () => 1, async () => 2, async () => 3]);`,
@@ -1455,12 +1697,20 @@ describe('createWorkflowSandbox security', () => {
   // FIX-G (Round 4 test Important): Date.parse was implemented but untested;
   // a refactor dropping .parse would leave host Date's parse() leaking real
   // time math.
+  //
+  // 日本語
+  // FIX-G（第 4 回テストレビューの重要な指摘）。実装済みの Date.parse に対するテストがまだないため、動作を確認します。
   it('Date.parse() throws inside sandbox', () =>
     rejects(`return Date.parse("2026-01-01")`, UNAVAILABLE));
 
   // T6 (Round 1 review Suggestion): validateArgs must reject functions,
   // BigInts and circular references — JSON.stringify would silently drop
   // function-valued keys, and circular refs throw a generic message.
+  //
+  // 日本語
+  // T6（第 1 回レビューの提案）。validateArgs は関数、BigInt、循環参照を拒否する必要があります。
+  // JSON.stringify に任せると、値が関数のキーは通知もなく取り除かれ、
+  // 循環参照に対しては一般的なエラーメッセージしか返らないためです。
   it('rejects args with function-valued properties', () =>
     expect(() => sb({ args: { fn: () => 1 } })).toThrow(
       /JSON-serializable.*functions/i,
@@ -1478,6 +1728,9 @@ describe('createWorkflowSandbox security', () => {
   });
 
   // Explicit max-depth cap on args nesting.
+  //
+  // 日本語
+  // args の入れ子の深さに明示的な上限を設けます。
   it('rejects args with nesting beyond max depth with a clear error', () => {
     const deep: Record<string, unknown> = {};
     let cur = deep;
@@ -1492,6 +1745,11 @@ describe('createWorkflowSandbox security', () => {
   // P3 (PR #5xxx): agentType / model / isolation pass through to dispatch.
   // Unknown isolation modes (not 'worktree' / 'remote') still throw in the
   // sandbox because no dispatch could give them meaning.
+  //
+  // 日本語
+  // P3（PR #5xxx）。agentType、model、isolation をディスパッチに渡します。
+  // 'worktree' と 'remote' 以外の未知の isolation モードは、
+  // ディスパッチでも解釈できないため、引き続きサンドボックスで例外を送出します。
   it('agent() rejects unknown isolation mode with clear error', () =>
     rejects(
       `return agent("hi", { isolation: "not-a-real-mode" });`,
@@ -1517,6 +1775,11 @@ describe('createWorkflowSandbox security', () => {
     // Whitespace-only (the last) used to clear both entrance gates and was
     // refused only deep in the registration gate, with a message blaming the
     // directory instead of the argument.
+    //
+    // 日本語
+    // 最後の空白だけの入力は、以前は入口の検査を 2 つとも通過し、
+    // 登録段階に入って初めて拒否されていました。しかもそのメッセージは、
+    // 実際に問題のある引数ではなくディレクトリを原因としていました。
     for (const value of ['7', '""', '" "']) {
       await expect(
         sandbox.run(`return agent("x", { workingDir: ${value} });`),
@@ -1527,6 +1790,11 @@ describe('createWorkflowSandbox security', () => {
   // The options make opposite claims about who owns the directory, so the
   // contradiction is named, not resolved by precedence — a silent winner
   // would leave a script thinking it was isolated when pinned, or vice versa.
+  //
+  // 日本語
+  // これらのオプションはディレクトリの所有者について矛盾する指定です。
+  // 優先順位で暗黙に一方を採用すると、スクリプトは既存ディレクトリに固定されたのに隔離されたと思ったり、
+  // 逆に隔離されたのに固定されたと思ったりするため、矛盾を明示します。
   it('agent({workingDir, isolation}) rejects the combination', () =>
     rejects(
       `return agent("x", { workingDir: "wt", isolation: "worktree" });`,
@@ -1536,6 +1804,11 @@ describe('createWorkflowSandbox security', () => {
   // The schema advertises "0 disables the watchdog", but a non-number was
   // silently dropped downstream where the DEFAULT watchdog applied — the
   // dispatch the author meant to leave unwatched got aborted + retried.
+  //
+  // 日本語
+  // スキーマには「0 で監視タイマーを無効にする」とありますが、以前は数値以外の指定を
+  // 下流で通知せず捨て、既定の監視タイマーを適用していました。その結果、
+  // 作者が監視対象から外したつもりのディスパッチが中止され、再試行されていました。
   it('agent({stallMs}) rejects non-numeric values', async () => {
     const sandbox = sb();
     for (const value of ['"0"', 'NaN', 'true']) {
@@ -1578,6 +1851,10 @@ describe('createWorkflowSandbox security', () => {
 
   // EAD-1 sibling for agent(): a non-JSON-serializable host return value
   // becomes null at the script boundary instead of throwing the wrapper.
+  //
+  // 日本語
+  // agent() の EAD-1 関連ケース。ホストの戻り値を JSON にシリアライズできない場合は、
+  // スクリプトとの境界で null に変換し、ラッパー自体は例外を送出しません。
   it('agent() object return that cannot serialize collapses to null', async () => {
     const result = await sb({
       dispatch: async () => {
@@ -1591,6 +1868,10 @@ describe('createWorkflowSandbox security', () => {
 
   // FIX-C7 (TST-2-I3): the dedup branch in agent({phase}) — consecutive
   // identical opts.phase values must not produce duplicate entries.
+  //
+  // 日本語
+  // FIX-C7（TST-2-I3）。agent({phase}) の重複除去を確認します。opts.phase が
+  // 連続して同じ値でもエントリを重複させてはいけません。
   it('agent() opts.phase dedups consecutive identical entries', async () => {
     const { phases } = await traceWith({ dispatch: async () => 'done' })(`
       await agent("a", { phase: "Search" });
@@ -1601,6 +1882,10 @@ describe('createWorkflowSandbox security', () => {
       return 0;`);
     // Dedup is only against the most recent entry, so a phase repeating
     // after a different one is appended again.
+    //
+    // 日本語
+    // 直前のエントリだけと比較するので、間に異なるフェーズを挟んで同じ値が現れたら
+    // 改めて追加します。
     expect(phases).toEqual(['Search', 'Verify', 'Search']);
   });
 });
@@ -1654,6 +1939,14 @@ describe('createWorkflowSandbox primitives', () => {
     // unhandledRejection. Attribution differs: the bare call never attached
     // to its root; the chain's fulfillment-only handler did, so only the
     // rejection went unhandled.
+    //
+    // 日本語
+    // await されていない agent() が受付時に拒否されたり、実行中に失敗したりすると、
+    // ほかに伝える先がないため、その拒否を実行ログに記録します。
+    // 直接呼び出した場合も `.then()` から派生したチェーンでも同様で、いずれもプロセスの
+    // unhandledRejection にはしません。ただし理由の表示は異なります。直接呼び出した場合は
+    // 元の Promise に何も接続されず、チェーンの場合は成功時だけのハンドラーが接続されているので、
+    // 処理されなかったのは拒否だけです。
     const { logs, unhandled } = await captureWith({
       dispatch: rejecting('dispatch-boom'),
     })(`agent('a'); agent('b').then((v) => 'derived:' + v); return 'done';`);
@@ -1668,6 +1961,11 @@ describe('createWorkflowSandbox primitives', () => {
     // Teardown discrimination matches the host error NAME at the vm boundary
     // (the scheduler's DOMException 'AbortError'), never the message text: a
     // genuine 'connection aborted by peer' must still reach the run log.
+    //
+    // 日本語
+    // 終了処理に伴うエラーかどうかは、VM 境界にあるホスト側エラーの名前で判別します。
+    // スケジューラーで使うのは 'AbortError' という DOMException です。メッセージ本文は使わず、
+    // 本当に 'connection aborted by peer' が発生した場合は実行ログに残します。
     const { logs } = await traceWith({
       dispatch: rejecting('connection aborted by peer'),
     })(`agent('a'); return 'done';`);
@@ -1678,6 +1976,11 @@ describe('createWorkflowSandbox primitives', () => {
     // The verdict defers to run settlement: flaky rejects while the script
     // awaits 'slow', then is consumed — logging it as unconsumed would
     // contradict the 'handled:' entry.
+    //
+    // 日本語
+    // 判断は実行の決着まで保留します。スクリプトが 'slow' を待つ間に flaky が拒否されても、
+    // 後でその拒否を受け取る場合があります。未受領としてログに記録すると、
+    // 'handled:' のエントリと矛盾します。
     const { logs } = await traceWith({
       dispatch: (prompt: string) =>
         prompt === 'flaky'
@@ -1691,6 +1994,11 @@ describe('createWorkflowSandbox primitives', () => {
     // The dispatch SUCCEEDS but the script's then-handler throws: claiming a
     // dispatch failure would send operators to dispatch / budget gates
     // instead of the script.
+    //
+    // 日本語
+    // ディスパッチが成功した後、スクリプトの then ハンドラーが例外を送出します。
+    // ディスパッチの失敗と報告すれば、運用者はスクリプトでなくディスパッチや
+    // 予算判定を調べることになってしまいます。
     const { logs } = await traceWith({ dispatch: async () => 'not-json' })(
       `agent('fetch').then((r) => JSON.parse(r)); return 'done';`,
     );
@@ -1704,6 +2012,11 @@ describe('createWorkflowSandbox primitives', () => {
     // The script's await-catch handles the root; only an unassigned side
     // branch's derived promise went unconsumed, and mirroring
     // '(result not consumed)' would contradict the script's 'handled:' line.
+    //
+    // 日本語
+    // スクリプトの await と catch が元の拒否を処理しています。受け取られなかったのは
+    // どこにも代入されていない分岐から派生した Promise だけなので、
+    // '(result not consumed)' と記録すれば、スクリプトの 'handled:' ログと矛盾します。
     const { logs } = await traceWith({ dispatch: rejecting('x-boom') })(`
       const p = agent('x');
       p.then(() => log('side'));
@@ -1724,11 +2037,20 @@ describe('createWorkflowSandbox primitives', () => {
     // R8-7: the abort-noise observer must cover script-derived chains too: a
     // correctly-cancelled run with a pending `.then()` chain fires no
     // process-level unhandledRejection and logs nothing through the chain.
+    //
+    // 日本語
+    // R8-7。中止に伴う不要な通知を防ぐ監視対象には、スクリプトが派生させたチェーンも含めます。
+    // `.then()` チェーンを保留したまま正常にキャンセルした実行では、
+    // プロセスの unhandledRejection は発生せず、そのチェーン経由のログも残りません。
     const { scheduler, teardownError } = await abortedJob();
     const { logs, unhandled } = await captureWith(
       {
         // The bare dispatches stay pending until after the script settles, so
         // their derived chains are still live when the rejections land.
+        //
+        // 日本語
+        // 元のディスパッチはスクリプトの決着後まで保留されるため、
+        // 拒否が届く時点でも派生チェーンは有効です。
         dispatch: (prompt: string) =>
           prompt === 'keep'
             ? Promise.reject(teardownError)
@@ -1751,6 +2073,11 @@ describe('createWorkflowSandbox primitives', () => {
     // R10-1: the dominant cancellation shape is a PLAIN Error, not an
     // 'AbortError' (abort → terminateMode=CANCELLED → dispatch rejects). Once
     // the run's signal fired, that rejection must not log, whatever its name.
+    //
+    // 日本語
+    // R10-1。キャンセル時によく返るのは通常の Error で、'AbortError' ではありません。
+    // 中止され、terminateMode=CANCELLED となり、ディスパッチが拒否される経路です。
+    // 実行の中止シグナルが発火した後のこの拒否は、エラー名を問わずログに記録しません。
     const controller = new AbortController();
     const { dispatch, calls } = pendingDispatch();
     const sandbox = sb({ abortOnTimeout: controller, dispatch });
@@ -1760,6 +2087,11 @@ describe('createWorkflowSandbox primitives', () => {
     // The abort arm settles the run as cancelled even though the script had
     // returned — cancel wins a same-tick race, matching the runner, which
     // reports a cancelled registry entry over an ok outcome.
+    //
+    // 日本語
+    // スクリプトがすでに値を返していても、中止を扱う分岐は実行をキャンセルとして確定します。
+    // 同じティックではキャンセルを優先します。ランナーも ok の結果より
+    // レジストリのキャンセル状態を優先して報告するためです。
     await expect(runPromise).rejects.toThrow(CANCELLED);
     expect(sandbox.getLogs()).toEqual([]);
   });
@@ -1768,6 +2100,11 @@ describe('createWorkflowSandbox primitives', () => {
     // Companion: with nothing aborted the same plain Error is a genuine
     // failure, so the isRunAborted teardown clause must not widen the
     // name-based suppression.
+    //
+    // 日本語
+    // 関連ケース。中止していなければ、同じ通常の Error は本物の失敗です。
+    // 終了処理用の isRunAborted の条件で、名前に基づくログ抑止の対象を
+    // 広げてはいけません。
     const { logs } = await traceWith({
       abortOnTimeout: new AbortController(),
       dispatch: rejecting(TERMINATED),
@@ -1779,18 +2116,31 @@ describe('createWorkflowSandbox primitives', () => {
     // R10-3: finally rethrows — it is not a rejection handler — so
     // agent(...).finally(...) with no downstream catch must still reach the
     // mirror, and not as a process-level unhandledRejection.
+    //
+    // 日本語
+    // R10-3。finally は拒否を処理せず再送出するので、
+    // agent(...).finally(...) の後に catch がなければ、拒否は引き続き実行ログに反映し、
+    // プロセスの unhandledRejection にはしません。
     const { logs, unhandled } = await captureWith({
       dispatch: rejecting('dispatch-boom'),
     })(`agent('a').finally(() => log('attempted a')); return 'done';`);
     expect(unhandled).toEqual([]);
     // finally attaches to the root (like a fulfillment-only .then chain), so
     // the attribution is '(rejection not handled)'.
+    //
+    // 日本語
+    // finally は成功時だけの .then チェーンと同様、元の Promise に接続されるため、
+    // 理由は '(rejection not handled)' です。
     expect(logs).toEqual(['attempted a', notHandled('dispatch-boom')]);
   });
 
   it('does not mirror a finally-chained rejection the script consumes', async () => {
     // The finally callback runs, then the await-catch consumes the
     // propagated rejection; the mirror stays silent as for a direct one.
+    //
+    // 日本語
+    // finally のコールバックが走った後、await と catch が伝播した拒否を受け取ります。
+    // 直接受け取った場合と同様、実行ログへの追加はありません。
     const { logs } = await traceWith({ dispatch: rejecting('boom') })(`
       try { await agent('a').finally(() => log('cleaned up')); }
       catch (e) { log('handled: ' + e.message); }
@@ -1798,7 +2148,7 @@ describe('createWorkflowSandbox primitives', () => {
     expect(logs).toEqual(['cleaned up', 'handled: boom']);
   });
 
-  /** Rejects the 'bad' prompt with `all-boom`; answers the rest. */
+  /** Rejects the 'bad' prompt with `all-boom`; answers the rest. （'bad' というプロンプトを `all-boom` で拒否し、ほかのプロンプトには応答します。） */
   const badAllBoom = (prompt: string) =>
     prompt === 'bad'
       ? Promise.reject(new Error('all-boom'))
@@ -1809,6 +2159,9 @@ describe('createWorkflowSandbox primitives', () => {
     // without the static wrapper it escaped the mirror as a process-level
     // unhandledRejection (Node's default kills headless hosts). ONE line: the
     // static's attach consumes the elements; only the aggregate reports.
+    //
+    // 日本語
+    // 個々の要素は集約時に受け取られるので、拒否を報告するのは集約結果だけです。
     const { logs, unhandled } = await captureWith({ dispatch: badAllBoom })(
       `Promise.all([agent('a'), agent('bad')]); return 'done';`,
     );
@@ -1819,6 +2172,10 @@ describe('createWorkflowSandbox primitives', () => {
   it('does not mirror a static Promise.all aggregate the script consumes', async () => {
     // Consumption is tracked through the wrapped aggregate's own observed
     // then: an awaited aggregate is handled, no mirror line.
+    //
+    // 日本語
+    // 集約結果をラップした Promise 自身の then を監視し、結果が受け取られたかを追跡します。
+    // 集約結果を await した場合は処理済みなので、ログに行は追加されません。
     const { logs } = await traceWith({ dispatch: badAllBoom })(`
       try { await Promise.all([agent('a'), agent('bad')]); }
       catch (e) { log('handled: ' + e.message); }
@@ -1831,6 +2188,11 @@ describe('createWorkflowSandbox primitives', () => {
   // consumes (clearing a recorded verdict) but is NOT handling: the rejection
   // moves into the unobserved adopter, and the run-level escape hook surfaces
   // forgotten transfers that would otherwise leave no log, alarm or telemetry.
+  //
+  // 日本語
+  // R11-3。await と Promise.resolve は、監視対象の then と受け取り側のネイティブな
+  // 解決・拒否関数の組を通して、ObservedPromise の結果を引き継ぎます。
+  // この引き継ぎは結果の受領に当たり記録済みの判定を消去しますが、拒否を処理したことにはなりません。
   it('mirrors a forgotten dispatch failure inside an async wrapper (adoption escape)', async () => {
     const { logs, unhandled } = await captureWith({
       dispatch: rejecting('kaboom'),
@@ -1852,6 +2214,10 @@ describe('createWorkflowSandbox primitives', () => {
   it('does not mirror a dispatch failure the script awaits at the top level', async () => {
     // Adoption moves the rejection into the script IIFE, which the run
     // observes: it surfaces as the run's own error, never as a mirror line.
+    //
+    // 日本語
+    // 結果を引き継ぐと拒否はスクリプトの IIFE に移り、実行処理がそれを監視します。
+    // 実行自体のエラーとして報告し、重ねてログには転記しません。
     const sandbox = sb({ dispatch: rejecting('kaboom') });
     await expect(sandbox.run(`return await agent('x');`)).rejects.toThrow(
       'kaboom',
@@ -1870,6 +2236,11 @@ describe('createWorkflowSandbox primitives', () => {
     // The root rejects while unconsumed (verdict recorded), then
     // Promise.resolve adopts it — adoption must clear the verdict exactly
     // like a delayed await.
+    //
+    // 日本語
+    // 元の Promise が未受領のまま拒否されて判定が記録された後、
+    // Promise.resolve がその結果を引き継ぎます。この場合も後から await したときと
+    // 同じように、記録した判定を消去する必要があります。
     const { logs } = await traceWith({ dispatch: rejecting('kaboom') })(`
       const p = agent('x');
       const q = Promise.resolve(p);
@@ -1882,6 +2253,11 @@ describe('createWorkflowSandbox primitives', () => {
     // R11-4: the native static rejects with a fresh vm-realm AggregateError
     // carrying no markers; attribution must come from the element causes
     // instead of blaming the script.
+    //
+    // 日本語
+    // R11-4。ネイティブの静的メソッドは、印のない新しい VM 側の AggregateError で拒否します。
+    // 原因の判定には各要素が持つ原因を使い、スクリプトの失敗と
+    // 決めつけないようにします。
     const { logs } = await traceWith({ dispatch: rejecting('any-boom') })(
       `Promise.any([agent('a'), agent('b')]); return 'done';`,
     );
@@ -1892,6 +2268,11 @@ describe('createWorkflowSandbox primitives', () => {
     // R11-11: the mirror records one entry per observed node, but one failed
     // dispatch is one failure — the flush emits exactly one line whatever
     // the fan-out.
+    //
+    // 日本語
+    // R11-11。監視対象のノードごとに記録は作りますが、ディスパッチ 1 件の失敗は 1 件です。
+    // いくつに分岐していても、記録を実行ログへ書き出す際は
+    // ちょうど 1 行だけにします。
     const { logs } = await captureWith({ dispatch: rejecting('x-boom') })(
       `const p = agent('x'); p.then(() => 1); p.then(() => 2); return 'done';`,
     );
@@ -1902,6 +2283,11 @@ describe('createWorkflowSandbox primitives', () => {
     // R11-14: suppression keys on rejectionHandled alone — with a script
     // catch on the root, an unconsumed fulfillment-only side branch stays
     // silent even though its own entry is dispatch-failed.
+    //
+    // 日本語
+    // R11-14。ログの抑止は rejectionHandled だけで判断します。スクリプトが元の Promise を catch すると、
+    // 成功時だけの分岐が未受領でも、その分岐はログに出ません。
+    // 分岐自身のエントリにディスパッチ失敗と記録されている場合も同様です。
     const { logs } = await captureWith({ dispatch: rejecting('x-boom') })(`
         const p = agent('x');
         p.catch(() => log('handled'));
@@ -1914,6 +2300,11 @@ describe('createWorkflowSandbox primitives', () => {
     // R11-15: aggregate roots track rejectionHandled independently of their
     // elements' roots; handling the element must transitively suppress the
     // forwarded rejection on the dangling aggregate.
+    //
+    // 日本語
+    // R11-15。集約のルートは、各要素のルートとは別に rejectionHandled を追跡します。
+    // 要素側で拒否を処理した場合は、その事実を反映して、未受領の集約結果に転送された
+    // 拒否についても重複報告を抑止します。
     const { logs } = await traceWith({ dispatch: rejecting('x-boom') })(`
       const a = agent('x');
       Promise.all([a]);
@@ -1926,6 +2317,11 @@ describe('createWorkflowSandbox primitives', () => {
     // R11-16: Promise.all/race/any on a subclass must return a subclass
     // instance; the wrappers skip observation for non-default receivers
     // instead of re-wrapping into ObservedPromise.
+    //
+    // 日本語
+    // R11-16。サブクラスに対する Promise.all/race/any は、そのサブクラスの
+    // インスタンスを返す必要があります。ラッパーは既定でないレシーバーを監視対象から外し、
+    // ObservedPromise として包み直しません。
     const result = await sb({ dispatch: async () => 'ok' }).run(`
       class P extends Promise {}
       const x = P.all([agent('a')]);
@@ -1939,6 +2335,9 @@ describe('createWorkflowSandbox primitives', () => {
     // R11-21: race and any aggregates need the observation the all aggregate
     // has — else a fire-and-forget race holding a failed dispatch escapes as
     // a process-level unhandledRejection.
+    //
+    // 日本語
+    // R11-21。race と any の集約結果も、all の集約結果と同じように監視します。
     const { logs, unhandled } = await captureWith({
       dispatch: (prompt: string) =>
         prompt === 'bad'
@@ -1953,6 +2352,11 @@ describe('createWorkflowSandbox primitives', () => {
     // R11-30: the AggregateError carries no abort marker, so the observer
     // must also consult the run-level abort state — a correctly-cancelled
     // run with a dangling any() stays silent.
+    //
+    // 日本語
+    // R11-30。AggregateError 自体に中止の印がないため、監視処理は
+    // 実行全体の中止状態も確認します。正しくキャンセルされた実行では、
+    // any() の結果が未受領でもログは出しません。
     const controller = new AbortController();
     const { dispatch, calls } = pendingDispatch();
     const sandbox = sb({ abortOnTimeout: controller, dispatch });
@@ -1969,6 +2373,11 @@ describe('createWorkflowSandbox primitives', () => {
     // R11-20: pins the suppression gate in the immediate-mirror path — a
     // slow dispatch the script caught rejects only after the flush, and the
     // rejectionHandled gate keeps the self-contradicting line out of the log.
+    //
+    // 日本語
+    // R11-20。即時にログに反映する経路での抑止条件を確認します。スクリプトが catch を付けた
+    // 遅いディスパッチがログの書き出し後に拒否された場合、
+    // rejectionHandled の判定によって、実際の処理状況と矛盾する行をログから除きます。
     const { dispatch, calls } = pendingDispatch();
     const sandbox = sb({ dispatch });
     await sandbox.run(`
@@ -1985,6 +2394,11 @@ describe('createWorkflowSandbox primitives', () => {
     // R11-10 companion: the flush sits in the finally around the whole run
     // body, so any throw path surfaces queued entries. (The 30s sync vm
     // timeout is the other sync-throw path, impractical in unit tests.)
+    //
+    // 日本語
+    // R11-10 の関連ケース。ログの書き出しは実行本体全体を囲む finally にあるので、
+    // どこで例外を送出してもキューに入ったエントリを報告できます。もう 1 つの同期例外の経路は
+    // VM の 30 秒の同期タイムアウトですが、単体テストには時間がかかり過ぎます。
     const sandbox = sb({ dispatch: rejecting('boom') });
     await expect(
       sandbox.run(`agent('a'); throw new Error('script-sync-boom');`),
@@ -1996,6 +2410,9 @@ describe('createWorkflowSandbox primitives', () => {
     // R11-26: handler introspection must be guarded — property reads on a
     // revoked Proxy wrapping a function throw, and an unguarded read made
     // .then() throw synchronously (which native then never does).
+    //
+    // 日本語
+    // R11-26。ハンドラーの属性を調べる処理には、読み取り時のエラーに備えた保護が必要です。
     const { result } = await captureWith({ dispatch: rejecting('kaboom') })(`
         const pair = Proxy.revocable(function () {}, {});
         pair.revoke();
@@ -2024,6 +2441,12 @@ describe('createWorkflowSandbox primitives', () => {
     // it is recorded at settlement and consumed by a later await. Without
     // wfClearUnconsumed's unconsumedRejections.delete(id) the flush would
     // still report it (the rejectionHandled skip covers dispatchFailed only).
+    //
+    // 日本語
+    // R10-5 の確認。ディスパッチが成功した後にスクリプトのハンドラーが拒否されます。
+    // 決着した時点で記録し、後から await されると受領済みになります。
+    // wfClearUnconsumed で unconsumedRejections.delete(id) を呼ばないと、書き出し時に報告が残ります。
+    // rejectionHandled による除外は dispatchFailed の場合だけに適用されるためです。
     const { logs } = await traceWith({
       dispatch: (prompt: string) =>
         prompt === 'slow'
@@ -2044,6 +2467,12 @@ describe('createWorkflowSandbox primitives', () => {
     // re-log on run 2's flush (map reset), and run 3 must still take the
     // deferred path — a latched unconsumedSettled would force the immediate
     // mirror and its self-contradicting 'dispatch failed...' + 'handled:'.
+    //
+    // 日本語
+    // R10-6/R10-7 の確認。追跡状態は実行ごとに独立させます。マップをリセットして
+    // 1 回目のエントリを 2 回目の書き出しで再報告せず、3 回目も判定を
+    // 保留する経路を使う必要があります。unconsumedSettled が立ったままでは即時にログへ反映され、
+    // 'dispatch failed...' と 'handled:' という矛盾した行が並びます。
     let shouldReject = true;
     const sandbox = sb({
       dispatch: (prompt: string) => {
@@ -2071,6 +2500,11 @@ describe('createWorkflowSandbox primitives', () => {
   // T5 (Round 1 review Suggestion): console.log/warn/error must route to
   // getLogs() — dropping the routing would silently break model scripts
   // that use console for diagnostics.
+  //
+  // 日本語
+  // T5（第 1 回レビューの提案）。console.log/warn/error の出力先を getLogs() に結びます。
+  // この経路が失われると、診断に console を使うモデル作成のスクリプトが
+  // 通知もなく機能しなくなります。
   it('console.log / warn / error route to getLogs()', async () => {
     const { logs } = await traceWith()(
       `console.log("info"); console.warn("warn"); console.error("err"); return 0;`,
@@ -2090,6 +2524,9 @@ describe('createWorkflowSandbox primitives', () => {
   });
 
   // ── Compilation ──────────────────────────────────────────────────────
+  //
+  // 日本語
+  // ── コンパイル ──────────────────────────────────────────────────────
   describe('compileWorkflowScript', () => {
     // Issue #12217: model-authored scripts commonly start with a header
     // comment that the user did not strip by hand. The regex must allow
@@ -2097,6 +2534,14 @@ describe('createWorkflowSandbox primitives', () => {
     // (no `/m`, no inner-of-template-literal false match). Exercised through
     // `compileWorkflowScript` — the production entry — so a regression
     // surfaces as a V8 syntax error, not just a wrong string.
+    //
+    // 日本語
+    // Issue #12217。モデルが書くスクリプトは、ユーザーが手作業で取り除いていない冒頭の
+    // コメントから始まることがよくあります。正規表現は先頭の行コメントとブロックコメントを許容し、
+    // かつ T33 の問題を再発させない必要があります。
+    // `/m` を使わず、テンプレートリテラル内を誤って照合しないことを、
+    // 本番の入口である `compileWorkflowScript` を通して検証します。これにより回帰は
+    // 単なる文字列の不一致だけでなく、V8 の構文エラーとして検出されます。
     describe('#12217 leading comments', () => {
       it('compiles a workflow whose meta is preceded by a single-line comment', () => {
         const src = `// note\nexport const meta = { name: 'x', description: 'd' }\nreturn 1;`;
@@ -2135,6 +2580,9 @@ describe('createWorkflowSandbox primitives', () => {
       });
 
       // R1-1: all four ECMAScript LineTerminators in leading comment
+      //
+      // 日本語
+      // R1-1。先頭のコメントで ECMAScript の 4 種類すべての行終端文字を確認します。
       it.each([
         [
           'CR only',
@@ -2170,6 +2618,14 @@ describe('createWorkflowSandbox primitives', () => {
       // its compilable copy from. Under the old ^-anchored regex that term
       // was provably '' and the comment disappeared from the compiled
       // program while all assertions on `meta` stayed green.
+      //
+      // 日本語
+      // #12651 R1-2。skipTrivia を使うと meta の照合位置は先頭コメントより後になります。
+      // meta を取り除いたソースでも、コメントは一字一句そのまま保持する必要があります。
+      // compileWorkflowScript は同じ `slice(0, exportIdx)` を使ってコンパイル用のコピーを作ります。
+      // 以前の ^ で先頭に固定した正規表現では、この部分は必ず '' になり、
+      // コンパイルされたプログラムからコメントが消えても、
+      // `meta` だけを確認する検査はすべて通っていました。
       it('keeps the leading comment in the stripped script (#12651)', () => {
         const src = `// note\nexport const meta = { name: 'x', description: 'd' }\nreturn 1;`;
         const { stripped, meta } = extractAndStripMeta(src);
@@ -2181,6 +2637,11 @@ describe('createWorkflowSandbox primitives', () => {
       // #12651 R1-3: the brace-walker's `//` skip must also end at any
       // LineTerminator — a CR-only note inside the meta block used to scan
       // for \n to end-of-source and hit the unbalanced-brace throw.
+      //
+      // 日本語
+      // #12651 R1-3。波括弧の走査が `//` のコメントを読み飛ばす際は、どの行終端文字でも停止します。
+      // 以前は meta ブロック内で行末が CR だけのコメントがあると、
+      // ソースの末尾まで \n を探し続け、波括弧が対応しないという例外になっていました。
       it('parses a meta block whose body lines and inner comment are CR-separated (#12651)', () => {
         const src = `export const meta = {\r // note\r name: 'x',\r description: 'd'\r}\rreturn 1;`;
         const { meta } = compileWorkflowScript(src);
@@ -2204,6 +2665,11 @@ describe('createWorkflowSandbox primitives', () => {
     // Strict mode: an undeclared assignment throws instead of quietly
     // creating a sandbox global that outlives the statement. Asserted via a
     // real run, since the directive only matters at execution time.
+    //
+    // 日本語
+    // strict モードでは、未宣言の変数への代入は例外になります。黙ってサンドボックスの
+    // グローバル変数を作成して文の実行後も残すことはありません。この指示は
+    // 実行時にのみ効くので、実際に実行して確かめます。
     it('runs the body in strict mode', () =>
       rejects('undeclaredBinding = 1;', /not defined/, {
         dispatch: async () => 'ok',
@@ -2317,6 +2783,9 @@ await import('node:fs');`;
     // Newer V8 compiles `import.source()`, which the parser does not know.
     // Whichever of the two refuses it, the script must not run unchecked, and
     // a parser refusal carries its own cause rather than the syntax hint.
+    //
+    // 日本語
+    // パーサーが拒否した場合は、構文に関する一般的なヒントの代わりに、パーサー自身の拒否理由を示します。
     it('refuses a body the parser cannot read even when V8 compiles it', () => {
       let caught: unknown;
       try {
@@ -2386,6 +2855,11 @@ await import('node:fs');`;
     // The wrapper shifts every body line by one, so V8's own line number is
     // one more than the author's. Reporting the raw number sends them to the
     // wrong line, which is worse than reporting none.
+    //
+    // 日本語
+    // ラッパーによって本文の行番号がすべて 1 行ずれるため、V8 の行番号は作者から見た行番号より
+    // 1 大きくなります。生の値を案内すると別の行を指してしまい、
+    // 行番号を示さない場合よりも診断しづらくなります。
     it('reports the line number the author wrote, not the wrapped one', () => {
       const rendered = renderFor("await agent('a');\nconst x: string = 1;");
       expect(rendered).toContain('line 2');
@@ -2441,6 +2915,9 @@ const x: string = 1;`);
       expect(lines[1]).toContain('const x');
       expect(lines[2]).toContain('^');
       // The caret has to sit under the source line, not float past its end.
+      //
+      // 日本語
+      // キャレットがソース行の末尾を越えず、行内の該当位置の下に表示される必要があります。
       expect(lines[2].indexOf('^')).toBeLessThanOrEqual(lines[1].length);
     });
 

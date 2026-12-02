@@ -38,7 +38,7 @@ import java.util.TreeSet;
 import java.util.UUID;
 import java.util.function.Function;
 
-/** Original private CSI activation and bounded conversation proof. */
+/** Original private CSI activation and bounded conversation proof. （元の非公開 CSI アクティベーションと、範囲を限定した会話履歴の証明。） */
 public final class CsiNativeActivationProof {
     private static final int MAX_TOOL_OUTCOME_BYTES = 4 * 1024 * 1024;
     private static final long MAX_SAFE = 9_007_199_254_740_990L;
@@ -47,6 +47,11 @@ public final class CsiNativeActivationProof {
      * 4/3, so the two field limits must jointly fit inside the body budget, and the body's own
      * base64 must fit the command envelope that carries it. Otherwise an outer cap becomes the real
      * ceiling and a later raise of an inner limit fails without saying why.
+     *
+     * 廃止処理用に準備したコミット本体と、その中の二つの Base64 フィールドの上限。
+     * Base64 でデータは 4/3 倍になるため、二つのフィールドの合計が本体の許容量に収まり、
+     * さらに本体を Base64 にしたものがコマンドのエンベロープに収まる必要がある。そうしないと
+     * 外側の上限が実際の制限となり、後で内側の上限を引き上げても理由が分からないまま失敗する。
      */
     public static final int TERMINAL_BODY_LIMIT = 256 * 1024;
     public static final int TERMINAL_RECORD_LIMIT = 128 * 1024;
@@ -115,6 +120,9 @@ public final class CsiNativeActivationProof {
         // Activation is a flat record, so a field-wise copy with a deep-copied
         // installRef gives the same fresh, deeply-immutable instance as a JSON
         // round trip without serializing the whole proof on every read.
+        // Activation は平坦なレコードなので、installRef を深くコピーし
+        // ながら各フィールドをコピーすれば、JSON を経由した場合と同様に、内部まで
+        // 不変な新しいインスタンスになる。読み取るたびに証明全体を直列化する必要はない。
         private static Activation copyActivation(Activation value) {
             return value == null ? null : new Activation(value.activationId(), value.workerId(),
                     value.installRef() == null ? null : value.installRef().deepCopy(),
@@ -748,6 +756,7 @@ public final class CsiNativeActivationProof {
         JsonNode physical = readObject(reference(ref, "managed-checkpoint", resources));
         if (ManagedCheckpointHistory.paged(physical)) {
             // Hydration verifies history through its revision-scoped reader.
+            // 履歴を復元する際は、対象リビジョン専用の読み取り処理を通じて履歴を検証する。
             ObjectNode active = physical.deepCopy();
             active.remove("history");
             checkpointResources(active, resources);
@@ -1054,6 +1063,8 @@ public final class CsiNativeActivationProof {
         long ordinal = previous.nextDeltaOrdinal();
         // A retry before the first delta resets the Hosted stream without
         // emitting a retraction; assistant commits otherwise retain its ordinal.
+        // 最初の差分が届く前に再試行すると、取り消しを通知せずに Hosted ストリームを
+        // リセットする。それ以外の場合、アシスタントのコミットではその通し番号を引き継ぐ。
         if (prior == null && boundedCommandId("assistant-delta:" + turnId + ":" + messageId + ":0").equals(id(metadata, "commandId"))) {
             ordinal = 0;
         }
@@ -1822,6 +1833,9 @@ public final class CsiNativeActivationProof {
     static byte[] canonicalBase64(JsonNode value, String field, int limit) {
         // Read the text directly: text() caps a field at 4096 characters, which would silently
         // clamp every caller's declared limit to 3072 decoded bytes.
+        // テキストを直接読み取る。text() はフィールドを 4096 文字に
+        // 制限するため、これを使うと呼び出し元が指定した上限にかかわらず、
+        // 復号後は気付かないうちに最大 3072 バイトに制限される。
         JsonNode node = value.get(field);
         require(node != null && node.isTextual() && !node.textValue().isEmpty());
         String encoded = node.textValue();
@@ -1836,7 +1850,7 @@ public final class CsiNativeActivationProof {
         }
     }
 
-    /** Decodes facts from a validated, unmodified parser continuation; grants no live authority. */
+    /** Decodes facts from a validated, unmodified parser continuation; grants no live authority. （検証済みで変更されていないパーサーの継続状態から事実を復号する。実行中の操作を認める権限は付与しない。） */
     public static TerminalProof terminal(List<JsonNode> records, JsonNode metadata,
             RuntimeProvisionRequest original, Genesis genesis, Activation previous, Prefix prefix,
             long previousSequence, String previousUuid, String previousCommitDigest,
@@ -2062,6 +2076,8 @@ public final class CsiNativeActivationProof {
         double magnitude = Math.abs(value);
         BigDecimal decimal = BigDecimal.valueOf(magnitude).stripTrailingZeros();
         // Java 21 may prefer two digits when one suffices; native JSON uses one.
+        // 有効数字が 1 桁で足りる場合でも Java 21 は 2 桁を
+        // 選ぶことがあるが、ネイティブ側の JSON は 1 桁を使う。
         if (decimal.precision() == 2) {
             BigDecimal exact = new BigDecimal(magnitude);
             BigDecimal lower = exact.round(new MathContext(1, RoundingMode.FLOOR)).stripTrailingZeros();

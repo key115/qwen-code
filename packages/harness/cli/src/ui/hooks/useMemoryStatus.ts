@@ -27,6 +27,8 @@ export interface UseMemoryStatusReturn {
  * CoreEvent.MemoryChanged. Owns its own state so AppContainer doesn't have
  * to thread MemoryChanged listeners alongside its other responsibilities.
  */
+// CoreEvent.MemoryChanged が通知する AGENTS.md などのメモリファイルの件数と、ファイル別の警告を追跡する。
+// 専用の状態を持つことで、他の処理も担う AppContainer に MemoryChanged のリスナーを引き回さずに済む。
 export function useMemoryStatus(config: Config): UseMemoryStatusReturn {
   const [memoryMdFileCount, setMemoryMdFileCount] = useState<number>(
     config.getMemoryMdFileCount(),

@@ -849,6 +849,7 @@ describe('sessionBroadcast: idle permission policy', () => {
   it('sends the latest snapshot after subscribing; deduplicates unrelated changes and unsubscribes', async () => {
     const harness = setup();
     // A change between initialize and broadcast must not be lost.
+    // 初期化と一斉配信の間で起きた変更も取りこぼさない。
     harness.restrictions.set('yolo', 'disabled');
     harness.broadcast.startAfterInitialize({ declarations: {}, initialCommands: [] });
     expect(harness.permissionListeners.size).toBe(1);

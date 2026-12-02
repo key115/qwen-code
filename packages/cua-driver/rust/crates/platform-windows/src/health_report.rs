@@ -7,6 +7,16 @@
 //!
 //! The TCC / bundle checks emit `status: "skip"` with `message: "not
 //! applicable on Windows"` rather than `fail`; Windows has no TCC.
+//!
+//! Windows 用の `health_report` プロバイダー。
+//!
+//! `win32` 用の [`cua_driver_core::health_report::HealthCheckProvider`] を
+//! 実装する。既存の UIA と DXGI の検査を再利用する。
+//! AX は [`crate::diagnostics::ui_automation_available`] を参照。
+//! 画面キャプチャーには `D3D11CreateDevice` をその場で試す。
+//!
+//! Windows に TCC はないので、TCC とバンドルの検査は `fail` にせず、
+//! `status: "skip"` と `message: "not applicable on Windows"` を返す。
 
 use async_trait::async_trait;
 use cua_driver_core::health_report::{
@@ -19,6 +29,11 @@ use cua_driver_core::health_report::{
 /// TCC/bundle entries surfaced as `skip("not applicable on Windows")`
 /// rather than `fail`. Skipped entries still appear so cross-platform
 /// consumers see a complete check map.
+///
+/// Windows 用の正式な検査名。Swift の PR と同じ取り決めに従い、TCC と
+/// バンドルの項目は `fail` でなく `skip("not applicable on Windows")`
+/// として返す。スキップした項目も含めるので、
+/// クロスプラットフォームの利用側はすべての検査項目を参照できる。
 pub const WINDOWS_CHECK_NAMES: &[&str] = &[
     NAME_BINARY_VERSION,
     NAME_PLATFORM_SUPPORTED,
@@ -61,6 +76,7 @@ impl HealthCheckProvider for WindowsHealthProvider {
 }
 
 // ── Individual checks ────────────────────────────────────────────────────────
+// ── 個別の検査 ────────────────────────────────────────────────────────
 
 pub(crate) fn check_binary_version() -> CheckEntry {
     CheckEntry::pass(
@@ -72,6 +88,8 @@ pub(crate) fn check_binary_version() -> CheckEntry {
 pub(crate) fn check_platform_supported() -> CheckEntry {
     // The Windows build is gated behind `cfg(target_os = "windows")`,
     // so reaching this code path already implies a supported platform.
+    // Windows のビルドには `cfg(target_os = "windows")` 条件が
+    // あるので、ここに到達すればサポート対象のプラットフォームである。
     let arch = arch_label();
     let os_version = ver_string().unwrap_or_else(|| "unknown".to_owned());
     CheckEntry::pass(
@@ -92,6 +110,10 @@ pub(crate) fn check_session_active() -> CheckEntry {
 /// Standard "this category does not exist on Windows" entry. Used for
 /// `tcc_*` and `bundle_identity` so cross-platform consumers can rely
 /// on a known answer rather than the entry being missing.
+///
+/// Windows には存在しないカテゴリーを示す標準項目。
+/// `tcc_*` と `bundle_identity` に使う。項目を省略せず既知の
+/// 応答を返すので、クロスプラットフォームの利用側が判定できる。
 fn skip_not_applicable(name: &str) -> CheckEntry {
     CheckEntry::skip(name.to_owned(), "not applicable on Windows".to_owned())
 }
@@ -99,6 +121,8 @@ fn skip_not_applicable(name: &str) -> CheckEntry {
 async fn check_ax_capability() -> CheckEntry {
     // CoCreateInstance is synchronous and can take a few ms; keep the
     // async runtime responsive by punting to spawn_blocking.
+    // CoCreateInstance は同期呼び出しで数ミリ秒かかる場合がある。
+    // 非同期ランタイムの応答性を保つため spawn_blocking に委ねる。
     let result = tokio::task::spawn_blocking(crate::diagnostics::ui_automation_available)
         .await
         .unwrap_or(Err("UIA probe task panicked".to_owned()));
@@ -145,9 +169,13 @@ async fn check_screen_capture_capability() -> CheckEntry {
 }
 
 // ── Probes ───────────────────────────────────────────────────────────────────
+// ── 検査処理 ───────────────────────────────────────────────────────────────────
 
 /// Try to create a hardware D3D11 device + BGRA-capable feature level
 /// 11.0 — exactly what the WGC capture path needs.
+///
+/// ハードウェア D3D11 デバイスを、BGRA 対応の機能レベル 11.0 で
+/// 作成できるか試す。WGC のキャプチャー経路が必要とする条件と一致する。
 #[cfg(target_os = "windows")]
 fn probe_d3d11_device() -> Result<(), String> {
     use windows::Win32::Graphics::{
@@ -174,6 +202,7 @@ fn probe_d3d11_device() -> Result<(), String> {
     };
     result.map_err(|e| format!("D3D11CreateDevice: {e}"))?;
     // Drop the COM interfaces explicitly so Release runs on this thread.
+    // Release がこのスレッドで実行されるよう、COM インターフェースを明示的に破棄する。
     drop(context);
     drop(device);
     Ok(())
@@ -186,6 +215,9 @@ fn probe_d3d11_device() -> Result<(), String> {
 
 /// `cmd /c ver` — e.g. "Microsoft Windows [Version 10.0.19045.4170]".
 /// Fails fast on non-Windows — returns `None`.
+///
+/// `cmd /c ver` の出力例は「Microsoft Windows [Version
+/// 10.0.19045.4170]」。Windows 以外ではすぐに失敗し、`None` を返す。
 fn ver_string() -> Option<String> {
     #[cfg(target_os = "windows")]
     {
@@ -217,6 +249,7 @@ fn arch_label() -> &'static str {
 }
 
 // ── Tests ────────────────────────────────────────────────────────────────────
+// ── テスト ────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
@@ -256,6 +289,11 @@ mod tests {
     // CI matrices that don't target Windows still verify the schema
     // shape — the platform-skipped entries are deterministic regardless
     // of host.
+    // ディスパッチャーを通すエンドツーエンドの確認。
+    // Windows の正式な検査名がすべて宣言順に応答に
+    // 現れる。プラットフォーム非該当の結果はホストに
+    // かかわらず一定なので、Windows を対象にしない CI でも
+    // スキーマの構造を検証できるよう全ホストで実行する。
     #[tokio::test]
     async fn invoke_full_run_produces_windows_check_set() {
         let provider = Arc::new(WindowsHealthProvider);
@@ -280,6 +318,9 @@ mod tests {
         // Cross-platform consumers depend on these being skipped (not
         // failed) on Windows — that's the documented "not applicable"
         // shape.
+        // クロスプラットフォームの利用側では、これらの
+        // 項目が Windows で失敗ではなくスキップ扱いになることを
+        // 前提とする。仕様の「not applicable」に相当する。
         let by_name: std::collections::HashMap<_, _> = structured["checks"]
             .as_array()
             .unwrap()

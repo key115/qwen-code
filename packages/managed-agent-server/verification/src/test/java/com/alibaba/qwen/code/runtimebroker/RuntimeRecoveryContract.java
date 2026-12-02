@@ -209,6 +209,11 @@ public final class RuntimeRecoveryContract {
      * missing ids stay absent so the caller can keep counting them as held,
      * RELEASED rows come back so the caller can discharge them, and a
      * duplicated identity is still refused as ambiguous.
+     *
+     * 再起動時のドレイン対象一覧を、ID 100 件ごとに SQL を 1 回実行して解決する Harness 単位の候補
+     * 照会（#13986 レビュー R1-9）。存在しない ID は欠落のままにして呼び出し元が保持中と数えられる
+     * ようにし、RELEASED 行は返して義務を解消できるようにする。重複した識別情報は引き続き曖昧として
+     * 拒否する。
      */
     public static void verifyHistoricalInventory(RuntimeSessionRepository sessions,
             String prefix) {
@@ -251,6 +256,8 @@ public final class RuntimeRecoveryContract {
         assertEquals("runtime_session_ambiguous", ambiguous.getCode());
         // 101 candidates cross the one-hundred-id statement boundary; a
         // batched read that only issued the first chunk would lose one.
+        // 候補 101 件は SQL 文の単位である 100 ID をまたぐ。最初のチャンクしか読まない一括照会だと 1
+        // 件を失う。
         List<String> bulk = new java.util.ArrayList<>();
         for (int index = 0; index < 101; index++) {
             String id = prefix + "-bulk-" + index;
@@ -271,11 +278,16 @@ public final class RuntimeRecoveryContract {
      * check and the RELEASING transition commit as one decision under the
      * Session row lock is the cross-process race in
      * {@code Issue13183AdversarialTest}.
+     *
+     * 解放判定の結果に関する契約（#13183 項目 1）。各ケースは単一スレッドで動き、状態遷移と拒否を
+     * 検証する。アクティブな実行がないことの確認と RELEASING への遷移がセッション行のロック下で一つ
+     * の判断としてコミットされることは、Issue13183AdversarialTest のプロセス間の競合で検証する。
      */
     public static void verifyBeginSessionRelease(RuntimeBindingRepository bindings,
             RuntimeSessionRepository sessions,
             ToolExecutionRepository executions, String prefix) {
         // A READY session with no executions transitions, once.
+        // 実行のない READY セッションは一度だけ遷移する。
         Fixture ready = new Fixture(bindings, sessions, executions,
                 prefix + "-ready");
         RuntimeSessionRecord releasing = bindings.beginSessionRelease(
@@ -284,13 +296,16 @@ public final class RuntimeRecoveryContract {
                 releasing.getState());
         assertEquals(ready.session.getVersion() + 1, releasing.getVersion());
         // Already RELEASING hands the current record back.
+        // すでに RELEASING なら現在の記録を返す。
         assertEquals(releasing.getVersion(), bindings.beginSessionRelease(
                 sessions, executions, releasing).getVersion());
         // A stale snapshot loses.
+        // 古いスナップショットでは更新に失敗する。
         assertNull(bindings.beginSessionRelease(sessions, executions,
                 ready.session));
 
         // An active execution blocks the transition and nothing moves.
+        // アクティブな実行があれば遷移は拒否され、何も動かない。
         Fixture busy = new Fixture(bindings, sessions, executions,
                 prefix + "-busy");
         busy.prepare("call");
@@ -308,6 +323,10 @@ public final class RuntimeRecoveryContract {
         // releases while the busy one stays refused. Widening it to the
         // binding would make every healthy session on a busy binding
         // unreleasable, and a single-session fixture cannot tell.
+        // 判定範囲はセッション単位である。同じバインディング上でも、自身に実行がない別のセッションは解放
+        // でき、使用中のセッションだけが拒否される。範囲をバインディング全体に広げると使用中の
+        // バインディングに属する正常なセッションまですべて解放不能になり、単一セッションのフィクスチャ
+        // では違いを検出できない。
         RuntimeSessionRecord siblingAcquiring = bindings.admitSession(sessions,
                 new RuntimeSessionRecord(new RuntimeSession(busy.id + "-harness",
                         busy.session.getRuntimeSessionId() + "-sibling",
@@ -328,6 +347,7 @@ public final class RuntimeRecoveryContract {
                                 busy.session)).getCode());
 
         // ACQUIRING transitions (a broker that died mid-acquire).
+        // ACQUIRING も遷移する。取得の途中で Broker が終了した場合に当たる。
         Fixture acquiring = new Fixture(bindings, sessions, executions,
                 prefix + "-acquiring");
         RuntimeSessionRecord backToAcquiring = sessions.compareAndSet(
@@ -338,6 +358,7 @@ public final class RuntimeRecoveryContract {
                         backToAcquiring).getState());
 
         // A terminal session is refused.
+        // 終端に達したセッションは拒否される。
         Fixture failedFixture = new Fixture(bindings, sessions, executions,
                 prefix + "-failed");
         RuntimeSessionRecord failedSession = sessions.compareAndSet(
@@ -350,6 +371,7 @@ public final class RuntimeRecoveryContract {
         assertEquals("runtime_session_not_ready", notReady.getCode());
 
         // RELEASED hands the current record back.
+        // RELEASED なら現在の記録を返す。
         Fixture toRelease = new Fixture(bindings, sessions, executions,
                 prefix + "-released");
         RuntimeSessionRecord released = bindings.completeSessionRelease(
@@ -366,6 +388,11 @@ public final class RuntimeRecoveryContract {
      * binding generation and Runtime Session counts, and only when its
      * capture never proved the writer stopped; a complete or detached
      * capture, or a result without one, frees the mount.
+     *
+     * #13800。マウント返却時にキャプチャを調べる照会。対象となるのは、このバインディング世代と
+     * Runtime セッションの SETTLED 行で、そのキャプチャで書き込み元の停止が一度も証明されていない
+     * 場合だけである。キャプチャが完全または切り離し型の場合や、結果にキャプチャがない場合はマウント
+     * を解放する。
      */
     public static void verifyUnprovenCapture(RuntimeBindingRepository bindings,
             RuntimeSessionRepository sessions, ToolExecutionRepository executions,
@@ -433,7 +460,10 @@ public final class RuntimeRecoveryContract {
             this(bindings, sessions, executions, id, runtimeSessionId, false);
         }
 
-        /** {@code sessionIsolated} binds a session-class Runtime to the harness Session {@code id + "-harness"}. */
+        /** {@code sessionIsolated} binds a session-class Runtime to the harness Session {@code id + "-harness"}.
+         * sessionIsolated は session 種別の Runtime を、id に「-harness」を付けた Harness セッションに
+         * 対応付ける。
+         */
         public Fixture(RuntimeBindingRepository bindings, RuntimeSessionRepository sessions,
                 ToolExecutionRepository executions, String id, String runtimeSessionId, boolean sessionIsolated) {
             this.id = id;

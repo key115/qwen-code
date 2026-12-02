@@ -30,6 +30,9 @@ interface DiffFileViewProps {
  * Uses BaseTabDialog for consistent title/separator/footer/keyboard chrome.
  * ESC returns to the file list (handled by BaseTabDialog's onClose).
  */
+// ファイルの統一差分を文字列で取得し、DiffRenderer の ColorDiff または ColorFile で構文の色分け、単語単位の差分、行番号を描画する。
+// 読み込むデータは1ファイルあたり MAX_LINES_PER_FILE 行までとし、表示内容は端末本来のスクロールバックに流す。
+// 共通の BaseTabDialog で見出し、区切り、フッター、キー操作をそろえ、Esc を押すと onClose を通じてファイル一覧に戻る。
 export const DiffFileView: React.FC<DiffFileViewProps> = ({
   file,
   onClose,
@@ -46,7 +49,7 @@ export const DiffFileView: React.FC<DiffFileViewProps> = ({
 
   return (
     <BaseTabDialog title={breadcrumbTitle} onClose={onClose}>
-      {/* File header */}
+      {/* File header（ファイルの見出し） */}
       <Box flexDirection="column">
         <Text bold color={theme.text.primary}>
           {file.path}
@@ -74,7 +77,7 @@ export const DiffFileView: React.FC<DiffFileViewProps> = ({
         </Box>
       </Box>
 
-      {/* Diff content */}
+      {/* Diff content（差分の内容） */}
       {!diffString ? (
         <Text color={theme.text.secondary}>
           {file.isUntracked
@@ -91,7 +94,7 @@ export const DiffFileView: React.FC<DiffFileViewProps> = ({
         />
       )}
 
-      {/* Truncation indicator */}
+      {/* Truncation indicator（差分が途中で省略されたことを示す表示） */}
       {truncated && (
         <Box>
           <Text color={theme.text.secondary} dimColor italic>

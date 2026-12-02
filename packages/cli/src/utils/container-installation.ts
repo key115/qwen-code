@@ -41,6 +41,9 @@ async function canonicalDirectory(path: string): Promise<string> {
     );
   }
   // Missing lookup directories still matter: a later import can search them.
+  //
+  // 日本語
+  // 現時点で存在しない検索ディレクトリも保持する。後続のインポートがそこを検索する可能性がある。
   return entry ? realpath(canonical) : canonical;
 }
 
@@ -61,6 +64,9 @@ export async function containerTrustedDirectories(
   }
   const roots = [bundle];
   // Close over canonical lookup roots, including Node's global search paths.
+  //
+  // 日本語
+  // Node.js のグローバル検索パスも含め、正規化した検索ルートをクロージャーに保持する。
   for (const root of roots) {
     signal.throwIfAborted();
     const lookup = createRequire(join(root, 'cli.js')).resolve.paths(

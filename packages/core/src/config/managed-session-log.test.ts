@@ -68,6 +68,9 @@ import { isSlowTestHost } from '../test-utils/slow-test-host.js';
 const SESSION_ID = '3f2504e0-4f89-41d3-9a0c-0305e82c3301';
 
 // Mirrors METADATA_REANCHOR_BYTES in chatRecordingService.ts.
+//
+// 日本語
+// chatRecordingService.ts の METADATA_REANCHOR_BYTES と揃える。
 const REANCHOR_GROWTH_BYTES = 32 * 1024 + 2 * 1024;
 
 // The title tests below push tens of KiB through the writer — via a renewal
@@ -76,6 +79,14 @@ const REANCHOR_GROWTH_BYTES = 32 * 1024 + 2 * 1024;
 // 60 s ecs-qwen lane ceiling in #14581, and the record burst overran it on
 // shard 7/8 of run 42569326136. Slow hosts get double the ceiling; fast hosts
 // keep the lane default.
+//
+// 日本語
+// 下のタイトルのテストは、更新ループや多数のレコードの書き込みで
+// 数十 KiB を書き込み側に渡す。所要時間を決めるのは検証処理ではなく、
+// ホスト上での負荷の競合による追記ごとのコスト。#14581 の更新ループは
+// ecs-qwen の60秒制限を超え、まとまったレコードの書き込みも
+// 実行 42569326136 の分割7/8で超過した。遅いホストでは上限を二倍にし、
+// 速いホストではジョブの既定値を使う。
 const heavyTitleTimeoutMs = isSlowTestHost() ? 120_000 : undefined;
 
 let root: string;
@@ -88,6 +99,9 @@ beforeEach(async () => {
   runtimeDir = path.join(root, 'runtime');
   await mkdir(projectDir, { recursive: true });
   // An exported QWEN_RUNTIME_DIR outranks the static override.
+  //
+  // 日本語
+  // エクスポートした QWEN_RUNTIME_DIR は固定の上書き値より優先する。
   vi.stubEnv('QWEN_RUNTIME_DIR', runtimeDir);
   Storage.setRuntimeBaseDir(runtimeDir);
 });
@@ -99,7 +113,7 @@ afterEach(async () => {
   await rm(root, { recursive: true, force: true });
 });
 
-/** What a crash leaves: the writer's lock, naming a process that is gone. */
+/** What a crash leaves: the writer's lock, naming a process that is gone. （クラッシュで残るものを再現する。終了済みプロセスを指す、書き込み側のロック。） */
 async function crashWriterLock(): Promise<Record<string, unknown>> {
   const crashed = await lockRecord();
   await writeFile(
@@ -113,7 +127,7 @@ function sessionService(): SessionService {
   return new SessionService(projectDir, { runtimeBaseDir: runtimeDir });
 }
 
-/** A Config the way a Managed host would build one for this session. */
+/** A Config the way a Managed host would build one for this session. （管理ホストがこのセッション用に構築する形式の Config。） */
 function managedConfig(params: Partial<ConfigParameters> = {}): Config {
   return new Config({
     sessionId: SESSION_ID,
@@ -131,7 +145,7 @@ function managedConfig(params: Partial<ConfigParameters> = {}): Config {
   });
 }
 
-/** A Config that restores this session through its projection, as the daemon does. */
+/** A Config that restores this session through its projection, as the daemon does. （デーモンと同様に、投影を使ってこのセッションを復元する Config。） */
 function restoringConfig(): Config {
   return managedConfig({
     sessionRestoreProjectionSource: () =>
@@ -142,6 +156,9 @@ function restoringConfig(): Config {
 }
 
 // Stops initialization where hooks, MCP and tools would start.
+//
+// 日本語
+// フック、MCP、ツールが開始する直前で初期化を止める。
 async function start(config: Config): Promise<Config> {
   vi.spyOn(
     config as unknown as { initializeInternal(): Promise<void> },
@@ -166,6 +183,9 @@ async function writeOwnerOnlyTranscript(): Promise<void> {
   const transcriptPath = sessionService().getSessionTranscriptPath(SESSION_ID);
   await mkdir(path.dirname(transcriptPath), { recursive: true });
   // What a create leaves when it stops between its two appends.
+  //
+  // 日本語
+  // 二回の追記の間で作成処理が止まった場合に残る内容。
   await writeFile(
     transcriptPath,
     `${JSON.stringify({
@@ -212,6 +232,10 @@ describe('Managed Session log recording', () => {
     });
     // The definition records the mode the session has when it starts, not
     // the one it was built with.
+    //
+    // 日本語
+    // 定義に記録するのは、構築時のモードではなく、
+    // セッション開始時のモード。
     building.setApprovalMode(ApprovalMode.PLAN);
     const config = await start(building);
     recordUser(config, 'first prompt');
@@ -220,6 +244,10 @@ describe('Managed Session log recording', () => {
     const records = await transcriptRecords();
     // The authority writes the owner record before the header, so Legacy
     // entries refuse the session even if the header never lands.
+    //
+    // 日本語
+    // 管理側はヘッダーより前に所有者レコードを書く。
+    // そのためヘッダーがなくても、従来の経路はこのセッションを拒否する。
     expect(records[0]).toMatchObject({
       type: 'system',
       subtype: 'session_execution_engine',
@@ -228,6 +256,10 @@ describe('Managed Session log recording', () => {
     expect(records[1]?.['subtype']).toBe(MANAGED_SESSION_HEADER_SUBTYPE);
     // Every other line belongs to a committed Managed transaction; the user
     // record never lands raw.
+    //
+    // 日本語
+    // ほかの行はすべて確定済みの管理トランザクションに属し、
+    // ユーザーのレコードが加工されずに書かれることはない。
     for (const record of records.slice(2)) {
       expect([
         MANAGED_SESSION_EVENT_SUBTYPE,
@@ -241,6 +273,9 @@ describe('Managed Session log recording', () => {
     });
     expect(scan.uncommitted).toBe(0);
     // The session is the activation's worker, with a five-minute horizon.
+    //
+    // 日本語
+    // セッションはアクティブ化のワーカーになり、有効期間は5分。
     expect(scan.activation?.workerId).toBe(SESSION_ID);
     expect(
       scan.events.find((event) => event.kind === 'activation.changed')?.payload[
@@ -248,6 +283,9 @@ describe('Managed Session log recording', () => {
       ],
     ).toBe(5 * 60 * 1000);
     // The definition carries configuration identity only.
+    //
+    // 日本語
+    // 定義に含めるのは設定の識別情報だけ。
     const definition = JSON.parse(
       (
         await LocalManagedSessionResourceStore.create({
@@ -278,6 +316,9 @@ describe('Managed Session log recording', () => {
     expect(await activeChatTexts(config)).toEqual(['first prompt']);
 
     // The writer pins the Managed schema while the session is open.
+    //
+    // 日本語
+    // セッションを開いている間、書き込み側は管理形式のスキーマを固定する。
     expect(await lockRecord()).toMatchObject({
       state: 'active',
       schema_version: 3,
@@ -291,9 +332,15 @@ describe('Managed Session log recording', () => {
     await first.closeSessionWriter();
 
     // Releasing would delete the lock and leave the log open to any writer.
+    //
+    // 日本語
+    // 解放するとロックが削除され、誰でもログに書き込めるようになる。
     const sealed = await lockRecord();
     expect(sealed).toMatchObject({ state: 'sealed', schema_version: 3 });
     // The log records that the session stopped advancing before the seal.
+    //
+    // 日本語
+    // ログには、封印前にセッションの進行が止まったことが記録される。
     const scan = await LocalJsonlManagedSessionJournalStore.read({
       transcriptPath: sessionService().getSessionTranscriptPath(SESSION_ID),
       runtimeBaseDir: runtimeDir,
@@ -359,6 +406,10 @@ describe('Managed Session log recording', () => {
 
     // The process dies after writing a transaction's events and before its
     // commit marker; its lock is reclaimed afterwards.
+    //
+    // 日本語
+    // トランザクションのイベントを書いた後、コミットマーカーを書く前にプロセスが終了する。
+    // その後ロックを回収する。
     const appendJsonLine = SessionWriterLease.prototype.appendJsonLine;
     const append = vi
       .spyOn(SessionWriterLease.prototype, 'appendJsonLine')
@@ -388,6 +439,9 @@ describe('Managed Session log recording', () => {
     const second = await start(restoringConfig());
     expect(await activeChatTexts(second)).toEqual(['committed prompt']);
     // The committed prefix stays; the tail moved to the diagnostic file.
+    //
+    // 日本語
+    // 確定済みの先頭部分は残り、末尾の未確定部分は診断用ファイルに移った。
     expect(
       (await readFile(transcriptPath)).subarray(0, committedBytes.length),
     ).toEqual(committedBytes);
@@ -413,6 +467,14 @@ describe('Managed Session log recording', () => {
       // the rename off the offset sampled for it and charges its growth after
       // the title reset, landing the next anchor a record early. Renewal-driven
       // anchoring has its own cases below.
+      //
+      // 日本語
+      // このケースはバイトオフセットでログを読むため、
+      // テスト自身のレコード以外が書き込まれてはいけない。アクティブ化の更新は
+      // リース期間の3分の1（100秒）ごとで、延長したこのテストの制限内に発生し得る。
+      // 更新が一度入ると、タイトル変更のために計測したオフセットがずれ、その増分が
+      // タイトルのリセット後にも計上されるため、次のアンカーが1レコード早く入る。
+      // 更新を契機とするアンカーの検証は、下に別途ある。
       vi.spyOn(
         LocalManagedSessionAuthority.prototype,
         'renewActivation',
@@ -435,6 +497,14 @@ describe('Managed Session log recording', () => {
       // records, not bytes: a message body goes to the resource store and the
       // log carries only its ref, so every record adds the same ~2 KiB here no
       // matter how much text it holds.
+      //
+      // 日本語
+      // セッション一覧はログの先頭と末尾をそれぞれ64 KiB 読む。
+      // タイトル変更は先頭の範囲を外れ、その後のレコードで末尾側の範囲からも外れる。
+      // レコーダーがアンカーを付け直さない場合にそうなる。大量の書き込みは
+      // バイト数ではなくレコード数で数える。メッセージ本文はリソースストアに入り、
+      // ログには参照だけが含まれるため、テキストの長さによらず一件あたり
+      // 約2 KiB 増える。
       for (let index = 0; index < 45; index++) {
         recordUser(config, `before the rename ${index}`);
       }
@@ -451,6 +521,10 @@ describe('Managed Session log recording', () => {
       await recorder.flush();
       // Both windows must actually miss the rename, or the read below would
       // pass without any re-anchor having happened.
+      //
+      // 日本語
+      // 両方の範囲で実際にタイトル変更を見落とす必要がある。
+      // そうしないと、アンカーが付け直されていなくても下の読み取りが成功する。
       expect(renamedAt).toBeGreaterThan(LITE_READ_BUF_SIZE);
       expect(renamedAt).toBeLessThan(
         (await stat(transcriptPath)).size - LITE_READ_BUF_SIZE,
@@ -460,6 +534,9 @@ describe('Managed Session log recording', () => {
         source: 'manual',
       });
       // Re-anchors come no more often than every 32 KiB of growth.
+      //
+      // 日本語
+      // アンカーの付け直しは、ログが32 KiB 増えるごとに最大一度。
       const offsets: number[] = [];
       let offset = 0;
       for (const line of (await readFile(transcriptPath, 'utf8')).split('\n')) {
@@ -480,6 +557,9 @@ describe('Managed Session log recording', () => {
         'Renamed title',
       );
       // A restored rename commits one record, not the rename and a re-anchor.
+      //
+      // 日本語
+      // 復元後のタイトル変更では、タイトル変更とアンカーの二件ではなく一件だけ確定する。
       const before = await titleRecords();
       await expect(
         restored
@@ -512,6 +592,9 @@ describe('Managed Session log recording', () => {
         sessionService().getSessionTranscriptPath(SESSION_ID);
       const titledAt = (await stat(transcriptPath)).size;
       // While the session is idle, the renewal timer is the only writer.
+      //
+      // 日本語
+      // セッションがアイドル中に書き込むのは、更新タイマーだけ。
       const { authority } = (
         config as unknown as { managedSession: ManagedSession }
       ).managedSession;
@@ -528,6 +611,9 @@ describe('Managed Session log recording', () => {
         title: 'Idle title',
       });
       // The title it wrote is not on the chain the next record continues.
+      //
+      // 日本語
+      // 更新タイマーが書いたタイトルは、次のレコードが継ぐチェーンには含まれない。
       recordUser(config, 'after finalize');
       const texts = await activeChatTexts(config);
       expect(texts[0]).toBe('prompt 0');
@@ -547,6 +633,10 @@ describe('Managed Session log recording', () => {
       const building = managedConfig();
       // The takeover policy the ACP host sets; without it a handoff close is
       // an ordinary one.
+      //
+      // 日本語
+      // ACP ホストが設定する引き継ぎポリシー。これがなければ、
+      // 引き継ぎ時の終了も通常の終了として扱う。
       if (ending === 'a handoff close') {
         building.setSessionWriterTakeoverPolicy('certified');
       }
@@ -570,12 +660,18 @@ describe('Managed Session log recording', () => {
         await authority.renewActivation({ leaseDurationMs: 5 * 60 * 1000 });
       }
       // The session list now finds only the early title, in the head window.
+      //
+      // 日本語
+      // セッション一覧の先頭側の読み取り範囲では、現在は初期のタイトルだけが見つかる。
       expect(sessionService().getSessionTitleInfo(SESSION_ID)).toMatchObject({
         title: 'Early title',
       });
 
       if (ending === 'a handoff close') {
         // The daemon's Managed shutdown closes the writer without finalize().
+        //
+        // 日本語
+        // デーモンの管理セッション終了は finalize() を呼ばず、書き込み側を閉じる。
         await config.closeSessionWriter({ handoff: true });
         expect(sessionService().getSessionTitleInfo(SESSION_ID)).toMatchObject({
           title: 'Renamed title',
@@ -600,6 +696,9 @@ describe('Managed Session log recording', () => {
         });
       } else {
         // The process dies; its lock is reclaimed afterwards.
+        //
+        // 日本語
+        // プロセスが終了し、その後ロックを回収する。
         await crashWriterLock();
       }
 
@@ -628,6 +727,9 @@ describe('Managed Session log recording', () => {
         '"domain":"session_metadata"',
       ).length - 1;
     // Records until an anchor lands behind the last of them.
+    //
+    // 日本語
+    // 最後のレコードより後にアンカーが入るまでレコードを書き込む。
     let anchored = false;
     for (let index = 0; index < 40 && !anchored; index++) {
       const before = await titleRecords();
@@ -664,6 +766,10 @@ describe('Managed Session log recording', () => {
     const recorder = restored.getChatRecordingService()!;
     // As on a Legacy restore: the source is already recorded, and another is
     // refused.
+    //
+    // 日本語
+    // 従来のセッションの復元と同じく、入力元はすでに記録済みなので、
+    // 別の入力元は拒否する。
     await expect(recorder.recordSessionSource('creator', 'one')).resolves.toBe(
       true,
     );
@@ -688,6 +794,10 @@ describe('Managed Session log recording', () => {
 
   // An unreadable file is made with chmod, which neither Windows nor root
   // with its DAC capabilities honours.
+  //
+  // 日本語
+  // chmod で読めないファイルを作る。Windows と、DAC を上書きする権限を持つ root では、
+  // この読み取り制限が効かない。
   it.skipIf(!arePermissionBitsEnforced())(
     'keeps a reclaimed lock when it cannot read the log',
     async () => {
@@ -700,6 +810,10 @@ describe('Managed Session log recording', () => {
       try {
         // The lock is reclaimed first; then the log becomes unreadable and the
         // restore fails.
+        //
+        // 日本語
+        // まずロックを回収し、その後ログが読めなくなるため、
+        // 復元が失敗する。
         const config = managedConfig({
           sessionRestoreProjectionSource: async () => {
             await chmod(transcriptPath, 0o000);
@@ -716,6 +830,10 @@ describe('Managed Session log recording', () => {
         await config.closeSessionWriter().catch(() => undefined);
         // Nothing tells whether the log holds Managed records, so the Managed
         // lock it took over stays in place rather than being dropped.
+        //
+        // 日本語
+        // ログに管理形式のレコードがあるか分からないので、
+        // 引き継いだ管理用ロックは解除せずそのまま保持する。
         const kept = await lockRecord();
         expect(kept).toMatchObject({ state: 'active', schema_version: 3 });
         expect(kept['owner_id']).not.toBe(crashed['owner_id']);
@@ -730,6 +848,9 @@ describe('Managed Session log recording', () => {
     const recorder = config.getChatRecordingService()!;
     await recorder.recordSessionSource('test-source');
     // Queued at once, so the source falls due while most of them still wait.
+    //
+    // 日本語
+    // まとめてキューに入れると、大半のレコードがまだ待機中の間に、再記録すべき項目の期限が来る。
     for (let index = 0; index < 30; index++) {
       recordUser(config, `burst ${index}`);
     }
@@ -747,6 +868,10 @@ describe('Managed Session log recording', () => {
     const anchorAt = sources[1]!;
     // Among the queued records, with the record before it in the log as its
     // parent rather than the last record queued.
+    //
+    // 日本語
+    // キューに入れたレコードの間に書く。親は最後にキューに入れたレコードではなく、
+    // ログ上で直前のレコードにする。
     expect(anchorAt).toBeLessThan(records.length - 1);
     expect(records[anchorAt]!.parentUuid).toBe(records[anchorAt - 1]!.uuid);
     await config.closeSessionWriter();
@@ -765,6 +890,10 @@ describe('Managed Session log recording', () => {
       ).managedSession;
       // The log moves past the re-anchor threshold while the rename is written,
       // so the anchor falls due as the rename lands.
+      //
+      // 日本語
+      // タイトル変更の書き込み中にログがアンカーのしきい値を超えるため、
+      // タイトル変更の確定時にアンカーも必要になる。
       const write = ManagedSessionRecordSink.prototype.write;
       vi.spyOn(ManagedSessionRecordSink.prototype, 'write').mockImplementation(
         async function (this: ManagedSessionRecordSink, record: ChatRecord) {
@@ -805,6 +934,9 @@ describe('Managed Session log recording', () => {
       recordUser(config, 'committed prompt');
       await recorder.flush();
       // Renewals alone make the title due, so its anchor is written on close.
+      //
+      // 日本語
+      // 更新だけでタイトルの再記録時期に達するので、終了時にアンカーを書く。
       const transcriptPath =
         sessionService().getSessionTranscriptPath(SESSION_ID);
       const from = (await stat(transcriptPath)).size;
@@ -836,6 +968,10 @@ describe('Managed Session log recording', () => {
       });
       // The failed anchor does not skip the stop: the log records that the
       // session stopped advancing before the seal.
+      //
+      // 日本語
+      // アンカーの書き込みに失敗しても停止は省かない。ログには
+      // 封印の前にセッションの進行を止めたことを記録する。
       const scan = await LocalJsonlManagedSessionJournalStore.read({
         transcriptPath: sessionService().getSessionTranscriptPath(SESSION_ID),
         runtimeBaseDir: runtimeDir,
@@ -858,6 +994,9 @@ describe('Managed Session log recording', () => {
     await first.closeSessionWriter();
 
     // A restored session anchors its title behind the first record it writes.
+    //
+    // 日本語
+    // 復元したセッションは、最初に書くレコードの直後でタイトルにアンカーを付ける。
     const restored = await start(restoringConfig());
     const write = ManagedSessionRecordSink.prototype.write;
     vi.spyOn(ManagedSessionRecordSink.prototype, 'write').mockImplementation(
@@ -871,6 +1010,9 @@ describe('Managed Session log recording', () => {
       true,
     );
     // Only the writes after it fail.
+    //
+    // 日本語
+    // それより後の書き込みだけが失敗する。
     await expect(recorder.flush()).rejects.toThrow('disk full');
     vi.restoreAllMocks();
     await restored.closeSessionWriter().catch(() => undefined);
@@ -886,6 +1028,9 @@ describe('Managed Session log recording', () => {
 
   it('keeps the chain through records that are not messages', async () => {
     // The same records on a Legacy session, whose chain includes the title.
+    //
+    // 日本語
+    // 同じレコードを従来のセッションに書く。従来のチェーンにはタイトルが含まれる。
     const describeChain = async (config: Config) =>
       (await config.getChatRecordingService()!.readActiveTranscriptChain()).map(
         (record) =>
@@ -910,6 +1055,10 @@ describe('Managed Session log recording', () => {
       recordUser(config, 'B');
       // What a session switch or an artifact migration writes before the
       // session goes on.
+      //
+      // 日本語
+      // セッションの切り替えや成果物の移行が、
+      // セッション再開前に書く内容。
       recorder.finalize();
       recordUser(config, 'C');
       await recorder.flush();
@@ -928,6 +1077,11 @@ describe('Managed Session log recording', () => {
     // The owner record precedes a Managed header and a Managed title is
     // metadata, so neither is in the chain; everything else is the chain
     // Legacy keeps.
+    //
+    // 日本語
+    // 所有者レコードは管理用ヘッダーの前にあり、管理形式のタイトルはメタデータなので、
+    // どちらもチェーンには含まれない。ほかのすべてのレコードは、
+    // 従来形式でも維持するチェーンを構成する。
     const expected = legacyChain.filter(
       (entry) =>
         entry !== 'custom_title' && entry !== 'session_execution_engine',
@@ -956,8 +1110,15 @@ describe('Managed Session log recording', () => {
     ).rejects.toThrow(ManagedSessionRecordRefusedError);
     // A carried kind in a shape its mapping cannot take is refused the same
     // way, before it reaches the log.
+    //
+    // 日本語
+    // 引き継いだ種類でも、対応する変換が受け付けない形式なら、
+    // ログに届く前に同じように拒否する。
     await expect(recorder.recordCustomTitle('', 'manual')).resolves.toBe(false);
     // Written without waiting: dropped instead of failing later writes.
+    //
+    // 日本語
+    // 待たずに書き込む。後続の書き込みを失敗させず、そのレコードを捨てる。
     recorder.recordNotification([{ text: 'background done' }], 'done');
 
     recordUser(config, 'still recorded');
@@ -1014,6 +1175,10 @@ describe('Managed Session log recording', () => {
 
     // Sealed again at the position the log stands at, so a restore takes it
     // over.
+    //
+    // 日本語
+    // ログの現在位置で再度封印し、次の復元処理で
+    // 引き継げるようにする。
     const restored = await start(restoringConfig());
     expect(await activeChatTexts(restored)).toEqual(['first prompt']);
     await restored.closeSessionWriter();
@@ -1045,6 +1210,10 @@ describe('Managed Session log recording', () => {
 
     // Same rules as the physical index builder: a daemon prompt id is
     // filled at the turn record, and a later turn result is first-wins.
+    //
+    // 日本語
+    // 実ファイルの索引を構築するときと同じ規則。デーモンのプロンプト ID は
+    // ターンレコードの時点で補い、後続のターン結果は最初のものを採用する。
     const page = await new SessionTranscriptReader(
       projectDir,
     ).readTurnIndexPage(SESSION_ID);
@@ -1129,6 +1298,11 @@ describe('Managed Session log recording', () => {
         // A mixed batch pins the skip granularity: the guard is per record,
         // so the healthy sibling entry is dropped with the torn one rather
         // than restored on its own.
+        //
+        // 日本語
+        // 正常項目と欠損項目を混ぜたバッチで、除外の単位を固定する。判定はレコード単位なので、
+        // 正常な同居項目だけを復元せず、
+        // 不完全な項目と一緒に除く。
         systemPayload: {
           snapshots: [
             {
@@ -1142,6 +1316,10 @@ describe('Managed Session log recording', () => {
       } as unknown as ChatRecord);
       // A healthy record after the damaged one: a whole-loop catch would
       // truncate the projection to the prefix before the damage.
+      //
+      // 日本語
+      // 破損したレコードの後に正常なレコードがある。ループ全体でまとめて例外を捕捉すると、
+      // 投影は破損前の先頭部分までに切り詰められてしまう。
       await sink.write({
         uuid: 'rec-user-2',
         parentUuid: 'rec-user-1',
@@ -1154,6 +1332,10 @@ describe('Managed Session log recording', () => {
       } as ChatRecord);
       // A valid snapshot after the damaged one: the catch must skip the
       // damaged record and keep accumulating, so this one survives.
+      //
+      // 日本語
+      // 破損したレコードの後に有効なスナップショットがある。
+      // 例外処理は破損レコードだけを飛ばし、蓄積を続けてこれを残す必要がある。
       await sink.write({
         uuid: 'rec-history-2',
         parentUuid: 'rec-user-2',
@@ -1205,6 +1387,9 @@ describe('Managed Session log recording', () => {
       'a restore',
       () => {
         // Closed while the restore reads its projection.
+        //
+        // 日本語
+        // 復元処理が投影を読み込んでいる間に閉じる。
         const source = sessionService();
         const closing = managedConfig({
           sessionRestoreProjectionSource: async () => {
@@ -1221,6 +1406,9 @@ describe('Managed Session log recording', () => {
       'a new session',
       () => {
         // Closed while the create publishes the resources its header needs.
+        //
+        // 日本語
+        // 作成処理が、ヘッダーに必要なリソースを公開している間に閉じる。
         const closing = managedConfig();
         const publish = LocalManagedSessionResourceStore.prototype.publish;
         vi.spyOn(
@@ -1274,6 +1462,9 @@ describe('Managed Session log recording', () => {
     const transcriptPath =
       sessionService().getSessionTranscriptPath(SESSION_ID);
     // A line the Managed format does not allow after its header, and no lock.
+    //
+    // 日本語
+    // 管理形式のヘッダーの後に許されない行があり、ロックはない。
     await writeFile(
       transcriptPath,
       `${await readFile(transcriptPath, 'utf8')}${JSON.stringify({
@@ -1299,6 +1490,9 @@ describe('Managed Session log recording', () => {
     );
     await config.closeSessionWriter().catch(() => undefined);
     // No position to seal it at, so it stays held rather than released.
+    //
+    // 日本語
+    // 封印する位置を特定できないので、解放せず保持したままにする。
     expect(await lockRecord()).toMatchObject({
       state: 'active',
       schema_version: 3,
@@ -1327,6 +1521,9 @@ describe('Managed Session log recording', () => {
       await readFile(sessionService().getSessionTranscriptPath(SESSION_ID)),
     ).toEqual(before);
     // Nothing Managed was written, so the lock is released for Legacy.
+    //
+    // 日本語
+    // 管理形式では何も書いていないので、従来形式で使えるようロックを解放する。
     await expect(
       stat(getSessionWriterLockPath(runtimeDir, SESSION_ID)),
     ).rejects.toMatchObject({ code: 'ENOENT' });
@@ -1341,6 +1538,9 @@ describe('Managed Session log recording', () => {
     const before = await readFile(transcriptPath);
 
     // The projection is checked before the log is opened, which writes to it.
+    //
+    // 日本語
+    // ログを開くと書き込みが発生するので、開く前に投影を検証する。
     const source = sessionService();
     const config = managedConfig({
       sessionRestoreProjectionSource: async () => {
@@ -1382,6 +1582,10 @@ describe('Managed Session log recording', () => {
 
     // Refused before the lease is taken, so the seal a Legacy successor
     // checks the transcript against is never retired.
+    //
+    // 日本語
+    // リースを取る前に拒否する。従来形式の後継が
+    // トランスクリプトの照合に使う封印は解除されない。
     const config = restoringConfig();
     vi.spyOn(
       config as unknown as { initializeInternal(): Promise<void> },
@@ -1412,6 +1616,9 @@ describe('Managed Session log recording', () => {
     );
     await config.closeSessionWriter().catch(() => undefined);
     // Nothing was written, so there is nothing for a lock to guard.
+    //
+    // 日本語
+    // 何も書いていないため、ロックで守る対象がない。
     await expect(
       stat(sessionService().getSessionTranscriptPath(SESSION_ID)),
     ).rejects.toMatchObject({ code: 'ENOENT' });
@@ -1437,6 +1644,10 @@ describe('Managed Session log recording', () => {
 
     // A Legacy handoff keeps its lock active here; a Managed log is sealed at
     // its committed position, which the failed record is not part of.
+    //
+    // 日本語
+    // 従来形式の引き継ぎではここでロックが有効なままになる。管理ログは
+    // 確定済みの位置で封印するため、書き込みに失敗したレコードは含まれない。
     await config.closeSessionWriter({ handoff: true }).catch(() => undefined);
     vi.restoreAllMocks();
     expect(await lockRecord()).toMatchObject({
@@ -1464,6 +1675,9 @@ describe('Managed Session log recording', () => {
     );
 
     // A damaged title costs the title, not the session.
+    //
+    // 日本語
+    // タイトルの破損で失うのはタイトルだけで、セッションは維持する。
     await expect(
       sessionService().readLiveRestoreProjection(SESSION_ID, {
         replay: { kind: 'none' },
@@ -1482,6 +1696,10 @@ describe('Managed Session log recording', () => {
     await first.closeSessionWriter();
     // A seal that names an earlier commit than the log holds, as when the log
     // changed after the session was sealed.
+    //
+    // 日本語
+    // 封印のコミット位置がログの位置より前にある。
+    // セッション封印後にログが変更された場合などが該当する。
     const sealed = await lockRecord();
     const mismatched = {
       ...sealed,
@@ -1494,6 +1712,10 @@ describe('Managed Session log recording', () => {
 
     // Refused every time, with the log's own error rather than as writer
     // contention.
+    //
+    // 日本語
+    // 書き込み側の競合ではなく、ログ自身のエラーとして
+    // 毎回拒否する。
     for (let attempt = 0; attempt < 2; attempt++) {
       const config = restoringConfig();
       vi.spyOn(
@@ -1524,6 +1746,10 @@ describe('Managed Session log recording', () => {
     );
     // The lock it acquired stays as a seal at the log's committed position,
     // which a later restore takes over.
+    //
+    // 日本語
+    // 取得したロックは、ログの確定位置を示す封印として残る。
+    // 後の復元処理がそのロックを引き継ぐ。
     expect(await lockRecord()).toMatchObject({
       state: 'sealed',
       schema_version: 3,
@@ -1612,6 +1838,9 @@ describe('Managed Session log recording', () => {
     await created.closeSessionWriter();
 
     // A crash-damaged store: the checkpoint's state body no longer reads.
+    //
+    // 日本語
+    // クラッシュで破損したストア。チェックポイントの状態本文はもう読めない。
     const stateRoot = path.join(runtimeDir, 'resources', SESSION_ID);
     let zeroed = 0;
     for (const kind of await readdir(stateRoot)) {
@@ -1628,6 +1857,9 @@ describe('Managed Session log recording', () => {
     expect(zeroed).toBeGreaterThan(0);
 
     // Conversion refuses an incomplete resource closure before admitting work.
+    //
+    // 日本語
+    // 作業を開始する前に、必要な関連リソースが欠けていれば変換を拒否する。
     await expect(start(restoringConfig())).rejects.toThrow(
       /on disk where|digest|not present/,
     );
@@ -1665,6 +1897,10 @@ describe('Managed Session log recording', () => {
     const outcomes = created.getManagedRuntimeOutcomes()!;
     // The crash window: the outcome and the receipt commit, then the
     // checkpoint's resolve fails.
+    //
+    // 日本語
+    // クラッシュが起きる時間帯。結果と受領記録が確定した後に、
+    // チェックポイントの確定処理が失敗する。
     const harness = (
       outcomes as unknown as {
         harness: {
@@ -1698,12 +1934,20 @@ describe('Managed Session log recording', () => {
     ).rejects.toThrow('crashed between');
     // The receipt the failure left behind is the durable proof the call took
     // effect — and what proves a call may never block.
+    //
+    // 日本語
+    // 失敗で残った受領記録は、呼び出しが実際に作用したことを示す永続的な証拠。
+    // その呼び出しを理由に処理を止めてはいけないことも示す。
     expect(outcomes.hasCommittedReceipt('call-a')).toBe(true);
     expect(outcomes.hasCommittedReceipt('call-b')).toBe(false);
     await created.closeSessionWriter();
 
     // The same durable bytes open unblocked: the restore repair settles the
     // item the failed resolve left in progress.
+    //
+    // 日本語
+    // 同じ永続データを開いたとき、処理は止まらない。
+    // 復元時の修復が、前回の失敗で進行中に残った項目を確定するため。
     const restored = await start(restoringConfig());
     expect(restored.getManagedSessionBlock()).toBeUndefined();
     await restored.closeSessionWriter();
@@ -1731,6 +1975,10 @@ describe('Managed Session log recording', () => {
     recordUser(created, 'read the file');
     // The model's call is on the log; its result never lands — the crash
     // window the restore repair exists for.
+    //
+    // 日本語
+    // モデルの呼び出しはログにあるが、結果は一度も記録されていない。
+    // 復元時に修復する対象となる、クラッシュの時間帯。
     created.getChatRecordingService()!.recordAssistantTurn({
       model: 'test-model',
       message: [
@@ -1769,6 +2017,11 @@ describe('Managed Session log recording', () => {
     // The repair re-records the settled result, and the projection this open
     // seeds the chat from must carry it: otherwise the first request after a
     // crash hands the model a functionCall that nothing answers.
+    //
+    // 日本語
+    // 修復は確定済みの結果を記録し直す。この読み込みで、チャットの初期化に使う
+    // 投影にはその結果が含まれる必要がある。そうでなければ、
+    // クラッシュ後の最初のリクエストは答えのない functionCall をモデルに渡す。
     const apiHistory = restored.getSessionRestoreRuntime()?.apiHistory ?? [];
     const functionResponses = apiHistory
       .flatMap((content) => content.parts ?? [])
@@ -1819,6 +2072,9 @@ describe('Managed host tools', () => {
     expect(setOnBudgetEvent).toHaveBeenCalledExactlyOnceWith(callback);
 
     // A later registry, such as a subagent's, does not inherit it.
+    //
+    // 日本語
+    // サブエージェント用など、後から作るレジストリには引き継がない。
     await config.createToolRegistry(undefined, { skipDiscovery: true });
     expect(setOnBudgetEvent).toHaveBeenCalledOnce();
   });
@@ -1885,6 +2141,10 @@ describe('Managed host tools', () => {
 
     // A settings reload or a working-directory change reconciles MCP servers
     // after initialization; a Managed session starts none.
+    //
+    // 日本語
+    // 設定の再読み込みや作業ディレクトリの変更は、初期化後に MCP サーバーを再構成する。
+    // 管理セッションはサーバーを一つも起動しない。
     (config as unknown as { initialized: boolean }).initialized = true;
     const getToolRegistry = vi.spyOn(config, 'getToolRegistry');
     await config.reinitializeMcpServers(mcpServers);
@@ -1928,6 +2188,9 @@ describe('Managed Runtime tools', () => {
       expect((tool as { environment?: unknown }).environment).toBe(environment);
     }
     // One environment per session, built for this Config.
+    //
+    // 日本語
+    // セッションごとに一つの環境を、この Config のために作る。
     await config.createToolRegistry(undefined, { skipDiscovery: true });
     expect(factory).toHaveBeenCalledExactlyOnceWith(config);
   });
@@ -1966,6 +2229,9 @@ describe('Managed Runtime tools', () => {
     const registry = new ToolRegistry(config);
     const hostTool = { name: 'read_file' } as unknown as AnyDeclarativeTool;
     // Another name, or another session's environment.
+    //
+    // 日本語
+    // 別の名前、または別セッションの環境。
     registry.registerRuntimeBackedFactory(
       'image_gen',
       async () => hostTool,
@@ -1980,6 +2246,9 @@ describe('Managed Runtime tools', () => {
     );
     expect(registry.getAllToolNames()).toEqual([]);
     // A tool under an admitted name that does not run in the environment.
+    //
+    // 日本語
+    // 許可済みの名前に該当するが、環境内で動かないツール。
     registry.registerRuntimeBackedFactory(
       'read_file',
       async () => hostTool,
@@ -2042,6 +2311,9 @@ describe('Managed Runtime tools', () => {
     const order: string[] = [];
     vi.mocked(environment.dispose).mockImplementation(async () => {
       // A slow stop: the writer must wait for it.
+      //
+      // 日本語
+      // 停止が遅い場合。書き込み側は停止を待つ必要がある。
       await new Promise((resolve) => setTimeout(resolve, 50));
       order.push('dispose');
     });
@@ -2088,6 +2360,9 @@ describe('Managed Runtime tools', () => {
     await config.closeManagedRuntime();
     expect(environment.dispose).toHaveBeenCalledOnce();
     // A stopped worker serves no later registry.
+    //
+    // 日本語
+    // 停止済みのワーカーは、後から作られるレジストリでは使わない。
     expect(config.getManagedRuntimeEnvironment()).toBeUndefined();
     const registry = await config.createToolRegistry(undefined, {
       skipDiscovery: true,

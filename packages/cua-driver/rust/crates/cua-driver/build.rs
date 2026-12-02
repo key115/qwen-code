@@ -10,6 +10,17 @@
 // On Windows, embed the Per-Monitor V2 DPI-awareness manifest so the
 // process sees physical pixels (no DWM coordinate virtualization) at
 // 125%/150%/200% scaling and clicks land where screenshots say they do.
+// macOS の cua-driver バイナリに Swift ランタイムの rpath を組み込む。
+//
+// 依存先の `screencapturekit` は、Swift Concurrency ランタイム
+// （`@rpath/libswift_Concurrency.dylib` など）にリンクする小さな Swift ブリッジを同梱する。
+// その build.rs は `cargo:rustc-link-arg=-Wl,-rpath,…` ディレクティブを出力するが、
+// バイナリのリンカーまで届くのは最終的な実行ファイルを作るクレート自身が出力した場合
+// だけ。間接依存分は Cargo が通知せずに捨てるため、ここで同じ rpath を再度出力する。
+//
+// Windows では Per-Monitor V2 の DPI 対応マニフェストを埋め込む。
+// 125%・150%・200% の拡大率でも、プロセスは DWM による座標の仮想化を受け
+// ず物理ピクセルを取得でき、スクリーンショットの該当位置にクリックが届く。
 
 fn main() {
     #[cfg(target_os = "windows")]

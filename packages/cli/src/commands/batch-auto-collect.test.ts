@@ -134,6 +134,7 @@ async function submit(h: Harness) {
     sleep: async () => {},
   };
   // A lost create answer is recorded and then reported as an error.
+  // 作成要求への応答が失われた場合は記録を残し、その後エラーとして報告する。
   await runPlan(deps, 'plan.json').catch((error: unknown) => {
     if (!/reconcile/.test(String(error))) throw error;
   });
@@ -168,12 +169,12 @@ describe('batch auto-collect', () => {
     const taskId = await submit(h);
     const ac = collector(h);
 
-    await ac.tick(); // still running: nothing to say
+    await ac.tick(); // still running: nothing to say（まだ実行中なので通知は不要。）
     expect(h.notices).toEqual([]);
     expect(fs.existsSync(path.join(h.root, 'out', 'a.md'))).toBe(false);
 
     settle(h, `${outputLine('a#1', '# 甲')}\n${outputLine('b#1', '# 乙')}\n`);
-    await ac.tick(); // backed off: not due yet
+    await ac.tick(); // backed off: not due yet（待機時間を延ばしており、まだ次の確認時刻ではない。）
     expect(h.notices).toEqual([]);
 
     h.clock.now += 10 * 60_000;
@@ -219,7 +220,7 @@ describe('batch auto-collect', () => {
 
   it('backs off 1 → 2 → 4 → 5 → 5 minutes between polls of a running batch', async () => {
     const h = setup();
-    await submit(h); // batch-1 stays in_progress
+    await submit(h); // batch-1 stays in_progress（batch-1 は in_progress のまま。）
     const ac = collector(h);
     const start = h.clock.now;
     const pollMinutes: number[] = [];
@@ -247,7 +248,7 @@ describe('batch auto-collect', () => {
     h.api.createBatch.mockImplementationOnce(async () => {
       throw Object.assign(new Error('HTTP 502'), { status: 502 });
     });
-    const taskId = await submit(h); // create answer lost; no batch exists
+    const taskId = await submit(h); // create answer lost; no batch exists（作成要求への応答が途絶え、対応するバッチは存在しない。）
     const ac = collector(h);
     await ac.tick();
     expect(h.notices).toEqual([
@@ -256,6 +257,7 @@ describe('batch auto-collect', () => {
     const lists = h.api.listBatches.mock.calls.length;
     h.clock.now += 10 * 60_000;
     // Its stale poll time must not shrink the scan interval to the minimum.
+    // 古くなったポーリング時刻を理由に、走査間隔を最短まで縮めない。
     expect(await ac.tick()).toBe(60_000);
     expect(h.notices).toHaveLength(1);
     expect(h.api.listBatches.mock.calls.length).toBe(lists);
@@ -269,10 +271,10 @@ describe('batch auto-collect', () => {
     const taskId = await submit(h);
     h.api.listBatches.mockRejectedValueOnce(new Error('ECONNRESET'));
     const ac = collector(h);
-    await ac.tick(); // reconcile could not even look
+    await ac.tick(); // reconcile could not even look（照合のための確認自体ができなかった。）
     expect(h.notices).toEqual([]);
     h.clock.now += 10 * 60_000;
-    await ac.tick(); // it looked and found nothing: now it is worth saying
+    await ac.tick(); // it looked and found nothing: now it is worth saying（実際に照合したうえで見つからなかったので、ここでその結果を知らせる。）
     expect(h.notices).toHaveLength(1);
     expect(h.notices[0]).toContain(`Batch task ${taskId} has a submission`);
   });
@@ -284,6 +286,8 @@ describe('batch auto-collect', () => {
     });
     const taskId = await submit(h);
     // Another process (e.g. a `run` still submitting) holds the task.
+    // 他のプロセスがタスクを保持している。
+    // たとえば run がまだ送信中の場合。
     const lock = path.join(h.home, 'tasks', taskId, 'lock');
     fs.writeFileSync(lock, `${process.pid}\n${os.hostname()}\nrun\n`);
     await collector(h).tick();
@@ -350,14 +354,15 @@ describe('batch auto-collect', () => {
     });
     await ac.tick();
     h.clock.now += 10 * 60_000;
-    await ac.tick(); // still the wrong key: refused again after the backoff
+    await ac.tick(); // still the wrong key: refused again after the backoff（まだ別のキーを使っているので、待機後の再試行も拒否される。）
     // Said once, so nobody waits for a notice that cannot come.
+    // 通知できないまま誰かが待ち続けないよう、理由を一度だけ知らせる。
     expect(h.notices).toHaveLength(1);
     expect(h.notices[0]).toMatch(/cannot be collected automatically.*API key/);
     expect(h.api.getBatch).not.toHaveBeenCalled();
     expect(log).toHaveBeenCalledTimes(2);
 
-    apiKey = 'k'; // back on the key the task was submitted with
+    apiKey = 'k'; // back on the key the task was submitted with（タスクの送信に使ったキーに戻した。）
     h.clock.now += 10 * 60_000;
     await ac.tick();
     expect(h.notices).toHaveLength(2);
@@ -372,13 +377,13 @@ describe('batch auto-collect', () => {
     });
     const ac = collector(h, { resolveEndpoint });
     await ac.tick();
-    await ac.tick(); // same moment: not retried yet
+    await ac.tick(); // same moment: not retried yet（同じ時点ではまだ再試行しない。）
     expect(resolveEndpoint).toHaveBeenCalledTimes(1);
     expect(h.notices).toEqual([
       '1 /batch-api task(s) of this project cannot be collected automatically: qwen batch needs an API key',
     ]);
 
-    h.clock.now += 6 * 60_000; // retried later, but not announced again
+    h.clock.now += 6 * 60_000; // retried later, but not announced again（後で再試行するが、同じ通知は繰り返さない。）
     await ac.tick();
     expect(resolveEndpoint).toHaveBeenCalledTimes(2);
     expect(h.notices).toHaveLength(1);

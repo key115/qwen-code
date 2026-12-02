@@ -16,6 +16,9 @@ import { normalizeServeChannelSelection } from '../serve/channel-selection.js';
 // here would tax every `qwen` invocation (interactive, mcp, channel, etc.)
 // with ~50ms of cold ESM resolution. The runtime import is deferred to the
 // handler below so it only loads when the user actually runs `qwen serve`.
+// 型だけをインポートするので実行時の負荷はない。
+// serve モジュールは express、body-parser、qs とデーモンの通信層を読み込む。
+// 静的にインポートすると対話モード、mcp、channel など qwen のどの起動でも初回の ESM 解決に約50ミリ秒かかるので、利用者が実際に qwen serve を実行するときに下のハンドラーで読み込む。
 import { writeStderrLine, writeStdoutLine } from '../utils/stdioHelpers.js';
 import {
   DEFAULT_RING_SIZE,
@@ -56,6 +59,9 @@ import { HEADLESS_YOLO_NO_SANDBOX_WARNING } from '../utils/headlessSafetyWarning
  * in `llm.tsx`. SIGINT / SIGTERM / SIGHUP in `runQwenServe` is the sole
  * exit route.
  */
+// 現在の非同期関数を無期限に待機させる。
+// デーモンが待ち受けを開始した後も yargs の parse() を完了させず、llm.tsx の対話 UI が続けて起動するのを防ぐ。
+// 終了経路は runQwenServe の SIGINT、SIGTERM、SIGHUP だけ。
 function blockForever(): Promise<never> {
   return new Promise<never>(() => {});
 }
@@ -113,6 +119,9 @@ export function validateManagedWebFlags(args: readonly string[]): void {
  * implementation, which is why `--local-control` composes with `--token` and
  * `--allow-origin`: the LAN listener gets its own credential and origin.
  */
+// デーモンを通じて Local Control を有効にし、ペアリング用 QR コードを表示する。
+// フラグは Web Shell やデスクトップメニューと同じサービスを呼ぶ。
+// これにより --local-control は --token や --allow-origin と組み合わせられ、LAN のリスナーは独自の認証情報とオリジンを持つ。
 async function startLocalControl(
   handle: RunHandle,
   address: string | undefined,
@@ -132,6 +141,8 @@ async function startLocalControl(
       // as the daemon's standing grant so the HTTP enable route (and the Web
       // Shell card) can re-enable it, while ungranted non-candidate POSTs
       // keep failing with unknown_lan_interface.
+      // このフラグは運用者による明示的な許可なので、指定されたアドレスをデーモンの継続的な許可として記録する。
+      // HTTP の有効化ルートや Web Shell のカードから再度有効にできる一方、許可されていない候補外のアドレスへの POST は引き続き unknown_lan_interface で失敗する。
       address ? { address, allowExplicitAddress: true } : {},
     );
   } catch (err) {
@@ -140,6 +151,9 @@ async function startLocalControl(
     // knows about. The same holds for the no-candidate and unknown-address
     // failures: their messages are rendered verbatim to browser clients, so
     // the CLI-only remedy hints belong here, not in the shared errors.
+    // サービスはアドレスを勝手に選ばず、候補を絞れないことを呼び出し元に伝える。
+    // 端末で選ぶためのフラグを知っているのはこの CLI だけ。
+    // 候補なしや未知のアドレスのメッセージはブラウザーにもそのまま表示されるため、フラグを使った対処の案内は共有エラーに入れずここで加える。
     if (
       err instanceof Error &&
       (err as { code?: string }).code === 'ambiguous_lan_interface'
@@ -161,6 +175,8 @@ async function startLocalControl(
       // Enumerate the acceptance space, not the automatic-candidate list:
       // the operator reaches this failure precisely on hosts whose usable
       // address is one listLanCandidates would never offer (#14136).
+      // 自動候補だけでなく指定を受け付けるアドレスを列挙する。
+      // この失敗が起きるのは、使えるアドレスが listLanCandidates に現れないホストだから（#14136）。
       const candidates = listExplicitCandidates();
       throw new Error(
         `${err.message}${candidates.length ? ` This host currently has: ${candidates.map((c) => `${c.interfaceName} (${c.address})`).join(', ')}.` : ''}`,
@@ -212,6 +228,13 @@ async function startLocalControl(
  *
  * Exported for tests.
  */
+// デーモンの待ち受け開始後にブラウザーで Web Shell を開く。
+// 単体テストのため serve ハンドラーから切り出してエクスポートしている。
+// --open と Web UI がマウント済みであること（webShellMounted）が条件。
+// shouldLaunchBrowser() が偽なら --open 単独では何もせず、--open-with-auth は手動で開く URL を表示する。
+// ワイルドカードの 0.0.0.0 と [::] は、クライアントから開けるようループバックに書き換える。
+// トークンはサーバーへ送られない URL フラグメント #token= に入れ、認証で照合されるものと同じ、デーモンが解決・トリムした値を使う。
+// 起動に失敗しても記録するだけで例外を出さず、待ち受け中のデーモンを止めない。
 export async function maybeOpenWebShellBrowser(
   handle: {
     url: string;
@@ -239,6 +262,7 @@ export async function maybeOpenWebShellBrowser(
   try {
     target = new URL(handle.url);
     // Node's URL returns the IPv6 wildcard as `[::]` (bracketed), never `::`.
+    // Node の URL は IPv6 のワイルドカードを角括弧付きの [::] として返す。
     if (target.hostname === '0.0.0.0' || target.hostname === '[::]') {
       target.hostname = '127.0.0.1';
     }
@@ -311,6 +335,9 @@ interface ServeArgs {
   // Read from the kebab-case key only — the camelCase mirror that yargs
   // synthesizes is convenient for handlers but type-confusing here. The
   // handler reads `argv['http-bridge']` directly.
+  // ケバブケースのキーだけを読む。
+  // yargs が生成するキャメルケースの別名はハンドラーでは便利だが、ここでは型を扱いにくい。
+  // ハンドラーは argv['http-bridge'] を直接読む。
   'http-bridge': boolean;
   'mcp-client-budget'?: number;
   'memory-budget-mb'?: number;
@@ -600,6 +627,7 @@ export const serveCommand: CommandModule<unknown, ServeArgs> = {
         }
         // Preserve the documented deployment boundary: Local Control adds its
         // pairing-scoped LAN listener only to a loopback primary daemon.
+        // 文書化された配置の制約を守り、主デーモンがループバックで待ち受ける場合だけ、Local Control がペアリングの範囲に限定した LAN リスナーを追加する。
         if (
           argv['local-control'] === true &&
           argv.hostname !== DEFAULT_SERVE_HOSTNAME
@@ -644,6 +672,8 @@ export const serveCommand: CommandModule<unknown, ServeArgs> = {
         // the bridge falls back to when the
         // option is undefined. Importing here keeps a future bump in
         // one place rather than drifting between CLI and bus.
+        // オプション未指定時にはブリッジも DEFAULT_RING_SIZE を使う。
+        // 同じ値をインポートしておけば、後で上限を増やすときも変更箇所は1つで、CLI とバスの既定値が食い違わない。
         default: DEFAULT_RING_SIZE,
         description:
           'Per-session SSE replay ring depth. Sets the ' +
@@ -1063,6 +1093,8 @@ export const serveCommand: CommandModule<unknown, ServeArgs> = {
       // (Linux default; only suppressed under `hidepid=2`). Steer
       // operators toward the env-var path which uses
       // `/proc/<pid>/environ` (owner-only).
+      // Linux の既定設定では --token がプロセスのコマンドラインに載り、他のローカル利用者からも見える（hidepid=2 で抑制）。
+      // 運用者には、環境情報の読み取りが所有者に限られる環境変数経由を案内する。
       writeStderrLine(
         'qwen serve: --token is visible in the process command line; ' +
           'prefer the QWEN_SERVER_TOKEN env var for any non-trivial ' +
@@ -1071,6 +1103,7 @@ export const serveCommand: CommandModule<unknown, ServeArgs> = {
     }
     if (argv['managed-runtime-broker-token'] !== undefined) {
       // Same exposure for the Broker credential the Harness holds.
+      // Harness が保持する Broker の認証情報にも同じ露出の可能性がある。
       writeStderrLine(
         'qwen serve: --managed-runtime-broker-token is visible in the ' +
           'process command line; prefer the ' +
@@ -1090,6 +1123,8 @@ export const serveCommand: CommandModule<unknown, ServeArgs> = {
     // lazy-load the serve module. Yargs already constrains `choices`
     // for mcp-budget-mode, so we only have to police the budget value
     // and the `enforce` ⇒ budget invariant.
+    // 遅延読み込みで serve モジュールを開く前に、起動時に予算とモードの組み合わせを検証する。
+    // mcp-budget-mode の選択肢は yargs が制限するので、予算の値と enforce では予算が必要という条件だけを調べる。
     const mcpClientBudget = argv['mcp-client-budget'];
     const mcpBudgetMode = argv['mcp-budget-mode'];
     if (mcpClientBudget !== undefined) {
@@ -1136,6 +1171,8 @@ export const serveCommand: CommandModule<unknown, ServeArgs> = {
       // Mirror the `--require-auth` breadcrumb: surface the active
       // policy in stderr (journald / docker logs) so operators don't
       // have to parse /capabilities or /workspace/mcp to confirm it.
+      // --require-auth と同様、現在のポリシーを標準エラーに記録する。
+      // 運用者は /capabilities や /workspace/mcp の出力を解析せずに journald や docker のログで確認できる。
       writeStderrLine(
         `qwen serve: --mcp-client-budget=${mcpClientBudget} mode=${resolvedMcpMode}` +
           (resolvedMcpMode === 'enforce'
@@ -1155,6 +1192,10 @@ export const serveCommand: CommandModule<unknown, ServeArgs> = {
     // approval mode mid-session) is out of scope here; this warns about
     // a deployment that's wide-open at boot. Suppress with
     // QWEN_CODE_SUPPRESS_YOLO_WARNING=1.
+    // settings.json で yolo とサンドボックス無効の両方を固定設定している場合、デーモン起動時にヘッドレス YOLO の警告を出す。
+    // 各セッションの Config はまだ構築されていないため getHeadlessYoloSafetyWarning(config) を使えず、セッションが読み込むものと同じ settings.json から条件を求める。
+    // ACP クライアントが途中で承認モードを切り替える場合はここでの対象外で、起動時から制限のない配置を知らせる。
+    // この警告は QWEN_CODE_SUPPRESS_YOLO_WARNING=1 で抑制できる。
     try {
       const loaded = loadSettings(
         primaryWorkspaceArg(argv.workspace) ?? process.cwd(),
@@ -1177,10 +1218,14 @@ export const serveCommand: CommandModule<unknown, ServeArgs> = {
       // Settings load can fail (corrupt JSON, etc.); don't block
       // daemon startup just to emit a warning — the existing settings
       // path will report the same error to the user via Session.
+      // JSON の破損などで設定を読めなくても、警告を出すためだけに起動を中断しない。
+      // 同じエラーは既存の設定読み込み経路から Session を通じて利用者に伝わる。
     }
 
     // Rate limit resolution: --rate-limit / --no-rate-limit override env var.
     // With no default, argv['rate-limit'] is undefined when neither flag is passed.
+    // レート制限は --rate-limit と --no-rate-limit を環境変数より優先する。
+    // 既定値を設けないため、どちらも指定しなければ argv['rate-limit'] は undefined。
     const rateLimit =
       argv['rate-limit'] ??
       (process.env['QWEN_SERVE_RATE_LIMIT'] === '1' ||
@@ -1239,6 +1284,7 @@ export const serveCommand: CommandModule<unknown, ServeArgs> = {
 
     // Lazy-load the slim serve runner so the yargs fallback path does not pull
     // the public serve barrel, which also exports REST/ACP runtime modules.
+    // 軽量な serve の実行部分を遅延読み込みし、yargs の代替経路から REST や ACP ランタイムも公開する serve の一括エクスポートまで読み込むのを防ぐ。
     const { runQwenServe } = await import('../serve/run-qwen-serve.js');
     try {
       const serveOptions = {
@@ -1291,6 +1337,8 @@ export const serveCommand: CommandModule<unknown, ServeArgs> = {
         childHeapMode: argv['child-heap-mode'],
         // No Local Control special case: the service registers and removes the
         // LAN origin itself while a session is live.
+        // Local Control 専用の分岐は不要。
+        // セッションが有効な間の LAN オリジンの登録と解除はサービス自身が担当する。
         ...(argv['allow-origin'] && argv['allow-origin'].length > 0
           ? { allowOrigins: argv['allow-origin'] }
           : {}),
@@ -1450,11 +1498,15 @@ export const serveCommand: CommandModule<unknown, ServeArgs> = {
       // workspace are restored by the daemon itself (serve/server.ts).
       // Open the Web Shell in a browser once the listener is up (best-effort;
       // never throws — see maybeOpenWebShellBrowser).
+      // 信頼済みの各ワークスペースについて、qwen agents join で保存した Host 接続はデーモン自身が復元する（serve/server.ts）。
+      // リスナーが起動したら Web Shell をブラウザーで開き、開けなくても例外を出さない（maybeOpenWebShellBrowser 参照）。
       if (argv['local-control']) {
         try {
           // Sleep inhibition moved into the service: it is held for as long as
           // the LAN listener is up and released when it goes down, rather than
           // for the lifetime of the process regardless.
+          // スリープの抑制はサービスへ移った。
+          // プロセスの生存期間を通じて保持するのではなく、LAN リスナーの起動中だけ保持し、停止時に解除する。
           await startLocalControl(handle, argv['local-control-address']);
         } catch (err) {
           await handle.close().catch(() => undefined);

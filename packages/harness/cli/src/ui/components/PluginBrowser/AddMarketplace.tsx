@@ -12,6 +12,9 @@
  * On submit, parses the input, adds the marketplace source, and reports
  * success or error back to the parent.
  */
+// 新しいマーケットプレイスの取得元を追加する入力フォーム。
+// owner/repo、SSH URL、HTTPS URL、ローカルパスを受け付ける。
+// 送信時に入力を解析して取得元を追加し、成功またはエラーを親に通知する。
 
 import type React from 'react';
 import { useState, useCallback, useMemo, useRef, useEffect } from 'react';
@@ -34,20 +37,25 @@ import type { LoadedSettings } from '../../../config/settings.js';
 // ---------------------------------------------------------------------------
 // Props
 // ---------------------------------------------------------------------------
+// プロパティ
 
 export interface AddMarketplaceProps {
   settings: LoadedSettings;
   /** Pre-filled source string (e.g. from CLI arg). */
+  // CLI の引数などから入力欄にあらかじめ設定する取得元の文字列。
   initialSource?: string;
   /** Called on success with the status message. */
+  // 成功時に状態を示すメッセージを渡して呼ぶ。
   onAdded: (message: string) => void;
   /** Called when the user cancels (Esc). */
+  // ユーザーが Esc でキャンセルしたときに呼ぶ。
   onCancel: () => void;
 }
 
 // ---------------------------------------------------------------------------
 // Main Component
 // ---------------------------------------------------------------------------
+// メインコンポーネント
 
 export function AddMarketplace({
   settings,
@@ -69,6 +77,7 @@ export function AddMarketplace({
   );
 
   // Auto-add if initialSource was provided
+  // initialSource が指定されていれば自動で追加する。
   const autoAddedRef = useRef(false);
 
   const handleAdd = useCallback(
@@ -134,6 +143,7 @@ export function AddMarketplace({
   );
 
   // Auto-add on mount if initialSource provided
+  // initialSource の指定があればマウント時に自動で追加する。
   useEffect(() => {
     if (initialSource && !autoAddedRef.current) {
       autoAddedRef.current = true;
@@ -142,6 +152,7 @@ export function AddMarketplace({
   }, [initialSource, handleAdd]);
 
   // Action handlers for Dialog context
+  // Dialog コンテキストのアクションハンドラー。
   const actionHandlers = useMemo(
     () => ({
       'dialog:escape': () => {
@@ -165,6 +176,7 @@ export function AddMarketplace({
   );
 
   // Fallback handler for character input
+  // 他の操作に該当しない文字入力を受け取るハンドラー。
   const fallbackHandler = useCallback(
     (key: Key): boolean | void => {
       if (loading) return false;
@@ -195,28 +207,28 @@ export function AddMarketplace({
         <Text dimColor> /path/to/dir Local directory</Text>
       </Box>
 
-      {/* Input line */}
+      {/* Input line（入力行） */}
       <InputFrame active>
         <Text>{'❯ '}</Text>
         <Text>{input}</Text>
         <Text>{loading ? '' : '█'}</Text>
       </InputFrame>
 
-      {/* Loading state */}
+      {/* Loading state（読み込み中の表示） */}
       {loading && progress && (
         <Box marginTop={1}>
           <Text color="cyan">⏳ {progress}</Text>
         </Box>
       )}
 
-      {/* Error */}
+      {/* Error（エラー） */}
       {error && (
         <Box marginTop={1}>
           <Text color={theme.status.error}>✗ {error}</Text>
         </Box>
       )}
 
-      {/* Hints */}
+      {/* Hints（操作のヒント） */}
       {!loading && (
         <Box marginTop={1}>
           <Text dimColor>Enter: Add · Esc: Cancel</Text>

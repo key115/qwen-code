@@ -5,6 +5,10 @@ package com.alibaba.qwen.code.managedagent.persistence;
  * commands along the projection seam. A profile the projection does not name
  * keeps NULL policy columns, and the external profiles project no policy at all
  * unless the Session is the built-in qwen-code root Agent.
+ *
+ * Turn が Session から引き継ぐ列の投影。投影と Session コマンドの境界で処理を分離した。
+ * 投影で指定しないプロファイルではポリシー列を NULL に保つ。外部プロファイルでは、Session
+ * が組み込みの qwen-code ルート Agent の場合だけポリシーを投影する。
  */
 final class AgentTurnProjectionGuard {
     private static final String EXTERNAL_PROFILES_SQL =
@@ -18,7 +22,7 @@ final class AgentTurnProjectionGuard {
             + " AND (tool_profile NOT IN (" + EXTERNAL_PROFILES_SQL + ") OR"
             + " (agent_id = 'qwen-code' AND agent_definition_digest IS NULL AND parent_session_id IS NULL))";
 
-    /** The external profiles project no plan flag of their own. */
+    /** The external profiles project no plan flag of their own. （外部プロファイルは独自のプランフラグを投影しない。） */
     static final String PLAN_ENABLED = " CASE WHEN tool_profile IN (" + EXTERNAL_PROFILES_SQL + ")"
             + " THEN FALSE ELSE is_plan_enabled END";
 

@@ -10,9 +10,11 @@ import { MaxSizedBox, type MaxSizedBoxProps } from './MaxSizedBox.js';
 
 // Large threshold to ensure we don't cause performance issues for very large
 // outputs that will get truncated further MaxSizedBox anyway.
+// 非常に大きな出力は MaxSizedBox がさらに切り詰めるので、その前の処理で性能を損なわないために大きめのしきい値を設ける。
 const MAXIMUM_RESULT_DISPLAY_CHARACTERS = 20000;
 // Match the existing OutputLine-style budget: enough text to fill the visible
 // rows, with slack for ANSI/CJK width differences, before expensive wrapping.
+// コストの高い折り返し処理より前に、従来の OutputLine と同様に可視行を満たす文字量を確保し、ANSI や日中韓の文字の表示幅の差にも余裕を持たせる。
 const DISPLAY_CHARACTERS_PER_COLUMN = 4;
 
 export interface SlicingMaxSizedBoxProps<T>
@@ -28,6 +30,8 @@ export interface SlicingMaxSizedBoxProps<T>
  * (string or array) before rendering. This is useful for performance and to
  * ensure consistent truncation behavior for large outputs.
  */
+// MaxSizedBox を拡張し、描画前に入力の文字列または配列を明示的に切り出す。
+// 大きい出力の処理負荷を抑え、省略方法も一貫させる。
 export function SlicingMaxSizedBox<T>({
   data,
   maxLines,
@@ -41,6 +45,7 @@ export function SlicingMaxSizedBox<T>({
 
     // Only truncate string output if not in alternate buffer mode to ensure
     // we can scroll through the full output.
+    // 出力全体をスクロールできるよう、文字列出力を切り詰めるのは代替バッファーモード以外に限る。
     if (typeof data === 'string' && !isAlternateBuffer) {
       let text: string = data as string;
       if (text.length > MAXIMUM_RESULT_DISPLAY_CHARACTERS) {
@@ -57,6 +62,7 @@ export function SlicingMaxSizedBox<T>({
         const targetLines = Math.max(1, maxLines - 1);
         if (lines.length > maxLines) {
           // We will have a label from MaxSizedBox. Reserve space for it.
+          // MaxSizedBox がラベルを付けるので、その表示領域を確保する。
           hiddenLines = lines.length - targetLines;
           if (overflowDirection === 'bottom') {
             text =
@@ -94,6 +100,7 @@ export function SlicingMaxSizedBox<T>({
     if (Array.isArray(data) && !isAlternateBuffer && maxLines !== undefined) {
       if (data.length > maxLines) {
         // We will have a label from MaxSizedBox. Reserve space for it.
+        // MaxSizedBox がラベルを付けるので、その表示領域を確保する。
         const targetLines = Math.max(1, maxLines - 1);
         const hiddenCount = data.length - targetLines;
         return {

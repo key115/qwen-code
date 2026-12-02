@@ -79,8 +79,10 @@ describe('text-buffer performance', () => {
     const start = Date.now();
     for (let i = 0; i < 100; i++) {
       // Simulate 100 renders
+      // 100 回の描画を模擬する。
       for (const line of sampleLines.slice(0, 20)) {
         // 20 visible lines
+        // 表示されるのは 20 行。
         parseInputForHighlighting(line, 1, []);
       }
     }

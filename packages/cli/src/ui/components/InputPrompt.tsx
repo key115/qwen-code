@@ -459,6 +459,9 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
   }, []);
 
   // Notify parent component about escape prompt state changes
+  //
+  // 日本語
+  // Esc の操作案内の状態が変わったことを親に通知する。
   useEffect(() => {
     if (onEscapePromptChange) {
       onEscapePromptChange(showEscapePrompt);
@@ -1208,6 +1211,9 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
       };
 
       // Reset ESC count and hide prompt on any non-ESC key
+      //
+      // 日本語
+      // Esc 以外のキーが押されたら、Esc の回数をリセットして操作案内を隠す。
       if (key.name !== 'escape') {
         if (escPressCount > 0 || showEscapePrompt) {
           resetEscapeState();
@@ -1451,6 +1457,9 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
         }
 
         // Prevent up/down from falling through to regular history navigation
+        //
+        // 日本語
+        // 上下キーがそのまま通常の履歴移動にも伝わらないようにする。
         if (
           keyMatchers[Command.NAVIGATION_UP](key) ||
           keyMatchers[Command.NAVIGATION_DOWN](key) ||

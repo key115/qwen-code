@@ -26,6 +26,7 @@ type PublishedTool = {
 };
 
 /** One prompt's ACP projection. Observes execution without changing result order. */
+// 1 つのプロンプトの実行を ACP 向けに表現する。結果の順序を変えずに進行状況を観測する。
 export class AcpToolCallPublisher {
   private readonly tools = new Map<string, PublishedTool>();
   private pending: Promise<void> = Promise.resolve();
@@ -53,6 +54,8 @@ export class AcpToolCallPublisher {
         void this.enqueue(async () => {
           // Execution may precede the assistant message. Declare the known
           // invocation first; the later assistant projection is deduped.
+          // アシスタントのメッセージより実行が先になることがある。判明した呼び出しを
+          // 先に通知し、後から届くアシスタント側の同じ呼び出しは重複として除く。
           await this.declareNow(
             projectToolCall({
               toolCallId: call.request.callId,
@@ -79,6 +82,8 @@ export class AcpToolCallPublisher {
             const result = completedToolCallToResult(call);
             // Image uploads happen later in the ordered result path. Publish
             // status/text now without rendering raw image bytes as JSON text.
+            // 順序を保って結果を処理する後段で画像をアップロードする。ここでは画像の
+            // 生バイトを JSON テキストにせず、状態とテキストを先に公開する。
             const content = Array.isArray(result.content)
               ? result.content.filter(
                   (part) =>
@@ -105,6 +110,7 @@ export class AcpToolCallPublisher {
   }
 
   /** request_permission already supplies the tool's initial presentation. */
+  // ツールを最初に表示するための情報は、request_permission がすでに渡している。
   permissionRequested(toolCallId: string, name: string): void {
     void this.enqueue(async () => {
       if (!this.tools.has(toolCallId)) {
@@ -133,6 +139,8 @@ export class AcpToolCallPublisher {
     });
     // Snapshot listeners are synchronous. Surface transport errors through the
     // next awaited projection or flush, without an unhandled rejection.
+    // スナップショットのリスナーは同期的に動く。通信エラーは次に完了を
+    // 待つ反映処理かフラッシュで伝え、未処理の拒否を発生させない。
     void this.pending.catch(() => {});
     return this.pending;
   }
@@ -167,6 +175,7 @@ export class AcpToolCallPublisher {
     const update = { ...result };
     if (previous?.result) {
       // Enrich the existing result, without repeating terminal exit/output.
+      // 端末の終了状態や出力は繰り返さず、既存の結果に情報を加える。
       delete update.status;
       delete update._meta;
     }

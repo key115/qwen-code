@@ -25,6 +25,8 @@ export type TerminalCursor = {
  * Minimal VT model for renderer protocol tests. It intentionally implements
  * only the control sequences emitted by Ink's main-screen paths.
  */
+// 描画プロトコルのテスト用の最小限の VT モデル。
+// Ink の主画面経路が出力する制御シーケンスだけを意図的に実装する。
 export class PhysicalTerminalModel {
   private readonly active: TerminalRow[];
   private scrollback: TerminalRow[] = [];

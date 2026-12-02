@@ -33,6 +33,8 @@ const qwenDarkColors: ColorsTheme = {
  * Qwen Code's dark chrome palette. The editor tokens come from the Qwen Dark
  * palette above; UI chrome follows the same tone as the Qwen Code client.
  */
+// Qwen Code の画面枠に使う暗色パレット。
+// エディターのトークンには上の Qwen Dark パレットを、UI の枠には Qwen Code クライアントと同じ色調を使う。
 const qwenDarkSemanticColors: SemanticColors = {
   text: {
     primary: '#bfbdb6',

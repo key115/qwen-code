@@ -15,6 +15,7 @@ import type {
 } from './sessionPort.js';
 
 /** In-process message facts and ordered observations; no transport or execution. */
+// 同一プロセス内のメッセージ状態と順序付きの観測結果。通信や実行は行わない。
 export interface SessionMessageChannel {
   applyEvent: (event: SessionEvent) => void;
   restore: (state: SessionRestoreState) => void;
@@ -31,6 +32,7 @@ export function createSessionMessageChannel(
   };
   const listeners = new Set<(change: SessionChange) => void>();
   // Only serializes observation delivery; it is not an execution/input queue.
+  // 順番に処理するのは観測結果の配信だけ。実行や入力のキューとしては使わない。
   const notifications: Array<{
     change: SessionChange;
     recipients: Array<(change: SessionChange) => void>;
@@ -137,6 +139,7 @@ export function createSessionMessageChannel(
     applyEvent,
     restore: (restored) => {
       // Like the old restore effect, keep the current send flag.
+      // 従来の復元用エフェクトと同様、現在の送信フラグを維持する。
       state = { ...state, ...restored, pendingThinkingText: '' };
       broadcast({ type: 'snapshot', state, reason: 'restore' });
     },

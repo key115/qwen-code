@@ -11,7 +11,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
-/** The message page's metadata-only lookahead, split from the projection. */
+/** The message page's metadata-only lookahead, split from the projection. （メッセージページのメタデータだけを先読みする処理。射影本体から切り出したもの。） */
 final class MessagePageCandidates {
     private MessagePageCandidates() {}
 
@@ -33,6 +33,10 @@ final class MessagePageCandidates {
                         // first access in the transaction; the body reads below must
                         // see the same cut as these message rows, so open ma_resource
                         // inside this statement. The predicate is always false.
+                        // H2 の MySQL モードでは、REPEATABLE READ のスナップショットは各テーブルにその
+                        // トランザクションで初めてアクセスした時点で確定する。後で読む本文とここで読むメッセージ
+                        // 行を同じ時点にそろえるため、この文の中で ma_resource にもアクセスする。
+                        // 述語は常に偽である。
                         + " (SELECT COUNT(*) FROM ma_resource WHERE tenant_id = m.tenant_id"
                         + " AND session_id = m.session_id AND 1 = 0) AS resource_snapshot"
                         + " FROM ma_message m"
@@ -45,6 +49,8 @@ final class MessagePageCandidates {
                 pageArguments.toArray());
         // The body resource ref decodes to the raw resource id; its inline bytes
         // add to the item's own metadata length, exactly as the former join did.
+        // 本体リソースの参照をデコードすると生のリソース ID が得られる。以前の結合と同様に、インライン
+        // 本体のバイト数をその項目自身のメタデータの長さに加算する。
         Map<String, Long> bodyBytes = messageBodyBytes(jdbc, tenantId, sessionId,
                 raw.stream().map(Candidate::resourceRef).toList());
         return raw.stream()
@@ -56,7 +62,9 @@ final class MessagePageCandidates {
 
     private record Candidate(String id, long sequence, String resourceRef, long inlineLength) {}
 
-    /** Inline body bytes of the referenced resources, keyed by body resource ref. */
+    /** Inline body bytes of the referenced resources, keyed by body resource ref.
+     * 参照されるリソースのインライン本体のバイト列。本体リソースの参照をキーとする。
+     */
     private static Map<String, Long> messageBodyBytes(JdbcTemplate jdbc, String tenantId,
             String sessionId, List<String> refs) {
         List<String> present = refs.stream().filter(ref -> ref != null).distinct().toList();

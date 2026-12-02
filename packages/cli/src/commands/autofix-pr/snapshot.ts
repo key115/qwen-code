@@ -17,6 +17,14 @@
 //   keeps its own cursor of what it already reported, prints only the
 //   transitions since the last run and prints nothing when there are none,
 //   so the session is woken only for them.
+// `qwen autofix-pr snapshot` は PR を一度読み取り、変化した内容と、次に /autofix-pr スキルが取る操作を一つ報告する。
+// 二つのモードで読み取りと信頼判定のルールを共有する。
+// 準備済みモードは `prepare` が書いた状態ファイルと比較し、カーソルは動かさない。
+// カーソルが進むのは後のプッシュ、返信、再実行、同期のときだけ。
+// 失敗したチェックごとの修正プッシュ回数を管理するため、成功または失敗を確認したチェックだけを記録する。
+// `--gate` は定期タスクのゲートで使うプローブ（docs/design/2026-10-21-scheduled-task-gate.md）。
+// 作業ツリーを必要とせず、報告済みの内容を専用カーソルで管理する。
+// 前回からの状態変化だけを出力し、変化がなければ出力しないので、セッションが起きるのは変化があるときだけ。
 
 import type { CommandModule } from 'yargs';
 import { randomUUID } from 'node:crypto';
@@ -90,6 +98,8 @@ const CHECK_CONTEXT_FIELDS = `nodes {
 
 // Suites are listed oldest first, and those a push created are the oldest
 // of a head: every review comment can add one after them.
+// スイートは古い順に並ぶ。
+// 一つの先端ではプッシュ時に作られたスイートが最も古く、その後の各レビューコメントで新しいものが追加されることがある。
 const CHECK_SUITE_FIELDS = `pageInfo { hasPreviousPage startCursor }
 nodes {
   databaseId
@@ -100,6 +110,8 @@ nodes {
 
 // `last: 100`: a thread's newest replies are the ones that can be new; the
 // root stays reachable for `replyTo`.
+// `last: 100` でスレッドの新しい返信から取得する。
+// 新着になり得るのはその部分で、`replyTo` からはスレッドの起点も引き続き参照できる。
 const REVIEW_THREAD_FIELDS = `pageInfo { hasNextPage endCursor }
 nodes {
   id
@@ -177,6 +189,8 @@ const MAX_SUITE_PAGES = 5;
 
 // A head on a busy repository carries well over 100 check contexts, and a
 // failure past the first page must not read as "all green".
+// 活発なリポジトリでは、一つの先端に100をはるかに超えるチェックが付く。
+// 最初のページの先にある失敗を見落とし、「すべて成功」と判定してはいけない。
 const CHECKS_PAGE_QUERY = `query($owner: String!, $name: String!, $number: Int!, $after: String!) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
@@ -199,6 +213,8 @@ const CHECKS_PAGE_QUERY = `query($owner: String!, $name: String!, $number: Int!,
 
 // Threads come oldest first, so a new one on a PR past 100 threads is on a
 // later page.
+// スレッドは古い順に返る。
+// スレッドが100件を超えた PR では、新しいものは後のページにある。
 const THREADS_PAGE_QUERY = `query($owner: String!, $name: String!, $number: Int!, $after: String!) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
@@ -226,8 +242,10 @@ export interface CommentNode {
   url: string;
   state?: string;
   /** Thread comments: the comment this one answers, when it is a reply. */
+  // スレッドのコメントが返信の場合に、その返信先となるコメント。
   replyTo?: { id: string } | null;
   /** GitHub could not say whether this bot comment is a reply. */
+  // このボットコメントが返信かどうかを GitHub が判定できなかった。
   replyUnknown?: true;
 }
 
@@ -239,9 +257,12 @@ type CheckContext =
       conclusion: string | null;
       detailsUrl: string | null;
       /** Grows with every run, so it orders the attempts of one check. */
+      // 実行のたびに増えるので、同じチェックの試行を順に並べられる。
       databaseId: number;
       checkSuite?: {
         /** The whole run's progress: `COMPLETED` once every job ended. */
+        // 実行全体の進捗。
+        // 全ジョブが終了すると `COMPLETED` になる。
         status?: string;
         app: { databaseId: number } | null;
         workflowRun: {
@@ -271,6 +292,8 @@ interface CheckSuites {
 }
 
 /** A check suite: what is left of a workflow GitHub could not start. */
+// チェックスイート。
+// GitHub がワークフローを起動できなかった場合に残るもの。
 interface CheckSuite {
   databaseId: number;
   conclusion: string | null;
@@ -293,6 +316,7 @@ interface ReviewThreads {
     line: number | null;
     root: { nodes: Array<{ databaseId: number }> };
     // `last: 100`: what is cut is the oldest replies.
+    // `last: 100` で取りこぼすのは古い返信。
     comments: {
       pageInfo: { hasPreviousPage: boolean };
       nodes: CommentNode[];
@@ -319,6 +343,7 @@ export interface PrData {
   };
   reviewThreads: ReviewThreads;
   // `last: 100`: what is cut is the oldest entries.
+  // `last: 100` で取りこぼすのは古い項目。
   reviews: {
     pageInfo: { hasPreviousPage: boolean };
     nodes: CommentNode[];
@@ -338,6 +363,8 @@ export interface CommentRef {
   body: string;
   url: string;
   /** Gate output only: the body was cut; `url` leads to the whole of it. */
+  // ゲート出力専用。
+  // 本文は途中までで、`url` から全文を読める。
   bodyTruncated?: true;
 }
 
@@ -353,19 +380,28 @@ export type SnapshotEvent =
       runId: number | null;
       /** Prepared mode only: the attempt's key, which `reply` records for a
        * failure handled without a push. */
+      // 準備済みモード専用。
+      // プッシュせずに失敗に対処した場合に `reply` が記録する試行のキー。
       key?: string;
       /** GitHub could not start the workflow: no job ran, so there is no
        * log to fix from and nothing `gh run rerun --failed` re-runs. */
+      // GitHub がワークフローを開始できず、ジョブは一つも動かなかった。
+      // 修正の手がかりになるログも、`gh run rerun --failed` で再実行できる対象もない。
       startupFailure?: true;
       /** Prepared mode only: the check failed again on the heads of
        * `MAX_CHECK_FIX_PUSHES` of the watch's own pushes with no pass seen
        * between, so it is not fixed again but left for a person. */
+      // 準備済みモード専用。
+      // 途中で成功を一度も確認できないまま、監視自身による `MAX_CHECK_FIX_PUSHES` 回のプッシュの先端で同じチェックが失敗した。
+      // 再修正せずに人に任せる。
       exhausted?: true;
     }
   | {
       type: 'review_thread';
       threadId: string;
       /** Top-level comment id: the REST replies endpoint only takes this. */
+      // 最上位コメントの ID。
+      // REST の返信エンドポイントが受け付けるのはこの ID だけ。
       replyTo: number | null;
       path: string;
       line: number | null;
@@ -378,6 +414,8 @@ export type SnapshotEvent =
       /** Set when an `APPROVED` review carries a deferred checklist (such as
        * `<!-- qwen-review-deferred -->`): surfaced for accounting while
        * preserving the items' non-blocking deferred status. */
+      // `APPROVED` のレビューに保留事項のチェックリスト（`<!-- qwen-review-deferred -->` など）がある場合に設定する。
+      // 各項目は後で扱う非ブロッキングの事項のまま、集計できるように表示する。
       deferredOnly?: true;
     } & CommentRef)
   | ({ type: 'issue_comment' } & CommentRef)
@@ -389,6 +427,9 @@ export type SnapshotEvent =
     }
   /** Gate only: a background fix whose session ended before its round
    * went on; the next round handles its items again. */
+  // ゲート専用。
+  // ラウンドが処理を続ける前にセッションが終了したバックグラウンド修正。
+  // その項目は次のラウンドでもう一度扱う。
   | { type: 'abandoned_fix'; startedAt: string | null };
 
 export interface Snapshot {
@@ -396,19 +437,30 @@ export interface Snapshot {
   headSha: string;
   isDraft: boolean;
   /** The PR's title (prepared mode): the summary is written in its language. */
+  // PR のタイトル（準備済みモード）。
+  // 要約はこのタイトルの言語で書く。
   title?: string;
   url: string;
   events: SnapshotEvent[];
   /** Connections cut at the page size; events past the cut are missing. */
+  // ページサイズの上限で取得が途中になったコネクション。
+  // この先のイベントは結果に含まれない。
   truncated: string[];
   /** Gate output only: events left out to keep the line within the gate's
    * output budget; the next run reports them. */
+  // ゲート出力専用。
+  // 一行の出力上限に収めるため今回省いたイベントで、次回に報告する。
   deferred?: number;
   /** Prepared mode: the API has not caught up with the branch yet, so this
    * snapshot carries no checks or conflict; a later one will. */
+  // 準備済みモード。
+  // API がまだブランチの更新に追いついていないため、このスナップショットにはチェックや競合を載せず、後のスナップショットで扱う。
   lagging?: true;
   /** Prepared mode: a check fails while the branch is behind its base, so
    * the failure may be the base's fault; the brief merges the base first. */
+  // 準備済みモード。
+  // ベースブランチより遅れているときのチェックの失敗は、ベース側に原因があるかもしれない。
+  // ラウンドへの指示で、まずベースをマージするよう伝える。
   baseBehind?: true;
 }
 
@@ -422,11 +474,16 @@ const FAILED_CONCLUSIONS = new Set(['FAILURE', 'TIMED_OUT', 'STARTUP_FAILURE']);
 const FAILED_STATUSES = new Set(['FAILURE', 'ERROR']);
 const PENDING_STATUSES = new Set(['PENDING', 'EXPECTED']);
 /** What a check run ends in when it passed; a status passes on `SUCCESS`. */
+// チェック実行が成功したと見なす終了結果。
+// コミットステータスは `SUCCESS` で成功となる。
 const PASSED_CONCLUSIONS = new Set(['SUCCESS', 'NEUTRAL']);
 /** Comment bodies in gate output are cut to this many characters. */
+// ゲート出力に含めるコメント本文の文字数上限。
 const GATE_BODY_CHARS = 1000;
 /** Reported comment ids the query no longer returns are bounded to this
  * many; ids still on the page are always kept (see `buildGateSnapshot`). */
+// クエリが返さなくなった報告済みコメント ID の保持数の上限。
+// ページに残っている ID はすべて保持する（`buildGateSnapshot` 参照）。
 const MAX_OFF_PAGE_COMMENT_IDS = 2000;
 
 /**
@@ -434,6 +491,8 @@ const MAX_OFF_PAGE_COMMENT_IDS = 2000;
  * comments are reports (coverage, CI summaries), not requests, so they are
  * dropped rather than listed as untrusted.
  */
+// ボットが対象になるのはレビューとそのスレッドだけ。
+// PR の会話欄に投稿するのはカバレッジや CI の要約などの報告であり、作業依頼ではないため、信頼外の依頼としても列挙せず除外する。
 export function classify(
   node: CommentNode,
   kind: 'review' | 'thread' | 'issue_comment',
@@ -455,6 +514,8 @@ export function classify(
  * another repository — may link any run, and `ci-log` would hand the fix
  * agent the log of a run that is not the PR's.
  */
+// PR のリポジトリの GitHub Actions ジョブの URL から読み取った実行 ID。
+// コミットステータス、他のアプリのチェック、別のリポジトリの URL などはどの実行をリンクしてもよいため、受け入れると `ci-log` が PR と無関係のログを修正エージェントに渡すおそれがある。
 function runIdFrom(
   url: string | null,
   runsPrefix: string,
@@ -479,10 +540,19 @@ type CiFailed = Extract<SnapshotEvent, { type: 'ci_failed' }>;
  * can require the check from one of them; workflows are told apart by id,
  * since two workflow files may share a display name.
  */
+// 同じ先端でも、複数イベントで起動するワークフローの各トリガー、レビューごとに始まる実行、ジョブの再実行前の試行など、同じチェックの複数の実行が一覧に載り得る。
+// 現在の失敗を示すのは最新の実行だけ。
+// 再実行で成功したなら以前の失敗は過去のもの。
+// チェックはアプリ、ワークフロー、トリガー、名前の組み合わせで区別する。
+// 同名のチェックを出す二つのプロバイダーの一方だけをブランチルールが要求できるため、アプリも含める。
+// ワークフローは別のファイルが同じ表示名を持てるため、ID で区別する。
 function latestContexts(nodes: CheckContext[]): CheckContext[] {
   // A job a run skipped (its `if:` was false: a review-started workflow
   // that runs on approvals only, say) did not run. It answers nothing of
   // the check, and leaves the run before it in place.
+  // 実行時にスキップされたジョブは実際には動いていない。
+  // たとえば、レビューで起動し、承認時だけ動くワークフローでは `if:` が偽ならスキップされる。
+  // そのジョブからチェック結果は分からないので、一つ前の実行結果を維持する。
   const skipped = (ctx: CheckContext) =>
     ctx.__typename === 'CheckRun' && ctx.conclusion === 'SKIPPED';
   const latest = new Map<string, CheckContext>();
@@ -506,6 +576,9 @@ function latestContexts(nodes: CheckContext[]): CheckContext[] {
  * the check runs the deferral held are: a job of the run that failed after
  * it is the round's now, however long the run goes on.
  */
+// ラウンドがまだ進行中の実行について再実行を保留した失敗は、元の実行が終わった時点で再びラウンドの対象にし、それまでは省く。
+// 保留するのはその時点で含まれたチェック実行だけ。
+// 同じ実行内の別のジョブが後で失敗した場合は、実行全体の終了を待たずに現在のラウンドで扱う。
 function heldByDeferral(
   failure: FailedCheck,
   head: string,
@@ -523,6 +596,7 @@ function heldByDeferral(
 }
 
 /** What makes two runs attempts of one check (see `latestContexts`). */
+// 二つの実行を同じチェックの試行と見なすための条件（`latestContexts` 参照）。
 function checkIdentity(ctx: CheckContext): string {
   if (ctx.__typename !== 'CheckRun') return `status:${ctx.context}`;
   const suite = ctx.checkSuite;
@@ -543,6 +617,10 @@ function checkIdentity(ctx: CheckContext): string {
  * included, and a new run of a failure already handled says nothing new of
  * the code; reported per run, each would start another round.
  */
+// 失敗を識別するための試行。
+// 通常はチェック実行を使うが、レビューやコメントで起動するワークフローは、ワークフローとトリガーの組み合わせについて先端ごとに一度とする。
+// 後者は誰かがレビューを投稿するたびに再実行される。
+// 対処済みの失敗が新しい実行で繰り返されてもコードについて新たな情報はなく、実行ごとに報告すると毎回別のラウンドが始まってしまう。
 function checkRunAttempt(
   ctx: Extract<CheckContext, { __typename: 'CheckRun' }>,
   head: string,
@@ -555,6 +633,10 @@ function checkRunAttempt(
     // it is answered as real rather than taken for the one already handled.
     // The run that was re-run keeps its key: GitHub lists the re-run only
     // once it starts, and one whose answer was lost may have started none.
+    // 同じ先端で再実行した後、後続の実行でも失敗したら、それが再実行の結果となる。
+    // 独自のキーでもう一度報告し、対処済みの失敗と区別して実際の失敗として扱う。
+    // 再実行の対象になった元の実行は元のキーを保持する。
+    // GitHub が再実行を一覧に加えるのは開始後で、応答を受け取れなかった操作では再実行が始まっていないこともある。
     const reran = rerun.get(`${checkIdentity(ctx)}@${head}`);
     const again = reran !== undefined && ctx.databaseId > reran;
     return `#${again ? 'rerun' : 'on'}:${run.workflow?.databaseId ?? ''}:${run.event}`;
@@ -568,10 +650,14 @@ function checkRunAttempt(
  * and held re-runs). An entry without its check run counts every run of
  * the check as the re-run's.
  */
+// 再実行したチェックと先端の組み合わせごとに、どの実行以降をその結果と見るかを `<identity>@<head>` で引く。
+// `<identity>@<head>@<check run id>` 形式の項目（消費済みと保留中を含む `rerunFloors`）から取り出す。
+// チェック実行の指定がない項目では、そのチェックのすべての実行を再実行に属するものと数える。
 export function rerunFrom(rerunChecks: Iterable<string>): Map<string, number> {
   const from = new Map<string, number>();
   for (const entry of rerunChecks) {
     // A job name may hold a line break.
+    // ジョブ名に改行が含まれることがある。
     const match = /^([\s\S]*)@(\d+)$/.exec(entry);
     const [key, run] = match ? [match[1], Number(match[2])] : [entry, 0];
     from.set(key, Math.max(from.get(key) ?? 0, run));
@@ -588,20 +674,32 @@ function attemptOrder(ctx: CheckContext): number {
 export interface FailedCheck {
   event: CiFailed;
   /** The attempt: a check run's id (`#<databaseId>`) or a status's time. */
+  // 試行の識別子。
+  // チェック実行では ID（`#<databaseId>`）、ステータスでは時刻を使う。
   attempt: string;
   /** The check across its attempts: app, workflow, trigger and name. */
+  // 同じチェックの試行で共通する識別情報。
+  // アプリ、ワークフロー、トリガー、名前からなる。
   identity: string;
   /** A GitHub Actions job, the only kind `gh run rerun` can re-run. */
+  // GitHub Actions のジョブ。
+  // `gh run rerun` で再実行できるのはこの種類だけ。
   actions: boolean;
   /** The check run, for a check run (not a status or a run that never
    * started). */
+  // チェック実行の場合の実行 ID。
+  // ステータスや、開始しなかった実行にはない。
   checkRunId?: number;
   /** Its run has ended: GitHub re-runs a run only then. Commit statuses
    * and other apps' checks have no run and count as ended. */
+  // 実行が終了したか。
+  // GitHub が再実行を受け付けるのは終了後だけ。
+  // コミットステータスと他アプリのチェックには対応するワークフロー実行がないため、終了済みとして扱う。
   runDone: boolean;
 }
 
 /** The failed checks of the head, each with the identity of its attempt. */
+// この先端で失敗したチェックと、それぞれの試行の識別情報。
 export function checkEvents(
   pr: PrData,
   rerunChecks: Iterable<string> = [],
@@ -612,11 +710,14 @@ export function checkEvents(
 } {
   const commit = pr.commits.nodes[0]?.commit;
   // A rollup for any other commit describes a head that is already gone.
+  // 他のコミットの集計結果は、すでに現在のものではなくなった先端の状態を示す。
   if (!commit || commit.oid !== pr.headRefOid) {
     return { failed: [], pending: [], truncated: false };
   }
   // No rollup at all is a head with no check run and no status — which is
   // what a workflow GitHub could not start leaves behind.
+  // 集計がまったくない先端には、チェック実行もステータスもない。
+  // GitHub がワークフローを起動できなかった場合もこの状態になる。
   const contexts = commit.statusCheckRollup?.contexts ?? {
     pageInfo: { hasNextPage: false },
     nodes: [],
@@ -682,17 +783,25 @@ export function checkEvents(
  * no entry. `running`: a check of the commit has not ended, so one not
  * listed yet may still come (a job that needs another, a status posted
  * once CI ends). */
+// コミットに対する各チェックの結果をチェックの識別子別に記録する。
+// 進行中は `pending`。
+// キャンセル、スキップ、一覧に未掲載のものは項目を作らない。
+// `running` はコミットのチェックが少なくとも一つ未終了であることを示す。
+// 別のジョブに依存するジョブや CI 終了後に投稿するステータスなど、未掲載のものが後から現れることがある。
 export type CheckResults = ReadonlyMap<string, CheckResult> & {
   readonly running?: boolean;
 };
 export type CheckResult = 'passed' | 'failed' | 'pending';
 
 /** Commits a read asks GitHub about for the fix budget, at most. */
+// 修正プッシュの残り回数を求めるため、一回の読み取りで GitHub に問い合わせるコミット数の上限。
 export const MAX_CHECK_LOOKUPS = 4;
 
 /** `floors`: by identity, the check run a re-run of the check on this
  * commit must come after (`rerunFrom`); until GitHub lists a later one,
  * the re-run is still to come. */
+// `floors` は、チェックの識別子ごとに、このコミットでの再実行がどのチェック実行より後に来るべきかを示す（`rerunFrom`）。
+// GitHub がそれより新しい実行を列挙するまでは再実行待ちとして扱う。
 function checkResults(
   contexts: CheckContext[],
   floors: ReadonlyMap<string, number> = new Map(),
@@ -753,6 +862,20 @@ function checkResult(
  * A return to a push of the watch older than the latest one the record
  * counted spends nothing.
  */
+// ラウンドが `pr` を読んだ時点で失敗しているチェックと、それぞれに残された修正プッシュ回数を追跡する（第10節）。
+// 最初に失敗を確認した先端でチェックを記録し、その後の監視自身のプッシュで再び失敗するたびに一回消費する。
+// 成功で記録を終了し、別の人がプッシュした先端ではすべてのチェックの残り回数を戻す。
+// ページ数や時間の上限、またはページ取得中の先端移動で集計を読み切れなければ、未読部分に新しい実行があり得るため記録を変更しない。
+// ゲートは成功でラウンドを起こさないので、成功が一度も読み取られないこともある。
+// 修正のチェックが終わる前にコメントへの対応で再度プッシュしたり、ラウンドが先へ進んだ後に再実行が成功したりするため。
+// 記録済みのチェックが監視の後のプッシュで失敗したら、`resultsOn` で途中の未集計のプッシュの結果を調べる。
+// 最後に失敗した先端で再実行していた場合は、その先端も調べる。
+// そこで成功していれば、ラウンドが成功を直接読んだときと同様に記録を終了し、今回の失敗を最初の失敗とする。
+// 途中のプッシュの失敗は一回消費するが、最後の先端で再実行して再び失敗しても追加消費はない。
+// 結果なしの先端も消費しない。
+// GitHub にまだ載っていない再実行を含めて進行中である場合や、GitHub の応答なし、照会件数超過で結果が不明な場合は、記録対象の次のプッシュで最大 MAX_PUSHES 件まで再照会する。
+// 後から成功が判明すれば、次にラウンドで失敗を確認して以降のプッシュだけを残し、後から判明した失敗は追加で消費しない。
+// 最後に計上したものより古い監視のプッシュに戻っても消費しない。
 export function trackFailingChecks(
   pr: PrData,
   state: AutofixPrState,
@@ -771,16 +894,23 @@ export function trackFailingChecks(
   const head = pr.headRefOid;
   // Where a head stands among the watch's pushes, oldest first; -1 for one
   // someone else pushed.
+  // 監視自身のプッシュを古い順に並べたときの先端の位置。
+  // 他の人のプッシュなら -1。
   const pushOrder = (sha: string | undefined) =>
     sha === undefined ? -1 : state.pushedShas.lastIndexOf(sha);
   const at = pushOrder(head);
   // A count starts from the latest push of the watch: a return to an older
   // one is no new push.
+  // 監視の直近のプッシュから数え始める。
+  // 以前のプッシュに戻っても新たにプッシュしたことにはならない。
   const baseline = at >= 0 ? head : state.pushedShas.at(-1);
   const now = checkResults(commit.statusCheckRollup?.contexts.nodes ?? []);
   // `<identity>@<head>` of the checks a round re-ran on a head. Not the
   // held ones: a re-run held for a run still going starts only on its own
   // head, which the push this counts has left.
+  // ある先端でラウンドが再実行したチェックの `<identity>@<head>`。
+  // 進行中のため保留した再実行は含めない。
+  // 保留分はその先端でしか開始できず、ここで数えるプッシュによってすでに別の先端に移っている。
   const reran = new Set(
     (state.rerunChecks ?? []).map((entry) => entry.replace(/@\d+$/, '')),
   );
@@ -794,6 +924,8 @@ export function trackFailingChecks(
   // What a check ended in on a head, `pending` while GitHub may still
   // answer: the run has not ended, the check is not listed while others
   // there still run, or GitHub did not reply.
+  // ある先端でのチェックの結果。
+  // 実行がまだ終了していない、他のチェックが進行中で当該チェックは未掲載、GitHub が応答しないなど、後から結果が分かり得る場合は `pending`。
   const resultOn = (sha: string, identity: string) => {
     const on = resultsOn(sha);
     if (on === null) return 'pending';
@@ -804,6 +936,11 @@ export function trackFailingChecks(
   // round re-ran it there, the likeliest to have passed since, then on the
   // watch's pushes in between, newest first. A pass on any of them ends
   // the record, so the rest are not asked about.
+  // 記録済みのチェックが監視の後続のプッシュで失敗したとき、ラウンドが見ていない間の結果を調べる。
+  // まず最後の失敗時に再実行した先端を調べる。
+  // 後から成功に変わっている可能性が最も高いため。
+  // 次に監視自身の途中のプッシュを新しいものから調べる。
+  // 一つでも成功すれば記録は終了するので、残りは問い合わせない。
   const spends = (record: FailingCheck) =>
     at >= 0 &&
     now.get(record.identity) === 'failed' &&
@@ -817,6 +954,7 @@ export function trackFailingChecks(
       const there = resultOn(record.head, record.identity);
       if (there === 'passed') return { ...asked, passed: true };
       // Failed again: that head is counted already.
+      // 再び失敗したが、この先端は計上済み。
       if (there === 'pending') asked.open.push(record.head);
     }
     const open: string[] = [];
@@ -833,6 +971,8 @@ export function trackFailingChecks(
   };
   // Every record's recent heads are asked about first, so heads asked about
   // again do not take the reads a push in between needs.
+  // 全記録について最近の先端を先に調べる。
+  // 再照会によって、途中のプッシュに必要な読み取り枠が消費されないようにする。
   const asked = new Map(
     records.filter(spends).map((record) => [record.identity, recent(record)]),
   );
@@ -840,6 +980,8 @@ export function trackFailingChecks(
     const { passed, failed, open } = asked.get(record.identity)!;
     if (passed) return fresh(record.identity, check);
     // What earlier reads got no result for, newest first.
+    // 以前の読み取りで結果を得られなかった先端。
+    // 新しいものを先に調べる。
     const earlier: UnansweredHead[] = [];
     let since = 0;
     for (const entry of [...(record.unanswered ?? [])].reverse()) {
@@ -852,6 +994,8 @@ export function trackFailingChecks(
     }
     const pushes = Math.max(record.pushes - since, 0) + failed + 1;
     // Asked again on the next push; a watch has no more pushes than this.
+    // 次のプッシュで再照会する。
+    // 一つの監視が行えるプッシュはこの数を超えない。
     const unanswered = [
       ...earlier.map((entry) => ({
         sha: entry.sha,
@@ -887,6 +1031,8 @@ export function trackFailingChecks(
     let next: FailingCheck;
     if (at < 0) {
       // Someone else pushed: whatever it holds, the check is theirs again.
+      // 別の人がプッシュした。
+      // 内容にかかわらず、チェックへの対処は再びその人の担当になる。
       next =
         result === 'failed'
           ? fresh(record.identity, names.get(record.identity)!)
@@ -901,6 +1047,7 @@ export function trackFailingChecks(
       next = spend(record, names.get(record.identity)!);
     } else if (result === 'failed') {
       // A round sees it fail here: a head it had no result for has one.
+      // 今回のラウンドで失敗を確認したので、結果が未確定だった先端に結果が付いた。
       const { unanswered, ...rest } = record;
       const left = unanswered?.filter((entry) => entry.sha !== head) ?? [];
       next = {
@@ -914,6 +1061,7 @@ export function trackFailingChecks(
       continue;
     }
     // The ones a read changed go last, so the cap drops the stalest.
+    // 今回の読み取りで更新した記録を末尾に置き、上限を超えたときは最も古いものから捨てる。
     if (JSON.stringify(next) === JSON.stringify(record)) kept.push(record);
     else updated.push(next);
   }
@@ -945,6 +1093,8 @@ const COMMIT_CHECKS_QUERY = `query($owner: String!, $name: String!, $oid: GitObj
  * the PR's own checks are; null when GitHub does not answer, which the
  * budget takes for no result.
  */
+// PR のリポジトリの一つのコミットについて、チェックの終了結果を PR 自体と同じ方法でページごとに取得する。
+// GitHub が応答しなければ null を返し、修正回数の集計では結果なしと扱う。
 export function commitCheckResults(
   target: Pick<PrTarget, 'owner' | 'repo'>,
   sha: string,
@@ -954,6 +1104,7 @@ export function commitCheckResults(
   let after: string | null = null;
   // A rollup cut at the page limit may hold a later run of a check on the
   // pages not read: no answer, rather than a wrong one.
+  // ページ上限で集計が途中になった場合、未読のページにより新しい実行があるかもしれないので、誤った結果を出さず「応答なし」とする。
   let cut = true;
   try {
     for (let page = 0; page < MAX_CHECK_PAGES; page += 1) {
@@ -1013,6 +1164,10 @@ export function commitCheckResults(
  * after to be the re-run's answer: this job's, or the latest one of its
  * check on the PR when a later run is there already.
  */
+// 先端の一つの実行について、失敗またはキャンセルしたすべてのジョブをその実行内の最新の試行で調べる。
+// PR 上で後続の実行に置き換わっていても、`gh run rerun --failed` はすべてを再実行するので、それぞれがチェックの再実行枠を使う。
+// `floor` はどれより後のチェック実行を再実行の結果とするかを示す。
+// このジョブのチェック実行を使い、PR にすでに新しい実行があればそちらを使う。
 export function failedJobsOfRun(
   pr: PrData,
   runId: number,
@@ -1071,6 +1226,8 @@ export function failedJobsOfRun(
  * `heldByDeferral`): the gate reports them again once the run has ended,
  * and the round answers them then.
  */
+// 元の実行が進行中のため保留している失敗のキー（`heldByDeferral` 参照）。
+// 終了時にゲートが改めて報告し、ラウンドがその時点で対処する。
 export function heldKeys(
   pr: PrData,
   state: Pick<AutofixPrState, 'rerunChecks' | 'heldChecks' | 'deferredRuns'>,
@@ -1089,6 +1246,8 @@ export function heldKeys(
 }
 
 /** The latest check run of each check on the head, by identity and head. */
+// 先端上の各チェックの最新のチェック実行。
+// チェックの識別子と先端をキーにする。
 function latestCheckRuns(pr: PrData): Map<string, number> {
   const commit = pr.commits.nodes[0]?.commit;
   const latest = new Map<string, number>();
@@ -1103,6 +1262,8 @@ function latestCheckRuns(pr: PrData): Map<string, number> {
 }
 
 /** The latest check run of each Actions run on the head, by run id. */
+// 先端上の各 Actions 実行に属する最新のチェック実行。
+// 実行 ID をキーにする。
 function latestOfRuns(pr: PrData): Map<number, number> {
   const commit = pr.commits.nodes[0]?.commit;
   const runsPrefix =
@@ -1123,6 +1284,7 @@ function latestOfRuns(pr: PrData): Map<number, number> {
 }
 
 /** Events that run a workflow on the PR's code, rather than on a comment. */
+// コメントではなく PR のコードを対象にワークフローを実行するイベント。
 const CODE_EVENTS = new Set(['pull_request', 'pull_request_target', 'push']);
 
 /**
@@ -1133,6 +1295,13 @@ const CODE_EVENTS = new Set(['pull_request', 'pull_request_target', 'push']);
  * comment fails to start as often as GitHub has trouble, and says nothing
  * of the code), and it is one failure per head, however often it recurs.
  */
+// GitHub が開始できなかったワークフロー。
+// ワークフローファイルが無効な場合などは、集計にチェック実行が現れず、スイートだけが残る。
+// ワークフローとトリガーごとに直近の実行だけを数える。
+// 後で正常に開始した実行があればそちらを採用する。
+// 対象は PR のコードが起動したワークフローだけ。
+// 各レビューコメントで起動するワークフローは GitHub 側の都合でも起動に失敗し、コードの状態を示さないため。
+// 何度失敗しても先端ごとに一件と数える。
 function startupFailures(suites: CheckSuite[]): FailedCheck[] {
   const latest = new Map<string, CheckSuite>();
   for (const suite of suites) {
@@ -1236,6 +1405,8 @@ function mdastListHasUncheckedTask(list: MdastNode): boolean {
  * indented code blocks, over-long closing fences, inline code spans, and
  * quoted blockquotes are handled accurately while plain approvals stay quiet.
  */
+// `APPROVED` のレビュー本文に、集計のために取り上げるべき保留事項のチェックリストがあるかを、CommonMark と GFM の構文木から判定する。
+// インデント付きコードブロック、長めの閉じフェンス、インラインコード、引用ブロックを正しく扱い、単なる承認では何も報告しない。
 export function approvalHasDeferredChecklist(body: string): boolean {
   if (!body.trim()) return false;
   const root = approvalMarkdownParser.parse(body) as unknown as MdastNode;
@@ -1264,6 +1435,8 @@ export function approvalHasDeferredChecklist(body: string): boolean {
  * classified by trust. `ids` lists every admitted comment, trusted or not,
  * so a gate cursor can remember them.
  */
+// `isNew` が採用したレビュースレッド、レビュー、会話欄のコメントを信頼度で分類する。
+// `ids` には信頼度にかかわらず採用した全コメントを入れ、ゲートのカーソルに記録できるようにする。
 function commentEvents(
   pr: PrData,
   prAuthor: string,
@@ -1272,6 +1445,8 @@ function commentEvents(
   events: SnapshotEvent[];
   ids: string[];
   /** Bot replies, which are never requests: the gate keeps them as seen. */
+  // ボットの返信は作業依頼とは見なさない。
+  // ゲートでは確認済みとして記録する。
   skipped: string[];
   truncated: string[];
 } {
@@ -1305,6 +1480,7 @@ function commentEvents(
     for (const node of thread.comments.nodes) {
       // A comment of a review not submitted yet is a draft only its author
       // sees.
+      // 未提出のレビューに含まれるコメントは下書きであり、作者しか見られない。
       if (!isNew(node) || node.state === 'PENDING') continue;
       const trust = classify(node, 'thread', prAuthor);
       if (trust === 'ignore') continue;
@@ -1314,6 +1490,11 @@ function commentEvents(
       // have a bot speak for them. A reply stays one when the comment it
       // answered is deleted, and the gate keeps it as seen, so it never
       // turns into a new request.
+      // ボットからの依頼として扱うのはスレッドを始めたコメントだけ。
+      // ボットの返信は誰かへの応答であり、ツールへの返信を新しい依頼と扱えば、毎回応答するボットとのやり取りがラウンドを続けさせてしまう。
+      // また、信頼されていない投稿者への返信をその人の代わりにボットが依頼したものと扱わない。
+      // 返信先のコメントが削除されても返信であることは変わらない。
+      // ゲートに確認済みとして記録し、新着の依頼に変わらないようにする。
       if (trust === 'bot' && node.replyUnknown) continue;
       if (
         trust === 'bot' &&
@@ -1343,6 +1524,10 @@ function commentEvents(
   // review was withdrawn, and a plain approval ("LGTM") accepts the PR
   // without asking for anything — except an approval carrying a deferred
   // checklist, which is surfaced for accounting with `deferredOnly: true`.
+  // 行に付いたレビューコメントはスレッド経由で届く。
+  // スレッドにない情報を持つのは、レビュー自体に本文がある場合だけ。
+  // 取り消されたレビューは撤回済みで、単なる承認（「LGTM」）も作業を依頼するものではない。
+  // 保留事項のチェックリストを含む承認は例外で、集計用に `deferredOnly: true` を付けて表示する。
   for (const node of pr.reviews.nodes) {
     if (node.state === 'PENDING' || node.state === 'DISMISSED') {
       continue;
@@ -1380,6 +1565,7 @@ function commentEvents(
 }
 
 /** The id of every comment, review and thread comment the query returned. */
+// クエリが返したすべてのコメント、レビュー、スレッド内コメントの ID。
 function queriedCommentIds(pr: PrData): Set<string> {
   const ids = new Set<string>();
   for (const thread of pr.reviewThreads.nodes) {
@@ -1404,6 +1590,8 @@ function isActionable(event: SnapshotEvent): boolean {
  * A reply this tool posted: by the viewer, ending with the marker. Anyone
  * else's comment that carries the marker quotes a reply, and is new.
  */
+// このツールの返信は、現在の認証ユーザーが投稿し、末尾にマーカーが付いているもの。
+// 他の人のコメントに同じマーカーがあっても、返信を引用した新しいコメントとして扱う。
 export function isOwnReply(node: CommentNode, viewer: string): boolean {
   return (
     node.author?.login === viewer && node.body.trimEnd().endsWith(REPLY_MARKER)
@@ -1419,6 +1607,12 @@ export function isOwnReply(node: CommentNode, viewer: string): boolean {
  * catches up (`lagging`). Without it, a head the watch pushed itself is
  * taken for the same lag.
  */
+// `branchHead` は、リモートが現在示す PR ブランチのコミット。
+// API の先端が監視の知っている先端と異なるときに読む。
+// プッシュ後、API の反映に数秒かかる場合がある。
+// ブランチがまだ既知の先端を指していれば、API が示すのは古い先端であり、別の人のプッシュではない。
+// チェックやマージ状態もその古い先端のものなので、追いつくまで除外する（`lagging`）。
+// ブランチを読めない場合、監視自身が過去にプッシュした先端も同じ遅延と見なす。
 export function buildSnapshot(
   pr: PrData,
   state: AutofixPrState,
@@ -1460,6 +1654,7 @@ export function buildSnapshot(
     events.push({ type: 'head_moved_externally', sha: pr.headRefOid });
   }
   // A conflict left for a human is not reported again on the same head.
+  // 人に任せた競合は、先端が同じ間は再報告しない。
   if (
     !lagging &&
     pr.mergeable === 'CONFLICTING' &&
@@ -1474,12 +1669,18 @@ export function buildSnapshot(
   // A failure handled without a push (declined, left for a human, re-run)
   // stays on the head, so it is skipped by its attempt; a re-run that fails
   // again is a new attempt. `key` is what `reply` and `rerun` record.
+  // プッシュせず対応した失敗（対応の辞退、人への引き継ぎ、再実行）は先端に残るため、試行を識別して読み飛ばす。
+  // 再実行して再び失敗したものは新しい試行。
+  // `key` は `reply` と `rerun` が記録する値。
   const handledChecks = new Set(state.handledChecks ?? []);
   // A run the round could not re-run yet is offered again once it ended.
+  // ラウンドでまだ再実行できなかった実行は、終了後にもう一度候補に出す。
   const deferredRuns = new Set(state.deferredRuns ?? []);
   const held = new Set(state.heldChecks ?? []);
   // A check the watch's last pushes did not turn green is offered once
   // more per head, to be answered as a person's, not fixed again.
+  // 監視の直近のプッシュでも成功に変わらなかったチェックは、先端ごとにもう一度提示する。
+  // 再修正のためではなく、人に対応を任せたものとして返答するため。
   const exhausted = new Set(
     (state.failingChecks ?? [])
       .filter((record) => record.pushes >= MAX_CHECK_FIX_PUSHES)
@@ -1505,6 +1706,8 @@ export function buildSnapshot(
 
   // The author GitHub names now, as the gate asks: a login can change
   // hands after a rename.
+  // ゲートの問い合わせ時点で GitHub が示した現在の作者。
+  // ユーザー名を変更した後、旧ユーザー名を別の人が使うことがある。
   const comments = commentEvents(pr, pr.author?.login ?? state.prAuthor, isNew);
   events.push(...comments.events);
   truncated.push(...comments.truncated);
@@ -1529,6 +1732,9 @@ export function buildSnapshot(
  * the gate stays free of the extra read. Any error answers false: a hint
  * is never worth failing a round over.
  */
+// GitHub の compare によると、ベースにあって先端にないコミットがある。
+// チェックの失敗がすでにスナップショットにあるラウンドだけが問い合わせるため、ゲートの読み取り回数は増えない。
+// ヒントのためにラウンドを失敗させないよう、エラー時は false を返す。
 export function baseIsBehind(state: AutofixPrState, headSha: string): boolean {
   try {
     const status = gh(
@@ -1548,24 +1754,36 @@ export function baseIsBehind(state: AutofixPrState, headSha: string): boolean {
  * report it again: the heads it recorded or pushed, and the comments it
  * handled or posted.
  */
+// 同じ PR の準備済みの監視がすでに知っている情報。
+// 記録またはプッシュした先端と、対処または投稿したコメントをゲートが再報告しないために使う。
 export interface GateWatch {
   knownHeads: string[];
   seenCommentIds: string[];
   /** Checks a round re-ran, by identity, head and check run. */
+  // ラウンドが再実行したチェック。
+  // 識別子、先端、チェック実行で区別する。
   rerunChecks?: string[];
   /** Re-runs a deferral holds, by run, identity, head and check run. */
+  // 保留中の再実行。
+  // ワークフロー実行、識別子、先端、チェック実行で区別する。
   heldChecks?: string[];
   /** This run stopped reading at its time budget, in the check runs, in
    * the suites read after them (where failures to start are found) or in
    * the threads read last: what it did not read, and what came after it,
    * comes and goes with GitHub's speed. */
+  // この実行は、チェック実行、その後に読むスイート（開始失敗を検出する場所）、最後に読むスレッドのどこかで時間切れになった。
+  // どこまで未読になるかは GitHub の応答速度によって変わる。
   partial?: 'checks' | 'suites' | 'threads';
   /** Failed attempts a round handled without a push. */
+  // プッシュせずにラウンドが対処した、失敗した試行。
   handledChecks?: string[];
   /** Head whose conflict a round left for a human. */
+  // ラウンドが競合の解決を人に任せた先端。
   handledConflictSha?: string | null;
   /** Runs a round wanted re-run while they were still in progress: their
    * failures are reported once more when the run has ended. */
+  // 実行中にラウンドが再実行を求めたワークフロー実行。
+  // 終了した時点でその失敗をもう一度報告する。
   deferredRuns?: number[];
 }
 
@@ -1577,6 +1795,12 @@ export interface GateWatch {
  * comments are never events; a merge or close is reported once; a connection
  * that starts being cut is reported once.
  */
+// ゲートのプローブ。
+// PR をカーソルの報告済みの状態と比較し、状態変化（なければ `null`）と保存するカーソルを返す。
+// 保留中のチェック自体は状態変化にならない。
+// 失敗は試行ごと、競合は先端ごとに一度数える。
+// 認証ユーザー自身のコメントはイベントとしない。
+// マージまたはクローズも、コネクションが初めて途中で打ち切られた場合も、一度だけ報告する。
 export function buildGateSnapshot(
   pr: PrData,
   cursor: AutofixPrGateCursor,
@@ -1608,6 +1832,7 @@ export function buildGateSnapshot(
     };
   }
   // A closed PR that was reopened is watched again.
+  // クローズ済みの PR が再オープンされたら再び監視する。
   next.stopped = null;
 
   const events: SnapshotEvent[] = [];
@@ -1615,6 +1840,7 @@ export function buildGateSnapshot(
 
   // A head the watch pushed itself, or already moved its worktree to, is
   // not someone else's push.
+  // 監視自身がプッシュした先端や、作業ツリーがすでに追従した先端は、別の人の新たなプッシュではない。
   const moved =
     next.headSha !== null &&
     next.headSha !== pr.headRefOid &&
@@ -1624,6 +1850,7 @@ export function buildGateSnapshot(
 
   if (pr.mergeable === 'CONFLICTING') {
     // A conflict a round left for a human is not news either.
+    // ラウンドが人に任せた競合も新しい情報ではない。
     if (
       next.conflictSha !== pr.headRefOid &&
       watch.handledConflictSha !== pr.headRefOid
@@ -1643,9 +1870,16 @@ export function buildGateSnapshot(
   // A failure a round handled without a push counts as reported; one of a
   // run the round could not re-run yet is reported once more, under a key
   // of its own, when that run has ended.
+  // 失敗はチェック、先端、試行の組み合わせごとに一度報告する。
+  // 各実行には固有の ID があり、コミットステータスには作成時刻があるので、ポーリングの合間に再実行して失敗したものも新規と見なせる。
+  // カーソルには現在もある失敗だけを残す。
+  // 成功後に再び失敗したチェックも新規になる。
+  // プッシュせずに対処した失敗は報告済みとする。
+  // ラウンドがまだ再実行できなかったものは、元の実行の終了時に固有キーでもう一度報告する。
   const checks = checkEvents(pr, rerunFloors(watch));
   const cursorChecks = new Set(next.reportedChecks);
   // A marked key (`<key>~<check run>`) was reported up to that check run.
+  // 印付きのキー（`<key>~<check run>`）は、指定のチェック実行まで報告済みであることを示す。
   const marked = new Map<string, number>();
   for (const entry of cursorChecks) {
     const match = /^([\s\S]*)~(\d+)$/.exec(entry);
@@ -1660,6 +1894,8 @@ export function buildGateSnapshot(
   // A read the time cut in the check runs lists a check's earlier runs and
   // not always its latest (the rollup lists them oldest first): it keeps
   // what the last whole read saw, and takes no earlier run for a failure.
+  // チェック実行の読み取りが時間切れになると、古い順の集計に新しい実行が含まれず、以前の実行しか見えない場合がある。
+  // 直近に最後まで読み取った状態を保ち、古い実行を現在の失敗と見なさない。
   const cutInRuns = watch.partial === 'checks';
   const seenLatest = cutInRuns
     ? rerunFrom(
@@ -1675,6 +1911,9 @@ export function buildGateSnapshot(
   // A run that did not read every check run keeps the failures it could
   // not see, one cut in the suites the failures to start found there; one
   // that read them all keeps only those still there.
+  // チェック実行を読み切れなかった場合は、見えなかった失敗も保持する。
+  // スイートを読み切れなかった場合は、そこで検出する起動失敗を保持する。
+  // すべて読めた場合にだけ、今も存在する失敗に絞る。
   next.reportedChecks =
     watch.partial === 'checks'
       ? [...next.reportedChecks]
@@ -1686,6 +1925,8 @@ export function buildGateSnapshot(
   for (const failure of checks.failed) {
     // Prepared snapshots leave it out as well: a report would wake a round
     // with nothing to do.
+    // 準備済みスナップショットでもこれを除外する。
+    // 報告してもラウンドが起きるだけで、処理すべきものがない。
     if (heldByDeferral(failure, pr.headRefOid, deferred, held)) continue;
     const { event, attempt, runDone, checkRunId, identity } = failure;
     if (
@@ -1701,6 +1942,8 @@ export function buildGateSnapshot(
     // has nothing left for the round to do. A read cut in the check runs
     // may not list the run's latest one: the end, failure and all, waits
     // for a whole read.
+    // その後ラウンドが同じチェックの別の実行を通じて対処したものは、追加の作業を必要としない。
+    // チェック実行を読み切れないと最新のものが一覧にない場合があるので、終了と失敗の報告をすべて読めるまで待つ。
     const ended =
       runDone &&
       event.runId !== null &&
@@ -1715,6 +1958,12 @@ export function buildGateSnapshot(
     // earlier one (a partial read listed only it) is not. A run's end is
     // marked with the run's latest check run: a job re-run in it makes the
     // run go again, and a deferral of it again ends once more.
+    // 実行 ID を含まないキー（レビューで開始するワークフローなど）は、同じ先端でのチェックの全実行に共通する。
+    // カーソルに報告対象の実行を記し、後続の実行が失敗した場合はラウンドが対処するまで再び報告する。
+    // これは PR の読み取り中にレビューで起動した実行も含む。
+    // 部分読み取りで古い実行だけが見えた場合は再報告しない。
+    // 実行終了の印には、その実行内の直近のチェック実行を使う。
+    // ジョブを再実行するとワークフロー実行も再び動き、改めて保留した場合は終了を再度検出できる。
     const perRun = checkRunId !== undefined && /^#(?:on|rerun):/.test(attempt);
     const upTo = (k: string): number | undefined =>
       k.endsWith('@ended')
@@ -1751,6 +2000,9 @@ export function buildGateSnapshot(
   // The viewer's own comments count as the round counts them (Section 8):
   // the viewer is often the PR author, answering a "Needs a human decision"
   // or asking for more; only the tool's own replies are left out.
+  // 認証ユーザーのコメントはラウンドと同じ方法で数える（第8節）。
+  // そのユーザーが PR 作成者として「人による判断が必要」に回答したり、追加の作業を依頼したりすることが多い。
+  // 除外するのはツール自身の返信だけ。
   const isNew = (node: CommentNode) =>
     !reportedComments.has(node.id) && !isOwnReply(node, cursor.viewer);
   const comments = commentEvents(pr, cursor.prAuthor, isNew);
@@ -1759,6 +2011,7 @@ export function buildGateSnapshot(
 
   // What does not fit the gate's output is not marked reported, so the next
   // run reports it.
+  // ゲートの出力に収まらなかったものには報告済みの印を付けず、次の実行で報告する。
   const shown = fitGateOutput(
     (all, deferred) => ({
       ...base,
@@ -1783,6 +2036,9 @@ export function buildGateSnapshot(
   // reported again on the next poll, turning a quiet PR into a recurring
   // wakeup. Only ids that left the page — deleted, or past the last-100
   // windows — are bounded, newest kept.
+  // クエリが今も返す報告済み ID は件数にかかわらずすべてカーソルに残す。
+  // ページに残っているうちに外すと、次のポーリングで再報告し、変化のない PR が繰り返しセッションを起こすため。
+  // 件数を制限するのは、削除済み、または直近100件の範囲外になった ID だけで、新しいものを残す。
   const onPage = queriedCommentIds(pr);
   const kept: string[] = [];
   const gone: string[] = [];
@@ -1793,6 +2049,9 @@ export function buildGateSnapshot(
   // returns it: `cleanup` removes the state and keeps this cursor, and the
   // scheduled gate must stay quiet about those comments afterwards. One
   // off the page can no longer be an event, so it is not adopted.
+  // 準備済みの監視が対処した項目をクエリが今も返す間は、ゲート自身の処理済み項目として取り込む。
+  // `cleanup` で監視の状態を削除してもこのカーソルは保持されるため、定期ゲートがそれらを再報告せずに済む。
+  // すでにページにないものはイベントになり得ず、取り込まない。
   const known = new Set(next.reportedCommentIds);
   const adopted = new Set(
     watch.seenCommentIds.filter((id) => onPage.has(id) && !known.has(id)),
@@ -1818,6 +2077,12 @@ export function buildGateSnapshot(
   // read before the suites, and both before the threads, so time that ran
   // out in one cut what comes after it. A check run page cap is a cut of
   // `checks` whatever the suites' time did.
+  // その後のポーリングでも見られなくなる新着を隠す打ち切りは、それ自体が状態変化なので発生時に一度報告する。
+  // 該当するのは最初のページから読むチェックやスレッドだけ。
+  // コメントやレビューは新しい順に読むため、打ち切りで隠れるのは古い項目であり、打ち切りは列挙するが、セッションを起こさない。
+  // 時間切れは GitHub の応答速度で変わるので、セッションを起こさず、既存の打ち切り記録も変更しない。
+  // チェック実行、スイート、スレッドの順に読むため、時間切れ以降は読めない。
+  // チェック実行でページ上限に達した場合は、その後のスイートの読み取りが時間内に終わったかにかかわらず `checks` の打ち切りに数える。
   next.reportedChecks = [...new Set(next.reportedChecks)];
   const reportedTruncated = new Set(cursor.reportedTruncated ?? []);
   const capped = Boolean(
@@ -1850,9 +2115,11 @@ export function buildGateSnapshot(
 }
 
 /** Connections read from their first page, where a cut hides new items. */
+// 最初のページから読み、途中で打ち切ると新しい項目が隠れるコネクション。
 const FRONT_READ = new Set(['checks', 'reviewThreads']);
 
 /** The comment ids an event reports. */
+// イベントが報告するコメントの ID。
 function commentIds(event: SnapshotEvent): string[] {
   switch (event.type) {
     case 'review_thread':
@@ -1868,10 +2135,13 @@ function commentIds(event: SnapshotEvent): string[] {
 
 /** A body in gate output is cut to its first `GATE_BODY_CHARS`; the event's
  * url leads to the whole of it. */
+// ゲート出力の本文は先頭の `GATE_BODY_CHARS` 文字まで。
+// イベントの URL から全文を読める。
 function withShortBodies(event: SnapshotEvent): SnapshotEvent {
   const cut = <T extends CommentRef>(ref: T): T => {
     if (ref.body.length <= GATE_BODY_CHARS) return ref;
     // Not half of a surrogate pair: the line must stay valid UTF-8.
+    // 行の UTF-8 を有効に保つため、サロゲートペアの途中で分割しない。
     const body = ref.body
       .slice(0, GATE_BODY_CHARS)
       .replace(/[\uD800-\uDBFF]$/, '');
@@ -1894,6 +2164,11 @@ function withShortBodies(event: SnapshotEvent): SnapshotEvent {
  * alone over the budget, so every run makes progress; with bodies cut, one
  * is well within the gate's cap.
  */
+// `fixed` に続けてゲート出力に収まる候補を順番に返し、次回に持ち越す件数も返す。
+// 最初に入らなかった候補とそれ以降はすべて持ち越す。
+// レビュースレッド全体が入らなければ入る分のコメントだけを表示する。
+// 最初の候補、またはそのスレッドの最初のコメントだけは単独で予算を超えても表示し、毎回必ず先に進める。
+// 本文の長さを制限すれば、一件はゲート自体の上限に十分収まる。
 function fitGateOutput(
   line: (events: SnapshotEvent[], deferred: number) => unknown,
   fixed: SnapshotEvent[],
@@ -1922,6 +2197,7 @@ function fitGateOutput(
     }
     if (part) shown.push(part);
     // A thread shown in part still waits, for the rest of its comments.
+    // 一部だけ表示したスレッドは、残りのコメントを次回に回す。
     const left = candidates.length - index - (part === event ? 1 : 0);
     return { events: shown, deferred: left };
   }
@@ -1943,6 +2219,8 @@ function graphql(query: string, target: PrTarget, extra: string[]): unknown {
       `query=${query}`,
       // -f, not -F: -F would turn an owner or repository named `true` or `123`
       // into a boolean or a number.
+      // -F ではなく -f を使う。
+      // -F では `true` や `123` という所有者名やリポジトリ名が真偽値や数値に変換される。
       '-f',
       `owner=${target.owner}`,
       '-f',
@@ -1955,6 +2233,8 @@ function graphql(query: string, target: PrTarget, extra: string[]): unknown {
 }
 
 /** Bot comments the gate asks about over REST in one fire; the rest wait. */
+// 一度の起動でゲートが REST 経由で問い合わせるボットコメントの件数。
+// 残りは次回に回す。
 const MAX_GATE_REPLY_CHECKS = 20;
 /**
  * A gate run's time for reading GitHub, inside the shortest gate it runs
@@ -1963,25 +2243,41 @@ const MAX_GATE_REPLY_CHECKS = 20;
  * not read stays cut — and the bot comments not asked about wait for the
  * next fire.
  */
+// ゲートが GitHub の読み取りに使える時間。
+// 最も短い実行環境である Managed の自動処理は20秒で終了させる（定期タスクは60秒）。
+// 1ページに約1.5秒かかる。
+// 時間を使い切ったらページ取得を止め、未読部分は打ち切りとし、未照会のボットコメントは次の起動を待つ。
 export const GATE_READ_BUDGET_MS = 15_000;
 /** How long a round spends asking, inside the shell tool's ten minutes;
  * what it learned is kept, and the next run goes on from there. */
+// ラウンドが問い合わせに使える時間。
+// シェルツールの10分の上限内に収める。
+// 得た結果は保存し、次回その続きから進める。
 const ROUND_REPLY_CHECK_BUDGET_MS = 8 * 60_000;
 
 /** How a caller of `fetchPrData` has bot comments checked for replies. */
+// `fetchPrData` の呼び出し元が、ボットコメントが返信かどうかを確認する際の設定。
 export interface ReplyCheck {
   /** Comments the caller has reported or handled: nothing to ask. */
+  // 呼び出し元が報告済みまたは対処済みのコメント。
+  // 改めて問い合わせる必要はない。
   known: (id: string) => boolean;
   /** A round, which must not drop a request: an unanswered question
    * fails it. The gate goes on, and asks again at its next fire. */
+  // ラウンドでは依頼を見落とせないため、不明なものに回答が得られなければ処理を失敗させる。
+  // ゲートは続行し、次の起動で改めて問い合わせる。
   strict: boolean;
   /** Where the answers are kept: one never changes, so each comment is
    * asked about once. */
+  // 問い合わせ結果の保存先。
+  // 各コメントの答えは変わらないため、問い合わせは一件につき一回で済む。
   cachePath: string;
 }
 
 function readReplyCache(path: string): Record<string, string | null> {
   // A cache is asked again when missing: a FIFO in its place would block.
+  // キャッシュがなければ再び問い合わせる。
+  // キャッシュの代わりに FIFO がある場合は読み取りが停止する恐れがある。
   if (!isRegularFile(path)) return {};
   try {
     const parsed = JSON.parse(readFileSync(path, 'utf8')) as unknown;
@@ -2004,6 +2300,14 @@ function readReplyCache(path: string): Record<string, string | null> {
  * neither a request nor seen this time (`replyUnknown`); a round asks
  * about every one, and fails when GitHub does not answer.
  */
+// スレッドの最初の投稿に見えても、実際には後で削除されたコメントへの返信であるボットコメントに印を付ける。
+// GraphQL は返信先が削除されると `replyTo` を落とすが、REST は返信そのものの `in_reply_to_id` を保持する。
+// 対象は、先頭のコメントが未確認のボット投稿である未解決スレッドだけ。
+// 結果を保存するのでコメントごとに一度だけ問い合わせる。
+// その間に削除されたコメントは依頼ではない。
+// ゲートは一回の起動で最大 `MAX_GATE_REPLY_CHECKS` 件まで調べ、最初の失敗で打ち切る。
+// 未照会のものはその時点で依頼とも確認済みとも扱わない（`replyUnknown`）。
+// ラウンドは全件を調べ、GitHub が応答しなければ失敗する。
 function markOrphanReplies(
   target: PrTarget,
   pr: PrData,
@@ -2014,8 +2318,11 @@ function markOrphanReplies(
   // Kept as each answer comes, so a run that fails or is killed later
   // keeps what it learned. Read again: another helper may have learned
   // others meanwhile.
+  // 後で失敗や強制終了があってもそれまでに分かったことを保持できるよう、回答を受け取るたびに保存する。
+  // 他のヘルパーがその間に別の回答を取得したかもしれないので、保存前に読み直す。
   const keep = (id: string, parent: string | null) => {
     // The gate may run before anything prepared `.qwen/tmp`.
+    // ゲートは `.qwen/tmp` が準備される前にも起動し得る。
     mkdirSync(dirname(check.cachePath), { recursive: true });
     atomicWriteFileSync(
       check.cachePath,
@@ -2068,6 +2375,7 @@ function markOrphanReplies(
         ).trim();
       } catch (err) {
         // A missing comment.
+        // コメントが見つからない場合。
         if (ghNotFound(err)) {
           first.replyUnknown = true;
           continue;
@@ -2108,11 +2416,14 @@ export function fetchPrData(
   // A merged or closed PR is a stop, which needs nothing past the first
   // page: on a busy head the paging took most of a gate's time, on every
   // fire after the stop as well.
+  // マージ済みまたはクローズ済みの PR では監視を止めるため、最初のページより先を読む必要がない。
+  // 活発な先端ではページ取得がゲート時間の大半を占め、停止後も起動のたびに時間を費やしていた。
   if (pr.state !== 'OPEN') return { pr, viewer: data.data.viewer.login };
   const head = pr.commits.nodes[0]?.commit;
   const rollup = head?.statusCheckRollup;
   // Each loop's page count tells a page cap, which every run meets alike,
   // from the time running out.
+  // 各ループの読み取りページ数から、毎回同じ条件で達するページ上限と、時間切れによる打ち切りを区別する。
   let checkPages = 1;
   for (
     ;
@@ -2145,6 +2456,8 @@ export function fetchPrData(
     ).data.repository?.pullRequest?.commits.nodes[0]?.commit;
     // The head moved between the two calls: what is left stays `truncated`
     // and the next run reads the new head whole.
+    // 二回の呼び出しの間に先端が動いた。
+    // 残りを `truncated` としておき、次回に新しい先端を最初から読む。
     if (!more?.statusCheckRollup || more.oid !== head!.oid) break;
     rollup.contexts.nodes.push(...more.statusCheckRollup.contexts.nodes);
     rollup.contexts.pageInfo = more.statusCheckRollup.contexts.pageInfo;
@@ -2210,6 +2523,8 @@ export function fetchPrData(
   // A merged or closed PR asks nothing more: its `stop` must get through.
   // Pages left because time ran out, not because a page cap was reached:
   // the first read it cut (each is read after the one before).
+  // マージ済みまたはクローズ済みの PR で求めるのは `stop` が確実に届くことだけ。
+  // ページ上限ではなく時間切れでページが残ったかどうかは、順に読む対象のうち、最初に読み切れなかったものから判断する。
   const late = Date.now() >= deadline;
   const runsLate =
     rollup?.contexts.pageInfo.hasNextPage && checkPages < MAX_CHECK_PAGES;
@@ -2248,13 +2563,18 @@ export interface SnapshotArgs {
   gate?: boolean;
   /** With `--gate`: the session whose scheduled task runs this gate, as
    * `prepare` reported it. */
+  // `--gate` の場合は、`prepare` が返した、このゲートを実行する定期タスクのセッション。
   session?: string;
   /** The task, as `schedule` minted it: with `--gate`, the task whose gate
    * this is; without, the task that woke the round. */
+  // `schedule` が発行したタスク。
+  // `--gate` の場合はゲート自身のタスクで、省略時はラウンドを起動したタスク。
   task?: string;
 }
 
 /** Creates or touches `path`; a link is not followed. */
+// `path` を新規作成するか更新時刻を変更する。
+// リンクはたどらない。
 function markChecked(path: string): void {
   try {
     const now = new Date();
@@ -2265,6 +2585,7 @@ function markChecked(path: string): void {
     }
   } catch {
     // A check that ran is not undone by a time that did not move.
+    // 時刻が変わらなくても、実施したチェックの結果は有効なまま。
   }
 }
 
@@ -2278,6 +2599,14 @@ function markChecked(path: string): void {
  * the round deletes the task. A gate with no session — a Managed automation,
  * or a probe run by hand — is no watch's task.
  */
+// CLI の監視の定期タスクがすでにその監視を駆動していない理由を返し、問題なければ null を返す。
+// ゲートは作成時に指定されたセッションとタスクを示す。
+// 監視の引き継ぎでは所有セッションが変わり、後の `schedule` では同じセッションの別プロセスにあるコピーも含めて旧タスクが置き換わる。
+// `cleanup` は監視を終了する。
+// これらの場合、ゲートはカーソルを動かさない。
+// 報告が届くのはすでに対処を行わないセッションだからである。
+// 代わりに起動ごとにそのセッションを一度起こし、そのラウンドでタスクを削除する。
+// Managed の自動処理や手動プローブなど、セッション指定のないゲートは、どの監視のタスクでもない。
 function staleTask(
   state: AutofixPrState | null,
   target: { host: string; owner: string; repo: string },
@@ -2288,6 +2617,7 @@ function staleTask(
   const named = { gateSession: session, ...(task ? { gateTask: task } : {}) };
   // Gone, stopped by a cleanup that kept its worktree, or — for a task made
   // by `schedule` — no task recorded at all.
+  // 監視が消失した場合、作業ツリーを残す cleanup で停止した場合、または `schedule` が作ったタスクなのにタスクの記録がまったくない場合。
   if (
     !state ||
     !sameRepository(state, target) ||
@@ -2298,6 +2628,8 @@ function staleTask(
   }
   // A task with no id predates task ids: once one is recorded, it is not
   // the one recorded either.
+  // ID のないタスクはタスク ID 導入前のもの。
+  // ID が記録されるようになれば、そのタスクは記録されたタスクとは一致しない。
   const recorded = state.watch?.task;
   if (
     state.sessionId !== session ||
@@ -2312,6 +2644,8 @@ function runGate(args: SnapshotArgs): void {
   const deadline = Date.now() + GATE_READ_BUDGET_MS;
   // A blank --host is refused here: resolved, it would be '', recorded as
   // the cursor's host, and later fires would ask whatever host `gh` defaults to.
+  // 空の --host はここで拒否する。
+  // 空文字列が解決済みのホストとしてカーソルに記録されると、次回以降は `gh` の既定ホストに問い合わせてしまう。
   setGhHost(args.host);
   const paths = autofixPrPaths(resolveWatchRoot(args.pr), args.pr);
   const existing = readGateCursor(paths.gatePath);
@@ -2324,6 +2658,8 @@ function runGate(args: SnapshotArgs): void {
     const [owner, repo] = args.repo.split('/');
     // Without --host or GH_HOST, the host this PR is already watched on: a
     // gate on an Enterprise host must not fall back to github.com.
+    // --host も GH_HOST もない場合、この PR をすでに監視しているホストを使う。
+    // Enterprise ホストのゲートが github.com にフォールバックしないようにする。
     const recorded = [existing, state].find(
       (known) =>
         known &&
@@ -2344,6 +2680,7 @@ function runGate(args: SnapshotArgs): void {
   if (existing && !sameRepository(existing, target)) {
     // The cursor is keyed by PR number alone, and one clone can reach
     // several repositories with a PR of that number.
+    // カーソルのキーは PR 番号だけだが、一つのクローンで同じ番号の PR がある複数のリポジトリにアクセスできる。
     const watched = `${existing.host}/${existing.owner}/${existing.repo}`;
     const wanted = `${target.host}/${target.owner}/${target.repo}`;
     throw new Error(
@@ -2353,6 +2690,8 @@ function runGate(args: SnapshotArgs): void {
   // A watch prepared for this PR already knows its own pushes and the
   // comments it handled; a state file for another repository's PR of the
   // same number says nothing about this one.
+  // この PR 用に準備した監視は、自身のプッシュと対処したコメントを把握している。
+  // 他のリポジトリの同じ番号の PR に対応する状態ファイルは、この PR の情報として使えない。
   const watch: GateWatch =
     state && sameRepository(state, target)
       ? {
@@ -2375,6 +2714,10 @@ function runGate(args: SnapshotArgs): void {
   // longer acts on it: it wakes that session, whose round then stops. The
   // task names its session: the environment cannot, as a Managed
   // automation runs its gate as a session of its own.
+  // 引き継ぎ後も、旧所有セッションは自分のラウンドが実行されるまでタスクを起動する。
+  // そのゲートが新しい所有者の参照するカーソルを進めると、もう対処しない旧セッションに報告が届くので、カーソルを進めず旧セッションを起こして、そのラウンドで終了させる。
+  // セッションはタスクに明記する。
+  // Managed の自動処理は専用セッションでゲートを実行するため、環境からは特定できない。
   const session = args.session ?? '';
   if (args.task !== undefined && session === '') {
     throw new TypeError('--task names a task of a watch; pass its --session');
@@ -2387,9 +2730,13 @@ function runGate(args: SnapshotArgs): void {
   // A fix agent working in the worktree: nothing reaches a round until its
   // attempt ends, so a fire costs no turn, and the cursor keeps what changed
   // meanwhile for the round after it (Section 6.14).
+  // 修正エージェントが作業ツリーで動いている間は、その試行の終了までラウンドに何も渡さない。
+  // ゲートが起動してもターンを使わず、その間の変化は次のラウンドのためカーソルに残る（第6.14節）。
   const ownFix = state !== null && sameRepository(state, target);
   if (ownFix && fixInFlight(paths)) {
     // The watch is running: `status` must not read it as left behind.
+    // 監視は実行中。
+    // `status` に放置された監視と判定されないようにする。
     if (session !== '') markChecked(paths.checkedPath);
     return;
   }
@@ -2402,6 +2749,7 @@ function runGate(args: SnapshotArgs): void {
   ]);
   // The gate goes on without an answer: the comment is asked about again
   // at the next fire.
+  // ゲートは回答がなくても処理を続け、そのコメントは次回起動時に再照会する。
   const { pr, viewer, partial } = fetchPrData(
     { ...target, prNumber: args.pr },
     {
@@ -2413,6 +2761,8 @@ function runGate(args: SnapshotArgs): void {
   );
   // When this run finished reading the PR: a round's snapshot that began
   // to read later saw everything it may report.
+  // 今回の実行が PR を読み終えた時刻。
+  // それより後に読み始めたラウンドのスナップショットは、この実行が報告し得るものをすべて確認している。
   const readAt = Date.now();
   const cursor: AutofixPrGateCursor = {
     ...(existing ?? {
@@ -2435,6 +2785,8 @@ function runGate(args: SnapshotArgs): void {
   });
   // A take-over while GitHub was asked: what this gate saw is the new
   // owner's to report.
+  // GitHub への問い合わせ中に所有者が変わった。
+  // このゲートが見た内容は新しい所有者が報告する。
   const restale = staleTask(
     readState(paths.statePath),
     target,
@@ -2447,6 +2799,8 @@ function runGate(args: SnapshotArgs): void {
   }
   // An attempt opened while GitHub was asked. Read once: a marker written
   // between two reads would be reported as one its session left behind.
+  // GitHub への問い合わせ中に試行が開始された。
+  // 二回の読み取りの間に書かれたマーカーをセッションが残したものと誤認しないよう、一回だけ読み取る。
   const marker = ownFix ? readFixMarker(paths) : null;
   if (freshAttempt(marker)) {
     if (session !== '') markChecked(paths.checkedPath);
@@ -2454,6 +2808,8 @@ function runGate(args: SnapshotArgs): void {
   }
   // Only the watch's own gate spends the one report of an abandoned
   // attempt: a probe run by hand, or a Managed automation's, wakes no round.
+  // 放棄された試行を一度報告する権利を使うのは監視自身のゲートだけ。
+  // 手動のプローブや Managed の自動処理ではラウンドを起こさない。
   const reported = withAbandonedFix(result, session !== '' ? marker : null, {
     headSha: pr.headRefOid,
     isDraft: pr.isDraft,
@@ -2463,11 +2819,16 @@ function runGate(args: SnapshotArgs): void {
   // A run that reports wakes a round: when it finished reading the PR says
   // whether a round's snapshot saw what it reported (`fix-start`). A quiet
   // run, which may still move the cursor, wakes none.
+  // 報告のあった実行はラウンドを起こす。
+  // PR を読み終えた時刻で、その報告内容をラウンドのスナップショットが確認済みか分かる（`fix-start`）。
+  // 出力のない実行はカーソルを動かす場合でもラウンドを起こさない。
   const next = snapshot
     ? { ...reported.cursor, reportedAt: new Date(readAt).toISOString() }
     : reported.cursor;
   // The cursor lands before the output: a probe that prints and then dies
   // would otherwise report the same transitions on the next fire.
+  // 出力する前にカーソルを保存する。
+  // 出力後にプローブが停止しても、次回に同じ状態変化を報告し直さないようにする。
   if (JSON.stringify(next) !== JSON.stringify(existing)) {
     mkdirSync(dirname(paths.gatePath), { recursive: true });
     writeGateCursor(paths.gatePath, next);
@@ -2475,6 +2836,9 @@ function runGate(args: SnapshotArgs): void {
   // `status` reads when the watch's own task last checked the PR from this
   // file, which `cleanup` removes with the watch; a gate with no session is
   // no watch's, and shares only the cursor.
+  // `status` は監視自身のタスクが最後に PR を確認した時刻をこのファイルから読む。
+  // `cleanup` は監視とともにファイルを削除する。
+  // セッション指定のないゲートはいずれの監視のものでもなく、カーソルだけを共有する。
   if (session !== '') markChecked(paths.checkedPath);
   if (snapshot) writeStdoutLine(JSON.stringify(snapshot));
 }
@@ -2485,6 +2849,9 @@ function runGate(args: SnapshotArgs): void {
  * and only a round that runs now handles them again. (A fresh marker never
  * gets here.)
  */
+// セッションがマーカーを残して終わった場合、それを一度だけゲート出力に含める。
+// 放棄された試行のラウンドを起こしたイベントは当時すでに報告済みであり、改めて対処するには今ラウンドを動かす必要がある。
+// 新しいマーカーはここには来ない。
 export function withAbandonedFix(
   result: { snapshot: Snapshot | null; cursor: AutofixPrGateCursor },
   marker: ReturnType<typeof readFixMarker>,
@@ -2531,15 +2898,20 @@ export function runSnapshot(args: SnapshotArgs): void {
   const state = requireState(paths.statePath, args.pr);
   assertWatching(state, args.task);
   // The snapshot file is the one the agent working now reads.
+  // このスナップショットファイルを、現在作業しているエージェントが読む。
   assertNoFixInFlight(paths, args.pr);
   setGhHost(state.host);
   ensureAuthenticated();
   // When this snapshot began to read the PR: the gate's runs that read it
   // later may have reported what it does not hold (`fix-start`).
+  // スナップショットが PR を読み始めた時刻。
+  // それ以降に読んだゲートが、このスナップショットにない項目を報告している場合がある（`fix-start`）。
   const readAt = new Date().toISOString();
   const { pr } = fetchPrData(state, roundReplyCheck(state));
   // Asked only when the API disagrees with the watch: whether the branch
   // moved, or the API has yet to see the head `sync` or `push` recorded.
+  // API と監視の示す先端が一致しない場合だけ問い合わせる。
+  // ブランチが動いたのか、`sync` または `push` が記録した先端がまだ API に反映されていないのかを区別する。
   let branchHead: string | null | undefined;
   if (pr.state === 'OPEN' && pr.headRefOid !== state.lastKnownHeadSha) {
     branchHead = remoteRef(state.pushTarget, `refs/heads/${state.headRefName}`);
@@ -2548,14 +2920,19 @@ export function runSnapshot(args: SnapshotArgs): void {
   // the round sees it — a read of the head the watch knows only: any other
   // is the API lagging behind the branch, or a push the round syncs to and
   // reads again.
+  // ラウンドに結果を渡す前に、今回確認した各チェックを修正プッシュの回数に反映する。
+  // 対象は監視が知っている先端を読んだ場合だけ。
+  // 他の先端なら API が遅れているか、ラウンドがこれから同期して再度読み取る外部のプッシュである。
   const known = (watch: AutofixPrState) =>
     pr.headRefOid === watch.lastKnownHeadSha;
   const unchanged = (watch: AutofixPrState, next: FailingCheck[]) =>
     JSON.stringify(next) === JSON.stringify(watch.failingChecks ?? []);
   // Asked only for a recorded check failing on a later push, at most
   // MAX_CHECK_LOOKUPS commits a read, each once.
+  // 記録済みのチェックが後続のプッシュで失敗したときだけ、一回の読み取りで最大 MAX_CHECK_LOOKUPS 件のコミットをそれぞれ一度ずつ調べる。
   const looked = new Map<string, CheckResults | null>();
   // The re-runs the watch started, as `trackFailingChecks` asks about.
+  // `trackFailingChecks` が問い合わせる、監視が開始した再実行。
   const reruns = rerunFrom(state.rerunChecks ?? []);
   const resultsOn = (sha: string) => {
     if (!looked.has(sha)) {
@@ -2575,6 +2952,8 @@ export function runSnapshot(args: SnapshotArgs): void {
   };
   // Most reads change no record (a merged PR, a head read before, a green
   // one): those leave the lock to the other helpers, as before.
+  // マージ済みの PR、すでに読んだ先端、すべて成功した先端など、大半の読み取りは記録を変えない。
+  // そうした場合は従来どおり他のヘルパーのためにロックを取得しない。
   const current =
     !known(state) || unchanged(state, trackFailingChecks(pr, state, resultsOn))
       ? state
@@ -2590,12 +2969,18 @@ export function runSnapshot(args: SnapshotArgs): void {
   // The comments' bodies run past what a line of tool output shows on a PR
   // with any history: the snapshot goes to a file the round reads, and the
   // line says what to do and where it is.
+  // 履歴のある PR では、コメント本文がツール出力の一行に収まらない。
+  // スナップショットはラウンドが読むファイルに保存し、出力行には次の操作と保存先を示す。
   const built = buildSnapshot(pr, current, branchHead);
   // A failed check on a branch behind its base may be the base's fault:
   // one lazy compare tells the brief to merge the base first. A workflow
   // that never started has no log to blame on the base, a check left for a
   // person is not fixed this round, and a lagging snapshot carries no
   // checks at all.
+  // ベースより遅れたブランチでのチェック失敗は、ベース側が原因の場合がある。
+  // このときだけ一度比較し、必要なら先にベースをマージするよう指示する。
+  // 開始できなかったワークフローにはベースに起因する失敗を示すログがなく、人に任せたチェックは今回の修正対象外。
+  // API の反映待ちのスナップショットにはチェック自体がない。
   const staleBase =
     built.action === 'fix' &&
     built.events.some(
@@ -2609,6 +2994,10 @@ export function runSnapshot(args: SnapshotArgs): void {
   // characters, and GitHub takes bodies of 65,536.
   // With the task whose round took it: only that round's fix may run in
   // the background (`fix-start`).
+  // 本文は行単位で保存し、長すぎる行を折り返す。
+  // `read_file` は行単位で読み、一回に返せるのは25,000文字までだが、GitHub の本文は65,536文字まで受け付ける。
+  // このスナップショットを取ったラウンドのタスクも保存する。
+  // バックグラウンドで実行できるのはそのラウンドの修正だけ（`fix-start`）。
   const roundId = randomUUID();
   atomicWriteFileSync(
     paths.snapshotPath,
@@ -2638,6 +3027,8 @@ export function runSnapshot(args: SnapshotArgs): void {
 }
 
 /** The longest line a body keeps in the snapshot file; longer ones fold. */
+// スナップショットファイルに一行として保持する本文の長さの上限。
+// これを超える行は折り返す。
 const BODY_LINE_MAX = 2_000;
 
 /**
@@ -2645,6 +3036,8 @@ const BODY_LINE_MAX = 2_000;
  * one entry as the array of its pieces — joined without a break, and never
  * cut inside a character.
  */
+// スナップショットファイルでは本文を行単位で保持し、一項目に収まらない行は断片の配列にする。
+// 改行を挟まずに結合すれば元の行に戻り、文字の途中では分けない。
 export function bodyLines(body: string): Array<string | string[]> {
   return body.split('\n').map((line) => {
     if (line.length <= BODY_LINE_MAX) return line;
@@ -2658,6 +3051,7 @@ export function bodyLines(body: string): Array<string | string[]> {
 }
 
 /** How a round has bot comments checked: strictly, past what it handled. */
+// ラウンドでは、対処済みのもの以外のボットコメントが返信かどうかを厳密に確かめる。
 export function roundReplyCheck(
   state: AutofixPrState,
   strict = true,

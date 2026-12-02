@@ -9,6 +9,17 @@
 //! `RawDriver` kills its child on drop and does not expose the handle, so the
 //! liveness check is replaced with an equivalent post-sleep request probe — a
 //! crashed process would EOF and panic inside `recv()`.
+//!
+//! 複数クライアント、複数カーソル、オーバーレイのセッションテスト。
+//!
+//! 複数のドライバープロセス、カーソルごとの状態、プロセス間の分離、実際の
+//! オーバーレイ描画ループ、`set_agent_cursor_motion` のベジェ曲線のパラメーターを
+//! 扱う。かつての一体化した `mcp_protocol_test.rs` から分離し、macOS と Windows の
+//! 対になっていたテストをまとめた。検証内容が異なる部分だけを分岐させる。
+//!
+//! 以前は `child.try_wait()` でプロセスの生存を確かめていた。`RawDriver` は破棄時に
+//! 子を終了させ、ハンドルを外部に提供しないため、待機後に要求を送って同じ確認を
+//! 行う。クラッシュしていれば EOF に達し、`recv()` の中でパニックになる。
 
 #![cfg(any(target_os = "macos", target_os = "windows"))]
 
@@ -27,6 +38,9 @@ fn concurrent_clients() {
     //! Verify two concurrent cua-driver-rs processes both respond correctly.
     //! This tests the "multiple cua-driver processes" scenario relevant to
     //! the multi-cursor use case.
+    //!
+    //! 並行して実行した二つの cua-driver-rs プロセスがともに正しく応答することを
+    //! 確かめる。複数カーソルの利用に関係する、複数プロセスのシナリオを検証する。
     let mut drivers: Vec<RawDriver> = Vec::new();
     for _ in 0..2 {
         let Some(d) = RawDriver::spawn() else {
@@ -57,6 +71,10 @@ fn concurrent_clients() {
 fn concurrent_clients_with_cursor_moves() {
     //! Two concurrent cua-driver processes, each driving their own cursor, should not crash.
     //! This covers the multi-cursor use case where two Codex agents run simultaneously.
+    //!
+    //! 並行して動く二つの cua-driver プロセスがそれぞれのカーソルを操作し
+    //! てもクラッシュしないことを確認する。二つの Codex エージェントが
+    //! 同時に動く複数カーソルの利用場面を想定している。
     let mut drivers: Vec<RawDriver> = Vec::new();
     for _ in 0..2 {
         let Some(d) = spawn_unrestricted_with_overlay() else {
@@ -66,6 +84,7 @@ fn concurrent_clients_with_cursor_moves() {
     }
 
     // Initialize all processes.
+    // すべてのプロセスを初期化する。
     for (i, d) in drivers.iter_mut().enumerate() {
         d.send(&serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}));
         let resp = d.recv();
@@ -73,6 +92,7 @@ fn concurrent_clients_with_cursor_moves() {
     }
 
     // Each process moves its cursor to different positions.
+    // 各プロセスが自分のカーソルを別々の位置へ動かす。
     let positions = [(100.0_f64, 200.0_f64), (500.0, 600.0)];
     for ((i, d), (px, py)) in drivers.iter_mut().enumerate().zip(positions.iter()) {
         d.send(&serde_json::json!({
@@ -90,6 +110,8 @@ fn concurrent_clients_with_cursor_moves() {
 
     // Each process must still be alive: probe with one more request (a crashed
     // process would EOF and panic in recv()).
+    // 両プロセスが生存していることを、もう1件要求を送って確認する。
+    // クラッシュしていれば EOF になり recv() でパニックが起きる。
     for (i, d) in drivers.iter_mut().enumerate() {
         d.send(&serde_json::json!({
             "jsonrpc":"2.0","id":99,"method":"tools/call",
@@ -108,6 +130,9 @@ fn concurrent_clients_with_cursor_moves() {
 fn concurrent_multi_driver_isolation() {
     //! Two cua-driver processes running simultaneously with different declared
     //! sessions. Each process must retain its own session-owned cursor state.
+    //!
+    //! 異なるセッションを宣言した二つの cua-driver プロセスを並行実行する。
+    //! 各プロセスは、自分のセッションが所有するカーソルの状態を保持しなければならない。
     let Some(mut child_a) = spawn_unrestricted_with_overlay() else {
         return;
     };
@@ -116,6 +141,7 @@ fn concurrent_multi_driver_isolation() {
     };
 
     // Initialize both.
+    // 両方を初期化する。
     child_a.send(&serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}));
     child_b.send(&serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}));
     child_a.recv();
@@ -156,6 +182,7 @@ fn concurrent_multi_driver_isolation() {
     );
 
     // Each driver queries its own session-owned cursor state.
+    // 各ドライバーが自分のセッションのカーソル状態を取得する。
     child_a.send(&serde_json::json!({
         "jsonrpc":"2.0","id":4,"method":"tools/call",
         "params":{"name":"get_agent_cursor_state","arguments":{"session":"alpha"}}
@@ -188,6 +215,8 @@ fn concurrent_multi_driver_isolation() {
 
     // macOS additionally exercises move_cursor on both drivers to confirm
     // neither crashes the other (the Windows variant stops after the state check).
+    // macOS では両ドライバーで move_cursor も呼び、一方が他方を
+    // クラッシュさせないことを確認する。Windows 版は状態の確認で終了する。
     if !cfg!(target_os = "windows") {
         child_a.send(&serde_json::json!({
             "jsonrpc":"2.0","id":5,"method":"tools/call",
@@ -277,6 +306,11 @@ fn overlay_move_cursor_stays_alive() {
     //! sends commands via the global channel.  Any crash in the render thread (e.g. wrong
     //! GCD queue pointer, bad CGImage argument types) would cause this test to fail with
     //! an early EOF or a non-zero exit code.
+    //!
+    //! オーバーレイを有効にして move_cursor を呼んでも、プロセスがクラッシュしないことを
+    //! 確認する。オーバーレイはメインスレッド上の透明な NSWindow に描画し、MCP サーバーは共通の
+    //! チャネル経由でコマンドを送る。誤った GCD キューのポインターや CGImage の引数型などで
+    //! 描画スレッドがクラッシュすれば、早すぎる EOF またはゼロ以外の終了コードでテストが失敗する。
     let Some(mut d) = spawn_unrestricted_with_overlay() else {
         return;
     };
@@ -285,6 +319,7 @@ fn overlay_move_cursor_stays_alive() {
     d.recv();
 
     // Call move_cursor several times to drive the overlay render loop.
+    // move_cursor を数回呼び、オーバーレイの描画ループを動かす。
     for (id, (x, y)) in [
         (2u64, (100.0_f64, 200.0_f64)),
         (3, (400.0, 300.0)),
@@ -299,11 +334,13 @@ fn overlay_move_cursor_stays_alive() {
         let resp = d.recv();
         assert_eq!(resp["id"], id);
         // Should succeed (isError absent or false).
+        // 成功時、isError は存在しないか false。
         let is_error = resp["result"]["isError"].as_bool().unwrap_or(false);
         assert!(!is_error, "move_cursor failed: {:?}", resp);
     }
 
     // Also call get_agent_cursor_state — should report the last position.
+    // get_agent_cursor_state も呼び、最後の位置が報告されることを確かめる。
     d.send(&serde_json::json!({
         "jsonrpc": "2.0",
         "id": 5,
@@ -315,10 +352,13 @@ fn overlay_move_cursor_stays_alive() {
     assert!(!resp["result"]["isError"].as_bool().unwrap_or(false));
 
     // Give the render loop a chance to tick (two frames ≈ 33 ms).
+    // 約2フレーム（約 33 ms）待ち、描画ループが動く時間を取る。
     std::thread::sleep(std::time::Duration::from_millis(100));
 
     // Process must still be alive: probe with one more request (a crashed
     // process would EOF and panic in recv()).
+    // プロセスの生存を確認するため、もう1件要求を送る。
+    // クラッシュしていれば EOF になり recv() でパニックが起きる。
     d.send(&serde_json::json!({
         "jsonrpc": "2.0",
         "id": 99,
@@ -337,6 +377,10 @@ fn overlay_move_cursor_stays_alive() {
 fn set_agent_cursor_motion_bezier_knobs() {
     //! set_agent_cursor_motion with Bezier/timing knobs — verifies schema accepts them
     //! and returns a non-error response with the updated values in the response text.
+    //!
+    //! ベジェ曲線とタイミングのパラメーターを使って set_agent_cursor_motion を
+    //! 呼ぶ。スキーマがパラメーターを受け付け、応答がエラーで
+    //! なく、更新した値が応答テキストに含まれることを確かめる。
     let Some(mut d) = spawn_unrestricted_with_overlay() else {
         return;
     };
@@ -345,6 +389,8 @@ fn set_agent_cursor_motion_bezier_knobs() {
     d.recv();
 
     // Set Bezier motion knobs including integer-encoded numbers (common from MCP clients).
+    // ベジェ曲線のパラメーターを設定する。
+    // MCP クライアントでよく使われる整数表現の数値も含める。
     d.send(&serde_json::json!({
         "jsonrpc":"2.0","id":2,"method":"tools/call",
         "params":{"name":"set_agent_cursor_motion","arguments":{
@@ -366,6 +412,7 @@ fn set_agent_cursor_motion_bezier_knobs() {
         "set_agent_cursor_motion returned isError: {resp:?}"
     );
     // Response text should mention the new glide duration.
+    // 応答テキストに、新しく設定した移動時間が含まれることを確かめる。
     let text = resp["result"]["content"][0]["text"].as_str().unwrap_or("");
     assert!(
         text.contains("500") || text.contains("motion"),

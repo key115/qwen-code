@@ -16,6 +16,7 @@ class RuntimeProvisionSeedTest {
                     epoch);
         }
         // Each literal would read as epoch 4.
+        // どのリテラルも epoch 4 として読まれる。
         for (String epoch : List.of("4.0000000000000001",
                 "40000000000000001E-16", "4.0000000000000001D", "65540S")) {
             IllegalStateException failure = assertThrows(

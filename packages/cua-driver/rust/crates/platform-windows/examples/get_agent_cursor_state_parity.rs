@@ -1,4 +1,6 @@
 //! Parity check for `get_agent_cursor_state`.
+//!
+//! `get_agent_cursor_state` の動作を参照実装と照合する。
 
 use std::io::{Read, Write};
 use std::time::{Duration, Instant};
@@ -45,6 +47,7 @@ fn main() {
     println!("State text: {text:?}");
 
     // Verify Swift's exact key=value vocabulary.
+    // key=value 形式に使われる語が Swift 版と正確に一致することを確かめる。
     let needed = [
         "✅ cursor: enabled=",
         "startHandle=",
@@ -61,6 +64,7 @@ fn main() {
     }
 
     // Verify structuredContent.
+    // structuredContent を確認する。
     let sc = v.pointer("/result/structuredContent").unwrap();
     for k in &[
         "enabled",

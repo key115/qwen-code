@@ -54,7 +54,7 @@ describe('ActionHandlerRegistryImpl', () => {
   });
 
   it('returns false when handler returns void', () => {
-    const handler = vi.fn(); // returns undefined
+    const handler = vi.fn(); // returns undefined（undefined を返す。）
     registry.registerHandler('Chat', 'input:submit', handler);
 
     const key = makeKey({ name: 'enter' });
@@ -70,6 +70,7 @@ describe('ActionHandlerRegistryImpl', () => {
     expect(registry.hasHandler('Global', 'app:exit')).toBe(false);
 
     // Invoking after unregister should return false
+    // 登録解除後の呼び出しは false を返すこと。
     expect(registry.invokeAction('Global', 'app:exit', makeKey())).toBe(false);
   });
 
@@ -156,6 +157,7 @@ describe('ActionHandlerRegistryImpl', () => {
 
   it('unregister of non-existent handler is safe', () => {
     // Should not throw
+    // 例外を投げないこと。
     registry.unregisterHandler('Global', 'nonexistent');
     registry.unregisterFallback('Global');
   });

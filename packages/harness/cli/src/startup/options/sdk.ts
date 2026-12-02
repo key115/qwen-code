@@ -46,10 +46,12 @@ export async function runSdkOption(
     await server.run();
   } finally {
     // Common cleanup owns the root Config; the product server disposes its workers/auth.
+    // ルート Config は共通の後片付けで破棄し、ワーカーと認証は製品側サーバーが破棄する。
     await diagnostics.phase('daemon.cleanup', () =>
       runExitCleanupWithTimeout(),
     );
   }
   // A completed protocol shutdown owns process termination, just like headless.
+  // プロトコルの終了処理が完了したら、ヘッドレスと同様にそこでプロセスを終了する。
   await gracefulExit(0, { exitReason: 'natural_end' });
 }

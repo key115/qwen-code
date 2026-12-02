@@ -41,7 +41,7 @@ function keywordText(keyword: WorkflowIntent): string {
     .replace(/\n<\/system-reminder>$/, '');
 }
 
-/** Volatile state belongs to one canonical Config, never a derived agent. */
+/** Volatile state belongs to one canonical Config, never a derived agent. （一時的な状態は正本となる一つの Config が持ち、派生エージェントには持たせません。） */
 export class WorkflowModeContext {
   private requested = false;
   private recorded = false;

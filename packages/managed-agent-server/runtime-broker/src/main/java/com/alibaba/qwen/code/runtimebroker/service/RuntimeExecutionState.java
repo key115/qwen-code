@@ -103,6 +103,11 @@ final class RuntimeExecutionState {
      * repository's clock and never writes over a live claim, whoever holds
      * it. A DISPATCHING record is left alone, since claiming it would hold a
      * dispatch nothing here is running.
+     *
+     * 操作権が失効すると、CAS で記録を確定することも UNKNOWN にすることもできない。
+     * ただし claimDispatch の引き継ぎ用フェンスなら UNKNOWN にできる。claimDispatch はリポジトリの
+     * 時計でリースを判定し、保持者が誰でも有効な操作権を上書きしない。DISPATCHING の記録には手を付け
+     * ない。取得すると、ここで何も実行していないディスパッチの操作権を保持してしまうためである。
      */
     ToolExecutionRecord fenceLapsedClaim(ToolExecutionRecord current) {
         if (current == null
@@ -115,6 +120,8 @@ final class RuntimeExecutionState {
         // Only this broker's own live claim comes back; a settled or fenced
         // record, or another broker's live claim, yields null and is read
         // again.
+        // 返るのはこの Broker 自身の有効な操作権だけである。確定済み、フェンス済み、または他の Broker
+        // の有効な操作権なら null を返し、改めて読み取る。
         ToolExecutionRecord claimed = executionRepository.claimDispatch(
                 current.getExecutionCallId(), brokerOwnerId,
                 dispatchLeaseDuration);
@@ -132,6 +139,9 @@ final class RuntimeExecutionState {
     /**
      * A terminal record comes back with the saved binding and Session rows
      * that prove its ownership; any other record comes back without them.
+     *
+     * 終端記録には、所有関係を証明する保存済みのバインディング行とセッション行を添えて返す。
+     * それ以外の記録には両行を添えない。
      */
     OwnedExecution requireOwnership(
             String harnessSessionId, String runtimeSessionId,
@@ -169,6 +179,10 @@ final class RuntimeExecutionState {
      * can change the record anymore, so a closed admission reads as the
      * record's UNKNOWN instead of replacing it. Any other failure, and any
      * record the caller does not own, keeps the original error.
+     *
+     * 結果がすでに UNKNOWN で、より詳しく答えられる世代も稼働していない場合、実行は元の答えを保持
+     * する。もう記録が変わる可能性はないので、受付が閉じていてもそのエラーで置き換えず、記録の
+     * UNKNOWN を返す。他の失敗や、呼び出し側が所有しない記録の場合は、元のエラーを維持する。
      */
     CompletionStage<ToolExecutionRecord> unknownWhenAdmissionClosed(
             CompletionStage<ToolExecutionRecord> stage,
@@ -224,6 +238,11 @@ final class RuntimeExecutionState {
      * settles the invocation with that proof — the dispatch poll, and the
      * reconcile resume — calls it, so no path back to SETTLED keeps the
      * sibling PREPARED.
+     *
+     * プロセスが一度も起動しなかったことを Runtime が証明した。対応する :process 行を同時に確定
+     * しないと、永遠に稼働中と数えられ、その後どの Shell の解放も使用中の判定を通らない（第 6 回）。
+     * この証拠で呼び出しを確定するすべての経路（ディスパッチのポーリングと照合による再開）がこれを
+     * 呼ぶので、SETTLED に戻ったときに対応する行だけが PREPARED のまま残ることはない。
      */
     void settleUnstartedBackgroundSiblings(String executionCallId,
             Map<String, Object> result) {

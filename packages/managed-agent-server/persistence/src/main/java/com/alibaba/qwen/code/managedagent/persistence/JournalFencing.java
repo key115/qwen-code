@@ -39,6 +39,9 @@ final class JournalFencing {
     // never wait on them past this per-statement bound: a held row degrades
     // to a named, retryable failure instead of out-waiting the caller's own
     // request budget (#13800).
+    // 頻繁に通る経路がテナント全体のガード行に触れるのは受け入れ時だけで、待機はこの SQL 文ごとの上限
+    // までとする。行が保持中なら呼び出し元の要求予算を越えて待たず、名前付きで再試行可能な失敗とする
+    // （#13800）。
     static final int GUARD_ACQUIRE_TIMEOUT_SECONDS = 5;
 
     static final Pattern WRITER_TOKEN = Pattern.compile(
@@ -59,6 +62,14 @@ final class JournalFencing {
         // that rejects ordinary writes against a v2 Session lives in
         // requireOrdinaryAdmission, where the caller's own guards are already
         // held and the same consistent read layer is established.
+        // 通常の処理では Session ごとにヘッド行とドレイン時の受け入れ判定で書き込みを制御する。
+        // ここでテナント全体の 2 行を取得すると、その行を長時間保持するだけでテナント内の全 Session
+        // が待たされる（#13800）。ここで v2 の取得状態を調べてはいけない。通常の一貫性読み取りでは後段の
+        // ガード待ちに入る前に REPEATABLE READ のスナップショットが固定される。ロック読み取りでは並行
+        // するライフサイクルの取得順（ガード → 操作）が逆転する。同じプールから別の接続を借りると、
+        // プールが飽和したときにデッドロックする。v2 が取得した Session への通常書き込みは
+        // requireOrdinaryAdmission で拒否する。この時点では呼び出し元が自身のガードを保持し、同じ一貫性
+        // 読み取りの条件もすでに整っている。
         if (authority == null) {
             return;
         }
@@ -80,6 +91,9 @@ final class JournalFencing {
     /**
      * Runs one sweep candidate in its own transaction. A guard refusal skips that candidate
      * instead of aborting the sweep; any other failure propagates unchanged.
+     *
+     * スイープの候補を 1 件ずつ独立したトランザクションで処理する。ガードが拒否した場合はその候補を
+     * 飛ばしてスイープを続け、それ以外の失敗はそのまま伝播させる。
      */
     static <T> T skipContended(
             TransactionTemplate transactions,
@@ -119,6 +133,14 @@ final class JournalFencing {
      * CannotAcquireLockException, the error-code translator as
      * DeadlockLoserDataAccessException, so the victim is recognized by its
      * vendor code.
+     *
+     * lockBounded のエラー変換のうち、ルート側を扱う。ガードを先に取得する処理とルートの待機が
+     * InnoDB の循環待ちを作ると、どちら側がロールバックされることもある（#13800 R1-1）。
+     * ルート取得時もガード側と同じ名前でそのロールバックを報告する。通常のルート待機には独自の時間
+     * 制限を設けず、失敗はそのまま伝える。デッドロック（MySQL/MariaDB 1213、SQLState 40001）を、
+     * 標準の変換器は CannotAcquireLockException、エラーコードによる変換器は
+     * DeadlockLoserDataAccessException として報告する。このため、ロールバックされた側はベンダーの
+     * エラーコードで識別する。
      */
     static <T> T namedRootDeadlock(Supplier<T> lock) {
         try {
@@ -145,6 +167,9 @@ final class JournalFencing {
         // these per-turn paths it stays bounded with the shared named-failure
         // mapping, so a held row answers tenant_guard_contended instead of
         // out-waiting the caller (#13800).
+        // 配置行は移行の受け入れ判定と共有するテナント全体の行である。ターンごとに実行するこれらの経路
+        // でも待ち時間を制限し、共通のエラー変換を使う。行が保持されていれば、呼び出し元の期限を越えて
+        // 待つことなく tenant_guard_contended を返す（#13800）。
         lockBounded(() -> JdbcWorkspaceLifecycleStore.lockPlacement(jdbc, tenantId,
                 GUARD_ACQUIRE_TIMEOUT_SECONDS));
     }
@@ -154,6 +179,10 @@ final class JournalFencing {
     // head row, the order Turn admission, Session commands and journal
     // commits use without the tenant guard; taking them before the Session
     // row would close a cycle with those lanes on the same Session.
+    // ストレージのエイリアス行とディレクトリ行をロック読み取りして書き込み可否を確認する。
+    // どの呼び出し元も自身の Session 行の後、ヘッド行の前に取得する。これはテナントガードを取らない
+    // Turn の受け入れ、Session コマンド、ジャーナルのコミットと同じ順序である。Session 行より先に取得
+    // すると、同じ Session を扱うこれらの処理と循環待ちになる。
     void requireSessionStorageOpen(String tenantId, String workspaceId, String sessionId) {
         WorkspaceMigrationAdmission.requirePhysicalOpen(jdbc, tenantId,
                 WorkspaceMigrationAdmission.sessionStorage(jdbc, tenantId, sessionId, workspaceId));
@@ -169,6 +198,11 @@ final class JournalFencing {
     // Turn admission, Session commands and journal commits share. Outside a
     // transaction the lock would be released at once, so nothing is taken
     // and requireHeadAfterRootLock keeps its standalone root-then-head read.
+    // トランザクションの最初の文で主キーを使って Session のルートをロックする。
+    // 取得するのはレコードロックで、ギャップロックではない。ヘッド行より先にルートを取る順序は Turn
+    // の受け入れ、Session コマンド、ジャーナルのコミットと共通である。トランザクション外では直ちに
+    // ロックが解放されるため、ここでは取らず、requireHeadAfterRootLock が単独呼び出し用のルート →
+    // ヘッドの順で読み取る。
     void lockSessionFirst(String tenantId, String sessionId) {
         if (transactional()) {
             ToolPublicationRetentionStore.lockSessionRoot(jdbc, tenantId, sessionId);
@@ -195,6 +229,14 @@ final class JournalFencing {
     // been taken, so the consistent read layer the flow required is already
     // established and the classification costs one lock-free session-scoped
     // range scan on the caller's own connection.
+    // v2 が取得した Session への通常書き込みは、その取得状態に固有の名前で失敗を返す。
+    // 状態を判定する読み取りでは、従来の事前確認にあった三つの問題を避ける。ガード待ちより先に通常の
+    // 一貫性読み取りを行うと、再試行が競合の勝者を特定する前にスナップショットが固定される。
+    // 取得順（ガード → 操作）に先行する行ロックも取らない。トランザクションが接続を保持したまま同じ
+    // プールからもう一つ借りると、飽和時にデッドロックする。すべての呼び出し元は自身のガードまたは
+    // ヘッド行を取得した後にここへ来るため、処理に必要な一貫性読み取りの条件は整っている。
+    // 分類に必要なのは、呼び出し元の接続でこの Session の範囲をロックせずに一度走査することだけで
+    // ある。
     void requireNoLifecycleClaim(String tenantId, String sessionId) {
         if (!jdbc.queryForList("SELECT operation_id FROM ma_operation WHERE scope_kind = 'SESSION' AND scope_id = ?"
                 + " AND operation_kind IN ('CLOSE', 'ARCHIVE', 'DELETE') AND tenant_id = ? AND session_id = ?"
@@ -233,6 +275,8 @@ final class JournalFencing {
 
     // A bound credential is checked before any state lookup so a foreign
     // token never learns whether a Session exists.
+    // あらゆる状態照会に先立って紐付け済みの認証情報を確認し、別のスコープのトークンには Session
+    // の存在の有無も知らせない。
     void requireCredential(String tenantId, String workspaceId,
             String sessionId, String writerToken) {
         credentials.require(tenantId, workspaceId, sessionId, writerToken);
@@ -273,6 +317,8 @@ final class JournalFencing {
         // lockSessionFirst retains the root lock only on this DataSource's
         // transaction connection; a standalone caller takes the root here,
         // ahead of the head row.
+        // lockSessionFirst がルートロックを保持できるのは、この DataSource のトランザクション接続上だけ
+        // である。単独の呼び出しでは、ヘッド行を取る前にここでルートを取得する。
         return transactional()
                 ? storeRows.requireHeadWithRootLocked(tenantId, sessionId)
                 : storeRows.requireHeadForUpdate(tenantId, sessionId);

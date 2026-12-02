@@ -35,6 +35,9 @@ vi.mock('node:child_process', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:child_process')>();
   const mockSpawn = vi.fn();
   // Named re-exports must be spelled out for vitest ESM mocking to rebind them.
+  //
+  // 日本語
+  // Vitest の ESM モックでバインドし直せるよう、名前付きの再エクスポートは名前を明示する。
   return {
     ...actual,
     default: { ...actual, spawn: mockSpawn },
@@ -55,6 +58,9 @@ vi.mock('node:tty', async (importOriginal) => {
 const mockedSpawn = vi.mocked(spawn);
 
 // Import the functions initially
+//
+// 日本語
+// 最初に関数をインポートする。
 import {
   exitWhenSupervisorExits,
   relaunchAppInChildProcess,
@@ -99,7 +105,7 @@ describe('relaunchOnExitCode', () => {
       callCount++;
       if (callCount === 1) return RELAUNCH_EXIT_CODE;
       if (callCount === 2) return RELAUNCH_EXIT_CODE;
-      return 0; // Exit on third call
+      return 0; // Exit on third call（3 回目の呼び出しで終了する。）
     });
 
     await expect(relaunchOnExitCode(runner)).rejects.toThrow(
@@ -155,6 +161,9 @@ describe('relaunchAppInChildProcess', () => {
   let stdinResumeSpy: MockInstance;
 
   // Store original values to restore later
+  //
+  // 日本語
+  // 後で復元できるよう、元の値を保存する。
   const originalEnv = { ...process.env };
   const originalExecArgv = [...process.execArgv];
   const originalArgv = [...process.argv];
@@ -318,6 +327,9 @@ describe('relaunchAppInChildProcess', () => {
 
   it('replaces the current process when requested and supported', async () => {
     // Leaked into this process; a replaced image must not be marked.
+    //
+    // 日本語
+    // 値がこのプロセスに漏れたケース。置き換え後のプロセスイメージには印が付いてはいけない。
     process.env['QWEN_CODE_RELAUNCH_SUPERVISED'] = '1';
     process.execArgv = ['--trace-warnings'];
     process.argv = ['/usr/bin/node', '/app/cli.js', '--model', 'test'];
@@ -354,6 +366,9 @@ describe('relaunchAppInChildProcess', () => {
       }),
     );
     // A replaced process has no supervisor to follow.
+    //
+    // 日本語
+    // 置き換え後のプロセスには、状態を追うべき監視プロセスがない。
     expect(execveSpy.mock.calls[0]).not.toHaveProperty([
       2,
       'QWEN_CODE_RELAUNCH_SUPERVISED',
@@ -378,9 +393,17 @@ describe('relaunchAppInChildProcess', () => {
     expect(processExitSpy).not.toHaveBeenCalled();
     // Matches what the replaced image would see, so nested launches and later
     // relaunch calls in this process stay no-ops.
+    //
+    // 日本語
+    // 置き換え後のプロセスイメージが見る値と同じにすることで、入れ子の起動や
+    // このプロセスでの後続の再起動呼び出しが何もしないままになる。
     expect(process.env['QWEN_CODE_NO_RELAUNCH']).toBe('true');
     // Child-only state stays out of the continuing process's environment,
     // which every tool subprocess inherits.
+    //
+    // 日本語
+    // 子プロセス専用の状態を、動き続けるプロセスの環境に入れない。
+    // その環境はツールの各子プロセスが継承するため。
     expect(process.env['QWEN_TEST_CHILD']).toBeUndefined();
     expect(process.env[CHECKED_NODE_VERSION_ENV]).toBeUndefined();
   });
@@ -388,6 +411,10 @@ describe('relaunchAppInChildProcess', () => {
   it('still replaces the process when the environment changed since boot', async () => {
     // e.g. `.env` supplied NODE_EXTRA_CA_CERTS, which only Node's boot reads,
     // or a value that some module captured when it was imported.
+    //
+    // 日本語
+    // たとえば Node.js の起動時にしか読み取られない NODE_EXTRA_CA_CERTS を `.env` が設定した場合や、
+    // インポート時にモジュールが値を取得した場合がある。
     process.argv = ['/usr/bin/node', '/app/cli.js', '-p', 'hi'];
     const execveSpy = vi.fn(() => undefined as never);
     process.execve = execveSpy;
@@ -454,6 +481,9 @@ describe('relaunchAppInChildProcess', () => {
 
     beforeEach(() => {
       // cli-entry.js on POSIX: gc comes from v8.setFlagsFromString, not argv.
+      //
+      // 日本語
+      // POSIX の cli-entry.js では、gc は argv ではなく v8.setFlagsFromString で有効になる。
       globalThis.gc = vi.fn() as unknown as typeof globalThis.gc;
       process.execArgv = [];
       process.argv = ['/usr/bin/node', '/app/cli.js', '--acp'];
@@ -555,8 +585,15 @@ describe('relaunchAppInChildProcess', () => {
     it('should construct correct node arguments from execArgv, additionalNodeArgs, script, additionalScriptArgs, and argv', () => {
       // Test the argument construction logic directly by extracting it into a testable function
       // This tests the same logic that's used in relaunchAppInChildProcess
+      //
+      // 日本語
+      // 引数の組み立て処理をテスト可能な関数に取り出し、直接検証する。
+      // relaunchAppInChildProcess と同じ処理を検証する。
 
       // Setup test data to verify argument ordering
+      //
+      // 日本語
+      // 引数の順序を確かめるためのテストデータを用意する。
       const mockExecArgv = ['--inspect=9229', '--trace-warnings'];
       const mockArgv = [
         '/usr/bin/node',
@@ -572,6 +609,9 @@ describe('relaunchAppInChildProcess', () => {
       const additionalScriptArgs = ['--model', 'gemini-1.5-pro', '--debug'];
 
       // Extract the argument construction logic from relaunchAppInChildProcess
+      //
+      // 日本語
+      // relaunchAppInChildProcess の引数組み立て処理を抽出する。
       const script = mockArgv[1];
       const scriptArgs = mockArgv.slice(2);
 
@@ -585,20 +625,38 @@ describe('relaunchAppInChildProcess', () => {
 
       // Verify the argument construction follows the expected pattern:
       // [...process.execArgv, ...additionalNodeArgs, script, ...additionalScriptArgs, ...scriptArgs]
+      //
+      // 日本語
+      // 引数が次の順序で組み立てられることを確認する。
       const expectedArgs = [
         // Original node execution arguments
+        //
+        // 日本語
+        // 元の Node.js 実行引数
         '--inspect=9229',
         '--trace-warnings',
         // Additional node arguments passed to function
+        //
+        // 日本語
+        // 関数に渡した追加の Node.js 引数
         '--max-old-space-size=4096',
         '--experimental-modules',
         // The script path
+        //
+        // 日本語
+        // スクリプトのパス
         '/path/to/cli.js',
         // Additional script arguments passed to function
+        //
+        // 日本語
+        // 関数に渡した追加のスクリプト引数
         '--model',
         'gemini-1.5-pro',
         '--debug',
         // Original script arguments (everything after the script in process.argv)
+        //
+        // 日本語
+        // 元のスクリプト引数。process.argv 上のスクリプトより後ろにあるもの。
         'command',
         '--flag=value',
         '--verbose',
@@ -609,12 +667,18 @@ describe('relaunchAppInChildProcess', () => {
 
     it('should handle empty additional arguments correctly', () => {
       // Test edge cases with empty arrays
+      //
+      // 日本語
+      // 空配列を使う境界例を検証する。
       const mockExecArgv = ['--trace-warnings'];
       const mockArgv = ['/usr/bin/node', '/app/cli.js', 'start'];
       const additionalNodeArgs: string[] = [];
       const additionalScriptArgs: string[] = [];
 
       // Extract the argument construction logic
+      //
+      // 日本語
+      // 引数の組み立て処理を抽出する。
       const script = mockArgv[1];
       const scriptArgs = mockArgv.slice(2);
 
@@ -633,6 +697,9 @@ describe('relaunchAppInChildProcess', () => {
 
     it('should handle complex argument patterns', () => {
       // Test with various argument types including flags with values, boolean flags, etc.
+      //
+      // 日本語
+      // 値付きのフラグや真偽値のフラグなど、各種の引数を検証する。
       const mockExecArgv = ['--max-old-space-size=8192'];
       const mockArgv = [
         '/usr/bin/node',
@@ -675,6 +742,10 @@ describe('relaunchAppInChildProcess', () => {
 
     // Note: Additional integration tests for spawn behavior are complex due to module mocking
     // limitations with ES modules. The core logic is tested in relaunchOnExitCode tests.
+    //
+    // 日本語
+    // ES モジュールのモックには制約があり、spawn の動作を追加で結合テストするのは難しい。
+    // 中心部分は relaunchOnExitCode のテストで検証する。
 
     it('should invoke afterSpawn immediately after spawn, before waiting for child exit', async () => {
       process.argv = ['/usr/bin/node', '/app/cli.js'];
@@ -691,18 +762,30 @@ describe('relaunchAppInChildProcess', () => {
       const promise = relaunchAppInChildProcess([], [], { afterSpawn });
 
       // Wait until spawn has been called
+      //
+      // 日本語
+      // spawn が呼び出されるまで待つ。
       await vi.waitFor(() => {
         expect(spawned).toBe(true);
       });
 
       // afterSpawn must have been called before child exits
+      //
+      // 日本語
+      // 子プロセスの終了前に afterSpawn が呼び出されている必要がある。
       expect(afterSpawn).toHaveBeenCalledTimes(1);
 
       // Close the child so the promise resolves
+      //
+      // 日本語
+      // 子プロセスを閉じ、Promise を解決する。
       mockChild.emit('close', 0);
       await expect(promise).rejects.toThrow('PROCESS_EXIT_CALLED');
 
       // afterSpawn should still be called only once (first spawn)
+      //
+      // 日本語
+      // afterSpawn は引き続き最初の spawn で 1 回だけ呼ばれるはず。
       expect(afterSpawn).toHaveBeenCalledTimes(1);
     });
 
@@ -845,9 +928,12 @@ describe('relaunchAppInChildProcess', () => {
     it('should handle null exit code from child process', async () => {
       process.argv = ['/usr/bin/node', '/app/cli.js'];
 
-      const mockChild = createMockChildProcess(0, false); // Don't auto-close
+      const mockChild = createMockChildProcess(0, false); // Don't auto-close（自動では閉じない。）
       mockedSpawn.mockImplementation(() => {
         // Emit close with null code immediately
+        //
+        // 日本語
+        // コードを null にして、すぐに close イベントを発行する。
         setImmediate(() => {
           mockChild.emit('close', null);
         });
@@ -855,11 +941,17 @@ describe('relaunchAppInChildProcess', () => {
       });
 
       // Start the relaunch process
+      //
+      // 日本語
+      // 再起動を始める。
       const promise = relaunchAppInChildProcess([], []);
 
       await expect(promise).rejects.toThrow('PROCESS_EXIT_CALLED');
 
       // Should default to exit code 1
+      //
+      // 日本語
+      // 既定の終了コードは 1 になるはず。
       expect(processExitSpy).toHaveBeenCalledWith(1);
     });
   });
@@ -867,6 +959,10 @@ describe('relaunchAppInChildProcess', () => {
 
 // Needs the IPC channel of a forked test worker, which its own RPC also uses:
 // only `unref` and `disconnect` are intercepted, never the channel itself.
+//
+// 日本語
+// フォークで起動したテストワーカーの IPC チャンネルが必要。そのチャンネルはワーカー自身の RPC にも使う。
+// 差し替えるのは `unref` と `disconnect` だけで、チャンネル自体には触れない。
 describe.skipIf(!process.channel)('exitWhenSupervisorExits', () => {
   const originalEnv = { ...process.env };
   let unrefSpy: MockInstance;
@@ -916,6 +1012,10 @@ describe.skipIf(!process.channel)('exitWhenSupervisorExits', () => {
     process.env['QWEN_CODE_RELAUNCH_SUPERVISED'] = '1';
     // Swallows a stop signal, which would otherwise reach this worker's own
     // handlers.
+    //
+    // 日本語
+    // 停止シグナルがワーカー自身のハンドラーに届かないよう、
+    // ここで受け止める。
     const emit = process.emit.bind(process);
     const emitSpy = vi
       .spyOn(process, 'emit')
@@ -931,6 +1031,9 @@ describe.skipIf(!process.channel)('exitWhenSupervisorExits', () => {
       exitWhenSupervisorExits();
 
       // Not handed on to anything this process spawns.
+      //
+      // 日本語
+      // このプロセスが起動するほかのプロセスには引き継がない。
       expect(process.env['QWEN_CODE_RELAUNCH_SUPERVISED']).toBeUndefined();
       expect(unrefSpy).toHaveBeenCalledOnce();
       expect(listeners).toHaveLength(1);
@@ -939,6 +1042,10 @@ describe.skipIf(!process.channel)('exitWhenSupervisorExits', () => {
 
       // The host's own signal or closed input starts the mode's shutdown;
       // this only bounds how long the process may run on.
+      //
+      // 日本語
+      // ホストからシグナルが届くか標準入力が閉じられると、動作モード自身の終了処理が始まる。
+      // ここでは、その後にプロセスが動き続ける時間だけを制限する。
       expect(emitSpy.mock.calls.map(([event]) => event)).not.toContain(
         'SIGTERM',
       );
@@ -1022,6 +1129,9 @@ describe('a supervised child', () => {
   }
 
   // Starts the helper as a supervisor, which relaunches it as its child.
+  //
+  // 日本語
+  // ヘルパーを監視プロセスとして起動すると、監視プロセスは同じヘルパーを子として起動し直す。
   async function start(args: string[]) {
     const env = { ...process.env };
     delete env['QWEN_CODE_NO_RELAUNCH'];
@@ -1036,12 +1146,20 @@ describe('a supervised child', () => {
     );
     // The child holds the supervisor's stdout too, so its end means both
     // have exited (a zombie would still answer a signal probe).
+    //
+    // 日本語
+    // 子も監視プロセスの標準出力を保持するため、ストリームが終了すれば両方が終了したと分かる。
+    // ゾンビプロセスの場合は、シグナルでの存在確認にまだ応答する。
     let ended = false;
     supervisor.stdout!.once('end', () => {
       ended = true;
     });
     // These run even when the test times out, so a failure leaves no
     // process, and they signal only processes still running.
+    //
+    // 日本語
+    // テストがタイムアウトしてもこれらの後片付けは実行されるので、失敗しても
+    // プロセスは残らない。稼働中のプロセスにだけシグナルを送る。
     onTestFinished(() => {
       if (supervisor.exitCode === null && supervisor.signalCode === null) {
         supervisor.kill('SIGKILL');
@@ -1064,6 +1182,9 @@ describe('a supervised child', () => {
         process.kill(childPid, 'SIGKILL');
       } catch {
         // Already gone.
+        //
+        // 日本語
+        // すでに終了済み。
       }
     });
     return {
@@ -1080,6 +1201,9 @@ describe('a supervised child', () => {
     expect(() => process.kill(childPid, 0)).not.toThrow();
 
     // A host stops the process it started; the child gets no signal.
+    //
+    // 日本語
+    // ホストは自分が起動したプロセスを止める。子プロセスにはシグナルが届かない。
     supervisor.kill('SIGKILL');
 
     await vi.waitFor(() => expect(ended()).toBe(true), {
@@ -1110,6 +1234,10 @@ describe('a supervised child', () => {
       env['QWEN_CODE_RELAUNCH_SUPERVISED'] = marker;
       // Started directly, without an IPC channel, as a forged or leaked marker
       // would be: it must run to its end instead of exiting as orphaned.
+      //
+      // 日本語
+      // 偽造または漏れたマーカーを持つ場合と同様、IPC チャンネルなしで直接起動する。
+      // 親とはぐれたと判断して終了せず、最後まで処理を続ける必要がある。
       const code = await within(
         new Promise<number | null>((resolve) => {
           const child = execFile(
@@ -1133,12 +1261,18 @@ describe('a supervised child', () => {
     const { exited } = await start(['idle']);
 
     // The supervisor exits with its child's code once the child exits.
+    //
+    // 日本語
+    // 子が終了したら、監視プロセスも同じ終了コードで終了する。
     await expect(within(exited, 15_000)).resolves.toBe(0);
   }, 30_000);
 });
 
 /**
  * Creates a mock child process that emits events asynchronously
+ *
+ * 日本語
+ * イベントを非同期で発行する模擬の子プロセスを作る。
  */
 function createMockChildProcess(
   exitCode: number = 0,

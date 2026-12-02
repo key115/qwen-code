@@ -16,15 +16,25 @@
  * to be approved absent-mindedly. With no safe direction to permit, the
  * repository scopes are simply not read.
  */
+// `general.dialogExpiry` の解決。
+// 信頼済みのスコープだけを読む。
+// `security.crossSessionInbound` は厳しさを比較できるので、
+// リポジトリによる変更を厳しくする方向に限って許可できる。タイムアウトは
+// 短いほうも無期限のほうも安全とは限らない。例えば共有設定の
+// `60s` は利用者が気付く前に終了し得る一方、`never` では
+// 不審な要求もいつまでも残り、不注意な承認につながる。
+// そのためリポジトリ側の値は使わない。
 
 import { ENV_USER_DIALOG_TIMEOUT_MS } from '@qwen-code/core';
 import type { LoadedSettings, SettingsFile } from './settings.js';
 import type { DialogExpirySetting } from './settingsSchema.js';
 
 /** No deadline. Guard with `timeout > 0`, not with a truthiness check. */
+// 期限なし。判定には真偽値への変換ではなく `timeout > 0` を使う。
 export const NO_TIMEOUT = 0;
 
 /** Applied when nothing is configured. */
+// 何も設定されていない場合に適用する。
 export const DEFAULT_DIALOG_TIMEOUT_MS = 300_000;
 
 const EXPIRY_MS: Record<Exclude<DialogExpirySetting, 'never'>, number> = {
@@ -54,6 +64,8 @@ function readEnvOverride(): number | undefined {
  *
  * Trusted scopes only, first hit wins; the env override beats both.
  */
+// 設定されたダイアログのタイムアウト（ミリ秒）、または NO_TIMEOUT。
+// 信頼済みスコープの最初の指定を使い、環境変数による指定があればそれを優先する。
 export function resolveDialogTimeoutMs(settings: LoadedSettings): number {
   const override = readEnvOverride();
   if (override !== undefined) return override;
@@ -78,6 +90,17 @@ export function resolveDialogTimeoutMs(settings: LoadedSettings): number {
  * another process asking for this session's attention, and declining to answer
  * it is a complete answer.
  */
+// 保留中のセッション間メッセージの承認プロンプトに適用するタイムアウト。
+// resolveDialogTimeoutMs と
+// 同じだが、`never` は既定のタイムアウトに戻す。
+// 承認プロンプトは同時に 1 件だけ表示する。無期限の要求が表示枠を占有すると、
+// そのセッションの残りの保留要求はテキストだけになり、
+// 判定もキューへの追加も続くのに、利用者への確認が出なくなってしまう。
+// これは便宜上の制限ではなく、設定の意味に基づく。
+// `never` は「自分で開いたダイアログを勝手に閉じないで
+// ほしい」という指示である。別のプロセスから届く承認要求は、
+// 利用者自身が始めたものではなく、応答しないことも
+// 有効な意思表示となる。
 export function resolvePeerApprovalTimeoutMs(settings: LoadedSettings): number {
   const resolved = resolveDialogTimeoutMs(settings);
   return resolved === NO_TIMEOUT ? DEFAULT_DIALOG_TIMEOUT_MS : resolved;

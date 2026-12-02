@@ -245,8 +245,8 @@ describe('settings list handler', () => {
     };
     mockGetLoadedExtensions.mockReturnValueOnce([mockExtension]);
     mockGetScopedEnvContents
-      .mockResolvedValueOnce({ API_KEY: 'my-api-key' }) // user scope
-      .mockResolvedValueOnce({}); // workspace scope
+      .mockResolvedValueOnce({ API_KEY: 'my-api-key' }) // user scope（ユーザーのスコープ。）
+      .mockResolvedValueOnce({}); // workspace scope（ワークスペースのスコープ。）
 
     const parser = yargs([]).command(settingsCommand);
     await parser.parseAsync('settings list my-extension');
@@ -279,13 +279,14 @@ describe('settings list handler', () => {
     };
     mockGetLoadedExtensions.mockReturnValueOnce([mockExtension]);
     mockGetScopedEnvContents
-      .mockResolvedValueOnce({ API_KEY: 'user-value' }) // user scope
-      .mockResolvedValueOnce({ API_KEY: 'workspace-value' }); // workspace scope
+      .mockResolvedValueOnce({ API_KEY: 'user-value' }) // user scope（ユーザーのスコープ。）
+      .mockResolvedValueOnce({ API_KEY: 'workspace-value' }); // workspace scope（ワークスペースのスコープ。）
 
     const parser = yargs([]).command(settingsCommand);
     await parser.parseAsync('settings list my-extension');
 
     // Workspace should override user, and show (workspace) scope
+    // ユーザー設定よりワークスペース設定を優先し、スコープに (workspace) と表示する。
     expect(mockWriteStdoutLine).toHaveBeenCalledWith(
       '  Value: workspace-value (workspace)',
     );
@@ -307,8 +308,8 @@ describe('settings list handler', () => {
     };
     mockGetLoadedExtensions.mockReturnValueOnce([mockExtension]);
     mockGetScopedEnvContents
-      .mockResolvedValueOnce({}) // user scope
-      .mockResolvedValueOnce({}); // workspace scope
+      .mockResolvedValueOnce({}) // user scope（ユーザーのスコープ。）
+      .mockResolvedValueOnce({}); // workspace scope（ワークスペースのスコープ。）
 
     const parser = yargs([]).command(settingsCommand);
     await parser.parseAsync('settings list my-extension');
@@ -332,8 +333,8 @@ describe('settings list handler', () => {
     };
     mockGetLoadedExtensions.mockReturnValueOnce([mockExtension]);
     mockGetScopedEnvContents
-      .mockResolvedValueOnce({ SECRET_TOKEN: 'secret-value' }) // user scope
-      .mockResolvedValueOnce({}); // workspace scope
+      .mockResolvedValueOnce({ SECRET_TOKEN: 'secret-value' }) // user scope（ユーザーのスコープ。）
+      .mockResolvedValueOnce({}); // workspace scope（ワークスペースのスコープ。）
 
     const parser = yargs([]).command(settingsCommand);
     await parser.parseAsync('settings list my-extension');

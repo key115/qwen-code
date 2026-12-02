@@ -313,6 +313,7 @@ describe('mcp add-json command', () => {
   describe('when in the home directory', () => {
     beforeEach(() => {
       // Simulate guardHomeDirScope throwing for local/project scope
+      // ローカルまたはプロジェクトのスコープで guardHomeDirScope が例外を投げた場合を再現する。
       mockGuardHomeDirScope.mockImplementation((scope: string) => {
         if (scope === 'local' || scope === 'project') {
           process.stderr.write(

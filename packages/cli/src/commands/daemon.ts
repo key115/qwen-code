@@ -51,6 +51,10 @@ const START_READY_POLL_MS = 250;
 // the whole runtime boot that `--wait` owns: a healthy start waits it out
 // while the runtime is still booting, and a failure that surfaces after it is
 // not observed without `--wait`.
+// daemon start が成功を報告する前に、公開された記録のプロセスが生きて /daemon/status に応答し続けるべき時間。
+// リスナーのコールバックが記録を書いた後でランタイムの構成を組み立てるため、その直後に起動失敗が判明する場合がある。
+// この猶予は両者の間を埋めるもので、ランタイム起動全体は --wait の対象。
+// 正常ならランタイムの準備中でも猶予の終了を待ち、それより後に発生する失敗を把握するには --wait が必要。
 const START_SETTLE_TIMEOUT_MS = 3_000;
 const START_SETTLE_POLL_MS = 100;
 
@@ -133,6 +137,9 @@ function age(iso: string, now = Date.now()): number {
  * Get-Process StartTime through PowerShell on Windows. undefined means the
  * start time cannot be established, and callers refuse rather than signal.
  */
+// 記録されたデーモンプロセスの開始時刻。
+// POSIX では ps の lstart、Windows では PowerShell の Get-Process の StartTime を使う。
+// 時刻を確認できなければ undefined を返し、呼び出し側はシグナルの送信を見送る。
 export function processStartTime(pid: number): number | undefined {
   if (process.platform === 'win32') {
     const result = spawnSync(
@@ -168,6 +175,9 @@ export function processStartTime(pid: number): number | undefined {
  * one-sided on purpose: a slow startup may start well before the record, while
  * a later start cannot be the recorded daemon.
  */
+// PID が再利用された場合、そのプロセスの開始はデーモンが記録を書いた後になる。
+// デーモン自身は記録より前に開始するので、ここでは意図的に片側だけを調べる。
+// 起動が遅ければプロセスは記録よりかなり前に開始しうるが、後から始まったプロセスは記録のデーモンではない。
 export function processStartMatchesRecord(
   recordStartedAt: string,
   processStartedAt: number | undefined,
@@ -178,6 +188,8 @@ export function processStartMatchesRecord(
   // The daemon starts shortly before it writes the record. A process that
   // started much earlier cannot be it (a pid from another namespace or an
   // older unrelated process), and a later start is a reused pid.
+  // デーモンが記録を書くのは起動から間もない時点。
+  // はるか前に起動したプロセスなら別の名前空間の同じ PID か無関係の古いプロセスであり、後から起動したなら PID の再利用に当たる。
   return (
     processStartedAt >= recorded - PROCESS_START_LEAD_MS &&
     processStartedAt <= recorded + PROCESS_START_TOLERANCE_MS
@@ -186,6 +198,8 @@ export function processStartMatchesRecord(
 
 /** The target's command line, used to reject a pid that only shares the
  * number across a PID namespace. */
+// 対象プロセスのコマンドライン。
+// 異なる PID 名前空間でたまたま番号だけが一致するプロセスを除くのに使う。
 export function processCommand(pid: number): string | undefined {
   if (process.platform === 'win32') {
     const result = spawnSync(
@@ -217,6 +231,8 @@ export function processCommand(pid: number): string | undefined {
  * Every process's parent from one snapshot: `ps` on POSIX, CIM on Windows.
  * undefined means the table could not be read.
  */
+// 一度のスナップショットで各プロセスの親を調べる。
+// POSIX は ps、Windows は CIM を使い、一覧を取得できなければ undefined を返す。
 export function processParentTable(): Map<number, number> | undefined {
   const result =
     process.platform === 'win32'
@@ -249,6 +265,7 @@ export function processParentTable(): Map<number, number> | undefined {
 }
 
 /** Whether `ancestor` is on `pid`'s parent chain. */
+// ancestor が pid から親をたどった先にあるかを調べる。
 export function isProcessAncestor(
   ancestor: number,
   pid: number,
@@ -269,6 +286,8 @@ export function isProcessAncestor(
  * which runs no handler and leaves the daemon's children orphaned. The tree is
  * therefore killed as one unit, through the trusted OS-root `taskkill`.
  */
+// Windows の process.kill は TerminateProcess で、終了ハンドラーを実行せずデーモンの子プロセスが残る。
+// そこで OS の信頼できる場所にある taskkill を使い、ツリーをまとめて終了する。
 export function terminateTree(pid: number, force: boolean): void {
   if (process.platform === 'win32') {
     const taskkill = `${process.env['SystemRoot'] ?? 'C:\\Windows'}\\System32\\taskkill.exe`;
@@ -298,6 +317,9 @@ function sanitize(value: string): string {
  * number: the pid is neither evidence of life nor of death here, and it must
  * never be signalled. A v1 record without the field keeps the pid check.
  */
+// 現在のプロセスの PID 名前空間で record.pid がデーモンを指すかを調べる。
+// 他のコンテナやカーネルが書いた記録と共通なのは番号だけなので、生存や終了の根拠にせずシグナルも送らない。
+// このフィールドのない v1 の記録では従来の PID 確認を行う。
 export function pidResolvableHere(
   record: DaemonDiscoveryRecord,
   currentNamespace: string | undefined,
@@ -314,6 +336,9 @@ export function pidResolvableHere(
  * Only call this when the recorded process is addressable here, alive, and
  * started when the record says it did.
  */
+// 検出用の記録があり /health が応答しても、リスナーの存在が分かるだけで、記録を書いたデーモンとまでは確認できない。
+// 別の名前空間からはその PID を参照できず、再利用された PID では無関係なリスナーが応答することもある。
+// 記録のプロセスをここから参照でき、生存と開始時刻の一致を確認した場合だけ呼ぶ。
 export function listenerIdentityVerified(
   record: DaemonDiscoveryRecord,
   currentNamespace: string | undefined = currentPidNamespace(),
@@ -341,10 +366,15 @@ export async function probeHealth(
     // listener is alive. The recorded pid can only veto that where it is
     // resolvable: inside one namespace another application may have taken a
     // recycled port, while a foreign namespace simply cannot see the pid.
+    // --require-auth による 401 を含むどの HTTP 応答でもリスナーの生存が分かる。
+    // 記録の PID がそれを否定できるのは、その PID を参照できる場合だけ。
+    // 同じ名前空間なら再利用されたポートに別のアプリケーションが応答する可能性があり、別の名前空間では PID が見えないこと自体に意味はない。
     return pidResolvable && !isProcessAlive(record.pid) ? 'stale' : 'running';
   } catch {
     // The same asymmetry guards the record: an addressable pid that is gone
     // is stale, but a pid this namespace cannot resolve says nothing.
+    // 記録の扱いにも同じ判断を使う。
+    // 参照可能な PID が消えていれば古い記録だが、この名前空間から参照できない PID については判定できない。
     return pidResolvable && !isProcessAlive(record.pid)
       ? 'stale'
       : 'unreachable';
@@ -397,6 +427,9 @@ export function summarizeDaemonStatus(
   );
   // Preserve only the endpoint's established memory subtrees, not the rest
   // of the runtime/limits diagnostics. Older daemons may omit any of them.
+  // エンドポイントで以前から提供しているメモリー関連の項目だけを残す。
+  // ランタイムや制限値の診断全体は含めない。
+  // 旧版ではこれらの項目が欠けていることもある。
   const process = nonemptyStatusObject(runtime?.['process']);
   const memory = nonemptyStatusObject(runtime?.['memory']);
   const limits = nonemptyStatusObject(response['limits']);
@@ -519,6 +552,10 @@ export async function waitForDaemonReady(
  *   `start` keeps its published-record contract and reports success;
  * - `serving`: the runtime is mounted.
  */
+// 公開された記録のデーモンがどこまで起動したかを表す。
+// exited は子プロセスが終了したかランタイムがエラーを返した状態。
+// starting は準備中という応答があり、start は記録が公開された時点で成功を返す従来の動作を維持する。
+// serving はランタイムが組み込まれた状態。
 export type DaemonStartupSettlement = 'serving' | 'starting' | 'exited';
 
 export function classifyDaemonStartupSettlement(
@@ -530,6 +567,9 @@ export function classifyDaemonStartupSettlement(
   // runtime reporting that it failed, which is the failure `start` must not
   // hide; any other summary keeps the published-record contract unless the
   // runtime had already mounted.
+  // 状態の要約を取得できればリスナーが応答したと分かる。
+  // error はランタイム自身が報告した失敗で、start からも伝える必要がある。
+  // ランタイムがすでに組み込まれている場合を除き、それ以外の要約では記録公開時点の従来の動作を維持する。
   if (typeof detail !== 'string' && detail.status === 'error') return 'exited';
   return isDaemonReady(detail) ? 'serving' : 'starting';
 }
@@ -542,6 +582,9 @@ export function classifyDaemonStartupSettlement(
  * summary (including a bearer record without a verified token) also counts as
  * still starting, so only process liveness applies there.
  */
+// 記録公開後の短い猶予中に、プロセスの生存と /daemon/status への継続した応答を確かめる。
+// PID が消えたかランタイムがエラーを返したら直ちに失敗とし、猶予終了時に準備中なら starting とする。
+// 確認済みトークンがない Bearer 認証の記録など、状態の要約を読めない場合も準備中とみなし、プロセスの生存だけで判断する。
 export async function awaitDaemonStartupSettled(
   record: DaemonDiscoveryRecord,
   child: Pick<ChildProcess, 'exitCode' | 'signalCode'>,
@@ -568,6 +611,7 @@ export async function awaitDaemonStartupSettled(
     if (Date.now() >= deadline) {
       // Out of window: an answering daemon keeps the published-record contract
       // `start` has without `--wait`.
+      // 猶予が過ぎてもデーモンが応答していれば、--wait を使わない start で従来どおり記録公開をもって成功とする。
       return 'starting';
     }
     await new Promise((resolve) => setTimeout(resolve, pollMs));
@@ -728,6 +772,8 @@ const START_ENV_DROP = [
   'QWEN_CODE_SERVE',
   // A daemon started from inside a Managed session is a new independent
   // daemon, not a Hosted Harness worker; it must not inherit the attribution.
+  // Managed セッションから起動しても、新しいデーモンは独立しており Hosted Harness のワーカーではない。
+  // 起動元への帰属情報を引き継がない。
   'QWEN_CODE_MANAGED_RUNTIME',
   'QWEN_CODE_AGENT_ID',
   'QWEN_DAEMON_TOKEN',
@@ -743,6 +789,8 @@ const START_LOG_MAX_AGE_MS = 24 * 60 * 60_000;
  * absolute but depend on the current drive, so only drive-letter and UNC
  * forms are fixed.
  */
+// 完全修飾されていないランタイムや設定のディレクトリは、起動時のディレクトリを基準に解決する。
+// Windows のドライブ名なしの絶対パスは現在のドライブに依存するので、ドライブ文字か UNC の形式だけが固定のパスになる。
 export function resolveStartEnvPath(
   value: string | undefined,
   cwd: string,
@@ -752,6 +800,7 @@ export function resolveStartEnvPath(
   if (value === undefined) return undefined;
   // An explicit empty value is meaningful: the environment bootstrap uses
   // Object.hasOwn to distinguish it from an unset variable.
+  // 明示的な空文字列にも意味があり、環境の初期化処理は Object.hasOwn で未設定と区別する。
   if (value === '') return '';
   if (value === '~' || value.startsWith('~/') || value.startsWith('~\\')) {
     return value;
@@ -767,6 +816,10 @@ export function resolveStartEnvPath(
  * changes its cwd to the workspace. The operator's model/auth environment is
  * kept.
  */
+// 子プロセスで起動するのは独立したデーモンであり、起動元セッションのワーカーではない。
+// 親のセッション・ワーカーへのひも付けと内部マーカーを外す。
+// 子が作業ディレクトリをワークスペースに変更しても検出や設定で親と同じ名前空間を参照できるよう、相対指定のランタイムディレクトリは起動時のディレクトリに固定する。
+// 運用者のモデル・認証関連の環境は保持する。
 export function buildDaemonStartEnv(
   env: NodeJS.ProcessEnv,
   token: string | undefined,
@@ -796,6 +849,7 @@ export function buildDaemonStartEnv(
 /**
  * Remove startup logs left by failed starts after a retention window.
  */
+// 起動失敗時に残ったログは、保持期間を過ぎてから削除する。
 export function sweepStaleStartLogs(dir: string, now = Date.now()): void {
   try {
     for (const name of fs.readdirSync(dir)) {
@@ -807,10 +861,12 @@ export function sweepStaleStartLogs(dir: string, now = Date.now()): void {
         }
       } catch {
         // Best-effort sweep.
+        // 可能な範囲で後始末する。
       }
     }
   } catch {
     // The discovery directory may not exist yet.
+    // 検出用ディレクトリはまだ作成されていないことがある。
   }
 }
 
@@ -833,6 +889,7 @@ async function printStartLogTail(file: string): Promise<void> {
     }
   } catch {
     // The spawn may fail before the log has any content.
+    // 起動に失敗した時点ではログがまだ空のことがある。
   }
 }
 
@@ -969,6 +1026,8 @@ async function handleStart(argv: StartArgs): Promise<void> {
 
   // The record pid is the spawned child: serve blocks in blockForever() after
   // its listener is ready, so the CLI relaunch path cannot replace it.
+  // 記録の PID は起動した子プロセスを指す。
+  // serve はリスナーの準備後に blockForever() で待つため、CLI の再起動処理が別のプロセスに置き換えることはない。
   const deadline = Date.now() + START_TIMEOUT_MS;
   let record: DaemonDiscoveryRecord | undefined;
   while (Date.now() < deadline) {
@@ -1004,6 +1063,8 @@ async function handleStart(argv: StartArgs): Promise<void> {
     // will serve. Without --wait, give it a short grace window to either
     // survive it or fail it, instead of reporting a start that cannot be
     // stopped because the process is already gone.
+    // 記録を公開するのはリスナーのコールバックで、その後にデーモンがランタイムを構築する。
+    // サービスの提供を確認できないまま、すでに終了して停止操作もできないものを起動成功と表示しないよう、--wait を指定しない場合も短い猶予を設けて生存か失敗を確かめる。
     const settled: DaemonStartupSettlement | undefined =
       ready !== undefined
         ? undefined
@@ -1061,6 +1122,7 @@ async function handleStart(argv: StartArgs): Promise<void> {
       fs.rmSync(startLog, { force: true });
     } catch {
       // Startup output is no longer needed after the record is published.
+      // 記録の公開が済めば、起動中の出力は不要。
     }
     return;
   }
@@ -1095,6 +1157,7 @@ async function handleStatus(argv: StatusArgs): Promise<void> {
       }
       // A refused removal means the record is still there — a concurrent
       // instance republished it — so it stays listed under its own pid.
+      // 記録の削除を拒まれた場合、別インスタンスが同時に公開し直した記録が残っているため、そのインスタンスの PID で一覧に載せる。
       if (
         !removeDaemonDiscovery(row.entry.record.port, {
           expectedPid: row.entry.record.pid,
@@ -1256,6 +1319,7 @@ export async function followFile(
           offset = 0;
         } else if (inode !== undefined && stat.ino !== inode) {
           // Drain the abandoned file before switching to the replacement.
+          // 置き換え後のファイルに移る前に、古いファイルの残りを読み切る。
           offset = await drain(offset);
           await handle.close();
           handle = undefined;
@@ -1268,6 +1332,8 @@ export async function followFile(
       } catch (error) {
         // A rotated or removed file is picked up on the next poll; a closed
         // stdout ends the follow instead of spinning.
+        // ファイルのローテーションや削除は次のポーリングで検出する。
+        // 標準出力が閉じたら空回りせずに追跡を終える。
         if ((error as NodeJS.ErrnoException).code === 'EPIPE') break;
       }
       if (process.stdout.destroyed || !process.stdout.writable) break;
@@ -1414,6 +1480,7 @@ async function handleStop(argv: StopArgs): Promise<void> {
         terminateTree(record.pid, true);
       } catch {
         // Reported below by the final liveness check.
+        // この後の最終的な生存確認で報告する。
       }
       const forced = await waitForExit(record.pid, STOP_TIMEOUT_MS);
       if (forced) {
@@ -1489,6 +1556,7 @@ async function handleToken(argv: TokenArgs): Promise<void> {
 export interface DaemonRestartPlan {
   error?: string;
   /** Lines printed before the stop leg. */
+  // 再起動の停止段階より前に表示する行。
   notices?: string[];
   command?: string;
   stopArgs?: string[];
@@ -1514,6 +1582,7 @@ export function buildDaemonRestartPlan(
     protocol = new URL(record.url).protocol;
   } catch {
     // An unparseable record was already rejected by the discovery reader.
+    // 解析できない記録は検出用の読み取り処理がすでに除いている。
   }
   if (protocol === 'https:') {
     return {
@@ -1526,6 +1595,9 @@ export function buildDaemonRestartPlan(
   // those as `--workspace` would turn a forgettable registration into a
   // startup workspace, so an older record is replayable only when it cannot
   // contain one.
+  // workspaces には起動時に復元した登録も含まれる。
+  // それを --workspace として再適用すると、後から登録解除できるものが起動時のワークスペースになってしまう。
+  // 古い記録の再適用は、そのような登録を含みえない場合に限る。
   const workspaces = record.startupWorkspaces?.length
     ? record.startupWorkspaces
     : record.workspaces.length <= 1
@@ -1563,6 +1635,8 @@ export function buildDaemonRestartPlan(
     explicitToken ?? (baseEnv['QWEN_SERVER_TOKEN']?.trim() || undefined);
   // An explicit --token configures bearer auth, as it does for `daemon start`;
   // an inherited QWEN_SERVER_TOKEN must not add auth to an auth-none daemon.
+  // daemon start と同じく、明示的な --token は Bearer 認証を有効にする。
+  // 認証なしのデーモンが環境から QWEN_SERVER_TOKEN を継承しただけでは認証を追加しない。
   const bearer =
     record.auth === 'bearer' || requireAuth || explicitToken !== undefined;
   if (bearer && !token) {
@@ -1622,6 +1696,7 @@ export function buildDaemonRestartPlan(
  * Restart addresses one daemon, so it does not borrow `stop`'s `--all`
  * advice.
  */
+// restart が対象にするのは1つのデーモンだけなので、stop の --all に関する案内は使わない。
 export function selectRestartTarget(
   entries: readonly DaemonDiscoveryEntry[],
   port: number | undefined,
@@ -1647,6 +1722,8 @@ export function selectRestartTarget(
  * Whether a running bearer daemon rejects `token`. Only a verified listener
  * is sent the credential, and only a 401 proves a mismatch.
  */
+// 稼働中の Bearer 認証デーモンが token を拒否するか調べる。
+// 認証情報を送るのは確認済みのリスナーだけで、不一致の確証とするのは 401 だけ。
 export async function daemonRejectsToken(
   record: DaemonDiscoveryRecord,
   token: string,
@@ -1699,6 +1776,8 @@ const defaultRestartDeps: DaemonRestartDeps = {
  * refusal that can be decided while the daemon still runs is decided before
  * the stop leg.
  */
+// 再起動の停止段階と起動段階を実行し、終了コードを返す。
+// デーモンの稼働中に判定できる拒否条件は、すべて停止する前に判定する。
 export async function runDaemonRestart(
   record: DaemonDiscoveryRecord,
   plan: DaemonRestartPlan,
@@ -1713,6 +1792,8 @@ export async function runDaemonRestart(
   }
   // Stopping the daemon tears down the shells it hosts (Web Shell terminals
   // and agent shell tools), and this command with them, before the start leg.
+  // デーモンを停止すると、ホストしている Web Shell の端末やエージェントのシェルツールも終了する。
+  // その中でこのコマンドを実行していれば、再び起動する前にコマンド自身も終了する。
   if (
     pidResolvableHere(record, currentPidNamespace()) &&
     deps.hostedBy(record.pid)
@@ -1749,6 +1830,8 @@ export async function runDaemonRestart(
   // Preserve an opted-in persisted token across the instance change. The
   // sidecar belongs to the old pid and is removed by the stop leg; capture it
   // before stopping, then recreate it for the pid that actually started.
+  // 保存を有効にしたトークンはインスタンスが変わっても保持する。
+  // 付随ファイルは古い PID に属し停止段階で削除されるので、停止前に値を取得し、実際に起動した PID 用のファイルを作り直す。
   const persistedToken = readDaemonToken(record.port, record.pid);
 
   const stopped = deps.run(plan.command!, plan.stopArgs!, plan.env!);
@@ -1761,6 +1844,8 @@ export async function runDaemonRestart(
   if (stopped.status !== 0) {
     // Every stop refusal leaves the record in place. A missing record means
     // the daemon exited on its own while the stop leg started.
+    // 停止を拒否した場合は必ず記録が残る。
+    // 停止段階の開始時に記録が消えていたら、デーモンが自分で終了したことを示す。
     if (deps.entries().some((entry) => entry.record.port === record.port)) {
       return 1;
     }
@@ -1783,6 +1868,7 @@ export async function runDaemonRestart(
 
   // serve moves to the next free port when the recorded one is taken, and
   // the start leg succeeds wherever it landed.
+  // 記録のポートが使用中なら serve は次の空きポートへ移り、その場所で起動できれば再起動の起動段階は成功となる。
   const restarted = deps
     .entries()
     .find(

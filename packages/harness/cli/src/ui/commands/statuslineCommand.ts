@@ -17,6 +17,7 @@ import { CommandKind } from './types.js';
  * the user's shell configs, creates statusline scripts, and updates
  * settings.json.
  */
+// `/statusline` コマンド。
 export const statuslineCommand: SlashCommand = {
   name: 'statusline',
   description:

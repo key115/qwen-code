@@ -25,7 +25,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.function.Supplier;
 
-/** Child JVM for the Managed Session store process-loss proof. */
+/** Child JVM for the Managed Session store process-loss proof.
+ * Managed Session ストアでプロセスを失った場合の動作を検証するための子 JVM。
+ */
 public final class ManagedSessionStoreProcessFixtureMain {
     static final String TENANT = "mysql-session-process-tenant";
     static final String SESSION = "mysql-session-process-session";

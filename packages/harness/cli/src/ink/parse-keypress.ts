@@ -14,6 +14,8 @@
  * Uses the termio tokenizer for escape sequence boundary detection,
  * then interprets sequences as keypresses.
  */
+// 端末入力をキーイベントに変換する。
+// termio のトークナイザーでエスケープシーケンスの境界を見つけ、そのシーケンスをキー入力として解釈する。
 import { Buffer } from 'buffer';
 import { PASTE_END, PASTE_START } from './termio/csi.js';
 import { createTokenizer, type Tokenizer } from './termio/tokenize.js';
@@ -35,6 +37,12 @@ const FN_KEY_RE =
 // Example: ESC[57404:53;129:1u = numpad 5 with NumLock on
 // We capture the full param groups (including colons) and extract
 // the primary (first) value from each in the parsing code.
+// Kitty キーボードプロトコルの CSI u は、コードポイントと省略可能な修飾値でキーを表す。
+// 例に示すように Shift+Enter や Esc を区別できる。
+// 修飾値の既定は 1 で、修飾キーなしを示す。
+// 拡張形式ではキーコードと代替値、修飾値とイベント種別をそれぞれコロンで区切る。
+// 例は NumLock が有効なテンキーの 5。
+// 解析時にはコロンを含む各パラメーター全体を取得し、それぞれの最初の値を使う。
 // eslint-disable-next-line no-control-regex
 const CSI_U_RE = /^\x1b\[(\d+(?::\d+)*)(?:;(\d+(?::\d+)*))?u/;
 
@@ -43,44 +51,67 @@ const CSI_U_RE = /^\x1b\[(\d+(?::\d+)*)(?:;(\d+(?::\d+)*))?u/;
 // modifyOtherKeys=2 is active or via user keybinds, typically over SSH where
 // TERM sniffing misses Ghostty and we never push Kitty keyboard mode.
 // Note param order is reversed vs CSI u (modifier first, keycode second).
+// xterm の modifyOtherKeys は修飾値、キーコードの順に受け取る。
+// CSI u とは順序が逆。
+// 例は Shift+Enter。
+// Ghostty、tmux、xterm は modifyOtherKeys=2 が有効なとき、または独自のキー割り当てを通じてこの形式を送る。
+// たとえば SSH 経由で TERM から Ghostty を判別できず、Kitty キーボードモードを有効にしない場合に現れる。
 // eslint-disable-next-line no-control-regex
 const MODIFY_OTHER_KEYS_RE = /^\x1b\[27;(\d+);(\d+)~/;
 
 // -- Terminal response patterns (inbound sequences from the terminal itself) --
 // DECRPM: CSI ? Ps ; Pm $ y  — response to DECRQM (request mode)
+// 端末自身が返す応答シーケンスのパターン。
+// DECRPM はモードを問い合わせる DECRQM への応答。
 // eslint-disable-next-line no-control-regex
 const DECRPM_RE = /^\x1b\[\?(\d+);(\d+)\$y$/;
 // DA1: CSI ? Ps ; ... c  — primary device attributes response
+// DA1 は端末の主デバイス属性を返す応答。
 // eslint-disable-next-line no-control-regex
 const DA1_RE = /^\x1b\[\?([\d;]*)c$/;
 // DA2: CSI > Ps ; ... c  — secondary device attributes response
+// DA2 は端末の副デバイス属性を返す応答。
 // eslint-disable-next-line no-control-regex
 const DA2_RE = /^\x1b\[>([\d;]*)c$/;
 // Kitty keyboard flags: CSI ? flags u  — response to CSI ? u query
 // (private ? marker distinguishes from CSI u key events)
+// Kitty のキーボードフラグを返す応答。
+// 問い合わせへの応答を示す ? により、CSI u のキーイベントと区別できる。
 // eslint-disable-next-line no-control-regex
 const KITTY_FLAGS_RE = /^\x1b\[\?(\d+)u$/;
 // DECXCPR cursor position: CSI ? row ; col R
 // The ? marker disambiguates from modified F3 keys (Shift+F3 = CSI 1;2 R,
 // Ctrl+F3 = CSI 1;5 R, etc.) — plain CSI row;col R is genuinely ambiguous.
+// DECXCPR は行と列でカーソル位置を返す。
+// ? があるため Shift+F3 や Ctrl+F3 などの修飾付き F3 と区別できる。
+// ? のない形式では、この2つを確実に識別できない。
 // eslint-disable-next-line no-control-regex
 const CURSOR_POSITION_RE = /^\x1b\[\?(\d+);(\d+)R$/;
 // OSC response: OSC code ; data (BEL|ST)
+// OSC の応答はコードとデータを含み、BEL または ST で終わる。
 // eslint-disable-next-line no-control-regex
 const OSC_RESPONSE_RE = /^\x1b\](\d+);(.*?)(?:\x07|\x1b\\)$/s;
 // XTVERSION: DCS > | name ST  — terminal name/version string (answer to CSI > 0 q).
 // xterm.js replies "xterm.js(X.Y.Z)"; Ghostty, kitty, iTerm2, etc. reply with
 // their own name. Unlike TERM_PROGRAM, this survives SSH since the query/reply
 // goes through the pty, not the environment.
+// XTVERSION は端末名とバージョンを返す。
+// xterm.js は xterm.js(X.Y.Z) を、Ghostty、kitty、iTerm2 などはそれぞれの端末名を返す。
+// 環境変数 TERM_PROGRAM と違い、問い合わせと応答が疑似端末を通るので SSH 越しにも使える。
 // eslint-disable-next-line no-control-regex
 const XTVERSION_RE = /^\x1bP>\|(.*?)(?:\x07|\x1b\\)$/s;
 // SGR mouse event: CSI < button ; col ; row M (press) or m (release)
 // Button codes: 64=wheel-up, 65=wheel-down (0x40 | wheel-bit).
 // Button 32=left-drag (0x20 | motion-bit). Plain 0/1/2 = left/mid/right click.
+// SGR 形式のマウスイベントはボタン、列、行を持ち、末尾の M が押下、m が解放を表す。
+// 64 と 65 はホイールの上・下、32 は左ボタンを押したままのドラッグ。
+// 0、1、2 は順に左、中、右のクリック。
 // eslint-disable-next-line no-control-regex
 const SGR_MOUSE_RE = /^\x1b\[<(\d+);(\d+);(\d+)([Mm])$/;
 // C0 controls that cannot appear inside an OSC/DCS string payload. BEL (0x07)
 // and ESC (0x1b) are excluded because they terminate it.
+// OSC や DCS のデータ部分には含まれない C0 制御文字。
+// BEL と ESC は終端に使うので、この集合から外す。
 // eslint-disable-next-line no-control-regex
 const NON_STRING_PAYLOAD_RE = /[\x00-\x06\x08-\x1a\x1c-\x1f]/;
 
@@ -92,16 +123,20 @@ const NON_STRING_PAYLOAD_RE = /[\x00-\x06\x08-\x1a\x1c-\x1f]/;
  * remains pending. Once printable response data has started, embedded controls
  * and key sequences are separated by `extractEmbeddedInput`.
  */
+// chunk が直前の OSC または DCS の応答データの続きとして扱えるかを調べる。
+// 先頭が制御文字やキー入力のエスケープシーケンスなら、応答の前半を保留したままユーザー入力だけを別に渡す。
+// 印字可能な応答データが始まった後に混ざった制御文字やキーシーケンスは extractEmbeddedInput で分離する。
 function isStringResponseContinuation(chunk: string): boolean {
   if (!chunk) return true;
   if (NON_STRING_PAYLOAD_RE.test(chunk[0])) return false;
   return (
     chunk[0] !== '\x1b' ||
-    chunk.charCodeAt(1) === 0x5c /* ESC \ = ST */
+    chunk.charCodeAt(1) === 0x5c /* ESC \ = ST（ESC とバックスラッシュの組み合わせは文字列終端 ST を表す。） */
   );
 }
 
 /** Return the payload offset for terminal string responses we can sanitize. */
+// ここで入力を取り除ける端末の文字列応答について、データ部分の開始位置を返す。
 function getStringResponsePayloadOffset(sequence: string): number | undefined {
   return sequence.startsWith('\x1b]') || sequence.startsWith('\x1bP')
     ? 2
@@ -109,6 +144,7 @@ function getStringResponsePayloadOffset(sequence: string): number | undefined {
 }
 
 /** Remove interleaved keyboard input from an OSC/DCS response token. */
+// OSC または DCS の応答トークンに混ざったキー入力を取り除く。
 function extractEmbeddedInput(sequence: string, payloadOffset: number): {
   responseSequence: string;
   inputs: string[];
@@ -157,8 +193,15 @@ function extractEmbeddedInput(sequence: string, payloadOffset: number): {
  * pending forever. Interleaved controls and key sequences are delivered while
  * the head is carried, and each still consumes one carry slot.
  */
+// 応答の前半を何チャンク先まで持ち越すかの上限。
+// 2回の持ち越しで3分割された応答を復元できる。
+// 25バイトの OSC 応答が SSH 経由でそこまで分割されることは実際には考えにくい。
+// 上限がないと、端末が応答を最後まで送らなかったとき保留が続いてしまう。
+// 途中の制御文字やキーシーケンスはすぐに渡すが、それぞれ持ち越し1回に数える。
 const MAX_PENDING_RESPONSE_CHUNKS = 2;
 /** Max length of a carried-over response head (OSC replies are tiny). */
+// 次に持ち越す応答の前半の長さの上限。
+// OSC 応答はごく短い。
 const MAX_PENDING_RESPONSE_LENGTH = 512;
 
 function createPasteKey(content: string): ParsedKey {
@@ -181,21 +224,33 @@ function createPasteKey(content: string): ParsedKey {
  * A response sequence received from the terminal (not a keypress).
  * Emitted in answer to queries like DECRQM, DA1, OSC 11, etc.
  */
+// DECRQM、DA1、OSC 11 などの問い合わせに対して端末から返る応答シーケンス。
+// キー入力とは区別する。
 export type TerminalResponse =
   /** DECRPM: answer to DECRQM (request DEC private mode status) */
+  // DECRPM は DEC のプライベートモードの状態を問い合わせる DECRQM への応答。
   | { type: 'decrpm'; mode: number; status: number }
   /** DA1: primary device attributes (used as a universal sentinel) */
+  // DA1 は主デバイス属性。
+  // 端末に共通する目印として使う。
   | { type: 'da1'; params: number[] }
   /** DA2: secondary device attributes (terminal version info) */
+  // DA2 は端末のバージョン情報を含む副デバイス属性。
   | { type: 'da2'; params: number[] }
   /** Kitty keyboard protocol: current flags (answer to CSI ? u) */
+  // Kitty キーボードプロトコルの現在のフラグを返す応答。
   | { type: 'kittyKeyboard'; flags: number }
   /** DSR: cursor position report (answer to CSI 6 n) */
+  // DSR は CSI 6 n に応じてカーソル位置を報告する。
   | { type: 'cursorPosition'; row: number; col: number }
   /** OSC response: generic operating-system-command reply (e.g. OSC 11 bg color) */
+  // OSC は汎用のオペレーティングシステムコマンドへの応答。
+  // たとえば OSC 11 は背景色を返す。
   | { type: 'osc'; code: number; data: string }
   /** XTVERSION: terminal name/version string (answer to CSI > 0 q).
    *  Example values: "xterm.js(5.5.0)", "ghostty 1.2.0", "iTerm2 3.6". */
+  // XTVERSION は CSI > 0 q に対して端末名とバージョンの文字列を返す。
+  // 応答例は「xterm.js(5.5.0)」「ghostty 1.2.0」「iTerm2 3.6」。
   | { type: 'xtversion'; name: string };
 
 /**
@@ -207,8 +262,12 @@ export type TerminalResponse =
  * no physical key produces CSI ? ... c or CSI ? ... $ y, so they can be
  * safely parsed out of the input stream at any time.
  */
+// シーケンストークンが既知の端末応答ならその内容を返し、該当しなければ null を返してキー入力として扱う。
+// これらの応答はキー入力と構文で区別できる。
+// 実際のキーを押しても原文に挙げた CSI シーケンスは発生しないため、いつでも入力ストリームから分離できる。
 function parseTerminalResponse(s: string): TerminalResponse | null {
   // CSI-prefixed responses
+  // CSI で始まる応答。
   if (s.startsWith('\x1b[')) {
     let m: RegExpExecArray | null;
 
@@ -244,6 +303,8 @@ function parseTerminalResponse(s: string): TerminalResponse | null {
   }
 
   // OSC responses (e.g. OSC 11 ; rgb:... for bg color query)
+  // OSC の応答。
+  // たとえば OSC 11 による背景色の問い合わせには RGB 値が返る。
   if (s.startsWith('\x1b]')) {
     const m = OSC_RESPONSE_RE.exec(s);
     if (m) {
@@ -252,6 +313,8 @@ function parseTerminalResponse(s: string): TerminalResponse | null {
   }
 
   // DCS responses (e.g. XTVERSION: DCS > | name ST)
+  // DCS の応答。
+  // たとえば XTVERSION は端末名を返す。
   if (s.startsWith('\x1bP')) {
     const m = XTVERSION_RE.exec(s);
     if (m) {
@@ -276,10 +339,14 @@ export type KeyParseState = {
    * Re-prepended to the next chunk so the reply is recognized as a response
    * instead of leaking into the prompt as text.
    */
+  // 受信を待っている OSC や DCS の端末応答のうち、途中でフラッシュされた前半。
+  // 次のチャンクの先頭に戻すことで、応答の文字がプロンプトに漏れず、端末応答として認識される。
   pendingResponse?: string;
   /** How many chunks `pendingResponse` has already been carried across. */
+  // pendingResponse をこれまで何チャンクにわたって持ち越したか。
   pendingResponseChunks?: number;
   // Internal tokenizer instance
+  // 内部で使用するトークナイザー。
   _tokenizer?: Tokenizer;
 };
 
@@ -317,6 +384,8 @@ export function parseMultipleKeypresses(
   // Reassemble a terminal response whose head was already flushed. The tail
   // arrives here as plain text (`gb:2828/2c2c/3434 ESC \`), so without this it
   // lands in the prompt as user input.
+  // 前半がすでにフラッシュされた端末応答を組み直す。
+  // 後半は通常の文字列として届くため、この処理がないとユーザー入力としてプロンプトに入ってしまう。
   let pendingResponse = prevState.pendingResponse ?? '';
   let pendingResponseChunks = prevState.pendingResponseChunks ?? 0;
   let releasedPendingInput = '';
@@ -341,6 +410,8 @@ export function parseMultipleKeypresses(
       } else if (withinCarryLimit && !isContinuation) {
         // A user key can arrive between response chunks. Deliver it now, but
         // retain the response head so the following tail is still recognized.
+        // 応答チャンクの間にユーザーのキー入力が届くことがある。
+        // キーはすぐに渡すが、後続部分を元の応答として認識できるよう、応答の前半は保持する。
         pendingResponseChunks++;
       } else {
         releasedPendingInput = pendingResponse;
@@ -351,12 +422,15 @@ export function parseMultipleKeypresses(
   }
 
   // Get or create tokenizer
+  // トークナイザーを取得し、なければ作成する。
   const tokenizer = prevState._tokenizer ?? createTokenizer({ x10Mouse: true });
 
   // Tokenize the input
+  // 入力をトークンに分割する。
   const tokens = isFlush ? tokenizer.flush() : tokenizer.feed(inputString);
 
   // Convert tokens to parsed keys, handling paste mode
+  // 貼り付けモードを考慮しながら、トークンを解析済みのキーに変換する。
   const keys: ParsedInput[] = releasedPendingInput
     ? [parseKeypress(releasedPendingInput)]
     : [];
@@ -372,11 +446,14 @@ export function parseMultipleKeypresses(
         // Always emit a paste key, even for empty pastes. This allows
         // downstream handlers to detect empty pastes (e.g., for clipboard
         // image handling on macOS). The paste content may be empty string.
+        // 貼り付け内容が空文字列でも、必ず貼り付けキーを通知する。
+        // macOS のクリップボード画像処理など、後段のハンドラーが空の貼り付けを検出できるようにするため。
         keys.push(createPasteKey(pasteBuffer));
         inPaste = false;
         pasteBuffer = '';
       } else if (inPaste) {
         // Sequences inside paste are treated as literal text
+        // 貼り付けの範囲内のシーケンスは、文字列のまま扱う。
         pasteBuffer += token.value;
       } else {
         const stringResponsePayloadOffset = getStringResponsePayloadOffset(
@@ -410,6 +487,11 @@ export function parseMultipleKeypresses(
           // user input such as Alt+] followed by digits.
           // `incomplete` is empty afterwards, so App stops re-arming the
           // flush timer and nothing spins.
+          // 終端が届いていない端末応答。
+          // SSH でよくあるように、応答の前半と後半の間で App の未完了シーケンス用の 50 ミリ秒タイマーが発火した。
+          // ここでキー入力として通知すると背景色の応答がプロンプトに入るため、前半を次のチャンクまで持ち越す。
+          // 端末への問い合わせ側で、受信待ちの要求に属する接頭辞か確認し、Alt+] の直後に数字を打った場合などと区別する。
+          // 処理後は incomplete が空になり、App はフラッシュのタイマーを再設定しない。
           for (const embeddedInput of stringSequence.inputs) {
             keys.push(parseKeypress(embeddedInput));
           }
@@ -446,6 +528,13 @@ export function parseMultipleKeypresses(
         // range would match typed input like `[MAX]` batched into one read
         // and silently drop it as a phantom click. Click/drag orphans leak
         // as visible garbage instead; deletable garbage beats silent loss.
+        // 先頭の ESC が欠けた SGR または X10 のマウス入力を、マウス追跡が有効な全画面表示でだけ扱う。
+        // 重い描画でイベントループが App の 50 ミリ秒タイマーを越えて止まると、ESC と後続の文字列が別々に届く。
+        // ESC を付け直してスクロールを復元し、プロンプトへの混入を防ぐ。
+        // 余分な Esc は App.tsx の readableLength 判定で防ぐ。
+        // X10 の Cb はホイールの範囲に限定する。
+        // 広く取りすぎると、一度に届いた [MAX] などの手入力をクリックと誤認して捨てる。
+        // 欠けたクリックやドラッグが文字として残る場合は、入力を黙って失うより、見える文字を削除できる方を優先する。
         const resynthesized = '\x1b' + token.value;
         const mouse = parseMouseEvent(resynthesized);
         keys.push(mouse ?? parseKeypress(resynthesized));
@@ -455,6 +544,9 @@ export function parseMultipleKeypresses(
         // continuation `[57411;129u` or `[57404:53;129:1u` arrived as text.
         // Re-synthesize with the ESC prefix so it parses as a proper CSI u
         // keypress instead of leaking raw text like `;129u` into the prompt.
+        // 先頭の ESC が欠けた CSI u も、上の SGR マウスと同じタイミングの競合で生じる。
+        // トークナイザーが ESC だけを先に通知すると、原文の例のように後続が文字列として届く。
+        // ESC を付け直して CSI u のキー入力として解析し、生の文字がプロンプトに入るのを防ぐ。
         const resynthesized = '\x1b' + token.value;
         keys.push(parseKeypress(resynthesized));
       } else {
@@ -469,6 +561,8 @@ export function parseMultipleKeypresses(
 
   // If flushing and still in paste mode, emit content once and always leave
   // paste mode. An empty unterminated paste must not re-arm forever.
+  // フラッシュ時にまだ貼り付けモードなら、内容を一度だけ通知して必ずモードを抜ける。
+  // 空で終端のない貼り付けでタイマーを繰り返し設定してはいけない。
   if (isFlush && inPaste) {
     if (pasteBuffer) {
       keys.push(createPasteKey(pasteBuffer));
@@ -478,6 +572,7 @@ export function parseMultipleKeypresses(
   }
 
   // Build new state
+  // 更新後の状態を組み立てる。
   const incomplete = tokenizer.buffer();
   const newState: KeyParseState = {
     mode: inPaste ? 'IN_PASTE' : 'NORMAL',
@@ -487,6 +582,8 @@ export function parseMultipleKeypresses(
     // Keep the carry count while the reply is still in flight — stashed here
     // or buffered in the tokenizer after a re-prepend — so the limit actually
     // bites. Reset once the stream is clean so the next reply starts fresh.
+    // 応答を保留している間は、ここに保存していても先頭に戻してトークナイザーに保持していても、持ち越し回数を引き継いで上限を守る。
+    // 未処理の入力がなくなれば回数をリセットし、次の応答を最初から数える。
     pendingResponseChunks:
       pendingResponse || incomplete ? pendingResponseChunks : 0,
     _tokenizer: tokenizer,
@@ -497,11 +594,13 @@ export function parseMultipleKeypresses(
 
 const keyName: Record<string, string> = {
   /* xterm/gnome ESC O letter */
+  // xterm と GNOME の、ESC O に英字が続く形式。
   OP: 'f1',
   OQ: 'f2',
   OR: 'f3',
   OS: 'f4',
   /* Application keypad mode (numpad digits 0-9) */
+  // アプリケーションキーパッドモードでのテンキーの数字 0～9。
   Op: '0',
   Oq: '1',
   Or: '2',
@@ -513,6 +612,7 @@ const keyName: Record<string, string> = {
   Ox: '8',
   Oy: '9',
   /* Application keypad mode (numpad operators) */
+  // アプリケーションキーパッドモードでのテンキーの演算子。
   Oj: '*',
   Ok: '+',
   Ol: ',',
@@ -521,17 +621,20 @@ const keyName: Record<string, string> = {
   Oo: '/',
   OM: 'return',
   /* xterm/rxvt ESC [ number ~ */
+  // xterm と rxvt の、ESC [ に数値と ~ が続く形式。
   '[11~': 'f1',
   '[12~': 'f2',
   '[13~': 'f3',
   '[14~': 'f4',
   /* from Cygwin and used in libuv */
+  // Cygwin に由来し、libuv でも使われる。
   '[[A': 'f1',
   '[[B': 'f2',
   '[[C': 'f3',
   '[[D': 'f4',
   '[[E': 'f5',
   /* common */
+  // 共通の割り当て。
   '[15~': 'f5',
   '[17~': 'f6',
   '[18~': 'f7',
@@ -541,6 +644,7 @@ const keyName: Record<string, string> = {
   '[23~': 'f11',
   '[24~': 'f12',
   /* xterm ESC [ letter */
+  // xterm の、ESC [ に英字が続く形式。
   '[A': 'up',
   '[B': 'down',
   '[C': 'right',
@@ -549,6 +653,7 @@ const keyName: Record<string, string> = {
   '[F': 'end',
   '[H': 'home',
   /* xterm/gnome ESC O letter */
+  // xterm と GNOME の、ESC O に英字が続く形式。
   OA: 'up',
   OB: 'down',
   OC: 'right',
@@ -557,6 +662,7 @@ const keyName: Record<string, string> = {
   OF: 'end',
   OH: 'home',
   /* xterm/rxvt ESC [ number ~ */
+  // xterm と rxvt の、ESC [ に数値と ~ が続く形式。
   '[1~': 'home',
   '[2~': 'insert',
   '[3~': 'delete',
@@ -570,6 +676,7 @@ const keyName: Record<string, string> = {
   '[7~': 'home',
   '[8~': 'end',
   /* rxvt keys with modifiers */
+  // rxvt の修飾キー付き入力。
   '[a': 'up',
   '[b': 'down',
   '[c': 'right',
@@ -596,23 +703,30 @@ const keyName: Record<string, string> = {
   '[7^': 'home',
   '[8^': 'end',
   /* misc. */
+  // その他のキー。
   '[Z': 'tab',
 };
 
 export const nonAlphanumericKeys = [
   // Filter out single-character values (digits, operators from numpad) since
   // those are printable characters that should produce input
+  // テンキーの数字や演算子のように1文字だけの値は一覧から除く。
+  // これらは入力文字として扱う必要がある。
   ...Object.values(keyName).filter((v) => v.length > 1),
   // escape and backspace are assigned directly in parseKeypress (not via the
   // keyName map), so the spread above misses them. Without these, ctrl+escape
   // via Kitty/modifyOtherKeys leaks the literal word "escape" as input text
   // (input-event.ts:58 assigns keypress.name when ctrl is set).
+  // escape と backspace は keyName の表を経由せず parseKeypress が直接割り当てるため、上の展開だけでは漏れる。
+  // ここに加えないと、Kitty や modifyOtherKeys での Ctrl+Esc が escape という文字列を入力してしまう。
+  // Ctrl が有効なとき、input-event.ts の58行目が keypress.name を入力文字列に使うため。
   'escape',
   'backspace',
   'wheelup',
   'wheeldown',
   'mouse',
   // Kitty keyboard protocol functional keys (F13-F35) not in keyName map
+  // keyName の表にない Kitty キーボードプロトコルのファンクションキー F13～F35。
   'f13',
   'f14',
   'f15',
@@ -680,6 +794,11 @@ const isCtrlKey = (code: string): boolean => {
  * sequences can't express super — it only arrives via kitty keyboard
  * protocol (CSI u) or xterm modifyOtherKeys.
  */
+// XTerm 形式の修飾値を各フラグに分ける。
+// 基準値 1 に、Shift は 1、Alt は 2、Ctrl は 4、Super は 8 を加える。
+// ここで meta は Alt または Option を表す。
+// super は独立した値で、macOS の Command や Windows キーに当たる。
+// 古い端末シーケンスの多くは super を表現できず、Kitty の CSI u または xterm の modifyOtherKeys でのみ届く。
 function decodeModifier(modifier: number): {
   shift: boolean;
   meta: boolean;
@@ -704,17 +823,23 @@ function decodeModifier(modifier: number): {
  * a CJK character arriving as CSI u (e.g. ESC[19968u for U+4E00) could not
  * be restored as insertable text.
  */
+// `keycode` が機能キーではなく表示可能な文字を表すかどうか。
 function isPrintableTextCodepoint(keycode: number): boolean {
   // C0 controls and DEL
+  // C0 制御文字と DEL。
   if (keycode < 32 || keycode === 127) return false;
   // C1 controls
+  // C1 制御文字
   if (keycode >= 128 && keycode <= 159) return false;
   // Lone surrogates are not valid text
+  // ペアになっていないサロゲートは有効なテキストではない。
   if (keycode >= 0xd800 && keycode <= 0xdfff) return false;
   if (keycode > 0x10ffff) return false;
   // Kitty functional keys live in the low Private Use Area (57344–57498);
   // those are matched explicitly above, and the rest of the block must stay
   // unmapped rather than decode to an invisible PUA character.
+  // Kitty の機能キーには私用領域の下位（57344～57498）が割り当てられている。
+  // 上で明示したキー以外は未割り当てのままにし、見えない私用文字としてデコードしない。
   if (keycode >= 57344 && keycode <= 57498) return false;
   return true;
 }
@@ -726,6 +851,9 @@ function isPrintableTextCodepoint(keycode: number): boolean {
  * Numpad codepoints are from Unicode Private Use Area, defined at:
  * https://sw.kovidgoyal.net/kitty/keyboard-protocol/#functional-key-definitions
  */
+// modifyOtherKeys と CSI u のキーコードからキー名を求める。
+// ASCII のキーコードと Kitty の機能キーの両方に対応する。
+// テンキーの定義はリンク先の Kitty 仕様にあり、Unicode の私用領域を使う。
 function keycodeToName(keycode: number): string | undefined {
   switch (keycode) {
     case 9:
@@ -739,6 +867,8 @@ function keycodeToName(keycode: number): string | undefined {
     case 127:
       return 'backspace';
     // Kitty keyboard protocol numpad keys (KP_0 through KP_9)
+    // Kitty キーボードプロトコルのテンキーの数字。
+    // KP_0 から KP_9 まで。
     case 57399:
       return '0';
     case 57400:
@@ -774,7 +904,8 @@ function keycodeToName(keycode: number): string | undefined {
     case 57415: // KP_EQUAL
       return '=';
     // Kitty KP navigation and separator keys
-    case 57416: // KP_SEPARATOR (typically comma on numpad)
+    // Kitty のテンキーの移動キーと区切りキー。
+    case 57416: // KP_SEPARATOR (typically comma on numpad)（テンキーの区切りキー。通常はカンマ。）
       return ',';
     case 57417: // KP_LEFT
       return 'left';
@@ -796,9 +927,10 @@ function keycodeToName(keycode: number): string | undefined {
       return 'insert';
     case 57426: // KP_DELETE
       return 'delete';
-    case 57427: // KP_BEGIN (numpad 5 without NumLock)
+    case 57427: // KP_BEGIN (numpad 5 without NumLock)（NumLock が無効なときのテンキーの 5。）
       return 'clear';
     // Lock keys, Print Screen, Pause, Menu — swallow (no text output)
+    // ロックキー、Print Screen、Pause、Menu は入力文字を生成しないので、ここで消費する。
     case 57358: // CAPS_LOCK
     case 57359: // SCROLL_LOCK
     case 57360: // NUM_LOCK
@@ -807,6 +939,7 @@ function keycodeToName(keycode: number): string | undefined {
     case 57363: // MENU
       return undefined;
     // Function keys F13-F35
+    // ファンクションキー F13～F35。
     case 57376:
       return 'f13';
     case 57377:
@@ -856,6 +989,8 @@ function keycodeToName(keycode: number): string | undefined {
     // Modifier-only keys — swallow (no text output). These fire when a
     // modifier key is pressed/released alone under Kitty keyboard protocol
     // with report-all-keys or report-associated-text flags.
+    // 単独の修飾キー入力は文字を生成しないので、ここで消費する。
+    // Kitty の report-all-keys または report-associated-text フラグを有効にすると、修飾キーだけを押したり離したりしたときにも通知される。
     case 57428: // LEFT_SHIFT
     case 57429: // LEFT_CONTROL
     case 57430: // LEFT_ALT
@@ -871,12 +1006,15 @@ function keycodeToName(keycode: number): string | undefined {
       return undefined;
     default:
       // Printable ASCII characters
+      // 表示可能な ASCII 文字
       if (keycode >= 32 && keycode <= 126) {
         return String.fromCharCode(keycode).toLowerCase();
       }
       // Printable non-ASCII text codepoints (CJK, accented letters, emoji, …).
       // Returned as-is — unlike ASCII letters there is no lowercase base form
       // for the CSI u encoding to normalize to.
+      // 漢字などの CJK 文字、アクセント付き文字、絵文字など、印字可能な非 ASCII のコードポイントはそのまま返す。
+      // CSI u 形式の ASCII 英字のように小文字に正規化しない。
       if (isPrintableTextCodepoint(keycode)) {
         return String.fromCodePoint(keycode);
       }
@@ -902,9 +1040,13 @@ export type ParsedKey = {
 /** A terminal response sequence (DECRPM, DA1, OSC reply, etc.) parsed
  *  out of the input stream. Not user input — consumers should dispatch
  *  to a response handler. */
+// 入力ストリームから取り出した端末応答。
+// DECRPM、DA1、OSC の応答などが該当する。
+// 利用側はキー入力として扱わず、応答ハンドラーに渡す。
 export type ParsedResponse = {
   kind: 'response';
   /** Raw escape sequence bytes, for debugging/logging */
+  // デバッグやログ記録に使う、エスケープシーケンスの生バイト。
   sequence: string;
   response: TerminalResponse;
 };
@@ -912,22 +1054,34 @@ export type ParsedResponse = {
 /** SGR mouse event with coordinates. Emitted for clicks, drags, and
  *  releases (wheel events remain ParsedKey). col/row are 1-indexed
  *  from the terminal sequence (CSI < btn;col;row M/m). */
+// 座標付きの SGR マウスイベント。
+// クリック、ドラッグ、解放を表す。
+// ホイールは引き続き ParsedKey で扱う。
+// 列と行は端末シーケンスと同じく 1 から数える。
 export type ParsedMouse = {
   kind: 'mouse';
   /** Raw SGR button code. Low 2 bits = button (0=left,1=mid,2=right),
    *  bit 5 (0x20) = drag/motion, bit 6 (0x40) = wheel. */
+  // SGR の生のボタンコード。
+  // 下位 2 ビットがボタンを示し、0 が左、1 が中、2 が右。
+  // ビット 5（0x20）はドラッグや移動、ビット 6（0x40）はホイール。
   button: number;
   /** 'press' for M terminator, 'release' for m terminator */
+  // 終端が M なら press、m なら release。
   action: 'press' | 'release';
   /** 1-indexed column (from terminal) */
+  // 端末から受け取った、1 から始まる列番号。
   col: number;
   /** 1-indexed row (from terminal) */
+  // 端末から受け取った、1 から始まる行番号。
   row: number;
   sequence: string;
 };
 
 /** Everything that can come out of the input parser: a user keypress/paste,
  *  a mouse click/drag event, or a terminal response to a query we sent. */
+// 入力パーサーが返す全種類。
+// ユーザーのキー入力や貼り付け、マウスのクリックやドラッグ、こちらからの問い合わせに対する端末応答。
 export type ParsedInput = ParsedKey | ParsedMouse | ParsedResponse;
 
 /**
@@ -935,12 +1089,18 @@ export type ParsedInput = ParsedKey | ParsedMouse | ParsedResponse;
  * mouse event or if it's a wheel event (wheel stays as ParsedKey for the
  * keybinding system). Button bit 0x40 = wheel, bit 0x20 = drag/motion.
  */
+// SGR マウスシーケンスを ParsedMouse に変換する。
+// マウス以外とホイールは null を返す。
+// ホイールはキー割り当てで処理するため ParsedKey として残す。
+// ボタンの 0x40 はホイール、0x20 はドラッグや移動を表す。
 function parseMouseEvent(s: string): ParsedMouse | null {
   const match = SGR_MOUSE_RE.exec(s);
   if (!match) return null;
   const button = parseInt(match[1]!, 10);
   // Wheel events (bit 6 set, low bits 0/1 for up/down) stay as ParsedKey
   // so the keybinding system can route them to scroll handlers.
+  // ビット 6 が立つホイールイベントは ParsedKey のままにし、キー割り当てを介してスクロールハンドラーに渡す。
+  // 下位ビットの 0 と 1 が上と下を示す。
   if ((button & 0x40) !== 0) return null;
   return {
     kind: 'mouse',
@@ -975,22 +1135,34 @@ function parseKeypress(s: string = ''): ParsedKey {
   // Example: ESC[13;2u = Shift+Enter, ESC[27u = Escape (no modifiers)
   // Extended Kitty format: ESC[keycode:alternate;modifier:event_type u
   // Example: ESC[57404:53;129:1u = numpad 5 with NumLock (modifier 129 = 1+128)
+  // Kitty キーボードプロトコルの CSI u を処理する。
+  // 例は Shift+Enter と修飾キーなしの Esc。
+  // 拡張形式には代替キーコードとイベント種別も入る。
+  // 最後の例は NumLock が有効なテンキーの 5 で、修飾値 129 は 1 と 128 の和。
   let match: RegExpExecArray | null;
   if ((match = CSI_U_RE.exec(s))) {
     // Extract primary value from colon-separated sub-fields
     // e.g., "57404:53" → 57404 (keycode), "129:1" → 129 (modifier)
+    // コロンで区切られた各グループの先頭を取る。
+    // 例ではキーコードを 57404、修飾値を 129 として取り出す。
     const codepointStr = match[1]!.split(':')[0]!;
     const codepoint = parseInt(codepointStr, 10);
     // Modifier defaults to 1 (no modifiers) when not present.
     // Strip colon sub-fields (event_type) from modifier param too.
+    // 修飾値を省略した場合の既定は 1 で、修飾キーなしを示す。
+    // 修飾値についてもコロンの後のイベント種別を除く。
     const modifierStr = match[2] ? match[2].split(':')[0]! : '1';
     let modifier = parseInt(modifierStr, 10);
     // Strip the NumLock bit (bit 7, value 128). Kitty encodes NumLock state
     // in modifier bit 7: NumLock ON → modifier += 128. e.g., no other mods +
     // NumLock = 1 + 128 = 129. This bit is informational only — we don't want
     // it to pollute shift/ctrl/meta/super detection.
+    // NumLock を示すビット 7（128）を取り除く。
+    // Kitty は NumLock が有効な場合に修飾値に 128 を加えるので、ほかに修飾がなければ 129 になる。
+    // この値は状態を示すだけで、Shift、Ctrl、Meta、Super の検出には影響させない。
     modifier = modifier & ~128;
     // Also strip Caps Lock bit (bit 6, value 64) for the same reason.
+    // 同じ理由で、Caps Lock を示すビット 6（64）も取り除く。
     modifier = modifier & ~64;
     const mods = decodeModifier(modifier);
     const name = keycodeToName(codepoint);
@@ -1012,6 +1184,8 @@ function parseKeypress(s: string = ''): ParsedKey {
   // Handle xterm modifyOtherKeys: ESC [ 27 ; modifier ; keycode ~
   // Must run before FN_KEY_RE — FN_KEY_RE only allows 2 params before ~ and
   // would leave the tail as garbage if it partially matched.
+  // xterm の modifyOtherKeys を処理する。
+  // FN_KEY_RE は ~ の前にパラメーターを2つまでしか受け取らず、部分一致すると末尾の不要な文字が残るため、そちらより先に処理する。
   if ((match = MODIFY_OTHER_KEYS_RE.exec(s))) {
     const mods = decodeModifier(parseInt(match[1]!, 10));
     const name = keycodeToName(parseInt(match[2]!, 10));
@@ -1036,11 +1210,16 @@ function parseKeypress(s: string = ''): ParsedKey {
   // + direction while ignoring modifier bits (Shift=0x04, Meta=0x08,
   // Ctrl=0x10) — modified wheel events (e.g. Ctrl+scroll, button=80)
   // should still be recognized as wheelup/wheeldown.
+  // SGR のホイール操作を扱う。
+  // クリック、ドラッグ、解放は先に parseMouseEvent が ParsedMouse として通知するため、ここには来ない。
+  // 0x43 でビット 6、1、0 を取り出し、修飾キーのビット（Shift は 0x04、Meta は 0x08、Ctrl は 0x10）を除いてホイールと方向を判定する。
+  // Ctrl を押したスクロール（ボタン値 80）なども上下のホイールとして認識できる。
   if ((match = SGR_MOUSE_RE.exec(s))) {
     const button = parseInt(match[1]!, 10);
     if ((button & 0x43) === 0x40) return createNavKey(s, 'wheelup', false);
     if ((button & 0x43) === 0x41) return createNavKey(s, 'wheeldown', false);
     // Shouldn't reach here (parseMouseEvent catches non-wheel) but be safe
+    // ホイール以外は parseMouseEvent が処理するため通常は届かないが、念のため扱う。
     return createNavKey(s, 'mouse', false);
   }
 
@@ -1049,6 +1228,10 @@ function parseKeypress(s: string = ''): ParsedKey {
   // Button bits match SGR: 0x40 = wheel, low bit = direction. Non-wheel
   // X10 events (clicks/drags) are swallowed here — we only enable mouse
   // tracking in alt-screen and only need wheel for ScrollBox.
+  // X10 マウスは CSI M の後にボタン、列、行をそれぞれ 32 加算した生バイトで送る。
+  // DECSET 1006 の SGR 形式を受け付けず、1000 や 1002 に応じる端末で使われる旧形式。
+  // ボタンのビットは SGR と共通で、0x40 がホイール、下位ビットが方向を示す。
+  // マウス追跡を有効にするのは代替画面だけで、ScrollBox が必要とするのはホイールなので、X10 のクリックやドラッグはここで消費する。
   if (s.length === 6 && s.startsWith('\x1b[M')) {
     const button = s.charCodeAt(3) - 32;
     if ((button & 0x43) === 0x40) return createNavKey(s, 'wheelup', false);
@@ -1068,6 +1251,13 @@ function parseKeypress(s: string = ''): ParsedKey {
   // real {name:'tab', alt:true}, and handlers that test `key.name === 'tab'`
   // without checking modifiers (ghost-text acceptance in InputPrompt, the
   // ModelDialog persist toggle, several dialogs) would start firing on it.
+  // Kitty キーボードプロトコルや modifyOtherKeys のない端末では、Alt とほかのキーの組み合わせを ESC 付きで表す。
+  // Option を Meta として使う設定のターミナル.app では、Option+Enter が ESC＋CR になる。
+  // Enter が CRLF の端末では ESC＋CR＋LF が届く。
+  // これらを拾わないと、下の META_KEY_CODE_RE は ESC と英数字だけを対象にするので、名前のない挿入可能なキーとして扱われ、まとめて届いた入力を送信する経路に入ってしまう。
+  // 単独の CRLF は parseKeypress より前に CR に正規化される。
+  // ESC＋Tab はここで名前を付けない。
+  // Alt 付きの tab にすると、修飾キーを調べずキー名だけを見る InputPrompt の補完候補の確定、ModelDialog の永続化切り替えなどが Option+Tab で発動するため。
   if (s === '\r' || s === '\x1b\r' || s === '\x1b\r\n') {
     key.name = 'return';
     key.meta = s.charAt(0) === '\x1b';
@@ -1108,6 +1298,8 @@ function parseKeypress(s: string = ''): ParsedKey {
     // Legacy terminal input does not carry modifier metadata for printable
     // punctuation. Preserve the emitted character as the key name so
     // punctuation shortcuts (for example `?`) can still be matched.
+    // 従来の端末では、印字可能な句読点や記号に修飾キーのメタデータが付かない。
+    // ? などのショートカットを照合できるよう、端末が送った文字をキー名として残す。
     key.name = s;
   } else if ((parts = META_KEY_CODE_RE.exec(s))) {
     key.name = parts[1]!.toLowerCase();
@@ -1138,6 +1330,7 @@ function parseKeypress(s: string = ''): ParsedKey {
   }
 
   // iTerm in natural text editing mode
+  // iTerm のナチュラルテキスト編集モード。
   if (key.raw === '\x1Bb') {
     key.meta = true;
     key.name = 'left';

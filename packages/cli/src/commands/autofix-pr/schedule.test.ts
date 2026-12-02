@@ -72,6 +72,8 @@ describe('runSchedule', () => {
     process.env['QWEN_CODE_SESSION_ID'] = 'session-a';
     // The suite runs under `qwen serve` too: a terminal session is the case
     // without the marker, so no ambient value may speak for it.
+    // このテスト群は qwen serve の下でも実行する。
+    // 端末のセッションを表すのはマーカーがない状態なので、環境にある値に結果を左右させない。
     savedServe = process.env['QWEN_CODE_SERVE'];
     delete process.env['QWEN_CODE_SERVE'];
     process.chdir(repo);
@@ -122,6 +124,7 @@ describe('runSchedule', () => {
       task: task.task,
     });
     // --again preserves --in-place and options under a new task id.
+    // --again は新しいタスク ID の下で --in-place と各オプションを引き継ぐ。
     const again = runSchedule({ pr: 7, again: true });
     expect(again.task).not.toBe(task.task);
     expect(again).toMatchObject({
@@ -220,6 +223,8 @@ describe('runSchedule', () => {
     });
     // A resume in a daemon session prints the same pair: the task it replaces
     // is still bound there.
+    // デーモンセッションで再開したときも同じ2項目を出力する。
+    // 置き換えるタスクはまだそのセッションにひも付いているため。
     const again = runSchedule({ pr: 7, again: true });
     expect(again).toMatchObject({ durable: true, sessionMode: 'current' });
   });
@@ -265,6 +270,7 @@ describe('runSchedule', () => {
       prompt: `Run /autofix-pr tick o/r#7 --task ${again.task} --no-reply --no-resolve`,
     });
     // The task made from the first output answers stop from now on.
+    // 以後 stop の問い合わせに答えるのは、最初の出力から作成したタスク。
     expect(again.task).not.toBe(first.task);
     expect(state().watch).toEqual({
       every: 5,
@@ -292,6 +298,8 @@ describe('runSchedule', () => {
       /no instructions file/,
     );
     // Only a regular file is read: a FIFO there would block.
+    // 通常ファイルだけを読む。
+    // そこに FIFO があると読み取りが停止する。
     mkdirSync(paths.instructionsPath);
     expect(() => runSchedule({ pr: 7, instructions: true })).toThrow(
       /not a regular file/,
@@ -317,6 +325,7 @@ describe('runSchedule', () => {
   it('prints nothing of the recorded task but its options, and schedules no watch cleanup ended', () => {
     // A field the file holds beyond the four (a newer CLI's, or planted)
     // never reaches the task, and is not written back.
+    // ファイルに4つの既知フィールド以外の値があっても、新版の CLI が追加したものか後から挿入したものかにかかわらず、タスクには渡さずファイルにも書き戻さない。
     writeFileSync(
       paths.statePath,
       JSON.stringify({
@@ -363,6 +372,7 @@ describe('runSchedule', () => {
     write({ authorCanPush: false });
     expect(() => runSchedule({ pr: 7 })).toThrow(/only --once or --audit/);
     // A state that does not say the author can push gives no permission.
+    // 作成者がプッシュできると状態に明記されていなければ、許可があるとは判断しない。
     write({ authorCanPush: undefined });
     expect(() => runSchedule({ pr: 7 })).toThrow(/only --once or --audit/);
     expect(state().watch).toBeUndefined();

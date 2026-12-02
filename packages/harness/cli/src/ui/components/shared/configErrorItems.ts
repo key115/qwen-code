@@ -15,6 +15,7 @@ export const ERROR_KEY_PREFIX = '__error__:';
  * Build a map of warning-severity errors keyed by name, for ⚠ indicator display
  * on normal list items.
  */
+// 通常の一覧項目に警告印を付けるため、警告レベルのエラーを名前で引ける対応表を作る。
 export function buildWarningsByName(
   errors: readonly ConfigLoadError[],
 ): Map<string, ConfigLoadError> {
@@ -34,6 +35,8 @@ export function buildWarningsByName(
  * @param getTabKeyForSource - maps a ConfigLoadError.source string to the
  *   browser's tab key (each browser has its own source→tab mapping).
  */
+// 読み込み時の致命的なエラーのうち、警告以外で現在の出典タブに属するものから灰色の一覧項目を作る。
+// getTabKeyForSource は ConfigLoadError.source を、その一覧画面固有のタブキーに変換する。
 export function buildErrorListItems(
   errors: readonly ConfigLoadError[],
   activeSourceTab: string,
@@ -63,6 +66,8 @@ export function buildErrorListItems(
  * ConfigErrorDetailView. Returns true if the item was an error item
  * (consumed the keypress), false otherwise.
  */
+// __error__: で始まる項目で Enter が押されたら ConfigErrorDetailView を開く。
+// エラー項目としてキー入力を消費した場合は true、それ以外は false を返す。
 export function handleErrorItemKeyPress(
   itemKey: string,
   errors: readonly ConfigLoadError[],

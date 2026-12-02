@@ -50,6 +50,14 @@ import {
  *   normal turn plus a model-only note describing what did not run, so the
  *   text is never silently dropped.
  */
+// 非対話スラッシュコマンドの結果を表す判別可能な共用体。
+// - `query`：内容をプロンプトとしてモデルに送る。
+// - `direct_output`：モデル推論を行わず、結果を直接表示する（例：
+// 別セッションで実行するスキル）。
+// - `unknown_command_fallback`：入力はコマンドの
+// 形式だが解決できなかった。呼び出し元は元の入力を通常の
+// ターンとしてモデルに渡し、何が実行されなかったかをモデルだけに知らせる。
+// 入力を無言で捨てない。
 export type NonInteractiveSlashResult =
   | {
       type: 'query';
@@ -125,12 +133,21 @@ export async function getNonInteractiveBridgeSlashCommandDecision(
  * @throws {FatalInputError} if the command result is not supported in
  *   non-interactive mode.
  */
+// 非対話環境でスラッシュコマンドを処理する。
+// 戻り値：出力せずに終了するものを含め、認識したすべてのスラッシュコマンドに
+// 結果を返す。入力がスラッシュコマンドでないか、コマンド名のトークンを
+// 持たない場合だけ `undefined` を返す。
+// 例外：{FatalInputError}：非対話モードがコマンドの結果に
+// 対応していない場合。
 
 /**
  * Creates a CommandService for the non-interactive path.
  * Includes SkillCommandLoader so that skill slash commands (e.g. /my-skill)
  * are properly resolved and preprocessed in -p mode, matching TUI behaviour.
  */
+// 非対話経路で使う CommandService を作る。
+// -p モードでも TUI と同じようにスキルのスラッシュコマンド（例：
+// /my-skill）を解決・前処理できるよう、SkillCommandLoader を含める。
 export async function createNonInteractiveCommandService(
   config: Config,
   signal: AbortSignal,
@@ -209,6 +226,7 @@ export const handleSlashCommand = async (
       }
 
       // Not used by custom commands but may be in the future.
+      // 現在はカスタムコマンドで利用していないが、将来利用する可能性がある。
       const sessionStats: SessionStatsState = {
         sessionId: config?.getSessionId(),
         sessionStartTime: new Date(),
@@ -277,6 +295,9 @@ export const handleSlashCommand = async (
           // SkillCommandLoader returns 'tool' for forked skills.
           // In non-interactive mode, return the postSubmitPrompt as the query
           // so the model can invoke the Skill tool during conversation.
+          // 別セッションで実行するスキルでは SkillCommandLoader が 'tool' を返す。
+          // 非対話モードでは postSubmitPrompt をクエリとして返し、
+          // 会話中にモデルが Skill ツールを呼び出せるようにする。
           if (result.postSubmitPrompt) {
             return {
               type: 'query',
@@ -295,6 +316,8 @@ export const handleSlashCommand = async (
         case 'local_command_result':
           // Fork skills and local commands executed directly — return their
           // result without starting a model query.
+          // 別セッションで実行するスキルとローカルコマンドはすでに直接実行しているので、
+          // モデルへの問い合わせを始めず結果を返す。
           return {
             type: 'direct_output',
             resultText: result.text,
@@ -307,6 +330,12 @@ export const handleSlashCommand = async (
           // occur because of bypass permissions mode.
           // This ensures that if a command *does* request confirmation (e.g.
           // in the future with more granular permissions), it's handled appropriately.
+          // この結果は、コマンドがシェルコマンドの実行確認を求めたことを示す。
+          // 現時点の非対話モードでは 'bypass permissions mode
+          // ' が有効な場合以外は ShellTool 自体が除外される。有効な場合は確認を
+          // 省くため、実際に確認が発生することはない。
+          // 将来、より細かい権限設定などでコマンドが
+          // 確認を求めた場合にも、適切に処理できるようにする。
           throw new FatalInputError(
             'Exiting due to a confirmation prompt requested by the command.',
           );

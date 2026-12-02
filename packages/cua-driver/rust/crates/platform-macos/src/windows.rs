@@ -2,6 +2,11 @@
 //!
 //! Uses the C-level CGWindowListCopyWindowInfo API which returns a CFArray
 //! of CFDictionary objects describing each window.
+//!
+//! CGWindowList API を使って macOS のウィンドウを列挙する。
+//!
+//! C API の CGWindowListCopyWindowInfo を使う。各ウィンドウの
+//! 情報を表す CFDictionary を要素とする CFArray が返る。
 
 use serde::{Deserialize, Serialize};
 
@@ -25,6 +30,9 @@ pub struct WindowInfo {
     pub is_on_screen: bool,
     /// Active Space on the display WindowServer associates with this window.
     /// This can differ between windows when displays use independent Spaces.
+    ///
+    /// このウィンドウに WindowServer が対応付けたディスプレイで、現在アクティブな操作スペース。
+    /// ディスプレイごとに独立した操作スペースを使う場合、ウィンドウごとに異なり得る。
     pub current_space_id: Option<u64>,
     pub on_current_space: Option<bool>,
     pub space_ids: Option<Vec<u64>>,
@@ -41,6 +49,10 @@ pub(crate) struct WindowEnumeration {
 // shadow the Apple-namespaced constant references in any future code that
 // re-introduces them. Mirrors platform-windows::uia/windows_enum.rs which uses
 // the same allow for UIA_* constants.
+// ── CGWindow のオプションフラグ ── Apple の公開ヘッダーと一致させるため、
+// kCG* は Apple 標準の表記を保つ。グローバル定数を大文字にする lint に従って KCG_... に
+// 変えると、将来 Apple の定数を再導入したとき、その参照先が意図せず同名の定数に隠れる。
+// UIA_* 定数のため同じ lint を許している platform-windows::uia/windows_enum.rs にそろえる。
 #[allow(non_upper_case_globals)]
 const kCGWindowListExcludeDesktopElements: u32 = 16;
 #[allow(non_upper_case_globals)]
@@ -55,6 +67,13 @@ const kCGNullWindowID: u32 = 0;
 // is to dump via `osascript` or use the Objective-C runtime.
 //
 // For the initial version we use the `core-foundation` crate + direct C linkage.
+// ── 内部の CGWindowInfo の解析 ──
+//
+// `system_profiler` の問題を避けるために、plist に似た構造を
+// 返す `CGWindowListCopyWindowInfo` を使う。クロスコンパイルにも対応し
+// やすい簡単な方法は、`osascript` で出力するか Objective-C ランタイムを使うこと。
+//
+// 初版では `core-foundation` クレートと C への直接リンクを使う。
 
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
@@ -65,6 +84,8 @@ extern "C" {
 }
 
 /// Enumerate all windows (including off-screen).
+///
+/// 画面外も含めてすべてのウィンドウを列挙する。
 pub fn all_windows() -> Vec<WindowInfo> {
     all_windows_with_space_snapshot().windows
 }
@@ -74,6 +95,8 @@ pub(crate) fn all_windows_with_space_snapshot() -> WindowEnumeration {
 }
 
 /// Enumerate only on-screen windows.
+///
+/// 画面に表示されているウィンドウだけを列挙する。
 pub fn visible_windows() -> Vec<WindowInfo> {
     visible_windows_with_space_snapshot().windows
 }
@@ -94,12 +117,23 @@ pub(crate) fn visible_windows_with_space_snapshot() -> WindowEnumeration {
 /// and off identity lookup is what lets
 /// `get_window_state` tell "no such window" apart from "exists, but is not a
 /// layer-0 window" (issue #2237).
+///
+/// [`all_windows`] が非表示にする補助レイヤー（`layer != 0`）も
+/// 含め、すべての CGWindow レイヤーのウィンドウを列挙する。
+///
+/// 識別情報の検索と監視対象の生存確認では全レイヤーを対象とする。一般向けの一覧で
+/// ツールチップ、Dock、すべての NSMenu まで公開すると利用側の負担になるため、
+/// そちらは絞り込む。これにより `get_window_state` は「そのウィンドウが
+/// 存在しない」と「存在するがレイヤー 0 ではない」を区別できる（issue #2237）。
 pub(crate) fn all_windows_any_layer() -> Vec<WindowInfo> {
     enumerate_windows(kCGWindowListExcludeDesktopElements, LayerFilter::AnyLayer).windows
 }
 
 /// Visible stacking order must come from the on-screen query: the all-window
 /// query can report a different order even for rows marked on-screen.
+///
+/// 表示中の重なり順は画面上のウィンドウを調べる問い合わせから取得する。
+/// 全ウィンドウの問い合わせは、表示中と記録された行についても順序が異なる場合がある。
 pub(crate) fn visible_windows_any_layer() -> Vec<WindowInfo> {
     enumerate_windows(
         kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
@@ -142,6 +176,9 @@ pub(crate) fn match_ax_window(
 
 /// Supplement an explicitly requested application's visible AX dialogs only.
 /// This is discovery evidence, not authorization for an input route.
+///
+/// 明示的に指定されたアプリの、表示中の AX ダイアログだけを補う。
+/// 発見の根拠にはなるが、入力経路を許可する根拠にはしない。
 pub(crate) fn append_visible_dialogs(
     windows: &mut Vec<WindowInfo>,
     pid: i32,
@@ -160,6 +197,8 @@ pub(crate) fn append_visible_dialogs(
     let query = crate::input::skylight::SpaceQuery::new();
     // z_index is normalized using the total row count of one CG snapshot.
     // Rebuild the whole PID list so old and new rows use the same scale.
+    // z_index は1つの CG スナップショットの総行数で正規化する。
+    // 新旧の行で同じ尺度を使うよう、その PID の一覧全体を作り直す。
     *windows = discovered_pid_windows(all_windows_any_layer(), pid, on_screen_only, &ids);
     for window in windows.iter_mut() {
         if let Some(query) = &query {
@@ -189,11 +228,17 @@ fn discovered_pid_windows(
 }
 
 /// Which CGWindow layers an enumeration admits.
+///
+/// 列挙対象とする CGWindow のレイヤー。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LayerFilter {
     /// Normal application windows — the base discovery list.
+    ///
+    /// 一般のアプリケーションウィンドウ。標準の一覧で対象とする。
     ZeroOnly,
     /// Every layer, accessory windows included.
+    ///
+    /// 補助ウィンドウも含む全レイヤー。
     AnyLayer,
 }
 
@@ -230,6 +275,7 @@ fn enumerate_windows(options: u32, layers: LayerFilter) -> WindowEnumeration {
     for (idx, item) in raw.iter().enumerate() {
         let item = *item;
         // Each item should be a CFDictionary.
+        // 各項目は CFDictionary のはず。
         let dict_type = CFDictionary::<*const c_void, *const c_void>::type_id();
         if unsafe { CFGetTypeID(item) } != dict_type {
             continue;
@@ -239,6 +285,7 @@ fn enumerate_windows(options: u32, layers: LayerFilter) -> WindowEnumeration {
             unsafe { CFDictionary::wrap_under_get_rule(item as _) };
 
         // Helper: get number from dict by key string.
+        // キーの文字列を指定し、辞書から数値を取得する補助関数。
         let get_num = |key: &str| -> i64 {
             let k = CFString::new(key);
             dict.find(k.as_concrete_TypeRef() as *const c_void)
@@ -289,11 +336,13 @@ fn enumerate_windows(options: u32, layers: LayerFilter) -> WindowEnumeration {
         let is_on_screen = get_bool("kCGWindowIsOnscreen");
 
         // Only include layer-0 windows, unless the caller asked for every layer.
+        // 全レイヤーを指定されない限り、レイヤー 0 のウィンドウだけを含める。
         if layer != 0 && layers == LayerFilter::ZeroOnly {
             continue;
         }
 
         // Parse bounds dict.
+        // 境界を表す辞書を解析する。
         let bounds = {
             let bk = CFString::new("kCGWindowBounds");
             dict.find(bk.as_concrete_TypeRef() as *const c_void)
@@ -325,6 +374,7 @@ fn enumerate_windows(options: u32, layers: LayerFilter) -> WindowEnumeration {
         };
 
         // z_index: CGWindowList front-to-back → assign reverse index.
+        // z_index は、CGWindowList の前面から背面への列挙順を逆向きの添字に変換して割り当てる。
         let z_index = z_index_from_front_to_back(total, idx);
 
         results.push(WindowInfo {
@@ -417,6 +467,11 @@ fn get_bounds_num(
 ///
 /// Returns `None` only when WindowServer has no record of the id at all —
 /// which is precisely the "closed or fabricated window_id" signal callers need.
+///
+/// すべてのレイヤーから CGWindowID でウィンドウを探す。
+///
+/// WindowServer にその ID の記録が一切ない場合だけ `None` を返す。呼び出し元が
+/// 判別したい、閉じたウィンドウまたは実在しない window_id の目印となる。
 pub fn window_info_by_id(window_id: u32) -> Option<WindowInfo> {
     all_windows_any_layer()
         .into_iter()
@@ -433,30 +488,49 @@ pub(crate) fn window_on_current_space_by_id(window_id: u32) -> Option<bool> {
 ///
 /// Returns `None` if the window is not currently known to WindowServer
 /// (e.g. it was closed or the window_id is stale).
+///
+/// CGWindowID を指定してウィンドウの境界を調べる。
+///
+/// ウィンドウが閉じた、または window_id が古いなど、WindowServer が
+/// 現在そのウィンドウを認識していなければ `None` を返す。
 pub fn window_bounds_by_id(window_id: u32) -> Option<WindowBounds> {
     window_info_by_id(window_id).map(|w| w.bounds)
 }
 
 /// Who owns a requested CGWindowID, as seen by a caller that asked about `pid`.
+///
+/// `pid` を指定した呼び出し元から見て、要求された CGWindowID を誰が所有するか。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WindowOwner {
     /// The window exists and `pid` owns it.
+    ///
+    /// ウィンドウが存在し、`pid` が所有している。
     SamePid,
     /// The window exists, but a different process owns it. macOS hosts a
     /// sandboxed app's Open/Save panel in
     /// `com.apple.appkit.xpc.openAndSavePanelService`, so the panel's
     /// CGWindowID belongs to that service and not to the app that opened it
     /// (issue #2237).
+    ///
+    /// ウィンドウは存在するが、所有者は別のプロセス。macOS はサンドボックス内アプリの
+    /// 「開く・保存」パネルを `com.apple.appkit.xpc.openAndSavePanelService` でホストするため、
+    /// パネルの CGWindowID の所有者は、開いたアプリではなくこのサービスとなる（issue #2237）。
     ForeignPid {
         owner_pid: i32,
         owner_app_name: String,
     },
     /// WindowServer has no record of the id — closed, stale, or fabricated.
+    ///
+    /// WindowServer にその ID の記録がない。ウィンドウが
+    /// 閉じたか、古い ID または実在しない ID である。
     Unknown,
 }
 
 /// Pure form of [`resolve_window_owner`] over an already-enumerated window
 /// list, so the ownership decision is testable without a WindowServer.
+///
+/// 列挙済みのウィンドウ一覧だけを使う、副作用のない [`resolve_window_owner`]。
+/// 所有者の判定を WindowServer なしでテストできる。
 pub fn resolve_window_owner_in(windows: &[WindowInfo], pid: i32, window_id: u32) -> WindowOwner {
     match windows.iter().find(|w| w.window_id == window_id) {
         None => WindowOwner::Unknown,
@@ -470,11 +544,16 @@ pub fn resolve_window_owner_in(windows: &[WindowInfo], pid: i32, window_id: u32)
 
 /// Resolve whether `pid` really owns `window_id`. Blocking (one CGWindowList
 /// enumeration).
+///
+/// `pid` が実際に `window_id` を所有するかを確認する。
+/// CGWindowList を1回列挙するブロッキング処理。
 pub fn resolve_window_owner(pid: i32, window_id: u32) -> WindowOwner {
     resolve_window_owner_in(&all_windows_any_layer(), pid, window_id)
 }
 
 /// Select the best window_id for a pid.
+///
+/// 指定 PID に最適な window_id を選ぶ。
 pub fn resolve_main_window_id(pid: i32) -> anyhow::Result<u32> {
     let windows = all_windows();
     let pid_windows: Vec<&WindowInfo> = windows.iter().filter(|w| w.pid == pid).collect();
@@ -661,6 +740,10 @@ mod tests {
     /// Issue #2237: TextEdit's Open panel is a layer-0 CGWindow owned by
     /// `com.apple.appkit.xpc.openAndSavePanelService`, not by TextEdit. The
     /// caller must be told the real owner pid, not handed TextEdit's menu bar.
+    ///
+    /// Issue #2237。TextEdit の「開く」パネルは `com.apple.appkit.xpc.openAndSavePanelService` が
+    /// 所有するレイヤー 0 の CGWindow であり、TextEdit 自身のものではない。TextEdit の
+    /// メニューバーを返さず、実際の所有者の PID を呼び出し元に伝える必要がある。
     #[test]
     fn owner_detects_out_of_process_panel_host() {
         let windows = vec![
@@ -688,6 +771,7 @@ mod tests {
     #[test]
     fn owner_is_unknown_for_zero_id() {
         // kCGNullWindowID is never a real window number.
+        // kCGNullWindowID は実在するウィンドウ番号にはならない。
         let windows = vec![window(42, 800, "TextEdit")];
         assert_eq!(
             resolve_window_owner_in(&windows, 800, 0),
@@ -698,6 +782,7 @@ mod tests {
     #[test]
     fn owner_is_unknown_after_the_window_closes() {
         // Stale id: it was enumerated once, then the panel was dismissed.
+        // 古い ID の例。以前は列挙されたが、その後パネルが閉じられた。
         let before = vec![window(42, 900, "Open and Save Panel Service")];
         assert_eq!(
             resolve_window_owner_in(&before, 900, 42),
@@ -713,6 +798,7 @@ mod tests {
         dialog.z_index = 98;
         let mut document = window(42, 800, "Example");
         // It had z_index99 in an earlier snapshot with more global windows.
+        // 全体のウィンドウ数が多かった以前のスナップショットでは z_index が 99 だった。
         document.z_index = 97;
         let mut hidden = window(44, 800, "Example");
         hidden.is_on_screen = false;

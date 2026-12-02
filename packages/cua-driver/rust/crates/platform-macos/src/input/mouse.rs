@@ -82,6 +82,12 @@ fn dispatch_mouse_event(mode: MousePostMode, pid: i32, event: &CGEvent) {
 /// Window-local coordinates for backgrounded targets: if `window_local` is
 /// `Some((wx, wy))`, stamps a window-local point via `CGEventSetWindowLocation`
 /// SPI so WindowServer's hit-test uses the local point directly.
+///
+/// 画面座標 `(x, y)` での左クリックを `pid` に送る。
+///
+/// 背面にある対象用のウィンドウ内座標。`window_local` が `Some((wx, wy))` の
+/// 場合、SPI の `CGEventSetWindowLocation` でウィンドウ内の点をイベントに
+/// 記録し、WindowServer がその点を直接ヒットテストに使えるようにする。
 pub fn click_at_xy(
     pid: i32,
     x: f64,
@@ -102,12 +108,27 @@ pub fn click_at_xy(
 /// Unlike the pid-routed `click_at_xy`, this honors the real foreground/Z order
 /// (it lands on whatever is visually on top at the point) — exactly the
 /// foreground, vision-driven model that complements the background contract.
+///
+/// グローバル HID タップ（`CGEventTapLocation::HID`）に送る画面絶対座標でのクリック。
+/// PID では配送先を指定せず、OS がその画面上の点を所有するウィンドウへ届ける。
+/// Windows の `WindowFromPoint` と `SendInput` によるデスクトップ対象の
+/// クリックに相当する。`click` ツールで `capture_scope="desktop"` を
+/// 指定し pid も window_id も持たない分岐に使う。エージェントは `get_desktop_state` の
+/// 画面を見て対象を特定し、実際の画面のピクセル位置をクリックする。
+///
+/// PID 宛ての `click_at_xy` と異なり、実際の最前面と重なり順に従い、
+/// その点で見た目に一番上にあるものへ届く。これはバックグラウンド操作の
+/// 仕様を補完する、画面を見てフォアグラウンドを操作する方式である。
 pub fn click_at_xy_desktop(x: f64, y: f64, count: usize, button: &str) -> anyhow::Result<()> {
     click_at_xy_desktop_inner(x, y, count, button, &[], false)
 }
 
 /// Global HID click with physical modifier transitions. The caller must guard
 /// the exact foreground window because this transport has no pid addressing.
+///
+/// 物理的な修飾キーの押下・解放を伴うグローバル HID クリック。
+/// この経路では PID で配送先を選べないので、呼び出し元は意図した
+/// ウィンドウが最前面にあることをガードで保証する必要がある。
 pub fn click_at_xy_desktop_with_modifiers(
     x: f64,
     y: f64,
@@ -120,6 +141,9 @@ pub fn click_at_xy_desktop_with_modifiers(
 
 /// Global HID modifier click that restores the user's hardware cursor after
 /// the event pair has been queued.
+///
+/// 修飾キーを伴うグローバル HID クリック。押下と解放のイベントを
+/// キューに入れた後、利用者の実際のカーソルを元の位置に戻す。
 pub fn click_at_xy_desktop_with_modifiers_preserving_cursor(
     x: f64,
     y: f64,
@@ -174,9 +198,16 @@ fn click_at_xy_desktop_inner(
     // cursor, and AppKit hit-tests some clicks against the actual cursor
     // position, so without the warp the down/up can miss the target. Desktop
     // scope is the foreground modality, so moving the visible cursor is expected.
+    // 最初に実際のカーソルを指定点へ直接移動させる。Linux の XTest でポインター位置を
+    // 移す処理に相当する。合成した MouseMoved だけでは実際のカーソルは動かず、
+    // AppKit は一部のクリックで実際のカーソル位置を基準にヒットテストを行うため、
+    // この移動がなければ押下・解放が対象から外れ得る。デスクトップ対象の操作は
+    // フォアグラウンドで行うため、表示中のカーソルが動くのは想定どおりである。
     let _ = CGDisplay::warp_mouse_cursor_position(point);
     // Re-couple cursor + mouse-delta so the synthesized click hit-tests at the
     // warped point, not the pre-warp one.
+    // カーソル位置とマウスの相対移動を再び結び付け、合成クリックの
+    // ヒットテストが移動前ではなく移動後の点で行われるようにする。
     unsafe { CGAssociateMouseAndMouseCursorPosition(true) };
     std::thread::sleep(std::time::Duration::from_millis(40));
     let result = super::keyboard::with_global_modifier_keys(modifiers, |flags| {
@@ -207,6 +238,8 @@ fn click_at_xy_desktop_inner(
 
     // Let AppKit consume the up event before the pointer is restored. The
     // exact foreground guard remains active around this entire helper.
+    // ポインターを元に戻す前に、AppKit がボタンの解放イベントを処理できるようにする。
+    // 指定のウィンドウを最前面に保つガードは、この補助関数全体を通じて有効である。
     std::thread::sleep(std::time::Duration::from_millis(40));
     if let Some(prior) = prior {
         let _ = CGDisplay::warp_mouse_cursor_position(prior);
@@ -216,6 +249,8 @@ fn click_at_xy_desktop_inner(
 }
 
 /// Move the real hardware cursor to a logical desktop point.
+///
+/// 実際のハードウェアカーソルを、デスクトップの論理座標で示す点へ移動する。
 pub fn move_cursor_desktop(x: f64, y: f64) -> anyhow::Result<()> {
     use core_graphics::display::CGDisplay;
     let point = CGPoint::new(x, y);
@@ -228,6 +263,10 @@ pub fn move_cursor_desktop(x: f64, y: f64) -> anyhow::Result<()> {
 /// Scroll the foreground desktop surface at a logical screen point through the
 /// global HID queue. Mirrors computer-server's pynput wheel behavior while
 /// preserving cua-driver's explicit direction/amount contract.
+///
+/// グローバル HID キューを通じて、論理画面座標の指定点にあるフォアグラウンドの
+/// 画面をスクロールする。方向と量を明示する cua-driver の契約を
+/// 保ち、computer-server の pynput によるホイール動作に合わせる。
 pub fn scroll_wheel_desktop(
     x: f64,
     y: f64,
@@ -245,6 +284,10 @@ pub fn scroll_wheel_desktop(
         // PIXEL units, a null source, and scales each logical wheel notch to ten
         // pixels. Keep that exact controller convention instead of attaching
         // synthetic source state unrelated to the physical pointer we warped.
+        // グローバル HID キューへ行単位（LINE）で送った合成イベントは、AppKit が安定して
+        // 処理できない。macOS のデスクトップで動作実績のある pynput は、ピクセル単位（PIXEL）、
+        // null のソースを使い、ホイールの論理的な1目盛りを10ピクセルに換算する。この規約を
+        // そのまま使い、直接移動した実際のポインターと無関係な合成ソースの状態を添えない。
         let wheel_y = (delta_y_per_tick / 12).clamp(-100, 100);
         let wheel_x = (delta_x_per_tick / 12).clamp(-100, 100);
         let event_ref = unsafe {
@@ -273,6 +316,12 @@ pub fn scroll_wheel_desktop(
 /// This is intentionally narrower than the public desktop click path. It is
 /// used only by approved, bounded setup flows after an accessibility element
 /// has proven the exact target point and window.
+///
+/// デスクトップの特定の一点をクリックしてから、利用者のカーソルを元の位置に戻す。
+///
+/// 公開のデスクトップクリック経路よりも意図的に用途を絞っている。
+/// 承認済みで範囲の限られたセットアップ手順で、アクセシビリティ要素によって
+/// 対象の点とウィンドウを厳密に確認した後にだけ使用する。
 pub fn click_at_xy_desktop_preserving_cursor(x: f64, y: f64) -> anyhow::Result<()> {
     click_at_xy_desktop_inner(x, y, 1, "left", &[], true)
 }
@@ -281,6 +330,10 @@ extern "C" {
     /// Quartz's non-variadic scroll-event constructor. The public desktop
     /// path intentionally passes a null source to match real mouse-controller
     /// libraries such as pynput.
+    ///
+    /// Quartz の可変長引数を取らないスクロールイベントの
+    /// コンストラクター。公開のデスクトップ操作では pynput などの実際の
+    /// マウスコントローラーライブラリと同様に、意図して null のソースを渡す。
     fn CGEventCreateScrollWheelEvent2(
         source: core_graphics::sys::CGEventSourceRef,
         units: core_graphics::event::CGScrollEventUnit,
@@ -292,11 +345,18 @@ extern "C" {
 
     /// Reconnect the mouse-delta stream to the (just-warped) cursor position so a
     /// synthesized click hit-tests at the new location, not the pre-warp one.
+    ///
+    /// マウスの相対移動のストリームを移動直後のカーソル位置に結び直し、
+    /// 合成クリックが移動前ではなく新しい位置でヒットテストされるようにする。
     fn CGAssociateMouseAndMouseCursorPosition(connected: bool) -> i32;
 }
 
 /// Post a foreground window-targeted click once through the public pid API.
+///
+/// 公開の PID 指定 API を使い、対象ウィンドウ宛てのフォアグラウンドクリックを1回送る。
 // The flattened arguments mirror the native event fields used by existing callers.
+// 個別に並べた引数は、従来の呼び出し元が使用する
+// ネイティブイベントのフィールドに対応する。
 #[allow(clippy::too_many_arguments)]
 pub fn click_at_xy_with_window_local(
     pid: i32,
@@ -418,6 +478,9 @@ fn click_at_xy_inner(
             // 28 ms down→up gap: an NSButton's mouseDown enters a modal
             // tracking loop that polls for the matching mouseUp; too tight a
             // gap can race the loop's first poll and the click is dropped.
+            // ボタンを押してから離すまで 28 ミリ秒空ける。NSButton の mouseDown は
+            // モーダルな追跡ループに入り、対応する mouseUp が届いたかをポーリングする。
+            // 間隔が短すぎると最初のポーリングと行き違いになり、クリックを取りこぼすことがある。
             std::thread::sleep(std::time::Duration::from_millis(28));
 
             let up = CGEvent::new_mouse_event(
@@ -490,6 +553,8 @@ pub fn prepare_background_pixel_click(pid: i32, wid: u32) -> bool {
 ///
 /// Posts through SkyLight once, with the public API used only when the SPI is absent.
 // The flattened arguments mirror the native event fields used by existing callers.
+// 引数を個別に並べた形は、既存の呼び出し元が
+// 使うネイティブイベントの各フィールドに対応する。
 #[allow(clippy::too_many_arguments)]
 pub fn click_at_xy_chromium(
     pid: i32,
@@ -522,6 +587,8 @@ pub fn click_at_xy_chromium(
 
     // Stamp required fields onto a CGEvent.  All captured values are Copy so
     // this closure is Fn (callable multiple times).
+    // CGEvent に必要なフィールドを設定する。キャプチャする値は
+    // いずれも Copy なので、このクロージャーは Fn として複数回呼び出せる。
     let stamp = |event: &CGEvent, local: (f64, f64), click_state: i64, phase: i64| {
         let ptr = event.as_ptr() as *mut std::ffi::c_void;
         let set = |f: u32, v: i64| {
@@ -612,6 +679,8 @@ pub fn click_at_xy_chromium(
         if pair_index < click_pairs {
             // ~80 ms between pairs — under the system double-click threshold,
             // clear of coalescing back into pair N.
+            // 各組を約 80 ms 空ける。システムがダブルクリックとみなす間隔を
+            // 下回りつつ、直前の N 番目の組にまとめられないだけの時間を取る。
             std::thread::sleep(std::time::Duration::from_millis(80));
         }
     }
@@ -628,7 +697,18 @@ pub fn click_at_xy_chromium(
 ///
 /// Like the Swift reference `MouseInput.drag`, uses the SkyLight path for
 /// backgrounded-target delivery.
+///
+/// 画面座標 `(from_x, from_y)` から `(to_x, to_y)` までボタンを
+/// 押したままドラッグし、離すジェスチャーを `pid` に送る。
+///
+/// `duration_ms` はドラッグ経路全体に割り当てる実時間、`steps` は
+/// 経路を線形補間して送る中間の `leftMouseDragged` イベント数である。
+/// `modifiers` はジェスチャーの最初から最後まで押したままにする。
+///
+/// Swift の参照実装 `MouseInput.drag` と同様に、
+/// バックグラウンドの対象への配送には SkyLight の経路を使用する。
 // The drag primitive deliberately exposes its complete native event contract.
+// ドラッグのプリミティブは、ネイティブイベントの取り決め全体を意図的に公開する。
 #[allow(clippy::too_many_arguments)]
 pub fn drag_at_xy(
     pid: i32,
@@ -668,6 +748,12 @@ pub fn drag_at_xy(
 /// The cursor overlay uses this for the same reason as
 /// [`drag_at_xy_foreground_observed`]: the synthetic cursor should follow the
 /// actual dispatched path rather than jumping to the endpoint after release.
+///
+/// PID 宛てのドラッグ。ネイティブのポインター位置が変わるたびに監視処理を呼び出す。
+///
+/// カーソルオーバーレイがこれを使う理由は [`drag_at_xy_foreground_observed`] と
+/// 同じ。合成カーソルはボタンを離した後で終点に飛ぶの
+/// ではなく、実際に送った経路に沿って動く必要がある。
 #[allow(clippy::too_many_arguments)]
 pub fn drag_at_xy_observed<F>(
     pid: i32,
@@ -716,6 +802,7 @@ where
         ),
     };
     // f3 button number must match the dragged button (0=left, 1=right, 2=middle).
+    // f3 のボタン番号はドラッグで押しているボタンに一致させる（0＝左、1＝右、2＝中央）。
     let button_number: i64 = match button {
         DragButton::Left => 0,
         DragButton::Right => 1,
@@ -737,6 +824,7 @@ where
     };
 
     // MouseDown at start.
+    // 始点で MouseDown を送る。
     let from_pt = CGPoint::new(from_x, from_y);
     let down = CGEvent::new_mouse_event(source.clone(), down_type, from_pt, cg_button)
         .map_err(|_| anyhow::anyhow!("drag mouseDown failed"))?;
@@ -755,6 +843,7 @@ where
     std::thread::sleep(std::time::Duration::from_millis(16));
 
     // Interpolated drag steps.
+    // ドラッグの途中の位置を補間する。
     for i in 1..=steps {
         let t = i as f64 / steps as f64;
         let ix = from_x + (to_x - from_x) * t;
@@ -776,6 +865,8 @@ where
     // MouseUp at end.
     // Give Chromium one run-loop turn to process the final dragged event at
     // the drop point before releasing pointer capture.
+    // 終点で MouseUp を送る。ポインターキャプチャを解放する前に、Chromium がドロップ位置で
+    // 最後のドラッグイベントを処理できるよう、ランループを1回進める時間を取る。
     std::thread::sleep(std::time::Duration::from_millis(50));
     let to_pt = CGPoint::new(to_x, to_y);
     let up = CGEvent::new_mouse_event(source.clone(), up_type, to_pt, cg_button)
@@ -792,6 +883,9 @@ where
     // the foreground rung the caller restores the previous app immediately
     // after this function returns, so let the target consume the release and
     // complete pointer capture before that restore.
+    // Chromium が最後の pointerup を処理するのは、ランループの次の反復になる場合が
+    // ある。フォアグラウンド経路ではこの関数から戻るとすぐ元のアプリに復元するので、
+    // その前に対象が解放イベントを処理し、ポインターキャプチャを終えられるようにする。
     std::thread::sleep(std::time::Duration::from_millis(100));
 
     Ok(())
@@ -803,7 +897,14 @@ where
 /// pointer capture and drag tracking. PID-routed `post_to_pid` events are
 /// suitable for background delivery, but they can be silently filtered by the
 /// renderer even when the target is frontmost.
+///
+/// グローバル HID イベントタップを使うフォアグラウンドのドラッグ。
+///
+/// 最前面の Chromium や WebKit の画面は、ポインターキャプチャとドラッグの追跡用に、
+/// 実際に HID から届くジェスチャーを想定している。PID 宛ての `post_to_pid` イベントは
+/// バックグラウンド配送には適するが、対象が最前面でもレンダラーに通知されずに破棄される場合がある。
 // The drag primitive deliberately exposes its complete native event contract.
+// ドラッグのプリミティブは、ネイティブイベントの取り決め全体を意図的に公開する。
 #[allow(clippy::too_many_arguments)]
 pub fn drag_at_xy_foreground(
     from_x: f64,
@@ -833,6 +934,12 @@ pub fn drag_at_xy_foreground(
 /// The cursor overlay uses this to follow the same interpolated path and
 /// cadence as the HID gesture instead of gliding only after the real pointer
 /// has already completed the drag.
+///
+/// フォアグラウンドのドラッグ。ネイティブの
+/// ポインター位置が変わるたびに監視処理を呼び出す。
+///
+/// カーソルオーバーレイはこれを使い、実際のポインターがドラッグを終えてから
+/// 動き始めるのではなく、HID ジェスチャーと同じ補間経路を同じタイミングでたどる。
 #[allow(clippy::too_many_arguments)]
 pub fn drag_at_xy_foreground_observed<F>(
     from_x: f64,
@@ -886,12 +993,16 @@ where
     // Keep WindowServer's hardware cursor and event stream coupled. AppKit
     // hit-tests some pointer-capture surfaces against the actual cursor even
     // when the HID event carries an explicit location.
+    // WindowServer のハードウェアカーソルとイベントストリームの連動を
+    // 維持する。HID イベントで位置を指定しても、一部のポインターキャプチャの
+    // 対象では、AppKit は実際のカーソルに対してヒットテストを行う。
     let _ = CGDisplay::warp_mouse_cursor_position(CGPoint::new(from_x, from_y));
     unsafe { CGAssociateMouseAndMouseCursorPosition(true) };
     observe(from_x, from_y);
     std::thread::sleep(std::time::Duration::from_millis(40));
 
     // Prime the renderer's tracking state with a genuine HID mouse move.
+    // 実際の HID マウス移動を送り、レンダラーのポインター追跡状態を準備する。
     if let Ok(move_event) = CGEvent::new_mouse_event(
         source.clone(),
         CGEventType::MouseMoved,
@@ -938,11 +1049,16 @@ where
     // The foreground wrapper restores the previous app immediately after this
     // function returns. Let the target's run loop consume the queued HID
     // gesture, including pointer-capture release, before that restore happens.
+    // フォアグラウンド用ラッパーは、この関数から戻った直後に元のアプリに
+    // 復元する。復元前に、ポインターキャプチャの解放も含め、キューに
+    // ある HID ジェスチャーを対象のランループで処理できるようにする。
     std::thread::sleep(std::time::Duration::from_millis(100));
     Ok(())
 }
 
 /// Mouse button for drag gestures.
+///
+/// ドラッグジェスチャーで使うマウスボタン。
 #[derive(Clone, Copy, Debug)]
 pub enum DragButton {
     Left,
@@ -956,6 +1072,12 @@ pub enum DragButton {
 /// to the target pid once through SkyLight, with a public fallback when absent.
 /// Window-local stamping mirrors
 /// `right_click_at_xy_with_window_local`.
+///
+/// `(x, y)` を中央ボタンでクリックする。必要に応じて修飾キーを指定できる。
+///
+/// `CGMouseButton::Center` を指定した `OtherMouseDown` と `OtherMouseUp` の
+/// 組を、SkyLight で対象 PID に1回送る。SkyLight がなければ公開経路を使う。
+/// ウィンドウ内の位置の記録は `right_click_at_xy_with_window_local` と同じである。
 pub fn middle_click_at_xy(pid: i32, x: f64, y: f64, modifiers: &[&str]) -> anyhow::Result<()> {
     right_click_at_xy_inner(pid, x, y, None, None, modifiers, CGMouseButton::Center)
 }
@@ -982,6 +1104,8 @@ pub fn middle_click_at_xy_with_window_local(
 }
 
 /// Right-click at `(x, y)` with optional modifier keys (no window routing).
+///
+/// `(x, y)` を右クリックする。修飾キーは任意で、ウィンドウ指定の配送は行わない。
 pub fn right_click_at_xy(pid: i32, x: f64, y: f64, modifiers: &[&str]) -> anyhow::Result<()> {
     right_click_at_xy_inner(pid, x, y, None, None, modifiers, CGMouseButton::Right)
 }
@@ -1114,7 +1238,12 @@ fn right_click_at_xy_inner(
 /// `button_number` MUST match the button encoded in the event type (right-down
 /// stamped with f3=0 routes as a left-click on the receiving side — this was the
 /// right-click-lands-as-nothing bug). Left=0, Right=1, Middle=2.
+///
+/// `pid` 宛てにマウスイベントを送る。
+///
+/// もう一方の送信が成功したかどうかにかかわらず、両方とも決まった順序で必ず送る。
 // These arguments are the individual CGEvent fields stamped by this low-level primitive.
+// これらの引数は、この低水準の処理が CGEvent に設定する個々のフィールドに対応する。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn post_mouse_event(
     pid: i32,
@@ -1166,7 +1295,9 @@ fn post_mouse_event_with_mode(
         };
         set(1, click_state); // kCGMouseEventClickState
         set(3, button_number); // kCGMouseEventButtonNumber (0=left, 1=right, 2=middle)
+                               // kCGMouseEventButtonNumber の 0 は左ボタン、1 は右ボタン、2 は中央ボタンを表す。
         set(7, subtype); // kCGMouseEventSubtype (touch for clicks, normal for drags)
+                         // kCGMouseEventSubtype はクリックではタッチ、ドラッグでは通常のマウス操作を表す。
         set(51, window_id); // windowNumber
         set(58, cgid); // click-group ID (gesture coalescing)
         set(91, window_id); // kCGMouseEventWindowUnderMousePointer
@@ -1259,7 +1390,28 @@ fn post_mouse_moved_primer_with_mode(
 /// `window_local`/`wid`: when known, stamp the window-local point and the
 /// Chromium window-routing fields (f51/f91/f92) for backgrounded delivery —
 /// identical in spirit to `post_mouse_event`.
+///
+/// 画面座標 `(screen_x, screen_y)` で対象を指定した
+/// マウスホイールスクロールを合成し、`pid` に送る。
+///
+/// 対象を指定するホイール操作の経路。PageDown や矢印キーはフォーカス中の領域または
+/// ページのスクロール領域にしか作用しない。実際のホイールイベントでは、レンダラーが
+/// カーソル位置でヒットテストを行い、`(screen_x, screen_y)` の下にある要素が
+/// スクロールを受け取る。`tabindex` を持たずキーボードフォーカスを受け取れない入れ子
+/// の `overflow:auto` な div をスクロールするにはこの方法しかない。WKWebView 内の
+/// `scroll-tall` と WebView2 では、キー操作だけでは何も起きないことを確認済みである。
+///
+/// macOS の符号規約では、`delta_y_per_tick` が正なら上に向かってスクロールし、上に
+/// ある内容が見える。負なら下の内容が見える。`delta_x_per_tick` は正なら左、負なら
+/// 右の内容が見える。方向から変位への対応は `scroll` ツールで決め、このプリミティブは
+/// 符号の意味に依存しない。実際の対象で向きが逆なら、方向を対応付けている側で反転する。
+///
+/// `ticks` 個のホイールイベントを、1目盛りにつき一つずつ送る。キー操作の
+/// 経路の `amount` 回の反復に対応する。イベントの間に短い間隔を設け、レンダラーが
+/// すべてを一度の移動にまとめず、目盛りごとにアニメーションを表示できるようにする。
 // These arguments are the individual wheel-event fields used by existing callers.
+// 引数を個別に渡す形式は、既存の呼び出し元が使用し
+// ているホイールイベントの各フィールドに対応する。
 #[allow(clippy::too_many_arguments)]
 pub fn scroll_wheel_at_xy(
     pid: i32,
@@ -1296,11 +1448,14 @@ pub fn scroll_wheel_at_xy(
 
     for _ in 0..ticks.max(1) {
         // Fresh source per event, matching the click primitives.
+        // クリック用のプリミティブと同様に、イベントごとに新しいソースを用意する。
         let source = crate::input::new_event_source()
             .map_err(|_| anyhow::anyhow!("CGEventSource::new failed"))?;
         // wheel_count = 2 → both axes carried (vertical = wheel1/axis-1,
         // horizontal = wheel2/axis-2). Convert the driver's pixel-tuned step
         // into a bounded line delta for the event API.
+        // wheel_count が2なら両軸を扱う（縦は wheel1／axis-1、横は wheel2／axis-2）。ドライバーが
+        // ピクセル単位で調整した移動量を、イベント API 用の上限付きの行単位の変位に換算する。
         let wheel_y = (delta_y_per_tick / 120).clamp(-10, 10);
         let wheel_x = (delta_x_per_tick / 120).clamp(-10, 10);
         let event =
@@ -1311,6 +1466,8 @@ pub fn scroll_wheel_at_xy(
 
         // Anchor the event at the target screen point so the renderer's wheel
         // hit-test routes the scroll to the element under the cursor.
+        // レンダラーのホイール用ヒットテストでカーソル直下の要素に
+        // スクロールが届くよう、画面上の指定点をイベントの位置に設定する。
         unsafe { CGEventSetLocation(event_ptr, screen_x, screen_y) };
 
         // Background-delivery stamps (mirror post_mouse_event).
@@ -1346,6 +1503,11 @@ extern "C" {
     /// arm64 / x86-64, so passing the two doubles as separate args is
     /// ABI-identical to passing the struct by value — the same trick the
     /// SkyLight bridge uses for `CGEventSetWindowLocation`.
+    ///
+    /// `CGPoint { double x, double y }` は arm64 と x86-64 で、浮動小数点用の
+    /// 8バイト単位二つに分類される。そのため double 値二つを個別の
+    /// 引数として渡す方法は、構造体を値で渡す方法と ABI 上同じである。
+    /// SkyLight ブリッジの `CGEventSetWindowLocation` でも同じ方法を使っている。
     fn CGEventSetLocation(event: *mut std::ffi::c_void, x: f64, y: f64);
 }
 

@@ -4,6 +4,13 @@
 //! conservative than UniFFI's generated ABI. They use versioned symbols,
 //! opaque handles, caller-visible ownership, and status codes that a future
 //! non-Rust native core can reproduce without implementing UniFFI internals.
+//!
+//! 公開する型付き SDK の下層にある安定した C ABI。
+//!
+//! このモジュールが公開する関数は、UniFFI が生成する ABI よりも範囲を
+//! 絞った設計になっている。バージョン付きのシンボル、不透明ハンドル、
+//! 呼び出し元に明示される所有権、ステータスコードを使う。将来 Rust 以外の
+//! ネイティブコアでも、UniFFI の内部を実装せずに同じ契約を提供できる。
 
 use crate::runtime::{DriverRuntime, RuntimeCreateError, RuntimeOptions, RuntimeSession};
 use crate::{DriverError, DriverMetadata};
@@ -37,6 +44,8 @@ pub const CUA_DRIVER_ABI_PATCH: u16 = 0;
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 /// Version of the implementation-neutral Cua Driver ABI.
+///
+/// 実装に依存しない Cua Driver ABI のバージョン。
 pub struct CuaDriverAbiVersion {
     pub struct_size: u32,
     pub major: u16,
@@ -48,6 +57,8 @@ pub struct CuaDriverAbiVersion {
 #[repr(i32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 /// Stable status codes returned across the C ABI.
+///
+/// C ABI を通じて返す安定したステータスコード。
 pub enum CuaDriverStatus {
     Ok = 0,
     InvalidArgument = 1,
@@ -64,6 +75,9 @@ pub enum CuaDriverStatus {
 #[derive(Debug, Clone, Copy)]
 /// Caller-owned byte buffer returned by the ABI.
 /// Pass it to `cua_driver_buffer_free_v1`; freeing an empty buffer is harmless.
+///
+/// ABI が返し、呼び出し元が所有するバイトバッファー。解放時は
+/// `cua_driver_buffer_free_v1` に渡す。空のバッファーを解放しても問題はない。
 pub struct CuaDriverBuffer {
     pub data: *mut u8,
     pub len: usize,
@@ -95,12 +109,17 @@ impl CuaDriverBuffer {
 }
 
 /// Opaque driver runtime handle.
+///
+/// 内部表現を公開しないドライバーランタイムのハンドル。
 pub struct CuaDriverHandle {
     runtime: Arc<DriverRuntime>,
 }
 
 /// Opaque session handle whose actions are already bound to one immutable
 /// authorization context.
+///
+/// 変更不能な一つの認可コンテキストに操作が
+/// 紐付けられた、不透明なセッションハンドル。
 pub struct CuaDriverSessionHandle {
     session: Arc<RuntimeSession>,
 }
@@ -123,6 +142,9 @@ impl OperationState {
         // There is exactly one cancellation waiter per operation. `notify_one`
         // stores a permit when cancellation wins the race before that waiter
         // first polls; `notify_waiters` would lose that wake-up.
+        // 各操作でキャンセルを待つ処理は一つだけである。待機側が最初に
+        // ポーリングする前にキャンセルされた場合も、`notify_one` なら
+        // 通知を 1 回分保持する。`notify_waiters` ではこの通知が失われる。
         self.changed.notify_one();
     }
 
@@ -138,12 +160,17 @@ impl OperationState {
 }
 
 /// Opaque token for one asynchronous operation.
+///
+/// 一つの非同期操作を識別する不透明なトークン。
 pub struct CuaDriverOperation {
     state: Arc<OperationState>,
 }
 
 /// Completion callback for asynchronous operations. It is called exactly once
 /// unless the process terminates. Result and error buffers are caller-owned.
+///
+/// 非同期操作の完了コールバック。プロセスが終了しない限り一度だけ
+/// 呼ばれる。結果とエラーのバッファーは呼び出し元が所有する。
 pub type CuaDriverCompletionV1 = extern "C" fn(
     context: *mut c_void,
     status: CuaDriverStatus,
@@ -363,6 +390,10 @@ struct AbiTrustedSessionOptions {
     /// Host-generated lifecycle lease identity. This field is accepted only
     /// by the in-process Rust bridge; it is not part of the generated public
     /// TrustedSessionOptions record or any agent-visible tool schema.
+    ///
+    /// ホストが生成するライフサイクルリースの識別情報。このフィールドを受け付けるの
+    /// はプロセス内の Rust ブリッジだけで、生成される公開 TrustedSessionOptions
+    /// レコードやエージェントから見えるツールスキーマには含まれない。
     #[serde(default)]
     transport_session: Option<String>,
 }
@@ -502,6 +533,8 @@ where
     executor.spawn(async move {
         // A nested task converts a native panic into a JoinError so it cannot
         // unwind through either the callback or the exported C function.
+        // 入れ子のタスクがネイティブ側のパニックを JoinError に変換するため、
+        // スタックの巻き戻しはコールバックにも公開 C 関数にも伝播しない。
         let mut work = tokio::spawn(future);
         let completed = tokio::select! {
             joined = &mut work => match joined {
@@ -542,6 +575,8 @@ where
 
 #[no_mangle]
 /// Read the runtime ABI version into `out_version`.
+///
+/// 実行時の ABI バージョンを `out_version` に書き込む。
 pub unsafe extern "C" fn cua_driver_abi_version_v1(
     out_version: *mut CuaDriverAbiVersion,
 ) -> CuaDriverStatus {
@@ -562,6 +597,8 @@ pub unsafe extern "C" fn cua_driver_abi_version_v1(
 
 #[no_mangle]
 /// Return whether this runtime supports a caller compiled for `major.minor`.
+///
+/// 呼び出し元のコンパイル対象 `major.minor` に対応するかを返す。
 pub extern "C" fn cua_driver_abi_is_compatible_v1(major: u16, minor: u16) -> bool {
     major == CUA_DRIVER_ABI_MAJOR
         && matches!(
@@ -572,6 +609,8 @@ pub extern "C" fn cua_driver_abi_is_compatible_v1(major: u16, minor: u16) -> boo
 
 #[no_mangle]
 /// Free and clear a buffer returned by this ABI. Repeated calls are harmless.
+///
+/// ABI が返したバッファーを解放して空にする。再度呼んでも安全。
 pub unsafe extern "C" fn cua_driver_buffer_free_v1(buffer: *mut CuaDriverBuffer) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         let Some(buffer) = buffer.as_mut() else {
@@ -592,6 +631,10 @@ pub unsafe extern "C" fn cua_driver_buffer_free_v1(buffer: *mut CuaDriverBuffer)
 /// Create an in-process driver. `options_json` is empty or a UTF-8 JSON object.
 /// It accepts `claude_code_compatibility` and an optional immutable
 /// `authorization` ceiling. Unknown fields fail closed.
+///
+/// プロセス内ドライバーを作成する。`options_json` は空、または UTF-8
+/// の JSON オブジェクト。`claude_code_compatibility` と省略可能で
+/// 変更不能な `authorization` の上限を受け付け、未知のフィールドは拒否する。
 pub unsafe extern "C" fn cua_driver_create_v1(
     options_json: *const u8,
     options_len: usize,
@@ -623,6 +666,8 @@ pub unsafe extern "C" fn cua_driver_create_v1(
 
 #[no_mangle]
 /// Destroy and clear a driver handle. Repeated calls are harmless.
+///
+/// ドライバーハンドルを破棄してクリアする。何度呼んでも問題はない。
 pub unsafe extern "C" fn cua_driver_destroy_v1(handle: *mut *mut CuaDriverHandle) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         let Some(handle) = handle.as_mut() else {
@@ -637,6 +682,8 @@ pub unsafe extern "C" fn cua_driver_destroy_v1(handle: *mut *mut CuaDriverHandle
 
 #[no_mangle]
 /// Return whether the driver still accepts operations.
+///
+/// ドライバーが引き続き操作を受け付けているかを返す。
 pub unsafe extern "C" fn cua_driver_is_available_v1(
     handle: *mut CuaDriverHandle,
     out_available: *mut bool,
@@ -657,6 +704,8 @@ pub unsafe extern "C" fn cua_driver_is_available_v1(
 
 #[no_mangle]
 /// Return driver metadata as caller-owned UTF-8 JSON.
+///
+/// ドライバーのメタデータを、呼び出し元が所有する UTF-8 の JSON として返す。
 pub unsafe extern "C" fn cua_driver_metadata_json_v1(
     handle: *mut CuaDriverHandle,
     out_json: *mut CuaDriverBuffer,
@@ -680,6 +729,8 @@ pub unsafe extern "C" fn cua_driver_metadata_json_v1(
 
 #[no_mangle]
 /// Return the canonical SDK/MCP tool inventory as caller-owned UTF-8 JSON.
+///
+/// SDK と MCP が共通で使う正規のツール一覧を、呼び出し元が所有する UTF-8 の JSON として返す。
 pub unsafe extern "C" fn cua_driver_list_tools_json_v1(
     handle: *mut CuaDriverHandle,
     out_json: *mut CuaDriverBuffer,
@@ -707,6 +758,9 @@ pub unsafe extern "C" fn cua_driver_list_tools_json_v1(
 #[no_mangle]
 /// Invoke a named tool asynchronously. Cancellation is requested with
 /// `cua_driver_operation_cancel_v1`; release the token after completion.
+///
+/// 名前を指定してツールを非同期に呼び出す。キャンセルは
+/// `cua_driver_operation_cancel_v1` で要求し、完了後にトークンを解放する。
 pub unsafe extern "C" fn cua_driver_invoke_v1(
     handle: *mut CuaDriverHandle,
     name: *const u8,
@@ -786,6 +840,11 @@ pub unsafe extern "C" fn cua_driver_invoke_v1(
 ///
 /// This is a host API, not an agent tool. The returned handle carries its
 /// authority in memory and cannot be reconstructed from a public session ID.
+///
+/// このランタイムの権限上限の範囲で、信頼済みで変更不能なセッションの紐付けを作成する。
+///
+/// ホスト専用の API。返されたハンドルの権限はメモリ内に
+/// 保持され、公開セッション ID から再構成することはできない。
 pub unsafe extern "C" fn cua_driver_session_create_v1(
     handle: *mut CuaDriverHandle,
     options_json: *const u8,
@@ -857,6 +916,8 @@ pub unsafe extern "C" fn cua_driver_session_create_v1(
 
 #[no_mangle]
 /// Destroy a trusted session handle and revoke its connection-bound grants.
+///
+/// 信頼済みセッションのハンドルを破棄し、接続の許可を失効させる。
 pub unsafe extern "C" fn cua_driver_session_destroy_v1(handle: *mut *mut CuaDriverSessionHandle) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         let Some(handle) = handle.as_mut() else {
@@ -871,6 +932,8 @@ pub unsafe extern "C" fn cua_driver_session_destroy_v1(handle: *mut *mut CuaDriv
 
 #[no_mangle]
 /// Invoke through an already-bound trusted session context.
+///
+/// 紐付け済みの信頼されたセッションコンテキストを介して操作を呼び出す。
 pub unsafe extern "C" fn cua_driver_session_invoke_v1(
     handle: *mut CuaDriverSessionHandle,
     name: *const u8,
@@ -947,6 +1010,8 @@ pub unsafe extern "C" fn cua_driver_session_invoke_v1(
 
 #[no_mangle]
 /// Stop admission, drain admitted calls, and finalize SDK-owned resources.
+///
+/// 新規受付を止め、受け付け済みの呼び出しの完了を待ち、SDK が所有するリソースの後処理を行う。
 pub unsafe extern "C" fn cua_driver_shutdown_v1(
     handle: *mut CuaDriverHandle,
     callback: Option<CuaDriverCompletionV1>,
@@ -988,6 +1053,8 @@ pub unsafe extern "C" fn cua_driver_shutdown_v1(
 
 #[no_mangle]
 /// Request cancellation of an asynchronous operation.
+///
+/// 非同期操作のキャンセルを要求する。
 pub unsafe extern "C" fn cua_driver_operation_cancel_v1(operation: *mut CuaDriverOperation) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         if let Some(operation) = operation.as_ref() {
@@ -998,6 +1065,8 @@ pub unsafe extern "C" fn cua_driver_operation_cancel_v1(operation: *mut CuaDrive
 
 #[no_mangle]
 /// Release and clear an operation token. Repeated calls are harmless.
+///
+/// 操作トークンを解放してクリアする。何度呼んでも問題はない。
 pub unsafe extern "C" fn cua_driver_operation_release_v1(operation: *mut *mut CuaDriverOperation) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         let Some(operation) = operation.as_mut() else {
@@ -1041,6 +1110,9 @@ extern "C" fn rust_completion(
 // Deliberately import the exported symbols back through their C linkage. This
 // keeps the safe Rust SDK on the same ABI seam as Python, TypeScript, and C
 // consumers instead of reaching around the boundary through Rust functions.
+// 公開したシンボルを C リンケージであえて再インポートする。
+// これにより安全な Rust SDK も、内部の Rust 関数を直接呼ぶこと
+// なく、Python、TypeScript、C と同じ ABI 境界を通る。
 mod ffi {
     use super::{c_void, CuaDriverBuffer, CuaDriverCompletionV1, CuaDriverStatus};
 
@@ -1155,6 +1227,8 @@ struct OperationGuard {
 
 // The operation pointer is an owned token whose async work holds a separate
 // Arc. Cancellation and release are thread-safe operations on that token.
+// 操作ポインターは所有権のあるトークンであり、非同期処理は別の Arc を
+// 保持する。このトークンに対するキャンセルと解放はスレッドセーフである。
 unsafe impl Send for OperationGuard {}
 
 impl OperationGuard {
@@ -1177,6 +1251,10 @@ impl Drop for OperationGuard {
 /// Safe Rust owner for the versioned native handle. All public embedded SDK
 /// operations pass through the exported C ABI even while the native core is
 /// statically linked into the same distribution.
+///
+/// バージョン付きネイティブハンドルを安全に所有する Rust 側の型。
+/// 同じ配布物にネイティブコアを静的リンクしている場合も、公開の
+/// 埋め込み SDK の操作はすべてエクスポートした C ABI を経由する。
 pub(crate) struct NativeAbiDriver {
     handle: Mutex<*mut ffi::Handle>,
     runtime_scope_key: String,
@@ -1188,6 +1266,8 @@ pub(crate) struct NativeAbiSession {
 
 // The pointer is an owned opaque handle. Operations only read it while `self`
 // is borrowed, and destruction requires exclusive `Drop` access.
+// ポインターは所有権のある不透明ハンドルを指す。操作がポインターを読むの
+// は `self` を借用している間だけで、破棄には `Drop` による排他アクセスを要する。
 unsafe impl Send for NativeAbiDriver {}
 unsafe impl Sync for NativeAbiDriver {}
 
@@ -1266,6 +1346,9 @@ impl NativeAbiDriver {
     // This is the narrow ABI bridge between the public host options and the
     // runtime options. Keeping the fields explicit avoids exposing the
     // internal RuntimeOptions type across the bridge.
+    // 公開ホストオプションと内部のランタイムオプションを
+    // つなぐ、対象を絞った ABI ブリッジ。フィールドを明示し、
+    // 内部の RuntimeOptions 型自体が境界の外に公開されるのを避ける。
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn create_configured_for_host(
         options: Value,
@@ -1512,6 +1595,11 @@ impl NativeAbiSession {
             // run concurrently from another thread/finalizer; reading the
             // pointer and then dropping the lock would let close free it
             // before `session_invoke` has retained the underlying session.
+            // 同期 FFI 呼び出しが戻るまでセッションハンドルのロックを
+            // 保持する。生成された言語オブジェクトは `close()` を公開して
+            // おり、別のスレッドやファイナライザーから同時に呼ばれ得る。
+            // ポインターを読んだ直後にロックを解放すると、`session_invoke` が
+            // セッションの参照を取得する前に close が解放してしまう。
             let handle = self.handle.lock().unwrap();
             if handle.is_null() {
                 return Err(DriverError::Shutdown);

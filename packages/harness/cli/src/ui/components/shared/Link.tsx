@@ -11,6 +11,8 @@ import type React from 'react';
 // terminal hyperlinks without needing the engine's JSX.IntrinsicElements
 // augmentation (declared in `../../../ink/types.d.ts`), which only applies
 // inside this package's own compilation.
+// ink-link 組み込み要素を包む薄いラッパー。
+// プラグイン側のパッケージでも、このパッケージのコンパイル時にだけ有効な ../../../ink/types.d.ts の JSX.IntrinsicElements 拡張に依存せず、端末のリンクを描画できる。
 export function Link({
   href,
   children,

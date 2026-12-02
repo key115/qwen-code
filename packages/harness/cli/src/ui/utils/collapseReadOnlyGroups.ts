@@ -12,12 +12,15 @@ import { READ_ONLY_KINDS, CoreToolCallStatus } from '@qwen-code/core';
 /**
  * Set of read-only Kind values for fast lookup.
  */
+// 読み取り専用の Kind 値をすばやく検索するための集合。
 const READ_ONLY_SET = new Set(READ_ONLY_KINDS);
 
 /**
  * Check if a tool is considered "read-only" based on its kind.
  * Tools without an explicit `kind` are not considered read-only.
  */
+// ツールの kind から読み取り専用かを判定する。
+// kind が明示されていないツールは読み取り専用とみなさない。
 function isReadOnlyTool(kind: Kind | undefined): boolean {
   return kind !== undefined && READ_ONLY_SET.has(kind);
 }
@@ -25,6 +28,7 @@ function isReadOnlyTool(kind: Kind | undefined): boolean {
 /**
  * Check if all tools in a tool_group are read-only AND completed (not still running).
  */
+// tool_group 内の全ツールが読み取り専用で、かつ実行を完了したかを調べる。
 function isFullyCompletedReadOnlyGroup(
   item: HistoryItem,
 ): item is HistoryItemToolGroup & { id: number } {
@@ -60,6 +64,13 @@ function isFullyCompletedReadOnlyGroup(
  *          Items that were not collapsed are returned by reference (no copy).
  *          Returns the original array if no collapsing happened.
  */
+// 履歴で連続する読み取り専用の tool_group を一つにまとめ、探索時に多い読み取り・検索・取得の表示を整理する。
+// 統合前のツールは順序を保つ。
+// ツール群以外の項目や変更を加えるツール群で区間を切り、区間内のフック警告などの付随項目は統合先に含める。
+// 最後のグループに続くだけの付随項目は表示したままにする。
+// 実行中のツールを隠さないよう、統合は完了済みのグループに限る。
+// 履歴配列 history から新しい配列を返し、統合されない項目は元の参照を使う。
+// 一度も統合しなければ元の配列を返す。
 export function collapseReadOnlyGroups(history: HistoryItem[]): HistoryItem[] {
   if (history.length === 0) {
     return history;
@@ -73,6 +84,7 @@ export function collapseReadOnlyGroups(history: HistoryItem[]): HistoryItem[] {
     const item = history[i];
 
     // Start a potential run of read-only groups
+    // 読み取り専用グループが連続するかをここから調べる。
     if (isFullyCompletedReadOnlyGroup(item) && item.type === 'tool_group') {
       const runTools = [...item.tools];
       let groupCount = 1;
@@ -99,6 +111,7 @@ export function collapseReadOnlyGroups(history: HistoryItem[]): HistoryItem[] {
       }
 
       // Only merge if we found 2+ read-only groups in this run
+      // この区間に読み取り専用グループが二つ以上あったときだけ統合する。
       if (groupCount >= 2) {
         changed = true;
         const mergedGroup: HistoryItem = {
@@ -110,9 +123,11 @@ export function collapseReadOnlyGroups(history: HistoryItem[]): HistoryItem[] {
         result.push(mergedGroup);
       } else {
         // Single read-only group — keep as-is
+        // 単独の読み取り専用グループはそのまま残す。
         result.push(item);
       }
       // Trailing pending items were not confirmed absorbed — keep visible
+      // 末尾の保留項目は統合対象と確定していないので、表示したままにする。
       result.push(...pending);
     } else {
       result.push(item);

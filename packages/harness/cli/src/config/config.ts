@@ -88,8 +88,10 @@ export const ENV_APPEND_SYSTEM_PROMPT = `${BRAND_ENV_PREFIX}APPEND_SYSTEM_PROMPT
 
 export interface CliArgs {
   /** Commander option attribute names explicitly supplied on the command line. */
+  // コマンドラインで明示した Commander オプションの属性名。
   explicitCliOptionNames?: string[];
   /** Parsed option fields populated from QWEN_* startup environment variables. */
+  // QWEN_* の起動時の環境変数から値が入った、解析済みオプションのフィールド。
   environmentOptionNames?: string[];
   query: string | undefined;
   model: string | undefined;
@@ -102,6 +104,7 @@ export interface CliArgs {
   cwd?: string;
   configDir?: string;
   /** Explicit socket path for cross-session peer messaging. */
+  // セッション間のピアメッセージ通信で使う、明示的なソケットパス。
   messagingSocketPath?: string;
 
   permissionMode: string | undefined;
@@ -150,44 +153,63 @@ export interface CliArgs {
   bare?: boolean;
   settingSources?: string[];
   /** `--settings`: JSON file path or inline JSON merged as the flag layer. */
+  // `--settings`：JSON ファイルのパスまたはインライン JSON。フラグ層としてマージする。
   settings?: string;
   disableBuiltinSkills?: boolean;
   enableBuiltinSkills?: string[];
   /** JSON string defining inline agents for this session only. */
+  // このセッションだけで使うインラインエージェントを定義する JSON 文字列。
   agents?: string;
   /** Agent name to use as the main session agent. */
+  // このセッションの主エージェントとして使う名前。
   agent?: string;
   /** System prompt override. */
+  // システムプロンプトの上書き。
   systemPrompt?: string;
   /** System prompt file override. */
+  // システムプロンプトを上書きするファイル。
   systemPromptFile?: string;
   /** Text appended to the effective system prompt. */
+  // 実際に使用するシステムプロンプトに追記するテキスト。
   appendSystemPrompt?: string;
   /** File content appended to the effective system prompt. */
+  // 実際に使用するシステムプロンプトに追記するファイルの内容。
   appendSystemPromptFile?: string;
   /** Output style to apply for this session (from --output-style). Overrides the `outputStyle` setting. */
+  // このセッションの出力スタイル（--output-style で指定）。`outputStyle` の設定より優先する。
   outputStyle?: string;
   /** Tool allow-list. */
+  // 許可するツールの一覧。
   allowedTools?: string[];
   /** Tool deny-list. */
+  // 禁止するツールの一覧。
   disallowedTools?: string[];
   /** External tool for permission prompting ('stdio' or MCP tool name). */
+  // 権限確認の入力に使う外部ツール（'stdio' または MCP ツール名）。
   permissionPromptTool?: string;
   /** Maximum model output tokens. */
+  // モデルの最大出力トークン数。
   maxOutputTokens?: string;
   /** Explicit reasoning effort for supported models. */
+  // 対応モデルで明示的に指定する推論強度。
   reasoningEffort?: string;
   /** Thinking mode for this session. */
+  // このセッションの思考モード。
   thinking?: string;
   /** Fixed thinking budget for this session. */
+  // このセッションの固定の思考トークン予算。
   thinkingBudget?: string;
   /** Explicit context window for supported models. */
+  // 対応モデルで明示的に指定するコンテキストウィンドウ。
   contextWindow?: string;
   /** Quiet mode flag. */
+  // 出力を抑えるモードのフラグ。
   quiet?: boolean;
   /** Maximum turns per query. */
+  // クエリごとの最大ターン数。
   maxTurns?: number;
   /** Maximum retries for server and Custom Provider model requests. */
+  // サーバーおよびカスタムプロバイダーへのモデルリクエストの最大再試行回数。
   maxModelRequestRetries?: string;
 }
 
@@ -201,6 +223,10 @@ export function getWorkingDirFromEnv(): string | undefined {
  * Note: 'local' is a valid setting source (controls settings.local.json loading)
  * but does not map to an AgentSource — it is silently skipped for agent filtering.
  */
+// --setting-sources の値を AgentSource の種別に変換する。
+// 有効な値は user（個人）、project、local、plugin。
+// 補足：'local' は settings.local.json の読み込みを制御する有効な設定元である。
+// ただし、AgentSource には対応しないので、エージェントを絞り込むときは通知せずに読み飛ばす。
 export function parseSettingSourcesFlag(sources: string[]): AgentSource[] {
   const sourceMap: Record<string, AgentSource> = {
     user: 'user',
@@ -230,6 +256,9 @@ export function parseSettingSourcesFlag(sources: string[]): AgentSource[] {
  * otherwise reads from the file path. Returns undefined if neither is given.
  * Throws on file read errors so yargs .fail() can surface them cleanly.
  */
+// システムプロンプトの引数を解決する。本文が直接指定されていればそれを返し、
+// なければ指定のファイルから読む。どちらもなければ undefined を返す。
+// ファイル読み込みに失敗したら例外を投げ、yargs の .fail() から正しく報告できるようにする。
 function resolveSystemPromptArg(
   inlineText: string | undefined,
   filePath: string | undefined,
@@ -263,6 +292,8 @@ export function isDebugMode(argv: CliArgs): boolean {
  * Returns project-level MCP servers that are in 'pending' approval state.
  * Used by the UI to show the approval dialog at startup.
  */
+// 承認状態が 'pending' のプロジェクト単位の MCP サーバーを返す。
+// 起動時に承認ダイアログを表示するため、UI が利用する。
 export function getPendingProjectMcpServers(
   loaded: LoadedSettings,
   cwd: string,
@@ -291,12 +322,17 @@ export function getPendingProjectMcpServers(
  * and normalization. They come from neither settings file nor plugin, so a
  * refresh, which re-reads settings, lays them back on top.
  */
+// `--mcp-config`（SDK クエリでは `mcpServers`）や
+// `QODER_MCP_CONFIG` でセッションに直接渡された MCP サーバーを、
+// 起動時の絞り込みと正規化が済んだ状態で保持する。設定ファイルにもプラグインに
+// も属さないため、設定の再読み込み後に優先して重ね直す。
 const explicitMcpServersByConfig = new WeakMap<
   Config,
   Record<string, MCPServerConfig>
 >();
 
 /** Keeps the explicit servers that survived startup, with their final config. */
+// 起動時の処理を通った明示指定のサーバーを、その時点の最終設定で保持する。
 function rememberExplicitMcpServers(config: Config, names: readonly string[]) {
   const assembled = config.getDiskMcpServers() ?? {};
   explicitMcpServersByConfig.set(
@@ -328,6 +364,21 @@ function rememberExplicitMcpServers(config: Config, names: readonly string[]) {
  * Returns the still-pending project-level servers so the caller can prompt
  * the user (the `MCP server approval` dialog).
  */
+// ディスクから MCP サーバー定義を読み直し、承認済みのものを `Config.mcpServers` に
+// 書き戻す。これにより、起動後に `/mcp-config` スキルや `qwen mcp add` で
+// 追加したサーバーも `mcpClientManager.restart()` に反映される。
+// プラグインや拡張機能が提供するサーバーはそのまま維持する。ディスクでは
+// なく `McpClientManager.allServerConfigs` で管理されるため、ここでは
+// 更新しない。
+// `--mcp-config` や `QODER_MCP_CONFIG` で
+// セッションに直接渡したサーバーも、設定ファイルには含まれない。
+// 起動時と同じ優先順位でもう一度重ねる。
+// `--strict-mcp-config` などで設定ファイル由来の
+// MCP を無効にした場合、現在のディスク由来の設定群は変更しない。こうすると、
+// 再起動をまたいでも明示指定の MCP サーバーを保ち、settings.json
+// や .mcp.json の読み込み元を再導入せずに済む。
+// まだ承認待ちのプロジェクト単位のサーバーを返し、呼び出し元が `MCP server approval`
+// ダイアログを表示できるようにする。
 export function refreshMcpServersFromDisk(
   config: Config,
   cwd: string,
@@ -363,8 +414,13 @@ export function refreshMcpServersFromDisk(
   // disk bucket — they are not persisted in settings files and therefore
   // never appear in `allFromDisk`. Dynamic entries live in a separate bucket
   // and are unaffected by /mcp refresh.
+  // メモリー上のディスク由来の設定群にある、プラグイン・拡張機能提供の
+  // サーバーを維持する。これらは設定ファイルに保存されず、
+  // `allFromDisk` には現れない。動的エントリーは別に管理され、
+  // /mcp refresh の影響を受けない。
   const previous = config.getDiskMcpServers() ?? {};
   // Startup precedence: what the session was given explicitly wins.
+  // 起動時と同様、セッションに明示的に渡した設定を優先する。
   const next: Record<string, MCPServerConfig> = {
     ...approved,
     ...explicitMcpServersByConfig.get(config),
@@ -388,6 +444,8 @@ function resolveSettingsBackedMcpServers(
 
   // Settings and MCP use the same user/project/local scope names.
   // The project MCP source also includes the separately loaded .mcp.json.
+  // 設定と MCP では、同じスコープ名 user/project/local を使う。
+  // プロジェクトの MCP の読み込み元には、別途読み込む .mcp.json も含む。
   const userServers = tagScope(loaded.user.settings.mcpServers, 'user');
   const projectServers = tagScope(
     loaded.project.settings.mcpServers,
@@ -398,6 +456,7 @@ function resolveSettingsBackedMcpServers(
     ? tagScope(loaded.local.settings.mcpServers, 'local')
     : {};
   // --settings CLI flag is user-explicit and overrides all other sources.
+  // CLI の --settings フラグはユーザーの明示指定なので、他のすべての読み込み元より優先する。
   const flagServers = tagScope(loaded.flag.settings.mcpServers, 'flag');
 
   return {
@@ -412,6 +471,8 @@ function resolveSettingsBackedMcpServers(
 function resolveLoadSkillsFromAgentsDirectory(loaded: LoadedSettings): boolean {
   // Read explicit sources: the merged schema default cannot distinguish an
   // SDK opt-in from omission. Both modes use the same source precedence.
+  // 読み込み元を明示した値から読む。マージ後のスキーマ既定値では SDK から明示的に有効化した
+  // 場合と省略した場合を区別できない。どちらのモードでも読み込み元の優先順位は同じ。
   const scopes = [
     loaded.flag.settings,
     loaded.isTrusted ? loaded.local.settings : undefined,
@@ -440,6 +501,7 @@ export interface LoadCliConfigOptions {
   flagHooks?: { [K in HookEventName]?: HookDefinition[] };
   worktreeSettings?: WorktreeSettings;
   /** Pre-resolved trust for non-interactive sessions; omitted uses CLI rules. */
+  // 非対話セッション向けに事前に判定した信頼状態。省略時は CLI の規則を使う。
   trustedFolder?: boolean;
   /** 会话所属的产品启动面（含 SDK daemon 的 'sdk' 语义），不等于 CLI 路由。 */
   startupMode?:
@@ -451,8 +513,10 @@ export interface LoadCliConfigOptions {
     | 'remoteWorker'
     | 'command';
   /** Startup-mode-specific MCP wait behavior for Config.initialize(). */
+  // Config.initialize() で MCP を待つ方法。起動モードによって異なる。
   mcpInitializationWaitStrategy?: 'none' | 'budget' | 'full';
   /** Process-level MCP pool; session configs borrow it from the framework. */
+  // プロセス単位で共有する MCP プール。セッションの設定はフレームワークから借りて使う。
   mcpManager?: import('@qwen-code/core').McpManager;
   /** 会话级调用方从 Config/params 借共享成员时直接传入；Config 只释放自己的项目 handle。 */
   resourceService?: ResourceService;
@@ -505,6 +569,7 @@ function resolveMcpConfigEntry(
       }
     } catch {
       // fall through to error
+      // 後続のエラー処理へ進む。
     }
     writeToStderr(
       `[mcp-config] Invalid inline JSON for ${sourceLabel}: expected {"mcpServers": {...}}: ${entry}\n`,
@@ -565,12 +630,15 @@ function parseLegacyMaxOutputTokens(
 }
 
 /** Sentinel that clears a persisted effort instead of selecting a level. */
+// 強度を選ばず、保存済みの推論強度を消去するための特別な値。
 const AUTO_EFFORT = 'auto';
 
 /**
  * Parses --thinking / --thinking-budget into a launch reasoning patch;
  * `auto` clears the stored thinking mode (explicit undefined).
  */
+// --thinking / --thinking-budget を解析し、起動時の推論設定の差分を作る。
+// `auto` は保存済みの思考モードを消去する（undefined を明示）。
 function parseCliThinking(
   rawMode: string | undefined,
   rawBudget: string | undefined,
@@ -611,6 +679,7 @@ function parseCliThinking(
 }
 
 /** Strict positive-integer flag parser shared by context and thinking budgets. */
+// コンテキストと推論の予算に共通の、正の整数だけを受け付けるフラグパーサー。
 function parsePositiveIntegerFlag(
   value: string | number | undefined,
 ): number | undefined {
@@ -641,6 +710,7 @@ function modelMaxAttemptsFromRetries(value: number): number {
 }
 
 /** Resolves the interactive behavior configured for a CLI invocation. */
+// CLI の呼び出しで使用する対話動作を決定する。
 export function resolveConfigInteractive(argv: CliArgs): boolean {
   return (
     !!argv.promptInteractive ||
@@ -658,6 +728,7 @@ export function resolveConfigTargetDir(cwd = process.cwd()): string {
 }
 
 /** Resolve process-owned user paths after the startup settings bootstrap. */
+// 起動時の設定を準備した後で、プロセスが管理するユーザーパスを解決する。
 export async function initializeUserResources(
   resourceService: ResourceService,
   settings?: LoadedSettings,
@@ -668,6 +739,8 @@ export async function initializeUserResources(
     userAgentSkillsDirOverride: Storage.getUserAgentSkillsDir(),
     // Startup settings may preload the shared user source. A later session's
     // effective setting can activate it on demand without a second user resource.
+    // 起動時の設定で共有のユーザーリソースを先読みできる。後からセッションの
+    // 実効設定で有効になった場合も、第 2 のリソースを作らずに同じものを使い始められる。
     loadFromAgentsDirectory:
       settings?.flag.settings.skills?.loadFromAgentsDirectory ??
       settings?.user.settings.skills?.loadFromAgentsDirectory ??
@@ -691,6 +764,7 @@ export async function loadCliConfig(
     );
   }
   // Keep the rules that produced the settings projection for later edits.
+  // 後から設定を編集するときのため、この設定ビューを作った規則を保持する。
   const resolvedSettingsService = loadedSettings.getSettingsService();
   if (resolvedSettingsService && !resolvedSettingsService.getDefinition()) {
     resolvedSettingsService.configureDefaults(
@@ -718,6 +792,7 @@ export async function loadCliConfig(
   const useHostConfig =
     (options.scope === 'host' && options.startupMode !== 'daemon') || argv.bare;
   // Host and bare projections adopt product rules without adding file sources.
+  // ホスト用のビューと最小構成のビューは、ファイルの読み込み元を増やさずに製品の規則を採用する。
   loadedSettings.attachSettingsService(settingsService, {
     bindFileSources: !useHostConfig,
   });
@@ -841,6 +916,9 @@ export async function loadCliConfig(
   // Resolve extra workspace directories from the supported trust inputs.
   // resolvePath only expands ~/ and normalizes; anchor relative values to the
   // session cwd so they can match the absolute paths tools resolve.
+  // 対応する信頼情報を使って追加のワークスペースディレクトリを解決する。
+  // resolvePath は ~/ の展開と正規化だけを行うので、相対値はセッションの
+  // cwd を基準にして、ツールが解決する絶対パスと照合できるようにする。
   const resolveTrustDir = (dir: string): string => {
     const expanded = resolvePath(dir);
     return path.isAbsolute(expanded) ? expanded : path.resolve(cwd, expanded);
@@ -896,6 +974,8 @@ export async function loadCliConfig(
 
   // In non-interactive mode, exclude ask_user unless the Host has the stdio
   // permission channel that can return structured answers.
+  // 非対話モードでは、ホストが構造化された回答を返せる stdio の権限確認
+  // チャネルを備えている場合だけ、ask_user を含める。
   const extraExcludes: string[] = [];
   if (
     !interactive &&
@@ -913,6 +993,8 @@ export async function loadCliConfig(
   const resolvedModel = argv.model ?? '';
   // ACP does not inherit new interactive/session policies from the shared
   // Config assembly path. It must be enabled through an ACP-specific design.
+  // 共有の Config 組み立て処理に対話・セッション用の方針を追加しても、
+  // ACP には自動的に適用しない。ACP 専用の設計で有効にする必要がある。
   const ultracodeAllowed = !isAcpMode;
   const rawCliEffort = argv.reasoningEffort?.trim().toLowerCase();
   const cliRequestsUltracode = rawCliEffort === 'ultracode';
@@ -934,6 +1016,8 @@ export async function loadCliConfig(
   const cliThinking = parseCliThinking(argv.thinking, argv.thinkingBudget);
   // settings.ultracode only applies when the launch carries no ordinary
   // effort/thinking; Config additionally yields to a stored effort.
+  // 起動時に通常の推論強度や思考設定を渡していない場合だけ、settings.ultracode を
+  // 適用する。Config では保存済みの推論強度も優先する。
   const hasExplicitOrdinaryEffort =
     (rawCliEffort !== undefined && !cliRequestsUltracode) ||
     cliThinking !== undefined;
@@ -958,6 +1042,8 @@ export async function loadCliConfig(
   }
   // Launch flags become a session-only patch on the main model's config,
   // applied by Config through the ModelProviderManager after startup.
+  // 起動フラグはメインモデルの設定に対するセッション限りの差分になる。
+  // 起動後に Config が ModelProviderManager を介して適用する。
   const launchModelConfig: ModelConfig = {
     ...(cliEffort || cliThinking
       ? { reasoning: { ...cliEffort, ...cliThinking } }
@@ -1000,6 +1086,7 @@ export async function loadCliConfig(
       : (settings.ui?.useAlternateBuffer ?? false);
 
   // Create MCP enablement manager and callbacks
+  // MCP の有効・無効を管理するマネージャーとコールバックを作る。
   const mcpEnablementManager = McpServerEnablementManager.getInstance();
   const mcpEnablementCallbacks =
     mcpEnablementManager.getEnablementCallbacks(loadedSettings);
@@ -1017,6 +1104,11 @@ export async function loadCliConfig(
   // observable; the new injection path is Config.setDynamicMcpServers.
   // Skip in strict mode because the disk map is intentionally empty
   // there, which would make every disk entry look "runtime-only".
+  // 従来の ACP は settings.mcpServers に書き込んで MCP
+  // サーバーを渡していたが、loadCliConfig はその値を使わない。誤用が分かるように
+  // 警告を出す。現在の追加先は Config.setDynamicMcpServers。
+  // 厳密モードではディスク由来の対応表を意図的に空にしている。
+  // すべてのディスク上のエントリーを「実行時のみ」と誤認するため、ここでは確認を省く。
   if (
     !argv.strictMcpConfig &&
     settings.mcpServers &&
@@ -1036,6 +1128,7 @@ export async function loadCliConfig(
   }
 
   // Handle ENV_MCP_CONFIG before --mcp-config so CLI values override env.
+  // CLI の値を環境変数より優先するため、ENV_MCP_CONFIG、--mcp-config の順に処理する。
   let explicitMcpServers: Record<string, MCPServerConfig> = {};
   const envMcpConfig = getTrimmedEnv(ENV_MCP_CONFIG);
   if (envMcpConfig) {
@@ -1048,6 +1141,7 @@ export async function loadCliConfig(
   }
 
   // Handle --mcp-config and --strict-mcp-config
+  // --mcp-config と --strict-mcp-config を処理する。
   for (const entry of argv.mcpConfig ?? []) {
     const external = resolveMcpConfigEntry(entry, cwd);
     explicitMcpServers = { ...explicitMcpServers, ...tagScope(external, 'flag') };
@@ -1058,6 +1152,10 @@ export async function loadCliConfig(
   // Project servers (from Project, Local, or .mcp.json) require
   // explicit user approval. Pending servers are excluded here and will be
   // presented to the user via the approval dialog at startup.
+  // 承認状態に基づいて、プロジェクト単位の MCP サーバーを絞り込む。
+  // Project、Local、.mcp.json から取得した
+  // プロジェクトのサーバーには、利用者の明示的な承認が必要。
+  // 承認待ちはここでは除外し、起動時に承認ダイアログで提示する。
   const projectMcpServers = loadProjectMcpJson(cwd, borrowedMcpManager);
   const projectServerNames = getProjectMcpServerNames(
     loadedSettings,
@@ -1066,6 +1164,9 @@ export async function loadCliConfig(
   // ACP previously omitted LoadedSettings and did not run this startup
   // approval filter. Its interactive Config flag does not imply a TUI MCP
   // approval dialog. Passing session settings must not change that policy.
+  // 従来の ACP は LoadedSettings を渡さず、起動時の
+  // 承認フィルターを使わなかった。Config に対話フラグがあっても、TUI の MCP
+  // 承認ダイアログを使うとは限らない。セッション設定を渡してもこの方針は維持する。
   if (!isAcpMode && projectServerNames.size > 0) {
     const isNonInteractive = !interactive;
     const { approved } = filterMcpServersByApproval(
@@ -1079,6 +1180,8 @@ export async function loadCliConfig(
 
   // Normalize MCP server type values (e.g. 'streamable-http' -> 'http')
   // and warn about unrecognized types.
+  // MCP サーバー種別を正規化し（例：'streamable-http' →
+  // 'http'）、未知の種別は警告する。
   mcpServers = populateMcpServerCommand(
     normalizeMcpServerConfigs(mcpServers),
     mcpServerCommand,
@@ -1086,6 +1189,8 @@ export async function loadCliConfig(
 
   // Nothing reads Config.getClientName() today; keep a stable placeholder
   // instead of sniffing the hosting IDE for a value no consumer observes.
+  // 現時点で Config.getClientName() の値を読む箇所はない。
+  // 使われない値のためにホスト IDE を調べず、固定の代替値を返す。
   const clientName = isAcpMode ? 'vscode' : undefined;
 
   const useGeneralistProfile =
@@ -1103,6 +1208,11 @@ export async function loadCliConfig(
   // Requested-name precedence (highest → lowest): `--output-style` CLI flag →
   // top-level `outputStyle` setting → `general.outputStyle`. Core applies the
   // default and may override the request with a forced plugin style.
+  // 要求された出力スタイル名を選ぶ。Core は初期化時に、自身のワークスペースと
+  // プラグインの集合を基に名前を解決する。
+  // 要求名の優先順位は、高い順に CLI フラグ `--output-style`、最上位の
+  // `outputStyle` 設定、`general.outputStyle`。
+  // Core が既定値を適用し、プラグインがスタイルを強制する場合はそちらを優先できる。
   const outputStyleName =
     (typeof argv.outputStyle === 'string' && argv.outputStyle) ||
     (typeof settings.outputStyle === 'string' && settings.outputStyle) ||
@@ -1128,6 +1238,10 @@ export async function loadCliConfig(
   // enter here directly need the same process-owned initialization first.
   // Only user/flag sources determine the initial shared user resource.
   // Project opt-ins are applied by the session resource view.
+  // ルートから起動した場合は、すでにユーザーリソースが確定している。
+  // ここへ直接入る組み込み先では、まず同じプロセス単位の初期化を行う。
+  // 最初に共有するユーザーリソースを決めるのは user と flag の読み込み元だけ。
+  // プロジェクト単位で明示的に有効化したものは、セッションのリソースビューで適用する。
   const resourceService = borrowedResourceService ?? new ResourceService();
   if (resourceService.loadFromAgentsDirectory === undefined) {
     const userResourcesDone = startupStep('user_resources');
@@ -1152,6 +1266,8 @@ export async function loadCliConfig(
     acpMode: isAcpMode,
     // Reviewed execution hosts opt in independently of their result-order policy.
     // Daemon-only and unspecified integration hosts retain the core default.
+    // 確認済みの実行ホストは、結果の順序を扱う方針とは独立にこの機能を有効化できる。
+    // デーモン専用のホストと指定のない統合ホストには、Core の既定値を使う。
     parallelReadOnlyShell:
       isLocalInteractiveSession ||
       options.startupMode === 'interactive' ||
@@ -1304,6 +1420,7 @@ export async function loadCliConfig(
     rawOutput: argv.rawOutput,
     acceptRawOutputRisk: argv.acceptRawOutputRisk,
     // TODO: loading of hooks based on workspace trust
+    // TODO: ワークスペースの信頼状態に応じてフックを読み込む。
     enableHooks:
       settings.disableAllHooks !== true && settings.hooksConfig.enabled,
     enableHooksUI:
@@ -1323,6 +1440,10 @@ export async function loadCliConfig(
         // initial config construction in the TUI entry module. Use `?? {}` so that
         // removing all hooks from a file yields an empty object (not
         // `undefined`), which lets updateHookDefinitions() clear stale defs.
+        // 各読み込み元から得たフック定義。TUI のエントリーモジュールで Config を
+        // 最初に作るときの構造に合わせる。`?? {}` を使うと、ファイルからフックを
+        // すべて削除した場合も `undefined` ではなく空のオブジェクトが
+        // 渡り、updateHookDefinitions() が古い定義を消去できる。
         hooks: refreshedSettings.merged.hooks ?? {},
         projectHooks: refreshedSettings.project.settings.hooks ?? {},
         localHooks: refreshedSettings.local.settings.hooks ?? {},
@@ -1362,6 +1483,8 @@ export async function loadCliConfig(
 
   // Inject settings file content validator so that Edit/Write tools
   // reject writes that would produce invalid settings JSON.
+  // 設定ファイルの内容を検証する関数を注入し、不正な設定 JSON を
+  // 生成する書き込みを Edit/Write ツールで拒否する。
   config.setSettingsContentValidator(validateSettingsContent);
 
   let isPlainHeadless = false;
@@ -1374,6 +1497,10 @@ export async function loadCliConfig(
   // session-level work state, not a permission mode: the permission mode starts
   // at "default" and the request is routed to PlanStateManager here.
   // Plan is fully disabled in plain headless mode (no user to approve).
+  // 起動時にプランを要求されたら、セッションの作業状態をプランにする。
+  // これは権限モードではない。権限モードは "default" で開始し、
+  // ここで PlanStateManager に要求を渡す。
+  // 通常のヘッドレスモードには承認する利用者がいないため、プラン機能を無効にする。
   const startupModeRequest =
     argv.permissionMode || settings.general?.defaultPermissionMode;
   if (isPlanModeRequest(startupModeRequest) && !isPlainHeadless) {
@@ -1390,12 +1517,16 @@ export async function loadCliConfig(
 
   // Acquire the workspace resource view here, before runtime initialization.
   // Config.initialize reuses it, or reacquires if its workspace context changes.
+  // 実行環境の初期化より先に、ここでワークスペースのリソースビューを取得する。
+  // Config.initialize は同じビューを再利用し、ワークスペースのコンテキストが変わった場合だけ取得し直す。
   const prepareResourceViewDone = startupStep('prepare_resource_view');
   try {
     await config.prepareResourceView();
   } catch (error) {
     // The acquired resource handle is refcounted; without a Config.dispose the
     // shared entry and its watchers would leak in long-lived processes.
+    // 取得したリソースハンドルには参照カウントがある。Config.dispose を
+    // 呼ばないと、長時間稼働するプロセスで共有エントリーとその監視が解放されない。
     runLogger.error(
       `[Config] Failed to prepare resource view: ${
         error instanceof Error ? error.message : String(error)

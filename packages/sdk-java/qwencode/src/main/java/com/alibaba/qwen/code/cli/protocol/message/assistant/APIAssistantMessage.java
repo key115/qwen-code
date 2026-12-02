@@ -9,45 +9,74 @@ import com.alibaba.qwen.code.cli.protocol.message.assistant.block.ContentBlock;
 /**
  * Represents an API assistant message.
  *
+ *
+ * 日本語
+ * API 形式のアシスタントメッセージを表す。
  * @author skyfire
  * @version $Id: 0.0.1
  */
 public class APIAssistantMessage {
     /**
      * Message ID.
+     *
+     * 日本語
+     * メッセージ ID。
      */
     private String id;
     /**
      * Message type.
+     *
+     * 日本語
+     * メッセージの種類。
      */
     private String type = "message";
     /**
      * Message role.
+     *
+     * 日本語
+     * メッセージのロール。
      */
     private String role = "assistant";
     /**
      * Message model.
+     *
+     * 日本語
+     * メッセージに指定されたモデル。
      */
     private String model;
     /**
      * Message content.
+     *
+     * 日本語
+     * メッセージの内容。
      */
     private List<ContentBlock<?>> content;
 
     /**
      * Stop reason.
+     *
+     * 日本語
+     * 停止理由。
      */
     @JSONField(name = "stop_reason")
     private String stopReason;
     /**
      * Usage information.
+     *
+     * 日本語
+     * 使用量の情報。
      */
     private Usage usage;
 
     /**
      * Gets the message ID.
      *
+     *
+     * 日本語
+     * メッセージ IDを取得する。
      * @return The message ID
+     *
+     * メッセージ ID
      */
     public String getId() {
         return id;
@@ -56,7 +85,12 @@ public class APIAssistantMessage {
     /**
      * Sets the message ID.
      *
+     *
+     * 日本語
+     * メッセージ IDを設定する。
      * @param id The message ID
+     *
+     * メッセージ ID
      */
     public void setId(String id) {
         this.id = id;
@@ -65,7 +99,12 @@ public class APIAssistantMessage {
     /**
      * Gets the message type.
      *
+     *
+     * 日本語
+     * メッセージの種類を取得する。
      * @return The message type
+     *
+     * メッセージの種類
      */
     public String getType() {
         return type;
@@ -74,7 +113,12 @@ public class APIAssistantMessage {
     /**
      * Sets the message type.
      *
+     *
+     * 日本語
+     * メッセージの種類を設定する。
      * @param type The message type
+     *
+     * メッセージの種類
      */
     public void setType(String type) {
         this.type = type;
@@ -83,7 +127,12 @@ public class APIAssistantMessage {
     /**
      * Gets the message role.
      *
+     *
+     * 日本語
+     * メッセージのロールを取得する。
      * @return The message role
+     *
+     * メッセージのロール
      */
     public String getRole() {
         return role;
@@ -92,7 +141,12 @@ public class APIAssistantMessage {
     /**
      * Sets the message role.
      *
+     *
+     * 日本語
+     * メッセージのロールを設定する。
      * @param role The message role
+     *
+     * メッセージのロール
      */
     public void setRole(String role) {
         this.role = role;
@@ -101,7 +155,12 @@ public class APIAssistantMessage {
     /**
      * Gets the message model.
      *
+     *
+     * 日本語
+     * メッセージに指定されたモデルを取得する。
      * @return The message model
+     *
+     * メッセージに指定されたモデル
      */
     public String getModel() {
         return model;
@@ -110,7 +169,12 @@ public class APIAssistantMessage {
     /**
      * Sets the message model.
      *
+     *
+     * 日本語
+     * メッセージに指定されたモデルを設定する。
      * @param model The message model
+     *
+     * メッセージに指定されたモデル
      */
     public void setModel(String model) {
         this.model = model;
@@ -119,7 +183,12 @@ public class APIAssistantMessage {
     /**
      * Gets the stop reason.
      *
+     *
+     * 日本語
+     * 停止理由を取得する。
      * @return The stop reason
+     *
+     * 停止理由
      */
     public String getStopReason() {
         return stopReason;
@@ -128,7 +197,12 @@ public class APIAssistantMessage {
     /**
      * Sets the stop reason.
      *
+     *
+     * 日本語
+     * 停止理由を設定する。
      * @param stopReason The stop reason
+     *
+     * 停止理由
      */
     public void setStopReason(String stopReason) {
         this.stopReason = stopReason;
@@ -137,7 +211,12 @@ public class APIAssistantMessage {
     /**
      * Gets the usage information.
      *
+     *
+     * 日本語
+     * 使用量の情報を取得する。
      * @return The usage information
+     *
+     * 使用量の情報
      */
     public Usage getUsage() {
         return usage;
@@ -146,7 +225,12 @@ public class APIAssistantMessage {
     /**
      * Sets the usage information.
      *
+     *
+     * 日本語
+     * 使用量の情報を設定する。
      * @param usage The usage information
+     *
+     * 使用量の情報
      */
     public void setUsage(Usage usage) {
         this.usage = usage;
@@ -155,7 +239,12 @@ public class APIAssistantMessage {
     /**
      * Gets the message content.
      *
+     *
+     * 日本語
+     * メッセージの内容を取得する。
      * @return The message content
+     *
+     * メッセージの内容
      */
     public List<ContentBlock<?>> getContent() {
         return content;
@@ -164,7 +253,12 @@ public class APIAssistantMessage {
     /**
      * Sets the message content.
      *
+     *
+     * 日本語
+     * メッセージの内容を設定する。
      * @param content The message content
+     *
+     * メッセージの内容
      */
     public void setContent(List<ContentBlock<?>> content) {
         this.content = content;

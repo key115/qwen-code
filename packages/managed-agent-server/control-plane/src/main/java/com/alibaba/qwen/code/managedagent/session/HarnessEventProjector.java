@@ -145,6 +145,8 @@ public class HarnessEventProjector {
         // EventIdentity.toolCallItemId is the version-1 rule the stored
         // event and the published tool result share; only the no-id fallback
         // diverges, to a separator that no "turnId:callId" can spell.
+        // EventIdentity.toolCallItemId は、保存するイベントと公開するツール結果で共通のバージョン1の規則
+        // である。ID がない場合の代替値だけは、「turnId:callId」の組では表せない区切りを使って区別する。
         safe.put("itemId", callId == null
                 ? "item_tool_" + UUID.nameUUIDFromBytes(
                         (turnId + "#source:" + sourceId)

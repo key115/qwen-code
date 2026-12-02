@@ -50,7 +50,7 @@ export const ModelSpinner: React.FC<ModelSpinnerProps> = ({
 
     const interval = setInterval(() => {
       setTime((prevTime) => prevTime + 30);
-    }, 30); // ~33fps for smooth color transitions
+    }, 30); // ~33fps for smooth color transitions（色が滑らかに変化するよう、毎秒約33フレームで描画する。）
 
     return () => clearInterval(interval);
   }, [isScreenReaderEnabled, googleGradient]);

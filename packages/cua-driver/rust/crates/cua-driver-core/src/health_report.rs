@@ -23,6 +23,32 @@
 //! check names; this module owns the cross-platform skeleton:
 //! schema shape, status rollup, include/skip filtering, JSON-RPC tool
 //! plumbing, and the text summary.
+//!
+//! `health_report` は、一度の呼び出しでドライバーを通しで診断する。
+//!
+//! 利用側は安定した診断呼び出しを一つ組み込めばよく、
+//! MCP ツール名、TCC のフィールド名、バンドル ID、OS ごと
+//! の検査項目など、qwen-cua-driver の内部を把握する必要が
+//! ない。診断モデルの全体をドライバー側で管理することで、
+//! 利用側の処理を簡潔に保ち、ドライバーを独立して改良できる。
+//!
+//! ## 安定性
+//!
+//! 出力の形式を安定した契約とし、ツールの `description` に
+//! 記載する。現在の契約は `schema_version: "1"` で、互換性を
+//! 失う変更時には `"2"` に上げる。同じ `schema_version` の
+//! まま `checks[]` に新しい `name` を追加しても互換性は
+//! 保たれるため、利用側は未知の検査名を許容する必要がある。
+//!
+//! ## 構成
+//!
+//! Swift の `HealthReportTool`（クローズ済みの PR #1905）を
+//! 標準の Rust ワークスペースに移植した。検査項目は
+//! プラットフォームごとに異なるため、`platform-macos`、
+//! `platform-windows`、`platform-linux` が [`HealthCheckProvider`] と
+//! 検査名の一覧を提供する。このモジュールはスキーマの形、
+//! 状態の集約、include/skip による選択、JSON-RPC で
+//! のツール呼び出し、テキスト要約を共通に扱う。
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -40,6 +66,11 @@ use crate::{
 // Constants live here (not on each platform) so the wire format stays
 // consistent and downstream consumers can hard-code these strings
 // against the documented `schema_version=1` contract.
+// ── 正規の検査名 ──
+//
+// 定数は各プラットフォームで個別に持たずここで定義する。
+// 通信形式を揃え、利用側が文書化された `schema_version=1` の
+// 契約に従ってこれらの文字列を固定で扱えるようにする。
 
 pub const NAME_BINARY_VERSION: &str = "binary_version";
 pub const NAME_PLATFORM_SUPPORTED: &str = "platform_supported";
@@ -57,6 +88,14 @@ pub const NAME_SCREEN_CAPTURE_CAPABILITY: &str = "screen_capture_capability";
 /// This list is fixed across platforms — a "core" check that doesn't
 /// apply on a platform simply isn't present in that platform's `names`
 /// vector, so the overall rollup ignores it.
+///
+/// 失敗するとレポート全体が `degraded` でなく `failed` に
+/// なる検査。バイナリ、プラットフォーム、MCP セッション自体は
+/// 必須で、それ以外の失敗は機能低下として扱う。
+///
+/// この一覧は全プラットフォームで共通。その OS で
+/// 対象外となる必須検査は `names` のベクターに
+/// 含まれないため、全体の判定にも影響しない。
 pub fn core_check_names() -> &'static [&'static str] {
     &[
         NAME_BINARY_VERSION,
@@ -66,8 +105,11 @@ pub fn core_check_names() -> &'static [&'static str] {
 }
 
 // ── Output model ─────────────────────────────────────────────────────────────
+// ── 出力モデル ──
 
 /// Per-check status. Serialized lowercase to match the documented contract.
+///
+/// 検査ごとの状態。文書の契約に合わせ、小文字でシリアライズする。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CheckStatus {
@@ -77,6 +119,8 @@ pub enum CheckStatus {
 }
 
 /// Aggregate health verdict. Lowercase wire format.
+///
+/// 診断結果を集約した全体の判定。通信上は小文字で表す。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Overall {
@@ -90,6 +134,12 @@ pub enum Overall {
 /// new optional fields here is non-breaking under `schema_version="1"`;
 /// removing any documented field would break consumers and gates a
 /// version bump.
+///
+/// 検査ごとの構造化データ。JSON の形を静的に判断できるよう、
+/// 自由形式のマップの代わりに固定の省略可能フィールドで
+/// 表す。`schema_version="1"` のまま省略可能フィールドを
+/// 追加できるが、文書化済みのフィールドを削除すれば互換性を
+/// 失うため、バージョンを上げる必要がある。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CheckData {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -110,6 +160,10 @@ impl CheckData {
     /// True if no field is set. Used by check authors so an empty
     /// `data` block is omitted from the wire format rather than
     /// serialized as `{}`.
+    ///
+    /// 設定済みのフィールドが一つもなければ true。
+    /// 検査の実装が空の `data` を `{}` として
+    /// 送らず、通信形式から省略するために使う。
     pub fn is_empty(&self) -> bool {
         self.bundle_identifier.is_none()
             && self.executable_path.is_none()
@@ -124,6 +178,11 @@ impl CheckData {
 ///
 /// `hint` is required on `Fail` (the documented "fail entries carry a
 /// remediation step" contract), optional on `Pass`/`Skip`.
+///
+/// `report.checks[]` の 1 項目。
+///
+/// 契約上、`Fail` には復旧手順として `hint` が
+/// 必須。`Pass` と `Skip` では省略できる。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CheckEntry {
     pub name: String,
@@ -137,6 +196,8 @@ pub struct CheckEntry {
 
 impl CheckEntry {
     /// Build a `Pass` entry with no hint and no structured data.
+    ///
+    /// ヒントも構造化データも持たない `Pass` 項目を構築する。
     pub fn pass(name: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
             name: name.into(),
@@ -150,6 +211,10 @@ impl CheckEntry {
     /// Build a `Fail` entry. `hint` is required on the contract level —
     /// taking it as a non-`Option` argument makes the requirement
     /// explicit at the call site rather than catching it in a test.
+    ///
+    /// `Fail` 項目を構築する。契約が必須とする `hint` は、
+    /// `Option` を使わず引数に必ず指定させる。
+    /// テストを待たず、呼び出す時点で要件が分かる。
     pub fn fail(
         name: impl Into<String>,
         message: impl Into<String>,
@@ -166,6 +231,9 @@ impl CheckEntry {
 
     /// Build a `Skip` entry — used when a check is filtered out by the
     /// caller's `include`/`skip` or doesn't apply to this platform.
+    ///
+    /// `Skip` 項目を構築する。呼び出し元の `include` または `skip` で
+    /// 対象外になった場合や、そのプラットフォームに当てはまらない場合に使う。
     pub fn skip(name: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
             name: name.into(),
@@ -178,6 +246,9 @@ impl CheckEntry {
 
     /// Attach structured `data`. Empty payloads are dropped so the wire
     /// format stays clean.
+    ///
+    /// 構造化された `data` を添付する。空の
+    /// ペイロードは通信上の項目から省略する。
     pub fn with_data(mut self, data: CheckData) -> Self {
         if !data.is_empty() {
             self.data = Some(data);
@@ -191,6 +262,12 @@ impl CheckEntry {
 /// JSON shape is the consumer-facing contract documented in the tool's
 /// description. Field-rename in serde keeps the snake_case wire format
 /// regardless of Rust naming.
+///
+/// `health_report` の最上位ペイロード。
+///
+/// JSON の形はツールの説明に記された利用側との
+/// 契約である。serde のフィールド名指定により、Rust 側の
+/// 名前にかかわらず通信上はスネークケースにする。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Report {
     pub schema_version: String,
@@ -201,6 +278,7 @@ pub struct Report {
 }
 
 // ── Provider trait ───────────────────────────────────────────────────────────
+// ── プロバイダーのトレイト ──
 
 /// Per-platform contract: list the canonical check names this platform
 /// supports, and run a single check by name.
@@ -209,23 +287,42 @@ pub struct Report {
 /// platform-specific TCC / UIA / AT-SPI / SCK plumbing stays out of the
 /// core. Implementations must return entries for every name in their
 /// `check_names()`; the dispatcher does not synthesize results.
+///
+/// 各プラットフォームの契約。サポートする正規の
+/// 検査名を列挙し、名前を指定して検査を一つ実行する。
+///
+/// プラットフォーム固有の TCC、UIA、AT-SPI、SCK の処理をコアから
+/// 切り離すため、実装はそれぞれの `platform-*` クレートに置く。
+/// 実装は `check_names()` に挙げたすべての名前に対して項目を
+/// 返さなければならない。ディスパッチャーが結果を補うことはない。
 #[async_trait]
 pub trait HealthCheckProvider: Send + Sync {
     /// The platform tag for the `Report.platform` field — `"darwin"`,
     /// `"win32"`, or `"linux"`. The documented stable contract.
+    ///
+    /// `Report.platform` フィールドに使用するプラットフォームのタグ。文書化した
+    /// 安定した契約として `"darwin"`、`"win32"`、`"linux"` のいずれかを使う。
     fn platform(&self) -> &'static str;
 
     /// Canonical check names, in the run order the consumer should see
     /// reflected back in `report.checks[]`.
+    ///
+    /// 正規の検査名。利用側が `report.checks[]` で
+    /// 受け取るべき実行順に並べる。
     fn check_names(&self) -> &'static [&'static str];
 
     /// Run a single check by name. The dispatcher only forwards names
     /// from `check_names()`; provider authors do not need to handle
     /// unknown names defensively.
+    ///
+    /// 名前を指定した検査を一つ実行する。ディスパッチャーが
+    /// 転送するのは `check_names()` に含まれる名前だけなので、
+    /// プロバイダーの実装で未知の名前に備える必要はない。
     async fn run_check(&self, name: &str) -> CheckEntry;
 }
 
 // ── Filter / rollup logic ────────────────────────────────────────────────────
+// ── 検査の選択と結果の集約 ──
 
 /// Decide which checks the call should actually run.
 ///
@@ -235,6 +332,15 @@ pub trait HealthCheckProvider: Send + Sync {
 ///     from a newer driver build).
 ///   - Otherwise `skip` filters out from the full canonical list.
 ///   - Empty filters → run everything.
+///
+/// 呼び出しで実際に実行する検査を決める。
+///
+///   - `include` が空でなければ優先し、正規の検査名と `include` に
+/// 共通するものだけを実行する。`include` に未知の名前が
+/// あっても黙って無視する。利用側が新しいドライバーの
+/// 検査名を知っている場合に備えるためである。
+///   - それ以外は正規の全検査から `skip` に該当するものを除外する。
+///   - どのフィルターも空ならすべて実行する。
 pub fn select_checks(
     all_checks: &[&str],
     include: &BTreeSet<String>,
@@ -251,6 +357,8 @@ pub fn select_checks(
 }
 
 /// Roll per-check statuses up into the documented overall verdict.
+///
+/// 検査ごとの状態を集約し、文書で規定した全体の判定を求める。
 pub fn compute_overall(checks: &[CheckEntry]) -> Overall {
     let core: BTreeSet<&str> = core_check_names().iter().copied().collect();
     let mut any_fail = false;
@@ -276,6 +384,10 @@ pub fn compute_overall(checks: &[CheckEntry]) -> Overall {
 /// Pull a `BTreeSet<String>` out of a JSON value, treating non-array
 /// inputs and non-string items as empty. Used to parse the optional
 /// `include` / `skip` arguments.
+///
+/// JSON 値から `BTreeSet<String>` を取り出す。
+/// 配列でなければ空とし、文字列以外の要素は無視する。
+/// 省略可能な `include` と `skip` の解析に使う。
 pub fn parse_string_set(v: Option<&Value>) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     let Some(Value::Array(items)) = v else {
@@ -290,10 +402,15 @@ pub fn parse_string_set(v: Option<&Value>) -> BTreeSet<String> {
 }
 
 // ── Text summary ─────────────────────────────────────────────────────────────
+// ── テキスト要約 ──
 
 /// Compact human-readable summary of a report, for clients squinting at
 /// MCP traces. `structuredContent` is the authoritative wire format;
 /// this text is decorative.
+///
+/// MCP のトレースを読む人向けの簡潔な診断要約。
+/// 正式な通信形式は `structuredContent` で
+/// あり、このテキストは読みやすさを補う。
 pub fn text_summary(report: &Report) -> String {
     let overall_icon = match report.overall {
         Overall::Ok => "✅",
@@ -321,10 +438,15 @@ pub fn text_summary(report: &Report) -> String {
 }
 
 // ── The MCP tool ─────────────────────────────────────────────────────────────
+// ── MCP ツール ──
 
 /// Cross-platform `health_report` MCP tool. The platform-specific bits
 /// (which checks to run, how to run each one) are supplied by the
 /// `HealthCheckProvider` passed at construction time.
+///
+/// 複数のプラットフォームで動作する `health_report` MCP ツール。
+/// 対象の検査やその実行方法など、OS 固有の部分は
+/// 構築時に渡す `HealthCheckProvider` が提供する。
 pub struct HealthReportTool {
     provider: Arc<dyn HealthCheckProvider>,
 }
@@ -343,6 +465,9 @@ fn def() -> &'static ToolDef {
         // The description is part of the public contract — downstream
         // consumers depend on it spelling out `schema_version="1"` and the per-
         // platform check matrix. A test pins this commitment.
+        // 説明文も公開契約の一部である。利用側は `schema_version="1"` と
+        // プラットフォーム別の検査項目が明記されることを
+        // 前提にしており、この約束をテストで固定する。
         description: r#"Single-call end-to-end driver diagnostics. Designed to let downstream consumers ship one stable call instead of stitching together check_permissions, doctor, version, bundle attribution, and platform capability status. On macOS, prompt-capable direct capture is deliberately skipped; use `qwen-cua-driver permissions grant` to verify it explicitly. qwen-cua-driver owns the health model; consumers stay thin.
 
 Input — all optional:
@@ -404,6 +529,7 @@ Stability: schema_version="1" is the contract. Future breaking changes will be `
             "additionalProperties": false,
         }),
         // This is a diagnostic probe; it never mutates driver state.
+        // このプローブは診断専用で、ドライバーの状態を変更しない。
         read_only: true,
         destructive: false,
         idempotent: true,
@@ -426,6 +552,8 @@ impl Tool for HealthReportTool {
 
         // Every canonical check appears in the output, even if filtered
         // out — consumers get a complete map of what was considered.
+        // フィルターで除外したものを含め、正規の検査はすべて出力に
+        // 現れる。利用側はどの項目を検討したかを漏れなく確認できる。
         let mut checks: Vec<CheckEntry> = Vec::with_capacity(all.len());
         for name in all {
             if !to_run.contains(*name) {
@@ -451,11 +579,16 @@ impl Tool for HealthReportTool {
         // must NEVER itself set isError, regardless of how degraded
         // the report is, or consumers can't tell apart "tool broken"
         // from "driver degraded".
+        // health_report は、利用側が何の調子が悪いかを調べるため
+        // のプローブ。診断結果がどれだけ悪くても、ツールの
+        // 応答自体に isError を設定してはならない。ツール自体の
+        // 異常とドライバーの機能低下を区別できなくなるためである。
         ToolResult::text(text).with_structured(structured)
     }
 }
 
 // ── Tests ────────────────────────────────────────────────────────────────────
+// ── テスト ──
 
 #[cfg(test)]
 mod tests {
@@ -465,11 +598,16 @@ mod tests {
     // A platform-agnostic fixture provider used to exercise the
     // dispatcher, filter, and rollup logic without touching any real
     // TCC / UIA / SCK plumbing.
+    // 実際の TCC、UIA、SCK を使わず、振り分け、
+    // フィルター、集約の処理を試すため
+    // の OS に依存しないテストプロバイダー。
     struct FixtureProvider {
         names: &'static [&'static str],
         platform: &'static str,
         // Per-name override: if Some, return this entry; if None, return
         // a vanilla Pass with the canonical name.
+        // 名前別の上書き。Some なら指定の項目を、
+        // None なら正規の名前を持つ標準の Pass 項目を返す。
         fail_names: BTreeSet<String>,
     }
 
@@ -576,6 +714,7 @@ mod tests {
     #[test]
     fn non_core_fail_is_degraded() {
         // bundle_identity is non-core.
+        // bundle_identity は必須の検査ではない。
         let checks: Vec<_> = macos_names()
             .iter()
             .map(|n| {
@@ -622,6 +761,7 @@ mod tests {
     }
 
     // ── invoke end-to-end via the fixture provider ───────────────────
+    // ── テストプロバイダー経由で invoke を通しで検証 ──
 
     #[tokio::test]
     async fn invoke_no_args_produces_documented_schema() {
@@ -638,6 +778,7 @@ mod tests {
         );
         let structured = result.structured_content.expect("structured payload");
         // Top-level keys must match the documented schema verbatim.
+        // 最上位のキーは、文書化したスキーマの表記と完全に一致する必要がある。
         assert_eq!(structured["schema_version"], "1");
         assert_eq!(structured["platform"], "darwin");
         assert!(structured["driver_version"].is_string());
@@ -697,6 +838,8 @@ mod tests {
     async fn fail_mode_does_not_set_is_error() {
         // Every check fails — overall should be Failed but the tool
         // result itself must NOT set isError.
+        // 全検査が失敗する場合、全体の判定は Failed だが、
+        // ツールの結果自体には isError を設定してはならない。
         let mut fail = BTreeSet::new();
         for n in macos_names() {
             fail.insert((*n).to_owned());
@@ -715,6 +858,7 @@ mod tests {
         let structured = result.structured_content.expect("structured");
         assert_eq!(structured["overall"], "failed");
         // Every entry must carry hint + message.
+        // すべての項目にヒントとメッセージが必要。
         for entry in structured["checks"].as_array().unwrap() {
             assert_eq!(entry["status"], "fail");
             assert!(!entry["hint"].as_str().unwrap_or("").is_empty());
@@ -723,6 +867,7 @@ mod tests {
     }
 
     // ── tool description contract ────────────────────────────────────
+    // ── ツール説明の契約 ──
 
     #[test]
     fn description_commits_to_schema_version_1() {
@@ -731,6 +876,11 @@ mod tests {
         // change that drops this commitment from the schema text
         // without bumping the version would silently break consumers
         // — this test fails loudly the moment that drift starts.
+        // PR の説明と利用側の実装は `schema_version: "1"` を
+        // 前提にしている。バージョンを
+        // 上げずスキーマ説明からこの約束を消すと、
+        // 利用側の互換性が知らないうちに失われる。
+        // このテストはずれが生じた時点で失敗する。
         let description = &def().description;
         assert!(
             description.contains(r#"schema_version="1""#)
@@ -741,6 +891,8 @@ mod tests {
 
     // Belt-and-suspenders use of `parse_args` — keeps the helper
     // exercised in case future tests reach for it.
+    // 後続のテストが使う場合に備え、念の
+    // ため `parse_args` をここでも実行しておく。
     #[test]
     fn parse_args_compiles() {
         let _ = parse_args(json!({ "include": ["x"], "skip": ["y"] }));

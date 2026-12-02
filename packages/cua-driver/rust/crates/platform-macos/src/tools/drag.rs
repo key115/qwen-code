@@ -6,6 +6,15 @@
 //! All coordinates are in window-local screenshot pixels (same space as
 //! `get_window_state` returns). `from_zoom=true` translates from the most
 //! recent zoom crop context, same as click/double_click.
+//!
+//! drag ツール。Swift の参照実装 DragTool.swift に対応する。
+//!
+//! ボタンを押してドラッグし、離すジェスチャー。(from_x, from_y) で mouseDown、
+//! 経路上の補間点で N 回の mouseDragged、(to_x, to_y) で mouseUp を送る。
+//!
+//! 座標はすべてウィンドウ内のスクリーンショットのピクセル値で、
+//! `get_window_state` の戻り値と同じ座標系。`from_zoom=true` の場合
+//! は click や double_click と同様に、直近に拡大表示した切り抜き領域から変換する。
 
 use async_trait::async_trait;
 use cua_driver_contract::{ClickButton, DragInput};
@@ -40,6 +49,8 @@ fn prepare_foreground_drag(pid: i32, window_id: u32, x: f64, y: f64) -> anyhow::
 
     // An app can be frontmost and AX-focused while its window stays occluded.
     // Global HID needs the exact window raised and the starting point verified.
+    // アプリが最前面で AX フォーカスを持っていても、対象ウィンドウが隠れている場合がある。
+    // グローバル HID を使うには、そのウィンドウを前面に出し、開始位置を確認する必要がある。
     super::bring_to_front::raise_exact_ax_window(pid, window_id);
     let system = unsafe { AXUIElementCreateSystemWide() };
     if system.is_null() {
@@ -240,6 +251,10 @@ impl Tool for DragTool {
         // press-drag-release gesture (the explicit last resort for surfaces
         // that drop background CGEvents), via the same skylight assist click
         // uses. Requires a window_id to have a window to front.
+        // delivery_mode が foreground の場合、ボタンを押してドラッグし、離す操作の
+        // 前にウィンドウを一時的に最前面にする。バックグラウンドの CGEvent を
+        // 受け付けない画面で明示的に選ぶ最後の手段で、click と同じ skylight の
+        // 補助処理を使う。前面に出すウィンドウを特定するため、window_id が必須となる。
         let delivery_mode = super::DeliveryMode::parse(args.opt_str("delivery_mode").as_deref());
         if !delivery_mode.is_foreground() {
             return ToolResult::error(
@@ -249,6 +264,7 @@ impl Tool for DragTool {
             .with_structured(serde_json::json!({ "code": "unsupported_on_platform", "sent":false }));
         }
         // Coerce integer or float from JSON for coordinate fields.
+        // 座標フィールドの JSON 値として整数と浮動小数点数のどちらも受け取り、変換する。
         let coerce = |key: &str| -> Option<f64> {
             args.opt_f64(key)
                 .or_else(|| args.opt_i64(key).map(|i| i as f64))
@@ -290,6 +306,7 @@ impl Tool for DragTool {
         };
 
         // from_zoom: translate from last zoom crop context.
+        // from_zoom は直近の拡大用切り抜き領域を基準に座標を変換する。
         if from_zoom {
             match self.state.zoom_registry.get(pid) {
                 Some(ctx) => {
@@ -317,6 +334,9 @@ impl Tool for DragTool {
         // window-local logical coords for CGEventSetWindowLocation. Both ends of
         // the drag resolve against ONE frame, so a window that closed mid-call
         // refuses rather than dragging across the desktop behind it.
+        // ウィンドウ内のスクリーンショットのピクセル値を画面座標と、CGEventSetWindowLocation 用の
+        // ウィンドウ内の論理座標に変換する。ドラッグの両端を一つのフレームで解決し、呼び出し
+        // の途中でウィンドウが閉じた場合には背後のデスクトップをドラッグせず操作を拒否する。
         let (from_sx, from_sy, from_lx, from_ly, to_sx, to_sy, to_lx, to_ly) =
             if let Some(wid) = window_id {
                 match super::px_frame::resolve_or_refuse(wid).await {
@@ -332,6 +352,7 @@ impl Tool for DragTool {
             };
 
         // Animate agent cursor along drag path (start → end).
+        // エージェントのカーソルをドラッグ経路の始点から終点までアニメーションで移動する。
         if let Some(wid) = window_id {
             crate::cursor::overlay::send_command(
                 cursor_key.clone(),
@@ -345,6 +366,10 @@ impl Tool for DragTool {
         // windows (drop on Dock, drop on background app icon) and the
         // mouseDown half-event alone can activate the target app on some
         // Chromium builds. Wrap to catch + report both.
+        // フォーカス変化の抑制（Swift の WindowChangeDetector と FocusGuard）。
+        // Dock や背面のアプリのアイコンにドロップすると、ドラッグ＆ドロップの副作用で
+        // 補助ウィンドウが開くことがある。一部の Chromium ビルドでは mouseDown だけで
+        // 対象アプリがアクティブになる。両方を検出して報告するため、操作全体を囲む。
         let prior_front = apps::frontmost_pid();
         let fg = delivery_mode.is_foreground() && window_id.is_some();
         let snapshot = if fg {
@@ -354,6 +379,7 @@ impl Tool for DragTool {
         };
 
         // Dispatch blocking drag synthesis.
+        // ブロッキング処理でドラッグイベントを合成して送る。
         let mods_owned = modifiers.clone();
         let cursor_for_drag = cursor_key.clone();
         crate::cursor::overlay::send_command(
@@ -365,6 +391,9 @@ impl Tool for DragTool {
             // HID stream carries the pressed-button state. A suppression lease
             // here would race that activation and restore the prior app before
             // Chromium receives the gesture.
+            // フォアグラウンドのドラッグでは意図的に対象をアクティブにし、グローバル HID のイベント列に
+            // ボタンを押したままの状態を反映させる。ここでフォーカス抑制用のリースを使うと、
+            // アクティブ化と競合し、ジェスチャーが Chromium に届く前に元のアプリに戻ってしまう。
             if fg { None } else { Some(pid) },
             prior_front,
             "drag.CGEvent",
@@ -421,6 +450,8 @@ impl Tool for DragTool {
                     };
                     // Foreground rung: activate for the complete HID gesture,
                     // then restore the prior app after pointer capture settles.
+                    // フォアグラウンドでは HID ジェスチャーの間は対象をアクティブに
+                    // 保ち、ポインターキャプチャが落ち着いてから元のアプリに戻す。
                     match (fg, window_id) {
                         (true, Some(wid)) => {
                             crate::input::skylight::with_foreground_hid_activation(pid, wid, do_it)

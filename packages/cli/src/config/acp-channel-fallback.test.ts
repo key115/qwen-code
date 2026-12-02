@@ -29,6 +29,9 @@ describe('resolveDaemonExportChannel', () => {
     ).toBe('desktop');
     expect(resolveDaemonExportChannel(undefined, {})).toBe('daemon');
     // A co-resident harness's marker must not relabel an independent daemon.
+    //
+    // 日本語
+    // 同じプロセスで動くハーネスのマーカーで、独立したデーモンのチャンネルを変更してはいけない。
     expect(
       resolveDaemonExportChannel(undefined, {
         [QWEN_CODE_MANAGED_RUNTIME_ENV]: '1',
@@ -53,6 +56,9 @@ describe('resolveAcpChannelFallback', () => {
       'desktop',
     );
     // Tauri sessions are daemon-spawned too; the launcher identity wins.
+    //
+    // 日本語
+    // Tauri のセッションもデーモンが起動するが、ランチャーの識別情報を優先する。
     expect(
       resolveAcpChannelFallback({
         [QWEN_CODE_SERVE_ENV]: '1',
@@ -66,6 +72,9 @@ describe('resolveAcpChannelFallback', () => {
       resolveAcpChannelFallback({ [QWEN_CODE_MANAGED_RUNTIME_ENV]: '1' }),
     ).toBe('managed');
     // The Harness is a daemon too; the Managed deployment identity wins.
+    //
+    // 日本語
+    // Harness もデーモンだが、Managed のデプロイを示す識別情報を優先する。
     expect(
       resolveAcpChannelFallback({
         [QWEN_CODE_SERVE_ENV]: '1',

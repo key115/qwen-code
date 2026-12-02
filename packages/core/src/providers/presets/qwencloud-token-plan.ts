@@ -11,12 +11,15 @@ import { QWENCLOUD_MODELS } from './qwencloud-standard.js';
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------
+//
+// 日本語
+// 定数の定義
 
 export const QWENCLOUD_TOKEN_PLAN_ENV_KEY = 'QWENCLOUD_TOKEN_PLAN_API_KEY';
-/** 千问AI平台 (China) Token Plan — dedicated subscription endpoint. */
+/** 千问AI平台 (China) Token Plan — dedicated subscription endpoint. （千问AI平台（中国）の Token Plan で、サブスクリプション専用のエンドポイントです。） */
 export const QWENCLOUD_TOKEN_PLAN_CHINA_BASE_URL =
   'https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1';
-/** QwenCloud (International) Token Plan — dedicated subscription endpoint. */
+/** QwenCloud (International) Token Plan — dedicated subscription endpoint. （国際版 QwenCloud の Token Plan で、サブスクリプション専用のエンドポイントです。） */
 export const QWENCLOUD_TOKEN_PLAN_GLOBAL_BASE_URL =
   'https://token-plan.maas.qwencloudapi.com/compatible-mode/v1';
 
@@ -28,9 +31,16 @@ export const QWENCLOUD_TOKEN_PLAN_GLOBAL_DOC_URL =
 // ---------------------------------------------------------------------------
 // Provider config
 // ---------------------------------------------------------------------------
+//
+// 日本語
+// プロバイダー設定
 
 // kimi-k3 returns model_not_found on Token Plan; catalog omissions alone do not
 // establish unavailability (deepseek-v4-pro-0813 remains callable).
+//
+// 日本語
+// Token Plan では kimi-k3 が model_not_found を返します。カタログに載っていないだけでは
+// 利用不可とは確定できません。deepseek-v4-pro-0813 は引き続き呼び出せます。
 const QWENCLOUD_TOKEN_PLAN_MODELS = QWENCLOUD_MODELS.filter(
   (model) => model.id !== 'kimi-k3',
 );
@@ -60,6 +70,10 @@ export const qwencloudTokenPlanProvider: ProviderConfig = {
   envKey: QWENCLOUD_TOKEN_PLAN_ENV_KEY,
   // The plan docs do not enumerate which chat models a tier unlocks, so the
   // seeded catalog is only the offline fallback; discovery reads `/models`.
+  //
+  // 日本語
+  // プランの文書は、各契約段階で利用できるチャットモデルを列挙していません。
+  // 初期カタログはオフライン時のフォールバックに限り、通常の検出は `/models` から読み取ります。
   models: QWENCLOUD_TOKEN_PLAN_MODELS,
   modelsEditable: true,
   supportsModelDiscovery: true,
@@ -70,6 +84,10 @@ export const qwencloudTokenPlanProvider: ProviderConfig = {
   apiKeyPlaceholder: 'sk-sp-...',
   // Token Plan keys are issued with a dedicated `sk-sp-` prefix; a plain
   // pay-as-you-go key cannot draw down the subscription quota.
+  //
+  // 日本語
+  // Token Plan のキーには専用の `sk-sp-` 接頭辞が付きます。
+  // 通常の従量課金のキーではサブスクリプションの利用枠を消費できません。
   validateApiKey: (key) =>
     key.startsWith('sk-sp-')
       ? null
@@ -82,6 +100,11 @@ export const qwencloudTokenPlanProvider: ProviderConfig = {
   // Same server-side Harness tools as the pay-as-you-go endpoints. The plan
   // docs scope them to models served over the Responses API; a Chat
   // Completions-only model will not invoke them.
+  //
+  // 日本語
+  // 従量課金のエンドポイントと同じ、サーバー側の Harness ツールです。
+  // プランの文書では Responses API 経由で提供するモデルが対象です。
+  // Chat Completions 専用のモデルではこれらを呼び出しません。
   webSearch: { backend: 'dashscope' },
   uiGroup: 'qwencloud',
   uiLabels: {

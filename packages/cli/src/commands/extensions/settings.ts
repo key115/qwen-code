@@ -16,6 +16,7 @@ import { t } from '../../i18n/index.js';
 import { writeStdoutLine } from '../../utils/stdioHelpers.js';
 
 // --- SET COMMAND ---
+// 設定値を書き込む set コマンド。
 interface SetArgs {
   name: string;
   setting: string;
@@ -65,6 +66,7 @@ const setCommand: CommandModule<object, SetArgs> = {
 };
 
 // --- LIST COMMAND ---
+// 設定値を列挙する list コマンド。
 interface ListArgs {
   name: string;
 }
@@ -136,6 +138,7 @@ const listCommand: CommandModule<object, ListArgs> = {
 };
 
 // --- SETTINGS COMMAND ---
+// 設定を扱う settings コマンド。
 export const settingsCommand: CommandModule = {
   command: 'settings <command>',
   describe: t('Manage extension settings.'),
@@ -148,5 +151,7 @@ export const settingsCommand: CommandModule = {
   handler: () => {
     // This handler is not called when a subcommand is provided.
     // Yargs will show the help menu.
+    // サブコマンドが指定されるとこのハンドラーは呼ばれない。
+    // ヘルプの表示は yargs が行う。
   },
 };

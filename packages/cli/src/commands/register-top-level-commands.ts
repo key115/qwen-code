@@ -27,6 +27,7 @@ export async function registerTopLevelCommands(
   rawArgv: readonly string[],
 ): Promise<void> {
   // Keep yargs builders synchronous so validation retains its .fail() path.
+  // 検証失敗時に .fail() が呼ばれるよう、yargs のビルダーは同期処理にする。
   const eager = rawArgv.some((arg) => arg.includes('get-yargs-completions'));
 
   async function register<U>(

@@ -19,6 +19,12 @@ import java.util.function.Function;
  * caller sees a lost acknowledgement over a durable record instead of a
  * rollback, which is what a store that committed and then lost its reply
  * looks like.
+ *
+ * FG12b（#14447）。本物のコミットトランザクション内で、MCP または Hook の状態遷移の指定した1段階
+ * を拒否するテスト専用ストア。ゲートの TestConfiguration のみで登録し、製品コードに障害注入用の
+ * 処理を加えない。FG13a では確認応答喪失も検証する。コミットは成功し、トランザクションのコミット
+ * 後コールバックから失敗を報告する。呼び出し元からはロールバックではなく、記録は永続化されたが
+ * 応答だけが失われた状態に見える。
  */
 public class FaultingExtensionRecordStore
         extends JdbcManagedExtensionRecordStore {
@@ -71,6 +77,10 @@ public class FaultingExtensionRecordStore
      * The row is only written here, inside the caller's transaction; reporting
      * the loss from this frame would roll the commit back. The callback runs
      * after the transaction manager commits, so the record stays durable.
+     *
+     * ここで行を書くのは呼び出し元のトランザクション内であり、この場で喪失を報告するとコミットを
+     * ロールバックしてしまう。コールバックはトランザクションマネージャーのコミット後に実行される
+     * ため、記録は永続化されたままになる。
      */
     private void loseAckAfterCommit(byte[] recordBytes,
             Function<String, StoredResource> resources) {

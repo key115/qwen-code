@@ -22,6 +22,11 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
  * accepted; the bare shapes it once returned (a running answer without a
  * unitName, an exited answer with all-null evidence) are rejected here and
  * would wedge the hold — and therefore Session close/delete — forever.
+ *
+ * 端末の保持が確定するのは、ワーカーの保守応答がこの通信形式の検証を通った場合だけである。
+ * 実際の応答形式はすべて受け付ける必要がある。かつて返していた情報不足の形式（unitName
+ * のない実行中応答、証拠がすべて null の終了応答）はここで拒否され、保持が解除できず、セッション
+ * の終了や削除も永久に進まなくなる。
  */
 class ManagedTerminalProtocolTest {
     private static RuntimeSession session() {
@@ -116,6 +121,12 @@ class ManagedTerminalProtocolTest {
      * serialized answers. A key rename on either side reds its own suite
      * instead of drifting into a runtime managed_terminal_response_invalid
      * that wedges the hold.
+     *
+     * ワーカー経路のテスト managed-terminal-routes.test.ts は、実際の生成側を各状態にして、
+     * 応答がこのフィクスチャと構造上も完全に一致することを検証する。ここでは検証器がそれらの
+     * シリアライズ済み応答をすべて受け付けることを確認する。どちらかでキー名が変わればその側のテスト
+     * が失敗し、実行時の managed_terminal_response_invalid で保持が解除できなくなるまで見過ごされる
+     * のを防ぐ。
      */
     @Test
     void consumesTheSharedWorkerEnvelopeFixture() throws Exception {

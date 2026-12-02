@@ -18,6 +18,10 @@ type Scope = 'user' | 'project' | 'local' | 'flag';
  * gates the local project scope on it, so the untrusted case gets its own
  * tests rather than being the silent default here.
  */
+// 読み込む 4 つのスコープだけを公開する、テスト用の最小限の LoadedSettings。
+// 通常のケースに合わせて `isTrusted` は true を既定とする。
+// ローカルのプロジェクトスコープを利用できるかはこの値で決まるため、
+// 未信頼のケースは専用テストで検証する。
 function settings(
   values: Partial<Record<Scope, string>>,
   isTrusted = true,
@@ -58,6 +62,9 @@ describe('resolveCrossSessionInbound', () => {
       // The reason this scope is not grouped with the repository's file: a
       // user-wide hold that cannot be relaxed for one project is a setting the
       // per-project override file exists to relax.
+      // このスコープをリポジトリの共有ファイルと別に扱う理由。
+      // ユーザー全体の保留方針を 1 つのプロジェクトだけで緩めたい場合に、
+      // そのための個別設定ファイルを使えるようにする。
       expect(policyOf({ user: 'hold', local: 'accept' })).toBe('accept');
     });
 
@@ -68,6 +75,8 @@ describe('resolveCrossSessionInbound', () => {
     it('ignores the local scope in an untrusted project', () => {
       // `LoadedSettings` empties an untrusted `project` but not `local`, so
       // without the resolver's own gate this would loosen the user's hold.
+      // `LoadedSettings` は未信頼の `project` 層を空にするが、`local` 層は
+      // 空にしない。設定の解決時に信頼を確認しなければ、ユーザーが指定した保留方針が弱まってしまう。
       expect(policyOf({ user: 'hold', local: 'accept' }, false)).toBe('hold');
     });
   });
@@ -84,6 +93,8 @@ describe('resolveCrossSessionInbound', () => {
     it('tightens a local project value it outranks in severity', () => {
       // Trusting the local scope does not exempt it: the repository may still
       // pull any resolved value in the one direction it is allowed to move.
+      // ローカルスコープを信頼しても、リポジトリ側の制限を受けなくなるわけではない。
+      // 解決された値は、許可された方向に限ってリポジトリ側が変更できる。
       expect(policyOf({ project: 'refuse', local: 'accept' })).toBe('refuse');
     });
 
@@ -94,6 +105,8 @@ describe('resolveCrossSessionInbound', () => {
     it('treats an unset trusted scope as accept for the comparison', () => {
       // project:accept must not become the answer just because it is set,
       // but it also must not be treated as a tightening of nothing.
+      // project:accept は設定されているだけで採用してはいけない一方、
+      // 何も指定されていない状態を厳しくしたとも扱ってはいけない。
       expect(policyOf({ project: 'accept' })).toBeUndefined();
     });
   });
@@ -127,6 +140,9 @@ describe('resolveCrossSessionInbound', () => {
       // Attribution drives more than the wording in `/peers`: a `repo` source
       // becomes the `repo-setting` hold cause, which asks per message instead
       // of honouring the value as a standing instruction.
+      // 設定の出所は `/peers` での表記に加え、動作も左右する。
+      // `repo` に由来する保留は `repo-setting` として、
+      // 恒常的な指示にせずメッセージごとに確認する。
       expect(
         resolveCrossSessionInbound(settings({ local: 'refuse' })),
       ).toMatchObject({
@@ -138,6 +154,7 @@ describe('resolveCrossSessionInbound', () => {
 
     it('attributes to the repo when a repo value overrides the user', () => {
       // The case a user cannot otherwise explain: their own accept is ignored.
+      // 自分で許可を指定したのに適用されない、利用者には理由の見えにくいケース。
       expect(
         resolveCrossSessionInbound(
           settings({ user: 'accept', project: 'hold' }),

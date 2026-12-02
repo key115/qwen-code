@@ -51,7 +51,7 @@ type ReconcilePrivateView = {
   stopServer(name: string, handle: unknown): Promise<void>;
 };
 
-/** Private members the cases stub or call directly. */
+/** Private members the cases stub or call directly. （テストケースがスタブに差し替えるか、直接呼び出す private メンバーです。） */
 type ManagerPrivates = {
   checkWorkspaceTrust: () => Promise<boolean>;
   isPathSafe: () => boolean;
@@ -93,7 +93,7 @@ function createManager(workspaceRoot: string): PathSafeManager {
   ) as unknown as PathSafeManager;
 }
 
-/** A start/stop stub that just moves the handle to `status`. */
+/** A start/stop stub that just moves the handle to `status`. （ハンドルを `status` の状態に移すだけの、起動と停止のスタブです。） */
 const setStatus =
   (status: string) => async (_name: string, handle: unknown) => {
     (handle as { status: string }).status = status;
@@ -141,6 +141,9 @@ function spyPrivate<K extends keyof ManagerPrivates>(
 /**
  * Opens the trust and path-safety gates; command lookup answers `lookups`
  * in order when given (then falls through to the real probe), else true.
+ *
+ * 日本語
+ * ワークスペースの信頼とパスの安全性の判定を通すようにします。コマンド検索は `lookups` が渡されれば順にその値を返し、なくなれば実際の検索を行います。最初から渡されなければ true を返します。
  */
 function openGates(manager: LspServerManager, lookups?: boolean[]) {
   spyPrivate(manager, 'checkWorkspaceTrust').mockResolvedValue(true);
@@ -151,7 +154,7 @@ function openGates(manager: LspServerManager, lookups?: boolean[]) {
   return commandExists;
 }
 
-/** Every connection attempt hands back `result`; initialize resolves. */
+/** Every connection attempt hands back `result`; initialize resolves. （どの接続試行も `result` を返し、initialize は正常に完了します。） */
 function stubConnection(manager: LspServerManager, result: object) {
   return {
     createLspConnection: spyPrivate(
@@ -165,7 +168,7 @@ function stubConnection(manager: LspServerManager, result: object) {
   };
 }
 
-/** A mock process that records the 'exit' handler startup installs. */
+/** A mock process that records the 'exit' handler startup installs. （起動時に登録する 'exit' ハンドラーを記録するモックプロセスです。） */
 function crashableProcess(
   overrides: Parameters<typeof createMockProcess>[0] = {},
 ) {
@@ -187,7 +190,7 @@ function crashableProcess(
   return { process, crash };
 }
 
-/** A trusted manager with open gates whose connections carry a crashable process. */
+/** A trusted manager with open gates whose connections carry a crashable process. （信頼済みで判定を通過するマネージャーです。接続には異常終了させられるプロセスを持たせます。） */
 function crashingManager(lookups?: boolean[]) {
   const manager = createTrustedManager();
   const { process, crash } = crashableProcess();
@@ -199,7 +202,7 @@ function crashingManager(lookups?: boolean[]) {
   return { manager, crash, ...spies };
 }
 
-/** Registers `config` and returns clangd's (asserted) handle. */
+/** Registers `config` and returns clangd's (asserted) handle. （`config` を登録し、検証済みの clangd のハンドルを返します。） */
 function registerHandle(
   manager: LspServerManager,
   config: LspServerConfig = serverConfig,
@@ -210,7 +213,7 @@ function registerHandle(
   return handle!;
 }
 
-/** Registers `config` with its handle READY on `connection` (and `process`). */
+/** Registers `config` with its handle READY on `connection` (and `process`). （`config` を登録し、ハンドルを READY にして `connection` と `process` を設定します。） */
 function readyHandle(
   manager: LspServerManager,
   config: LspServerConfig,
@@ -230,7 +233,7 @@ const tsHandle = (extra: Partial<LspServerHandle>): LspServerHandle => ({
   ...extra,
 });
 
-/** A tcp server config that spawns node with `args` for a port nothing serves. */
+/** A tcp server config that spawns node with `args` for a port nothing serves. （何も応答しないポートに対する `args` で node を起動する TCP サーバー設定です。） */
 const socketChildConfig = (args: string[], port: number): LspServerConfig => ({
   ...serverConfig,
   command: process.execPath,
@@ -242,7 +245,7 @@ const socketChildConfig = (args: string[], port: number): LspServerConfig => ({
   startupTimeout: 30_000,
 });
 
-/** Whether stopAll settles within a second. */
+/** Whether stopAll settles within a second. （stopAll が1秒以内に完了するかどうかです。） */
 const stopsPromptly = (manager: LspServerManager) =>
   Promise.race([
     manager.stopAll().then(() => true),
@@ -262,6 +265,9 @@ describe('LspServerManager', () => {
     const manager = createTrustedManager();
     const warmupFile = path.resolve('main.ts');
     // SAFETY: Stub discovery only; the real warmup callback and catch execute.
+    //
+    // 日本語
+    // 検出だけをスタブに差し替え、実際の準備用のコールバックと catch を実行します。
     spyPrivate(manager, 'findFirstTypescriptFile').mockReturnValue(warmupFile);
     const handle = tsHandle({
       connection: {
@@ -316,11 +322,19 @@ describe('LspServerManager', () => {
     const synchronize = vi.fn(() => true);
     // A forced attempt that never reaches delivery (no TypeScript file found)
     // must not destroy the established latch: the unlock sits below the guard.
+    //
+    // 日本語
+    // TypeScript ファイルが見つからず配信まで進まない強制試行で、
+    // すでに準備済みの印を消してはいけません。印を解除するのは、ファイルの確認を通過してからです。
     await manager.warmupTypescriptServer(handle, synchronize, true);
     expect(handle.warmedUp).toBe(true);
     expect(synchronize).not.toHaveBeenCalled();
     // A later ordinary query stays short-circuited by the intact latch, so the
     // unbounded per-query discovery glob is not re-run.
+    //
+    // 日本語
+    // 後の通常の問い合わせも、維持された準備済みの印により短絡されるため、
+    // 問い合わせごとに上限なしで行う glob の検出を再実行しません。
     discovery.mockClear();
     await manager.warmupTypescriptServer(handle, synchronize);
     expect(discovery).not.toHaveBeenCalled();
@@ -336,9 +350,17 @@ describe('LspServerManager', () => {
     const handle = tsHandle({ connection: createMockConnection() });
     // textDocumentSync omitted: resolveTextDocumentSync must yield openClose:false
     // so a no-notification delivery latches warm instead of awaiting the delay.
+    //
+    // 日本語
+    // textDocumentSync は省略しています。resolveTextDocumentSync が openClose:false を返す必要があります。
+    // 通知を送らない経路では、待ち時間を待たず準備済みと設定します。
     const pending = manager.warmupTypescriptServer(handle, () => false);
     // The no-notification branch must return before awaiting the warmup delay:
     // flushing timers first would mask a hoisted setTimeout.
+    //
+    // 日本語
+    // 通知を送らない分岐は、準備の待ち時間を待つ前に返る必要があります。
+    // 先にタイマーを進めると、setTimeout が分岐より前に移動した場合の違いを見逃します。
     expect(vi.getTimerCount()).toBe(0);
     await vi.runAllTimersAsync();
     await pending;
@@ -469,7 +491,7 @@ describe('LspServerManager', () => {
       );
     });
 
-    /** The first start fails and the second succeeds. */
+    /** The first start fails and the second succeeds. （最初の起動は失敗し、2回目は成功します。） */
     const failThenStart = (privateView: ReconcilePrivateView) =>
       vi
         .mocked(privateView.startServer)
@@ -546,6 +568,9 @@ describe('LspServerManager', () => {
     /**
      * Leaves clangd mid-startup, reconciles towards `desired`, and checks
      * the startup is aborted and awaited before clangd is stopped.
+     *
+     * 日本語
+     * clangd が起動途中のまま、設定を `desired` に揃えます。clangd を停止する前に、起動を中断し、その完了を待つことを確認します。
      */
     async function reconcileMidStartup(desired: LspServerConfig[]) {
       const { manager, privateView } = createReconcileManager();
@@ -665,6 +690,10 @@ describe('LspServerManager', () => {
       ],
       // A command like "subdir/server" is relative; if it resolves inside
       // the workspace it should be allowed.
+      //
+      // 日本語
+      // "subdir/server" のようなコマンド名は相対パスです。
+      // ワークスペース内に解決される場合は許可します。
       [
         'treats commands with forward slash but no path.sep on Windows as relative',
         'tools/clangd',
@@ -820,6 +849,10 @@ describe('LspServerManager', () => {
 
     // Seed a stderr tail from an earlier attempt: the refusal must CLEAR it,
     // or a stale tail is later rendered as this refusal's cause.
+    //
+    // 日本語
+    // 以前の試行の標準エラー出力の末尾を入れておきます。起動を拒否したらこれを消去します。
+    // 残しておくと、以前のエラーを今回の拒否理由として描画してしまいます。
     const seeded = registerHandle(manager);
     seeded.processDiagnostics = {
       stderrTail: 'stale tail from an earlier attempt\n',
@@ -828,6 +861,10 @@ describe('LspServerManager', () => {
 
     // The diagnostics surfaces render `handle.error`; an admission refusal
     // that leaves it undefined would show a bare `failed` with no cause.
+    //
+    // 日本語
+    // 診断の表示先は `handle.error` を描画します。起動許可の判定で拒否しても
+    // 値を undefined のままにすると、理由なしで `failed` とだけ表示されます。
     const handle = manager.getHandles().get('clangd');
     expect(handle?.status).toBe('FAILED');
     expect(handle?.error?.message).toBe('command not found: clangd');
@@ -837,6 +874,10 @@ describe('LspServerManager', () => {
   it('records the refusal cause on the handle when a trust-requiring folder is untrusted', async () => {
     // The production entrance: folderTrust sets requireTrustedWorkspace and
     // the folder is untrusted, so the first gate refuses before any stub.
+    //
+    // 日本語
+    // 本番の経路です。folderTrust が requireTrustedWorkspace を設定し、
+    // フォルダーが信頼されていないため、最初の判定で、どのスタブより先に拒否します。
     const manager = new LspServerManager(
       {
         isTrustedFolder: vi.fn().mockReturnValue(false),
@@ -1358,7 +1399,7 @@ describe('LspServerManager', () => {
     expect(clearTimeout).toHaveBeenCalledWith(timer);
   });
 
-  /** A connection whose shutdown never settles, so only the timeout ends it. */
+  /** A connection whose shutdown never settles, so only the timeout ends it. （shutdown が一度も完了せず、タイムアウトでのみ終了する接続です。） */
   const hangingShutdown = () =>
     createMockConnection({
       shutdown: vi.fn(() => new Promise<void>(() => {})),

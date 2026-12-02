@@ -26,6 +26,8 @@ pub(super) unsafe fn cg_event(event: &NSEvent) -> *mut c_void {
 extern "C" {
     // CGPoint's two floating-point arguments match the existing arm64/x86_64
     // bridge declaration in mouse.rs and interactive.rs.
+    // CGPoint の2つの浮動小数点引数を、mouse.rs と interactive.rs に
+    // ある arm64／x86_64 のブリッジ宣言に揃える。
     fn CGEventSetLocation(event: *mut c_void, x: f64, y: f64);
     fn CGEventSetTimestamp(event: *mut c_void, timestamp: u64);
 }

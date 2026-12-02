@@ -145,6 +145,7 @@ describe('untrustedGitfile (real git)', () => {
 
   it('trusts a submodule whose git directory the clone keeps, and refuses one it does not', () => {
     // A submodule the clone keeps, as `git submodule` checks it out.
+    // git submodule がチェックアウトした、クローンが管理するサブモジュール。
     const lib = join(root, 'lib');
     git(root, 'init', '-q', '-b', 'main', lib);
     git(
@@ -235,6 +236,7 @@ describe('untrustedGitfile (real git)', () => {
     );
     expect(untrustedSubmodules(worktree, root)).toBeNull();
     // A file where the submodule should be: its `.git` cannot be read.
+    // サブモジュールのあるべき位置にファイルがあり、その .git を読めない。
     git(worktree, 'update-index', '--add', '--cacheinfo', `160000,${head},odd`);
     writeFileSync(join(worktree, 'odd'), '');
     expect(untrustedSubmodules(worktree, root)).toMatch(/cannot be read/);
@@ -365,6 +367,8 @@ describe('untrustedGitfile (real git)', () => {
         // root = the linked watch root (what watchRoot() returns under the
         // daemon); trustRoot = the genuine clone. The check must still reject
         // and never run the replacement's fsmonitor.
+        // root はデーモンの watchRoot() が返すリンク先の監視ルート、trustRoot は本来のクローン。
+        // 別のリポジトリへの付け替えを拒否し、その fsmonitor を起動しないことを確認する。
         expect(() =>
           requireWorktree(nestedPaths, 7, linked, false, root),
         ).toThrow(/no git command runs in/);
@@ -410,6 +414,9 @@ describe('untrustedGitfile (real git)', () => {
       const paths = autofixPrPaths(root, 7);
       // root sits on main, the watch branch is the worktree's: the refusal
       // is the user's to answer, not a switch --discard-changes.
+      // root は main にあり、監視用ブランチは作業ツリーのもの。
+      // 拒否された場合にどうするかは利用者が決める。
+      // 変更を捨ててブランチを切り替えない。
       expect(() =>
         requireWorktree(
           { ...paths, worktreePath: root },
@@ -427,6 +434,8 @@ describe('untrustedGitfile (real git)', () => {
       // A tracked file inside the watch's own directory stops git
       // collapsing it to an ASCII entry; a non-ASCII sibling is C-quoted
       // in porcelain v1, and the quote must not read as the user's work.
+      // 監視自身のディレクトリに追跡ファイルがあると、git はそれを ASCII のディレクトリ名1つに畳まない。
+      // 並んだ非 ASCII 名は porcelain v1 で C 形式の引用になるが、それを利用者の変更と取り違えない。
       const watchDir = join(root, '.qwen', 'tmp', 'autofix-pr-99');
       mkdirSync(watchDir, { recursive: true });
       writeFileSync(join(watchDir, '.gitkeep'), '');
@@ -445,6 +454,7 @@ describe('untrustedGitfile (real git)', () => {
       writeFileSync(join(watchDir, '评审.md'), 'x');
       expect(checkoutHoldsWork(root)).toBe(false);
       // A non-ASCII file of the user's own, outside .qwen, still counts.
+      // .qwen の外にある利用者自身の非 ASCII 名のファイルは、引き続き作業として数える。
       writeFileSync(join(root, '用户.md'), 'y');
       expect(checkoutHoldsWork(root)).toBe(true);
     });

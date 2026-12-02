@@ -26,6 +26,8 @@ function isString(value: unknown): value is string {
  * Normalize settings shapes that older CLI versions accepted before
  * validating against the current schema.
  */
+// 旧版の CLI が受け付けていた設定の構造を、
+// 現行スキーマで検証する前に正規化する。
 export function normalizeLegacySettingsShape(
   settings: Record<string, unknown>,
 ): SettingsCompatibilityChange[] {
@@ -155,6 +157,7 @@ function deleteAtPath(
 }
 
 // Settings come from JSON, so issue paths never contain symbol keys.
+// 設定は JSON から読み込むため、検証エラーのパスに Symbol キーは含まれない。
 function settingsIssuePath(issue: ZodIssue): Array<string | number> {
   return issue.path.map((part) =>
     typeof part === 'symbol' ? String(part) : part,
@@ -166,6 +169,7 @@ function isMissingRequiredIssue(
   issue: ZodIssue,
 ): boolean {
   // A missing enum field is reported as invalid_value, not invalid_type.
+  // 必須の列挙フィールドがない場合は、invalid_type ではなく invalid_value として報告される。
   return (
     (issue.code === 'invalid_type' || issue.code === 'invalid_value') &&
     getValueAtPath(settings, settingsIssuePath(issue)) === undefined
@@ -236,6 +240,8 @@ function pruneRecoverableSettingsIssue(
   if (issuePath === 'ui.language' && isRecord(ui)) {
     // Keep the invalid value in originalSettings, but use the required English
     // fallback in the sanitized runtime view.
+    // originalSettings には無効な値を保持し、実行時の検証済みビューでは
+    // 指定どおり英語にフォールバックする。
     ui['language'] = 'en';
     return { changed: true, path: issuePath };
   }

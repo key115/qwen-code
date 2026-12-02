@@ -24,6 +24,11 @@ import { LayoutEdge, type LayoutNode } from './layout/node.js';
  * use this for wrapping should clamp to actual available screen space so
  * the rendered line count stays consistent with the layout height.
  */
+// Yoga ノードの内容幅（計算済みの幅から内余白と枠線を引いた値）を返す。
+// 親コンテナより広い値を返す場合に注意。
+// 縦向きのフレックスでは幅は交差軸に当たり、align-items: stretch は子を本来の幅より縮めないため、標準の CSS と同様にテキストがあふれる。
+// Yoga は葉ノードの幅を AtMost、高さを Exactly の二段階で求め、getComputedWidth() は広い方、getComputedHeight() は狭い幅での高さを返す。
+// 折り返しに使う場合は実際の画面幅に制限し、表示行数とレイアウト上の高さをそろえる。
 const getMaxWidth = (yogaNode: LayoutNode): number => {
   return (
     yogaNode.getComputedWidth() -

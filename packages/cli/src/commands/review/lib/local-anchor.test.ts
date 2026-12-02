@@ -8,6 +8,10 @@
 // JSON, so `readLocalCache` is an untrusted-input boundary (malformed → null,
 // never a throw and never a skip), and the byte slicer is pinned against the
 // re-encode hazard: it must reproduce the exact bytes of the sections it keeps.
+// ローカル基準点のうち外部状態に依存しない部分。
+// キャッシュはモデルが文章での判定を経て書いた JSON なので、readLocalCache は信頼しない入力として扱う。
+// 不正なら null で、例外にもスキップにもならない。
+// バイト列を切り出す関数についても、再エンコードによる変質を防ぎ、残す節のバイトが完全に元どおりか確かめる。
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import {
@@ -33,6 +37,8 @@ import { join } from 'node:path';
 
 // Spy-mode interception so the Windows-shaped arms below can force the leaf
 // lstat verdict; everything else delegates to the real implementation.
+// スパイを使い、下の Windows と同じ形のケースだけ末端の lstat の結果を指定できるようにする。
+// 他の呼び出しは実際の実装へ渡す。
 vi.mock('node:fs', { spy: true });
 
 const realFs = await vi.importActual<typeof import('node:fs')>('node:fs');
@@ -63,6 +69,8 @@ describe('changedSince', () => {
   it('UNHASHABLE never compares equal — not even to itself', () => {
     // "Could not capture it twice" is not "unchanged": a submodule pointer,
     // a mangled filename, an unreadable file all re-enter scope every round.
+    // 2回とも取得できなかったことは、未変更の証明にはならない。
+    // サブモジュールへの参照、変形したファイル名、読み取れないファイルはすべて毎ラウンド対象へ戻す。
     expect(changedSince({ sub: UNHASHABLE }, { sub: UNHASHABLE })).toEqual([
       'sub',
     ]);
@@ -71,6 +79,8 @@ describe('changedSince', () => {
   it('a legacy string identity still compares as an ordinary stable value', () => {
     // Older caches may carry values no current producer emits ('absent',
     // bare oids); they compare as opaque strings — equal is equal.
+    // 古いキャッシュには現在の書き手が出さない absent や oid だけの値が入る場合がある。
+    // 意味を解釈せず文字列として比べ、値が同じなら等しいとする。
     expect(
       changedSince({ 'del.ts': 'absent' }, { 'del.ts': 'absent' }),
     ).toEqual([]);
@@ -98,7 +108,7 @@ describe('readLocalCache', () => {
       files: { 'a.ts': 'h1' },
       stateId: 's1',
       lastModelId: 'm1',
-      round: 2, // model-written extras must not fail validation
+      round: 2, // model-written extras must not fail validation（モデルが加えた追加の項目だけで検証を失敗させない。）
     };
     const p = write(JSON.stringify(cache));
     const parsed = readLocalCache(p)!;
@@ -111,7 +121,7 @@ describe('readLocalCache', () => {
   it('null on every malformation — absent file, bad JSON, wrong shapes', () => {
     expect(readLocalCache('/no/such/file.json')).toBeNull();
     for (const bad of [
-      'null', // JSON.parse succeeds; the object guard must still refuse
+      'null', // JSON.parse succeeds; the object guard must still refuse（JSON.parse が成功しても、オブジェクトの検査では拒否する。）
       JSON.stringify({
         v: 1,
         target: 't',
@@ -158,6 +168,8 @@ describe('readLocalCache', () => {
       }),
       // typeof [] === 'object': an array-shaped map must refuse, not pass
       // with index-string keys.
+      // 配列も typeof の結果は object。
+      // 配列を添字の文字列をキーにしたマップとして通さずに拒否する。
       JSON.stringify({
         v: 1,
         target: 't',
@@ -185,6 +197,7 @@ describe('sliceDiffByLines', () => {
 
   it('does not re-encode: non-UTF-8 bytes survive verbatim', () => {
     // 0x80 alone is invalid UTF-8; a decode/re-encode would replace it.
+    // 単独の 0x80 は不正な UTF-8 であり、デコードしてエンコードし直すと別のバイトになる。
     const diff = Buffer.concat([
       Buffer.from('keep '),
       Buffer.from([0x80, 0x81]),
@@ -199,13 +212,15 @@ describe('sliceDiffByLines', () => {
     // All three text wrappers in lib/git.ts apply `.replace(/\\r\\n/g, '\\n')`;
     // a regression routing the slice through one of them rewrites every hunk
     // touching a CRLF file.
+    // lib/git.ts のテキスト用ラッパー三つはすべて CRLF を LF に置換する。
+    // 差分の切り出しをこの経路に変えると、CRLF ファイルに触れるすべてのハンクが書き換わる。
     const diff = Buffer.from('a\r\nb\nkeep\r\n', 'utf8');
     const out = sliceDiffByLines(diff, [{ startLine: 1, endLine: 3 }]);
     expect([...out]).toEqual([...diff]);
   });
 
   it('a range past the last line clamps to the buffer end', () => {
-    const diff = Buffer.from('a\nb', 'utf8'); // no trailing newline
+    const diff = Buffer.from('a\nb', 'utf8'); // no trailing newline（末尾に改行がない。）
     expect(
       sliceDiffByLines(diff, [{ startLine: 2, endLine: 9 }]).toString('utf8'),
     ).toBe('b');
@@ -238,6 +253,9 @@ describe('isPathProvablyAbsent', () => {
     // ancestor walk finds the regular FILE as nearest existing ancestor.
     // Either way the answer is false (R19-2: only ENOENT-proven absence may
     // exempt a flagged path).
+    // 末端の前に通常ファイルがある場合、POSIX では末端で ENOTDIR、Windows では ENOENT が発生し、祖先をたどると最寄りの実在する要素は通常ファイルになる。
+    // どちらも結果は偽である。
+    // R19-2 のとおり、ビット付きのパスを除外できるのは ENOENT によって不在を確認できた場合だけ。
     writeFileSync(join(repo, 'f'), 'a regular file, not a directory\n');
     expect(isPathProvablyAbsent(repo, join('f', 'missing.ts'))).toBe(false);
   });
@@ -267,6 +285,11 @@ describe('isPathProvablyAbsent', () => {
   // shape Windows reports for that same path — the exact shape a future
   // "leaf ENOENT ⇒ absent" simplification would restore while every
   // real-fs test on every POSIX lane stays green (the R19-3 incident).
+  // Windows の祖先探索に相当する分岐を、プラットフォームに依存せず確かめる。
+  // POSIX では途中に通常ファイルがあると末端の ENOTDIR で祖先探索の前に抜ける。
+  // 同じパスで Windows が返す ENOENT を作るには lstatSync のスパイが必要である。
+  // 将来「末端が ENOENT なら不在」と簡略化されても、POSIX 上の実ファイルテストはすべて通り得る。
+  // これが R19-3 で起きたこと。
   const errno = (code: string) => Object.assign(new Error(code), { code });
 
   const withLeafErrno = (leaf: string, code: string, run: () => void) => {
@@ -306,10 +329,14 @@ describe('isPathProvablyAbsent', () => {
   });
 
   // R1-6: one enumeration shares its ancestor probes.
+  // R1-6。
+  // 一度の列挙では、祖先を調べた結果を共有する。
   it('probes a shared missing ancestor chain once, not once per path', () => {
     // The whole `a/` subtree is unmaterialized, as out-of-cone paths are in
     // a sparse checkout: without the shared memo, every path re-walks the
     // same missing chain all the way to the repo root.
+    // スパースチェックアウトの範囲外と同様、a/ の下はすべてディスクに展開されていない。
+    // メモを共有しないと、各パスについて同じ存在しない祖先をリポジトリルートまでたどり直すことになる。
     const memo = new Map<string, boolean>();
     vi.mocked(statSync).mockClear();
     expect(isPathProvablyAbsent(repo, join('a', 'b', 'x.ts'), memo)).toBe(true);
@@ -318,8 +345,12 @@ describe('isPathProvablyAbsent', () => {
     // The first path probes a/b, a, then the existing repo root; the second
     // hits the memoized a/b at once; the third probes only a/c before the
     // memoized a. Without the memo this is 9 ancestor probes (3 per path).
+    // 最初のパスは a/b、a、実在するリポジトリルートを調べる。
+    // 次はすぐ a/b の記録を使い、三つ目は a/c だけを調べて a の記録に達する。
+    // メモがなければ各パス3回、計9回の祖先照会になる。
     expect(vi.mocked(statSync).mock.calls).toHaveLength(4);
     // The memo stores only ancestor-walk verdicts — never the leaf lstat.
+    // メモするのは祖先探索の結果だけで、末端の lstat は保存しない。
     expect(memo.has(join(repo, 'a', 'b', 'x.ts'))).toBe(false);
   });
 
@@ -335,6 +366,8 @@ describe('isPathProvablyAbsent', () => {
       expect(isPathProvablyAbsent(repo, join('src', 'x.ts'), memo)).toBe(false);
       // The memoized verdict for the EACCES ancestor IS the refusal: a
       // sibling path sharing the chain answers the same without re-probing.
+      // EACCES になった祖先の判定は拒否としてメモする。
+      // 同じ祖先を持つ他のパスは再照会せず同じ結果を得る。
       expect(memo.get(locked)).toBe(false);
       vi.mocked(statSync).mockClear();
       expect(isPathProvablyAbsent(repo, join('src', 'y.ts'), memo)).toBe(false);

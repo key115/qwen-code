@@ -10,6 +10,8 @@ import { createContext, useContext } from 'react';
 import type { SessionGate } from '../sessionGate.js';
 
 /** Product-provided session gate; undefined keeps the session ungated. */
+// 製品側で提供するセッションの利用条件。
+// undefined ならセッションの利用を制限しない。
 export const SessionGateContext = createContext<SessionGate | undefined>(
   undefined,
 );

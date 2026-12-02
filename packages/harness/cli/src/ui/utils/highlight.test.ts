@@ -197,6 +197,7 @@ describe('parseInputForHighlighting with a command catalog', () => {
   it('should highlight after the CJK punctuation that appears mid-sentence', () => {
     // The separator class is shared with the inline ghost, so anything that can
     // trigger a ghost must also be highlightable once accepted.
+    // インラインの補完候補と区切り文字の分類を共用しているので、候補を出せるものはすべて、受け入れ後に強調表示できる必要がある。
     for (const separator of ['，', '；', '：', '（', '）']) {
       const text = `参考${separator}/plan`;
       expect(
@@ -283,9 +284,9 @@ describe('parseInputForHighlighting with Transformations', () => {
     const line = 'Check out @test.png';
     const result = parseInputForHighlighting(
       line,
-      0, // line index
+      0, // line index（行のインデックス。）
       transformations,
-      0, // cursor not on transformation
+      0, // cursor not on transformation（カーソルは変換範囲の外。）
     );
 
     expect(result).toEqual([
@@ -298,9 +299,9 @@ describe('parseInputForHighlighting with Transformations', () => {
     const line = 'Check out @test.png';
     const result = parseInputForHighlighting(
       line,
-      0, // line index
+      0, // line index（行のインデックス。）
       transformations,
-      11, // cursor on transformation
+      11, // cursor on transformation（カーソルは変換範囲の上。）
     );
 
     expect(result).toEqual([
@@ -329,6 +330,7 @@ describe('parseInputForHighlighting with Transformations', () => {
     ];
 
     // Cursor not on any transformation
+    // カーソルはどの変換範囲にも含まれない。
     let result = parseInputForHighlighting(line, 0, multiTransformations, 0);
     expect(result).toEqual([
       { text: 'Images: ', type: 'default' },
@@ -338,6 +340,7 @@ describe('parseInputForHighlighting with Transformations', () => {
     ]);
 
     // Cursor on first transformation
+    // カーソルは最初の変換範囲の上。
     result = parseInputForHighlighting(line, 0, multiTransformations, 10);
     expect(result).toEqual([
       { text: 'Images: ', type: 'default' },
@@ -352,6 +355,7 @@ describe('parseInputForHighlighting with Transformations', () => {
     const result = parseInputForHighlighting(line, 0, [], 0);
 
     // Should fall back to default highlighting
+    // 既定の強調表示に切り替わること。
     expect(result).toEqual([
       { text: 'Check out ', type: 'default' },
       { text: '@test_no_transform.png', type: 'file' },
@@ -364,7 +368,7 @@ describe('parseInputForHighlighting with Transformations', () => {
       line,
       0,
       transformations,
-      10, // cursor at start of transformation
+      10, // cursor at start of transformation（カーソルは変換範囲の先頭にある。）
     );
 
     expect(result[1]).toEqual({ text: '@test.png', type: 'file' });

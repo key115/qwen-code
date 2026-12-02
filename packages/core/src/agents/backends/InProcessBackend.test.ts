@@ -20,6 +20,9 @@ const DEFAULT_MODE = 'default' as ApprovalMode;
 const PLAN_MODE = 'plan' as ApprovalMode;
 
 // Mock createContentGenerator to avoid real API client setup
+//
+// 日本語
+// 実際の API クライアントを初期化せずに済むよう、createContentGenerator をモックします。
 const mockContentGenerator = { generateContentStream: vi.fn() };
 vi.mock('../../core/contentGenerator.js', async (importOriginal) => {
   const actual =
@@ -35,6 +38,11 @@ vi.mock('../../core/contentGenerator.js', async (importOriginal) => {
 // Mock AgentCore to avoid real model calls. The factory, destructure helper
 // and mock ToolRegistry are shared with TeamManager.model-routing.test.ts so
 // both suites assert against the same mocked AgentCore surface.
+//
+// 日本語
+// モデルを実際に呼び出さないよう AgentCore をモックします。ファクトリー、分割代入用のヘルパー、
+// モックの ToolRegistry は TeamManager.model-routing.test.ts と共通です。
+// これにより両方のスイートが同じ AgentCore のモックを使って検証します。
 vi.mock('../runtime/agent-core.js', async () =>
   (await import('../runtime/agent-core-test-mock.js')).agentCoreMockModule(),
 );
@@ -83,7 +91,7 @@ function createMockConfig() {
   } as never;
 }
 
-/** createMockConfig() typed for the getters cases re-stub or inspect. */
+/** createMockConfig() typed for the getters cases re-stub or inspect. （各ケースでスタブを差し替えたり、呼び出しを確認したりする getter に型を付けた createMockConfig() です。） */
 type MockConfig = Record<
   | 'createToolRegistry'
   | 'getApprovalMode'
@@ -97,7 +105,7 @@ type MockConfig = Record<
 >;
 const mockConfig = () => createMockConfig() as unknown as MockConfig;
 
-/** `inProcess` fields in `extra` are set on top of the defaults. */
+/** `inProcess` fields in `extra` are set on top of the defaults. （`extra` の `inProcess` フィールドで既定値を上書きします。） */
 function createSpawnConfig(
   agentId: string,
   extra: Partial<InProcessSpawnConfig> = {},
@@ -120,7 +128,7 @@ function createSpawnConfig(
   };
 }
 
-/** init(), then spawn each spec (an id means createSpawnConfig(id)). */
+/** init(), then spawn each spec (an id means createSpawnConfig(id)). （init() の後、各指定に従って起動します。ID だけなら createSpawnConfig(id) を使います。） */
 async function started(
   b: InProcessBackend,
   ...specs: Array<string | AgentSpawnConfig>
@@ -134,7 +142,7 @@ async function started(
   return b;
 }
 
-/** started() on a fresh backend over `parent`. */
+/** started() on a fresh backend over `parent`. （`parent` を使って新しいバックエンドを作り、started() を呼びます。） */
 const backendOn = (
   parent: unknown,
   ...specs: Array<string | AgentSpawnConfig>
@@ -142,7 +150,7 @@ const backendOn = (
 
 const agentCoreCalls = () => (AgentCore as unknown as Mock).mock.calls;
 
-/** The latest AgentCore construction; `checked` also asserts it happened. */
+/** The latest AgentCore construction; `checked` also asserts it happened. （直近の AgentCore の構築内容を返します。`checked` を指定すれば、実際に構築されたことも確認します。） */
 function lastCoreCall(checked = false) {
   const call = agentCoreCalls().at(-1);
   if (checked) expect(call).toBeDefined();
@@ -166,13 +174,13 @@ describe('InProcessBackend', () => {
     backend = new InProcessBackend(createMockConfig());
   });
 
-  /** Moves the roster one step, then asserts which agent is active. */
+  /** Moves the roster one step, then asserts which agent is active. （エージェントの一覧内を 1 つ移動し、どのエージェントがアクティブかを確認します。） */
   const nav = (move: 'switchToNext' | 'switchToPrevious', active: string) => {
     backend[move]();
     expect(backend.getActiveAgentId()).toBe(active);
   };
 
-  /** Swaps in a permission manager; returns its strip/restore spies. */
+  /** Swaps in a permission manager; returns its strip/restore spies. （権限マネージャーを差し替え、その strip と restore を監視するスパイを返します。） */
   function mockPermissionManager(parent: MockConfig) {
     const manager = {
       restoreDangerousRules: vi.fn(),
@@ -182,7 +190,7 @@ describe('InProcessBackend', () => {
     return manager;
   }
 
-  /** Spawns two idle AUTO children over `parent` with a mocked manager. */
+  /** Spawns two idle AUTO children over `parent` with a mocked manager. （マネージャーをモックした `parent` を使い、アイドル状態の AUTO の子エージェントを 2 つ起動します。） */
   async function twoAutoChildren(parent: MockConfig) {
     const manager = mockPermissionManager(parent);
     const auto = (agentId: string) =>
@@ -194,7 +202,7 @@ describe('InProcessBackend', () => {
     return { manager, localBackend: b };
   }
 
-  /** Spawns agent-1 over `parent`; returns its own Config. */
+  /** Spawns agent-1 over `parent`; returns its own Config. （`parent` を基に agent-1 を起動し、エージェント自身の Config を返します。） */
   async function agentConfigOn(parent: unknown, approvalMode?: ApprovalMode) {
     const extra = approvalMode ? { approvalMode } : {};
     await backendOn(parent, createSpawnConfig('agent-1', extra));
@@ -204,6 +212,11 @@ describe('InProcessBackend', () => {
   // agent-1 + agent-2 on a config minting a fresh registry per call: the
   // shared createMockConfig singleton would conflate r1/r2 and make
   // per-registry call counts ambiguous.
+  //
+  // 日本語
+  // 呼び出すたびに新しいレジストリを作る設定で agent-1 と agent-2 を起動します。
+  // createMockConfig の共有シングルトンを使うと r1 と r2 を区別できず、
+  // レジストリごとの呼び出し回数が曖昧になるためです。
   async function twoWithOwnRegistries() {
     const config = mockConfig();
     config.createToolRegistry = vi
@@ -270,6 +283,11 @@ describe('InProcessBackend', () => {
     // AgentInteractive frames tool bodies under the agent identity, so its
     // monitors are agent-owned with no session fallback: spawn must register
     // the routing; stop must tear it down and cancel anything still running.
+    //
+    // 日本語
+    // AgentInteractive は各ツールの本体をそのエージェントの ID で実行します。
+    // モニターはエージェント所有となり、セッションへのフォールバックはありません。起動時に通知経路を登録し、
+    // 停止時にはその経路を解除して、まだ動いているモニターもキャンセルする必要があります。
     const parent = mockConfig();
     const monitorRegistry = parent.getMonitorRegistry() as Record<
       'setAgentNotificationCallback' | 'cancelRunningForOwner',
@@ -310,7 +328,7 @@ describe('InProcessBackend', () => {
     expect(backend.getActiveAgentId()).toBe('agent-1');
     nav('switchToNext', 'agent-2');
     nav('switchToNext', 'agent-3');
-    nav('switchToNext', 'agent-1'); // wraps around
+    nav('switchToNext', 'agent-1'); // wraps around（一覧の端に達したら反対側に戻ります。）
     nav('switchToPrevious', 'agent-3');
   });
 
@@ -386,6 +404,9 @@ describe('InProcessBackend', () => {
     expect(backend.getAgent('agent-1')).toBeDefined();
     backend.stopAgent('agent-1');
     // Agent should eventually reach cancelled state
+    //
+    // 日本語
+    // エージェントが最終的にキャンセル状態になることを確認します。
   });
 
   it('stopAgent disposes the per-agent tool registry and clears the Map entry', async () => {
@@ -394,6 +415,13 @@ describe('InProcessBackend', () => {
     // (SkillManager / SubagentManager) are released at once, and (2) delete
     // the Map entry so cleanup() doesn't double-stop and a same-id respawn
     // can take a fresh registry.
+    //
+    // 日本語
+    // 回帰の確認です。以前はレジストリを 1 つの配列に保持し、cleanup() の時にだけ破棄していました。
+    // stopAgent では (1) registry.stop() を呼び、共有マネージャー
+    // （SkillManager と SubagentManager）に登録したリスナーを直ちに解放し、(2) Map の
+    // エントリを削除します。これにより cleanup() での二重停止を防ぎ、同じ ID で再起動する際に
+    // 新しいレジストリを使えるようにします。
     const registries = registriesOf(await started(backend, 'agent-1'));
     const registry = registries.get('agent-1');
     expect(registry).toBeDefined();
@@ -409,6 +437,11 @@ describe('InProcessBackend', () => {
     // Defensive: an upstream caller (e.g. SubagentManager) that lost track may
     // stop an unknown id; ignore it rather than throw, matching `agents.get`
     // returning undefined for the agent itself in the same method.
+    //
+    // 日本語
+    // 呼び出し側（SubagentManager など）が管理情報を失って、未知の ID の停止を求める場合があります。
+    // その場合は例外を送出せず無視します。同じメソッドでエージェント本体を `agents.get` で取得すると
+    // undefined になる場合と同じ扱いです。
     const registries = registriesOf(await started(backend, 'agent-1'));
     const sizeBefore = registries.size;
 
@@ -420,6 +453,11 @@ describe('InProcessBackend', () => {
     // ArenaManager reads transcripts via getAgent after its timeout path stops
     // agents (collectResults -> getAgentTranscript); deleting the handle in
     // stopAgent silently dropped those reads. Respawns must still work.
+    //
+    // 日本語
+    // ArenaManager はタイムアウト時にエージェントを停止した後、getAgent を通じて会話記録を読みます
+    // （collectResults から getAgentTranscript）。stopAgent でハンドルを削除すると、
+    // この読み取りが通知もなく失敗していました。同じ ID での再起動も引き続き可能である必要があります。
     await started(backend, 'agent-1');
     const agent = backend.getAgent('agent-1');
     expect(agent).toBeDefined();
@@ -432,12 +470,18 @@ describe('InProcessBackend', () => {
     expect(retained!.getMessages()).toEqual(expect.any(Array));
 
     // Same-id respawn still succeeds and replaces the retained handle.
+    //
+    // 日本語
+    // 同じ ID で再起動すると成功し、保持していたハンドルが置き換わります。
     await backend.spawnAgent(createSpawnConfig('agent-1'));
     const respawned = backend.getAgent('agent-1');
     expect(respawned).toBeDefined();
     expect(respawned).not.toBe(agent);
 
     // The respawned agent is live again: input and switching work.
+    //
+    // 日本語
+    // 再起動したエージェントは再び動作し、入力も切り替えも行えます。
     expect(backend.writeToAgent('agent-1', 'follow-up')).toBe(true);
     backend.switchTo('agent-1');
     expect(backend.getActiveAgentId()).toBe('agent-1');
@@ -448,6 +492,12 @@ describe('InProcessBackend', () => {
     // splice a same-id respawn duplicates the entry and navigate() wrap-around
     // skews; without the activeAgentId reassignment, forwardInput resolves to
     // a stopped agent and typed input is silently dropped.
+    //
+    // 日本語
+    // stopAgent によるエージェント一覧の更新を確認します。agentOrder から停止した ID を
+    // splice しないと、同じ ID の再起動で項目が重複し、navigate() の巡回順がずれます。
+    // また activeAgentId を割り当て直さないと、forwardInput の転送先が停止済みのエージェントになり、
+    // 入力した内容が通知もなく失われます。
     await started(backend, 'agent-1', 'agent-2');
     expect(backend.getActiveAgentId()).toBe('agent-1');
 
@@ -459,11 +509,19 @@ describe('InProcessBackend', () => {
 
     // Switching back to the stopped agent must not stick the roster
     // on a dead handle (enqueueMessage would restart its run loop).
+    //
+    // 日本語
+    // 停止済みのエージェントに切り替えようとしても、一覧がその無効なハンドルを選択したままにしてはいけません。
+    // enqueueMessage が実行ループを再始動してしまうためです。
     backend.switchTo('agent-1');
     expect(backend.getActiveAgentId()).toBe('agent-2');
 
     // Same-id respawn must not duplicate the roster entry: navigation
     // cycles over exactly the two surviving ids.
+    //
+    // 日本語
+    // 同じ ID で再起動しても一覧の項目は増えません。切り替え操作は
+    // 生きている 2 つの ID だけを巡回します。
     await backend.spawnAgent(createSpawnConfig('agent-1'));
     expect(backend.getActiveAgentId()).toBe('agent-2');
     nav('switchToNext', 'agent-1');
@@ -474,6 +532,10 @@ describe('InProcessBackend', () => {
   it('cleanup disposes all remaining registries (covers the in-flight shutdown path)', async () => {
     // Even when stopAgent was not called for every agent (fast-path shutdown,
     // tab close), cleanup must drain the Map so listeners don't outlive exit.
+    //
+    // 日本語
+    // 簡略化したシャットダウンやタブを閉じた場合など、すべてのエージェントで stopAgent が呼ばれなくても、
+    // 終了後にリスナーが残らないよう、cleanup は Map の全エントリを解放します。
     const { localBackend, registries, r1, r2 } = await twoWithOwnRegistries();
     expect(r1).not.toBe(r2);
 
@@ -554,6 +616,9 @@ describe('InProcessBackend', () => {
     await backend.spawnAgent(createSpawnConfig('agent-1'));
 
     // The mock agent idles after initialTask; a graceful shutdown completes it.
+    //
+    // 日本語
+    // モックのエージェントは initialTask の後に待機状態になります。正常なシャットダウンで完了します。
     const agent = backend.getAgent('agent-1');
     expect(agent).toBeDefined();
     await agent!.shutdown();
@@ -587,6 +652,16 @@ describe('InProcessBackend', () => {
     // would resolve against this agent's cwd, not the provisioned worktree.
     // Pinned HERE, at the call site: the helper's own tests pass explicit
     // options, and dropping `{ markRebuilt: false }` left every suite green.
+    //
+    // 日本語
+    // この設定はエージェントが長く保持するため、再構築済みの印を付けてはいけません。
+    // `hasRebuiltToolRegistry` はプロトタイプチェーンを通じてその印を読みます。
+    // 後から上に作るラッパー（ディレクトリを限定したワークフローのディスパッチなど）が
+    // `buildSubagentContextOverride` による再構築を省くと、サブエージェントのツールを
+    // ラッパーより上に結び直す唯一の処理がなくなります。その場合、相対パスは用意した worktree ではなく、
+    // このエージェントの作業ディレクトリを基準に解決されます。
+    // 呼び出し箇所そのもので確認します。ヘルパーのテストはオプションを明示しており、
+    // `{ markRebuilt: false }` の指定がここから抜けても、以前はすべてのスイートが通っていました。
     expect(hasRebuiltToolRegistry(agentContext)).toBe(false);
   });
 
@@ -648,18 +723,30 @@ describe('InProcessBackend', () => {
     // non-plan teammate. Tools bind to this config, so "Proceed always"
     // (AUTO_EDIT) and Shift+Tab mode switches must transition child-local
     // state instead of hitting the bare-derived-Config guard.
+    //
+    // 日本語
+    // `inProcess.approvalMode` は指定しません。計画モードでないチームメイトには TeamManager がすべて
+    // undefined を渡します。ツールはこの設定に結び付くので、"Proceed always"（AUTO_EDIT）や
+    // Shift+Tab によるモード変更は子に固有の状態を切り替え、
+    // 単なる派生 Config への変更を拒む判定にかからない必要があります。
     const parentConfig = mockConfig();
     const agentContext = await agentConfigOn(parentConfig);
 
     expect(agentContext.getApprovalMode()).toBe(DEFAULT_MODE);
 
     // "Proceed always" on a tool confirmation.
+    //
+    // 日本語
+    // ツールの確認で "Proceed always" を選びます。
     agentContext.setApprovalMode(ApprovalMode.AUTO_EDIT);
     expect(agentContext.getApprovalMode()).toBe(ApprovalMode.AUTO_EDIT);
     expect(parentConfig.getApprovalMode()).toBe(DEFAULT_MODE);
     expect(parentConfig.setApprovalMode).not.toHaveBeenCalled();
 
     // Shift+Tab back to default.
+    //
+    // 日本語
+    // Shift+Tab で既定のモードに戻します。
     agentContext.setApprovalMode(DEFAULT_MODE);
     expect(agentContext.getApprovalMode()).toBe(DEFAULT_MODE);
     expect(parentConfig.getApprovalMode()).toBe(DEFAULT_MODE);
@@ -762,6 +849,9 @@ describe('InProcessBackend', () => {
     parentConfig.createToolRegistry = vi.fn().mockResolvedValue(registry);
     const failingBackend = new InProcessBackend(parentConfig as never);
     // Make createChat throw for this test
+    //
+    // 日本語
+    // このテストでは createChat が例外を送出するようにします。
     const emitter = () => ({ on: vi.fn(), off: vi.fn(), emit: vi.fn() });
     const createChat = vi.fn().mockRejectedValue(new Error('Auth failed'));
     (AgentCore as unknown as Mock).mockImplementationOnce(() => ({
@@ -782,6 +872,9 @@ describe('InProcessBackend', () => {
     failingBackend.setOnAgentExit(exitCallback);
 
     // spawnAgent should NOT throw — it catches the error internally
+    //
+    // 日本語
+    // spawnAgent はそのエラーを内部で捕捉するため、例外を送出しないことを確認します。
     await expect(
       failingBackend.spawnAgent(createSpawnConfig('agent-fail')),
     ).resolves.toBeUndefined();
@@ -847,6 +940,11 @@ describe('InProcessBackend', () => {
       // Owner must be the per-agent override Config (the same instance
       // AgentCore receives as runtimeContext) — NOT the parent. Asserting
       // that match exactly catches a regression where `base` slips in.
+      //
+      // 日本語
+      // 所有者は親ではなく、エージェントごとに上書きした Config でなければなりません。
+      // これは AgentCore が runtimeContext として受け取るのと同じインスタンスです。
+      // 厳密に同一であることを確認すれば、誤って `base` を渡す回帰を検出できます。
       const { runtimeContext: agentContext } = lastCoreCall();
       expect(mockCreate).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -886,6 +984,9 @@ describe('InProcessBackend', () => {
       await backend.init();
 
       // Should not throw — falls back gracefully
+      //
+      // 日本語
+      // 問題があってもフォールバックし、例外を送出しないことを確認します。
       await expect(
         backend.spawnAgent(
           withAuth('agent-1', { authType: 'anthropic', apiKey: 'bad-key' }),
@@ -893,6 +994,9 @@ describe('InProcessBackend', () => {
       ).resolves.toBeUndefined();
 
       // No runtimeView when per-agent creation failed; agent inherits parent.
+      //
+      // 日本語
+      // エージェント専用の生成に失敗すると runtimeView は付かず、エージェントは親の設定を引き継ぎます。
       expect(lastCoreCall().runtimeView).toBeUndefined();
       expect(backend.getAgentContentGenerator('agent-1')).toBeUndefined();
     });
@@ -935,6 +1039,15 @@ describe('InProcessBackend Session Workflow revision write-through', () => {
   // session-global revision through the wrapper; the clear must land on the
   // root Config, not as a wrapper own property (the base would keep rejecting
   // Agent launches against a plan that no longer exists).
+  //
+  // 日本語
+  // チームメイトと Arena のエージェントが使う InProcessBackend.createPerAgentConfig は、
+  // createApprovalModeOverride、buildSubagentContextOverride に続く 3 種類目の Config ラッパーです。
+  // 再構築したレジストリは TodoWriteTool の this.config にこの
+  // wrapper を設定するため、内容が承認済み計画と異なる todo_write はラッパー経由で
+  // セッション全体の承認済みリビジョンを消去します。消去はルートの Config に反映し、
+  // ラッパー自身のプロパティにしてはいけません。そうしなければベース側は、すでに存在しない
+  // 計画を根拠に Agent の起動を拒否し続けます。
   const approvedRevision = {
     planId: 'plan-approved',
     sourceCallId: 'call-approved',
@@ -973,16 +1086,25 @@ describe('InProcessBackend Session Workflow revision write-through', () => {
   it('routes revision mutations from the plain per-agent wrapper to the base Config', async () => {
     const { base, agentContext } = await spawnWithWorkflowBase();
     // Reads keep walking the prototype to the session-global value.
+    //
+    // 日本語
+    // 読み取りでは、引き続きプロトタイプをたどってセッション全体の値を取得します。
     expect(agentContext.getSessionWorkflowPlanRevision()?.planId).toBe(
       'plan-approved',
     );
 
     // A divergent todo_write inside the teammate clears through its wrapper.
+    //
+    // 日本語
+    // チームメイト内で計画と異なる todo_write を行うと、ラッパーを通じて状態を消去します。
     agentContext.clearSessionWorkflowPlanRevision();
     expect(base.getSessionWorkflowPlanRevision()).toBeUndefined();
     expect(base.isSessionWorkflowTodoContextActive()).toBe(false);
 
     // And a bind through the wrapper lands on the base too.
+    //
+    // 日本語
+    // ラッパーを通じた紐付けもベース側に反映されます。
     agentContext.setSessionWorkflowPlanRevision({
       planId: 'plan-teammate',
       sourceCallId: 'call-teammate',

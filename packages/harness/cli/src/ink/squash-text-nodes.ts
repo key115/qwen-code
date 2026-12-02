@@ -15,6 +15,8 @@ import type { TextStyles } from './styles.js';
  * A segment of text with its associated styles.
  * Used for structured rendering without ANSI string transforms.
  */
+// テキストとそのスタイルを一緒に持つ区間。
+// ANSI 文字列の変換を介さず、構造化した描画に使う。
 export type StyledSegment = {
   text: string;
   styles: TextStyles;
@@ -25,6 +27,8 @@ export type StyledSegment = {
  * Squash text nodes into styled segments, propagating styles down through the tree.
  * This allows structured styling without relying on ANSI string transforms.
  */
+// ツリーを下りながらスタイルを伝えてテキストノードを書式付き区間にまとめる。
+// ANSI 文字列の変換に頼らず書式を扱える。
 export function squashTextNodesToSegments(
   node: DOMElement,
   inheritedStyles: TextStyles = {},
@@ -76,6 +80,8 @@ export function squashTextNodesToSegments(
  * Squash text nodes into a plain string (without styles).
  * Used for text measurement in layout calculations.
  */
+// テキストノードをスタイルのない一つの文字列にまとめる。
+// レイアウト計算時の幅や高さの計測に使う。
 function squashTextNodes(node: DOMElement): string {
   let text = '';
 

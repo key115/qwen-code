@@ -95,6 +95,8 @@ export interface ToolUseDisplaySource {
 
 export interface ToolResultDisplaySource {
   /** Raw protocol content retained for transport/history shape; display is projected from toolUseResult. */
+  // 通信と履歴のデータ構造を保つため未加工のプロトコル内容を残す。
+  // 表示内容は toolUseResult から生成する。
   content?: ToolResultDisplayContent;
   isError: boolean;
   toolUseResult?: unknown;
@@ -164,6 +166,7 @@ export function projectToolCallDisplay({
       ? CoreToolCallStatus.Error
       : CoreToolCallStatus.Success);
   // A completed handler can still report failure while preserving its payload.
+  // ハンドラーが完了していても、ペイロードを保持したまま失敗を報告することがある。
   if (status === CoreToolCallStatus.Success && toolResult?.isError) {
     status = CoreToolCallStatus.Error;
   }
@@ -255,6 +258,7 @@ function isToolSearch(
 }
 
 /** Projects transcript call summaries for live agent views and resumed sessions. */
+// 実行中のエージェント画面と再開したセッションに表示する、記録内の呼び出しの概要を生成する。
 function projectCodeModeResultDisplay(
   toolUseResult: unknown,
 ): CodeModeDisplay | undefined {
@@ -757,6 +761,8 @@ function projectCompactFileResultDisplay(toolUseResult: {
     },
     // FileDiff predates compact transcript results and requires both fields.
     // Consumers must check contentOmitted before treating them as file bodies.
+    // FileDiff は記録結果の簡略化より前からあり、両方のフィールドが必須。
+    // 利用側では、ファイル本文として扱う前に contentOmitted を確認すること。
     originalContent: null,
     newContent: '',
   };

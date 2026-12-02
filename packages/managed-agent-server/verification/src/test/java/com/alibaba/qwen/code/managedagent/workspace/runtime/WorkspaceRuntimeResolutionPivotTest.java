@@ -33,6 +33,10 @@ import static org.assertj.core.api.Assertions.assertThat;
  * a tool turn performs must answer with the committed binding, so the next
  * acquisition installs the new context on a fresh Runtime Session and never
  * the prior directory.
+ *
+ * W2 の実行先の切り替え。cwd の変更をコミットした後、ツールターンと同じ解決処理がコミット済みの
+ * バインディングを返す必要がある。次の取得は新しい Runtime セッションに新しいコンテキストを設置
+ * し、元のディレクトリを使わない。
  */
 class WorkspaceRuntimeResolutionPivotTest {
     private static final String TENANT = "pivot-tenant";

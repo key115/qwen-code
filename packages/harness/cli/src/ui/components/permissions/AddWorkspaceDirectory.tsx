@@ -18,15 +18,19 @@ import { useKeypress, type Key } from '../../hooks/useKeypress.js';
 import type { AddDirTrustChoice } from '../../commands/AddDirTrustSelector.js';
 
 // ── Types ────────────────────────────────────────────────────────────────────
+// ── 型 ────────────────────────────────────────────────────────────────────
 
 interface AddWorkspaceDirectoryProps {
   /** Resolved (real) path + trust choice are reported on success. */
+  // 成功時は解決後の実体パスと、ユーザーが選んだ信頼の範囲を返す。
   onSubmit: (resolvedPath: string, choice: AddDirTrustChoice) => void;
   /** Cancel and return to the workspace list. */
+  // 取り消してワークスペースの一覧に戻る。
   onCancel: () => void;
 }
 
 // ── Component ────────────────────────────────────────────────────────────────
+// ── コンポーネント ────────────────────────────────────────────────────────────────
 
 /**
  * In-dialog flow for adding a directory to the workspace context.
@@ -41,6 +45,10 @@ interface AddWorkspaceDirectoryProps {
  * delegated to the parent through onSubmit, so this component stays purely
  * about interaction.
  */
+// ワークスペースにディレクトリを追加する操作は2段階。
+// 最初に DirectoryPathInput でパスを入力し、候補の強調、Tab による補完、Enter での確定、一覧のスクロールはメインの入力欄と同じ仕組みを使う。
+// 次にこのセッションだけ信頼するか、次回以降も信頼するかを選ぶ。
+// 権限コンテキストや設定ファイルへの反映は onSubmit を通じて親が行い、この画面はユーザー操作を受け付ける。
 export function AddWorkspaceDirectory({
   onSubmit,
   onCancel,
@@ -49,6 +57,8 @@ export function AddWorkspaceDirectory({
 
   // Esc handling for the trust-choice step. The path-input step uses
   // DirectoryPathInput's built-in onCancel.
+  // 信頼範囲の選択中に Esc が押された場合を扱う。
+  // パスの入力中は DirectoryPathInput 自身の onCancel を使う。
   const handleTrustKey = useCallback(
     (key: Key) => {
       if (validatedPath && key.name === 'escape') {
@@ -81,6 +91,7 @@ export function AddWorkspaceDirectory({
   );
 
   // Step 1: path input
+  // 第1段階でパスを入力する。
   if (!validatedPath) {
     return (
       <DirectoryPathInput
@@ -98,6 +109,7 @@ export function AddWorkspaceDirectory({
   }
 
   // Step 2: choose trust level
+  // 第2段階で信頼の範囲を選ぶ。
   return (
     <Box
       flexDirection="column"

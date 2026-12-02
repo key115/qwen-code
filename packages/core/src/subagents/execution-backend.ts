@@ -41,6 +41,10 @@ export function resolveAgentExecutionBackend(
  * R12-5: a raw-key probe inside a block scalar (`description: |` or `>`)
  * is prose, not a declaration. Shared without changing the executor probe's
  * behavior: an AST walk failure must keep the match as a claim.
+ *
+ * 日本語
+ * R12-5。description: | や > のようなブロックスカラー内で生のキー名が見つかっても、宣言ではなく説明文です。
+ * executor の検出とこの処理を共有します。AST の走査に失敗した場合は、従来どおりキーの宣言があるものとして扱います。
  */
 export function probeMatchInsideBlockScalar(
   document: ReturnType<typeof parseDocument>,
@@ -62,6 +66,9 @@ export function probeMatchInsideBlockScalar(
     return inside;
   } catch {
     // A failed walk must not drop a real claim; leave the match as a claim.
+    //
+    // 日本語
+    // AST の走査に失敗しても、実際の宣言を見落とさないよう、一致した箇所は宣言として残します。
     return false;
   }
 }
@@ -84,6 +91,9 @@ export function parseAgentExecutionBackend(
     if (typeof value === 'string') name = value;
   } catch {
     // An unresolved name cannot reserve another definition's name.
+    //
+    // 日本語
+    // 解決できなかった名前で、別の定義の名前を予約することはできません。
   }
   try {
     if (document.errors.length > 0) throw document.errors[0];

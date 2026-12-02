@@ -18,6 +18,7 @@ vi.mock('@qwen-code/core', async (importOriginal) => ({
 async function readPolicy(prefix: string, env: NodeJS.ProcessEnv) {
   brand.prefix = prefix;
   // The environment variable name is derived once when the module is loaded.
+  // 環境変数名はモジュールの読み込み時に一度だけ組み立てる。
   vi.resetModules();
   const { readPrintBackgroundWindDownPolicy } = await import(
     './backgroundWindDownPolicy.js'

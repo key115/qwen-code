@@ -11,6 +11,8 @@
  * Warns the user that installing a plugin grants it access to their system,
  * and that they should only install plugins they trust.
  */
+// 外部のプラグインをインストールする前に表示するバナー。
+// プラグインがシステムにアクセスできるようになることを伝え、信頼できるものだけをインストールするよう案内する。
 
 import type React from 'react';
 import { Box, Text } from 'ink';
@@ -18,8 +20,10 @@ import { theme } from '../../semantic-colors.js';
 
 export interface PluginTrustWarningProps {
   /** Plugin name displayed in the warning. */
+  // 警告に表示するプラグイン名。
   pluginName: string;
   /** Optional marketplace source. */
+  // 任意のマーケットプレイスの取得元。
   marketplace?: string;
 }
 

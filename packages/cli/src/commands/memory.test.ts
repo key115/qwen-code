@@ -61,6 +61,7 @@ it.each(['bare', 'safe-mode'])(
 it('rejects an unknown import source instead of running the Codex importer', async () => {
   // yargs reports the positional choice mismatch by throwing synchronously
   // out of fail(), before parseAsync() returns a promise.
+  // yargs は位置引数が選択肢に一致しないと、parseAsync() が Promise を返す前に fail() から同期的に例外を出す。
   await expect(
     (async () =>
       yargs(['memory', 'import', 'claude'])
@@ -106,6 +107,8 @@ it('resolves the flushed write when the reader has already left (EPIPE)', async 
   try {
     // A departed reader must not turn an already-committed result into an
     // exit-1 crash: the EPIPE write resolves instead of rejecting.
+    // 読み手がすでに閉じていても確定済みの結果を終了コード1の異常終了にしない。
+    // EPIPE が出た書き込みは拒否せずに完了させる。
     await yargs(['memory', 'import', 'codex', '--source', directory, '--json'])
       .command(memoryCommand)
       .exitProcess(false)

@@ -11,6 +11,9 @@
  * extracting it, and asserting a call count through a component of several
  * thousand lines would measure the harness rather than the rule.
  */
+// 状態の判定は AppContainer を通さず、フックを直接使って検証します。
+// 状態が遷移するたびに1回だけ書き込む性質がフックを切り出した理由です。
+// 数千行あるコンポーネント経由で呼び出し回数を確認すると、規則自体より周辺の挙動を測ることになります。
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { renderHook } from '../../test-utils/render.js';
@@ -61,6 +64,8 @@ describe('deriveSessionStatus', () => {
   it('lets model activity outrank shell mode', () => {
     // A peer asking "can this session take work now?" is answered by the agent
     // being mid-turn, whatever the prompt happens to be doing.
+    // ピアがこのセッションで今作業を受け付けられるか尋ねたときは、エージェントがターンの実行中かどうかで応答します。
+    // 入力欄の状態には依存しません。
     expect(deriveSessionStatus(StreamingState.Responding, true)).toBe('busy');
     expect(
       deriveSessionStatus(StreamingState.WaitingForConfirmation, true),
@@ -88,6 +93,8 @@ describe('useSessionRegistryStatus', () => {
 
     // The host component re-renders about once a second; a write per render
     // would touch a directory every peer on the machine scans.
+    // 親コンポーネントはおよそ毎秒再描画されます。
+    // 描画のたびに書き込むと、同じマシンの全ピアが監視するディレクトリがそのたびに更新されます。
     for (let i = 0; i < 20; i++) {
       rerender({ state: StreamingState.Idle, shell: false });
     }
@@ -122,6 +129,8 @@ describe('useSessionRegistryStatus', () => {
 
     // Shell mode toggling under an active turn changes an input but not the
     // answer, so it must not reach the registry.
+    // ターン実行中にシェルモードを切り替えると判定の入力は変わりますが、結果は同じです。
+    // この場合はレジストリに書き込まないことを確認します。
     rerender({ state: StreamingState.Responding, shell: true });
     rerender({ state: StreamingState.Responding, shell: false });
 

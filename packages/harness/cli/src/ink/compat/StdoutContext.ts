@@ -15,11 +15,15 @@ export type Props = {
    * Stdout stream passed to `render()` in `options.stdout` or `process.stdout`
    * by default.
    */
+  // render() の options.stdout に渡した標準出力ストリーム。
+  // 既定は process.stdout。
   readonly stdout: NodeJS.WriteStream;
   /**
    * Write any string to stdout while preserving Ink's output. Useful for
    * displaying external information outside of Ink's rendering.
    */
+  // Ink の出力を維持しながら標準出力に任意の文字列を書く。
+  // Ink の描画範囲外に外部情報を表示するときに使う。
   readonly write: (data: string) => void;
 };
 
@@ -33,6 +37,9 @@ export type Props = {
  * If you need to supply a custom stdout stream, wrap your tree with
  * `<StdoutContext.Provider value={{ stdout, write }}>`.
  */
+// stdout ストリームを公開する React コンテキスト。
+// Ink エンジン自体は StdoutContext を提供しないので、process.stdout を既定とする互換実装を用意し、useStdout がこの値を読む。
+// 独自のストリームは、その stdout と write を指定した StdoutContext.Provider でツリーを囲んで渡す。
 const StdoutContext = createContext<Props>({
   stdout: process.stdout,
   write: (data: string) => {

@@ -30,6 +30,39 @@
 //! - Implementations must be cheap and idempotent. `reassert` is called
 //!   on every render tick; doing redundant work is acceptable, but
 //!   side effects (focus changes, activations, animations) are not.
+//!
+//! テスト対象アプリのウィンドウの一つ上（z+1）に
+//! エージェントカーソルのオーバーレイを維持するための共通契約。
+//!
+//! 各プラットフォームの [`ZOrderEnforcer`] の具象実装が
+//! オーバーレイのネイティブウィンドウハンドルを保持し、既存の
+//! 更新周期（Win32 の `WM_TIMER`、macOS の描画フレーム、X11 の
+//! 描画スレッド）で動作する。後からポーリングを OS イベントの
+//! 監視（`SetWinEventHook(EVENT_OBJECT_REORDER)`、AppKit の
+//! `NSWindowDidChangeOcclusionState`、X11 の `SubstructureNotifyMask`）に
+//! 置き換えるときも、共通の入口は `reassert` 一つである。
+//!
+//! ## 重なり順の契約
+//!
+//! - `target = Some(wid)` の場合、`wid` が表すネイティブウィンドウ（Windows は
+//! ルート HWND、macOS は `CGWindowID`、Linux は X11 の XID）の
+//! **ちょうど一つ上**にオーバーレイを置く。他のウィンドウが
+//! 対象より上にあれば、オーバーレイはその**下**に置き、利用者が
+//! 前面に出したウィンドウが合成カーソルを覆うようにする。
+//!
+//! - `target = None` の場合、オーバーレイは**通常の
+//! ウィンドウ層**の最上部に固定し、OS の「常に手前に
+//! 表示」層に残さない。前面のロックに対応するために
+//! 必要な場合だけ、アクティブ化を伴わず一時的にその層を
+//! 経由してもよいが、操作の終了時には通常の層へ戻す。
+//!
+//! - `wid` がすでに有効なウィンドウを指していなければ、
+//! このティックは `None` の動作に戻す。次回は
+//! 新しい対象があるかもしれないため、エラーにしない。
+//!
+//! - 実装は軽量かつ冪等でなければならない。`reassert` は描画の
+//! 各ティックで呼ぶので、重複処理は許容するが、フォーカス変更、
+//! アクティブ化、アニメーションなどの副作用は許容しない。
 
 /// Keeps the overlay window at z+1 of `target`.
 ///
@@ -40,10 +73,25 @@
 /// and can borrow platform handles (e.g. the X11 `Connection`) that
 /// aren't easily made `'static`. Cross-thread setup is handled by each
 /// platform's own static / `OnceLock`.
+///
+/// オーバーレイウィンドウを `target` の重なり順の一つ上（z+1）に保つ。
+///
+/// 詳しい動作の契約は[モジュールの説明](self)を参照。
+///
+/// このトレイトには意図的に
+/// `Send + 'static` を要求しない。各プラットフォームの実装は専用の描画スレッド一つだけが所有し、`'static`
+/// としにくいネイティブハンドル（X11 の `Connection`
+/// など）を借用できる。スレッド間の初期設定は
+/// 各プラットフォームの static または `OnceLock` が担当する。
 pub trait ZOrderEnforcer {
     /// Re-pin the overlay so it sits just above `target` (or at the top
     /// of the non-topmost band when `target` is `None`).
     ///
     /// Called from the platform render thread on every tick.
+    ///
+    /// オーバーレイを `target` の直上に固定し直す。`target` が `None` なら、
+    /// 「常に手前に表示」ではない通常のウィンドウ層の最上部に置く。
+    ///
+    /// プラットフォームの描画スレッドがティックごとに呼ぶ。
     fn reassert(&self, target: Option<u64>);
 }

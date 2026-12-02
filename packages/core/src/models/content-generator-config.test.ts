@@ -65,7 +65,7 @@ describe('buildAgentContentGeneratorConfig', () => {
     extra_body: { custom: 'value' },
   };
 
-  /** Builds for `modelId` over a mock session config and registry entry. */
+  /** Builds for `modelId` over a mock session config and registry entry. （セッション設定とレジストリ項目のモックを使い、`modelId` の設定を組み立てます。） */
   const buildOver = (
     modelId: string | undefined,
     auth: AuthOverrides,
@@ -166,6 +166,9 @@ describe('buildAgentContentGeneratorConfig', () => {
       expect(result.baseUrl).toBe('https://parent.example.com');
       expect(result.apiKeyEnvKey).toBe('PARENT_KEY_ENV');
       // Generation config inherited from parent
+      //
+      // 日本語
+      // 親から生成設定を引き継ぎます。
       expect(result.samplingParams).toEqual({ temperature: 0.7, top_p: 0.9 });
       expect(result.reasoning).toEqual({ effort: 'high' });
       expect(result.timeout).toBe(30000);
@@ -192,6 +195,9 @@ describe('buildAgentContentGeneratorConfig', () => {
       expect(result.model).toBe('claude-sonnet');
       expect(result.authType).toBe('anthropic');
       // Generation config cleared
+      //
+      // 日本語
+      // 生成設定を消去します。
       expect(result.samplingParams).toBeUndefined();
       expect(result.reasoning).toBeUndefined();
       expect(result.timeout).toBeUndefined();
@@ -200,6 +206,9 @@ describe('buildAgentContentGeneratorConfig', () => {
       expect(result.contextWindowSize).toBeUndefined();
       expect(result.extra_body).toBeUndefined();
       // Parent credentials NOT inherited (different provider)
+      //
+      // 日本語
+      // プロバイダーが異なるため、親の認証情報は引き継ぎません。
       expect(result.apiKeyEnvKey).toBeUndefined();
     });
 
@@ -273,11 +282,17 @@ describe('buildAgentContentGeneratorConfig', () => {
       expect(result.apiKey).toBe('registry-key-from-env');
       expect(result.apiKeyEnvKey).toBe('REGISTRY_API_KEY');
       // Registry generation config applied
+      //
+      // 日本語
+      // レジストリの生成設定を適用します。
       expect(result.samplingParams).toEqual({ temperature: 0.5 });
       expect(result.streamIdleTimeoutMs).toBe(600000);
       expect(result.contextWindowSize).toBe(200000);
       expect(result.reasoning).toEqual({ effort: 'medium' });
       // Fields not in registry stay cleared (cross-provider)
+      //
+      // 日本語
+      // プロバイダーが異なるため、レジストリにないフィールドは消去したままです。
       expect(result.extra_body).toBeUndefined();
     });
 
@@ -334,6 +349,11 @@ describe('buildAgentContentGeneratorConfig', () => {
       // A per-model decision: an inherited true would ship the DashScope
       // tracing object to a vendor-forwarded side model and get the 400 the
       // gate exists to avoid, so an unset side model falls back to the gate.
+      //
+      // 日本語
+      // モデルごとに判定します。true を引き継ぐと、他社経由のサイドモデルへ
+      // DashScope のトレース用オブジェクトを送ってしまい、この制御で防ぐはずの400エラーになります。
+      // サイドモデルで値を指定しない場合は、制御条件から判定します。
       const result = buildRegistry(
         openaiResolved,
         { authType: 'openai' },
@@ -571,8 +591,13 @@ describe('buildAgentContentGeneratorConfig', () => {
   // A workflow `agent({ effort })` gets its tier through this builder. It has
   // to land on the agent's copy by the rule `/effort` uses, and never on the
   // session config that copy was spread from.
+  //
+  // 日本語
+  // ワークフローの `agent({ effort })` はこのビルダーから推論レベルを受け取ります。
+  // `/effort` と同じ規則でエージェント側のコピーへ設定し、
+  // コピー元のセッション設定へは書き込まない必要があります。
   describe('per-agent reasoning effort', () => {
-    /** Builds with an explicit per-agent effort (openai, inherited model). */
+    /** Builds with an explicit per-agent effort (openai, inherited model). （モデルを引き継ぎ、エージェントには明示した推論レベルを設定します（openai）。） */
     const withEffort = (
       reasoningEffort: AgentContentGeneratorOptions['reasoningEffort'],
       config: Config = createMockConfig(parentConfig),
@@ -592,6 +617,10 @@ describe('buildAgentContentGeneratorConfig', () => {
 
     // An explicit tier is authoritative on the copy: an inherited budget would
     // outrank it on the wire, so the copy drops it. The parent keeps both.
+    //
+    // 日本語
+    // エージェント側のコピーでは明示したレベルを採用します。継承した推論予算が
+    // リクエストで優先されないよう、コピーから取り除きます。親の両方の値は保持します。
     it('writes the tier onto an inherited copy, drops the inherited budget, and leaves the parent alone', () => {
       const parent: ContentGeneratorConfig = {
         ...parentConfig,
@@ -634,6 +663,11 @@ describe('buildAgentContentGeneratorConfig', () => {
     // Limited to what `/effort` offers the agent's model: an unoffered tier
     // becomes the next stronger offered one (else the strongest), and a model
     // that offers none keeps the tier the agent inherited.
+    //
+    // 日本語
+    // エージェントのモデルで `/effort` が提示するレベルに限ります。
+    // 指定した値がなければ、用意された次に強いレベル、該当しなければ最も強いレベルにします。
+    // どのレベルも提供しないモデルは、エージェントが引き継いだ値を保ちます。
     it('clamps to the tiers the model declares', () => {
       const config = withReasoningCaps({
         profile: 'openai-effort',
@@ -675,6 +709,10 @@ describe('buildAgentContentGeneratorConfig', () => {
 
     // A provider switch clears the session's `reasoning: false` from the copy;
     // the tier must still not switch thinking back on.
+    //
+    // 日本語
+    // プロバイダーを切り替えると、コピーからセッションの `reasoning: false` は消去されます。
+    // その場合も推論レベルが思考を再び有効にしてはいけません。
     it('never re-enables thinking the session turned off, even across providers', () => {
       const result = withEffort(
         'max',
@@ -687,6 +725,10 @@ describe('buildAgentContentGeneratorConfig', () => {
 
     // Registry stubs that answer only for the arguments they are given, so a
     // lookup keyed on the wrong model or an exact-only base URL shows up.
+    //
+    // 日本語
+    // 渡された引数にだけ応答するレジストリのスタブを使い、
+    // 異なるモデルや完全一致するベース URL だけで検索する誤りを検出します。
     const DECLARED_TIERS = {
       thinking: true,
       disableField: 'reasoning_effort',
@@ -824,6 +866,9 @@ describe('createRuntimeContentGeneratorView', () => {
   it('should bind the new ContentGenerator to contentGeneratorOwner, not base', async () => {
     const baseConfig = createMockConfig(parentConfig);
     // Distinct instance — represents the per-agent override Config.
+    //
+    // 日本語
+    // 別のインスタンスで、エージェント個別に上書きした Config を表します。
     const ownerConfig = createMockConfig(parentConfig);
     const fakeGenerator = { generateContentStream: vi.fn() };
     vi.mocked(createContentGenerator).mockResolvedValueOnce(

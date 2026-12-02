@@ -23,6 +23,9 @@ export interface TextMatchSegment {
  * @param reverse - Whether to reverse the sort order (ascending instead of descending)
  * @returns New sorted array of sessions
  */
+// セッション配列 sessions を sortBy の基準で並べ替え、新しい配列を返す。
+// 'date' は lastUpdated（更新日時）、'messages' は messageCount（メッセージ数）、'name' は displayName（表示名）を使う。
+// reverse が有効なら降順から昇順に切り替える。
 export const sortSessions = (
   sessions: SessionInfo[],
   sortBy: 'date' | 'messages' | 'name',
@@ -53,6 +56,8 @@ export const sortSessions = (
  * @param query - Search query string (case-insensitive)
  * @returns Array of TextMatch objects containing match context and metadata
  */
+// 会話中のメッセージを大文字・小文字を区別せずに検索する。
+// 一致する箇所ごとに前後10文字と発言者の役割を含む TextMatch を作り、配列で返す。
 export const findTextMatches = (
   messages: Array<{ role: 'user' | 'assistant'; content: string }>,
   query: string,
@@ -97,6 +102,8 @@ export const findTextMatches = (
  * Splits text into alternating non-match/match segments for a case-insensitive query.
  * Preserves original casing in the returned segments.
  */
+// 大文字・小文字を区別せずに検索し、元の文字列を不一致部分と一致部分が交互に並ぶ区間に分ける。
+// 返す文字列では元の大文字・小文字を保つ。
 export const splitTextMatches = (
   text: string,
   query: string,
@@ -138,6 +145,8 @@ export const splitTextMatches = (
  * @param query - Search query string (case-insensitive)
  * @returns Filtered array of sessions that match the query
  */
+// タイトル、ID、本文を大文字・小文字を区別せずに照合し、検索語に一致したセッションの配列を返す。
+// 本文に一致箇所があれば抜粋の matchSnippets と一致件数の matchCount も設定する。
 export const filterSessions = (
   sessions: SessionInfo[],
   query: string,

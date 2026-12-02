@@ -24,6 +24,9 @@ export class GoogleCredentialProvider implements OAuthClientProvider {
   private readonly auth: GoogleAuth;
 
   // Properties required by OAuthClientProvider, with no-op values
+  //
+  // 日本語
+  // OAuthClientProvider が要求するプロパティです。ここでは何もしない値を設定します。
   readonly redirectUrl = '';
   readonly clientMetadata: OAuthClientMetadata = {
     client_name: MCP_OAUTH_CLIENT_NAME,
@@ -86,18 +89,30 @@ export class GoogleCredentialProvider implements OAuthClientProvider {
 
   saveTokens(_tokens: OAuthTokens): void {
     // No-op, ADC manages tokens.
+    //
+    // 日本語
+    // トークンは ADC が管理するため、ここでは何もしません。
   }
 
   redirectToAuthorization(_authorizationUrl: URL): void {
     // No-op
+    //
+    // 日本語
+    // 何もしません。
   }
 
   saveCodeVerifier(_codeVerifier: string): void {
     // No-op
+    //
+    // 日本語
+    // 何もしません。
   }
 
   codeVerifier(): string {
     // No-op
+    //
+    // 日本語
+    // 何もしません。
     return '';
   }
 }

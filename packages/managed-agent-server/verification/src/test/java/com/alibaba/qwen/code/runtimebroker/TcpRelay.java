@@ -15,6 +15,9 @@ import java.util.concurrent.atomic.AtomicInteger;
  * TCP relay in front of the database server. {@link #cut()} makes the
  * database unreachable for everything behind the relay: open connections are
  * reset and new ones are refused until {@link #restore()}.
+ *
+ * データベースサーバーの手前に置く TCP 中継。cut() で中継経由のすべての接続からデータベースに
+ * 到達できなくなり、既存接続はリセットされ、新規接続は restore() まで拒否される。
  */
 public final class TcpRelay implements AutoCloseable {
     private final ServerSocket server;
@@ -44,12 +47,12 @@ public final class TcpRelay implements AutoCloseable {
         available.set(true);
     }
 
-    /** Connection attempts refused while the relay was cut. */
+    /** Connection attempts refused while the relay was cut. （中継の切断中に拒否された接続試行。） */
     public int refused() {
         return refused.get();
     }
 
-    /** Whether no connection is open through the relay right now. */
+    /** Whether no connection is open through the relay right now. （現時点で中継を通る接続が一本も開いていないかどうか。） */
     public boolean idle() {
         return open.isEmpty();
     }
@@ -60,6 +63,7 @@ public final class TcpRelay implements AutoCloseable {
             server.close();
         } catch (IOException ignored) {
             // Nothing left to accept.
+            // これ以上受け付けるものはない。
         }
         open.forEach(TcpRelay::reset);
     }
@@ -126,6 +130,7 @@ public final class TcpRelay implements AutoCloseable {
             socket.close();
         } catch (IOException ignored) {
             // Already closed.
+            // すでに閉じている。
         }
     }
 
@@ -135,6 +140,7 @@ public final class TcpRelay implements AutoCloseable {
             socket.close();
         } catch (IOException ignored) {
             // Already closed.
+            // すでに閉じている。
         }
     }
 }

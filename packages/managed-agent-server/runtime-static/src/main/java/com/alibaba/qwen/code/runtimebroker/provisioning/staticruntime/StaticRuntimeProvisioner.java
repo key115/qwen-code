@@ -10,6 +10,10 @@ import java.util.concurrent.CompletionStage;
 /**
  * Returns one pre-attested lease. Static placements do not keep a
  * recoverable identity, matching {@code requiresDurableIdentity}.
+ *
+ * 日本語
+ * アテステーション済みのリースを 1 つ返す。静的な配置では
+ * {@code requiresDurableIdentity} の契約どおり、復旧に使える識別情報を保持しない。
  */
 public final class StaticRuntimeProvisioner implements RuntimeProvisioner {
     private final RuntimeLease lease;

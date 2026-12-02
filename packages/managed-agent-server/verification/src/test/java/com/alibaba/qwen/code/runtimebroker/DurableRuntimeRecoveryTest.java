@@ -109,6 +109,8 @@ class DurableRuntimeRecoveryTest {
         unknown.outcome = RuntimeObservation.Outcome.UNKNOWN;
         // The deadline is four leases, so it must stay clear of the 50 ms
         // first backoff by more than a loaded runner can consume.
+        // 期限はリース期間の 4 倍である。最初の再試行待ち 50 ms との差は、高負荷のランナーの処理時間でも
+        // 埋まらないほど大きく取る。
         try (RuntimeBrokerService service = new RuntimeBrokerService(
                 ignored -> CompletableFuture.completedFuture(SCOPE),
                 unknown, new TestTransport(), bindings, sessions,
@@ -519,6 +521,8 @@ class DurableRuntimeRecoveryTest {
 
         // What HttpRuntimeTransport reports for a throttled attestation: a
         // non-retryable incompatibility that carries no identity evidence.
+        // 実体検証が流量制限されたときの HttpRuntimeTransport の応答。再試行不可の非互換を示し、
+        // 相手の識別情報についての証拠は含まない。
         DurableProvisioner throttled = new DurableProvisioner();
         try (RuntimeBrokerService service = service(throttled,
                 new TestTransport(new RuntimeBrokerException(502,
@@ -570,6 +574,7 @@ class DurableRuntimeRecoveryTest {
         }
 
         // A Broker killed mid-acquire and mid-release leaves these behind.
+        // 取得または解放の途中で Broker が終了すると、これらが残る。
         RuntimeSessionRecord acquired = sessions.findById(SCOPE,
                 "sess-acquiring");
         sessions.compareAndSet(acquired, acquired.withState(
@@ -771,6 +776,8 @@ class DurableRuntimeRecoveryTest {
         starting.outcome = RuntimeObservation.Outcome.STARTING;
         // The deadline is four leases, so it must stay clear of the 50 ms
         // first backoff by more than a loaded runner can consume.
+        // 期限はリース期間の 4 倍である。最初の再試行待ち 50 ms との差は、高負荷のランナーの処理時間でも
+        // 埋まらないほど大きく取る。
         try (RuntimeBrokerService service = new RuntimeBrokerService(
                 ignored -> CompletableFuture.completedFuture(SCOPE),
                 starting, new TestTransport(), bindings, sessions,
@@ -1018,6 +1025,8 @@ class DurableRuntimeRecoveryTest {
         recovered.reconcileGate = new CompletableFuture<>();
         // A 2s lease so the 1.5s evidence-write hold below still fits
         // inside the branch's just-renewed claim.
+        // リースを 2 秒にし、下で証拠の書き込みを 1.5 秒待たせても、この分岐が更新したばかりの操作権が
+        // まだ有効であるようにする。
         try (RuntimeBrokerService service = new RuntimeBrokerService(
                 ignored -> CompletableFuture.completedFuture(SCOPE),
                 recovered, new TestTransport(), bindings, sessions,
@@ -1032,6 +1041,8 @@ class DurableRuntimeRecoveryTest {
             // Hold the branch's evidence write until a background tick
             // lands in the renewal window; with the renewal stopped on
             // branch entry no tick comes and the write proceeds.
+            // バックグラウンドの定期更新が更新期間に入るまで、この分岐の証拠の書き込みを待たせる。
+            // 分岐に入るときに更新を停止した場合は定期更新が来ず、書き込みが先に進む。
             bindings.holdEvidenceCas.set(true);
             recovered.reconcileGate.complete(RuntimeObservation.notFound(
                     RuntimeRecoveryContract.evidence(original,
@@ -1075,6 +1086,9 @@ class DurableRuntimeRecoveryTest {
             // The claim and its ticks have moved the row past this read;
             // the branch must renew — re-reading and refreshing its
             // snapshot — rather than CAS from the stale findById result.
+            // 操作権とその定期更新により、行のバージョンはこの読み取り以降に進んでいる。分岐では古い
+            // findById の結果で CAS を行わず、更新する際に行を読み直してスナップショットを取り直す必要が
+            // ある。
             RuntimeBindingRecord stale = bindings.findById(
                     original.getBindingId());
             await(() -> bindings.ticks.get() > 0, Duration.ofSeconds(2));
@@ -1112,6 +1126,10 @@ class DurableRuntimeRecoveryTest {
         // 3s observation then finishes after 8.15s, past that deadline
         // but within its own 4s step bound. This checks the fresh handoff
         // window without relying on a 0.85s discovery margin.
+        // 8 回目の呼び出しは、8 秒の期限（リース 2 秒の 4 倍）のうち少なくとも 5.15 秒経過してから
+        // 始まり、消失の確認には 2.85 秒残る。後始末の観測に 3 秒かかると 8.15 秒を過ぎ、元の期限は
+        // 超えるが観測自身の上限 4 秒には収まる。消失確認の 0.85 秒の余裕に頼らず、引き継ぎ時に新しい
+        // 期限を設定することを検証する。
         recovered.startingBeforeNotFound = 7;
         recovered.notFoundOnce = true;
         recovered.reconcileDelayMillis = 3000;
@@ -1141,6 +1159,10 @@ class DurableRuntimeRecoveryTest {
      * The LOST handoff runs the evidence CAS, the reclaim's claimOperation
      * (a same-owner no-op that does not extend the lease) and the first
      * recoverLost on one renewal; slow handoff steps must not lapse it.
+     *
+     * LOST の引き継ぎでは、証拠の CAS、回収の claimOperation（同じ所有者なら何もせずリースを延長
+     * しない）、最初の recoverLost を、1 回の更新期間内で実行する。引き継ぎの各段階が遅れても操作権
+     * が失効してはならない。
      */
     @Test
     void lostHandoffRenewsBeforeTheFirstRecoverLost() throws Exception {
@@ -1189,6 +1211,9 @@ class DurableRuntimeRecoveryTest {
      * A restored Broker adopting a live worker through reconcileLoop's
      * default branch: one background renewal tick lands between
      * adoptObservation's findById and its attestation CAS.
+     *
+     * 復元された Broker が reconcileLoop の既定分岐で稼働中のワーカーを引き継ぐ場合。
+     * adoptObservation の findById と実体検証の CAS の間にバックグラウンドの定期更新が 1 回入る。
      */
     @Test
     void adoptCasSurvivesARenewalTickInItsWindow() throws Exception {
@@ -1440,6 +1465,11 @@ class DurableRuntimeRecoveryTest {
         // terminally abandoned record from the durable ledger without an
         // adopted Session, so a passive load can settle the park instead of
         // parking forever; re-provisioning still waits for writer-stop proof.
+        // #17542。Harness の引き継ぎが頼る回復経路。消失の証拠だけで回収するとその世代の実行は放棄される
+        // が、書き込み元の停止が未確認なのでバインディングは解放できず、取得は
+        // runtime_broker_runtime_lost で拒否され続ける。状態ルートは、セッションを引き継いでいなくても、
+        // 終端の放棄記録を永続台帳から返す必要がある。これで受動的な読み込みによって待機を解消できる。
+        // 再プロビジョニングには引き続き書き込み元の停止の証拠が必要である。
         Fixture fixture = new Fixture();
         var bindings = fixture.bindings;
         var sessions = fixture.sessions;
@@ -1470,6 +1500,8 @@ class DurableRuntimeRecoveryTest {
             // The real loss path (invalidateBinding / the reconcile loop)
             // releases its operation claim; do the same so a replacement
             // Broker can claim the reclaim rather than meet a live claim.
+            // 実際の消失処理（invalidateBinding または照合ループ）は操作権を解放する。交代する Broker
+            // がまだ有効な操作権に阻まれず回収の権利を取得できるよう、ここでも同じようにする。
             bindings.releaseOperation(bindingId, "recovery",
                     claimed.getOperationGeneration());
             assertEquals(ToolExecutionRecord.State.ABANDONED,
@@ -1481,6 +1513,8 @@ class DurableRuntimeRecoveryTest {
 
         // A replacement Broker process holds no in-memory Session for the lost
         // generation; the durable record must still answer the status read.
+        // 交代後の Broker プロセスは失われた世代に対応するセッションをメモリ内に持たないが、状態照会には
+        // 永続記録から答えられる必要がある。
         DurableProvisioner replacement = new DurableProvisioner();
         replacement.notFoundOnce = true;
         try (RuntimeBrokerService service = service(replacement,
@@ -1491,6 +1525,7 @@ class DurableRuntimeRecoveryTest {
                     .toCompletableFuture().join();
             assertEquals(ToolExecutionRecord.State.ABANDONED, read.getState());
             // No replacement may be provisioned without writer-stop proof.
+            // 書き込み元の停止を証明しない限り、代わりのリソースをプロビジョニングしてはならない。
             Exception lost = assertThrows(Exception.class,
                     () -> service.acquire("harness", "lost-session", "bootstrap")
                             .toCompletableFuture().join());
@@ -1519,6 +1554,8 @@ class DurableRuntimeRecoveryTest {
                     .toCompletableFuture().join();
             // The process dies after persisting the cancellation and before
             // the worker, which still holds the preparation, hears of it.
+            // キャンセルを永続化した後、まだ準備状態を持つワーカーにキャンセルが届く前にプロセスが終了
+            // する。
             settled = executions.requestCancel(prepared.getExecutionCallId(), prepared.getVersion());
         }
         var transport = new TestTransport();
@@ -1882,6 +1919,9 @@ class DurableRuntimeRecoveryTest {
     /**
      * A binding repository double that watches background renewal ticks and
      * can hold the reconcile loop's loss-evidence write until one lands.
+     *
+     * バックグラウンドの定期更新を観測するバインディングリポジトリのテストダブル。定期更新が入るまで
+     * 照合ループの消失証拠の書き込みを待機させられる。
      */
     private static final class ReclaimWatchRepository
             extends DelegatingBindingRepository {
@@ -1889,12 +1929,12 @@ class DurableRuntimeRecoveryTest {
         final AtomicBoolean holdEvidenceCas = new AtomicBoolean();
         volatile RuntimeBindingRecord staleRead;
         volatile long holdResourceHandleCasMillis;
-        /** Real-time sleep injected once into each LOST-handoff step. */
+        /** Real-time sleep injected once into each LOST-handoff step. （LOST の引き継ぎの各段階に一度ずつ入れる、実時間での待機。） */
         volatile long handoffSleepMillis;
         final AtomicBoolean casSlept = new AtomicBoolean();
         final AtomicBoolean claimSlept = new AtomicBoolean();
         final AtomicBoolean recoverSlept = new AtomicBoolean();
-        /** Hold the attestation CAS until a renewal tick lands in its window. */
+        /** Hold the attestation CAS until a renewal tick lands in its window. （更新されるタイミングまで実体検証の CAS を待機させる。） */
         volatile boolean tickInAdoptWindow;
         final AtomicBoolean adoptTickFired = new AtomicBoolean();
 
@@ -1949,6 +1989,8 @@ class DurableRuntimeRecoveryTest {
                 // A slow attestation CAS: give a live background renewal
                 // one tick to land between findById and this write; a
                 // stopped renewal never arrives (bounded wait, 3s lease).
+                // 遅い実体検証の CAS。findById とこの書き込みの間に、動作中のバックグラウンド更新に 1
+                // 周期の猶予を与える。更新を停止していれば届かない（待機には上限があり、リースは 3 秒）。
                 int baseline = ticks.get();
                 long deadline = System.nanoTime()
                         + Duration.ofMillis(1500).toNanos();
@@ -1988,6 +2030,9 @@ class DurableRuntimeRecoveryTest {
                 // renewal window; a stopped one never arrives. Only ticks
                 // newer than the hold count — a tick that fired while the
                 // reconcile was still gated must not pre-satisfy the wait.
+                // 動作中のバックグラウンド更新に、対象期間内で 1 回進む機会を与える。停止済みの更新は届か
+                // ない。待機開始後の更新だけを数える。照合がまだゲートで待機中に起きた更新で条件がすでに満た
+                // されたことにしてはならない。
                 int baseline = ticks.get();
                 long deadline = System.nanoTime()
                         + Duration.ofMillis(1500).toNanos();
@@ -2115,7 +2160,9 @@ class DurableRuntimeRecoveryTest {
         }
     }
 
-    /** Fresh UUID-named H2 database per fixture, mirroring the JDBC contract. */
+    /** Fresh UUID-named H2 database per fixture, mirroring the JDBC contract.
+     * JDBC の契約を再現するため、フィクスチャごとに新しい UUID 名の H2 データベースを使う。
+     */
     private static final class Fixture {
         final JdbcDataSource source;
         final JdbcRuntimeBindingRepository bindings;
@@ -2146,6 +2193,10 @@ class DurableRuntimeRecoveryTest {
      * One-shot expiry of a binding's operation claim, the JDBC analogue of
      * advancing a mutable clock past the lease end. The repository reads the
      * database clock, so the deadline column is moved into the past instead.
+     *
+     * バインディングの操作権を 1 回だけ失効させる。変更可能な時計をリース期限より先に進めることに
+     * 相当する JDBC 版の処理。リポジトリはデータベースの時計を読むので、ここでは期限列を過去の時刻に
+     * 変更する。
      */
     private static void expireOperationLease(DataSource source,
             String bindingId) throws Exception {

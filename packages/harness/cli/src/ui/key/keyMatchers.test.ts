@@ -36,8 +36,10 @@ const createKey = (name: string, mods: Partial<Key> = {}): Key => ({
 
 describe('keyMatchers', () => {
   // Test data for each command with positive and negative test cases
+  // 各コマンドに対して、一致する場合としない場合のテストデータを用意する。
   const testCases = [
     // Basic bindings
+    // 基本のキー割り当て
     {
       command: Command.RETURN,
       positive: [createKey('enter')],
@@ -54,6 +56,7 @@ describe('keyMatchers', () => {
     },
 
     // Cursor movement
+    // カーソルの移動
     {
       command: Command.HOME,
       positive: [createKey('a', { ctrl: true }), createKey('home')],
@@ -104,6 +107,7 @@ describe('keyMatchers', () => {
     },
 
     // Text deletion
+    // テキストの削除
     {
       command: Command.KILL_LINE_RIGHT,
       positive: [createKey('k', { ctrl: true })],
@@ -170,6 +174,7 @@ describe('keyMatchers', () => {
     },
 
     // Screen control
+    // 画面の操作
     {
       command: Command.CLEAR_SCREEN,
       positive: [createKey('l', { ctrl: true })],
@@ -177,6 +182,7 @@ describe('keyMatchers', () => {
     },
 
     // Scrolling
+    // スクロール
     {
       command: Command.SCROLL_UP,
       positive: [createKey('up', { shift: true })],
@@ -223,6 +229,7 @@ describe('keyMatchers', () => {
     },
 
     // History navigation
+    // 履歴の移動
     {
       command: Command.HISTORY_UP,
       positive: [createKey('p', { ctrl: true })],
@@ -253,6 +260,8 @@ describe('keyMatchers', () => {
     },
 
     // Dialog navigation (arrow-keys only; j/k removed to avoid search conflict)
+    // ダイアログ内の移動は矢印キーのみ。
+    // 検索入力と競合しないよう j と k は除外した。
     {
       command: Command.DIALOG_NAVIGATION_UP,
       positive: [createKey('up')],
@@ -273,6 +282,7 @@ describe('keyMatchers', () => {
     },
 
     // Auto-completion
+    // 自動補完
     {
       command: Command.ACCEPT_SUGGESTION,
       positive: [createKey('tab'), createKey('enter')],
@@ -290,6 +300,7 @@ describe('keyMatchers', () => {
     },
 
     // Text input
+    // テキスト入力
     {
       command: Command.SUBMIT,
       positive: [createKey('enter')],
@@ -310,6 +321,7 @@ describe('keyMatchers', () => {
     },
 
     // External tools
+    // 外部ツール
     {
       command: Command.OPEN_EXTERNAL_EDITOR,
       positive: [createKey('x', { ctrl: true })],
@@ -342,6 +354,7 @@ describe('keyMatchers', () => {
     },
 
     // App level bindings
+    // アプリ全体のキー割り当て
     {
       command: Command.SHOW_ERROR_DETAILS,
       positive: [createKey('f12')],
@@ -390,6 +403,7 @@ describe('keyMatchers', () => {
       ],
     },
     // Shell commands
+    // シェルコマンド
     {
       command: Command.REVERSE_SEARCH,
       positive: [createKey('r', { ctrl: true })],
@@ -514,12 +528,14 @@ describe('keyMatchers', () => {
       const matchers = createKeyMatchers(config);
 
       // Å is normalized to å with shift=true by the parser
+      // パーサーは Å を å に正規化し、shift=true にする。
       expect(matchers[Command.QUIT](createKey('å', { shift: true }))).toBe(
         true,
       );
       expect(matchers[Command.QUIT](createKey('å'))).toBe(false);
 
       // CJK characters do not have a lower/upper case
+      // CJK の文字には大文字・小文字の区別がない。
       expect(matchers[Command.QUIT](createKey('가'))).toBe(true);
       expect(matchers[Command.QUIT](createKey('나'))).toBe(false);
     });
@@ -565,8 +581,10 @@ describe('loadKeyMatchers integration', () => {
 
     expect(errors).toHaveLength(0);
     // User binding matches
+    // ユーザーが設定した割り当てに一致する。
     expect(matchers[Command.QUIT](createKey('y', { ctrl: true }))).toBe(true);
     // Default binding still matches as fallback
+    // 代替として既定の割り当てにも引き続き一致する。
     expect(matchers[Command.QUIT](createKey('c', { ctrl: true }))).toBe(true);
   });
 

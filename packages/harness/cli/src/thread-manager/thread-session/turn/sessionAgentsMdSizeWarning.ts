@@ -23,6 +23,7 @@ import {
 
 export interface SessionAgentsMdSizeWarningBridge {
   /** Publish the current snapshot once the init frame has been emitted. */
+  // 初期化フレームの送信後、現在のスナップショットを公開する。
   onInitialized(): void;
   dispose(): void;
 }

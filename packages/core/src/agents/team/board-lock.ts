@@ -15,6 +15,11 @@
  * The same discipline already exists in `tasks.ts` and `mailbox.ts`. This
  * implementation stays local to Agent Board so this feature does not also
  * rewrite those established paths.
+ *
+ * 日本語
+ * ボード項目のファイルを二段階でロックします。
+ * パスごとのプロセス内 Mutex がローカルの書き込みを順に処理し、OS のロックへの要求が集中して Windows で ELOCKED が断続的に発生するのを防ぎます。その内側では、別のエージェントプロセスからの書き込みを proper-lockfile のプロセス間ロックで直列化し、atomicWriteJSON で書き込みます。
+ * tasks.ts と mailbox.ts にも同じ仕組みがあります。既存経路の変更を伴わないよう、この実装は Agent Board 内に置きます。
  */
 
 import { randomUUID } from 'node:crypto';
@@ -28,7 +33,7 @@ import { createDebugLogger } from '../../utils/debugLogger.js';
 
 const debug = createDebugLogger('BOARD_LOCK');
 
-/** Root for all boards: `~/.qwen/boards/`. */
+/** Root for all boards: `~/.qwen/boards/`. （全てのボードのルートは ~/.qwen/boards/ です。） */
 export const BOARDS_DIR = 'boards';
 
 export function getBoardsRootDir(): string {
@@ -41,6 +46,9 @@ export function getBoardsRootDir(): string {
  * `sprint` are one board on macOS/Windows and two on Linux, so the same name
  * does not mean the same board across the runtimes a board is shared between.
  * `SAFE_NAME` is ASCII-only, so a plain `toLowerCase()` is the whole rule.
+ *
+ * 日本語
+ * ボード名はディレクトリ名になります。APFS と NTFS は大文字小文字を区別せず、ext4 は区別します。ここで小文字に統一しなければ、Sprint と sprint は macOS や Windows では同じボード、Linux では別のボードになり、共有するランタイムによって同じ名前の意味が変わります。SAFE_NAME は ASCII のみに限定しているため、toLowerCase() で統一できます。
  */
 function boardDirName(board: string): string {
   return board.toLowerCase();
@@ -61,6 +69,9 @@ export function getCollectionDir(board: string, collection: string): string {
  * that could escape the root. Deliberately stricter than "no slashes": a name
  * that survives this is also safe to print, to type into a command, and to use
  * as a JSON key.
+ *
+ * 日本語
+ * ボード名とコレクション名はファイルシステムで直接使うため、ルートの外を参照できる値は拒否します。スラッシュの禁止だけより意図的に厳しくし、許可した名前を表示やコマンド入力、JSON キーでも安全に使えるようにします。
  */
 const SAFE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const WINDOWS_DEVICE_NAME = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
@@ -184,6 +195,10 @@ export function withItemLock<T>(
     .finally(() => {
       // runExclusive releases before this callback; keep the mutex while a
       // queued caller has already acquired it.
+      //
+      // 日本語
+      // runExclusive はこのコールバックより前にロックを解放します。
+      // キュー内の次の呼び出しがすでに取得している場合は、そのミューテックスを保持します。
       const held = fileLocks.get(filePath);
       if (held && !held.isLocked()) fileLocks.delete(filePath);
     });
@@ -237,6 +252,10 @@ export async function pruneCollection(
         await fsp.unlink(full);
         // Report the item id, so callers can reconcile against the ids the
         // rest of the board surface reports.
+        //
+        // 日本語
+        // ボードのほかの操作が返す ID と照合できるよう、
+        // 項目の ID を報告します。
         removed.push(path.basename(file, '.json'));
       },
       () => {},

@@ -35,6 +35,7 @@ interface ProviderCall {
   serverUrl: string | undefined;
   options: unknown;
   /** What the opener handed back to core for this call. */
+  // この呼び出しでブラウザー起動処理がコアに返した値。
   openerResult?: Promise<McpOAuthBrowserOpenResult | void>;
 }
 
@@ -43,15 +44,21 @@ interface ProviderCall {
  * process-wide opener exactly like `MCPOAuthProvider.authenticate`, then
  * "exchanges" the code unless told to fail.
  */
+// コアのプロバイダーを代替し、`MCPOAuthProvider.authenticate` と
+// 同じくプロセス共通の起動処理からブラウザー段階に進む。
+// 失敗の指定がなければコードの交換を模擬する。
 function fakeProvider(
   behavior: {
     silent?: boolean;
     exchangeError?: Error;
     /** Holds the code exchange open until it settles. */
+    // 完了するまでコードの交換を保留する。
     exchangeGate?: Promise<void>;
     /** Holds discovery (before the browser step) open until it settles. */
+    // 完了するまでブラウザー段階に先立つ検出処理を保留する。
     discoveryGate?: Promise<void>;
     /** Called where core would save the token. */
+    // コアでトークンが保存される箇所から呼ぶ。
     onSaved?: (name: string, token: OAuthToken) => void;
   } = {},
 ) {
@@ -88,6 +95,7 @@ function fakeProvider(
       await behavior.exchangeGate;
       if (behavior.exchangeError) throw behavior.exchangeError;
       // Each sign-in gets its own token, as a real exchange would.
+      // 実際の交換と同様、サインインごとに別のトークンを発行する。
       const token = { ...TOKEN, accessToken: `at-${calls.length}` };
       behavior.onSaved?.(name, token);
       return token;
@@ -150,6 +158,7 @@ function setup(options: {
     reconnect,
   } as unknown as McpManager;
   /** Stored credentials: server name → access token. */
+  // 保存済みの認証情報（サーバー名 → アクセストークン）。
   const credentials = new Map(
     (options.credentials ?? []).map((name) => [name, TOKEN.accessToken]),
   );
@@ -314,6 +323,7 @@ describe('DaemonMcpAuthorization.submitCallback', () => {
     expect(reconnect).toHaveBeenCalledWith(userMcpServerKey('github'), false);
     expect(server.serverId).toBe('user:github');
     // The flow is over: the process-wide opener slot is free again.
+    // 認可フローは完了し、プロセス共通のブラウザー起動枠が再び空いている。
     expect(getMcpOAuthBrowserOpener()).toBeNull();
   });
 
@@ -497,6 +507,7 @@ describe('DaemonMcpAuthorization: delete and clear during a flow (D07)', () => {
     submitted.catch(() => {});
 
     // The delete wrote settings first, then settles the flow.
+    // 削除処理が先に設定を書き換え、それから認可フローを完了させる。
     delete raw['github'];
     let settled = false;
     const settling = auth
@@ -586,6 +597,7 @@ describe('DaemonMcpAuthorization: delete and clear during a flow (D07)', () => {
     });
     exchange.open();
     // A fresh flow with its own URL, not the ended one's.
+    // 終了したフローの URL を再利用せず、新しいフローに独自の URL を使う。
     await expect(restarting).resolves.toMatchObject({
       requiresUserAction: true,
     });
@@ -606,6 +618,7 @@ describe('DaemonMcpAuthorization: delete and clear during a flow (D07)', () => {
     starting.catch(() => {});
     await Promise.resolve();
     // Another session's opener, asked only when the daemon has no flow.
+    // 別セッションの起動処理。デーモンに該当するフローがない場合だけ呼ぶ。
     const other = vi.fn(async () => ({
       callbackUrl: `${REDIRECT}?code=stolen`,
     }));

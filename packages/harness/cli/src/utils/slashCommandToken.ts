@@ -16,6 +16,9 @@ const COMMAND_NAME_RE = /^[a-zA-Z0-9:_-]+$/;
  * (`/etc/hosts`), all of which are ordinary prompt text that must reach the
  * model untouched.
  */
+// コマンドの接頭辞に続くテキストからコマンド名のトークンを返す。
+// 入れ子のパス（`a/b`）、未対応の文字、既存の絶対パス（`/etc/hosts`）なら null を返す。
+// これらは通常のプロンプトとしてそのままモデルに送る必要がある。
 function commandNameFromBody(body: string): string | null {
   const firstToken = body.split(/\s+/)[0] ?? '';
   if (!firstToken || firstToken.includes('/')) {
@@ -35,6 +38,9 @@ function commandNameFromBody(body: string): string | null {
  * root path or a non-ASCII name: the loaded catalog gets the first chance to
  * resolve the token before path fallback is applied.
  */
+// コマンド検出後に解決できる可能性があるトークンを返す。
+// 不明なコマンドの抽出処理と異なり、既存のルートパスや非 ASCII の名前も除外しない。
+// まず読み込み済みのカタログで解決を試し、次にパスとして扱うため。
 export function extractPotentialCommandStyleToken(
   rawQuery: string,
 ): string | null {
@@ -54,6 +60,8 @@ export function extractPotentialCommandStyleToken(
  * Extracts the command name from `/`-prefixed input. Used by the
  * unknown-command reporters, which only ever consider `/` a command prefix.
  */
+// `/` で始まる入力からコマンド名を取り出す。
+// 接頭辞として `/` だけを扱う、不明なコマンドの報告処理向け。
 export function extractSlashCommandToken(rawQuery: string): string | null {
   const trimmed = rawQuery.trim();
   return trimmed.startsWith('/') ? commandNameFromBody(trimmed.slice(1)) : null;
@@ -66,6 +74,8 @@ export function extractSlashCommandToken(rawQuery: string): string | null {
  * prefix character unconditionally, so `?help` resolves to the same command as
  * `/help`.
  */
+// `isCommandStyleUserPromptText` の振り分けと同様に、`/` または `?` で始まる入力からコマンド名を取り出し、カタログの準備を待つべきか判定する。
+// `parseSlashCommand` は最初の１文字を無条件に取り除くので、`?help` と `/help` は同じコマンドになる。
 export function extractCommandStyleToken(rawQuery: string): string | null {
   const trimmed = rawQuery.trim();
   return trimmed.startsWith('/') || trimmed.startsWith('?')

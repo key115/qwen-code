@@ -56,13 +56,19 @@ interface PersistedVerdict
     // Submit-time stamp inputs, live-only: the validator neither reads
     // nor writes them, so carrying them here would advertise fields no
     // artifact contains (the `prevPostedInline` precedent).
+    // 投稿時のスタンプ用入力は実行中だけ使う。
+    // バリデーターは読み書きしないので、型に含めれば成果物に存在しないフィールドを約束してしまう。
+    // prevPostedInline と同じ扱い。
     | 'draftedIds'
     | 'mintedIds'
     // Submit-time gate input, live-only for the same reason: the
     // contradiction gate consumes the reroute entries in the same pass
     // that composed them, and the indices already persist.
+    // 同じ理由で投稿時の判定入力は実行中に限る。
+    // 矛盾を調べる処理は振り分け直した項目を生成時と同じ処理中に使い、インデックスはすでに保存される。
     | 'floorEnforcedEntries'
     // The clause-less body variant is the same live-only input.
+    // 該当節のない本文の版も同じく実行中だけ使う入力。
     | 'bodyWithoutInlineClause'
   > {
   verdictLine: string;
@@ -90,6 +96,14 @@ interface PersistedVerdict
    * shape-checks it below, so the type advertises nothing the artifact does
    * not hold.
    */
+  // ここでは任意だが、コピー元の生成結果では必須。
+  // 稼働中の生成処理は投稿件数を知っていても、ディスクから読む成果物はフィールド導入前のものかもしれないため、欠落時に値を補わない。
+  // prevPostedInline はバリデーターが一切読み書きせず、型にあれば常に undefined の分岐を利用者に書かせるので除く。
+  // 2ラウンド分の情報は body 内のマーカー列から復元できる。
+  // 一方、短縮されたラウンドの記録を残す必要があるので residualRisk は convergence と同様に保持する。
+  // convergence は順位0で最初に消え、residualRisk は順位2で折りたたみと保留表示の後に消える。
+  // どちらも削られれば本文はコピーにならない。
+  // 保守者が .qwen/reviews を読んで land-with-residual-risk を決めるとき、収まらなかったという印だけで根拠が消えないよう、バリデーターも下で値を引き継いで形を確認する。
   postedInline?: number;
   /**
    * Optional for the same reason as its sibling, and for one more: an
@@ -97,6 +111,9 @@ interface PersistedVerdict
    * carries only the total. Absence is preserved rather than defaulted —
    * a round that recorded no fresh count is not a round that produced none.
    */
+  // 関連フィールドと同様に任意。
+  // 加えて、収束傾向で新規指摘を計測する前の成果物は合計しか持たない。
+  // 新規件数を記録しなかった場合とゼロだった場合を区別し、欠落を保持する。
   postedFresh?: number;
   /**
    * Optional for the same reason as its siblings: an artifact written
@@ -104,6 +121,9 @@ interface PersistedVerdict
    * is preserved rather than defaulted to `[]` — "no rulings recorded" is
    * not "recorded: none".
    */
+  // 関連フィールドと同様に任意。
+  // スレッドのライフサイクル導入前の成果物には修正済みの判定を記録していない。
+  // 「記録なし」と「記録した結果なし」を区別し、欠落を空配列で補わない。
   fixedFindings?: FixedFinding[];
 }
 
@@ -120,6 +140,7 @@ export interface ReviewArtifactV1 {
 
 export interface SavedReviewArtifact {
   /** Absolute path of the written document. */
+  // 書き出した文書の絶対パス。
   path: string;
   /**
    * The same path relative to the workspace root. `record_artifact` now
@@ -127,6 +148,8 @@ export interface SavedReviewArtifact {
    * keep emitting it so older runtimes and display surfaces can still
    * use the root-relative locator.
    */
+  // 同じパスをワークスペースルートからの相対表記にしたもの。
+  // 現在の record_artifact は絶対パスの path を受け取って正規形を保存するが、古いランタイムや表示箇所でも相対位置を使えるよう出力を続ける。
   workspacePath: string;
 }
 
@@ -159,6 +182,15 @@ interface SaveArtifactArgs {
 // minutes working around it (DESIGN.md — The artifact root that pointed at
 // qwen-home). An ambient variable that is wrong 100% of the time it is
 // consulted is not a fallback; it is a trap, so it is not consulted at all.
+// Web Shell の readWorkspaceFile が永続出力と markdownReportPath をメインプロジェクトからの相対パスで見つけられるよう、すべてのパスをメインチェックアウト基準で解決する。
+// スキルは毎回手順8で --workspace-root にプロジェクトのディレクトリを明示する。
+// isWithin とシンボリックリンクの検査の基準なので、たまたま実行した cwd だけに頼らない。
+// フラグ省略時の既定は cwd で、メインチェックアウトから実行すれば正しい。
+// PR 作業ツリー内の入力はメインプロジェクトの .qwen/tmp/ 配下の絶対パスで届く。
+// 以前は QWEN_CODE_PROJECT_DIR がチェックアウトを指すと考えて優先したが、どの環境でも実際はハーネスの実行基盤にあるセッション記録の保存先（Storage.getProjectDir()）。
+// 調査した CI レビューはすべてそこを基準にして自身の入力を拒否し、回避に数分費やした。
+// 設計資料の qwen-home を指した成果物ルートの項参照。
+// そのため、この変数は参照しない。
 function workspaceRoot(explicit?: string): string {
   return resolve(explicit ?? process.cwd());
 }
@@ -263,6 +295,8 @@ function event(value: unknown, label: string): ReviewEvent {
  * that says otherwise — the shape every sibling closed vocabulary in this
  * validator refuses.
  */
+// 推奨操作のコードは、型へキャストせず、あらかじめ決めた値に含まれることを確認する。
+// 呼び出し元が操作を対応付ける契約であり、任意の文字列にその型を付けて永続記録に入れることは、他の列挙値と同様に拒否する。
 function recommendationCode(
   value: unknown,
   label: string,
@@ -314,6 +348,11 @@ function validateVerdict(value: unknown): PersistedVerdict {
   // by a build predating the approach signal carries no field at all, and a
   // mid-upgrade load must not fail over one that only affects display. A
   // PRESENT value of the wrong shape is refused like every other field here.
+  // 値がないか null の場合はゼロとして扱い、不正形式とはしない。
+  // compose-review の toCount が関連フィールドに使う規則と同じ。
+  // 収束判定の導入前に書いた JSON には deferredCount がなく、取り組み方のシグナル導入前の JSON にはそのフィールドがない。
+  // 表示にだけ使う値の欠落でアップグレード中の保存や読み込みを失敗させない。
+  // 一方、値が存在して形が不正なら他のフィールドと同様に拒否する。
   const approachRaw = verdict['approachSignal'] ?? null;
   if (approachRaw !== null) {
     const signal = object(approachRaw, 'Composed verdict.approachSignal');
@@ -352,6 +391,8 @@ function validateVerdict(value: unknown): PersistedVerdict {
   // Same absence semantics as deferredCount, and for the same reason: a
   // composed JSON persisted before floor enforcement existed carries no
   // `floorEnforced`, and it names indices this artifact only re-displays.
+  // 下限を強制する機能の前に保存した JSON には floorEnforced がなく、その値は成果物で再表示するインデックスだけを示す。
+  // deferredCount と同じ理由で同じ欠落規則を使う。
   const floorEnforced = verdict['floorEnforced'] ?? [];
   if (
     !Array.isArray(floorEnforced) ||
@@ -375,6 +416,11 @@ function validateVerdict(value: unknown): PersistedVerdict {
   // `lowSignal` in this very function already persists `null` rather than
   // inventing a default. A PRESENT value of the wrong shape is still refused
   // like every other field.
+  // ここは例外的に、値がなければ補わず欠落のままにする。
+  // 機能導入前のラウンドの deferredCount はゼロ、floorEnforced は空、bodyTrim は未短縮とするのは事実に合う。
+  // 一方、計測前にも実際にコメントを投稿しており、ゼロを入れると未観測の件数を断定し、実際に投稿ゼロで収束した場合と区別できない。
+  // パーサー、補助ファイルからの復元、引き継ぐ prevPosted でも同様に区別し、この関数の lowSignal も既定値を作らず null を保持する。
+  // 存在する不正な値は引き続き拒否する。
   const rawPosted = verdict['postedInline'];
   const postedAbsent = rawPosted === undefined || rawPosted === null;
   const postedInline = postedAbsent ? undefined : volumeOf(rawPosted);
@@ -388,6 +434,8 @@ function validateVerdict(value: unknown): PersistedVerdict {
   // the artifact is where a trimmed round's record lives. Dropped by this
   // allow-list, the durable record of a round whose body shed it held
   // neither copy.
+  // 収束を示す段落は容量超過時に削除できる最後の順位で、本文から消えたラウンドでは他の順位の内容もすでに消えている。
+  // 短縮後の記録を残すのは成果物なので、この許可リストからも落ちるとどちらのコピーも残らない。
   const rawConvergence = verdict['convergence'];
   let convergence: { en: string; zh: string } | undefined;
   if (rawConvergence !== undefined && rawConvergence !== null) {
@@ -400,6 +448,8 @@ function validateVerdict(value: unknown): PersistedVerdict {
   // The machine-readable half of the observation. Dropped by this
   // allow-list, a caller reading the durable record sees the prose and not
   // the codes it would key on.
+  // 観測結果の機械可読な部分。
+  // 許可リストから漏れると、永続記録を読む呼び出し元には説明文しか見えず、動作の判定に使うコードが失われる。
   const rawRecs = verdict['recommendations'];
   let recommendations: Recommendation[] | undefined;
   if (rawRecs !== undefined && rawRecs !== null) {
@@ -422,6 +472,8 @@ function validateVerdict(value: unknown): PersistedVerdict {
   }
   // Same reasoning as the paragraph above, and more so: this block is the
   // FIRST thing the ladder sheds.
+  // 上の段落と同じ理由が、ここでは一層重要。
+  // このブロックは容量超過時に最初に削られる。
   const rawHealth = verdict['health'];
   let health: { en: string; zh: string } | undefined;
   if (rawHealth !== undefined && rawHealth !== null) {
@@ -441,6 +493,10 @@ function validateVerdict(value: unknown): PersistedVerdict {
   // The recommendation is pinned to the ONE code this module issues; a
   // future second recommendation widens this check deliberately rather than
   // arriving unannounced in a durable record.
+  // 残存リスクの注意書きを上の段落同様に保持する。
+  // 順位2は未レビュー項目の開示より先に削られ、この注意書きが出る長いラウンドでは特に本文から消えやすく、永続記録だけが根拠を残す。
+  // 2プロセス間の JSON はディスク上で編集され得るので、criticals などをそのまま渡さず形式を調べる。
+  // 推奨操作はこのモジュールが出す1種類に限定し、将来の追加は意図的に検証を拡張して対応する。
   const rawResidualRisk = verdict['residualRisk'];
   let residualRisk: ConvergenceAssessment | undefined;
   if (rawResidualRisk !== undefined && rawResidualRisk !== null) {
@@ -463,6 +519,8 @@ function validateVerdict(value: unknown): PersistedVerdict {
     // Through the ledger's own volume reader, like every other count that
     // crosses this boundary: the caps are what keep a hand-edited artifact
     // from re-displaying a number no round could have posted.
+    // この境界を越える他の件数と同様、台帳自身の件数読取処理を使う。
+    // そこで上限を設定するため、手で編集した成果物から実際のラウンドでは投稿し得ない件数を再表示せずに済む。
     const counts: Record<'criticals' | 'fresh' | 'prevFresh', number> = {
       criticals: 0,
       fresh: 0,
@@ -481,6 +539,9 @@ function validateVerdict(value: unknown): PersistedVerdict {
     // "not disclosed" rather than refusing an artifact written before the
     // field existed — the same absence semantics its numeric siblings get
     // one boundary up.
+    // 注意事項の有無は段落を出すか決める真偽値。
+    // フィールド導入前の成果物を拒否せず、欠落は「開示なし」とする。
+    // 1つ上の境界が関連する数値に適用するのと同じ扱い。
     residualRisk = {
       shape: 'persistently-critical',
       recommendation: LAND_WITH_RESIDUAL_RISK,
@@ -489,6 +550,7 @@ function validateVerdict(value: unknown): PersistedVerdict {
     };
   }
   // The fresh count reads by the same rules as the total it is part of.
+  // 新規件数は、それを含む合計と同じ規則で読み取る。
   const rawFresh = verdict['postedFresh'];
   const freshAbsent = rawFresh === undefined || rawFresh === null;
   const postedFresh = freshAbsent ? undefined : volumeOf(rawFresh);
@@ -501,6 +563,9 @@ function validateVerdict(value: unknown): PersistedVerdict {
   // file written before the thread lifecycle shipped carries no rulings.
   // A PRESENT value goes through the compose boundary's own shape table —
   // one acceptance for the field, here and at compose time.
+  // 関連する件数と同じく、欠落は「未記録」として読む。
+  // スレッドのライフサイクル導入前の生成ファイルは判定を持たない。
+  // 値があれば生成側の境界と同じ形式表を通し、生成時・再読込時の受理条件を揃える。
   const rawFixed = verdict['fixedFindings'];
   let fixedFindings: FixedFinding[] | undefined;
   if (rawFixed !== undefined && rawFixed !== null) {
@@ -518,6 +583,8 @@ function validateVerdict(value: unknown): PersistedVerdict {
   // `bodyTrim`, and a mid-upgrade save must not fail over a record of
   // something that did not happen. A PRESENT value of the wrong shape is
   // refused like every other field here.
+  // 本文のサイズ制限導入前の生成ファイルには bodyTrim がなく、起きなかった短縮の記録がないことを理由にアップグレード中の保存を失敗させない。
+  // 関連する件数と同様に欠落は「短縮なし」、存在する不正な値は拒否する。
   const rawTrim = verdict['bodyTrim'] ?? {
     sections: 0,
     deferralList: false,
@@ -531,6 +598,10 @@ function validateVerdict(value: unknown): PersistedVerdict {
   // The tolerance that IS owed lives above, on the object: a composed file
   // from a CLI predating the budget carries no `bodyTrim`, and that absence
   // is the truth rather than an error.
+  // fold の欠落だけ個別に許すことはしない。
+  // bodyTrim を出すすべてのビルドが4フィールドをそろえることは、このブランチの導入履歴でも確認できる。
+  // 存在するレコードの一部欠落は古い形式でなく破損。
+  // 互換性のために許すのは、容量制限導入前の CLI のファイルでオブジェクト全体が欠落する場合。
   if (
     typeof trim['sections'] !== 'number' ||
     !Number.isInteger(trim['sections']) ||
@@ -562,6 +633,8 @@ function validateVerdict(value: unknown): PersistedVerdict {
     ),
     // Absent from verdicts composed before the field existed: nothing was
     // withheld that those could name.
+    // フィールド導入前の判定には含まれない。
+    // 当時の判定が具体的に挙げられる保留項目はなかった。
     waivedFixes:
       verdict['waivedFixes'] === undefined
         ? []
@@ -680,6 +753,8 @@ export function saveReviewArtifact(
     reportIsFile = statSync(reportPath).isFile();
   } catch {
     // Missing or unreadable: readText below reports it with context.
+    // 欠落または読取不能。
+    // 下の readText が文脈を添えて報告する。
   }
   if (reportIsFile === false) {
     throw new Error(

@@ -78,6 +78,8 @@ class ManagedRuntimeRetentionRaceTest {
                                         && first.compareAndSet(true, false)) {
                                     assertThat(connection.getTransactionIsolation()).isEqualTo(Connection.TRANSACTION_READ_COMMITTED);
                                     // Establish a real table-read snapshot before the writer commits.
+                                    // 書き込み側がコミットする前に、実際にテーブルを読み取ってスナップショットを確立
+                                    // する。
                                     try (var query = connection.prepareStatement("SELECT COUNT(*) FROM " + reference.table
                                             + (reference == Reference.HOLDER ? " WHERE execution_storage_id IS NOT NULL" : ""));
                                             var rows = query.executeQuery()) {
@@ -101,6 +103,7 @@ class ManagedRuntimeRetentionRaceTest {
                 fixture.write.run();
                 assertThat(fixture.count(reference.table)).isEqualTo(1);
                 // New references are authorized only while live; retirement follows creation.
+                // 新しい参照は有効な期間だけ許可される。廃止は作成後に行う。
                 fixture.retire();
             } finally {
                 committed.countDown();
@@ -260,6 +263,8 @@ class ManagedRuntimeRetentionRaceTest {
                     "handleKind", binding.getResourceHandle().getKind(), "handleVersion", binding.getResourceHandle().getVersion(),
                     "handle", JSON.valueToTree(binding.getResourceHandle().getValue()).toString(), "stoppedAt", OLD.toString())).toString() : null;
             // Age a completed lifecycle; production writers above still perform every reference admission check.
+            // 完了済みのライフサイクルを過去のものとして扱う。参照の受付検査はいずれも上記の本番の書き込み
+            // 処理で実施する。
             jdbc.update("UPDATE ma_runtime_binding SET binding_state = 'RELEASED', last_active_at = ?, is_drain_requested = TRUE,"
                     + " drain_receipt_json = ?, operation_owner = NULL, operation_lease_until = NULL", Timestamp.from(OLD), receipt);
             jdbc.update("UPDATE ma_runtime_slot SET active_binding_id = NULL");

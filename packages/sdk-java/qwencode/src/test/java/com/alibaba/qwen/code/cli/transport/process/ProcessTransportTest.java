@@ -102,6 +102,7 @@ class ProcessTransportTest {
         try {
             Session session = new Session(transport);
             // Characterize the existing Runnable-wait limitation using the real process read loop.
+            // 実際のプロセス読み取りループで、Runnable の完了待ちに関する既存の制限を確かめる。
             assertDoesNotThrow(() -> session.sendPrompt("test", new SessionEventSimpleConsumers() {
                 @Override
                 public CLIControlResponse<? extends ControlResponsePayload> onControlRequest(

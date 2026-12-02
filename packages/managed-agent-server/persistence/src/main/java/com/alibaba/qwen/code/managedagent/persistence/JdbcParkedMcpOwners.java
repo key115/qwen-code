@@ -10,9 +10,12 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Optional;
 
-/** Reads parked owners from the Runtime Session rows and the Session journal head. */
+/** Reads parked owners from the Runtime Session rows and the Session journal head.
+ * Runtime の Session 行と Session ジャーナルのヘッドから保留中の所有者を読む。
+ */
 public final class JdbcParkedMcpOwners implements ParkedMcpOwners {
     // The prefixes are the Hosted Harness's durable MCP and extension owner ids.
+    // 接頭辞は Hosted Harness が永続化する MCP と拡張機能の所有者 ID に対応する。
     private static final String OWNERS = "SELECT id, tenant_id, harness_session_id, binding_id, runtime_generation,"
             + " runtime_session_id, execution_storage_id FROM ma_runtime_session"
             + " WHERE session_state = 'READY' AND execution_storage_id IS NOT NULL"
@@ -43,6 +46,8 @@ public final class JdbcParkedMcpOwners implements ParkedMcpOwners {
     public Optional<Duration> sealedFor(Owner owner) {
         // A seal that parked a Turn keeps the owner whose catalog that Turn's
         // continuation pins; writer acquisition clears the certificate.
+        // Turn を保留した封印は、その Turn の継続処理がカタログを固定している所有者を保持する。
+        // 書き込み権を取得すると証明を解除する。
         return jdbc.queryForList("SELECT " + ManagedSchemaTime.SQL_NOW + " - gmt_modified FROM ma_session_head"
                 + " WHERE tenant_id = ? AND harness_session_id = ? AND head_kind = 'MANAGED_SESSION' AND state = 'SEALED'"
                 + " AND wake_seal_parked_prompt_id IS NULL",

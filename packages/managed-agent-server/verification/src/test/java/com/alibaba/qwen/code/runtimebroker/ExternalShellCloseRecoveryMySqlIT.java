@@ -14,6 +14,12 @@ import javax.sql.DataSource;
  * their own locking and transaction semantics, and the abandonment and
  * generation bump are multi-row writes. H2 cannot establish either, so this leg
  * runs the same cases against an owned MySQL database.
+ *
+ * 外部 Shell 経路のクローズと回復を実際の MySQL 8.4 で検証する。クローズのフェンスが確認する 3
+ * つの事実（アクティブな実行行、バインディングの LOST 状態、回復の証拠）はそれぞれ SQL
+ * の条件で、固有のロックとトランザクションの挙動を持つ。放棄と世代の繰り上げは複数行にまたがる
+ * 書き込みである。どちらも H2 だけでは確認できないため、ここではテスト専用の MySQL データベース
+ * で同じケースを実行する。
  */
 class ExternalShellCloseRecoveryMySqlIT extends ExternalShellCloseRecoveryTest {
     private IsolatedManagedSchemaMySqlTestDatabase database;

@@ -32,25 +32,31 @@ export {
  * @param color The color string to validate.
  * @returns True if the color is valid.
  */
+// 色文字列が 16 進表記、Ink が対応する色名、または CSS の色名として有効なら true を返す。
+// 検証と色解決の結果をそろえるため、Theme クラスの _resolveColor メソッドと同じ規則を使う。
 export function isValidColor(color: string): boolean {
   const lowerColor = color.toLowerCase();
 
   // 1. Check if it's a hex code
+  // 1. 16 進カラーコードか調べる。
   if (lowerColor.startsWith('#')) {
     return /^#[0-9A-Fa-f]{3}([0-9A-Fa-f]{3})?$/.test(color);
   }
 
   // 2. Check if it's an Ink supported name
+  // 2. Ink が扱える色名か調べる。
   if (INK_SUPPORTED_NAMES.has(lowerColor)) {
     return true;
   }
 
   // 3. Check if it's a known CSS name we can map to hex
+  // 3. 16 進の色に対応付けられる既知の CSS 色名か調べる。
   if (CSS_NAME_TO_HEX_MAP[lowerColor]) {
     return true;
   }
 
   // 4. Not a valid color
+  // 4. 有効な色ではない。
   return false;
 }
 
@@ -62,6 +68,9 @@ export function isValidColor(color: string): boolean {
  * For standard black/white we use hand-picked values.
  * Returns undefined only when the color cannot be resolved at all.
  */
+// 表示できる色数の少ない端末で入力枠に使える基準色を返す。
+// 端末の背景色と少し異なる色合いを選び、主テキスト色と混ぜた後にも枠が見えるようにする。
+// 標準の黒と白には個別に選んだ値を使い、色をまったく解決できない場合だけ undefined を返す。
 export function getSafeLowColorFrameBase(
   terminalBg: string,
 ): string | undefined {
@@ -82,9 +91,11 @@ export function getSafeLowColorFrameBase(
   }
   // For any other valid hex color, compute a slightly lighter/darker shade
   // that works as an input frame base in 256-color terminals.
+  // それ以外の有効な 16 進色は、256 色端末で入力枠に使えるよう、少し明るくまたは暗くした色を計算する。
   if (resolvedTerminalBg.startsWith('#') && resolvedTerminalBg.length >= 4) {
     const lum = getLuminance(resolvedTerminalBg);
     // Dark background → lighten slightly; light background → darken slightly
+    // 暗い背景なら少し明るくし、明るい背景なら少し暗くする。
     const factor = lum > 128 ? 0.15 : 0.2;
     const blended = interpolateColor(
       resolvedTerminalBg,
@@ -98,6 +109,7 @@ export function getSafeLowColorFrameBase(
 
 // Hysteresis thresholds to prevent flickering when the background color
 // is ambiguous (near the midpoint).
+// 背景色が明暗の中間付近で判定しにくいとき、ちらつきを防ぐために使う切り替えのしきい値。
 export const LIGHT_THEME_LUMINANCE_THRESHOLD = 140;
 export const DARK_THEME_LUMINANCE_THRESHOLD = 110;
 
@@ -115,6 +127,9 @@ export const DARK_THEME_LUMINANCE_THRESHOLD = 110;
  * @param backgroundColor The terminal background color.
  * @returns 'light' / 'dark' when unambiguous, otherwise undefined.
  */
+// 端末背景 backgroundColor を、getThemeTypeFromBackgroundColor の単純な中間値 128 で分けず、テーマの自動切り替えと同じ境界範囲で分類する。
+// 判定が明確なら light または dark、曖昧なら undefined を返す。
+// 背景とテーマが合わないという警告と実際の切り替えの判断をそろえ、輝度が (128, 140] や [110, 128) のときに、切り替えが行われないまま警告だけが残るのを防ぐ。
 export function getBackgroundTypeWithHysteresis(
   backgroundColor: string | undefined,
 ): 'light' | 'dark' | undefined {
@@ -146,6 +161,8 @@ export function getBackgroundTypeWithHysteresis(
  * @param bHex Blue component as hex string
  * @returns Hex color string (e.g. #RRGGBB)
  */
+// OSC 11 などの X11 の RGB 文字列を #RRGGBB 形式の色に変換する。
+// rHex、gHex、bHex は赤、緑、青の各成分で、F、FF、FFF、FFFF のように 1～4 桁の 16 進値を使える。
 export function parseColor(rHex: string, gHex: string, bHex: string): string {
   const parseComponent = (hex: string) => {
     const val = parseInt(hex, 16);

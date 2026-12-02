@@ -31,6 +31,7 @@ describe('findMidInputSlashQuery', () => {
 
   it('matches a slash at the start of a continuation line', () => {
     // The caller prefixes a synthetic newline for rows > 0.
+    // 先頭以外の行（行番号 > 0）には、呼び出し側が改行を補って先頭に付ける。
     expect(findMidInputSlashQuery('\n/extra')).toBe('extra');
     expect(findMidInputSlashQuery('\nhello /extra')).toBe('extra');
   });
@@ -53,11 +54,13 @@ describe('findMidInputSlashQuery', () => {
   it('does not match after an English curly quote', () => {
     // macOS and Word turn a plain `"` into `“` in English prose, so treating it
     // as a separator would start a command lookup on an ordinary path.
+    // macOS と Word は英文中で通常の二重引用符を開き引用符 “ に変換するため、これを区切り文字として扱うと通常のパスでコマンド検索を始めてしまう。
     expect(findMidInputSlashQuery('run “/usr')).toBeNull();
   });
 
   it('does not match after halfwidth punctuation', () => {
     // English writing puts a space there anyway, which \s already covers.
+    // 英文ではいずれにせよその箇所に空白が入り、既に \s で扱える。
     expect(findMidInputSlashQuery('hello,/extra')).toBeNull();
     expect(findMidInputSlashQuery('http://extra')).toBeNull();
   });
@@ -109,6 +112,8 @@ describe('findBestCommandGhostMatch', () => {
 
     // 29 same-prefix skills is the reported catalog: naming one of them would
     // be wrong far more often than right.
+    // 報告されたカタログでは、同じ接頭辞を持つスキルが 29 件ある。
+    // 一つを名指しすると、正しい候補に当たるより誤る場合の方がはるかに多い。
     expect(findBestCommandGhostMatch(wcs, 'wcs')).toEqual({
       token: 'wcs-',
       isUniqueMatch: false,
@@ -117,6 +122,8 @@ describe('findBestCommandGhostMatch', () => {
 
     // `wcs-engine` is a real command, but `wcs-engine-mock` still shares it, so
     // the match is not unique and accept must not append a trailing space.
+    // wcs-engine は実在するコマンドだが wcs-engine-mock と接頭辞が共通なので、一意には定まらない。
+    // 受け入れ時に末尾の空白を追加してはいけない。
     expect(findBestCommandGhostMatch(wcs, 'wcs-e')).toEqual({
       token: 'wcs-engine',
       isUniqueMatch: false,
@@ -128,6 +135,9 @@ describe('findBestCommandGhostMatch', () => {
     // exit / export / extract-approach diverge immediately after "ex". Silence
     // would cost the ghost most short prefixes, so name the shortest — but
     // without the uniqueness flag, so accept leaves the trailing space off.
+    // exit、export、extract-approach は「ex」の直後で分かれる。
+    // 何も出さないと短い接頭辞の多くで候補を失うので、最も短いものを表示する。
+    // ただし、一意であることを示すフラグは立てず、受け入れても末尾の空白は付けない。
     expect(findBestCommandGhostMatch(commands, 'ex')).toEqual({
       token: 'exit',
       isUniqueMatch: false,
@@ -139,6 +149,8 @@ describe('findBestCommandGhostMatch', () => {
     const pool = [cmd({ name: 'abcd' }), cmd({ name: 'abce' })];
     // The fallback would commit to `abcd`; the shared prefix stops at what both
     // agree on.
+    // 代替動作なら abcd まで確定してしまう。
+    // 共通接頭辞を使えば両方が一致する位置で止まる。
     expect(findBestCommandGhostMatch(pool, 'ab')).toEqual({
       token: 'abc',
       isUniqueMatch: false,
@@ -163,6 +175,8 @@ describe('findBestCommandGhostMatch', () => {
     // A case-insensitive prefix would emit `PLOY-` and read as "dePLOY-".
     // Neither candidate supplies that, so the fallback names one of them whole
     // and the inserted token stays a real command.
+    // 大文字・小文字を無視して接頭辞を求めると PLOY- を出力して「dePLOY-」と見えるが、どの候補にもその表記はない。
+    // このため代替動作では候補の一つを完全な形で示し、実在するコマンドが挿入されるようにする。
     const pool = [cmd({ name: 'DEPLOY-a' }), cmd({ name: 'deploy-b' })];
     expect(findBestCommandGhostMatch(pool, 'de')).toEqual({
       token: 'DEPLOY-a',
@@ -174,6 +188,8 @@ describe('findBestCommandGhostMatch', () => {
   it("treats one command's alternative spellings as a single match", () => {
     // `/tasks` carries altNames bg + background; letting them compete would
     // make an unambiguous command look ambiguous.
+    // /tasks の altNames には bg と background がある。
+    // これらまで別々の候補として競わせると、一意に決まるコマンドが曖昧に見えてしまう。
     const tasks = cmd({ name: 'tasks', altNames: ['bg', 'background'] });
     expect(findBestCommandGhostMatch([tasks], 'b')).toEqual({
       token: 'bg',
@@ -193,6 +209,8 @@ describe('findBestCommandGhostMatch', () => {
     // Different emoji share only a high surrogate. A code-unit comparison would
     // hand back that half character as the shared prefix; a code-point one finds
     // nothing shared and drops to the fallback, which slices a whole candidate.
+    // 異なる絵文字で上位サロゲートだけが同じ場合、コード単位の比較では文字の半分が共通接頭辞になる。
+    // コードポイント単位なら共通部分はなく、代替処理で候補の文字を欠けなく切り出せる。
     const split = [cmd({ name: 'go😀x' }), cmd({ name: 'go😁y' })];
     expect(findBestCommandGhostMatch(split, 'go')).toEqual({
       token: 'go😀x',
@@ -249,6 +267,7 @@ describe('findBestCommandGhostMatch', () => {
 
   it('prunes to the best tier before computing the shared prefix', () => {
     // Mixing tiers would collapse to "ab-" and quietly undo the ranking above.
+    // 優先度の異なる候補を混ぜると「ab-」まで縮み、上で決めた順位が失われる。
     const pool = [
       cmd({ name: 'ab-name' }),
       cmd({ name: 'zzz-by-display', displayName: 'ab-display' }),
@@ -263,6 +282,8 @@ describe('findBestCommandGhostMatch', () => {
   it('never completes to a candidate containing whitespace', () => {
     // MCP prompts carry a "server:prompt (MCP)" displayName; inserting it
     // would split the token in two. The canonical name still matches.
+    // MCP プロンプトの displayName は「server:prompt (MCP)」の形で、挿入するとトークンが二つに分かれてしまう。
+    // 正式名はそのまま一致する。
     const mcp = cmd({
       name: 'mcp__server__deploy',
       displayName: 'server:deploy (MCP)',
@@ -277,6 +298,8 @@ describe('findBestCommandGhostMatch', () => {
   it('never completes to a candidate containing a slash', () => {
     // Loaders pass display names through unvalidated, and a candidate with a
     // `/` would be able to match a token the dropdown also owns.
+    // ローダーは表示名を検証せずに渡す。
+    // / を含む候補では、ドロップダウンも扱っているトークンに一致する可能性がある。
     const namespaced = cmd({ name: 'ops', displayName: 'team/ops' });
     expect(findBestCommandGhostMatch([namespaced], 'team')).toBeNull();
     expect(findBestCommandGhostMatch([namespaced], 'op')?.token).toBe('ops');

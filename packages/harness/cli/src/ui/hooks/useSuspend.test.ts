@@ -72,6 +72,7 @@ describe('useSuspend', () => {
       .spyOn(process, 'kill')
       .mockReturnValue(true) as unknown as Mock;
     // Default tests to a POSIX platform so suspend path assertions are stable.
+    // 一時停止経路の検証を安定させるため、テストでは既定で POSIX 環境を使います。
     setPlatform('linux');
   });
 

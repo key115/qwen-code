@@ -6,6 +6,14 @@
 //! `debug_image_out`, and the `set_config` screenshot-resize pipeline. Split
 //! out of the old monolithic `mcp_protocol_test.rs`; mac/windows pairs merge
 //! and branch only where assertions differ.
+//!
+//! 画像、キャプチャー、記録関連のツールを検証するテスト。
+//!
+//! ディスプレイ全体と JPEG のスクリーンショット、zoom と from_zoom 付きクリックの対応、
+//! 記録セッションの開始・停止と action.json、記録時のスクリーンショット、`record_video` フラグ、
+//! 操作履歴の再生、クリックの `debug_image_out`、`set_config` によるスクリーンショットの
+//! リサイズ処理を扱う。以前の一体化した `mcp_protocol_test.rs` から独立させ、
+//! macOS と Windows の対になったテストをまとめた。検証内容が異なる場合だけ分岐する。
 
 #![cfg(any(target_os = "macos", target_os = "windows"))]
 
@@ -29,6 +37,7 @@ fn screenshot() {
     d.recv();
 
     // Full-display screenshot (no window_id).
+    // window_id を指定せずディスプレイ全体のスクリーンショットを取得する。
     d.send(&serde_json::json!({
         "jsonrpc":"2.0","id":2,"method":"tools/call",
         "params":{"name":"screenshot","arguments":{}}
@@ -39,6 +48,7 @@ fn screenshot() {
     assert!(!content.is_empty(), "screenshot returned empty content");
 
     // JPEG format.
+    // JPEG 形式。
     d.send(&serde_json::json!({
         "jsonrpc":"2.0","id":3,"method":"tools/call",
         "params":{"name":"screenshot","arguments":{"format":"jpeg","quality":70}}
@@ -70,6 +80,9 @@ fn screenshot() {
 #[cfg(target_os = "macos")]
 fn screenshot_no_window_id() {
     //! Call screenshot without window_id — should capture the full display and return image content.
+    //!
+    //! window_id を省いて screenshot を呼ぶ。ディスプレイ全体を
+    //! 取得し、画像コンテンツを返すことを期待する。
     let Some(mut d) = RawDriver::spawn() else {
         return;
     };
@@ -97,6 +110,8 @@ fn screenshot_no_window_id() {
 #[cfg(target_os = "macos")]
 fn screenshot_jpeg_format() {
     //! Call screenshot with format=jpeg — should return a JPEG image.
+    //!
+    //! format=jpeg を指定して screenshot を呼び、JPEG 画像が返ることを確かめる。
     let Some(mut d) = RawDriver::spawn() else {
         return;
     };
@@ -126,6 +141,7 @@ fn screenshot_jpeg_format() {
             "Expected image/jpeg in screenshot response, got: {content:?}"
         );
         // Verify structured content has width and height.
+        // 構造化コンテンツに width と height が含まれることを確認する。
         let sc = &resp["result"]["structuredContent"];
         assert!(
             sc["width"].as_f64().unwrap_or(0.0) > 0.0,
@@ -148,6 +164,9 @@ fn screenshot_jpeg_format() {
 fn zoom_tool_returns_jpeg() {
     //! Call zoom on a visible window and verify the result contains a JPEG image.
     //! Skips gracefully if no windows are visible (headless environment).
+    //!
+    //! 表示中のウィンドウに対して zoom を呼び、結果に JPEG 画像が含まれることを
+    //! 確認する。ヘッドレス環境などでウィンドウが表示されていなければスキップする。
     let Some(mut d) = RawDriver::spawn() else {
         return;
     };
@@ -156,6 +175,8 @@ fn zoom_tool_returns_jpeg() {
     d.recv();
 
     // List on-screen windows only — off-screen/minimized windows may not be capturable.
+    // 画面上のウィンドウだけを列挙する。画面外や最小化した
+    // ウィンドウはキャプチャーできない場合がある。
     d.send(&serde_json::json!({
         "jsonrpc":"2.0","id":2,"method":"tools/call",
         "params":{"name":"list_windows","arguments":{"on_screen_only": true}}
@@ -167,6 +188,7 @@ fn zoom_tool_returns_jpeg() {
         .unwrap_or_default();
 
     // Try windows until one captures successfully.
+    // キャプチャーに成功するウィンドウが見つかるまで順に試す。
     let mut found_jpeg = false;
     let mut tried = 0usize;
     let mut zoom_errors: Vec<String> = Vec::new();
@@ -187,6 +209,7 @@ fn zoom_tool_returns_jpeg() {
         let r = d.recv();
         if r["result"]["isError"].as_bool().unwrap_or(false) {
             // This window might be off-screen or not capturable — try the next.
+            // このウィンドウが画面外にあったりキャプチャーできなかったりする場合は、次を試す。
             let text = r["result"]["content"]
                 .as_array()
                 .and_then(|items| items.iter().find_map(|c| c["text"].as_str()))
@@ -206,6 +229,7 @@ fn zoom_tool_returns_jpeg() {
         }
         if found_jpeg {
             // Also verify structuredContent.
+            // structuredContent も検証する。
             let sc = &r["result"]["structuredContent"];
             assert!(
                 sc["width"].as_f64().unwrap_or(0.0) > 0.0,
@@ -257,6 +281,12 @@ fn zoom_from_zoom_click_round_trip() {
     //! 1. click(from_zoom=true) with no zoom context returns the expected error.
     //! 2. zoom() stores context; subsequent click(from_zoom=true) does NOT return
     //!    that error (translation succeeded, even if the click itself may fail).
+    //!
+    //! zoom から from_zoom 付きクリックまでの処理を確認する。
+    //! 1. zoom のコンテキストがない状態で
+    //! click(from_zoom=true) を呼ぶと、所定のエラーが返る。
+    //! 2. zoom() がコンテキストを保存する。その後の click(from_zoom=true) では座標変換に
+    //! 成功するので、クリック自体が失敗したとしても、そのコンテキスト不足のエラーは返らない。
     let Some(mut d) = RawDriver::spawn() else {
         return;
     };
@@ -265,6 +295,7 @@ fn zoom_from_zoom_click_round_trip() {
     d.recv();
 
     // List on-screen windows to find a target window and pid.
+    // 画面上のウィンドウを列挙して対象ウィンドウと PID を特定する。
     d.send(&serde_json::json!({
         "jsonrpc":"2.0","id":2,"method":"tools/call",
         "params":{"name":"list_windows","arguments":{"on_screen_only":true}}
@@ -282,6 +313,8 @@ fn zoom_from_zoom_click_round_trip() {
     let pid = win["pid"].as_i64().unwrap();
 
     // Step 1: click with from_zoom=true and NO prior zoom context — expect error.
+    // 手順1。事前の zoom コンテキストなし
+    // で from_zoom=true のクリックを呼び、エラーを確認する。
     d.send(&serde_json::json!({
         "jsonrpc":"2.0","id":3,"method":"tools/call",
         "params":{"name":"click","arguments":{"pid": pid, "window_id": window_id, "x":10.0,"y":10.0,"from_zoom":true}}
@@ -299,6 +332,7 @@ fn zoom_from_zoom_click_round_trip() {
     );
 
     // Step 2: call zoom on that window to store context.
+    // 手順2。そのウィンドウに対して zoom を呼んでコンテキストを保存する。
     d.send(&serde_json::json!({
         "jsonrpc":"2.0","id":4,"method":"tools/call",
         "params":{"name":"zoom","arguments":{"window_id": window_id, "pid": pid, "x1":0,"y1":0,"x2":50,"y2":50}}
@@ -306,11 +340,13 @@ fn zoom_from_zoom_click_round_trip() {
     let resp = d.recv();
     if resp["result"]["isError"].as_bool().unwrap_or(false) {
         // Window may not be capturable (e.g. system UI) — skip.
+        // システム UI など、ウィンドウをキャプチャーできない場合はスキップする。
         eprintln!("zoom failed — skipping from_zoom click test");
         return;
     }
     if !cfg!(target_os = "windows") {
         // Verify zoom returned structured content with width/height.
+        // zoom が width と height を含む構造化コンテンツを返したことを確認する。
         let sc = &resp["result"]["structuredContent"];
         assert!(
             sc["width"].as_u64().unwrap_or(0) > 0,
@@ -319,6 +355,7 @@ fn zoom_from_zoom_click_round_trip() {
     }
 
     // Step 3: click with from_zoom=true — should NOT return the "no zoom context" error.
+    // 手順3。from_zoom=true でクリックする。「no zoom context」のエラーは出ないはず。
     d.send(&serde_json::json!({
         "jsonrpc":"2.0","id":5,"method":"tools/call",
         "params":{"name":"click","arguments":{"pid": pid, "window_id": window_id, "x":10.0,"y":10.0,"from_zoom":true}}
@@ -326,6 +363,8 @@ fn zoom_from_zoom_click_round_trip() {
     let resp = d.recv();
     let err_text = resp["result"]["content"][0]["text"].as_str().unwrap_or("");
     // Translation should succeed — if click fails it's for another reason (target app state), not missing context.
+    // 座標変換は成功するはず。クリックが失敗しても、コンテキスト
+    // 不足以外の理由（対象アプリの状態など）による失敗となる。
     assert!(
         !err_text.contains("no zoom context"),
         "After zoom(), from_zoom click should not say 'no zoom context', got: {err_text}"
@@ -336,6 +375,9 @@ fn zoom_from_zoom_click_round_trip() {
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 fn recording_session() {
     //! Enable recording, invoke a non-read-only tool (recorded), disable, verify action.json written.
+    //!
+    //! 記録を有効にし、記録対象となる読み取り専用以外のツールを
+    //! 実行した後、記録を止め、action.json が書かれたことを確認する。
     let Some(mut d) = spawn_unrestricted() else {
         return;
     };
@@ -348,6 +390,7 @@ fn recording_session() {
     d.recv();
 
     // Enable recording.
+    // 記録を有効にする。
     d.send(&serde_json::json!({
         "jsonrpc":"2.0","id":2,"method":"tools/call",
         "params":{"name":"start_recording","arguments":{"output_dir":tmp_str,"record_video":false}}
@@ -362,6 +405,7 @@ fn recording_session() {
         .unwrap_or(false));
 
     // Invoke a non-read-only tool — should be recorded.
+    // 読み取り専用ではないツールを呼ぶ。この操作は記録されるはず。
     if cfg!(target_os = "windows") {
         d.send(&serde_json::json!({
             "jsonrpc":"2.0","id":3,"method":"tools/call",
@@ -376,6 +420,7 @@ fn recording_session() {
     d.recv();
 
     // get_recording_state — next_turn should advance after one recorded action.
+    // get_recording_state を確認する。アクションを1回記録したら next_turn が先に進む。
     d.send(&serde_json::json!({
         "jsonrpc":"2.0","id":4,"method":"tools/call",
         "params":{"name":"get_recording_state","arguments":{}}
@@ -387,6 +432,7 @@ fn recording_session() {
     assert!(next_turn >= 2, "expected next_turn >= 2, got {next_turn}");
 
     // Disable recording.
+    // 記録を無効にする。
     d.send(&serde_json::json!({
         "jsonrpc":"2.0","id":5,"method":"tools/call",
         "params":{"name":"stop_recording","arguments":{}}
@@ -398,9 +444,11 @@ fn recording_session() {
     drop(d);
 
     // Small sync wait for the write to flush.
+    // 書き込みが反映されるまで短時間待つ。
     std::thread::sleep(std::time::Duration::from_millis(50));
 
     // Verify turn-00001/action.json was written.
+    // turn-00001/action.json が作成されたことを確認する。
     let action_path = tmp_dir.join("turn-00001").join("action.json");
     assert!(action_path.exists(), "Expected {action_path:?} to exist");
     let content: serde_json::Value =
@@ -424,6 +472,9 @@ fn recording_session() {
 fn recording_screenshot_capture() {
     //! When recording is active and a tool call includes a window_id, a screenshot.png
     //! should appear alongside action.json in the turn folder.
+    //!
+    //! 記録が有効で、ツール呼び出しに window_id があるときは、ターンの
+    //! フォルダー内に action.json とともに screenshot.png が生成されるはず。
     let Some(mut d) = RawDriver::spawn() else {
         return;
     };
@@ -435,6 +486,7 @@ fn recording_screenshot_capture() {
     d.recv();
 
     // Find a capturable on-screen window.
+    // キャプチャーできる画面上のウィンドウを探す。
     d.send(&serde_json::json!({
         "jsonrpc":"2.0","id":2,"method":"tools/call",
         "params":{"name":"list_windows","arguments":{"on_screen_only":true}}
@@ -445,6 +497,7 @@ fn recording_screenshot_capture() {
         .cloned()
         .unwrap_or_default();
     // Prefer windows with non-empty titles (more likely capturable).
+    // キャプチャーできる可能性の高い、空でないタイトル付きのウィンドウを優先する。
     let win = wins
         .iter()
         .find(|w| w["pid"].as_i64().is_some() && !w["title"].as_str().unwrap_or("").is_empty())
@@ -457,6 +510,7 @@ fn recording_screenshot_capture() {
     let pid = win["pid"].as_i64().unwrap();
 
     // Enable recording.
+    // 記録を有効にする。
     d.send(&serde_json::json!({
         "jsonrpc":"2.0","id":3,"method":"tools/call",
         "params":{"name":"start_recording","arguments":{"output_dir":tmp_str,"record_video":false}}
@@ -468,13 +522,17 @@ fn recording_screenshot_capture() {
     );
 
     // Invoke click (non-read-only) with window_id + pid — recording should capture screenshot.
+    // window_id と pid を指定して、読み取り専用ではない click を
+    // 実行する。スクリーンショットが記録されるはず。
     d.send(&serde_json::json!({
         "jsonrpc":"2.0","id":4,"method":"tools/call",
         "params":{"name":"click","arguments":{"pid": pid, "window_id": window_id, "x":0.0,"y":0.0}}
     }));
     d.recv(); // result may be error if coords are off-window — that's ok
+              // 座標がウィンドウ外なら結果がエラーでもよい。
 
     // Disable recording.
+    // 記録を無効にする。
     d.send(&serde_json::json!({
         "jsonrpc":"2.0","id":5,"method":"tools/call",
         "params":{"name":"stop_recording","arguments":{}}
@@ -485,6 +543,7 @@ fn recording_screenshot_capture() {
     std::thread::sleep(std::time::Duration::from_millis(100));
 
     // action.json must exist.
+    // action.json が存在しなければならない。
     let turn_dir = tmp_dir.join("turn-00001");
     let action_path = turn_dir.join("action.json");
     assert!(
@@ -496,6 +555,7 @@ fn recording_screenshot_capture() {
     assert_eq!(content["tool"].as_str().unwrap_or(""), "click");
 
     // screenshot.png should exist if screencapture succeeded for this window.
+    // そのウィンドウの画面取得に成功していれば screenshot.png が存在するはず。
     let ss_path = turn_dir.join("screenshot.png");
     if !ss_path.exists() {
         eprintln!("screenshot.png not written for window {window_id} (may be uncapturable) — skipping PNG check");
@@ -509,6 +569,7 @@ fn recording_screenshot_capture() {
         );
 
         // click.png should also exist (click at 0,0 with crosshair marker).
+        // (0,0) のクリック位置に十字を付けた click.png も存在するはず。
         let click_path = turn_dir.join("click.png");
         if !click_path.exists() {
             eprintln!("click.png not written — skipping click PNG check");
@@ -536,6 +597,11 @@ fn start_recording_record_video_flag_accepted() {
     //! session enters the enabled state. Full video lifecycle is
     //! covered by the manual demo + the per-platform smoke when
     //! ffmpeg is installed.
+    //!
+    //! `record_video` は、従来の `video_experimental` に代わる新しいオン・オフ指定。既定は true。
+    //! CI の ffmpeg 依存を避けるため、このテストは `record_video: false` を渡す。スキーマが
+    //! 呼び出しを受け付け、セッションが有効になることまでを確認する。ffmpeg をインストールした
+    //! 環境での動画のライフサイクル全体は、手動デモと各 OS のスモークテストで確認する。
     let Some(mut d) = spawn_unrestricted() else {
         return;
     };
@@ -579,6 +645,10 @@ fn replay_trajectory() {
     //! Write a minimal no-GUI trajectory, replay it, verify succeeded=1.
     //! The test daemon deliberately starts with `--no-overlay`, so an
     //! agent-cursor move would correctly refuse before exercising replay.
+    //!
+    //! GUI を使わない最小限の操作履歴を書いて再生し、succeeded=1 を
+    //! 確認する。テストデーモンは意図的に `--no-overlay` で起動するので、
+    //! エージェントカーソルを移動させると正しく拒否され、再生を試せないため。
     let Some(mut d) = spawn_unrestricted() else {
         return;
     };
@@ -630,6 +700,9 @@ fn replay_trajectory() {
 fn click_debug_image_out() {
     //! click with debug_image_out writes a PNG crosshair file and then proceeds.
     //! Verifies the debug capture path works end-to-end.
+    //!
+    //! debug_image_out を指定したクリックは、十字印を付けた PNG を書き込んで
+    //! から後続の処理を行う。デバッグキャプチャーの一連の動作を確認する。
     let Some(mut d) = RawDriver::spawn() else {
         return;
     };
@@ -644,6 +717,8 @@ fn click_debug_image_out() {
     let resp = d.recv();
     let wins = resp["result"]["structuredContent"]["windows"].as_array();
     // Prefer a window with a non-empty title to avoid uncapturable overlay/system windows.
+    // キャプチャーできないシステムウィンドウやオーバーレイを
+    // 避けるため、空でないタイトルを持つウィンドウを優先する。
     let Some(win) = wins.and_then(|a| {
         a.iter()
             .find(|w| w["pid"].as_i64().is_some() && !w["title"].as_str().unwrap_or("").is_empty())
@@ -660,6 +735,7 @@ fn click_debug_image_out() {
     let dbg_path_str = dbg_path.to_string_lossy().to_string();
 
     // Click with debug_image_out — should write the PNG and then proceed.
+    // debug_image_out を指定してクリックする。PNG を書いてから後続の処理に進むはず。
     d.send(&serde_json::json!({
         "jsonrpc":"2.0","id":3,"method":"tools/call",
         "params":{"name":"click","arguments":{
@@ -676,6 +752,8 @@ fn click_debug_image_out() {
 
     // The tool may return isError if screencapture can't capture this particular window
     // (e.g., overlay windows, system windows). If that happens, skip the PNG check.
+    // オーバーレイやシステムのウィンドウなど、そのウィンドウを画面取得できない場合
+    // はツールが isError を返すことがある。その場合は PNG の検証を飛ばす。
     let is_error = resp["result"]["isError"].as_bool().unwrap_or(false);
     if is_error {
         let msg = resp["result"]["content"][0]["text"].as_str().unwrap_or("?");
@@ -684,6 +762,7 @@ fn click_debug_image_out() {
     }
 
     // Verify the PNG was actually written.
+    // PNG が実際に作成されたことを確認する。
     assert!(
         dbg_path.exists(),
         "debug_image_out PNG was not written to {dbg_path:?}"
@@ -702,6 +781,9 @@ fn click_debug_image_out() {
 fn set_config_screenshot_resize() {
     //! set_config(max_image_dimension=200) then screenshot — returned image must
     //! have both dimensions ≤ 200. Verifies the ResizeRegistry pipeline end-to-end.
+    //!
+    //! set_config(max_image_dimension=200) の後にスクリーンショットを撮り、画像の幅・高さが
+    //! 両方とも 200 以下であることを求める。ResizeRegistry の処理を通して確認する。
     let Some(mut d) = spawn_unrestricted() else {
         return;
     };
@@ -710,6 +792,8 @@ fn set_config_screenshot_resize() {
     d.recv();
 
     // Set a tiny max_image_dimension so the full display screenshot will be resized.
+    // ディスプレイ全体のスクリーンショットがリサイズされる
+    // よう、小さな max_image_dimension を設定する。
     d.send(&serde_json::json!({
         "jsonrpc":"2.0","id":2,"method":"tools/call",
         "params":{"name":"set_config","arguments":{"max_image_dimension":200}}
@@ -722,6 +806,7 @@ fn set_config_screenshot_resize() {
     );
 
     // Capture full display; must be ≤ 200 px in both dimensions.
+    // ディスプレイ全体をキャプチャーし、縦横とも 200 px 以下になることを確認する。
     d.send(&serde_json::json!({
         "jsonrpc":"2.0","id":3,"method":"tools/call",
         "params":{"name":"screenshot","arguments":{}}
@@ -732,6 +817,10 @@ fn set_config_screenshot_resize() {
     // Windows, no display) — there's nothing to resize, so skip rather than fail.
     // (The old Windows mirror lacked this skip and asserted unconditionally; it
     // had never been run in such an environment.)
+    // Windows のセッション 0 やディスプレイのない環境など、対話操作の
+    // できないセッションではスクリーンショットを取得できない場合がある。その場合は
+    // リサイズする画像がなく、失敗とせずスキップする。旧 Windows 版のテストはこの
+    // 分岐がなく常に検証していたが、そのような環境では一度も実行されていなかった。
     if resp["result"]["isError"].as_bool().unwrap_or(false) {
         eprintln!("screenshot unavailable — skipping resize assertion: {resp:?}");
         return;
@@ -753,6 +842,7 @@ fn set_config_screenshot_resize() {
     );
 
     // get_config should reflect the updated value.
+    // get_config が更新後の値を返すはず。
     d.send(&serde_json::json!({
         "jsonrpc":"2.0","id":4,"method":"tools/call",
         "params":{"name":"get_config","arguments":{}}

@@ -14,6 +14,7 @@ import { SHORTCUT_HINTS } from '../constants/shortcuts.js';
 
 type ConsentPromptProps = {
   // If a simple string is given, it will render using markdown by default.
+  // 文字列だけを渡した場合は、既定で Markdown として描画する。
   prompt: ReactNode;
   onConfirm: (value: boolean) => void;
   onCancel?: () => void;

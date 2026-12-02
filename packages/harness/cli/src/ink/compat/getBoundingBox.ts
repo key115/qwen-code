@@ -17,6 +17,8 @@ import type { DOMElement } from '../dom.js';
  * walks up the yoga layout tree to compute the element's absolute position
  * (left, top) and reads its computed width/height.
  */
+// DOMElement の表示領域に対する外接矩形を取得する。
+// エンジンに専用の getBoundingBox はないため、Yoga ツリーの親をたどって left と top の絶対位置を算出し、計算済みの幅と高さを読む。
 export function getBoundingBox(node: DOMElement): {
   x: number;
   y: number;
@@ -31,6 +33,9 @@ export function getBoundingBox(node: DOMElement): {
   // Called from mouse handlers, which fire between frames. Layout is only
   // recomputed per frame now, so hit-testing has to ask for it explicitly or
   // a click during a fast stream would resolve against stale rectangles.
+  // マウスハンドラーはフレームの合間に発火する。
+  // レイアウトの再計算はフレーム単位になったので、当たり判定の際には明示的に最新の計算を依頼する。
+  // そうしないと高速な受信中のクリックで古い矩形を使ってしまう。
   let root: DOMElement = node;
   while (root.parentNode) root = root.parentNode;
   root.ensureLayout?.();
@@ -39,6 +44,7 @@ export function getBoundingBox(node: DOMElement): {
   const height = yogaNode.getComputedHeight();
 
   // Walk up the layout tree to compute absolute position
+  // レイアウトツリーを親方向にたどり、絶対位置を求める。
   let x = yogaNode.getComputedLeft();
   let y = yogaNode.getComputedTop();
 

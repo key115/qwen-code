@@ -23,7 +23,10 @@ import java.util.UUID;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/** Opt-in real OSS gates, including inherited real SQL/process gates. No credential values are logged. */
+/** Opt-in real OSS gates, including inherited real SQL/process gates. No credential values are logged.
+ * オプトインで実際の OSS を検証し、継承した実 DB の SQL・プロセス検証も含む。
+ * 認証情報の値はログに出さない。
+ */
 public class O4OssGate extends O4MySqlGate {
     @BeforeAll
     static void requireOssEnvironment() {
@@ -198,6 +201,8 @@ public class O4OssGate extends O4MySqlGate {
         @Override public void validateConfiguration() {
             // A denied identity is expected to fail storage operations; the configuration
             // probe is itself an operation, so it is skipped for the restricted fixture.
+            // 権限を拒否された識別主体ではストレージ操作が失敗する想定である。設定の検査も操作の一種
+            // なので、権限を制限したフィクスチャでは省略する。
             if (probeConfiguration) {
                 objects.validateConfiguration();
             }

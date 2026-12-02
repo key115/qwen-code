@@ -16,6 +16,9 @@ function renderError(error: Error): string {
 
 export function workflowResultReplacer(_key: string, value: unknown): unknown {
   // Workflow values cross a VM boundary, where instanceof checks fail.
+  //
+  // 日本語
+  // ワークフローの値は VM の境界をまたぐため、instanceof による判定は通りません。
   if (types.isNativeError(value)) return renderError(value);
   if (types.isMap(value)) return [...value.entries()];
   if (types.isSet(value)) return [...value.values()];
@@ -30,6 +33,9 @@ export function stringifyWorkflowResult(
   if (typeof result === 'string') return result;
   try {
     // Workflow values cross a VM boundary, where instanceof Error is false.
+    //
+    // 日本語
+    // ワークフローの値は VM の境界をまたぐため、instanceof Error は false になります。
     if (types.isNativeError(result)) return renderError(result);
     return (
       JSON.stringify(result, workflowResultReplacer, pretty ? 2 : undefined) ??
@@ -44,6 +50,9 @@ export function stringifyWorkflowResult(
  * Preserve line structure and indentation while removing terminal and bidi controls.
  * stripAnsiAndControl removes newlines and tabs, so sanitize per line after
  * expanding tabs to spaces.
+ *
+ * 日本語
+ * 行の構造とインデントを保ちながら、端末と双方向テキストの制御文字を取り除きます。stripAnsiAndControl は改行とタブも取り除くため、タブを空白に展開してから一行ずつ処理します。
  */
 export function sanitizeWorkflowText(text: string): string {
   return text

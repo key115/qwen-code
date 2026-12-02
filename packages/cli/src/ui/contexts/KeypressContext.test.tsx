@@ -893,6 +893,9 @@ describe('KeypressContext - Kitty Protocol', () => {
       });
 
       // Send kitty protocol sequence for escape: ESC[27u
+      //
+      // 日本語
+      // Escape の Kitty プロトコルシーケンス ESC[27u を送る。
       act(() => {
         stdin.sendKittySequence('\x1b[27u');
       });

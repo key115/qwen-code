@@ -17,6 +17,10 @@ import org.springframework.web.bind.annotation.RestController;
  * H5c: the public channel resources, read-only over the registered
  * connections, the V47 ingress rows and the V47 delivery ledger. No
  * Runtime identity, credential, path or PID reaches these answers.
+ *
+ * 日本語
+ * H5c の公開チャネルリソース。登録済み接続、V47 の受信レコードと配信台帳を読み取り専用で
+ * 公開する。応答には Runtime の識別情報、認証情報、パス、PID を含めない。
  */
 @RestController
 @RequestMapping("/v1/agent-channels")

@@ -14,7 +14,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.ServiceLoader;
 
-/** Discovers factories only. Validation and resource creation belong to the selected factory. */
+/** Discovers factories only. Validation and resource creation belong to the selected factory. （ファクトリーの検出のみを担当する。検証とリソースの生成は選択したファクトリーに委ねる。） */
 public final class RuntimeProviderRegistry {
     private final Map<String, RuntimeProviderFactory> factories = new LinkedHashMap<>();
 
@@ -24,6 +24,10 @@ public final class RuntimeProviderRegistry {
 
     // Broker callbacks can run on threads whose context loader cannot see the host's provider
     // JARs, while hosts may supply extra providers only through a child context loader.
+    //
+    // 日本語
+    // Broker のコールバックが動くスレッドのコンテキストローダーからは、ホストのプロバイダー JAR が
+    // 見えない場合がある。一方、ホストが追加のプロバイダーを子コンテキストローダーだけで提供することもある。
     private static Iterable<RuntimeProviderFactory> discover() {
         ClassLoader application = RuntimeProviderRegistry.class.getClassLoader();
         ClassLoader context = Thread.currentThread().getContextClassLoader();
@@ -32,6 +36,10 @@ public final class RuntimeProviderRegistry {
         }
         // The child loader also sees the parent's built-ins; keep one factory per class so the
         // duplicate-kind guard only rejects genuinely distinct providers.
+        //
+        // 日本語
+        // 子ローダーからは親の組み込みファクトリーも見える。クラス単位で 1 つだけを残し、
+        // 種別の重複チェックが本当に異なるプロバイダーだけを拒否するようにする。
         Map<Class<?>, RuntimeProviderFactory> byClass = new LinkedHashMap<>();
         for (ClassLoader loader : List.of(application, context)) {
             ServiceLoader.load(RuntimeProviderFactory.class, loader)

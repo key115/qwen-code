@@ -21,6 +21,13 @@ import java.util.Map;
  * state, the task's {@code cancel} action and the one open operation per
  * Session — the last three atomically with the insert, under the Session
  * lock. {@link TaskCancelCoordinator} delivers the admitted operation.
+ *
+ * #12827 の H4f。公開タスク取消を永続的な task_cancel コマンド操作として受理する。
+ * 検査順は契約（#12847 A6）に従い、キー、現在のアクセス権（Session またはタスクを読めなければ
+ * 404、それ以外の権限不足は 403 task_forbidden）、保持中の冪等性記録の順である。
+ * 新しい要求だけは続いて Session 状態、タスクの cancel アクション、Session ごとに未完了操作が1件
+ * 以内であることを確認する。最後の3検査は挿入と同じトランザクションで Session のロック下で行い、
+ * 受理した操作は TaskCancelCoordinator が配送する。
  */
 @Service
 public class ManagedTaskCancelService {
@@ -67,6 +74,8 @@ public class ManagedTaskCancelService {
         // Access is current, never replayed: a caller who lost the Session,
         // the task or the role since admission gets 404 or 403 even while
         // its operation is retained.
+        // アクセス権は現在のものを確認し、以前の判定を再生しない。受理後に Session、タスク、またはロール
+        // への権限を失えば、操作が保持されていても 404 または 403 を返す。
         SessionRecord session = sessions.requireReadableSession(tenantId,
                 actorId, sessionId);
         if (records.findTask(tenantId, sessionId, taskId).isEmpty()) {
@@ -76,6 +85,8 @@ public class ManagedTaskCancelService {
         sessions.requireTaskCanceller(session, actorId);
         // The digest names the task and nothing trace-only, so a retry
         // carrying another request id still replays.
+        // ダイジェストにはタスクを含め、追跡だけに使う値は含めない。そのため要求 ID が異なる再試行でも
+        // 結果を再生できる。
         String requestDigest = digests.digest(Map.of("sessionId", sessionId,
                 "operation", "TASK_CANCEL", "taskId", taskId));
         String actorDigest = actorId == null ? ""

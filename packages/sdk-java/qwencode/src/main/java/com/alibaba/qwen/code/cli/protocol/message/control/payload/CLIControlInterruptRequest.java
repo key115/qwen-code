@@ -5,6 +5,9 @@ import com.alibaba.fastjson2.annotation.JSONType;
 /**
  * Represents a control interrupt request to the CLI.
  *
+ *
+ * 日本語
+ * CLI に送る割り込み要求を表す。
  * @author skyfire
  * @version $Id: 0.0.1
  */

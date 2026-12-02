@@ -84,6 +84,8 @@ function createPendingClipboardImage(id: number): DeferredPastedImage {
  * Speculatively prepare a deferred image while the user continues typing.
  * Submit-time materialization remains the authoritative fallback on failure.
  */
+// ユーザーが入力を続けている間に、処理を遅らせている画像を先行して準備する。
+// 先行処理が失敗した場合は、送信時に画像を実体化する処理が最終的な手段となる。
 function startPastedImagePrewarm(
   buffer: TextBuffer,
   image: DeferredPastedImage,
@@ -106,6 +108,9 @@ function startPastedImagePrewarm(
  * media-limit normalization starts in the background. Non-image paths in the
  * same paste keep the @-mention rewrite behavior.
  */
+// ドラッグまたは貼り付けられた画像のファイルパスをその場で処理する。
+// 各パスを直ちにインラインの [Image #N] プレースホルダーに結び付け、画素のデコードと API のメディア制限に合わせた調整をバックグラウンドで開始する。
+// 同時に貼り付けた画像以外のパスは従来どおり @ メンションに書き換える。
 export function insertPastedImageFilePaths(
   buffer: TextBuffer,
   imagePaths: string[],
@@ -135,6 +140,11 @@ export function insertPastedImageFilePaths(
  *
  * Side effect: dismisses the shortcuts-help overlay if visible.
  */
+// クリップボードからの貼り付けを管理する。
+// ①画像の貼り付けでは直ちに [Image #N] プレースホルダーを登録する。
+// ②通常の貼り付けはまず画像の有無を確認し、なければ OSC52 またはテキストとして貼り付ける。
+// ③クリップボードからの取得、ディスクへの保存、デコードやサイズ変更はバックグラウンドで続け、必要なときは送信時に同じ取得タスクの完了を待つ。
+// ショートカットのヘルプが表示中なら閉じる。
 export function useClipboardPaste({
   buffer,
   config,
@@ -157,6 +167,8 @@ export function useClipboardPaste({
           // Gate: reject image paste when the current model lacks vision support.
           // When model is not yet determined (empty string), allow the paste
           // through — consistent with read-file.ts visionGateOrNull behaviour.
+          // 現在のモデルが画像入力に対応していなければ、画像の貼り付けを拒否する。
+          // モデルがまだ決まっていない場合（空文字列）は、read-file.ts の visionGateOrNull と同じく貼り付けを許可する。
           if (currentModel && !isVisionSupportedModel(listed)) {
             appEvents.emit(AppEvent.TransientMessage, {
               message:

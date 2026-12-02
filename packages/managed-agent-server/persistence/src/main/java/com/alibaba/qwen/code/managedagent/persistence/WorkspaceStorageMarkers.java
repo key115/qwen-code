@@ -75,6 +75,7 @@ final class WorkspaceStorageMarkers {
                 Files.deleteIfExists(temporary);
             } catch (IOException ignored) {
                 // A leftover temporary file cannot authorize a mount.
+                // 残った一時ファイルにはマウントを許可する効力はない。
             }
         }
         if (!expected.equals(read(root))) {

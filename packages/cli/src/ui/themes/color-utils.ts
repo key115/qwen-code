@@ -152,6 +152,9 @@ export const CSS_NAME_TO_HEX_MAP: Readonly<Record<string, string>> = {
 const debugLogger = createDebugLogger('COLOR_UTILS');
 
 // Define the set of Ink's named colors for quick lookup
+//
+// 日本語
+// Ink で使える色名をすばやく検索できるよう、集合を定義する。
 export const INK_SUPPORTED_NAMES = new Set([
   'black',
   'red',
@@ -184,16 +187,25 @@ export function isValidColor(color: string): boolean {
   const lowerColor = color.toLowerCase();
 
   // 1. Check if it's a hex code
+  //
+  // 日本語
+  // 1. 16 進カラーコードか調べる。
   if (lowerColor.startsWith('#')) {
     return /^#[0-9A-Fa-f]{3}([0-9A-Fa-f]{3})?$/.test(color);
   }
 
   // 2. Check if it's an Ink supported name
+  //
+  // 日本語
+  // 2. Ink が扱える色名か調べる。
   if (INK_SUPPORTED_NAMES.has(lowerColor)) {
     return true;
   }
 
   // 3. Check if it's a known CSS name we can map to hex
+  //
+  // 日本語
+  // 3. 16 進の色に対応付けられる既知の CSS 色名か調べる。
   if (CSS_NAME_TO_HEX_MAP[lowerColor]) {
     return true;
   }
@@ -211,6 +223,9 @@ export function resolveColor(colorValue: string): string | undefined {
   const lowerColor = colorValue.toLowerCase();
 
   // 1. Check if it's already a hex code and valid
+  //
+  // 日本語
+  // 1. 有効な 16 進カラーコードか調べる。
   if (lowerColor.startsWith('#')) {
     if (/^#[0-9A-Fa-f]{3}([0-9A-Fa-f]{3})?$/.test(colorValue)) {
       return lowerColor;
@@ -219,10 +234,16 @@ export function resolveColor(colorValue: string): string | undefined {
     }
   }
   // 2. Check if it's an Ink supported name (lowercase)
+  //
+  // 日本語
+  // 2. 小文字にした色名が Ink で使えるか調べる。
   else if (INK_SUPPORTED_NAMES.has(lowerColor)) {
     return lowerColor; // Use Ink name directly
   }
   // 3. Check if it's a known CSS name we can map to hex
+  //
+  // 日本語
+  // 3. 16 進の色に対応付けられる既知の CSS 色名か調べる。
   else if (CSS_NAME_TO_HEX_MAP[lowerColor]) {
     return CSS_NAME_TO_HEX_MAP[lowerColor]; // Use mapped hex
   }

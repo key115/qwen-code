@@ -9,6 +9,10 @@ import java.util.Map;
  * A replay cursor below the durable floor requires reloading the live message
  * projection. JSON reads answer with {@code 409 cursor_expired}; streams send
  * one resync frame. A rebuilding projection can temporarily require a retry.
+ *
+ * 日本語
+ * 再生カーソルが永続化された下限より前なら、稼働中のメッセージ投影を読み直す必要がある。JSON 読み取りは
+ * {@code 409 cursor_expired} を返し、ストリームは再同期フレームを 1 件送る。投影の再構築中は一時的に再試行が必要なことがある。
  */
 public final class ReplayCursorExpired extends ManagedAgentException {
     private final transient ReplayWindow window;

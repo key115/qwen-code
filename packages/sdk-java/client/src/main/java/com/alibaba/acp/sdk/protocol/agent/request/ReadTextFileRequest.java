@@ -23,6 +23,7 @@ public class ReadTextFileRequest extends Request<ReadTextFileRequestParams> {
         private Integer limit;
 
         // Getters and setters
+        // ゲッターとセッター
         public String getSessionId() {
             return sessionId;
         }

@@ -26,7 +26,7 @@ import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.util.Set;
 
-/** Trusted administrator entry; never starts the service, a worker or schema migration. */
+/** Trusted administrator entry; never starts the service, a worker or schema migration. （信頼された管理者用の入口。サービス、ワーカー、スキーマ移行を起動することはない。） */
 public final class ResidentWorkspaceRetirementMain {
     private ResidentWorkspaceRetirementMain() { }
 

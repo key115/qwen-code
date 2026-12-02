@@ -104,6 +104,8 @@ class WorkspaceCsiApplicationHistoryTest {
                 new JdbcRuntimeBindingRepository(source, new AesGcmSecretProtector("test", new byte[32])),
                 com.alibaba.qwen.code.managedagent.VerificationFixtures.managedSessionStore(jdbc), null);
         // H2 ignores setReadOnly; the production guard must reject that actual Connection before SQL.
+        // H2 は setReadOnly を無視するため、本番のガードは SQL を
+        // 実行する前に、その実際の Connection を拒否しなければならない。
         assertThatThrownBy(() -> read(reader))
                 .isInstanceOf(IllegalArgumentException.class);
         assertThat(opens.get()).isEqualTo(1);

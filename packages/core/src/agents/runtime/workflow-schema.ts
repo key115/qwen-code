@@ -5,6 +5,10 @@
  */
 
 /**
+ *
+ * 日本語
+ * エージェントを起動する前に agent({schema}) のスキーマを準備します。
+ * 共有のツール引数バリデーターは、セッションが所有しない MCP ツールのスキーマを扱います。ワークフローの構造化出力では、スキーマに合う結果をスクリプトに返す必要があります。そこでワークフローのスキーマは厳密にコンパイルし、どのオブジェクトにも満たせない明確な矛盾がないかを調べ、専用のバリデーターを作ります。構造化出力ツールと再開用キャッシュはそのバリデーターを共有します。
  * @fileoverview Readies an `agent({schema})` schema before any agent runs.
  *
  * The shared tool-parameter validator skips a schema it cannot compile, and
@@ -20,7 +24,7 @@
 import { SchemaValidator } from '../../utils/schemaValidator.js';
 import { stripAnsiAndControl } from '../../utils/textUtils.js';
 
-/** Validates one structured output candidate in place; null when it passes. */
+/** Validates one structured output candidate in place; null when it passes. （構造化出力の候補を一件、その場で検証します。有効なら null を返します。） */
 export type WorkflowSchemaValidate = (params: unknown) => string | null;
 
 export type WorkflowSchemaPreparation =
@@ -29,7 +33,7 @@ export type WorkflowSchemaPreparation =
 
 const MAX_ERROR_DETAIL_LENGTH = 500;
 const MAX_KEY_LENGTH = 120;
-/** The contradiction walk stops here; stopping proves nothing either way. */
+/** The contradiction walk stops here; stopping proves nothing either way. （矛盾を探す走査はここで止めます。止めること自体は、矛盾の有無を示しません。） */
 const MAX_WALK_DEPTH = 32;
 const MAX_WALK_NODES = 1000;
 
@@ -38,6 +42,9 @@ const MAX_WALK_NODES = 1000;
  * `properties`, `patternProperties`, `additionalProperties` and `required`.
  * The contradiction rules do not reason about such a node; Ajv still
  * compiles it and validates every result against it.
+ *
+ * 日本語
+ * ノードが受理するオブジェクトを、自身の properties、patternProperties、additionalProperties、required 以外にも依存させるキーワードです。静的な矛盾判定は、このようなノードを扱いません。Ajv は引き続きコンパイルし、実際の結果を一件ずつ検証します。
  */
 const COMPOUND_KEYWORDS = [
   '$ref',
@@ -62,6 +69,9 @@ const COMPOUND_KEYWORDS = [
  * "no schema"; every other value must be a JSON Schema object that compiles
  * strictly, is synchronous, and has no contradiction this module can prove.
  * The error names the problem and never echoes the schema.
+ *
+ * 日本語
+ * 一回の agent({schema}) 用に schema を準備します。スキーマがないことを示すのは undefined だけです。それ以外は、厳密にコンパイル可能な同期 JSON Schema のオブジェクトで、このモジュールが証明できる矛盾を含んではいけません。エラーには問題の内容を示し、スキーマ自体は出力しません。
  */
 export function prepareWorkflowSchema(
   schema: unknown,
@@ -72,6 +82,10 @@ export function prepareWorkflowSchema(
   }
   // The validator keeps this copy, so nothing the caller does to its own
   // object later can change what the validator enforces.
+  //
+  // 日本語
+  // バリデーターがこのコピーを保持するため、
+  // 呼び出し元が元のオブジェクトを後で変更しても、適用する検証規則には影響しません。
   let copy: Record<string, unknown>;
   try {
     copy = JSON.parse(JSON.stringify(schema)) as Record<string, unknown>;
@@ -80,6 +94,10 @@ export function prepareWorkflowSchema(
   }
   // A property may be both declared and matched by a pattern; the result
   // must then satisfy both schemas, which the runtime validator enforces.
+  //
+  // 日本語
+  // プロパティは、明示的な宣言とパターンの両方に一致することがあります。
+  // その場合、実行時のバリデーターは結果が両方のスキーマを満たすことを確認します。
   const strictError = SchemaValidator.compileStrict(copy, {
     allowMatchingProperties: true,
   });
@@ -106,6 +124,9 @@ export function prepareWorkflowSchema(
  * Checks a structured result against a prepared schema without touching it.
  * Returns the validated copy (with any coercion applied), or why the value
  * is not an object that passes.
+ *
+ * 日本語
+ * 準備済みのスキーマで構造化結果を検証します。元の値は変更せず、型変換を反映した検証済みのコピーか、値が検証を通るオブジェクトでない理由を返します。
  */
 export function validateStructuredResult(
   value: unknown,
@@ -165,7 +186,7 @@ function quoteKey(key: string): string {
     : quoted;
 }
 
-/** Whether `type` names object among its types; undefined when absent. */
+/** Whether `type` names object among its types; undefined when absent. （type に object が含まれるかを返します。type 自体がなければ undefined です。） */
 function typeAllowsObject(type: unknown): boolean | undefined {
   if (typeof type === 'string') return type === 'object';
   if (Array.isArray(type)) return type.includes('object');
@@ -176,6 +197,9 @@ function typeAllowsObject(type: unknown): boolean | undefined {
  * A node the walk descends into must hold nothing but an object: a node
  * that also admits null (or any other type) can satisfy its parent without
  * satisfying its own object rules.
+ *
+ * 日本語
+ * 走査を深めるのは、オブジェクトだけを許すノードに限ります。null やほかの型も許すノードでは、そのノード自身のオブジェクト向けの規則を満たさずに親の条件を満たせます。
  */
 function isObjectOnly(node: Record<string, unknown>): boolean {
   const type = node['type'];
@@ -188,6 +212,9 @@ function isObjectOnly(node: Record<string, unknown>): boolean {
 /**
  * Why the root cannot accept any object: its own `type`, `const` or `enum`
  * excludes every object. These keywords apply whatever else the root says.
+ *
+ * 日本語
+ * ルートがオブジェクトを一件も受理できない理由です。ルート自身の type、const、enum のいずれかが全てのオブジェクトを除外します。これらのキーワードは、ルートのほかの指定にかかわらず適用します。
  */
 function rootExcludesObject(root: Record<string, unknown>): string | undefined {
   if (typeAllowsObject(root['type']) === false) {
@@ -211,6 +238,9 @@ function rootExcludesObject(root: Record<string, unknown>): string | undefined {
  * property, a nullable one, an array item or a branch of a combinator can be
  * impossible without making the result impossible, so those are left alone.
  * Returning undefined means "no contradiction proven", not "satisfiable".
+ *
+ * 日本語
+ * 確実に証明できる矛盾だけを報告します。対象はルートと、そこへ至るパスで必須かつオブジェクトだけを受理するプロパティです。省略可能なプロパティ、null を許すプロパティ、配列の要素、組み合わせ条件の一分岐は、単独で満たせなくても結果全体が無効とは限らないので、ここでは判定しません。undefined は矛盾を証明できなかったことを示し、条件を満たすオブジェクトの存在は保証しません。
  */
 function findContradiction(root: Record<string, unknown>): string | undefined {
   const rootProblem = rootExcludesObject(root);
@@ -289,6 +319,9 @@ interface PatternEntry {
  * Compiles `patternProperties` the way Ajv does by default (unicode regular
  * expressions). Undefined when a pattern cannot be compiled that way, in
  * which case the rules that depend on pattern matching are skipped.
+ *
+ * 日本語
+ * patternProperties を、Ajv の既定と同じ Unicode 正規表現でコンパイルします。この方式でコンパイルできないパターンがあれば undefined を返し、パターン一致に依存する規則を飛ばします。
  */
 function compilePatterns(value: unknown): PatternEntry[] | undefined {
   if (value === undefined) return [];

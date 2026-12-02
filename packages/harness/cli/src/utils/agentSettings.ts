@@ -16,6 +16,7 @@ import {
 /**
  * Metadata representing the result of an agent settings operation.
  */
+// エージェント設定の操作結果を示すメタデータ。
 export interface AgentActionResult
   extends Omit<FeatureActionResult, 'featureName'> {
   agentName: string;
@@ -48,6 +49,8 @@ const agentStrategy: FeatureToggleStrategy = {
  * Enables an agent by setting `agents.overrides.<agentName>.enabled` to `true`.
  * When a scope is provided, only that scope is written to.
  */
+// `agents.overrides.<agentName>.enabled` を `true` にしてエージェントを有効にする。
+// スコープの指定があれば、そのスコープだけに書き込む。
 export function enableAgent(
   settings: LoadedSettings,
   agentName: string,
@@ -69,6 +72,8 @@ export function enableAgent(
  * Disables an agent by setting `agents.overrides.<agentName>.enabled` to `false`
  * in the specified scope.
  */
+// 指定したスコープの `agents.overrides.<agentName>.enabled` を `false`
+// にしてエージェントを無効にする。
 export function disableAgent(
   settings: LoadedSettings,
   agentName: string,

@@ -27,7 +27,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Pattern;
 
-/** One independently attached daemon session. */
+/** One independently attached daemon session. （独立して接続した 1 つのデーモンセッション。） */
 public final class DaemonSessionClient implements AutoCloseable {
     public static final long DEFAULT_MAXIMUM_TEXT_BYTES = 4L * 1024L * 1024L;
 
@@ -35,11 +35,17 @@ public final class DaemonSessionClient implements AutoCloseable {
             "client_evicted", "session_closed", "session_died",
             "state_resync_required", "stream_error");
     // No id is burned on these by design (see sse-events.ts in packages/cli):
+    // これらのイベントは再生可能なシーケンスの外で合成されるため、
     // they are synthesized outside the replayable sequence. session_snapshot
+    // 意図的に ID を消費しない（packages/cli の sse-events.ts を
     // is the id-less synthetic frame the bridge's withSnapshot wrapper emits
+    // 参照）。session_snapshot は、主イベント経路を ?snapshot=1 で
     // for a ?snapshot=1 subscription on the primary events route; the hosted
+    // 購読したときにブリッジの withSnapshot ラッパーが生成する ID の
     // events route never reads that query parameter and stamps every frame
+    // ないフレームである。Hosted 側のイベント経路はこの
     // with an id.
+    // クエリーパラメーターを読まず、すべてのフレームに ID を付ける。
     private static final Set<String> IDLESS_SYNTHETIC_EVENTS = Set.of(
             "client_evicted", "slow_client_warning", "stream_error",
             "state_resync_required", "replay_complete", "session_snapshot");
@@ -365,6 +371,7 @@ public final class DaemonSessionClient implements AutoCloseable {
             }
         } catch (DaemonException ignored) {
             // A later scheduled heartbeat is a new keepalive, not a request retry.
+            // 次回の定期ハートビートは新しい生存確認であり、先の要求の再試行ではない。
         }
     }
 
@@ -504,6 +511,7 @@ public final class DaemonSessionClient implements AutoCloseable {
                 CompletableFuture.completedFuture(null);
         private volatile boolean admissionStarted;
         // The admission body failed to encode, so no request was ever sent.
+        // 受け入れ要求の本文をエンコードできなかったため、要求は一度も送信されていない。
         private volatile boolean bodyRefusedBeforeSend;
         private volatile PromptTerminal terminalResult;
         private volatile Throwable terminalFailure;
@@ -579,8 +587,11 @@ public final class DaemonSessionClient implements AutoCloseable {
                 }
             } catch (Throwable failure) {
                 // A determinate refusal, or a body that never left the
+                // 拒否が確定した場合や、本文がクライアントから送信されなかった場合
                 // client, admitted nothing: the slot is free again. An
+                // は、受け入れられたプロンプトがないのでスロットを
                 // outcome-unknown admission keeps it.
+                // 解放する。受け入れ結果が不明ならスロットは保持する。
                 if (!acceptance.isDone()
                         && (failure instanceof DaemonHttpException
                                 || bodyRefusedBeforeSend)) {
@@ -730,8 +741,11 @@ public final class DaemonSessionClient implements AutoCloseable {
                                                 "GET /session/:id/events",
                                                 statusCode, body);
                         // Finish tearing down the SSE stream before the
+                        // 呼び出し元が切り離す前に SSE ストリームの終了処理を
                         // caller detaches. Java 11's HttpClient can reset
+                        // 完了させる。Java 11 の HttpClient は、閉じる処理が
                         // the next request if this close is still in flight.
+                        // 続いていると次の要求をリセットすることがある。
                         awaitPriorStreamClose(deadline);
                         throw indeterminate("SSE failed with HTTP "
                                 + statusCode, responseFailure);

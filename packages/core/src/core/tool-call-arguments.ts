@@ -8,7 +8,7 @@ export type ToolCallArgumentsParseResult =
   | { readonly ok: true; readonly value: Record<string, unknown> }
   | { readonly ok: false; readonly reason: 'MALFORMED_JSON' | 'NON_OBJECT' };
 
-/** Strictly parses a completed tool-call argument buffer as a JSON object. */
+/** Strictly parses a completed tool-call argument buffer as a JSON object. （受信が完了したツール呼び出しの引数を、厳密に JSON オブジェクトとして解析します。） */
 export function parseToolCallArguments(
   json: string,
 ): ToolCallArgumentsParseResult {

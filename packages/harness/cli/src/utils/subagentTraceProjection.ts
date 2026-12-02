@@ -86,6 +86,8 @@ export function collectSubagentToolResults(
 
   // Older CodeMode receipts persisted cumulative calls on every poll. Scope
   // deduplication to this projection so rewinds and other sessions start fresh.
+  // 旧形式の CodeMode の受領記録ではポーリングごとに呼び出しの累計を保存していた。
+  // 重複排除を今回の変換内だけに限り、巻き戻しや別セッションでは新たに集計する。
   const cells = new Map<string, Map<string, string>>();
   for (const [id, result] of resultsByToolUseId) {
     const data = result.toolUseResult;

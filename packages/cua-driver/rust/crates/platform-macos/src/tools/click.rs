@@ -12,6 +12,23 @@
 //! * **Pixel path** (`x`, `y`): synthesises CGEvent mouse clicks and posts them to
 //!   the target pid.  `from_zoom=true` translates zoom-crop pixel coordinates back
 //!   to full-window space using the most recent `zoom` context stored per-pid.
+//!
+//! Swift の参照実装 ClickTool.swift に合わせた click ツール。
+//!
+//! クリック対象を指定する方法は二つある。
+//!
+//! AX で指定する場合は element_index と window_id を使い、
+//! キャッシュした要素に対して AXAction を実行する。
+//! AX の RPC 経由なので、対象アプリが前面にある必要はない。
+//! 単純に操作を送る場合との違いは次のとおり。
+//! - AXTextField と AXTextArea では、クリック後に800ミリ秒待ち、
+//!   WebKit の DOM のフォーカスが落ち着いてから戻る。
+//! - AXPopUpButton では選択可能な項目の一覧を結果に加え、set_value を使うよう案内する。
+//! - 要素が公開した操作の一覧に要求された操作がなければ警告する。
+//!
+//! ピクセルで指定する場合は x と y を使い、CGEvent のマウスクリックを生成して対象 PID に送る。
+//! from_zoom が true なら、その PID に保存された直近の zoom の情報を
+//! 使い、切り出した拡大画像のピクセル座標をウィンドウ全体の座標に戻す。
 
 use async_trait::async_trait;
 use cua_driver_contract::{ClickButton, ClickInput};
@@ -165,6 +182,8 @@ fn app_element_click_point(rect: [f64; 4], window: [f64; 4]) -> Option<(f64, f64
     }
     // AX text areas include offscreen document content. Their full center can
     // lie outside the window even while part of the control is visible.
+    // AX のテキスト領域には、画面外の文書内容も含まれる。
+    // コントロールの一部が見えていても、領域全体の中心はウィンドウ外にある場合がある。
     let left = rect[0].max(window[0]);
     let top = rect[1].max(window[1]);
     let right = (rect[0] + rect[2]).min(window[0] + window[2]);
@@ -209,6 +228,8 @@ fn prepare_app_pointer(pid: i32, window_id: u32, x: f64, y: f64) -> anyhow::Resu
                 if status == kAXErrorSuccess {
                     // Hosted file-panel controls have a different native window
                     // ID. Only their actual AX ancestry proves the app target.
+                    // ホストされたファイルパネルのコントロールは別のネイティブウィンドウ ID を持つ。
+                    // どのアプリのものかを確かめるには、そのコントロールの AX 要素の親を実際にたどる必要がある。
                     for _ in 0..40 {
                         let element = current.as_concrete_TypeRef() as AXUIElementRef;
                         if CFEqual(element as CFTypeRef, window as CFTypeRef) != 0 {
@@ -342,6 +363,11 @@ fn def() -> &'static ToolDef {
             // in `required`; the code validates it with a clear error when needed.
             // (Keeps the contract consistent across platforms; see
             // cua_driver_core::tool_schema.)
+            // ウィンドウまたは要素を指定したクリックには pid が必要だが、
+            // scope が desktop でウィンドウを指定しない場合は省略する。
+            // そのためスキーマの required に含めず、必要な場合はコードで検証し、分かりやすいエラーを返す。
+            // プラットフォーム間で仕様をそろえるため。
+            // cua_driver_core::tool_schema を参照。
             "required": [],
             "properties": {
                 "session": { "type": "string", "description": "For multi-call work, prefer a short public session label and repeat it on every call that accepts it. Omit it to use the authenticated transport's implicit lifecycle session." },
@@ -413,6 +439,12 @@ impl Tool for ClickTool {
         // effective scope: under "window" return a structured
         // `desktop_scope_disabled` error (same contract as Windows) rather than
         // silently treating window-local pixels as screen pixels.
+        // scope が desktop でウィンドウを指定しない、画面の絶対座標による操作。
+        // pid も window_id も指定せず x と y を渡す場合は、画面上のピクセル座標として扱う。
+        // 画面を見て前面で操作するデスクトップ向けの経路で、
+        // Windows の WindowFromPoint によるクリックに相当する。
+        // 実効スコープが window であれば、ウィンドウ内の座標を画面座標とみなさず、
+        // Windows と同じく構造化した desktop_scope_disabled エラーを返す。
         let has_pid = args.get("pid").map(|v| !v.is_null()).unwrap_or(false);
         let has_window_id = args.get("window_id").map(|v| !v.is_null()).unwrap_or(false);
         let has_xy = args.get("x").map(|v| v.is_number()).unwrap_or(false)
@@ -420,6 +452,8 @@ impl Tool for ClickTool {
         if has_xy && !has_pid && !has_window_id {
             // `scope` is a per-call param now (default "window"); pass
             // scope="desktop" to enable screen-absolute clicks.
+            // scope は呼び出し単位の引数で、既定は window。
+            // 画面の絶対座標を指定してクリックするには desktop を渡す。
             let scope = args.str_or("scope", "window");
             if scope != "desktop" {
                 return ToolResult::error(
@@ -456,6 +490,18 @@ impl Tool for ClickTool {
             // screenshot width / logical screen width. This is robust even when
             // CGDisplayPixelsWide under-reports the backing scale (it returns the
             // scaled-mode point width on some Retina configs → a bogus 1.0).
+            // デスクトップのスクリーンショットのピクセル座標を、画面上の論理座標に変換する。
+            // エージェントが渡された画像上で選んだ点と、実際のクリック位置を一致させるため。
+            // get_desktop_state はディスプレイの物理ピクセル数で画像を返す。
+            // たとえば論理サイズが1512×982の2倍 Retina なら3024×1964。
+            // 一方、その下で行う位置のヒットテスト（CGWindow の論理矩形）、
+            // カーソルの移動、CGEvent の送信にはすべて画面の論理ポイントを使う。
+            // x と y は PNG から読んだ座標なので、画像と論理座標の倍率で割る必要がある。
+            // 換算しないと、中央を選んだはずが倍率分ずれて隅に移動してしまう。
+            //
+            // get_desktop_state と同じく、スクリーンショットの物理ピクセル幅を画面の論理幅で割って倍率を求める。
+            // Retina の一部の設定では CGDisplayPixelsWide がスケーリング後の
+            // 論理幅を返すため、その値から誤って倍率を1.0とみなす事態を避けられる。
             let (sx, sy) = super::desktop_screenshot_point(sx_shot, sy_shot).await;
             let button = match input.button.unwrap_or(ClickButton::Left) {
                 ClickButton::Left => "left",
@@ -469,6 +515,7 @@ impl Tool for ClickTool {
                     .with_structured(serde_json::json!({ "code": "invalid_arguments" }));
             }
             // Glide the session's agent cursor to the screen point for visibility.
+            // セッションのエージェントカーソルを画面上の点まで滑らかに動かし、操作位置を見えるようにする。
             let cursor_key = super::cursor_tools::resolve_cursor_key(&args);
             crate::cursor::overlay::animate_cursor_to(cursor_key.clone(), sx, sy).await;
             self.state
@@ -516,12 +563,18 @@ impl Tool for ClickTool {
         };
         // Resolve this action's cursor key so its click-pulse / glide land on
         // the calling session's cursor, not the shared "default" one.
+        // この操作のカーソルキーを解決し、クリック時の点滅や移動が、共有の default では
+        // なく呼び出し元のセッションのカーソルに表示されるようにする。
         let cursor_key = super::cursor_tools::resolve_cursor_key(&args);
 
         // Surface 6: resolve element_token / element_index precedence
         // BEFORE the pixel-path fallback. Token wins on disagreement; a
         // stale token returns an explicit error instead of silently
         // falling back to the integer (Surface 6 hard constraint).
+        // Surface 6 ではピクセル経由の代替処理に入る前に、element_token と element_index の優先順位を解決する。
+        // 両者が食い違えばトークンを優先する。
+        // トークンが古ければ整数の添字を黙って使わず、明示的なエラーを返す。
+        // これは Surface 6 の必須要件。
         let element_token_arg = args.opt_str("element_token");
         let window_id_arg = args.opt_u64("window_id").map(|v| v as u32);
         let element_index_arg = args.opt_u64("element_index").map(|v| v as usize);
@@ -558,12 +611,21 @@ impl Tool for ClickTool {
         // AX path: "right" delegates to AXShowMenu (same surface as right_click);
         // "middle" has no AX equivalent and falls back to a pixel middle-click
         // at the element's screen-space center.
+        // Surface 5 の button は任意で、既定の left が従来の動作を保つ。
+        // ピクセル指定なら CGEvent の左・右・中央クリックに振り分ける。
+        // AX 指定で right を選ぶと right_click と同じ AXShowMenu を使う。
+        // middle に対応する AX 操作はないため、画面座標で求めた要素の中心をピクセル指定で中央クリックする。
         let button_str = args.str_or("button", "left").to_lowercase();
         // delivery_mode: per-call ladder rung. Foreground briefly activates the
         // target for both AX and pixel paths, then restores the prior app.
+        // delivery_mode は呼び出し単位で選ぶ配送方法。
+        // foreground なら AX とピクセルのどちらの経路でも対象を
+        // 一時的にアクティブにし、操作後は元のアプリに戻す。
         let delivery_mode = super::DeliveryMode::parse(args.opt_str("delivery_mode").as_deref());
         // Reject unknown buttons explicitly so silent left-click fall-through can't
         // mask a typo. Keep "" → default left for old clients that never sent the field.
+        // 誤記が左クリックとして見過ごされないよう、未知のボタン指定は明示的に拒否する。
+        // このフィールドを送っていなかった旧クライアント向けに、空文字列なら既定の左ボタンを使う。
         if !matches!(button_str.as_str(), "" | "left" | "right" | "middle") {
             return ToolResult::error(format!(
                 "click: unknown button \"{button_str}\" — expected one of left, right, middle."
@@ -621,6 +683,11 @@ impl Tool for ClickTool {
             // and is therefore held to the stricter WindowPointer rung. Gate
             // BEFORE any cursor/dispatch work so a stale or sibling-owned
             // target refuses instead of acting on the wrong window.
+            // macOS のバックグラウンド入力 v1 で、操作先が指定どおりのウィンドウかを確かめる。
+            // 要素指定では通常 AX の操作を使うが、中央ボタンでは要素の中心への
+            // ピクセルクリックに切り替わるため、より厳しい WindowPointer の判定を受ける。
+            // 対象が古い場合や同じアプリの別ウィンドウに属する場合に、誤ったウィンドウを
+            // 操作しないよう、カーソルの移動や操作の送信より先に判定する。
             let _mutation_lease = if !delivery_mode.is_foreground() {
                 let gate_action = if button_str == "middle" {
                     cua_driver_core::background_input::BackgroundAction::WindowPointer
@@ -647,6 +714,8 @@ impl Tool for ClickTool {
             // Surface 5: button=right on the AX path → AXShowMenu (the same surface
             // the dedicated `right_click` tool dispatches). Threads through the
             // identical perform_ax_click code path with the action remapped.
+            // Surface 5 の AX 経路で button が right なら、専用の right_click ツールと同じく AXShowMenu を呼ぶ。
+            // 操作名を読み替えることで、同じ perform_ax_click の処理を通せる。
             let effective_action = if button_str == "right" && action == "press" {
                 "show_menu".to_string()
             } else {
@@ -655,6 +724,8 @@ impl Tool for ClickTool {
 
             // Animate cursor to element center BEFORE firing AX action,
             // mirroring Swift's `performElementClick` → `animateAndWait(to:)`.
+            // AX の操作を実行する前に、カーソルを要素の中心まで滑らかに移動する。
+            // Swift 版が performElementClick から animateAndWait(to:) を呼ぶ順序に合わせる。
             let center_ptr = element_ptr;
             let center = tokio::task::spawn_blocking(move || unsafe {
                 crate::ax::bindings::element_screen_center(center_ptr as AXUIElementRef)
@@ -668,6 +739,10 @@ impl Tool for ClickTool {
             // so the request still produces a real middle-button event (browser tab
             // close, autoscroll, etc.). If we can't resolve a center, error rather
             // than silently degrade to AXPress.
+            // Surface 5 の AX 経路には中央ボタンに相当する操作がないため、
+            // 要素の画面上の中心をピクセル指定で中央クリックする。
+            // ブラウザーのタブを閉じる、自動スクロールを始めるなどの実際の中央ボタン操作になる。
+            // 中心を求められないときは、黙って AXPress に切り替えずエラーにする。
             if button_str == "middle" {
                 let (cx, cy) = match center {
                     Some(c) => c,
@@ -719,6 +794,7 @@ impl Tool for ClickTool {
 
             if let Some((cx, cy)) = center {
                 // Pin overlay above target window first.
+                // まず対象ウィンドウの上にオーバーレイを固定する。
                 crate::cursor::overlay::send_command(
                     cursor_key.clone(),
                     cursor_overlay::OverlayCommand::PinAbove(wid as u64),
@@ -727,6 +803,8 @@ impl Tool for ClickTool {
                 // Keep the registry in sync with the overlay so
                 // get_agent_cursor_state reports a truthful position even when
                 // the click was dispatched via the AX path (no pixel coords).
+                // オーバーレイとレジストリを同期する。
+                // ピクセル座標のない AX 経由のクリックでも、get_agent_cursor_state が実際の位置を返せるようにするため。
                 self.state
                     .cursor_registry
                     .update_position(&cursor_key, cx, cy);
@@ -734,6 +812,8 @@ impl Tool for ClickTool {
 
             // Resolve a pointer alternative before dispatch for elements with
             // no click-like action and collection items with AX selection.
+            // クリックに相当する操作を提供しない要素や、AX で選択できるコレクション
+            // 項目について、操作を送る前にポインターによる代替手段を求めておく。
             let selection_candidate = if matches!(effective_action.as_str(), "press" | "click") {
                 tokio::task::spawn_blocking(move || unsafe {
                     preferred_click_action(&copy_action_names(element_ptr as AXUIElementRef))
@@ -778,6 +858,11 @@ impl Tool for ClickTool {
             // above. In background, drop the fallback rather than silently
             // escalate when the pointer rung would refuse (e.g. a
             // minimized/hidden target); the semantic path still runs.
+            // 選択操作の代替処理は、ウィンドウ内のピクセルを指定してクリックするので、
+            // 上で行った AX 操作の判定より厳しい WindowPointer の条件が適用される。
+            // 対象が最小化または非表示でポインター操作が許可されない場合など、
+            // バックグラウンドではその条件を黙って越えず、代替処理を省く。
+            // AX 操作は引き続き実行する。
             if selection_pixel.is_some()
                 && !delivery_mode.is_foreground()
                 && _mutation_lease
@@ -810,11 +895,16 @@ impl Tool for ClickTool {
 
             // Run AX work on a blocking thread (can't block async executor).
             // Use `effective_action` so button=right rewrites press → show_menu.
+            // 非同期の実行器を占有しないよう、AX の処理をブロッキング用スレッドで行う。
+            // effective_action を使い、button が right なら press を show_menu に読み替える。
             let action_clone = effective_action.clone();
             // Thread the resolved session cursor key into the blocking AX path
             // so its ShowFocusRect + ClickPulse land on THIS session's cursor,
             // not the shared "default" one (which would light the wrong cursor
             // and stomp default for a non-default session).
+            // 解決したセッションのカーソルキーをブロッキング側の AX 処理にも渡す。
+            // ShowFocusRect と ClickPulse がこのセッションのカーソルに表示されるようにし、既定で
+            // ないセッションが共有の default のカーソルを誤って光らせたり状態を上書きしたりしないようにする。
             let ck = cursor_key.clone();
             let selection_modifiers = modifiers.clone();
             let result = focus_guard::with_focus_suppressed(
@@ -880,6 +970,7 @@ impl Tool for ClickTool {
             .await;
 
             // Drop the wildcard lease + detect window/foreground side-effects.
+            // ワイルドカードのリースを終了し、ウィンドウや前面アプリに生じた変化を検出する。
             let changes = super::finish_window_observation(snapshot, &args).await;
 
             match result {
@@ -895,12 +986,16 @@ impl Tool for ClickTool {
                 ))) => {
                     // For text inputs, wait 800ms for WebKit DOM focus to settle
                     // before returning — matches the Swift reference behaviour.
+                    // テキスト入力欄では、WebKit の DOM のフォーカスが落ち着くよう800ミリ秒待ってから戻る。
+                    // Swift の参照実装に合わせる。
                     if needs_webkit_delay {
                         tokio::time::sleep(std::time::Duration::from_millis(800)).await;
                     }
                     msg.push_str(&changes.result_suffix());
                     // Dispatch alone is not verification. Only explicit selection
                     // or editable-combo focus read-back confirms the effect.
+                    // 操作を送っただけでは効果を確認できない。
+                    // 選択状態、または編集可能なコンボボックスのフォーカスを明示的に読み戻したときだけ効果を確認できる。
                     let mut structured = serde_json::json!({
                         "path": if selection_via_pixel {
                             if fronted { "cgevent_fg" } else { "cgevent" }
@@ -942,10 +1037,13 @@ impl Tool for ClickTool {
             }
         } else if let (Some(mut cx), Some(mut cy)) = (x, y) {
             // ── Pixel path ─────────────────────────────────────────────────
+            // ピクセル座標を指定する経路。
 
             // debug_image_out: capture fresh screenshot, overlay crosshair BEFORE
             // any coordinate translation (so it shows received coords in the same
             // space the caller was reasoning in).
+            // debug_image_out では新しいスクリーンショットを取得し、座標変換より前に十字マークを重ねる。
+            // 受け取った座標を、呼び出し元が位置を判断したのと同じ画像上に示すため。
             if let Some(ref dbg_path) = debug_image_out {
                 if from_zoom {
                     return ToolResult::error(
@@ -959,6 +1057,9 @@ impl Tool for ClickTool {
                         // Session-effective max dimension so debug_image_out
                         // matches the resize the calling session sees in
                         // get_window_state (precedence: session override > global).
+                        // debug_image_out を呼び出し元のセッションが get_window_state で
+                        // 見る画像と同じ縮尺にするため、そのセッションの実効最大寸法を使う。
+                        // セッションの指定を全体の設定より優先する。
                         let max_dim = self.state.session_config.effective_max_image_dimension(
                             args.opt_str("_session_id").as_deref(),
                             &self.state.config.read().unwrap(),
@@ -1002,6 +1103,7 @@ impl Tool for ClickTool {
                 }
             } else if let Some(ratio) = self.state.resize_registry.ratio(pid, window_id) {
                 // Coordinates are in the downscaled image space; scale back to native pixels.
+                // 座標は縮小後の画像を基準にしているので、元のピクセル座標に戻す。
                 cx *= ratio;
                 cy *= ratio;
             }
@@ -1016,6 +1118,12 @@ impl Tool for ClickTool {
             //
             // win_local_x/y: window-local logical-pixel coords needed for
             // CGEventSetWindowLocation in the Chromium recipe.
+            // ウィンドウ内の座標を画面座標へ変換する。
+            // click_at_xy は左上を原点とする画面座標を受け付ける。
+            // 呼び出し元が指定するのはウィンドウのスクリーンショット内のピクセル座標なので、
+            // px_frame が Retina の倍率を除き、画面上のウィンドウ原点を加えて最終位置を求める。
+            // ウィンドウの現在のフレームがなければ拒否する。
+            // 画面の絶対座標で代用しない理由は px_frame のモジュール文書を参照。
             let (screen_x, screen_y, win_local_x, win_local_y) = if let Some(wid) = window_id {
                 match super::px_frame::resolve_or_refuse(wid).await {
                     Ok(frame) => {
@@ -1025,6 +1133,10 @@ impl Tool for ClickTool {
                         // the same wrong-surface misclick class as #2237.
                         // Refuse in background, where the caller cannot see
                         // what is actually under the translated point.
+                        // ウィンドウ内として指定した点が現在のフレーム外にあれば、
+                        // その画面座標を占める別のものをクリックしてしまう。
+                        // #2237 と同じ種類の誤操作。
+                        // バックグラウンドでは呼び出し元から変換後の点の下に何があるか見えないため、この操作を拒否する。
                         if !delivery_mode.is_foreground()
                             && (lx < 0.0
                                 || ly < 0.0
@@ -1045,6 +1157,7 @@ impl Tool for ClickTool {
                 }
             } else {
                 // No window_id → treat x,y as screen coordinates (legacy behaviour).
+                // window_id がなければ、従来どおり x と y を画面座標として扱う。
                 (cx, cy, cx, cy)
             };
 
@@ -1097,6 +1210,10 @@ impl Tool for ClickTool {
                     // Require proven ancestry in the requested window before
                     // acting; otherwise fall through to the routed pixel path
                     // (already gated for this exact window).
+                    // PID によるヒットテストでは、指定した点に重なっている
+                    // 同一プロセスの別ウィンドウの要素が見つかることがある。
+                    // 操作前に AX 要素の親をたどって指定ウィンドウに属することを確認する。
+                    // 確認できなければ、当該ウィンドウへの操作が可能とすでに確認したピクセル経路に進む。
                     if crate::ax::exact_target::element_window_id(element) != Some(hit_test_wid) {
                         CFRelease(element as _);
                         return Ok(None);
@@ -1190,6 +1307,9 @@ impl Tool for ClickTool {
             // Resolve the effective delivery posture before observation. A
             // requested foreground click without a window id still degrades to
             // background, matching the existing contract and result label.
+            // 状態を観測する前に、実際に使う配送方法を決める。
+            // 前面クリックを要求されてもウィンドウ ID がなければ、
+            // 既存の仕様と結果の表記どおりバックグラウンド扱いになる。
             let fg = delivery_mode.is_foreground() && window_id.is_some();
             if let Some(refusal) =
                 libreoffice_pixel_refusal(apps::bundle_id_for_pid(pid).as_deref())
@@ -1200,6 +1320,8 @@ impl Tool for ClickTool {
 
             // Pin the overlay above the target window BEFORE animating so
             // the cursor is already sandwiched correctly while it glides in.
+            // 移動アニメーションより先に対象ウィンドウの上へオーバーレイを
+            // 固定し、カーソルが近づいている間も正しい重なり順を保つ。
             if let Some(wid) = window_id {
                 crate::cursor::overlay::send_command(
                     cursor_key.clone(),
@@ -1208,8 +1330,11 @@ impl Tool for ClickTool {
             }
             // Animate the visual cursor to the click point and wait for it to
             // arrive — mirrors Swift's `AgentCursor.shared.animateAndWait(to:)`.
+            // 表示用カーソルをクリック位置まで滑らかに移動し、到着するまで待つ。
+            // Swift の AgentCursor.shared.animateAndWait(to:) に合わせる。
             crate::cursor::overlay::animate_cursor_to(cursor_key.clone(), screen_x, screen_y).await;
             // Keep the registry in sync with the overlay (see AX path above).
+            // 上の AX 経路と同様に、レジストリをオーバーレイと同期する。
             self.state
                 .cursor_registry
                 .update_position(&cursor_key, screen_x, screen_y);
@@ -1264,6 +1389,7 @@ impl Tool for ClickTool {
 
             // Pulse only after the activation settle so it visually coincides
             // with the real target click rather than the private focus prelude.
+            // 実際の対象へのクリックと同時に光って見えるよう、アクティブ化が落ち着くのを待ってから点滅させる。
             crate::cursor::overlay::send_command(
                 cursor_key.clone(),
                 cursor_overlay::OverlayCommand::ClickPulse {
@@ -1706,6 +1832,8 @@ pub(super) async fn invoke_app_click(state: Arc<ToolState>, args: Value) -> Tool
     .await;
     // Preserve the existing post-action observation interval so menu-close
     // notifications arrive before the next app observation.
+    // 操作後の既存の観測間隔を保つ。
+    // 次にアプリの状態を観測する前に、メニューが閉じた通知が届くようにするため。
     let changes = super::finish_window_observation(snapshot, &args).await;
     match result {
         Ok(Ok(())) => ToolResult::text(format!("Click dispatched.{}", changes.result_suffix()))
@@ -1730,6 +1858,8 @@ pub(super) async fn invoke_app_click(state: Arc<ToolState>, args: Value) -> Tool
 }
 
 // ── AX click implementation (blocking) ───────────────────────────────────────
+// AX によるクリックの実装。
+// ブロッキング処理。
 
 fn focus_editable_control(element: AXUIElementRef, pid: i32, role: &str) -> anyhow::Result<bool> {
     let before = unsafe { copy_string_attr(element, "AXValue") }
@@ -1748,6 +1878,7 @@ fn focus_editable_control(element: AXUIElementRef, pid: i32, role: &str) -> anyh
     };
     let mut matches = unsafe { CFEqual(focused as CFTypeRef, element as CFTypeRef) != 0 };
     // AppKit may put the first responder on the combo's embedded editor.
+    // AppKit では、コンボボックス内のエディターがファーストレスポンダーになる場合がある。
     if !matches
         && role == "AXComboBox"
         && unsafe { copy_string_attr(focused, "AXRole") }.as_deref() == Some("AXTextField")
@@ -1770,6 +1901,15 @@ fn focus_editable_control(element: AXUIElementRef, pid: i32, role: &str) -> anyh
 /// the driver's only signal that the press likely did nothing. The caller turns
 /// it into `effect: "suspected_noop"` + an escalation hint so the agent crosses
 /// to the vision/pixel path instead of trusting a hollow success.
+///
+/// 要約文、WebKit 用の待機が必要か、無効な操作と疑われるか、
+/// 効果を確認できたか、ピクセル経由で選択したか、の順の組を返す。
+///
+/// 送った操作が要素の公開する一覧にない場合は suspected_noop を true にする。
+/// AXUIElementPerformAction はそれでも成功を返すため、何も
+/// 起きなかった可能性を示すドライバー側の手掛かりはこれしかない。
+/// 呼び出し元が effect に suspected_noop を設定し、次の操作の候補を示すことで、
+/// エージェントが見かけだけの成功を信じず、画像やピクセルで指定する方法に移れるようにする。
 fn perform_ax_click(
     element_ptr: usize,
     idx: usize,
@@ -1794,6 +1934,10 @@ fn perform_ax_click(
     // enable menu items that were disabled in the cached snapshot, while a
     // background transition can disable them after that snapshot. macOS may
     // otherwise return success for a disabled action that did nothing.
+    // 実行する直前に現在の値を確認する。
+    // キャッシュした時点で無効だったメニュー項目が、前面に移したことで有効に
+    // なる場合も、逆にバックグラウンドへの移行後に無効になる場合もある。
+    // 確認しなければ、無効な操作で何も起きなくても macOS が成功を返すことがある。
     crate::input::ax_actions::ensure_ax_action_enabled(element_ptr, ax_action)?;
 
     let role = unsafe { copy_string_attr(element, "AXRole") }.unwrap_or_default();
@@ -1827,6 +1971,9 @@ fn perform_ax_click(
     // label child or row that does not advertise AXPress. Prefer a bounded,
     // read-back-verified AXSelected write over dispatching a known hollow press
     // or forcing the caller onto a less stable pixel coordinate.
+    // AppKit のコレクション項目は、AXPress を公開しない子ラベルや行として表されることが多い。
+    // 効果がないと分かっている押下を送ったり、安定性に欠けるピクセル座標を指定させたりせず、
+    // 範囲を限定して AXSelected を書き込み、値を読み戻して選択を確認する方法を優先する。
     if ax_action == "AXPress" && !advertised.iter().any(|action| action == ax_action) {
         if modifiers.is_empty() {
             if let Some(selected_role) =
@@ -1880,6 +2027,9 @@ fn perform_ax_click(
             // accepting a candidate, then require the same state to survive a
             // second observation. A modified selection additionally preserves
             // every peer that was selected before delivery.
+            // AppKit がジェスチャーをイベントキューで処理している間に、AXSelected が一時的に変わることがある。
+            // 選択候補を採用する前に状態が落ち着くのを待ち、2回目の観測でも同じ状態であることを確認する。
+            // 修飾キー付きの選択では、操作前に選択されていた他の項目がすべて引き続き選択されていることも確かめる。
             std::thread::sleep(SELECTION_READBACK_SETTLE);
             let deadline = std::time::Instant::now() + SELECTION_READBACK_TIMEOUT;
             loop {
@@ -1985,6 +2135,7 @@ fn perform_ax_click(
     let mut summary = format!("✅ Performed {ax_action} on [{idx}] {role} \"{title}\".");
 
     // AXPopUpButton: list available options, redirect to set_value.
+    // AXPopUpButton の場合は選択可能な項目を列挙し、set_value を使うよう案内する。
     if role == "AXPopUpButton" {
         let children = unsafe { copy_children(element) };
         if !children.is_empty() {
@@ -2025,6 +2176,9 @@ fn perform_ax_click(
 
     // Advertised-action warning: non-fatal but surfaces likely no-ops. Also the
     // machine-readable `suspected_noop` signal returned to the caller.
+    // 要素がその操作を公開していなければ警告する。
+    // 致命的なエラーではないが、効果がなかった可能性を示す。
+    // 呼び出し元にも機械可読な suspected_noop として返す。
     let suspected_noop = !advertised.contains(&ax_action.to_string());
     if suspected_noop {
         let adv_list = if advertised.is_empty() {
@@ -2039,20 +2193,28 @@ fn perform_ax_click(
     }
 
     // WebKit DOM focus settle: 800 ms for text inputs (returned to async caller).
+    // WebKit の DOM のフォーカスが落ち着くまで、テキスト入力では800ミリ秒待つ。
+    // その情報を非同期の呼び出し元に返す。
     let needs_webkit_delay =
         ax_action == "AXPress" && (role == "AXTextField" || role == "AXTextArea");
 
     // Show focus-rect highlight around the element (matches Swift showFocusRect).
     // Also move the cursor to the element center so the glide animation plays.
+    // Swift の showFocusRect と同じく、要素の周囲にフォーカス枠を表示する。
+    // 移動アニメーションを再生するため、カーソルも要素の中心に移す。
     if let Some(rect) = unsafe { element_screen_rect(element) } {
         // Drive THIS session's cursor (threaded in via `cursor_key`), matching
         // the keyed glide already played in the invoke body above. The keyed
         // glide already played on the session's cursor in the invoke body.
+        // cursor_key で渡された、このセッションのカーソルを使う。
+        // 上の invoke 本体ですでに同じキーのセッションカーソルを
+        // 滑らかに移動させているため、それと同じものを操作する。
         crate::cursor::overlay::send_command(
             cursor_key.to_owned(),
             cursor_overlay::OverlayCommand::ShowFocusRect(Some(rect)),
         );
         // Animate cursor to element center.
+        // 要素の中心までカーソルを滑らかに移動する。
         let cx = rect[0] + rect[2] / 2.0;
         let cy = rect[1] + rect[3] / 2.0;
         crate::cursor::overlay::send_command(
@@ -2062,6 +2224,7 @@ fn perform_ax_click(
     }
     let _ = pid;
     let _ = window_id; // used by caller context
+                       // 呼び出し元のコンテキストで使う。
 
     Ok((summary, needs_webkit_delay, suspected_noop, false, false))
 }
@@ -2099,6 +2262,7 @@ fn map_action(action: &str) -> &'static str {
 }
 
 // ── Tests ────────────────────────────────────────────────────────────────────
+// テスト。
 
 #[cfg(test)]
 mod tests {
@@ -2245,6 +2409,10 @@ mod tests {
     /// Surface 5: schema must advertise the new `button` field with the three
     /// canonical values and default to "left". Hermes / Codex / Claude Code
     /// consumers branch on this enum being present.
+    ///
+    /// Surface 5 のスキーマは、新しい button フィールドの
+    /// 標準の3種類の値と、既定の left を公開する必要がある。
+    /// Hermes、Codex、Claude Code の利用側はこの列挙値の有無で処理を分ける。
     #[test]
     fn schema_advertises_button_enum() {
         let d = def();
@@ -2267,6 +2435,11 @@ mod tests {
     /// Surface 5 hard constraint: the tool description must mention the
     /// `button` argument and the "left" default so MCP introspection (which
     /// pipes description into LLM prompts) carries the back-compat note.
+    ///
+    /// Surface 5 の必須要件。
+    /// ツールの説明文に button 引数と既定の left を明記する。
+    /// MCP がツールの説明を LLM のプロンプトに取り込んだときにも、
+    /// 従来のクライアントとの互換性に関する情報が伝わるようにするため。
     #[test]
     fn description_mentions_button_default() {
         let d = def();
@@ -2289,6 +2462,11 @@ mod tests {
     /// resolves to "left" inside invoke. We can't drive the AX path without a
     /// live macOS Window Server, but we CAN check the same arg-parsing logic
     /// the invoke uses produces "left" for empty / absent input.
+    ///
+    /// 従来の既定動作を保つ。
+    /// 呼び出しに button がなければ invoke 内で left になる。
+    /// 実行中の macOS Window Server なしでは AX 経路を操作できないが、
+    /// invoke と同じ引数解析が、空または省略時に left を返すことは確かめられる。
     #[test]
     fn button_defaults_to_left_when_absent() {
         use cua_driver_core::tool_args::ArgsExt;
@@ -2305,6 +2483,9 @@ mod tests {
     /// Round-trip the three canonical values through the same parse the invoke
     /// uses, so any future refactor that changes str_or semantics breaks here
     /// before it breaks consumers.
+    ///
+    /// 3種類の標準値を invoke と同じ処理で解析し、どれも元の値を保つか確認する。
+    /// 将来 str_or の動作を変えてしまったときは、利用側に影響が出る前にこのテストで検出する。
     #[test]
     fn button_round_trips_right_and_middle() {
         use cua_driver_core::tool_args::ArgsExt;

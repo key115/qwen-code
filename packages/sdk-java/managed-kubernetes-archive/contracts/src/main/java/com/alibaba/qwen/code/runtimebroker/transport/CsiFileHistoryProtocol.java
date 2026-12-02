@@ -24,7 +24,7 @@ import static com.alibaba.qwen.code.runtimebroker.CsiNativeActivationProof.id;
 import static com.alibaba.qwen.code.runtimebroker.CsiNativeActivationProof.number;
 import static com.alibaba.qwen.code.runtimebroker.CsiNativeActivationProof.text;
 
-/** Original owner history control, separate from generic provider controls. */
+/** Original owner history control, separate from generic provider controls. （元の所有者の履歴を制御する。プロバイダーに共通の制御とは独立している。） */
 public final class CsiFileHistoryProtocol {
     public static final String PATH = ManagedCsiFilesProtocol.PREFIX + "/file-history";
     private static final ObjectMapper JSON = new ObjectMapper();

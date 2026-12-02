@@ -36,7 +36,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
 
-/** Java 11 client for the {@code qwen serve} REST and SSE transport. */
+/** Java 11 client for the {@code qwen serve} REST and SSE transport. （{@code qwen serve} の REST・SSE 通信を利用する Java 11 クライアント。） */
 public final class DaemonClient implements AutoCloseable {
     static final String EVENT_EPOCH_HEADER = "X-Qwen-Event-Epoch";
 
@@ -80,8 +80,11 @@ public final class DaemonClient implements AutoCloseable {
         long clientNumber = CLIENT_SEQUENCE.incrementAndGet();
         this.promptSlots = new Semaphore(builder.maximumConcurrentPrompts);
         // A prompt publishes its terminal once the prompt slot is released, while
+        // プロンプトはスロット解放後に終了結果を通知するが、
         // its stream keeps closing asynchronously, so admission must tolerate one
+        // ストリームを閉じる処理は非同期で続く。このため、プロンプトの
         // draining cleanup per prompt slot.
+        // 受け入れ時は、スロットごとに終了処理が 1 件残っていてもよい。
         int streamLifecycleCapacity = (int) Math.min(Integer.MAX_VALUE,
                 builder.maximumConcurrentPrompts * 2L);
         this.streamLifecycleSlots = new Semaphore(streamLifecycleCapacity);
@@ -535,6 +538,10 @@ public final class DaemonClient implements AutoCloseable {
     }
 
     /** A POST whose body the caller already encoded, so a body that cannot
+     *
+     * 日本語
+     * 呼び出し元で本文をエンコード済みの POST。エンコードできなければこの
+     * 呼び出しの前に失敗するので、まだ 1 バイトも送信していないと断定できる。
      * encode fails before this call — provably before any byte is sent. */
     HttpSupport.Response sendEncodedMutation(String path, String encodedBody,
             String clientId) throws IOException, InterruptedException {

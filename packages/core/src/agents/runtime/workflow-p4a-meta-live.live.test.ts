@@ -27,6 +27,11 @@
  * test wires the same code through a real LLM call so we know the P3
  * dispatch surface and the P4a meta surface coexist without interference
  * in the live path.
+ *
+ * 日本語
+ * P4a の実 LLM による E2E テストです。WorkflowOrchestrator から DashScope 経由で qwen3-coder-plus を呼び出します。既定ではスキップされ、環境変数 QWEN_CODE_RUN_LIVE_TESTS=1 と DASHSCOPE_API_KEY が設定されている場合だけ実行します。
+ * 実際の agent() 呼び出しが続くスクリプトから、extractAndStripMeta が export const meta = {...} を正しく読み取ることを検証します。実行可能な本体が後に続いても、波括弧をたどる解析に影響しません。meta ブロックを除いた後も本体が正常に動作し、agent() が実際の LLM 応答を返します。成功時は WorkflowRunOutcome の outcome.meta に値が入り、本体が例外を投げた場合は WorkflowExecutionError.meta が引き継がれます。後者は WorkflowTool の safeStringifyDisplayPayload の失敗経路に当たります。meta リテラルの必須フィールドが欠けていれば、agent() を呼ぶ前に例外を投げ、無効な meta で LLM の予算を使いません。
+ * 単体テストは、起動処理をモックして extractAndStripMeta とオーケストレーターを確認します。このテストは同じコードで実際の LLM を呼び出し、P3 の起動処理と P4a の meta 処理が、実通信の経路でも互いに影響せず動作することを確認します。
  */
 
 import { describe, it, expect } from 'vitest';
@@ -49,6 +54,13 @@ const MODEL = 'qwen3-coder-plus';
 // `string | object` (the schema-mode object shape), which is fine for
 // orchestrator interop because string is a subtype — but `lastText: string`
 // downstream would not accept the wider type.
+//
+// 日本語
+// 戻り値の推論型は Promise<string> なので、待機後の値をそのまま
+// string に代入できます。WorkflowAgentDispatch は戻り値を
+// スキーマモードのオブジェクトを含む string | object に広げます。
+// string はその部分型なのでオーケストレーターには渡せますが、
+// 後段の lastText: string は広い型のままでは受け取れません。
 const liveDispatch = async (
   prompt: string,
   _opts: WorkflowAgentOpts,
@@ -85,6 +97,10 @@ const liveDispatch = async (
 
 // Mirrors WorkflowTool.safeStringifyDisplayPayload — same conditional
 // inclusion of `meta` only when set, same key ordering.
+//
+// 日本語
+// WorkflowTool.safeStringifyDisplayPayload と同様に、
+// 設定した場合にだけ meta を含め、キーの順序もそろえます。
 function formatDisplay(outcome: {
   runId: string;
   meta?: unknown;
@@ -148,6 +164,12 @@ describeOrSkip('P4a real-LLM E2E (DashScope qwen3-coder-plus)', () => {
     // `outcome.meta.constructor.constructor('return process')()`. Verify the
     // returned object AND its nested phases array AND phase entries are all
     // host-realm — the toEqual above doesn't catch any of these.
+    //
+    // 日本語
+    // adversarial review では、重大度 HIGH の三つの観点から指摘されました。
+    // toEqual は構造を比較するため、プロトタイプの同一性を検証しません。
+    // 返されたオブジェクト、内部の phases 配列、配列内の各フェーズが
+    // 全てホストのレルムに属することを確認します。上の toEqual ではこれらを検出できません。
     expect(Object.getPrototypeOf(outcome.meta)).toBe(Object.prototype);
     const metaPhases = (outcome.meta as { phases: object[] }).phases;
     expect(Object.getPrototypeOf(metaPhases)).toBe(Array.prototype);
@@ -288,6 +310,11 @@ describeOrSkip('P4a real-LLM E2E (DashScope qwen3-coder-plus)', () => {
     // meta.phases[].title must match what actually ran — this catches a
     // future regression where the meta declaration drifts from the script
     // body or where extractAndStripMeta returns a stale/leaked binding.
+    //
+    // 日本語
+    // meta.phases[].title は、実際に実行したフェーズと一致する必要があります。
+    // meta の宣言とスクリプト本体が食い違ったり、extractAndStripMeta が
+    // 古い値や持ち越した束縛を返したりする回帰を、この検証で検出します。
     const declaredTitles = (
       outcome.meta as { phases: Array<{ title: string }> }
     ).phases.map((p) => p.title);
@@ -296,6 +323,9 @@ describeOrSkip('P4a real-LLM E2E (DashScope qwen3-coder-plus)', () => {
     const verdicts = (outcome.result as { verdicts: string[] }).verdicts;
     expect(verdicts).toHaveLength(3);
     // Position-aligned to the parallel() input order.
+    //
+    // 日本語
+    // parallel() の入力順に置きます。
     expect(verdicts[0].toUpperCase()).toContain('RED');
     expect(verdicts[1].toUpperCase()).toContain('GREEN');
     expect(verdicts[2].toUpperCase()).toContain('BLUE');
@@ -345,6 +375,9 @@ describeOrSkip('P4a real-LLM E2E (DashScope qwen3-coder-plus)', () => {
       ],
     });
     // Both declared phases were actually exercised in this run.
+    //
+    // 日本語
+    // 宣言した二つのフェーズを、今回の実行で実際に通りました。
     const phaseSet = new Set(outcome.phases);
     expect(phaseSet.has('Translate')).toBe(true);
     expect(phaseSet.has('Shout')).toBe(true);
@@ -352,11 +385,17 @@ describeOrSkip('P4a real-LLM E2E (DashScope qwen3-coder-plus)', () => {
     const results = (outcome.result as { results: string[] }).results;
     expect(results).toHaveLength(2);
     // Each item flowed through BOTH stages — uppercase final.
+    //
+    // 日本語
+    // 各項目が両方の段階を通り、結果は大文字になります。
     for (const r of results) {
       expect(r).toBe(r.toUpperCase());
       expect(r.length).toBeGreaterThan(0);
     }
     // Each input visited each stage exactly once.
+    //
+    // 日本語
+    // 各入力は、各段階を一回ずつ通ります。
     expect(translateCalls).toBe(2);
     expect(upperCalls).toBe(2);
   }, 120_000);

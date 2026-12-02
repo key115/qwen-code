@@ -16,6 +16,9 @@ import process from 'node:process';
 const debugLogger = createDebugLogger('HISTORY_MANAGER');
 
 // Type for the updater function passed to updateHistoryItem
+//
+// 日本語
+// updateHistoryItem に渡す更新関数の型。
 type HistoryItemUpdater = (
   prevItem: HistoryItem,
 ) => Partial<HistoryItemWithoutId>;
@@ -45,6 +48,9 @@ export interface UseHistoryManagerReturn {
  *
  * Encapsulates the history array, message ID generation, adding items,
  * updating items, and clearing the history.
+ *
+ * 日本語
+ * チャット履歴の状態を管理するカスタムフック。履歴配列、メッセージ ID の生成、項目の追加・更新、履歴の消去をまとめて扱う。
  */
 export function useHistory(initialSessionId?: string): UseHistoryManagerReturn {
   const [{ history, sessionId }, setTranscript] = useState(() => ({
@@ -115,6 +121,9 @@ export function useHistory(initialSessionId?: string): UseHistoryManagerReturn {
   );
 
   // Adds a new item to the history state with a unique ID.
+  //
+  // 日本語
+  // 新しい項目に一意の ID を付け、履歴に追加する。
   const addItem = useCallback(
     (itemData: HistoryItemWithoutId, baseTimestamp: number): number => {
       const id = getNextMessageId(baseTimestamp);
@@ -157,7 +166,7 @@ export function useHistory(initialSessionId?: string): UseHistoryManagerReturn {
         }
         return newHistory;
       });
-      return id; // Return the generated ID (even if not added, to keep signature)
+      return id; // Return the generated ID (even if not added, to keep signature)（インターフェースを維持するため、項目を追加しなかった場合も生成した ID を返す。）
     },
     [getNextMessageId, setHistory],
   );
@@ -180,6 +189,9 @@ export function useHistory(initialSessionId?: string): UseHistoryManagerReturn {
           if (item.id === id) {
             updated = true;
             // Apply updates based on whether it's an object or a function
+            //
+            // 日本語
+            // 更新内容がオブジェクトか関数かに応じて適用する。
             const newUpdates =
               typeof updates === 'function' ? updates(item) : updates;
             return { ...item, ...newUpdates } as HistoryItem;
@@ -199,6 +211,9 @@ export function useHistory(initialSessionId?: string): UseHistoryManagerReturn {
   );
 
   // Clears the entire history state and resets the ID counter.
+  //
+  // 日本語
+  // 履歴全体を消去し、ID カウンターをリセットする。
   const clearItems = useCallback((sessionId?: string) => {
     if (debugLogger.isEnabled()) {
       debugLogger.debug(

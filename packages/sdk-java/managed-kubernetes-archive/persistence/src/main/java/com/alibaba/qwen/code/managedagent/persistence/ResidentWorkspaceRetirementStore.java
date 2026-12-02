@@ -34,7 +34,7 @@ import static com.alibaba.qwen.code.runtimebroker.WorkspaceCsiRuntimeIdentity.di
 import static com.alibaba.qwen.code.runtimebroker.WorkspaceCsiRuntimeIdentity.map;
 import static com.alibaba.qwen.code.runtimebroker.WorkspaceCsiRuntimeIdentity.same;
 
-/** Explicit idle maintenance with original platform cleanup and atomic ownership release. */
+/** Explicit idle maintenance with original platform cleanup and atomic ownership release. （アイドル状態で明示的に行う保守処理。元のプラットフォームリソースを後片付けし、所有権を不可分に解放する。） */
 public final class ResidentWorkspaceRetirementStore implements com.alibaba.qwen.code.managedagent.repository.ResidentRetirementRepository {
     private static final String WORK = "POD_DELETE_ATTEMPT";
     private static final String FINALIZER_WORK = "POD_FINALIZER_ATTEMPT";

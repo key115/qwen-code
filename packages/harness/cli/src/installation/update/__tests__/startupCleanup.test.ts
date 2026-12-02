@@ -14,8 +14,10 @@ import { tmpdir } from 'node:os';
 // ---------------------------------------------------------------------------
 // Mocks
 // ---------------------------------------------------------------------------
+// モック
 
 // We need a controllable tmpDir for HOME override
+// HOME を上書きできるよう、テストで管理できる tmpDir が必要。
 let testHomeDir: string;
 let testTmpDir: string;
 
@@ -38,17 +40,20 @@ vi.mock('../updateLock.js', () => ({
 // ---------------------------------------------------------------------------
 // Setup
 // ---------------------------------------------------------------------------
+// 事前準備
 
 const origHome = process.env['HOME'];
 
 beforeEach(async () => {
   vi.clearAllMocks();
   // Create isolated HOME directory
+  // 分離した HOME ディレクトリを作る。
   testHomeDir = await mkdtemp(join(tmpdir(), 'cleanup-home-'));
   testTmpDir = await mkdtemp(join(tmpdir(), 'cleanup-tmp-'));
   process.env['HOME'] = testHomeDir;
 
   // Create the BIN_DIR structure
+  // BIN_DIR のディレクトリ構造を作る。
   const binDir = join(testHomeDir, '.qwen', 'bin', 'qwen');
   await mkdir(binDir, { recursive: true });
 });
@@ -62,6 +67,7 @@ afterEach(async () => {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+// テスト
 
 describe('performCleanup', () => {
   beforeEach(() => {
@@ -78,6 +84,7 @@ describe('performCleanup', () => {
 
     const binDir = join(testHomeDir, '.qwen', 'bin', 'qwen');
     // Create a stale temp file matching the pattern: *.tmp.{pid}.{timestamp}
+    // *.tmp.{pid}.{timestamp} のパターンに合う古い一時ファイルを作る。
     const staleTempFile = 'qwen-0.2.0.tmp.99999.1700000000000';
     await writeFile(join(binDir, staleTempFile), 'stale');
 
@@ -99,23 +106,27 @@ describe('performCleanup', () => {
     await performCleanup();
 
     // File should still exist since process is running
+    // 作成元のプロセスが動いているため、ファイルは残るはず。
     expect(existsSync(join(binDir, activeTempFile))).toBe(true);
   });
 
   it('should skip non-temp files', async () => {
     const binDir = join(testHomeDir, '.qwen', 'bin', 'qwen');
     // Create a regular versioned binary
+    // 通常のバージョン付きバイナリを作る。
     await writeFile(join(binDir, 'qwen-0.2.0'), 'binary-content');
 
     const { performCleanup } = await import('../startupCleanup.js');
     await performCleanup();
 
     // Regular binary should be untouched
+    // 通常のバイナリには手を加えない。
     expect(existsSync(join(binDir, 'qwen-0.2.0'))).toBe(true);
   });
 
   it('should handle missing BIN_DIR gracefully', async () => {
     // Delete the BIN_DIR
+    // BIN_DIR を削除する。
     await rm(join(testHomeDir, '.qwen', 'bin', 'qwen'), {
       recursive: true,
       force: true,
@@ -144,6 +155,9 @@ describe('scheduleStartupCleanup', () => {
     // Before 2s, cleanup should not have run
     // After advancing timers, it should execute
     // We just verify it doesn't throw synchronously
+    // 2 秒経つ前には片付けを開始せず、
+    // タイマーを進めると実行する。
+    // ここでは同期的に例外を投げないことだけを確認する。
     expect(() => vi.advanceTimersByTime(2000)).not.toThrow();
   });
 });

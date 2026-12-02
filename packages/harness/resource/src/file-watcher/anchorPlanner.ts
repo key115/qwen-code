@@ -11,10 +11,13 @@ import { canonicalPath } from './internalWrites.js';
 
 export interface EntryGuard {
   /** Entry path in the caller's requested namespace. */
+  // 呼び出し元が指定した名前空間でのエントリーのパス。
   entry: string;
   /** Same entry expressed below the canonical parent anchor. */
+  // 同じエントリーを、正規化した親の監視起点から表したパス。
   matchedEntry: string;
   /** Canonical existing parent watched non-recursively. */
+  // 再帰せずに監視する既存の親ディレクトリの正規パス。
   anchor: string;
 }
 
@@ -26,15 +29,20 @@ export interface RegistrationAnchor {
 export interface ResolvedWatchTarget {
   requested: string;
   /** Canonical (realpath) form of `requested`; events match here. */
+  // `requested` の正規パス（realpath）。イベントはこのパスと照合する。
   matched: string;
   anchor: string;
   /** Canonical form of `anchor`. */
+  // `anchor` の正規パス。
   anchorMatched: string;
   /** Flat (depth 0) watch backing the target anchor. */
+  // 対象の監視起点を支える、深さ 0 の監視。
   flat: boolean;
   /** True while the requested path does not exist yet. */
+  // 指定されたパスがまだ存在しない間は true。
   fallback: boolean;
   /** Flat parent watches for the target entry and symlink ancestors. */
+  // 対象のエントリーとその祖先にあるシンボリックリンクを見守るための、親ディレクトリ直下の監視。
   entryGuards: EntryGuard[];
 }
 
@@ -104,6 +112,7 @@ function findEntryGuards(
 }
 
 /** Picks the narrowest anchor that still observes the requested path. */
+// 指定されたパスを観測できる最も狭い範囲を監視起点にする。
 export function resolveWatchTarget(
   path: string,
   logicalRoot?: string,
@@ -160,6 +169,9 @@ export function signalRegistrationAnchors(
   // A recursive watch on the target observes its contents, while a flat
   // parent guard reliably observes deletion/recreation of the target entry.
   // This is intentionally one level only; `logicalRoot` is never traversed.
+  // 対象を再帰的に監視して中身の変更を検出し、
+  // 親の直下も監視して対象自体の削除と再作成を確実に検出する。
+  // 親の監視は意図的に 1 階層までにとどめ、`logicalRoot` 以下を走査しない。
   const requestedParent = dirname(target.requested);
   if (existsSync(requestedParent)) {
     add({ anchor: canonicalPath(requestedParent), flat: true });

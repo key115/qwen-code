@@ -15,6 +15,7 @@ import type * as acp from '@agentclientprotocol/sdk';
 /**
  * ACP client-based implementation of FileSystemService
  */
+// ACP クライアントを利用する FileSystemService の実装。
 export class AcpFileSystemService implements FileSystemService {
   private readonly configDir = Storage.getGlobalConfigDir();
 
@@ -30,6 +31,9 @@ export class AcpFileSystemService implements FileSystemService {
     // Files inside the global CLI directory must always use the native file system,
     // even if the user runs the CLI directly from their home directory (which
     // would make the IDE's project root overlap with the global directory).
+    // CLI のグローバルディレクトリ内のファイルには、常に OS のファイルシステムを使う。
+    // ホームディレクトリから直接 CLI を起動し、
+    // IDE のプロジェクトルートとグローバルディレクトリが重なる場合も同様。
     return (
       !isWithinRoot(filePath, this.getRuntimeRoot()) ||
       isWithinRoot(filePath, this.configDir)

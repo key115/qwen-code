@@ -4,26 +4,49 @@
 //! parses each `[Desktop Entry]` section for `Name`, `Exec`, `NoDisplay`,
 //! `Hidden`, and `Type` per
 //! <https://specifications.freedesktop.org/desktop-entry-spec/latest/>.
+//!
+//! XDG Desktop Entry Specification に従って Linux のインストール済みアプリケーションを列挙する。
+//!
+//! 標準の XDG アプリケーションディレクトリ内の `.desktop` ファイルを
+//! 走査し、各 `[Desktop Entry]` セクションから `Name`、
+//! `Exec`、`NoDisplay`、`Hidden`、`Type` を読み取る。仕様は <
+//! https://specifications.freedesktop.org/desktop-entry-spec/latest/> を参照。
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
 /// Parsed metadata for an installed application's `.desktop` launcher.
+///
+/// インストール済みアプリケーションの `.desktop` ランチャーから読み取ったメタデータ。
 #[derive(Debug, Clone)]
 pub struct InstalledApp {
     /// Display name from the `Name=` key (best localized variant we can read).
+    ///
+    /// `Name=` キーの表示名。読み取れるもののうち、現在の言語に最もよく合う値を使う。
     pub name: String,
     /// The freedesktop "desktop file id" — the `.desktop` file's path
     /// relative to its XDG `applications/` root, with the `.desktop`
     /// suffix stripped and path separators replaced with `-`.
     /// E.g. `org.gnome.Calculator.desktop` → `org.gnome.Calculator`;
     /// `kde4/konqbrowser.desktop` → `kde4-konqbrowser`.
+    ///
+    /// freedesktop の「desktop file id」。`.desktop` ファイルの
+    /// パスを XDG の `applications/` ルートからの相対パスにし、
+    /// `.desktop` の接尾辞を除いてパス区切りを `-` に置き換える。
+    /// たとえば `org.gnome.Calculator.desktop` は `org.gnome.Calculator`、
+    /// `kde4/konqbrowser.desktop` は `kde4-konqbrowser` になる。
     pub bundle_id: String,
     /// Path the launcher would run — the unexpanded first token of `Exec=`
     /// (field codes like `%U`, `%f` stripped). Pass to `launch_app(launch_path=...)`.
+    ///
+    /// ランチャーが実行するパス。`Exec=` の先頭トークンを展開せずに使い、`%U`、
+    /// `%f` などのフィールドコードは取り除く。`launch_app(launch_path=...)` に渡す。
     pub launch_path: String,
     /// RFC3339 timestamp from the `.desktop` file's filesystem mtime, or
     /// `None` if the metadata could not be read.
+    ///
+    /// `.desktop` ファイルの最終更新時刻を RFC3339 形式で
+    /// 表したもの。メタデータを読めない場合は `None`。
     pub last_used: Option<String>,
 }
 
@@ -34,6 +57,14 @@ pub struct InstalledApp {
 /// `~/.local/share/applications`), then each `$XDG_DATA_DIRS` entry's
 /// `applications/` subdir (defaults to
 /// `/usr/local/share/applications:/usr/share/applications`).
+///
+/// システムにインストールされた、表示対象のアプリケーションをすべて返す。
+///
+/// `NoDisplay=true`、`Hidden=true`、`Type!=Application` の項目は
+/// 除外する。XDG の検索順は、まず `$XDG_DATA_HOME/applications`
+/// （既定は `~/.local/share/applications`）、次に `$XDG_DATA_DIRS`
+/// 各項目の `applications/` サブディレクトリ（既定は
+/// `/usr/local/share/applications:/usr/share/applications`）。
 pub fn list_installed_apps() -> Vec<InstalledApp> {
     let mut seen: std::collections::HashMap<String, InstalledApp> =
         std::collections::HashMap::new();
@@ -57,6 +88,10 @@ pub fn list_installed_apps() -> Vec<InstalledApp> {
             // system-scope ones with the same desktop file id.
             // xdg_application_dirs already yields user-scope first, so
             // insert-if-absent gives us the precedence right.
+            // 仕様では、同じ desktop file id のファイルが
+            // あればユーザー用（XDG_DATA_HOME）がシステム用に優先する。
+            // xdg_application_dirs はユーザー用から順に列挙するため、
+            // 未登録の場合だけ挿入すれば正しい優先順位になる。
             seen.entry(app.bundle_id.clone()).or_insert(app);
         }
     }
@@ -66,6 +101,8 @@ pub fn list_installed_apps() -> Vec<InstalledApp> {
 }
 
 /// Build the search-path list per the XDG Base Directory Specification.
+///
+/// XDG Base Directory Specification に従って検索パスの一覧を組み立てる。
 fn xdg_application_dirs() -> Vec<PathBuf> {
     let mut out = Vec::new();
     let home = std::env::var("HOME").unwrap_or_default();
@@ -96,6 +133,16 @@ fn xdg_application_dirs() -> Vec<PathBuf> {
 ///
 /// Returns an empty string when `path` is not under `root` or has no
 /// `.desktop` suffix.
+///
+/// freedesktop の Desktop Entry 仕様に従って「desktop file id」を求める。
+/// `.desktop` ファイルのパスを XDG の `applications/` ルートからの
+/// 相対パスにし、`.desktop` 接尾辞を取り除き、パス区切りを `-` に置き換える。
+/// 関連付けやランチャーが使う識別子で、カテゴリーディレクトリが入れ子でも
+/// 一意になる。たとえば `category/foo.desktop` は `category-foo` となり、
+/// 同じ階層の `foo.desktop` から得る `foo` と区別できる。
+///
+/// `path` が `root` の下にない場合や `.desktop`
+/// 接尾辞を持たない場合は空文字列を返す。
 fn desktop_file_id(root: &Path, path: &Path) -> String {
     let rel = match path.strip_prefix(root) {
         Ok(r) => r,
@@ -111,6 +158,8 @@ fn desktop_file_id(root: &Path, path: &Path) -> String {
     };
     // Use forward slash as the canonical separator (Linux only — `Path`
     // separators are always `/` here, but normalize defensively).
+    // 正式な区切り文字にはスラッシュを使う。Linux 専用なので `Path` の
+    // 区切り文字は常に `/` だが、念のため正規化する。
     stem.replace(std::path::MAIN_SEPARATOR, "-")
         .replace('/', "-")
 }
@@ -119,6 +168,11 @@ fn desktop_file_id(root: &Path, path: &Path) -> String {
 /// (`NoDisplay=true`, `Hidden=true`, `Type!=Application`, missing `Exec` or `Name`).
 ///
 /// `bundle_id` is the precomputed desktop file id (see `desktop_file_id`).
+///
+/// `.desktop` ファイルを解析する。`NoDisplay=true`、`Hidden=true`、`Type!=Application`、
+/// `Exec` または `Name` の欠落など、呼び出し元がスキップすべき項目では `None` を返す。
+///
+/// `bundle_id` は計算済みの desktop file id（`desktop_file_id` を参照）。
 fn parse_desktop_file(path: &Path, bundle_id: &str) -> Option<InstalledApp> {
     let text = fs::read_to_string(path).ok()?;
     let entry = extract_desktop_entry_section(&text)?;
@@ -160,6 +214,10 @@ fn parse_desktop_file(path: &Path, bundle_id: &str) -> Option<InstalledApp> {
 /// Return the `[Desktop Entry]` section's key/value lines as one blob.
 /// We only need a flat string lookup, so a Vec<(String, String)> is overkill —
 /// pull the section into a `String` and let `string_key` re-scan it.
+///
+/// `[Desktop Entry]` セクションのキーと値の行を1つの文字列にまとめて返す。
+/// 必要なのは単純な文字列検索だけで、Vec<(String, String)> を作る必要は
+/// ない。このセクションを `String` に読み込み、`string_key` で走査し直す。
 fn extract_desktop_entry_section(text: &str) -> Option<String> {
     let mut in_section = false;
     let mut out = String::new();
@@ -185,6 +243,9 @@ fn string_key(section: &str, key: &str) -> Option<String> {
     // Prefer a localized variant matching $LANG when present (`Key[xx]=...`).
     // Fall back to the bare `Key=...`. We only look at the language root
     // (everything before the first `.` or `_`), so `en_US.UTF-8` matches `en`.
+    // $LANG に合うローカライズ版の値があれば優先する（`Key[xx]=...`）。
+    // なければ言語指定のない `Key=...` を使う。最初の `.` または `_` より前に
+    // ある言語名だけを見るため、`en_US.UTF-8` は `en` に一致する。
     let lang = std::env::var("LANG").unwrap_or_default();
     let lang_root: String = lang
         .split(|c: char| c == '.' || c == '@')
@@ -224,12 +285,18 @@ fn bool_key(section: &str, key: &str) -> bool {
 /// and return only the program token. We deliberately don't try to honor
 /// quoted argv reconstruction — the caller passes the result to
 /// `launch_app(launch_path=...)`, which spawns it through `sh -c`.
+///
+/// XDG の `Exec=` からフィールドコード（`%f`、`%F`、`%u`、`%U`、
+/// `%i`、`%c`、`%k`）を取り除き、プログラム名のトークンだけを返す。
+/// 引用符を考慮した argv の再構成は行わない。呼び出し元は結果を
+/// `launch_app(launch_path=...)` に渡し、そこで `sh -c` を通じて起動するため。
 fn strip_exec_field_codes(exec: &str) -> String {
     let mut out = String::with_capacity(exec.len());
     let mut chars = exec.chars().peekable();
     while let Some(c) = chars.next() {
         if c == '%' {
             // Consume the field-code letter, drop both.
+            // フィールドコードの英字を読み進め、パーセント記号とともに捨てる。
             chars.next();
             continue;
         }
@@ -239,6 +306,8 @@ fn strip_exec_field_codes(exec: &str) -> String {
 }
 
 /// Format Unix epoch seconds as `YYYY-MM-DDTHH:MM:SSZ` (UTC).
+///
+/// Unix エポックからの秒数を UTC の `YYYY-MM-DDTHH:MM:SSZ` 形式に変換する。
 fn unix_secs_to_rfc3339(secs: i64) -> String {
     let days = secs.div_euclid(86_400);
     let seconds_of_day = secs.rem_euclid(86_400);
@@ -247,6 +316,7 @@ fn unix_secs_to_rfc3339(secs: i64) -> String {
     let second = seconds_of_day % 60;
 
     // Howard Hinnant's civil-from-days algorithm.
+    // Howard Hinnant の civil-from-days アルゴリズム。
     let z = days + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = (z - era * 146_097) as u64;
@@ -325,6 +395,8 @@ Exec=/opt/demo/bin/demo %U
     fn desktop_file_id_nested_disambiguates() {
         // Two distinct .desktop files that would have collided under the
         // old `file_stem()`-only scheme now get unique ids.
+        // 従来の `file_stem()` だけを使う方式では衝突し
+        // ていた2つの .desktop ファイルにも、一意の ID が付く。
         let root = Path::new("/usr/share/applications");
         let flat = Path::new("/usr/share/applications/foo.desktop");
         let nested = Path::new("/usr/share/applications/category/foo.desktop");

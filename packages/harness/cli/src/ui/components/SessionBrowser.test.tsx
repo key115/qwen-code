@@ -43,6 +43,7 @@ vi.mock('../hooks/useTerminalSize.js', () => ({
 }));
 
 // Mock the component itself to bypass async loading
+// 非同期の読み込みを経ずにテストするため、コンポーネント自体を差し替える。
 vi.mock('./SessionBrowser.js', async (importOriginal) => {
   const original = await importOriginal<typeof import('./SessionBrowser.js')>();
   const React = await import('react');
@@ -60,6 +61,8 @@ vi.mock('./SessionBrowser.js', async (importOriginal) => {
    * registry (similar to useContextRouting but simplified for tests).
    * Tries Dialog context actions and fallbacks for the key.
    */
+  // キー入力を操作ハンドラーのレジストリ経由で渡すテスト用の橋渡し。
+  // useContextRouting に相当する動作を簡略化し、そのキーに対応する Dialog の操作とフォールバックを順に試す。
   /* eslint-disable react/prop-types -- TypeScript handles prop validation */
   const TestKeyDispatch: React.FC<{ children: React.ReactNode }> = ({
     children,
@@ -69,6 +72,7 @@ vi.mock('./SessionBrowser.js', async (importOriginal) => {
     testKeyDispatchHandler = (key): boolean | void => {
       if (!registry) return false;
       // Map key to Dialog context actions (same as contextBindings.ts Dialog block)
+      // contextBindings.ts の Dialog 定義と同じように、キーを Dialog の操作に対応付ける。
       const keyName = key.name ?? '';
       const sequence = key.sequence ?? '';
       const ctrl = key.ctrl ?? false;
@@ -90,6 +94,7 @@ vi.mock('./SessionBrowser.js', async (importOriginal) => {
         if (handled) return true;
       }
       // Fall through to Dialog fallback for rawHandlers (char input, etc.)
+      // 文字入力など rawHandlers が扱うキーは、Dialog のフォールバックに渡す。
       const fallbackHandled = registry.invokeFallback('Dialog', key as never);
       if (fallbackHandled) return true;
       return false;
@@ -113,7 +118,7 @@ vi.mock('./SessionBrowser.js', async (importOriginal) => {
   const TestSessionBrowserContent = (props: TestSessionBrowserProps) => {
     const state = original.useSessionBrowserState(
       props.testSessions || [],
-      false, // Not loading
+      false, // Not loading（読み込みが完了した状態。）
       props.testError || null,
       props.initialSearchQuery,
       props.testAllSessions ?? props.testSessions ?? [],
@@ -123,6 +128,7 @@ vi.mock('./SessionBrowser.js', async (importOriginal) => {
     const moveSelection = original.useMoveSelection(state);
     const cycleSortOrder = original.useCycleSortOrder(state);
     // useSessionBrowserInput self-registers action handlers on the Dialog context
+    // useSessionBrowserInput が Dialog のコンテキストに自ら操作ハンドラーを登録する。
     const hints = original.useSessionBrowserInput(
       state,
       moveSelection,
@@ -131,6 +137,7 @@ vi.mock('./SessionBrowser.js', async (importOriginal) => {
       props.onDeleteSession ??
         (async () => {
           // no-op delete handler for tests that don't care about deletion
+          // 削除を検証しないテストに渡す、何もしない削除ハンドラー。
         }),
       async () => {
         await props.testReloadSessionScopes?.();
@@ -191,6 +198,7 @@ vi.mock('./SessionBrowser.js', async (importOriginal) => {
 });
 
 // Cast SessionBrowser to a type that includes the test-only props so TypeScript doesn't complain
+// テスト専用のプロパティを含む型に SessionBrowser を変換し、TypeScript がそれらを正しく扱えるようにする。
 const TestSessionBrowser = SessionBrowser as unknown as React.FC<
   SessionBrowserProps & {
     testSessions?: SessionInfo[];
@@ -332,6 +340,7 @@ describe('SessionBrowser component', () => {
 
   it('enters search mode, filters sessions, and renders match snippets', async () => {
     // ... same searchSession setup ...
+    // searchSession には同じテスト設定を使う。
     const searchSession = createSession({
       id: 'search1',
       file: 'search1',
@@ -382,6 +391,7 @@ describe('SessionBrowser component', () => {
     expect(lastFrame()).toContain('Chat Sessions (2, current worktree');
 
     // Enter search mode.
+    // 検索モードに入る。
     triggerKey({ sequence: '/', name: '/' });
     await waitUntilReady();
 
@@ -390,6 +400,7 @@ describe('SessionBrowser component', () => {
     });
 
     // PTY writes can deliver an ordinary text chunk as one keypress.
+    // 疑似端末への書き込みでは、通常のテキストのまとまりが1回のキー入力として届く場合がある。
     triggerKey({ sequence: 'query', insertable: true });
     await waitUntilReady();
 
@@ -578,10 +589,12 @@ describe('SessionBrowser component', () => {
     expect(lastFrame()).toContain('Chat Sessions (2, current worktree');
 
     // Move selection down.
+    // 選択を1行下げる。
     triggerKey({ name: 'down', sequence: '[B' });
     await waitUntilReady();
 
     // Press Enter.
+    // Enter を押す。
     triggerKey({ name: 'enter', sequence: '\r' });
     await waitUntilReady();
 

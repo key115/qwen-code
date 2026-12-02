@@ -20,6 +20,12 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * produces on MariaDB 10.11 and MySQL 8.4; the error-code translator reports
  * it as DeadlockLoserDataAccessException, and 1205/3572 as
  * CannotAcquireLockException. A statement timeout is QueryTimeoutException.
+ *
+ * データベースを使わず、テナントガードの待機失敗を識別可能なエラーに対応付ける処理を検証する。
+ * 既定のサブクラス変換では MySQL/MariaDB のデッドロック（1213、SQLState 40001）が
+ * CannotAcquireLockException となる。MariaDB 10.11 と MySQL 8.4 でこのスタックが返す形である。
+ * エラーコード変換では同じエラーが DeadlockLoserDataAccessException、1205/3572 は
+ * CannotAcquireLockException になる。SQL 文のタイムアウトは QueryTimeoutException となる。
  */
 class ManagedSessionGuardMappingTest {
     private static final SQLException DEADLOCK =
@@ -33,6 +39,9 @@ class ManagedSessionGuardMappingTest {
         // are sibling subclasses of PessimisticLockingFailureException, so
         // catching only one of them let a deadlock at a bounded acquisition
         // escape as a 500 under the error-code translator (#13800 R2-1).
+        // DeadlockLoserDataAccessException と CannotAcquireLockException は
+        // PessimisticLockingFailureException の直接の兄弟型である。一方だけを捕捉すると、エラーコード
+        // 変換時に制限時間付き取得のデッドロックが 500 として漏れていた（#13800 R2-1）。
         for (DataAccessException failure : List.of(
                 new DeadlockLoserDataAccessException("injected 1213", DEADLOCK),
                 new CannotAcquireLockException("injected 1213", DEADLOCK),
@@ -50,6 +59,7 @@ class ManagedSessionGuardMappingTest {
     void rootWaitsNameOnlyTheirDeadlockVictim() {
         // The root side of a root-wait deadlock cycle (#13800 R1-1), in
         // both translators' shapes.
+        // ルート待ちを含むデッドロックのルート側（#13800 R1-1）を、両方の例外変換の形式で検証する。
         for (DataAccessException failure : List.of(
                 new CannotAcquireLockException("injected 1213", DEADLOCK),
                 new DeadlockLoserDataAccessException("injected 1213", DEADLOCK))) {
@@ -61,6 +71,7 @@ class ManagedSessionGuardMappingTest {
         }
         // An ordinary root wait is not a tenant-guard wait and keeps its
         // own failure.
+        // 通常のルート待ちはテナントガード待ちではなく、自身の失敗をそのまま保持する。
         var timedOut = new CannotAcquireLockException("injected 1205", LOCK_WAIT_TIMEOUT);
         assertThatThrownBy(() -> JdbcManagedSessionStore.namedRootDeadlock(() -> {
             throw timedOut;

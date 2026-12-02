@@ -65,7 +65,7 @@ describe('useInputHistoryStore', () => {
     });
 
     act(() => {
-      result.current.addInput('test message'); // Same as previous
+      result.current.addInput('test message'); // Same as previous（直前のメッセージと同じです。）
     });
 
     expect(result.current.inputHistory).toEqual(['test message']);
@@ -75,7 +75,7 @@ describe('useInputHistoryStore', () => {
     });
 
     act(() => {
-      result.current.addInput('test message'); // Same as first, but not consecutive
+      result.current.addInput('test message'); // Same as first, but not consecutive（最初のメッセージと同じ内容で、間に別のメッセージがあります。）
     });
 
     expect(result.current.inputHistory).toEqual([
@@ -99,6 +99,7 @@ describe('useInputHistoryStore', () => {
     });
 
     // Should reverse the order to oldest first
+    // 順序を反転して古い順になるはずです。
     expect(result.current.inputHistory).toEqual(['oldest', 'middle', 'newest']);
     expect(mockLogger.getPreviousUserMessages).toHaveBeenCalledTimes(1);
   });
@@ -137,6 +138,7 @@ describe('useInputHistoryStore', () => {
     const { result } = await renderHook(() => useInputHistoryStore());
 
     // Call initializeFromLogger twice
+    // initializeFromLogger を2回呼び出します。
     await act(async () => {
       await result.current.initializeFromLogger(mockLogger);
     });
@@ -146,6 +148,7 @@ describe('useInputHistoryStore', () => {
     });
 
     // Should be called only once
+    // 呼び出しは1回だけのはずです。
     expect(mockLogger.getPreviousUserMessages).toHaveBeenCalledTimes(1);
     expect(result.current.inputHistory).toEqual(['message2', 'message1']);
   });
@@ -181,7 +184,7 @@ describe('useInputHistoryStore', () => {
             'message2',
             'message2',
             'message3',
-          ]), // newest first with duplicates
+          ]), // newest first with duplicates（新しい順で、重複を含みます。）
       };
 
       const { result } = await renderHook(() => useInputHistoryStore());
@@ -191,6 +194,7 @@ describe('useInputHistoryStore', () => {
       });
 
       // Should deduplicate consecutive messages and reverse to oldest first
+      // 連続する重複を除外し、順序を反転して古い順になるはずです。
       expect(result.current.inputHistory).toEqual([
         'message3',
         'message2',
@@ -200,22 +204,25 @@ describe('useInputHistoryStore', () => {
 
     it('should deduplicate across session boundaries', async () => {
       const mockLogger = {
-        getPreviousUserMessages: vi.fn().mockResolvedValue(['old2', 'old1']), // newest first
+        getPreviousUserMessages: vi.fn().mockResolvedValue(['old2', 'old1']), // newest first（新しい順です。）
       };
 
       const { result } = await renderHook(() => useInputHistoryStore());
 
       // Initialize with past session
+      // 過去のセッションで初期化します。
       await act(async () => {
         await result.current.initializeFromLogger(mockLogger);
       });
 
       // Add current session inputs
+      // 現在のセッションの入力を追加します。
       act(() => {
-        result.current.addInput('old2'); // Same as last past session message
+        result.current.addInput('old2'); // Same as last past session message（過去のセッションの最後のメッセージと同じです。）
       });
 
       // Should deduplicate across session boundary
+      // セッションの境界をまたいで重複が取り除かれるはずです。
       expect(result.current.inputHistory).toEqual(['old1', 'old2']);
 
       act(() => {
@@ -229,7 +236,7 @@ describe('useInputHistoryStore', () => {
       const mockLogger = {
         getPreviousUserMessages: vi
           .fn()
-          .mockResolvedValue(['message2', 'message1', 'message2']), // newest first with non-consecutive duplicate
+          .mockResolvedValue(['message2', 'message1', 'message2']), // newest first with non-consecutive duplicate（新しい順で、離れた位置に重複があります。）
       };
 
       const { result } = await renderHook(() => useInputHistoryStore());
@@ -239,6 +246,7 @@ describe('useInputHistoryStore', () => {
       });
 
       // Non-consecutive duplicates should be preserved
+      // 離れた位置にある重複は残るはずです。
       expect(result.current.inputHistory).toEqual([
         'message2',
         'message1',
@@ -250,23 +258,25 @@ describe('useInputHistoryStore', () => {
       const { result } = await renderHook(() => useInputHistoryStore());
 
       // Add multiple messages with duplicates
+      // 重複を含む複数のメッセージを追加します。
       act(() => {
         result.current.addInput('hello');
       });
       act(() => {
-        result.current.addInput('hello'); // consecutive duplicate
+        result.current.addInput('hello'); // consecutive duplicate（直前と同じメッセージです。）
       });
       act(() => {
         result.current.addInput('world');
       });
       act(() => {
-        result.current.addInput('world'); // consecutive duplicate
+        result.current.addInput('world'); // consecutive duplicate（直前と同じメッセージです。）
       });
       act(() => {
-        result.current.addInput('hello'); // non-consecutive duplicate
+        result.current.addInput('hello'); // non-consecutive duplicate（離れた位置にあるメッセージと重複します。）
       });
 
       // Should have deduplicated consecutive ones
+      // 連続していた重複が除かれているはずです。
       expect(result.current.inputHistory).toEqual(['hello', 'world', 'hello']);
     });
 
@@ -274,7 +284,7 @@ describe('useInputHistoryStore', () => {
       const mockLogger = {
         getPreviousUserMessages: vi
           .fn()
-          .mockResolvedValue(['newest', 'middle', 'oldest']), // newest first
+          .mockResolvedValue(['newest', 'middle', 'oldest']), // newest first（新しい順です。）
       };
 
       const { result } = await renderHook(() => useInputHistoryStore());
@@ -284,6 +294,7 @@ describe('useInputHistoryStore', () => {
       });
 
       // Add current session messages
+      // 現在のセッションのメッセージを追加します。
       act(() => {
         result.current.addInput('current1');
       });
@@ -292,6 +303,7 @@ describe('useInputHistoryStore', () => {
       });
 
       // Should maintain oldest-first order
+      // 古い順が維持されるはずです。
       expect(result.current.inputHistory).toEqual([
         'oldest',
         'middle',

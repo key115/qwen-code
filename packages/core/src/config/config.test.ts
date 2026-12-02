@@ -50,13 +50,13 @@ import {
 import { GOAL_DEFAULT_TOKEN_BUDGET } from '../goals/goal-protocol.js';
 import { getModelPreferenceKey } from '../models/model-preferences.js';
 
-/** The surfaces the kernel is on for when nothing sets it. */
+/** The surfaces the kernel is on for when nothing sets it. （明示設定がないときにカーネルが有効になる入口。） */
 const KERNEL_BY_DEFAULT: ReadonlySet<AgentLoopSurface> = new Set([
   'headless',
   'ink',
 ]);
 
-/** The surfaces the shared loop is on for when nothing sets it. */
+/** The surfaces the shared loop is on for when nothing sets it. （明示設定がないときに共有ループが有効になる入口。） */
 const ON_BY_DEFAULT: ReadonlySet<AgentLoopSurface> = new Set([
   'headless',
   'acp',
@@ -157,6 +157,9 @@ import { resolveModelConfig } from '../models/modelConfigResolver.js';
  * A settled registration for the shared record, the shape
  * `registerSession` reports. Every test here models a process holding one
  * session; the slot only differs for a process hosting several.
+ *
+ * 日本語
+ * 共有レコードについて登録が完了した状態。`registerSession` が返す形式と同じ。このテスト群は一つのセッションを持つプロセスを再現するため、枠の違いは複数セッションをホストするときだけ生じる。
  */
 function sharedRegistration(
   registered = true,
@@ -226,12 +229,16 @@ vi.mock('node:fs', async (importOriginal) => {
   };
   return {
     ...mocked,
-    default: mocked, // Required for ESM default imports (import fs from 'node:fs')
+    default: mocked, // Required for ESM default imports (import fs from 'node:fs')（ESM のデフォルトインポート（import fs from 'node:fs'）で必要。）
   };
 });
 
 // This Config suite uses a synthetic filesystem. Archive exclusion and
 // generation checks are covered on disk by session-archive-write-fence.test.ts.
+//
+// 日本語
+// この Config のテストは模擬ファイルシステムを使う。
+// アーカイブの除外と世代確認は、session-archive-write-fence.test.ts が実ファイルで検証する。
 vi.mock('../services/session-archive-write-fence.js', () => ({
   acquireSessionArchiveWriteLock: vi.fn(async () => ({
     assertHeld: vi.fn(),
@@ -268,6 +275,9 @@ vi.mock('../memory/scan.js', async (importOriginal) => ({
 }));
 
 // Mock dependencies that might be called during Config construction or createServerConfig
+//
+// 日本語
+// Config の構築や createServerConfig から呼び出される可能性のある依存先をモック化する。
 vi.mock('../tools/tool-registry', () => {
   const ToolRegistryMock = vi.fn();
   ToolRegistryMock.prototype.registerTool = vi.fn();
@@ -277,7 +287,7 @@ vi.mock('../tools/tool-registry', () => {
   ToolRegistryMock.prototype.ensureTool = vi.fn();
   ToolRegistryMock.prototype.warmAll = vi.fn();
   ToolRegistryMock.prototype.discoverAllTools = vi.fn();
-  ToolRegistryMock.prototype.getAllTools = vi.fn(() => []); // Mock methods if needed
+  ToolRegistryMock.prototype.getAllTools = vi.fn(() => []); // Mock methods if needed（必要に応じてメソッドをモック化する。）
   ToolRegistryMock.prototype.getAllToolNames = vi.fn(() => []);
   ToolRegistryMock.prototype.getTool = vi.fn();
   ToolRegistryMock.prototype.getFunctionDeclarations = vi.fn(() => []);
@@ -288,6 +298,13 @@ vi.mock('../tools/tool-registry', () => {
   // ToolRegistry instance so tests can inspect it via
   // `(registry as unknown as { __mcpManagerMock }).__mcpManagerMock`
   // (escape hatch — production code reads it via `getMcpClientManager`).
+  //
+  // 日本語
+  // PR 14b の修正（Codex のラウンド4）。マネージャーのスタブをインスタンスごとに作り、
+  // 統合テストがそれぞれのコールバックの設定を確認できるようにする。
+  // モックのコンストラクターが新しい `__mcpManagerMock` を
+  // ToolRegistry インスタンスごとに付け、テストから見られるようにする。
+  // テスト専用の参照口。本番コードは `getMcpClientManager` から取得する。
   ToolRegistryMock.mockImplementation(function (this: {
     __mcpManagerMock: {
       setOnBudgetEvent: Mock;
@@ -300,6 +317,12 @@ vi.mock('../tools/tool-registry', () => {
       // at the tail of `initialize`) doesn't crash on missing method.
       // Test cares only about the `setOnBudgetEvent` wiring; discovery
       // itself is a no-op here.
+      //
+      // 日本語
+      // `initialize` の末尾で始まる `Config.startMcpDiscoveryInBackground` が、
+      // 存在しないメソッドを呼んで失敗しないようにスタブを用意する。
+      // テストが確認するのは `setOnBudgetEvent` の設定だけ。
+      // 検出自体はここでは何もしない。
       discoverAllMcpToolsIncremental: vi.fn().mockResolvedValue(undefined),
     };
     return this;
@@ -330,6 +353,10 @@ vi.mock('../memory/store.js', () => ({
 vi.mock('../memory/indexer.js', async (importActual) => ({
   // Keep the real exports (notably TeamMemoryRootSecurityError, which the sync
   // gate distinguishes via instanceof) and override only the rebuild.
+  //
+  // 日本語
+  // 同期の判定が instanceof で識別する TeamMemoryRootSecurityError など、
+  // 実際のエクスポートは残し、再構築処理だけを上書きする。
   ...(await importActual<typeof import('../memory/indexer.js')>()),
   rebuildAutoMemoryIndexAtRoot: vi.fn().mockResolvedValue(null),
   rebuildManagedAutoMemoryIndex: vi.fn().mockResolvedValue(null),
@@ -395,6 +422,9 @@ vi.mock('../hooks/index.js', () => {
 });
 
 // Mock individual tools if their constructors are complex or have side effects
+//
+// 日本語
+// コンストラクターが複雑か副作用を持つ個々のツールをモック化する。
 vi.mock('../tools/ls', () => ({ LSTool: createToolMock('list_directory') }));
 vi.mock('../tools/read-file', () => ({
   ReadFileTool: createToolMock('read_file'),
@@ -422,7 +452,7 @@ vi.mock('../tools/read-many-files', () => ({
 }));
 vi.mock('../utils/memory-constants.js', () => ({
   setMemoryFilename: vi.fn(),
-  getCurrentMemoryFilename: vi.fn(() => 'QWEN.md'), // Mock the original filename
+  getCurrentMemoryFilename: vi.fn(() => 'QWEN.md'), // Mock the original filename（元のファイル名をモックで設定する。）
   getAllMemoryFilenames: vi.fn(() => ['QWEN.md', 'AGENTS.md']),
   DEFAULT_CONTEXT_FILENAME: 'QWEN.md',
 }));
@@ -488,6 +518,12 @@ vi.mock('../skills/skill-manager.js', () => {
   // CoreToolScheduler.executeSingleToolCall on every tool invocation).
   // Mocks return empty so no activation-side effects fire in tests that
   // exercise the scheduler.
+  //
+  // 日本語
+  // パス条件に応じてスキルを有効化するフック。
+  // CoreToolScheduler.executeSingleToolCall がツールの呼び出しごとに実行する。
+  // モックは空を返すため、スケジューラーを使うテストでも
+  // 有効化の副作用は起きない。
   SkillManagerMock.prototype.matchAndActivateByPath = vi
     .fn()
     .mockResolvedValue([]);
@@ -548,7 +584,7 @@ vi.mock('../models/model-catalog-refresh.js', () => ({
 
 type MemoryLoad = Awaited<ReturnType<typeof loadServerHierarchicalMemory>>;
 const PROJECT_RULES = '--- Context from: QWEN.md ---\nProject rules';
-/** A loadServerHierarchicalMemory result that loaded nothing unless overridden. */
+/** A loadServerHierarchicalMemory result that loaded nothing unless overridden. （上書きがなければ、何も読み込まなかったことを示す loadServerHierarchicalMemory の結果。） */
 const memoryLoad = (overrides: Partial<MemoryLoad> = {}): MemoryLoad => ({
   memoryContent: '',
   fileCount: 0,
@@ -559,17 +595,17 @@ const memoryLoad = (overrides: Partial<MemoryLoad> = {}): MemoryLoad => ({
   ...overrides,
 });
 
-/** Tool names handed to the mocked registry's eager registration, in order. */
+/** Tool names handed to the mocked registry's eager registration, in order. （レジストリのモックで即時登録に渡すツール名を、順番に並べたもの。） */
 const registeredToolNames = () =>
   vi
     .mocked(ToolRegistry.prototype.registerFactory)
     .mock.calls.map(([name]) => name);
-/** Tool names handed to the mocked registry's permission-deferred registration. */
+/** Tool names handed to the mocked registry's permission-deferred registration. （権限判定により遅延登録する処理へ渡す、モックのレジストリのツール名。） */
 const deferredToolNames = () =>
   vi
     .mocked(ToolRegistry.prototype.registerPermissionDeferredFactory)
     .mock.calls.map(([name]) => name);
-/** `names` holds every tool in `has` and none in `lacks`. */
+/** `names` holds every tool in `has` and none in `lacks`. （`names` は `has` のツールをすべて含み、`lacks` のツールは一つも含まない。） */
 const expectTools = (
   names: string[],
   has: readonly string[],
@@ -579,7 +615,7 @@ const expectTools = (
   for (const name of lacks) expect(names).not.toContain(name);
 };
 
-/** The per-instance MCP manager stub the ToolRegistry mock stamps on a registry. */
+/** The per-instance MCP manager stub the ToolRegistry mock stamps on a registry. （ToolRegistry のモックがレジストリに付ける、インスタンスごとの MCP マネージャーのスタブ。） */
 const mcpManagerOf = (config: Config) =>
   (
     config.getToolRegistry() as unknown as {
@@ -594,6 +630,9 @@ const mcpManagerOf = (config: Config) =>
  * Typed view of the private Config members tests reach into directly, so each
  * site does not spell out its own `as unknown as { ... }` cast. Fields that
  * tests only ever assign are `unknown` so any stand-in object is accepted.
+ *
+ * 日本語
+ * テストが直接触れる Config の非公開メンバーを型付きで参照し、各箇所で `as unknown as { ... }` を書かずに済むようにする。テストが代入にしか使わないフィールドは `unknown` にして、どんな代用オブジェクトも受け付ける。
  */
 type ConfigInternals = {
   initialized: boolean;
@@ -622,7 +661,7 @@ type ConfigInternals = {
 };
 const internals = (config: Config) => config as unknown as ConfigInternals;
 
-/** initialize() options that skip every optional subsystem. */
+/** initialize() options that skip every optional subsystem. （任意のサブシステムをすべて省く initialize() のオプション。） */
 const SKIP_LLM_INIT = { skipLlmInitialization: true } as const;
 const SKIP_ALL_INIT = {
   skipLlmInitialization: true,
@@ -632,7 +671,7 @@ const SKIP_ALL_INIT = {
   skipFileCheckpointing: true,
 } as const;
 
-/** Snapshot the named env vars; the returned function restores them. */
+/** Snapshot the named env vars; the returned function restores them. （指定された環境変数の値を保存する。返した関数でそれらを復元できる。） */
 function stashEnv(...keys: string[]): () => void {
   const saved = keys.map((key) => [key, process.env[key]] as const);
   return () => {
@@ -642,7 +681,7 @@ function stashEnv(...keys: string[]): () => void {
     }
   };
 }
-/** The smallest parameter set the standalone describes below build from. */
+/** The smallest parameter set the standalone describes below build from. （下の独立した describe が元にする、最小限のパラメーター。） */
 const MINIMAL_PARAMS: ConfigParameters = {
   targetDir: '.',
   debugMode: false,
@@ -650,7 +689,7 @@ const MINIMAL_PARAMS: ConfigParameters = {
   cwd: '.',
   chatRecording: false,
 };
-/** SKIP_ALL_INIT spelled with the deprecated Gemini option. */
+/** SKIP_ALL_INIT spelled with the deprecated Gemini option. （SKIP_ALL_INIT を、非推奨の Gemini オプションで指定したもの。） */
 const LEGACY_SKIP_ALL_INIT = {
   skipGeminiInitialization: true,
   skipHooks: true,
@@ -658,7 +697,7 @@ const LEGACY_SKIP_ALL_INIT = {
   skipSkillManager: true,
   skipFileCheckpointing: true,
 } as const;
-/** shutdown() options that touch neither telemetry nor the session writer. */
+/** shutdown() options that touch neither telemetry nor the session writer. （テレメトリーとセッションの書き込み側のどちらにも触れない shutdown() のオプション。） */
 const QUIET_SHUTDOWN = { shutdownTelemetry: false, skipSessionWriter: true };
 const STRICT_SHUTDOWN = { ...QUIET_SHUTDOWN, strictResourceCleanup: true };
 type ModelProviders = NonNullable<ConfigParameters['modelProvidersConfig']>;
@@ -666,6 +705,9 @@ type ModelProviders = NonNullable<ConfigParameters['modelProvidersConfig']>;
 /**
  * Report `dir` (after an optional first `initialDir` read) as the process
  * cwd while keeping the test process in its original directory.
+ *
+ * 日本語
+ * テストプロセスを元の作業ディレクトリに置いたまま、`dir` をプロセスの cwd として報告する。必要なら初回に `initialDir` を返す。
  */
 function mockProcessCwd(dir: string, initialDir?: string) {
   const chdirSpy = vi.spyOn(process, 'chdir').mockImplementation(() => {});
@@ -682,7 +724,7 @@ function mockProcessCwd(dir: string, initialDir?: string) {
   };
 }
 
-/** Send a hook execution request over the Config's message bus. */
+/** Send a hook execution request over the Config's message bus. （Config のメッセージバスでフック実行のリクエストを送る。） */
 const hookRequest = (
   config: Config,
   eventName: string,
@@ -703,7 +745,7 @@ const hookRequest = (
 type GeneratorSources = ReturnType<
   typeof resolveContentGeneratorConfigWithSources
 >['sources'];
-/** Make the content generator resolver hand back `config` verbatim. */
+/** Make the content generator resolver hand back `config` verbatim. （コンテンツジェネレーターの解決処理が `config` をそのまま返すようにする。） */
 const resolveGeneratorTo = (
   config: Partial<ContentGeneratorConfig>,
   sources: GeneratorSources = {},
@@ -712,7 +754,7 @@ const resolveGeneratorTo = (
     config: config as ContentGeneratorConfig,
     sources,
   });
-/** Make the resolver echo the requested auth type and generation config as `model`. */
+/** Make the resolver echo the requested auth type and generation config as `model`. （要求された認証種別と生成設定を、解決処理に `model` としてそのまま返させる。） */
 const resolveGeneratorModel = (model: string) =>
   vi
     .mocked(resolveContentGeneratorConfigWithSources)
@@ -726,7 +768,7 @@ type ModelRoute = NonNullable<
 const DASHSCOPE_URL = 'https://dashscope.aliyuncs.com/compatible-mode/v1';
 const IDEALAB_URL = 'https://idealab.alibaba-inc.com/api/anthropic';
 const OPENAI_URL = 'https://api.openai.com/v1';
-/** A modelProviders route; `name` defaults to the id. */
+/** A modelProviders route; `name` defaults to the id. （modelProviders の一つの経路。`name` の既定値は ID。） */
 const route = (
   id: string,
   baseUrl: string,
@@ -739,7 +781,7 @@ const idealabRoute = (id: string, extra?: Partial<ModelRoute>) =>
   route(id, IDEALAB_URL, 'IDEALAB_OPUS_API_KEY', extra);
 const openaiRoute = (id: string, extra?: Partial<ModelRoute>) =>
   route(id, OPENAI_URL, 'OPENAI_API_KEY', extra);
-/** A promise plus its settle functions, for holding an async step open. */
+/** A promise plus its settle functions, for holding an async step open. （非同期処理を保留するための Promise と、それを確定する関数。） */
 function deferred<T = void>() {
   let resolve!: (value: T) => void;
   let reject!: (reason: unknown) => void;
@@ -749,7 +791,7 @@ function deferred<T = void>() {
   });
   return { promise, resolve, reject };
 }
-/** Skill settings lists from plain name arrays. */
+/** Skill settings lists from plain name arrays. （名前の配列から組み立てたスキル設定の一覧。） */
 const skillLists = (
   enabled: string[],
   defaultDisabled: string[] = [],
@@ -759,7 +801,7 @@ const skillLists = (
   defaultDisabled: new Set(defaultDisabled),
   hardDisabled: new Set(hardDisabled),
 });
-/** A loaded, active extension named `name` carrying `skills`. */
+/** A loaded, active extension named `name` carrying `skills`. （`skills` を持つ、読み込み済みで有効な `name` という拡張機能。） */
 const extensionFixture = (
   name: string,
   skills: SkillConfig[] = [],
@@ -773,7 +815,7 @@ const extensionFixture = (
   contextFiles: [],
   skills,
 });
-/** Record one full, cacheable read of `file` with fixed fake stats. */
+/** Record one full, cacheable read of `file` with fixed fake stats. （固定の疑似ファイル情報を使い、`file` のキャッシュ可能な全体読み取りを一度記録する。） */
 const recordFakeRead = (
   cache: ReturnType<Config['getFileReadCache']>,
   file: string,
@@ -814,6 +856,9 @@ describe('bareEnabledGrantWarnings', () => {
       [],
     );
     // A bare entry that owns some registry identity enables that skill.
+    //
+    // 日本語
+    // 修飾なしの項目がレジストリの識別子と一致する場合は、そのスキルを有効にする。
     expect(
       bareEnabledGrantWarnings(lists(['pdf']), [rustPdf, { name: 'pdf' }]),
     ).toEqual([]);
@@ -990,6 +1035,11 @@ describe('bareDisablementBlocksQualifiedGrantWarnings', () => {
     // Following an add-back advice for the local skill would re-block the
     // opt-in under either-spelling matching and reprint this same warning,
     // so the advice must name the limitation instead of the entry.
+    //
+    // 日本語
+    // ローカルスキルの指定を戻す案内に従うと、どちらの名前も照合するため、
+    // 明示的に有効にしたスキルが再びブロックされ、同じ警告が出る。
+    // その項目を示すのではなく、制約を説明する必要がある。
     const advice = warn(
       ['rust:pdf'],
       ['pdf'],
@@ -1092,6 +1142,9 @@ describe('Server Config (config.ts)', () => {
   const MODEL = 'qwen3-coder-plus';
 
   // Default mock for canUseRipgrep to return true (tests that care about ripgrep will override this)
+  //
+  // 日本語
+  // canUseRipgrep の既定モックは true を返す。Ripgrep に依存するテストは上書きする。
   beforeEach(() => {
     vi.mocked(canUseRipgrep).mockResolvedValue(true);
   });
@@ -1119,10 +1172,10 @@ describe('Server Config (config.ts)', () => {
     usageStatisticsEnabled: false,
     overrideExtensions: [],
   };
-  /** A Config built from baseParams with the given parameter overrides. */
+  /** A Config built from baseParams with the given parameter overrides. （baseParams に指定の上書きを適用して作る Config。） */
   const makeConfig = (overrides: Partial<ConfigParameters> = {}) =>
     new Config({ ...baseParams, ...overrides });
-  /** makeConfig with the given overrides, already initialized with `options`. */
+  /** makeConfig with the given overrides, already initialized with `options`. （指定の上書きで makeConfig を呼び、`options` で初期化済みにしたもの。） */
   const initConfig = async (
     overrides: Partial<ConfigParameters> = {},
     options?: Parameters<Config['initialize']>[0],
@@ -1151,7 +1204,7 @@ describe('Server Config (config.ts)', () => {
       ).toEqual([{ name, description: name }]);
     }
   });
-  /** A recording Config in an ACP session opted in to the writer lease. */
+  /** A recording Config in an ACP session opted in to the writer lease. （書き込みリースを明示的に使う ACP セッションで、記録を行う Config。） */
   const leasedConfig = (overrides: Partial<ConfigParameters> = {}) =>
     makeConfig({
       chatRecording: true,
@@ -1161,7 +1214,7 @@ describe('Server Config (config.ts)', () => {
     });
   const recordingConfig = (overrides: Partial<ConfigParameters> = {}) =>
     makeConfig({ chatRecording: true, ...overrides });
-  /** Rebuild the registry the way a subagent override does. */
+  /** Rebuild the registry the way a subagent override does. （サブエージェントの上書き処理と同じ方法でレジストリを再構築する。） */
   const rebuildForSubAgent = (config: Config) =>
     config.createToolRegistry(undefined, {
       skipDiscovery: true,
@@ -1176,14 +1229,14 @@ describe('Server Config (config.ts)', () => {
   const projectHooks = {
     PostToolUse: [{ hooks: [{ type: 'command', command: 'echo project' }] }],
   };
-  /** Make createContentGenerator resolve a bare stub generator. */
+  /** Make createContentGenerator resolve a bare stub generator. （createContentGenerator を、最小限のジェネレータースタブで解決させる。） */
   const stubContentGenerator = () =>
     vi.mocked(createContentGenerator).mockResolvedValue({
       generateContent: vi.fn(),
       generateContentStream: vi.fn(),
       embedContent: vi.fn(),
     } as unknown as ContentGenerator);
-  /** A running background task entry for the background task registry. */
+  /** A running background task entry for the background task registry. （バックグラウンドタスクのレジストリにある、実行中タスクの項目。） */
   const backgroundTask = (
     agentId: string,
     description: string,
@@ -1563,6 +1616,11 @@ describe('Server Config (config.ts)', () => {
     // installProxyDispatcher: false keeps this test from pinning a
     // process-global undici dispatcher; the wiring under test (the two
     // constructor options reaching ExtensionManager) is unaffected.
+    //
+    // 日本語
+    // installProxyDispatcher: false により、このテストではプロセス全体の
+    // undici ディスパッチャーを設定しない。検証対象は
+    // 二つのコンストラクターオプションが ExtensionManager に届くことであり、影響を受けない。
     const config = new Config({
       ...baseParams,
       usageStatisticsEnabled: false,
@@ -1585,6 +1643,14 @@ describe('Server Config (config.ts)', () => {
     // (the telemetry-only Config), so without this case inverting the default
     // to `false` leaves the suite green while session traffic silently goes
     // direct (#12770 follow-up).
+    //
+    // 日本語
+    // 既存のセッション用 Config はすべてこの分岐を通り、
+    // `installProxyDispatcher` を渡さない。既定の動作により、LLM と MCP の通信に
+    // `settings.proxy` が使われる。このフラグを渡す二つの呼び出し元は、
+    // テレメトリー専用の Config 向けにどちらも `false` を渡す。このケースがなければ、
+    // 既定を `false` に逆転してもテストが通り、セッションの通信は通知なしで
+    // 直接接続になってしまう（#12770 の追加検証）。
     const { getGlobalDispatcher, setGlobalDispatcher, EnvHttpProxyAgent } =
       await import('undici');
     const { resetDispatcherCache } = await import(
@@ -1598,6 +1664,10 @@ describe('Server Config (config.ts)', () => {
       });
       // undici loads behind a dynamic import, so the install settles
       // asynchronously; `initialize()` awaits this same promise.
+      //
+      // 日本語
+      // undici は動的にインポートするため、登録は非同期に完了する。
+      // `initialize()` は同じ Promise を待つ。
       await (config as unknown as { proxyDispatcherReady?: Promise<void> })
         .proxyDispatcherReady;
 
@@ -1681,9 +1751,16 @@ describe('Server Config (config.ts)', () => {
 
       // The exemption suppresses asking, not the authority check: the
       // edited block never carries the previous block's approval.
+      //
+      // 日本語
+      // 例外は確認を省くだけで、権限の検査は残す。
+      // 編集後のブロックに以前のブロックの承認を引き継がせない。
       expect(config.getProjectHooks()).toBeUndefined();
 
       // The caller re-applies a genuine decision for the new block.
+      //
+      // 日本語
+      // 呼び出し側が新しいブロックに対する実際の承認結果を再適用する。
       config.setProjectHooksPendingApproval(false);
       expect(config.getProjectHooks()).toBe(edited);
     });
@@ -1713,6 +1790,11 @@ describe('Server Config (config.ts)', () => {
       // Feature on + untrusted: the settings layer passes no execution
       // block and pending=false ("nothing to approve"). The listing must
       // still show the configured hooks as trust-withheld.
+      //
+      // 日本語
+      // 信頼機能はオンでフォルダーは未信頼。設定層は実行用ブロックを渡さず、
+      // pending=false（承認対象なし）を渡す。それでも一覧では、
+      // 設定済みのフックが信頼判定によって止められていることを示す。
       const config = makeConfig({
         folderTrust: true,
         trustedFolder: false,
@@ -1767,6 +1849,10 @@ describe('Server Config (config.ts)', () => {
         expect(config.getProjectHooks()).toBe(projectHooks);
         // The registry loads the approved block; the listing must not add
         // a second, trust-disabled copy of the same hooks.
+        //
+        // 日本語
+        // レジストリは承認済みのブロックを読み込む。
+        // 一覧に同じフックを信頼判定で無効なものとして重ねて表示してはいけない。
         expect(config.getTrustWithheldProjectHooks()).toBeUndefined();
       },
     );
@@ -1781,6 +1867,9 @@ describe('Server Config (config.ts)', () => {
       expect(config.getProjectHooks()).toBeUndefined();
       expect(config.getTrustWithheldProjectHooks()).toBe(projectHooks);
       // The approval reason stays reachable even though trust also withholds.
+      //
+      // 日本語
+      // 信頼判定でも保留になる場合に、承認上の理由を参照できるようにする。
       expect(config.getWithheldProjectHooks()).toBe(projectHooks);
 
       config.setProjectHooksPendingApproval(true, true);
@@ -1928,6 +2017,11 @@ describe('Server Config (config.ts)', () => {
       // What the CLI handed Config before system hooks had their own channel:
       // a user settings hook, no workspace hooks, and the merged settings
       // (which then held only that user hook) as the legacy field.
+      //
+      // 日本語
+      // システムフックに専用の経路ができる前の CLI から Config への入力。
+      // ユーザー設定のフックがあり、ワークスペースのフックはなく、
+      // ユーザーフックだけのマージ済み設定を旧フィールドとして渡す。
       const lintHook = {
         PreToolUse: [
           {
@@ -1961,6 +2055,11 @@ describe('Server Config (config.ts)', () => {
         // The planner dedups by hook identity regardless of source, so the
         // double registration never doubled execution; this pins that the
         // change above does not alter how many times the hook runs.
+        //
+        // 日本語
+        // 実行計画の組み立てでは、フックの由来によらず識別情報で重複を取り除く。
+        // 登録が二重でも実行は二重にならない。上の変更で
+        // フックの実行回数が変わらないことを確かめる。
         const registry = await registryFor({
           userHooks: lintHook,
           hooks: lintHook,
@@ -1978,6 +2077,11 @@ describe('Server Config (config.ts)', () => {
         // A Config built from merged settings alone still registers the hook
         // under both the user and project sources. The planner is what keeps
         // that from running it twice.
+        //
+        // 日本語
+        // マージ済み設定だけから作る Config は、引き続きフックを
+        // ユーザーとプロジェクトの両方の由来で登録する。
+        // 実行計画の組み立てで、二重に動かないようにする。
         const registry = await registryFor({
           folderTrust: true,
           trustedFolder: true,
@@ -2208,6 +2312,10 @@ describe('Server Config (config.ts)', () => {
       config.onMessageBusChange(() => {
         // Created while notified, so the only chance to handle it is the
         // caller's: nothing else attaches a handler before it settles.
+        //
+        // 日本語
+        // 通知の最中に作られるので、完了までに処理を設定できるのは
+        // 呼び出し元だけ。ほかにハンドラーを取り付ける処理はない。
         const rejection = Promise.reject(new Error('async observer broke'));
         catchSpy = vi.spyOn(rejection, 'catch') as unknown as ReturnType<
           typeof vi.fn
@@ -2249,6 +2357,10 @@ describe('Server Config (config.ts)', () => {
 
       // Once from its own registration, which sees the bus already set; the
       // announcement in progress must not reach it a second time.
+      //
+      // 日本語
+      // 登録時にすでに設定されたバスを認識するので、一度呼び出される。
+      // 進行中の通知から二回目が届いてはいけない。
       expect(late).toHaveBeenCalledTimes(1);
     });
 
@@ -2280,6 +2392,11 @@ describe('Server Config (config.ts)', () => {
     // The pure generators are unit-tested above; these pin the wiring —
     // initialize() must consume the provider and surface its warnings, or a
     // refactor that drops the block stays green.
+    //
+    // 日本語
+    // 上では副作用のない生成関数を単体で検証した。ここでは連携を検証する。
+    // initialize() は提供関数を使って警告を表示する必要がある。
+    // そうしなければブロックを消すリファクタリングでもテストが通ってしまう。
     const initializeWithLists = async (
       lists: SkillSettingsLists,
       disabledSkillNamesProvider: () => ReadonlySet<string> = () =>
@@ -2322,6 +2439,11 @@ describe('Server Config (config.ts)', () => {
       // The pure function is pinned above; this pins the caller half: the
       // default-off set initialize() collects must carry registry names,
       // or the pair warning goes silent while the skill stays off.
+      //
+      // 日本語
+      // 上では純粋関数を検証した。ここでは呼び出し側を確認する。
+      // initialize() が集める既定で無効な集合はレジストリ名を保持する必要がある。
+      // そうでなければスキルが無効のままなのに、設定の組に対する警告は出ない。
       vi.mocked(SkillManager.prototype.listSkills).mockResolvedValueOnce([
         {
           name: 'rust:pdf',
@@ -2333,6 +2455,10 @@ describe('Server Config (config.ts)', () => {
       const config = makeConfig({
         // baseParams pins overrideExtensions to []; lift it so the mocked
         // loaded extension reaches getExtensions() and feeds the caller.
+        //
+        // 日本語
+        // baseParams は overrideExtensions を [] に固定する。ここでは解除し、
+        // モックした拡張機能が getExtensions() を通って呼び出し側に届くようにする。
         overrideExtensions: undefined,
         skillSettingsListsProvider: () => skillLists(['pdf'], ['pdf']),
       });
@@ -2419,6 +2545,11 @@ describe('Server Config (config.ts)', () => {
     // A renamed extension skill: the registry spells it with its owner, the
     // manifest and the workspace extension-skill store still spell it as
     // authored. Both views must resolve to the same skill.
+    //
+    // 日本語
+    // 改名した拡張スキル。レジストリは所有元を含む名前を使う。
+    // マニフェストとワークスペースの拡張スキルの保存先は、
+    // 定義時の名前のまま。どちらも同じスキルに解決される必要がある。
     const qualified = {
       ...skill,
       name: 'suite:Review',
@@ -2431,6 +2562,9 @@ describe('Server Config (config.ts)', () => {
     expect(config.isSkillEnabled(qualified)).toBe(true);
 
     // Restriction: either spelling blocks it.
+    //
+    // 日本語
+    // 制限はどちらの名前でも適用する。
     disabled.add('review');
     expect(config.isSkillEnabled(qualified)).toBe(false);
     disabled.clear();
@@ -2439,6 +2573,10 @@ describe('Server Config (config.ts)', () => {
 
     // Grant: only the registry identity opens it. A legacy bare entry does
     // not, because an unrelated rename must not hand out capability.
+    //
+    // 日本語
+    // 有効化の許可ではレジストリの識別子だけが一致する。
+    // 無関係な改名で権限を付与してはいけないため、旧い修飾なしの項目では有効にならない。
     disabled.clear();
     state.defaultEnabled = false;
     enabled.add('review');
@@ -2448,6 +2586,10 @@ describe('Server Config (config.ts)', () => {
 
     // The store is keyed by the authored name, so a default declared by the
     // extension author still applies to the renamed skill.
+    //
+    // 日本語
+    // 保存先は定義時の名前をキーにするため、
+    // 拡張の作成者が宣言した既定値は改名後のスキルにも適用する。
     enabled.clear();
     state.defaultEnabled = false;
     state.workspaceEnabled = null;
@@ -2470,6 +2612,9 @@ describe('Server Config (config.ts)', () => {
       expect(getSessionProjectDir(sessionId)).toBeDefined();
       await config.shutdown();
       // In daemon mode this is what stops the map growing per session.
+      //
+      // 日本語
+      // デーモンモードで、セッションごとにマップが増え続けることを防ぐ処理。
       expect(getSessionProjectDir(sessionId)).toBeUndefined();
     });
 
@@ -2493,6 +2638,11 @@ describe('Server Config (config.ts)', () => {
       // loadCliConfig installs the client before initialization, so a session
       // that dies during startup (e.g. daemon admission rejects it) still owns
       // language servers; teardown must not skip them over `initialized`.
+      //
+      // 日本語
+      // loadCliConfig は初期化前にクライアントを設定する。
+      // そのため、デーモンに拒否されるなどで起動中に終了したセッションも言語サーバーを持つ。
+      // `initialized` の状態を理由に終了処理を飛ばしてはいけない。
       const stop = vi.fn().mockResolvedValue(undefined);
       const config = makeConfig({ lspClient: { stop } as never });
       await config.shutdown();
@@ -2517,6 +2667,16 @@ describe('Server Config (config.ts)', () => {
   // afterwards. Bodies read the spy back via vi.mocked(fs.promises.appendFile):
   // vi.spyOn's generic-overload return type is not assignable to a typed
   // callback argument (TS2345). `logFile` turns the debug log file on first.
+  //
+  // 日本語
+  // デバッグのフォールバックを検証するテストに共通する分離処理。
+  // モジュール全体の vi.mock('node:fs') が上書きするのは同期 API だけ。
+  // スパイを付けない fs.promises は実際のグローバルデバッグディレクトリに書き込み得る。
+  // mkdir、appendFile、unlink、symlink、readlink など、フォールバックと別名に関わる操作は
+  // 一か所で監視し、テスト間で設定が食い違わないようにする。
+  // 実行後は環境とロガーの状態を復元する。本体からは vi.mocked(fs.promises.appendFile) でスパイを参照する。
+  // vi.spyOn の総称オーバーロードの戻り型は、型を指定したコールバック引数へ代入できない（TS2345）。
+  // `logFile` が先にデバッグログファイルを有効にする。
   async function withDebugFallbackIsolation(
     run: () => Promise<void>,
     logFile = false,
@@ -2544,7 +2704,7 @@ describe('Server Config (config.ts)', () => {
       restoreEnv();
     }
   }
-  /** Log `message` under `tag`; it must land in `toId`'s debug log, not `notToId`'s. */
+  /** Log `message` under `tag`; it must land in `toId`'s debug log, not `notToId`'s. （`tag` で `message` を記録する。`notToId` ではなく `toId` のデバッグログに届く必要がある。） */
   async function expectDebugRouted(
     tag: string,
     message: string,
@@ -2599,6 +2759,15 @@ describe('Server Config (config.ts)', () => {
     // anyway (the fallback holds a live reference); the claim is load-bearing
     // for RE-claiming after another Config (transcript replay, bootstrap) took
     // the fallback.
+    //
+    // 日本語
+    // 上の判定の逆方向を検証する。単一セッション CLI の /clear は
+    // sessionIdContext の外で Config のセッションを切り替える。
+    // プロセス全体のデバッグセッションが新しい ID に追従しないと、
+    // 切り替え後のログまで切り替え前のファイルに入る。
+    // 同じ Config を切り替えるだけなら、フォールバックが参照を保持するため自動で追従する。所有権の確保自体が重要なのは次の場合。
+    // 履歴再生や初期化用など、別の Config がフォールバックを取得した後に、
+    // 所有権を取り直す場合である。
     await withDebugFallbackIsolation(async () => {
       const rotatedSessionId = '7ba7b810-9dad-11d1-80b4-00c04fd430c8';
       const cliConfig = makeConfig({
@@ -2639,7 +2808,7 @@ describe('Server Config (config.ts)', () => {
     });
   });
 
-  /** Settings values the omni budget getters must treat as unset. */
+  /** Settings values the omni budget getters must treat as unset. （Omni の予算を返すゲッターが未設定として扱う値。） */
   const badBudgets = () =>
     [
       ['unset', undefined],
@@ -2686,6 +2855,10 @@ describe('Server Config (config.ts)', () => {
       ...badBudgets(),
       // Sub-day retention would gut the multi-process grace window the
       // GC's safety argument leans on — the schema promises minimum 1.
+      //
+      // 日本語
+      // 一日未満の保持期間では、複数プロセスの安全性を支える
+      // ガベージコレクションの猶予期間が短くなりすぎる。スキーマでは最小値を1としている。
       ['sub-day', 0.5],
     ])('retentionDays falls back to 14 on a %s setting', (_label, bad) => {
       const config = makeConfig({ omniStorageRetentionDays: bad });
@@ -2774,6 +2947,11 @@ describe('Server Config (config.ts)', () => {
     // The "rejects" rows pass the number-typed schema's `minimum: 1` via
     // /config but would make AbortSignal.timeout throw RangeError or degrade
     // to a 1ms timer.
+    //
+    // 日本語
+    // 「拒否する」行は、/config の数値型スキーマが定める `minimum: 1` を通過する。
+    // しかし AbortSignal.timeout に渡すと、RangeError を投げるか、
+    // 1ミリ秒のタイマーとして扱われてしまう。
     const rejects =
       'rejects values AbortSignal.timeout cannot take (fractional, over 2^31-1, non-finite)';
     const nonPositive =
@@ -2811,6 +2989,11 @@ describe('Server Config (config.ts)', () => {
     // The "rejects" rows: a hand-edited settings.json bypasses the schema and
     // can reach AbortSignal.timeout, which would throw RangeError or degrade
     // to a 1ms timer on these. Coerce to undefined → built-in default.
+    //
+    // 日本語
+    // 「拒否する」行では、手で編集した settings.json がスキーマ検証を経ずに
+    // AbortSignal.timeout まで届く。これらの値は RangeError か
+    // 1ミリ秒のタイマーになる。undefined に変換して、組み込みの既定値に戻す。
     const rejects =
       'rejects values AbortSignal.timeout cannot take (fractional, over 2^31-1, non-finite)';
     it.each`
@@ -2835,6 +3018,11 @@ describe('Server Config (config.ts)', () => {
     // Non-finite rows: JSON `1e309` parses to Infinity — must not disable the
     // recursion cap; NaN comparisons are always false — must not silently
     // block nesting.
+    //
+    // 日本語
+    // 有限でない値。JSON の `1e309` は Infinity に解析されるが、再帰の上限をなくしてはいけない。
+    // NaN との比較は常に false だが、通知なしで
+    // 入れ子を禁止してはいけない。
     it.each`
       title                                                          | params                            | expected
       ${'defaults to 5 when unset'}                                  | ${{}}                             | ${5}
@@ -2899,6 +3087,10 @@ describe('Server Config (config.ts)', () => {
       config.setSessionWorkflowEnabledProvider(() => enabled);
       // Subagent/teammate runtimes wrap the session Config in
       // Object.create(base) prototypes.
+      //
+      // 日本語
+      // サブエージェントとチームメイトのランタイムは、セッションの Config を
+      // Object.create(base) によるプロトタイプで包む。
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const wrapper = Object.create(config) as any;
 
@@ -2906,6 +3098,12 @@ describe('Server Config (config.ts)', () => {
       // sessionWorkflowPlanRevision on it — that would permanently shadow
       // the session-global base value once the gate flips on and a revision
       // is approved.
+      //
+      // 日本語
+      // 機能がオフのままラッパーから読んでも、そのラッパー独自の
+      // sessionWorkflowPlanRevision を作ってはいけない。
+      // そうすると機能がオンになりリビジョンが承認された後も、
+      // セッション全体の基底値を恒久的に覆い隠す。
       expect(wrapper.isSessionWorkflowEnabled()).toBe(false);
       expect(
         Object.prototype.hasOwnProperty.call(
@@ -2928,6 +3126,9 @@ describe('Server Config (config.ts)', () => {
       const config = planConfig();
       config.setSessionWorkflowPlanRevision(revision());
       // A revision bound while drafting carries no approval stamp.
+      //
+      // 日本語
+      // 下書き中に関連付けたリビジョンには、承認済みの印がない。
       expect(config.getSessionWorkflowPlanRevision()?.approved).toBeUndefined();
 
       config.setApprovalMode(ApprovalMode.DEFAULT, {
@@ -2967,6 +3168,11 @@ describe('Server Config (config.ts)', () => {
       // Per-agent Config wrappers carry their OWN approvalMode (e.g. an
       // `approvalMode: plan` subagent) while the revision is session-global.
       // Approval must come from the revision's stamp, not the wrapper's mode.
+      //
+      // 日本語
+      // エージェント別の Config ラッパーは独自の approvalMode を持つ。
+      // たとえば `approvalMode: plan` のサブエージェントがある一方、リビジョンはセッション全体に属する。
+      // 承認はラッパーのモードではなく、リビジョンにつけた印で判断する。
       const config = planConfig();
       config.setSessionWorkflowPlanRevision(revision());
       config.setApprovalMode(ApprovalMode.DEFAULT, {
@@ -2978,6 +3184,10 @@ describe('Server Config (config.ts)', () => {
       expect(wrapper.getApprovalMode()).toBe(ApprovalMode.PLAN);
       // The wrapper reads the session-global revision through the prototype
       // and sees the approval stamp despite its own PLAN mode.
+      //
+      // 日本語
+      // ラッパーはプロトタイプを通じてセッション全体のリビジョンを読み、
+      // 自身が PLAN モードでもその承認済みの印を参照できる。
       expect(wrapper.getSessionWorkflowPlanRevision()?.approved).toBe(true);
     });
   });
@@ -3122,6 +3332,10 @@ describe('Server Config (config.ts)', () => {
         const config = makeConfig();
         // The warning fires during construction, before any getter call,
         // and repeated getter calls do not re-emit it.
+        //
+        // 日本語
+        // 警告はゲッターの最初の呼び出しより先に、構築時に出る。
+        // ゲッターを繰り返し呼んでも再度警告しない。
         expect(config.getCronRecurringMaxAgeDays()).toBe(7);
         expect(config.getCronRecurringMaxAgeDays()).toBe(7);
         const cronWarnings = warnSpy.mock.calls.filter((call) =>
@@ -3192,6 +3406,9 @@ describe('Server Config (config.ts)', () => {
     const ANTHROPIC_URL = 'https://api.anthropic.com';
     const TOKEN_PLAN_URL = 'https://token-plan.example.com/v1';
     // Same id/provider/endpoint as the primary.
+    //
+    // 日本語
+    // メインモデルと ID、プロバイダー、エンドポイントが同じ。
     const primaryRow = {
       id: 'text-primary',
       authType: AuthType.USE_OPENAI,
@@ -3209,6 +3426,9 @@ describe('Server Config (config.ts)', () => {
       baseUrl: PRIMARY_URL,
     };
     // Primary is text-only and lives on the 'openai' provider.
+    //
+    // 日本語
+    // メインモデルはテキスト専用で、'openai' プロバイダーを使う。
     const stubProvider = (config: Config, models: unknown[]) => {
       vi.spyOn(config, 'getModel').mockReturnValue('text-primary');
       vi.spyOn(config, 'getContentGeneratorConfig').mockReturnValue({
@@ -3219,7 +3439,7 @@ describe('Server Config (config.ts)', () => {
         models as never,
       );
     };
-    /** A Config pinned to `visionModel` (or unpinned) over the given routes. */
+    /** A Config pinned to `visionModel` (or unpinned) over the given routes. （指定の経路があり、`visionModel` の固定指定を設定するか、未指定にした Config。） */
     const bridgeFor = (visionModel: string | undefined, models: unknown[]) => {
       const config = makeConfig(
         visionModel === undefined ? {} : { visionModel },
@@ -3247,6 +3467,10 @@ describe('Server Config (config.ts)', () => {
     it('falls back to same-provider auto-select when the explicit model is not configured', () => {
       // 'ghost-model' isn't configured, so the explicit pin is ignored and the
       // same-provider candidate is auto-picked instead.
+      //
+      // 日本語
+      // 'ghost-model' は設定されていないので明示指定を無視し、
+      // 同じプロバイダーの候補を自動選択する。
       expect(
         bridgeFor('ghost-model', [
           vlSameProvider,
@@ -3263,6 +3487,10 @@ describe('Server Config (config.ts)', () => {
     it('honors an authType-qualified visionModel against the matching provider only', () => {
       // Same model id on two providers; the 'anthropic:' qualifier must bind to
       // the anthropic row, not the same-provider openai one.
+      //
+      // 日本語
+      // 二つのプロバイダーでモデル ID が同じ。'anthropic:' の修飾で、
+      // メインモデルと同じ OpenAI 側ではなく Anthropic の項目を選ぶ。
       const config = bridgeFor('anthropic:vl-shared', [
         openaiVl('vl-shared'),
         {
@@ -3330,6 +3558,10 @@ describe('Server Config (config.ts)', () => {
     it('falls back to auto-select on a malformed visionModel selector instead of throwing', () => {
       // 'openai:' is a known authType with no model id — resolveModelId throws,
       // and the guard must swallow it rather than take down every image request.
+      //
+      // 日本語
+      // 'openai:' は既知の authType だがモデル ID がないため、resolveModelId は例外を投げる。
+      // 画像リクエストをすべて失敗させず、判定側が例外を処理する必要がある。
       const config = bridgeFor('openai:', [vlSameProvider]);
       expect(() => config.getDefaultVisionBridgeModel()).not.toThrow();
       expect(config.getDefaultVisionBridgeModel()).toEqual(sameProviderRoute);
@@ -3352,6 +3584,13 @@ describe('Server Config (config.ts)', () => {
       // purpose. The provider-aware primary guard must drop the pin and hand off
       // to same-provider auto-select rather than ever returning the primary.
       // Without the guard the pin would resolve straight back to primaryRow.
+      //
+      // 日本語
+      // メインモデル自体への固定指定は機能しない。画像ブリッジは
+      // テキスト専用のメインモデルを迂回するためのもので、そこへ送り返しては意味がない。
+      // プロバイダーを考慮する判定は固定指定を除き、
+      // メインモデルを返さず、同じプロバイダーでの自動選択へ進める。
+      // 判定がなければ固定指定がそのまま primaryRow に解決されてしまう。
       const config = bridgeFor('text-primary', [primaryRow, vlSameProvider]);
       expect(config.getDefaultVisionBridgeModel()).toEqual(sameProviderRoute);
     });
@@ -3367,14 +3606,23 @@ describe('Server Config (config.ts)', () => {
         vlSameProvider,
       ]);
       // Pinned first.
+      //
+      // 日本語
+      // 最初は固定指定を使う。
       expect(config.getDefaultVisionBridgeModel()).toEqual({
         id: 'anthropic:vl-anthropic',
         baseUrl: ANTHROPIC_URL,
       });
       // Cleared with '' — JSDoc promises a fall back to auto-select.
+      //
+      // 日本語
+      // 空文字列で解除する。JSDoc にあるとおり自動選択へ戻る。
       config.setVisionModel('');
       expect(config.getDefaultVisionBridgeModel()).toEqual(sameProviderRoute);
       // undefined clears too.
+      //
+      // 日本語
+      // undefined でも解除する。
       config.setVisionModel('vl-anthropic');
       config.setVisionModel(undefined);
       expect(config.getDefaultVisionBridgeModel()).toEqual(sameProviderRoute);
@@ -3384,6 +3632,10 @@ describe('Server Config (config.ts)', () => {
   describe('getModelFallbacks', () => {
     // 'returns a readonly array': the returned array should be readonly
     // (TypeScript enforces this, but verify the reference is stable).
+    //
+    // 日本語
+    // 「読み取り専用の配列を返す」。返す配列は読み取り専用である必要がある。
+    // 型は TypeScript が検証するが、同じ参照を返し続けることも確かめる。
     it.each`
       title                                                | params                                                                                 | expected
       ${'returns empty array by default when unset'}       | ${{}}                                                                                  | ${[]}
@@ -3405,6 +3657,9 @@ describe('Server Config (config.ts)', () => {
   /**
    * Run `body` against a checkpointing Config in a temp project whose chat
    * recorder only captures file history snapshots (cloned into `recorded`).
+   *
+   * 日本語
+   * 一時プロジェクトでチェックポイントを有効にした Config を使って `body` を実行する。チャットのレコーダーはファイル履歴のスナップショットだけを取得し、複製を `recorded` に保存する。
    */
   async function withFileHistory(
     params: Partial<ConfigParameters>,
@@ -3487,7 +3742,7 @@ describe('Server Config (config.ts)', () => {
         network: 'closed' as const,
       },
     });
-    /** The tools a sandboxed session admits, in registration order. */
+    /** The tools a sandboxed session admits, in registration order. （サンドボックス内のセッションで利用可能なツールを登録順に並べたもの。） */
     const ADMITTED_TOOLS = [
       ToolNames.SHELL,
       ToolNames.TASK_STOP,
@@ -3499,7 +3754,7 @@ describe('Server Config (config.ts)', () => {
       ToolNames.GLOB,
       ToolNames.LS,
     ];
-    /** Run `body` with the sandbox probe rejecting with `failure` (or resolving). */
+    /** Run `body` with the sandbox probe rejecting with `failure` (or resolving). （サンドボックスの確認が `failure` で失敗するか成功する条件で、`body` を実行する。） */
     async function withProbe(failure: Error, body: () => Promise<void>) {
       const probe = vi
         .spyOn(sandboxPolicy, 'probeShellSandbox')
@@ -3710,6 +3965,10 @@ describe('Server Config (config.ts)', () => {
       expect(child.getCwd()).toBe('/tmp/derived');
       // The constructor resolves targetDir, so on win32 the POSIX fixture
       // spelling comes back drive-qualified — compare the resolved form.
+      //
+      // 日本語
+      // コンストラクターが targetDir を解決する。Win32 では POSIX のフィクスチャのパスに
+      // ドライブが付くため、解決後の形式で比較する。
       expect(parent.getCwd()).toBe(path.resolve(baseParams.targetDir));
       expect(Object.getPrototypeOf(child)).toBe(parent);
     });
@@ -3723,7 +3982,7 @@ describe('Server Config (config.ts)', () => {
     });
 
     const ignoreFiles = () => ({ customIgnoreFiles: ['.cursorignore'] });
-    /** `child` rebinds every workspace read to `dir`; `parent` keeps its own. */
+    /** `child` rebinds every workspace read to `dir`; `parent` keeps its own. （`child` はワークスペースに関するすべての読み取りを `dir` へ切り替える。`parent` は自分の設定を保つ。） */
     const expectRebound = (child: Config, parent: Config, dir: string) => {
       expect(child.getTargetDir()).toBe(dir);
       expect(child.getCwd()).toBe(dir);
@@ -3743,6 +4002,11 @@ describe('Server Config (config.ts)', () => {
       // getWorkingDir() returns the raw stored cwd (the constructor resolves
       // only targetDir), so this must NOT path.resolve(): that broke both
       // tests on windows-latest, where resolve('/tmp') is drive-qualified.
+      //
+      // 日本語
+      // getWorkingDir() は保存した未解決の cwd を返す。コンストラクターが解決するのは
+      // targetDir だけなので、ここで path.resolve() を使ってはいけない。
+      // windows-latest では resolve('/tmp') にドライブが付き、両方のテストが失敗した。
       expect(parent.getWorkingDir()).toBe('/tmp');
     };
 
@@ -3791,7 +4055,7 @@ describe('Server Config (config.ts)', () => {
     });
 
     const OWNERSHIP_ERROR = 'Session write ownership could not be verified.';
-    /** Spies for parent-owned resources a derived Config must never touch. */
+    /** Spies for parent-owned resources a derived Config must never touch. （派生 Config が触れてはいけない、親が所有するリソースのスパイ。） */
     const resourceSpies = () => ({
       stop: vi.fn().mockResolvedValue(undefined),
       beginClose: vi.fn(),
@@ -3804,7 +4068,7 @@ describe('Server Config (config.ts)', () => {
     const expectUntouched = (...spies: Mock[]) => {
       for (const spy of spies) expect(spy).not.toHaveBeenCalled();
     };
-    /** Every canonical lifecycle operation refuses to run on `child`. */
+    /** Every canonical lifecycle operation refuses to run on `child`. （正規のライフサイクル操作は、`child` ではすべて拒否される。） */
     const expectLifecycleRefused = async (child: Config) => {
       expect(() => child.startNewSession()).toThrow(
         'Derived Configs cannot start new sessions',
@@ -4305,7 +4569,7 @@ describe('Server Config (config.ts)', () => {
   describe('MCP hot-reload (sub-task 3)', () => {
     const srvA: MCPServerConfig = { command: 'a' };
     const srvB: MCPServerConfig = { command: 'b' };
-    /** An initialized Config serving `a`, with its reconcile passes cleared. */
+    /** An initialized Config serving `a`, with its reconcile passes cleared. （`a` を提供する初期化済み Config。これまでの再構成処理の記録は消去済み。） */
     const initializedWithA = async () => {
       const config = makeConfig({ mcpServers: { a: srvA } });
       await config.initialize();
@@ -4313,7 +4577,7 @@ describe('Server Config (config.ts)', () => {
       passes.mockClear();
       return { config, passes };
     };
-    /** A Config configured with `servers` and reconciled once against them. */
+    /** A Config configured with `servers` and reconciled once against them. （`servers` で構成され、それに対して一度再構成された Config。） */
     const reconciledWith = async (servers: Record<string, MCPServerConfig>) => {
       const config = makeConfig({ mcpServers: servers });
       await config.reinitializeMcpServers({ ...servers });
@@ -4324,6 +4588,9 @@ describe('Server Config (config.ts)', () => {
       const config = await initConfig({ mcpServers: { a: srvA } });
 
       // addMcpServers would throw post-init; setMcpServers must not.
+      //
+      // 日本語
+      // 初期化後の addMcpServers は例外になるが、setMcpServers は例外になってはいけない。
       config.setMcpServers({ b: srvB });
 
       const settingsLayer = config.getSettingsMcpServers();
@@ -4334,6 +4601,9 @@ describe('Server Config (config.ts)', () => {
     it('reinitializeMcpServers is a safe no-op before initialize()', async () => {
       const config = makeConfig();
       // No tool registry yet — must not throw and must not connect.
+      //
+      // 日本語
+      // ツールレジストリはまだない。例外を投げず、接続もしない。
       await expect(
         config.reinitializeMcpServers({ a: srvA }),
       ).resolves.toBeUndefined();
@@ -4344,14 +4614,23 @@ describe('Server Config (config.ts)', () => {
       const config = makeConfig({ mcpServers: { a: srvA, b: srvB } });
 
       // Drop `a` → tracked as recently removed.
+      //
+      // 日本語
+      // `a` を取り除いた結果、最近削除したサーバーとして追跡する。
       await config.reinitializeMcpServers({ b: srvB });
       expect(config.getRecentlyRemovedMcpServers()).toEqual(['a']);
 
       // Drop `b` too → both tracked.
+      //
+      // 日本語
+      // `b` も取り除き、両方を追跡する。
       await config.reinitializeMcpServers({});
       expect(config.getRecentlyRemovedMcpServers().sort()).toEqual(['a', 'b']);
 
       // Re-add `a` → it self-heals out of the set; `b` stays removed.
+      //
+      // 日本語
+      // `a` を再追加すると自動で集合から消える。`b` は削除済みのまま。
       await config.reinitializeMcpServers({ a: srvA });
       expect(config.getRecentlyRemovedMcpServers()).toEqual(['b']);
     });
@@ -4363,6 +4642,12 @@ describe('Server Config (config.ts)', () => {
       // out `b`, which is still configured: not "removed", so the
       // tool-not-found path can name the right recovery (adjust mcp.allowed,
       // not "re-add the server").
+      //
+      // 日本語
+      // mcp.allowed の編集と同様に許可リストを `a` に絞ると、`b` を除外する。
+      // ただし `b` は設定済みであり、削除とは扱わない。
+      // ツールが見つからない処理は、適切な復旧方法として
+      // サーバーの再追加ではなく mcp.allowed の変更を案内できる。
       config.setAllowedMcpServers(['a']);
 
       expect(config.getRecentlyRemovedMcpServers()).not.toContain('b');
@@ -4381,9 +4666,15 @@ describe('Server Config (config.ts)', () => {
       );
 
       // Delete `a` from config → removed this session.
+      //
+      // 日本語
+      // 設定から `a` を削除すると、このセッションで削除したものとして扱う。
       await config.reinitializeMcpServers({ b: srvB, c: srvA });
       expect(config.getMcpServerUnavailableReason('a')).toBe('removed');
       // A never-configured name has no reason (falls through to generic).
+      //
+      // 日本語
+      // 一度も設定していない名前には理由がなく、汎用メッセージに進む。
       expect(config.getMcpServerUnavailableReason('ghost')).toBeUndefined();
     });
 
@@ -4401,6 +4692,10 @@ describe('Server Config (config.ts)', () => {
       const { config, passes } = await initializedWithA();
       // The first pass hangs until released, so the second call lands
       // mid-flight → coalesced, not a third pass.
+      //
+      // 日本語
+      // 最初の処理は解放されるまで待つ。その間に二回目の呼び出しを届かせ、
+      // 変更をまとめる。個別の三回目の処理は作らない。
       const pass = deferred();
       passes.mockImplementationOnce(() => pass.promise);
 
@@ -4410,6 +4705,9 @@ describe('Server Config (config.ts)', () => {
       await Promise.all([first, second]);
 
       // One in-flight pass + one drained follow-up = exactly 2 passes.
+      //
+      // 日本語
+      // 実行中の一回と、ためた変更を処理する一回で、合計が正確に二回になる。
       expect(passes).toHaveBeenCalledTimes(2);
     });
 
@@ -4417,6 +4715,9 @@ describe('Server Config (config.ts)', () => {
       const { config, passes } = await initializedWithA();
 
       // First pass fails — reinitialize must surface the error.
+      //
+      // 日本語
+      // 一回目が失敗する。reinitialize はエラーを呼び出し元へ伝える必要がある。
       passes.mockRejectedValueOnce(new Error('reconcile boom'));
       await expect(config.reinitializeMcpServers({ b: srvB })).rejects.toThrow(
         'reconcile boom',
@@ -4424,6 +4725,10 @@ describe('Server Config (config.ts)', () => {
 
       // The guard must have been reset in `finally`: the next call runs a
       // fresh pass instead of being silently coalesced/dropped.
+      //
+      // 日本語
+      // `finally` で実行中の印をリセットしているはずなので、
+      // 次の呼び出しを黙ってまとめたり捨てたりせず、新たな処理を実行する。
       await config.reinitializeMcpServers({ a: srvA });
       expect(passes).toHaveBeenCalledTimes(2);
     });
@@ -4432,6 +4737,10 @@ describe('Server Config (config.ts)', () => {
       const { config, passes } = await initializedWithA();
       // Pass 1 hangs until rejected; the second call arrives mid-flight and
       // is coalesced (sets the pending flag).
+      //
+      // 日本語
+      // 一回目は拒否するまで待つ。実行中に二回目が到着し、
+      // 変更をまとめるため保留フラグを設定する。
       const pass = deferred();
       passes.mockImplementationOnce(() => pass.promise);
       const first = config.reinitializeMcpServers({ b: srvB });
@@ -4440,11 +4749,20 @@ describe('Server Config (config.ts)', () => {
       await expect(first).rejects.toThrow('reconcile boom');
       // The coalesced caller awaits the shared in-flight pass, so it observes
       // the SAME failure rather than resolving before its change was applied.
+      //
+      // 日本語
+      // 変更をまとめられた呼び出し側は共有の実行中処理を待つ。
+      // 自身の変更が適用される前に成功せず、同じ失敗を受け取る。
       await expect(second).rejects.toThrow('reconcile boom');
 
       // The throw must have cleared the pending flag too: a later unrelated
       // reconcile runs EXACTLY ONE pass, not a stale drain pass left over from
       // the coalesced-then-aborted request.
+      //
+      // 日本語
+      // 例外が保留フラグも消している必要がある。後で無関係な再構成を実行すると、
+      // 失敗して中断した要求の後続処理を引き継がず、
+      // 正確に一回だけ動く。
       passes.mockClear();
       await config.reinitializeMcpServers({ a: srvA });
       expect(passes).toHaveBeenCalledTimes(1);
@@ -4453,6 +4771,9 @@ describe('Server Config (config.ts)', () => {
     it('a coalesced reconcile awaits the in-flight pass + its drain (does not resolve early)', async () => {
       const { config, passes } = await initializedWithA();
       // Pass 1 hangs until released; the second call lands mid-flight.
+      //
+      // 日本語
+      // 一回目は解放されるまで待ち、その最中に二回目の呼び出しが到着する。
       const pass = deferred();
       passes.mockImplementationOnce(() => pass.promise);
 
@@ -4466,6 +4787,10 @@ describe('Server Config (config.ts)', () => {
 
       // While pass 1 is in flight the coalesced caller must NOT have resolved:
       // it is chained onto the shared reconcile, so its change is not applied.
+      //
+      // 日本語
+      // 一回目の処理中に、まとめられた呼び出しの Promise は解決してはいけない。
+      // 共有の再構成に結び付いており、その変更はまだ反映されていない。
       await Promise.resolve();
       expect(secondResolved).toBe(false);
 
@@ -4473,6 +4798,9 @@ describe('Server Config (config.ts)', () => {
       await Promise.all([first, second]);
       expect(secondResolved).toBe(true);
       // pass 1 + exactly one drain (for the coalesced change) = 2 passes.
+      //
+      // 日本語
+      // 一回目と、まとめた変更を消化する一回で計二回。
       expect(passes).toHaveBeenCalledTimes(2);
     });
 
@@ -4552,6 +4880,9 @@ describe('Server Config (config.ts)', () => {
       ).toBeUndefined();
 
       // Clear allow-list so the excluded check is reached.
+      //
+      // 日本語
+      // 除外の判定まで進むよう、許可リストを消去する。
       config.setAllowedMcpServers(undefined);
       config.setExcludedMcpServers(['*chrome*']);
       expect(config.getMcpServerUnavailableReason('chrome')).toBe('excluded');
@@ -4642,7 +4973,7 @@ describe('Server Config (config.ts)', () => {
       restoreEnv();
     });
 
-    /** Set the soft, hard and critical threshold env vars, in that order. */
+    /** Set the soft, hard and critical threshold env vars, in that order. （注意、上限、重大のしきい値を示す環境変数を、その順に設定する。） */
     const setPressureEnv = (...ratios: string[]) =>
       ratios.forEach((ratio, i) => {
         process.env[MEMORY_PRESSURE_ENV_KEYS[i]] = ratio;
@@ -4745,6 +5076,9 @@ describe('Server Config (config.ts)', () => {
 
       config.getMemoryPressureMonitor()?.performCheck();
       // Critical tier has 4 async steps, need enough microtask drains
+      //
+      // 日本語
+      // 重大な段階には四つの非同期処理があるため、マイクロタスクを十分に消化する。
       for (let i = 0; i < 6; i++) await Promise.resolve();
       await new Promise<void>((resolve) => setImmediate(resolve));
       await Promise.resolve();
@@ -4765,7 +5099,7 @@ describe('Server Config (config.ts)', () => {
   });
 
   describe('startNewSession', () => {
-    /** Stub the registry's Skill tool; returns its clearLoadedSkills spy. */
+    /** Stub the registry's Skill tool; returns its clearLoadedSkills spy. （レジストリの Skill ツールをスタブ化し、clearLoadedSkills のスパイを返す。） */
     const stubSkillTool = (config: Config) => {
       const clearLoadedSkills = vi.fn();
       vi.spyOn(config.getToolRegistry(), 'getTool').mockImplementation(
@@ -4796,6 +5130,10 @@ describe('Server Config (config.ts)', () => {
 
       // Resuming the id the session already has is not a lifecycle transition,
       // but the resumed id still must not inherit the earlier skip.
+      //
+      // 日本語
+      // すでに開いている ID を再開するのはライフサイクルの遷移ではない。
+      // それでも、再開した ID に前回のスキップ状態を引き継いではいけない。
       discard.mockClear();
       config.startNewSession('replacement-session');
       expect(discard).toHaveBeenCalledWith(
@@ -4814,6 +5152,10 @@ describe('Server Config (config.ts)', () => {
 
       // A same-id resume replaces the conversation; the reused prompt id must
       // not inherit the outgoing turn's consumed mark.
+      //
+      // 日本語
+      // 同じ ID の再開でも会話は置き換わる。
+      // 再利用するプロンプト ID に、切り替え前のターンの使用済みマークを残してはいけない。
       config.startNewSession(config.getSessionId());
       const fresh = config.getModelAvailabilityService();
       expect(fresh).not.toBe(service);
@@ -4855,6 +5197,11 @@ describe('Server Config (config.ts)', () => {
       // The registry class is mocked in this file, so attach a stateful
       // review-map trio: the production site calls them optionally and the
       // assertion below observes the map, not the calls.
+      //
+      // 日本語
+      // ファイル内でレジストリクラスをモック化しているので、状態を持つ
+      // レビュー用マップの三つの操作を追加する。本番側は操作があれば呼ぶが、
+      // 下の検証で確認するのは、呼び出しの有無ではなくマップの状態。
       const registry = config.getToolRegistry()!;
       const reviews = new Map<string, string>();
       Object.assign(registry, {
@@ -4889,6 +5236,10 @@ describe('Server Config (config.ts)', () => {
     it("drops a skill's session allow rules at the session boundary", async () => {
       // `PermissionManager` outlives the swap, so without the purge a skill's
       // grant would keep auto-approving in a session that never loaded it.
+      //
+      // 日本語
+      // `PermissionManager` はセッションの切り替え後も残る。消去しなければ、
+      // スキルを一度も読み込んでいない新しいセッションでも、その許可により自動承認し続ける。
       const config = await initConfig({}, SKIP_ALL_INIT);
       const permissionManager = config.getPermissionManager()!;
       const gitPush = {
@@ -4913,6 +5264,10 @@ describe('Server Config (config.ts)', () => {
 
     // Subagents and every web_search call share the budget counter; a new
     // session starts with the full budget.
+    //
+    // 日本語
+    // サブエージェントを含むすべての web_search 呼び出しが同じ予算カウンターを使う。
+    // 新しいセッションは上限いっぱいの予算から始まる。
     it.each([
       [
         'resets the web search session budget at the session boundary',
@@ -4936,6 +5291,10 @@ describe('Server Config (config.ts)', () => {
     it('shares the web search session budget with derived configs', () => {
       // A derived Config is `Object.create(base)`: counting on it must reach
       // the base counter instead of shadowing it with an own property.
+      //
+      // 日本語
+      // 派生 Config は `Object.create(base)` で作る。
+      // 計数時には固有のプロパティで覆い隠さず、基底のカウンターを更新する必要がある。
       const config = makeConfig();
       const derived = deriveConfig(config);
 
@@ -5031,6 +5390,9 @@ describe('Server Config (config.ts)', () => {
       expect(finalize).not.toHaveBeenCalled();
       expect(flush).not.toHaveBeenCalled();
       // A rejected switch must leave the live session's lifecycle untouched.
+      //
+      // 日本語
+      // 切り替えが拒否された場合、実行中のセッションのライフサイクルに変化があってはならない。
       expect(logSessionEnd).not.toHaveBeenCalled();
       expect(logStartSession).not.toHaveBeenCalled();
     });
@@ -5086,6 +5448,11 @@ describe('Server Config (config.ts)', () => {
     // A transcript whose newest Goal record is a paused Goal. Restoring it
     // reads the record and writes nothing; what the deferred restore has to
     // get right is the ordering against the session writer.
+    //
+    // 日本語
+    // 最新のゴール記録が一時停止中の、トランスクリプト。
+    // 復元は記録を読み、何も書かない。保留中の復元で正しくする必要があるのは、
+    // セッションの書き込み側との実行順序。
     const pausedGoalSession = () =>
       sessionOf(
         goalRecord('paused-goal', 'pause', {
@@ -5102,7 +5469,7 @@ describe('Server Config (config.ts)', () => {
         }),
       );
 
-    /** A selective-restore projection whose only runtime record is an active Goal. */
+    /** A selective-restore projection whose only runtime record is an active Goal. （ランタイムの記録としてアクティブなゴール一つだけを持つ、選択的復元用の投影。） */
     const activeGoalProjection = () => {
       const record = resumedGoalSession('active').conversation.messages[0]!;
       return {
@@ -5120,7 +5487,7 @@ describe('Server Config (config.ts)', () => {
         },
       };
     };
-    /** Bind a Goal host that logs every started permit; returns the log. */
+    /** Bind a Goal host that logs every started permit; returns the log. （開始した許可をすべて記録するゴールホストを結び付け、その記録を返す。） */
     const bindRecordingHost = (config: Config) => {
       const started: GoalTurnPermit[] = [];
       config.bindGoalTurnHost({
@@ -5133,7 +5500,7 @@ describe('Server Config (config.ts)', () => {
     };
     const goalIds = (permits: GoalTurnPermit[]) =>
       permits.map((permit) => permit.goalId);
-    /** Create the 'ship' Goal on the session runtime; returns the runtime. */
+    /** Create the 'ship' Goal on the session runtime; returns the runtime. （セッションのランタイムに 'ship' ゴールを作成し、ランタイムを返す。） */
     const shipGoal = async (config: Config) => {
       const runtime = config.getGoalRuntime();
       await runtime.dispatch({ action: 'create', objective: 'ship' });
@@ -5153,6 +5520,14 @@ describe('Server Config (config.ts)', () => {
     // `restore()` cannot latch a lease-timing failure as `recoveryError` for
     // the whole session. Ordering is the deciding variable: the deferred
     // restore must land the goal rather than brick the runtime.
+    //
+    // 日本語
+    // 書き込みリースのあるセッションでは、レコーダーはリースを受け取るまで `inactive` で、
+    // すべての書き込みを拒否する。復元はリースを待つので、アクティブなゴールを復元してから
+    // 最初のターンでその判定に拒否されずに書き込める。
+    // `restore()` がリースのタイミングの失敗を `recoveryError` として
+    // セッション全体に固定することもない。重要なのは順序であり、
+    // 保留中の復元はランタイムを使用不能にせず、ゴールを復元する必要がある。
     it('waits for the session writer before restoring a Goal', async () => {
       const config = leasedConfig({ sessionData: pausedGoalSession() });
       const recorder = config.getChatRecordingService();
@@ -5171,6 +5546,9 @@ describe('Server Config (config.ts)', () => {
         },
       );
       // Flush microtasks: the pre-fix code had already rejected by here.
+      //
+      // 日本語
+      // マイクロタスクを消化する。修正前のコードはこの時点ですでに拒否していた。
       await Promise.resolve();
       await Promise.resolve();
       expect(settled).toBe(false);
@@ -5179,11 +5557,17 @@ describe('Server Config (config.ts)', () => {
         .spyOn(recorder, 'recordGoalState')
         .mockResolvedValue({} as ChatRecord);
       // Stands in for `activateChatRecording()` handing over the lease.
+      //
+      // 日本語
+      // `activateChatRecording()` がリースを渡す処理の代わり。
       vi.spyOn(recorder, 'hasWriteOwnership').mockReturnValue(true);
       internals(config).startPendingGoalRestore();
 
       const runtime = await ready;
       // Restoring reads the journal and writes nothing to it.
+      //
+      // 日本語
+      // 復元ではジャーナルを読むだけで、そこには何も書かない。
       expect(recordGoalState).not.toHaveBeenCalled();
       expect(runtime.getSnapshot().goal).toMatchObject({
         objective: 'ship the thing',
@@ -5191,6 +5575,10 @@ describe('Server Config (config.ts)', () => {
       });
       // Usable, not latched on `recoveryError`, which `assertOperational()`
       // would rethrow from every later beginTurn/dispatch/finishTurn.
+      //
+      // 日本語
+      // 使用可能で、`recoveryError` に固定されていない。同エラーがあれば `assertOperational()` が
+      // 以降の beginTurn、dispatch、finishTurn のたびに投げ直す。
       expect(() => runtime.beginTurn('turn-1')).not.toThrow();
     });
 
@@ -5264,6 +5652,10 @@ describe('Server Config (config.ts)', () => {
     it('refreshes the goal projection from the restored record on load', async () => {
       // Restore itself writes nothing; the projection backfill is what gives
       // a session journaled before the sidecar existed its sidebar marker.
+      //
+      // 日本語
+      // 復元自体は何も書かない。表示用の投影を補うことで、
+      // 補助ファイルの導入前に記録したセッションにもサイドバーの印が付く。
       const config = recordingConfig({
         sessionData: resumedGoalSession('paused'),
       });
@@ -5319,6 +5711,10 @@ describe('Server Config (config.ts)', () => {
     it("does not report a resumed session's recovered Goal again", async () => {
       // The restore broadcast names the recovered record's cause. Reporting it
       // would count this paused Goal as paused a second time.
+      //
+      // 日本語
+      // 復元の通知は、復元したレコードの遷移理由を示す。
+      // 報告すると一時停止中のゴールを、再び一時停止したと重複して数える。
       vi.mocked(logGoalState).mockClear();
       const config = recordingConfig({
         sessionData: resumedGoalSession('paused'),
@@ -5401,6 +5797,10 @@ describe('Server Config (config.ts)', () => {
     it('arms each new Goal with the configured token budget', async () => {
       // The only production constructor never passed a grant before, so
       // every session ran on the built-in default with no operator control.
+      //
+      // 日本語
+      // 本番で使う唯一のコンストラクターは、これまで許容値を渡さなかった。
+      // すべてのセッションが、運用者の指定なしに組み込みの既定値で動いていた。
       const config = recordingConfig({ goalTokenBudget: 1_234 });
       expect(config.getGoalTokenBudgetGrant()).toBe(1_234);
 
@@ -5416,6 +5816,11 @@ describe('Server Config (config.ts)', () => {
         // 0 and its -1 alias map to the runtime's non-finite opt-out: the
         // created Goal carries no `tokenBudget` field at all, so nothing
         // non-finite is persisted.
+        //
+        // 日本語
+        // 0 とその別表現 -1 は、ランタイムで有限でない無制限の値になる。
+        // 作成したゴールには `tokenBudget` 自体がないため、
+        // 有限でない値は永続化されない。
         const config = recordingConfig({ goalTokenBudget });
         expect(config.getGoalTokenBudgetGrant()).toBe(Number.POSITIVE_INFINITY);
 
@@ -5426,6 +5831,10 @@ describe('Server Config (config.ts)', () => {
     it('accepts the cap itself and rejects one token more', () => {
       // The cap is a typo guard: an extra zero on the default must not
       // silently widen the runaway-spend window tenfold.
+      //
+      // 日本語
+      // 上限は入力ミスを防ぐ。既定値にゼロを一つ加えただけで、
+      // 意図しない消費を防ぐ予算枠が、通知なしで10倍になってはいけない。
       expect(isValidGoalTokenBudget(GOAL_TOKEN_BUDGET_CAP)).toBe(true);
       expect(normalizeGoalTokenBudget(GOAL_TOKEN_BUDGET_CAP)).toBe(
         GOAL_TOKEN_BUDGET_CAP,
@@ -5460,6 +5869,10 @@ describe('Server Config (config.ts)', () => {
       expect(normalizeGoalTokenBudget(0)).toBe(Number.POSITIVE_INFINITY);
       // -1 is the opt-out alias for 0, matching the sibling budget
       // settings where -1 means unlimited.
+      //
+      // 日本語
+      // -1 は無制限を示す 0 の別表現で、
+      // -1 を無制限として扱う他の予算設定と揃える。
       expect(normalizeGoalTokenBudget(-1)).toBe(Number.POSITIVE_INFINITY);
       expect(isValidGoalTokenBudget(-1)).toBe(true);
       for (const invalid of [
@@ -5497,6 +5910,10 @@ describe('Server Config (config.ts)', () => {
     it('runs Goals with no cadence ceiling by default', async () => {
       // Unlike the token budget, the default is nothing: a cadence is what an
       // operator asks for, not a guard every Goal needs.
+      //
+      // 日本語
+      // トークン予算と違い、既定では上限を設定しない。
+      // 実行の区切りは運用者が求めるもので、すべてのゴールに必要な防御ではないため。
       const config = recordingConfig();
       expect(config.getGoalTurnBudgetGrant()).toBe(Number.POSITIVE_INFINITY);
       expect(config.getGoalActiveTimeBudgetGrantMs()).toBe(
@@ -5551,7 +5968,7 @@ describe('Server Config (config.ts)', () => {
       ).toBe(Number.POSITIVE_INFINITY);
     });
 
-    /** Debug-log lines written so far that mention `text`. */
+    /** Debug-log lines written so far that mention `text`. （これまで書かれたデバッグログのうち、`text` を含む行。） */
     const debugLinesWith = (text: string) =>
       vi
         .mocked(fs.promises.appendFile)
@@ -5599,6 +6016,10 @@ describe('Server Config (config.ts)', () => {
     it('records the invalid-goalTokenBudget fallback in the debug log', async () => {
       // The fallback notice lives in the debug log file (enabled via
       // QWEN_DEBUG_LOG_FILE / --debug), not on a user-visible channel.
+      //
+      // 日本語
+      // フォールバックの通知は QWEN_DEBUG_LOG_FILE や --debug で有効になる
+      // デバッグログに出る。ユーザーに直接表示するチャネルには出さない。
       const sessionId = 'goal-budget-warning-session';
       await withDebugFallbackIsolation(async () => {
         makeConfig({ sessionId, goalTokenBudget: -5 });
@@ -5621,6 +6042,9 @@ describe('Server Config (config.ts)', () => {
         for (const goalTokenBudget of [undefined, 0, 1_234, -1]) {
           makeConfig({ sessionId, goalTokenBudget });
           // Let any fire-and-forget debug write settle before the next case.
+          //
+          // 日本語
+          // 待たずに始めたデバッグログの書き込みがあれば、次のケースの前に完了させる。
           await new Promise((resolve) => setImmediate(resolve));
         }
         expect(debugLinesWith('Ignoring invalid goalTokenBudget')).toHaveLength(
@@ -5629,6 +6053,10 @@ describe('Server Config (config.ts)', () => {
 
         // Control case: the channel is live in this test, so the silence
         // above is meaningful.
+        //
+        // 日本語
+        // 対照ケース。このテストではチャネルが有効なので、
+        // 上で何も出ていないことを確認する意味がある。
         makeConfig({ sessionId, goalTokenBudget: -5 });
         await vi.waitFor(() =>
           expect(vi.mocked(fs.promises.appendFile)).toHaveBeenCalledWith(
@@ -5739,6 +6167,13 @@ describe('Server Config (config.ts)', () => {
       // earlier in the *current* conversation. /clear and resume both go
       // through startNewSession(), so it must drop entries the new session
       // has never seen.
+      //
+      // 日本語
+      // 回帰検証。キャッシュは ReadFile の file_unchanged の代替表示を支える。
+      // この表示が正しいのは、モデルが現在の会話内で
+      // 以前の読み取りの内容を見ている場合だけ。/clear と再開は
+      // どちらも startNewSession() を通るので、新しいセッションが
+      // 見たことのない項目を消す必要がある。
       const config = makeConfig();
       const cache = config.getFileReadCache();
       recordFakeRead(cache, '/tmp/whatever.ts');
@@ -5869,7 +6304,7 @@ describe('Server Config (config.ts)', () => {
     });
   });
 
-  /** A Config with LSP enabled and, when given, the stand-in client. */
+  /** A Config with LSP enabled and, when given, the stand-in client. （LSP を有効にし、指定があれば代用クライアントも設定した Config。） */
   const lspConfig = (lspClient?: object) =>
     makeConfig({
       lsp: { enabled: true },
@@ -5886,7 +6321,7 @@ describe('Server Config (config.ts)', () => {
     notStartedServers: 0,
     servers: [],
   };
-  /** A reinitializeLsp result with the named reconcile buckets filled in. */
+  /** A reinitializeLsp result with the named reconcile buckets filled in. （指定された種類別の結果を含む、reinitializeLsp の返り値。） */
   const reconcile = (
     buckets: Partial<
       Record<
@@ -5940,11 +6375,18 @@ describe('Server Config (config.ts)', () => {
       vi.stubEnv('QWEN_CODE_WORKFLOW_NAME_ONLY', '1');
       expect(nameOnly()).toBe(true);
       // The environment only turns the lock on.
+      //
+      // 日本語
+      // 環境変数から変更できるのは、ロックを有効にする方向だけ。
       expect(nameOnly(false)).toBe(true);
     });
 
     // Notifications read the lock from the registry the config owns, so the
     // two cannot disagree about which resume call to offer.
+    //
+    // 日本語
+    // 通知側は Config が所有するレジストリからロック状態を読むので、
+    // どの再開呼び出しを案内するかについて両者が食い違わない。
     it('hands the lock to its workflow run registry', () => {
       vi.stubEnv('QWEN_CODE_WORKFLOW_NAME_ONLY', '');
       for (const workflowNameOnly of [true, false]) {
@@ -5963,6 +6405,9 @@ describe('Server Config (config.ts)', () => {
           isBackgrounded: true,
           scriptPath: '/runtime/workflows/generated/inline/wf_lock.js',
           // A resume call is offered only beside a journal to replay.
+          //
+          // 日本語
+          // 再生するジャーナルがある場合にだけ再開の呼び出しを案内する。
           journalPath: '/runtime/workflows/wf_lock/journal.jsonl',
         } as never);
         registry.fail(entry.runId, 'boom', 2);
@@ -6524,6 +6969,9 @@ describe('Server Config (config.ts)', () => {
     /**
      * Stub initializeInternal to install a tool registry whose stop is `stop`,
      * after `gate` settles and before throwing `failure`, when given.
+     *
+     * 日本語
+     * initializeInternal をスタブ化し、`gate` の完了後に `stop` で停止するツールレジストリを設定する。指定された `failure` を投げるのはその後。
      */
     const stubInitRegistry = (
       config: Config,
@@ -6825,6 +7273,11 @@ describe('Server Config (config.ts)', () => {
       // The first flight hangs until released, so the second call arrives
       // while initialization is still running and joins it instead of
       // bouncing off the already-set flag.
+      //
+      // 日本語
+      // 最初の実行は解放されるまで待つ。その間に二度目を呼び出し、
+      // 初期化がまだ動いているので、設定済みのフラグで拒否せず
+      // 実行中の処理へ合流させる。
       const gate = deferred();
       const initializeInternal = vi
         .spyOn(internals(config), 'initializeInternal')
@@ -6837,6 +7290,12 @@ describe('Server Config (config.ts)', () => {
       // branch that drops the `await` resolves `second` at once, passes every
       // other assertion here, and reproduces #11002 (the joiner proceeds
       // before initialization completes and dies on "Chat not initialized").
+      //
+      // 日本語
+      // 最初の処理が待機している間は、合流した呼び出しも未完了でなければならない。
+      // 合流の分岐が `await` を省くと、`second` がすぐに解決して、
+      // ほかの検証を通過しながら #11002 を再現する。
+      // 合流側が初期化の完了前に進み、"Chat not initialized" で失敗するため。
       const settled: string[] = [];
       first.then(() => settled.push('first'));
       second.then(() => settled.push('second'));
@@ -6865,6 +7324,12 @@ describe('Server Config (config.ts)', () => {
       // fails fast instead of blocking on the first flight. Assert while the
       // gate is held: settling the first flight first would let a guard
       // placed after the `await` reject with the same reason and pass.
+      //
+      // 日本語
+      // 合流側のオプションは適用できないため、すでに中止したシグナルは
+      // 初回の処理を待たずに失敗させる。処理を止めた状態で検証する。
+      // 先に初回を完了させると、判定を `await` の後に置いても
+      // 同じ理由で拒否してテストが通ってしまう。
       const joining = config.initialize({ signal: controller.signal });
       await expect(joining).rejects.toBe(abortReason);
       gate.resolve();
@@ -6964,6 +7429,11 @@ describe('Server Config (config.ts)', () => {
       // Regression guard for the read-only transcript-replay path: a Config
       // that skips the SkillManager must warm tools leniently, or warmAll()
       // aborts initialize() when SkillTool's constructor throws.
+      //
+      // 日本語
+      // 読み取り専用のトランスクリプト再生経路の回帰検証。
+      // SkillManager を省く Config は、失敗を許容してツールを事前初期化する必要がある。
+      // そうしないと SkillTool の構築が例外になり、warmAll() が initialize() を中止する。
       const warmAll = vi.mocked(ToolRegistry.prototype.warmAll);
 
       warmAll.mockClear();
@@ -7023,6 +7493,13 @@ describe('Server Config (config.ts)', () => {
     // additionally gated by !sdkMode. Guard this asymmetry so a future
     // symmetric `!this.sdkMode` on the question gate cannot silently drop the
     // tool from SDK-mode interactive sessions.
+    //
+    // 日本語
+    // 対話に対応する SDK モードでは、ask_user_question は解決した対話モードだけを条件にする。
+    // enter_plan_mode と exit_plan_mode は、さらに !sdkMode を確認する。
+    // この違いを検証し、将来質問ツールにも `!this.sdkMode` を加えて
+    // SDK モードの対話セッションから、通知なしで
+    // 質問ツールを外してしまうことを防ぐ。
     it.each`
       title                                                                                               | params                                                         | has                                               | lacks
       ${'registers loop_wakeup when cron is enabled'}                                                     | ${{ cronEnabled: true }}                                       | ${[ToolNames.LOOP_WAKEUP]}                        | ${[]}
@@ -7224,7 +7701,7 @@ describe('Server Config (config.ts)', () => {
 
     const IMAGE_URL = 'https://images.example.com/api/v1';
     const IMAGE_KEY = 'TEST_IMAGE_GENERATION_KEY';
-    /** An openai route at IMAGE_URL keyed by IMAGE_KEY, plus `extra`. */
+    /** An openai route at IMAGE_URL keyed by IMAGE_KEY, plus `extra`. （IMAGE_URL にある、IMAGE_KEY で認証し、`extra` も使う OpenAI の経路。） */
     const imageRoute = (id: string, extra: Partial<ModelRoute> = {}) => ({
       id,
       baseUrl: IMAGE_URL,
@@ -7234,11 +7711,11 @@ describe('Server Config (config.ts)', () => {
     const openaiRoutes = (...openai: Array<Partial<ModelRoute>>) => ({
       modelProvidersConfig: { openai } as ModelProviders,
     });
-    /** modelProviders with a single openai image-only route at IMAGE_URL. */
+    /** modelProviders with a single openai image-only route at IMAGE_URL. （IMAGE_URL に OpenAI の画像専用経路を一つ持つ modelProviders。） */
     const qwenImageProviders = () =>
       openaiRoutes(imageRoute('qwen-image-2.0', { imageOnly: true }));
     const QWEN_IMAGE_SELECTION = `openai:qwen-image-2.0\0${IMAGE_URL}`;
-    /** The image generation config resolved for `model` at IMAGE_URL. */
+    /** The image generation config resolved for `model` at IMAGE_URL. （IMAGE_URL の `model` 用に解決した画像生成設定。） */
     const imageConfig = (model: string) => ({
       model,
       baseUrl: IMAGE_URL,
@@ -7585,6 +8062,10 @@ describe('Server Config (config.ts)', () => {
         expect(config.getModelAvailabilityService()).toBe(first);
         // Per-Config ownership, not a process-global singleton: an independently
         // constructed Config must not share the ledger.
+        //
+        // 日本語
+        // プロセス全体の単一インスタンスではなく、Config ごとに所有する。
+        // 独立して構築した Config は、記録を共有してはいけない。
         expect(
           makeConfig({
             modelAvailabilityTracking: true,
@@ -7595,6 +8076,13 @@ describe('Server Config (config.ts)', () => {
         // session has created it — the load-bearing prototype-view contract,
         // not a leak. Ledger membership is gated per send (isSessionTurn), so
         // background rounds on a derived Config do not touch the live turn.
+        //
+        // 日本語
+        // 派生 Config（deriveConfig は Object.create(base)）は、セッションの記録が作成済みなら、
+        // プロトタイプチェーンを通じて意図的に共有する。
+        // プロトタイプ越しに見えることは、この処理が依存する契約であり、状態の漏れではない。
+        // 記録への参加は送信ごとの isSessionTurn で判断するため、
+        // 派生 Config で動くバックグラウンドのラウンドは、実行中のターンに触れない。
         expect(deriveConfig(config).getModelAvailabilityService()).toBe(first);
       });
     });
@@ -7671,6 +8159,9 @@ describe('Server Config (config.ts)', () => {
         expect(config.isUnifiedAgentLoopEnabled('acp')).toBe(false);
         expect(config.isUnifiedAgentLoopEnabled('ink')).toBe(false);
         // Unnamed surfaces fall back to their own defaults.
+        //
+        // 日本語
+        // 名前を指定していない入口は、それぞれの既定値を使う。
         expect(config.isUnifiedAgentLoopEnabled('headless')).toBe(true);
         expect(config.isUnifiedAgentLoopEnabled('opentui')).toBe(true);
         expect(config.isUnifiedAgentLoopEnabled('hosted')).toBe(false);
@@ -7687,6 +8178,10 @@ describe('Server Config (config.ts)', () => {
     describe('loop-switch default tables are independent', () => {
       // Snapshot the tables as found so cleanup restores them rather than a
       // hardcoded false — the first rollout flip must not be erased here.
+      //
+      // 日本語
+      // テーブルを見つけた状態で保存し、後片付けで固定の false ではなく元の状態に戻す。
+      // 段階導入で最初に行う既定値の切り替えを、ここで取り消してはいけない。
       const savedUnified = { ...UNIFIED_SURFACE_DEFAULTS };
       const savedEventBus = { ...EVENT_BUS_SURFACE_DEFAULTS };
       afterEach(() => {
@@ -7701,6 +8196,11 @@ describe('Server Config (config.ts)', () => {
         // The next rollout step flips one surface's unified default. The kernel
         // must stay at its own table's value for that surface unless its own
         // table is flipped — re-merging the two tables reds this case.
+        //
+        // 日本語
+        // 次の段階導入では、一つの入口で共有ループの既定値を切り替える。
+        // カーネル側の表を切り替えない限り、カーネルはその入口に対する
+        // 自分の表の値を維持する。二つの表を一つに戻すとこのテストが失敗する。
         vi.stubEnv('QWEN_CODE_ENABLE_UNIFIED_AGENT_LOOP', undefined);
         vi.stubEnv('QWEN_CODE_ENABLE_EVENT_BUS_AGENT_LOOP', undefined);
         UNIFIED_SURFACE_DEFAULTS.speculation = true;
@@ -7755,6 +8255,10 @@ describe('Server Config (config.ts)', () => {
         });
         // Every surface except speculation and hosted can enter the kernel;
         // pin the arm for ink, opentui and agent-core too, not just acp.
+        //
+        // 日本語
+        // speculation と hosted 以外の入口はカーネルを使える。
+        // acp だけでなく、ink、opentui、agent-core の分岐も検証する。
         for (const surface of AGENT_LOOP_SURFACES) {
           if (surface === 'speculation' || surface === 'hosted') continue;
           expect(config.getAgentLoopPath(surface)).toBe('kernel');
@@ -7771,6 +8275,9 @@ describe('Server Config (config.ts)', () => {
 
       it('follows the env overrides that drive the switches', () => {
         // Name surfaces whose defaults are off, so each env override shows.
+        //
+        // 日本語
+        // 既定がオフの入口を指定し、各環境変数による上書きの効果が分かるようにする。
         vi.stubEnv('QWEN_CODE_ENABLE_UNIFIED_AGENT_LOOP', 'hosted');
         vi.stubEnv('QWEN_CODE_ENABLE_EVENT_BUS_AGENT_LOOP', 'acp');
         const config = makeConfig();
@@ -7791,6 +8298,11 @@ describe('Server Config (config.ts)', () => {
         // runSpeculationModelRound and the Hosted Harness model round only call
         // runModelRound and never read the event-bus switch, so neither can
         // enter the kernel.
+        //
+        // 日本語
+        // runSpeculationModelRound と Hosted Harness のモデルラウンドは
+        // runModelRound だけを呼び、イベントバスのスイッチを読まない。
+        // そのため、どちらもカーネルには入れない。
         const config = makeConfig({
           unifiedAgentLoopEnabled: true,
           eventBusAgentLoopEnabled: true,
@@ -7806,7 +8318,7 @@ describe('Server Config (config.ts)', () => {
         vi.stubEnv('QWEN_CODE_DISABLE_WORKFLOWS', undefined);
       });
       afterEach(() => vi.unstubAllEnvs());
-      /** An initialized Config whose registry lists only the workflow tool. */
+      /** An initialized Config whose registry lists only the workflow tool. （ツールレジストリにワークフローツールだけがある、初期化済みの Config。） */
       const workflowConfig = async (params: Partial<ConfigParameters> = {}) => {
         const config = await initConfig(params);
         vi.spyOn(config.getToolRegistry(), 'getAllToolNames').mockReturnValue([
@@ -7844,6 +8356,9 @@ describe('Server Config (config.ts)', () => {
         config.applyWorkflowsEnabledSetting(undefined);
         expect(config.isWorkflowsEnabled()).toBe(true);
         // A value the settings do give replaces the activation.
+        //
+        // 日本語
+        // 設定値が指定されている場合は、それで有効化状態を置き換える。
         config.applyWorkflowsEnabledSetting(false);
         expect(config.isWorkflowsEnabled()).toBe(false);
         config.applyWorkflowsEnabledSetting(undefined);
@@ -7953,7 +8468,7 @@ describe('Server Config (config.ts)', () => {
       });
     });
 
-    /** The session source service factory the CLI would wire for `config`. */
+    /** The session source service factory the CLI would wire for `config`. （CLI が `config` に設定する、セッションの入力元サービスのファクトリー。） */
     const sourceServiceFactory = async (config: Config) => {
       const { SessionSourceService } = await import(
         '../services/session-sources.js'
@@ -8044,8 +8559,14 @@ describe('Server Config (config.ts)', () => {
 
       const interactiveCli = { interactive: true, sdkMode: false };
       // A host with no record_artifact tool and no artifact metadata route.
+      //
+      // 日本語
+      // record_artifact ツールも成果物のメタデータを送る経路もないホスト。
       const workerHost = { artifactRecordingSupported: false };
       // `record` is the expected isRecordArtifactEnabled(), where asserted.
+      //
+      // 日本語
+      // 検証する箇所で `record` が isRecordArtifactEnabled() の期待値を表す。
       it.each`
         title                                                                              | env                                                                    | params                                           | artifact | record
         ${'enables metadata recording by default without publishing from daemon sessions'} | ${{}}                                                                  | ${{}}                                            | ${false} | ${true}
@@ -8103,6 +8624,11 @@ describe('Server Config (config.ts)', () => {
       // The default path passes `skipDiscovery: true` to createToolRegistry,
       // so the synchronous registry construction must NOT invoke
       // discoverAllTools; MCP starts in the background instead.
+      //
+      // 日本語
+      // 既定の経路では createToolRegistry に `skipDiscovery: true` を渡す。
+      // したがってレジストリの同期構築から discoverAllTools を呼んではいけない。
+      // MCP は代わりにバックグラウンドで開始する。
       await initConfig();
       expect(ToolRegistry.prototype.discoverAllTools).not.toHaveBeenCalled();
     });
@@ -8115,6 +8641,10 @@ describe('Server Config (config.ts)', () => {
 
         // Legacy escape hatch: calls back into the synchronous discover path
         // the cli relied on prior to PR-A.
+        //
+        // 日本語
+        // 従来の動作に戻す設定では、
+        // PR-A より前に CLI が使っていた同期検出の経路を呼び出す。
         expect(ToolRegistry.prototype.discoverAllTools).toHaveBeenCalledTimes(
           1,
         );
@@ -8127,6 +8657,11 @@ describe('Server Config (config.ts)', () => {
       // No MCP servers + non-bare + default mode: startMcpDiscoveryInBackground
       // runs but the registry mock returns no manager, so the discovery
       // promise stays undefined and waitForMcpReady is a no-op.
+      //
+      // 日本語
+      // MCP サーバーなし、ベアモード無効、既定モードでは startMcpDiscoveryInBackground が動く。
+      // レジストリのモックはマネージャーを返さないので、
+      // 検出の Promise は undefined のままで、waitForMcpReady は何もしない。
       const config = await initConfig();
       await expect(config.waitForMcpReady()).resolves.toBeUndefined();
     });
@@ -8135,6 +8670,11 @@ describe('Server Config (config.ts)', () => {
       // It backs the non-interactive "Warning: MCP server(s) failed to start";
       // with nothing to warn about it must be empty, or every --prompt run
       // without MCP config would emit a spurious warning.
+      //
+      // 日本語
+      // 非対話時の「Warning: MCP server(s) failed to start」の判定に使う。
+      // 警告対象がなければ空である必要がある。そうしないと MCP 設定なしの
+      // --prompt 実行で毎回誤った警告を出してしまう。
       expect(makeConfig().getFailedMcpServerNames()).toEqual([]);
     });
 
@@ -8142,6 +8682,11 @@ describe('Server Config (config.ts)', () => {
       // A user-disabled server (tracked via `excludedMcpServers`, see
       // `isMcpServerDisabled`) is not "failed"; treating it so would add
       // noise to every non-interactive run.
+      //
+      // 日本語
+      // ユーザーが無効にしたサーバーは `excludedMcpServers` で追跡する
+      // （`isMcpServerDisabled` を参照）。失敗として扱うと、
+      // 非対話実行のたびに不要な警告が出る。
       const config = makeConfig({
         mcpServers: { off: new MCPServerConfig() },
         excludedMcpServers: ['off'],
@@ -8153,8 +8698,15 @@ describe('Server Config (config.ts)', () => {
       const config = makeConfig({
         // baseParams pins overrideExtensions to []; lift it so the mocked
         // loaded extension is visible to getActiveExtensions().
+        //
+        // 日本語
+        // baseParams は overrideExtensions を [] に固定する。ここでは解除し、
+        // 読み込んだ拡張機能は getActiveExtensions() から参照できる。
         overrideExtensions: undefined,
         // A user-configured server that shadows the extension's same-named one.
+        //
+        // 日本語
+        // ユーザーが設定し、拡張機能の同名サーバーを覆い隠すサーバー。
         mcpServers: { foo: new MCPServerConfig() },
       });
       const manager = config.getExtensionManager();
@@ -8170,11 +8722,21 @@ describe('Server Config (config.ts)', () => {
           extensionName === 'my-ext' ? ['bar', 'foo'] : [],
       );
       // `bar` is contributed by the extension and disabled in its preferences.
+      //
+      // 日本語
+      // `bar` は拡張機能が提供し、その拡張機能の設定で無効にしている。
       expect(config.isMcpServerDisabled('bar')).toBe(true);
       // `foo` is shadowed by the user config (no extensionName on the merged
       // entry), so the extension's disable record must not affect it.
+      //
+      // 日本語
+      // `foo` はユーザー設定が優先するため、マージ済み項目に extensionName がない。
+      // そのため、拡張機能の無効化記録は適用されない。
       expect(config.isMcpServerDisabled('foo')).toBe(false);
       // The global exclusion list still applies to anything.
+      //
+      // 日本語
+      // グローバルの除外リストは入力元を問わず適用する。
       config.setExcludedMcpServers(['foo']);
       expect(config.isMcpServerDisabled('foo')).toBe(true);
     });
@@ -8240,7 +8802,7 @@ describe('Server Config (config.ts)', () => {
       resolve.mockReturnValue(undefined);
       expect(config.getReasoningEffortOverride()).toBeUndefined();
     });
-    /** A Config whose live generator is qwen3.8-max at effort max, plus `extra`. */
+    /** A Config whose live generator is qwen3.8-max at effort max, plus `extra`. （実行中のジェネレーターが、推論強度 max の qwen3.8-max と `extra` を使う Config。） */
     const maxEffortConfig = (extra: Partial<ContentGeneratorConfig> = {}) => {
       const config = makeConfig();
       internals(config).contentGeneratorConfig = {
@@ -8373,7 +8935,7 @@ describe('Server Config (config.ts)', () => {
   });
 
   describe('refreshAuth', () => {
-    /** A USE_GEMINI generator config for `model`. */
+    /** A USE_GEMINI generator config for `model`. （`model` 用の USE_GEMINI のジェネレーター設定。） */
     const geminiGenerator = (model = 'qwen3-coder-plus') => ({
       apiKey: 'test-key',
       model,
@@ -8383,7 +8945,7 @@ describe('Server Config (config.ts)', () => {
       vi
         .mocked(createContentGenerator)
         .mockRejectedValueOnce(new Error(message));
-    /** The last generator was created for `config` with `fields`, as initial auth. */
+    /** The last generator was created for `config` with `fields`, as initial auth. （初回認証で最後に `config` と `fields` を使ってジェネレーターを作った。） */
     const expectLastGenerator = (
       config: Config,
       fields: Record<string, unknown>,
@@ -8721,10 +9283,18 @@ describe('Server Config (config.ts)', () => {
       // Regression: the provider sync (applyResolvedModelDefaults) overwrites
       // `reasoning` with the provider preset's undefined value, dropping the
       // user-global effort on every restart. refreshAuth must re-apply it.
+      //
+      // 日本語
+      // 回帰検証。プロバイダー同期（applyResolvedModelDefaults）が
+      // `reasoning` をプロバイダーの既定の undefined で上書きし、
+      // 再起動のたびにユーザー全体の強度設定が消える。refreshAuth が適用し直す必要がある。
       const config = makeConfig({
         generationConfig: { reasoning: { effort: 'max' } },
       });
       // The rebuilt config comes back WITHOUT reasoning (simulating the wipe).
+      //
+      // 日本語
+      // 再構築した設定から reasoning が消えた状態を再現する。
       resolveGeneratorTo(geminiGenerator());
 
       await config.refreshAuth(AuthType.USE_GEMINI);
@@ -8742,22 +9312,42 @@ describe('Server Config (config.ts)', () => {
       // fires, so refreshAuth's own capture reads undefined on the full-refresh
       // path. handleModelChange must re-apply the tier from the live
       // contentGeneratorConfig captured before the rebuild.
+      //
+      // 日本語
+      // モデル切り替えの回帰検証。switchModel() は
+      // applyResolvedModelDefaults() を実行して、modelsConfig の `reasoning` を
+      // 新モデルの定義値で上書きする。その後で onModelChange から handleModelChange が動く。
+      // そのため全体再構築の経路では、refreshAuth 自身が取得する値は undefined になる。
+      // handleModelChange は再構築前の有効な contentGeneratorConfig から保存した
+      // 強度を再適用する必要がある。
       const config = makeConfig({
         generationConfig: { reasoning: { effort: 'high' } },
       });
       // Initial auth seeds the live config with the effort.
+      //
+      // 日本語
+      // 最初の認証で、使用中の設定に推論強度を設定する。
       resolveGeneratorTo(geminiGenerator('gemini-a'));
       await config.refreshAuth(AuthType.USE_GEMINI);
       expect(config.getReasoningEffort()).toBe('high');
 
       // Simulate switchModel()'s pre-callback wipe of modelsConfig's reasoning.
+      //
+      // 日本語
+      // switchModel() がコールバックより前に modelsConfig の reasoning を消す動作を再現する。
       delete internals(config).modelsConfig.getGenerationConfig().reasoning;
       // The new model resolves with no reasoning preset (the common case).
+      //
+      // 日本語
+      // 新しいモデルの reasoning の既定値は、通常のケースと同様に指定されていない。
       resolveGeneratorTo(geminiGenerator('gemini-b'));
 
       await internals(config).handleModelChange(AuthType.USE_GEMINI, true);
 
       // Effort survives the switch (previously silently dropped to undefined).
+      //
+      // 日本語
+      // 切り替え後も強度が残る。以前は通知なしで undefined になっていた。
       expect(config.getContentGeneratorConfig().model).toBe('gemini-b');
       expect(config.getReasoningEffort()).toBe('high');
     });
@@ -9002,7 +9592,7 @@ describe('Server Config (config.ts)', () => {
   });
 
   describe('model switching optimization (QWEN_OAUTH)', () => {
-    /** A Config whose initial qwen-oauth content generator is established. */
+    /** A Config whose initial qwen-oauth content generator is established. （初期の qwen-oauth コンテンツジェネレーターを設定済みの Config。） */
     const qwenOauthConfig = async (params?: Partial<ConfigParameters>) => {
       const config = makeConfig(params);
       const mockContentConfig: ContentGeneratorConfig = {
@@ -9033,6 +9623,9 @@ describe('Server Config (config.ts)', () => {
     it('should switch qwen-oauth model in-place without refreshing auth when safe', async () => {
       const config = await qwenOauthConfig();
       // Spy after the initial refresh: the switch must not re-trigger it.
+      //
+      // 日本語
+      // 最初の認証更新後にスパイを付ける。切り替えで同じ更新を再実行してはいけない。
       const refreshSpy = vi.spyOn(config, 'refreshAuth');
       vi.mocked(resetPreloadedContentGenerator).mockClear();
 
@@ -9041,6 +9634,9 @@ describe('Server Config (config.ts)', () => {
       expect(config.getModel()).toBe('coder-model');
       expect(refreshSpy).not.toHaveBeenCalled();
       // Once during the initial refreshAuth + once in handleModelChange diffing.
+      //
+      // 日本語
+      // 最初の refreshAuth で一回、handleModelChange の差分比較でもう一回。
       expect(
         vi.mocked(resolveContentGeneratorConfigWithSources),
       ).toHaveBeenCalledTimes(2);
@@ -9118,6 +9714,10 @@ describe('Server Config (config.ts)', () => {
   describe('getEffectiveInputModalities', () => {
     // Mirrors exactly what fileUtils uses to decide media support, so the file
     // reader's strip decision and the vision-bridge gate can never disagree.
+    //
+    // 日本語
+    // メディア対応を決める fileUtils と厳密に揃える。
+    // ファイル読み取りでの除去と画像ブリッジの判定が食い違わないようにする。
     it.each([
       [
         'returns the resolved modalities from the content generator config',
@@ -9151,6 +9751,10 @@ describe('Server Config (config.ts)', () => {
 
     // `refresh` rows establish the content generator for `params.authType`
     // before reading the fast model.
+    //
+    // 日本語
+    // `refresh` の行では、高速モデルを読む前に `params.authType` 用の
+    // コンテンツジェネレーターを設定する。
     it.each`
       title                                                                                    | params                                                                                                                                                                                                                                            | refresh  | expected
       ${'returns undefined for bare Qwen OAuth fast models under active OpenAI auth'}          | ${modelParams(OPENAI, 'qwen3.7-max', { [OPENAI]: [dashscopeRoute('qwen3.7-max')] }, { fastModel: 'coder-model' })}                                                                                                                                | ${true}  | ${undefined}
@@ -9213,6 +9817,11 @@ describe('Server Config (config.ts)', () => {
         // The pin no longer names a configured endpoint, so the selector falls
         // back to the bare form and the registry's first same-id match — the
         // pre-#12760 behaviour — instead of reporting the model as unset.
+        //
+        // 日本語
+        // 固定したエンドポイントはすでに設定されていないので、
+        // 指定は修飾なしの形式に戻り、レジストリ内で同じ ID の最初の項目を使う。
+        // モデルを未設定と扱わず、#12760 より前と同じ挙動にする。
         expect(readAuxModel(config, key)).toBe('openai:shared');
       },
     );
@@ -9234,6 +9843,9 @@ describe('Server Config (config.ts)', () => {
           expect.stringContaining('Aux endpoint pin dropped for "shared"'),
         );
         // The escaped form must reach the log, never a raw NUL byte.
+        //
+        // 日本語
+        // ログにはエスケープ済みの表記を出し、生の NUL バイトを送ってはいけない。
         expect(warn).not.toHaveBeenCalledWith(expect.stringContaining('\0'));
       },
     );
@@ -9244,6 +9856,13 @@ describe('Server Config (config.ts)', () => {
       // pin on effective baseUrl with first-hit semantics would return the
       // first row's undefined registryBaseUrl and silently drop the pin,
       // rebinding every fast-model call to the personal key.
+      //
+      // 日本語
+      // 最初の行は baseUrl を宣言していないので、有効な URL は
+      // プロバイダーの既定値になる。二行目が宣言する URL も同じ。
+      // 有効な baseUrl の最初の一致だけで固定先を探すと、
+      // 最初の行の未定義な registryBaseUrl を返して、固定指定が通知なしに消える。
+      // 高速モデルの呼び出しがすべて個人用のキーに結び付け直されてしまう。
       const config = makeConfig({
         authType: AuthType.USE_OPENAI,
         model: 'main',
@@ -9273,12 +9892,21 @@ describe('Server Config (config.ts)', () => {
           model: 'main',
           // What the picker persists for a row whose provider entry has no
           // `baseUrl`: the registry's effective (default) URL.
+          //
+          // 日本語
+          // プロバイダーの項目に `baseUrl` がない行を選択した場合、
+          // 選択 UI はレジストリで有効な既定 URL を保存する。
           [key]: 'openai:shared\0https://api.openai.com/v1',
           modelProvidersConfig: { openai: [{ id: 'shared' }] },
         });
         // Such an entry is registered under the plain id, which a bare
         // selector already resolves to; re-attaching the effective URL would
         // hand consumers a registry key that does not exist.
+        //
+        // 日本語
+        // その項目は単純な ID で登録されており、修飾なしの指定ですでに解決できる。
+        // 有効な URL を接尾辞として戻すと、
+        // 存在しないレジストリキーを利用側に渡してしまう。
         expect(readAuxModel(config, key)).toBe('openai:shared');
       },
     );
@@ -9288,6 +9916,12 @@ describe('Server Config (config.ts)', () => {
       // picker pins the second one as `authType:id\0baseUrl`. Dropping the
       // suffix would rebind the fast model to the first registered endpoint
       // (registry first-match fallback) — e.g. an exhausted token plan.
+      //
+      // 日本語
+      // 二つのプロバイダーが OpenAI プロトコルで同じモデル ID を提供する。
+      // 選択 UI は二つ目を `authType:id\0baseUrl` として固定する。
+      // 接尾辞を除くと、レジストリが最初の一致を使うため、高速モデルが先に登録された
+      // エンドポイントへ戻る。たとえばトークンを使い切った契約へ戻る可能性がある。
       const config = makeConfig({
         authType: AuthType.USE_OPENAI,
         model: 'qwen3.7-max',
@@ -9356,6 +9990,12 @@ describe('Server Config (config.ts)', () => {
         // same-id endpoints and runSideQuery's resolveForModel consumes the
         // suffix. Dropping it would rebind compaction to the first registered
         // endpoint (registry first-match fallback).
+        //
+        // 日本語
+        // getFastModel の検証と対になる。選択 UI は同じ ID の二番目の
+        // エンドポイントを固定し、runSideQuery の resolveForModel が接尾辞を使う。
+        // 接尾辞を除くと、レジストリが最初の一致に戻り、
+        // 履歴の圧縮が最初に登録されたエンドポイントを使う。
         const config = makeConfig({
           authType: AuthType.USE_OPENAI,
           model: 'qwen3.7-max',
@@ -9394,6 +10034,10 @@ describe('Server Config (config.ts)', () => {
 
       // 'falls back to the main model when compactionModel is not set':
       // fastModel is intentionally ignored — compaction falls back to main.
+      //
+      // 日本語
+      // 「compactionModel が未設定ならメインモデルにフォールバックする」の検証。
+      // fastModel は意図的に参照しない。圧縮はメインモデルにフォールバックする。
       it.each`
         title                                                                                        | params                                                                                                                                                              | refresh  | expected
         ${'returns the compaction model when set'}                                                   | ${modelParams(OPENAI, 'gpt-4', { [OPENAI]: [gpt4, compaction] }, { compactionModel: 'compaction-model' })}                                                          | ${true}  | ${'compaction-model'}
@@ -9413,6 +10057,10 @@ describe('Server Config (config.ts)', () => {
     it('should refresh auth when switching to model with different envKey', async () => {
       // Guards switching between modelProvider models with different envKeys
       // (e.g. deepseek-chat with DEEPSEEK_API_KEY).
+      //
+      // 日本語
+      // 異なる envKey を持つ modelProvider のモデル間での切り替えを検証する。
+      // たとえば DEEPSEEK_API_KEY を使う deepseek-chat が該当する。
       const baseUrl = 'https://api.example.com/v1';
       const config = makeConfig({
         authType: AuthType.USE_OPENAI,
@@ -9448,6 +10096,9 @@ describe('Server Config (config.ts)', () => {
       await config.switchModel(AuthType.USE_OPENAI, 'model-b');
 
       // The envKey changed, so the switch must take the full refresh path.
+      //
+      // 日本語
+      // envKey が変わったので、切り替えは全体を再構築する経路を通る必要がある。
       expect(refreshSpy).toHaveBeenCalledWith(AuthType.USE_OPENAI);
       expect(config.getModel()).toBe('model-b');
     });
@@ -9478,7 +10129,7 @@ describe('Server Config (config.ts)', () => {
     ).toBe(false);
   });
 
-  /** Make every memory load return PROJECT_RULES from one context file. */
+  /** Make every memory load return PROJECT_RULES from one context file. （すべてのメモリ読み込みで、一つのコンテキストファイルから PROJECT_RULES を返すようにする。） */
   const loadProjectRules = () =>
     vi
       .mocked(loadServerHierarchicalMemory)
@@ -9502,6 +10153,9 @@ describe('Server Config (config.ts)', () => {
     await config.refreshHierarchicalMemory();
 
     // The system policy stays separate from the request-only catalog.
+    //
+    // 日本語
+    // システムポリシーはリクエスト単位のカタログから独立したままにする。
     expect(config.getUserMemory()).toContain('Project rules');
     expect(config.getUserMemory()).not.toContain('# auto memory');
     expect(config.getAutoMemoryPrompt()).toContain('# auto memory');
@@ -9515,6 +10169,10 @@ describe('Server Config (config.ts)', () => {
 
   // Every reader gets the same policy: the main session and a subagent's
   // derived Config, whether or not that subagent may use the Skill tool.
+  //
+  // 日本語
+  // メインセッションも、サブエージェントの派生 Config も同じポリシーを取得する。
+  // サブエージェントが Skill ツールを使えるかどうかに左右されない。
   it('sends the resident policy to the session and to a derived Config', async () => {
     const config = makeConfig();
     loadProjectRules();
@@ -9602,6 +10260,9 @@ describe('Server Config (config.ts)', () => {
   /**
    * A temp project whose auto-memory base dir is redirected under it, with the
    * managed index directory created; `cleanup` restores env and removes it.
+   *
+   * 日本語
+   * 自動メモリの基準ディレクトリを一時プロジェクト内に向け、管理用の索引ディレクトリを用意する。`cleanup` が環境を元に戻し、ディレクトリを削除する。
    */
   async function autoMemoryWorkspace(prefix: string) {
     const restoreEnv = stashEnv('QWEN_CODE_MEMORY_BASE_DIR');
@@ -9617,7 +10278,7 @@ describe('Server Config (config.ts)', () => {
     await mkdir(path.dirname(managedIndexPath), { recursive: true });
     return {
       managedIndexPath,
-      /** A Config rooted at the project whose memory load reports it. */
+      /** A Config rooted at the project whose memory load reports it. （メモリ読み込みが対象として返すプロジェクトをルートにした Config。） */
       config: () => {
         const config = makeConfig({ cwd: projectRoot, targetDir: projectRoot });
         vi.mocked(loadServerHierarchicalMemory).mockResolvedValueOnce(
@@ -9649,6 +10310,12 @@ describe('Server Config (config.ts)', () => {
     // same inode, the two index records collide and the managed index would
     // be checked against the user index's stats, so the seeding pinned here
     // only makes sense where inode identity is real; skip elsewhere.
+    //
+    // 日本語
+    // FileReadCache は dev:ino をキーにする。異なるファイルに同じ inode が報告されると、
+    // 二つの索引レコードが衝突し、管理索引を利用者の索引の情報と比較してしまう。
+    // ここで確認する初期登録に意味があるのは inode で識別できる場合だけなので、
+    // それ以外の環境では検証を飛ばす。
     const [managedStats, userStats] = await Promise.all([
       stat(managedIndexPath),
       stat(userIndexPath),
@@ -9735,10 +10402,14 @@ describe('Server Config (config.ts)', () => {
     expect(config.getUserMemory()).not.toContain('Team Memory');
     // The shareability check is gated on the active tier, so an inactive
     // (untrusted) tier must never probe git.
+    //
+    // 日本語
+    // 共有可能かどうかは有効な階層についてだけ検査する。
+    // 無効な（信頼されていない）階層では Git を調べてはいけない。
     expect(getTeamMemoryShareabilityWarning).not.toHaveBeenCalled();
   });
 
-  /** Run `body` on a trusted team-memory Config with sync on in settings and env. */
+  /** Run `body` on a trusted team-memory Config with sync on in settings and env. （設定と環境の両方で同期を有効にした、信頼済みのチームメモリ用 Config で `body` を実行する。） */
   async function withTeamSync(body: (config: Config) => Promise<void>) {
     const restoreEnv = stashEnv('QWEN_CODE_MEMORY_TEAM_SYNC');
     process.env['QWEN_CODE_MEMORY_TEAM_SYNC'] = '1';
@@ -9759,9 +10430,18 @@ describe('Server Config (config.ts)', () => {
     // The indexer THROWS when the team root is a symlink that could redirect
     // the committed index outside the repo; sync must never git
     // add/commit/push a dir that failed that check.
+    //
+    // 日本語
+    // チームルートがシンボリックリンクで、コミットする索引がリポジトリ外に向き得る場合、
+    // 索引の作成側は例外を投げる。同期処理がその検査に失敗したディレクトリを
+    // Git に追加、コミット、プッシュしてはいけない。
     withTeamSync(async (config) => {
       // The indexer's symlink-escape rejection: a SECURITY failure, the only
       // class that blocks sync (see indexer.ts).
+      //
+      // 日本語
+      // 索引の作成側がリンク経由の範囲外へのアクセスを拒否するのは、セキュリティ上の失敗。
+      // 同期を止めるのはこの種類だけ。indexer.ts を参照。
       vi.mocked(rebuildTeamAutoMemoryIndex).mockRejectedValueOnce(
         new TeamMemoryRootSecurityError(
           'Refusing to write team memory index: /tmp/.qwen/team-memory is a ' +
@@ -9773,6 +10453,10 @@ describe('Server Config (config.ts)', () => {
 
       // Gate proof: sync is enabled, yet the security rejection skips it; stop
       // treating TeamMemoryRootSecurityError as blocking and this fails.
+      //
+      // 日本語
+      // 同期は有効だが、セキュリティ上の拒否により省かれることを確かめる。
+      // TeamMemoryRootSecurityError で停止しなくなると、この試験が失敗する。
       expect(rebuildTeamAutoMemoryIndex).toHaveBeenCalledTimes(1);
       expect(syncTeamMemory).not.toHaveBeenCalled();
     }));
@@ -9781,6 +10465,11 @@ describe('Server Config (config.ts)', () => {
     // An EACCES/ENOSPC/EPERM rebuild failure is not a security escape, so it
     // must NOT permanently gate legitimate sync; it self-corrects on the next
     // successful rebuild.
+    //
+    // 日本語
+    // 再構築時の EACCES、ENOSPC、EPERM は、セキュリティ境界からの逸脱ではない。
+    // 正当な同期を恒久的に止めてはいけない。
+    // 次の再構築が成功すれば解消する。
     withTeamSync(async (config) => {
       vi.mocked(rebuildTeamAutoMemoryIndex).mockRejectedValueOnce(
         Object.assign(new Error('EACCES: permission denied, lstat'), {
@@ -9797,6 +10486,10 @@ describe('Server Config (config.ts)', () => {
   it('syncs when the rebuild succeeds and sync is enabled (positive gate)', () =>
     // Complement to the negative branches: inverting or removing the sync
     // condition is caught here.
+    //
+    // 日本語
+    // 同期しない分岐を検証するケースと対になる。
+    // 同期条件の反転や削除を、ここで検出する。
     withTeamSync(async (config) => {
       vi.mocked(rebuildTeamAutoMemoryIndex).mockResolvedValueOnce(
         '# Team Memory\n\n- [Shared](shared.md)',
@@ -9818,6 +10511,9 @@ describe('Server Config (config.ts)', () => {
 
     await config.refreshHierarchicalMemory();
     // A second refresh must not re-emit the warning (latched once per process).
+    //
+    // 日本語
+    // 警告はプロセスで一度だけ記録するので、二度目の更新では出力しない。
     await config.refreshHierarchicalMemory();
 
     expect(getTeamMemoryShareabilityWarning).toHaveBeenCalledTimes(1);
@@ -9827,15 +10523,24 @@ describe('Server Config (config.ts)', () => {
   // #12029: the ratio alone means a large window never warns. 15% of a 1M
   // window is 150,000 tokens of always-on context — an absolute ceiling is what
   // makes the warning fire where the cost is actually paid.
+  //
+  // 日本語
+  // #12029。割合だけでは、大きなウィンドウでは警告が実質出ない。
+  // 100万トークンの15%は常時有効なコンテキスト15万トークンに当たる。
+  // 実際にコストが発生する量で警告するには絶対上限が必要。
   it('warns about a large always-on context on a large window, naming the token bound', async () => {
     const config = makeConfig({
-      userMemory: 'a'.repeat(48_000), // ~12,000 tokens
+      userMemory: 'a'.repeat(48_000), // ~12,000 tokens（約12,000トークン。）
       generationConfig: { contextWindowSize: 1_000_000 },
     });
 
     expectWarning(config, 'uses about 12,000 tokens');
     // The bound that actually fired leads, and the window is still named so a
     // reader can see how the budget was derived.
+    //
+    // 日本語
+    // 実際に達した上限を最初に出す。
+    // 利用者が予算の計算根拠を確認できるよう、ウィンドウの大きさも引き続き示す。
     expectWarning(
       config,
       "more than 10,000 tokens — the smaller of that and 15% of this model's 1,000,000 token context window",
@@ -9845,7 +10550,7 @@ describe('Server Config (config.ts)', () => {
 
   it('keeps naming the percentage when the ratio is the binding bound', async () => {
     const config = makeConfig({
-      userMemory: 'a'.repeat(800), // 200 tokens, against 15% of 1,000
+      userMemory: 'a'.repeat(800), // 200 tokens, against 15% of 1,000（1,000トークンの15%に対し、200トークン。）
       generationConfig: { contextWindowSize: 1_000 },
     });
 
@@ -9854,6 +10559,10 @@ describe('Server Config (config.ts)', () => {
 
   // The author of an extension rule that was dropped has to be told, or the
   // documented mechanism silently does nothing for them (#12030).
+  //
+  // 日本語
+  // 拡張機能のルールを除外した場合は、作成者に通知する必要がある。
+  // そうしないと仕様に記載された機能が黙って動かないように見える（#12030）。
   it('warns for each extension rule skipped for having no paths', async () => {
     const config = makeConfig();
     vi.mocked(loadServerHierarchicalMemory).mockResolvedValue(
@@ -9870,6 +10579,10 @@ describe('Server Config (config.ts)', () => {
 
   // A refresh replaces the list rather than appending to it, or a session that
   // reloads memory a few times shows the same warning several times over.
+  //
+  // 日本語
+  // 更新するたびに一覧を置き換えて、追記はしない。
+  // 追記すると、メモリを何度か読み直すセッションで同じ警告を繰り返し表示する。
   it('does not accumulate the same extension-rule warning across refreshes', async () => {
     const config = makeConfig();
     vi.mocked(loadServerHierarchicalMemory).mockResolvedValue(
@@ -9972,6 +10685,11 @@ describe('Server Config (config.ts)', () => {
     // A tier that cannot be read or written (EACCES, a rejected root) leaves
     // its legacy MEMORY.md stale, but the structured prompt is built from
     // scans — the rebuild must not block the protocol transition.
+    //
+    // 日本語
+    // EACCES やルートの拒否で読み書きできない階層では、旧形式の MEMORY.md が古いままになる。
+    // ただし構造化プロンプトは実ファイルの走査から組み立てるため、
+    // 再構築の失敗でプロトコルの切り替えを止めてはいけない。
     const config = Object.create(Config.prototype) as Config;
     Object.assign(config, {
       memoryRecallMode: 'legacy',
@@ -10017,6 +10735,10 @@ describe('Server Config (config.ts)', () => {
     vi.spyOn(config, 'isManagedMemoryAvailable').mockReturnValue(true);
     // The production predicate adds `&& !isSafeMode()`; keep the mock pointed
     // at it so the gate being exercised is the one client.ts relies on.
+    //
+    // 日本語
+    // 本番で使う判定には `&& !isSafeMode()` が加わる。
+    // client.ts が使う判定を検証できるよう、モックからも同じものを参照する。
     vi.spyOn(config, 'getManagedAutoMemoryEnabled').mockReturnValue(false);
     vi.spyOn(config, 'getProjectRoot').mockReturnValue('/tmp/project');
     const scan = vi
@@ -10034,6 +10756,10 @@ describe('Server Config (config.ts)', () => {
   it('prepareMemoryRecallTransition stays inert while the structured protocol is opted out', async () => {
     // A ready corpus must not flip the protocol on by itself: activation is
     // opt-in, so the readiness scan is never even consulted.
+    //
+    // 日本語
+    // コーパスが準備済みでも、それだけでプロトコルをオンにしてはいけない。
+    // 明示的な有効化が必要なので、準備状態の走査は参照されない。
     const config = Object.create(Config.prototype) as Config;
     Object.assign(config, {
       memoryRecallMode: 'legacy',
@@ -10062,6 +10788,13 @@ describe('Server Config (config.ts)', () => {
     // refreshHierarchicalMemory runs per user query, re-walking the whole
     // corpus after the mode has settled would put a full-corpus read on the
     // prompt critical path and then throw the result away.
+    //
+    // 日本語
+    // 走査はすべてのメモリファイルのフロントマターを読み、
+    // 結果を使うのはモードが未初期化の間だけ。
+    // refreshHierarchicalMemory はユーザーの問い合わせごとに動くので、
+    // モード確定後にもう一度全体を読むと、プロンプトを作るたびに走査を待たされ、
+    // その結果も捨てることになる。
     const previousEnv = process.env['QWEN_CODE_MEMORY_STRUCTURED_RECALL'];
     process.env['QWEN_CODE_MEMORY_STRUCTURED_RECALL'] = '1';
     try {
@@ -10091,6 +10824,9 @@ describe('Server Config (config.ts)', () => {
       await config.refreshHierarchicalMemory();
 
       // Settled: the mode is not re-derived, so the scan must not re-run.
+      //
+      // 日本語
+      // モードは確定済みで再判定しないので、走査を繰り返してはいけない。
       expect(scanMemoryMetadataCorpusStatus).toHaveBeenCalledTimes(1);
       expect(config.getMemoryRecallMode()).toBe('structured');
     } finally {
@@ -10127,6 +10863,14 @@ describe('Server Config (config.ts)', () => {
     // it was built from — dropping the catalog keeps it green while the
     // estimate under-reports by every MEMORY.md index line. Compare the quoted
     // figure across two index sizes instead.
+    //
+    // 日本語
+    // 警告は [userMemory, policy, catalog] を元に組み立てる。
+    // 完全版のプロトコルではポリシーだけで小さいウィンドウの上限を超えるため、
+    // 警告が出たことだけでは、どの要素を見積もりに使ったか分からない。
+    // カタログを外して MEMORY.md の索引の行をすべて過小評価しても、
+    // テストは通ってしまう。そこで、索引の大きさを二通りにして、
+    // 表示された見積もりの数値を比較する。
     const warningTokenFigure = (config: Config) => {
       const warning = config
         .getWarnings()
@@ -10218,6 +10962,10 @@ describe('Server Config (config.ts)', () => {
   const spyWriteStatus = () => vi.spyOn(runtimeStatus, 'writeRuntimeStatus');
   // The relocation and registry cases below spy on the process cwd, the
   // session registry and the runtime status sidecar: restore after each case.
+  //
+  // 日本語
+  // 下の移動とレジストリのテストは、プロセスの cwd、セッションレジストリ、
+  // ランタイム状態の補助ファイルを監視する。各テストの後で元に戻す。
   afterEach(() => {
     for (const spied of [
       process.chdir,
@@ -10229,7 +10977,7 @@ describe('Server Config (config.ts)', () => {
       if (vi.isMockFunction(spied)) spied.mockRestore();
     }
   });
-  /** The runtime status sidecar paths before and after a move to NEW_DIR. */
+  /** The runtime status sidecar paths before and after a move to NEW_DIR. （NEW_DIR に移動する前後の、ランタイム状態の補助ファイルのパス。） */
   const runtimeStatusPaths = (config: Config) => ({
     oldRuntimeStatusPath: new Storage(
       config.getTargetDir(),
@@ -10238,7 +10986,7 @@ describe('Server Config (config.ts)', () => {
       config.getSessionId(),
     ),
   });
-  /** Chats-dir paths of `config`'s session artifacts, old root and NEW_DIR. */
+  /** Chats-dir paths of `config`'s session artifacts, old root and NEW_DIR. （旧ルートと NEW_DIR にある、`config` のセッション成果物のチャットディレクトリ内のパス。） */
   const sessionArtifacts = (config: Config, suffixes: string[]) => {
     const chatsDir = (root: string) =>
       path.join(new Storage(root).getProjectDir(), 'chats');
@@ -10252,14 +11000,14 @@ describe('Server Config (config.ts)', () => {
       to: inDir(chatsDir(NEW_DIR)),
     };
   };
-  /** Report only `paths` and NEW_DIR as existing on disk. */
+  /** Report only `paths` and NEW_DIR as existing on disk. （ディスクにあるのは `paths` と NEW_DIR だけとして報告する。） */
   const existingPaths = (...paths: string[]) =>
     vi
       .mocked(fs.existsSync)
       .mockImplementation((pathToCheck) =>
         [...paths, NEW_DIR].includes(pathToCheck.toString()),
       );
-  /** The registry patch a move to NEW_DIR writes for `sessionId`. */
+  /** The registry patch a move to NEW_DIR writes for `sessionId`. （NEW_DIR に移動したときに `sessionId` に対して書く、レジストリの部分更新。） */
   const movedPatch = (sessionId: string) =>
     [
       {
@@ -10268,27 +11016,27 @@ describe('Server Config (config.ts)', () => {
       },
       sessionRegistry.SHARED_RECORD_SLOT,
     ] as const;
-  /** The registry patch a session switch to `sessionId` writes. */
+  /** The registry patch a session switch to `sessionId` writes. （`sessionId` にセッションを切り替えたときに書く、レジストリの部分更新。） */
   const switchedPatch = (config: Config, sessionId: string) =>
     [
       { sessionId, cwd: config.getTargetDir() },
       sessionRegistry.SHARED_RECORD_SLOT,
     ] as const;
-  /** A Config whose shared session record registration has settled. */
+  /** A Config whose shared session record registration has settled. （共有のセッションレコードの登録が完了した Config。） */
   const registeredConfig = async () => {
     const config = makeConfig();
     config.trackSessionRegistration(sharedRegistration());
     await expect(config.whenSessionRegistered()).resolves.toBe(true);
     return config;
   };
-  /** A Config with the runtime sidecar and/or registry armed as at startup. */
+  /** A Config with the runtime sidecar and/or registry armed as at startup. （起動時と同様にランタイムの補助ファイル、レジストリ、またはその両方を有効にした Config。） */
   const sidecarConfig = ({ sidecar = true, registered = true } = {}) => {
     const config = makeConfig();
     if (sidecar) config.markRuntimeStatusEnabled();
     if (registered) config.trackSessionRegistration(sharedRegistration());
     return config;
   };
-  /** An initialized Config serving `server`, with MCP discovery settled. */
+  /** An initialized Config serving `server`, with MCP discovery settled. （`server` を提供し、MCP 検出が完了した初期化済みの Config。） */
   const mcpReadyConfig = async (server: MCPServerConfig) => {
     const config = await initConfig({ mcpServers: { local: server } });
     const passes = mcpManagerOf(config).discoverAllMcpToolsIncremental;
@@ -10433,6 +11181,10 @@ describe('Server Config (config.ts)', () => {
   it('relocateWorkingDirectory should carry the session pr-bound callback to the fresh SessionService', async () => {
     // The callback is registered once at session init; relocation resets
     // sessionService, so a later `gh pr create` must still reach it.
+    //
+    // 日本語
+    // コールバックはセッション初期化時に一度だけ登録される。移動時に
+    // sessionService を再作成しても、後の `gh pr create` が届く必要がある。
     const config = makeConfig();
     const seen: Array<{ sessionId: string; number: number }> = [];
     config.getSessionService().setSessionPrBoundCallback((sessionId, pr) => {
@@ -10456,6 +11208,11 @@ describe('Server Config (config.ts)', () => {
     // Like the pr-bound callback, the goal-changed callback is registered
     // once at session init; relocation must re-carry it so a later goal
     // transition still bumps the catalog clock.
+    //
+    // 日本語
+    // PR の関連付け用と同様に、ゴールの変更通知もセッション初期化時に
+    // 一度だけ登録する。移動時に引き継がなければ、
+    // 後のゴール遷移でカタログの更新時刻が進まない。
     const config = makeConfig();
     const seen: string[] = [];
     config.getSessionService().setSessionGoalChangedCallback((sessionId) => {
@@ -10570,6 +11327,13 @@ describe('Server Config (config.ts)', () => {
     // hang `/cd` whenever HOME stalls while the project directory is healthy.
     // The settlement log pins that contract: `/cd` returns first, `ps`
     // settles a tick later.
+    //
+    // 日本語
+    // レジストリの部分更新は専用のキューで動き、`/cd` は意図的に待たない。
+    // 更新はホーム側のファイルシステムに書き込み、待つとプロジェクト側が正常でも、
+    // ホーム側が止まれば `/cd` も止まるため。
+    // 処理順序のログでその契約を検証する。`/cd` が先に戻り、
+    // `ps` は次のタイミングで確定する。
     const settled: string[] = [];
     const patchSpy = spyPatch().mockImplementation(async () => {
       await new Promise((resolve) => setTimeout(resolve, 10));
@@ -10592,6 +11356,11 @@ describe('Server Config (config.ts)', () => {
     // The registry's DIRECTORY column is how a user tells two live sessions
     // apart; the switch must reach it (and the directory-derived name) or
     // `qwen sessions ps` keeps showing the folder that was left.
+    //
+    // 日本語
+    // 利用者はレジストリの DIRECTORY 列で、二つの実行中セッションを区別する。
+    // 切り替えをこの列とディレクトリ由来の名前に反映しないと、
+    // `qwen sessions ps` が離れたフォルダーを表示し続ける。
     await vi.waitFor(() => {
       expect(patchSpy).toHaveBeenCalledWith(...movedPatch(sessionId));
       expect(settled).toContain('patch');
@@ -10604,6 +11373,12 @@ describe('Server Config (config.ts)', () => {
     // the global dir, the sidecar to the project's chats/ dir — independent
     // failure domains, so registered-but-sidecar-off is reachable and the /cd
     // patch must survive it. No markRuntimeStatusEnabled(): the failed write.
+    //
+    // 日本語
+    // startNewSession で別々の結果を検証するケースに対応する。
+    // レジストリの登録はグローバルディレクトリ、補助ファイルはプロジェクトの chats/ に書く。
+    // 障害の範囲が異なるため、登録済みで補助ファイルだけ無効になり得る。その状態でも /cd の更新は必要。
+    // 書き込み失敗を再現するため markRuntimeStatusEnabled() を呼ばない。
     const config = sidecarConfig({ sidecar: false });
     const sessionId = config.getSessionId();
     mockProcessCwd(NEW_DIR);
@@ -10614,6 +11389,9 @@ describe('Server Config (config.ts)', () => {
     await config.relocateWorkingDirectory(NEW_DIR);
 
     // The patch rides its own fire-and-forget chain; let it settle.
+    //
+    // 日本語
+    // 部分更新は専用キューで、呼び出し元が待たずに実行する。完了まで待つ。
     await vi.waitFor(() =>
       expect(patchSpy).toHaveBeenCalledWith(...movedPatch(sessionId)),
     );
@@ -10626,6 +11404,13 @@ describe('Server Config (config.ts)', () => {
     // global dir), so only the sidecar gate is armed. A gate regressed to
     // `if (!this.sessionRegistryActive) return;` would silently stop
     // refreshing runtime.json on /cd for these sessions.
+    //
+    // 日本語
+    // 逆の食い違い。起動時の補助ファイルへの書き込みは成功したが、
+    // registerSession が false を返した。別プロセスの識別情報の拒否や、
+    // グローバルディレクトリへの書き込み不可が原因なので、補助ファイル側だけが有効。
+    // 判定が `if (!this.sessionRegistryActive) return;` に戻ると、
+    // この状態のセッションでは /cd による runtime.json の更新が黙って止まる。
     const config = sidecarConfig({ registered: false });
     const sessionId = config.getSessionId();
     const { oldRuntimeStatusPath, newRuntimeStatusPath } =
@@ -10650,6 +11435,12 @@ describe('Server Config (config.ts)', () => {
     // independent failure domains: a sidecar write rejecting on a read-only
     // or full project filesystem must not skip the registry patch, or `ps`
     // advertises the pre-/clear session id until process exit.
+    //
+    // 日本語
+    // 補助ファイルはプロジェクト内の chats/、レジストリはグローバルディレクトリにあり、
+    // 障害範囲は相互に独立している。プロジェクト側が読み取り専用または容量不足で
+    // 補助ファイルへの書き込みが失敗しても、レジストリの部分更新を省いてはいけない。
+    // 省くと `ps` は、プロセス終了まで /clear 前のセッション ID を表示する。
     const config = sidecarConfig();
     spyWriteStatus().mockRejectedValue(new Error('read-only project fs'));
     const patchSpy = spyPatch().mockResolvedValue(true);
@@ -10716,7 +11507,7 @@ describe('Server Config (config.ts)', () => {
     expect(calls[1]).toEqual(switchedPatch(config, newSessionId)[0]);
   });
 
-  /** A registered Config whose first registry patch is skipped. */
+  /** A registered Config whose first registry patch is skipped. （登録済みで、最初のレジストリ更新が見送られる Config。） */
   const skippingOnceConfig = async () => {
     const config = await registeredConfig();
     const patchSpy = spyPatch()
@@ -10729,6 +11520,11 @@ describe('Server Config (config.ts)', () => {
     // The advertise is one-shot: no later /clear or /cd re-asserts ipcPath,
     // so a patch skipped on transient fd pressure must retry itself or the
     // inbox stays undiscoverable until restart.
+    //
+    // 日本語
+    // アドレスの公開は一度だけで、後の /clear や /cd は ipcPath を再設定しない。
+    // ファイルディスクリプターの一時的な不足で更新を見送った場合は自分で再試行する。
+    // そうしないと再起動まで受信箱が見つからない。
     const { config, patchSpy } = await skippingOnceConfig();
 
     await config.updateSessionRegistryIpcPath('/tmp/peer.sock');
@@ -10745,6 +11541,12 @@ describe('Server Config (config.ts)', () => {
     // and the final removal must name the right one: the default slot would
     // resolve to a `<pid>.json` such a process never wrote, so a hosted
     // session's record would never be updated nor removed.
+    //
+    // 日本語
+    // 複数のセッションをホストするプロセスは、セッションごとに一つのレコードを持つ。
+    // 部分更新も最後の削除も正しいレコードを指定する必要がある。
+    // 既定の枠は、このプロセスが書いたことのない `<pid>.json` に解決されるので、
+    // そのままではホストされたセッションの記録を更新も削除もできない。
     const config = makeConfig();
     config.trackSessionRegistration(
       Promise.resolve({ registered: true, slot: 'a1b2c3d4' }),
@@ -10777,6 +11579,11 @@ describe('Server Config (config.ts)', () => {
     // A peer message pinned to an id this process does not hold means the
     // record may be the stale side (a /clear patch skipped under fd
     // pressure); re-asserting is the fix, and it retries like the advertise.
+    //
+    // 日本語
+    // このプロセスが保持しない ID 宛てのピアメッセージが届いた場合、
+    // ファイルディスクリプターの不足で /clear の更新が飛び、こちらの記録が古いことがある。
+    // 現在値を書き直して直し、アドレスの公開時と同じように再試行する。
     const { config, patchSpy } = await skippingOnceConfig();
 
     await config.reassertSessionRegistryRecord();
@@ -10824,6 +11631,14 @@ describe('Server Config (config.ts)', () => {
     // an address peers cannot authenticate to (sends read as 'sent' and are
     // silently dropped) with the suite still green. The first patch is
     // skipped, so the retry path carries the token too.
+    //
+    // 日本語
+    // `toMatchObject` と `toEqual` は { ipcPath } と { ipcPath, ipcToken: undefined } を
+    // 同等に扱うため、引数一つの呼び出しの検証はトークンを渡さなくても通る。
+    // どちらかの更新から ipcToken を外すと、ピアが認証できないアドレスを公開し、
+    // 送信結果が 'sent' と表示されてもメッセージは通知なしに破棄される。
+    // それでもテストが通ってしまう。最初の更新は見送られるので、
+    // 再試行の経路でもトークンを引き継ぐことを確認する。
     const { config, patchSpy } = await skippingOnceConfig();
 
     await config.updateSessionRegistryIpcPath('/tmp/peer.sock', 'tok-xyz');
@@ -10859,6 +11674,11 @@ describe('Server Config (config.ts)', () => {
     // The /cd-side mirror of the /clear pin: a rejecting sidecar write must
     // not skip the directory patch, nor surface through
     // relocateWorkingDirectory.
+    //
+    // 日本語
+    // /clear の検証に対応する /cd 側のケース。補助ファイルへの書き込みが拒否されても
+    // ディレクトリの更新を飛ばしてはならず、
+    // relocateWorkingDirectory からエラーを伝えてもいけない。
     const config = sidecarConfig();
     const sessionId = config.getSessionId();
     mockProcessCwd(NEW_DIR);
@@ -11002,10 +11822,18 @@ describe('Server Config (config.ts)', () => {
     // The reset below clears the recall mode; the prompt paired with it must
     // go too, or a failed refresh leaves the session routing to search_memory
     // while the legacy mode leaves that tool undeclared.
+    //
+    // 日本語
+    // 下のリセットはメモリ検索のモードを消すので、それに対応するプロンプトも消す必要がある。
+    // そうしないと、再読み込みが失敗した後も search_memory に誘導し続けるが、
+    // 従来のモードではそのツールは宣言されない。
     const config = new Config(baseParams);
     const newDir = path.resolve('/path/to/other');
     const chdirSpy = vi.spyOn(process, 'chdir').mockImplementation(() => {
       // Keep the test process in its original directory.
+      //
+      // 日本語
+      // テストプロセスを元のディレクトリに置いたままにする。
     });
     const cwdSpy = vi.spyOn(process, 'cwd').mockReturnValue(newDir);
     Object.assign(config, {
@@ -11077,7 +11905,7 @@ describe('Server Config (config.ts)', () => {
     }
   });
 
-  /** The arguments of the most recent memory load. */
+  /** The arguments of the most recent memory load. （最後に行ったメモリ読み込みの引数。） */
   const lastMemoryLoad = () =>
     vi.mocked(loadServerHierarchicalMemory).mock.calls.at(-1);
 
@@ -11165,7 +11993,7 @@ describe('Server Config (config.ts)', () => {
   });
 
   it('Config constructor should not call setMemoryFilename if contextFileName is not provided', () => {
-    new Config(baseParams); // baseParams does not have contextFileName
+    new Config(baseParams); // baseParams does not have contextFileName（baseParams に contextFileName は含まれない。）
     expect(mockSetMemoryFilename).not.toHaveBeenCalled();
   });
 
@@ -11202,13 +12030,16 @@ describe('Server Config (config.ts)', () => {
       .getDirectories();
 
     // The target directory plus the included directories.
+    //
+    // 日本語
+    // 対象のディレクトリと、追加で指定したディレクトリ。
     expect(directories).toHaveLength(3);
     expect(directories).toContain(path.resolve(baseParams.targetDir));
     expect(directories).toContain('/path/to/dir1');
     expect(directories).toContain('/path/to/dir2');
   });
 
-  /** A Config whose parameters carry no `telemetry` key at all. */
+  /** A Config whose parameters carry no `telemetry` key at all. （パラメーターに `telemetry` キーをまったく含まない Config。） */
   const withoutTelemetry = () => {
     const params: ConfigParameters = { ...baseParams };
     delete params.telemetry;
@@ -11296,7 +12127,7 @@ describe('Server Config (config.ts)', () => {
   });
 
   describe('GitCoAuthor Settings', () => {
-    /** getGitCoAuthor() for the given setting resolves to `commit` and `pr`. */
+    /** getGitCoAuthor() for the given setting resolves to `commit` and `pr`. （指定の設定を与えた getGitCoAuthor() が `commit` と `pr` に解決する。） */
     const expectCoAuthor = (
       gitCoAuthor: ConfigParameters['gitCoAuthor'],
       commit: boolean,
@@ -11317,6 +12148,10 @@ describe('Server Config (config.ts)', () => {
 
     // Legacy shape: before commit and PR attribution were split, this setting
     // was a single boolean governing both, so existing preferences carry over.
+    //
+    // 日本語
+    // 旧形式では、コミットと PR の帰属表示が分かれる前に
+    // 一つの真偽値で両方を制御していた。その設定を引き継ぐ。
     it.each([true, false])(
       'coerces legacy boolean %s to { commit, pr } with the same value',
       (value) => {
@@ -11329,8 +12164,18 @@ describe('Server Config (config.ts)', () => {
     // old "default-to-true on mismatch" policy). Honor common disable-intent
     // strings and fall through to disabled on unrecognisable input — safer
     // than turning attribution on against the user's clear opt-out.
+    //
+    // 日本語
+    // settings.json は手で編集できる。文字列が表す意図を読まなければ、
+    // 手で書いた `{ commit: "false" }` は `commit: true` になる。
+    // これは型の不一致で true に戻す以前の扱いによる。よく使われる無効化の文字列を解釈し、
+    // 認識できない入力も無効とする方が、
+    // ユーザーが明示的に無効化した帰属表示を有効にするより安全である。
     it.each([
       // Disable-intent strings.
+      //
+      // 日本語
+      // 無効化の意図を示す文字列。
       ['string "false"', 'false', false],
       ['string "FALSE"', 'FALSE', false],
       ['string "no"', 'no', false],
@@ -11338,19 +12183,31 @@ describe('Server Config (config.ts)', () => {
       ['string "0"', '0', false],
       ['empty string', '', false],
       // Enable-intent strings.
+      //
+      // 日本語
+      // 有効化の意図を示す文字列。
       ['string "true"', 'true', true],
       ['string "yes"', 'yes', true],
       ['string "on"', 'on', true],
       ['string "1"', '1', true],
       // Numbers.
+      //
+      // 日本語
+      // 数値。
       ['number 1', 1, true],
       ['number 0', 0, false],
       ['number 42', 42, false],
       // Other types fall through to disabled.
+      //
+      // 日本語
+      // ほかの型は無効として扱う。
       ['null', null, false],
       ['object', {}, false],
       ['array', [], false],
       // Unknown strings → disabled (don't quietly enable).
+      //
+      // 日本語
+      // 不明な文字列も無効。知らないうちに機能を有効にしない。
       ['unknown string', 'maybe', false],
     ])(
       'parses %s as %s for both commit and pr',
@@ -11361,6 +12218,9 @@ describe('Server Config (config.ts)', () => {
     );
 
     // A genuinely-absent sub-field still defaults to true (schema default).
+    //
+    // 日本語
+    // 子フィールドが本当に存在しない場合は、引き続きスキーマの既定値 true を使う。
     it('defaults absent commit/pr to true', () => {
       expectCoAuthor({} as { commit?: boolean; pr?: boolean }, true);
     });
@@ -11451,6 +12311,10 @@ describe('Server Config (config.ts)', () => {
   describe('OutboundCorrelation Configuration', () => {
     // Default-to-false is security-relevant — controls whether
     // `traceparent` is written onto outbound LLM/fetch request streams.
+    //
+    // 日本語
+    // 既定で false にすることはセキュリティに関係する。
+    // 外向きの LLM や fetch のリクエストに `traceparent` を載せるか決めるため。
     it.each<{
       label: string;
       outboundCorrelation: ConfigParameters['outboundCorrelation'];
@@ -11555,7 +12419,7 @@ describe('Server Config (config.ts)', () => {
         { host: 'host', directory: '/srv/project' },
         '/local/anchor',
       );
-    /** Built-ins without a Grep override, with tools.eager set to `eagerTools`. */
+    /** Built-ins without a Grep override, with tools.eager set to `eagerTools`. （Grep の上書きがなく、tools.eager を `eagerTools` に設定した組み込みツール。） */
     const eagerParams = (
       eagerTools: string[],
       extra: Partial<ConfigParameters> = {},
@@ -11620,6 +12484,11 @@ describe('Server Config (config.ts)', () => {
       // A first-run / text-only session reports no image modality, yet the tool
       // must still register: the gate moved to execute time so a hot /model
       // switch to an image model picks it up without re-running initialize().
+      //
+      // 日本語
+      // 初回実行やテキスト専用のセッションでは画像対応が報告されないが、ツールは登録する必要がある。
+      // 実行直前の判定に移したため、/model で画像モデルに切り替えると、
+      // initialize() を再実行せずに使える。
       vi.spyOn(config, 'getEffectiveInputModalities').mockReturnValue({});
 
       await config.initialize();
@@ -11631,11 +12500,20 @@ describe('Server Config (config.ts)', () => {
       // The tool only works under `qwen serve`, where the ACP session wires a
       // spawner; declaring it everywhere polluted interactive/headless action
       // spaces with a tool that can never succeed there.
+      //
+      // 日本語
+      // このツールが動くのは、ACP セッションが起動処理を設定する `qwen serve` だけ。
+      // すべての経路に宣言すると、対話やヘッドレスで使えないツールが
+      // 操作の候補に混ざってしまう。
       await initConfig();
 
       // Both entry points: a regression re-adding the tool eagerly via
       // `registry.registerTool(new CreateSubSessionTool(this))` never touches
       // `registerFactory`.
+      //
+      // 日本語
+      // 両方の登録経路を確認する。`registry.registerTool(new CreateSubSessionTool(this))` で
+      // 即時登録する回帰が起きても、`registerFactory` に現れないため。
       expect(registeredToolNames()).not.toContain(ToolNames.CREATE_SUB_SESSION);
       expect(
         vi
@@ -11650,6 +12528,13 @@ describe('Server Config (config.ts)', () => {
       // (`copyDiscoveredToolsFrom` never carries built-ins). The rebuild runs
       // on an `Object.create(base)` override, reaching the spawner through
       // prototype delegation.
+      //
+      // 日本語
+      // デーモンの ACP セッションが起動処理を設定するのは、自身のレジストリができた後。
+      // 後からサブエージェント用に再構築する際は、ここでツールを引き継ぐ必要がある。
+      // `copyDiscoveredToolsFrom` は組み込みツールを引き継がないため。
+      // 再構築は `Object.create(base)` の上書き層で動き、
+      // プロトタイプへの委譲で起動処理に到達する。
       const config = await initConfig();
       expect(registeredToolNames()).not.toContain(ToolNames.CREATE_SUB_SESSION);
 
@@ -11666,6 +12551,14 @@ describe('Server Config (config.ts)', () => {
     // auto-approval now, so only `tools.listDirectory.enabled` or `coreTools`
     // can open the opt-in gate. The #9827 row: without an allowlist ordinary
     // built-ins are not gated at registry level, but opt-in tools stay off.
+    //
+    // 日本語
+    // 「権限ルールが対象にしているだけでは list_directory を登録しない」（#10075）は、
+    // 差し戻した #9829 の副作用を検証する。`permissions.allow` と `ask` は
+    // 以前は登録時にツールを有効化していた。現在は自動承認だけに作用するので、
+    // 明示的に有効にできるのは `tools.listDirectory.enabled` と `coreTools` だけ。
+    // #9827 のケースでは、許可リストがなければ通常の組み込みツールを登録時に制限しない。
+    // 明示的な有効化が必要なツールはオフのまま。
     it.each`
       title                                                                                            | params                                                                                 | has                                                                                      | lacks
       ${'does not register list_directory by default (opt-in tool)'}                                   | ${{}}                                                                                  | ${[]}                                                                                    | ${[ToolNames.LS]}
@@ -11721,6 +12614,13 @@ describe('Server Config (config.ts)', () => {
       // --json-schema runs: without it the model loops until maxSessionTurns
       // and exits via the "plain text" failure path, expensive in tokens for
       // what is almost always a CI use case.
+      //
+      // 日本語
+      // ベアモードではツールを READ_FILE、EDIT、NOTEBOOK_EDIT、SHELL に絞る。
+      // ただし仮想の structured_output ツールは、--json-schema の実行を終える条件になる。
+      // これがないと、モデルは maxSessionTurns に達するまで実行を続け、
+      // 「プレーンテキスト」の失敗経路で終了する。
+      // ほとんどが CI で使う用途なので、不要なトークンを消費する。
       await initConfig({ bareMode: true, jsonSchema });
 
       expect(registeredToolNames()).toEqual([
@@ -11737,8 +12637,20 @@ describe('Server Config (config.ts)', () => {
       // there: only runNonInteractive's main / drain loops treat a successful
       // structured_output call as terminal, so a subagent would get "Session
       // will end now" and keep running — wasted tokens, no payload on stdout.
+      //
+      // 日本語
+      // サブエージェントの上書きは、createApprovalModeOverride や
+      // buildSubagentContextOverride から Object.create(base) を使い、
+      // プロトタイプへの委譲で親の Config を再利用する。再構築は `forSubAgent: true` で行う。
+      // `this.jsonSchema` は伝わるが、仮想ツールをここで登録してはいけない。
+      // 成功した structured_output の呼び出しを終了と扱うのは、runNonInteractive の
+      // メインループとキューを消化するループだけ。サブエージェントは
+      // 「Session will end now」を受け取っても実行を続け、標準出力に結果を出さずトークンを消費する。
       const config = await initConfig({ bareMode: true, jsonSchema });
       // Reset so only the forSubAgent rebuild's calls are observed.
+      //
+      // 日本語
+      // リセットし、forSubAgent で再構築した際の呼び出しだけを確認する。
       registerFactory().mockClear();
 
       await rebuildForSubAgent(config);
@@ -11746,12 +12658,20 @@ describe('Server Config (config.ts)', () => {
       const registeredNames = registeredToolNames();
       expect(registeredNames).not.toContain(ToolNames.STRUCTURED_OUTPUT);
       // The bare tools still register so the subagent has its toolset.
+      //
+      // 日本語
+      // ベアモードのツールは引き続き登録し、サブエージェントも使えるようにする。
       expect(registeredNames).toEqual(BARE_TOOLS);
     });
 
     // The leader-only property of request_shutdown is "enforced by absence":
     // a teammate's registry never contains it, so the call cannot be formed.
     // That only holds if the skip actually fires, which nothing asserted.
+    //
+    // 日本語
+    // request_shutdown をリーダー専用にするには、ほかの役割から登録を省く。
+    // チームメイトのレジストリに存在しなければ、呼び出し自体を組み立てられない。
+    // 登録が実際に省かれることが前提だが、その確認がなかった。
     it('registers request_shutdown for a leader but not for a subagent', async () => {
       const config = await initConfig({ agentTeamEnabled: true });
       expect(registeredToolNames()).toContain(ToolNames.REQUEST_SHUTDOWN);
@@ -11763,6 +12683,10 @@ describe('Server Config (config.ts)', () => {
       expect(subagentNames).not.toContain(ToolNames.REQUEST_SHUTDOWN);
       // The rest of the team surface still registers — only the leader-only
       // control tool is withheld.
+      //
+      // 日本語
+      // ほかのチーム機能は引き続き登録する。
+      // リーダー専用の制御ツールだけを除く。
       expect(subagentNames).toContain(ToolNames.SEND_MESSAGE);
     });
 
@@ -11779,6 +12703,13 @@ describe('Server Config (config.ts)', () => {
     // default (what the CLI resolver builds from OPENAI_BASE_URL /
     // OPENAI_API_KEY). The runtime model snapshot is captured only after the
     // registry is built, so the gate must read the resolved generation config.
+    //
+    // 日本語
+    // 環境変数だけを使う DashScope のケースには modelProviders の項目がなく、
+    // エンドポイントは OPENAI_BASE_URL、API キーの変数はその認証種別の既定値を使う。
+    // CLI が OPENAI_BASE_URL と OPENAI_API_KEY から組み立てる場合に相当する。
+    // ランタイムモデルのスナップショットはレジストリの構築後にしか得られないため、
+    // 判定は解決済みの生成設定を参照する必要がある。
     it.each`
       title                                                                                                     | env                                        | params                                                                                                                                                                                                                                                                 | registered
       ${'registers web_search when enabled with a usable env-declared backend'}                                 | ${{ WEB_SEARCH_GATE_TEST_KEY: 'sk-test' }} | ${{ webSearch: { enabled: true, model: 'qwen3.6-plus', baseUrl: DASHSCOPE_URL, apiKeyEnv: 'WEB_SEARCH_GATE_TEST_KEY' } }}                                                                                                                                              | ${true}
@@ -11880,6 +12811,10 @@ describe('Server Config (config.ts)', () => {
     it('pushes a one-time notice when web_search is enabled but misconfigured', async () => {
       // Enabled without a model: the tool must stay off with a diagnostic
       // notice, pushed exactly once across registry rebuilds.
+      //
+      // 日本語
+      // モデルを指定せずに有効にしても、ツールは無効のままにし、診断を通知する。
+      // レジストリを再構築しても、通知は合計一回だけ送る。
       const config = await initConfig({ webSearch: { enabled: true } });
       expect(registeredToolNames()).not.toContain(ToolNames.WEB_SEARCH);
 
@@ -11887,15 +12822,26 @@ describe('Server Config (config.ts)', () => {
       expect(webSearchNotices(config)[0]).toContain('no search model');
 
       // A registry rebuild must not duplicate the notice.
+      //
+      // 日本語
+      // レジストリの再構築で通知を重複させてはいけない。
       await config.createToolRegistry(undefined, { skipDiscovery: true });
       expect(webSearchNotices(config)).toHaveLength(1);
     });
 
     // ── #9827 / #10075: tools.eager keeps unlisted schemas out of the eager
     // model request, but demotes (not removes) the unlisted tools ──
+    //
+    // 日本語
+    // #9827 / #10075。tools.eager は一覧にないスキーマを最初のモデルリクエストから外す。
+    // 一覧にないツール自体は削除せず、遅延読み込みにする。
     it('registers tools.eager entries eagerly and demotes the rest to deferred (#9827, #10075)', async () => {
       // Mirrors the CLI wiring. `permissions.allow` is deliberately unset: the
       // eager/deferred split is driven solely by tools.eager (#10075).
+      //
+      // 日本語
+      // CLI の組み立てと同じ。`permissions.allow` は意図的に未設定にする。
+      // 即時読み込みと遅延読み込みの区別は tools.eager だけで決める（#10075）。
       await initConfig(
         eagerParams(
           [
@@ -11917,6 +12863,11 @@ describe('Server Config (config.ts)', () => {
       // Unlisted built-ins never reach the eager request (#9827), but since
       // #10075 they are demoted to deferred rather than dropped: still listed
       // in /tools and reachable via ToolSearch + ToolCall.
+      //
+      // 日本語
+      // 一覧にない組み込みツールは最初のリクエストに入らない（#9827）。
+      // #10075 以後は登録を削除せず、遅延読み込みにする。
+      // /tools に表示され、ToolSearch と ToolCall から呼び出せる。
       const demoted = [
         ToolNames.SEND_MESSAGE,
         ToolNames.UPDATE_GOAL,
@@ -11943,11 +12894,21 @@ describe('Server Config (config.ts)', () => {
       expectTools(deferred, [...demoted, ToolNames.SKILL]);
       // monitor stays eager: the "Shell" allow rule covers it so the shell
       // tool cannot be bypassed by switching to monitor.
+      //
+      // 日本語
+      // "Shell" の許可ルールが monitor にも適用されるので、monitor は即時読み込みのまま。
+      // monitor に切り替えてもシェルツールの制御を迂回できないようにする。
       expect(registered).toContain(ToolNames.MONITOR);
       // tools.eager never promotes a disabled tool into existence: LS is
       // listed, but its registration stays gated on isLsToolEnabled()
       // (tools.listDirectory.enabled / coreTools), off here, so the eager path
       // must neither register nor defer it.
+      //
+      // 日本語
+      // tools.eager で無効なツールを有効にすることはない。LS は一覧にあるが、
+      // 登録は引き続き isLsToolEnabled() の判定に従う。
+      // tools.listDirectory.enabled と coreTools がこのケースでは無効なので、
+      // 即時読み込みの経路では登録も遅延読み込み指定もしない。
       expect(registered).not.toContain(ToolNames.LS);
       expect(deferred).not.toContain(ToolNames.LS);
     });
@@ -11957,6 +12918,12 @@ describe('Server Config (config.ts)', () => {
       // but omitted from the eager list (and covered by no listed
       // meta-category — only "Shell" is listed) must be demoted via
       // registerPermissionDeferredFactory, never promoted to eager.
+      //
+      // 日本語
+      // 上のテストに対応するケース。tools.listDirectory.enabled で LS を有効にしても、
+      // 即時読み込みの一覧になく、一覧にある分類（ここでは "Shell" のみ）にも
+      // 含まれなければ、registerPermissionDeferredFactory で
+      // 遅延対象にする。即時読み込みにはしない。
       await initConfig(eagerParams(['Shell'], { lsToolEnabled: true }));
 
       expect(registeredToolNames()).not.toContain(ToolNames.LS);
@@ -11968,6 +12935,12 @@ describe('Server Config (config.ts)', () => {
       // allowlist (via the ListFiles alias) → eager via registerFactory. Guards
       // a registerLazy mutant that demotes LS whenever an eager list is active,
       // ignoring entry coverage (#10400).
+      //
+      // 日本語
+      // LS と tools.eager の組み合わせを検証する三つ目のケース。
+      // LS が有効で ListFiles の別名を通じて許可リストにも含まれるので、registerFactory で即時登録する。
+      // 即時読み込みの一覧があるだけで registerLazy が LS を無条件に遅延扱いにし、
+      // 一覧への包含を無視する変異を検出する（#10400）。
       await initConfig(
         eagerParams(['Shell', 'ListFiles'], { lsToolEnabled: true }),
       );
@@ -11989,9 +12962,16 @@ describe('Server Config (config.ts)', () => {
       expect(registered).toContain(ToolNames.READ_FILE);
       // deny wins over allowlist membership: a denied tool is hard-disabled —
       // neither registered eagerly nor deferred.
+      //
+      // 日本語
+      // 拒否設定は許可リストより優先する。拒否されたツールは完全に無効で、
+      // 即時登録も遅延登録も行わない。
       expect(registered).not.toContain(ToolNames.SHELL);
       expect(deferred).not.toContain(ToolNames.SHELL);
       // An unlisted (not denied) tool is deferred, not dropped (#10075).
+      //
+      // 日本語
+      // 拒否はされていないが一覧にないツールは、削除せず遅延読み込みにする（#10075）。
       expect(registered).not.toContain(ToolNames.SEND_MESSAGE);
       expect(deferred).toContain(ToolNames.SEND_MESSAGE);
     });
@@ -12007,12 +12987,28 @@ describe('Server Config (config.ts)', () => {
       // the file tools as deferred and prepareTools' eager filter strips them
       // from the forked agent's explicit tools list — the silent-disappearance
       // class #10075 set out to eliminate.
+      //
+      // 日本語
+      // スキルレビュー用のフォークは、createSkillScopedAgentConfig で
+      // 基底 Config を包む。範囲を限定した PermissionManager はファイルツールを
+      // 'registered' として返すが、基底側のマネージャーでは
+      // 有効な tools.eager の許可リストにより遅延対象になる。
+      // createToolRegistry は、上書きを設定した getPermissionManager() でマネージャーを解決する必要がある。
+      // `permissionManager` フィールドは Object.create のチェーンから基底側を参照する。
+      // フィールドを使うと、再構築ではファイルツールが遅延登録になり、
+      // prepareTools の即時読み込みの絞り込みにより、
+      // フォークしたエージェントの明示的なツール一覧から除かれる。
+      // これは #10075 が解消しようとした、ツールが通知なしで消える種類の問題である。
       const config = await initConfig(eagerParams([]));
       registerFactory().mockClear();
       registerDeferred().mockClear();
 
       // Mirrors runSkillReviewByAgent → createApprovalModeOverride →
       // rebuildToolRegistryOnOverride on the scoped wrapper.
+      //
+      // 日本語
+      // runSkillReviewByAgent から createApprovalModeOverride を経て、
+      // 範囲を限定したラッパーで rebuildToolRegistryOnOverride を呼ぶ流れを再現する。
       await rebuildForSubAgent(
         createSkillScopedAgentConfig(config, TARGET_DIR),
       );
@@ -12045,6 +13041,10 @@ describe('Server Config (config.ts)', () => {
 
       // Display names stand in for the (minified) class names in coreTools
       // and excludeTools; `coreTools: undefined` enables every tool by default.
+      //
+      // 日本語
+      // coreTools と excludeTools は、最小化後のクラス名の代わりに表示名を使う。
+      // `coreTools: undefined` なら既定ですべてのツールを有効にする。
       it.each`
         title                                                                                                           | params                                               | shellRegistered
         ${'should register a tool if coreTools contains the non-minified class name'}                                   | ${{ coreTools: ['Shell'] }}                          | ${true}
@@ -12066,6 +13066,9 @@ describe('Server Config (config.ts)', () => {
       /** Register a fresh omni-enabled registry and report what it holds.
        * `createToolRegistry` (not `initialize`) is the unit under test: it
        * is where the mode decision happens, and it runs before the omni
+       *
+       * 日本語
+       * Omni が有効な新しいレジストリを構築し、その内容を返す。検証するのは `initialize` ではなく `createToolRegistry`。モードを決める処理はここにあり、起動時の Omni 正規化より先に動く。
        * normalization block in startup. */
       async function omniToolNames(
         omniMemory?: Record<string, unknown>,
@@ -12088,10 +13091,20 @@ describe('Server Config (config.ts)', () => {
         // the harness injects recall before every request, so a registered
         // tool would let the model spend a call re-fetching memory it was
         // already handed — and registration is decided once, here.
+        //
+        // 日本語
+        // メモリを取得する二つの経路は排他的。sideQuery モードでは、
+        // 各リクエストの前にハーネスが検索結果を挿入する。
+        // ツールも登録すると、モデルがすでに渡されたメモリの再取得に
+        // 呼び出しを費やせてしまう。登録するかはここで一度だけ決める。
         const names = await omniToolNames({ recall: { mode: 'sideQuery' } });
         expect(names).not.toContain(ToolNames.OMNI_RECALL_MEDIA_MEMORY);
         // The rest of the omni toolset still registered — proof the tool is
         // missing because of the mode, not because omni was off.
+        //
+        // 日本語
+        // Omni のほかのツールは登録されている。
+        // 検索ツールが欠けている理由は、Omni が無効だからではなく、モードの違いである。
         expect(names).toContain(ToolNames.OMNI_DOWNSAMPLE_IMAGE);
       });
 
@@ -12100,6 +13113,12 @@ describe('Server Config (config.ts)', () => {
         // default is `active`, so a typo in the mode would silently hand the
         // model a recall tool in a session the user configured for passive
         // injection — the exact silent fallback the normalizer forbids.
+        //
+        // 日本語
+        // 不正な `omni.memory` は既定値に置き換えてはいけない。
+        // 既定は `active` なので、モードの誤記だけで、本来は受動的な挿入を選んだ
+        // セッションのモデルにも、知らせずに検索ツールを渡してしまう。
+        // 正規化処理は、そのような無言のフォールバックを禁止する。
         await expect(
           omniToolNames({ recall: { mode: 'passive' } }),
         ).rejects.toThrow(/omni\.memory\.recall\.mode/);
@@ -12109,6 +13128,10 @@ describe('Server Config (config.ts)', () => {
   describe('getTruncateToolOutputThreshold', () => {
     // `explicit` is the expected isTruncateToolOutputThresholdExplicit(),
     // where asserted.
+    //
+    // 日本語
+    // 検証する箇所で `explicit` は isTruncateToolOutputThresholdExplicit() の
+    // 期待値を示す。
     it.each`
       title                                                            | params                                                        | threshold                   | explicit
       ${'should return the default threshold'}                         | ${{}}                                                         | ${25_000}                   | ${false}
@@ -12205,6 +13228,16 @@ describe('Server Config (config.ts)', () => {
   // keeps startup-window MCP guardrail events from being dropped under legacy
   // blocking discovery and closes the progressive-mode race. These cover both
   // call orderings (pre-init and late-call).
+  //
+  // 日本語
+  // PR 14b の修正（Codex のラウンド4）。`Config.setMcpBudgetEventCallback` から
+  // pendingMcpBudgetCallback、createToolRegistry を経由して
+  // `registry.getMcpClientManager().setOnBudgetEvent` に至る連携は未検証だった。
+  // acpAgent のテストはセッターをスタブ化し、マネージャーのテストは Config を通らない。
+  // どちらも Config 内でいったん保留して適用する経路を検証しない。この経路は、
+  // 従来の同期検出で起動直後の MCP 制限イベントが失われるのを防ぎ、
+  // 段階的な検出での競合も防ぐ。
+  // ここでは初期化前と初期化後の両方の呼び出し順を検証する。
   describe('setMcpBudgetEventCallback handoff to McpClientManager', () => {
     it('applies pending callback when registry is created during initialize()', async () => {
       const config = makeConfig();
@@ -12212,18 +13245,30 @@ describe('Server Config (config.ts)', () => {
       // Called BEFORE initialize: stashed on `pendingMcpBudgetCallback` and
       // applied inside `createToolRegistry` once the manager exists, BEFORE
       // `discoverAllTools` / background discovery fires.
+      //
+      // 日本語
+      // 初期化前に呼ぶと `pendingMcpBudgetCallback` に保留される。
+      // マネージャーが作られたら `createToolRegistry` の中で適用し、
+      // `discoverAllTools` やバックグラウンド検出より先に反映する。
       config.setMcpBudgetEventCallback(cb);
       await config.initialize();
 
       const manager = mcpManagerOf(config);
       expect(manager.setOnBudgetEvent).toHaveBeenCalledWith(cb);
       // Exactly once per `createToolRegistry` invocation.
+      //
+      // 日本語
+      // `createToolRegistry` の呼び出しごとに、正確に一度だけ適用する。
       expect(manager.setOnBudgetEvent.mock.calls).toHaveLength(1);
     });
 
     it('applies callback directly to existing manager when called after initialize()', async () => {
       // Initialized WITHOUT a pending callback, so the createToolRegistry
       // apply branch is a no-op.
+      //
+      // 日本語
+      // 保留中のコールバックなしで初期化したので、
+      // createToolRegistry の適用分岐は何もしない。
       const config = await initConfig();
       const manager = mcpManagerOf(config);
       expect(manager.setOnBudgetEvent).not.toHaveBeenCalled();
@@ -12231,12 +13276,21 @@ describe('Server Config (config.ts)', () => {
       // Late-call path: the setter dispatches DIRECTLY to the existing manager
       // via its `if (this.toolRegistry)` branch, the path adapters use when
       // they find the manager only after Config is up.
+      //
+      // 日本語
+      // 初期化後に設定した場合、セッターは既存のマネージャーへ直接渡す。
+      // `if (this.toolRegistry)` の分岐を通る。
+      // アダプターが Config の起動後に初めてマネージャーを見つけた場合の経路である。
       const cb = vi.fn();
       config.setMcpBudgetEventCallback(cb);
       expect(manager.setOnBudgetEvent).toHaveBeenCalledWith(cb);
 
       // `undefined` clears the registration on the manager (parity with the
       // constructor-time `off`-mode strip in McpClientManager).
+      //
+      // 日本語
+      // `undefined` はマネージャー上の登録を解除する。
+      // McpClientManager のコンストラクターで `off` モードのコールバックを除く場合と揃える。
       config.setMcpBudgetEventCallback(undefined);
       expect(manager.setOnBudgetEvent).toHaveBeenLastCalledWith(undefined);
     });
@@ -12250,6 +13304,16 @@ describe('Server Config (config.ts)', () => {
       // routing subagent telemetry through the wrong session. The late call
       // now applies directly and clears the stash; the pre-init path still
       // stashes (the only way to reach a manager that doesn't exist yet).
+      //
+      // 日本語
+      // Codex のラウンド7。修正前は初期化後の設定でも
+      // `pendingMcpBudgetCallback` に代入した。そのため後続の `createToolRegistry` が、
+      // `createApprovalModeOverride` や
+      // `buildSubagentContextOverride` によるサブエージェントの上書き時に
+      // 保留値を継承し、親セッションの ACP プッシュ通知をサブエージェント用マネージャーに設定していた。
+      // その結果サブエージェントのテレメトリーが別のセッションへ届いた。
+      // 現在は初期化後なら直接渡して保留値を消し、
+      // 初期化前ならまだ存在しないマネージャーへ渡すために引き続き保留する。
       const config = await initConfig();
       const manager = mcpManagerOf(config);
 
@@ -12258,6 +13322,9 @@ describe('Server Config (config.ts)', () => {
       expect(manager.setOnBudgetEvent).toHaveBeenCalledWith(cb);
 
       // A subagent-override rebuild must NOT receive the parent's callback.
+      //
+      // 日本語
+      // サブエージェントの上書きからレジストリを再構築しても、親のコールバックを引き継いではいけない。
       const subagentRegistry = (await rebuildForSubAgent(
         config,
       )) as unknown as {
@@ -12307,13 +13374,13 @@ describe('explicit folder trust for repository execution', () => {
 
 describe('setApprovalMode with folder trust', () => {
   const baseParams = MINIMAL_PARAMS;
-  /** A Config whose folder trust decision is pinned to `trusted`. */
+  /** A Config whose folder trust decision is pinned to `trusted`. （フォルダーの信頼判定を `trusted` に固定した Config。） */
   const trustedConfig = (trusted = true) => {
     const config = new Config(baseParams);
     vi.spyOn(config, 'isTrustedFolder').mockReturnValue(trusted);
     return config;
   };
-  /** A Config built from baseParams with the given parameter overrides. */
+  /** A Config built from baseParams with the given parameter overrides. （baseParams に指定の上書きを適用して作る Config。） */
   const makeConfig = (overrides: Partial<ConfigParameters> = {}) =>
     new Config({ ...baseParams, ...overrides });
   const initConfig = async (overrides: Partial<ConfigParameters> = {}) => {
@@ -12323,7 +13390,7 @@ describe('setApprovalMode with folder trust', () => {
   };
   const UNTRUSTED_ERROR =
     'Cannot enable privileged approval modes in an untrusted folder.';
-  /** Apply `modes` to `config` in order. */
+  /** Apply `modes` to `config` in order. （`config` に `modes` を順番に適用する。） */
   const setModes = (config: Config, ...modes: ApprovalMode[]) => {
     for (const mode of modes) config.setApprovalMode(mode);
   };
@@ -12348,6 +13415,12 @@ describe('setApprovalMode with folder trust', () => {
       // just the message: the 403 mapping in `serve/server.ts` matches
       // `err instanceof TrustGateError`, and a revert to `throw new Error(...)`
       // would silently downgrade to 500 while the message test kept passing.
+      //
+      // 日本語
+      // #4297 の追加修正1（16:32:44 ラウンド S3）。メッセージだけでなく、例外の型を検証する。
+      // `serve/server.ts` で 403 に対応付ける際には
+      // `err instanceof TrustGateError` を見る。`throw new Error(...)` に戻すと、
+      // メッセージのテストが通っても、気付かないうちに 500 へ変わる。
       const config = trustedConfig(false);
       expect(() => config.setApprovalMode(mode)).toThrow(TrustGateError);
       expect(() => config.setApprovalMode(mode)).toThrow(UNTRUSTED_ERROR);
@@ -12365,7 +13438,7 @@ describe('setApprovalMode with folder trust', () => {
       debugMode: false,
       model: 'test-model',
       cwd: '.',
-      trustedFolder: false, // Untrusted
+      trustedFolder: false, // Untrusted（信頼されていない。）
     });
     expect(() => config.setApprovalMode(ApprovalMode.PLAN)).not.toThrow();
   });
@@ -12532,6 +13605,12 @@ describe('setApprovalMode with folder trust', () => {
     // PLAN again should not overwrite prePlanMode. 'records prePlanMode=yolo
     // for a Shift+Tab cycle into plan mode' simulates the Shift+Tab cycle
     // order default → auto-edit → auto → yolo → plan.
+    //
+    // 日本語
+    // 「すでにプランモードなら直前のモードは変更しない」の検証では、
+    // PLAN を再設定しても prePlanMode を上書きしない。
+    // 「Shift+Tab でプランモードに入る前に prePlanMode=yolo を記録する」の検証では、
+    // default、auto-edit、auto、yolo、plan の順を再現する。
     it.each`
       title                                                              | modes                                                                                | expected
       ${'should save pre-plan mode when entering plan mode'}             | ${[ApprovalMode.AUTO_EDIT, ApprovalMode.PLAN]}                                       | ${ApprovalMode.AUTO_EDIT}
@@ -12569,6 +13648,9 @@ describe('setApprovalMode with folder trust', () => {
 
       expect(config.consumePendingManualPlanExitNotice()).toBe(true);
       // One-shot: consumed on first read.
+      //
+      // 日本語
+      // 一回限り。最初に読んだ時点で消費する。
       expect(config.consumePendingManualPlanExitNotice()).toBe(false);
     });
 
@@ -12598,7 +13680,7 @@ describe('setApprovalMode with folder trust', () => {
       expect(config.consumePendingManualPlanExitNotice()).toBe(false);
     });
 
-    /** Latest notice's current mode for `config`, claiming it. */
+    /** Latest notice's current mode for `config`, claiming it. （`config` の最新通知を消費し、通知が示す現在のモードを返す。） */
     const noticeMode = (config: Config) =>
       config.takePendingManualPlanExitNotice()?.currentMode;
 
@@ -12727,7 +13809,7 @@ describe('setApprovalMode with folder trust', () => {
   });
 
   describe('AUTO mode', () => {
-    /** Auto-mode denial counters: consecutive/total block and unavailable. */
+    /** Auto-mode denial counters: consecutive/total block and unavailable. （AUTO モードの拒否カウンター。ブロックと利用不可について、連続回数と総数を持つ。） */
     const denials = (block = 0, unavailable = 0, totalBlock = block) => ({
       consecutiveBlock: block,
       consecutiveUnavailable: unavailable,
@@ -12755,14 +13837,23 @@ describe('setApprovalMode with folder trust', () => {
     it('setApprovalMode resets the denial-tracking counters', () => {
       const config = trustedConfig();
       // Enter AUTO with accumulated denial counters.
+      //
+      // 日本語
+      // 拒否カウンターに値が残った状態で AUTO に入る。
       config.setApprovalMode(ApprovalMode.AUTO);
       config.setAutoModeDenialState(denials(3, 2, 5));
 
       // Switch away and back; the counters must be wiped clean.
+      //
+      // 日本語
+      // 別のモードに切り替えて戻る。カウンターはすべて消去される必要がある。
       config.setApprovalMode(ApprovalMode.DEFAULT);
       expect(config.getAutoModeDenialState()).toEqual(denials());
 
       // And entering AUTO again should also start fresh (no leftover state).
+      //
+      // 日本語
+      // さらにもう一度 AUTO に入った場合も、以前の状態が残らず初期状態から始まる。
       config.setAutoModeDenialState(denials(1));
       config.setApprovalMode(ApprovalMode.AUTO);
       expect(config.getAutoModeDenialState()).toEqual(denials());
@@ -12775,6 +13866,9 @@ describe('setApprovalMode with folder trust', () => {
       config.setAutoModeDenialState(populated);
 
       // No-op mode set — state should be preserved.
+      //
+      // 日本語
+      // 同じモードを再設定しても何も変わらず、状態は維持する。
       config.setApprovalMode(ApprovalMode.AUTO);
       expect(config.getAutoModeDenialState()).toEqual(populated);
     });
@@ -12836,7 +13930,7 @@ describe('setApprovalMode with folder trust', () => {
     );
     const CONTAINMENT_ERROR =
       'plansDirectory must resolve within the project root';
-    /** A Config writing plans for test-session-123 under ./project-plans. */
+    /** A Config writing plans for test-session-123 under ./project-plans. （test-session-123 のプランを ./project-plans 配下へ書く Config。） */
     const plansConfig = () =>
       makeConfig({
         sessionId: 'test-session-123',
@@ -12844,7 +13938,7 @@ describe('setApprovalMode with folder trust', () => {
       });
     const errnoError = (code: string): NodeJS.ErrnoException =>
       Object.assign(new Error(code), { code });
-    /** Back the fs write/rename/read mocks with an in-memory file store. */
+    /** Back the fs write/rename/read mocks with an in-memory file store. （fs の書き込み、名前変更、読み取りのモックを、メモリ内のファイルストアに接続する。） */
     const mockPlanFileStore = () => {
       const storedFiles = new Map<string, string>();
       (fs.writeFileSync as Mock).mockImplementation((pathToWrite, contents) => {
@@ -12864,7 +13958,7 @@ describe('setApprovalMode with folder trust', () => {
         return contents;
       });
     };
-    /** realpathSync maps the given paths and resolves all others to themselves. */
+    /** realpathSync maps the given paths and resolves all others to themselves. （realpathSync は指定のパスを対応付け、ほかのパスはそのまま返す。） */
     const mapRealpath = (mapped: Record<string, string>) =>
       vi
         .mocked(fs.realpathSync)
@@ -12876,7 +13970,7 @@ describe('setApprovalMode with folder trust', () => {
       vi
         .mocked(fs.realpathSync)
         .mockImplementation((pathToResolve) => pathToResolve.toString());
-    /** readdirSync lists `entries` for the given directories and nothing elsewhere. */
+    /** readdirSync lists `entries` for the given directories and nothing elsewhere. （readdirSync は指定のディレクトリに対してだけ `entries` を返す。） */
     const mapReaddir = (entries: Record<string, string[]>) =>
       (fs.readdirSync as Mock).mockImplementation(
         (pathToCheck) => entries[pathToCheck.toString()] ?? [],
@@ -12886,7 +13980,7 @@ describe('setApprovalMode with folder trust', () => {
       (fs.readFileSync as Mock).mockImplementation(() => {
         throw errnoError(code);
       });
-    /** '# My Plan' went through the configured plans dir's atomic write. */
+    /** '# My Plan' went through the configured plans dir's atomic write. （'# My Plan' が、設定済みプランディレクトリへのアトミックな書き込みを通った。） */
     const expectPlanWritten = () => {
       expect(fs.mkdirSync).toHaveBeenCalledWith(PLANS_DIR, { recursive: true });
       expect(fs.writeFileSync).toHaveBeenCalledWith(
@@ -12896,7 +13990,7 @@ describe('setApprovalMode with folder trust', () => {
       );
       expect(fs.renameSync).toHaveBeenCalledWith(PLAN_TMP, PLAN_FILE);
     };
-    /** Run `body` after `mockReaddir`, resetting readdirSync afterwards. */
+    /** Run `body` after `mockReaddir`, resetting readdirSync afterwards. （`mockReaddir` の後で `body` を実行し、完了後 readdirSync をリセットする。） */
     const withReaddir = (mockReaddir: () => void, body: () => void) => {
       mockReaddir();
       try {
@@ -12914,6 +14008,9 @@ describe('setApprovalMode with folder trust', () => {
         { recursive: true },
       );
       // Writes to a temp file first, then atomically renames to the final path.
+      //
+      // 日本語
+      // 最初に一時ファイルに書き、最終パスへアトミックに名前を変更する。
       expect(fs.writeFileSync).toHaveBeenCalledWith(
         expect.stringContaining('.tmp'),
         '# My Plan\n1. Step one\n2. Step two',
@@ -12987,6 +14084,12 @@ describe('setApprovalMode with folder trust', () => {
       // plan file still belongs to the parent's configured plans directory,
       // so containment must anchor at the plans-owning base Config, not at
       // the agent's workspace.
+      //
+      // 日本語
+      // 親のプロジェクトルートの外にいるチームメイトの作業ディレクトリ。
+      // プランファイルは引き続き親が設定したプランディレクトリに属する。
+      // 包含範囲の検査は、エージェントのワークスペースではなく、
+      // プランを所有する基底 Config を基準にする必要がある。
       const { config: agentConfig } = deriveAgentConfig(
         config,
         '/elsewhere/agent-cwd',
@@ -13234,6 +14337,9 @@ describe('setApprovalMode with folder trust', () => {
       await initConfig({ useRipgrep: true });
 
       // Exactly one grep tool is registered.
+      //
+      // 日本語
+      // grep ツールは正確に一つ登録する。
       expect(grepRegistrations().length).toBe(1);
       expect(canUseRipgrep).toHaveBeenCalledWith(true);
     });
@@ -13316,6 +14422,13 @@ describe('disabledTools runtime sync (#4282 fold-in 5 P2-2 / #4297 fold-in 5)', 
     // settings, so a `tools.disabled` toggle since construction applies on the
     // next `ToolRegistry.registerTool`. A regression dropping the setter (or
     // re-freezing the field) would silently re-enable just-disabled tools.
+    //
+    // 日本語
+    // デーモンの `acpAgent` の MCP 再起動処理は
+    // ワークスペース設定を読み直した後に `setDisabledTools(new Set(disabledList))` を呼ぶ。
+    // 構築後に `tools.disabled` を切り替えた場合、次の
+    // `ToolRegistry.registerTool` に反映される。セッターを削除するか、
+    // フィールドを再び固定すると、直前に無効にしたツールが通知なしで再有効化される。
     const config = withDisabled(['A', 'B']);
     expect(config.getDisabledTools()).toEqual(new Set(['A', 'B']));
     config.setDisabledTools(new Set(['B', 'C']));
@@ -13325,6 +14438,10 @@ describe('disabledTools runtime sync (#4282 fold-in 5 P2-2 / #4297 fold-in 5)', 
   it('setDisabledTools copies the input — caller mutations do not leak', () => {
     // The setter copies its input (`new Set(disabled)`), so a caller mutating
     // its own set later cannot retroactively change the live snapshot.
+    //
+    // 日本語
+    // セッターは入力を `new Set(disabled)` で複製する。
+    // 呼び出し側が後から自分の集合を変更しても、使用中のスナップショットには反映しない。
     const config = new Config(baseParams);
     const liveInput = new Set(['X']);
     config.setDisabledTools(liveInput);
@@ -13370,6 +14487,9 @@ describe('visibleTools', () => {
     const set = config.getVisibleTools();
     expect(set.has('web_fetch')).toBe(true);
     // always returns the same reference
+    //
+    // 日本語
+    // 常に同じ参照を返す。
     expect(config.getVisibleTools()).toBe(set);
   });
 });
@@ -13451,7 +14571,7 @@ describe('Model Switching and Config Updates', () => {
     usageStatisticsEnabled: false,
     telemetry: { enabled: false },
   };
-  /** A Config built from baseParams with the given parameter overrides. */
+  /** A Config built from baseParams with the given parameter overrides. （baseParams に指定の上書きを適用して作る Config。） */
   const makeConfig = (overrides: Partial<ConfigParameters> = {}) =>
     new Config({ ...baseParams, ...overrides });
 
@@ -13459,7 +14579,7 @@ describe('Model Switching and Config Updates', () => {
     vi.clearAllMocks();
   });
 
-  /** A qwen-oauth generator config for `model`, plus `extra`. */
+  /** A qwen-oauth generator config for `model`, plus `extra`. （`model` 用の qwen-oauth のジェネレーター設定と `extra`。） */
   const qwenGenerator = (
     model: string,
     extra: Partial<ContentGeneratorConfig> = {},
@@ -13469,7 +14589,7 @@ describe('Model Switching and Config Updates', () => {
     apiKey: 'test-key',
     ...extra,
   });
-  /** A Config authenticated as qwen-oauth against `initial`. */
+  /** A Config authenticated as qwen-oauth against `initial`. （`initial` に対し qwen-oauth として認証済みの Config。） */
   const authenticated = async (
     initial: ContentGeneratorConfig,
     sources?: GeneratorSources,
@@ -13479,7 +14599,7 @@ describe('Model Switching and Config Updates', () => {
     await config.refreshAuth(AuthType.QWEN_OAUTH);
     return config;
   };
-  /** Hot-switch `config` to `next`, the way ModelsConfig.switchModel does. */
+  /** Hot-switch `config` to `next`, the way ModelsConfig.switchModel does. （ModelsConfig.switchModel と同じ方法で、`config` を `next` へ動作中に切り替える。） */
   const switchTo = (
     config: Config,
     next: ContentGeneratorConfig,
@@ -13509,6 +14629,9 @@ describe('Model Switching and Config Updates', () => {
     expect(contentGenConfig['contextWindowSize']).toBe(1_000_000);
 
     // Switch to a model with different token limits.
+    //
+    // 日本語
+    // トークン上限が異なるモデルへ切り替える。
     await switchTo(
       config,
       qwenGenerator('qwen-max', {
@@ -13539,6 +14662,10 @@ describe('Model Switching and Config Updates', () => {
     expect(updatedConfig['toolResultContentFormat']).toBe('string');
     // Modalities are model-derived; a hot switch must refresh them so the
     // vision-bridge gate (getEffectiveInputModalities()) sees the new model.
+    //
+    // 日本語
+    // 入力種別はモデルから決まる。ホット切り替えで更新し、
+    // 画像ブリッジの判定（getEffectiveInputModalities()）が新しいモデルを参照できるようにする。
     expect(updatedConfig['modalities']).toEqual({ image: true });
     expect(config.getEffectiveInputModalities()).toEqual({ image: true });
 
@@ -13559,6 +14686,12 @@ describe('Model Switching and Config Updates', () => {
     // contentGeneratorConfig, which on the main route is this same object. A
     // hot switch rebuilds it field by field, so a per-model override that is
     // not copied would leave the gate reading the previous model's value.
+    //
+    // 日本語
+    // DashScope プロバイダーは自身の contentGeneratorConfig から
+    // enableRequestMetadata を読む。メイン経路では、同じ設定オブジェクトを指す。
+    // ホット切り替えではフィールドを一つずつ組み立て直す。モデル固有の上書きを
+    // コピーしなければ、判定は以前のモデルの値を参照し続ける。
     const config = await authenticated(
       qwenGenerator('qwen3-coder-plus', { enableRequestMetadata: false }),
       {
@@ -13594,6 +14727,9 @@ describe('Model Switching and Config Updates', () => {
     const refreshAuthSpy = vi.spyOn(config, 'refreshAuth');
 
     // A different auth type takes the full refresh path.
+    //
+    // 日本語
+    // 認証種別が異なれば全体を再構築する経路を通る。
     await switchTo(
       config,
       qwenGenerator('gemini-flash', {
@@ -13620,6 +14756,9 @@ describe('Model Switching and Config Updates', () => {
     );
 
     // Limits are now defined.
+    //
+    // 日本語
+    // 現在は上限が定義されている。
     expect(config.getContentGeneratorConfig()['contextWindowSize']).toBe(
       128_000,
     );
@@ -13659,9 +14798,15 @@ describe('Model Switching and Config Updates', () => {
     // runtime when a sub-agent runs on a different model than the parent:
     // tools that captured the parent Config at construction must still
     // resolve to the agent's values inside the agent's runtime frame.
+    //
+    // 日本語
+    // サブエージェントが親とは異なるモデルで動く場合、Config のゲッターは
+    // エージェントのランタイムが公開した実行単位の ALS の値を参照する。
+    // 構築時に親の Config を保持したツールも、
+    // エージェントの実行コンテキストではエージェント自身の値を取得する必要がある。
     const generator = () =>
       ({ generateContentStream: vi.fn() }) as unknown as ContentGenerator;
-    /** A Config whose instance fields hold `contentGenerator` and `generatorConfig`. */
+    /** A Config whose instance fields hold `contentGenerator` and `generatorConfig`. （インスタンスフィールドに `contentGenerator` と `generatorConfig` を持つ Config。） */
     function configWithInstanceFields(
       contentGenerator: ContentGenerator,
       generatorConfig: ContentGeneratorConfig,
@@ -13694,12 +14839,18 @@ describe('Model Switching and Config Updates', () => {
       };
 
       // Outside the frame, getters resolve to the parent's instance fields.
+      //
+      // 日本語
+      // コンテキストの外では、ゲッターは親のインスタンスフィールドを返す。
       expect(config.getContentGenerator()).toBe(parentGenerator);
       expect(config.getContentGeneratorConfig()).toBe(parentGeneratorConfig);
       expect(config.getModel()).toBe('parent-model');
       expect(config.getAuthType()).toBe(AuthType.QWEN_OAUTH);
 
       // Inside the frame, every getter resolves to the agent's view.
+      //
+      // 日本語
+      // コンテキストの内側では、すべてのゲッターがエージェント自身の値を返す。
       await runWithRuntimeContentGenerator(
         {
           contentGenerator: agentGenerator,
@@ -13714,6 +14865,9 @@ describe('Model Switching and Config Updates', () => {
       );
 
       // Frame exit restores resolution to the parent's instance fields.
+      //
+      // 日本語
+      // 実行コンテキストを抜けると、親のインスタンスフィールドを参照する状態に戻る。
       expect(config.getContentGenerator()).toBe(parentGenerator);
       expect(config.getModel()).toBe('parent-model');
     });
@@ -13737,13 +14891,16 @@ describe('Model Switching and Config Updates', () => {
         },
         async () => {
           // Empty model on the runtime view falls through to modelsConfig.
+          //
+          // 日本語
+          // 実行時の表示でモデルが空なら modelsConfig を使う。
           expect(config.getModel()).toBe(baseParams.model);
         },
       );
     });
   });
 
-  /** An initialized-looking Config with `mcpServers` in its settings layer. */
+  /** An initialized-looking Config with `mcpServers` in its settings layer. （設定層に `mcpServers` があり、初期化済みに見える Config。） */
   const liveMcpConfig = (mcpServers?: Record<string, MCPServerConfig>) => {
     const config = makeConfig(mcpServers ? { mcpServers } : {});
     internals(config).initialized = true;
@@ -13753,6 +14910,9 @@ describe('Model Switching and Config Updates', () => {
   describe('Config runtime MCP overlay', () => {
     it('addRuntimeMcpServer does not mutate this.mcpServers', () => {
       // Post-init state, so the runtime overlay is what gets written.
+      //
+      // 日本語
+      // 初期化後の状態なので、書き込むのは実行時の上書き層。
       const config = liveMcpConfig({
         'settings-server': new MCPServerConfig('cmd-a'),
       });
@@ -13780,7 +14940,7 @@ describe('Model Switching and Config Updates', () => {
   });
 
   describe('getMcpServers cascade with runtime overlay', () => {
-    /** Settings `shared` runs settings-cmd; the runtime overlay runs runtime-cmd. */
+    /** Settings `shared` runs settings-cmd; the runtime overlay runs runtime-cmd. （設定層の `shared` は settings-cmd、実行時の上書きは runtime-cmd を実行する。） */
     const overlaidShared = () => {
       const config = liveMcpConfig({
         shared: new MCPServerConfig('settings-cmd'),
@@ -13813,6 +14973,9 @@ describe('Model Switching and Config Updates', () => {
       config.addRuntimeMcpServer('blocked', new MCPServerConfig('cmd'));
       config.setExcludedMcpServers(['blocked']);
       // The entry appears in getMcpServers (UI layer filters via isMcpServerDisabled)
+      //
+      // 日本語
+      // 項目は getMcpServers に現れる。UI 層は isMcpServerDisabled で絞り込む。
       expect(config.getMcpServers()!['blocked']).toBeDefined();
       expect(config.isMcpServerDisabled('blocked')).toBe(true);
     });
@@ -13850,6 +15013,10 @@ describe('Model Switching and Config Updates', () => {
     it('should return raw modelId when currentAuthType is falsy', () => {
       // No authType: getModel() returns 'some-model' and getModelDisplayName
       // returns it as-is.
+      //
+      // 日本語
+      // authType がない。getModel() は 'some-model' を返し、
+      // getModelDisplayName はそのまま返す。
       expect(makeConfig({ model: 'some-model' }).getModelDisplayName()).toBe(
         'some-model',
       );
@@ -13878,6 +15045,10 @@ describe('Model Switching and Config Updates', () => {
     it('buildContextUsage handles MCP input patterns with runtime validation', async () => {
       // buildContextUsage backs MCP Stop dispatch; this pins its runtime type
       // coercion and edge cases.
+      //
+      // 日本語
+      // buildContextUsage は MCP の Stop イベントの送信で使う。
+      // 実行時の型変換と境界ケースをここで検証する。
       const { buildContextUsage } = await import('../hooks/context-usage.js');
 
       expect(buildContextUsage(128000, 64000)).toEqual({
@@ -13886,15 +15057,24 @@ describe('Model Switching and Config Updates', () => {
         input_tokens: 64000,
       });
       // Missing context_limit, zero input_tokens (the default), or both.
+      //
+      // 日本語
+      // context_limit がない、input_tokens が既定のゼロ、または両方。
       expect(buildContextUsage(undefined, 64000)).toBeUndefined();
       expect(buildContextUsage(128000, 0)).toBeUndefined();
       expect(buildContextUsage(undefined, 0)).toBeUndefined();
       // Strings (MCP might send them) fail Number.isFinite, valid or not.
+      //
+      // 日本語
+      // MCP が文字列を送る場合があるが、数値として妥当な表記でも Number.isFinite の判定には通らない。
       // @ts-expect-error - testing runtime validation
       expect(buildContextUsage('128000', 64000)).toBeUndefined();
       // @ts-expect-error - testing runtime validation
       expect(buildContextUsage('invalid', 64000)).toBeUndefined();
       // Negative values and a zero context_limit.
+      //
+      // 日本語
+      // 負の値と、ゼロの context_limit。
       expect(buildContextUsage(-128000, 64000)).toBeUndefined();
       expect(buildContextUsage(128000, -64000)).toBeUndefined();
       expect(buildContextUsage(0, 64000)).toBeUndefined();
@@ -13904,6 +15084,9 @@ describe('Model Switching and Config Updates', () => {
   /**
    * An initialized Config whose hook system is replaced by `hookSystem`, with
    * a test runtime id unless the double declares its own.
+   *
+   * 日本語
+   * フックシステムを `hookSystem` に置き換えた、初期化済みの Config。テストダブルが自身のランタイム ID を宣言しない限り、テスト用の ID を使う。
    */
   const withHookSystem = async (hookSystem: object) => {
     const config = makeConfig();
@@ -14067,11 +15250,20 @@ describe('Model Switching and Config Updates', () => {
     // the bus side. `eventName` is an open string on the wire, so the compiler
     // cannot catch a missing case, and `default:` replies with the same empty
     // success a real no-op produces.
+    //
+    // 日本語
+    // スキーマ側は HookEventName から導いた定義の食い違い検査を持つ。
+    // こちらはバス側の検査。`eventName` は通信上では任意の文字列なので、
+    // どの case が欠けてもコンパイラーは見つけられず、`default:` は
+    // 何もする必要がない正常ケースと同じ、空の成功応答を返す。
     it.each(Object.values(HookEventName))(
       'routes %s to a hook system method instead of the unknown-event default',
       async (eventName) => {
         const called: string[] = [];
         // Every fire method resolves an empty aggregate, which each arm accepts.
+        //
+        // 日本語
+        // 各発火メソッドは空の集約結果を返し、すべての分岐がそれを受け付ける。
         const hookSystem = new Proxy(
           {},
           {
@@ -14168,6 +15360,10 @@ describe('Model Switching and Config Updates', () => {
 
     // Events whose fire method returns the hook output itself, or undefined
     // when no hook is configured.
+    //
+    // 日本語
+    // 発火メソッドがフックの出力自体を返すイベント。
+    // フックが未設定なら undefined を返す。
     const directOutputRows = [
       {
         eventName: 'SessionStart',
@@ -14229,6 +15425,10 @@ describe('Model Switching and Config Updates', () => {
     it('uses a declared AgentType in the SessionStart wire example', () => {
       // The wire carries a raw string and nothing downstream validates it, so
       // this row is the example an out-of-process producer copies.
+      //
+      // 日本語
+      // 通信には未加工の文字列が入り、後段に検証処理がないので、
+      // この行を、別プロセスの送信側が参照する例とする。
       const row = directOutputRows.find(
         ({ eventName }) => eventName === 'SessionStart',
       )!;
@@ -14260,6 +15460,10 @@ describe('Model Switching and Config Updates', () => {
 
         // The call assertion also tells this arm apart from `default:`, which
         // publishes the same empty success reply without calling anything.
+        //
+        // 日本語
+        // 呼び出しの検証でも、この分岐を `default:` と区別できる。
+        // `default:` は何も呼ばず、同じ空の成功応答を送る。
         expect(fire).toHaveBeenCalledWith(...args, signal);
         expect(response.success).toBe(true);
         expect(response.output).toBeUndefined();
@@ -14296,6 +15500,10 @@ describe('Model Switching and Config Updates', () => {
       async ({ eventName, method, input, args }) => {
         // Two distinct outputs whose merge differs from the first, so
         // replying with one hook's output instead of the merged result fails.
+        //
+        // 日本語
+        // 異なる二つの出力を用意し、マージ結果が最初の出力と異なるようにする。
+        // これにより、集約せず一つのフックの出力を返すと失敗する。
         const finalOutput = { decision: 'block', reason: 'not yet' };
         const fire = vi.fn().mockResolvedValue({
           success: true,
@@ -14317,6 +15525,10 @@ describe('Model Switching and Config Updates', () => {
     it('awaits StopFailure hooks but replies with no output', async () => {
       // The shape HookAggregator returns for StopFailure: fire-and-forget,
       // outputs and errors dropped, no final output.
+      //
+      // 日本語
+      // StopFailure に対する HookAggregator の返り値の形式。完了結果は参照せず、
+      // 個々の出力やエラーを捨てるので、最終出力はない。
       const fire = vi.fn().mockResolvedValue({
         success: true,
         allOutputs: [],
@@ -14355,6 +15567,13 @@ describe('Model Switching and Config Updates', () => {
     // `case 'Stop':` branch: without it, deleting that branch or throwing
     // inside it leaves the whole package green while every configured Stop
     // hook silently stops blocking.
+    //
+    // 日本語
+    // ゴール固有の検証は、確認していた二つの応答フィールドと共に削除された。
+    // 残ったものが、現存する `case 'Stop':` の分岐を検証する唯一のテスト。
+    // このテストがなければ、分岐を削除したり中で例外を投げたりしても、
+    // パッケージ全体のテストが通ったまま、設定済みのすべての Stop フックが
+    // 通知なしで停止をブロックできなくなる。
     it('forwards the request input positionally, wraps the output, and counts the hooks that ran', async () => {
       const blockingOutput = {
         decision: 'block' as const,
@@ -14384,6 +15603,10 @@ describe('Model Switching and Config Updates', () => {
       expect(response.success).toBe(true);
       // Positional, so swapping the two strings is caught here rather than by
       // a consumer that happens to read only one of them.
+      //
+      // 日本語
+      // 引数の位置に意味がある。二つの文字列の入れ替えは、
+      // 偶然片方しか読まない利用側ではなく、ここで検出する。
       expect(fireStopEvent).toHaveBeenCalledWith(
         true,
         'last response',
@@ -14393,11 +15616,22 @@ describe('Model Switching and Config Updates', () => {
       // Read off the bridge response rather than through a consumer: both
       // consumers mask a missing value with `?? 1`, so an assertion made
       // through them would still pass if the producer stopped setting it.
+      //
+      // 日本語
+      // 利用側を通さず、ブリッジの応答から直接読む。
+      // 両方の利用側が不足値を `?? 1` で補うので、そこを介して検証すると、
+      // 送信側が値を設定しなくなっても通ってしまう。
       expect(response.stopHookCount).toBe(2);
       // The `createHookOutput('Stop', ...)` wrap: a plain object would carry
       // the same fields but none of the methods every consumer calls, so
       // without it no consumer can ask the output whether it blocks. Asserted
       // on the call, since this file's bare hooks mock returns undefined.
+      //
+      // 日本語
+      // `createHookOutput('Stop', ...)` で包む処理。素のオブジェクトは同じフィールドを持てるが、
+      // すべての利用側が呼ぶメソッドを持たない。
+      // 包まなければ利用側は出力に停止をブロックするか尋ねられない。
+      // このファイルの単純なフックモックは undefined を返すので、呼び出し自体を検証する。
       expect(vi.mocked(createHookOutput)).toHaveBeenCalledWith(
         'Stop',
         blockingOutput,
@@ -14419,9 +15653,16 @@ describe('Model Switching and Config Updates', () => {
       expect(response.output).toBeUndefined();
       expect(response.stopHookCount).toBe(0);
       // No final output means nothing to wrap.
+      //
+      // 日本語
+      // 最終出力がなければ包む対象もない。
       expect(vi.mocked(createHookOutput)).not.toHaveBeenCalled();
       // An absent last message is forwarded as the empty string, and usage
       // figures that cannot be computed are forwarded as undefined.
+      //
+      // 日本語
+      // 最後のメッセージがなければ空文字列を渡し、
+      // 算出できない使用量は undefined として渡す。
       expect(fireStopEvent).toHaveBeenCalledWith(
         false,
         '',
@@ -14474,7 +15715,7 @@ describe('Model Switching and Config Updates', () => {
     });
   });
 
-  /** A constructor-less Config, enough for the Todo reminder bookkeeping. */
+  /** A constructor-less Config, enough for the Todo reminder bookkeeping. （コンストラクターを通していない Config。Todo のリマインダーの状態管理には十分。） */
   const bareConfig = () => Object.create(Config.prototype) as Config;
 
   it('moves only the continued work chain Todo reminder', () => {
@@ -14596,7 +15837,7 @@ describe('Model Switching and Config Updates', () => {
     expect(config.getActiveTodoWorkChainOwner('old-retry')).toBe('old-retry');
   });
 
-  /** A chain `prompt-user` → `prompt-user-2` with a live related automatic turn. */
+  /** A chain `prompt-user` → `prompt-user-2` with a live related automatic turn. （`prompt-user` から `prompt-user-2` へ続く作業と、実行中の関連自動ターン。） */
   const continuedChainWithAutomaticTurn = (reminder: string) => {
     const config = bareConfig();
     config.startActiveTodoWorkChain('prompt-user');
@@ -14605,6 +15846,11 @@ describe('Model Switching and Config Updates', () => {
     // The branch an ordinary turn routes through when a reminder is
     // registered (#10953): it must re-point the chain without orphaning the
     // live automatic turn's mapping.
+    //
+    // 日本語
+    // リマインダー登録中に通常ターンが通る分岐（#10953）。
+    // 処理は参照先を付け直すが、実行中の自動ターンとの対応を
+    // 失ってはいけない。
     config.startActiveTodoWorkChain('prompt-user-2', 'prompt-user');
     return config;
   };
@@ -14614,6 +15860,10 @@ describe('Model Switching and Config Updates', () => {
 
     // The automatic turn completes the whole plan: its todo_write must reach
     // the shared owner and delete the finished plan's reminder.
+    //
+    // 日本語
+    // 自動ターンがプラン全体を完了する。todo_write は共有の所有者に届き、
+    // 完了済みプランのリマインダーを削除する必要がある。
     config.setActiveTodoReminder('prompt-auto', undefined);
 
     expect(config.getActiveTodoReminder('prompt-user-2')).toBeUndefined();
@@ -14627,6 +15877,15 @@ describe('Model Switching and Config Updates', () => {
     // session-wide regardless of ownership, so only this write discriminates
     // the retention loop: `owners.clear()` would orphan `prompt-auto` to
     // itself and leave the superseded plan re-injected.
+    //
+    // 日本語
+    // 関連する自動ターンが、未完了項目を残したまま todo_write を実行する場合も、
+    // 共有の所有者に解決する必要がある。更新したプランは
+    // 孤立した自動プロンプト ID に残る古いコピーではなく、フォアグラウンド側の作業に入る。
+    // 隣のテストの完了時の書き込みは、所有者に関係なくセッション全体を消去する。
+    // そのため保持処理を区別できるのは、ここでの未完了の書き込みだけ。
+    // `owners.clear()` では `prompt-auto` が自身にしか対応しなくなり、
+    // 置き換えられたプランが再挿入される。
     const config = continuedChainWithAutomaticTurn('R1');
 
     config.setActiveTodoReminder('prompt-auto', 'R2');
@@ -14639,6 +15898,12 @@ describe('Model Switching and Config Updates', () => {
     // completion todo_write resolves to its own prompt id and, before the
     // session-wide clear, would leave the foreground reminder behind. The
     // plan file is session-scoped, so completion must clear every reminder.
+    //
+    // 日本語
+    // 独立した cron や通知のターンには `continuedFrom` がない。
+    // 完了時の todo_write は自身のプロンプト ID に解決するため、セッション全体で
+    // 消去しなければフォアグラウンドのリマインダーが残る。
+    // プランファイルはセッション全体で共有するので、完了時はすべてのリマインダーを消す。
     const config = bareConfig();
     config.startActiveTodoWorkChain('p1');
     config.setActiveTodoReminder('p1', 'R');
@@ -14654,6 +15919,12 @@ describe('Model Switching and Config Updates', () => {
     // foreground head still owns the session plan file. A real write from the
     // foreground records that ownership; an isolated cron/notification turn
     // that rewrites the plan under its own owner must flip the predicate off.
+    //
+    // 日本語
+    // 継続の判定は、フォアグラウンドの最新プロンプトがセッションのプランファイルを
+    // 保持している場合だけ、登録済みのリマインダーを引き継ぐ。
+    // フォアグラウンドで実際に書き込むと、その所有関係を記録する。別の cron や通知ターンが
+    // 自身の所有者としてプランを書き換えた場合は、この判定が false になる必要がある。
     const config = bareConfig();
     const carriesForeground = () =>
       config.getActiveTodoReminder('p1') !== undefined &&
@@ -14681,6 +15952,10 @@ describe('Model Switching and Config Updates', () => {
 
     // The old head must no longer resolve to the shared owner; it falls back
     // to itself so the owners map does not grow one entry per continuation.
+    //
+    // 日本語
+    // 古い先頭は共有の所有者へ解決されなくなり、自分自身を指す。
+    // 所有者のマップが継続のたびに一つずつ増えないようにする。
     expect(config.getActiveTodoWorkChainOwner('prompt-user-2', 'stale')).toBe(
       'prompt-user-1',
     );
@@ -14722,6 +15997,12 @@ describe('applyWorkspaceAgentPersona', () => {
     // and `sourceType: 'agent'` alone deliberately does not open the surface —
     // these cases are about what an opted-in agent session gets, so they have
     // to say so.
+    //
+    // 日本語
+    // 入力元の種類に加えて、明示的な有効化を指定する。共同作業は既定ではオフ。
+    // `sourceType: 'agent'` だけでは機能を公開しない。
+    // このケースでは共同作業を有効にしたエージェントセッションを検証するため、
+    // その有効化も指定する。
     const config = new Config({
       ...baseParams,
       agentCollaborationEnabled: true,
@@ -14733,6 +16014,10 @@ describe('applyWorkspaceAgentPersona', () => {
   it('puts the persona where the main session prompt is read from', () => {
     // The whole reason no new machinery was needed: the prompt path already
     // prefers an override over the core prompt.
+    //
+    // 日本語
+    // 新しい仕組みが不要な理由は、既存のプロンプト処理で
+    // コアのプロンプトより上書きを優先するため。
     const config = agentSession();
 
     config.applyWorkspaceAgentPersona('You are alice.', 'alice');
@@ -14752,6 +16037,10 @@ describe('applyWorkspaceAgentPersona', () => {
   it('pins a session-agents session to default approval', () => {
     // Every write or command a session agent runs asks the person in the chat
     // session, whatever the settings say (session-multi-agent design §8-1).
+    //
+    // 日本語
+    // セッションエージェントが書き込みやコマンド実行をすると、設定にかかわらず
+    // チャットセッションの利用者に確認する（session-multi-agent 設計 §8-1）。
     const config = new Config({
       ...baseParams,
       agentCollaborationEnabled: true,
@@ -14778,6 +16067,9 @@ describe('applyWorkspaceAgentPersona', () => {
     config.setApprovalMode(ApprovalMode.DEFAULT);
     expect(config.getApprovalMode()).toBe(ApprovalMode.DEFAULT);
     // A subagent it starts cannot widen it either.
+    //
+    // 日本語
+    // そのセッションが起動するサブエージェントも権限を広げられない。
     expect(
       deriveApprovalModeConfig(
         config,
@@ -14789,6 +16081,10 @@ describe('applyWorkspaceAgentPersona', () => {
   it('refuses on a session that is not an agent', () => {
     // Otherwise any session could be handed a persona and post under a name
     // that is not its own.
+    //
+    // 日本語
+    // そうしないと、どのセッションにもペルソナを与えて、
+    // 本人ではない名前で投稿できてしまう。
     expect(() =>
       new Config(baseParams).applyWorkspaceAgentPersona('x', 'alice'),
     ).toThrow(/only be applied to an agent session/);
@@ -14881,6 +16177,10 @@ describe('applyWorkspaceAgentPersona', () => {
     );
     // The file-wide node:fs mock resolves realpathSync to the identity, so the
     // symlink is only followed when this test maps it to its real target.
+    //
+    // 日本語
+    // ファイル全体の node:fs のモックは realpathSync の入力をそのまま返す。
+    // このテストでシンボリックリンクを実際の参照先に対応付けたときだけ、リンクをたどる。
     vi.mocked(fs.realpathSync).mockImplementation((pathToResolve) => {
       const resolvedPath = pathToResolve.toString();
       if (resolvedPath === escape) {
@@ -14969,6 +16269,10 @@ describe('applyWorkspaceAgentPersona', () => {
   it('refuses a second persona rather than changing one in place', () => {
     // A session's prompt is part of what its transcript means; swapping it
     // under a running conversation would make the record a lie.
+    //
+    // 日本語
+    // セッションのプロンプトはトランスクリプトの意味の一部である。
+    // 会話が進行中に入れ替えると、記録が実態を表さなくなる。
     const config = agentSession();
     config.applyWorkspaceAgentPersona('You are alice.', 'alice');
 

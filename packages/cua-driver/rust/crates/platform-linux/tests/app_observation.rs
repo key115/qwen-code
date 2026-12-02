@@ -1,4 +1,6 @@
 //! Run under an isolated X11 desktop with GTK3/AT-SPI and a window manager.
+//!
+//! GTK3、AT-SPI、ウィンドウマネージャーを備えた分離済みの X11 デスクトップで実行する。
 #![cfg(target_os = "linux")]
 use serde_json::{json, Value};
 use std::process::{Child, Command};

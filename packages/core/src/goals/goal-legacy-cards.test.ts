@@ -67,6 +67,10 @@ describe('findRunningLegacyGoalCard', () => {
   it('returns nothing once a goal_state record follows the card', () => {
     // A build that journals Goal state has decided the Goal since the card,
     // whatever that record holds; the card is history.
+    //
+    // 日本語
+    // ゴール状態を記録するビルドが、カードより後にゴールの状態を確定しています。
+    // 記録内容にかかわらず、カードは履歴になります。
     expect(
       findRunningLegacyGoalCard([
         cardRecord('r1', [card('set', 'ship it')]),
@@ -113,6 +117,10 @@ describe('findRunningLegacyGoalCard', () => {
   it('does not borrow setAt from across a goal_state record', () => {
     // The run the running card belongs to started after the journaled
     // transition; a same-condition set card before it is an earlier run.
+    //
+    // 日本語
+    // 実行中のカードに対応する実行は、記録済みの状態遷移の後に始まりました。
+    // それより前にある同じ条件の set カードは、以前の実行に属します。
     expect(
       findRunningLegacyGoalCard([
         cardRecord('r1', [card('set', 'ship it', { setAt: 100 })]),
@@ -152,6 +160,9 @@ describe('findRunningLegacyGoalCard', () => {
 
   it('skips a card of a kind no replay shows', () => {
     // The replay drops it, so the card before it is still the newest shown.
+    //
+    // 日本語
+    // 履歴の再生でこのカードを省くため、その前のカードが表示される最新のカードです。
     expect(
       findRunningLegacyGoalCard([
         cardRecord('r1', [card('set', 'ship it')]),
@@ -169,6 +180,10 @@ describe('findRunningLegacyGoalCard', () => {
     ).toBeUndefined();
     // The newest card wins, so goal A must not come back; the empty
     // condition is reported as it is for the caller to refuse.
+    //
+    // 日本語
+    // 最新のカードを優先するため、ゴール A を復活させてはいけません。
+    // 空の条件はそのまま返し、呼び出し元が拒否できます。
     expect(
       findRunningLegacyGoalCard([
         cardRecord('r1', [card('set', 'goal A')]),

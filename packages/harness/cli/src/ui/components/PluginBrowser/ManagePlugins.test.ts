@@ -431,6 +431,7 @@ describe('ManagePlugins', () => {
       expect(lastFrame()).toMatch(/Scope\s+Project/);
 
       // Status, Version, Scope, Source, Path, then Uninstall for this fixture.
+      // このテストデータでは、状態、バージョン、スコープ、取得元、パスの後にアンインストールが並ぶ。
       act(() => {
         for (let i = 0; i < 5; i++) {
           capturedRegistry?.invokeAction('Dialog', 'dialog:navigate:down', {

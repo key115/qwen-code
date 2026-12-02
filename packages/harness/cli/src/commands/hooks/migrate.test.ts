@@ -68,6 +68,7 @@ describe('migrate command', () => {
       .mockImplementation(() => {});
 
     // Mock process.cwd()
+    // process.cwd() をモックに置き換える。
     originalCwd = process.cwd;
     process.cwd = vi.fn(() => '/test/project');
 

@@ -7,6 +7,7 @@ public class HttpHeader extends Meta {
     private String value;
 
     // Getters and setters
+    // ゲッターとセッター
     public String getName() {
         return name;
     }

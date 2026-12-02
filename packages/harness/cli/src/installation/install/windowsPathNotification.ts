@@ -35,10 +35,12 @@ const NOTIFY_SCRIPT = String.raw`
 `;
 
 /** Run the fixed script in the bundled Bun runtime without entering the CLI. */
+// CLI は起動せず、同梱の Bun ランタイムで固定のスクリプトを実行する。
 export function notifyWindowsPathChange(): void {
   const cwd = mkdtempSync(join(tmpdir(), 'qwen-path-notify-'));
   try {
     // Prevent project bunfig, preloads and .env files from running in the child.
+    // 子プロセスでプロジェクトの bunfig、事前読み込みモジュール、.env が実行・適用されないようにする。
     const config = join(cwd, 'bunfig.toml');
     writeFileSync(config, '', { flag: 'wx' });
     execFileSync(
@@ -48,6 +50,7 @@ export function notifyWindowsPathChange(): void {
         cwd,
         env: { BUN_BE_BUN: '1', SystemRoot: process.env['SystemRoot'] },
         // Win32's timeout is per window. Bound the whole broadcast here.
+        // Win32 のタイムアウトはウィンドウごとなので、ここで通知全体の待ち時間も制限する。
         timeout: 2_000,
         stdio: 'ignore',
         windowsHide: true,
@@ -58,6 +61,7 @@ export function notifyWindowsPathChange(): void {
       rmSync(cwd, { recursive: true, force: true });
     } catch {
       // Cleanup is best-effort, including after a child timeout.
+      // 子プロセスのタイムアウト後も含め、可能な範囲で後片付けを行う。
     }
   }
 }

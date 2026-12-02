@@ -26,6 +26,12 @@ import static org.assertj.core.api.Assertions.assertThat;
  * Workspace-shared one. A binding owner holds placement and the binding row,
  * and a Session-isolated binding's owner then takes the Session root, as
  * {@code lockBindingControl} does. Neither shape may deadlock with a lane.
+ *
+ * 通常の公開経路は配置ロックを取らない（設計 2026-11-04-managed-publication-placement）。
+ * まずセッションルートをロックし、セッション専用の元バインディングはロックせずに読み、Workspace
+ * 共有のものは共有ロックで読む。バインディングの所有者は配置とバインディング行を保持し、
+ * セッション専用の所有者なら lockBindingControl と同様に次にセッションルートを取る。
+ * どちらの場合も公開経路との間でデッドロックしてはならない。
  */
 class ToolPublicationPlacementMySqlIT {
     @ParameterizedTest
@@ -61,6 +67,8 @@ class ToolPublicationPlacementMySqlIT {
                     if (sessionIsolated) {
                         // The lane reads the binding without a lock below its root, so it ends
                         // while the owner holds the binding; the owner then gets the root.
+                        // 公開経路はルートの下でバインディングをロックせずに読むため、所有者がバインディングを
+                        // 保持する間に終了する。その後、所有者はルートを取得できる。
                         assertThat(renew.get(10, TimeUnit.SECONDS).path("state").asText())
                                 .isEqualTo(reserved.path("state").asText());
                         journal.jdbc.queryForList("SELECT session_id FROM ma_session WHERE tenant_id = ?"
@@ -68,6 +76,8 @@ class ToolPublicationPlacementMySqlIT {
                     } else {
                         // The lane holds its root and shares the binding behind the owner, whose
                         // Workspace-shared binding changes never take a Session root.
+                        // 公開経路はルートを保持し、所有者の後にバインディングの共有ロックを取る。所有者による
+                        // Workspace 共有バインディングの変更では、セッションルートを取得しない。
                         MySqlLockProbe.awaitLockWaits(admin, schema, 1, "the renew behind the binding owner");
                         assertThat(renew.isDone()).isFalse();
                     }

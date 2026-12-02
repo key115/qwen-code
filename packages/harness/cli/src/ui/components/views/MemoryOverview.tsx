@@ -151,12 +151,14 @@ function buildItems(
   const projectFilePath = path.join(cwd, contextFileName);
 
   // Get categorized paths from config
+  // 設定から種類別のパスを取得する。
   const categorized = config.getCategorizedMemoryPaths();
   const globalPaths = categorized?.global ?? [];
   const projectPaths = categorized?.project ?? [];
   const localPaths = categorized?.local ?? [];
 
   // User memory section
+  // ユーザーのメモリを表示する欄
   if (globalPaths.length > 0) {
     for (const fp of globalPaths) {
       items.push({
@@ -182,6 +184,7 @@ function buildItems(
   }
 
   // Project memory section (checked in)
+  // リポジトリで共有するプロジェクトメモリの欄
   if (projectPaths.length > 0) {
     for (const fp of projectPaths) {
       const relPath = displayPath(fp, cwd, path.basename(projectFilePath));
@@ -211,6 +214,7 @@ function buildItems(
   }
 
   // Local memory section (private, not checked in)
+  // バージョン管理に含めない個人用のローカルメモリの欄
   for (const fp of localPaths) {
     const relPath = displayPath(fp, cwd);
 
@@ -228,6 +232,8 @@ function buildItems(
   }
 
   // Auto-memory folder entries — one per independently enabled scope root.
+  // 自動メモリのフォルダー項目。
+  // 有効にした設定範囲のルートごとに1件表示する。
   if (autoMemoryEnabled) {
     const scopedDirs = getScopedAutoMemoryDirs(config);
     const multiScope = scopedDirs.length > 1;
@@ -293,6 +299,7 @@ export const MemoryOverview: React.FC<MemoryOverviewProps> = ({
         case 'open-file': {
           if (!value.filePath) return;
           // Ensure file exists before opening
+          // エディターで開く前にファイルが存在することを確認する。
           if (!fs.existsSync(value.filePath)) {
             const dir = path.dirname(value.filePath);
             if (!fs.existsSync(dir)) {
@@ -309,6 +316,8 @@ export const MemoryOverview: React.FC<MemoryOverviewProps> = ({
           } catch {
             // Already surfaced by openFileInEditor. Swallow so a failed launch
             // doesn't become an unhandled rejection.
+            // エディターを開けなかったことは openFileInEditor ですでに通知している。
+            // 未処理の Promise 拒否が残らないよう、ここで受け止める。
           } finally {
             onClose();
           }

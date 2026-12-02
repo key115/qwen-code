@@ -22,6 +22,9 @@ interface PermissionRuleDescriptionProps {
  * - Bash (no content) → "Any Bash command"
  * - Write (no content) → "Any use of the Write tool"
  */
+// 権限ルールが対象とする操作を読みやすく説明する。
+// Bash のルールでは指定の文字列で始まるコマンド、完全一致するコマンド、すべてのコマンドを区別する。
+// Write に条件がなければ、そのツールのすべての使用を指す。
 export function PermissionRuleDescription({
   ruleValue,
 }: PermissionRuleDescriptionProps): React.JSX.Element | null {
@@ -47,6 +50,7 @@ export function PermissionRuleDescription({
   }
 
   // For non-Bash tools without ruleContent
+  // Bash 以外のツールで、ルールの条件を指定していない場合。
   if (!ruleValue.ruleContent) {
     return (
       <Text dimColor>
@@ -56,5 +60,7 @@ export function PermissionRuleDescription({
   }
 
   // For non-Bash tools with ruleContent (e.g., Read with path patterns)
+  // Bash 以外のツールで条件がある場合。
+  // たとえば Read のパスパターン。
   return null;
 }

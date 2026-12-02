@@ -32,6 +32,7 @@ interface AppHeaderProps {
 /**
  * Keep a decorative header failure from terminating the session.
  */
+// 装飾用のヘッダーで描画に失敗しても、セッション全体は継続できるようにする。
 class WelcomeHeaderBoundary extends Component<
   { fallback: ReactNode; children: ReactNode },
   { failed: boolean }
@@ -79,6 +80,8 @@ export const AppHeader = ({
     // Tips are fixed-length by design: the header's geometry must not change
     // after its first paint, so this list may not depend on anything that
     // resolves asynchronously (e.g. the memory file count).
+    // 最初に表示した後でヘッダーの寸法が変わらないよう、ヒントの長さを固定する。
+    // メモリファイル数など、取得に時間がかかる値にこの一覧を依存させない。
     tips: tipsEnabled
       ? {
           title: i18n.get('home.tips.title'),

@@ -9,6 +9,9 @@
 // a request log (62%). Driven here over real HTTP, because a mock asserted
 // against its own helper functions proves only that the helpers agree with
 // themselves — the client this exists for speaks the wire.
+// 手書きのモックサーバー94個で共通した部分をフィクスチャにした。
+// SSE の形式が93%、[DONE] の終端が92%、/v1/chat/completions が73%、使用量のブロックが69%、リクエストログが62%。
+// ヘルパー同士の整合だけを確かめても通信するクライアントに通じるとは限らないので、実際の HTTP で検証する。
 
 import { describe, it, expect, afterEach } from 'vitest';
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
@@ -53,6 +56,8 @@ describe('the port', () => {
     // 67 of 94 mocks read a port from an env var — a number someone chose and
     // hoped was free. Two reviews on one machine then collide, and the second
     // one's failure looks like the product's.
+    // 94個中67個が環境変数からポートを取り、指定者が空きを期待して選ぶ方式だった。
+    // 同じマシンで2つのレビューが衝突すると、2つ目の失敗が製品の不具合に見えてしまう。
     const a = await serve(() => ({ text: 'a' }));
     expect(a.report.port).toBeGreaterThan(0);
     expect(a.report.baseUrl).toContain(String(a.report.port));
@@ -80,6 +85,7 @@ describe('the wire', () => {
   it('streams a tool call with the chunk index the protocol requires', async () => {
     // Unanimous across all 41 hand-written mocks that emitted one — which is
     // exactly what makes it a fixture and not a choice.
+    // これを出力する手書きモック41個すべてが同じ形式なので、任意の設定ではなく共通フィクスチャとして固定する。
     const { report } = await serve(() => ({
       tool: 'run_shell_command',
       args: { command: 'ls' },
@@ -89,6 +95,8 @@ describe('the wire', () => {
     ).text();
     // Parsed, not grepped: `"index":0` also appears on every `choices` entry,
     // so a substring assertion passes with the tool_call index removed — it did.
+    // 部分文字列でなく解析結果を検証する。
+    // index:0 は各 choices 要素にもあるので、ツール呼び出し側の index を外しても文字列検索だけなら実際に通ってしまった。
     const chunks = body
       .split('\n\n')
       .filter((b) => b.startsWith('data: ') && !b.includes('[DONE]'))
@@ -109,6 +117,8 @@ describe('the wire', () => {
     // 20% of the corpus classified side queries by `stream !== true`; a client
     // that reads token counts behaves differently without `usage`, and that
     // difference would be the mock's, not the diff's.
+    // 調査したモックの20%は stream が true かどうかで補助クエリを区別した。
+    // usage がないとトークン数を読むクライアントは動作を変えるため、差分とは関係ないモック由来の違いになってしまう。
     const { report } = await serve(() => ({ text: 'side' }));
     const json = (await (
       await post(report.baseUrl, { stream: false, messages: [] })
@@ -146,6 +156,8 @@ describe('what it refuses to answer', () => {
     // completion. A product that dialled the wrong endpoint, used the wrong
     // method, or sent a broken payload therefore looked like it was working —
     // the mock hiding the very defect the review is looking for.
+    // 検査導入前は、エンドポイント、メソッド、ペイロードを誤った入力にも正常らしい200の補完結果が返っていた。
+    // これでは検出したい製品の欠陥をモックが隠す。
     const { report } = await serve(() => ({ text: 'ok' }));
     const B = report.baseUrl;
     const cases: Array<[string, RequestInit, string]> = [
@@ -193,6 +205,9 @@ describe('what it refuses to answer', () => {
     // Trimming `text` alone left `body` spread into the same entry with the
     // identical payload: a 200 KB system prompt gave an 8 KB `text` and a
     // 205 KB log. Now 9 KB.
+    // text だけを切り詰めても、同じ内容を持つ body が記録に残った。
+    // 200 KB のシステムプロンプトで text は8 KB でもログは205 KB だった。
+    // 現在のログは9 KB。
     const { report, log } = await serve(() => ({ text: 'ok' }));
     await fetch(`${report.baseUrl}/messages`, {
       method: 'POST',
@@ -219,6 +234,10 @@ describe('the bounds', () => {
     // as `[1, 2, 2, 3, 4, 5]`: the models call REUSED the previous request's
     // number, and a refused `/v1/embeddings` incremented past it. A responder
     // keyed on its Nth call reads a sequence like that and fires late.
+    // 取りこぼしは2段階で見つかった。
+    // 第1ラウンドでモデル一覧の呼び出しへの採番をやめたが、第5ラウンドの混在実行ではその呼び出しが直前の番号を再利用し、拒否された embeddings もカウンターを進めていた。
+    // その結果は 1, 2, 2, 3, 4, 5。
+    // 何回目の呼び出しかで分岐する応答関数が想定より遅く反応する。
     const seen: number[] = [];
     const { report, log } = await serve((r) => {
       seen.push(r.n);
@@ -249,6 +268,7 @@ describe('the bounds', () => {
     expect(seen).toEqual([1, 2, 3]);
     // ...and the record says `null` for the three it never saw, rather than a
     // number that would read as "the responder handled this".
+    // 応答関数が受けていない3件は記録に null を残し、応答関数が扱ったと読める番号を付けない。
     const recs = readFileSync(log, 'utf8')
       .trim()
       .split('\n')
@@ -260,6 +280,8 @@ describe('the bounds', () => {
     // `/v1/models` is answered without consulting the responder, so it must
     // not take a number. Counting it produced `[1, 3]` for two calls, and a
     // responder keyed on its third call would have fired on the second.
+    // /v1/models は応答関数を呼ばずに返すので採番しない。
+    // これを数えると実際の2回の呼び出しが1番目と3番目になり、3回目用の応答が2回目に発動してしまう。
     const seen: number[] = [];
     const { report } = await serve((r) => {
       seen.push(r.n);
@@ -284,6 +306,7 @@ describe('the bounds', () => {
     });
     expect(res.status).toBe(413);
     // ...and an ordinary request is untouched.
+    // 通常のリクエストはそのまま扱える。
     const ok = await post(report.baseUrl, {
       stream: false,
       messages: [{ role: 'user', content: 'y'.repeat(20_000) }],
@@ -295,6 +318,8 @@ describe('the bounds', () => {
     // The evidence an A/B needs is the SHAPE of the request sequence, not
     // every byte of every prompt. A log that grows with the payload is the
     // hazard `drive`'s 8 MiB cap exists for, arriving through a second door.
+    // A/B 比較で必要なのは一連のリクエストの形であり、全プロンプトの全バイトではない。
+    // ペイロードに比例してログが膨らむと、drive が8 MiB 制限で防いだ問題を別の経路で再発させる。
     const { report, log } = await serve(() => ({ text: 'x' }));
     await post(report.baseUrl, {
       stream: false,
@@ -313,6 +338,9 @@ describe('the Anthropic wire', () => {
   // memory: the six events it parses, `input_json_delta`, the four usage
   // fields, and the block array. A mock whose protocol came from the author's
   // recollection would be testing the recollection.
+  // 記憶に頼らず、このリポジトリの anthropicContentGenerator が実際に読む形式に合わせる。
+  // 6種類のイベント、input_json_delta、4つの使用量フィールド、ブロック配列が対象。
+  // 思い込みで作ったプロトコルでは、その思い込みの正しさしか検証できない。
   const anth = (base: string, body: unknown) =>
     fetch(`${base}/messages`, {
       method: 'POST',
@@ -324,6 +352,8 @@ describe('the Anthropic wire', () => {
     // `[DONE]` is OpenAI's terminator. An Anthropic client waits for
     // `message_stop`, so sending the wrong one leaves it hanging — the same
     // failure shape as a malformed responder, arriving from the other wire.
+    // [DONE] は OpenAI の終端。
+    // Anthropic のクライアントは message_stop を待つので、間違った終端を送ると応答関数が不正な場合と同様に待ち続ける。
     const { report } = await serve(() => ({ text: 'hello' }));
     const body = await (
       await anth(report.baseUrl, { stream: true, messages: [] })
@@ -343,6 +373,8 @@ describe('the Anthropic wire', () => {
   it('streams tool input as input_json_delta, not as a finished object', async () => {
     // A client that accumulates partial JSON and one that expects it whole
     // behave differently, and the real API streams it.
+    // 部分 JSON を蓄積するクライアントと完成形を期待するクライアントは同じ動作をしない。
+    // 実際の API は逐次送信する。
     const { report } = await serve(() => ({
       tool: 'run_shell_command',
       args: { command: 'ls' },
@@ -353,6 +385,9 @@ describe('the Anthropic wire', () => {
     // Parsed, not grepped: keeping the delta TYPE while handing the arguments
     // over as a finished `input` object passes a substring check and fails a
     // client that accumulates `partial_json` — it did.
+    // 部分文字列でなく解析結果を検証する。
+    // デルタの型だけ残して完成済みの input オブジェクトを渡すと、文字列検索は通っても partial_json を蓄積するクライアントが失敗する。
+    // 実際にこの問題が起きた。
     const deltas = [...body.matchAll(/^data: (.+)$/gm)]
       .map((m) => JSON.parse(m[1]))
       .filter((d) => d.type === 'content_block_delta');
@@ -383,6 +418,8 @@ describe('the Anthropic wire', () => {
     // 20% of the corpus classified requests by their system prompt. On this
     // wire the system prompt is not in `messages`, so a responder branching on
     // prompt text would never see it.
+    // 調査したモックの20%はシステムプロンプトでリクエストを分類した。
+    // このプロトコルではシステムプロンプトが messages の外にあるため、そのままではテキストで分岐する応答関数に届かない。
     expect(
       anthropicText({
         system: 'you are a verifier',
@@ -398,6 +435,8 @@ describe('the Anthropic wire', () => {
     // The pure function being right is not the same as it being wired in.
     // Testing only the function left the request path free to call the OpenAI
     // flattener instead, which drops `system` entirely — and it passed.
+    // 純粋関数が正しいだけでなく、リクエスト経路で実際に使うことを確かめる。
+    // その関数だけをテストすると、経路が OpenAI 用の変換を呼んで system を丸ごと落としても、実際にテストを通ってしまった。
     let seen = '';
     const { report } = await serve((r) => {
       seen = r.text;
@@ -417,6 +456,8 @@ describe('the Anthropic wire', () => {
   it('tells the responder — and the record — which wire was dialled', async () => {
     // An A/B whose two sides dialled different wires is not comparing the same
     // thing, and the log is where that shows.
+    // A/B の両側が別々のプロトコルを使えば同じものを比較できない。
+    // どちらを使ったかはログで確認する。
     const wires: string[] = [];
     const { report, log } = await serve((r) => {
       wires.push(r.wire);
@@ -457,6 +498,8 @@ describe('the record', () => {
     // This is where an A/B gets its evidence: the same drive against two trees,
     // and a diff of the two request sequences. It only works if both sides
     // write the same shape.
+    // 同じ手順を2つのツリーで実行し、リクエスト列の差を見るのが A/B の証拠になる。
+    // 両側が同じ形式で記録して初めて比較できる。
     const { report, log } = await serve((r) => ({ text: `n=${r.n}` }));
     await post(report.baseUrl, {
       stream: true,
@@ -496,6 +539,7 @@ describe('the record', () => {
   it('records a responder that threw, and answers 500 rather than a fake 200', async () => {
     // Hiding the caller's bug behind a plausible reply makes the drive look
     // like a product failure.
+    // 呼び出し元の不具合をもっともらしい応答で隠すと、検証結果が製品の失敗に見えてしまう。
     const { report, log } = await serve(() => {
       throw new Error('responder blew up');
     });
@@ -513,6 +557,8 @@ describe("the responder is the caller's module, and is treated as one", () => {
     // with no response at all. That is the worst shape the failure could take
     // — the product under test waits, `drive` reports `timed-out`, and a bug
     // in the harness has been presented as the behaviour of the diff.
+    // 検査導入前は undefined、null、文字列だけの値、数値でない status、循環参照を含むツール引数のいずれにも応答が返らなかった。
+    // 製品が待ち続けて drive が timed-out と報告し、検証コードの欠陥がレビュー対象の挙動に見えてしまう。
     const bad: Array<[string, () => unknown]> = [
       ['undefined', () => undefined],
       ['null', () => null],
@@ -541,6 +587,7 @@ describe("the responder is the caller's module, and is treated as one", () => {
       stop = null;
     }
     // Compared as a whole so a failure names WHICH shape regressed.
+    // どの形式が壊れたかを失敗結果から判断できるよう、全体を比較する。
     expect(results).toEqual(bad.map(([name]) => [name, 500]));
   });
 
@@ -551,6 +598,9 @@ describe("the responder is the caller's module, and is treated as one", () => {
     // JSON" as an UNHANDLED rejection — so the request hung and the drive
     // around it timed out. Whether a reply can be serialised is a property of
     // the reply, not of the branch it arrived on.
+    // ツール応答にはあった直列化可否の検査が status 側にはなかった。
+    // 循環参照の本文が検証を通って record() の JSON.stringify で未処理の拒否になり、応答がなく drive がタイムアウトした。
+    // 直列化できるかはどの分岐から来たかによらない応答自体の性質。
     const circular: Record<string, unknown> = {};
     circular['self'] = circular;
     expect(replyProblem({ status: 500, body: circular } as never)).toContain(
@@ -570,6 +620,7 @@ describe("the responder is the caller's module, and is treated as one", () => {
     expect(replyProblem({ status: 999 })).toContain('non-HTTP status');
     expect(replyProblem({ text: 42 })).toContain('non-string text');
     // ...and passes what it should
+    // 許すべき形式が検証を通ることも確かめる。
     expect(replyProblem({ text: 'x' })).toBeNull();
     expect(replyProblem({ tool: 't' })).toBeNull();
     expect(replyProblem({ status: 429 })).toBeNull();
@@ -584,6 +635,8 @@ describe('what --help claims', () => {
     // hand-write a second mock. Asserted against the ROUTES rather than
     // against a fixed sentence, so adding a third one without saying so fails
     // here rather than misleading someone quietly.
+    // /v1/messages の追加後も説明が OpenAI 互換だけをうたっていたため、ヘルプを読む人が Anthropic 用に別のモックを手書きしてしまう。
+    // 固定文ではなく実際の経路と説明を照合し、3つ目の経路を追加して説明を更新しなければテストで検出する。
     const text = String(mockProviderCommand.describe);
     for (const route of ['/v1/chat/completions', '/v1/messages'])
       expect(text).toContain(route);
@@ -594,6 +647,8 @@ describe('the entry points nothing had driven', () => {
   // Both were reported by a /review run on this PR: every test until now
   // passed `respondOverride` and called `startMockProvider` directly, so the
   // module-loading branch and the CLI handler were never executed.
+  // いずれもこの PR のレビューで見つかった。
+  // 従来の全テストは respondOverride を渡して startMockProvider を直接呼んでいたため、モジュールを読み込む分岐と CLI ハンドラーを一度も実行しなかった。
 
   const FIXTURES = join(__dirname, '__fixtures__');
   const scratch = () => {
@@ -605,6 +660,7 @@ describe('the entry points nothing had driven', () => {
     // The `?? mod.default` fallback survived deletion with every test green.
     // A user writing `export default function respond(req) {…}` would have
     // been told their module "exports no `respond` function".
+    // mod.default にフォールバックする処理を削っても全テストが通っていたが、デフォルトで関数をエクスポートする利用者には respond がないと誤って伝えていた。
     for (const [file, want] of [
       ['mock-responder-named.mjs', 'named'],
       ['mock-responder-default.mjs', 'default'],
@@ -642,6 +698,8 @@ describe('the entry points nothing had driven', () => {
     // Dropping the `* 1000` turns a 600-second TTL into 0.6s: the mock exits
     // before the product under test connects, and the drive around it reports
     // a product that never answered.
+    // 1000倍の換算が抜けると600秒の TTL が0.6秒になる。
+    // 製品が接続する前にモックが終了して、drive は製品が応答しなかったと報告する。
     const { log, out } = scratch();
     const started = Date.now();
     await (mockProviderCommand.handler as (a: unknown) => Promise<void>)({
@@ -676,6 +734,9 @@ describe('the invariants, over a mixed sequence', () => {
   // single-path assertion cannot see that, so this drives 120 requests over
   // every known path — both wires, streaming and not, models, three refusal
   // shapes, oversized bodies — and checks what must hold no matter the order.
+  // 第5ラウンドでは前の4回の修正を一緒に実行して初めて不具合が見つかった。
+  // 個々の動作は正しくても、経路をまたぐカウンターはずれていた。
+  // そこで2つのプロトコルのストリームあり・なし、モデル一覧、3種類の拒否、大きすぎる本文を組み合わせた120リクエストを送り、順序によらず成り立つ条件を確かめる。
   it('holds all of them across 120 mixed requests', async () => {
     const seen: number[] = [];
     const { report, log } = await serve((r) => {
@@ -750,6 +811,7 @@ describe('the invariants, over a mixed sequence', () => {
       ],
     ];
     // Deterministic pseudo-random order: a fixed seed, so a failure reproduces.
+    // 固定シードの疑似乱数で順序を決め、失敗時にも同じ条件を再現できるようにする。
     let x = 12345;
     let expectAsked = 0;
     for (let i = 0; i < 120; i++) {
@@ -766,14 +828,18 @@ describe('the invariants, over a mixed sequence', () => {
       .split('\n')
       .map((l) => JSON.parse(l));
     // One record per request, whatever happened to it.
+    // 結果にかかわらず、各リクエストにつき1件記録する。
     expect(recs).toHaveLength(120);
     // The responder saw exactly the requests that reach it, numbered 1..N.
+    // 応答関数には実際に渡す対象だけが届き、1から N まで順に番号が付く。
     expect(seen).toHaveLength(expectAsked);
     expect(seen).toEqual(Array.from({ length: expectAsked }, (_, i) => i + 1));
     // ...and the record agrees with the responder about which those were.
+    // どれを受け取ったかについて、記録は応答関数の観測と一致する。
     const numbered = recs.filter((r) => r.n !== null);
     expect(numbered.map((r) => r.n)).toEqual(seen);
     // Nothing carries the parsed body, however large the request was.
+    // リクエストの大きさにかかわらず、解析した本文そのものを含む記録はない。
     expect(recs.every((r) => !('body' in r))).toBe(true);
     expect(
       recs.every((r) => r.wire === 'openai' || r.wire === 'anthropic'),

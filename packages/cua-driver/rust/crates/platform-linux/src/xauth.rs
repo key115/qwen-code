@@ -25,6 +25,8 @@ pub fn ensure_xauthority_discovered() {
     DONE.get_or_init(|| {
         // Already have an explicit cookie, or no X11 DISPLAY to authenticate
         // against — nothing to do.
+        // 明示的に指定されたクッキーがすでにあるか、
+        // 認証先の X11 DISPLAY が存在しないため、行う処理はない。
         if std::env::var_os("XAUTHORITY").is_some() {
             return;
         }
@@ -34,6 +36,8 @@ pub fn ensure_xauthority_discovered() {
         if let Some(auth) = discover_xauth_from_proc() {
             // SAFETY: set early at startup, before any X11 connect / worker
             // thread reads the environment.
+            // 安全性の前提。X11 への接続やワーカースレッドによる
+            // 環境変数の読み取りよりも前の、起動直後に設定する。
             std::env::set_var("XAUTHORITY", &auth);
             tracing::info!(
                 target: "cua-driver",
@@ -56,6 +60,8 @@ fn discover_xauth_from_proc() -> Option<String> {
     for entry in proc_dir.flatten() {
         let pid_dir = entry.path();
         // `comm` is the (possibly truncated) executable name + trailing newline.
+        // `comm` は実行ファイル名と末尾の改行からなる。
+        // ファイル名は途中で切り詰められている場合がある。
         let comm = std::fs::read_to_string(pid_dir.join("comm")).unwrap_or_default();
         match comm.trim() {
             "Xwayland" | "Xorg" | "X" => {}

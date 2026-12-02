@@ -34,6 +34,11 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
  * sends the writer binding in camelCase and the definition in the automation
  * snake_case). The service is mocked; the Session scoping and creator
  * derivation it performs are covered by the service-level suites.
+ *
+ * セッションをスコープとする内部自動化ルートの通信契約を、本物のコントローラーと Jackson
+ * のバインディングで検証する。ストアチャネルのクライアントは、書き込み元のバインディングを
+ * キャメルケース、自動化の定義をスネークケースで送る。サービスはモックを使い、サービスが行う
+ * セッションのスコープ設定と作成者の導出はサービス層のテストで確認する。
  */
 class ManagedAutomationSessionControllerTest {
     private final ManagedAutomationSessionService service =
@@ -128,6 +133,8 @@ class ManagedAutomationSessionControllerTest {
     void malformedWriterBindingIsA400BeforeTheServiceRuns() throws Exception {
         // Missing writerId: the declared @NotBlank must answer 400, not reach
         // the writer-fencing path (which would NPE into a 500 internal_error).
+        // writerId が欠けていれば、宣言済みの @NotBlank で 400 を返す必要がある。書き込み元のフェンス
+        // 検査まで進むと NullPointerException で 500 internal_error になる。
         String create = "{\"workspaceId\":\"workspace-a\",\"writerGeneration\":1,"
                 + "\"definition\":{\"cron\":\"*/5 * * * *\",\"prompt\":\"/loop check\","
                 + "\"session_mode\":\"persistent\"}}";
@@ -139,6 +146,7 @@ class ManagedAutomationSessionControllerTest {
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.error.code").value("invalid_request"));
         // Blank writerId on retire: same validation, same refusal shape.
+        // retire で writerId が空白の場合も同じ検証を行い、同じ形式で拒否する。
         String retire = "{\"workspaceId\":\"workspace-a\",\"writerId\":\"  \","
                 + "\"writerGeneration\":1,\"automationId\":\"asch_abc\"}";
         mvc.perform(post("/internal/managed-session-store/v1/sessions/session/automations:retire")

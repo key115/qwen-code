@@ -53,6 +53,8 @@ const reloadCommand: SlashCommand = {
     // `/mcp-config` skill from inside the MCP browser — are picked up.
     // Project-scope servers that have never been approved are returned as
     // `pending` and surfaced to the user via the approval dialog.
+    // settings.json、.mcp.json、settings.local.json をディスクから読み直し、起動後に qwen mcp add や MCP 一覧の /mcp-config スキルで追加したサーバーも検出する。
+    // 未承認のプロジェクトサーバーは pending として返し、承認ダイアログに表示する。
     let pendingApproval: Record<
       string,
       import('@qwen-code/core').MCPServerConfig
@@ -77,6 +79,7 @@ const reloadCommand: SlashCommand = {
     await config.refreshMcpContext();
 
     // Reload the slash commands to reflect the changes.
+    // スラッシュコマンドを再読み込みして変更を反映する。
     context.ui.reloadCommands();
 
     if (Object.keys(pendingApproval).length > 0) {
@@ -117,6 +120,7 @@ export const mcpCommand: SlashCommand = {
       }
     }
     // Default action: open the interactive MCP browser dialog.
+    // 既定では対話型の MCP 一覧ダイアログを開く。
     return { type: 'dialog', dialog: 'mcpBrowser' };
   },
 };

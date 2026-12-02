@@ -13,6 +13,11 @@ const MAX_MODEL_ID_LENGTH = 256;
 // The wizard joins ids with commas and renders them raw, so a served id with
 // a comma or a code point in the Unicode C (other) category would split into
 // bogus models or poison the TUI.
+//
+// 日本語
+// ウィザードはモデル ID をカンマで結合し、加工せず表示します。
+// 提供された ID にカンマや Unicode の C（その他）カテゴリのコードポイントが含まれると、
+// 架空のモデルに分割されたり、TUI の表示が乱れたりします。
 const UNSAFE_MODEL_ID_CHARS = /[,\p{C}\p{Zl}\p{Zp}]/u;
 
 interface DiscoverProviderModelsOptions {

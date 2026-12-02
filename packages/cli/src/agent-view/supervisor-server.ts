@@ -437,10 +437,17 @@ async function handleStreamingOp<Op extends 'attachStream' | 'subscribe'>(
   socket.removeAllListeners('data');
   if (remaining.byteLength > 0) {
     // Preserve terminal bytes that arrived in the same packet as the request.
+    //
+    // 日本語
+    // リクエストと同じパケットに届いた端末のバイト列を保持する。
     socket.unshift(remaining);
   }
   // Leave the socket paused; the handler resumes it once its data listener is
   // attached. Resuming here would drop bytes for a handler that awaits first.
+  //
+  // 日本語
+  // ソケットは一時停止したままにし、ハンドラーがデータリスナーを登録してから再開する。
+  // ここで再開すると、ハンドラーが最初に await する場合にバイトが失われる。
   try {
     await method(parseSupervisorParams(op, request.params), socket, request.id);
   } catch (error) {
@@ -560,6 +567,10 @@ async function socketPathExists(socketPath: string): Promise<boolean> {
   try {
     // lstat (not stat) so a symlink at a shared-dir path is seen as the link
     // itself rather than its target.
+    //
+    // 日本語
+    // 共有ディレクトリのパスにシンボリックリンクがある場合に、
+    // リンク先ではなくリンク自体を検査できるよう lstat を使う。
     await fs.lstat(socketPath);
     return true;
   } catch (error) {
@@ -614,6 +625,10 @@ async function isAuthorizedSupervisorRequest(
   if (isWorkerSidebandOperation(op)) {
     // Fail closed: sideband ops carry prompt text and approval outcomes, so
     // reject them until a per-session token validator is registered.
+    //
+    // 日本語
+    // サイドバンド操作ではプロンプト本文と承認結果を扱うため、
+    // セッションごとのトークン検証処理が登録されるまでは、安全のため拒否する。
     if (!authorizeSideband) return false;
     return authorizeSideband(
       op,

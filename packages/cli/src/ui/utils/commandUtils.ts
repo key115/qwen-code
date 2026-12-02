@@ -307,6 +307,9 @@ export const copyToClipboard = async (text: string): Promise<void> => {
 
 export const getUrlOpenCommand = (): string => {
   // --- Determine the OS-specific command to open URLs ---
+  //
+  // 日本語
+  // OS ごとに URL を開くコマンドを決める。
   let openCmd: string;
   switch (process.platform) {
     case 'darwin':
@@ -320,6 +323,9 @@ export const getUrlOpenCommand = (): string => {
       break;
     default:
       // Default to xdg-open, which appears to be supported for the less popular operating systems.
+      //
+      // 日本語
+      // 利用例の少ない OS でも使えるとみられる xdg-open を既定にする。
       openCmd = 'xdg-open';
       debugLogger.warn(
         `Unknown platform: ${process.platform}. Attempting to open URLs with: ${openCmd}.`,

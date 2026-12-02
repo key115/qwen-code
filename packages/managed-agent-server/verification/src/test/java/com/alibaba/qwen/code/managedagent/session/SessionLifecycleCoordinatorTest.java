@@ -198,6 +198,8 @@ class SessionLifecycleCoordinatorTest {
                 if (liveWriter) {
                     // A live writer means the detach is refused: the binding must
                     // not be torn down (it is still serving a live client).
+                    // 書き込み主体が稼働中なら切断は拒否される。バインディングは稼働中のクライアントにサービス
+                    // を提供しているため、破棄してはならない。
                     org.junit.jupiter.api.Assertions.assertThrows(
                             java.lang.reflect.InvocationTargetException.class,
                             () -> settle.invoke(coordinator, operation, new AtomicBoolean()));
@@ -340,6 +342,9 @@ class SessionLifecycleCoordinatorTest {
     }
 
     /** The cascade's child-Turn cancel hook (#13875): these tests never
+     *
+     * 連鎖処理で子のターンをキャンセルするフック（#13875）。これらのテストでは子に実行中のターンを与
+     * えないため、フックは呼ばれない想定である。
      * give a child a live Turn, so the hook is never expected to fire. */
     private static ManagedAgentService noTurnCancels() {
         return Mockito.mock(ManagedAgentService.class);
@@ -466,12 +471,12 @@ class SessionLifecycleCoordinatorTest {
         }
     }
 
-    /** A workspace-bound parent with one child Session, close admitted. */
+    /** A workspace-bound parent with one child Session, close admitted. （Workspace に接続した親に子セッションが1つあり、終了要求は受付済み。） */
     private static World closingWorld(String suffix) {
         return closingWorldOp(suffix, 0);
     }
 
-    /** The same world, but deleting under lifecycle v2 (ordinary files). */
+    /** The same world, but deleting under lifecycle v2 (ordinary files). （同じ構成だが、ライフサイクル v2（通常のファイル）で削除する。） */
     private static World closingWorldLifecycle(String suffix) {
         return closingWorldOp(suffix, 2);
     }
@@ -513,6 +518,8 @@ class SessionLifecycleCoordinatorTest {
                 .sessionId());
         // The child lands while the parent is still ACTIVE: the close
         // cascade's lifecycle admission answers from this exact shape.
+        // 親がまだ ACTIVE の間に子が登録される。親の終了に伴う連鎖処理のライフサイクル受付は、まさにこの
+        // 状態を対象に応答する。
         String child = transactions.execute(ignored -> store
                 .insertChildSessionCommand("tenant", session,
                         "create-run-1", "digest-run-1", "audit", List.of(),
@@ -523,6 +530,8 @@ class SessionLifecycleCoordinatorTest {
         // D3: ordinary files closes on lifecycle v2. The cascade claim
         // tagging is protocol-independent (any active lifecycle claim
         // tags the child updates).
+        // D3。通常のファイルの終了はライフサイクル v2。連鎖処理で操作権を付与する仕組みはプロトコルに
+        // 依存せず、有効なライフサイクル操作権があれば子の更新に付与する。
         String operation = transactions.execute(ignored -> lifecycleProtocol != 0
                 ? store.beginWorkspaceLifecycle("tenant", session,
                         OperationKind.DELETE, "owner", "a".repeat(64),
@@ -560,6 +569,9 @@ class SessionLifecycleCoordinatorTest {
     // live work — the child's close admission must not refuse the Session
     // for it, or the relay's blocked settlement could never land (P1
     // review finding on #14461).
+    // #14387。復旧ブロックの印で保留したターンは証拠であり、実行中の仕事ではない。
+    // これを理由に子セッションの終了受付を拒否すると、リレーによる blocked の確定が届かなくなる
+    // （#14461 の P1 指摘）。
     @Test
     void childCloseAdmitsASessionWhoseOnlyTurnIsRecoveryBlocked() {
         World world = closingWorld("blocked-close-");
@@ -587,6 +599,7 @@ class SessionLifecycleCoordinatorTest {
         assertThat(admitted.operation().state()).isEqualTo("PENDING");
         // The mark still stands — the close exempts the parked Turn from
         // its gate, it never rewrites it.
+        // 印は残る。終了処理は保留中のターンを拒否条件から除外するだけで、ターンを書き換えない。
         assertThat(world.store
                 .findTurn("tenant", world.child, turn.turnId()).get()
                 .errorCode())
@@ -639,10 +652,13 @@ class SessionLifecycleCoordinatorTest {
         final List<Map<String, Object>> operations = new CopyOnWriteArrayList<>();
         final List<String> closed = new CopyOnWriteArrayList<>();
         final AtomicBoolean flap;
-        /** What a committed child operation does to the parent's records. */
+        /** What a committed child operation does to the parent's records. （子の操作がコミットされたとき、親の記録に反映される内容。） */
         volatile java.util.function.Consumer<Map<String, Object>> applied =
                 ignored -> {};
         /** Every message operation (H4d-b) on arrival, and a failure to
+         *
+         * 連鎖処理でメッセージを止める順序のテスト用に、到着した各メッセージ操作（H4d-b）と、
+         * その後で投げる例外を記録する。
          * throw after it, for the cascade's message-stop ordering tests. */
         volatile java.util.function.Consumer<Map<String, Object>> messageApplied =
                 ignored -> {};
@@ -780,6 +796,10 @@ class SessionLifecycleCoordinatorTest {
     // split applies at the gate too — no admission is owed there, so
     // the parent close settles into the existing typed blocked code it
     // already uses when there's nothing to cascade.
+    // Workspace セッションを閉じられないホストでは、子の終了受付を通常の未完了処理として返しても配送側
+    // に対応する分類がなく、理由を識別できないまま永遠に再試行する。リレーの条件分けを受付にも適用
+    // する。この場合は受付義務がなく、連鎖対象がないときに親の終了処理が既に使っている型付きの
+    // ブロックコードで確定する。
     @Test
     void aCloseIncapableHostBlocksTheParentCloseWithTheTypedCode() {
         World world = closingWorld("incapable-");
@@ -802,6 +822,9 @@ class SessionLifecycleCoordinatorTest {
                 // re-delivered by design once `available_at` passes, so
                 // `failure_code` is what identifies the typed truth and
                 // confirms the gate exists at all.
+                // 状態の行が再度実行可能になってもブロックコードは変わらない。ブロックされた親の終了は未完了
+                // であり、available_at を過ぎれば再配送するのが設計どおりである。条件判定の存在と実際の状態
+                // を識別するのは failure_code である。
                 await().atMost(Duration.ofSeconds(3)).untilAsserted(() ->
                         assertThat(world.store.findOperation("tenant",
                                 world.session, world.operation)
@@ -835,6 +858,8 @@ class SessionLifecycleCoordinatorTest {
                 // First attempt: the stop write falters, yet the child's own
                 // lifecycle close is admitted and delivered; the parent's
                 // close is owed, not settled.
+                // 初回は停止の書き込みに失敗するが、子自身のライフサイクル終了は受け付けて配送する。
+                // 親の終了は確定せず未完了として残す。
                 coordinator.dispatch("tenant", world.session,
                         world.operation);
                 await().atMost(Duration.ofSeconds(3)).untilAsserted(() ->
@@ -852,6 +877,7 @@ class SessionLifecycleCoordinatorTest {
                         .isNotEqualTo("COMPLETED");
                 // The re-armed attempt sees the child CLOSED and records
                 // the settling revision.
+                // 再び実行可能になった試行が子の CLOSED を確認し、確定用のリビジョンを記録する。
                 redispatchUntil(coordinator, world, "COMPLETED");
                 assertThat(world.store.requireSession("tenant", world.child)
                         .status()).isEqualTo("CLOSED");
@@ -868,6 +894,8 @@ class SessionLifecycleCoordinatorTest {
     // H4e-b1 (#13745 E3): a team's members are the lead's child_agent runs,
     // so the lead's close cascades over them exactly as over any child; the
     // team's row in the same table is never taken for a child to cascade.
+    // H4e-b1（#13745 E3）。チームのメンバーはリードの child_agent 実行であり、リードの終了時にはほかの
+    // 子と同じように終了が伝播する。同じテーブルにあるチーム自身の行を子と見なしてはならない。
     @Test
     void aLeadCloseCancelsItsMembersAndNotItsTeamRecord() {
         World world = closingWorld("team-");
@@ -911,6 +939,9 @@ class SessionLifecycleCoordinatorTest {
     // and never waits for the discard to run: the row keeps its own
     // retries. A row that already settled, or whose merge already runs,
     // owes nothing; a request that falters re-arms the parent's close.
+    // #13753 I2。連鎖処理は worktree の子 Workspace に破棄を依頼するが、破棄の実行は待たない。
+    // 行が独自に再試行する。既に確定した行やマージ中の行に追加の義務はなく、要求に失敗した場合は親の
+    // 終了を再試行可能にする。
     @Test
     void theCascadeDiscardsAWorktreeChildsWorkspaceWithoutWaiting() {
         for (String start : List.of("shared", "ready", "merging",
@@ -919,6 +950,7 @@ class SessionLifecycleCoordinatorTest {
             liveScope(world, "{\"childSessionId\":\"" + world.child + "\"}");
             if ("faltering-closed".equals(start)) {
                 // Nothing else is owed: only the discard holds the close.
+                // ほかに未処理事項はなく、終了を待たせているのは破棄だけである。
                 world.jdbc.update("UPDATE ma_session SET status ="
                         + " 'CLOSED' WHERE session_id = ?", world.child);
             }
@@ -946,6 +978,8 @@ class SessionLifecycleCoordinatorTest {
             var harness = new CascadingHarness(true, false);
             // A committed close_scope settles the run, as the parent's
             // record funnel would: the re-armed close no longer finds it.
+            // close_scope がコミットされると、親の記録経路で行うのと同様に実行が確定する。
+            // 再試行する終了処理はその実行をもう検出しない。
             harness.applied = body -> {
                 if ("close_scope".equals(body.get("kind"))) {
                     world.jdbc.update("UPDATE ma_session_record"
@@ -965,6 +999,7 @@ class SessionLifecycleCoordinatorTest {
                     if (faltered.get()) {
                         // While the request falters the close stays owed,
                         // even once everything else has settled.
+                        // 要求の失敗が続く間は、ほかの処理がすべて確定しても終了は未完了のまま残る。
                         await().atMost(Duration.ofSeconds(5)).until(() -> {
                             coordinator.dispatch("tenant", world.session,
                                     world.operation);
@@ -986,6 +1021,7 @@ class SessionLifecycleCoordinatorTest {
                     redispatchUntil(coordinator, world, "COMPLETED");
                     if ("shared".equals(start)) {
                         // A run without a row is only looked up.
+                        // 行のない実行については検索だけを行う。
                         Mockito.verify(cascadeWorkspaces, Mockito.never())
                                 .requestFinish(Mockito.anyString(),
                                         Mockito.anyString(), Mockito.anyString(),
@@ -997,6 +1033,7 @@ class SessionLifecycleCoordinatorTest {
                     assertThat(row.finishRequest()).as(start).isEqualTo(
                             "merging".equals(start) ? "merge" : "discard");
                     // Nothing ran here: the child Workspace scan owns it.
+                    // ここでは何も実行していない。子 Workspace の走査が担当する。
                     assertThat(row.state()).as(start).isEqualTo(
                             "merging".equals(start) ? "merging" : "ready");
                     assertThat(harness.closed).as(start).contains(world.session);
@@ -1031,6 +1068,8 @@ class SessionLifecycleCoordinatorTest {
                         world.operation);
                 // The child's lifecycle op exists but cannot settle: the
                 // parent keeps its debt and no close_scope ever commits.
+                // 子のライフサイクル操作は存在するが確定できない。親の義務は残り、close_scope がコミットさ
+                // れることはない。
                 await().atMost(Duration.ofSeconds(3)).untilAsserted(() ->
                         assertThat(childCloseOperation(world)).isNotNull());
                 await().atMost(Duration.ofSeconds(3)).untilAsserted(() ->
@@ -1062,6 +1101,9 @@ class SessionLifecycleCoordinatorTest {
     // of the window is that creation never attached — so the scope
     // settles started: false once, and the parent close completes,
     // never re-armed forever on behalf of empty proof.
+    // 同じ系譜だけの状態でも、再生すべきものが何も残らず、本文の事実も台帳キーも物理的なバインディング
+    // もない場合。この区間について言えるのは作成後に一度も接続しなかったことだけである。スコープを
+    // started: false で一度だけ確定し、親の終了を完了する。空の証拠のために永久に再試行しない。
     @Test
     void anUnprovableLineageChildSettlesStartedFalseAndLetsTheParentClose() {
         World world = closingWorld("unstart-");
@@ -1084,6 +1126,8 @@ class SessionLifecycleCoordinatorTest {
                 assertThat(terminals.get(0)).containsEntry("started", false);
                 // A minted, never-started child dies named: the verdict
                 // carries the Session its lineage minted.
+                // 作成済みだが未開始の子も明示的に特定して終了する。判定には系譜上で作成したセッションを
+                // 含める。
                 assertThat(terminals.get(0)).containsEntry("childSessionId",
                         world.child);
                 assertThat(harness.closed).contains(world.child);
@@ -1098,6 +1142,8 @@ class SessionLifecycleCoordinatorTest {
         World world = closingWorld("ledger-");
         // The attach revision never landed: the run's own body carries no
         // child Session reference, and only the relay ledger names it.
+        // 接続リビジョンは保存されず、実行自身の本文に子セッションの参照がない。子を特定できるのはリレー
+        // の台帳だけである。
         liveScope(world, "{\"inputRef\":{\"resourceId\":\"res-input\"}}");
         JdbcChildResultRelayStore.RelayRow claimed = world.relayStore.claim(
                 "tenant", world.session, "run-1", "key-run-1", "owner",
@@ -1126,6 +1172,8 @@ class SessionLifecycleCoordinatorTest {
                 assertThat(closeScope).containsEntry("started", true);
                 // The settling revision rode a rebuilt record chain:
                 // dispatch and attach replayed before cancel and scope.
+                // 確定リビジョンは再構成した記録の連鎖に加わる。キャンセルとスコープの前にディスパッチと接続
+                // を再生した。
                 assertThat(harness.operations)
                         .extracting(op -> op.get("kind"))
                         .containsSequence("dispatch_started", "attach",
@@ -1149,6 +1197,10 @@ class SessionLifecycleCoordinatorTest {
     // binding has retired, and the child itself has closed. The started
     // call must bind the retired row's own dispatch identity — never
     // wedge the parent behind a repair that reports warmth missing.
+    // R22 で観測したバインディング廃止後の区間。台帳は作成キーを含めて子を把握しているが、
+    // バインディングは廃止済みなので READY の読み取りは空で、子自身も終了済みである。
+    // 開始済みとして記録する呼び出しには廃止行自身のディスパッチ識別子を対応付け、事前準備が見つから
+    // ないという修復結果で親を停止させない。
     @Test
     void aRetiredBindingStillSettlesTheLedgerKnownChild() {
         World world = closingWorld("retired-");
@@ -1195,6 +1247,7 @@ class SessionLifecycleCoordinatorTest {
                         .containsEntry("runtimeBindingId", "binding-1")
                         .containsEntry("generation", "7");
                 // The child had already closed: no duplicate admission.
+                // 子はすでに終了しているため、重ねて受け付けない。
                 assertThat(harness.closed).doesNotContain(world.child);
             } finally {
                 coordinator.stopRenewals();
@@ -1205,6 +1258,8 @@ class SessionLifecycleCoordinatorTest {
     // R23: a Turn failed before warm-up or submission is a pre-admission
     // failure — no dispatch ever happened, so no binding is owed. The
     // named never-started settle must not hunt one.
+    // R23。事前準備や送信の前にターンが失敗した場合は受付前の失敗である。ディスパッチが一度もなければ
+    // 必要なバインディングもなく、未開始の子を特定して確定する際に探してはならない。
     @Test
     void aPreAdmissionFailureSettlesTheNamedNeverStartedChild() {
         World world = closingWorld("preadmit-");
@@ -1236,6 +1291,7 @@ class SessionLifecycleCoordinatorTest {
                         .containsEntry("childSessionId", world.child);
                 // No repair chain is ever attempted for a binding that
                 // never existed.
+                // 一度も存在しなかったバインディングのために、修復手順を開始することはない。
                 assertThat(harness.operations)
                         .extracting(op -> op.get("kind"))
                         .doesNotContain("dispatch_started");
@@ -1249,6 +1305,9 @@ class SessionLifecycleCoordinatorTest {
     // child, the binding has retired, and the child's own durable Turn
     // completed. The settling revision must read started: true — the
     // never-started pairing over proven execution would certify a lie.
+    // R22 の誤判定を単独で検証する。子を示すのは系譜だけで、バインディングは廃止済みだが、子自身の永続
+    // ターンは完了している。確定リビジョンでは started: true とする。実行した証拠があるのに未開始扱い
+    // にすると、事実と異なる状態を保証してしまう。
     @Test
     void aCompletedTurnNeverSettlesTheNeverStartedPairing() {
         World world = closingWorld("turnproof-");
@@ -1295,6 +1354,9 @@ class SessionLifecycleCoordinatorTest {
         // transport-ambiguous throws are plain RuntimeExceptions, not
         // IllegalStateException. The physical close must still run, and
         // the unpaid reconstruction must not block the next drive.
+        // 台帳が子を特定していても、初回の dispatch_started が通常の RuntimeException を投げることが
+        // ある。SDK の拒否や配送成否が不明な例外は IllegalStateException ではなく通常の
+        // RuntimeException である。それでも実際の終了処理を行い、未完了の再構成で次回の処理を妨げない。
         liveScope(world, "{\"inputRef\":{\"resourceId\":\"res-input\"}}");
         JdbcChildResultRelayStore.RelayRow claimed = world.relayStore.claim(
                 "tenant", world.session, "run-1", "key-run-1", "owner",
@@ -1315,6 +1377,8 @@ class SessionLifecycleCoordinatorTest {
                 // First attempt: the reconstruction owes, yet the child is
                 // admitted and physically closed — the refusal never skips
                 // the child's own close.
+                // 初回は再構成が未完了でも、子の終了を受け付け実際に閉じる。拒否があっても子自身の終了は飛ば
+                // さない。
                 coordinator.dispatch("tenant", world.session,
                         world.operation);
                 await().atMost(Duration.ofSeconds(3)).untilAsserted(() ->
@@ -1331,6 +1395,7 @@ class SessionLifecycleCoordinatorTest {
                         .isNotEqualTo("COMPLETED");
                 // The replayed reconstruction repairs the chain and the
                 // settling revision lands on re-drive.
+                // 再実行で再構成を再生し、記録の連鎖を修復して確定リビジョンを記録する。
                 redispatchUntil(coordinator, world, "COMPLETED");
                 assertThat(world.store.requireSession("tenant", world.child)
                         .status()).isEqualTo("CLOSED");
@@ -1350,6 +1415,8 @@ class SessionLifecycleCoordinatorTest {
         // Neither the body nor any ledger row remembers the child: the
         // create answer was lost before the first advance — but the
         // creation pipeline stamped the lineage row at insert time.
+        // 初回の更新前に作成応答が失われ、本文にも台帳にも子の記録がない。ただし作成処理は挿入時に系譜の
+        // 行を記録している。
         assertThat(world.relayStore.find("tenant", world.session, "run-1"))
                 .isNull();
         assertThat(world.relayStore.findLineageChild("tenant", world.session,
@@ -1397,6 +1464,9 @@ class SessionLifecycleCoordinatorTest {
     // a protocol-0 parent's updates stay exactly plain. External-files
     // (v1) parents cannot admit children, so v2 is the only reachable
     // claimed shape.
+    // ライフサイクル v2（通常のファイル）の連鎖処理では、子の更新に親自身のライフサイクル操作権を
+    // 付ける。これがフェンスと一致するキーである。プロトコル0の親の更新には何も加えない。
+    // 外部ファイル（v1）の親は子を受け付けられないため、操作権を使う実際のケースは v2 だけである。
     @Test
     void lifecycleProtocolClaimTagsEveryCascadeOperation() {
         World plainWorld = closingWorld("claim-plain-");
@@ -1448,6 +1518,9 @@ class SessionLifecycleCoordinatorTest {
     // cascade cancels a workflow child through the same kind-blind funnel
     // verbs — a row is neither invisible to the page nor cancelled through
     // a funnel that cannot reach it.
+    // #13803（K2）。有効なスコープのページにはワークフローの行も含める。連鎖処理は種類を区別しない同じ
+    // 共通操作でワークフローの子をキャンセルする。ページから見えない行も、対象に到達できない共通経路へ
+    // のキャンセルも生じない。
     @Test
     void theCascadeCancelsAWorkflowChildThroughTheSameFunnel() {
         World world = closingWorld("workflow-");
@@ -1490,6 +1563,10 @@ class SessionLifecycleCoordinatorTest {
     // deadline. The cascade must key the child Turn's cancel itself, the
     // same keyed cancel the relay's stop arm uses, so the child close can
     // be admitted and the parent close completes without the wait.
+    // #13875。終了の連鎖処理が子の停止要求を記録するだけで実行中のターンをキャンセルしないと、
+    // 子の終了は「The Session has an active Turn.」で拒否され、親の終了はターンの自然終了（Harness
+    // の期限で最長30分）まで再試行される。リレーの停止分岐と同じキー付きキャンセルを連鎖処理自身が子の
+    // ターンに行い、自然終了を待たずに子の終了を受け付けて親も完了できるようにする。
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(strings = {"ACCEPTED",
             "RUNNING"})
@@ -1499,6 +1576,8 @@ class SessionLifecycleCoordinatorTest {
         liveScope(world, "{\"childSessionId\":\"" + world.child + "\"}");
         // The child's live Turn never ends on its own in this world:
         // nothing but a keyed cancel can move it.
+        // このテストの子の実行中ターンは自然終了しない。状態を進められるのはキー付きキャンセルだけで
+        // ある。
         world.jdbc.update("INSERT INTO ma_turn (tenant_id,"
                         + " session_id, turn_id, prompt_id, input_json,"
                         + " payload_digest, status, is_submission_attempted,"
@@ -1510,6 +1589,8 @@ class SessionLifecycleCoordinatorTest {
         // The keyed cancel's command effect, stood in by the mock: the
         // Turn leaves its live state (ManagedAgentService's own tests
         // cover the real command path).
+        // キー付きキャンセルのコマンドの効果をモックで表し、ターンを実行中の状態から進める。
+        // 実際のコマンド経路は ManagedAgentService 自身のテストで検証する。
         ManagedAgentService sessions = Mockito.mock(ManagedAgentService.class);
         Mockito.doAnswer(invocation -> {
             world.jdbc.update("UPDATE ma_turn SET status = 'CANCELLING',"
@@ -1535,6 +1616,8 @@ class SessionLifecycleCoordinatorTest {
                 // only records the stop request and re-arms the close,
                 // waiting for the Turn's natural end. The keyed cancel
                 // must move the Turn out of it within the retry cadence.
+                // 不具合時にはターンが実行中のまま、連鎖処理は停止要求の記録と終了の再登録だけを行い、
+                // 自然終了を待っていた。キー付きキャンセルで再試行の周期内にその状態を抜ける必要がある。
                 await().atMost(Duration.ofSeconds(5)).until(() -> {
                     coordinator.dispatch("tenant", world.session,
                             world.operation);
@@ -1546,6 +1629,8 @@ class SessionLifecycleCoordinatorTest {
                 });
                 // One more pass with the Turn CANCELLING: the stop request
                 // is re-recorded, but the keyed cancel is never re-driven.
+                // ターンが CANCELLING の状態でさらに1回走査する。停止要求は再記録するが、キー付きキャンセル
+                // は再実行しない。
                 await().atMost(Duration.ofSeconds(5)).until(() -> {
                     coordinator.dispatch("tenant", world.session,
                             world.operation);
@@ -1559,6 +1644,8 @@ class SessionLifecycleCoordinatorTest {
                 // The Harness settles a cancelled Turn CANCELLED; with the
                 // Turn terminal the child close is admitted and the parent
                 // close completes without ever waiting the Turn out.
+                // Harness がキャンセルしたターンを CANCELLED で確定すると、ターンが終端なので子の終了を
+                // 受け付け、ターンの自然終了を一度も待たず親の終了を完了する。
                 world.jdbc.update("UPDATE ma_turn SET status = 'CANCELLED',"
                                 + " completed_at = 3, version = version + 1"
                                 + " WHERE tenant_id = 'tenant'"
@@ -1569,6 +1656,8 @@ class SessionLifecycleCoordinatorTest {
                         .status()).isEqualTo("CLOSED");
                 // One keyed cancel, replayed never: later passes see the
                 // Turn CANCELLING/CANCELLED and do not re-drive it.
+                // キー付きキャンセルは一度だけで再送しない。後続の走査では CANCELLING または CANCELLED
+                // を確認し、再実行しない。
                 Mockito.verify(sessions, Mockito.times(1))
                         .cancelChildTurn("tenant", world.session,
                                 world.child, "run-1", "turn-1");
@@ -1581,6 +1670,8 @@ class SessionLifecycleCoordinatorTest {
     // #13875: a faltered Turn cancel is close debt like any other
     // faltered child verb — the close stays owed and the next pass
     // re-drives the keyed cancel, never settling on suspicion.
+    // #13875。ターンのキャンセル失敗はほかの子操作の失敗と同様に終了時の未処理事項である。
+    // 終了を未完了のまま保ち、次の走査でキー付きキャンセルをやり直す。推測で確定しない。
     @Test
     void theCascadeRetriesAFalteredChildTurnCancel() {
         World world = closingWorld("cancel-flap-");
@@ -1620,6 +1711,8 @@ class SessionLifecycleCoordinatorTest {
                 // The first cancel falters: nothing settles on suspicion —
                 // no child close, no parent completion — and the next pass
                 // re-drives the keyed cancel.
+                // 初回のキャンセルが失敗しても推測で確定せず、子を閉じず、親も完了しない。次の走査がキー付き
+                // キャンセルを再実行する。
                 await().atMost(Duration.ofSeconds(5)).until(() -> {
                     coordinator.dispatch("tenant", world.session,
                             world.operation);
@@ -1654,6 +1747,8 @@ class SessionLifecycleCoordinatorTest {
     // #13875: the Turn cancel's own load can start the child's wake pump
     // on a queued session message, so the message route stops first —
     // the same ordering the relay's stop arm keeps.
+    // #13875。ターンのキャンセル自身が行う読み込みにより、キュー内のセッションメッセージを処理する子の
+    // 起床処理が始まることがある。リレーの停止分岐と同じ順序で、先にメッセージ経路を止める。
     @Test
     void theCascadeStopsTheMessageRouteBeforeCancellingTheTurn() {
         World world = closingWorld("msg-stop-");
@@ -1716,6 +1811,8 @@ class SessionLifecycleCoordinatorTest {
 
     // A message stop that falters drives no Turn cancel: the cancel's
     // load must never start the pump with the queued inputs unstopped.
+    // メッセージの停止に失敗したらターンのキャンセルを実行しない。キュー内入力が未停止の状態で
+    // キャンセル時の読み込みが起床処理を開始してはならない。
     @Test
     void aFalteredMessageStopDefersTheTurnCancel() {
         World world = closingWorld("msg-flap-");
@@ -1764,6 +1861,8 @@ class SessionLifecycleCoordinatorTest {
     // is already closing, or is out of cold-open slots; the cascade mirrors
     // exactly those refusal codes — any other failure defers the Turn
     // cancel, these do not.
+    // リレーの停止分岐は、子が復旧待ち、既に終了中、コールドオープン枠の不足である場合を許容する。
+    // 連鎖処理でも同じ拒否コードだけを許し、ほかの失敗ではターンのキャンセルを延期する。
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(strings = {
             "hosted_turn_recovery_required", "hosted_session_closing",
@@ -1808,6 +1907,8 @@ class SessionLifecycleCoordinatorTest {
             try {
                 // The tolerated refusal is not a stop failure: the stop is
                 // re-asked each pass, and the Turn cancel drives on.
+                // 許容される拒否は停止失敗に数えない。停止は走査ごとに再要求し、ターンのキャンセルは続行
+                // する。
                 await().atMost(Duration.ofSeconds(5)).until(() -> {
                     coordinator.dispatch("tenant", world.session,
                             world.operation);
@@ -1834,6 +1935,9 @@ class SessionLifecycleCoordinatorTest {
     // #13875: no durable stop request, no physical cancel — a relay that
     // captured the parent ACTIVE could otherwise read the cancelled Turn
     // as child_failed. The child close attempt itself is never deferred.
+    // #13875。永続的な停止要求を記録するまで、実際のキャンセルは行わない。さもないと、親が ACTIVE
+    // の時点で状態を取得したリレーは、キャンセルしたターンを child_failed と読む可能性がある。
+    // 子の終了の試行自体は延期しない。
     @Test
     void aFalteredStopRequestDefersTheTurnCancelUntilItIsDurable() {
         World world = closingWorld("stop-flap-");
@@ -1879,6 +1983,8 @@ class SessionLifecycleCoordinatorTest {
                 });
                 // The harness flap faltered the first stop request: the
                 // Turn cancel only followed the first durable one.
+                // Harness の一時的な不安定さで最初の停止要求が失敗した。ターンのキャンセルが続いたのは、
+                // 停止要求が初めて永続化された後だけである。
                 assertThat(calls).contains("stop-ok");
                 assertThat(calls.indexOf("turn-cancel"))
                         .isGreaterThan(calls.indexOf("stop-ok"));
@@ -1899,6 +2005,10 @@ class SessionLifecycleCoordinatorTest {
 
     /** One session_message record (hasSessionMessages) and one accepted,
      * never-settled message input on the child's own journal
+     *
+     * 連鎖処理でメッセージを止めるテスト（#13875）用に、session_message の記録1件
+     * （hasSessionMessages）と、子自身のジャーナルに受付済み・未確定のメッセージ入力1件
+     * （journalTurns）を用意する。
      * (journalTurns), for the cascade's message-stop tests (#13875). */
     private static void pendingSessionMessage(World world) {
         world.jdbc.update("INSERT INTO ma_session_record"

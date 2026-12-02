@@ -3,6 +3,12 @@
 //! The worker owns one runtime in a directly spawned child process. Its only
 //! control surface is the child's inherited stdin/stdout pair: there is no
 //! socket path, listener, discovery, reconnect, or reattachment protocol.
+//!
+//! 型付き SDK 向けに、親が監督する非公開ワーカーと通信する。
+//!
+//! 直接起動した子プロセス内で、ワーカーが一つのランタイムを所有する。
+//! 制御には子が継承した標準入力・標準出力の組だけを使う。ソケットパス、
+//! 待ち受け、検出、再接続、再接続先への再登録のためのプロトコルはない。
 
 use crate::{
     embedded::{allowed_environment_name, safe_environment},
@@ -392,6 +398,8 @@ impl PrivateWorkerClient {
 
         // Anonymous pipes do not expose a portable read-timeout API. A helper
         // thread owns this one blocking read and returns the reader afterward.
+        // 無名パイプに移植可能な読み取りタイムアウト API はない。ヘルパースレッドが
+        // この 1 回のブロッキング読み取りを担当し、終了後にリーダーを返す。
         let stdout = process.stdout.take().ok_or_else(|| DriverError::Worker {
             reason: "private worker response reader is unavailable".into(),
         })?;

@@ -85,6 +85,9 @@ class ManagedAgentInternalEmbeddingTest {
             // routing 404: the embedded deployment mounts the automation controller
             // through the explicit @Import (the api package stays out of the scan),
             // and dropping it from that list kills the fixed-interval /loop routes.
+            // writerId のない本文には Spring のルーティングによる 404 ではなく、検証エラー 400 を返す必要
+            // がある。組み込み構成は api パッケージを走査せず、明示的な @Import で自動化コントローラーを
+            // マウントする。このリストから外すと固定間隔の /loop ルートが動作しなくなる。
             String body = "{\"workspaceId\":\"workspace\",\"writerGeneration\":1}";
             mvc.perform(post(endpoint).header("X-Qwen-Tenant-Id", "tenant")
                             .header("X-Qwen-Managed-Writer-Token", token).contentType(MediaType.APPLICATION_JSON).content(body))

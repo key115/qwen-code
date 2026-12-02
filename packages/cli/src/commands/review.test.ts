@@ -14,6 +14,9 @@ import { reviewCommand } from './review.js';
 // gone and the remaining internal helpers stay registered, so a future edit
 // can't silently re-add `deterministic`, drop one of the others, or let the
 // `describe` / demand text drift.
+// qwen review のサブコマンド構成を検証する。
+// deterministic は /review スキルの旧手順3の内部処理で、手順を廃止した際に用途がなくなったため削除した。
+// 将来の編集で気づかず再登録したり、残すべき内部ヘルパーを外したり、describe や必須指定の案内を実態と食い違わせたりしないようにする。
 describe('reviewCommand', () => {
   function inspectBuilder(): { names: string[]; demandMessage: string } {
     const names: string[] = [];
@@ -89,6 +92,8 @@ describe('reviewCommand', () => {
   it('the demandCommand message names every registered subcommand', () => {
     // The error message is the one place that enumerates the interface for
     // a user who typed `qwen review` bare; it once omitted plan-diff.
+    // 引数なしで qwen review を実行した利用者に、インターフェースの一覧を示すのはこのエラーメッセージだけ。
+    // 以前は plan-diff が抜けていた。
     const { names, demandMessage } = inspectBuilder();
     for (const name of names) {
       expect(demandMessage).toContain(name);

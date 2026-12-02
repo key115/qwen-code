@@ -25,9 +25,15 @@
  * an identifier, a call, a spread, a computed key, an accessor, a method, a
  * template substitution, a regex — is rejected by name, so the diagnostic tells the
  * author which rule they hit.
+ *
+ * 日本語
+ * ワークフロースクリプトの export const meta = {...} を静的に解析します。
+ * meta は { name, description, whenToUse?, phases?: [{ title, detail?, model? }] } の形式で、各フィールドの値は文字列です。meta は宣言として、リテラルを解析し、実行はしません。
+ * この区別は、モデルが生成したソースを実行することで生じる停止やリソース消費を避けるためにあります。パーサーに実行の意味を持たせなければ、その種の動作は表現できず、実行時間の制限や隔離で個別に対応する必要がありません。
+ * JSON の値の文法に、モデルが実際に使う JavaScript の表記を加えます。引用符なしのキー、単一引用符の文字列、式の埋め込みがないテンプレート文字列、末尾のカンマ、コメントが使えます。評価を伴う識別子、呼び出し、スプレッド、計算プロパティ名、アクセサー、メソッド、テンプレートの式の埋め込み、正規表現は拒否し、どの規則に当たったかを診断で示します。
  */
 
-/** Thrown when the meta block is not a plain literal. */
+/** Thrown when the meta block is not a plain literal. （meta ブロックが通常のリテラルでない場合に投げます。） */
 export class WorkflowMetaSyntaxError extends Error {
   readonly index: number;
   constructor(message: string, index: number) {
@@ -52,6 +58,11 @@ export type MetaLiteralValue =
  * ordinary own property and cannot reach `Object.prototype`. Callers copy the
  * contract fields out into their own object, so the null prototype never escapes.
  *
+ *
+ * 日本語
+ * {...} 形式の meta リテラルをホスト側の通常の値へ解析します。
+ * オブジェクトは null プロトタイプで作るため、ソースの __proto__ キーはそのオブジェクト自身のプロパティとして扱い、Object.prototype に影響しません。呼び出し元は仕様にあるフィールドを自身のオブジェクトにコピーするため、null プロトタイプのオブジェクトをそのまま外へ渡すことはありません。
+ * ソースが純粋なリテラルでなければ WorkflowMetaSyntaxError を投げます。
  * @throws {WorkflowMetaSyntaxError} if the source is not a pure literal.
  */
 export function parseWorkflowMetaLiteral(source: string): MetaLiteralValue {
@@ -67,6 +78,10 @@ export function parseWorkflowMetaLiteral(source: string): MetaLiteralValue {
 
 // Deep enough for any real contract object (`phases[]` of flat objects is depth 3)
 // and shallow enough that the recursive descent cannot overflow the stack.
+//
+// 日本語
+// 実際の仕様で使うオブジェクトには十分な深さです。平坦なオブジェクトを持つ phases[] は深さ 3 です。
+// 再帰下降パーサーでスタックがあふれるほどの深さは許可しません。
 const MAX_DEPTH = 32;
 
 const WHITESPACE = new Set([' ', '\t', '\n', '\r', '\f', '\v', ' ', '﻿']);
@@ -79,6 +94,9 @@ class MetaLiteralParser {
 
   fail(message: string): WorkflowMetaSyntaxError {
     // A window around the offence reads far better than a bare offset.
+    //
+    // 日本語
+    // オフセットだけを返すより、不正な箇所の前後も示す方が読みやすくなります。
     const from = Math.max(0, this.index - 24);
     const snippet = this.src
       .slice(from, this.index + 24)
@@ -144,6 +162,9 @@ class MetaLiteralParser {
 
   private word<T extends boolean | null>(literal: string, value: T): T {
     // `truey` / `nullish` are identifiers, not the keyword.
+    //
+    // 日本語
+    // truey や nullish は識別子であり、キーワードそのものではありません。
     const after = this.src[this.index + literal.length];
     if (after !== undefined && ID_PART.test(after)) {
       throw this.fail('unsupported value');
@@ -204,6 +225,11 @@ class MetaLiteralParser {
       // `get title() {...}` is executable code wearing a property's clothes; so is
       // `async name() {...}`. Only treat the word as a modifier when a property
       // name follows it — `{ get: 'x' }` is a legitimate field called "get".
+      //
+      // 日本語
+      // get title() {...} はプロパティのように見える実行可能なコードです。
+      // async name() {...} も同様です。後ろにプロパティ名が続く場合だけ
+      // 修飾子と見なします。{ get: 'x' } は正当な get フィールドです。
       if (word === 'get' || word === 'set' || word === 'async') {
         const save = this.index;
         this.skipTrivia();
@@ -240,6 +266,9 @@ class MetaLiteralParser {
         throw this.fail('spread is not allowed in meta');
       }
       // `[1, , 2]` — an elision is a hole, which has no literal meaning here.
+      //
+      // 日本語
+      // [1, , 2] のような値の省略は配列の穴になります。ここで扱うリテラルに穴はありません。
       if (c === ',') throw this.fail('missing array element');
       out.push(this.parseValue(depth + 1));
       this.skipTrivia();
@@ -266,6 +295,9 @@ class MetaLiteralParser {
         return out;
       }
       // Only a template literal may span lines.
+      //
+      // 日本語
+      // 複数行にまたがることができるのはテンプレートリテラルだけです。
       if (c === '\n' || c === '\r') {
         if (quote !== '`') throw this.fail('unterminated string');
         if (c === '\r') {
@@ -306,6 +338,10 @@ class MetaLiteralParser {
       case '0':
         // `\0` is NUL; `\01` is a legacy octal escape, which is a syntax error in
         // strict mode and would silently mean something else here.
+        //
+        // 日本語
+        // \0 は NUL です。\01 は旧式の八進エスケープで、
+        // 厳格モードでは構文エラーになり、単純に処理すると意図と異なる値になります。
         if (/[0-9]/.test(this.src[this.index] ?? '')) {
           throw this.fail('octal escapes are not allowed in meta');
         }
@@ -338,9 +374,12 @@ class MetaLiteralParser {
         return String.fromCharCode(parseInt(hex, 16));
       }
       case '\n':
-        return ''; // line continuation
+        return ''; // line continuation（改行をまたいで文字列を続けます。）
       case '\r':
         // CRLF line continuation.
+        //
+        // 日本語
+        // CRLF の改行をまたいで文字列を続けます。
         if (this.src[this.index] === '\n') this.index++;
         return '';
       case '\u2028':
@@ -350,6 +389,9 @@ class MetaLiteralParser {
         throw this.fail('unterminated escape sequence');
       default:
         // `\\`, `\'`, `\"`, `` \` ``, `\/` and any other identity escape.
+        //
+        // 日本語
+        // バックスラッシュ、引用符、バッククォート、スラッシュなど、後続の文字をそのまま表すエスケープです。
         return c;
     }
   }
@@ -385,6 +427,9 @@ class MetaLiteralParser {
       }
     }
     // Rejects `1n`, `0x10`, `1abc` — anything the scan above did not consume.
+    //
+    // 日本語
+    // 1n、0x10、1abc など、前の読み取りで全部を消費しなかった表記を拒否します。
     const after = this.src[this.index];
     if (after !== undefined && ID_PART.test(after)) {
       throw this.fail('unsupported numeric literal');

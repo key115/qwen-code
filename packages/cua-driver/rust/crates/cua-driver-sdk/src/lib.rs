@@ -4,6 +4,13 @@
 //! [`CuaDriver::connect`] remains a temporary compatibility constructor for the
 //! released daemon-client topology. Both paths expose the same typed operations;
 //! MCP and daemon transports are downstream adapters rather than peer contracts.
+//!
+//! 型付き Cua Driver SDK の正規実装と、UniFFI を通じて公開する API の境界。
+//!
+//! [`CuaDriver::create`] は、SDK を読み込んだプロセス内でプラットフォームのランタイムを
+//! 所有する。[`CuaDriver::connect`] はリリース済みのデーモンクライアント構成と
+//! の互換性を保つ暫定コンストラクターである。どちらも同じ型付き操作を提供し、
+//! MCP とデーモンの通信層はその契約を利用するアダプターとして動作する。
 
 use cua_driver_contract::{
     ActionResult, ClickInput, ClipboardReadInput, ClipboardWriteInput, DoubleClickInput, DragInput,
@@ -49,12 +56,16 @@ use service_session::ServiceSessionClient;
 use worker::{ActionCompletion, PrivateWorkerClient};
 
 /// Host event-loop liveness only; this does not expose desktop state.
+///
+/// ホストのイベントループが動作しているかどうかだけを示す。デスクトップの状態は公開しない。
 #[uniffi::export]
 pub fn native_ui_needs_pump() -> bool {
     runtime::native_ui_needs_pump()
 }
 
 /// Constructor-scoped declaration by a host that services the native UI loop.
+///
+/// ネイティブ UI のイベントループを処理するホストがコンストラクターに渡す宣言。
 #[uniffi::export]
 pub fn set_native_ui_host_available(available: bool) -> bool {
     runtime::set_native_ui_host_available(available)
@@ -105,6 +116,9 @@ pub struct ImageContent {
 
 /// Transport-neutral result envelope used for open-ended tool calls and
 /// desktop tools whose platform extensions are intentionally preserved as JSON.
+///
+/// 自由形式のツール呼び出しと、プラットフォーム独自の拡張を JSON のまま保持する
+/// デスクトップツールが使う、通信方式に依存しない結果のエンベロープ。
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct ToolResult {
     pub text: String,
@@ -120,6 +134,9 @@ pub struct ToolResult {
 
 /// Transport-independent daemon identity used to prove that standalone and
 /// embedded SDK/MCP routes reached a compatible Rust implementation.
+///
+/// 単独実行と埋め込みの SDK・MCP の経路が互換性のある Rust 実装に
+/// 到達したことを確認する、通信方式に依存しないデーモンの識別情報。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
 pub struct DriverMetadata {
     pub driver_version: String,
@@ -135,6 +152,10 @@ pub struct DriverMetadata {
 /// The TCC grants required by a macOS host application before it starts an
 /// embedded driver. These probes execute in the importing SDK process so the
 /// operating system attributes the request to the host application.
+///
+/// macOS のホストアプリが埋め込みドライバーを起動する前に
+/// 必要な TCC の許可。OS がホストアプリからの要求として
+/// 扱うよう、確認は SDK を読み込んだプロセス内で行う。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
 pub struct MacOsPermissionStatus {
     pub accessibility: bool,
@@ -310,6 +331,9 @@ impl DaemonBackend {
         // Local socket paths can be rebound by a replacement daemon between
         // calls. Re-negotiate every action instead of caching a successful
         // result from an earlier process generation.
+        // ローカルソケットのパスには、呼び出しの間に別のデーモンが
+        // 再度バインドすることがある。以前のプロセス世代で成功した
+        // 結果はキャッシュせず、操作ごとに改めてネゴシエーションする。
         let socket_path = self.socket_path.clone();
         let request_path = socket_path.clone();
         let metadata = tokio::task::spawn_blocking(move || request_daemon_metadata(&request_path))
@@ -376,6 +400,8 @@ fn validate_daemon_metadata(metadata: &DaemonMetadata) -> Result<(), DriverError
 }
 
 /// Process topology used by this SDK object.
+///
+/// この SDK オブジェクトが使用するプロセス構成。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum DriverExecutionMode {
     Embedded,
@@ -385,14 +411,21 @@ pub enum DriverExecutionMode {
 }
 
 /// Options for a same-process Cua Driver SDK runtime.
+///
+/// 同じプロセス内で動作する Cua Driver SDK ランタイムのオプション。
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, uniffi::Record)]
 pub struct DriverOptions {
     /// Preserve the temporary reduced screenshot surface used by older Claude
     /// Code integrations. New applications should leave this false.
+    ///
+    /// 古い Claude Code 統合が使う、機能を限定した暫定的なスクリーンショット API を
+    /// 維持する。新しいアプリケーションでは false のままにする。
     pub claude_code_compatibility: bool,
 }
 
 /// Permission mode chosen by trusted host code for a runtime or session.
+///
+/// 信頼済みのホストコードがランタイムまたはセッションに対して選ぶ権限モード。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, uniffi::Enum)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionPermissionMode {
@@ -412,26 +445,42 @@ impl SessionPermissionMode {
 }
 
 /// Immutable authorization ceiling supplied before a runtime accepts actions.
+///
+/// ランタイムが操作を受け付ける前に指定する、変更不能な権限の上限。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
 pub struct RuntimeAuthorizationOptions {
     pub allowed_modes: Vec<SessionPermissionMode>,
     /// Mode inherited by calls made through the released `CuaDriver` object
     /// rather than a trusted session-bound action surface.
+    ///
+    /// 信頼済みのセッションに紐付いた操作 API を経由せず、リリース済み
+    /// の `CuaDriver` オブジェクトから呼び出した場合に継承するモード。
     pub compatibility_mode: SessionPermissionMode,
     /// Optional in standard and unrestricted; required when compatibility mode is bounded.
+    ///
+    /// standard と unrestricted では省略できる。compatibility モードに制限を設ける場合は必須。
     #[uniffi(default = None)]
     pub compatibility_capability_manifest_path: Option<String>,
     /// Deprecated alias for `compatibility_capability_manifest_path`.
+    ///
+    /// `compatibility_capability_manifest_path` の非推奨の別名。
     pub compatibility_bounded_manifest_path: Option<String>,
     pub unrestricted_acknowledged: bool,
     /// Zero together with `max_idle_ttl_seconds` permits owner-lifetime sessions.
+    ///
+    /// この値と `max_idle_ttl_seconds` がともにゼロなら、所有者の存続期間をセッションの有効期間にできる。
     pub max_session_ttl_seconds: u64,
     /// Zero together with `max_session_ttl_seconds` permits owner-lifetime sessions.
+    ///
+    /// この値と `max_session_ttl_seconds` がともにゼロなら、所有者の存続期間をセッションの有効期間にできる。
     pub max_idle_ttl_seconds: u64,
 }
 
 /// Additive configured-runtime constructor options. Existing callers continue
 /// to use [`DriverOptions`] and inherit the compatibility session.
+///
+/// 設定を明示してランタイムを作るコンストラクターに追加したオプション。既存の
+/// 呼び出し元は引き続き [`DriverOptions`] を使い、互換セッションを継承する。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
 pub struct ConfiguredDriverOptions {
     pub claude_code_compatibility: bool,
@@ -460,17 +509,25 @@ fn configured_driver_options_json(options: &ConfiguredDriverOptions) -> Value {
 }
 
 /// Trusted host request for one immutable, connection-bound action surface.
+///
+/// 一つの接続に紐付け、後から権限を変更できない操作 API を取得するための、信頼済みホストからの要求。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
 pub struct TrustedSessionOptions {
     pub public_session: String,
     pub mode: SessionPermissionMode,
     /// Zero together with `idle_ttl_seconds` binds the session to owner lifetime.
+    ///
+    /// この値と `idle_ttl_seconds` がともにゼロなら、セッションは所有者の存続期間に従う。
     pub ttl_seconds: u64,
     /// Zero together with `ttl_seconds` disables idle expiration.
+    ///
+    /// この値と `ttl_seconds` がともにゼロなら、アイドル状態での失効を無効にする。
     pub idle_ttl_seconds: u64,
     #[uniffi(default = None)]
     pub capability_manifest_path: Option<String>,
     /// Deprecated alias for `capability_manifest_path`.
+    ///
+    /// `capability_manifest_path` の非推奨の別名。
     pub bounded_manifest_path: Option<String>,
 }
 
@@ -570,6 +627,8 @@ impl Drop for CuaDriverSession {
     fn drop(&mut self) {
         // Language finalizers may run on arbitrary threads. They must revoke
         // local authority without waiting on a child, socket, or network peer.
+        // 各言語のファイナライザーは任意のスレッドで実行され得る。子プロセスやソケット、
+        // ネットワークの相手の応答を待たずにローカルの権限を取り消す必要がある。
         self.backend.abandon();
     }
 }
@@ -578,6 +637,11 @@ impl Drop for CuaDriverSession {
 ///
 /// The child receives configuration and actions only over inherited stdio. It
 /// exposes no socket and cannot be reconnected after the host channel closes.
+///
+/// 親が直接監督し、別プロセスに分離して動かすランタイムのオプション。
+///
+/// 子プロセスは継承した標準入出力だけを通じて設定と操作を受け取る。
+/// ソケットは公開せず、ホストとの通信路が閉じれば再接続できない。
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct PrivateWorkerOptions {
     pub binary_path: String,
@@ -591,31 +655,54 @@ pub struct PrivateWorkerOptions {
 
 /// Rust-only host configuration used by the standalone daemon. Language
 /// bindings intentionally receive the smaller [`DriverOptions`] record.
+///
+/// 単独デーモンが使用する Rust 専用のホスト設定。言語バインディングに
+/// は、項目を絞った [`DriverOptions`] レコードを渡す。
 pub struct DriverHostOptions {
     pub cursor: cursor_overlay::CursorConfig,
     /// The runtime owner is the embedding/direct host, so macOS permission
     /// checks are status-only and the host owns all request/restart UX.
+    ///
+    /// 埋め込み先または直接起動したホストがランタイムを所有するため、macOS の権限確認では
+    /// 状態だけを調べる。許可を求める画面や再起動の案内はすべてホストが担当する。
     pub host_owns_permission_ux: bool,
     /// Advisory host identity shown in macOS permission diagnostics. It never
     /// grants authority and is carried as immutable runtime configuration so
     /// private workers do not mutate process-global environment state.
+    ///
+    /// macOS の権限診断に参考として表示するホストの識別情報。この値で
+    /// 権限を付与することはない。非公開ワーカーがプロセス全体の環境を
+    /// 書き換えずに済むよう、変更不能なランタイム設定として渡す。
     pub host_bundle_id: Option<String>,
     pub claude_code_compatibility: bool,
     pub prepare_desktop_environment: bool,
     /// Temporary compatibility hook for daemon-only administrative tools.
     /// Desktop operations must live behind the typed SDK contract instead.
+    ///
+    /// デーモン専用の管理ツールのための暫定的な互換フック。
+    /// デスクトップ操作は型付きの SDK 契約を通じて提供する。
     pub register_host_tools: Option<fn(&mut cua_driver_core::tool::ToolRegistry)>,
     /// Constructor-only authorization surface supplied by a trusted Rust
     /// host. It is never exposed through UniFFI, MCP, CLI arguments, or
     /// transport metadata.
+    ///
+    /// 信頼済みの Rust ホストがコンストラクターに
+    /// だけ渡せる認可設定。UniFFI、MCP、
+    /// CLI 引数、通信メタデータからは公開しない。
     pub authorization_host: Option<Arc<dyn DriverAuthorizationHost>>,
     /// Optional content-free activity callback supplied by a trusted host.
+    ///
+    /// 信頼済みのホストが任意で指定する、操作内容を含まないアクティビティ通知用コールバック。
     pub activity_observer: Option<Arc<dyn DriverActivityObserver>>,
 }
 
 /// Runtime that imported the shared UniFFI SDK library. The language package
 /// selects this automatically at its root entry point; callers do not need to
 /// supply telemetry metadata.
+///
+/// 共有 UniFFI SDK ライブラリを読み込んだランタイム。
+/// 各言語のパッケージがルートの入口で自動選択するため、
+/// 呼び出し元はテレメトリのメタデータを指定する必要がない。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum SdkClientKind {
     Python,
@@ -732,6 +819,9 @@ impl CuaDriver {
 
     /// Create a same-process driver runtime. This constructor never launches
     /// `cua-driver` and never opens daemon IPC.
+    ///
+    /// 同じプロセス内にドライバーランタイムを作成する。この
+    /// コンストラクターは `cua-driver` を起動せず、デーモンとの IPC も開かない。
     #[uniffi::constructor]
     pub fn create(options: Option<DriverOptions>) -> Result<Arc<Self>, DriverError> {
         cua_driver_core::authorization::validate_startup_authorization().map_err(|error| {
@@ -751,6 +841,10 @@ impl CuaDriver {
     /// Create a same-process runtime with an explicit immutable authorization
     /// ceiling. This is a trusted host constructor and is not exposed as an
     /// agent tool. Existing `create()` callers remain unchanged.
+    ///
+    /// 変更不能な権限の上限を明示し、同じプロセス内にランタイムを
+    /// 作成する。信頼済みのホスト用で、エージェントのツールとして
+    /// は公開しない。既存の `create()` の呼び出し方は従来どおり。
     #[uniffi::constructor]
     pub fn create_configured(options: ConfiguredDriverOptions) -> Result<Arc<Self>, DriverError> {
         let native_options = configured_driver_options_json(&options);
@@ -768,6 +862,13 @@ impl CuaDriver {
     /// The callback object is immutable runtime configuration. Applications
     /// must not expose it to an agent or implement it using ordinary MCP
     /// elicitation, model-visible stdio, or an auto-accepting callback.
+    ///
+    /// 信頼済みの埋め込みホストが、通常の認可後に残る判断を扱うコールバックを
+    /// 任意で指定して、同じプロセス内にランタイムを作成する。
+    ///
+    /// このコールバックは変更不能なランタイム設定の一部である。アプリケーションは
+    /// エージェントに公開せず、通常の MCP の追加情報要求、モデルから
+    /// 見える標準入出力、自動で承認するコールバックで実装してはならない。
     #[uniffi::constructor]
     pub fn create_configured_with_authorization_host(
         options: ConfiguredDriverOptions,
@@ -788,6 +889,9 @@ impl CuaDriver {
 
     /// Create a configured same-process runtime with a content-free activity
     /// observer supplied by trusted embedding-host code.
+    ///
+    /// 同じプロセス内にランタイムを作り、信頼済みの埋め込みホストが
+    /// 操作内容を含まないアクティビティの監視処理を指定する。
     #[uniffi::constructor]
     pub fn create_configured_with_activity_observer(
         options: ConfiguredDriverOptions,
@@ -806,6 +910,9 @@ impl CuaDriver {
 
     /// Create a configured same-process runtime with both residual
     /// authorization and content-free activity callbacks.
+    ///
+    /// 同じプロセス内にランタイムを作り、残りの認可判断と、操作内容を
+    /// 含まないアクティビティ通知の両方のコールバックを設定する。
     #[uniffi::constructor]
     pub fn create_configured_with_host_integrations(
         options: ConfiguredDriverOptions,
@@ -826,6 +933,8 @@ impl CuaDriver {
     }
 
     /// Language-package entry point for a configured protected-host runtime.
+    ///
+    /// 保護対象のホスト向けに設定したランタイムを作る言語パッケージの入口。
     #[uniffi::constructor]
     pub fn create_configured_with_authorization_host_and_client_kind(
         options: ConfiguredDriverOptions,
@@ -843,6 +952,8 @@ impl CuaDriver {
     }
 
     /// Language-package entry point for a configured activity-observer runtime.
+    ///
+    /// アクティビティ監視を設定したランタイムを作る言語パッケージの入口。
     #[uniffi::constructor]
     pub fn create_configured_with_activity_observer_and_client_kind(
         options: ConfiguredDriverOptions,
@@ -860,6 +971,8 @@ impl CuaDriver {
     }
 
     /// Language-package entry point for both trusted host callbacks.
+    ///
+    /// 信頼済みホスト用の両方のコールバックを渡す言語パッケージの入口。
     #[uniffi::constructor]
     pub fn create_configured_with_host_integrations_and_client_kind(
         options: ConfiguredDriverOptions,
@@ -878,6 +991,8 @@ impl CuaDriver {
     }
 
     /// Language-package entry point for an explicitly configured runtime.
+    ///
+    /// 設定を明示してランタイムを作る言語パッケージの入口。
     #[uniffi::constructor]
     pub fn create_configured_with_client_kind(
         options: ConfiguredDriverOptions,
@@ -895,6 +1010,9 @@ impl CuaDriver {
 
     /// Language-package entry point for the same-process runtime. The wrapper
     /// at each package root selects the client kind automatically.
+    ///
+    /// 同じプロセス内のランタイムを作る言語パッケージの入口。各パッケージの
+    /// ルートにあるラッパーがクライアントの種類を自動選択する。
     #[uniffi::constructor]
     pub fn create_with_client_kind(
         options: Option<DriverOptions>,
@@ -912,6 +1030,9 @@ impl CuaDriver {
 
     /// Connect to the default installed daemon or an explicitly selected socket.
     /// This is the temporary compatibility path for released socket clients.
+    ///
+    /// インストール済みの既定デーモンまたは明示したソケットに接続する。
+    /// リリース済みのソケットクライアント向けの暫定的な互換経路。
     #[uniffi::constructor]
     pub fn connect(socket_path: Option<String>) -> Result<Arc<Self>, DriverError> {
         let socket_path =
@@ -929,6 +1050,9 @@ impl CuaDriver {
 
     /// Language-package entry point that preserves the public `connect` API
     /// while attaching a closed runtime category to daemon requests.
+    ///
+    /// 公開 `connect` API を維持しつつ、デーモン要求に
+    /// 定義済みのランタイム種別を付加する言語パッケージの入口。
     #[uniffi::constructor]
     pub fn connect_with_client_kind(
         socket_path: Option<String>,
@@ -949,6 +1073,12 @@ impl CuaDriver {
     /// This constructor directly spawns the supplied Cua Driver binary and
     /// communicates only over inherited stdio. No daemon or reusable endpoint
     /// is created.
+    ///
+    /// この SDK オブジェクトが所有する、プロセスを分離したランタイムを作成する。
+    ///
+    /// 指定された Cua Driver のバイナリを直接起動し、
+    /// 継承した標準入出力だけでやり取りする。
+    /// デーモンや再利用可能なエンドポイントは作成しない。
     #[uniffi::constructor]
     pub fn create_private_worker(options: PrivateWorkerOptions) -> Result<Arc<Self>, DriverError> {
         create_private_worker_for_client(options, DaemonClientKind::Unknown)
@@ -956,6 +1086,9 @@ impl CuaDriver {
 
     /// Language-package entry point that preserves the worker constructor
     /// while attaching the importing SDK runtime category.
+    ///
+    /// ワーカーのコンストラクターを従来どおり利用できるようにし、
+    /// SDK を読み込んだランタイムの種別を付加する言語パッケージの入口。
     #[uniffi::constructor]
     pub fn create_private_worker_with_client_kind(
         options: PrivateWorkerOptions,
@@ -975,6 +1108,9 @@ impl CuaDriver {
 
     /// Compatibility accessor. Embedded runtimes have no socket and return an
     /// empty string; new code should branch on [`Self::execution_mode`].
+    ///
+    /// 互換性のためのアクセサー。埋め込みランタイムにはソケットがないので空文字列を
+    /// 返す。新しいコードでは [`Self::execution_mode`] に基づいて分岐する。
     pub fn socket_path(&self) -> String {
         match &self.backend {
             DriverBackend::Embedded(_) => String::new(),
@@ -1021,6 +1157,14 @@ impl CuaDriver {
     /// as `list-tools`, `describe`, and `dump-docs`. The returned definitions
     /// cannot dispatch actions, own sessions, or bypass interactive-desktop
     /// admission.
+    ///
+    /// 操作を実行できるランタイムを作成せず、
+    /// プラットフォームの正規のツール一覧を返す。
+    ///
+    /// Rust の通信アダプターは `list-tools`、`describe`、
+    /// `dump-docs` など、メタデータを取得して完了するコマンドに
+    /// だけこれを使う。返された定義自体に操作の実行、セッションの
+    /// 所有、対話的デスクトップの受付条件を迂回する能力はない。
     pub fn inspect_host_tools(options: DriverHostOptions) -> Value {
         runtime::tool_inventory(RuntimeOptions {
             cursor: options.cursor,
@@ -1040,6 +1184,9 @@ impl CuaDriver {
 
     /// Rust-only constructor for a transport adapter that exchanges generated
     /// Driver envelopes over an authenticated asynchronous channel.
+    ///
+    /// 認証済みの非同期通信路で、生成された Driver エンベロープを
+    /// やり取りする通信アダプター向けの Rust 専用コンストラクター。
     pub fn connect_remote(
         channel: Arc<dyn DriverEnvelopeChannel>,
     ) -> Result<Arc<Self>, DriverError> {
@@ -1051,6 +1198,9 @@ impl CuaDriver {
 
     /// Rust host API for an action surface already bound to one trusted
     /// immutable authorization context.
+    ///
+    /// 信頼済みで変更不能な一つの認可コンテキストに、すでに
+    /// 紐付いている操作 API を取得する Rust ホスト用 API。
     pub fn create_trusted_session(
         &self,
         options: TrustedSessionOptions,
@@ -1104,6 +1254,9 @@ impl CuaDriver {
 
     /// Daemon-host bridge for reconnecting one trusted host lease without
     /// exposing its transport identity through generated bindings.
+    ///
+    /// 生成バインディングに通信上の識別情報を公開せず、信頼済みホストの
+    /// リースに再接続するためのデーモンホスト用ブリッジ。
     #[doc(hidden)]
     pub fn create_trusted_session_for_transport(
         &self,
@@ -1138,6 +1291,9 @@ impl CuaDriver {
 
     /// Bind a trusted session through an authenticated remote carrier without
     /// exposing serialized authority to the caller.
+    ///
+    /// シリアライズした権限情報を呼び出し元に公開せず、認証済みの
+    /// リモート通信路を使って信頼済みセッションを紐付ける。
     pub async fn create_remote_trusted_session(
         &self,
         options: TrustedSessionOptions,
@@ -1155,6 +1311,10 @@ impl CuaDriver {
     /// Construct the same SDK-owned runtime for the standalone daemon host.
     /// This Rust-only entry point keeps CLI presentation options out of the
     /// generated language contract.
+    ///
+    /// 単独デーモンのホスト用にも SDK が所有する同じランタイムを
+    /// 構築する。この Rust 専用の入口により、CLI の
+    /// 表示オプションが各言語向けの生成契約に入り込まない。
     pub fn create_for_host(options: DriverHostOptions) -> Arc<Self> {
         Self::try_create_for_host(options).expect(
             "standalone host attempted to create a second Cua Driver runtime in one process",
@@ -1164,6 +1324,10 @@ impl CuaDriver {
     /// Fallible host constructor used by adapters that must surface lifecycle
     /// conflicts instead of panicking. The compatibility wrapper above is
     /// retained for existing Rust callers.
+    ///
+    /// ライフサイクルの競合をパニックにせずエラーとして
+    /// 返す必要があるアダプター向けのホストコンストラクター。
+    /// 既存の Rust 呼び出し元には上の互換ラッパーを残す。
     pub fn try_create_for_host(options: DriverHostOptions) -> Result<Arc<Self>, DriverError> {
         Ok(Arc::new(Self {
             backend: DriverBackend::Embedded(Arc::new(NativeAbiDriver::create_for_host(
@@ -1192,6 +1356,13 @@ impl CuaDriver {
     /// The service's existing process mode remains the compatibility mode and
     /// the only delegated mode. Mixed ceilings require the explicit configured
     /// constructor and are never inferred from a caller request.
+    ///
+    /// 受け付けた接続を認証した後で信頼済みセッションを
+    /// 紐付けられるサービスアダプター向けに、ランタイムを構築する。
+    ///
+    /// サービスの既存のプロセスモードを互換モードとし、委譲できるモードも
+    /// これだけとする。複数の権限上限を扱う場合は設定を明示する
+    /// コンストラクターを使い、呼び出し元の要求から上限を推定しない。
     pub fn try_create_service_for_host(
         options: DriverHostOptions,
     ) -> Result<Arc<Self>, DriverError> {
@@ -1238,6 +1409,11 @@ impl CuaDriver {
     /// such as the cursor overlay. Directly supervised private workers use
     /// this Rust-only entry point; generated-language callers cannot inject
     /// host callbacks.
+    ///
+    /// カーソルオーバーレイなどのホストのネイティブ機能を使い、
+    /// 認可を明示したランタイムを作成する。親が直接監督する
+    /// 非公開ワーカーはこの Rust 専用の入口を使う。各言語の
+    /// 生成 API からホストのコールバックを注入することはできない。
     pub fn try_create_configured_for_host(
         options: ConfiguredDriverOptions,
         host: DriverHostOptions,
@@ -1283,6 +1459,12 @@ impl CuaDriver {
 /// This remains a separate top-level capability instead of adding a required
 /// method to the released `CuaDriverProtocol` / `CuaDriverLike` structural
 /// interfaces.
+///
+/// セッションに紐付けた操作 API を生成する、言語バインディング向けのホストファクトリー。
+///
+/// リリース済みの構造的インターフェイス `CuaDriverProtocol`
+/// と `CuaDriverLike` に必須メソッドを追加せず、
+/// 独立したトップレベルの機能として提供する。
 #[uniffi::export]
 pub fn create_trusted_session(
     driver: Arc<CuaDriver>,
@@ -1329,6 +1511,10 @@ impl CuaDriver {
     /// Generic protocol-adapter surface. Ordinary applications should prefer
     /// typed methods; MCP and other open-ended adapters use this method so they
     /// remain downstream of the same public SDK runtime.
+    ///
+    /// プロトコルアダプター用の汎用 API。通常のアプリケーションに
+    /// は型付きメソッドを推奨する。MCP など自由形式のアダプターは
+    /// このメソッドを使い、共通の公開 SDK ランタイムを経由する。
     pub async fn call_tool(
         &self,
         name: String,
@@ -1340,6 +1526,8 @@ impl CuaDriver {
     }
 
     /// Canonical tool inventory for MCP and other protocol adapters.
+    ///
+    /// MCP などのプロトコルアダプターに提供する正規のツール一覧。
     pub async fn list_tools_json(&self) -> Result<String, DriverError> {
         let result = match &self.backend {
             DriverBackend::Embedded(runtime) => runtime.tools_list()?,
@@ -1385,6 +1573,10 @@ impl CuaDriver {
     /// Content-free lifecycle summaries for the trusted host's runtime or
     /// host-lease namespace. This is deliberately separate from the
     /// agent-facing `list_sessions` tool, whose view is transport scoped.
+    ///
+    /// 信頼済みホストのランタイムまたはホストリースの名前空間について、
+    /// 操作内容を含まないライフサイクルの概要を返す。通信路ごとに表示範囲を
+    /// 限定するエージェント向けの `list_sessions` とは別に提供する。
     pub async fn list_host_sessions_json(&self) -> Result<String, DriverError> {
         let result = match &self.backend {
             DriverBackend::Embedded(runtime) => {
@@ -1483,6 +1675,9 @@ impl CuaDriver {
 
     /// Stop accepting new embedded operations. Repeated calls are harmless;
     /// daemon compatibility clients do not own the daemon and therefore no-op.
+    ///
+    /// 埋め込みランタイムで新しい操作の受付を止める。何度呼んでも問題はない。
+    /// 互換デーモンクライアントはデーモンの所有者ではないため、この呼び出しでは何もしない。
     pub async fn shutdown(&self) -> Result<(), DriverError> {
         match &self.backend {
             DriverBackend::Embedded(runtime) => runtime.shutdown().await?,
@@ -1568,6 +1763,7 @@ impl CuaDriverSession {
                 break result;
             }
             // Keep the bound handle alive until the in-flight native tail finishes.
+            // 実行中のネイティブ処理が最後まで完了するまで、紐付け済みのハンドルを保持する。
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         };
         self.backend.close_async().await;
@@ -1581,6 +1777,11 @@ impl CuaDriverSession {
     ///
     /// This operation is idempotent. Dropping the object performs the same
     /// cleanup, but trusted hosts should call it at their lifecycle boundary.
+    ///
+    /// セッションに紐付けた権限を取り消し、ネイティブハンドルを解放する。
+    ///
+    /// この操作は冪等である。オブジェクトの破棄でも同じ後処理が走るが、
+    /// 信頼済みのホストはライフサイクルの終了時に明示的に呼び出す。
     pub fn close(&self) {
         self.backend.close();
     }
@@ -1637,6 +1838,10 @@ impl CuaDriver {
     /// Rust-only ingress for a trusted protocol adapter that already removed
     /// caller-supplied reserved arguments before adding its own transport
     /// evidence. Public SDK callers must use [`Self::call_tool`].
+    ///
+    /// 呼び出し元が渡した予約済み引数を取り除いた後に、通信路を検証した
+    /// 情報を独自に付加する信頼済みアダプター向けの Rust 専用入口。
+    /// 公開 SDK の呼び出し元は [`Self::call_tool`] を使う。
     #[doc(hidden)]
     pub async fn call_tool_from_trusted_adapter(
         &self,
@@ -1658,6 +1863,10 @@ impl CuaDriver {
         // worker re-establishes it in the child; remote and daemon transports
         // derive their own evidence from their authenticated connection and
         // must never receive underscore-prefixed claims from this process.
+        // 信頼の根拠となる情報は、アダプターとランタイムの境界内で
+        // 扱う。非公開ワーカーでは子プロセスが改めて確立する。
+        // リモートとデーモンの通信では、それぞれの認証済み接続から導く。
+        // このプロセスから下線で始まる権限情報を渡してはならない。
         if !matches!(&self.backend, DriverBackend::PrivateWorker(_)) {
             cua_driver_core::tool_args::sanitize_reserved_args(&mut arguments);
         }
@@ -1733,12 +1942,17 @@ impl CuaDriver {
 
 impl ToolResult {
     /// Typed action facts when this result came from an action tool.
+    ///
+    /// 操作用ツールが返した結果であれば、その操作で確定した事実を型付きで返す。
     pub fn action(&self) -> Option<&ActionResult> {
         self.action.as_ref()
     }
 
     /// Typed tri-state postcondition result when this result came from
     /// `verify_state`.
+    ///
+    /// `verify_state` が返した結果であれば、
+    /// 三値で表した事後条件の判定を型付きで返す。
     pub fn verification(&self) -> Option<&VerifyStateOutput> {
         self.verification.as_ref()
     }
@@ -2047,6 +2261,9 @@ mod tests {
                 // Replace a reviewed R0 operation so the test exercises
                 // lifecycle draining rather than the unknown-tool fail-closed
                 // authorization path.
+                // テストで審査済みの R0 操作を置き換え、不明なツールを
+                // 認可せず拒否する経路ではなく、ライフサイクルの
+                // 終了時に処理の完了を待つ挙動を検証する。
                 name: "health_report".into(),
                 description: "test-only admitted-call drain probe".into(),
                 input_schema: serde_json::json!({"type": "object"}),
@@ -3283,6 +3500,9 @@ mod tests {
         // This test is about the unavailable host-owned cursor facility, not
         // protected input admission. Use an explicitly acknowledged
         // unrestricted runtime so the call reaches that platform invariant.
+        // このテストの対象はホストのカーソル機能が利用できない場合の動作である。
+        // 保護対象の入力に関する受付判定で止まらず、そのプラットフォームの
+        // 条件まで到達するよう、明示的に許諾された unrestricted ランタイムを使う。
         let driver = configured_unrestricted_driver();
         for (tool, arguments) in [
             (

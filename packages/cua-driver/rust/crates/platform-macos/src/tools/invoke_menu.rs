@@ -64,6 +64,10 @@ fn normalized_path(path: Vec<String>) -> Result<Vec<String>, String> {
 /// Return the semantic menu children of an AX node. AppKit inserts an
 /// untitled `AXMenu` container between a menu-bar/submenu item and its items;
 /// callers express paths in visible labels, so that container is transparent.
+///
+/// AX ノードからメニュー上の子項目を取得する。AppKit はメニューバーまたは
+/// サブメニューの項目と、その配下の項目の間に、名前のない `AXMenu` コンテナを挟む。
+/// 呼び出し元は表示ラベルで経路を指定するので、そのコンテナは階層指定から省く。
 unsafe fn semantic_children(parent: AXUIElementRef) -> Vec<AXUIElementRef> {
     let mut out = Vec::new();
     for child in copy_children(parent) {
@@ -151,6 +155,9 @@ unsafe fn invoke_path(pid: i32, path: &[String]) -> Result<(), String> {
         for depth in 0..path.len() {
             // Resolve from the live app root for every hop. Opening a menu can
             // replace its AX objects and reorder unrelated snapshot indices.
+            // メニューを1段たどるたびに、アプリの現在のルートから解決し直す。
+            // メニューを開いた際に AX オブジェクトが置き換わったり、他の
+            // スナップショットインデックスの順番が変わったりすることがあるため。
             let menu_bar = copy_element_attr(app, "AXMenuBar")
                 .ok_or_else(|| "invoke_menu: target exposes no AXMenuBar".to_owned())?;
             set_messaging_timeout(menu_bar);
@@ -202,6 +209,16 @@ unsafe fn invoke_path(pid: i32, path: &[String]) -> Result<(), String> {
 /// disabled even though the application itself is frontmost. Raise and mark
 /// only the requested AX window, then require an exact focused-window readback
 /// before menu resolution proceeds.
+///
+/// フォーカスに応じて変わるネイティブメニューの状態を取得する
+/// 前に、アプリの指定ウィンドウだけをキーウィンドウにする。
+///
+/// `SLPSSetFrontProcessWithOptions(..., kCPSNoWindows)` はウィンドウをまとめて前面に
+/// 出さずにアプリをアクティブにする。入力配送の既定値として適しているが、要求された
+/// ウィンドウ自体はキーウィンドウにならないことがある。その場合、アプリが最前面でも
+/// 「移動とサイズ変更」など「ウィンドウ」メニューの文脈依存コマンドを macOS は
+/// 無効と報告する。指定した AX ウィンドウだけを前面にして必要な状態を設定し、
+/// フォーカス中のウィンドウを読み戻して一致を確認してからメニューを解決する。
 fn focus_exact_window(pid: i32, window_id: u32) -> Result<(), String> {
     let native_key_requested = crate::input::skylight::make_exact_window_key(pid, window_id);
     if !native_key_requested
@@ -240,6 +257,9 @@ fn focus_exact_window(pid: i32, window_id: u32) -> Result<(), String> {
         // raise/main/focus completes the corresponding visible and semantic
         // state; these writes remain best-effort for applications that expose
         // only a subset of the attributes.
+        // SkyLight がこの指定ウィンドウをネイティブのキーウィンドウにするよう要求済み。
+        // AX の raise／main／focus で、画面上の状態と AX 上の状態も揃える。
+        // 一部の属性しか公開しないアプリもあるので、設定可能なものだけ反映する。
         let _ = perform_action(target, "AXRaise");
         let _ = set_bool_attr_true(target, "AXMain");
         let _ = set_bool_attr_true(target, "AXFocused");
@@ -250,6 +270,10 @@ fn focus_exact_window(pid: i32, window_id: u32) -> Result<(), String> {
     // WindowServer activation is still settling. Menu validation observes the
     // latter. Require the exact app/window pair to remain stable briefly so a
     // loaded desktop cannot expose a transiently disabled contextual item.
+    // WindowServer のアクティブ化が落ち着くまでの間、AXFocusedWindow は AppKit の
+    // ネイティブな `isKeyWindow` 状態より先に変わる場合がある。メニューの有効性を
+    // 決めるのは後者。負荷の高いデスクトップで一時的に無効な文脈依存項目を
+    // 取得しないよう、対象アプリとウィンドウの組が短時間安定することを確認する。
     let deadline = std::time::Instant::now() + Duration::from_millis(800);
     let mut stable_since = None;
     loop {
@@ -335,6 +359,9 @@ impl Tool for InvokeMenuTool {
             // Restore the exact prior key window when one was observable,
             // including across applications. Falling back to app activation
             // preserves the previous behavior for apps without an AX window.
+            // 以前のキーウィンドウを観測できた場合は、アプリをまたいだ場合も
+            // そのウィンドウ自体を復元する。AX ウィンドウを持たないアプリは
+            // 従来どおり、アプリのアクティブ化にフォールバックする。
             if let Some(prior_pid) = prior_frontmost {
                 let already_restored =
                     prior_pid == pid && prior_frontmost_window == Some(window_id);

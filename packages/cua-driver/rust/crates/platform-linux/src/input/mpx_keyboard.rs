@@ -24,22 +24,38 @@ use x11rb::protocol::xproto::{ConnectionExt as _, GetKeyboardMappingReply};
 
 const UINPUT_KEYBOARD_SUFFIX: &str = " uinput keyboard";
 /// Structured `path` reported for a delivery through the virtual master keyboard.
+///
+/// 仮想マスターキーボード経由で入力を届けたときに報告する構造化データの `path`。
 pub const MPX_UINPUT_PATH: &str = "mpx_uinput";
 /// evdev keycodes are X keycodes minus this offset (X reserves 0..=7).
+///
+/// evdev のキーコードは、X のキーコードからこの
+/// オフセットを引いた値。X は 0..=7 を予約している。
 const X_KEYCODE_OFFSET: u16 = 8;
 /// Highest evdev key code the uinput keyboard advertises (KEY_* range below
 /// the BTN_* block at 0x100, so libinput classifies it as a keyboard only).
+///
+/// uinput キーボードがサポートすると通知する evdev キーコードの上限。libinput が
+/// キーボードとしてのみ分類するよう、0x100 から始まる BTN_* の手前の KEY_* 範囲に限る。
 const MAX_EVDEV_KEY: u16 = 0xff;
 /// Unicode keysyms are the codepoint with this bit set (X11 keysym encoding).
+///
+/// Unicode の keysym は、コードポイントにこのビットを
+/// 立てた値（X11 の keysym エンコーディング）。
 const UNICODE_KEYSYM_BASE: u32 = 0x0100_0000;
 /// How long the server gets to report every emitted transition before the
 /// retained keyboard becomes unavailable until session cleanup.
+///
+/// 送ったすべてのキー状態の変化をサーバーが報告するまで待つ時間。期限を
+/// 過ぎたら、保持中のキーボードをセッションの後片付けまで使用不可にする。
 const DELIVERY_CONFIRM_TIMEOUT: Duration = Duration::from_millis(1500);
 
 struct UinputKeyboard {
     device: Arc<Mutex<VirtualDevice>>,
     // A timed-out stream can still enter Xserver after a later subscription.
     // Keep its device alive but unavailable until normal session cleanup.
+    // タイムアウトしたイベント列でも、その後に購読を始めてから X サーバーに届くことがある。
+    // 通常のセッション終了処理まではデバイスを保持し、再使用できない状態にしておく。
     pending: bool,
 }
 
@@ -87,6 +103,8 @@ pub(crate) fn check_keyboard_background(cursor_id: &str) -> Result<()> {
 }
 
 /// One evdev key transition for the uinput keyboard.
+///
+/// uinput キーボードの evdev キー状態が1回変化したことを表す。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct KeyStep {
     pub evdev_code: u16,
@@ -100,6 +118,9 @@ impl KeyStep {
 }
 
 /// X keycode → evdev code. X keycodes below 8 have no evdev counterpart.
+///
+/// X のキーコードを evdev のコードに変換する。
+/// 8未満の X キーコードには対応する evdev コードがない。
 pub(super) fn evdev_code_for_x_keycode(keycode: u8) -> Option<u16> {
     let keycode = u16::from(keycode);
     (keycode >= X_KEYCODE_OFFSET && keycode - X_KEYCODE_OFFSET <= MAX_EVDEV_KEY)
@@ -108,6 +129,9 @@ pub(super) fn evdev_code_for_x_keycode(keycode: u8) -> Option<u16> {
 
 /// Keysym for a typed character: Latin-1 keysyms are the codepoint, everything
 /// above is the Unicode keysym; `\n` and `\t` become Return and Tab.
+///
+/// 入力文字の keysym。Latin-1 文字はコードポイントと同じ値で、
+/// それより上は Unicode keysym を使う。`\n` は Return、`\t` は Tab に変換する。
 pub(super) fn keysym_for_char(ch: char) -> u32 {
     match ch {
         '\n' | '\r' => 0xff0d,
@@ -119,6 +143,9 @@ pub(super) fn keysym_for_char(ch: char) -> u32 {
 
 /// Press/release steps for one key at `keycode`, wrapped in Shift when the
 /// keysym lives in the shifted column and Shift is not already held.
+///
+/// `keycode` のキーを1回押して離す手順。keysym が Shift を使う列にあり、
+/// Shift がまだ押されていない場合は、前後に Shift の押下と解放を加える。
 fn tap_steps(keycode: u8, needs_shift: bool, shift: Option<u16>, steps: &mut Vec<KeyStep>) {
     let Some(code) = evdev_code_for_x_keycode(keycode) else {
         return;
@@ -152,6 +179,12 @@ fn tap_steps(keycode: u8, needs_shift: bool, shift: Option<u16>, steps: &mut Vec
 /// (an in-map prefix, a character needing remap, more in-map text) keeps its
 /// original order in `steps` — remapping a character never defers it behind
 /// the characters that came after it in `text`.
+///
+/// `mapping` を使って `text` を入力する evdev の状態変化を組み立てる。キーマップに
+/// ない文字は、その場所で一文字ずつ `remap`（空きキーコードの割り当て処理）を
+/// 使って解決する。これにより、キーマップにある文字、再割り当てが要る文字、
+/// 再びキーマップにある文字という混在した文字列でも、`steps` が元の順序を保つ。
+/// 再割り当てする文字を `text` で後ろに続いていた文字より後に回すことはない。
 pub(super) fn plan_text_with_fallback<G>(
     mapping: &GetKeyboardMappingReply,
     shift_x_keycode: Option<u8>,
@@ -176,6 +209,10 @@ pub(super) fn plan_text_with_fallback<G>(
 /// Plan a chord: modifiers pressed in order, the key tapped (with Shift when
 /// its keysym is shifted and Shift was not requested), modifiers released in
 /// reverse order — the same ordering physical input produces.
+///
+/// キーの組み合わせを組み立てる。修飾キーを指定順に押し、対象のキーを
+/// 押して離し、修飾キーは逆順に離す。keysym に Shift が必要で Shift が
+/// 指定されていなければ追加する。実際のキーボード入力と同じ順序になる。
 pub(super) fn plan_chord(
     modifier_x_keycodes: &[u8],
     key_x_keycode: u8,
@@ -213,26 +250,49 @@ pub(super) fn plan_chord(
 /// What the virtual-keyboard route could observe about its own delivery.
 /// Nothing here reads the application's state back (that stays the caller's
 /// screenshot/AT-SPI job); it only says the events went where they were aimed.
+///
+/// 仮想キーボード経由の送信について、この経路自身で観測できた内容。分かるのは
+/// イベントが狙った宛先に届いたかどうかまでで、アプリ内部の状態は読み返さない。
+/// その確認は呼び出し元がスクリーンショットや AT-SPI を使って行う。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeyboardDeliveryReport {
     /// The target window still owned the virtual master keyboard's focus
     /// after the last key event.
+    ///
+    /// 最後のキーイベントの後でも、対象ウィンドウが
+    /// 仮想マスターキーボードのフォーカスを持っていたか。
     pub virtual_focus_held: bool,
     /// `XGetInputFocus` (the user's core focus) was identical before and after.
+    ///
+    /// 送信前後で `XGetInputFocus`（ユーザーの
+    /// コアキーボードのフォーカス）の値が同じだったか。
     pub core_focus_unchanged: bool,
     /// The server reported the last emitted key transition as a raw event.
+    ///
+    /// 最後に送信したキーの状態変化をサーバーが生のイベントとして報告したか。
     pub delivery_confirmed: bool,
     /// Key transitions emitted through the uinput slave.
+    ///
+    /// uinput のスレーブデバイスを通じて送ったキーの状態変化。
     pub key_events: usize,
     /// Characters that have no keycode in the current keymap and could not be
     /// hosted on a spare keycode either.
+    ///
+    /// 現在のキーマップに対応するキーコードがなく、
+    /// 空きキーコードにも割り当てられなかった文字。
     pub skipped_characters: Vec<char>,
     /// What the background focus guard observed and restored around the
     /// delivery (attached by the tool layer; `None` when it did not run).
+    ///
+    /// 送信の前後でバックグラウンドのフォーカスガードが観測し、
+    /// 復元した内容。ツール層が付与し、ガードが実行されなければ `None`。
     pub focus_guard: Option<super::focus_guard::FocusGuardReport>,
     /// Stuck input the virtual master still held from an earlier aborted
     /// action and that was released before this delivery (`button1`,
     /// `modifiers(...)`); see `release_stuck_virtual_input`.
+    ///
+    /// 中断された前の操作の後も仮想マスター上で押されたままとなっており、今回の送信前に
+    /// 解放した入力（`button1`、`modifiers(...)`）。`release_stuck_virtual_input` を参照。
     pub released_stuck: Vec<String>,
     /// Route name: [`MPX_UINPUT_PATH`], or [`super::XTEST_CORE_GRAB_PATH`]
     /// when the target's own popup held the keyboard grab and the keys went
@@ -293,6 +353,9 @@ impl KeyboardDeliveryReport {
 
     /// Sentences for the tool text: any focus change the guard saw, and any
     /// stuck input released before delivery (empty when nothing to say).
+    ///
+    /// ガードが観測したフォーカスの変化と、送信前に解放した
+    /// 押下状態をツールのテキストで説明する。伝える内容がなければ空。
     pub fn delivery_notes(&self) -> String {
         let mut notes = self
             .focus_guard
@@ -416,6 +479,7 @@ struct XkbClientMap {
 }
 
 // `keyboard` must be a live XkbGetMap result (including its owned arrays).
+// `keyboard` は、所有する配列を含めて有効な XkbGetMap の結果でなければならない。
 unsafe fn warm_up_key_has_no_symbols(
     keyboard: x11::xlib::XkbDescPtr,
     slave_keyboard_id: i32,
@@ -458,6 +522,8 @@ fn validate_warm_up_key(display: *mut x11::xlib::Display, slave_keyboard_id: i32
     let safe = if (1..=255).contains(&slave_keyboard_id) {
         // A disappearing slave can produce BadDevice. GetMap waits for its
         // reply, so restore the process handler after this synchronous call.
+        // スレーブデバイスが消えると BadDevice が起きることがある。GetMap は
+        // 応答を待つので、この同期呼び出しの後でプロセスのハンドラーを復元する。
         let old_handler = unsafe { x11::xlib::XSetErrorHandler(Some(ignore_x_error)) };
         let keyboard = unsafe {
             // XKB.h: XkbKeySymsMask = 1 << 1.
@@ -536,11 +602,14 @@ fn warm_up_keyboard(
         ));
     }
     // Give clients a beat to process the hierarchy/keymap change.
+    // クライアントがデバイスの階層やキーマップの変化を処理する時間を少し取る。
     sleep(Duration::from_millis(120));
     Ok(())
 }
 
 /// Shift keycode from the server's modifier map (modifier index 0).
+///
+/// サーバーの修飾キーマップから得た Shift のキーコード（修飾キーのインデックスは 0）。
 fn shift_keycode(conn: &RustConnection) -> Option<u8> {
     let modmap = conn.get_modifier_mapping().ok()?.reply().ok()?;
     let per = modmap.keycodes_per_modifier() as usize;
@@ -585,6 +654,9 @@ fn select_raw_key_events(display: *mut x11::xlib::Display, device_id: i32) -> Re
 
 /// Confirm every transition in this batch, in order. An earlier repeated key
 /// release cannot establish that the final uinput event reached the server.
+///
+/// このバッチに含まれるすべてのキーの状態変化を順に確認する。先行する同じキーの
+/// 解放イベントが届いても、最後の uinput イベントまでサーバーに届いた証拠にはならない。
 fn wait_for_raw_keys(
     display: *mut x11::xlib::Display,
     xi_opcode: std::os::raw::c_int,
@@ -705,6 +777,8 @@ fn deliver(
         // A BadWindow/BadMatch from XISetFocus (target unmapped meanwhile) must
         // surface as an error, not take the daemon down through Xlib's default
         // handler.
+        // XISetFocus の前に対象ウィンドウが非表示になると、BadWindow や BadMatch が返る。この
+        // 場合は Xlib の既定ハンドラーでデーモンを終了させず、エラーとして呼び出し元に伝える。
         let previous_handler = unsafe { x11::xlib::XSetErrorHandler(Some(ignore_x_error)) };
         // XISetFocus reports async BadWindow/BadMatch (window not viewable)
         // through the error handler, so a stale GetFocus is the real signal.
@@ -751,6 +825,8 @@ fn deliver(
             if let Err(error) = emitted {
                 // Never abort with keys down: a held modifier would chord
                 // every later key of this session.
+                // キーを押したまま中断してはいけない。修飾キーが残ると、
+                // そのセッションで以後入力するすべてのキーに作用する。
                 let mut device = device.lock().unwrap();
                 if step.press {
                     let _ = device.emit(&[InputEvent::new(EventType::KEY, step.evdev_code, 0)]);
@@ -813,6 +889,10 @@ fn deliver(
     // a uinput keyboard and churn the XInput hierarchy on every keystroke
     // batch — enough to crash LibreOffice VCL. The pair is cleaned up on
     // end_session / idle / startup reap instead.
+    // マスターの組を保持し、再利用する。呼び出すたびに片付けると、キー入力を
+    // まとめて送るたびに uinput キーボードを接続し直して XInput のデバイス階層を
+    // 入れ替えることになり、LibreOffice VCL がクラッシュするほどの負荷に
+    // なる。代わりに end_session、アイドル時、起動時の回収処理で片付ける。
     unsafe { x11::xlib::XCloseDisplay(display) };
     if result
         .as_ref()
@@ -855,6 +935,11 @@ pub fn send_virtual_keyboard_text(
     // (e.g. an ASCII prefix, a character needing remap, then more ASCII)
     // would come out with all the in-map characters first, reordering the
     // typed text relative to what was asked for.
+    // キーマップにない文字（割り当ての少ない配列や非ラテン文字など）は空きキーコードに
+    // 割り当てる。送信後はガードがマップを元に戻す。plan_text_with_fallback は
+    // 元の文字列と同じ順序で一文字ずつ解決する。再割り当てが必要な文字を後続の
+    // 文字の後に回すと、ASCII、再割り当ての必要な文字、再び ASCII と続く場合
+    // などに、キーマップにある文字がすべて先に入力されて順序が変わってしまう。
     let (steps, guards) =
         plan_text_with_fallback(&keymap.mapping, keymap.shift, text, |ch, mapping| {
             keycode_for_keysym(&keymap.conn, mapping, keysym_for_char(ch), &ch.to_string())
@@ -931,6 +1016,9 @@ mod tests {
 
     /// A tiny US-like keymap: keycode 38 = a/A, 10 = 1/!, 36 = Return,
     /// 50 = Shift_L, 37 = Control_L, 64 = Alt_L, 250 = spare (NoSymbol).
+    ///
+    /// 米国式に似た小さなキーマップ。キーコード 38 は a/A、10 は 1/!、36 は Return、
+    /// 50 は Shift_L、37 は Control_L、64 は Alt_L、250 は予備（NoSymbol）。
     fn mapping() -> GetKeyboardMappingReply {
         let per = 2usize;
         let mut keysyms = vec![0u32; (248 - 8 + 1) * per];
@@ -1005,6 +1093,8 @@ mod tests {
     fn text_plan_without_a_shift_keycode_types_the_unshifted_level() {
         // No Shift in the modifier map: the keycode is still tapped (the
         // server types the base glyph) rather than the character being lost.
+        // 修飾キーマップに Shift がない場合もキーを押して離す。目的の文字を
+        // 落とす代わりに、サーバーが Shift を使わないときの字形を入力する。
         let (steps, _) =
             plan_text_with_fallback::<()>(&mapping(), None, "A", |_, _| unreachable!()).unwrap();
         assert_eq!(steps, vec![step(30, true), step(30, false)]);
@@ -1017,7 +1107,11 @@ mod tests {
         // is followed by a character needing a spare-keycode remap and then
         // more ASCII. The remapped character must land in the MIDDLE of the
         // key-event sequence, not be deferred to the end.
+        // 「a」、再割り当ての必要な文字（この小さなキーマップにない é）、「1」という並びは、
+        // ASCII の後に空きキーコードが必要な文字があり、その後にまた ASCII が来る混在文字列を
+        // 表す。割り当て直した文字はキーイベント列の途中に入り、末尾へ移ってはならない。
         const REMAPPED_KEYCODE: u8 = 250; // spare, per the mapping() doc comment
+                                          // mapping() の説明コメントで示した予備のキーコード。
         let (steps, _) = plan_text_with_fallback::<()>(&mapping(), Some(50), "aé1", |ch, _| {
             assert_eq!(
                 ch, 'é',
@@ -1035,6 +1129,8 @@ mod tests {
                 step(30, false),
                 // 'é' via the remapped spare keycode — must come BEFORE '1',
                 // matching its position in the original string.
+                // 空きキーコードに割り当て直した「é」。原文で
+                // の位置に合わせて「1」より前に送る必要がある。
                 step(remapped_evdev, true),
                 step(remapped_evdev, false),
                 // '1'
@@ -1178,6 +1274,7 @@ mod tests {
     fn warm_up_accepts_verified_empty_groups_with_nonzero_width() {
         with_warm_up_map(|keyboard, map, entry, _| unsafe {
             // Read-only Xephyr slave6 reply: zero groups, width 2, offset449.
+            // Xephyr の slave6 から取得した読み取り専用の応答。グループ数 0、幅 2、オフセット 449。
             (*entry).group_info = 0;
             (*entry).width = 2;
             (*entry).offset = 449;
@@ -1256,6 +1353,7 @@ mod tests {
     #[test]
     fn chord_plan_adds_shift_only_when_the_key_is_shifted_and_shift_not_held() {
         // ctrl+A where 'A' is the shifted level of keycode 38: auto-Shift.
+        // ctrl+A。「A」はキーコード 38 の Shift 側の文字なので、Shift を自動的に加える。
         assert_eq!(
             plan_chord(&[37], 38, true, Some(50)),
             vec![
@@ -1268,6 +1366,7 @@ mod tests {
             ]
         );
         // ctrl+shift+A: Shift already requested, never doubled.
+        // ctrl+shift+A。Shift はすでに指定されているので二重に加えない。
         assert_eq!(
             plan_chord(&[37, 50], 38, true, Some(50)),
             vec![

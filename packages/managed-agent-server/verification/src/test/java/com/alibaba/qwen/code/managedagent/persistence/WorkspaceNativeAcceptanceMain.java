@@ -4,7 +4,10 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 
-/** Runs the existing native fixtures outside Maven; the operator supplies a private database and timeout. */
+/** Runs the existing native fixtures outside Maven; the operator supplies a private database and timeout.
+ * 既存のネイティブのフィクスチャを Maven の外で実行する。専用のデータベースと時間制限は運用者
+ * が用意する。
+ */
 public final class WorkspaceNativeAcceptanceMain {
     private WorkspaceNativeAcceptanceMain() {}
 

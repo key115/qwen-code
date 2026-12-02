@@ -59,6 +59,7 @@ impl Presentation {
         });
         if let Some(front) = rear {
             // One promotion per entry into the rear slot, even while cards move.
+            // カードが移動中でも、後方の位置に入るたびに前方へ昇格させるのは1回だけ。
             self.hover_armed = false;
             self.front = front;
             let layout = state::layout(&self.sizes, front, self.bounds);
@@ -72,6 +73,8 @@ impl Presentation {
 
     fn retarget<R>(&mut self, now: Instant, change: impl FnOnce(&mut Self) -> R) -> R {
         // Elapsed time belongs to the old targets, including an interrupted motion's velocity.
+        // 経過時間は変更前のターゲットに対して適用する。
+        // 途中で中断した動きの速度もそこで計算する。
         self.step_at(now, false);
         change(self)
     }
@@ -120,6 +123,8 @@ struct Handles {
 impl Drop for Handles {
     fn drop(&mut self) {
         // Executing callbacks retain their Rc through nested native dragging.
+        // 実行中のコールバックは、ネイティブのドラッグ処理が
+        // 入れ子になっても自身の Rc を保持する。
         unsafe {
             let _: () = msg_send![self.panel, release];
         }
@@ -689,6 +694,7 @@ unsafe fn update(handles: &Rc<Handles>, scene: &Scene, config: &pip_preview::Pip
             image = msg_send![image, initWithData: data];
         }
         // A missing/invalid capture clears the old source image immediately.
+        // キャプチャがない場合や無効な場合は、直ちに古い元画像を消去する。
         let _: () = msg_send![views.image, setImage: image];
         if !image.is_null() {
             let _: () = msg_send![image, release];
@@ -756,6 +762,8 @@ unsafe fn advance(handles: &Rc<Handles>) {
         msg_send![handles.mover, setFrame: rect([28.0, 0.0, controls[2] - 28.0, controls[3]])];
     let layer: *mut AnyObject = msg_send![handles.controls, layer];
     // Hide pixels at the layer, keeping the native AX close button available.
+    // ピクセルはレイヤー側で非表示にし、ネイティブの AX の
+    // 閉じるボタンは操作できるようにしておく。
     let _: () = msg_send![layer, setOpacity: opacity as f32];
     let _: () = msg_send![class!(CATransaction), commit];
     if !handles.closed.get() && moving {
@@ -1028,6 +1036,8 @@ unsafe fn create(
     let _: () = msg_send![panel, setOpaque: false];
     let _: () = msg_send![panel, setHasShadow: false];
     // Keep a nonzero backing alpha so WindowServer can hit-test transparent gaps.
+    // 透明な隙間でも WindowServer がヒットテストできるよう、
+    // 背面のアルファ値は 0 より大きく保つ。
     let backing: *mut AnyObject =
         msg_send![class!(NSColor), colorWithCalibratedWhite: 0.0f64 alpha: (1.0f64 / 255.0)];
     let _: () = msg_send![panel, setBackgroundColor: backing];

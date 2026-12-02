@@ -20,6 +20,13 @@ describe('initializeWarningHandler', () => {
   // This is the channel the real Node default printer travels on, so
   // asserting fan-out here is equivalent to asserting "the default printer
   // would have fired" without coupling tests to internal Node behavior.
+  //
+  // 日本語
+  // initializeWarningHandler より前に、既存のリスナーをモックとして登録する。
+  // これで新しいハンドラーが警告を転送する対象の "priorListeners" に記録される。
+  // Node.js の既定の警告出力も実際にはこの経路を通るため、
+  // ここで転送を検証すれば、Node.js の内部実装に依存せず、
+  // 既定の警告出力が実行されることを確かめられる。
   let priorListener: ReturnType<typeof vi.fn>;
 
   beforeEach(() => {
@@ -53,6 +60,12 @@ describe('initializeWarningHandler', () => {
     // to every registered 'warning' listener). After initializeWarningHandler,
     // the only listener is ours; it decides whether to fan out to the
     // captured priorListener mock.
+    //
+    // 日本語
+    // 実際のリスナーの呼び出し順序を再現する。process.emit は
+    // 登録した 'warning' のリスナーすべてを同期的に呼び出す。
+    // initializeWarningHandler の後はここで登録したリスナーだけなので、
+    // それが保存済みの priorListener のモックへ転送するかを決める。
     process.emit('warning', warning);
   }
 
@@ -177,6 +190,9 @@ describe('initializeWarningHandler', () => {
   it('honors runtime DEBUG toggles — debug check is evaluated per warning', () => {
     initializeWarningHandler();
     // Initially DEBUG unset → suppression active.
+    //
+    // 日本語
+    // 最初は DEBUG が未設定なので、対象の警告を抑制する。
     emit(
       makeWarning(
         'MaxListenersExceededWarning',
@@ -186,6 +202,9 @@ describe('initializeWarningHandler', () => {
     expect(priorListener).not.toHaveBeenCalled();
 
     // Flip DEBUG at runtime → next suppressed-pattern warning passes through.
+    //
+    // 日本語
+    // 実行中に DEBUG を有効にすると、次は通常なら抑制する種類の警告も通る。
     process.env['DEBUG'] = '1';
     emit(
       makeWarning(
@@ -203,6 +222,13 @@ describe('initializeWarningHandler — end-to-end stderr behavior', () => {
   // tests above can't catch this because the default printer lives inside
   // Node and writes to stderr via internal mechanisms, not via the same
   // process.stderr.write spy.
+  //
+  // 日本語
+  // 結合テスト。子の Node.js プロセスを起動し、
+  // emitWarning から既定の警告出力までの実際の経路が抑制されることを確認する。
+  // 既定の警告出力は Node.js の内部にあり、
+  // process.stderr.write を監視しても、その処理は内部の別経路で標準エラーに書き込むので
+  // 上の単体テストでは確認できない。
   it('a child process with the handler installed does not print suppressed AbortSignal warnings to stderr', async () => {
     const { spawn } = await import('node:child_process');
     const { fileURLToPath, pathToFileURL } = await import('node:url');
@@ -214,6 +240,11 @@ describe('initializeWarningHandler — end-to-end stderr behavior', () => {
     // Convert the absolute path to a `file://` URL — on Windows, Node's ESM
     // loader rejects raw absolute paths (it treats `D:` as a URL scheme),
     // so import specifiers MUST be file URLs.
+    //
+    // 日本語
+    // 絶対パスを `file://` URL に変換する。Windows の Node.js の ESM ローダーは
+    // 生の絶対パスを拒否する。`D:` などを URL のスキームとみなすため、
+    // インポート指定子には file URL が必要。
     const helperImportSpecifier = pathToFileURL(
       join(here, 'warningHandler.ts'),
     ).href;
@@ -245,6 +276,9 @@ describe('initializeWarningHandler — end-to-end stderr behavior', () => {
 
       expect(stderr).not.toMatch(/abort listeners added to \[AbortSignal\]/);
       // Deprecation should still print via the fanned-out default printer.
+      //
+      // 日本語
+      // 非推奨の警告は、転送先の既定の警告出力から引き続き表示される必要がある。
       expect(stderr).toMatch(/DeprecationWarning.*Plain deprecation/);
     } finally {
       await rm(dir, { recursive: true, force: true });

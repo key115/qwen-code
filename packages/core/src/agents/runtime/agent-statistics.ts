@@ -170,12 +170,18 @@ export class AgentStatistics {
       `● Duration: ${this.fmtDuration(stats.totalDurationMs)} | ● Rounds: ${stats.rounds}`,
     );
     // Quality indicator
+    //
+    // 日本語
+    // 品質の指標です。
     let quality = 'Poor execution';
     if (sr >= 95) quality = 'Excellent execution';
     else if (sr >= 85) quality = 'Good execution';
     else if (sr >= 70) quality = 'Fair execution';
     lines.push(`✓ Quality: ${quality} (${sr.toFixed(1)}% tool success)`);
     // Speed category
+    //
+    // 日本語
+    // 速度の区分です。
     const d = stats.totalDurationMs;
     let speed = 'Long execution - consider breaking down tasks';
     if (d < 10_000) speed = 'Fast completion - under 10 seconds';
@@ -240,14 +246,23 @@ export class AgentStatistics {
         : 0;
 
     // High failure rate
+    //
+    // 日本語
+    // 失敗率が高い場合です。
     if (sr < 80)
       tips.push('Low tool success rate - review inputs and error messages');
 
     // Long duration
+    //
+    // 日本語
+    // 実行時間が長い場合です。
     if (stats.totalDurationMs > 60_000)
       tips.push('Long execution time - consider breaking down complex tasks');
 
     // Token usage
+    //
+    // 日本語
+    // トークン使用量です。
     if (typeof stats.totalTokens === 'number' && stats.totalTokens > 100_000) {
       tips.push(
         'High token usage - consider optimizing prompts or narrowing scope',
@@ -262,6 +277,9 @@ export class AgentStatistics {
     }
 
     // Network failures
+    //
+    // 日本語
+    // ネットワークの障害です。
     const isNetworkTool = (name: string) => /web|fetch|search/i.test(name);
     const hadNetworkFailure = (stats.toolUsage || []).some(
       (t) =>
@@ -275,6 +293,9 @@ export class AgentStatistics {
       );
 
     // Slow tools
+    //
+    // 日本語
+    // 処理に時間がかかるツールです。
     const slow = (stats.toolUsage || [])
       .filter((t) => (t.averageDurationMs ?? 0) > 10_000)
       .sort((a, b) => (b.averageDurationMs ?? 0) - (a.averageDurationMs ?? 0));

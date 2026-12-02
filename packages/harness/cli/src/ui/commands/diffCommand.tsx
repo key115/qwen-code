@@ -26,6 +26,8 @@ export const diffCommand: SlashCommand = {
   action: (context: CommandContext) => {
     // The layout unmounts the browser during full-screen previews. Keep its
     // state for this invocation only, so returning restores the review position.
+    // 全画面プレビュー中は一覧をアンマウントする。
+    // このコマンド実行中だけ状態を保ち、一覧に戻ったときにレビューの位置を復元する。
     const browserState: DiffBrowserState = { query: '' };
     return {
       type: 'custom_dialog',

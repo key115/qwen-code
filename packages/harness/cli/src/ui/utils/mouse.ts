@@ -40,6 +40,8 @@ export interface MouseEvent {
    * Set to `true` by a handler to signal that this event has been consumed.
    * Subsequent handlers should check this flag and skip processing when set.
    */
+  // イベントを処理したハンドラーが true に設定する。
+  // 後続のハンドラーはこのフラグを確認し、設定済みなら処理を省く。
   handled?: boolean;
 }
 
@@ -138,6 +140,7 @@ export function parseX11MouseEvent(
   if (!match) return null;
 
   // The 3 bytes are in match[1]
+  // 該当する 3 バイトは match[1] に入っている。
   const b = match[1].charCodeAt(0) - 32;
   const col = match[1].charCodeAt(1) - 32;
   const row = match[1].charCodeAt(2) - 32;
@@ -169,6 +172,8 @@ export function parseX11MouseEvent(
     if (button === 3) {
       // X11 reports 'release' (3) for all button releases without specifying which one.
       // We'll default to 'left-release' as a best-effort guess if we don't track state.
+      // X11 は、どのボタンを離した場合も種類を明示せず release（3）を返す。
+      // 状態を追跡していない場合は、推定として left-release を既定にする。
       name = 'left-release';
     } else {
       switch (button) {
@@ -219,10 +224,12 @@ export function isIncompleteMouseSequence(buffer: string): boolean {
   if (!inputCouldBeMouseSequence(buffer)) return false;
 
   // If it matches a complete sequence, it's not incomplete.
+  // 完全なシーケンスに一致するなら未完ではない。
   if (parseMouseEvent(buffer)) return false;
 
   if (buffer.startsWith(X11_EVENT_PREFIX)) {
     // X11 needs exactly 3 bytes after prefix.
+    // X11 は接頭部の後にちょうど 3 バイトを必要とする。
     return buffer.length < X11_EVENT_PREFIX.length + 3;
   }
 
@@ -230,10 +237,13 @@ export function isIncompleteMouseSequence(buffer: string): boolean {
     // SGR sequences end with 'm' or 'M'.
     // If it doesn't have it yet, it's incomplete.
     // Add a reasonable max length check to fail early on garbage.
+    // SGR シーケンスは m または M で終わる。
+    // なければ未完とし、無意味な入力を早く退けられるよう妥当な長さの上限も調べる。
     return !/[mM]/.test(buffer) && buffer.length < 50;
   }
 
   // It's a prefix of the prefix (e.g. "ESC" or "ESC [")
+  // ESC 単独や ESC と開き角括弧だけなど、接頭部の途中までが届いている。
   return true;
 }
 

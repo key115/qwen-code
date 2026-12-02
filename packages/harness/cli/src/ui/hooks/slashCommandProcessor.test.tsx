@@ -201,6 +201,7 @@ describe('useSlashCommandProcessor', () => {
       setCustomDialog?: (dialog: ReactNode | null) => void;
       // Tests that exercise the pre-catalog window must render without waiting
       // for the catalog, which is the whole point of the scenario.
+      // カタログが用意される前の状態を検証するため、カタログを待たずに描画します。
       waitForCommands?: boolean;
       config?: typeof mockConfig | null;
     } = {},
@@ -324,6 +325,8 @@ describe('useSlashCommandProcessor', () => {
     // Returns the in-flight dispatch boxed in an object. Returning the promise
     // bare from an async helper would flatten it, so `await` here would block on
     // the dispatch itself and the test could never open the gate.
+    // 進行中のディスパッチをオブジェクトで包んで返します。
+    // 非同期の補助関数から Promise をそのまま返すと待機が連鎖し、ここでの `await` がディスパッチの完了を待って、テストで待機を解除できません。
     const dispatchWhilePending = async (
       result: { current: ReturnType<typeof useSlashCommandProcessor> },
       input: string,
@@ -362,6 +365,9 @@ describe('useSlashCommandProcessor', () => {
       // Opening the `commands` gate also emits a skill change, which reloads
       // the catalog and aborts the arming that just passed the gate. The wait
       // must outlive that, not be released by it.
+      // `commands` の待機を解除するとスキルの変更も通知されます。
+      // それによってカタログを再読み込みし、直前に待機を抜けた準備処理を中断します。
+      // 確認用の待機はそのイベントで完了させず、それより後まで維持する必要があります。
       closeCommandsGate();
       const action = vi.fn();
       const result = await setupProcessorHook({
@@ -966,8 +972,11 @@ describe('useSlashCommandProcessor', () => {
       });
 
       // Unknown commands should return false so the input is sent to the model
+      // 未知のコマンドは false を返し、入力をモデルに送る必要があります。
       expect(handled!).toBe(false);
       // Should not add anything to history (the regular flow will handle it)
+      // 履歴には何も追加しません。
+      // 通常の処理が追加するためです。
       expect(mockAddItem).not.toHaveBeenCalled();
     });
 
@@ -987,8 +996,10 @@ describe('useSlashCommandProcessor', () => {
       });
 
       // When MCP is loading, should handle the command (show warning)
+      // MCP の読み込み中でもコマンドを処理し、警告を表示する必要があります。
       expect(handled!).not.toBe(false);
       // Should add user input and error message to history
+      // ユーザーの入力とエラーメッセージを履歴に追加する必要があります。
       expect(mockAddItem).toHaveBeenCalledWith(
         { type: MessageType.USER, text: '/mcp-command' },
         expect.any(Number),
@@ -1041,6 +1052,8 @@ describe('useSlashCommandProcessor', () => {
       // model-visible <command-message> transcript trace. Commands flagged
       // hideInput (pure-local dialogs like /release-notes) must execute
       // without leaving that trace behind (feedback defea18a-b66b).
+      // USER の履歴項目は後でオーケストレーターがモデルに見える <command-message> の記録へ変換します。
+      // hideInput を設定したコマンド（/release-notes などローカルダイアログで完結するもの）は、この記録を残さず実行します（フィードバック defea18a-b66b）。
       const action = vi.fn();
       const result = await setupProcessorHook({
         builtinCommands: [
@@ -1242,6 +1255,7 @@ describe('useSlashCommandProcessor', () => {
         );
       });
       // It should not have been called with false yet
+      // この時点では false を渡して呼び出されていないことを確認します。
       expect(mockSetIsProcessing).not.toHaveBeenCalledWith(false);
 
       await act(async () => {
@@ -1250,6 +1264,7 @@ describe('useSlashCommandProcessor', () => {
       });
 
       // After the promise resolves, it should be called with false
+      // Promise の解決後は false を渡して呼び出す必要があります。
       expect(mockSetIsProcessing).toHaveBeenNthCalledWith(2, false);
       expect(mockSetIsProcessing).toHaveBeenCalledTimes(2);
       expect(result.current.activeProgressMessage).toBeUndefined();
@@ -1395,6 +1410,7 @@ describe('useSlashCommandProcessor', () => {
       });
 
       // Loading a complete command history explicitly replaces the session.
+      // コマンドの履歴全体を読み込む操作で、現在のセッションを明示的に置き換えます。
       expect(mockClearItems).toHaveBeenCalledTimes(1);
       expect(mockClearConversation).toHaveBeenCalledTimes(1);
       expect(mockSetMessages).toHaveBeenCalledTimes(1);
@@ -1558,10 +1574,12 @@ describe('useSlashCommandProcessor', () => {
       >;
       await act(async () => {
         // Use uppercase when command is lowercase
+        // コマンド名が小文字の場合に、大文字で入力します。
         handled = await result.current.handleSlashCommand('/Test');
       });
 
       // Case mismatch means it's not a known command, so treat as regular input
+      // 大文字と小文字が一致しない場合は既知のコマンドに当たらず、通常の入力として扱います。
       expect(handled!).toBe(false);
       expect(mockAddItem).not.toHaveBeenCalled();
     });
@@ -1641,6 +1659,7 @@ describe('useSlashCommandProcessor', () => {
 
       // The order of commands in the final loaded array is not guaranteed,
       // so the test must work regardless of which comes first.
+      // 最終的な配列内のコマンドの順序は保証されないため、どちらが先でもテストが動く必要があります。
       const result = await setupProcessorHook({
         builtinCommands: [quitCommand, exitCommand],
       });
@@ -1654,8 +1673,10 @@ describe('useSlashCommandProcessor', () => {
       });
 
       // The action for the command whose primary name is 'exit' should be called.
+      // 正式名が 'exit' のコマンドのアクションを呼び出します。
       expect(exitAction).toHaveBeenCalledTimes(1);
       // The action for the command that has 'exit' as an alias should NOT be called.
+      // 別名に 'exit' を持つコマンドのアクションは呼び出しません。
       expect(quitAction).not.toHaveBeenCalled();
     });
 
@@ -1680,6 +1701,7 @@ describe('useSlashCommandProcessor', () => {
       });
 
       // It should be added to the history.
+      // 履歴に追加する必要があります。
       expect(mockAddItem).toHaveBeenCalledWith(
         { type: MessageType.USER, text: '/exit' },
         expect.any(Number),
@@ -1717,6 +1739,7 @@ describe('useSlashCommandProcessor', () => {
 
     // Create a new command and make that the result of the skillLoadCommands
     // (which is where extension/skill commands come from)
+    // 新しいコマンドを作り、拡張機能やスキルのコマンドを取得する skillLoadCommands の結果にします。
     const newCommand = createTestCommand({
       name: 'someNewCommand',
       action: vi.fn(),
@@ -1724,6 +1747,7 @@ describe('useSlashCommandProcessor', () => {
     mockSkillLoadCommands.mockResolvedValue([newCommand]);
 
     // We should not see a change until we fire an event.
+    // イベントを発生させるまで、変化は見えないはずです。
     await waitFor(() => expect(result.current.slashCommands).toEqual([]));
     act(() => {
       coreEvents.emit('extensionsStarting', { total: 1, completed: 1 });
@@ -1745,6 +1769,13 @@ describe('useSlashCommandProcessor', () => {
   // moment an assertion first holds, so it cannot distinguish "1 rebuild" from
   // "1 rebuild followed by a 2nd". Advance timers explicitly instead, and
   // always assert the negative half.
+  // 再読み込みのたびにコマンドカタログ全体を作り直すため、イベントによる再読み込みはまとめる必要があります。
+  // すべてのきっかけは startupRuntime.emitChange を経由し、最後のイベントから175ミリ秒、最大700ミリ秒待って処理します。
+  // これらのケースでは、実際の Config とタイマー付きの StartupRuntime がある `makeFakeConfig` を使います。
+  // `createMockConfig` のスタブには onChange と emitChange がなく、テストが何も検証しないまま通ります。
+  // 件数の検証は `waitFor` に入れません。
+  // 最初に条件を満たした時点で返るため、作り直しが1回だけなのか、その後に2回目があるのか区別できません。
+  // タイマーを明示的に進め、不要な作り直しが起きないことも確認します。
   describe('Command reload coalescing', () => {
     const DEBOUNCE_MS = 175;
     const MAX_WAIT_MS = 700;
@@ -1752,6 +1783,9 @@ describe('useSlashCommandProcessor', () => {
     // Every CommandService.create runs all six loaders exactly once, so the
     // builtin loader's call count is the rebuild count. Aborted rebuilds count
     // too — they already burned the IO.
+    // CommandService.create は6種類のローダーをそれぞれ一度だけ実行します。
+    // 組み込みローダーの呼び出し回数が作り直しの回数です。
+    // 中断した処理も、すでに入出力を行ったため数えます。
     const rebuilds = () => mockBuiltinLoadCommands.mock.calls.length;
 
     const advance = async (ms: number) => {
@@ -1768,6 +1802,7 @@ describe('useSlashCommandProcessor', () => {
     };
 
     /** Settles the initial build under real timers, then switches to fake. */
+    // 初回の構築は実際のタイマーで完了させ、その後で偽のタイマーに切り替えます。
     const settleThenFakeTimers = async () => {
       const result = await setupProcessorHook();
       await waitFor(() => expect(result.current.slashCommands).toBeDefined());
@@ -1784,6 +1819,9 @@ describe('useSlashCommandProcessor', () => {
     // AC1. Drives a real event source rather than startupRuntime.emitChange:
     // emitting directly would bypass the bridge and merely re-test the
     // runtime's pre-existing debounce, passing even with the bridge removed.
+    // AC1。
+    // startupRuntime.emitChange の直接呼び出しではなく、実際のイベント発生元を使います。
+    // 直接発行すると橋渡しを通らず、既存のデバウンスだけを再検証することになり、橋渡しを削除しても通ります。
     it('collapses a same-kind burst into exactly one rebuild', async () => {
       const { baseline } = await settleThenFakeTimers();
 
@@ -1794,6 +1832,8 @@ describe('useSlashCommandProcessor', () => {
       });
 
       // Negative half: without this, a no-debounce implementation passes.
+      // 起きないことも検証します。
+      // この確認がないと、デバウンスのない実装でも通ります。
       await advance(DEBOUNCE_MS - 75);
       expect(rebuilds()).toBe(baseline);
 
@@ -1802,6 +1842,8 @@ describe('useSlashCommandProcessor', () => {
     });
 
     // AC3, first half: transitions inside one window collapse to 1.
+    // AC3 の前半です。
+    // 同じ待機区間内の複数の遷移を1回にまとめます。
     it('collapses 2N MCP transitions inside one window into one rebuild', async () => {
       const { baseline } = await settleThenFakeTimers();
 
@@ -1823,6 +1865,11 @@ describe('useSlashCommandProcessor', () => {
     // spaced beyond the debounce window each get their own rebuild, because
     // flushChange deletes the timer entry and the next emit opens a fresh
     // window. This is expected — do not "fix" it.
+    // AC3 の後半です。
+    // まとめるかどうかはイベント数ではなく間隔で決まります。
+    // デバウンスの待機時間より長く空いた遷移は、個別にカタログを作り直します。
+    // flushChange がタイマーの項目を削除し、次の emit で新しい待機区間が始まるためです。
+    // これは想定どおりで、修正の対象ではありません。
     it('does not coalesce MCP transitions spaced beyond the debounce window', async () => {
       const { baseline } = await settleThenFakeTimers();
 
@@ -1838,6 +1885,7 @@ describe('useSlashCommandProcessor', () => {
       }
 
       // 2 servers x 2 transitions, none sharing a window => 2N.
+      // サーバー2台で2回ずつ遷移し、待機区間を共有するものはないため、回数は2Nです。
       expect(rebuilds()).toBe(baseline + 4);
     });
 
@@ -1846,6 +1894,7 @@ describe('useSlashCommandProcessor', () => {
       const { baseline } = await settleThenFakeTimers();
 
       // Inter-arrival below the debounce window, so only maxWait can flush.
+      // 到着間隔はデバウンスの待機時間より短いため、処理を発動できるのは maxWait だけです。
       for (let i = 0; i < 12; i++) {
         act(() => {
           coreEvents.emit('extensionsStarting', { total: 12, completed: i });
@@ -1864,8 +1913,13 @@ describe('useSlashCommandProcessor', () => {
     // particular count. Timers are per event key, so kinds never merge with
     // each other; whether the resulting setReloadTrigger calls collapse into
     // one render is React's business and both outcomes are correct.
+    // AC4。
+    // 違いを検出する条件は、種類を増やしても K が一定であることです。
+    // タイマーはイベントキーごとにあるため、異なる種類は同じタイマーにまとまりません。
+    // 結果の setReloadTrigger 呼び出しが1回の描画にまとまるかは React が決め、どちらでも正しい結果です。
     it('coalesces each kind independently and is invariant in burst size', async () => {
       // All four live sources, driven for real so the bridge is exercised.
+      // 橋渡しを検証するため、4種類すべての実際の発生元を使ってイベントを起こします。
       const fireAllKinds = () => {
         emitMcpUpdate();
         coreEvents.emit('extensionsStarting', { total: 1, completed: 1 });
@@ -1890,6 +1944,9 @@ describe('useSlashCommandProcessor', () => {
       // act() would let React batch every setReloadTrigger into one render,
       // which makes the invariant hold even without a debounce. Each gap stays
       // under DEBOUNCE_MS so a debounced implementation still coalesces.
+      // 各回を時間で分けます。
+      // 同じ act() 内で4件すべてを発行すると、React が setReloadTrigger を1回の描画にまとめ、デバウンスがなくても条件を満たします。
+      // 各間隔は DEBOUNCE_MS 未満にして、デバウンスがあれば引き続きまとめられるようにします。
       for (let i = 0; i < 4; i++) {
         act(() => fireAllKinds());
         await advance(50);
@@ -1898,6 +1955,7 @@ describe('useSlashCommandProcessor', () => {
       const manyCount = rebuilds() - baseMany;
 
       // 4x the events must not mean 4x the rebuilds.
+      // イベントが4倍でも、作り直しの回数が4倍になってはいけません。
       expect(manyCount).toBe(onceCount);
     });
 
@@ -1928,6 +1986,9 @@ describe('useSlashCommandProcessor', () => {
     // AC6: emitSkillChange emits BOTH 'skills' and 'commands'. Driving only
     // 'skills' would pass even if someone re-added an onChange('commands')
     // subscription, since nothing would emit 'commands' in that test.
+    // AC6。
+    // emitSkillChange は 'skills' と 'commands' の両方を発行します。
+    // 'skills' だけを発行するテストでは 'commands' が発生しないため、onChange('commands') の購読が再追加されても通ります。
     it('rebuilds once per skill change even though it emits skills and commands', async () => {
       const { baseline } = await settleThenFakeTimers();
 
@@ -1949,6 +2010,10 @@ describe('useSlashCommandProcessor', () => {
     // 'skills' and 'commands' in the same tick, so both timers flush together
     // and React batches the two setReloadTrigger calls into one render. This
     // asserts the subscription's absence directly instead.
+    // AC6 の違いを検出する部分です。
+    // 上の挙動だけでは onChange('commands') の購読が再追加されたことを検出できません。
+    // emitSkillChange は同じティックで 'skills' と 'commands' を発行し、両方のタイマーが同時に処理され、React が setReloadTrigger の2回の呼び出しを1回の描画にまとめるためです。
+    // ここでは購読がないことを直接検証します。
     it('does not subscribe to the commands channel', async () => {
       const { baseline } = await settleThenFakeTimers();
       const runtime = mockConfig.getStartupRuntime();
@@ -1964,6 +2029,9 @@ describe('useSlashCommandProcessor', () => {
     // AC9: user-initiated reloads bypass the debounce. Asserting after a timer
     // advance would pass for both debounced and immediate implementations, so
     // this must not advance timers at all.
+    // AC9。
+    // ユーザー起点の再読み込みはデバウンスを経由しません。
+    // タイマーを進めた後の検証では、遅延実行も即時実行も通ってしまうため、ここではタイマーを進めません。
     it('keeps user-initiated reloadCommands immediate', async () => {
       const { result, baseline } = await settleThenFakeTimers();
 

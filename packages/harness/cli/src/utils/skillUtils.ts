@@ -25,6 +25,7 @@ import * as os from 'node:os';
 import { randomUUID } from 'node:crypto';
 
 /** Canonical display labels for each skill source, shared across CLI and UI. */
+// CLI と UI が共有する、スキルの取得元ごとの標準表示名。
 export const SKILL_SOURCE_LABELS: Record<SkillSource, string> = {
   'built-in': 'Built-in',
   user: 'User',
@@ -41,6 +42,9 @@ export const SKILL_SOURCE_LABELS: Record<SkillSource, string> = {
  * caller to append any interface-specific guidance (like "Use /skills reload"
  * or "Restart required").
  */
+// スキルへの操作で何が起きたかを説明するメッセージを組み立てる共通処理。
+// 適用範囲やそのパスを太字や薄い色で表示するかなどは呼び出し側が指定する。
+// ここでは結果の説明だけを返し、/skills reload の利用や再起動の案内など、各画面固有の指示は呼び出し側で追加する。
 export function renderSkillActionFeedback(
   result: SkillActionResult,
   formatScope: (label: string, path: string) => string,
@@ -90,6 +94,7 @@ export function renderSkillActionFeedback(
 }
 
 /** Hard cap for remote skill zip downloads (100 MB). */
+// リモートのスキル ZIP のダウンロード上限（100 MB）。
 const MAX_REMOTE_SKILL_ZIP_BYTES = 100 * 1024 * 1024;
 
 type SourceKind = 'remote-zip' | 'git' | 'local-archive' | 'local-dir';
@@ -100,6 +105,9 @@ type SourceKind = 'remote-zip' | 'git' | 'local-archive' | 'local-dir';
  * the `.zip` check), and must be matched before git URLs — otherwise a
  * `https://host/skill.zip` would be misrouted to `git clone`.
  */
+// インストール元を分類する。
+// リモートの ZIP は URL のパスで判定し、`?sig=...` などのクエリがあっても `.zip` を認識する。
+// Git の URL より先に判定しないと、`https://host/skill.zip` を `git clone` に渡してしまう。
 function classifySource(source: string): SourceKind {
   const isHttpUrl =
     source.startsWith('http://') || source.startsWith('https://');
@@ -131,6 +139,7 @@ function classifySource(source: string): SourceKind {
 /**
  * Central logic for installing a skill from a remote URL or local path.
  */
+// リモート URL またはローカルパスからスキルをインストールする共通処理。
 export async function installSkill(
   source: string,
   scope: 'user' | 'workspace',
@@ -177,6 +186,7 @@ export async function installSkill(
 
       onLog(`Cloning skill from ${source}...`);
       // Clone into the temporary directory before discovering skills.
+      // スキルを探索する前に一時ディレクトリへクローンする。
       await cloneFromGit(
         {
           source,
@@ -197,6 +207,7 @@ export async function installSkill(
     }
 
     // If a subpath is provided, resolve it against the cloned/extracted root.
+    // サブパスがあれば、クローンまたは展開したルートを基準に解決する。
     if (subpath) {
       sourcePath = path.join(sourcePath, subpath);
     }
@@ -204,6 +215,7 @@ export async function installSkill(
     sourcePath = path.resolve(sourcePath);
 
     // Prevent directory traversal out of the temp root (e.g. via subpath).
+    // サブパスなどを通じて一時ディレクトリの外側を参照するのを防ぐ。
     if (tempDirToClean) {
       assertInside(tempDirToClean, sourcePath);
       assertInside(
@@ -215,6 +227,7 @@ export async function installSkill(
     onLog(`Searching for skills in ${sourcePath}...`);
     // A cloned / extracted root may itself be the skill package, so this
     // caller opts into direct-skill semantics.
+    // クローンまたは展開したルート自体がスキルパッケージの場合もあるため、この呼び出し元では単独スキルとしての扱いを許す。
     const skills = await loadSkillsFromDir(sourcePath, {
       allowDirectSkill: true,
     });
@@ -230,6 +243,8 @@ export async function installSkill(
       const skillDir = path.dirname(skill.location);
       // Installation is a copy boundary: unlike linkSkill, installed Skills
       // may not retain dependencies outside the selected Skill root.
+      // インストールではコピー時に境界を設ける。
+      // linkSkill と異なり、インストール後のスキルには選択したスキルルート外への依存を残さない。
       assertInside(canonicalSourceRoot, await fs.realpath(skillDir));
       await assertContainedSymlinks(skillDir);
     }
@@ -257,6 +272,8 @@ export async function installSkill(
       // Stage into a unique temp sibling first, then swap. A failed copy
       // therefore never destroys the previously installed skill, and a
       // per-process staging name keeps concurrent installs from colliding.
+      // 同じ親ディレクトリ内の一意な一時パスに準備してから入れ替える。
+      // コピー失敗で以前のスキルを失わず、プロセス別の一時名によって並行インストールの競合を避ける。
       const stagingPath = path.join(
         targetDir,
         `.${skillName}.installing.${process.pid}.${randomUUID()}`,
@@ -275,6 +292,7 @@ export async function installSkill(
           onLog(`Skill "${skillName}" already exists. Overwriting...`);
           // Move the old install aside instead of deleting it, so a failed
           // swap can be rolled back without data loss.
+          // 入れ替えに失敗してもデータを失わず戻せるよう、以前のインストール先は削除せず退避する。
           backupPath = `${stagingPath}.backup`;
           await fs.rename(destPath, backupPath);
         }
@@ -286,9 +304,11 @@ export async function installSkill(
             try {
               await fs.rename(backupPath, destPath);
               // Rollback succeeded: backup is back in place as destPath.
+              // 復元に成功し、バックアップは destPath に戻っている。
               backupPath = undefined;
             } catch {
               // Rollback failed: keep backupPath so finally cleans it up.
+              // 復元に失敗した場合は backupPath を残し、finally の後片付けに任せる。
             }
           }
           throw err;
@@ -314,6 +334,7 @@ export async function installSkill(
 /**
  * Central logic for linking a skill from a local path via symlink.
  */
+// ローカルパスのスキルをシンボリックリンクで接続する共通処理。
 export async function linkSkill(
   source: string,
   scope: 'user' | 'workspace',
@@ -328,6 +349,7 @@ export async function linkSkill(
   onLog(`Searching for skills in ${sourcePath}...`);
   // The linked path may itself be the skill package, so this caller opts into
   // direct-skill semantics.
+  // リンクするパス自体がスキルパッケージの場合もあるため、この呼び出し元では単独スキルとしての扱いを許す。
   const skills = await loadSkillsFromDir(sourcePath, {
     allowDirectSkill: true,
   });
@@ -339,6 +361,7 @@ export async function linkSkill(
   }
 
   // Check for internal name collisions
+  // 内部で名前が競合していないか調べる。
   const seenNames = new Map<string, string>();
   for (const skill of skills) {
     if (seenNames.has(skill.name)) {
@@ -379,6 +402,7 @@ export async function linkSkill(
 
     // Use 'junction' on Windows to avoid EPERM errors — junctions don't
     // require elevated privileges or Developer Mode (fixes #24816)
+    // Windows では権限昇格や開発者モードがなくても作成できる 'junction' を使い、EPERM を避ける（#24816 を修正）。
     await fs.symlink(
       skillSourceDir,
       destPath,
@@ -394,6 +418,8 @@ export async function linkSkill(
  * SKILL.md means a dedicated subdirectory — delete the whole directory.
  * Bare .md files share a parent with siblings — only delete the file itself.
  */
+// SKILL.md なら専用のサブディレクトリなので、ディレクトリ全体を削除する。
+// 単体の .md ファイルはほかの項目と同じ親に置かれているため、そのファイルだけを削除する。
 export async function safeDeleteSkill(skillLocation: string): Promise<string> {
   if (/^skill\.md$/i.test(path.basename(skillLocation))) {
     const skillDir = path.dirname(skillLocation);
@@ -407,6 +433,7 @@ export async function safeDeleteSkill(skillLocation: string): Promise<string> {
 /**
  * Central logic for uninstalling a skill by name.
  */
+// スキルを名前でアンインストールする共通処理。
 export async function uninstallSkill(
   name: string,
   scope: 'user' | 'workspace',
@@ -422,6 +449,9 @@ export async function uninstallSkill(
   // name. Container semantics are deliberate: targetDir is the skills *root*,
   // so a stray SKILL.md there must not be matched — deleting it would take the
   // whole root with it (see safeDeleteSkill).
+  // 対象ディレクトリ内のスキルをすべて読み込み、名前が一致するものを探す。
+  // targetDir は各スキルを格納するルートとして扱う。
+  // 直下に紛れた SKILL.md を一致対象にすると、削除でルート全体を失うため（safeDeleteSkill を参照）。
   const discoveredSkills = await loadSkillsFromDir(targetDir);
   const skillToUninstall = discoveredSkills.find((s) => s.name === name);
 
@@ -429,9 +459,12 @@ export async function uninstallSkill(
     // Fallback: Check if a directory with the given name exists.
     // This maintains backward compatibility for cases where the metadata might be missing or corrupted
     // but the directory name matches the user's request.
+    // 代替手段として、指定名のディレクトリが存在するかを調べる。
+    // メタデータがないか壊れていても、ディレクトリ名がユーザーの指定と一致する従来のケースに対応する。
     const skillPath = path.resolve(targetDir, name);
 
     // Security check: ensure the resolved path is within the target directory to prevent path traversal
+    // 解決したパスが対象ディレクトリ内に収まることを確認し、その外側へのパス参照を防ぐ。
     if (!skillPath.startsWith(path.resolve(targetDir))) {
       return null;
     }

@@ -53,6 +53,8 @@ final class AgentSessionQueries {
 
     // findLatestTurns joins ma_public_event, so the same projection
     // must be table-qualified there.
+    // findLatestTurns は ma_public_event を結合するので、そこで同じ投影を使う場合は列をテーブル名で
+    // 修飾する。
     static final String QUALIFIED_TURN_SUMMARY_COLUMNS =
             "turn_record." + String.join(", turn_record.",
                     TURN_SUMMARY_COLUMNS.split(", "));
@@ -79,6 +81,8 @@ final class AgentSessionQueries {
             String sessionId) {
         // The mapper yields null for a root row, and Stream.findFirst()
         // throws on a null element — fetch and read the one row directly.
+        // ルート行に対してマッパーは null を返す。Stream.findFirst() は要素が null だと例外になるため、
+        // 1行を取得して直接読む。
         List<StoreModels.SessionLineage> rows = jdbc.query(
                 "SELECT parent_session_id, root_session_id,"
                         + " parent_child_run_id, child_depth"
@@ -102,7 +106,9 @@ final class AgentSessionQueries {
                 .contains(sessionId);
     }
 
-    /** The given Sessions with a completed workspace close, in one read. */
+    /** The given Sessions with a completed workspace close, in one read.
+     * 指定された Session のうち Workspace の閉鎖が完了したものを1回の読み取りで求める。
+     */
     Set<String> completedWorkspaceCloses(String tenantId,
             List<String> sessionIds) {
         if (sessionIds.isEmpty()) {
@@ -128,13 +134,18 @@ final class AgentSessionQueries {
     // creator's authority (later Turns and the cwd change alike) re-checks
     // the same facts so a widened caller cannot be certified for a run
     // that can only fail.
+    // レジストリが今も正確に同じバインディングを指し、ACTIVE で、作成時の操作主体の権限が維持されて
+    // いることを確認する。これらは JdbcWorkspaceExecutionStore.authorizePassiveAttachment が実行に要求
+    // する受動的接続向け条件である。固定済みプロファイルとエージェントの検査は、次の Turn の取得時に
+    // 行う。後続 Turn や cwd 変更など作成者の権限で実行するすべての経路が受け入れ時に同じ条件を再検査
+    // し、対象の呼び出し元が広がっても失敗するしかない実行を認定しない。
     boolean hasExecutionRegistryFacts(String tenantId,
             String sessionId) {
         return sessionsWithExecutionRegistryFacts(tenantId,
                 List.of(sessionId)).contains(sessionId);
     }
 
-    /** The batch twin of {@link #hasExecutionRegistryFacts}. */
+    /** The batch twin of {@link #hasExecutionRegistryFacts}. （hasExecutionRegistryFacts を複数件まとめて調べる版。） */
     Set<String> sessionsWithExecutionRegistryFacts(String tenantId,
             Collection<String> sessionIds) {
         if (sessionIds.isEmpty()) {
@@ -242,6 +253,8 @@ final class AgentSessionQueries {
         // Keyset on the immutable gmt_create: gmt_modified moves on every
         // event append, so a row can slide backwards into already-visited
         // pages and silently vanish from a paged listing.
+        // 不変の gmt_create をキーにページ分けする。gmt_modified はイベント追記のたびに動くため、
+        // これを使うと行が既読ページに戻り、一覧から気付かないまま抜け落ちることがある。
         String cursorClause = "";
         if (beforeCreatedAt != null && beforeSessionId != null) {
             cursorClause = " AND (ma_session.gmt_create < ? OR (ma_session.gmt_create = ?"
@@ -333,7 +346,7 @@ final class AgentSessionQueries {
         return result;
     }
 
-    /** The active Turn of each given Session, in one round trip. */
+    /** The active Turn of each given Session, in one round trip. （指定した各 Session のアクティブな Turn を1往復で読む。） */
     Map<String, TurnSummary> findActiveTurns(String tenantId,
             List<String> sessionIds) {
         if (sessionIds.isEmpty()) {
@@ -357,7 +370,7 @@ final class AgentSessionQueries {
         return result;
     }
 
-    /** The latest Turn of each given Session, in one round trip. */
+    /** The latest Turn of each given Session, in one round trip. （指定した各 Session の最新の Turn を1往復で読む。） */
     Map<String, TurnSummary> findLatestTurns(String tenantId,
             List<String> sessionIds) {
         if (sessionIds.isEmpty()) {
@@ -490,6 +503,7 @@ final class AgentSessionQueries {
                         throw new ManagedAgentException(409, "approval_snapshot_missing", "The Turn has no approval snapshot");
                     }
                     // Legacy prompt replays must preserve the original absence of a selection.
+                    // 旧形式のプロンプトの再生では、もともと選択指定がなかったことも維持する。
                     return mode == null ? null : new WebShellApprovalSelection(mode, row.getLong("approval_revision"),
                             row.getBoolean("is_plan_enabled"), storeRows.readPermissionRules(row.getString("permission_rules_json")));
                 }, tenantId, sessionId, promptId);
@@ -500,6 +514,7 @@ final class AgentSessionQueries {
     }
 
     // Reads leave the Turn's input out; the public view never shows it.
+    // 読み取りには Turn の入力を含めない。公開ビューには表示しないためである。
     TurnPage listTurns(String tenantId, String sessionId,
             Long beforeCreatedAt, String beforeTurnId, int limit) {
         List<Object> arguments = new ArrayList<>(List.of(tenantId,
@@ -531,6 +546,8 @@ final class AgentSessionQueries {
                 storeRows.turnSummaryMapper, tenantId, sessionId, turnId).stream()
                 // The binary collation ignores trailing spaces, so the
                 // database also matches an ID that adds some.
+                // バイナリの照合順序でも末尾の空白は無視されるため、空白を付け加えた ID にもデータベースが
+                // 一致と判定する。
                 .filter(turn -> turn.turnId().equals(turnId))
                 .findFirst();
     }

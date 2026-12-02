@@ -245,6 +245,7 @@ describe('resolveEnvVarsInObject', () => {
       value: 42,
     };
     // Create circular reference
+    // 循環参照を作る。
     config.self = config;
 
     const result = resolveEnvVarsInObject(config);
@@ -252,9 +253,10 @@ describe('resolveEnvVarsInObject', () => {
     expect(result.name).toBe('resolved-value');
     expect(result.value).toBe(42);
     expect(result.self).toBeDefined();
-    expect(result.self?.name).toBe('$TEST_VAR'); // Circular reference should be shallow copied
+    expect(result.self?.name).toBe('$TEST_VAR'); // Circular reference should be shallow copied （循環参照は浅いコピーになる。）
     expect(result.self?.value).toBe(42);
     // Verify it doesn't create infinite recursion by checking it's not the same object
+    // 別のオブジェクトであることを調べて、無限再帰が生じないことを確認する。
     expect(result.self).not.toBe(result);
   });
 
@@ -264,6 +266,7 @@ describe('resolveEnvVarsInObject', () => {
     type ArrayWithCircularRef = Array<string | number | ArrayWithCircularRef>;
     const arr: ArrayWithCircularRef = ['$ARRAY_VAR', 123];
     // Create circular reference
+    // 循環参照を作る。
     arr.push(arr);
 
     const result = resolveEnvVarsInObject(arr);
@@ -272,9 +275,10 @@ describe('resolveEnvVarsInObject', () => {
     expect(result[1]).toBe(123);
     expect(Array.isArray(result[2])).toBe(true);
     const subArray = result[2] as ArrayWithCircularRef;
-    expect(subArray[0]).toBe('$ARRAY_VAR'); // Circular reference should be shallow copied
+    expect(subArray[0]).toBe('$ARRAY_VAR'); // Circular reference should be shallow copied （循環参照は浅いコピーになる。）
     expect(subArray[1]).toBe(123);
     // Verify it doesn't create infinite recursion
+    // 無限再帰に陥らないことを確認する。
     expect(result[2]).not.toBe(result);
   });
 
@@ -291,6 +295,7 @@ describe('resolveEnvVarsInObject', () => {
     const obj2: ObjWithRef = { name: 'static', id: 2 };
 
     // Create cross-references
+    // 相互参照を作る。
     obj1.ref = obj2;
     obj2.ref = obj1;
 
@@ -309,16 +314,18 @@ describe('resolveEnvVarsInObject', () => {
     expect(result.secondary.id).toBe(2);
 
     // Check that circular references are handled (shallow copied)
+    // 循環参照が浅いコピーとして処理されることを確認する。
     expect(result.primary.ref).toBeDefined();
     expect(result.secondary.ref).toBeDefined();
-    expect(result.primary.ref?.name).toBe('static'); // Should be shallow copy
-    expect(result.secondary.ref?.name).toBe('nested-resolved'); // The shallow copy still gets processed
+    expect(result.primary.ref?.name).toBe('static'); // Should be shallow copy （浅いコピーになる。）
+    expect(result.secondary.ref?.name).toBe('nested-resolved'); // The shallow copy still gets processed （浅いコピーも引き続き処理される。）
 
     // Most importantly: verify no infinite recursion by checking objects are different
+    // オブジェクトが異なることを調べ、無限再帰を防げたことを確認する。
     expect(result.primary.ref).not.toBe(result.secondary);
     expect(result.secondary.ref).not.toBe(result.primary);
-    expect(result.primary).not.toBe(obj1); // New object created
-    expect(result.secondary).not.toBe(obj2); // New object created
+    expect(result.primary).not.toBe(obj1); // New object created （新しいオブジェクトが作成された。）
+    expect(result.secondary).not.toBe(obj2); // New object created （新しいオブジェクトが作成された。）
   });
 
   describe('rootSkipKeys', () => {
@@ -347,9 +354,11 @@ describe('resolveEnvVarsInObject', () => {
       });
 
       // Non-skipped key should be resolved
+      // 除外対象でないキーは解決される。
       expect(result.apiKey).toBe('key-456');
 
       // Skipped 'hooks' subtree should preserve raw placeholders
+      // 除外した 'hooks' 以下では元のプレースホルダーを保つ。
       expect(result.hooks.PreToolCall[0].headers.Authorization).toBe(
         'Bearer ${MY_SECRET}',
       );
@@ -377,9 +386,11 @@ describe('resolveEnvVarsInObject', () => {
       });
 
       // Top-level 'hooks' should be skipped
+      // 最上位の 'hooks' は除外する。
       expect(result.hooks.value).toBe('${TOKEN}');
 
       // Nested 'hooks' (under 'outer') should still be resolved
+      // 'outer' の下にある 'hooks' は引き続き解決する。
       expect(result.outer.hooks.value).toBe('resolved-token');
     });
 

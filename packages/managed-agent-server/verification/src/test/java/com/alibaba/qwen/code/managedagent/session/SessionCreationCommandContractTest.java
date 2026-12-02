@@ -18,6 +18,10 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * Pins the P0 convergence of the workspace-session creation chain: the
  * contract declares exactly one insertWorkspaceSessionCommand, taking the
  * named command, and the count may ratchet down, never up.
+ *
+ * Workspace セッション作成経路の P0 での集約を検証する。契約に宣言される
+ * insertWorkspaceSessionCommand は名前の付いたコマンドを引数に取る1つだけであり、この数は今後減
+ * らせても増やしてはならない。
  */
 class SessionCreationCommandContractTest {
     @Test

@@ -35,6 +35,8 @@ class ManagedActivityDiagnosticsMySqlIT extends ManagedActivityDiagnosticsTest {
         // possible_keys still lists the index even when the planner chooses
         // another one plus a filesort, so pin the chosen key and the absence
         // of a filesort instead.
+        // プランナーが別のインデックスと filesort を選んでも、possible_keys には対象インデックスが残る。
+        // そのため、実際に選択したキーと filesort がないことを確認する。
         assertThat(String.valueOf(plan.getFirst().get("key"))).isEqualTo("idx_ma_record_session_delivery");
         assertThat(String.valueOf(plan.getFirst().get("Extra"))).doesNotContain("Using filesort");
     }

@@ -47,7 +47,7 @@ interface MockStorage {
   listSecrets?: ReturnType<typeof vi.fn>;
 }
 
-/** A storage double with every method, secrets and `isAvailable` included. */
+/** A storage double with every method, secrets and `isAvailable` included. （シークレットや `isAvailable` を含む、すべてのメソッドを持つストレージのテスト用の代用品です。） */
 const mockStorage = (): MockStorage => ({
   isAvailable: vi.fn(),
   getCredentials: vi.fn(),
@@ -82,6 +82,9 @@ describe('HybridTokenStorage', () => {
     process.env = { ...originalEnv };
 
     // Create mock instances before creating HybridTokenStorage
+    //
+    // 日本語
+    // HybridTokenStorage を作成する前にモックインスタンスを用意します。
     keychain = mockStorage();
     file = mockStorage();
     (
@@ -99,7 +102,7 @@ describe('HybridTokenStorage', () => {
   });
 
   describe('storage selection', () => {
-    /** The read went to the encrypted file, and it is reported as such. */
+    /** The read went to the encrypted file, and it is reported as such. （暗号化ファイルから読み取り、その読み取り元として報告します。） */
     async function expectFileSelected() {
       expect(file.getCredentials).toHaveBeenCalledWith('test-server');
       expect(await storage.getStorageType()).toBe(

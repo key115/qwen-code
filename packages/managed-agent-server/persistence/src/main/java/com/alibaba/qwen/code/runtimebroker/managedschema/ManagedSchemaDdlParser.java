@@ -12,6 +12,9 @@ import java.util.regex.Pattern;
 /**
  * Quote-, comment-, and parenthesis-aware parser for {@code V1__managed_schema.sql}
  * that does not depend on indentation or line wrapping.
+ *
+ * V1__managed_schema.sql の引用符、コメント、括弧を認識するパーサー。インデントや改行位置に依存
+ * しない。
  */
 final class ManagedSchemaDdlParser {
     private static final Set<String> SUPPORTED_TYPES = Set.of(

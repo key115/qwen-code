@@ -55,6 +55,8 @@ class AliyunToolPublicationObjectStoreTest {
         }
         // Two guard runs: one before each getObject attempt. The read path no
         // longer issues a versioning probe, which used to add a third guard run.
+        // getObject の各試行の前にガードを一度ずつ、計 2 回確認する。読み取り経路では、以前は 3
+        // 回目のガード確認を生じさせていたバージョニング照会を行わなくなった。
         assertThat(checks.get()).isEqualTo(2);
         verify(client, times(2)).getObject("bucket", "key");
     }
@@ -89,6 +91,9 @@ class AliyunToolPublicationObjectStoreTest {
         // The configuration reference's read-timeout row promises this retry:
         // an open that times out before the response is reissued, while a
         // stall inside the returned body is not (aReturnedBodyIsNeverReplayed).
+        // 設定リファレンスの読み取りタイムアウトの説明が保証する再試行を確かめる。応答前にオープンが
+        // タイムアウトすればやり直すが、返された本文を読む途中で停止した場合はやり直さない
+        // （aReturnedBodyIsNeverReplayed）。
         when(client.getObject("bucket", "key")).thenThrow(clientError(ClientErrorCode.SOCKET_TIMEOUT))
                 .thenReturn(object(new ByteArrayInputStream(new byte[] {1, 2, 3})));
         try (var input = store.open("key")) {
@@ -114,6 +119,8 @@ class AliyunToolPublicationObjectStoreTest {
     void everyTransientCodeIsRetried() throws IOException {
         // One case per member of the store's two transient sets, so dropping
         // any code from either set fails here.
+        // ストアが一時障害とみなす二つの集合に含まれる各コードに一つずつケースを用意する。
+        // どちらの集合でもコードが一つ抜ければ失敗する。
         for (RuntimeException failure : new RuntimeException[] {
                 error("InternalError"), error("ServiceUnavailable"),
                 clientError(ClientErrorCode.CONNECTION_TIMEOUT), clientError(ClientErrorCode.SOCKET_TIMEOUT),
@@ -134,6 +141,9 @@ class AliyunToolPublicationObjectStoreTest {
         // ClientException("unknown") carries the code "Unknown". The
         // no-argument ClientException and OSSException(String) leave the code
         // null and reach the null-code guards of the two catch arms.
+        // 引数が "unknown" の ClientException はコード "Unknown" を持つ。引数なしの ClientException と
+        // OSSException(String) はコードが null のままなので、それぞれの catch 分岐で null コードの検査に
+        // 到達する。
         for (RuntimeException failure : new RuntimeException[] {
                 error("AccessDenied"), error("NoSuchKey"), new ClientException("unknown"),
                 new ClientException(), new OSSException("fixture")}) {
@@ -214,6 +224,8 @@ class AliyunToolPublicationObjectStoreTest {
     private static ClientException clientError(String code) {
         // The one-argument constructor sets the code to "Unknown", which is
         // not in the store's transient set; pass the code explicitly.
+        // 単一引数のコンストラクターが設定する "Unknown" はストアの一時障害コードに含まれないため、
+        // コードを明示的に渡す。
         return new ClientException("fixture", code, "request");
     }
 }

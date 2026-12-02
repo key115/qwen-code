@@ -99,6 +99,7 @@ it('shares raw user text across projects while each load produces an independent
   service.invalidateAll();
   const a = loadSettingsWithService(aDir, service);
   // Physical changes stay behind the shared raw snapshots until invalidation.
+  // ディスク上の変更は、共有の生のスナップショットを無効化するまでビューに現れない。
   writeFileSync(
     USER_SETTINGS_PATH,
     JSON.stringify({ ui: { theme: 'physically-changed' } }),
@@ -135,6 +136,8 @@ it('shares raw user text across projects while each load produces an independent
   expect(sameProject.merged.context.fileName).toBe('A.md');
   // An explicit per-session flag path wins over the process-level one and
   // leaves sibling projections on the process-level layer untouched.
+  // セッション固有のフラグパスを明示した場合はプロセス全体のパスより優先する。
+  // プロセス全体のフラグ層を使う他のビューには影響しない。
   const sessionFlag = join(paths.root, 'session-flag.json');
   writeFileSync(
     sessionFlag,
@@ -209,6 +212,7 @@ it('watches shared user settings across projects while isolating project and loc
   const stops: Array<() => void> = [];
   try {
     // Raw loading and watching need neither initialize() nor Skill resources.
+    // 生ファイルの読み込みや監視に initialize() やスキルのリソースは不要。
     const a = loadSettingsWithService(aDir, service);
     const sameProject = loadSettingsWithService(aDir, service);
     const b = loadSettingsWithService(bDir, service);
@@ -277,6 +281,7 @@ it('watches shared user settings across projects while isolating project and loc
     expect(bChange.mock.calls).toEqual([['userSettings'], ['localSettings']]);
 
     // A persisted user write crosses project boundaries but never echoes to A.
+    // ユーザー設定への書き込みは別のプロジェクトにも届くが、書き込んだ A には通知が戻らない。
     expect(a.setValue(SettingScope.User, 'ui.theme', 'Default Dark')).toBe(
       true,
     );

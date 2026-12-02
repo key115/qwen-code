@@ -25,7 +25,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
-/** One bounded page per tick; storage deletion never holds a database transaction. */
+/** One bounded page per tick; storage deletion never holds a database transaction.
+ * 定期処理 1 回につき上限のある 1 ページを処理する。ストレージの削除中に
+ * データベーストランザクションを保持しない。
+ */
 public final class ToolPublicationCollector {
     private static final Logger LOG = LoggerFactory.getLogger(ToolPublicationCollector.class);
     private static final long CLAIM_MILLIS = 60_000;
@@ -34,6 +37,9 @@ public final class ToolPublicationCollector {
     private static final long PROTECTED_RECHECK_MILLIS = Duration.ofHours(24).toMillis();
     // The Session collector deletes the owner rows this blocker waits on, so the handoff clears
     // in seconds; a full claim interval there cost a retire its whole collection window (#15191).
+    // このブロック要因が待っている所有者行をセッションの回収処理が削除するので、引き継ぎは数秒で完了
+    // する。ここで操作権の取得間隔を丸ごと待つと、退役処理が回収期間をすべて費やしてしまっていた
+    // （#15191）。
     private static final long HANDOFF_RECHECK_MILLIS = 5_000;
     private final JdbcTemplate jdbc;
     private final TransactionTemplate transactions;
@@ -134,6 +140,7 @@ public final class ToolPublicationCollector {
             operationScanRoundEnd = roundEnd == null ? 0 : roundEnd;
         }
         // LIMIT inside the derived table bounds source reads, even with no missing operations.
+        // 操作の欠落が一つもなくても、派生テーブル内の LIMIT で元テーブルから読む量を制限する。
         var page = jdbc.query(
                 "SELECT c.*, CASE WHEN c.retention_state = 'RETIRING' AND NOT EXISTS"
                     + " (SELECT 1 FROM ma_operation o USE INDEX (idx_ma_operation_publication)"
@@ -160,6 +167,8 @@ public final class ToolPublicationCollector {
     }
 
     // Caller owns the transaction and upstream locks; never relock above its operation rows.
+    // トランザクションと先に取得したロックは呼び出し元が所有する。呼び出し元の操作行よりも前に取るべき
+    // ロックを、ここで再取得しない。
     static void enqueue(JdbcTemplate jdbc, List<Map<String, Object>> captures, long now) {
         for (int start = 0; start < captures.size(); start += ENQUEUE_ROWS) {
             var batch = captures.subList(start, Math.min(start + ENQUEUE_ROWS, captures.size()));
@@ -337,11 +346,15 @@ public final class ToolPublicationCollector {
             // The lease expiry is the instant this blocker can clear, but a graceful close
             // deletes the row without moving the scheduled instant; the claim interval bounds
             // that path.
+            // リースの失効時刻になれば、このブロック要因を解消できる。ただし正常なクローズでは予定時刻を動
+            // かさずに行を削除するため、その場合の待ち時間の上限は操作権の取得間隔になる。
             case "reader_active" -> Math.min(
                     ToolPublicationRetentionStore.earliestReadLeaseExpiry(jdbc, tenant, session),
                     now + CLAIM_MILLIS);
             // The Session collector deletes these owner rows and then marks its ledger complete,
             // so this is a handoff in progress rather than a pinned publication.
+            // セッションの回収処理はこれらの所有者行を削除してから自分の台帳を完了にする。
+            // この状態は公開が固定されたのではなく、引き継ぎの途中である。
             case "resource_referenced" -> sessionCollectionPending(tenant, session)
                     ? now + HANDOFF_RECHECK_MILLIS : now + CLAIM_MILLIS;
             default -> now + CLAIM_MILLIS;

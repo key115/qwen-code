@@ -670,7 +670,7 @@ export interface ServeAuthProviderInstallRequest {
   apiKey: string;
   modelIds?: string[];
   advancedConfig?: {
-    /** Replace all advanced form controls; omitted fields otherwise stay unchanged. */
+    /** Replace all advanced form controls; omitted fields otherwise stay unchanged. （詳細フォームのすべての設定項目を置き換えます。この指定がなければ、省略したフィールドは保持します。） */
     replaceExisting?: boolean;
     purpose?: 'image' | 'voice';
     enableThinking?: boolean;

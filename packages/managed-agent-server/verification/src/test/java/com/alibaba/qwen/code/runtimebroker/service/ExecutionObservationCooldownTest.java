@@ -26,6 +26,10 @@ import static org.mockito.Mockito.when;
  * the UNKNOWN-lookup cooldown. The integrated behavior stays covered by
  * RuntimeBrokerServiceTest, RuntimeBrokerHttpControllerTest and the
  * Issue13183 regression/adversarial suites.
+ *
+ * RuntimeBrokerService から P1 で最初に分離した、UNKNOWN 再照会の抑制処理の単体テスト。
+ * 統合時の挙動は引き続き RuntimeBrokerServiceTest、RuntimeBrokerHttpControllerTest、Issue13183
+ * の回帰テストと競合テストで検証する。
  */
 class ExecutionObservationCooldownTest {
     private final MutableClock clock = new MutableClock(Instant.parse("2026-10-31T00:00:00Z"));
@@ -107,15 +111,21 @@ class ExecutionObservationCooldownTest {
             assertThat(capturing.tasks).hasSize(1);
             // The eviction must be scheduled at the cooldown window itself,
             // asserted against the moved constant rather than a restated 1000.
+            // キャッシュ削除は照会抑制期間と同じ時間に設定する。1000 を再び直書きせず、移動した定数と照合
+            // する。
             assertThat(capturing.delay).isEqualTo(ExecutionObservationCooldown.WINDOW.toMillis());
             assertThat(capturing.unit).isEqualTo(TimeUnit.MILLISECONDS);
             // Advance the shared clock past the deadline, then run the
             // captured eviction task explicitly: no wall-clock race.
+            // 共有時計を期限より先に進めてから、取得しておいた削除タスクを明示的に実行し、実時間の競合を
+            // 避ける。
             clock.now = clock.now.plus(ExecutionObservationCooldown.WINDOW).plusMillis(50);
             capturing.tasks.get(0).run();
             // Rewind inside the original window: a surviving entry would
             // answer again, so null proves the eviction removed the entry
             // rather than the read merely observing expiry.
+            // 元の抑制期間内まで時計を戻す。記録が残っていれば再び応答するので、null なら、読み取り側が
+            // 期限切れを観測しただけでなく削除タスクが実際に記録を消したと分かる。
             clock.now = clock.now.minus(ExecutionObservationCooldown.WINDOW);
             assertThat(cooldown.cooled("exec-1", record(ToolExecutionRecord.State.UNKNOWN, 1))).isNull();
         } finally {
@@ -135,6 +145,8 @@ class ExecutionObservationCooldownTest {
             // The scheduler fires against a clock that has not moved: the
             // eviction must consult the same clock as the reads and refuse
             // to drop an entry those reads still consider fresh.
+            // 時計を進めないままスケジューラーが発火する。削除時にも読み取りと同じ時計を参照して、
+            // 読み取り側がまだ有効とみなす記録を消してはならない。
             capturing.tasks.get(0).run();
             assertThat(cooldown.cooled("exec-1", record(ToolExecutionRecord.State.UNKNOWN, 1)))
                     .isSameAs(settled);
@@ -154,6 +166,7 @@ class ExecutionObservationCooldownTest {
             cooldown.stamp("exec-1", first);
             // Re-stamp inside the first window: the second entry replaces the
             // first and carries a later deadline.
+            // 最初の期間内に時刻を記録し直し、後の期限を持つ 2 番目の記録で最初の記録を置き換える。
             clock.now = clock.now.plusMillis(900);
             ExecutionReconciliation second = new ExecutionReconciliation(
                     record(ToolExecutionRecord.State.SETTLED, 2),
@@ -164,6 +177,9 @@ class ExecutionObservationCooldownTest {
             // second entry's: the value-equal remove must leave the fresher
             // entry alone, or every observation in the restamped window's
             // second half fans through to the worker (issue #13183).
+            // 最初の削除タスクを、自身の期限後、かつ 2 番目の記録の期限前に実行する。値の一致を条件とする
+            // 削除は新しい記録を維持する必要がある。消すと、更新した抑制期間の後半のすべての観測がワーカー
+            // に再照会してしまう（issue #13183）。
             clock.now = clock.now.plusMillis(150);
             capturing.tasks.get(0).run();
             assertThat(cooldown.cooled("exec-1", record(ToolExecutionRecord.State.UNKNOWN, 1)))
@@ -184,7 +200,9 @@ class ExecutionObservationCooldownTest {
         assertThat(cooldown.cooled("exec-1", record(ToolExecutionRecord.State.UNKNOWN, 1))).isNull();
     }
 
-    /** Captures the cooldown's eviction tasks so tests run them deterministically. */
+    /** Captures the cooldown's eviction tasks so tests run them deterministically.
+     * 再照会抑制用の削除タスクを取得し、テストが決まったタイミングで実行できるようにする。
+     */
     private static final class CapturingScheduler extends ScheduledThreadPoolExecutor {
         private final List<Runnable> tasks = new ArrayList<>();
         private long delay;

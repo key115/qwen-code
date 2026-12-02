@@ -50,6 +50,13 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * bound to that registration; every disagreement fails closed with a permanent
  * code. The saved-binding drain primitive does not advertise blanket close
  * support or admit Hosted Sessions.
+ *
+ * external-workspace のプロビジョニング前提条件のコンポーネントテスト（#15512、手順 3a）。
+ * 契約では、永続化済みでテナントにひも付いた登録にのみワーカーを配置する。Broker は現行の
+ * managed-context/1 起動文書に受付済みの storage メンバーを加えて生成する。識別情報、ハンドル、
+ * 回復経路はその登録に対応し続け、不一致はすべて恒久的なコードで安全側に倒して拒否する。
+ * 保存済みバインディングのドレイン操作は、無条件のクローズ対応を表明せず、Hosted セッションも
+ * 受け付けない。
  */
 class ExternalWorkspaceProvisionerTest {
     private static final String TENANT = "tenant-a";
@@ -108,13 +115,13 @@ class ExternalWorkspaceProvisionerTest {
         return (RuntimeBrokerException) failure.getCause();
     }
 
-    /** Places the worker for one test and returns its handle and lease. */
+    /** Places the worker for one test and returns its handle and lease. （テスト一件のためにワーカーを配置し、ハンドルとリースを返す。） */
     private Placement place(ExternalWorkspaceProvisioner subject, String name) throws Exception {
         RuntimeProvisionRequest request = request();
         return place(subject, name, request);
     }
 
-    /** The resident (workspace-isolated) request shape reattachment serves. */
+    /** The resident (workspace-isolated) request shape reattachment serves. （再アタッチが扱う常駐（Workspace 分離）要求の形式。） */
     private static RuntimeProvisionRequest residentRequest() {
         return new RuntimeProvisionRequest(new RuntimeScope(TENANT, ALIAS, "1", MOUNT,
                 CAPABILITY, "workspace"), null,
@@ -140,6 +147,8 @@ class ExternalWorkspaceProvisionerTest {
     void aScopeWithoutTheWorkspaceDigestKeepsTheScratchShapedRequest() {
         // Delegating keeps the base request shape for non-Workspace scopes; the
         // profile then fails closed instead of inventing a storage binding.
+        // 委譲処理は Workspace 以外のスコープについて元の要求形式を維持する。その後プロファイルは、
+        // 存在しないストレージの関連付けを作らず安全側に倒して拒否する。
         ExternalWorkspaceProvisioner subject = provisioner(registration(PROVIDER, 1, MOUNT));
         for (String capability : List.of("sha256:" + "c".repeat(64),
                 ManagedExtensionExecutionProfile.LINUX_CAPABILITY_DIGEST,
@@ -207,6 +216,8 @@ class ExternalWorkspaceProvisionerTest {
     void aRequestWithoutAStorageBindingIsRefused() {
         // A harness-Session caller that resolved no storage must not have a
         // storage-bound placement invented for it.
+        // ストレージを解決できなかった Harness セッションの呼び出し元に対し、ストレージにひも付いた配置
+        // を作り出してはならない。
         RuntimeProvisionRequest plain = new RuntimeProvisionRequest(scope(CAPABILITY),
                 "isolation-a", com.alibaba.qwen.code.runtimebroker.protocol.RuntimeProviderKinds.EXTERNAL_WORKSPACE);
         RuntimeBrokerException refused = failure(
@@ -274,6 +285,8 @@ class ExternalWorkspaceProvisionerTest {
                 "registrationRevision", 3L), boot.get("storage"));
         // The worker's own admission predicate, mirrored: the context mount root
         // equals the storage mount root under session isolation.
+        // ワーカー自身の受付条件を再現する。セッション分離時はコンテキストのマウントルートとストレージの
+        // マウントルートが一致する。
         @SuppressWarnings("unchecked")
         Map<String, Object> storage = (Map<String, Object>) boot.get("storage");
         assertEquals(boot.get("mountRoot"), storage.get("mountRoot"));
@@ -296,6 +309,7 @@ class ExternalWorkspaceProvisionerTest {
         assertTrue(subject.supportsStartupRecovery(placement.handle()));
 
         // A fresh provisioner must reject a handle minted from a different identity.
+        // 新たなプロビジョナーは、別の識別情報から生成されたハンドルを拒否しなければならない。
         subject.close();
         subject = provisioner(registration(PROVIDER, 2, MOUNT));
         RuntimeObservation observed = join(subject.reconcile(placement.request(),
@@ -335,6 +349,9 @@ class ExternalWorkspaceProvisionerTest {
         // The design keeps reattachment on the resident (workspace-isolated)
         // profile only: a session-isolated provider without a reattach
         // endpoint must keep its placement and answer UNKNOWN, not conflict.
+        // 設計上、再アタッチを使うのは常駐の Workspace 分離プロファイルだけである。
+        // 再アタッチ用エンドポイントのないセッション分離プロバイダーは、配置を維持して競合ではなく
+        // UNKNOWN を返す必要がある。
         ExternalWorkspaceProvisioner subject = provisioner(registration(PROVIDER, 1, MOUNT));
         Placement placement = place(subject, "session-unknown");
         client.observeState = "UNKNOWN";
@@ -385,6 +402,9 @@ class ExternalWorkspaceProvisionerTest {
         // The design's wider evidence set names mountNonce; the persisted
         // registration cannot carry one yet, so accepting the member would mean
         // ignoring an unverified claim. It is refused until S2 persists it.
+        // 設計で扱う広い証拠集合には mountNonce が含まれるが、永続化される登録はまだそれを保持できない。
+        // このメンバーを受け入れると未検証の主張を無視することになるため、S2 で永続化できるまでは拒否
+        // する。
         ExternalWorkspaceProvisioner subject = provisioner(registration(PROVIDER, 1, MOUNT));
         Placement placement = place(subject, "nonce");
         client.storage = Map.of("storageRef",
@@ -399,6 +419,8 @@ class ExternalWorkspaceProvisionerTest {
     void theStorageRefIsTheDocumentedIdentityTuple() {
         // Pinned fixture: canonical JSON of exactly {providerId, physicalKey,
         // registrationRevision} (sorted members, integer revision), SHA-256 hex.
+        // 固定のフィクスチャ。providerId、physicalKey、registrationRevision だけの正規 JSON（メンバーを
+        // ソートし、リビジョンは整数）に対する、16 進表記の SHA-256。
         assertEquals("bc02fecc13c3be69643517ab58a55a200fe0ca71b9006a09947c9cc203f9ab79",
                 ExternalWorkspaceProvisioner.storageRef(registration(PROVIDER, 1, MOUNT)));
         assertEquals("272884b45c2b7bdca79a3be07ad2f6c079b1bc6eb058701fb10e3348c8a17b35",
@@ -601,6 +623,8 @@ class ExternalWorkspaceProvisionerTest {
         // A registration that names a different provider is a misconfiguration to
         // read and confirm, not a transient conflict to retry, so the profile
         // reports the mismatch by name rather than the generic broker conflict.
+        // 別のプロバイダーを指定した登録は、読み取って確認すべき設定の誤りである。再試行する一時的な競合
+        // ではないため、プロファイルは Broker の汎用競合の代わりに、不一致を特定する名前を返す。
         assertEquals("external_storage_registration_mismatch", wrongProvider.getCode());
         assertFalse(wrongProvider.isRetryable());
         assertEquals(observations, client.observes.size());
@@ -847,7 +871,7 @@ class ExternalWorkspaceProvisionerTest {
                 "mountRoot", storage.mountRoot(), "continuity", continuity);
     }
 
-    /** Records provider traffic and answers from mutable per-test state. */
+    /** Records provider traffic and answers from mutable per-test state. （プロバイダーとの通信を記録し、テストごとに変更可能な状態に基づいて応答する。） */
     private static final class RecordingClient implements ExternalRuntimeClient {
         private static final String ENDPOINT = "http://127.0.0.1:43190";
         private final List<Map<String, Object>> provisions = new ArrayList<>();

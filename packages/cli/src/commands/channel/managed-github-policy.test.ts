@@ -18,6 +18,11 @@ import { parseChannelConfig } from './config-utils.js';
 // the pre-parse entry handed to the REAL adapter. The round-3 config-only
 // groupPolicy guard was dead here because the injected defaults made its
 // `=== undefined` conditions never true; these cases pin the raw-entry fix.
+// 本番のポリシー判定を端から端まで通す。
+// 実際の parseChannelConfig は privatePolicy、senderPolicy、groupPolicy の既定値を常に補う。
+// その出力と解析前の項目を実際のアダプターに渡す。
+// 第3回の設定値だけを見る groupPolicy の確認は、補われた値で === undefined が常に偽になり機能しなかった。
+// ここでは生の項目を使う修正を検証する。
 
 const tempDirs: string[] = [];
 function tempCwd(): string {
@@ -40,6 +45,8 @@ function adapterFor(
 ): ManagedGithubAdapter {
   // The policy is computed in the constructor; connect (and thus the client /
   // control plane) is never reached, so empty collaborators suffice.
+  // ポリシーはコンストラクターで計算する。
+  // connect を呼ばずクライアントや制御プレーンにも達しないので、空の代替実装で足りる。
   return new ManagedGithubAdapter({
     name: 'gh',
     cwd: tempCwd(),
@@ -59,6 +66,7 @@ describe('managed GitHub policy through the real parse layer', () => {
       unknown
     >;
     // The parse layer really does inject the managed policy defaults.
+    // 実際に解析すると、管理用ポリシーの既定値が補われる。
     expect(parsed['privatePolicy']).toBeDefined();
     expect(parsed['senderPolicy']).toBeDefined();
     expect(adapterFor(parsed, raw).policy.senderPolicy).toBe('open');
@@ -86,6 +94,8 @@ describe('managed GitHub policy through the real parse layer', () => {
 
   it('starts a Web Shell off-mode repoFilter config without refusal', async () => {
     // The editor seeds repoFilterMode 'off' on save; it must not be refused.
+    // エディターは保存時に repoFilterMode に off を入れる。
+    // この値は拒否しない。
     const raw = { type: 'github', token: 'ghp_x', repoFilterMode: 'off' };
     const parsed = (await parseChannelConfig('gh', raw)) as Record<
       string,

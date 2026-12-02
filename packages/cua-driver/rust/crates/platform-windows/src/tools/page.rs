@@ -26,6 +26,19 @@
 //!     2. **CDP fallback** — uses the shared `cua_driver_core::cdp` helper.
 //!        Requires `--remote-debugging-port=N` and `CUA_DRIVER_CDP_PORT=N`.
 //!        Returns an actionable error if neither path works.
+//!
+//! 共通の `PageBackend` トレイトの Windows 実装。
+//!
+//! - `get_text` は、アクティブなタブの Web コンテンツ領域の下で UIA の
+//! Document 要素を見つけ、`TextPattern.DocumentRange.GetText(-1)` を読み取る。
+//! Document コントロールがない場合は、ウィンドウ全体のツリーからテキストを得る。
+//! 例えば Firefox の構成によっては、別の種類のコントロールの下にコンテンツがある。
+//! - `query_dom` は Web ドキュメントを起点に `FindAll(TreeScope_Subtree, condition)` を
+//! 実行する。一般的な CSS セレクターを UIA の `ControlType` の条件に対応付ける
+//! （`a[href]` → `Hyperlink`、`button` → `Button`、`input[type=*]` → `Edit`、
+//! `h1` ～ `h6` → `Heading`、`li` → `ListItem` など）。`#id`、`.class`、`[role=*]` は、
+//! 要素の `AutomationId` や IA2 属性を読んで結果を後から絞り込む。UIA や IA2 から `[data-*]` は
+//! 取得できないので、その場合は `execute_javascript` を案内してエラーを返す。
 
 use async_trait::async_trait;
 use cua_driver_core::page::{ClickElementResult, PageBackend};
@@ -182,6 +195,7 @@ impl PageBackend for WindowsPageBackend {
         let selector_js = escape_js_string_literal(selector);
 
         // Step 1 — query coords.
+        // 手順1。座標を取得する。
         let probe_js = format!(
             "(function(){{\
                 var el = document.querySelector('{selector_js}');\
@@ -211,6 +225,14 @@ impl PageBackend for WindowsPageBackend {
         // `.or_else(|_| ...)` to trigger the second decode — that branch
         // only fires on a hard parse error. Inspect the parsed value and
         // re-decode when it's a String.
+        // ラッパーは結果を JSON 文字列で返す。ブックマークのラッパーは式の戻り値を
+        // JSON.stringify() に渡し、CDP の runtime.evaluate もプリミティブ以外の JavaScript の
+        // 戻り値を JSON 文字列にする。どちらの経路でも内部文字列自体が JSON として
+        // エンコードされるので、実際の座標オブジェクトを取り出すには2回解析する。
+        //
+        // 外側が引用符付きの JSON 文字列なら最初の解析は Value::String として成功する。
+        // `.or_else(|_| ...)` の分岐に入るのは解析そのものが失敗した場合だけなので、
+        // 2回目のデコードには使えない。解析後の値を調べ、String なら改めてデコードする。
         let parsed: serde_json::Value = {
             let first = serde_json::from_str::<serde_json::Value>(&probe_json).map_err(|e| {
                 anyhow::anyhow!(
@@ -237,6 +259,11 @@ impl PageBackend for WindowsPageBackend {
         // `dpr` retains its 1.0 default because devicePixelRatio is
         // genuinely optional on the JS side (older webviews / unusual
         // contexts may not expose it).
+        // 必須フィールドを検証する。以前は欠けたフィールドを 0.0 として扱ったため、表示上のカーソルを
+        // 黙って (0,0) に移動した後で element.click() を実行していた。DOM 上では正しい要素を
+        // クリックしていても、カーソルの位置が食い違う。エラーをその場で明示するため、JavaScript が
+        // 取得する画面座標用の4つの値を必須とし、欠損や NaN を拒否する。古い WebView などに
+        // は devicePixelRatio が存在しない場合もあるため、`dpr` の既定値は 1.0 のままとする。
         let require = |key: &str| -> Result<f64, anyhow::Error> {
             parsed
                 .get(key)
@@ -266,6 +293,10 @@ impl PageBackend for WindowsPageBackend {
         // HWND so the overlay sits at z+1 of the page, glide, click-pulse.
         // Inlined GA_ROOT lookup mirrors the helper in tools/impl_.rs but
         // keeps page.rs from depending on a private symbol there.
+        // 手順2。カーソルのオーバーレイを動かす。ブラウザーのルート HWND の
+        // すぐ上（ページの z+1）に固定し、カーソルを移動してクリックの波紋を
+        // 表示する。GA_ROOT の取得は tools/impl_.rs 内のヘルパーと同じ処理を
+        // ここで行い、page.rs から非公開のシンボルに依存せずに済むようにする。
         let hwnd = window_id as u64;
         {
             use windows::Win32::Foundation::HWND;
@@ -282,6 +313,9 @@ impl PageBackend for WindowsPageBackend {
         // caller `session`, so this drives the seeded `"default"` cursor rather
         // than a per-session one. Threading session through the trait is a
         // separate cross-platform change (tracked as a follow-up).
+        // 共通トレイトの `PageBackend::click_element` は呼び出し元の `session` を受け取らないため、
+        // セッション別のカーソルではなく、事前に用意された `"default"` のカーソルを動かす。
+        // トレイトにセッションを渡す変更は、各 OS に関係する別の作業として追跡している。
         crate::overlay::animate_cursor_to("default".to_owned(), screen_x, screen_y).await;
         crate::overlay::send_command_default(cursor_overlay::OverlayCommand::ClickPulse {
             x: screen_x,
@@ -289,6 +323,7 @@ impl PageBackend for WindowsPageBackend {
         });
 
         // Step 3 — fire the real click.
+        // 手順3。実際にクリックする。
         let click_js = format!(
             "(function(){{\
                 var el = document.querySelector('{selector_js}');\
@@ -335,6 +370,7 @@ fn strip_dispatch_prefix(s: &str) -> String {
 }
 
 // ── implementation ────────────────────────────────────────────────────────
+// ── 実装 ──
 
 unsafe fn get_text_blocking(hwnd: u64) -> anyhow::Result<String> {
     let (automation, root) = uia_root_for(hwnd)?;
@@ -343,6 +379,7 @@ unsafe fn get_text_blocking(hwnd: u64) -> anyhow::Result<String> {
         text_pattern_dump(&doc)
     } else {
         // No Document control — try TextPattern on the root.
+        // Document コントロールがなければルートの TextPattern を試す。
         match text_pattern_dump(&root) {
             Ok(s) => Ok(s),
             Err(_) => Ok(walk_text_blocking(&root)),
@@ -369,6 +406,7 @@ unsafe fn query_dom_blocking(
     }
 
     // Build a UIA condition for the ControlType (if any) and FindAll.
+    // ControlType があれば対応する UIA の条件を組み立て、FindAll を呼ぶ。
     let condition = match parsed.control_type {
         Some(ct) => automation.CreatePropertyCondition(UIA_ControlTypePropertyId, &ct.0.into())?,
         None => automation.CreateTrueCondition()?,
@@ -385,6 +423,7 @@ unsafe fn query_dom_blocking(
         };
 
         // Post-filter by id/class. Skip elements that don't satisfy.
+        // 後から ID またはクラスで絞り込み、条件に合わない要素を飛ばす。
         if !parsed.id_filter.is_empty() {
             let aid = read_string(&elem, |e| {
                 e.CurrentAutomationId()
@@ -403,6 +442,7 @@ unsafe fn query_dom_blocking(
 
         // attributes the caller asked for. We map a small set of well-known
         // CSS attribute names onto UIA properties.
+        // 呼び出し元が求めた属性。よく使われる一部の CSS 属性名を UIA のプロパティに対応付ける。
         let mut attr_parts: Vec<String> = Vec::new();
         for a in attributes {
             let v = match a.as_str() {
@@ -416,6 +456,8 @@ unsafe fn query_dom_blocking(
                 "href" => {
                     // No native UIA "href" — closest is the AccessibleValue
                     // for hyperlinks (Chromium populates this with the URL).
+                    // UIA に「href」に直接対応するプロパティはない。ハイパーリンクの
+                    // AccessibleValue が最も近く、Chromium はこの値に URL を設定する。
                     read_value_value(&elem)
                 }
                 "textContent" | "text" => Some(name.clone()),
@@ -447,8 +489,11 @@ unsafe fn query_dom_blocking(
 }
 
 // ── UIA helpers ───────────────────────────────────────────────────────────
+// ── UIA のヘルパー ──
 
 /// Initialise COM (best-effort) and resolve the UIA root element for `hwnd`.
+///
+/// 可能な範囲で COM を初期化し、`hwnd` の UIA ルート要素を取得する。
 unsafe fn uia_root_for(hwnd: u64) -> anyhow::Result<(IUIAutomation, IUIAutomationElement)> {
     let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     let automation: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
@@ -462,6 +507,9 @@ unsafe fn uia_root_for(hwnd: u64) -> anyhow::Result<(IUIAutomation, IUIAutomatio
 
 /// Find the first descendant Document control under `root`. The web view's
 /// `Document` is the root of the rendered DOM in both Chromium and Firefox.
+///
+/// `root` 配下で最初の Document コントロールを探す。Chromium でも Firefox でも、
+/// Web ビューの `Document` が描画された DOM のルートに当たる。
 unsafe fn find_document_descendant(
     automation: &IUIAutomation,
     root: &IUIAutomationElement,
@@ -476,6 +524,9 @@ unsafe fn find_document_descendant(
 
 /// Try `TextPattern.DocumentRange.GetText(-1)` on `elem`. Returns an error if
 /// the element does not support TextPattern.
+///
+/// `elem` に対して `TextPattern.DocumentRange.GetText(-1)` を
+/// 試す。要素が TextPattern をサポートしない場合はエラーを返す。
 unsafe fn text_pattern_dump(elem: &IUIAutomationElement) -> anyhow::Result<String> {
     let pattern_raw = elem
         .GetCurrentPattern(UIA_TextPatternId)
@@ -495,6 +546,9 @@ unsafe fn text_pattern_dump(elem: &IUIAutomationElement) -> anyhow::Result<Strin
 /// Last-resort: concatenate Name properties of every descendant. Used when
 /// no Document control is present and the root has no TextPattern (very
 /// rare for Chromium/Firefox).
+///
+/// 最後の手段として、すべての子孫の Name プロパティを連結する。Document コントロールが
+/// なく、ルートにも TextPattern がない場合に使う。Chromium と Firefox では極めてまれ。
 unsafe fn walk_text_blocking(root: &IUIAutomationElement) -> String {
     let mut acc = String::new();
     if let Ok(name) = root.CurrentName() {
@@ -507,6 +561,7 @@ unsafe fn walk_text_blocking(root: &IUIAutomationElement) -> String {
     if let Ok(children) = root.FindAll(
         TreeScope_Subtree,
         // Match every element with a non-empty name.
+        // 名前が空でないすべての要素に一致させる。
         &match create_true_condition_or_fallback() {
             Some(c) => c,
             None => return acc,
@@ -550,6 +605,8 @@ where
 unsafe fn read_control_type(elem: &IUIAutomationElement) -> Option<String> {
     // Match against the raw i32 value — using the `UIA_*ControlTypeId`
     // constants directly in a match arm triggers `non_upper_case_globals`.
+    // i32 の生の値で照合する。match の分岐に `UIA_*ControlTypeId` 定数を
+    // 直接使うと `non_upper_case_globals` の警告が出る。
     let ct = elem.CurrentControlType().ok()?;
     let name = if ct.0 == UIA_ButtonControlTypeId.0 {
         "Button"
@@ -582,10 +639,13 @@ unsafe fn read_value_value(elem: &IUIAutomationElement) -> Option<String> {
     let raw = v.as_raw();
     if raw.Anonymous.Anonymous.vt != 8 {
         // VT_BSTR = 8 — anything else (empty, VT_EMPTY=0) means no value.
+        // VT_BSTR は 8。空の値や VT_EMPTY=0 など、それ以外は値なしとして扱う。
         return None;
     }
     // Read the BSTR pointer; we don't free it (windows-rs handles VARIANT
     // lifetime on drop of `v`).
+    // BSTR ポインターを読む。`v` の破棄時に windows-rs が
+    // VARIANT の寿命を管理するので、ここでは解放しない。
     let bstr_ptr = raw.Anonymous.Anonymous.Anonymous.bstrVal;
     if bstr_ptr.is_null() {
         return None;
@@ -593,12 +653,15 @@ unsafe fn read_value_value(elem: &IUIAutomationElement) -> Option<String> {
     let bstr = windows::core::BSTR::from_raw(bstr_ptr);
     let s = bstr.to_string();
     // Don't double-free: hand the BSTR back to the VARIANT by leaking ours.
+    // 二重解放を避けるため、こちらの BSTR を明示的に解放せず、所有権を VARIANT に戻す。
     std::mem::forget(bstr);
     Some(s)
 }
 
 // Avoid an unused-import warning when none of the secondary properties are
 // actually read above.
+// 上で補助プロパティを一つも読まなかった場合も、
+// 未使用のインポート警告が出ないようにする。
 #[allow(dead_code)]
 const _UNUSED_NAME_PROP: UIA_PROPERTY_ID_T = UIA_NamePropertyId_VAL;
 
@@ -608,6 +671,7 @@ type UIA_PROPERTY_ID_T = windows::Win32::UI::Accessibility::UIA_PROPERTY_ID;
 const UIA_NamePropertyId_VAL: UIA_PROPERTY_ID_T = UIA_NamePropertyId;
 
 // ── selector parsing ──────────────────────────────────────────────────────
+// ── セレクターの解析 ──
 
 struct ParsedSelector {
     control_type: Option<UIA_CONTROLTYPE_ID>,
@@ -619,6 +683,7 @@ fn parse_selector(sel: &str) -> anyhow::Result<ParsedSelector> {
     let s = sel.trim();
 
     // Wildcard / empty → match-all, no post-filter.
+    // ワイルドカードまたは空なら、後から絞り込まず全件に一致させる。
     if s.is_empty() || s == "*" {
         return Ok(ParsedSelector {
             control_type: None,
@@ -628,6 +693,7 @@ fn parse_selector(sel: &str) -> anyhow::Result<ParsedSelector> {
     }
 
     // Reject `[data-*]` immediately — not reachable via UIA.
+    // `[data-*]` は UIA で取得できないため直ちに拒否する。
     if s.contains("[data-") {
         return Ok(ParsedSelector {
             control_type: None,
@@ -637,6 +703,7 @@ fn parse_selector(sel: &str) -> anyhow::Result<ParsedSelector> {
     }
 
     // Strip [attribute=value] suffix once we've consumed the tag.
+    // タグを読み取ったら、後ろの [attribute=value] を取り除く。
     let (tag, rest) = match s.find('[') {
         Some(i) => (&s[..i], &s[i..]),
         None => (s, ""),
@@ -646,6 +713,9 @@ fn parse_selector(sel: &str) -> anyhow::Result<ParsedSelector> {
     // `AutomationId` maps to HTML `id`, not to the class list. Supporting
     // class selectors would need an IA2 `attributes`-string parse (tracked
     // as a follow-up in the PR description).
+    // タグ末尾の ID（例 `div#foo`）を扱う。`.class` には対応しない。UIA の `AutomationId` が
+    // 対応するのは HTML の `id` で、クラス一覧ではない。クラスセレクターに対応するに
+    // は IA2 の `attributes` 文字列を解析する必要があり、PR の説明で後続作業として追跡している。
     if tag.contains('.') {
         anyhow::bail!(
             "`.class` selectors are not supported by the Windows UIA backend. \
@@ -663,6 +733,7 @@ fn parse_selector(sel: &str) -> anyhow::Result<ParsedSelector> {
     let ct = control_type_for_tag(tag_clean);
 
     // For `[role=X]` selectors with no tag, try to map role → ControlType.
+    // タグのない `[role=X]` セレクターでは、ロールに対応する ControlType を探す。
     let ct = if ct.is_none() && rest.starts_with("[role=") {
         let role = rest
             .trim_start_matches("[role=")
@@ -676,6 +747,8 @@ fn parse_selector(sel: &str) -> anyhow::Result<ParsedSelector> {
     // After mapping, if we have neither a control_type nor an id_filter, the
     // selector wasn't understood — refuse so we don't dump the entire subtree
     // as a false-positive match.
+    // 対応付けた後に control_type と id_filter が両方ともない場合は、セレクターを
+    // 解釈できていない。サブツリー全体を一致したと誤って返すのを避けるため拒否する。
     if ct.is_none() && id_filter.is_empty() && tag_clean != "*" && !tag_clean.is_empty() {
         anyhow::bail!(
             "Selector '{sel}' is not supported by the Windows UIA backend. \

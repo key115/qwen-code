@@ -41,6 +41,8 @@ public class QuickStartExample {
 
     /**
      * Simple example showing basic query usage
+     *
+     * 基本的なクエリの使い方を示す簡単な例。
      */
     public static void runSimpleExample() {
         List<String> result = QwenCodeCli.simpleQuery("hello world");
@@ -49,6 +51,8 @@ public class QuickStartExample {
 
     /**
      * TransportOptions example showing comprehensive transport options configuration
+     *
+     * TransportOptions で各種通信オプションを設定する例。
      */
     public static void runTransportOptionsExample() {
             TransportOptions options = new TransportOptions()
@@ -67,6 +71,8 @@ public class QuickStartExample {
 
     /**
      * Streaming example showing simple query usage
+     *
+     * 簡単なクエリでストリーミングを利用する例。
      */
     public static void runStreamingExample() {
         QwenCodeCli.simpleQuery("who are you, what are your capabilities?",

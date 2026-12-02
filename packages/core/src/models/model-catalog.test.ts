@@ -162,6 +162,10 @@ describe('model catalog', () => {
     expect(loadModelCatalog().fetchedAt).toBe(bundled.fetchedAt);
     // Well-formed, but empty once every entry fails validation: the refresh
     // side already refuses to write this shape, so a stale one must not win.
+    //
+    // 日本語
+    // 形式は正しいものの、すべての項目が検証に失敗して空になります。
+    // 更新処理はこの形の書き込みをすでに拒否するため、古いキャッシュに優先権を与えてはいけません。
     writeJson(getModelCatalogCachePath(), {
       fetchedAt: FAR_FUTURE,
       projection: MODEL_CATALOG_PROJECTION_VERSION,
@@ -266,6 +270,10 @@ describe('model catalog', () => {
     }
     // Both spellings of a model must resolve alike; a dated alias must not
     // land on a key the canonical id cannot reach (deepseek-v3 did).
+    //
+    // 日本語
+    // モデルの両表記は同じ結果に解決する必要があります。
+    // 日付付きの別名が、正規の ID から到達できないキーに一致してはいけません。以前の deepseek-v3 がその例です。
     expect(lookupModelCatalog('deepseek-v3-0324')).toBeUndefined();
   });
 
@@ -273,6 +281,11 @@ describe('model catalog', () => {
     // A cache written before the projection's fixed-point filter can carry
     // `deepseek-v3`; its own normalized spelling (deepseek) never reaches it,
     // while it poisons every dated alias that resolves through the lookup.
+    //
+    // 日本語
+    // 正規化しても変わらないキーだけを通す変換のフィルターより前に書かれたキャッシュには、
+    // `deepseek-v3` が含まれ得ます。自身を正規化した表記（deepseek）では到達できない一方、
+    // 検索でこのキーに到達する日付付きの別名の結果をすべて誤らせます。
     writeJson(getModelCatalogCachePath(), {
       source: 'https://models.dev/api.json',
       fetchedAt: FAR_FUTURE,
@@ -347,6 +360,10 @@ describe('model catalog', () => {
       }
       // The only case where the explicit env budget exceeds a curated pin,
       // so the isKnownModel clamp must win over the env value.
+      //
+      // 日本語
+      // 環境変数で明示したトークン数が手動で固定した値より大きい唯一のケースです。
+      // isKnownModel の上限が環境変数の値より優先される必要があります。
       process.env['QWEN_CODE_MAX_OUTPUT_TOKENS'] = '32768';
       const provider = new DefaultOpenAICompatibleProvider(
         { model: 'glm-4.7' },
@@ -430,6 +447,11 @@ describe('model catalog', () => {
   // models.dev buckets each of these above the window the curated table in
   // tokenLimits.ts and the provider presets declare, so the declared value
   // must survive both the bundled snapshot and a newer downloaded one.
+  //
+  // 日本語
+  // models.dev は、これらのウィンドウを tokenLimits.ts の手動管理の表や
+  // プロバイダーのプリセットが宣言する値より大きい区分に丸めます。
+  // 同梱スナップショットと新しいダウンロード済みのスナップショットの両方で、宣言された値を維持します。
   it.each([
     ['kimi-k3', 1_000_000],
     ['kimi-k3.1-pro', 1_000_000],
@@ -473,10 +495,18 @@ describe('model catalog', () => {
         fractional: { output: 1.5 },
         // A wrong-typed or false flag drops only the modality field — the
         // entry's limits survive a malformed modalities member.
+        //
+        // 日本語
+        // 型の違うフラグや false は該当のモダリティーだけを除去します。
+        // modalities の一部が不正でも、項目の上限は残ります。
         invalidModality: { context: 5, modalities: { image: 'false' } },
         falseModality: { context: 6, modalities: { image: false } },
         // A modality key this build does not know (e.g. written by a newer
         // one) degrades that field, not the whole entry.
+        //
+        // 日本語
+        // 新しいビルドで書かれた場合など、このビルドが知らないモダリティーのキーは
+        // そのフィールドだけを無視し、項目全体を落としません。
         futureModality: {
           context: 100,
           output: 10,
@@ -486,6 +516,12 @@ describe('model catalog', () => {
         // write one via Object.fromEntries; a literal would invoke the setter
         // here, so it comes in through spread). The parse must skip it rather
         // than mutate the map's prototype.
+        //
+        // 日本語
+        // オブジェクト自体のプロパティである `__proto__` キーです。更新処理では
+        // Object.fromEntries で正当に書き込めます。ここでリテラルを使うとセッターを呼ぶため、
+        // スプレッド構文で渡します。解析時はマップのプロトタイプを変更せず、
+        // そのキーを飛ばす必要があります。
         ...Object.fromEntries([['__proto__', { context: 1 }]]),
       },
     });
@@ -513,6 +549,10 @@ describe('model catalog', () => {
   it('keeps every entry of the committed snapshot parseable', () => {
     // The bundled file is the floor every offline user starts from, so it
     // must satisfy the same parser the downloaded cache goes through.
+    //
+    // 日本語
+    // 同梱ファイルはオフラインのユーザー全員が使う基準なので、
+    // ダウンロード済みのキャッシュと同じパーサーで読み取れる必要があります。
     const parsed = parseModelCatalog(bundled);
     expect(parsed).toBeDefined();
     expect(Object.keys(parsed!.models).sort()).toEqual(
@@ -527,6 +567,11 @@ describe('model catalog', () => {
     // Provenance must name where the data comes from, not the local path a
     // maintainer happened to generate from (scripts/generate-model-catalog.ts
     // stamps MODELS_DEV_URL for local-path inputs).
+    //
+    // 日本語
+    // 出所にはデータの入手元を記載します。メンテナーが生成に使ったローカルパスは記載しません。
+    // scripts/generate-model-catalog.ts はローカルパスを入力した場合も、
+    // MODELS_DEV_URL を出所として記録します。
     expect(bundled.source).toBe(MODELS_DEV_URL);
   });
 
@@ -536,6 +581,13 @@ describe('model catalog', () => {
     // the ETag reuse in model-catalog-refresh.ts reads only the cache file. So
     // a snapshot committed at an older projection is served as-is, with no
     // runtime signal — this test is the only thing pinning the file's version.
+    //
+    // 日本語
+    // 実行時にこの印を読む処理はありません。loadModelCatalog は
+    // キャッシュの変換バージョンだけを確認し、fetchedAt に基づいて同梱ファイルとキャッシュを選びます。
+    // model-catalog-refresh.ts の ETag の再利用もキャッシュファイルだけを読みます。
+    // そのため、古い変換バージョンで登録したスナップショットも実行時には通知なしでそのまま使われます。
+    // 同梱ファイルのバージョンを検証するのはこのテストだけです。
     expect(bundled.projection).toBe(MODEL_CATALOG_PROJECTION_VERSION);
   });
 
@@ -544,12 +596,22 @@ describe('model catalog', () => {
     // `qwen2-5-72b-instruct`), and normalize() folds the dotted minor to
     // dashes for Claude only, so the dotted qwen spelling looked up a key the
     // projection never wrote and fell through to the `/^qwen/` family rows.
+    //
+    // 日本語
+    // #13209。models.dev はプロバイダーごとに1つの表記を公開します。
+    // alibaba は `qwen2-5-72b-instruct` を掲載します。normalize() がマイナーバージョンの
+    // ドットをハイフンに変えるのは Claude だけなので、ドット付きの qwen の表記は
+    // 変換時に書かれなかったキーを探し、`/^qwen/` の系列の表にフォールバックしていました。
     expect(lookupModelCatalog(normalize('qwen2.5-72b-instruct'))).toEqual(
       lookupModelCatalog('qwen2-5-72b-instruct'),
     );
     expect(tokenLimit('qwen2.5-72b-instruct')).toBe(131_072);
     // The vision twin lost `{image:true}` the same way and degraded to the
     // text-only `/^qwen/` modality row.
+    //
+    // 日本語
+    // 画像対応モデルの別表記も同じ理由で `{image:true}` を失い、
+    // `/^qwen/` のテキスト専用のモダリティーを使いました。
     expect(lookupModelCatalog(normalize('qwen2.5-vl-72b-instruct'))).toEqual({
       context: 131_072,
       output: 8_192,
@@ -568,6 +630,11 @@ describe('model catalog', () => {
     // The suffix normalizer collapses terminal dotted versions to `deepseek`.
     // Retry the original id's spelling alias so those ids retain the catalog
     // limits of their dashed versions without changing normalization itself.
+    //
+    // 日本語
+    // 接尾辞の正規化は、末尾のドット付きバージョンを `deepseek` にまとめます。
+    // 正規化処理自体は変えずに、元の ID の別表記を再試行して、
+    // ハイフン表記が持つカタログの上限をこれらの ID でも取得します。
     expect(tokenLimit(model, 'output')).toBe(65_536);
   });
 
@@ -582,6 +649,14 @@ describe('model catalog', () => {
     // that spelling and left its twin serving models.dev's unadjusted numbers,
     // so `glm-4-7` got the 204,800 round-up the correction exists to overwrite
     // and `qwen3-8-max` got the pdf the carve-out exists to withhold.
+    //
+    // 日本語
+    // 変換処理は1つのモデルをバージョンの各表記で登録します。
+    // 一方、コンテキストの補正と DashScope の PDF の例外処理は、
+    // それぞれ1つの ID に対して記述されています。キーの完全一致で適用すると、その表記にしか届かず、
+    // 別表記では models.dev の未補正の値をそのまま返しました。
+    // その結果、`glm-4-7` では補正の対象である切り上げ値の204,800を返し、
+    // `qwen3-8-max` では例外処理で除外すべき pdf が使えることになっていました。
     const raw = bundled.models as Record<string, unknown>;
     for (const key of Object.keys(bundled.models)) {
       const alias = versionSpellingAlias(key);
@@ -593,6 +668,13 @@ describe('model catalog', () => {
       // projection committed itself`), and those two keep their own numbers on
       // purpose. Only pairs that already agree in the snapshot are aliases this
       // adjustment invariant owns; the explicit rows below pin the rest.
+      //
+      // 日本語
+      // 加工前のデータに両表記が別々のモデルとして含まれる場合、
+      // 変換処理は別名を付けなかった方の表記も登録します。変換処理が自分で登録した
+      // キーを別名で上書きしないため、2つの項目は意図どおりそれぞれの値を保持します。
+      // この補正で両表記の結果を揃える対象は、スナップショットで値がもともと一致する組だけです。
+      // それ以外は、下の明示的なテスト行で確認します。
       if (JSON.stringify(raw[key]) !== JSON.stringify(raw[alias])) {
         continue;
       }
@@ -612,6 +694,12 @@ describe('model catalog', () => {
     // projection commits fell through to models.dev's unadjusted `output` and
     // outranked the repo's own cap: `glm-4-7` sized every request at 64,000
     // output tokens against the 16,384 `/^glm-4\.7/` pins `glm-4.7` to.
+    //
+    // 日本語
+    // OUTPUT_PATTERNS は片方の表記に対して書かれているため、変換処理が登録した別表記は
+    // models.dev の未補正の `output` にフォールバックし、
+    // リポジトリ独自の上限よりも優先されていました。`glm-4-7` は全リクエストで
+    // 出力上限を64,000トークンとし、`/^glm-4\.7/` が `glm-4.7` に指定する16,384とは異なりました。
     expect(tokenLimit('glm-4-7', 'output')).toBe(16_384);
     expect(defaultOutputCeiling('glm-4-7')).toBe(16_384);
     expect(tokenLimit('glm-4-7-flashx', 'output')).toBe(
@@ -626,6 +714,11 @@ describe('model catalog', () => {
     // The twin is a fallback, not an override: `qwen3-8-max` keeps the `/^qwen/`
     // family row at 32,768 even though `qwen3.8-max` matches the more specific
     // `/^qwen3\.\d/` row at 65,536.
+    //
+    // 日本語
+    // 別表記での照合はフォールバックです。`qwen3-8-max` は `/^qwen/` の
+    // 系列の行の32,768を使い続けます。`qwen3.8-max` はさらに具体的な
+    // `/^qwen3\.\d/` の行に一致して65,536になるため、値は異なります。
     expect(tokenLimit('qwen3-8-max', 'output')).toBe(32_768);
   });
 
@@ -634,6 +727,12 @@ describe('model catalog', () => {
     // `/^qwen3\.\d/` (1M input, 64K output) and `glm-5.3-flash` off
     // modalityDefaults' `/^glm-5\.3-flash/`. The alias is committed per key
     // instead, so normalize() must stay untouched.
+    //
+    // 日本語
+    // normalize() でドットを一律にハイフンへ変えると、`qwen3.5-max` が
+    // `/^qwen3\.\d/`（入力1M、出力64K）から、`glm-5.3-flash` が
+    // modalityDefaults の `/^glm-5\.3-flash/` から外れます。
+    // キーごとに別名を登録するため、normalize() は変更しません。
     expect(normalize('qwen3.5-max')).toBe('qwen3.5-max');
     expect(normalize('glm-5.3-flash')).toBe('glm-5.3-flash');
     expect(tokenLimit('qwen3.5-max')).toBe(1_000_000);
@@ -666,6 +765,16 @@ describe('model catalog', () => {
     // on the committed grok ids rather than a synthetic one, and on both
     // spellings: the guard must not fall through to the id's other boundary
     // and respell that instead.
+    //
+    // 日本語
+    // models.dev が公開する日付付き ID には、末尾のハイフンと数字の境界が
+    // マイナーバージョンではなくリリース日を表すものがあります。この境界を書き換えても
+    // どのベンダーも公開していない表記になるため、日付の2つの形式はいずれも別名を作りません。
+    // 短縮形式の `MMDD` の数字列はマイナーバージョンには長すぎ、
+    // 完全な `-YYYY-MM-DD` の接尾辞は、数字列の長さを調べる前に拒否します。
+    // 合成した ID ではなく、登録済みの grok の ID を両表記で検証します。
+    // 日付の判定を通過して ID 内のもう一方の境界まで進み、
+    // そちらを書き換えてはいけません。
     expect(
       versionSpellingAlias('grok-4.20-0309-non-reasoning'),
     ).toBeUndefined();
@@ -675,12 +784,20 @@ describe('model catalog', () => {
     expect(versionSpellingAlias('kimi-k2-0905')).toBeUndefined();
     // The day of a full date is one or two digits, so the run-length test
     // alone reads it as a minor version. Three committed gpt-4o ids carry one.
+    //
+    // 日本語
+    // 完全な日付の日は1桁か2桁なので、数字列の長さだけを確認すると
+    // マイナーバージョンに見えます。登録済みの gpt-4o の ID 3件がこの日付を含みます。
     expect(versionSpellingAlias('gpt-4o-2024-11-20')).toBeUndefined();
     expect(versionSpellingAlias('gpt-4.1-2025-04-14')).toBeUndefined();
     expect(versionSpellingAlias('gemma-4-26b-a4b-it')).toBeUndefined();
     expect(versionSpellingAlias('gemma-4.26b-a4b-it')).toBeUndefined();
     // The guard stays narrow enough to keep respelling real minor versions,
     // including a leading-zero one (`0` is a date digit but not a date run).
+    //
+    // 日本語
+    // 実際のマイナーバージョンは引き続き書き換えます。
+    // 先頭がゼロのものも対象です。`0` は日付に使う数字ですが、それ自体は日付の数字列ではありません。
     expect(versionSpellingAlias('qwen2-5-72b-instruct')).toBe(
       'qwen2.5-72b-instruct',
     );

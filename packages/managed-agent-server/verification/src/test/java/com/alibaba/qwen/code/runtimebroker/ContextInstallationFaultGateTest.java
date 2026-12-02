@@ -33,24 +33,29 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * execution profile, and acquire installs the Session's context and
  * activates its gate before a tool can run. The worker keeps installations
  * in memory only.
+ *
+ * FG5。W0c のコンテキスト設定時の障害を扱う。各 Broker は Workspace の実行プロファイル用に
+ * セッションを managed-context/1（起動 v2、実体検証 v3）に配置する。ツールの実行前に取得処理が
+ * セッションのコンテキストを設定し、ゲートを有効にする。ワーカーは設定内容をメモリ内だけに保持
+ * する。
  */
 @Tag("fault-gate")
 class ContextInstallationFaultGateTest {
     private static final String NEXT_SESSION = "runtime-session-2";
 
-    /** Which attestation of a new managed worker is lost. */
+    /** Which attestation of a new managed worker is lost. （新しい Managed ワーカーの、どの実体検証の応答を失うか。） */
     enum Attester {
-        /** The provisioner's, while it starts the worker. */
+        /** The provisioner's, while it starts the worker. （プロビジョナーがワーカーを起動する際の検証。） */
         PROVISIONER,
-        /** The service's, after the provisioner handed over the lease. */
+        /** The service's, after the provisioner handed over the lease. （プロビジョナーがリースを引き渡した後、サービスが行う検証。） */
         SERVICE
     }
 
-    /** How far acquire got when its Broker JVM died. */
+    /** How far acquire got when its Broker JVM died. （Broker の JVM が終了した時点で、取得処理がどこまで進んでいたか。） */
     enum Window {
-        /** Installed; the activation request never reached the worker. */
+        /** Installed; the activation request never reached the worker. （設定済み。有効化要求はワーカーに届かなかった。） */
         INSTALLED,
-        /** Activated; the worker's activation answer never came back. */
+        /** Activated; the worker's activation answer never came back. （有効化済み。ワーカーの有効化応答が戻らなかった。） */
         ACTIVATED
     }
 
@@ -86,6 +91,8 @@ class ContextInstallationFaultGateTest {
         assertEquals(List.of(rig.directory.toString()), rig.runs());
         // Warm attests the new worker twice (provisioner, then service),
         // and acquire re-attests it once.
+        // warm は新しいワーカーを 2 回（プロビジョナー、次にサービス）検証し、取得時にさらに 1
+        // 回検証し直す。
         assertEquals(3, proxy.count("attest"));
         assertEquals(1, proxy.count("context"));
         assertEquals(1, proxy.count("activation"));
@@ -112,6 +119,8 @@ class ContextInstallationFaultGateTest {
 
         // The worker installed the context, but no receipt came back, so
         // acquire fails retryably and the Session cannot run a tool yet.
+        // ワーカーはコンテキストを設定したが受領記録が返らなかったため、取得は再試行可能な失敗となり、
+        // セッションはまだツールを実行できない。
         BrokerProcess.Reply lost = broker.acquire(HARNESS, SESSION);
         assertFalse(lost.ok(), loss + " installation acquired the Session");
         assertEquals("managed_runtime_unavailable", lost.code());
@@ -125,6 +134,8 @@ class ContextInstallationFaultGateTest {
         // lost. With the context directory moved away, only a replay of
         // that recorded operation succeeds; a new installation would verify
         // the directory and be refused.
+        // 応答は失われたが、ワーカーには設定処理の記録が残っている。コンテキストディレクトリを移動した
+        // 状態ではその記録を再生する場合だけ成功し、新しい設定ならディレクトリを検証して拒否される。
         Path away = moveContextAway();
         broker.acquire(HARNESS, SESSION).requireOk();
         assertEquals(2, proxy.count("context"));
@@ -159,6 +170,7 @@ class ContextInstallationFaultGateTest {
 
         // The retry replays the recorded installation, which needs no
         // directory, and repeats the idempotent activation.
+        // 再試行では、ディレクトリを必要としない設定済み記録を再生し、冪等な有効化を繰り返す。
         Path away = moveContextAway();
         broker.acquire(HARNESS, SESSION).requireOk();
         assertEquals(2, proxy.count("context"));
@@ -183,6 +195,7 @@ class ContextInstallationFaultGateTest {
             proxy.schedule("attest", FaultProxy.Action.PASS);
         }
         // Neither attempt of the bounded read-only EOF retry can attest.
+        // 上限付きの読み取り専用 EOF 再試行では、どちらの試行でも実体を確認できない。
         proxy.schedule("attest", FaultProxy.Action.DROP);
         proxy.schedule("attest", FaultProxy.Action.DROP);
         BrokerProcess broker = rig.broker("broker", proxy,
@@ -190,6 +203,8 @@ class ContextInstallationFaultGateTest {
 
         // Unlike boot v1, a managed startup that cannot be proven is not
         // retried: the binding is blocked and the unproven worker stopped.
+        // 起動 v1 と異なり、Managed の起動を確認できなければ再試行しない。バインディングをブロックし、
+        // 確認できなかったワーカーを停止する。
         BrokerProcess.Reply failed = broker.warm(HARNESS);
         assertFalse(failed.ok(), "an unattested managed worker became READY");
         assertFalse(failed.retryable());
@@ -238,6 +253,9 @@ class ContextInstallationFaultGateTest {
         // The started worker may be running a Session nobody can prove, so
         // the restarted Broker blocks the binding instead of relaunching,
         // once the dead Broker's startup claim has lapsed.
+        // 起動済みのワーカーで、誰も状態を証明できないセッションが動いている可能性がある。再起動後の
+        // Broker は、終了した旧 Broker の起動操作権が失効したら再起動し直すのではなく、バインディングを
+        // ブロックする。
         BrokerProcess.Reply blocked = FaultGateRig.await(
                 () -> second.warm(HARNESS),
                 reply -> !"runtime_provisioning_in_progress".equals(
@@ -307,6 +325,7 @@ class ContextInstallationFaultGateTest {
                 .toMillis(), TimeUnit.MILLISECONDS);
         if (window == Window.INSTALLED) {
             // An installed Session that was never activated runs nothing.
+            // 設定してあっても一度も有効化されなかったセッションは何も実行しない。
             assertRefused(before.getLease(), SESSION);
         }
         FaultProxy secondProxy = rig.proxy();
@@ -314,10 +333,13 @@ class ContextInstallationFaultGateTest {
                 FaultGateRig.Provisioner.RECOVERABLE);
         // The adopted worker still holds the installation: with the context
         // directory moved away, only a replay of it succeeds.
+        // 引き継いだワーカーにはまだ設定内容がある。コンテキストディレクトリを移動した状態で成功するの
+        // は、以前の設定の再生だけである。
         Path away = moveContextAway();
         second.acquire(HARNESS, SESSION).requireOk();
 
         // The worker is re-proved before reuse.
+        // 再利用前にワーカーの実体を改めて確認する。
         assertEquals(2, secondProxy.count("attest"));
         assertEquals(1, secondProxy.count("context"));
         assertEquals(1, secondProxy.count("activation"));
@@ -355,6 +377,9 @@ class ContextInstallationFaultGateTest {
         // reports that refusal as 409 managed_context_unavailable, but
         // dispatch records every failed execute as UNKNOWN, and the worker,
         // which never recorded the call, has no evidence to settle it with.
+        // ワーカーが起動前に呼び出しを拒否する。通信層は 409 managed_context_unavailable として報告する
+        // が、ディスパッチは失敗した execute をすべて UNKNOWN として記録する。ワーカーは呼び出しを記録し
+        // ていないため、確定の根拠も持っていない。
         rig.awaitExecution(execution, record -> record.getState()
                 == ToolExecutionRecord.State.UNKNOWN, "UNKNOWN execution");
         JSONObject lookup = broker.reconcile(HARNESS, SESSION, execution)
@@ -368,12 +393,16 @@ class ContextInstallationFaultGateTest {
         assertRefused(rig.activeBinding().getLease(), SESSION);
         // The tool ran nowhere: not in the mount root, not in the worker's
         // own directory.
+        // マウントルートでもワーカー自身のディレクトリでも、ツールは一度も実行されなかった。
         FaultGateRig.hold(rig::runs, List::isEmpty, Duration.ofSeconds(2),
                 "runs");
 
         // Nor is the Session closed: once the directory is back, its next
         // call runs. The W0c designs say this refusal keeps the Session's
         // tool gate closed and blocks its context for recovery.
+        // セッションも閉じてはおらず、ディレクトリを元に戻すと次の呼び出しは実行される。W0c の設計では、
+        // この拒否はセッションのツールゲートを閉じたままにし、回復のためにコンテキストをブロックする
+        // としている。
         Files.createDirectory(rig.directory);
         String next = broker.create(HARNESS, SESSION, "key-2",
                 FaultGateRig.shell("call-2", rig.recordRun())).object()
@@ -386,7 +415,7 @@ class ContextInstallationFaultGateTest {
                 rig.execution(execution).getState());
     }
 
-    /** A tool of the Session, sent straight to the worker, is refused. */
+    /** A tool of the Session, sent straight to the worker, is refused. （ワーカーに直接送ったセッションのツール要求は拒否される。） */
     private void assertRefused(RuntimeLease lease, String session) {
         FaultGateRig.ToolCall call = FaultGateRig.shell(session, "stray", rig.recordRun());
         ExecutionException refused = assertThrows(ExecutionException.class,
@@ -405,6 +434,9 @@ class ContextInstallationFaultGateTest {
     /**
      * While the context directory is away, a new installation, here for
      * another Runtime Session, verifies the directory and is refused.
+     *
+     * コンテキストディレクトリが元の場所にない間、新しい設定要求はディレクトリを検証して拒否される。
+     * ここでは別の Runtime セッションからの設定要求を使う。
      */
     private static void assertNewInstallationRefused(BrokerProcess broker) {
         BrokerProcess.Reply fresh = broker.acquire(HARNESS, NEXT_SESSION);
@@ -414,7 +446,7 @@ class ContextInstallationFaultGateTest {
         assertEquals("managed_context_unavailable", fresh.code());
     }
 
-    /** Moves the context directory where no installation can verify it. */
+    /** Moves the context directory where no installation can verify it. （どの設定処理からも検証できない場所にコンテキストディレクトリを移す。） */
     private Path moveContextAway() throws IOException {
         return Files.move(rig.directory,
                 rig.directory.resolveSibling("project.away"));

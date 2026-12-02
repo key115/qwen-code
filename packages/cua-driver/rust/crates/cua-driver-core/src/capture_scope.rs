@@ -4,6 +4,13 @@
 //! argument. Reserved transport mirrors such as `_session_id` must never mint
 //! policy state: doing so would let an anonymous proxy connection bypass the
 //! per-session contract.
+//!
+//! セッションごとのキャプチャ・操作範囲のポリシー。
+//!
+//! ポリシーのキーに使うのは、呼び出し元が公開引数 `session` で
+//! 宣言した値だけである。通信層の予約フィールド `_session_id`
+//! などからポリシー状態を新規作成してはならない。匿名の
+//! プロキシ接続にもセッション別の契約を適用するためである。
 
 use serde_json::Value;
 use std::collections::HashMap;
@@ -74,6 +81,10 @@ pub enum BindError {
 /// Bind a policy to a live session. Omitted policy means "keep the existing
 /// policy, or use auto for a new session" so repeated `start_session` calls
 /// remain idempotent.
+///
+/// 実行中のセッションにポリシーを結び付ける。指定を省略したら
+/// 既存のポリシーを保ち、新しいセッションなら auto とする。
+/// これにより、`start_session` は繰り返し呼び出しても同じ結果になる。
 pub fn bind_session(
     session: &str,
     requested: Option<CaptureScopePolicy>,
@@ -131,6 +142,10 @@ pub fn escalate_session(
     // races with escalation, either this write wins first and end removes it,
     // or the tombstone wins first and this write is rejected. A late action
     // can therefore never resurrect an unlocked session.
+    // この検査はスコープのロックを保持したまま行う。終了と権限の
+    // 引き上げが競合したとき、先に書き込めば終了処理がその状態を
+    // 削除し、先に削除印が付けば書き込みを拒否する。遅れて届いた
+    // 操作によって制限解除済みのセッションが復活することはない。
     if crate::session::is_session_ended(session) {
         return Err(EscalateError::Ended);
     }
@@ -207,6 +222,8 @@ fn tool_scope(tool_name: &str, args: &Value) -> ToolScope {
     if matches!(tool_name, "mouse_button_down" | "mouse_button_up") {
         // These stateful primitives only deliver to a window or to the window
         // retained by a prior button-down; neither implements desktop scope.
+        // 状態を持つこれらの操作が入力を送るのは、対象ウィンドウか、直前にボタンを押した
+        // とき保持したウィンドウだけである。どちらもデスクトップスコープには対応しない。
         return ToolScope::Window;
     }
     if is_scoped_action(tool_name) {
@@ -245,6 +262,10 @@ impl ScopeViolation {
 /// Enforce modality only for a session that explicitly opted into the
 /// deprecated capture-scope compatibility contract. Lifecycle-only explicit
 /// and implicit sessions select modality per call and carry no capture state.
+///
+/// 非推奨のキャプチャ範囲の互換契約を明示的に選んだセッションにだけ、
+/// 入力方式の制約を適用する。ライフサイクルだけを管理する明示的・暗黙の
+/// セッションはキャプチャ状態を持たず、呼び出しごとに方式を選ぶ。
 pub fn enforce_tool(tool_name: &str, args: &Value) -> Result<(), ScopeViolation> {
     if matches!(
         tool_name,
@@ -282,6 +303,10 @@ pub fn enforce_tool(tool_name: &str, args: &Value) -> Result<(), ScopeViolation>
             // cleanup when it cannot retarget or reposition the release.
             // Strict desktop sessions have no window phase and therefore do
             // not receive this exception.
+            // デスクトップへ一方向にスコープを広げる前に押した
+            // ボタンは、解放先や解放位置を変更できない場合に限り、
+            // 後始末として放せる。厳格なデスクトップセッションには
+            // ウィンドウ限定の段階がないため、この例外は適用しない。
             Ok(())
         }
         (EffectiveCaptureScope::Window, ToolScope::Desktop)

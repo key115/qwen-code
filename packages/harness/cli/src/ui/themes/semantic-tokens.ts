@@ -36,6 +36,8 @@ export interface SemanticColors {
     focus: string;
     gradient: string[] | undefined;
     /** Optional product palette for interactive emphasis, separate from success. */
+    // 操作可能な要素の強調に製品が任意で指定するパレット。
+    // 成功を示す配色とは別に扱う。
     selection?: string;
     selectionGradient?: string[];
   };
@@ -54,6 +56,8 @@ export interface SemanticColors {
     pink: string;
     cyan: string;
     /** Foreground color for text on agent color badges (should contrast with badge bg). */
+    // エージェントの色付きバッジ内の文字色。
+    // バッジの背景色とのコントラストが必要。
     badgeText: string;
   };
 }

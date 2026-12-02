@@ -342,6 +342,7 @@ export class SessionCommandManager {
   }
 
   /** Shutdown must keep the host alive until cancellation emits its terminal frames. */
+  // 終了時はキャンセルの最終フレームを出力し終わるまでホストを稼働させる。
   async cancelAndDrain(): Promise<void> {
     this.interruptTurn();
     await this.activeCommand;

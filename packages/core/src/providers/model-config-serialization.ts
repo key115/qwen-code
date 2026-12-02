@@ -97,6 +97,10 @@ export function preserveModelProviderPlaceholders(
     );
     // The registry uses the first bucket for duplicate identities. Only
     // duplicates inside that winning bucket make placeholder recovery ambiguous.
+    //
+    // 日本語
+    // 識別情報が重複する場合、レジストリは最初のグループを選びます。
+    // プレースホルダーの復元が曖昧になるのは、そのグループ内で重複した場合だけです。
     const sourceMatches = matches.filter(
       (pair) => pair.providerId === matches[0]?.providerId,
     );

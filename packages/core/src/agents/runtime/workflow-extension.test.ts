@@ -51,7 +51,7 @@ describe('loadExtensionWorkflows', () => {
     return filePath;
   }
 
-  /** Write `workflows/<name>.js` declaring the same meta name. */
+  /** Write `workflows/<name>.js` declaring the same meta name. （同じ名前を meta で宣言する workflows/<name>.js を書き込みます。） */
   const writeWorkflow = (name: string, extra?: string) =>
     write(`workflows/${name}.js`, workflowSource(name, extra));
   const load = (declared?: unknown, options?: { followSymlinks?: boolean }) =>
@@ -92,6 +92,10 @@ describe('loadExtensionWorkflows', () => {
 
   // Install consent compares this digest, so it has to move with the code
   // even when the meta block, and so the consent text, stays the same.
+  //
+  // 日本語
+  // インストール時の同意の確認にこのダイジェストを使うので、
+  // meta ブロックと同意文が同じでも、コードが変わったら値が変わる必要があります。
   it('records a content digest that follows the script code', async () => {
     const source = workflowSource('audit');
     await write('workflows/audit.js', source);
@@ -255,6 +259,9 @@ describe('loadExtensionWorkflows', () => {
     async () => {
       await write('good/x.js', workflowSource('x'));
       // Read, `bad` would add gcp:y, so the result shows it was refused.
+      //
+      // 日本語
+      // bad が読み込まれると gcp:y が追加されるため、結果に存在しないことで拒否を確認できます。
       await write('bad/y.js', workflowSource('y'));
       await fs.chmod(path.join(root, 'bad'), 0o000);
       try {
@@ -280,6 +287,10 @@ describe('loadExtensionWorkflows', () => {
 
   // `whenToUse` decides whether the model may start the workflow on its own,
   // so a blank one must read as absent rather than as an empty condition.
+  //
+  // 日本語
+  // whenToUse は、モデルが自動でワークフローを開始できるかを決めます。
+  // 空白だけの場合は、空の条件として扱わず設定なしとみなします。
   it('keeps whenToUse only when it says something, shortened like the description', async () => {
     await writeWorkflow('blank', ", whenToUse: '   '");
     await writeWorkflow('long', `, whenToUse: '  ${long}  '`);
@@ -319,6 +330,9 @@ describe('loadExtensionWorkflows', () => {
         path.join(root, 'workflows', 'linked.js'),
       );
       // Containment is still checked on the path as spelled.
+      //
+      // 日本語
+      // 記述された表記のパスにも、指定範囲内に収まることの検査を適用します。
       expect(await load('../outside', { followSymlinks: true })).toEqual([]);
     },
   );

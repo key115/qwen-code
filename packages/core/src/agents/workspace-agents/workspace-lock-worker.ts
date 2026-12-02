@@ -27,6 +27,10 @@ for (let index = 0; index < count; index += 1) {
   const name = `${tag}-${index}`;
   // A read-modify-write of the whole roster: without the cross-process lock,
   // the other worker's append in between would be lost.
+  //
+  // 日本語
+  // 名簿全体を読み、変更して保存します。プロセスをまたぐロックがなければ、
+  // その間に別のワーカーが追加した項目が失われます。
   await updateWorkspaceAgents(projectRoot, (agents) => [
     ...agents,
     { id: generateAgentId(), name, createdAt: Date.now() },

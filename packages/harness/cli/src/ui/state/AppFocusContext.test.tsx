@@ -22,6 +22,7 @@ import { AppFocusStateMachine } from './AppFocusStateMachine.js';
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+// 補助関数
 
 function createWrapper(machine?: AppFocusStateMachine) {
   return function Wrapper({ children }: PropsWithChildren) {
@@ -32,6 +33,7 @@ function createWrapper(machine?: AppFocusStateMachine) {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+// テスト
 
 describe('AppFocusContext', () => {
   describe('useAppFocusMachine', () => {
@@ -63,7 +65,7 @@ describe('AppFocusContext', () => {
 
     it('returns correct snapshot when machine has overlay at mount', async () => {
       const machine = new AppFocusStateMachine();
-      machine.pushFullscreen(); // set state before hook mounts
+      machine.pushFullscreen(); // set state before hook mounts（フックのマウント前に状態を設定する。）
       const { result } = await renderHook(() => useAppFocus(), {
         wrapper: createWrapper(machine),
       });
@@ -104,6 +106,7 @@ describe('AppFocusContext', () => {
       });
 
       // Initial: Chat mode → Global + Chat active
+      // 初期状態は Chat モードで、Global と Chat が有効。
       expect(registry.isActive('Global')).toBe(true);
       expect(registry.isActive('Chat')).toBe(true);
       expect(registry.isActive('Fullscreen')).toBe(false);
@@ -136,6 +139,7 @@ describe('AppFocusContext', () => {
       });
 
       // Dialog blocks base → Chat deactivated
+      // Dialog が基底のコンテキストを遮るため、Chat は無効になる。
       expect(registry.isActive('Chat')).toBe(false);
       expect(registry.isActive('Dialog')).toBe(true);
       expect(registry.isActive('Global')).toBe(true);
@@ -181,6 +185,7 @@ describe('AppFocusContext', () => {
       const registry = new KeyboardContextRegistry();
 
       // Pre-register Autocomplete externally
+      // 外部から Autocomplete をあらかじめ登録する。
       registry.registerContext('Autocomplete');
 
       const { KeyboardContextProvider } = await import(
@@ -202,6 +207,7 @@ describe('AppFocusContext', () => {
       });
 
       // Autocomplete should still be active — not managed by sync
+      // Autocomplete は同期処理の管理対象ではないため、有効なままであること。
       expect(registry.isActive('Autocomplete')).toBe(true);
     });
   });

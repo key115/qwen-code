@@ -15,6 +15,11 @@ import java.util.concurrent.TimeUnit;
  * them. A Hosted IT stops the ones its Broker registered, and only those:
  * each registration must name this host, this boot and the worker's own
  * process start, PID namespace and time namespace.
+ *
+ * 永続的なローカルプロセスのワーカーは、起動元の Spring コンテキストより長く存続する。Hosted
+ * の統合テストが停止するのは自身の Broker が登録したワーカーだけである。各登録で、このホストと
+ * 起動に加え、ワーカー自身のプロセス開始時刻、PID 名前空間、時刻名前空間まで一致することを確認
+ * する。
  */
 final class HostedDurableWorkers {
     private HostedDurableWorkers() {

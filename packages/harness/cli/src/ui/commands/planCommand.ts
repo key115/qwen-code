@@ -58,6 +58,7 @@ async function openAction(context: CommandContext) {
   }
 
   // Prefer the approved plan path; fall back to the current session plan file.
+  // 承認済み計画のパスを優先し、なければ現在のセッションの計画ファイルを使う。
   let planPath = config.getApprovedPlanPath();
   if (!planPath) {
     const plansDir = config.storage.getPlansDir();
@@ -76,6 +77,7 @@ async function openAction(context: CommandContext) {
 
   try {
     // Open the plan file in $EDITOR (blocking — waits for editor to close).
+    // 計画ファイルを $EDITOR で開き、エディターを閉じるまで待つ。
     const result = spawnSync(editor, [planPath], { stdio: 'inherit' });
 
     if (result.error) {
@@ -88,6 +90,7 @@ async function openAction(context: CommandContext) {
     }
 
     // After editing, re-read the plan and surface an update notification.
+    // 編集後は計画を読み直し、更新を通知する。
     try {
       const updatedContent = await readFileWithEncoding(planPath);
       coreEvents.emitFeedback(
@@ -100,6 +103,7 @@ async function openAction(context: CommandContext) {
       });
     } catch {
       // File may not have been saved — silently ignore.
+      // ファイルを保存しなかった可能性があるため、何も通知せず終了する。
     }
   } catch (error) {
     coreEvents.emitFeedback(
@@ -123,6 +127,7 @@ export const planCommand: SlashCommand = {
     }
 
     // Toggle — if already in plan, exit it.
+    // 既に計画状態なら、それを終了する。
     if (config.isPlanMode()) {
       config.planStateManager.exit();
       config.notifyPlanStateChanged();
@@ -132,12 +137,14 @@ export const planCommand: SlashCommand = {
 
     // This entry point bypasses the tool permission pipeline, so it consults
     // the shared plan-exclusion policy directly.
+    // この入口ではツールの権限判定を経由しないため、計画状態を除外する共通方針を直接確認する。
     if (isPlanStateBlockedByMode(config.getPermissionMode())) {
       coreEvents.emitFeedback('warning', PLAN_MODE_BLOCKED_MESSAGE);
       return;
     }
 
     // Enter plan state via PlanStateManager (not setPermissionMode).
+    // setPermissionMode ではなく PlanStateManager を介して計画状態を開始する。
     config.planStateManager.enter();
     config.resetPreApprovedPrompts?.();
     config.notifyPlanStateChanged();

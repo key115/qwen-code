@@ -155,7 +155,7 @@ it('respects explicit source selection and applies explicit flags even without f
     mcpServers: { user: { command: 'user' } },
   });
   project({ mcpServers: { project: { command: 'project' } } });
-  setDefaultSettingSourcesForProcess([]); // Must not override the explicit call.
+  setDefaultSettingSourcesForProcess([]); // Must not override the explicit call. （明示的な呼び出しを上書きしないこと。）
   expect(
     Object.keys((await loadMcpListSettings(['user'])).merged.mcpServers),
   ).toEqual(['user']);

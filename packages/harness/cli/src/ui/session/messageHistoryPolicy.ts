@@ -8,6 +8,7 @@
 import type { SessionMessageSource } from '../../session/sessionPort.js';
 
 /** CLI history selection, derived from message-source facts. */
+// メッセージの出所に関する情報から、CLI で使用する履歴を選択する。
 export interface MessageHistoryPolicy {
   preferDisplayEvents: boolean;
   allowDurableDisplayFallback: boolean;

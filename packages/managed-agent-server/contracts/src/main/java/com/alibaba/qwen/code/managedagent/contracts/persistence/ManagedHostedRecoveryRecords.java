@@ -17,7 +17,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.function.Function;
 
-/** The private Hosted continuation formats and their reference closure. */
+/** The private Hosted continuation formats and their reference closure. （Hosted の内部継続形式と、そこから参照をたどって到達できる対象。） */
 public final class ManagedHostedRecoveryRecords {
     public static final Set<String> KINDS = Set.of("hosted-approval-continuation",
             "hosted-model-request", "hosted-turn-cleanup");
@@ -369,6 +369,9 @@ public final class ManagedHostedRecoveryRecords {
                 } else {
                     boolean turnOwner = !hooksPlan && runtimeSessionId(body.get("promptId").asText()).equals(owner);
                     // The Harness verifies the exact reattached owner before replay.
+                    //
+                    // 日本語
+                    // Harness は再生前に、再接続した所有者が元の所有者と厳密に一致することを確かめる。
                     durableOwner = !turnOwner && !providerPinned && owner.matches("(?:mcp|extensions-components)-[a-f0-9]{64}");
                     require(turnOwner || durableOwner, "Native Runtime owner conflicts.");
                 }

@@ -19,6 +19,7 @@
  * GMN's 200+ files call `render()` from 'ink' — this adapter ensures
  * they all work unchanged.
  */
+// GMN の render() アダプター。
 import type { ReactNode } from 'react';
 import {
   renderSync as coreRenderSync,
@@ -34,12 +35,16 @@ export interface GMNRenderOptions {
   patchConsole?: boolean;
 
   // GMN-specific options — forwarded or silently ignored
+  // GMN 固有のオプション。
+  // 転送するか、通知せずに無視する。
   isScreenReaderEnabled?: boolean;
   onRender?: (stats: { renderTime: number }) => void;
   alternateBuffer?: boolean;
   debug?: boolean;
 
   // Deprecated options — core engine supersedes these
+  // 非推奨のオプション。
+  // コアエンジンの機能がこれらに代わる。
   terminalBuffer?: boolean;
   renderProcess?: boolean;
   incrementalRendering?: boolean;
@@ -55,6 +60,8 @@ export type Instance = CoreInstance;
  * Returns an Instance synchronously — callers expect `.unmount()` etc.
  * to be available immediately.
  */
+// コアの Ink エンジンで React の要素ツリーを描画する。
+// GMN 拡張オプションをエンジンのオプションへ変換し、直ちに unmount() などを呼べるよう Instance を同期的に返す。
 export function render(node: ReactNode, options?: GMNRenderOptions): Instance {
   const coreOptions = mapOptions(options);
   const instance = coreRenderSync(node, coreOptions);
@@ -67,6 +74,9 @@ export function render(node: ReactNode, options?: GMNRenderOptions): Instance {
   // The process.stdout ↔ Proxy stdout dual-key registration is handled in
   // root.ts renderSync(), BEFORE instance.render(node), so that
   // AlternateScreen's useInsertionEffect can find the Ink instance.
+  // alternateBuffer はここではなく描画ツリーの AlternateScreen が扱う（interactiveCli.tsx の AppWrapper）。
+  // 上流の REPL.tsx と同様、useInsertionEffect で子の描画前に同期的に代替画面へ入る。
+  // process.stdout と Proxy 側の stdout の両方のキーでの登録は root.ts の renderSync() が instance.render(node) より前に行い、AlternateScreen の useInsertionEffect からインスタンスを見つけられるようにする。
 
   return instance;
 }
@@ -85,6 +95,7 @@ function mapOptions(options?: GMNRenderOptions): CoreRenderOptions {
     coreOptions.patchConsole = options.patchConsole;
 
   // Map GMN's onRender to core engine's onFrame
+  // GMN の onRender をコアエンジンの onFrame に対応付ける。
   if (options.onRender) {
     const onRender = options.onRender;
     coreOptions.onFrame = (event) => {
@@ -100,6 +111,13 @@ function mapOptions(options?: GMNRenderOptions): CoreRenderOptions {
   // - standardReactLayoutTiming: core engine uses microtask deferred render by default
   // - isScreenReaderEnabled: TODO wire into AppContext if needed
   // - debug: silently ignored (core engine has its own debug infrastructure)
+  // GMN 固有の設定の扱い。
+  // alternateBuffer はインスタンス作成後に setAltScreenActive() で渡す。
+  // terminalBuffer はプロセス内の二重バッファーに代わり、renderProcess はワーカープロセスを使わないため非推奨。
+  // incrementalRendering にかかわらず常にセル単位の差分描画を行う。
+  // standardReactLayoutTiming については既定でマイクロタスクに描画を遅らせる。
+  // isScreenReaderEnabled は必要になれば AppContext に接続する。
+  // debug はエンジンが独自のデバッグ機構を持つため通知せず無視する。
 
   return coreOptions;
 }

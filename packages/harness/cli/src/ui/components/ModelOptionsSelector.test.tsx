@@ -219,6 +219,7 @@ describe('ModelOptionsSelector', () => {
       output.indexOf('Thinking Effort'),
     );
     // Summary uses footer-style icons + values (no row labels).
+    // 要約ではフッターと同じ形式でアイコンと値を並べ、行ラベルは付けない。
     expect(output).toContain(
       `Selected: ${figures.contextWindow} 200K · ${figures.thinkingEffort} Max (Default)`,
     );
@@ -245,6 +246,7 @@ describe('ModelOptionsSelector', () => {
 
     const lines = lastFrame().split('\n');
     // Value lines (below each title) carry the triangle switch controls.
+    // 各見出しの下にある値の行に、切り替え用の三角記号を表示する。
     const valueLines = lines.filter(
       (line) =>
         line.includes(figures.triangleLeft) &&
@@ -314,11 +316,14 @@ describe('ModelOptionsSelector', () => {
     expect(output).toContain('Thinking Effort');
     expect(output).not.toContain('Fast');
     // Non-provided options fall back to defaults.
+    // 指定されていない選択肢には既定値を使う。
     expect(output).toContain('Default');
     // Every row shows a short description, regardless of selection.
+    // 選択中かどうかにかかわらず、すべての行に短い説明を表示する。
     expect(output).toContain('Maximum context length the model reads at once.');
     expect(output).toContain('How much the model thinks before replying.');
     // No row is switchable, so no triangle switch controls appear anywhere.
+    // 切り替えられる行がないため、どの行にも切り替え用の三角記号を表示しない。
     expect(output).not.toContain(figures.triangleLeft);
     expect(output).not.toContain(figures.triangleRight);
     unmount();
@@ -331,6 +336,7 @@ describe('ModelOptionsSelector', () => {
           key: 'mixed',
           display_name: 'Mixed',
           // Switchable effort, but a single fixed context window.
+          // 推論の強度は切り替えられるが、コンテキストウィンドウは1種類で固定する。
           efforts: ['low', 'high'],
           default_effort: 'low',
           available_context_windows: [200_000],
@@ -344,6 +350,7 @@ describe('ModelOptionsSelector', () => {
 
     const lines = lastFrame().split('\n');
     // The value (with triangle controls) sits on the line below each title.
+    // 値と切り替え用の三角記号は各見出しの下の行に置く。
     const valueLineBelow = (label: string) => {
       const titleIndex = lines.findIndex((line) => line.includes(label));
       expect(titleIndex).toBeGreaterThanOrEqual(0);
@@ -352,6 +359,7 @@ describe('ModelOptionsSelector', () => {
     const contextValueLine = valueLineBelow('Context Window');
     const effortValueLine = valueLineBelow('Thinking Effort');
     // Fixed context window: no controls. Switchable effort: triangles present.
+    // 固定のコンテキストウィンドウには操作記号がなく、切り替え可能な推論の強度には三角記号がある。
     expect(contextValueLine).not.toContain(figures.triangleLeft);
     expect(contextValueLine).not.toContain(figures.triangleRight);
     expect(effortValueLine).toContain(figures.triangleLeft);
@@ -488,6 +496,7 @@ describe('ModelOptionsSelector', () => {
     expect(lastFrame()).toContain(figures.triangleRight);
     expect(lastFrame()).not.toContain('Disable thinking for this model');
     // On/off toggle models use the "whether" wording, not "how much".
+    // オン・オフだけを選ぶモデルでは、程度を尋ねず、有効にするかどうかを示す説明を使う。
     expect(lastFrame()).toContain('Whether the model thinks before replying.');
     expect(lastFrame()).not.toContain('How much the model thinks');
 

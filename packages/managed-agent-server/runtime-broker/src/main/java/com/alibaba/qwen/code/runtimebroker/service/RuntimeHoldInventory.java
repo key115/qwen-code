@@ -24,6 +24,16 @@ import java.util.Set;
  * service keeps the admission, tenant resolution and error-mapping
  * boundary; this class owns the durable pagination and the release filter,
  * and has no lifecycle of its own.
+ *
+ * Harness セッションの永続的な保持一覧。クローズ時になおドレインが必要な Runtime セッション ID
+ * を扱う。終端かどうかを問わず保持行（バックグラウンドの Shell プロセスや Monitor の監視）が存在
+ * し、Runtime セッションの解放が永続記録されていないものが対象である。実行の終了や監視の停止で
+ * 保持行が確定しても、それだけでは義務は解消されず、セッションの RELEASED 記録を必要とする。
+ * 読み取り専用で、再起動後に再読み込みした Harness は、クローズに伴うドレインの義務を復元する
+ * ために照会する。照会でその義務を解消することはない（#13930 R1-2）。ツールによる保持の部分
+ * として RuntimeBrokerService から分離した。受付、テナントの解決、エラーの変換は引き続きサービス
+ * が行い、このクラスは永続化した状態を使うページ送りと解放済みの除外を担当する。
+ * 自身のライフサイクルは持たない。
  */
 final class RuntimeHoldInventory {
     private final ToolExecutionRepository executionRepository;
@@ -63,6 +73,7 @@ final class RuntimeHoldInventory {
         List<String> held = new ArrayList<>();
         for (String runtimeSessionId : candidates) {
             // A missing record is not a durably recorded release either.
+            // 記録が見つからないことも、解放が永続的に記録されたことにはならない。
             if (!released.contains(runtimeSessionId)) {
                 held.add(runtimeSessionId);
             }

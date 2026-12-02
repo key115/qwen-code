@@ -14,6 +14,10 @@ import { createManagedChannelCommand } from './managed-channel-command.js';
 // experimental, explicitly selected entry: `qwen channel start` never picks
 // it, and it drives no model — it routes inbound mail into bound Sessions
 // through the control plane and sends the receipted replies back.
+// #12827 の H5b/H5c。
+// 管理対象経路で使うメールの参照アダプター。
+// 明示的に選ぶ実験的な入口で、qwen channel start が自動で選ぶことはなく、モデルを動かすこともない。
+// 受信メールを制御プレーン経由で登録先の Session に送り、受領確認付きの返信を返す。
 
 export const managedEmailCommand = createManagedChannelCommand({
   command: 'managed-email <name>',

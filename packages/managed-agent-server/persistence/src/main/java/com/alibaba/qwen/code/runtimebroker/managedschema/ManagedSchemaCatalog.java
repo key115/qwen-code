@@ -23,7 +23,7 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.regex.Pattern;
 
-/** Catalog validation derived from the one canonical DDL resource. */
+/** Catalog validation derived from the one canonical DDL resource. （唯一の正本である DDL リソースから導出した条件によってカタログを検証する。） */
 final class ManagedSchemaCatalog {
     private static final Pattern SHAPE_TOKEN = Pattern.compile(
             "'(?:[^']|'')*'|[a-zA-Z_][a-zA-Z0-9_]*|[0-9]+|>=|<=|<>|!=|[()=+*/<>-]");
@@ -582,6 +582,8 @@ final class ManagedSchemaCatalog {
     // MariaDB stores a bare FALSE/TRUE in a generation expression or check
     // clause as 0/1, while MySQL keeps the keyword, so boolean literals
     // compare numerically.
+    // MariaDB では生成式や CHECK 句の単独の FALSE と TRUE が 0 と 1 で保存されるが、MySQL はキーワード
+    // を保持する。このため真偽値リテラルは数値として比較する。
     private static List<String> numericBooleans(List<String> tokens) {
         return tokens.stream().map(token -> switch (token) {
             case "false" -> "0";

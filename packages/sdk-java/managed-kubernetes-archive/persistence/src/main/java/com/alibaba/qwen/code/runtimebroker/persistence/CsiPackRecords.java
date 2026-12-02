@@ -13,6 +13,13 @@ import java.sql.SQLException;
  * bytes are absent and no pack can supply them (no bundle, or a bundle without a configured object
  * store), or when they fail verification: callers stay fail-closed by requiring a non-null result
  * with their own admission exception.
+ *
+ * CSI ジャーナル行の record_bytes を取得する。コンパクションで SQL の BLOB が
+ * 削除されていれば、公開済みのジャーナルパックから取得する。行内の record_digest
+ * と byte_length は削除後も残るため、取得したバイト列を必ず両方と照合する。
+ * バイト列がなくパックからも取得できない場合（バンドルがない場合、またはバンドルに
+ * オブジェクトストアが設定されていない場合）や、検証に失敗した場合は null を返す。
+ * 呼び出し元は null 以外の結果を要求し、取得できなければ固有の例外を出して受け付けない。
  */
 final class CsiPackRecords {
     private CsiPackRecords() {
@@ -24,6 +31,9 @@ final class CsiPackRecords {
         if (bytes == null) {
             // A storeless bundle cannot supply evicted bytes; return null instead of letting
             // resolveBytes' store() throw 501, so the caller raises its own admission exception.
+            // ストアのないバンドルからは削除済みのバイト列を取得できない。
+            // resolveBytes が呼ぶ store() で 501 を発生させずに null を
+            // 返し、呼び出し元が受け入れ判定用の例外を出せるようにする。
             if (packs == null || !packs.hasObjectStore()) {
                 return null;
             }

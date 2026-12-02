@@ -50,6 +50,11 @@ public final class RuntimeBrokerAuthenticationFilter extends OncePerRequestFilte
             // Broker consumes raw JSON in its bounded executor. Suppress the
             // servlet multipart resolver, which would otherwise read the body
             // eagerly on the shared connector thread.
+            //
+            // 日本語
+            // Broker はサイズ制限のあるエグゼキューターで生の
+            // JSON を処理する。共用コネクターのスレッドで本文を先読みしないよう、
+            // サーブレットのマルチパートリゾルバーを無効にする。
             chain.doFilter(new HttpServletRequestWrapper(request) {
                 @Override
                 public String getContentType() {

@@ -12,6 +12,7 @@ import { afterEach, describe, it, expect, vi } from 'vitest';
 import { makeFakeConfig } from '@qwen-code/core';
 
 // Mock the commandUtils to control isSlashCommand behavior
+// isSlashCommand の動きを制御できるよう、commandUtils をテスト用に差し替える。
 vi.mock('../../utils/commandUtils.js', () => ({
   isSlashCommand: vi.fn((text: string) => text.startsWith('/')),
 }));

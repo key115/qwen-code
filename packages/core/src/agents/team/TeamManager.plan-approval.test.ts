@@ -88,7 +88,7 @@ describe('TeamManager plan approval requests', () => {
       h.teamManager.requestPlanApproval({ teammateName, plan: 'Plan' }),
     ).rejects.toThrow(error);
 
-  /** Attaches a spy leader callback, then files a request for `planner`. */
+  /** Attaches a spy leader callback, then files a request for `planner`. （リーダーのコールバックをスパイで監視し、`planner` のための要求を提出します。） */
   function request(
     h: TeamCoordinationHarness,
     extra: Partial<TeamPlanApprovalRequest> = {},

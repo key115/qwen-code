@@ -21,6 +21,8 @@ const SUGGESTIONS: PermissionUpdate[] = [
   // The mode change a write-tool prompt appends at the end of the list. The
   // settlement must remember it together with the rule, which is why the
   // scope — not a single pre-mapped update — travels to the store.
+  // 書き込みツールのプロンプトが一覧の末尾に追加するモード変更。
+  // 応答の確定時にこの変更をルールとともに記憶する必要があるため、単一の変換済み更新ではなく、対象範囲をストアに渡す。
   {
     type: 'setMode',
     destination: 'session',

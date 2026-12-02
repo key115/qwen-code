@@ -68,13 +68,15 @@ export function useSuspend({
 
       if (shouldUseAlternateScreen) {
         // Leave alternate buffer before suspension so the shell stays usable.
+        // 一時停止前に代替画面バッファから抜け、シェルを操作できる状態に保つ。
         exitAlternateScreen();
         enableLineWrapping();
         writeToStdout('\x1b[2J\x1b[H');
       }
 
       // Cleanup before suspend.
-      writeToStdout('\x1b[?25h'); // Show cursor
+      // 一時停止前の後始末。
+      writeToStdout('\x1b[?25h'); // Show cursor（カーソルを表示する。）
       disableMouseEvents();
       cleanupTerminalOnExit();
 
@@ -86,6 +88,7 @@ export function useSuspend({
       const onResume = () => {
         try {
           // Restore terminal state.
+          // 端末の状態を復元する。
           if (process.stdin.isTTY) {
             process.stdin.setRawMode(true);
             process.stdin.resume();
@@ -100,13 +103,15 @@ export function useSuspend({
           }
 
           terminalCapabilityManager.enableSupportedModes();
-          writeToStdout('\x1b[?25l'); // Hide cursor
+          writeToStdout('\x1b[?25l'); // Hide cursor（カーソルを隠す。）
           if (shouldUseAlternateScreen) {
             enableMouseEvents();
           }
 
           // Repaint and frame-buffer reset are handled by Ink.handleResume,
           // which runs on every SIGCONT (this path + external kill -CONT).
+          // 再描画とフレームバッファのリセットは Ink.handleResume が担当する。
+          // この経路からの再開でも、外部の kill -CONT でも、SIGCONT を受けるたびに実行される。
         } finally {
           if (onResumeHandlerRef.current === onResume) {
             onResumeHandlerRef.current = null;

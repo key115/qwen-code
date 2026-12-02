@@ -1,6 +1,6 @@
 package com.alibaba.qwen.code.daemon;
 
-/** Cursor and epoch used to open one Hosted Harness SSE stream. */
+/** Cursor and epoch used to open one Hosted Harness SSE stream. （Hosted Harness の SSE ストリーム 1 本を開くときのカーソルと epoch。） */
 public final class StreamHarnessEvents {
     private final HarnessSessionRef session;
     private final Long lastEventId;
@@ -61,6 +61,12 @@ public final class StreamHarnessEvents {
          * wins — including 0, which asks for a replay from the beginning;
          * only an omitted cursor falls back to the session ref's watermark,
          * so the epoch fence stays on by default.
+         *
+         * 日本語
+         * このイベント ID の直後からストリームを再開する。明示した
+         * カーソルは常に優先し、先頭からの再生を要求する 0 も
+         * 有効である。カーソルを省略した場合だけセッション参照の
+         * ウォーターマークを使うため、既定で epoch の照合が働く。
          */
         public Builder lastEventId(long lastEventId) {
             this.lastEventId = lastEventId;
@@ -77,6 +83,12 @@ public final class StreamHarnessEvents {
          * snapshot frame is produced only by the primary daemon transport;
          * the hosted events route does not read this parameter, so the
          * switch is parsed-compatibly ignored there.
+         *
+         * 日本語
+         * ストリーム要求に snapshot クエリーパラメーターを追加する。
+         * スナップショットフレームを生成するのは主デーモンの
+         * 通信経路だけである。Hosted 側のイベント経路もこの指定を
+         * 受け付けるが、パラメーターを読み取らないため挙動は変わらない。
          */
         public Builder snapshot(boolean snapshot) {
             this.snapshot = snapshot;

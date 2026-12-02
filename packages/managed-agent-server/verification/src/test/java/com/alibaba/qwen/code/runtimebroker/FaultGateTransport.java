@@ -18,6 +18,13 @@ import java.util.concurrent.CompletionStage;
  * derived from the Runtime Session ID, then activates the Session's gate.
  * Release closes provider admission before that gate. These calls use
  * {@link HttpRuntimeTransport}, with its receipt checks.
+ *
+ * 障害ゲートの Broker が使う Runtime 通信層。セッションのライフサイクルとツール操作には本番の
+ * HTTP 通信層を使う。MANAGED 配置の取得処理は、Managed Agent Server の Workspace 通信層（W0c-3）
+ * が認可とストレージ所有権を検査した後に行う処理を模す。Runtime セッション ID から導出した操作
+ * ID でセッションのコンテキストを設定し、次にそのセッションのゲートを有効にする。解放では、
+ * このゲートよりも先にプロバイダーの受付を閉じる。これらの呼び出しは、受領記録を検査する
+ * HttpRuntimeTransport を使う。
  */
 public final class FaultGateTransport implements RuntimeTransport {
     private final HttpRuntimeTransport runtime;

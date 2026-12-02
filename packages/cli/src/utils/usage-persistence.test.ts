@@ -117,6 +117,9 @@ describe('persistSessionUsageOnClose', () => {
       persistSessionUsageOnClose(makeConfig('/proj/a'), 'sess-a');
       uiTelemetryService.removeSession('sess-a');
       // Second close attempt must not write a duplicate record.
+      //
+      // 日本語
+      // 2 回目の終了処理で同じレコードを書いてはいけない。
       persistSessionUsageOnClose(makeConfig('/proj/a'), 'sess-a');
 
       const records = readRecords();
@@ -146,6 +149,9 @@ describe('persistSessionUsageOnClose', () => {
       });
 
       // Concurrent session B retains its own live bucket and run start clock.
+      //
+      // 日本語
+      // 並行するセッション B では、そのセッションの現在の集計と実行開始時刻が保持される。
       vi.advanceTimersByTime(4_000);
       const closeB = new Date('2026-11-27T10:00:09.000Z');
       persistSessionUsageOnClose(makeConfig('/proj/b'), 'sess-b');
@@ -186,11 +192,18 @@ describe('persistSessionUsageOnClose', () => {
 
     // Simulate ACP /clear in sess-a: persist and reset only sess-a-orig, then
     // rotate to sess-a-rotated and record post-clear activity.
+    //
+    // 日本語
+    // sess-a で ACP の /clear を実行した状況を再現する。sess-a-orig だけを永続化してリセットし、
+    // sess-a-rotated に切り替えて消去後のアクティビティを記録する。
     persistSessionUsageOnClose(makeConfig('/proj/a'), 'sess-a-orig');
     uiTelemetryService.resetSession('sess-a-orig');
     uiTelemetryService.resetSession('sess-a-rotated');
 
     // Sibling sess-b must still hold its pending live bucket untouched.
+    //
+    // 日本語
+    // 並行する sess-b の保存前の集計には手を加えない。
     expect(
       uiTelemetryService.getLiveMetricsForSession('sess-b')?.models['qwen-max']
         ?.tokens.total,
@@ -202,11 +215,17 @@ describe('persistSessionUsageOnClose', () => {
     );
 
     // Closing the registry entry finalizes both the original and rotated ids.
+    //
+    // 日本語
+    // レジストリの項目を閉じると、元の ID と切り替え後の ID の両方を確定する。
     for (const id of ['sess-a-orig', 'sess-a-rotated']) {
       persistSessionUsageOnClose(makeConfig('/proj/a'), id);
       uiTelemetryService.removeSession(id);
     }
     // Closing sibling sess-b writes its own record intact.
+    //
+    // 日本語
+    // 並行する sess-b を閉じると、そのセッションのレコードをそのまま書き込む。
     persistSessionUsageOnClose(makeConfig('/proj/b'), 'sess-b');
     uiTelemetryService.removeSession('sess-b');
 

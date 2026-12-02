@@ -27,6 +27,7 @@ export interface InputFrameProps {
   active?: boolean;
   width?: InputFrameWidth;
   /** Optional label embedded at the right end of the top border. */
+  // 上の枠線の右端に埋め込む任意のラベル。
   title?: string;
 }
 
@@ -35,6 +36,8 @@ export interface InputFrameProps {
  * or permission mode. The semantic input border keeps compatibility with the
  * previous theme input color while the component itself remains transparent.
  */
+// プロンプトの状態や権限モードと独立して、共通の入力枠の色を決定する。
+// 用途別の入力枠色は従来のテーマの入力色との互換性を維持し、コンポーネント本体は透明に保つ。
 export function resolveInputFrameColor(
   terminalBg: string,
   isLowColor: boolean,
@@ -58,6 +61,8 @@ export function resolveInputFrameColor(
  * The single visual surface for standalone text inputs. It intentionally does
  * not expose background or per-callsite border overrides.
  */
+// 独立したテキスト入力欄に共通の外観を提供する。
+// 背景色や呼び出し元ごとの枠線の上書きは意図的に指定できない。
 export function InputFrame({
   children,
   active = true,
@@ -72,9 +77,14 @@ export function InputFrame({
   // The label uses the accent color so it reads as a name rather than as part
   // of the line; the renderer still dims it with the border when inactive.
   // Read outside the memo so a theme switch refreshes the label color.
+  // ラベルが枠線の一部ではなく名前として読めるよう、アクセント色を使う。
+  // 非アクティブ時は描画側が枠線とともに淡くする。
+  // テーマが切り替わると色も更新されるよう、メモ化の外で読む。
   const labelColor = theme.text.accent;
   // Memoised: Ink compares style values shallowly, so a fresh object on every
   // render would mark the prompt box dirty on each keystroke.
+  // Ink はスタイルを浅く比較するのでメモ化する。
+  // 毎回新しいオブジェクトを渡すとキー入力のたびにプロンプトの枠が再描画対象になる。
   const borderText = useMemo<InputFrameBorderText>(
     () =>
       title
@@ -100,6 +110,7 @@ export function InputFrame({
       borderBottom={!isScreenReaderEnabled}
       borderColor={borderColor || undefined}
       // Dim while unfocused so focus is legible at a glance, not just by hue.
+      // フォーカスが外れたら淡く表示し、色相の違いだけに頼らず状態を見分けられるようにする。
       borderDimColor={!active}
       borderText={borderText}
       width={width}

@@ -227,6 +227,8 @@ class QwenHostedMcpManagementAttachmentTest {
             // The re-take keys on the code, not the bare status: the same 409
             // also carries a closing gate, a full cold-open slot and a wedged
             // teardown, which must reach the caller instead of loading again.
+            // 引き継ぎ直しはステータスだけでなくコードで判断する。同じ 409 が終了中、コールドオープン枠の
+            // 不足、終了処理の行き詰まりも示すため、これらは再び読み込まず呼び出し元に伝える必要がある。
             when(conflict.getErrorCode()).thenReturn("hosted_session_already_attached");
             error = conflict;
         }

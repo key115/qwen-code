@@ -27,6 +27,19 @@
 //!
 //! WARNING: this performs a real left-click/tap at the target window's center.
 //! Pick a target where a center click is harmless, or pass an explicit pid.
+//!
+//! ウィンドウの重なり順の逆転を検出するハーネスと、Track A のバックグラウンド入力の検証。
+//!
+//! バックグラウンドウィンドウを操作した瞬間に、対象がユーザーの
+//! 前面ウィンドウより上に浮かぶことがあるかを測定する。
+//!
+//! 同じバックグラウンドウィンドウに対する二つの入力方式を比較する。
+//!
+//! 候補ウィンドウ、基準ウィンドウと対象ウィンドウ、位置を整えるための
+//! 2秒のカウントダウン、各入力方式で前後関係が変わった回数の順に出力する。
+//!
+//! 注意。このテストは対象ウィンドウの中心で実際に左クリックまたはタップする。
+//! 中心をクリックしても影響のないウィンドウを選ぶか、明示的に PID を指定する。
 
 #[cfg(target_os = "windows")]
 fn main() {
@@ -63,9 +76,13 @@ mod probe {
     };
 
     // ---- z-order helpers ----------------------------------------------------
+    // ── ウィンドウの重なり順を扱うヘルパー ──
 
     /// Walk the top-level z-order from the top; return true if `a` is above `b`.
     /// None if either isn't found in the walk.
+    ///
+    /// トップレベルウィンドウの重なり順を最前面からたどり、
+    /// `a` が `b` より上なら真を返す。どちらかが見つからなければ None。
     unsafe fn is_above(a: HWND, b: HWND) -> Option<bool> {
         let mut h = GetTopWindow(None).ok()?;
         loop {
@@ -89,6 +106,8 @@ mod probe {
     }
 
     /// Sample the z-order for `dur`, counting flashes of `target` over `baseline`.
+    ///
+    /// `dur` の間、重なり順を調べ、`target` が `baseline` の上に一時的に出た回数を数える。
     fn poll(baseline: usize, target: usize, dur: Duration) -> PollResult {
         let baseline = HWND(baseline as *mut _);
         let target = HWND(target as *mut _);
@@ -114,6 +133,7 @@ mod probe {
     }
 
     // ---- actuators ----------------------------------------------------------
+    // ── 入力を実行する部分 ──
 
     /// Control: the existing flash path — SetForegroundWindow swap + SendInput.
     fn actuate_sendinput_swap(target: usize, x: i32, y: i32) {
@@ -196,6 +216,7 @@ mod probe {
     }
 
     // ---- window discovery ----------------------------------------------------
+    // ── ウィンドウの検出 ──
 
     unsafe extern "system" fn collect(hwnd: HWND, lparam: LPARAM) -> BOOL {
         let v = &mut *(lparam.0 as *mut Vec<HWND>);
@@ -235,6 +256,7 @@ mod probe {
         let t = target.0 as usize;
         let poller = thread::spawn(move || poll(b, t, Duration::from_millis(1200)));
         thread::sleep(Duration::from_millis(120)); // let poller establish "baseline on top"
+                                                   // 基準ウィンドウが最前面だと監視処理が確認できるよう待つ。
         let _ = (x, y);
         actuate();
         let r = poller.join().unwrap();
@@ -266,6 +288,7 @@ mod probe {
         let fg = unsafe { GetForegroundWindow() };
 
         // Candidate = visible, titled, not the current foreground, not shell.
+        // 候補は表示中でタイトルがあり、現在の最前面ウィンドウでもシェルでもないもの。
         let preferred = ["chrome", "msedge", "firefox", "notepad", "wpf", "soffice"];
         let candidates: Vec<HWND> = wins
             .iter()
@@ -349,6 +372,8 @@ mod probe {
         }
         if mode == "both" || mode == "inject" {
             // re-read baseline: control may have left fg elsewhere; refocus check
+            // 基準ウィンドウを読み直す。対照用の操作で前面が
+            // 変わった可能性があるため、フォーカスを再確認する。
             let base2 = unsafe { GetForegroundWindow() };
             run_trial("inject", base2, target, x, y, || {
                 if let Err(e) = actuate_touch_inject(x, y) {

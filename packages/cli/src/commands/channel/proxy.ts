@@ -12,6 +12,10 @@ import { loadUndici } from '../../utils/load-undici.js';
  * Async because undici loads behind a dynamic import to keep it out of the
  * eager startup closure (issue #7264).
  */
+// チャネルサービスのプロセス用にプロキシ設定を解決・適用する。
+// 通常の CLI は loadCliConfig、Config のコンストラクター、setGlobalDispatcher の順で適用するが、チャネルのランタイムは loadCliConfig を呼ばない。
+// 同じ解決方法を再現し、fetch 以外を使うアダプターも設定できるよう確定した URL を返す。
+// 起動直後の依存に入れないよう undici を動的に読み込むため、処理は非同期（#7264）。
 export async function resolveProxy(
   cliProxy?: string,
   settingsProxy?: string,

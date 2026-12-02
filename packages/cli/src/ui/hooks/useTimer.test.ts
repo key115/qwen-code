@@ -131,7 +131,7 @@ describe('useTimer', () => {
     expect(result.current).toBe(3);
 
     rerender({ isActive: false, resetKey: 0 });
-    expect(result.current).toBe(3); // Time should be preserved when timer becomes inactive
+    expect(result.current).toBe(3); // Time should be preserved when timer becomes inactive（タイマーを無効にしたときも経過時間が保持されるはずです。）
 
     // Now make it active again, it should reset to 0
     rerender({ isActive: true, resetKey: 0 });

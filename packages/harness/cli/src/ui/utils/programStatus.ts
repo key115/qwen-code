@@ -12,6 +12,9 @@
  * or a session title the user set explicitly. Prompt text and model output
  * never leave the TUI through this channel.
  */
+// セッションの状態を OSC 7501 のプログラム状態レコードに対応付ける。
+// プライバシーのため msg に含めるのは定型句、エラーの先頭行、またはユーザーが明示したセッション名だけ。
+// この経路でプロンプトやモデルの出力を TUI の外に出すことはない。
 
 import {
   ASK_USER_TOOL_NAME,
@@ -34,16 +37,21 @@ export interface ProgramStatusBlocker {
 }
 
 /** Everything that can hold the session waiting for the user. */
+// ユーザー入力を待つ原因になり得るすべての状態。
 export interface ProgramStatusBlockerInput {
   /** The session gate is waiting for the user. */
+  // セッションの開始条件についてユーザーの応答を待っている。
   signInRequired: boolean;
   /** An MCP / provider authentication consent prompt is open. */
+  // MCP またはプロバイダー認証への同意を求めるプロンプトが開いている。
   authConsentPending: boolean;
   pendingHistoryItems: HistoryItemWithoutId[];
   /** Tool names of prompts in the permission queue. */
+  // 権限待ちキュー内のプロンプトに対応するツール名。
   permissionQueueToolNames: readonly string[];
   commandConfirmationPending: boolean;
   /** Folder trust, MCP approval, extension update, peer inbound, ... */
+  // フォルダーの信頼、MCP の承認、拡張機能の更新、ピアからの受信など。
   otherApprovalPending: boolean;
 }
 
@@ -57,6 +65,7 @@ export const PROGRAM_STATUS_MESSAGES = {
 } as const;
 
 /** Highest-priority reason the session is waiting for the user, if any. */
+// ユーザーの応答待ちの理由があれば、最も優先度の高いものを返す。
 export function getProgramStatusBlocker(
   input: ProgramStatusBlockerInput,
 ): ProgramStatusBlocker | undefined {
@@ -102,10 +111,12 @@ export function getProgramStatusBlocker(
 export interface MainProgramStatusInput {
   streamingState: StreamingState;
   /** Prompts waiting in the input queue. */
+  // 入力キューで待機中のプロンプト。
   queued: boolean;
   blocker: ProgramStatusBlocker | undefined;
   lastTurnEnd: TurnEnd;
   /** A title the user set explicitly (`/rename`, resumed custom title). */
+  // /rename や再開したセッションのカスタム名など、ユーザーが明示的に付けたタイトル。
   customSessionTitle?: string;
 }
 
@@ -114,6 +125,8 @@ function firstLine(text: string): string {
 }
 
 /** The root record. Blocked outranks working, which outranks the last turn. */
+// ルートレコード。
+// 処理停止を作業中より優先し、作業中を最後のターンの状態より優先する。
 export function toMainProgramStatus(
   input: MainProgramStatusInput,
 ): ProgramStatus {
@@ -139,6 +152,7 @@ const SUBAGENT_TASK_TYPES = new Set<UnifiedTask['type']>([
 export const MAX_SUBAGENT_RECORDS = 32;
 
 /** Child records for background agents, teammates and workflows. */
+// バックグラウンドのエージェント、チームメンバー、ワークフローの子レコード。
 export function toSubagentProgramStatuses(
   tasks: readonly UnifiedTask[],
 ): Array<ProgramStatus & { id: string }> {
@@ -165,9 +179,12 @@ export function toSubagentProgramStatuses(
 }
 
 /** Root key in the sent-record map. The root report itself carries no id. */
+// 送信済みレコードの対応表で使うルートのキー。
+// ルートの報告そのものには ID を付けない。
 export const ROOT_RECORD_KEY = '';
 
 /** Encodes the wanted records as key → full escape sequence. */
+// 出力したいレコードを、キーと完全なエスケープシーケンスの対応表に符号化する。
 export function encodeProgramStatusRecords(
   main: ProgramStatus,
   subagents: ReadonlyArray<ProgramStatus & { id: string }>,

@@ -40,6 +40,20 @@
 // The two captures' NEW-side line numbers are comparable because both end at
 // the same head commit. That is the only cross-capture fact this needs, and it
 // is the one fact that was never in doubt.
+// PR 自身の差分を、基準点からの変更範囲に絞る。
+// 以前は anchor..head を別に取得してレビュー対象として公開し、その各ハンクが PR 自身の base..head 差分にもあると後から証明しようとしていた。
+// GitHub のPR差分に表示されない行へコメントを付けると422になり、一括の Create Review 呼び出し全体が失敗するためである。
+// 手書きの照合では二つの unified diff を突き合わせ、行数を省略した見出し、削除の接合位置、情報が失われる UTF-8 デコード、ハンク間での同じ行の再利用、位置を無視した内容一致などが漏れた。
+// 6回のレビューで毎回、前の指摘を直しても別の漏れが見つかり、いずれも増分側だけにある箇所が対象に紛れるという問題だった。
+// そこでPR差分から対象を組み立てる。
+// 増分側は基準点以降の変更後の行範囲を知るためだけに読み、公開する文は完全な差分のハンクから取る。
+// これで表示する全行が GitHub にも存在し、この種類の不具合と専用の二つの拒否理由を取り除ける。
+// 完全な差分のどのハンクに対応するか判断できない場合も、安全側に倒す。
+// 新しい側の行範囲が重なり、その側の接合位置を基準に変更行を共有するハンクがなければ、差し戻しで変更が相殺された可能性と Myers の整列位置がずれた可能性を、独立に表示した二つの差分だけでは区別できない。
+// そこで節全体を出す。
+// 広めに含めれば GitHub が表示する行を再確認するだけだが、取りこぼすと台帳が未確認の変更を確認済みにしてしまう。
+// 両方とも同じ head コミットで終わるので、新しい側の行番号は比較できる。
+// 取得結果をまたいで必要なのは、この確かな事実だけである。
 
 import { parseDiff } from './diff-plan.js';
 
@@ -63,6 +77,12 @@ import { parseDiff } from './diff-plan.js';
  * be a change the two captures position disjointly, so the join fails closed
  * for it — the section is emitted whole, never dropped.
  */
+// 基準点以降の変更に重なる、PR 自身のハンクを返す。
+// fullBytes は GitHub が表示する base..head、deltaBytes は anchor..head で、後者は変更後の範囲だけを読み、そのバイトを結果には含めない。
+// 絞る対象が決まらないときは null で、呼び出し側がもともとレビューするはずだった全範囲を保つ。
+// どちらかがデコード不能な場合、増分のパスが完全な差分にない場合（指摘を受けて変更を取り消し base..head からファイルが消えた場合など）、リネーム検出のずれで同じ変更に別のキーが付いた場合を同じ扱いにする。
+// 一方、増分の行範囲が完全な差分のハンクに当たらないときは null にしない。
+// 変更の相殺か、整列位置の違いか判断できないので、該当の節全体を出し、変更を捨てない。
 export function narrowToDelta(
   fullBytes: Buffer,
   deltaBytes: Buffer,
@@ -74,6 +94,7 @@ export function narrowToDelta(
 }
 
 /** A parsed section of the full capture, as `parseDiff` reads it. */
+// parseDiff が読み取った、完全な差分の一つの節。
 type FullSection = ReturnType<typeof parseDiff>['files'][number];
 
 /**
@@ -85,16 +106,27 @@ type FullSection = ReturnType<typeof parseDiff>['files'][number];
  * of. Keeping one selection means the widening cannot re-derive a set the
  * refusals above already ruled out.
  */
+// 結果を組み立てる前の絞り込みの判断を公開する。
+// 実際の範囲には、変更対象を直接インポートしている未変更ファイルまで加わることがある。
+// その拡張も同じ条件の検査を通り、同じ節を使う必要がある。
+// 選択処理を共有し、上記で拒否した集合を拡張側が独自に計算し直すのを防ぐ。
 export interface NarrowSelection {
   /** The full capture's sections, in the order it rendered them. */
+  // 完全な差分の各節を、元の表示順で保持する。
   readonly sections: readonly FullSection[];
   /** The full capture, decoded — the text every emitted line comes from. */
+  // デコード済みの完全な差分。
+  // 結果の各行はすべてこのテキストから取る。
   readonly fullText: string;
   /** Paths the delta touched. Every one is carried by the full capture. */
+  // 増分で変更されたパス。
+  // どれも完全な差分に存在する。
   readonly touched: ReadonlySet<string>;
 }
 
 /** The guard-and-select half of `narrowToDelta`. Null for the same reasons. */
+// narrowToDelta のうち、条件の検査と対象選択を行う部分。
+// 同じ理由で null を返す。
 export function selectNarrowing(
   fullBytes: Buffer,
   deltaBytes: Buffer,
@@ -109,6 +141,13 @@ export function selectNarrowing(
   // can collide with a legitimate U+FFFD path the full capture carries and
   // select hunks of a file that never changed since the anchor. Such a round
   // keeps the full range, which is the original bytes untouched.
+  // バイト列を受け取り、バイト列で返す。
+  // 選択は parseDiff が読むデコード済みテキストを使うので、UTF-8 として忠実に復元できない差分は組み直せない。
+  // 再エンコードすると Git が出していないバイトを書き、diffSha256 が誰も取得していないファイルを指してしまう。
+  // デコードエラーを拒否すれば、比較用の同サイズの再エンコード済みコピーは不要。
+  // この検査は両側で行う。
+  // 不正なパスのバイトを U+FFFD に置き換えた増分は、完全な差分に実在する U+FFFD を含む別パスと衝突し、基準点以降に変わっていないファイルのハンクを選び得る。
+  // その場合は元のバイト列の全範囲をそのまま使う。
   const decode = (bytes: Buffer): string | null => {
     try {
       return new TextDecoder('utf-8', {
@@ -136,6 +175,9 @@ export function selectNarrowing(
    * ordinary rather than a special case: it touches the path, so its section
    * is emitted, exactly like any other.
    */
+  // 増分が変更したすべてのパスを、行範囲ではなく集合として持つ。
+  // 現在の絞り込みはファイル単位なので、今回そのパスに触れたかだけを判定する。
+  // モード変更、名前だけの変更、バイナリ置き換えなどハンクのない節も、他と同じく対象パスなら節を出す。
   const touched = new Set(delta.files.map((f) => f.path));
 
   // The two captures can key the same change differently whenever git's
@@ -146,6 +188,10 @@ export function selectNarrowing(
   // the full range, which still displays it.
   //
   // Shape one: a delta path the full capture does not carry at all.
+  // Git が二つの範囲で異なるリネーム判定をすると、同じ変更に別のキーが付き得る。
+  // base..head は中間ツリーを含まない2ツリー間の差分である。
+  // どちらのずれ方でも、PRに表示されている変更が公開範囲から黙って落ちるため、絞り込みを見送り、変更が見える全範囲を維持する。
+  // 一つ目は増分のパスが完全な差分にまったくない場合。
   const fullPaths = new Set(full.files.map((f) => f.path));
   for (const p of touched) {
     if (!fullPaths.has(p)) return null;
@@ -155,6 +201,9 @@ export function selectNarrowing(
   // path, which the full capture also carries (as a plain addition), while
   // the rename's deletion half sits under the OLD path, keyed only in the
   // full capture.
+  // 二つ目は、完全な差分で同じリネームとして記録されていない場合。
+  // 増分のキーである新パスは完全な差分にも単なる追加として登場するため、パスの有無では検出できない。
+  // リネームの削除側に対応する旧パスは完全な差分だけがキーとして持つ。
   const fullRenames = new Map<string, string>();
   for (const f of full.files) {
     if (f.renameFrom !== undefined) fullRenames.set(f.path, f.renameFrom);
@@ -193,6 +242,17 @@ export function selectNarrowing(
   // of that file's PR hunks, not only the ones that moved since the anchor.
   // The saving incremental review exists for is the untouched files — a round
   // touching 2 of 40 reviews 2 — and that is untouched by this.
+  // 選んだハンクだけではなく、節全体を使う。
+  // 二つの差分は重複する内容を独立した Myers 法で整列するので、同じ編集が属するハンクは一致するとは限らない。
+  // 連続する空行、反復する import、再生成した表などでは、片方が列の冒頭、もう片方が末尾に編集を割り当て得る。
+  // 4回のレビューで位置のずれを直すたび別のケースが現れた。
+  // 任意の内容に対し二つの整列結果のハンクを照合するのは、以前の包含判定と同じく推定にすぎない。
+  // ハンクを落としても effective: true と報告し、台帳が head を次の基準点に認定して、その変更がどのラウンドでも確認されなくなるため、以前より影響も大きかった。
+  // 一方、変更が属するファイルの同一性は、上記のパスとリネームの検査で不確かな場合に拒否できる。
+  // そこで対象はファイル単位とし、増分で変更した節を丸ごと残し、それ以外を外す。
+  // 残った節の変更は取りこぼさず、出力各行は PR 自身の差分にもある。
+  // 変更ファイル内では基準点以来動いていないハンクも再確認するが、負担はそのファイル内に限られる。
+  // 増分レビューの主な節約は未変更ファイルを外すことで、40ファイル中2件に変更があれば確認は2件のままである。
   return { sections: full.files, fullText, touched };
 }
 
@@ -202,11 +262,14 @@ export function selectNarrowing(
  * Null when `paths` selects nothing — the same "nothing to narrow to" the
  * caller turns into a full-range round.
  */
+// 指定した節を完全な差分の順序で返す。
+// paths が一つも選ばなければ「絞る対象なし」の null とし、呼び出し側がラウンド全体の範囲に戻す。
 export function assembleSections(
   selection: NarrowSelection,
   paths: ReadonlySet<string>,
 ): Buffer | null {
   // 1-based line numbers throughout, matching `parseDiff`'s own coordinates.
+  // 行番号は parseDiff の座標と同じくすべて1始まり。
   const lines = selection.fullText.split('\n');
   const selected: Array<[number, number]> = [];
   for (const file of selection.sections) {
@@ -219,6 +282,10 @@ export function assembleSections(
   // exceed the argument-count ceiling (~125k lines), and this path exists for
   // exactly the large long-lived PRs that carry such sections. Safe to
   // encode: every line here came from text that decoded cleanly above.
+  // 行範囲全体を展開して一度の push に渡さず、順番に組み立てる。
+  // 一つの節が引数の上限（約12万5千行）を超え得る。
+  // この経路はまさにそうした節を持つ長期の大型PRのためにある。
+  // 各行は上で正しくデコードできたテキスト由来なのでエンコードできる。
   const parts = selected.map(([from, to]) =>
     lines.slice(from - 1, to).join('\n'),
   );

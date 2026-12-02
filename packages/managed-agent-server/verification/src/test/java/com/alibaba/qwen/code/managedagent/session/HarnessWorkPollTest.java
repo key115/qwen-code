@@ -382,6 +382,8 @@ class HarnessWorkPollTest {
         when(harness.claimLoad(any(), any(), any())).thenReturn(Map.of());
 
         // Ingest is off on this instance, so even a full channel poll claims as P1.1 does.
+        // このインスタンスでは取り込みが無効なので、チャネルを完全にポーリングしても P1.1 と同じように
+        // 操作権を取得する。
         work.poll("test-token", channelPoll(new ObjectMapper().readTree("{\"v\":1}"))).get(5, TimeUnit.SECONDS);
 
         verify(placements).claim("t", "released", released, "pod-b", "boot-b", false);

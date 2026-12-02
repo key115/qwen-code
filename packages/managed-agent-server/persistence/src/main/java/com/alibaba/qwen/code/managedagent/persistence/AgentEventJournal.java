@@ -81,7 +81,7 @@ final class AgentEventJournal {
                 limit);
     }
 
-    /** Bounds one tail read's parameter list; larger requests are split. */
+    /** Bounds one tail read's parameter list; larger requests are split. （末尾を1回読み取る際の引数リストの上限。大きい要求は分割する。） */
     private static final int TAIL_BATCH = 500;
 
     Map<SessionKey, Long> findEventTails(Collection<SessionKey> sessions) {
@@ -98,6 +98,8 @@ final class AgentEventJournal {
             }
             // OR equality groups keep the optimizer on an index range scan;
             // a row-constructor IN this wide can fall back to a full table scan.
+            // 等値条件を OR でまとめると、オプティマイザーはインデックスの範囲走査を使い続ける。
+            // この幅の行コンストラクターで IN を使うと、テーブル全体の走査に切り替わる場合がある。
             jdbc.query("SELECT tenant_id, session_id, last_sequence FROM ma_event_stream"
                             + " WHERE stream_kind = 'SESSION' AND stream_id = ''"
                             + " AND ("
@@ -111,6 +113,9 @@ final class AgentEventJournal {
     /**
      * The latest environment event of each Session's latest Turn, in one round trip; the Turns are
      * already loaded, so the turn-row join of the single-session read is implied.
+     *
+     * 各 Session の最新 Turn の最新環境イベントを1往復で取得する。Turn は読み込み済みなので、個別
+     * Session の読取時に使う Turn 行との結合に相当する情報はすでに得られている。
      */
     Map<String, EventRecord> findLatestEnvironmentEvents(
             String tenantId, Map<String, TurnSummary> latestTurns) {
@@ -131,6 +136,8 @@ final class AgentEventJournal {
         arguments.add(tenantId);
         // One row per session: the latest environment event of its latest
         // Turn, selected in SQL instead of shipping every match per pair.
+        // 各 Session について最新 Turn の最新環境イベントを1行返す。組ごとの該当イベントをすべて転送せ
+        // ず、SQL で絞り込む。
         List<EventRecord> rows =
                 jdbc.query(
                         "SELECT " + ManagedSchemaProjection.PUBLIC_EVENT.columns("event") + " FROM ma_public_event event JOIN (SELECT environment.session_id,"
@@ -268,6 +275,8 @@ final class AgentEventJournal {
             String sourceKey) {
         // A locking read sees the latest committed status, where a plain one
         // could still see the snapshot taken before a deletion committed.
+        // ロック付きの読み取りでは最新のコミット済み状態が見える。通常の読み取りは削除コミット前の
+        // スナップショットを見ている可能性がある。
         Optional<SessionRecord> session = jdbc.query(AgentStoreRows.SESSION_WITH_STREAM + " WHERE ma_session.tenant_id = ? AND"
                                         + " ma_session.session_kind = 'PUBLIC' AND"
                                         + " ma_session.session_id = ? FOR UPDATE",
@@ -333,6 +342,8 @@ final class AgentEventJournal {
     // Emptied deltas name nothing, and a delta that continued one now starts
     // a Part of its own, so identities from the first emptied event on are
     // derived again as the rebuilt Items will name them.
+    // 空にした差分は何も指さず、それに続いていた差分は自分の Part を新たに開始する。このため最初に空に
+    // なったイベント以降の識別子を、再構築した Items が使う名前で導出し直す。
     void reassignIdentity(String tenantId, String sessionId,
             long fromSequence) {
         List<EventRecord> events =
@@ -372,6 +383,7 @@ final class AgentEventJournal {
 
     // Only a text delta continues the event before it, so other events skip
     // the lookup.
+    // 先行するイベントの続きになるのはテキスト差分だけなので、それ以外のイベントでは検索を省く。
     Identity findIdentity(String tenantId, String sessionId,
             long sequence, String nextType) {
         if (!EventIdentity.continuesPrevious(nextType)) {

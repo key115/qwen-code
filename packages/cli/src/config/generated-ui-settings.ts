@@ -14,6 +14,9 @@ export function prepareBundledGeneratedUi(
   supported: boolean,
 ): BundledGeneratedUiConfig {
   // On by default; only an explicit `false` (or an invalid value) turns it off.
+  //
+  // 日本語
+  // 既定で有効。明示的な `false` または不正な値を指定した場合だけ無効にする。
   if (value !== undefined && value !== true) return { enabled: false };
   const requested = value === true ? { explicit: true } : {};
   if (!supported) {
@@ -74,11 +77,21 @@ export function prepareBundledGeneratedUi(
       trust: false,
       // Declared up front: the model should see the view as an option when it
       // decides how to answer, not only after searching for deferred tools.
+      //
+      // 日本語
+      // 最初から宣言する。モデルが回答方法を決める時点でビューを選べるようにするため。
+      // 後回しになっているツールの検索後にしか見えない状態を避ける。
       alwaysLoadTools: true,
       // When the CLI itself is the Electron binary launched by an IDE
       // companion, the ACP launch scrubs ELECTRON_RUN_AS_NODE from the
       // inherited environment (#16063): without it this child starts the
       // VS Code GUI, which opens the entry file in an editor.
+      //
+      // 日本語
+      // IDE のコンパニオンが Electron バイナリーとして CLI を起動した場合、
+      // ACP の起動処理は継承した環境から ELECTRON_RUN_AS_NODE を除去する（#16063）。
+      // この変数を除去した環境で子を起動すると、そのままでは VS Code の GUI が起動し、
+      // エントリーファイルがエディターで開いてしまう。
       ...(process.versions['electron']
         ? { env: { ELECTRON_RUN_AS_NODE: '1' } }
         : {}),

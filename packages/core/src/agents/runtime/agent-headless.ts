@@ -5,6 +5,11 @@
  */
 
 /**
+ *
+ * 日本語
+ * AgentHeadless は、AgentCore を使ってタスクを順番に実行するラッパーです。
+ * ヘッドレスタスクを一度に1つ実行し、後続のタスク用にチャットセッションを保持します。モデルの推論とツールのスケジューリングはすべて AgentCore に委ねます。
+ * 継続的な対話エージェントについては AgentInteractive（フェーズ2）を参照してください。
  * @fileoverview AgentHeadless — sequential task execution wrapper around AgentCore.
  *
  * AgentHeadless runs one headless task at a time while retaining its chat
@@ -52,12 +57,26 @@ const debugLogger = createDebugLogger('SUBAGENT');
 // as the sibling model-visible error text in workflow-orchestrator.ts: control
 // characters stripped, then bounded. A provider SDK can pack a whole response
 // body into `message` (#13597).
+//
+// 日本語
+// lastError は親のモデルのツール結果に埋め込まれ、
+// チャット履歴に保存され、後続の全ターンで再送されます。
+// workflow-orchestrator.ts でモデルへ見せるエラーと同じく、制御文字を除去して
+// 長さを制限します。プロバイダー SDK は応答の本文全体を
+// message に入れることがあるためです（#13597）。
 const MAX_MODEL_VISIBLE_ERROR_LENGTH = 500;
 // `getErrorMessage` composes `<message> (cause: <detail>)`, so bounding that
 // composed string head-first would cut off exactly the cause the fold adds —
 // the half that tells the parent what to change. The message is therefore
 // bounded short of the total, reserving room for the cause, and the outer bound
 // above stays as the backstop for a long cause.
+//
+// 日本語
+// getErrorMessage は <message> (cause: <detail>) を組み立てます。
+// 結合後に先頭から長さを制限すると、追加した原因が切り落とされます。
+// どこを変更すべきかを伝える部分なので、
+// メッセージには全体より短い上限を設け、原因を入れる余地を確保します。
+// 原因が長い場合も、上で定義した全体の上限が適用されます。
 const MAX_MODEL_VISIBLE_MESSAGE_LENGTH = MAX_MODEL_VISIBLE_ERROR_LENGTH - 100;
 
 /**
@@ -75,6 +94,10 @@ const MAX_MODEL_VISIBLE_MESSAGE_LENGTH = MAX_MODEL_VISIBLE_ERROR_LENGTH - 100;
  * (`packages/cli/src/utils/errors.ts`); it is *not* the same pass as
  * `sanitizeDescription`, which strips before it collapses whitespace and so
  * welds the token boundaries this step exists to keep.
+ *
+ * 日本語
+ * 連続した空白は削除せず、空白1つにまとめます。複数行のプロバイダー応答の単語の境界を保つためです。stripAnsiAndControl は改行、復帰、タブを削除するので、そのまま使うと隣接する語が連結します。結果は1行に収め、その後の空行の区切りに影響しないようにします。
+ * Unicode の書式制御文字も取り除き、表示内容と検索対象のテキストを揃えます。packages/cli/src/utils/errors.ts の sanitizeForStderr と同じ整形です。sanitizeDescription は文字を除去してから空白をまとめるので、ここで保つ必要がある単語の境界が失われます。
  */
 function collapseModelErrorText(text: string): string {
   return stripAnsiAndControl(text.replace(/\s+/g, ' '))
@@ -89,6 +112,10 @@ function collapseModelErrorText(text: string): string {
  * `\udXXX` and renders as U+FFFD — mojibake in the one field #13597 added to
  * make a failure readable. `truncateWorkflowText` and
  * `truncateNotificationLabel` hold the same invariant.
+ *
+ * 日本語
+ * text を最大 max 文字に制限し、切り詰めた場合は末尾に … を付けます。
+ * 上位サロゲートで終わらない位置に切断点を調整します。チャット履歴や JSONL のトランスクリプトで単独のサロゲートが \udXXX として保存され、U+FFFD として表示されるのを防ぐためです。#13597 で追加したエラー欄を読みやすく保ちます。truncateWorkflowText と truncateNotificationLabel も同じ条件を守ります。
  */
 function boundModelErrorText(text: string, max: number): string {
   if (text.length <= max) return text;
@@ -116,6 +143,12 @@ function boundModelErrorText(text: string, max: number): string {
  * walk prefers the *deepest* link carrying a `code`, so cleaning only the outer
  * link would leave the one actually reported raw. Anything that is not an
  * `Error` passes through untouched, like the rethrow below.
+ *
+ * 日本語
+ * cause チェーン上の message をすべて collapseModelErrorText で整形したコピーです。
+ * メッセージ本体だけ整形すると、結合する原因は未整形のままです。getErrorMessage は結合後の <message> (cause: …) を整形前の先頭1000文字に制限します（#13717）。原因の制御文字まで長さに含まれ、997文字で切るとシーケンスの途中になるため、9文字の短いメッセージにも本来入るはずの原因が消えていました。
+ * describeErrorCause が参照する内容だけを作り直します。整形済みの .message、Object.assign がコピーする列挙可能な自身のプロパティー（特に describeSingleError が接頭辞に使う .code）、サブクラス向けのフォールバックの .name、.cause、AggregateError の .errors が対象です。展開経路が instanceof を確認し、AggregateError のインスタンスは Error にも該当するため、AggregateError は実際のインスタンスとして組み直します。
+ * .cause と .errors は平坦化せず、describeCodedCause と同じ上限（深さ8と visited 集合）で再帰処理します。探索は code を持つ最深部を優先するため、外側だけを整形すると実際に報告する原因が未整形のままになります。Error 以外の値は、下の再送出の経路と同様にそのまま通します。
  */
 function cleanModelErrorCause(
   cause: unknown,
@@ -136,6 +169,11 @@ function cleanModelErrorCause(
   // Own enumerable properties only: `message`, `stack` and a spec-installed
   // `cause`/`errors` are non-enumerable, so the three below are the ones that
   // have to be re-set explicitly after this copy.
+  //
+  // 日本語
+  // 列挙可能な自身のプロパティーだけがコピーされます。
+  // message、stack と、仕様に従って作られた cause や errors は列挙できません。
+  // このコピーの後で、下にある3つを明示的に設定し直します。
   Object.assign(cleaned, cause);
   cleaned.name = cause.name;
   if ('cause' in cause) {
@@ -150,12 +188,19 @@ function cleanModelErrorCause(
 }
 
 // ─── Utilities (unchanged, re-exported for consumers) ────────
+//
+// 日本語
+// 共通ユーティリティーです。利用側のため、既存のものを再エクスポートします。
 
 /**
  * Manages the runtime context state for the subagent.
  * This class provides a mechanism to store and retrieve key-value pairs
  * that represent the dynamic state and variables accessible to the subagent
  * during its execution.
+ *
+ * 日本語
+ * サブエージェントの実行時のコンテキスト状態を管理します。
+ * 実行中に参照する動的な状態や変数を、キーと値の組として保存・取得できます。
  */
 export class ContextState {
   private state: Record<string, unknown> = {};
@@ -163,8 +208,15 @@ export class ContextState {
   /**
    * Retrieves a value from the context state.
    *
+   *
+   * 日本語
+   * コンテキスト状態から値を取り出します。
    * @param key - The key of the value to retrieve.
+   *
+   * 取得する値のキーです。
    * @returns The value associated with the key, or undefined if the key is not found.
+   *
+   * キーに対応する値を返します。キーがなければ undefined です。
    */
   get(key: string): unknown {
     return this.state[key];
@@ -173,8 +225,15 @@ export class ContextState {
   /**
    * Sets a value in the context state.
    *
+   *
+   * 日本語
+   * コンテキスト状態に値を設定します。
    * @param key - The key to set the value under.
+   *
+   * 値を設定するキーです。
    * @param value - The value to set.
+   *
+   * 設定する値です。
    */
   set(key: string, value: unknown): void {
     this.state[key] = value;
@@ -183,7 +242,12 @@ export class ContextState {
   /**
    * Retrieves all keys in the context state.
    *
+   *
+   * 日本語
+   * コンテキスト状態の全キーを取得します。
    * @returns An array of all keys in the context state.
+   *
+   * コンテキスト状態のすべてのキーを配列にして返します。
    */
   get_keys(): string[] {
     return Object.keys(this.state);
@@ -199,10 +263,20 @@ export class ContextState {
  * documents a shell or JS template literal (for example `${baseUrl}` inside a
  * code fence) carries sequences that are text, not context keys.
  *
+ *
+ * 日本語
+ * テンプレート文字列の ${...} プレースホルダーをコンテキストの値で置き換えます。
+ * 渡された ContextState にキーがある場合にだけ置き換え、それ以外の ${identifier} はそのまま残します。テンプレートは任意の Markdown です。たとえばコードフェンス内の ${baseUrl} がシェルや JavaScript のテンプレートを説明する場合は、コンテキストのキーではなく本文として扱います。
  * @param template The template string containing placeholders.
+ *
+ * プレースホルダーを含むテンプレートの文字列です。
  * @param context The `ContextState` object providing placeholder values.
+ *
+ * プレースホルダーの値を提供する ContextState です。
  * @returns The string with every known placeholder replaced and every unknown
  *     one preserved as literal text.
+ *
+ * 既知のプレースホルダーをすべて展開し、未知のプレースホルダーをそのまま残した文字列です。
  */
 export function templateString(
   template: string,
@@ -213,18 +287,29 @@ export function templateString(
 
   // Substitute the keys the context actually provides and pass the rest
   // through unchanged.
+  //
+  // 日本語
+  // コンテキストにあるキーだけを置き換え、
+  // ほかの値はそのまま通します。
   return template.replace(placeholderRegex, (match, key) =>
     contextKeys.has(key) ? String(context.get(key)) : match,
   );
 }
 
 // ─── AgentHeadless ──────────────────────────────────────────
+//
+// 日本語
+// AgentHeadless の実装です。
 
 /**
  * AgentHeadless — sequential task executor.
  *
  * Each execute() call runs one task through AgentCore's reasoning loop. Calls
  * must be sequential; later calls reuse the same chat and prepared tools.
+ *
+ * 日本語
+ * AgentHeadless は、タスクを順番に実行します。
+ * execute() を呼ぶたびに、AgentCore の推論ループで1件のタスクを実行します。呼び出しを直列に行い、後続の呼び出しでは同じチャットと準備済みのツールを再利用します。
  */
 export class AgentHeadless implements SubagentExecutor {
   private readonly core: AgentCore;
@@ -235,8 +320,18 @@ export class AgentHeadless implements SubagentExecutor {
   // throw out of `createChat` escapes `execute()` before anything is recorded,
   // and a reasoning-loop ERROR that returns instead of throwing copies only the
   // mode. Consumers must treat `undefined` as a normal outcome.
+  //
+  // 日本語
+  // ERROR で終了したときに取得できた原因です。親のモデルのツール結果に含めるため、整形して長さを制限します（#13597）。
+  // ERROR の場合でも値があるとは限りません。
+  // createChat が例外を投げる場合は、記録前に execute() の外へ伝わります。
+  // 推論ループが例外ではなく結果として ERROR を返す場合はモードだけをコピーします。
+  // 利用側は undefined も通常の結果として扱う必要があります。
   private lastError: string | undefined;
   // Which loop detector fired when terminateMode is LOOP_DETECTED (#9450).
+  //
+  // 日本語
+  // terminateMode が LOOP_DETECTED の場合に、どのループ検出器が作動したかを示します（#9450）。
   private loopType: string | null = null;
   private chat?: LlmChat;
   private toolsList?: FunctionDeclaration[];
@@ -255,18 +350,43 @@ export class AgentHeadless implements SubagentExecutor {
   /**
    * Creates a new AgentHeadless instance.
    *
+   *
+   * 日本語
+   * 新しい AgentHeadless インスタンスを作成します。
    * @param name - The name for the subagent, used for logging and identification.
+   *
+   * ログと識別に使うサブエージェントの名前です。
    * @param runtimeContext - The shared runtime configuration and services.
+   *
+   * 共有する実行時の設定とサービスです。
    * @param promptConfig - Configuration for the subagent's prompt and behavior.
+   *
+   * サブエージェントのプロンプトと挙動の設定です。
    * @param modelConfig - Configuration for the generative model parameters.
+   *
+   * 生成モデルのパラメーターの設定です。
    * @param runConfig - Configuration for the subagent's execution environment.
+   *
+   * サブエージェントの実行環境の設定です。
    * @param toolConfig - Optional configuration for tools available to the subagent.
+   *
+   * サブエージェントに利用可能なツールの任意の設定です。
    * @param eventEmitter - Optional event emitter for streaming events to UI.
+   *
+   * UI へイベントを流すための任意のエミッターです。
    * @param hooks - Optional lifecycle hooks.
+   *
+   * 任意のライフサイクルフックです。
    * @param runtimeView - Optional runtime view override.
+   *
+   * ランタイムビューの任意の上書きです。
    * @param taskName - Optional business/task name for local per-invocation
    *   usage labels.
+   *
+   * ローカルで起動ごとの使用量ラベルに使う、任意の業務名またはタスク名です。
    * @param subagentId - Optional stable invocation id.
+   *
+   * 任意の安定した起動 ID です。
    */
   static async create(
     name: string,
@@ -315,8 +435,16 @@ export class AgentHeadless implements SubagentExecutor {
    * 4. Emits start/finish/error events
    * 5. Records telemetry
    *
+   *
+   * 日本語
+   * ヘッドレスモードでタスクを実行します。
+   * チャットセッションを作成し、ツールを準備します。推論ループを完了または打ち切りまで実行し、開始・終了・エラーのイベントを発行して、テレメトリーを記録します。
    * @param context - The current context state containing variables for prompt templating.
+   *
+   * プロンプト展開用の変数を含む現在のコンテキストです。
    * @param externalSignal - Optional abort signal for external cancellation.
+   *
+   * 外部から中断するための任意のシグナルです。
    */
   async execute(
     context: ContextState,
@@ -339,6 +467,11 @@ export class AgentHeadless implements SubagentExecutor {
     // A re-executed instance (stop-hook continuation, resident turns) must
     // not carry the previous run's loop attribution into an ERROR/FINISH
     // spread; the field is only meaningful for a LOOP_DETECTED stop.
+    //
+    // 日本語
+    // 停止フックの継続や常駐エージェントのターンでインスタンスを再実行する場合、
+    // 前回どのループで停止したかの情報を ERROR や FINISH に混ぜないようにします。
+    // このフィールドが意味を持つのは LOOP_DETECTED で停止した場合だけです。
     this.loopType = null;
     const resetStats = options.resetStats !== false;
     if (resetStats) {
@@ -388,6 +521,13 @@ export class AgentHeadless implements SubagentExecutor {
     // get a transcript showing the task that was asked, which is what
     // the background-agent detail view reads via AgentCore.getMessages().
     // Mirrors AgentInteractive's run loop.
+    //
+    // 日本語
+    // 例外を投げる可能性がある処理より前に、最初のユーザーターンを監視用のメッセージログに記録します。
+    // createChat や prepareTools に失敗しても、
+    // 依頼したタスクを示すトランスクリプトが残ります。
+    // バックグラウンドエージェントの詳細ビューは AgentCore.getMessages() でこの内容を取得します。
+    // AgentInteractive の実行ループと同じ挙動です。
     const initialTaskText = String(
       (context.get('task_prompt') as string) ?? 'Get Started!',
     );
@@ -429,6 +569,10 @@ export class AgentHeadless implements SubagentExecutor {
 
     // Child controller propagates from optional externalSignal and auto-cleans
     // its parent listener when aborted (see utils/abortController.ts).
+    //
+    // 日本語
+    // 子コントローラーは任意の externalSignal から中断を伝え、
+    // 中断時に親のリスナーを自動解除します。utils/abortController.ts を参照してください。
     const abortController = createChildAbortController(externalSignal);
 
     try {
@@ -474,6 +618,9 @@ export class AgentHeadless implements SubagentExecutor {
 
       try {
         // Emit start event
+        //
+        // 日本語
+        // 開始イベントを発行します。
         this.core.eventEmitter?.emit(AgentEventType.START, {
           subagentId: this.core.subagentId,
           name: this.core.name,
@@ -488,6 +635,9 @@ export class AgentHeadless implements SubagentExecutor {
         } as AgentStartEvent);
 
         // Log telemetry for subagent start
+        //
+        // 日本語
+        // サブエージェントの開始をテレメトリーに記録します。
         const startEvent = new SubagentExecutionEvent(
           this.core.name,
           'started',
@@ -495,6 +645,9 @@ export class AgentHeadless implements SubagentExecutor {
         logSubagentExecution(this.core.runtimeContext, startEvent);
 
         // Delegate to AgentCore's reasoning loop
+        //
+        // 日本語
+        // AgentCore の推論ループへ処理を委ねます。
         this.hasStartedReasoning = true;
         const result = await this.core.runReasoningLoop(
           chat,
@@ -544,6 +697,32 @@ export class AgentHeadless implements SubagentExecutor {
         // `cause` is cleaned for the same reason (#13717): it is composed onto
         // the message *inside* that 1 000-RAW-character cap, so leaving it raw
         // let an ANSI-coloured cause evict itself.
+        //
+        // 日本語
+        // 下の再送出が呼び出し側に届くため、原因はインスタンスに保存します。
+        // 保存しなければ、原因はイベントに出るだけです。
+        // モデルが見るコピーは整形して長さを制限し、cause も含めます。
+        // 生の error.message では原因が落ちます。下のイベントに載せる全文は、
+        // モデルではなくトランスクリプトに送ります。
+        //
+        // getErrorMessage が原因を結合する前に、メッセージの長さを制限します。
+        // MAX_MODEL_VISIBLE_MESSAGE_LENGTH を参照してください。
+        // Error 以外の拒否値はそのまま通し、全体の上限だけを適用します。
+        //
+        // 先に整形し、その結果に上限を適用します。
+        // 親が実際に読むテキストに文字数を使うためです。
+        // 生のメッセージを切ると、ANSI で色を付けたエラーの制御文字が上限に数えられ、
+        // 後から stripAnsiAndControl が消すため、原因が断片しか残りません。
+        // 長さを制限する必要があるものに限らず、すべての Error で整形したコピーを使います。
+        // getErrorMessage は組み立てた
+        // <message> (cause: …) を生の先頭1000文字で制限します。
+        // 短いメッセージでも、エスケープシーケンスが枠を使い、結合した原因が落ちる場合があります。
+        // 整形後に空なら、生の Error に戻さず名前を使います。
+        // 生の Error に戻すと、整形で除去した文字が同じ上限を消費し、
+        // 親には真と評価される ... だけが残ります。
+        // 同じ理由で、結合する cause も整形します（#13717）。
+        // 原因も生の1000文字の上限内でメッセージに結合するため、
+        // ANSI の色付きの原因を未整形のまま渡すと、原因自身が枠から押し出されます。
         const cleanedMessage =
           error instanceof Error ? collapseModelErrorText(error.message) : '';
         const bounded =
@@ -615,15 +794,27 @@ export class AgentHeadless implements SubagentExecutor {
       // Outer finally guarantees the child's parent-signal listener is
       // detached even if prepareTools or initialMessages prep throws before
       // the inner try runs.
+      //
+      // 日本語
+      // 外側の finally は、子が親のシグナルに登録したリスナーを必ず解除します。
+      // 内側の try に到達する前に prepareTools や initialMessages の準備が例外を投げても、
+      // 解除処理は実行されます。
       abortController.abort();
     }
   }
 
   // ─── Accessors ─────────────────────────────────────────────
+  //
+  // 日本語
+  // 状態を参照するアクセサーです。
 
   /**
    * Provides access to the underlying AgentCore for advanced use cases.
    * Used by AgentInteractive and InProcessBackend.
+   *
+   * 日本語
+   * 処理を組み合わせる場合などに、内部の AgentCore にアクセスできます。
+   * AgentInteractive と InProcessBackend が使います。
    */
   getCore(): AgentCore {
     return this.core;
@@ -664,6 +855,10 @@ export class AgentHeadless implements SubagentExecutor {
   /**
    * Sets a callback that the reasoning loop calls between tool rounds
    * to drain external messages (e.g. from SendMessage tool).
+   *
+   * 日本語
+   * ツールのラウンドの間に外部メッセージのキューを読み出す、推論ループ用のコールバックを設定します。
+   * メッセージは SendMessage などから届きます。
    */
   setExternalMessageProvider(provider: () => AgentExternalInput[]): void {
     this.externalMessageProvider = provider;

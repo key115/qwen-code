@@ -22,6 +22,9 @@ type CoreToolName = (typeof ToolNames)[keyof typeof ToolNames];
  * (`sourceType: 'agent-host'`) and an `agent` session that no session-agents
  * binding claims still run under it; session-agents sessions do not (plan
  * §8-1). Exhaustive over core tool names so a new tool must be classified.
+ *
+ * 日本語
+ * 読み取り専用の上限です。現在これを適用するのは、永続化した Agent Host セッション（`sourceType: '`agent`-host'`）と、session-agents に紐付いていない `agent` セッションだけです。session-agents のセッションには適用しません（計画 §8-1）。コアのツール名すべてを分類するため、新しいツールを追加した際にも分類が必要です。
  */
 export const AGENT_TOOL_CLASSIFICATION = {
   [ToolNames.EDIT]: 'deny',
@@ -35,6 +38,9 @@ export const AGENT_TOOL_CLASSIFICATION = {
   // inside an exec program as `tools.<name>(args)`. Allowing it would let an
   // Agent call `tools.run_shell_command(...)` and any other denied tool through
   // the wrapper, which is the whole classification table undone in one line.
+  //
+  // 日本語
+  // `exec` はコード実行モードの入口で、読み取り専用として許可するツールには含めません。
   [ToolNames.EXEC]: 'deny',
   [ToolNames.TODO_WRITE]: 'deny',
   [ToolNames.MEMORY]: 'deny',
@@ -88,6 +94,13 @@ export const AGENT_TOOL_CLASSIFICATION = {
   // reaching media through `read_file` / `zoom_image` / `display_image` and
   // these stay denied — the same verdict `classifyAgentTool` gives any name it
   // does not know.
+  //
+  // 日本語
+  // omni のメディア系ツールは、読み取り専用のファイル操作・検索ツールを定義する
+  // SAFE_TOOL_ALLOWLIST に含まれません。Agent のメディア利用には
+  // `read_file`、`zoom_image`、`display_image` を使い、omni 系のツールは
+  // 引き続き拒否します。これは `classifyAgentTool` が未知の名前に
+  // 適用する判定と同じです。
   [ToolNames.OMNI_DOWNSAMPLE_IMAGE]: 'deny',
   [ToolNames.OMNI_DOWNSCALE_VIDEO]: 'deny',
   [ToolNames.OMNI_DOWNSAMPLE_AUDIO]: 'deny',
@@ -105,6 +118,10 @@ export const AGENT_TOOL_CLASSIFICATION = {
   [ToolNames.OMNI_RECALL_MEDIA_MEMORY]: 'deny',
   // The deferred-tool bridge can invoke any registered tool, so it is denied
   // for the same reason as exec.
+  //
+  // 日本語
+  // 遅延読み込みツールのブリッジには呼び出し対象を限定できないため、
+  // exec と同じ理由で読み取り専用の対象から除きます。
   [ToolNames.TOOL_CALL]: 'deny',
 } as const satisfies Record<CoreToolName, AgentToolClassification>;
 
@@ -152,6 +169,10 @@ export function createAgentToolInvocationGuard(
  * through the session's ordinary approval flow, which the orchestrator relays
  * to the chat session. So there is no read-only ceiling here. A linked
  * definition may still narrow the surface; that narrowing is kept.
+ *
+ * 日本語
+ * session-agents オーケストレーター（`agents/session-agents`）が起動するエージェントセッションのツール設定です。
+ * 2026-10-05 の製品方針（セッションのマルチエージェント設計 §8-1）により、セッションが提供するすべてのツールを利用対象にできます。書き込みやコマンド実行も一律には取り除かず、セッションの通常の承認手順を経て、その要求をオーケストレーターがチャットセッションに伝えます。そのためここには読み取り専用の上限はありません。紐付けた定義がツールをさらに限定している場合は、その制限を維持します。
  */
 export function buildSessionAgentToolConfig(
   definition?: ToolConfig,
@@ -193,6 +214,10 @@ export function buildSessionAgentToolConfig(
  * ({@link matchesToolPattern}: exact names, and `mcp__server` patterns), but
  * without the registry's alias / MCP-identity channel, which the guard
  * context does not carry: an MCP tool denied only by an alias is not caught.
+ *
+ * 日本語
+ * session-agents のエージェントセッションの実行可否は、上流の判定、定義が持つ実行許可リスト、`disallowedTools` を組み合わせて判断します。{@link createAgentToolInvocationGuard} のような読み取り専用の分類はありません。書き込みにはセッション側で毎回承認を求めます。`Config.markSessionAgentSession` は承認モードを `default` に固定し、後からの YOLO、auto-edit、auto への切り替えを拒否します。
+ * `disallowedTools` は AgentCore の拒否リストと同じ {@link matchesToolPattern} を使い、正確なツール名と `mcp__server` のパターンを照合します。
  */
 export function createSessionAgentToolInvocationGuard(
   upstream?: ToolInvocationGuard,

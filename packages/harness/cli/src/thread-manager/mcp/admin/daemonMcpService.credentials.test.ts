@@ -103,6 +103,8 @@ describe('daemon clear targets one identity', () => {
     await pluginStorage().saveToken('shared', token('plugin-token'));
     // The key the first plugin scheme stored under; a save above may have
     // removed an older one, so write it last.
+    // 最初のプラグイン方式で保存に使ったキー。上の保存処理で旧キーが
+    // 削除された可能性があるので最後に書く。
     const raw = new MCPOAuthTokenStorage();
     await raw.saveToken('plugin:p:shared', token('old-plugin-token'));
 

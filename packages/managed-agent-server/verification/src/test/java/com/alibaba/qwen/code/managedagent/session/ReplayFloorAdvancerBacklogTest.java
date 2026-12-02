@@ -19,6 +19,10 @@ import static org.assertj.core.api.Assertions.assertThat;
  * appending sorts last of every full batch and starves unless the pass
  * drains past the first batch (#12380). The scheduled passes are pinned an
  * hour out so the test drives the pass itself.
+ *
+ * 1バッチを超える未処理分。候補は gmt_modified 順だが、処理済み位置の更新ではこの値を変更
+ * しない。追加を続けるセッションは満杯のバッチより後ろに並ぶため、1バッチ目を越えて処理しないと
+ * 永久に順番が来ない（#12380）。定期実行を1時間後に設定し、テスト自身が走査を起動する。
  */
 @SpringBootTest(properties = {
         "spring.datasource.url=jdbc:h2:mem:managed-replay-backlog;MODE=MySQL;"
@@ -56,6 +60,7 @@ class ReplayFloorAdvancerBacklogTest {
         append(tenant, busy, 5);
         // The Session that keeps appending sorts last on gmt_modified, out of
         // the first batch.
+        // 追加を続けるセッションは gmt_modified の順序で末尾となり、最初のバッチに入らない。
         long busyCoverage = append(tenant, busy, 1);
         for (String sessionId : quiet) {
             store.materializeNextBatch(tenant, sessionId, 100);

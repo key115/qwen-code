@@ -166,6 +166,7 @@ export function createSessionBroadcast(
   };
 
   // ── status ─────────────────────────────────────────────────────────────────
+  // ── 状態 ─────────────────────────────────────────────────────────────────
   let lastRawPermissionMode = config.getPermissionMode();
   const reportSessionMode = (): void => {
     if (disposed) return;
@@ -252,6 +253,7 @@ export function createSessionBroadcast(
   };
 
   // Static diagnostics are snapshots, independent of Hook execution events.
+  // 静的な診断はスナップショットであり、フック実行イベントとは独立している。
   const hookDiagnostics = isStreamJson
     ? createHookDiagnosticsPublisher({
         config,

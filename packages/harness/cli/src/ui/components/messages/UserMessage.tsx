@@ -39,9 +39,10 @@ export const UserMessage: React.FC<UserMessageProps> = ({ text, width }) => {
       .map((line) => {
         const transformations = calculateTransformationsForLine(line);
         // We pass a cursor position of [-1, -1] so that no transformations are expanded (e.g. images remain collapsed)
+        // カーソル位置に [-1, -1] を渡し、画像などが折りたたまれたまま、表示内容が展開されないようにする。
         const { transformedLine } = calculateTransformedLine(
           line,
-          0, // line index doesn't matter since cursor is [-1, -1]
+          0, // line index doesn't matter since cursor is [-1, -1]（カーソル位置が [-1, -1] のため、行番号は結果に影響しない。）
           [-1, -1],
           transformations,
         );

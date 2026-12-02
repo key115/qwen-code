@@ -172,6 +172,9 @@ describe('resolveMentionTargetsWithSquads', () => {
     expect(targets.selfMentioned).toBe(true);
     expect(targets.agents).toEqual([]);
     // A near-miss of a squad name is an unknown mention, like an agent's.
+    //
+    // 日本語
+    // チームの名前に似ていても一致しない場合は、エージェント名と同じく不明なメンションです。
     expect(targets.unknown).toEqual(['reviewer']);
     expect(resolveMentionTargets('@reviewers', roster).agents).toEqual([]);
   });

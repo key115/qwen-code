@@ -41,6 +41,7 @@ export const initCommand: SlashCommand = {
     }
 
     // Wait for user to pick a mode via TUI before sending prompt
+    // TUI でユーザーがモードを選んでからプロンプトを送る。
     const mode = await new Promise<InitMode | null>((resolve) => {
       context.ui.setCustomDialog(
         React.createElement(InitModeSelector, {

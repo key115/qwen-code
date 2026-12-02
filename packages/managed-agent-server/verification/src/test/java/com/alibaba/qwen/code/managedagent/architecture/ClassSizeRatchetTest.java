@@ -39,6 +39,17 @@ import static org.assertj.core.api.Assertions.assertThat;
  * lower its ceiling; when a class is deleted or renamed, remove its entry;
  * {@link #GLOBAL_MAX_LINES} lowers as the remaining large classes are split.
  * See {@code docs/design/2026-11-04-managed-agent-class-size-ratchet.md}.
+ *
+ * persistence と runtime-broker の本番クラスの行数に上限を設け、分割したストアやブローカーの
+ * ファサードが再び多くの責務を抱える巨大クラスになるのを防ぐ。構造レビューで保留していた
+ * クラスサイズの検査を、ストアの分割（#16090、#16142）とブローカーの一連の切り出しが完了した段階
+ * で導入する。ソースツリーに 4 つの規則を適用する。すべてのクラスが合意済みの GLOBAL_MAX_LINES
+ * 以下であること。class-size-ratchet.properties に登録されたクラスが個別の上限を超えないこと。
+ * LARGE_CLASS_THRESHOLD 行以上のクラスをすべて登録し、未登録のまま大型化しないこと。
+ * すべての登録に実在するクラスが対応し、古い項目が残らないこと。上限の変更は引き下げに限る。
+ * クラスが縮小したら個別上限を下げ、削除・改名したら古い項目を削除する。残りの大型クラスの分割に
+ * 合わせて GLOBAL_MAX_LINES も下げる。
+ * 設計は docs/design/2026-11-04-managed-agent-class-size-ratchet.md を参照。
  */
 class ClassSizeRatchetTest {
     private static final int LARGE_CLASS_THRESHOLD = 800;
@@ -48,6 +59,10 @@ class ClassSizeRatchetTest {
     // ToolPublicationContract and lowered the maximum to 2482. This change
     // replaces three calls with ToolPublicationObjectKeys and removes the
     // resulting unused import, lowering the current maximum to 2481.
+    // 2026-11-11。JdbcRuntimeBindingRepository から受付・フェンス処理を切り出した後、上限を 2662
+    // から引き下げた。#17478 で公開の封印マニフェストを切り出して 2483 に、#18085 で ossScope を
+    // ToolPublicationContract に移して 2482 に下げた。今回 3 箇所の呼び出しを
+    // ToolPublicationObjectKeys に置き換え、不要なインポートを削除したため、現在の上限は 2481 となる。
     private static final int GLOBAL_MAX_LINES = 2481;
     private static final String PIN_RESOURCE = "/class-size-ratchet.properties";
     private static final List<String> SOURCE_ROOTS =

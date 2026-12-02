@@ -12,6 +12,7 @@ import { theme } from '../semantic-colors.js';
 interface ConsoleSummaryDisplayProps {
   errorCount: number;
   // logCount is not currently in the plan to be displayed in summary
+  // 現時点では要約に logCount を表示する予定はない。
 }
 
 export const ConsoleSummaryDisplay: React.FC<ConsoleSummaryDisplayProps> = ({
@@ -21,7 +22,7 @@ export const ConsoleSummaryDisplay: React.FC<ConsoleSummaryDisplayProps> = ({
     return null;
   }
 
-  const errorIcon = '\u2716'; // Heavy multiplication x (✖)
+  const errorIcon = '\u2716'; // Heavy multiplication x (✖)（太い乗算記号）
 
   return (
     <Box>

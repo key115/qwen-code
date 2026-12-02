@@ -84,10 +84,12 @@ public class LiteTopicEventTransportTest {
                 LiteTopicEventTransport.envelopesOf(recordBytes).get(0);
         String json = ManagedEventEnvelopes.toJson(envelope);
         // canonical form: keys sorted, no spaces.
+        // キーを並べ替え、空白を入れない正規形式。
         assertTrue(json.startsWith("{\"eventId\":\"evt-7\""), json);
         assertTrue(json.contains("\"stream\":\"authoritative_journal\""), json);
         assertTrue(json.contains("\"workspaceId\":\"" + WORKSPACE + "\""), json);
         // the wire form round-trips through the contract parser unchanged.
+        // 通信形式は契約パーサーを通しても元のまま往復できる。
         assertEquals(envelope,
                 ManagedEventEnvelopes.parse(JSON.readTree(json)));
     }
@@ -119,6 +121,8 @@ public class LiteTopicEventTransportTest {
 
     // MQ2c: a wake nobody owns has no subscriber on its Session's LiteTopic,
     // so the same envelope also rides the shared bootstrap lane.
+    // MQ2c。所有者のいない起床要求にはセッションの LiteTopic に購読者がいないので、同じエンベロープを
+    // 共有の起動用経路にも流す。
     @Test
     public void aWakeAlsoRidesTheBootstrapLiteTopic() {
         Producer producer = mock(Producer.class);
@@ -153,6 +157,7 @@ public class LiteTopicEventTransportTest {
         transport.publishCommitted(journalRecord(
                 eventRecord(1, "evt-1", "wake.requested"), commitMarker()));
         // the session-lane send threw; the bootstrap send still went out.
+        // セッション経路への送信が例外を出しても、起動用経路には送信された。
         verify(producer, times(2)).sendAsync(any());
     }
 
@@ -166,6 +171,7 @@ public class LiteTopicEventTransportTest {
                 producer, ClientServiceProvider.loadService(), "journal-parent",
                 BOOTSTRAP);
         // must not throw even though every send fails.
+        // すべての送信が失敗した場合も呼び出し元に例外を出してはならない。
         transport.publishCommitted(journalRecord(
                 eventRecord(1, "evt-1", "input.accepted"), commitMarker()));
         verify(producer, times(1)).sendAsync(any());
@@ -179,6 +185,8 @@ public class LiteTopicEventTransportTest {
                 BOOTSTRAP);
         // A record that is not valid JSON must not propagate — a transport
         // failure never blocks the commit path (#12380).
+        // 有効な JSON でないレコードからの例外は伝播させない。トランスポートの失敗でコミット経路を止めて
+        // はならない（#12380）。
         transport.publishCommitted("not json".getBytes(StandardCharsets.UTF_8));
         verify(producer, never()).sendAsync(any());
     }

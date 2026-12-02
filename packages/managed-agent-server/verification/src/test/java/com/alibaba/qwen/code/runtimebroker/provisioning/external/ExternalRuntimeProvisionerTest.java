@@ -169,6 +169,8 @@ class ExternalRuntimeProvisionerTest {
             // Same identity, different endpoint: the evidence guard must
             // refuse before reattach mutates the provider at the endpoint
             // the client just declared invalid.
+            // 識別情報は同じでもエンドポイントが異なる。クライアントが無効としたばかりのエンドポイントで再
+            // アタッチがプロバイダーを変更する前に、証拠の検査が拒否する必要がある。
             var forged = new RuntimeLease(lease.getRuntimeInstanceId(), URI.create("https://other.example/"),
                     lease.getToken(), lease.getLeaseId(), lease.getEpoch());
             api.state = "UNKNOWN";
@@ -262,6 +264,8 @@ class ExternalRuntimeProvisionerTest {
             for (int n = 0; n <= ExternalRuntimeProvisioner.MAX_PLACEMENTS; n++) {
                 // The durable repository dedupes by request, so each abandoned admission
                 // gets its own harness key instead of its own repository.
+                // 永続リポジトリは要求ごとに重複を排除するため、放棄する受付ごとに異なるリポジトリを用意せ
+                // ず、それぞれ専用の Harness キーを与える。
                 var abandoned = provider.createRequest(new RuntimeScope("tenant", "workspace", "1", "/workspace",
                         "sha256:" + "a".repeat(64), "session"), "harness-" + n);
                 var binding = bindings.claimOperation(bindings.findOrCreate(abandoned).getBindingId(),
@@ -288,6 +292,7 @@ class ExternalRuntimeProvisionerTest {
             assertEquals(0, api.provisions);
             assertEquals(0, api.observations);
             // An admitted seed re-admits without rechecking the bound.
+            // 受付済みのシードによる再受付では上限を再検査しない。
             assertEquals(admittedHandle, join(provider.ensureResource(request, seed, admittedHandle)));
             var bindings = new JdbcRuntimeBindingRepository(source(), new AesGcmSecretProtector("test", new byte[32]));
             var fresh = bindings.claimOperation(bindings.findOrCreate(request).getBindingId(),

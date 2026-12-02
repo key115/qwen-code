@@ -45,6 +45,7 @@ import { type IndividualToolCallDisplay } from '../types.js';
 import { TaskRegistryProvider } from '../contexts/TaskRegistryContext.js';
 
 // Mock dependencies
+// 依存先をモックに置き換える。
 const mockInkApp = vi.hoisted(() => ({
   exit: vi.fn(),
   rerender: vi.fn(),
@@ -95,6 +96,7 @@ vi.mock('../hooks/useAlternateBuffer.js', () => ({
 
 // Counts how many times the stubbed AppHeader mounts, so a test can prove the
 // header is not remounted across the isConfigInitialized gate transition.
+// 設定初期化の前後で AppHeader がマウントし直されないことを確かめるため、テスト用 AppHeader のマウント回数を数える。
 const appHeaderMountCounter = vi.hoisted(() => ({ mounts: 0 }));
 
 vi.mock('./AppHeader.js', () => ({
@@ -175,6 +177,8 @@ describe('getToolGroupBorderAppearance', () => {
 
     // Only the last item (Success) should be inspected, so hasPending = false.
     // The previous item was Executing (pending) but it shouldn't be counted.
+    // 最後の項目は成功なので hasPending は false になる。
+    // 1つ前の項目は実行中だったが、ここで調べるのは最後の項目だけ。
     const result = getToolGroupBorderAppearance(
       item,
       null,
@@ -260,6 +264,7 @@ describe('getToolGroupBorderAppearance', () => {
       id: 1,
     };
     // While executing shell commands, it's dim false, border active
+    // シェルコマンドの実行中は薄く表示せず、枠線を実行中の色にする。
     const result = getToolGroupBorderAppearance(
       item,
       activeShellId,
@@ -290,6 +295,7 @@ describe('getToolGroupBorderAppearance', () => {
       id: 1,
     };
     // When focused, it's dim false, border focus
+    // フォーカスがあるときは薄く表示せず、枠線をフォーカス時の色にする。
     const result = getToolGroupBorderAppearance(
       item,
       activeShellId,
@@ -311,7 +317,7 @@ describe('getToolGroupBorderAppearance', () => {
           name: SHELL_COMMAND_NAME,
           description: '',
           status: CoreToolCallStatus.Executing,
-          executionId: 456, // Different executionId, not active
+          executionId: 456, // Different executionId, not active（executionId が異なるため、現在の実行対象ではない。）
           resultDisplay: undefined,
           confirmationDetails: undefined,
         } as IndividualToolCallDisplay,
@@ -335,6 +341,7 @@ describe('getToolGroupBorderAppearance', () => {
     const item = { type: 'tool_group' as const, tools: [], id: -1 };
 
     // active shell turn
+    // シェルのターンが進行中。
     const result = getToolGroupBorderAppearance(
       item,
       activeShellId,
@@ -343,8 +350,11 @@ describe('getToolGroupBorderAppearance', () => {
     );
     // Since there are no tools to inspect, it falls back to empty pending, but isCurrentlyInShellTurn=true
     // so it counts as pending shell.
+    // 確認対象のツールがないため保留項目は空として扱う。
+    // ただし isCurrentlyInShellTurn が真なので、処理中のシェルとして数える。
     expect(result.borderColor).toEqual(theme.ui.focus);
     // It shouldn't be dim because baseFocus is Chat (no shell active)
+    // 基本のフォーカスはチャットにあり、アクティブなシェルはないため、薄く表示しない。
     expect(result.borderDimColor).toBe(false);
   });
 });
@@ -398,6 +408,7 @@ describe('MainContent', () => {
     });
 
     // The header paints even before config init so it does not pop in late.
+    // ヘッダーだけ遅れて現れないよう、設定の初期化が終わる前から描画する。
     expect(lastFrame()).toContain('AppHeader');
     unmount();
   });
@@ -414,6 +425,8 @@ describe('MainContent', () => {
     // In the alt-buffer path the header is a virtualized list row needing
     // measured geometry, so it stays gated until config init — MainContent
     // returns null, producing an empty frame.
+    // 代替画面バッファではヘッダーも寸法の測定が必要な仮想リストの1行なので、設定の初期化完了まで表示を待つ。
+    // その間は MainContent が null を返し、画面は空になる。
     expect(lastFrame({ allowEmpty: true })).not.toContain('AppHeader');
     unmount();
   });
@@ -451,6 +464,8 @@ describe('MainContent', () => {
 
     // A fragment-shaped early return keeps the header mounted in place; a
     // shape change would remount it and burn a second tips impression.
+    // 早期に戻る場合も同じフラグメント構造を使い、ヘッダーを同じ位置に保持する。
+    // 構造を変えると再マウントで同じヒントの表示が2回と数えられる。
     expect(appHeaderMountCounter.mounts).toBe(1);
     unmount();
   });
@@ -1192,11 +1207,13 @@ describe('MainContent', () => {
     await waitFor(() => {
       const output = lastFrame();
       // Verify Part 1 and Part 2 are rendered.
+      // Part 1 と Part 2 がどちらも描画されることを確かめる。
       expect(output).toContain('Part 1');
       expect(output).toContain('Part 2');
     });
 
     // The snapshot will be the best way to verify there is no gap (empty line) between them.
+    // 両者の間に余分な空行がないことは、スナップショットで配置を確かめる。
     expect(lastFrame()).toMatchSnapshot();
     unmount();
   });
@@ -1241,6 +1258,7 @@ describe('MainContent', () => {
     await waitFor(() => {
       const output = lastFrame();
       // The output should NOT contain 'Hidden content'
+      // 「Hidden content」が出力に含まれていないこと。
       expect(output).not.toContain('Hidden content');
     });
 
@@ -1293,6 +1311,7 @@ describe('MainContent', () => {
     });
 
     // PendingToolConfirmationQueue has been moved to DefaultAppLayout
+    // PendingToolConfirmationQueue の表示先は DefaultAppLayout に移った。
     const output = lastFrame();
     expect(output).not.toContain('Permission Required');
 
@@ -1365,6 +1384,7 @@ describe('MainContent', () => {
     });
 
     // This snapshot will show no spurious line because the group is now correctly suppressed.
+    // 対象のグループが正しく非表示になるため、スナップショットに余計な行が現れない。
     expect(lastFrame()).toMatchSnapshot();
     unmount();
   });
@@ -1501,6 +1521,8 @@ describe('MainContent', () => {
                   description: 'Running a long command...',
                   // 20 lines of output.
                   // Default max is 15, so Line 1-5 will be truncated/scrolled out if not expanded.
+                  // 出力は20行。
+                  // 既定の表示上限は15行なので、展開しない場合は先頭の5行が表示範囲から外れる。
                   resultDisplay: Array.from(
                     { length: 20 },
                     (_, i) => `Line ${i + 1}`,
@@ -1511,7 +1533,7 @@ describe('MainContent', () => {
               ],
             },
           ],
-          availableTerminalHeight: 30, // In ASB mode, focused shell should get ~28 lines
+          availableTerminalHeight: 30, // In ASB mode, focused shell should get ~28 lines（代替画面バッファのモードでは、フォーカス中のシェルに約28行を割り当てる。）
           staticAreaMaxItemHeight,
           terminalHeight: 50,
           terminalWidth: 100,
@@ -1540,6 +1562,7 @@ describe('MainContent', () => {
         const output = lastFrame();
 
         // Sanity checks - Use regex with word boundary to avoid matching "Line 10" etc.
+        // 「Line 1」が「Line 10」などにも一致するのを避けるため、単語境界を指定した正規表現で確かめる。
         const line1Regex = /\bLine 1\b/;
         if (shouldShowLine1) {
           expect(output).toMatch(line1Regex);
@@ -1548,9 +1571,11 @@ describe('MainContent', () => {
         }
 
         // All cases should show the last line
+        // いずれの場合も最後の行が表示されること。
         expect(output).toContain('Line 20');
 
         // Snapshots for visual verification
+        // 表示を確認するためのスナップショット。
         expect(output).toMatchSnapshot();
         unmount();
       },

@@ -1,4 +1,6 @@
 //! Parity check for `scroll`.
+//!
+//! `scroll` の動作を参照実装と照合する。
 
 use std::io::{Read, Write};
 use std::time::{Duration, Instant};
@@ -41,6 +43,7 @@ fn main() {
     }
 
     // Missing direction error.
+    // direction がない場合のエラー。
     let r1 = req(
         &mut pipe,
         r#"{"method":"call","name":"scroll","args":{"pid":1}}"#,
@@ -53,6 +56,7 @@ fn main() {
     println!("Missing-direction err OK");
 
     // element_index without window_id.
+    // window_id を伴わない element_index を指定する。
     let r2 = req(
         &mut pipe,
         r#"{"method":"call","name":"scroll","args":{"pid":1,"direction":"down","element_index":0}}"#,
@@ -65,6 +69,7 @@ fn main() {
     println!("Element-without-window err OK");
 
     // Real scroll against Chrome.
+    // Chrome で実際にスクロールする。
     let lw = req(
         &mut pipe,
         r#"{"method":"call","name":"list_windows","args":{}}"#,

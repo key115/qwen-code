@@ -30,6 +30,12 @@ function formatFlagError(message: string): string {
  * On invalid input (bad JSON, missing file) writes an error to stderr and
  * exits with code 1 — a malformed settings flag at startup is unrecoverable.
  */
+// CLI の `--settings` の値を処理し、有効なフラグ層の設定元として登録する。
+// 次のどちらの形式も受け付ける。
+// - ファイルシステムのパス（絶対パスまたは `cwd` からの相対パス）。
+// - インラインの JSON オブジェクト（`{` で始まり `}` で終わる）。
+// 不正な JSON や存在しないファイルなどの入力エラーでは、標準エラー出力に
+// 理由を書き、終了コード 1 で終了する。起動時の不正な設定フラグからは回復できない。
 export function loadSettingsFromFlag(flagValue: string): void {
   const trimmed = flagValue.trim();
   const looksLikeJson = trimmed.startsWith('{') && trimmed.endsWith('}');
@@ -88,6 +94,8 @@ export function loadSettingsFromFlag(flagValue: string): void {
     try {
       // Validate the file is readable now so we fail fast with a clear error
       // instead of later during loadSettings().
+      // 後続の loadSettings() が失敗するまで待たず、ここでファイルが
+      // 読めるかを検証し、明確なエラーをすぐに返す。
       fs.readFileSync(resolvedPath, 'utf8');
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
@@ -116,6 +124,11 @@ export function loadSettingsFromFlag(flagValue: string): void {
  * Without an early parse, the first loadSettings() call would cache a result
  * that does not include the flag source.
  */
+// process.argv を調べ、`--settings <value>` または `--settings=<value>` を探す。
+// TUI の入口である main() は yargs より先に
+// loadSettings() を呼ぶため、ここで引数全体の解析に先立って値を取り出す。
+// 事前に解析しないと、最初の loadSettings() が
+// フラグ層のない結果をキャッシュする。
 export function eagerParseSettingsFlag(
   argv: string[] = process.argv,
 ): string | undefined {
@@ -135,6 +148,8 @@ export function eagerParseSettingsFlag(
  * Scan argv before the full command parser runs so startup settings loading
  * honors --setting-sources on its first (cached) read.
  */
+// 設定の初回読み込みでキャッシュが作られる前に --setting-sources を
+// 反映するため、コマンド全体の解析前に argv を調べる。
 export function eagerParseSettingSourcesFlag(
   argv: string[] = process.argv,
 ): SettingSource[] | undefined {

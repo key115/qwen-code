@@ -18,6 +18,10 @@ import { figures } from './figures.js';
  * straight from the model's list could show "fuller = cheaper". Sort against
  * this before rendering or stepping.
  */
+// CLI が把握している推論の強度を弱い順にすべて並べる。
+// カタログの並び順は保証されず、normalizeEffortValues はサーバーから受け取った順を保ち、getSupportedReasoningEfforts は末尾に none を加える。
+// この順のままゲージを作ると、ゲージが多く埋まるほど処理が軽く見えることがある。
+// 描画や段階の切り替えの前にこの順へ並べ替える。
 export const ORDERED_EFFORT_LEVELS: readonly ReasoningEffortLevel[] = [
   'none',
   'low',
@@ -28,6 +32,8 @@ export const ORDERED_EFFORT_LEVELS: readonly ReasoningEffortLevel[] = [
 ];
 
 /** The model's supported efforts, weakest first. */
+// モデルが対応する推論の強度。
+// 弱い順。
 export function getOrderedModelEfforts(
   model: EffortCapableModelMetadata,
 ): ReasoningEffortLevel[] {
@@ -52,6 +58,11 @@ export function getOrderedModelEfforts(
  * model with all six levels one cell of headroom against a five-wide gauge,
  * clamping `xhigh` and `max` to the same all-filled bar.
  */
+// モデルの推論の強度を「■■■□□」のような固定幅のゲージで示す。
+// モデルの対応段階数は 2～6 と異なり、モデルごとに幅を変えると後続の列が揃わないため、幅を一定にする。
+// 対応段数を超えた分は空白で埋める。
+// 思考を無効にする none は最下限として塗りつぶしを 0 マスにし、段数にも数えない。
+// 数えてしまうと、全 6 段階に対応するモデルでは幅 5 マスから 1 マス分の余裕が失われ、xhigh と max の両方で全マスが埋まる。
 export function formatEffortMeter(
   orderedEfforts: readonly ReasoningEffortLevel[],
   current: ReasoningEffortLevel | undefined,
@@ -60,6 +71,8 @@ export function formatEffortMeter(
   if (width <= 0) return '';
   // `none` reads as "off" rather than as the weakest setting, so it is not a
   // rung on the ladder: the scale runs from the weakest *thinking* level up.
+  // none は最弱の設定ではなく「オフ」を意味するので、強度の段階には入れない。
+  // 実際に思考する最も弱い設定から段階を数える。
   const scale = orderedEfforts.filter((effort) => effort !== 'none');
   if (scale.length === 0) return ' '.repeat(width);
   const cells = Math.min(scale.length, width);

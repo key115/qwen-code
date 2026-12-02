@@ -638,6 +638,12 @@ describe('SettingsWatcher', () => {
       // requiresRestart:false, so an MCP-server-only edit must reach the
       // listener that drives reinitializeMcpServers. Before the schema flip
       // this change was suppressed and the runtime reconcile never fired.
+      //
+      // 日本語
+      // ウォッチャーとスキーマの連携の回帰テスト。mcpServers は現在
+      // requiresRestart:false なので、MCP サーバーだけの編集も
+      // reinitializeMcpServers を呼ぶリスナーに届く必要がある。スキーマ変更前は
+      // この変更が抑制され、ランタイムに反映されなかった。
       watcher.startWatching();
       const listener = vi.fn();
       watcher.addChangeListener(listener);
@@ -662,6 +668,11 @@ describe('SettingsWatcher', () => {
       // mcp.excluded / mcp.allowed feed mcpGatingEqual; the leaf is now
       // requiresRestart:false even though the mcp parent stays true (the
       // watcher resolves the longest-matching schema key, so the leaf wins).
+      //
+      // 日本語
+      // mcp.excluded と mcp.allowed は mcpGatingEqual に渡る。親の mcp は true のままだが、
+      // 末端の設定は requiresRestart:false になった。ウォッチャーは
+      // 最長で一致するキーを採用するので、末端の設定が優先される。
       watcher.startWatching();
       const listener = vi.fn();
       watcher.addChangeListener(listener);
@@ -717,6 +728,10 @@ describe('SettingsWatcher', () => {
 
       // Seed real (hot-reloadable) content so the deletion actually removes a
       // key — deleting an empty-content file has nothing to hot-reload.
+      //
+      // 日本語
+      // ホットリロード可能な実データを入れ、ファイルを削除したときに
+      // キーが実際に消えるようにする。空のファイルの削除には反映する内容がない。
       const userFile = settings.forScope(SettingScope.User);
       userFile.settings = s({ ui: { theme: 'dark' } });
       userFile.rawJson = '{"ui":{"theme":"dark"}}';
@@ -840,8 +855,14 @@ describe('SettingsWatcher', () => {
       watcher.startWatching();
 
       // No directory is ever created on the user's behalf.
+      //
+      // 日本語
+      // ユーザーに代わってディレクトリを作成することはない。
       expect(mockMkdirSync).not.toHaveBeenCalled();
       // Both scopes bootstrap-watch their parent dirs.
+      //
+      // 日本語
+      // 両方のスコープで、まず親ディレクトリの監視を始める。
       expect(mockWatch).toHaveBeenCalledTimes(2);
       expect(mockWatch).toHaveBeenCalledWith(
         '/home/user',
@@ -856,6 +877,9 @@ describe('SettingsWatcher', () => {
 
   describe('lazy directory watching', () => {
     // promote/demote await chokidar's async close(); flush microtasks/timers.
+    //
+    // 日本語
+    // 監視対象の切り替えで chokidar の非同期 close() を待つので、マイクロタスクとタイマーを消化する。
     const flush = () => vi.advanceTimersByTimeAsync(0);
 
     function lastWatchOptions(): {
@@ -906,9 +930,15 @@ describe('SettingsWatcher', () => {
       const { ignored } = lastWatchOptions();
       expect(ignored).toBeTypeOf('function');
       // Watch root and the target dir are allowed (not ignored).
+      //
+      // 日本語
+      // 監視のルートと対象ディレクトリは、無視対象にしない。
       expect(ignored!('/home/user')).toBe(false);
       expect(ignored!('/home/user/.qwen')).toBe(false);
       // Unrelated top-level entries are ignored.
+      //
+      // 日本語
+      // 無関係なトップレベルの項目は無視する。
       expect(ignored!('/home/user/Documents')).toBe(true);
       expect(ignored!('/home/user/.bashrc')).toBe(true);
 
@@ -924,19 +954,31 @@ describe('SettingsWatcher', () => {
       w.startWatching();
 
       // Bootstrap watcher on the parent.
+      //
+      // 日本語
+      // 親ディレクトリの初期監視を始める。
       expect(mockWatchers).toHaveLength(1);
       expect(mockWatchers[0].dir).toBe('/home/user');
 
       // `.qwen` is created.
+      //
+      // 日本語
+      // `.qwen` が作られる。
       fireAllEvent(0, 'addDir', '/home/user/.qwen');
       await flush();
 
       // Bootstrap closed, target watcher opened on `.qwen`.
+      //
+      // 日本語
+      // 親の初期監視を閉じ、`.qwen` 自体の監視を始める。
       expect(mockWatchers[0].instance.close).toHaveBeenCalled();
       expect(mockWatchers).toHaveLength(2);
       expect(mockWatchers[1].dir).toBe('/home/user/.qwen');
 
       // A settings.json already inside `.qwen` is picked up via a refresh.
+      //
+      // 日本語
+      // `.qwen` にすでにある settings.json は再読み込み時に検出する。
       vi.mocked(workspaceOnly.reloadScopeFromDisk).mockImplementation(
         (scope: SettingScope) => {
           workspaceOnly.forScope(scope).settings = s({ promoted: true });
@@ -957,12 +999,18 @@ describe('SettingsWatcher', () => {
       });
       const w = new SettingsWatcher(workspaceOnly);
       // Branch check: missing; TOCTOU re-check: now present.
+      //
+      // 日本語
+      // 最初の判定では存在せず、TOCTOU 対策の再確認では存在する。
       mockExistsSync.mockReturnValueOnce(false).mockReturnValue(true);
 
       w.startWatching();
       await flush();
 
       // Bootstrap on parent, then immediate promote to `.qwen` without an event.
+      //
+      // 日本語
+      // 親の監視を始めた後、イベントを待たずにすぐ `.qwen` の監視に切り替える。
       expect(mockWatchers).toHaveLength(2);
       expect(mockWatchers[0].dir).toBe('/home/user');
       expect(mockWatchers[1].dir).toBe('/home/user/.qwen');
@@ -1005,6 +1053,10 @@ describe('SettingsWatcher', () => {
       const w = new SettingsWatcher(workspaceOnly);
       // dir exists at startup -> target watcher; gone afterwards so the
       // post-demote TOCTOU re-check does not immediately re-promote.
+      //
+      // 日本語
+      // 起動時はディレクトリが存在するので対象を直接監視する。その後で消えるため、
+      // 親の監視に戻した後の TOCTOU 再確認で、すぐに対象の監視へ戻ることはない。
       mockExistsSync.mockReturnValueOnce(true).mockReturnValue(false);
       w.startWatching();
 
@@ -1012,15 +1064,24 @@ describe('SettingsWatcher', () => {
       expect(mockWatchers[0].dir).toBe('/home/user/.qwen');
 
       // `.qwen` directory itself is removed.
+      //
+      // 日本語
+      // `.qwen` ディレクトリ自体が削除される。
       fireAllEvent(0, 'unlinkDir', '/home/user/.qwen');
       await flush();
 
       // Re-bootstrapped on the parent.
+      //
+      // 日本語
+      // 親の監視を再開した。
       expect(mockWatchers[0].instance.close).toHaveBeenCalled();
       expect(mockWatchers).toHaveLength(2);
       expect(mockWatchers[1].dir).toBe('/home/user');
 
       // A subsequent re-create promotes again.
+      //
+      // 日本語
+      // その後にディレクトリが再作成されると、再び直接監視に切り替わる。
       fireAllEvent(1, 'addDir', '/home/user/.qwen');
       await flush();
       expect(mockWatchers).toHaveLength(3);
@@ -1038,12 +1099,19 @@ describe('SettingsWatcher', () => {
       w.startWatching();
 
       // First promotion.
+      //
+      // 日本語
+      // 最初の監視切り替え。
       fireAllEvent(0, 'addDir', '/home/user/.qwen');
       await flush();
       expect(mockWatchers).toHaveLength(2);
 
       // A stale event from the already-closed bootstrap watcher must be ignored
       // by the generation guard — no second target watcher is created.
+      //
+      // 日本語
+      // すでに閉じた初期ウォッチャーから遅れて届くイベントは世代チェックで無視し、
+      // 対象のウォッチャーを二重に作らない。
       fireAllEvent(0, 'addDir', '/home/user/.qwen');
       await flush();
       expect(mockWatchers).toHaveLength(2);

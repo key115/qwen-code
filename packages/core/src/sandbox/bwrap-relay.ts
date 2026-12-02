@@ -74,6 +74,10 @@ if (!shareInput && !inputBridge) {
 }
 // Initialize Node's shared output descriptors before bwrap restores blocking
 // mode; lazy initialization after spawn would race and re-enable O_NONBLOCK.
+//
+// 日本語
+// bwrap がブロッキングモードに戻す前に、Node の共有出力記述子を初期化します。
+// 起動後に遅延初期化すると競合し、O_NONBLOCK が再び有効になります。
 void process.stdout;
 void process.stderr;
 const backendArgs = ['--json-status-fd', '3', ...args];
@@ -91,6 +95,11 @@ let failed = false;
 // A backend or input-helper spawn error proves the payload never ran. A status-stream
 // transport error or a wire overflow can happen after the payload has
 // executed, so those must stay unattested (PR #12067 review, round 2).
+//
+// 日本語
+// バックエンドまたは入力ヘルパーの起動エラーは、実行対象が一度も動かなかった証拠です。
+// 状態ストリームの通信エラーやデータ量の上限超過は、実行対象が
+// 動いた後にも発生し得るので、実行有無の確認済みとして扱いません（PR #12067 の第2回レビュー）。
 let spawnFailed = false;
 const statusStream = child.stdio[3] as Readable;
 statusStream.on('data', (chunk: Buffer) => {
@@ -111,6 +120,12 @@ child.on('close', (code, signal) => {
   // attest that explicitly so the finalizer can clean up instead of
   // retaining the dirs for inspection. Every other failure mode leaves the
   // field absent: absence of evidence is not evidence of absence.
+  //
+  // 日本語
+  // バックエンドか入力ヘルパーの起動に失敗した場合、実行対象は動いていません。
+  // その事実を明示し、終了処理が調査用にディレクトリを保持せず
+  // 片付けられるようにします。他の失敗時はフィールドを省略します。
+  // 実行の証拠がないだけでは、未実行とは判断できません。
   const status = signal
     ? { state: 'interrupted' }
     : failed

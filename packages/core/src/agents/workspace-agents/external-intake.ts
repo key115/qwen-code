@@ -5,6 +5,11 @@
  */
 
 /**
+ *
+ * 日本語
+ * 外部タスクと依頼した呼び出し元の対応関係を管理します。
+ * A2A のプロトコル側は `a2a-contract.ts` に定義し、このファイルは永続化を担当します。外部タスクはチャットセッション内のエージェント実行ですが、セッションにも実行にも外部の依頼主の情報はありません。そのため呼び出し元ごとに `<agentsDir>/a2a/<callerId>.json` を用意し、モード 0600 でワークスペースのロック下に保存します。守るのは、再試行で作業を二重に開始しないことと、ほかの呼び出し元の作業を閲覧・操作・続行できないことです。
+ * 受付は 3 段階です。まずリクエストキーを予約し、次にロック外でセッションを作成してメッセージを投稿し、最後に実行を記録します。実行の開始をロック内で行わないのは、オーケストレーターも実行の保存に同じロックを使い、入れ子を認めないためです。実行を記録する前に止まった予約は、同じ依頼の再試行で引き継ぎ、複製しません。
  * @fileoverview Which external tasks belong to which caller.
  *
  * The protocol half of A2A is frozen in `a2a-contract.ts`; this is the store
@@ -45,46 +50,49 @@ const A2A_DIRNAME = 'a2a';
 
 export const A2A_CALLER_FILE_SCHEMA_VERSION = 1 as const;
 
-/** The first terminal view of a task, kept so it outlives the run's records. */
+/** The first terminal view of a task, kept so it outlives the run's records. （タスクが最初に終端状態に達したときの情報を保持し、実行の元レコードが消えた後にも参照できるようにします。） */
 export interface ExternalTaskResult {
   state: A2ATaskState;
-  /** Epoch ms the task reached that state. */
+  /** Epoch ms the task reached that state. （タスクがその状態に達した時刻をエポックからのミリ秒で表します。） */
   at: number;
-  /** The granted agent's reply. */
+  /** The granted agent's reply. （許可対象のエージェントが返した回答です。） */
   answer?: string;
   error?: string;
   localStatus?: SessionAgentRunStatus;
   tokensUsed?: number;
 }
 
-/** One accepted (or reserved) external message. */
+/** One accepted (or reserved) external message. （受け付け済み、または予約済みの外部メッセージ 1 件です。） */
 export interface ExternalTaskEntry {
-  /** {@link externalRequestKey} of the request. */
+  /** {@link externalRequestKey} of the request. （このリクエストの {@link externalRequestKey} です。） */
   key: string;
-  /** Digest of what was asked; a reused key with another digest is refused. */
+  /** Digest of what was asked; a reused key with another digest is refused. （依頼内容のダイジェストです。同じキーでダイジェストが異なる依頼は拒否します。） */
   contentHash: string;
   agentId: string;
   messageId: string;
   createdAt: number;
-  /** The chat session (A2A `contextId`); absent until it exists. */
+  /** The chat session (A2A `contextId`); absent until it exists. （チャットセッションの ID（A2A の `contextId`）です。セッションを作成するまでは未設定です。） */
   sessionId?: string;
   /**
    * The agent run (A2A task id); absent until the post was accepted. Two
    * entries share one when the second message arrived while the first run
    * was still queued: the orchestrator coalesces them into one run.
+   *
+   * 日本語
+   * エージェントの実行 ID（A2A のタスク ID）です。投稿の受付までは未設定です。最初の実行がまだキューにある間に 2 件目のメッセージが届いた場合、オーケストレーターが 1 件の実行にまとめるため、2 つのエントリが同じ実行 ID を共有します。
    */
   taskId?: string;
   result?: ExternalTaskResult;
 }
 
-/** A chat session the daemon created for this caller and agent. */
+/** A chat session the daemon created for this caller and agent. （デーモンがこの呼び出し元とエージェントのために作成したチャットセッションです。） */
 export interface ExternalContextEntry {
   sessionId: string;
   agentId: string;
   createdAt: number;
 }
 
-/** On disk: `<agentsDir>/a2a/<callerId>.json`, mode 0600. */
+/** On disk: `<agentsDir>/a2a/<callerId>.json`, mode 0600. （ディスク上の保存先は `<agentsDir>/a2a/<callerId>.json`、モードは 0600 です。） */
 export interface ExternalCallerFile {
   schemaVersion: typeof A2A_CALLER_FILE_SCHEMA_VERSION;
   callerId: string;
@@ -99,6 +107,10 @@ export interface ExternalCallerFile {
  * every other failure: it is not "your request failed", it is "you already used
  * this id for something else", and a caller that cannot tell those apart will
  * retry forever.
+ *
+ * 日本語
+ * 呼び出し元が同じキーを異なる内容で再使用したときに送出します。
+ * トランスポートが通常の失敗と区別して「その ID は別の依頼で使用済み」と応答できるよう、独自のエラークラスを用意します。区別できないと、呼び出し元が際限なく再試行してしまいます。
  */
 export class ExternalIntakeConflictError extends Error {
   constructor(
@@ -115,6 +127,9 @@ export class ExternalIntakeConflictError extends Error {
 /**
  * Raised for a `contextId` that is not a session this caller was given for
  * this agent. One answer for "no such session" and "someone else's".
+ *
+ * 日本語
+ * `contextId` が、対象エージェントについてこの呼び出し元に割り当てられたセッションでなければ送出します。「存在しないセッション」と「別の呼び出し元のセッション」には同じ結果を返します。
  */
 export class ExternalIntakeUnknownContextError extends Error {
   constructor() {
@@ -124,21 +139,21 @@ export class ExternalIntakeUnknownContextError extends Error {
 }
 
 export interface ExternalSubmission {
-  /** Stable id of the authenticated caller, from the transport's auth. */
+  /** Stable id of the authenticated caller, from the transport's auth. （トランスポートの認証で確認した呼び出し元の、安定した ID です。） */
   callerId: string;
-  /** The local agent this work is aimed at. */
+  /** The local agent this work is aimed at. （この作業の対象となるローカルエージェントです。） */
   targetAgentId: string;
-  /** `Message.messageId` as the caller minted it. */
+  /** `Message.messageId` as the caller minted it. （呼び出し元が発行した `Message.messageId` です。） */
   messageId: string;
   text: string;
-  /** Continue in this chat session; absent starts a new one. */
+  /** Continue in this chat session; absent starts a new one. （続行するチャットセッションです。省略すると新しいセッションを開始します。） */
   contextId?: string;
 }
 
 export type ExternalReservation =
-  /** The same request was accepted before; nothing more to do. */
+  /** The same request was accepted before; nothing more to do. （同じ依頼を以前に受け付けているため、追加の処理は不要です。） */
   | { outcome: 'duplicate'; entry: ExternalTaskEntry }
-  /** New, or a retry of a request whose run was never recorded. */
+  /** New, or a retry of a request whose run was never recorded. （新しい依頼か、実行を記録する前に中断した依頼の再試行です。） */
   | { outcome: 'reserved'; entry: ExternalTaskEntry };
 
 export function getExternalCallersDir(projectRoot: string): string {
@@ -151,6 +166,10 @@ export function getExternalCallerFilePath(
 ): string {
   // Caller ids come from grants, which hold the same pattern; anything else
   // could escape the directory.
+  //
+  // 日本語
+  // 呼び出し元の ID は権限付与に由来し、そこでも同じ形式を要求しています。
+  // この制限により、ファイルを所定のディレクトリ内に保ちます。
   if (!isValidId(callerId)) {
     throw new Error(`Invalid caller id: ${JSON.stringify(callerId)}`);
   }
@@ -220,6 +239,9 @@ function isValidContextEntry(value: unknown): value is ExternalContextEntry {
  * Parses a caller file read from disk. Refuses rather than repairs: treating
  * an unreadable file as empty would forget every idempotency key in it, and
  * a retry would then start the work a second time.
+ *
+ * 日本語
+ * ディスクから読み込んだ呼び出し元のファイルを解析します。不正な場合は自動修復せず拒否します。読めないファイルを空とみなすと、保存済みの冪等性キーをすべて忘れ、再試行が作業を二重に開始してしまうためです。
  */
 export function parseExternalCallerFile(
   value: unknown,
@@ -260,6 +282,9 @@ export function parseExternalCallerFile(
 /**
  * One caller's file. Read without the lock: writes are atomic renames, and a
  * reader only ever needs a consistent snapshot. Absent is an empty file.
+ *
+ * 日本語
+ * 呼び出し元 1 件分のファイルです。書き込みはアトミックな名前変更で確定し、読み手には一貫したスナップショットがあればよいので、ロックなしで読みます。ファイルがまだない場合は空として扱います。
  */
 export async function readExternalCallerFile(
   projectRoot: string,
@@ -289,6 +314,9 @@ export async function readExternalCallerFile(
 /**
  * Read-modify-write under the workspace lock. Must not be called from inside
  * another agent store transaction: the lock refuses to nest.
+ *
+ * 日本語
+ * ワークスペースのロック下で読み取り、変更、書き込みを行います。ロックは入れ子にできないため、別のエージェントストアのトランザクション内から呼ぶことはできません。
  */
 async function updateExternalCallerFile<T>(
   projectRoot: string,
@@ -301,6 +329,10 @@ async function updateExternalCallerFile<T>(
     const result = mutate(file);
     // Validate what is about to be written with the rules a read uses, so a
     // bad in-memory value fails here rather than wedging the next read.
+    //
+    // 日本語
+    // 書き込もうとしている値を、読み取り時と同じ規則で検証します。
+    // これにより、不正なメモリ上の値をここで拒否し、次の読み取りができなくなるのを防ぎます。
     parseExternalCallerFile(file, callerId, filePath);
     await fs.mkdir(getExternalCallersDir(projectRoot), {
       recursive: true,
@@ -319,6 +351,10 @@ async function updateExternalCallerFile<T>(
  * content across field boundaries without changing the digest. The context
  * is part of it: the same message id sent into another session is a
  * different request.
+ *
+ * 日本語
+ * 同じキーの依頼が前回と同一かを判断するダイジェストです。
+ * キー自体と同様に、外部から来た文字列の各フィールドに長さを付け、境界が一意に定まる形式で計算します。コンテキストも含めるため、同じメッセージ ID でも別のセッション宛てなら別の依頼として扱います。
  */
 function contentHashOf(submission: ExternalSubmission): string {
   const hash = createHash('sha256');
@@ -334,6 +370,10 @@ function contentHashOf(submission: ExternalSubmission): string {
  * The lookup and the reservation are one write. Split across two, a retry
  * arriving between them would be looked up, not found, and accepted a second
  * time — which is exactly the failure the key exists to prevent.
+ *
+ * 日本語
+ * 手順 1。リクエストキーを予約するか、以前の依頼の再試行であると識別します。
+ * 検索と予約を 1 回の書き込みで処理します。途中に別の再試行があっても同じ依頼を二重に受け付けないためです。
  */
 export async function reserveExternalSubmission(
   projectRoot: string,
@@ -356,6 +396,10 @@ export async function reserveExternalSubmission(
         }
         // Deliberately does not post the message again. A retry means the
         // caller did not hear the answer, not that it wants the work twice.
+        //
+        // 日本語
+        // メッセージは意図して再投稿しません。再試行は前回の回答が呼び出し元に届かなかったという意味で、
+        // 同じ作業を 2 回依頼するという意味ではありません。
         return existing.taskId
           ? { outcome: 'duplicate', entry: { ...existing } }
           : { outcome: 'reserved', entry: { ...existing } };
@@ -388,6 +432,9 @@ export async function reserveExternalSubmission(
  * Step 2 (new context only): records the chat session created for a
  * reservation. Recorded before the message is posted, so a retry after a
  * crash continues in that session instead of creating another.
+ *
+ * 日本語
+ * 手順 2（新しいコンテキストの場合だけ）。予約のために作成したチャットセッションを記録します。投稿する前に記録するため、その後クラッシュしても、再試行が新規に作らず同じセッションを引き継げます。
  */
 export async function attachExternalSession(
   projectRoot: string,
@@ -420,6 +467,10 @@ export async function attachExternalSession(
  * Drops the context only when no other entry names that session. A context is
  * what makes a `contextId` this caller may continue, so one another task
  * still needs stays.
+ *
+ * 日本語
+ * 恒久的な拒否によって今後も投稿されないセッションについて、{@link attachExternalSession} による対応付けを元に戻します。これをしないと、所有者の一覧に空のチャットセッションが残り、再試行のたびに予約がそこを指します。セッション自体を取り除くのは呼び出し元の責任で、この処理の後に行います。順序が逆だと、予約が存在しないセッションを参照します。
+ * コンテキストを取り除くのは、ほかのエントリがそのセッションを参照していない場合だけです。`contextId` をこの呼び出し元が続行できる根拠はコンテキストにあるため、別のタスクがまだ必要とするものは残します。
  */
 export async function releaseExternalReservation(
   projectRoot: string,
@@ -441,7 +492,7 @@ export async function releaseExternalReservation(
   });
 }
 
-/** Step 3: records the run the post started. Returns the updated entry. */
+/** Step 3: records the run the post started. Returns the updated entry. （手順 3。投稿が開始した実行を記録し、更新済みのエントリを返します。） */
 export async function completeExternalSubmission(
   projectRoot: string,
   callerId: string,
@@ -460,6 +511,9 @@ export async function completeExternalSubmission(
  * Keeps the first terminal view of a task, on every entry that names it.
  * Never overwrites one already kept unless `replace`: the owner retried a
  * failed run and the retry has ended.
+ *
+ * 日本語
+ * タスクの最初の終端状態を、そのタスクを参照するすべてのエントリで保持します。すでに保持した値を上書きするのは `replace` を指定したときだけです。所有者が失敗した実行を再試行し、その試行も終了した場合に使います。
  */
 export async function recordExternalTaskResult(
   projectRoot: string,
@@ -485,6 +539,10 @@ export async function recordExternalTaskResult(
  * Returns `undefined` for "no such task" and for "not yours" alike. The
  * transport must not distinguish them either: a caller able to tell a task
  * exists but belongs to someone else can enumerate another client's work.
+ *
+ * 日本語
+ * この呼び出し元が所有していればタスクを 1 件返します。
+ * 存在しない場合と、別の呼び出し元が所有する場合はいずれも `undefined` を返します。トランスポートの応答でも両者を区別せず、ほかの利用者の作業の存在を開示しないようにします。
  */
 export async function getExternalTaskForCaller(
   projectRoot: string,
@@ -499,6 +557,9 @@ export async function getExternalTaskForCaller(
 /**
  * This caller's accepted tasks for one agent, oldest first, one entry per
  * task (coalesced messages share a task).
+ *
+ * 日本語
+ * この呼び出し元について、1 つのエージェントが受け付けたタスクを古い順に返します。タスクごとに 1 エントリで、統合されたメッセージは同じタスクを共有します。
  */
 export async function listExternalTasksForCaller(
   projectRoot: string,

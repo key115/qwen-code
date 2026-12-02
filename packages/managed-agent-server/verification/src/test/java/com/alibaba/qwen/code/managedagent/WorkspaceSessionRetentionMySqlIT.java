@@ -126,6 +126,8 @@ class WorkspaceSessionRetentionMySqlIT {
     @ParameterizedTest
     // The retirement UPDATE advances gmt_modified first. A stale prefix here does not
     // fail loudly: it silently stops injecting the fault and leaves rollback untested.
+    // 退役の UPDATE は最初に gmt_modified を進める。ここで接頭辞が古くなっても明示的には失敗せず、
+    // 障害を発生させないままロールバックが未検証となる。
     @ValueSource(strings = {
             "UPDATE ma_output_capture SET gmt_modified = " + ManagedSchemaTime.SQL_NOW + ", retention_state",
             "UPDATE ma_session SET status = 'DELETED'",
@@ -292,6 +294,11 @@ class WorkspaceSessionRetentionMySqlIT {
      * waits on the Session root that retirement holds, and every consistent
      * read it runs comes after that wait, so it fails with the retirement's
      * name instead of renewing a retired writer.
+     *
+     * 退役処理の後ろで待機するハートビートは、退役のコミット後にその状態を検出しなければならない。
+     * renewWriter はテナントガードを取得せず（#13800）、退役側のセッションルートを待つ。
+     * 一貫性を必要とする読み取りはすべて待機後に行うため、退役済みの書き込み元を更新せず、退役を示す
+     * 失敗となる。
      */
     @Test
     void retirementSerializesAQueuedWriterRenewal() throws Exception {
@@ -301,6 +308,8 @@ class WorkspaceSessionRetentionMySqlIT {
         publication(tenant, session);
         // Restore the sealed writer with a lapsed lease: retirement then
         // proceeds, and a renewal that misses it fails on the lease instead.
+        // 封印済みの書き込み元をリース失効済みで復元する。これなら退役が進み、それを見落とした更新も
+        // リースの条件で失敗する。
         jdbc.update("UPDATE ma_session_head SET state = 'ACTIVE',"
                 + " writer_lease_until = (" + ManagedSchemaTime.SQL_NOW + " + -60000)");
         var deletion = deleteClaim(store, tenant, session);
@@ -348,6 +357,7 @@ class WorkspaceSessionRetentionMySqlIT {
         String tenant = "renewal";
         String session = closed(store, tenant, true);
         // Restore a residual private writer to exercise the retirement safety check.
+        // 残存する非公開の書き込み元を復元して、退役時の安全性の検査を実行する。
         jdbc.update("UPDATE ma_session_head SET state = 'ACTIVE', writer_lease_until = (" + ManagedSchemaTime.SQL_NOW + " + 60000)");
         var deletion = deleteClaim(store, tenant, session);
         var sessions = com.alibaba.qwen.code.managedagent.VerificationFixtures.managedSessionStore(jdbc);

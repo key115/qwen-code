@@ -33,6 +33,18 @@ import java.util.Map;
  * <p>See docs/design/2026-11-14-managed-loop-skill-asset.md. The deployment
  * gates are operation gates that leave the tool declaration in place, so the
  * variant is selected by profile alone, not by gate state.
+ *
+ * 作成を受け付ける際に組み込む Managed 向けの /loop スキル。説明と本文は、同梱のローカル
+ * SKILL.md から生成してリポジトリに収録した JSON の付随ファイルから読む
+ * （packages/core/src/skills/bundled/loop/ の managed-loop-skill.ts）。TypeScript の整合性テスト
+ * が各ファイルと同梱元との一致を確認する。このクラスは選択だけを行う。Session
+ * のツールプロファイルが宣言する作成ツールだけを本文に含むファイルを選び、文字列は組み立てない。
+ * サーバーが置き換えてよいのは、登録済みの同梱本文と完全一致する Web Shell の loop インポート
+ * だけである。ユーザーまたは定義の作成者が書いた loop は保持し、サーバー版を追加しない。
+ * 子では本文の比較でなく、親に固定された定義を由来の判定に使うため、付随ファイルを再生成しても
+ * 正しく識別できる。設計は docs/design/2026-11-14-managed-loop-skill-asset.md を参照。
+ * デプロイ時のゲートは操作を制限してもツール宣言を残すため、選択はゲートの状態に依存せず
+ * プロファイルだけで決まる。
  */
 final class ManagedLoopSkill {
     static final String NAME = "loop";
@@ -43,6 +55,9 @@ final class ManagedLoopSkill {
     }
 
     /** The parsed sidecars are immutable classpath constants pinned by the
+     *
+     * 解析済みの付随ファイルは、整合性テストで内容を確認する不変のクラスパス定数である。
+     * 受け入れのたびに読み直さず、一度だけ読む。
      * parity test; read them once, not per admission. */
     private static Map<String, Map<String, Object>> sidecars() {
         Map<String, Map<String, Object>> cache = sidecarCache;
@@ -65,6 +80,9 @@ final class ManagedLoopSkill {
     /**
      * The loop skill for a profile, or null when the profile declares no loop
      * creator (cron_create or loop_wakeup) and so must not receive the skill.
+     *
+     * 指定のプロファイルに対応する loop スキル。ループを作成できる cron_create も loop_wakeup
+     * も宣言しないプロファイルにはスキルを渡せないため、null を返す。
      */
     static Map<String, Object> forProfile(String profile) {
         String key;
@@ -87,6 +105,9 @@ final class ManagedLoopSkill {
     }
 
     /** Whether a caller entry is the Web Shell's verbatim bundled import (the
+     *
+     * 呼び出し元の項目が、ユーザー作成のスキルではなく Web Shell の同梱インポートそのものかを判定
+     * する。サーバーが置き換えてよい loop はこの同梱版だけである。
      * only loop the server may replace), as opposed to a user-authored skill. */
     private static boolean isBundledLoop(Map<String, Object> skill) {
         return NAME.equals(skill.get("name"))
@@ -96,6 +117,10 @@ final class ManagedLoopSkill {
     /** Whether a loop body is one the server publishes (a profile variant or the
      * verbatim bundled import), as opposed to user- or definition-authored text.
      * Only a positively identified server loop may be dropped from a child; a
+     *
+     * loop の本文がサーバーの公開したもの（プロファイル別の版か、そのままの同梱インポート）か、
+     * ユーザーまたは定義の作成者が書いたものかを判定する。子から除去できるのはサーバー版と確認でき
+     * た loop だけで、どの付随ファイルにも一致しない本文をサーバー版とはみなさない。
      * body that matches no sidecar is never assumed to be the server's. */
     private static boolean isServerLoopBody(Object body) {
         return body instanceof String text
@@ -126,6 +151,20 @@ final class ManagedLoopSkill {
      * rather than being refused (a catalog already over capacity without the
      * variant is still refused by the admission validation). Kept here so the
      * admission class does not grow.
+     *
+     * 呼び出し元のスキルとプロファイル用の loop を受け入れ時のカタログに追加する。プロファイル用の版
+     * を組み込んだ場合は検証済みカタログを返し、それ以外は null を返して呼び出し元が merged
+     * を検証する。検証とシリアライズは一度だけ行い、受け入れ側は結果を再利用する。merged の先頭には
+     * 固定済み定義のスキルが入り、その後に callerSkills を追加する。definitionCount は先頭から何件が
+     * 定義由来かを表す。作成時に固定した情報がすでに呼び出し元のカタログを含む経路では、そのカタログ
+     * を呼び出し元の範囲として渡す（定義由来は 0 件）。その同梱インポートもサーバーが置換・除去
+     * できる。置き換えるのは Web Shell の同梱 loop インポートだけで、その項目の model_invocable と
+     * user_invocable フラグを引き継ぐ。ユーザー・定義由来の loop は保持し、名前の一意性を守るため別
+     * の版は追加しない。ループ作成ツールを持たないプロファイルでは、使えないツール名を含む本文を公開
+     * しないよう呼び出し元の同梱インポートを除去する。組み込みの条件は、合意済みの Session Skills
+     * 機能とカタログの空き容量である。公開上限の 256 件または 2 MiB に収まらなければ追加せず、
+     * 同梱インポートも除去したままとし、容量内で作成を成功させる。別の版を加える前から容量を超えて
+     * いるカタログは受け入れ時の検証で拒否する。受け入れクラスが肥大化しないよう、ここに置く。
      */
     static List<Map<String, Object>> mergeInto(List<Map<String, Object>> merged,
             List<Map<String, Object>> callerSkills, int definitionCount, String profile,
@@ -141,6 +180,9 @@ final class ManagedLoopSkill {
         // inject no rival variant. Classify the whole caller loop set so a bundled
         // sibling cannot drag a user-authored loop into the delete below; caller
         // validation reports the duplicate rather than silently dropping user content.
+        // 呼び出し元のユーザーが作成した loop はサーバーの置換対象ではないので保持し、競合する別の版も
+        // 追加しない。呼び出し元の loop 全体の由来を判定し、同梱版が並んでいても後続の削除でユーザーの
+        // loop まで消さない。重複は呼び出し側の検証で報告し、ユーザーの内容を黙って除去しない。
         if (callerSlice.stream()
                 .anyMatch(skill -> NAME.equals(skill.get("name")) && !isBundledLoop(skill))) {
             return null;
@@ -148,6 +190,7 @@ final class ManagedLoopSkill {
         Map<String, Object> callerLoop = callerSlice.stream()
                 .filter(ManagedLoopSkill::isBundledLoop).findFirst().orElse(null);
         // Only the bundled caller import is the server's to replace.
+        // サーバーが置き換えてよいのは、呼び出し元が渡した同梱インポートだけである。
         callerSlice.removeIf(ManagedLoopSkill::isBundledLoop);
         if (definitionHasLoop) {
             return null;
@@ -174,6 +217,10 @@ final class ManagedLoopSkill {
             // validation would refuse the creation. The bundled import is the
             // server's to manage (a creator-less profile drops it too), so the
             // creation succeeds within capacity instead of losing every skill.
+            // 組み込みを行わず、同梱インポートも除去したままにする。戻すと再びカタログの容量を超え、
+            // 受け入れ時の検証が作成を拒否してしまう。同梱インポートはサーバーの管理対象であり、作成ツール
+            // のないプロファイルでも除去される。この扱いにより、すべてのスキルを失わずに容量内で作成
+            // できる。
             return null;
         }
         merged.add(loop);
@@ -195,6 +242,16 @@ final class ManagedLoopSkill {
      * no sidecar) is the user's content and is never silently deleted. An empty
      * resolved catalog saves nothing rather than an empty row, which every later
      * snapshot read would reject.
+     *
+     * 子のために保存するカタログ。保存対象がなければ null を返す。継承元のカタログが null なら保存せ
+     * ず、子のプロファイルが null なら親のカタログをそのまま継承する。null 以外の子プロファイルは、
+     * スナップショットから作成した子の READ だけである。サーバーが組み込んだ loop は READ
+     * が宣言しない作成ツールを含むため除去し、親の固定済み定義に属する loop はそのまま引き継ぐ。
+     * 由来は本文だけに頼らず、組み込み時に親のスナップショットに記録した serverLoopInjected
+     * で判定する。以前のビルドが書いた版も付随ファイルの再生成後に除去できる。現在の付随ファイルと
+     * 本文が一致するものも予備の判定に使う。サーバーによる組み込み記録がなく、どの付随ファイルとも
+     * 一致しないユーザー作成の loop は、黙って削除しない。解決結果が空なら何も保存しない。
+     * 空の行を保存すると、以降どのスナップショット読み取りでも拒否されるためである。
      */
     static List<Map<String, Object>> childCatalog(
             List<Map<String, Object>> inherited, String childProfile,

@@ -6,6 +6,7 @@ public final class ToolExecutionRecordFixtures {
 
     // A snapshot that matches the stored claim and version but carries a
     // different request identity.
+    // 保存済みの操作権とバージョンに一致するが、要求の識別情報だけが異なるスナップショット。
     public static ToolExecutionRecord withIdentity(ToolExecutionRecord stored,
             String idempotencyKey, String bindingId, long runtimeGeneration,
             String harnessSessionId) {

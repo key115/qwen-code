@@ -54,24 +54,30 @@ describe('usePasteExpansion', () => {
       result.current.markUnsafePaste();
     });
     // 30ms elapses — still inside the window.
+    // 30ミリ秒経過しました。
+    // まだ有効期間内です。
     act(() => {
       vi.advanceTimersByTime(30);
     });
     expect(result.current.isRecentPaste()).toBe(true);
 
     // Re-mark restarts the 40ms window.
+    // もう一度マークすると、40ミリ秒の有効期間が最初から始まります。
     act(() => {
       result.current.markUnsafePaste();
     });
     expect(result.current.isRecentPaste()).toBe(true);
 
     // 30ms after the second mark — would have cleared if timer hadn't reset.
+    // 2回目のマークから30ミリ秒経過しました。
+    // タイマーがリセットされていなければ、すでに状態は消えていたはずです。
     act(() => {
       vi.advanceTimersByTime(30);
     });
     expect(result.current.isRecentPaste()).toBe(true);
 
     // 10ms more reaches the new window's end.
+    // さらに10ミリ秒で新しい有効期間の終端に達します。
     act(() => {
       vi.advanceTimersByTime(10);
     });

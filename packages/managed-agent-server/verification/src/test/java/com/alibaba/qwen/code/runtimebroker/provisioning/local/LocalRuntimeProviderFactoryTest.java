@@ -54,6 +54,8 @@ class LocalRuntimeProviderFactoryTest {
             settings.getRuntimeBroker().setWorkspaceCwd(blank);
             // `Path.of("")` is this process's working directory and whitespace
             // is not a configured path; neither may read as a Workspace root.
+            // 空文字列から作った Path はこのプロセスの作業ディレクトリを指し、空白だけの文字列は設定された
+            // パスを表さない。どちらも Workspace ルートとして読んではならない。
             settings.getRuntimeBroker().setStateDirectory(stateUnderCwd.toString());
             assertThat(new LocalRuntimeProviderFactory().preflight(settings))
                     .filteredOn(check -> check.name().equals("broker-state"))

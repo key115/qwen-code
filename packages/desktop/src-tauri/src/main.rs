@@ -34,10 +34,14 @@ static FULLSCREEN_HIDE_GENERATION: AtomicU64 = AtomicU64::new(0);
 // getDefaultConversationWorkspacePath(), in the removed Electron package's
 // packages/shared/src/config/storage.ts (PR 9085): ~/Documents/Qwen,
 // relocatable through QWEN_DEFAULT_WORKSPACE_DIR (see default_workspace).
+// 初回のワークスペースは旧 Electron 版の getDefaultConversationWorkspacePath()
+// （旧 packages/shared/src/config/storage.ts、PR 9085）と同じ ~/Documents/Qwen にする。
+// QWEN_DEFAULT_WORKSPACE_DIR で変更できる（default_workspace を参照）。
 const DEFAULT_WORKSPACE_DIRECTORY: &str = "Qwen";
 const UPDATE_CHECK_TIMEOUT: Duration = Duration::from_secs(3);
 // Managed deployments pin the app version and apply updates themselves; this
 // is their hard off-switch for the startup update check (#12575).
+// 管理者がバージョンを固定して更新を配布する環境では、この設定で起動時の更新確認を完全に無効化する（#12575）。
 const DISABLE_UPDATES_ENV: &str = "QWEN_DESKTOP_DISABLE_UPDATES";
 // The webview engines expose no zoom UI, and the daemon-served Web Shell has
 // no zoom setting of its own, so the shortcuts are captured in the page and
@@ -45,6 +49,9 @@ const DISABLE_UPDATES_ENV: &str = "QWEN_DESKTOP_DISABLE_UPDATES";
 // zoom_hotkeys_enabled polyfill is deliberately not used: it tracks the level
 // in page-local state that resets on every document load and cannot be seeded
 // with the persisted value.
+// WebView とデーモン配信の Web Shell には倍率を操作する UI がないため、ページがショートカットを受け取り、
+// 倍率を管理・保存するシェルに渡す。Tauri の zoom_hotkeys_enabled はページの読み込みごとに倍率をリセットし、
+// 保存値で初期化できないためここでは使わない。
 const ZOOM_HOTKEY_SCRIPT: &str = r#"
 (() => {
   if (window.self !== window.top) return;
@@ -116,6 +123,7 @@ struct BootstrapState {
 }
 
 // The wire names are the strings ZOOM_HOTKEY_SCRIPT sends.
+// 通信に使う名前は ZOOM_HOTKEY_SCRIPT が送る文字列と合わせる。
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 enum ZoomAction {
@@ -135,6 +143,8 @@ struct RuntimeStopped {
 // startup wait. Shares the child handle with the DesktopRuntime it becomes,
 // so a stop during that window kills the in-flight daemon instead of
 // orphaning it in its own process group.
+// 生成済みで DesktopRuntime::start の起動待ちにある可能性があるランタイム。
+// 起動完了後の DesktopRuntime と子プロセスのハンドルを共有し、途中で停止してもデーモンを孤立させない。
 struct PendingRuntime {
     generation: u64,
     child: Arc<Mutex<Option<GroupChild>>>,
@@ -218,6 +228,7 @@ fn main() {
                         let app = app_handle.clone();
                         let win = window.clone();
                         // ponytail: remove this delay when Tauri exposes fullscreen-exit events.
+                        // Tauri がフルスクリーン解除イベントを提供したら、この待機を削除する。
                         std::thread::spawn(move || {
                             std::thread::sleep(std::time::Duration::from_secs(2));
                             let _ = app.run_on_main_thread(move || {
@@ -296,11 +307,13 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         .min_inner_size(900.0, 600.0)
         // The native handler swallows OS file drops before the page sees them;
         // Web Shell owns drag-and-drop through HTML5 events.
+        // ネイティブのハンドラーは OS からのファイルドロップを先に消費する。Web Shell には HTML5 のドラッグイベントを渡す。
         .disable_drag_drop_handler()
         .initialization_script(ZOOM_HOTKEY_SCRIPT)
         .on_page_load(|webview, payload| {
             // Re-apply on every document: the bootstrap page and the
             // daemon-served Web Shell are separate loads of the same webview.
+            // 起動画面とデーモンが配信する Web Shell は同じ WebView で別々に読み込まれるため、各文書に適用し直す。
             if !matches!(payload.event(), PageLoadEvent::Finished) {
                 return;
             }
@@ -338,6 +351,7 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     restore_window(&window, window_state.as_ref());
     // Applied before the first document loads; on_page_load re-applies it for
     // every later document, including the daemon-served Web Shell.
+    // 初回は文書の読み込み前に適用する。デーモンが配信する Web Shell など後続の文書には on_page_load で適用し直す。
     let _ = window.set_zoom(zoom);
 
     handle.manage(ApplicationState {
@@ -406,6 +420,8 @@ fn bootstrap_workspace(
 // Shell as well as the bootstrap page: the shortcuts are captured inside
 // whichever document currently fills the window. Both origins are listed in
 // capabilities/, which is what keeps other pages from reaching it.
+// このコマンドは起動画面とデーモンが配信する Web Shell の両方から呼び出す。
+// ウィンドウに表示している文書がショートカットを受け取るため、capabilities/ で両オリジンだけを許可している。
 #[tauri::command]
 fn change_zoom(
     webview: WebviewWindow,
@@ -535,6 +551,8 @@ fn start_runtime_async(app: AppHandle, workspace: PathBuf, create_if_missing: bo
         // Creating the default workspace touches ~/Documents, which can raise
         // the macOS TCC prompt, so it runs here (off the main thread) instead
         // of during setup.
+        // 既定のワークスペースを作成すると ~/Documents へのアクセスで macOS の TCC 確認が出ることがある。
+        // セットアップ時を避け、ここでメインスレッドの外から作成する。
         if create_if_missing {
             if let Err(error) = ensure_workspace_dir(&workspace) {
                 emit_runtime_failure(&app, generation, error);
@@ -656,6 +674,8 @@ fn stop_runtime(app: &AppHandle) {
     // Kill any daemon still inside DesktopRuntime::start's startup wait.
     // Shares the child handle with a live runtime, so the take() inside
     // stop_runtime_handle keeps this idempotent.
+    // DesktopRuntime::start で起動待ちのデーモンも停止する。稼働中のランタイムと同じ子プロセスのハンドルを使い、
+    // stop_runtime_handle 内の take() で二重停止を防ぐ。
     let pending = lock(&state.pending_runtime).take();
     if let Some(pending) = pending {
         pending.stop();
@@ -673,6 +693,8 @@ fn clear_pending_runtime(state: &ApplicationState, generation: u64) {
 // default that must be created before starting the runtime. Path resolution
 // only: directory creation happens off the main thread in start_runtime_async
 // because the first touch of ~/Documents can trigger the macOS TCC prompt.
+// 初期ワークスペースのパスと、起動前に作成が必要な初回既定値かを返す。
+// ~/Documents に初めて触れると macOS の TCC 確認が出るため、ディレクトリは start_runtime_async でメインスレッドの外から作成する。
 fn initial_workspace(app: &AppHandle) -> Result<(PathBuf, bool), String> {
     if let Some(workspace) = std::env::var_os("QWEN_DESKTOP_WORKSPACE") {
         return Ok((PathBuf::from(workspace), false));
@@ -686,6 +708,7 @@ fn initial_workspace(app: &AppHandle) -> Result<(PathBuf, bool), String> {
 fn default_workspace(app: &AppHandle) -> Result<(PathBuf, bool), String> {
     // Matches the Electron shell, where an empty override falls back to the
     // ~/Documents/Qwen default.
+    // Electron 版と同じく、空の上書き値には既定の ~/Documents/Qwen を使う。
     let override_dir =
         default_workspace_override_dir(std::env::var_os("QWEN_DEFAULT_WORKSPACE_DIR"));
     let home = app
@@ -700,6 +723,7 @@ fn default_workspace(app: &AppHandle) -> Result<(PathBuf, bool), String> {
 
 // An empty override is treated as unset so the ~/Documents/Qwen default wins,
 // mirroring the Electron shell's `||` fallback.
+// Electron 版の || に合わせ、空の値を未設定とみなして ~/Documents/Qwen を使う。
 fn default_workspace_override_dir(value: Option<OsString>) -> Option<PathBuf> {
     value
         .map(PathBuf::from)
@@ -715,6 +739,7 @@ fn default_workspace_path(home: &Path, override_dir: Option<&Path>) -> PathBuf {
 
 // Creates the default workspace directory. Kept separate from path
 // resolution so it can run off the main thread and be tested on its own.
+// 既定のワークスペースを作成する。メインスレッドの外で実行し、個別にテストできるようパスの解決と分けている。
 fn ensure_workspace_dir(workspace: &Path) -> Result<(), String> {
     fs::create_dir_all(workspace).map_err(|error| {
         format!(
@@ -802,6 +827,8 @@ fn is_allowed_navigation(url: &Url, origin: &Mutex<Option<Url>>) -> bool {
         // Untrusted srcdoc previews in packages/web-shell rely on CSP and
         // sandbox="allow-scripts" without allow-same-origin; keep their origin
         // isolated from the daemon-served shell.
+        // packages/web-shell の信頼できない srcdoc プレビューは CSP と sandbox="allow-scripts" を使う。
+        // allow-same-origin を付与せず、デーモン配信のシェルとオリジンを分離する。
         || url.as_str() == "about:srcdoc"
         || lock(origin)
             .as_ref()
@@ -958,6 +985,7 @@ mod tests {
     #[test]
     fn fullscreen_hide_lifecycle_state() {
         // has_visible, main_needs_restore, FULLSCREEN_PENDING → expected
+        // has_visible、main_needs_restore、FULLSCREEN_PENDING → 期待値
         let cases: &[(bool, bool, bool, bool)] = &[
             (true, false, false, false),
             (true, false, true, true),

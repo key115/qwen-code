@@ -58,6 +58,9 @@ export function createMockDebugLogger(options: { stripAnsi?: boolean } = {}) {
  * });
  * ```
  */
+// `vi.mock('@qwen-code/core', ...)` で `runLogger` と
+// `coreEvents.emitConsoleLog` をまとめてモック化する補助関数。
+// 例
 export function mockCoreDebugLogger<T extends Record<string, unknown>>(
   actual: T,
   options?: { stripAnsi?: boolean },

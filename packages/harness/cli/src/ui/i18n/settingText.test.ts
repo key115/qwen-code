@@ -45,6 +45,8 @@ describe('setting text', () => {
     const missingOptions = visibleKeys.flatMap((key) => {
       const definition = getSettingDefinition(key);
       // The unset choice is only a cycle stop; the dialog shows the resolved value instead.
+      // 未設定は選択肢を循環する際の一つの位置にすぎない。
+      // ダイアログには実際に解決した値を表示する。
       return getDialogSettingOptions(definition)
         .filter((option) => option.value !== undefined)
         .map((option) => `${key}:${String(option.value)}`)

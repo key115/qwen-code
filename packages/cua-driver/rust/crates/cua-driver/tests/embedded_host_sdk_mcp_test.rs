@@ -2,6 +2,11 @@
 //!
 //! The SDK route uses the generated UniFFI implementation crate directly; the
 //! agent route uses the ordinary stdio MCP proxy returned by the same host.
+//!
+//! 組み込みデーモン一つに対して、公開されている 2 通りのクライアントの使い方を検証する。
+//!
+//! SDK 経由では生成された UniFFI 実装クレートを直接使い、
+//! エージェント経由では同じホストが返す通常の標準入出力 MCP プロキシを使う。
 
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Write};
@@ -32,6 +37,9 @@ fn tool_names(value: &Value, field: &str) -> BTreeSet<String> {
 fn process_is_alive(pid: u32) -> bool {
     // Signal zero performs existence/permission validation without delivering
     // a signal. The child has the same uid, so EPERM cannot mask a live child.
+    // シグナル番号 0 は実際にはシグナルを送らずにプロセスの存在と
+    // 権限を確認する。子プロセスの uid は呼び出し元と同じなので、
+    // 生存中の子プロセスを EPERM のせいで見落とすことはない。
     unsafe { libc::kill(pid as i32, 0) == 0 }
 }
 
@@ -39,6 +47,8 @@ fn process_is_alive(pid: u32) -> bool {
 fn process_is_alive(_pid: u32) -> bool {
     // Named-pipe disappearance remains the portable assertion. Windows CI
     // additionally runs the host in a kill-on-close Job Object.
+    // 名前付きパイプが消えることはプラットフォームに共通の判定条件である。Windows CI では
+    // さらに、閉じると所属プロセスを終了する Job Object 内でホストを実行する。
     false
 }
 
@@ -49,6 +59,9 @@ fn write_test_shell_script(path: &std::path::Path, body: &str) {
     // Nix build sandboxes intentionally do not provide `/bin/sh`. Resolve the
     // shell supplied by the test environment so these lifecycle fixtures test
     // the host behavior instead of the host filesystem layout.
+    // Nix のビルドサンドボックスは意図的に `/bin/sh` を提供しない。テスト環境が
+    // 用意したシェルを探して使い、これらのライフサイクルテストがホストの
+    // ファイルシステム配置に左右されずにホストの挙動を検証できるようにする。
     let shell = std::env::var_os("SHELL")
         .map(std::path::PathBuf::from)
         .filter(|candidate| candidate.is_file())
@@ -175,6 +188,9 @@ async fn embedded_host_serves_sdk_and_mcp_with_one_contract() {
     // Session policy belongs to the session and ordinary lifecycle inspection
     // is transport-scoped: the SDK and MCP connections can each inspect their
     // own session without enumerating the other's label.
+    // 方針は個々のセッションに属し、通常のライフサイクルの照会は
+    // 接続するトランスポートの範囲に限定される。SDK と MCP の各接続は、
+    // 相手のセッションのラベルを列挙せずに自身のセッションを照会できる。
     let sdk_state = sdk
         .get_session_state(GetSessionStateInput {
             session: Some("embedded-sdk-window".into()),

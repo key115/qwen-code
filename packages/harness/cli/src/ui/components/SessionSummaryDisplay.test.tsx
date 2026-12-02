@@ -188,6 +188,7 @@ describe('<SessionSummaryDisplay />', () => {
       previous.unmount();
 
       // /clear replaces the current history and publishes a fresh session ID.
+      // /clear は現在の履歴を入れ替え、新しいセッション ID を公開する。
       messages.length = 0;
       const { lastFrame, unmount } = await renderWithMockedStats(
         emptyStats,
@@ -291,6 +292,7 @@ describe('<SessionSummaryDisplay />', () => {
       const output = lastFrame();
 
       // escapeShellArg (using shell-quote for bash) will wrap special characters in double quotes.
+      // Bash 向けの escapeShellArg は shell-quote を使い、特殊文字を二重引用符で囲む。
       expect(output).toContain('qwen --resume "\'; rm -rf / #"');
       unmount();
     });
@@ -310,6 +312,7 @@ describe('<SessionSummaryDisplay />', () => {
       const output = lastFrame();
 
       // PowerShell wraps in single quotes and escapes internal single quotes by doubling them
+      // PowerShell では単一引用符で囲み、内部の単一引用符は2個重ねてエスケープする。
       expect(output).toContain("qwen --resume '''; rm -rf / #'");
       unmount();
     });

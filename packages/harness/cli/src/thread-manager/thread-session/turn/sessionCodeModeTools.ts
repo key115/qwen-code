@@ -16,6 +16,7 @@ import {
 } from '@qwen-code/core';
 
 /** Observe child calls across CodeMode and CodeModeWait for the live host stream only. */
+// ライブのホストストリームに限り、CodeMode と CodeModeWait をまたいで子呼び出しを監視する。
 export function attachSessionCodeModeTools(params: {
   snapshots: ToolCallSnapshotSubscriber;
   sessionId: string;

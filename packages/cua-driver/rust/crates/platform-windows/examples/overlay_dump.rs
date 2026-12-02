@@ -1,4 +1,6 @@
 //! Capture the daemon's overlay window content directly via PrintWindow.
+//!
+//! PrintWindow でデーモンのオーバーレイウィンドウを直接キャプチャーする。
 
 use std::io::{Read, Write};
 use std::time::{Duration, Instant};
@@ -13,6 +15,7 @@ fn main() {
     use windows::Win32::UI::WindowsAndMessaging::*;
 
     // Send the daemon a move command first.
+    // 先にデーモンに移動コマンドを送る。
     let mut pipe = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -54,6 +57,7 @@ fn main() {
     std::thread::sleep(Duration::from_millis(1500));
 
     // Find overlay HWND (class name matches what overlay.rs registers).
+    // overlay.rs が登録したクラス名でオーバーレイの HWND を探す。
     let class_name: Vec<u16> = OsStr::new("Cua.AgentCursorOverlay\0")
         .encode_wide()
         .collect();
@@ -81,12 +85,14 @@ fn main() {
     println!("rect: {},{} {}x{}", rect.left, rect.top, w, h);
 
     // PrintWindow capture.
+    // PrintWindow でキャプチャーする。
     unsafe {
         let screen_dc = GetDC(HWND::default());
         let mem_dc = CreateCompatibleDC(screen_dc);
         let bitmap = CreateCompatibleBitmap(screen_dc, w, h);
         let old = SelectObject(mem_dc, bitmap);
         // PW_RENDERFULLCONTENT = 0x2 — needed for layered windows
+        // レイヤードウィンドウには PW_RENDERFULLCONTENT = 0x2 を指定する必要がある。
         let ok = PrintWindow(hwnd, mem_dc, PRINT_WINDOW_FLAGS(0x2));
         println!("PrintWindow returned: {}", ok.as_bool());
 
@@ -116,6 +122,7 @@ fn main() {
         println!("GetDIBits scanlines: {}", got);
 
         // Find non-zero pixels.
+        // 値がゼロでないピクセルを探す。
         let mut nonzero = 0u64;
         let mut sum_x = 0i64;
         let mut sum_y = 0i64;

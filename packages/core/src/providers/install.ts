@@ -30,6 +30,9 @@ import type {
  * process/loader behavior (code injection, PATH hijack, home redirection).
  * Compared case-insensitively. Provider API-key envs never collide with
  * these.
+ *
+ * 日本語
+ * インストール計画から設定してはいけない環境変数名です。コードの注入、PATH の乗っ取り、ホームディレクトリの変更など、プロセスやローダーの挙動に影響します。名前は大文字と小文字を区別せず比較します。プロバイダーの API キー用の変数名はこれらと衝突しません。
  */
 const DENY_ENV_KEYS = new Set([
   'NODE_OPTIONS',
@@ -41,13 +44,16 @@ const DENY_ENV_KEYS = new Set([
   'PATH',
   'HOME',
   'TMPDIR',
-  'TMP', // Windows temp redirect
-  'TEMP', // Windows temp redirect
+  'TMP', // Windows temp redirect（Windows の一時ディレクトリの変更）
+  'TEMP', // Windows temp redirect（Windows の一時ディレクトリの変更）
 ]);
 
 // ---------------------------------------------------------------------------
 // Model providers merge logic
 // ---------------------------------------------------------------------------
+//
+// 日本語
+// モデルプロバイダー設定のマージ処理
 
 function isSameModelIdentity(
   a: { id: string; baseUrl?: string },
@@ -115,20 +121,23 @@ function applyModelProvidersPatch(
 // ---------------------------------------------------------------------------
 // Apply install plan
 // ---------------------------------------------------------------------------
+//
+// 日本語
+// インストール計画の適用
 
 export interface ApplyProviderInstallPlanOptions {
   settings: ProviderSettingsAdapter;
-  /** Callback to reload model providers config in the runtime. */
+  /** Callback to reload model providers config in the runtime. （実行中にモデルプロバイダーの設定を再読み込みするコールバックです。） */
   reloadModelProviders?: (mp: ModelProvidersConfig) => void;
-  /** Callback to sync auth state after install. */
+  /** Callback to sync auth state after install. （インストール後に認証状態を同期するコールバックです。） */
   syncAuthState?: (
     authType: AuthType,
     modelId: string,
     baseUrl?: string,
   ) => void;
-  /** Callback to refresh auth after install. */
+  /** Callback to refresh auth after install. （インストール後に認証を更新するコールバックです。） */
   refreshAuth?: (authType: AuthType) => Promise<void>;
-  /** Whether to call refreshAuth after install. Defaults to true. */
+  /** Whether to call refreshAuth after install. Defaults to true. （インストール後に refreshAuth を呼ぶかどうかです。既定値は true です。） */
   doRefreshAuth?: boolean;
 }
 
@@ -146,6 +155,10 @@ export interface ApplyProviderInstallPlanResult {
  * A class (not an interface) so `err instanceof ProviderInstallError` works
  * at runtime — an interface would erase at compile time and silently always
  * be false.
+ *
+ * 日本語
+ * {@link applyProviderInstallPlan} の手順が失敗した場合に送出するエラーです。元のエラーのメッセージをそのまま使い、ユーザーに表示できます。`step` と `authType` は診断に必要な情報を持ち、`cause` には元のエラーを保持します。これにより、呼び出し元はエラーの連鎖を通じて `err.code` で判定できます。
+ * 実行時に `err instanceof ProviderInstallError` を使えるよう、クラスにしています。インターフェイスではコンパイル時に消え、判定は気付かれず常に false になります。
  */
 export class ProviderInstallError extends Error {
   readonly step: string;
@@ -193,6 +206,12 @@ export async function applyProviderInstallPlan(
   // restore in-memory state if a callback later in the flow rejects (e.g.
   // refreshAuth() against a bad endpoint). Without this the live session
   // could be left holding providers that the plan failed to install.
+  //
+  // 日本語
+  // setValue や再読み込みを実行する前に、実行時のプロバイダーマップのスナップショットを取ります。
+  // 後のコールバックで拒否されたときに、メモリ上の状態を戻すためです。
+  // たとえば不正なエンドポイントに対する refreshAuth() が失敗しても、
+  // 稼働中のセッションにインストールできなかったプロバイダーが残りません。
   const previousRuntimeProviders: ModelProvidersConfig = {
     ...settings.getModelProviders(),
   };
@@ -241,6 +260,12 @@ export async function applyProviderInstallPlan(
     // the purpose-change guard may use it — the legacy-bucket cleanup below
     // can delete an identity match from a sibling bucket, so a purpose change
     // there is a real removal.
+    //
+    // 日本語
+    // 経路を考慮し、パッチのプロトコルに解決する全グループを対象にします。
+    // この見方を使うのは用途変更の保護処理だけです。下の旧グループの整理では、
+    // 同じ識別情報のモデルが別グループから削除される場合があり、
+    // そこで用途を変えると実際にモデルが除去されるためです。
     const existingModels = getModelsForProviderProtocol(
       previousRuntimeProviders,
       patch.authType,
@@ -250,6 +275,12 @@ export async function applyProviderInstallPlan(
     // (applyModelProvidersPatch): an owned model in a sibling bucket is never
     // dropped by this install, so counting it would reject installs that
     // remove nothing.
+    //
+    // 日本語
+    // 削除を防ぐ判定では、パッチが書き換えるグループだけを確認します（applyModelProvidersPatch）。
+    // 別グループにある管理対象モデルは、このインストールでは除外されません。
+    // それを対象に数えると、モデルを何も除去しないインストールまで
+    // 拒否してしまいます。
     const ownBucketModels = previousRuntimeProviders[patch.authType] ?? [];
     const changesRole = existingModels.some((existing) =>
       patch.models.some(
@@ -326,6 +357,14 @@ export async function applyProviderInstallPlan(
     // `model_purpose_conflict`. Drop only the entries whose protocol does not
     // resolve: the probe counts a voice id at another endpoint, so buckets
     // themselves must stay.
+    //
+    // 日本語
+    // レジストリのコンストラクターは渡された全項目を確認します。計画が触れない
+    // グループに手編集した不正な `wireApi` があると、インストールを一般的な Error で
+    // 拒否し、デーモンが `model_purpose_conflict` に変換できません。
+    // プロトコルを解決できない項目だけを除きます。
+    // 確認処理は別のエンドポイントの音声モデル ID も数えるため、
+    // グループ自体は残す必要があります。
     const configured = new ModelsConfig({
       modelProvidersConfig: Object.fromEntries(
         Object.entries(prospective).map(([providerId, models]) => [
@@ -360,11 +399,20 @@ export async function applyProviderInstallPlan(
   // Track which step is in flight so a rethrow at the bottom can name it
   // (an EACCES from persist vs a refreshAuth rejection look identical
   // otherwise — eight steps, one anonymous error).
+  //
+  // 日本語
+  // 最後に例外を再送出するときに手順名を示せるよう、進行中の手順を記録します。
+  // そうしなければ保存時の EACCES と refreshAuth の拒否を区別できず、
+  // 8つの手順の失敗が同じ名前のないエラーになります。
   let currentStep = 'init';
 
   try {
     // backup() inside the try so a failure here (e.g. structuredClone on a
     // non-serializable adapter) still triggers the catch + env rollback.
+    //
+    // 日本語
+    // backup() を try の内側に置くことで、直列化できないアダプターに対する structuredClone などで
+    // 失敗しても、catch と環境変数のロールバックを実行できます。
     currentStep = 'backup';
     settings.backup?.();
 
@@ -374,6 +422,14 @@ export async function applyProviderInstallPlan(
     // but ProviderInstallPlan is exported, so a future provider config or a
     // hand-built plan could otherwise inject NODE_OPTIONS / LD_PRELOAD /
     // PATH etc. into both settings.json and the live process.env.
+    //
+    // 日本語
+    // 環境変数を設定し、ロールバック用に以前の値を控えます。
+    // 多層防御として、プロセスの挙動を変える環境変数名を拒否します。現在の
+    // 呼び出し元はすべて、プロバイダーの固定キーを使う buildInstallPlan を経由します。
+    // ただし ProviderInstallPlan は公開しているため、将来のプロバイダー設定や
+    // 手動で作った計画から NODE_OPTIONS、LD_PRELOAD、
+    // PATH などが settings.json と稼働中の process.env の両方に入るのを防ぐ必要があります。
     currentStep = 'env';
     const shadowedEnvKeys: string[] = [];
     for (const [key, value] of Object.entries(plan.env ?? {})) {
@@ -386,6 +442,11 @@ export async function applyProviderInstallPlan(
       // Detect when a shell env var or .env file already has this key with a
       // different value — on restart, the higher-priority source will shadow
       // the value we're about to write to settings.env.
+      //
+      // 日本語
+      // シェルの環境変数または .env に、同じキーが異なる値ですでに存在する場合を検出します。
+      // 再起動時に優先順位の高い出所が、
+      // これから settings.env に書き込む値を覆い隠すためです。
       if (previous !== undefined && previous !== '' && previous !== value) {
         shadowedEnvKeys.push(key);
       }
@@ -404,6 +465,9 @@ export async function applyProviderInstallPlan(
     }
 
     // Apply model providers patches
+    //
+    // 日本語
+    // モデルプロバイダーへのパッチを適用します。
     currentStep = 'modelProviders';
     let updatedModelProviders: ModelProvidersConfig = {
       ...previousRuntimeProviders,
@@ -441,6 +505,14 @@ export async function applyProviderInstallPlan(
         // and bypassing placeholder preservation). Leave such buckets alone —
         // if the stale entry still wins, the post-write verification below
         // fails the install loudly rather than corrupting the file.
+        //
+        // 日本語
+        // どちらの設定アダプターも、キーがちょうど2区間の場合だけ
+        // `modelProviders.<id>` をグループへの書き込みとして扱います。
+        // ドットを含むグループ ID は入れ子のパスとしてたどり、設定を壊して
+        // プレースホルダーの保持処理も通らなくなります。このグループには触れません。
+        // 古い項目が引き続き選ばれる場合は、下の書き込み後の検証で
+        // 明示的にインストールを失敗させ、ファイルの破損を防ぎます。
         if (providerId.includes('.')) continue;
         if (
           providerId !== AuthType.USE_OPENAI_RESPONSES &&
@@ -515,12 +587,18 @@ export async function applyProviderInstallPlan(
     }
 
     // Set auth type
+    //
+    // 日本語
+    // 認証の種類を設定します。
     currentStep = 'authType';
     if (!preserveSelection) {
       settings.setValue('security.auth.selectedType', plan.authType);
     }
 
     // Legacy credentials
+    //
+    // 日本語
+    // 従来形式の認証情報
     currentStep = 'legacyCredentials';
     if (plan.legacyCredentials?.apiKey != null) {
       settings.setValue('security.auth.apiKey', plan.legacyCredentials.apiKey);
@@ -537,6 +615,13 @@ export async function applyProviderInstallPlan(
     // upgrade that reordered the model list) must not silently move the user
     // off a model they chose. If the plan still offers the current model, keep
     // it; a genuine first-time setup still adopts the provider default. (#5819)
+    //
+    // 日本語
+    // モデルの選択
+    // 手動の /auth、ACP の再接続、トークンの更新、モデル一覧の並びが変わったアップグレードなどで
+    // 計画を再適用しても、ユーザーが選んだモデルから気付かれず切り替えてはいけません。
+    // 計画に現在のモデルがあればそのモデルを維持し、
+    // 初回設定の場合は引き続きプロバイダーの既定値を採用します（#5819）。
     currentStep = 'modelSelection';
     let effectiveModelSelection = preserveSelection
       ? undefined
@@ -544,6 +629,11 @@ export async function applyProviderInstallPlan(
     // When the install moves the current model onto a different API route, the
     // live session must still be re-synced below even though the model itself
     // is kept.
+    //
+    // 日本語
+    // インストールにより現在のモデルが別の API 経路に移る場合、
+    // モデル自体は維持しても、稼働中のセッションを
+    // 下の処理で新しい経路に同期し直す必要があります。
     let routeResyncSelection: { modelId: string; baseUrl?: string } | undefined;
     if (effectiveModelSelection?.modelId) {
       const currentModelId = settings.getValue('model.name');
@@ -574,6 +664,15 @@ export async function applyProviderInstallPlan(
         // bucket must not abort this install: skip the route-resync probe
         // instead. The plan's own write path still validates the buckets it
         // writes with the throwing resolver.
+        //
+        // 日本語
+        // 通信形式を切り替えられる OpenAI 系の計画でだけ、必要になってから解決します。
+        // 選択の解決処理はすべてのグループを走査します。
+        // インストール前のプロバイダーマップに、例外を送出するモデル単位の解決処理を適用するため、
+        // 関係のないグループに手編集された不正な `wireApi` がある場合でも、
+        // インストールを中断せず、経路の再同期の確認だけを飛ばします。
+        // 計画自体の書き込み経路では、書き込み対象のグループを
+        // 引き続き例外を送出する解決処理で検証します。
         let previousAuthType: AuthType | undefined;
         if (
           (plan.authType === AuthType.USE_OPENAI ||
@@ -601,6 +700,11 @@ export async function applyProviderInstallPlan(
           // Keep the user's model, but re-sync onto the new wire for the SAME
           // model rather than adopting the plan's default (whose modelId is
           // always the plan's first model).
+          //
+          // 日本語
+          // ユーザーが選んだモデルを維持し、同じモデルのまま新しい通信形式に再同期します。
+          // 計画の既定を採用しません。この既定値の modelId は
+          // 常に計画の先頭のモデルです。
           routeResyncSelection = {
             modelId: currentModelId,
             ...(currentBaseUrl ? { baseUrl: currentBaseUrl } : {}),
@@ -618,11 +722,21 @@ export async function applyProviderInstallPlan(
         // could resolve to a stale provider sharing this model id. Empty-string
         // tombstone so the clear overrides a lower-scope value on merge (an
         // undefined write is dropped from JSON and would not override).
+        //
+        // 日本語
+        // 計画はモデル ID だけで選択するため、以前のモデル選択で設定した区別用の baseUrl があれば消去します。
+        // 残っていると次回の起動で、
+        // 同じモデル ID を持つ古いプロバイダーに解決する可能性があります。
+        // 空文字列を消去の印として使い、マージ時に優先順位の低いスコープの値を上書きします。
+        // undefined は JSON に保存されないため、下位スコープの値を上書きできません。
         settings.setValue('model.baseUrl', '');
       }
     }
 
     // Provider state metadata
+    //
+    // 日本語
+    // プロバイダーの状態のメタデータ
     currentStep = 'providerState';
     for (const [key, entries] of Object.entries(plan.providerState ?? {})) {
       for (const [field, value] of Object.entries(entries)) {
@@ -631,10 +745,16 @@ export async function applyProviderInstallPlan(
     }
 
     // Persist to disk
+    //
+    // 日本語
+    // ディスクに永続化します。
     currentStep = 'persist';
     settings.persist();
 
     // Reload runtime config
+    //
+    // 日本語
+    // 実行時の設定を再読み込みします。
     currentStep = 'reloadModelProviders';
     updatedModelProviders = settings.getModelProviders();
     reloadModelProviders?.(updatedModelProviders);
@@ -661,6 +781,10 @@ export async function applyProviderInstallPlan(
   } catch (error) {
     // Best-effort rollback. Each step is wrapped so a failure in one
     // doesn't mask the original error or skip the later steps.
+    //
+    // 日本語
+    // 可能な範囲でロールバックします。手順をそれぞれ個別に保護し、
+    // 1つが失敗しても、元のエラーを隠したり後続の手順を飛ばしたりしないようにします。
     try {
       settings.restore?.();
     } catch (restoreErr) {
@@ -682,11 +806,20 @@ export async function applyProviderInstallPlan(
       // process.env writes can throw if a custom property descriptor on
       // process.env has been installed (rare, but observed in some test
       // harnesses). Don't let it skip the runtime-providers rollback below.
+      //
+      // 日本語
+      // process.env に独自のプロパティ記述子を設定している場合、書き込みが例外を送出し得ます。
+      // まれですが、一部のテスト基盤で確認されています。
+      // この例外で下の実行時プロバイダーのロールバックを飛ばしてはいけません。
       // eslint-disable-next-line no-console -- best-effort rollback path
       console.error('[applyProviderInstallPlan] env rollback failed:', envErr);
     }
     // Restore in-memory runtime providers — reloadModelProviders may have run
     // before the failure (e.g. before a refreshAuth rejection).
+    //
+    // 日本語
+    // メモリ上の実行時プロバイダーを復元します。reloadModelProviders が
+    // refreshAuth の拒否などの失敗より前に実行されている可能性があります。
     try {
       reloadModelProviders?.(previousRuntimeProviders);
     } catch (reloadErr) {
@@ -700,6 +833,12 @@ export async function applyProviderInstallPlan(
     // than baking them into the message. Keeps the user-facing message clean
     // (callers show error.message verbatim) while letting devs read
     // error.step / error.authType and the original error.cause off the chain.
+    //
+    // 日本語
+    // 失敗した手順と authType を、メッセージに埋め込まず構造化したプロパティで付けます。
+    // 呼び出し元は error.message をそのまま表示するので、ユーザー向けの文面を保てます。
+    // 開発者はエラーの連鎖から
+    // error.step、error.authType、および元の error.cause を読み取れます。
     const errMsg = error instanceof Error ? error.message : String(error);
     throw new ProviderInstallError(errMsg, currentStep, plan.authType, {
       cause: error instanceof Error ? error : undefined,

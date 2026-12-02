@@ -104,10 +104,17 @@ function eagerParseCwdFlag(rawArgs: string[] = process.argv.slice(2)) {
 //
 // Keep this list small and explicit — only add flags where case-insensitivity
 // is an actual user-facing convenience.
+// 大文字小文字を区別しない起動フラグ。Commander.js の長いオプションは
+// 既定で大小を区別するので、解析前に生の argv を正規化し、
+// --YOLO、--Yolo、--YoLo なども --yolo として扱う。
+// この一覧は小さく明示的に保つ。大文字小文字を区別しないことが実際に利用者の
+// 利点となるフラグだけを追加する。
 const CASE_INSENSITIVE_STARTUP_FLAGS = new Set<string>(['--yolo']);
 
 // Replaces any case-variant of a registered case-insensitive flag with its
 // canonical lowercase form. Leaves all other args untouched.
+// 大小文字を区別しない登録済みフラグを、正式な小文字表記に
+// 置き換える。他の引数はそのまま渡す。
 function normalizeStartupFlagCase(argv: readonly string[]): string[] {
   return argv.map((arg) => {
     if (!arg.startsWith('--')) return arg;
@@ -121,6 +128,9 @@ function normalizeStartupFlagCase(argv: readonly string[]): string[] {
  * the process is exiting so diagnostic logs keep the cause, then exit. Returns
  * `never`, so a caller can use it as the tail of a branch.
  */
+// 起動失敗時に必要な順序で終了する。後片付けを完了し、
+// 診断ログに終了理由を記録してからプロセスを終了する。
+// 戻り値が `never` なので、分岐の最後で呼べる。
 async function exitAfterCleanup(
   context: ExitContext & { exit_code: number },
 ): Promise<never> {
@@ -153,15 +163,21 @@ function syncShellCwdToProcess(): void {
   setShellCwd(process.cwd());
 }
 // Background cancellations and network faults are expected rejections.
+// バックグラウンド処理の取り消しとネットワーク障害による拒否は想定内。
 function isBenignBackgroundRejection(reason: unknown): boolean {
   // isRetryableNetworkError covers error codes (ECONNRESET, EPIPE, etc.),
   // cause-chain traversal, and message patterns (fetch failed, socket closed).
   // It is checked first: it walks a bounded cause chain, while isAbortErrorDeep
   // recurses over the whole error graph, and network faults dominate here.
+  // isRetryableNetworkError は、ECONNRESET や EPIPE などのコード、
+  // cause の連鎖、fetch failed や socket closed などのメッセージで判定する。
+  // ここではネットワーク障害が多く、この判定がたどる cause の数には上限があるため
+  // 先に調べる。isAbortErrorDeep はエラー全体を再帰的にたどる。
   return isRetryableNetworkError(reason) || isAbortErrorDeep(reason);
 }
 
 // Match only undici's response-body cancellation error at the process boundary.
+// プロセスの境界では、undici が応答本体を取り消したエラーだけに一致させる。
 function isUndiciResponseBodyAbort(error: unknown): boolean {
   return (
     isAbortError(error) &&
@@ -171,6 +187,7 @@ function isUndiciResponseBodyAbort(error: unknown): boolean {
 }
 
 // Preserve the documented node-pty resize race on Windows as non-fatal.
+// Windows で報告されている node-pty のサイズ変更時の競合は、引き続き致命的エラーとしない。
 function isKnownWindowsPtyResizeRace(error: unknown): boolean {
   return (
     process.platform === 'win32' &&
@@ -185,6 +202,10 @@ export function setupUnhandledRejectionHandler() {
     // loses its error listener while being destroyed. Keep that cancellation
     // non-fatal, but do not infer that other uncaught network errors are safe:
     // their error code alone does not prove they came from a background task.
+    // 破棄中にトランスポートのエラーリスナーがなくなると、応答本体の取り消し
+    // が AbortError として届くことがある。この取り消しは致命的としない。
+    // ただし、他の未捕捉ネットワークエラーまで無視できるわけではない。
+    // エラーコードだけではバックグラウンドタスク由来と断定できないため。
     if (
       isUndiciResponseBodyAbort(error) ||
       isKnownWindowsPtyResizeRace(error)
@@ -213,6 +234,8 @@ export function setupUnhandledRejectionHandler() {
   process.on('unhandledRejection', (reason, _promise) => {
     // Network errors and cancellations from background fetches are non-fatal —
     // log as warning without scaring the user or opening debug console.
+    // バックグラウンドの取得処理で起きるネットワークエラーや取り消しは警告として
+    // 記録する。利用者を驚かせたり、デバッグコンソールを開いたりしない。
     if (isBenignBackgroundRejection(reason)) {
       runLogger.warn(
         `[unhandledRejection] Cancelled or network error (non-fatal): ${reason instanceof Error ? reason.message : String(reason)}`,
@@ -240,6 +263,8 @@ export function setupUnhandledRejectionHandler() {
 export async function main(options: CliOptions = {}): Promise<void> {
   // The CLI entry defaults to Qoder OAuth; commercial entries keep the
   // built-in Qoder browser/PAT fallback.
+  // CLI からの起動では Qoder OAuth が既定。商用版の起動経路では組み込みの Qoder
+  // ブラウザー認証と PAT の代替経路を維持する。
   if (options.defaultAuthType) {
     setDefaultAuthType(options.defaultAuthType as AuthType);
   }
@@ -251,9 +276,11 @@ export async function main(options: CliOptions = {}): Promise<void> {
   let framework: EntryFramework | undefined;
   let starting: Promise<EntryFramework> | undefined;
   // Cleanup is registered before settings exist, including failures during early startup.
+  // 起動直後の失敗も対象となるよう、設定ができる前に後片付けを登録する。
   // eslint-disable-next-line prefer-const
   let settingsService: ReturnType<typeof createCliSettingsService> | undefined;
   // Assigned after cwd/flag setup; cleanup must also cover earlier failures.
+  // cwd とフラグの設定後に代入する。それより前の失敗でも後片付けが必要。
   // eslint-disable-next-line prefer-const
   let preparingSettings: Promise<void> | undefined;
   let restoreSettingsPolicy: (() => void) | undefined;
@@ -286,6 +313,8 @@ export async function main(options: CliOptions = {}): Promise<void> {
 
   // Eagerly ensure the user-level config directory exists (e.g. ~/.qwen)
   // so that downstream lazy-creation paths don't silently fail.
+  // ユーザー設定ディレクトリ（例：~/.qwen）は先に用意する。
+  // 後続の必要時に作る処理が、人知れず失敗するのを避ける。
   const configDir = getConfigHomeDir();
   if (!fs.existsSync(configDir)) {
     fs.mkdirSync(configDir, { recursive: true });
@@ -302,6 +331,8 @@ export async function main(options: CliOptions = {}): Promise<void> {
 
   // Without an error listener, a detached/revoked terminal emits EIO and Node
   // throws it as an unhandled 'error' event, crashing the process.
+  // 切断された、またはアクセスを取り消された端末は EIO を通知する。エラーリスナーがないと Node が
+  // 未処理の 'error' イベントに対して例外を投げ、プロセスが異常終了する。
   const stdinErrorHandler = (err: NodeJS.ErrnoException) => {
     if (err.code === 'EIO' || err.code === 'EBADF') return;
     runLogger.warn(`Unexpected stdin error: ${err.message}`);
@@ -315,6 +346,8 @@ export async function main(options: CliOptions = {}): Promise<void> {
   registerSyncCleanup(() => {
     // ACP writes through its protocol connection. Replaying buffered terminal
     // output here would append non-JSON text after the last JSON-RPC response.
+    // ACP の出力先はプロトコル接続。ここで端末出力のバッファーを再生すると、
+    // 最後の JSON-RPC 応答の後に JSON ではないテキストが混入する。
     if (framework?.mode !== 'acp') {
       initializeOutputListenersAndFlush();
     }
@@ -331,6 +364,8 @@ export async function main(options: CliOptions = {}): Promise<void> {
 
   // Parse --settings flag before loadSettings() so the flag-provided file is
   // merged into the load chain.
+  // フラグで指定したファイルが読み込み時にマージされるよう、loadSettings() の前に
+  // --settings を解析する。
   const flagSettingsValue = eagerParseSettingsFlag();
   if (flagSettingsValue !== undefined) {
     traceStartupStep('main.flag_settings', () =>
@@ -340,6 +375,8 @@ export async function main(options: CliOptions = {}): Promise<void> {
 
   // --cwd / --workspace influences project settings, local settings, and env
   // loading, so apply it before loadSettings() reads anything from disk.
+  // --cwd / --workspace はプロジェクト設定、ローカル設定、環境変数の
+  // 読み込みに影響する。loadSettings() がディスクにアクセスする前に適用する。
   const earlyCwd = eagerParseCwdFlag();
   if (earlyCwd) {
     await traceStartupStepAsync('main.resolve_cwd', () =>
@@ -401,11 +438,16 @@ export async function main(options: CliOptions = {}): Promise<void> {
       // The root command's own failure is not an argv problem: rethrow it so the
       // entry point's handler maps FatalError subclasses to their exit codes
       // instead of the generic parse-error epilogue below.
+      // ルートコマンド本体の失敗は引数の問題ではない。そのまま投げ直し、
+      // 下の一般的な解析エラー処理ではなく、起動側のハンドラーで FatalError の
+      // 各サブクラスを対応する終了コードに変換する。
       if (e instanceof RootCommandExecutionError) {
         throw e.reason;
       }
       // commander throws these only after it has already printed what was asked
       // for, so they are successful exits.
+      // Commander がこれらを投げるのは、要求された内容を表示した
+      // 後なので、正常終了として扱う。
       if (
         e instanceof CommanderError &&
         (e.code === 'commander.helpDisplayed' || e.code === 'commander.version')
@@ -422,6 +464,8 @@ export async function main(options: CliOptions = {}): Promise<void> {
       }
       // A StartupInputError was already reported to the user by whoever rejected
       // the argv; every other error arrives here unannounced and needs printing.
+      // StartupInputError は引数を拒否した箇所ですでに利用者に
+      // 報告済み。それ以外のエラーはまだ表示していないため、ここで出力する。
       const msg = e instanceof Error ? e.message : String(e);
       const alreadyReported = e instanceof StartupInputError;
       if (!alreadyReported) {

@@ -54,10 +54,12 @@ describe('useBatchedScroll', () => {
     expect(result.current.getScrollTop()).toBe(50);
 
     // Rerender with new prop
+    // 新しいプロパティの値で再描画します。
     currentScrollTop = 100;
     rerender();
 
     // Should now be the new prop value, pending should be cleared
+    // 新しいプロパティの値になり、保留状態は消去されるはずです。
     expect(result.current.getScrollTop()).toBe(100);
   });
 
@@ -68,9 +70,11 @@ describe('useBatchedScroll', () => {
     expect(result.current.getScrollTop()).toBe(50);
 
     // Rerender with same prop
+    // 同じプロパティの値で再描画します。
     rerender();
 
     // Pending should still be cleared because useEffect runs after every render
+    // useEffect は描画のたびに実行するため、保留状態は引き続き消去されるはずです。
     expect(result.current.getScrollTop()).toBe(10);
   });
 

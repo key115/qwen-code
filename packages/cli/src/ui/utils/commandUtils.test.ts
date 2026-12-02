@@ -28,6 +28,9 @@ import { CommandKind, type SlashCommand } from '../commands/types.js';
 vi.mock('child_process');
 
 // Mock process.platform for platform-specific tests
+//
+// 日本語
+// プラットフォーム別のテスト用に process.platform をモックにする。
 const mockProcess = vi.hoisted(() => ({
   platform: 'darwin',
 }));
@@ -63,10 +66,16 @@ describe('commandUtils', () => {
   beforeEach(async () => {
     vi.clearAllMocks();
     // Dynamically import and set up spawn mock
+    //
+    // 日本語
+    // 動的にインポートし、spawn のモックを準備する。
     const { spawn } = await import('node:child_process');
     mockSpawn = spawn as Mock;
 
     // Create mock child process with stdout/stderr emitters
+    //
+    // 日本語
+    // 標準出力と標準エラーのエミッターを備えたモックの子プロセスを作る。
     mockChild = createMockChild();
 
     mockSpawn.mockReturnValue(mockChild as unknown as ReturnType<typeof spawn>);

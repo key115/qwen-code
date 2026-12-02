@@ -38,6 +38,8 @@ class MicrophoneLifecycleDeviceTest {
         scenario.onActivity { activity ->
             view = attach(activity)
             // Drive the Activity's own controller so the grant callback wiring is exercised.
+            // 権限付与のコールバックが正しく接続されていることを検証するため、Activity
+            // 自身のコントローラーを使う。
             val microphone = (field(activity, "microphone\$delegate") as Lazy<*>).value as NativeMicrophonePermission
             assertTrue(microphone.begin(request, "https://example.test/") { true })
             microphone.decide(request, true)
@@ -84,6 +86,8 @@ class MicrophoneLifecycleDeviceTest {
             assertTrue(microphone.begin(request, "https://example.test/") { true })
             microphone.decide(request, true)
             // Reconnect tears the authorized view down; the replacement has not asked for audio.
+            // 再接続すると音声の利用が許可されたビューは破棄される。代わりに生成したビューはまだ
+            // 音声の利用を要求していない。
             MainActivity::class.java.getDeclaredMethod("destroyConnection").apply { isAccessible = true }.invoke(activity)
             second = attach(activity)
         }

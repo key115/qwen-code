@@ -18,9 +18,15 @@ import type {
 // deployment's internal listener only. Every call is one of the surface's
 // idempotent verbs; a non-2xx answer is an error naming the server's code,
 // and the adapter decides what to re-drive.
+// #12827 の H5b/H5c。
+// デプロイ環境の内部リスナーからだけ利用できる、制御プレーンの信頼済みチャネルアダプター API（/internal/managed-channels/v1）の HTTP クライアント。
+// 各呼び出しは繰り返しても結果が変わらない操作で、2xx 以外はサーバーのコードを示すエラーにする。
+// 何を再実行するかはアダプターが決める。
 
 export interface ManagedChannelClientOptions {
   /** The internal listener's base URL, e.g. http://127.0.0.1:4181. */
+  // 内部リスナーのベース URL。
+  // たとえば http://127.0.0.1:4181。
   readonly baseUrl: string;
   readonly tenantId: string;
   readonly channelId: string;
@@ -57,6 +63,8 @@ export class HttpManagedChannelControlPlane
     // actor/workspace/cwd-relative too, not just the tenant/channel, or a
     // restart that re-registers the same channel under a different workspace
     // would replay the prior owner's pending messages into the new Session.
+    // 登録の識別にはテナントとチャネルに加え、所有者、ワークスペース、相対 cwd も含める。
+    // 再起動で同じチャネルを別のワークスペースに登録した際に、以前の所有者の保留中メッセージを新しい Session へ流さないため。
     return [
       base,
       this.options.tenantId,
@@ -136,6 +144,8 @@ export class HttpManagedChannelControlPlane
     // The control plane answers with the settled delivery view (carrying
     // `state`); surface it so the adapter can prune a completed delivery's
     // card progress on `delivered` (H5e, R1-4).
+    // 制御プレーンの応答には state を持つ確定した配信情報が含まれる。
+    // アダプターが delivered を確認して完了した配信のカード進捗を削除できるよう、その情報を返す（H5e、R1-4）。
     return await this.call(
       'POST',
       `/deliveries/${encodeURIComponent(deliveryId)}:receipt`,
@@ -155,6 +165,8 @@ export class HttpManagedChannelControlPlane
    * shared client carries it because pr-watch rides the same trusted channel
    * adapter prefix; email/DingTalk never call it.
    */
+  // PR 監視のひも付け一覧（github-local の GithubPrWatchControlPlane）。
+  // PR 監視も信頼済みチャネルアダプターの同じプレフィックスを使うため共有クライアントに置くが、メールと DingTalk は呼び出さない。
   async listPrWatchBindings(): Promise<
     Array<{
       owner: string;
@@ -171,6 +183,9 @@ export class HttpManagedChannelControlPlane
     // reading a malformed body as `[]` would delete each PR's baseline, fired
     // ring and pending queue. Throw — the adapter's watch pass contains the
     // failure and keeps its state for the next tick.
+    // 200 でも仕様どおりの行が入っていなければ、ひも付けが空と判断してはいけない。
+    // アダプターは応答にない監視を削除するので、不正な本文を [] とすると各 PR の基準状態、発火履歴のリング、保留キューを消してしまう。
+    // 例外を出せば、監視処理がそれを捕捉して次の周期まで状態を保持する。
     if (!Array.isArray(bindings)) {
       throw new Error(
         'Managed channel control plane answered pr-watch:list without a bindings array.',
@@ -213,6 +228,9 @@ export class HttpManagedChannelControlPlane
    * forces the target Session from the binding and derives the idempotent input
    * id (episode included).
    */
+  // 監視中の PR の状態遷移を1件、ひも付け先の Session に非公開で送る。
+  // アダプターが遷移の根拠を渡し、送信仕様で必要なモデル向けプロンプトをここで組み立てる。
+  // 制御プレーンはひも付けから対象 Session を固定し、エピソードを含めて重複適用を防ぐ入力 ID を算出する。
   async injectPrEvent(event: {
     owner: string;
     repo: string;
@@ -243,6 +261,8 @@ export class HttpManagedChannelControlPlane
    * observation slot and can be bound to another Session. Idempotent: a
    * binding that is already gone answers 404, which is a tolerated no-op.
    */
+  // このチャネルの PR 監視のひも付けを終了し、監視枠を空けて別の Session に登録できるようにする。
+  // すでに消えたひも付けの 404 は何もする必要がないため受け入れ、繰り返し実行できる。
   async retirePrWatchBinding(pr: {
     owner: string;
     repo: string;

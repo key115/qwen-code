@@ -48,6 +48,13 @@ import java.util.UUID;
  * journal commits first, the SQL ledger follows, and a crash between the
  * two replays to the same derived admission. No channel_delivery is planned
  * from a pr_event input.
+ *
+ * PR 監視用のバインド済み Session のインターフェース（2026-11-17 の設計、段階1、内部専用）。
+ * バインディング書き込み時には、信頼済みアダプター経路で対象 Session がチャネルインスタンスの
+ * Workspace に属するか検証する。入力の注入先は呼び出し元に選ばせずバインド済み Session
+ * に固定し、PR イベントの入力とウェイクを Harness のチャネル操作経路へ渡す。
+ * ジャーナルを先にコミットし SQL 台帳が追従するため、その間で異常終了しても同じ受理結果を再生
+ * できる。pr_event 入力から channel_delivery は計画しない。
  */
 @Service
 public class ManagedPrWatchService {
@@ -141,6 +148,7 @@ public class ManagedPrWatchService {
         }
         // The internal route's target is always the bound Session, never a
         // caller-chosen one.
+        // 内部経路の対象は常にバインド済み Session で、呼び出し元には選ばせない。
         PrWatchBinding binding = requireBinding(tenantId, channelId,
                 request.owner(), request.repo(), request.prNumber());
         if (!events(binding).contains(request.transition())) {
@@ -152,6 +160,9 @@ public class ManagedPrWatchService {
         // instance's Workspace on every inject, so a binding that escaped the
         // ownership-move guard (or whose Session was deleted or moved) fails
         // closed instead of starting a turn outside the current owner's grant.
+        // 多層防御として、注入のたびにバインド済み Session とインスタンスの Workspace を照合する。
+        // 所有権移動の検査を経ていないバインディングや、Session が削除・移動されたバインディングは拒否
+        // し、現在の所有者の権限外で Turn を開始しない。
         try {
             requireTargetSession(tenantId, instance, binding.sessionId());
         } catch (ManagedAgentException error) {
@@ -163,6 +174,10 @@ public class ManagedPrWatchService {
                 // another Session instead of being blocked by it forever.
                 // retire keys on the business key and is a tolerated no-op when
                 // the row is already gone.
+                // バインド済み Session は消失したか、Workspace の外に移動したか、終了した。CLOSED と
+                // ARCHIVED は終端状態であり、再び入力を受理できない。無効なバインディングを廃止して、PR
+                // を別の Session に結び付けられるようにする。廃止対象は業務キーで特定し、すでに行がなければ
+                // 何もしない。
                 bindings.retire(tenantId, channelId, request.owner(),
                         request.repo(), request.prNumber());
             }
@@ -171,6 +186,9 @@ public class ManagedPrWatchService {
         // Refuse before staging any payload the Harness must reject: the
         // Harness bounds the WRAPPED prompt, so a wire-max request would
         // otherwise stage permanently and replay un-admittable forever.
+        // Harness が確実に拒否するペイロードは、仮登録する前に拒否する。Harness が制限するのは外側の形式
+        // を含めたプロンプトなので、転送時の上限いっぱいの要求をそのまま仮登録すると、再生しても永久に
+        // 受理されない。
         validateEnvelopeBounds(request);
         String inputId;
         try {
@@ -195,6 +213,10 @@ public class ManagedPrWatchService {
             // Harness call never committed — or one that committed and lost
             // the answer before admit(). Prove which by replaying the pinned
             // envelope against the pinned Session (idempotent by inputId).
+            // 識別子をその Session に確保するのは受理済みの行だけである。別の Session が所有する仮登録行
+            // は、Harness への呼び出しが未コミットの場合も、コミットしたが admit() 前に応答を失った場合も
+            // ある。固定済みの Session に固定済みのエンベロープを再送し、inputId による冪等性でどちらかを
+            // 確かめる。
             if ("admitted".equals(row.state())) {
                 throw new ManagedAgentException(409,
                         "pr_watch_injection_conflict",
@@ -205,6 +227,10 @@ public class ManagedPrWatchService {
             // not replay into a Session outside the current owner's grant. A
             // pinned Session that is gone, closed, or left the Workspace is the
             // dead-binding case below — release and re-stage, never deliver.
+            // 固定済み Session にも、バインド済み Session と同じ Workspace と ACTIVE の再検証を適用する。
+            // 所有権移動前に仮登録した行を現在の所有者の権限外の Session に再送しない。
+            // 固定先が消失・終了・Workspace 外へ移動していれば、後続の無効なバインディングとして解放して仮
+            // 登録し直し、そこには配送しない。
             boolean pinnedAccepts;
             try {
                 requireTargetSession(tenantId, instance, row.sessionId());
@@ -223,6 +249,8 @@ public class ManagedPrWatchService {
                     // The pinned Session has the input: admit its row and
                     // return the original admission. Releasing here would
                     // re-deliver an occurrence that Session already acted on.
+                    // 固定先の Session は入力を保持している。行を受理済みにして元の受理結果を返す。
+                    // ここで解放すると、この Session がすでに処理したイベントを二重配信してしまう。
                     return admission(replay,
                             admitOrConflict(tenantId, inputId, row));
                 } catch (HarnessFailure error) {
@@ -231,16 +259,23 @@ public class ManagedPrWatchService {
                         // the row pinned to its Session and retry; releasing
                         // here could re-deliver an occurrence that Session
                         // already acted on.
+                        // 結果は不明で、再生がコミットされた可能性がある。行を同じ Session に固定して再試行
+                        // する。ここで解放すると、すでにその Session が処理したイベントを再配信しかねない。
                         throw ManagedChannelService.translate(error);
                     }
                     // A refusal verdict proves the receipt never committed:
                     // fall through to release and re-stage.
+                    // 確定的な拒否なら受領記録はコミットされなかったと分かる。そのまま後続処理で解放し、
+                    // 仮登録し直す。
                 }
             }
             // The pinned Session cannot accept the input (dead, closed, or
             // moved out of the Workspace): release the staged receipt and
             // re-stage under the current binding so a dead binding does not
             // block the PR forever — the lazy-retire rule.
+            // 固定先の Session は消失・終了・Workspace 外への移動により入力を受け取れない。
+            // 無効なバインディングが PR を永久に妨げないよう、仮登録済みの受領記録を解放し、
+            // 現在のバインディングに仮登録し直す。これが必要になった時点で廃止する規則である。
             if (!injections.releaseStaged(tenantId, inputId)) {
                 throw new ManagedAgentException(409,
                         "pr_watch_injection_conflict",
@@ -259,6 +294,8 @@ public class ManagedPrWatchService {
             // Redelivery of an admitted transition: the original admission,
             // nothing new in the journal. The Harness answers the committed
             // input when it can; the row alone answers when it cannot.
+            // 受理済み遷移の再配信では元の受理結果を返し、ジャーナルに追記しない。可能なら Harness
+            // がコミット済み入力を返し、そうでなければ行だけで応答する。
             try {
                 Map<String, Object> replay = harness.runChannelOperation(
                         tenantId, row.sessionId(), submitBody(row));
@@ -276,6 +313,8 @@ public class ManagedPrWatchService {
             // A refusal verdict proves the input never committed: release the
             // staged receipt so a deterministic refusal does not orphan it. An
             // outcome-unknown failure keeps the row staged for the retry.
+            // 確定的な拒否は入力が未コミットである証明なので、仮登録済みの受領記録を解放し、孤立したまま残
+            // さない。失敗して結果が不明なら再試行のため行を仮登録のまま保持する。
             if (provesNonCommit(error)) {
                 injections.releaseStaged(tenantId, inputId);
             }
@@ -290,6 +329,11 @@ public class ManagedPrWatchService {
      * another Session (a genuine conflict) or a concurrent inject of the same
      * occurrence already admitted it to this Session — return that admission
      * rather than a false conflict.
+     *
+     * 呼び出し元の識別情報で仮登録行を受理する。admit() が null を返した場合は該当する仮登録行が
+     * ない。並行する再バインドが別の Session に仮登録し直したなら実際の競合である。
+     * 同じイベントの並行した注入によりこの Session がすでに受理済みなら、その結果を返して誤った競合
+     * としない。
      */
     private PrWatchInjection admitOrConflict(String tenantId, String inputId,
             PrWatchInjection row) {
@@ -315,6 +359,11 @@ public class ManagedPrWatchService {
      * the Harness could not determine, a 5xx after the journal may have
      * committed) proves nothing — releasing on it could re-deliver an
      * occurrence the pinned Session already acted on.
+     *
+     * Harness の失敗が入力の未コミットを証明し、仮登録済みの受領記録を解放できるかを判定する。
+     * 証明になるのは拒否が確定した場合だけである。接続断、Harness が結果を決められなかった変更、
+     * ジャーナルのコミット後かもしれない 5xx は、結果不明である。解放してしまうと固定先 Session
+     * が処理済みのイベントを再配信し得る。
      */
     private static boolean provesNonCommit(HarnessFailure error) {
         if (error instanceof HarnessHttpFailure http) {
@@ -335,6 +384,11 @@ public class ManagedPrWatchService {
      * yet always refused downstream. Bound the wrapped envelope before staging
      * so an accepted request is an admittable one; the wire limits stay as they
      * are (text ≤ 32000, evidence ≤ 4000).
+     *
+     * 転送時の上限だけでは保証されない受信側の制約。Harness は prWatchInputText で包んだプロンプト
+     * について文字数とバイト数を制限するため、生の本文が転送上限に達する要求は、ここで通っても後段で
+     * すべて拒否され得る。仮登録の前に包んだ状態で制限し、受理した要求が後段でも受け付けられるように
+     * する。転送上限は本文 32000 以下、証拠 4000 以下のままとする。
      */
     private void validateEnvelopeBounds(PrWatchInjectRequest request) {
         if (request.evidence().length()
@@ -370,13 +424,18 @@ public class ManagedPrWatchService {
         }
     }
 
-    /** The durable envelope pinned before the commit; a replay sends it byte-identical. */
+    /** The durable envelope pinned before the commit; a replay sends it byte-identical.
+     * コミット前に確保して永続化したエンベロープ。再生時にもバイト単位で同じものを送る。
+     */
     private static Map<String, Object> submitBody(PrWatchInjection row) {
         Map<String, Object> body = new LinkedHashMap<>();
         // The Harness channel-operation gate admits only a UUID operationId
         // (HOSTED_UUID); the derived prw-… input id is not one. Name-based UUID
         // v3 keeps the transport token deterministic so a replay stays
         // byte-identical, while idempotency itself rides the inputId/commandId.
+        // Harness のチャネル操作ゲートは operationId に UUID（HOSTED_UUID）だけを許す。導出した prw-…
+        // の入力 ID は UUID ではない。名前ベースの UUID v3 を使えば転送トークンが決定的になり、
+        // 再生時もバイト単位で一致する。冪等性そのものを担うのは inputId／commandId である。
         body.put("operationId", UUID.nameUUIDFromBytes(
                 row.inputId().getBytes(StandardCharsets.UTF_8)).toString());
         body.put("kind", "submit_pr_event_input");
@@ -402,7 +461,10 @@ public class ManagedPrWatchService {
                 Boolean.TRUE.equals(result.get("replayed")));
     }
 
-    /** Exists, ACTIVE, and of the channel instance's Workspace; invisibility first. */
+    /** Exists, ACTIVE, and of the channel instance's Workspace; invisibility first.
+     * まず可視性を確認し、Session が存在し、ACTIVE で、チャネルインスタンスの Workspace
+     * に属することを確かめる。
+     */
     private SessionRecord requireTargetSession(String tenantId,
             ChannelInstance instance, String sessionId) {
         SessionRecord session = sessions.findSession(tenantId, sessionId)
@@ -429,7 +491,9 @@ public class ManagedPrWatchService {
                         "The PR-watch binding was not found."));
     }
 
-    /** owner/repo land in VARCHAR(64)/VARCHAR(128) under PAD SPACE. */
+    /** owner/repo land in VARCHAR(64)/VARCHAR(128) under PAD SPACE.
+     * owner と repo は PAD SPACE 照合順序の VARCHAR(64) と VARCHAR(128) にそれぞれ格納する。
+     */
     private static void requireRepositoryIdentity(String owner, String repo) {
         ManagedChannelService.requireNoTrailingSpace(owner, "The PR owner");
         ManagedChannelService.requireNoTrailingSpace(repo, "The PR repository");

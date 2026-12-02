@@ -25,6 +25,28 @@
 //! tests below lock that invariant in so a future "simplification" (e.g.
 //! dropping the implicit `i16` truncation and going `x as u32` directly)
 //! cannot regress it without turning a test red.
+//!
+//! ウィンドウメッセージ（`WM_MOUSEMOVE`、`WM_LBUTTONDOWN`、
+//! `WM_RBUTTONUP` など）の `LPARAM` に座標の組を格納し、取り出す計算。
+//!
+//! Windows はクリック座標 `(x, y)` を1つの `LPARAM` に格納する（`windowsx.h`
+//! の `MAKELPARAM`）。下位 16 ビットに `x`、上位 16 ビットに `y` が入る。
+//! 受信側の `GET_X_LPARAM` と `GET_Y_LPARAM` は `(int)(short)LOWORD(lp)` のように
+//! 各半分を符号拡張するので、各座標が `i16` の範囲なら、負のクライアント座標も
+//! 元の `i32` 値に復元される。モニターの境界にまたがるウィンドウやタイトルバーより上の
+//! 非クライアント領域のクリックでは、`ScreenToClient` により正当に負の値が生じる。
+//!
+//! [`crate::virtualdesk`] と同様に、この処理を独立させる理由は、座標の引き渡し
+//! がどのホストでも単体テストできる純粋な計算だからである。issue #1979 では、
+//! 仮想デスクトップの X 原点が負のマルチモニター環境で、正しい画面座標を報告し
+//! ているのに別のモニターにクリックが届いた。macOS の CI でも SendInput の
+//! VIRTUALDESK 正規化と PostMessage の LPARAM 格納の両経路を回帰テストする。
+//!
+//! #1979 の調査では、既存の PostMessage の格納方法は `i16` の範囲に
+//! 収まる画面座標・クライアント座標で正しく動くと確認できた。報告された
+//! `(-1198, 292)` と `(-1795, 383)` も `GET_X_LPARAM` と `GET_Y_LPARAM` で元の
+//! 値に完全に戻る。以下のテストはこの性質を固定し、将来、暗黙の `i16` 幅への
+//! 切り詰めを外して直接 `x as u32` にするなどの変更が再び誤りを生めば検出する。
 
 /// Pack a `(x, y)` coordinate pair into the 32-bit `LPARAM` payload used by
 /// every `WM_MOUSE*` and `WM_*BUTTON*` message: `x` in the low 16 bits,
@@ -44,6 +66,20 @@
 /// `i16` range in practice — the explicit fail-fast is the cheap insurance
 /// against a future caller passing screen-direct coords on a >32k-pixel
 /// virtual desktop.
+///
+/// `(x, y)` を、すべての `WM_MOUSE*` および `WM_*BUTTON*` メッセージが
+/// 使う 32 ビットの `LPARAM` に格納する。`x` は下位 16 ビット、
+/// `y` は上位 16 ビットとし、それぞれ `i16` 幅に切り詰める。
+///
+/// `u32` として返す。最終的な `LPARAM`（`isize`）へのキャストは呼び出し元が行う。
+/// ビット演算を Win32 の `LPARAM` 型から分けたので、すべてのホストで `cargo test` を実行できる。
+///
+/// どちらかの座標が `i16` の範囲 `[-32768, 32767]` を外れると `Err` を返す。
+/// Win32 は LPARAM に2つの `WORD`（各 16 ビット）を詰めるため、範囲を
+/// 超える値は受信側で別の小さな正当な座標と見分けがつかなくなる。`mouse.rs` の
+/// 既存の呼び出し元が渡すのは `ScreenToClient` の結果で、ウィンドウの寸法に
+/// 収まるクライアント座標なので実用上は `i16` に収まる。ここで明示的に範囲を検査すれば、
+/// 将来幅 32k ピクセル超の仮想デスクトップの画面座標を直接渡しても即座に検出できる。
 #[inline]
 pub fn pack_xy(x: i32, y: i32) -> Result<u32, LParamPackError> {
     if !fits_in_i16(x) {
@@ -55,16 +91,26 @@ pub fn pack_xy(x: i32, y: i32) -> Result<u32, LParamPackError> {
     // `i32 as u16` truncates to the low 16 bits, preserving the two's-complement
     // bit pattern of any i16-fitting value. The receiver re-interprets each
     // half as `(short)` (signed 16-bit) — see `unpack_x` / `unpack_y`.
+    // `i32 as u16` は下位 16 ビットだけを残し、i16 に収まる値の
+    // 2の補数表現を保つ。受信側は各半分を `(short)`（符号付き 16
+    // ビット）として解釈する。`unpack_x` と `unpack_y` を参照。
     Ok(((y as u16 as u32) << 16) | (x as u16 as u32))
 }
 
 /// Errors that [`pack_xy`] can surface. Currently only out-of-range coord
 /// errors; carries the bad value for diagnostics.
+///
+/// [`pack_xy`] が返す可能性のあるエラー。現在は座標が
+/// 範囲外の場合だけで、診断用に元の値を保持する。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LParamPackError {
     /// `x` cannot be represented as `i16`. Carries the offending value.
+    ///
+    /// `x` が `i16` に収まらない。範囲外の値を保持する。
     XOutOfRange(i32),
     /// `y` cannot be represented as `i16`. Carries the offending value.
+    ///
+    /// `y` が `i16` に収まらない。範囲外の値を保持する。
     YOutOfRange(i32),
 }
 
@@ -95,6 +141,9 @@ fn fits_in_i16(v: i32) -> bool {
 /// Mirror of Win32's `GET_X_LPARAM` macro: `(int)(short)LOWORD(lp)`. Used by
 /// the round-trip tests; the production code never decodes an LPARAM it
 /// packed itself.
+///
+/// Win32 の `GET_X_LPARAM` マクロと同じ `(int)(short)LOWORD(lp)` を計算する。
+/// 往復変換のテストに使用する。本番処理が自身の格納した LPARAM を復号することはない。
 #[inline]
 #[cfg(test)]
 pub fn unpack_x(lp: u32) -> i32 {
@@ -102,6 +151,8 @@ pub fn unpack_x(lp: u32) -> i32 {
 }
 
 /// Mirror of Win32's `GET_Y_LPARAM` macro: `(int)(short)HIWORD(lp)`.
+///
+/// Win32 の `GET_Y_LPARAM` マクロと同じ `(int)(short)HIWORD(lp)` を計算する。
 #[inline]
 #[cfg(test)]
 pub fn unpack_y(lp: u32) -> i32 {
@@ -115,6 +166,9 @@ mod tests {
     /// Round-trip every coordinate in `cases` through `pack_xy` and the
     /// `GET_X_LPARAM` / `GET_Y_LPARAM` mirrors. The packing contract is that
     /// any `i16`-fitting input is recovered exactly by the receiver.
+    ///
+    /// `cases` にある全座標について `pack_xy` で格納し、`GET_X_LPARAM`、`GET_Y_LPARAM` 相当の
+    /// 処理で復元する。`i16` に収まる入力はすべて受信側で正確に元に戻るのが取り決め。
     fn assert_round_trips(cases: &[(i32, i32)]) {
         for &(x, y) in cases {
             let lp = pack_xy(x, y).expect("inputs all fit in i16");
@@ -141,12 +195,20 @@ mod tests {
         // but on a child window that straddles the monitor edge, ScreenToClient
         // can produce a small negative for the non-client side. Lock both signs
         // in.
+        // 上の2組は #1979 の報告者の PostMessage 経路のログに現れた座標。
+        //
+        // 画面座標を受け取る経路は post_click_screen、deepest_child、ScreenToClient を
+        // 経て make_lparam に至る。格納時点ではウィンドウ内の座標となり、ほとんどの
+        // 場合は小さい正の値。モニターの端にまたがる子ウィンドウの非クライアント側
+        // では ScreenToClient が負の小さな値も返し得るため、両方の符号をテストする。
         assert_round_trips(&[
             (-1198, 292),
             (-1795, 383),
             (38, 40),
             (-39, 383), // representative post-ScreenToClient coord on the
                         //  secondary-monitor window edge
+                        // セカンドモニター上のウィンドウの縁にある点を ScreenToClient で変換した座標の例。
+                        // セカンダリモニター上のウィンドウの端で ScreenToClient が返す代表的な座標。
         ]);
     }
 
@@ -158,6 +220,10 @@ mod tests {
         // hides intent for the next reader), the round-trip still holds inside
         // the i16 range — what we'd want catching here is a sign-flip at the
         // boundary, which `i16::MIN ↔ i16::MAX` exercises.
+        // i16 の両端で両方の符号を調べる。たとえば暗黙の i16 キャストをなくし
+        // て `x as u16` を `(x as u32) & 0xFFFF` に置き換えても、有効な入力では結果は
+        // 同じだが意図は読み取りにくくなる。i16 の範囲内では引き続き往復変換できるはずで、
+        // ここで `i16::MIN ↔ i16::MAX` を試して検出したいのは境界での符号反転。
         assert_round_trips(&[
             (i16::MIN as i32, 0),
             (i16::MAX as i32, 0),
@@ -176,6 +242,8 @@ mod tests {
         // truncating — the truncated bit pattern is indistinguishable on the
         // receiving side from a legitimate small value, so a silent truncation
         // would be the worst possible outcome.
+        // i16 を外れる場合は、暗黙に切り詰めずエラーを返す必要がある。
+        // 切り詰められたビット列は受信側で正当な小さな座標と区別できないため。
         let bad_x = pack_xy(i16::MAX as i32 + 1, 0);
         assert!(matches!(bad_x, Err(LParamPackError::XOutOfRange(v)) if v == 32768));
         let bad_neg_x = pack_xy(i16::MIN as i32 - 1, 0);
@@ -198,6 +266,14 @@ mod tests {
         // recovers the original negative value. This test fails if anyone
         // ever replaces the implicit `i16` truncation with a zero-extending
         // cast (e.g. `(x as u32) & 0xFFFF` from an `i32::abs()`-style change).
+        // #1979 の PostMessage 経路で懸念されたのは、セカンダリモニター上のウィンドウの
+        // 負の X 座標が正の X 座標になる格納ミス。そうなればエージェントは「click at (-
+        // 1198, 292)」と報告しているのに、実際のクリックはプライマリーモニターに届く。
+        //
+        // 受信側の `GET_X_LPARAM` は `(int)(short)LOWORD(lp)` のように符号拡張する。
+        // 格納した `x` が下位 16 ビットに2の補数表現を保持すれば元の負の値に戻る。
+        // たとえば `i32::abs()` に似た変更から `(x as u32) & 0xFFFF` のようなゼロ拡張の
+        // キャストにして、暗黙の `i16` 幅への切り詰めを失った場合にこのテストが検出する。
         for x in [-32768_i32, -10000, -1795, -1198, -1, 0, 1, 1000] {
             let lp = pack_xy(x, 0).unwrap();
             let rx = unpack_x(lp);
@@ -206,6 +282,8 @@ mod tests {
             // word when its neighbour does — i.e. the bit pattern is
             // monotone in the i16 sense. We can check that by re-decoding
             // adjacent samples.
+            // 同じ `x` の並びでは、隣り合う座標の大小関係を LPARAM の下位ワードでも
+            // i16 として保つ必要がある。隣接するサンプルを復号し、単調性を調べる。
             if x < i16::MAX as i32 {
                 let lp2 = pack_xy(x + 1, 0).unwrap();
                 let rx2 = unpack_x(lp2);
@@ -228,12 +306,22 @@ mod tests {
         // positive band would break the monotonicity here. Adjacent screen
         // pixels must produce adjacent packed coords for any sx along the
         // secondary monitor (`sx in [-1834, -915)`).
+        // 報告者のウィンドウの変換経路全体を近似する。画面原点は (-1834, 0)
+        // （報告者の `bitmap_to_screen` の計算から得られる DWM フレーム）。画面の
+        // 隣接する (sx, y) と (sx+1, y) では、ウィンドウ相対の x が 1 増えるので、
+        // 格納した LPARAM の下位ワードを i16 で読み直した値も 1 増えなければならない。
+        //
+        // SendInput 経路にある #1980 の `monotonic_in_x_and_y` テストに対応する。負の座標を
+        // 正の範囲へ折り返すような符号の誤りがあれば、単調性が崩れる。セカンダリモニターの
+        // 任意の sx（`sx in [-1834, -915)`）で、画面上の隣接ピクセルが格納後も隣り合うことを確かめる。
         let window_origin_x: i32 = -1834;
         let window_origin_y: i32 = 0;
         // Screen pixels sweeping across the secondary monitor (1920 px wide).
+        // 幅 1920 ピクセルのセカンダリモニターを横切る画面座標。
         let mut prev: Option<i32> = None;
         for sx in window_origin_x..(window_origin_x + 1920) {
             let local_x = sx - window_origin_x; // 0..1920 — well inside i16
+                                                // 0..1920 は i16 の範囲に十分収まる。
             let local_y = 383 - window_origin_y;
             let lp =
                 pack_xy(local_x, local_y).expect("post-ScreenToClient coords always fit in i16");
@@ -265,11 +353,25 @@ mod tests {
         // The assertion: the decoded coords must match step (2) exactly. Any
         // sign-flip or truncation in steps (4)-(5) would land the click on the
         // wrong screen — which is the reporter's symptom.
+        // 報告された `(-1795, 383)` について、経路を最初から最後まで再現する。
+        //
+        // 1. 画面 X=-1834 に DWM フレームがある window_id とビットマップ上の (38, 40) を
+        // エージェントが渡すと、bitmap_to_screen により画面座標 (-1795, 383) になる。
+        // 2. post_click_screen と deepest_child を経て、ScreenToClient(window, (-
+        // 1795, 383)) は (39, 383) を返す。正のウィンドウ相対座標で i16 に十分収まる。
+        // 3. ChildWindowFromPointEx が最も深い子孫を見つける。この純粋な計算の
+        // テストでは、単一 HWND のアプリとして対象が同じウィンドウだと仮定する。
+        // 4. make_lparam(39, 383) で LPARAM に格納する。
+        // 5. 受信側は GET_X_LPARAM と GET_Y_LPARAM で復号する。
+        //
+        // 復号後の座標は手順2と厳密に一致しなければならない。手順4～5で符号の
+        // 反転や切り捨てが起きれば、報告どおり別の画面にクリックが届く。
         let window_screen_left: i32 = -1834;
         let click_screen_x: i32 = -1795;
         let click_screen_y: i32 = 383;
         let local_x = click_screen_x - window_screen_left; // 39
         let local_y = click_screen_y; // window top at y=0
+                                      // ウィンドウの上端は y=0。
         assert_eq!(local_x, 39);
         let lp = pack_xy(local_x, local_y).unwrap();
         let (rx, ry) = (unpack_x(lp), unpack_y(lp));

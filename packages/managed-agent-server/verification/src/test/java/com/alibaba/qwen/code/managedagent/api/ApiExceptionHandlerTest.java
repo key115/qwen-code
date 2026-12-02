@@ -185,6 +185,8 @@ class ApiExceptionHandlerTest {
         // Indices and map keys are dropped, repeats collapse into one entry
         // with its count, the most frequent first and ties in name order,
         // and the total keeps what collapsed.
+        // 添字とマップキーを除き、重複は出現回数付きの一項目にまとめる。出現回数の多い順、同数なら名前
+        // 順に並べる。合計には集約した分も含める。
         assertThat(events.get(2).getFormattedMessage()).isEqualTo(
                 "Managed Agent refused an internal request: POST " + acquire
                         + " (MethodArgumentNotValidException fields"
@@ -214,6 +216,7 @@ class ApiExceptionHandlerTest {
 
         // The entry behind most of the errors is kept although its name
         // sorts after the single failures.
+        // 最も多くのエラーに対応する項目は、名前順では一度しか出ない項目より後でも結果に残す。
         assertThat(events).hasSize(2);
         assertThat(events.get(0).getFormattedMessage()).endsWith(
                 " (MethodArgumentNotValidException fields items[].name:NotBlank x1000,"
@@ -267,6 +270,7 @@ class ApiExceptionHandlerTest {
                     ManagedSessionStoreModels.WRITER_TOKEN_HEADER, parameter),
                     new MockHttpServletRequest("POST", acquire), new MockHttpServletResponse());
             // Declared under a name other than the Java parameter's.
+            // Java の引数名とは異なる名前で宣言している。
             handler.invalidParameter(new MethodArgumentTypeMismatchException(SECRET, int.class,
                     "afterRevision", parameter,
                     new NumberFormatException("For input string: " + SECRET)),
@@ -285,6 +289,7 @@ class ApiExceptionHandlerTest {
 
         // The controller declares the parameter's name; the value, and the
         // message that would quote it, stay out.
+        // コントローラーが宣言したパラメーター名を使う。値や、その値を引用するメッセージは含めない。
         assertThat(events).allSatisfy(event ->
                 assertThat(event.getThrowableProxy()).isNull());
         assertThat(events).extracting(ILoggingEvent::getFormattedMessage).containsExactly(
@@ -328,6 +333,7 @@ class ApiExceptionHandlerTest {
         }
 
         // What the internal listener serves and what gets a line are one set.
+        // 内部リスナーが提供する経路の集合と、ログを 1 行出力する経路の集合は一致する。
         assertThat(logged).isEqualTo(served).containsExactlyElementsOf(spellings.subList(0, 3));
     }
 
@@ -361,6 +367,8 @@ class ApiExceptionHandlerTest {
 
         // Only application frames count, the first six of them, so the
         // check that called the shared helpers is still on the line.
+        // 対象はアプリケーションのフレームのうち先頭の 6 件だけである。共通ヘルパーを呼び出した検査箇所
+        // もログの行に残る。
         assertThat(events).extracting(ILoggingEvent::getFormattedMessage).containsExactly(
                 "Managed Agent refused an internal request: POST " + grants
                         + " (IllegalArgumentException at ToolPublicationContract.require:441"
@@ -389,6 +397,8 @@ class ApiExceptionHandlerTest {
 
         // Public routes stay silent. Spellings that route to an internal
         // handler are logged raw, so a %0A stays encoded in the line.
+        // 公開ルートではログを出さない。内部ハンドラーに解決されるパスは元の表記で記録するため、%0A
+        // はログ行内でもエンコードされたままになる。
         assertThat(events).extracting(ILoggingEvent::getFormattedMessage).satisfiesExactly(
                 first -> assertThat(first).contains(
                         "POST /%69nternal/managed-session-store/v1/sessions/a%0Ab/writers:acquire (")
@@ -404,6 +414,8 @@ class ApiExceptionHandlerTest {
     // The codes a real validation run resolves, most specific first: the
     // first carries the field path with its client-chosen keys, and only the
     // last is the bare constraint.
+    // 実際の検証が解決するコードを、具体的なものから順に並べる。先頭はクライアントが選んだキーを含む
+    // フィールドパスを持ち、最後のコードだけが制約名そのものになる。
     private static FieldError fieldError(String field, String code) {
         return new FieldError("request", field, SECRET, false,
                 new String[] {code + ".request." + field, code + "." + field,
@@ -423,6 +435,8 @@ class ApiExceptionHandlerTest {
 
     // Only this thread's events: a background thread logging through the
     // same logger cannot change what a case sees.
+    // このスレッドのイベントだけを対象にする。同じロガーに出力するバックグラウンドスレッドによって、
+    // テストが観測する結果は変わらない。
     private static List<ILoggingEvent> logged(Consumer<ApiExceptionHandler> requests) {
         Logger log = (Logger) LoggerFactory.getLogger(ApiExceptionHandler.class);
         ListAppender<ILoggingEvent> logged = new ListAppender<>();

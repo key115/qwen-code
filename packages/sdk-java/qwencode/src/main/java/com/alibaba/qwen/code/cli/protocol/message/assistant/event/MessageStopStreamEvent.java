@@ -5,6 +5,9 @@ import com.alibaba.fastjson2.annotation.JSONType;
 /**
  * Represents a message stop event during message streaming.
  *
+ *
+ * 日本語
+ * ストリーミングでメッセージの終了を知らせるイベントを表す。
  * @author skyfire
  * @version $Id: 0.0.1
  */

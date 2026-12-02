@@ -9,6 +9,8 @@
  * Hook that tracks the current permission mode.
  * Subscribes to PermissionModeChanged events for reactive updates.
  */
+// 現在の権限モードを追跡するフック。
+// PermissionModeChanged イベントを購読して変更を反映する。
 
 import { useState, useEffect } from 'react';
 import {

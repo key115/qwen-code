@@ -16,6 +16,8 @@ import { selectionDrift } from './selection.js';
 import { makeDiff } from './test-utils.js';
 
 /** A diff that edits an existing file: `ctx` context lines then `add` new ones. */
+// 既存ファイルを編集する差分。
+// 文脈行 ctx 行の後に、新規の add 行を置く。
 function editFile(path: string, ctx: number, add: number): string {
   return [
     `diff --git a/${path} b/${path}`,
@@ -37,6 +39,9 @@ function editFile(path: string, ctx: number, add: number): string {
  * another plan's identity — the confusion the recorded identity exists to catch
  * in production.
  */
+// 1 つの差分テキストから計画とレポートを作る。
+// buildPlanReport は計画の算出元を記録するため（lib/selection.ts）、両方に同じテキストを渡す。
+// 引数を 1 つにすれば、本番で検出したい「別の計画の識別情報を付ける」取り違えが、テストの組み立て自体には入り込まない。
 function planReportOf(
   diff: string,
   postImageLines: ((p: string) => number) | null,
@@ -47,6 +52,7 @@ function planReportOf(
 describe('buildPlanReport', () => {
   it('records the old path of a rename, and nothing for a file that was not renamed', () => {
     // build-test reads it to keep every suite whole across a rename.
+    // build-test はこれを読み、名前変更を含むときに各テストスイートを丸ごと実行する。
     const rename =
       [
         'diff --git a/old.ts b/new.ts',
@@ -79,21 +85,26 @@ describe('buildPlanReport', () => {
     expect(asked).toEqual(['src/a.ts']);
     expect(report.files[0].fileLines).toBe(1000);
     // pre = post - added + removed
+    // 変更前の行数 ＝ 変更後の行数 − 追加行数 ＋ 削除行数。
     expect(report.files[0].preLines).toBe(998);
   });
 
   it('flags a heavy file, using the injected line count', () => {
     // 900 added lines into a file that ends up 1 000 long: it existed at 100
     // lines, so it is not "large enough before" — not heavy.
+    // 900 行追加して変更後に 1,000 行となるファイルは、変更前は 100 行。
+    // 変更前のサイズの条件を満たさず、重い変更に該当しない。
     const diff = editFile('src/a.ts', 3, 900);
     expect(planReportOf(diff, () => 1000).files[0].heavy).toBe(false);
     // Same change into a file that ends up 6 000 long: it existed at 5 100,
     // and 900 changed lines clears the volume threshold.
+    // 同じ変更で最終的に 6,000 行となる場合、変更前も 5,100 行あり、変更量 900 行も基準を超える。
     expect(planReportOf(diff, () => 6000).files[0].heavy).toBe(true);
   });
 
   it('treats a null resolver as "no tree to read", so nothing is heavy', () => {
     // `plan-diff` has a bare diff file and no ref. It must not guess.
+    // plan-diff に渡るのは差分ファイルだけで ref がないため、推測しない。
     const report = planReportOf(makeDiff('src/big.ts', 2000), null);
     expect(report.files[0].fileLines).toBe(0);
     expect(report.files[0].preLines).toBe(0);
@@ -120,6 +131,7 @@ describe('buildPlanReport', () => {
   it('carries the wrapper signal through — the 1e roster gate reads the report, not the diff', () => {
     // All three capture commands spread `buildPlanReport`, so the field the
     // diff parser computed rides into every plan the roster can read.
+    // 3 つの差分取得コマンドはどれも buildPlanReport の結果を展開するので、差分解析で算出したフィールドを担当者一覧が読むすべての計画に引き継ぐ。
     expect(planReportOf(editFile('src/a.ts', 3, 2), null).wrapperSignal).toBe(
       false,
     );
@@ -145,6 +157,8 @@ describe('buildPlanReport', () => {
   it('omits pure-deletion hunks from the anchorable ranges', () => {
     // Nothing can be anchored on the right side of a `+N,0` hunk; offering it
     // to Step 7 earns a 422 that sinks the whole review.
+    // +N,0 のハンクでは変更後の側に位置を割り当てられない。
+    // ステップ 7 に渡せば 422 でレビュー全体の投稿に失敗する。
     const diff = [
       'diff --git a/src/a.ts b/src/a.ts',
       '--- a/src/a.ts',
@@ -165,6 +179,8 @@ describe('buildPlanReport', () => {
     // An invariant agent reads the post-change file, where a removed
     // `clearTimeout()` leaves nothing behind. This range points it at the `-`
     // lines that are the only evidence the call ever existed.
+    // 不変条件の担当者が読む変更後のファイルには、削除された clearTimeout() は残っていない。
+    // この範囲はかつて呼び出しがあったことを示す唯一の証拠である削除行を指す。
     const diff = editFile('src/heavy.ts', 3, 900);
     const report = planReportOf(diff, () => 6000);
     const f = report.files[0];
@@ -192,6 +208,9 @@ describe('buildPlanReport', () => {
     // REFERENCE check — the report must pass the plan's own `chunks` array
     // through rather than copy it — and a helper that builds its own plan
     // would compare two equal-but-distinct arrays and always fail.
+    // planReportOf を通さず直接呼ぶ。
+    // 最後は参照の一致を確かめ、計画自身の chunks 配列をコピーせずレポートに渡したことを検証する。
+    // 別途計画を生成するヘルパーでは、内容が同じでも別々の配列を比較してしまい、常に失敗する。
     const report = buildPlanReport(plan, () => 100, {}, diff);
     expect(report.srcDiffLines).toBe(plan.srcDiffLines);
     expect(report.testDiffLines).toBe(plan.testDiffLines);
@@ -206,6 +225,9 @@ describe('buildPlanReport', () => {
     // of the VERY text the plan was chunked from. Wiring
     // `buildSelectionIdentity` to any other input compiles fine and would
     // surface only as drift false-positives on every real run.
+    // ずれを検出する仕組みの書き込み側。
+    // selectionDrift はディスクの差分を再ハッシュしてこのフィールドと比べるため、計画の分割に実際に使ったテキストのダイジェストでなければならない。
+    // buildSelectionIdentity に別の入力を渡しても型検査は通り、実行のたびに誤ってずれを検出することになる。
     const diff = editFile('src/a.ts', 3, 2);
     const report = planReportOf(diff, () => 1000);
     expect(report.selection.sourceArtifactSha256).toBe(
@@ -219,6 +241,9 @@ describe('buildPlanReport', () => {
     // text digest — so an identity recorded over the wrong chunk list passed
     // them all, and would have reported "the plan was edited" on every plan
     // every capture command writes.
+    // 書き込みから読み取りまでを通して確かめる。
+    // 他の読み取りテストは識別情報を手作りし、書き込みテストはテキストのダイジェストだけを検査するので、別のチャンク一覧を使っても通過していた。
+    // その状態では各取得コマンドが作ったすべての計画が「編集された」と判定される。
     const diff =
       editFile('src/heavy.ts', 3, 900) + makeDiff('src/light.ts', 20);
     const report = planReportOf(diff, () => 30);
@@ -226,6 +251,7 @@ describe('buildPlanReport', () => {
     const onDisk = JSON.parse(stringifyPlanReport(report)) as typeof report;
     expect(selectionDrift(onDisk.selection, diff, onDisk.chunks)).toBeNull();
     // …and it is a real check: the same identity refuses a moved boundary.
+    // 同じ識別情報を使っても、チャンクの境界を動かせば実際に拒否される。
     expect(
       selectionDrift(onDisk.selection, diff, onDisk.chunks.slice(1)),
     ).toMatch(/chunk boundaries do not match/);
@@ -270,8 +296,11 @@ describe('stringifyPlanReport', () => {
     const text = stringifyPlanReport(report);
     // Not one giant line: `read_file` pages at line boundaries, so a compact
     // one-line report could never be paged at all.
+    // 巨大な 1 行にしない。
+    // read_file は行の区切りでページ分けするため、レポートが 1 行だけだと分割して読めない。
     expect(text.split('\n').length).toBeGreaterThan(10);
     // No range is split across lines.
+    // 1 つの範囲が複数行に分かれることはない。
     expect(text).not.toMatch(/\{\s*\n\s*"start":/);
     expect(text).not.toMatch(/\{\s*\n\s*"newStart":/);
     expect(text).toMatch(/\{ "start": \d+, "end": \d+ \}/);
@@ -288,6 +317,8 @@ describe('stringifyPlanReport', () => {
   it('never mistakes a path for a range', () => {
     // A path that spells a range. JSON escapes its quotes, so the collapse
     // patterns — which require unescaped quotes — cannot touch it.
+    // 範囲のような文字列を含むパス。
+    // JSON は引用符をエスケープするので、未エスケープの引用符を必要とする圧縮パターンはパスの中身に一致しない。
     const weird = 'src/{ "newStart": 1, "newEnd": 2 }.ts';
     const diff = [
       `diff --git "a/${weird}" "b/${weird}"`,
@@ -310,10 +341,14 @@ describe('displayAnchor', () => {
     expect(displayAnchor('A'.repeat(64))).toHaveLength(12);
     // The regression it exists for: a 12-char slice printed `content-verd`
     // in the summary line and in every brief.
+    // 対象となった不具合。
+    // 先頭 12 文字で切ると要約行と各指示書に content-verd と表示されていた。
     expect(displayAnchor('content-verdicts')).toBe('content-verdicts');
     // A local round's state id is a 64-hex sha256 — truncating it is right.
+    // ローカルラウンドの状態 ID は 16 進 64 桁の SHA-256 なので短縮してよい。
     expect(displayAnchor('f'.repeat(64))).toHaveLength(12);
     // Too short to be an object id: rendered whole rather than mangled.
+    // オブジェクト ID としては短すぎるため、途中で切らず全体を表示する。
     expect(displayAnchor('abc123')).toBe('abc123');
   });
 });

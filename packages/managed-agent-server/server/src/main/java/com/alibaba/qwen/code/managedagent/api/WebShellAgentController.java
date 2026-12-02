@@ -253,6 +253,12 @@ public class WebShellAgentController {
         // slot): whatever the client sends is accepted and ignored, so no
         // clientId-only contract is asserted here and immediately
         // discarded. The Session title travels in the title field.
+        //
+        // 日本語
+        // WebShell のハンドラーはメタデータ欄を null にして何も
+        // 転送しない。クライアントが送った値は受け付けるが無視するため、
+        // ここで使われない clientId 専用の契約を検証することもない。
+        // Session のタイトルは title フィールドで渡す。
         WebShellAdmission admission = webShell(selection == null
                 ? service.createSession(tenant.tenantId(), tenant.requireActorId(),
                         request.idempotencyKey(), request.agentId(), null,

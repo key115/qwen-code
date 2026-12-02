@@ -14,5 +14,6 @@ import StdinContext from '../components/StdinContext.js';
 /**
  * `useStdin` is a React hook, which exposes stdin stream.
  */
+// useStdin は標準入力ストリームを提供する React フック。
 const useStdin = () => useContext(StdinContext);
 export default useStdin;

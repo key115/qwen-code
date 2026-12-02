@@ -27,6 +27,8 @@ export interface AnchoredWindowResult<Item, Key> {
  * Once `capacity + step` is exceeded, the anchor advances in one batch and
  * the returned window shrinks back to `capacity` items.
  */
+// ウィンドウの先頭の基準位置を保ちながら、step 件分の拡張を許す。
+// capacity + step を超えると、基準位置をまとめて進めてウィンドウを capacity 件に戻す。
 export function anchoredWindow<Item, Key>(
   items: readonly Item[],
   anchor: AnchoredWindowAnchor<Key>,

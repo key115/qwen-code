@@ -197,6 +197,7 @@ describe('CodeMode tool header and source', () => {
         },
       });
       // Returning a cell must not put the finished tool response back in execution.
+      // セルを返しても、完了したツールの応答が再び実行中に戻ってはいけない。
       expect(tool.status).toBe(CoreToolCallStatus.Success);
       expect(tool.resultDisplay).toMatchObject({
         status: 'running',

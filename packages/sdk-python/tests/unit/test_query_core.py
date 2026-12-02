@@ -478,6 +478,7 @@ async def test_anext_after_exhaustion_raises_stop_async_iteration() -> None:
     query = await _start_query(transport)
 
     # Deliver one assistant message, then a result to end the turn.
+    # アシスタントメッセージを 1 件届け、続けて結果を送ってターンを終了する。
     transport.push(
         {
             "type": "assistant",
@@ -500,9 +501,11 @@ async def test_anext_after_exhaustion_raises_stop_async_iteration() -> None:
         }
     )
     # Signal end of transport stream so the router finishes naturally.
+    # トランスポートのストリーム終了を通知し、ルーターが自然に処理を終えられるようにする。
     await transport.close()
 
     # Consume all messages until exhaustion.
+    # メッセージが尽きるまですべて読み取る。
     messages: list[Any] = []
     with pytest.raises(StopAsyncIteration):
         while True:
@@ -511,6 +514,8 @@ async def test_anext_after_exhaustion_raises_stop_async_iteration() -> None:
     assert len(messages) >= 1
 
     # The iterator is now exhausted — a second call must raise immediately.
+    # イテレーターはすでに終端に達しているため、2 回目の呼び出しは直ちに例外を送出する必要が
+    # ある。
     with pytest.raises(StopAsyncIteration):
         await query.__anext__()
 
@@ -538,20 +543,27 @@ async def test_initialize_failure_no_unhandled_task_exception(
 
     # Let the initialize request time out — this triggers _finish_with_error
     # inside _initialize.
+    # initialize の要求をタイムアウトさせ、_initialize 内の _finish_with_error
+    # を発動させる。
     init_request = await _wait_for_request(transport, "initialize")
     assert init_request is not None  # init was sent
+    # 初期化の要求が送信された。
 
     # Don't respond to initialize — let the control-request timeout fire.
     # The error propagates through _message_queue.
+    # initialize に応答せず、制御要求をタイムアウトさせる。エラーは _message_queue
+    # 経由で伝わる。
     with pytest.raises(ControlRequestTimeoutError):
         await query.__anext__()
 
     await query.close()
 
     # Give the event loop a moment to report any unhandled task exceptions.
+    # 未処理のタスク例外があれば報告できるよう、イベントループに少し時間を与える。
     await asyncio.sleep(0.1)
 
     # No "Task exception was never retrieved" warnings should have appeared.
+    # "Task exception was never retrieved" という警告が出ていないことを確認する。
     task_warnings = [w for w in recwarn.list if "never retrieved" in str(w.message)]
     assert task_warnings == []
 
@@ -791,11 +803,13 @@ def test_sync_next_after_exhaustion_raises_stop_iteration() -> None:
     from qwen_code_sdk.sync_query import _STOP, SyncQuery
 
     # Build a minimal SyncQuery without spawning the real event-loop thread.
+    # 実際のイベントループのスレッドを起動せず、最小限の SyncQuery を組み立てる。
     sq = object.__new__(SyncQuery)
     sq._queue = Queue()
     sq._exhausted = False
 
     # Put one message then the sentinel.
+    # メッセージを 1 件入れ、その後に終端を示す値を入れる。
     msg_payload = {
         "type": "assistant",
         "message": {"role": "assistant", "content": []},
@@ -804,14 +818,17 @@ def test_sync_next_after_exhaustion_raises_stop_iteration() -> None:
     sq._queue.put(_STOP)
 
     # First call returns the message.
+    # 1 回目の呼び出しはメッセージを返す。
     msg = next(sq)
     assert msg["type"] == "assistant"
 
     # Second call should exhaust.
+    # 2 回目の呼び出しで終端に達する。
     with pytest.raises(StopIteration):
         next(sq)
 
     # Third call must raise immediately, not block.
+    # 3 回目の呼び出しは待機せず、直ちに例外を送出する必要がある。
     with pytest.raises(StopIteration):
         next(sq)
 

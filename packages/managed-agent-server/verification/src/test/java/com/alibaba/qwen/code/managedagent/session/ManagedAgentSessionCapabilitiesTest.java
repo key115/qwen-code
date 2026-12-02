@@ -115,6 +115,9 @@ class ManagedAgentSessionCapabilitiesTest {
         // The durable registration read refuses an unreadable or undecodable
         // record by throwing. Rendering a capability flag must not propagate
         // that: one bad row would otherwise fail the listing for every Session.
+        // 永続化した登録が読み取れない、または復号できない場合、読み取り処理は例外を投げて拒否する。
+        // 利用可否フラグの表示からこの例外を伝播させると、不正な1行だけで全セッションの一覧が失敗する
+        // ため、ここでは伝播させない。
         when(workspaces.externalFilesAllowed(workspace)).thenThrow(
                 new com.alibaba.qwen.code.runtimebroker.RuntimeBrokerException(503,
                         "managed_runtime_unavailable", "External registration is unreadable", true));
@@ -124,6 +127,8 @@ class ManagedAgentSessionCapabilitiesTest {
         assertThat(page).hasSize(2);
         // Unproven eligibility advertises no context change; the mutating path
         // still calls the throwing admission check, so nothing is admitted.
+        // 適格性を確認できなければコンテキスト変更を利用可能と表示しない。変更を行う経路は引き続き例外を
+        // 投げる受付検査を呼ぶため、何も受け付けない。
         assertThat(page.getFirst().capabilities().modelChange()).isFalse();
         assertThat(page.getFirst().capabilities().approvalModeChange()).isFalse();
     }
@@ -297,15 +302,18 @@ class ManagedAgentSessionCapabilitiesTest {
                 com.alibaba.qwen.code.managedagent.workspace.runtime.WorkspaceRuntimeResolver.class));
 
         // Opt-in + OPERATOR grant + foreground Shell + attachable placement.
+        // オプトイン有効、OPERATOR の許可、フォアグラウンド Shell、接続可能な配置。
         assertThat(service.getWebShellSession("tenant", "actor", "session")
                 .capabilities().terminal()).isTrue();
 
         // A placement that can never attach must not advertise the terminal.
+        // 決して接続できない配置では端末を利用可能と表示してはならない。
         when(resolver.terminalCapable(session)).thenReturn(false);
         assertThat(service.getWebShellSession("tenant", "actor", "session")
                 .capabilities().terminal()).isFalse();
 
         // With the opt-in off the capability is omitted entirely (null).
+        // オプトインが無効なら機能を完全に省略する（null）。
         when(brokerSettings.isWebTerminal()).thenReturn(false);
         assertThat(service.getWebShellSession("tenant", "actor", "session")
                 .capabilities().terminal()).isNull();
@@ -319,11 +327,16 @@ class ManagedAgentSessionCapabilitiesTest {
         "true,false,ACTIVE,true,false,false",
         // Registration refuses a Workspace-less Session, so the capability
         // must not advertise it there even with the flag and harness on.
+        // 登録は Workspace のないセッションを拒否するため、フラグと Harness が有効でも、そのセッションで
+        // 利用可能と表示してはならない。
         "true,true,ACTIVE,false,false,true",
         // foregroundOnly (ssh workspace + extensions off): the flag and the
         // parameterless harness capability are on, but the session-aware
         // predicate refuses because the register route would answer 409, so the
         // capability must be false. Removing the session-aware check reds this.
+        // foregroundOnly（SSH Workspace、拡張無効）。フラグと引数なしの Harness の機能判定は有効だが、
+        // 登録経路では 409 になるため、セッション固有の判定は拒否する。したがって機能は false でなければ
+        // ならず、セッション固有の検査を削るとテストが失敗する。
         "true,true,ACTIVE,true,false,false"
     })
     void clientFilesCapabilityRequiresTheDeploymentFlagHarnessSupportAndAnActiveSession(boolean enabled,

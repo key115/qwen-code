@@ -8,6 +8,16 @@
 //!
 //! When the AT-SPI bus is unavailable (or the app exposes no a11y tree) we
 //! fall back to a minimal X11 property tree (window title + role) via x11rb.
+//!
+//! Linux の AT-SPI アクセシビリティツリーを走査する。
+//!
+//! AT-SPI2 は D-Bus で公開されている。Rust から `atspi` クレート（zbus）で直接通信する
+//! ため、実行時に Python、`pyatspi`、GObject introspection の typelib は不要。
+//! 非同期の zbus 呼び出しは共有のバックグラウンド Tokio ランタイムで動かす。
+//! 呼び出し元が `tokio::task::spawn_blocking` 内で使う公開関数は同期のままにする。
+//!
+//! AT-SPI バスが利用できない場合や、アプリがアクセシビリティツリーを公開していない場合は、
+//! x11rb でウィンドウタイトルとロールからなる最小限の X11 プロパティツリーを構築する。
 
 use anyhow::Result;
 
@@ -31,25 +41,43 @@ pub struct AtspiNode {
     pub name: Option<String>,
     pub value: Option<String>,
     /// Checked state when the accessibility backend exposes one for a toggle.
+    ///
+    /// アクセシビリティバックエンドがトグルについて取得できたチェック状態。
     pub checked: Option<bool>,
     /// Enabled state when the accessibility backend returned a state set.
+    ///
+    /// アクセシビリティバックエンドが状態の集合を返したときの、有効・無効の状態。
     pub enabled: Option<bool>,
     /// Toggle/selection state for selectable controls.
+    ///
+    /// 選択可能なコントロールのトグル状態・選択状態。
     pub selected: Option<bool>,
     pub focused: Option<bool>,
     pub description: Option<String>,
     pub actions: Vec<String>,
     /// For AT-SPI: element_key = element_index as u64.
     /// For X11 fallback: element_key = xid.
+    ///
+    /// AT-SPI では element_key に element_index を u64 に
+    /// した値を使い、X11 の代替経路では xid を使う。
     pub element_key: u64,
     /// Depth in the markdown tree (0 = top-level window child).
     /// Defaults to 0 when not tracked (e.g. X11 fallback path).
+    ///
+    /// Markdown ツリー上の深さ。0 はトップレベルウィンドウの子を
+    /// 表す。X11 の代替経路など深さを記録しない場合も 0 になる。
     pub depth: usize,
     /// `element_index` of the nearest actionable ancestor, if any.
     /// Mirrors what the markdown indent shows.
+    ///
+    /// 操作できる祖先のうち最も近い要素の `element_index`。該当する
+    /// 祖先があれば設定し、Markdown の字下げが示す階層に対応する。
     pub parent_element_index: Option<usize>,
     /// True when the native AT-SPI walker observed this node below renderer
     /// web content. Browser-owned consent UI must never match such nodes.
+    ///
+    /// ネイティブの AT-SPI 走査でレンダラーの Web コンテンツ配下と確認したノードなら
+    /// 真。ブラウザー自身が所有する同意 UI としてそのノードに一致してはならない。
     pub in_web_content: bool,
     pub identity: Option<AtspiIdentity>,
 }
@@ -66,15 +94,26 @@ pub struct AtspiTreeResult {
     pub bounds: Vec<(usize, i32, i32, u32, u32)>,
     /// True only for a native AT-SPI walk. The X11 property fallback is a
     /// partial discovery aid and must not prove verification predicates.
+    ///
+    /// ネイティブの AT-SPI 走査の場合だけ真。X11 プロパティへのフォールバックは
+    /// 対象探しを補う部分情報であり、検証条件を満たした証拠には使わない。
     pub trusted: bool,
     /// Machine-readable reason when a native walk failed in a way that is more
     /// specific than ordinary AT-SPI unavailability.
+    ///
+    /// ネイティブ走査の失敗について、一般的な AT-SPI
+    /// 利用不能より具体的な理由がある場合の機械可読な値。
     pub degraded_reason: Option<String>,
     /// True when a caller-supplied `xid` was proven to correspond to exactly one
     /// of the application's top-levels, so these nodes are that window's and no
     /// other's. AT-SPI publishes one tree per process, so an application-scoped
     /// snapshot of a multi-window app carries every window's controls; callers
     /// that act on behalf of an exact native window must require this.
+    ///
+    /// 呼び出し元の `xid` が、アプリのトップレベルウィンドウのちょうど1つに対応すると
+    /// 証明できたときに真。その場合のノードはこのウィンドウだけに属する。AT-SPI はプロセスごと
+    /// に1つのツリーを公開するため、複数ウィンドウを持つアプリ全体のスナップショットには
+    /// 全ウィンドウのコントロールが入る。特定のネイティブウィンドウへの操作では、この条件が必須。
     pub window_scoped: bool,
     pub backend: AtspiBackend,
     pub complete: bool,
@@ -102,6 +141,9 @@ impl AtspiTreeResult {
 
 /// Walk the AT-SPI tree for a window identified by (pid, xid).
 /// Falls back to a minimal X11 property tree if AT-SPI is unavailable.
+///
+/// (pid, xid) で特定したウィンドウの AT-SPI ツリーを走査する。AT-SPI が
+/// 利用できないときは、X11 プロパティから最小限のツリーを構築する。
 pub fn walk_tree(pid: u32, xid: u64, query: Option<&str>) -> AtspiTreeResult {
     walk_tree_bounded(pid, xid, query, None, None)
 }
@@ -110,6 +152,10 @@ pub fn walk_tree(pid: u32, xid: u64, query: Option<&str>) -> AtspiTreeResult {
 /// means "use the walker's built-in default" (5 000 nodes; unlimited depth).
 /// Issue #22865: caps protect against Electron / large web apps that
 /// produce 10k+ element trees and blow context windows.
+///
+/// 呼び出し元が指定した上限で AT-SPI ツリーを走査する。それぞれの上限が `None` なら
+/// 組み込みの既定値（5,000 ノード、深さは無制限）を使う。issue #22865。Electron や
+/// 大規模 Web アプリが1万要素を超えるツリーを返してコンテキストに収まらなくなるのを防ぐ。
 pub fn walk_tree_bounded(
     pid: u32,
     xid: u64,
@@ -156,6 +202,7 @@ pub fn walk_tree_bounded_with_timeout(
     }
 
     // Fallback: X11 window properties as minimal tree.
+    // 代替経路として X11 のウィンドウプロパティから最小限のツリーを作る。
     let mut fallback = walk_via_x11_properties(xid, query);
     fallback.degraded_reason = native_failure.map(|error| format!("atspi_walk_failed: {error}"));
     fallback
@@ -173,6 +220,9 @@ fn walk_with_cold_start_retries(
         // Qt/GTK can register a complete but root-only tree on cold launch.
         // Retry only that lazy-registration case, sharing the snapshot budget.
         // Incomplete reads must reach the caller, not multiply its own retries.
+        // Qt や GTK は起動直後に、完全ではあるがルートしかないツリーを登録する
+        // ことがある。この遅延登録の場合だけスナップショットの処理時間枠を共有して
+        // 再試行する。不完全な読み取りは呼び出し元に伝え、再試行を重ねて増やさない。
         let retry = result.as_ref().is_some_and(|walked| {
             walked.complete && (walked.nodes.len() <= 1 || walked.markdown.is_empty())
         });
@@ -195,6 +245,12 @@ fn walk_with_cold_start_retries(
 /// is true when the actuated node looked like a silent no-op (a passive
 /// display role, or no advertised action), so the caller can surface
 /// `effect: "suspected_noop"`.
+///
+/// 指定 PID のアプリツリー内の要素 `idx` で、公示された最初のアクションを
+/// 実行する。成功時は `Ok((action_name, suspected_noop))` を返す。操作した
+/// ノードが表示専用のロールである場合など、実際には何も起こらなかったと
+/// 疑われる場合や、アクションが公示されていなかった場合は `suspected_noop` が
+/// 真になる。呼び出し元は `effect: "suspected_noop"` として伝えられる。
 pub fn perform_action(pid: u32, idx: usize) -> Result<(String, bool)> {
     native::perform_action(pid, idx, None)
 }
@@ -217,6 +273,9 @@ pub fn perform_secondary_action(
 }
 
 /// Give an indexed AT-SPI element keyboard focus without activating its window.
+///
+/// 要素のウィンドウをアクティブにせず、添字で
+/// 指定した AT-SPI 要素にキーボードフォーカスを与える。
 pub fn focus_element(pid: u32, idx: usize) -> Result<bool> {
     native::focus_element(pid, idx, None)
 }
@@ -244,6 +303,11 @@ pub fn scroll_element_exact(
 /// click on toolkits (GTK) that drop synthetic X11 pointer events. Returns
 /// `Ok(Some(action))` when an element was actuated, `Ok(None)` when no
 /// actionable element covers the point (caller falls back to the X11 path).
+///
+/// ウィンドウ相対のピクセル位置にある操作可能な AT-SPI 要素を特定し、主なアクションを
+/// 実行する。合成した X11 ポインターイベントが届かない GTK などでも、フォーカスを
+/// 奪わず**位置指定のクリック**を実行できる。要素が動作すれば `Ok(Some(action))`、その位置に
+/// 操作可能な要素がなければ `Ok(None)` を返して、呼び出し元が X11 経路を試せるようにする。
 pub fn perform_action_at_point(pid: u32, win_x: i32, win_y: i32) -> Result<Option<String>> {
     native::perform_action_at_point(pid, win_x, win_y)
 }
@@ -253,6 +317,11 @@ pub fn perform_action_at_point(pid: u32, win_x: i32, win_y: i32) -> Result<Optio
 /// vision/pixel click using AT-SPI rather than pointer injection on GTK4
 /// generally (no `CoordType::Screen`, which reports (0,0)). See
 /// [`native::perform_action_at_screen_point`].
+///
+/// **画面の**ピクセルを、再構成した画面上の枠がその点を含む要素に対応付け、
+/// その `element_index` で主なアクションを実行する。GTK4 では通常、ポインターイベントの
+/// 送信より AT-SPI を使って画像上の位置をクリックする。`CoordType::Screen` は (0,0) を
+/// 返すので使わない。[`native::perform_action_at_screen_point`] を参照。
 pub fn perform_action_at_screen_point(
     pid: u32,
     xid: u64,
@@ -266,11 +335,19 @@ pub fn perform_action_at_screen_point(
 /// This works for unfocused windows if the toolkit exposes EditableText (Qt6, some GTK).
 /// For Qt5, which doesn't expose widgets when unfocused, this will return Err.
 /// Returns Ok if an editable was found and text was set, Err otherwise.
+///
+/// ウィンドウ内の編集可能なフィールドに AT-SPI EditableText で文字を入力する。
+/// Qt6 や一部の GTK のように、フォーカスがなくてもツールキットが EditableText を
+/// 公開すれば動作する。非フォーカス時にウィジェットを公開しない Qt5 では Err。
+/// 編集可能な要素が見つかって値を設定できれば Ok、それ以外は Err。
 pub fn type_into_editable(pid: u32, text: &str) -> Result<()> {
     native::type_into_editable(pid, text)
 }
 
 /// Type into the exact indexed editable from the caller's accessibility snapshot.
+///
+/// 呼び出し元のアクセシビリティスナップショットから
+/// 添字で指定した、該当する編集要素に入力する。
 pub fn type_into_editable_at(pid: u32, idx: usize, text: &str) -> Result<()> {
     native::type_into_editable_at(pid, idx, None, text)
 }
@@ -287,6 +364,10 @@ pub fn type_into_editable_exact(
 /// Set the text value of element `idx` within pid's app tree via AT-SPI.
 /// Tries `EditableText.set_text_contents(value)` first, then
 /// `Value.set_current_value(float)`.
+///
+/// AT-SPI を使い、指定 PID のアプリのツリー内で要素 `idx` の
+/// テキスト値を設定する。まず `EditableText.set_text_contents(value)` を
+/// 試し、次に `Value.set_current_value(float)` を試す。
 pub fn set_value(pid: u32, idx: usize, value: &str) -> Result<()> {
     native::set_value(pid, idx, None, value)
 }
@@ -301,6 +382,13 @@ pub fn set_value_exact(pid: u32, idx: usize, identity: AtspiIdentity, value: &st
 /// if the toolkit exposes one, else the first editable element in the tree.
 /// Returns Ok(true) if text was inserted, Ok(false) if the app exposes no
 /// editable element (so the caller can fall back), Err on an AT-SPI failure.
+///
+/// AT-SPI EditableText で GUI アプリの編集可能なフィールドに `text` を挿入する。
+/// フォーカスのあるトップレベルウィンドウ内のウィジェットにしか届かない X11 の
+/// キー入力と異なり、特定のツールキットやウィンドウのフォーカスに依存しない。
+/// フォーカスのある編集要素が公開されていればそこに、なければツリーの
+/// 先頭の編集可能要素に挿入する。挿入できれば Ok(true)、編集可能要素が
+/// なければ Ok(false) として呼び出し元の代替処理を許し、AT-SPI の失敗は Err にする。
 pub fn insert_text(pid: u32, text: &str) -> Result<bool> {
     native::insert_text(pid, text)
 }
@@ -309,6 +397,11 @@ pub fn insert_text(pid: u32, text: &str) -> Result<bool> {
 /// widget (the thing just clicked) instead of the first editable anywhere:
 /// `Some(true)` = focused editable, `Some(false)` = focused non-editable input
 /// (spreadsheet cell, terminal, canvas), `None` = nothing focused / unreachable.
+///
+/// キーボードフォーカスの対象を分類し、`type_text` がツリーの先頭に
+/// ある編集要素ではなく、直前にクリックしたウィジェットへ入力できるようにする。
+/// `Some(true)` は編集中の要素、`Some(false)` は表計算のセル・端末・キャンバス
+/// など編集可能ではない入力先、`None` はフォーカスなし、または参照不能。
 pub fn focused_is_editable(pid: u32) -> Result<Option<bool>> {
     native::focused_is_editable(pid)
 }
@@ -326,8 +419,11 @@ pub fn get_element_bounds_exact(
 }
 
 // ── Internal helpers ─────────────────────────────────────────────────────────
+// ── 内部の補助関数 ──
 
 /// Minimal X11 property-based tree (fallback when AT-SPI is unavailable).
+///
+/// AT-SPI が利用できないときに使う、X11 プロパティに基づく最小限のツリー。
 fn walk_via_x11_properties(xid: u64, query: Option<&str>) -> AtspiTreeResult {
     use x11rb::rust_connection::RustConnection;
 
@@ -352,9 +448,11 @@ fn walk_via_x11_properties(xid: u64, query: Option<&str>) -> AtspiTreeResult {
     let window = xid as u32;
 
     // Read window title.
+    // ウィンドウのタイトルを読む。
     let title = get_x11_title(&conn, window).unwrap_or_default();
 
     // Read WM_CLASS.
+    // WM_CLASS を読む。
     let wm_class = get_x11_wm_class(&conn, window).unwrap_or_default();
 
     let mut md = String::new();
@@ -406,6 +504,8 @@ fn walk_via_x11_properties(xid: u64, query: Option<&str>) -> AtspiTreeResult {
         // Built by reading this exact window's X11 properties, so it describes
         // one window by construction — but `trusted: false` still bars it from
         // proving anything a caller acts on.
+        // このウィンドウ自身の X11 プロパティから組み立てるので、表すのはこのウィンドウだけである。
+        // ただし `trusted: false` のため、呼び出し元の操作判断に使う条件の証明にはならない。
         window_scoped: true,
         degraded_reason: None,
         backend: AtspiBackend::X11,
@@ -464,6 +564,7 @@ pub(crate) fn format_revision_body(node: &AtspiNode) -> String {
 fn get_x11_title(conn: &x11rb::rust_connection::RustConnection, window: u32) -> Option<String> {
     use x11rb::protocol::xproto::*;
     // Try _NET_WM_NAME first.
+    // まず _NET_WM_NAME を試す。
     let net_wm_name = conn
         .intern_atom(false, b"_NET_WM_NAME")
         .ok()?
@@ -502,6 +603,7 @@ fn get_x11_wm_class(conn: &x11rb::rust_connection::RustConnection, window: u32) 
         .ok()?;
     let s = String::from_utf8_lossy(&reply.value);
     // WM_CLASS is two NUL-separated strings: instance_name\0class_name\0
+    // WM_CLASS は instance_name、class_name の順に並ぶ2つの NUL 終端文字列。
     Some(s.trim_end_matches('\0').replace('\0', "."))
 }
 

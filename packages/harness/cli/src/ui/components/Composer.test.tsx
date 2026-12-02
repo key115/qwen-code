@@ -37,6 +37,7 @@ import type { LoadedSettings } from '../../config/settings.js';
 import type { TextBuffer } from './shared/text-buffer.js';
 
 // Mock VimModeContext hook
+// VimModeContext のフックをテスト用の実装に置き換える。
 vi.mock('../contexts/VimModeContext.js', () => ({
   useVimMode: vi.fn(() => ({
     vimEnabled: false,
@@ -73,6 +74,7 @@ const composerTestControls = vi.hoisted(() => ({
 }));
 
 // Mock child components
+// 子コンポーネントをテスト用の実装に置き換える。
 vi.mock('./LoadingIndicator.js', () => ({
   LoadingIndicator: ({
     currentLoadingPhrase,
@@ -204,6 +206,7 @@ vi.mock('./QueuedMessageDisplay.js', () => ({
 }));
 
 // Mock contexts
+// コンテキストをテスト用の実装に置き換える。
 vi.mock('../contexts/OverflowContext.js', () => ({
   OverflowProvider: ({ children }: { children: React.ReactNode }) => children,
 }));
@@ -211,6 +214,8 @@ vi.mock('../contexts/OverflowContext.js', () => ({
 // Create mock context providers
 // `thought` lives in PendingHistoryContext, not UIState; the test bag carries
 // it alongside so renderComposer can feed both providers from one object.
+// テスト用のコンテキストプロバイダーを作る。
+// thought は UIState と別の PendingHistoryContext に属するが、renderComposer が1つのオブジェクトから両方のプロバイダーに値を渡せるよう、テストデータでは一緒に持つ。
 type ComposerTestUIState = UIState & Partial<PendingHistoryValue>;
 
 const createMockUIState = (
@@ -391,6 +396,7 @@ const renderComposer = async (
   );
 
   // Wait for shortcuts hint debounce if using fake timers
+  // 疑似タイマーを使う場合は、ショートカットのヒントが表示されるまでの待ち時間を進める。
   if (vi.isFakeTimers()) {
     await act(async () => {
       await vi.advanceTimersByTimeAsync(250);
@@ -708,6 +714,8 @@ describe('Composer', () => {
         streamingState: StreamingState.Responding,
         // Pending items moved to PendingHistoryContext; Composer now consumes
         // the derived boolean UIState publishes.
+        // 処理中の項目は PendingHistoryContext に移った。
+        // Composer はそこから求めた真偽値を UIState 経由で参照する。
         hasPendingToolConfirmation: true,
       });
 
@@ -775,6 +783,7 @@ describe('Composer', () => {
       expect(output).toContain('Queued request');
       // The real InputPrompt owns the inline preview; the composer must not
       // duplicate it in its activity tray.
+      // インラインのプレビューは実際の InputPrompt が表示するので、Composer 側の作業状況欄には重ねて表示しない。
       expect(output).not.toContain('Review the result');
       expect(output.indexOf('Queued request')).toBeLessThan(
         output.indexOf('InputPrompt:'),
@@ -877,8 +886,10 @@ describe('Composer', () => {
 
       // The component should render but return null for empty queue
       // This test verifies that the component receives the correct prop
+      // キューが空ならコンポーネントは呼び出されても null を返す。
+      // ここでは正しいプロパティが渡ることを検証する。
       const output = lastFrame();
-      expect(output).toContain('InputPrompt'); // Verify basic Composer rendering
+      expect(output).toContain('InputPrompt'); // Verify basic Composer rendering（Composer が基本的な要素を描画することを確かめる。）
     });
   });
 
@@ -1286,6 +1297,9 @@ describe('Composer', () => {
       // inside that loop, per iteration. So the one mechanism that could free
       // space was unreachable exactly when it was needed, and the user's only
       // way out was to type /compact by hand.
+      // 以前の Composer はここで false を返してターンの開始を止めていた。
+      // 自動圧縮はエージェントループの各反復でだけ動くため、空きを作れるはずの処理に進めず、ユーザーが手動で /compact を入力するしかなかった。
+      // この再発を防ぐ。
       const model = 'gemini-2.5-pro';
       const uiState = createMockUIState({
         currentModel: model,
@@ -1296,6 +1310,7 @@ describe('Composer', () => {
           // eslint-disable-next-line @typescript-eslint/no-explicit-any
           stats: {} as any,
           // Far above the blocking limit (window - 3k) for any model.
+          // どのモデルでも送信を制限する境界（コンテキストウィンドウから3,000を引いた値）を大きく上回る値。
           lastPromptTokenCount: tokenLimit(undefined) * 4,
           promptCount: 0,
         },
@@ -1353,6 +1368,7 @@ describe('Composer', () => {
       });
 
       // StatusDisplay (which contains ContextUsageDisplay) should bleed through in minimal mode
+      // 最小表示モードでも ContextUsageDisplay を含む StatusDisplay は見えるようにする。
       expect(lastFrame()).toContain('StatusDisplay');
       expect(lastFrame()).toContain('70% used');
     });
@@ -1539,6 +1555,7 @@ describe('Composer', () => {
       });
 
       // In Refreshed UX, shortcuts hint is in the top multipurpose status row
+      // 新しいレイアウトでは、ショートカットのヒントを上部の共用ステータス行に表示する。
       expect(lastFrame()).toContain('? for shortcuts');
     });
 
@@ -1555,6 +1572,7 @@ describe('Composer', () => {
       });
 
       // In experimental layout, status row is visible during loading
+      // 試験的なレイアウトでは、読み込み中もステータス行を表示する。
       expect(lastFrame()).toContain('LoadingIndicator');
       expect(lastFrame()).toContain('? for shortcuts');
       expect(lastFrame()).not.toContain('press tab twice for more');
@@ -1574,6 +1592,7 @@ describe('Composer', () => {
       });
 
       // In experimental layout, status row is visible in clean mode while busy
+      // 試験的なレイアウトでは、処理中なら簡素な表示モードでもステータス行を表示する。
       expect(lastFrame()).toContain('LoadingIndicator');
       expect(lastFrame()).toContain('press tab twice for more');
       expect(lastFrame()).not.toContain('? for shortcuts');
@@ -1635,6 +1654,7 @@ describe('Composer', () => {
       });
 
       // In Refreshed UX, shortcuts hint is in the top status row and doesn't collide with suggestions below
+      // 新しいレイアウトでは、ショートカットのヒントは上のステータス行にあり、下の入力候補と重ならない。
       expect(lastFrame()).toContain('press tab twice for more');
     });
   });

@@ -16,6 +16,7 @@ import { ConfigContext } from '../contexts/ConfigContext.js';
 /**
  * Hook to manage the logger instance.
  */
+// ロガーのインスタンスを管理するフック。
 export const useLogger = (storage: Storage): Logger | null => {
   const [logger, setLogger] = useState<Logger | null>(null);
   const config = useContext(ConfigContext);
@@ -29,6 +30,9 @@ export const useLogger = (storage: Storage): Logger | null => {
      * time from launch to see the prompt and it's better to not save
      * messages than for the cli to hanging waiting for the logger to loading.
      */
+    // 完了を待たずに非同期の初期化を開始する。
+    // await すると起動からプロンプトを表示するまでが遅くなる。
+    // ロガーの読み込み待ちで CLI が応答しなくなるくらいなら、メッセージを保存しない方がよい。
     newLogger
       .initialize()
       .then(() => {

@@ -19,6 +19,7 @@ export interface UseErrorCountReturn {
 }
 
 // --- Global Console Store ---
+// アプリ全体のコンソール用ストア。
 
 const MAX_CONSOLE_MESSAGES = 1000;
 let globalConsoleMessages: ConsoleMessageItem[] = [];
@@ -33,6 +34,8 @@ let timeoutId: NodeJS.Timeout | null = null;
  * Acts as a safe reset function, making it idempotent and useful for test isolation.
  * Must be called during application startup.
  */
+// 起動時に呼び、共通のコンソールストアを初期化して coreEvents を購読する。
+// 安全に状態をリセットでき、繰り返し呼んでも同じ状態になるので、テスト間の分離にも使える。
 export function initializeConsoleStore() {
   if (timeoutId) {
     clearTimeout(timeoutId);
@@ -44,6 +47,7 @@ export function initializeConsoleStore() {
   notifyListeners();
 
   // Safely detach first to ensure idempotency and prevent listener leaks
+  // 何度呼んでも状態が変わらずリスナーも残らないよう、最初に既存の購読を安全に解除する。
   coreEvents.off(CoreEvent.ConsoleLog, handleConsoleLog);
   coreEvents.off(CoreEvent.Output, handleOutput);
 
@@ -61,6 +65,7 @@ function processQueue() {
   if (messageQueue.length === 0) return;
 
   // Create a new array to trigger React updates
+  // React の更新を起こすため新しい配列を作る。
   const newMessages = [...globalConsoleMessages];
 
   for (const queuedMessage of messageQueue) {
@@ -69,6 +74,7 @@ function processQueue() {
     }
 
     // Coalesce consecutive identical messages
+    // 連続する同一のメッセージを一つにまとめる。
     const prev = newMessages[newMessages.length - 1];
     if (
       prev &&
@@ -100,11 +106,14 @@ function handleNewMessage(message: ConsoleMessageItem) {
     // Batch updates using a timeout. 50ms is a reasonable delay to batch
     // rapid-fire messages without noticeable lag while avoiding React update
     // queue flooding.
+    // タイマーで更新をまとめる。
+    // 50 ミリ秒は大量のメッセージを目立った遅延なくまとめ、React の更新キューに集中するのを避けるための待ち時間。
     timeoutId = setTimeout(processQueue, 50);
   }
 }
 
 // --- Subscription API for useSyncExternalStore ---
+// useSyncExternalStore 用の購読 API。
 
 function subscribe(listener: () => void) {
   listeners.add(listener);
@@ -122,6 +131,7 @@ function getErrorCountSnapshot() {
 }
 
 // --- Core Event Listeners (Always active at module level) ---
+// モジュール単位で常に有効なコアイベントのリスナー。
 
 const handleConsoleLog = (payload: ConsoleLogPayload) => {
   let content = payload.content;
@@ -163,6 +173,8 @@ const handleOutput = (payload: {
  * Decoupled from any component lifecycle to ensure history is preserved even
  * when the UI is unmounted.
  */
+// アプリ全体のコンソールメッセージ履歴を参照するフック。
+// 特定のコンポーネントの寿命に依存しないため、UI をアンマウントしても履歴を維持する。
 export function useConsoleMessages(): ConsoleMessageItem[] {
   return useSyncExternalStore(subscribe, getConsoleMessagesSnapshot);
 }
@@ -171,6 +183,8 @@ export function useConsoleMessages(): ConsoleMessageItem[] {
  * Hook to access the global error count.
  * Uses the same external store as useConsoleMessages for consistency.
  */
+// アプリ全体のエラー数を参照するフック。
+// 結果を一致させるため useConsoleMessages と同じ外部ストアを使う。
 export function useErrorCount(): UseErrorCountReturn {
   const errorCount = useSyncExternalStore(subscribe, getErrorCountSnapshot);
 

@@ -30,6 +30,11 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * delayed archival and archival failure, the 100-reference bound, the
  * capabilities.artifacts admission gate and segment joins without
  * duplication.
+ *
+ * タスク契約第 6.1 節の例を、タスクイベントジャーナルに対するストア層の契約テストとして実行
+ * する。保持集合が空の場合を含む下限の更新、返却したカーソル以前に新たな内容が現れないこと、
+ * 永続状態だけで決まるカーソル、アーカイブの遅延・失敗時の Artifact の可視性、100 参照の上限、
+ * capabilities.artifacts の受付判定、セグメントを重複なく結合することを検証する。
  */
 @SpringBootTest(properties = {
         "spring.datasource.url=jdbc:h2:mem:managed-task-events;"
@@ -86,6 +91,7 @@ class ManagedTaskEventJournalTest {
                     .isEqualTo(index + 1);
         }
         // A cursor is pure durable state: a rebuild derives the same string.
+        // カーソルは永続化された状態だけで決まり、再構築しても同じ文字列が得られる。
         TaskEvent first = page.events().getFirst();
         assertThat(ManagedTaskEventStore.encodeCursor(TENANT, sessionId, taskId,
                 first.sequence())).isEqualTo(
@@ -95,6 +101,8 @@ class ManagedTaskEventJournalTest {
                         first.sequence()))).isEqualTo(first.sequence());
         // The first revision's view opens the task; a settled chain end
         // shows the terminal state of the last committed revision.
+        // 最初のリビジョンの表示でタスクが開始し、確定済みのリビジョン列の末尾には最後にコミットされた
+        // リビジョンの終端状態が現れる。
         assertThat(page.events().getFirst().state()).isEqualTo("pending");
         assertThat(events.positions(TENANT, sessionId,
                 taskId).lastSequence()).isEqualTo(page.events()
@@ -116,6 +124,8 @@ class ManagedTaskEventJournalTest {
         // The retained set is empty, yet the floor is durable: an expiry at
         // or below it is a no-op, and 3 stays the position the routes read
         // from when the cursor is omitted.
+        // 保持集合が空でも下限は永続化される。下限以下を対象とした失効は何も変えず、ルートはカーソルを
+        // 省略したときに引き続き位置 3 から読む。
         assertThat(events.expireThrough(TENANT, sessionId, taskId, 1))
                 .isEqualTo(3);
         assertThat(events.positions(TENANT, sessionId,
@@ -138,6 +148,8 @@ class ManagedTaskEventJournalTest {
                     round % 2 == 0 ? "running" : "waiting", "ready", round);
             // Re-read the whole stream from the floor after every commit:
             // what a cursor already passed comes back identical, never new.
+            // 各コミット後に下限からストリーム全体を再読する。一度カーソルが通り過ぎた範囲では同じ内容だけ
+            // が戻り、新たなイベントは現れない。
             EventPage replay = events.read(TENANT, sessionId, taskId, 0,
                     100);
             assertThat(replay.events().stream().map(TaskEvent::sequence))
@@ -173,6 +185,8 @@ class ManagedTaskEventJournalTest {
                 "ready", 3);
         // The state change behind the output may expire; the output and
         // everything after it may not, healthy or failing archival alike.
+        // 出力より前の状態変化は失効させてよい。アーカイブの成否にかかわらず、出力自身とそれ以降は失効さ
+        // せてはならない。
         events.expireThrough(TENANT, sessionId, taskId, outputSequence - 1);
         assertThatThrownBy(() -> events.expireThrough(TENANT, sessionId,
                 taskId, outputSequence))
@@ -185,11 +199,13 @@ class ManagedTaskEventJournalTest {
         assertThat(events.positions(TENANT, sessionId,
                 taskId).expiredThrough()).isEqualTo(outputSequence - 1);
         // Nothing is lost: the pinned output still reads.
+        // 固定した出力は引き続き読み取れ、失われていない。
         EventPage pinned = events.read(TENANT, sessionId, taskId,
                 outputSequence - 1, 100);
         assertThat(pinned.events().stream().map(TaskEvent::type))
                 .containsExactly("output", "state_changed");
         // Delayed archival lands; only then does the floor cross it.
+        // 遅れていたアーカイブが成立して初めて、保持の下限がその出力を越える。
         assertThat(events.markOutputArchived(TENANT, sessionId, taskId,
                 outputSequence)).isEqualTo(1);
         assertThat(events.expireThrough(TENANT, sessionId, taskId,
@@ -206,6 +222,8 @@ class ManagedTaskEventJournalTest {
         String taskId = "task_" + "aa".repeat(32);
         // One unarchived output pins the floor; the journal fills with
         // accepted events the pass cannot expire...
+        // 未アーカイブ出力 1 件が下限を固定するため、自動処理では失効させられない受理済みイベントで
+        // ジャーナルが満杯になる。
         events.appendOutput(TENANT, sessionId, taskId, "x", false, null,
                 null, null, null, 0);
         for (int round = 0; round < JdbcManagedTaskEventStore.BACKLOG_BOUND - 1;
@@ -216,18 +234,21 @@ class ManagedTaskEventJournalTest {
         assertThat(events.positions(TENANT, sessionId,
                 taskId).expiredThrough()).isZero();
         // ...and the next accepted event is a refusal, never a silent drop.
+        // 次に届く本来受理可能なイベントには、黙って捨てずに明示的な拒否を返す。
         assertThatThrownBy(() -> events.appendStateChange(TENANT, sessionId,
                 taskId, "running", "ready", 0))
                 .isInstanceOfSatisfying(ManagedAgentException.class, error ->
                         assertThat(error.getCode()).isEqualTo(
                                 JdbcManagedTaskEventStore.CODE_BACKLOG_FULL));
         // Archival plus an explicit expiry reopens admission.
+        // アーカイブ後に明示的に失効させると、受付が再開する。
         events.markOutputArchived(TENANT, sessionId, taskId, 1);
         events.expireThrough(TENANT, sessionId, taskId, 1);
         events.appendStateChange(TENANT, sessionId, taskId, "running",
                 "ready", 0);
         // With no output held back, the automatic pass keeps the journal at
         // its retain target on its own.
+        // 保留中の出力がなければ、自動処理だけでジャーナルを保持目標件数に維持できる。
         for (int round = 0; round < 40; round++) {
             events.appendStateChange(TENANT, sessionId, taskId, "running",
                     "ready", round);
@@ -259,6 +280,8 @@ class ManagedTaskEventJournalTest {
         events.appendArtifact(TENANT, sessionId, taskId, "artifact-a", 1);
         // The clobber the old write shape could carry: a writer holding the
         // outdated empty list. The compare-and-set latch must refuse it.
+        // 従来の書き込み形式では、古い空リストを保持する書き込み元が上書きし得た。比較と設定を一体化する
+        // ラッチでこの書き込みを拒否する必要がある。
         int rewritten = jdbc.update("UPDATE ma_event_stream SET artifact_refs_resource_ref=NULL WHERE tenant_id=? AND session_id=?"
                         + " AND stream_kind='TASK' AND stream_id=? AND artifact_refs_resource_ref IS NULL",
                 TENANT, sessionId, taskId);
@@ -291,6 +314,7 @@ class ManagedTaskEventJournalTest {
                         assertThat(error.getCode()).isEqualTo(
                                 JdbcManagedTaskEventStore.CODE_ADMISSION_REFUSED));
         // No reference aged out to admit another.
+        // 新たな参照を受け付けるために既存の参照を期限切れにしてはいない。
         assertThat(events.positions(TENANT, sessionId,
                 taskId).artifactRefs()).hasSize(100)
                 .contains("artifact-0");
@@ -306,6 +330,7 @@ class ManagedTaskEventJournalTest {
                         assertThat(error.getCode()).isEqualTo(
                                 JdbcManagedTaskEventStore.CODE_ADMISSION_REFUSED));
         // Includes a task whose output would go only to Artifacts.
+        // 出力が Artifacts だけに送られるタスクも含める。
         assertThatThrownBy(() -> events.appendArtifact(TENANT, plain,
                 taskId, "artifact-1", 0))
                 .isInstanceOfSatisfying(ManagedAgentException.class, error ->
@@ -336,6 +361,7 @@ class ManagedTaskEventJournalTest {
         events.appendOutput(TENANT, sessionId, taskId, "x".repeat(16384),
                 true, null, null, null, null, 0);
         // The segment identity is all or nothing, with a half-open range.
+        // セグメントの識別情報は全項目がそろうか全項目がないかのどちらかで、範囲には半開区間を使う。
         assertThatThrownBy(() -> events.appendOutput(TENANT, sessionId,
                 taskId, "x", false, "capture-1", null, 0L, 1L, 0))
                 .isInstanceOfSatisfying(ManagedAgentException.class, error ->
@@ -357,9 +383,11 @@ class ManagedTaskEventJournalTest {
         events.appendOutput(TENANT, sessionId, taskId, "efghi", true,
                 "capture-1", "stdout", 4L, 9L, 1);
         // A second stream publishes its own ordinal space independently.
+        // 2 本目のストリームは自身の通し番号の範囲を独立して公開する。
         events.appendOutput(TENANT, sessionId, taskId, "xy", true,
                 "capture-1", "stderr", 0L, 2L, 2);
         // An overlap or duplication against the published space refuses.
+        // 公開済みの範囲と重なる、または重複する場合は拒否する。
         assertThatThrownBy(() -> events.appendOutput(TENANT, sessionId,
                 taskId, "zz", true, "capture-1", "stdout", 2L, 5L, 3))
                 .isInstanceOfSatisfying(ManagedAgentException.class, error ->
@@ -371,6 +399,7 @@ class ManagedTaskEventJournalTest {
                         assertThat(error.getCode()).isEqualTo(
                                 JdbcManagedTaskEventStore.CODE_SEGMENT_CONFLICT));
         // A gap against the continuous space refuses as well.
+        // 連続しているべき範囲に欠落がある場合も拒否する。
         assertThatThrownBy(() -> events.appendOutput(TENANT, sessionId,
                 taskId, "zz", true, "capture-1", "stdout", 10L, 12L, 5))
                 .isInstanceOfSatisfying(ManagedAgentException.class, error ->
@@ -378,6 +407,7 @@ class ManagedTaskEventJournalTest {
                                 JdbcManagedTaskEventStore.CODE_SEGMENT_CONFLICT));
         // What committed joins: each stream's ranges are continuous and
         // pairwise disjoint.
+        // コミット済みの範囲は正しくつながる。各ストリーム内で範囲は連続し、どの 2 つも重ならない。
         EventPage page = events.read(TENANT, sessionId, taskId, 0, 100);
         var stdout = page.events().stream()
                 .filter(event -> "stdout".equals(event.streamId())).toList();
@@ -395,6 +425,8 @@ class ManagedTaskEventJournalTest {
         if (workspaceBound) {
             // The binding reader verifies the descriptor digest over the
             // persisted config and policy references.
+            // バインディングの読み取り元は、永続化された設定参照とポリシー参照を対象に記述子のダイジェスト
+            // を検証する。
             jdbc.update("INSERT INTO ma_session (tenant_id,"
                             + " session_id, agent_id, status, gmt_create,"
                             + " gmt_modified, workspace_id,"

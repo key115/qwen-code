@@ -27,6 +27,9 @@ import java.util.function.LongSupplier;
 /**
  * Collects unreferenced immutable SQL resources of permanently retired Sessions; every page commits
  * atomically because no object store is involved.
+ *
+ * 恒久的に廃止された Session の、参照されなくなった不変の SQL リソースを回収する。
+ * オブジェクトストアを使わないため、各ページをアトミックにコミットできる。
  */
 public final class SessionResourceCollectionCollector {
     private static final Logger LOG = LoggerFactory.getLogger(SessionResourceCollectionCollector.class);
@@ -84,6 +87,8 @@ public final class SessionResourceCollectionCollector {
         // The page-time recovery re-check fences a registration through InnoDB gap locks, which
         // exist
         // only under REPEATABLE READ; pin it rather than inherit the server default.
+        // ページ処理時の復旧の再確認は、InnoDB のギャップロックで登録と直列化する。このロックが存在する
+        // のは REPEATABLE READ のときだけなので、サーバー既定値を継承せず分離レベルを明示する。
         this.transactions.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
         this.properties = properties;
         this.clock = clock;
@@ -107,6 +112,9 @@ public final class SessionResourceCollectionCollector {
         // Bounded reconciliation pages run at a coarse cadence; claim-time re-evaluation is authoritative.
         // The cadence reads a monotonic clock: a wall-clock step back (NTP, VM resume) would
         // otherwise keep the difference negative and silently stall ledger creation for the step.
+        // 件数を制限した照合ページを間隔を空けて処理し、最終的な判定は取得時に改めて行う。
+        // この間隔は単調時計で計測する。実時間時計が NTP や仮想マシンの再開で巻き戻ると、差が負のままに
+        // なり、その間は台帳の作成が気付かないうちに停止するためである。
         long scanNow = clock.getAsLong();
         if (scanNow - lastLedgerScanNanos >= LEDGER_SCAN_NANOS) {
             lastLedgerScanNanos = scanNow;
@@ -121,6 +129,8 @@ public final class SessionResourceCollectionCollector {
 
     public synchronized void wake(String tenant, String session) {
         // An unsolicited or stale message must not create a Session or tenant guard during lock acquisition.
+        // 要求されていないメッセージや古いメッセージを受けて、ロック取得時に Session やテナントガードを
+        // 作成してはいけない。
         String key = operationKey(tenant, session);
         boolean pending = !jdbc.query("SELECT operation_ref FROM ma_operation"
                         + " WHERE operation_ref = ? AND operation_kind = 'SESSION_RESOURCE_GC'"
@@ -135,6 +145,7 @@ public final class SessionResourceCollectionCollector {
     }
 
     // Package-private so a test can interleave a recovery registration in the claim→page gap.
+    // テストで取得からページ処理までの間に復旧の登録を挟めるよう、パッケージ内から利用できる。
     boolean collect(Claim claim) {
         try {
             boolean confirmed = Boolean.TRUE.equals(transactions.execute(status -> page(claim)));
@@ -177,6 +188,8 @@ public final class SessionResourceCollectionCollector {
         long due = current - properties.getToolPublication().getDeletionGrace().toMillis();
         // Keep every source id in the page so existing ledgers and live Sessions also advance it.
         // Pin the source index in MySQL so the limit bounds the scan as well as the result.
+        // 既存の台帳や存続中の Session の分でもページが進むよう、元の ID をすべてページに残す。MySQL
+        // では元データのインデックスを明示し、件数制限が結果だけでなく走査範囲にも効くようにする。
         var page = jdbc.query(
                 "SELECT s.*, CASE WHEN s.retired_at <= ? AND NOT EXISTS"
                     + " (SELECT 1 FROM ma_operation o WHERE o.operation_kind = 'SESSION_RESOURCE_GC'"
@@ -202,6 +215,7 @@ public final class SessionResourceCollectionCollector {
     }
 
     // Caller owns the transaction and Session locks, including on retirement replay.
+    // 廃止操作の再生時も含め、トランザクションと Session のロックは呼び出し元が所有する。
     static void enqueue(JdbcTemplate jdbc, String tenant, String session, long current) {
         String request = JSON.createObjectNode().put("version", 1).put("sessionId", session).toString();
         jdbc.update(
@@ -312,6 +326,8 @@ public final class SessionResourceCollectionCollector {
         }
         // A missing head is a closed writer: publishing requires one, and retirement fences
         // creation.
+        // ヘッドがなければ書き込み側は閉じている。公開にはヘッドが必要であり、廃止処理が新たな作成を
+        // 防ぐ。
         if (head != null && !"DELETED".equals(head.get("state"))) {
             return "session_head_live";
         }
@@ -338,6 +354,9 @@ public final class SessionResourceCollectionCollector {
         // The relay's classifications are all terminal (its discovery page and claim exclude
         // them): an `unknown` walk is never rewritten, so holding for it would hold forever. A
         // close still owed rides its own CHILD_SESSION_CLOSE row and reads no parent resource.
+        // リレーが付ける分類はすべて終端状態であり、検出用のページも取得処理もこれらを除外する。
+        // 探索結果が unknown なら更新されないため、それを待つと永遠に保留される。残っているクローズ処理
+        // は専用の CHILD_SESSION_CLOSE 行が担い、親のリソースは読まない。
         if (!jdbc.query(
                         "SELECT operation_ref FROM ma_operation WHERE tenant_id = ? AND session_id = ? AND"
                             + " operation_kind = 'CHILD_SESSION_START' AND state NOT IN ('done',"
@@ -348,6 +367,9 @@ public final class SessionResourceCollectionCollector {
         // A recovery capture or verification reads a retired Session's bytes through
         // WorkspaceRecoveryReader without a read lease, so only a live operation state can
         // observe that reader; the session rows are never deleted and cannot key the check.
+        // 復旧用のキャプチャーまたは検証は、読み取りリースを使わず WorkspaceRecoveryReader 経由で廃止
+        // 済み Session のバイト列を読む。その読み取りの存在を確認できるのは実行中の操作の状態だけで
+        // ある。Session 行は削除されないため判定の手掛かりにはならない。
         return recoveryInFlight(tenant, session, false) ? "recovery_active" : null;
     }
 
@@ -374,6 +396,7 @@ public final class SessionResourceCollectionCollector {
 
     private Boolean page(Claim claim) {
         // Session locks precede the ledger row lock, matching claim()'s order.
+        // claim() と同じ順序で、台帳行をロックする前に Session のロックを取得する。
         JdbcManagedSessionStore.lockBounded(() -> ToolPublicationRetentionStore.lockTenant(
                 jdbc, claim.tenant(), JdbcManagedSessionStore.GUARD_ACQUIRE_TIMEOUT_SECONDS));
         var head = ToolPublicationRetentionStore.lockSessionHead(jdbc, claim.tenant(), claim.session());
@@ -396,6 +419,9 @@ public final class SessionResourceCollectionCollector {
         // blocker() ran in claim()'s already-committed transaction; a recovery registered in the
         // claim→page gap is invisible to a plain re-read under REPEATABLE READ, so re-check with a
         // locking read before dropping bytes that have no other copy.
+        // blocker() を実行した claim() のトランザクションは既にコミット済みである。取得からページ処理
+        // までの間に登録された復旧は、REPEATABLE READ で通常の再読み取りをしても見えない。
+        // 代わりのコピーがないバイト列を削除する前に、ロック読み取りで再確認する。
         if (blocker(claim.tenant(), claim.session(), now, head) != null
                 || recoveryInFlight(claim.tenant(), claim.session(), true)) {
             return false;
@@ -421,6 +447,7 @@ public final class SessionResourceCollectionCollector {
                             : 0;
             if (!ids.isEmpty() && bytes + length > PAGE_BYTES) {
                 // The row that did not fit stays eligible, so another page exists.
+                // ページに収まらなかった行は引き続き処理の対象なので、次のページが存在する。
                 more = true;
                 break;
             }
@@ -439,6 +466,7 @@ public final class SessionResourceCollectionCollector {
             args.addAll(ids);
             String in = String.join(", ", Collections.nCopies(ids.size(), "?"));
             // Retirement fences new references; only this operation can collect these SQL bodies.
+            // 退役時には新しい参照をフェンスする。これらの SQL 本文を回収できるのはこの操作だけである。
             jdbc.update(
                     "UPDATE ma_resource SET state = 'COLLECTED', inline_bytes = NULL,"
                         + " retention_until = NULL WHERE tenant_id = ? AND session_id = ? AND inline_bytes IS"

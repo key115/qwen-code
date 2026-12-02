@@ -1,4 +1,6 @@
 //! MCP transport: one long-lived `cua-driver` server over stdio JSON-RPC.
+//!
+//! MCP による通信。標準入出力で JSON-RPC をやり取りする `cua-driver` サーバーを一つ起動し、接続を保つ。
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
@@ -22,6 +24,11 @@ use crate::CALL_TIMEOUT;
 /// reaped when this value drops.
 ///
 /// [`reaper`]: McpDriver::reaper
+///
+/// 起動済みの cua-driver MCP サーバー。`set_config` などの
+/// 状態は、この接続が続く間保持される。設定スコープのテストが
+/// 一つの `McpDriver` を使い続けるのはこのためである。この値を破棄すると
+/// サーバーを終了し、[`reaper`] を使って起動したアプリも回収する。
 pub struct McpDriver {
     reaper: ChildReaper,
     _daemon: Option<TestDaemon>,
@@ -38,11 +45,17 @@ impl McpDriver {
     /// Spawn the driver, start the stdout reader thread, and `initialize`.
     /// Returns `None` (with a skip message) if the binary isn't built — the
     /// caller's test should early-return so an un-built binary skips, not fails.
+    ///
+    /// ドライバーを起動して標準出力の読み取りスレッドを開始し、`initialize` を
+    /// 実行する。バイナリが未ビルドならスキップのメッセージとともに `None` を
+    /// 返す。呼び出し元は早期に戻り、テストを失敗扱いせずスキップする。
     pub fn spawn() -> Option<Self> {
         Self::spawn_internal(&[], &[], None, false)
     }
 
     /// Spawn the driver with a stable recording label for artifact naming.
+    ///
+    /// 成果物の名前に使う録画ラベルを指定してドライバーを起動する。
     pub fn spawn_named(recording_label: &str) -> Option<Self> {
         Self::spawn_internal(&[], &[], Some(recording_label), false)
     }
@@ -52,16 +65,26 @@ impl McpDriver {
     /// Most testkit daemons disable the overlay so unrelated behavior tests
     /// cannot paint over their own pixel oracles. Cursor-specific E2E tests
     /// opt in through this constructor.
+    ///
+    /// ネイティブのカーソルオーバーレイを有効にして名前付きドライバーを起動する。
+    ///
+    /// 多くのテスト用デーモンでは、無関係な動作テストが判定に
+    /// 使うピクセルに重ね描きしないよう、オーバーレイを無効にする。
+    /// カーソル専用の E2E テストはこのコンストラクターで明示的に有効にする。
     pub fn spawn_named_with_overlay(recording_label: &str) -> Option<Self> {
         Self::spawn_internal(&[], &[], Some(recording_label), true)
     }
 
     /// Spawn a named driver with environment variables scoped to this child.
+    ///
+    /// この子プロセスにだけ環境変数を設定し、名前付きドライバーを起動する。
     pub fn spawn_named_with_env(recording_label: &str, env: &[(&str, &str)]) -> Option<Self> {
         Self::spawn_internal(env, &[], Some(recording_label), false)
     }
 
     /// Spawn the driver with extra environment variables set on the child.
+    ///
+    /// 追加の環境変数を子プロセスに設定してドライバーを起動する。
     pub fn spawn_with_env(env: &[(&str, &str)]) -> Option<Self> {
         Self::spawn_internal(env, &[], None, false)
     }
@@ -82,6 +105,10 @@ impl McpDriver {
             // and opt into this testkit-only switch. Translate it at the
             // daemon boundary so unrelated SDK/runtime tests in the same
             // runner do not inherit product authorization variables.
+            // 標準の GUI 動作テスト用ランナーは使い捨てのデスクトップで
+            // 実行し、テストキット専用のこのスイッチを明示的に有効にする。
+            // デーモン境界で製品の設定に変換することで、同じランナーの
+            // 他の SDK／ランタイムテストが製品の認可用環境変数を継承するのを防ぐ。
             daemon_env.extend([
                 ("CUA_DRIVER_PERMISSION_MODE", "unrestricted"),
                 ("CUA_DRIVER_DANGEROUSLY_BYPASS_APPROVALS", "1"),
@@ -97,6 +124,8 @@ impl McpDriver {
         let daemon = if args.is_empty() {
             // Environment that changes tool behavior belongs on the daemon,
             // because the stdio process is now only a transport proxy.
+            // 現在、標準入出力のプロセスは通信プロキシにすぎないため、
+            // ツールの挙動を変える環境変数はデーモンに設定する。
             Some(if overlay_enabled {
                 TestDaemon::spawn_with_overlay(&bin, &mut reaper, &daemon_env)?
             } else {
@@ -118,6 +147,10 @@ impl McpDriver {
             // remain deterministic and must not send CI traffic to PostHog.
             // A test that exercises telemetry can explicitly override this
             // through `spawn_with_env` / `spawn_named_with_env` below.
+            // 製品のテレメトリは既定で有効だが、動作テストは結果を
+            // 再現できるようにし、CI から PostHog に通信してはならない。
+            // テレメトリ自体を試すテストでは、下の `spawn_with_env`
+            // または `spawn_named_with_env` で明示的に上書きできる。
             .env("CUA_DRIVER_RS_TELEMETRY_ENABLED", "false");
         if let Some(daemon) = &daemon {
             cmd.args(["mcp", "--socket", &daemon.socket]);
@@ -172,12 +205,22 @@ impl McpDriver {
     /// when the shell's one-shot `cua-driver call` path can see them. The installed
     /// daemon is the product path agents use, so ignored GUI tests proxy through an
     /// already-running daemon and skip with a clear note when it is absent.
+    ///
+    /// macOS の GUI ハーネステストでは、インストール済みで TCC の許可を受けたデーモンのパスが必要になる。
+    ///
+    /// ビルド直後の `target/debug/qwen-cua-driver` を MCP プロセスとして起動すると、
+    /// カーソルオーバーレイに AppKit を初期化する。シェルからの単発の `cua-driver call` では
+    /// 読めるウィンドウタイトルが、画面収録の許可の帰属によっては取得できなくなる。
+    /// エージェントが実際に使うのはインストール済みデーモンなので、通常は無効の GUI テストも
+    /// 起動中のデーモンを経由する。存在しなければ理由を示してスキップする。
     #[cfg(target_os = "macos")]
     pub fn spawn_macos_daemon_proxy() -> Option<Self> {
         Self::spawn_macos_daemon_proxy_internal(None)
     }
 
     /// macOS daemon-proxy variant with a stable recording artifact label.
+    ///
+    /// macOS でデーモンプロキシを使用し、録画成果物に固定のラベルを付けるバリアント。
     #[cfg(target_os = "macos")]
     pub fn spawn_macos_daemon_proxy_named(recording_label: &str) -> Option<Self> {
         Self::spawn_macos_daemon_proxy_internal(Some(recording_label))
@@ -260,6 +303,10 @@ impl McpDriver {
     /// Begin the behavioral clip after fixture readiness and foreground or
     /// background posture have been established. The settle interval gives
     /// the video backend time to encode a visible baseline before dispatch.
+    ///
+    /// テストアプリの準備が整い、前面または背面という配置が確定した
+    /// 時点で動作の録画を開始する。操作を送る前に安定時間を置き、
+    /// 映像バックエンドが初期状態を記録できるようにする。
     pub fn start_behavior_recording(&mut self) {
         let Some(output_dir) = self.recording_dir.clone() else {
             return;
@@ -331,11 +378,16 @@ impl McpDriver {
 
     /// Mutable access to the child reaper, e.g. to launch a target app whose
     /// lifetime should be tied to this driver.
+    ///
+    /// 子プロセスの回収処理を変更可能な形で参照する。たとえば、この
+    /// ドライバーの終了時に一緒に終了させる対象アプリを起動するのに使う。
     pub fn reaper(&mut self) -> &mut ChildReaper {
         &mut self.reaper
     }
 
     /// Directory for this driver's active per-cell recording, when enabled.
+    ///
+    /// 録画が有効な場合に、このドライバーが現在のテストケースの録画を保存するディレクトリ。
     pub fn recording_dir(&self) -> Option<&std::path::Path> {
         self.recording_dir.as_deref()
     }
@@ -343,6 +395,10 @@ impl McpDriver {
     /// Poll `list_windows` until a window of `pid` whose title contains
     /// `title_substr` appears (up to ~12s). Returns `(window_id, title)`.
     /// Replaces the per-file `find_harness_window` helper.
+    ///
+    /// `pid` のウィンドウのうちタイトルに `title_substr` を含むものが
+    /// 現れるまで `list_windows` を繰り返す（最大約 12 秒）。`(window_id, title)` を
+    /// 返す。テストファイルごとにあった `find_harness_window` の代わりに使う。
     pub fn find_window(&mut self, pid: i64, title_substr: &str) -> Option<(u64, String)> {
         let deadline = Instant::now() + Duration::from_secs(12);
         loop {
@@ -366,6 +422,8 @@ impl McpDriver {
     }
 
     /// Raw JSON-RPC response envelope, for the rare assertion needing it.
+    ///
+    /// 応答の外枠自体を検証する場合のための、生の JSON-RPC エンベロープ。
     pub fn call_raw(&mut self, tool: &str, args: Value) -> Value {
         let id = self.next_id;
         self.next_id += 1;

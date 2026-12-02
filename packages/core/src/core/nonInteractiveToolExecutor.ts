@@ -25,13 +25,16 @@ export interface ExecuteToolCallOptions {
   onToolCallsUpdate?: ToolCallsUpdateHandler;
   onToolResultFullTurnModel?: (model: string) => boolean;
   isFinished?: () => boolean;
-  /** Direct calls record by default; aggregate callers can defer recording. */
+  /** Direct calls record by default; aggregate callers can defer recording. （直接の呼び出しは既定で記録します。結果を集約する呼び出し元は記録を後回しにできます。） */
   recordToolResult?: boolean;
   runtimeView?: RuntimeContentGeneratorView;
 }
 
 /**
  * Executes a single tool call non-interactively by leveraging the CoreToolScheduler.
+ *
+ * 日本語
+ * CoreToolScheduler を使い、一つのツール呼び出しを非対話で実行します。
  */
 export async function executeToolCall(
   config: Config,

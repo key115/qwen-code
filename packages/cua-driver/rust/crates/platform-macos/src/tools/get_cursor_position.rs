@@ -39,6 +39,7 @@ impl Tool for GetCursorPositionTool {
             return result;
         }
         // Create a null event and query its location to get cursor position.
+        // 空のイベントを作成し、その位置を問い合わせてカーソル位置を取得する。
         use core_graphics::event::CGEvent;
 
         let result = tokio::task::spawn_blocking(|| {
@@ -55,6 +56,9 @@ impl Tool for GetCursorPositionTool {
                 // Truncate to integers and use Swift's text format 1:1
                 // (`GetCursorPositionTool.swift`: `Int(pos.x)`, `Int(pos.y)`,
                 // `"✅ Cursor at (X, Y)"`).
+                // 整数に切り詰め、Swift のテキスト形式に厳密に
+                // 合わせる（`GetCursorPositionTool.swift` の `Int(pos.x)`、
+                // `Int(pos.y)`、`"✅ Cursor at (X, Y)"`）。
                 let (xi, yi) = (x as i64, y as i64);
                 ToolResult::text(format!("✅ Cursor at ({xi}, {yi})"))
                     .with_structured(serde_json::json!({ "x": xi, "y": yi }))

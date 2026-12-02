@@ -10,21 +10,30 @@ import { persistentState } from '../../utils/persistentState.js';
 
 interface UseTipsResult {
   /** Whether tips are still within the per-install impression budget. */
+  // インストールごとのヒントの表示回数に、まだ余裕があるかどうか。
   showTips: boolean;
   /**
    * Record one impression. Call this only once the tips are ACTUALLY displayed
    * — counting on mount would burn impressions when the box is suppressed
    * (e.g. a too-narrow terminal). Idempotent within a launch.
    */
+  // ヒントの表示を 1 回記録する。
+  // ヒントが実際に表示された時だけ呼ぶ。
+  // マウント時に数えると、端末の幅不足などで表示欄が抑止された時にも回数を消費してしまう。
+  // 1 回の起動中に繰り返し呼んでも、結果は変わらない。
   markShown: () => void;
 }
 
 // Module scope, not a per-mount ref: the header can remount within one launch
 // (e.g. a `conversationKey` bump on --resume) and a per-mount guard would count
 // a second impression each time.
+// マウントごとの ref ではなく、モジュール単位で保持する。
+// --resume で conversationKey が変わる場合など、1 回の起動中にヘッダーが再マウントされることがあり、マウント単位ではそのたびに表示回数を余分に数えてしまう。
 let tipsCountedThisLaunch = false;
 
 /** Reset the per-launch impression flag. Test-only. */
+// 起動ごとの表示記録フラグをリセットする。
+// テスト専用。
 export function _clearTipsShownForTest(): void {
   tipsCountedThisLaunch = false;
 }

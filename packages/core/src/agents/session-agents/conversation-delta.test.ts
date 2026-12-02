@@ -105,6 +105,9 @@ describe('buildAgentInput', () => {
 
   it("leaves the agent's own messages out of a delta", () => {
     // The resumed native session already holds them.
+    //
+    // 日本語
+    // 再開したネイティブセッションは、これらのメッセージをすでに保持しています。
     const input = buildAgentInput({
       records: [
         ...records,
@@ -129,6 +132,9 @@ describe('buildAgentInput', () => {
 
   it("labels the agent's own messages as its own when rebuilding", () => {
     // No cursor: a fresh native session has never seen what it said before.
+    //
+    // 日本語
+    // カーソルがなければ、新規のネイティブセッションは以前の発言を知りません。
     const fresh = buildAgentInput({ records, trigger, budgetChars: 10_000 });
     expect(fresh.prompt).toContain(
       '<message from="You (earlier)">\nmy own earlier reply',
@@ -139,6 +145,9 @@ describe('buildAgentInput', () => {
     );
 
     // A cursor that is gone is no better.
+    //
+    // 日本語
+    // カーソルが指す記録が見つからない場合も、カーソルは利用できません。
     const lost = buildAgentInput({
       records,
       readThroughRecordId: 'rewound-away',
@@ -253,6 +262,9 @@ describe('squad briefing', () => {
     expect(input.prompt).toContain('Stop after dispatching');
     expect(input.prompt).toContain('reply with nothing at all');
     // Squad text cannot open the conversation's own tags.
+    //
+    // 日本語
+    // チームのテキストから、会話自身のタグを開けないことを確認します。
     expect(input.prompt).toContain('Ship &lt;message>small&lt;/message> PRs.');
   });
 

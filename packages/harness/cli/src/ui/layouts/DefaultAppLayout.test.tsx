@@ -48,6 +48,7 @@ vi.mock('../contexts/KeyboardContextRegistry.js', async (importOriginal) => {
 });
 
 // Mock dependencies
+// 依存先をモックに置き換える。
 const createMockUIState = (): UIState =>
   ({
     rootUiRef: { current: null },
@@ -88,6 +89,7 @@ vi.mock('../contexts/ConfigContext.js', () => ({
 }));
 
 // Mock child components to simplify output
+// 出力を簡潔にするため、子コンポーネントをモックにする。
 vi.mock('../components/LoadingIndicator.js', () => ({
   LoadingIndicator: () => <Text>LoadingIndicator</Text>,
 }));
@@ -126,6 +128,7 @@ describe('<DefaultAppLayout />', () => {
       {} as unknown as ReturnType<typeof useInputState>,
     );
     // Reset mock state defaults
+    // モック状態を既定値に戻す。
     mockUIState = createMockUIState();
     permissionQueueMocks.items = [];
     dialogManagerMocks.hasOwnTopSpacing = false;

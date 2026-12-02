@@ -1919,6 +1919,11 @@ describe('runChannelDaemonWorker', () => {
     // redundant keeps every test green while every ::1-bound TLS daemon's
     // workers reject their own URL at boot and restart-loop — the exact
     // failure this PR exists to remove, regressing on IPv6 alone.
+    // R2-14。
+    // ::1 に TLS でバインドすると formatChannelWorkerDaemonUrl は https://[::1]:<port> を作る。
+    // この側が受け付けるのは LOOPBACK_BINDS に [::1] が入っているため。
+    // 他にその項目のテストがないと、重複と考えて削除してもテストが通り、IPv6 の TLS デーモンでは全ワーカーが起動時に自身の URL を拒否して再起動を繰り返す。
+    // 今回の修正が IPv6 でだけ元に戻るのを防ぐ。
     const sdk = createSdk();
     mockLoadChannelsConfig.mockReturnValueOnce({
       telegram: { type: 'telegram' },
@@ -1947,11 +1952,18 @@ describe('runChannelDaemonWorker', () => {
   // check (`assertChannelWorkerDaemonUrlIsLocal` certifies the bind) and
   // then throws in every worker: the first one exits the daemon, later ones
   // restart-loop with /health green.
+  // R2-4/R15-1。
+  // 特定インターフェースにバインドしたデーモンはそのソケットだけで待ち受け、ループバックでは待たない。
+  // ワーカーの URL を 127.0.0.1 に書き換えても ECONNREFUSED になる。
+  // 実際のバインド先がホスト自身のアドレスなら、ループバックと同様にトークンをホスト内に保ったまま接続できる。
+  // これを受け付けないと、文書どおりに qwen serve --hostname <lan-ip> --channel … を起動して各検証を通ってもワーカーはすべて失敗する。
+  // 最初の失敗でデーモンが終了し、その後は /health が正常のままワーカーが再起動を繰り返す。
   it("accepts a daemon URL bound to one of this host's own interfaces", async () => {
     const ownAddress = Object.values(os.networkInterfaces())
       .flatMap((entries) => entries ?? [])
       .find((entry) => entry.family === 'IPv4' && !entry.internal)?.address;
     // A machine with no non-loopback IPv4 interface cannot exercise this.
+    // ループバック以外の IPv4 インターフェースがないマシンではこのケースを検証できない。
     if (!ownAddress) return;
 
     const sdk = createSdk();
@@ -1975,6 +1987,8 @@ describe('runChannelDaemonWorker', () => {
   // The widening is to THIS host's addresses, not to routable addresses in
   // general: a literal that belongs to no local interface stays rejected, so
   // the daemon token still cannot be aimed off-box.
+  // 追加で受け付けるのはこのホスト自身のアドレスだけ。
+  // 到達可能というだけのアドレスは許可せず、ローカルインターフェースに当てはまらない値を拒否してデーモンのトークンが他のホストに送られないようにする。
   it('still rejects a routable address that is not on this host', async () => {
     const sdk = createSdk();
 
@@ -2483,6 +2497,7 @@ describe('runChannelDaemonWorker', () => {
       () =>
         new Promise<void>(() => {
           // hangs until startupSignal aborts
+          // startupSignal が中止されるまで完了しない。
         }),
     );
     mockParseConfiguredChannels.mockResolvedValueOnce([
@@ -2700,6 +2715,7 @@ describe('runChannelDaemonWorker', () => {
       () =>
         new Promise<void>(() => {
           // hangs until startupSignal aborts
+          // startupSignal が中止されるまで完了しない。
         }),
     );
     mockCreateChannel.mockResolvedValueOnce({
@@ -2771,6 +2787,8 @@ describe('runChannelDaemonWorker', () => {
     // disconnectChannels discards the disconnect() return value and awaits
     // only waitForDisconnect, so the pending promise must hang off that hook
     // for the test to detect a regression that closes before the drain.
+    // disconnectChannels は disconnect() の戻り値を使わず waitForDisconnect だけを待つ。
+    // 排出完了前に閉じる不具合を検出するには、保留中の Promise をこのフックから返す必要がある。
     const disconnect = vi.fn();
     const waitForDisconnect = vi.fn(
       () =>
@@ -2800,6 +2818,8 @@ describe('runChannelDaemonWorker', () => {
     await vi.waitFor(() => expect(waitForDisconnect).toHaveBeenCalledOnce());
     // Let a real macrotask elapse: if close did not await the drain, it
     // would have settled by now.
+    // 実際のマクロタスクを一度通す。
+    // close が排出を待っていなければ、この時点で完了している。
     await new Promise((resolve) => setImmediate(resolve));
     expect(closed).toBe(false);
 
@@ -3006,6 +3026,8 @@ describe('runChannelDaemonWorker', () => {
         // The resume mutation rate limit (429) and spawn/handshake jitter
         // (5xx) are transient: classifying them as delivery failures would
         // burn the attempt budget and dead-letter a recoverable event.
+        // 再開時の更新回数制限（429）やプロセス起動・接続手続きの揺らぎ（5xx）は一時的な状態。
+        // 配信失敗に数えると試行可能回数を消費し、回復可能なイベントを配信不能にしてしまう。
         await expect(
           boundSessions.deliverPrompt('bound-1', 'x'),
         ).rejects.toBeInstanceOf(BoundSessionUnavailableError);
@@ -3046,6 +3068,8 @@ describe('runChannelDaemonWorker', () => {
 
       // A superseded session is never restored again; deferring it as
       // backpressure would dead-letter the event instead of falling back.
+      // 置き換え済みのセッションが再び復元されることはない。
+      // 一時的な混雑として延期すると代替経路に進めず、イベントが配信不能になる。
       await expect(
         boundSessions.deliverPrompt('bound-1', 'x'),
       ).rejects.toBeInstanceOf(BoundSessionGoneError);
@@ -3067,6 +3091,8 @@ describe('runChannelDaemonWorker', () => {
 
       // The repair is a worktree-reset retry, which a RESUME retry never
       // performs: deferring would dead-letter the event at the horizon.
+      // 修復にはワークツリーのリセットの再試行が必要で、RESUME の再試行はそれを行わない。
+      // 延期しても期限に達してイベントが配信不能になる。
       await expect(
         boundSessions.deliverPrompt('bound-1', 'x'),
       ).rejects.toBeInstanceOf(BoundSessionGoneError);
@@ -3236,6 +3262,10 @@ describe('daemonWorkerCommand', () => {
   // the worker's .ts entry). The worker must self-scrub like the ACP child
   // so nothing it spawns inherits them into another workspace. Production
   // base envs are scrubbed before the freeze, making this a no-op there.
+  // #8653 の回帰テスト。
+  // 開発時はこの .ts エントリーを読めるよう、監視プロセスがデーモンのローダー環境を引き継いでワーカーを起動する。
+  // ワーカー自身は ACP の子プロセスと同じくその設定を除き、別のワークスペースで子へ継承させない。
+  // 本番の基底環境は固定前に除去済みなので追加の処理は起きない。
   it('scrubs inherited loader env vars before starting channels', async () => {
     mockProcessExit();
     const restoreSend = stubProcessSend(vi.fn() as NodeJS.Process['send']);
@@ -3262,6 +3292,8 @@ describe('daemonWorkerCommand', () => {
     // onto the silent scrubInheritedLoaderEnv variant deletes the keys the
     // same way but drops the operator diagnostic — the reason the *AndReport*
     // helper exists.
+    // キーが消えたことに加え、チャネルの境界での診断も確認する。
+    // 無言で除去する scrubInheritedLoaderEnv に変更するとキー自体は消えるが、AndReport ヘルパーを用意した理由である運用者向けの診断が失われる。
     expect(mockWriteStderrLineSafe).toHaveBeenCalledWith(
       expect.stringContaining('scrubbed inherited loader env vars'),
     );
@@ -3638,6 +3670,7 @@ describe('daemonWorkerCommand', () => {
       () =>
         new Promise<void>(() => {
           // hangs until startupSignal aborts
+          // startupSignal が中止されるまで完了しない。
         }),
     );
     mockCreateChannel.mockResolvedValueOnce({
@@ -4618,6 +4651,7 @@ describe('createBoundSessionsAccessor', () => {
     expect(ids.size).toBe(0);
     // The cold miss refreshes the bindings, but a session the snapshot does
     // not list is never queried for posted comments.
+    // キャッシュにない場合はひも付けを更新するが、スナップショットに載っていないセッションには投稿コメントを問い合わせない。
     expect(requestRest).toHaveBeenCalledWith(
       '/sessions/pr-bindings',
       expect.anything(),
@@ -4632,6 +4666,9 @@ describe('createBoundSessionsAccessor', () => {
     // The cwd hint cache is FIFO-capped; an author evicted from it must still
     // be attributed, else it receives its own comments. A cold miss re-reads
     // the fresh snapshot like the delivery path does.
+    // cwd のヒントのキャッシュは先入れ先出しで上限を設けている。
+    // 追い出された投稿者も正しく特定できないと、自分のコメントを受け取ってしまう。
+    // キャッシュにないときは配信経路と同じく新しいスナップショットを読む。
     const requestRest = vi
       .fn()
       .mockResolvedValueOnce(bindingsResponse())
@@ -4639,6 +4676,7 @@ describe('createBoundSessionsAccessor', () => {
     const accessor = createBoundSessionsAccessor(makeClient(requestRest));
 
     // No prior listPrBindings: the cwd cache is cold, as after FIFO eviction.
+    // listPrBindings はまだ呼ばれておらず、先入れ先出しで追い出された後と同じく cwd のキャッシュにヒントがない。
     const ids = await accessor.postedCommentIds!('session-1');
 
     expect([...ids]).toEqual(['ic:555']);
@@ -4706,13 +4744,15 @@ describe('createBoundSessionsAccessor', () => {
     try {
       await accessor.postedCommentIds!('session-1');
       await accessor.postedCommentIds!('session-1');
-      await accessor.postedCommentIds!('session-1'); // success resets the streak
-      await accessor.postedCommentIds!('session-1'); // first failure again
+      await accessor.postedCommentIds!('session-1'); // success resets the streak（成功すれば連続失敗の記録をリセットする。）
+      await accessor.postedCommentIds!('session-1'); // first failure again（再び最初の失敗になる。）
       const lines = stderr.mock.calls
         .map((call) => String(call[0]))
         .filter((line) => line.includes('authorship lookup failed'));
       // Two failure streaks (fail,fail then fail), each logged on its first
       // occurrence only; the second failure of the first streak is throttled.
+      // 失敗が2回続いた後、改めて1回失敗する2つの系列。
+      // それぞれ初回だけログに出し、最初の系列の2回目は抑制する。
       expect(lines).toHaveLength(2);
     } finally {
       stderr.mockRestore();
@@ -4755,6 +4795,9 @@ describe('createBoundSessionsAccessor', () => {
     // session-1 mixed one valid PR with two malformed entries: ANY dropped
     // entry degrades the answer to partial so the adapter never trusts its
     // absence semantics; the valid projection still passes through.
+    // session-1 に有効な PR が1件、不正な項目が2件混在する。
+    // 1件でも落としたら部分応答とし、一覧にないことをアダプターが不在の証拠としないようにする。
+    // 有効なデータはそのまま渡す。
     expect(snapshot.partial).toBe(true);
     expect(snapshot.bindings).toEqual([
       {
@@ -4823,6 +4866,8 @@ describe('createBoundSessionsAccessor', () => {
 
     // The unknown role must not silently untype the entry: the dropped
     // entry degrades the whole answer so the adapter retains known bindings.
+    // 未知の役割を黙って「型指定なし」に変えない。
+    // 項目を取り除いたら応答全体を部分扱いにして、アダプターが既知のひも付けを保持できるようにする。
     expect(snapshot.partial).toBe(true);
     expect(snapshot.bindings[0]!.prs).toEqual([
       { number: 1, url: 'https://github.com/o/r/pull/1', role: 'review' },
@@ -4865,6 +4910,9 @@ describe('createBoundSessionsAccessor', () => {
     // A malformed watching is unknown, not an absence: the FIELD drops,
     // the entry stays, and the answer is not degraded — unknown remains
     // eligible under the gate (fail-open).
+    // watching の不正な値は不明を意味し、不在ではない。
+    // そのフィールドだけ落として項目は残し、応答全体は部分扱いにしない。
+    // 状態不明なら対象として残す。
     expect(snapshot.partial).toBe(false);
     expect(snapshot.bindings[0]!.prs).toEqual([
       { number: 1, url: 'https://github.com/o/r/pull/1', watching: true },
@@ -4897,6 +4945,8 @@ describe('createBoundSessionsAccessor', () => {
     // One valid + one malformed entry: the projection is degraded, not
     // complete — the adapter must not trust its absence semantics for the
     // dropped PR.
+    // 有効な項目1件と不正な項目1件なら部分的な結果。
+    // アダプターは取り除かれた PR が結果にないことから不在と判断してはいけない。
     expect(snapshot.partial).toBe(true);
     expect(snapshot.bindings).toHaveLength(1);
     expect(snapshot.bindings[0]!.prs).toEqual([
@@ -4931,6 +4981,8 @@ describe('createBoundSessionsAccessor', () => {
         .filter((line) => line.includes('downgraded to partial by the worker'));
       // The daemon answered complete; the only cause is worker-side shape
       // rejection, so it must be named — once, not on every poll.
+      // デーモンからは完全な応答があり、部分扱いにした理由はワーカー側で形式を拒否したことだけ。
+      // その理由をポーリングのたびに繰り返さず一度記録する。
       expect(lines).toHaveLength(1);
       expect(lines[0]).toContain('2 binding row(s) or PR entries');
       expect(lines[0]).toContain('same version');
@@ -4959,6 +5011,8 @@ describe('createBoundSessionsAccessor', () => {
 
     // A dropped row's bindings are unknown: the answer is degraded, and
     // the valid session still projects.
+    // 行を除いたセッションのひも付けは不明なので部分応答とする。
+    // 有効なセッションはそのまま結果に含める。
     expect(snapshot.partial).toBe(true);
     expect(snapshot.bindings).toHaveLength(1);
   });
@@ -5025,6 +5079,8 @@ describe('createBoundSessionsAccessor', () => {
 
     // The partial answer must not erase the cwd needed to wake the
     // dormant session; the delivery retries through the wake path.
+    // 休止中のセッションを起こすために必要な cwd を部分応答で消さない。
+    // 配信は起動を伴う経路で再試行する。
     await accessor.deliverPrompt('session-1', 'x');
 
     expect(wake).toHaveBeenCalledWith('session-1', '/ws/a');
@@ -5049,6 +5105,8 @@ describe('createBoundSessionsAccessor', () => {
       // degrades the answer to partial after the cache-clear decision would
       // have run if it keyed on the body flag alone. The cached session is
       // not listed, so an early clear would erase its wake hint.
+      // 名目上は完全でも唯一の行が不正なら、行の検証で部分応答になる。
+      // 本文のフラグだけを先に見てキャッシュを消すと、一覧にないキャッシュ済みセッションを起こすための手掛かりが失われる。
       .mockResolvedValueOnce(
         jsonResponse(200, {
           bindings: [{ sessionId: 'bad-row', workspaceCwd: 42, prs: [] }],
@@ -5066,6 +5124,8 @@ describe('createBoundSessionsAccessor', () => {
     // The degraded answer must not have cleared the wake cache before its
     // row-level partial upgrade: the dormant delivery still wakes from the
     // known cwd without another bindings refresh.
+    // 行の検証を終えて部分応答と判断する前にキャッシュを消してはいけない。
+    // 既知の cwd から休止中の配信先を起こせるため、ひも付けの追加更新は不要。
     await accessor.deliverPrompt('session-1', 'x');
 
     expect(wake).toHaveBeenCalledWith('session-1', '/ws/a');
@@ -5096,6 +5156,8 @@ describe('createBoundSessionsAccessor', () => {
     // A partial answer still enumerates real sessions: their cwds must
     // seed the cold cache so the dormant delivery wakes without a second
     // bindings refresh.
+    // 部分応答にも実在するセッションが載る。
+    // その cwd で空のキャッシュを初期化し、ひも付けを再度更新せず休止中の配信先を起こせるようにする。
     await accessor.deliverPrompt('s-new', 'x');
 
     expect(wake).toHaveBeenCalledWith('s-new', '/ws');
@@ -5109,6 +5171,10 @@ describe('createBoundSessionsAccessor', () => {
     // fresh FULL snapshot, not the capped cache, or it misreports the live
     // dormant session as gone — an irreversible public reply on a complete
     // snapshot. The cap stays a bound; only the cold-cache lookup changes.
+    // 完全なスナップショットが MAX_WAKE_CWD_CACHE（1024行）を超えると、先入れ先出しのヒントキャッシュでは先頭にある対象が追い出される。
+    // キャッシュにないときは新しいスナップショット全体から cwd を読む。
+    // そうしないと実在する休止中のセッションを消滅扱いし、完全応答を根拠に取り消せない公開返信をしてしまう。
+    // 上限は維持し、キャッシュにない場合の参照先だけを変える。
     const makeRows = (): Array<Record<string, unknown>> => {
       const rows: Array<Record<string, unknown>> = [
         {
@@ -5217,6 +5283,7 @@ describe('createBoundSessionsAccessor', () => {
     );
     // Field assertions, not exact serialization: JSON key order is not
     // semantic.
+    // JSON のキーの順序は意味を持たないので、直列化した文字列の完全一致ではなく各フィールドを比較する。
     const body = JSON.parse(
       String((requestRest.mock.calls[0]![1] as RequestInit).body),
     ) as Record<string, unknown>;
@@ -5258,6 +5325,8 @@ describe('createBoundSessionsAccessor', () => {
     // AbortSignal.timeout rides Node's internal timer list, which fake
     // timers do not intercept; pin the exact delay and signal identity
     // instead of advancing a fake clock.
+    // AbortSignal.timeout は偽のタイマーが捕捉しない Node 内部のタイマー一覧を使う。
+    // 偽の時計を進める代わりに、正確な待ち時間とシグナルが同じ個体であることを検証する。
     const timeout = vi.spyOn(AbortSignal, 'timeout');
     const requestRest = vi
       .fn()
@@ -5362,6 +5431,9 @@ describe('createBoundSessionsAccessor', () => {
     // A later partial snapshot can omit the dead session, so the cached cwd
     // must not survive an authoritative Gone: otherwise every delivery pays
     // a doomed resume instead of taking the cold path.
+    // 後の部分スナップショットでは終了したセッションが省かれることがある。
+    // 確定した Gone の後は cwd をキャッシュに残さない。
+    // 残すとキャッシュなしの経路へ進まず、配信ごとに失敗する再開を試すことになる。
     const err = await accessor
       .deliverPrompt('session-1', 'x')
       .catch((e: unknown) => e);
@@ -5500,11 +5572,15 @@ describe('createBoundSessionsAccessor', () => {
 
     // A 503 is backpressure on a live session: waking it would pay a
     // pointless resume (and a bindings refresh) per retry.
+    // 503 は生存中のセッションからの一時的な受け入れ制限。
+    // 起動を試すと再試行ごとに不要な再開とひも付け更新が発生する。
     await expect(
       accessor.deliverPrompt('session-1', 'x'),
     ).rejects.toBeInstanceOf(BoundSessionQueueFullError);
     expect(wake).not.toHaveBeenCalled();
     // Prewarm bindings read + the single prompt POST, nothing else.
+    // 先にひも付けを読み、プロンプトを POST するのは1回だけ。
+    // 他の呼び出しはしない。
     expect(requestRest).toHaveBeenCalledTimes(2);
   });
 
@@ -5522,6 +5598,7 @@ describe('createBoundSessionsAccessor', () => {
       .catch((e: unknown) => e);
     // A daemon 5xx is backpressure: defer without waking and without
     // consuming the failure budget.
+    // デーモンの 5xx は一時的な受け入れ制限として延期し、セッションを起こさず、失敗可能回数も消費しない。
     expect(err).toBeInstanceOf(BoundSessionUnavailableError);
     expect((err as Error).message).toContain('HTTP 500');
     expect(wake).not.toHaveBeenCalled();
@@ -5590,6 +5667,8 @@ describe('createBoundSessionsAccessor', () => {
     // The daemon marks working_directory_missing retryable (Retry-After):
     // the bind/release window around a conversation restore is transient,
     // so the event defers instead of burning the failure budget.
+    // デーモンは working_directory_missing を Retry-After で再試行可能としている。
+    // 会話復元の前後でひも付け・解除する間の一時的な状態なので、失敗可能回数を消費せず延期する。
     const requestRest = vi
       .fn()
       .mockResolvedValue(
@@ -5665,6 +5744,8 @@ describe('createBoundSessionsAccessor', () => {
       .catch((e: unknown) => e);
     // Daemon-signalled transient states must not consume the failure
     // budget: three consecutive 500s would otherwise dead-letter the event.
+    // デーモンが一時的と示す状態は失敗に数えない。
+    // 数えると 500 が3回続いただけでイベントが配信不能になってしまう。
     expect(err).toBeInstanceOf(BoundSessionUnavailableError);
     expect((err as Error).message).toContain('HTTP 500');
     expect((err as Error).name).not.toBe('BoundSessionGoneError');
@@ -5688,6 +5769,8 @@ describe('createBoundSessionsAccessor', () => {
     // The wake succeeded, so this 404 is a reversible lifecycle transition
     // (the owning workspace began draining), not deletion: deferring keeps
     // the event alive for the next wake instead of the gone fallback.
+    // 起動に成功した直後の 404 は、所有ワークスペースが終了処理に入ったなど元に戻りうるライフサイクル上の変化として扱う。
+    // 削除済みの代替経路に送らず延期し、次の起動までイベントを残す。
     expect(err).toBeInstanceOf(BoundSessionUnavailableError);
     expect((err as Error).message).toContain(
       'post-wake retry 404 (reversible lifecycle state)',
@@ -5702,6 +5785,9 @@ describe('createBoundSessionsAccessor', () => {
     // The SDK may resume a session without a detach handle; the wake still
     // succeeded, so a retry 404 stays reversible. The classification keys on
     // "the wake ran", not on the detach return.
+    // SDK は切り離し用のハンドルを返さずにセッションを再開する場合がある。
+    // それでも起動自体には成功したので、再試行の 404 は恒久的な欠落としない。
+    // 判定基準は起動を行ったことで、detach の戻り値ではない。
     const requestRest = vi
       .fn()
       .mockResolvedValueOnce(bindingsResponse())
@@ -5737,6 +5823,8 @@ describe('createBoundSessionsAccessor', () => {
     // Only an authoritative Gone evicts the wake cache: a deferred delivery
     // must still know the workspace, or the next attempt would refresh
     // bindings on every cycle.
+    // 確定した Gone だけが起動用キャッシュを削除する。
+    // 延期した配信はワークスペース情報を保持し、周期ごとのひも付け更新を避ける。
     await expect(
       accessor.deliverPrompt('session-1', 'x'),
     ).rejects.toBeInstanceOf(BoundSessionUnavailableError);
@@ -5760,6 +5848,8 @@ describe('createBoundSessionsAccessor', () => {
       .catch((e: unknown) => e);
     // Deferral is backpressure: the class must match the message's
     // promise, not a generic Error that burns the failure budget.
+    // 延期は一時的な受け入れ制限を意味する。
+    // メッセージの約束に合う種類の例外を使い、一般の Error で失敗可能回数を消費させない。
     expect(err).toBeInstanceOf(BoundSessionUnavailableError);
     expect((err as Error).message).toContain(
       'absent from a partial bindings snapshot; deferring delivery',
@@ -5800,6 +5890,7 @@ describe('createBoundSessionsAccessor', () => {
     expect(release).toHaveBeenCalledOnce();
     // Detaching before the retry POST could close the session ahead of
     // the prompt and misclassify the 404 as gone.
+    // 再試行の POST より先に切り離すと、プロンプトを送る前にセッションが閉じ、404 を消滅と取り違えることがある。
     expect(requestRest.mock.invocationCallOrder[2]).toBeLessThan(
       release.mock.invocationCallOrder[0]!,
     );
@@ -5818,6 +5909,7 @@ describe('createBoundSessionsAccessor', () => {
 
     // The prompt was already accepted; a failing detach is cleanup noise
     // and must not turn the delivery into a failure.
+    // プロンプトはすでに受理されたので、後始末の切り離しに失敗しても配信失敗にはしない。
     await expect(
       accessor.deliverPrompt('session-1', 'x'),
     ).resolves.toBeUndefined();
@@ -5885,6 +5977,9 @@ describe('createBoundSessionsAccessor', () => {
     // one bucket per worker client id: a delivery burst saturates it, and
     // the retries keep it saturated. Burning the failure budget here would
     // dead-letter a watch event irrecoverably after three polls.
+    // デーモンのプロンプト用制限は、ワーカーのクライアント ID ごとの枠で 429 rate_limit_exceeded を返す。
+    // 配信の集中で上限に達し、再試行もその状態を長引かせる。
+    // 失敗として数えると3回のポーリングで監視イベントが回復不能な配信不能状態になる。
     const res = jsonResponse(429, { code: 'rate_limit_exceeded' });
     const cancel = vi.spyOn(res.body!, 'cancel');
     const requestRest = vi.fn().mockResolvedValue(res);
@@ -5923,6 +6018,8 @@ describe('createBoundSessionsAccessor', () => {
 
     // The first POST was a 404 (never admitted); the retry must carry the
     // SAME key so a lost acceptance mark or a lost 202 deduplicates.
+    // 最初の POST は 404 で受理されていない。
+    // 受理の記録や 202 応答が失われた場合にも重複しないよう、再試行には必ず同じキーを使う。
     for (const call of [
       requestRest.mock.calls[1]!,
       requestRest.mock.calls[2]!,
@@ -5952,6 +6049,8 @@ describe('createBoundSessionsAccessor', () => {
     // "Scanned, no bindings" (an observed unbind) must reach the adapter
     // even on a partial answer: retention keys on the listed session set,
     // and a dropped empty row would revive the stale binding forever.
+    // 部分応答でも「走査済みでひも付けなし」という解除確認はアダプターへ伝える。
+    // セッション一覧に基づいて保持を決めるので、空の行を落とすと古いひも付けがいつまでも復活してしまう。
     const requestRest = vi.fn().mockResolvedValue(
       jsonResponse(200, {
         bindings: [
@@ -5997,6 +6096,8 @@ describe('createBoundSessionsAccessor', () => {
 
     // A degraded projection is not an unbind: the answer must not advertise
     // an authoritative empty binding set for this session.
+    // 不完全な抽出結果は解除を意味しない。
+    // このセッションのひも付けが確実に空だとは伝えない。
     expect(snapshot.partial).toBe(true);
     expect(snapshot.bindings).toHaveLength(0);
   });
@@ -6009,6 +6110,7 @@ describe('createBoundSessionsAccessor', () => {
     }));
     // Fresh Response per call: a shared instance's body can only be read
     // once.
+    // Response の本文は一度しか読めないため、呼び出しごとに新しいインスタンスを使う。
     const requestRest = vi
       .fn()
       .mockResolvedValueOnce(
@@ -6031,6 +6133,11 @@ describe('createBoundSessionsAccessor', () => {
     // R2-1). Presence is authoritative even on a partial answer; only an
     // ABSENT session defers there. The 404 still triggers a bindings refresh
     // (a cached entry would skip it).
+    // s-0 は最も古く、1024件を上限とする FIFO キャッシュから消えている。
+    // 1030件あるため更新しても再び消えるが、最新のスナップショットには載る。
+    // その cwd を読んで起動し、キャッシュの上限を理由に実在するセッションを延期や誤った Gone（完全応答の場合、R2-1）にしない。
+    // 部分応答でも一覧にあることは確かで、そこにない場合だけ延期する。
+    // キャッシュ済みなら省くひも付け更新も、この 404 では実行する。
     await accessor.deliverPrompt('s-0', 'x');
     expect(wake).toHaveBeenCalledWith('s-0', '/ws/a');
     expect(requestRest.mock.calls[2]![0]).toBe('/sessions/pr-bindings');

@@ -35,6 +35,11 @@ export async function readStdin(): Promise<string> {
       // stop reading if input is not available yet, this is needed
       // in terminals where stdin is never TTY and nothing's piped
       // which causes the program to get stuck expecting data from stdin
+      //
+      // 日本語
+      // 入力がまだ得られないなら読み取りを止める。
+      // stdin が TTY にならず、パイプ入力もない端末では、
+      // プログラムが標準入力を待ったまま進めなくなるため。
       onEnd();
     }, pipedInputShouldBeAvailableInMs);
 
@@ -56,7 +61,7 @@ export async function readStdin(): Promise<string> {
             `Warning: stdin input truncated to ${MAX_STDIN_SIZE} bytes.`,
           );
           finish();
-          process.stdin.destroy(); // Stop reading further
+          process.stdin.destroy(); // Stop reading further（これ以上読み取らない。）
           return;
         }
         data += chunk;

@@ -35,6 +35,10 @@ export interface TextInputProps {
    * focus back to its list on the arrow keys, which the buffer would otherwise
    * spend moving the cursor between wrapped visual rows.
    */
+  // キーがテキストバッファーに届く前に呼ぶ。
+  // true を返すと入力を消費する。
+  // フォーカス中の欄はキーを直接購読してコンテキストによる振り分けより先に動くため、通常バッファーが処理するキーをコンテナが受け取るにはここで処理する必要がある。
+  // たとえば検索欄で矢印を押したとき、折り返し行間でカーソルを移動する代わりにフォーカスを一覧へ戻す場合に使う。
   onKeyBeforeInput?: (key: Key) => boolean;
   focus?: boolean;
   cursorStyle?: 'inverse' | 'terminal';
@@ -43,6 +47,8 @@ export interface TextInputProps {
    * display (e.g. `mask="*"`).  The underlying buffer value is unaffected;
    * `onSubmit` still receives the real text.
    */
+  // 指定時は表示する各文字を mask="*" などの文字列に置き換える。
+  // バッファーの実際の値は変わらず、onSubmit には元のテキストが渡る。
   mask?: string;
 }
 
@@ -69,6 +75,8 @@ export function TextInput({
 
   // Declare the terminal cursor position so the OS IME candidate window
   // follows the text caret (critical for CJK input methods).
+  // 端末のカーソル位置を OS に伝え、IME の候補ウィンドウが入力位置に追従できるようにする。
+  // 中国語・日本語・韓国語の入力で特に重要。
   const cursorRef = useDeclaredCursor({
     line: cursorVisualRowAbsolute - visualScrollRow,
     column: stringWidth(
@@ -131,6 +139,13 @@ export function TextInput({
   // deferred registration until hasContent flips to true, the handler would
   // be pushed AFTER BTD's and invokeAction would hit BTD first.
   // The hasContent check is done dynamically inside the handler via a ref.
+  // 入力欄にフォーカスと内容がある場合は、Dialog コンテキストの左右矢印をタブの切り替えでなくカーソルの移動に使う。
+  // React のエフェクトは子から先に実行されるので、このハンドラーは BaseTabDialog のものより先に呼ばれる。
+  // 内容があればカーソルが端にあっても true を返し、編集中に左右矢印でタブを切り替えない。
+  // 登録条件は isActive=focus とし、focus && hasContent にはしない。
+  // マウント時に子のハンドラーを配列内で親より先に登録する必要があるため。
+  // hasContent が true になってから登録すると親の後に追加され、invokeAction が親を先に呼んでしまう。
+  // hasContent はハンドラー内で ref を通して毎回確認する。
   const hasContentRef = useRef(text.length > 0);
   hasContentRef.current = text.length > 0;
   const textNavHandlers = useMemo(

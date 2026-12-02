@@ -53,6 +53,9 @@ export const ANSI: Theme = new Theme(
     'hljs-link': {
       color: 'blue', // Mapped from #569CD6
       // textDecoration is ignored by Theme class
+      //
+      // 日本語
+      // Theme クラスは textDecoration を使わない。
     },
     'hljs-built_in': {
       color: 'cyan', // Mapped from #4EC9B0
@@ -96,10 +99,16 @@ export const ANSI: Theme = new Theme(
     'hljs-comment': {
       color: 'green', // Mapped from #57A64A
       // fontStyle is ignored by Theme class
+      //
+      // 日本語
+      // Theme クラスは fontStyle を使わない。
     },
     'hljs-quote': {
       color: 'green', // Mapped from #57A64A
       // fontStyle is ignored by Theme class
+      //
+      // 日本語
+      // Theme クラスは fontStyle を使わない。
     },
     'hljs-doctag': {
       color: 'green', // Mapped from #608B4E
@@ -133,9 +142,15 @@ export const ANSI: Theme = new Theme(
     },
     'hljs-emphasis': {
       // fontStyle is ignored by Theme class
+      //
+      // 日本語
+      // Theme クラスは fontStyle を使わない。
     },
     'hljs-strong': {
       // fontWeight is ignored by Theme class
+      //
+      // 日本語
+      // Theme クラスは fontWeight を使わない。
     },
     'hljs-bullet': {
       color: 'yellow', // Mapped from #D7BA7D

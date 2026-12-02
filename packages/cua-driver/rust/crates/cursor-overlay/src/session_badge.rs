@@ -6,6 +6,12 @@
 //! The label is display metadata only. Cursor ownership continues to use the
 //! private runtime key, so rendering a friendly name never weakens session
 //! isolation.
+//!
+//! 描画側が管理し、アクティブなエージェントカーソルの下に表示する公開セッションラベル。
+//!
+//! ラベルは表示専用のメタデータである。カーソルの
+//! 所有者は引き続き非公開のランタイムキーで識別するため、
+//! 読みやすい名前を表示してもセッションの分離は保たれる。
 
 use crate::{
     badge_glyphs::{paint_badge_chip, BadgeChip, BadgeGlyph},
@@ -171,6 +177,12 @@ fn ellipsize_to_width(
 /// Controls are removed, all whitespace runs collapse to one ASCII space,
 /// and the visible value is bounded by Unicode scalar count. Runtime keys and
 /// transport identifiers must never be passed to this function.
+///
+/// 信頼できない公開セッションラベルを、短い表示用テキストに変換する。
+///
+/// 制御文字を取り除き、連続する空白を ASCII のスペース一つに
+/// まとめ、長さに Unicode スカラー値の個数で上限を設ける。
+/// ランタイムキーや通信の識別子をこの関数に渡してはならない。
 pub fn sanitize_session_label(input: &str) -> Option<String> {
     let mut normalized = String::new();
     let mut pending_space = false;
@@ -430,6 +442,8 @@ pub fn session_badge_layout(input: SessionBadgeInput<'_>) -> Option<SessionBadge
 }
 
 /// Paint the badge below the cursor without rotating it with cursor heading.
+///
+/// カーソルの下にバッジを描く。カーソルの向きが変わってもバッジは回転させない。
 pub fn paint_session_badge(
     pixmap: &mut Pixmap,
     layout: &SessionBadgeLayout,
@@ -508,6 +522,8 @@ pub fn paint_session_badge(
     );
     // The rim carries session identity now that the orb is gone. Tinting it
     // costs no width and leaves label contrast untouched.
+    // 丸いマークを取り除いたため、今は縁の色がセッションの目印になる。
+    // 縁に色を付けても横幅は増えず、ラベルのコントラストも変わらない。
     let outline = Paint {
         shader: tiny_skia::Shader::SolidColor(session_tinted_color(
             [255, 255, 255],

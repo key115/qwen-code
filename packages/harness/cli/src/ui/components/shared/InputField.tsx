@@ -14,6 +14,7 @@ export interface InputFieldProps extends TextInputProps {
   prefix?: React.ReactNode;
   width?: InputFrameWidth;
   /** Standalone fields use the shared frame; selection-embedded fields stay inline. */
+  // 独立した入力欄は共通の枠を使い、選択肢に組み込む入力欄はその行内に置く。
   variant?: 'framed' | 'inline';
 }
 
@@ -21,6 +22,7 @@ const INLINE_SELECTION_INPUT_MAX_WIDTH = 60;
 
 export const INLINE_SELECTION_INPUT_VIEWPORT_HEIGHT = 2;
 /** Description + maximum visible text rows. */
+// 説明と、表示するテキストの最大行数。
 export const INLINE_SELECTION_INPUT_WITH_DESCRIPTION_HEIGHT =
   INLINE_SELECTION_INPUT_VIEWPORT_HEIGHT + 1;
 
@@ -30,6 +32,7 @@ export interface InlineSelectionInputLayout {
 }
 
 /** Shared sizing policy for text fields embedded in selection options. */
+// 選択肢に組み込むテキスト欄に共通の寸法規則。
 export function resolveInlineSelectionInputLayout(
   availableWidth: number,
 ): InlineSelectionInputLayout {
@@ -47,6 +50,7 @@ export function resolveInlineSelectionInputLayout(
 }
 
 /** Standard composition of the shared input frame and editing behavior. */
+// 共通の入力枠と編集動作を組み合わせる標準の構成。
 export function InputField({
   prefix,
   width,

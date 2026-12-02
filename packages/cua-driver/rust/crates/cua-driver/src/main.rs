@@ -16,6 +16,20 @@
 //! On macOS, `serve` keeps AppKit work on the main thread while its socket loop
 //! runs in the background. MCP and CLI client processes never initialize the
 //! platform tool registry.
+//!
+//! cua-driver-rs は、複数のプラットフォームで
+//! バックグラウンドのコンピューター操作を自動化するデーモン。
+//!
+//! デーモンをバックエンドとし、MCP の JSON-RPC 2.0 プロキシを標準入出力で動かす。
+//! プラットフォーム固有のバックエンドは、コンパイル時に選択した `serve` デーモンにある。
+//!
+//! 上に挙げた追加の CLI フラグは MCP へ渡さず、ここで処理する。順に、インストール済みの
+//! カーソルテーマ、動きを抑えるアクセシビリティ設定、オーバーレイを無効にしての起動、
+//! 滑らかな移動の時間、クリック後の待機時間、操作がないときに非表示にするまでの時間を指定する。
+//!
+//! macOS では `serve` が AppKit の処理をメインスレッドに置き、
+//! ソケットループはバックグラウンドで動かす。MCP と CLI の
+//! クライアントプロセスはプラットフォームのツールレジストリを初期化しない。
 
 mod autostart;
 mod bundle;
@@ -102,6 +116,10 @@ fn configure_startup_permission_mode(
 /// including validation failures and legacy `process::exit` paths. Delivery is
 /// delegated to a detached, no-output worker after the child exits, so network
 /// latency is never added to the foreground command.
+///
+/// 実行後に終了するコマンドは子プロセスで動かし、検証失敗や従来の `process::exit` 経路を
+/// 含むすべての終了結果を親が観測できるようにする。子の終了後、配信は出力しない独立の
+/// ワーカーに委譲するため、フォアグラウンドのコマンドにネットワークの待ち時間は加わらない。
 fn maybe_wrap_finite_command() {
     if telemetry::is_wrapped_cli_child() {
         return;
@@ -218,9 +236,13 @@ fn run_cursor_theme_command(args: &[String]) -> ! {
 }
 
 // ── Public SDK runtime host ──────────────────────────────────────────────
+// 公開 SDK のランタイムホスト。
 
 /// Construct the canonical SDK-owned runtime for the CLI or daemon host.
 /// The private socket and MCP layers consume this object downstream.
+///
+/// CLI またはデーモンホスト向けに、SDK が所有する標準のランタイムを構築する。
+/// 内部ソケットと MCP の各層は後続の処理でこのオブジェクトを使用する。
 fn build_driver(
     cursor: cursor_overlay::CursorConfig,
     compatibility_mode: bool,
@@ -256,6 +278,12 @@ fn build_driver_without_cursor() -> Arc<cua_driver_sdk::CuaDriver> {
 /// Finite metadata commands remain usable from non-interactive Windows
 /// sessions, while `serve`, MCP, and direct SDK creation still fail closed
 /// before accepting desktop actions.
+///
+/// 操作を実行するランタイムを作らずに、標準の SDK の一覧を読み込む。
+///
+/// 実行後に終了するメタデータ照会コマンドは、Windows の非対話型
+/// セッションでも使用できる。一方、`serve`、MCP、SDK の直接生成では、
+/// 引き続きデスクトップ操作を受け付ける前に安全側の判定で停止する。
 fn inspect_tools_without_runtime() -> serde_json::Value {
     cua_driver_sdk::CuaDriver::inspect_host_tools(cua_driver_sdk::DriverHostOptions {
         cursor: cursor_overlay::CursorConfig {
@@ -281,6 +309,8 @@ fn test_runtime_lock() -> &'static tokio::sync::Mutex<()> {
 fn run_mcp_direct(compatibility_mode: bool) -> anyhow::Result<()> {
     // Validate immutable process policy before platform initialization. The
     // adapter repeats this check before reading stdin as defense in depth.
+    // プラットフォームの初期化前に、不変のプロセスポリシーを検証する。
+    // 多層防御のため、アダプターも標準入力を読む前にこの検証を繰り返す。
     cua_driver_core::authorization::validate_startup_authorization()?;
     cua_driver_core::policy::validate_configured_policy()?;
     let cursor = cursor_overlay::CursorConfig::from_args();
@@ -331,6 +361,7 @@ fn mcp_uses_direct_runtime_for(
     }
     if macos {
         // Preserve LaunchServices/TCC attribution for normal macOS clients.
+        // 通常の macOS クライアントでは、LaunchServices と TCC の責任主体を保持する。
         Ok(false)
     } else {
         Ok(socket.is_none())
@@ -372,6 +403,7 @@ mod mcp_runtime_selection_tests {
 }
 
 // ── macOS entry-point ─────────────────────────────────────────────────────
+// macOS のエントリーポイント。
 
 #[cfg(target_os = "macos")]
 fn main() {
@@ -404,6 +436,9 @@ fn main() {
             // AppKit's event loop is process-long. This directly supervised
             // child has no reusable endpoint, so protocol completion owns the
             // worker process lifetime.
+            // AppKit のイベントループはプロセスが存在する間ずっと続く。
+            // 直接監督されるこの子には再利用可能なエンドポイントがないため、
+            // ワーカープロセスの寿命はプロトコルの完了時点で決まる。
             std::process::exit(code);
         });
         if initialized_rx.recv().unwrap_or(false) && platform_macos::session::has_graphic_access() {
@@ -427,6 +462,8 @@ fn main() {
     // ── CLI subcommand dispatch ──────────────────────────────────────────────
     // Handled before AppKit init so `list-tools` / `describe` / `call` exit
     // cleanly without starting the overlay or NSApplication.
+    // CLI サブコマンドの振り分け。AppKit の初期化前に処理し、`list-tools`、`describe`、
+    // `call` がオーバーレイや NSApplication を起動せず終了できるようにする。
     let command = cli::parse_command();
     if !telemetry::is_wrapped_cli_child() && !matches!(&command, cli::Command::Telemetry(_)) {
         telemetry::spawn_first_run_registration_worker();
@@ -449,6 +486,8 @@ fn main() {
         cli::Command::Manifest { pretty } => {
             // Surface 8: machine-readable CLI manifest. Read-only — no
             // registry build needed, no daemon contact.
+            // Surface 8 の機械判読可能な CLI マニフェスト。読み取り専用なので
+            // レジストリの構築もデーモンへの問い合わせも不要。
             cli::run_manifest(pretty);
         }
         cli::Command::Call {
@@ -501,6 +540,8 @@ fn main() {
             // Long-running daemon — kick off the background update check
             // before any blocking work so the banner can land on stderr
             // early in the serve lifecycle.
+            // 常駐デーモンでは、ブロッキング処理に入る前にバックグラウンドで更新確認を開始する。
+            // serve のライフサイクルの早い段階で標準エラーにバナーを出せるようにするためである。
             version_check::maybe_announce_update();
             let pip_cfg = match pip_preview::default_config_path() {
                 Some(p) => pip_preview::PipConfig::from_args_and_file(&p),
@@ -512,6 +553,11 @@ fn main() {
             // loop must run HERE. The MCP proxy never renders, so the daemon
             // owns every cursor command and window. Init the channel before spawning
             // the serve thread so `run_on_main_thread()` always finds it ready.
+            // エージェントカーソルのオーバーレイ。クリックや AX の押下を実際に行うのは
+            // デーモンなので、オーバーレイの NSWindow と描画ループもここで動かす必要がある。
+            // MCP プロキシは描画せず、カーソルに関するすべてのコマンドとウィンドウは
+            // デーモンが所有する。`run_on_main_thread()` から必ず準備済みのチャネルを
+            // 参照できるよう、serve のスレッドを起動する前にチャネルを初期化する。
             let cursor_cfg = cursor_overlay::CursorConfig::from_args();
 
             // Honour the compat flag forwarded by the MCP proxy
@@ -519,6 +565,10 @@ fn main() {
             // --claude-code-computer-use-compat`). The Serve arm is the daemon
             // the proxy talks to, so without this the proxy path always served
             // the full screenshot tool regardless of the client's request.
+            // MCP プロキシが渡した互換フラグを反映する（launch_daemon_and_wait が
+            // `serve --claude-code-computer-use-compat` を渡す）。Serve 分岐はプロキシの
+            // 接続先デーモンである。これがないと、プロキシ経由ではクライアント側の要求に
+            // かかわらず、常に通常の全機能版のスクリーンショットツールを提供していた。
             let driver = match build_driver(
                 cursor_cfg.clone(),
                 claude_code_compat,
@@ -554,6 +604,22 @@ fn main() {
             // `reexec_self()` execvp's the whole daemon — the socket
             // re-binds fast on restart (run_serve unlinks the stale socket
             // file first) and stabilizes once the grant sticks.
+            // ブロッキングする権限チェックを実行する前に、
+            // バックグラウンドスレッドでまず Unix ソケットをバインドする（#1761）。
+            //
+            // Qwen バンドルに許可が付与されていない間、権限チェックの `wait_for_grants` は待機する。
+            // 利用者が許可するか期限が来るまで、同意を求めて再実行する。ソケットの起動をその後にすると、
+            // 初回は数分間もソケットが現れず、`open -n -g -a QwenCuaDriver --args serve`（正しい TCC の
+            // 責任主体で起動する経路）経由で起動した `permissions grant` や MCP クライアントは、
+            // 保留中の状態を表示するためにデーモンへ接続することすらできない。ソケットを
+            // 先にバインドすれば、権限チェックの進行中も約1秒でデーモンに接続できる。
+            //
+            // Unix ソケットと tokio の接続受け付けループはメインスレッドを必要としないため、
+            // serve はバックグラウンドスレッドで動く。権限チェックはメインスレッドに残す。
+            // プロンプト用 API（`request_accessibility` と `request_screen_recording`）と NSPanel は
+            // メインスレッドで動かす必要があるためである。許可されると権限チェックの
+            // `reexec_self()` が execvp でデーモン全体を置き換える。再起動時には run_serve が
+            // まず古いソケットファイルを取り除き、すぐに再バインドし、許可が定着すると安定する。
             let serve_handle = std::thread::Builder::new()
                 .name("cua-serve".into())
                 .spawn(move || {
@@ -573,6 +639,12 @@ fn main() {
             // and the daemon continues to serve — individual tool calls
             // will then fail with the underlying TCC error, mirroring
             // Swift's "user closed the panel" fallback.
+            // この時点でソケットをバインド中、またはすでに
+            // バインド済み。権限チェックの間もデーモンに接続できる。
+            //
+            // 許可されないまま期限が来た場合などは失敗をログに記録し、デーモンは
+            // サービスを継続する。個別のツール呼び出しは元の TCC エラーで失敗する。
+            // Swift 版で利用者がパネルを閉じた場合の動作に合わせている。
             let gate_result = platform_macos::permissions::run_if_needed_with_observer(
                 gate_opts,
                 |progress, context| match progress {
@@ -619,6 +691,11 @@ fn main() {
             // PiP needs the AppKit main run loop to process the
             // dispatch_async_f calls that push frames into NSImageView;
             // Both UI surfaces share AppKit's main-thread event loop.
+            // デーモンのためにメインスレッドを存続させる。
+            //
+            // PiP は NSImageView にフレームを渡す dispatch_async_f の
+            // 呼び出しを処理するため、AppKit のメインランループを必要とする。
+            // 二つの UI は AppKit のメインスレッドのイベントループを共有する。
             if (pip_cfg.enabled || cursor_cfg.enabled)
                 && platform_macos::session::has_graphic_access()
             {
@@ -677,6 +754,9 @@ fn main() {
             // background "new version available?" check so the banner
             // can land on stderr if the user is on an outdated install.
             // Skip the banner in --json mode so output stays parseable.
+            // 長時間動く対話型のエントリーポイントでは、インストール済みバージョンが古いとき
+            // に標準エラーへバナーを出せるよう、新しいバージョンの有無をバックグラウンドで
+            // 確認し始める。--json モードは解析可能な出力を保つため、バナーを省く。
             if !json {
                 version_check::maybe_announce_update();
             }
@@ -719,6 +799,8 @@ fn main() {
             let startup_started = std::time::Instant::now();
             // Long-running MCP proxy — kick off the background update check
             // before connecting to or launching the daemon.
+            // 常駐する MCP プロキシでは、デーモンに接続または
+            // 起動する前に、バックグラウンドで更新確認を開始する。
             version_check::maybe_announce_update();
             let result = match mcp_uses_direct_runtime(socket.as_deref(), direct) {
                 Ok(true) => {
@@ -762,6 +844,7 @@ fn main() {
 }
 
 // ── Non-macOS entry-point ─────────────────────────────────────────────────
+// macOS 以外のエントリーポイント。
 
 #[cfg(not(target_os = "macos"))]
 fn main() -> anyhow::Result<()> {
@@ -790,6 +873,9 @@ fn main() -> anyhow::Result<()> {
     // These commands create their own tokio runtimes internally, so they must
     // run on a plain OS thread — not inside a #[tokio::main] context which
     // would cause nested block_on panics.
+    // CLI サブコマンドの振り分け。これらのコマンドは内部で独自の tokio ランタイムを
+    // 作るため、通常の OS スレッドで動かす必要がある。#[tokio::main] の
+    // コンテキスト内で実行すると block_on が入れ子になってパニックする。
     let command = cli::parse_command();
     if !telemetry::is_wrapped_cli_child() && !matches!(&command, cli::Command::Telemetry(_)) {
         telemetry::spawn_first_run_registration_worker();
@@ -816,6 +902,7 @@ fn main() -> anyhow::Result<()> {
         cli::Command::Manifest { pretty } => {
             // Surface 8: machine-readable CLI manifest. Read-only — no
             // registry build needed.
+            // Surface 8 の機械判読可能な CLI マニフェスト。読み取り専用でレジストリの構築は不要。
             cli::run_manifest(pretty);
             return Ok(());
         }
@@ -852,13 +939,19 @@ fn main() -> anyhow::Result<()> {
             );
             // Long-running daemon — kick off the background update check
             // before any blocking work so the banner can land on stderr.
+            // 常駐デーモンでは、標準エラーにバナーを出せるよう、
+            // ブロッキング処理に入る前にバックグラウンドの更新確認を開始する。
             version_check::maybe_announce_update();
             // The Rust permissions gate is macOS-only (TCC concept).
             // On Windows / Linux the flag is silently accepted for
             // CLI uniformity and ignored. The Claude-Code compat screenshot
             // surface is accepted on every platform for CLI uniformity.
+            // Rust 実装の権限チェックは macOS 固有の TCC のためのもの。CLI をプラットフォーム間で
+            // そろえるために、Windows と Linux もこのフラグを受け付けるが、そのまま無視する。
+            // Claude Code 互換のスクリーンショット機能は同じ理由ですべてのプラットフォームが受け付ける。
             let _ = no_permissions_gate;
             // Serve mode needs the cursor overlay just like MCP mode.
+            // Serve モードでも MCP モードと同様にカーソルオーバーレイが必要。
             let cursor_cfg = cursor_overlay::CursorConfig::from_args();
             let driver = build_driver(
                 cursor_cfg,
@@ -868,6 +961,7 @@ fn main() -> anyhow::Result<()> {
             let sp = socket.unwrap_or_else(serve::default_socket_path);
             let pid_path = serve::default_pid_file_path();
             // run_serve_cmd builds its own runtime; must run on a fresh thread.
+            // run_serve_cmd は独自のランタイムを構築するため、新しいスレッドで実行する必要がある。
             std::thread::spawn(move || {
                 serve::run_serve_cmd(driver, &sp, Some(&pid_path));
             })
@@ -933,6 +1027,8 @@ fn main() -> anyhow::Result<()> {
             // Long-running interactive entry point — kick off the
             // background update check so the banner can land on stderr.
             // Skip the banner in --json mode so output stays parseable.
+            // 長時間動く対話型のエントリーポイントでは、標準エラーにバナーを出せるようバックグラウンドで
+            // 更新確認を開始する。--json モードは解析可能な出力を保つため、バナーを省く。
             if !json {
                 version_check::maybe_announce_update();
             }
@@ -981,6 +1077,8 @@ fn main() -> anyhow::Result<()> {
             let startup_started = std::time::Instant::now();
             // Long-running MCP proxy — kick off the background update check
             // before connecting to the daemon.
+            // 常駐する MCP プロキシでは、デーモンに接続する
+            // 前にバックグラウンドで更新確認を開始する。
             version_check::maybe_announce_update();
             let result = match mcp_uses_direct_runtime(socket.as_deref(), direct) {
                 Ok(true) => {

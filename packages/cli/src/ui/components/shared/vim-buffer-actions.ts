@@ -109,7 +109,7 @@ export function applyVimAction<T extends TextBufferGeometry>(
           const currentLine = lines[endRow] || '';
           const wordEnd = findWordEndInLine(currentLine, endCol);
           if (wordEnd !== null) {
-            endCol = wordEnd + 1; // Include the character at word end
+            endCol = wordEnd + 1; // Include the character at word end（単語の末尾の文字も含める。）
           } else {
             endCol = cpLen(currentLine);
           }
@@ -173,8 +173,11 @@ export function applyVimAction<T extends TextBufferGeometry>(
         const wordEnd = findNextWordAcrossLines(lines, row, col, false);
         if (wordEnd) {
           endRow = wordEnd.row;
-          endCol = wordEnd.col + 1; // Include the character at word end
+          endCol = wordEnd.col + 1; // Include the character at word end（単語の末尾の文字も含める。）
           // For next iteration, move to start of next word
+          //
+          // 日本語
+          // 次の反復に備えて、次の単語の先頭へ移動する。
           if (i < count - 1) {
             const nextWord = findNextWordAcrossLines(
               lines,
@@ -195,6 +198,9 @@ export function applyVimAction<T extends TextBufferGeometry>(
       }
 
       // Ensure we don't go past the end of the last line
+      //
+      // 日本語
+      // 最終行の末尾を越えないようにする。
       if (endRow < lines.length) {
         const lineLen = cpLen(lines[endRow] || '');
         endCol = Math.min(endCol, lineLen);
@@ -240,7 +246,7 @@ export function applyVimAction<T extends TextBufferGeometry>(
 
       // Adjust cursor position
       const newCursorRow = Math.min(cursorRow, newLines.length - 1);
-      const newCursorCol = 0; // Vim places cursor at beginning of line after dd
+      const newCursorCol = 0; // Vim places cursor at beginning of line after dd（Vim は dd の後にカーソルを行頭に置く。）
 
       return {
         ...nextState,
@@ -554,10 +560,16 @@ export function applyVimAction<T extends TextBufferGeometry>(
           newCol--;
         } else if (newRow > 0) {
           // Move to end of previous line
+          //
+          // 日本語
+          // 前の行の末尾へ移動する。
           newRow--;
           const prevLine = lines[newRow] || '';
           const prevLineLength = cpLen(prevLine);
           // Position on last character, or column 0 for empty lines
+          //
+          // 日本語
+          // 行の最後の文字にカーソルを置く。空行なら列 0 に置く。
           newCol = prevLineLength === 0 ? 0 : prevLineLength - 1;
         }
       }
@@ -583,6 +595,9 @@ export function applyVimAction<T extends TextBufferGeometry>(
         // For empty lines, stay at column 0; for non-empty lines, don't go past last character
         if (lineLength === 0) {
           // Empty line - try to move to next line
+          //
+          // 日本語
+          // 空行にいるので次の行への移動を試す。
           if (newRow < lines.length - 1) {
             newRow++;
             newCol = 0;
@@ -591,6 +606,9 @@ export function applyVimAction<T extends TextBufferGeometry>(
           newCol++;
 
           // Skip over combining marks - don't let cursor land on them
+          //
+          // 日本語
+          // カーソルが結合文字の上に止まらないよう、その文字を飛ばす。
           const currentLinePoints = toCodePoints(currentLine);
           while (
             newCol < currentLinePoints.length &&
@@ -601,6 +619,9 @@ export function applyVimAction<T extends TextBufferGeometry>(
           }
         } else if (newRow < lines.length - 1) {
           // At end of line - move to beginning of next line
+          //
+          // 日本語
+          // 行末なら次の行の先頭へ移動する。
           newRow++;
           newCol = 0;
         }
@@ -664,6 +685,9 @@ export function applyVimAction<T extends TextBufferGeometry>(
           col = nextWord.col;
         } else {
           // No more words to move to
+          //
+          // 日本語
+          // 移動先となる単語はもうない。
           break;
         }
       }
@@ -776,6 +800,9 @@ export function applyVimAction<T extends TextBufferGeometry>(
 
     case 'vim_insert_at_cursor': {
       // Just return state - mode change is handled elsewhere
+      //
+      // 日本語
+      // モード変更は別で処理するため、ここでは状態をそのまま返す。
       return state;
     }
 
@@ -796,6 +823,9 @@ export function applyVimAction<T extends TextBufferGeometry>(
       const nextState = prepareEdit(state);
 
       // Insert newline at end of current line
+      //
+      // 日本語
+      // 現在の行の末尾に改行を挿入する。
       const endOfLine = cpLen(lines[cursorRow] || '');
       return replaceRangeInternal(
         nextState,
@@ -812,6 +842,9 @@ export function applyVimAction<T extends TextBufferGeometry>(
       const nextState = prepareEdit(state);
 
       // Insert newline at beginning of current line
+      //
+      // 日本語
+      // 現在の行の先頭に改行を挿入する。
       const resultState = replaceRangeInternal(
         nextState,
         cursorRow,
@@ -822,6 +855,9 @@ export function applyVimAction<T extends TextBufferGeometry>(
       );
 
       // Move cursor to the new line above
+      //
+      // 日本語
+      // 上にできた新しい行へカーソルを移す。
       return {
         ...resultState,
         cursorRow,
@@ -846,6 +882,9 @@ export function applyVimAction<T extends TextBufferGeometry>(
       let col = 0;
 
       // Find first non-whitespace character using proper Unicode handling
+      //
+      // 日本語
+      // Unicode を正しく扱い、行頭側の最初の空白以外の文字を探す。
       const lineCodePoints = toCodePoints(currentLine);
       while (col < lineCodePoints.length && /\s/.test(lineCodePoints[col])) {
         col++;
@@ -883,6 +922,9 @@ export function applyVimAction<T extends TextBufferGeometry>(
       let col = 0;
 
       // Find first non-whitespace character using proper Unicode handling
+      //
+      // 日本語
+      // Unicode を正しく扱い、行頭側の最初の空白以外の文字を探す。
       const lineCodePoints = toCodePoints(currentLine);
       while (col < lineCodePoints.length && /\s/.test(lineCodePoints[col])) {
         col++;
@@ -931,6 +973,9 @@ export function applyVimAction<T extends TextBufferGeometry>(
 
     case 'vim_escape_insert_mode': {
       // Move cursor left if not at beginning of line (vim behavior when exiting insert mode)
+      //
+      // 日本語
+      // 行頭にいない場合は、Vim で挿入モードを抜けるときと同じくカーソルを左に移す。
       const { cursorCol } = state;
       const newCol = cursorCol > 0 ? cursorCol - 1 : 0;
 
@@ -943,6 +988,9 @@ export function applyVimAction<T extends TextBufferGeometry>(
 
     default: {
       // This should never happen if TypeScript is working correctly
+      //
+      // 日本語
+      // TypeScript が正しく機能していれば、ここには到達しない。
       assumeExhaustive(action);
       return state;
     }

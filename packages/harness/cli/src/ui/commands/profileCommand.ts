@@ -108,6 +108,7 @@ export const profileCommand: SlashCommand = {
 
         // log start/stop/once: still accepted for backward compat but
         // intentionally hidden from usage strings.
+        // log の start/stop/once は後方互換性のため受け付けるが、使い方の説明には載せない。
         case 'log stop': {
           if (!profiler.isLightweightLoggingActive()) {
             return msg('warning', 'Lightweight profile logging is not active.');

@@ -5,6 +5,8 @@ const LAUNCH_LOOKUP_BUDGET: Duration = Duration::from_secs(1);
 pub(crate) fn lookup_deadline(readiness_deadline: Option<Instant>) -> Option<Instant> {
     // Both App selection and raw AX observations construct readiness from the
     // same observation start. Preserve that anchor across native consumers.
+    // アプリの選択処理と直接の AX 観測は、同じ観測開始時刻を基準に
+    // 準備状態を組み立てる。ネイティブの利用側でも、この基準時刻を引き継ぐ。
     readiness_deadline?
         .checked_sub(cua_driver_core::tool::AX_READINESS_BUDGET)?
         .checked_add(LAUNCH_LOOKUP_BUDGET)

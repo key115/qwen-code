@@ -1,6 +1,6 @@
 package com.alibaba.qwen.code.daemon;
 
-/** Complete collected assistant text and its reliable terminal. */
+/** Complete collected assistant text and its reliable terminal. （収集したアシスタントのテキスト全文と、対応が確認できた終了イベント。） */
 public final class PromptTextResult {
     private final String text;
     private final PromptTerminal terminal;

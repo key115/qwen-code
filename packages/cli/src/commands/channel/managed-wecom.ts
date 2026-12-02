@@ -16,6 +16,11 @@ import { createManagedChannelCommand } from './managed-channel-command.js';
 // through the control plane and sends the receipted replies back. Both
 // directions ride the SDK WebSocket, so there is no egress proxy to resolve
 // (the Legacy WeCom channel has none either).
+// 管理対象経路の WeCom インテリジェントボット用アダプター。
+// 明示的に選ぶ実験的な入口で、qwen channel start から自動で選ばれず、モデルも動かさない。
+// 受信したボットメッセージを制御プレーン経由で登録先の Session に送り、受領確認付きの返信を返す。
+// 送受信とも SDK の WebSocket を使うので送信用プロキシの解決は不要。
+// 従来の WeCom チャネルも同様。
 
 export const managedWecomCommand = createManagedChannelCommand({
   command: 'managed-wecom <name>',

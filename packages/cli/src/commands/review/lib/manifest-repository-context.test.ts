@@ -40,6 +40,10 @@ function temp(): string {
 // Deleting one tree is tens of thousands of unlinks, which has blown past
 // the default 10s hook timeout on a loaded CI runner — give the teardown
 // the time it needs rather than failing a green suite on cleanup.
+// テスト用に1万6千項目のツリーを複数作り、除外対象のテストでは10個を重ねる。
+// afterAll まで残すとファイル全体の実行中に約16万4千の inode を占め、共有のセルフホスト環境では並行ジョブの一時ファイルと重なって ENOSPC が起きた。
+// 各テストの後で削除し、同時に保持する大きなツリーを一つに抑える。
+// 削除には数万回の unlink が必要で、混雑したCIでは既定の後処理10秒を超えたため、検査自体が成功したのに後始末で失敗しないよう時間を確保する。
 afterEach(() => {
   for (const root of worktrees) {
     rmSync(root, { recursive: true, force: true });
@@ -128,6 +132,8 @@ describe('manifest repository context provider', () => {
   it('attaches nothing for an empty change set', () => {
     // `[].some(...)` is false, so no rule matches an empty diff — pinning the
     // filter against a `.every` mutation, under which EVERY rule matches.
+    // 空配列の some は偽なので、差分が空ならどの規則も一致しない。
+    // every に置き換えてすべての規則が一致するような変更を検出する。
     const worktree = temp();
     const content = manifest({
       rules: [{ paths: ['**'], requiredAgents: ['test-matrix'] }],
@@ -176,6 +182,8 @@ describe('manifest repository context provider', () => {
     // adversarial manifests. Nothing else compensates: `paths: []` passes
     // the array validator and contributes nothing to the total-`paths` cap,
     // so an unbounded rule count would walk the full per-rule loop.
+    // MAX_RULES は信頼しないマニフェストを解析する際の時間・メモリの上限で、他に代わりの制限はない。
+    // paths が空配列でも配列検証を通り、パスの総数にも加わらないので、規則数を制限しなければすべての規則に対するループが回る。
     expect(() =>
       provide(
         temp(),
@@ -188,6 +196,8 @@ describe('manifest repository context provider', () => {
   it('fails closed when the total paths globs outgrow the matching bound', () => {
     // The rule filter tests every changed path against every `paths` glob,
     // so the total across rules — not each rule's array — is capped.
+    // 規則の選択は変更パスごとに各 paths の glob と照合する。
+    // 上限は各規則の配列だけでなく、全規則の合計に設ける。
     const worktree = temp();
     const rules = [
       { paths: Array.from({ length: 256 }, (_, index) => `area-${index}.ts`) },
@@ -201,6 +211,7 @@ describe('manifest repository context provider', () => {
   it('fails closed when merged fields or glob lists outgrow the wire bound', () => {
     const worktree = temp();
     // Every single rule honors the 256-item bound; the MERGE does not.
+    // 個々の規則はすべて256件の上限内だが、まとめた結果は超えている。
     expect(() =>
       provide(
         worktree,
@@ -244,6 +255,8 @@ describe('manifest repository context provider', () => {
     ).toThrow('verificationNotes exceeds limit');
     // The merged `relatedPaths` pattern list is capped BEFORE any scan, or a
     // max-cardinality manifest stalls expansion for minutes.
+    // relatedPaths のパターンを統合した一覧には走査前に上限を適用する。
+    // そうしないと最大数の項目を持つマニフェストの展開が何分も止まる。
     expect(
       () =>
         provide(
@@ -270,6 +283,8 @@ describe('manifest repository context provider', () => {
         ),
       // Distinct from the resolved-files cap in the expansion: the operator
       // must be able to tell whether to trim the glob list or the globs.
+      // 展開後のファイル数の上限とは別の制限。
+      // glob の個数を減らすべきか、個々の glob の対象を絞るべきかを利用者に区別できるようにする。
     ).toThrow('relatedPaths glob list exceeds limit');
   });
 
@@ -278,6 +293,8 @@ describe('manifest repository context provider', () => {
     // recursion; without rejecting these at validation, a pattern ROOTED
     // below a skipped tree bypasses it through the scan roots (and can
     // exhaust the entry ceiling mid-scan on an installed checkout).
+    // 再帰中に見つけた項目には除外ディレクトリに入らない条件が効くが、除外先の内部を起点とするパターンは走査開始時にその検査を通らない。
+    // 検証段階でも拒否しないと、依存導入済みのチェックアウトで途中で訪問項目数の上限に達し得る。
     const worktree = temp();
     const content = (paths: string[], relatedPaths: string[]) =>
       manifest({ rules: [{ paths, relatedPaths }] });
@@ -325,12 +342,15 @@ describe('manifest repository context provider', () => {
 
   // A backslash is a path separator on Windows, so the POSIX-only filename
   // shapes this guards against cannot exist there.
+  // Windows ではバックスラッシュがパス区切りなので、ここで対象にする POSIX 固有のファイル名は作れない。
   it.skipIf(process.platform === 'win32')(
     'skips related files with POSIX-legal unsafe name bytes',
     () => {
       // A backslash and a control character are legal filename bytes on
       // POSIX; such files must be skipped rather than failing validation
       // for the whole review.
+      // バックスラッシュや制御文字も POSIX のファイル名としては正当である。
+      // 特殊な一つの名前でレビュー全体の検証を失敗させず、該当ファイルだけ飛ばす。
       const worktree = temp();
       write(join(worktree, 'src', 'safe.ts'));
       write(join(worktree, 'src', 'foo\\bar.ts'));
@@ -364,6 +384,9 @@ describe('manifest repository context provider', () => {
       // Without the skip this installed-shape tree exceeds the visited-entry
       // ceiling mid-scan; with it, only source entries count. Every member of
       // the skip set is pinned, or removing any single one ships green.
+      // 依存を導入した状態に似せたこのツリーは、除外しなければ走査中に訪問項目数の上限を超える。
+      // 除外すればソースに関係する項目だけが数えられる。
+      // 集合からどの1件を削っても検出できるように、全メンバーを検査する。
       const worktree = temp();
       write(join(worktree, 'src', 'keep.ts'));
       const skipped = join(worktree, 'src', name);
@@ -392,6 +415,9 @@ describe('manifest repository context provider', () => {
     // 256, where a `>` → `>=` regression would fail a legal manifest
     // closed at the source's own calibration point. 255 wildcard matches
     // plus one static entry also exercise the cap check in BOTH branches.
+    // 拒否側は257件、受理側は境界の256件を検査する。
+    // 比較が大なりから以上に変わり、想定どおりの上限に達した有効なマニフェストが拒否されるのを検出する。
+    // ワイルドカード255件と固定パス1件なので、両分岐の件数検査を通る。
     const worktree = temp();
     const source = join(worktree, 'src');
     mkdirSync(source);
@@ -419,6 +445,8 @@ describe('manifest repository context provider', () => {
     // The reject side pins 16,385 entries; this accept pin visits exactly
     // MAX_GLOB_CANDIDATES. Empty directories count as entries too; the
     // scan root itself does not.
+    // 拒否側は16,385項目を取り、受理側は MAX_GLOB_CANDIDATES ちょうどの項目を訪問する。
+    // 空ディレクトリも1件に数えるが、走査のルート自身は数えない。
     const worktree = temp();
     const source = join(worktree, 'src');
     mkdirSync(source);
@@ -459,6 +487,8 @@ describe('manifest repository context provider', () => {
     // 256 wildcard matches sit exactly at the bound, then a static root adds
     // one more — the static-file branch enforces the same cap the directory
     // branch does, or the wire validator reports a schema shape error instead.
+    // ワイルドカード256件で上限に達し、固定パスのルートでもう1件加わる。
+    // 固定ファイルの分岐にもディレクトリと同じ上限を設けなければ、後の転送形式の検証器がスキーマの形の誤りとして報告してしまう。
     const worktree = temp();
     const source = join(worktree, 'src');
     mkdirSync(source);
@@ -528,6 +558,7 @@ describe('manifest repository context provider', () => {
   it('counts a subsumed subtree against the scan bound only once', () => {
     // Double-scanning this tree against the shared counter visits ~2x8194
     // entries and fails a legal manifest closed at half the tree.
+    // このツリーを共通のカウンターで二度走査すると、訪問数は約8,194の2倍になり、有効なマニフェストがツリー半分の大きさで拒否される。
     const worktree = temp();
     const api = join(worktree, 'docs', 'api');
     mkdirSync(api, { recursive: true });
@@ -555,6 +586,8 @@ describe('manifest repository context provider', () => {
     // The manifest is human-authored: only uniqueness is enforced there; the
     // provider sorts before the wire format's strict sorted-and-unique
     // validator sees the result.
+    // マニフェストは人が書くので、入力では重複がないことだけを求める。
+    // 提供側でソートしてから、ソート済みかつ一意を厳密に求める転送形式の検証器へ渡す。
     const worktree = temp();
     write(join(worktree, 'src', 'a.ts'));
     write(join(worktree, 'src', 'b.ts'));
@@ -577,6 +610,9 @@ describe('manifest repository context provider', () => {
     // (OVER the cap) and 3 post-dedup (under it). A cap-before-dedup
     // regression throws here; under it, two matching rules sharing one
     // 200-pattern list would reject a legal, human-authored manifest.
+    // 128規則が同じ三つのパターンを含み、重複除去前は384件で上限超、除去後は3件で上限内。
+    // 重複を除く前に上限を適用するようになると例外が出る。
+    // 同じ200パターンの一覧を共有する二規則まで、人が書いた有効なマニフェストなのに拒否されてしまう。
     const worktree = temp();
     for (let index = 0; index < 5; index++) {
       write(join(worktree, 'src', `${index}.ts`));
@@ -600,6 +636,10 @@ describe('manifest repository context provider', () => {
     // to run but maximal in charged segments, so the budget trips — with
     // the scan-limit wording — long before the entry cap does, pinning
     // the accounting without a minutes-long memo explosion.
+    // 訪問項目数の上限は個数に対して働く。
+    // 各候補の照合には、メモ化された各試行ごとにパターンとパスの各要素数の積に応じた別の負担がある。
+    // 固定文字列の要素を深くつなげると、実際の試行を速く保ちつつ計上要素を増やせる。
+    // 項目数より先に作業量の上限の診断が出ることを、メモの増加で何分もかけずに確かめる。
     const worktree = temp();
     let directory = join(worktree, 'x');
     for (let level = 0; level < 198; level++) {
@@ -651,6 +691,8 @@ describe('manifest repository context provider', () => {
   it('resolves a top-level static related entry as itself', () => {
     // A completely static entry can never begin with a repository-wide
     // wildcard, so the directory-prefix rule applies only to wildcard globs.
+    // 完全に固定のパスがリポジトリ全体を対象にするワイルドカードで始まることはない。
+    // ディレクトリの接頭部分を必須にするのはワイルドカードを使う glob だけ。
     const worktree = temp();
     write(join(worktree, 'package.json'), '{}');
     expect(
@@ -719,6 +761,9 @@ describe('manifest repository context provider', () => {
     // emits the directory's contents before the sibling ('eslint' sorts
     // before 'eslint.config.js'), the REVERSE of code-unit order ('.' 0x2E
     // < '/' 0x2F) — the shape the final sort exists to repair.
+    // ディレクトリ名が隣のファイル名の厳密な接頭辞である場合。
+    // 走査では eslint が eslint.config.js より先に並び、そのディレクトリの中身を先に出すが、コード単位の順序ではピリオド 0x2E がスラッシュ 0x2F より前になる。
+    // 最後のソートがこの逆転を直すことを確かめる。
     write(join(worktree, 'src', 'eslint', 'index.ts'));
     write(join(worktree, 'src', 'eslint.config.js'));
     const content = manifest({
@@ -751,6 +796,8 @@ describe('manifest repository context provider', () => {
     // manifest near the push size limits must not drive the parser's
     // memory to the heap ceiling just to reach the bounded-array
     // rejection.
+    // サイズ上限は JSON.parse より前に適用する。
+    // プッシュ上限に近いマニフェストでも、配列の上限で拒否できる段階に達する前にパーサーがヒープを使い切らないようにする。
     expect(() =>
       provide(temp(), ['src/change.ts'], 'x'.repeat(MAX_IDENTITY_BYTES + 1)),
     ).toThrow('exceeds the size limit');
@@ -761,6 +808,8 @@ describe('manifest repository context provider', () => {
     // it does not match: `matched.flatMap` rewritten to
     // `manifest.rules.flatMap` inflates every context with every rule and
     // must turn red here.
+    // 別のツリー専用の規則は、一致しないレビューに自身の項目を加えてはならない。
+    // matched.flatMap を manifest.rules.flatMap に変えてすべてのコンテキストに全規則を混ぜると、このテストが失敗する。
     const worktree = temp();
     write(join(worktree, 'docs', 'note.md'));
     const content = manifest({
@@ -784,6 +833,8 @@ describe('manifest repository context provider', () => {
     // A case-varied pattern or directory name walks into a skipped tree on
     // every platform unless membership compares case-insensitively at both
     // enforcement sites.
+    // 除外集合の照合は二つの検査箇所とも大小文字を区別しない。
+    // どちらかが区別すると、パターンやディレクトリ名の大小文字が違う際、プラットフォームを問わず除外ツリーへ入り得る。
     const worktree = temp();
     expect(() =>
       provide(
@@ -817,6 +868,8 @@ describe('manifest repository context provider', () => {
   it('skips a static related entry that is itself a symlink', () => {
     // The scan-root lstat guard needs its own pin: the recursion-level
     // dirent check never sees a symlink that IS the scan root.
+    // 走査ルートに対する lstat を別途確認する。
+    // 再帰中にディレクトリエントリを見る検査では、ルート自体がリンクである場合にそれを検知できない。
     const worktree = temp();
     write(join(worktree, 'src', 'real.ts'));
     symlinkSync('real.ts', join(worktree, 'src', 'link.ts'));
@@ -865,6 +918,8 @@ describe('manifest repository context provider', () => {
     // The per-member tests pin the set in the SHRINK direction only; this
     // pins that a name outside it stays scannable, or a perf-motivated
     // addition rejects legal manifests with every suite green.
+    // 各メンバーを検査するだけだと集合から要素を外す側の変更しか分からない。
+    // ここでは集合にない名前が走査可能なことも確認し、性能上の理由で除外を増やした際、有効なマニフェストが拒まれても全テストが通るのを防ぐ。
     const worktree = temp();
     write(join(worktree, 'build', 'gen.ts'));
     expect(
@@ -882,6 +937,8 @@ describe('manifest repository context provider', () => {
     // Two patterns sharing one static prefix scan the shared root ONCE; a
     // dedupe regression visits it per pattern and fails a legal manifest
     // closed at half the tree.
+    // 同じ固定の接頭部分を持つ二つのパターンは、そのルートを一度だけ走査する。
+    // 重複除去が壊れてパターンごとに走査すると、有効なツリーでも半分の大きさで上限を超える。
     const worktree = temp();
     const source = join(worktree, 'src');
     mkdirSync(source);
@@ -904,6 +961,8 @@ describe('manifest repository context provider', () => {
     // The subsumption filter's trailing-`/` boundary: without it `src`
     // string-prefix-matches `sr` and every related file under it is
     // silently dropped.
+    // 他のルートの配下に含まれるかを判定する際、末尾のスラッシュを境界にする。
+    // 文字列の接頭辞だけで sr と src を比較すると、関連ファイルがディレクトリごと誤って外れる。
     const worktree = temp();
     write(join(worktree, 'sr', 'a.ts'));
     write(join(worktree, 'src', 'b.ts'));
@@ -922,6 +981,8 @@ describe('manifest repository context provider', () => {
     // The filter bills the same length-based budget the expansion does: a
     // bulk change set crossed with schema-legal `paths` globs must fail
     // closed in this sibling stage too instead of stalling the step.
+    // 規則の選択でも展開側と同じ長さに基づく予算を消費する。
+    // 大量の変更とスキーマ上有効な paths の glob を掛け合わせても、長く止まるのでなく規則選択の段階でも上限で拒否する。
     const changed = Array.from(
       { length: 1024 },
       (_, index) =>
@@ -943,6 +1004,9 @@ describe('manifest repository context provider', () => {
     // a billing-multiplier or budget-halving regression fails a shape the
     // calibration admits. Every file misses every pattern, so the whole
     // budget is charged and nothing matches.
+    // 上限超過を拒否するテストに対し、こちらは各照合のパターン長とパス長の積の合計が MAX_MATCH_WORK ちょうどとなる入力を受理する。
+    // 換算係数が変わったり予算が半分になったりして、有効な上限の入力を拒まないか確かめる。
+    // どのファイルもどのパターンにも一致しないので、予算全体を消費して一致はゼロになる。
     const worktree = temp();
     const source = join(worktree, 'src');
     mkdirSync(source);
@@ -977,6 +1041,8 @@ describe('manifest repository context provider', () => {
     // The prefix scanner must STOP at `?`: a break-condition regression
     // makes the scan root the literal `src/a?c`, which does not exist, and
     // the rule silently attaches nothing.
+    // 固定の接頭部分の走査は疑問符で止める。
+    // ここを過ぎると存在しない文字列どおりの src/a?c が走査ルートになり、何も付け加えないまま規則の対象が消える。
     const worktree = temp();
     write(join(worktree, 'src', 'a1c', 'x.ts'));
     write(join(worktree, 'src', 'a2c', 'y.ts'));
@@ -994,6 +1060,8 @@ describe('manifest repository context provider', () => {
   // Permission-based failure injection is meaningless where permission bits
   // do not bind: root with its DAC capabilities ignores them, and chmod(0)
   // does not block reads on Windows.
+  // パーミッションビットで読み取りを制限できない環境で、権限による失敗を再現しても意味がない。
+  // DAC の権限を持つ root はビットを無視でき、Windows で chmod(0) を使っても読み取りは止まらない。
   const permissionBitsIgnored = !arePermissionBitsEnforced();
 
   it.skipIf(permissionBitsIgnored)(
@@ -1002,6 +1070,8 @@ describe('manifest repository context provider', () => {
       // An unreadable subtree must fail the review closed, the way the
       // identity reader does — silently omitting it degrades the scan into
       // a complete-looking result with a hole in it.
+      // 実在しても読めないサブツリーは、識別ファイルの読み取りと同様、レビューを失敗させる。
+      // 黙って省くと、実際には抜けがあるのに走査が完全に見えてしまう。
       const worktree = temp();
       write(join(worktree, 'src', 'safe.ts'));
       const locked = join(worktree, 'src', 'locked');

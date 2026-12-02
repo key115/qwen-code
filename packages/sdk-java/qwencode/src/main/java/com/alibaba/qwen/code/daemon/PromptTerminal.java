@@ -2,7 +2,7 @@ package com.alibaba.qwen.code.daemon;
 
 import java.util.Map;
 
-/** A reliable terminal event correlated to an admitted prompt. */
+/** A reliable terminal event correlated to an admitted prompt. （受け付けられたプロンプトとの対応が確認できた、確実な終了イベント。） */
 public final class PromptTerminal {
     public enum Kind {
         COMPLETE,

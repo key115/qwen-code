@@ -160,6 +160,16 @@ public final class RocketMqEventClients {
             // one leaves the others on the topic remedy. A type conflict
             // arrives as a BadRequestException instead; naming mqadmin here
             // would send an operator to reconfigure a correct topic.
+            //
+            // 日本語
+            // 書き込みに失敗した層はトピックのメッセージタイプより下にある。ディスクの満杯、
+            // ストアの停止・タイムアウト、HA のフェイルオーバー、上流から応答を
+            // 得られないプロキシーなどが該当する。50400 はプロキシーが応答したこと
+            // しか示さず、Broker に到達できたとは報告できない。これらの型は
+            // ClientException を親とする兄弟型なので、どれか 1
+            // つだけを扱うと残りにはトピックの設定変更を案内してしまう。
+            // タイプの競合なら BadRequestException になる。
+            // ここで mqadmin を案内すると運用者に正しいトピックを再設定させることになる。
             throw new IllegalStateException("the event-transport broker"
                     + " could not write the probe message to topic " + topic
                     + ": check the broker's disk space, message store and HA"
@@ -172,6 +182,12 @@ public final class RocketMqEventClients {
             // saying no for its own reasons, so mqadmin updateTopic would be
             // a no-op. 42901 is the sharpest case: the probe's lite topic
             // already exists, and an exhausted quota is not a missing one.
+            //
+            // 日本語
+            // フロー制御、LiteTopic のクォータ、ACL による拒否はいずれも
+            // Broker 自身の制限によるもので、mqadmin updateTopic では
+            // 解消しない。特に 42901 では、チェック用の LiteTopic は
+            // すでに存在する。クォータの枯渇とトピックの不在を区別する。
             throw new IllegalStateException("the event-transport broker"
                     + " answered and refused the probe message to topic "
                     + topic + ": check the broker's quota, flow control and"

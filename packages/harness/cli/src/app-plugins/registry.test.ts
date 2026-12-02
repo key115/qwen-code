@@ -12,6 +12,7 @@ import { CommandKind, type SlashCommand } from '../ui/commands/types.js';
 import { MockTool } from '../../../core/src/test-utils/mock-tool.js';
 
 // Use the real Core registry without importing the unrelated Core services.
+// 無関係な Core のサービスは読み込まず、本物の Core レジストリを使う。
 vi.mock('@qwen-code/core', async () => ({
   ...(await import('../../../core/src/builtin-plugins/registry.js')),
   runLogger: { warn: vi.fn() },
@@ -88,6 +89,7 @@ it('keeps terminal help available before initialization and shares the Core life
   expect(getAppPluginTools()).toEqual([tool]);
 
   // Contributions are read again, rather than cached at initialization.
+  // 提供項目を初期化時にキャッシュせず、再度読み出す。
   slashCommands = [];
   expect(getAppPluginSlashCommands()).toEqual([]);
   slashCommands = [

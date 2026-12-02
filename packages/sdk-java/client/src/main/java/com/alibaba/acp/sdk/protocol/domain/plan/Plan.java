@@ -8,6 +8,7 @@ public class Plan extends Meta {
     private List<PlanEntry> entries;
 
     // Getters and setters
+    // ゲッターとセッター
     public List<PlanEntry> getEntries() {
         return entries;
     }

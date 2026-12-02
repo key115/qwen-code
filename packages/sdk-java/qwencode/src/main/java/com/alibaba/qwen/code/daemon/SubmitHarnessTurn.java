@@ -11,7 +11,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
 
-/** Caller-owned prompt admission request for a Hosted Harness session. */
+/** Caller-owned prompt admission request for a Hosted Harness session. （Hosted Harness セッション用に、呼び出し元が管理するプロンプトの受付要求。） */
 public final class SubmitHarnessTurn {
     private static final long MAXIMUM_DEADLINE_MILLIS = Integer.MAX_VALUE;
 
@@ -65,12 +65,19 @@ public final class SubmitHarnessTurn {
                     "promptContent must not be empty");
         }
         // The hosted route recomputes this value by re-serializing the
+        // Hosted 側のルートは、解析済みの `prompt` 要素を
         // parsed `prompt` member (JavaScript `JSON.stringify`
+        // 直列化し直し、そのバイト列をハッシュしてこの値を再計算する。
         // semantics: compact separators, literal non-ASCII) and hashing
+        // JavaScript の `JSON.stringify` と同じく区切り文字の前後に
         // those bytes, so the digest must cover exactly the canonical
+        // 空白を入れず、非 ASCII 文字は直接出力する。従ってダイジェストの
         // form toJson() also emits. Iteration order is only
+        // 入力には、toJson() が出力する正規形と厳密に同じものを
         // canonicalized recursively because fastjson2 does not sort
+        // 使う必要がある。fastjson2 はコレクション内にネストされた
         // maps nested in a collection.
+        // マップをソートしないため、反復順の正規化だけは再帰的に行う。
         return digestOver(canonicalForDigest(promptContent));
     }
 
@@ -162,7 +169,7 @@ public final class SubmitHarnessTurn {
         private Builder() {
         }
 
-        /** Asks the Harness to push the admitted Turn's events to the Session Store. */
+        /** Asks the Harness to push the admitted Turn's events to the Session Store. （受け付けた Turn のイベントを Session Store にプッシュするよう Harness に依頼する。） */
         public Builder eventIngest(String turnId) {
             if (turnId == null || turnId.isEmpty() || turnId.length() > 64) {
                 throw new IllegalArgumentException("Invalid Hosted event ingest Turn");

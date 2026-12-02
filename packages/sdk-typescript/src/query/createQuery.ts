@@ -1,5 +1,8 @@
 /**
  * Factory function for creating Query instances.
+ *
+ * 日本語
+ * Query インスタンスを作成する関数。
  */
 
 import type { SDKUserMessage } from '../types/protocol.js';
@@ -31,10 +34,19 @@ export function query({
    * - `AsyncIterable<SDKUserMessage>` for multi-turn query.
    *
    * The transport will remain open until the prompt is done.
+   *
+   * 日本語
+   * Qwen Code CLI プロセスに送るプロンプト。
+   * - 1 ターンの問い合わせには `string` を使う。
+   * - 複数ターンの問い合わせには `AsyncIterable<SDKUserMessage>` を使う。
+   * プロンプトの処理が終わるまでトランスポートは開いたままとなる。
    */
   prompt: string | AsyncIterable<SDKUserMessage>;
   /**
    * Configuration options for the query.
+   *
+   * 日本語
+   * 問い合わせ時の設定。
    */
   options?: QueryOptions;
 }): Query {
@@ -49,6 +61,11 @@ export function query({
   // Generate or use provided session ID for SDK-CLI alignment
   // When forkSession is true, generate a new UUID for the forked session
   // rather than reusing the resume (source) session ID
+  //
+  // 日本語
+  // SDK と CLI で同じセッション ID を使う。指定がなければ生成する。
+  // forkSession が true なら、分岐先には新しい UUID を割り当てる。
+  // resume で指定した分岐元の ID は引き継がない。
   const sessionId = options.forkSession
     ? (options.sessionId ?? randomUUID())
     : (options.resume ?? options.sessionId ?? randomUUID());
@@ -114,12 +131,18 @@ export function query({
       try {
         await queryInstance.initialized;
         // Skip writing if transport has already exited with an error
+        //
+        // 日本語
+        // トランスポートがエラーで終了していれば書き込まない。
         if (transport.exitError) {
           return;
         }
         transport.write(serializeJsonLine(message));
       } catch (err) {
         // Only log error if it's not due to transport already being closed
+        //
+        // 日本語
+        // トランスポートがすでに閉じていることに起因するエラーは記録しない。
         if (!transport.exitError) {
           logger.error('Error sending single-turn prompt:', err);
         }
@@ -160,11 +183,17 @@ function validateOptions(options: QueryOptions): SpawnInfo | undefined {
   }
 
   // Validate sessionId format if provided
+  //
+  // 日本語
+  // sessionId が指定された場合は形式を検証する。
   if (options.sessionId) {
     validateSessionId(options.sessionId, 'sessionId');
   }
 
   // Validate resume format if provided
+  //
+  // 日本語
+  // resume が指定された場合は形式を検証する。
   if (options.resume) {
     validateSessionId(options.resume, 'resume');
   }

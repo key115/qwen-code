@@ -14,7 +14,7 @@ import stripJsonComments from 'strip-json-comments';
 import { readConfigFile } from './read-config-file.js';
 import { stripUtf8Bom } from './execution-sandbox-settings.js';
 
-/** Project-scoped MCP config filename, read from the workspace root. */
+/** Project-scoped MCP config filename, read from the workspace root. （ワークスペースのルートから読む、プロジェクト単位の MCP 設定ファイル名。） */
 export const PROJECT_MCP_FILENAME = '.mcp.json';
 
 export interface LoadProjectMcpServersResult {
@@ -23,11 +23,16 @@ export interface LoadProjectMcpServersResult {
    * UNTRUSTED until the user approves them — loading is side-effect-free and
    * MUST NOT trigger any connection (see issue #4615). Empty when no readable
    * `.mcp.json` exists.
+   *
+   * 日本語
+   * `.mcp.json` で宣言したサーバー。それぞれに `scope: 'project'` を付ける。
+   * ユーザーが承認するまでは信頼しない。読み込みには副作用がなく、接続を始めてはいけない
+   * （issue #4615）。読み取れる `.mcp.json` がなければ空になる。
    */
   servers: Record<string, MCPServerConfig>;
-  /** Absolute path of the `.mcp.json` that was read, if any. */
+  /** Absolute path of the `.mcp.json` that was read, if any. （読み取った `.mcp.json` の絶対パス。ファイルがある場合だけ設定する。） */
   path: string | undefined;
-  /** Non-fatal problems (missing/malformed file, bad shape). Never throws. */
+  /** Non-fatal problems (missing/malformed file, bad shape). Never throws. （処理を続行できる問題。ファイルの不在、形式不正、構造不正などを返し、例外は投げない。） */
   errors: string[];
 }
 
@@ -40,6 +45,14 @@ export interface LoadProjectMcpServersResult {
  * file is normal (returns empty); a malformed file is reported via `errors` and
  * otherwise ignored so it can never crash startup. With `strict`, only a truly
  * absent file counts as none: an unreadable file is reported via `errors` too.
+ *
+ * 日本語
+ * `<projectRoot>/.mcp.json` からプロジェクト単位の MCP サーバーを読み込む。
+ * 読み取り専用の処理。JSON を解析し、探索層が承認前の接続を防げるように、
+ * 各サーバーに `scope: 'project'` を付ける。プロセスの起動、トランスポートの接続、
+ * 稼働状況の確認は行わない。ファイルがなければ正常として空を返す。形式不正は `errors` で報告し、
+ * 起動を落とさないよう内容は使わない。`strict` ではファイルが実際にない場合だけ未指定と扱い、
+ * 読み取れない場合も `errors` に報告する。
  */
 export function loadProjectMcpServers(
   projectRoot: string,
@@ -55,6 +68,10 @@ export function loadProjectMcpServers(
   } catch (e) {
     // Without strict, a missing or unreadable file is the common case — not
     // an error.
+    //
+    // 日本語
+    // strict でなければ、ファイルがないか読み取れない場合は通常のケースとして扱い、
+    // エラーにはしない。
     if (!options.strict) return { servers: {}, path: undefined, errors: [] };
     return {
       servers: {},
@@ -99,6 +116,10 @@ export function loadProjectMcpServers(
     }
     // `.mcp.json` is the Claude Code convention, so entries may use Claude's
     // `type`-based transport shape; normalize them to Qwen's field-based shape.
+    //
+    // 日本語
+    // `.mcp.json` は Claude Code の規約なので、項目は Claude の
+    // `type` ベースの形式を使う場合がある。Qwen のフィールドベースの形式に正規化する。
     servers[name] = {
       ...normalizeClaudeMcpServer(value as MCPServerConfig),
       scope: 'project',

@@ -21,5 +21,7 @@ export const sessionsCommand: CommandModule = {
       .version(false),
   // demandCommand(1) ensures a subcommand is always required;
   // yargs automatically shows help when none is provided.
+  // demandCommand(1) でサブコマンドを必須にする。
+  // 指定がなければ yargs が自動的にヘルプを表示する。
   handler: () => {},
 };

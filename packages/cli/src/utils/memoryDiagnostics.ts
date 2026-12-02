@@ -44,6 +44,13 @@ function countProcessInternals(
   // unavailable or unstable, report `unavailable` instead of failing /doctor.
   // Node.js 22 marks them deprecated (DEP0175), so this remains limited to the
   // explicit /doctor memory diagnostic path.
+  //
+  // 日本語
+  // これらの process メソッドは Node.js の公開仕様に含まれない内部 API。
+  // 診断に役立つ件数を得られるが、Node.js のメジャーバージョン間で変わる可能性がある。
+  // 利用できないか安定しない場合は、/doctor を失敗させず `unavailable` と表示する。
+  // Node.js 22 では非推奨（DEP0175）なので、
+  // /doctor で明示的に要求されたメモリ診断に限って使う。
   const getter = (process as unknown as Record<string, unknown>)[name];
   if (typeof getter !== 'function') {
     return { count: 0, unavailable: true };
@@ -146,6 +153,10 @@ function formatSnapshotTimestamp(now: Date): string {
 function estimateHeapSnapshotBytes(): number {
   // Conservative 3x estimate: V8 heap snapshots include metadata, edges, and
   // string tables in addition to live heap bytes.
+  //
+  // 日本語
+  // 余裕を見て 3 倍と見積もる。V8 のヒープスナップショットには使用中のヒープのバイトに加え、
+  // メタデータ、エッジ、文字列テーブルも入る。
   const overheadFactor = 3;
   try {
     const heapStats = v8.getHeapStatistics();
@@ -204,6 +215,9 @@ function cleanupOldHeapSnapshots(
       fs.rmSync(filePath, { force: true });
     } catch {
       // Cleanup is best effort; one stuck file should not block the rest.
+      //
+      // 日本語
+      // 後片付けは可能な範囲で行う。1 つのファイルで止まっても残りの処理を妨げない。
     }
   }
 }
@@ -269,6 +283,10 @@ export function writeMemoryHeapSnapshot({
   } catch {
     // Best-effort hardening; keep diagnostics usable on filesystems that do
     // not support POSIX chmod semantics.
+    //
+    // 日本語
+    // 可能な範囲でアクセスを制限する。POSIX の chmod の動作をサポートしない
+    // ファイルシステムでも診断を使えるようにする。
   }
 
   enforceHeapSnapshotRateLimit(outputDir, now, rateLimitMs);
@@ -294,6 +312,9 @@ export function writeMemoryHeapSnapshot({
       fs.rmSync(filePath, { force: true });
     } catch {
       // Best-effort cleanup for partial snapshots after a failed write.
+      //
+      // 日本語
+      // 書き込みに失敗した不完全なスナップショットを、可能な範囲で片付ける。
     }
     throw error;
   }
@@ -302,12 +323,18 @@ export function writeMemoryHeapSnapshot({
     fs.chmodSync(writtenPath, 0o600);
   } catch {
     // Best-effort hardening; the report warns that snapshots are sensitive.
+    //
+    // 日本語
+    // 可能な範囲でアクセスを制限する。レポートではスナップショットに機密情報が含まれ得ると警告する。
   }
   recordHeapSnapshotWrite(outputDir, now);
   try {
     cleanupOldHeapSnapshots(outputDir, maxSnapshots);
   } catch {
     // Snapshot was already written successfully; cleanup is best-effort.
+    //
+    // 日本語
+    // スナップショットはすでに書き込めているので、後片付けは可能な範囲で行う。
   }
   return writtenPath;
 }
@@ -362,6 +389,10 @@ export async function collectMemoryPressureSamples({
 function formatBytes(value: unknown): string {
   // Report binary mebibytes (MiB) because Node/V8 memory APIs return byte
   // counts and binary units avoid ambiguity when comparing heap limits.
+  //
+  // 日本語
+  // Node.js と V8 のメモリ API はバイト数を返すため、2 進単位の MiB で表示する。
+  // これにより、ヒープの上限と比べる場合に単位が曖昧にならない。
   if (typeof value !== 'number' || !Number.isFinite(value)) {
     return 'unavailable';
   }

@@ -126,11 +126,13 @@ describe('/diff preview navigation', () => {
         if (query) {
           // Inspect the top of the returned list so an unfiltered first row
           // cannot be hidden outside the scrolling window.
+          // 返された一覧の先頭を確認し、絞り込みから漏れた先頭行がスクロール領域外に隠れても見逃さないようにする。
           for (let i = 0; i < down + 1; i++) await press('\u001B[A');
           expect(view.lastFrame()).toContain('review-0.ts');
           expect(view.lastFrame()).not.toContain('other.ts');
         }
         // Closing and invoking the command again starts a fresh review session.
+        // 閉じてコマンドを実行し直すと、新しいレビューセッションが始まる。
         await press('\u001B');
         await waitFor(() =>
           expect(context.ui.removeComponent).toHaveBeenCalled(),

@@ -27,6 +27,8 @@ export function useSessionSummaryProps(duration: string) {
 
   // UUIDs need no quoting in any shell. The tool shell may differ from the
   // terminal where users paste this command (e.g. PowerShell versus CMD).
+  // UUID はどのシェルでも引用符で囲む必要がない。
+  // ツールで使うシェルと、ユーザーがこのコマンドを貼り付ける端末のシェルは異なることがある（PowerShell と CMD など）。
   const escapedSessionId = isValidSessionIdUuid(stats.sessionId)
     ? stats.sessionId
     : escapeShellArg(stats.sessionId, shell);
@@ -34,6 +36,8 @@ export function useSessionSummaryProps(duration: string) {
   // A fresh session (including after /clear) has an ID before it has any
   // resumable history. Use the same content check as session discovery, not
   // promptCount: restored sessions can have history without any new prompts.
+  // 新規セッションは /clear の直後も含め、再開可能な履歴ができる前から ID を持つ。
+  // 復元したセッションには新しいプロンプトがなくても履歴があり得るため、promptCount ではなく、セッション検出と同じ内容チェックを用いる。
   const hasResumableHistory = hasResumableTranscriptMessages(
     config.getConversationMessages(),
   );

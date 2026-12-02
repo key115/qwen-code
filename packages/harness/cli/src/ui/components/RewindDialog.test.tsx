@@ -440,6 +440,7 @@ describe('RewindDialog', () => {
      * Drives the dialog to the confirm page and starts a restore that never
      * settles, so the dialog stays in its busy state.
      */
+    // 確認ページまで進めて完了しない復元処理を開始し、画面を処理中のままにする。
     async function startPendingRestore() {
       let rejectRestore: ((error: unknown) => void) | undefined;
       const onClose = vi.fn();
@@ -531,6 +532,7 @@ describe('RewindDialog', () => {
         expect(onBackgroundError).toHaveBeenCalledWith('rewind blew up'),
       );
       // The dismissed dialog must not close a second time.
+      // すでに閉じたダイアログを再び閉じる処理が走らないこと。
       expect(onClose).toHaveBeenCalledTimes(1);
 
       unmount();

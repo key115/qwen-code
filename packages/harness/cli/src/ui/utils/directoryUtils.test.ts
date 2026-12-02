@@ -245,6 +245,7 @@ describe('directoryUtils', () => {
       } as fs.Stats);
 
       // Create 200 directories
+      // ディレクトリを 200 件作る。
       const manyDirs = Array.from({ length: 200 }, (_, i) => ({
         name: `dir${String(i).padStart(3, '0')}`,
         isDirectory: () => true,
@@ -265,6 +266,7 @@ describe('directoryUtils', () => {
       } as fs.Stats);
 
       // Create 200 directories
+      // ディレクトリを 200 件作る。
       const manyDirs = Array.from({ length: 200 }, (_, i) => ({
         name: `dir${String(i).padStart(3, '0')}`,
         isDirectory: () => true,
@@ -278,6 +280,7 @@ describe('directoryUtils', () => {
       await getDirectorySuggestions('');
 
       // The close method should be called, indicating early termination
+      // 途中で処理を終了したことを示す close メソッドが呼ばれること。
       expect(mockDir.close).toHaveBeenCalled();
     });
   });

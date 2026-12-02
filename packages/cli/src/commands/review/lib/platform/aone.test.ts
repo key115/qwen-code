@@ -25,6 +25,8 @@ const {
 vi.mock('./aone-client.js', async (importOriginal) => {
   // The cause helper stays REAL: the composeUrl/resolveRepo catches must
   // run the transport's actual extraction, not a mocked re-implementation.
+  // 原因を抽出するヘルパーは実物を使う。
+  // composeUrl と resolveRepo の catch で通信層本来の抽出処理が動くことを確かめ、モックで再実装しない。
   const { execErrorCause } =
     await importOriginal<typeof import('./aone-client.js')>();
   return {
@@ -132,6 +134,8 @@ describe('parseRemoteUrl hardening', () => {
     ).toBeNull();
     // The legitimate shape is untouched: `user@` with no colon/slash in
     // the user part.
+    // 正規の形式は従来どおり受け付ける。
+    // ユーザー情報は `user@` で、ユーザー名にコロンやスラッシュは含まれない。
     expect(parseRemoteUrl('ci-user@code.alibaba-inc.com:g/p.git')).toEqual({
       host: 'code.alibaba-inc.com',
       owner: 'g',
@@ -143,6 +147,8 @@ describe('parseRemoteUrl hardening', () => {
   it('fails closed on a single-segment multi-@ origin without leaking', () => {
     // The refusal message must not carry the residue — resolveRepo routes
     // the raw URL through redactUrl, which consumes the same greedy shape.
+    // 拒否理由には認証情報の残りを含めない。
+    // resolveRepo は生の URL を redactUrl に渡し、解析側と同じ範囲をまとめて伏せる。
     expect(
       parseRemoteUrl(
         'https://ci-user:SECRET1@SECRET2@code.alibaba-inc.com/solo',
@@ -193,6 +199,7 @@ describe('parseRemoteUrl hardening', () => {
     });
     // A junk path segment carrying `@` fails closed instead of folding
     // into a host swap.
+    // 不正なパス要素に `@` が残った場合は、別のホストとして解釈せずに拒否する。
     expect(
       parseRemoteUrl(
         'https://gitlab.alibaba-inc.com/junk@gitlab.alibaba-inc.com:g/p',
@@ -296,6 +303,8 @@ describe('aoneReader.resolveRepo', () => {
   it('never leaks a ?-bearing userinfo prefix through a refusal', () => {
     // Same shape, unparseable target (single segment): the refusal message
     // must not carry the username or secret prefix.
+    // 同じ形式で、対象のパスが一要素しかなく解析できない場合。
+    // 拒否理由にユーザー名やシークレットの先頭部分を含めない。
     gitMock.mockImplementation((...args: string[]) => {
       if (args[0] === 'remote')
         return 'https://user:pa?ss@code.alibaba-inc.com/solo.git';
@@ -336,6 +345,8 @@ describe('aoneReader.resolveRepo', () => {
     // {platform:'aone', host:'github.com'} and queries a1 with the
     // mirror's coordinates — the same predicate fetchDiff's origin guard
     // applies.
+    // Aone への移行中などで二つのリモートを使い、cwd のクローンが GitHub のミラーであっても、明示した `--host` でこの読み取り処理が選ばれる。
+    // 識別情報が {platform:'aone', host:'github.com'} と矛盾し、ミラーの情報で a1 に問い合わせるのを防ぐため、fetchDiff の origin 検査と同じ規則を適用する。
     gitMock.mockImplementation((...args: string[]) => {
       if (args[0] === 'remote')
         return 'git@github.com:MirrorOwner/mirror-repo.git';
@@ -418,6 +429,9 @@ describe('aoneReader.getCommentBody', () => {
     // Pins the `?? found.body` fallback: without a fixture exercising it,
     // a mutant dropping that arm survives (re-confirmed across two review
     // rounds). Some a1 comment shapes carry the text under `body` only.
+    // `?? found.body` の代替経路を検証する。
+    // この形式のテストデータがないと、分岐を削ってもテストが通ることを二回のレビューで確認した。
+    // a1 の一部のコメントは `body` にだけ本文を入れる。
     a1JsonMock.mockReturnValue([
       { id: 1, note: 'has-note' },
       { id: 2, body: 'body-only' },
@@ -425,6 +439,8 @@ describe('aoneReader.getCommentBody', () => {
     ]);
     expect(aoneReader.getCommentBody('inline', 2, 'g/p', 5)).toBe('body-only');
     // Neither field present: empty string, distinct from the missing-id throw.
+    // 両方のフィールドがなければ空文字列。
+    // ID が見つからない場合の例外と区別する。
     expect(aoneReader.getCommentBody('inline', 3, 'g/p', 5)).toBe('');
   });
 
@@ -440,6 +456,9 @@ describe('aoneReader.getCommentBody', () => {
     // name a resolved id; a default-only refetch would throw "not found" for
     // it. getCommentBody must read the same union. Default listing (call 1)
     // lacks the id; the `--resolved` listing (call 2) carries it.
+    // コンテキストには解決済みコメントも含むため、省略表示の案内に解決済みの ID が載ることがある。
+    // getCommentBody が既定の一覧しか読まないと「not found」になるため、コンテキストと同じ和集合を読む。
+    // 最初の既定の問い合わせには対象の ID がなく、二回目の `--resolved` に含まれる。
     a1JsonMock
       .mockReturnValueOnce([{ id: 1, note: 'open' }])
       .mockReturnValueOnce([{ id: 3, note: 'resolved root' }]);
@@ -451,6 +470,8 @@ describe('aoneReader.getCommentBody', () => {
   it('tags the a1.error/v1 envelope instead of an untagged TypeError', () => {
     // `(comments ?? []).find` on an error OBJECT threw an untagged TypeError
     // that lost the envelope's actionable message. The union helper guards.
+    // エラーオブジェクトに `(comments ?? []).find` を適用すると、対処方法が分かる本来のメッセージを失って、処理名のない TypeError が出ていた。
+    // 和集合を取得するヘルパーがここを検査する。
     a1JsonMock
       .mockReturnValueOnce([{ id: 1, note: 'open' }])
       .mockReturnValueOnce({
@@ -494,6 +515,8 @@ describe('aoneReader.getPrMeta — the live-head read behind meta.headSha', () =
     // copy made a padded server value read as drift ("PR head advanced
     // during review") on an MR that never moved — and as a submit-time
     // refusal at the pre-write gate (#9629 review).
+    // 手順7でレビュー対象 SHA を補う処理は meta.headSha を読み、presubmit は前後の空白を除いた現在の先端と比較する。
+    // 以前は片方に空白が残り、動いていない MR でも「PR head advanced during review」と判定され、投稿前の検査で拒否されていた（#9629 のレビュー）。
     a1JsonMock.mockReturnValue({
       mergeRequest: { sourceBranch: '  sha123\n', detailUrl: '' },
     });
@@ -521,6 +544,7 @@ describe('aoneReader.getFetchMeta / fetchHeadRefSpec', () => {
     expect(meta.isCrossRepository).toBe(false);
     expect(meta.body).toBe('desc');
     // Aone does not advertise stats; fetch-pr computes them locally.
+    // Aone は差分の統計を返さないため、fetch-pr がローカルで計算する。
     expect(meta.additions).toBeUndefined();
     expect(meta.deletions).toBeUndefined();
     expect(meta.changedFiles).toBeUndefined();
@@ -530,6 +554,8 @@ describe('aoneReader.getFetchMeta / fetchHeadRefSpec', () => {
     // fetch-pr compares headRefOid against the fetched SHA; the pre-fix
     // untrimmed copy read a padded server value as a different head
     // (#9629 review).
+    // fetch-pr は headRefOid と取得した SHA を比較する。
+    // 以前は正規化されていない値に空白が付くと、別の先端として扱っていた（#9629 のレビュー）。
     a1JsonMock.mockReturnValue({
       mergeRequest: { sourceBranch: '  sha123\n', targetBranch: 'master' },
     });
@@ -557,6 +583,7 @@ describe('aoneReader.getReviewContext / getCurrentUser', () => {
 
   /** mr view first, then the default listing, then the `--resolved`
    *  listing — call order is fixed. */
+  // 呼び出し順は mr view、既定の一覧、`--resolved` の一覧の順に固定する。
   function mockContext(
     comments: Array<Record<string, unknown>>,
     view?: Record<string, unknown>,
@@ -602,9 +629,11 @@ describe('aoneReader.getReviewContext / getCurrentUser', () => {
       line: 12,
     });
     // parentNoteId is the thread link.
+    // parentNoteId が返信をスレッドに結び付ける。
     expect(inline[1].parentId).toBe(1);
     expect(thread.map((c) => c.id)).toEqual([2]);
     // No review object exists on Aone.
+    // Aone にレビューオブジェクトはない。
     expect(ctx.verdicts).toEqual([]);
   });
 
@@ -614,6 +643,8 @@ describe('aoneReader.getReviewContext / getCurrentUser', () => {
     // comments — so the bundle must union the `--resolved` listing or a
     // resolved blocker/marker root silently drops out of the context (and
     // the fail-closed identity gate). Mirror of the audit's union.
+    // 既定の一覧が解決済みコメントを除くことは cleanup の auditAoneMrWrites で確認した。
+    // 一方、GitHub の REST は解決済みのスレッドコメントも含むため、コンテキストには両方の一覧を合わせる必要がある。
     mockContext(
       [
         { id: 1, note: 'open inline', path: 'src/a.ts', line: 3 },
@@ -628,6 +659,8 @@ describe('aoneReader.getReviewContext / getCurrentUser', () => {
     const ctx = aoneReader.getReviewContext(7, 'g/p');
     // Union order: default listing first, then resolved-only additions;
     // the duplicate id 1 appears once.
+    // 既定の一覧を先に置き、解決済みの一覧にだけある項目を続ける。
+    // 両方にある ID 1 は一度だけ含める。
     expect(ctx.comments.map((c) => c.id)).toEqual([1, 2, 3]);
     expect(ctx.comments[2]).toMatchObject({
       id: 3,
@@ -640,6 +673,8 @@ describe('aoneReader.getReviewContext / getCurrentUser', () => {
   it('fails closed when the --resolved listing returns an error envelope', () => {
     // A failure of EITHER listing must fail the whole read — degrading to
     // the default-only list would reintroduce the resolved-blind hole.
+    // どちらか一方の一覧取得に失敗したら読み取り全体を失敗させる。
+    // 既定の一覧だけで続けると、再び解決済みのコメントを見落としてしまう。
     a1JsonMock
       .mockReturnValueOnce({
         mergeRequest: { sourceBranch: 'sha123', targetBranch: 'master' },
@@ -663,6 +698,7 @@ describe('aoneReader.getReviewContext / getCurrentUser', () => {
     expect(ctx.state).toBe('opened');
     expect(ctx.baseRefName).toBe('master');
     // Under AGit-Flow sourceBranch IS the head SHA — both fields read it.
+    // AGit-Flow では sourceBranch が先端 SHA であり、両方のフィールドがこの値を使う。
     expect(ctx.headRefName).toBe('sha123');
     expect(ctx.headRefOid).toBe('sha123');
     expect(ctx.additions).toBeUndefined();
@@ -689,8 +725,10 @@ describe('aoneReader.getReviewContext / getCurrentUser', () => {
       submittedAt: '2026-08-19T10:00:00Z',
     });
     // created_at is the tolerated timestamp spelling too.
+    // タイムスタンプのキーとして created_at も受け付ける。
     expect(ctx.ledgerCarriers[1].submittedAt).toBe('2026-08-20T10:00:00Z');
     // The inline comment is NOT a carrier.
+    // インラインコメントには台帳マーカーを載せない。
     expect(ctx.ledgerCarriers.some((c) => c.id === 1)).toBe(false);
   });
 
@@ -713,6 +751,9 @@ describe('aoneReader.getReviewContext / getCurrentUser', () => {
       // spelling `a1 auth whoami` answers in — the identity the own/foreign
       // split compares against). Without this fixture, swapping the first
       // two keys of aoneCommentAuthor leaves the suite green.
+      // 二つのキーを同時に指定して優先順を確かめる。
+      // `account` は `a1 auth whoami` で使われるキーであり、本人と他の人の投稿を区別する際の照合先。
+      // このテストがなければ、aoneCommentAuthor の先頭二つのキーを入れ替えてもテストが通る。
       { id: 5, note: 'e', author: { account: 'acc-2', username: 'user-9' } },
     ]);
     const ctx = aoneReader.getReviewContext(7, 'g/p');
@@ -764,6 +805,9 @@ describe('aoneReader.getReviewContext / getCurrentUser', () => {
     // non-string account reaching recoverLedger's `.toLowerCase()` would
     // throw into the conservative recovery strip and silently lose the
     // ledger anchor.
+    // 空出力に相当する場合は空文字列を返し、処理名のない例外や文字列以外の値を渡さない。
+    // JSON の `null` は解析に成功するが、終了コード 0 で標準出力が空なら検査前に a1Json が例外を投げる。
+    // 文字列以外を recoverLedger の `.toLowerCase()` に渡すと、保守的な復元処理に例外が渡り、黙って台帳の基準が消えてしまう。
     a1JsonMock.mockReturnValueOnce(null);
     expect(aoneReader.getCurrentUser()).toBe('');
     a1JsonMock.mockReturnValueOnce({ account: 123 });
@@ -779,6 +823,9 @@ describe('aoneReader.getReviewContext / getCurrentUser', () => {
     // diverge from the trimmed reads every other subcommand reports — a
     // consumer comparing the two would reproduce the phantom-drift bug the
     // aoneHeadSha consolidation closed (#9629 review).
+    // getFetchMeta の検証に対応する。
+    // コンテキストファイルの先端 SHA は他の全サブコマンドが返す空白除去済みの値と一致する必要がある。
+    // 違う値が返ると、両者を比較する呼び出し元で aoneHeadSha への統合によって解消した、実際には動いていない先端の移動が再び検出される（#9629 のレビュー）。
     mockContext([], { sourceBranch: '  sha123\n' });
     const ctx = aoneReader.getReviewContext(7, 'g/p');
     expect(ctx.headRefOid).toBe('sha123');
@@ -790,6 +837,9 @@ describe('aoneReader.getReviewContext / getCurrentUser', () => {
     // exit 0 (a backend auth failure or a client timeout — measured by
     // cleanup's a1CommentList, same payload). The guard surfaces the
     // envelope's actionable message instead of an untagged TypeError.
+    // バックエンドの認証失敗やクライアントのタイムアウトで、a1 の `comment list` が正規のエラーオブジェクトを終了コード 0 で返す場合がある。
+    // 同じ応答を cleanup の a1CommentList でも確認した。
+    // 検査により、処理名のない TypeError の代わりに対処方法が分かる本来のメッセージを示す。
     a1JsonMock
       .mockReturnValueOnce({
         mergeRequest: { sourceBranch: 'sha123', targetBranch: 'master' },
@@ -825,6 +875,8 @@ describe('aoneReader.composeUrl', () => {
     // An Aone MR link can never be ASSEMBLED from owner/repo: the collapse
     // to the last two segments names a different repo for a nested-group
     // project. The URL is always the platform's own detailUrl.
+    // 入れ子グループでは末尾二要素が別のリポジトリを指し得るため、Aone の MR リンクは owner/repo から組み立てられない。
+    // 常にプラットフォーム自身の detailUrl を使う。
     a1JsonMock.mockReturnValue({
       mergeRequest: {
         detailUrl:
@@ -847,6 +899,9 @@ describe('aoneReader.composeUrl', () => {
     // auth expiry, a blip past the retry budget — must stay
     // distinguishable from the designed coordinates-relay case. The cause
     // extraction skips the execFileSync "Command failed: …" preamble line.
+    // リンクがないだけで投稿結果を処理する呼び出し元を失敗させないよう、空文字列へのフォールバックは維持する。
+    // 認証期限切れや再試行後も続く障害での照会失敗は、本来の仕様どおりに対象の識別情報だけを伝える場合と区別して報告する。
+    // 原因の抽出時は execFileSync の「Command failed: …」の定型行を飛ばす。
     const stderrSpy = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
     a1JsonMock.mockImplementation(() => {
       throw new Error('Command failed: a1 repo mr view 7\nnetwork down\n');
@@ -865,6 +920,8 @@ describe('aoneReader.composeUrl', () => {
     // No cause line (a killed child with no stderr): the fallback must
     // not be the preamble itself (the copy-time drift round 3 found) —
     // the warning names the failure, nothing else.
+    // 子プロセスが強制終了して stderr がないなど、原因行がなければ失敗したことだけを警告する。
+    // 第3ラウンドで見つかった複製時のずれのように、定型の冒頭行を原因に使わない。
     const stderrSpy = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
     a1JsonMock.mockImplementation(() => {
       throw new Error('Command failed: a1 repo mr view 7');
@@ -883,6 +940,8 @@ describe('aoneReader.composeUrl', () => {
     // preamble. A preamble-blind slice(1) discarded exactly this line,
     // leaving the warning cause-less on the platform-anomaly state it must
     // keep distinguishable from a transport failure.
+    // プラットフォームの応答に必要なフィールドがなければ、mrView 自身が mergeRequest 不在の例外を投げる。
+    // 実行エラーの定型行がない一行のメッセージなので、一律に slice(1) すると、通信障害と区別すべきプラットフォーム側の異常なのに原因が表示されなくなる。
     const stderrSpy = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
     a1JsonMock.mockReturnValue({});
     expect(aoneReader.composeUrl(7, 'g/p')).toBe('');
@@ -898,6 +957,8 @@ describe('aoneReader.composeUrl', () => {
   it('a JSON.parse SyntaxError from the fetch rides the warning too', () => {
     // a1 answered unparseably (a gateway's HTML error page): the
     // SyntaxError carries no exec preamble, so its message IS the cause.
+    // a1 に解析できない応答（ゲートウェイの HTML エラーページ）が返った場合。
+    // SyntaxError には実行エラーの定型行がないので、そのメッセージ自体が原因。
     const stderrSpy = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
     a1JsonMock.mockImplementation(() => {
       throw new SyntaxError(
@@ -950,6 +1011,8 @@ describe("getMrAuthorAndHead (the presubmit gate's Aone seam)", () => {
   it('fails soft (empty author) when the author was deleted or is absent', () => {
     // The GitHub path's `author: null` parity: a readable MR with no author
     // must yield isSelfPr false, not a throw that kills the presubmit.
+    // GitHub の `author: null` と同じ扱いを確かめる。
+    // 読める MR に作者がいない場合は isSelfPr を false とし、presubmit を例外で終了させない。
     a1JsonMock.mockReturnValue({
       mergeRequest: { sourceBranch: 'sha123' },
     });
@@ -967,6 +1030,9 @@ describe("getMrAuthorAndHead (the presubmit gate's Aone seam)", () => {
     // `username` is server-controlled; a non-string surviving `?? ''` would
     // reach `.toLowerCase()` outside presubmit's fetch try/catch and die
     // with no report. Parity with the gate's account read (`typeof === 'string'`).
+    // `username` の型はサーバー側が決める。
+    // `?? ''` だけで文字列以外を通すと、presubmit が取得用の try/catch の外で `.toLowerCase()` を呼び、レポートなしに終了する。
+    // アカウント取得時の `typeof === 'string'` の検査とそろえる。
     a1JsonMock.mockReturnValue({
       mergeRequest: { sourceBranch: 'sha123', author: { username: 42 } },
     });
@@ -982,6 +1048,8 @@ describe("getMrAuthorAndHead (the presubmit gate's Aone seam)", () => {
     // and a padded username must not miss the self-PR comparison against a
     // clean whoami account (fail-open on exactly the protection this exists
     // for). Absent values report '' — drift stays off, isSelfPr false.
+    // 空白付きの先端を整形済みコミット SHA と比較して誤って移動と見なしたり、空白付きユーザー名が whoami のアカウントと合わず自分の PR を見落としたりしないようにする。
+    // 値がなければ空文字列とし、先端移動なし、isSelfPr は false のまま。
     a1JsonMock.mockReturnValue({
       mergeRequest: {
         sourceBranch: '  sha123\n',
@@ -1004,6 +1072,8 @@ describe("getMrAuthorAndHead (the presubmit gate's Aone seam)", () => {
   it('propagates a missing mergeRequest as a throw (fail-closed upstream)', () => {
     // presubmit catches this as metaUnavailable and caps the verdict; the
     // seam itself must not paper over it with empty facts.
+    // presubmit はこの失敗を metaUnavailable として受け、出せる判定を制限する。
+    // 読み取り側が空のデータを返して失敗を覆い隠してはならない。
     a1JsonMock.mockReturnValue({});
     expect(() => getMrAuthorAndHead(7, 'g/p')).toThrow(
       /no mergeRequest for #7/,
@@ -1030,9 +1100,12 @@ describe('aoneReader.fetchDiff', () => {
     // The throwaway ref carries a pid suffix: concurrent fetchDiff runs for
     // the same MR in one clone must not share the name (one session's
     // finally-delete would kill the other mid-review).
+    // 同じクローンで同じ MR の fetchDiff を並行実行しても一方の finally による削除がもう一方のレビューを中断しないよう、一時参照に PID を付ける。
     const refRe = /^__qwen-review-diff-7-\d+$/;
     // The diff capture spreads the pinned diff config/flags (an un-pinned
     // `color.diff=always` would make every `diff --git` unrecognisable).
+    // 差分取得は固定の設定とフラグを展開する。
+    // 固定しなければ `color.diff=always` によってすべての `diff --git` 行が認識されなくなる。
     expect(gitRawMock).toHaveBeenCalledWith(
       ...PINNED_DIFF_CONFIG,
       'diff',
@@ -1045,6 +1118,9 @@ describe('aoneReader.fetchDiff', () => {
     // The MR head is FORCE-fetched (a stale throwaway ref from an interrupted
     // run must not fail the fetch when the head was rewritten), and the target
     // branch is fetched so the merge-base is current.
+    // MR の先端を強制フェッチする。
+    // 前回の中断で古い一時参照が残っても、書き換え済みの先端を取得できるようにする。
+    // 対象ブランチもフェッチし、最新のマージベースを使う。
     expect(gitMock).toHaveBeenCalledWith(
       'fetch',
       'origin',
@@ -1056,12 +1132,16 @@ describe('aoneReader.fetchDiff', () => {
     // dwims onto a same-named tag (exit 0, tracking ref untouched — the
     // silent stale-base state). The head side of every read is qualified
     // (refs/heads/…) for the same shadow class.
+    // 対象の取得には明示的なブランチ refspec を使う。
+    // 名前だけだと同名タグの取得が成功しても追跡参照は古いままになり得る。
+    // 読み取りの先端側でも、名前の衝突を避けるため refs/heads/… という完全な参照名を使う。
     expect(gitMock).toHaveBeenCalledWith(
       'fetch',
       'origin',
       '+refs/heads/master:refs/remotes/origin/master',
     );
     // The throwaway ref is cleaned up.
+    // 一時参照を片付ける。
     expect(gitMock).toHaveBeenCalledWith(
       'branch',
       '-D',
@@ -1134,6 +1214,8 @@ describe('aoneReader.fetchDiff', () => {
     // NOTE: capture the calls BEFORE `mockRestore()` — vitest's restore
     // clears the recorded calls (it does mockReset's work), so a
     // restore-then-assert reads an empty spy.
+    // `mockRestore()` より前に呼び出し記録を取得する。
+    // Vitest の restore は mockReset と同じく記録も消すため、復元してから検証すると空のスパイを見てしまう。
     const stderrSpy = vi
       .spyOn(process.stderr, 'write')
       .mockImplementation(() => true);
@@ -1154,6 +1236,8 @@ describe('aoneReader.fetchDiff', () => {
     );
     // The fallback is DISCLOSED: a multi-commit MR gets only its last
     // commit as the diff, and the skill must not review a silent fragment.
+    // 代替方法を使った事実を通知する。
+    // 複数コミットの MR でも得られた差分は最後の一件分だけなので、スキルに全変更を確認したと思わせないため。
     expect(
       stderrCalls.some((c) =>
         String(c[0]).includes('no merge-base with origin/master'),
@@ -1185,6 +1269,8 @@ describe('aoneReader.fetchDiff', () => {
     // owner/repo equality alone would let a github.com clone of the same
     // coordinate serve the ref-fetch; the guard carries the origin's host
     // (Aone host family only).
+    // owner/repo だけの一致では github.com 上の同名リポジトリのクローンでも参照をフェッチできてしまう。
+    // origin のホストも検査し、Aone 系だけを許可する。
     a1JsonMock.mockReturnValue({
       mergeRequest: { sourceBranch: 'sha', targetBranch: 'master' },
     });
@@ -1215,6 +1301,8 @@ describe('aoneReader.fetchDiff', () => {
     // The seam's ownerRepo is the collapsed last-two form; the MR's own
     // detailUrl carries the FULL path — a different group's same-tail
     // clone must not pass the guard and serve the ref-fetch.
+    // インターフェースの ownerRepo は末尾の二要素だけだが、MR 自身の detailUrl には完全なパスがある。
+    // 末尾名が同じ別のグループのクローンが参照の取得元にならないよう確認する。
     a1JsonMock.mockReturnValue({
       mergeRequest: {
         sourceBranch: 'sha',
@@ -1255,6 +1343,8 @@ describe('aoneReader.fetchDiff', () => {
     // Detection accepts the dotted spelling as Aone; the diff gate keyed on
     // a harder comparison refused the same genuine clone with a
     // misdirecting remedy. Both arms key on the canonical predicate now.
+    // 検出側では末尾ドット付きの表記を Aone と認めるが、以前の差分取得検査はより厳しく、同じ正規のクローンを拒否して誤った対処方法を示した。
+    // 現在は両方で共通の判定を使う。
     a1JsonMock.mockReturnValue({
       mergeRequest: { sourceBranch: 'sha', targetBranch: 'master' },
     });
@@ -1325,6 +1415,7 @@ describe('aoneReader.fetchDiff', () => {
     );
     // The target fetch never dwims onto a same-named tag: explicit branch
     // refspec, both sides fully qualified.
+    // 取得元と取得先の両方を含む明示的なブランチ refspec を使い、対象ブランチの取得で同名のタグが選ばれないようにする。
     expect(gitMock).toHaveBeenCalledWith(
       'fetch',
       'origin',
@@ -1339,6 +1430,9 @@ describe('submitAoneReview (the a1 write path)', () => {
     // `undefined` OMITS the sourceBranch key entirely — the shape
     // AoneMrView types as optional, which `mrView('')` structurally
     // could not express.
+    // 読み取り（mr view）は a1Json、書き込みは a1JsonOnce を使う。
+    // `undefined` を指定すると sourceBranch キーを完全に省く。
+    // これは AoneMrView では任意だが、`mrView('')` では表現できなかった状態。
     a1JsonMock.mockImplementation((...args: string[]) => {
       if (args.includes('view')) {
         return {
@@ -1374,6 +1468,8 @@ describe('submitAoneReview (the a1 write path)', () => {
   it('posts inline first, summary last — one comment create per finding', () => {
     const result = submitAoneReview(req());
     // Two inline creates + one summary create, in that order.
+    // 二件のインラインコメントの作成に続き、要約を一件作成する。
+    // この順に実行する。
     expect(a1JsonOnceMock).toHaveBeenCalledTimes(3);
     const calls = a1JsonOnceMock.mock.calls.map((c) => c as string[]);
     expect(calls[0]).toEqual([
@@ -1395,6 +1491,8 @@ describe('submitAoneReview (the a1 write path)', () => {
     // The MIDDLE create pinned exactly too — a loop regression pairing
     // comments[i] with the wrong body, or re-posting the first body, must
     // not pass while only the two ends are watched.
+    // 中間の作成で送る内容も正確に確かめる。
+    // 最初と最後だけでは、ループが comments[i] を別の本文と組み合わせたり、最初の本文を再投稿したりしても検出できない。
     expect(calls[1]).toEqual([
       'repo',
       'mr',
@@ -1426,6 +1524,8 @@ describe('submitAoneReview (the a1 write path)', () => {
     // The `repo mr view` read is the SOLE input of the head-drift gate —
     // pin its argv exactly, or a transposed prNumber/ownerRepo anchors the
     // gate on the wrong MR and every test above stays green.
+    // 先端の移動確認が読む入力は `repo mr view` の応答だけ。
+    // prNumber と ownerRepo を入れ違えて別の MR を確認しても上記のテストは通ってしまうため、引数列を正確に検証する。
     expect(a1JsonMock).toHaveBeenCalledWith(
       'repo',
       'mr',
@@ -1435,6 +1535,7 @@ describe('submitAoneReview (the a1 write path)', () => {
       'g/p',
     );
     // COMMENT posts no approval.
+    // COMMENT では承認を投稿しない。
     expect(a1OnceMock).not.toHaveBeenCalled();
     expect(result.postedInline).toBe(2);
     expect(result.summaryPosted).toBe(true);
@@ -1448,6 +1549,10 @@ describe('submitAoneReview (the a1 write path)', () => {
     // failure where no child ever spawned and nothing could have
     // landed, losing the actionable remedies (install a1 / a1 auth
     // login) and the retryable ordinary-failure shape.
+    // 認証確認をすべての書き込みに先立って行うことも検証する。
+    // 呼び出し回数だけでは順序は分からない。
+    // 検査をバッチの後に移すと、初回に多い ENOENT やログイン期限切れが曖昧な AonePartialPostError になってしまう。
+    // 本当はプロセスも起動せず何も届いておらず、a1 のインストールまたは `a1 auth login` を案内して再試行できる通常の失敗である。
     expect(ensureAuthMock.mock.invocationCallOrder[0]).toBeLessThan(
       Math.min(
         ...a1JsonOnceMock.mock.invocationCallOrder,
@@ -1476,6 +1581,10 @@ describe('submitAoneReview (the a1 write path)', () => {
     // comment create. An approve-before-writes mutation (MR approved but
     // carrying no review content if the summary create then fails) must
     // not pass — invocationCallOrder is comparable across the two mocks.
+    // 順序を確かめることが目的。
+    // 承認はすべてのコメント作成より後に実行する。
+    // 先に承認すると、要約の作成失敗時に MR が承認済みなのにレビュー本文がないため、この順序ではテストが通らないようにする。
+    // 二つのモックの invocationCallOrder は比較できる。
     expect(a1OnceMock.mock.invocationCallOrder[0]).toBeGreaterThan(
       Math.max(...a1JsonOnceMock.mock.invocationCallOrder),
     );
@@ -1505,6 +1614,9 @@ describe('submitAoneReview (the a1 write path)', () => {
     // on exactly this prefix to keep the deliberate pre-write refusal in
     // the exit-3 shape a re-run is safe on. Rewording the message must
     // not silently re-classify it as an ordinary command failure.
+    // 投稿拒否を発生させる側の契約。
+    // submit はこの接頭辞を見て意図的な書き込み前の拒否と判断し、安全に再実行できる終了コード 3 を返す。
+    // 文面を変えただけで通常のコマンド失敗に分類されないよう確かめる。
     expect((caught as Error).message.startsWith('refusing to post:')).toBe(
       true,
     );
@@ -1524,6 +1636,8 @@ describe('submitAoneReview (the a1 write path)', () => {
     // `(view.sourceBranch ?? '')`. A refactor to `view.sourceBranch.trim()`
     // would crash with a raw TypeError before any write on the answer
     // lacking the key, instead of the intended unanchored post.
+    // AoneMrView の sourceBranch は任意で、検査は `(view.sourceBranch ?? '')` を使う。
+    // `view.sourceBranch.trim()` に変えると、キーがない場合に想定どおり先端を確定せず投稿できず、書き込み前に素の TypeError が発生する。
     mrView(undefined);
     const result = submitAoneReview(req());
     expect(result.postedInline).toBe(2);
@@ -1551,8 +1665,12 @@ describe('submitAoneReview (the a1 write path)', () => {
     // An exec failure cannot tell "refused" from "accepted, then the
     // transport died" — the failing write may be live on the MR though
     // the count never saw it. Ambiguous, so submit's advisory fires.
+    // 実行エラーでは、拒否されたのか、受理後に通信が途切れたのか区別できない。
+    // 件数に反映されていなくても失敗した書き込みがすでに MR に届いている可能性がある。
+    // 状態を曖昧とし、submit が再実行を避けるよう案内する。
     expect(partial.ambiguous).toBe(true);
     // The summary and any approve never ran.
+    // 要約の投稿も承認も実行されていない。
     expect(a1JsonOnceMock).toHaveBeenCalledTimes(2);
     expect(a1OnceMock).not.toHaveBeenCalled();
   });
@@ -1563,7 +1681,10 @@ describe('submitAoneReview (the a1 write path)', () => {
     // long Chinese summary is inside the composer's cap and outside the
     // OS limit. Without this guard the summary create would die with
     // E2BIG only after every inline already landed.
-    const huge = '中'.repeat(50000); // 150 000 bytes of UTF-8
+    // Linux の一引数の上限は131072バイト。
+    // compose-review は65,536文字を上限とするが、CJK の文字は UTF-8 で3バイトになるので、長い中国語の要約は作成側の上限内でも OS の制限を超え得る。
+    // この検査がないと、すべてのインラインコメントが届いてから要約作成だけが E2BIG で失敗する。
+    const huge = '中'.repeat(50000); // 150 000 bytes of UTF-8（UTF-8 で150,000バイト。）
     let caught: unknown;
     try {
       submitAoneReview(req({ body: huge }));
@@ -1577,17 +1698,24 @@ describe('submitAoneReview (the a1 write path)', () => {
     // Producer half of submit's refusal classification (same contract as
     // the drift refusal): the `refusing to post:` prefix keeps this in
     // the exit-3 refusal shape instead of an ordinary command failure.
+    // 先端移動の拒否と同じく、submit が分類する拒否理由を作る側の契約。
+    // `refusing to post:` という接頭辞によって、通常のコマンド失敗ではなく終了コード 3 の拒否になる。
     expect((caught as Error).message.startsWith('refusing to post:')).toBe(
       true,
     );
     // The remedy names the USER as the actor — Step 7 forbids the agent
     // every hand-run `a1` write, and an actorless "post them manually"
     // would hand the agent the exact call the rule exists to prevent.
+    // 対処するのがユーザーであることを明記する。
+    // 手順7ではエージェントが `a1` を手動実行して書き込むことを禁止する。
+    // 主語なしで「手動で投稿」とだけ書くと、その禁止対象をエージェントに案内することになる。
     expect((caught as Error).message).toContain(
       'the USER can post them by hand',
     );
     // Nothing posted — neither a comment create nor an approve ran, and
     // the failure is NOT a partial post (nothing is ambiguous either).
+    // 投稿はゼロ件。
+    // コメント作成も承認も実行しておらず、部分投稿ではなく結果に曖昧さもない。
     expect(caught).not.toBeInstanceOf(AonePartialPostError);
     expect(a1JsonOnceMock).not.toHaveBeenCalled();
     expect(a1OnceMock).not.toHaveBeenCalled();
@@ -1624,6 +1752,8 @@ describe('submitAoneReview (the a1 write path)', () => {
     // The 120 s deadline kill / SIGKILL / OOM shape: no stderr at all.
     // Parsing the message would quote a line of the operator's own review
     // body (Node embeds the full argv) as the "cause".
+    // 120秒の期限による終了、SIGKILL、メモリ不足などで stderr が空の場合。
+    // Node がメッセージに引数全体を含めるため、そこを解析すると運用者自身のレビュー本文の一行を「原因」として引用してしまう。
     a1JsonOnceMock.mockImplementationOnce(() => {
       throw Object.assign(
         new Error(
@@ -1651,6 +1781,7 @@ describe('submitAoneReview (the a1 write path)', () => {
     const result = submitAoneReview(req({ body: '   ' }));
     expect(result.summaryPosted).toBe(false);
     // Two inline creates only.
+    // 作成したのはインラインコメント二件だけ。
     expect(a1JsonOnceMock).toHaveBeenCalledTimes(2);
   });
 
@@ -1666,6 +1797,8 @@ describe('submitAoneReview (the a1 write path)', () => {
     // The summary's accepted-but-unreadable shape is still POSTED — the
     // first-class "accepted, id unknown" state. summaryPosted must not be
     // conditioned on the id reading back.
+    // 要約の応答を読み取れなくても、受理済みなら投稿済みとする。
+    // 「受理済み、ID 不明」は独立した状態で、summaryPosted は ID を読み取れたかに依存してはならない。
     expect(result.summaryPosted).toBe(true);
   });
 
@@ -1673,6 +1806,8 @@ describe('submitAoneReview (the a1 write path)', () => {
     // createdCommentId tolerates {result:{id}} and {data:{id}} — but a
     // mutation dropping those keys from the loop survived the suite
     // (correct behavior, zero pins). This cell kills it.
+    // createdCommentId は {result:{id}} と {data:{id}} に対応していたが、ループから両キーを削除しても従来のテストは通った。
+    // このケースで動作を直接確かめる。
     a1JsonOnceMock
       .mockReturnValueOnce({ result: { id: 301 } })
       .mockReturnValueOnce({ data: { id: 302 } })
@@ -1687,10 +1822,13 @@ describe('submitAoneReview (the a1 write path)', () => {
     // unparseably. The first inline then reads back no id — but it LANDED,
     // so postedInline must still count it; only the id list drops it.
     // (Undercounting here is what would re-post the comment on a retry.)
+    // 書き込みが受理された後の応答を解析できない場合、a1JsonOnce は undefined を返す。
+    // 最初のインラインコメントの ID が分からなくても投稿済みなので、postedInline に数え、ID 一覧だけから省く。
+    // 過少に数えると再試行で同じコメントを投稿してしまう。
     a1JsonOnceMock
-      .mockReturnValueOnce(undefined) // inline #1: accepted, unreadable
-      .mockReturnValueOnce({ id: 202 }) // inline #2
-      .mockReturnValueOnce({ id: 203 }); // summary
+      .mockReturnValueOnce(undefined) // inline #1: accepted, unreadable（一件目のインラインコメントは受理されたが、応答を読み取れない。）
+      .mockReturnValueOnce({ id: 202 }) // inline #2（二件目のインラインコメント。）
+      .mockReturnValueOnce({ id: 203 }); // summary（要約。）
     const result = submitAoneReview(req());
     expect(result.postedInline).toBe(2);
     expect(result.inlineCommentIds).toEqual([202]);
@@ -1702,6 +1840,8 @@ describe('submitAoneReview (the a1 write path)', () => {
     // The last write dying must not read back as "and the summary landed"
     // (a summaryPosted-before-call mutation would) — the operator would be
     // told a verdict summary is on the MR when it is not, or re-post it.
+    // 最後の書き込みが失敗した場合に「要約も届いた」とならないことを確かめる。
+    // 呼び出し前に summaryPosted を設定すると、実際にはない判定の要約を投稿済みと案内したり、重複投稿を招いたりする。
     a1JsonOnceMock
       .mockReturnValueOnce({ id: 101 })
       .mockReturnValueOnce({ id: 102 })
@@ -1723,6 +1863,9 @@ describe('submitAoneReview (the a1 write path)', () => {
     // State the summary's fate explicitly: "2 of 2 landed" alone reads
     // as a complete review, but the verdict carrier is absent from the
     // MR — the one fact remainder-completion needs.
+    // 要約が届いたかを明示する。
+    // 「二件中二件が届いた」だけではレビュー全体が完了したように読めるが、判定を担う要約は MR にない。
+    // 残りを完了するのに必要な情報である。
     expect(partial.message).toContain('the summary did NOT land');
     expect(partial.ambiguous).toBe(true);
   });
@@ -1732,6 +1875,9 @@ describe('submitAoneReview (the a1 write path)', () => {
     // amend pushed mid-batch orphans the landed pins, and before this
     // test the re-read ran only on the success path — adding a write
     // failure removed the warning silently.
+    // 結果が部分失敗でも先端移動を伝える。
+    // バッチ中の amend は投稿済みコメントを古い位置に残す。
+    // 以前は成功時しか再確認せず、書き込みエラーが起きると警告まで消えていた。
     a1JsonMock
       .mockReturnValueOnce({
         mergeRequest: {
@@ -1792,6 +1938,8 @@ describe('submitAoneReview (the a1 write path)', () => {
     // sibling could-not-verify shape — a re-read that SUCCEEDS but
     // carries no head — must not report `false` ("verified stable") for
     // pins that were never anchored to any head.
+    // 再読に失敗したときは上のテストどおり undefined。
+    // 再読自体が成功しても先端がなければ同じく確認不能であり、いずれの先端との対応も検証できていない指摘について `false`（変化なしを確認）を返さない。
     mrView('');
     a1JsonOnceMock
       .mockReturnValueOnce({ id: 101 })
@@ -1814,8 +1962,11 @@ describe('submitAoneReview (the a1 write path)', () => {
     // accepted with an unparseable answer, then a later create dying,
     // must report BOTH in postedInline even though the id list holds only
     // the readable one (an ids.length mutation undercounts exactly here).
+    // 結果が曖昧な件数には ID が undefined のものも含む。
+    // 一件目のインラインが受理された後で応答を読めず、次の作成にも失敗したときは、ID 一覧には読めた分しかなくても、投稿済みの各インラインを postedInline に計上する。
+    // ここで ids.length を使うと過少に数える。
     a1JsonOnceMock
-      .mockReturnValueOnce(undefined) // inline #1: accepted, unreadable
+      .mockReturnValueOnce(undefined) // inline #1: accepted, unreadable（一件目のインラインコメントは受理されたが、応答を読み取れない。）
       .mockImplementationOnce(() => {
         throw new Error('Command failed: second died');
       });
@@ -1837,6 +1988,8 @@ describe('submitAoneReview (the a1 write path)', () => {
     // Far-above-limit fixtures let a `>=`→`>` mutation survive: a summary
     // of EXACTLY 131072 bytes would pass the gate and die E2BIG at exec
     // time after every inline already landed.
+    // 上限を大幅に超えたデータだけでは `>=` を `>` に変えても検出できない。
+    // ちょうど131072バイトの要約が検査を通ると、全インラインコメントが届いた後の実行時に E2BIG になる。
     let caught: unknown;
     try {
       submitAoneReview(req({ body: 'x'.repeat(131072), comments: [] }));
@@ -1858,6 +2011,8 @@ describe('submitAoneReview (the a1 write path)', () => {
     // summaryMessage crosses it must refuse whole — measuring req.body
     // instead would let the summary (deliberately LAST) die E2BIG after
     // every inline already landed.
+    // 上限直下の REQUEST_CHANGES 本文でも、見出しを付けた summaryMessage が上限を超えればすべての書き込みを拒否する。
+    // req.body だけを測ると、最後に投稿する要約が全インラインコメントの後で E2BIG になってしまう。
     const header = '**Request changes**\n\n';
     const body = 'x'.repeat(131072 - header.length + 1);
     let caught: unknown;
@@ -1877,12 +2032,14 @@ describe('submitAoneReview (the a1 write path)', () => {
     // Criticals inline). The header is the verdict's sole carrier on
     // Aone — the skip guard keys on the posted summaryMessage, so a
     // header-only summary posts instead of being dropped.
+    // 現在の compose-review では C≥1 で Critical 指摘がすべてインラインなら、空の本文で変更要求になる。
+    // Aone では見出しが判定を伝える唯一の内容なので、実際に投稿する summaryMessage を見て、見出しだけでも省かずに投稿する。
     const result = submitAoneReview(
       req({ event: 'REQUEST_CHANGES', body: '' }),
     );
     expect(result.summaryPosted).toBe(true);
     const calls = a1JsonOnceMock.mock.calls.map((c) => c as string[]);
-    expect(calls).toHaveLength(3); // 2 inlines + header-only summary
+    expect(calls).toHaveLength(3); // 2 inlines + header-only summary（インライン二件と、見出しだけの要約。）
     expect(calls[2][calls[2].length - 1]).toBe('**Request changes**\n\n');
   });
 
@@ -1891,6 +2048,8 @@ describe('submitAoneReview (the a1 write path)', () => {
     // the "Command failed:" preamble, so parsing the message surfaces the
     // operator's own review text. The real error rides the captured
     // stderr property; the report must carry IT.
+    // Node は複数行のコメント本文を含む引数すべてを「Command failed:」の冒頭部分に埋め込む。
+    // メッセージを読むと運用者のレビュー内容を表示してしまうため、実際のエラーが入った stderr プロパティを報告する。
     a1JsonOnceMock.mockImplementationOnce(() => {
       const err = Object.assign(
         new Error(
@@ -1918,6 +2077,8 @@ describe('submitAoneReview (the a1 write path)', () => {
     // The gate reads the head once, BEFORE the batch; an AGit-Flow amend
     // pushed mid-batch slips it. The success report must disclose the
     // orphaned pins instead of claiming they held.
+    // 最初の検査で先端を読むのはバッチ開始前の一度だけ。
+    // 途中にプッシュされた AGit-Flow の amend はそこでは検出できないため、成功報告でも以前のコードを指したままの位置を知らせ、位置が保たれたとは断言しない。
     a1JsonMock
       .mockReturnValueOnce({
         mergeRequest: {
@@ -1946,6 +2107,8 @@ describe('submitAoneReview (the a1 write path)', () => {
     // UNDEFINED so submit discloses the unknown state instead of a false
     // all-clear (its contract comment three lines up in the
     // implementation says exactly this).
+    // 「確認できなかった」ことと「変化なしを確認した」ことは異なる。
+    // 実装の三行上のコメントにもある契約どおり、フィールドを undefined に保ち、submit が誤った正常報告を出さず不明と伝えるようにする。
     a1JsonMock
       .mockReturnValueOnce({
         mergeRequest: {
@@ -1969,6 +2132,9 @@ describe('submitAoneReview (the a1 write path)', () => {
     // be a false all-clear for a post that never anchored to any head —
     // "could not verify" is not "verified stable", the same degradation
     // as the FAILED re-read above.
+    // sourceBranch が空のときは比較対象がないため、投稿前の検査を先端未確定のまま通過し、投稿後の再読だけが確認の機会になる。
+    // 再読が成功しても先端を返さない場合、false では一度も確認できていない位置を正常と知らせてしまう。
+    // 再読自体の失敗と同様に確認不能へ落とす。
     mrView('');
     const result = submitAoneReview(req());
     expect(result.postedInline).toBe(2);
@@ -2052,6 +2218,8 @@ describe('comment/status reads (the a1 backing for dedup)', () => {
     // A leftover draft in the finding shape must never reach the dedup or
     // the index: nobody can see it, so matching a new finding against it
     // would silently withhold the finding.
+    // 指摘に似た形の下書きが残っていても、重複判定や索引に含めない。
+    // 誰にも表示されないものを一致と判断して新しい指摘を黙って省くことのないようにする。
     a1JsonMock.mockReturnValue([
       { id: 1, note: 'posted' },
       { id: 2, note: 'never posted', isDraft: true },
@@ -2066,6 +2234,9 @@ describe('comment/status reads (the a1 backing for dedup)', () => {
     // pins the same shape on this exact command. Without the union the
     // comment-status index silently omits every resolved thread while the
     // GitHub path lists all comments.
+    // 既定の問い合わせは解決済みコメントを返さない。
+    // `--resolved` は解決済みスレッドの先頭のインラインコメントを返し、cleanup の監査でも同じコマンドの応答を確かめている。
+    // この和集合がなければ GitHub 側は全コメントを列挙する一方、Aone の comment-status の索引からはすべての解決済みスレッドが落ちる。
     a1JsonMock
       .mockReturnValueOnce([
         { id: 1, note: 'open' },
@@ -2100,6 +2271,9 @@ describe('comment/status reads (the a1 backing for dedup)', () => {
     // in a named error is the difference between "auth outage" and
     // "schema drift" for the paged human — an untagged TypeError kills
     // presubmit with no report file.
+    // a1 は終了コード 0 で正規のエラーオブジェクトを返す場合があり、同じコマンドで cleanup の a1CommentList でも確認済み。
+    // 処理名を付けてその `message` を出せば、通知を受けた人が認証障害とスキーマ変更を区別できる。
+    // 原因のない TypeError では、presubmit がレポートなしに終了してしまう。
     a1JsonMock.mockReturnValue({
       apiVersion: 'a1.error/v1',
       message: 'backend auth failure',
@@ -2149,6 +2323,8 @@ describe('comment/status reads (the a1 backing for dedup)', () => {
   it('getMrStatusChecks returns undefined when no checks array is recognizable', () => {
     // An unreadable gate state is NOT the same as "no checks exist" — the
     // caller must not emit the all-clear shape over a shape drift.
+    // ゲート状態を読めない場合もある。
+    // 応答形式の変化を、チェックが存在しないことを示す正常な空配列として伝えてはならない。
     a1JsonMock.mockReturnValue({ readyToMerge: false });
     expect(getMrStatusChecks(123, 'g/p')).toBeUndefined();
   });
@@ -2156,6 +2332,8 @@ describe('comment/status reads (the a1 backing for dedup)', () => {
   it('getMrStatusChecks keeps a found-but-empty checks array (no gates)', () => {
     // A gateless answer is a REAL statement — the GitHub contract's
     // "no CI at all" shape — not an unreadable payload.
+    // ゲートが実際にないという応答は、GitHub の「CI 自体がない」と同じ情報を持つ。
+    // 読めない応答とは区別する。
     a1JsonMock.mockReturnValue({ checks: [], readyToMerge: true });
     expect(getMrStatusChecks(123, 'g/p')).toEqual([]);
   });
@@ -2174,6 +2352,8 @@ describe('comment/status reads (the a1 backing for dedup)', () => {
     // unreadable gate state as no array at all: collapsing it to [] would
     // emit the all-clear shape over the string-entry drift the drop above
     // anticipates, capping nothing where the no-array twin caps an Approve.
+    // 見つかった配列の全項目がオブジェクトの検査で落ちた場合も、配列がない場合と同じくゲート状態は不明。
+    // [] に変換すると、上の検査が想定する文字列項目への形式変化ですべて正常と報告し、配列不在なら承認に上限を設ける場面で判定が制限されなくなる。
     a1JsonMock.mockReturnValue({ checks: ['lint: ok', 'build: ok'] });
     expect(getMrStatusChecks(123, 'g/p')).toBeUndefined();
   });
@@ -2183,6 +2363,9 @@ describe('comment/status reads (the a1 backing for dedup)', () => {
     // listMrComments tolerates (and pins). The caller maps that unreadable
     // gate state to pending; a throw here would crash presubmit with no
     // report file, stalling Step 7 of an Aone review.
+    // a1 が mr status に単独の `null` を返す場合がある。
+    // listMrComments でも同じ形式を受け付けて検証している。
+    // 呼び出し元がゲート状態不明を保留中として扱うので、ここで例外にして presubmit をレポートなしに終了させ、Aone レビューの手順7を止めないようにする。
     a1JsonMock.mockReturnValue(null);
     expect(getMrStatusChecks(123, 'g/p')).toBeUndefined();
   });

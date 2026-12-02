@@ -61,6 +61,8 @@ final class AgentSessionCommands {
     // A bound Session may be renamed under the Workspace-files opt-in
     // (the service checks the caller's Workspace role and the Session's
     // creator-keyed execution facts); unarchive stays gated.
+    // Workspace ファイル機能が有効ならバインド済み Session を改名できる。サービスが呼び出し元の
+    // Workspace ロールと作成者単位の実行条件を検査する。アーカイブ解除には引き続きゲートを適用する。
     boolean boundRenameAllowed(SessionMutationKind kind) {
         return kind == SessionMutationKind.RENAME && workspaceFilesEnabled;
     }
@@ -68,6 +70,8 @@ final class AgentSessionCommands {
     // Input admission records the supplied caller on the command
     // receipt, so the receipt's replay answers the actor who recorded it —
     // an OPERATOR's own retry of his own key — and not only the creator.
+    // 入力の受理時に指定された呼び出し元をコマンドの受領記録に保存する。これにより作成者だけでなく、
+    // 記録した操作主体である OPERATOR が自身のキーで再試行した場合にも結果を返せる。
     Admission insertTurnCommand(String tenantId, String operation,
             String idempotencyKey, String requestDigest, String sessionId,
             List<Map<String, Object>> input, String payloadDigest,
@@ -78,12 +82,20 @@ final class AgentSessionCommands {
         // installation and physical fencing, and nothing later in this
         // transaction takes the guard. The Session lock comes first, so this
         // transaction's snapshot is taken after it.
+        // Turn ごとの受け入れではテナントのガードを取らない。Session 行がライフサイクル開始との順序を
+        // 定め、requireOpen によるこのストレージの別名（フェンス）とディレクトリ行のロック付き読み取り
+        // が、移行フェンスの設定や実体のフェンシングとの順序を定める。この後もトランザクション内で
+        // テナントのガードは取得しない。最初に Session をロックするため、スナップショットはその後に
+        // 得る。
         SessionRecord session = storeRows.requireSessionForUpdate(tenantId, sessionId);
         sessionPolicies.requirePublicChildImmutable(session);
         // A bound Session's later Turn needs the same deployment opt-in as
         // its initial one; the service admits any caller holding OPERATOR
         // on the bound Workspace while the Session's creator-keyed
         // execution facts hold.
+        // バインド済み Session の後続 Turn には初回と同じデプロイ側の明示的な有効化が必要である。
+        // 作成者単位の実行条件が満たされる間は、バインドされた Workspace の OPERATOR 権限を持つ呼び出し
+        // 元を受理する。
         if (session.workspace() != null && !workspaceFilesEnabled) {
             throw AgentSessionPolicies.workspaceExecutionUnavailable();
         }
@@ -93,6 +105,9 @@ final class AgentSessionCommands {
         // all try to insert into the same gap. The unique business key deduplicates
         // racing inserts instead, and the service replays on
         // DuplicateKeyException.
+        // 再生の照会ではロックを取らない。テナント共有のコマンド索引で FOR UPDATE に該当行がない場合、
+        // ネクストキーロックで空き範囲まで保持し、並行した挿入と競合する。競合する挿入の重複は業務上の
+        // 一意キーで排除し、サービスが DuplicateKeyException 時に既存の結果を再生する。
         Optional<CommandRecord> existing = findCommand(tenantId, operation,
                 idempotencyKey);
         if (existing.isPresent()) {
@@ -146,6 +161,11 @@ final class AgentSessionCommands {
         // otherwise wedge every Turn admission without any recovery scan
         // reading those tables — while the operation-ledger barriers that
         // intentionally cover them stay untouched.
+        // W2 のハンドシェイク。バインド済み Session の未完了の実行操作は、確定処理がコミット時に再検査
+        // する使用中のバリアーであり、その途中に後続 Turn を割り込ませない。requireNoOpenOperation
+        // より範囲を狭くするのは意図的である。停滞した変更の受領記録（PENDING の SESSION_COMMAND）や進行
+        // 中の ACTION_RESPONSE のテーブルは復旧走査の対象外なので、それらまで含めるとすべての Turn
+        // の受理が止まり得る。それらを対象とする操作台帳側のバリアーは従来どおり保つ。
         if (session.workspace() != null
                 && sessionPolicies.hasOpenExecutionOperation(tenantId, sessionId)) {
             throw new ManagedAgentException(409,
@@ -171,6 +191,7 @@ final class AgentSessionCommands {
     }
 
     // Cancellation receipts preserve the caller just as input receipts do.
+    // 入力の受領記録と同じく、取消の受領記録にも呼び出し元を保持する。
     Admission insertCancelCommand(String tenantId, String operation,
             String idempotencyKey, String requestDigest, String sessionId,
             String turnId, String actorId) {
@@ -191,6 +212,7 @@ final class AgentSessionCommands {
         if (commandEffect) {
             // D7-2: a user cancel is due at once, never behind the Runtime
             // recovery park's recheck window.
+            // D7-2。ユーザーの取消はただちに実行期限に達し、Runtime 復旧の保留状態の再検査間隔を待たない。
             int updated = jdbc.update("UPDATE ma_turn SET status ="
                             + " 'CANCELLING', retry_after = NULL,"
                             + " error_code = CASE WHEN error_code = ? THEN NULL ELSE error_code END,"
@@ -210,6 +232,9 @@ final class AgentSessionCommands {
             // while another transaction already made it terminal. Re-read
             // it FOR UPDATE and settle this new cancel from the current
             // row; a CANCELLING Turn still carries it with the earlier one.
+            // insertCommand 前に読んだ Turn は古いスナップショットで、別トランザクションによりすでに終了
+            // した可能性がある。FOR UPDATE で読み直し、現在の行に基づき新しい取消を確定する。CANCELLING
+            // の Turn は先行の取消と一緒にこの取消も保持する。
             TurnRecord current = storeRows.requireTurnForUpdate(tenantId, sessionId,
                     turnId);
             boolean cancelled = "CANCELLED".equals(current.status());
@@ -237,6 +262,12 @@ final class AgentSessionCommands {
     // outcome stays answerable through the same contract as the pre-read
     // probe. A tombstoned Session answers the reads' 404 instead of the
     // live-Session refusal.
+    // 再生時の「記録した主体または作成者」規則を、既存記録を見つけた時点でも適用する。Session
+    // ロック下で既存の RENAME 受領記録が見つかったら、その記録の操作主体または Session の作成者にだけ
+    // 再利用を許す。権限確認より前に別の呼び出し元へ記録済み結果を渡したり、別のタイトルに対する
+    // ダイジェスト比較でキーの存在を明かしたりしない。旧形式の Session には操作主体別の変更制約がない
+    // ので、先行の照会と同じ契約でキーの結果を返す。削除済みの Session では存続中の Session 用の拒否で
+    // なく、読み取りと同じ 404 を返す。
     void requireRenameReplayOwner(SessionRecord session, CommandRecord previous, String actorId) {
         if (!previous.admitsReplayBy(actorId) && session.workspace() != null
                 && !workspaces.createdSession(session.tenantId(), actorId,
@@ -256,12 +287,20 @@ final class AgentSessionCommands {
      * without a delivery row, claim or lease. The returned revision orders the
      * best-effort journal notification the caller sends after this transaction
      * commits. A replayed command returns its recorded outcome unchanged.
+     *
+     * 名前変更の同期的な確定。公開表示の正は SQL 行であり、既存のコマンド受領記録と変更イベントを
+     * 共有する。配送行、処理権、リースは不要である。返したリビジョンは、このトランザクションの
+     * コミット後に呼び出し元が可能な範囲で送るジャーナル通知の順序を定める。再生時は記録済みの結果を
+     * そのまま返す。
      */
     SyncRename settleRenameSync(String tenantId, String key, String digest,
             String sessionId, String title, String actorId) {
         // No tenant guard, as in changeSessionModel: settlement writes no delivery row, so no
         // operation range is locked. The Session lock comes first, so the replay probe's snapshot
         // follows it; a racing Session reusing the key loses on the receipt's unique key.
+        // changeSessionModel と同じくテナントのガードは使わない。確定で配送行を書かず、操作範囲をロック
+        // しないためである。Session ロックを先に取り、続いて再生照会のスナップショットを得る。
+        // 別の Session が同じキーを使って競合すれば受領記録の一意キーで排除する。
         SessionRecord session = storeRows.requireSessionForUpdate(tenantId, sessionId);
         Optional<CommandRecord> previous = findCommand(tenantId, "RENAME_SESSION", key, false);
         if (previous.isPresent() && sessionId.equals(previous.get().sessionId())) {
@@ -271,6 +310,7 @@ final class AgentSessionCommands {
                 key, digest, sessionId, SessionMutationKind.RENAME, actorId);
         if ("COMPLETED".equals(command.status())) {
             // A replay sends no journal notification, so its revision is unused.
+            // 再生時にジャーナル通知は送らないので、リビジョンは使わない。
             return new SyncRename(storeRows.requireSessionForUpdate(tenantId, sessionId),
                     0, true);
         }
@@ -288,6 +328,7 @@ final class AgentSessionCommands {
     }
 
     // Mutation receipts preserve the caller just as input receipts do.
+    // 入力の受領記録と同じく、変更の受領記録にも呼び出し元を保持する。
     SessionMutationCommand beginSessionMutation(String tenantId,
             String operation, String idempotencyKey, String requestDigest,
             String sessionId, SessionMutationKind kind, String actorId) {
@@ -296,6 +337,11 @@ final class AgentSessionCommands {
         // read that misses gap-locks the tenant-shared receipt index, and concurrent admissions
         // of different keys would deadlock inserting into that gap. A racing Session reusing the
         // tenant-scoped key loses on the receipt's unique key instead (see insertCommand below).
+        // テナントのガードを取らず、最初に Session をロックする。その後に取得するスナップショットにより
+        // この Session のコマンドを直列化する。テナント共有の受領記録の索引で不要なギャップロックを取
+        // って別キーの並行挿入と競合しないよう、再生の照会はロックなしで行う。別の Session
+        // が同じテナント単位のキーを使って競合した場合は、受領記録の一意キーで排除する（後続の
+        // insertCommand を参照）。
         SessionRecord session = storeRows.requireSessionForUpdate(tenantId, sessionId);
         if (session.workspace() != null && !boundRenameAllowed(kind)) {
             throw AgentSessionPolicies.workspaceExecutionUnavailable();
@@ -339,6 +385,9 @@ final class AgentSessionCommands {
             // committed it first. A locking read normally sees it past this transaction's
             // snapshot; if an engine still hides it, the key is taken all the same. Nothing has
             // been written here yet.
+            // 受領記録の一意キーはすべてこのコマンドキーから導出するため、別要求が先にコミット済みである。
+            // 通常はロック付きの読み取りでスナップショット以降のコミットも見えるが、エンジン側でまだ見え
+            // ないとしてもキーは使用済みである。ここではまだ何も書いていない。
             CommandRecord winner = findCommand(tenantId, operation, idempotencyKey, true).orElse(null);
             if (winner == null) {
                 throw new ManagedAgentException(409, "idempotency_conflict",
@@ -353,6 +402,7 @@ final class AgentSessionCommands {
                         + " = ? WHERE receipt_key = ? AND namespace = 'SESSION_COMMAND'",
                 session.lastSequence(), ManagedReceipts.commandKey(tenantId, operation, idempotencyKey));
         // Older retired commands may have left their requested event behind.
+        // 過去に廃止されたコマンドでは、要求イベントが残っている場合がある。
         String requestedSource = SessionMutationEvents.mutationSource(operation, idempotencyKey, "requested");
         if (!eventJournal.hasSourceEvent(tenantId, sessionId, requestedSource)) {
             eventJournal.appendEvent(tenantId, sessionId, null,
@@ -400,6 +450,9 @@ final class AgentSessionCommands {
         // Harness before the retirement, but never over a later mutation:
         // while it was FAILED another key could begin and complete, and
         // completing this one now would revert that newer outcome.
+        // 廃止前に Harness に入った並行処理のため、廃止済みの受領記録でも完了させられる。
+        // ただし後続の変更を上書きしない。FAILED の間に他のキーで開始・完了した変更がある場合、
+        // 今これを完了すると新しい結果を元に戻してしまう。
         if ("FAILED".equals(command.status()) && supersededByLaterMutation(
                 tenantId, sessionId, operation, idempotencyKey, kind)) {
             throw new ManagedAgentException(409,
@@ -424,6 +477,7 @@ final class AgentSessionCommands {
                         "metadata", Map.of("title", title));
             }
             // An archived Session was closed first, so it stays closed.
+            // アーカイブ済み Session は先に閉じているので、閉じた状態を維持する。
             case UNARCHIVE -> {
                 jdbc.update("UPDATE ma_session SET"
                                 + " status = 'CLOSED', gmt_modified = ?, version ="
@@ -447,6 +501,8 @@ final class AgentSessionCommands {
             String idempotencyKey, String sessionId) {
         // Keep the digest and receipt for replay and concurrent completion.
         // A completed outcome must never be overwritten by a failing sibling.
+        // 再生や並行する完了のためダイジェストと受領記録を保持する。一方が失敗しても他方が完了させた結果
+        // を上書きしない。
         jdbc.update("UPDATE ma_request_receipt SET state = 'FAILED',"
                         + " gmt_modified = ? WHERE receipt_key = ? AND namespace = 'SESSION_COMMAND'"
                         + " AND session_id = ? AND state = 'PENDING'",
@@ -457,10 +513,16 @@ final class AgentSessionCommands {
     // (decision 11): the reconciler settles it from CancelEvidence, which
     // reads the original prompt's retained durable terminal event, and the
     // row is never claimed or delivered again.
-    /** Turn input whose submission no Harness answered (D7-2). */
+    // cancel_unconfirmed で保留した Turn の CANCEL は ACCEPTANCE_UNKNOWN_KINDS に該当する（決定事項
+    // 11）。照合処理は CancelEvidence が読み取る元のプロンプトの永続的な終端イベントに基づいて確定
+    // する。この行を取得・再配送することはない。
+    /** Turn input whose submission no Harness answered (D7-2). （Harness から送信への応答が得られなかった Turn 入力（D7-2）。） */
     static final String SUBMIT_INPUT_UNCONFIRMED = "submit_input_unconfirmed";
 
     /** A Turn cancel whose effect on an unobserved execution no Harness
+     *
+     * 観測できていない実行に対する取消の効果を、どの Harness も応答で示していない場合の Turn
+     * 取消（D7-2）。
      * answered (D7-2). */
     static final String CANCEL_UNCONFIRMED = "cancel_unconfirmed";
 
@@ -519,10 +581,22 @@ final class AgentSessionCommands {
      * cancel_unconfirmed: the cancel's effect on the unobserved execution
      * is itself unknown. A Turn that has not ended leaves its cancels
      * pending, so cancels of one Turn coalesce.
+     *
+     * Turn 自身のコミット済みの事実に基づき、その事実をコミットするトランザクション内で未完了の入力
+     * と取消を確定する。入力は Turn が Harness のイベント epoch を持った時点で受理済みとなる。
+     * Harness が Turn を受理するとディスパッチャーがこの値を記録する。それ以前に Turn が取り消される
+     * か失敗すれば入力は未配送で終わる。Harness が取り消した場合も、Harness が受理する前に Java
+     * が取り消した場合も、Turn の取消が成立すれば取消操作は完了する。別の結果で Turn が終了すれば
+     * turn_already_settled で失敗となる。受理済み Turn が managed_runtime_recovery_blocked
+     * で失敗した場合は、観測できない実行への取消の効果も不明なので cancel_unconfirmed を付けて
+     * recovery_blocked で保留する。Turn がまだ終了していなければ取消は待機状態を維持し、同じ Turn
+     * の複数の取消をまとめる。
      */
     void settleTurnCommands(String tenantId, String sessionId, String turnId, long now) {
         // Current reads only: every caller holds the Session row, but its
         // snapshot may predate that lock and miss a cancel committed since.
+        // 必ず最新状態を読み取る。どの呼び出し元も Session 行を保持しているが、スナップショットはその
+        // ロックより古く、後にコミットされた取消を含まないことがある。
         TurnRecord turn = storeRows.requireTurnForUpdate(tenantId, sessionId, turnId);
         boolean admitted = turn.harnessEventEpoch() != null;
         if (admitted) {
@@ -538,6 +612,8 @@ final class AgentSessionCommands {
             // A null epoch does not prove non-admission (R10-4): the submit
             // may have been admitted and its reply lost. The input parks
             // until the Session journal proves which (D7-2).
+            // epoch が null でも未受理とは限らない（R10-4）。送信が受理された後、応答を失った可能性が
+            // ある。どちらかを Session ジャーナルで確認できるまで入力を保留する（D7-2）。
             settleTurnCommand(tenantId, sessionId, turnId,
                     OperationKind.SUBMIT_INPUT, "RECOVERY_BLOCKED",
                     "JAVA_DURABLE", SUBMIT_INPUT_UNCONFIRMED, now);
@@ -559,6 +635,9 @@ final class AgentSessionCommands {
                 // settles itself in insertCancelCommand. A submission mark
                 // is enough: a null epoch does not prove non-admission
                 // (R10-4).
+                // Session 行をロックしているため、ここでまだ保留中の取消はどれも失敗より前に受理されたもので
+                // ある。後から受理される取消は insertCancelCommand で自身の結果を確定する。
+                // 送信の印があれば十分で、epoch が null というだけでは未受理を証明できない（R10-4）。
                 settleTurnCommand(tenantId, sessionId, turnId,
                         OperationKind.CANCEL, "RECOVERY_BLOCKED",
                         "JAVA_DURABLE", CANCEL_UNCONFIRMED, now);
@@ -574,6 +653,9 @@ final class AgentSessionCommands {
     // failed or cancelled one stays java_durable and blocked, so it is never
     // delivered again. A parked submit_input or Turn cancel is due for the
     // reconciler at once (decision 11).
+    // 完了した操作だけが配送済みとなり受領記録を持つ。失敗または取消の場合は java_durable のまま保留を
+    // 維持し、二度と配送しない。保留された submit_input または Turn の取消は、照合処理の対象にただちに
+    // 入る（決定事項11）。
     void settleTurnCommand(String tenantId, String sessionId,
             String turnId, OperationKind kind, String state,
             String admissionStage, String failureCode, long now) {
@@ -583,6 +665,9 @@ final class AgentSessionCommands {
         // operations. Left to the optimizer, a long settled history steers it
         // to a (kind, state) index whose range holds every Session's pending
         // rows, and two Sessions' settles then deadlock. H2 skips the hint.
+        // 識別子の索引を使い、ロック付きの走査を当該 Turn 自身の操作に限定する。確定済み履歴が長くなる
+        // と、オプティマイザーは全 Session の保留行を範囲に含む (kind, state) 索引を選びやすく、異なる
+        // Session の確定がデッドロックし得る。H2 にはこのヒントを適用しない。
         for (String operationRef : jdbc.queryForList("SELECT operation_ref"
                         + " FROM ma_operation /*! FORCE INDEX (uk_ma_operation_request) */"
                         + " WHERE scope_kind = 'SESSION' AND scope_id = ? AND"
@@ -706,6 +791,8 @@ final class AgentSessionCommands {
     // null for an actor id the registry key cannot encode: ManagedReceipts
     // stamps the receipt UNATTRIBUTED, which answers to the creator gate
     // alone.
+    // レジストリキーで表せない操作主体 ID には null を使う。ManagedReceipts は受領記録を UNATTRIBUTED
+    // とし、作成者による権限検査だけを適用する。
     static byte[] commandActorKey(String tenantId, String actorId) {
         if (actorId == null) {
             return null;
@@ -718,6 +805,7 @@ final class AgentSessionCommands {
     }
 
     // A mutation leaves the status unchanged until it completes.
+    // 変更操作が完了するまで状態は変えない。
     static void validateMutationStatus(SessionRecord session, SessionMutationKind kind) {
         AgentSessionPolicies.requireSessionStatus(session.status(),
                 kind == SessionMutationKind.RENAME ? "ACTIVE" : "ARCHIVED");
@@ -726,6 +814,8 @@ final class AgentSessionCommands {
     // The Session lock orders each new attempt against committed events.
     // Legacy receipts fall back to their original requested event; a
     // re-drive refreshes the boundary without appending another event.
+    // Session ロックにより新しい試行とコミット済みイベントの順序を確定する。旧形式の受領記録は元の要求
+    // イベントを使う。再試行ではイベントを追加せず境界を更新する。
     boolean supersededByLaterMutation(String tenantId,
             String sessionId, String operation, String idempotencyKey,
             SessionMutationKind kind) {
@@ -757,6 +847,7 @@ final class AgentSessionCommands {
     }
 
     // Automation-verb session boot-id bind (#14548); fill only when still empty.
+    // 自動処理コマンドの Session 起動 ID の結び付け（#14548）。まだ空の場合だけ設定する。
     void bindSessionHarness(String tenantId, String sessionId, String harnessBootId) {
         SessionRecord session = storeRows.requireSessionForUpdate(tenantId, sessionId);
         if (harnessBootId.equals(session.harnessBootId())) {

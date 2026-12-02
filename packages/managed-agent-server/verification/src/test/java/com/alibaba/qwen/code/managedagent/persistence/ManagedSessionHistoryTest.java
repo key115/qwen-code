@@ -73,6 +73,7 @@ class ManagedSessionHistoryTest {
             seedSession(jdbc, "tenant", "active", "ACTIVE", "PUBLIC");
             seedSession(jdbc, "tenant", "unrequested", "CLOSING", "PUBLIC");
             // Another tenant reuses the same Session ID.
+            // 別のテナントでも同じセッション ID を使う。
             seedSession(jdbc, "other", "close", "CLOSING", "CONTROL");
             seedOperation(jdbc, "tenant", "close", "close-terminal", "CLOSE", "FAILED", 900, 900);
             seedOperation(jdbc, "tenant", "close", "close-early", "CLOSE", "PENDING", 90, 100);

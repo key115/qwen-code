@@ -30,6 +30,9 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * The web-terminal opt-in selects the terminal-capable measured digest for
  * newly resolved ordinary local Workspace bindings, and refuses startup
  * without tool measurements.
+ *
+ * Web 端末を明示的に有効にすると、新たに解決した通常のローカル Workspace バインディングには端末
+ * 対応の計測済みダイジェストを選ぶ。ツールの計測値がなければ起動を拒否する。
  */
 class WorkspaceRuntimeWebTerminalTest {
     private static final String TENANT = "terminal-tenant";
@@ -138,9 +141,12 @@ class WorkspaceRuntimeWebTerminalTest {
         Fixture fixture = fixture(true, true);
         var session = fixture.store().requireSession(TENANT, fixture.sessionId());
         // Without a wired repository the placement check stands.
+        // リポジトリが接続されていなければ、配置による検査がそのまま適用される。
         assertThat(fixture.resolver().terminalCapable(session)).isTrue();
         // A binding recorded at the measured digest is refused by the relay's
         // admission, so the hint must not advertise a terminal for it.
+        // 計測済みダイジェストで記録されたバインディングはリレーの受付が拒否するため、そのヒントで端末を
+        // 利用可能と表示してはならない。
         var repository = org.mockito.Mockito.mock(
                 com.alibaba.qwen.code.runtimebroker.RuntimeBindingRepository.class);
         var binding = org.mockito.Mockito.mock(
@@ -215,6 +221,8 @@ class WorkspaceRuntimeWebTerminalTest {
                 WorkspaceExecutionProfile.TERMINAL_CAPABILITY_DIGEST, false);
         // Ascending binding ids: the newer terminal row wins over the older
         // measured row, so the hint is true.
+        // バインディング ID が昇順の場合、新しい端末用の行が古い計測済みの行より優先するので、ヒントは
+        // true となる。
         org.mockito.Mockito.when(repository.findByHarnessSession(
                 org.mockito.ArgumentMatchers.eq(TENANT),
                 org.mockito.ArgumentMatchers.eq(fixture.sessionId()),
@@ -224,6 +232,8 @@ class WorkspaceRuntimeWebTerminalTest {
         assertThat(fixture.resolver().terminalCapable(session)).isTrue();
         // Reversed ids: the newest READY row is measured, so the hint is false
         // even though an older terminal row exists.
+        // ID を逆にした場合、最新の READY 行が計測済みなので、古い端末用の行が残っていてもヒントは
+        // false となる。
         var olderTerminal = binding("b-1", ready,
                 WorkspaceExecutionProfile.TERMINAL_CAPABILITY_DIGEST, false);
         var newerMeasured = binding("b-2", ready,
@@ -247,6 +257,8 @@ class WorkspaceRuntimeWebTerminalTest {
         // A full first page of measured rows, then a second page whose newest
         // READY row carries the terminal digest. A single-page read would stop
         // at the measured rows and answer false while admission succeeds.
+        // 最初のページすべてを計測済みの行で埋め、次のページの最新 READY 行には端末用ダイジェストを持
+        // たせる。1ページしか読まなければ計測済みの行で検索が終わり、受付できるのに false を返す。
         var firstPage = new java.util.ArrayList<
                 com.alibaba.qwen.code.runtimebroker.RuntimeBindingRecord>();
         for (int i = 0; i < 100; i++) {
@@ -279,6 +291,8 @@ class WorkspaceRuntimeWebTerminalTest {
                 com.alibaba.qwen.code.runtimebroker.RuntimeBindingRepository.class);
         // A READY terminal-digest row that is draining must not advertise a
         // terminal: the relay would attach to a runtime on its way out.
+        // 端末用ダイジェストを持つ READY 行でもドレイン中なら端末を利用可能と表示しない。
+        // リレーが退役中の Runtime に接続してしまうためである。
         var draining = binding("b-1",
                 com.alibaba.qwen.code.runtimebroker.RuntimeBindingRecord.State.READY,
                 WorkspaceExecutionProfile.TERMINAL_CAPABILITY_DIGEST, true);
@@ -304,6 +318,8 @@ class WorkspaceRuntimeWebTerminalTest {
         // Pin the page size to the repository's 1-100 bound: a limit outside it
         // would be rejected by the real repository, so anyInt() alone hides a
         // production page size that drifts past the bound.
+        // ページサイズはリポジトリの範囲1～100であることを検証する。範囲外は実際のリポジトリが拒否する
+        // が、anyInt() だけでは本番の値が上限を超えても検出できない。
         org.mockito.Mockito.when(repository.findByHarnessSession(
                 org.mockito.ArgumentMatchers.eq(TENANT),
                 org.mockito.ArgumentMatchers.eq(fixture.sessionId()),

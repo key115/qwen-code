@@ -35,6 +35,15 @@ import java.util.function.BiConsumer;
  * a lost answer never rewrites a newer one. Refusals are the daemon's own
  * HTTP exception with the code the hosted route answers, so the control
  * plane's translation is exercised as in production.
+ *
+ * H6b。Hosted Harness の自動処理経路をメモリ上で模擬し、hosted-automation-session.ts と同じよう
+ * に応答する。定義のリビジョンは内容のダイジェスト付きで追記し、変更のない定義には記録済みの応答
+ * を返す。廃止済みの系列はすべての操作を拒否する。実行は発生予定から導出し、同じ予定の再発火では
+ * 同じ実行を返す。照合処理はウェイクで起動したターンが異常終了した実行を修復し、他は変更なしと
+ * 報告する。古い定義リビジョンは拒否する。同じ operationId で再中継された変更には、当初コミット
+ * したリビジョンを返す。操作自体がジャーナルに残るため、応答消失後の再試行でも新しいリビジョンを
+ * 上書きしない。拒否には Hosted ルートと同じコードを持つ Daemon 自身の HTTP 例外を使い、
+ * コントロールプレーンのエラー変換を本番と同じ形で検査する。
  */
 public final class AutomationHarnessFake {
     private final BiConsumer<String, Map<String, Object>> projectSchedule;
@@ -63,47 +72,65 @@ public final class AutomationHarnessFake {
     private final Map<String, Map<String, Object>> schedules =
             new LinkedHashMap<>();
     private final Map<String, Map<String, Object>> runs = new LinkedHashMap<>();
-    /** The definition summary each committed mutation operation answered. */
+    /** The definition summary each committed mutation operation answered. （コミット済みの各変更操作が返した定義の概要。） */
     private final Map<String, Map<String, Object>> mutations =
             new LinkedHashMap<>();
     /**
      * A test seam: how the next fires of gated definitions decide, in order
      * (`quiet`, `delivered`, `failed`, `blocked` or `unknown`, optionally
      * `outcome:detail`); an empty queue delivers.
+     *
+     * テスト用に、ゲート付き定義が次に発火したときの結果を順番に指定する。値は quiet、delivered、
+     * failed、blocked、unknown で、必要なら outcome:detail 形式にする。キューが空なら配送する。
      */
     public final Deque<String> gateAnswers = new ArrayDeque<>();
-    /** Runs after a probe and before its answer: a revision landing then. */
+    /** Runs after a probe and before its answer: a revision landing then. （照会の実行後、応答を返す前に起動し、その間にリビジョンが反映される状況を作る。） */
     public Runnable beforeGateAnswer;
-    /** The gate probes the fake ran, as `scheduleId|occurrenceKey`. */
+    /** The gate probes the fake ran, as `scheduleId|occurrenceKey`.
+     * 疑似実装が行ったゲートの照会を scheduleId|occurrenceKey の形式で記録する。
+     */
     public final List<String> probes = new ArrayList<>();
 
     /**
      * A test seam: the Session cannot run gates (no Shell, or a pinned Hook
      * catalog), so a definition naming one is refused before it commits.
+     *
+     * Shell がない、または Hook カタログが固定されているため、Session がゲートを実行できない状況を
+     * テストする。そのゲートを指定する定義はコミット前に拒否される。
      */
     public volatile boolean gateUnsupported;
-    /** A test seam: thrown once by the next fire_run, then cleared. */
+    /** A test seam: thrown once by the next fire_run, then cleared. （次の fire_run が一度だけ投げ、その後に消去するテスト用の例外。） */
     public volatile RuntimeException failNextFire;
-    /** A test seam: the next fire_run commits its run, then loses its answer. */
+    /** A test seam: the next fire_run commits its run, then loses its answer. （次の fire_run が実行をコミットした後に応答を失う状況を指定する。） */
     public volatile RuntimeException failAfterNextFireCommit;
     /**
      * A test seam: runs of this set answer a reconcile as repaired (their
      * wake turn crashed and the aftermath settles them `failed`), all
      * others report untouched as the route does over a live turn.
+     *
+     * テスト用に、この集合内の実行は照合で修復済みと返す。ウェイクで起動したターンが異常終了し、
+     * その後処理で failed が確定した場合に相当する。他は進行中のターンに対する実際のルートと同じく
+     * 変更なしを返す。
      */
     public final Set<String> crashedRuns = new HashSet<>();
-    /** A test seam: thrown once by the next reconcile_run, then cleared. */
+    /** A test seam: thrown once by the next reconcile_run, then cleared.
+     * 次の reconcile_run が一度だけ投げ、その後に消去するテスト用の例外。
+     */
     public volatile RuntimeException failNextReconcile;
-    /** Runs once as the next reconcile_run arrives: a Session ending then. */
+    /** Runs once as the next reconcile_run arrives: a Session ending then.
+     * 次の reconcile_run の到着時に一度だけ起動し、その瞬間に Session が終了する状況を作る。
+     */
     public Runnable beforeReconcile;
     /**
      * A test seam: the next define_schedule commits (its operation, too)
      * and then has its answer lost once.
+     *
+     * 次の define_schedule が定義と操作をコミットした後、応答を一度失う状況を指定する。
      */
     public volatile RuntimeException failAfterNextDefineCommit;
-    /** The same seam for retire_schedule. */
+    /** The same seam for retire_schedule. （retire_schedule にも同じテスト用の仕組みを使う。） */
     public volatile RuntimeException failAfterNextRetireCommit;
-    /** A test seam: the next define/retire is refused before any commit. */
+    /** A test seam: the next define/retire is refused before any commit. （次の定義または廃止を、何もコミットする前に拒否する状況を指定する。） */
     public volatile RuntimeException failNextMutation;
 
     public synchronized Map<String, Object> run(String sessionId,
@@ -128,6 +155,7 @@ public final class AutomationHarnessFake {
                 Map<?, ?> definition = (Map<?, ?>) body.get("definition");
                 // The Harness's shell checks refuse a backgrounded gate before
                 // anything commits.
+                // Harness の Shell の検査は、バックグラウンド化されたゲートをコミット前に拒否する。
                 if (definition != null && definition.get("gate") instanceof String gate
                         && gate.trim().endsWith("&")) {
                     throw refusal(400, "automation_gate_invalid");
@@ -145,6 +173,9 @@ public final class AutomationHarnessFake {
                 // One idempotency key is one operation on the public
                 // surface; the journal is the recoverable record, so a
                 // cross-kind reuse conflicts instead of committing twice.
+                // 公開インターフェースでは、一つの冪等性キーが示すのは一つの操作である。
+                // 復元可能な記録はジャーナルにあるため、別種の操作へのキーの再利用は競合となり、
+                // 二重にコミットしない。
                 if (mutations.containsKey(sessionId + "|retire|"
                         + body.get("operationId"))) {
                     throw refusal(409, "automation_operation_conflict");
@@ -163,6 +194,7 @@ public final class AutomationHarnessFake {
                     schedule.put("catchUpLimit", null);
                     schedule.put("enabled", true);
                     // The complete shape, as the Harness writes it.
+                    // Harness が書き込む完全な形式。
                     schedule.put("gate", null);
                     schedule.put("state", "admitted");
                     apply(schedule, definition);
@@ -192,6 +224,8 @@ public final class AutomationHarnessFake {
                 }
                 // The operation is part of the commit, so a relay whose
                 // answer is lost replays it instead of committing twice.
+                // 操作もコミットに含まれるため、応答を失ったリレーは二重にコミットせず記録済みの操作を再生
+                // する。
                 projectSchedule.accept(sessionId, schedule);
                 mutations.put(mutationKey, new LinkedHashMap<>(schedule));
                 RuntimeException failure = failAfterNextDefineCommit;
@@ -214,6 +248,7 @@ public final class AutomationHarnessFake {
                 }
                 // Same cross-kind rule as define: reusing the key for the
                 // other operation kind conflicts, never commits.
+                // 定義時と同じ種別間の規則を適用する。別種の操作に同じキーを使うと競合し、コミットしない。
                 if (mutations.containsKey(sessionId + "|define|"
                         + body.get("operationId"))) {
                     throw refusal(409, "automation_operation_conflict");
@@ -252,12 +287,15 @@ public final class AutomationHarnessFake {
                         occurrenceKey);
                 // The order the funnel keeps: a committed run answers
                 // first — whatever the definition did since.
+                // 自動処理経路の優先順。その後で定義がどう変化しても、コミット済みの実行があれば最初にその
+                // 結果を返す。
                 Map<String, Object> existing = runs.get(sessionId + "|"
                         + runId);
                 if (existing != null) {
                     Map<String, Object> answered = new LinkedHashMap<>(existing);
                     // Like the funnel, a run a gate admitted answers its
                     // delivery again.
+                    // 実際の自動処理経路と同様に、ゲートが受け入れた実行には元の配送結果を再び返す。
                     boolean gated = Boolean.TRUE.equals(answered.remove("gated"));
                     result.put("run", answered);
                     result.put("inputId", AutomationLedgerStore.automationInputId(runId));
@@ -283,6 +321,8 @@ public final class AutomationHarnessFake {
                 if (schedule.get("gate") instanceof String) {
                     // The probe runs before any claim, under identities
                     // derived from the occurrence; only a delivery claims.
+                    // 取得権を確保する前に、発生予定から導いた識別子で照会する。取得権を確保するのは配送する
+                    // 場合だけである。
                     probes.add(scheduleId + "|" + occurrenceKey);
                     String scripted = gateAnswers.pollFirst();
                     Runnable hook = beforeGateAnswer;
@@ -354,6 +394,8 @@ public final class AutomationHarnessFake {
                     // words: the run settles failed with its execution
                     // unknown, its parked executions cancel, its lease
                     // comes back.
+                    // ウェイクで起動したターンが異常終了した後の状態を、ルートが返す表現に合わせる。
+                    // 実行結果は不明のまま失敗で確定し、保留中の実行はキャンセルされ、リースは返却される。
                     run.put("state", "failed");
                     run.put("execution", "outcome_unknown");
                     repaired = true;
@@ -373,14 +415,16 @@ public final class AutomationHarnessFake {
                 .count();
     }
 
-    /** The runs the funnel carries for a Session: a replayed fire never mints a second. */
+    /** The runs the funnel carries for a Session: a replayed fire never mints a second.
+     * 自動処理経路がある Session について保持する実行。発火を再生しても二つ目の実行は作成しない。
+     */
     public synchronized int runCount(String sessionId) {
         return (int) runs.keySet().stream()
                 .filter(key -> key.startsWith(sessionId + "|"))
                 .count();
     }
 
-    /** The committed definition summary, or null when none committed. */
+    /** The committed definition summary, or null when none committed. （コミットした定義の概要。コミット済みのものがなければ null。） */
     public synchronized Map<String, Object> scheduleOf(String sessionId,
             String scheduleId) {
         Map<String, Object> schedule = schedules.get(sessionId + "|"
@@ -395,7 +439,9 @@ public final class AutomationHarnessFake {
                 .toList();
     }
 
-    /** The definition's field set, shared by apply, replayCheck and digest. */
+    /** The definition's field set, shared by apply, replayCheck and digest.
+     * apply、replayCheck、digest で共有する定義のフィールド集合。
+     */
     private static final List<String> DEFINITION_FIELDS = List.of("goal",
             "cron", "timezone", "sessionMode", "overlap", "catchUp",
             "catchUpLimit", "enabled", "prompt", "gate");
@@ -416,6 +462,10 @@ public final class AutomationHarnessFake {
      * a define every field the request names, must be the ones the
      * operation committed — a retry under one id naming another is a
      * conflict, never another request's result.
+     *
+     * 自動処理経路の再生時の照合。操作の対象と、定義要求で指定したすべてのフィールドが、元の操作の
+     * コミット内容に一致する必要がある。同じ ID で別の対象を指定した再試行は競合とし、他の要求の結果
+     * を返さない。
      */
     private static void replayCheck(Map<String, Object> prior,
             String scheduleId, Map<?, ?> definition) {
@@ -452,7 +502,9 @@ public final class AutomationHarnessFake {
         }
     }
 
-    /** The daemon client's HTTP refusal, as the hosted route answers it. */
+    /** The daemon client's HTTP refusal, as the hosted route answers it.
+     * Hosted ルートが返す形の、Daemon クライアントの HTTP 拒否応答。
+     */
     public static HarnessHttpFailure refusal(int status, String code) {
         String body = "{\"error\":\"" + code + "\",\"code\":\"" + code + "\"}";
         return new HarnessHttpFailure("POST /session/:id/automations/operations failed with HTTP " + status

@@ -235,6 +235,9 @@ export const useAttentionNotifications = ({
             })
             .catch(() => {
               // Silently ignore errors - fireNotificationHook has internal error handling
+              //
+              // 日本語
+              // fireNotificationHook は内部でエラー処理を行うので、ここではエラーを通知しない。
             });
         }
         idleNotificationSentRef.current = true;

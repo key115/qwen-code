@@ -39,6 +39,8 @@ describe('Help Component', () => {
     expect(output).toContain('Keyboard Shortcuts:');
     expect(output).toContain('Ctrl+C');
     // The cycle-mode shortcut display varies by platform (Shift+Tab or Alt+Q)
+    // モードを順送りするキーの表示はプラットフォームによって異なる。
+    // Shift+Tab または Alt+Q を使う。
     expect(output).toMatch(/Shift\+Tab|Alt\+Q/);
     expect(output).toContain('Page Up/Page Down');
     unmount();

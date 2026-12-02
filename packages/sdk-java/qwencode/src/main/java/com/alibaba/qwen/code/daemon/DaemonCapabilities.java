@@ -4,7 +4,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 
-/** Validated capabilities returned by {@code GET /capabilities}. */
+/** Validated capabilities returned by {@code GET /capabilities}. （{@code GET /capabilities} が返した検証済みの対応機能。） */
 public final class DaemonCapabilities {
     private final int version;
     private final String mode;

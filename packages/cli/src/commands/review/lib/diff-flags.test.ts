@@ -9,6 +9,10 @@
 // "redundant" fails nothing else in the suite — the handler tests mock the
 // capture and the integration fixtures parse both shapes — so the pins are
 // asserted where they are declared.
+// ここで固定する設定は、後続の各パーサーが前提とする契約である。
+// いずれも既定値のままだとどれかが壊れる。
+// ハンドラーのテストは差分取得をモックし、統合テストの入力は両形式とも解析できるため、「冗長」として削除しても他で検出できない。
+// そこで定義の近くで固定値を検証する。
 
 import { describe, it, expect } from 'vitest';
 import { PINNED_DIFF_CONFIG, PINNED_DIFF_FLAGS } from './diff-flags.js';
@@ -23,12 +27,16 @@ describe('the pinned diff config', () => {
     // the chunk plan, the anchors, the oracle — sees one shape instead of
     // two; dropping this pin makes every non-ASCII path take the quoted
     // path through all of them.
+    // Git は既定で非 ASCII バイトを含むパスを C 形式で引用する。
+    // fetch-pr の範囲確認処理も念のため引用を外すが、取得時に形式を統一すれば、分割計画、行の位置特定、範囲確認のすべてが 1 つの形式を扱える。
+    // この指定を外すと非 ASCII の全パスが各段階で引用付きの経路を通る。
     expect(config).toContain('core.quotePath=false');
   });
 
   it('pins diff.suppressBlankEmpty=false — a blank context line is a space', () => {
     // With it set, git prints a blank context line as an empty record and
     // the parser's new-side cursor cannot tell context from structure.
+    // この設定が有効だと Git は空白の文脈行を空レコードとして出力し、変更後の行番号を追跡するパーサーが文脈行と構造上の区切りを区別できない。
     expect(config).toContain('diff.suppressBlankEmpty=false');
   });
 
@@ -52,6 +60,11 @@ describe('the pinned diff config', () => {
     // chunk plan, the anchors and the containment oracle stop naming real
     // files; without `--ignore-submodules=none` a user config hides a
     // changed gitlink entirely).
+    // スナップショットを取らず、計画を壊しうる設定を個別にすべて確かめる。
+    // 利用者の設定次第で、色付けによってチャンクが 0 件になり、外部 diff や textconv によって unified diff 以外が出力され、パスから外す a/・b/ の接頭辞が別名になる。
+    // --no-relative がないとサブディレクトリでの取得時にリポジトリ側の接頭辞が失われ、計画、位置特定、範囲確認のパスが実ファイルを指さなくなる。
+    // --ignore-submodules=none がないと変更された gitlink が利用者設定で消える場合もある。
+    // これらはいずれも単独で問題を起こせるため、宣言時点ですべて検証する。
     for (const flag of [
       '--no-ext-diff',
       '--no-textconv',

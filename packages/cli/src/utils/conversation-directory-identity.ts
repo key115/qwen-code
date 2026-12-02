@@ -51,12 +51,43 @@ import { isAbsolute, join, relative, resolve, sep } from 'node:path';
  * core out of its import graph — the bundle-closure trade-off
  * serve/managed-scratch-workspace.ts cites this docblock for — and
  * `same-file.ts` is a leaf helper that imports only node builtins.
+ *
+ * 日本語
+ * ファイルの同一性を `ino` で証明できる場合に限り true を返す。
+ * FAT、exFAT、および SMB 系ファイルシステムの一部は `Stats.ino === 0` を返す。
+ * Windows ではファイル ID が JavaScript の安全な整数範囲を超える場合がある。
+ * どちらも number 型の `Stats` では、同一性を厳密に証明するために使えない。
+ * 一方、`{ bigint: true }` で stat を取れば 64 ビット ID を正確に取得できる。
+ * その場合は安全な整数の条件は適用せず、`ino === 0` だけが検証不能になる。
+ * 下に挙げる 2 つの bigint の実装を参照。
+ * この述語が、インポート元である会話ディレクトリの同一性チェック
+ * （`acp-integration/acpAgent.ts`）の検証可否を定める。
+ * 下記 4 箇所では意図的に条件をインラインで実装している。この述語を変更するときは、そちらもそろえる。
+ * - `syncStandaloneRoot`（serve/conversations/conversation-workspace.ts）は、開いたファイルハンドルを
+ *   `sync` の前後で再検証するため、述語とルートの同一性を判定する複合条件をインラインで持つ。
+ * - `hasExpectedManagedDirectoryIdentity`（acp-integration/acpAgent.ts）は、通信で受け取る
+ *   `{ device, inode }` に `inodeVerifiable` がなく、`inode !== 0` で検証可否を判断する必要があるため、
+ *   複合条件をインラインで持つ。
+ * - `isSameFile`（commands/review/lib/same-file.ts）と `directoryIdentityOf`
+ *   （serve/conversations/standalone-deletion-journal.ts）は、`{ bigint: true }` の正確な ID に対し、
+ *   0 でない条件だけをそれぞれ実装する。この 2 箇所を上の安全な整数の条件に統一してはいけない。
+ *   ID は正確なので、範囲外で拒否すると両方の比較が弱まり、#11848 で追跡している
+ *   2^53 を超える NTFS の ID で、検証に失敗したまま通過する問題が再発する。
+ * core の標準の述語（packages/core/src/utils/file-identity.ts）は、0 でないことを判定し、
+ * bigint も扱える（`Number(ino) !== 0`）。ここをその述語に合わせて条件を広げると、
+ * Windows の 2^53 を超えるトランスクリプトの inode に対する `assertVerifiableTranscriptIdentity` の
+ * 判定まで変わる。詳しい理由は commands/review/lib/same-file.ts の `tryStat` の上にある。
+ * bigint を使う 2 箇所は、それぞれの理由から core をインポートせず条件を直接記述する。
+ * `standalone-deletion-journal.ts` は serve のエントリーポイントから読み込まれるので、
+ * インポートの依存関係に core を含めない。このバンドル上の判断については、
+ * serve/managed-scratch-workspace.ts がこのコメントを参照する。
+ * `same-file.ts` は Node.js の組み込みモジュールだけに依存する末端のヘルパー。
  */
 export function hasVerifiableInode(ino: number): boolean {
   return Number.isSafeInteger(ino) && ino > 0;
 }
 
-/** The inode value to store: the input when verifiable, else 0. */
+/** The inode value to store: the input when verifiable, else 0. （保存する inode の値。検証できる場合は入力値、できない場合は 0。） */
 export function normalizedInode(ino: number): number {
   return hasVerifiableInode(ino) ? ino : 0;
 }
@@ -75,6 +106,13 @@ export interface ConversationRootIdentity {
    * guarantee, but refusing to establish the root would make Conversations
    * permanently unusable on exFAT/FAT and some SMB mounts: "cannot prove
    * unchanged" is not "changed". Callers should surface this once per root.
+   *
+   * 日本語
+   * ファイルシステムが inode 番号を公開せず、`dev:ino` による同一性の証明ができない場合は false。
+   * この場合はデバイス、正規化したパス、stat の属性で比較する。同じパスへの置き換えは検出できず、
+   * 保証は弱まる。一方、ルートの確立を拒否すると exFAT、FAT、および一部の SMB マウントで
+   * 会話機能が常に使えなくなる。同一性を証明できないだけでは、変更があったとは判断できない。
+   * 呼び出し元はルートごとに一度、この制約を知らせる。
    */
   readonly inodeVerifiable: boolean;
 }
@@ -114,6 +152,12 @@ export class ConversationDirectoryIdentityError extends Error {
     // own property that exists only when one was provided; a class field
     // declaration would define an enumerable `cause: undefined` on every
     // instance instead.
+    //
+    // 日本語
+    // オプションをまとめて Error に渡すと、指定された場合だけ `cause` が
+    // 列挙不可の自身のプロパティになる。一方、クラスフィールドとして宣言すると
+    // 全インスタンスに列挙可能な `cause: undefined` が
+    // 定義される。
     super(
       `Conversation ${scope} identity validation failed: ${reason}`,
       cause !== undefined ? { cause } : undefined,
@@ -189,6 +233,14 @@ function hasRootIdentity(
  *
  * Also the anti-swap comparator for ACP managed relocation: acpAgent.ts
  * imports it directly rather than restating it.
+ *
+ * 日本語
+ * `before` と `after` を同じディレクトリとして扱える場合に限り true を返す。
+ * これらの比較は `realpath` の前後でディレクトリの差し替えを検出する。
+ * inode を得られる場合は一致する必要がある。ファイルシステムが inode を報告しなければ、
+ * 比較できず、変更と報告すると誤検出で機能が使えなくなるため、デバイスの一致だけを求める。
+ * ACP が管理対象ディレクトリを移動するときの差し替え検出にも使う。
+ * acpAgent.ts は条件を再実装せず、直接インポートする。
  */
 export function isSameDirectoryIdentity(before: Stats, after: Stats): boolean {
   const beforeVerifiable = hasVerifiableInode(before.ino);
@@ -370,6 +422,10 @@ async function inspectConversationNamedDirectoryIdentity(
   } catch (error) {
     // A child deleted between the lstat and the realpath is "already gone" —
     // the same verdict as the initial-lstat ENOENT — not an identity change.
+    //
+    // 日本語
+    // lstat と realpath の間に子が削除された場合は、すでに存在しないと扱う。
+    // 最初の lstat が ENOENT を返す場合と同じで、同一性が変わったとは判定しない。
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
     throwIdentityIoError('child', error);
   }

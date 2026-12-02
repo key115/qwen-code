@@ -202,6 +202,7 @@ describe('<ToolGroupMessage />', () => {
         },
       );
       // pending-tool should now be visible
+      // pending-tool が表示されること。
       const output = lastFrame();
       expect(output).toContain('successful-tool');
       expect(output).toContain('pending-tool');
@@ -533,6 +534,7 @@ describe('<ToolGroupMessage />', () => {
         },
       );
       // write_file (Pending) should now be visible
+      // 保留中の write_file が表示されること。
       const output = lastFrame();
       expect(output).toContain('Read');
       expect(output).toContain('Bash');
@@ -831,7 +833,7 @@ describe('<ToolGroupMessage />', () => {
         }),
         createToolCall({
           callId: 'tool-3',
-          resultDisplay: '', // No result
+          resultDisplay: '', // No result（結果なし。）
         }),
       ];
       const item = createItem(toolCalls);
@@ -981,6 +983,8 @@ describe('<ToolGroupMessage />', () => {
       // AskUser tools in progress are rendered by AskUserDialog, not ToolGroupMessage.
       // When AskUser is the only tool and borderBottom=false (no border to close),
       // the component should render nothing.
+      // 実行中の AskUser ツールは AskUserDialog が描画する。
+      // AskUser が唯一のツールで borderBottom=false（閉じる枠線がない）なら、このコンポーネントは何も描画しない。
       const toolCalls = [
         createToolCall({
           callId: 'ask-user-tool',
@@ -1000,6 +1004,7 @@ describe('<ToolGroupMessage />', () => {
         { config: baseMockConfig, settings: fullVerbositySettings },
       );
       // AskUser tools in progress are rendered by AskUserDialog, so we expect nothing.
+      // 実行中の AskUser ツールは AskUserDialog が描画するため、ここでは何も表示されないことを期待する。
       expect(lastFrame({ allowEmpty: true })).toBe('');
       unmount();
     });
@@ -1052,6 +1057,7 @@ describe('<ToolGroupMessage />', () => {
       );
 
       // With the fold system, explicit closing slices no longer render visible borders
+      // 折りたたみ機構の導入により、明示的な終了部分でも目に見える枠線は描画しない。
       expect(lastFrame({ allowEmpty: true })).toBeDefined();
       unmount();
     });
@@ -1231,6 +1237,7 @@ describe('<ToolGroupMessage />', () => {
       );
 
       // With the fold system, explicit closing slices no longer render visible borders
+      // 折りたたみ機構の導入により、明示的な終了部分でも目に見える枠線は描画しない。
       expect(lastFrame({ allowEmpty: true })).toBeDefined();
       unmount();
     });

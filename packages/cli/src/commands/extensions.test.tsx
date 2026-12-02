@@ -38,6 +38,7 @@ describe('extensions command', () => {
       .locale('en');
 
     // This should throw as 'install' requires a source argument
+    // install にはインストール元の引数が必須なので、例外になるはず。
     expect(() => parser.parse('extensions install')).toThrow(
       'Not enough non-option arguments',
     );
@@ -64,6 +65,9 @@ describe('extensions command', () => {
     // parseAsync keeps the async handler in-band: a failing list must
     // surface as this test's failure, not float past the file's teardown
     // as an unhandled rejection.
+    // list は引数が不要なので例外にならない。
+    // parseAsync の完了を待ち、非同期ハンドラーの失敗をこのテストの失敗として扱う。
+    // テスト後の後片付けが済んでから未処理の拒否が発生するのを防ぐ。
     await expect(parser.parseAsync('extensions list')).resolves.toBeDefined();
   });
 

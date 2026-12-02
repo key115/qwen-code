@@ -31,6 +31,14 @@
  *   → cross-context: Global:edit:clear (no handler)
  *   → next result: Global:app:interrupt (returns true)
  */
+// useContextRouting は KeypressContext の唯一の購読者で、キー入力を振り分ける入口を1つにまとめる。
+// 以前の優先度付き MultiMap に代えて resolveAll で一致するコンテキストをすべて取得し、優先順に各コンテキストのアクションハンドラーを試す。
+// 処理されなければ hasHandler の結果にかかわらず、同じコンテキストのフォールバックも試す。
+// たとえば Dialog の Enter が dialog:confirm に割り当てられていても、BTD のハンドラーは SUBMIT が見つからないと false を返し、Dialog のフォールバックにある RETURN や DELETE などを実行する必要がある。
+// なお未処理なら、同じアクションをほかの有効なコンテキストへ渡す。
+// この際フォールバックは渡さない。
+// 一致する割り当てが1つもない場合、Chat のように未割り当てキーを受けるため、有効な各コンテキストのフォールバックを優先順に試す。
+// Ctrl+C の例では Chat の edit:clear が入力を消して false を返し、Chat のフォールバックと Global の edit:clear が処理しなければ、次に一致する Global の app:interrupt が true を返す。
 
 import { useCallback, useRef, useEffect } from 'react';
 import { runLogger } from '@qwen-code/core';
@@ -51,10 +59,15 @@ import { resolveAll } from '../key/contextResolver.js';
 /**
  * Options for the context routing hook.
  */
+// コンテキストごとに入力を振り分けるフックのオプション。
 interface ContextRoutingOptions {
   /** Enable context-based routing. Default: false. */
+  // コンテキストに基づく振り分けを有効にする。
+  // 既定は false。
   enabled: boolean;
   /** Enable debug logging of resolve results. Default: false. */
+  // 解決結果のデバッグログを有効にする。
+  // 既定は false。
   debug?: boolean;
 }
 
@@ -68,6 +81,9 @@ interface ContextRoutingOptions {
  *
  * Typically called once in AppContainer.
  */
+// コンテキストに基づくキー入力の振り分けを有効にする。
+// 入力の購読を担う KeypressProvider、有効なコンテキストを記録する KeyboardContextProvider、アクションを振り分ける ActionHandlerRegistryProvider のすべての内側で呼ぶ。
+// 通常は AppContainer で一度だけ呼ぶ。
 export function useContextRouting(options: ContextRoutingOptions): void {
   const { enabled, debug = false } = options;
 
@@ -84,6 +100,7 @@ export function useContextRouting(options: ContextRoutingOptions): void {
       const activeContexts = contextRegistry.getActiveContexts();
 
       // Resolve ALL matching contexts for this key, in priority order
+      // このキーに一致するすべてのコンテキストを優先順に取得する。
       const results = resolveAll(key, activeContexts);
 
       if (debugRef.current) {
@@ -103,11 +120,14 @@ export function useContextRouting(options: ContextRoutingOptions): void {
 
       // Track which contexts have already been tried via fallback to avoid
       // double-invoking in the no-match fallback pass at the end.
+      // 最後に未処理の入力のフォールバックを試す際に同じものを二度呼ばないよう、試したコンテキストを記録する。
       const triedFallback = new Set<KeyboardContextName>();
 
       // Cascade through all matching contexts in priority order.
+      // 一致したすべてのコンテキストを優先順にたどる。
       for (const result of results) {
         // (a) Try action handler in the context that owns the binding
+        // まず、この割り当てを持つコンテキストのアクションハンドラーを試す。
         const consumed = actionRegistry.invokeAction(
           result.context,
           result.action,
@@ -127,6 +147,8 @@ export function useContextRouting(options: ContextRoutingOptions): void {
         // handler returns false (SUBMIT not in child behaviors), the Dialog
         // fallback can still dispatch RETURN, DELETE_CHAR_LEFT, etc. to the
         // child action handlers.
+        // アクションハンドラーがなかった場合や false を返した場合は、同じコンテキストのフォールバックを試す。
+        // Dialog の dialog:confirm が、子に SUBMIT がなく false を返しても、フォールバックは RETURN や DELETE_CHAR_LEFT などを子のアクションハンドラーに渡せる。
         const fallbackConsumed = actionRegistry.invokeFallback(
           result.context,
           key,
@@ -144,6 +166,8 @@ export function useContextRouting(options: ContextRoutingOptions): void {
         // (c) Cross-context action cascade: try the same action name in other
         // active contexts. Handles patterns like Chat binding ctrl+l →
         // app:toggleBackgroundShellList but handler living in Global.
+        // 次に、ほかの有効なコンテキストで同じアクション名を試す。
+        // Chat で Ctrl+L を app:toggleBackgroundShellList に割り当て、ハンドラーは Global に置くような場合に対応する。
         const otherContexts = [
           ...(activeContexts.has('Global') && result.context !== 'Global'
             ? (['Global'] as KeyboardContextName[])
@@ -180,6 +204,7 @@ export function useContextRouting(options: ContextRoutingOptions): void {
       // No binding consumed the event (or no bindings matched at all).
       // Try fallback handlers for all active contexts that we haven't
       // already tried (highest priority first).
+      // 一致した割り当てでイベントを処理できなかった場合や、割り当て自体がなかった場合は、まだ試していない有効なコンテキストのフォールバックを優先順に試す。
       const sortedContexts = Array.from(activeContexts)
         .filter(
           (ctx): ctx is KeyboardContextName =>
@@ -209,15 +234,21 @@ export function useContextRouting(options: ContextRoutingOptions): void {
       // the results.length === 0 case — when triedFallback is empty (no
       // bindings matched), ALL non-Global contexts are swept. No duplicate
       // sweep needed here.
+      // 上の sortedContexts のループは results.length が 0 の場合も処理する。
+      // 一致する割り当てがなく triedFallback が空なら Global 以外のすべてのコンテキストを調べるので、ここで走査を繰り返す必要はない。
 
       // Nothing consumed the event. Let it fall through to lower-priority
       // useKeypress subscribers (e.g., unmigrated components like TextInput
       // that still use direct useKeypress). HookDetailView and RewindDialog
       // have been migrated to action handlers.
+      // どこでも処理されなければ、useKeypress を直接使う TextInput など、まだ移行していない優先順位の低い購読者に渡す。
+      // HookDetailView と RewindDialog はアクションハンドラーに移行済み。
       if (debugRef.current) {
         runLogger.log(`[ContextRouting] key not consumed`);
       }
       // Not consumed — silent drop. Context routing is the sole dispatcher.
+      // 未処理のイベントは通知せず捨てる。
+      // 振り分けを行うのはコンテキストルーティングだけ。
       return;
     },
     [contextRegistry, actionRegistry],
@@ -226,6 +257,8 @@ export function useContextRouting(options: ContextRoutingOptions): void {
   // Register directly with KeypressContext — NO priority system.
   // Context routing is the sole subscriber; it dispatches everything
   // through the context/action handler system.
+  // 優先度を付けず KeypressContext に直接登録する。
+  // コンテキストルーティングが唯一の購読者となり、コンテキストとアクションのハンドラーを通してすべてを振り分ける。
   useEffect(() => {
     if (!enabled) return;
     subscribe(handleKeypress);

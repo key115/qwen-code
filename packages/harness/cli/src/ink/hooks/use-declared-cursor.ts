@@ -24,6 +24,10 @@ import type { DOMElement } from '../dom.js';
  * The declared (line, column) is interpreted relative to that Box's
  * nodeCache rect (populated by renderNodeToOutput).
  */
+// 各フレームの後に端末カーソルを置く位置を宣言する。
+// 端末は物理カーソル位置に IME の未確定文字列を表示し、スクリーンリーダーや拡大表示もそこの位置を追跡する。
+// 入力カーソルに合わせれば日中韓の入力を行内に表示でき、支援技術も入力に追従できる。
+// 入力欄を囲む Box に付ける参照コールバックを返し、行と列を renderNodeToOutput が記録するその Box の nodeCache の矩形からの相対位置として扱う。
 export function useDeclaredCursor({
   line,
   column,
@@ -42,6 +46,8 @@ export function useDeclaredCursor({
 
   // When active, set unconditionally. When inactive, clear conditionally
   // (only if the currently-declared node is ours).
+  // 有効時は無条件に設定する。
+  // 無効時は現在宣言されているノードが自身の場合だけ消去する。
   useLayoutEffect(() => {
     const node = nodeRef.current;
     if (active && node) {
@@ -52,6 +58,8 @@ export function useDeclaredCursor({
   });
 
   // Clear on unmount (conditionally — another instance may own by then).
+  // アンマウント時に消去する。
+  // すでに別のインスタンスが所有していれば消去しない。
   useLayoutEffect(() => {
     return () => {
       setCursorDeclaration(null, nodeRef.current);

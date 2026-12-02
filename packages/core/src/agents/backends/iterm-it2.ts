@@ -5,6 +5,10 @@
  */
 
 /**
+ *
+ * 日本語
+ * iTerm2 の it2 CLI コマンドを型安全に呼ぶ非同期ラッパーです。
+ * it2 CLI は iTerm2 の Python API と通信します。Team の設計仕様に合わせ、AppleScript を介さず it2 を直接使います。
  * @fileoverview Type-safe async wrappers for iTerm2 it2 CLI commands.
  *
  * The it2 CLI talks to iTerm2's Python API. We use it2 directly and avoid
@@ -17,6 +21,9 @@ import { createDebugLogger } from '../../utils/debugLogger.js';
 const debugLogger = createDebugLogger('ITERM_IT2');
 
 // ─── Helpers ────────────────────────────────────────────────────
+//
+// 日本語
+// ─── 補助関数 ───
 
 async function it2Result(
   args: string[],
@@ -49,6 +56,9 @@ function parseCreatedPaneId(output: string): string {
 }
 
 // ─── Installation & Verification ───────────────────────────────
+//
+// 日本語
+// ─── インストールと動作確認 ───
 
 export function isIt2Available(): boolean {
   return isCommandAvailable('it2').available;
@@ -108,6 +118,9 @@ export async function verifyITerm(): Promise<void> {
 }
 
 // ─── Public API ─────────────────────────────────────────────────
+//
+// 日本語
+// ─── 公開 API ───
 
 export async function itermSplitPane(sessionId?: string): Promise<string> {
   const args = ['session', 'split', '-v'];

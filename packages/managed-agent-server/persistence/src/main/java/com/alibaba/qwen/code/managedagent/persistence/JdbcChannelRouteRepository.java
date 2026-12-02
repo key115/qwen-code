@@ -20,7 +20,9 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 
-/** The ingress receipt fixes routing identity; its operation owns attachment admission. */
+/** The ingress receipt fixes routing identity; its operation owns attachment admission.
+ * 受信の受領記録が経路の識別情報を固定し、その操作が接続の受け入れを担う。
+ */
 public final class JdbcChannelRouteRepository implements ChannelRouteRepository {
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final String SELECT = "SELECT " + ManagedSchemaProjection.OPERATION.columns("o") + " FROM ma_request_receipt r JOIN ma_operation o"

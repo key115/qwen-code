@@ -189,6 +189,9 @@ final class HostedWorkflowProbe implements AutoCloseable {
         // after one scan a session naming this parent must exist, or the
         // drive failed. (The record's childSessionId is set later, at the
         // acceptance — not the observable to wait on here.)
+        // 作成処理は子セッション自体の行を書き込むところまで同期的に進む。1 回の走査後にこの親を指す
+        // セッションがなければ、処理を進められなかったことになる。レコードの childSessionId は後の受理
+        // 時に設定されるので、ここでの待機条件には使わない。
         long deadline = System.currentTimeMillis() + 30_000;
         while (System.currentTimeMillis() < deadline) {
             var children = jdbc.queryForList(
@@ -210,6 +213,10 @@ final class HostedWorkflowProbe implements AutoCloseable {
     // FG10a's positive and baseline cases assert the script's own return
     // value made it back out — the fractional args' exact ECMAScript
     // rendering, and the substitute script's sentinel.
+    // 子ターンの最終コンテンツは、ワークフロー実行器が子セッションのジャーナルに model が "workflow"
+    // のアシスタントメッセージとしてコミットする。FG10a の正常系と基準ケースでは、小数引数の正確な
+    // ECMAScript 表記と置換スクリプトの目印を調べ、スクリプト自身の戻り値が呼び出し側まで届いたことを
+    // 確かめる。
     private Map<String, Object> childTurnOutput(String sessionId)
             throws Exception {
         var children = jdbc.queryForList(

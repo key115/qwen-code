@@ -28,6 +28,8 @@ class ManagedReceiptScopeTest {
                     new JdbcManagedWorkspaceRegistry(jdbc), new ManagedAgentProperties(), new com.alibaba.qwen.code.managedagent.harness.SdkHarnessRules());
             // The budget is code points, not bytes; H2's VARCHAR bound counts
             // UTF-16 units, so the supplementary-plane case stays within 36.
+            // 長さの上限はバイト数でなくコードポイント数である。H2 の VARCHAR は UTF-16 のコード単位数を
+            // 数えるため、補助平面のケースは36以内に収める。
             for (String admitted : List.of("工".repeat(35), "工".repeat(36), "😀".repeat(18))) {
                 String tenant = "tenant-" + admitted.codePointCount(0, admitted.length());
                 String actor = new WorkspaceActor(tenant, admitted).getActorId();

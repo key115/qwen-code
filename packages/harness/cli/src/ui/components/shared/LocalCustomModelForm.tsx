@@ -97,6 +97,7 @@ export function LocalCustomModelForm({
   onClose: () => void;
   onSaved: (key?: string, applied?: boolean) => void;
   /** Product namespace for generated provider IDs. */
+  // 生成するプロバイダー ID に使う製品の名前空間。
   providerIdPrefix?: string;
 }) {
   const i18n = useI18nService();
@@ -231,6 +232,7 @@ export function LocalCustomModelForm({
       }
       // Surface the real reason when the save gate rejects the account or the
       // upstream rejects the check request; other failures keep the generic hint.
+      // 保存条件でアカウントが拒否された場合や接続先が確認要求を拒否した場合は本来の理由を示し、それ以外の失敗では共通の案内を使う。
       patch({
         error:
           error instanceof CustomModelProviderConfigError &&
@@ -249,6 +251,7 @@ export function LocalCustomModelForm({
   const review = () => {
     try {
       // Existing environment references stay intact unless the URL was changed.
+      // URL を変更しなければ、既存の環境変数参照をそのまま保つ。
       if (!edit || state.baseUrl !== edit.baseUrl) {
         const url = new URL(state.baseUrl);
         if (

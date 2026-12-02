@@ -13,6 +13,7 @@ import {
 } from './spellcheckWords.js';
 
 /** Just the words, for assertions about what survives the filters. */
+// 選別を通過した単語を検証できるよう、単語だけを取り出す。
 function wordsIn(text: string): string[] {
   return extractWords(text).map((word) => word.word);
 }
@@ -46,9 +47,11 @@ describe('extractWords', () => {
 
   it('skips anything with an interior capital', () => {
     // CamelCase, acronyms and API names are not dictionary words.
+    // キャメルケースの識別子、頭字語、API 名は辞書の単語には数えない。
     expect(wordsIn('the getUserName helper')).toEqual(['the', 'helper']);
     expect(wordsIn('an HTTP request')).toEqual(['an', 'request']);
     // A leading capital is just a sentence starting.
+    // 先頭の大文字は単に文の始まりを表す。
     expect(wordsIn('Hello there')).toEqual(['Hello', 'there']);
   });
 
@@ -78,6 +81,8 @@ describe('extractWords', () => {
     // never underlines inside one whatever comes back from here. What this
     // rule buys is not asking about the brackets in the first place; an
     // ordinary word between them ("Text") is checked like any other prose.
+    // プレースホルダーは専用の強調トークンとして描画されるため、この処理の戻り値にかかわらず内側に下線を引くことはない。
+    // このルールによって括弧そのものを検査せずに済み、括弧内の通常の単語（「Text」など）は他の文中の単語と同じように調べる。
     expect(wordsIn('before [Pasted Text: 6 lines] after')).toEqual([
       'before',
       'Text',
@@ -101,6 +106,8 @@ describe('extractWords', () => {
   it('reports code-point offsets, not UTF-16 indices', () => {
     // The emoji is one code point but two UTF-16 units; a raw regex index
     // would put the underline one column to the left.
+    // 絵文字は 1 コードポイントだが UTF-16 では 2 コード単位を使う。
+    // 正規表現が返すインデックスをそのまま使うと、下線が 1 列左にずれる。
     const [word] = extractWords('🙂 helo');
     expect(word).toEqual({ word: 'helo', start: 2, end: 6 });
   });

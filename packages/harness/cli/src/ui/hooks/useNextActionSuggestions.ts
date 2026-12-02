@@ -45,6 +45,9 @@ export interface UseNextActionSuggestionsReturn {
    * accepted suggestion text, clear it so the suggestions become visible
    * again. Returns true when a revert happened.
    */
+  // 直前の候補の採用を取り消す。
+  // バッファーの内容が採用した候補と完全に一致したままなら消去し、候補を再表示する。
+  // 実際に取り消したときは true。
   revertAccept: () => boolean;
   /**
    * Mark that the current buffer is being submitted. Only a submission that
@@ -52,6 +55,9 @@ export interface UseNextActionSuggestionsReturn {
    * may later be re-armed by resolveFailedSubmission; submissions of
    * user-edited text stay non-revertable.
    */
+  // 現在のバッファーを送信中として記録する。
+  // 採用したテキストがそのまま残る armed 状態から始まった送信だけが、失敗後に resolveFailedSubmission によって再び取り消し可能になる。
+  // ユーザーが編集したテキストの送信は対象外。
   beginSubmission: () => void;
   /**
    * Resolve a failed submit. Pass the restored text when the buffer was
@@ -61,6 +67,10 @@ export interface UseNextActionSuggestionsReturn {
    * suggestion; a kept draft is never re-armed, even when it happens to
    * match the accepted text.
    */
+  // 送信失敗時の状態を確定する。
+  // 送信前のテキストを復元した場合はその値を、ユーザー自身の下書きを保持した場合は null を渡す。
+  // armed から開始し、復元後も採用した候補どおりの場合だけ Esc による取り消しを再び有効にする。
+  // 保持した下書きが候補と偶然同じでも有効にしない。
   resolveFailedSubmission: (restoredText: string | null) => void;
   clear: () => void;
   recordSubmission: (submittedText: string) => void;
@@ -88,6 +98,13 @@ interface TrackedSuggestionSet {
  *               submit restored non-accepted text / kept the user's own
  *               draft. Never re-armable.
  */
+// 採用から取り消しまでを一つの判別可能な状態で表し、採用記録がないのに armed といった矛盾を防ぐ。
+// idle は未採用。
+// armed はバッファーが採用時の内容のままで Esc により戻せる状態。
+// Vim の挿入モードでは通常モードに移った後の次の Esc に取り消しを委ねる。
+// submitting は送信中で、onSubmit 前のプログラムによる消去をユーザー編集とみなさない。
+// 失敗なら armed、成功なら idle に移る。
+// pending はユーザー編集でテキストが変わった場合や、失敗後に別の内容を復元したり下書きを保持した場合で、再び取り消せる状態にはしない。
 type AcceptState =
   | { phase: 'idle' }
   | {
@@ -117,6 +134,8 @@ type AcceptEvent =
 // AGENTS.md rule to use reducers for complex state transitions). Every
 // state change is routed through here so no phase branch can be missed by
 // a stray mutation.
+// 採用と取り消しの状態遷移を一つの関数に集約する。
+// 複雑な状態遷移にはリデューサーを使うという CLI の AGENTS.md の規則に沿い、局所的な変更で状態の分岐が抜けないよう、すべての変更をここに通す。
 function acceptStateReducer(
   state: AcceptState,
   event: AcceptEvent,
@@ -127,6 +146,8 @@ function acceptStateReducer(
     case 'buffer_changed': {
       // A user edit that deviates from the accepted text disarms revert;
       // submitting is exempt because its buffer clear is programmatic.
+      // ユーザーの編集で採用した内容と一致しなくなれば取り消しを無効にする。
+      // 送信中の消去はプログラムによるものなので例外とする。
       if (state.phase !== 'armed') return state;
       const acceptedItem = getAcceptedItem(state);
       return acceptedItem && event.text === acceptedItem.text
@@ -138,9 +159,11 @@ function acceptStateReducer(
     case 'accept_abandoned':
       // The accept record ends without a submission (set replaced,
       // dismissed, another accept, or session end).
+      // 候補の集合の置き換え、表示の取り消し、別の候補の採用、セッション終了などにより、送信せずに採用記録を閉じる。
       return IDLE_ACCEPT_STATE;
     case 'submission_started': {
       // Only a submission of the exact accepted text may later re-arm.
+      // 採用した内容をそのまま送信した場合だけ、後で取り消しを再び有効にできる。
       if (state.phase !== 'armed') return state;
       const acceptedItem = getAcceptedItem(state);
       return acceptedItem && event.text === acceptedItem.text
@@ -152,6 +175,8 @@ function acceptStateReducer(
       // A null restoredText means the buffer kept the user's own draft
       // rather than being restored, so this accept can never re-arm —
       // otherwise ESC would clear text the user typed themselves.
+      // restoredText が null なら復元せずにユーザー自身の下書きを保持したので、この採用の取り消しは二度と有効にしない。
+      // 有効にすると Esc でユーザーが入力したテキストまで消えてしまう。
       if (event.restoredText === null) return { ...state, phase: 'pending' };
       const acceptedItem = getAcceptedItem(state);
       return acceptedItem && event.restoredText === acceptedItem.text
@@ -261,12 +286,15 @@ export function useNextActionSuggestions({
 
   // Route buffer changes through the reducer (armed → pending on user
   // edits that deviate from the accepted text).
+  // バッファー変更はリデューサーに通す。
+  // ユーザーの編集で採用時の内容から変われば armed から pending に移る。
   useEffect(() => {
     dispatchAcceptEvent({ type: 'buffer_changed', text: buffer.text });
   }, [buffer.text, dispatchAcceptEvent]);
 
   // Close a still-open accept record without a submission (set replaced,
   // dismissed, another accept, or session end).
+  // 候補の集合の置き換え、表示の取り消し、別の候補の採用、セッションの終了などで、送信しないまま残った採用記録を閉じる。
   const abandonAcceptedSuggestion = useCallback(() => {
     if (acceptStateRef.current.phase === 'idle') return;
     dispatchAcceptEvent({ type: 'accept_abandoned' });
@@ -296,6 +324,7 @@ export function useNextActionSuggestions({
   ]);
 
   // An accept still open when the hook unmounts is discarded.
+  // フックのアンマウント時に残っている採用記録は捨てる。
   useEffect(
     () => () => {
       abandonAcceptedSuggestion();
@@ -331,10 +360,14 @@ export function useNextActionSuggestions({
       }
       // An earlier accept still open (e.g. edited into pending, then the
       // buffer emptied) ends as abandoned before the new accept opens.
+      // 前の採用記録が閉じていなければ、新しい採用を記録する前に放棄済みとする。
+      // たとえば編集で pending になった後、バッファーが空になった場合。
       abandonAcceptedSuggestion();
       dispatchAcceptEvent({ type: 'accepted', tracked, index });
       // No suppression on accept: visibility is gated by the non-empty
       // buffer, so deleting the inserted text brings the suggestions back.
+      // 候補の採用自体では表示を抑制しない。
+      // バッファーが空でないときだけ候補を隠すので、挿入した文字列を消すと候補が戻る。
       buffer.setText(suggestion.text);
       return true;
     },

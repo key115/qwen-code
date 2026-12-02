@@ -49,6 +49,7 @@ import { stringWidth } from '../../ink/stringWidth.js';
 const renderPhraseCycler = (tree: React.ReactElement) => render(tree, 1000);
 
 // Test component to consume the hook
+// フックを利用するテスト用コンポーネントです。
 const TestComponent = ({
   isActive,
   isWaiting,
@@ -79,6 +80,7 @@ const TestComponent = ({
     locale,
   );
   // For tests, we'll combine them to verify existence
+  // テストでは両方を結合して、内容が存在することを確認します。
   return (
     <Text>{[currentTip, currentWittyPhrase].filter(Boolean).join(' | ')}</Text>
   );
@@ -270,7 +272,7 @@ describe('usePhraseCycler', () => {
   });
 
   it('should initialize with an empty string when not active and not waiting', async () => {
-    vi.spyOn(Math, 'random').mockImplementation(() => 0.5); // Always witty
+    vi.spyOn(Math, 'random').mockImplementation(() => 0.5); // Always witty（常にユーモアのある文を使う。）
     const { lastFrame, unmount, waitUntilReady } = await renderPhraseCycler(
       <TestComponent isActive={false} isWaiting={false} />,
     );
@@ -320,6 +322,7 @@ describe('usePhraseCycler', () => {
     await waitUntilReady();
 
     // In the new logic, both are selected independently if enabled.
+    // 有効になっている場合は、両方を独立して選択します。
     const frame = lastFrame().trim();
     const parts = frame.split(' | ');
     expect(parts).toHaveLength(2);
@@ -394,6 +397,7 @@ describe('usePhraseCycler', () => {
     await waitUntilReady();
 
     // Activate
+    // 有効にします。
     await act(async () => {
       rerender(
         <TestComponent
@@ -414,6 +418,7 @@ describe('usePhraseCycler', () => {
     expect(customPhrases).toContain(lastFrame().trim());
 
     // Deactivate -> resets to undefined (empty string in output)
+    // 無効にすると undefined に戻り、出力は空文字列になります。
     await act(async () => {
       rerender(
         <TestComponent
@@ -428,6 +433,7 @@ describe('usePhraseCycler', () => {
     await waitUntilReady();
 
     // The phrase should be empty after reset
+    // リセット後のフレーズは空になるはずです。
     expect(lastFrame({ allowEmpty: true }).trim()).toBe('');
     unmount();
   });
@@ -482,6 +488,7 @@ describe('usePhraseCycler', () => {
     await waitUntilReady();
 
     // After first interval, it should use custom phrases
+    // 最初の周期が終わった後は、カスタムフレーズを使うはずです。
     await act(async () => {
       await vi.advanceTimersByTimeAsync(0);
     });

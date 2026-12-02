@@ -17,6 +17,26 @@
 //! session probe surfaces this misconfiguration directly so users know to
 //! re-run from an interactive logon (RDP, console, or a scheduled task in
 //! the user's session) instead of debugging a non-bug.
+//!
+//! `cua-driver doctor` が使う Windows 固有の環境診断。
+//!
+//! プロセス環境と Win32 API を調べる読み取り専用の検査。
+//! ブロックせず、ネットワークを使わず、状態も変更しない。
+//! `doctor` が、このホストで現在のプロセスが実際に GUI を
+//! 操作できるかを構造化して報告するために使う。
+//!
+//! ## セッション ID を調べる理由
+//!
+//! ウィンドウ操作ツール（`list_windows`、`click`、`type_text`、
+//! `screenshot`、`get_window_state`）の基盤である Win32 API が
+//! 扱える範囲は、呼び出しプロセスの WindowStation と Desktop に
+//! 限られる。既定では SSH から起動する Windows のプロセスも
+//! サービス用のセッション 0 に入る。ここには対話用デスクトップが
+//! 接続されておらず、`EnumWindows`、`GetForegroundWindow`、
+//! `PrintWindow` はエラーを出さずに空の結果を返す。ツールの
+//! 故障と見間違えないよう、セッションの検査がこの構成を明示する。
+//! 利用者は RDP、コンソール、またはユーザーセッション内の
+//! スケジュール済みタスクなど、対話ログオンから実行し直せる。
 
 #[cfg(target_os = "windows")]
 use windows::Win32::Foundation::HANDLE;
@@ -33,6 +53,8 @@ use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId}
 use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
 /// Snapshot of the desktop context visible to the calling process.
+///
+/// 呼び出しプロセスから見えるデスクトップ環境のスナップショット。
 #[derive(Debug, Clone)]
 pub struct DesktopState {
     pub session_id: Option<u32>,
@@ -47,6 +69,8 @@ pub struct DesktopState {
 
 impl DesktopState {
     /// True when the session input desktop is the normal user desktop.
+    ///
+    /// セッションの入力デスクトップが通常のユーザーデスクトップなら真。
     pub fn input_desktop_is_default(&self) -> bool {
         self.input_desktop_name
             .as_deref()
@@ -95,6 +119,11 @@ impl DesktopState {
 ///
 /// Returns `None` only when the API call itself fails — a healthy process
 /// always has a session id, even if it's `0` (services session).
+///
+/// `ProcessIdToSessionId` で取得した、呼び出しプロセスのセッション ID。
+///
+/// API 呼び出し自体が失敗した場合だけ `None` を返す。正常なプロセスに
+/// は、サービス用セッションの `0` を含め必ずセッション ID がある。
 #[cfg(target_os = "windows")]
 pub fn current_session_id() -> Option<u32> {
     unsafe {
@@ -191,6 +220,21 @@ pub fn desktop_state() -> DesktopState {
 /// session with an attached window station but `GetForegroundWindow` returned
 /// null (locked desktop or transient state). `Err` when the process is in
 /// Session 0 or has no attached window station.
+///
+/// 呼び出しプロセスに対話用デスクトップが接続されているか。
+///
+/// 次の2段階で調べる。
+///   1. セッション ID がサービス用の `0` ではないこと。Windows で SSH から起動した
+/// プロセスは通常セッション 0 に入り、ユーザーのデスクトップを操作できない。
+///   2. `GetForegroundWindow()` が null 以外の HWND を
+/// 返すこと。前面のウィンドウを持つデスクトップが
+/// 実際に接続され、対話ログオンが有効であることを示す。
+/// ロック画面だけで前面のアプリがなければ該当しない。
+///
+/// 両方の条件を満たせば `Ok(true)`。サービス以外のセッションで
+/// ウィンドウステーションが接続されていても、ロック中または
+/// 一時的な状態で `GetForegroundWindow` が null なら `Ok(false)`。
+/// セッション 0 にいるかウィンドウステーションが接続されていなければ `Err`。
 #[cfg(target_os = "windows")]
 pub fn interactive_desktop_check() -> Result<bool, String> {
     let state = desktop_state();
@@ -219,6 +263,8 @@ fn classify_interactive_desktop(state: &DesktopState) -> Result<bool, String> {
 }
 
 /// Probe the same bounded desktop child enumeration used by window tools.
+///
+/// ウィンドウ操作ツールが使うものと同じ、件数を制限したデスクトップの子要素の列挙を試す。
 #[cfg(target_os = "windows")]
 pub fn ui_automation_available() -> Result<(), String> {
     crate::uia::windows_enum::probe_desktop_availability()
@@ -227,6 +273,9 @@ pub fn ui_automation_available() -> Result<(), String> {
 // ── Non-Windows stubs so the cua-driver crate can call into us
 // unconditionally during compilation on other targets. These never run —
 // they exist purely to keep the type-checker happy on macOS / Linux.
+// ── Windows 以外で、cua-driver クレートが無条件に
+// 参照できるようにするスタブ。他のターゲットをコンパイルするとき、
+// macOS と Linux で型検査を通すためだけに定義し、実行はしない。
 
 #[cfg(not(target_os = "windows"))]
 pub fn current_session_id() -> Option<u32> {
@@ -269,6 +318,19 @@ pub fn ui_automation_available() -> Result<(), String> {
 /// surface here in practice — `CO_E_NOTINITIALIZED` (`0x800401F0`) and
 /// `REGDB_E_CLASSNOTREG` (`0x80040154`) — plus a generic "not
 /// registered" wording the windows crate sometimes emits.
+///
+/// 非対話環境（セッション 0 やサービス）で UI
+/// Automation の COM サーバーを有効化できず、
+/// `CoCreateInstance(CUIAutomation)` が返す固有の
+/// 失敗に `err` が一致すれば真。下のテストでは、SYSTEM として
+/// 実行される CI が想定内の結果で失敗しないように使う。
+///
+/// `ui_automation_available` は COM エラーをすでに `String` に
+/// 変換しているため、元の HRESULT ではなく整形済みの
+/// エラー文字列に照合する。実際に現れる2つの HRESULT、
+/// `CO_E_NOTINITIALIZED`（`0x800401F0`）と `REGDB_E_CLASSNOTREG`
+/// （`0x80040154`）に加え、windows クレートが返すこと
+/// のある一般的な「not registered」にも対応する。
 #[cfg(target_os = "windows")]
 pub fn is_non_interactive_error(err: &str) -> bool {
     let lower = err.to_ascii_lowercase();
@@ -325,6 +387,9 @@ mod tests {
         // ProcessIdToSessionId on the current process must always succeed.
         // The value depends on the runner: an interactive dev box gives
         // `>0`, CI running as SYSTEM gives `0`.
+        // 現在のプロセスへの ProcessIdToSessionId は常に成功しなければ
+        // ならない。値は環境により異なり、開発機で対話実行した
+        // 場合は `>0`、SYSTEM として実行する CI では `0` になる。
         assert!(current_session_id().is_some());
     }
 
@@ -336,6 +401,12 @@ mod tests {
         // a predictable way — we accept that as a valid outcome rather
         // than failing the test, so the same suite runs green on both
         // dev boxes and headless CI runners.
+        // 対話ログオンセッションでは CoCreateInstance(CUIAutomation) が
+        // 成功する必要がある。非対話環境（セッション 0、
+        // SYSTEM として動く CI、デスクトップの
+        // ないスケジュール済みタスク）では既知の形で
+        // 失敗する。その結果も正当とみなし、同じテストを
+        // 開発機でもヘッドレス CI でも実行できるようにする。
         match ui_automation_available() {
             Ok(()) => {}
             Err(e) => {

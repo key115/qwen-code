@@ -36,6 +36,8 @@ class DaemonSessionClientTest {
 
     // Keep local feedback strict while leaving room for shared CI runners to
     // schedule both sides of these in-process HTTP and concurrency fixtures.
+    // ローカルでは問題を速やかに検出しつつ、共有 CI ランナーでは
+    // 同一プロセス内の HTTP 通信や並行処理をテストする両側に実行時間を確保する。
     private static final boolean CI = Boolean.parseBoolean(System.getenv("CI"));
     private static final long ASYNC_WAIT_SECONDS = CI ? 60 : 1;
     private static final long TIMEOUT_UPPER_BOUND_MILLIS = CI ? 5000 : 900;
@@ -1350,6 +1352,8 @@ class DaemonSessionClientTest {
 
         // The event needs about a second of 50ms steps to arrive, so a watchdog
         // that only saw whole frames would still expire well inside the run.
+        // イベントが届くまでに 50 ms 刻みで約 1 秒かかる。フレームが完成してから
+        // しか進捗を把握しない監視タイマーなら、実行中に十分な余裕をもって期限切れになる。
         try (DaemonClient daemon = clientBuilder()
                 .promptObservationTimeout(Duration.ofSeconds(15))
                 .sseIdleTimeout(Duration.ofMillis(500)).build();
@@ -2029,6 +2033,9 @@ class DaemonSessionClientTest {
     }
 
     /** Finite while the builder validates it, NaN once the admission body
+     *
+     * ビルダーでの検証時には有限値だが、受付要求の本文をエンコードする
+     * 時点では NaN になる。ビルダーが受け付けてもエンコードできない内容を表す。
      * is encoded: content the builder accepted that still cannot encode. */
     private static final class FlippingNumber extends Number {
         private volatile boolean finite = true;
@@ -2083,6 +2090,8 @@ class DaemonSessionClientTest {
             assertEquals(0, promptRequests.get());
             // Nothing was dispatched, so nothing holds the session's single
             // prompt slot: the next prompt is admitted, not refused locally.
+            // 一度も送信していないので、セッションに一つしかないプロンプト枠は
+            // 空いている。次のプロンプトはローカルで拒否されず、受け付けられる。
             assertEquals("hello", session.promptText("say hello").getText());
             assertEquals(1, promptRequests.get());
         }
@@ -3024,6 +3033,14 @@ class DaemonSessionClientTest {
      * Marking these responses non-persistent keeps the client from pooling a
      * connection the fixture is about to drop. Newer JDKs do this in neither
      * role, and neither does the daemon the fixture stands in for.
+     *
+     * 本文のない応答を送って接続を終了する。Java 11 では、JDK の HTTP サーバーは本文の
+     * ない応答を返すと接続を閉じるが、同じ JDK の HttpClient はその接続をプールに
+     * 残す。その接続を次に再利用するリクエストは応答を 1 バイトも受け取る前に EOF に
+     * 達し、「HTTP/1.1 header parser received no bytes」で失敗する。こうした
+     * 応答では接続を継続しないと明示し、テストサーバーが閉じる接続をクライアントが
+     * プールに戻さないようにする。新しい JDK ではサーバー側にもクライアント側に
+     * もこの挙動はなく、このテストサーバーが模しているデーモンでも起きない。
      */
     private static void sendNoContent(HttpExchange exchange, int status)
             throws IOException {

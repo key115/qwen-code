@@ -10,6 +10,8 @@
 
 // Tab expansion, inspired by Ghostty's Tabstops.zig
 // Uses 8-column intervals (POSIX default, hardcoded in terminals like Ghostty)
+// Ghostty の Tabstops.zig を参考にしたタブの展開。
+// POSIX の既定と同じく 8 列間隔とし、Ghostty などの端末でもこの幅が固定されている。
 
 import { stringWidth } from './stringWidth.js';
 import { createTokenizer } from './termio/tokenize.js';

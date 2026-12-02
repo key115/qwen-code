@@ -28,6 +28,7 @@ import { CodeModeToolMessage } from './CodeModeToolMessage.js';
 import { buildHookAttachmentHistoryItem } from './HookAttachmentMessage.js';
 
 // The shared Vitest alias discards colors. Exercise real ANSI styling instead.
+// Vitest の共通エイリアスでは色が失われるので、実物の ANSI 装飾で検証する。
 vi.mock('@alcalzone/ansi-tokenize', async () => {
   const { createRequire } = await import('node:module');
   const { pathToFileURL } = await import('node:url');
@@ -53,6 +54,8 @@ afterEach(() => {
 
 // Keep both the element and its parent cached: only theme subscriptions may
 // refresh the message. Never call the test harness's rerender method.
+// 要素自身も親もキャッシュしたままにし、テーマの購読だけでメッセージが更新されることを確かめる。
+// テスト側の rerender は呼ばない。
 async function renderCached(element: ReactElement) {
   const parentRender = vi.fn();
   const Parent = memo(() => {
@@ -81,6 +84,7 @@ async function renderCached(element: ReactElement) {
 
 // Assert the target text's actual terminal cells, not a color that an
 // unrelated header or status indicator could contribute to the same SVG.
+// 同じ SVG にヘッダーや状態表示が出す色と取り違えないよう、対象文字列が描かれている端末のセル自体を検証する。
 function expectTextColor(
   result: RenderWithProvidersInstance,
   text: string,
@@ -272,6 +276,7 @@ describe('cached message theme colors', () => {
     },
   ])('recolors stored $attachment.type content without rebuilding it', async ({ attachment, lines, token }) => {
     // Build only once, as when a hook attachment is appended to history.
+    // 履歴にフックの添付情報を追加するときと同じく、要素は1回だけ作る。
     const item = buildHookAttachmentHistoryItem(attachment);
     expect(item).not.toBeNull();
     const result = await renderCached(<Box>{item!.content}</Box>);

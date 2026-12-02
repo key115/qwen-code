@@ -55,6 +55,7 @@ function createLoadedSettings(
 }
 
 // --- fs mock: track readFileSync calls per path ---
+// --- fs モック：パスごとに readFileSync の呼び出しを記録する ---
 const { readFileSyncMock } = vi.hoisted(() => ({
   readFileSyncMock: vi.fn(),
 }));
@@ -269,11 +270,14 @@ describe('--mcp-config and --strict-mcp-config', () => {
 
     const servers = config.getMcpServers() ?? {};
     // serverA from file2 should override file1
+    // file2 の serverA が file1 の値より優先される。
     expect(servers['serverA']?.command).toBe('cmd-a-v2');
     expect(servers['serverA']?.trust).toBe(true);
     // serverB from file1 preserved
+    // file1 の serverB は維持される。
     expect(servers['serverB']?.command).toBe('cmd-b');
     // serverC from file2
+    // serverC は file2 に由来する。
     expect(servers['serverC']?.command).toBe('cmd-c');
   });
 
@@ -304,10 +308,13 @@ describe('--mcp-config and --strict-mcp-config', () => {
 
     const servers = config.getMcpServers() ?? {};
     // settingsServer preserved from settings
+    // 設定由来の settingsServer は維持される。
     expect(servers['settingsServer']?.command).toBe('from-settings');
     // sharedServer overridden by external
+    // sharedServer は外部の定義で上書きされる。
     expect(servers['sharedServer']?.command).toBe('external-version');
     // externalOnly added
+    // externalOnly を追加する。
     expect(servers['externalOnly']?.command).toBe('ext-only');
   });
 
@@ -413,8 +420,10 @@ describe('--mcp-config and --strict-mcp-config', () => {
 
     const servers = config.getMcpServers() ?? {};
     // Settings server should be gone
+    // 設定由来のサーバーは残らない想定。
     expect(servers).not.toHaveProperty('settingsServer');
     // Only external server present
+    // 外部のサーバーだけが残る。
     expect(servers).toHaveProperty('externalServer');
     expect(servers['externalServer']?.command).toBe('from-external');
     expect(config.getMcpSettingsSourcesEnabled()).toBe(false);
@@ -611,6 +620,8 @@ describe('--mcp-config and --strict-mcp-config', () => {
         );
         // ACP client injection is a separate bucket and wins even on a name
         // shared with a disk server marked rejected in project settings.
+        // ACP クライアントから追加したサーバーは別に管理される。プロジェクト設定で
+        // 拒否されたディスク由来のサーバーと同名でも、ACP からの指定を優先する。
         config.setDynamicMcpServers({ rejected: { command: 'client-command' } });
         expect(config.getMcpServers()?.['rejected']?.command).toBe(
           'client-command',

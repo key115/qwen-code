@@ -37,6 +37,7 @@ export const AssistantMessage: React.FC<AssistantMessageProps> = ({
   );
 
   // Don't render anything until there's actual text content
+  // 実際の本文が届くまでは何も描画しない。
   if (!text) {
     return null;
   }

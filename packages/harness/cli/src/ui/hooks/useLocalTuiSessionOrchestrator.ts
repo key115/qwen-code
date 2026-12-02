@@ -281,11 +281,14 @@ interface PendingTranscriptRecord {
 type ScheduleAiTitleCheckOptions = AiTitleCheckOptions & {
   businessInfo?: Readonly<BusinessInfo>;
   /** Generate a useful title while the first model turn is still running. */
+  // 最初のモデルのターンが続いているうちに、内容の分かるタイトルを生成する。
   description?: string;
   /**
    * Let an early title request finish before checking the completed turn.
    * The completed-turn check is skipped when the early request wrote a title.
    */
+  // ターン完了時の確認は、先に始めたタイトル生成が終わるまで待つ。
+  // すでにタイトルを書き込んでいれば確認を省く。
   waitForInFlight?: boolean;
 };
 
@@ -410,10 +413,12 @@ interface UseLocalTuiSessionOrchestratorOptions {
   onLocalSessionTitle?: (title: string) => void;
   onLocalAiTitle?: (title: string, origin: AiTitleOrigin) => void;
   /** Shows startup-readiness progress outside the resumable conversation feed. */
+  // 起動準備の進捗は、再開できる会話の履歴とは別に表示する。
   /**
    * Set to true once the first-turn readiness wait outlasts a short grace
    * period, and back to false when the wait ends.
    */
+  // 最初のターンの準備待ちが短い猶予時間を超えたら true にし、待機が終わったら false に戻す。
   onStartupWaitingChange?: (waiting: boolean) => void;
   onSlashCommand?: (
     input: string,
@@ -441,6 +446,7 @@ interface UseLocalTuiSessionOrchestratorOptions {
   gitBranch?: string;
   runtimeProjectionRef: MutableRefObject<RuntimeProjectionController>;
   /** Awaited inside submitQuery to gate the first model request on startup readiness. */
+  // submitQuery の中で待ち、起動準備ができてから最初のモデルリクエストを送る。
   awaitSessionStartHooks?: (signal?: AbortSignal) => Promise<void>;
 }
 
@@ -457,6 +463,9 @@ export function isChildScopedQueryEvent(event: QueryEvent): boolean {
  * maintained UUID set. Appends are indexed once; replacing the message array
  * after resume, rewind, or compaction rebuilds the set from the new history.
  */
+// メッセージの UUID を逐次記録する集合を使い、ランタイムでの重複を判定する。
+// 追加した項目は1回だけ登録する。
+// 再開、巻き戻し、圧縮でメッセージ配列を置き換えたときは、新しい履歴から集合を作り直す。
 export function createRuntimeMessageUuidDeduplicator(
   getMessages: () => readonly Message[],
 ): (message: { readonly uuid?: string }) => boolean {
@@ -499,6 +508,8 @@ function isModelQueueStatusEvent(event: QueryEvent): event is Extract<
  * Extract display text from a queued_command attachment prompt.
  * Handles both plain string and ContentBlockParam[] (rich text with images).
  */
+// queued_command の添付情報のプロンプトから表示用の文を取り出す。
+// 文字列と、画像を含められる ContentBlockParam の配列の両方を扱う。
 function extractQueuedCommandText(prompt: unknown): string {
   if (typeof prompt === 'string') return prompt.trim();
   if (Array.isArray(prompt)) {
@@ -548,6 +559,9 @@ function isPeerQueuedCommand(attachment: unknown): boolean {
  * mailbox messages carry it too (`agent-team-main-delivery.ts`), and they render
  * through their own component. Only the UDS transport sets `transport`.
  */
+// ピアのコマンドが別セッションから通信経由で届いたかを判別する。
+// origin.kind が peer かどうかだけでは、同じプロセスのチームメンバーのメールボックスも該当してしまう。
+// 後者には専用の表示があり、transport を設定するのは Unix ドメインソケット経由の場合だけ。
 function isCrossSessionQueuedCommand(attachment: unknown): boolean {
   return peerOriginOf(attachment)?.transport === 'uds';
 }
@@ -618,6 +632,9 @@ function updateActiveModelQueue(
  * Local slash commands may never consume it at all. The registry guard is
  * still needed for inputs that bypass the normal first-turn readiness path.
  */
+// リクエストで解決処理を使う準備ができてから構築する。
+// 基本設定の初期化後でも、認証を伴うリモートポリシーはまだ読み込み中のことがあり、ローカルのスラッシュコマンドでは最後まで不要なこともある。
+// 通常の初回ターンの準備経路を通らない入力もあるため、レジストリの確認は残す。
 export function createTurnPromptResolverAfterRegistryReady(
   config: Config,
   createResolver: () => Promise<TurnPromptResolver>,
@@ -639,6 +656,8 @@ export function createTurnPromptResolverAfterRegistryReady(
  * addItem callback. No-op when the attachment maps to nothing renderable
  * (e.g. silenced Stop continuation).
  */
+// フックの添付情報を履歴項目に変換し、受け取った addItem で追加する。
+// 表示を抑えた Stop の継続など描画する項目がない場合は何もしない。
 function renderHookAttachmentToHistory(
   attachment: HookAttachment,
   addItem: (item: HistoryItemWithoutId) => void,
@@ -654,6 +673,7 @@ function renderHookAttachmentToHistory(
 /**
  * Restore raw attachment data and select the precise hook attachment union.
  */
+// 元の添付データを復元し、共用体のうち該当するフック添付情報の型に絞る。
 function getHookAttachment(value: unknown): HookAttachment | undefined {
   const attachment = restoreAttachment(value);
   switch (attachment?.type) {
@@ -900,6 +920,7 @@ export function useLocalTuiSessionOrchestrator(
   const pendingInitialSessionTitleRef = useRef(initialSessionTitle || null);
   const repeatedToolCallAllowedKeysRef = useRef(new Set<string>());
   // One event bus and query state store for every query of this session.
+  // このセッションの全クエリが同じイベントバスとクエリ状態ストアを使う。
   const [queryEventRuntime] = useState(
     () => application?.getQueryEventRuntime?.(),
   );
@@ -909,6 +930,9 @@ export function useLocalTuiSessionOrchestrator(
   // this session's Config slot, which the bridge reads on a deny-with-interrupt.
   // Per-session, so a project rebuild swapping Config never lets the outgoing
   // tree's cleanup disarm the incoming tree's bridge.
+  // 権限フックとの橋渡しはこの画面の描画前に作られ、個々のターンのコントローラーは参照できない。
+  // 拒否と同時に実行を中止する際に使えるよう、現在のターンの中止処理をセッション固有の Config に設定する。
+  // プロジェクトの再構築で Config が切り替わっても、古い画面の後始末で新しい画面の中止処理まで解除されない。
   useEffect(() => {
     config.setTurnInterrupt(() => abortControllerRef.current?.abort());
     return () => config.setTurnInterrupt(undefined);
@@ -925,6 +949,9 @@ export function useLocalTuiSessionOrchestrator(
   // while the interrupted one is still unwinding; only the owner may finish the
   // projection, or that late teardown would mark the next turn idle and admit
   // further submissions as parallel main-thread turns.
+  // ランタイム状態の表示上、現在のターンを開始した送信を記録する。
+  // Esc で表示をすぐ待機中に戻すと、中止したターンの後始末が終わる前に、キューの次のターンが始まれる。
+  // 表示上のターンを完了できるのはその所有者だけにし、古いターンの後始末が新しいターンを待機中に戻してメインの処理を誤って並行実行するのを防ぐ。
   const projectionTurnOwnerRef = useRef<AbortController | null>(null);
   const activeQueryIdRef = useRef(0);
   const aiTitleGenerationRef = useRef<AiTitleGeneration | null>(null);
@@ -955,6 +982,7 @@ export function useLocalTuiSessionOrchestrator(
 
   // Reset attachment delta tracking when skills are hot-reloaded,
   // so the next turn re-sends the updated skill listing.
+  // スキルの再読み込み時に添付情報の差分記録を戻し、次のターンで更新済みのスキル一覧を送り直す。
   useEffect(
     () =>
       config.onSkillChange(
@@ -1005,6 +1033,9 @@ export function useLocalTuiSessionOrchestrator(
   // current parent turn for prompt-cache hits. Closures read from refs that
   // are updated each turn in submitUserInput — registration itself is a
   // one-shot. QueryEngine performs the same wiring for non-TUI entrypoints.
+  // 自動メモリ、圧縮、Agent ツールなど、分岐したサブエージェントが API リクエスト先頭部を親の現在のターンとそろえ、プロンプトキャッシュを使えるようにする。
+  // コンテキストの取得関数は1回だけ登録し、submitUserInput がターンごとに更新する ref から値を読む。
+  // TUI 以外の入口でも QueryEngine が同じ設定を行う。
   useEffect(() => {
     config.registerForkContextAccessors({
       getConversationMessages: () => messagesRef.current,
@@ -1044,6 +1075,7 @@ export function useLocalTuiSessionOrchestrator(
           onLocalSessionTitleRef.current?.(title);
         } catch {
           // Input event subscribers must not break local execution
+          // 入力イベントの購読者でエラーが起きても、ローカル実行を止めない。
         }
       },
     });
@@ -1278,6 +1310,7 @@ export function useLocalTuiSessionOrchestrator(
           }
           // A newer request already owns title generation; do not supersede it
           // with this completed-turn fallback.
+          // より新しい要求がすでにタイトルを生成しているため、完了したターンの代替処理で上書きしない。
           if (aiTitleGenerationRef.current) return;
         }
 
@@ -1315,6 +1348,7 @@ export function useLocalTuiSessionOrchestrator(
               onLocalAiTitleRef.current?.(title, origin);
             } catch {
               // Input event subscribers must not break local execution
+              // 入力イベントの購読者でエラーが起きても、ローカル実行を止めない。
             }
           },
         })
@@ -1406,6 +1440,8 @@ export function useLocalTuiSessionOrchestrator(
   // Keep attachmentCtx in sync with plan enter/exit that happens mid-turn.
   // Plan is reported via PlanStateChanged (driven by PlanStateManager), not
   // PermissionModeChanged, since plan is not a permission mode value.
+  // ターンの途中で計画モードに出入りした場合も attachmentCtx に反映する。
+  // 計画は権限モードではないため、通知は PermissionModeChanged ではなく PlanStateManager による PlanStateChanged で受ける。
   useEffect(() => {
     const handlePlanStateChanged = ({ active }: PlanStateChangedPayload) => {
       const ctx = attachmentCtxRef.current;
@@ -1424,6 +1460,8 @@ export function useLocalTuiSessionOrchestrator(
         // Exiting plan mode mid-turn (via exit_plan_mode tool): set the one-shot
         // flag so the next inter-turn injection emits a plan_mode_exit reminder,
         // letting the model know immediately that it can start coding.
+        // ターンの途中で exit_plan_mode により計画モードを抜けたら、1回限りのフラグを立てる。
+        // 次のターン間の挿入処理で plan_mode_exit の通知を送り、すぐに実装に進めることをモデルに伝える。
         ctx.planModeJustExited = true;
       }
     };
@@ -1478,6 +1516,8 @@ export function useLocalTuiSessionOrchestrator(
       // Hook feedback belongs to the session, even when resume later rebinds
       // its working directory. Re-enqueue outputs after restoring transcript
       // state so SessionStart feedback already present in history is filtered.
+      // 再開時に作業ディレクトリが変わっても、フックからの出力はセッションに属する。
+      // 会話履歴を復元してから再びキューに入れ、すでに記録済みの SessionStart の出力を除けるようにする。
       if (current?.agentId === sessionId) {
         for (const output of current.pendingHookOutputs.splice(0)) {
           enqueueHookOutput(next, output);
@@ -1826,6 +1866,7 @@ export function useLocalTuiSessionOrchestrator(
           if (options.restoreExistingSession) {
             // Re-hydrate JIT-discovered nested memory paths so the Memory UI
             // and relevant_memories delta tracking reflect the resumed state.
+            // 必要になった時点で検出していた入れ子のメモリパスを復元し、メモリ画面と relevant_memories の差分の追跡を再開後の状態に合わせる。
             config
               .getMemoryContextManager()
               ?.restoreJitPathsFromMessages(existingMessages);
@@ -1913,6 +1954,8 @@ export function useLocalTuiSessionOrchestrator(
           // reloads), so the previous session's usage get a short settle
           // budget. The full 30s budget stays on the shutdown path, where losing
           // in-flight metering actually costs something.
+          // 巻き戻し、/resume、履歴の再読み込みは対話操作なので、前のセッションの使用量記録を待つ時間は短くする。
+          // 未完了の計測を失う影響が大きい終了処理だけは、従来の30秒を確保する。
           const interactiveDisposeOptions = {
             settleTimeoutMs: INTERACTIVE_USAGE_REQUEST_SETTLE_TIMEOUT_MS,
           };
@@ -1948,12 +1991,17 @@ export function useLocalTuiSessionOrchestrator(
           // Until this point recordMessage queues target-session writes instead
           // of observing a half-initialized writer with the previous session's
           // parent. The writer owns append ordering after publication.
+          // 新たな書き込み先と対応する親の履歴位置を一緒に公開する。
+          // それまでは recordMessage が対象セッションの書き込みをキューに置き、初期化途中の書き込み先に古いセッションの親を組み合わせないようにする。
+          // 公開後の追記順は書き込み側が管理する。
           lastTranscriptParentUuidRef.current = preparedTranscriptParentUuid;
           transcriptWriterRef.current = writer;
           await flushPendingTranscriptRecordsWithWriter(nextSessionId, writer);
 
           // The runtime binding persists titles through the published writer.
           // Keep the initial title pending until that writer can accept it.
+          // ランタイムとの連携では、公開済みの書き込み先を通じてタイトルを保存する。
+          // 最初のタイトルは、その書き込み先が使えるまで保留する。
           const pendingInitialTitle = pendingInitialSessionTitleRef.current;
           if (pendingInitialTitle) {
             await config.persistSessionTitle(pendingInitialTitle);
@@ -1964,6 +2012,8 @@ export function useLocalTuiSessionOrchestrator(
           // untitled (or titled locally but not yet on the remote side).
           // Only start the background request after persisted usage has been
           // restored so later metering cannot be overwritten by hydration.
+          // ユーザーとアシスタントの履歴を持つ再開済みセッションにも、タイトルがまだない場合や、ローカルにだけ保存されている場合がある。
+          // 後から復元した値で新たな計測を上書きしないよう、保存済みの使用量を復元してからバックグラウンドの要求を始める。
           if (
             existingMessages.some(
               (m) => m.type === 'user' || m.type === 'assistant',
@@ -1983,6 +2033,8 @@ export function useLocalTuiSessionOrchestrator(
               // writer one final ordered drain before releasing its handle so a
               // transient append failure does not become data loss merely
               // because the user navigated away from that session.
+              // 保留中の記録は元のセッションに属する。
+              // ユーザーが別のセッションに移動しただけで一時的な追記失敗がデータ喪失にならないよう、古い書き込み先を手放す前に最後の1回、順番に書き出す。
               await flushPendingTranscriptRecordsWithWriter(
                 previousWriter.getSessionId(),
                 previousWriter,
@@ -2114,6 +2166,7 @@ export function useLocalTuiSessionOrchestrator(
         messagesRef.current = [...messages];
         // Unconditional rebuild: the session id may be unchanged (rewind,
         // compaction) but the history it must diff against just changed.
+        // 巻き戻しや圧縮はセッション ID を変えなくても比較元の履歴が変わるため、無条件で作り直す。
         rebuildAttachmentContext(
           nextSessionId,
           config.getWorkingDir() ?? process.cwd(),
@@ -2121,6 +2174,8 @@ export function useLocalTuiSessionOrchestrator(
         repeatedToolCallAllowedKeysRef.current.clear();
         // Only forks carry a source session; switching sessions without one
         // clears it. A same-session replace (rewind, compaction) keeps it.
+        // 分岐時だけ分岐元のセッション情報を持つ。
+        // 元情報なしで別セッションに切り替えた場合は消し、同じセッションの巻き戻しや圧縮なら保持する。
         if (
           options?.sourceSessionId !== undefined ||
           previousSessionId !== nextSessionId
@@ -2325,6 +2380,8 @@ export function useLocalTuiSessionOrchestrator(
       );
       // Serialize queue draining as well as physical writes. In particular, a
       // new message must not overtake a failed user/tool-result record.
+      // ファイルへの書き込みだけでなく、キューから取り出す処理にも順序を付ける。
+      // 新しいメッセージが、保存に失敗して保留中のユーザーメッセージやツール結果を追い越さないため。
       const operation = transcriptRecordTailRef.current.then(async () => {
         pendingTranscriptRecordsRef.current.push(
           ...messages.map((message) => ({
@@ -2347,6 +2404,8 @@ export function useLocalTuiSessionOrchestrator(
         if (propagateError) throw transcriptError;
         // Supplementary UI events are fire-and-forget. Display this failure
         // without persisting another error message into the failing writer.
+        // 補助的な画面イベントは送信完了を待たない。
+        // 失敗した場合は画面に表示し、同じ問題のある書き込み先にエラーメッセージをさらに保存しようとしない。
         addItemRef.current(
           { type: MessageType.ERROR, text: transcriptError.message },
           Date.now(),
@@ -2367,6 +2426,8 @@ export function useLocalTuiSessionOrchestrator(
    * Build the ApplyPostCompactCallbacks bag for this TUI session.
    * Called once per compression event (auto-compact and manual /compress).
    */
+  // この TUI セッションの ApplyPostCompactCallbacks を組み立てる。
+  // 自動圧縮および手動の /compress の各圧縮につき1回呼ぶ。
   const buildPostCompactCallbacks =
     useCallback((): ApplyPostCompactCallbacks => {
       const mcpManager = config.getMcpClientManager();
@@ -2395,6 +2456,8 @@ export function useLocalTuiSessionOrchestrator(
         if (!snapshot) return;
         // Replace the snapshot rather than mutating one already used by /btw.
         // Keep its cache-aligned prompt/settings, but never replay pre-compact history.
+        // /btw がすでに使っているスナップショット自体は変更せず、新しいものに差し替える。
+        // キャッシュの前提にそろえたプロンプトと設定は保ち、圧縮前の履歴は再送しない。
         lastCacheSafeQuerySnapshotRef.current = {
           ...snapshot,
           contextAttachmentMessages: messagesRef.current.filter(
@@ -2436,6 +2499,8 @@ export function useLocalTuiSessionOrchestrator(
         // JSONL transcript. Covers both automatic and manual compaction. The
         // transient progress panel listens to core lifecycle events; the final
         // row is deferred to this callback so it is atomic with the write.
+        // 自動・手動のどちらの圧縮でも、compact_boundary が JSONL 履歴に保存されてから「Conversation compacted」をスクロールバックに残す。
+        // 途中経過のパネルはコアのライフサイクルイベントを受けるが、最後の行は書き込みと一致するよう、このコールバックまで表示を待つ。
         onCompactionPersisted: (boundary) => {
           const item: HistoryItemCompression = {
             type: 'compression',
@@ -2455,6 +2520,8 @@ export function useLocalTuiSessionOrchestrator(
   // Manual /compress entry point — runs the pipeline with force=true, then
   // delegates post-compact persistence to the shared helper so manual and
   // auto paths produce identical transcript + runtime state.
+  // 手動の /compress の入口。
+  // force を true にして圧縮を実行した後、共通処理で保存することで、自動圧縮と同じ会話履歴およびランタイム状態を得る。
   const runManualCompress = useCallback(
     async (customInstructions?: string): Promise<ManualCompressResult> => {
       const priorHistory: Message[] = [...messagesRef.current];
@@ -2478,6 +2545,8 @@ export function useLocalTuiSessionOrchestrator(
       // This path re-resolves the whole request from Config (system prompt,
       // tools), so the memory prefix comes from the same read to stay consistent
       // with them rather than mixing in a previous request's snapshot.
+      // この経路ではシステムプロンプトやツールを含むリクエスト全体を Config から解決し直す。
+      // 前のリクエストのスナップショットを混ぜないよう、先頭に付けるメモリ情報も同じ読み取り結果を使う。
       const requestPrefixMessages = buildStartupMemoryPrefix(
         createStartupMemoryContext(config),
       );
@@ -2512,6 +2581,7 @@ export function useLocalTuiSessionOrchestrator(
       assertCompactCurrent();
       // Run inside sessionIdContext so forked subagents (compact agent, etc.)
       // inherit the current session UUID rather than generating a fresh one.
+      // 分岐した圧縮用エージェントなどが新しい UUID を生成せず、現在のセッションの UUID を引き継ぐよう、sessionIdContext の中で実行する。
       const result = await sessionIdContext.run(config.getSessionId(), () =>
         pipeline.compress(priorHistory, {
           promptId,
@@ -2569,12 +2639,16 @@ export function useLocalTuiSessionOrchestrator(
       // Sync the ref to the final extended state (applyPostCompact already
       // called replaceMessages + pushAttachments, but extended is the return
       // value that includes both — assign directly to be safe).
+      // 最終状態の extended を ref に反映する。
+      // applyPostCompact はすでに replaceMessages と pushAttachments を呼んでいるが、両方の結果を含む戻り値を直接代入し、参照先もそろえる。
       const finalMessages: Message[] = [...extended];
       messagesRef.current = finalMessages;
 
       // ── Immediately update status bar with post-compression estimate ──
       // Mirrors the same logic in agent-loop.ts. /compact bypasses agent-loop
       // so we must update here to avoid the bar staying at the old value.
+      // 圧縮後の推定値をステータス行にすぐ反映する。
+      // agent-loop.ts と同じ処理だが、/compact はそのループを通らないため、ここで更新して古い表示が残るのを防ぐ。
       {
         const estimated = countRequestTokens({
           model: compactModel,
@@ -2668,6 +2742,8 @@ export function useLocalTuiSessionOrchestrator(
             // metadata: the input processor records it as a plain prompt.
             // Skip the caveat/wrapper batch instead of persisting a user
             // message whose content is null.
+            // 補完一覧を閉じた後のスラッシュ単体など、コマンド風でも名前がなければコマンドの付加情報はなく、入力処理は通常のプロンプトとして記録する。
+            // 本文が null のユーザーメッセージを保存しないよう、注意文とコマンドのラッパーをまとめて書く処理を省く。
             const commandInput = formatRawCommandInput(trimmed);
             if (commandInput) {
               const commandMessages: Message[] = [
@@ -2676,6 +2752,7 @@ export function useLocalTuiSessionOrchestrator(
               ];
               // One writer call keeps the caveat and command wrapper on the
               // same immutable session lineage.
+              // 注意文とコマンドのラッパーは1回の書き込みにまとめ、セッション履歴の同じ系統に記録する。
               await appendSupplementaryMessages(commandMessages);
             }
           }
@@ -2684,6 +2761,8 @@ export function useLocalTuiSessionOrchestrator(
         case 'info': {
           // Skip formatSupplementarySystemContent for command output — it prepends
           // hook= and event= fields that don't apply here.
+          // formatSupplementarySystemContent は hook= や event= を先頭に付ける。
+          // コマンドの出力には該当しないため、ここでは使わない。
           if (item.transcriptSubtype === 'local_command_output') {
             message = createUserMessage(formatCommandOutput(item.text), {
               isMeta: true,
@@ -2721,6 +2800,9 @@ export function useLocalTuiSessionOrchestrator(
           // history item that lands here is display-only — only emit a
           // best-effort informational record for non-success statuses so
           // the transcript still notes the failure.
+          // 圧縮の境界は compression-v2 が newHistory の先頭に system/compact_boundary を加え、runManualCompress または applyPostCompact が JSONL に保存する。
+          // ここに来る画面の履歴項目は表示専用。
+          // 成功以外のときだけ、可能なら補足記録を残して履歴からも失敗が分かるようにする。
           const { compressionStatus } = item.compression;
           const isSuccessful =
             !item.compression.isPending &&
@@ -2761,6 +2843,8 @@ export function useLocalTuiSessionOrchestrator(
     void initialWriter.catch(() => {
       // rebuildTranscriptWriter logs the failure before rethrowing. This
       // effect owns the initial background invocation and consumes rejection.
+      // rebuildTranscriptWriter は失敗を記録してから例外を投げ直す。
+      // 初回のバックグラウンド起動を担うこの effect で、Promise の失敗を受け止める。
     });
   }, [currentSessionId, rebuildTranscriptWriter]);
 
@@ -2867,6 +2951,8 @@ export function useLocalTuiSessionOrchestrator(
   const refreshContextTokenCount = useCallback(async () => {
     // A resume installs another history and may restore another model. Never
     // reuse the outgoing session's request snapshot or boundary fragment count.
+    // 再開では履歴が置き換わり、別のモデルが復元される場合もある。
+    // 切り替え前のセッションのリクエストのスナップショットや、境界部分の件数を再利用しない。
     lastCacheSafeQuerySnapshotRef.current = null;
     const model = config.getModel();
     const resolveSystemPrompt = await createLocalTurnPromptResolver();
@@ -2918,6 +3004,10 @@ export function useLocalTuiSessionOrchestrator(
       // Note: this only does the feed echo; input events are emitted by
       // echoUserInput() later (which skips the addItem if already done via
       // the earlyEchoed guard below).
+      // SessionStart フックや processUserInput などの非同期処理を待たずに、ユーザーの入力をすぐ画面へ表示する。
+      // 最初のメッセージにも効くよう awaitSessionStartHooks() より前に行う。
+      // ここで行うのは表示だけで、入力イベントは後で echoUserInput() が通知する。
+      // earlyEchoed により、表示済みなら再追加を省く。
       const promptText = partToString(userQuery);
       const effectiveCommandMode = options?.commandMode ?? 'prompt';
       const useRawInputPath = options?.useInputProcessor !== true;
@@ -2986,6 +3076,7 @@ export function useLocalTuiSessionOrchestrator(
           ]);
           signal.throwIfAborted();
           // The catalog and session model must be ready before checking vision.
+          // 画像対応を判定する前に、カタログとセッションのモデルが準備できている必要がある。
           const currentModel = config.getModel();
           const identity = config.getModelRequestIdentity();
           const sessionId = config.getSessionId();
@@ -3117,6 +3208,8 @@ export function useLocalTuiSessionOrchestrator(
         } catch (error) {
           // The main input pipeline owns the user-facing image error. Keep the
           // deferred entry so it can retry there, but never announce empty data.
+          // 画像エラーのユーザーへの通知はメインの入力処理が受け持つ。
+          // そこで再試行できるよう保留項目を残し、中身のないデータは通知しない。
           runLogger.debug(
             '[useLocalTuiSessionOrchestrator] deferred image materialization failed before input event',
             error,
@@ -3145,6 +3238,7 @@ export function useLocalTuiSessionOrchestrator(
         onProvisionalSessionTitleRef.current?.(promptText);
         // Start title generation as soon as the first real task is submitted,
         // so the provisional title can be replaced while the turn is running.
+        // 最初の実際の依頼が送られた時点でタイトル生成を始め、ターンの実行中にも仮タイトルを差し替えられるようにする。
         scheduleAiTitleCheck({
           ...aiTitleOptionsForTurn,
           description: promptText,
@@ -3178,6 +3272,7 @@ export function useLocalTuiSessionOrchestrator(
             });
           } catch {
             // Input event subscribers must not break local execution
+            // 入力イベントの購読者でエラーが起きても、ローカル実行を止めない。
           }
         }
       };
@@ -3189,6 +3284,8 @@ export function useLocalTuiSessionOrchestrator(
       const cwd = config.getWorkingDir() ?? process.cwd();
       // Defer capture until the model request has passed auth/config readiness.
       // Pure local commands never need to build a system prompt.
+      // モデルへのリクエストについて認証と設定の準備が整ってから記録する。
+      // ローカルコマンドだけならシステムプロンプトを組み立てる必要がないため。
       const resolveTurnSystemPrompt =
         createTurnPromptResolverAfterRegistryReady(
           config,
@@ -3301,6 +3398,9 @@ export function useLocalTuiSessionOrchestrator(
                       // This also applies to queued slash-style input: those
                       // commands are dispatched individually at idle time and do
                       // not have a queued_command attachment render path.
+                      // 貼り付けた絶対パスで始まる依頼など、スラッシュ処理がコマンドと認識しなかった入力は processUserInput が通常のテキストとして扱う。
+                      // 先行表示はスラッシュで始まる入力を省き、後の表示処理も入力処理が作った人間由来のメッセージを省くため、ここで元の入力を表示する。
+                      // 待機時に個別実行するキューの同種の入力にも、queued_command 添付による表示経路がないので同じ扱いをする。
                       echoUserInput();
                       return false;
                     }
@@ -3376,6 +3476,8 @@ export function useLocalTuiSessionOrchestrator(
 
           // Input hooks can finish after cancellation without throwing.
           // Discard their result before announcing input or reviving the turn.
+          // 入力フックは中止後も例外なしに終了する場合がある。
+          // 入力を通知したりターンを再開したりする前に、遅れて届いた結果を破棄する。
           if (signal.aborted) return;
 
           didProcessInput = true;
@@ -3385,6 +3487,8 @@ export function useLocalTuiSessionOrchestrator(
             // prepare earlier when attachment generation needs the locked MCP
             // mode, while this prevents a future shouldQuery path from
             // reaching the model without a process-level decision.
+            // どの入力経路もモデルに届く前に、プロセス全体での最終判断を通す。
+            // 既知の経路では添付の生成に確定済みの MCP モードが必要な場合に先に準備し、将来追加される shouldQuery の経路にもこの確認が働く。
             await prepareFirstModelRequest();
           }
           if (signal.aborted) return;
@@ -3395,6 +3499,8 @@ export function useLocalTuiSessionOrchestrator(
           // reject the turn before it reaches the model. Restore the submitted
           // prompt so stable image placeholders remain editable instead of
           // disappearing after Enter.
+          // 貼り付けた画像が読めないなど入力処理に失敗した場合は、モデルに渡す前にターンを拒否する。
+          // Enter 後に画像の仮表示が消えないように、送信したプロンプトを入力欄に戻し、編集できる状態を保つ。
           if (processed.resultIsError === true) {
             onCancelSubmit(true);
           }
@@ -3404,17 +3510,22 @@ export function useLocalTuiSessionOrchestrator(
             // A slash-style prompt may be either a local UI command or a
             // model-backed command. Wait for the processor to distinguish the
             // two so local commands cannot claim the session title.
+            // スラッシュで始まる入力は UI 内のローカルコマンドにも、モデルで処理するコマンドにもなり得る。
+            // ローカルコマンドでセッションタイトルを決めないよう、入力処理が区別するまで待つ。
             startInitialAiTitleGeneration();
           }
 
           // Echo each user message and announce it to session subscribers.
           // Share filtering and text extraction between both operations.
+          // 各ユーザーメッセージを画面に表示し、セッションを購読している側にも通知する。
+          // 対象の絞り込みとテキスト抽出は共通の処理を使う。
           {
             let announcedFirst = false;
             for (const msg of processed.messages) {
               if (msg.type !== 'user' || msg.isMeta) continue;
               // Messages with origin are rendered by the queued_command
               // attachment loop below — skip here to avoid double-rendering.
+              // origin があるメッセージは下の queued_command の添付処理が描画するため、二重に表示しないようここでは省く。
               if (msg.origin) continue;
               const text = extractText(msg.message.content);
               if (!text.trim()) continue;
@@ -3433,6 +3544,7 @@ export function useLocalTuiSessionOrchestrator(
                   });
                 } catch {
                   // Input event subscribers must not break local execution.
+                  // 入力イベントの購読側で問題が起きても、ローカルの実行を中断しない。
                 }
                 announcedFirst = true;
               }
@@ -3470,6 +3582,7 @@ export function useLocalTuiSessionOrchestrator(
               onCoreEventRef.current?.(msg as QueryEvent);
             } catch {
               // Input event subscribers must not break local execution
+              // 入力イベントの購読者でエラーが起きても、ローカル実行を止めない。
             }
             if (msg.type === 'attachment') {
               const hookAttachment = getHookAttachment(msg.attachment);
@@ -3481,6 +3594,7 @@ export function useLocalTuiSessionOrchestrator(
               }
             }
             // Render mid-turn user interjections at the correct position
+            // ターンの途中に加わったユーザーの入力を、履歴の正しい位置に表示する。
             if (
               msg.type === 'attachment' &&
               msg.attachment?.type === 'queued_command' &&
@@ -3524,6 +3638,10 @@ export function useLocalTuiSessionOrchestrator(
       // summarizes the image away — pending preservation in agent-loop.ts only
       // protects the last user message, and post-compact restore has no logic
       // for inline images. Mirrors processor.ts:processTextPrompt.
+      // 貼り付けた画像は保留中のユーザーメッセージの本文に直接含める。
+      // priorHistory に独立した isMeta の項目として置くと、自動圧縮が過去履歴と一緒に要約し、画像が失われる。
+      // agent-loop.ts が保護するのは最後のユーザーメッセージだけで、圧縮後の復元にもインライン画像を戻す処理はない。
+      // processor.ts の processTextPrompt と同じ方式。
       let pastedImageContentBlocks: readonly ModelInputContentBlock[] = [];
       let pastedImageMetadataTexts: string[] = [];
       const pastedContents = submissionPastedContents;
@@ -3576,6 +3694,7 @@ export function useLocalTuiSessionOrchestrator(
       const attachmentCtx = attachmentCtxRef.current;
       // The agent loop can end before yielding these attachments (hook block or
       // stop, early return, error); generators must not treat them as announced.
+      // フックによる停止、早期終了、エラーなどで添付を返す前にエージェントループが終わり得るため、生成側はその添付を通知済みとして扱わない。
       let restoreRawInputDeltaState:
         | ReturnType<typeof snapshotAttachmentDeltaState>
         | undefined;
@@ -3635,6 +3754,8 @@ export function useLocalTuiSessionOrchestrator(
               // hints, `/goal` and `/review`. Those carry `isMeta` and are not
               // text a human typed into the composer, so they get no peer
               // mentions either.
+              // 生の入力は入力処理を通らないため、入力元をこの経路でも宣言し、同じ条件で判定する。
+              // スラッシュコマンドの submit_prompt の結果、途中の追加指示、/goal、/review などは useInputProcessor を経ずに submitQuery に届くが、isMeta があり、入力欄でユーザーが直接書いた文ではないため、ピアへのメンションも付けない。
               isTuiPrompt:
                 !options?.isMeta && effectiveCommandMode === 'prompt',
               suppressWorkflowKeyword:
@@ -3676,6 +3797,8 @@ export function useLocalTuiSessionOrchestrator(
           // Presentation-only attachments stay in runtime history. Attachments
           // with replay or ordering semantics are appended after the human
           // message is yielded so runtime and transcript order stay identical.
+          // 表示専用の添付はランタイム履歴に残す。
+          // 再生や順序に影響する添付は人間のメッセージを返した後で追加し、ランタイム履歴と保存履歴の並び順を一致させる。
         } catch (err) {
           runLogger.log(
             '[useLocalTuiSessionOrchestrator] attachment pipeline error:',
@@ -3687,6 +3810,9 @@ export function useLocalTuiSessionOrchestrator(
       // UserMessage so it shows up in scrollback / transcript. It's plain text;
       // if a future turn compresses it, no harm. The image content blocks
       // themselves are already inlined into queryPrompt above.
+      // 画像のパスや出所を示すテキストは、スクロールバックと履歴に見えるよう独立した isMeta のユーザーメッセージとして加える。
+      // これは平文なので後のターンで圧縮しても構わない。
+      // 画像データ自体は上で queryPrompt に直接含めてある。
       if (useRawInputPath && pastedImageMetadataTexts.length > 0) {
         messagesRef.current.push(
           createUserMessage(
@@ -3732,6 +3858,7 @@ export function useLocalTuiSessionOrchestrator(
           // Per-query slash-command frontmatter overrides (e.g. a skill that
           // pins `model:`/`effort:`) flow through as the request's
           // requestedModel / reasoningEffort and are applied by select.
+          // モデルや推論強度を固定するスキルなど、スラッシュコマンドの frontmatter から来る呼び出しごとの上書きを requestedModel と reasoningEffort として渡し、select が適用する。
           const effectiveEffort = parseReasoningEffortLevel(
             processedOverrides.effort,
           );
@@ -3740,6 +3867,8 @@ export function useLocalTuiSessionOrchestrator(
           // rule to it directly — the same origin/meta/input-mode/tool-result
           // checks every other host goes through. Once input processing has
           // appended the message, look it up in the transcript instead.
+          // 生の TUI 入力はまだ履歴にないため、エージェントループと同じ形式の保留メッセージを作り、他のホストと同じく出所、メタ情報、入力モード、ツール結果を直接確認する。
+          // 入力処理がメッセージを履歴に追加した後は、履歴から取得する。
           const isTaskTriggeringInput = didProcessInput
             ? isTaskTriggeringPrompt(messagesRef.current, userMessageUuid)
             : isHumanTaskInputMessage(
@@ -3765,6 +3894,8 @@ export function useLocalTuiSessionOrchestrator(
             ? 'user_prompt'
             : 'continuation';
           // Forward request overrides; select reads the session model defaults.
+          // リクエスト固有の上書きを渡す。
+          // セッションの既定モデルは select が参照する。
           if (!signal.aborted)
             consumeCommandContinuations(options?.queuedCommands ?? []);
           const loopOptions = {
@@ -3777,6 +3908,8 @@ export function useLocalTuiSessionOrchestrator(
             // Awaited here (inside the turn-tracking try) so an unready
             // registry waits for base readiness instead of crashing the
             // submission before the turn lifecycle is armed.
+            // ターンの進行を管理する try の内側で待つ。
+            // レジストリがまだ準備できていなくても、ターンの管理が始まる前に送信が例外終了せず、基本の準備完了を待てる。
             resolveSystemPrompt: await resolveTurnSystemPrompt(signal),
             promptId,
             preallocatedRequestSetId: requestSetId,
@@ -3869,6 +4002,7 @@ export function useLocalTuiSessionOrchestrator(
                       break;
                     case 'result_text_reset':
                       // Internal aggregation marker; it is not a durable message.
+                      // 内部の集計用マーカーであり、メッセージとしては永続化しない。
                       break;
                     case 'error_notification':
                       break;
@@ -3888,6 +4022,7 @@ export function useLocalTuiSessionOrchestrator(
                               Date.now(),
                               // The marked assistant is the durable transcript
                               // representation for this error.
+                              // このエラーは、マーカー付きのアシスタントメッセージが保存履歴上の記録になる。
                               true,
                             );
                           }
@@ -3958,6 +4093,7 @@ export function useLocalTuiSessionOrchestrator(
                         }
                       }
                       // Render mid-turn user interjections during streaming
+                      // ストリーミング中に追加されたユーザー入力をその場に表示する。
                       if (
                         event.type === 'attachment' &&
                         !isChildScoped &&
@@ -4031,6 +4167,8 @@ export function useLocalTuiSessionOrchestrator(
                               // Stop further inference/tools, but drain the query's
                               // cancellation path so already executed tool results
                               // are retained rather than silently lost on return().
+                              // 以降の推論とツール実行は止めつつ、クエリの中止処理は最後まで進める。
+                              // return() で打ち切って実行済みのツール結果を失うのを防ぐ。
                               persistenceFailed = true;
                               turnAbortController.abort();
                               addItemRef.current(
@@ -4053,6 +4191,7 @@ export function useLocalTuiSessionOrchestrator(
                     onCoreEventRef.current?.(event);
                   } catch {
                     // Input event subscribers must not break local execution
+                    // 入力イベントの購読者でエラーが起きても、ローカル実行を止めない。
                   }
                   result = await generator.next();
                 }
@@ -4096,6 +4235,7 @@ export function useLocalTuiSessionOrchestrator(
 
           if (terminal?.reason === 'error' && terminal.error) {
             // Suppress error display for user-initiated cancellations
+            // ユーザーが取り消した場合は、エラーとして表示しない。
             const errMsg =
               terminal.error instanceof Error
                 ? terminal.error.message
@@ -4126,6 +4266,7 @@ export function useLocalTuiSessionOrchestrator(
                 // The query stream already persisted a structured synthetic
                 // API error. Avoid writing a second system/error transcript
                 // record for the same failure.
+                // クエリのストリーム側で合成した構造化 API エラーを保存済みなので、同じ失敗を再びシステムエラーとして履歴に書かない。
                 true,
               );
             }
@@ -4166,6 +4307,7 @@ export function useLocalTuiSessionOrchestrator(
         runtimeProjectionRef.current.flushPendingToHistory();
 
         // Suppress error display for user-initiated cancellations
+        // ユーザーが取り消した場合は、エラーとして表示しない。
         const isAbort =
           (err instanceof Error && err.name === 'AbortError') ||
           (err instanceof Error &&
@@ -4189,6 +4331,7 @@ export function useLocalTuiSessionOrchestrator(
               });
             } catch {
               // Never break the local loop for remote sync failures
+              // リモート同期の失敗でローカルの実行ループを止めない。
             }
           }
           runLogger.warn(
@@ -4219,6 +4362,7 @@ export function useLocalTuiSessionOrchestrator(
           onTurnCompleteRef.current?.();
         } catch {
           // Input event subscribers must not break local execution
+          // 入力イベントの購読者でエラーが起きても、ローカル実行を止めない。
         }
 
         const isSuccessfulTurn =
@@ -4273,6 +4417,8 @@ export function useLocalTuiSessionOrchestrator(
 
   // Keep submission-wide settlement outside the input pipeline so early exits
   // are covered without nesting every existing preparation and execution path.
+  // 入力処理の外側で送信全体の終了を扱う。
+  // 早期終了も含めながら、準備や実行の既存経路をすべて入れ子にするのを避ける。
   const submitQuery = useCallback(
     async (userQuery: PartListUnion, options?: SubmitQueryOptions) => {
       const submittedAtMs = performance.now();
@@ -4302,6 +4448,7 @@ export function useLocalTuiSessionOrchestrator(
               });
             } catch {
               // Never break the local loop for remote sync failures
+              // リモート同期の失敗でローカルの実行ループを止めない。
             }
           } else {
             addItemRef.current(
@@ -4327,6 +4474,7 @@ export function useLocalTuiSessionOrchestrator(
             onTurnCompleteRef.current?.();
           } catch {
             // Never break the local loop for remote sync failures
+            // リモート同期の失敗でローカルの実行ループを止めない。
           }
         }
       }
@@ -4386,6 +4534,8 @@ export function useLocalTuiSessionOrchestrator(
     // request. Leaving the goal Active means the Stop hook keeps denying
     // stops, so the very next message silently restarts the loop and burns
     // the turns the user thought they had just stopped.
+    // ユーザーが割り込んだら、実行中のリクエストと目標ループの両方を止める。
+    // 目標を Active のままにすると Stop フックが停止を拒み続け、次のメッセージでユーザーが止めたつもりのループが再開してターンを消費してしまう。
     const goalManager = config.getGoalManager();
     if (goalManager.isGoalActive) {
       void goalManager
@@ -4397,6 +4547,7 @@ export function useLocalTuiSessionOrchestrator(
           if (!paused) return;
           // Same teardown as `/goal pause`: refresh the tool schema cache
           // after the state change.
+          // /goal pause と同様に、状態変更の後でツールスキーマのキャッシュを更新する。
           config.getToolRegistry().invalidateSchemaCache();
           addItem(
             {
@@ -4422,6 +4573,11 @@ export function useLocalTuiSessionOrchestrator(
       // Kept rather than removed: AppContainer takes this and the remote
       // controller's handler through one slot, and the remote one applies the
       // mode itself.
+      // ここでの追加処理は不要。
+      // モードが変わると権限モジュールが保留中の判定をすべて再実行し、元の確認画面へ結果を渡す。
+      // 許可・拒否になったものは消え、確認が必要なものだけが残る。
+      // 以前は Yolo のキューをここで手動承認しており、引き続き確認が必要な項目を二重管理していた。
+      // AppContainer がローカルとリモートで同じハンドラーの入口を使い、リモート側はモードの適用も行うため、入口自体は残す。
     },
     [],
   );
@@ -4502,6 +4658,7 @@ export function useLocalTuiSessionOrchestrator(
     activeModelQueue,
   };
   // The existing native owner commits its sources. The UI never builds SessionState.
+  // 既存のネイティブの管理側が情報源を確定し、画面側では SessionState を組み立てない。
   useLayoutEffect(() => {
     sessionSourceRef.current = {
       config,

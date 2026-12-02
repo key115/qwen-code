@@ -41,6 +41,14 @@ import static org.mockito.Mockito.spy;
  * {@link JournalPackTransactions}. These tests wire the beans through a real Spring context (not
  * {@code new JdbcJournalPacks}) and prove that (a) the head watermark and the PUBLISHED state commit
  * as one unit, and (b) failed publication preserves deletion debt until the PUT is closed.
+ *
+ * Spring が管理する本番経路のパック公開におけるコミット境界の回帰テスト。
+ * JdbcJournalPacks.sweep() は this で自身のメソッドを呼ぶため Spring プロキシを通らず、
+ * そのメソッドに Transactional を付けても適用されず各文が自動コミットになる。
+ * そのためトランザクション境界を JournalPackTransactions に置く。テストは JdbcJournalPacks
+ * を直接 new せず実際の Spring コンテキストで Bean を接続し、先頭のウォーターマークと PUBLISHED
+ * 状態を不可分にコミットすること、および公開失敗後も PUT が閉じるまで削除義務を維持することを
+ * 検証する。
  */
 @Timeout(30)
 class JournalPackTransactionRegressionTest {
@@ -140,7 +148,7 @@ class JournalPackTransactionRegressionTest {
                 Long.class, state);
     }
 
-    /** Advances the head watermark during the read-back, racing the publication. */
+    /** Advances the head watermark during the read-back, racing the publication. （読み戻し中に先頭のウォーターマークを進め、公開と競合させる。） */
     private final class RacingStore implements ToolPublicationObjectStore {
         private final AtomicBoolean raced = new AtomicBoolean();
         private final boolean failRead;
@@ -190,20 +198,25 @@ class JournalPackTransactionRegressionTest {
             insertTransaction(2, bytes(8192));
             // The read-back races the head watermark forward, so the guarded publication UPDATE
             // matches no row and the whole publish transaction must roll back as a unit.
+            // 読み戻し時に先頭のウォーターマークが先へ進むため、条件付きの公開 UPDATE に一致する行はない。
+            // 公開トランザクション全体を不可分にロールバックする必要がある。
             assertThatThrownBy(() -> packs.compactOnce(TENANT, WORKSPACE, SESSION))
                     .isInstanceOf(ManagedAgentException.class);
             // Publication rolls back, then only this failed attempt is retired.
+            // 公開をロールバックしてから、失敗した今回の試行だけを廃止する。
             assertThat(packCount("RETIRED")).isEqualTo(1);
             assertThat(packCount("BUILDING")).isZero();
             assertThat(packCount("VERIFIED")).isZero();
             assertThat(packCount("PUBLISHED")).isZero();
             assertThat(watermark()).isEqualTo(999L);
             // No manifest resource or reference may survive the rolled-back publication.
+            // ロールバックした公開に由来するマニフェストのリソースや参照を残してはならない。
             assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_resource", Long.class))
                     .isZero();
             assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_resource_ref WHERE"
                     + " owner_kind = 'JOURNAL'", Long.class)).isZero();
             // The successful PUT closed this retired attempt even though publication failed.
+            // 公開は失敗したが PUT は成功し、この廃止済みの試行を閉じた。
             assertThat(packs.collectOrphans()).isEqualTo(1);
             assertThat(packCount("BUILDING")).isZero();
         }
@@ -219,6 +232,8 @@ class JournalPackTransactionRegressionTest {
             insertTransaction(1, value);
             // The BUILDING row commits REQUIRES_NEW before the PUT; the PUT succeeds; the
             // read-back then fails, so publication never runs.
+            // PUT の前に BUILDING 行を REQUIRES_NEW でコミットし、PUT は成功する。その後読み戻しが失敗する
+            // ため、公開処理は行われない。
             assertThatThrownBy(() -> packs.compactOnce(TENANT, WORKSPACE, SESSION))
                     .isInstanceOf(IllegalStateException.class);
             assertThat(packCount("RETIRED")).isEqualTo(1);
@@ -228,6 +243,7 @@ class JournalPackTransactionRegressionTest {
             String objectKey = jdbc.queryForObject("SELECT object_key FROM ma_journal_pack"
                     + " WHERE state = 'RETIRED'", String.class);
             // No GET is needed to close a PUT that returned normally.
+            // 正常に戻った PUT を閉じるために GET は必要ない。
             assertThat(packs.collectOrphans()).isEqualTo(1);
             assertThat(packCount("BUILDING")).isZero();
             assertThatThrownBy(() -> objects.open(objectKey))
@@ -247,6 +263,7 @@ class JournalPackTransactionRegressionTest {
             packs.sweep();
             assertThat(watermark()).isEqualTo(2L);
             // Grace is zero, so the same pass evicts the pack it just published.
+            // 猶予がゼロなので、同じ走査で先ほど公開したパックを退避する。
             assertThat(packCount("EVICTED")).isEqualTo(1);
             assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_session_journal_tx WHERE"
                     + " record_bytes IS NULL", Long.class)).isEqualTo(2L);
@@ -257,7 +274,9 @@ class JournalPackTransactionRegressionTest {
         }
     }
 
-    /** Fails the first read-back (a crash after PUT), then behaves normally. */
+    /** Fails the first read-back (a crash after PUT), then behaves normally.
+     * 初回の読み戻しだけを失敗させて PUT 後の停止を模し、その後は通常どおり動作する。
+     */
     private final class CrashOnceStore implements ToolPublicationObjectStore {
         private final AtomicBoolean crashed = new AtomicBoolean();
 
@@ -297,11 +316,13 @@ class JournalPackTransactionRegressionTest {
             byte[] value = bytes(4096);
             insertTransaction(1, value);
             // First attempt: BUILDING commits, PUT lands, read-back crashes.
+            // 初回は BUILDING をコミットし、PUT が成功した後、読み戻しで停止する。
             assertThatThrownBy(() -> packs.compactOnce(TENANT, WORKSPACE, SESSION))
                     .isInstanceOf(IllegalStateException.class);
             assertThat(packCount("RETIRED")).isEqualTo(1);
             assertThat(watermark()).isZero();
             // RETIRED debt no longer occupies the active range, even on the same builder.
+            // RETIRED の未処理事項は、同じビルダー上でも有効な範囲を占有しなくなる。
             assertThat(packs.compactOnce(TENANT, WORKSPACE, SESSION)).isTrue();
             assertThat(watermark()).isEqualTo(1L);
             assertThat(packCount("PUBLISHED")).isEqualTo(1);
@@ -328,11 +349,14 @@ class JournalPackTransactionRegressionTest {
             assertThat(packCount("PUBLISHED")).isEqualTo(1);
             assertThat(packs.deleteCoveredBlobs()).isEqualTo(2);
             // The pack is marked EVICTED instead of staying PUBLISHED for endless re-selection.
+            // パックを EVICTED にし、PUBLISHED のまま無限に再選択されないようにする。
             assertThat(packCount("EVICTED")).isEqualTo(1);
             assertThat(packCount("PUBLISHED")).isZero();
             // A second pass selects nothing: the sweep makes progress and terminates.
+            // 2回目の走査は何も選択しない。走査が先に進んで終了することを確認する。
             assertThat(packs.deleteCoveredBlobs()).isZero();
             // Evicted packs remain resolvable from the object store.
+            // 退避したパックもオブジェクトストアから解決できる。
             assertThat(packs.resolveBytes(TENANT, SESSION, 1, JournalStoreRows.sha256(first),
                     first.length)).isEqualTo(first);
             assertThat(packs.resolveBytes(TENANT, SESSION, 2, JournalStoreRows.sha256(second),
@@ -347,6 +371,8 @@ class JournalPackTransactionRegressionTest {
             JdbcJournalPacks packs = context.getBean(JdbcJournalPacks.class);
             // 32 sessions publish a pack and then seal — the normal resting state between
             // writer leases. Their packs age past the cutoff ahead of the active one.
+            // 32個のセッションが各自のパックを公開して封印する。これは書き込みリース間の通常の休止状態で
+            // ある。これらのパックは稼働中セッションのパックより先に経過時間の境界を超える。
             for (int index = 0; index < 32; index++) {
                 String session = SESSION + "-sealed-" + index;
                 insertHead(session, 1);
@@ -359,24 +385,33 @@ class JournalPackTransactionRegressionTest {
             }
             // The active session's pack is newer, so it sits behind the 32 sealed packs
             // in the global oldest-first LIMIT 32 window.
+            // 稼働中セッションのパックはより新しいため、全体で古い順に LIMIT 32 を適用したとき、封印済みの
+            // 32個より後ろに並ぶ。
             byte[] active = bytes(4096);
             insertHead(1);
             insertTransaction(1, active);
             assertThat(packs.compactOnce(TENANT, WORKSPACE, SESSION)).isTrue();
             // An ACTIVE-only recheck returned 0 on every pass: the same 32 sealed-head
             // packs were re-selected forever and the active pack was never reached.
+            // ACTIVE だけを対象に再確認していた際は毎回0件となり、封印済み先頭レコードの同じ32個のパックを
+            // 選び続け、稼働中のパックに到達できなかった。
             assertThat(packs.deleteCoveredBlobs()).isEqualTo(32);
             // The next pass reaches the active pack behind the former window.
+            // 次の走査は、以前の取得範囲の後ろにあった稼働中のパックに届く。
             assertThat(packs.deleteCoveredBlobs()).isEqualTo(1);
             assertThat(packCount("PUBLISHED")).isZero();
             assertThat(packCount("EVICTED")).isEqualTo(33);
             assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_session_journal_tx WHERE"
                     + " record_bytes IS NULL", Long.class)).isEqualTo(33L);
             // A third pass selects nothing: the sweep progresses and terminates.
+            // 3回目の走査は何も選択せず、処理が先に進んで終了する。
             assertThat(packs.deleteCoveredBlobs()).isZero();
             // Evicted bytes stay resolvable for sealed and active sessions alike, each
             // from its own pack: the payloads differ per session, so resolving the wrong
             // session's pack would fail the digest/length match.
+            // 封印済みでも稼働中でも、退避したバイト列は各セッション自身のパックから解決できる。
+            // ペイロードはセッションごとに異なるため、別セッションのパックを解決すればダイジェストまたは長
+            // さが一致しない。
             byte[] sealedFirst = bytes(4096, 1);
             assertThat(packs.resolveBytes(TENANT, SESSION + "-sealed-0", 1,
                     JournalStoreRows.sha256(sealedFirst), sealedFirst.length)).isEqualTo(sealedFirst);
@@ -393,11 +428,13 @@ class JournalPackTransactionRegressionTest {
             byte[] value = bytes(4096);
             insertTransaction(1, value);
             // Corrupt the blob without updating the SQL digest or length.
+            // SQL のダイジェストと長さを変えずに BLOB だけを破損させる。
             byte[] corrupt = bytes(4096);
             corrupt[0] = (byte) ~corrupt[0];
             jdbc.update("UPDATE ma_session_journal_tx SET record_bytes = ?"
                     + " WHERE journal_revision = 1", (Object) corrupt);
             // Fail closed: no BUILDING row, no pack, no watermark advance.
+            // 安全側で失敗し、BUILDING 行もパックも作らず、ウォーターマークも進めない。
             assertThat(packs.compactOnce(TENANT, WORKSPACE, SESSION)).isFalse();
             assertThat(packCount("BUILDING")).isZero();
             assertThat(packCount("PUBLISHED")).isZero();
@@ -419,6 +456,8 @@ class JournalPackTransactionRegressionTest {
             transactions.retireBuilding("pack-A", TENANT, SESSION);
             // Publication must fail closed: the VERIFIED update matches no row, so the watermark
             // must never advance to a covered range that has no published pack.
+            // 公開は安全側で失敗させる。VERIFIED への更新に一致する行がなければ、公開済みパックのない範囲
+            // までウォーターマークを進めてはならない。
             assertThatThrownBy(() -> transactions.publish("pack-A", TENANT, WORKSPACE,
                     SESSION, 1, 2, "{}".getBytes(java.nio.charset.StandardCharsets.UTF_8)))
                     .isInstanceOf(ManagedAgentException.class);
@@ -444,6 +483,8 @@ class JournalPackTransactionRegressionTest {
             // Another replica's live build (different owner, within its lease) must not be
             // displaced: the INSERT collides on uk_ma_journal_pack_scope_from rather than deleting
             // A's in-flight row and object.
+            // 別の所有者がリース期間内で進めているビルドを追い出してはならない。INSERT は
+            // uk_ma_journal_pack_scope_from で競合し、A の処理中の行とオブジェクトを削除しない。
             assertThatThrownBy(() -> transactions.insertBuilding("pack-B", TENANT,
                     WORKSPACE, SESSION, 1, 1, "key-B", 100, "shaB", now, "builder-B", liveCutoff))
                     .isInstanceOf(DuplicateKeyException.class);
@@ -451,6 +492,7 @@ class JournalPackTransactionRegressionTest {
             assertThat(jdbc.queryForObject("SELECT pack_id FROM ma_journal_pack WHERE state ="
                     + " 'BUILDING'", String.class)).isEqualTo("pack-A");
             // A second call on the same replica is not evidence that its first PUT has stopped.
+            // 同じレプリカから2回目の呼び出しがあっただけでは、最初の PUT が停止した証拠にならない。
             assertThatThrownBy(() -> transactions.insertBuilding("pack-A2", TENANT,
                     WORKSPACE, SESSION, 1, 1, "key-A2", 100, "shaA2", now, "builder-A", liveCutoff))
                     .isInstanceOf(DuplicateKeyException.class);

@@ -42,6 +42,7 @@ class JdbcChannelSegmentRepositoryMySqlIT extends JdbcChannelSegmentRepositoryTe
             String a = first.get(10, TimeUnit.SECONDS);
             String b = second.get(10, TimeUnit.SECONDS);
             // The write-once update admits exactly one of the two receipts.
+            // 一度だけ書ける更新は2つの受領記録のうち、ちょうど1つを受け付ける。
             assertThat((a == null) ^ (b == null)).isTrue();
             String winner = a != null ? a : b;
             assertThat(segments.list(tenant, channel, "d1"))

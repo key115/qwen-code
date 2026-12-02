@@ -54,6 +54,11 @@ describe('publicAuxModelSelectorValue', () => {
     // The fold guard must not degrade into an `includes('@')` test: an `@` in
     // the path is not userinfo, and blanking the suffix would drop the very
     // endpoint pin it exists to keep.
+    //
+    // 日本語
+    // 変換のチェックを単なる `includes('@')` で済ませてはいけない。
+    // パスにある `@` はユーザー情報ではないため、接尾部を消すと
+    // セレクターが保持すべきエンドポイントの指定も失われる。
     const value = 'openai:gpt-x\0https://host.example/v1/@org/model';
     expect(publicAuxModelSelectorValue(value)).toBe(value);
   });
@@ -103,6 +108,14 @@ describe('publicAuxModelSelectorValue', () => {
     // "already clean" shortcut inspects parsed fields but returns the
     // UNPARSED input, so it must not fire on any of them. Narrowing the
     // guard back to `\p{Cc}` alone must red every non-control row.
+    //
+    // 日本語
+    // どの入力でも `new URL()` は成功し、区切り文字はパスに取り込まれる。
+    // username、password、search、hash はすべて空になるが、
+    // 区切り文字の後にある認証情報は元の文字列に残る。
+    // 「除去不要」の早期リターンは解析済みのフィールドを確認しながらも、
+    // 解析していない元の入力を返すので、これらの入力には適用してはいけない。
+    // チェックを `\p{Cc}` だけに戻すと、制御文字以外のケースはすべて失敗するはず。
     const hidden = `openai:gpt-x\0https://gw.example/v1${folded}https://user:sk-secret@other.example/v1`;
     expect(publicAuxModelSelectorValue(hidden)).toBe('openai:gpt-x');
   });
@@ -123,6 +136,15 @@ describe('publicAuxModelSelectorValue', () => {
       // gate validates the text it is about to emit instead — a pathname that
       // embeds a second authority is not publishable — so removing that output
       // check must red every row here.
+      //
+      // 日本語
+      // 入力の区切り文字を列挙する方法では対処しきれない。
+      // どの区切り文字でも `username`、`password`、`search`、`hash` は空になり、
+      // 単なる `/` では変換も要らない。そのため「除去不要」の早期リターンが
+      // 認証情報を含む未解析の接尾部を返していた。
+      // 代わりに、出力する文字列そのものを検証する。2 つ目のオーソリティが
+      // パスに含まれていれば公開できない。そのため、出力前のチェックを外すと
+      // ここにあるケースがすべて失敗するはず。
       const hidden = `openai:gpt-x\0https://gw.example/v1${join}https://user:sk-secret@other.example/v1`;
       expect(publicAuxModelSelectorValue(hidden)).toBe('openai:gpt-x');
       expect(publicAuxModelSelectorValue(hidden)).not.toContain('sk-secret');
@@ -134,6 +156,12 @@ describe('publicAuxModelSelectorValue', () => {
     // `settings.json` can hand a wire site `fastModel: 42`. The scrub's first
     // statement is `value.indexOf('\0')`; throwing there takes out the whole
     // enclosing status cell, not just this field.
+    //
+    // 日本語
+    // `loadSettings` は型を検証しないので、ワークスペースの
+    // `settings.json` にある `fastModel: 42` が通信処理まで届き得る。
+    // 除去処理の最初の文は `value.indexOf('\0')` なので、ここで例外を投げると
+    // このフィールドだけでなく、外側のステータス表示全体が失敗する。
     expect(publicAuxModelSelectorValue(42)).toBe('42');
     expect(publicAuxModelSelectorValue(true)).toBe('true');
     expect(publicAuxModelSelectorValue({ a: 1 })).toBe('[object Object]');
@@ -143,6 +171,10 @@ describe('publicAuxModelSelectorValue', () => {
   it('scrubs the suffix even when the selector itself is empty', () => {
     // Malformed value (no selector): readers drop it, but the credential must
     // still not pass through.
+    //
+    // 日本語
+    // セレクターがなく形式が不正なら読み取り側は値を捨てるが、
+    // その場合も認証情報を通してはいけない。
     expect(
       publicAuxModelSelectorValue('\0https://user:sk-secret@host/v1'),
     ).toBe('\0https://host/v1');
@@ -188,6 +220,10 @@ describe('formatAuxModelSelectorForDisplay', () => {
   it('renders a non-string setting instead of throwing', () => {
     // Settings are not type-validated on load, and `getExtendedSystemInfo`
     // has no enclosing try: a non-string `fastModel` must render, not reject.
+    //
+    // 日本語
+    // 読み込み時に設定の型は検証されず、`getExtendedSystemInfo` には呼び出しを囲む try がない。
+    // 文字列以外の `fastModel` も例外を投げずに表示する必要がある。
     expect(formatAuxModelSelectorForDisplay(42)).toBe('42');
     expect(formatAuxModelSelectorForDisplay(true)).toBe('true');
     expect(formatAuxModelSelectorForDisplay({ a: 1 })).toBe('[object Object]');
@@ -203,6 +239,10 @@ describe('formatAuxModelSelectorForDisplay', () => {
   it('scrubs the credential on the empty-selector branch too', () => {
     // Fail closed: `publicAuxModelSelectorValue` scrubs this same input on the
     // wire, so the display path must not be the one surface that echoes it.
+    //
+    // 日本語
+    // `publicAuxModelSelectorValue` は通信時に同じ入力から認証情報を除く。
+    // 表示時にも認証情報をそのまま出さない。
     const malformed = '\0https://user:sk-secret@host/v1';
     expect(formatAuxModelSelectorForDisplay(malformed)).toBe(
       '\\0https://host/v1',
@@ -222,6 +262,10 @@ describe('formatAuxModelSelectorForDisplay', () => {
 describe('formatSettingRowValue', () => {
   // Both `/settings` renderers route their inline rows through this one copy,
   // so neither dialog can re-render a credential-bearing suffix raw.
+  //
+  // 日本語
+  // `/settings` の 2 つの表示処理は、ともにインライン行を同じヘルパーに渡す。
+  // どちらのダイアログでも、認証情報を含む接尾部を加工せずに再表示できない。
   const credentialSelector = 'o:f\0https://user:sk-secret@h.example/v1';
 
   it('redacts userinfo from every aux-model selector row', () => {
@@ -242,6 +286,10 @@ describe('formatSettingRowValue', () => {
     );
     // An aux key with a non-string value is not a selector, so the suffix
     // branch must not fire; a plain number still renders as before.
+    //
+    // 日本語
+    // 補助モデルの設定値が文字列でなければセレクターではないので、
+    // 接尾部の処理には入らない。数値は従来どおり表示する。
     expect(formatSettingRowValue('fastModel', 42)).toBe('42');
   });
 });

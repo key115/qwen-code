@@ -19,6 +19,7 @@ import tinygradient from 'tinygradient';
 import tinycolor from 'tinycolor2';
 
 // Define the set of Ink's named colors for quick lookup
+// Ink で使える色名をすばやく検索できるよう、集合を定義する。
 export const INK_SUPPORTED_NAMES = new Set([
   'black',
   'red',
@@ -41,6 +42,7 @@ export const INK_SUPPORTED_NAMES = new Set([
 ]);
 
 // Use tinycolor's built-in names map for CSS colors, excluding ones Ink supports
+// Ink が扱える色名を除き、CSS の色名には tinycolor に組み込まれた対応表を使う。
 export const CSS_NAME_TO_HEX_MAP = Object.fromEntries(
   Object.entries(tinycolor.names)
     .filter(([name]) => !INK_SUPPORTED_NAMES.has(name))
@@ -48,6 +50,7 @@ export const CSS_NAME_TO_HEX_MAP = Object.fromEntries(
 );
 
 // Mapping for ANSI bright colors that are not in tinycolor's standard CSS names
+// tinycolor の標準 CSS 色名には含まれない、ANSI の明るい色の対応表。
 export const INK_NAME_TO_HEX_MAP: Readonly<Record<string, string>> = {
   blackbright: '#555555',
   redbright: '#ff5555',
@@ -66,6 +69,9 @@ export const INK_NAME_TO_HEX_MAP: Readonly<Record<string, string>> = {
  * @param color Color string (hex or Ink-supported name)
  * @returns Luminance value (0-255)
  */
+// 色の相対輝度を計算する。
+// color には 16 進表記または Ink が扱える色名を渡し、輝度を 0～255 の範囲で返す。
+// 算出方法は上記 WCAG の定義を参照。
 export function getLuminance(color: string): number {
   const resolved = color.toLowerCase();
   const hex = INK_NAME_TO_HEX_MAP[resolved] || resolved;
@@ -76,6 +82,7 @@ export function getLuminance(color: string): number {
   }
 
   // tinycolor returns 0-1, we need 0-255
+  // tinycolor の戻り値は 0～1 なので、ここで必要な 0～255 に換算する。
   return colorObj.getLuminance() * 255;
 }
 
@@ -84,10 +91,14 @@ export function getLuminance(color: string): number {
  * @param colorValue The raw color string (e.g., 'blue', '#ff0000', 'darkkhaki').
  * @returns An Ink-compatible color string (hex or name), or undefined if not resolvable.
  */
+// CSS の色名または 16 進値を Ink で使える色文字列に変換する。
+// colorValue には blue、#ff0000、darkkhaki などを渡す。
+// 解決できれば 16 進表記または色名を、解決できなければ undefined を返す。
 export function resolveColor(colorValue: string): string | undefined {
   const lowerColor = colorValue.toLowerCase();
 
   // 1. Check if it's already a hex code and valid
+  // 1. 有効な 16 進カラーコードか調べる。
   if (lowerColor.startsWith('#')) {
     if (/^#[0-9A-Fa-f]{3}([0-9A-Fa-f]{3})?$/.test(colorValue)) {
       return lowerColor;
@@ -97,24 +108,29 @@ export function resolveColor(colorValue: string): string | undefined {
   }
 
   // Handle hex codes without #
+  // 先頭に # がない 16 進カラーコードにも対応する。
   if (/^[0-9A-Fa-f]{3}([0-9A-Fa-f]{3})?$/.test(colorValue)) {
     return `#${lowerColor}`;
   }
 
   // 2. Check if it's an Ink supported name (lowercase)
+  // 2. 小文字にした色名が Ink で使えるか調べる。
   if (INK_SUPPORTED_NAMES.has(lowerColor)) {
-    return lowerColor; // Use Ink name directly
+    return lowerColor; // Use Ink name directly（Ink の色名をそのまま使う。）
   }
 
   // 3. Check if it's a known CSS name we can map to hex
   // We can't import CSS_NAME_TO_HEX_MAP here due to circular deps,
   // but we can use tinycolor directly for named colors.
+  // 3. 16 進値に変換できる既知の CSS 色名か調べる。
+  // 循環依存になるため CSS_NAME_TO_HEX_MAP はインポートできないが、色名は tinycolor で直接解決できる。
   const colorObj = tinycolor(lowerColor);
   if (colorObj.isValid()) {
     return colorObj.toHexString();
   }
 
   // 4. Could not resolve
+  // 4. 色を解決できなかった。
   return undefined;
 }
 
@@ -184,6 +200,8 @@ export interface ColorsTheme {
   GradientColors?: string[];
 
   // Agent colors (8 named colors for subagent badges) — optional, defaults provided per theme type
+  // エージェントの色。
+  // サブエージェントのバッジに使う 8 種類の名前付きの色は省略可能で、テーマの種類ごとに既定値がある。
   AgentRed?: string;
   AgentBlue?: string;
   AgentGreen?: string;
@@ -256,6 +274,8 @@ export const darkTheme: ColorsTheme = {
 };
 
 // Empty colors preserve terminal defaults; named colors select palette slots.
+// 色を空にすると端末の既定色を維持する。
+// 色名を指定するとパレットの対応する色を選ぶ。
 export const ansiTheme: ColorsTheme = {
   type: 'ansi',
   Background: '',
@@ -292,11 +312,14 @@ export class Theme {
    * The default foreground color for text when no specific highlight rule applies.
    * This is an Ink-compatible color string (hex or name).
    */
+  // 個別の強調表示規則が適用されないテキストの既定の前景色。
+  // Ink で使える色文字列（16 進表記または色名）。
   readonly defaultColor: string;
   /**
    * Stores the mapping from highlight.js class names (e.g., 'hljs-keyword')
    * to Ink-compatible color strings (hex or name).
    */
+  // highlight.js のクラス名（hljs-keyword など）と Ink の色文字列（16 進表記または色名）の対応を保持する。
   protected readonly _colorMap: Readonly<Record<string, string>>;
   readonly semanticColors: SemanticColors;
 
@@ -305,6 +328,8 @@ export class Theme {
    * @param name The name of the theme.
    * @param rawMappings The raw CSSProperties mappings from a react-syntax-highlighter theme object.
    */
+  // 新しい Theme を作成する。
+  // name はテーマ名、rawMappings は react-syntax-highlighter のテーマオブジェクトに含まれる元の CSSProperties の対応表。
   constructor(
     readonly name: string,
     readonly type: ThemeType,
@@ -393,13 +418,14 @@ export class Theme {
               : '#000000',
       },
     };
-    this._colorMap = Object.freeze(this._buildColorMap(rawMappings)); // Build and freeze the map
+    this._colorMap = Object.freeze(this._buildColorMap(rawMappings)); // Build and freeze the map（対応表を作成し、変更できないようにする。）
 
     // Determine the default foreground color
+    // 既定の前景色を決める。
     const rawDefaultColor = rawMappings['hljs']?.color;
     this.defaultColor =
       (rawDefaultColor ? Theme._resolveColor(rawDefaultColor) : undefined) ??
-      ''; // Default to empty string if not found or resolvable
+      ''; // Default to empty string if not found or resolvable（色が見つからないか解決できない場合は空文字列を使う。）
   }
 
   /**
@@ -407,6 +433,7 @@ export class Theme {
    * @param hljsClass The highlight.js class name (e.g., 'hljs-keyword', 'hljs-string').
    * @returns The corresponding Ink color string (hex or name) if it exists.
    */
+  // hljsClass で指定した highlight.js のクラス名（hljs-keyword や hljs-string など）に対応する Ink の色文字列があれば、16 進表記または色名を返す。
   getInkColor(hljsClass: string): string | undefined {
     return this._colorMap[hljsClass];
   }
@@ -416,6 +443,9 @@ export class Theme {
    * @param colorValue The raw color string (e.g., 'blue', '#ff0000', 'darkkhaki').
    * @returns An Ink-compatible color string (hex or name), or undefined if not resolvable.
    */
+  // CSS の色名または 16 進値を Ink で使える色文字列に変換する。
+  // colorValue には blue、#ff0000、darkkhaki などを渡す。
+  // 解決できれば 16 進表記または色名を、解決できなければ undefined を返す。
   private static _resolveColor(colorValue: string): string | undefined {
     return resolveColor(colorValue);
   }
@@ -426,14 +456,18 @@ export class Theme {
    * @param hljsTheme The raw CSSProperties mappings from a react-syntax-highlighter theme object.
    * @returns An Ink-compatible theme map (Record<string, string>).
    */
+  // highlight.js のクラス名を Ink の色文字列に対応付ける内部表を作る。
+  // この protected メソッドは主にコンストラクターが使う。
+  // hljsTheme には react-syntax-highlighter の元の CSSProperties の対応表を渡し、Ink 用の Record<string, string> を返す。
   protected _buildColorMap(
     hljsTheme: Record<string, CSSProperties>,
   ): Record<string, string> {
     const inkTheme: Record<string, string> = {};
     for (const key in hljsTheme) {
       // Ensure the key starts with 'hljs-' or is 'hljs' for the base style
+      // キーが hljs- で始まるか、基本スタイルを示す hljs であることを確認する。
       if (!key.startsWith('hljs-') && key !== 'hljs') {
-        continue; // Skip keys not related to highlighting classes
+        continue; // Skip keys not related to highlighting classes（強調表示クラスと無関係なキーは読み飛ばす。）
       }
 
       const style = hljsTheme[key];
@@ -442,13 +476,18 @@ export class Theme {
           style.color === '' ? '' : Theme._resolveColor(style.color);
         if (resolvedColor !== undefined) {
           // Use the original key from the hljsTheme (e.g., 'hljs-keyword')
+          // hljs-keyword など、hljsTheme から得た元のキーを使う。
           inkTheme[key] = resolvedColor;
         }
         // If color is not resolvable, it's omitted from the map,
         // this enables falling back to the default foreground color.
+        // 色を解決できない項目は対応表から省く。
+        // そうすると既定の前景色を使える。
       }
       // We currently only care about the 'color' property for Ink rendering.
       // Other properties like background, fontStyle, etc., are ignored.
+      // 現在、Ink の描画に使うのは color プロパティだけ。
+      // background や fontStyle などの他のプロパティは使わない。
     }
     return inkTheme;
   }
@@ -459,6 +498,7 @@ export class Theme {
  * @param customTheme The custom theme configuration.
  * @returns A new Theme instance.
  */
+// customTheme の設定から新しい Theme インスタンスを作成して返す。
 export function createCustomTheme(customTheme: CustomTheme): Theme {
   const colors: ColorsTheme = {
     type: 'custom',
@@ -496,7 +536,7 @@ export function createCustomTheme(customTheme: CustomTheme): Theme {
     ),
     FocusBackground: interpolateColor(
       customTheme.background?.primary ?? customTheme.Background ?? '',
-      customTheme.status?.success ?? customTheme.AccentGreen ?? '#3CA84B', // Fallback to a default green if not found
+      customTheme.status?.success ?? customTheme.AccentGreen ?? '#3CA84B', // Fallback to a default green if not found（見つからなければ既定の緑を使う。）
       DEFAULT_SELECTION_OPACITY,
     ),
     FocusColor: customTheme.ui?.focus ?? customTheme.AccentGreen,
@@ -512,6 +552,7 @@ export function createCustomTheme(customTheme: CustomTheme): Theme {
   };
 
   // Generate CSS properties mappings based on the custom theme colors
+  // カスタムテーマの配色から CSS プロパティの対応表を作成する。
   const rawMappings: Record<string, CSSProperties> = {
     hljs: {
       display: 'block',
@@ -716,12 +757,15 @@ export function createCustomTheme(customTheme: CustomTheme): Theme {
  * @param customTheme The custom theme to validate.
  * @returns An object with isValid boolean and error message if invalid.
  */
+// customTheme に渡した設定を検証する。
+// 検証結果を示す真偽値 isValid と、無効な場合はエラーメッセージを含むオブジェクトを返す。
 export function validateCustomTheme(customTheme: Partial<CustomTheme>): {
   isValid: boolean;
   error?: string;
   warning?: string;
 } {
   // Since all fields are optional, we only need to validate the name.
+  // すべてのフィールドが省略可能なので、名前だけを検証すればよい。
   if (customTheme.name && !isValidThemeName(customTheme.name)) {
     return {
       isValid: false,
@@ -739,8 +783,10 @@ export function validateCustomTheme(customTheme: Partial<CustomTheme>): {
  * @param name The theme name to validate.
  * @returns True if the theme name is valid.
  */
+// name が有効なテーマ名なら true を返す。
 function isValidThemeName(name: string): boolean {
   // Theme name should be non-empty and not contain invalid characters
+  // テーマ名は空にできず、無効な文字を含んではならない。
   return name.trim().length > 0 && name.trim().length <= 50;
 }
 
@@ -755,6 +801,9 @@ function isValidThemeName(name: string): boolean {
  * @param defaultLightThemeName The name of the fallback light theme.
  * @returns The name of the chosen theme.
  */
+// 端末の背景色を基に既定のテーマ名を選ぶ。
+// まず availableThemes から、背景色が terminalBackground の 16 進値と完全に一致するものを探す。
+// なければ背景色の輝度に応じて、明暗の既定テーマ名 defaultLightThemeName または defaultDarkThemeName を返す。
 export function pickDefaultThemeName(
   terminalBackground: string | undefined,
   availableThemes: readonly Theme[],
@@ -766,6 +815,7 @@ export function pickDefaultThemeName(
     for (const theme of availableThemes) {
       if (!theme.colors.Background) continue;
       // resolveColor can return undefined
+      // resolveColor は undefined を返す場合がある。
       const themeBg = resolveColor(theme.colors.Background)?.toLowerCase();
       if (themeBg === lowerTerminalBackground) {
         return theme.name;

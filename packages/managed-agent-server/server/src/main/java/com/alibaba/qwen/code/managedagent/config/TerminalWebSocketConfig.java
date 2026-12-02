@@ -24,6 +24,11 @@ import org.springframework.web.socket.server.standard.ServletServerContainerFact
  * terminal admission runs on the authenticated ticket endpoint; the upgrade
  * consumes the short-lived ticket, so the endpoint answers a typed refusal
  * until the opt-in is turned on and a valid ticket is offered.
+ *
+ * 日本語
+ * Managed Web Terminal のエンドポイント。端末に対応する紐付けは Runtime Broker を通じての
+ * み存在するため、Broker が有効なときだけ登録する。端末アクセスの検証は認証済みのチケット発行経路で行い、
+ * アップグレード時に短命のチケットを消費する。機能を明示的に有効にして有効なチケットを提示するまでは、種別の分かる拒否応答を返す。
  */
 @Configuration
 @EnableWebSocket
@@ -60,6 +65,11 @@ public class TerminalWebSocketConfig implements WebSocketConfigurer {
      * relay ever sees it. Raise the container ceiling to the relay's own
      * pending-byte bound (8 MiB); a larger buffer would only move the
      * rejection into the relay's send() accounting.
+     *
+     * 日本語
+     * ブラウザー側は貼り付けた内容全体を 1 メッセージとして受け取る必要がある。Tomcat の既定の 8 KiB の
+     * バッファーでは、それを超えるフレームは中継に届く前に 1009 で切断される。コンテナの上限を中継側の送信待ちバイト数の
+     * 上限（8 MiB）まで引き上げる。さらに増やしても拒否する場所が中継の send() の集計に移るだけである。
      */
     @Bean
     public ServletServerContainerFactoryBean terminalWebSocketContainer() {
@@ -75,6 +85,10 @@ public class TerminalWebSocketConfig implements WebSocketConfigurer {
     public void registerWebSocketHandlers(WebSocketHandlerRegistry registry) {
         // The intercepted @Bean calls return the singletons the ticket
         // controller also injects; mint and consume must share one store.
+        //
+        // 日本語
+        // インターセプトされた @Bean の呼び出しはチケットコントローラーにも
+        // 注入する同じシングルトンを返す。発行と消費は同じストアを使う必要がある。
         registry.addHandler(new TerminalRelayHandler(broker),
                         PublicSurface
                                 .TERMINAL_UPGRADE_PATH)

@@ -24,6 +24,7 @@ export class AppPluginRegistry extends BuiltinPluginRegistry {
     return this.appPlugins.find((plugin) => plugin.id === id);
   }
   /** Slash contributions are read after initialization, including on refresh. */
+  // スラッシュコマンドの提供項目は、更新時も含めて初期化後に読み出す。
   getAppPluginSlashCommands(): SlashCommand[] {
     return this.isReady()
       ? this.appPlugins.flatMap((plugin) =>
@@ -37,6 +38,7 @@ export class AppPluginRegistry extends BuiltinPluginRegistry {
   }
 
   /** Terminal metadata can be discovered without initializing plugins. */
+  // 端末コマンドのメタデータは、プラグインを初期化せずに取得できる。
   getAppPluginTerminalCommands() {
     return this.appPlugins.flatMap(
       (plugin) => plugin.getTerminalCommands?.() ?? [],
@@ -44,11 +46,13 @@ export class AppPluginRegistry extends BuiltinPluginRegistry {
   }
 
   /** Root option metadata can be discovered without initializing plugins. */
+  // ルートオプションのメタデータは、プラグインを初期化せずに取得できる。
   getAppPluginRootOptions() {
     return this.appPlugins.flatMap((plugin) => plugin.getRootOptions?.() ?? []);
   }
 
   /** Prompt contributions are dynamic and are read again for each suggestion. */
+  // プロンプトの提供項目は動的なため、提案を作るたびに読み直す。
   getAppPluginPromptSuggestionContributions() {
     return this.isReady()
       ? this.appPlugins.flatMap(

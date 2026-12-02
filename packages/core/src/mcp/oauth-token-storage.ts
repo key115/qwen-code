@@ -38,11 +38,17 @@ function warnPlaintextTokenStorage(tokenFile: string): void {
     process.stderr.write(`Warning: ${message}\n`);
   } catch {
     // Stderr is best-effort; token persistence has already succeeded.
+    //
+    // 日本語
+    // 標準エラー出力には可能な範囲で書き込みます。トークンの保存はすでに成功しています。
   }
 }
 
 /**
  * Class for managing MCP OAuth token storage and retrieval.
+ *
+ * 日本語
+ * MCP の OAuth トークンの保存と取得を管理するクラスです。
  */
 export class MCPOAuthTokenStorage implements TokenStorage {
   private readonly hybridTokenStorage = new HybridTokenStorage(
@@ -54,7 +60,12 @@ export class MCPOAuthTokenStorage implements TokenStorage {
   /**
    * Get the path to the token storage file.
    *
+   *
+   * 日本語
+   * トークン保存ファイルのパスを取得します。
    * @returns The full path to the token storage file
+   *
+   * トークン保存ファイルの完全なパス
    */
   private getTokenFilePath(): string {
     return Storage.getMcpOAuthTokensPath();
@@ -62,6 +73,9 @@ export class MCPOAuthTokenStorage implements TokenStorage {
 
   /**
    * Ensure the config directory exists.
+   *
+   * 日本語
+   * 設定ディレクトリが存在するようにします。
    */
   private async ensureConfigDir(): Promise<void> {
     const configDir = path.dirname(this.getTokenFilePath());
@@ -71,7 +85,12 @@ export class MCPOAuthTokenStorage implements TokenStorage {
   /**
    * Load all stored MCP OAuth tokens.
    *
+   *
+   * 日本語
+   * 保存された MCP の OAuth トークンをすべて読み込みます。
    * @returns A map of server names to credentials
+   *
+   * サーバー名と認証情報の対応表
    */
   async getAllCredentials(): Promise<Map<string, OAuthCredentials>> {
     if (this.useEncryptedFile) {
@@ -89,6 +108,9 @@ export class MCPOAuthTokenStorage implements TokenStorage {
       }
     } catch (error) {
       // File doesn't exist or is invalid, return empty map
+      //
+      // 日本語
+      // ファイルが存在しないか有効でなければ、空のマップを返します。
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
         debugLogger.error(
           `Failed to load MCP OAuth tokens: ${getErrorMessage(error)}`,
@@ -135,11 +157,24 @@ export class MCPOAuthTokenStorage implements TokenStorage {
   /**
    * Save a token for a specific MCP server.
    *
+   *
+   * 日本語
+   * 指定した MCP サーバーのトークンを保存します。
    * @param serverName The name of the MCP server
+   *
+   * MCP サーバーの名前
    * @param token The OAuth token to save
+   *
+   * 保存する OAuth トークン
    * @param clientId Optional client ID used for this token
+   *
+   * このトークンに使ったクライアント ID（任意）
    * @param tokenUrl Optional token URL used for this token
+   *
+   * このトークンに使ったトークン URL（任意）
    * @param mcpServerUrl Optional MCP server URL
+   *
+   * MCP サーバーの URL（任意）
    */
   async saveToken(
     serverName: string,
@@ -168,8 +203,15 @@ export class MCPOAuthTokenStorage implements TokenStorage {
   /**
    * Get a token for a specific MCP server.
    *
+   *
+   * 日本語
+   * 指定した MCP サーバーのトークンを取得します。
    * @param serverName The name of the MCP server
+   *
+   * MCP サーバーの名前
    * @returns The stored credentials or null if not found
+   *
+   * 保存済みの認証情報。見つからなければ null
    */
   async getCredentials(serverName: string): Promise<OAuthCredentials | null> {
     if (this.useEncryptedFile) {
@@ -182,7 +224,12 @@ export class MCPOAuthTokenStorage implements TokenStorage {
   /**
    * Remove a token for a specific MCP server.
    *
+   *
+   * 日本語
+   * 指定した MCP サーバーのトークンを削除します。
    * @param serverName The name of the MCP server
+   *
+   * MCP サーバーの名前
    */
   async deleteCredentials(serverName: string): Promise<void> {
     if (this.useEncryptedFile) {
@@ -197,6 +244,9 @@ export class MCPOAuthTokenStorage implements TokenStorage {
       try {
         if (tokenArray.length === 0) {
           // Remove file if no tokens left
+          //
+          // 日本語
+          // トークンが残らなければファイルを削除します。
           await fs.unlink(tokenFile);
         } else {
           await atomicWriteFile(
@@ -217,21 +267,34 @@ export class MCPOAuthTokenStorage implements TokenStorage {
   /**
    * Check if a token is expired.
    *
+   *
+   * 日本語
+   * トークンの期限が切れているか確認します。
    * @param token The token to check
+   *
+   * 確認対象のトークン
    * @returns True if the token is expired
+   *
+   * 期限切れなら true
    */
   isTokenExpired(token: OAuthToken): boolean {
     if (!token.expiresAt) {
-      return false; // No expiry, assume valid
+      return false; // No expiry, assume valid（有効期限の指定がなければ、有効として扱います。）
     }
 
     // Add a 5-minute buffer to account for clock skew
+    //
+    // 日本語
+    // 時計のずれを見込んで5分の余裕を持たせます。
     const bufferMs = 5 * 60 * 1000;
     return Date.now() + bufferMs >= token.expiresAt;
   }
 
   /**
    * Clear all stored MCP OAuth tokens.
+   *
+   * 日本語
+   * 保存された MCP の OAuth トークンをすべて消去します。
    */
   async clearAll(): Promise<void> {
     if (this.useEncryptedFile) {

@@ -24,6 +24,8 @@ import {
 describe('normalizeSpellcheckColor', () => {
   it('turns a bare name into the form the renderer paints', () => {
     // `<Text color="red">` renders unstyled; `ansi:red` is the real form.
+    // <Text color="red"> では装飾が適用されません。
+    // 実際に使う形式は ansi:red です。
     expect(normalizeSpellcheckColor('red')).toBe('ansi:red');
     expect(normalizeSpellcheckColor('  redBright ')).toBe('ansi:redBright');
   });
@@ -70,6 +72,7 @@ describe('resolveSpellcheckColor', () => {
 
   it('normalizes the theme fallback too', () => {
     // The ANSI themes hand out bare Ink names, which would render unstyled.
+    // ANSI テーマが返すのは Ink の色名だけなので、そのまま描画すると色が付きません。
     expect(resolveSpellcheckColor(undefined, 'red')).toBe('ansi:red');
   });
 
@@ -103,6 +106,7 @@ describe('splitTextBySpellcheckSpans', () => {
 
   it('offsets by where the run starts in the line', () => {
     // The second visual row of a wrapped line starts at transformed column 6.
+    // 折り返された行の表示上の2行目は、変換後の列6から始まります。
     expect(splitTextBySpellcheckSpans('wrold', 6, undefined, [[6, 11]])).toEqual(
       [{ text: 'wrold', misspelled: true }],
     );
@@ -111,6 +115,7 @@ describe('splitTextBySpellcheckSpans', () => {
   it('follows the map when text is collapsed on the line', () => {
     // "[Img] helo": the placeholder occupies 5 transformed columns that stand
     // for 20 logical ones, so the word's logical span is far to the right.
+    // "[Img] helo" では、プレースホルダーの変換後5列が論理上の20列に相当するため、単語の論理範囲が大きく右にずれます。
     const transformedToLogical = [
       0, 0, 0, 0, 0, 20, 21, 22, 23, 24,
     ];
@@ -138,6 +143,7 @@ describe('splitTextBySpellcheckSpans', () => {
 });
 
 // --- the hook itself ------------------------------------------------------
+// フック本体のテストです。
 
 function settingsFile(spellcheck?: Settings['spellcheck']): SettingsFile {
   return {
@@ -203,6 +209,8 @@ describe('useSpellcheckHighlights', () => {
   it('does not start a checker while rendering', async () => {
     // Enabling it is not by itself permission to spawn during a render; the
     // process is started from an effect, after the tree is committed.
+    // 有効にしただけで描画中にプロセスを起動できるわけではありません。
+    // ツリーのコミット後に副作用の処理から起動します。
     await renderHook(() =>
       useSpellcheckHighlights({
         buffer: fakeBuffer('helo wrold', [0, 0]),
@@ -215,6 +223,7 @@ describe('useSpellcheckHighlights', () => {
     );
 
     // The PATH lookup is async, so nothing can have spawned synchronously.
+    // PATH の検索は非同期なので、同期的に起動されたプロセスはないはずです。
     expect(spawnFn).not.toHaveBeenCalled();
   });
 
@@ -270,6 +279,8 @@ describe('useSpellcheckHighlights', () => {
     unmount();
 
     // Nothing left to fire: a pending debounce would reach the checker here.
+    // ここでは発火する処理が残っていません。
+    // デバウンス処理が残っていれば、この時点でチェッカーへの呼び出しが発生します。
     vi.advanceTimersByTime(10_000);
     expect(spawnFn).not.toHaveBeenCalled();
   });
@@ -279,6 +290,9 @@ describe('useSpellcheckHighlights', () => {
     // only renders it while the input is active, so every slash command takes
     // it away. Tearing the process down with it would kill aspell and throw
     // away every verdict several times a session.
+    // 入力欄は通常の動作でもアンマウントと再マウントを繰り返します。
+    // Composer が入力中にだけ描画するので、スラッシュコマンドのたびに消えます。
+    // 一緒にプロセスを終了させると aspell が停止し、セッション中に何度も判定結果が失われます。
     const view = await renderHook(() =>
       useSpellcheckHighlights({
         buffer: fakeBuffer('helo wrold', [0, 0]),
@@ -319,6 +333,7 @@ describe('useSpellcheckHighlights', () => {
 
     // A different dictionary can disagree about the same word, so the verdicts
     // cannot carry over.
+    // 辞書が変わると同じ単語でも判定が変わる可能性があるため、以前の判定結果は引き継げません。
     const second = getSpellcheckCheckerForTesting();
     expect(second).not.toBe(first);
     expect(second).not.toBeNull();

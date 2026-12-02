@@ -52,6 +52,25 @@
 // diffs would have hit the fallback. A fallback that reliably times out is not
 // coverage — it is zero signal framed as a failure. The scoped set is the run
 // that can finish; the caveat says what it might miss.
+// 差分に応じてレビューで走らせるテストと、その範囲の限界を明示すべき場合を決める。
+// build-test はビルドを差分の範囲に絞る（workspaces.ts）。
+// 以前はテストも変更されたワークスペースだけで実行していたが、core の動作が変わっても利用側はコンパイルを通過し、利用側のテストだけが失敗する場合がある。
+// そのためビルドと同じ宣言済みの依存グラフを逆にたどり、変更されたワークスペースとそれらに直接・間接に依存するものをテストする。
+// 範囲が不完全かもしれない理由は、該当するものを影響の大きい順にすべて caveat に記録する。
+// 一つ目だけを示して後続の制約を隠すと、実行したテストについて正確に報告できない。
+// package.json を解析できない、または使える name がないワークスペースはグラフに現れず、逆依存が欠けて範囲が狭くなる。
+// 親を表す * より前にリテラルの項目を書いた場合など、glob の順序で npm には見えるメンバーが走査から漏れたときも同様。
+// すべてのワークスペースの外にある変更は、ルートの package.json のテストスクリプトや各所から参照する scripts/ のように、どのパッケージにも影響し得る。
+// ライセンスの変更はテストを壊さないので除外するが、文書というだけでは除外しない。
+// ルートの AGENTS.md は packages/cli の load-rules.test.ts が読み、内容を検査する。
+// ルートの docs/ 配下はここで読むテストがないため除外する。
+// 大半のPRで注意書きが出れば読まれなくなるが、迷ったときの負担は全テストの実行でなく注意の1文なので、必要な可能性があれば明示する。
+// 実行可能なワークスペースの半数を超える場合も、十分に範囲を絞れていないと伝える。
+// npm test --workspaces のように全ワークスペースへ展開するルートのテストは、一つの期限内に全テストを繰り返すことになるため、実行せずその旨を示す。
+// いずれの場合もルートのテストコマンドへは切り替えない。
+// このリポジトリのCIでは全体で31分かかるのに対し、コマンドの期限は300秒で、直近のPRでは約3分の1の差分が切り替え対象になる計算だった。
+// 毎回時間切れになる実行からは失敗表示しか得られない。
+// 完了できる範囲を実行し、漏れ得る範囲は明示する。
 
 import {
   affectedWorkspaces,
@@ -65,12 +84,16 @@ import {
  * What the test phase covers, for the report. The scoped set is what runs —
  * there is no full-suite mode (see the module comment for why).
  */
+// レポートに示すテスト段階の範囲。
+// 実行するのは選択した集合で、全テストを一括実行するモードを設けない理由はモジュール冒頭に記載している。
 export interface TestScope {
   /**
    * The dirs whose suites the run executes — exactly those with a test
    * script, in scope (alphabetical) order, NOT run order. The run itself
    * goes affected-first; the report's `test[]` array records that order.
    */
+  // 対象のうちテストスクリプトがあり、実際にテストを走らせるディレクトリを名前順に並べる。
+  // 実行自体は変更の影響を受けるものを優先し、その順序はレポートの test[] に記録する。
   workspaces: string[];
   /**
    * Suites the whole-call budget stopped before they ran, when that happened.
@@ -78,12 +101,17 @@ export interface TestScope {
    * what the budget trimmed — a report must never list a suite as run that
    * was not.
    */
+  // 呼び出し全体の実行予算が尽き、開始できなかったテストがあれば記録する。
+  // workspaces には実行分、notRun には予算で省いた分を構造化して残し、未実行分を実行済みと表示しない。
   notRun?: string[];
   /**
    * Present when the scoped set may be incomplete — rendered verbatim into the
    * report so the review can state what it does not cover. Absent means the
    * run covers everything the diff can break, as far as the graph can see.
    */
+  // 選択した範囲が不完全になり得るときに含める説明。
+  // レポートにそのまま表示し、何をカバーしていないか伝えられるようにする。
+  // 省略時は、グラフから分かる範囲で、差分が壊し得る対象をすべて含む。
   caveat?: string;
   /**
    * The scope's OWN caveat, before any budget-stop or resume clause was
@@ -98,6 +126,12 @@ export interface TestScope {
    * untouched (empty when the scope had no caveat of its own) and rebuilds
    * `caveat` from it plus its own current clause; nothing content-matches.
    */
+  // 予算での停止や再開に関する文を caveat に足す前の、範囲そのものについての注意書き。
+  // 別項目に保持することで、続きの実行は表示済みの文章を解析し直さず、後から加えた説明だけを取り去れる。
+  // 以前は変更中のディレクトリ名を埋め込んだ文章を区切っていた。
+  // 名前自体が区切りを含むと、対象外・未対応・除外について一覧の後ろに続く本来の説明まで、機械的に追加した文とみなして取り除いてしまった。
+  // 今は元の注意書き（なければ空）をそのまま引き継ぎ、現在の実行についての文と組み合わせて caveat を作り直す。
+  // 内容の文字列一致に頼らない。
   liveCaveat?: string;
 }
 
@@ -107,6 +141,9 @@ export interface TestScope {
  * or a generated `NOTICES.txt`). The optional text extension is deliberate:
  * `LICENSE.js` must NOT match — a name is only inert when nothing executes it.
  */
+// 拡張子で文書を判別できないライセンス系ファイル。
+// LICENSE、COPYING、NOTICE と、LICENSE-MIT や生成された NOTICES.txt のような派生名が該当する。
+// 任意で許す拡張子はテキスト用に限り、実行され得る LICENSE.js は含めない。
 const LICENSE_LIKE_RE =
   /(^|\/)(LICEN[CS]ES?|COPYING|NOTICES?)(-[^/.]+)?(\.(md|txt|rst))?$/;
 
@@ -120,6 +157,11 @@ const LICENSE_LIKE_RE =
  * load-bearing in this very repo (root AGENTS.md is asserted on by
  * packages/cli's load-rules.test.ts).
  */
+// 変更ファイルがどのテストの失敗にもつながらないかを判定する。
+// すべてのワークスペースの外にあるファイルにだけ使い、範囲が不完全かもしれないとの説明が要るかを決める。
+// LICENSE の編集ではテストが失敗しないので、範囲も説明も増やさない。
+// その他の外部ファイルには、文書に分類される文章も含め、注意書きが必要になり得る。
+// このリポジトリのルートの AGENTS.md は packages/cli の load-rules.test.ts が内容を検査している。
 export function isInertLicense(path: string): boolean {
   return LICENSE_LIKE_RE.test(path);
 }
@@ -132,6 +174,10 @@ export function isInertLicense(path: string): boolean {
  * naming these in the caveat would fire on ~2 of 5 diffs — a caveat that
  * fires on most PRs teaches the reader to skim past caveats.
  */
+// リポジトリの他の仕組みには重要でもワークスペースのテストが読まない外部ファイル。
+// CI 定義の .github/（ワークフローのテストも npm ワークスペースの外にあり、ここでは実行しない）、変更履歴、エディター・バージョン管理用のドットファイルが該当する。
+// 直近120コミットの実測では、これらを注意書きに含めると差分の約5件に2件で表示される。
+// 多くのPRで同じ注意が出ると、読み手が読み飛ばすようになる。
 const INERT_OUTSIDE_RE =
   /^(\.github\/|CHANGELOG\.md$|\.gitignore$|\.gitattributes$|\.editorconfig$|\.idea\/|\.vscode\/)/;
 
@@ -141,11 +187,15 @@ const INERT_OUTSIDE_RE =
  * first, because "nothing is silent" means composing the disclosures, not
  * letting the first one hide the rest.
  */
+// ワークスペース型のモノレポでテスト範囲を決める。
+// 入力が同じなら同じ結果を返す。
+// 該当する注意をすべて信頼性への影響が大きい順に明示し、最初の注意で残りを隠さない。
 export function resolveTestScope(input: {
   changed: string[];
   globs: string[];
   packages: WorkspacePackage[];
   /** From `readWorkspacePackages` — dirs the graph cannot see. */
+  // readWorkspacePackages で判明した、グラフに現れないディレクトリ。
   skipped: string[];
   /**
    * The root package as a graph node, whenever the root manifest is a package
@@ -156,6 +206,11 @@ export function resolveTestScope(input: {
    * own scripts RUN is decided separately (a build-only root joins the graph
    * but no test list; a fan-out root test joins neither — see below).
    */
+  // ルートのマニフェストにビルドまたはテストスクリプトがあれば、ルート自体も依存グラフのノードにする。
+  // ルートが変更ワークスペースに依存すれば他の利用側と同様に扱う必要があり、ルートを省くとその名前を経由した逆依存も失われる。
+  // ルート自身のスクリプトを実行するかは別途決める。
+  // ビルドだけのルートはグラフに加えてテスト一覧から外す。
+  // 全体へ展開するルートテストの扱いは下記を参照。
   rootPackage?: WorkspacePackage | null;
   /**
    * True when the root's `test` script fans out over every workspace
@@ -164,6 +219,9 @@ export function resolveTestScope(input: {
    * deadline, the fallback this module exists to refuse — so the root is
    * dropped from the executed set and the non-run is disclosed as a caveat.
    */
+  // npm test --workspaces のようにルートの test が全ワークスペースへ展開するときは真。
+  // 対象を絞った一つのコマンドとして走らせると、単一の期限内に全テストを繰り返すことになる。
+  // このモジュールが避ける実行なので、実行対象からルートを外し、未実行であることを注意書きに示す。
   rootTestFansOut?: boolean;
 }): TestScope {
   const { changed, globs, packages, skipped } = input;
@@ -173,12 +231,17 @@ export function resolveTestScope(input: {
   // repo's root and packages/cli share the name `@qwen-code/qwen-code`, and
   // last-write-wins would resolve a dependent of the CLI package to the root,
   // silently dropping the member's dependents from the closure.
+  // ルートを先に入れ、名前が衝突した場合はメンバーを優先する。
+  // このリポジトリでもルートと packages/cli が @qwen-code/qwen-code という名前を共有する。
+  // 後勝ちのマップでルートが最後なら、CLI に依存するパッケージがルートに結び付けられ、CLI メンバー側の逆依存が黙って抜ける。
   const graph = input.rootPackage ? [input.rootPackage, ...packages] : packages;
   const scriptsOf = new Map(graph.map((p) => [p.dir, p.scripts]));
 
   // Every caveat that applies is disclosed, strongest first. The graph
   // caveat leads: a graph that cannot be computed makes the later,
   // graph-derived answers the least of the report's worries.
+  // 該当する注意をすべて、重大なものから示す。
+  // グラフ自体を計算できないなら、そこから導く後続の結果より先に知らせる必要がある。
   const caveats: string[] = [];
   if (skipped.length > 0) {
     caveats.push(
@@ -193,6 +256,9 @@ export function resolveTestScope(input: {
   // closure — an empty scoped set there must not read as a complete answer.
   // (build-test's unmapped guard reaches the same conclusion; the scope
   // discloses it itself so the invariant does not rest on one call site.)
+  // 正の glob に一致してもマニフェストがないディレクトリには実行可能なテストがなく、逆依存も見えない。
+  // そのため該当するテストが空でも完全に調査できたとは報告できない。
+  // build-test の未対応ディレクトリの検査も同じ結論だが、ここでも伝えて一つの呼び出し箇所だけに依存しない。
   const unmapped = affected.filter(
     (d) => d !== '.' && !scriptsOf.has(d) && !skipped.includes(d),
   );
@@ -204,6 +270,10 @@ export function resolveTestScope(input: {
   // (no suite here reads it) or the CI/changelog/dotfile family. Root-LEVEL
   // prose (AGENTS.md) stays influential — this repo's load-rules.test.ts
   // asserts on it.
+  // 否定 glob で除外するファイル（独自のロックファイル・ツールチェーンを持つ !packages/desktop など）は、含まれるワークスペースのテストには影響しない。
+  // 範囲の不完全さとしては扱わず、除外先自身のテストを実行していないことを最後の軽い注意として示す。
+  // ルートの docs/ を読むテストはここになく、CI・変更履歴・ドットファイルも不完全さの理由にならない。
+  // 一方、ルート直下の AGENTS.md は load-rules.test.ts が検証するので影響を持つ。
   const outside = changed.filter((f) => workspaceDirFor(f, globs) === null);
   const excluded = outside.filter((f) => isNegationExcluded(f, globs));
   const influential = outside.filter(
@@ -240,6 +310,8 @@ export function resolveTestScope(input: {
   const closure = reverseDependencyClosure(affected, graph);
   // Exactly the suites the run executes: the closure, minus members that
   // define no test script — naming those would claim coverage nothing can run.
+  // 実行するテストは逆依存をたどって得た集合からテストスクリプトのないものを除いたもの。
+  // それらを含めると、実行できない対象をカバーしたと示してしまう。
   let workspaces = closure.filter((d) => scriptsOf.get(d)?.includes('test'));
 
   // A root suite that fans out over every workspace (`npm test --workspaces`)
@@ -247,6 +319,8 @@ export function resolveTestScope(input: {
   // inside a command deadline, which this module exists to refuse. The root
   // stays in the graph (its edges matter) but leaves the executed set, and
   // the non-run is disclosed rather than dressed up as coverage.
+  // npm test --workspaces のように全ワークスペースへ展開するルートのテストは、一つの期限内に全体を再実行しようとして完了できない。
+  // 依存関係を保つためルートはグラフに残すが、実行対象から外し、実行した範囲に数えず未実行と明示する。
   let fanOutCaveat: string | undefined;
   if (input.rootTestFansOut && workspaces.includes('.')) {
     workspaces = workspaces.filter((d) => d !== '.');
@@ -261,6 +335,10 @@ export function resolveTestScope(input: {
   // The root suite counts on BOTH sides when it participates — with a running
   // root the executed set is larger than workspace-only arithmetic models. A
   // build-only root has no suite to count; a fan-out root cannot run.
+  // 実行可能なテスト同士で比較する。
+  // 逆依存の範囲が実行できるテストの半数を超えれば十分な絞り込みではなく、スクリプトのないメンバーまで分母に含めると効果を過大に見せる。
+  // ルートのテストを走らせる場合は分子・分母ともに数える。
+  // ビルドしかないルートには数えるテストがなく、全体へ展開するルートも実行できない。
   {
     const rootRuns =
       input.rootPackage?.scripts.includes('test') && !input.rootTestFansOut

@@ -50,6 +50,11 @@ describe('readSettingsSnapshot', () => {
     // Point the process at the same tree, with a home .env that sets a
     // bootstrap key, so a step that writes through process-level paths or the
     // process environment is visible here.
+    //
+    // 日本語
+    // プロセスが同じファイル構成を参照するようにし、初期化用のキーを
+    // ホームの .env に置く。プロセス全体で使うパスや環境を
+    // 変更した処理があれば、ここで検出できる。
     fs.writeFileSync(
       path.join(environment['QWEN_HOME']!, '.env'),
       `QWEN_RUNTIME_DIR=${path.join(root, 'runtime-from-env')}\n`,
@@ -64,6 +69,10 @@ describe('readSettingsSnapshot', () => {
     vi.stubEnv('QWEN_RUNTIME_DIR', undefined);
     // The home .env pre-resolution runs once per process; re-arm it so a
     // snapshot that ran it would write QWEN_RUNTIME_DIR here.
+    //
+    // 日本語
+    // ホームの .env の事前解決はプロセスごとに一度だけ動く。もう一度実行できる状態に戻し、
+    // スナップショット処理が呼び出した場合に QWEN_RUNTIME_DIR への書き込みで分かるようにする。
     resetHomeEnvBootstrapForTesting();
     processEnvironment = { ...process.env };
   });
@@ -152,6 +161,10 @@ describe('readSettingsSnapshot', () => {
     );
     // A workspace .env can add a second spelling beside the daemon's own;
     // spawn passes on only the one that sorts first.
+    //
+    // 日本語
+    // ワークスペースの .env で、デーモンと同じ名前の別表記を追加できる。
+    // 子プロセスへ渡すのは、並べ替えで先になる表記だけ。
     environment['MODE'] = 'plan';
     environment['mode'] = 'default';
     environment['EDITOR'] = 'vim';
@@ -169,6 +182,10 @@ describe('readSettingsSnapshot', () => {
   it('never looks for user settings the process home still holds', () => {
     // A process whose QWEN_HOME has moved away from a home that still holds
     // settings warns about the move after swapping QWEN_HOME to find them.
+    //
+    // 日本語
+    // 設定が残っているホームから QWEN_HOME を移したプロセスでは、
+    // 読み込み先を切り替えた後で移動について警告する。
     const home = path.join(root, 'home');
     fs.mkdirSync(path.join(home, '.qwen'), { recursive: true });
     fs.writeFileSync(
@@ -187,6 +204,9 @@ describe('readSettingsSnapshot', () => {
     fs.writeFileSync(userFile, JSON.stringify({ $version: 3 }));
     fs.writeFileSync(workspaceFile, '{}');
     // A relaunched parent's corruption marker stays for the process itself.
+    //
+    // 日本語
+    // 再起動された親の破損マーカーは、そのプロセス自身のために保持する。
     vi.stubEnv('QWEN_CODE_SETTINGS_CORRUPTED_PATH', `${userFile}.corrupted`);
     vi.stubEnv('QWEN_CODE_SETTINGS_WAS_RECOVERED', '1');
     processEnvironment = { ...process.env };
@@ -205,6 +225,12 @@ describe('readSettingsSnapshot', () => {
   // back to the unresolved home path and still reads every layer. The
   // managed-compatibility evaluation keeps its own throw-based check through
   // the same resolveHomeDirectory, ahead of any snapshot read.
+  //
+  // 日本語
+  // ホームディレクトリがなくても正常な状態として扱う（#16861）。スナップショットは
+  // 未解決のホームのパスを使い、全スコープから読み込む。
+  // 管理モードの互換性判定では、従来どおり例外を使う検査として、
+  // スナップショットを読む前に同じ resolveHomeDirectory を呼び出す。
   it('reads the layers when the home directory cannot be resolved', () => {
     fs.writeFileSync(
       userFile,
@@ -215,6 +241,9 @@ describe('readSettingsSnapshot', () => {
       JSON.stringify({ $version: 4, ui: { hideTips: true } }),
     );
     // Builtin named exports follow the module object only after a sync.
+    //
+    // 日本語
+    // 組み込みモジュールの名前付きエクスポートには、同期後にだけモジュールオブジェクトの変更が反映される。
     const homedir = nodeOs.homedir;
     nodeOs.homedir = () => path.join(root, 'missing-home');
     syncBuiltinESMExports();
@@ -231,6 +260,10 @@ describe('readSettingsSnapshot', () => {
   it('reads and writes nothing without an environment', () => {
     // The process points at the same tree, so a read through process-level
     // paths would migrate the user file and reset the workspace file.
+    //
+    // 日本語
+    // プロセスも同じファイル構成を参照する。プロセス全体で使うパスから読み込むと、
+    // ユーザー設定ファイルが移行され、ワークスペース設定ファイルがリセットされる。
     fs.writeFileSync(userFile, JSON.stringify({ $version: 3 }));
     fs.writeFileSync(workspaceFile, '{ "ui": ');
     const treeBefore = describeTree();

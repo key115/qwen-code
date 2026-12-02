@@ -26,6 +26,9 @@
 //!
 //! Scope: left-button taps (single/double/triple). Right/middle have no clean
 //! touch mapping; callers fall back to their existing routing for those.
+//!
+//! 対象は左ボタンのタップ（シングル、ダブル、トリプル）。
+//! 右ボタンと中央ボタンには直接対応するタッチ操作がないので、呼び出し元が既存の経路を使う。
 
 use anyhow::{bail, Result};
 use core::ffi::c_void;
@@ -169,6 +172,8 @@ pub(crate) unsafe fn force_foreground_assisted(target: HWND) -> (bool, bool) {
 pub struct NoActivateGuard {
     // Store the handle as an integer so the guard is `Send` and can be held
     // across `.await` in the async tools.
+    // ハンドルを整数として保持することで、ガードが `Send` を
+    // 満たし、非同期ツールで `.await` をまたいで保持できる。
     root_addr: isize,
     applied: bool,
 }
@@ -221,6 +226,9 @@ impl Drop for NoActivateGuard {
 
 /// PEN_FLAG_BARREL (winuser.h) — pen barrel button held == secondary (right)
 /// button. `penFlags` is a raw u32 in the bindings, so use the literal.
+///
+/// PEN_FLAG_BARREL（winuser.h）はペンの側面ボタンを押している状態で、副ボタン（右ボタン）に相当する。
+/// バインディングでは `penFlags` が u32 型なので、リテラルを使う。
 const PEN_FLAG_BARREL: u32 = 0x00000001;
 
 // (Removed ZorderGuard.) The macOS-aligned contract forbids a `background`
@@ -304,6 +312,10 @@ fn pen_taps(sx: i32, sy: i32, barrel: bool, count: usize) -> Result<()> {
 /// path for both buttons — `InjectTouchInput` proved unreliable for left-clicks
 /// on Chromium content (returned errors), whereas synthetic-pen injection lands
 /// reliably and routes by coordinate with no foreground dependency.
+///
+/// - `middle` は未対応。
+///   ポインター操作に直接対応するものがないため、`Err` を返し
+///   て呼び出し元が既存の経路か構造化エラーを使えるようにする。
 pub fn inject_click_screen(
     target: u64,
     sx: i32,
@@ -394,6 +406,16 @@ unsafe fn target_visible_at_point(target: HWND, sx: i32, sy: i32) -> bool {
 /// here into a clear error rather than clicking the wrong target. Returns `true`
 /// (fail-open) when the rect can't be read, so legitimate clicks are never
 /// blocked by a transient query failure.
+///
+/// 画面上の点 `(x, y)` が `hwnd` のウィンドウ矩形内にあれば真。
+///
+/// **element_index** を指定したクリックの位置を検証する。
+/// ScrollViewer のスクロールで要素が見えなくなったり、小さな画面で縦長のフォームの一部が
+/// 画面外に押し出されたりすると、キャッシュした要素の中心が自身のウィンドウ外に来ることがある。
+/// その座標をそのままタップすると、タスクバーやデスクトップ、
+/// 別のウィンドウなど、実際にその位置にあるものに届いてしまう。
+/// ここで `false` を返すと、クリックツールは誤った対象をクリックせず、理由の分かるエラーを返す。
+/// 矩形を読み取れないときは `true` を返し、一時的な照会の失敗で正当なクリックを妨げないようにする。
 pub fn point_in_window_bounds(hwnd: u64, x: i32, y: i32) -> bool {
     use windows::Win32::Foundation::{HWND, RECT};
     use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
@@ -428,6 +450,12 @@ fn point_in_rect(x: i32, y: i32, left: i32, top: i32, width: i32, height: i32) -
 /// Unlike a fixed negative-coordinate threshold, this admits every layout the
 /// OS actually reports. It also rejects the iconic `(-32000, -32000)` region
 /// when a transient `IsIconic` query races with UIA/GetWindowRect state.
+///
+/// `(x, y)` が現在の Windows 仮想デスクトップに含まれる場合は真。
+///
+/// 負の座標に固定のしきい値を設けず、OS が実際に報告するすべての画面配置を受け入れる。
+/// `IsIconic` の照会結果と UIA/GetWindowRect の状態がタイミングによって
+/// 食い違っても、最小化されたウィンドウ用の `(-32000, -32000)` の領域は除外される。
 pub fn point_on_virtual_desktop(x: i32, y: i32) -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{
         GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
@@ -451,6 +479,13 @@ pub fn point_on_virtual_desktop(x: i32, y: i32) -> bool {
 /// already refuses iconic windows outright (see `capture.rs`), and the input
 /// path needs the same signal so an element action can fail loudly instead of
 /// posting into the off-screen iconic region.
+///
+/// `hwnd` が最小化状態（iconic）なら真。
+///
+/// `is_iconic_sentinel_point` に対応し、最小化状態を直接確認する。
+/// キャプチャ処理は既に最小化されたウィンドウを一律に拒否している（`capture.rs` 参照）。
+/// 入力処理でも同じ情報を使い、画面外の最小化領域にメッセージを
+/// 送る代わりに、要素の操作が失敗したことを明示する。
 pub fn window_is_iconic(hwnd: u64) -> bool {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::IsIconic;
@@ -466,6 +501,9 @@ mod iconic_sentinel_tests {
 
     /// The exact rect Win32 hands back for a minimized window, as documented on
     /// the capture-path guard in `capture.rs`.
+    ///
+    /// Win32 が最小化状態のウィンドウに対して返す矩形の正確な値。
+    /// `capture.rs` のキャプチャ時の検査にも説明がある。
     const ICONIC_RECT: (i32, i32, i32, i32) = (-32000, -32000, -31840, -31972);
 
     #[test]

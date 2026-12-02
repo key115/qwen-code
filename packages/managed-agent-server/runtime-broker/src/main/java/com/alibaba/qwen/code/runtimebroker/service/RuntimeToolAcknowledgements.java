@@ -29,6 +29,11 @@ import static com.alibaba.qwen.code.runtimebroker.service.RuntimeBrokerSupport.s
  * result shape first, then the Session owner, before the worker is asked to
  * release anything: an unproven result must keep the close refusing rather than
  * acknowledging bytes the control plane cannot show.
+ *
+ * ドレインとディスパッチで共有する、永続化したツール結果の受領確認。ディスパッチャーから受領確認
+ * 処理として切り出した。ワーカーに解放を要求する前に、各経路でまず自身の結果形式を検証し、
+ * 次にセッションの所有者を確かめる。結果を証明できなければクローズの拒否を維持し、
+ * コントロールプレーンが提示できないバイト列を確認済みにはしない。
  */
 final class RuntimeToolAcknowledgements {
     private final RuntimeSessionRepository sessionRepository;
@@ -46,6 +51,9 @@ final class RuntimeToolAcknowledgements {
         // result, and the no-start answer a v2 Shell call settles with. A
         // deferred file Tool on the same placement publishes nothing, so it
         // drains through the file arm like any other external file result.
+        // Shell の配置先では、publication-v3 の Shell 結果と、v2 の Shell 呼び出しが未起動として確定する
+        // 応答の 2 形式をドレインする。同じ配置先の遅延実行のファイルツールは何も公開しないため、
+        // 他の外部ファイル結果と同様にファイル用の分岐でドレインする。
         boolean externalShell = WorkspaceExecutionProfile.isExternalShellRequest(binding.getRequest())
                 && (isPublicationV3(execution.getReference())
                         || externalShellNoStartAnswer(execution.getResult()));
@@ -80,6 +88,9 @@ final class RuntimeToolAcknowledgements {
                 // Shared workspace bindings carry no session isolation key; ownership
                 // there rests on belongsTo + bindingId + generation + scope above, the
                 // same shape acquireRecovery uses (#16023 R1-25).
+                // 共有 Workspace バインディングにはセッション単位の分離キーがない。所有関係は上の
+                // belongsTo、bindingId、generation、scope の組み合わせで確認する。acquireRecovery が使うのと
+                // 同じ形である（#16023 R1-25）。
                 || !com.alibaba.qwen.code.runtimebroker.HarnessOwnership.sharesRuntimeSessions(binding.getRequest())
                         && !execution.getHarnessSessionId().equals(binding.getRequest().getIsolationKey())) {
             return failed(conflict("workspace_close_identity_unverified", "Persisted Tool ownership conflicts"));

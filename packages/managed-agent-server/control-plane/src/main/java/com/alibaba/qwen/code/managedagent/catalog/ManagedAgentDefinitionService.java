@@ -26,10 +26,15 @@ import java.util.regex.Pattern;
  * immutable once stored; a Session pinned to a stored revision executes it
  * (D8b), and its permission_policy/tools fields fix that Session's approval
  * mode and tool profile.
+ *
+ * AgentDefinition のリビジョンを保存する（D8a）。定義はテナント単位で、一度保存すれば不変で
+ * ある。保存済みリビジョンを指定した Session はその内容を実行し（D8b）、permission_policy と
+ * tools が Session の承認モードとツールプロファイルを固定する。
  */
 @Service
 public class ManagedAgentDefinitionService {
     // Agent IDs are server-generated, so anything else names no definition.
+    // エージェント ID はサーバーが生成する。それ以外の ID に対応する定義はない。
     private static final Pattern AGENT_ID = Pattern.compile(
             "^agent_[0-9a-f]{32}$");
     private static final Pattern REVISION = Pattern.compile(
@@ -75,7 +80,7 @@ public class ManagedAgentDefinitionService {
                         System.currentTimeMillis()));
     }
 
-    /** Reads the requested revision, or the latest when none is named. */
+    /** Reads the requested revision, or the latest when none is named. （リビジョンを指定して読み取る。指定がなければ最新を返す。） */
     public AgentDefinition get(String tenantId, String agentId,
             String revision) {
         requireAgentId(agentId);
@@ -96,6 +101,9 @@ public class ManagedAgentDefinitionService {
     /**
      * Runs a write. When a concurrent request committed first, the same
      * request replays that request's result instead of conflicting.
+     *
+     * 書き込みを実行する。並行する同一要求が先にコミットしたときは、競合とせず、その要求の結果を再生
+     * する。
      */
     private Result result(String tenantId, String idempotencyKey,
             String requestDigest, Supplier<Admission> write) {
@@ -123,6 +131,7 @@ public class ManagedAgentDefinitionService {
     }
 
     // Absent and null optional fields store the same content and digest.
+    // 省略した任意フィールドと明示的な null は、同じ内容・同じダイジェストとして保存する。
     private Map<String, Object> content(AgentDefinitionRequest request) {
         Map<String, Object> content = new LinkedHashMap<>(
                 objectMapper.convertValue(request, CONTENT));

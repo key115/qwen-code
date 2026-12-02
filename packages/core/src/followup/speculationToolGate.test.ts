@@ -236,9 +236,15 @@ describe('speculationToolGate', () => {
       await writeFile(filePath, 'original');
 
       // First: redirect a write (puts file in overlay)
+      //
+      // 日本語
+      // まず書き込み先を変更し、ファイルをオーバーレイに置きます。
       await overlayFs.redirectWrite(filePath);
 
       // Then: evaluate a read tool — path should be resolved to overlay
+      //
+      // 日本語
+      // 次に読み取りツールを判定します。対象のパスはオーバーレイに解決されるはずです。
       const args: Record<string, unknown> = { file_path: filePath };
       const result = await evaluateToolCall(
         ToolNames.READ_FILE,
@@ -249,6 +255,9 @@ describe('speculationToolGate', () => {
 
       expect(result.action).toBe('allow');
       // The file_path arg should now point to the overlay
+      //
+      // 日本語
+      // 引数 file_path はオーバーレイを指すはずです。
       expect(String(args['file_path'])).toContain('qwen-speculation');
       expect(String(args['file_path'])).not.toBe(filePath);
     });
@@ -266,6 +275,9 @@ describe('speculationToolGate', () => {
       );
 
       // Path should remain unchanged
+      //
+      // 日本語
+      // パスはそのままのはずです。
       expect(args['file_path']).toBe(filePath);
     });
   });

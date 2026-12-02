@@ -29,6 +29,24 @@
  * Brokered (gateway) servers are not handled here; their authorization lives
  * with the session's authorization coordinator.
  */
+// デーモンレベルの MCP OAuth。ホストアプリの設定画面と同じ方法で、
+// セッションを作らずにユーザースコープやプラグインのサーバーを認可する。
+// ホストが管理するリスナーを `redirectUri` に指定し、ブラウザーのリダイレクトを
+// ホスト自身が受け取る。フローは次の順序で進む。
+// authenticate(serverId, redirectUri) がホスト用の認可 URL を
+// 返し、ホストがブラウザーを開いてリダイレクトを受け取る。
+// submitCallback(serverId, callbackUrl) により、このプロセスが
+// コードを交換し、トークンを保存してプール内のサーバーに再接続する。
+// PKCE とトークン交換はこのプロセスが担い、ホストに渡るのは認可コードだけ。
+// フロー自体はコアの `MCPOAuthProvider.authenticate` を
+// 使い、セッション単位の `mcp_authenticate` と
+// 同じプロセス共通の起動レジストリを経由する。
+// フローはコールバックの完了、キャンセル、または次の有効期間の経過で終了する。
+// MCP_AUTHORIZATION_TTL_MS。途中で終了する場合は、コアに OAuth エラー付きのコールバック URL
+// を渡す。これによりプロバイダーはシステムのブラウザーを
+// 開き直さずに停止する。
+// 仲介型（ゲートウェイ）のサーバーは、セッションの
+// 認可コーディネーターが処理する。
 
 import { randomUUID } from 'node:crypto';
 import {
@@ -60,6 +78,7 @@ import { rawUserMcpServers } from './userSettings.js';
 import { waitAtMost } from './waitAtMost.js';
 
 /** Same budget the host app gives a browser authorization. */
+// ホストアプリがブラウザーでの認可に与える待ち時間と同じ。
 export const MCP_AUTHORIZATION_TTL_MS = 10 * 60 * 1000;
 
 /**
@@ -67,24 +86,32 @@ export const MCP_AUTHORIZATION_TTL_MS = 10 * 60 * 1000;
  * code for a token. Past it they go ahead; the flow's own check after the
  * exchange still removes a token saved for a deleted server.
  */
+// コードをトークンに交換中に削除や消去が呼ばれたとき、交換完了を待つ上限。
+// 上限に達すれば削除や消去を進める。交換が後から終わった場合も、
+// フロー自身が削除済みサーバーのトークンを取り除く。
 export const MCP_AUTHORIZATION_SETTLE_WAIT_MS = 10_000;
 
 /** Makes core's provider end a flow with an error instead of a browser. */
+// ブラウザーを開く代わりに、コアのプロバイダーにエラーでフローを終了させる。
 const ABORT_CALLBACK_URL =
   'http://127.0.0.1/?error=access_denied&error_description=';
 
 export interface McpAuthorizationStart {
   /** False when stored credentials were enough and no browser step is needed. */
+  // 保存済みの認証情報だけで足り、ブラウザーでの操作が不要なら false。
   readonly requiresUserAction: boolean;
   readonly authUrl?: string;
   /** Epoch ms after which an unfinished flow is dropped. */
+  // 未完了のフローを破棄する期限。エポックからのミリ秒で表す。
   readonly expiresAt?: number;
 }
 
 export interface McpCancelAuthorizationResult {
   /** A flow existed and was waiting for the user. */
+  // フローが存在し、ユーザーの応答を待っていた。
   readonly cancelled: boolean;
   /** Why nothing was cancelled. */
+  // 何も取り消されなかった理由。
   readonly reason?: 'not_in_progress' | 'completing';
 }
 
@@ -94,21 +121,28 @@ export interface McpClearAuthResult {
 }
 
 /** One OAuth flow this process runs for a server, from start to token. */
+// このプロセスが１つのサーバーに対して開始し、トークンを得るまでの OAuth フロー。
 class AuthorizationFlow {
   readonly flowId = randomUUID();
   /** Core reached the browser step and is waiting on {@link openerResult}. */
+  // コアがブラウザーの段階に進み、openerResult を待っている。
   claimed = false;
   /**
    * Ended by a clear or a delete. The flow stays in `flows` until it settles,
    * so core's browser step, if still ahead, reaches it and gets the abort.
    */
+  // 認証情報の消去またはサーバーの削除で終了した。フローは決着が付くまで `flows` に
+  // 残し、コアが後からブラウザー段階に進んでも中止を通知できるようにする。
   revoked = false;
   /** Set right after the provider starts; settles when the flow ends. */
+  // プロバイダーの起動直後に設定し、フローの終了時に決着する。
   completion!: Promise<OAuthToken>;
   timer: ReturnType<typeof setTimeout> | undefined;
   /** Settles once core has built the authorization URL. */
+  // コアが認可 URL を組み立てると決着する。
   readonly authUrl: Promise<string>;
   /** What core gets back from the browser step. */
+  // ブラウザー段階からコアに返す値。
   readonly openerResult: Promise<McpOAuthBrowserOpenResult>;
   private resolveAuthUrl!: (url: string) => void;
   private resolveOpener!: (result: McpOAuthBrowserOpenResult) => void;
@@ -129,14 +163,17 @@ class AuthorizationFlow {
   }
 
   /** Core's browser step for this flow: publish the URL, wait for a result. */
+  // このフローにおけるコアのブラウザー段階。URL を公開して結果を待つ。
   claim(authUrl: string): Promise<McpOAuthBrowserOpenResult> {
     this.claimed = true;
     // An ended flow gets its abort back; its URL is never offered to the host.
+    // 終了済みのフローには中止結果を返し、その URL をホストに公開しない。
     if (!this.finished) this.resolveAuthUrl(authUrl);
     return this.openerResult;
   }
 
   /** Hands core the browser result; false when one was already given. */
+  // ブラウザーの結果をコアに渡す。既に渡していれば false。
   finish(result: McpOAuthBrowserOpenResult): boolean {
     if (this.finished) return false;
     this.finished = true;
@@ -187,6 +224,9 @@ export class DaemonMcpAuthorization {
    * the user returns the same URL, so a host that lost its window can reopen
    * it instead of being stuck until the flow expires.
    */
+  // サーバーの OAuth フローを開始するか、進行中のフローに戻る。
+  // ユーザーの操作待ちであれば同じ URL を返すので、ホストが
+  // ウィンドウを失っても期限切れを待たずに開き直せる。
   async authenticate(
     serverId: string,
     request: { readonly redirectUri: string },
@@ -197,6 +237,8 @@ export class DaemonMcpAuthorization {
     if (existing && !existing.revoked) return this.awaitStart(existing, target);
     // An ended flow may still be exchanging its code (bounded by the token
     // request timeout); a new one starts after its cleanup, never alongside.
+    // 終了扱いのフローでも、トークン要求のタイムアウトまではコードの
+    // 交換中かもしれない。新規フローは後片付け後に開始し、同時には進めない。
     if (existing) await existing.completion.catch(() => {});
 
     const serverUrl = target.config.httpUrl ?? target.config.url;
@@ -213,6 +255,7 @@ export class DaemonMcpAuthorization {
   }
 
   /** Completes a flow with the redirect URL the host received. */
+  // ホストが受信したリダイレクト URL でフローを完了する。
   async submitCallback(
     serverId: string,
     callbackUrl: string,
@@ -244,6 +287,7 @@ export class DaemonMcpAuthorization {
   }
 
   /** Ends a flow that is still waiting for the user. */
+  // ユーザーの操作待ちのフローを終了する。
   cancel(serverId: string): McpCancelAuthorizationResult {
     const target = resolveServer(this.context, serverId, {
       allowDisabled: true,
@@ -260,9 +304,13 @@ export class DaemonMcpAuthorization {
    * Deletes the stored credentials and reconnects, which leaves a server that
    * needs OAuth in `auth_required`. Config and third-party grants are kept.
    */
+  // 保存済みの認証情報を削除して再接続する。OAuth が必要なサーバーは
+  // `auth_required` となる。設定と第三者サービス側の認可は維持する。
   async clear(serverId: string): Promise<McpClearAuthResult> {
     // A disabled server can still have local credentials to clear; it is
     // just not reconnected afterwards.
+    // 無効なサーバーにも消去対象のローカル認証情報があり得る。
+    // 消去後の再接続だけを省く。
     const target = this.resolveOAuthServer(serverId, { allowDisabled: true });
     await this.settle(target.key, 'Authorization cleared');
     const credentialsDeleted = await this.context.deleteCredentials(
@@ -277,11 +325,14 @@ export class DaemonMcpAuthorization {
    * Ends the flow of a user-level server before its entry's credentials are
    * deleted (the entry itself is already gone from settings).
    */
+  // ユーザースコープのサーバーの認証情報を削除する前にフローを
+  // 終了する。この時点で設定の登録自体は削除済み。
   settleUserServer(configKey: string): Promise<void> {
     return this.settle(userMcpServerKey(configKey), 'MCP server deleted');
   }
 
   /** Ends every flow; used when the daemon shuts down. */
+  // 全フローを終了する。デーモンの終了時に使う。
   invalidate(key: McpServerKey): void {
     const flow = this.flows.get(mcpServerKeyId(key));
     if (!flow) return;
@@ -298,12 +349,16 @@ export class DaemonMcpAuthorization {
   }
 
   // ── internals ──────────────────────────────────────────────────────────────
+  // ── 内部実装 ──────────────────────────────────────────────────────────────
 
   /**
    * Makes sure no flow for `key` can leave a token behind: a flow waiting for
    * the user ends now; one already exchanging the code is waited for
    * (bounded), and if it finishes later it takes back the token it saved.
    */
+  // `key` に対応するフローがトークンを残さないようにする。
+  // ユーザーの操作待ちなら直ちに終了する。コードの交換中なら上限まで待ち、
+  // それ以降に完了した場合はフロー自身が保存したトークンを取り消す。
   private async settle(key: McpServerKey, reason: string): Promise<void> {
     const flow = this.flows.get(mcpServerKeyId(key));
     if (!flow) return;
@@ -316,6 +371,7 @@ export class DaemonMcpAuthorization {
   }
 
   /** Unreadable settings count as present: never drop a token on a read failure. */
+  // 設定を読めない場合は登録が存在するとみなし、読み取り失敗だけを理由にトークンを消さない。
   private userEntryExists(configKey: string): boolean {
     const settings = this.context.readUserSettings();
     return (
@@ -376,11 +432,14 @@ export class DaemonMcpAuthorization {
           if (target.source === 'enterprise') target.assertCurrent?.();
         },
         // The host receives the redirect and submits it as the callback URL.
+        // ホストがリダイレクトを受け取り、その URL をコールバックとして送る。
         hostDeliversCallback: true,
       })
       .then(async (token) => {
         // Cleared or deleted while the code was being exchanged: take back
         // what was just saved, unless a newer sign-in already replaced it.
+        // コードの交換中に消去または削除された場合は、より新しいサイン
+        // インに置き換わっていない限り、直前に保存した値を取り消す。
         if (
           flow.revoked ||
           (target.source === 'user' && !this.userEntryExists(target.name))
@@ -413,6 +472,7 @@ export class DaemonMcpAuthorization {
   }
 
   /** Resolves with the URL, or with "nothing to do" when it finished silently. */
+  // URL が得られればそれを返す。操作なしで完了した場合は「処理不要」に相当する値で解決する。
   private async awaitStart(
     flow: AuthorizationFlow,
     target: ResolvedMcpServer,
@@ -460,6 +520,7 @@ export class DaemonMcpAuthorization {
   }
 
   /** Claims core's open request for a flow this object started. */
+  // このオブジェクトが開始したフローについて、コアのブラウザー起動要求を引き受ける。
   private openFor(
     authUrl: string,
     meta: McpOAuthBrowserOpenMeta,

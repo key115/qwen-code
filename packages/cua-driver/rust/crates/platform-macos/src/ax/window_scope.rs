@@ -8,20 +8,39 @@
 //! [`WindowScope::Matched`]. Every failure variant walks nothing, so no
 //! unresolved scope can produce a healthy-looking tree of some *other* surface
 //! (the app's menu bar) that a caller would then click by `element_index`.
+//!
+//! 指定された1個の CGWindowID に AX ツリーの走査対象を絞る、副作用のない判定をまとめる。
+//!
+//! issue #2237 でメニューバーだけを返して正常終了していた原因は、この判定にあった。
+//! WindowServer を使わずにテストできるよう [`super::tree`] から切り出した。
+//!
+//! 構造上、走査対象が空でないのは [`WindowScope::Matched`] の場合だけ。どの失敗状態でも
+//! 何も走査しないので、対象を解決できなかった場合に別の UI（アプリのメニューバー）を
+//! 正常なツリーに見せかけて返し、利用側が `element_index` でクリックしてしまうことはない。
 
 use crate::windows::WindowOwner;
 
 /// What the requested `window_id` turned out to be.
+///
+/// 要求された `window_id` を照合した結果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WindowScope {
     /// An AXWindow or attached AXSheet reported the requested CGWindowID.
+    ///
+    /// AXWindow またはそれに付属する AXSheet の CGWindowID が、要求された値と一致した。
     Matched,
     /// WindowServer has no record of the requested CGWindowID — closed,
     /// stale, or fabricated.
+    ///
+    /// WindowServer に要求された CGWindowID の記録がない。
+    /// 閉じたウィンドウ、古い ID、実在しない ID などが該当する。
     NotFound,
     /// The CGWindowID exists but another process owns it. macOS hosts every
     /// sandboxed app's Open/Save panel out-of-process, so this is a routine
     /// shape, not an exotic race.
+    ///
+    /// CGWindowID は存在するが、別のプロセスの所有である。macOS ではサンドボックス化された
+    /// 各アプリの「開く」「保存」パネルを別プロセスでホストするため、これは日常的に起きる。
     OwnerPidMismatch {
         owner_pid: i32,
         owner_app_name: String,
@@ -30,12 +49,19 @@ pub enum WindowScope {
     /// AXWindow claims it. The screenshot is still the requested window; the
     /// AX surface is not, so callers report a degraded (empty-tree) snapshot
     /// rather than an error.
+    ///
+    /// CGWindowID は指定 PID の所有だが、対応するトップレベルの AXWindow がない。
+    /// スクリーンショットは要求どおりのウィンドウを映すものの、対応する AX 表現を
+    /// 取得できない。そのため、エラーにはせず、ツリーの空な制限付きスナップショットを返す。
     AxUnresolved { ax_window_count: usize },
 }
 
 impl WindowScope {
     /// True only when the requested window's own AX surface was found.
     /// Element caches and element-token snapshots may be written only then.
+    ///
+    /// 要求されたウィンドウ自体の AX 表現が見つかったときだけ true。この場合
+    /// に限り、要素キャッシュと要素トークンのスナップショットに書き込める。
     pub fn is_matched(&self) -> bool {
         matches!(self, WindowScope::Matched)
     }
@@ -43,18 +69,31 @@ impl WindowScope {
 
 /// A top-level child of the application AX element, reduced to the two facts
 /// the scoping decision needs.
+///
+/// アプリケーションの AX 要素の直下にある子について、
+/// 対象ウィンドウの判定に必要な2つの情報を抜き出したもの。
 #[derive(Debug, Clone)]
 pub struct TopLevelCandidate {
     pub role: String,
     /// AXSubrole for top-level windows. Dialog-like windows must not inherit
     /// the application's menu bar into their window-scoped snapshot.
+    ///
+    /// トップレベルウィンドウの AXSubrole。ダイアログに相当するウィンドウの
+    /// スナップショットにアプリケーションのメニューバーを含めてはならない。
     pub subrole: Option<String>,
     /// Stable AppKit AX identifier, when exposed. Tahoe's Open/Save panels
     /// report `AXStandardWindow` rather than a dialog subrole, but identify
     /// themselves as `open-panel` / `save-panel`.
+    ///
+    /// AppKit が公開する場合に取得できる安定した AX 識別子。Tahoe の
+    /// 「開く」「保存」パネルは、ダイアログのサブロールではなく `AXStandardWindow` を
+    /// 返すが、識別子 `open-panel` と `save-panel` で判別できる。
     pub identifier: Option<String>,
     /// `_AXUIElementGetWindow` result, when the SPI resolved one. Only read
     /// for `AXWindow` and `AXSheet` roles.
+    ///
+    /// SPI がウィンドウを解決できた場合の `_AXUIElementGetWindow` の
+    /// 結果。ロールが `AXWindow` または `AXSheet` のときだけ読む。
     pub ax_window_id: Option<u32>,
 }
 
@@ -92,10 +131,14 @@ impl TopLevelCandidate {
 }
 
 /// The scope conclusion plus which candidates to walk at depth 0.
+///
+/// ウィンドウの判定結果と、深さ 0 で走査する候補。
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScopeDecision {
     pub scope: WindowScope,
     /// Indices into the candidate slice. Empty for every non-`Matched` scope.
+    ///
+    /// 候補スライス内のインデックス。`Matched` 以外のどの状態でも空になる。
     pub walk: Vec<usize>,
 }
 
@@ -104,6 +147,12 @@ pub struct ScopeDecision {
 /// `None` means the window exists under the requested pid, so only the AX walk
 /// can decide between [`WindowScope::Matched`] and
 /// [`WindowScope::AxUnresolved`].
+///
+/// AX の処理を始める前に CGWindowList の情報だけで判断できる範囲。
+///
+/// `None` は、要求時の PID がウィンドウを所有していることを示す。
+/// [`WindowScope::Matched`] と [`WindowScope::AxUnresolved`] の
+/// どちらになるかは AX の走査を行って初めて判定できる。
 pub fn scope_from_owner(owner: &WindowOwner) -> Option<WindowScope> {
     match owner {
         WindowOwner::SamePid => None,
@@ -122,6 +171,11 @@ pub fn scope_from_owner(owner: &WindowOwner) -> Option<WindowScope> {
 ///
 /// `resolve_owner` is only invoked when no candidate claims `requested` — the
 /// CGWindowList enumeration it performs is wasted work on the happy path.
+///
+/// ウィンドウ単位で `candidates` のどこまでを走査するか決定する。
+///
+/// `resolve_owner` は、どの候補も `requested` に一致しない場合だけ
+/// 呼び出す。一致したときにまで CGWindowList を列挙する必要はない。
 pub fn decide_window_scope<F>(
     candidates: &[TopLevelCandidate],
     requested: u32,
@@ -144,6 +198,9 @@ where
         // and a live id owned by another process are different refusals, and a
         // live same-pid id whose AX surface never materialised is not a refusal
         // at all.
+        // ID に該当する候補がないので、WindowServer に理由を問い合わせる。実在しない／古い ID と、
+        // 別プロセスが所有する有効な ID では、それぞれ拒否理由が異なる。同じ PID に
+        // 有効なウィンドウがあり、その AX 表現だけが見つからない場合は拒否する必要がない。
         let scope = scope_from_owner(&resolve_owner()).unwrap_or(WindowScope::AxUnresolved {
             ax_window_count: candidates.iter().filter(|c| c.role == "AXWindow").count(),
         });
@@ -174,6 +231,13 @@ where
     // menu navigation with no replacement path. Keeping other non-window
     // children is also what `browser/consent_ui.rs` relies on to reach a
     // top-level `AXSheet` consent prompt.
+    // 一致した場合は要求されたウィンドウと、ウィンドウ以外のトップレベルの子を走査する。
+    //
+    // その子には意図的にメニューバーも含める。MACOS.md の2回のスナップショットで
+    // メニューを操作する例では、最初にこのツリーの `AXMenuBarItem` 行を直接読む。
+    // 部分ツリーを返せるのは `get_window_state` だけなので、ここで AXMenuBar を
+    // 除くとメニューをたどれなくなる。ウィンドウ以外の子も残すことで、
+    // `browser/consent_ui.rs` からトップレベルの同意ダイアログ `AXSheet` に到達できる。
     let dialog_scope = matched.iter().any(|&i| candidates[i].is_dialog_like());
     let walk = candidates
         .iter()
@@ -208,6 +272,10 @@ mod tests {
     /// The MACOS.md contract: a resolved normal window keeps the menu bar in
     /// its window-scoped tree, so the documented two-snapshot menu flow
     /// (`AXMenuBarItem` → menu item) still works.
+    ///
+    /// MACOS.md に記載した契約。正常に解決された通常のウィンドウでは、
+    /// そのツリーにメニューバーを含め、スナップショットを2回取得し
+    /// て `AXMenuBarItem` からメニュー項目をたどれるようにする。
     #[test]
     fn matched_window_walks_window_and_menu_bar() {
         let candidates = [
@@ -283,6 +351,9 @@ mod tests {
 
     /// Issue #2237's headline defect: an id nothing claims used to fall through
     /// to `[AXMenuBar, ...]` and return it as a healthy snapshot.
+    ///
+    /// issue #2237 の主な不具合。以前は、どの要素にも一致しない ID を指定すると
+    /// `[AXMenuBar, ...]` にフォールバックし、正常なスナップショットとして返していた。
     #[test]
     fn unresolved_id_is_not_a_menu_bar_success() {
         let candidates = [
@@ -321,6 +392,9 @@ mod tests {
 
     /// A top-level `AXSheet` (or any non-window child) must not act as a
     /// wildcard that makes an unmatched id look resolved.
+    ///
+    /// トップレベルの `AXSheet` やその他のウィンドウ以外の子が
+    /// 存在するだけでは、一致しない ID を解決済みとしてはならない。
     #[test]
     fn top_level_sheet_without_the_id_is_not_a_wildcard() {
         let candidates = [
@@ -335,6 +409,9 @@ mod tests {
     /// A resolved window still carries its sibling sheets — `consent_ui.rs`
     /// walks Chrome's other window ids expecting the consent `AXSheet` as a
     /// top-level non-window child.
+    ///
+    /// 解決済みのウィンドウには同階層のシートも含める。`consent_ui.rs` は Chrome の他の
+    /// ウィンドウ ID をたどり、ウィンドウ以外のトップレベルの子から同意用の `AXSheet` を探す。
     #[test]
     fn matched_window_keeps_sibling_sheets() {
         let candidates = [
@@ -369,6 +446,9 @@ mod tests {
 
     /// The invariant that makes the reported bug unregressable: no failure
     /// variant may ever hand back a walk set.
+    ///
+    /// 報告された不具合の再発を防ぐ条件。失敗を表すどの
+    /// 状態でも、走査する候補を1つも返してはならない。
     #[test]
     fn menu_bar_is_never_walked_alone() {
         let candidates = [
@@ -377,6 +457,8 @@ mod tests {
             TopLevelCandidate::new("AXWindow", Some(11)),
             // An AXWindow whose window-id SPI failed — the ViewBridge-remoted
             // panel shape.
+            // ウィンドウ ID 取得用の SPI が失敗した AXWindow。ViewBridge を
+            // 介して別プロセスのパネルを表示する場合に見られる。
             TopLevelCandidate::new("AXWindow", None),
         ];
         for owner in [

@@ -119,6 +119,31 @@ import static org.awaitility.Awaitility.await;
  * second entry, mint or receipt. FG9c SIGKILLs the Harness mid-fanout
  * and right after the sender's entry landed unacknowledged: the cold
  * load re-executes from the journal, so each step lands exactly once.
+ *
+ * FG9（#14164）。session_message と session_command の Session リレーを、MySQL 上の実際の
+ * Spring サーバー、リレーの後ろの組み込み Runtime Broker、同梱 Harness、スクリプトで応答する
+ * モデルで検証する。検査対象はリレー自体の通信である。メンバー alice の send_message 呼び出しが
+ * 自身のジャーナルに session_command を作り、リーダー上で再生時も結果が変わらない実行が planned
+ * → accepting → answered → consumed の順で引き渡す。msgc_ ID で送信前に照会し、受信の受領記録
+ * は 1 件、answered の内容をバイト単位でそのまま送り返す。Session ストア境界に一度の消失や保留を
+ * 起こす JVM 内プロキシを置く。コミット応答の消失は、結果不確定エラーに対する回数制限付きの再
+ * 試行が元のトランザクション識別子で解決する。Harness には直接接続する。
+ * プロキシを介したウォームアップと createOrLoad の連鎖は常駐と接続の競合を生じさせ、ここでは
+ * Harness 側に障害点を設ける必要もない。FG9a はストアの 3 応答（受け入れコミット、受信の受領記録
+ * コミット、一斉配送先の作成）を失わせる。FG9f は 2 回目の sendSessionMessage コミットを要求
+ * タイムアウト後に解放し、一部配送の正確な報告を確認する。到達済みの宛先は sent. を一度だけ
+ * 返し、変更・停止した宛先には理由を示して黙って飛ばさない。FG9d は最初の取得前（キャンセル応答
+ * を一度消失）と引き渡しコミット中に alice の Turn をキャンセルする。撤回済みの送信は配送せず、
+ * 引き渡し後は未送信と答えない。FG9e は送信元と受信者の公開または WebShell ストリームを中継中に
+ * 切断し、各カーソルから再開して全フレームが欠落・重複なく台帳に一致することを確認する。
+ * 同じ群の cursor-expired-resync は射影済み範囲内で再生下限を進める。下限未満のカーソルには両
+ * インターフェースが agent.session.resync_required を 1 フレーム返し、JSON ルートは 409
+ * cursor_expired を返す。下限自体は引き続き読み取れる。FG9b は、送信元の送出・リーダーの受領・
+ * 送信元への応答複製のうち、テスト用トリガーで一つのジャーナル書き込みをストア側で拒否する。
+ * 該当 Session は書き込み失敗を保持し、コールド起動の Harness が元のコマンドで復旧する。
+ * 項目・宛先・受領記録を二重に作らない。FG9c は一斉配送の途中と、送信元の項目がコミットされて
+ * 応答を受け取る前に Harness を SIGKILL する。コールドロード後のジャーナルに基づく再実行で、
+ * 各段階の反映は一度だけとなる。
  */
 class HostedSessionRelayFaultGatesIT {
     private static final String TOKEN = "fg9-fixture";
@@ -128,6 +153,11 @@ class HostedSessionRelayFaultGatesIT {
      * `ManagedSessionStoreHttpClient.appendTransaction`'s commit loop
      * (`packages/core/src/managed-runtime/http-managed-session-store.ts`),
      * which retries a 429/5xx/transport failure 250 ms apart and rethrows
+     *
+     * 結果不確定のコミットをストアクライアントが再試行する上限。
+     * packages/core/src/managed-runtime/http-managed-session-store.ts の
+     * ManagedSessionStoreHttpClient.appendTransaction は、429、5xx、転送エラーを 250 ミリ秒間隔で再
+     * 試行し、3 回目（attempt が 2 以上になると exhausted が真になる）で例外を再度投げる。
      * once `const exhausted = attempt >= 2`, the third attempt. */
     private static final int STORE_ATTEMPTS = 3;
     private static final Pattern MEMBER = Pattern.compile(
@@ -185,6 +215,8 @@ class HostedSessionRelayFaultGatesIT {
         // A stream a failed case left open would hold Spring's graceful
         // shutdown for its 30 s window; cut, the server notices it at the
         // next heartbeat write.
+        // 失敗したケースが開いたままにしたストリームは、Spring の正常終了を猶予期間の 30 秒いっぱい待
+        // たせる。切断しておくとサーバーは次のハートビート書き込みで気付く。
         observers.forEach(observer -> observer.client.shutdownNow());
         if (harness != null) {
             harness.destroyForcibly();
@@ -264,6 +296,7 @@ class HostedSessionRelayFaultGatesIT {
     }
 
     // ---------------------------------------------------------- letters
+    // テストの区分
 
     private void runLetter(String letter, List<String> caseNames)
             throws Exception {
@@ -322,6 +355,7 @@ class HostedSessionRelayFaultGatesIT {
     }
 
     // --------------------------------------------------- case: FG9a-1
+    // FG9a-1 のケース
 
     private void admissionCommitReply() throws Exception {
         String lead = newTeam("admission", "bob");
@@ -342,6 +376,7 @@ class HostedSessionRelayFaultGatesIT {
     }
 
     // --------------------------------------------------- case: FG9a-2
+    // FG9a-2 のケース
 
     private void receiptCommitReply() throws Exception {
         String lead = newTeam("receiptcommit", "bob");
@@ -362,6 +397,7 @@ class HostedSessionRelayFaultGatesIT {
     }
 
     // --------------------------------------------------- case: FG9a-3
+    // FG9a-3 のケース
 
     private void fanoutStepReply() throws Exception {
         carolMode.set("WAIT");
@@ -387,6 +423,7 @@ class HostedSessionRelayFaultGatesIT {
     }
 
     // --------------------------------------------------- case: FG9f-1
+    // FG9f-1 のケース
 
     private void partialTimeout() throws Exception {
         carolMode.set("WAIT");
@@ -401,6 +438,10 @@ class HostedSessionRelayFaultGatesIT {
         // release("carol-mint") then lands as "(nothing held)", the
         // signal is lost, and bob/carol open before the real send can
         // reach them.
+        // 解放前に、実際に保留したことを確認する。attempt_count は保留対象の宛先作成より前に起こり得る
+        // 引き渡しや接続の失敗も数えるので、回数だけで判定すると早すぎる。release("carol-mint")
+        // が何も保留されていない時点に届くと合図が失われ、実際の送信が届く前に bob と carol が動き出して
+        // しまう。
         awaitHolding("carol-mint");
         int before = attemptCount(lead, "cmd_");
         awaitDeliveryAttempt(lead, "cmd_", before + 1);
@@ -423,6 +464,7 @@ class HostedSessionRelayFaultGatesIT {
     }
 
     // --------------------------------------------------- case: FG9f-2
+    // FG9f-2 のケース
 
     private void rosterChanged() throws Exception {
         carolMode.set("DONE");
@@ -444,6 +486,7 @@ class HostedSessionRelayFaultGatesIT {
     }
 
     // --------------------------------------------------- case: FG9f-3
+    // FG9f-3 のケース
 
     private void recipientStopping() throws Exception {
         shutdownTarget.set("carol");
@@ -466,9 +509,14 @@ class HostedSessionRelayFaultGatesIT {
     }
 
     // ---------------------------------------- cases: FG9d-1 and FG9d-2
+    // FG9d-1 と FG9d-2 のケース
 
     /** alice's Turn is cancelled while her minted command still waits for
      * the held relay; with {@code replyLost} the cancel's reply is dropped
+     *
+     * 生成されたコマンドが保留中のリレーを待つ間に alice の Turn をキャンセルする。replyLost
+     * を指定した場合はキャンセルのコミット後に応答を失わせ、クライアントが同じキャンセルを再要求
+     * する。
      * after it committed and the client re-issues the same cancel. */
     private void cancelAfterMint(boolean replyLost) throws Exception {
         String lead = newTeam(replyLost ? "cancelreply" : "cancelmint",
@@ -515,6 +563,8 @@ class HostedSessionRelayFaultGatesIT {
         // The relay discovers only planned, accepting and unknown entries:
         // one withdrawn before its first claim never enters the ledger,
         // however many scans ran since the release.
+        // リレーが検出するのは planned、accepting、unknown の項目だけである。最初の取得前に撤回された
+        // ものは、保留解除後のスキャン回数によらず台帳に入らない。
         assertThat(jdbc.queryForObject(
                 "SELECT COUNT(*) FROM ma_delivery WHERE tenant_id = ? AND"
                         + " delivery_id = ?",
@@ -539,11 +589,16 @@ class HostedSessionRelayFaultGatesIT {
     }
 
     // --------------------------------------------------- case: FG9d-3
+    // FG9d-3 のケース
 
     /** alice's Turn is cancelled while the relay's handover commit landed
      * upstream but its reply is held, so the handover is first in her
      * journal's revision chain and the cancel can no longer withdraw the
      * command: it must answer "reached the leader", and the receipt the
+     *
+     * リレーの引き渡しコミットが上流で成立してから応答を保留し、その間に alice の Turn をキャンセル
+     * する。彼女のジャーナルのリビジョン順では引き渡しが先なので、キャンセルはコマンドを撤回できず、
+     * リーダー到達済みと応答する必要がある。その後リレーがコミットする一つの受領記録だけを送り返す。
      * relay goes on to commit is the only answer copied back. */
     private void cancelDuringHandover() throws Exception {
         String lead = newTeam("cancelhandover", "bob");
@@ -568,6 +623,9 @@ class HostedSessionRelayFaultGatesIT {
         // Harness answers it only after the Session's in-flight commit:
         // a beat here keeps the cancel outstanding across the hold, which
         // the cancel route's own duration proves below.
+        // コーディネーターは受け入れたキャンセルを直ちに送るが、Harness は進行中の Session コミットの
+        // 後に応答する。ここで少し待って保留中にキャンセルが未完了である期間を作り、後でキャンセルルート
+        // の所要時間から確認する。
         waiting().pollDelay(Duration.ofSeconds(2))
                 .atMost(Duration.ofSeconds(10)).until(() -> true);
         storeProxy.release("handover");
@@ -587,6 +645,7 @@ class HostedSessionRelayFaultGatesIT {
         assertThat(countOps(storeProxy, "holding handover")).isEqualTo(1);
         // Never both: once the handover landed, nothing may read the
         // command as withdrawn while the relay executes it.
+        // 引き渡しが成立した後は、リレーが実行中のコマンドを撤回済みと読むことはできない。
         Map<String, Object> outbound = outboundRow(alice);
         assertThat(outbound.get("delivery_state"))
                 .as("planned, accepting, unknown (the cancel), accepted"
@@ -607,6 +666,8 @@ class HostedSessionRelayFaultGatesIT {
         // Which arm the relay's execute took is the race between it and
         // alice's run settling after the cancel: both are honest, and the
         // receipt says which.
+        // リレーの実行が通る分岐は、キャンセル後に alice の実行が確定する時点との順序で決まる。
+        // どちらも正当な結果であり、どちらだったかは受領記録が示す。
         JsonNode reply = receiptReply(lead, "alice");
         if ("refused".equals(reply.path("outcome").asText())) {
             assertThat(reply.path("text").asText()).isEqualTo(
@@ -625,6 +686,7 @@ class HostedSessionRelayFaultGatesIT {
     }
 
     // --------------------------------------------- cases: FG9e-1, FG9e-2
+    // FG9e-1 と FG9e-2 のケース
 
     /**
      * One `*` broadcast observed on one surface from both of its ends:
@@ -637,6 +699,14 @@ class HostedSessionRelayFaultGatesIT {
      * so his stream's tail is his launch Turn ending. Each stream resumes
      * from its own cursor only after JDBC proves events committed beyond
      * it, and the client's view must be the ledger exactly.
+     *
+     * 一つのインターフェースで、一件の * ブロードキャストを送受信両端から観測する。alice のコマンド
+     * が保留中のリレーを待つ間にストリームを切断するため、中継はすべて彼女の切断中に進み、応答後に
+     * Turn の末尾がコミットされる。bob 側は宛先作成後・配送前に切断し、その間に配送と消費が反映さ
+     * れる。中継メッセージを読むウェイク Turn は Harness 内部のもので射影されないため、bob
+     * のストリームの末尾は起動用 Turn の終了となる。各カーソルより後のイベントのコミットを JDBC
+     * で確認してから、それぞれのストリームを再開し、クライアントの観測内容と台帳の完全一致を
+     * 確かめる。
      */
     private void streamResume(String surface) throws Exception {
         carolMode.set("WAIT");
@@ -670,6 +740,8 @@ class HostedSessionRelayFaultGatesIT {
         awaitTerminal(bob, bobTurn);
         // The replay is never vacuous: both sessions committed events
         // beyond the cursor their client was cut at.
+        // 各 Session は切断時のカーソルより後にもイベントをコミット済みなので、実際に再生する内容が
+        // ある。
         assertThat(ledger(alice)).hasSizeGreaterThan(
                 sender.frames.size());
         assertThat(ledger(bob)).hasSizeGreaterThan(
@@ -689,6 +761,7 @@ class HostedSessionRelayFaultGatesIT {
     }
 
     // -------------------------------------------- case: FG9e-resync
+    // FG9e の再同期ケース
 
     /**
      * A cursor below the Session stream's replay floor is not replayed
@@ -697,6 +770,11 @@ class HostedSessionRelayFaultGatesIT {
      * reload, and the frame has no event id for a reconnect to anchor on;
      * the plain JSON route answers the same window as `409
      * cursor_expired`, while the floor itself stays a readable cursor.
+     *
+     * Session ストリームの再生下限より古いカーソルは部分再生しない。両インターフェースが
+     * resync_required フレームを一つ返し、下限と、クライアントが再ロードに使うスナップショットを
+     * 示す。再接続の基準にできるイベント ID はこのフレームに付けない。通常の JSON ルートは同じ範囲
+     * に 409 cursor_expired を返し、下限自体は有効なカーソルとして読める。
      */
     private void cursorExpiredResync() throws Exception {
         String lead = newTeam("expiredresync", "bob");
@@ -712,6 +790,9 @@ class HostedSessionRelayFaultGatesIT {
                     // before the advance can move past its events. An
                     // assertion, not an early return: Awaitility treats a
                     // lambda that returns without failing as satisfied.
+                    // 下限は射影済みメッセージの範囲だけを進められる。リーダーの確定済み Turn のイベントを
+                    // 越えるには、先にその Turn が射影に含まれている必要がある。Awaitility は失敗せずに戻る
+                    // ラムダを成功とみなすため、早期 return にせずアサーションで確認する。
                     assertThat(current.snapshotThroughSequence())
                             .as("message projection covers the lead's Turn")
                             .isGreaterThanOrEqualTo(1L);
@@ -768,11 +849,16 @@ class HostedSessionRelayFaultGatesIT {
     }
 
     // --------------------------------------------------- case: FG9b-1
+    // FG9b-1 のケース
 
     /** alice's outbound commit is refused at the store: nothing of the
      * command exists anywhere, her Session keeps the append unsettled
      * instead of latching its writes (#14570), and only a cold load
      * answers the parked call — from the journal, as not sent, never by
+     *
+     * alice の送出コミットをストアが拒否すると、コマンドはどこにも存在しない。Session は書き込み失敗
+     * に固定されず、追記を未確定のまま保持する（#14570）。コールドロード後だけが、保留中の呼び出しに
+     * ジャーナルから未送信と答える。コマンドを作り直すことはない。
      * minting the command afresh. */
     private void outboundCommitRefused() throws Exception {
         String name = "outbound-commit-refused";
@@ -791,6 +877,8 @@ class HostedSessionRelayFaultGatesIT {
         String turn = onlyTurn(alice);
         // Unsettled, not answered: no entry, no ledger row, no answer, and
         // the Turn stays open rather than settling over its call.
+        // 結果は未確定で、項目、台帳行、応答はいずれも存在しない。Turn はこの呼び出しを残したまま先に
+        // 確定せず、未完了に保つ。
         assertThat(commandsOf(alice, "session_command")).isEmpty();
         assertThat(deliveryRows()).isZero();
         assertThat(sendAnswers(alice)).isEmpty();
@@ -814,10 +902,15 @@ class HostedSessionRelayFaultGatesIT {
     }
 
     // --------------------------------------------------- case: FG9b-2
+    // FG9b-2 のケース
 
     /** The lead's inbound receipt is refused after bob's position was
      * minted: the execute fails with no receipt and nothing answered, and
      * the re-execution after the lead's cold load finds the minted
+     *
+     * bob の宛先を作成した後にリーダーの受信の受領記録が拒否されると、実行は受領記録も応答も残さず
+     * 失敗する。リーダーをコールドロードして再実行すると、照会で既存の宛先を特定し sent.
+     * と報告する。再配送はしない。
      * position through the probe — `sent.`, never sent again. */
     private void receiptCommitRefused() throws Exception {
         String name = "receipt-commit-refused";
@@ -859,10 +952,15 @@ class HostedSessionRelayFaultGatesIT {
     }
 
     // --------------------------------------------------- case: FG9b-3
+    // FG9b-3 のケース
 
     /** The copy-back of the receipt's reply onto alice's journal is
      * refused: the lead's half is durable, alice's latches, and after her
      * cold load the relay's retry re-executes into the stored receipt and
+     *
+     * 受領記録の応答を alice のジャーナルに複製する書き込みが拒否される。リーダー側の記録は永続化
+     * 済みで、alice 側は失敗を保持する。彼女の Session をコールドロードすると、リレーの再試行が既存
+     * の受領記録を取得し、同じバイト列を一度だけ複製する。
      * copies the same bytes back once. */
     private void answeredCommitRefused() throws Exception {
         String name = "answered-commit-refused";
@@ -880,6 +978,9 @@ class HostedSessionRelayFaultGatesIT {
         // 400 invalid_command_operation for a store failure on this verb
         // (its RecordError catch also takes the store's errors), with no
         // log line of its own.
+        // この状態の行を書くのは応答の複製だけなので、障害の発生回数で原因を特定できる。この操作では
+        // Harness の RecordError 処理がストアのエラーも受け取るため、独自のログ行は出ず、リレーには 400
+        // invalid_command_operation が返る。
         awaitRefusals(name);
         assertThat(commandsOf(lead, "session_command")).as("the receipt")
                 .hasSize(1);
@@ -912,11 +1013,16 @@ class HostedSessionRelayFaultGatesIT {
     }
 
     // --------------------------------------------------- case: FG9c-1
+    // FG9c-1 のケース
 
     /** The Harness dies with the broadcast's first position minted and
      * its commit reply held, before the second position and the receipt.
      * The re-execution after the cold load reports the first position
      * `sent.` from the journal, sends only the second, and commits the
+     *
+     * 一斉配送の最初の宛先が作成され、そのコミット応答を保留したところで Harness が停止する。
+     * 二つ目の宛先と受領記録はまだない。コールドロード後の再実行は最初の宛先をジャーナルから sent.
+     * と報告し、二つ目だけに送信して、受領記録を一つコミットする。
      * one receipt. */
     private void leadKillMidFanout() throws Exception {
         carolMode.set("WAIT");
@@ -959,10 +1065,15 @@ class HostedSessionRelayFaultGatesIT {
     }
 
     // --------------------------------------------------- case: FG9c-2
+    // FG9c-2 のケース
 
     /** The Harness dies with alice's planned entry committed upstream and
      * its reply held, so the dead process never learned it landed. The
      * takeover resumes her parked wait from the journal: the entry is the
+     *
+     * alice の planned 項目が上流にコミットされ、応答を保留している間に Harness が停止する。
+     * 停止したプロセスはコミット成立を認識していない。引き継ぎ側はジャーナルから彼女の待機を再開し、
+     * 既存の項目を唯一のコマンドとして使う。再作成せず、応答も一度だけ届く。
      * one command, never minted again, and its answer arrives once. */
     private void memberKillAfterMint() throws Exception {
         carolMode.set("WAIT");
@@ -1000,6 +1111,7 @@ class HostedSessionRelayFaultGatesIT {
     }
 
     // --------------------------------------------------- choreography
+    // テストの進行制御
 
     private String newTeam(String caseKey, String target) throws Exception {
         int slot = caseSlot.getAndIncrement();
@@ -1045,6 +1157,9 @@ class HostedSessionRelayFaultGatesIT {
     }
 
     /** One outbound chain on the member, exactly one inbound receipt at
+     *
+     * メンバーの送出側の系列が一つ、リーダーにリビジョン 1 の受信の受領記録がちょうど一つ、
+     * 配送台帳行が一つ存在する。
      * revision 1 on the lead, one delivery ledger row. */
     private void assertSingleCommandChain(String lead, String member)
             throws Exception {
@@ -1084,6 +1199,7 @@ class HostedSessionRelayFaultGatesIT {
                 .pollInterval(Duration.ofSeconds(1)).untilAsserted(() -> {
                     assertNoModelFailure();
                     // No row still owed work may remain.
+                    // 未処理の作業を残した行は一つも残ってはならない。
                     assertThat(jdbc.queryForList(
                             "SELECT transport_state FROM ma_delivery"
                                     + " WHERE tenant_id = ? AND"
@@ -1094,6 +1210,8 @@ class HostedSessionRelayFaultGatesIT {
                     // A terminal-lost row cannot stand in for receipt at
                     // an expected delivered position either: 'unknown'
                     // and 'orphaned' mean the relay never delivered.
+                    // 配送されたはずの宛先で、喪失の終端行を受領記録の代わりに使うことも認めない。unknown と
+                    // orphaned はリレーが配送しなかったことを示す。
                     assertThat(jdbc.queryForList(
                             "SELECT transport_state FROM ma_delivery"
                                     + " WHERE tenant_id = ? AND"
@@ -1104,6 +1222,8 @@ class HostedSessionRelayFaultGatesIT {
                     // Per-position promise: every minted msgc_ owns exactly
                     // one ledger row proven done/accepted/consumed — a
                     // missing, duplicated, or unproven row fails honestly.
+                    // 各宛先ごとに、生成した msgc_ が done、accepted、consumed を確認できる台帳行をちょうど
+                    // 一つ持つ必要がある。行の欠落・重複・根拠不足はいずれも失敗とする。
                     for (String minted : msgcRows(lead)) {
                         Long proven = jdbc.queryForObject(
                                 "SELECT COUNT(*) FROM ma_delivery"
@@ -1129,6 +1249,12 @@ class HostedSessionRelayFaultGatesIT {
                         // authority is the target session's own
                         // session_message journal: its inbound record for
                         // this msgc_ must reach delivery_state='consumed'.
+                        // SessionMessageRelayStore.classify() は done のすべてに consumption_state='consumed'
+                        // を書き込む。受信側の読み取り Turn が不完全に終了し、
+                        // SessionMessageRelay.awaitConsumption のフォールバックで受領記録が accepted
+                        // のままの場合も含む。そのため台帳は補助証拠にとどめる。消費の根拠は対象 Session 自身の
+                        // session_message ジャーナルであり、この msgc_ の受信レコードが delivery_state='consumed
+                        // ' に達していることを確認する。
                         List<String> receivers = jdbc.queryForList(
                                 "SELECT DISTINCT target_session_id"
                                         + " FROM ma_delivery"
@@ -1160,12 +1286,17 @@ class HostedSessionRelayFaultGatesIT {
      * mounts know only its own tenants; a parked turn or relay row from
      * this letter would be re-claimed there and fail every warm with a
      * mount miss. Open every latch and wait for this letter's journals
+     *
+     * 次のケース群は自身のテナントの Workspace マウントだけを知る新しい Spring コンテキストで起動
+     * する。この群の保留済みターンやリレー行が残ると、次のコンテキストが取得し直してもマウントが
+     * なく、ウォームアップが毎回失敗する。現在のコンテキストが稼働しているうちにすべてのラッチを開放
+     * し、この群のジャーナルが終端状態に達するまで待つ。
      * to reach their terminal states while this context still runs. */
     private void drainLetter() {
         releases.values().forEach(CountDownLatch::countDown);
     }
 
-    /** The distinct msgc_ record ids minted on the lead's journal. */
+    /** The distinct msgc_ record ids minted on the lead's journal. （リーダーのジャーナルに生成された、重複しない msgc_ レコード ID。） */
     private List<String> msgcRows(String lead) {
         return jdbc.queryForList(
                 "SELECT DISTINCT record_id FROM ma_session_record"
@@ -1175,7 +1306,7 @@ class HostedSessionRelayFaultGatesIT {
                 String.class, tenant, lead);
     }
 
-    /** The receipt's reply document on the lead, via its replyRef. */
+    /** The receipt's reply document on the lead, via its replyRef. （リーダーが保持する受領記録の replyRef で参照する応答文書。） */
     private JsonNode receiptReply(String lead, String member) {
         List<Map<String, Object>> rows = jdbc.queryForList(
                 "SELECT CAST(res.inline_bytes AS CHAR) AS body FROM"
@@ -1188,6 +1319,8 @@ class HostedSessionRelayFaultGatesIT {
                 tenant, lead);
         // The lead's only session_command rows are this case's receipt
         // (any rows from prior cases live on prior tenants).
+        // このリーダーの session_command 行はこのケースの受領記録だけである。前のケースの行は別の
+        // テナントに属する。
         assertThat(rows).hasSize(1);
         JsonNode receipt = body(rows.get(0));
         String replyRef = receipt.required("replyRef")
@@ -1219,6 +1352,9 @@ class HostedSessionRelayFaultGatesIT {
 
     /** Witness the proxy holding the named rule before anything is
      * released: an early release only logs "(nothing held)" and loses the
+     *
+     * 何かを解放する前に、指定した規則でプロキシが保留中であることを観測する。早すぎる解放は「保留中
+     * のものなし」というログだけを残し、合図は失われる。
      * signal, so the hold must be observed first. */
     private void awaitHolding(String ruleName) {
         waiting().atMost(Duration.ofSeconds(60))
@@ -1230,6 +1366,10 @@ class HostedSessionRelayFaultGatesIT {
     /** A peer send to a finished member is refused before any mint lands,
      * so a roster latch may open for delivery only after the minted rows
      * prove the fanout probes committed while the member was still
+     *
+     * 終了済みメンバーへのピア送信は、宛先の作成前に拒否される。配送用にメンバー一覧のラッチを開くの
+     * は、メンバーの存続中に一斉配送の照会結果がコミットされたことを作成済みの行から確認した後に
+     * 限る。
      * alive. */
     private void awaitMsgcMinted(String lead, int count) {
         waiting().atMost(Duration.ofSeconds(90))
@@ -1267,7 +1407,7 @@ class HostedSessionRelayFaultGatesIT {
         }
     }
 
-    /** The names in the latest team_state revision on the lead. */
+    /** The names in the latest team_state revision on the lead. （リーダーの最新の team_state リビジョンに含まれる名前。） */
     private List<String> teamMembers(String lead) {
         List<JsonNode> state = commandsOf(lead, "team_state");
         if (state.isEmpty()) {
@@ -1281,7 +1421,9 @@ class HostedSessionRelayFaultGatesIT {
         return names;
     }
 
-    /** team_state → childRunId → child_run record → its session id. */
+    /** team_state → childRunId → child_run record → its session id.
+     * team_state から childRunId、child_run レコードを順にたどり、Session ID を得る。
+     */
     private String memberSession(String lead, String member) {
         String runId = childRunIdOf(lead, member);
         List<Map<String, Object>> rows = jdbc.queryForList(
@@ -1301,6 +1443,9 @@ class HostedSessionRelayFaultGatesIT {
     }
 
     /** The member's session once its attach landed on the lead's
+     *
+     * リーダーの child_run レコードに接続が反映された後のメンバーの Session。この反映はメンバーの
+     * 最初のモデル呼び出しより遅れることがある。
      * child_run record, which can trail the member's first model call. */
     private String attachedSession(String lead, String member) {
         AtomicReference<String> session = new AtomicReference<>();
@@ -1329,6 +1474,9 @@ class HostedSessionRelayFaultGatesIT {
 
     /** The latest child_run record body: completion and stopping both
      * live at its top level (stopReason / stopRequested), which the run
+     *
+     * 最新の child_run レコード本体。完了と停止はどちらもその最上位で示す（stopReason、
+     * stopRequested）。run サブドキュメントには入らない。
      * subdocument does not carry. */
     private JsonNode childRunBody(String lead, String member) {
         String runId = childRunIdOf(lead, member);
@@ -1365,13 +1513,16 @@ class HostedSessionRelayFaultGatesIT {
      * Holds the session message relay: its scheduler runs one thread, so a
      * task parked on it keeps every scan, and with it every handover, from
      * running until the latch is released (the H4e-b3 hold).
+     *
+     * Session メッセージリレーを保留する。スケジューラーが単一スレッドなので、そのスレッドに置いた
+     * タスクを保留すれば、ラッチ解放まで全スキャンと引き渡しが進まない（H4e-b3 の保留）。
      */
     private CountDownLatch holdRelay() throws InterruptedException {
         return SchedulerHold.hold(spring.getBean("messageRelayScheduler",
                 ThreadPoolTaskScheduler.class), Duration.ofSeconds(30));
     }
 
-    /** The member's only outbound command row, as committed now. */
+    /** The member's only outbound command row, as committed now. （メンバーに一つだけある送出コマンド行の、現在コミットされている内容。） */
     private Map<String, Object> outboundRow(String member) {
         List<Map<String, Object>> rows = jdbc.queryForList(
                 "SELECT record_id, revision, delivery_state"
@@ -1382,7 +1533,7 @@ class HostedSessionRelayFaultGatesIT {
         return rows.get(0);
     }
 
-    /** Waits for the member's command to reach {@code state}; its id. */
+    /** Waits for the member's command to reach {@code state}; its id. （メンバーのコマンドが state に達するまで待ち、その ID を返す。） */
     private String awaitOutbound(String member, String state) {
         AtomicReference<String> commandId = new AtomicReference<>();
         waiting().atMost(Duration.ofSeconds(90))
@@ -1395,7 +1546,9 @@ class HostedSessionRelayFaultGatesIT {
         return commandId.get();
     }
 
-    /** A member's Session holds the one Turn its launch admitted. */
+    /** A member's Session holds the one Turn its launch admitted.
+     * メンバーの Session は、起動時に受け入れた一つの Turn を保持する。
+     */
     private String onlyTurn(String session) {
         return jdbc.queryForObject(
                 "SELECT CAST(turn_id AS CHAR) FROM ma_turn"
@@ -1416,6 +1569,9 @@ class HostedSessionRelayFaultGatesIT {
     }
 
     /** The longest the Harness took to answer a cancel of the Session,
+     *
+     * Session のキャンセルに対して Harness が応答するまでの最長時間。Harness の要求ログから
+     * 読み取る。
      * read from its request log. */
     private long cancelRouteMillis(String session) throws IOException {
         Matcher route = Pattern.compile("route=POST /session/"
@@ -1444,7 +1600,7 @@ class HostedSessionRelayFaultGatesIT {
                 Integer.class, tenant, session, turn, type);
     }
 
-    /** Every answer alice's journal committed for her send call. */
+    /** Every answer alice's journal committed for her send call. （alice の送信呼び出しに対して彼女のジャーナルがコミットしたすべての応答。） */
     private List<String> sendAnswers(String member) {
         List<String> answers = new ArrayList<>();
         for (String text : jdbc.queryForList(
@@ -1469,7 +1625,9 @@ class HostedSessionRelayFaultGatesIT {
         return answers;
     }
 
-    /** The stored bytes a session_command body's replyRef names. */
+    /** The stored bytes a session_command body's replyRef names.
+     * session_command 本体の replyRef が指す保存済みのバイト列。
+     */
     private String replyBytes(String session, JsonNode command) {
         return jdbc.queryForObject(
                 "SELECT CAST(inline_bytes AS CHAR) FROM ma_resource"
@@ -1479,7 +1637,7 @@ class HostedSessionRelayFaultGatesIT {
                 command.required("replyRef").required("resourceId").asText());
     }
 
-    /** The Session stream's committed public events, in sequence. */
+    /** The Session stream's committed public events, in sequence. （Session ストリームのコミット済み公開イベントをシーケンス順に並べる。） */
     private List<Map<String, Object>> ledger(String session) {
         return jdbc.queryForList(
                 "SELECT schema_version, projection_version, sequence_id,"
@@ -1497,6 +1655,9 @@ class HostedSessionRelayFaultGatesIT {
 
     /** One ledger row exactly as the surface serves it (FG8e's mapping:
      * snake_case and seconds publicly, camelCase and milliseconds on the
+     *
+     * インターフェースの返却形式どおりの台帳行一件。FG8e のマッピングに従い、公開 API は snake_case
+     * と秒、WebShell は camelCase とミリ秒を使い、null は省く。
      * WebShell, nulls omitted). */
     private JsonNode served(Map<String, Object> row, String surface)
             throws IOException {
@@ -1538,7 +1699,7 @@ class HostedSessionRelayFaultGatesIT {
                                 .isEqualTo(1));
     }
 
-    /** The turn of every terminal frame; a turn named twice fails. */
+    /** The turn of every terminal frame; a turn named twice fails. （すべての終端フレームが示すターンを取得し、同じターンが二度現れたら失敗する。） */
     private static List<String> terminalTurns(List<JsonNode> frames) {
         List<String> turns = new ArrayList<>();
         for (JsonNode frame : frames) {
@@ -1559,6 +1720,10 @@ class HostedSessionRelayFaultGatesIT {
      * its HttpClient, so {@link #abort} cuts the connection mid-stream the
      * way a lost client does; {@link #frames} is the replayed events it
      * read and {@link #resyncs} the resync frames, normally none or one.
+     *
+     * Session の公開または WebShell イベントストリームのクライアント一つ。自身の HttpClient を持ち、
+     * abort はクライアントを失った場合と同様にストリームの途中で切断する。frames には読んだ再生
+     * イベント、resyncs には再同期フレーム（通常は 0 件か 1 件）を保持する。
      */
     private final class Observer {
         private final List<JsonNode> frames = new CopyOnWriteArrayList<>();
@@ -1626,6 +1791,8 @@ class HostedSessionRelayFaultGatesIT {
                             // The resync frame carries no id on purpose:
                             // a reconnect must not move past the events the
                             // client still lacks, it reloads the Snapshot.
+                            // 再同期フレームには意図して ID を付けない。再接続で未取得のイベントを飛び越えず、
+                            // クライアントが Snapshot を再ロードできるようにするためである。
                             if (id != null || !frame.path("type").asText()
                                     .equals(event)) {
                                 throw new IllegalStateException("SSE id/event "
@@ -1662,6 +1829,9 @@ class HostedSessionRelayFaultGatesIT {
         }
 
         /** The one resync frame an expired cursor earns, once it arrived
+         *
+         * 期限切れのカーソルに返す唯一の再同期フレーム。到着とサーバーによるストリーム終了を待って取得
+         * する。
          * and the server closed the stream. */
         JsonNode awaitResync() {
             waiting().atMost(Duration.ofSeconds(30))
@@ -1678,7 +1848,7 @@ class HostedSessionRelayFaultGatesIT {
             return resyncs.getFirst();
         }
 
-        /** Every event the ledger holds now has reached this client. */
+        /** Every event the ledger holds now has reached this client. （台帳に現在あるイベントはすべてこのクライアントに届いている。） */
         void awaitCaughtUp(String session) {
             waiting().atMost(Duration.ofSeconds(60))
                     .pollInterval(Duration.ofMillis(250)).untilAsserted(() -> {
@@ -1699,6 +1869,10 @@ class HostedSessionRelayFaultGatesIT {
          * This resumed client's frames after the cut one's, once it read
          * the ledger's tail: one contiguous sequence from 1 with no gap
          * and no duplicate, each frame exactly its committed row.
+         *
+         * 再開したクライアントが台帳の末尾まで読んだ後、そのフレームを切断前の内容に続ける。
+         * 1 から始まる連続シーケンスに欠落・重複がなく、各フレームがコミット済みの対応行と完全に一致する
+         * ことを確認する。
          */
         List<JsonNode> continueFrom(Observer cut, String session)
                 throws Exception {
@@ -1765,6 +1939,9 @@ class HostedSessionRelayFaultGatesIT {
      * Match a POST to the journal commit endpoints whose request body
      * names `operation`; the matcher stays true for up to `occurrences`
      * matching requests and then disengages.
+     *
+     * 本体が operation を示すジャーナルのコミットエンドポイントへの POST に一致する条件。
+     * 条件を満たす要求を最大 occurrences 回まで対象にした後に解除する。
      */
     private static HostedSessionRelayForwardingProxy.Matcher
             matchCommitOperation(String operation, int occurrences) {
@@ -1780,6 +1957,7 @@ class HostedSessionRelayFaultGatesIT {
     }
 
     // ------------------------------------------- store refusals, crashes
+    // ストアの拒否と異常終了
 
     /**
      * FG9b's fault source, the FG8b shape: a test-only trigger on the
@@ -1790,6 +1968,12 @@ class HostedSessionRelayFaultGatesIT {
      * (MyISAM, so the row survives the signalled rollback) — Spring
      * flattens the SQLException into a 500, so the fire count is the
      * attribution.
+     *
+     * FG9b の障害の発生元は FG8b と同じ構造である。ジャーナルのレコード表にケース専用トリガーを
+     * 設け、対象をテナントと一つのレコード種別に限定し、解除まで一致する書き込みをすべて拒否する。
+     * 一度しか拒否しないと、Session が気付く前にストアクライアントの上限付き再試行で回復してしまう。
+     * 各発生を MyISAM の fg9b_fire に記録し、エラーに伴うロールバック後も行を残す。Spring は
+     * SQLException を一律 500 にするため、発生回数を根拠にする。
      */
     private void refuse(String name, String event, String condition) {
         jdbc.execute("CREATE TABLE IF NOT EXISTS fg9b_fire (case_name"
@@ -1822,6 +2006,10 @@ class HostedSessionRelayFaultGatesIT {
      * refusal; past it the Session keeps the append unsettled and sends
      * no more until the refusal drops (#14570). A settle that fires
      * before the drop retries the same commit, so only the lower bound
+     *
+     * ストアクライアントは上限まで何度試行しても拒否される。その後 Session は追記を未確定に保ち、
+     * 拒否が解除されるまで追加を送らない（#14570）。ただし解除前に走った確定処理は同じコミットを再
+     * 試行するため、厳密に定められるのは回数の下限だけである。
      * is exact. */
     private void awaitRefusals(String name) {
         waiting().atMost(Duration.ofSeconds(90))
@@ -1831,7 +2019,7 @@ class HostedSessionRelayFaultGatesIT {
                 });
     }
 
-    /** The case tenant's relay ledger rows. */
+    /** The case tenant's relay ledger rows. （このケースのテナントに属するリレー台帳行。） */
     private int deliveryRows() {
         return jdbc.queryForObject("SELECT COUNT(*) FROM ma_delivery WHERE"
                 + " tenant_id = ? AND delivery_kind = 'SESSION_MESSAGE'",
@@ -1848,6 +2036,9 @@ class HostedSessionRelayFaultGatesIT {
      * Journal commits of `operation` on the session that the store
      * accepted, as the store proxy saw them: a refused attempt answers
      * 500, and a dropped or held reply still landed.
+     *
+     * ストアプロキシが観測した、Session 上の operation に対して受け入れられたジャーナルコミット。
+     * 拒否された試行は 500 を返す。応答を保留または破棄したものはコミット自体は成立している。
      */
     private long journalCommits(String session, String operation) {
         return storeProxy.operations().stream()
@@ -1864,6 +2055,10 @@ class HostedSessionRelayFaultGatesIT {
     /** The lead's own Turn has settled. A Turn still open when its
      * Session latches or its Harness dies keeps the workspace its dead
      * owner held, and the lead's takeover then churns on
+     *
+     * リーダー自身の Turn は確定済みである。Session の書き込み失敗が固定された、または Harness
+     * が停止した時点で開いている Turn は、失われた所有者の Workspace を保持し続ける。その場合、
+     * リーダーの引き継ぎは workspace_unavailable を繰り返して実行まで進めない。
      * workspace_unavailable instead of executing anything. */
     private void awaitLeadSettled(String lead) {
         waiting().atMost(Duration.ofSeconds(60))
@@ -1880,7 +2075,7 @@ class HostedSessionRelayFaultGatesIT {
         return Files.size(harnessLog);
     }
 
-    /** The Harness's own log names the fault after `mark`. */
+    /** The Harness's own log names the fault after `mark`. （mark より後の Harness 自身のログに障害名が記録されている。） */
     private void awaitHarnessLog(long mark, String needle) {
         waiting().atMost(Duration.ofSeconds(60))
                 .pollInterval(Duration.ofMillis(250)).untilAsserted(() -> {
@@ -1908,6 +2103,10 @@ class HostedSessionRelayFaultGatesIT {
      * with it), runs `whileDown`, and starts a cold one — a new HOME and
      * QWEN_HOME — on the same port; returns once a new writer generation
      * holds `session`, the takeover's witness.
+     *
+     * POSIX 上で同梱 Harness を SIGKILL し、配下の全 Session を終了させる。停止中に whileDown
+     * を実行し、同じポートで HOME と QWEN_HOME を新しくしてコールド起動する。新世代の書き込み側が
+     * session を保持したことを引き継ぎの証拠として戻る。
      */
     private void restartHarness(String session, Runnable whileDown)
             throws Exception {
@@ -1928,6 +2127,7 @@ class HostedSessionRelayFaultGatesIT {
     }
 
     // ------------------------------------------------------------- stack
+    // 検証用の構成
 
     @BeforeEach
     void reset() {
@@ -1974,9 +2174,11 @@ class HostedSessionRelayFaultGatesIT {
         storeProxy = HostedSessionRelayForwardingProxy.start("store",
                 casesRoot.resolve("store-proxy.log"));
         // FG9d's lost cancel reply: only the client's own request passes it.
+        // FG9d でキャンセル応答を一度失う経路。これを通るのはクライアント自身の要求だけである。
         publicProxy = HostedSessionRelayForwardingProxy.start("public",
                 casesRoot.resolve("public-proxy.log"));
         // Reserve the Harness port while the other fixture listeners bind.
+        // 他のフィクスチャーのリスナーがバインドする間、Harness のポートを予約しておく。
         try (ServerSocket reservation = new ServerSocket(reservePort(), 1,
                 java.net.InetAddress.getByName("127.0.0.1"))) {
             harnessPort = reservation.getLocalPort();
@@ -2034,6 +2236,9 @@ class HostedSessionRelayFaultGatesIT {
         // and holds live there); the Harness stays direct: proxied, its
         // warm/createOrLoad chain yields hosted_session_already_attached
         // on the second operation (axis probes fg9.harness.direct).
+        // ストアプロキシを Session ストアの境界に置き、すべての破棄・保留はそこに集約する。Harness
+        // は直接接続する。プロキシ経由のウォームアップと createOrLoad の連鎖では、二つ目の操作が
+        // hosted_session_already_attached になるためである（検査軸 fg9.harness.direct）。
         List<String> arguments = new ArrayList<>(List.of(
                 "--server.address=127.0.0.1", "--server.port=0",
                 "--spring.datasource.url="
@@ -2076,12 +2281,17 @@ class HostedSessionRelayFaultGatesIT {
             // A stream the gate cut stays open server-side until its next
             // write fails, holding Spring's graceful shutdown for its whole
             // 30 s window; a short heartbeat is that write.
+            // 検査側で切断したストリームは、サーバー側の次の書き込みが失敗するまで開いたままになり、
+            // Spring の正常終了を猶予期間の 30 秒いっぱい待たせる。短い間隔のハートビートでその書き込みを
+            // 発生させる。
             arguments.add(
                     "--qwen.managed-agent.events.heartbeat-interval=2s");
             // `cursor-expired-resync` advances the floor itself and then
             // asserts that exact value. The flag is false by default; pin
             // it so a future default flip cannot move the floor underneath
             // the assertions.
+            // cursor-expired-resync は自ら再生下限を進めて、その正確な値を検査する。フラグの既定値は
+            // false だが、将来の既定値変更で検査中に下限が動かないよう値を固定する。
             arguments.add(
                     "--qwen.managed-agent.events.replay-floor-enabled=false");
         }
@@ -2179,6 +2389,9 @@ class HostedSessionRelayFaultGatesIT {
     }
 
     /** #13746 F2: the member's task on the lead names the member's child
+     *
+     * #13746 F2。リーダー上のメンバータスクが公開情報として子 Session を示し、その Session
+     * を公開ルートで読み取れることを確認する。
      * Session publicly, and that Session reads through the public route. */
     private void assertTaskLinksChildSession(String lead, String member,
             String session) throws Exception {
@@ -2259,6 +2472,7 @@ class HostedSessionRelayFaultGatesIT {
     }
 
     // ------------------------------------------------------- the model
+    // モデル
 
     private void modelReply(HttpExchange exchange) throws IOException {
         int generation = harnessGeneration.get();
@@ -2286,6 +2500,8 @@ class HostedSessionRelayFaultGatesIT {
             // A round the killed Harness left open returns into a dead
             // connection once its latch opens; its re-driven round is the
             // one that counts.
+            // 最初の Harness の強制終了で取り残されたラウンドは、ラッチを開くとすでに切れた接続に応答
+            // する。有効な結果になるのは再実行されたラウンドである。
             if (generation != harnessGeneration.get()) {
                 return;
             }
@@ -2307,6 +2523,10 @@ class HostedSessionRelayFaultGatesIT {
      * team_create, launch bob (DONE), launch carol (DONE or WAIT per
      * case), launch alice (who then fires the case's send when her latch
      * opens), optionally request_shutdown of the named member.
+     *
+     * リーダーの計画はラウンド数だけに基づく。順に team_create、bob の起動（DONE）、carol
+     * の起動（ケースにより DONE または WAIT）、alice の起動（ラッチが開くとケースが指定した送信を
+     * 実行）を行う。必要に応じて指定メンバーの request_shutdown を要求する。
      */
     private Step leadPlan(JsonNode body) throws InterruptedException {
         long rounds = countRoleTool(body);
@@ -2338,6 +2558,10 @@ class HostedSessionRelayFaultGatesIT {
             /* The shutdown must land on an attached run: by length the
              * lead reaches this round long before the target's launch
              * admission finishes, and cancelling a not-started run is
+             *
+             * シャットダウンは接続済みの実行に届く必要がある。ラウンド数だけならリーダーは対象の起動受け入れ
+             * が終わるはるか前にここに達する。未開始の実行のキャンセルは正しい結果でも、相手との通信を伴わ
+             * ず、ケースの待機条件が満たされなくなる。
              * honest data but no contact, which strands the case gate. */
             if (!releases.get("stophit").await(60, TimeUnit.SECONDS)) {
                 throw new AssertionError(
@@ -2349,6 +2573,8 @@ class HostedSessionRelayFaultGatesIT {
         // A closing round with no text is an empty response the model
         // client retries for ~20 s; the lead's Turn (and every wake Turn
         // that reads a member's result) would stay open that long.
+        // 終了ラウンドのテキストが空だと、モデルクライアントは約 20 秒間空の応答を再試行する。
+        // その間リーダーの Turn と、メンバーの結果を読む各ウェイク Turn は開いたままになる。
         return new Step(List.of(), "LEAD_REPORT done");
     }
 

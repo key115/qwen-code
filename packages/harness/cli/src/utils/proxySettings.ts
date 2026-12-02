@@ -41,6 +41,10 @@ let lastProxyResolutionLog: string | undefined;
  * and SDK launches follow the user setting that controls environment proxy
  * discovery. Disabling that setting is the explicit direct-connection policy.
  */
+// 起動時に CLI が使うプロキシを決定する。
+// 起動時に明示したプロキシを最優先する。省略した場合、
+// 単独起動でも SDK 経由でも、環境変数のプロキシを検出する
+// かどうかのユーザー設定に従う。無効なら明示的に直接接続する。
 export function resolveProxyFromSettings(
   settings: Pick<MergedSettings, 'advanced'>,
   options: ProxyResolutionOptions = {},

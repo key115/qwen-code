@@ -9,7 +9,9 @@ import org.springframework.jdbc.core.JdbcTemplate;
 
 import java.util.UUID;
 
-/** Seeds an operation admitted by an older deployment; it does not exercise admission. */
+/** Seeds an operation admitted by an older deployment; it does not exercise admission.
+ * 以前のデプロイで受理済みの操作を用意する。ここでは受付処理自体を検証しない。
+ */
 public final class LegacyCwdOperations {
     private LegacyCwdOperations() {}
 

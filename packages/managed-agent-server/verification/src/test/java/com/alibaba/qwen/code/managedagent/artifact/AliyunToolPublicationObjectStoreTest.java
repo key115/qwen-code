@@ -67,6 +67,10 @@ class AliyunToolPublicationObjectStoreTest {
         // through putObject(bucket, key, stream|file[, metadata]) instead of
         // PutObjectRequest, and never() on one overload alone would let that write
         // slip through. The URL overloads take a presigned URL this class never holds.
+        // ストリーム版と File 版のオーバーロードも検証する。リファクタリングで PutObjectRequest
+        // の代わりに、バケット、キー、ストリームまたはファイル、必要に応じてメタデータを渡す putObject
+        // を使う可能性がある。1 つのオーバーロードに対する never() だけではその書き込みを見逃す。
+        // URL 版で必要な署名付き URL はこのクラスにはない。
         verify(client, never()).putObject(any(PutObjectRequest.class));
         verify(client, never()).putObject(anyString(), anyString(), any(InputStream.class));
         verify(client, never()).putObject(anyString(), anyString(), any(InputStream.class), any(ObjectMetadata.class));
@@ -78,6 +82,8 @@ class AliyunToolPublicationObjectStoreTest {
     void openRangeRequestsTheExactRangeWithoutAVersioningProbe() throws IOException {
         var objects = store();
         // The constructor itself probes versioning once; only the range read is under test.
+        // コンストラクターがバージョニングを 1 回確認する。テストの対象はその後の範囲読み取りだけで
+        // ある。
         clearInvocations(client);
         var object = new OSSObject();
         object.setObjectContent(new ByteArrayInputStream(new byte[] {1, 2, 3}));
@@ -85,6 +91,9 @@ class AliyunToolPublicationObjectStoreTest {
         // offset 2, length 3 keeps the inclusive end (offset + length - 1 == 4) distinct
         // from length (3), so setRange(offset, length) cannot pose as the correct mapping;
         // the non-zero offset also excludes setRange(0, length - 1).
+        // オフセットを 2、長さを 3 とし、末尾の位置を含む終点（オフセット + 長さ - 1 で 4）が長さ 3
+        // と区別できるようにする。この値なら setRange(offset, length) は正しい変換に見えず、オフセット
+        // が 0 でないため setRange(0, length - 1) も誤りと分かる。
         try (var input = objects.openRange("exact/key", 2, 3, () -> {})) {
             assertThat(input.readAllBytes()).containsExactly(1, 2, 3);
         }
@@ -111,6 +120,8 @@ class AliyunToolPublicationObjectStoreTest {
         }
         // Two guard runs: one before each getObject attempt. The range read retries
         // through read(...) and, like open, never re-probes versioning.
+        // ガードは各 getObject 試行の前に 1 回ずつ、計 2 回実行される。範囲読み取りの再試行は read(...)
+        // を通り、open と同じくバージョニングの再確認はしない。
         assertThat(checks.get()).isEqualTo(2);
         verify(client, times(2)).getObject(any(GetObjectRequest.class));
         verify(client, never()).getBucketVersioning("private-bucket");

@@ -41,6 +41,13 @@ describe('buildTeammatePromptAddendum', () => {
   // not describe automatic delivery as only a fallback (#9283). Prose
   // assertions flatten whitespace first — the addendum is line-wrapped source
   // text, and the pin is on the wording, not the wrap points.
+  //
+  // 日本語
+  // TeamManager はチームメンバーがアイドルになったとき、ラウンドの最後のテキストを転送します。
+  // 明示的な send_message の後に続くラウンドのテキストも転送するため、
+  // プロンプトは自動配信を代替手段に限ると説明してはいけません（#9283）。
+  // 文言の検証前に空白を正規化します。追記はソース内で複数行に折り返しており、
+  // 検証したいのは文言で、折り返し位置ではないためです。
   const flatten = (prompt: string) => prompt.replace(/\s+/g, ' ');
 
   it('tells ordinary teammates their last text output is delivered automatically', () => {
@@ -54,6 +61,10 @@ describe('buildTeammatePromptAddendum', () => {
     expect(prompt).toContain('end your turn with your report');
     // Explicit reporting arrives sooner; automatic forwarding fires again only
     // when non-empty round text follows it.
+    //
+    // 日本語
+    // 明示的な報告が先に届き、その後に空でないラウンドのテキストが続いた場合にだけ、
+    // 再び自動転送します。
     expect(prompt).toContain('call send_message(to: "leader"');
     expect(prompt).toContain('earlier additionally delivers it sooner');
     expect(prompt).toContain(
@@ -83,6 +94,11 @@ describe('buildTeammatePromptAddendum', () => {
   // Control: the read-only prompt already states automatic delivery and
   // passed before the fix — pin it so the alignment reference itself
   // cannot regress unnoticed.
+  //
+  // 日本語
+  // 比較対象の読み取り専用プロンプトは、修正前から自動配信を説明しており、テストに通っていました。
+  // 文言をそろえる基準そのものに起きた回帰にも気付けるよう、
+  // このテストで確認します。
   it('keeps the read-only prompt stating automatic delivery', () => {
     const prompt = flatten(
       buildTeammatePromptAddendum('reader', 'team', 'leader', {

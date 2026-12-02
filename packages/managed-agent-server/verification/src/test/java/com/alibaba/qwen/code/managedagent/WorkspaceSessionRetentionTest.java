@@ -209,6 +209,9 @@ class WorkspaceSessionRetentionTest {
         // D3: the session was closed on files-v2, so a protocol-2 lifecycle
         // operation exists and the claim gate names the fence
         // (workspace_lifecycle_claim_fenced) ahead of the v1 admission-closed code.
+        // D3。このセッションは files-v2 でクローズしたため、プロトコル 2 のライフサイクル操作が存在
+        // する。処理権のガードは v1 の受付終了コードより先にフェンスの workspace_lifecycle_claim_fenced
+        // を返す。
         assertThatThrownBy(() -> journal.acquireWriter(tenant, session, "b".repeat(43),
                 new AcquireWriterRequest("ws", "late", 60_000L))).isInstanceOfSatisfying(ManagedAgentException.class, error -> assertThat(error.getCode()).isEqualTo("workspace_lifecycle_claim_fenced"));
         assertThat(count(tenant, session, "session.archived")).isEqualTo(2);
@@ -258,6 +261,9 @@ class WorkspaceSessionRetentionTest {
         // Session on that profile must be admitted for DELETE instead of
         // falling into the closed-only protocol-0 path. Reading the advertised
         // capability first keeps the admission and the projection in step.
+        // 外部 Shell のレーンでネゴシエーションできるのはプロトコル 1 だけである。このプロファイルの生存
+        // 中セッションへの DELETE は、クローズ済みに限定するプロトコル 0 の経路に入れず、受理する必要が
+        // ある。先に通知済みの機能を読むことで、受付と投影を一致させる。
         request(get(PUBLIC + session), tenant, "owner", null)
                 .andExpect(jsonPath("$.capabilities.session_delete").value(true));
         String id = json(request(delete(PUBLIC + session), tenant, "owner", "delete")
@@ -330,6 +336,10 @@ class WorkspaceSessionRetentionTest {
         // the Session could still accept, and a deleted Session accepts
         // none. The recorded unarchive below keeps answering through it,
         // while the fresh key meets the same 404 every other read gets.
+        // セッションのストレージに移行フェンスがあっても、削除済み行への応答は再試行可能な 409
+        // に変えない。フェンスはセッションがまだ受け得る作業を制限するもので、削除済みセッションが
+        // 受け付ける作業はない。記録済みのアーカイブ解除には引き続き応答し、新しいキーではほかの読み取り
+        // と同じ 404 を返す。
         String fence = UUID.randomUUID().toString();
         if (jdbc.update("UPDATE ma_storage SET fence_operation_id = ? WHERE tenant_id = ? AND storage_id = ?",
                 fence, tenant, "storage") == 0) {
@@ -341,6 +351,9 @@ class WorkspaceSessionRetentionTest {
         // success answers its body with the Session as last visible
         // (closed), never a 404 for the later delete — and the tombstone's
         // capabilities stop advertising the routes that now 404.
+        // ほかの変更経路と同様に、先に再実行を検査する。記録済みの成功については、その後の削除による
+        // 404 ではなく、最後に見えた状態（closed）のセッションを本文で返す。削除済み行の機能一覧では、
+        // 現在 404 を返すルートの提示をやめる。
         web("unarchive", tenant, first, "owner", "same").andExpect(status().isOk())
                 .andExpect(header().string("X-Qwen-Idempotent-Replay", "true"))
                 .andExpect(jsonPath("$.status").value("closed"))
@@ -548,6 +561,8 @@ class WorkspaceSessionRetentionTest {
                 public boolean supportsSavedLifecycle(String profile) {
                     // The external Shell lane negotiates a saved lifecycle on
                     // protocol 1; its Runtime answers publish/settle directly.
+                    // 外部 Shell のレーンはプロトコル 1 で永続化ライフサイクルをネゴシエーションし、その
+                    // Runtime が publish と settle に直接応答する。
                     return WorkspaceToolProfiles.EXTERNAL_SHELL.equals(profile)
                             || super.supportsSavedLifecycle(profile);
                 }

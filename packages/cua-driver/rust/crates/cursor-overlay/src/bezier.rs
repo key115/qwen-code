@@ -2,6 +2,9 @@
 //! `CursorMotionSegment` from `AgentCursorPathPlanner.cs`.
 //!
 //! `B(t) = (1-t)³P₀ + 3(1-t)²tP₁ + 3(1-t)t²P₂ + t³P₃`
+//!
+//! 3 次ベジェ曲線の計算。`Bezier.swift` と、`AgentCursorPathPlanner.cs`
+//! の `CursorMotionSegment` をそのまま移植したもの。
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Point {
@@ -22,6 +25,8 @@ impl Point {
 }
 
 /// Cubic Bezier segment with cached arc-length.
+///
+/// 弧長をキャッシュした 3 次ベジェ曲線の区間。
 #[derive(Debug, Clone, Copy)]
 pub struct CubicBezier {
     pub start: Point,
@@ -29,6 +34,8 @@ pub struct CubicBezier {
     pub control2: Point,
     pub end: Point,
     /// Arc-length via 32-point numerical integration.
+    ///
+    /// 32 点の数値積分で求めた弧長。
     pub length: f64,
 }
 
@@ -46,6 +53,8 @@ impl CubicBezier {
     }
 
     /// Point on the curve at `t ∈ [0,1]`.
+    ///
+    /// パラメーター `t ∈ [0,1]` における曲線上の点。
     pub fn point_at(&self, t: f64) -> Point {
         let t = t.clamp(0.0, 1.0);
         let u = 1.0 - t;
@@ -64,6 +73,8 @@ impl CubicBezier {
     }
 
     /// Tangent direction at `t`. Returns a unit-like vector (not normalised).
+    ///
+    /// `t` における接線方向。単位ベクトルに近い長さのベクトルを返すが、正規化はしていない。
     pub fn tangent_at(&self, t: f64) -> Point {
         let t = t.clamp(0.0, 1.0);
         let u = 1.0 - t;
@@ -81,6 +92,8 @@ impl CubicBezier {
     }
 
     /// Heading in radians at parametric `t`.
+    ///
+    /// パラメーター `t` における向き（ラジアン）。
     pub fn heading_at(&self, t: f64) -> f64 {
         let tg = self.tangent_at(t);
         tg.y.atan2(tg.x)
@@ -99,6 +112,9 @@ impl CubicBezier {
 
     /// Sample at a given arc-distance from start (0..=self.length).
     /// Returns (point, heading_radians).
+    ///
+    /// 始点から指定した弧長（0..=self.length）の位置を
+    /// サンプリングし、(point, heading_radians) を返す。
     pub fn sample_at_distance(&self, dist: f64) -> (Point, f64) {
         if self.length <= 0.0 {
             return (self.end, self.heading_at(1.0));
@@ -110,6 +126,9 @@ impl CubicBezier {
 
 /// Build a `CubicBezier` from the `CursorMotionPath.Options` knobs.
 /// Matches the Swift `CursorMotionPath.init(from:to:options:)` formula.
+///
+/// `CursorMotionPath.Options` のパラメーターから `CubicBezier` を構築する。
+/// Swift の `CursorMotionPath.init(from:to:options:)` と同じ式を使う。
 pub fn build_motion_bezier(
     start: Point,
     end: Point,
@@ -123,11 +142,13 @@ pub fn build_motion_bezier(
     let length = dx.hypot(dy).max(1.0);
 
     // Unit perpendicular (90° CCW of direction vector).
+    // 進行方向のベクトルを反時計回りに 90° 回した単位法線ベクトル。
     let perp_x = -dy / length;
     let perp_y = dx / length;
 
     let deflection = length * arc_size;
     let flow_bias = (arc_flow + 1.0) / 2.0; // map [-1,1] → [0,1]
+                                            // [-1,1] から [0,1] に写像する。
 
     let c1_deflect = deflection * (1.0 - 0.5 * flow_bias);
     let c2_deflect = deflection * (1.0 - 0.5 * (1.0 - flow_bias));

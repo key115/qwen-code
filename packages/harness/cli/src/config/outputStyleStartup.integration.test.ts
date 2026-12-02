@@ -42,11 +42,16 @@ const loadCliConfig = (
 
 // The shared CLI setup imports Core before this file. Reload it so the Resource
 // watcher override below also applies to Config's dependency graph.
+// CLI の共通テスト初期化がこのファイルより先に Core を読み込む。以下の Resource
+// 監視の差し替えを Config の依存先にも反映するため、読み込み直す。
 vi.hoisted(() => vi.resetModules());
 
 // Keep real Resource discovery and readiness. Suppress project filesystem
 // notifications so a later watcher reload cannot hide an incomplete initial
 // skill snapshot.
+// Resource の探索と準備完了処理には実装をそのまま使う。後から監視経由の
+// 再読み込みで初期スキル一覧の欠落が隠れないよう、プロジェクトのファイル変更
+// 通知だけを抑える。
 vi.mock('@qwen-code/resource', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@qwen-code/resource')>();
   return {

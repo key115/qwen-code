@@ -49,7 +49,7 @@ describe('createStreamDeltaBatcher', () => {
     b.push('text', 'c');
     expect(applied).toEqual([{ kind: 'text', text: 'a' }]);
 
-    clock += 6; // window boundary
+    clock += 6; // window boundary（待機区間の境界）
     vi.advanceTimersByTime(WINDOW);
     expect(applied).toEqual([
       { kind: 'text', text: 'a' },
@@ -96,6 +96,8 @@ describe('createStreamDeltaBatcher', () => {
 
     // Clean flush: no apply, and the clock is untouched so it cannot
     // push the next leading edge out.
+    // 保留内容がない状態でのフラッシュです。
+    // 何も適用せず、時刻も変更しないので、次の先頭の適用を遅らせません。
     b.flush();
     expect(applied).toHaveLength(2);
   });
@@ -104,8 +106,8 @@ describe('createStreamDeltaBatcher', () => {
     const b = makeBatcher();
     b.push('text', 'a');
     clock += 2;
-    b.flush(); // clean after the trailing content was already applied? no: 'a' applied leading, nothing buffered
-    b.push('text', 'b'); // still inside the window of the 'a' apply
+    b.flush(); // clean after the trailing content was already applied? no: 'a' applied leading, nothing buffered（末尾の内容をすでに適用して空になった状態ではありません。'a' を区間の先頭で適用し、バッファーには何もありません。）
+    b.push('text', 'b'); // still inside the window of the 'a' apply（まだ 'a' を適用した区間の内側です。）
     expect(applied).toEqual([{ kind: 'text', text: 'a' }]);
     clock += WINDOW;
     vi.advanceTimersByTime(WINDOW);
@@ -126,6 +128,7 @@ describe('createStreamDeltaBatcher', () => {
 
     // After discard the next delta takes the leading edge immediately,
     // even though the wall clock barely moved.
+    // 破棄した後は、実時間がほとんど進んでいなくても次の差分を区間の先頭としてすぐ適用します。
     clock += 1;
     b.push('text', 'fresh');
     expect(applied).toEqual([
@@ -137,10 +140,12 @@ describe('createStreamDeltaBatcher', () => {
   it('clamps the trailing delay when the clock steps backwards', () => {
     const b = makeBatcher();
     b.push('text', 'a');
-    clock -= 1000; // backwards step
+    clock -= 1000; // backwards step（時計を逆に進めます。）
     b.push('text', 'b');
     expect(applied).toEqual([{ kind: 'text', text: 'a' }]);
     // Degrades to debounce: the trailing timer is clamped to windowMs.
+    // デバウンスに切り替わります。
+    // 末尾側のタイマーの待ち時間は windowMs 以下に制限します。
     vi.advanceTimersByTime(WINDOW);
     expect(applied).toEqual([
       { kind: 'text', text: 'a' },

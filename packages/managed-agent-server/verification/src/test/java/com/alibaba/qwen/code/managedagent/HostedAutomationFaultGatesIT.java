@@ -66,32 +66,43 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  * {@code automation_run}, on the packaged stack: in-JVM Spring with the
  * scanner on, a real Harness behind a relay, a real MySQL schema and a
  * model stub.
+ *
+ * FG11（#14446）。同梱の構成で自動処理の二つのドメイン schedule と automation_run を確認する。
+ * 同一 JVM 内の Spring でスキャナーを有効にし、リレーの先に実際の Harness を置き、実際の MySQL
+ * スキーマとモデルのスタブを使う。
  */
 class HostedAutomationFaultGatesIT {
     private static final String TOKEN = "fg11-local-fixture";
     private static final String DIGEST = "sha256:" + "a".repeat(64);
     // A public task event cursor: base64url of its scope key and sequence.
+    // 公開タスクイベントのカーソル。スコープキーとシーケンス番号を base64url でエンコードする。
     private static final Pattern TASK_CURSOR = Pattern.compile("tev2:[^:]+:([0-9]+)");
     private static final Pattern HARNESS_LISTENING = Pattern.compile(
             "qwen serve listening on http://127\\.0\\.0\\.1:(\\d+)");
     private static final String OPERATIONS = "/automations/operations";
     // The Harness store client's bounded retry of one commit (http-managed-session-store.ts).
+    // Harness のストアクライアントが一つのコミットに対して行う上限付きの再試行
+    // （http-managed-session-store.ts）。
     private static final int STORE_ATTEMPTS = 3;
 
     private final ObjectMapper json = new ObjectMapper();
     private final HttpClient http = HttpClient.newHttpClient();
     // The letter under test names the tenant, the case selector and the evidence directory.
+    // テスト対象を示す文字で、テナント、ケースの指定子、証跡ディレクトリが決まる。
     private String letter;
     private String tenant;
     private final List<String> modelPrompts = new CopyOnWriteArrayList<>();
     private final AtomicReference<Throwable> modelFailure = new AtomicReference<>();
     private final CountDownLatch heldModel = new CountDownLatch(1);
     // Every automation operation Spring sent the Harness, in order.
+    // Spring が Harness に送ったすべての自動処理操作を送信順に記録する。
     private final List<Operation> operations = new CopyOnWriteArrayList<>();
     private final Map<String, Predicate<JsonNode>> armed = new ConcurrentHashMap<>();
     // Operations a rule parks before they reach the Harness, until the case lets them go.
+    // 規則によって Harness に到着する前に保留し、テストが解放するまで待たせる操作。
     private final Map<String, Hold> holds = new ConcurrentHashMap<>();
     // The store refusals this test installed, by case, dropped again in teardown.
+    // このテストがケースごとに設定したストアの拒否条件。後片付けで解除する。
     private final Map<String, String> refusals = new ConcurrentHashMap<>();
     @TempDir(cleanup = CleanupMode.ON_SUCCESS)
     private Path temporary;
@@ -101,25 +112,34 @@ class HostedAutomationFaultGatesIT {
     private ExecutorService modelExecutor;
     private HostedLifecycleRelay harnessRelay;
     // Fronts Spring for the public-reply case: the Idempotency-Key whose 202 it drops once.
+    // 公開応答のケースで Spring の手前に配置し、指定した Idempotency-Key の 202 を一度だけ破棄する。
     private HostedLifecycleRelay publicRelay;
     private final AtomicReference<String> publicDrop = new AtomicReference<>();
     // Parks the scanner while the clock-bound cases set up.
+    // 時計に依存するケースが準備を終えるまでスキャナーを保留する。
     private CountDownLatch scannerHold;
     private Process harness;
     // Kept for a cold restart on the same port.
+    // 同じポートでコールド再起動するために保持する。
     private Path harnessCli;
     private int harnessPort;
     private int brokerPort;
     // Spring arguments a test adds before it boots.
+    // テストが起動前に追加する Spring 引数。
     private final List<String> springExtras = new ArrayList<>();
     // FG11f: the publication case faults the physical object write and keeps
     // whatever the store accepted, so the assertions read the same bytes.
+    // FG11f。公開のテストではオブジェクトの実際の書き込みに障害を発生させ、ストアが受け入れた内容を
+    // 保持する。アサーションはその同じバイト列を読む。
     private HostedGateTestSupport.PublicationFaults publicationFaults;
     // Cases that close a Session need the Workspace lifecycle the guard gates.
+    // Session をクローズするケースには、ガードが制御する Workspace ライフサイクルが必要である。
     private boolean workspaceLifecycle;
     // FG11g: the gate cases run their probe as a Shell execution of a public
     // Shell Session, so the deployment admits Shell definitions and a durable
     // local-process Runtime, as the publication arms do.
+    // FG11g。ゲートを検査するケースでは公開 Shell Session の Shell 実行として照会を行う。
+    // このため公開テストと同様に、デプロイで Shell 定義と永続的なローカルプロセス Runtime を許可する。
     private boolean shellSessions;
     private final Map<String, byte[]> publicationObjects = new ConcurrentHashMap<>();
     private final Map<String, Integer> physicalPuts = new ConcurrentHashMap<>();
@@ -127,17 +147,22 @@ class HostedAutomationFaultGatesIT {
     private final AtomicInteger shellSteps = new AtomicInteger();
     // Fronts the Session Store for the Harness when a test asks for it before booting, and
     // drops the answer to the one commit whose command id is armed.
+    // テストが起動前に指定した場合に、Harness と Session ストアの間に入り、対象のコマンド ID
+    // を持つ一つのコミットへの応答を破棄する。
     private boolean storeRelayed;
     private HostedLifecycleRelay storeRelay;
     private final AtomicReference<String> storeDrop = new AtomicReference<>();
     private final List<String> storeCommits = new CopyOnWriteArrayList<>();
     // Commits a crash case parks before the store sees them, then drops: the killed Harness
     // never committed that revision.
+    // 異常終了のケースで、ストアに届く前に保留して破棄したコミット。停止した Harness はそのリビジョン
+    // をコミットしていない。
     private final Map<String, Hold> storeHolds = new ConcurrentHashMap<>();
     private Path decoy;
     private String node;
     private int port;
     // FG11e: the Session stream clients a case opened, cut in teardown.
+    // FG11e。ケース中に開いた Session のストリームクライアント。後片付けで切断する。
     private final List<SessionStream> streams = new CopyOnWriteArrayList<>();
 
     record Operation(String kind, String scheduleId, String occurrenceKey, String body, int status,
@@ -153,6 +178,10 @@ class HostedAutomationFaultGatesIT {
         // others run against their own Sessions in the meantime. The scanner's only thread is
         // parked until all three are armed, so no slot fires before its fault is in place or its
         // held run is live; a boundary that passes meanwhile is still timely when it lets go.
+        // 時計に依存する各ケースを先に準備し、次の分境界で確定させる。その間、他のケースは自身の
+        // Session を使って実行を進める。三つすべての準備が整うまでスキャナーの唯一のスレッドを保留し、
+        // 障害の設定前や保留する実行の開始前に予定が発火しないようにする。待機中に分境界が過ぎても、
+        // 解放時にはその予定はまだ許容時間内である。
         scannerHold = SchedulerHold.hold(spring.getBean("managedAutomationScheduler",
                 ThreadPoolTaskScheduler.class), Duration.ofSeconds(30));
         Clocked scheduled = selected("fg11a", "scheduled-fire-reply") ? scheduledFireReply() : null;
@@ -193,6 +222,9 @@ class HostedAutomationFaultGatesIT {
     // create-reply: the Harness committed the definition and its 202 is lost. The public
     // answer is 503 automation_operation_unknown; the retry under the same key re-drives the
     // same operation id and answers the committed revision 1 without committing again.
+    // create-reply。Harness が定義をコミットした後で 202 が失われる。公開応答は 503
+    // automation_operation_unknown となる。同じキーの再試行では同一の操作 ID を再実行し、再コミットせ
+    // ずに記録済みのリビジョン 1 を返す。
     private void createReply() throws Exception {
         String session = createSession("create");
         arm("create-reply", body -> kind(body, "define_schedule") && prompt(body).contains("FG11A_CREATE"));
@@ -204,6 +236,9 @@ class HostedAutomationFaultGatesIT {
         // The verb's create of the never-attached Session also bound the
         // Harness boot id at Session level, so the next cold verb loads
         // instead of collecting the create's 409 (#14548).
+        // 一度も接続していない Session に対するこの操作の作成処理は、Harness の起動 ID も Session
+        // レベルで紐付ける。このため、次にコールド状態で操作するときは作成の 409 を受けることなくロード
+        // できる（#14548）。
         assertThat(jdbc.queryForObject(
                 "SELECT harness_boot_id FROM ma_session WHERE tenant_id = ? AND session_id = ?",
                 String.class, tenant, session)).isNotNull();
@@ -215,6 +250,8 @@ class HostedAutomationFaultGatesIT {
 
     // update-reply: a lost update answer, then a newer update under another key lands. The
     // retry answers the lost update's own committed revision and never commits over the newer.
+    // update-reply。更新応答を失った後、別のキーでさらに新しい更新がコミットされる。元の更新の再試行は
+    // 自身のコミット済みリビジョンを返し、新しい方に重ねてコミットしない。
     private void updateReply() throws Exception {
         String session = createSession("update");
         String id = request("POST", "/v1/agent-automations", definition(session, "FG11A_UPDATE", "0 0 1 1 *"),
@@ -235,6 +272,8 @@ class HostedAutomationFaultGatesIT {
 
     // noop-update-reply: an update that changes nothing commits only its replay marker; with
     // that answer lost, the retry answers revision 1 and the definition never moves.
+    // noop-update-reply。変更を伴わない更新は再生用の印だけをコミットする。その応答を失っても再試行は
+    // リビジョン 1 を返し、定義は進まない。
     private void noopUpdateReply() throws Exception {
         String session = createSession("noop");
         String id = request("POST", "/v1/agent-automations", definition(session, "FG11A_NOOP", "0 0 1 1 *"),
@@ -253,6 +292,9 @@ class HostedAutomationFaultGatesIT {
     // manual-run-reply: the fire committed both run revisions and woke the Turn, and its 202
     // is lost. The public answer is 503; the retry under the same key meets the same run, and
     // the occurrence has one run chain and one model Turn.
+    // manual-run-reply。発火によって実行の二つのリビジョンをコミットし Turn を起動したが、202
+    // が失われた場合を検証する。公開応答は 503 になり、同じキーで再試行しても同じ実行に行き着く。
+    // 一つの発生予定には一つの実行系列と一つのモデル Turn だけが残る。
     private void manualRunReply() throws Exception {
         String session = createSession("manual");
         String id = request("POST", "/v1/agent-automations", definition(session, "FG11A_MANUAL", "0 0 1 1 *"),
@@ -266,6 +308,8 @@ class HostedAutomationFaultGatesIT {
 
     // public-reply: Spring settled the create's receipt and its own 202 is lost on the way to
     // the caller. The retry replays the receipt; the Harness sees the operation once.
+    // public-reply。Spring が作成の受領記録を確定した後、呼び出し元に届く途中で Spring 自身の 202
+    // が失われる。再試行は受領記録を再生し、Harness が操作を受けるのは一度だけである。
     private void publicReply() throws Exception {
         String session = createSession("public");
         Map<String, Object> definition = definition(session, "FG11A_PUBLIC", "0 0 1 1 *");
@@ -277,6 +321,7 @@ class HostedAutomationFaultGatesIT {
                     + answered.body());
         } catch (IOException dropped) {
             // The relay closed the connection after Spring answered.
+            // Spring が応答した後にリレーが接続を閉じた。
         }
         assertThat(publicDrop.get()).as("the public 202 was dropped").isNull();
         HttpResponse<String> replay = send("POST", "/v1/agent-automations", definition, "public-reply");
@@ -289,6 +334,8 @@ class HostedAutomationFaultGatesIT {
 
     // scheduled-fire-reply: the scanner's fire of the next minute's slot commits and its 202
     // is lost. The scanner re-drives the occurrence once and the Harness answers the same run.
+    // scheduled-fire-reply。スキャナーが翌分の予定を発火してコミットした後で 202 が失われる。
+    // スキャナーが同じ発生予定を一度再実行し、Harness は同じ実行を返す。
     private Clocked scheduledFireReply() throws Exception {
         String session = createSession("scheduled");
         String id = request("POST", "/v1/agent-automations", definition(session, "FG11A_SCHEDULED", "* * * * *"),
@@ -307,6 +354,9 @@ class HostedAutomationFaultGatesIT {
     // reconcile-reply: a held manual run keeps the skip policy's count closed when the next
     // slot comes due, so the scanner asks reconcile_run, and that answer is lost. The slot is
     // skipped under its own refusal, never unknown, and the held run is left running.
+    // reconcile-reply。手動実行が保留中のため、次の予定の期日でも skip ポリシーの同時実行枠が空かず、
+    // スキャナーが reconcile_run を要求する。その応答を失っても、予定は固有の拒否理由でスキップとなり
+    // unknown にはならない。保留中の実行は継続する。
     private Clocked reconcileReply() throws Exception {
         String session = createSession("reconcile");
         String id = request("POST", "/v1/agent-automations", definition(session, "FG11A_HOLD", "* * * * *"),
@@ -334,6 +384,9 @@ class HostedAutomationFaultGatesIT {
     // retired mirror in the same transaction, so the retry answers that committed retire as its
     // replay without asking the Harness again, and the every-minute definition never fires
     // after it.
+    // retire-reply。廃止のコミット後に 202 が失われる。ジャーナルは同じトランザクションで廃止済み状態
+    // を複製にも反映しているため、再試行は Harness に再問い合わせせず、コミット済みの廃止結果を再生
+    // する。以後、毎分の定義は発火しない。
     private Clocked retireReply() throws Exception {
         String session = createSession("retire");
         String id = request("POST", "/v1/agent-automations", definition(session, "FG11A_RETIRE", "* * * * *"),
@@ -350,6 +403,8 @@ class HostedAutomationFaultGatesIT {
         return () -> {
             // The boundary has passed once the other clock-bound cases settled; a slot before
             // the retire may have fired, none after it.
+            // 他の時計依存ケースが確定するころには分境界を過ぎている。廃止前の予定は発火した可能性がある
+            // が、廃止後の発火はない。
             waiting().atMost(Duration.ofSeconds(70)).until(() -> System.currentTimeMillis()
                     >= (retiredAt / 60_000 + 1) * 60_000 + 5_000);
             assertThat(jdbc.queryForList("SELECT occurrence_key FROM ma_schedule_occurrence WHERE tenant_id = ?"
@@ -365,6 +420,8 @@ class HostedAutomationFaultGatesIT {
         boot("fg11b");
         // As in FG11a, the clock-bound cases set up with the scanner parked, so each fault is in
         // place before the minute boundary its slot fires on.
+        // FG11a と同様、時計に依存するケースではスキャナーを保留して準備し、各予定が発火する分境界より前
+        // に障害条件を設定する。
         scannerHold = SchedulerHold.hold(spring.getBean("managedAutomationScheduler",
                 ThreadPoolTaskScheduler.class), Duration.ofSeconds(30));
         Clocked insert = selected("fg11b", "occurrence-insert") ? occurrenceInsert() : null;
@@ -385,6 +442,8 @@ class HostedAutomationFaultGatesIT {
         }
         // A store fault never settles a slot: only a definitive refusal or a stale, retired or
         // missing definition does, and none of these cases has one.
+        // ストアの障害だけで予定を確定してはいけない。確定できるのは明確な拒否、または定義が古い・廃止
+        // 済み・存在しない場合だけであり、この一連のケースはどれにも該当しない。
         assertThat(jdbc.queryForList("SELECT CONCAT(occurrence_key, ' ', outcome, ' ', COALESCE(reason, ''))"
                 + " FROM ma_schedule_occurrence WHERE tenant_id = ? AND outcome IN ('skipped', 'unknown')",
                 String.class, tenant)).as("skipped or unknown occurrences").isEmpty();
@@ -396,8 +455,10 @@ class HostedAutomationFaultGatesIT {
     @Timeout(600)
     void fg11bHarnessStoreFaultsNeverRunTwiceOnMySql() throws Exception {
         // The two FG11b methods share one case selector; neither boots for the other's case.
+        // FG11b の二つのメソッドは同じケース指定子を共有するが、相手側のケースのためには起動しない。
         assumeTrue(anySelected("fg11b", "store-transport", "revision-1", "revision-2", "projection"));
         // A restarted Harness takes a Session over once its dead writer's lease lapses.
+        // 停止した書き込み側のリースが失効すると、再起動した Harness が Session を引き継ぐ。
         springExtras.add("--qwen.managed-agent.session-store.writer-lease-duration=15s");
         storeRelayed = true;
         boot("fg11b");
@@ -424,6 +485,7 @@ class HostedAutomationFaultGatesIT {
     void fg11cHarnessCrashesNeverRunTwiceOnMySql() throws Exception {
         assumeTrue(anySelected("fg11c", "claim-crash", "turn-crash", "settled-crash"));
         // A restarted Harness takes a Session over once its dead writer's lease lapses.
+        // 停止した書き込み側のリースが失効すると、再起動した Harness が Session を引き継ぐ。
         springExtras.add("--qwen.managed-agent.session-store.writer-lease-duration=15s");
         storeRelayed = true;
         boot("fg11c");
@@ -447,6 +509,10 @@ class HostedAutomationFaultGatesIT {
     // (revision 2), which it was holding before the store. The scanner re-drives the same
     // claim, the replay completes the dispatch on the reloaded Session, and the run executes
     // once: one chain, one accepted input and one model Turn.
+    // claim-crash。実行の取得（リビジョン 1）からディスパッチ（リビジョン 2）までの間、後者をストア
+    // 到着前に保留したところで Harness が停止する。スキャナーが同じ取得を再度処理し、再ロードした
+    // Session 上でディスパッチを完了する。実行系列、受け入れ済み入力、モデル Turn はそれぞれ一つで
+    // あり、実行は一回だけである。
     private void claimCrash() throws Exception {
         String session = createSession("claim-crash");
         String id = create(session, "FG11C_CLAIM", "0 0 1 1 *", "claim-crash-base");
@@ -469,16 +535,22 @@ class HostedAutomationFaultGatesIT {
         waiting().atMost(Duration.ofSeconds(120)).until(() -> "completed".equals(runState(runId)));
         assertThat(writerGeneration(session)).as("the reloaded Session's writer").isGreaterThan(generation);
         // The first fire never answered; each later re-drive meets the same run.
+        // 初回の発火には応答がなく、その後の再実行はいずれも同じ実行を示す。
         assertOneRun(session, id, runId, "manual:" + key, -1, 0);
     }
 
     // turn-crash: the Harness dies with the wake turn's model call in flight. The later slot's
     // reconcile loads the Session, whose aftermath settles the run exactly once as
     // failed/outcome_unknown: the input stays consumed and the turn is never re-run.
+    // turn-crash。ウェイクで起動したターンのモデル呼び出し中に Harness が停止する。後の予定の照合が
+    // Session をロードし、その後処理で実行を一度だけ failed/outcome_unknown として確定する。
+    // 入力は消費済みのままで、ターンは再実行しない。
     private void turnCrash() throws Exception {
         String session = createSession("turn-crash");
         // Park the scanner until the manual run reaches the crash point: a minute boundary
         // during setup would otherwise admit a scheduled occurrence of its own.
+        // 手動実行が異常終了の検査位置に達するまでスキャナーを保留する。準備中に分境界を過ぎると、
+        // それ自体の定期実行を受け入れてしまうためである。
         scannerHold = SchedulerHold.hold(spring.getBean("managedAutomationScheduler",
                 ThreadPoolTaskScheduler.class), Duration.ofSeconds(30));
         String id = create(session, "FG11C_HOLD", "* * * * *", "turn-crash-base");
@@ -491,6 +563,7 @@ class HostedAutomationFaultGatesIT {
                 .containsExactly(runId + ":1", runId + ":2");
         long generation = coldRestart(session);
         // Let the next minute slot drive the reconcile now that the crash is in place.
+        // 異常終了が発生した状態で、次の分の予定に照合を進めさせる。
         scannerHold.countDown();
         waiting().atMost(Duration.ofSeconds(210)).untilAsserted(() -> {
             assertNoModelFailure();
@@ -509,10 +582,15 @@ class HostedAutomationFaultGatesIT {
     // settled-crash: the turn settled, and the Harness died before revision 3 reached the
     // store. On reload the run settles from the journal's turn.settled as completed, exactly
     // once, and the input is not run again.
+    // settled-crash。ターンは確定したが、リビジョン 3 がストアに達する前に Harness が停止する。
+    // 再ロード後はジャーナルの turn.settled に基づき、実行を completed として一度だけ確定する。
+    // 入力は再実行しない。
     private void settledCrash() throws Exception {
         String session = createSession("settled-crash");
         // Park the scanner until the manual run reaches the crash point: a minute boundary
         // during setup would otherwise admit a scheduled occurrence of its own.
+        // 手動実行が異常終了の検査位置に達するまでスキャナーを保留する。準備中に分境界を過ぎると、
+        // それ自体の定期実行を受け入れてしまうためである。
         scannerHold = SchedulerHold.hold(spring.getBean("managedAutomationScheduler",
                 ThreadPoolTaskScheduler.class), Duration.ofSeconds(30));
         String id = create(session, "FG11C_SETTLED", "* * * * *", "settled-crash-base");
@@ -521,6 +599,8 @@ class HostedAutomationFaultGatesIT {
                 "manual:" + key);
         // Arm the hold before the POST: the Harness kicks the wake pump before answering
         // fire_run, so revision 3 can otherwise reach the store before the hold exists.
+        // POST の前に保留を設定する。Harness は fire_run に応答する前にウェイク処理を起動するため、
+        // 先に設定しないとリビジョン 3 が保留前にストアへ届いてしまう。
         Hold hold = storeHold("settled-crash", body -> (runId + ":3").equals(body.path("commandId").asText()));
         assertThat(request("POST", "/v1/agent-automations/" + id + "/runs", null, key, 202)
                 .path("id").asText()).isEqualTo(runId);
@@ -532,6 +612,7 @@ class HostedAutomationFaultGatesIT {
         long generation = coldRestart(session);
         hold.release().countDown();
         // Let the next minute slot drive the reconcile now that the crash is in place.
+        // 異常終了が発生した状態で、次の分の予定に照合を進めさせる。
         scannerHold.countDown();
         waiting().atMost(Duration.ofSeconds(210)).untilAsserted(() -> {
             assertNoModelFailure();
@@ -559,6 +640,12 @@ class HostedAutomationFaultGatesIT {
     // the refusal drops, the same key settles against the durable head — the revision never
     // landed — and retries, so the run fires once without a restart. Revision 1 refused leaves
     // nothing committed; revision 2 refused leaves the claim, which the replay completes.
+    // revision-1 / revision-2。手動実行の発火に伴う一つのリビジョンをジャーナルが拒否する。Harness
+    // のストアクライアントが上限まで再試行して断念し、手動実行は再試行可能な 503 を返す。Session
+    // は処理不能に固定されず、追記を未確定のまま保つ（#14570）。拒否がなくなると、同じキーが永続化され
+    // たヘッドに照らして当該リビジョンが未反映と確認し、再試行する。再起動なしで一度だけ実行される。
+    // リビジョン 1 の拒否ではコミットされたものはなく、リビジョン 2 の拒否では取得だけが残り、
+    // 再生がその先を完了する。
     private void revisionRefused(String name, String marker, int revision) throws Exception {
         String session = createSession(marker);
         String id = create(session, "FG11B_" + marker.toUpperCase(), "0 0 1 1 *", marker + "-base");
@@ -596,6 +683,9 @@ class HostedAutomationFaultGatesIT {
     // Harness is lost on the connection. The store client's bounded retry sends the same command
     // again, the store answers it as the commit it holds, and the fire goes on: the run fires
     // once, with no failure reaching the caller and no restart.
+    // store-transport。ストアは手動実行の最初のリビジョンをコミットしたが、Harness への応答は接続上で
+    // 失われる。クライアントの上限付き再試行が同じコマンドを送り、ストアは保持するコミットとして応答
+    // するため、発火を続行する。呼び出し元に失敗を返さず、再起動もせず、一度だけ実行する。
     private void storeTransport() throws Exception {
         String session = createSession("transport");
         String id = create(session, "FG11B_TRANSPORT", "0 0 1 1 *", "transport-base");
@@ -622,6 +712,9 @@ class HostedAutomationFaultGatesIT {
     // commit's own transaction, so the revision rolls back with it: neither the journal nor the
     // mirror moves past revision 1. After a restart, the retry under the same key commits
     // revision 2 once, and the journal and the mirror agree.
+    // projection。ジャーナルのコミットと同じトランザクション内でスケジュール更新の複製への射影が拒否さ
+    // れ、リビジョンもロールバックされる。ジャーナルと複製はいずれもリビジョン 1 にとどまる。
+    // 再起動後に同じキーで再試行するとリビジョン 2 を一度だけコミットし、ジャーナルと複製が一致する。
     private void projectionRefused() throws Exception {
         String session = createSession("projection");
         String id = create(session, "FG11B_PROJECTION", "0 0 1 1 *", "projection-base");
@@ -651,6 +744,8 @@ class HostedAutomationFaultGatesIT {
 
     // A Harness-side store failure reaches the caller as the operation's unknown outcome, never
     // as a refusal the caller would not retry.
+    // Harness 側のストア障害は操作の結果不明として呼び出し元に伝わる。呼び出し元が再試行をやめるような
+    // 確定的な拒否にはしない。
     private static void assertUnknown(HttpResponse<String> response) {
         assertThat(response.statusCode()).as(response.body()).isEqualTo(503);
         assertThat(response.body()).contains("automation_operation_unknown");
@@ -658,6 +753,8 @@ class HostedAutomationFaultGatesIT {
 
     // SIGKILLs the Harness and starts a cold one on the same port, and returns the Session's
     // writer generation before it; the next relay that reaches the Session reloads it.
+    // Harness を SIGKILL し、同じポートで新しい Harness をコールド起動する。停止前の Session
+    // 書き込み世代を返す。次にその Session に届くリレーが再ロードする。
     private long coldRestart(String session) throws Exception {
         long generation = writerGeneration(session);
         harness.descendants().forEach(ProcessHandle::destroyForcibly);
@@ -674,6 +771,12 @@ class HostedAutomationFaultGatesIT {
     // would tell the caller to stop, so only 202 or 503 is accepted; a 503 that names a code
     // must name the writer conflict or the lost-answer code, which the cold restart can answer
     // before the dead writer's lease is observable. Any other coded 503 fails at once.
+    // 再ロードした Session が応答するまで同じ要求を同じキーで再試行する。停止した書き込み側のリースが
+    // 失効する前の各試行も同じ操作である。失効まではコールド起動した Harness のロードが拒否され、
+    // 公開ルートは再試行可能な 503 managed_session_writer_conflict を返す（設計の Findings 参照）。
+    // 409 では呼び出し元が打ち切るため、許容するのは 202 か 503 だけである。503 にコードがあれば、
+    // 書き込みの競合、または停止前のリースを観測できるようになるまでにコールド起動側が返し得る応答消失
+    // のコードに限る。それ以外のコード付き 503 は直ちに失敗とする。
     private JsonNode retryUntilAccepted(String method, String path, Object body, String key) throws Exception {
         AtomicReference<HttpResponse<String>> accepted = new AtomicReference<>();
         waiting().atMost(Duration.ofSeconds(90)).pollInterval(Duration.ofSeconds(1)).until(() -> {
@@ -699,6 +802,9 @@ class HostedAutomationFaultGatesIT {
     // occurrence-insert: the scanner's record of the next slot is refused in MySQL. Nothing
     // fires while it is; once the refusal is dropped, that same slot, still timely, is recorded
     // and fires once. A later minute firing in its place would mean the slot was lost.
+    // occurrence-insert。次の予定を記録するスキャナーの INSERT を MySQL が拒否する。
+    // その間は発火しない。拒否を解除すると、まだ許容時間内の同じ予定が記録され、一度だけ発火する。
+    // 後の分の予定が代わりに発火したなら、当初の予定が失われている。
     private Clocked occurrenceInsert() throws Exception {
         String session = createSession("insert");
         String id = create(session, "FG11B_INSERT", "* * * * *", "insert-base");
@@ -725,6 +831,9 @@ class HostedAutomationFaultGatesIT {
     // occurrence-settle: the fire commits on the Harness, and settling its occurrence fired is
     // refused. The occurrence stays firing and is re-driven; every re-drive meets the same run,
     // and once the refusal drops it settles fired with one run chain and one model Turn.
+    // occurrence-settle。Harness は発火をコミットしたが、発生予定を fired として確定する処理が拒否さ
+    // れる。予定は firing のまま再処理されるが、各試行は同じ実行を示す。拒否を解除すると、一つの実行
+    // 系列と一つのモデル Turn を持つ状態で fired が確定する。
     private Clocked occurrenceSettle() throws Exception {
         String session = createSession("settle");
         String id = create(session, "FG11B_SETTLE", "* * * * *", "settle-base");
@@ -750,6 +859,9 @@ class HostedAutomationFaultGatesIT {
     // watermark: the slot fires and settles, and the watermark advance after it is refused, so
     // every later tick derives the same slot again. Its recorded decision stands: one
     // occurrence and one fire, and the watermark moves once the refusal drops.
+    // watermark。予定は発火して確定したが、その後のウォーターマーク更新が拒否される。
+    // このため後続の各巡回は同じ予定を再び導出する。記録済みの判定は有効なままで、発生予定と発火は一つ
+    // だけとなり、拒否を解除した時点でウォーターマークが進む。
     private Clocked watermark() throws Exception {
         String session = createSession("watermark");
         String id = create(session, "FG11B_WATERMARK", "* * * * *", "watermark-base");
@@ -777,6 +889,11 @@ class HostedAutomationFaultGatesIT {
     // re-pins the occurrence and fires revision 2: the slot fires once, never skipped. The
     // update lands as soon as the fire is parked, well inside the connector's request timeout:
     // a fire parked past it would be re-driven on its own.
+    // revision-race。スキャナーによるリビジョン 1 の発火を Harness の手前で保留している間に、
+    // 更新がリビジョン 2 をコミットする。Harness が automation_revision_stale を返すと、スキャナーは
+    // 対象リビジョンを固定し直し、リビジョン 2 を発火する。予定はスキップされず一度だけ発火する。
+    // 保留直後、コネクターの要求タイムアウトより十分早く更新する。タイムアウトを過ぎて保留すると、
+    // 発火自体が再試行されるためである。
     private Clocked revisionRace() throws Exception {
         String session = createSession("race");
         String id = create(session, "FG11B_RACE_ONE", "* * * * *", "race-base");
@@ -813,6 +930,9 @@ class HostedAutomationFaultGatesIT {
     // receipt-claim: the create's request receipt is refused in MySQL before anything is
     // relayed. Nothing reaches the Harness, the caller is not told a refusal it would not retry,
     // and once the refusal drops the retry creates the definition once.
+    // receipt-claim。何も中継する前に、作成リクエストの受領記録を MySQL が拒否する。Harness には何も届
+    // かず、呼び出し元には再試行をやめるような拒否を伝えない。拒否を解除すると再試行で定義を一度だけ
+    // 作成する。
     private void receiptClaim() throws Exception {
         String session = createSession("claim");
         refuse("receipt-claim", "INSERT", "ma_request_receipt", "NEW.idempotency_key = 'receipt-claim'", "NULL");
@@ -831,6 +951,9 @@ class HostedAutomationFaultGatesIT {
     // receipt-settle: the Harness commits the definition and Spring's settle of the receipt is
     // refused. The retry finds the receipt claimed but unanswered, re-drives the same operation
     // id, and answers the committed revision 1 without committing again.
+    // receipt-settle。Harness は定義をコミット済みだが、Spring の受領記録の確定が拒否される。
+    // 再試行は取得済み・未応答の記録を見つけて同じ操作 ID を再処理し、再コミットせずコミット済みの
+    // リビジョン 1 を返す。
     private void receiptSettle() throws Exception {
         String session = createSession("receipt");
         refuse("receipt-settle", "UPDATE", "ma_request_receipt", "NEW.idempotency_key = 'receipt-settle'"
@@ -879,6 +1002,9 @@ class HostedAutomationFaultGatesIT {
     // FG9b's store refusal: a trigger refuses every write of this tenant that matches until it is
     // dropped, and the MyISAM row it writes first survives the rollback, so a case can count the
     // refusals and read what each one refused ({@code detail}, an expression over NEW).
+    // FG9b のストア拒否。トリガーは取り外すまで、条件に合うこのテナントの書き込みをすべて拒否する。
+    // 拒否前に書く MyISAM 行はロールバック後も残るため、各ケースが拒否回数と対象の詳細（NEW を使う式
+    // detail）を確認できる。
     private void refuse(String name, String event, String table, String condition, String detail) {
         jdbc.execute("CREATE TABLE IF NOT EXISTS fg11b_fire (tenant_id VARCHAR(64) NOT NULL, case_name"
                 + " VARCHAR(64) NOT NULL, detail VARCHAR(512) NULL, fired_at TIMESTAMP(6) NOT NULL DEFAULT"
@@ -897,6 +1023,8 @@ class HostedAutomationFaultGatesIT {
 
     // Drops every trigger this test installed, each on its own so one failing drop leaves none of
     // the others on the shared fork's schema, then the refusal table they wrote to.
+    // テストで設定したトリガーを個別に解除し、その後で書き込み先の拒否記録テーブルを削除する。
+    // 一つの解除に失敗しても、他のトリガーを共有フォークのスキーマに残さないためである。
     private void dropRefusals() {
         if (jdbc == null) {
             return;
@@ -967,6 +1095,7 @@ class HostedAutomationFaultGatesIT {
     }
 
     // A lost Harness answer reaches the caller as the operation's unknown outcome.
+    // Harness の応答が失われたことは、操作の結果不明として呼び出し元に届く。
     private static void assertRefused(HttpResponse<String> response) {
         assertThat(response.statusCode()).as(response.body()).isEqualTo(503);
         assertThat(response.body()).contains("automation_operation_unknown");
@@ -993,6 +1122,10 @@ class HostedAutomationFaultGatesIT {
     // re-drive), its two fire revisions and its settle committed once, one accepted input and
     // one model Turn. Everything is scoped to this occurrence: a later slot of an every-minute
     // definition, due while the other cases run, is a run of its own.
+    // 発生予定一つにつき実行系列は一つである。Harness が受けた発火（応答が失われた試行とその再試行）、
+    // 発火の二つのリビジョンと結果の確定が一度だけコミットされ、受け入れ済み入力とモデル Turn
+    // も一つずつである。すべてこの発生予定の範囲で確認する。他のケースの実行中に期日を迎えた毎分の定義
+    // の後続予定は別の実行である。
     private void assertOneRun(String session, String scheduleId, String runId, String occurrenceKey,
             int fires, int dropped) throws Exception {
         waiting().atMost(Duration.ofSeconds(60)).until(() -> "completed".equals(runState(runId)));
@@ -1000,6 +1133,8 @@ class HostedAutomationFaultGatesIT {
                 && "fire_run".equals(operation.kind()) && occurrenceKey.equals(operation.occurrenceKey())).toList();
         // A negative count asks only that the occurrence was fired at least once: a crash
         // case cannot know how many transient refusals its re-drive met first.
+        // 件数が負なら、発生予定が少なくとも一度発火したことだけを要求する。異常終了のケースでは、
+        // 再試行が先に何回の一時的な拒否を受けたかは確定できない。
         if (fires < 0) {
             assertThat(fired).as("fires of %s", occurrenceKey).isNotEmpty();
         } else {
@@ -1046,6 +1181,7 @@ class HostedAutomationFaultGatesIT {
     }
 
     // The event ids of one kind the Session's journal committed.
+    // Session のジャーナルにコミットされた、指定した種別のイベント ID。
     private List<String> events(String session, String kind) throws Exception {
         var ids = new ArrayList<String>();
         for (byte[] record : jdbc.queryForList("SELECT record_bytes FROM ma_session_journal_tx WHERE tenant_id"
@@ -1079,6 +1215,8 @@ class HostedAutomationFaultGatesIT {
 
     // FG11d: a definition created disabled records no fired occurrence and no
     // run across two due slots, and the first slot after enabling fires once.
+    // FG11d。無効な状態で作成した定義では、2 回の予定時刻を過ぎても発火済みの予定も実行も記録され
+    // ない。有効にした後の最初の予定が一度だけ発火する。
     @Test
     @Timeout(600)
     void fg11dDisabledSpanNeverFiresOnMySql() throws Exception {
@@ -1090,6 +1228,7 @@ class HostedAutomationFaultGatesIT {
         String id = request("POST", "/v1/agent-automations", body, "fg11d-base", 202).path("id").asText();
         long disabledAt = System.currentTimeMillis();
         // Two minute boundaries pass while the definition is disabled.
+        // 定義が無効な間に分境界を 2 回通過する。
         waiting().atMost(Duration.ofSeconds(200)).until(() -> System.currentTimeMillis()
                 >= (disabledAt / 60_000 + 2) * 60_000 + 5_000);
         assertThat(jdbc.queryForList("SELECT occurrence_key FROM ma_schedule_occurrence WHERE tenant_id = ?"
@@ -1103,6 +1242,7 @@ class HostedAutomationFaultGatesIT {
         Map<String, Object> fired = awaitOccurrence(id, "fired");
         assertThat(fired).as("the first slot after enabling fires").containsEntry("outcome", "fired");
         // A dropped re-arm back-fills the disabled span instead of arming now.
+        // 再設定が抜けると、現時点から再開する代わりに無効期間の予定を遡って埋めてしまう。
         assertThat(((Number) fired.get("slot")).longValue())
                 .as("the fired slot is not older than the enable").isGreaterThanOrEqualTo(enabledAt);
         assertThat(jdbc.queryForList("SELECT occurrence_key FROM ma_schedule_occurrence WHERE tenant_id = ?"
@@ -1120,12 +1260,19 @@ class HostedAutomationFaultGatesIT {
     // settled. Each reader's prefix and resumed suffix is that stream's
     // committed journal, item for item: a resume that restarts below its
     // cursor repeats an item, and one that starts past it loses one.
+    // FG11e。発火後、結果の確定前にウェイクの Turn を保留し、その間に実行のタスクイベント配信と公開
+    // Session ストリームの両方を切断する。実行が確定したら、各読み取り側が最後に観測した位置から再開
+    // する。切断前と再開後の内容をつなぐと、各ストリームのコミット済みジャーナルに項目単位で一致する。
+    // カーソルより前から再開すれば重複し、先から再開すれば欠落する。
     @Test
     @Timeout(600)
     void fg11eStreamsResumeAcrossTheSettleOnMySql() throws Exception {
         // A stream the case cut stays open server-side until its next write
         // fails, holding Spring's graceful shutdown for its whole 30 s window;
         // a short heartbeat is that write.
+        // テストが切断したストリームは、サーバー側の次の書き込みが失敗するまで開いたままになり、Spring
+        // の正常終了を猶予期間の 30 秒いっぱい待たせる。短い間隔のハートビートでその書き込みを発生
+        // させる。
         springExtras.add("--qwen.managed-agent.events.heartbeat-interval=2s");
         boot("fg11e");
         String session = createSession("stream-gap");
@@ -1140,11 +1287,15 @@ class HostedAutomationFaultGatesIT {
         String task = automationTask(session);
         // One event per page, so every page boundary the cut reader crossed is
         // a cursor it resumed from.
+        // ページごとに 1 イベントを返す。これで切断された読み取り側が越えたすべてのページ境界について、
+        // 再開位置としてのカーソルを検査できる。
         List<JsonNode> taskPrefix = new ArrayList<>();
         String taskCut = taskEvents(session, task, null, taskPrefix);
         cutStream.abort();
         // Read the position only once the reader stopped: a frame read after
         // it would be replayed on resume and count as a duplicate.
+        // 読み取り側が停止した後に位置を取得する。それ以降に読み取ったフレームがあると、再開時に再生され
+        // て重複に数えられるためである。
         long sessionCut = cutStream.lastSequence();
         assertThat(taskPrefix).as("the held run committed task events before the cut").isNotEmpty();
         assertThat(taskPrefix).extracting(event -> event.path("state").asText())
@@ -1175,10 +1326,16 @@ class HostedAutomationFaultGatesIT {
         // public journal, so this arm gates the resume across that window,
         // not the run's own output. A projection that starts carrying the run
         // reddens this line, and the expectation moves with it.
+        // Session 側で自動処理の内容を検証するための前提（#13598 第 1 回）。発火と結果の確定は Session
+        // の公開ジャーナルに何も追加しないため、ここで確かめるのはその区間をまたいで再開できることで、
+        // 実行自身の出力ではない。今後の射影に実行が含まれればこのアサーションが失敗し、期待値も合わせて
+        // 変更する。
         assertThat(settledSessionLedger(session)).as("the run adds no event to the Session stream")
                 .isEqualTo(beforeFire);
         // A public Turn after the settle gives the resumed reader a tail to
         // reach, so the wait ends on a committed row rather than a timeout.
+        // 確定後に公開 Turn を実行し、再開した読み取り側が到達すべき末尾を作る。これで時間切れでなく、
+        // コミット済みの行に到達したことで待機を終えられる。
         request("POST", "/v1/agents/sessions/" + session + "/events", Map.of("type",
                 "agent.session.input.message", "input", List.of(Map.of("type", "input_text", "text",
                         "FG11E_TAIL"))), "fg11e-stream-tail", 202);
@@ -1210,6 +1367,9 @@ class HostedAutomationFaultGatesIT {
     // between the pages. The cursor names the last row the first page served,
     // so the second page continues below it: no row repeats, none is skipped,
     // and the inserted run appears only on a fresh first page.
+    // FG11e。実行一覧を新しい順にページ分割し、ページ取得の間に新しい実行を挿入する。
+    // カーソルは最初のページの最終行を指すため、2 ページ目はその次から続く。重複や欠落はなく、
+    // 挿入した実行は最初のページを取り直した場合だけ現れる。
     @Test
     @Timeout(600)
     void fg11eRunListCursorHoldsAcrossAnInsertOnMySql() throws Exception {
@@ -1243,6 +1403,8 @@ class HostedAutomationFaultGatesIT {
                 .as("one model Turn per run").hasSize(4);
         // The runs settle one after another, so the journal holds one settle
         // per run, in that order, and nothing more.
+        // 実行は順番に確定するため、ジャーナルには各実行につき一つの確定記録がその順で並び、それ以外は含
+        // まれない。
         assertThat(commands(session, "settleRun")).as("each run settled once")
                 .containsExactly(first + ":3", second + ":3", third + ":3", inserted + ":3");
         request("DELETE", "/v1/agent-automations/" + id, null, "fg11e-list-retire", 202);
@@ -1250,6 +1412,7 @@ class HostedAutomationFaultGatesIT {
     }
 
     // A manual run of the definition, once its run has settled completed.
+    // 定義を手動実行し、その実行が completed で確定するのを待ったもの。
     private String completedRun(String scheduleId, String key) throws Exception {
         String run = request("POST", "/v1/agent-automations/" + scheduleId + "/runs", null, key, 202).path("id")
                 .asText();
@@ -1264,6 +1427,7 @@ class HostedAutomationFaultGatesIT {
     }
 
     // The public task of the Session's only automation run.
+    // この Session に一つだけある自動処理の実行に対応する公開タスク。
     private String automationTask(String session) throws Exception {
         JsonNode tasks = request("GET", "/v1/agents/sessions/" + session + "/tasks", null, null, 200);
         assertThat(tasks.path("data")).as("one task").hasSize(1);
@@ -1275,6 +1439,8 @@ class HostedAutomationFaultGatesIT {
     // Pages the task's events one at a time from {@code after} into
     // {@code into}, and answers the cursor the last page handed back. A page
     // that hands back the cursor it was read from would page forever.
+    // タスクのイベントを after から一件ずつページ取得して into に追加し、最終ページが返したカーソルを
+    // 返す。読み取りに使ったカーソルと同じものをページが返すと、ページ取得が永久に進まない。
     private String taskEvents(String session, String task, String after, List<JsonNode> into) throws Exception {
         String cursor = after;
         while (true) {
@@ -1292,6 +1458,8 @@ class HostedAutomationFaultGatesIT {
 
     // The task's committed events, each as its sequence and then exactly what
     // the public read serves for it.
+    // タスクのコミット済みイベント。それぞれシーケンス番号に続いて、公開の読み取り側が受け取る内容を
+    // そのまま並べる。
     private List<String> taskLedger(String session, String task) {
         return jdbc.query("SELECT sequence_id, event_type, gmt_create, state, runtime_state FROM ma_public_event"
                 + " WHERE tenant_id = ? AND session_id = ? AND stream_kind = 'TASK' AND stream_id = ?"
@@ -1305,6 +1473,10 @@ class HostedAutomationFaultGatesIT {
     // so the cursor's format is witnessed independently of the code under
     // test. A cursor outside that format fails here: falling back to its
     // decoded text would accept one that decodes to a bare sequence.
+    // 公開されたイベントを台帳行として表す。シーケンス番号は、ストアのエンコーダーで再生成せず、
+    // 実際に返されたカーソルをここでデコードして得る。こうしてテスト対象のコードから独立にカーソルの
+    // 形式を検証する。所定の形式から外れていれば失敗させる。デコード済みテキストで代用すると、
+    // 単なるシーケンス番号しか含まないカーソルを通してしまう。
     private String servedTaskEvent(JsonNode event) {
         String cursor = new String(Base64.getUrlDecoder().decode(event.path("cursor").asText()),
                 StandardCharsets.US_ASCII);
@@ -1320,6 +1492,7 @@ class HostedAutomationFaultGatesIT {
     }
 
     // The Session stream's committed public events, as its frames name them.
+    // Session ストリームのコミット済み公開イベントを、フレームで示される形式で返す。
     private List<String> sessionLedger(String session) {
         return jdbc.queryForList("SELECT CONCAT(sequence_id, ' ', CAST(event_id AS CHAR), ' ', event_type) FROM"
                 + " ma_public_event WHERE tenant_id = ? AND session_id = ? AND stream_kind = 'SESSION' AND"
@@ -1328,6 +1501,8 @@ class HostedAutomationFaultGatesIT {
 
     // The ledger once every Runtime warm a Turn started has reported: the
     // result lands asynchronously and can follow the Turn's completion.
+    // Turn が開始したすべての Runtime ウォームアップから報告を受けた後の台帳。結果は非同期で届き、
+    // Turn の完了より後になることがある。
     private List<String> settledSessionLedger(String session) {
         AtomicReference<List<String>> settled = new AtomicReference<>();
         waiting().atMost(Duration.ofSeconds(60)).until(() -> {
@@ -1343,6 +1518,9 @@ class HostedAutomationFaultGatesIT {
     // One client of a Session's public event stream. It owns its HttpClient,
     // so abort cuts the connection mid-stream the way a lost client does;
     // frames is everything it read.
+    // Session の公開イベントストリームのクライアント一つ。自身の HttpClient を所有し、
+    // 中断時はクライアントを失った場合と同様にストリームの途中で接続を切る。読み取ったすべてのフレーム
+    // は frames に保持する。
     private final class SessionStream {
         private final List<JsonNode> frames = new CopyOnWriteArrayList<>();
         private final AtomicReference<Throwable> failure = new AtomicReference<>();
@@ -1366,6 +1544,8 @@ class HostedAutomationFaultGatesIT {
 
         // Each frame's SSE id and event name must be its own sequence and
         // type: a resync frame, which carries no id, fails the reader here.
+        // 各 SSE フレームの id とイベント名には、そのフレーム自身のシーケンス番号と種別が必要である。
+        // id を持たない再同期フレームがあれば、ここで読み取りを失敗させる。
         private void read(InputStream body) {
             try (BufferedReader lines = new BufferedReader(new InputStreamReader(body, StandardCharsets.UTF_8))) {
                 String id = null;
@@ -1425,6 +1605,11 @@ class HostedAutomationFaultGatesIT {
     // One method per arm keeps a stall in one arm inside its own ceiling. The
     // selector keeps the meaning it has for fg11b and fg11c: unset runs every
     // arm, and naming one runs only that one.
+    // FG11f。ウェイクのターンが生成した Shell 出力を取得・公開し、テストでは実際のオブジェクト書き込み
+    // に障害を発生させる。ストアはオブジェクトの再書き込みも Shell の再実行もしないので、ストアにない
+    // 再試行を仮定せず、実際に保持された内容を検査する。分岐ごとにメソッドを設け、一つが停止してもその
+    // 分岐の待機上限内に収める。ケースの選択は fg11b や fg11c と同じく、未指定ならすべて、名前を指定す
+    // ればその分岐だけを実行する。
     @Test
     @Timeout(600)
     void fg11fPublicationFailsBeforeWriteOnMySql() throws Exception {
@@ -1455,6 +1640,8 @@ class HostedAutomationFaultGatesIT {
                 "tools", List.of(Map.of("type", "hosted_profile", "profile", "hosted-workspace-shell/1")),
                 // A Shell definition must start with an asking policy (#13271);
                 // the case answers the wake turn's permission request below.
+                // Shell を使う定義は確認を求めるポリシーで開始する必要がある（#13271）。
+                // 後続のテストでウェイクのターンから届く許可要求に応答する。
                 "permission_policy", Map.of("approval_mode", "default")), "fg11f-definition", 202)
                 .path("id").asText();
         String session = request("POST", "/api/agent/web-shell/v1/sessions/create", Map.of(
@@ -1474,6 +1661,8 @@ class HostedAutomationFaultGatesIT {
                 definition(session, "FG11F_SHELL", "* * * * *"), "fg11f-base", 202).path("id").asText();
         // The wake turn asks for permission before it runs the Shell; answer it
         // the way an operator would for as long as this case needs.
+        // ウェイクのターンは Shell の実行前に許可を求める。このケースが必要とする間、運用者と同じように
+        // 応答する。
         java.util.Set<String> answeredActions = ConcurrentHashMap.newKeySet();
         Thread approver = Thread.ofVirtual().start(() -> {
             for (int attempt = 0; attempt < 240 && !Thread.currentThread().isInterrupted(); attempt++) {
@@ -1500,6 +1689,7 @@ class HostedAutomationFaultGatesIT {
                     return;
                 } catch (Exception transientFailure) {
                     // The action may not exist yet; keep polling.
+                    // Action がまだ作成されていない場合があるので、ポーリングを続ける。
                 }
             }
         });
@@ -1516,10 +1706,14 @@ class HostedAutomationFaultGatesIT {
                 + " WHERE tenant_id = ? AND operation_kind = 'OBJECT_PUT'", String.class, tenant);
         // The injected fault must have fired. Without this a dropped injection
         // leaves an ordinary publication that passes every other assertion.
+        // 設定した障害が実際に発生したことを確認する。これを検査しないと、障害が発生しなかった通常の公開
+        // でも他のアサーションはすべて通る。
         assertThat(publicationFaultsSeen.get()).as("the injected fault fired").isGreaterThanOrEqualTo(1);
         if ("drop-ack-after-write".equals(arm)) {
             // The lost ack is transient: the store reconciles by reading the
             // object back and settles the put exactly once.
+            // 受領確認の消失は一時的である。ストアはオブジェクトを読み戻して照合し、PUT を一度だけ確定
+            // する。
             assertThat(puts).as("the lost ack reconciles to settled puts").isNotEmpty()
                     .allMatch("RETURNED"::equals);
             assertThat(physicalPuts).as("each object was written exactly once").isNotEmpty()
@@ -1531,6 +1725,10 @@ class HostedAutomationFaultGatesIT {
             // The store also writes its envelope beside the payload, so count
             // only the chunks that carry this run's own bytes: a same-sized
             // placeholder would leave nothing to count.
+            // Shell は公開上限 4 MiB に対して 2 MiB 分の a を書く。保持されたチャンクの合計が正確に 2 MiB
+            // であり、同サイズの代替データでなくこの実行自身のバイト列であることを確認する。
+            // ストアはペイロードと別にエンベロープも書くので、集計するのはこの実行のバイト列を格納している
+            // チャンクだけである。同サイズの代替データなら対象は 0 件になる。
             java.util.List<byte[]> captured = publicationObjects.values().stream()
                     .filter(bytes -> bytes.length >= 64 * 1024)
                     .filter(bytes -> {
@@ -1561,6 +1759,11 @@ class HostedAutomationFaultGatesIT {
     // probe ran replays the Broker's receipt instead of running it again. The
     // probe scripts log every execution to a file beside them, so the number of
     // executions is read from the Workspace, not inferred.
+    // FG11g。定義のゲート検査は実行を取得する前に Workspace の Runtime で各発火の可否を決める
+    // （docs/design/2026-10-22-managed-automation-gate.md）。無出力なら Session を起動せず、出力があれ
+    // ばその内容を添付して一度だけ起動する。失敗は定義に計上する。検査後の応答が失われても再実行せず、
+    // Broker の受領記録を再生する。各スクリプトは自身の隣に置いたファイルに毎回の実行を記録するため、
+    // 実行回数は推測せず Workspace から読み取れる。
     @Test
     @Timeout(600)
     void fg11gGateProbesDecideEveryFireOnMySql() throws Exception {
@@ -1595,6 +1798,9 @@ class HostedAutomationFaultGatesIT {
     // quiet-never-wakes: two slots of a gate that prints nothing leave two
     // skipped/gate_quiet rows, one probe execution each, no run record and no
     // model prompt; the definition reports the quiet streak.
+    // quiet-never-wakes。何も出力しないゲートで 2 回の予定がともに skipped/gate_quiet になり、
+    // それぞれの検査実行は一度、実行レコードとモデルへのプロンプトは 0 件になる。定義には無出力の連続
+    // 回数が表示される。
     private Clocked gateQuietNeverWakes() throws Exception {
         String session = createShellSession("gate-quiet");
         String gate = gateScript("fg11g-quiet", "exit 0");
@@ -1625,6 +1831,8 @@ class HostedAutomationFaultGatesIT {
     // output-wakes-once: the probe prints on its second execution only; the
     // first slot is quiet, the second fires one run whose model prompt carries
     // the output as data, and nothing fires twice for that occurrence.
+    // output-wakes-once。検査が出力を返すのは 2 回目だけ。最初の予定は無出力で、二番目に一つだけ実行が
+    // 発火し、モデルへのプロンプトに出力をデータとして含める。その予定で二度発火するものはない。
     private Clocked gateOutputWakesOnce() throws Exception {
         String session = createShellSession("gate-output");
         String gate = gateScript("fg11g-output",
@@ -1654,6 +1862,9 @@ class HostedAutomationFaultGatesIT {
     // the Harness's fire_run reply is dropped after the run committed. The
     // re-driven call replays the committed run: one probe execution for that
     // slot, one claim, one dispatch, one model prompt.
+    // lost-reply-after-delivery。検査は初回に出力し、実行のコミット後に Harness の fire_run の応答が失
+    // われる。再度の呼び出しはコミット済みの実行を再生し、その予定での検査、取得、ディスパッチ、
+    // モデルへのプロンプトはそれぞれ一度だけである。
     private Clocked gateLostReplyAfterDelivery() throws Exception {
         String session = createShellSession("gate-lost-after");
         String gate = gateScript("fg11g-lost-after",
@@ -1672,6 +1883,7 @@ class HostedAutomationFaultGatesIT {
             assertThat(rows.get(0)).as("the first slot is the delivered one")
                     .containsEntry("occurrence_key", key).containsEntry("outcome", "fired");
             // The dropped reply cost no second execution: one probe per slot.
+            // 再生で受領結果を引き継ぐため、応答が失われても検査は各予定につき一度だけである。
             assertThat(executions("fg11g-lost-after")).isEqualTo(rows.size());
             request("DELETE", "/v1/agent-automations/" + id, null, "fg11g-lost-after-retire", 202);
         };
@@ -1680,6 +1892,8 @@ class HostedAutomationFaultGatesIT {
     // failing-gate: a probe that exits 1 withholds every slot as gate_failed,
     // carries its exit and its stderr tail in last_error, grows the
     // definition's failure streak, and never commits a run.
+    // failing-gate。終了コード 1 の検査はすべての予定を gate_failed として見送り、last_error
+    // に終了コードと標準エラーの末尾を記録する。定義の連続失敗回数は増え、実行はコミットしない。
     private Clocked gateFailing() throws Exception {
         String session = createShellSession("gate-failing");
         String gate = gateScript("fg11g-failing", "echo nope >&2; exit 1");
@@ -1709,6 +1923,8 @@ class HostedAutomationFaultGatesIT {
     // lost-reply-before-claim: a quiet probe's fire_run reply is dropped. The
     // re-driven call reads the Broker's receipt of the first execution, so the
     // slot still settles quiet after exactly one execution.
+    // lost-reply-before-claim。無出力の検査の fire_run 応答が失われる。再度の呼び出しは最初の検査
+    // に対する Broker の受領記録を読むため、検査を一度だけ実行して予定は無出力として確定する。
     private Clocked gateLostReplyBeforeClaim() throws Exception {
         String session = createShellSession("gate-lost-before");
         String gate = gateScript("fg11g-lost-before", "exit 0");
@@ -1728,6 +1944,7 @@ class HostedAutomationFaultGatesIT {
                     .as("the slot was asked twice, once dropped").hasSize(2)
                     .filteredOn(Operation::dropped).hasSize(1);
             // The replay read the receipt: the script ran once for that slot.
+            // 再生時は受領記録を読んだので、この予定に対するスクリプトの実行回数は一度だけである。
             assertThat(executions("fg11g-lost-before")).isEqualTo(decidedSlots(id).size());
             assertThat(jdbc.queryForList("SELECT record_id FROM ma_session_record WHERE tenant_id = ?"
                     + " AND session_id = ? AND domain = 'automation_run'", String.class, tenant, session))
@@ -1736,7 +1953,10 @@ class HostedAutomationFaultGatesIT {
         };
     }
 
-    /** A public Shell Session on the Workspace, warmed by one Turn, the way the publication arm boots. */
+    /** A public Shell Session on the Workspace, warmed by one Turn, the way the publication arm boots.
+     * 公開テストと同じ手順で起動し、一つの Turn でウォームアップした Workspace 上の公開 Shell
+     * Session。
+     */
     private String createShellSession(String name) throws Exception {
         String definition = request("POST", "/v1/agents", Map.of(
                 "model", Map.of(),
@@ -1761,7 +1981,9 @@ class HostedAutomationFaultGatesIT {
         return session;
     }
 
-    /** A probe script in the Session's directory that logs each execution, then runs `body`. */
+    /** A probe script in the Session's directory that logs each execution, then runs `body`.
+     * Session のディレクトリに置く検査スクリプト。実行のたびに記録を残してから body を実行する。
+     */
     private String gateScript(String name, String body) throws IOException {
         Path child = temporary.resolve("workspace-0").resolve("child");
         Files.writeString(child.resolve(name + ".sh"), "#!/bin/sh\necho run >> " + name + ".log\n" + body + "\n");
@@ -1789,7 +2011,9 @@ class HostedAutomationFaultGatesIT {
         waiting().atMost(Duration.ofSeconds(200)).until(() -> decidedSlots(scheduleId).size() >= count);
     }
 
-    /** The first scheduled occurrence that settled with `outcome`, waiting past quiet ones. */
+    /** The first scheduled occurrence that settled with `outcome`, waiting past quiet ones.
+     * 無出力の予定があればその先まで待ち、指定の outcome で確定した最初の定期実行予定を返す。
+     */
     private Map<String, Object> awaitOccurrenceWith(String scheduleId, String outcome) {
         AtomicReference<Map<String, Object>> found = new AtomicReference<>();
         waiting().atMost(Duration.ofSeconds(240)).until(() -> {
@@ -1836,6 +2060,7 @@ class HostedAutomationFaultGatesIT {
 
     // FG11d slice 2: a public TASK_CANCEL stops only the run it names; the
     // definition and its future slots survive.
+    // FG11d スライス 2。公開の TASK_CANCEL は指定した実行だけを停止し、定義と今後の予定を残す。
     @Test
     @Timeout(600)
     void fg11dCancelStopsOnlyTheTargetRunOnMySql() throws Exception {
@@ -1850,6 +2075,8 @@ class HostedAutomationFaultGatesIT {
         // The public task id is the projection's, not the run record id. The
         // listing is newest-first; pin the kind so a later task cannot silently
         // take the cancel.
+        // 公開タスク ID は実行レコードの ID ではなく射影の ID である。一覧は新しい順なので、後から追加さ
+        // れた別タスクを誤ってキャンセルしないよう種別も確認する。
         JsonNode tasks = request("GET", "/v1/agents/sessions/" + session + "/tasks", null, null, 200);
         JsonNode task = tasks.path("data").path(0);
         assertThat(task.path("kind").asText()).as("the newest task is the run's").isEqualTo("automation_run");
@@ -1859,6 +2086,8 @@ class HostedAutomationFaultGatesIT {
                 "fg11d-cancel-task", 202);
         // The parked model is the hold point: the turn cannot run, so the cancel
         // wins and the run settles cancelled before the model is released.
+        // 保留しているモデルでターンの進行が止まるので、モデルを解放する前にキャンセルが先に処理され、
+        // 実行が cancelled で確定する。
         waiting().atMost(Duration.ofSeconds(120)).untilAsserted(() -> assertThat(runState(run))
                 .as("the target run is cancelled").isEqualTo("cancelled"));
         assertThat(request("GET", "/v1/agents/sessions/" + session + "/tasks/" + taskId, null, null, 200)
@@ -1881,6 +2110,10 @@ class HostedAutomationFaultGatesIT {
     // `skipped` for `definition_retired` with no attempt, no run, no Turn. A claim
     // already held at `intent` is a different branch — the Harness cancels it on
     // its own, which the CLI-side session case pins; this lane does not reach it.
+    // FG11d。Harness が受け入れる前にリレーで発火を保留し、発生予定はあるが実行がない状態で定義を廃止
+    // する。廃止処理自身が発生予定を確定し、復旧スイープに残さない。結果は definition_retired による
+    // skipped で、試行・実行・Turn はいずれもない。intent の時点で取得済みなら別分岐で、Harness
+    // 自身がキャンセルする。これは CLI 側の Session テストで検証し、この経路からは到達しない。
     @Test
     @Timeout(600)
     void fg11dRetireAtIntentSettlesTheClaimOnMySql() throws Exception {
@@ -1893,6 +2126,9 @@ class HostedAutomationFaultGatesIT {
         // The manual fire blocks while parked, so it cannot run on this thread.
         // Its answer crosses threads as data: an assertion raised inside the
         // thread would be swallowed, and the case would then accept any status.
+        // 保留中の手動発火はブロックするため、このスレッドで実行できない。応答はデータとしてスレッド間で
+        // 受け渡す。別スレッド内でアサーションを投げても握りつぶされ、どのステータスでもケースが合格して
+        // しまうためである。
         AtomicReference<HttpResponse<String>> answered = new AtomicReference<>();
         AtomicReference<Throwable> lost = new AtomicReference<>();
         Thread manual = Thread.ofVirtual().start(() -> {
@@ -1912,6 +2148,8 @@ class HostedAutomationFaultGatesIT {
         // Retire and the fire race: the retire either refuses the fire outright or
         // wins after admission. Any other answer is a defect, so nothing here may
         // absorb it.
+        // 廃止と発火が競合した場合、廃止が発火を最初から拒否するか、受け入れた後に廃止が先に成立する。
+        // それ以外は不具合なので、ここで応答を握りつぶさない。
         assertThat(answer.statusCode()).as("the fire is admitted or refused: %s", answer.body())
                 .isIn(202, 409);
         if (answer.statusCode() == 409) {
@@ -1936,6 +2174,9 @@ class HostedAutomationFaultGatesIT {
     // today's behaviour rather than changing it; later slots reach the same
     // admission refusal while the definition stays live, which the reason line
     // tells apart from a retirement.
+    // FG11d。有効な定義を持つ Session をクローズすると、次の予定が session_not_active により skipped
+    // と記録され、モデルの Turn は発生しない。現行の動作を検証し、挙動は変えない。定義が有効なまま後続
+    // の予定も同じ理由で拒否されるので、記録された理由で廃止と区別できる。
     @Test
     @Timeout(600)
     void fg11dClosedSessionSkipsTheNextSlotOnMySql() throws Exception {
@@ -1946,6 +2187,9 @@ class HostedAutomationFaultGatesIT {
         // the setup window would otherwise let the definition fire while the
         // Session is still active, and that prompt would outlive the close and
         // redden the final assertion for the wrong reason.
+        // Session が閉じるまでスキャナーを保留する。準備中に分境界を迎えて定義が稼働中の Session
+        // で発火すると、そのプロンプトがクローズ後まで残り、別の理由で最後のアサーションが失敗して
+        // しまう。
         scannerHold = SchedulerHold.hold(spring.getBean("managedAutomationScheduler",
                 ThreadPoolTaskScheduler.class), Duration.ofSeconds(30));
         String id = request("POST", "/v1/agent-automations",
@@ -1956,6 +2200,7 @@ class HostedAutomationFaultGatesIT {
                 "/v1/agents/sessions/" + session + "/operations/" + close, null, null, 200)
                 .path("status").asText()).as("the close completes").isEqualTo("completed"));
         // The close is what decides the slot's fate, so the scanner starts here.
+        // 予定の結果を決めるのはクローズなので、その完了後のここからスキャナーを起動する。
         scannerHold.countDown();
         assertThat(awaitOccurrence(id, "skipped")).as("the skip names the closed Session")
                 .containsEntry("reason", "session_not_active");
@@ -1968,6 +2213,9 @@ class HostedAutomationFaultGatesIT {
     // `409 turn_active`, so an automation input queued behind that turn is
     // decided by the turn rather than by the close attempt — the refusal is what
     // this arm can pin, because no close ever reaches the queue.
+    // FG11d。進行中のターンはクローズで中断できず、Session は 409 turn_active を返す。
+    // そのターンの後ろで待つ自動処理入力を決定するのはターン自身で、クローズの試行ではない。
+    // クローズはキューには到達しないため、この分岐で実証できるのは拒否応答である。
     @Test
     @Timeout(600)
     void fg11dCloseIsRefusedWhileATurnIsActiveOnMySql() throws Exception {
@@ -1977,6 +2225,7 @@ class HostedAutomationFaultGatesIT {
         String id = request("POST", "/v1/agent-automations",
                 definition(session, "FG11A_HOLD", "0 0 1 1 *"), "fg11d-active-base", 202).path("id").asText();
         // The fire parks on the model, so the Session carries an active turn.
+        // 発火はモデルの応答待ちで保留されるため、Session には実行中のターンがある。
         request("POST", "/v1/agent-automations/" + id + "/runs", null, "fg11d-active-held", 202);
         waiting().atMost(Duration.ofSeconds(60)).until(() -> modelPrompts.stream()
                 .anyMatch(prompt -> prompt.contains("manual:fg11d-active-held")));
@@ -1991,6 +2240,9 @@ class HostedAutomationFaultGatesIT {
     // FG11d: a retry under the same key reuses the run it already created. The
     // second POST answers that run, records no second occurrence and starts no
     // second Turn, so a client retrying a lost answer cannot double the work.
+    // FG11d。同じキーで再試行すると既存の実行を再利用する。2 回目の POST はその実行を返し、
+    // 二つ目の予定の記録も、二つ目の Turn の開始もしない。応答消失後のクライアントの再試行で作業が二重
+    // にならない。
     @Test
     @Timeout(600)
     void fg11dRetriedFireReusesItsRunOnMySql() throws Exception {
@@ -2005,6 +2257,8 @@ class HostedAutomationFaultGatesIT {
         assertThat(second).as("the retry answers the run it already made").isEqualTo(first);
         // The fire commits asynchronously: wait for the occurrence and for the
         // Turn it starts before judging what the retry did not add.
+        // 発火は非同期にコミットされる。再試行で何も追加されなかったと判定する前に、発生予定とそこから
+        // 起動した Turn を待つ。
         waiting().atMost(Duration.ofSeconds(60)).untilAsserted(() -> assertThat(jdbc.queryForList(
                 "SELECT occurrence_key FROM ma_schedule_occurrence WHERE tenant_id = ? AND schedule_id = ?",
                 String.class, tenant, id)).as("one occurrence").hasSize(1));
@@ -2019,6 +2273,8 @@ class HostedAutomationFaultGatesIT {
     // arrives after the run settled is refused with
     // `409 task_action_unavailable`, and neither the run nor its occurrence is
     // rewritten.
+    // FG11d。自力で完了した実行は結果を保持する。確定後に来たキャンセルは 409 task_action_unavailable
+    // で拒否し、実行も発生予定も書き換えない。
     @Test
     @Timeout(600)
     void fg11dSettledRunKeepsItsOutcomeOnMySql() throws Exception {
@@ -2040,6 +2296,8 @@ class HostedAutomationFaultGatesIT {
         // The refusal is the projection's "does not accept a cancellation now",
         // not `task_already_settled`: the settled task is no longer a cancel
         // target at all, so the coordinator never reaches its terminal branch.
+        // 拒否は射影が示す「現在キャンセルを受け付けない」であり、task_already_settled ではない。
+        // 確定済みタスクはもはやキャンセル対象でなく、コーディネーターの終端分岐に到達しない。
         assertThat(refused.body()).as("the refusal names the closed window")
                 .contains("task_action_unavailable");
         assertThat(runState(run)).as("the run keeps its own outcome").isEqualTo("completed");
@@ -2052,6 +2310,8 @@ class HostedAutomationFaultGatesIT {
     // FG11d: retrying a cancel under the same key reuses its operation. The
     // second request answers the already-cancelled task, records nothing new and
     // starts no Turn.
+    // FG11d。同じキーでキャンセルを再試行すると同じ操作を再利用する。2 回目の要求はキャンセル済みの
+    // タスクを返し、何も追加で記録せず、Turn も開始しない。
     @Test
     @Timeout(600)
     void fg11dCancelRetryReusesItsOperationOnMySql() throws Exception {
@@ -2075,6 +2335,9 @@ class HostedAutomationFaultGatesIT {
         // answer has to say so: same operation, the task it names, and the
         // replay flag. Without them "reuses its operation" would rest on the run
         // state alone, which a second operation could also have produced.
+        // 再試行はコミット済みのキャンセルを再利用して二重に処理しない。応答に同じ操作、その対象タスク、
+        // 再生フラグが含まれることを確認する。これらがなければ操作の再利用を実行状態だけで判断することに
+        // なるが、別の操作でも同じ状態になり得る。
         JsonNode second = request("POST", "/v1/agents/sessions/" + session + "/tasks/" + taskId + "/cancel",
                 null, "fg11d-cancel-retry", 202);
         assertThat(first.path("id").asText()).as("the first cancel commits an operation").isNotEmpty();
@@ -2098,6 +2361,10 @@ class HostedAutomationFaultGatesIT {
     // pins the answer rather than which arm produced it — so the queue the
     // cancellation matrix would cancel never forms: the refusal is recorded
     // where an occurrence would go, no run commits behind it and no Turn starts.
+    // FG11d。この定義のターンをすでに実行中の Session には、二つ目の手動発火は加われず、overlap
+    // で拒否される。未完了 Turn と定義の重複ポリシーはいずれも同じ理由を返すため、このケースは応答を
+    // 検査し、どちらの分岐が返したかまでは決めない。したがってキャンセルする入力キューはできず、
+    // 予定の記録先に拒否が記録されるだけで、後続の実行も Turn も開始しない。
     @Test
     @Timeout(600)
     void fg11dSecondFireIsRefusedWhileTheFirstRunsOnMySql() throws Exception {
@@ -2114,6 +2381,11 @@ class HostedAutomationFaultGatesIT {
         // open here — createSession's warm turn has already completed. Every
         // admission arm answers the same reason, so this cell cannot tell them
         // apart, and it does not pin the open-Turn guard.
+        // モデルを保留すると最初の実行が終端に達せず、countActive にも見える。このケースでは実行中 1
+        // 件で定義既定の skip ポリシー（AutomationScanner の件数判定）が拒否する。未完了 Turn
+        // の判定は公開の ma_turn 行だけを読み、createSession のウォームアップ用 Turn はすでに完了して
+        // いるので該当しない。いずれの受け入れ分岐も同じ理由を返すため、このケースでは両者を識別できず、
+        // 未完了 Turn のガードは検証していない。
         waiting().atMost(Duration.ofSeconds(60)).until(() -> modelPrompts.stream()
                 .anyMatch(prompt -> prompt.contains("manual:fg11d-second-first")));
         HttpResponse<String> refused = send("POST", "/v1/agent-automations/" + id + "/runs", null,
@@ -2143,6 +2415,10 @@ class HostedAutomationFaultGatesIT {
     // to completion — the cancelled turn does not leave the Session wedged, and
     // the definition stays `live`. A scheduled future slot is outside this arm:
     // the definition's cron never comes due inside it.
+    // FG11d。キャンセルは指定した実行だけを停止し、Session は使用可能なままになる。対象が cancelled
+    // で確定すると、次の手動発火は受け入れられて完了する。キャンセルしたターンが Session を停止させる
+    // ことはなく、定義も live のままである。このケースの期間内では定義の cron の期日が来ないため、
+    // 将来の定期実行は検証対象外である。
     @Test
     @Timeout(600)
     void fg11dSiblingRunSurvivesACancelOnMySql() throws Exception {
@@ -2163,6 +2439,8 @@ class HostedAutomationFaultGatesIT {
                 .as("the target run is cancelled").isEqualTo("cancelled"));
         // The cancelled turn's model call is still in flight; releasing it must
         // not revive the run, and the Session has to admit what comes next.
+        // キャンセルされたターンのモデル呼び出しはまだ進行中である。これを解放しても実行は復活せず、
+        // Session は次の要求を受け入れられなければならない。
         heldModel.countDown();
         String sibling = request("POST", "/v1/agent-automations/" + id + "/runs", null, "fg11d-iso-sibling", 202)
                 .path("id").asText();
@@ -2176,6 +2454,9 @@ class HostedAutomationFaultGatesIT {
         // the (tenant, schedule, occurrence_key) primary key — `deferOccurrence`
         // bumps `attempts` — so it leaves the count alone and is caught by the
         // attempts assertion instead.
+        // 関連するキャンセルの各ケースで発生予定の台帳も確認する。行数だけで検出できるのは余計な三つ目の
+        // キーである。特定のキーを再処理する場合は主キー (tenant, schedule, occurrence_key) の行を
+        // UPDATE し、deferOccurrence が attempts を増やす。行数は変わらないため、試行回数で検出する。
         Map<String, Object> cancelled = jdbc.queryForMap("SELECT outcome, attempts FROM"
                 + " ma_schedule_occurrence WHERE tenant_id = ? AND schedule_id = ? AND occurrence_key = ?",
                 tenant, id, "manual:fg11d-iso-first");
@@ -2209,6 +2490,13 @@ class HostedAutomationFaultGatesIT {
     // queued run is a different matter: measured here, a task cancel is accepted and
     // the run stays `running`, because the queue is settled by the turn, not by the
     // cancel. That arm stays open in the record.
+    // FG11d。公開インターフェースで入力がキューに入る分岐に到達できることを示す、設計記録が参照する
+    // ケース。queue_one は最初の実行中も二つ目の手動発火を受け入れる。未完了 Turn の判定は公開の
+    // ma_turn 行のみを読むが、自動処理のウェイクターンはジャーナル側にあるため、この判定は発動しない。
+    // 二つ目の実行がコミットされても入力は保留中のターンの後ろで待ち、その予定のプロンプトは現れない。
+    // キューにある実行のキャンセルについては、タスクのキャンセルが受け入れられても実行は running
+    // のままと観測された。キューの結果を決めるのはターンで、キャンセルではない。この分岐は設計記録上も
+    // 未解決である。
     @Test
     @Timeout(600)
     void fg11dQueueOneAdmitsASecondFireOnMySql() throws Exception {
@@ -2225,6 +2513,8 @@ class HostedAutomationFaultGatesIT {
                 .anyMatch(prompt -> prompt.contains("manual:fg11d-queue-active")));
         // queue_one admits at one active run, so this fire commits its own run whose
         // input waits behind the parked turn: no second prompt may appear.
+        // queue_one は実行中 1 件のときにも受け入れるため、この発火は独自の実行をコミットし、その入力は
+        // 保留中のターンの後ろで待つ。二つ目のプロンプトが現れてはいけない。
         String queued = request("POST", "/v1/agent-automations/" + id + "/runs", null,
                 "fg11d-queue-second", 202).path("id").asText();
         assertThat(queued).as("the queued fire commits its own run").isNotEqualTo(active);
@@ -2233,6 +2523,8 @@ class HostedAutomationFaultGatesIT {
                 .isNotIn("cancelled", "completed", "failed");
         // The parked turn, not the overlap arm, is what holds the queued input, so this
         // is an observation over a dwell rather than an attribution to `queue_one`.
+        // 入力を待たせているのは重複判定ではなく保留中のターンなので、一定時間の観測結果として扱い、
+        // queue_one 自体の効果とは断定しない。
         waiting().atMost(Duration.ofSeconds(2)).during(Duration.ofMillis(1500))
                 .until(() -> modelPrompts.stream().noneMatch(
                         prompt -> prompt.contains("manual:fg11d-queue-second")));
@@ -2261,12 +2553,16 @@ class HostedAutomationFaultGatesIT {
             // other account can read: the publication arms need it for a public
             // Shell Session, and the Workspace lifecycle arm needs it before a
             // close can be admitted.
+            // 永続的なローカルプロセス方式は、他のアカウントから読める Runtime 状態ディレクトリを拒否
+            // する。公開のケースは公開 Shell Session のためにこの方式を使い、Workspace ライフサイクルの
+            // ケースではクローズを受け入れる前に必要となる。
             Files.setPosixFilePermissions(temporary.resolve("broker"),
                     java.nio.file.attribute.PosixFilePermissions.fromString("rwx------"));
         }
         Path root = Files.createDirectory(temporary.resolve("workspace-0"));
         Files.createDirectory(root.resolve("child"));
         // Keep the initialized root's mtime distinct from its birth time without sleeping.
+        // sleep を使わず、初期化済みルートの更新時刻と作成時刻を区別できるようにする。
         Files.setLastModifiedTime(root, FileTime.fromMillis(1));
         port = reservePort();
         harnessPort = reservePort();
@@ -2314,11 +2610,14 @@ class HostedAutomationFaultGatesIT {
             @Override
             public boolean after(HostedLifecycleRelay.Request request, int status) {
                 // The relay copies the exchange's headers, whose names it normalizes.
+                // リレーはリクエストと応答のやり取りからヘッダーをコピーし、その名前を正規化する。
                 List<String> key = request.headers().entrySet().stream()
                         .filter(header -> header.getKey().equalsIgnoreCase("Idempotency-Key"))
                         .flatMap(header -> header.getValue().stream()).toList();
                 String wanted = publicDrop.get();
                 // compareAndSet compares identity, so it is handed the armed instance itself.
+                // compareAndSet はオブジェクトの同一性を比較するため、あらかじめ設定したインスタンスそのもの
+                // を渡す。
                 return status != 202 || wanted == null || !key.contains(wanted)
                         || !publicDrop.compareAndSet(wanted, null);
             }
@@ -2328,6 +2627,9 @@ class HostedAutomationFaultGatesIT {
     // Records each journal commit the Harness sends the store, by command id, and closes the
     // connection without the store's answer for the armed one: the store committed it, and the
     // Harness never reads that it did.
+    // Harness がストアに送る各ジャーナルコミットをコマンド ID ごとに記録する。対象に指定したものは
+    // ストアの応答を返さずに接続を閉じるため、ストアはコミット済みでも Harness はその事実を読み取ら
+    // ない。
     private boolean storeAnswered(HostedLifecycleRelay.Request request, int status) throws Exception {
         if (!"POST".equals(request.method()) || !request.path().contains("/transactions:commit")) {
             return true;
@@ -2341,6 +2643,8 @@ class HostedAutomationFaultGatesIT {
 
     // Parks the armed journal commit before the store sees it, then drops it: the Harness that
     // sent it is killed while it waits, and the revision never commits.
+    // 対象のジャーナルコミットをストアに届く前に保留して破棄する。待機中に送信元の Harness が停止する
+    // ため、そのリビジョンはコミットされない。
     private boolean storeHeld(HostedLifecycleRelay.Request request) throws Exception {
         if (!"POST".equals(request.method()) || !request.path().contains("/transactions:commit")) {
             return true;
@@ -2358,6 +2662,7 @@ class HostedAutomationFaultGatesIT {
 
     // Parks the first automation operation a hold rule matches until its case releases it, then
     // forwards it.
+    // 保留規則に最初に一致する自動処理操作を、ケースが解放するまで待機させてから転送する。
     private boolean held(HostedLifecycleRelay.Request request) throws Exception {
         if (!"POST".equals(request.method()) || !request.path().endsWith(OPERATIONS)) {
             return true;
@@ -2375,6 +2680,8 @@ class HostedAutomationFaultGatesIT {
 
     // Records each automation operation and drops the reply of the first one an armed rule
     // matches: the Harness answered, the connection closes, Spring never reads the 202.
+    // すべての自動処理操作を記録し、設定した規則に最初に一致した応答を破棄する。Harness は応答済みだが
+    // 接続が閉じるため、Spring は 202 を受け取らない。
     private boolean relayed(HostedLifecycleRelay.Request request, int status) throws Exception {
         if (!"POST".equals(request.method()) || !request.path().endsWith(OPERATIONS)) {
             return true;
@@ -2436,6 +2743,8 @@ class HostedAutomationFaultGatesIT {
             // Workspace Shell refuses the server default of yolo; the session
             // still runs yolo from its definition, so the wake turn needs no
             // approval round-trip.
+            // Workspace の Shell はサーバー既定の yolo を拒否する。この Session は自身の定義に基づいて
+            // yolo で実行するため、ウェイクのターンでは承認要求の往復を必要としない。
             arguments.add("--qwen.managed-agent.harness.approval-mode=default");
         } else if (shellSessions) {
             arguments.add("--qwen.managed-agent.definition-tool-profiles=hosted-workspace-shell/1");
@@ -2464,6 +2773,8 @@ class HostedAutomationFaultGatesIT {
         // Registration must follow the same condition as the guard itself: the
         // guard allows Linux and macOS, and a public Shell wake turn verifies
         // the registered root before any execution.
+        // 登録条件はガード自身の条件とそろえる。ガードは Linux と macOS を許可し、公開 Shell
+        // のウェイクターンは実行前に登録済みのルートを確認する。
         if (publicationFaults != null || workspaceLifecycle || shellSessions
                 || "Linux".equals(System.getProperty("os.name"))) {
             spring.getBean(com.alibaba.qwen.code.managedagent.persistence.WorkspaceStorageGuard.class)
@@ -2481,6 +2792,9 @@ class HostedAutomationFaultGatesIT {
         // #14548: no warm-up Turn. The automation verbs must create a
         // never-attached Session on the Harness the way its first Turn
         // would; every case below pins that by defining on this Session.
+        // #14548。ウォームアップ用 Turn は実行しない。自動処理の各操作は、一度も接続していない Session
+        // を最初の Turn と同様に Harness 上に作る必要がある。後続の全ケースはこの Session で定義を作成し
+        // て検証する。
         return session;
     }
 
@@ -2504,6 +2818,7 @@ class HostedAutomationFaultGatesIT {
     }
 
     // A cold Harness: fresh HOME and QWEN_HOME; the relay follows its bound port.
+    // 新しい HOME と QWEN_HOME を使うコールド状態の Harness。リレーは実際に紐付いたポートを使う。
     private void startHarness() throws Exception {
         Path cli = harnessCli;
         Path home = Files.createDirectory(temporary.resolve("home-" + UUID.randomUUID()));
@@ -2554,6 +2869,8 @@ class HostedAutomationFaultGatesIT {
 
     // Answers every wake Turn at once with text, except a prompt carrying FG11A_HOLD, which
     // waits for the case to release it.
+    // FG11A_HOLD を含むプロンプトだけはケースが解放するまで待機し、それ以外のウェイク Turn にはすべて
+    // テキストですぐ応答する。
     private void modelReply(HttpExchange exchange) throws IOException {
         try {
             JsonNode body = json.readTree(exchange.getRequestBody());
@@ -2566,10 +2883,14 @@ class HostedAutomationFaultGatesIT {
             modelPrompts.add(prompt);
             // FG11c's turn-crash holds only its manual run's wake turn: later slots of the
             // same definition must keep running while the crashed one is reconciled.
+            // FG11c の turn-crash は手動実行のウェイクターンだけを保留する。異常終了した実行の照合中も、
+            // 同じ定義の後続の予定は動ける必要がある。
             if (prompt.contains("FG11A_HOLD")
                     || (prompt.contains("FG11C_HOLD") && prompt.contains("Occurrence: manual:"))) {
                 // Outlive the whole method: a crash case releases this in teardown, and a
                 // timeout here would surface as a broken pipe during the NEXT case.
+                // メソッド全体より長く待機する。異常終了のケースは後片付けで解放するため、
+                // ここでのタイムアウトは次のケースでパイプ切断として現れてしまう。
                 heldModel.await(900, TimeUnit.SECONDS);
             }
             if (prompt.contains("FG11F_SHELL") && shellSteps.getAndIncrement() == 0) {
@@ -2652,6 +2973,7 @@ class HostedAutomationFaultGatesIT {
     }
 
     // The relay's operation log and the Harness log, kept for the CI upload either way.
+    // テストの成否にかかわらず、CI にアップロードするリレーの操作ログと Harness のログを残す。
     private void writeEvidence() throws IOException {
         if (temporary == null || harnessRelay == null) {
             return;
@@ -2680,6 +3002,7 @@ class HostedAutomationFaultGatesIT {
     }
 
     // Awaitility ignores the interrupt a @Timeout sends, so every wait fails on it.
+    // Awaitility は @Timeout の割り込みを無視するため、どの待機もその割り込みを検出したら失敗にする。
     private static ConditionFactory waiting() {
         return await().ignoreExceptionsInstanceOf(CannotAcquireLockException.class)
                 .failFast("The case's @Timeout interrupted it", () -> Thread.currentThread().isInterrupted())
@@ -2695,6 +3018,8 @@ class HostedAutomationFaultGatesIT {
         holds.values().forEach(hold -> hold.release().countDown());
         // A crash case that failed before its SIGKILL must not leave the relay waiting on a
         // commit the store will never see.
+        // SIGKILL に達する前に異常終了のケースが失敗しても、ストアに届かないコミットをリレーが待ち続ける
+        // 状態を残してはいけない。
         storeHolds.values().forEach(hold -> hold.release().countDown());
         Throwable failure = null;
         List<org.junit.jupiter.api.function.Executable> cleanup = List.of(

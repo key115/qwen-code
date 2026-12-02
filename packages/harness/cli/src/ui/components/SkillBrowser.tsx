@@ -38,6 +38,7 @@ import {
 } from './shared/configErrorItems.js';
 
 // ─── Types ───────────────────────────────────────────────────────────────────
+// ─── 型 ───────────────────────────────────────────────────────────────────
 
 export type SkillSourceTabKey =
   | 'project'
@@ -57,12 +58,16 @@ export interface SkillDisplayInfo {
   source: SkillSourceTabKey;
   model?: string;
   /** When set, this skill is shadowed by a higher-priority skill from the given source. */
+  // 値が設定されている場合、その提供元にある優先順位の高い同名スキルが使われる。
   shadowedBy?: SkillSourceTabKey;
   /**
    * Locations of same-named skills this one superseded during discovery
    * (both same-source dedup and cross-source shadowing land here). Exposed
    * by the detail view as "Also defined at:".
    */
+  // 検出時にこのスキルが優先されたため使われなくなった、同名スキルの配置先。
+  // 同じ提供元にある重複と、別の提供元にある重複の両方を含む。
+  // 詳細画面の「Also defined at:」に表示する。
   alsoDefinedAt?: string[];
 }
 
@@ -75,15 +80,19 @@ export interface SkillBrowserProps {
 }
 
 // ─── Constants ──────────────────────────────────────────────────────────────
+// ─── 定数 ──────────────────────────────────────────────────────────────
 
 const MAX_ITEMS_TO_SHOW = 8;
 
 // Bottom detail bar: 1 blank separator row + 1 line carrying either a transient
 // status message or the focused skill's description.
+// 一覧下部の詳細欄は2行を使う。
+// 1行目は区切りの空行、2行目は一時的な状態メッセージか、選択中のスキルの説明を表示する。
 const LIST_FOOTER_HEIGHT = 2;
 const CREATE_SKILL_KEY = '__create_new_skill__';
 
 /** Scope metadata for skill creation */
+// スキルを作成する範囲ごとの表示名と保存先。
 const SCOPE_META: Record<'project' | 'user', { label: string; path: string }> =
   {
     project: { label: 'project', path: `${CONFIG_DIR}/skills/` },
@@ -91,6 +100,7 @@ const SCOPE_META: Record<'project' | 'user', { label: string; path: string }> =
   };
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
+// ─── 補助関数 ─────────────────────────────────────────────────────────────────
 
 function inferSkillSource(skill: {
   source?: string;
@@ -101,6 +111,7 @@ function inferSkillSource(skill: {
 }): SkillSourceTabKey {
   if (skill.managed) return 'managed';
   // Prefer the explicit source field tagged by SkillManager
+  // SkillManager が source に明示した提供元を優先する。
   if (
     skill.source === 'built-in' ||
     skill.source === 'user' ||
@@ -111,6 +122,7 @@ function inferSkillSource(skill: {
   }
 
   // Fallback heuristic for skills loaded before source tagging
+  // 提供元を記録する仕組みの導入前に読み込まれたスキルは、属性と配置先から提供元を推定する。
   if (skill.isBuiltin) return 'built-in';
   if (skill.pluginName) return 'plugin';
 
@@ -131,11 +143,14 @@ function loadSkillDisplayInfo(config: Config): SkillDisplayInfo[] {
   // but filter out unactivated conditional skills (those with `paths`
   // that haven't been triggered yet). Aligns with upstream: conditional
   // skills are invisible until a matching file is touched.
+  // getAllDiscoveredSkills() で優先順位の低い同名スキルも取得する。
+  // 上流の挙動に合わせ、paths に一致するファイルを扱うまでは、条件付きスキルを一覧から除く。
   const allDiscovered = skillManager
     .getAllDiscoveredSkills()
     .filter((s) => skillManager.isConditionallyVisible(s));
 
   // Build a map of active skills (the winning skill for each name)
+  // 各スキル名について、優先順位が最も高く実際に使われるスキルをマップにする。
   const activeSkills = new Map<
     string,
     { location: string; source: SkillSourceTabKey }
@@ -153,6 +168,7 @@ function loadSkillDisplayInfo(config: Config): SkillDisplayInfo[] {
       activeSkills.get(skill.name) ??
       activeSkills.get(skill.name.toLowerCase());
     // Shadowed if there's an active skill with a different location
+    // 同じ名前で保存場所の異なるスキルが有効なら、このスキルはそちらに隠されている。
     const isShadowed = active != null && active.location !== skill.location;
 
     return {
@@ -172,6 +188,7 @@ function loadSkillDisplayInfo(config: Config): SkillDisplayInfo[] {
 }
 
 // ─── Main Component ─────────────────────────────────────────────────────────
+// ─── メインコンポーネント ─────────────────────────────────────────────────────────
 
 export function SkillBrowser({
   config,
@@ -191,6 +208,7 @@ export function SkillBrowser({
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
 
   // Create skill input mode
+  // 新しいスキルの入力モード
   const [isCreateMode, setIsCreateMode] = useState(false);
   const createQueryBuffer = useTextBuffer({
     initialText: '',
@@ -204,6 +222,7 @@ export function SkillBrowser({
   }, [config, settingsNonce]);
 
   // Collect skill load errors from the manager (must be above sourceTabs so counts include errors)
+  // タブの件数にエラーも含められるよう、sourceTabs を作る前にマネージャーからスキルの読み込みエラーを集める。
   /* eslint-disable react-hooks/exhaustive-deps -- settingsNonce intentionally triggers re-read */
   const skillErrors: readonly ConfigLoadError[] = useMemo(
     () => config.getSkillManager()?.getLoadErrors() ?? [],
@@ -212,6 +231,7 @@ export function SkillBrowser({
   /* eslint-enable react-hooks/exhaustive-deps */
 
   // Single-pass derivation: source tabs, filtered skills, and max cross-tab count
+  // 取得元別のタブ、絞り込み後のスキル、全タブのうち最大の件数を１回の走査で求める。
   const { sourceTabs, filteredSkills, maxSkillsAcrossTabs } = useMemo(() => {
     const counts = {
       project: 0,
@@ -226,6 +246,8 @@ export function SkillBrowser({
       if (s.source === activeSourceTab) filtered.push(s);
     }
     // Include fatal error items in tab counts (not warnings — those attach to normal items)
+    // タブの件数には致命的なエラーの項目も含める。
+    // 警告は通常の項目に付けるため別には数えない。
     for (const err of skillErrors) {
       if (err.severity === 'warning') continue;
       const errSource = (err.source ?? 'built-in') as keyof typeof counts;
@@ -292,6 +314,7 @@ export function SkillBrowser({
     });
 
     // Append fatal load-error items (not warnings) for the active source tab
+    // 選択中の取得元のタブに、警告を除いた致命的な読み込みエラーの項目を追加する。
     items.push(
       ...buildErrorListItems(
         skillErrors,
@@ -301,6 +324,7 @@ export function SkillBrowser({
     );
 
     // Add "+ New Skill" entry for project and user tabs
+    // プロジェクトとユーザーのタブに、新しいスキルを作るための項目を追加する。
     if (activeSourceTab === 'project' || activeSourceTab === 'user') {
       const scopeMeta = SCOPE_META[activeSourceTab];
       const scopeLabel =
@@ -323,6 +347,7 @@ export function SkillBrowser({
   }, [filteredSkills, activeSourceTab, skillErrors]);
 
   // ─── List Operations ─────────────────────────────────────────────────────
+  // ─── 一覧の操作 ─────────────────────────────────────────────────────
 
   const findSkillByKey = useCallback(
     (key: string) =>
@@ -334,6 +359,7 @@ export function SkillBrowser({
     async (key: string, _item: SettingsDialogItem) => {
       if (key === CREATE_SKILL_KEY) return;
       // Plugin skills are read-only — toggle disabled
+      // プラグインのスキルは読み取り専用なので、有効・無効の切り替えを許可しない。
       if (activeSourceTab === 'plugin') {
         setStatusMessage('Plugin skills cannot be toggled individually.');
         return;
@@ -367,6 +393,7 @@ export function SkillBrowser({
   const handleItemClear = useCallback(
     (_key: string, _item: SettingsDialogItem) => {
       // No-op for skill list
+      // スキル一覧では何もしない。
     },
     [],
   );
@@ -374,6 +401,8 @@ export function SkillBrowser({
   const handleEditCommit = useCallback(
     (_key: string, _newValue: string, _item: SettingsDialogItem) => {
       // No-op for skill list - boolean items use toggle, not edit
+      // スキル一覧では何もしない。
+      // 真偽値の項目は編集せず、その場で切り替える。
     },
     [],
   );
@@ -395,6 +424,7 @@ export function SkillBrowser({
           return true;
         }
         // Open error detail view for load-error items
+        // 読み込みエラーの項目では、エラーの詳細画面を開く。
         if (
           handleErrorItemKeyPress(
             currentItem.key,
@@ -424,6 +454,7 @@ export function SkillBrowser({
   }, [createQueryBuffer]);
 
   // ─── Render ───────────────────────────────────────────────────────────────
+  // ─── 描画 ───────────────────────────────────────────────────────────────
 
   if (skills.length === 0) {
     return (
@@ -434,6 +465,8 @@ export function SkillBrowser({
   }
 
   // ─── Create Mode (input skill description) ─────────────────────────────────
+  // 作成モード。
+  // スキルの説明を入力する。
 
   if (isCreateMode) {
     const scopeKey = activeSourceTab === 'project' ? 'project' : 'user';
@@ -475,6 +508,8 @@ export function SkillBrowser({
   }
 
   // ─── List View (SettingsListPanel with source tabs) ────────────────────────
+  // 一覧画面。
+  // 取得元のタブを備えた SettingsListPanel を表示する。
 
   return (
     <BaseTabDialog

@@ -35,6 +35,7 @@ import static org.mockito.Mockito.mock;
 })
 class ManagedUserMessageMySqlIT extends ManagedUserMessageStoreTest {
     // Only the explicit sweep may retire these committed concurrency fixtures.
+    // このコミット済みの並行処理用フィクスチャを退役できるのは明示的な一括処理だけである。
     @MockitoBean
     private UserMessageDispatcher dispatcher;
 

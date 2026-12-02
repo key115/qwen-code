@@ -1,4 +1,7 @@
 //! Public tool transports must fail closed when no daemon is reachable.
+//!
+//! どのデーモンにも接続できなければ、ツールを公開する
+//! 各トランスポートは処理を拒否しなければならない。
 
 #[cfg(not(target_os = "macos"))]
 use std::io::Write as _;

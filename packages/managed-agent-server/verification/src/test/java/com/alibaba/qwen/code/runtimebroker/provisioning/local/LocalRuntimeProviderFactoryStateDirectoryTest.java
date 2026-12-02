@@ -29,6 +29,11 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  * the provisioner creates the directory at first spawn. Durable mode keeps
  * its own contract: the store creates the directory single-level during
  * wiring, so its parent must already exist.
+ *
+ * 一時状態用のパスが使用不能なら、構成時にファクトリーがパスを明示して拒否し、何も作成しない。
+ * 存在しなくても作成可能なら create() は成功し、事前検査もデプロイを拒否しない。
+ * プロビジョナーが最初のプロセス生成時にディレクトリを作るためである。永続モードは従来の契約を
+ * 維持し、ストアが構成時に 1 階層だけを作成するので親ディレクトリはすでに必要である。
  */
 class LocalRuntimeProviderFactoryStateDirectoryTest {
     @TempDir
@@ -350,6 +355,8 @@ class LocalRuntimeProviderFactoryStateDirectoryTest {
         // A relative configured path resolves against the process working
         // directory, exactly as create() absolutizes it; the canonical check
         // must run on the absolute path, not the relative spelling.
+        // 設定された相対パスは create() の絶対パス化と同じく、プロセスの作業ディレクトリを基準に解決
+        // する。正規パスかどうかは、相対表記ではなく解決後の絶対パスで検査する。
         Path relative = Path.of("target", "durable-rel-state-" + UUID.randomUUID());
         Files.createDirectories(relative);
         Files.setPosixFilePermissions(relative, PosixFilePermissions.fromString("rwx------"));
@@ -374,6 +381,10 @@ class LocalRuntimeProviderFactoryStateDirectoryTest {
         // service account, not the checker, so a canonical 0700 directory owned
         // by that account passes even when the checker is root. Requires
         // privilege to chown to a foreign principal; skips where denied.
+        // 検査プロセスは Broker とは異なるアカウントで動く場合がある（root での --check が推奨されて
+        // いる）。所有者は設定済みのサービスアカウントと照合するため、そのアカウントが所有する正規の
+        // 0700 ディレクトリであれば、検査側が root でも合格する。別の主体への所有者変更権限が必要
+        // なので、許可されない環境ではスキップする。
         Path state = Files.createDirectory(directory.resolve("foreign-owned"));
         Files.setPosixFilePermissions(state, PosixFilePermissions.fromString("rwx------"));
         UserPrincipal foreign;
@@ -409,6 +420,10 @@ class LocalRuntimeProviderFactoryStateDirectoryTest {
         // and the checker (this process) can read it. The store refuses it at
         // startup. No chown needed: the directory stays owned by the checker
         // while the configured service account is a different principal.
+        // F11。Broker はサービスアカウントで動くので、他のアカウントが所有するディレクトリは、0700
+        // で検査側のプロセスが読めても事前検査に合格してはならない。ストアは起動時に拒否する。
+        // ここではディレクトリの所有者を検査側のままにして別の主体をサービスアカウントに指定するため、
+        // 所有者の変更は不要である。
         Path state = Files.createDirectory(directory.resolve("foreign-service"));
         Files.setPosixFilePermissions(state, PosixFilePermissions.fromString("rwx------"));
         UserPrincipal foreign;
@@ -439,6 +454,10 @@ class LocalRuntimeProviderFactoryStateDirectoryTest {
         // chown (the directory and the service account are both this process),
         // but it runs only where this account has a resolvable name: on a
         // bare-uid host lookupPrincipalByName cannot resolve the numeric uid.
+        // R4-1。所有者を設定済みのサービスアカウントに照らして判定するため、そのアカウントが所有する正規
+        // の 0700 ディレクトリは合格する。ディレクトリの所有者とサービスアカウントがともにこのプロセスの
+        // 主体なので所有者変更は不要。ただしアカウント名を解決できる環境だけで実行する。数値 UID
+        // しかないホストでは lookupPrincipalByName でその UID を解決できない。
         Path state = Files.createDirectory(directory.resolve("service-owned"));
         Files.setPosixFilePermissions(state, PosixFilePermissions.fromString("rwx------"));
         String serviceUser = System.getProperty("user.name");
@@ -466,6 +485,11 @@ class LocalRuntimeProviderFactoryStateDirectoryTest {
         // fail). Requires privilege to chown to a foreign principal; skips
         // where denied. The matching-owner case passes (see the relative-path
         // and service-account PASS tests, which leave serviceUser blank/set).
+        // F13。サービスアカウントが未指定なら Broker は起動元のアカウントで動く。ディレクトリを所有
+        // しない検査プロセスと起動元が同一だとは断定できないため、所有者の相違は警告とし、種別、モード、
+        // 正規パスの異常は引き続き失敗にする。別の主体への所有者変更権限が必要なため、許可されない場合は
+        // スキップする。所有者が一致すれば合格する。相対パスとサービスアカウントの合格テストでは
+        // serviceUser がそれぞれ空または設定済みである。
         Path state = Files.createDirectory(directory.resolve("unset-service-foreign"));
         Files.setPosixFilePermissions(state, PosixFilePermissions.fromString("rwx------"));
         UserPrincipal foreign;
@@ -498,6 +522,8 @@ class LocalRuntimeProviderFactoryStateDirectoryTest {
     void durableDirectoryWithUnknownServiceAccountWarnsPreflight() throws Exception {
         // When the configured service account cannot be resolved, ownership
         // cannot be judged; the row warns rather than passes or fails.
+        // 設定したサービスアカウントを解決できないときは所有者を判定できないため、合格・不合格のいずれ
+        // でもなく警告を記録する。
         Path state = Files.createDirectory(directory.resolve("unknown-service"));
         Files.setPosixFilePermissions(state, PosixFilePermissions.fromString("rwx------"));
         var settings = durableSettings(state);

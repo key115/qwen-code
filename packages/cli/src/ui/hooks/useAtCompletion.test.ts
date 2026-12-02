@@ -177,6 +177,9 @@ describe('useAtCompletion', () => {
       expect(result.current.isLoadingSuggestions).toBe(true);
 
       // Wait for the loading to complete.
+      //
+      // 日本語
+      // 読み込みが完了するまで待ちます。
       await waitFor(() => {
         expect(result.current.isLoadingSuggestions).toBe(false);
       });
@@ -202,6 +205,9 @@ describe('useAtCompletion', () => {
       rerender({ pattern: 'b' });
 
       // Wait for the final result
+      //
+      // 日本語
+      // 最終結果を待ちます。
       await waitFor(() => {
         expect(result.current.suggestions.map((s) => s.value)).toEqual([
           'b.txt',
@@ -228,6 +234,9 @@ describe('useAtCompletion', () => {
       await realFileSearch.initialize();
 
       // Mock that returns results immediately but we'll control timing with fake timers
+      //
+      // 日本語
+      // すぐに結果を返すモックです。タイミングは偽のタイマーで制御します。
       const mockFileSearch: FileSearch = {
         initialize: vi.fn().mockResolvedValue(undefined),
         search: vi
@@ -245,6 +254,9 @@ describe('useAtCompletion', () => {
       );
 
       // Wait for the initial search to complete (using real timers)
+      //
+      // 日本語
+      // 実際のタイマーを使い、最初の検索が完了するまで待ちます。
       await waitFor(() => {
         expect(result.current.suggestions.map((s) => s.value)).toEqual([
           'a.txt',
@@ -252,6 +264,9 @@ describe('useAtCompletion', () => {
       });
 
       // Now switch to fake timers for precise control of the loading behavior
+      //
+      // 日本語
+      // 読み込みの挙動を細かく制御するため、ここで偽のタイマーに切り替えます。
       vi.useFakeTimers();
 
       // Trigger the second search
@@ -260,21 +275,36 @@ describe('useAtCompletion', () => {
       });
 
       // Initially, loading should be false (before 200ms timer)
+      //
+      // 日本語
+      // 最初は200ミリ秒のタイマーが動く前なので、loading は false のはずです。
       expect(result.current.isLoadingSuggestions).toBe(false);
 
       // Advance time by exactly 200ms to trigger the loading state
+      //
+      // 日本語
+      // 時刻をちょうど200ミリ秒進め、読み込み中の状態に切り替えます。
       act(() => {
         vi.advanceTimersByTime(200);
       });
 
       // Now loading should be true and suggestions should be cleared
+      //
+      // 日本語
+      // この時点で loading が true になり、候補は消去されているはずです。
       expect(result.current.isLoadingSuggestions).toBe(true);
       expect(result.current.suggestions).toEqual([]);
 
       // Switch back to real timers for the final waitFor
+      //
+      // 日本語
+      // 最後の waitFor に備え、実際のタイマーへ戻します。
       vi.useRealTimers();
 
       // Wait for the search results to be processed
+      //
+      // 日本語
+      // 検索結果が処理されるまで待ちます。
       await waitFor(() => {
         expect(result.current.suggestions.map((s) => s.value)).toEqual([
           'b.txt',
@@ -306,6 +336,9 @@ describe('useAtCompletion', () => {
       );
 
       // Wait for the hook to be ready (initialization is complete)
+      //
+      // 日本語
+      // 初期化が終わり、フックの準備ができるまで待ちます。
       await waitFor(() => {
         expect(mockFileSearch.search).toHaveBeenCalledWith(
           'a',
@@ -314,14 +347,23 @@ describe('useAtCompletion', () => {
       });
 
       // Now that the first search is in-flight, trigger the second one.
+      //
+      // 日本語
+      // 最初の検索が進行中になったので、2回目を開始します。
       act(() => {
         rerender({ pattern: 'b' });
       });
 
       // The abort should have been called for the first search.
+      //
+      // 日本語
+      // 最初の検索に対し、中断が呼ばれているはずです。
       expect(abortSpy).toHaveBeenCalledTimes(1);
 
       // Wait for the final result, which should be from the second, faster search.
+      //
+      // 日本語
+      // 最終結果を待ちます。より速い2回目の検索の結果になるはずです。
       await waitFor(
         () => {
           expect(result.current.suggestions.map((s) => s.value)).toEqual(['b']);
@@ -330,6 +372,9 @@ describe('useAtCompletion', () => {
       );
 
       // The search spy should have been called for both patterns.
+      //
+      // 日本語
+      // どちらのパターンでも、検索のスパイが呼び出されているはずです。
       expect(mockFileSearch.search).toHaveBeenCalledWith(
         'b',
         expect.any(Object),
@@ -349,6 +394,9 @@ describe('useAtCompletion', () => {
       );
 
       // Wait for the hook to be ready and have suggestions
+      //
+      // 日本語
+      // フックの準備ができ、候補が揃うまで待ちます。
       await waitFor(() => {
         expect(result.current.suggestions.map((s) => s.value)).toEqual([
           'a.txt',
@@ -359,6 +407,9 @@ describe('useAtCompletion', () => {
       rerender({ enabled: false });
 
       // The suggestions should be cleared immediately because of the RESET action
+      //
+      // 日本語
+      // RESET アクションにより、候補は即座に消去されるはずです。
       expect(result.current.suggestions).toEqual([]);
     });
 
@@ -366,6 +417,9 @@ describe('useAtCompletion', () => {
       testRootDir = await createTmpDir({});
 
       // Force an error during initialization
+      //
+      // 日本語
+      // 初期化中に意図的にエラーを起こします。
       const mockFileSearch: FileSearch = {
         initialize: vi
           .fn()
@@ -381,6 +435,9 @@ describe('useAtCompletion', () => {
       );
 
       // Wait for the hook to enter the error state
+      //
+      // 日本語
+      // フックがエラー状態になるまで待ちます。
       await waitFor(() => {
         expect(result.current.isLoadingSuggestions).toBe(false);
       });
@@ -502,6 +559,9 @@ describe('useAtCompletion', () => {
       );
 
       // Wait for initial suggestions from the first directory
+      //
+      // 日本語
+      // 最初のディレクトリから初回の候補が届くまで待ちます。
       await waitFor(() => {
         expect(result.current.suggestions.map((s) => s.value)).toEqual([
           'file1.txt',
@@ -514,12 +574,18 @@ describe('useAtCompletion', () => {
       });
 
       // After CWD changes, suggestions should be cleared and it should load again.
+      //
+      // 日本語
+      // 作業ディレクトリの変更後は候補を消し、再度読み込みを始める必要があります。
       await waitFor(() => {
         expect(result.current.isLoadingSuggestions).toBe(true);
         expect(result.current.suggestions).toEqual([]);
       });
 
       // Wait for the new suggestions from the second directory
+      //
+      // 日本語
+      // 2つ目のディレクトリから新しい候補が届くまで待ちます。
       await waitFor(() => {
         expect(result.current.suggestions.map((s) => s.value)).toEqual([
           'file2.txt',
@@ -563,6 +629,9 @@ describe('useAtCompletion', () => {
       });
 
       // Should only contain top-level items
+      //
+      // 日本語
+      // 最上位の項目だけを含むはずです。
       expect(result.current.suggestions.map((s) => s.value)).toEqual([
         'src/',
         'file.txt',

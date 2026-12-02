@@ -11,6 +11,9 @@ public final class TestWorkspaces {
      * An equal String that is a different instance. String literals are
      * interned, so only a copy makes a test fail when code compares strings
      * with {@code ==} instead of {@code equals}.
+     *
+     * 値が等しくインスタンスが異なる String。文字列リテラルはインターンされるので、equals
+     * の代わりに == を使った比較をテストで検出するにはコピーする必要がある。
      */
     public static String copy(String value) {
         return new String(value);

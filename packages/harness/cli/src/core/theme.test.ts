@@ -58,6 +58,8 @@ describe('theme', () => {
   it('should accept "auto" without looking for a registered theme', () => {
     // 'auto' is a setting value, not a theme name — validating it as one would
     // report `Theme "auto" not found.` on every startup and force the dialog.
+    // 'auto' はテーマ名ではなく設定値。テーマ名として検証すると毎回の起動で
+    // `Theme "auto" not found.` を出し、ダイアログを強制表示してしまう。
     mockSettings.merged.ui.theme = 'auto';
     const result = validateTheme(mockSettings);
     expect(result).toBeNull();

@@ -13,6 +13,7 @@ import { type SessionStats } from '../contexts/SessionContext.js';
 import { ToolCallDecision, LlmRole } from '@qwen-code/core';
 
 // Mock the context to provide controlled data for testing
+// テストで扱うデータを指定できるよう、コンテキストをモックに置き換える。
 vi.mock('../contexts/SessionContext.js', async (importOriginal) => {
   const actual = await importOriginal<typeof SessionContext>();
   return {
@@ -43,6 +44,7 @@ const renderWithMockedStats = async (stats: SessionStats) => {
 };
 
 // Helper to create stats with default zero values
+// 各統計値を既定でゼロにして作るテスト用関数。
 const createTestStats = (
   overrides: Partial<SessionStats> = {},
 ): SessionStats => ({
@@ -187,11 +189,11 @@ describe('<StatsDisplay />', () => {
     const output = lastFrame();
 
     expect(output).toContain('gemini-2.5-flash');
-    expect(output).toContain('10'); // Total requests
+    expect(output).toContain('10'); // Total requests（リクエストの合計）
     expect(output).toContain('↳ main');
-    expect(output).toContain('7'); // main requests
+    expect(output).toContain('7'); // main requests（メインのリクエスト）
     expect(output).toContain('↳ utility_tool');
-    expect(output).toContain('3'); // tool requests
+    expect(output).toContain('3'); // tool requests（ツールのリクエスト）
     expect(output).toMatchSnapshot();
   });
 
@@ -265,7 +267,7 @@ describe('<StatsDisplay />', () => {
             reject: 0,
             modify: 0,
             [ToolCallDecision.AUTO_ACCEPT]: 0,
-          }, // No decisions
+          }, // No decisions（判断が記録されていない場合）
           byName: {
             'test-tool': {
               count: 2,

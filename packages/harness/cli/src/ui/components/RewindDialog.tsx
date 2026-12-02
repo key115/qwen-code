@@ -32,6 +32,7 @@ import { figures } from '../utils/figures.js';
 const MAX_VISIBLE_MESSAGES = 7;
 const CURRENT_OPTION_KEY = '__rewind-current__';
 /** How long a restore may run before the busy line advertises the Esc exit. */
+// 復元開始から、処理中の表示に Esc で閉じられることを案内するまでの時間。
 const RESTORE_SLOW_HINT_MS = 5_000;
 
 interface RewindListDiffStats {
@@ -58,6 +59,8 @@ export interface RewindDialogProps {
    * Reports a restore failure that lands after the user dismissed the dialog,
    * which would otherwise be swallowed by the unmounted component.
    */
+  // 画面を閉じた後で届いた復元エラーを通知する。
+  // 画面が取り外されても失敗の報告が失われないようにする。
   onBackgroundError?: (message: string) => void;
 }
 
@@ -189,6 +192,8 @@ export function RewindDialog({
         await action(messageToRestore);
         // The user may have dismissed the dialog while the action ran; closing
         // again would be a no-op at best and reopen races at worst.
+        // 処理中にユーザーが画面を閉じている場合がある。
+        // 完了時にもう一度閉じると、無駄になるだけでなく、新しく開いた画面と競合する可能性もある。
         if (!dismissedWhileBusyRef.current) {
           onClose();
         }
@@ -213,11 +218,14 @@ export function RewindDialog({
   );
 
   // ─── Escape handler (overrides BaseTabDialog's default escape behavior) ───
+  // BaseTabDialog の既定の Esc 操作を置き換える処理
   const handleEscape = useCallback(() => {
     if (isBusy) {
       // The action has no cancellation token, but the user must never be
       // trapped behind it. Let it finish in the background; a late failure is
       // reported through onBackgroundError.
+      // 復元処理には取り消し用のトークンがないが、完了するまでユーザーを画面に拘束しない。
+      // 処理はバックグラウンドで続け、遅れて届くエラーを onBackgroundError で通知する。
       dismissedWhileBusyRef.current = true;
       onClose();
       return;
@@ -231,6 +239,7 @@ export function RewindDialog({
   }, [isBusy, messageToRestore, onClose]);
 
   // ─── Action handlers for Dialog context ───
+  // Dialog のコンテキストで扱う操作
   const actionHandlers = useMemo(
     (): Record<string, ActionHandler> => ({
       'dialog:navigate:up': () => {
@@ -252,6 +261,7 @@ export function RewindDialog({
           return true;
         }
         // List mode: select current option
+        // 一覧表示中は現在の選択肢を選ぶ。
         if (activeOption?.isCurrent) {
           onClose();
           return true;
@@ -279,6 +289,7 @@ export function RewindDialog({
   useRegisterActionHandlers('Dialog', actionHandlers);
 
   // ─── Fallback handler for letter shortcuts ───
+  // 文字キーのショートカットを扱うフォールバック
   const fallbackHandler = useCallback<ActionHandler>(
     (key) => {
       if (isBusy) return true;
@@ -296,6 +307,7 @@ export function RewindDialog({
       }
 
       // List mode: Ctrl+P / Ctrl+N for navigation
+      // 一覧表示中は Ctrl+P と Ctrl+N で上下に移動する。
       if (key.ctrl && key.name === 'p') {
         setActiveIndex((prev) => Math.max(prev - 1, 0));
         return true;
@@ -321,6 +333,7 @@ export function RewindDialog({
   useRegisterFallbackHandler('Dialog', fallbackHandler);
 
   // ─── Dynamic extra hints based on current phase ───
+  // 現在の操作段階に応じて表示する追加ヒント
   const extraHints = useMemo(() => {
     if (messageToRestore) {
       return canRestoreFiles

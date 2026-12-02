@@ -98,6 +98,12 @@ class SessionRecoveryInitialStateTest {
         // not append another commit. The guarantee under test is unchanged: an
         // empty Session with a proven initial journal stays sendable after the
         // Harness cache is lost, without re-attaching.
+        // 同期的な名前変更はローカルの SQL トランザクション1回でタイトルを確定し、Harness
+        // の起動インスタンスに接続しなくなった。このため createOrLoad を通じたジャーナルの初期化は行わ
+        // ない。この復旧テストでは、初期記録と名前変更だけを持つジャーナルを Harness の状態として直接
+        // 用意する。可能な範囲でのタイトル通知はここでは何もせず、コミットを追加してはならない。
+        // 保証は同じで、初期ジャーナルを証明できる空のセッションは、Harness のキャッシュを失っても再接続
+        // せず送信できる。
         genesis();
         rename();
         sessions.renameSession(TENANT, "actor", "rename", sessionId, "Renamed");
@@ -212,6 +218,8 @@ class SessionRecoveryInitialStateTest {
         }
         // Corrupt the stored bytes and their byte digest together: the narrow
         // initial proof must still inspect their meaning instead of trusting READY.
+        // 保存バイト列とそのダイジェストの両方を破損させる。初期状態の限定的な証明でも、READY を信用する
+        // だけでなく、内容の意味を確認しなければならない。
         replaceRenameRecord(kind, payload);
         assertThat(recovery(journals).query(TENANT, "actor", sessionId).nextTurnAllowed()).isFalse();
     }

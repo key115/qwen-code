@@ -1,6 +1,8 @@
 package com.alibaba.qwen.code.managedagent.persistence;
 
-/** The child result relay's discovery SQL, split from the store's execution logic. */
+/** The child result relay's discovery SQL, split from the store's execution logic.
+ * 子の結果を中継する処理の候補を見つける SQL。ストアの実行ロジックから切り出した。
+ */
 final class ChildResultRelayQueries {
     private ChildResultRelayQueries() { }
 
@@ -8,6 +10,9 @@ final class ChildResultRelayQueries {
      * The child Session kinds — the {@code task_kind} values the relay
      * discovery page and the close cascade both act on (#13803): one SQL
      * list, so a third kind joins both queries or neither.
+     *
+     * 子 Session の種別、すなわち中継の探索ページと閉鎖の連鎖の両方が扱う task_kind の値（#13803）。
+     * 1つの SQL リストを使い、3番目の種別を加えた場合も両方のクエリで同時に対象になるようにする。
      */
     static final String CHILD_SESSION_KINDS_SQL =
             "('child_agent', 'workflow')";
@@ -46,6 +51,25 @@ final class ChildResultRelayQueries {
     // The ledger's operation_id and the record_id it mirrors are both VARCHAR
     // under utf8mb4_bin, so plain equality is byte-exact (admission bans the
     // trailing spaces a PAD SPACE collation would fold).
+    // Shell 種別の delivery_state は null で、中継は子 Session の2種別 child_agent と workflow
+    // を処理する。workflow は #13803 のワークフローランタイムの段階で加わった。候補ページは未処理の
+    // 仕事に限るため、台帳との結合で終端に分類済みの配送済み・孤立・打ち切りの行を除く。
+    // 蓄積した終端行が ORDER BY gmt_create LIMIT の先頭を占めて全体の走査を妨げないようにする。
+    // 両方の配送分岐に適格条件を適用する。accepted／consumed 側にも条件がないと、バックオフ中や他者が
+    // リース中の行が上限付きページを埋め、新たに期限を迎えた起動を処理できない。リースで見えなくするの
+    // は他のワーカーに対してだけで、取得した所有者には行を見せる。claim() は所有者の即時継続を許す
+    // ため、5秒ごとのハートビートが30秒のリース失効を待つ必要はない。消費側が先に進み配送済みとなった
+    // 記録には、中断時の中間状態にかかわらず、台帳上の未処理作業が残る。watching または delivering
+    // なら mark_accepted・閉鎖・分類が残り、確定はコミットしたが close_debt の書き込みに失敗した
+    // binding の行にも同じ保持処理を要する。このため終端以外の全状態を対象にする。cancelled 側にも同じ
+    // 責務がある。FAILED／CANCELLED 側で配送が cancelled になった後も閉鎖の受け入れが残ることがあり、
+    // 再びそれを進められるのはこのページだけである。close_debt も同じ分岐で扱う。
+    // 親の確定を先にコミットして枠の解放がホストの閉鎖能力を待たずに済むようにし、対応できる走査が完了
+    // させるまで台帳行により閉鎖の受け入れを再発見可能にする。この残務は他の全期限到来行より後に
+    // 並べる。閉鎖できない環境では終了した子ごとに残務が蓄積するため、先頭なら新しい起動に到達でき
+    // ない。H2 はそのままだと繰り返し実行で最初の分岐の件数制限を保持する。台帳の operation_id
+    // と対応する record_id はどちらも utf8mb4_bin の VARCHAR で、受け入れ時に PAD SPACE で同一視される
+    // 末尾空白を禁じているため通常の等値比較でバイト単位の一致を確認できる。
     static String pendingSql() {
         return "SELECT pending.tenant_id, pending.session_id, pending.record_id, pending.revision, pending.delivery_state, pending.record_resource_id FROM ("
                     + " SELECT tenant_id, session_id, record_id, revision, delivery_state, record_resource_id, priority, gmt_create"

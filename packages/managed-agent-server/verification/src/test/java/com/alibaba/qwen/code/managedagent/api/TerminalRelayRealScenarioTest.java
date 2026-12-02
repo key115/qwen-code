@@ -62,9 +62,17 @@ import static org.mockito.Mockito.when;
  * — no mocked transport on the data path. The worker here is a real Tomcat
  * WebSocket endpoint that echoes, standing in for the Runtime worker's
  * terminal upgrade; the PTY itself is exercised by the worker-side suite.
+ *
+ * 実環境に近いリレーテスト。実際の HttpClient と RuntimeBrokerService の永続的な保持を使う
+ * コントロールプレーンのリレーが、ブラウザー Session と WebSocket ワーカーを実際のソケットで
+ * 結ぶ。データ経路の転送をモックにせず、ブラウザーのバイト列がワーカーに届き、応答が戻ることを
+ * 確認する。ワーカーには Runtime 端末のアップグレードに代わる Tomcat のエコーエンドポイントを
+ * 使う。PTY 自体はワーカー側のテストで検証する。
  */
 class TerminalRelayRealScenarioTest {
-    /** A real WebSocket worker that echoes every binary/text frame back. */
+    /** A real WebSocket worker that echoes every binary/text frame back.
+     * 各バイナリフレームとテキストフレームをそのまま返す、実際の WebSocket ワーカー。
+     */
     @ServerEndpoint("/internal/managed-runtime/v3/terminal")
     public static class EchoWorker {
         static final CountDownLatch opened = new CountDownLatch(1);
@@ -82,6 +90,7 @@ class TerminalRelayRealScenarioTest {
                 session.getBasicRemote().sendBinary(ByteBuffer.wrap(data));
             } catch (Exception ignored) {
                 // The browser side may already be gone.
+                // ブラウザー側がすでに切断されている場合がある。
             }
         }
 
@@ -91,16 +100,21 @@ class TerminalRelayRealScenarioTest {
                 session.getBasicRemote().sendText(text);
             } catch (Exception ignored) {
                 // The browser side may already be gone.
+                // ブラウザー側がすでに切断されている場合がある。
             }
         }
 
         @OnClose
         public void onClose(Session session, CloseReason reason) {
             // Nothing to clean up.
+            // 後片付けの対象はない。
         }
     }
 
     /** Registers the echo endpoint while the context initializes, so the
+     *
+     * コンテキストの初期化中にエコーエンドポイントを登録し、最初のアップグレードが到着する前に
+     * WsFilter が組み込まれるようにする。
      * WsFilter is wired before the first upgrade arrives. */
     public static class EndpointRegistrar implements jakarta.servlet.ServletContextListener {
         @Override
@@ -116,7 +130,7 @@ class TerminalRelayRealScenarioTest {
         }
     }
 
-    /** Minimal real transport: only the lifecycle the terminal hold needs. */
+    /** Minimal real transport: only the lifecycle the terminal hold needs. （実際の転送経路のうち、端末の保持に必要なライフサイクル操作だけを備える。） */
     private static final class TerminalTransport implements RuntimeTransport {
         @Override
         public CompletionStage<Void> acquire(RuntimeLease lease, RuntimeSession session) {
@@ -185,12 +199,14 @@ class TerminalRelayRealScenarioTest {
         @Override
         public void close() {
             // Nothing to close.
+            // 閉じる対象はない。
         }
     }
 
     @Test
     void relaysBrowserBytesToARealWorkerAndBackThroughARealHold() throws Exception {
         // A real WebSocket worker on a real socket.
+        // 実際のソケットを使う WebSocket ワーカー。
         Tomcat tomcat = new Tomcat();
         tomcat.setPort(0);
         tomcat.getConnector();
@@ -203,6 +219,7 @@ class TerminalRelayRealScenarioTest {
         URI workerEndpoint = URI.create("http://127.0.0.1:" + port);
 
         // A real broker with a real durable hold.
+        // 実際の Broker と永続的な保持を使う。
         RuntimeScope scope = new RuntimeScope("tenant", "workspace", "1",
                 "/workspace", "capability", "session");
         org.h2.jdbcx.JdbcDataSource source = new org.h2.jdbcx.JdbcDataSource();
@@ -224,6 +241,7 @@ class TerminalRelayRealScenarioTest {
                 "broker", Duration.ofSeconds(30), Duration.ofSeconds(30));
 
         // The browser side captures what the relay sends back.
+        // ブラウザー側はリレーから返ってきた内容を記録する。
         List<WebSocketMessage<?>> sent = new CopyOnWriteArrayList<>();
         CountDownLatch reply = new CountDownLatch(1);
         WebSocketSession browser = mock(WebSocketSession.class);
@@ -246,6 +264,7 @@ class TerminalRelayRealScenarioTest {
         }).when(browser).sendMessage(any(WebSocketMessage.class));
 
         // Sanity: the real worker socket is reachable on its own.
+        // 前提として、実際のワーカーソケットに単独で接続できることを確認する。
         java.net.http.WebSocket probe = HttpClient.newHttpClient()
                 .newWebSocketBuilder()
                 .buildAsync(URI.create("ws://127.0.0.1:" + port
@@ -263,6 +282,10 @@ class TerminalRelayRealScenarioTest {
             // awaiting it would pass even if the relay never opened a worker.
             // Poll for the relay's own live worker session instead (the probe
             // is fully closed above, so an open 'last' can only be the relay's).
+            // 静的な opened ラッチは前提確認の接続ですでに解除済みなので、これを待ってもリレーが一度も
+            // ワーカーを開かずにテストが通ってしまう。代わりにリレー自身の稼働中のワーカー Session
+            // をポーリングする。先ほどの確認用接続は完全に閉じているため、開いた状態の last はリレーのもの
+            // に限られる。
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
             while ((EchoWorker.last == null || !EchoWorker.last.isOpen())
                     && System.nanoTime() < deadline) {
@@ -273,6 +296,8 @@ class TerminalRelayRealScenarioTest {
                     .isTrue();
             // The durable hold was really admitted before the worker opened.
             // The ledger key folds in the harness Session (hashed).
+            // ワーカーを開く前に永続的な保持が実際に確保されていることを確認する。台帳キーにはハッシュ化
+            // した Harness の Session が含まれる。
             String terminalKey = org.apache.commons.codec.digest.DigestUtils
                     .sha256Hex("session-a:term-real");
             ToolExecutionRecord hold = executionRepository
@@ -281,6 +306,7 @@ class TerminalRelayRealScenarioTest {
             assertThat(hold.getState()).isEqualTo(ToolExecutionRecord.State.PREPARED);
 
             // Browser input reaches the real worker and the echo comes back.
+            // ブラウザーからの入力が実際のワーカーに届き、エコーが戻る。
             byte[] payload = "hello-terminal".getBytes(java.nio.charset.StandardCharsets.UTF_8);
             handler.handleBinaryMessage(browser, new BinaryMessage(payload));
             assertThat(reply.await(10, TimeUnit.SECONDS))
@@ -291,6 +317,7 @@ class TerminalRelayRealScenarioTest {
             assertThat(back).isEqualTo(payload);
 
             // Closing the browser closes the real worker connection.
+            // ブラウザーを閉じると実際のワーカー接続も閉じる。
             handler.afterConnectionClosed(browser, CloseStatus.NORMAL);
         } finally {
             broker.close();
@@ -352,6 +379,8 @@ class TerminalRelayRealScenarioTest {
             handler.afterConnectionEstablished(browser);
             // Wait for the real worker connection to be open (the shared opened
             // latch may already be spent by a sibling test, so poll the session).
+            // 実際のワーカー接続が開くまで待つ。共有の opened ラッチは別のテストですでに解除されている場合
+            // があるため、Session をポーリングする。
             long deadline = System.currentTimeMillis() + 10_000;
             while (System.currentTimeMillis() < deadline
                     && (EchoWorker.last == null || !EchoWorker.last.isOpen())) {
@@ -364,6 +393,9 @@ class TerminalRelayRealScenarioTest {
             // simulating a killed worker process: the JDK client then reports the
             // reserved abnormal-close code 1006, which the relay must map to the
             // non-retryable terminal-lost code 4003, not forward verbatim.
+            // 実際のワーカーを正常な WebSocket Close フレームなしで終了させ、プロセス停止時の動作を確認
+            // する。JDK クライアントが報告する異常切断用の予約コード 1006 をそのまま転送せず、リレーが再
+            // 試行不可の端末喪失コード 4003 に変換する必要がある。
             tomcat.getConnector().getProtocolHandler().destroy();
             long closeDeadline = System.currentTimeMillis() + 10_000;
             while (System.currentTimeMillis() < closeDeadline && closes.isEmpty()) {
@@ -394,6 +426,8 @@ class TerminalRelayRealScenarioTest {
         try {
             // Apply the terminal container configuration (the fix under test);
             // Tomcat's 8 KiB default would close a larger frame with 1009.
+            // テスト対象の変更である端末コンテナ設定を適用する。Tomcat の既定値は 8 KiB で、それより大きい
+            // フレームでは 1009 で接続を閉じる。
             com.alibaba.qwen.code.managedagent.config.TerminalWebSocketConfig config =
                     new com.alibaba.qwen.code.managedagent.config.TerminalWebSocketConfig(
                             mock(RuntimeBrokerService.class), mock(ManagedAgentService.class),
@@ -441,6 +475,8 @@ class TerminalRelayRealScenarioTest {
     private static RuntimeBindingRecord brokerBinding(RuntimeBrokerService broker) {
         // Admit the hold once to materialize a READY binding the relay can use,
         // then read it back; the relay re-admits idempotently on attach.
+        // 保持を一度受け入れてリレーが使える READY のバインディングを作成し、読み戻す。
+        // 接続時にはリレーが冪等に再度受け入れる。
         broker.admitTerminalHold("session-a", "term-real").toCompletableFuture().join();
         return broker.findLatestBindingByHarnessSession("tenant", "session-a");
     }

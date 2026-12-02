@@ -222,6 +222,9 @@ class HostedExtensionsIT {
         // recheck is five minutes away, so the daemon no longer logs a
         // refusal inside this window. The durable park marker is what proves
         // the unknown-execution gate ran.
+        // D7-2 は保留中の Runtime 実行の結果が不明な Turn を、バックオフのたびに引き継ぎロードし直すこと
+        // なく保留する。再確認は 5 分後なので、この観測区間に Daemon は拒否をログ出力しなくなった。
+        // 不明な実行に対する判定を通った証拠は、永続化された保留の印である。
         waitFor(Duration.ofSeconds(150), () -> assertThat(jdbc.queryForObject(
                 "SELECT error_code FROM ma_turn WHERE tenant_id = ? AND session_id = ? AND turn_id = ?",
                 String.class, tenant, session, original))
@@ -519,6 +522,8 @@ class HostedExtensionsIT {
         // on the dispatch backoff, whose cap is 60s; the default 40s window
         // ends mid-backoff and reads the still-recovering operation as a
         // failure.
+        // Daemon が復旧中として拒否したクローズは、上限 60 秒のディスパッチのバックオフ後に再試行する。
+        // 既定の 40 秒では待機の途中で期限が来るため、まだ復旧中の操作を失敗と誤認する。
         waitFor(Duration.ofSeconds(150), () -> assertThat(api("GET", "/v1/agents/sessions/" + session + "/operations/" + operation,
                 null, null, 200).path("status").asText()).isEqualTo("completed"));
         assertThat(running(worker)).isFalse();
@@ -704,6 +709,8 @@ class HostedExtensionsIT {
     // The advertised ports are probed and then rebound by the application; a
     // bind conflict there is retried with fresh ports (see
     // HostedGateTestSupport#bootWithFreshPorts).
+    // 公開するポートは事前確認の後でアプリケーションが改めてバインドする。そこで競合した場合は、
+    // 新しいポートを選んで起動を再試行する（HostedGateTestSupport#bootWithFreshPorts 参照）。
     private void probePorts() {
         port = reservePort();
         harnessPort = reservePort();

@@ -133,6 +133,7 @@ it('extracts a real Windows ZIP through the shared Windows archive path', async 
   await writeFile(join(source, 'qwen.exe'), payload);
   const archivePath = join(directory, 'fixture.zip');
   // Only the archive tool runs on the actual host; native service selection is Windows.
+  // 実際のホスト上で動かすのはアーカイブツールのみ。ネイティブサービスの選択は Windows として行う。
   Object.defineProperty(process, 'platform', { value: platform });
   execFileSync('zip', ['-jq', archivePath, join(source, 'qwen.exe')]);
   Object.defineProperty(process, 'platform', { value: 'win32' });

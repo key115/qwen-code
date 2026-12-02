@@ -22,6 +22,8 @@ import { DefaultI18nCatalog } from '@qwen-code/core';
  * - Display values for inherited and overridden settings
  *
  */
+// 設定画面の初期表示、矢印・Vim キー・Tab での移動、Enter・スペースでの切り替え、設定欄と適用範囲の選択欄のフォーカス移動を検証する。
+// 範囲ごとの設定の保存、変更が即時反映されるか再起動が必要か、複数の操作を組み合わせた場合、エラーや境界条件、継承した値と上書きした値の表示も対象にする。
 
 import { renderWithProviders } from '../../test-utils/render.js';
 import { waitFor } from '../../test-utils/async.js';
@@ -71,6 +73,7 @@ vi.mock('../../config/settingsSchema.js', async (importOriginal) => {
 });
 
 // Shared test schemas
+// テストで共用する設定スキーマ
 enum StringEnum {
   FOO = 'foo',
   BAR = 'bar',
@@ -102,6 +105,7 @@ const ENUM_SETTING: SettingDefinition = {
 };
 
 // Minimal general schema for KeypressProvider
+// KeypressProvider に必要な最小構成の general スキーマ。
 const MINIMAL_GENERAL_SCHEMA = {
   general: {
     showInDialog: false,
@@ -265,6 +269,8 @@ const TOOLS_SHELL_FAKE_SCHEMA: SettingsSchemaType = {
  * Useful for restart-prompt tests where we need to toggle it immediately
  * without navigating (since the search TextInput consumes arrow keys).
  */
+// 再起動が必要な設定を先頭に置いたスキーマ。
+// 検索の TextInput が矢印キーを受け取るため、再起動案内のテストでは移動せずすぐ切り替えられる配置にしておく。
 const RESTART_FIRST_FAKE_SCHEMA: SettingsSchemaType = {
   ...MINIMAL_GENERAL_SCHEMA,
   tools: {
@@ -310,6 +316,7 @@ const RESTART_FIRST_FAKE_SCHEMA: SettingsSchemaType = {
 } as unknown as SettingsSchemaType;
 
 // Helper function to render SettingsDialog with standard wrapper
+// 共通のラッパーで SettingsDialog を描画するテスト用関数。
 const renderDialog = async (
   settings: ReturnType<typeof createMockSettings>,
   onSelect: ReturnType<typeof vi.fn>,
@@ -410,6 +417,7 @@ describe('SettingsDialog', () => {
       expect(output).toContain('Settings');
       expect(output).toContain('User Settings');
       // Use regex for more flexible help text matching
+      // ヘルプ文の照合を一部の表記の違いに依存させないよう、正規表現を使う。
       expect(output).toMatch(/Tab.*switch.*Esc.*back/);
       unmount();
     });
@@ -424,8 +432,10 @@ describe('SettingsDialog', () => {
 
       const output = lastFrame();
       // Should still render properly with the height prop
+      // 高さをプロパティで指定した場合も正しく描画されること。
       expect(output).toContain('Settings');
       // Use regex for more flexible help text matching
+      // ヘルプ文の照合を一部の表記の違いに依存させないよう、正規表現を使う。
       expect(output).toMatch(/Tab.*switch.*Esc.*back/);
       unmount();
     });
@@ -446,11 +456,13 @@ describe('SettingsDialog', () => {
       const onSelect = vi.fn();
 
       // Render with a fixed height of 25 rows
+      // 高さを25行に固定して描画する。
       const { lastFrame, unmount } = await renderDialog(settings, onSelect, {
         availableTerminalHeight: 25,
       });
 
       // Wait for the dialog to render
+      // ダイアログの描画を待つ。
       await waitFor(() => {
         const output = lastFrame();
         expect(output).toBeDefined();
@@ -458,6 +470,7 @@ describe('SettingsDialog', () => {
 
         // BaseTabDialog is more compact than old RadioButtonSelect (3 lines vs 5),
         // so the total height is slightly smaller
+        // BaseTabDialog は以前の RadioButtonSelect の5行より少ない3行で表示するので、全体の高さも少し低くなる。
         expect(lines.length).toBeGreaterThanOrEqual(22);
         expect(lines.length).toBeLessThanOrEqual(25);
       });
@@ -474,9 +487,12 @@ describe('SettingsDialog', () => {
 
       const output = lastFrame();
       // Labels stay visible for every row (one line per item).
+      // 項目ごとに1行を使い、すべての行でラベルを表示する。
       expect(output).toContain('Vim Mode');
       expect(output).toContain('Enable Auto Update');
       // Only the focused row (the first one) contributes a description now.
+      // 説明は現在選んでいる行だけが表示する。
+      // ここでは最初の項目。
       expect(output.replace(/\s+/g, ' ')).toContain(
         'Automatically save and load reusable information for the current project.',
       );
@@ -510,6 +526,7 @@ describe('SettingsDialog', () => {
       expect(initialFrame).toContain('Vim Mode');
 
       // Navigate down
+      // 下へ移動する。
       await act(async () => {
         stdin.write(down);
       });
@@ -520,6 +537,7 @@ describe('SettingsDialog', () => {
       });
 
       // Navigate up
+      // 上へ移動する。
       await act(async () => {
         stdin.write(up);
       });
@@ -541,6 +559,7 @@ describe('SettingsDialog', () => {
       );
 
       // Enter 'j' and 'k' in search
+      // 検索欄に j と k を入力する。
       await act(async () => stdin.write('j'));
       await waitUntilReady();
       await act(async () => stdin.write('k'));
@@ -550,10 +569,13 @@ describe('SettingsDialog', () => {
         const frame = lastFrame();
         // The characters reach the search box instead of being consumed as
         // vim navigation keys, which is what this test guards.
+        // j と k が Vim の移動キーとして処理されず、検索欄へ文字として届くことを確かめる。
         expect(frame).toContain('jk');
         // 'jk' is a valid fuzzy subsequence of the .agents/skills description
         // ("project settings" ... "SDK"), so the list narrows to that entry
         // instead of showing the localized empty state.
+        // 「jk」は .agents/skills の説明中にある「project settings」から「SDK」にかけて順に現れるため、あいまい検索で一致する。
+        // 結果なしのメッセージではなく、その項目に一覧が絞られる。
         expect(frame).toContain('Load Skills from .agents/skills');
         expect(frame).not.toContain('No settings match your search.');
       });
@@ -570,6 +592,7 @@ describe('SettingsDialog', () => {
       );
 
       // Try to go up from first item
+      // 先頭の項目からさらに上へ移動しようとする。
       await act(async () => {
         stdin.write(TerminalKeys.UP_ARROW);
       });
@@ -595,16 +618,19 @@ describe('SettingsDialog', () => {
       );
 
       // Wait for initial render and verify the first setting is selected.
+      // 初回描画を待ち、最初の設定が選択されていることを確かめる。
       await waitFor(() => {
         expect(lastFrame()).toContain('Project Auto Memory');
       });
 
       // Toggle the first setting.
+      // 最初の設定を切り替える。
       await act(async () => {
         stdin.write(TerminalKeys.ENTER as string);
       });
 
       // Wait for setValue to be called
+      // setValue が呼ばれるまで待つ。
       await waitFor(() => {
         expect(setValueSpy).toHaveBeenCalled();
       });
@@ -668,6 +694,7 @@ describe('SettingsDialog', () => {
         }),
       );
       // A setting without a restart prompt, which would hide the notice.
+      // 再起動の案内が出ると通知が隠れてしまうので、再起動が必要ない設定を使う。
       vi.mocked(getSettingsSchema).mockReturnValue(TOOLS_SHELL_FAKE_SCHEMA);
       const settings = createMockSettings();
       const setValueSpy = vi.spyOn(settings, 'setValue');
@@ -825,12 +852,14 @@ describe('SettingsDialog', () => {
 
       // Navigate to vim mode setting and toggle it
       // This would require knowing the exact position, so we'll just test that the mock is called
+      // Vim モードの設定まで移動して切り替えるには正確な位置が必要なので、ここではモックが呼ばれるかを調べる。
       await act(async () => {
-        stdin.write(TerminalKeys.ENTER as string); // Enter key
+        stdin.write(TerminalKeys.ENTER as string); // Enter key（Enter キーを押す。）
       });
       await waitUntilReady();
 
       // The mock should potentially be called if vim mode was toggled
+      // Vim モードの切り替えが起きた場合には、モックが呼ばれ得る。
       unmount();
     });
   });
@@ -1005,6 +1034,8 @@ describe('SettingsDialog', () => {
     }
 
     /** The value column of the Code Mode row; the description also mentions the mode names. */
+    // Code Mode の行のうち、値の欄を使う。
+    // 説明にもモード名が含まれるため。
     function codeModeRowValue(frame: string | undefined): string | undefined {
       return frame?.match(/Code Mode\s{2,}(\S.*?)(?=\s+\(|\s*$)/m)?.[1];
     }
@@ -1169,10 +1200,13 @@ describe('SettingsDialog', () => {
       );
 
       // Switch to scope focus
+      // 設定範囲の選択欄にフォーカスを移す。
       await act(async () => {
-        stdin.write(TerminalKeys.TAB); // Tab key
+        stdin.write(TerminalKeys.TAB); // Tab key（Tab キーを押す。）
         // Select different scope (numbers 1-3 typically available)
-        stdin.write('2'); // Select second scope option
+        // 別の設定範囲を選ぶ。
+        // 通常は1〜3の番号を使える。
+        stdin.write('2'); // Select second scope option（2番目の設定範囲を選ぶ。）
       });
       await waitUntilReady();
 
@@ -1186,16 +1220,19 @@ describe('SettingsDialog', () => {
       const { lastFrame, unmount } = await renderDialog(settings, onSelect);
 
       // Wait for initial render
+      // 初回の描画を待つ。
       await waitFor(() => {
         expect(lastFrame()).toContain('Vim Mode');
       });
 
       // The UI should show the settings section is active and scope tabs are visible
-      expect(lastFrame()).toContain('Vim Mode'); // Settings section active
-      expect(lastFrame()).toContain('User Settings'); // Scope tabs visible
+      // 設定欄がアクティブで、設定範囲のタブも表示されていること。
+      expect(lastFrame()).toContain('Vim Mode'); // Settings section active（設定欄にフォーカスがある。）
+      expect(lastFrame()).toContain('User Settings'); // Scope tabs visible（設定範囲のタブが表示される。）
 
       // This test validates the initial state - scope selection behavior
       // is complex due to keypress handling, so we focus on state validation
+      // キー入力の処理を伴う範囲切り替えは複雑なため、このテストでは初期状態を検証する。
 
       unmount();
     });
@@ -1212,6 +1249,8 @@ describe('SettingsDialog', () => {
 
       // This test would need to trigger a restart-required setting change
       // The exact steps depend on which settings require restart
+      // ここで再起動案内を検証するには、再起動が必要な設定を変更する必要がある。
+      // 具体的な操作はその対象となる設定によって異なる。
 
       unmount();
     });
@@ -1229,12 +1268,15 @@ describe('SettingsDialog', () => {
       );
 
       // Press 'r' key (this would only work if restart prompt is showing)
+      // r を押す。
+      // 再起動の案内が出ている場合にだけ反応する。
       await act(async () => {
         stdin.write('r');
       });
       await waitUntilReady();
 
       // If restart prompt was showing, onRestartRequest should be called
+      // 再起動の案内が出ていた場合は onRestartRequest が呼ばれること。
       unmount();
     });
   });
@@ -1247,16 +1289,19 @@ describe('SettingsDialog', () => {
       const { lastFrame, unmount } = await renderDialog(settings, onSelect);
 
       // Wait for initial render
+      // 初回の描画を待つ。
       await waitFor(() => {
         expect(lastFrame()).toContain('Vim Mode');
       });
 
       // Verify the dialog is rendered properly
+      // ダイアログが正常に描画されることを確かめる。
       expect(lastFrame()).toContain('Settings');
       expect(lastFrame()).toContain('User Settings');
 
       // This test validates rendering - escape key behavior depends on complex
       // keypress handling that's difficult to test reliably in this environment
+      // Esc の挙動は複雑な入力処理に依存し、このテスト環境では安定して確認しにくいため、ここでは描画を検証する。
 
       unmount();
     });
@@ -1273,13 +1318,15 @@ describe('SettingsDialog', () => {
       );
 
       // Switch to scope selector and change scope
+      // 設定範囲の選択欄に移動し、範囲を変更する。
       await act(async () => {
-        stdin.write(TerminalKeys.TAB as string); // Tab
-        stdin.write('2'); // Select workspace scope
+        stdin.write(TerminalKeys.TAB as string); // Tab （タブ）
+        stdin.write('2'); // Select workspace scope（ワークスペースの範囲を選ぶ。）
       });
       await waitUntilReady();
 
       // Settings should be reloaded for new scope
+      // 新しく選んだ範囲の設定が読み込まれること。
       unmount();
     });
 
@@ -1301,6 +1348,7 @@ describe('SettingsDialog', () => {
       const { lastFrame, unmount } = await renderDialog(settings, onSelect);
 
       // Should show user scope values initially
+      // 初めはユーザー範囲の設定値が表示されること。
       const output = lastFrame();
       expect(output).toContain('Settings');
       unmount();
@@ -1318,20 +1366,22 @@ describe('SettingsDialog', () => {
       );
 
       // Toggle a setting, then toggle another setting
+      // 設定を1つ切り替えてから、もう1つの設定を切り替える。
       await act(async () => {
-        stdin.write(TerminalKeys.ENTER as string); // Enter
+        stdin.write(TerminalKeys.ENTER as string); // Enter （Enter キー）
       });
       await waitUntilReady();
       await act(async () => {
-        stdin.write(TerminalKeys.DOWN_ARROW as string); // Down
+        stdin.write(TerminalKeys.DOWN_ARROW as string); // Down （下へ）
       });
       await waitUntilReady();
       await act(async () => {
-        stdin.write(TerminalKeys.ENTER as string); // Enter
+        stdin.write(TerminalKeys.ENTER as string); // Enter （Enter キー）
       });
       await waitUntilReady();
 
       // Should track multiple modified settings
+      // 変更した複数の設定がすべて記録されること。
       unmount();
     });
 
@@ -1345,9 +1395,10 @@ describe('SettingsDialog', () => {
       );
 
       // Navigate down many times to test scrolling
+      // 何度も下へ移動してスクロールを確かめる。
       await act(async () => {
         for (let i = 0; i < 10; i++) {
-          stdin.write(TerminalKeys.DOWN_ARROW as string); // Down arrow
+          stdin.write(TerminalKeys.DOWN_ARROW as string); // Down arrow （下矢印キー）
         }
       });
       await waitUntilReady();
@@ -1552,6 +1603,7 @@ describe('SettingsDialog', () => {
 
       const output = lastFrame();
       // Should contain settings labels
+      // 設定項目のラベルが含まれること。
       expect(output).toContain('Settings');
       unmount();
     });
@@ -1566,12 +1618,14 @@ describe('SettingsDialog', () => {
       );
 
       // Toggle a non-restart-required setting (like hideTips)
+      // hideTips など、再起動が不要な設定を切り替える。
       await act(async () => {
-        stdin.write(TerminalKeys.ENTER as string); // Enter - toggle current setting
+        stdin.write(TerminalKeys.ENTER as string); // Enter - toggle current setting（Enter で現在の設定を切り替える。）
       });
       await waitUntilReady();
 
       // Should save immediately without showing restart prompt
+      // 再起動の案内を出さずに設定をすぐ保存すること。
       unmount();
     });
 
@@ -1583,8 +1637,10 @@ describe('SettingsDialog', () => {
 
       // This test would need to navigate to a specific restart-required setting
       // Since we can't easily target specific settings, we test the general behavior
+      // 再起動の必要な設定を特定して移動するのが難しいため、ここでは特定の項目に依存しない挙動を検証する。
 
       // Should not show restart prompt initially
+      // 初めは再起動の案内が表示されないこと。
       await waitFor(() => {
         expect(lastFrame()).not.toContain(
           'Changes that require a restart have been modified',
@@ -1601,6 +1657,7 @@ describe('SettingsDialog', () => {
       const { unmount } = await renderDialog(settings, onSelect);
 
       // Restart prompt should be cleared when switching scopes
+      // 設定範囲を切り替えると再起動の案内が消えること。
       unmount();
     });
   });
@@ -1620,6 +1677,7 @@ describe('SettingsDialog', () => {
 
       const output = lastFrame();
       // Settings should show inherited values
+      // 設定に継承した値が表示されること。
       expect(output).toContain('Settings');
       unmount();
     });
@@ -1638,6 +1696,7 @@ describe('SettingsDialog', () => {
 
       const output = lastFrame();
       // Should show settings with override indicators
+      // 値が上書きされていることを示す印が表示されること。
       expect(output).toContain('Settings');
       unmount();
     });
@@ -1693,10 +1752,13 @@ describe('SettingsDialog', () => {
 
       // With the store pattern, setValue is called atomically per key.
       // Sibling preservation is handled by LoadedSettings internally.
+      // ストアではキーごとに setValue を呼び、変更をひとまとまりで反映する。
+      // 同じ階層の他の設定を保持するのは LoadedSettings の役割。
       const calls = setValueSpy.mock.calls;
       expect(calls.length).toBeGreaterThan(0);
       calls.forEach((call) => {
         // Each call should target only 'tools.shell.showColor'
+        // 各呼び出しが変更するのは tools.shell.showColor だけ。
         expect(call[1]).toBe('tools.shell.showColor');
       });
 
@@ -1715,6 +1777,7 @@ describe('SettingsDialog', () => {
       );
 
       // Rapid navigation
+      // 短い間隔で繰り返し移動する。
       await act(async () => {
         for (let i = 0; i < 5; i++) {
           stdin.write(TerminalKeys.DOWN_ARROW as string);
@@ -1724,6 +1787,7 @@ describe('SettingsDialog', () => {
       await waitUntilReady();
 
       // Should not crash
+      // 画面が異常終了しないこと。
       unmount();
     });
 
@@ -1747,6 +1811,7 @@ describe('SettingsDialog', () => {
         await waitUntilReady();
 
         // Should reset the current setting to its default value
+        // 現在の設定が既定値に戻ること。
         unmount();
       },
     );
@@ -1761,6 +1826,7 @@ describe('SettingsDialog', () => {
       );
 
       // Try to navigate when potentially at bounds
+      // 一覧の端に達している可能性がある状態で、さらに移動を試す。
       await act(async () => {
         stdin.write(TerminalKeys.DOWN_ARROW as string);
       });
@@ -1780,16 +1846,20 @@ describe('SettingsDialog', () => {
       const { lastFrame, unmount } = await renderDialog(settings, onSelect);
 
       // Wait for initial render
+      // 初回の描画を待つ。
       await waitFor(() => {
         expect(lastFrame()).toContain('Vim Mode');
       });
 
       // Verify initial state: settings section active, scope tabs visible
-      expect(lastFrame()).toContain('Vim Mode'); // Settings section active
-      expect(lastFrame()).toContain('User Settings'); // Scope tabs visible
+      // 初期状態で設定欄にフォーカスがあり、設定範囲のタブが見えることを確かめる。
+      expect(lastFrame()).toContain('Vim Mode'); // Settings section active（設定欄にフォーカスがある。）
+      expect(lastFrame()).toContain('User Settings'); // Scope tabs visible（設定範囲のタブが表示される。）
 
       // This test validates the rendered UI structure for tab navigation
       // Actual tab behavior testing is complex due to keypress handling
+      // タブ移動に必要な画面の構成を描画結果から検証する。
+      // 実際のタブ切り替えはキー入力処理を伴い、テストが複雑になる。
 
       unmount();
     });
@@ -1798,6 +1868,7 @@ describe('SettingsDialog', () => {
   describe('Error Recovery', () => {
     it('should handle malformed settings gracefully', async () => {
       // Create settings with potentially problematic values
+      // 扱いに注意が必要な値を含む設定を用意する。
       const settings = createMockSettings({
         user: {
           settings: { vimMode: null as unknown as boolean },
@@ -1810,6 +1881,7 @@ describe('SettingsDialog', () => {
       const { lastFrame, unmount } = await renderDialog(settings, onSelect);
 
       // Should still render without crashing
+      // その値でも異常終了せずに描画できること。
       expect(lastFrame()).toContain('Settings');
       unmount();
     });
@@ -1819,6 +1891,7 @@ describe('SettingsDialog', () => {
       const onSelect = vi.fn();
 
       // Should not crash even if some settings are missing definitions
+      // 一部の設定に定義がなくても異常終了しないこと。
       const { lastFrame, unmount } = await renderDialog(settings, onSelect);
 
       expect(lastFrame()).toContain('Settings');
@@ -1834,20 +1907,25 @@ describe('SettingsDialog', () => {
       const { lastFrame, unmount } = await renderDialog(settings, onSelect);
 
       // Wait for initial render
+      // 初回の描画を待つ。
       await waitFor(() => {
         expect(lastFrame()).toContain('Vim Mode');
       });
 
       // Verify the complete UI is rendered with all necessary sections
-      expect(lastFrame()).toContain('Settings'); // Title
-      expect(lastFrame()).toContain('Vim Mode'); // Active setting
-      expect(lastFrame()).toContain('User Settings'); // Scope tabs
-      expect(lastFrame()).toContain('Project Settings'); // Scope tabs
+      // 画面に必要な各領域がすべて描画されることを確かめる。
+      expect(lastFrame()).toContain('Settings'); // Title（画面の見出し）
+      expect(lastFrame()).toContain('Vim Mode'); // Active setting（選択中の設定）
+      expect(lastFrame()).toContain('User Settings'); // Scope tabs（設定範囲のタブ）
+      expect(lastFrame()).toContain('Project Settings'); // Scope tabs（設定範囲のタブ）
       // Use regex for more flexible help text matching
+      // ヘルプ文の照合を一部の表記の違いに依存させないよう、正規表現を使う。
       expect(lastFrame()).toMatch(/Tab.*switch.*Esc.*back/);
 
       // This test validates the complete UI structure is available for user workflow
       // Individual interactions are tested in focused unit tests
+      // 一連のユーザー操作に必要な画面の構造がすべてそろうことを検証する。
+      // 個々の操作はそれぞれの単体テストで確かめる。
 
       unmount();
     });
@@ -1862,29 +1940,32 @@ describe('SettingsDialog', () => {
       );
 
       // Toggle multiple settings
+      // 複数の設定を切り替える。
       await act(async () => {
-        stdin.write(TerminalKeys.ENTER as string); // Enter
+        stdin.write(TerminalKeys.ENTER as string); // Enter （Enter キー）
       });
       await waitUntilReady();
       await act(async () => {
-        stdin.write(TerminalKeys.DOWN_ARROW as string); // Down
+        stdin.write(TerminalKeys.DOWN_ARROW as string); // Down （下へ）
       });
       await waitUntilReady();
       await act(async () => {
-        stdin.write(TerminalKeys.ENTER as string); // Enter
+        stdin.write(TerminalKeys.ENTER as string); // Enter （Enter キー）
       });
       await waitUntilReady();
       await act(async () => {
-        stdin.write(TerminalKeys.DOWN_ARROW as string); // Down
+        stdin.write(TerminalKeys.DOWN_ARROW as string); // Down （下へ）
       });
       await waitUntilReady();
       await act(async () => {
-        stdin.write(TerminalKeys.ENTER as string); // Enter
+        stdin.write(TerminalKeys.ENTER as string); // Enter （Enter キー）
       });
       await waitUntilReady();
 
       // The test verifies that all changes are preserved and the dialog still works
       // This tests the fix for the bug where changing one setting would reset all pending changes
+      // どの変更も保持され、画面で続けて操作できることを確かめる。
+      // 1項目の変更でそれまでの未反映の変更がすべて元に戻っていた不具合の再発を防ぐ。
       unmount();
     });
 
@@ -1898,28 +1979,30 @@ describe('SettingsDialog', () => {
       );
 
       // Multiple scope changes
+      // 設定範囲を複数回切り替える。
       await act(async () => {
-        stdin.write(TerminalKeys.TAB as string); // Tab to scope
+        stdin.write(TerminalKeys.TAB as string); // Tab to scope（Tab で設定範囲の選択欄に移る。）
       });
       await waitUntilReady();
       await act(async () => {
-        stdin.write('2'); // Workspace
+        stdin.write('2'); // Workspace（ワークスペースの範囲を選ぶ。）
       });
       await waitUntilReady();
       await act(async () => {
-        stdin.write(TerminalKeys.TAB as string); // Tab to settings
+        stdin.write(TerminalKeys.TAB as string); // Tab to settings（Tab で設定欄に移る。）
       });
       await waitUntilReady();
       await act(async () => {
-        stdin.write(TerminalKeys.TAB as string); // Tab to scope
+        stdin.write(TerminalKeys.TAB as string); // Tab to scope（Tab で設定範囲の選択欄に移る。）
       });
       await waitUntilReady();
       await act(async () => {
-        stdin.write('1'); // User
+        stdin.write('1'); // User（ユーザーの範囲を選ぶ。）
       });
       await waitUntilReady();
 
       // Should maintain consistent state
+      // 範囲を切り替えても状態の整合性が保たれること。
       unmount();
     });
 
@@ -1936,12 +2019,14 @@ describe('SettingsDialog', () => {
       );
 
       // This would test the restart workflow if we could trigger it
+      // 再起動が必要な状態を作れれば、ここで再起動の流れを検証できる。
       await act(async () => {
-        stdin.write('r'); // Try restart key
+        stdin.write('r'); // Try restart key（再起動キーを押してみる。）
       });
       await waitUntilReady();
 
       // Without restart prompt showing, this should have no effect
+      // 再起動の案内が出ていないときは影響しないこと。
       expect(onRestartRequest).not.toHaveBeenCalled();
 
       unmount();
@@ -1951,26 +2036,32 @@ describe('SettingsDialog', () => {
   describe('Restart and Search Conflict Regression', () => {
     it('should keep search visible but unfocused when restart prompt appears', async () => {
       // Use a schema whose first focused item requires restart.
+      // 初めから選択される項目の変更に再起動が必要なスキーマを使う。
       vi.mocked(getSettingsSchema).mockReturnValue(RESTART_FIRST_FAKE_SCHEMA);
       const settings = createMockSettings();
 
       const { lastFrame, unmount } = await renderDialog(settings, vi.fn());
 
       // Wait for initial render
+      // 初回の描画を待つ。
       await waitFor(() => expect(lastFrame()).toContain('Show Color'));
 
       // Search should be visible before restart prompt
+      // 再起動の案内が出る前に検索欄が表示されること。
       expect(lastFrame()).toContain('Search to filter');
 
       // Directly mutate the setting to trigger a restart-required diff.
+      // 設定値を直接変更し、再起動を必要とする差分を作る。
       await act(async () => {
         settings.setValue(SettingScope.User, 'tools.shell.showColor', false);
       });
 
       // The restart prompt should now be visible
+      // 再起動の案内が表示されること。
       await waitFor(() => expect(lastFrame()).toContain('Restart required.'));
 
       // Search box should STILL be visible (just unfocused)
+      // 検索欄はフォーカスを失っても、引き続き表示されること。
       expect(lastFrame()).toContain('Search to filter');
 
       unmount();
@@ -1990,20 +2081,23 @@ describe('SettingsDialog', () => {
       );
 
       // Search for 'chat history' to filter the list
+      // 「chat history」で検索して一覧を絞り込む。
       await act(async () => {
         stdin.write('chat history');
       });
       await waitUntilReady();
 
       // Press Down Arrow to focus the list
+      // 下キーで一覧にフォーカスを移す。
       await act(async () => {
         stdin.write(TerminalKeys.DOWN_ARROW);
       });
       await waitUntilReady();
 
       // Press Enter to start editing, type new value, and commit
+      // Enter で編集を始め、新しい値を入力して確定する。
       await act(async () => {
-        stdin.write('\r'); // Start editing
+        stdin.write('\r'); // Start editing（編集を始める。）
       });
       await waitUntilReady();
       await act(async () => {
@@ -2011,11 +2105,12 @@ describe('SettingsDialog', () => {
       });
       await waitUntilReady();
       await act(async () => {
-        stdin.write('\r'); // Commit
+        stdin.write('\r'); // Commit （確定）
       });
       await waitUntilReady();
 
       // Simulate the settings file being updated on disk
+      // ディスク上の設定ファイルが更新された状態を再現する。
       await act(async () => {
         settings.setValue(
           SettingScope.User,
@@ -2026,6 +2121,7 @@ describe('SettingsDialog', () => {
       await waitUntilReady();
 
       // Press Escape to exit
+      // Esc を押して閉じる。
       await act(async () => {
         stdin.write('\u001B');
       });
@@ -2112,11 +2208,11 @@ describe('SettingsDialog', () => {
       const { stdin, unmount } = await renderDialog(settings, vi.fn());
 
       await act(async () => {
-        stdin.write(TerminalKeys.ENTER as string); // Start editing first array setting
+        stdin.write(TerminalKeys.ENTER as string); // Start editing first array setting（1番目の配列型設定の編集を始める。）
       });
       await typeInput(stdin, 'first/path, second/path,third/path');
       await act(async () => {
-        stdin.write(TerminalKeys.ENTER as string); // Commit
+        stdin.write(TerminalKeys.ENTER as string); // Commit （確定）
       });
 
       await waitFor(() => {
@@ -2138,14 +2234,14 @@ describe('SettingsDialog', () => {
       const { stdin, unmount } = await renderDialog(settings, vi.fn());
 
       await act(async () => {
-        stdin.write(TerminalKeys.DOWN_ARROW as string); // Move to second array setting
+        stdin.write(TerminalKeys.DOWN_ARROW as string); // Move to second array setting（2番目の配列型設定に移る。）
       });
       await act(async () => {
-        stdin.write(TerminalKeys.ENTER as string); // Start editing
+        stdin.write(TerminalKeys.ENTER as string); // Start editing（編集を始める。）
       });
       await typeInput(stdin, '["^github\\\\.com/.*$", "^gitlab\\\\.com/.*$"]');
       await act(async () => {
-        stdin.write(TerminalKeys.ENTER as string); // Commit
+        stdin.write(TerminalKeys.ENTER as string); // Commit （確定）
       });
 
       await waitFor(() => {
@@ -2171,12 +2267,14 @@ describe('SettingsDialog', () => {
       );
 
       // Wait for initial render and verify that search is not active
+      // 初回描画を待ち、検索モードに入っていないことを確かめる。
       await waitFor(() => {
         expect(lastFrame()).not.toContain('> Search:');
       });
       expect(lastFrame()).toContain('Search to filter');
 
       // Press '/' to enter search mode
+      // スラッシュキーで検索モードに入る。
       await act(async () => {
         stdin.write('/');
       });
@@ -2230,6 +2328,7 @@ describe('SettingsDialog', () => {
       });
 
       // Press Escape
+      // Esc を押す。
       await act(async () => {
         stdin.write(TerminalKeys.ESCAPE);
       });
@@ -2238,6 +2337,8 @@ describe('SettingsDialog', () => {
       await waitFor(() => {
         // onSelect is called with (settingName, scope).
         // undefined settingName means "close dialog"
+        // onSelect には設定名と設定範囲を渡す。
+        // 設定名が undefined なら、ダイアログを閉じる操作を表す。
         expect(onSelect).toHaveBeenCalledWith(undefined, expect.anything());
       });
 
@@ -2262,6 +2363,7 @@ describe('SettingsDialog', () => {
       });
 
       // Press backspace
+      // Backspace を押す。
       await act(async () => {
         stdin.write(TerminalKeys.BACKSPACE);
       });
@@ -2294,6 +2396,7 @@ describe('SettingsDialog', () => {
       });
 
       // ctrl+a moves to start, ctrl+k kills to end of line.
+      // Ctrl+A で行頭に移動し、Ctrl+K でそこから行末までを削除する。
       await act(async () => {
         stdin.write('\x01'); // ctrl+a
         stdin.write('\x0b'); // ctrl+k
@@ -2326,6 +2429,7 @@ describe('SettingsDialog', () => {
       });
 
       // Cursor is at end; ctrl+u kills everything to the left.
+      // カーソルは末尾にあるので、Ctrl+U で左側の文字をすべて削除する。
       await act(async () => {
         stdin.write('\x15'); // ctrl+u
       });
@@ -2349,6 +2453,7 @@ describe('SettingsDialog', () => {
       );
 
       // Type a search query that won't match any settings
+      // どの設定にも一致しない検索語を入力する。
       await act(async () => {
         stdin.write('nonexistentsetting');
       });
@@ -2356,8 +2461,8 @@ describe('SettingsDialog', () => {
 
       await waitFor(() => {
         expect(lastFrame()).toContain('nonexistentsetting');
-        expect(lastFrame()).not.toContain('Vim Mode'); // Should not contain any settings
-        expect(lastFrame()).not.toContain('Enable Auto Update'); // Should not contain any settings
+        expect(lastFrame()).not.toContain('Vim Mode'); // Should not contain any settings（設定項目が表示されないこと。）
+        expect(lastFrame()).not.toContain('Enable Auto Update'); // Should not contain any settings（設定項目が表示されないこと。）
       });
 
       unmount();
@@ -2370,6 +2475,8 @@ describe('SettingsDialog', () => {
      * These tests capture the visual output of the component in various states.
      * The snapshots help ensure UI consistency and catch unintended visual changes.
      */
+    // ink-testing-library で SettingsDialog の各状態を描画し、その結果をスナップショットに記録する。
+    // 意図しない見た目の変化を検出し、画面の一貫性を確かめる。
 
     // skip: 现存失败
     it.skip.each([

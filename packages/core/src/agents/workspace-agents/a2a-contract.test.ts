@@ -73,8 +73,14 @@ describe('A2A contract', () => {
       unknown: [],
     });
     // Addresses that were never mentions are left alone.
+    //
+    // 日本語
+    // もともとメンションではなかった宛先表記は、そのまま保ちます。
     expect(text).toContain('ops@example.com');
     // A caller naming the granted agent again does not change who answers.
+    //
+    // 日本語
+    // 呼び出し元が許可済みのエージェントの名前をもう一度書いても、応答する相手は変わりません。
     const repeated = a2aMentionText('lead', '@lead hi', roster);
     expect(parseMentions(repeated, roster).ids).toEqual(['ag_lead']);
   });

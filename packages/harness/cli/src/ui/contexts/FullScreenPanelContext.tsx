@@ -19,17 +19,25 @@ import type { ReactNode } from 'react';
  * A registered full-screen panel definition.
  * Panels can be opened/closed/toggled by their unique ID.
  */
+// 登録済みの全画面パネルの定義。
+// 一意の ID で開閉や切り替えができる。
 export interface FullScreenPanelDef {
   /** Unique identifier for this panel (e.g. 'debug-console', 'diff-file') */
+  // パネルの一意の識別子。
+  // たとえば debug-console や diff-file。
   id: string;
   /** The component to render when this panel is active */
+  // パネルが有効なときに描画するコンポーネント。
   component: ReactNode;
 }
 
 export interface FullScreenPanelState {
   /** Currently active panel ID, or null if no panel is open */
+  // 現在開いているパネルの ID。
+  // 開いていなければ null。
   activePanelId: string | null;
   /** Currently rendered component */
+  // 現在描画中のコンポーネント。
   activeComponent: ReactNode | null;
 }
 
@@ -38,16 +46,23 @@ export interface FullScreenPanelActions {
    * Open a panel by ID. If the panel was registered, renders its component.
    * If a component is passed directly, it's used as an ad-hoc panel.
    */
+  // ID でパネルを開く。
+  // 登録済みならそのコンポーネントを描き、直接コンポーネントが渡された場合はその場限りのパネルとして使う。
   open: (id: string, component?: ReactNode) => void;
   /** Close the currently active panel (or a specific panel by ID) */
+  // 現在のパネル、または ID で指定したパネルを閉じる。
   close: (id?: string) => void;
   /** Toggle a panel: open if closed, close if open */
+  // 閉じていれば開き、開いていれば閉じる。
   toggle: (id: string, component?: ReactNode) => void;
   /** Register a panel definition for later use */
+  // 後で使うためにパネル定義を登録する。
   register: (def: FullScreenPanelDef) => void;
   /** Unregister a panel */
+  // パネルの登録を解除する。
   unregister: (id: string) => void;
   /** Check if a specific panel is currently active */
+  // 指定のパネルが現在有効か調べる。
   isOpen: (id: string) => boolean;
 }
 
@@ -76,6 +91,7 @@ const noopValue: FullScreenPanelContextValue = {
 export const useFullScreenPanel = (): FullScreenPanelContextValue => {
   const ctx = useContext(FullScreenPanelContext);
   // Return no-op when outside provider (tests, non-interactive mode)
+  // テストや非対話モードなどプロバイダーの外では、何もしない操作を返す。
   return ctx ?? noopValue;
 };
 
@@ -86,6 +102,8 @@ interface FullScreenPanelProviderProps {
    * Used to sync with the existing UIState.fullScreenDialog for backward
    * compatibility during migration.
    */
+  // 全画面ダイアログの状態が変わったときに呼ぶ。
+  // 移行中の後方互換性のため、既存の UIState.fullScreenDialog と同期する。
   onDialogChange?: (component: ReactNode | null) => void;
 }
 
@@ -148,6 +166,7 @@ export const FullScreenPanelProvider: React.FC<
     (id: string) => {
       registry.delete(id);
       // If the unregistered panel was active, close it
+      // 登録を解除したパネルが開いていれば閉じる。
       if (activePanelId === id) {
         setPanel(null, null);
       }

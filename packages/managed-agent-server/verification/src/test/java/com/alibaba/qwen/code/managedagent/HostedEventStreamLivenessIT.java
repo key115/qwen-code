@@ -58,6 +58,12 @@ import static org.assertj.core.api.Assertions.assertThat;
  * idle bound, checked every 4.5 s. Each case owns its database: a Turn a
  * case leaves waiting on a retry must not be dispatched by a later
  * class's Spring, nor theirs by this one.
+ *
+ * 同梱構成での Hosted イベントストリームの生存確認（#14135）。MySQL 上の Spring、同梱 Harness、
+ * および両者の間に置く TCP リレーを使う。リレーはイベント接続を半開きのまま保持したり、
+ * 転送を停止したりできる。出荷時の値である Harness のキープアライブ 15 秒、クライアントの
+ * アイドル上限 45 秒、検査間隔 4.5 秒を使う。各ケースが専用データベースを持ち、再試行待ちの
+ * Turn を後続クラスの Spring がディスパッチしたり、その逆が起きたりすることを防ぐ。
  */
 class HostedEventStreamLivenessIT {
     private static final String MODEL = "hosted-liveness-fixture";
@@ -68,10 +74,13 @@ class HostedEventStreamLivenessIT {
     private static final long KEEPALIVE_MILLIS = 15_000;
     private static final long IDLE_BOUND_MILLIS = 45_000;
     // The watchdog's tick: an abort lands at most this far past the bound.
+    // ウォッチドッグの検査間隔。中断が上限より遅れるのはこの間隔までである。
     private static final long TICK_MILLIS = IDLE_BOUND_MILLIS / 10;
     // Scheduling slack on a loaded runner, on top of the tick.
+    // 高負荷のテスト環境で生じるスケジューリングのずれとして、通常の検査間隔に加える余裕。
     private static final long SLACK_MILLIS = 3_000;
     // Longer than the bound, inside the Harness's 120 s first-response wait.
+    // 上限より長く、Harness が最初の応答を待つ 120 秒の範囲内にする。
     private static final long QUIET_MILLIS = IDLE_BOUND_MILLIS + 10_000;
     private static final String IDLE_RETRY =
             "failure=HarnessStreamIdleFailure";
@@ -104,6 +113,8 @@ class HostedEventStreamLivenessIT {
 
     // Probe 1: a Turn with no events for longer than the bound keeps its
     // stream, because the keepalives keep arriving.
+    // 検査 1。Turn から上限を超えてイベントが届かなくても、キープアライブは継続して届くためストリーム
+    // は維持される。
     @Test
     @Timeout(240)
     void aQuietTurnOutlivesTheIdleBound() throws Exception {
@@ -118,6 +129,8 @@ class HostedEventStreamLivenessIT {
         System.out.println("HOSTED_LIVENESS_KEEPALIVE_GAPS_MS " + gaps);
         // The quiet phase spans the bound, so several keepalives crossed
         // the relay, each well inside the bound.
+        // 無通信の区間は上限より長いので、その間に複数回のキープアライブがリレーを通過する。
+        // 各回の間隔は上限を十分下回る。
         assertThat(gaps).hasSizeGreaterThanOrEqualTo(2);
         assertThat(gaps).allSatisfy(gap -> assertThat(gap)
                 .isLessThan(KEEPALIVE_MILLIS + SLACK_MILLIS));
@@ -129,6 +142,9 @@ class HostedEventStreamLivenessIT {
     // Spring side open, with no restart and no other call. The Turn's
     // reader ends with the typed outcome within the bound plus one tick,
     // and the Turn goes to a retry instead of hanging.
+    // 検査 2。Spring 側の接続を維持するリレーの先で Harness を SIGKILL し、再起動も別の呼び出しも行わ
+    // ない。Turn の読み取り側は上限に検査間隔 1 回を加えた時間内に所定の型の結果で終了し、Turn
+    // は停止したままにならず再試行へ進む。
     @Test
     @Timeout(240)
     void aKilledHarnessBehindAHalfOpenStreamEndsTheReadWithinTheBound()
@@ -138,6 +154,7 @@ class HostedEventStreamLivenessIT {
         awaitStreamLive();
         // The release check below proves something only if it sees the
         // reader while it is parked.
+        // 後続の解放検査に意味があるのは、待機中の読み取り側を実際に観測できた場合だけである。
         await(() -> parkedReaders().size() == 1, 10, "parked reader");
         relay.holdOnUpstreamDeath();
         long killed = System.nanoTime();
@@ -161,11 +178,15 @@ class HostedEventStreamLivenessIT {
                 .isGreaterThanOrEqualTo(1);
         // The original finding: Turn readers stayed parked in
         // HarnessEventStream.next on the half-open stream.
+        // 元の調査結果では、半開きのストリームに対して Turn の読み取り側が HarnessEventStream.next
+        // で待機したままになっていた。
         await(() -> parkedReaders().isEmpty(), 10, "reader release");
     }
 
     // Probe 4: a Turn cancel while the reader is parked on a quiet stream
     // still settles through the original cancel command.
+    // 検査 4。イベントのないストリームで読み取りが待機中でも、Turn のキャンセルは元の
+    // キャンセルコマンドによって確定する。
     @Test
     @Timeout(180)
     void aCancelDuringAQuietReadSettlesThroughTheCancelCommand()
@@ -190,6 +211,9 @@ class HostedEventStreamLivenessIT {
     // Probe 5: the Harness stays alive but its stream stops reaching
     // Spring. After the idle timeout the Turn re-attaches, and the record
     // decides: the model runs once and the Turn completes once.
+    // 検査 5。Harness は稼働中だが、ストリームが Spring に届かなくなる場合を確認する。
+    // アイドルタイムアウト後に Turn が再接続し、記録に基づいて確定する。モデルの実行も Turn
+    // の完了も一度だけである。
     @Test
     @Timeout(240)
     void aStalledStreamReattachesWithoutReplayingTheTurn() throws Exception {
@@ -253,6 +277,7 @@ class HostedEventStreamLivenessIT {
                 "--qwen.managed-agent.dispatch.retry-max-delay=1s");
         // Attached after the context starts: Spring Boot resets logback
         // while it boots.
+        // Spring Boot が起動時に logback をリセットするため、コンテキストの起動後に接続する。
         coordinatorLog.start();
         ((Logger) LoggerFactory.getLogger(HarnessCoordinator.class))
                 .addAppender(coordinatorLog);
@@ -267,6 +292,8 @@ class HostedEventStreamLivenessIT {
 
     // The Turn is running inside the model call and its events stream has
     // carried at least one keepalive through the relay.
+    // Turn はモデル呼び出し中で、そのイベントストリームでは少なくとも一度キープアライブがリレーを通過
+    // している。
     private void awaitStreamLive() throws InterruptedException {
         assertThat(modelHeld.await(60, TimeUnit.SECONDS))
                 .as("model call\n%s", logs()).isTrue();
@@ -305,6 +332,8 @@ class HostedEventStreamLivenessIT {
 
     // Turn readers run on virtual threads, which Thread.getAllStackTraces()
     // leaves out; a JDK thread dump lists them with their stacks.
+    // Turn の読み取り側は仮想スレッドで動き、Thread.getAllStackTraces() には含まれない。
+    // JDK のスレッドダンプならスタックも含めて一覧にできる。
     private List<String> parkedReaders() {
         Path dump = temporary.resolve("threads-" + UUID.randomUUID() + ".txt")
                 .toAbsolutePath();
@@ -314,6 +343,7 @@ class HostedEventStreamLivenessIT {
                             HotSpotDiagnosticMXBean.ThreadDumpFormat.TEXT_PLAIN);
             List<String> parked = new ArrayList<>();
             // Each thread starts a line with "#<id>", its frames indented.
+            // 各スレッドの行は # と ID で始まり、そのスレッドのフレームは字下げされる。
             for (String thread : Files.readString(dump).split("\n(?=#)")) {
                 if (thread.contains(".HarnessEventStream.next(")) {
                     parked.add(thread.lines().findFirst().orElseThrow());
@@ -327,6 +357,7 @@ class HostedEventStreamLivenessIT {
                 Files.deleteIfExists(dump);
             } catch (IOException ignored) {
                 // The temporary directory goes with the test.
+                // 一時ディレクトリはテストの終了とともに片付ける。
             }
         }
     }
@@ -386,6 +417,8 @@ class HostedEventStreamLivenessIT {
 
     // Holds the reply without writing a byte, so the Harness commits no
     // event and its stream carries only keepalives.
+    // 1 バイトも書かずに応答を保留する。これで Harness はイベントをコミットせず、ストリームに流れるの
+    // はキープアライブだけになる。
     private void respondToModel(HttpExchange exchange) throws IOException {
         try {
             JsonNode request = json.readTree(exchange.getRequestBody());
@@ -560,6 +593,9 @@ class HostedEventStreamLivenessIT {
                 // parked on a held stream. Spring's close waits for its
                 // Turn readers, so with a broken bound it would hang
                 // the fork instead of failing the gate.
+                // リレーを先に終了する。接続リセットによって保留中のストリームに残った読み取りを終了させる
+                // ためである。Spring の終了は Turn の読み取り側を待つので、上限の実装が壊れている場合に逆順
+                // では検査が失敗せず、フォークごと停止してしまう。
                 if (relay != null) {
                     relay.close();
                 }

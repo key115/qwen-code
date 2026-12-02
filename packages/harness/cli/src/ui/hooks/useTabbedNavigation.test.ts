@@ -11,6 +11,8 @@ import { renderHook } from '../../test-utils/render.js';
 import { useTabbedNavigation } from './useTabbedNavigation.js';
 
 // Mock context registration hooks (called by the hook but not exercised in unit tests)
+// コンテキストに登録するフックをモックにします。
+// 対象フックから呼び出されますが、単体テストでは実際の処理を実行しません。
 vi.mock('../contexts/KeyboardContextRegistry.js', async (importOriginal) => {
   const actual =
     await importOriginal<
@@ -41,6 +43,8 @@ describe('useTabbedNavigation', () => {
     // Tab navigation is now handled by context-routing action handlers
     // (tabs:next, tabs:previous) which call goToNextTab/goToPrevTab.
     // We test the underlying navigation functions directly.
+    // タブ移動は、コンテキストに応じた操作ハンドラー（tabs:next、tabs:previous）から goToNextTab または goToPrevTab を呼び出して行います。
+    // ここでは移動関数を直接テストします。
 
     it('moves to next tab via goToNextTab', async () => {
       const { result } = await renderHook(() =>
@@ -335,6 +339,7 @@ describe('useTabbedNavigation', () => {
       rerender();
 
       // Should clamp to valid range
+      // 有効な範囲に収まるよう調整されるはずです。
       expect(result.current.currentIndex).toBe(2);
     });
   });

@@ -7,6 +7,7 @@
 
 import chalk from 'chalk';
 // File for 'qwen mcp list' command
+// 'qwen mcp list' コマンドの実装。
 import type { McpCommandOptions } from './options.js';
 import { Command } from '@commander-js/extra-typings';
 import { createCliSettingsService } from '../../config/createCliSettingsService.js';
@@ -64,6 +65,8 @@ async function testMCPConnection(
   );
   // SECURITY: Only test connection if workspace is trusted or if it's a remote server.
   // stdio servers execute local commands and must never run in untrusted workspaces.
+  // 接続を試すのは、ワークスペースが信頼済みの場合か、リモートサーバーの場合だけ。
+  // stdio サーバーはローカルコマンドを実行するため、未信頼のワークスペースでは絶対に起動しない。
   const isStdio = !!config.command;
   if (isStdio && !isTrusted) {
     return MCPServerStatus.DISCONNECTED;
@@ -112,6 +115,7 @@ async function testMCPConnection(
       serverName?: string,
     ) => {
       // In non-interactive list, we log everything through runLogger for consistency
+      // 非対話の一覧表示では、出力を統一するためにすべて runLogger 経由で記録する。
       if (severity === 'error') {
         runLogger.error(
           chalk.red(`Error${serverName ? ` (${serverName})` : ''}: ${message}`),
@@ -134,6 +138,7 @@ async function testMCPConnection(
   let transport;
   try {
     // Use the same transport creation logic as core
+    // Core と同じ方法でトランスポートを作成する。
     transport = await createTransport(serverName, config, false, mcpContext);
   } catch (error) {
     if (needsAuthentication(error)) {
@@ -147,6 +152,9 @@ async function testMCPConnection(
     // Attempt actual MCP connection with short timeout to keep the list
     // command responsive. A probe-stage HTTP 500 rebuilds the client and
     // transport once and retries the legacy initialize handshake.
+    // 一覧の応答を遅らせないよう、短いタイムアウトで実際の MCP 接続を試す。
+    // 確認中に HTTP 500 が返った場合は、クライアントとトランスポートを
+    // 一度作り直し、従来の initialize ハンドシェイクを再試行する。
     try {
       await client.connect(transport, {
         timeout: MCP_LIST_DEFAULT_TIMEOUT_MSEC,
@@ -168,6 +176,12 @@ async function testMCPConnection(
     // (connection dropped, timeout) means the server is not actually reachable.
     // The 2026-07-28 era removed ping entirely, so a modern connection is
     // already proven by the discover handshake.
+    // サーバーに ping を送り、MCP の基本的な通信を確認する。
+    // 最小限のサーバーは正当に ping を未実装とする場合がある（Method not found）。
+    // その場合も connect() が成功すれば利用可能と分かる。
+    // それ以外の失敗（接続断やタイムアウトなど）は、実際にサーバーに到達できないことを示す。
+    // 2026-07-28 版では ping が廃止されたため、新しい接続は
+    // discover ハンドシェイクだけで確認できる。
     if (client.getProtocolEra() !== 'modern') {
       try {
         await client.ping({ timeout: MCP_LIST_DEFAULT_TIMEOUT_MSEC });
@@ -232,6 +246,7 @@ export async function getServerStatus(
   }
 
   // Test all server types by attempting actual connection
+  // どの種別のサーバーでも、実際に接続を試みて確認する。
   return testMCPConnection(serverName, server, isTrusted, activeSettings);
 }
 
@@ -250,6 +265,8 @@ export async function loadMcpCommandContext(
   );
   // Command discovery already loaded legacy .env values. Reapply only the
   // environment permitted by this command's sources and project trust.
+  // コマンド探索はすでに従来の .env の値を読み込んでいる。このコマンドの
+  // 読み込み元とプロジェクトの信頼状態で許可された環境だけを適用し直す。
   restoreLoadedEnvironment();
   const service = await createCliSettingsService();
   const {

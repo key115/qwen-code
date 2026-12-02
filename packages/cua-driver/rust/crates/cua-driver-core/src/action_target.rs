@@ -1,4 +1,6 @@
 //! Per-call target normalization for lifecycle-independent capture modality.
+//!
+//! キャプチャ方式をライフサイクルに依存せず選べるよう、呼び出しごとに対象を正規化する。
 
 use crate::protocol::ToolResult;
 use serde_json::{json, Value};
@@ -27,6 +29,11 @@ fn invalid_target(message: impl Into<String>) -> ToolResult {
 /// by the current thin platform adapters. This runs once at the canonical
 /// dispatch boundary before authorization, so policy/resource checks and the
 /// platform worker see the same exact target.
+///
+/// 生成されたタグ付き共用体を、現在の薄いプラットフォームアダプターが
+/// 受け取る従来のフラットなフィールドに変換する。共通の
+/// ディスパッチ境界で認可前に一度だけ実行するため、ポリシー・リソースの
+/// 検査とプラットフォームワーカーが同一の対象を見る。
 pub fn normalize_action_target(tool_name: &str, args: &mut Value) -> Result<(), ToolResult> {
     let Some(object) = args.as_object_mut() else {
         return Ok(());

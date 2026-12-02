@@ -13,6 +13,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { waitFor } from '../../../test-utils/async.js';
 
 // Mock useStdout to provide a fixed size for testing
+// テストで端末サイズを固定するため useStdout をモックにする。
 vi.mock('ink', async (importOriginal) => {
   const actual = await importOriginal<typeof import('ink')>();
   return {
@@ -154,10 +155,12 @@ describe('ScrollableList Demo Behavior', () => {
     await waitUntilReady!();
 
     // Initial render should show Item 1000
+    // 初回描画で項目 1000 が見えること。
     expect(lastFrame!()).toContain('Item 1000');
     expect(lastFrame!()).toContain('Count: 1000');
 
     // Add item 1001
+    // 項目 1001 を追加する。
     await act(async () => {
       addItem?.();
     });
@@ -167,9 +170,10 @@ describe('ScrollableList Demo Behavior', () => {
       expect(lastFrame!()).toContain('Count: 1001');
     });
     expect(lastFrame!()).toContain('Item 1001');
-    expect(lastFrame!()).not.toContain('Item 990'); // Should have scrolled past it
+    expect(lastFrame!()).not.toContain('Item 990'); // Should have scrolled past it（スクロールでその項目が表示範囲を通り過ぎたこと。）
 
     // Add item 1002
+    // 項目 1002 を追加する。
     await act(async () => {
       addItem?.();
     });
@@ -182,12 +186,15 @@ describe('ScrollableList Demo Behavior', () => {
     expect(lastFrame!()).not.toContain('Item 991');
 
     // Scroll up directly via ref
+    // ref 経由で直接上にスクロールする。
     await act(async () => {
       listRef?.scrollBy(-5);
     });
     await waitUntilReady!();
 
     // Add item 1003 - should NOT be visible because we scrolled up
+    // 項目 1003 を追加する。
+    // 上にスクロールしてあるため、その項目は見えないこと。
     await act(async () => {
       addItem?.();
     });
@@ -258,18 +265,22 @@ describe('ScrollableList Demo Behavior', () => {
     await waitUntilReady!();
 
     // Initially at top, should see Normal Item 1
+    // 初期位置は先頭で、「Normal Item 1」が見えること。
     await waitFor(() => {
       expect(lastFrame!()).toContain('[Normal] Item 1');
     });
     expect(lastFrame!()).not.toContain('[STICKY] Item 1');
 
     // Scroll down slightly. Item 1 (height 3) is now partially off-screen (-2), so it should stick.
+    // 少し下にスクロールする。
+    // 高さ 3 の項目 1 は一部が画面外（-2）に出るので、固定表示になる。
     await act(async () => {
       listRef?.scrollBy(2);
     });
     await waitUntilReady!();
 
     // Now Item 1 should be stuck
+    // ここで項目 1 が固定されること。
     await waitFor(() => {
       expect(lastFrame!()).toContain('[STICKY] Item 1');
     });
@@ -278,6 +289,9 @@ describe('ScrollableList Demo Behavior', () => {
     // Scroll further down to unmount Item 1.
     // Viewport height 10, item height 3. Scroll to 10.
     // startIndex should be around 2, so Item 1 (index 0) is unmounted.
+    // さらに下にスクロールして項目 1 をアンマウントする。
+    // 表示領域の高さは 10、各項目の高さは 3。
+    // 位置 10 まで動かすと startIndex は 2 前後となり、項目 1（インデックス 0）がアンマウントされる。
     await act(async () => {
       listRef?.scrollTo(10);
     });
@@ -288,12 +302,14 @@ describe('ScrollableList Demo Behavior', () => {
     });
 
     // Scroll back to top
+    // 先頭までスクロールして戻る。
     await act(async () => {
       listRef?.scrollTo(0);
     });
     await waitUntilReady!();
 
     // Should be normal again
+    // 通常の表示に戻ること。
     await waitFor(() => {
       expect(lastFrame!()).toContain('[Normal] Item 1');
     });
@@ -341,11 +357,13 @@ describe('ScrollableList Demo Behavior', () => {
       await waitUntilReady!();
 
       // Initial state
+      // 初期状態。
       expect(lastFrame!()).toContain('Item 0');
       expect(listRef).toBeDefined();
       expect(listRef!.getScrollState()?.scrollTop).toBe(0);
 
       // Scroll Down (Shift+Down) -> \x1b[b
+      // 下にスクロールする（Shift+Down が送るシーケンス）。
       await act(async () => {
         stdin.write('\x1b[b');
       });
@@ -356,6 +374,7 @@ describe('ScrollableList Demo Behavior', () => {
       });
 
       // Scroll Up (Shift+Up) -> \x1b[a
+      // 上にスクロールする（Shift+Up が送るシーケンス）。
       await act(async () => {
         stdin.write('\x1b[a');
       });
@@ -366,6 +385,7 @@ describe('ScrollableList Demo Behavior', () => {
       });
 
       // Page Down -> \x1b[6~
+      // Page Down が送るシーケンス。
       await act(async () => {
         stdin.write('\x1b[6~');
       });
@@ -373,10 +393,12 @@ describe('ScrollableList Demo Behavior', () => {
 
       await waitFor(() => {
         // Height is 10, so should scroll ~10 units
+        // 高さが 10 なので、約 10 単位スクロールすること。
         expect(listRef?.getScrollState()?.scrollTop).toBeGreaterThanOrEqual(9);
       });
 
       // Page Up -> \x1b[5~
+      // Page Up が送るシーケンス。
       await act(async () => {
         stdin.write('\x1b[5~');
       });
@@ -387,6 +409,7 @@ describe('ScrollableList Demo Behavior', () => {
       });
 
       // End -> \x1b[1;5F (Ctrl+End)
+      // 末尾へ移動する Ctrl+End のシーケンス。
       await act(async () => {
         stdin.write('\x1b[1;5F');
       });
@@ -394,10 +417,13 @@ describe('ScrollableList Demo Behavior', () => {
 
       await waitFor(() => {
         // Total 50 items, height 10. Max scroll ~40.
+        // 全 50 件で高さは 10。
+        // 最大スクロール量は約 40。
         expect(listRef?.getScrollState()?.scrollTop).toBeGreaterThan(30);
       });
 
       // Home -> \x1b[1;5H (Ctrl+Home)
+      // 先頭へ移動する Ctrl+Home のシーケンス。
       await act(async () => {
         stdin.write('\x1b[1;5H');
       });
@@ -409,6 +435,7 @@ describe('ScrollableList Demo Behavior', () => {
 
       await act(async () => {
         // Let the scrollbar fade out animation finish
+        // スクロールバーが徐々に消えるアニメーションの完了を待つ。
         await new Promise((resolve) => setTimeout(resolve, 1600));
         result.unmount();
       });
@@ -492,11 +519,14 @@ describe('ScrollableList Demo Behavior', () => {
     await result!.waitUntilReady();
 
     // Scrolled to bottom, max scroll = 10 - 5 = 5
+    // 最下部にスクロール済み。
+    // 最大スクロール量は 10 - 5 = 5。
     await waitFor(() => {
       expect(listRef?.getScrollState()?.scrollTop).toBe(5);
     });
 
     // Remove last element and add 2 elements
+    // 最後の要素を削除し、要素を 2 件追加する。
     await act(async () => {
       setItemsFunc!((prev) => {
         const next = prev.slice(0, prev.length - 1);
@@ -509,11 +539,14 @@ describe('ScrollableList Demo Behavior', () => {
     await result!.waitUntilReady();
 
     // Auto scrolls to new bottom: max scroll = 11 - 5 = 6
+    // 新しい最下部に自動スクロールする。
+    // 最大スクロール量は 11 - 5 = 6。
     await waitFor(() => {
       expect(listRef?.getScrollState()?.scrollTop).toBe(6);
     });
 
     // Scroll up slightly
+    // 少し上にスクロールする。
     await act(async () => {
       listRef?.scrollBy(-2);
     });
@@ -524,6 +557,7 @@ describe('ScrollableList Demo Behavior', () => {
     });
 
     // Scroll back to bottom
+    // 最下部へスクロールして戻る。
     await act(async () => {
       listRef?.scrollToEnd();
     });
@@ -534,6 +568,7 @@ describe('ScrollableList Demo Behavior', () => {
     });
 
     // Add two more elements
+    // さらに要素を 2 件追加する。
     await act(async () => {
       setItemsFunc!((prev) => [
         ...prev,
@@ -545,6 +580,8 @@ describe('ScrollableList Demo Behavior', () => {
     await result!.waitUntilReady();
 
     // Auto scrolls to bottom: max scroll = 13 - 5 = 8
+    // 最下部に自動スクロールする。
+    // 最大スクロール量は 13 - 5 = 8。
     await waitFor(() => {
       expect(listRef?.getScrollState()?.scrollTop).toBe(8);
     });
@@ -580,6 +617,7 @@ describe('ScrollableList Demo Behavior', () => {
 
     const TestComp = () => {
       // items array is stable
+      // items 配列の参照は変わらない。
       const [items] = useState(() =>
         Array.from({ length: 5 }, (_, i) => ({
           id: String(i),
@@ -614,11 +652,13 @@ describe('ScrollableList Demo Behavior', () => {
     await result!.waitUntilReady();
 
     // Initially, total height is 5. viewport is 4. scroll is 1.
+    // 初期状態の合計の高さは 5、表示領域は 4、スクロール位置は 1。
     await waitFor(() => {
       expect(listRef?.getScrollState()?.scrollTop).toBe(1);
     });
 
     // Expand the last item locally, without re-rendering the list!
+    // 一覧を再描画せず、最後の項目だけをその場で展開する。
     await act(async () => {
       expandLastFunc!();
     });
@@ -628,6 +668,9 @@ describe('ScrollableList Demo Behavior', () => {
     // The total height becomes 6. It should remain scrolled to bottom, so scroll becomes 2.
     // This is expected to FAIL currently because VirtualizedList won't remeasure
     // unless data changes or container height changes.
+    // 合計の高さが 6 になる。
+    // 最下部への追従を保つので、スクロール位置は 2 になるべき。
+    // 現状ではデータまたはコンテナの高さが変わらない限り VirtualizedList が再測定しないため、このテストは失敗すると予想される。
     await waitFor(
       () => {
         expect(listRef?.getScrollState()?.scrollTop).toBe(2);
@@ -645,6 +688,7 @@ describe('ScrollableList Demo Behavior', () => {
 
     const TestComp = () => {
       // Items 1 to 5. Item 1 is very tall.
+      // 項目 1～5 のうち、項目 1 だけが非常に高い。
       const [items, setItems] = useState<Item[]>(
         Array.from({ length: 5 }, (_, i) => ({
           id: String(i + 1),
@@ -686,11 +730,14 @@ describe('ScrollableList Demo Behavior', () => {
     // Scroll is at bottom.
     // Heights: Item 1: 10, Item 2: 2, Item 3: 2, Item 4: 2, Item 5: 2.
     // Total height = 18. Container = 10. Max scroll = 8.
+    // スクロール位置は最下部。
+    // 項目の高さは順に 10、2、2、2、2 で合計 18、コンテナの高さは 10、最大スクロール量は 8。
     await waitFor(() => {
       expect(listRef?.getScrollState()?.scrollTop).toBe(8);
     });
 
     // Prepend an item!
+    // 先頭に項目を加える。
     await act(async () => {
       setItemsFunc!((prev) => [{ id: '0', title: 'Item 0' }, ...prev]);
     });
@@ -700,6 +747,9 @@ describe('ScrollableList Demo Behavior', () => {
     // Now items: 0(2), 1(10), 2(2), 3(2), 4(2), 5(2).
     // Total height = 20. Container = 10. Max scroll = 10.
     // Auto-scrolls to bottom because it was sticking!
+    // 追加後は項目 0～5 の高さが順に 2、10、2、2、2、2。
+    // 合計は 20、コンテナの高さは 10、最大スクロール量は 10。
+    // もともと最下部に追従していたので、自動で新しい最下部にスクロールする。
     await waitFor(() => {
       expect(listRef?.getScrollState()?.scrollTop).toBe(10);
     });

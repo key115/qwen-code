@@ -65,8 +65,8 @@ describe('useSettingsNavigation', () => {
     const { result } = await renderHook(() =>
       useSettingsNavigation({ items: mockItems, maxItemsToShow: 3 }),
     );
-    act(() => result.current.moveDown()); // to index 1
-    act(() => result.current.moveUp()); // back to 0
+    act(() => result.current.moveDown()); // to index 1（インデックス1に移動します。）
+    act(() => result.current.moveUp()); // back to 0（インデックス0へ戻ります。）
     expect(result.current.activeIndex).toBe(0);
   });
 
@@ -74,6 +74,9 @@ describe('useSettingsNavigation', () => {
     // Once the active item is filtered out of `items`, `activeIndex` falls back
     // to 0 as a display position. A hard-stopped move must not commit that
     // fallback, or the real selection is lost the moment the filter clears.
+    // 選択中の項目が絞り込みで items から除かれると、activeIndex は表示上の位置として0を使います。
+    // 端で止まる移動ではこの位置を選択として確定しないことを確認します。
+    // 確定すると、絞り込みを解除したときに元の選択を失います。
     const { result, rerender } = await renderHook(
       (props: { items: typeof mockItems }) =>
         useSettingsNavigation({
@@ -87,6 +90,7 @@ describe('useSettingsNavigation', () => {
     expect(result.current.activeItemKey).toBe('a');
 
     // Filter 'a' out of the list, the way typing in a search box would.
+    // 検索欄に入力したときと同じように、絞り込みで 'a' をリストから除きます。
     await act(async () => {
       rerender({ items: mockItems.slice(1) });
     });
@@ -114,6 +118,7 @@ describe('useSettingsNavigation', () => {
     );
     // Move to last item
     // Move to last item (index 4)
+    // 末尾の項目（インデックス4）に移動します。
     act(() => result.current.moveDown()); // 1
     act(() => result.current.moveDown()); // 2
     act(() => result.current.moveDown()); // 3
@@ -121,6 +126,7 @@ describe('useSettingsNavigation', () => {
     expect(result.current.activeIndex).toBe(4);
 
     // Move down once more
+    // もう一度下へ移動します。
     act(() => result.current.moveDown());
     expect(result.current.activeIndex).toBe(0);
   });
@@ -131,11 +137,11 @@ describe('useSettingsNavigation', () => {
       useSettingsNavigation({ items: mockItems, maxItemsToShow: 3 }),
     );
 
-    act(() => result.current.moveDown()); // index 1
-    act(() => result.current.moveDown()); // index 2, still offset 0
+    act(() => result.current.moveDown()); // index 1（インデックス1です。）
+    act(() => result.current.moveDown()); // index 2, still offset 0（インデックス2で、オフセットは0のままです。）
     expect(result.current.windowStart).toBe(0);
 
-    act(() => result.current.moveDown()); // index 3, offset should be 1
+    act(() => result.current.moveDown()); // index 3, offset should be 1（インデックス3です。オフセットは1になるはずです。）
     expect(result.current.windowStart).toBe(1);
   });
 
@@ -150,9 +156,9 @@ describe('useSettingsNavigation', () => {
     act(() => result.current.moveDown()); // 3
     expect(result.current.windowStart).toBe(1);
 
-    act(() => result.current.moveUp()); // index 2
-    act(() => result.current.moveUp()); // index 1, offset should become 1
-    act(() => result.current.moveUp()); // index 0, offset should become 0
+    act(() => result.current.moveUp()); // index 2（インデックス2です。）
+    act(() => result.current.moveUp()); // index 1, offset should become 1（インデックス1です。オフセットは1になるはずです。）
+    act(() => result.current.moveUp()); // index 0, offset should become 0（インデックス0です。オフセットは0になるはずです。）
     expect(result.current.windowStart).toBe(0);
   });
 
@@ -164,15 +170,16 @@ describe('useSettingsNavigation', () => {
     );
 
     act(() => result.current.moveDown());
-    act(() => result.current.moveDown()); // Item 'c'
+    act(() => result.current.moveDown()); // Item 'c'（項目 'c' です。）
     expect(result.current.activeItemKey).toBe('c');
 
     // Filter items but keep 'c'
+    // 項目を絞り込み、'c' は表示に残します。
     items = [mockItems[0], mockItems[2], mockItems[4]]; // 'a', 'c', 'e'
     rerender({ list: items });
 
     expect(result.current.activeItemKey).toBe('c');
-    expect(result.current.activeIndex).toBe(1); // 'c' is now at index 1
+    expect(result.current.activeIndex).toBe(1); // 'c' is now at index 1（'c' はインデックス1に移りました。）
   });
 
   describe('resetToKey', () => {
@@ -181,6 +188,7 @@ describe('useSettingsNavigation', () => {
         useSettingsNavigation({ items: mockItems, maxItemsToShow: 3 }),
       );
       // Start at 'a' (index 0)
+      // 'a'（インデックス0）から始めます。
       expect(result.current.activeItemKey).toBe('a');
 
       act(() => result.current.resetToKey('d'));
@@ -194,13 +202,17 @@ describe('useSettingsNavigation', () => {
         useSettingsNavigation({ items: mockItems, maxItemsToShow: 3 }),
       );
       // Initially at 'a' (index 0), windowStart = 0
+      // 最初は 'a'（インデックス0）で、windowStart は0です。
       expect(result.current.windowStart).toBe(0);
 
       // Jump to 'e' (index 4) — last item, window should shift down
+      // 末尾の 'e'（インデックス4）に移動します。
+      // 表示範囲は下にずれるはずです。
       act(() => result.current.resetToKey('e'));
 
       expect(result.current.activeIndex).toBe(4);
       // With 5 items, maxItemsToShow=3, centered on index 4 → windowStart=2
+      // 5項目で maxItemsToShow が3のとき、インデックス4を表示する範囲は windowStart が2になります。
       expect(result.current.windowStart).toBe(2);
     });
 
@@ -209,6 +221,7 @@ describe('useSettingsNavigation', () => {
         useSettingsNavigation({ items: mockItems, maxItemsToShow: 3 }),
       );
       // Move to 'c' first so we have a non-trivial state to preserve
+      // 初期状態から変化した状態を保持できるか確かめるため、まず 'c' に移動します。
       act(() => result.current.moveDown());
       act(() => result.current.moveDown());
       expect(result.current.activeItemKey).toBe('c');
@@ -216,6 +229,7 @@ describe('useSettingsNavigation', () => {
       act(() => result.current.resetToKey('nonexistent'));
 
       // State unchanged
+      // 状態に変化はありません。
       expect(result.current.activeItemKey).toBe('c');
       expect(result.current.activeIndex).toBe(2);
     });
@@ -230,6 +244,7 @@ describe('useSettingsNavigation', () => {
       act(() => result.current.resetToKey(null));
 
       // State unchanged
+      // 状態に変化はありません。
       expect(result.current.activeItemKey).toBe('b');
       expect(result.current.activeIndex).toBe(1);
     });

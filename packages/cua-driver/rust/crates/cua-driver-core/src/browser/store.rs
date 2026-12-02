@@ -14,6 +14,21 @@
 //! every snapshot of the navigated tab; stale refs refuse with
 //! `browser_ref_stale`, and frame identity is re-proven against the
 //! live frame tree before any mutation.
+//!
+//! セッション単位でターゲット、タブ、ページ上の参照に対する操作権限を管理するストア。
+//!
+//! ブラウザーのターゲット ID（`bt-<uuid>`）、タブ ID（`tab-<uuid>`）、ページ参照
+//! （`p<snapshot>:<index>`）は、内部構造に依存しないセッション単位の操作権限である。
+//! 発行元のセッション内でだけ解決でき、そのセッションが終われば名前空間全体を
+//! 破棄する。ID はプロセス全体のカウンターから発行し、別セッションの ID と
+//! 衝突しないようにする。別セッションに漏れた値を渡しても解決に失敗する。
+//!
+//! 参照は内部で CDP の `backendNodeId` と [`FrameRef`] に対応付ける。後者にはノードを
+//! 発行したフレーム（メイン、同一プロセスの iframe、OOPIF の子ターゲット）と、
+//! スナップショット時点での文書の識別情報（`frame_id` と `loader_id`）を
+//! 記録する。タブでページ遷移が起きると、そのタブのスナップショットを
+//! すべて無効にし、古い参照には `browser_ref_stale` で拒否を返す。変更操作の
+//! 前には毎回、現在のフレームツリーに照らして対象のフレームを確認し直す。
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -27,6 +42,8 @@ use super::semantic::SemanticDocument;
 use super::types::{BindingQuality, ProcessFingerprint, Rect};
 
 /// Browser action kinds proven for one semantic page ref.
+///
+/// ページ上の一つの意味的参照で実行可能と確認した、ブラウザー操作の種類。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BrowserActionKind {
@@ -51,6 +68,9 @@ impl BrowserActionKind {
 
 /// Browser-layout visibility. This is independent from native desktop
 /// foreground or occlusion state.
+///
+/// ブラウザーのレイアウト上の可視性。ネイティブデスクトップで
+/// の前面状態や、別のウィンドウによる遮蔽とは独立している。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BrowserVisibility {
@@ -80,14 +100,24 @@ impl BrowserVisibility {
 /// Which frame kind a ref was minted in. Exposed on the wire as a
 /// stable string via [`FrameKind::as_str`]; everything else about the
 /// frame stays internal.
+///
+/// 参照を発行したフレームの種類。[`FrameKind::as_str`] で安定した
+/// 文字列として通信上に公開する。その他のフレーム情報は内部に留める。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrameKind {
     /// The tab's main frame (including composed shadow DOM inside it).
+    ///
+    /// タブのメインフレーム。その内部で合成されたシャドウ DOM も含む。
     Main,
     /// A same-process iframe walked via `contentDocument`.
+    ///
+    /// `contentDocument` から走査した、同一プロセスの iframe。
     Iframe,
     /// An out-of-process iframe reached through a capability-tested
     /// child session beneath the tab's target.
+    ///
+    /// タブのターゲット配下で機能を確認済みの子セッションを
+    /// 経由して到達した、別プロセスの iframe。
     Oopif,
 }
 
@@ -105,6 +135,10 @@ impl FrameKind {
 /// `loader_id` changes on every document load, so equality against the
 /// live frame tree proves the ref's document is still the one that was
 /// snapshotted.
+///
+/// スナップショット取得時に記録した CDP のフレームと文書の識別情報。文書を
+/// 読み込むたびに `loader_id` が変わるので、現在のフレームツリーとの一致を
+/// 確認すれば、参照先がスナップショット時と同一の文書であることが分かる。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FrameIdentity {
     pub frame_id: String,
@@ -116,21 +150,37 @@ pub struct FrameIdentity {
 /// - `kind != Main` ⇒ `identity` is `Some` (unprovable frames are
 ///   omitted from snapshots, never guessed).
 /// - `kind == Oopif` ⇔ `oopif_target_id` is `Some`.
+///
+/// 参照が属するフレームと、変更前にそれを再確認するために
+/// 必要な情報。発行時に次の条件を満たすことを保証する。
+/// `kind != Main` の場合、`identity` は `Some` でなければならない。
+/// 裏付けのないフレームはスナップショットから除外し、推測で補わない。
+/// `kind == Oopif` であるのは、`oopif_target_id` が `Some` の場合に限り、逆も成り立つ。
 #[derive(Debug, Clone)]
 pub struct FrameRef {
     pub kind: FrameKind,
     /// CDP target id of the OOPIF child target (contained beneath the
     /// bound tab), present only for `Oopif` refs.
+    ///
+    /// バインド済みタブの配下にある OOPIF 子ターゲット
+    /// の CDP ターゲット ID。`Oopif` の参照だけが持つ。
     pub oopif_target_id: Option<String>,
     /// Document identity at snapshot time. `None` only on the
     /// v1-compat main-frame path where the endpoint cannot report a
     /// frame tree; node liveness checks remain the backstop there.
+    ///
+    /// スナップショット時点の文書の識別情報。`None` になるのは、エンドポイントが
+    /// フレームツリーを報告できない v1 互換のメインフレーム経路だけ
+    /// で、その場合はノードがまだ存在するかを最後の確認手段とする。
     pub identity: Option<FrameIdentity>,
 }
 
 impl FrameRef {
     /// The v1-compat main-frame ref: no frame tree available, identity
     /// unproven, mutation falls back to node-liveness checks only.
+    ///
+    /// v1 互換のメインフレーム参照。フレームツリーが得られず識別情報を
+    /// 確認できないので、変更操作ではノードがまだ存在するかどうかだけを確認する。
     pub fn main_unproven() -> Self {
         Self {
             kind: FrameKind::Main,
@@ -141,11 +191,16 @@ impl FrameRef {
 }
 
 /// One interactive element captured in a page snapshot.
+///
+/// ページのスナップショットに収録された操作可能な要素一つ。
 #[derive(Debug, Clone, Serialize)]
 pub struct RefEntry {
     /// CDP backendNodeId — internal only, never exposed to callers.
     /// Valid in the tab's own session, or in the OOPIF child session
     /// named by `frame.oopif_target_id`.
+    ///
+    /// CDP の backendNodeId。内部でのみ使用し、呼び出し元には公開しない。タブ自身のセッション、
+    /// または `frame.oopif_target_id` で指定した OOPIF の子セッションで有効となる。
     #[serde(skip_serializing)]
     pub backend_node_id: i64,
     pub node_name: String,
@@ -153,15 +208,23 @@ pub struct RefEntry {
     pub label: Option<String>,
     /// Semantic action kinds. Empty for legacy DOM refs, whose existing
     /// mutation behavior remains compatible during the v2 migration.
+    ///
+    /// 意味に基づいて定義した操作の種類。旧 DOM 参照では空にし、
+    /// v2 への移行期間は従来の変更動作との互換性を保つ。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub actions: Vec<BrowserActionKind>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub visibility: Option<BrowserVisibility>,
     /// Semantic refs enforce their declared action set. Legacy DOM refs keep
     /// their existing permissive behavior during the versioned migration.
+    ///
+    /// 意味に基づく参照では宣言済みの操作だけを許可する。旧 DOM 参照では、
+    /// バージョン移行期間に限り、従来どおり制限の緩い動作を維持する。
     #[serde(skip_serializing)]
     pub semantic: bool,
     /// Frame identity — internal; only the kind string is surfaced.
+    ///
+    /// フレームの識別情報は内部用で、外部に公開するのは種類を表す文字列だけである。
     #[serde(skip_serializing)]
     pub frame: FrameRef,
 }
@@ -172,6 +235,8 @@ pub struct SnapshotRecord {
     pub generation: u64,
     pub url: String,
     /// index → entry; the external ref is `p<id>:<index>`.
+    ///
+    /// インデックスからエントリへの対応。外部向けの参照は `p<id>:<index>` の形式。
     pub refs: HashMap<u32, RefEntry>,
     pub(crate) semantic: Option<SemanticDocument>,
     pub(crate) semantic_root_identity: Option<FrameIdentity>,
@@ -196,6 +261,10 @@ pub struct TabRecord {
     /// Native-window selection proof captured at bind time. `None` means the
     /// selected tab could not be proven without activating or foregrounding a
     /// page, so the public `active` field must be JSON null.
+    ///
+    /// バインド時に記録した、ネイティブウィンドウでの選択状態の根拠。`None` は、ページを
+    /// アクティブにしたり最前面に出したりせずには選択中のタブを確定できなかったことを
+    /// 表す。そのため公開の `active` フィールドは JSON の null でなければならない。
     pub active: Option<bool>,
     pub generation: u64,
     pub snapshots: HashMap<u64, SnapshotRecord>,
@@ -203,6 +272,9 @@ pub struct TabRecord {
 
 /// One bound browser target: the full evidence set captured at bind
 /// time, revalidated before every mutation.
+///
+/// バインド済みのブラウザーターゲット一つ。バインド時の
+/// 根拠を一式保持し、変更操作の前に毎回検証し直す。
 #[derive(Debug, Clone)]
 pub struct TargetRecord {
     pub target_id: String,
@@ -212,14 +284,20 @@ pub struct TargetRecord {
     pub endpoint_owner_pid: i64,
     /// CDP connection generation that minted this capability. Zero denotes
     /// the legacy/non-grant route.
+    ///
+    /// この権限を発行した CDP 接続の世代。0 は旧方式、または許可付与に基づかない経路を示す。
     pub generation: u64,
     /// Internal transport owner for a grant-backed existing-profile route.
+    ///
+    /// 許可を得て既存プロファイルを使用する経路の、内部トランスポートの所有者。
     pub grant_transport_session: Option<String>,
     pub fingerprint: ProcessFingerprint,
     pub native_title: String,
     pub native_bounds: Rect,
     pub cdp_target_id: String,
     /// CDP browser window id, or None for the exact single-page embedded route.
+    ///
+    /// CDP のブラウザーウィンドウ ID。埋め込みの単一ページを厳密に特定する経路では None。
     pub cdp_window_id: Option<i64>,
     pub quality: BindingQuality,
     pub tabs: HashMap<String, TabRecord>,
@@ -233,10 +311,14 @@ struct SessionTargets {
 /// Parse an external page ref of the form `p<snapshot>:<index>`.
 /// Anything else — including refs from other namespaces such as the
 /// accessibility `element_index` / element-token space — is rejected.
+///
+/// `p<snapshot>:<index>` 形式の外部ページ参照を解析する。それ以外は拒否し、アクセシビリティ
+/// の `element_index` や要素トークンのように別の名前空間から来た参照も受け付けない。
 pub fn parse_ref(external: &str) -> Option<(u64, u32)> {
     let rest = external.strip_prefix('p')?;
     let (snap, idx) = rest.split_once(':')?;
     // Reject leading '+', whitespace, empty parts: only plain digits.
+    // 先頭の「+」、空白、空の構成要素を拒否し、数字だけを認める。
     if snap.is_empty()
         || idx.is_empty()
         || !snap.bytes().all(|b| b.is_ascii_digit())
@@ -248,6 +330,8 @@ pub fn parse_ref(external: &str) -> Option<(u64, u32)> {
 }
 
 /// Format the external ref for a snapshot/index pair.
+///
+/// スナップショットとインデックスの組を、外部参照の形式に整える。
 pub fn format_ref(snapshot_id: u64, index: u32) -> String {
     format!("p{snapshot_id}:{index}")
 }
@@ -271,6 +355,10 @@ impl BrowserStore {
     /// Mint a target id and insert the record under `session`.
     /// Panics never; the caller has already enforced that `session` is
     /// an explicit (non-default) session.
+    ///
+    /// ターゲット ID を発行し、`session` の配下にレコードを挿入する。
+    /// パニックは発生しない。`session` が明示的に指定した既定以外の
+    /// セッションであることは、呼び出し元ですでに確認している。
     pub fn mint_target(&self, session: &str, mut record: TargetRecord) -> String {
         let id = format!("bt-{}", Uuid::new_v4());
         record.target_id = id.clone();
@@ -285,11 +373,15 @@ impl BrowserStore {
     }
 
     /// Mint a fresh tab id (caller stores it via [`Self::update_target`]).
+    ///
+    /// 新しいタブ ID を発行する。呼び出し元が [`Self::update_target`] 経由で保存する。
     pub fn mint_tab_id(&self) -> String {
         format!("tab-{}", Uuid::new_v4())
     }
 
     /// Mint a fresh snapshot id.
+    ///
+    /// 新しいスナップショット ID を発行する。
     pub fn mint_snapshot_id(&self) -> u64 {
         self.next()
     }
@@ -297,6 +389,9 @@ impl BrowserStore {
     /// Look up a target capability. Unknown ids — including ids minted
     /// by a *different* session — refuse with `browser_binding_stale`:
     /// the capability is simply not valid here.
+    ///
+    /// ターゲットの操作権限を検索する。不明な ID は、別セッションで発行されたものも
+    /// 含め `browser_binding_stale` で拒否する。その権限はこのセッションでは無効である。
     pub fn get_target(
         &self,
         session: &str,
@@ -320,6 +415,8 @@ impl BrowserStore {
     }
 
     /// Mutate a stored target in place. No-op if it disappeared.
+    ///
+    /// 保存済みターゲットをその場で更新する。すでに消えていれば何もしない。
     pub fn update_target(&self, session: &str, target_id: &str, f: impl FnOnce(&mut TargetRecord)) {
         if let Some(rec) = self
             .inner
@@ -334,6 +431,9 @@ impl BrowserStore {
 
     /// Resolve an external page ref to a backendNodeId within one tab's
     /// live snapshot namespace.
+    ///
+    /// 一つのタブの現行スナップショットの名前空間で、
+    /// 外部ページ参照に対応する backendNodeId を解決する。
     pub fn resolve_ref(
         &self,
         session: &str,
@@ -375,6 +475,9 @@ impl BrowserStore {
 
     /// Resolve an opaque continuation within the same session, target, tab,
     /// snapshot generation, and currently-live snapshot namespace.
+    ///
+    /// 同じセッション、ターゲット、タブ、スナップショット世代、現在も
+    /// 有効なスナップショット名前空間の中で、内部構造を公開しない継続用の値を解決する。
     pub fn resolve_semantic_continuation(
         &self,
         session: &str,
@@ -412,6 +515,8 @@ impl BrowserStore {
     }
 
     /// Drop every snapshot of one tab (navigation invalidates refs).
+    ///
+    /// 一つのタブのスナップショットをすべて破棄する。ページ遷移で参照が無効になるためである。
     pub fn invalidate_tab_snapshots(&self, session: &str, target_id: &str, tab_id: &str) {
         self.update_target(session, target_id, |rec| {
             if let Some(tab) = rec.tabs.get_mut(tab_id) {
@@ -422,12 +527,18 @@ impl BrowserStore {
 
     /// Drop the whole namespace for an ended session. Wired to
     /// `session::register_session_end_hook` by the engine.
+    ///
+    /// 終了したセッションの名前空間全体を破棄する。
+    /// エンジンが `session::register_session_end_hook` に接続する。
     pub fn remove_session(&self, session: &str) {
         self.inner.lock().unwrap().remove(session);
     }
 
     /// Invalidate every capability minted for one browser endpoint before a
     /// reconnect generation becomes visible.
+    ///
+    /// 再接続後の世代が公開される前に、一つの
+    /// ブラウザーエンドポイントに対して発行した権限をすべて無効にする。
     pub fn invalidate_endpoint_generation(&self, pid: i64, generation: u64) -> usize {
         let mut removed = 0;
         for session in self.inner.lock().unwrap().values_mut() {
@@ -441,6 +552,8 @@ impl BrowserStore {
     }
 
     /// Number of live targets in a session (diagnostics/tests).
+    ///
+    /// セッション内で現在有効なターゲット数。診断やテストに使用する。
     pub fn target_count(&self, session: &str) -> usize {
         self.inner
             .lock()
@@ -595,6 +708,7 @@ mod tests {
     fn foreign_namespace_refs_are_refused_as_stale() {
         let (store, tid, tab, _) = store_with_ref();
         // An accessibility element_index-style ref must not resolve.
+        // アクセシビリティの element_index 形式の参照は解決できてはならない。
         let err = store.resolve_ref("sess-a", &tid, &tab, "e42").unwrap_err();
         assert_eq!(err.code, BrowserRefusalCode::BrowserRefStale);
     }

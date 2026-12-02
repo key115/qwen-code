@@ -112,6 +112,9 @@ vi.mock('../../core/agent-loop.js', async (importOriginal) => {
 /**
  * The returned check asserts that the agent's tool steps ran in the shared
  * loop's rounds when `shared` is set, and on the current tool step otherwise.
+ *
+ * 日本語
+ * 返した検証関数は、shared が有効なら共有ループのラウンド内で、無効なら現在のツールステップで、エージェントのツール処理が実行されたことを確認します。
  */
 function trackToolSteps(shared: boolean, kernel: boolean): () => void {
   vi.mocked(runAgentLoop).mockClear();
@@ -129,6 +132,9 @@ function trackToolSteps(shared: boolean, kernel: boolean): () => void {
 /**
  * The loops a test runs on: the current loop, the shared loop, and the shared
  * loop on the event-bus kernel.
+ *
+ * 日本語
+ * テストを実行するループは、現行ループ、共有ループ、イベントバス基盤上の共有ループです。
  */
 type Loop = { name: string; shared: boolean; kernel: boolean };
 const LOOPS: Loop[] = [
@@ -142,6 +148,10 @@ const LOOPS: Loop[] = [
  * `processFunctionCalls`. On the shared loop it is the first round of a run
  * whose model asks for `calls`, with the results the step finalized; the run
  * gives the round its own prompt id and number 1.
+ *
+ * 日本語
+ * calls に対するエージェントのツール処理です。現行ループでは processFunctionCalls が担当します。
+ * 共有ループでは、モデルが calls を要求する実行の最初のラウンドであり、ツール処理が確定した結果を含みます。実行はラウンド専用のプロンプト ID と番号1を割り当てます。
  */
 async function runToolStep(
   core: AgentCore,
@@ -205,6 +215,9 @@ async function runToolStep(
     getHistoryToolCallFingerprints: () => [],
   } as unknown as LlmChat;
   // The tool-call cap is not under test here.
+  //
+  // 日本語
+  // このテストはツール呼び出し数の上限を検証しません。
   const detector = [
     vi.spyOn(TurnToolCallCap.prototype, 'check').mockReturnValue(false),
   ];
@@ -221,6 +234,9 @@ async function runToolStep(
   }
   expect(vi.mocked(runAgentLoop).mock.calls.length).toBeGreaterThan(rounds);
   // The agent-core loop entry marker must be logged for this surface.
+  //
+  // 日本語
+  // この実行経路では、エージェントコアのループ開始マーカーがログに出る必要があります。
   expect(entrySpy).toHaveBeenCalledWith(expect.anything(), 'agent-core');
   entrySpy.mockRestore();
   return step ?? { messages: [{ role: 'user', parts: [] }] };
@@ -314,6 +330,15 @@ describe('AgentCore.runInAgentFrames', () => {
   // agent in token stats. The reasoning loop uses the same wrap, so anything
   // that breaks here also breaks the synchronous path. These tests pin the
   // contract.
+  //
+  // 日本語
+  // AgentCore が UI に渡す保留承認用の respond コールバックは、
+  // エージェントが通常使う2つの ALS フレームを復元する必要があります。
+  // 承認後に実行を再開したツール本体は、LLM を呼ぶ場合も含めて、
+  // エージェントの ContentGenerator のモダリティと認証設定を参照し、
+  // トークン統計もそのエージェントに計上します。
+  // 推論ループもラッパーを共有するので、この経路で壊れると同期経路も壊れます。
+  // これらのテストで、その契約を検証します。
 
   function makeCore(
     name: string,
@@ -350,7 +375,7 @@ describe('AgentCore.runInAgentFrames', () => {
     contentGeneratorConfig: { model, authType } as ContentGeneratorConfig,
   });
 
-  /** The trailing (inherited*) arguments of runInAgentFrames. */
+  /** The trailing (inherited*) arguments of runInAgentFrames. （runInAgentFrames の末尾に渡す inherited* 引数です。） */
   type Inherited = [
     RuntimeContentGeneratorView?,
     string?,
@@ -358,7 +383,7 @@ describe('AgentCore.runInAgentFrames', () => {
     number?,
   ];
 
-  /** Runs `read` inside core's frames and returns what it observed. */
+  /** Runs `read` inside core's frames and returns what it observed. （コアのフレーム内で read を実行し、読み取った値を返します。） */
   async function observeIn<T>(
     core: AgentCore,
     read: () => T,
@@ -384,6 +409,13 @@ describe('AgentCore.runInAgentFrames', () => {
   // closure's inherited args inside `emitFrame`, `unwound` checks the frame
   // is gone, then we hop to a brand-new macrotask (so no parent ALS frame is
   // in scope) and replay runInAgentFrames with the snapshot.
+  //
+  // 日本語
+  // UI の非同期入力ハンドラーが、取得した respond クロージャーを
+  // 通知時のフレームを抜けた後に呼び出す状況を再現します。
+  // capture は emitFrame 内でクロージャーの継承引数を保存し、unwound はフレームが消えたことを確認します。
+  // 親の ALS フレームの範囲外にある新しいマクロタスクに移り、
+  // 保存した値で runInAgentFrames を実行します。
   async function resumeLater<T>(
     core: AgentCore,
     emitFrame: (emit: () => Promise<void>) => Promise<unknown>,
@@ -600,6 +632,13 @@ describe('AgentCore.runInAgentFrames', () => {
     // check: removing the runWithAgentDisallowedTools wrap in
     // runInAgentFrames turns the first assertion red. A nested agent with no
     // blocklist of its own must shadow, not inherit, the parent's frame.
+    //
+    // 日本語
+    // AgentTool の分岐は getCurrentAgentDisallowedTools でこのフレームを読み取ります。
+    // 親の拒否リストを直下の1階層へ渡すためです（R24-1）。
+    // runInAgentFrames から runWithAgentDisallowedTools のラッパーを削除すると、
+    // 最初のアサーションに失敗します。
+    // 自身の拒否リストを持たない入れ子のエージェントのフレームは、親を継承せず自身の値を使う必要があります。
     const blocked = makeCore('blocked-agent', undefined, undefined, undefined, {
       tools: ['*'],
       disallowedTools: ['mcp__slack'],
@@ -670,6 +709,11 @@ describe('AgentCore.runInAgentFrames', () => {
     // Without `runInAgentFrames` re-entering, the body would see the
     // top-level (parent) view. The emitted `respond` closure uses the same
     // wrap as the one built here inside the reasoning-loop frame.
+    //
+    // 日本語
+    // runInAgentFrames でフレームに入り直さなければ、ツール本体は
+    // 最上位の親のビューを参照します。
+    // 通知した respond は、ここで推論ループのフレーム内に作るものと同じラッパーを使います。
     const view = makeView('agent-model');
     const core = makeCore('approval-agent', view);
     const invocations: Array<ReturnType<typeof frameView>> = [];
@@ -680,6 +724,9 @@ describe('AgentCore.runInAgentFrames', () => {
       () => [],
       () => {
         // After the loop frame has unwound, neither frame is active.
+        //
+        // 日本語
+        // ループのフレームを抜けた後は、どちらのフレームも有効ではありません。
         expect(getRuntimeContentGenerator()).toBeUndefined();
         expect(subagentNameContext.getStore()).toBeUndefined();
       },
@@ -729,6 +776,14 @@ describe('AgentCore.runInAgentFrames', () => {
     // it via ALS, but the deferred-approval `respond` callback runs from a
     // fresh async chain where that frame is gone, so the agent must capture
     // it at emit time and pass it back through.
+    //
+    // 日本語
+    // ランタイムビューを持つ親の下にある model: inherit の子は、
+    // 自身のビューを持ちません。read_file でモダリティを確認する場合など、
+    // ツール本体には親のビューが必要です。推論ループは ALS 経由でその値を参照します。
+    // 保留承認の respond は別の非同期チェーンで実行され、
+    // 元のフレームを参照できないため、
+    // 通知した時点でエージェントが取得したビューを渡し直します。
     const parentView = makeView('parent-model');
 
     const observed = await resumeLater(
@@ -761,10 +816,18 @@ describe('AgentCore.runInAgentFrames', () => {
     // chain, and a deferred-approved `agent` tool call from a leaf-depth
     // sub-agent would bypass maxSubagentDepth. The closure must carry the
     // depth captured at emit time.
+    //
+    // 日本語
+    // Codex のレビューで見つかった回帰です。承認後の処理でも、起動時の深さを維持する必要があります。
+    // respond クロージャーには、通知時に取得した深さを渡します。
     const observed = await resumeLater(
       makeCore('approval-agent'),
       // Emit from a nested frame (depth 2): a sub-agent of a sub-agent whose
       // tool call parks for approval.
+      //
+      // 日本語
+      // 深さ2のフレームから通知します。
+      // サブエージェントの子が、ツール呼び出しの承認を待っている状態です。
       (emit) =>
         runWithAgentContext('lvl1', () =>
           runWithAgentContext('lvl2', () => runWithAgentContext('lvl3', emit)),
@@ -794,6 +857,12 @@ describe('AgentCore.runInAgentFrames', () => {
     // forging a `from="leader"` envelope and slipping past the leader-only
     // `isTeammate()` guard. The respond closure must carry the identity
     // captured at emit time back into the resumed tool body.
+    //
+    // 日本語
+    // チームメイトの send_message や task_update が承認を必要とする場合の回帰です。
+    // 再開は UI の非同期チェーンで行われます。
+    // 再開時に、チームメイトの識別情報が確実に復元される必要があります。
+    // respond クロージャーが通知時に取得した識別情報を、再開したツール本体へ渡します。
     const observed = await resumeLater(
       makeCore('approval-agent'),
       (emit) => runWithTeammateIdentity(teammate('scribe', 'demo'), emit),
@@ -812,6 +881,10 @@ describe('AgentCore.runInAgentFrames', () => {
   it("prefers the agent's own view over inheritedView when both are present", async () => {
     // Defensive: if a future caller wires both, the agent's explicit view
     // wins; a captured snapshot must never override its declared view.
+    //
+    // 日本語
+    // 将来の呼び出し側が両方を設定した場合に備え、エージェントが明示的に指定したビューを優先します。
+    // 保存したスナップショットは明示的なビューを上書きしません。
     const ownView = makeView('own-model');
 
     const observed = await observeIn(
@@ -846,7 +919,7 @@ describe.each(LOOPS)(
     };
     type Call = { id: string; name: string; args: Record<string, unknown> };
 
-    /** `<slug>-agent` with session `<slug>-session`; `overrides` patch the config. */
+    /** `<slug>-agent` with session `<slug>-session`; `overrides` patch the config. （<slug>-agent とセッション <slug>-session を用意します。overrides は設定の変更に使います。） */
     function buildCore(
       slug = 'approval',
       toolConfig?: ToolConfig,
@@ -927,6 +1000,12 @@ describe.each(LOOPS)(
         // runs the tool batch directly with no loop read; the shared arms go
         // through the round gate and the shared round, which must name this
         // surface for both switches.
+        //
+        // 日本語
+        // AgentCore の実行経路を読み取るときは、必ず 'agent-core' を渡します。
+        // 従来経路はループの判定なしでツールバッチを直接実行します。
+        // 共有経路はラウンドの判定と共有ラウンドを通るので、
+        // どちらの切り替えも同じ実行経路名を使う必要があります。
         if (shared) {
           const runtime = core.runtimeContext as unknown as {
             isUnifiedAgentLoopEnabled: ReturnType<typeof vi.fn>;
@@ -944,6 +1023,9 @@ describe.each(LOOPS)(
           ).toBe(true);
         }
         // The cancelled call's result stays for the next round's check.
+        //
+        // 日本語
+        // キャンセルされた呼び出しの結果は、次のラウンドの検証用に残ります。
         expect(result.messages[0].parts).toEqual([
           {
             functionResponse: {
@@ -1376,7 +1458,7 @@ describe.each(LOOPS)(
       name: req.name,
       args: req.args,
     });
-    /** The model-facing tool_call wrapper that bridges to `req`'s target. */
+    /** The model-facing tool_call wrapper that bridges to `req`'s target. （req の実際の対象に処理を橋渡しする、モデル向けの tool_call ラッパーです。） */
     const bridgedCall = (req: Request): Call => ({
       id: req.callId,
       name: ToolNames.TOOL_CALL,
@@ -1428,6 +1510,9 @@ describe.each(LOOPS)(
           });
 
           // An automatic or IDE decision bypasses the inline respond callback.
+          //
+          // 日本語
+          // 自動判定や IDE の判定では、その場で確認する respond コールバックを経由しません。
           currentScheduler().onToolCallsUpdate?.([
             scheduled(req, 'executing'),
             scheduled(sibling),
@@ -1445,6 +1530,11 @@ describe.each(LOOPS)(
       // The tool step parks a call for approval inside the agent's frames;
       // the UI answers from its own async chain, outside them, and the
       // approved call must run back inside them.
+      //
+      // 日本語
+      // ツール処理はエージェントのフレーム内で承認待ちになります。
+      // UI はフレームの外の独自の非同期チェーンから応答します。
+      // 承認した呼び出しは、エージェントのフレームに戻って実行する必要があります。
       const { core } = buildCore('frames');
       const approvals = collectApprovals(core);
       const view = {} as RuntimeContentGeneratorView;
@@ -1524,14 +1614,14 @@ describe.each(LOOPS)(
       });
       return { calls, results, order };
     }
-    /** A listener that always throws the same error. */
+    /** A listener that always throws the same error. （常に同じエラーを投げるリスナーです。） */
     const throwing = (message: string) => {
       const error = new Error(message);
       return vi.fn(() => {
         throw error;
       });
     };
-    /** A listener that throws `error` on its first call only. */
+    /** A listener that throws `error` on its first call only. （最初の呼び出しだけ error を投げるリスナーです。） */
     const failOnce = (error: Error) => {
       let shouldThrow = true;
       return vi.fn(() => {
@@ -1542,7 +1632,7 @@ describe.each(LOOPS)(
       });
     };
 
-    /** Stubs schedule() to replay `batches` through onToolCallsUpdate. */
+    /** Stubs schedule() to replay `batches` through onToolCallsUpdate. （schedule() をスタブにし、onToolCallsUpdate を通じて batches を再生します。） */
     function mockScheduleUpdates(batches: ToolCall[][], gate?: Promise<void>) {
       return vi
         .spyOn(CoreToolScheduler.prototype, 'schedule')
@@ -1553,7 +1643,7 @@ describe.each(LOOPS)(
           }
         });
     }
-    /** The scheduler instance the active schedule() stub was called on. */
+    /** The scheduler instance the active schedule() stub was called on. （有効な schedule() のスタブを呼び出したスケジューラーのインスタンスです。） */
     const currentScheduler = () =>
       vi.mocked(CoreToolScheduler.prototype.schedule).mock
         .instances[0] as unknown as Scheduler;
@@ -1574,6 +1664,11 @@ describe.each(LOOPS)(
     // Processes `req` with schedule() replaying `batches` and runs `body`
     // while the call is in flight; then aborts, drains, restores schedule()
     // and real timers.
+    //
+    // 日本語
+    // schedule() で batches を再生して req を処理します。呼び出しが進行中の間に body を実行します。
+    // その後で中断して保留処理を流し、
+    // schedule() と実際のタイマーを復元します。
     async function whileScheduled(
       core: AgentCore,
       req: Request,
@@ -1586,6 +1681,10 @@ describe.each(LOOPS)(
       try {
         // On the shared loop the call is scheduled in the run's first round.
         // Microtasks only: fake timers must not advance meanwhile.
+        //
+        // 日本語
+        // 共有ループでは、実行の最初のラウンドで呼び出しを予約します。
+        // この間に処理するのはマイクロタスクだけです。偽タイマーは進めません。
         for (let i = 0; i < 1000 && !scheduleSpy.mock.calls.length; i++) {
           await Promise.resolve();
         }
@@ -1600,6 +1699,10 @@ describe.each(LOOPS)(
 
     // Runs `call` for a `<slug>` core with schedule() stubbed to capture the
     // isToolExecutionAllowed predicate it was handed, then aborts.
+    //
+    // 日本語
+    // <slug> のコアで call を実行します。schedule() をスタブにし、
+    // 渡された isToolExecutionAllowed の判定関数を取得してから中断します。
     async function capturePredicate(
       slug: string,
       toolConfig: ToolConfig,
@@ -1677,6 +1780,11 @@ describe.each(LOOPS)(
       // The abort lands BEFORE the scheduler resolves the target. Persist the
       // model-facing wrapper call before its synthetic cancellation, then ignore
       // the scheduler's late resolved-target update.
+      //
+      // 日本語
+      // スケジューラーが対象を解決する前に中断が届きます。
+      // キャンセル結果に先立ってモデル向けのラッパー呼び出しを永続化します。
+      // 遅れてスケジューラーから届く解決後の対象の更新は無視します。
       const { core } = buildCore();
       const { calls, results, order } = recordToolEvents(core);
       const targetRequest = request('bridge-aborted', 'mcp__docs__read', {
@@ -1730,6 +1838,10 @@ describe.each(LOOPS)(
       // The pre-schedule gates only see the wrapper name (tool_call), which a
       // fork's allowlist always contains; the scheduler must be given a
       // predicate bound to the same allowlist to re-check resolved targets.
+      //
+      // 日本語
+      // スケジュール前の判定ではラッパー名に対する確認しかできません。
+      // 実際の対象が解決した後も、同じ許可リストを使ってスケジューラーで再確認します。
       const capturedPredicate = await capturePredicate(
         'allowlist',
         {
@@ -1777,6 +1889,13 @@ describe.each(LOOPS)(
       // mcp__slack__post_message even though prepareTools filtered it out of
       // the declarations. Mutation check: removing the blocklist fold from
       // isToolExecutionAllowed turns this test red.
+      //
+      // 日本語
+      // R6-8。tool_call で実際の対象ツールを解決した後も、
+      // prepareTools が宣言に適用した disallowedTools の拒否リストを
+      // 呼び出し時に改めて確認する必要があります。実行用許可リストと同じ考え方です。
+      // 宣言から除外したツールを、橋渡し経由でも実行できないことを確認します。
+      // 拒否リストの判定が isToolExecutionAllowed から欠けると、このテストは失敗します。
       const capturedPredicate = await capturePredicate(
         'blocklist',
         { tools: ['*'], disallowedTools: ['mcp__slack', ToolNames.TODO_WRITE] },
@@ -1785,11 +1904,20 @@ describe.each(LOOPS)(
 
       expect(capturedPredicate).toBeDefined();
       // Server-level MCP pattern blocks every tool of that server…
+      //
+      // 日本語
+      // MCP のサーバー単位のパターンは、そのサーバーの全ツールをブロックします。
       expect(capturedPredicate?.('mcp__slack__post_message')).toBe(false);
       expect(capturedPredicate?.('mcp__slack')).toBe(false);
       // …without touching other servers.
+      //
+      // 日本語
+      // ほかのサーバーには影響しません。
       expect(capturedPredicate?.('mcp__github__create_issue')).toBe(true);
       // Exact-match blocklisting for non-MCP tools.
+      //
+      // 日本語
+      // MCP 以外のツールは、正式名の完全一致で拒否します。
       expect(capturedPredicate?.(ToolNames.TODO_WRITE)).toBe(false);
       expect(capturedPredicate?.('read_file')).toBe(true);
       expect(capturedPredicate?.(ToolNames.TOOL_CALL)).toBe(true);
@@ -1800,6 +1928,12 @@ describe.each(LOOPS)(
       // an allowlist entry cannot re-admit a tool the agent's disallowedTools
       // removes. Mutation check: moving the blocklist fold after the allowlist
       // pass (or dropping it) turns this red.
+      //
+      // 日本語
+      // R7-13。許可リストと拒否リストを組み合わせるときは、拒否を優先します。
+      // 許可リストに項目があっても、disallowedTools が除外したツールを
+      // 再び許可してはいけません。
+      // 拒否判定の順序を変更したり、判定を省いたりすると、テストが失敗します。
       const capturedPredicate = await capturePredicate(
         'precedence',
         {
@@ -1816,8 +1950,14 @@ describe.each(LOOPS)(
 
       expect(capturedPredicate).toBeDefined();
       // Allowlisted AND blocklisted → blocklist wins.
+      //
+      // 日本語
+      // 許可と拒否の両方の一覧にある場合は、拒否を優先します。
       expect(capturedPredicate?.('mcp__slack__post_message')).toBe(false);
       // Allowlisted and not blocklisted → allowed.
+      //
+      // 日本語
+      // 許可リストにあり、拒否リストにない場合は許可します。
       expect(capturedPredicate?.(ToolNames.TOOL_CALL)).toBe(true);
     });
 
@@ -1831,6 +1971,15 @@ describe.each(LOOPS)(
         // agent would degrade to text-only. Mutation check: removing the exec
         // carve-out from the executionAllowedTools === undefined branch of
         // isToolExecutionAllowed turns this red.
+        //
+        // 日本語
+        // R30-1。CodeModeOnly ではレジストリが常に exec を宣言します。
+        // getCodeModeFunctionDeclarations は許可集合の内容にかかわらず、
+        // 公開区分が 'exec' の宣言を保持します。そのため exec を含まない有限の tools リストを
+        // 実行用の許可リストに変換するとき、唯一宣言した exec を拒否しないようにします。
+        // 拒否するとエージェントはテキストのやり取りしかできなくなります。
+        // executionAllowedTools === undefined の場合に、isToolExecutionAllowed から
+        // exec の例外処理を取り除くと、このテストは失敗します。
         const config = {
           getToolRegistry: vi.fn().mockReturnValue({
             warmAll: vi.fn().mockResolvedValue(undefined),
@@ -1904,8 +2053,14 @@ describe.each(LOOPS)(
 
         expect(capturedPredicate).toBeDefined();
         // The one tool code mode always declares stays invocable …
+        //
+        // 日本語
+        // コードモードが常に宣言する1つのツールは、引き続き呼び出せます。
         expect(capturedPredicate?.(gateway)).toBe(true);
         // … without widening the configured list for anything else.
+        //
+        // 日本語
+        // それ以外のツールについて、設定された許可範囲は広げません。
         expect(capturedPredicate?.('web_fetch')).toBe(false);
       },
     );
@@ -2198,6 +2353,11 @@ describe('AgentCore.processFunctionCalls incomplete-argument marker', () => {
       // Negative control: an unmarked sibling must reach the scheduler WITHOUT
       // hadIncompleteArguments, or over-application of the marker (which would
       // reject every subagent Edit call) is undetectable.
+      //
+      // 日本語
+      // 対照ケースです。印を付けていない別の呼び出しは
+      // hadIncompleteArguments なしでスケジューラーに届く必要があります。
+      // そうしないと、すべてのサブエージェントの Edit を誤って拒否する実装も検出できません。
       const cleanFunctionCall = {
         id: 'call-clean',
         name: 'write_file',
@@ -2212,6 +2372,11 @@ describe('AgentCore.processFunctionCalls incomplete-argument marker', () => {
       // The subagent turn saw no token cut, so the marker is the only thing
       // left that can arm the scheduler's data-loss guard here — a subagent
       // has no approval prompt between the response and the write (#12970).
+      //
+      // 日本語
+      // サブエージェントのターンでは、トークンの打ち切りは発生していません。
+      // この場合、スケジューラーのデータ損失防止処理を作動させるのは、その印だけです。
+      // サブエージェントでは応答と書き込みの間に承認画面がありません（#12970）。
       const processing = runToolStep(
         core,
         shared,
@@ -2256,6 +2421,13 @@ describe('AgentCore.prepareTools', () => {
   // subagent configured with `tools: ['*']` against a registry that
   // includes MCP / lsp / cron_* tools would silently lose them once
   // ToolSearch was introduced.
+  //
+  // 日本語
+  // tools: ['*'] でワイルドカードを選ぶか toolConfig を省いたサブエージェントは、
+  // 遅延ツールも継承する必要があります。
+  // そうでなければ、MCP、lsp、cron_* が登録された環境で tools: ['*'] を選んだ
+  // サブエージェントから、これらのツールが
+  // ToolSearch 導入時に通知なく失われます。
   function buildAgentForTools(
     toolConfig: ToolConfig | undefined,
     fnDeclarations: FunctionDeclaration[],
@@ -2353,10 +2525,18 @@ describe('AgentCore.prepareTools', () => {
     // The critical assertion: includeDeferred: true was used. Without it
     // a refactor could silently downgrade to the default which excludes
     // deferred tools, breaking subagent configs that depend on MCP.
+    //
+    // 日本語
+    // 重要なのは includeDeferred: true を使ったことを確認する点です。
+    // この検証がないと、既定値を使うリファクタリングで遅延ツールが外れ、
+    // MCP に依存するサブエージェントの設定が壊れるおそれがあります。
     expect(getFunctionDeclarationsSpy).toHaveBeenCalledWith({
       includeDeferred: true,
     });
     // Sanity: declared MCP tool is present in the agent's tool list.
+    //
+    // 日本語
+    // 宣言した MCP ツールがエージェントのツール一覧に含まれることも確認します。
     expect(namesOf(tools)).toEqual(
       expect.arrayContaining(['core_tool', 'mcp__github__create_issue']),
     );
@@ -2381,6 +2561,11 @@ describe('AgentCore.prepareTools', () => {
     // single-turn text-output agents); it must not fall into the wildcard
     // inherit branch, or a no-tools agent silently runs with the full
     // registry under forced auto-approval.
+    //
+    // 日本語
+    // 明示的な tools: [] は、すべてのツールを拒否する契約です。1ターンでテキストだけを返すエージェントなどが使います。
+    // ワイルドカードの継承経路に入ると、その制約は失われます。
+    // ツールを持たない設定が、実行時も守られることを確認します。
     const { core, getFunctionDeclarationsSpy } = buildAgentForTools(
       { tools: [] },
       [
@@ -2462,6 +2647,12 @@ describe('AgentCore.prepareTools', () => {
     // is not the wildcard branch's responsibility (getFunctionDeclarationsFiltered
     // is used instead). This pins that the wildcard arm and the explicit
     // arm don't get crossed up by future refactors.
+    //
+    // 日本語
+    // サブエージェントがツール名を列挙した場合、遅延ツールを含めるかどうかは
+    // ワイルドカードの経路ではなく、getFunctionDeclarationsFiltered が扱います。
+    // 将来のリファクタリングで、ワイルドカードと明示的な一覧の経路が
+    // 混同されないよう検証します。
     const { core, getFunctionDeclarationsSpy } = buildAgentForTools(
       { tools: ['read_file', 'edit'] },
       [],
@@ -2723,8 +2914,15 @@ describe('AgentCore.prepareTools', () => {
   // maxSubagentDepth still permits another level. prepareTools() reads the
   // sub-agent's own 0-based depth from getCurrentAgentDepth(); a child sits
   // at level (depth + 2), which must not exceed the cap.
+  //
+  // 日本語
+  // 入れ子のサブエージェントのテストです。
+  // AgentTool は深さで制限されます。サブエージェントで使えるのは、
+  // maxSubagentDepth がさらに1階層を許可する場合だけです。
+  // prepareTools() は getCurrentAgentDepth() で自身の0始まりの深さを取得します。
+  // 子はレベル depth + 2 になり、これが上限以下である必要があります。
   type Prepare = () => Promise<FunctionDeclaration[]>;
-  /** Tool names a read_file + agent registry yields, prepared inside `frame`. */
+  /** Tool names a read_file + agent registry yields, prepared inside `frame`. （read_file と agent を持つレジストリを frame 内で準備し、得られるツール名を返します。） */
   async function nestingNames(
     maxSubagentDepth: number,
     frame: (prepare: Prepare) => Promise<FunctionDeclaration[]>,
@@ -2738,6 +2936,9 @@ describe('AgentCore.prepareTools', () => {
     return namesOf(await frame(() => core.prepareTools()));
   }
   // One frame → getCurrentAgentDepth() === 0 (a top-level sub-agent).
+  //
+  // 日本語
+  // フレームが1つなら getCurrentAgentDepth() === 0 で、最上位のサブエージェントです。
   const inLvl1 = (prepare: Prepare) => runWithAgentContext('lvl1', prepare);
 
   it('nesting: includes AgentTool for a shallow subagent when depth permits', async () => {
@@ -2746,6 +2947,9 @@ describe('AgentCore.prepareTools', () => {
 
   it('nesting: excludes AgentTool at the leaf depth', async () => {
     // Two nested frames → depth === 1 → level 2 → the leaf when max === 2.
+    //
+    // 日本語
+    // 入れ子のフレームが2つなら深さ1、レベル2で、上限2の場合は最深階層です。
     const names = await nestingNames(2, (prepare) =>
       runWithAgentContext('lvl1', () => runWithAgentContext('lvl2', prepare)),
     );
@@ -2762,6 +2966,12 @@ describe('AgentCore.prepareTools', () => {
     // A missing agent frame means the launch path forgot runWithAgentContext
     // (codex review: AgentInteractive.start() before it established its
     // frame); such an agent must not be depth-gated as the top-level session.
+    //
+    // 日本語
+    // prepareTools() はエージェント向けです。最上位セッションでは使いません。
+    // エージェントフレームがない場合は、起動経路で runWithAgentContext が呼ばれていません。
+    // Codex のレビューでは、フレームを確立する前の AgentInteractive.start() が該当しました。
+    // その状態のエージェントを最上位セッションとして扱わず、起動制限を維持する必要があります。
     const names = await nestingNames(5, (prepare) => prepare());
     expect(names).not.toContain(ToolNames.AGENT);
     expect(names).toContain('read_file');
@@ -2770,6 +2980,10 @@ describe('AgentCore.prepareTools', () => {
   it('nesting: fork execution contexts never receive the AgentTool', async () => {
     // The fork contract is context-sharing, not isolation: forks must not
     // spawn. Depth would otherwise permit nesting here (one frame, max 5).
+    //
+    // 日本語
+    // 分岐はコンテキストを共有する仕様なので、子を起動しないことを確認します。
+    // このケースはフレームが1つで上限5のため、深さの条件だけなら入れ子を許可します。
     const names = await nestingNames(5, (prepare) =>
       runInForkContext(() => inLvl1(prepare)),
     );
@@ -2782,6 +2996,10 @@ describe('AgentCore.prepareTools', () => {
     // leader's, so their search_memory would claim the leader's turn-scoped
     // request signatures and manage_memory would mutate shared memory
     // without the leader's review — the same hazard the subagent set lists.
+    //
+    // 日本語
+    // チームメイトはリーダーの Config につながるプロトタイプを使い、同じプロセスで実行します。
+    // 共有メモリーの操作は、サブエージェントと同じ理由で対象から外します。
     const { core } = buildAgentForTools({ tools: ['*'] }, [
       { name: ToolNames.SEARCH_MEMORY, description: 'search memory' },
       { name: ToolNames.MANAGE_MEMORY, description: 'manage memory' },
@@ -2825,7 +3043,7 @@ describe('extractParentToolNames', () => {
   const configWithTools = (
     tools: Array<{ functionDeclarations?: FunctionDeclaration[] }>,
   ): GenerateContentConfig => ({ tools }) as unknown as GenerateContentConfig;
-  /** One `functionDeclarations` group holding a `{ name }` per entry. */
+  /** One `functionDeclarations` group holding a `{ name }` per entry. （functionDeclarations のグループ1つに、項目ごとの { name } が入ります。） */
   const group = (...names: Array<string | undefined>) => ({
     functionDeclarations: names.map((name) => ({ name })),
   });
@@ -2845,6 +3063,9 @@ describe('extractParentToolNames', () => {
       ]),
     );
     // READ_FILE appears in both groups but is returned once.
+    //
+    // 日本語
+    // READ_FILE は両方のグループに含まれますが、結果には1回だけ含まれます。
     expect(names).toEqual([ToolNames.READ_FILE, ToolNames.GREP]);
   });
 
@@ -2865,6 +3086,10 @@ describe('extractParentToolNames', () => {
     expect(names).not.toContain(ToolNames.AGENT);
     // Leader-only team control: a subagent must never impersonate the
     // leader by requesting a teammate shutdown (#9401).
+    //
+    // 日本語
+    // チーム管理はリーダーだけが行います。
+    // サブエージェントがリーダーの権限でチームメイトをシャットダウンできないことを確認します（#9401）。
     expect(names).not.toContain(ToolNames.REQUEST_SHUTDOWN);
     expect(names).not.toContain(ToolNames.RECORD_SOURCE);
   });

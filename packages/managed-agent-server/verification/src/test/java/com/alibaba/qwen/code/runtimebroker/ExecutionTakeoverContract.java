@@ -85,6 +85,12 @@ public final class ExecutionTakeoverContract {
      * plain executions and other Harness Sessions stay out, and a terminal
      * hold row still counts: the row's settle is not the Runtime Session's
      * release (the release-state filter lives in the service, tested there —
+     *
+     * 再起動からの回復用の読み取り（#13930 R1-2）。一つの Harness セッションに属する全 Runtime
+     * セッションから、実行状態を問わず保持行を読む。通常の実行や他の Harness セッションの行は含め
+     * ない。終端の保持行も対象である。行の確定は Runtime セッションの解放を意味しない。
+     * 解放状態による絞り込みはサービスが行い、そこで検証している。保持行が確定してもセッションが解放
+     * されていなければ、解放の義務は残る。
      * a settled hold whose Session was never released is still owed). */
     public static void verifyHoldRowsByHarnessSession(ToolExecutionRepository repository, String prefix) {
         RuntimeScope scope = new RuntimeScope("tenant", "workspace", "generation",
@@ -118,6 +124,9 @@ public final class ExecutionTakeoverContract {
         // A Harness id that differs only in case is a different owner; on a
         // case-insensitive store the SQL's `=` would alias it in, so both
         // implementations fence the exact identity in Java (#13986 review).
+        // 大文字・小文字だけが異なる Harness ID も別の所有者を表す。大小文字を区別しないストアでは SQL
+        // の等号比較で同じものとされるため、両方の実装が Java 側で識別情報の完全一致を確認する（#13986
+        // レビュー）。
         RuntimeSessionRecord caseVariant = new RuntimeSessionRecord(
                 new RuntimeSession(harness.toUpperCase(java.util.Locale.ROOT),
                         prefix + "-session-case", "bootstrap", scope),

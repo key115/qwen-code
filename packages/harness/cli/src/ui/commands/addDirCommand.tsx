@@ -58,6 +58,9 @@ const listSubCommand: SlashCommand = {
  * the `/add-dir` / Trust-tab flow (path collected from the interactive
  * AddWorkspaceDirectory dialog).
  */
+// ディレクトリをワークスペースに登録し、メモリ上の権限情報を更新する。
+// 保存が指定されていれば settings.local.json にも書き込み、完了を通知する。
+// パスを指定して /add-dir を実行した場合と、/add-dir または Trust タブから AddWorkspaceDirectory ダイアログでパスを入力した場合で共用する。
 async function performAddDirectory(
   context: CommandContext,
   resolvedPath: string,
@@ -93,12 +96,16 @@ async function performAddDirectory(
       if (!completed) {
         // Stop blocking the command without reporting success or failure. The
         // in-flight reload will publish its normal change event when done.
+        // 成否を通知せず、コマンドの待機だけを終える。
+        // 進行中の再読み込みが完了すれば、通常の変更イベントが届く。
         return false;
       }
 
       // File-driven refreshes remain debounced, but /add-dir is an explicit
       // user action. Refresh its command view before completing so a newly
       // discovered skill can be invoked by the very next command.
+      // ファイル変更による更新はまとめて処理するが、/add-dir はユーザーが明示的に実行する操作。
+      // 新しいスキルを次のコマンドから使えるよう、完了前にコマンド一覧を更新する。
       context.ui.reloadCommands();
       return true;
     } catch (err) {
@@ -123,6 +130,8 @@ async function performAddDirectory(
 
   // An already-trusted directory may contain resources created since it was
   // first added, so refresh it without mutating permissions or settings again.
+  // 既に信頼済みのディレクトリでも、追加後に作られたリソースがある場合がある。
+  // 権限や設定を書き直さず、リソースだけを更新する。
   if (config.permission?.getAdditionalDirectories().includes(resolvedPath)) {
     context.ui.addItem(
       {
@@ -136,6 +145,7 @@ async function performAddDirectory(
   }
 
   // If local settings is read-only (home directory workspace), downgrade
+  // ホームディレクトリをワークスペースにしてローカル設定が読み取り専用になっている場合は、このセッションだけの追加に切り替える。
   let effectiveChoice = choice;
   if (choice === 'persist' && context.services.settings.local?.readOnly) {
     effectiveChoice = 'memory';
@@ -184,10 +194,14 @@ async function performAddDirectory(
     if (effectiveChoice === 'memory') {
       // Session-only: tracked so `/clear` drops it. Not persisted, so it does not
       // come back on reload — exactly what "this session only" means.
+      // セッション限定の指定は /clear で除去できるよう記録する。
+      // 保存はしないため、設定を再読み込みしても復活しない。
       permission.addDirectory(resolvedPath);
     } else {
       // Persisted: added to the live list and written to settings below. It
       // survives `/clear` because it is reloaded from settings.
+      // 永続化する指定は現在の一覧に追加し、下で設定にも保存する。
+      // /clear の後は設定から読み直されるので残る。
       permission.setAdditionalDirectories([
         ...permission.getAdditionalDirectories(),
         resolvedPath,
@@ -234,6 +248,8 @@ export const addDirCommand: SlashCommand = {
     // No path supplied → open the interactive AddWorkspaceDirectory dialog.
     // It owns path entry (with directory completion suggestions) and the
     // trust-choice step, so the user can pick everything in one place.
+    // パスが省略されたら AddWorkspaceDirectory ダイアログを開く。
+    // ディレクトリ名を補完しながらパスを入力し、信頼するかどうかも同じ画面で選べる。
     if (!trimmed) {
       await new Promise<void>((resolve) => {
         context.ui.setCustomDialog(
@@ -270,11 +286,14 @@ export const addDirCommand: SlashCommand = {
     }
 
     // Path supplied → resolve / validate / show only the trust selector.
+    // パスの指定があれば解決と検証を済ませ、信頼の選択画面だけを表示する。
     let resolvedPath: string;
     try {
       // SECURITY: classify the supplied spelling before path.resolve — resolve
       // collapses `//srv/share` to `/srv/share` on POSIX, which would hide the
       // shape from every later check.
+      // path.resolve の前に、入力されたパスの表記から種類を判定する。
+      // POSIX では //srv/share が /srv/share に正規化され、それ以降は元の表記を区別できないため。
       const isNetwork = isNetworkShapedPath(trimmed);
       const absolutePath = isNetwork
         ? trimmed
@@ -289,6 +308,8 @@ export const addDirCommand: SlashCommand = {
       // A network location keeps the spelling the user typed: realpathSync
       // would resolve a DFS alias or a mapped drive to a different UNC host,
       // and the workspace entry would then not match the paths tools compare.
+      // ネットワーク上の場所にはユーザーが入力した表記を使う。
+      // realpathSync で DFS の別名や割り当てドライブを別の UNC ホストに解決すると、登録したワークスペースとツールが比較するパスが一致しなくなる。
       resolvedPath = isNetwork ? absolutePath : fs.realpathSync(absolutePath);
     } catch (err) {
       context.ui.addItem(

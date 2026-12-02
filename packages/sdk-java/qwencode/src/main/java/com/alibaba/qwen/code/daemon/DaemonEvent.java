@@ -3,7 +3,7 @@ package com.alibaba.qwen.code.daemon;
 import java.util.Collections;
 import java.util.Map;
 
-/** One validated daemon SSE event envelope. */
+/** One validated daemon SSE event envelope. （検証済みのデーモン SSE イベントのエンベロープ 1 件。） */
 public final class DaemonEvent {
     private final Long id;
     private final int version;
@@ -61,8 +61,11 @@ public final class DaemonEvent {
     }
 
     // The promptId a terminal event settles: the envelope field when
+    // この終了イベントで確定する promptId。エンベロープに
     // present, else the data object's — null when the event carries
+    // あればその値、なければ data オブジェクトの
     // neither.
+    // 値を使う。どちらにもなければ null。
     String terminalPromptId() {
         Map<String, Object> object = dataObject();
         String dataPromptId = object == null ? null

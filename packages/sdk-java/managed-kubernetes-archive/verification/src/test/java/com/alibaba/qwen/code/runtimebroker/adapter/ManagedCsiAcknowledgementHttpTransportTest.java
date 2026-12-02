@@ -194,6 +194,8 @@ class ManagedCsiAcknowledgementHttpTransportTest {
                 release.await(5, TimeUnit.SECONDS);
             } catch (Exception ignored) {
                 // Client cancellation can close the exchange while its body is deliberately blocked.
+                // 本体の処理を意図的に待たせている間でも、
+                // クライアントがキャンセルすると通信が閉じる場合がある。
             } finally {
                 exchange.close();
             }
@@ -235,6 +237,8 @@ class ManagedCsiAcknowledgementHttpTransportTest {
         var boot = map(fixture.get("boot"));
         var transport = new HttpRuntimeTransport(client, Duration.ofMillis(200));
         // The endpoint is never contacted: the stalled client answers nothing until the deadline fires.
+        // エンドポイントへの接続は発生しない。
+        // 停止させたクライアントは期限に達するまで何も返さない。
         var stage = transport.acknowledgeCsi(
                 ManagedCsiAcknowledgementProtocolTest.lease(boot, URI.create("http://127.0.0.1:9")),
                 ManagedCsiAcknowledgementProtocolTest.session(fixture), boot, map(fixture.get("expectedPod")),
@@ -253,7 +257,7 @@ class ManagedCsiAcknowledgementHttpTransportTest {
     private record Reply(int status, byte[] body, boolean headers, boolean encoded) {
     }
 
-    /** Never answers a request; runs {@code onCancel} inside the exchange cancel, on the cancelling thread. */
+    /** Never answers a request; runs {@code onCancel} inside the exchange cancel, on the cancelling thread. （リクエストには一切応答しない。通信のキャンセル処理中に、キャンセルしたスレッド上で onCancel を実行する。） */
     private static final class StalledExchangeClient extends HttpClient {
         private final Runnable onCancel;
 

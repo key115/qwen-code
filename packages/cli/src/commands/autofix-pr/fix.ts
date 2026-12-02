@@ -10,6 +10,10 @@
 // and the round that goes on when the agent ends claims it. While the marker
 // is fresh, the helpers that would act on the worktree or the PR refuse and
 // the gate stays quiet.
+// qwen autofix-pr fix-start と fix-end は、セッションがバックグラウンドで走らせる修正エージェントの試行を扱う（第6.14節）。
+// エージェント起動時にセッションが試行を開き、生存中はマーカーの時刻を更新する。
+// エージェント終了後に処理を続ける周期がその試行を引き取る。
+// マーカーが有効な間、作業ツリーや PR を変更するヘルパーは拒否し、gate も通知を出さない。
 
 import { lstatSync, readFileSync, renameSync, rmSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -36,8 +40,10 @@ export interface AutofixPrFixAttempt {
   version: 1;
   attempt: string;
   /** The watch's task when the attempt started. */
+  // 試行を始めた時点の監視タスク。
   task: string;
   /** The head the attempt started from. */
+  // 試行開始時の先端コミット。
   head: string;
   startedAt: string;
 }
@@ -45,6 +51,8 @@ export interface AutofixPrFixAttempt {
 /** The session refreshes the marker every 30 seconds and drops the attempt
  * once a refresh is a minute late (`FIX_HEARTBEAT_MS` and
  * `FIX_HEARTBEAT_LATE_MS` in core): fresh while the attempt may be live. */
+// セッションは30秒おきにマーカーを更新し、更新が1分遅れると試行を破棄する（core の FIX_HEARTBEAT_MS と FIX_HEARTBEAT_LATE_MS）。
+// 試行が生存しうる期間はマーカーを有効とみなす。
 export const FIX_FRESH_MS = 90_000;
 /** The session stops the agent at 240 minutes, and the round may claim the
  * attempt until 250 (`FIX_TIME_LIMIT_MS` and `FIX_CLAIM_DEADLINE_MS` in
@@ -52,13 +60,20 @@ export const FIX_FRESH_MS = 90_000;
  * as left behind would be removed by the next `sync`. The five minutes over
  * it leave room for the clocks. A marker kept fresh for longer is no
  * attempt of the session's. */
+// セッションは240分でエージェントを停止し、周期が試行を引き取れるのは250分まで（core の FIX_TIME_LIMIT_MS と FIX_CLAIM_DEADLINE_MS）。
+// まだ引き取れる試行を放置済みと誤認して次の sync が消さないよう、上限をその期限より長くする。
+// 時計の差を見込んでさらに5分の余裕を置く。
+// それを超えてなお新しいマーカーはセッション自身の試行ではない。
 export const FIX_MAX_AGE_MS = 255 * 60_000;
 /** How far ahead of this clock another's may run. */
+// 別の時計がこの時計より進んでいても許容する時間。
 const CLOCK_SKEW_MS = 60_000;
 /** How old a round's snapshot may be when its fix starts. */
+// 修正開始時に許容する、周期のスナップショットの古さ。
 export const FIX_SNAPSHOT_MAX_AGE_MS = 30 * 60_000;
 
 // The session makes the id: `randomBytes(6)`, in hex.
+// セッションが randomBytes(6) を16進表記にして ID を作る。
 const ATTEMPT_RE = /^[0-9a-f]{12}$/;
 
 function assertAttemptId(attempt: string): void {
@@ -88,6 +103,9 @@ function isFixAttempt(value: unknown): value is AutofixPrFixAttempt {
  * The marker as it is on disk: absent (null), or present with its attempt —
  * null when it is not one, which is never fresh — and its modification time.
  */
+// ディスク上のマーカー。
+// 存在しなければ null、存在すれば試行と更新時刻を返す。
+// 試行として読めない場合、試行は null で有効とみなさない。
 export function readFixMarker(
   paths: AutofixPrPaths,
 ): { attempt: AutofixPrFixAttempt | null; mtimeMs: number } | null {
@@ -112,6 +130,9 @@ export function readFixMarker(
  * clock nor longer ago than any attempt lives. Anything else is a marker
  * its session left behind when it ended.
  */
+// 修正エージェントが作業ツリーで動いていると判断できる試行。
+// セッションがマーカーを最近更新しており、開始時刻が未来でも試行の最大生存時間より前でもないことが条件。
+// それ以外はセッション終了後に残ったマーカー。
 export function fixInFlight(
   paths: AutofixPrPaths,
   now = Date.now(),
@@ -120,6 +141,7 @@ export function fixInFlight(
 }
 
 /** The attempt of a marker read already, when it is fresh. */
+// 読み取り済みのマーカーが有効だった場合の試行。
 export function freshAttempt(
   marker: ReturnType<typeof readFixMarker>,
   now = Date.now(),
@@ -135,6 +157,7 @@ export function freshAttempt(
 }
 
 /** Refuses while a fix agent works in the PR's worktree. */
+// PR の作業ツリーで修正エージェントが動いている間は拒否する。
 export function assertNoFixInFlight(
   paths: AutofixPrPaths,
   prNumber: number,
@@ -156,6 +179,9 @@ export function assertNoFixInFlight(
  * Removes a marker its session left behind, and says when that attempt
  * started (null when the marker named none). A fresh marker is kept.
  */
+// セッションが残したマーカーを除き、その試行の開始時刻を返す。
+// マーカーに試行がなければ null。
+// 有効なマーカーは維持する。
 export function clearAbandonedFix(
   paths: AutofixPrPaths,
   now = Date.now(),
@@ -163,18 +189,24 @@ export function clearAbandonedFix(
   const marker = readFixMarker(paths);
   if (!marker || fixInFlight(paths, now)) return null;
   // Recursive: a directory planted under the name is no attempt either.
+  // その名前のディレクトリも試行ではないため、再帰的に削除する。
   rmSync(paths.fixPath, { force: true, recursive: true });
   // Its round's snapshot goes with it: no later attempt starts from that.
+  // その周期のスナップショットも一緒に取り除き、後の試行の開始点にさせない。
   if (isRegularFile(paths.snapshotPath)) rmSync(paths.snapshotPath);
   return { startedAt: marker.attempt?.startedAt ?? null };
 }
 
 /** Where the round writes its brief: beside the state file. */
+// 周期が依頼文を書き込む場所。
+// 状態ファイルと同じ階層にある。
 export function briefPath(paths: AutofixPrPaths, prNumber: number): string {
   return join(dirname(paths.statePath), `autofix-pr-${prNumber}-brief.md`);
 }
 
 /** Where a claimed attempt's snapshot goes: no later attempt takes it. */
+// 引き取り済み試行のスナップショットの移動先。
+// 後の試行はそれを引き取らない。
 export function fixSnapshotPath(
   paths: AutofixPrPaths,
   prNumber: number,
@@ -187,6 +219,8 @@ export function fixSnapshotPath(
 
 /** The active round's prepared snapshot path: `snapshot.json`, or the
  * background-fix claimed copy when `fix-end` moved it. */
+// 有効な周期が準備済みのスナップショットのパス。
+// 通常は snapshot.json で、fix-end が移動した場合はバックグラウンド修正が引き取ったコピー。
 export function roundSnapshotPath(
   paths: AutofixPrPaths,
   prNumber: number,
@@ -198,6 +232,8 @@ export function roundSnapshotPath(
 
 /** The `roundId` recorded on the current round's prepared snapshot, or null
  * when missing or unreadable. */
+// 現在の周期が用意したスナップショットに記録した roundId。
+// 存在しないか読めなければ null。
 export function readSnapshotRoundId(
   paths: AutofixPrPaths,
   prNumber: number,
@@ -221,6 +257,8 @@ export function readSnapshotRoundId(
  * and recently, that no attempt claimed yet: an attempt is that round's,
  * not any agent's the session starts at the worktree.
  */
+// 監視の先端で最近準備された、まだどの試行も引き取っていない修正用のスナップショットを必要とする。
+// 試行はこの周期に属し、セッションが同じ作業ツリーで起動する任意のエージェントに属するわけではない。
 function assertRoundToFix(
   paths: AutofixPrPaths,
   prNumber: number,
@@ -246,6 +284,8 @@ function assertRoundToFix(
     snapshot?.action !== 'fix' ||
     snapshot.headSha !== head ||
     // A round of the watch's task: a `--once` round's fix is its own.
+    // 監視タスクの周期。
+    // --once の周期で行った修正はその周期自身のもの。
     snapshot.task !== task ||
     Date.now() - stat.mtimeMs > FIX_SNAPSHOT_MAX_AGE_MS
   ) {
@@ -261,6 +301,10 @@ function assertRoundToFix(
   // is queued, and its round, run while this fix worked, would find nothing
   // to do and never get the reported events again. A foreground fix keeps
   // it after. A cursor that cannot be read says nothing here.
+  // 周期のスナップショットが読んだ後の内容を gate が報告した場合、実行がキューに入っている。
+  // 修正中にその周期が動くと処理対象なしと判断し、報告済みのイベントが二度と届かなくなる。
+  // 前面で修正して後続の周期をその後に保つ。
+  // 読めないカーソルはここでの根拠にしない。
   let reportedAt = Number.NaN;
   try {
     reportedAt = Date.parse(readGateCursor(paths.gatePath)?.reportedAt ?? '');
@@ -305,9 +349,11 @@ export function runFixStart(args: FixStartArgs): AutofixPrFixAttempt & {
       );
     }
     // With what the skill reports: how that fix ends.
+    // この修正がどのように終わったかを、スキルが報告する内容に合わせて示す。
     assertNoFixInFlight(paths, args.pr);
     // Only a round's sync (or a take-over, or cleanup) removes one its
     // session left behind, and the round then discards what it made.
+    // セッションが放置したものを除くのは各周期の sync、監視の引継ぎ、または cleanup だけで、その後の周期がそこに残った作業を破棄する。
     if (readFixMarker(paths)) {
       throw new Error(
         `an earlier attempt of PR #${args.pr}'s fix was left behind; the round's sync removes it first.`,
@@ -336,6 +382,8 @@ export interface FixEndArgs {
   task?: string;
   /** The session ends an attempt no round claims (a launch that failed):
    * the marker goes, and the round's snapshot stays for the round. */
+  // 起動失敗などどの周期も引き取らない試行は、セッションが終了させる。
+  // マーカーを除き、周期のスナップショットはその周期用に残す。
   abandon?: boolean;
 }
 
@@ -345,14 +393,19 @@ export type FixEndResult =
       head: string;
       startedAt: string;
       /** The snapshot of the round the attempt belongs to. */
+      // この試行が属する周期のスナップショット。
       snapshot: string;
       /** The `roundId` recorded on the claimed snapshot (if present). */
+      // 引き取ったスナップショットに記録されている roundId。
+      // 存在する場合だけ使う。
       roundId?: string;
       brief: string;
     }
   /** Not claimed: the round's snapshot is gone, so no round goes on from
    * the attempt. Its marker is left to go stale, and the round after it
    * discards and redoes the fix. */
+  // 周期のスナップショットがすでに消えていれば、試行を引き取って続行できる周期はない。
+  // マーカーは古くなるまで残し、次の周期で修正を破棄してやり直す。
   | { attempt: string; lostSnapshot: true };
 
 export function runFixEnd(args: FixEndArgs): FixEndResult {
@@ -372,10 +425,14 @@ export function runFixEnd(args: FixEndArgs): FixEndResult {
     // `--no-reply` and instructions are the session's to say, from what
     // `schedule` printed it, not this file's. Moved before the marker goes,
     // so a move that fails leaves the attempt to the next round's sync.
+    // この周期のスナップショットを引き取った後は、後の試行がそこから開始しない。
+    // --no-reply と指示はこのファイルから求めず、schedule の出力からセッションが伝える。
+    // マーカーを除く前に移動するので、移動に失敗すれば次の周期の sync が処理できるよう試行が残る。
     const snapshot = fixSnapshotPath(paths, args.pr);
     if (!args.abandon) {
       // Gone, the attempt has no round to go on from: it is left to go
       // stale, and the round after it discards and redoes it.
+      // すでに消えていれば試行から続行できる周期がないため、古くなるまで残し、次の周期が破棄してやり直す。
       if (!isRegularFile(paths.snapshotPath)) {
         return { attempt: args.attempt, lostSnapshot: true };
       }
@@ -394,6 +451,7 @@ export function runFixEnd(args: FixEndArgs): FixEndResult {
         }
       } catch {
         // Leave roundId omitted when the claimed snapshot cannot be parsed.
+        // 引き取ったスナップショットを解析できなければ roundId を省略する。
       }
     }
     return {

@@ -46,10 +46,12 @@ interface FakePluginServer extends FakeClient {
   name: string;
   config?: Record<string, unknown>;
   /** Plugin directory; installs of one plugin differ here. */
+  // プラグインディレクトリ。同じプラグインでもインストール先が異なる。
   path?: string;
 }
 
 /** The registration a plugin server gets, built as production builds it. */
+// 実運用と同じ手順で組み立てた、プラグインサーバーの登録情報。
 function pluginRegistration(plugin: FakePluginServer): McpServerRegistration {
   const path = plugin.path ?? '/p';
   const [registration] = pluginMcpRegistrations(
@@ -67,11 +69,14 @@ function pluginRegistration(plugin: FakePluginServer): McpServerRegistration {
 function setup(options: {
   raw: Record<string, unknown>;
   /** Resolved (env-expanded) entries; defaults to `raw`. */
+  // 環境変数を展開した項目。既定は `raw`。
   resolved?: Record<string, unknown>;
   clients?: Record<string, FakeClient>;
   /** User-level plugin servers the daemon gave the pool. */
+  // デーモンがプールに渡したユーザースコープのプラグインサーバー。
   plugins?: FakePluginServer[];
   /** Plugin servers only some session loaded: in the pool, not the daemon's. */
+  // 一部のセッションだけが読み込んだプラグインサーバー。プールにはあるが、デーモンの管理対象外。
   sessionPlugins?: FakePluginServer[];
   rejected?: boolean;
   withCredentials?: string[];
@@ -198,6 +203,7 @@ describe('listMcpServers', () => {
         hasCredentials: false,
       },
       // A disabled server reports `disabled` even if the pool still holds it.
+      // 無効化したサーバーはプールに残っていても `disabled` と報告する。
       {
         serverId: 'user:off',
         transport: 'stdio',
@@ -207,6 +213,7 @@ describe('listMcpServers', () => {
         hasCredentials: false,
       },
       // Not pooled yet (e.g. added while hot reload is off).
+      // まだプールにない（ホットリロードが無効の間に追加した場合など）。
       {
         serverId: 'user:cold',
         transport: 'sse',
@@ -359,12 +366,15 @@ describe('listMcpServers', () => {
       sessionPlugins: [
         // The same plugin installed in a project: another directory, so
         // another pool key, and the user-level target is untouched.
+        // 同じプラグインをプロジェクトにインストールすると別のディレクトリになり、
+        // プールのキーも異なるため、ユーザースコープの対象には影響しない。
         {
           ...linear,
           path: '/repo/.qoder/plugins/linear',
           tools: [{ serverToolName: 'project_tool' }],
         },
         // A plugin only a project session loaded.
+        // プロジェクトのセッションだけが読み込んだプラグイン。
         {
           ...linear,
           pluginId: 'only@project',

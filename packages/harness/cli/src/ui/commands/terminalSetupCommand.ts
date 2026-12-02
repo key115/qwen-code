@@ -19,6 +19,9 @@ import { type MessageActionReturn } from '@qwen-code/core';
  * This command detects the active terminal and either installs supported
  * shortcuts, reports native support, or returns a manual fallback.
  */
+// 複数行入力用のキー割り当てを設定するコマンド。
+// 使用中の端末を検出し、対応するショートカットを設定するか、端末の標準対応を案内する。
+// どちらも使えなければ手動での設定方法を示す。
 export const terminalSetupCommand: SlashCommand = {
   name: 'terminal-setup',
   get description() {

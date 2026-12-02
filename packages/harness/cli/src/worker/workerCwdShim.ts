@@ -85,6 +85,7 @@ function resolveExistingDirectory(cwd: string): string {
     throw error;
   }
   // Keep the caller-provided logical path because transcript project buckets are keyed by cwd.
+  // トランスクリプトのプロジェクト別の保存場所は cwd をキーとするため、呼び出し元が指定した論理パスを維持する。
   return resolved.normalize('NFC');
 }
 
@@ -122,6 +123,7 @@ function copyMissingPath(source: string, target: string): boolean {
 
   if (fs.existsSync(target)) {
     // The logical cwd bucket is authoritative after the shim starts; keep files already written there.
+    // 互換処理の開始後は論理 cwd の保存場所を正とし、そこに書き込み済みのファイルを維持する。
     return false;
   }
 
@@ -146,6 +148,8 @@ function bridgeWorkerTranscriptProject(
   // SDK WorkerTransport sessions created before this shim preserved logical cwd could have
   // written transcript data under the realpath bucket. Copy missing files back into the logical
   // bucket so normal resume logic keeps using the logical cwd.
+  // この互換処理で論理 cwd を保つようになる前に作られた SDK の WorkerTransport セッションは、実パス側にトランスクリプトを保存している可能性がある。
+  // 論理 cwd を基準に通常どおり再開できるよう、不足ファイルを論理パス側にコピーする。
   let realCwd: string;
   try {
     realCwd = fs.realpathSync(logicalCwd).normalize('NFC');

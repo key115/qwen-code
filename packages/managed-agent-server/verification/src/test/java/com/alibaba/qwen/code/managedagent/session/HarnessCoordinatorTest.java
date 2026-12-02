@@ -89,6 +89,8 @@ class HarnessCoordinatorTest {
     // negative budget — and a post-admission budget below the
     // pre-admission one, which would silently strip late-admitted turns of
     // their retries — is a startup error.
+    // ディスパッチの再試行上限が不正なら起動時に検出する。負の回数と、受付後の上限が受付前の上限を
+    // 下回る設定を拒否する。後者を許すと、遅れて受け付けたターンが再試行できる回数を黙って失う。
     @ParameterizedTest(name = "pre = {0}, post = {1}, operations = {2}")
     @CsvSource({"-1, 10, 10", "5, -1, 10", "5, 10, -1"})
     void rejectsInvalidDispatchRetryBudgets(int pre, int post,
@@ -108,6 +110,8 @@ class HarnessCoordinatorTest {
     // the budgets existed, so its message must name the offending pair and
     // both values — an operator deploying onto an external config gets no
     // other pointer.
+    // 上限導入前は有効だった設定を複数フィールドの検査で拒否するため、メッセージには該当する設定の組と
+    // 両方の値を明記する。外部設定でデプロイした運用者にはほかに手がかりがない。
     @Test
     void rejectsAPostAdmissionBudgetBelowThePreAdmissionOne() {
         ManagedAgentProperties properties = new ManagedAgentProperties();
@@ -127,6 +131,8 @@ class HarnessCoordinatorTest {
     // Positive control for the ordering guard: equal budgets are a
     // legitimate "no extra retries after admission" policy, and zero budgets
     // disable retries entirely.
+    // 回数の順序検査が有効な値を通すことも確認する。両方が同じ値なら受付後の追加再試行なし、両方がゼロ
+    // なら再試行を完全に無効にする正当な設定である。
     @ParameterizedTest(name = "pre = {0}, post = {1}, operations = {2}")
     @CsvSource({"5, 5, 10", "0, 0, 0"})
     void acceptsValidDispatchRetryBudgets(int pre, int post, int operations) {
@@ -390,6 +396,9 @@ class HarnessCoordinatorTest {
     // path, so a never-submitted bound Turn being cancelled parks like an
     // ACCEPTED one — deferred, never cancelBeforeAdmission — and the cancel
     // is honoured once the files return.
+    // ファイルの可用性検査の CANCELLING ケース。これはキャンセルの速い経路より先に判定するため、
+    // 接続先が決まっていても未送信のターンは、キャンセル中も ACCEPTED と同様に延期する。
+    // cancelBeforeAdmission には進まず、ファイルが復旧してからキャンセルを処理する。
     @Test
     void defersABoundCancellationWhileWorkspaceFilesAreUnavailable() {
         SessionRecord session = boundSessionRecord();
@@ -428,6 +437,9 @@ class HarnessCoordinatorTest {
     // Before any submission a Workspace-files outage holds the Turn like a
     // Harness outage: a replay may already have answered 202 for it, and the
     // availability-gated sweep re-offers it once the files are back.
+    // 送信前に Workspace のファイルが使えない場合は、Harness 障害時と同じようにターンを保留する。
+    // 再送への応答で既に 202 を返している可能性があり、可用性を確認する走査がファイル復旧後に再び処理
+    // 対象にする。
     @Test
     void defersABoundTurnWhileWorkspaceFilesAreUnavailable() {
         SessionRecord session = boundSessionRecord();
@@ -462,6 +474,8 @@ class HarnessCoordinatorTest {
     // The hold is bounded by the pre-admission budget: a Workspace-files
     // outage that outlasts it terminates with an actionable code instead of
     // an eternal ACCEPTED.
+    // 保留の上限は受付前の再試行回数で決まる。Workspace のファイル障害がそれより長引いたら、永久に
+    // ACCEPTED にせず、対応方法を判断できるコードで終了する。
     @Test
     void failsABoundTurnAfterTheWorkspaceOutageBudgetIsExhausted() {
         SessionRecord session = boundSessionRecord();
@@ -495,6 +509,10 @@ class HarnessCoordinatorTest {
     // authorization in createOrLoad. Broker lease contention (workspace_busy)
     // is raised inside the Broker's tool-execution transport and is consumed
     // there: it ends the turn as a turn_error event and never reaches this arm.
+    // 送信前にコーディネーターに届く RuntimeBrokerException は、createOrLoad のコネクター認可で発生
+    // する WorkspaceExecutionStore.unavailable() だけである（409、workspace_unavailable、
+    // 再試行不能）。Broker のリース競合 workspace_busy は Broker のツール実行トランスポート内で処理さ
+    // れ、ターンを turn_error イベントで終了するため、この分岐には届かない。
     @ParameterizedTest
     @ValueSource(ints = {0, 5})
     void failsOnWorkspaceAuthorizationRefusalBeforeSubmission(int retryCount) {
@@ -520,6 +538,12 @@ class HarnessCoordinatorTest {
     // isWorkspaceFilesAvailable() false, so a bound Session meets the files
     // gate first (defersABoundTurnWhileWorkspaceFilesAreUnavailable) and
     // never reaches createOrLoad.
+    // 障害時は最終失敗とせず延期する。202 を返した再送はこの保留に依存する。Harness 無効の分岐では、
+    // 走査も再送ディスパッチも isAvailable() を確認するため、最初の延期で利用可能に戻るまで回数を凍結
+    // する。failsAfterTheHarnessOutageBudgetIsExhausted が上限の分岐に届くのは、両方の検査を経ず
+    // coordinator.dispatch を直接呼ぶからである。セッションは未接続とする。HarnessDisabledException
+    // を投げる唯一の実装は isWorkspaceFilesAvailable() も false にするため、接続済みなら先にファイルの
+    // 検査（defersABoundTurnWhileWorkspaceFilesAreUnavailable）で延期し、createOrLoad に届かない。
     @Test
     void defersWhileTheHarnessIsDisabled() {
         AgentStateStore store = dispatchWithCreateOrLoadFailure(
@@ -535,6 +559,8 @@ class HarnessCoordinatorTest {
 
     // Past the pre-admission budget the same outage ends the Turn with an
     // actionable code instead of holding it ACCEPTED forever.
+    // 同じ障害でも受付前の上限を超えたら、永久に ACCEPTED のまま保留せず、対応方法を判断できるコードで
+    // ターンを終える。
     @Test
     void failsAfterTheHarnessOutageBudgetIsExhausted() {
         AgentStateStore store = dispatchWithCreateOrLoadFailure(
@@ -552,6 +578,8 @@ class HarnessCoordinatorTest {
     // pre-admission retry: exempt waits (a predecessor's lease-bounded
     // conflict) do not count, so a Turn that already waited out five of
     // them still defers instead of failing on its first outage.
+    // 障害時の延期も、ほかの受付前再試行と同じく算入対象の回数を使う。先行者のリース期間に限った競合
+    // 待ちは除外するため、この待機を5回経たターンも初めての障害では失敗せず延期する。
     @Test
     void harnessOutageDeferralDoesNotChargeBudgetExemptWaits() {
         TurnRecord base = turn("tenant", "session", "turn", "prompt", null, 0,
@@ -575,6 +603,8 @@ class HarnessCoordinatorTest {
     // The outage signal comes from the real connector: if the disabled
     // connector ever throws something else, this test — and the deferral
     // path it drives — turns red instead of silently shifting the load.
+    // 障害の通知には実際のコネクターを使う。無効なコネクターが別の例外を投げるようになれば、
+    // 処理先の変化が見過ごされず、このテストと対象の延期経路が失敗する。
     private static HarnessDisabledException disabledHarnessFailure() {
         try {
             new UnavailableHarnessConnector().createOrLoad("tenant",
@@ -589,6 +619,9 @@ class HarnessCoordinatorTest {
     // admitted, so even a permanent authorization refusal must not end it
     // before the pre-admission retry budget (retryCount 5 would otherwise be
     // terminal, see failsPreAdmissionTurnAfterRetryBudgetIsExhausted).
+    // 送信試行をすでに記録したターンは受付済みかもしれない。したがって、永続的な認可拒否でも受付前の
+    // 回数上限を前に終了してはならない（通常 retryCount が5なら終端となる。
+    // failsPreAdmissionTurnAfterRetryBudgetIsExhausted を参照）。
     @Test
     void retriesWorkspaceAuthorizationRefusalAfterARecordedSubmission() {
         AgentStateStore store = dispatchWithCreateOrLoadFailure(
@@ -604,6 +637,9 @@ class HarnessCoordinatorTest {
     // with a retryable RuntimeBrokerException before submission. This pins
     // the isRetryable() clause so a future retryable refusal is retried, not
     // failed; it does not model Broker lease contention.
+    // 将来の変更に備えた検証。現状、送信前に再試行可能な RuntimeBrokerException をコーディネーターまで
+    // 伝える実装はない。isRetryable() の条件を固定し、将来このような拒否が生じても失敗にせず再試行する
+    // ことを検証する。Broker のリース競合を模すものではない。
     @Test
     void retriesARetryableBrokerRefusalBeforeSubmissionDefensively() {
         AgentStateStore store = dispatchWithCreateOrLoadFailure(
@@ -622,6 +658,9 @@ class HarnessCoordinatorTest {
     // hosted_event_epoch_mismatch, ...) is transient, so it is retried rather
     // than failed. A create-time 409 never reaches here: the connector answers
     // it by loading the existing authority.
+    // HarnessHttpFailure の 409 分岐を検証する。Harness 自身が報告した競合（hosted_turn_active、
+    // hosted_prompt_conflict、hosted_event_epoch_mismatch など）は一時的なので再試行する。作成時の
+    // 409 はコネクターが既存の権限主体を読み込んで処理するため、ここには届かない。
     @Test
     void retriesAConflictReportedByTheHarness() {
         HarnessHttpFailure conflict = mock(HarnessHttpFailure.class);
@@ -637,6 +676,8 @@ class HarnessCoordinatorTest {
 
     // A permanent rejection after a possible submission still needs proof
     // that the original native input cannot continue executing.
+    // 送信した可能性が残る場合、永続的な拒否を受けても、元のネイティブ入力がそれ以上実行されないことを
+    // 示す証拠が必要である。
     @Test
     void parksAPermanentHarnessRejectionAfterSubmission() {
         HarnessHttpFailure rejected = mock(HarnessHttpFailure.class);
@@ -657,6 +698,8 @@ class HarnessCoordinatorTest {
     // The outage-exhaustion log replaces the branch log it suppresses, so
     // it must carry that branch's failure label and its throwable — the only
     // error the path emits.
+    // 障害で回数を使い切ったときのログは、抑制する分岐のログに代わる。この経路で唯一のエラー出力になる
+    // ため、元の分岐の失敗ラベルと例外を記録する必要がある。
     @Test
     void logsTheFailureLabelWhenTheOutageBudgetRunsOut() {
         ch.qos.logback.classic.Logger coordinatorLog =
@@ -682,6 +725,8 @@ class HarnessCoordinatorTest {
 
     // A 5xx from the Harness or a proxy is transient, so a Turn whose
     // submission may have been admitted is retried, not failed.
+    // Harness またはプロキシからの 5xx は一時障害なので、送信が受け付けられた可能性のあるターンは失敗
+    // とせず再試行する。
     @Test
     void retriesATransientHarnessFailureAfterSubmission() {
         HarnessHttpFailure unavailable = mock(HarnessHttpFailure.class);
@@ -699,6 +744,9 @@ class HarnessCoordinatorTest {
     // both budgets (pre 5, post 10) — but it ages out at the churn cap
     // (4 × the phase budget) like a generation wait: an ownership handoff
     // that never resolves must not keep the Turn retrying forever.
+    // プールの待機では受付の回数を消費しない。10回の失敗を算入すれば受付前5回、受付後10回の両上限に
+    // 達するが、この待機は世代待ちと同様、変動回数の上限（段階の上限の4倍）で打ち切る。
+    // 解決しない所有権の引き継ぎで永久に再試行してはならない。
     @ParameterizedTest
     @CsvSource({"503,harness_pool_unavailable", "409,harness_owner_still_live",
             "409,harness_placement_changed", "409,harness_placement_quiescing", "409,harness_placement_released"})
@@ -720,6 +768,8 @@ class HarnessCoordinatorTest {
 
     // The drain cutoff and a closing Session wait the same way: exempt
     // below the churn cap, terminal with the phase's unavailable code at it.
+    // ドレインの締め切りと終了中のセッションも同じ条件で待つ。変動回数の上限未満は例外扱いとし、
+    // 上限ではその段階の利用不能コードで終了する。
     @ParameterizedTest
     @ValueSource(strings = {"hosted_harness_quiescing", "hosted_session_closing"})
     void hostedDrainCutoffOutlivesTheChargedBudgetsButAgesOut(String code) {
@@ -755,6 +805,9 @@ class HarnessCoordinatorTest {
     // a bound Session — only the writer lease's own code use the
     // lease-window exemption, never any other failure kind (its takeover
     // arm now lives beside durableRecoveryRequired409MeetsRetryBudget).
+    // 永続的なトランスポート障害には、接続済みのセッションでも受付前の上限を適用する。
+    // リース期間の例外は書き込み側のリース固有のコードだけに適用し、ほかの障害には適用しない（引き継ぎ
+    // の分岐は現在 durableRecoveryRequired409MeetsRetryBudget のそばにある）。
     @Test
     void boundSessionMeetsRetryBudgetExceptOnWriterConflict() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -788,6 +841,8 @@ class HarnessCoordinatorTest {
 
     // A lease-shaped 409 exempts only on a bound Session; on an unbound
     // one the wait names no predecessor's lease and meets the budget.
+    // リースによる 409 を例外とするのは接続済みのセッションだけ。未接続では先行者のリースと結び付く
+    // 待機がないため、回数に算入する。
     @Test
     void unboundSessionMeetsRetryBudgetOnLeaseBounded409() {
         HarnessHttpFailure conflict = mock(HarnessHttpFailure.class);
@@ -808,6 +863,9 @@ class HarnessCoordinatorTest {
     // — a compatible Harness may take over — but the refusal code, not
     // hosted_harness_unavailable, is what the terminal failure records once
     // the pre-admission budget runs out.
+    // #13320。機械判読可能なコードで読み込みを拒否された場合（混在環境でジャーナルが Harness
+    // の読み取り側より新しい場合など）も、互換性のある Harness が引き継げるため再試行する。
+    // 受付前の上限に達した際の失敗には hosted_harness_unavailable ではなく元の拒否コードを記録する。
     @Test
     void retriesANamedLoadRefusalBeforeTheBudgetRunsOut() {
         HarnessSessionRefusedFailure refusal = mock(
@@ -838,6 +896,8 @@ class HarnessCoordinatorTest {
 
     // A configuration-shaped 409 (its code is durable, no lease semantics)
     // meets the pre-admission budget even on a bound Session.
+    // リースと無関係な永続コードを持つ設定上の 409 には、接続済みのセッションでも受付前の上限を適用
+    // する。
     @Test
     void boundSessionMeetsRetryBudgetOnConfiguration409() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -877,6 +937,9 @@ class HarnessCoordinatorTest {
     // is permanent: the daemon drops an attachment only on an explicit
     // detach or delete, and this control plane never detaches. A Spring
     // restart against a surviving Harness must end the Turn, not spin.
+    // hosted_session_already_attached は一時的な競合のように見えるが永続的である。デーモンが接続を解除
+    // するのは明示的な切断または削除のときだけで、この制御プレーンは切断しない。Harness が存続する状態
+    // で Spring が再起動した場合は、際限なく繰り返さずターンを終了する必要がある。
     @Test
     void boundSessionMeetsRetryBudgetOnAlreadyAttached409() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -921,6 +984,11 @@ class HarnessCoordinatorTest {
     // Turn durably and ends without settling it; the child result relay
     // reads the code off the Turn line and settles the record blocked.
     // Found by the FG10d fault gate.
+    // #14387。ワークフローのターンは node:vm を使いプロセス内で決定的に実行される。Harness
+    // が停止すると、プロセス内のサブエージェントの証跡も失われる。引き継ぎで保留したスナップショット
+    // から再開すると、最初の結果を観測しないままスクリプトとサブエージェントを二重に実行するので、
+    // 復旧でやり直してはならない。ターンに永続的な印を付けて未確定のまま処理を終え、子結果のリレーが
+    // ターンの行からコードを読み、レコードを blocked として確定する。FG10d の障害検査で判明した。
     @Test
     void neverRedrivesAWorkflowTurnOnARecoveryPath() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -932,6 +1000,10 @@ class HarnessCoordinatorTest {
         // workflow_launch block, it was submitted and admitted, and the
         // takeover load on the new generation parks a recovery snapshot
         // whose continue would re-run the script.
+        // 停止した Harness で処理していたワークフローのターン。セッションは接続済み（harnessBootId
+        // 設定済み）で、入力には workflow_launch ブロックがあり、送信・受付済みである。
+        // 新世代が引き継ぎ時に読み込んで保留した復旧スナップショットを再開すると、スクリプトが再実行さ
+        // れる。
         TurnRecord claimed = new TurnRecord("tenant", "session", "turn",
                 "prompt",
                 List.of(Map.of("type", "workflow_launch", "script",
@@ -960,6 +1032,8 @@ class HarnessCoordinatorTest {
         }
         // The continuation that would re-run the script never fires; the
         // Turn is marked for the relay and never settled as if observed.
+        // スクリプトを再実行する継続処理は起動しない。リレー用の印を付け、結果を観測したかのようにターン
+        // を確定することもない。
         verify(store).markTurnRecoveryBlocked(eq("tenant"), eq("session"),
                 eq("turn"), anyString(),
                 eq(AgentStateStore.WORKFLOW_RECOVERY_BLOCKED),
@@ -975,6 +1049,9 @@ class HarnessCoordinatorTest {
     // written only by the first attach (ManagedAgentStore.bindHarness; the
     // creation INSERT has no such column) — so the refusal cannot fire and
     // the launch is driven like any other Turn's.
+    // #14387 の拒否は復旧経路だけに適用する。ワークフローの初回起動ではセッションは未接続であり、
+    // harness_boot_id は最初の接続時に ManagedAgentStore.bindHarness だけが書く（作成時の INSERT
+    // にこの列はない）。したがって拒否には該当せず、ほかのターンと同じように起動する。
     @Test
     void drivesAWorkflowTurnsFirstLaunchOnAnUnboundSession() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -1013,6 +1090,7 @@ class HarnessCoordinatorTest {
         }
         // The launch was driven: attached through createOrLoad (never the
         // takeover load) and submitted to the Harness.
+        // 起動は実行された。引き継ぎの読み込みは使わず createOrLoad で接続し、Harness に送信した。
         verify(harness).createOrLoad("tenant", "session", false);
         verify(harness).submit(eq("tenant"), eq("session"), eq("prompt"),
                 any(), anyString());
@@ -1025,6 +1103,10 @@ class HarnessCoordinatorTest {
     // Harness healthy: the same boot answers the recovery attach from its
     // cache and the drive is observation-only — no submit, no continue,
     // just the stream resumed (the P1 review finding on #14461).
+    // #14387 の拒否は観測できない再実行だけに適用する。ストリームが一時的に切れても Harness
+    // が正常なら、受付済みのワークフローターンを取り直した際、同じ起動インスタンスがキャッシュから復旧
+    // 接続に応答する。ここでは送信や継続処理を行わず、観測用のストリームだけを再開する（#14461 の P1
+    // 指摘）。
     @Test
     void resumesTheStreamOfAHealthyWorkflowTurnOnTheSameBoot() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -1076,6 +1158,10 @@ class HarnessCoordinatorTest {
     // Turn instead, even when the takeover load parked nothing (no
     // recovery snapshot, plain re-attach arm). The generation change is
     // the evidence: the attach's boot differs from the Session's.
+    // 送信後に世代を失い、受付が未記録でも、失われた世代がそのワークフローを受け付けた可能性がある
+    // （R10-4）。代替世代に再送すると確認できないままスクリプトを再実行するので、引き継ぎで何も保留し
+    // ていない場合（復旧スナップショットのない通常の再接続分岐）も拒否してターンに印を付ける。
+    // 世代交代の証拠は、接続先とセッションの起動識別子の違いである。
     @Test
     void neverResubmitsAWorkflowTurnWhoseAdmissionWasLostWithTheGeneration() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -1122,6 +1208,9 @@ class HarnessCoordinatorTest {
     // same prompt id and payload is an admission replay the daemon
     // dedupes, not a second workflow execution (P1 review finding on
     // #14461 — require evidence of generation loss before refusing).
+    // 同じ状態でも、同じ起動インスタンスが生きていれば世代喪失ではない。失われたのは送信への応答だけ
+    // なので、同じプロンプト ID とペイロードの再送はデーモンが重複排除する受付の再現となり、
+    // ワークフローを二重に実行しない（#14461 の P1 指摘。拒否には世代喪失の証拠が必要）。
     @Test
     void replaysALostSubmitAdmissionOnTheSameLiveBoot() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -1171,6 +1260,8 @@ class HarnessCoordinatorTest {
         }
         // The replay drives: submitted again (the daemon dedupes it), the
         // stream resumes at the adopted watermark — and never parked.
+        // 再送は処理される。再び送信し（デーモンが重複排除する）、採用したウォーターマークからストリーム
+        // を再開する。保留にはならない。
         verify(harness).submit(eq("tenant"), eq("session"), eq("prompt"),
                 any(), anyString());
         verify(harness).stream("tenant", "session", 5, "epoch-boot");
@@ -1185,6 +1276,9 @@ class HarnessCoordinatorTest {
     // decline is terminal for a workflow Turn — the in-process executor
     // died with the generation — so it parks blocked, never FAILED as if
     // its outcome were observed (P1 review finding on #14461).
+    // 引き継ぎの読み込みはスナップショットを返す前にも拒否されうる。ワークフローのターンではプロセス内
+    // の実行主体が世代とともに失われているので、この拒否で処理を終える。結果を観測したかのように
+    // FAILED にせず blocked で保留する（#14461 の P1 指摘）。
     @Test
     void blocksAWorkflowTurnWhenTheTakeoverLoadDeclines() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -1228,6 +1322,9 @@ class HarnessCoordinatorTest {
     // Turn — retrying never re-creates the lost generation's in-process
     // executor — so it parks blocked instead of retrying into a
     // budget-exhausted FAILED (P1 review finding on #14461).
+    // 引き継ぎの拒否が再試行可能でも、失われた世代のプロセス内の実行主体は再試行では戻らない。
+    // ワークフローターンでは実質的な終端なので、上限まで再試行して FAILED にせず blocked で保留する
+    // （#14461 の P1 指摘）。
     @Test
     void blocksAWorkflowTurnWhenTheTakeoverLoadRefuses() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -1279,6 +1376,9 @@ class HarnessCoordinatorTest {
     // it. The Turn keeps retrying instead of parking blocked (P1 review
     // finding on #14461: keep transient restore errors out of the
     // workflow-loss verdict).
+    // 同じ拒否コードでも、理由が復元時の一時的な読み取り障害なら、世代喪失やワークフローを観測できない
+    // ことの証拠にはならない。その先のジャーナルには完了結果が既にあるかもしれない。blocked で保留せず
+    // 再試行する（#14461 の P1 指摘。一時的な復元エラーをワークフロー喪失の判定から除く）。
     @Test
     void retriesAWorkflowTurnWhenTheTakeoverRefusalIsTransient() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -1319,6 +1419,8 @@ class HarnessCoordinatorTest {
         }
         // The transient refusal retries — the Turn is never parked
         // blocked and never settled as if observed.
+        // 一時的な拒否では再試行し、ターンを blocked として保留することも、結果を観測したかのように確定
+        // することもない。
         verify(store, never()).markTurnRecoveryBlocked(anyString(),
                 anyString(), anyString(), anyString(), anyString(),
                 anyString());
@@ -1333,6 +1435,10 @@ class HarnessCoordinatorTest {
     // — the mark cannot park a CANCELLING row (findDispatchable re-admits
     // it by design), so writing it would re-open the claim-refuse-release
     // spin this fix exists to close (P1 review finding on #14461).
+    // CANCELLING のワークフローターンで引き継ぎの読み込みを拒否された場合は、回数に上限のある
+    // キャンセル経路を維持し、ブロック用の印を書かない。findDispatchable は設計上この状態を再受付する
+    // ため、印では行を保留できない。書き込むと今回解消する取得・拒否・解放の繰り返しが再発する
+    // （#14461 の P1 指摘）。
     @ParameterizedTest
     @org.junit.jupiter.params.provider.NullSource
     @ValueSource(strings = AgentStateStore.HARNESS_RECOVERY_BLOCKED)
@@ -1372,6 +1478,8 @@ class HarnessCoordinatorTest {
         verify(harness, never()).observeStream(anyString(), anyString(), anyString(), anyLong(), anyString());
         // The cancel keeps its bounded retry path — the mark that cannot
         // park a CANCELLING row is never written, and no terminal is forged.
+        // キャンセルは上限付きの再試行を続ける。CANCELLING 行を保留できない印は書かず、終端状態を見込み
+        // で作らない。
         verify(store, never()).markTurnRecoveryBlocked(anyString(),
                 anyString(), anyString(), anyString(), anyString(),
                 anyString());
@@ -1383,6 +1491,8 @@ class HarnessCoordinatorTest {
 
     // The same guard on the coded 409 arm: a CANCELLING workflow Turn
     // keeps its bounded retry, never the mark.
+    // コード付き 409 の分岐にも同じ条件を適用する。CANCELLING のワークフローターンは上限付きで再試行
+    // し、印は書かない。
     @Test
     void aCancellingWorkflowTurnKeepsItsBoundedPathWhenTheTakeoverRefuses() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -1430,6 +1540,8 @@ class HarnessCoordinatorTest {
     // A mark lost to its lease CAS still ends the drive, but never
     // silently: the lost durable guard leaves a searchable warning (review
     // finding on #14461).
+    // リースの CAS に失敗し印を永続化できなくても、処理はそこで終える。保護用の印が失われたことを後
+    // から検索できる警告に残す（#14461 のレビュー指摘）。
     @Test
     void warnsWhenTheRecoveryBlockedMarkIsLostToALeaseCas() {
         ch.qos.logback.classic.Logger coordinatorLog =
@@ -1464,6 +1576,7 @@ class HarnessCoordinatorTest {
                             "epoch-new"));
             // The lease lapsed between the attach and the mark: the fenced
             // CAS misses.
+            // 接続と印の書き込みの間にリースが失効したため、フェンス付き CAS は成立しない。
             when(store.markTurnRecoveryBlocked(anyString(), anyString(),
                     anyString(), anyString(), anyString(), anyString()))
                     .thenReturn(false);
@@ -1493,6 +1606,8 @@ class HarnessCoordinatorTest {
     // Once refused, the durable mark ends every later re-claim before any
     // attach: the scan stays a cheap claim-skip-release until the child
     // Session's close settles the Turn.
+    // 一度拒否された後は、永続化した印により、以降は操作権を取り直しても接続前に処理を終える。
+    // 子セッションの終了でターンが確定するまで、走査では取得・スキップ・解放だけを行う。
     @Test
     void aMarkedWorkflowTurnEndsItsDriveBeforeAnyAttach() {
         String errorCode = AgentStateStore.WORKFLOW_RECOVERY_BLOCKED;
@@ -1595,6 +1710,8 @@ class HarnessCoordinatorTest {
     // `managed_session_writer_conflict` is the only wait that ends on its
     // own when the fenced predecessor's lease lapses, so a bound Session's
     // recovery attach escapes the pre-admission budget on that code.
+    // フェンスで止めた先行者のリースが切れれば自然解消する待機は managed_session_writer_conflict
+    // だけである。このコードに限り、接続済みセッションの復旧接続は受付前の上限を免除される。
     @Test
     void boundSessionEscapesRetryBudgetOnWriterConflict409() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -1634,6 +1751,9 @@ class HarnessCoordinatorTest {
     // refusal arriving as hosted_turn_recovery_required is NOT a
     // lease-shaped wait, so it meets the pre-admission budget like every
     // other body shape — exempting it wedged these Turns.
+    // 例外は通信上のリース固有コードだけで判定する。hosted_turn_recovery_required で届く永続的な拒否は
+    // リース待ちではないため、ほかの応答形式と同じ受付前の上限を適用する。これを例外にしたときは該当
+    // ターンが進まなくなった。
     @Test
     void durableRecoveryRequired409MeetsRetryBudget() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -1673,6 +1793,9 @@ class HarnessCoordinatorTest {
     // a Turn whose wait already spent the whole budget on it survives a
     // wake park behind the window refusal, exactly because the durable
     // meaning stayed behind on the old code.
+    // 一時的な待機期間を示すコードは、デーモン自身の起床処理が解消する。このコードで既に回数上限まで待
+    // っていても、拒否が続く間に再び起床待ちになっただけではターンを終了しない。永続的な拒否の意味は旧
+    // コードに残っているためである。
     @Test
     void transientRecoveryWindow409SurvivesASpentRetryBudget() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -1718,6 +1841,8 @@ class HarnessCoordinatorTest {
     // A codeless error body must never take the contains() NPE hostage:
     // getErrorCode() is null by contract, and the Turn meets the budget
     // instead of dying in a claim/NPE/release loop with no terminal state.
+    // コードのないエラーでは契約上 getErrorCode() が null になる。contains() で NPE にせず回数上限を
+    // 適用し、取得・NPE・解放を繰り返して終端状態に届かないのを防ぐ。
     @Test
     void codeless503MeetsRetryBudgetWithoutNpe() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -1758,6 +1883,10 @@ class HarnessCoordinatorTest {
     // the spent post-admission budget and 42 is far past it: no constant
     // retry budget tracks the 1s-to-24h operator-settable approval timeout,
     // so the wait is exempt (review R3-9).
+    // 承認待ちを制限するのは承認タイムアウトであり、永続的な拒否ではない。この理由による拒否は再試行
+    // でき、アクションが要求中のうちにターンを終えてはならない。10は受付後の上限を使い切った値で、
+    // 42はそれを大きく超える。運用者が1秒から24時間の範囲で設定できる承認タイムアウトは固定の再試行
+    // 回数では表せないため、この待機は例外とする（レビュー R3-9）。
     @ParameterizedTest(name = "retryCount = {0}")
     @ValueSource(ints = {5, 10, 42})
     void awaitActionDeclineStaysRetriableWhileActionRequested(
@@ -1768,6 +1897,8 @@ class HarnessCoordinatorTest {
         when(runtimeWarmer.isEnabled()).thenReturn(false);
         // submissionAttempted = true: the wait the retry beats the human
         // over happens after admission, where the budget is bypassed.
+        // submissionAttempted = true。再試行の期限が人の応答より先に来得るこの待機は受付後に生じ、
+        // 回数上限を免除される。
         TurnRecord claimed = turn("tenant", "session", "turn", "prompt",
                 "epoch-1", 3, "RUNNING", true, retryCount);
         when(store.claimTurn(eq("tenant"), eq("session"), eq("turn"),
@@ -1779,6 +1910,8 @@ class HarnessCoordinatorTest {
         // Keep the terminal path's reconcile observable: without the
         // exemption the post-admission budget arm cancels through the bound
         // Harness before recording the terminal failure.
+        // 終了経路の照合を観測できるようにする。例外がなければ、受付後の上限の分岐で、最終失敗を記録する
+        // 前に接続先の Harness を通じてキャンセルする。
         when(store.bindHarness(eq("tenant"), eq("session"), eq("turn"),
                 anyString(), eq("boot-old"))).thenReturn(true);
         when(harness.recoverManagedRuntime("tenant", "session", false))
@@ -1803,6 +1936,9 @@ class HarnessCoordinatorTest {
     // The daemon now answers a cancellation-only takeover plain when the
     // parked Turn needs no Runtime bookkeeping: declining would have
     // written the user's CANCEL as a harness failure (R5-36).
+    // 保留中のターンで Runtime の記録更新が不要なら、デーモンはキャンセル限定の引き継ぎに通常の接続
+    // 結果を返すようになった。拒否を返すとユーザーの CANCEL が Harness 障害として記録されていた
+    // （R5-36）。
     @Test
     void cancellingTurnWithPlainRecoverCancelsNotFails() {
         String promptId = "11111111-1111-4111-8111-111111111111";
@@ -1823,6 +1959,10 @@ class HarnessCoordinatorTest {
         // CAS on boot-old != boot-new, which is exactly the wedge R4a
         // reported (generation_mismatch was stamped while the cancel was
         // never issued). The cancel arm must not ask for a bind at all.
+        // 通信形式上は復旧情報のない通常の Attachment で、この判定は適用できない。bindHarness は意図的に
+        // 成功させない。本物のストアは boot-old と boot-new が異なる CAS を拒否する。これは R4a
+        // で報告された、キャンセルを送らないまま generation_mismatch を記録する停止状態そのものである。
+        // キャンセルの分岐からバインドを要求してはならない。
         when(harness.recoverManagedRuntime("tenant", "session", true))
                 .thenReturn(new Attachment("boot-new", null, 4L,
                         "epoch-old"));
@@ -1859,6 +1999,9 @@ class HarnessCoordinatorTest {
     // through — and bindHarness provably refuses that shape. Moving the
     // Session's generation first with its own CAS is the only adoption
     // that does not false-terminal the Turn (R8-1).
+    // epoch を送信済みのターンが通常の接続に到達しても再バインドに使えるものはなく、この形では
+    // bindHarness が確実に拒否される。ターンを誤って終了せずに引き継ぐには、セッション自身の CAS
+    // で先に世代を移す必要がある（R8-1）。
     @Test
     void plainAttachAfterAdoptionRebindsBeforeItSubmits() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -1911,6 +2054,10 @@ class HarnessCoordinatorTest {
     // delivered — including this Turn's own turn.settled — would be skipped
     // forever, and nothing left can produce another terminal event (R10-3).
     // The stream opens at the consumed watermark 3 and replays the tail.
+    // 通常の接続は独自の epoch を発行する。後続の SSE が読むのは操作権取得時ではなく採用した世代の
+    // epoch である（R8-1'）。移行時にウォーターマークを接続先のジャーナル末尾（lastEventId=5）に進め
+    // ない。旧世代がコミットし未配送のものには、このターンの turn.settled も含まれ、飛ばすと次の終端
+    // イベントを生成できない（R10-3）。消費済みの3から開いて末尾を再生する。
     @Test
     void plainAttachMovesTheStreamEpochToTheAdoptedGeneration() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -1963,6 +2110,10 @@ class HarnessCoordinatorTest {
     // (R8-1'). The watermark again stays at the consumed 4 rather than
     // jumping to the attach's tail 5, so a committed-but-undelivered
     // turn.settled in the tail still replays (R10-3).
+    // 通常の接続で CANCELLING のターンをキャンセルするときはその接続の epoch を使い、後続の SSE
+    // も取得時でなく採用した epoch を読む（R8-1'）。ウォーターマークは接続先の末尾5に飛ばさず、
+    // 消費済みの4を維持する。これで末尾にコミット済み・未配送の turn.settled があれば再生できる
+    // （R10-3）。
     @Test
     void cancelOnAttachStreamsTheAdoptedEpoch() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -2009,6 +2160,10 @@ class HarnessCoordinatorTest {
     // is not retried into the same no-op: the arm adopts the attach epoch
     // and streams instead — the replay surfaces the parked Action whose
     // durable resolution a later redispatch settles as the cancel (R10-3).
+    // 新しく接続したセッションに実行中のターンがなく、保留中ターンの所有者が世代ごと失われた場合、
+    // 通常のキャンセルからの拒否は正しい。同じ無効な要求を繰り返さず、接続先の epoch を採用して
+    // ストリームを開く。再生で保留中のアクションが現れ、その永続的な解決を後続の再ディスパッチが
+    // キャンセルとして確定する（R10-3）。
     @Test
     void cancelRefusedOnAttachStillStreamsTheAdoptedEpoch() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -2047,6 +2202,7 @@ class HarnessCoordinatorTest {
             coordinator.close();
         }
         // Exactly one cancel attempt, no silent re-issue afterwards.
+        // キャンセルの試行はちょうど1回で、その後暗黙に送り直すことはない。
         verify(harness, times(1)).cancel("tenant", "session");
         verify(store).recordRecoveryAdmission(eq("tenant"), eq("session"),
                 eq("turn"), anyString(), eq("epoch-old"), isNull(), eq("epoch-new"),
@@ -2065,6 +2221,10 @@ class HarnessCoordinatorTest {
     // must send the cancellation takeover load over the same attachment;
     // a plain-settled park (no Runtime recovery to report) needs no
     // admission, and the already-running stream lands the settle.
+    // 上と対になる受付済みターンの調整分岐。ターンは有効な通常の接続上にあるが、承認は旧世代とともに失
+    // われたため、通常のキャンセルはコード付きで拒否される。同じキャンセルを繰り返しても確定しない（第
+    // 9回の停止問題）。同じ接続からキャンセル用の引き継ぎ読み込みを送り、Runtime の復旧を伴わず通常
+    // どおり確定した保留なら追加の受付は不要で、動作中のストリームで確定を受け取る。
     @Test
     void cancelRefusedOnAdmittedTurnDrivesTheTakeoverLoad() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -2099,6 +2259,8 @@ class HarnessCoordinatorTest {
         }
         // Exactly one plain cancel attempt, then the takeover load — never
         // the same no-op cancel again, and nothing is failed.
+        // 通常のキャンセルをちょうど1回試した後、引き継ぎの読み込みを行う。同じ効果のないキャンセルは繰
+        // り返さず、失敗として扱うものもない。
         verify(harness, times(1)).cancel("tenant", "session");
         verify(harness).recoverManagedCancellation("tenant", "session");
         verify(harness, never()).cancelManagedRuntime(anyString(),
@@ -2110,6 +2272,8 @@ class HarnessCoordinatorTest {
     // Same refusal, but the takeover load reports a recovered Runtime
     // park: the cancellation admission for its checkpoint goes out over
     // the same attachment too.
+    // 同じ拒否でも、引き継ぎの読み込みで Runtime の保留状態が復元された場合は、そのチェックポイントを
+    // キャンセルするための受付も同じ接続を通して送る。
     @Test
     void cancelRefusedOnAdmittedTurnAdmitsTheRecoveredCancel() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -2162,6 +2326,10 @@ class HarnessCoordinatorTest {
     // wedged requested wait must not pay ~4 requests/s of daemon work for
     // it (the round-10 hot loop). Within the interval only the cheap
     // plain cancel retries; the next paced window forces the load again.
+    // コード付きの拒否による引き継ぎ読み込みの間隔をターンごとに制御する。cancelAdmittedTurn
+    // はリースを更新する約500msごとに再び動くが、要求中の待機が進まないときにデーモンへ毎秒約4件の作業
+    // を発生させてはならない（第10回の過密なループ）。間隔内は軽量な通常キャンセルだけを再試行し、
+    // 次の時間枠で再び読み込みを強制する。
     @Test
     void cancelRefusedOnAdmittedTurnPacesTheTakeoverLoads() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -2196,10 +2364,13 @@ class HarnessCoordinatorTest {
             coordinator.cancel("tenant", "session", "turn");
             // The next ~500ms tick meets the same coded refusal — and
             // pays only the cheap plain cancel for it.
+            // 約500ms後の次回も同じコードで拒否されるが、軽量な通常キャンセルだけで済む。
             now.addAndGet(500);
             coordinator.cancel("tenant", "session", "turn");
             // The paced window over, the load is forced once more: a wait
             // that ended meanwhile settles without burning the tick.
+            // 待機間隔が過ぎたので再度読み込みを強制する。その間に終了した待機は定期処理を浪費せず確定
+            // する。
             now.addAndGet(4_600);
             coordinator.cancel("tenant", "session", "turn");
         } finally {
@@ -2215,6 +2386,8 @@ class HarnessCoordinatorTest {
     // Only the coded park refusal earns the takeover load: any other
     // cancel failure stays on the lease-renewal retry, so a transient
     // daemon answer never mints one.
+    // 引き継ぎ読み込みが必要になるのは保留を示すコード付きの拒否だけ。それ以外のキャンセル失敗はリース
+    // 更新時に再試行するため、デーモンの一時的な応答だけで読み込みは発生しない。
     @Test
     void cancelRefusedWithAnyOtherAnswerAwaitsLeaseRenewal() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -2257,6 +2430,10 @@ class HarnessCoordinatorTest {
     // arm adopts the attach's epoch with the consumed watermark kept and
     // streams — the replay surfaces the parked Turn (R10-4) — instead of
     // re-marking and re-POSTing the identical refusal forever.
+    // G1 の受付応答 202 が届かなかった場合、印は残るが epoch はない。採用した世代への再送はコード付き
+    // 409 となる。そのコードはまさにこのプロンプトがデーモンに未確定のまま永続化されている証拠なので、
+    // 消費済みウォーターマークを維持して接続先の epoch を採用し、ストリームで保留中のターンを再生する
+    // （R10-4）。印と同一の POST を際限なく繰り返さない。
     @Test
     void duplicateAdmissionAdoptsTheEpochAndStreamsTheParkedTurn() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -2273,6 +2450,8 @@ class HarnessCoordinatorTest {
         // The Session still carries an EARLIER Turn's epoch: the adoption
         // must expect the Turn's epoch (null — the lost reply) and the
         // Session's epoch (epoch-0) as the two different values they are.
+        // セッションが保持しているのは先行ターンの epoch である。引き継ぎ時にはこのターンの epoch（応答
+        // 喪失により null）と、セッションの epoch（epoch-0）を別の期待値として扱う必要がある。
         when(store.requireSession("tenant", "session")).thenReturn(
                 new SessionRecord("tenant", "session", "qwen-code", null,
                         "ACTIVE", "boot-old", "epoch-0", 0, 0, 1, 1, null,
@@ -2293,6 +2472,8 @@ class HarnessCoordinatorTest {
         // Read order: the withdraw arm's post-withdraw recheck, the
         // pre-submit read (still epoch-less — the first generation's lost
         // reply is what this arm bridges), then the post-adoption read.
+        // 読み取り順は、取り消し後の再確認、送信前の読み取り（まだ epoch はない。この分岐は初代での応答
+        // 喪失を補う）、採用後の読み取りである。
         when(store.findTurn("tenant", "session", "turn"))
                 .thenReturn(Optional.of(claimed), Optional.of(claimed),
                         Optional.of(adopted));
@@ -2310,6 +2491,8 @@ class HarnessCoordinatorTest {
         // One withdraw, one submit, no second attempt — then the epoch is
         // adopted from the attach with the consumed watermark (0) kept,
         // and the stream replays the parked Turn's journal.
+        // 取り消し1回、送信1回で、2回目の試行はない。その後、消費済みウォーターマーク0を維持して接続先
+        // の epoch を採用し、ストリームで保留中のターンのジャーナルを再生する。
         verify(store, times(1)).withdrawSubmissionAttempted(eq("tenant"),
                 eq("session"), eq("turn"), anyString());
         verify(harness, times(1)).submit(eq("tenant"), eq("session"),
@@ -2332,6 +2515,10 @@ class HarnessCoordinatorTest {
     // admission, so the failure meets the pre-admission retry budget like
     // any refusal before admission; at exhaustion the recorded code is the
     // daemon's own (R10-4's honest failure).
+    // 同じコード付き 409 でも、それ以前の印がなければセッション上の別ターンの未確定入力を表し、
+    // このターンの受付応答喪失を示さない。そこから epoch の採用を作り出してはならない。
+    // 今回記録した印自体は受付ではないので、ほかの受付前の拒否と同じ回数上限を適用し、使い切ったら
+    // デーモン自身のコードを記録する（R10-4）。
     @Test
     void duplicateAdmissionWithoutPriorMarkMeetsTheRetryBudget() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -2386,6 +2573,10 @@ class HarnessCoordinatorTest {
     // the epoch-null Turn provably admitted nothing, so the budget fires
     // and the exhaustion records the wedge's own code, not the generic
     // unavailable.
+    // セッション単位の停止コードは別のターンの保留を示し、このターンの受付喪失を意味しないので、
+    // 印が残っていても採用の根拠にはできない（R11-1）。これは受付前の失敗でもある。この場合 epoch が
+    // null のターンは何も受け付けられていないことが明らかなので上限を適用し、使い切った時点では汎用の
+    // 利用不能コードでなく停止固有のコードを記録する。
     @Test
     void sessionBusyRefusalMeetsTheRetryBudgetWithoutBridging() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -2437,6 +2628,8 @@ class HarnessCoordinatorTest {
     // The withdrawal is a CAS: losing it (the mark is gone, or the lease
     // was lost) must end the Turn terminally rather than resubmit a prompt
     // another owner may already have admitted.
+    // 取り消しには CAS を使う。印の消失やリース喪失で CAS が成立しなければ、別の所有者がすでに受け付け
+    // たかもしれないプロンプトを再送せず、ターンを終端状態にする。
     @Test
     void lostWithdrawalCasFailsTheTurnTerminally() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -2470,6 +2663,8 @@ class HarnessCoordinatorTest {
         // The CAS is load-bearing: it must be attempted exactly once, and
         // the rebind must NOT happen after it was lost — re-submitting
         // would double-admit a prompt the journal may already hold.
+        // CAS はちょうど1回試し、失敗後は再バインドしてはならない。再送すると、既にジャーナルにあるかも
+        // しれないプロンプトを二重に受け付けることになる。
         InOrder order = inOrder(store, harness);
         order.verify(store).bindHarness(eq("tenant"), eq("session"),
                 eq("turn"), anyString(), eq("boot-new"));
@@ -2486,6 +2681,8 @@ class HarnessCoordinatorTest {
 
     // An unbound Session has no prior generation whose lease bounds the
     // wait, so even a generation exception meets the pre-admission budget.
+    // 未接続のセッションには、待ち時間の上限となるリースを持つ旧世代がない。そのため世代に関する例外
+    // でも受付前の上限を適用する。
     @Test
     void unboundSessionMeetsRetryBudgetOnGenerationException() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -2520,6 +2717,8 @@ class HarnessCoordinatorTest {
     // The decline reason is remote-supplied, so the terminal message stays
     // inside managed_agent_turn.error_message VARCHAR(2048) no matter how
     // long the body's reason runs.
+    // 拒否理由はリモートから受け取る。応答本文の理由がどれほど長くても、最終メッセージを
+    // managed_agent_turn.error_message の VARCHAR(2048) に収める。
     @Test
     void recoveryDeclineReasonIsBoundedToTheErrorColumn() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -2558,6 +2757,8 @@ class HarnessCoordinatorTest {
     // A cancelled Turn whose never-admitted mark was withdrawn is exactly
     // the case the early gate fast-cancels: it must not be re-dispatched
     // into a live execution at the adopted generation first.
+    // 受付に至らなかった印を取り消したキャンセル済みターンは、早期判定で直ちにキャンセルするケースで
+    // ある。先に採用先の世代へ再ディスパッチして実行を開始してはならない。
     @Test
     void withdrawnCancellationIsFastCancelledNotResubmitted() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -2568,6 +2769,8 @@ class HarnessCoordinatorTest {
                 null, 0, "RUNNING", true, 0);
         // The cancel lands after the claim: only the re-read row shows it,
         // so this pins the decision on fresh state rather than on `claimed`.
+        // キャンセルが届くのは操作権取得後なので、読み直した行にだけ反映される。claimed でなく最新状態で
+        // 判定することを検証する。
         TurnRecord cancelledAfterClaim = turn("tenant", "session", "turn",
                 "prompt", null, 0, "CANCELLING", false, 0);
         when(store.claimTurn(eq("tenant"), eq("session"), eq("turn"),
@@ -2613,6 +2816,9 @@ class HarnessCoordinatorTest {
     // retry is exempt from the pre-admission budget (claimed here at its
     // cap of 5): the wait is bounded by the prior generation's lease, and
     // the next attempt re-attaches through the takeover load.
+    // G3。Harness プロセスの世代交代は失敗とせず採用する。待機は先行世代のリース期間に限られ、
+    // 次の試行が引き継ぎの読み込みで再接続するため、受付前の上限（ここでは上限5回の状態で取得）は適用
+    // しない。
     @Test
     void adoptsNextHarnessGenerationInsteadOfFailing() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -2656,6 +2862,12 @@ class HarnessCoordinatorTest {
     // four charged failures in it is at the cap although only 16 of its
     // waits were exempt. A zero budget is floored to one, so its cap is 4
     // and the first change still re-attaches (review round 1, R1-1, R1-6).
+    // 世代変更の例外は受付前も無制限ではない。毎回 Harness が再起動しても、未到達のターンを永遠に再
+    // 試行させない。連続19回は変動回数の上限（受付前5回の4倍）未満の最後の値で、まだ例外として再試行
+    // する。上限では受付前の利用不能コードで失敗する（レビュー第3回、R3-6）。
+    // 基準は budget_exempt_failures でなく consecutive_failures で、20回中4回が算入対象なら例外は16回
+    // でも上限に達する。ゼロ設定時も基準は最低1、上限は4なので、最初の交代では再接続する（レビュー第1
+    // 回、R1-1、R1-6）。
     @ParameterizedTest(name = "budget {0}, consecutive {1}, exempt {2}")
     @CsvSource({"5, 19, 19, false", "5, 20, 20, true", "5, 33, 33, true",
             "5, 20, 16, true", "0, 0, 0, false", "0, 3, 3, false",
@@ -2714,6 +2926,10 @@ class HarnessCoordinatorTest {
     // slots with its own suspended Sessions. The cap is 4 × the phase's
     // budget (pre 5, post 10): the last run below it still retries exempt,
     // and at it the Turn fails with its phase's unavailable code.
+    // プール待ちにも世代待ちと同じ期限を設ける。セッション終了中、コールドオープン枠が満杯、ドレインの
+    // 締め切りといった状況が解消しなくても、ターンを永遠に再試行しない。呼び出し元自身の休止セッション
+    // でインスタンスの枠は埋まりうる。上限は各段階の回数（受付前5、受付後10）の4倍で、直前までは例外
+    // として再試行し、到達時はその段階の利用不能コードで失敗する。
     @ParameterizedTest(name = "{0} submitted={1} consecutive={2} terminal={3}")
     @CsvSource({
             "hosted_session_closing, false, 19, false",
@@ -2774,6 +2990,8 @@ class HarnessCoordinatorTest {
     // A wedged teardown is a refusal, not a wait: the Turn fails at once
     // under the code that names the operator recovery it needs, before
     // and after admission alike, without spending a retry.
+    // 終了処理が進めなくなった場合は待機でなく拒否である。受付前後とも再試行回数を消費せず、
+    // 運用者に必要な復旧を示すコードで直ちにターンを失敗とする。
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void teardownBlockedFailsImmediatelyWithItsOwnCode(boolean submitted) {
@@ -2791,6 +3009,8 @@ class HarnessCoordinatorTest {
 
     // Missing admission acknowledgement does not prove this prompt never ran.
     // Retain its cancellation entry rather than orphaning native input.
+    // 受付の確認応答がないだけでは、このプロンプトが実行されなかったことを証明できない。
+    // ネイティブ入力を取り残さないよう、キャンセル用のエントリを維持する。
     @Test
     void declinedTakeoverWithoutAcknowledgementRemainsCancellable() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -3264,6 +3484,8 @@ class HarnessCoordinatorTest {
         }
         // The Turn stays active on its own park code; it is never terminally
         // failed and never enters the budget-exempt retry lane.
+        // ターンは固有の保留コードで有効なまま残る。最終失敗にはせず、回数に算入しない再試行経路にも入ら
+        // ない。
         verify(store).parkTurnForRuntimeRecovery(eq("tenant"), eq("session"),
                 eq("turn"), anyString(), anyString(), eq(expectedRetryAfter));
         verify(store, never()).scheduleTurnRetry(anyString(), anyString(),
@@ -3312,6 +3534,8 @@ class HarnessCoordinatorTest {
         }
         // The recheck discards the cached snapshot and asks the Broker again;
         // an outcome still unproved parks the Turn for the next cadence.
+        // 再確認ではキャッシュしたスナップショットを破棄し、Broker に改めて問い合わせる。
+        // 結果の証拠がまだなければ、次の確認周期までターンを保留する。
         verify(harness).discardManagedRecovery("tenant", "session");
         verify(harness).recoverManagedFailureCancellation(eq("tenant"), eq("session"),
                 eq("turn"), anyString(), eq("original-prompt"));
@@ -3419,6 +3643,7 @@ class HarnessCoordinatorTest {
         }
         // The cancel that raced the recheck keeps the cancellation lane: the
         // lease is released and the recovery path is never entered.
+        // 再確認と競合したキャンセルはキャンセル経路に残る。リースを解放し、復旧経路には入らない。
         verify(store).releaseTurnLease(eq("tenant"), eq("session"), eq("turn"),
                 anyString());
         verify(harness, never()).discardManagedRecovery(anyString(), anyString());
@@ -3441,6 +3666,9 @@ class HarnessCoordinatorTest {
     // G3: a Turn marked by a generation that never admitted it withdraws the
     // mark so the adopted generation may bind and submit it. The journal's
     // commandId idempotency absorbs a lost old-generation admission.
+    // G3。ターンを受け付けなかった世代が付けた印は取り消す。これで採用先の世代はバインドして送信
+    // できる。旧世代の受付について応答を失っていても、ジャーナルの commandId による冪等性が重複を吸収
+    // する。
     @Test
     void withdrawsSubmissionMarkAndSubmitsOnAdoptedGeneration() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -3468,6 +3696,8 @@ class HarnessCoordinatorTest {
                 // Three reads: the withdraw branch re-reads the status, the
                 // post-bind read must still see no epoch so the submit runs,
                 // then the post-admission read sees the admitted row.
+                // 読み取りは3回。取り消し分岐で状態を読み直し、バインド後にはまだ epoch がないことを確認して
+                // 送信し、受付後に受付済みの行を読む。
                 .thenReturn(Optional.of(claimed), Optional.of(claimed),
                         Optional.of(admitted));
         when(harness.submit(eq("tenant"), eq("session"), eq("prompt"),
@@ -3506,6 +3736,8 @@ class HarnessCoordinatorTest {
     // The bound and unbound shapes differ only in the SessionRecord: the
     // unbound shape is the one that can drive the isHarnessDisabled arm in
     // production.
+    // 接続済みと未接続のケースは SessionRecord だけが異なる。本番で isHarnessDisabled の分岐に入れるの
+    // は未接続のケースである。
     private static SessionRecord boundSessionRecord() {
         return new SessionRecord("tenant", "session", "qwen-code", null,
                 null, "ACTIVE", null, null, 0, 0, 0, 1, 1, null, 1,
@@ -3521,6 +3753,8 @@ class HarnessCoordinatorTest {
     // The files-availability stub stays bound-only: the files gate
     // short-circuits on workspace == null, so an unbound stub would be dead
     // code under strict stubs.
+    // ファイル可用性のスタブは接続済みの場合だけ使う。workspace == null なら事前判定で打ち切るため、
+    // 未接続で設定しても厳密なスタブでは未使用になる。
     private AgentStateStore dispatchWithCreateOrLoadFailure(
             RuntimeException failure, boolean submitted, int retryCount,
             SessionRecord session) {
@@ -3594,6 +3828,9 @@ class HarnessCoordinatorTest {
             // The admitted Turn's boot is already bound, so the cancel never
             // attaches: an attach re-runs the Workspace authorization, which
             // a revoked grant or a draining Workspace would refuse.
+            // 受付済みターンの起動インスタンスはすでにバインド済みなので、キャンセルで接続し直さない。
+            // 接続すると Workspace の認可をやり直し、許可が取り消されている場合や Workspace がドレイン中の
+            // 場合は拒否される。
             verify(harness, never()).createOrLoad(anyString(), anyString(),
                     anyBoolean());
             verify(harness, never()).createOrLoad(anyString(), anyString(),
@@ -3662,6 +3899,7 @@ class HarnessCoordinatorTest {
             assertTrue(streaming.await(2, TimeUnit.SECONDS));
             // Another API replica persists this state without calling the
             // running owner's coordinator directly.
+            // 別の API レプリカが、処理中の所有者のコーディネーターを直接呼ばずにこの状態を永続化する。
             current.set(turn("tenant", "session", "turn", "prompt",
                     "epoch", 1, "completed".equals(mode)
                             ? "COMPLETED" : "CANCELLING"));
@@ -3696,6 +3934,8 @@ class HarnessCoordinatorTest {
     // #14135: a half-open stream ends with the typed idle outcome. That is a
     // transient stream failure: the admitted Turn waits for a retry that
     // re-attaches, and the silence alone never settles or cancels it.
+    // #14135。半開きのストリームは型で識別できるアイドル結果で終わる。これは一時的なストリーム障害
+    // なので、受付済みターンは再試行による再接続を待つ。無応答だけで確定もキャンセルもしない。
     @Test
     void anIdleStreamRetriesTheAdmittedTurnWithoutSettlingIt() {
         AgentStateStore store = boundCancellingStore();
@@ -3742,6 +3982,8 @@ class HarnessCoordinatorTest {
         verify(harness, never()).cancel(anyString(), anyString());
         // Operators tell the liveness timeout from a reset socket or a
         // server that ended the stream by the failure the retry names.
+        // 再試行が示す障害の種類により、運用者は生存確認のタイムアウトとソケットのリセットやサーバー側の
+        // ストリーム終了を区別できる。
         assertThat(logged.list).anySatisfy(event -> {
             assertThat(event.getLevel()).isEqualTo(Level.WARN);
             assertThat(event.getFormattedMessage())
@@ -3777,6 +4019,7 @@ class HarnessCoordinatorTest {
         }
 
         // The park presents the lease this drive claimed, never the stale row's owner.
+        // 保留処理は、この処理が取得したリースを提示する。古い行の所有者を使わない。
         ArgumentCaptor<String> owner = ArgumentCaptor.forClass(String.class);
         verify(store).claimTurn(eq("tenant"), eq("session"), eq("turn"),
                 owner.capture(), any(Duration.class));
@@ -4141,6 +4384,7 @@ class HarnessCoordinatorTest {
         }
 
         // The pending cancel keeps its bounded retry; no terminal is forged.
+        // 保留中のキャンセルは上限付きの再試行を続け、終端状態を見込みで作らない。
         verify(store).scheduleTurnRetry(eq(tenantId), eq(sessionId), eq(turnId),
                 anyString(), anyLong(), eq(true));
         verify(store, never()).failTurn(eq(tenantId), eq(sessionId), eq(turnId),
@@ -4253,6 +4497,7 @@ class HarnessCoordinatorTest {
                 "prompt", Map.of())).thenReturn(null);
         // F1: both arms consume from the continuation's admission — the
         // epoch-less arm drives the continuation-ready park itself.
+        // F1。両分岐とも継続処理の受付から読み始める。epoch のない分岐は継続可能な保留を自ら処理する。
         when(harness.stream("tenant", "session", 9L, "epoch-new")).thenReturn(stream);
         var coordinator = new HarnessCoordinator(store, harness, new HarnessEventProjector(), runtime,
                 directExecutor(), Clock.systemUTC(), new ManagedAgentProperties());
@@ -4273,6 +4518,8 @@ class HarnessCoordinatorTest {
         } else {
             // The recovery arm still never takes an epoch-less Turn; the
             // coded-409 arm drives the continuation-ready park itself (F1).
+            // 復旧分岐は引き続き epoch のないターンを受け取らない。コード付き 409 の分岐が継続可能な保留を
+            // 自ら処理する（F1）。
             verify(harness, times(vanishesAgain ? 0 : 1)).continueManagedRuntime(
                     "tenant", "session", "prompt", "checkpoint-new", "activation-new");
             verify(store, never()).bindRecoveredHarness(anyString(), anyString(), anyString(), anyString(),
@@ -4301,6 +4548,8 @@ class HarnessCoordinatorTest {
     // continuation-ready park must drive the continue route — opening the
     // stream alone never settles such a park. A park that is not
     // continuation-ready keeps the stream semantics.
+    // #17521 F1。epoch のない再送が接続時に継続可能な保留を見つけたら、continue 経路を動かす必要が
+    // ある。ストリームを開くだけでは確定しない。継続可能でない保留は従来どおりストリームで扱う。
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
     void epochlessResubmissionDrivesOnlyAContinuationReadyPark(boolean ready) {
@@ -4384,6 +4633,9 @@ class HarnessCoordinatorTest {
     // re-runs the deterministic script while the first run stays
     // unwitnessed. Same-boot attach so the pre-submit generation check
     // passes and the resubmission reaches the coded-409 arm.
+    // #14387 との整合性。epoch のない継続処理でも、接続済みの復旧分岐と同様にワークフローターンを拒否
+    // する。継続すると初回の結果を観測しないまま決定的なスクリプトを再実行する。同じ起動インスタンスに
+    // 接続し、送信前の世代検査を通ってコード付き 409 の分岐まで再送を進める。
     @Test
     void epochlessWorkflowResubmissionBlocksInsteadOfContinuing() {
         var claimed = new TurnRecord("tenant", "session", "turn", "prompt",
@@ -4620,6 +4872,12 @@ class HarnessCoordinatorTest {
     // it green by design, so the negative control is weakening that arm's
     // guard to drop !submissionAttempted, which would make this row
     // terminal.
+    // 送信後の不確実性に関する不変条件を検証する。受付の可能性があれば、応答喪失でも永続的な
+    // Workspace の拒否でも、受付後の再試行枠が残る間はターンを終了しない（retryCount 5 は受付前の上限
+    // に達するが受付後の上限未満。使い切った場合は AdmittedTurnRetryTerminalStateTest が検証）。
+    // この拒否ケースは汎用の catch と重複しない。RuntimeBrokerException 分岐を削除しても設計上テストは
+    // 通る。逆に、その分岐から !submissionAttempted の条件を外すとこのケースが終端となり、検査の効き目
+    // を確認できる。
     @ParameterizedTest(name = "workspace refusal = {0}")
     @ValueSource(booleans = {false, true})
     void neverTerminatesOnceSubmissionMayHaveBeenAdmitted(
@@ -4791,6 +5049,8 @@ class HarnessCoordinatorTest {
 
         // A recovered-but-not-ready execution must fail terminally with the
         // fence's own code, not drive a second execution.
+        // 復旧できても準備が整っていない実行は、再実行せずフェンス固有のコードで最終失敗とする必要が
+        // ある。
         verify(store).failTurn(eq(tenantId), eq(sessionId), eq(turnId),
                 anyString(), eq("managed_runtime_recovery_incomplete"),
                 anyString());
@@ -4844,6 +5104,8 @@ class HarnessCoordinatorTest {
 
         // A generation mismatch is terminal, not retryable: another owner
         // may already hold the stopped Turn's effects.
+        // 世代不一致は再試行せず最終失敗とする。停止したターンが残した効果を別の所有者が既に保持している
+        // 可能性がある。
         verify(store).failTurn(eq(tenantId), eq(sessionId), eq(turnId),
                 anyString(),
                 eq("hosted_harness_recovery_generation_mismatch"),
@@ -4892,6 +5154,8 @@ class HarnessCoordinatorTest {
                 .thenReturn(Optional.of(claimed));
         // The continuation answers under a different epoch than the
         // takeover advertised: drive must stop here, not double-execute.
+        // 継続処理が引き継ぎ時に通知されたものと異なる epoch で応答した。二重実行を避け、ここで処理を
+        // 止める必要がある。
         when(harness.continueManagedRuntime(tenantId, sessionId, promptId,
                 "checkpoint-1", "activation-1"))
                 .thenReturn(new Admission(9, "epoch-moved"));
@@ -4955,6 +5219,9 @@ class HarnessCoordinatorTest {
         // watermark: the epoch comparison cannot see the backward step, so
         // only the lastEventId operand can stop this drive before the
         // regressed cursor is persisted.
+        // 継続処理の epoch は引き継ぎと同じだが、ウォーターマークがより小さい。epoch の比較では後退を
+        // 検出できないため、後退したカーソルを書き込む前に処理を止められるのは lastEventId の比較だけで
+        // ある。
         when(harness.continueManagedRuntime(tenantId, sessionId, promptId,
                 "checkpoint-1", "activation-1"))
                 .thenReturn(new Admission(7, "epoch-new"));
@@ -4983,6 +5250,8 @@ class HarnessCoordinatorTest {
     // A restarted model attempt retracts the prefix it published (#13319):
     // the deltas it covers are flushed before the store blanks their range,
     // and the cursor passes the retraction event itself.
+    // 再開したモデルの試行は公開済みの先頭部分を撤回する（#13319）。ストアが範囲を空にする前に対象の
+    // 差分をフラッシュし、カーソルは撤回イベント自身も通過する。
     @Test
     void retractsInBandRetryOutputBeforeRecordingTheReplay() {
         String tenantId = "tenant-inband-retract";
@@ -5019,6 +5288,8 @@ class HarnessCoordinatorTest {
                 // A second delta stays batched (it is not the first visible
                 // text), so only a correct flush-before-retract records it
                 // ahead of the retraction.
+                // 2つ目の差分は最初に表示するテキストではなくバッチ内に残る。撤回前のフラッシュが正しけれ
+                // ば、この差分も撤回より先に記録される。
                 new SourceEvent(4L, "session_update", Map.of("update",
                         Map.of("sessionUpdate", "agent_message_chunk",
                                 "content", Map.of("type", "text",
@@ -5068,6 +5339,8 @@ class HarnessCoordinatorTest {
         // The orphaned deltas are recorded before the retraction they fall
         // under: the first as the first visible text, the second by the
         // branch's flush. The replay's delta is recorded after it.
+        // 取り残された差分は対象の撤回より先に記録する。最初の差分は最初の表示テキストとして、
+        // 2つ目はこの分岐でのフラッシュによって記録し、再生時の差分は撤回の後に記録する。
         order.verify(store).recordHarnessEvents(eq(tenantId), eq(sessionId),
                 eq(turnId), anyString(), eq("epoch-new"),
                 argThat(events -> events.size() == 1
@@ -5094,6 +5367,8 @@ class HarnessCoordinatorTest {
 
     // A retraction without a usable fromSequence fails closed: the Turn is
     // retried, never silently completed over a prefix that stays published.
+    // 有効な fromSequence のない撤回は安全側で失敗させる。ターンを再試行し、先頭部分が公開されたまま黙
+    // って完了させない。
     @Test
     void refusesAMalformedRetractionEvent() {
         String tenantId = "tenant-inband-retract-bad";
@@ -5177,6 +5452,10 @@ class HarnessCoordinatorTest {
     // execution before clearing the dispatch owner exactly like the
     // budget-exhaustion route does (review round 12, R12-3; the epoch
     // precondition itself is R6-3's).
+    // 最終失敗時に照合が必要かどうかは、操作権取得時のレコードではなく現在の行を見る。
+    // 取得後に前の所有者の受付が記録されると、取得時のフラグは false でも、現在の行には印と epoch
+    // がある。直ちに終了する経路も回数を使い切った経路と同様、ディスパッチ所有者を消す前にその実行を
+    // 照合する必要がある（レビュー第12回、R12-3。epoch の前提自体は R6-3）。
     @Test
     void terminalFailReconcilesAnAdmissionPostedAfterTheClaim() {
         AgentStateStore store = mock(AgentStateStore.class);
@@ -5187,6 +5466,7 @@ class HarnessCoordinatorTest {
                 null, 0, "RUNNING", false, 0);
         // The durable record advanced past the claim: the submission and
         // its recorded admission landed between the claim and the attach.
+        // 永続レコードは操作権取得時より先に進み、取得から接続までの間に送信とその受付が記録された。
         TurnRecord admitted = turn("tenant", "session", "turn", "prompt",
                 "epoch-1", 3, "RUNNING", true, 0);
         when(store.claimTurn(eq("tenant"), eq("session"), eq("turn"),
@@ -5310,6 +5590,9 @@ class HarnessCoordinatorTest {
         // A zero renew interval used to die on the worker thread holding
         // the claimed turn; a renew >= duration kept losing the lease at
         // the first renewal and read as hosted_harness_unavailable.
+        // 以前は更新間隔ゼロで、取得したターンを保持していたワーカースレッドが停止した。
+        // 更新間隔がリース期間以上だと初回更新で毎回リースを失い、hosted_harness_unavailable として報告
+        // されていた。
         assertThatThrownBy(() -> new HarnessCoordinator(store, harness,
                 new HarnessEventProjector(), mock(RuntimeWarmer.class),
                 directExecutor(), Clock.systemUTC(), zeroRenew))
@@ -5328,6 +5611,8 @@ class HarnessCoordinatorTest {
         // A sub-millisecond renew is positive, so only validating the
         // truncated millis rejects it; the scheduler would otherwise receive
         // period 0 and die on the worker thread holding the claimed turn.
+        // 1ミリ秒未満でも正の更新間隔なので、ミリ秒に切り捨てた後の値を検証しなければ拒否できない。
+        // そのままではスケジューラーが周期0を受け取り、操作権を保持したワーカースレッドで停止する。
         ManagedAgentProperties subMillis = new ManagedAgentProperties();
         subMillis.getDispatch()
                 .setLeaseRenewInterval(Duration.ofNanos(999_999));
@@ -5340,6 +5625,8 @@ class HarnessCoordinatorTest {
         // With the default 60 s duration a negative renew passes the
         // renew >= duration comparison, so only the renew-side bound rejects
         // it.
+        // リース期間が既定の60秒の場合、負の更新間隔は「更新間隔がリース期間以上」の検査を通過するため、
+        // 更新間隔側の範囲検査でのみ拒否できる。
         ManagedAgentProperties negativeRenew = new ManagedAgentProperties();
         negativeRenew.getDispatch()
                 .setLeaseRenewInterval(Duration.ofSeconds(-1));
@@ -5351,6 +5638,7 @@ class HarnessCoordinatorTest {
 
         // A renew just under the duration orders below it but leaves no
         // margin for the renewal's own execution.
+        // 更新間隔がリース期間をわずかに下回れば大小関係は満たすが、更新処理自体を実行する余裕がない。
         ManagedAgentProperties tightRenew = new ManagedAgentProperties();
         tightRenew.getDispatch().setLeaseRenewInterval(Duration.ofSeconds(59));
         assertThatThrownBy(() -> new HarnessCoordinator(store, harness,
@@ -5362,6 +5650,8 @@ class HarnessCoordinatorTest {
         // A sub-millisecond pair whose truncated margin is zero: both sides
         // round to 1 ms, so the renewal period equals the lease on the
         // scheduler's clock.
+        // 切り捨てると余裕がゼロになる、差が1ミリ秒未満の組。両方とも1msになるため、スケジューラーの時計
+        // では更新周期がリース期間に等しくなる。
         ManagedAgentProperties zeroMargin = new ManagedAgentProperties();
         zeroMargin.getDispatch().setLeaseDuration(Duration.ofNanos(1_900_000));
         zeroMargin.getDispatch()
@@ -5373,6 +5663,7 @@ class HarnessCoordinatorTest {
                 .hasMessageContaining("lease");
 
         // The defaults (60 s lease / 20 s renew) keep passing.
+        // 既定値（リース60秒、更新20秒）は引き続き検証を通る。
         new HarnessCoordinator(store, harness, new HarnessEventProjector(),
                 mock(RuntimeWarmer.class), directExecutor(),
                 Clock.systemUTC(), new ManagedAgentProperties()).close();

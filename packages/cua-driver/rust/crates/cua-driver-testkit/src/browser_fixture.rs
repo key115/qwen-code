@@ -10,6 +10,12 @@ use std::time::{Duration, Instant};
 /// The page is served over HTTP so standalone browsers exercise an ordinary web
 /// origin. Fixture state is POSTed back to `/state` and remains independent of
 /// cua-driver responses.
+///
+/// リポジトリ内のブラウザーテスト用ページを配信し、その状態を独立に確認するためのループバック HTTP ホスト。
+///
+/// 単体ブラウザーが通常の Web オリジンを使う条件で動作するよう、
+/// ページを HTTP で配信する。テストページは状態を `/state` に
+/// POST するため、cua-driver の応答とは独立して確認できる。
 pub struct BrowserFixtureServer {
     page_url: String,
     journal_url: String,
@@ -93,6 +99,11 @@ impl BrowserFixtureServer {
     ///
     /// This is used by browser E2E rows that require Chromium to place an
     /// iframe in a distinct site while retaining a repo-owned loopback oracle.
+    ///
+    /// 別のループバックホスト名を使ってテスト用 URL を返す。
+    ///
+    /// Chromium に iframe を別サイトとして扱わせながら、リポジトリ側の
+    /// ループバックで結果を独立に確認するブラウザー E2E ケースが使用する。
     pub fn page_url_on_host(&self, host: &str) -> String {
         assert!(
             matches!(host, "localhost" | "127.0.0.1"),
@@ -106,6 +117,8 @@ impl BrowserFixtureServer {
     }
 
     /// Fixed loopback attachment used by browser download E2E rows.
+    ///
+    /// ブラウザーからのダウンロードを検証する E2E ケースで使う、ループバック上の固定の添付ファイル。
     pub fn download_url(&self) -> &str {
         &self.download_url
     }
@@ -188,6 +201,9 @@ fn handle_connection(
     // BSD accept can preserve the listener's nonblocking flag. The fixture
     // handler needs a bounded blocking read so it does not close before the
     // browser has written its request bytes.
+    // BSD の accept はリスナーの非ブロッキングフラグを引き継ぐことが
+    // ある。ブラウザーが要求を書き込む前に接続を閉じないよう、テストの
+    // ハンドラーでは待ち時間に上限を設けたブロッキング読み取りを使う。
     if stream.set_nonblocking(false).is_err() {
         return;
     }

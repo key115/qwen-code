@@ -22,7 +22,9 @@ import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Function;
 
-/** Dispatches saved provider identity without changing placement or lease identity. */
+/** Dispatches saved provider identity without changing placement or lease identity.
+ * 保存済みのプロバイダー識別情報に従って処理を振り分ける。配置先とリースの識別情報は維持する。
+ */
 public final class RoutingRuntimeProvisioner implements RuntimeProvisioner {
     private final Map<String, RuntimeProvisioner> delegates;
     private final Function<RuntimeScope, String> kindSelector;

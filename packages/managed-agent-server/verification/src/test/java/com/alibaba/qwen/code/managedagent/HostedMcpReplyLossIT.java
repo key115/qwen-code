@@ -52,6 +52,10 @@ import static org.awaitility.Awaitility.await;
 // original operation id rather than a second configure or invoke. The
 // fixture counts physical effects; the Broker-proxy wire counts controls.
 // Real packaged Harness, durable worker, real stdio MCP server on MySQL.
+// FG12a（#14054、#14447）。Hosted MCP の制御経路で応答が失われるケース。上流が応答した後 Harness
+// に到達する前に破棄するので、再試行は最初の操作 ID で状態を調べ、再設定や再呼び出しを避ける必要が
+// ある。フィクスチャーが実際の副作用の回数を数え、Broker のプロキシ上で制御要求数を数える。MySQL
+// に対して同梱の Harness、永続ワーカー、実際の stdio MCP サーバーを使う。
 class HostedMcpReplyLossIT {
     private static final String PROFILE = "hosted-workspace-mcp/1";
     private static final String TOKEN = "extension-process-fixture-token";
@@ -176,6 +180,8 @@ class HostedMcpReplyLossIT {
         // FG12a: a lost mcp-cancel reply. The held read keeps the operation
         // in flight; the first cancel loses its reply, and the client retry
         // joins the same cancel id without a second invoke.
+        // FG12a。mcp-cancel の応答消失。読み取りを保留して操作を進行中に保ち、最初のキャンセルの応答を
+        // 破棄する。クライアントの再試行は同じキャンセル ID に合流し、実処理を再度呼び出さない。
         String held = uuid();
         dropControls = false;
         dropArmed.set(false);
@@ -219,6 +225,8 @@ class HostedMcpReplyLossIT {
         // FG12a: a lost tool-start reply. The model calls the MCP tool; the
         // execution reservation loses its reply, and the retry reuses the
         // same idempotency key, so the tool effect happens once.
+        // FG12a。ツール開始の応答消失。モデルが MCP ツールを呼び、実行予約の応答を失う。
+        // 再試行が同じ冪等性キーを使うので、実際のツール処理は一度だけ行われる。
         String toolPromptId = uuid();
         List<Map<String, Object>> toolPrompt = List.of(Map.of("type", "text",
                 "text", "FG12_TOOL"));
@@ -241,6 +249,8 @@ class HostedMcpReplyLossIT {
         // FG12a: a lost tool-start reply after the tool actually started.
         // The first :start is forwarded and its reply dropped; the Harness
         // must read the original execution instead of starting it again.
+        // FG12a。実際にツールが開始した後の開始応答消失。最初の :start を転送後に応答を破棄する。
+        // Harness は元の実行を照会し、再起動しない。
         String startPromptId = uuid();
         List<Map<String, Object>> startPrompt = List.of(Map.of("type",
                 "text", "text", "FG12_TOOL_2"));
@@ -293,6 +303,8 @@ class HostedMcpReplyLossIT {
         // FG12a: a lost mcp-release reply. The close resolves the release
         // through a status lookup; a same-id release is re-sent only when
         // that lookup cannot settle it, and the server still exits once.
+        // FG12a。mcp-release の応答消失。クローズは状態照会で解放を確認し、照会で確定できなければ同じ
+        // ID で解放を再送する。サーバーが終了するのは一度だけである。
         int invokesBeforeClose = controls("mcp-invoke").size();
         int configuresBeforeClose = controls("mcp-configure").size();
         dropControls = true;
@@ -316,6 +328,8 @@ class HostedMcpReplyLossIT {
         // FG12a: a lost owner-release acknowledgement. The release reached
         // the Broker; only its ack was lost, so the next detach confirms it
         // without acquiring or sending another control.
+        // FG12a。所有者の解放に対する受領確認の消失。解放要求は Broker に到達済みで、失われたのは受領
+        // 確認だけである。次の切り離しでは、再取得も追加の制御要求の送信も行わず解放を確認する。
         SessionRef second = createSession();
         baseline(second);
         privateRequest("POST", "/session/" + second.id()
@@ -867,6 +881,8 @@ class HostedMcpReplyLossIT {
                 // The upstream answered and the effect happened; the reply
                 // never reaches the Harness — a connection-level loss, not
                 // an HTTP refusal it could mistake for a rejection.
+                // 上流では要求に応答し、副作用も発生したが、Harness には応答が届かない。接続レベルの消失を起
+                // こし、Harness が実処理の拒否と解釈できる HTTP エラーを返さない。
                 proxyCalls.set(index, call.markDropped(response.statusCode()));
                 exchange.close();
                 return;
@@ -984,6 +1000,7 @@ class HostedMcpReplyLossIT {
             } catch (Exception ignored) {
                 // Best-effort teardown: a worker that refuses to stop must
                 // not mask the case's own failure.
+                // 停止できないワーカーによってケース本来の失敗を隠さないよう、後片付けは可能な範囲で行う。
             }
             try {
                 for (JsonNode event : fixtureEvents("mcp.start")) {
@@ -998,11 +1015,13 @@ class HostedMcpReplyLossIT {
                                     handle.onExit().get(10, TimeUnit.SECONDS);
                                 } catch (Exception ignored) {
                                     // Best-effort teardown.
+                                    // 後片付けは可能な範囲で行う。
                                 }
                             });
                 }
             } catch (Exception ignored) {
                 // Best-effort teardown for the stdio fixture.
+                // stdio フィクスチャーの後片付けは可能な範囲で行う。
             }
             saveEvidence();
         }
@@ -1025,6 +1044,7 @@ class HostedMcpReplyLossIT {
             }
         } catch (Exception ignored) {
             // Evidence collection must not hide the case's own failure.
+            // 証跡の収集でケース本来の失敗を隠してはいけない。
         }
     }
 

@@ -26,6 +26,8 @@ export interface PersistedArtifactRegistryState {
   /** Tool-result messages already included in an authoritative recovery snapshot.
    * Absent on ordinary TUI/SDK state; live observations are never suppressed.
    */
+  // 復元元の正式なスナップショットに既に含まれているツール結果メッセージ。
+  // 通常の TUI/SDK 状態には含まれず、ライブの観測結果を抑止することはない。
   coveredToolResultUuids?: string[];
 }
 

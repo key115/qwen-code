@@ -37,6 +37,7 @@ import { useI18nService } from '../i18n/index.js';
 /**
  * Layout constants to prevent magic numbers.
  */
+// レイアウト用の数値に意味が分かる名前を付けて定数にまとめる。
 const LAYOUT = {
   STATUS_MIN_HEIGHT: 1,
   STATUS_TOP_MARGIN: 1,
@@ -80,6 +81,7 @@ const ToastStatusText: React.FC<{
 /**
  * Renders the loading or hook execution status.
  */
+// 読み込み中またはフック実行中の状態を描画する。
 export const StatusNode: React.FC<{
   showTips: boolean;
   showWit: boolean;
@@ -195,6 +197,8 @@ export const StatusRow: React.FC<StatusRowProps> = ({
   // A live backend queue is the authoritative phase of the active model
   // request. Keep it visible until the orchestrator clears the queue state;
   // concurrent progress signals must not temporarily replace it.
+  // 動作中のモデルリクエストがバックエンドのキューに入っていれば、それが現在の段階を示す。
+  // 管理側がキュー状態を消すまで表示を保ち、同時に届いた別の進捗で一時的に置き換えない。
   const modelQueueOwnsStatus = Boolean(uiState.activeModelQueue);
 
   const [statusWidth, setStatusWidth] = useState(0);
@@ -220,11 +224,13 @@ export const StatusRow: React.FC<StatusRowProps> = ({
     }
 
     // 1. Proactive Tip (Priority)
+    // 優先して表示する操作のヒント
     if (showTips && uiState.currentTip) {
       return uiState.currentTip;
     }
 
     // 2. Shortcut Hint (Fallback)
+    // 代わりに表示するキー操作の案内
     if (
       settings.merged.ui.showShortcutsHint &&
       !hideUiDetailsForSuggestions &&
@@ -247,6 +253,7 @@ export const StatusRow: React.FC<StatusRowProps> = ({
   const tipWidth = tipDisplayText ? stringWidth(tipDisplayText) : 0;
 
   // Collision detection using deterministic terminal-cell widths.
+  // 端末上のセル幅を計算して表示の重なりを判定する。
   const willCollideTip =
     statusWidth + tipWidth + LAYOUT.COLLISION_GAP > terminalWidth;
 
@@ -373,7 +380,7 @@ export const StatusRow: React.FC<StatusRowProps> = ({
       overflow="hidden"
       marginTop={LAYOUT.STATUS_TOP_MARGIN}
     >
-      {/* Row 1: Status & Tips */}
+      {/* Row 1: Status & Tips（1行目は状態とヒント。） */}
       <Box
         width="100%"
         flexDirection="row"
@@ -421,14 +428,14 @@ export const StatusRow: React.FC<StatusRowProps> = ({
         </Box>
       </Box>
 
-      {/* Internal Separator */}
+      {/* Internal Separator（内側の区切り） */}
       {showRow2 && (
         <Box width="100%">
           <HorizontalLine dim />
         </Box>
       )}
 
-      {/* Row 2: Modes & Context */}
+      {/* Row 2: Modes & Context（2行目はモードとコンテキスト。） */}
       {showRow2 && (
         <Box
           width="100%"

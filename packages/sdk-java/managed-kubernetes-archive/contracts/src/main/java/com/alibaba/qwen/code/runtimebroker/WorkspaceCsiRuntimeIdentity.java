@@ -16,7 +16,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 
-/** Reads the original API-observed CSI identity; never accepts a worker as its own authority. */
+/** Reads the original API-observed CSI identity; never accepts a worker as its own authority. （元の CSI 識別情報を API で観測した結果から読み取る。ワーカー自身の申告をそのワーカーの身元の裏付けにはしない。） */
 public final class WorkspaceCsiRuntimeIdentity {
     public static final String KIND = "kubernetes-workspace";
     public static final int VERSION = 1;

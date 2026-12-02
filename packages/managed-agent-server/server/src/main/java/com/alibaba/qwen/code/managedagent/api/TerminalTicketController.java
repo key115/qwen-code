@@ -19,6 +19,12 @@ import org.springframework.web.bind.annotation.RestController;
  * headers are available; the upgrade itself then only consumes the ticket
  * and re-reads the binding it names.
  * Mounted only with the Runtime Broker, like the terminal upgrade itself.
+ *
+ * 日本語
+ * ブラウザーが端末 WebSocket のアップグレード時に提示する短命のチケットを発行する。
+ * このリクエストは通常の認証済み WebShell 経路を通り、デプロイ環境の認証ヘッダーを利用できるため、
+ * 端末アクセスの検証はここですべて行う。アップグレード時はチケットを消費し、それが指す紐付けを再取得するだけである。
+ * 端末のアップグレード経路と同様、Runtime Broker がある場合だけ登録する。
  */
 @RestController
 @RequestMapping("/api/agent/web-shell/v1")

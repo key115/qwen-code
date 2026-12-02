@@ -50,7 +50,9 @@ import java.util.function.Supplier;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
 
-/** Synthetic, single-connection warm-cache comparison; not a production capacity measurement. */
+/** Synthetic, single-connection warm-cache comparison; not a production capacity measurement.
+ * 単一接続・ウォームキャッシュの合成比較であり、本番の処理容量を測定したものではない。
+ */
 @EnabledIfSystemProperty(named = "sqlperf.enabled", matches = "true")
 class ManagedSqlPerformanceMySqlIT {
     private static final String TENANT = "sqlperf-tenant";
@@ -97,6 +99,8 @@ class ManagedSqlPerformanceMySqlIT {
         assertThat(sizes).isNotEmpty().doesNotHaveDuplicates().allMatch(size -> List.of(1000, 10000, 100000).contains(size));
         String filename = System.getProperty("sqlperf.output", "");
         // A local test-runner option, never an uploaded path; CREATE_NEW also refuses existing symlinks.
+        // ローカルのテスト実行用オプションで、アップロードされたパスは使わない。CREATE_NEW
+        // は既存のシンボリックリンクも拒否する。
         assertThat(filename).as("sqlperf.output: a new JSON filename, not a path")
                 .matches("[A-Za-z0-9][A-Za-z0-9_-]{0,100}\\.json");
         Path target = VerificationFixtures.moduleRoot().resolve("verification/target");
@@ -192,6 +196,7 @@ class ManagedSqlPerformanceMySqlIT {
                 cases.add(measure("findLatestTurns/deltas", () -> store.findLatestTurns(TENANT, List.of("turn-a", "turn-b", "turn-none")), turns, measured, shapes));
                 cases.add(measure("findLatestTurns/empty", () -> store.findLatestTurns(TENANT, List.of("turn-none")), Map.of(), measured, shapes));
                 // Load through the public API outside the environment-only timing interval.
+                // 環境だけを測る時間区間の外で、公開 API を通して読み込む。
                 var loadedTurns = new TreeMap<>(store.findLatestTurns(TENANT, TURN_SESSIONS));
                 assertThat(loadedTurns).isEqualTo(turns);
                 cases.add(measure("findLatestEnvironmentEvents/deltas", () -> store.findLatestEnvironmentEvents(TENANT, loadedTurns), expectedEnvironments(), measured, shapes));
@@ -332,6 +337,7 @@ class ManagedSqlPerformanceMySqlIT {
 
     private Boundary boundary() {
         // The last response can arrive before MySQL finishes publishing its statement instrumentation.
+        // 最後の応答が、MySQL が SQL 文の計測情報を公開し終わる前に届くことがある。
         long deadline = System.nanoTime() + 5_000_000_000L;
         while (admin.queryForObject("SELECT COUNT(*) FROM performance_schema.events_statements_current"
                 + " WHERE THREAD_ID = ? AND END_EVENT_ID IS NULL", Integer.class, threadId) != 0) {

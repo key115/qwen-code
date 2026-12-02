@@ -19,7 +19,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-/** Uses its own disposable empty application catalog. */
+/** Uses its own disposable empty application catalog. （テスト専用の使い捨ての空のアプリケーションカタログを使う。） */
 class WorkspaceCreationSchemaMySqlIT {
     @Test
     void preservesUnverifiedCleanupCoverageAcrossRestart() {

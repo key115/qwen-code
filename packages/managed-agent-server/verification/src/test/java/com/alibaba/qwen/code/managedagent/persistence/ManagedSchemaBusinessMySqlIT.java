@@ -4,7 +4,9 @@ import org.junit.jupiter.api.AfterEach;
 
 import javax.sql.DataSource;
 
-/** The same business contracts against a separate real MySQL database per test. */
+/** The same business contracts against a separate real MySQL database per test.
+ * 同じ業務契約を、テストごとに分けた実際の MySQL データベースで検証する。
+ */
 public class ManagedSchemaBusinessMySqlIT extends ManagedSchemaBusinessStoreTest {
     private IsolatedManagedSchemaMySqlTestDatabase database;
 

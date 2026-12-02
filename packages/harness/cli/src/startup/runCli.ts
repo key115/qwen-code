@@ -14,10 +14,13 @@ import type { EntryFramework } from '../framework/entryFramework.js';
 import type { CliFrameworkFactory } from './frameworkFactory.js';
 
 /** Dependencies supplied directly by the product entry; omitted fields use public defaults. */
+// 製品のエントリーから直接渡す依存先。省略したフィールドには公開版の既定値を使う。
 export interface CliOptions {
   /** CLI entry selects `qoder-oauth`; commercial entries keep the Qoder default. */
+  // CLI のエントリーでは `qoder-oauth` を選ぶ。商用側のエントリーは Qoder の既定値を使う。
   defaultAuthType?: string;
   /** Product default themes used when ui.theme is unset or auto. */
+  // ui.theme が未設定または auto の場合に使う、製品の既定のテーマ。
   defaultThemePair?: { readonly dark?: string; readonly light?: string };
   prepareSettings?: () => (() => void) | Promise<() => void>;
   declarations?: (
@@ -77,6 +80,7 @@ async function handleMainError(
     writeToStderr(errorMessage + '\n');
 
     // Map FatalError subclasses to specific exit reasons
+    // FatalError のサブクラスを、それぞれに対応する終了理由に変換する。
     let reason:
       | 'auth_error'
       | 'input_error'
@@ -125,6 +129,7 @@ async function handleMainError(
 }
 
 /** Resolve process configuration before importing Core or product modules. */
+// Core や製品モジュールを読み込む前にプロセス設定を確定する。
 export async function runCli(options: CliOptions = {}): Promise<void> {
   if (process.argv[2] === '--internal-process-guard') {
     const { DETACHED_PROCESS_GUARD_SOURCE } = await import(

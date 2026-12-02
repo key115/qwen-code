@@ -89,7 +89,7 @@ describe('ToolGroupMessage Regression Tests', () => {
         terminalWidth={80}
         item={item}
         toolCalls={toolCalls}
-        borderBottom={false} // Ongoing
+        borderBottom={false} // Ongoing（進行中。）
       />,
       { config: baseMockConfig, settings: fullVerbositySettings },
     );
@@ -97,8 +97,10 @@ describe('ToolGroupMessage Regression Tests', () => {
     const output = lastFrame();
     expect(output).toContain('Running Agent...');
     // It should render side borders from the content
+    // 内容の左右に枠線が表示されること。
     expect(output).toContain('│');
     // The subagent bubble should always be a closed box with bottom border
+    // サブエージェントの吹き出しは常に下枠が付き、閉じた矩形として表示されること。
     expect(output).toContain('╰');
     expect(output).toContain('╯');
     unmount();
@@ -126,16 +128,19 @@ describe('ToolGroupMessage Regression Tests', () => {
         terminalWidth={80}
         item={item}
         toolCalls={toolCalls}
-        borderBottom={true} // Completed
+        borderBottom={true} // Completed（完了。）
       />,
       { config: baseMockConfig, settings: fullVerbositySettings },
     );
 
     const output = lastFrame();
     // Verify it rendered subagent content
+    // サブエージェントの内容が描画されたことを確認する。
     expect(output).toContain('Agent');
     // It should render a closed bottom boundary. The exact width is layout-
     // dependent, so assert the semantic corners instead of a fixed column count.
+    // 下側の枠が閉じていること。
+    // 幅はレイアウトによるので、固定の列数ではなく、左右の角を示す文字で検証する。
     expect(
       output
         .split('\n')

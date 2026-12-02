@@ -208,6 +208,8 @@ describe(
 
         // File symlinks require privileges on Windows; the lstat observation is
         // simulated there, while directory junctions below exercise real links.
+        // Windows のファイルのシンボリックリンクには権限が必要なので、そちらでは
+        // lstat の結果を模擬する。後段のディレクトリジャンクションでは実際のリンクを確認する。
         if (process.platform === 'win32') {
           await fs.copyFile(
             target,

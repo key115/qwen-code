@@ -28,7 +28,7 @@ interface TableProps<T> {
 export function Table<T>({ data, columns }: TableProps<T>) {
   return (
     <Box flexDirection="column">
-      {/* Header */}
+      {/* Header（ヘッダー） */}
       <Box flexDirection="row">
         {columns.map((col, index) => (
           <Box
@@ -50,7 +50,7 @@ export function Table<T>({ data, columns }: TableProps<T>) {
         ))}
       </Box>
 
-      {/* Divider */}
+      {/* Divider（区切り線） */}
       <Box
         borderStyle={getBorderStyle('panel')}
         borderBottom={true}
@@ -61,7 +61,7 @@ export function Table<T>({ data, columns }: TableProps<T>) {
         marginBottom={0}
       />
 
-      {/* Rows */}
+      {/* Rows（表の各行） */}
       {data.map((item, rowIndex) => (
         <Box key={`row-${rowIndex}`} flexDirection="row">
           {columns.map((col, colIndex) => (

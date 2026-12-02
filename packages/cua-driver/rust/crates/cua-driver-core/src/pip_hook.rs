@@ -1,4 +1,6 @@
 //! Internal, local-only preview notifications after an authorized observation.
+//!
+//! 認可済みの観測後にローカルのプレビューへ送る内部通知。
 
 use std::sync::{Arc, RwLock};
 
@@ -8,6 +10,8 @@ pub struct PipTarget {
     pub pid: i32,
     pub window_id: u32,
     /// Rechecks the observation's authority without extending its lifetime.
+    ///
+    /// 観測に対する認可を再確認する。有効期間は延長しない。
     pub is_live: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
@@ -61,6 +65,7 @@ mod tests {
             if target.session == "pip-hook-test/two" {
                 self.0.lock().unwrap().push(target.session);
                 // Receivers may release the hook during teardown.
+                // 終了処理中は受信側がフックを解放してもよい。
                 set_pip_sink(None);
             }
         }

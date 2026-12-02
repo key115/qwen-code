@@ -20,6 +20,9 @@ describe('validateAuthMethod', () => {
   beforeEach(() => {
     vi.resetModules();
     // Reset mock to default
+    //
+    // 日本語
+    // モックを既定の状態に戻す。
     vi.mocked(settings.loadSettings).mockReturnValue({
       merged: {},
     } as ReturnType<typeof settings.loadSettings>);
@@ -158,6 +161,11 @@ describe('validateAuthMethod', () => {
     // Two providers with the same id; the persisted baseUrl selects the second.
     // Only the second provider's env key is set, so validation passes only if
     // the lookup honors baseUrl rather than matching the first id entry.
+    //
+    // 日本語
+    // 同じ ID のプロバイダーが 2 つあり、保存済みの baseUrl が 2 番目を選ぶ。
+    // 環境変数にあるのは 2 番目のプロバイダーのキーだけ。
+    // 最初の ID 一致を使わず、baseUrl を考慮する場合だけ検証は成功する。
     vi.mocked(settings.loadSettings).mockReturnValue({
       merged: {
         model: {
@@ -210,6 +218,9 @@ describe('validateAuthMethod', () => {
     } as unknown as ReturnType<typeof settings.loadSettings>);
 
     // No env keys set → error must name the selected (IdeaLab) provider's key.
+    //
+    // 日本語
+    // 環境変数にキーがない場合、エラーには選択した IdeaLab プロバイダーのキー名を出す。
     const result = validateAuthMethod(AuthType.USE_OPENAI);
     expect(result).toContain('IDEALAB_KEY');
     expect(result).not.toContain('TOKEN_PLAN_KEY');
@@ -349,6 +360,10 @@ describe('validateAuthMethod', () => {
     expect(result).toContain('GOOGLE_API_KEY');
     // The first error a Vertex user hits must name the keyless alternative,
     // otherwise the advice is "set a key", which forces Express mode.
+    //
+    // 日本語
+    // Vertex 利用時に最初に出るエラーは、キーが不要な代替手段に触れる必要がある。
+    // 「キーを設定」とだけ案内すると Express モードの利用を強いてしまう。
     expect(result).toContain('GOOGLE_CLOUD_PROJECT');
   });
 
@@ -368,6 +383,10 @@ describe('validateAuthMethod', () => {
     expect(result).toContain('MY_VERTEX_KEY');
     // The entry never takes the ADC path, so pointing at a project would be
     // advice that cannot work.
+    //
+    // 日本語
+    // この項目は ADC を使わないため、プロジェクトを指定するよう案内しても
+    // 解決しない。
     expect(result).not.toContain('GOOGLE_CLOUD_PROJECT');
   });
 
@@ -381,6 +400,9 @@ describe('validateAuthMethod', () => {
 
   it('should use config.getModelsConfig().getModel() when Config is provided', () => {
     // Settings has a different model
+    //
+    // 日本語
+    // 設定ファイルには別のモデルが指定されている。
     vi.mocked(settings.loadSettings).mockReturnValue({
       merged: {
         model: { name: 'settings-model' },
@@ -394,6 +416,9 @@ describe('validateAuthMethod', () => {
     } as unknown as ReturnType<typeof settings.loadSettings>);
 
     // Mock Config object that returns a different model (e.g., from CLI args)
+    //
+    // 日本語
+    // CLI 引数などから別のモデルを返す Config オブジェクトのモックを作る。
     const mockConfig = {
       getModelsConfig: vi.fn().mockReturnValue({
         getModel: vi.fn().mockReturnValue('cli-model'),
@@ -402,9 +427,15 @@ describe('validateAuthMethod', () => {
     } as unknown as import('@qwen-code/qwen-code-core').Config;
 
     // Set the env key for the CLI model, not the settings model
+    //
+    // 日本語
+    // 設定ファイル上のモデルではなく、CLI で指定したモデルの環境変数キーを設定する。
     process.env['CLI_API_KEY'] = 'cli-key';
 
     // Should use 'cli-model' from config.getModelsConfig().getModel(), not 'settings-model'
+    //
+    // 日本語
+    // 'settings-model' ではなく、config.getModelsConfig().getModel() の 'cli-model' を使うはず。
     const result = validateAuthMethod(AuthType.USE_OPENAI, mockConfig);
     expect(result).toBeNull();
     expect(mockConfig.getModelsConfig).toHaveBeenCalled();
@@ -412,6 +443,9 @@ describe('validateAuthMethod', () => {
 
   it('should fail validation when Config provides different model without matching env key', () => {
     // Clean up any existing env keys first
+    //
+    // 日本語
+    // 先に既存の環境変数キーを取り除く。
     delete process.env['CLI_API_KEY'];
     delete process.env['SETTINGS_API_KEY'];
     delete process.env['OPENAI_API_KEY'];
@@ -436,6 +470,9 @@ describe('validateAuthMethod', () => {
     } as unknown as import('@qwen-code/qwen-code-core').Config;
 
     // Don't set CLI_API_KEY - validation should fail
+    //
+    // 日本語
+    // CLI_API_KEY を設定しないため、検証は失敗するはず。
     const result = validateAuthMethod(AuthType.USE_OPENAI, mockConfig);
     expect(result).not.toBeNull();
     expect(result).toContain('CLI_API_KEY');
@@ -444,6 +481,11 @@ describe('validateAuthMethod', () => {
   // Regression test for #3171: validation must accept the API key resolved
   // into generationConfig.apiKey (e.g. from --openai-api-key) instead of
   // requiring an OPENAI_API_KEY env var.
+  //
+  // 日本語
+  // #3171 の回帰テスト。検証は環境変数 OPENAI_API_KEY を必須にせず、
+  // --openai-api-key などで解決済みの generationConfig.apiKey の
+  // API キーを受け付ける必要がある。
   it('should accept API key resolved into generationConfig from CLI flag', () => {
     delete process.env['OPENAI_API_KEY'];
     vi.mocked(settings.loadSettings).mockReturnValue({
@@ -467,6 +509,12 @@ describe('validateAuthMethod', () => {
   // the user passes --openai-api-key on the CLI, the resolver picks the CLI
   // value. Validation should match the resolver and accept it instead of
   // demanding the env var.
+  //
+  // 日本語
+  // #3171 の回帰テスト。modelProvider にカスタム envKey があっても、
+  // ユーザーが CLI で --openai-api-key を指定すると、解決処理は CLI の値を選ぶ。
+  // 検証側も同じ値を受け付け、
+  // 環境変数の指定を必須にしない。
   it('should accept CLI-resolved key even when modelProvider declares a custom envKey', () => {
     delete process.env['CUSTOM_API_KEY'];
     vi.mocked(settings.loadSettings).mockReturnValue({

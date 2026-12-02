@@ -75,6 +75,8 @@ describe('formatEffortMeter', () => {
   it('keeps xhigh and max distinct on a six-level model', () => {
     // `none` is not a rung on the ladder, so five cells are enough for the five
     // real levels. Counting it would clamp the top two to the same full bar.
+    // none は強度の 1 段階には数えないので、実際の 5 段階には 5 マスで足りる。
+    // none も数えると、上位 2 段階の表示が同じ満杯のバーになってしまう。
     expect(formatEffortMeter(ALL, 'xhigh', 5)).not.toEqual(
       formatEffortMeter(ALL, 'max', 5),
     );

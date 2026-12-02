@@ -28,6 +28,7 @@ import type * as historyProjection from '../utils/historyProjection.js';
 
 // Counts renders of static history items so a test can prove streaming
 // pending-item updates do not re-render the mounted history.
+// 確定済みの履歴項目の描画回数を数え、処理中のストリーミング項目の更新で履歴まで再描画していないことを確かめる。
 const historyItemRenderCounter = vi.hoisted(() => ({ renders: 0 }));
 
 vi.mock('./HistoryItemDisplay.js', async (importOriginal) => {
@@ -38,6 +39,8 @@ vi.mock('./HistoryItemDisplay.js', async (importOriginal) => {
     HistoryItemDisplay: ({ item }: { item: HistoryItem }) => {
       // Only count renders of static history items; the pending streaming
       // item legitimately re-renders per token batch.
+      // 確定済みの履歴項目だけを数える。
+      // ストリーミング中の項目はトークンのまとまりが届くたびに再描画されるのが正しい。
       if (
         item.type === 'user' ||
         (item.type === 'gemini' && item.text.startsWith('answer '))
@@ -92,6 +95,9 @@ vi.mock('../hooks/useAlternateBuffer.js', () => ({
 // streaming pending items change. Calls whose input is the full static
 // history (many items) are counted separately from the small pending-item
 // projections that legitimately re-run per token batch.
+// 表示用データを作る関数の動作は変えずに呼び出しを記録する。
+// ストリーミング中の項目だけが変わったとき、確定した履歴全体では表示用データを作り直していないことを確かめる。
+// 多数の履歴項目を渡す呼び出しと、トークンの到着時に正しく再計算される少数の未確定項目の呼び出しを分けて数える。
 const projectionSpy = vi.hoisted(() => ({
   staticHistoryProjectionCalls: 0,
 }));
@@ -112,6 +118,7 @@ vi.mock('../utils/historyProjection.js', async (importOriginal) => {
 });
 
 // Long-session-ish static history with stable item references.
+// 長めのセッションを想定し、各項目の参照が変わらない確定済みの履歴を使う。
 const staticHistory: HistoryItem[] = Array.from({ length: 120 }, (_, i) => ({
   id: i + 1,
   type: i % 2 === 0 ? ('user' as const) : ('gemini' as const),
@@ -176,6 +183,7 @@ describe('MainContent streaming pending-item stability', () => {
     });
 
     // Let the initial mount settle (history window layout effects etc).
+    // 履歴の表示範囲のレイアウト処理など、初回描画に伴う更新が終わるまで待つ。
     await act(async () => {});
 
     const rendersAfterMount = historyItemRenderCounter.renders;
@@ -184,6 +192,7 @@ describe('MainContent streaming pending-item stability', () => {
     expect(projectionsAfterMount).toBeGreaterThan(0);
 
     // Simulate streamed token batches: only the pending items change.
+    // トークンがまとまって届く様子を再現し、処理中の項目だけを変える。
     const setPendingItemsSafe = setPendingItems!;
     await act(async () => {
       setPendingItemsSafe([{ type: 'gemini', text: 'partial to' }]);
@@ -198,6 +207,8 @@ describe('MainContent streaming pending-item stability', () => {
     // The static-history projection and the mounted history items must be
     // untouched by pending churn — before the fix every token batch
     // re-projected and re-created elements for the entire history.
+    // 未確定項目の連続更新で、確定済みの履歴の表示用データやマウント済みの履歴項目が変わらないこと。
+    // 修正前はトークンが届くたびに全履歴についてデータも要素も作り直していた。
     expect(projectionSpy.staticHistoryProjectionCalls).toBe(
       projectionsAfterMount,
     );

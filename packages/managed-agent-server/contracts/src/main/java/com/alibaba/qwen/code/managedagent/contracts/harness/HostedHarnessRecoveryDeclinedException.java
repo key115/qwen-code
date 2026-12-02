@@ -6,6 +6,11 @@ package com.alibaba.qwen.code.managedagent.contracts.harness;
  * continue. Distinct from the retriable
  * {@code hosted_turn_recovery_required} — retrying will never change a
  * decline, so the coordinator ends the Turn instead of parking it forever.
+ *
+ * 日本語
+ * Hosted Harness が、引き継ぎ読み込みを種別の分かる確定理由で拒否したことを示す。保留中の Turn の
+ * 永続状態を代替世代で続行できない場合である。再試行可能な {@code hosted_turn_recovery_required} とは異なり、
+ * 再試行で結果は変わらないため、コーディネーターは無期限に保留せず Turn を終了する。
  */
 public final class HostedHarnessRecoveryDeclinedException
         extends RuntimeException {
@@ -17,6 +22,11 @@ public final class HostedHarnessRecoveryDeclinedException
      * pay on this Harness, so the coordinator abandons the recovery on the
      * first drive instead of parking a cancellation for retries that can
      * never succeed.
+     *
+     * 日本語
+     * #17260：公開の子エージェントがない構成の Harness で公開の子 Session を開こうとする場合など、
+     * Session 自身の形式に対応していない。ジャーナル状態による拒否と異なり、この Harness には
+     * 確定可能な経路がないため、成功の見込みがないキャンセルを保留して再試行せず、初回の試行で復旧を打ち切る。
      */
     public static final String REASON_PUBLIC_CHILD_UNSUPPORTED =
             "public_child_recovery_unsupported";

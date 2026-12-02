@@ -182,6 +182,10 @@ describe('local workflow ancestor trust', () => {
       );
       // The workspace value is restricted, so the operator's flag survives
       // the merge and the ancestor provider must follow it, not the repo's.
+      //
+      // 日本語
+      // ワークスペースの値は制限対象なので、運用者のフラグがマージ後も残る。
+      // 祖先ディレクトリのプロバイダーはリポジトリ側の値ではなく、このフラグに従う。
       expect(loaded.merged.security?.folderTrust?.enabled).toBe(
         operatorEnabled,
       );
@@ -195,6 +199,11 @@ describe('local workflow ancestor trust', () => {
       // With the operator's feature on, the target's DO_NOT_TRUST rule denies
       // every ancestor. With it off, the provider falls back to directory
       // safety and never consults the rules — the repo's flag changes neither.
+      //
+      // 日本語
+      // 運用者が機能を有効にしていると、対象の DO_NOT_TRUST ルールが
+      // すべての祖先ディレクトリを拒否する。機能が無効なら、プロバイダーは
+      // ディレクトリ自体の安全性を使い、ルールを参照しない。リポジトリのフラグはどちらにも影響しない。
       await expect(provider([packages, repo], target)).resolves.toEqual(
         operatorEnabled
           ? [false, false]

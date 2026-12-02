@@ -80,6 +80,8 @@ class ManagedSessionCreationSkillsTest {
 
     // Scheduled availability reads share this mock; configure capability answers
     // at creation instead of mutating Mockito stubbing while those reads run.
+    // 定期的な可用性確認もこのモックを共有する。読み取りの実行中に Mockito のスタブ設定を変えず、
+    // 生成時に機能の有無を返す応答を設定する。
     static HarnessConnector createHarness() {
         return mock(HarnessConnector.class, call -> switch (call.getMethod().getName()) {
             case "supportsSessionSkills" -> sessionSkillsSupported;
@@ -676,6 +678,8 @@ class ManagedSessionCreationSkillsTest {
         try {
             // A cron-only profile (files/4) with an empty caller catalog still
             // receives the server loop skill.
+            // 呼び出し元のカタログが空でも、cron 専用プロファイル（files/4）にはサーバーの loop
+            // スキルが加わる。
             String cronAgent = defineProfile("hosted-workspace-files/4", "cron-loop-agent", List.of());
             String cronSession = create(request(cronAgent, List.of()), "cron-loop", false).get("id").asText();
             var cronCatalog = snapshots.effective(store.requireSession(tenant, cronSession));
@@ -684,15 +688,19 @@ class ManagedSessionCreationSkillsTest {
             assertThat((String) cronCatalog.getFirst().get("body"))
                     .contains("CronCreate").doesNotContain("LoopWakeup");
             // Replay reproduces the same session and the same injected catalog.
+            // 再実行では同じセッションと、同じ内容を注入したカタログが再現される。
             assertThat(create(request(cronAgent, List.of()), "cron-loop", false).get("id").asText())
                     .isEqualTo(cronSession);
             assertThat(snapshots.effective(store.requireSession(tenant, cronSession))).isEqualTo(cronCatalog);
             // A profile with no loop creator receives no loop skill.
+            // loop の作成機能がないプロファイルには loop スキルを追加しない。
             String filesAgent = defineProfile("hosted-workspace-files/1", "files-no-loop", List.of());
             String filesSession = create(request(filesAgent, List.of()), "files-no-loop", false).get("id").asText();
             assertThat(snapshots.effective(store.requireSession(tenant, filesSession))).isEmpty();
             // The Web Shell imports the bundled "loop" verbatim; the authoritative
             // server variant replaces it rather than refusing the creation.
+            // Web Shell が同梱の loop をそのままインポートする場合は、作成を拒否せず、サーバー側の正規版で
+            // 置き換える。
             var localLoop = Map.<String, Object>of("name", "loop", "description", "Local", "body", bundledLoopBody());
             String overrideSession = create(request(cronAgent, List.of(localLoop)), "override-loop", false).get("id").asText();
             var overrideCatalog = snapshots.effective(store.requireSession(tenant, overrideSession));
@@ -701,6 +709,8 @@ class ManagedSessionCreationSkillsTest {
             assertThat((String) overrideCatalog.getFirst().get("body")).contains("CronCreate").doesNotContain("LOCAL");
             // A pinned definition with stored skills plus an empty caller catalog
             // keeps its own skills alongside the injected loop (no shadowing).
+            // 保存済みのスキルを持つ固定定義と、空の呼び出し元カタログを組み合わせても、定義のスキルは注入
+            // された loop と共存し、隠れない。
             var storedSkill = Map.<String, Object>of("name", "default", "description", "Default", "body", "DEFAULT");
             String defAgent = defineProfile("hosted-workspace-files/4", "def-with-skills", List.of(storedSkill));
             String defSession = create(request(defAgent, List.of()), "def-skills-loop", false).get("id").asText();
@@ -708,6 +718,8 @@ class ManagedSessionCreationSkillsTest {
             assertThat(defCatalog).extracting(s -> s.get("name")).containsExactlyInAnyOrder("default", "loop");
             // Without the negotiated Session Skills capability the server injects
             // nothing and writes no row, keeping the creation-time behavior.
+            // Session Skills 機能をネゴシエーションしていなければ、サーバーは何も注入せず、行も書き込ま
+            // ない。従来の作成時の動作を維持する。
             sessionSkillsSupported = false;
             String gatedSession = create(request(cronAgent, List.of()), "gated-loop", false).get("id").asText();
             assertThat(snapshots.snapshot(tenant, gatedSession)).isNull();
@@ -727,6 +739,8 @@ class ManagedSessionCreationSkillsTest {
         try {
             // A creator-less profile strips a caller-imported bundled loop so it
             // never publishes a body naming tools the profile lacks.
+            // 作成機能のないプロファイルでは、呼び出し元がインポートした同梱の loop を除外し、プロファイル
+            // にないツールを指す本文を公開しない。
             String filesAgent = defineProfile("hosted-workspace-files/1", "strip-agent", List.of());
             var localLoop = Map.<String, Object>of("name", "loop", "description", "Local", "body", bundledLoopBody());
             String stripSession = create(request(filesAgent, List.of(localLoop)), "strip-loop", false).get("id").asText();
@@ -746,6 +760,9 @@ class ManagedSessionCreationSkillsTest {
             // A caller loop whose body is not the bundled import is user-authored:
             // it is preserved on a creator-bearing profile (no server variant) and
             // on a creator-less profile (only the bundled import would be dropped).
+            // 呼び出し元の loop の本文が同梱版と異なればユーザーが作成したものとして扱う。
+            // 作成機能があるプロファイルでもサーバー版への置換は行わず、ない場合も同梱版だけが除外対象
+            // なので、どちらも元の内容を保つ。
             var userLoop = Map.<String, Object>of("name", "loop", "description", "Mine", "body", "MY_CUSTOM_LOOP_BODY");
             String cronAgent = defineProfile("hosted-workspace-files/4", "user-loop-cron", List.of());
             String cronSession = create(request(cronAgent, List.of(userLoop)), "user-loop-cron", false).get("id").asText();
@@ -773,6 +790,9 @@ class ManagedSessionCreationSkillsTest {
             // drops it on a creator-less profile nor replaces it on a creator-bearing one.
             // A caller skill forces a persisted row, so the assertion reads the saved
             // catalog (snapshot), not the definition fallback (effective).
+            // 定義内で作成した loop はその作者の成果物である。作成機能のないプロファイルでも除外せず、
+            // ある場合も置き換えない。呼び出し元のスキルにより行が永続化されるため、検査は定義による代替
+            // 値 effective ではなく保存済みカタログ snapshot を読む。
             var defLoop = Map.<String, Object>of("name", "loop", "description", "Definition loop", "body", "DEFINITION_LOOP_BODY");
             var callerSkill = Map.<String, Object>of("name", "review", "description", "Caller", "body", "CALLER_BODY");
             String filesAgent = defineProfile("hosted-workspace-files/1", "def-loop-files", List.of(defLoop));
@@ -801,6 +821,9 @@ class ManagedSessionCreationSkillsTest {
             // puts the merged catalog over the entry cap once the variant is added.
             // The creation must still succeed: the bundled import is dropped rather
             // than restored, leaving a within-cap catalog the admission accepts.
+            // 定義のスキル 1 件と、呼び出し元の上限いっぱいのカタログ（255 件と同梱の loop）にサーバー版を
+            // 加えると、結合後の件数が上限を超える。それでも作成は成功する必要がある。同梱版を戻さず除外す
+            // れば、カタログは上限内に収まり受け付けられる。
             var defSkill = Map.<String, Object>of("name", "default", "description", "Default", "body", "DEFAULT");
             String agent = defineProfile("hosted-workspace-files/4", "over-cap-agent", List.of(defSkill));
             var caller = new java.util.ArrayList<Map<String, Object>>();
@@ -823,6 +846,9 @@ class ManagedSessionCreationSkillsTest {
     }
 
     /** The verbatim bundled loop body the Web Shell imports (the only caller loop
+     *
+     * Web Shell がそのままインポートする同梱 loop の本文。サーバーが置き換えてよいのは呼び出し元の
+     * loop のうちこれだけで、コミット済みの参照用サイドカーファイルから読む。
      * the server may replace); read from the committed reference sidecar. */
     private static String bundledLoopBody() throws Exception {
         try (InputStream stream = ManagedSessionCreationSkillsTest.class
@@ -842,6 +868,7 @@ class ManagedSessionCreationSkillsTest {
                 List.of("hosted-workspace-files/4"));
         try {
             // A creator-bearing parent with a caller skill persists the server loop.
+            // 作成機能と呼び出し元のスキルを持つ親では、サーバーの loop が永続化される。
             String agent = defineProfile("hosted-workspace-files/4", "snap-parent-agent", List.of());
             var callerSkill = Map.<String, Object>of("name", "review", "description", "d", "body", "CALLER");
             String parent = create(request(agent, List.of(callerSkill)), "snap-parent", false).get("id").asText();
@@ -853,10 +880,12 @@ class ManagedSessionCreationSkillsTest {
                     "snap-child-digest", "audit", List.of(), null, lineage, childCwd);
             assertThat(store.requireSession(tenant, child.sessionId()).toolProfile()).isEqualTo("hosted-workspace-read/1");
             // The READ child drops the server loop; the caller skill inherits.
+            // READ の子はサーバーの loop を除き、呼び出し元のスキルを継承する。
             assertThat(snapshots.snapshot(tenant, child.sessionId()))
                     .extracting(s -> s.get("name")).containsExactly("review");
 
             // A loop-only parent (empty caller) resolves to no child row at all.
+            // 親の内容が loop のみで呼び出し元カタログが空なら、子にはカタログの行自体ができない。
             String loopAgent = defineProfile("hosted-workspace-files/4", "snap-loopy-agent", List.of());
             String loopParent = create(request(loopAgent, List.of()), "snap-loopy-parent", false).get("id").asText();
             assertThat(snapshots.snapshot(tenant, loopParent)).extracting(s -> s.get("name")).containsExactly("loop");
@@ -871,6 +900,9 @@ class ManagedSessionCreationSkillsTest {
             // definition-authored loop (parentDefinitionHasLoop=true), unlike the
             // server variant above which the READ child drops. Forcing the flag to
             // false loses the definition loop here and reddens this case.
+            // 親の定義自体が loop を持つケース。READ の子は前述のサーバー版を除く一方、定義の作者が書いた
+            // loop は継承する（parentDefinitionHasLoop=true）。このフラグを false に固定すると定義の loop
+            // が失われ、このケースが失敗する。
             var defLoop = Map.<String, Object>of("name", "loop", "description", "def", "body", "DEFINITION_LOOP_BODY");
             String defLoopAgent = defineProfile("hosted-workspace-files/4", "snap-defloop-agent", List.of(defLoop));
             String defLoopParent = create(request(defLoopAgent, List.of(callerSkill)), "snap-defloop-parent", false).get("id").asText();
@@ -888,6 +920,8 @@ class ManagedSessionCreationSkillsTest {
             // R7-1: a parent whose only loop is a user-authored caller skill (the
             // definition owns none) must pass that loop into the READ snapshot
             // child, not delete it by name.
+            // R7-1。親の定義に loop がなく、唯一の loop が呼び出し元のユーザー作成スキルであれば、READ
+            // スナップショットの子に引き継ぐ。名前だけを理由に削除してはならない。
             var userLoop = Map.<String, Object>of("name", "loop", "description", "mine", "body", "MY_CUSTOM_LOOP_BODY");
             String userLoopAgent = defineProfile("hosted-workspace-files/4", "snap-userloop-agent", List.of());
             String userLoopParent = create(request(userLoopAgent, List.of(userLoop)), "snap-userloop-parent", false).get("id").asText();
@@ -915,6 +949,9 @@ class ManagedSessionCreationSkillsTest {
             // R3-1: an injected server variant records the provenance marker in the
             // snapshot; a user-authored caller loop does not. The READ child drops the
             // former by marker (even if its body were superseded) and keeps the latter.
+            // R3-1。サーバーが注入した版はスナップショットに由来を示すマーカーを記録し、ユーザーが書いた
+            // 呼び出し元の loop は記録しない。READ の子は本文が更新されていてもマーカーで前者を除き、
+            // 後者を維持する。
             String agent = defineProfile("hosted-workspace-files/4", "marker-agent", List.of());
             String injectedParent = create(request(agent, List.of()), "marker-injected", false).get("id").asText();
             assertThat(snapshots.serverLoopInjected(tenant, injectedParent)).isTrue();
@@ -923,6 +960,7 @@ class ManagedSessionCreationSkillsTest {
             String userParent = create(request(userAgent, List.of(userLoop)), "marker-user", false).get("id").asText();
             assertThat(snapshots.serverLoopInjected(tenant, userParent)).isFalse();
             // READ child of the injected parent: the server loop is dropped by marker.
+            // サーバー版を注入した親の READ の子では、マーカーを基にサーバーの loop を除く。
             String cwdA = ".qwen-child-workspaces/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
             readySnapshotChildWorkspace(injectedParent, "run-marker-a", cwdA);
             var childA = store.insertChildSessionCommand(tenant, injectedParent, UUID.randomUUID().toString(),
@@ -930,6 +968,7 @@ class ManagedSessionCreationSkillsTest {
                     new com.alibaba.qwen.code.managedagent.model.StoreModels.SessionLineage(injectedParent, injectedParent, "run-marker-a", 1), cwdA);
             assertThat(snapshots.snapshot(tenant, childA.sessionId())).isNull();
             // READ child of the user-loop parent: the user loop is kept.
+            // ユーザー作成の loop を持つ親の READ の子では、その loop を維持する。
             String cwdB = ".qwen-child-workspaces/ffffffffffffffffffffffffffffffff";
             readySnapshotChildWorkspace(userParent, "run-marker-b", cwdB);
             var childB = store.insertChildSessionCommand(tenant, userParent, UUID.randomUUID().toString(),

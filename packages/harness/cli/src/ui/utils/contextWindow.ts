@@ -62,6 +62,9 @@ function hasExplicitContextWindowList(
  * that max is the effective runtime default, so display it instead of the first
  * generated selectable fallback (128K).
  */
+// ユーザーがこのセッションで未選択の場合に、モデルに表示・適用するコンテキストウィンドウ。
+// モデルが明示する既定値を優先し、なければ明示的に対応する最初のサイズを使う。
+// サーバーが max_input_tokens しか提供しない場合、その最大値が実行時の既定値なので、自動生成した選択肢の先頭（128K）よりもその値を表示する。
 export function getEffectiveDefaultContextWindow(
   model: ContextWindowCapableModel | undefined,
 ): number | undefined {
@@ -77,6 +80,9 @@ export function formatContextWindowValueLabel(value?: number): string {
   if (value === undefined) return '';
   // Decimal SI units: 1K = 1,000 / 1M = 1,000,000. The server returns tier
   // labels like "200K" / "1M" using these conventions, so the UI must match.
+  // 十進の SI 単位を使用する。
+  // 1K は 1,000、1M は 1,000,000。
+  // サーバーが返す「200K」「1M」などの区分名がこの表記を使うため、UI でも合わせる。
   const oneMillion = 1_000_000;
   if (value >= oneMillion && value % oneMillion === 0) {
     return `${value / oneMillion}M`;

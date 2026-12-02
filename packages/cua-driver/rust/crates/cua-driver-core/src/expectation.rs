@@ -6,6 +6,12 @@
 //! This module deliberately consumes the existing platform observation tools
 //! directly. It never re-enters `ToolRegistry::invoke`, so one outer
 //! `verify_state` admission owns authorization for the whole polling window.
+//!
+//! 毎回同じ基準で、決められた範囲の状態を検証する。
+//!
+//! プラットフォームの既存の観測ツールを直接使用する。
+//! `ToolRegistry::invoke` には再入せず、外側で `verify_state` を
+//! 一度受け付けたときの認可が、ポーリングの全期間を受け持つ。
 
 use async_trait::async_trait;
 use cua_driver_contract::{
@@ -35,6 +41,9 @@ pub struct ObservationSnapshot {
     pub element_source_trusted: bool,
     /// True only when the platform proved that its structured element walk
     /// completed without truncation. Negative element existence needs this.
+    ///
+    /// プラットフォームが構造化要素の走査を打ち切らずに完遂したと立証できた場合
+    /// だけ true。要素が存在しないと判定するにはこの条件が必要である。
     pub elements_complete: bool,
 }
 
@@ -59,6 +68,11 @@ pub trait ObservationProvider: Send + Sync {
 ///
 /// Platform registries construct this with fresh tool instances sharing the
 /// same platform state as their public `get_window_state` tool.
+///
+/// 登録済みのプラットフォームの観測処理を利用するアダプター。
+///
+/// プラットフォームのレジストリは、公開の `get_window_state` ツールと
+/// 同じ OS 側の状態を共有する新しいツールインスタンスでこれを構築する。
 pub struct ToolObservationProvider {
     list_windows: Arc<dyn Tool>,
     get_window_state: Arc<dyn Tool>,
@@ -144,6 +158,11 @@ impl ObservationProvider for ToolObservationProvider {
                 // Registry ingress removes underscore-prefixed arguments before
                 // public dispatch. Direct platform-tool invocation is the
                 // trusted in-process channel for this non-mutating mode.
+                // ツールを直接呼ぶ際の内部フラグ。検証では共有の
+                // アクションインデックスやトークンのキャッシュを更新してはならない。
+                // レジストリは公開ツールに処理を渡す前に下線で始まる引数を
+                // 除去する。状態を変更しないこのモードを指定できるのは、
+                // プロセス内でプラットフォームツールを直接呼ぶ信頼済み経路である。
                 "_observation_only": true,
             }))
             .await;

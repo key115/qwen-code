@@ -94,6 +94,9 @@ describe('useShellHistory', () => {
     });
 
     // History is loaded newest-first: ['cmd2', 'cmd1']
+    //
+    // 日本語
+    // 履歴は ['cmd2', 'cmd1'] のように新しい順に読み込まれます。
     expect(command).toBe('cmd2');
   });
 
@@ -388,6 +391,9 @@ describe('useShellHistory', () => {
     const { result } = renderHook(() => useTestShellHistory());
 
     // Wait for history to be loaded: ['cmd3', 'cmd2', 'cmd1']
+    //
+    // 日本語
+    // 履歴 ['cmd3', 'cmd2', 'cmd1'] が読み込まれるまで待ちます。
     await waitFor(() =>
       expect(result.current.history).toEqual(['cmd3', 'cmd2', 'cmd1']),
     );
@@ -410,6 +416,9 @@ describe('useShellHistory', () => {
     expect(command).toBe('cmd1');
 
     // Should stay at the oldest command
+    //
+    // 日本語
+    // 最も古いコマンドを選択したままのはずです。
     act(() => {
       command = result.current.getPreviousCommand();
     });
@@ -426,6 +435,9 @@ describe('useShellHistory', () => {
     expect(command).toBe('cmd3');
 
     // Should return to the "new command" line (represented as empty string)
+    //
+    // 日本語
+    // 空文字列で表す「新しいコマンド」の入力行に戻るはずです。
     act(() => {
       command = result.current.getNextCommand();
     });

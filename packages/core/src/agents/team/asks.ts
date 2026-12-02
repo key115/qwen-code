@@ -28,6 +28,9 @@ const MAX_TEXT_LENGTH = 65536;
  * board has no fd ceiling and fails wholesale with EMFILE under a low *hard*
  * `RLIMIT_NOFILE`. Read in batches instead; the final sort keeps the result
  * order unchanged.
+ *
+ * 日本語
+ * 一覧取得ではレコードごとにファイル記述子を一つ開きます。大きいボードを一度の Promise.all で処理すると、同時に開く記述子に上限がなく、RLIMIT_NOFILE のハード上限が低い環境では EMFILE で一覧全体を取得できません。分割して読み込み、最後にソートすることで結果の順序を保ちます。
  */
 const READ_BATCH_SIZE = 32;
 const ASK_FILE =
@@ -122,6 +125,10 @@ function parseAsk(value: unknown): AskRecord {
   } else if (ask.state === 'timeout') {
     // settleAsk produces this shape in memory; a foreign runtime sharing the
     // board may also write it. It carries no result payload.
+    //
+    // 日本語
+    // settleAsk はメモリ上でこの形式を作ります。ボードを共有する別のランタイムも
+    // 同じ形式で書き出すことがあります。結果のペイロードは含みません。
     if (ask.settledAt === null || ask.answer !== null || ask.reason !== null) {
       throw new Error('A timed-out ask requires settledAt and no result.');
     }

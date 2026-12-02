@@ -97,12 +97,14 @@ describe('refresh policies', () => {
     await bridge.start();
 
     // Fire-and-forget like the real file watcher — events must coalesce.
+    // 実際のファイル監視と同じく、完了を待たずにイベントを発行する。複数の通知はまとめられる必要がある。
     void fileWatcher.emit('/repo/.qwen/skills/a/SKILL.md', 'add');
     void fileWatcher.emit('/repo/.qwen/skills/b/SKILL.md', 'add');
     void fileWatcher.emit('/repo/.qwen/skills/c/SKILL.md', 'add');
     await new Promise((r) => setTimeout(r, 150));
 
     // One coalesced refresh covers all three file events.
+    // 3 件のファイルイベントを、1 回の再読み込みにまとめる。
     expect(refreshed).toHaveLength(1);
     expect(refreshed[0]).toHaveLength(3);
     await bridge.stop();

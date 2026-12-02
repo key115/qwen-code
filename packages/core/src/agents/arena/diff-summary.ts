@@ -13,6 +13,9 @@ import { isSuccessStatus } from '../runtime/agent-types.js';
 
 /**
  * Parse a unified git diff into file-level and aggregate line-change stats.
+ *
+ * 日本語
+ * Git のユニファイド差分から、ファイルごとと全体の変更行数を集計します。
  */
 export function summarizeUnifiedDiff(
   diff: string | undefined,
@@ -87,6 +90,9 @@ export function summarizeUnifiedDiff(
 /**
  * Build a deterministic approach summary when semantic LLM summarization is
  * unavailable or returns unusable output.
+ *
+ * 日本語
+ * LLM による意味に基づく要約が利用できないか、使えない結果を返した場合に、同じ入力から同じ作業手順の要約を作ります。
  */
 export function buildFallbackApproachSummary(result: ArenaAgentResult): string {
   if (!isSuccessStatus(result.status)) {

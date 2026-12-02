@@ -18,6 +18,10 @@
  * @param windowSize - Number of items visible in the window
  * @returns The starting index of the visible window
  */
+// カーソルを中央に置くスクロール範囲の先頭位置を求める。
+// 表示件数の半分を half とし、cursor が half 未満なら先頭は 0、中央付近なら cursor - half、cursor が itemCount - half 以上なら末尾に固定する。
+// cursor は選択中のインデックス、itemCount は項目の総数、windowSize は表示できる件数。
+// 戻り値は表示範囲の先頭インデックス。
 export function calculateCenteredWindow(
   cursor: number,
   itemCount: number,

@@ -28,6 +28,7 @@ import {
 } from '../components/shared/text-buffer.js';
 
 // Mock the VimModeContext
+// VimModeContext をモックに差し替えます。
 const mockVimContext = {
   vimEnabled: true,
   vimMode: 'INSERT' as VimMode,
@@ -41,6 +42,7 @@ vi.mock('../contexts/VimModeContext.js', () => ({
 }));
 
 // Helper to create a full Key object from partial data
+// 一部のデータから完全な Key オブジェクトを作るヘルパーです。
 const createKey = (partial: Partial<Key>): Key => ({
   name: partial.name || '',
   sequence: partial.sequence || '',
@@ -84,6 +86,7 @@ const createMockTextBufferState = (
   };
 };
 // Test constants
+// テスト用の定数です。
 const TEST_SEQUENCES = {
   ESCAPE: createKey({ sequence: '\u001b', name: 'escape' }),
   LEFT: createKey({ sequence: 'h' }),
@@ -149,6 +152,7 @@ describe('useVim hook', async () => {
       setText: vi.fn(),
       openInExternalEditor: vi.fn(),
       // Vim-specific methods
+      // Vim 固有のメソッドです。
       vimDeleteWordForward: vi.fn(),
       vimDeleteWordBackward: vi.fn(),
       vimDeleteWordEnd: vi.fn(),
@@ -187,9 +191,12 @@ describe('useVim hook', async () => {
       vimInsertAtCursor: vi.fn(),
       vimAppendAtCursor: vi.fn().mockImplementation(() => {
         // Append moves cursor right (vim 'a' behavior - position after current char)
+        // 追記では Vim の 'a' と同様に、カーソルを右の文字直後に移動します。
         const [row, col] = cursorState.pos;
         // In vim, 'a' moves cursor to position after current character
         // This allows inserting at the end of the line
+        // Vim の 'a' はカーソルを現在の文字の直後に動かします。
+        // これにより行末に挿入できます。
         cursorState.pos = [row, col + 1];
       }),
       vimOpenLineBelow: vi.fn(),
@@ -204,6 +211,7 @@ describe('useVim hook', async () => {
       vimMoveToLine: vi.fn(),
       vimEscapeInsertMode: vi.fn().mockImplementation(() => {
         // Escape moves cursor left unless at beginning of line
+        // 行頭以外で Esc を押すと、カーソルは左へ移動します。
         const [row, col] = cursorState.pos;
         if (col > 0) {
           cursorState.pos = [row, col - 1];
@@ -218,6 +226,7 @@ describe('useVim hook', async () => {
       vimPasteAfter: vi.fn(),
       vimPasteBefore: vi.fn(),
       // Additional properties for transformations
+      // 変換用の追加プロパティです。
       transformedToLogicalMaps: lines.map(() => []),
       visualToTransformedMap: [],
       transformationsByLine: lines.map(() => []),
@@ -244,6 +253,7 @@ describe('useVim hook', async () => {
     mockHandleFinalSubmit = vi.fn();
     mockBuffer = createMockBuffer();
     // Reset mock context to default state
+    // モックのコンテキストを既定の状態へ戻します。
     mockVimContext.vimEnabled = true;
     mockVimContext.vimMode = 'INSERT';
     mockVimContext.toggleVimEnabled.mockClear();
@@ -718,6 +728,7 @@ describe('useVim hook', async () => {
   });
 
   // These tests are no longer applicable at the hook level
+  // これらのテストはフック単体では適用できなくなりました。
 
   describe('Command repeat system', async () => {
     it('should repeat x command from current cursor position', async () => {
@@ -774,6 +785,7 @@ describe('useVim hook', async () => {
       expect(testBuffer.vimChangeWordEnd).toHaveBeenCalledTimes(1);
 
       // Exit INSERT mode to complete the command
+      // INSERT モードを抜けてコマンドを完了する。
       exitInsertMode(result);
 
       testBuffer.cursor = [0, 2];
@@ -799,6 +811,7 @@ describe('useVim hook', async () => {
       expect(testBuffer.vimChangeLine).toHaveBeenCalledTimes(1);
 
       // Exit INSERT mode to complete the command
+      // INSERT モードを抜けてコマンドを完了する。
       exitInsertMode(result);
 
       testBuffer.cursor = [0, 1];
@@ -824,6 +837,7 @@ describe('useVim hook', async () => {
       expect(testBuffer.vimChangeWordForward).toHaveBeenCalledTimes(1);
 
       // Exit INSERT mode to complete the command
+      // INSERT モードを抜けてコマンドを完了する。
       exitInsertMode(result);
 
       testBuffer.cursor = [0, 0];
@@ -846,7 +860,7 @@ describe('useVim hook', async () => {
       expect(testBuffer.vimDeleteToEndOfLine).toHaveBeenCalledTimes(1);
 
       testBuffer.cursor = [0, 2];
-      vi.clearAllMocks(); // Clear all mocks instead of just one method
+      vi.clearAllMocks(); // Clear all mocks instead of just one method（1つのメソッドだけでなく、すべてのモックを消去します。）
 
       act(() => {
         result.current.handleInput(createKey({ sequence: '.' }));
@@ -866,6 +880,7 @@ describe('useVim hook', async () => {
       expect(testBuffer.vimChangeToEndOfLine).toHaveBeenCalledTimes(1);
 
       // Exit INSERT mode to complete the command
+      // INSERT モードを抜けてコマンドを完了する。
       exitInsertMode(result);
 
       testBuffer.cursor = [0, 2];
@@ -944,11 +959,13 @@ describe('useVim hook', async () => {
       exitInsertMode(result);
 
       // First 'g' sets pending state
+      // 最初の 'g' で入力が保留中になります。
       act(() => {
         result.current.handleInput(createKey({ sequence: 'g' }));
       });
 
       // Second 'g' executes the command
+      // 2回目の 'g' でコマンドが実行されます。
       act(() => {
         result.current.handleInput(createKey({ sequence: 'g' }));
       });
@@ -992,6 +1009,7 @@ describe('useVim hook', async () => {
 
       it('should actually delete the complete word including trailing space', async () => {
         // This test uses the real text-buffer reducer instead of mocks
+        // このテストでは実際の text-buffer リデューサーを使います。
         const initialState = createMockTextBufferState({
           lines: ['hello world test'],
           cursorRow: 0,
@@ -1009,6 +1027,7 @@ describe('useVim hook', async () => {
         });
 
         // Should delete "hello " (word + space), leaving "world test"
+        // 単語と空白の "hello " が削除され、"world test" が残るはずです。
         expect(result.lines).toEqual(['world test']);
         expect(result.cursorRow).toBe(0);
         expect(result.cursorCol).toBe(0);
@@ -1018,7 +1037,7 @@ describe('useVim hook', async () => {
         const initialState = createMockTextBufferState({
           lines: ['hello world test'],
           cursorRow: 0,
-          cursorCol: 2, // cursor on 'l' in "hello"
+          cursorCol: 2, // cursor on 'l' in "hello"（カーソルは "hello" の 'l' 上にあります。）
           preferredCol: null,
           undoStack: [],
           redoStack: [],
@@ -1032,6 +1051,7 @@ describe('useVim hook', async () => {
         });
 
         // Should delete "llo " (rest of word + space), leaving "he world test"
+        // 単語の残りと空白の "llo " が削除され、"he world test" が残るはずです。
         expect(result.lines).toEqual(['heworld test']);
         expect(result.cursorRow).toBe(0);
         expect(result.cursorCol).toBe(2);
@@ -1041,7 +1061,7 @@ describe('useVim hook', async () => {
         const initialState = createMockTextBufferState({
           lines: ['hello world'],
           cursorRow: 0,
-          cursorCol: 6, // cursor on 'w' in "world"
+          cursorCol: 6, // cursor on 'w' in "world"（カーソルは "world" の 'w' 上にあります。）
           preferredCol: null,
           undoStack: [],
           redoStack: [],
@@ -1056,6 +1076,9 @@ describe('useVim hook', async () => {
 
         // Should delete "world" (no trailing space at end), leaving "hello "
         // Cursor clamps to last valid index in NORMAL mode (col 5 = trailing space)
+        // 末尾に空白のない "world" が削除され、"hello " が残るはずです。
+        // NORMAL モードのカーソルは最後の有効な位置に収まります。
+        // ここでは列5の末尾の空白です。
         expect(result.lines).toEqual(['hello ']);
         expect(result.cursorRow).toBe(0);
         expect(result.cursorCol).toBe(5);
@@ -1085,6 +1108,7 @@ describe('useVim hook', async () => {
         exitInsertMode(result);
 
         // Execute dw
+        // dw を実行します。
         act(() => {
           result.current.handleInput(createKey({ sequence: 'd' }));
         });
@@ -1095,6 +1119,7 @@ describe('useVim hook', async () => {
         vi.clearAllMocks();
 
         // Execute dot repeat
+        // ドットコマンドで直前の変更を繰り返す。
         act(() => {
           result.current.handleInput(createKey({ sequence: '.' }));
         });
@@ -1181,6 +1206,7 @@ describe('useVim hook', async () => {
         exitInsertMode(result);
 
         // Execute cw
+        // cw を実行します。
         act(() => {
           result.current.handleInput(createKey({ sequence: 'c' }));
         });
@@ -1189,12 +1215,14 @@ describe('useVim hook', async () => {
         });
 
         // Exit INSERT mode
+        // INSERT モードを抜ける。
         exitInsertMode(result);
 
         vi.clearAllMocks();
         mockVimContext.setVimMode.mockClear();
 
         // Execute dot repeat
+        // ドットコマンドで直前の変更を繰り返す。
         act(() => {
           result.current.handleInput(createKey({ sequence: '.' }));
         });
@@ -1286,6 +1314,7 @@ describe('useVim hook', async () => {
         exitInsertMode(result);
 
         // Execute cc
+        // cc を実行します。
         act(() => {
           result.current.handleInput(createKey({ sequence: 'c' }));
         });
@@ -1294,12 +1323,14 @@ describe('useVim hook', async () => {
         });
 
         // Exit INSERT mode
+        // INSERT モードを抜ける。
         exitInsertMode(result);
 
         vi.clearAllMocks();
         mockVimContext.setVimMode.mockClear();
 
         // Execute dot repeat
+        // ドットコマンドで直前の変更を繰り返す。
         act(() => {
           result.current.handleInput(createKey({ sequence: '.' }));
         });
@@ -1388,21 +1419,26 @@ describe('useVim hook', async () => {
         exitInsertMode(result);
 
         // Press 'd' to enter pending delete state
+        // 'd' を押して削除操作の続きを待つ状態にします。
         act(() => {
           result.current.handleInput(createKey({ sequence: 'd' }));
         });
 
         // Complete with 'w'
+        // 'w' で操作を確定します。
         act(() => {
           result.current.handleInput(createKey({ sequence: 'w' }));
         });
 
         // Next 'd' should start a new pending state, not continue the previous one
+        // 次の 'd' では新たに続きの入力を待つはずです。
+        // 前回の続きにはなりません。
         act(() => {
           result.current.handleInput(createKey({ sequence: 'd' }));
         });
 
         // This should trigger dd (delete line), not an error
+        // エラーになることなく dd（行の削除）が実行されるはずです。
         act(() => {
           result.current.handleInput(createKey({ sequence: 'd' }));
         });
@@ -1416,6 +1452,7 @@ describe('useVim hook', async () => {
         exitInsertMode(result);
 
         // Execute cw
+        // cw を実行します。
         act(() => {
           result.current.handleInput(createKey({ sequence: 'c' }));
         });
@@ -1424,9 +1461,11 @@ describe('useVim hook', async () => {
         });
 
         // Exit INSERT mode
+        // INSERT モードを抜ける。
         exitInsertMode(result);
 
         // Next 'c' should start a new pending state
+        // 次の 'c' では新たに続きの入力を待つはずです。
         act(() => {
           result.current.handleInput(createKey({ sequence: 'c' }));
         });
@@ -1443,22 +1482,26 @@ describe('useVim hook', async () => {
         exitInsertMode(result);
 
         // Enter pending delete state
+        // 削除操作の続きを待つ状態にします。
         act(() => {
           result.current.handleInput(createKey({ sequence: 'd' }));
         });
 
         // Press escape to clear pending state
+        // Esc を押して保留中の状態を解除します。
         act(() => {
           result.current.handleInput(createKey({ name: 'escape' }));
         });
 
         // Now 'w' should just move cursor, not delete
+        // この時点で 'w' はカーソルを移動するだけで、削除は行わないはずです。
         act(() => {
           result.current.handleInput(createKey({ sequence: 'w' }));
         });
 
         expect(testBuffer.vimDeleteWordForward).not.toHaveBeenCalled();
         // w should move to next word after clearing pending state
+        // 保留状態を解除した後の w では、次の単語に移動するはずです。
         expect(testBuffer.vimMoveWordForward).toHaveBeenCalledWith(1);
       });
     });
@@ -1545,6 +1588,7 @@ describe('useVim hook', async () => {
   });
 
   // Line operations (dd, cc) are tested in text-buffer.test.ts
+  // 行単位の操作（dd、cc）は text-buffer.test.ts で検証しています。
 
   describe('Reducer-based integration tests', async () => {
     type VimActionType =
@@ -1739,6 +1783,8 @@ describe('useVim hook', async () => {
         expectedLines: ['hello '],
         expectedCursorRow: 0,
         // Cursor clamps to last valid index in NORMAL mode (col 5 = trailing space)
+        // NORMAL モードのカーソルは最後の有効な位置に収まります。
+        // ここでは列5の末尾の空白です。
         expectedCursorCol: 5,
       },
       {
@@ -1836,11 +1882,13 @@ describe('useVim hook', async () => {
       );
       exitInsertMode(result);
       // Wait to clear escape history
+      // Esc の入力履歴が消えるまで待ちます。
       await act(async () => {
         vi.advanceTimersByTime(600);
       });
 
       // First escape - should pass through (return false)
+      // 最初の Esc は処理せずに引き渡し、false を返すはずです。
       let handled: boolean;
       await act(async () => {
         handled = result.current.handleInput(TEST_SEQUENCES.ESCAPE);
@@ -1848,6 +1896,7 @@ describe('useVim hook', async () => {
       expect(handled!).toBe(false);
 
       // Second escape within timeout - should clear buffer (return true)
+      // 制限時間内に2回目の Esc を押すと、バッファーを空にして true を返すはずです。
       await act(async () => {
         handled = result.current.handleInput(TEST_SEQUENCES.ESCAPE);
       });
@@ -1861,6 +1910,7 @@ describe('useVim hook', async () => {
       );
 
       // First escape - switches to NORMAL mode
+      // 最初の Esc で NORMAL モードに切り替わります。
       let handled: boolean;
       await act(async () => {
         handled = result.current.handleInput(TEST_SEQUENCES.ESCAPE);
@@ -1869,6 +1919,7 @@ describe('useVim hook', async () => {
       expect(mockBuffer.vimEscapeInsertMode).toHaveBeenCalled();
 
       // Second escape within timeout - should clear buffer
+      // 制限時間内の2回目の Esc でバッファーが空になるはずです。
       await act(async () => {
         handled = result.current.handleInput(TEST_SEQUENCES.ESCAPE);
       });
@@ -1882,26 +1933,32 @@ describe('useVim hook', async () => {
       );
       exitInsertMode(result);
       // Wait to clear escape history
+      // Esc の入力履歴が消えるまで待ちます。
       await act(async () => {
         vi.advanceTimersByTime(600);
       });
 
       // First escape
+      // 1回目の Esc です。
       await act(async () => {
         result.current.handleInput(TEST_SEQUENCES.ESCAPE);
       });
 
       // Wait longer than timeout (500ms)
+      // 制限時間の500ミリ秒より長く待ちます。
       await act(async () => {
         vi.advanceTimersByTime(600);
       });
 
       // Second escape - should NOT clear buffer because timeout expired
+      // 2回目の Esc です。
+      // 制限時間を過ぎているため、バッファーは消去されないはずです。
       let handled: boolean;
       await act(async () => {
         handled = result.current.handleInput(TEST_SEQUENCES.ESCAPE);
       });
       // First escape of new sequence, passes through
+      // 新しい入力列の最初の Esc なので、処理せずに引き渡します。
       expect(handled!).toBe(false);
       expect(mockBuffer.setText).not.toHaveBeenCalled();
     });
@@ -1912,26 +1969,31 @@ describe('useVim hook', async () => {
       );
       exitInsertMode(result);
       // Wait to clear escape history
+      // Esc の入力履歴が消えるまで待ちます。
       await act(async () => {
         vi.advanceTimersByTime(600);
       });
 
       // First escape
+      // 1回目の Esc です。
       await act(async () => {
         result.current.handleInput(TEST_SEQUENCES.ESCAPE);
       });
 
       // Type 'd' to set pending operator
+      // 'd' を入力して操作を保留状態にします。
       await act(async () => {
         result.current.handleInput(TEST_SEQUENCES.DELETE);
       });
 
       // Escape to clear pending operator
+      // Esc で保留中の操作を解除します。
       await act(async () => {
         result.current.handleInput(TEST_SEQUENCES.ESCAPE);
       });
 
       // Another escape - should NOT clear buffer (history was reset)
+      // さらに Esc を押しても、履歴はリセット済みなのでバッファーは空になりません。
       let handled: boolean;
       await act(async () => {
         handled = result.current.handleInput(TEST_SEQUENCES.ESCAPE);
@@ -1951,6 +2013,7 @@ describe('useVim hook', async () => {
         handled = result.current.handleInput(TEST_SEQUENCES.CTRL_C);
       });
       // Should return false to let InputPrompt handle it
+      // InputPrompt が操作を扱えるよう、false を返すはずです。
       expect(handled!).toBe(false);
     });
 
@@ -1964,6 +2027,7 @@ describe('useVim hook', async () => {
         handled = result.current.handleInput(TEST_SEQUENCES.CTRL_C);
       });
       // Should return false to let InputPrompt handle it
+      // InputPrompt が操作を扱えるよう、false を返すはずです。
       expect(handled!).toBe(false);
     });
   });
@@ -2238,6 +2302,7 @@ describe('useVim hook', async () => {
         );
       });
       // o should NOT be consumed as find target
+      // o は検索対象として消費されないはずです。
       act(() => {
         result.current.handleInput(createKey({ sequence: 'o' }));
       });
@@ -2284,6 +2349,8 @@ describe('useVim hook', async () => {
       expect(mockBuffer.vimFindCharForward).not.toHaveBeenCalled();
 
       // Next key is a fresh normal-mode command — no dangling state
+      // 次のキーは新たなノーマルモードのコマンドとして扱います。
+      // 前回の保留状態は残りません。
       act(() => {
         result.current.handleInput(createKey({ sequence: 'l' }));
       });
@@ -2291,6 +2358,7 @@ describe('useVim hook', async () => {
     });
 
     // operator + find/till motions (df, dt, dF, dT, cf, ct, ...)
+    // 操作と文字検索・直前までの移動を組み合わせます（df、dt、dF、dT、cf、ct など）。
     type OperatorFindCase = {
       operator: string;
       findKey: string;
@@ -2527,6 +2595,7 @@ describe('useVim hook', async () => {
     });
 
     // Integration tests using actual textBufferReducer to verify full state changes
+    // 実際の textBufferReducer を使い、状態の変化全体を検証する統合テストです。
     it('should duplicate a line below with yy then p', async () => {
       const initialState = createMockTextBufferState({
         lines: ['hello', 'world'],
@@ -2534,14 +2603,16 @@ describe('useVim hook', async () => {
         cursorCol: 0,
       });
       // Simulate yy action
+      // yy の操作を再現します。
       let state = textBufferReducer(initialState, {
         type: 'vim_yank_line',
         payload: { count: 1 },
       });
       expect(state.yankRegister).toEqual({ text: 'hello', linewise: true });
-      expect(state.lines).toEqual(['hello', 'world']); // unchanged
+      expect(state.lines).toEqual(['hello', 'world']); // unchanged（変化はありません。）
 
       // Simulate p action
+      // p の操作を再現します。
       state = textBufferReducer(state, {
         type: 'vim_paste_after',
         payload: { count: 1 },
@@ -2558,14 +2629,16 @@ describe('useVim hook', async () => {
         cursorCol: 0,
       });
       // Simulate yw action
+      // yw の操作を再現します。
       let state = textBufferReducer(initialState, {
         type: 'vim_yank_word_forward',
         payload: { count: 1 },
       });
       expect(state.yankRegister).toEqual({ text: 'hello ', linewise: false });
-      expect(state.lines).toEqual(['hello world']); // unchanged
+      expect(state.lines).toEqual(['hello world']); // unchanged（変化はありません。）
 
       // Move cursor to col 6 (start of 'world') and paste
+      // カーソルを 'world' の先頭に当たる列6へ移動し、貼り付けます。
       state = { ...state, cursorCol: 6 };
       state = textBufferReducer(state, {
         type: 'vim_paste_after',
@@ -2573,6 +2646,8 @@ describe('useVim hook', async () => {
       });
       // 'hello world' with paste after col 6 (between 'w' and 'o')
       // insert 'hello ' at col 7, result: 'hello whello orld'
+      // 'hello world' の列6の直後、'w' と 'o' の間に貼り付けます。
+      // 列7に 'hello ' が入り、結果は 'hello whello orld' です。
       expect(state.lines[0]).toContain('hello ');
     });
 
@@ -2583,6 +2658,8 @@ describe('useVim hook', async () => {
         cursorCol: 0,
       });
       // Simulate dw (delete word, populates register)
+      // dw を再現します。
+      // 単語を削除し、レジスターに格納します。
       let state = textBufferReducer(initialState, {
         type: 'vim_delete_word_forward',
         payload: { count: 1 },
@@ -2591,6 +2668,7 @@ describe('useVim hook', async () => {
       expect(state.lines[0]).toBe('world');
 
       // Paste at end of 'world' (after last char)
+      // 'world' の末尾、最後の文字の直後に貼り付けます。
       state = { ...state, cursorCol: 4 };
       state = textBufferReducer(state, {
         type: 'vim_paste_after',

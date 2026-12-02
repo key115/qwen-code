@@ -15,39 +15,51 @@
  * Offsets are code points, matching the buffer's coordinates rather than the
  * UTF-16 indices a regex reports.
  */
+// プロンプトで綴りを検査する単語を慎重に選ぶ。
+// ファイル名、フラグ、API 名に誤った下線を引くよりは下線がない方がよいので、コード、パス、識別子、他の文字体系の可能性がある部分は丸ごと除き、文章の単語だけを残す。
+// 位置には正規表現が返す UTF-16 インデックスではなく、バッファーと同じコードポイントを使う。
 
 import { runLogger } from '@qwen-code/core';
 
 export interface ExtractedWord {
   word: string;
   /** Code-point offset into the text, inclusive. */
+  // テキスト内の開始位置。
+  // コードポイント単位で、この位置を含む。
   start: number;
   /** Code-point offset into the text, exclusive. */
+  // テキスト内の終了位置。
+  // コードポイント単位で、この位置は含まない。
   end: number;
 }
 
 /** Words are letters and marks, with apostrophes allowed inside. */
+// 単語は文字と結合記号で構成し、内部のアポストロフィを許す。
 const WORD_REGEX = /[\p{L}\p{M}]+(?:['’][\p{L}\p{M}]+)*/gu;
 
 /** Inline code and fenced blocks, whose contents are never prose. */
+// 行内コードとフェンスで囲まれたブロックは、中身を通常の文章として扱わない。
 const CODE_SPAN_REGEX = /(``+)[\s\S]*?(?:\1|$)|`[^`\n]*(?:`|\n|$)/g;
 
 const MIN_WORD_LENGTH = 2;
 const MAX_WORD_LENGTH = 64;
 
 /** Scripts a Latin dictionary cannot judge. */
+// ラテン文字用の辞書では判定できない文字体系。
 const UNCHECKABLE_SCRIPT_REGEX =
   /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Thai}\p{Script=Khmer}]/u;
 
 /**
  * A chunk that opens like a flag, a relative path, a dotted name, or a tag.
  */
+// フラグ、相対パス、ドット区切りの名前、またはタグのように始まる部分。
 const CODE_LIKE_PREFIX_REGEX = /^(?:-|\.[A-Za-z]|<[A-Za-z/!])/;
 
 /**
  * A chunk carrying any of these is treated as code: digits, separators,
  * brackets, operators, or an inner dotted name.
  */
+// 数字、区切り記号、括弧、演算子、途中にドットのある名前のいずれかを含む部分はコードとみなす。
 const CODE_LIKE_CONTENT_REGEX = /[0-9_/\\@#=<>{}[\]()|~^$%*+:;`]|\.[A-Za-z]/;
 
 /**
@@ -57,17 +69,22 @@ const CODE_LIKE_CONTENT_REGEX = /[0-9_/\\@#=<>{}[\]()|~^$%*+:;`]|\.[A-Za-z]/;
  * not, because in this input they are far more often a placeholder
  * (`[Pasted Text: 6 lines]`) or code than an aside.
  */
+// 判定前に取り除く引用符と句読記号。
+// 丸括弧は文章にも使うので対象にする。
+// 角括弧や波括弧は補足説明よりも貼り付け内容のプレースホルダーやコードで使うことが多いため対象外。
 const CHUNK_TRIM_REGEX = /^["'“”‘’(,.!?;:]+|["'“”‘’),.!?;:]+$/g;
 
 /**
  * Beyond this the input is not a prompt anyone is proofreading, and tokenizing
  * it on every keystroke would cost more than the feature is worth.
  */
+// この長さを超えると、利用者が校正しているプロンプトとは考えにくく、キーを押すたびに字句解析する負荷が機能の利点を上回る。
 export const MAX_SPELLCHECK_TEXT_LENGTH = 10_000;
 
 let warnedTooLong = false;
 
 /** Test seam: the oversize warning is one-shot. */
+// 入力が長すぎる場合の警告が一度だけ出ることをテストするための接点。
 export function resetSpellcheckWordWarningsForTesting(): void {
   warnedTooLong = false;
 }
@@ -79,8 +96,11 @@ export function resetSpellcheckWordWarningsForTesting(): void {
  * in code points, so a single emoji ahead of a word would otherwise shift its
  * underline one column left.
  */
+// 一度の走査で UTF-16 インデックスをコードポイント位置に対応付ける。
+// バッファー、強調用のトークン、カーソルはすべてコードポイント単位なので、変換しないと単語の手前に絵文字が一つあるだけで下線が 1 列左にずれる。
 function buildCodePointIndex(text: string): (utf16Index: number) => number {
   // ASCII, the common case, needs no mapping at all.
+  // よくある ASCII のみの場合は対応表が要らない。
   let hasAstral = false;
   for (let i = 0; i < text.length; i++) {
     const code = text.charCodeAt(i);
@@ -116,6 +136,7 @@ function findCodeSpans(text: string): Array<[number, number]> {
 }
 
 /** Expand a word to the whitespace-delimited chunk around it. */
+// 対象の単語を、前後の空白までのまとまりに広げる。
 function chunkAround(text: string, start: number, end: number): string {
   let left = start;
   while (left > 0 && !/\s/.test(text[left - 1]!)) left -= 1;
@@ -129,6 +150,7 @@ function chunkAround(text: string, start: number, end: number): string {
  *
  * @returns Words in document order, with code-point offsets.
  */
+// text から文章の単語を取り出し、コードポイント位置を添えて文書順に返す。
 export function extractWords(text: string): ExtractedWord[] {
   if (text === '') return [];
 
@@ -163,6 +185,7 @@ export function extractWords(text: string): ExtractedWord[] {
     if (length < MIN_WORD_LENGTH || length > MAX_WORD_LENGTH) continue;
 
     // An interior capital means CamelCase, an acronym, or an API name.
+    // 語の途中の大文字は、キャメルケース、略語、または API 名であることを示す。
     const tail = raw.slice(1);
     if (tail !== tail.toLowerCase()) continue;
 

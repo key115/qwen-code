@@ -18,6 +18,9 @@ import { uiTelemetryService } from '@qwen-code/qwen-code-core';
  * A test harness component that uses the hook and exposes the context value
  * via a mutable ref. This allows us to interact with the context's functions
  * and assert against its state directly in our tests.
+ *
+ * 日本語
+ * フックを使い、書き換え可能な ref を通してコンテキストの値を公開するテスト用コンポーネント。コンテキストの関数を呼んで、その状態をテストから直接検証できるようにする。
  */
 const TestHarness = ({
   contextRef,

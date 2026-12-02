@@ -30,6 +30,7 @@ export interface NativeSignalRetainResult {
 }
 
 /** Shared native fs.watch anchors used for coarse resource invalidation. */
+// リソースの再読み込みを促す大まかな変更通知に使う、共有のネイティブ fs.watch 監視起点。
 export class NativeSignalBackend {
   private readonly anchors = new Map<string, NativeSignalAnchor>();
 

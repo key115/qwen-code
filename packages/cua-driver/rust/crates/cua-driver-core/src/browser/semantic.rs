@@ -4,6 +4,13 @@
 //! and layout snapshot evidence. Accessibility supplies readable semantics,
 //! DOM backend ids preserve exact mutation capabilities, and layout evidence
 //! keeps hidden retained application state from displacing the active view.
+//!
+//! 同じ入力から一定の結果が得られる、意味情報に基づくブラウザーのスナップショット。
+//!
+//! Chrome のアクセシビリティツリーと、境界をまたいで取得した DOM メタデータ、
+//! レイアウトスナップショットの情報を結び付ける。アクセシビリティは人が読める意味情報を、
+//! DOM のバックエンド ID は正確な対象を変更する機能を提供する。レイアウトを参照する
+//! ことで、保持されている非表示のアプリ状態が、現在表示中の内容に取って代わるのを防ぐ。
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};

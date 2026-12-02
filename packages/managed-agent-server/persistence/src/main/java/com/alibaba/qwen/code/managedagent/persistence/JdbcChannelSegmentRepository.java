@@ -20,6 +20,10 @@ import java.util.Map;
  * clock's epoch milliseconds, the store's convention. A segment's provider
  * receipt is written once: the receipt update only touches a row whose
  * receipt is still null, so a replay or a racing second receipt is a no-op.
+ *
+ * CHANNEL 配送のセグメントの JDBC 台帳。時刻はストアの慣例どおりデータベース時計のエポックミリ秒
+ * を使う。受領記録が null の行だけを更新してプロバイダーの受領記録を一度だけ書くため、再生や競合
+ * する2件目の受領記録は何も変更しない。
  */
 public final class JdbcChannelSegmentRepository
         implements ChannelSegmentRepository {
@@ -58,6 +62,9 @@ public final class JdbcChannelSegmentRepository
         // PreparedStatement + executeBatch instead of a per-segment statement
         // construction at the 64-segment bound (#16818 B). Cutting wire round
         // trips as well would need the driver's rewriteBatchedStatements.
+        // 計画全体を1つの INSERT IGNORE のバッチで挿入する。上限の64セグメントごとに文を組み立てず、
+        // 1つの PreparedStatement と executeBatch を使う（#16818 B）。ネットワーク往復数も減らすには
+        // ドライバーの rewriteBatchedStatements が必要である。
         int[] inserted = jdbc.batchUpdate(
                 "INSERT IGNORE INTO ma_channel_segment (delivery_id,"
                         + " tenant_id, channel_id, segment_id, segment_ordinal,"
@@ -90,6 +97,10 @@ public final class JdbcChannelSegmentRepository
         // also takes the guarded update, a no-op on a row already receipted.
         // Batch the backfill like the insert: one guarded UPDATE batch rather
         // than a per-segment no-op UPDATE (#16818 B).
+        // 新規挿入した行にはすでに受領記録がある。1回限りの補完を要するのは挿入が無視された既存行（件数
+        // 0）だけである。行別件数を返さないドライバー（SUCCESS_NO_INFO）でも条件付き更新を行い、
+        // 記録済みなら何もしない。補完も挿入と同じくバッチ化し、各セグメントに無効な UPDATE を発行せず、
+        // 1回の条件付き UPDATE バッチを使う（#16818 B）。
         List<SegmentLedger> backfill = new ArrayList<>();
         for (int index = 0; index < segments.size(); index++) {
             SegmentLedger segment = segments.get(index);
@@ -176,6 +187,8 @@ public final class JdbcChannelSegmentRepository
         // One query for the whole page instead of a segment query per delivery
         // row (#16818 B). Every requested deliveryId keeps an entry, empty
         // when it holds no segments.
+        // 配送行ごとにセグメントを読む代わりに、1ページ全体を1クエリで読む（#16818 B）。要求された各
+        // deliveryId に項目を用意し、セグメントがない場合は空とする。
         String placeholders = String.join(",",
                 Collections.nCopies(byDelivery.size(), "?"));
         List<Object> arguments = new ArrayList<>();
@@ -193,6 +206,8 @@ public final class JdbcChannelSegmentRepository
                     while (resultSet.next()) {
                         // The same mapper list uses, so the two read paths can
                         // never publish different segments for one delivery.
+                        // 一覧と同じマッパーを使い、同じ配送について2つの読み取り経路が別々のセグメントを公開
+                        // しないようにする。
                         byDelivery.get(ManagedSchemaRows.identity(
                                 resultSet, "delivery_id"))
                                 .add(MAPPER.mapRow(resultSet, 0));

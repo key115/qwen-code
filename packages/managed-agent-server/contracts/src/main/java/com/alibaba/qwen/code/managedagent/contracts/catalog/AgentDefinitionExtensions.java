@@ -17,7 +17,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.regex.Pattern;
 
-/** The supported public extension shapes and their private Hosted pins. */
+/** The supported public extension shapes and their private Hosted pins. （対応する公開拡張機能の形式と、それぞれを Hosted 内部で固定する識別情報。） */
 public final class AgentDefinitionExtensions {
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final Pattern SKILL_NAME = Pattern.compile("^[\\p{L}\\p{N}_:.-]+$");
@@ -87,6 +87,9 @@ public final class AgentDefinitionExtensions {
         long bytes;
         try {
             // JSON.stringify emits supplementary characters as UTF-8, unlike Jackson's byte generator.
+            //
+            // 日本語
+            // JSON.stringify は補助文字を UTF-8 として出力する。Jackson のバイト列ジェネレーターとは動作が異なる。
             bytes = JSON.writeValueAsString(base).getBytes(StandardCharsets.UTF_8).length;
         } catch (JsonProcessingException error) {
             throw new IllegalStateException("Invalid admitted skills", error);

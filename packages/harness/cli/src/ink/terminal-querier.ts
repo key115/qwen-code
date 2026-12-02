@@ -29,6 +29,12 @@
  *   ])
  *   // sync and grapheme are DECRPM responses or undefined if unsupported
  */
+// タイムアウトを使わず端末へ問い合わせ、応答を待つ。
+// DECRQM、DA1、OSC 11 などの応答とキーボード入力は同じ stdin を使うが、シーケンスの構文で区別できるので、入力パーサーが応答をここに渡す。
+// 各問い合わせの組の最後に DA1 を送って目印にする。
+// VT100 以降の端末は DA1 に応答し、問い合わせへの応答も順番どおり届く。
+// DA1 より先に返事があれば対応し、先に DA1 が到着すれば非対応と分かる。
+// 原文の例は2つの DEC モードを問い合わせ、対応していれば DECRPM、非対応なら undefined を得る。
 
 import type { TerminalResponse } from './parse-keypress.js';
 import { csi } from './termio/csi.js';
@@ -38,12 +44,17 @@ import { PROGRAM_STATUS_QUERY } from './termio/programStatus.js';
 /** A terminal query: an outbound request sequence paired with a matcher
  *  that recognizes the expected inbound response. Built by `decrqm()`,
  *  `oscColor()`, `kittyKeyboard()`, etc. */
+// 端末への問い合わせは、送信用シーケンスと、期待する応答を識別する判定関数の組。
+// decrqm()、oscColor()、kittyKeyboard() などが生成する。
 export type TerminalQuery<T extends TerminalResponse = TerminalResponse> = {
   /** Escape sequence to write to stdout */
+  // 標準出力に書くエスケープシーケンス。
   request: string;
   /** Prefix of a string response that may be split across reads. */
+  // 複数回の読み取りに分かれる場合がある文字列応答の先頭部分。
   responsePrefix?: string;
   /** Recognizes the expected response in the inbound stream */
+  // 受信ストリームから期待する応答を識別する。
   match: (r: TerminalResponse) => r is T;
 };
 
@@ -56,9 +67,12 @@ type OscResponse = Extract<TerminalResponse, { type: 'osc' }>;
 type XtversionResponse = Extract<TerminalResponse, { type: 'xtversion' }>;
 
 // -- Query builders --
+// 問い合わせの生成関数。
 
 /** DECRQM: request DEC private mode status (CSI ? mode $ p).
  *  Terminal replies with DECRPM (CSI ? mode ; status $ y) or ignores. */
+// DECRQM は DEC プライベートモードの状態を問い合わせる。
+// 端末が対応していれば DECRPM を返し、そうでなければ無視する。
 export function decrqm(mode: number): TerminalQuery<DecrpmResponse> {
   return {
     request: csi(`?${mode}$p`),
@@ -69,6 +83,9 @@ export function decrqm(mode: number): TerminalQuery<DecrpmResponse> {
 /** Primary Device Attributes query (CSI c). Every terminal answers this —
  *  used internally by flush() as a universal sentinel. Call directly if
  *  you want the DA1 params. */
+// 主デバイス属性の問い合わせ DA1。
+// どの端末も応答するため flush() が終端の共通の目印として使う。
+// DA1 のパラメーター自体が必要なら直接呼べる。
 export function da1(): TerminalQuery<Da1Response> {
   return {
     request: csi('c'),
@@ -77,6 +94,7 @@ export function da1(): TerminalQuery<Da1Response> {
 }
 
 /** Secondary Device Attributes query (CSI > c). Returns terminal version. */
+// 副デバイス属性を問い合わせ、端末のバージョンを得る。
 export function da2(): TerminalQuery<Da2Response> {
   return {
     request: csi('>c'),
@@ -86,6 +104,8 @@ export function da2(): TerminalQuery<Da2Response> {
 
 /** Query current Kitty keyboard protocol flags (CSI ? u).
  *  Terminal replies with CSI ? flags u or ignores. */
+// Kitty キーボードプロトコルの現在のフラグを問い合わせる。
+// 対応端末はフラグを CSI で返し、非対応なら無視する。
 export function kittyKeyboard(): TerminalQuery<KittyResponse> {
   return {
     request: csi('?u'),
@@ -97,6 +117,8 @@ export function kittyKeyboard(): TerminalQuery<KittyResponse> {
  *  Terminal replies with CSI ? row ; col R. The `?` marker is critical —
  *  the plain DSR form (CSI 6 n → CSI row;col R) is ambiguous with
  *  modified F3 keys (Shift+F3 = CSI 1;2 R, etc.). */
+// DECXCPR は DEC 専用の ? マーカー付きでカーソル位置を問い合わせ、同じ印付きで行と列を受け取る。
+// 通常の DSR だと応答の構文が Shift+F3 などの修飾付き F3 と重なるため、この印が必要。
 export function cursorPosition(): TerminalQuery<CursorPosResponse> {
   return {
     request: csi('?6n'),
@@ -106,6 +128,9 @@ export function cursorPosition(): TerminalQuery<CursorPosResponse> {
 
 /** OSC dynamic color query (e.g. OSC 11 for bg color, OSC 10 for fg).
  *  The `?` data slot asks the terminal to reply with the current value. */
+// OSC の動的な色の問い合わせ。
+// たとえば背景色は OSC 11、前景色は OSC 10 を使う。
+// データ部分に ? を置くと、端末が現在値を返す。
 export function oscColor(code: number): TerminalQuery<OscResponse> {
   return {
     request: osc(code, '?'),
@@ -119,6 +144,10 @@ export function oscColor(code: number): TerminalQuery<OscResponse> {
  *  This survives SSH — the query goes through the pty, not the environment,
  *  so it identifies the *client* terminal even when TERM_PROGRAM isn't
  *  forwarded. Used to detect xterm.js for wheel-scroll compensation. */
+// XTVERSION は端末名とバージョンを問い合わせ、対応端末は DCS で名前を返す。
+// 非対応なら無視する。
+// 環境変数ではなく疑似端末を通るため、SSH が TERM_PROGRAM を転送していなくてもクライアント側の端末を特定できる。
+// ホイールスクロールの補正に必要な xterm.js の検出で使う。
 export function xtversion(): TerminalQuery<XtversionResponse> {
   return {
     request: csi('>0q'),
@@ -129,6 +158,8 @@ export function xtversion(): TerminalQuery<XtversionResponse> {
 
 /** OSC 7501 Program Status probe (OSC 7501 ; ? ST). A supporting terminal
  *  replies with OSC 7501 ; ? [: states=... : kinds=...] ST. */
+// OSC 7501 によるプログラム状態プロトコルの問い合わせ。
+// 対応端末は states や kinds の情報を含めうる OSC 7501 の応答を返す。
 export function programStatus(): TerminalQuery<OscResponse> {
   return {
     request: PROGRAM_STATUS_QUERY,
@@ -139,8 +170,11 @@ export function programStatus(): TerminalQuery<OscResponse> {
 }
 
 // -- Querier --
+// 問い合わせの送受信処理。
 
 /** Sentinel request sequence (DA1). Kept internal; flush() writes it. */
+// 終端の目印として送る DA1。
+// 内部に保持し、flush() が書き出す。
 const SENTINEL = csi('c');
 
 type Pending =
@@ -158,6 +192,8 @@ export class TerminalQuerier {
    * respond in order, so each flush() barrier only drains queries queued
    * before it — concurrent batches from independent callers stay isolated.
    */
+  // 問い合わせと終端の目印を送信順に並べるキュー。
+  // 端末が同じ順で応答するので、各 flush() ではその目印より前の問い合わせだけを完了させ、別の呼び出し側が同時に送った組と混ざらない。
   private queue: Pending[] = [];
 
   constructor(private stdout: NodeJS.WriteStream) {}
@@ -172,6 +208,10 @@ export class TerminalQuerier {
    * Never rejects; never times out on its own. If you never call flush()
    * and the terminal doesn't respond, the promise remains pending.
    */
+  // 問い合わせを送って応答を待つ。
+  // 到着した TerminalResponse が query.match に一致すればその応答を返す。
+  // 先に flush() の目印が届けば、端末が問い合わせを無視したので undefined を返す。
+  // 拒否も自動タイムアウトもなく、flush() を呼ばず端末も応答しなければ Promise は保留のまま。
   send<T extends TerminalResponse>(
     query: TerminalQuery<T>,
   ): Promise<T | undefined> {
@@ -187,6 +227,7 @@ export class TerminalQuerier {
   }
 
   /** Whether an incomplete OSC/DCS prefix belongs to an outstanding query. */
+  // 未完了の OSC や DCS の先頭部分が、応答待ちの問い合わせに属するかを調べる。
   expectsResponsePrefix(sequence: string): boolean {
     return this.queue.some(
       (pending) =>
@@ -207,6 +248,10 @@ export class TerminalQuerier {
    *
    * Safe to call with no pending queries — still waits for a round-trip.
    */
+  // 目印の DA1 を送り、その応答が来ると完了する。
+  // 到着時にまだ応答のない先行の問い合わせは非対応とみなして undefined で解決する。
+  // この区切りにより send() はタイムアウトを必要としない。
+  // 問い合わせが保留されていなくても呼ぶことができ、その場合も1往復を待つ。
   flush(): Promise<void> {
     return new Promise((resolve) => {
       this.queue.push({ kind: 'sentinel', resolve });
@@ -232,6 +277,13 @@ export class TerminalQuerier {
    *   concurrent queries in flight.
    * - Unsolicited responses (no match, no sentinel) are silently dropped.
    */
+  // App.tsx の processKeysInBatch が、stdin で解析した応答ごとに呼ぶ。
+  // まず保留中の問い合わせを先着順に調べ、最初に一致したものを完了する。
+  // DA1 の値を明示的に send(da1()) で求めた場合は DA1 が2つ送られるので、最初の応答はその問い合わせ、次は終端の目印に対応する。
+  // 一致する問い合わせがなく応答が DA1 なら、最初の保留中の目印を処理する。
+  // その手前までの未応答の問い合わせを非対応として undefined で解決し、対応する flush() に完了を通知する。
+  // 後ろにある別の問い合わせの組には触れない。
+  // 一致する問い合わせも目印もない、要求していない応答は通知せず破棄する。
   onResponse(r: TerminalResponse): void {
     const idx = this.queue.findIndex((p) => p.kind === 'query' && p.match(r));
     if (idx !== -1) {

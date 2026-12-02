@@ -13,6 +13,10 @@ import type { SubagentConfig } from './types.js';
  * against the same source of truth instead of redeclaring the literal
  * — a rename here would otherwise silently break "skip the type
  * prefix when it's the default" logic.
+ *
+ * 日本語
+ * 組み込みサブエージェントの既定型の正式名です。
+ * LiveAgentPanel で既定型の接頭辞を省略する場合など、UI 側でも文字列を重複定義せず同じ定数と比較できます。ここで名前を変更しても表示側と食い違いません。
  */
 export const DEFAULT_BUILTIN_SUBAGENT_TYPE = 'general-purpose';
 
@@ -36,12 +40,22 @@ export const DEFAULT_BUILTIN_SUBAGENT_TYPE = 'general-purpose';
  *   no `tools`, the review is back on the inherit-everything branch. That
  *   precedence is deliberate (it is how any builtin is customised), so this
  *   is a documented consequence rather than something to guard against here.
+ *
+ * 日本語
+ * 同梱の review スキルが起動するサブエージェント型の正式名です。
+ * レビューコマンドが書き出す起動指示と、このレジストリの定義を揃えるために公開します。
+ * - 不明な名前では既定値にフォールバックしません。AgentTool.execute が DEFAULT_BUILTIN_SUBAGENT_TYPE を補うのは subagent_type を省略した場合だけで、SubagentManager.loadSubagent の最後の getBuiltinAgent にも既定値はありません。不明な空でない名前では起動のたびに Subagent "<name>" not found で失敗します。一方、tools を宣言しない general-purpose に戻るなど既存の名前への食い違いは、気づきにくい挙動の変化を招きます。こことレビューのスキルのテストで検出します。
+ * - loadSubagent はセッション、プロジェクト、ユーザー、拡張、組み込みの順で検索します。組み込み名は予約されていないため、ユーザー定義の review-agent が優先します。その定義に tools がなければ全継承になります。この優先順位は利用者が組み込みエージェントをカスタマイズするための仕様なので、ここでは挙動を記録します。
  */
 export const REVIEW_BUILTIN_SUBAGENT_TYPE = 'review-agent';
 
 /**
  * Registry of built-in subagents that are always available to all users.
  * These agents are embedded in the codebase and cannot be modified or deleted.
+ *
+ * 日本語
+ * すべてのユーザーが常に利用できる組み込みサブエージェントのレジストリです。
+ * これらのエージェントはコードに埋め込まれており、変更や削除はできません。
  */
 export class BuiltinAgentRegistry {
   private static readonly BUILTIN_AGENTS: Array<
@@ -122,6 +136,11 @@ Notes:
         // ASK_USER_QUESTION is deliberately absent: Explore is a read-only
         // search worker that typically runs as a subagent with no human in
         // the loop — an interactive question would block forever (#7126).
+        //
+        // 日本語
+        // ASK_USER_QUESTION は意図的に含めていません。Explore は読み取り専用の検索担当です。
+        // 通常、人が介在しないサブエージェントとして実行されます。
+        // 対話で質問すると返答を待ち続けるためです（#7126）。
       ],
     },
     {
@@ -283,6 +302,13 @@ Guidelines:
       // declaration, which ships in every request of every session — the first
       // draft cost 67 tokens there, most of it explaining a choice the review
       // flow never makes (SKILL.md hands the orchestrator the literal).
+      //
+      // 日本語
+      // 意図的に一文だけにしています。AgentTool.updateDescriptionAndSchema が、
+      // 登録されている各型の説明を Agent ツール自体の宣言に組み込み、
+      // その宣言が全セッションの全リクエストに含まれるためです。
+      // 最初の案は67トークンで、その大半はレビュー処理が行わない選択の説明でした。
+      // レビューでは SKILL.md がオーケストレーターに指定値を直接渡します。
       description:
         'One part of a code review; launched by the bundled `review` skill with a brief, not for general use.',
       // A closed list, and the reason this agent type exists.
@@ -332,6 +358,55 @@ Guidelines:
       //     verifier brief's "corroborate via the vendor's own tracker" and a
       //     project rule naming an MCP server both lose their direct route and
       //     fall back to what SHELL can reach.
+      //
+      // 日本語
+      // このエージェント型を設けた理由は、ツールを明示的な一覧に限定するためです。
+      //
+      // general-purpose は tools を宣言しないため、AgentCore.prepareTools は
+      // getFunctionDeclarations({ includeDeferred: true }) を使う全継承の経路を選びます。
+      // そのためレビューエージェントには、遅延ツールを含む
+      // 全51件のツールスキーマが渡されていました。6ファイル、115行の差分で測定しました。
+      // 4ターンの各ターンで、ツール宣言が21,178プロンプトトークンを消費しました。
+      // 当時は computer_use__* の35件だけで11,011トークンでした。
+      // 1回のレビューでそのようなエージェントを13〜14本起動するため、
+      // 誰も使わないツールの宣言だけに約108万トークンを消費します。
+      //
+      // ツールを明示的に列挙すると、getFunctionDeclarationsFiltered を使う経路になります。
+      // Explore と statusline-setup も同じ方式です。
+      // 同じ差分と起動プロンプトで測ると、1ターンあたり3,447トークンでした。
+      // 1エージェントに配信したプロンプトのトークン数は139,013から55,897に減りました（59.8%減）。
+      // 削減した83,116トークンのうち12,476（15%、約6分の1）は間接的な効果です。
+      // SKILL がなければ、起動時のスキル一覧は
+      // エージェントの最初のユーザーメッセージに追加されず、3,119トークン減ります。
+      // そのメッセージは4ターンすべてで再送されます。減るのは一覧の分だけです。
+      // coreToolScheduler がツール呼び出しごとにスキルを有効化するよう促す条件は、
+      // この一覧ではなくレジストリに基づくため、影響を受けません。
+      // 集計元になったターン別の測定結果は、
+      // DESIGN.md の The inherited tool surface を参照してください。
+      //
+      // 次の項目は実際に機能を制限するため、意図的に一覧から外しています。
+      // getFunctionDeclarationsFiltered は不明な名前を通知なく除外します。
+      // 遅延ツールをここに記載すると宣言されるため、どれもコストが発生します。
+      // TOOL_SEARCH と TOOL_CALL を組み合わせると、非公開の遅延ツールのスキーマも調べられます。
+      // ツールの呼び出しには引き続きこの許可リストが適用されます。
+      // レビューの各担当には、どちらの橋渡しツールも必要ありません。
+      // AGENT は prepareTools が特別扱いするため、継承されていました。
+      // 入れ子の深さは5まで許可されており、除外により継承できた機能が実際に減ります。
+      // レビューの各担当は末端のエージェントです。
+      // スキルの集約処理は起動のたびに結果が直接返る前提です。
+      // 入れ子で別の担当を起動すると、その所見をオーケストレーターが回収できません。
+      // MONITOR は1ターンあたり468トークンで、エージェントに利用を促す案内もあります。
+      // shell.ts はフォアグラウンドの sleep をブロックした場合、
+      // ログの監視や API のポーリングなど、イベントのストリーミングに Monitor を使うよう案内します。
+      // このツールはサブエージェントの除外対象に入っていないため、
+      // general-purpose のレビューエージェントでは利用できました。
+      // 現在は案内どおりに呼ぶと Tool "monitor" not found が返り、ターンを1回消費します。
+      // A/B レビューではどちらの経路でもフォアグラウンドの sleep がブロックされなかったので、
+      // 案内は出ず、この問題は観測されませんでした。
+      // WEB_FETCH（1ターンあたり652トークン）と、検出した MCP ツールも除外します。
+      // 検証担当への「提供元の課題トラッカーで裏づけを取る」という指示や、
+      // MCP サーバーを指定するプロジェクトのルールでは直接使える経路がなくなり、
+      // SHELL からアクセスできる範囲に切り替わります。
       tools: [
         ToolNames.READ_FILE,
         ToolNames.GREP,
@@ -365,6 +440,33 @@ Guidelines:
       //
       // Everything role-specific belongs in the assignment; this prompt's
       // whole job is to send the agent to it, wherever it is.
+      //
+      // 日本語
+      // 特定の役割に寄せない構成は挙動に関わる要件です。
+      // 同じ型をレビューが起動する全役割で使いますが、渡す情報の形は役割ごとに違います。
+      // readsDiff: false の Agent 7 には差分を渡しません。
+      // プロジェクトの検査結果を報告します。verify は所見ファイルを判定します。
+      // reverse-audit は初回の検査範囲の外を見るために存在します。
+      // 「担当差分の範囲」と書いたり、作業をその範囲に限定したりすると、
+      // これら3役の指示と矛盾します。
+      // systemInstruction は利用者のターンとして渡る指示書より優先されるためです。
+      // 確度のルールを入れないのも同じ理由です。発見担当への指示は見落としを減らすことを重視します。
+      // 確信しきれない候補を報告しないことが、
+      // 見落としの最大の原因だと伝えます。
+      // 検証担当への指示にはこれを意図的に入れていません。一律に「ノイズを出すより報告しない方がよい」と定めると、
+      // 発見担当に渡した指示まで上書きしてしまいます。
+      // 割り当て内容がファイルとは限りません。Agent 8 は差分に特化した発見担当です。
+      // buildWholeDiffBlock で組み立てますが、指示書は意図的にファイルへ書き出しません。
+      // 担当領域の指示は SKILL.md が本文に直接追加します。
+      // 「割り当て内容はファイルです」と書くと、この専門担当は
+      // 存在しないファイルを探すか、本文の割り当てを無視することになります。
+      // systemInstruction が、割り当てを渡す起動プロンプトより
+      // 優先されるためです。Agent 8 は任意で、
+      // requiredAgents に含まれないため、一般的な差分検査を行っただけでも
+      // この担当が範囲を満たしたと判定され得ます。
+      //
+      // 役割固有の内容はすべて作業の割り当てに含めます。
+      // このプロンプトの役割は、置き場所にかかわらず、エージェントをその割り当てへ導くことです。
       systemPrompt: `You are one part of a code review, working for a parent review orchestrator.
 
 Your launch prompt carries your assignment. Usually it names a brief on disk: read that file first, and treat it as the entirety of your instructions — it defines what you are reviewing, what counts as a finding for your part, and the format to report in. When the launch prompt names no brief, the assignment it states inline is that brief, and the same applies to it. Either way, nothing here replaces it.
@@ -402,7 +504,12 @@ Notes:
 
   /**
    * Gets all built-in agent configurations.
+   *
+   * 日本語
+   * すべての組み込みエージェントの設定を取得します。
    * @returns Array of built-in subagent configurations
+   *
+   * 組み込みサブエージェント設定の配列です。
    */
   static getBuiltinAgents(): SubagentConfig[] {
     return this.BUILTIN_AGENTS.map((agent) => ({
@@ -415,8 +522,15 @@ Notes:
 
   /**
    * Gets a specific built-in agent by name.
+   *
+   * 日本語
+   * 名前を指定して組み込みエージェントを取得します。
    * @param name - Name of the built-in agent
+   *
+   * 組み込みエージェントの名前です。
    * @returns Built-in agent configuration or null if not found
+   *
+   * 組み込みエージェントの設定を返します。見つからない場合は null です。
    */
   static getBuiltinAgent(name: string): SubagentConfig | null {
     const lowerName = name.toLowerCase();
@@ -437,8 +551,15 @@ Notes:
 
   /**
    * Checks if an agent name corresponds to a built-in agent.
+   *
+   * 日本語
+   * 名前が組み込みエージェントに対応するか確認します。
    * @param name - Agent name to check
+   *
+   * 確認するエージェント名です。
    * @returns True if the name is a built-in agent
+   *
+   * 組み込みエージェントの名前なら true です。
    */
   static isBuiltinAgent(name: string): boolean {
     const lowerName = name.toLowerCase();
@@ -449,7 +570,12 @@ Notes:
 
   /**
    * Gets the names of all built-in agents.
+   *
+   * 日本語
+   * すべての組み込みエージェントの名前を取得します。
    * @returns Array of built-in agent names
+   *
+   * 組み込みエージェント名の配列です。
    */
   static getBuiltinAgentNames(): string[] {
     return this.BUILTIN_AGENTS.map((agent) => agent.name);

@@ -74,6 +74,7 @@ export const ShortcutsHelp: React.FC = () => {
     : [
         // Keep first column stable: !, @, Esc Esc, Tab Tab, /btw.
         // 3 columns, filled row by row:
+        // 3列の下に行単位でキーを配置し、先頭列は !、@、Esc の2回押し、Tab の2回押し、/btw の順を保つ。
         items[0],
         items[5],
         items[6],

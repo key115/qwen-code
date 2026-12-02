@@ -33,6 +33,7 @@ import { SHORTCUT_HINTS } from '../constants/shortcuts.js';
 import { figures } from '../utils/figures.js';
 
 // ─── Types ───────────────────────────────────────────────────────────────────
+// ─── 型 ───────────────────────────────────────────────────────────────────
 
 interface ConfigField {
   key: string;
@@ -49,17 +50,22 @@ export interface SkillDetailViewProps {
   onClose: () => void;
   onSave?: () => void;
   /** Warning from a tolerated load error (e.g. YAML fallback to simple parser) */
+  // 許容した読み込みエラーによる警告。
+  // YAML の解析を簡易パーサーに切り替えた場合など。
   loadWarning?: import('@qwen-code/core').ConfigLoadError;
 }
 
 // ─── Constants ──────────────────────────────────────────────────────────────
+// ─── 定数 ──────────────────────────────────────────────────────────────
 
 function buildConfigFields(skill: SkillDisplayInfo): ConfigField[] {
   // Shadowed skills cannot be toggled, edited, or deleted
+  // 優先順位の高い同名スキルに隠されたスキルは、切り替え、編集、削除ができない。
   if (skill.shadowedBy) {
     return [];
   }
   // Plugin skills are read-only — show no interactive fields
+  // プラグインのスキルは読み取り専用なので、操作可能なフィールドを表示しない。
   if (skill.source === 'plugin') {
     return [];
   }
@@ -90,6 +96,7 @@ function buildConfigFields(skill: SkillDisplayInfo): ConfigField[] {
 }
 
 // ─── Config Field Row ────────────────────────────────────────────────────────
+// 設定フィールドの行
 
 const ConfigFieldRow = ({
   field,
@@ -162,6 +169,7 @@ const ConfigFieldRow = ({
 };
 
 // ─── Main Component ─────────────────────────────────────────────────────────
+// ─── メインコンポーネント ─────────────────────────────────────────────────────────
 
 export function SkillDetailView({
   skill,
@@ -185,10 +193,12 @@ export function SkillDetailView({
     !skill.isBuiltin && skill.source !== 'plugin' && skill.source !== 'managed';
 
   // ─── Detail Operations ─────────────────────────────────────────────────────
+  // ─── 詳細画面の操作 ─────────────────────────────────────────────────────
 
   const handleToggleEnabled = useCallback(
     async (newEnabled: boolean) => {
       // Plugin skills are read-only — cannot toggle individually
+      // プラグインのスキルは読み取り専用で、個別には有効・無効を切り替えられない。
       if (skill.source === 'plugin') return;
       if (skill.source === 'managed') {
         await config.setManagedSkillEnabled(skill.name, newEnabled);
@@ -242,6 +252,7 @@ export function SkillDetailView({
       await safeDeleteSkill(skill.location);
     } catch {
       // Directory may already be gone
+      // ディレクトリは既に削除されている場合がある。
     }
 
     await config.reloadSkills();
@@ -249,6 +260,7 @@ export function SkillDetailView({
   }, [skill, config, onClose, canModify]);
 
   // ─── Keyboard Handler ─────────────────────────────────────────────────────
+  // ─── キー入力の処理 ─────────────────────────────────────────────────────
 
   const actionHandlers = useMemo<Record<string, ActionHandler>>(
     () => ({
@@ -348,6 +360,7 @@ export function SkillDetailView({
   );
 
   // ─── Render ───────────────────────────────────────────────────────────────
+  // ─── 描画 ───────────────────────────────────────────────────────────────
 
   const sourceLabel =
     skill.source === 'managed'

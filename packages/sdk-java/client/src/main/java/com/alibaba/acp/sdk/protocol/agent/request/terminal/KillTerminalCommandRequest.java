@@ -21,6 +21,7 @@ public class KillTerminalCommandRequest extends Request<KillTerminalCommandReque
         private String terminalId;
 
         // Getters and setters
+        // ゲッターとセッター
         public String getSessionId() {
             return sessionId;
         }

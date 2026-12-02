@@ -136,6 +136,7 @@ describe('WebFetch source cleanup', () => {
         });
         expect(await fs.readFile(external, 'utf8')).toBe('external');
         // Even the tmp directory itself must not redirect the scan.
+        // tmp ディレクトリ自体からも探索先を変更できないようにする。
         await fs.rename(path.join(root, 'tmp'), path.join(root, 'saved-tmp'));
         await fs.symlink(path.join(root, 'saved-tmp'), path.join(root, 'tmp'));
         expect(await cleanupWebFetchSources(root, now)).toMatchObject({

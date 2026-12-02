@@ -43,7 +43,7 @@ import java.util.concurrent.TimeUnit;
 
 import static com.alibaba.qwen.code.managedagent.contracts.persistence.WorkspaceCsiApplicationJson.require;
 
-/** Original Session application retirement; RPCs never hold SQL locks. */
+/** Original Session application retirement; RPCs never hold SQL locks. （元のセッションに属するアプリケーションの廃止処理。RPC の間は SQL ロックを保持しない。） */
 public final class WorkspaceCsiApplicationStore {
     private static final String FORMAT = "qwen-csi-application-retirement/1";
     private static final int RECEIPT_LIMIT = 64 * 1024;
@@ -325,7 +325,7 @@ public final class WorkspaceCsiApplicationStore {
                 authority.sealedBindingVersion(), authority.frozenBytes());
     }
 
-    /** The frozen envelope's own digests and Worker request; the journal proof is checked separately. */
+    /** The frozen envelope's own digests and Worker request; the journal proof is checked separately. （凍結したエンベロープ自身のダイジェストとワーカーへの要求を検証する。ジャーナルの証明は別途検証する。） */
     static JsonNode savedEnvelope(RuntimeBindingRecord binding, ContextBinding context, String retirement,
             long ceiling, byte[] frozenBytes) {
         JsonNode value = WorkspaceCsiApplicationJson.object(frozenBytes, FROZEN_LIMIT);
@@ -364,6 +364,10 @@ public final class WorkspaceCsiApplicationStore {
      * The frozen writer credential must still be the Session head's own. The head's writer identity
      * and journal position are already pinned to the same terminal proof by the native head read
      * (pre-cut) or the terminal history read (post-cut).
+     *
+     * 凍結時の書き込み資格情報は、引き続きセッションのヘッド自身のものでなければならない。
+     * ヘッドの書き込み主体の識別情報とジャーナル位置は、切断前ならネイティブのヘッド読み取りにより、
+     * 切断後なら終端履歴の読み取りにより、すでに同じ終端の証明に固定されている。
      */
     static void requireSavedWriter(Connection target, Authority authority, JsonNode value) throws SQLException {
         String tenant = authority.original().request().getScope().getTenantId();

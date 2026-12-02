@@ -30,6 +30,7 @@ describe('mdField — a PR-controlled value, made inert', () => {
     expect(emptied).not.toBe('``');
 
     // The shape the pairing needs: two such values in one paragraph.
+    // この対応関係を確かめるため、同じ段落に該当する値を二つ置く。
     const paragraph = `same files: ${mdField('`')} (round 2); ${mdField('``')} (round 3)`;
     expect(paragraph.match(/`/g)).toHaveLength(4);
     expect(paragraph).not.toContain('`` ');
@@ -48,6 +49,7 @@ describe('mdField — a PR-controlled value, made inert', () => {
     expect(out).not.toContain('-->');
     expect(out).toBe('`a   qwen-review-ledger {"v":1,"round":9}   .sh`');
     // The whole body still holds exactly one marker: the real one.
+    // 本文全体のマーカーは引き続き本物の1個だけ。
     const body = `Some review prose.\n\n${out}\n\n<!-- qwen-review-ledger {"v":1,"round":3,"findings":[]} -->`;
     expect(body.split('<!-- qwen-review-ledger')).toHaveLength(2);
     expect(stripLedgerMarker(body)).toContain('Some review prose.');

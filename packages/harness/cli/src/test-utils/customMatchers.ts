@@ -13,6 +13,7 @@ import stripAnsi from 'strip-ansi';
 import type { TextBuffer } from '../ui/components/shared/text-buffer.js';
 
 // RegExp to detect invalid characters: backspace, and ANSI escape codes
+// バックスペースと ANSI エスケープコードを不正な文字として検出する正規表現。
 // eslint-disable-next-line no-control-regex
 const invalidCharsRegex = /[\b\x1b]/;
 
@@ -71,9 +72,11 @@ export async function toMatchSvgSnapshot(
   const svgFilePath = path.join(svgDir, svgFileName);
 
   // Assert the text matches standard snapshot, stripping ANSI for stability
+  // ANSI を取り除いて比較を安定させ、テキストが標準スナップショットと一致することを検証する。
   expect(stripAnsi(textContent)).toMatchSnapshot();
 
   // Assert the SVG matches the file snapshot
+  // SVG がファイルスナップショットと一致することを検証する。
   await expect(svgContent).toMatchFileSnapshot(svgFilePath);
 
   return { pass: true, message: () => '' };
@@ -90,7 +93,7 @@ function toHaveOnlyValidCharacters(this: Assertion, buffer: TextBuffer) {
     if (line.includes('\n')) {
       pass = false;
       invalidLines.push({ line: i, content: line });
-      break; // Fail fast on newlines
+      break; // Fail fast on newlines （改行があれば直ちに失敗させる。）
     }
     if (invalidCharsRegex.test(line)) {
       pass = false;
@@ -102,7 +105,7 @@ function toHaveOnlyValidCharacters(this: Assertion, buffer: TextBuffer) {
     pass,
     message: () =>
       `Expected buffer ${isNot ? 'not ' : ''}to have only valid characters, but found invalid characters in lines:\n${invalidLines
-        .map((l) => `  [${l.line}]: "${l.content}"`) /* This line was changed */
+        .map((l) => `  [${l.line}]: "${l.content}"`) /* This line was changed（この行は変更された。） */
         .join('\n')}`,
     actual: buffer.lines,
     expected: 'Lines with no line breaks, backspaces, or escape codes.',
@@ -116,6 +119,7 @@ expect.extend({
 } as any);
 
 // Extend Vitest's `expect` interface with the custom matcher's type definition.
+// 独自マッチャーの型定義を追加して Vitest の `expect` インターフェースを拡張する。
 declare module 'vitest' {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any, @typescript-eslint/no-empty-object-type
   interface Assertion<T = any> extends CustomMatchers<T> {}

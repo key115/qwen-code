@@ -41,7 +41,7 @@ import { ToolContainer } from './ToolContainer.js';
 import { INDENT, FoldLevel } from '../../constants/messageLayout.js';
 import { getBorderStyle } from '../../utils/borderStyles.js';
 
-const PAYLOAD_BORDER_CHROME_WIDTH = 4; // paddingX=1 (2 cols) + borders (2 cols)
+const PAYLOAD_BORDER_CHROME_WIDTH = 4; // paddingX=1 (2 cols) + borders (2 cols)（paddingX=1 の左右の余白（計 2 列）と枠線（計 2 列）を合わせる。）
 const PAYLOAD_SCROLL_GUTTER = 4;
 const PAYLOAD_MAX_WIDTH = 120 + PAYLOAD_SCROLL_GUTTER;
 const ERROR_SUMMARY_MAX_LENGTH = 60;
@@ -55,10 +55,13 @@ interface DenseToolMessageProps extends IndividualToolCallDisplay {
 
 interface ViewParts {
   // brief description of action
+  // 操作の短い説明。
   description?: React.ReactNode;
   // result summary or status text
+  // 結果の概要または状態を表す文言。
   summary?: React.ReactNode;
   // detailed output, e.g. diff or command output
+  // 差分やコマンドの出力などの詳細。
   payload?: React.ReactNode;
   isTruncated?: boolean;
 }
@@ -227,6 +230,7 @@ function buildFileDiffViewParts(
     : theme.border.default;
 
   // Always show diff stats if available, using neutral colors for rejected
+  // 差分の集計があれば常に表示し、拒否された場合は中立色を使う。
   const showDiffStat = !!diff.diffStat;
 
   const description = (
@@ -396,6 +400,7 @@ export const DenseToolMessage: React.FC<DenseToolMessageProps> = (props) => {
   const isExpanded = isExpandedInContext?.(callId) ?? false;
 
   // Unified File Data Extraction (Safely bridge resultDisplay and confirmationDetails)
+  // ファイル情報の取り出し方を統一し、resultDisplay と confirmationDetails の両方を安全に扱う。
   const diff = useMemo((): FileDiff | undefined => {
     if (isFileDiff(resultDisplay)) return resultDisplay;
     if (confirmationDetails?.type === 'edit') {
@@ -413,8 +418,10 @@ export const DenseToolMessage: React.FC<DenseToolMessageProps> = (props) => {
   }, [resultDisplay, confirmationDetails]);
 
   // State-to-View Coordination
+  // 状態に応じて表示を組み立てる。
   const viewParts = useMemo((): ViewParts => {
     // View parts capture semantic colors, including those read by the builders.
+    // 表示を構成する各部分は、組み立て処理が参照するものも含めて用途別の色を取り込む。
     void themeRevision;
     if (diff) {
       return buildFileDiffViewParts(
@@ -450,6 +457,8 @@ export const DenseToolMessage: React.FC<DenseToolMessageProps> = (props) => {
       const text = resultDisplay.replace(/\n/g, ' ');
       // When fully expanded, show complete error text in summary (no payload needed).
       // When collapsed, truncate long text in summary and put full text in payload.
+      // 全展開時はエラー全文を概要に表示するので、結果本文は不要。
+      // 折りたたみ時は長い文を概要では省略し、全文は結果本文に置く。
       const isLong = text.length > ERROR_SUMMARY_MAX_LENGTH;
       const showFull = isFullyExpanded || !isLong;
       const displayText = showFull
@@ -524,6 +533,8 @@ export const DenseToolMessage: React.FC<DenseToolMessageProps> = (props) => {
   const hasNonDiffPayload = !!viewParts.payload;
   // Whether the payload area is eligible to render — actual visibility
   // further depends on isExpanded/diffLines for the diff-in-ASB path.
+  // 結果本文を描画できる条件。
+  // ASB で差分を表示する場合、実際に表示するかはさらに isExpanded と diffLines に依存する。
   const isPayloadEligible =
     !!diff || (hasNonDiffPayload && isFullyExpanded) || !!outputFile;
 
@@ -534,6 +545,7 @@ export const DenseToolMessage: React.FC<DenseToolMessageProps> = (props) => {
   );
 
   // Show expand hint when there's expandable content and it's collapsed.
+  // 展開可能な内容が折りたたまれている場合に、展開の案内を表示する。
   const hasCollapsedDiffPayload =
     !!diff &&
     !isFullyExpanded &&
@@ -564,6 +576,7 @@ export const DenseToolMessage: React.FC<DenseToolMessageProps> = (props) => {
   const summaryRow = summary ? (
     diff ? (
       // Diff summary contains <Box> components, so wrap in <Box> instead of <Text>
+      // 差分の概要には Box コンポーネントがあるため、Text の代わりに Box で囲む。
       <Box flexDirection="row">
         {summary}
         {expandHint}

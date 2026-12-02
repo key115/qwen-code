@@ -15,12 +15,17 @@ final class WorkspaceMigrationAdmission {
 
     static void lockTenant(JdbcTemplate jdbc, String tenant) {
         // A zero statement timeout is unlimited, the historical shape.
+        // 従来どおり、ステートメントのタイムアウトが 0 なら無制限とする。
         lockTenant(jdbc, tenant, 0);
     }
 
-    /** Bounded variant for per-turn admissions: fails instead of out-waiting the caller (#13800). */
+    /** Bounded variant for per-turn admissions: fails instead of out-waiting the caller (#13800).
+     * ターン単位の受付向けの時間制限付き版。呼び出し元の期限を過ぎるまで待たず、失敗を返す
+     * （#13800）。
+     */
     static void lockTenant(JdbcTemplate jdbc, String tenant, int timeoutSeconds) {
         // Fence installation and admission share this lock before any Session lock.
+        // フェンスの設定と受付は、どのセッションロックよりも先にこの共通ロックを取る。
         jdbc.execute((ConnectionCallback<Void>) connection -> {
             JdbcRuntimeBindingRepository.lockPlacementDomain(connection, tenant, timeoutSeconds);
             return null;
@@ -35,6 +40,10 @@ final class WorkspaceMigrationAdmission {
     // which locks the alias record and then the primary record, as Runtime
     // binding creation, execution membership and journal commits do. Taking
     // the primary record first deadlocked with them (#16320).
+    // ロック句を指定した場合は (tenant_id, storage_id) を通じてストレージ行をロックする。その結果、
+    // Runtime バインディングの作成、実行の所属登録、ジャーナルコミットと同じく、別名レコードから主
+    // レコードの順にロックする。先に主レコードを取るとこれらの処理との間でデッドロックしていた
+    // （#16320）。
     private static String owner(JdbcTemplate jdbc, String tenant, String storage, String lock) {
         var rows = jdbc.query("SELECT tenant_id, storage_id, fence_operation_id FROM ma_storage"
                 + " WHERE tenant_id = ? AND storage_id = ?" + lock, (row, index) -> WorkspaceOperations.values(
@@ -120,6 +129,9 @@ final class WorkspaceMigrationAdmission {
                         // A registration this build cannot decode cannot prove that
                         // the mount is safe. Refuse the admission with the stable
                         // Workspace verdict instead of leaking a mapper 400/500.
+                        // このビルドで登録内容をデコードできなければ、マウントが安全であることを証明できない。
+                        // マッパーの 400 や 500 をそのまま表に出さず、Workspace で取り決めた判定で受付を拒否
+                        // する。
                         throw WorkspaceExecutionStore.unavailable();
                     }
                     if (!registered.storageKind().equals(row.getString("storage_kind"))
@@ -157,6 +169,7 @@ final class WorkspaceMigrationAdmission {
             return " FOR UPDATE";
         }
         // H2 has no shared-lock syntax; MySQL admissions must retain a current read.
+        // H2 には共有ロックの構文がない。MySQL の受付では最新の状態を読む方式を維持する必要がある。
         Boolean h2 = jdbc.execute((ConnectionCallback<Boolean>) connection ->
                 "H2".equals(connection.getMetaData().getDatabaseProductName()));
         return Boolean.TRUE.equals(h2) ? " FOR UPDATE" : " FOR SHARE";
@@ -170,7 +183,10 @@ final class WorkspaceMigrationAdmission {
         requireOpen(jdbc, tenant, sessionStorage(jdbc, tenant, session, workspace));
     }
 
-    /** Read-only admission of a Session's storage: shared on MySQL; never followed by a write to these rows. */
+    /** Read-only admission of a Session's storage: shared on MySQL; never followed by a write to these rows.
+     * セッションのストレージに対する読み取り専用の受付。MySQL では共有ロックを使い、
+     * この後にこれらの行へ書き込むことはない。
+     */
     static void requireSessionOpenForAdmission(JdbcTemplate jdbc, String tenant, String session) {
         requireOpenForAdmission(jdbc, tenant, sessionStorage(jdbc, tenant, session, null));
     }

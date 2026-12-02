@@ -43,6 +43,9 @@ impl Tool for GetConfigTool {
         // Resolve effective values for the CALLING session: a named session
         // sees its own override layered over the global; the anonymous session
         // (absent `_session_id`) sees the raw global — today's behavior.
+        // 呼び出し元のセッションに対する実効値を求める。名前付きセッションでは
+        // グローバル設定に自身の上書きを重ね、匿名セッション
+        // （`_session_id` なし）では従来どおりグローバル値そのものを返す。
         let session_id = args.opt_str("_session_id");
         let max_image_dimension = {
             let cfg = self.state.config.read().unwrap();
@@ -55,6 +58,11 @@ impl Tool for GetConfigTool {
         // cursor tools use (cursor_id > _session_id > "default"); fall back to
         // the seeded "default" cursor when this session hasn't materialised its
         // own cursor yet, and finally to `true` (the overlay default).
+        // 呼び出し元のセッション自身のカーソルの有効状態を返す。HashMap.first() では
+        // どれになるか決まらないので、クリックやカーソルツールと同じキーの
+        // 優先順位（cursor_id、_session_id、「default」の順）で解決する。
+        // セッション独自のカーソルがまだなければ初期登録の「default」を
+        // 使い、それもなければオーバーレイの既定値 `true` を使う。
         let cursor_key = super::cursor_tools::resolve_cursor_key(&args);
         let cursor_enabled = self
             .state
@@ -67,6 +75,10 @@ impl Tool for GetConfigTool {
         // backend is initialised once at startup. Read fresh so the
         // response reflects whatever set_config (or a direct JSON edit)
         // last wrote.
+        // PiP バックエンドは起動時に一度だけ初期化されるため、
+        // 設定値はファイルだけにあり、DriverConfig にはない。
+        // set_config または JSON の直接編集による最新の
+        // 変更を返せるよう、ファイルを読み直す。
         let (pip_enabled, pip_geometry) = pip_preview::read_pip_keys_from_file();
         ToolResult::text("cua-driver-rs configuration").with_structured(serde_json::json!({
             "version": env!("CARGO_PKG_VERSION"),
@@ -74,10 +86,16 @@ impl Tool for GetConfigTool {
             // preflight can prove that the installed, TCC-authorized
             // daemon came from the requested commit rather than merely
             // sharing its package version.
+            // メンテナー向け E2E ビルドはコンパイル時にこの値を
+            // 設定する。事前検査で、インストール済みで TCC の許可を
+            // 受けたデーモンが、単にパッケージのバージョンが同じだけで
+            // なく、指定のコミットからビルドされたことを確かめられる。
             "source_sha": option_env!("CUA_DRIVER_SOURCE_SHA"),
             "platform": "macos",
             // capture_mode is deprecated; capture_scope is retired from
             // persistent config. Actions select a target per call.
+            // capture_mode は非推奨。capture_scope は永続設定から
+            // 削除されており、各操作は呼び出しごとに対象を選ぶ。
             "max_image_dimension": max_image_dimension,
             "agent_cursor": {
                 "enabled": cursor_enabled,

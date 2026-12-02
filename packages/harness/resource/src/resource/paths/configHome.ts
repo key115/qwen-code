@@ -7,6 +7,8 @@
 
 // Hosts inject `homeDir` through options; this fallback must not reach into
 // @qwen-code/core, which would invert the dependency direction.
+// ホストはオプションで `homeDir` を渡す。ここでの代替処理は
+// @qwen-code/core を参照しない。依存の向きが逆転するため。
 // oxlint-disable-next-line no-restricted-imports
 import { homedir } from 'node:os';
 import { resolve } from 'node:path';

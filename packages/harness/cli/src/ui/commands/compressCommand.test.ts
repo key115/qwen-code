@@ -131,6 +131,8 @@ describe('compactCommand', () => {
     // orchestrator's `onCompactionPersisted` callback, not by compressCommand
     // itself — so we no longer expect addItem here on the success path.
     // compressCommand only handles the internal pending marker + error rows.
+    // 最終行の「Conversation compacted …」は圧縮を管理する側の onCompactionPersisted コールバックが追加するため、正常時に compressCommand から addItem が呼ばれることは期待しない。
+    // compressCommand が扱うのは、処理中を示す内部の印とエラー行だけ。
     expect(context.ui.addItem).not.toHaveBeenCalled();
 
     expect(context.ui.setPendingItem).toHaveBeenNthCalledWith(2, null);

@@ -11,6 +11,18 @@
 //! nodes accepted by the shared [`is_indexable`] capability predicate.
 //! `perform_action`, `set_value`, and `get_element_bounds` index into that same
 //! ordered set.
+//!
+//! atspi クレート（zbus）を介して、D-Bus 上の AT-SPI を直接利用する。
+//!
+//! 以前は Python のサブプロセスを介して pyatspi を呼んでいた。
+//! 現在は実行時に Python、pyatspi、GObject Introspection の型ライブラリを必要としない。
+//! zbus の呼び出しは非同期なので、公開関数は共通の小さな Tokio ランタイムで block_on を使う。
+//! 呼び出し元はすでに tokio::task::spawn_blocking の中にいるため、ここで待機できる。
+//!
+//! 要素のインデックスは walk_tree の Markdown と対応する。
+//! 対象アプリケーションのウィンドウを深さ優先で親から子へたどり、
+//! 共通の is_indexable 判定を満たすノードだけに順番に番号を付ける。
+//! perform_action、set_value、get_element_bounds も同じ順序の要素を参照する。
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -27,18 +39,32 @@ use super::{AtspiIdentity, AtspiNode};
 
 /// Per-call D-Bus timeout: a single unresponsive accessible (common in large,
 /// lazily-built trees like Chromium's) must not stall the whole walk.
+///
+/// D-Bus の呼び出し 1 回あたりの制限時間。
+/// Chromium のように必要になってから大きなツリーを構築する場合でも、
+/// 一つのアクセシブルオブジェクトの応答待ちで探索全体を止めない。
 const CALL_TIMEOUT: Duration = Duration::from_secs(3);
 /// Overall budget for one tree walk / operation.
+///
+/// ツリーの探索または操作 1 回に使える時間の上限。
 pub(super) const OP_TIMEOUT: Duration = Duration::from_secs(25);
 /// Startup may run before `serve` binds its socket or MCP reads stdin. A
 /// reachable but wedged accessibility bus must not hold either entry point
 /// forever. The worker is deliberately left running after this readiness
 /// budget so a late registry reply can still establish the process-lifetime
 /// listener.
+///
+/// 初期化は serve がソケットをバインドする前や、MCP が標準入力を読む前に始まることがある。
+/// アクセシビリティバスに接続できても応答が止まっていれば、両方の起動処理が際限なく待たされる。
+/// 準備完了を待つ期限が過ぎてもワーカーは動き続けるので、
+/// 遅れてレジストリが応答すればプロセス終了まで使うリスナーを登録できる。
 const LISTENER_STARTUP_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Run `fut` with [`CALL_TIMEOUT`]; `None` on timeout so the caller can skip
 /// the node and keep walking rather than blocking forever.
+///
+/// fut を CALL_TIMEOUT まで待つ。
+/// 期限切れなら None を返し、呼び出し元はそのノードを飛ばして探索を続けられる。
 async fn call<T>(fut: impl std::future::Future<Output = T>) -> Option<T> {
     tokio::time::timeout(CALL_TIMEOUT, fut).await.ok()
 }
@@ -61,6 +87,19 @@ async fn before_snapshot_deadline<T>(
 /// entry point so a modal/wedged app can never hang the caller (the daemon, an
 /// MCP client) past OP_TIMEOUT (#1936). Input callers preserve dispatch state
 /// across that timeout so an unanswered write cannot trigger another input.
+///
+/// ランタイム上で AT-SPI の操作 work を実行する。
+/// 待つのは OP_TIMEOUT まで。
+///
+/// 個々のインターフェース呼び出しには call の制限時間が
+/// あり、app_for_pid と collect_visited にも期限がある。
+/// ただし write_into_editable の EditableText への書き込みや app_for_pid の
+/// プロキシ作成など、内部のすべての await に期限があるわけではない。
+/// アプリがモーダルダイアログで入力を占有すると、一部の応答はいつまでも戻らない。
+/// 同じ制限をすでに設けている walk_tree に倣い、ほかの公開関数でも
+/// デーモンや MCP クライアントの待ち時間を OP_TIMEOUT 以内に収める（#1936）。
+/// 入力の呼び出し元は期限切れでも送信済みかどうかを保持し、
+/// 書き込みの応答がないだけで二重入力しないようにする。
 fn bounded<T>(
     work: impl std::future::Future<Output = Result<T>>,
     on_timeout: impl FnOnce() -> Result<T>,
@@ -103,6 +142,9 @@ pub(crate) fn input_was_dispatched(error: &anyhow::Error) -> bool {
 /// Emit a one-line diagnostic to stderr when `CUA_ATSPI_DEBUG` is set. The
 /// driver's stderr is surfaced in the test logs, so this is how we see what the
 /// native walk actually found in CI.
+///
+/// CUA_ATSPI_DEBUG が設定されているときだけ診断を標準エラーに 1 行出す。
+/// ドライバーの標準エラーはテストログにも出るので、CI で実際に何を検出したかを確認できる。
 fn dbg_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("CUA_ATSPI_DEBUG").is_some())
@@ -114,6 +156,8 @@ macro_rules! dlog {
 }
 
 /// Shared multi-threaded Tokio runtime for the blocking AT-SPI entry points.
+///
+/// 同期型の AT-SPI 公開関数で共有するマルチスレッドの Tokio ランタイム。
 fn runtime() -> &'static tokio::runtime::Runtime {
     static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     RT.get_or_init(|| {
@@ -131,6 +175,10 @@ static SHARED_CONNECTION: tokio::sync::OnceCell<AccessibilityConnection> =
 /// Keep one AT-SPI connection and registry registration alive for the daemon
 /// lifetime. WebKitGTK only publishes its WebProcess accessibility subtree
 /// while the registry reports an interested listener.
+///
+/// デーモンが動いている間、一つの AT-SPI 接続とレジストリへの登録を維持する。
+/// WebKitGTK が WebProcess のアクセシビリティサブツリーを公開する
+/// のは、対象イベントのリスナーがレジストリに登録されている間だけ。
 async fn shared_connection() -> Result<&'static AccessibilityConnection> {
     SHARED_CONNECTION
         .get_or_try_init(|| async {
@@ -147,6 +195,9 @@ async fn shared_connection() -> Result<&'static AccessibilityConnection> {
 
 /// Establish the process-lifetime listener before accessibility-aware apps are
 /// launched. Idempotent; later calls reuse the same connection.
+///
+/// アクセシビリティ対応アプリの起動前に、プロセスの存続中使うリスナーを登録する。
+/// 繰り返し呼んでも同じ接続を再利用する。
 pub fn ensure_listener_active() -> Result<()> {
     wait_for_listener_startup(LISTENER_STARTUP_TIMEOUT, || {
         runtime().block_on(async { shared_connection().await.map(|_| ()) })
@@ -256,11 +307,18 @@ mod listener_startup_tests {
 
 /// A node discovered during the pre-order walk, with its proxy retained so the
 /// per-index operations can act on it without re-walking the tree.
+///
+/// 親から順に探索して見つけたノード。
+/// 対応するプロキシを保持し、後でインデックスを指定した
+/// 操作をするときにツリーをたどり直さずに済むようにする。
 struct Visited<'a> {
     depth: usize,
     role: String,
     /// Display text: the accessible `name`, or — for editable/text widgets that
     /// expose no name — the Text-interface content (where typed text lives).
+    ///
+    /// 表示用の文字列にはアクセシブル名 name を使う。
+    /// 名前のない編集欄やテキストウィジェットには、入力した文字が入る Text インターフェースの内容を使う。
     name: String,
     value: Option<String>,
     checked: Option<bool>,
@@ -274,12 +332,21 @@ struct Visited<'a> {
     focused: bool,
     /// True when an ancestor is a web document (e.g. role "document web"),
     /// i.e. this node is page content rather than browser chrome.
+    ///
+    /// 祖先に「document web」などのウェブ文書があれば真。
+    /// ブラウザーの操作部とページ本文を区別する。
     in_web_doc: bool,
     /// Position of the application top-level (frame/window) this node descends
     /// from, in `app.get_children()` order. AT-SPI exposes one application per
     /// process, so a multi-window app publishes every window's controls in one
     /// tree; this is what lets a caller that named an exact native window prove
     /// which of those windows a node actually lives in.
+    ///
+    /// このノードが属するアプリケーションのトップレベル要素
+    /// （フレームまたはウィンドウ）が app.get_children() で返る順番。
+    /// AT-SPI はプロセスごとに一つのアプリケーションを公開し、
+    /// 複数ウィンドウのコントロールも同じツリーに含める。
+    /// ネイティブウィンドウを指定された場合、この番号からノードがどのウィンドウに属すかを確認できる。
     frame_ordinal: usize,
     identity: Option<AtspiIdentity>,
     acc: AccessibleProxy<'a>,
@@ -321,6 +388,10 @@ impl WalkStatus {
 /// Role names that denote embedded web/document content. An editable beneath
 /// one of these is page content (the field a user means when typing into a
 /// background browser) rather than browser chrome like the address bar.
+///
+/// 埋め込まれたウェブコンテンツや文書を示すロール名。
+/// 配下の編集欄はページの一部なので、バックグラウンドのブラウザーへの
+/// 入力で、アドレスバーなどのブラウザー操作部と区別できる。
 fn is_document_role(role: &str) -> bool {
     let r = role.to_ascii_lowercase();
     r.contains("document") || r == "embedded"
@@ -350,6 +421,15 @@ fn is_web_process_bus(name: &str) -> bool {
 /// be walked and written without killing the app. Other toolkits are
 /// unaffected (they already tolerate `GetAll`), and the sub-interface proxies
 /// from `proxies()` already use `CacheProperties::No`.
+///
+/// ツリー内の任意のバス名とパスから AccessibleProxy を作る。
+/// 宛先とパスには所有権のある String を使うので BusName と ObjectPath の
+/// 生存期間は 'static になり、プロキシが借用するのは接続だけ。
+///
+/// Qt 5 の AT-SPI ブリッジとの互換性を保つため、cache_properties(No) で
+/// プロパティのキャッシュを無効にし、必要なプロパティを個別に取得する。
+/// これは動作上の要件であり、Qt 6 などほかのツールキットにも同じ設定を使える。
+/// proxies() が返す個別インターフェースのプロキシもすでに CacheProperties::No を使用している。
 async fn accessible_for<'a>(
     conn: &'a AccessibilityConnection,
     oref: &RawObjectRef,
@@ -369,6 +449,11 @@ async fn accessible_for<'a>(
 /// WebKitGTK uses its well-known WebProcess name for the embedded web tree.
 /// Keep the wire values as strings while walking so zbus does not reject that
 /// validly addressable well-known name before we can call it.
+///
+/// AT-SPI では (so) のオブジェクト参照に一意のバス名を使うとされているが、
+/// WebKitGTK の埋め込みウェブツリーは WebProcess の既知のバス名を使う。
+/// D-Bus 上では有効なその名前を zbus が呼び出し前に
+/// 拒まないよう、探索中は受信した値を文字列として保持する。
 #[derive(Clone, Debug)]
 struct RawObjectRef {
     name: String,
@@ -427,6 +512,10 @@ async fn raw_children(
 /// `UniqueName`. WebKitGTK's embedded WebProcess exposes a well-known name
 /// containing a UUID; D-Bus can address it, but the stricter AT-SPI wrapper
 /// rejects it as an invalid unique name.
+///
+/// 子を 1 件読み込む際に、バス名を UniqueName としてデシリアライズしない。
+/// WebKitGTK の埋め込み WebProcess は UUID を含む既知の名前を公開する。
+/// D-Bus ならその宛先に通信できるが、AT-SPI ラッパーでは一意名として検証されて拒まれる。
 async fn raw_child(
     conn: &atspi::zbus::Connection,
     oref: &RawObjectRef,
@@ -451,6 +540,8 @@ async fn raw_child(
 }
 
 /// Resolve the process id behind an application accessible's D-Bus name.
+///
+/// アプリケーションのアクセシブルオブジェクトの D-Bus 名からプロセス ID を調べる。
 async fn pid_of(
     dbus: &atspi::zbus::fdo::DBusProxy<'_>,
     oref: &atspi::ObjectRefOwned,
@@ -463,6 +554,11 @@ async fn pid_of(
 /// a later registration with a real child tree to win. Some Qt processes
 /// publish an empty application object before their populated one (#2678,
 /// #2706).
+///
+/// 最初に一致したアプリケーションを互換性のための予備候補として残し、
+/// 後から実際の子ツリーを持つ登録が見つかった場合はそちらを優先する。
+/// Qt のプロセスによっては、子のあるアプリケーションオブジェクトの
+/// 前に空のものを公開する（#2678、#2706）。
 struct ApplicationSelection<T> {
     target_pid: u32,
     fallback: Option<T>,
@@ -486,6 +582,11 @@ impl<T> ApplicationSelection<T> {
     /// ambiguous registry instead of silently choosing whichever entry sorted
     /// first. The first childless candidate remains the compatibility fallback
     /// for applications that genuinely expose no top-level accessibles.
+    ///
+    /// PID が完全一致し、子を持つ候補をすべて保持する。
+    /// これにより、登録が曖昧なときは並び順で先頭を選ばずに済む。
+    /// トップレベルのアクセシブルオブジェクトを実際に
+    /// 公開しないアプリに備えて、子のない最初の候補は予備として残す。
     fn consider_matching(&mut self, candidate: T, has_children: bool) {
         if has_children {
             self.populated.push(candidate);
@@ -504,6 +605,8 @@ impl<T> ApplicationSelection<T> {
 }
 
 /// Locate the application accessible whose backing process is `pid`.
+///
+/// プロセス ID が pid のアプリケーションに対応するアクセシブルオブジェクトを探す。
 async fn app_for_pid<'a>(
     conn: &'a AccessibilityConnection,
     pid: u32,
@@ -516,6 +619,12 @@ async fn app_for_pid<'a>(
     // type_text hang on real apps (#1936). Bound each step with CALL_TIMEOUT and
     // skip/return instead of stalling — for type_text this returns fast so the
     // tool falls back to XTEST, which still types into the focused dialog field.
+    // アプリのメインループが D-Bus を処理していない間は、ここでの AT-SPI の各往復が応答待ちになる。
+    // 典型例は「追加」「編集」「設定」などのモーダルダイアログで入力を占有している場合。
+    // 制限を設けないと GetConnectionUnixProcessID はアプリごとに zbus の既定時間（約
+    // 25 秒）を待ち、実際に get_window_state と type_text が止まって見えた（#1936）。
+    // 各段階を CALL_TIMEOUT で区切り、応答がなければそのアプリを飛ばすか呼び出し元に戻る。
+    // type_text は速やかに XTEST に切り替え、フォーカスのあるダイアログの欄に入力できる。
     let root = match call(conn.root_accessible_on_registry()).await {
         Some(Ok(r)) => r,
         Some(Err(e)) => return Err(anyhow!("registry root unavailable: {e}")),
@@ -543,6 +652,8 @@ async fn app_for_pid<'a>(
     for child in apps {
         // A modal-grabbed app can't answer the pid query; skip it after
         // CALL_TIMEOUT rather than blocking the whole walk on it.
+        // モーダルダイアログで入力を占有したアプリは PID の照会に応答できないことがある。
+        // CALL_TIMEOUT でそのアプリを飛ばし、探索を続ける。
         let cpid = match call(pid_of(&dbus, &child)).await {
             Some(p) => p,
             None => {
@@ -601,6 +712,9 @@ async fn app_for_pid<'a>(
 
 /// Depth-first, pre-order walk of an application's windows. Mirrors the old
 /// pyatspi `walk`/`collect` traversal so element indices stay stable.
+///
+/// アプリケーションのウィンドウを深さ優先で、親から子へたどる。
+/// 以前の pyatspi の walk と collect と同じ順序を使い、要素のインデックスを維持する。
 #[allow(dead_code)]
 async fn collect_visited<'a>(
     conn: &'a AccessibilityConnection,
@@ -614,6 +728,10 @@ async fn collect_visited<'a>(
 /// Screen-space distance between an AT-SPI frame's extents and a native
 /// window's geometry. Lower is a better correspondence; `None` when the frame
 /// reports no usable extents.
+///
+/// AT-SPI フレームの外接矩形とネイティブウィンドウの矩形との画面座標上の距離。
+/// 小さいほどよく一致する。
+/// フレームが有効な矩形を返さなければ None。
 fn frame_geometry_distance(
     frame: (i32, i32, i32, i32),
     window: &crate::x11::WindowInfo,
@@ -633,12 +751,21 @@ fn frame_geometry_distance(
 /// window's outer geometry, so an exact match is not required. The correlation
 /// must still be unambiguous: the best candidate has to be within this budget
 /// AND beat the runner-up by [`FRAME_MATCH_MARGIN_PX`].
+///
+/// サーバー側のウィンドウ装飾により、フレームが返す原点と
+/// ネイティブウィンドウの外枠の原点にはずれが生じる。
+/// 完全一致は求めないが、最良の候補はこの許容範囲に収まり、さらに
+/// 次点より FRAME_MATCH_MARGIN_PX 以上よく一致する必要がある。
 const FRAME_MATCH_TOLERANCE_PX: u64 = 160;
 
 /// How decisively the best frame must beat the second-best. Two windows of
 /// genuinely similar geometry are not disambiguated by this heuristic, and a
 /// caller that needs proof of window identity must get a refusal instead of a
 /// coin flip.
+///
+/// 最良の候補と次点を区別するための最小差。
+/// 形や位置がよく似た二つのウィンドウをこの方法で識別できないとき、
+/// 確実なウィンドウ識別が必要な呼び出し元には判定不能と返す。
 const FRAME_MATCH_MARGIN_PX: u64 = 24;
 
 /// Pick the unique application top-level that corresponds to native window
@@ -650,6 +777,14 @@ const FRAME_MATCH_MARGIN_PX: u64 = 24;
 /// coordinates against the X11 outer geometry the caller already named. This
 /// refuses ties rather than guessing, because callers use the result to decide
 /// which window they are about to act inside.
+///
+/// ネイティブウィンドウ xid に対応するアプリケーションのトップレベル要素を一つ選ぶ。
+/// 対応が確かでなければ None。
+///
+/// AT-SPI はプロセスごとに一つのアプリケーションを公開する。
+/// 複数ウィンドウは一つのツリーを共有し、照合用のウィンドウハンドルもない。
+/// そこで Component.GetExtents の画面座標を、呼び出し元が指定した X11 ウィンドウの外枠と照合する。
+/// 結果はどのウィンドウを操作するかの判断に使うため、候補が同点なら選ばない。
 fn correlate_frame_to_window(
     candidates: &[(usize, (i32, i32, i32, i32))],
     window: &crate::x11::WindowInfo,
@@ -694,6 +829,11 @@ fn correlate_frame_by_title(
 /// renders it, or `None` when that cannot be proven. `None` means the walk stays
 /// application-wide: callers that merely want a tree carry on, and callers that
 /// need window identity must refuse.
+///
+/// ネイティブウィンドウ xid を表示しているトップレベル要素の順番を返す。
+/// 対応を確かめられなければ None とし、探索はアプリケーション全体に及ぶ。
+/// ツリーを得るだけなら続行できる。
+/// 特定ウィンドウであることが必要な操作は見送る。
 async fn resolve_window_frame(
     conn: &AccessibilityConnection,
     pid: u32,
@@ -704,6 +844,8 @@ async fn resolve_window_frame(
         // One top-level: the caller's window is the only thing this
         // application could be showing, and no geometry round-trip can make
         // that more certain.
+        // トップレベル要素が一つなら、それがアプリケーションで唯一表示し得るウィンドウである。
+        // 矩形を問い合わせる必要はない。
         return Some(0);
     }
     let windows = crate::x11::list_windows(Some(pid));
@@ -720,6 +862,8 @@ async fn resolve_window_frame(
         };
         // Menus, tooltips and other transients are top-level accessibles too;
         // only real windows can correspond to a native window id.
+        // メニュー、ツールチップなどの一時的な要素もトップレベルに現れる。
+        // ネイティブウィンドウ ID との照合は実際のウィンドウだけを対象にする。
         let role = match call(acc.get_role_name()).await {
             Some(Ok(role)) => role,
             _ => {
@@ -753,6 +897,9 @@ async fn resolve_window_frame(
     // GTK4 reports window-local Screen extents and excludes the X11 shadow,
     // so geometry cannot correlate its top-levels. Require a unique title on
     // both sides of the same-PID window list instead.
+    // GTK4 が Screen として返す矩形はウィンドウ相対で X11 の影も
+    // 含まないため、位置や寸法ではトップレベル要素と対応付けられない。
+    // 代わりに同一 PID の二つのウィンドウ一覧で、タイトルが双方で一意に一致することを求める。
     let resolved = if gtk4_x11 {
         titles_complete
             .then(|| correlate_frame_by_title(&titles, &windows, window))
@@ -798,6 +945,13 @@ struct WalkEntry {
 ///   `Some(d)` skips enqueueing children whose depth would exceed `d`.
 /// Issue #22865: caps protect against Electron / large web apps that produce
 /// 10k+ element trees and blow context windows.
+///
+/// 呼び出し元が探索の上限を指定できる collect_visited。
+/// - max_elements が None なら、従来どおり最大 5,000 ノードまで調べる。
+/// - max_depth が None なら、従来どおり深さを制限しない。
+///   Some(d) なら深さ d を超える子をキューに入れない。
+///   Electron や大規模なウェブアプリではツリーが 1 万要素を超え、
+///   コンテキストに収まらないことがあるため、上限を指定できる（#22865）。
 async fn collect_visited_bounded<'a>(
     conn: &'a AccessibilityConnection,
     pid: u32,
@@ -832,6 +986,8 @@ async fn collect_visited_until<'a>(
 ) -> Result<Option<(Vec<Visited<'a>>, Option<usize>, WalkStatus)>> {
     // Keep completed nodes outside the cancellable future. A slow later node
     // must not discard the useful prefix or turn it into a complete snapshot.
+    // 処理済みノードは、キャンセルされ得る Future の外側に保持する。
+    // 後続のノードの応答が遅くても、すでに得た部分を利用でき、未完のスナップショットを完了扱いせずに済む。
     let mut progress = WalkProgress {
         visited: Vec::new(),
         scoped_frame: None,
@@ -907,6 +1063,12 @@ async fn collect_visited_into<'a>(
     // chrome. `frame_ordinal` is the seed's position in `get_children()` order
     // and is likewise inherited, so every node carries the identity of the
     // top-level window it belongs to.
+    // アプリのウィンドウを逆順に積んで探索を始める。
+    // 子をたどるカーソルは次の兄弟だけを保持するため、提供元の
+    // 子一覧全体を確保せず、各サブツリーを親から順に探索できる。
+    // in_web_doc は祖先から継承し、ページ内の編集欄とブラウザーの操作部を区別する。
+    // frame_ordinal も開始ノードの get_children() での順番を
+    // 継承するため、すべてのノードで所属ウィンドウを識別できる。
     let seeds: Vec<RawObjectRef> = match call(app.get_children()).await {
         Some(Ok(children)) => children
             .into_iter()
@@ -922,6 +1084,9 @@ async fn collect_visited_into<'a>(
     // child list the walk is about to seed from. Re-reading `get_children()`
     // later could observe a different window set, and an ordinal resolved
     // against one list but applied to another names the wrong window.
+    // 探索を始める前に、その探索と同じ子一覧から呼び出し元のウィンドウを特定する。
+    // 後から get_children() を呼び直すと、ウィンドウ一覧が
+    // 変わって同じ番号が別のウィンドウを指すおそれがある。
     *scoped_frame = if xid == 0 {
         None
     } else {
@@ -946,12 +1111,17 @@ async fn collect_visited_into<'a>(
 
     // Guard against pathological/looping trees. Defaults to 5 000 (the
     // historical hard-coded budget); callers can override via max_elements.
+    // 極端に大きいツリーや循環のあるツリーの探索を制限する。
+    // 既定値は従来の固定上限と同じ 5,000 で、呼び出し元が max_elements で変更できる。
     let mut budget = max_elements.unwrap_or(5000usize);
     // Fast bail for an app that has stopped answering AT-SPI entirely (modal
     // grab): if several consecutive nodes each burn the full CALL_TIMEOUT, the
     // app is unresponsive and the remaining ~OP_TIMEOUT of walking would all
     // time out too. Give up after a few so type_text falls back to XTEST in a
     // few seconds rather than ~25s.
+    // アプリがモーダルダイアログで入力を占有し、AT-SPI にまったく応答しない場合は早めに打ち切る。
+    // いくつものノードで続けて CALL_TIMEOUT に達したら、OP_TIMEOUT の残り時間も応答は見込めない。
+    // 数回で切り上げれば type_text は約 25 秒待たず、数秒で XTEST に切り替えられる。
     let mut consecutive_timeouts = 0u32;
     let mut owner_cache: HashMap<String, Option<String>> = HashMap::new();
 
@@ -998,6 +1168,9 @@ async fn collect_visited_into<'a>(
         // D-Bus peer and can expose blank role names for the entire subtree.
         // The peer identity is therefore the reliable document boundary when
         // role-based AT-SPI discovery cannot identify one.
+        // WebKitGTK は埋め込みページを別の WebProcess の D-Bus 接続で
+        // 公開し、サブツリー全体でロール名が空のことがある。
+        // ロールから文書を識別できない場合は、通信相手の識別情報を文書境界の根拠にする。
         let in_web_doc = inherited_web_doc || is_web_process_bus(&oref.name);
 
         // accessible_for builds a proxy whose first use round-trips to the
@@ -1006,6 +1179,12 @@ async fn collect_visited_into<'a>(
         // otherwise the loop never returns to the deadline check at the top and
         // the walk stalls past OP_TIMEOUT for callers without an outer guard
         // (snapshot bounds, insert_text). That was the residual #1936 hang.
+        // accessible_for が作るプロキシは、最初に使うときに対象アプリと通信する。
+        // アプリがモーダルダイアログで入力を占有して応答しない場合、
+        // この待機そのものに呼び出しごとの制限時間が必要になる。
+        // 期限を設けないとループ先頭の期限判定に戻れず、外側に制限がないスナップショットの
+        // 矩形取得や insert_text では OP_TIMEOUT を超えて探索が止まる。
+        // これが #1936 で残っていた問題。
         let acc = match call(accessible_for(conn, &oref)).await {
             Some(Ok(a)) => a,
             Some(Err(error)) => {
@@ -1039,6 +1218,7 @@ async fn collect_visited_into<'a>(
                 i
             }
             // A completed-but-errored call is node-specific; keep walking.
+            // 応答が返ってエラーだった場合は、そのノードだけの問題として探索を続ける。
             Some(Err(error)) => {
                 dlog!("  get_interfaces failed: {error:#}");
                 status.incomplete("interfaces_unavailable");
@@ -1046,6 +1226,8 @@ async fn collect_visited_into<'a>(
             }
             // A timeout means the app didn't answer in CALL_TIMEOUT. A run of
             // these means the whole app is wedged — bail so callers fall back.
+            // 期限切れはアプリが CALL_TIMEOUT までに応答しなかったことを示す。
+            // 続けて起きたらアプリ全体が応答していないと判断して打ち切り、呼び出し元が代替手段を使えるようにする。
             None => {
                 status.incomplete("interfaces_timeout");
                 consecutive_timeouts += 1;
@@ -1070,6 +1252,9 @@ async fn collect_visited_into<'a>(
         // Closed native menus can expose thousands of unrealized commands.
         // Read their visibility before names, interfaces' details or children;
         // opening a menu makes its items eligible on the next observation.
+        // 閉じたネイティブメニューが、画面上にはまだ存在しない多数のコマンドを公開することがある。
+        // 名前や各インターフェースの詳細、子要素を取得する前に表示状態を調べる。
+        // メニューを開けば次回の観測で項目が対象になる。
         if hidden_native_menu(
             &role,
             state_r.as_ref().and_then(|state| state.as_ref().ok()),
@@ -1128,6 +1313,8 @@ async fn collect_visited_into<'a>(
         // Collect action names, numeric value, and (crucially) Text-interface
         // content. Only touch `proxies` when an interface is actually present,
         // and drop the borrow before `acc` moves into `visited`.
+        // アクション名、数値、それに Text インターフェースの内容を集める。
+        // 対応するインターフェースがあるときだけ proxies を使い、acc を visited に移す前に借用を終える。
         let mut actions: Vec<String> = Vec::new();
         let mut value: Option<String> = None;
         let mut text_content = None;
@@ -1142,6 +1329,9 @@ async fn collect_visited_into<'a>(
                             // this original index, so compacting the vector
                             // could otherwise actuate a different action than
                             // the name we selected.
+                            // 個別の名前を取得できなかったときも、AT-SPI の元のアクション番号を保つ。
+                            // do_action に渡すのはその番号なので、失敗した要素をベクターから
+                            // 詰めると、選んだ名前とは別のアクションを実行してしまう。
                             actions.push(
                                 call(ap.get_name(i))
                                     .await
@@ -1184,6 +1374,8 @@ async fn collect_visited_into<'a>(
         if let Some(text) = text_content {
             // Keep editable contents separate from their accessible label so
             // edits (including clearing the field) remain observable.
+            // 編集可能な内容はアクセシブルラベルと分けて保持する。
+            // 欄を空にした場合も含め、入力内容の変化を観測できるようにするため。
             if has_editable && !has_value {
                 value = Some(text);
             } else if name.trim().is_empty() {
@@ -1194,18 +1386,27 @@ async fn collect_visited_into<'a>(
         }
 
         // Children inherit web-document context, plus this node's own role.
+        // 子には、祖先から受け継いだウェブ文書内という情報を引き継ぐ。
+        // このノード自身が文書のロールを持つ場合も、子を文書内として扱う。
         let child_in_web_doc = in_web_doc || is_document_role(&role);
 
         // Calc exposes over a billion virtual children. Never request the
         // whole array: one cursor per ancestor preserves preorder while the
         // node/depth budget is checked before each GetChildAtIndex request.
+        // Calc は 10 億を超える仮想的な子を公開する。
+        // 配列全体を要求せず、祖先ごとにカーソルを一つ保持して親から順にたどる。
+        // GetChildAtIndex を要求するたびに、ノード数と深さの上限を先に確認する。
         if let Some(Ok(count)) = children_r {
             if count > 0 {
                 // AT-SPI says managed descendants should not be enumerated.
                 // Calc creates new exported cell objects even for repeated
                 // GetChildAtIndex calls, retaining memory in the application.
+                // AT-SPI の規約では、提供元が管理する子孫は列挙しない。
+                // Calc は同じ GetChildAtIndex を繰り返しても、その
+                // 都度新しいセルオブジェクトを公開し、アプリ内にメモリが残る。
                 if !matches!(state_r.as_ref(), Some(Ok(_))) {
                     // Without state, virtual-child ownership is unknown.
+                    // 状態を取得できなければ、仮想的な子の管理主体は判断できない。
                     status.incomplete("state_unavailable");
                 } else if matches!(state_r.as_ref(), Some(Ok(state)) if state.contains(State::ManagesDescendants))
                 {
@@ -1280,6 +1481,19 @@ async fn collect_visited_into<'a>(
 /// (`perform_action`, `focus_element`, `set_value`, …), and those resolve an
 /// index against the whole application. Renumbering per window would make a
 /// window-scoped snapshot's indices name different elements at actuation time.
+///
+/// 探索済みノードを walk_tree の返す Markdown とノード一覧に整形する。
+/// 従来の pyatspi の出力形式を正確に保ち、extract_text_from_markdown
+/// や query_dom が同じように解析できるようにする。
+///
+/// parent_at_depth は深さごとに最後に出力した操作可能なノードのインデックスを記録する。
+/// 子孫はツリーをたどり直さずに parent_element_index を取得できる。
+///
+/// only_frame で一つのトップレベル要素に絞るのは出力内容だけ。
+/// 要素インデックスはアプリ全体に通す。
+/// スナップショットの番号は後で perform_action、focus_element、
+/// set_value などに渡し、どの操作もアプリ全体から対象を探す。
+/// ウィンドウごとに番号を振り直すと、操作時に別の要素を指してしまう。
 fn render(visited: &[Visited<'_>], only_frame: Option<usize>) -> (String, Vec<AtspiNode>) {
     let mut md = String::new();
     let mut nodes = Vec::new();
@@ -1290,12 +1504,18 @@ fn render(visited: &[Visited<'_>], only_frame: Option<usize>) -> (String, Vec<At
     // its parent_element_index is the closest ancestor at depth < d that has
     // an entry. We invalidate deeper entries on each emit so stale siblings
     // don't leak across subtrees.
+    // 疎なスタックで、深さ d で最後に出力した操作可能ノード
+    // idx を parent_at_depth[d] に Some(idx) として保存する。
+    // 深さ d に新しく現れたノードの parent_element_index は、それより浅く記録が残っている最も近い祖先。
+    // 出力ごとに深い項目を無効にし、前のサブツリーの兄弟を参照しないようにする。
     let mut parent_at_depth: Vec<Option<usize>> = Vec::new();
 
     for v in visited {
         // Ancestry never spans two top-levels, so a frame change retires every
         // recorded parent. Without this a window's first descendants could
         // inherit a parent index from the previous window's subtree.
+        // 異なるトップレベル要素に親子関係はないため、フレームが変わったら記録した親をすべて消す。
+        // これにより次のウィンドウの子孫が、前のウィンドウ内の親のインデックスを受け継ぐことを防ぐ。
         if current_frame != Some(v.frame_ordinal) {
             current_frame = Some(v.frame_ordinal);
             parent_at_depth.clear();
@@ -1303,6 +1523,7 @@ fn render(visited: &[Visited<'_>], only_frame: Option<usize>) -> (String, Vec<At
         let emit = only_frame.is_none_or(|frame| frame == v.frame_ordinal);
         let indent = "  ".repeat(v.depth);
         // Resolve parent: walk parent_at_depth from v.depth-1 down to 0.
+        // v.depth の一つ手前から 0 まで parent_at_depth をさかのぼって親を探す。
         let parent_element_index = if v.depth == 0 {
             None
         } else {
@@ -1335,6 +1556,7 @@ fn render(visited: &[Visited<'_>], only_frame: Option<usize>) -> (String, Vec<At
             if !emit {
                 // Consume the index without emitting: indices stay aligned with
                 // the application-wide walk the actuators perform.
+                // 出力に含めない要素の分もインデックスを進め、操作時に使うアプリ全体の探索と番号を一致させる。
                 idx += 1;
                 continue;
             }
@@ -1350,6 +1572,8 @@ fn render(visited: &[Visited<'_>], only_frame: Option<usize>) -> (String, Vec<At
             ));
             // Record this actionable index at its depth, and invalidate any
             // deeper entries from a previous subtree.
+            // この操作可能ノードのインデックスを対応する深さに記録し、
+            // 以前のサブツリーに由来する、より深い項目を無効にする。
             while parent_at_depth.len() <= v.depth {
                 parent_at_depth.push(None);
             }
@@ -1372,6 +1596,9 @@ fn render(visited: &[Visited<'_>], only_frame: Option<usize>) -> (String, Vec<At
 
 /// Format an AT-SPI numeric value like the historical `str(currentValue)`
 /// (e.g. `1.0`), so `value="..."` fields stay byte-compatible.
+///
+/// AT-SPI の数値を従来の str(currentValue) と同じ形式、
+/// たとえば 1.0 に整形し、value 属性のバイト表現を維持する。
 fn format_value(v: f64) -> String {
     format!("{v:?}")
 }
@@ -1382,6 +1609,13 @@ fn format_value(v: f64) -> String {
 /// exporter derives widget operability from its `disabled` accessibility state
 /// and publishes `Sensitive` alone for an enabled widget. Either positive state
 /// therefore establishes operability; an empty set still means disabled.
+///
+/// ユーザーが操作可能だと判断できる AT-SPI の状態を読み取る。
+///
+/// GTK3 は通常 Enabled と Sensitive の両方を公開する。
+/// GTK4 のネイティブ実装はアクセシビリティ状態 disabled から
+/// 操作可否を決め、有効なウィジェットには Sensitive だけを公開する。
+/// そこでどちらか一方があれば操作可能とし、状態が空なら従来どおり無効とする。
 fn is_enabled_state(state: &StateSet) -> bool {
     state.contains(State::Enabled) || state.contains(State::Sensitive)
 }
@@ -1402,6 +1636,22 @@ fn is_enabled_state(state: &StateSet) -> bool {
 /// MUST be applied identically in `render` and in every `action_nodes` filter
 /// (`perform_action`, `set_value`, `get_element_bounds`, snapshot bounds);
 /// any divergence would desync indices between the snapshot and the operations.
+///
+/// 探索したノードを、インデックスを付けて利用できる要素として公開するかどうかを判定する。
+///
+/// 以前は AT-SPI の Action を公開するボタンやメニュー項目、リンクだけを対象にした
+/// ため、Value だけを持つウィジェットや編集欄、選択可能なリスト行が抜けていた。
+/// GTK のリスト行は Component と Selectable を持つが Action は持たず、矩形内をクリックすれば操作できる。
+/// こうしたコントロールにも共通の番号を付け、物理入力に
+/// 切り替えるときに呼び出し元が座標を推測せずに済むようにする。
+/// Component とコントロールのロールだけを公開する GTK4 の
+/// ボタンは、有効と状態から確認できた場合に限り含める。
+/// Component を持っていても表示専用のラベルとコンテナは除く。
+///
+/// 要素インデックスの対象を決める共通の判定。
+/// render と action_nodes を絞り込むすべての処理（perform_action、set_value、
+/// get_element_bounds、スナップショットの矩形取得）で同じ判定を使う。
+/// 食い違うとスナップショットの番号と操作対象がずれる。
 fn is_indexable(v: &Visited) -> bool {
     is_indexable_capabilities(
         &v.role,
@@ -1483,6 +1733,7 @@ fn is_indexable_capabilities(
 }
 
 // ── Public (sync) entry points ───────────────────────────────────────────────
+// 公開する同期関数
 
 pub fn walk_tree(pid: u32) -> Result<Option<(String, Vec<AtspiNode>)>> {
     walk_tree_bounded(pid, 0, None, None)
@@ -1491,6 +1742,9 @@ pub fn walk_tree(pid: u32) -> Result<Option<(String, Vec<AtspiNode>)>> {
 
 /// One accessibility snapshot, plus whether it was provably narrowed to the
 /// caller's window.
+///
+/// アクセシビリティのスナップショットと、呼び出し元の
+/// 指定したウィンドウだけに範囲を絞れたかどうかを保持する。
 pub struct WalkedTree {
     pub markdown: String,
     pub nodes: Vec<AtspiNode>,
@@ -1498,6 +1752,10 @@ pub struct WalkedTree {
     /// True when a non-zero `xid` was resolved to exactly one application
     /// top-level and the snapshot contains only that window's nodes. False
     /// means the snapshot spans every window the application publishes.
+    ///
+    /// 0 以外の xid が唯一のトップレベル要素に対応し、
+    /// スナップショットがそのウィンドウのノードだけを含むときは真。
+    /// 偽なら、アプリケーションが公開する全ウィンドウを含む。
     pub window_scoped: bool,
     pub complete: bool,
     pub truncated: bool,
@@ -1507,6 +1765,10 @@ pub struct WalkedTree {
 /// Walk the AT-SPI tree with caller-supplied node + depth caps.
 /// `max_elements = None` keeps the historical 5 000-node default; `max_depth
 /// = None` keeps the historical unbounded depth. Issue #22865.
+///
+/// 呼び出し元が指定したノード数と深さの上限で AT-SPI ツリーをたどる。
+/// max_elements が None なら従来どおり 5,000 ノードまで、
+/// max_depth が None なら従来どおり深さの制限はない（#22865）。
 pub fn walk_tree_bounded(
     pid: u32,
     xid: u64,
@@ -1527,6 +1789,9 @@ pub(super) fn walk_tree_bounded_with_timeout(
         // Tree traversal and bounds collection form one snapshot. Keep one
         // deadline for both phases so a dead AT-SPI peer cannot outlive the
         // operation timeout while resolving geometry.
+        // ツリーの探索と矩形の取得で一つのスナップショットができる。
+        // 両方に共通の期限を使い、AT-SPI の通信相手が応答しなくても
+        // 矩形の取得で操作全体の制限時間を超えないようにする。
         let deadline = tokio::time::Instant::now() + timeout;
         let conn = match before_snapshot_deadline(deadline, shared_connection()).await {
             Ok(result) => result?,
@@ -1552,6 +1817,8 @@ pub(super) fn walk_tree_bounded_with_timeout(
         }
         // Bounds are keyed by the application-wide element index, so drop the
         // entries for windows this snapshot no longer shows.
+        // 矩形のキーはアプリ全体の要素インデックスなので、この
+        // スナップショットの対象から外れたウィンドウの項目を取り除く。
         let bounds = if scoped_frame.is_some() {
             let emitted: std::collections::HashSet<usize> =
                 nodes.iter().filter_map(|node| node.element_index).collect();
@@ -1581,6 +1848,15 @@ pub(super) fn walk_tree_bounded_with_timeout(
 ///      chrome),
 ///   3. the first editable anywhere (covers single-field apps like a GTK dialog
 ///      entry, or a GTK4 GtkEntry).
+///
+/// 書き込み先の編集可能なノードを次の優先順で選ぶ。
+///
+/// 1. フォーカスのある編集欄。
+/// ツールキットがフォーカス状態を公開している場合に使う。
+/// 2. ウェブページや文書の中の編集欄。
+/// ブラウザーでは、ツリー上で先に現れるアドレスバーよりもページ上の入力欄を優先する。
+/// 3. ツリー全体で最初の編集欄。
+/// GTK ダイアログの入力欄や GTK4 の GtkEntry のように、入力欄が一つのアプリにも対応する。
 fn pick_editable<'v, 'a>(visited: &'v [Visited<'a>]) -> Option<&'v Visited<'a>> {
     visited
         .iter()
@@ -1592,6 +1868,9 @@ fn pick_editable<'v, 'a>(visited: &'v [Visited<'a>]) -> Option<&'v Visited<'a>> 
 /// Try to write `text` into the best editable node in `visited` via AT-SPI
 /// EditableText. Returns `Ok(true)` if the write was acknowledged,
 /// `Ok(false)` if no editable was found.
+///
+/// visited の中で最も優先度の高い編集欄に、AT-SPI EditableText を使って text を書き込む。
+/// 書き込みが受理されたら Ok(true)、編集欄がなければ Ok(false) を返す。
 async fn write_into_editable(
     visited: &[Visited<'_>],
     text: &str,
@@ -1649,6 +1928,9 @@ async fn write_through_editable_proxies(
 
 /// Write into the best editable exposed by the current AT-SPI tree without
 /// falling through to synthetic X11 input.
+///
+/// 現在の AT-SPI ツリーが公開する編集欄を優先順に選び、書き込む。
+/// X11 の合成入力には切り替えない。
 pub fn type_into_editable(pid: u32, text: &str) -> Result<()> {
     let attempt = InputAttempt::default();
     attempt.finish(bounded(
@@ -1668,6 +1950,9 @@ pub fn type_into_editable(pid: u32, text: &str) -> Result<()> {
 }
 
 /// Insert only into the focused editable of the resolved window. Never search a sibling window.
+///
+/// 特定したウィンドウ内でフォーカスのある編集欄にだけ挿入する。
+/// 同じアプリの別のウィンドウは探さない。
 pub fn type_into_focused_window(pid: u32, xid: u64, text: &str) -> Result<()> {
     let attempt = InputAttempt::default();
     attempt.finish(bounded(
@@ -1692,6 +1977,8 @@ pub fn type_into_focused_window(pid: u32, xid: u64, text: &str) -> Result<()> {
 }
 
 /// Write into the exact indexed editable exposed by the caller's snapshot.
+///
+/// 呼び出し元のスナップショットに含まれる、指定インデックスの編集欄に書き込む。
 pub fn type_into_editable_at(
     pid: u32,
     idx: usize,
@@ -1749,6 +2036,10 @@ pub fn insert_text(pid: u32, text: &str) -> Result<bool> {
             // GTK3 fallback: the toolkit exposes entry/text nodes in the tree (so
             // get_text reads work) but gates EditableText on focus/activation. Try
             // finding an entry/text role with Component bounds and use X11 click+type.
+            // GTK3 用の代替処理。
+            // ツリーには entry や text のノードがあり get_text で内容は読めても、
+            // フォーカスやアクティブ化に応じて EditableText が公開されないことがある。
+            // Component から矩形を取得できる entry または text のロールを探し、X11 でクリックしてから入力する。
             dlog!("AT-SPI EditableText unavailable; checking for entry/text with Component for X11 fallback");
 
             let entry_candidate = visited.iter().find(|v| {
@@ -1763,23 +2054,27 @@ pub fn insert_text(pid: u32, text: &str) -> Result<bool> {
             );
 
                 // Get the entry widget's screen bounds via Component.GetExtents.
+                // Component.GetExtents で入力ウィジェットの画面上の矩形を取得する。
                 if let Ok(proxies) = entry.acc.proxies().await {
                     if let Ok(comp) = proxies.component().await {
                         if let Some(Ok((x, y, w, h))) =
                             call(comp.get_extents(CoordType::Screen)).await
                         {
                             // Click the center of the entry to establish widget focus (not window focus).
+                            // 入力欄の中央をクリックして、ウィンドウ内のフォーカスをこのウィジェットに合わせる。
                             let cx = x + (w.max(0) / 2);
                             let cy = y + (h.max(0) / 2);
                             dlog!("GTK3 fallback: entry bounds ({x},{y} {w}x{h}), clicking center ({cx},{cy})");
 
                             // Get the window XID for this app so we can send X11 events to it.
+                            // このアプリのウィンドウへ X11 イベントを送るため、ウィンドウの XID を取得する。
                             let Some(xid) = entry_find_window_xid(pid).await else {
                                 dlog!("GTK3 fallback: could not find window XID");
                                 return Ok(false);
                             };
 
                             // Translate screen coords to window-local coords for XSendEvent.
+                            // XSendEvent が受け取るウィンドウ相対座標へ画面座標を変換する。
                             let Some((wx, wy)) = screen_to_window_coords(xid, cx, cy) else {
                                 dlog!("GTK3 fallback: screen-to-window coord translation failed");
                                 return Ok(false);
@@ -1788,14 +2083,20 @@ pub fn insert_text(pid: u32, text: &str) -> Result<bool> {
                             dlog!("GTK3 fallback: window XID {xid}, local coords ({wx},{wy})");
 
                             // Click the entry to focus the widget (widget focus, not window focus).
+                            // 入力欄をクリックし、ウィジェットにフォーカスを合わせる。
+                            // ここで扱うのはウィンドウ内部のフォーカス。
                             attempt.dispatch();
                             crate::input::send_click(xid as u64, wx, wy, 1, 1)?;
 
                             // Small delay for the click to register and the widget to update focus.
+                            // クリックが処理され、ウィジェットのフォーカス状態が更新されるまで少し待つ。
                             tokio::time::sleep(tokio::time::Duration::from_millis(150)).await;
 
                             // Now type via X11 XSendEvent — the entry widget has internal focus
                             // so it should accept the keystrokes even though the window is unfocused.
+                            // 続いて X11 の XSendEvent で入力する。
+                            // 入力欄はすでにウィンドウ内部のフォーカスを取得しているので、
+                            // ウィンドウ自体にフォーカスがなくてもキー入力を受け取れるはず。
                             crate::input::send_type_text(xid as u64, text)?;
 
                             dlog!("GTK3 fallback: X11 click+type succeeded");
@@ -1822,6 +2123,16 @@ pub fn insert_text(pid: u32, text: &str) -> Result<bool> {
 ///                   the focused widget instead.
 ///   `None`        — nothing is focused (or the app is unreachable): fall back to
 ///                   the focus-free "first editable" path for background typing.
+///
+/// pid のツリーでキーボードフォーカスの対象を調べ、type_text が先頭の
+/// 編集欄ではなくユーザーが直前にクリックした対象へ入力できるようにする。
+/// Some(true) はフォーカスのある編集欄を表し、AT-SPI EditableText で書き込める。
+/// Some(false) は表計算のセルやグリッド、端末、
+/// キャンバスなど、編集欄ではないがキー入力を受ける対象を示す。
+/// 編集欄を検索すると gnumeric の名前ボックスなど別の欄を選んで
+/// しまうので、呼び出し元はフォーカス中の対象にキー入力を送る。
+/// None はフォーカスがないかアプリに到達できない場合。
+/// バックグラウンド入力には、フォーカスを必要としない「最初の編集欄」を使う処理に切り替える。
 pub fn focused_is_editable(pid: u32) -> Result<Option<bool>> {
     bounded(
         async {
@@ -1837,16 +2148,21 @@ pub fn focused_is_editable(pid: u32) -> Result<Option<bool>> {
 }
 
 /// Find the window XID for a PID by listing its X11 windows.
+///
+/// 指定した PID の X11 ウィンドウを列挙し、ウィンドウの XID を調べる。
 async fn entry_find_window_xid(pid: u32) -> Option<u64> {
     use crate::x11::list_windows;
 
     // List X11 windows for that PID and return the first one.
+    // その PID の X11 ウィンドウ一覧から最初のウィンドウの XID を返す。
     let windows = list_windows(Some(pid));
     let xid = windows.first()?.xid;
     Some(xid)
 }
 
 /// Translate screen coordinates to window-local coordinates.
+///
+/// 画面座標をウィンドウ相対座標に変換する。
 fn screen_to_window_coords(xid: u64, screen_x: i32, screen_y: i32) -> Option<(i32, i32)> {
     use x11rb::protocol::xproto::*;
     use x11rb::rust_connection::RustConnection;
@@ -1855,9 +2171,11 @@ fn screen_to_window_coords(xid: u64, screen_x: i32, screen_y: i32) -> Option<(i3
     let window = xid as u32;
 
     // Get window geometry to find its screen position.
+    // ウィンドウの画面位置を調べるため、矩形情報を取得する。
     let geom = conn.get_geometry(window).ok()?.reply().ok()?;
 
     // Translate to root coordinates (screen coords of window's origin).
+    // ルート座標系に変換し、ウィンドウ原点の画面座標を得る。
     let trans = conn
         .translate_coordinates(window, geom.root, 0, 0)
         .ok()?
@@ -1865,6 +2183,7 @@ fn screen_to_window_coords(xid: u64, screen_x: i32, screen_y: i32) -> Option<(i3
         .ok()?;
 
     // Window-local = screen - window_origin.
+    // 画面座標からウィンドウ原点を引くとウィンドウ相対座標になる。
     Some((screen_x - trans.dst_x as i32, screen_y - trans.dst_y as i32))
 }
 
@@ -1872,10 +2191,16 @@ fn screen_to_window_coords(xid: u64, screen_x: i32, screen_y: i32) -> Option<(i3
 /// segment after the last `.`, because GTK4 exposes namespaced action names
 /// (`buffer.delete-line`, `clipboard.copy`) while GTK3/Qt expose bare ones
 /// (`click`, `activate`).
+///
+/// AT-SPI のアクション名に現れる、クリックに相当する動詞。
+/// GTK4 は buffer.delete-line や clipboard.copy のような名前空間付きの名前を公開し、
+/// GTK3 や Qt は click や activate のような単独の名前を公開するため、最後のピリオド以降を照合する。
 const ACTIVATION_VERBS: &[&str] = &[
     "click",
     // Chromium exposes this on a static/text node whose clickable target is an
     // ancestor. Dropping it would take away a working path.
+    // Chromium では、祖先がクリック対象になっている静的なテキストノードがこのアクションを公開する。
+    // 除外すると、それまで可能だった操作ができなくなる。
     "clickancestor",
     "activate",
     "press",
@@ -1889,6 +2214,10 @@ const ACTIVATION_VERBS: &[&str] = &[
 /// Checkbox-only verbs exposed by Chromium's AT-SPI bridge. These are not
 /// globally safe activation names: an unrelated widget may advertise a
 /// namespaced action ending in `check`, so the role gate is mandatory.
+///
+/// Chromium の AT-SPI ブリッジがチェックボックス用に公開する動詞。
+/// ほかのウィジェットが末尾に check を含む名前空間付きアクションを
+/// 公開することもあるため、必ずロールを確認する。
 const CHECKBOX_ACTIVATION_VERBS: &[&str] = &["check", "uncheck"];
 
 fn normalized_action_verb(name: &str) -> String {
@@ -1907,6 +2236,12 @@ fn normalized_action_verb(name: &str) -> String {
 /// Position is not meaning. A GTK4 text view advertises fifteen actions whose
 /// first is `buffer.delete-line`, so actuating "action 0" there deletes a line
 /// of the user's document instead of placing a caret.
+///
+/// アクション名が AT-SPI でのクリックに相当する操作を示すかを判定する。
+///
+/// アクションの並び順だけでは意味を判断できない。
+/// GTK4 のテキストビューは 15 個のアクションを公開し、その先頭は buffer.delete-line である。
+/// 0 番を無条件に呼ぶと、キャレットを置くつもりでユーザーの文書を 1 行削除してしまう。
 fn is_activation_action(name: &str) -> bool {
     let verb = normalized_action_verb(name);
     ACTIVATION_VERBS.contains(&verb.as_str())
@@ -1922,6 +2257,10 @@ fn is_checkbox_role(role: &str) -> bool {
 /// Index of the action to actuate, or `None` when the element advertises no
 /// activation. `None` must not fall back to index 0: firing an arbitrary
 /// action is worse than reporting that there is nothing to fire.
+///
+/// 実行すべきアクションのインデックスを返す。
+/// 要素がクリック相当の操作を公開していなければ None。
+/// その場合に 0 番を使うと無関係な操作を実行してしまうため、実行対象がないと返す。
 pub(super) fn activation_index(role: &str, actions: &[String]) -> Option<usize> {
     actions.iter().position(|action| {
         is_activation_action(action)
@@ -1937,6 +2276,11 @@ fn is_menu_role(role: &str) -> bool {
 /// Find one exact visible menu lineage in a flattened pre-order AT-SPI walk.
 /// Unlabelled menu containers are transparent; all labelled menu ancestors
 /// must match the requested prefix, so duplicate labels elsewhere fail closed.
+///
+/// 親から子へ順に並べた AT-SPI の探索結果から、表示中のメニュー階層が指定と完全に一致するものを探す。
+/// 名前のないメニューコンテナは経路に含めず、名前の
+/// ある祖先メニューはすべて指定経路の先頭から一致しなければならない。
+/// 別の階層の同名項目を誤って選ばないため。
 fn exact_menu_path_matches(visited: &[Visited<'_>], path: &[String]) -> Vec<usize> {
     let mut parent_at_depth: Vec<Option<usize>> = Vec::new();
     let mut parents = vec![None; visited.len()];
@@ -1986,6 +2330,10 @@ fn exact_menu_path_matches(visited: &[Visited<'_>], path: &[String]) -> Vec<usiz
 /// Resolve and invoke an application menu one live hierarchy level at a time.
 /// Every hop re-walks AT-SPI after the preceding menu has materialized; no
 /// snapshot index is retained across mutations.
+///
+/// アプリケーションのメニューを、実際に表示された階層ごとに解決して実行する。
+/// 前のメニューを開いて項目が現れるたびに AT-SPI を探索し
+/// 直し、ツリーが変化する前のインデックスは使い回さない。
 pub fn invoke_menu_path(pid: u32, path: &[String]) -> Result<()> {
     bounded(
         async {
@@ -2054,6 +2402,12 @@ pub fn perform_action(
             // likely changes nothing. Reuses the same passive-role detector
             // `select_click_target` leans on for the coordinate paths. The caller
             // turns this into `effect: "suspected_noop"` + an escalation hint.
+            // 何も起きなかった可能性を検出する。
+            // Value だけを持つため索引に載った label、static、image のような表示専用要素や、アクションを
+            // 一切公開しないノードに do_action(0) を呼んでも、成功応答だけで画面が変わらないことがある。
+            // macOS で要素が対象操作を公開していない場合に相当する。
+            // 座標指定時の select_click_target と同じ表示専用ロールの判定を使い、
+            // 呼び出し元で effect を "suspected_noop" として次の手段を案内する。
             let suspected_noop = target.actions.is_empty() || is_passive_role(&target.role);
 
             // Which action to actuate is decided by NAME, not by position. A
@@ -2062,6 +2416,11 @@ pub fn perform_action(
             // reporting an ordinary click. An element that advertises no
             // activation at all is a no-op the caller must escalate past —
             // not an invitation to fire whatever happens to be first.
+            // 実行するアクションは名前で選ぶ。
+            // GTK4 のテキストビューの先頭は buffer.delete-line なので、機械的に 0 番を
+            // 呼ぶと、通常のクリックとして報告されてもユーザーの文書が 1 行消える。
+            // クリック相当の操作を公開しない要素では呼び出し元に
+            // 別の手段を委ね、先頭のアクションを勝手に実行しない。
             let chosen = activation_index(&target.role, &target.actions).ok_or_else(|| {
                 anyhow!("element {idx} does not advertise a safe activation action")
             })?;
@@ -2087,6 +2446,10 @@ pub fn perform_action(
             // queued DOM mutation. Give WebKit/Chromium one short event-loop
             // turn before returning success so a caller's immediate external
             // state read observes the action it was told was delivered.
+            // AT-SPI の doAction が応答した時点では、レンダラーの
+            // キューに入った DOM の更新がまだ反映されていないことがある。
+            // 成功を返す前に WebKit や Chromium のイベントループが少し進むのを待ち、呼び出し元が
+            // 直後に外部から状態を読んでも、実行済みと報告された操作が反映されるようにする。
             tokio::time::sleep(Duration::from_millis(50)).await;
             Ok((action, suspected_noop))
         },
@@ -2155,6 +2518,13 @@ pub fn perform_secondary_action(
 /// Chromium exposes scrollable web regions as named actions such as
 /// `scrollDown`/`scrollForward`; using that accessibility route avoids the
 /// X11 `Button5` event path that Chromium silently drops in background mode.
+///
+/// インデックスで指定したスクロール対象に、方向に応じた AT-SPI のアクションを実行する。
+///
+/// Chromium はスクロール可能なページ領域について scrollDown
+/// や scrollForward のような名前のアクションを公開する。
+/// バックグラウンドでは Chromium が X11 の Button5 イベントを
+/// 無視するため、こちらのアクセシビリティ経由の操作を使う。
 pub fn scroll_element(
     pid: u32,
     idx: usize,
@@ -2271,6 +2641,14 @@ pub fn scroll_element(
 /// after the acknowledgement can therefore split one string between the old
 /// and new controls. Wait for the target's Focused state to become observable;
 /// an acknowledgement without read-back is not sufficient for global input.
+///
+/// AT-SPI の Component.GrabFocus で指定インデックスの要素にキーボードフォーカスを与える。
+/// 所属するトップレベルウィンドウのアクティブ化や前面への移動は行わない。
+///
+/// GrabFocus が要求を受理しても、Chromium や Electron の
+/// レンダラーがフォーカス対象を更新するまでには時間差がある。
+/// 直後にキーを送ると、文字列の途中で入力先が旧コントロールから新コントロールへ切り替わることがある。
+/// グローバルな入力を送る前に、対象の Focused 状態を読み取って確認できるまで待つ。
 pub fn focus_element(pid: u32, idx: usize, identity: Option<AtspiIdentity>) -> Result<bool> {
     bounded(
         async {
@@ -2337,6 +2715,23 @@ pub fn focus_element(pid: u32, idx: usize, identity: Option<AtspiIdentity>) -> R
 /// a click lands on the button, not its enclosing panel. Returns `Ok(Some(action))`
 /// when an element was actuated, `Ok(None)` when no actionable element covers the
 /// point (the caller then falls back to the synthetic X11 path).
+///
+/// ウィンドウ内のピクセル (win_x, win_y) を覆う、最も深い位置の
+/// 操作可能な AT-SPI 要素を求め、その主アクションを実行する。
+///
+/// 合成した X11 のポインターイベントを受け取らないツールキットでも、
+/// フォーカスを奪わずにピクセル指定でクリックできる。
+/// GTK3 と GTK4 は XInput2 を使うため、バックグラウンドからの XSendEvent は
+/// 合成イベントとして無視され、XTEST のコアイベントも XI2 専用のクライアントには届かない。
+/// ヘッドレスの Xvfb では実デバイスも動かせない。
+/// AT-SPI の doAction ならウィンドウをアクティブ化したり前面に出したりせずにボタンを押せる。
+/// element_index 指定のクリックと同じ仕組みを座標から利用する。
+///
+/// 当たり判定には Component.GetExtents(CoordType::Window) を使い、指定した
+/// 点とウィジェットの矩形をどちらもウィンドウ相対座標のまま比較する。
+/// 点を含む最小面積のノードを選び、外側のパネルではなく内側のボタンにクリックを届ける。
+/// 実行したら Ok(Some(action))、点を覆う操作可能要素がなければ Ok(None)。
+/// 後者は呼び出し元で X11 の合成入力に切り替える。
 pub fn perform_action_at_point(pid: u32, win_x: i32, win_y: i32) -> Result<Option<String>> {
     let attempt = InputAttempt::default();
     let result = bounded(
@@ -2353,6 +2748,11 @@ pub fn perform_action_at_point(pid: u32, win_x: i32, win_y: i32) -> Result<Optio
             // one inside every button; an area-only pick lands on the inert label
             // and `do_action` silently no-ops). Pre-order keeps containers ahead of
             // children, but the area/role split is what actually disambiguates.
+            // ウィンドウ相対の矩形が指定点を含む操作可能ノードを集め、
+            // select_click_target で最も内側の実際に操作できる要素を選ぶ。
+            // GTK4 のボタンには少し小さいラベルが入っており、面積だけ
+            // で選ぶとそのラベルで do_action が何もせずに終わる。
+            // 探索では親のコンテナが子より先に現れるが、両者を区別するのは面積に加えてロールを見る判定。
             let mut frames: Vec<(usize, i32, i32, u32, u32, bool)> = Vec::new();
             for (i, v) in visited.iter().enumerate() {
                 if v.actions.is_empty() || !v.has_component {
@@ -2408,6 +2808,12 @@ pub fn perform_action_at_point(pid: u32, win_x: i32, win_y: i32) -> Result<Optio
 /// GTK4's raw Screen extents can be (0,0); the window-relative reconstruction
 /// avoids actuating a passive inner label instead of its containing control.
 /// Returns None when no accessible element covers the point.
+///
+/// スナップショット取得時と同じ方法で X11 の矩形を再構成し、画面上の
+/// ピクセルに対応する最小の索引対象要素を求めて主アクションを実行する。
+/// GTK4 では生の Screen 座標が (0,0) になることがあるので、ウィンドウ相対座標から
+/// 再構成し、外側のコントロールを操作するつもりで表示専用ラベルを選ばないようにする。
+/// その点を覆うアクセシブル要素がなければ None。
 pub fn perform_action_at_screen_point(
     pid: u32,
     xid: u64,
@@ -2432,6 +2838,11 @@ pub fn perform_action_at_screen_point(
             // correctly; Screen is (0,0)) plus the window's screen origin (the
             // X11 _GTK_FRAME_EXTENTS). When no
             // offset resolves, fall back to CoordType::Screen (correct on Qt/GTK3).
+            // get_window_state と同じ方法で索引対象要素の画面上の矩形を再構成する。
+            // GTK4 が正しく返すウィンドウ相対の矩形に、X11 の
+            // _GTK_FRAME_EXTENTS を考慮したウィンドウの画面原点を加える。
+            // GTK4 の Screen は (0,0) になり得る。
+            // オフセットを求められない場合は、Qt や GTK3 が正しく返す CoordType::Screen を使う。
             let offset = window_to_screen_offset(pid, xid, None);
             let coord = if offset.is_some() {
                 CoordType::Window
@@ -2443,6 +2854,9 @@ pub fn perform_action_at_screen_point(
             // (element_index, x, y, w, h, is_passive_label) over the SAME indexable
             // list `perform_action`/`get_window_state` use, so the chosen index
             // maps straight back to a verified `element_index` actuation.
+            // perform_action や get_window_state と同じ索引対象一覧について、
+            // 要素インデックス、矩形の x・y・幅・高さ、表示専用ラベルかどうかをまとめる。
+            // 選んだ番号をそのまま、対象を確認した element_index 指定の操作に使える。
             let action_nodes: Vec<&Visited> = visited
                 .iter()
                 .filter(|v| is_indexable(v) && v.frame_ordinal == frame)
@@ -2521,6 +2935,11 @@ pub fn perform_action_at_screen_point(
 /// smaller) frame, so an area-only hit-test lands on the inert label —
 /// `do_action` is a silent no-op (the "false success"). Treat these as
 /// last-resort click targets.
+///
+/// 文字や図を表示するだけで、アクションを実行しても何も起きないロール。
+/// GTK4 の各 button は、ほぼ同じ位置にわずかに小さい label を含む。
+/// 面積だけで選ぶとそこに当たり、do_action は成功しても操作に効果がない。
+/// こうした要素はほかに対象がない場合だけクリックする。
 fn is_passive_role(role: &str) -> bool {
     matches!(
         role,
@@ -2534,6 +2953,13 @@ fn is_passive_role(role: &str) -> bool {
 /// to a passive label if nothing else covers the point. Smallest-area within a
 /// class wins so the click lands on the button, not its enclosing panel.
 /// Right/bottom edges are exclusive (`px < x + w`). `None` if nothing covers it.
+///
+/// (px, py) をクリックしたときに実行する element_index を選ぶ。
+/// frames の各項目は点と同じ座標系で、インデックス、x、y、幅、高さ、表示専用ラベルかどうかを持つ。
+/// その点を含む操作可能な要素のうち面積最小のものを
+/// 優先し、なければ表示専用ラベルの中で最小のものを使う。
+/// これにより外枠のパネルよりボタンが優先される。
+/// 右端と下端は範囲に含めず、どの要素にも当たらなければ None。
 fn select_click_target(
     frames: &[(usize, i32, i32, u32, u32, bool)],
     px: i32,
@@ -2568,6 +2994,8 @@ fn is_option_role(role: &str) -> bool {
 }
 
 /// A combo box's options live in a child menu (GTK) or list (Qt).
+///
+/// コンボボックスの選択肢は、GTK では子メニュー、Qt では子リストに入っている。
 fn is_option_container_role(role: &str) -> bool {
     matches!(
         role.trim().to_ascii_lowercase().as_str(),
@@ -2577,6 +3005,9 @@ fn is_option_container_role(role: &str) -> bool {
 
 /// Index of the option `value` names: an exact match first, then one that
 /// differs only in case or surrounding space.
+///
+/// value が指す選択肢のインデックス。
+/// 完全一致を先に探し、次に大文字・小文字または前後の空白だけが異なる候補を探す。
 pub fn match_option(names: &[String], value: &str) -> Option<usize> {
     let wanted = value.trim().to_lowercase();
     let mut found = names
@@ -2592,11 +3023,17 @@ struct OptionNode {
     name: String,
     /// Position among its container's children: the model row of a GTK
     /// combo box, which its `Selection.SelectChild` takes.
+    ///
+    /// 親コンテナの子の中での順番。
+    /// GTK コンボボックスではモデルの行番号に当たり、Selection.SelectChild に渡す。
     index: i32,
 }
 
 /// The options under `oref`: item children, or the items of its popup menu
 /// or list child (one level down), in order.
+///
+/// oref 配下の選択肢を順番どおりに返す。
+/// 直接の子項目、または一段下のポップアップメニューやリストにある項目が対象。
 async fn list_options(conn: &AccessibilityConnection, oref: &RawObjectRef) -> Vec<OptionNode> {
     let zconn = conn.connection();
     let mut options = Vec::new();
@@ -2718,9 +3155,16 @@ pub fn set_value(pid: u32, idx: usize, identity: Option<AtspiIdentity>, value: &
             // toplevel in response, violating the background contract. Toolkits
             // that expose EditableText only while focused must return an honest
             // unsupported error rather than changing desktop focus implicitly.
+            // SetValue はフォーカスを必要としないアクセシビリティ操作。
+            // ここで Component.GrabFocus を呼ぶと GTK がトップレベルウィンドウ全体を
+            // アクティブにして前面に出すことがあり、バックグラウンドで操作するという契約に反する。
+            // フォーカス中だけ EditableText を公開するツールキットでは、
+            // デスクトップのフォーカスを暗黙に変更せず、未対応というエラーを返す。
             if let Ok(et) = proxies.editable_text().await {
                 // Replace whole contents (parity with the Windows/macOS set_value,
                 // which overwrite rather than insert at the caret).
+                // 内容全体を置き換える。
+                // Windows や macOS の set_value と同じく、キャレットへの挿入は行わない。
                 attempt.dispatch();
                 if !et.set_text_contents(value).await? {
                     return Err(anyhow!("AT-SPI SetTextContents returned false"));
@@ -2781,6 +3225,8 @@ pub(crate) fn get_element_bounds_in_window(
             }
             // GTK exposes popup items under both the main frame and the popup.
             // Resolve identities within the window that this operation named.
+            // GTK はメインフレームとポップアップの両方にポップアップ項目を公開する。
+            // 識別情報を照合する範囲は、この操作で指定したウィンドウ内に限る。
             let target =
                 select_indexable_target_in_frame(&visited, idx, identity.as_ref(), only_frame)?;
             if xid != 0 && only_frame != Some(target.frame_ordinal) {
@@ -2800,6 +3246,9 @@ pub(crate) fn get_element_bounds_in_window(
             // Prefer WINDOW coords + a deterministic screen offset — fixes GTK4,
             // whose CoordType::Screen collapses every element to (0,0). Fall back to
             // Screen when no X11 window resolves (offset is None).
+            // ウィンドウ相対座標に確定した画面オフセットを足す方法を優先する。
+            // CoordType::Screen が全要素に (0,0) を返す GTK4 でもこれで座標が得られる。
+            // X11 ウィンドウを特定できずオフセットが None の場合は Screen を使う。
             match window_to_screen_offset(pid, xid, None) {
                 Some((ox, oy)) => {
                     let (x, y, w, h) = comp
@@ -2827,6 +3276,10 @@ pub(crate) fn get_element_bounds_in_window(
 
 /// Real on-screen origin (root-relative top-left) of an X11 window, or `None`
 /// if it can't be resolved. Mirrors `list_windows`' geometry path.
+///
+/// X11 ウィンドウの実際の画面原点を、ルートウィンドウから見た左上の座標として返す。
+/// 求められなければ None。
+/// list_windows が矩形を取得するときと同じ方法。
 fn x11_window_origin(xid: u64) -> Option<(i32, i32)> {
     use x11rb::protocol::xproto::*;
     use x11rb::rust_connection::RustConnection;
@@ -2874,12 +3327,25 @@ fn x11_top_level_geometry(xid: u64) -> Option<(i32, i32, i32, i32)> {
 /// origin. Returns `None` (treated as no inset, i.e. `(0,0)`) for non-GTK /
 /// server-side-decorated windows that don't set the property — which is also
 /// how we tell GTK4-CSD apart from everyone else.
+///
+/// X11 の _GTK_FRAME_EXTENTS プロパティから、GTK4 が
+/// クライアント側で描くウィンドウ装飾の影の幅を取得する。
+/// CARDINAL[4] の並びは左、右、上、下。
+///
+/// GTK4 では X11 ウィンドウの左端から left ピクセル、上端から top ピクセル内側に
+/// 表示内容が始まり、外の余白はクライアント側装飾（CSD）の透明な影になる。
+/// AT-SPI の CoordType::Window は内容の原点からの座標なので、実際の
+/// 画面座標には X11 のウィンドウ原点にこの余白を足す必要がある。
+/// プロパティを持たない非 GTK ウィンドウやサーバー側装飾の
+/// ウィンドウでは None を返し、余白 (0,0) として扱う。
+/// プロパティの有無は GTK4 の CSD を識別する手掛かりにもなる。
 fn gtk_frame_extents(xid: u64) -> Option<(i32, i32)> {
     use x11rb::protocol::xproto::*;
     use x11rb::rust_connection::RustConnection;
 
     let (conn, _) = RustConnection::connect(None).ok()?;
     // only_if_exists=true → atom is 0 when no client ever set the property.
+    // only_if_exists が true のため、そのプロパティを設定したクライアントが一度もなければアトムは 0。
     let atom = conn
         .intern_atom(true, b"_GTK_FRAME_EXTENTS")
         .ok()?
@@ -2903,6 +3369,12 @@ fn gtk_frame_extents(xid: u64) -> Option<(i32, i32)> {
 /// absent or malformed). Split out from [`gtk_frame_extents`] so the index
 /// mapping (left = `[0]`, top = `[2]`, *not* `[1]`/`[3]`) is unit-tested without
 /// an X server.
+///
+/// _GTK_FRAME_EXTENTS の CARDINAL[4] は左、右、上、
+/// 下の順なので、影の左と上の余白には 0 番と 2 番を使う。
+/// 値が 4 個に満たなければプロパティが存在しないか形式が正しくないので None。
+/// gtk_frame_extents から切り出し、1 番や 3 番を
+/// 取り違えないことを X サーバーなしで単体テストできるようにした。
 fn parse_gtk_frame_extents(vals: &[u32]) -> Option<(i32, i32)> {
     if vals.len() < 4 {
         return None;
@@ -2929,9 +3401,30 @@ fn parse_gtk_frame_extents(vals: &[u32]) -> Option<(i32, i32)> {
 /// extents, so we return `None` for them — callers keep the unchanged Screen
 /// path and the WINDOW reconstruction can never regress a toolkit that was
 /// already correct. Also returns `None` when no X11 window resolves.
+///
+/// 要素の CoordType::Window の矩形を実際の画面座標に変換するために加えるオフセット。
+/// 画面上の位置は、X11 のウィンドウ原点、_GTK_FRAME_EXTENTS の
+/// 左・上の余白、要素のウィンドウ相対座標の和になる。
+///
+/// AT-SPI の CoordType::Window が基準にするのは、ツールキットが描画するトップレベルの内容領域。
+/// この原点の画面座標は、X11 のルートから見たウィンドウ原点に GTK4 の
+/// 装飾の影の余白（_GTK_FRAME_EXTENTS）を足せば求まる。
+/// 従来はフレームが (0,0) かどうかで推測していた。
+/// GTK4 の CoordType::Screen が全要素を (0,0) として返す場合は定数を足し
+/// ても各要素を区別できないが、CoordType::Window ならウィジェットごとの
+/// オフセットが返る（GNOME/gtk のアクセシビリティ改修、#1564、#1739）。
+///
+/// この変換は _GTK_FRAME_EXTENTS がある場合に限る。
+/// クライアント側装飾用のこのプロパティを設定するのは GTK だけ
+/// で、Screen の矩形がこの問題を起こすのも GTK に限られる。
+/// Qt などほかのツールキットはプロパティがなく、Screen で正しい矩形を
+/// 返すため、None を返して呼び出し元に従来の Screen 経路を使わせる。
+/// 対応する X11 ウィンドウが見つからない場合も None を返す。
 fn window_to_screen_offset(pid: u32, xid: u64, _title: Option<&str>) -> Option<(i32, i32)> {
     // GTK3 Screen coordinates already include the CSD inset. GTK4's broken
     // Screen provider still needs the Window reconstruction below.
+    // GTK3 の Screen 座標には、すでにクライアント側装飾の余白が含まれる。
+    // GTK4 では Screen の位置が正しくないため、以下のウィンドウ座標からの再構成が必要。
     if std::fs::read_to_string(format!("/proc/{pid}/maps"))
         .is_ok_and(|maps| maps.contains("libgtk-3.so") && !maps.contains("libgtk-4.so"))
     {
@@ -2941,6 +3434,10 @@ fn window_to_screen_offset(pid: u32, xid: u64, _title: Option<&str>) -> Option<(
     // has no window context); fall back to this pid's first window — the same
     // convention resolve_element_local_coords uses. Guard the 0 case explicitly:
     // x11_window_origin(0) would resolve the *root* window to (0,0), not None.
+    // 利用できるウィンドウの xid を求める。
+    // xid が 0 ならヒントがない（get_element_bounds にはウィンドウ情報がない）ので、
+    // resolve_element_local_coords と同じく指定 PID の最初のウィンドウを使う。
+    // x11_window_origin(0) は None ではなくルートウィンドウの (0,0) を返すので、0 の場合を明示的に分ける。
     let win_xid = if xid != 0 {
         xid
     } else {
@@ -2948,6 +3445,9 @@ fn window_to_screen_offset(pid: u32, xid: u64, _title: Option<&str>) -> Option<(
     };
     // `?` here is the GTK gate: no _GTK_FRAME_EXTENTS → non-GTK toolkit → keep
     // the legacy Screen path (which those toolkits report correctly).
+    // ここの ? は GTK 用の分岐を担う。
+    // _GTK_FRAME_EXTENTS がないツールキットでは従来の Screen 経路を
+    // 使い、ツールキットが返した正しい画面座標を維持する。
     let (fl, ft) = gtk_frame_extents(win_xid)?;
     let (ox, oy) = x11_window_origin(win_xid)?;
     Some((ox + fl, oy + ft))
@@ -2974,6 +3474,10 @@ fn rebase_renderer_window_offset(
         // that shape, but keep positive content insets: its descendants are
         // already relative to the content origin and subtracting the inset
         // moves first-row controls above the captured window.
+        // Chromium のレンダラーはフレーム内の原点を負座標で返すことがある。
+        // その場合だけ基準を補正し、正の内容余白は維持する。
+        // 子孫の座標はすでに内容の原点が基準なので、余白を引くと
+        // 先頭行のコントロールがキャプチャしたウィンドウの上にはみ出す。
         if frame_x < 0 {
             offset.0 = offset.0.saturating_sub(frame_x);
         }
@@ -2998,6 +3502,19 @@ fn rebase_renderer_window_offset(
 /// offset is just the X11 origin and the result matches the old screen path.
 ///
 /// Returns `(element_index, x, y, width, height)` tuples.
+///
+/// 現在のスナップショットに描画した探索済みノード列そのものから、画面座標の矩形を求める。
+/// Component が利用できないノードや矩形の照会が失敗・期限切れに
+/// なったノードは除外し、別の時点の探索で得た順番を流用しない。
+///
+/// GTK4 の AT-SPI ブリッジでは GetExtents(Screen) が全要素について (0,0) を
+/// 返すことがある（#1564、#1739 のアクセシビリティ改修）。
+/// 代わりに各ウィジェットが正しく返す CoordType::Window に、X11 ウィンドウの
+/// 原点と _GTK_FRAME_EXTENTS から得た GTK4 の装飾の影の余白を足す。
+/// window_to_screen_offset を参照。
+/// GTK3 や Qt で余白がなければオフセットは X11 の原点だけで、従来の画面座標と同じ結果になる。
+///
+/// 要素インデックス、x、y、幅、高さの順のタプルを返す。
 async fn element_bounds_for_visited(
     visited: &[Visited<'_>],
     pid: u32,
@@ -3014,6 +3531,10 @@ async fn element_bounds_for_visited(
     // distinct per-widget WINDOW coords instead. When no X11
     // window resolves, `offset` is None and we keep the legacy Screen path
     // so non-X11 behaviour is unchanged.
+    // ウィンドウ相対の矩形を照会し、X11 ウィンドウ原点と GTK4 の装飾の余白を加えて画面座標にする。
+    // GTK4 の CoordType::Screen が全要素を (0,0) にしても、要素ごとに異なるウィンドウ座標を利用できる。
+    // X11 ウィンドウを特定できなければ offset は None となり、
+    // 従来の Screen 経路を使うので X11 以外での挙動は変わらない。
     let window_title = visited.iter().find_map(|node| {
         matches!(
             node.role.to_ascii_lowercase().as_str(),
@@ -3034,6 +3555,12 @@ async fn element_bounds_for_visited(
     // produce a zero delta; Chromium's local (0,0) frame produces the
     // required window-origin delta. GTK's explicit Window-coordinate
     // path above remains authoritative when available.
+    // X11 上の Chromium は Component の矩形を Screen として
+    // 公開しながら、レンダラーフレーム相対の座標を返す。
+    // トップレベルのアクセシブルフレームと実際の X11 ウィンドウ原点を比較し、その差で座標を補正する。
+    // 正しい画面座標を返す提供元では差が 0 になり、Chromium が
+    // フレーム内の (0,0) を返す場合は必要なウィンドウ原点分だけ加算される。
+    // 上の GTK 用の Window 座標が使える場合はそちらを優先する。
     let screen_rebase = if offset.is_none() && xid != 0 {
         let x11_origin = x11_window_origin(xid);
         let frame = visited.iter().find(|node| {
@@ -3073,6 +3600,10 @@ async fn element_bounds_for_visited(
     // title-bar offset). Normalize that frame to the compositor window origin
     // before adding the screen offset. Native GTK reports (0,0), so this is a
     // no-op there.
+    // レンダラーのブリッジが Window 座標の基準とする内部フレームは、原点が (0,0) とは限らない。
+    // Chromium ではタイトルバー相当の負のずれがよくある。
+    // 画面オフセットを足す前に、基準をコンポジターのウィンドウ原点に合わせる。
+    // ネイティブ GTK は (0,0) を返すので補正量はゼロ。
     let window_frame_origin = if offset.is_some() {
         let frame = visited.iter().find(|node| {
             node.has_component
@@ -3138,6 +3669,10 @@ async fn element_bounds_for_visited(
             // with plausible on-screen geometry. (Validate the raw extents,
             // before applying the screen offset, so the sentinel check still
             // catches unrealized widgets.)
+            // 閉じたメニューやポップオーバー内の項目など、まだ画面に実体のないウィジェットは、
+            // GetExtents の座標に番兵値 i32::MIN、寸法に 0×0 や 1×1 を返すことがある。
+            // その矩形はオーバーレイの描画やクリック対象の判定を狂わせるため、画面上に実在し得る矩形だけを残す。
+            // 番兵値を正しく検出するため、画面オフセットを加える前の値を検証する。
             if x == i32::MIN || y == i32::MIN || x < -16384 || y < -16384 || w <= 1 || h <= 1 {
                 continue;
             }
@@ -3169,6 +3704,9 @@ mod frame_correlation_tests {
 
     /// The configuration that made the existing-profile route unreachable: one
     /// browser process publishing three windows.
+    ///
+    /// 既存プロファイルを使う処理が利用できなくなっていた構成。
+    /// 一つのブラウザープロセスが三つのウィンドウを公開する。
     #[test]
     fn picks_the_frame_matching_the_named_window_among_siblings() {
         let candidates = [
@@ -3188,6 +3726,9 @@ mod frame_correlation_tests {
 
     /// Server-side decorations shift a frame's reported origin; a small offset
     /// must still resolve rather than fall back to an application-wide walk.
+    ///
+    /// サーバー側の装飾でフレームが返す原点はずれる。
+    /// 小さなずれならアプリ全体の探索に戻らず、対応するフレームを特定できなければならない。
     #[test]
     fn tolerates_decoration_offsets() {
         let candidates = [(0usize, (440, 108, 1050, 925)), (1, (144, 51, 1244, 953))];
@@ -3199,6 +3740,9 @@ mod frame_correlation_tests {
 
     /// Two windows of the same geometry cannot be told apart this way, and the
     /// caller needs a refusal rather than a coin flip.
+    ///
+    /// 同じ位置と寸法を持つ二つのウィンドウは矩形では区別できない。
+    /// 推測で一つを選ばず、特定できないと返す。
     #[test]
     fn refuses_when_two_frames_are_equally_plausible() {
         let candidates = [(0usize, (438, 80, 1050, 953)), (1, (438, 80, 1050, 953))];
@@ -3227,6 +3771,9 @@ mod frame_correlation_tests {
 
     /// Zero-area extents are what a frame reports before it has been mapped;
     /// they must never be treated as a match for a real window.
+    ///
+    /// ウィンドウとしてマップされる前のフレームは面積ゼロの矩形を返す。
+    /// 実在するウィンドウとの一致には数えない。
     #[test]
     fn ignores_frames_without_usable_extents() {
         let candidates = [(0usize, (0, 0, 0, 0)), (1, (438, 80, 1050, 953))];
@@ -3239,6 +3786,10 @@ mod frame_correlation_tests {
     /// Being the only candidate is not evidence of correspondence. (The walk
     /// does short-circuit a genuinely single-top-level application before it
     /// reaches this function — see `resolve_window_frame`.)
+    ///
+    /// 候補が一つ残っただけでは、指定ウィンドウとの対応は証明できない。
+    /// 実際にトップレベル要素が一つしかないアプリは、この関数に
+    /// 来る前に探索側で処理する（resolve_window_frame を参照）。
     #[test]
     fn a_sole_candidate_still_has_to_be_close_enough() {
         let far_away = i32::try_from(FRAME_MATCH_TOLERANCE_PX).unwrap() + 500;
@@ -3361,6 +3912,7 @@ mod coord_tests {
                     );
                 }
                 // A second occurrence within the chosen frame must still fail closed.
+                // 選んだフレーム内に同じ識別情報が 2 回現れた場合も対象は確定しない。
                 for node in &mut visited {
                     if node.identity.as_ref() == Some(&identity) {
                         node.frame_ordinal = frame;
@@ -3663,10 +4215,16 @@ mod coord_tests {
         // label (idx 7, role 'label', 82,331 56x40). A click at the shared
         // center must actuate the BUTTON (idx 6) — area alone would pick the
         // smaller inert label (idx 7) → silent no-op "false success".
+        // 実際の GTK4 版 gnome-calculator の例。
+        // ボタン「7」（番号 6、ロール button、座標 82,331、寸法 64×44）には、少し
+        // 小さいラベル（番号 7、ロール label、座標 82,331、寸法 56×40）が入っている。
+        // 両方に重なる中央をクリックしたら番号 6 のボタンを押す。
+        // 面積だけで選ぶと番号 7 の表示専用ラベルに届き、何も起きていないのに成功と報告される。
         let frames = vec![
             (6usize, 82, 331, 64, 44, false), // button "7"
             (7usize, 82, 331, 56, 40, true),  // inner label "7"
         ];
+        // 上の矩形は順に、ボタン「7」、内側のラベル「7」。
         assert_eq!(select_click_target(&frames, 114, 353), Some(6));
     }
 
@@ -3677,6 +4235,7 @@ mod coord_tests {
             (3usize, 80, 320, 64, 44, false),  // button "7"
             (5usize, 150, 320, 64, 44, false), // button "8"
         ];
+        // 上の矩形は順に、パネル、ボタン「7」、ボタン「8」。
         assert_eq!(select_click_target(&frames, 100, 340), Some(3));
         assert_eq!(select_click_target(&frames, 180, 340), Some(5));
     }
@@ -3685,6 +4244,8 @@ mod coord_tests {
     fn click_target_falls_back_to_label_when_no_actuator_covers() {
         // A lone clickable label (no button covers the point) is still a valid
         // last-resort target — don't drop the click entirely.
+        // ボタンが点を覆っておらずクリック可能なラベルだけがある場合も、
+        // そのラベルを最後の候補として使い、クリックを取りこぼさない。
         let frames = vec![(9usize, 10, 10, 30, 20, true)];
         assert_eq!(select_click_target(&frames, 20, 15), Some(9));
     }
@@ -3693,11 +4254,17 @@ mod coord_tests {
     fn click_target_edges_exclusive_and_misses_return_none() {
         let frames = vec![(7usize, 10, 10, 20, 20, false)];
         assert_eq!(select_click_target(&frames, 10, 10), Some(7)); // top-left inclusive
+                                                                   // 左上の端を含む。
         assert_eq!(select_click_target(&frames, 29, 29), Some(7)); // inside
+                                                                   // 内側の点。
         assert_eq!(select_click_target(&frames, 30, 20), None); // right edge exclusive
+                                                                // 右端を含まない。
         assert_eq!(select_click_target(&frames, 20, 30), None); // bottom edge exclusive
+                                                                // 下端を含まない。
         assert_eq!(select_click_target(&frames, 5, 5), None); // outside
+                                                              // 外側の点。
         assert_eq!(select_click_target(&[], 0, 0), None); // no frames
+                                                          // フレームがない場合。
     }
 
     #[test]
@@ -3707,15 +4274,19 @@ mod coord_tests {
         assert!(!is_passive_role("button"));
         assert!(!is_passive_role("push button"));
         assert!(!is_passive_role("text box")); // editable display is a real target
+                                               // 編集可能な表示欄は操作対象になる。
     }
 
     #[test]
     fn frame_extents_maps_left_and_top_not_right_or_bottom() {
         // _GTK_FRAME_EXTENTS = [left, right, top, bottom]; we need (left, top).
+        // _GTK_FRAME_EXTENTS は左、右、上、下の順で、この処理に必要なのは左と上の値。
         assert_eq!(parse_gtk_frame_extents(&[61, 61, 55, 67]), Some((61, 55)));
         // Asymmetric values prove we don't accidentally read right([1])/bottom([3]).
+        // 非対称な値を使い、1 番の右や 3 番の下を誤って読み取っていないことを確かめる。
         assert_eq!(parse_gtk_frame_extents(&[10, 20, 30, 40]), Some((10, 30)));
         // Maximized GTK4 window: zero inset, but property present.
+        // 最大化した GTK4 ウィンドウでは余白はゼロでも、プロパティ自体は存在する。
         assert_eq!(parse_gtk_frame_extents(&[0, 0, 0, 0]), Some((0, 0)));
     }
 
@@ -3732,6 +4303,10 @@ mod coord_tests {
         // gnome-calculator button "7" = x11_window_origin (55,27)
         //   + _GTK_FRAME_EXTENTS inset (61,55) + atspi WINDOW coords (16,293)
         //   = screen (132,375).
+        // GTK4 の座標補正全体の回帰テストには、実際に取得して
+        // 確認した gnome-calculator のボタン「7」の位置を使う。
+        // X11 のウィンドウ原点 (55,27) に _GTK_FRAME_EXTENTS の余白 (61,55) と AT-SPI の
+        // ウィンドウ相対座標 (16,293) を足すと、画面座標 (132,375) になる。
         let (fl, ft) = parse_gtk_frame_extents(&[61, 61, 55, 67]).unwrap();
         let origin = (55, 27); // x11_window_origin
         let window = (16, 293); // atspi CoordType::Window
@@ -3758,6 +4333,8 @@ mod coord_tests {
     fn gtk4_namespaced_editing_actions_are_not_activations() {
         // Live capture from gnome-text-editor's GTK4 text view. `do_action(0)`
         // here deletes a line of the user's document.
+        // GTK4 版 gnome-text-editor のテキストビューで実際に取得した例。
+        // このウィジェットで do_action(0) を呼ぶとユーザーの文書が 1 行削除される。
         for name in [
             "buffer.delete-line",
             "buffer.select-line",
@@ -3791,9 +4368,15 @@ mod coord_tests {
         // Chromium accessibility capture. These elements were
         // actuable before this change and must remain so; only
         // `showContextMenu` is not an activation.
+        // Chromium のアクセシビリティ情報から実際に取得した例。
+        // これらの要素は従来どおり操作できる必要がある。
+        // showContextMenu だけはクリック相当のアクションとして扱わない。
         assert!(is_activation_action("activate")); // entry
+                                                   // 入力欄。
         assert!(is_activation_action("press")); // button
+                                                // ボタン。
         assert!(is_activation_action("clickAncestor")); // static in web content
+                                                        // ウェブコンテンツ内の静的要素。
         assert!(!is_activation_action("showContextMenu"));
         let entry = vec!["activate".to_owned(), "showContextMenu".to_owned()];
         let statisch = vec!["clickAncestor".to_owned(), "showContextMenu".to_owned()];
@@ -3819,10 +4402,13 @@ mod coord_tests {
         let button = vec!["click".to_owned()];
         assert_eq!(activation_index("button", &button), Some(0));
         // Position is not meaning: the activation may sit anywhere.
+        // クリック相当のアクションは並びのどこにでも現れるため、位置から意味を判断しない。
         let mixed = vec!["clipboard.copy".to_owned(), "activate".to_owned()];
         assert_eq!(activation_index("button", &mixed), Some(1));
         // Failed action-name lookups are retained as empty placeholders so
         // the selected vector position is still the original AT-SPI index.
+        // 名前を取得できなかった項目は空の文字列のまま残す。
+        // 選んだ位置が AT-SPI の元のインデックスと一致するようにするため。
         let sparse = vec![
             String::new(),
             "buffer.delete-line".to_owned(),

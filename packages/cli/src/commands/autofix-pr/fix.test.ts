@@ -20,6 +20,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 
 // A move that fails: the round's snapshot onto the claimed one's path.
+// 周期のスナップショットを引き取り済みの保存先へ移す操作が失敗する場合。
 const failedMove = vi.hoisted(() => ({ to: null as string | null }));
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>();
@@ -65,6 +66,8 @@ import { runSync } from './sync.js';
 import type { RefusalCode } from './refusal.js';
 
 /** A refusal with its code: what the skill acts on. */
+// 拒否の内容とコード。
+// スキルはこのコードに従って動く。
 const refused = (code: RefusalCode, message: RegExp) =>
   expect.objectContaining({ code, message: expect.stringMatching(message) });
 
@@ -108,11 +111,13 @@ describe('fix-start and fix-end', () => {
     });
 
   /** The marker as the session last refreshed it, `ago` ms back. */
+  // セッションが ago ミリ秒前に最後に更新した時点のマーカー。
   const age = (ago: number, path = paths.fixPath) => {
     const at = (Date.now() - ago) / 1000;
     utimesSync(path, at, at);
   };
   /** The round's prepared snapshot, as `snapshot` writes it. */
+  // snapshot が書き込む、この周期で準備済みのスナップショット。
   const ROUND = {
     action: 'fix',
     headSha: HEAD,
@@ -178,6 +183,7 @@ describe('fix-start and fix-end', () => {
     });
     expect(existsSync(paths.fixPath)).toBe(false);
     // The round's snapshot, taken: no later attempt starts from it.
+    // 周期のスナップショットを引き取った後は、それを使って別の試行を開始しない。
     expect(existsSync(paths.snapshotPath)).toBe(false);
     expect(JSON.parse(readFileSync(fixSnapshotPath(paths, 7), 'utf8'))).toEqual(
       ROUND,
@@ -196,11 +202,13 @@ describe('fix-start and fix-end', () => {
       refused(
         'fix_in_flight',
         // How that fix ends, as every refusal with this code says.
+        // この拒否コードが常に示す、該当の修正が終わった理由。
         /a fix agent is working in PR #7's worktree \(attempt 0123456789ab.*\/autofix-pr stop 7.*within 255 minutes/,
       ),
     );
     age(FIX_FRESH_MS + 1000);
     // The round's sync removes it first, and the round discards its work.
+    // 最初に次の周期の sync がそれを除き、その周期が残った作業を破棄する。
     expect(() => runFixStart({ pr: 7, attempt: 'ba9876543210' })).toThrow(
       /an earlier attempt of PR #7's fix was left behind/,
     );
@@ -221,6 +229,7 @@ describe('fix-start and fix-end', () => {
     ).toThrow(/task aaaaaaaaaaaa no longer drives/);
     expect(fixInFlight(paths)?.attempt).toBe(ATTEMPT);
     // A late claim of the same attempt still holds: nothing replaced it.
+    // 同じ試行を遅れて引き取っても、別のものに置き換わっていなければ有効。
     age(FIX_FRESH_MS + 1000);
     expect(runFixEnd({ pr: 7, attempt: ATTEMPT }).attempt).toBe(ATTEMPT);
   });
@@ -260,6 +269,7 @@ describe('fix-start and fix-end', () => {
     });
     expect(fixInFlight(paths)?.attempt).toBe(ATTEMPT);
     // Abandoned, it needs none.
+    // 放置されたものには必要ない。
     expect(runFixEnd({ pr: 7, attempt: ATTEMPT, abandon: true }).attempt).toBe(
       ATTEMPT,
     );
@@ -288,6 +298,7 @@ describe('fix-start and fix-end', () => {
       { ...ROUND, action: 'wait' },
       { ...ROUND, headSha: 'b'.repeat(40) },
       // A `--once` round's, or another task's.
+      // --once の周期、または別タスクの周期に属するもの。
       { action: 'fix', headSha: HEAD },
       { ...ROUND, task: 'aaaaaaaaaaaa' },
     ]) {
@@ -313,6 +324,8 @@ describe('fix-start and fix-end', () => {
     round();
     // The gate reported what it read after the snapshot read the PR: its
     // round must come after this fix.
+    // スナップショットが PR を読んだ後の状態を gate が報告した。
+    // この報告に対応する周期は今回の修正より後に実行する必要がある。
     const cursor = (reportedAt?: string) =>
       writeFileSync(
         paths.gatePath,
@@ -341,6 +354,7 @@ describe('fix-start and fix-end', () => {
       ),
     );
     // A snapshot from before snapshots said when they read: the same.
+    // 読み取り時刻を記録する前の形式のスナップショットでも同じ扱い。
     round({ ...ROUND, readAt: undefined });
     cursor('2026-10-26T09:00:00.000Z');
     expect(() => runFixStart({ pr: 7, attempt: ATTEMPT })).toThrow(
@@ -349,6 +363,7 @@ describe('fix-start and fix-end', () => {
     round();
     // A gate that never reported, or reported what the snapshot read since,
     // or a cursor it cannot read: the fix starts.
+    // gate に報告歴がない、スナップショットがすでに読んだ内容を報告した、またはカーソルが読めない場合は修正を開始する。
     cursor();
     expect(runFixStart({ pr: 7, attempt: ATTEMPT }).attempt).toBe(ATTEMPT);
     rmSync(paths.fixPath);
@@ -369,14 +384,18 @@ describe('fix-start and fix-end', () => {
   it('reads a marker as fresh for as long as the session may keep its attempt live', () => {
     // The two halves of the marker's contract: the session (core) refreshes
     // and drops it, these helpers read it.
+    // マーカーの取り決めの両側。
+    // セッション側の core が更新と削除を行い、これらのヘルパーが読み取る。
     expect(FIX_HEARTBEAT_MS).toBe(30_000);
     expect(FIX_TIME_LIMIT_MS).toBe(240 * 60_000);
     expect(FIX_CLAIM_DEADLINE_MS).toBe(250 * 60_000);
     // Not stale before the session would drop it for a late refresh.
+    // 更新の遅れを理由にセッション側が破棄する時刻より先に、古いものとして扱わない。
     expect(FIX_FRESH_MS).toBeGreaterThanOrEqual(
       FIX_HEARTBEAT_MS + FIX_HEARTBEAT_LATE_MS,
     );
     // Not too old while its round may still claim it.
+    // その周期がまだ引き取れる間は、古すぎるとはみなさない。
     expect(FIX_MAX_AGE_MS).toBeGreaterThan(FIX_CLAIM_DEADLINE_MS);
   });
 
@@ -387,11 +406,13 @@ describe('fix-start and fix-end', () => {
     age(FIX_FRESH_MS + 1000);
     expect(fixInFlight(paths)).toBeNull();
     // Refreshed past the time any attempt lives: not the session's.
+    // 試行が生存しうる時間を超えて更新されていれば、そのセッションの試行ではない。
     const marker = JSON.parse(readFileSync(paths.fixPath, 'utf8'));
     const old = new Date(Date.now() - FIX_MAX_AGE_MS - 1000).toISOString();
     writeFileSync(paths.fixPath, JSON.stringify({ ...marker, startedAt: old }));
     expect(fixInFlight(paths)).toBeNull();
     // Started, or refreshed, ahead of this clock: never fresh.
+    // この時計から見て開始または更新が未来なら、新しいマーカーとはみなさない。
     const ahead = new Date(Date.now() + 10 * 60_000).toISOString();
     writeFileSync(
       paths.fixPath,
@@ -413,8 +434,10 @@ describe('fix-start and fix-end', () => {
     expect(clearAbandonedFix(paths)).toEqual({ startedAt: opened.startedAt });
     expect(existsSync(paths.fixPath)).toBe(false);
     // With its round's snapshot: no later attempt starts from it.
+    // その周期のスナップショットも一緒に取り除き、後続の試行がそこから始まらないようにする。
     expect(existsSync(paths.snapshotPath)).toBe(false);
     // A file that is no attempt, or a directory under the name.
+    // 試行を示す内容ではないファイル、または同じ名前のディレクトリ。
     writeFileSync(paths.fixPath, 'not json');
     expect(fixInFlight(paths)).toBeNull();
     expect(clearAbandonedFix(paths)).toEqual({ startedAt: null });

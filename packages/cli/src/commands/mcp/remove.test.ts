@@ -96,6 +96,7 @@ describe('mcp remove command', () => {
     await parser.parseAsync('remove test-server');
 
     // Server should still be removed from settings despite token cleanup failure
+    // トークンの後始末に失敗しても、設定からサーバーを削除する。
     expect(mockSetValue).toHaveBeenCalledWith(
       SettingScope.User,
       'mcpServers',

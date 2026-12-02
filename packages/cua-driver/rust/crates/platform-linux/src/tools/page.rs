@@ -4,6 +4,8 @@
 //! (`crate::atspi`). `execute_javascript` calls the shared
 //! `cua_driver_core::cdp` helper — Chromium/Electron must be launched with
 //! `--remote-debugging-port=N` for that to succeed.
+//!
+//! 共通の `PageBackend` トレイトの Linux 実装。
 
 use async_trait::async_trait;
 use cua_driver_core::page::PageBackend;
@@ -65,6 +67,9 @@ impl PageBackend for LinuxPageBackend {
         // second should fail loudly so an agent doesn't get a misleading
         // dump of every element on the page when its `.foo` / `#bar` query
         // wasn't actually understood.
+        // `role_for_selector` はワイルドカードによる全件一致と、解釈できないセレクターの両方で `None` を
+        // 返す。前者では全ノードを残し、後者では明示的にエラーを返す。`.foo` や `#bar` を
+        // 解釈できなかったのに、ページの全要素が検索結果としてエージェントに渡るのを防ぐ。
         if role.is_none() && !selector_is_wildcard {
             anyhow::bail!(
                 "Selector '{selector}' is not supported by Linux AT-SPI role mapping. \
@@ -79,6 +84,7 @@ impl PageBackend for LinuxPageBackend {
             .filter(|n| match role.as_deref() {
                 Some(r) => n.role.eq_ignore_ascii_case(r),
                 None => true, // safe now — only reached when selector is wildcard
+                              // ここに到達するのはワイルドカードの場合だけなので、安全に全件を残せる。
             })
             .map(|n| {
                 let name = n.name.as_deref().unwrap_or("");
@@ -155,10 +161,15 @@ impl PageBackend for LinuxPageBackend {
 
 /// Map common CSS selectors to AT-SPI role names. Returns `None` for `*` or
 /// unrecognised selectors (caller treats `None` as "no role filter").
+///
+/// よく使われる CSS セレクターを AT-SPI のロール名に対応付ける。`*` または解釈できない
+/// セレクターなら `None` を返す。呼び出し元は `None` をロールによる絞り込みなしとして扱う。
 fn role_for_selector(sel: &str) -> Option<String> {
     let s = sel.trim();
     // Trim trailing [attr=...] or .class / #id qualifiers — we filter on
     // role only here (the macOS backend has richer JS-side filtering).
+    // この処理が絞り込むのはロールだけなので、末尾の [attr=...]、.class、#id の
+    // 修飾部分を取り除く。macOS バックエンドは JavaScript 側でより細かく絞り込める。
     let tag_end = s
         .find(|c: char| c == '[' || c == '.' || c == '#')
         .unwrap_or(s.len());
@@ -179,14 +190,18 @@ fn role_for_selector(sel: &str) -> Option<String> {
 }
 
 /// Strip Markdown tree formatting and concatenate the human-readable text.
+///
+/// ツリー表示用の Markdown 書式を取り除き、読めるテキストをつなぎ合わせる。
 fn extract_text_from_markdown(md: &str) -> String {
     md.lines()
         .map(|l| {
             // Strip leading indent + bullet markers `-` / `[N]` so the result
             // reads like flowing text.
+            // 通常の文章として読めるよう、先頭の字下げと `-`、`[N]` の箇条書き記号を取り除く。
             let trimmed = l.trim_start();
             let trimmed = trimmed.trim_start_matches('-').trim_start();
             // Drop the `[N] ` element-index prefix.
+            // 要素のインデックスを示す先頭の `[N] ` を除く。
             if let Some(rest) = trimmed.strip_prefix('[') {
                 if let Some(end) = rest.find(']') {
                     return rest[end + 1..].trim_start().to_owned();

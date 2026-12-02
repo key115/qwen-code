@@ -332,6 +332,9 @@ describe('workflow replay of structured results', () => {
   /**
    * Writes the journal an older runtime could have left: `a` finished with
    * `aResult` under `schema`, then `b` finished with 'b@1'.
+   *
+   * 日本語
+   * 以前のランタイムが残し得たジャーナルを書き込みます。a は schema の下で aResult を返し、その後 b は 'b@1' を返しました。
    */
   async function journalFromOlderRuntime(schema: unknown, aResult: unknown) {
     const journal = new WorkflowJournal(journalPath);
@@ -390,6 +393,9 @@ describe('workflow replay of structured results', () => {
       secondCalls.push(prompt);
       if (prompt === 'a') {
         // The old suffix must already be gone when the live run starts.
+        //
+        // 日本語
+        // 新たな実行が始まる時点で、古い後続部分はすでに削除されている必要があります。
         const loaded = await new WorkflowJournal(journalPath).load();
         if (loaded.kind !== 'loaded') throw new Error(loaded.kind);
         expect(

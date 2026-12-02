@@ -28,6 +28,7 @@ export function qwenVersion(version: string): string {
 function artifact(manifest: ManifestJSON): ManifestFile {
   qwenVersion(manifest.latest);
   // Bun 1.4 ships one x64 runtime per libc, including support for older CPUs.
+  // Bun 1.4 は libc ごとに x64 ランタイムを 1 つ提供し、旧 CPU にも対応する。
   const { platform, arch } = process;
   const linuxArch = platform === 'linux' && detectMusl() ? `${arch}-musl` : arch;
   const file =
@@ -61,6 +62,7 @@ export async function latestQwenRelease(
 }
 
 /** Selection only. Native execution remains entirely in NativeInstallationService. */
+// ここでは選択だけを行う。ネイティブの処理はすべて NativeInstallationService が実行する。
 export function createQwenReleasePolicy(options: {
   baseURL: string;
   version?: string;
@@ -97,6 +99,7 @@ export function createQwenReleasePolicy(options: {
             );
         }
         // No manifest/network access until the service finds the local version missing.
+        // ローカルにその版がないとサービスが判断するまでは、マニフェスト取得やネットワークアクセスを行わない。
         return {
           version: target,
           reuseLocal: true,

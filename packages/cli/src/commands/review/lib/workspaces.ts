@@ -27,6 +27,16 @@
 // break its consumers at their compile, and a build that skipped them would
 // report a green compile for code it never compiled. Narrowing to the changed
 // package alone would be fast and wrong; that is the trade this module refuses.
+// 差分が実際に触れるパッケージと、そのレビューでビルドすべき範囲を求める。
+// 以前は担当者 7 に npm run build と npm test を各 120 秒の期限で実行するよう文章で指示していた。
+// Harness の担当者の記録では、89 セッションでコマンドのタイムアウトが 139 回あり、うち 71 回が npm run build だった。
+// このリポジトリの全ビルドは準備済みでも 98 秒、レビュー用の未準備のツリーではさらにかかる。
+// 高い effort のレビューでは、結果を得ずに 2 分を使い、タイムアウトの把握、環境要因かどうかの判断、対象を狭めたコマンドの考案にさらに数ターンを費やしていた。
+// 1 パッケージ 2 ファイルの変更に残り 15 パッケージのビルドは通常不要である。
+// 計画は全変更ファイルを、ルートの package.json はワークスペースを列挙している。
+// その情報からここで対象を計算すれば、期限内に担当者が調べ直さずに済む。
+// ただし変更パッケージの利用側も対象に含める。
+// 共有パッケージの API 変更によるエラーは利用側のコンパイルで初めて現れるため、変更パッケージだけを高速にビルドして成功しても十分な確認にはならない。
 
 import {
   existsSync,
@@ -40,14 +50,21 @@ import { heapFlagMb } from './heap.js';
 import { stripComments } from './js-source.js';
 
 /** One workspace package, as its own `package.json` describes it. */
+// ワークスペース内の 1 パッケージを、自身の package.json の記述に基づいて表す。
 export interface WorkspacePackage {
   /** Repo-relative directory, e.g. `packages/cli`. */
+  // リポジトリ相対ディレクトリ。
+  // 例は packages/cli。
   dir: string;
   /** The npm package name, e.g. `@qwen-code/cli`. */
+  // npm パッケージ名。
+  // 例は @qwen-code/cli。
   name: string;
   /** Script names it defines (`build`, `test`, …). */
+  // 定義されているスクリプトの名前（build、test など）。
   scripts: string[];
   /** The names of the other workspace packages it depends on. */
+  // 依存先となる他のワークスペースパッケージの名前。
   deps: string[];
 }
 
@@ -63,6 +80,13 @@ export interface WorkspacePackage {
  * literal prefix, which errs toward calling a file REACHABLE — the safe
  * direction, since a false "unreachable" finding would be posted to a PR.
  */
+// npm test --workspaces がこのファイルを対象にできるか。
+// 全ワークスペース glob の外にあるテストは収集されない。
+// #6486 の未到達の指摘はルートの package.json だけで判断でき、実行は不要である。
+// 扱うのは npm のワークスペース用 glob で、minimatch 全体を実装してはいない。
+// 末尾の /* はパス 1 要素を意味し、先頭の ! は除外を示す。
+// 複雑な形式はリテラルの接頭辞として扱い、到達可能と判定する側に寄せる。
+// 誤って「実行されない」という指摘を PR に投稿しないためである。
 export function isWorkspaceMember(
   filePath: string,
   workspaceGlobs: string[],
@@ -80,6 +104,11 @@ export function isWorkspaceMember(
  * and the later, more specific entry is the one that decides. A two-pass filter
  * (all negations, then all positives) would let a negation win wherever it sat.
  */
+// filePath を所有するワークスペースディレクトリ。
+// 該当なしなら null。
+// npm は glob を記載順に評価して最後の一致を採るので、否定指定の後に肯定指定があれば再び対象にできる。
+// この規則に従うと packages/* は packages/cli を所有し、その後に明記した packages/channels/base は自身のサブツリーで先の指定に優先する。
+// 否定と肯定を別々にまとめて処理すると、否定指定が書かれた順序を無視してしまう。
 export function workspaceDirFor(
   filePath: string,
   workspaceGlobs: string[],
@@ -93,6 +122,9 @@ export function workspaceDirFor(
   // `packages/desktop` in the graph, and its test runner collects `src/**`.
   // Falling back to the previous owner is what lets that suite feel the
   // change instead of the file being declared felt by nothing.
+  // 現在の所有者より前に一致した所有者を保持し、否定指定があればそこに戻る。
+  // たとえば packages/desktop/* が packages/desktop/src を選び、!packages/desktop/src がその内側のメンバーを除外しても、外側の packages/desktop は残り、そのテストランナーが src/** を収集する。
+  // 前の所有者に戻ることで、変更に関係するスイートを対象なしと誤認しない。
   const previous: Array<string | null> = [];
 
   for (const glob of workspaceGlobs) {
@@ -104,6 +136,7 @@ export function workspaceDirFor(
       const base = g.slice(0, -2);
       if (norm.startsWith(`${base}/`)) {
         // `packages/*` owns `packages/cli/**` — one path segment past the base.
+        // packages/* は、基準から 1 要素下にある packages/cli とその配下を所有する。
         const seg = norm.slice(base.length + 1).split('/')[0];
         if (seg) dir = `${base}/${seg}`;
       }
@@ -129,6 +162,11 @@ export function workspaceDirFor(
       // walked past: a contrived ordering like `!packages/desktop` BEFORE
       // `!packages/desktop/src` can resurrect an excluded owner. Realistic
       // orderings — the outer negation written last — are exact.)
+      // 否定指定がファイルを除外するのは、現在の所有メンバーを除く場合だけ。
+      // !packages/desktop/* は packages/* より深い位置に一致し、サブパスのない packages/desktop 自体には一致しないため、そのメンバーのスイートは依然として影響を受けうる。
+      // 所有メンバーが除外された場合は前の外側のメンバーに戻り、そこも除外されて初めて所有者なしとなる。
+      // 戻った所有者については通過済みの否定指定を再検査しないため、外側の !packages/desktop を内側の !packages/desktop/src より先に書く特殊な順序では、除いた所有者が復活することがある。
+      // 外側の否定を最後に書く通常の順序なら正しく扱える。
       owner = previous.pop() ?? null;
     }
   }
@@ -147,6 +185,10 @@ export function workspaceDirFor(
  * (`!packages/desktop/src` under `packages/desktop`) is NOT excluded here:
  * `workspaceDirFor` falls back to the outer member, whose suite collects it.
  */
+// 肯定の glob に一致する filePath が、否定指定により全メンバーから除外されていれば true。
+// このリポジトリの !packages/desktop は独自のロックファイルを持つ別ツールチェーンであり、npm グラフ内のスイートはその変更の影響を受けない。
+// したがって、本当にワークスペース外のファイルと同じ「範囲が不完全」という注意事項は付けない。
+// 内側のメンバーだけが除かれ外側が残る場合はここでいう除外に当たらず、workspaceDirFor が外側のスイートに割り当てる。
 export function isNegationExcluded(
   filePath: string,
   workspaceGlobs: string[],
@@ -168,16 +210,23 @@ export function isNegationExcluded(
  * A caller that cannot model the layout should fall back (report `unsupported`)
  * rather than silently pass, so this flags the shapes it must not guess about.
  */
+// workspaceDirFor が扱えない glob の形を検出する。
+// 対応するのはリテラルのパスと、末尾 1 要素だけが星印のパス。
+// npm が許す **、接頭辞に続く星印、パス途中の星印では、この探索が何も見つけず、配下の差分があっても「ビルド対象なし」と誤って成功を返す。
+// レビューで確実に実行できる検査を失わないよう、表現できない配置は推測せず、呼び出し側に unsupported として別の処理に切り替えさせる。
 export function hasUnmodeledWorkspaceGlob(globs: string[]): boolean {
   return globs.some((glob) => {
     const g = glob.replace(/^!/, '').replace(/^\.\//, '');
-    if (!g.includes('*')) return false; // a literal path — fully modeled
+    if (!g.includes('*')) return false; // a literal path — fully modeled（リテラルのパスは完全に扱える。）
     // The one modeled star shape: a single trailing `/*` and no other star.
+    // 扱える星印の形式は、末尾の /* が 1 個だけで、ほかに星印がないもの。
     return !/^[^*]+\/\*$/.test(g);
   });
 }
 
 /** The `workspaces` globs from a repo root's `package.json` (empty when none). */
+// リポジトリルートの package.json にある workspaces の glob。
+// 指定なしなら空。
 export function readWorkspaceGlobs(root: string): string[] {
   try {
     const pkg = JSON.parse(
@@ -185,6 +234,7 @@ export function readWorkspaceGlobs(root: string): string[] {
     ) as { workspaces?: unknown };
     const ws = pkg.workspaces;
     // npm also accepts `{ "workspaces": { "packages": [...] } }`.
+    // npm は workspaces の下に packages 配列を置く形式も許す。
     const globs = Array.isArray(ws)
       ? ws
       : Array.isArray((ws as { packages?: unknown })?.packages)
@@ -197,6 +247,7 @@ export function readWorkspaceGlobs(root: string): string[] {
 }
 
 /** The root package as a graph node, with the raw script texts the fan-out detector reads. */
+// グラフのノードとしてのルートパッケージと、各メンバーをまとめて実行するかの判定に使うスクリプトの原文。
 export interface RootPackage extends WorkspacePackage {
   scriptsText: Record<string, string>;
 }
@@ -214,6 +265,11 @@ export interface RootPackage extends WorkspacePackage {
  * script to run — there is nothing to scope, and the brief's precedence list
  * takes over.
  */
+// ビルドまたはテストのスクリプトを定義したルートパッケージ自身。
+// 一般的な workspaces 指定のない npm リポジトリでは、それが対象のすべてになる。
+// ルートをディレクトリ「.」の 1 パッケージとして扱うことで、インストールを行わない代替経路に移らず、依存のインストール、範囲内の期限、タイムアウトの記録を維持する。
+// モノレポでもルートの test スクリプトは 1 つのスイートであり、ルートが宣言する依存関係は逆向きの探索で必要なため、テストグラフに含める。
+// ビルドもテストも定義されていなければ null を返し、指示書の優先順に従う。
 export function readRootPackage(root: string): RootPackage | null {
   let pkg: ManifestLike;
   try {
@@ -223,6 +279,8 @@ export function readRootPackage(root: string): RootPackage | null {
   }
   // The JSON literal `null` parses to a value with no scripts or name; the
   // reads below would otherwise throw past the try/catch.
+  // JSON の null は解析できてもスクリプトや名前を持たない。
+  // ここで扱わないと後のプロパティ読み取りで例外が try/catch の外に出る。
   if (pkg === null) return null;
   const scripts = Object.keys(pkg.scripts ?? {});
   if (!scripts.includes('build') && !scripts.includes('test')) return null;
@@ -260,6 +318,15 @@ export function readRootPackage(root: string): RootPackage | null {
  * (`argv.includes('--workspaces')`), not a command that passes it. Other
  * aggregators (turbo, nx, lerna) are not modeled and run as written.
  */
+// 各ワークスペースをまとめて実行するスクリプトかを調べる。
+// ルートの npm test --workspaces などは 1 コマンドでモノレポ全体を繰り返し、大きなリポジトリでは個別コマンドの期限内に終わらない。
+// ルートのテストが全体を呼ぶ場合は、範囲に含めたと誤解されないよう注意事項を付けて省く。
+// ルートのビルドが単なる取りまとめなら独自の成果物はなく、各メンバーは指定範囲の処理ですでにビルドするので省く。
+// スクリプト本文中の --workspaces、-ws、--ws や pnpm 自身の最初の引数である -r、--recursive を認識する。
+// pnpm が起動したプログラムに渡る後続の -r、単数の -w や --workspace、明示的な --workspaces=false は対象外。
+// フラグの直前は空白または行頭、直後は空白、引用符、末尾のいずれかとする。
+// コマンド全体が引用されていれば末尾の引用符で終わるが、フラグの前に引用符があれば argv.includes('--workspaces') などのデータと見なす。
+// turbo、nx、lerna など他の取りまとめ用ツールは解析せず、そのまま実行する。
 export function scriptFansOut(text: unknown): boolean {
   return (
     typeof text === 'string' &&
@@ -269,6 +336,7 @@ export function scriptFansOut(text: unknown): boolean {
 }
 
 /** What separates one command of a script from the next. */
+// スクリプト内の 1 つのコマンドと次のコマンドの区切り。
 const COMMAND_SEPARATOR_RE = /[;&|\n]+/;
 
 /**
@@ -276,6 +344,8 @@ const COMMAND_SEPARATOR_RE = /[;&|\n]+/;
  * `a & wait`, two lines. Over-counts a redirect like `2>&1`, which only
  * discloses more.
  */
+// a && b、a | tee log、a & wait、複数行など、スクリプトが複数コマンドを実行するかを調べる。
+// 2>&1 のようなリダイレクトを余分に数える場合もあるが、注意書きの対象が増えるだけである。
 export function chainsCommands(text: string): boolean {
   return (
     text.split(COMMAND_SEPARATOR_RE).filter((c) => c.trim() !== '').length > 1
@@ -287,6 +357,9 @@ export function chainsCommands(text: string): boolean {
  * script. One missing from here makes its value read as the script, which
  * then does not fan out: the build runs as written.
  */
+// 次の単語に値を取る Node フラグ。
+// その値は事前読み込みやパスで、実行するスクリプトではない。
+// この一覧にないと値をスクリプトと誤認し、各メンバーへの呼び出しを検出できず、元のビルドをそのまま実行する。
 const NODE_VALUE_FLAGS = new Set([
   '-r',
   '--require',
@@ -309,8 +382,11 @@ const NODE_VALUE_FLAGS = new Set([
   '--openssl-config',
 ]);
 /** What runs a local script file: Node, or tsx, which takes Node's flags. */
+// ローカルのスクリプトファイルを実行できるプログラム。
+// Node または同じフラグを受け付ける tsx。
 const SCRIPT_RUNNERS = new Set(['node', 'tsx']);
 /** Node flags after which no script file follows: the code is inline. */
+// その後にスクリプトファイルが続かず、インラインのコードを実行する Node フラグ。
 const NODE_INLINE_FLAGS = new Set(['-e', '--eval', '-p', '--print', '-']);
 
 /**
@@ -319,6 +395,9 @@ const NODE_INLINE_FLAGS = new Set(['-e', '--eval', '-p', '--print', '-']);
  * value-taking flag's value (`--import tsx/esm`, `--require ./hooks.js`), so
  * neither a preload nor a flag is taken for the script.
  */
+// スクリプト中の各 node または tsx コマンドが起動するスクリプトファイル。
+// 値を取るフラグとその値（--import tsx/esm、--require ./hooks.js など）を飛ばし、最初に現れるフラグ以外の単語を採る。
+// 事前読み込みの対象やフラグをスクリプトと誤認しないためである。
 function nodeScripts(text: string): string[] {
   const files: string[] = [];
   for (const command of text.split(COMMAND_SEPARATOR_RE)) {
@@ -348,6 +427,11 @@ function nodeScripts(text: string): string[] {
  * written. A template's `${…}` stays in the text: this repo's own hand-off is
  * `` execSync(`corepack pnpm -r ${filter} run build`) ``.
  */
+// スクリプトが子プロセスに渡すコマンド。
+// コメントを空白にしたソースから、exec、execSync、execFile、spawn などの第 1 引数が文字列またはテンプレートリテラルの場合に読む。
+// 全メンバーを実行できるのはここで起動するものだけで、出力や比較に使う文字列は該当しない。
+// 別の場所で組み立てた引数や argv 配列に分けた引数は解析せず、元のビルドを実行する。
+// テンプレートの補間部分は文字列中に残し、このリポジトリがフィルターを補間する pnpm -r の実行も認識できるようにする。
 function childProcessCommands(src: string): string[] {
   const commands: string[] = [];
   for (const m of stripComments(src).matchAll(
@@ -363,6 +447,8 @@ function childProcessCommands(src: string): string[] {
  * KB; the bound is what keeps a reviewed tree from handing this process a
  * multi-GB file (or a device) to read outside every command deadline.
  */
+// この上限を超える委譲先のスクリプトは読まない。
+// 通常のビルドスクリプトは数 KB であり、上限を設けることで、個別コマンドの期限にかからない場所で巨大なファイルやデバイスを読むことを防ぐ。
 const MAX_HAND_OFF_SCRIPT_BYTES = 1024 * 1024;
 
 /**
@@ -384,6 +470,14 @@ const MAX_HAND_OFF_SCRIPT_BYTES = 1024 * 1024;
  * not matched. A file whose real path leaves the root (`..`, or a symlink out
  * of it) is not read, nor one that is not a regular file of a script's size.
  */
+// ルートの build が node <file> で委譲するローカルスクリプトのうち、ワークスペース全体を実行するものを返す。
+// 該当なしなら undefined。
+// たとえば node scripts/build.js の中で pnpm -r … run build を使う場合、ルートのスクリプト本文だけでは全体を実行することが分からない。
+// 対象メンバーをビルドした後にさらに実行すると全ビルドを繰り返す。
+// このリポジトリでは残り時間を使い切り、テストを実行できなかった。
+// スクリプトが全体を呼び出していても独自のファイル生成を兼ねる場合があるため、真偽値ではなく名前を返し、省略可否は呼び出し側が決める。
+// childProcessCommands が実際に起動するものだけを数え、コメント、ログ、使用法に現れる pnpm -r は除外する。
+// 実パスがルート外に出るもの、通常ファイルでないもの、スクリプトとして大きすぎるものは読まない。
 export function rootBuildFanOutScript(
   root: string,
   text: unknown,
@@ -400,6 +494,7 @@ export function rootBuildFanOutScript(
         return file;
     } catch {
       // Unreadable is not evidence of a fan-out: the build runs as written.
+      // 読めないことから全体呼び出しがあるとは判断できないため、記述どおりビルドする。
     }
   }
   return undefined;
@@ -416,6 +511,11 @@ export function rootBuildFanOutScript(
  * above Node's ~4 GB default, so the scoped build of that one package died of
  * heap exhaustion while the root build of the same tree passes.
  */
+// ルートの build がコンパイラー用に NODE_OPTIONS の --max-old-space-size=<MB> で指定する V8 ヒープ容量。
+// 指定なしなら undefined。
+// 限定ビルドは各メンバーの build を直接実行するので、ルートスクリプトを通じた設定が届かない。
+// このリポジトリはルートで 6144 MB を指定し、packages/cli の tsc --build は Node の既定の約 4 GB を超える。
+// そのため同じツリーのルートビルドは成功しても、このパッケージだけの限定ビルドはヒープ枯渇で失敗していた。
 export function declaredBuildHeapMb(root: string): number | undefined {
   const text = readRootPackage(root)?.scriptsText['build'];
   if (typeof text !== 'string') return undefined;
@@ -424,6 +524,9 @@ export function declaredBuildHeapMb(root: string): number | undefined {
   // flag that sizes only the build script's own process — declares nothing
   // for them. The largest declaration wins: one number is applied to every
   // scoped build, and the compile that needed the larger one is among them.
+  // ビルドが起動するコンパイラーに届くのは NODE_OPTIONS にある指定だけである。
+  // 同じフラグでも子への引数、使用法の文字列、ビルドスクリプト自身のヒープだけを指定する Node 引数なら、コンパイラーの指定にはならない。
+  // 全限定ビルドに同じ値を適用し、大きなヒープを必要とする処理も含むため、最大の指定値を採る。
   let declared: number | undefined;
   for (const m of text.matchAll(
     /\bNODE_OPTIONS=(?:"([^"]*)"|'([^']*)'|(\S*))/g,
@@ -435,6 +538,7 @@ export function declaredBuildHeapMb(root: string): number | undefined {
 }
 
 /** The manifest fields this module reads. */
+// このモジュールが読むマニフェストのフィールド。
 interface ManifestLike {
   name?: unknown;
   scripts?: Record<string, unknown>;
@@ -451,6 +555,9 @@ interface ManifestLike {
  * sibling package), so an optional-dependent is a dependent the closure must
  * see.
  */
+// 宣言された依存先の名前。
+// npm がワークスペースメンバーのリンクに使うすべてのフィールドを含む。
+// optionalDependencies のメンバーも他のフィールドと同様にリンクされ、プラットフォーム依存の兄弟パッケージなどに使われるため、任意依存を含む利用側も探索対象にする。
 function declaredDeps(pkg: ManifestLike): string[] {
   return [
     ...Object.keys(pkg.dependencies ?? {}),
@@ -467,10 +574,12 @@ function declaredDeps(pkg: ManifestLike): string[] {
  * package for and the dirs it reports as skipped both come from this list, so
  * a dir one of them saw and the other did not cannot exist.
  */
+// 肯定の glob が選ぶすべてのディレクトリを、実際のツリーに対して展開する。
+// readWorkspacePackages が調べる一覧を一度だけ作り、正常なパッケージとして返す場合も、読み飛ばしたと報告する場合も、同じ一覧を使う。
 function workspaceDirCandidates(root: string, globs: string[]): string[] {
   const dirs = new Set<string>();
   for (const glob of globs) {
-    if (glob.startsWith('!')) continue; // negations are applied by workspaceDirFor
+    if (glob.startsWith('!')) continue; // negations are applied by workspaceDirFor（否定指定は workspaceDirFor で適用する。）
     const g = glob.replace(/^\.\//, '').replace(/\/$/, '');
     if (g.endsWith('/*')) {
       const base = g.slice(0, -2);
@@ -480,6 +589,9 @@ function workspaceDirCandidates(root: string, globs: string[]): string[] {
         // links a symlinked member as a workspace all the same — dropping it
         // here would be a package the dependency graph cannot see. The
         // package.json probe keeps a broken link from becoming a candidate.
+        // シンボリックリンクをたどる。
+        // Dirent.isDirectory() が false でも npm はリンク先のメンバーをワークスペースとして扱うため、ここで除くと依存グラフから見えなくなる。
+        // package.json の確認により、リンク切れは候補に含めない。
         entries = readdirSync(join(root, base), { withFileTypes: true })
           .filter(
             (e) =>
@@ -500,6 +612,7 @@ function workspaceDirCandidates(root: string, globs: string[]): string[] {
 }
 
 /** The workspace graph a tree expands to, and the dirs it could not read. */
+// ツリーから得られたワークスペースグラフと、読み取れなかったディレクトリ。
 export interface WorkspaceGraph {
   packages: WorkspacePackage[];
   /**
@@ -517,10 +630,18 @@ export interface WorkspaceGraph {
    * it. Either way the test scope treats a non-empty list as "the graph
    * cannot be trusted".
    */
+  // npm はワークスペースとして扱うが、グラフに表せないディレクトリ。
+  // マニフェストを解析できない、name が欠落・空・文字列以外または JSON が null、あるいは所有者を正しく扱えない glob の順序などが該当する。
+  // 具体的なメンバーの後にその親を選ぶ星印がある場合、npm は両方を含めるが、ここでは後の星印にファイルが割り当てられる。
+  // 原因にかかわらず、依存するメンバーを見落とす可能性がある。
+  // name を使えなくても npm はディレクトリ名でリンクする。
+  // マニフェストの構文が壊れていれば通常の新規インストールは EJSONPARSE で失敗するが、インストール済みでその工程を省く場合は気付けない。
+  // そこでテスト範囲の決定では一覧が空でなければ「グラフを信頼できない」とする。
   skipped: string[];
 }
 
 /** Expand the globs against the tree: every workspace package that exists. */
+// glob を実際のツリーに対して展開し、存在するすべてのワークスペースパッケージを集める。
 export function readWorkspacePackages(root: string): WorkspaceGraph {
   const globs = readWorkspaceGlobs(root);
 
@@ -535,6 +656,9 @@ export function readWorkspacePackages(root: string): WorkspaceGraph {
       // separate toolchain with its own lockfile, and building it from
       // here fails. The tell: the POSITIVE globs alone still make the dir its
       // own owner, so a negation is what took the ownership away.
+      // 否定指定で除外したディレクトリは、自身に package.json があってもこのワークスペースに属さない。
+      // たとえば独自のロックファイルとツールチェーンを持つ packages/desktop のビルドはここでは失敗する。
+      // 肯定の glob だけであればディレクトリ自身が所有者になることから、所有権を外したのが否定指定だと分かる。
       const positives = globs.filter((g) => !g.startsWith('!'));
       if (workspaceDirFor(`${dir}/package.json`, positives) === dir) continue;
       // A later POSITIVE glob took the ownership instead — a literal member
@@ -544,6 +668,9 @@ export function readWorkspacePackages(root: string): WorkspaceGraph {
       // attributes its files to the star's dir, so the graph cannot represent
       // it: disclose the dir as unreadable-by-the-graph rather than silently
       // drop a dependent the closure may need.
+      // 後続の肯定の glob が所有権を得た場合。
+      // たとえば packages/foo/nested の後に packages/* があると、npm はどちらの順序でも内側のメンバーを含めるが、この処理は最後に一致した星印のディレクトリを所有者にする。
+      // グラフに表せない依存側を無言で捨てず、当該ディレクトリはグラフから読み取れないと報告する。
       skipped.push(dir);
       continue;
     }
@@ -556,6 +683,8 @@ export function readWorkspacePackages(root: string): WorkspaceGraph {
     }
     // The JSON literal `null` parses fine but has no usable `name`; the
     // property read would otherwise throw past the try/catch.
+    // JSON の null は解析できても有効な name を持たない。
+    // そのままプロパティを参照すると例外が try/catch の外に出る。
     if (pkg === null || typeof pkg.name !== 'string' || !pkg.name) {
       skipped.push(dir);
       continue;
@@ -573,6 +702,7 @@ export function readWorkspacePackages(root: string): WorkspaceGraph {
 }
 
 /** The workspace dirs a change set touches, in stable order. */
+// 変更の影響を受けるワークスペースディレクトリを一定の順序で返す。
 export function affectedWorkspaces(
   changedFiles: string[],
   workspaceGlobs: string[],
@@ -586,10 +716,15 @@ export function affectedWorkspaces(
 }
 
 /** Forward edges for a package list: dir -> the workspace dirs it depends on. */
+// パッケージ一覧の順方向の依存関係。
+// 各ディレクトリから依存先のワークスペースディレクトリを引く。
 function dependencyEdges(packages: WorkspacePackage[]): Map<string, string[]> {
   // A dependency on a name the root shares with a member is on the MEMBER:
   // npm links workspace members by name, never the root. This repo's root
   // and `packages/cli` are both `@qwen-code/qwen-code`.
+  // ルートとメンバーで名前が同じ場合、その名前への依存はメンバーを指す。
+  // npm はワークスペースメンバーを名前でリンクし、ルートをリンクしない。
+  // このリポジトリではルートと packages/cli がどちらも @qwen-code/qwen-code である。
   const byName = new Map<string, WorkspacePackage>();
   for (const p of packages) {
     if (p.dir !== '.' || !byName.has(p.name)) byName.set(p.name, p);
@@ -611,6 +746,9 @@ function dependencyEdges(packages: WorkspacePackage[]): Map<string, string[]> {
  * their code can import by package name. The forward half only: unlike
  * `buildSetFor`, no consumer joins it.
  */
+// dirs とそれらが直接・間接に依存する全ワークスペースをソートして返す。
+// パッケージ名でインポートできる範囲に当たる。
+// buildSetFor と異なり、利用側は含めず順方向だけをたどる。
 export function dependencyClosure(
   dirs: string[],
   packages: WorkspacePackage[],
@@ -643,6 +781,12 @@ export function dependencyClosure(
  * *uses* `core` would drag in everything else that uses `core`, which is the
  * whole monorepo, which is the full run this exists to avoid.
  */
+// 変更対象のワークスペースと、それに直接・間接に依存する全ワークスペース。
+// 変更で壊れうる範囲であり、buildSetFor の逆向きの探索と、build-test が実行するテスト範囲で同じ定義を使う。
+// API の非互換は利用側のコンパイルに、挙動の非互換は利用側のテストに現れる。
+// core を変更した場合、全利用側のコンパイルが通ってもテストは失敗しうる。
+// 逆向きの探索を始めるのは変更対象からだけとし、途中で加わった依存先には広げない。
+// 依存先全部から逆にたどると、たとえば単に core を使う末端の変更で、同じく core を使うモノレポ全体まで対象になってしまう。
 export function reverseDependencyClosure(
   affected: string[],
   packages: WorkspacePackage[],
@@ -681,6 +825,12 @@ export function reverseDependencyClosure(
  * way took the build set from 6 packages to 15 and built the CLI, which the PR
  * does not touch.
  */
+// ビルド対象は、変更された各ワークスペース、その依存先、その利用側で、依存先を先に並べる。
+// パッケージの利用側はビルド済みの型を参照してコンパイルするため、API の非互換は利用側をコンパイルするまで表面化しない。
+// 変更パッケージだけをビルドすれば影響を受けるコードを一切確認せず成功扱いになる。
+// alsoBuild は宣言されたグラフからは予測できずコンパイラーが要求した追加パッケージ（build-test の範囲拡張処理を参照）であり、変更コードではなく依存先である。
+// これを affected に戻すとその利用側も変更の影響対象になってしまう。
+// PR #6866 では web-templates をこのように追加した結果、対象が 6 パッケージから 15 に増え、変更していない CLI もビルドした。
 export function buildSetFor(
   affected: string[],
   packages: WorkspacePackage[],
@@ -692,12 +842,16 @@ export function buildSetFor(
   // 1. The affected packages and everything that depends on them, transitively
   //    (see `reverseDependencyClosure` for why the closure is taken over the
   //    affected set only).
+  // 1. 変更されたパッケージと、それに直接・間接に依存するすべてのパッケージ。
+  // 変更対象だけを起点にする理由は reverseDependencyClosure を参照。
   const consumers = reverseDependencyClosure(affected, packages);
 
   // 2. Those, plus everything they compile against — and plus anything the
   //    compiler explicitly asked for, with its own dependencies. `alsoBuild` joins
   //    HERE, after the reverse closure has been taken, so it brings its
   //    dependencies and not its consumers.
+  // 2. その集合に、コンパイルに必要な依存先と、コンパイラーが明示的に要求したパッケージおよびその依存先を加える。
+  // alsoBuild を逆向きの探索後に加えるので、依存先は含まれるが利用側は増えない。
   const wanted = new Set<string>();
   const addDeps = (dir: string): void => {
     if (wanted.has(dir)) return;
@@ -710,6 +864,9 @@ export function buildSetFor(
   // Dependencies first. A cycle (npm permits one between workspaces) must not
   // hang or drop a package: the visited set makes the walk terminate, and a
   // package already on the stack is emitted by whichever branch finishes first.
+  // 依存先を先にする。
+  // npm が許すワークスペース間の循環があっても、訪問済み集合で探索を終え、対象を落とさない。
+  // スタックにすでにあるパッケージは先に完了した分岐から出力する。
   const order: string[] = [];
   const seen = new Set<string>();
   const visit = (dir: string): void => {
@@ -729,6 +886,10 @@ export function buildSetFor(
   // that had correctly diagnosed the gap could not close it. A dependency nothing
   // declares is still a dependency; build it before the code that turned out to
   // need it.
+  // alsoBuild を最初に探索対象に入れる。
+  // コンパイラーが追加を求めたのは宣言上の依存関係がないからであり、トポロジカルソートは順番の根拠を得られずアルファベット順に戻る。
+  // PR #6866 では web-templates がそれを必要とするパッケージの後に並び、範囲を広げても再実行で同じ失敗が続いた。
+  // 宣言がなくても依存先なら、必要としていることが判明したコードより先にビルドする。
   for (const dir of alsoBuild.filter((d) => wanted.has(d)).sort()) visit(dir);
   for (const dir of [...wanted].sort()) visit(dir);
   return order;

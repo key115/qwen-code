@@ -38,6 +38,7 @@ export function approvalDisplay(
   };
 }
 /** Render generic conversation messages or existing stored display records. */
+// 汎用の会話メッセージ、または既に保存されている表示用レコードを描画する。
 export function historyDisplay(
   records: readonly SessionHistoryRecord[],
 ): HistoryItemWithoutId[] {
@@ -88,6 +89,7 @@ export function getSessionDisplayState(
     pendingAssistantText: state?.initialMessages.pendingAssistantText ?? '',
     workerStatus: state?.initialMessages.activityStatus ?? 'idle',
     // The native permission queue renders local requests outside pending history.
+    // ローカルの権限要求は、ネイティブの権限キューが保留中の履歴とは別に描画する。
     pendingApprovalTools:
       kind === 'local' ? [] : (state?.approvals.map(approvalDisplay) ?? []),
     pendingDisplayHistory: state?.pendingHistory

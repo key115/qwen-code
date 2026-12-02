@@ -21,7 +21,7 @@ import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
-/** AES-256-GCM protector for Runtime seed credentials. */
+/** AES-256-GCM protector for Runtime seed credentials. （Runtime の初期認証情報を AES-256-GCM で保護する。） */
 public final class AesGcmSecretProtector implements SecretProtector {
     private static final Logger LOGGER = LoggerFactory.getLogger(AesGcmSecretProtector.class);
     private static final byte FORMAT_VERSION = 1;

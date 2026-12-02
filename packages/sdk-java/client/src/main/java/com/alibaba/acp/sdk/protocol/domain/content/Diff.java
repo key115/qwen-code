@@ -8,6 +8,7 @@ public class Diff extends Meta {
     private String oldText;
 
     // Getters and setters
+    // ゲッターとセッター
     public String getPath() {
         return path;
     }

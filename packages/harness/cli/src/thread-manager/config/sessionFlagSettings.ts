@@ -21,6 +21,8 @@ export class SessionFlagSettingsError extends Error {}
  * Parse the current session's --settings value. Paths are relative to the
  * session cwd, and the host reports parse failures as session errors.
  */
+// 現在のセッションの --settings 値を解析する。相対パスの基準はそのセッションの
+// 作業ディレクトリで、解析に失敗するとホストがセッションエラーとして報告する。
 export function resolveSessionFlagSettings(
   flagValue: string,
   cwd: string,

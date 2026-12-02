@@ -13,6 +13,7 @@ export interface TuiEnvironmentFlags {
 let environmentFlags: TuiEnvironmentFlags = {};
 
 /** Product components resolve their environment flags before the first frame. */
+// 製品コンポーネントは、最初のフレームを表示する前に環境フラグを解決する。
 export function configureTuiEnvironment(flags?: TuiEnvironmentFlags): void {
   environmentFlags = flags ?? {};
 }

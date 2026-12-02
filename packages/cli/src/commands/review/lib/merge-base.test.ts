@@ -8,6 +8,7 @@ import { describe, it, expect } from 'vitest';
 import { resolveMergeBase, type GitProbe } from './merge-base.js';
 
 /** A git that only knows the refs and merge-bases it is told about. */
+// あらかじめ指定した ref と共通祖先だけを認識する Git のテスト用実装。
 function fakeGit(opts: {
   fetchOk?: boolean;
   refs?: string[];
@@ -40,6 +41,7 @@ describe('resolveMergeBase', () => {
     const r = resolveMergeBase('origin', 'main', 'pr-head', git);
     expect(r).toEqual({ sha: 'aaa111', baseFetchFailed: false });
     // It never had to consult the local branch.
+    // ローカルブランチを参照する必要は一度もなかった。
     expect(git.calls).not.toContain('mergeBase main pr-head');
   });
 
@@ -55,6 +57,7 @@ describe('resolveMergeBase', () => {
 
   it('falls through when the tracking ref exists but has no merge-base', () => {
     // An unrelated history on the remote ref: keep looking rather than give up.
+    // リモートの ref に共通の履歴がなければ、ここで諦めず次の候補を調べる。
     const git = fakeGit({
       refs: ['refs/remotes/origin/main', 'origin/main', 'main'],
       bases: { 'main..pr-head': 'ccc333' },
@@ -68,6 +71,8 @@ describe('resolveMergeBase', () => {
     // The dangerous case: the base was force-pushed, the fetch failed, and the
     // merge-base now points at the old tip. The report must say so, or the
     // review silently examines a diff nobody wrote.
+    // ベースブランチが強制プッシュされ、フェッチが失敗すると、共通祖先が以前の先端を指す場合がある。
+    // そのことを報告しなければ、誰も作っていない差分をそれと気付かずにレビューする。
     const git = fakeGit({
       fetchOk: false,
       refs: ['refs/remotes/origin/main'],
@@ -105,6 +110,8 @@ describe('resolveMergeBase', () => {
     // The caller demotes on this propagation: a catch added HERE would fold
     // a surface failure back into {sha: null} and let the deterministic
     // reason be stamped over an exit that a re-run might fix.
+    // 呼び出し側はここから伝播する例外で扱いを切り替える。
+    // ここで捕捉して {sha: null} にしてしまうと、再実行で回復する可能性のある失敗に、確定的な終了理由を付けてしまう。
     const git = fakeGit({ refs: ['refs/remotes/origin/main'] });
     git.mergeBase = () => {
       throw new Error('surface unavailable');

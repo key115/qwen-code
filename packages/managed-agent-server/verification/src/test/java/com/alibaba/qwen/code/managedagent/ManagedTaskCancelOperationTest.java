@@ -48,6 +48,10 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * order (#12847 A6), replay and conflict under the retained key, the one
  * open operation per Session, a parked cancel that holds no lifecycle
  * hostage, and settlement guarded by the claim or by the parking.
+ *
+ * H4f。実際の SQL で task_cancel 操作を検証する。契約どおりの受付順序（#12847 A6）、保持された
+ * キーによる再生と競合、セッションあたり 1 件の未完了操作、保留したキャンセルがライフサイクル
+ * 処理を妨げないこと、処理権または保留状態で守られる確定が対象である。
  */
 class ManagedTaskCancelOperationTest {
     private static final String TENANT = "cancel-tenant";
@@ -119,6 +123,8 @@ class ManagedTaskCancelOperationTest {
                 HttpStatus.CONFLICT, "idempotency_conflict");
         // Another actor's key is another request: it meets the open
         // operation instead of the first actor's record.
+        // 実行主体が異なれば同じキーでも別の要求になる。最初の主体のレコードを読む代わりに、進行中の操作
+        // に対する判定を受ける。
         refused(() -> store.beginTaskCancelOperation(TENANT, sessionId,
                 runningChild, "another-actor", "key-1", "digest-1"),
                 HttpStatus.CONFLICT, "session_operation_active");
@@ -179,6 +185,8 @@ class ManagedTaskCancelOperationTest {
     // H4f-b: a workflow child_run takes the same admission rule as a child
     // agent's — the cancellable states admit, terminal and
     // recovery_blocked states refuse, and the retained key replays.
+    // H4f-b。workflow の child_run も子エージェントと同じ受付規則に従う。キャンセル可能な状態では受理
+    // し、終端状態と recovery_blocked では拒否し、保持したキーでは再生する。
     @Test
     void aWorkflowTaskAdmitsCancelUnderTheSameRule() {
         workflow = task("child_run", "workflow", "running", "e".repeat(64));
@@ -211,6 +219,8 @@ class ManagedTaskCancelOperationTest {
     // H4f-c: a background Shell and a Monitor take the same admission
     // rule — the cancellable states admit, terminal and recovery_blocked
     // states refuse, and the retained key replays.
+    // H4f-c。バックグラウンドの Shell と Monitor も同じ受付規則に従う。キャンセル可能な状態では受理
+    // し、終端状態と recovery_blocked では拒否し、保持したキーでは再生する。
     @Test
     void theH3TasksAdmitCancelUnderTheSameRule() {
         shell = task("child_run", "background_shell", "running", "f".repeat(64));
@@ -244,6 +254,8 @@ class ManagedTaskCancelOperationTest {
 
     // #13746 F3: a channel delivery admits a cancel only while pending —
     // planned, with no adapter claim — and the retained key replays.
+    // #13746 F3。チャネル配送でキャンセルを受け付けるのは、planned でアダプターがまだ処理権を取得し
+    // ていない待機中の状態だけである。保持したキーでは再生する。
     @Test
     void aDeliveryTaskAdmitsCancelOnlyWhilePending() {
         delivery = task("channel_delivery", "channel_delivery", "pending", "8".repeat(64));
@@ -264,6 +276,8 @@ class ManagedTaskCancelOperationTest {
 
     // A bound Session under storage migration admits no new cancel, as
     // its sibling bound admissions refuse; a retained key still replays.
+    // 関連付け済みセッションのストレージ移行中は、ほかの関連付け済みセッション向け受付と同様、
+    // 新しいキャンセルを拒否する。保持したキーの再生は引き続き可能である。
     @Test
     void theMigrationFenceRefusesANewCancelButNotItsReplay() {
         jdbc.update("INSERT INTO ma_workspace (tenant_id,"
@@ -310,6 +324,7 @@ class ManagedTaskCancelOperationTest {
         refused(() -> begin("key-2", "digest-2", runningChild),
                 HttpStatus.CONFLICT, "session_operation_active");
         // An open cancel blocks close, archive and delete the same way.
+        // 未完了のキャンセルは、クローズ、アーカイブ、削除のいずれの受付も同様に止める。
         refused(() -> store.beginOperation(TENANT, sessionId,
                 OperationKind.CLOSE, ACTOR_DIGEST, "close-1", "close-digest"),
                 HttpStatus.CONFLICT, "session_operation_active");
@@ -317,6 +332,8 @@ class ManagedTaskCancelOperationTest {
 
     // Two keys racing on the same task: the Session lock serializes them,
     // so exactly one is admitted and the other meets the open operation.
+    // 同じタスクに対する 2 つのキーが競合しても、セッションのロックで直列化される。受け付けられるのは
+    // ちょうど一方で、もう一方は未完了の操作に対する判定を受ける。
     @Test
     void competingKeysAdmitExactlyOne() throws Exception {
         TransactionTemplate competition = new TransactionTemplate(
@@ -363,6 +380,7 @@ class ManagedTaskCancelOperationTest {
         assertThat(parked.deliveryState()).isEqualTo("BLOCKED");
         assertThat(parked.failureCode()).isEqualTo("task_cancel_unconfirmed");
         // Never claimed again: a parked cancel is only reconciled.
+        // 保留されたキャンセルは状態の照合だけを行い、処理権を再取得しない。
         assertThat(store.claimOperation(TENANT, sessionId,
                 admitted.operationId(), "owner-2", Duration.ofSeconds(30)))
                 .isEmpty();
@@ -375,11 +393,14 @@ class ManagedTaskCancelOperationTest {
         // Due for reconciliation is still not claimable (D7-2): its
         // acceptance is unknown, so no claim may send it again, however
         // early it parked.
+        // 照合の期限が来ても処理権は取得できない（D7-2）。受理されたかどうかが不明なため、どれほど早く
+        // 保留されていても、再送のための処理権取得は認めない。
         assertThat(store.claimOperation(TENANT, sessionId,
                 admitted.operationId(), "owner-2", Duration.ofSeconds(30)))
                 .isEmpty();
         assertThat(read(admitted).state()).isEqualTo("RECOVERY_BLOCKED");
         // Not open: a new cancel is admitted, and so is the close.
+        // 未完了の操作として数えないため、新しいキャンセルもクローズも受け付ける。
         OperationRecord second = begin("key-2", "digest-2", runningChild)
                 .operation();
         settle(second, TaskCancelOutcome.completed());
@@ -388,10 +409,13 @@ class ManagedTaskCancelOperationTest {
                 .operation().kind()).isEqualTo(OperationKind.CLOSE);
         // The reconciliation resolves the parked one from evidence; a
         // leased writer cannot touch a parked row and vice versa.
+        // 保留中の操作は照合時に証拠から結果を判断する。リースを持つ書き込み元は保留行を変更できず、
+        // その逆も同様である。
         assertThat(store.settleTaskCancel(TENANT, sessionId,
                 admitted.operationId(), "owner", claimed.claimGeneration(),
                 TaskCancelOutcome.completed(), 0)).isFalse();
         // Unknown evidence parks it again for the recheck.
+        // 証拠から結果を判断できない場合は、再確認するため再度保留する。
         assertThat(store.settleParkedOperation(due,
                 AcceptanceVerdict.unknown(), now.get() + 60_000)).isTrue();
         assertThat(read(admitted).state()).isEqualTo("RECOVERY_BLOCKED");
@@ -418,6 +442,7 @@ class ManagedTaskCancelOperationTest {
                 .extracting(OperationTarget::operationId)
                 .containsExactly(admitted.operationId());
         // The lifecycle coordinator's scan never sees a task cancel.
+        // タスクのキャンセルはライフサイクルコーディネーターの走査対象にならない。
         assertThat(store.findDeliverableOperations(now.get(), 10))
                 .extracting(OperationTarget::operationId)
                 .doesNotContain(admitted.operationId());
@@ -440,6 +465,8 @@ class ManagedTaskCancelOperationTest {
         // Terminal for good: the blocked range of the pending index that
         // the per-second scans walk never holds it, however far the clock
         // moves.
+        // この終端状態は変わらない。時計をどこまで進めても、毎秒の走査がたどる保留インデックスの
+        // blocked 範囲には入らない。
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM"
                 + " ma_operation WHERE delivery_state = 'BLOCKED'"
                 + " AND available_at <= ?", Integer.class,
@@ -457,6 +484,10 @@ class ManagedTaskCancelOperationTest {
     // admitted on a Turn that had already ended leaves nothing, so a natural
     // end that raced ahead of the stop stays natural. The internal key,
     // with its space, round-trips through the command table.
+    // 実際の SQL でリレーの根拠を検証する。ターンが CANCELLING に入ってキャンセルが実際に効いた場合
+    // だけ turn.cancel.requested が残る。すでに終了したターンに対して受け付けたキャンセルは何も残さ
+    // ず、停止要求より先に自然終了したターンは自然終了として扱う。内部キーは空白を含めて
+    // コマンドテーブルから元どおり読み出せる。
     @Test
     void onlyAnEffectiveCancelIsTheStopsEvidence() {
         for (String[] turn : new String[][] {{"turn-live", "RUNNING"},
@@ -488,6 +519,8 @@ class ManagedTaskCancelOperationTest {
 
     // The stop arm's heartbeat read goes by the record's primary key and
     // reads the committed body's stop request and run line.
+    // 停止処理のハートビートはレコードの主キーで検索し、コミット済みの本体から停止要求と実行を表す行を
+    // 読む。
     @Test
     void theStopStateReadsTheCommittedBody() {
         jdbc.update("INSERT INTO ma_session_record"

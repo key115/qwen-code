@@ -57,6 +57,9 @@ describe('customDeepMerge', () => {
       path.join('.') === 'a' ? MergeStrategy.SHALLOW_MERGE : undefined;
     const result = customDeepMerge(getMergeStrategy, target, source);
     // This is still a deep merge, but the properties of the object are merged.
+    //
+    // 日本語
+    // 深いマージであり、オブジェクトのプロパティもマージする。
     expect(result).toEqual({ a: { x: 1, y: 2, z: 2 } });
   });
 

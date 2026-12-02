@@ -89,6 +89,9 @@ export interface WorkflowRunnerOptions {
    * Loads the script a `scriptPath` or saved-workflow `name` call runs, in
    * place of reading `scriptPath` here. The Workflow tool passes the load it
    * showed for approval, so the content that runs is the content approved.
+   *
+   * 日本語
+   * scriptPath または保存済みワークフローの name で指定された実行対象のスクリプトを読み込みます。ここで scriptPath を読み直す代わりに、Workflow ツールが承認時に表示した内容を渡します。承認した内容と実行する内容を一致させるためです。
    */
   loadScript?: () => Promise<ResolvedSavedWorkflow>;
   args: unknown;
@@ -96,24 +99,33 @@ export interface WorkflowRunnerOptions {
   dispatch?: WorkflowAgentDispatch;
   onUpdate?: (entry: WorkflowTask) => void;
   runInBackground?: boolean;
-  /** Client-started tools have no model tool-result continuation. */
+  /** Client-started tools have no model tool-result continuation. （クライアントが起動したツールには、モデルがツール結果を受け取って続行するターンがありません。） */
   notifyOnCompletion?: boolean;
   /**
    * Where this session's authoring reference is, sent with a failed background
    * run's completion notification. Omitted for a script the model did not
    * author (a saved workflow), where "fix the script" would be wrong advice.
+   *
+   * 日本語
+   * セッションの作成用リファレンスの場所です。バックグラウンド実行が失敗したときの完了通知に含めます。保存済みワークフローなど、モデルが作成していないスクリプトには修正の案内が適切でないため、省略します。
    */
   authoringHint?: string;
   /**
    * Refuse `workflow({ scriptPath })` inside the script. Set for a call the
    * model made in a name-only session (`tools.workflowNameOnly`); a run the
    * host starts itself is not the model's and is left unrestricted.
+   *
+   * 日本語
+   * スクリプト内からの workflow({ scriptPath }) を拒否します。モデルが名前だけを使えるセッション（tools.workflowNameOnly）で呼び出した場合に設定します。ホスト自身が起動したワークフローは、この条件では制限しません。
    */
   restrictNestedScriptPaths?: boolean;
   /**
    * Refuse every nested `workflow()` resolution, by name or path. Set by a
    * host whose launch pinned exactly one script (the managed workflow
    * child): any nested resolution would run bytes the pin never examined.
+   *
+   * 日本語
+   * 名前とパスのどちらでも、入れ子の workflow() の解決を拒否します。管理対象ワークフローの子プロセスなど、起動を一つのスクリプトに固定したホストで設定します。入れ子を解決すると、固定時に調べていない内容を実行してしまいます。
    */
   refuseNestedWorkflows?: boolean;
   /**
@@ -122,6 +134,9 @@ export interface WorkflowRunnerOptions {
    * workflow child): a text-only `agent()` runs against an empty
    * declaration list while a tool-bearing `agent()` is refused, never
    * letting a tool dispatch reach the wrong tree or host.
+   *
+   * 日本語
+   * この実行の agent() でサブエージェントにツールを一切渡しません。管理対象ワークフローの子プロセスなど、サンドボックスでマネージャーのツール呼び出しを扱えないホストで設定します。テキストだけの agent() は空の宣言一覧で実行し、ツールの指定を伴う agent() は拒否します。ツール呼び出しが別のツリーやホストに届くのを防ぎます。
    */
   refuseSubagentTools?: boolean;
 }
@@ -132,6 +147,9 @@ export interface WorkflowRunnerOptions {
  * A name recorded from a path in a subdirectory, one a same-named project
  * workflow shadows, or one a retry carried over to an inline copy would send a
  * resume to a different script, or to none.
+ *
+ * 日本語
+ * 名前だけを使うセッションが、この実行を再開するときに指定できる名前です。実行のワークフロー名が、現在もこの実行のスクリプトへ解決される場合にだけ設定します。サブディレクトリ内のパスから記録した名前や、プロジェクトの同名ワークフローに隠れる名前、再試行でインラインのコピーに引き継いだ名前を使うと、別のスクリプトへ解決されたり見つからなかったりします。
  */
 async function resolveResumeName(
   config: Config,
@@ -177,6 +195,11 @@ export type WorkflowRunSettlement =
  * to the tasks view and cancel; a mock or host that cannot answer counts
  * as off. A Channel turn that cannot deliver a background result
  * (`isBackgroundWorkflowBlocked`) keeps its workflows in the foreground.
+ *
+ * 日本語
+ * モデルが要求するバックグラウンド実行をホストが扱えるかどうかです。バックグラウンド実行は結果が確定する前に戻り、完了後に会話を通して報告します。対話 TUI、ACP セッション（Web Shell や IDE クライアント）、ヘッドレス実行はいずれも完了を通知キューへ渡します。ヘッドレス実行は完了を待って終了します。ホストが完了コールバックを登録していなければ、ツールは拒否します。
+ * Qwen Session Agent のアダプターは最初のプロンプトだけを読むため、切り離したワークフローの完了を届けられません。
+ * ACP セッションではワークフローを制御できることも必要です。設定の再読み込みでツールを登録したまま無効になる可能性があるので、ワークフローが有効で、bare モードではなく、ワークスペースが信頼されていることを確認します。条件を満たさなければクライアントはセッションのワークフローを表示せず、キャンセルも拒否するため、バックグラウンド実行を確認も停止もできません。isTrustedFolder が返す、serve 層がタスク表示とキャンセルにも使う信頼判定を参照します。判定を返せないモックやホストでは無効です。バックグラウンド実行の結果を届けられないチャネルのターン（isBackgroundWorkflowBlocked）では、ワークフローを前景で実行します。
  */
 export function hostSupportsBackgroundWorkflows(
   config: Pick<
@@ -208,9 +231,12 @@ export class WorkflowRunHandle {
    * an inline script could not be persisted (no `storage`, symlinked root,
    * write failure) — callers report the run without it rather than naming a
    * path that does not exist.
+   *
+   * 日本語
+   * この実行のスクリプトがディスクにある場所です。{scriptPath} 指定で起動したファイル、またはインラインの {script} の保存済みコピーを指します。storage がない、ルートがシンボリックリンク、書き込みに失敗したなどの理由でインラインスクリプトを保存できなければ undefined です。呼び出し元は存在しないパスを提示せずに実行を報告します。
    */
   readonly scriptPath: string | undefined;
-  /** This run's resume journal, when the config has a `storage` to hold one. */
+  /** This run's resume journal, when the config has a `storage` to hold one. （設定に保存先の storage がある場合の、この実行の再開用ジャーナルです。） */
   readonly journalPath: string | undefined;
   readonly sourceRef: WorkflowSourceRef | undefined;
 
@@ -262,9 +288,16 @@ const WORKFLOW_SCRIPT_SYNTAX_HINT =
  * is nothing to report on — no runId, no journal, no registry entry, no
  * snapshot — and the caller should say the workflow was not launched rather
  * than that it failed.
+ *
+ * 日本語
+ * 実行を作成する前にスクリプトを拒否しました。コンパイルに失敗した、ワークフローが扱えない構文を使っている、または再開時に再生できない処理を呼び出している場合です。
+ * WorkflowExecutionError とは意味が異なります。そちらは実行が存在し、実行中に失敗したことを呼び出し元へ伝えます。こちらでは runId、ジャーナル、レジストリ項目、スナップショットがまだありません。呼び出し元は、実行中の失敗ではなく、ワークフローを起動できなかったと報告します。
  */
 export class WorkflowScriptNotLaunchedError extends Error {
   /**
+   *
+   * 日本語
+   * detail はスクリプトの問題です。hint は detail の後に加える代表的な原因で、既定ではコンパイル失敗につながる構文の例です。原因が別に分かっている拒否では空にして、存在しない TypeScript 構文を探すよう案内しないようにします。
    * @param detail What is wrong with the script.
    * @param hint The usual causes, appended after `detail`. Defaults to the
    *   syntax causes of a compile failure; a refusal with a cause of its own
@@ -291,6 +324,9 @@ export class WorkflowScriptNotLaunchedError extends Error {
  * why this is a class and not a bare `Error`: the tool cannot tell it from
  * a genuine start failure by looking at the caller's signal, and would
  * otherwise surface "cancelled" as an unexplained error.
+ *
+ * 日本語
+ * レジストリへ登録する前にキャンセルされた起動です。バックグラウンド起動で呼び出し元のシグナルが中止した場合と、どちらのモードでも呼び出し元のシグナルに変更がないまま WorkflowRunRegistry.cancelStarting または abortAll が実行自身のコントローラーを中止した場合があります。後者は呼び出し元のシグナルだけでは本当の起動失敗と区別できないため、専用のクラスにします。通常の Error では理由不明の「キャンセル」として表示してしまいます。
  */
 export class WorkflowStartCancelledError extends Error {
   constructor() {
@@ -304,6 +340,9 @@ export class WorkflowStartCancelledError extends Error {
  * from disk, or present but unreadable. A class so a host starting the resume
  * on a caller's behalf can tell this refusal — which a rerun answers — from a
  * fault in the host itself.
+ *
+ * 日本語
+ * 再生用のジャーナルを用意できずに拒否した再開です。ディスクにない場合と、存在しても読めない場合があります。専用のクラスにすることで、呼び出し元に代わり再開するホストが、再実行で対処できるこの拒否と、ホスト自身の障害を区別できます。
  */
 export class WorkflowJournalUnavailableError extends Error {
   constructor(
@@ -322,6 +361,10 @@ export class WorkflowJournalUnavailableError extends Error {
  * Retrying a run from history refuses one whose checkpoint is on disk, so a
  * resume that starts without writing one leaves another process free to be
  * the second runner on its journal. Nothing was started when this is thrown.
+ *
+ * 日本語
+ * 再開する実行が再び動作中であることを記録できませんでした。
+ * 履歴から再試行する処理はディスクにチェックポイントがある実行を拒否します。記録せず再開すると、別のプロセスも同じジャーナルで実行を始める可能性があります。この例外が発生した時点では、まだ何も開始していません。
  */
 export class WorkflowCheckpointUnwritableError extends Error {
   constructor(readonly runId: string) {
@@ -359,6 +402,10 @@ export class WorkflowRunner {
     const budget = WorkflowBudgetImpl.fromConfig(config);
     // Read once per run: a guideline the user changes mid-run applies from the
     // next run, the same way the tool description does.
+    //
+    // 日本語
+    // 実行ごとに一度だけ読みます。実行中にユーザーがガイドラインを変更した場合は、
+    // ツールの説明と同じく次の実行から反映します。
     const sizeCaps = resolveWorkflowSizeCaps(
       config.getWorkflowSizeGuideline?.() ??
         resolveWorkflowSizeGuidelineSetting(undefined),
@@ -397,6 +444,12 @@ export class WorkflowRunner {
     // process still has one, else its snapshot (the registry does not outlive
     // the process). Read once, for the sourceRef guard below and for putting
     // back the inline script copy a resume that fails to start overwrote.
+    //
+    // 日本語
+    // 今回の起動の前の実行状態です。プロセスが保持していればレジストリ項目を、
+    // なければスナップショットを使います。レジストリはプロセスの終了後には残りません。
+    // 後続で sourceRef を検査するためと、再開の起動に失敗したときに
+    // 上書きしたインラインスクリプトを元に戻すために、一度だけ読みます。
     let previousRun:
       | Pick<WorkflowSnapshot, 'sourceRef' | 'script'>
       | undefined = previousEntry;
@@ -414,6 +467,11 @@ export class WorkflowRunner {
     // Set once the run's checkpoint has been written (or found to have
     // nowhere to live), by whichever of the two paths below wrote it; the
     // settlement waits on it before removing the file.
+    //
+    // 日本語
+    // 実行のチェックポイントを書き込んだ時点か、保存先がないと分かった時点で設定します。
+    // 後続の二つの処理のうち、チェックポイントを扱った側がどちらでも設定します。
+    // 実行結果の確定では、この処理の終了を待ってからファイルを削除します。
     let checkpointWrite: Promise<WorkflowCheckpointWrite> | undefined;
     const checkpointContext = () => ({
       sessionId: config.getSessionId?.() ?? '',
@@ -448,6 +506,10 @@ export class WorkflowRunner {
 
       // The gate's own compile hands its meta back: one compile, one
       // error taxonomy for the bytes this run launches.
+      //
+      // 日本語
+      // 起動の判定自体がコンパイルし、得られた meta を返します。
+      // 実行する内容を一度だけコンパイルし、エラーの分類もそこにそろえます。
       const gate = workflowPreLaunchGate(script);
       if (gate.refusal !== undefined) {
         throw new WorkflowScriptNotLaunchedError(
@@ -463,6 +525,13 @@ export class WorkflowRunner {
         // continuation, so it is refused before anything is spent or written.
         // Without storage there is no journal to have lost, and a resume
         // there has always been a live run under the old id.
+        //
+        // 日本語
+        // 再開ではジャーナルを再生します。再生できる記録がなければ、
+        // 続行に見えても古い実行 ID で全エージェントを起動し直すため、
+        // トークン消費や書き込みの前に拒否します。
+        // storage がなければ、そもそも失われるジャーナルはありません。
+        // その場合の再開は従来どおり、古い ID で新たに実行します。
         const loaded = await journal?.load();
         if (loaded?.kind === 'missing') {
           throw new WorkflowJournalUnavailableError(
@@ -498,6 +567,12 @@ export class WorkflowRunner {
         // reference. Without it this guard could not fire, and the resumed
         // run would settle without the reference and overwrite the snapshot
         // that held it.
+        //
+        // 日本語
+        // 再起動後は、実行が参照を持っていたことを知る情報は
+        // スナップショットにだけ残ります。参照を確認できないとこの検査が働かず、
+        // 再開した実行が参照なしで完了し、
+        // 参照を残していたスナップショットを上書きします。
         if (!previousRun) {
           previousRun = await readWorkflowSnapshot(config, runId);
         }
@@ -514,10 +589,23 @@ export class WorkflowRunner {
       // classifier — which only knows the caller's signal and the entry's
       // status — record the run as failed, or completed for a dispatch-free
       // script, under a client that was just told `{cancelled: true}`.
+      //
+      // 日本語
+      // レジストリで cancelStarting や abortAll によってキャンセルすると、
+      // 呼び出し元のシグナルには触れず、予約したコントローラーを中止します。
+      // どちらのモードでもキャンセルとして扱います。登録を続けると、
+      // 結果の分類が、呼び出し元のシグナルとレジストリ項目の状態しか知らないため、
+      // 失敗、または起動を行わないスクリプトでは完了と記録してしまいます。
+      // クライアントにはすでに {cancelled: true} を伝えています。
       assertStartNotCancelled();
       // The caller's own abort is reported the same way for a background
       // start; a foreground start registers and settles `cancelled` so the
       // caller's tool result carries the run it asked for.
+      //
+      // 日本語
+      // バックグラウンド起動では、呼び出し元自身の中止も同じ方法で報告します。
+      // 前景で起動する場合は登録した上で cancelled として結果を確定し、
+      // 呼び出し元のツール結果に要求した実行が含まれるようにします。
       callerWasAbortedBeforeStart = options.signal.aborted;
       if (journal && !(await journal.ensureExists())) {
         journalPath = undefined;
@@ -529,6 +617,15 @@ export class WorkflowRunner {
       // lands before the `source` record below and every dispatch's lines, and
       // a start that fails from here on reaches `journal.remove()`, which waits
       // for it before deleting.
+      //
+      // 日本語
+      // 何より先に記録をキューへ入れ、起動した実行のジャーナルを空にしません。
+      // 後から再開する際に、最初の結果より前に中断した実行と、
+      // ジャーナルがなくなった実行を区別できます。
+      // 低速なディスクで起動を待たせないよう、書き込み完了を待たずに進みます。
+      // 追記は直列化するので、後続の source 記録や起動の行より先に書き込まれます。
+      // この地点以降に起動が失敗した場合は journal.remove() が呼ばれ、
+      // この記録の完了を待ってからファイルを削除します。
       if (journal && journalPath && !options.resumeFromRunId) {
         void journal.markLaunched();
       }
@@ -548,6 +645,14 @@ export class WorkflowRunner {
       // the original run, which is the file the model was told to edit; a
       // resume that then fails to start puts the original back (see the
       // catch below).
+      //
+      // 日本語
+      // 実行の開始が確実になってから永続化します。コンパイルできないスクリプトや、
+      // レジストリによって取り消された起動のファイルは
+      // 残りません。インラインスクリプトを再開する場合は以前の実行のコピーを
+      // 上書きします。そのコピーが、モデルに編集するよう案内したファイルです。
+      // その後の再開が起動に失敗した場合は、
+      // 後続の catch で元のコピーを戻します。
       if (options.script !== undefined && scriptPath === undefined) {
         const persisted = await persistInlineWorkflowScript(
           config,
@@ -592,6 +697,10 @@ export class WorkflowRunner {
         ...(sourceRef ? { sourceRef } : {}),
         // Parsed by the pre-launch gate, so clients can show the declared
         // phases before the script reaches them.
+        //
+        // 日本語
+        // 起動前の判定で解析するため、クライアントはスクリプトが
+        // 宣言済みのフェーズへ到達する前からそれらを表示できます。
         meta: scriptMeta,
         status: 'running',
         startTime: Date.now(),
@@ -599,6 +708,10 @@ export class WorkflowRunner {
         abortController: controller,
         // The registry and `/workflows` show one run: a turn target is not
         // this run's cap, and its spend is not this run's alone.
+        //
+        // 日本語
+        // レジストリと /workflows が表示するのは一回の実行です。
+        // ターンの目標と使用量には、その実行だけの上限と使用量とは別の範囲が含まれます。
         tokenBudgetTotal: budget.runCap(),
         script,
         scriptPath,
@@ -608,6 +721,12 @@ export class WorkflowRunner {
         // copy it first. The name is resolved here — from the resumed run
         // too, which a caller re-running a saved workflow's inline source
         // does not pass — so the hint follows the same decision.
+        //
+        // 日本語
+        // 保存済みワークフローはユーザーのファイルなので、復旧手順では先にコピーするよう案内します。
+        // 名前はこの時点で解決します。再開した実行からも名前を取得します。
+        // 呼び出し元が保存済みワークフローの内容をインラインで再実行すると名前を渡さないため、
+        // その場合も案内が同じ判断に従うようにします。
         ...(options.authoringHint && !workflowName
           ? { authoringHint: options.authoringHint }
           : {}),
@@ -636,6 +755,20 @@ export class WorkflowRunner {
       // refusal protects: with no journal there is nothing for a second
       // runner to interleave, and a history retry of such a run is refused
       // for want of one anyway.
+      //
+      // 日本語
+      // 再開時のチェックポイントは、書けなければ起動しません。
+      // 履歴からの retry は、チェックポイントがディスクに残る実行を、
+      // プロセスの終了が確認できないものとして拒否します。
+      // チェックポイントを作らずに再開を登録すると、別のプロセスが
+      // 同じジャーナルに対して実行を開始できます。そのため、先に書き込み完了を待ちます。
+      // register は実行の終了済み項目を置き換えるので、その後では
+      // 巻き戻しが必要になります。この時点では戻すものがありません。
+      //
+      // 今回の再開にジャーナルがある場合にだけ行います。
+      // ジャーナルがなければ、二つ目の実行と書き込みが交互になる対象がなく、
+      // 履歴からの再試行も
+      // ジャーナルがない時点で拒否されます。
       if (options.resumeFromRunId && journalPath) {
         checkpointWrite = Promise.resolve(
           await writeWorkflowCheckpoint(
@@ -652,6 +785,14 @@ export class WorkflowRunner {
         // `failed` under a caller that was just told it was cancelled --
         // exactly what the earlier check exists to prevent. The catch below
         // takes the checkpoint back.
+        //
+        // 日本語
+        // この書き込みは、上の検査と register の間で唯一の await です。
+        // register 自体はコントローラーを参照しないため、
+        // 書き込み中にキャンセルされたときに検査しなければ、結局登録して
+        // キャンセルを通知済みの呼び出し元の実行を failed と確定してしまいます。
+        // 上の検査も同じ状態を防ぐためのものです。
+        // 後続の catch でチェックポイントを取り除きます。
         assertStartNotCancelled();
       }
       entry = registry?.register(registration, controller);
@@ -670,6 +811,11 @@ export class WorkflowRunner {
       // Written above for a resume that then failed to start: left behind it
       // would read as a live run in another process, and refuse every later
       // retry until the pid that wrote it is gone.
+      //
+      // 日本語
+      // 上でチェックポイントを書いた後に、再開が起動に失敗しました。
+      // 残すと別のプロセスから実行中に見え、作成した PID のプロセスが
+      // 終了するまで、以降の再試行を毎回拒否します。
       if ((await checkpointWrite) === 'written') {
         await removeWorkflowCheckpoint(config, runId);
       }
@@ -680,6 +826,12 @@ export class WorkflowRunner {
     // settles. Not awaited: a fresh run has no history entry for anyone to
     // retry, so nothing about starting depends on it, and the settlement
     // below waits for it before removing it. A resume wrote its own above.
+    //
+    // 日本語
+    // このプロセスが実行結果を確定する前に終了した場合に備え、後から
+    // 別のプロセスがこの実行を見つけられるようにします。新規実行には
+    // 再試行する履歴がまだなく、起動は書き込みに依存しないので完了を待ちません。
+    // 後続の結果確定では書き込みを待ってから削除します。再開の場合は上で記録済みです。
     if (!checkpointWrite && entry) {
       checkpointWrite = writeWorkflowCheckpoint(
         config,
@@ -692,10 +844,17 @@ export class WorkflowRunner {
         options.onUpdate(entry);
       } catch {
         // UI refresh failures must not affect workflow execution.
+        //
+        // 日本語
+        // UI の更新に失敗しても、ワークフロー実行に影響を与えてはいけません。
       }
     };
     // The large-run flag. Checked whenever the run schedules an agent or
     // records spend; the registry keeps only the first warning.
+    //
+    // 日本語
+    // 大規模実行として扱う条件です。エージェントの起動を予約したときや
+    // 使用量を記録したときに確認し、レジストリは最初の警告だけを保持します。
     const maybeWarnSize = (): void => {
       const current = registry?.get(runId);
       if (!registry || !current || current.sizeWarning !== undefined) return;
@@ -703,6 +862,9 @@ export class WorkflowRunner {
       let settledAgents = 0;
       for (const dispatch of current.dispatches) {
         // A journal replay spends nothing and schedules no agent.
+        //
+        // 日本語
+        // ジャーナルを再生してもトークンを消費せず、エージェントも起動しません。
         if (dispatch.status === 'cached') continue;
         scheduledAgents++;
         if (
@@ -722,6 +884,9 @@ export class WorkflowRunner {
         logWorkflowSizeWarning(config, new WorkflowSizeWarningEvent(warning));
       } catch {
         // Telemetry must never disturb the run it describes.
+        //
+        // 日本語
+        // テレメトリの処理によって、観測対象の実行に影響を与えてはいけません。
       }
     };
     const emitter: WorkflowOrchestratorEmitter = {
@@ -749,6 +914,10 @@ export class WorkflowRunner {
         if (!isCurrentEntry()) return;
         // No emitUpdate: budgetUpdated fires right after and renders both
         // updates together (avoids 2x TUI redraws per agent).
+        //
+        // 日本語
+        // emitUpdate は呼びません。直後の budgetUpdated で二つの更新をまとめて描画し、
+        // エージェントごとに TUI を二回描画せずに済みます。
         registry?.onAgentCompleted(runId);
       },
       dispatchQueued: (event) => {
@@ -775,6 +944,10 @@ export class WorkflowRunner {
       },
       // The registry records this without firing a status update, avoiding a
       // TUI redraw per line while retaining the real replay timestamp.
+      //
+      // 日本語
+      // レジストリは状態更新を通知せずに記録するので、
+      // 実際に再生した時刻を保持しつつ、ログ一行ごとの TUI の再描画を避けられます。
       logAppended: (line) => {
         if (!isCurrentEntry()) return;
         registry?.onLogAppended(runId, line);
@@ -826,6 +999,11 @@ export class WorkflowRunner {
               // A model call in a name-only session runs no script it cannot
               // name, nested or not. Any other malformed ref falls through to
               // the resolver's own type error.
+              //
+              // 日本語
+              // 名前だけを使えるセッションでモデルが要求した場合は、
+              // 入れ子であっても、名前で指定できないスクリプトは実行しません。
+              // その他の不正な参照は、解決処理自体が型エラーとして報告します。
               if (
                 options.restrictNestedScriptPaths === true &&
                 typeof ref === 'object' &&
@@ -855,6 +1033,14 @@ export class WorkflowRunner {
           // contingency — can still finish normally. Settle with the
           // entry's terminal state instead of reporting a success that
           // contradicts the registry entry, telemetry, and snapshot.
+          //
+          // 日本語
+          // 保留していた成功結果は、中止時でも待ち合わせを成功として抜けます。
+          // そのため、ダイアログからのキャンセルや resolvePendingApproval の例外時の処理で、
+          // スクリプト実行中にレジストリ項目を終了状態にした場合も、
+          // スクリプトが通常どおり戻ることがあります。
+          // 他の記録と矛盾する成功を報告せず、レジストリ項目の終了状態を
+          // 使用し、テレメトリとスナップショットにも合わせます。
           if (entry && isTerminalWorkflowStatus(entry.status)) {
             return {
               ok: false,
@@ -879,6 +1065,15 @@ export class WorkflowRunner {
           // consequence of that settlement, not a new fact about the run.
           // Report the entry's state and its own message, not the
           // rejection's.
+          //
+          // 日本語
+          // 成功経路と同じ判定です。ダイアログからのキャンセルや
+          // 承認の例外時の処理によって外部から項目を終了状態にした場合、
+          // その後に生じる中止によって
+          // サンドボックスが拒否します。ここに届く拒否は、
+          // 新しい実行結果ではなく、すでに結果を確定したことによるものです。
+          // 拒否の内容ではなく、
+          // レジストリ項目の状態とメッセージを報告します。
           if (entry && isTerminalWorkflowStatus(entry.status)) {
             return {
               ok: false,
@@ -908,6 +1103,14 @@ export class WorkflowRunner {
             // dispatches keep draining (mutating the live entry) across
             // the snapshot write's awaits, and a post-await read made
             // the snapshot and telemetry disagree with each other.
+            //
+            // 日本語
+            // 最初の await の前にテレメトリへ渡す値を取得します。
+            // complete() または fail() からここまでの finally には
+            // 中断点がないので、この値が結果確定時点の状態です。
+            // スナップショットの書き込みを待つ間にも進行中の起動は終了処理を続け、
+            // 稼働中の項目を更新します。await の後で読み取ると、
+            // スナップショットとテレメトリが一致しなくなります。
             const telemetryEvent = new WorkflowRunEvent({
               status: entry.status,
               agents_dispatched: entry.agentsDispatched,
@@ -916,6 +1119,12 @@ export class WorkflowRunner {
               // dispatch that failed or replayed from cache still counts as
               // completed, so without these three a run that lost half its
               // fan-out and one that lost none report identically.
+              //
+              // 日本語
+              // カウンターではなく各起動の記録を参照します。
+              // 失敗した起動やキャッシュから再生した起動も完了件数には含まれるので、
+              // 三つの値を記録しなければ、並行起動の半分を失った実行と、
+              // 全てが正常な実行が同じ結果として報告されます。
               agents_failed: entry.dispatches.reduce(
                 (n, dispatch) => (dispatch.status === 'failed' ? n + 1 : n),
                 0,
@@ -937,18 +1146,31 @@ export class WorkflowRunner {
               // Lets the owning session retire its unpersisted history
               // cache entry: once the run is safely on disk, a sibling's
               // deletion must win over the stale in-memory copy.
+              //
+              // 日本語
+              // 所有元のセッションが、永続化前に使っていた履歴キャッシュの項目を除けるようにします。
+              // 実行をディスクへ安全に保存した後は、別のセッションが削除した場合に
+              // 古いメモリ上のコピーが復元されてはいけません。
               registry?.notifySnapshotPersisted(entry.runId);
             }
             try {
               logWorkflowRun(config, telemetryEvent);
             } catch {
               // Telemetry must not affect workflow execution.
+              //
+              // 日本語
+              // テレメトリの処理は、ワークフロー実行に影響を与えてはいけません。
             }
           }
           await journal?.drain();
           // The run settled, so nothing is left for a later process to
           // claim — even when the snapshot write failed, since a claim would
           // then call a run interrupted that was not.
+          //
+          // 日本語
+          // 実行結果は確定したため、後から別のプロセスが引き取る作業は残っていません。
+          // スナップショットの書き込みに失敗した場合も同様です。引き取ると
+          // 実際には中断していない実行を中断と報告してしまいます。
           if (checkpointWrite) {
             await checkpointWrite;
             await removeWorkflowCheckpoint(config, runId);
@@ -972,6 +1194,9 @@ export class WorkflowRunner {
  * Duck-typed extraction so vm-realm Errors (raised inside the sandbox)
  * don't coerce to "Error: <msg>" via toString(). See workflow-orchestrator.ts
  * for the matching helper on the orchestrator side.
+ *
+ * 日本語
+ * サンドボックス内で生じた VM 側の Error が toString() によって "Error: <msg>" にならないよう、対象に message があるかを見て本文を取り出します。起動管理側の対応するヘルパーは workflow-orchestrator.ts を参照してください。
  */
 function extractErrorMessage(error: unknown): string {
   if (error && typeof error === 'object' && 'message' in error) {

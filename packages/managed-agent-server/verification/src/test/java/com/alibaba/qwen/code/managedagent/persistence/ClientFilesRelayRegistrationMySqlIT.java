@@ -46,6 +46,8 @@ class ClientFilesRelayRegistrationMySqlIT {
         store = new ClientFilesRelayStore(jdbc);
         // The service only registers sessions it has already resolved, so the
         // Session root row exists; the registration locks it to serialize.
+        // サービスが登録するのは解決済みのセッションだけなので、セッションのルート行は既に存在する。
+        // 登録はこの行をロックして直列化する。
         jdbc.update("INSERT INTO ma_session (tenant_id, session_id, agent_id, gmt_create, gmt_modified)"
                 + " VALUES (?, ?, 'qwen-code', 0, 0)", TENANT, SESSION);
     }
@@ -89,6 +91,7 @@ class ClientFilesRelayRegistrationMySqlIT {
         Collections.sort(generations);
         assertThat(generations).containsExactly(1L, 2L, 3L, 4L, 5L, 6L, 7L, 8L);
         // The surviving binding is the last generation, still active.
+        // 残ったバインディングは最後の世代であり、引き続き有効である。
         Binding current = transactions.execute(status -> store.find(TENANT, SESSION));
         assertThat(current.generation()).isEqualTo((long) threads);
         assertThat(current.active()).isTrue();

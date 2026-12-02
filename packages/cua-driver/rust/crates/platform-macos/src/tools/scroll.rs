@@ -22,11 +22,18 @@ use super::ToolState;
 /// Per-notch pixel step for the wheel path. `page` rolls a screenful-ish chunk,
 /// `line` a few text lines — tuned to feel like a real wheel notch. Runtime
 /// tuning deferred (host is screen-recording); centralized here for one-line edits.
+///
+/// ホイールを1目盛り回すごとのピクセル数。`page` ではほぼ1画面分、`line` では
+/// テキスト数行分とし、実際のホイールの目盛りに近い感覚に調整している。ホストが画面を
+/// 収録中なので実行中の調整は後回しにし、値は1行で変更できるようここにまとめる。
 const WHEEL_STEP_LINE_PX: i32 = 120;
 const WHEEL_STEP_PAGE_PX: i32 = 600;
 
 /// Resolved pixel-wheel target in screen space, plus optional window-local
 /// stamp + window id for backgrounded delivery.
+///
+/// ピクセル単位のホイール操作の対象を画面座標で表す。バックグラウンドで
+/// の配送に使うウィンドウ内座標とウィンドウ ID も必要に応じて持つ。
 struct WheelTarget {
     screen_x: f64,
     screen_y: f64,
@@ -79,6 +86,8 @@ fn def() -> &'static ToolDef {
             "type": "object",
             // `pid` conditionally required (validated in code), not pinned in the
             // schema — keeps the contract consistent across platforms.
+            // `pid` は条件によって必須となり、コードで検証する。プラットフォーム間で
+            // 仕様を統一するため、スキーマでは一律に必須とはしない。
             "required": ["direction"],
             "properties": {
                 "session": { "type": "string", "description": "For multi-call work, prefer a short public session label and repeat it on every call that accepts it. Omit it to use the authenticated transport's implicit lifecycle session." },
@@ -175,6 +184,10 @@ impl Tool for ScrollTool {
         // pixel-wheel dispatch (the explicit last resort for surfaces that drop
         // background CGEvents). Only the pixel-wheel path honors it; the
         // keystroke path is background-by-design and untouched.
+        // delivery_mode が foreground の場合、ピクセル単位のホイールイベントを送る前に
+        // 対象ウィンドウを一時的に最前面にする。バックグラウンドの CGEvent を受け付けない画面で
+        // 明示的に選ぶ最後の手段であり、この設定が効くのはピクセル単位のホイール経路だけである。
+        // キー操作の経路はバックグラウンドでの使用を前提とし、この設定の影響を受けない。
         let delivery_mode = super::DeliveryMode::parse(args.opt_str("delivery_mode").as_deref());
         let electron_background =
             !delivery_mode.is_foreground() && crate::browser::ElectronJs::is_electron(pid);
@@ -185,6 +198,7 @@ impl Tool for ScrollTool {
         let by = args.str_or("by", "line");
         let amount = args.u64_or("amount", 3) as usize;
         // Surface 6: element_token / element_index precedence.
+        // Surface 6 における element_token と element_index の優先順位。
         let element_token_arg = args.opt_str("element_token");
         let window_id_arg = args.opt_u64("window_id").map(|v| v as u32);
         let element_index_arg = args.opt_u64("element_index").map(|v| v as usize);
@@ -216,6 +230,11 @@ impl Tool for ScrollTool {
         // Retain out of the cache so a concurrent get_window_state can't free
         // the element before the suppressed focus below dereferences it
         // (use-after-free → daemon crash). Guard lives to method end.
+        // 事前にフォーカスを移す要素が指定された場合、抑制処理のクロージャーに入る前に
+        // ポインターを解決する。抑制が必要なのは focus_element() による書き込みだけ
+        // で、キャッシュの検索には不要。キャッシュから取り出した参照を保持し、
+        // 後続のフォーカス処理が参照する前に並行する get_window_state が要素を解放し
+        // てデーモンがクラッシュするのを防ぐ。ガードの寿命はこのメソッドの終了まで。
         let pre_focus_guard = if let (Some(idx), Some(wid)) = (element_index, window_id) {
             element_cache.get_element_retained(pid, wid, idx)
         } else {
@@ -227,6 +246,9 @@ impl Tool for ScrollTool {
         // but couldn't be retained from the cache — the snapshot is stale. Fail
         // loudly instead of silently falling through to the keystroke/page
         // scroller below, which would scroll the wrong thing.
+        // element_index または element_token で要素を明示的に指定したものの、キャッシュから
+        // 参照を保持できなかった場合、スナップショットは古くなっている。別の対象をスクロールし
+        // てしまうため、後続のキー操作やページスクロールへ黙って移らず、エラーを返す。
         if let Some(idx) = element_index {
             if pre_focus_guard.is_none() {
                 return ToolResult::error(format!(
@@ -243,6 +265,9 @@ impl Tool for ScrollTool {
         // AppKit exposes vertical scroll-bar buttons beneath the text area's
         // AXScrollArea parent. Pressing those controls is a true
         // background-safe scroll: no activation, z-order change, or cursor move.
+        // AppKit では、テキスト領域の親 AXScrollArea の下に縦スクロールバーの
+        // ボタンがある。それを押せば、アプリのアクティブ化、重なり順の変更、
+        // カーソル移動を伴わず、バックグラウンドでスクロールできる。
         if matches!(direction.as_str(), "up" | "down") {
             if let (Some(index), Some(wid)) = (element_index, window_id) {
                 if !delivery_mode.is_foreground() {
@@ -343,6 +368,11 @@ impl Tool for ScrollTool {
         // cursor. This is the ONLY way to scroll a nested overflow:auto region
         // that never takes keyboard focus (the keystroke path below no-ops on
         // it). No user-facing flag: presence of a target IS the switch.
+        // 対象を指定したホイール操作。要素（優先）またはウィンドウ内の x、y を
+        // 指定すると、その画面上の位置でマウスホイールイベントを合成する。レンダラーは
+        // ヒットテストを通じてカーソル直下の要素にイベントを届ける。キーボードフォーカスが
+        // 移らない入れ子の overflow:auto 領域をスクロールするにはこの方法しかなく、後述の
+        // キー操作では何も起きない。利用者向けのフラグは設けず、対象を指定した時点でこの経路を選ぶ。
         let x_arg = args
             .opt_f64("x")
             .or_else(|| args.opt_i64("x").map(|v| v as f64));
@@ -353,6 +383,9 @@ impl Tool for ScrollTool {
         // Per-notch step + direction→delta mapping (sign convention lives
         // here; the mouse primitive stays sign-agnostic). macOS: +y reveals
         // content ABOVE, -y reveals BELOW; +x reveals LEFT, -x reveals RIGHT.
+        // ホイール1目盛りの移動量と方向ごとの変位の対応。符号規約は
+        // ここで扱い、マウスのプリミティブは符号の意味を意識しない。
+        // macOS では +y で上、-y で下、+x で左、-x で右の内容が見える。
         let step = if by == "page" {
             WHEEL_STEP_PAGE_PX
         } else {
@@ -367,11 +400,15 @@ impl Tool for ScrollTool {
         };
 
         // Resolve a screen-space wheel target, if a target was supplied.
+        // 対象が指定されていれば、その画面座標をホイール操作の位置として解決する。
         let wheel_target: Option<WheelTarget> = if let Some(element_ptr) = pre_focus_ptr {
             // Revealing an element is itself an AX mutation. Prove that the
             // cached element still belongs to the exact requested window before
             // AXScrollToVisible for every direction, then keep the lease for the
             // stricter pointer revalidation below.
+            // 要素を見える位置までスクロールすること自体が AX の状態変更になる。どの
+            // 方向でも AXScrollToVisible の前に、キャッシュの要素が今も指定のウィンドウに属して
+            // いることを確認し、後続のより厳密なポインター配送先の再確認までリースを保持する。
             let semantic_gate = if !delivery_mode.is_foreground() {
                 if let Some(wid) = window_id {
                     if let Some(lease) = _mutation_lease.as_ref() {
@@ -407,6 +444,8 @@ impl Tool for ScrollTool {
             // Element path: wheel at the element's screen-space center. Both AX
             // coordinates and window bounds are logical top-left points, so no
             // Retina scaling is needed here.
+            // 要素指定の経路では、要素の画面上の中心でホイールを回す。AX 座標とウィンドウの
+            // 境界はどちらも左上原点の論理ポイントなので、Retina 用の倍率変換は不要。
             let wid = window_id;
             let target_task = tokio::task::spawn_blocking(move || {
                 // Web content can be present in AX while its frame is below
@@ -414,6 +453,10 @@ impl Tool for ScrollTool {
                 // reveal the target before taking the screen-space center;
                 // otherwise the wheel is posted outside the rendered window
                 // and nested overflow regions never receive it.
+                // Web コンテンツが AX ツリーにあっても、そのフレームが外側のページの
+                // 表示領域より下にある場合がある。画面上の中心を求める前に、アクセシビリティ
+                // 階層へ対象を表示するよう依頼する。そうしないとホイールイベントが
+                // 表示中のウィンドウの外に送られ、入れ子のオーバーフロー領域に届かない。
                 after_exact_target_gate(semantic_gate, || unsafe {
                     crate::ax::bindings::perform_action(
                         element_ptr as AXUIElementRef,
@@ -443,6 +486,9 @@ impl Tool for ScrollTool {
             // Targeted x,y are window-local screenshot pixels and REQUIRE a
             // window_id to anchor the window→screen conversion (schema contract).
             // Without one, refuse rather than scrolling at screen-absolute coords.
+            // 指定する x、y はウィンドウ内のスクリーンショットのピクセル値であり、
+            // スキーマの取り決め上、画面座標への変換には基準となる window_id が
+            // 必須である。未指定の場合は画面の絶対座標でスクロールせず、操作を拒否する。
             if window_id.is_none() {
                 return ToolResult::error(
                     "window_id is required when scrolling by window-local x,y pixels.".to_string(),
@@ -452,6 +498,10 @@ impl Tool for ScrollTool {
             // click pixel path — undo any session downscale, then translate
             // through the shared window frame (which refuses a window with no
             // live frame rather than scrolling at screen-absolute coords).
+            // ピクセル指定の x、y はウィンドウ内のスクリーンショットのピクセル値。
+            // クリックをピクセルで指定した場合と同様に、セッションで適用した
+            // 縮小を取り消し、共通のウィンドウフレームで変換する。現在のフレームを
+            // 取得できない場合は、画面の絶対座標でスクロールせず操作を拒否する。
             if let Some(ratio) = self.state.resize_registry.ratio(pid, window_id) {
                 cx *= ratio;
                 cy *= ratio;
@@ -459,6 +509,8 @@ impl Tool for ScrollTool {
             let Some(wid) = window_id else {
                 // Unreachable: the None case refused above. Kept explicit so a
                 // future edit cannot reintroduce the screen-absolute fallback.
+                // 上で None を拒否したので、ここには到達しない。将来の変更で
+                // 画面の絶対座標を使う代替処理が復活しないよう、明示的に残す。
                 return ToolResult::error(
                     "window_id is required when scrolling by window-local x,y pixels.".to_string(),
                 );
@@ -497,6 +549,8 @@ impl Tool for ScrollTool {
                     // The semantic reveal gate does not authorize pointer
                     // delivery. Revalidate the stricter route immediately
                     // before proceeding to wheel dispatch.
+                    // 要素を表示するための AX 操作が許可されても、ポインター入力の配送までは
+                    // 許可されない。ホイールイベントを送る直前に、より厳しい配送条件を再確認する。
                     if let Some(lease) = _mutation_lease.as_ref() {
                         if let Err(refusal_result) = lease
                             .gate_again(
@@ -526,6 +580,9 @@ impl Tool for ScrollTool {
             let cursor_key = super::cursor_tools::resolve_cursor_key(&args);
             // Pin + glide the agent-cursor overlay to the target for visibility
             // (overlay only — does NOT move the hardware cursor). Mirrors click.
+            // 対象が見えるように、エージェントのカーソルオーバーレイを
+            // 対象に固定し、滑らかに移動させる。動くのはオーバーレイだけで、
+            // 実際のマウスカーソルは動かない。click と同じ動作である。
             if let Some(wid) = target.wid {
                 crate::cursor::overlay::send_command(
                     cursor_key.clone(),
@@ -574,6 +631,8 @@ impl Tool for ScrollTool {
                             )
                         };
                         // Foreground rung: brief front → wheel → restore prior frontmost.
+                        // フォアグラウンドの経路では対象を一時的に最前面にし、
+                        // ホイール操作を行った後、元の最前面のアプリに戻す。
                         match (fg, wid) {
                             (true, Some(w)) => {
                                 crate::input::skylight::with_foreground_assist(
@@ -660,6 +719,13 @@ impl Tool for ScrollTool {
         // The AX focus_element() pre-write also runs inside the closure so
         // any reflex activations it triggers are caught by both the wildcard
         // snapshot suppressor and the targeted FocusGuard lease.
+        // フォーカス変化の抑制（Swift の WindowChangeDetector と FocusGuard）。検索欄の
+        // 入力候補にスクロール用のキー（PageDown や矢印）を送ると、まれにフローティングの
+        // 補助ウィンドウが開く。他の操作ツールと挙動をそろえるため、全体を抑制処理で囲む。
+        //
+        // AX の focus_element() による事前の書き込みもクロージャー内で行う。
+        // これをきっかけとしたアクティブ化は、対象を限定しないスナップショットで
+        // の抑制と対象別の FocusGuard リースの両方で捉える。
         let prior_front = apps::frontmost_pid();
         let snapshot = WindowChangeDetector::snapshot(prior_front);
 
@@ -670,6 +736,8 @@ impl Tool for ScrollTool {
             || async move {
                 // Pre-focus the element under suppression so its
                 // side-effects are captured by the snapshot + lease.
+                // スナップショットとリースで副作用を捉えられるよう、
+                // 抑制処理の中で事前に要素へフォーカスを移す。
                 if let Some(element_ptr) = pre_focus_ptr {
                     let _ = tokio::task::spawn_blocking(move || {
                         crate::input::ax_actions::focus_element(element_ptr)
@@ -784,6 +852,8 @@ async fn electron_reveal_scroll(
         };
         // Keep both the native reference and lease in the worker if its async
         // caller is cancelled during the exact-target reads or dispatch.
+        // 配送先の厳密な確認または送信の途中で非同期の呼び出し元が
+        // キャンセルされても、ネイティブ参照とリースの両方をワーカー側で保持する。
         let _lease = lease;
         let facts =
             crate::ax::exact_target::gather_background_facts(pid, wid, Some(target.element_ptr()));

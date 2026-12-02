@@ -48,7 +48,7 @@ beforeEach(() => {
 const OPENAI_URL = 'https://api.openai.com/v1';
 const PROXY_URL = 'https://proxy.example.com/v1';
 
-/** The `{ openai: [...] }` provider map most cases build. */
+/** The `{ openai: [...] }` provider map most cases build. （多くのケースが組み立てる `{ openai: [...] }` 形式のプロバイダーマップです。） */
 const openaiOnly = (...models: ModelConfig[]) => ({ openai: models });
 const openaiRegistry = (...models: ModelConfig[]) =>
   new ModelRegistry(openaiOnly(...models));
@@ -61,12 +61,12 @@ const gpt4Turbo = (fields: Partial<ModelConfig>): ModelConfig => ({
   name: 'GPT-4 Turbo',
   ...fields,
 });
-/** A `gpt-4` entry: `{ id: 'gpt-4', name, baseUrl }`. */
+/** A `gpt-4` entry: `{ id: 'gpt-4', name, baseUrl }`. （`gpt-4` の項目で、`{ id: 'gpt-4', name, baseUrl }` の形式です。） */
 const gpt4Entry = (fields: { name: string; baseUrl: string }): ModelConfig => ({
   id: 'gpt-4',
   ...fields,
 });
-/** Two `gpt-4` entries told apart only by baseUrl. */
+/** Two `gpt-4` entries told apart only by baseUrl. （baseUrl だけで区別する2つの `gpt-4` の項目です。） */
 const directAndProxy = () => [
   gpt4Entry({ name: 'GPT-4 Direct', baseUrl: OPENAI_URL }),
   gpt4Entry({ name: 'GPT-4 Proxy', baseUrl: PROXY_URL }),
@@ -112,6 +112,9 @@ describe('ModelRegistry', () => {
       });
 
       // Should still use hard-coded qwen-oauth models
+      //
+      // 日本語
+      // 固定の qwen-oauth のモデルを引き続き使う必要があります。
       const qwenModels = registry.getModelsForAuthType(AuthType.QWEN_OAUTH);
       expect(qwenModels.length).toBe(QWEN_OAUTH_MODELS.length);
       expect(qwenModels.find((m) => m.id === 'custom-qwen')).toBeUndefined();
@@ -196,6 +199,9 @@ describe('ModelRegistry', () => {
       expect(model?.generationConfig.samplingParams?.max_tokens).toBe(4096);
       expect(model?.generationConfig.streamIdleTimeoutMs).toBe(600000);
       // No defaults are applied - only the configured values are present
+      //
+      // 日本語
+      // 既定値は適用せず、設定済みの値だけを含みます。
       expect(model?.generationConfig.samplingParams?.top_p).toBeUndefined();
       expect(model?.generationConfig.timeout).toBeUndefined();
     });
@@ -224,6 +230,10 @@ describe('ModelRegistry', () => {
 
     // A null base URL asks only for the entry declared without one, unlike an
     // omitted base URL, which takes any entry for the id.
+    //
+    // 日本語
+    // ベース URL に null を渡すと、ベース URL を指定せず登録した項目だけを探します。
+    // 引数を省略した場合は、ID に対応する任意の項目を使えます。
     it('takes only an entry declared without a base URL when given null', () => {
       const scoped = openaiRegistry(...directAndProxy());
       const plain = openaiRegistry({ id: 'gpt-4', name: 'GPT-4 Plain' });
@@ -241,6 +251,12 @@ describe('ModelRegistry', () => {
     // getResolvedModel) need the registry to populate modalities for them;
     // otherwise they inherit the parent session's modalities and fail the
     // image/pdf/video gates set on tools like ReadFile.
+    //
+    // 日本語
+    // レジストリを直接参照するサブエージェント（getResolvedModel を経由する場合など）のために、
+    // レジストリでモダリティーを補完する必要があります。
+    // そうしないと、親セッションのモダリティーを引き継ぎ、
+    // ReadFile などのツールにある image、pdf、video の条件に通らなくなります。
     const modalitiesOf = (model: ModelConfig) =>
       openaiRegistry(model).getModel(AuthType.USE_OPENAI, model.id)
         ?.generationConfig.modalities;
@@ -421,9 +437,15 @@ describe('ModelRegistry', () => {
       } as unknown as ModelProvidersConfig);
 
       // Valid key should be registered
+      //
+      // 日本語
+      // 有効なキーを登録する必要があります。
       expect(registry.getModelsForAuthType(AuthType.USE_OPENAI).length).toBe(1);
 
       // Invalid key should be skipped (no crash)
+      //
+      // 日本語
+      // 無効なキーは異常終了せずに飛ばします。
       expect(registry.getModelsForAuthType(AuthType.USE_OPENAI).length).toBe(1);
     });
 
@@ -436,10 +458,16 @@ describe('ModelRegistry', () => {
       } as unknown as ModelProvidersConfig);
 
       // Valid keys should be registered
+      //
+      // 日本語
+      // 有効なキーを登録する必要があります。
       expect(registry.getModelsForAuthType(AuthType.USE_OPENAI).length).toBe(1);
       expect(registry.getModelsForAuthType(AuthType.USE_GEMINI).length).toBe(1);
 
       // Invalid keys should be skipped
+      //
+      // 日本語
+      // 無効なキーは飛ばします。
       expect(registry.getModelsForAuthType(AuthType.USE_OPENAI).length).toBe(1);
       expect(registry.getModelsForAuthType(AuthType.USE_GEMINI).length).toBe(1);
     });
@@ -563,6 +591,9 @@ describe('ModelRegistry', () => {
       registry.reloadModels(openaiOnly({ id: 'gpt-3.5', name: 'GPT-3.5' }));
 
       // After reload, only new models should exist
+      //
+      // 日本語
+      // 再読み込み後は新しいモデルだけが存在する必要があります。
       expect(registry.getModelsForAuthType(AuthType.USE_OPENAI).length).toBe(1);
       expect(registry.getModel(AuthType.USE_OPENAI, 'gpt-4')).toBeUndefined();
       expect(registry.getModel(AuthType.USE_OPENAI, 'gpt-3.5')).toBeDefined();
@@ -576,6 +607,9 @@ describe('ModelRegistry', () => {
       registry.reloadModels(openaiOnly({ id: 'gpt-3.5', name: 'GPT-3.5' }));
 
       // qwen-oauth models should still exist
+      //
+      // 日本語
+      // qwen-oauth のモデルは残る必要があります。
       expectHardCodedQwenCount(registry);
       expect(
         registry.getModel(AuthType.QWEN_OAUTH, 'coder-model'),
@@ -594,10 +628,16 @@ describe('ModelRegistry', () => {
       registry.reloadModels({});
 
       // All user-configured models should be cleared
+      //
+      // 日本語
+      // ユーザー設定のモデルはすべて消去される必要があります。
       expect(registry.getModelsForAuthType(AuthType.USE_OPENAI).length).toBe(0);
       expect(registry.getModelsForAuthType(AuthType.USE_GEMINI).length).toBe(0);
 
       // qwen-oauth models should still exist
+      //
+      // 日本語
+      // qwen-oauth のモデルは残る必要があります。
       expectHardCodedQwenCount(registry);
     });
 
@@ -609,6 +649,9 @@ describe('ModelRegistry', () => {
       });
 
       // qwen-oauth should still use hard-coded models
+      //
+      // 日本語
+      // qwen-oauth は引き続き固定のモデルを使う必要があります。
       const qwenModels = registry.getModelsForAuthType(AuthType.QWEN_OAUTH);
       expect(qwenModels.length).toBe(QWEN_OAUTH_MODELS.length);
       expect(qwenModels.find((m) => m.id === 'custom-qwen')).toBeUndefined();
@@ -687,8 +730,14 @@ describe('ModelRegistry', () => {
       registry.reloadModels(undefined);
 
       // All user-configured models should be cleared
+      //
+      // 日本語
+      // ユーザー設定のモデルはすべて消去される必要があります。
       expect(registry.getModelsForAuthType(AuthType.USE_OPENAI).length).toBe(0);
       // qwen-oauth models should still exist
+      //
+      // 日本語
+      // qwen-oauth のモデルは残る必要があります。
       expectHardCodedQwenCount(registry);
     });
 
@@ -702,6 +751,11 @@ describe('ModelRegistry', () => {
       // The copy in reloadModels is load-bearing: without it the hot-reload
       // gate in registerModelProvidersHotReload would diff against a stale
       // value and rebuild the registry on every settings event.
+      //
+      // 日本語
+      // reloadModels でのコピーは必要です。なければ registerModelProvidersHotReload の
+      // 再読み込み判定が古い値と比較して、
+      // 設定イベントのたびにレジストリを作り直します。
       expect(registry.getModelProvidersConfig()).toBe(next);
 
       registry.reloadModels(undefined);
@@ -814,6 +868,10 @@ describe('fastOnly and voiceOnly flags', () => {
     expect(idsOf(registry, AuthType.USE_OPENAI)).toEqual(['gpt-4o']);
     // Still resolvable, so naming it as a chat model fails with a clear error
     // instead of "not found".
+    //
+    // 日本語
+    // 引き続き解決できるため、チャットモデルとして指定した場合は
+    // 「見つからない」ではなく、理由の分かるエラーになります。
     expect(
       registry.getModel(AuthType.USE_OPENAI, 'omni-realtime')?.realtimeOnly,
     ).toBe(true);
@@ -877,6 +935,10 @@ describe('malformed modelProviders tolerance', () => {
   it('skips a non-array provider value instead of throwing (legacy V5 { protocol, models })', () => {
     // A settings file still in the reverted #5089 V5 shape can deliver a
     // { protocol, models } object here instead of a ModelConfig[].
+    //
+    // 日本語
+    // #5089 で取り消された V5 形式のままの設定ファイルは、
+    // ここに ModelConfig[] ではなく { protocol, models } のオブジェクトを渡すことがあります。
     const registry = new ModelRegistry({
       openai: {
         protocol: 'openai',
@@ -885,6 +947,9 @@ describe('malformed modelProviders tolerance', () => {
     } as unknown as ModelProvidersConfig);
 
     // Must not throw "models is not iterable"; the malformed entry is skipped.
+    //
+    // 日本語
+    // 不正な項目は飛ばし、"models is not iterable" を送出してはいけません。
     expect(registry.getModelsForAuthType(AuthType.USE_OPENAI)).toEqual([]);
   });
 
@@ -919,6 +984,9 @@ describe('resolveProviderProtocol', () => {
 
   it('lets an explicit mapping override an id that looks built-in', () => {
     // "openai" as a key, but the operator routes it to the gemini protocol.
+    //
+    // 日本語
+    // キーは "openai" ですが、運用者が gemini プロトコルに割り当てています。
     const map: ProviderProtocolConfig = { openai: 'gemini' };
     expect(resolveProviderProtocol('openai', map)).toBe(AuthType.USE_GEMINI);
   });
@@ -938,7 +1006,7 @@ describe('resolveProviderProtocol', () => {
 
 describe('providerProtocol mapping (custom provider ids)', () => {
   const IDEALAB_URL = 'https://idealab.example/v1';
-  /** `{ idealab: [{ id: 'qwen3.7-max' }] }`: a custom id needing a mapping. */
+  /** `{ idealab: [{ id: 'qwen3.7-max' }] }`: a custom id needing a mapping. （`{ idealab: [{ id: 'qwen3.7-max' }] }` は、対応付けが必要なカスタム ID の例です。） */
   const idealabMax = () =>
     ({ idealab: [{ id: 'qwen3.7-max' }] }) as unknown as ModelProvidersConfig;
 
@@ -952,6 +1020,9 @@ describe('providerProtocol mapping (custom provider ids)', () => {
 
     expect(idsOf(registry, AuthType.USE_OPENAI)).toEqual(['qwen3.7-max']);
     // The model is reachable via the resolved protocol + baseUrl.
+    //
+    // 日本語
+    // 解決したプロトコルと baseUrl でモデルを取得できます。
     expect(
       registry.getModel(AuthType.USE_OPENAI, 'qwen3.7-max', IDEALAB_URL),
     ).toBeDefined();
@@ -980,6 +1051,9 @@ describe('providerProtocol mapping (custom provider ids)', () => {
 
     expect(idsOf(registry, AuthType.USE_OPENAI)).toEqual(['gpt-4o']);
     // idealab had no providerProtocol entry, so its models are not registered.
+    //
+    // 日本語
+    // idealab に providerProtocol の項目がなかったため、そのモデルは登録されません。
     expect(
       registry.getModel(AuthType.USE_OPENAI, 'qwen3.7-max'),
     ).toBeUndefined();
@@ -1019,6 +1093,9 @@ describe('providerProtocol mapping (custom provider ids)', () => {
     expect(registry.getProviderProtocolConfig()).toEqual({ idealab: 'openai' });
 
     // Hot reload carrying only modelProviders (the existing reload callers).
+    //
+    // 日本語
+    // modelProviders だけを渡した再読み込みです。既存の再読み込みの呼び出し元と同じです。
     registry.reloadModels({
       idealab: [{ id: 'qwen3.7-max' }, { id: 'qwen3.7-coder' }],
     } as unknown as ModelProvidersConfig);
@@ -1045,6 +1122,9 @@ describe('providerProtocol mapping (custom provider ids)', () => {
     expect(registry.getModelsForAuthType(AuthType.USE_OPENAI)).toHaveLength(1);
 
     // Reload with idealab entirely absent; the openai bucket must empty out.
+    //
+    // 日本語
+    // idealab を完全に除いて再読み込みすると、openai のグループは空になる必要があります。
     registry.reloadModels({} as ModelProvidersConfig);
 
     expect(registry.getModelsForAuthType(AuthType.USE_OPENAI)).toEqual([]);
@@ -1056,6 +1136,10 @@ describe('providerProtocol mapping (custom provider ids)', () => {
 
     // `{}` is a value, not "no argument": it replaces the map, so idealab no
     // longer resolves and its models are dropped (documented footgun guard).
+    //
+    // 日本語
+    // `{}` は指定された値なので対応表を置き換えます。引数の省略とは異なり、
+    // idealab を解決できなくなって、そのモデルは除外されます。文書化された設定ミスを防ぐための確認です。
     registry.reloadModels(idealabMax(), {});
 
     expect(registry.getProviderProtocolConfig()).toEqual({});
@@ -1071,6 +1155,9 @@ describe('providerProtocol mapping (custom provider ids)', () => {
     );
 
     // Hard-coded QWEN_OAUTH bucket untouched; the aliased model is not added.
+    //
+    // 日本語
+    // 固定の QWEN_OAUTH のグループはそのままで、別名のモデルは追加されません。
     expectHardCodedQwenCount(registry);
     expect(
       registry.getModel(AuthType.QWEN_OAUTH, 'secret-model'),

@@ -72,6 +72,8 @@ class OwnerSubscriptionsTest {
 
     // An attachment outlives a lapsed lease or a takeover by another node;
     // only SQL says whose Harness writes the journal now.
+    // 接続情報はリースの失効や別ノードへの引き継ぎ後も残る。現在どの Harness がジャーナルを書いて
+    // いるかを示すのは SQL 上の状態だけである。
     @Test
     void anAttachmentSqlNoLongerShowsHeldHereIsUnsubscribed()
             throws Exception {
@@ -107,6 +109,9 @@ class OwnerSubscriptionsTest {
     // between the tick's two reads. Read subscribed-then-held, the tick sees
     // it as newly held (a harmless re-subscribe); read the other way round it
     // would take it for released and drop the new owner's subscription.
+    // 定期処理の2回の読み取りの間に、有効化が接続一覧へセッションを加え、購読を開始する。購読済み、
+    // 保持中の順に読めば新たな保持と見なすだけで、再購読しても害はない。逆順では解放されたと誤認し、
+    // 新しい所有者の購読を取り消してしまう。
     @Test
     void aSessionActivatedMidTickIsNeverTakenForReleased() throws Exception {
         AtomicBoolean activatedYet = new AtomicBoolean();

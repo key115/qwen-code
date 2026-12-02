@@ -14,6 +14,9 @@ class ManagedExtensionExecutionProfileTest {
         // Absolute on every platform: a POSIX literal like "/private/cache" is
         // relative on Windows, where the profile's own absolute-path check
         // rejects it before the assertion under test is reached.
+        // どのプラットフォームでも絶対パスとなるものを使う。「/private/cache」のような POSIX のリテラル
+        // は Windows では相対パスになり、検証対象のアサーションに達する前にプロファイルの絶対パス検査で
+        // 拒否される。
         String cache = Path.of("private-cache").toAbsolutePath().toString();
         String cgroup = Path.of("cgroup").toAbsolutePath().toString();
         assertThrows(IllegalArgumentException.class, () -> ManagedExtensionExecutionProfile.configuration(linux, cache, ""));

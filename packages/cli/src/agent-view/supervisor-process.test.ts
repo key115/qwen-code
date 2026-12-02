@@ -191,6 +191,10 @@ describe('Agent View supervisor process helpers', () => {
         sessionId,
         // Attached-value form: a bare token would be re-parsed by yargs
         // when the prompt starts with '-'.
+        //
+        // 日本語
+        // フラグと値を連結する。プロンプトが '-' で始まるときに別の引数で渡すと、
+        // yargs がその引数を再解釈してしまう。
         '--prompt-interactive=write tests',
       ]),
     });
@@ -308,6 +312,14 @@ describe('Agent View supervisor process helpers', () => {
       // release run 33713579913 failed three of these on it, each three
       // times over, with --retry=2 already on. The cases that DO assert the
       // timeout keep their 1ms.
+      //
+      // 日本語
+      // 製品の既定値は 15 秒。1 秒は開発機で使っていた値で、
+      // このテストは期限自体を検証しない。
+      // 共有実行環境では、ワーカーが準備完了を通知するまでに 1 秒以上かかる。
+      // リリースの実行 33713579913 では、--retry=2 を指定済みでも
+      // これらのテストのうち 3 件がそれぞれ 3 回失敗した。
+      // タイムアウト自体を検証するケースは引き続き 1 ms を使う。
       workerReadyTimeoutMs: 15_000,
       launchPtyHost: async (launch) => {
         launchedArgv = launch.argv;
@@ -951,6 +963,10 @@ describe('Agent View supervisor process helpers', () => {
 
     // The stale 'adopting' record must not be restored: the session lands in
     // a terminal unmanaged state so a later adopt can retry.
+    //
+    // 日本語
+    // 古い 'adopting' レコードを復元してはいけない。セッションを
+    // 管理対象外の終端状態に移し、後から adopt を再試行できるようにする。
     await expect(
       readAgentViewSessionState(sessionId, { globalDir }),
     ).resolves.toMatchObject({
@@ -1488,6 +1504,10 @@ describe('Agent View supervisor process helpers', () => {
 
     // The marker write surfaces EISDIR; with the marker persisted before
     // the control push, the failed send leaves no control behind.
+    //
+    // 日本語
+    // マーカーの書き込みで EISDIR が発生する。制御メッセージの追加より先に
+    // マーカーを永続化するため、送信に失敗しても制御メッセージは残らない。
     const activityPath = getAgentViewSessionPaths(result.sessionId, {
       globalDir,
     }).activityPath;
@@ -1501,6 +1521,9 @@ describe('Agent View supervisor process helpers', () => {
     ).resolves.toMatchObject({ events: [] });
 
     // A retry after the store recovers delivers the prompt exactly once.
+    //
+    // 日本語
+    // ストアの復旧後に再試行すると、プロンプトはちょうど 1 回届く。
     await fs.rm(activityPath, { recursive: true, force: true });
     await expect(
       handler.send?.({ sessionId: result.sessionId, text: 'task A' }),
@@ -1546,6 +1569,9 @@ describe('Agent View supervisor process helpers', () => {
     ).resolves.toMatchObject({ queuedPromptCount: 1 });
 
     // The durable prompt remains private at the supervisor API boundary.
+    //
+    // 日本語
+    // 永続化したプロンプトは監視プロセスの API には公開しない。
     await expect(firstDaemon.list()).resolves.not.toEqual(
       expect.arrayContaining([
         expect.objectContaining({
@@ -1568,6 +1594,10 @@ describe('Agent View supervisor process helpers', () => {
 
     // A restarted daemon re-serves the prompt until the worker reports that
     // processing began. The pre-submit idle report must not acknowledge it.
+    //
+    // 日本語
+    // 再起動したデーモンは、ワーカーから処理開始の報告が来るまでプロンプトを配信し直す。
+    // 送信前の待機状態の通知を、プロンプトの受け取り確認として扱ってはいけない。
     const restartedDaemon = createAgentViewSupervisorHandler({
       globalDir,
       platform: 'linux',
@@ -1805,6 +1835,10 @@ describe('Agent View supervisor process helpers', () => {
     );
     // The crash is unplanned, so the accepted prompt stays queued for the
     // next worker instead of being destroyed with the dead host.
+    //
+    // 日本語
+    // 予期しないクラッシュなので、受理済みのプロンプトは
+    // 終了したホストとともに削除せず、次のワーカーに備えてキューに残す。
     await expect(
       readAgentViewActivity(result.sessionId, { globalDir }),
     ).resolves.toMatchObject({ queuedPromptCount: 1 });
@@ -2354,6 +2388,10 @@ describe('Agent View supervisor process helpers', () => {
     expect(launchCount).toBe(2);
     // The winner is whichever attach acquires the setup lock first, which
     // is nondeterministic; assert the pair of outcomes, not the order.
+    //
+    // 日本語
+    // 先にセットアップのロックを取得した接続が成功するが、その順序は確定しない。
+    // 使用する検証は、順序に依存せず 2 件の結果を照合する。
     const outcomes = [
       JSON.parse(firstSocket.outputLine()) as {
         id: string;
@@ -2713,6 +2751,9 @@ describe('Agent View supervisor process helpers', () => {
       throw new Error('Missing test session state.');
     }
     // A daemon restart during an attach leaves this flag behind.
+    //
+    // 日本語
+    // 接続処理の途中でデーモンが再起動すると、このフラグが残る。
     await writeAgentViewSessionState(
       {
         ...state,
@@ -3075,6 +3116,10 @@ describe('Agent View supervisor process helpers', () => {
     }
     // A supervisor dying inside the graceful-stop window leaves the record
     // claiming the worker is still alive.
+    //
+    // 日本語
+    // 正常停止の猶予期間に監視プロセスが終了すると、
+    // レコード上はワーカーが稼働中のままになる。
     await writeAgentViewSessionState(
       {
         ...state,
@@ -3123,6 +3168,10 @@ describe('Agent View supervisor process helpers', () => {
     });
     // The refresh repairs the record with a new updatedAt; the respawn must
     // not mistake that rewrite for a user stop and kill the fresh host.
+    //
+    // 日本語
+    // 更新処理は新しい updatedAt を書いてレコードを修復する。再起動処理で
+    // この書き換えをユーザーによる停止と誤認し、新しいホストを強制終了してはいけない。
     expect(hosts).toHaveLength(1);
     expect(hosts[0]?.killedWith).toBeUndefined();
     await expect(
@@ -3287,12 +3336,21 @@ describe('Agent View supervisor process helpers', () => {
     // The revive keeps the accepted prompt queued (and its persisted
     // marker), so the follow-up send must reject instead of silently
     // dropping the first prompt.
+    //
+    // 日本語
+    // 復帰時は受理済みのプロンプトを永続化したマーカーとともにキューに残す。
+    // そのため、後続の送信を拒否して、
+    // 最初のプロンプトが通知なしに失われることを防ぐ。
     await expect(
       handler.send?.({ sessionId: result.sessionId, text: 'second prompt' }),
     ).rejects.toThrow('is waiting for the previous response');
 
     // The replacement worker receives only the accepted prompt: the
     // superseded stop control was filtered before launch.
+    //
+    // 日本語
+    // 後継ワーカーには受理済みのプロンプトだけが届く。
+    // 無効になった停止の制御メッセージは起動前に取り除かれている。
     const nextToken = await readWorkerTokenForTest(result.sessionId, globalDir);
     await expect(
       handler.workerControl?.({
@@ -3850,6 +3908,10 @@ describe('Agent View supervisor process helpers', () => {
     if (!queuedAt) throw new Error('Missing queued prompt timestamp.');
     // Millisecond-equal events can still predate the accepted send, so they
     // must not dequeue the fresh marker.
+    //
+    // 日本語
+    // ミリ秒の値が同じイベントでも、送信を受理する前に発生した可能性がある。
+    // そのイベントで新しいマーカーをキューから外してはいけない。
     await handler.workerEvent?.({
       type: 'state',
       sessionId: result.sessionId,
@@ -3899,6 +3961,9 @@ describe('Agent View supervisor process helpers', () => {
 
     hosts[0]?.resolveExit(1);
     // A crash mid-hibernation is a failure, not a clean hibernation.
+    //
+    // 日本語
+    // 休止処理の途中でクラッシュした場合は、休止完了ではなく失敗として扱う。
     await waitForSessionState(
       result.sessionId,
       globalDir,
@@ -3951,6 +4016,10 @@ describe('Agent View supervisor process helpers', () => {
     hosts[0]?.resolveExit(1);
     // Poll across a bounded window: the stale host exit must never clobber
     // the respawned session's state.
+    //
+    // 日本語
+    // 時間を区切ってポーリングし、旧ホストが終了しても
+    // 再起動したセッションの状態が上書きされないことを確認する。
     for (let attempt = 0; attempt < 20; attempt++) {
       await new Promise((resolve) => setTimeout(resolve, 10));
       await expect(
@@ -4379,6 +4448,11 @@ describe('Agent View supervisor process helpers', () => {
     // The sweep processes snapshots newest-updatedAt first: second (:03)
     // before first (:02), so gating second's shutdown suspends the sweep
     // ahead of first's mark.
+    //
+    // 日本語
+    // 休止対象の巡回では、updatedAt が新しい順にスナップショットを処理する。
+    // 2 番目（:03）が 1 番目（:02）より先なので、2 番目の停止処理を保留すると
+    // 1 番目に休止の印を付ける前に巡回が止まる。
     await patchSessionStateForTest(second.sessionId, globalDir, {
       updatedAt: '2026-07-17T00:00:03.000Z',
     });
@@ -4400,6 +4474,10 @@ describe('Agent View supervisor process helpers', () => {
       await gate;
       // The sweep now confirms the exit before the hibernated verdict: the
       // gated drain must settle the exit like a real drain completing.
+      //
+      // 日本語
+      // 巡回処理は休止を確定する前に終了を確認する。
+      // 保留していた終了前処理でも、実際に完了したときと同様に終了を確定させる必要がある。
       gatedHost!.shutdowns += 1;
       gatedHost!.resolveExit(0);
     };
@@ -4408,6 +4486,10 @@ describe('Agent View supervisor process helpers', () => {
     await reached;
     // A real send lands on first after the sweep's snapshot read. The prompt
     // lock serializes its durable write ahead of hibernation's final gate.
+    //
+    // 日本語
+    // 巡回処理がスナップショットを読み取った後、1 番目に実際の送信が届く。
+    // プロンプトのロックにより、休止の最終確認より先にその送信内容を永続化する。
     await expect(
       handler.send?.({ sessionId: first.sessionId, text: 'late prompt' }),
     ).resolves.toEqual({ sessionId: first.sessionId, sent: true });
@@ -4687,6 +4769,10 @@ describe('Agent View supervisor process helpers', () => {
     });
     // Simulate a real respawn: update the worker record with a running
     // PID so refreshMissingWorkerState recognizes the session as alive.
+    //
+    // 日本語
+    // 実際の再起動を模して、稼働中のプロセスの PID でワーカーのレコードを更新する。
+    // これで refreshMissingWorkerState がセッションを稼働中と認識する。
     const worker = await readAgentViewWorker(result.sessionId, {
       globalDir,
     });

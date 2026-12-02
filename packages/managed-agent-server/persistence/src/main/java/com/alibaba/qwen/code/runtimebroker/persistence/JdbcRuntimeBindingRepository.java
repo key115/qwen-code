@@ -54,7 +54,9 @@ import static com.alibaba.qwen.code.runtimebroker.persistence.RuntimeAdmissionFe
 import static com.alibaba.qwen.code.runtimebroker.persistence.RuntimeAdmissionFences.requireStorageAdmission;
 import static com.alibaba.qwen.code.runtimebroker.persistence.RuntimeAdmissionFences.storageFence;
 
-/** JDBC Runtime binding repository coordinated through a shared database. */
+/** JDBC Runtime binding repository coordinated through a shared database.
+ * 共有データベースを通じて調整する、JDBC ベースの Runtime バインディングリポジトリ。
+ */
 public final class JdbcRuntimeBindingRepository
         implements RuntimeBindingRepository, JdbcHarnessResources {
     private static final String BINDING_COLUMNS =
@@ -482,6 +484,10 @@ public final class JdbcRuntimeBindingRepository
     // row a concurrent lifecycle transition could observe, so they take no tenant placement
     // guard. Authority checks hold the claim mirror through the transaction; ordinary
     // checks order a transition committing after their snapshot after the check.
+    // 下の Harness の受付、回復、後始末、Hook の検査は読み取り専用である。並行するライフサイクル遷移
+    // から見える行を何も書かないため、テナントの配置ロックを取らない。権限検査ではトランザクション中は
+    // 操作権のミラーを保持する。通常の検査では、スナップショットより後にコミットされた遷移を検査より後
+    // のものとして順序付ける。
     @Override
     public void requireHarnessAdmission(RuntimeScope scope, String harnessSessionId, RuntimeLifecycleAuthority authority) {
         JdbcRepositorySupport.transaction(dataSource, connection -> {
@@ -675,12 +681,16 @@ public final class JdbcRuntimeBindingRepository
                 });
     }
 
-    /** A binding's request columns, aliased with the {@code b_} prefix, for a join on alias {@code b}. */
+    /** A binding's request columns, aliased with the {@code b_} prefix, for a join on alias {@code b}.
+     * 別名 b との結合に使う、接頭辞 b_ の別名を付けたバインディングの要求列。
+     */
     static final String REQUEST_COLUMNS_AS_B = String.join(", ", List.of("tenant_id", "workspace_id",
                     "workspace_generation", "canonical_cwd", "capability_digest", "isolation_class", "isolation_key",
                     "provisioner_kind", "storage_id").stream().map(column -> "b." + column + " AS b_" + column).toList());
 
-    /** Whether the prefixed binding columns describe a shared binding; a malformed request does not. */
+    /** Whether the prefixed binding columns describe a shared binding; a malformed request does not.
+     * 接頭辞のあるバインディング列が共有バインディングを表すかどうか。不正な要求は該当しない。
+     */
     static boolean sharesRuntimeSessions(ResultSet rows, String prefix) throws SQLException {
         try {
             return HarnessOwnership.sharesRuntimeSessions(new RuntimeProvisionRequest(
@@ -735,6 +745,8 @@ public final class JdbcRuntimeBindingRepository
                     if (original == null) {
                         // A shared binding outlives this Session: its own Runtime
                         // Sessions must be released, never the binding drained.
+                        // 共有バインディングはこのセッションよりも長く存続する。解放するのはこのセッション自身
+                        // の Runtime セッションであり、バインディング全体をドレインしてはならない。
                         RuntimeBindingRecord shared = selectById(connection, bindingId, true);
                         if (shared != null && HarnessOwnership.sharesRuntimeSessions(shared.getRequest())
                                 && tenantId.equals(shared.getRequest().getScope().getTenantId())) {
@@ -825,6 +837,10 @@ public final class JdbcRuntimeBindingRepository
      * A shared binding keeps serving other Sessions, so this Session's stop
      * proof is its own Runtime Sessions released, their executions settled
      * and no storage holder naming one of them.
+     *
+     * 共有バインディングは他のセッションへのサービスを続ける。このセッションの停止を証明するには、
+     * 自身の Runtime セッションが解放済みで、その実行がすべて確定し、それらのいずれかを指す
+     * ストレージ保持者も存在しないことが必要である。
      */
     private void verifySharedSessionsStopped(Connection connection, String tenantId, String harnessSessionId)
             throws SQLException {
@@ -901,6 +917,9 @@ public final class JdbcRuntimeBindingRepository
                     // Dispatch orders root -> binding -> Runtime Session -> execution
                     // (design 2026-11-06-managed-binding-control-tenant-guards): lock
                     // the root, or placement without one, before the binding row.
+                    // ディスパッチの順序はルート、バインディング、Runtime セッション、実行である（設計
+                    // 2026-11-06-managed-binding-control-tenant-guards）。バインディング行より先にルートを
+                    // ロックし、ルートがなければ配置ロックを取る。
                     lockBindingControl(connection, expected.getBindingId(), true);
                     RuntimeBindingRecord binding =
                             selectById(connection, expected.getBindingId(), true, 10);
@@ -1296,6 +1315,10 @@ public final class JdbcRuntimeBindingRepository
         // the caller locks the binding row afterwards. Read the binding without a
         // lock to decide that order. The CSI profile continuation is removed, so
         // every binding is ordinary and no control continuation is returned.
+        // 通常のバインディング制御はセッションルートからバインディング行の順でロックする（設計
+        // 2026-11-06-managed-binding-control-tenant-guards）。バインディング行自体はこの後に呼び出し元が
+        // ロックする。その順序を決めるためにバインディングをロックせずに読む。CSI プロファイル用の継続
+        // 処理は削除済みなので、すべてのバインディングを通常のものとして扱い、制御の継続処理は返さない。
         RuntimeBindingRecord hint = selectById(connection, bindingId, false);
         if (hint == null) {
             return null;
@@ -1310,6 +1333,9 @@ public final class JdbcRuntimeBindingRepository
             // A lease change orders on an existing root alone: a locking read of a
             // missing root takes only a gap lock, which does not exclude binding
             // control. A root that vanished after the probe must refuse.
+            // リースの変更をルートだけで順序付けられるのは、既存のルートに限る。存在しないルートをロック
+            // 読み取りしてもバインディング制御を排他しないギャップロックしか取れない。事前確認後にルートが
+            // 消えた場合は拒否する。
             if (!lockSessionRootForControl(connection, tenant, session)) {
                 throw controlUnavailable();
             }
@@ -1317,6 +1343,8 @@ public final class JdbcRuntimeBindingRepository
         }
         // compareAndSet, or a lease change without a root: placement precedes the
         // root for the gap-lock reason (design part (a)).
+        // compareAndSet、またはルートがない場合のリース変更では、ギャップロックに関する上記の理由から、
+        // ルートの前に配置ロックを取る（設計の項目 (a)）。
         lockPlacementDomain(connection, tenant, 10);
         lockSessionRootForControl(connection, tenant, session);
         return null;
@@ -1338,6 +1366,8 @@ public final class JdbcRuntimeBindingRepository
             throws SQLException {
         // By the unique primary key (tenant_id, session_id): a record lock on an
         // existing root, never a cross-tenant gap lock (#13996).
+        // 一意な主キー (tenant_id, session_id) を使い、既存のルートにレコードロックを取る。
+        // テナントをまたぐギャップロックにはならない（#13996）。
         try (PreparedStatement statement = connection.prepareStatement(
                 "SELECT session_id FROM ma_session WHERE tenant_id = ? AND session_id = ? FOR UPDATE")) {
             JdbcRepositorySupport.setIdentity(statement, 1, tenantId);
@@ -1674,6 +1704,9 @@ public final class JdbcRuntimeBindingRepository
      * Bounded variant: each acquisition statement is capped at
      * {@code timeoutSeconds}, so a caller guarding per-turn traffic cannot
      * be frozen behind a long holder of the tenant row (#13800).
+     *
+     * 時間制限付き版。各ロック取得ステートメントに timeoutSeconds の上限を設け、ターンごとの通信を
+     * 保護する呼び出し元が、テナント行を長時間保持する処理に阻まれ続けることを防ぐ（#13800）。
      */
     public static void lockPlacementDomain(Connection connection, String tenantId, int timeoutSeconds)
             throws SQLException {
@@ -1758,6 +1791,8 @@ public final class JdbcRuntimeBindingRepository
         // The provision seed is immutable after INSERT, so the update never
         // re-encrypts it; renewal ticks would otherwise pay an AES-GCM
         // encryption with a fresh IV for state that cannot change.
+        // プロビジョニングのシードは INSERT 後は不変なので、更新時には再暗号化しない。再暗号化すると定期
+        // 更新のたびに、変わりえない状態に対して新しい IV を使った AES-GCM 暗号化のコストがかかる。
         String sql =
                 "UPDATE ma_runtime_binding SET binding_state = ?, resource_handle_version = ?,"
                     + " resource_handle_json = ?, runtime_instance_id = ?, runtime_endpoint = ?,"

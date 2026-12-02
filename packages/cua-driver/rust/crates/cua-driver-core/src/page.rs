@@ -14,6 +14,23 @@
 //! `enable_javascript_apple_events` is intentionally macOS-only; the default
 //! trait impl returns "not supported on this platform" so non-macOS callers
 //! get a clear error instead of a panic.
+//!
+//! プラットフォーム共通の `page` ツール。ブラウザーで
+//! の JavaScript の実行、テキストの抽出、DOM の検索を扱う。
+//!
+//! どの OS でも同じ MCP インターフェースを使えるよう、ツールの名前、スキーマ、
+//! アクションの振り分けをここにまとめる。読み書きを各 OS のネイティブコードに
+//! 渡す `PageBackend` の実装は、各プラットフォームのクレートが提供する。
+//!
+//! - **macOS** は Chromium と Safari に Apple Events、Electron に CDP を使う。
+//! WKWebView の代替手段には AX ツリーを使う。`platform-macos/src/tools/page.rs` を参照。
+//! - **Windows** は `get_text` と `query_dom` に UIA の TextPattern と FindAll を
+//! 使い、`execute_javascript` には共通の CDP クライアント（`crate::cdp`）を使う。
+//! - **Linux** は読み取りに AT-SPI、JavaScript の実行に CDP を使う。
+//!
+//! `enable_javascript_apple_events` は意図的に macOS 専用としている。
+//! ほかの OS でも理由が分かるよう、トレイトの既定実装はパニックを
+//! 起こさず「このプラットフォームは未対応」というエラーを返す。
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -50,17 +67,30 @@ fn is_mutating_action(action: &str) -> bool {
 /// Result of a `click_element` call. The backend is responsible for driving
 /// the cursor overlay before returning; `screen_x` / `screen_y` are reported
 /// back to the caller for diagnostics + downstream chaining.
+///
+/// `click_element` の呼び出し結果。バックエンドはカーソルのオーバーレイを動かしてから処理を
+/// 返す。呼び出し元は返された `screen_x` と `screen_y` を診断や後続の処理に利用できる。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClickElementResult {
     /// Screen-space x of the element center, after cursor animation landed.
+    ///
+    /// カーソルのアニメーションが終わった時点の、要素の中心の画面上の x 座標。
     pub screen_x: f64,
     /// Screen-space y of the element center.
+    ///
+    /// 要素の中心の画面上の y 座標。
     pub screen_y: f64,
     /// Viewport-space x (page-relative, before scroll offset compensation).
+    ///
+    /// ビューポート内の x 座標（ページを基準とし、スクロール量を補正する前の値）。
     pub viewport_x: f64,
     /// Viewport-space y.
+    ///
+    /// ビューポート内の y 座標。
     pub viewport_y: f64,
     /// Free-form message for the agent (e.g. "Clicked button.submit").
+    ///
+    /// エージェント向けの自由形式のメッセージ（例「Clicked button.submit」）。
     pub message: String,
 }
 
@@ -69,14 +99,25 @@ pub struct ClickElementResult {
 /// All methods take `(pid, window_id)` for consistency across actions.
 /// `bundle_id` is resolved by the backend if needed (macOS uses it for
 /// AppleScript routing; Windows/Linux ignore it).
+///
+/// `page` ツールのプラットフォーム固有バックエンド。
+///
+/// アクション間で統一するため、すべてのメソッドが `(pid, window_id)` を
+/// 受け取る。必要な場合はバックエンドが `bundle_id` を解決する。
+/// macOS は AppleScript の宛先の判定に使い、Windows と Linux は無視する。
 #[async_trait]
 pub trait PageBackend: Send + Sync {
     /// Returns the visible text of the page (rough analog of
     /// `document.body.innerText`).
+    ///
+    /// ページに表示されているテキストを返す。おおむね `document.body.innerText` に相当する。
     async fn get_text(&self, pid: i32, window_id: u64) -> anyhow::Result<String>;
 
     /// Find elements matching `css_selector` and return a formatted-text
     /// response (same human-readable shape macOS already emits).
+    ///
+    /// `css_selector` に一致する要素を探し、macOS がすでに返し
+    /// ているものと同じ、人が読める形式に整えてテキストで返す。
     async fn query_dom(
         &self,
         pid: i32,
@@ -87,6 +128,9 @@ pub trait PageBackend: Send + Sync {
 
     /// Evaluate `javascript` against the page and return the stringified
     /// result. Backends without a JS path should return an actionable error.
+    ///
+    /// ページ上で `javascript` を評価し、結果を文字列にして返す。JavaScript の
+    /// 実行手段を持たないバックエンドは、呼び出し元が対処できるエラーを返す。
     async fn execute_javascript(
         &self,
         pid: i32,
@@ -99,6 +143,11 @@ pub trait PageBackend: Send + Sync {
     /// Backends that do not expose per-page CDP routing keep their legacy
     /// behavior only when no explicit target was requested. A supplied port
     /// or URL hint must never be silently ignored.
+    ///
+    /// 明示的に選択された CDP のページ上で `javascript` を評価する。
+    ///
+    /// ページ別に CDP の宛先を選べないバックエンドで従来の動作を使えるのは、対象の
+    /// 明示指定がない場合に限る。指定されたポートや URL のヒントを黙って無視してはならない。
     async fn execute_javascript_targeted(
         &self,
         pid: i32,
@@ -118,6 +167,10 @@ pub trait PageBackend: Send + Sync {
     /// Whether this backend can execute JS at all.  False → the tool short-
     /// circuits with a "not supported here" error; true → the backend may
     /// still return an error at call time (e.g. CDP port not reachable).
+    ///
+    /// このバックエンドに JavaScript の実行手段があるかどうか。偽なら、
+    /// ツールはこの環境では未対応というエラーを直ちに返す。真でも、CDP ポートに
+    /// 到達できない場合などは、呼び出し時にバックエンドがエラーを返すことがある。
     fn supports_javascript(&self) -> bool {
         true
     }
@@ -141,6 +194,16 @@ pub trait PageBackend: Send + Sync {
     ///
     /// Default impl returns an actionable "not implemented" error so
     /// non-Windows backends keep compiling until they're wired up.
+    ///
+    /// CSS セレクターで特定した要素をクリックする。クリックする前に、画面上の
+    /// 要素の中心までエージェントのカーソルをアニメーションで移動する。
+    ///
+    /// バックエンドは次の順で処理する。まず JavaScript で要素の画面座標を求め、
+    /// カーソルのオーバーレイを `pin_above`、`animate_cursor_to`、`ClickPulse` で
+    /// 動かす。次に JavaScript で `element.click()` を実行し、診断用に座標を返す。
+    ///
+    /// Windows 以外のバックエンドも接続処理ができるまでコンパイルできるよう、
+    /// 既定実装は未実装であることと対処方法が分かるエラーを返す。
     async fn click_element(
         &self,
         _pid: i32,
@@ -181,6 +244,22 @@ pub trait PageBackend: Send + Sync {
     /// contains this substring instead of whichever tab the backend finds
     /// first — needed on a multi-tab browser, since there's no built-in
     /// relationship between `window_id` and which tab a CDP call reaches.
+    ///
+    /// DOM で現在フォーカスを持つ対象に、`text` を一文字ずつ実際の
+    /// キー入力イベントとして送る。DOM に一度で書き込む処理とは異なる。
+    ///
+    /// Draft.js、Lexical、Slate 系の contenteditable なリッチテキストエディターでは、
+    /// 次の描画時に自身の状態と照合し、`execCommand` や `innerText =` による書き込みを
+    /// 黙って破棄することがある。一文字ずつのキー入力ならエディター自身の入力処理が
+    /// 受け取るため、書き込みが保持される。通常の `<input>` や `<textarea>` では不要で、
+    /// `execute_javascript` で `el.value = ...` を設定し、`input` イベントを送る方が軽い。
+    ///
+    /// あらかじめ対象の要素にフォーカスを移すのは呼び出し元の責任。例えば、
+    /// 先に `click_element` を呼ぶか、`execute_javascript` で `el.click()` を実行する。
+    ///
+    /// `target_url_contains` が指定された場合、その部分文字列を URL に
+    /// 含むブラウザータブを選ぶ。複数タブがあるときに必要となる。バックエンドが最初に
+    /// 見つけたタブと `window_id` には、CDP 呼び出し先を決める直接の対応関係がない。
     async fn type_keystrokes(
         &self,
         _pid: i32,
@@ -210,6 +289,19 @@ pub trait PageBackend: Send + Sync {
     ///
     /// Default impl returns an actionable "not implemented" error so
     /// backends without this path keep compiling.
+    ///
+    /// DOM でフォーカスを持つ対象に `text` を一度で挿入する。キーイベントの合成は
+    /// 行わない。JavaScript の `execCommand` や `innerText =` による書き込みと
+    /// 異なり、ブラウザーが IME の変換確定に近い入力として扱うネイティブ処理なので、
+    /// リッチテキストエディターでも処理できる。`type_keystrokes` より軽く、これだけ
+    /// で書き込みが保持されることも多い。それでも破棄される場合や、本物の keydown・
+    /// keyup イベントをエディターが必要とする場合に限り、`type_keystrokes` に進む。
+    ///
+    /// 呼び出し元が先に対象の要素へフォーカスを移す。
+    /// `cdp_port` については `type_keystrokes` を参照。
+    ///
+    /// この入力手段のないバックエンドもコンパイルできるよう、
+    /// 既定実装は未実装であることと対処方法が分かるエラーを返す。
     async fn insert_text(
         &self,
         _pid: i32,
@@ -228,6 +320,9 @@ pub trait PageBackend: Send + Sync {
 
 /// The cross-platform `page` MCP tool.  Holds a backend trait object the
 /// host platform constructs and passes in at registration time.
+///
+/// プラットフォーム共通の `page` MCP ツール。ホストのプラットフォームが
+/// 生成し、ツールの登録時に渡すバックエンドのトレイトオブジェクトを保持する。
 pub struct PageTool {
     backend: Arc<dyn PageBackend>,
     legacy_mutations_enabled: bool,
@@ -293,6 +388,10 @@ fn def() -> &'static ToolDef {
             // bundle id, not a running process). Enforced per-action in
             // `invoke` rather than via the schema so the JSON-Schema-only
             // path still validates the common case.
+            // `pid` と `window_id` は `enable_javascript_apple_events` 以外の全アクションに
+            // 必要。例外となるアクションは、実行中のプロセスではなくバンドル ID で
+            // ブラウザーを指定する。JSON Schema のみの経路でも通常のケースを検証できるよう、
+            // 必須条件はスキーマではなく `invoke` 側でアクションごとに確認する。
             "required": ["action"],
             "properties": {
                 "pid": { "type": "integer", "description": "Target process ID." },
@@ -379,6 +478,11 @@ impl Tool for PageTool {
         // PID narrowing uses `TryFrom` so out-of-range JSON numbers fail
         // instead of silently truncating. Window IDs remain u64 because
         // native Wayland accessibility providers can legitimately exceed u32.
+        // `pid` と `window_id` をアクションごとに解決する。`enable_javascript_apple_events` を
+        // 除いて両方とも必要。ここで一度だけ解決しておけば、各分岐は Result に `?` を使え、
+        // エラー文も揃う。PID の変換には `TryFrom` を使い、範囲外の JSON 数値を黙って切り捨てずに
+        // エラーとする。Wayland のネイティブなアクセシビリティープロバイダーは u32 を
+        // 超える ID も正規に使えるため、ウィンドウ ID は u64 のままとする。
         let resolve_pid = |args: &Value| -> Result<i32, String> {
             let raw = args
                 .get("pid")
@@ -394,6 +498,7 @@ impl Tool for PageTool {
 
         let (pid, window_id) = if action == "enable_javascript_apple_events" {
             (0i32, 0u64) // unused
+                         // 未使用。
         } else {
             let pid = match resolve_pid(&args) {
                 Ok(v) => v,
@@ -468,6 +573,9 @@ impl Tool for PageTool {
                 // fail fast at the input boundary rather than blowing up
                 // inside the backend's JS payload (`querySelector("   ")`
                 // returns null and the error there is much less specific).
+                // 空かどうかの判定前に前後の空白を取り除き、空白だけのセレクターは
+                // 入力時点で拒否する。バックエンドの JavaScript まで渡すと
+                // `querySelector("   ")` が null を返し、エラーの原因が分かりにくくなる。
                 let selector =
                     match args.get("selector").and_then(|v| v.as_str()).map(str::trim) {
                         Some(s) if !s.is_empty() => s.to_owned(),

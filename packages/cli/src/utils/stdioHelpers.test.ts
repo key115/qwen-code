@@ -19,11 +19,19 @@ afterEach(() => vi.restoreAllMocks());
 // Pins the local copy of core's `stripAnsiAndControl`, which the module itself
 // cannot import (see the helper's docstring); the import above is test-only,
 // where vitest resolves core's subpaths to live source.
+//
+// 日本語
+// モジュール内ではインポートできない core の `stripAnsiAndControl` と同じ動作か確認する。
+// 理由はヘルパーのドキュメントコメントにある。上のインポートはテスト専用で、
+// Vitest では core のサブパスを作業中のソースに解決する。
 const STRIP_CORPUS = [
   'plain \u4e2d\u6587',
   '\x1b[2Jevil',
   '\x1b[31mred\x1b[0m',
   // OSC 8 hyperlink, core's case: the link text survives, the payload does not.
+  //
+  // 日本語
+  // core と同じ OSC 8 ハイパーリンクのケース。リンクテキストは残るが、ペイロードは消える。
   '\x1b]8;;http://attacker\x07click\x1b]8;;\x07',
   'a\x00b\x07c\x7fd',
   'x\u0080y\u0081z',
@@ -45,6 +53,9 @@ describe('stripAnsiAndControl', () => {
 describe('sanitizeDaemonLogLine', () => {
   it('removes escapes before substituting log-line-unsafe characters', () => {
     // The order is load-bearing: substituting first would leave the `[2J` tail.
+    //
+    // 日本語
+    // 処理の順序が重要。先に置換すると末尾の `[2J` が残る。
     expect(sanitizeDaemonLogLine('a\x1b[2Jb\nc')).toBe('abc');
     expect(sanitizeDaemonLogLine('x\u202ey\u200bz')).toBe('x y z');
   });
@@ -63,6 +74,9 @@ describe('writeStderrLine', () => {
 
   it('propagates a write failure', () => {
     // The default on purpose: most of the CLI wants a broken stderr to be loud.
+    //
+    // 日本語
+    // 意図した既定の動作。CLI の大半では標準エラーへの書き込み失敗を明示する。
     vi.spyOn(process.stderr, 'write').mockImplementation(() => {
       throw Object.assign(new Error('write EPIPE'), { code: 'EPIPE' });
     });
@@ -84,6 +98,11 @@ describe('writeStderrLineSafe', () => {
     // `qwen … | head`, or a daemon whose stderr reader went away. Callers use
     // this where the write is incidental and a throw would destroy real work —
     // abandoning a transcript replay over a failed diagnostic, say.
+    //
+    // 日本語
+    // `qwen … | head` や、標準エラーの読み取り側がなくなったデーモンを想定する。
+    // 呼び出し元は、書き込みが補助的で、例外を投げると本来の作業を失う箇所に使う。
+    // たとえば診断を書けないだけでトランスクリプトの再生を中断する事態を防ぐ。
     vi.spyOn(process.stderr, 'write').mockImplementation(() => {
       throw Object.assign(new Error('write EPIPE'), { code: 'EPIPE' });
     });

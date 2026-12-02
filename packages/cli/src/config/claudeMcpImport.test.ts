@@ -143,6 +143,10 @@ describe('claude MCP import', () => {
 
     // Claude's `type` discriminator is dropped on every transport (qwen reserves
     // `type` for 'sdk'): http→httpUrl, sse→url, stdio keeps command only.
+    //
+    // 日本語
+    // Claude の判別フィールド `type` は、どのトランスポートでも取り除く。
+    // Qwen は `type` を 'sdk' に予約している。http は httpUrl、sse は url にし、stdio は command だけを残す。
     expect(settings.setValue).toHaveBeenCalledWith(
       SettingScope.User,
       'mcpServers',

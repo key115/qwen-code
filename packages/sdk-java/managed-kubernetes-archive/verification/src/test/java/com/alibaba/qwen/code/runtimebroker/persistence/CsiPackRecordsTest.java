@@ -30,6 +30,17 @@ import static org.assertj.core.api.Assertions.assertThat;
  * <p>The end-to-end CSI admission paths themselves require full native-proof fixtures (genesis,
  * activation and checkpoint digest chains) that this journal-only harness does not build, so their
  * pack resolution is exercised here at the shared resolver rather than through the admission gates.
+ *
+ * CSI ジャーナルの三つの読み取り箇所（アクティベーション履歴、終端履歴、
+ * ディスパッチのチェックポイント）が、パックからデータを取得するために
+ * 共用する CsiPackRecords#resolve を検証する。compactOnce() がパックを公開し、
+ * deleteCoveredBlobs() がそのパックの対象の SQL BLOB を null にした後は、
+ * パック内のバイト列を返さなければならない。パックまたはオブジェクトストアが
+ * ないときは null を返し、呼び出し元が受け入れを拒否できるようにする。
+ * CSI の受け入れ経路全体の検証には、起点、アクティベーション、チェックポイントの
+ * ダイジェストチェーンを含む完全なネイティブ証明のテストデータが必要であり、
+ * ジャーナルだけを扱うこのハーネスでは作らない。そのため、パックから
+ * の読み出しは受け入れ経路を通さず、共通の読み取り処理で検証する。
  */
 class CsiPackRecordsTest {
     private static final String TENANT = "tenant";
@@ -120,12 +131,16 @@ class CsiPackRecordsTest {
         compactAndDelete();
         // A bundle constructed without a store must yield null, not the 501 that resolveBytes'
         // store() throws, so the admission caller raises its own fail-closed exception.
+        // ストアなしで構築したバンドルからは、resolveBytes が呼ぶ store() の 501 では
+        // なく null が返る必要がある。これで呼び出し元が自身の例外を出して受け入れを拒否できる。
         assertThat(resolve(new JdbcJournalPacks(jdbc, null, null), 1)).isNull();
     }
 
     @Test
     void failsClosedWhenNoPackCoversTheEvictedRange() {
         // Evict the blob without publishing a pack: the resolver must not invent bytes.
+        // パックを公開せずに BLOB を削除する。読み取り処理が、
+        // 存在しないバイト列を作り出してはならない。
         jdbc.update("UPDATE ma_session_journal_tx SET record_bytes = NULL WHERE journal_revision = 1");
         assertThat(resolve(packs, 1)).isNull();
     }

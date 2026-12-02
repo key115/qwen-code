@@ -17,6 +17,9 @@ import java.util.Map;
 /**
  * Event and message reads, replay-floor advancement, materialization and
  * idempotent event appends.
+ *
+ * 日本語
+ * イベントとメッセージの読み取り、再生可能な下限の更新、実体化、イベントの冪等な追記。
  */
 public interface EventProjectionStore {
     /**
@@ -71,6 +74,10 @@ public interface EventProjectionStore {
      * Rotates a stale materialization target behind the fresher ones by
      * touching only {@code gmt_modified} on its progress row — never
      * {@code covered_sequence}, which the gap guard must freeze on failure.
+     *
+     * 日本語
+     * 実体化の進捗が古い対象を新しいものより後ろに回すため、進捗行の {@code gmt_modified} だけを更新する。
+     * 未処理区間を守るため失敗時に固定すべき {@code covered_sequence} には触れない。
      */
     public void deferMaterializationTarget(String tenantId, String sessionId);
 
@@ -83,6 +90,10 @@ public interface EventProjectionStore {
      * the tenant's Session exists and is neither deleted nor being deleted.
      * The Session is locked before its status is read, so a deletion that
      * commits first is always seen.
+     *
+     * 日本語
+     * テナントの Session が存在し、削除済みでも削除中でもなく、同じ送信元キーのイベントが未登録なら
+     * Session イベントを追記する。状態を読む前に Session をロックし、先に確定した削除を必ず検出する。
      */
     public void appendLiveSessionEventIfAbsent(String tenantId, String sessionId,
             String type, Map<String, Object> data, String sourceKey);

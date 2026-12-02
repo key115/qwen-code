@@ -28,8 +28,8 @@ describe('commandSuggestion', () => {
     });
 
     it('scores two-edit pairs above the threshold', () => {
-      expect(damerauLevenshtein('stat', 'status')).toBe(2); // two insertions
-      expect(damerauLevenshtein('book', 'back')).toBe(2); // two substitutions
+      expect(damerauLevenshtein('stat', 'status')).toBe(2); // two insertions （２か所に挿入）
+      expect(damerauLevenshtein('book', 'back')).toBe(2); // two substitutions （２か所を置換）
     });
 
     it('returns the length when one side is empty', () => {
@@ -66,12 +66,16 @@ describe('commandSuggestion', () => {
     it('matches an alias and returns the exact matched string', () => {
       // "plugih" is distance 1 from the alias "plugin" but distance 2 from
       // the canonical "plugins", so the alias must win and be returned.
+      // "plugih" の編集距離は別名 "plugin" なら 1、
+      // 正式名 "plugins" なら 2 なので、別名を優先して返す。
       expect(findClosestCommand('plugih', commands)).toBe('plugin');
     });
 
     it('keeps the first candidate on a tie', () => {
       // "cat" is distance 1 from both "car" (t->r) and "bat" (c->b); the
       // first candidate in iteration order must win deterministically.
+      // "cat" は "car"（t→r）とも "bat"（c→b）とも距離 1。
+      // 結果を一定にするため、反復順で先に見つかった候補を採用する。
       const tied = [{ name: 'car' }, { name: 'bat' }];
       expect(findClosestCommand('cat', tied)).toBe('car');
     });

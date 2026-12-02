@@ -7,6 +7,7 @@ import { createContext, useContext } from 'react';
 import { BUILTIN_COMMAND_DESCRIPTION_KEYS } from '../i18n/commandText.js';
 
 /** Product text mappings are data owned by the selected UI root. */
+// 製品文言の対応表は、選択された UI ルートが管理するデータ。
 export const CommandDescriptionContext = createContext<
   Readonly<Record<string, string>>
 >(BUILTIN_COMMAND_DESCRIPTION_KEYS);

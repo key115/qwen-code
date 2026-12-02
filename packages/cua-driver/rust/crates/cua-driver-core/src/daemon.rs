@@ -4,11 +4,21 @@
 //! response, probing, timeout, and framing rules. Keeping them outside the
 //! binary crate prevents language bindings from growing an independent
 //! implementation of the native transport.
+//!
+//! Cua Driver デーモンで共用する通信プロトコルと同期クライアント。
+//!
+//! デーモン、CLI、MCP プロキシ、読み込まれた SDK は、
+//! この要求・応答、接続確認、タイムアウト、フレーム区切りの
+//! 規則を共用する。バイナリクレートの外に置くことで、
+//! 言語バインディングがネイティブ通信の別実装を持たずに済む。
 
 use serde::{Deserialize, Serialize};
 
 /// Versioned identity returned by the daemon before an imported SDK or an MCP
 /// proxy is allowed to treat an endpoint as ready.
+///
+/// 読み込まれた SDK や MCP プロキシが接続先を準備完了と
+/// みなす前に、デーモンが返すバージョン付きの識別情報。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonMetadata {
     pub driver_version: String,
@@ -47,6 +57,10 @@ pub enum ToolObservationOrigin {
 /// Closed, content-free identity for a direct daemon client. This is carried
 /// separately from `observation_origin` so older daemons safely ignore the
 /// additive field instead of rejecting a newer enum variant.
+///
+/// デーモンに直接接続したクライアントの識別情報。定められた値だけを使い、利用者の
+/// コンテンツは含まない。`observation_origin` とは別フィールドにすることで、
+/// 旧デーモンが未知の列挙値として拒否せず、追加フィールドを安全に無視できる。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DaemonClientKind {
@@ -65,15 +79,25 @@ pub struct DaemonRequest {
     pub args: Option<serde_json::Value>,
     /// Transport-owned connection identity. Public session identity remains
     /// in `args.session`; callers must not use this field to select policy.
+    ///
+    /// 通信層が所有する接続の識別情報。公開セッションの識別情報は `args.session` に
+    /// 置く。呼び出し元はこのフィールドでポリシーを選んではならない。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
     /// Bounded internal routing metadata for exactly-once completion
     /// observation. Older peers ignore this additive field.
+    ///
+    /// 完了を一度だけ観測するために使う、範囲を限った内部の
+    /// 経路情報。古い通信相手は追加フィールドを無視する。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observation_origin: Option<ToolObservationOrigin>,
     /// Privacy-bounded direct-client identity used only for aggregate product
     /// telemetry. Raw package names, application names, and host identifiers
     /// are never accepted here.
+    ///
+    /// 製品テレメトリの集計にだけ使う、プライバシー上の
+    /// 範囲を限定した直接接続クライアントの識別情報。生の
+    /// パッケージ名、アプリ名、ホストの識別子は受け付けない。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_kind: Option<DaemonClientKind>,
 }
@@ -112,6 +136,10 @@ impl DaemonResponse {
 /// Perform the daemon identity/version handshake used by embedded startup and
 /// imported SDK diagnostics. Unlike a connect-only probe, this proves the
 /// endpoint speaks the expected Cua wire protocol.
+///
+/// 組み込み時の起動処理と、読み込まれた SDK の診断で使う、デーモンの
+/// 識別情報とバージョンのハンドシェイクを行う。接続可否だけでなく、
+/// 接続先が期待する Cua の通信プロトコルに対応することを確認できる。
 pub fn request_daemon_metadata(socket_path: &str) -> anyhow::Result<DaemonMetadata> {
     let response = send_request(
         socket_path,
@@ -141,6 +169,10 @@ pub fn request_daemon_metadata(socket_path: &str) -> anyhow::Result<DaemonMetada
 /// Return the platform socket or pipe path for an installed-product namespace.
 /// The executable chooses its release/local namespace; imported SDKs use the
 /// release namespace unless the caller supplies an explicit path.
+///
+/// インストール済み製品の名前空間に対応する、OS ごとのソケットまたは
+/// パイプのパスを返す。実行ファイル自身はリリース用かローカル用かを選ぶ。
+/// 読み込まれた SDK は、明示的にパスを渡さない限りリリース用の名前空間を使う。
 pub fn socket_path_for_namespace(namespace: &str) -> String {
     #[cfg(target_os = "macos")]
     {
@@ -166,6 +198,11 @@ pub fn socket_path_for_namespace(namespace: &str) -> String {
 ///
 /// On Windows this uses `WaitNamedPipeW` without consuming a pipe instance.
 /// Unix probes with the protocol's read-only `list` request.
+///
+/// `socket_path` でデーモンが待ち受けているか確認する。
+///
+/// Windows は `WaitNamedPipeW` でパイプのインスタンスを消費せずに
+/// 調べる。Unix はプロトコルの読み取り専用の `list` 要求で確認する。
 pub fn is_daemon_listening(socket_path: &str) -> bool {
     #[cfg(target_os = "windows")]
     {
@@ -203,6 +240,11 @@ pub fn is_daemon_listening(socket_path: &str) -> bool {
 ///
 /// Unix reads and writes retry transient timeouts until a 120-second overall
 /// deadline so slow accessibility walks and large screenshots are supported.
+///
+/// 改行で区切った要求を一つ送り、応答を一つ読み取る。
+///
+/// Unix では読み取り・書き込みの一時的なタイムアウトを、全体で 120 秒の期限まで再試行する。
+/// 遅いアクセシビリティツリーの走査や大きなスクリーンショットにも対応するためである。
 #[cfg(unix)]
 pub fn send_request(socket_path: &str, request: &DaemonRequest) -> anyhow::Result<DaemonResponse> {
     use std::io::Read;

@@ -17,6 +17,26 @@
 //! This mirrors the existing screenshot/AX-snapshot callback pattern in
 //! `recording.rs` — a registry-free, platform-pluggable hook set with no
 //! reverse coupling from core into the platform crates.
+//!
+//! セッションのライフサイクルに合わせて呼ぶフック。
+//!
+//! 公開 SDK ランタイムがプラットフォームのレジストリを一つ所有し、
+//! cua-driver デーモンと各 `cua-driver mcp` プロキシはそのランタイムを
+//! 利用する。プロキシが発行する `session_id` をデーモンへの要求エンベロープに
+//! 含めることで、デーモンがセッション別の状態を所有し、終了時に解放できる。
+//!
+//! 記録の所有権はコアの `RecordingSession` が直接管理する。一方、
+//! macOS の `platform-macos::tools::SessionConfigRegistry` に
+//! あるセッション別設定などはプラットフォーム固有で、
+//! デーモンから各プラットフォームクレートの非公開 `ToolState` は
+//! 参照できない。そこで、このモジュールが終了処理のコールバックを
+//! プロセス共通の小さなリストにまとめる。各プラットフォームは
+//! 起動時に `Fn(&str)` を一度登録し、デーモンは `session_end` の
+//! 処理で切断する `session_id` をすべてに通知する。
+//!
+//! `recording.rs` のスクリーンショット／AX スナップショット用コールバックと
+//! 同じ構成。専用のレジストリを設けず、プラットフォームからフックを差し
+//! 込める。コアからプラットフォームのクレートへの逆向きの依存を作らない。
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{
@@ -89,6 +109,10 @@ pub enum SessionTransport {
 /// Closed entry-surface category for one explicit session episode. This is
 /// deliberately independent from transport: Python and TypeScript SDKs both
 /// use the direct daemon transport, while MCP can use stdio or HTTP.
+///
+/// 明示的なセッションの一回の開始から終了までについて、どの入口から開始したかを
+/// 表す固定の区分。通信方式とは意図的に区別する。Python と TypeScript の SDK は
+/// どちらもデーモンへの直接通信を使うが、MCP は標準入出力でも HTTP でも動作する。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionClientKind {
     Cli,
@@ -134,12 +158,18 @@ pub enum CursorThemeCategory {
 
 /// Platform-neutral, content-free cursor state captured immediately before a
 /// session's platform cleanup hooks remove the underlying cursor entry.
+///
+/// プラットフォームの終了フックがセッションのカーソル項目を取り除く直前に
+/// 取得する、OS に依存せずコンテンツも含まないカーソルの状態。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CursorOutcomeObservation {
     pub observed: bool,
     pub enabled: bool,
     /// True only when the platform render state currently reports visible
     /// pixels for this exact session cursor.
+    ///
+    /// このセッションのカーソルに対応する可視ピクセルがあると、
+    /// その時点のプラットフォームの描画状態で確認できる場合だけ true。
     pub visible: bool,
     pub theme: CursorThemeCategory,
     pub motion_customized: bool,
@@ -148,6 +178,9 @@ pub struct CursorOutcomeObservation {
 
 /// Convert platform cursor fields to fixed categories without retaining any
 /// raw theme identifier or motion value.
+///
+/// プラットフォームのカーソルの各値を固定の区分へ変換する。
+/// テーマの生の識別子や動きの設定値は保持しない。
 pub fn bounded_cursor_outcome(
     observed: bool,
     enabled: bool,
@@ -180,6 +213,13 @@ pub fn bounded_cursor_outcome(
 /// state. Implementations must never serialize, hash, log, or otherwise export
 /// it. The observation structs and completion outcome contain the complete
 /// allowlisted telemetry boundary.
+///
+/// 収集項目を制限したセッションテレメトリを受け取る、プロセス内の通知先。
+///
+/// `session_id` を渡すのは、観測側がプロセス内の非公開状態を
+/// 更新するためだけである。実装はこの値をシリアライズ、ハッシュ化、
+/// ログ記録するなどして外部に出してはならない。テレメトリで許可される
+/// 情報は観測用構造体と完了結果に含まれるものですべてである。
 pub trait SessionObserver: Send + Sync + 'static {
     fn on_session_started(&self, session_id: &str, observation: SessionStartObservation);
     fn on_tool_completed(
@@ -215,6 +255,10 @@ pub fn set_session_observer(observer: Arc<dyn SessionObserver>) -> bool {
 /// Register the platform's bounded cursor-state reader. The raw session key is
 /// used only for the synchronous process-local lookup; the callback returns a
 /// struct that cannot contain raw cursor values.
+///
+/// プラットフォームから許可された範囲のカーソル状態を読む処理を
+/// 登録する。生のセッションキーはプロセス内の同期検索にだけ使い、
+/// コールバックは生のカーソル値を格納できない構造体を返す。
 pub fn set_cursor_outcome_reader(reader: CursorOutcomeReader) -> bool {
     CURSOR_OUTCOME_READERS
         .get_or_init(|| Mutex::new(HashMap::new()))
@@ -300,6 +344,10 @@ pub fn recording_active(session_id: &str) -> bool {
 /// Private per-call context. The raw caller session id never crosses into a
 /// serialized observation; it is retained only until the bounded completion
 /// callback updates the process-local aggregate.
+///
+/// 呼び出しごとの非公開コンテキスト。呼び出し元の生の
+/// セッション ID をシリアライズする観測情報に含めない。完了時の
+/// コールバックがプロセス内の集計を更新するまでだけ保持する。
 pub struct SessionToolContext {
     session_id: String,
     transport: SessionTransport,
@@ -334,6 +382,11 @@ static NEXT_SESSION_REVIVE_HOOK_ID: AtomicU64 = AtomicU64::new(1);
 /// session-requiring call that reaches dispatch refreshes this timestamp.
 /// Transport close remains an immediate cleanup path; idle eviction is the
 /// crash and inactivity fallback. `"default"` and empty ids are never tracked.
+///
+/// 実行中のライフサイクルセッションごとの最終操作時刻。セッションを
+/// 必要とし、受け付けた後ディスパッチまで到達した呼び出しだけ
+/// が更新する。通信終了時は即座に後始末し、異常終了や無操作の
+/// 際はアイドル回収を使う。`"default"` や空の ID は追跡しない。
 static SESSION_ACTIVITY: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
 
 #[derive(Debug, Clone)]
@@ -347,6 +400,10 @@ struct LifecycleRecord {
     /// Trusted host override. Ordinary sessions use the runtime sweep's
     /// default TTL so tests and process-level configuration can still supply
     /// that fallback.
+    ///
+    /// 信頼済みホストによる上書き。通常のセッションは
+    /// ランタイムの定期回収で用いる既定 TTL を使うため、
+    /// テストやプロセス単位の設定で代替値を指定できる。
     idle_ttl: Option<Duration>,
     in_flight: usize,
     pending_end: Option<SessionEndReason>,
@@ -376,6 +433,11 @@ pub struct LifecycleSessionSnapshot {
 /// cannot end the session while this guard is alive. Dropping it refreshes the
 /// idle clock at platform-dispatch completion and completes any end that raced
 /// the call.
+///
+/// セッションを必要とする受付済みディスパッチを RAII で保護する。
+/// このガードが存続する間は、アイドル回収でセッションを終了できない。
+/// 破棄時にプラットフォーム側のディスパッチ完了時刻でアイドル時計を
+/// 更新し、呼び出しと競合した終了要求があれば完了させる。
 pub struct SessionDispatchGuard {
     session_id: String,
 }
@@ -460,6 +522,8 @@ fn begin_session_dispatch_inner(
     let recreated = loop {
         // Match termination's lock order and recheck after cleanup: a transport
         // close or explicit end racing that work must stay terminal.
+        // 終了処理と同じ順序でロックを取り、後始末後に再確認する。並行して通信が
+        // 閉じるか明示的な終了が起きた場合、その終了状態を維持する必要がある。
         let mut ended = ended_sessions().lock().unwrap();
         let recreated = if let Some(episode) = ended.get(session_id) {
             if !implicit
@@ -615,6 +679,14 @@ fn activate_session_inner(
 /// recycled public label after its tombstone is cleared. Cleanup is completed
 /// before the transition, then the tombstone removal and live owner binding
 /// happen under one lock order.
+///
+/// 認証済みの通信接続に属するセッションの一回のライフサイクルを、不可分な操作として宣言する。
+///
+/// `revive_session_for_owner` と `activate_session` を
+/// 別々に呼ぶときと異なり、削除印を消した直後に別接続が
+/// 再利用した公開ラベルを取得できる隙間を作らない。
+/// 遷移前に後始末を完了し、一貫したロック順序のも
+/// とで削除印の解除と有効な所有者への紐付けを行う。
 #[allow(clippy::too_many_arguments)]
 pub fn activate_or_revive_session_for_owner(
     session_id: &str,
@@ -733,6 +805,10 @@ fn session_owner_matches(session_id: &str, owner_transport: &str) -> bool {
 /// End a lifecycle episode only when it belongs to the authenticated
 /// transport. Returns `false` for unknown and foreign ids alike so callers can
 /// provide one non-enumerating response.
+///
+/// 認証済みの通信接続が所有する場合だけ、そのセッションのライフサイクルを
+/// 終了する。未知の ID と他の所有者の ID はどちらも `false` とし、
+/// 呼び出し元が他者の ID の存在を調べられない同一の応答を返せるようにする。
 pub fn end_session_for_owner(session_id: &str, owner_transport: &str) -> bool {
     if !session_owner_matches(session_id, owner_transport) {
         return false;
@@ -760,6 +836,9 @@ pub fn list_session_snapshots(
 
 /// Trusted local-host view scoped to one runtime generation. This is not used
 /// by agent tools; the operator adapter applies redaction before serialization.
+///
+/// 一つのランタイム世代に限定した、信頼済みのローカルホスト向けのビュー。エージェントツールは
+/// 使わない。運用者向けアダプターが秘匿すべき部分を取り除いてからシリアライズする。
 pub fn list_session_snapshots_with_prefix(
     runtime_prefix: &str,
     ttl: Duration,
@@ -823,6 +902,8 @@ fn activity() -> &'static Mutex<HashMap<String, Instant>> {
 }
 
 /// Whether `id` is a real, trackable session id (not the anonymous fallback).
+///
+/// `id` が、匿名の代替値ではなく、追跡可能な実際のセッション ID かどうか。
 fn is_trackable(id: &str) -> bool {
     !id.is_empty() && id != "default"
 }
@@ -830,6 +911,10 @@ fn is_trackable(id: &str) -> bool {
 /// Begin bounded observation for a known tool call carrying a public,
 /// caller-declared `session`. Reserved `_session_id` fallbacks and anonymous
 /// identities are deliberately ignored.
+///
+/// 公開引数 `session` を呼び出し元が指定した既知のツール呼び出し
+/// について、情報を限定した観測を始める。予約済みの `_session_id` への
+/// フォールバックや匿名の識別情報は対象外とする。
 pub fn begin_tool_call(
     tool_name: &str,
     args: &serde_json::Value,
@@ -844,6 +929,11 @@ pub fn begin_tool_call(
 /// state. Runtime owners use this seam because their mutable scope and
 /// tombstone state is keyed by a private runtime generation, while telemetry
 /// must continue to report the caller's stable public session label.
+///
+/// ランタイム所有者から渡されたセッション状態のビューで
+/// 観測を始める。変更可能なスコープと削除印は非公開の
+/// ランタイム世代をキーに管理する一方、テレメトリは呼び出し元の
+/// 安定した公開ラベルを扱う必要があるため、この入口を使う。
 pub fn begin_tool_call_with_state(
     tool_name: &str,
     args: &serde_json::Value,
@@ -960,6 +1050,14 @@ fn capture_modality_for(tool_name: &str, args: &serde_json::Value) -> Option<Cap
 /// be idempotent because the overlay Remove + recording stop must run exactly
 /// once. Growth is bounded (one short string per ended session over the
 /// daemon's lifetime); eviction is a deliberate non-blocking follow-up.
+///
+/// すでに `session_end` を通知したセッション ID。
+/// 制御接続の EOF による回収と、新旧のプロキシが混在する
+/// 移行時に古い `session_end` が遅れて届く場合の重複を防ぐ。
+/// 通知を一元化する `fire_session_end` は冪等でなければならない。
+/// オーバーレイの削除と記録の停止は厳密に一度だけ行うため
+/// である。デーモンの存続中、終了セッションにつき短い文字列を
+/// 一つ保持する。これを回収する仕組みは後続作業としている。
 struct EndedSession {
     owner: Option<String>,
     recreate_after_idle: bool,
@@ -979,6 +1077,12 @@ static ENDED_SESSIONS: OnceLock<Mutex<HashMap<String, EndedSession>>> = OnceLock
 /// This latch is intentionally independent of grants and public session
 /// labels. Once set, every later dispatch owned by the same runtime
 /// generation fails closed until that runtime is destroyed.
+///
+/// すべての権限を最終的に取り消す指示が届いたランタイム世代。
+///
+/// この停止状態は許可や公開セッションラベルから独立し
+/// ている。一度設定すると、ランタイムが破棄されるまで、
+/// 以降の同一世代のディスパッチをすべて拒否する。
 static SUSPENDED_RUNTIME_SCOPES: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 
 fn hooks() -> &'static Mutex<HashMap<u64, RegisteredSessionEndHook>> {
@@ -1005,6 +1109,11 @@ fn suspended_runtime_scopes() -> &'static Mutex<HashSet<String>> {
 ///
 /// The opaque scope is generated inside Cua and is never accepted from a
 /// public tool argument.
+///
+/// 非公開のランタイム世代一つに対する認可を、復元できない形で停止する。
+///
+/// 内部構造を公開しないスコープは Cua 内部で
+/// 生成する。公開ツールの引数からは受け付けない。
 pub fn suspend_runtime_scope(runtime_scope: &str) -> bool {
     suspended_runtime_scopes()
         .lock()
@@ -1020,6 +1129,8 @@ pub fn is_runtime_scope_suspended(runtime_scope: &str) -> bool {
 }
 
 /// Forget a suspend latch only when its owning runtime is being destroyed.
+///
+/// 停止状態を忘れてよいのは、所有するランタイム自体を破棄するときだけである。
 pub fn forget_suspended_runtime_scope(runtime_scope: &str) -> bool {
     suspended_runtime_scopes()
         .lock()
@@ -1047,6 +1158,13 @@ pub(crate) fn public_session_label(session_id: &str) -> &str {
 /// "unknown session id" tolerance are the hook's responsibility — `session_end`
 /// fires once per proxy exit, but a hook should treat a clear of an unseen id
 /// as a no-op.
+///
+/// セッション終了時（正常なプロキシ EOF からデーモンの `session_end`
+/// へ至る際）に切断元の `session_id` で呼ぶコールバックを
+/// 登録する。各プラットフォームはセッション単位の終了処理を
+/// 起動時に一度登録する。冪等性と未知の ID の扱いはフックが
+/// 担う。`session_end` はプロキシ終了ごとに一度通知するが、
+/// 未登録の ID の削除を求められても何もしないようにする。
 pub fn register_session_end_hook(hook: impl Fn(&str) + Send + Sync + 'static) {
     std::mem::forget(register_scoped_session_end_hook(hook));
 }
@@ -1054,6 +1172,10 @@ pub fn register_session_end_hook(hook: impl Fn(&str) + Send + Sync + 'static) {
 /// Register a runtime-owned cleanup hook. Dropping the returned guard removes
 /// the callback, preventing create/shutdown cycles from accumulating stale
 /// platform and browser hooks.
+///
+/// ランタイムが所有する終了フックを登録する。返されたガードを
+/// 破棄するとコールバックも外れ、起動・停止を繰り返しても
+/// 古いプラットフォームフックやブラウザーフックがたまらない。
 pub fn register_scoped_session_end_hook(
     hook: impl Fn(&str) + Send + Sync + 'static,
 ) -> SessionEndHookRegistration {
@@ -1065,6 +1187,9 @@ pub fn register_scoped_session_end_hook(
 
 /// Register a named cleanup hook whose failure is retained for bounded retry.
 /// A successful hook is never run twice for the same lifecycle episode.
+///
+/// 名前付きの終了フックを登録する。失敗を保持して限られた範囲で再試行できるようにし、
+/// 同じライフサイクル中に成功済みのフックを二度実行することはない。
 pub fn register_scoped_fallible_session_end_hook(
     name: impl Into<String>,
     hook: impl Fn(&str) -> Result<(), String> + Send + Sync + 'static,
@@ -1092,6 +1217,9 @@ impl Drop for SessionEndHookRegistration {
 
 /// Register a runtime-owned callback for a successful explicit revival.
 /// Dropping the returned guard removes the callback.
+///
+/// 明示的な再開の成功時に呼ぶ、ランタイム所有のコールバックを
+/// 登録する。返されたガードを破棄すると登録を解除する。
 pub fn register_scoped_session_revive_hook(
     hook: impl Fn(&str) + Send + Sync + 'static,
 ) -> SessionReviveHookRegistration {
@@ -1114,6 +1242,11 @@ impl Drop for SessionReviveHookRegistration {
 /// revived and rebound a recycled id. Unlike [`revive_session`], this does not
 /// alter core lifecycle state; it fans the completed transition out to
 /// platform-owned tombstones.
+///
+/// `start_session` が再利用 ID の再開と所有者への再紐付けに
+/// 成功した後、セッション所有の各サブシステムに通知する。
+/// [`revive_session`] のようにコアのライフサイクル状態を変えるもの
+/// ではなく、完了した遷移をプラットフォーム側の削除印に伝える。
 pub fn fire_session_revive(session_id: &str) {
     let owner = lifecycle_records()
         .lock()
@@ -1129,6 +1262,11 @@ pub fn fire_session_revive(session_id: &str) {
 /// owned by the same transport. Holding the tombstone lock across callbacks
 /// orders a racing end after revival, so its cleanup cannot be followed by a
 /// late overlay resurrection.
+///
+/// 再開後も同じ接続がそのライフサイクルを所有し、有効な間だけ
+/// 描画側の所有者に通知する。通知の間は削除印のロックを
+/// 保持するため、競合する終了処理は再開の後に並ぶ。終了処理の
+/// 後で遅れた通知がオーバーレイを復活させることはない。
 pub fn fire_session_revive_for_owner(session_id: &str, owner_transport: &str) -> bool {
     let registered = revive_hooks()
         .lock()
@@ -1167,6 +1305,15 @@ pub fn session_end_hook_count() -> usize {
 /// recording-stop run exactly once. Returns `true` only for that first fire;
 /// later calls return `false`. The first fire still returns `true` when no
 /// hooks are registered.
+///
+/// 登録済みの全終了フックにセッション終了を通知する。
+/// 制御接続の EOF でデーモンの回収処理が呼び、
+/// 従来の `session_end` メソッドからも呼ぶ。
+/// 同じ `session_id` について最初の呼び出しだけが全フックを
+/// 実行し、以後は何もしない。移行中に古い `session_end` が
+/// 遅れても、EOF による回収と重複せず、カーソルの削除と記録の
+/// 停止を一度だけ実行する。最初だけ `true`、以後は `false` を
+/// 返す。フックが一つもなくても最初は `true` になる。
 pub fn fire_session_end(session_id: &str) -> bool {
     fire_session_end_for_owner(session_id, None)
 }
@@ -1182,6 +1329,12 @@ fn fire_session_end_for_owner(session_id: &str, owner_transport: Option<&str>) -
 /// Hooks run after this short critical section. Keeping this transition under
 /// the same lock order as dispatch admission prevents a racing first action
 /// from recreating a record immediately before or after termination.
+///
+/// 有効なライフサイクル記録の削除と、削除印の登録を不可分に行う。
+///
+/// 短いクリティカルセクションを抜けてからフックを実行する。
+/// ディスパッチ受付時と同じロック順序で遷移させることで、
+/// 終了の直前や直後に並行する最初の操作が記録を作り直すのを防ぐ。
 fn mark_session_ended(
     session_id: &str,
     owner_transport: Option<&str>,
@@ -1233,6 +1386,10 @@ fn mark_session_ended(
 /// Retry only the cleanup hooks that have not yet succeeded for this ended
 /// lifecycle episode. Panics are converted to structured failures so another
 /// explicit end can retry them instead of losing cleanup state.
+///
+/// この終了済みライフサイクルでまだ成功していない終了フックだけ
+/// を再試行する。パニックは構造化された失敗に変換し、終了処理の
+/// 状態を失わず、後続の明示的な終了要求で再試行できるようにする。
 pub fn retry_session_cleanup(session_id: &str) -> SessionCleanupReport {
     let work = {
         let mut all = cleanup_progress().lock().unwrap();
@@ -1305,6 +1462,12 @@ pub fn retry_session_cleanup(session_id: &str) -> SessionCleanupReport {
 /// Lifecycle tools use this after requesting an end so one public call runs
 /// each unfinished hook at most once. A later explicit `end_session` call is
 /// the bounded retry boundary for hooks that failed.
+///
+/// 新たな試行を始めずに終了処理の進行状況を調べる。
+///
+/// ライフサイクルツールが終了要求の後に使う。1 回の公開呼び出しで
+/// 未完了のフックを実行するのは各 1 回までとし、失敗したフックは
+/// 後から明示的に `end_session` を呼んだときに再試行する。
 pub fn session_cleanup_status(session_id: &str) -> SessionCleanupReport {
     let all = cleanup_progress().lock().unwrap();
     let Some(progress) = all.get(session_id) else {
@@ -1324,6 +1487,10 @@ pub fn session_cleanup_status(session_id: &str) -> SessionCleanupReport {
 /// Revoke every currently tracked session. This is intentionally callable by
 /// a local operator control path without requiring an authorization grant:
 /// revocation can only remove authority, never create it.
+///
+/// 追跡中の全セッションを取り消す。ローカル運用者の
+/// 制御経路からは認可の付与なしに呼べるようにしている。
+/// 取り消しでは既存の権限を減らすことしかできないためである。
 pub fn revoke_all_sessions() -> usize {
     let mut sessions: Vec<String> = activity().lock().unwrap().keys().cloned().collect();
     sessions.extend(
@@ -1343,6 +1510,8 @@ pub fn revoke_all_sessions() -> usize {
 }
 
 /// Revoke only sessions owned by one runtime-private namespace.
+///
+/// 一つのランタイム専用名前空間が所有するセッションだけを取り消す。
 pub fn revoke_sessions_with_prefix(prefix: &str) -> usize {
     let mut sessions: Vec<String> = activity()
         .lock()
@@ -1371,6 +1540,11 @@ pub fn revoke_sessions_with_prefix(prefix: &str) -> usize {
 /// being destroyed. Live runtimes must retain tombstones until an explicit
 /// `start_session` revival; otherwise an operator revocation could be bypassed
 /// by reusing the same public session label on another transport.
+///
+/// ランタイム世代自体を破棄する際、そこに属する終了済みセッションの
+/// 削除印を解放する。稼働中のランタイムは明示的な `start_session` で
+/// 再開するまで削除印を保持し、別接続で公開ラベルを再利用し
+/// ても運用者による取り消しが解除されないようにする。
 pub fn forget_ended_sessions_with_prefix(prefix: &str) -> usize {
     let mut ended = ended_sessions().lock().unwrap();
     let before = ended.len();
@@ -1388,12 +1562,19 @@ pub fn forget_ended_sessions_with_prefix(prefix: &str) -> usize {
 /// Whether `fire_session_end` has already run for this `session_id`. The
 /// daemon-side authority for "this session is permanently gone"; the macOS
 /// overlay keeps its own render-side tombstone keyed on the same id.
+///
+/// この `session_id` に対して `fire_session_end` をすでに実行したかどうか。
+/// デーモン側はこれを基準にセッションが完全に終了したと判断する。
+/// macOS のオーバーレイも同じ ID をキーに描画側の削除印を保持する。
 pub fn is_session_ended(session_id: &str) -> bool {
     ended_sessions().lock().unwrap().contains_key(session_id)
 }
 
 /// Only an idle-reclaimed implicit lifecycle may restart on its owner's call.
 /// Admission rechecks this state and requires completed cleanup before revival.
+///
+/// 所有者からの呼び出しで再開できるのは、アイドル回収された暗黙のライフサイクルだけ
+/// である。受付時に状態を再確認し、終了処理が完了してから再開する。
 pub fn recreates_on_next_call(session_id: &str, owner_transport: &str) -> bool {
     ended_sessions()
         .lock()
@@ -1412,6 +1593,17 @@ pub fn recreates_on_next_call(session_id: &str, owner_transport: &str) -> bool {
 /// session-owned state; reviving requires an explicit `start_session` re-declare
 /// of the same id, which is exactly what a caller reusing an id intends. No-op
 /// for the anonymous fallback (`"default"` / empty), which is never tracked.
+///
+/// 終了済みのセッション ID の削除印を消し、再開する。
+/// 再利用した ID を新たな `start_session` で明示すれば再び
+/// 有効となり、復活を防ぐ検査もその操作を拒否しなくなる。
+/// ID が実際に終了済みで再開されたかどうかを返す。
+///
+/// これは意図しない復活を防ぐ検査と対になる、**明示的な**再開
+/// 操作である。終了済み ID に遅れて届いた*操作*がセッションの
+/// 状態を黙って作り直すのを防ぎつつ、ID を再利用する意図は
+/// 同じ ID の `start_session` を明示的に再宣言して示す。
+/// 追跡しない匿名の代替値（`"default"` または空文字列）では何もしない。
 pub fn revive_session(session_id: &str) -> bool {
     if !is_trackable(session_id) {
         return false;
@@ -1436,6 +1628,11 @@ pub fn revive_session(session_id: &str) -> bool {
 /// label is never proof that a new transport owns a prior episode: only the
 /// transport that ended the episode may revive it without a separate trusted
 /// host resume proof.
+///
+/// 公開 `start_session` ツールで、所有者を確認してから再開する。
+/// 公開ラベルを知っているだけでは、新しい通信接続が以前の
+/// セッションを所有する根拠にならない。信頼済みホストの別途の
+/// 再開証明がない限り、終了させた通信接続だけが再開できる。
 pub fn revive_session_for_owner(
     session_id: &str,
     owner_transport: &str,
@@ -1456,6 +1653,9 @@ pub fn revive_session_for_owner(
             // Legacy tombstones did not retain ownership. Allow only the
             // direct runtime shape where the trusted owner key and lifecycle
             // id coincide; transport-backed callers fail closed.
+            // 従来の削除印は所有者を保存していなかった。信頼済みの
+            // 所有者キーとライフサイクル ID が一致する直接実行型
+            // ランタイムだけを認め、通信接続経由の呼び出しは拒否する。
             None if owner_transport != session_id => {
                 return Err("session is not available to this transport");
             }
@@ -1479,6 +1679,13 @@ pub fn revive_session_for_owner(
 /// the anonymous fallback (`"default"` / empty) and for a session that has
 /// already ended (so a late in-flight call can't resurrect a reaped session's
 /// TTL entry).
+///
+/// 明示したランタイム専用のセッション ID について活動を記録し、
+/// アイドル TTL の時計をリセットする。公開引数を所有元ランタイムの
+/// 名前空間に対応付けた後、認可済みのレジストリ境界で呼ぶ。匿名の
+/// 代替値（`"default"` または空文字列）や終了済みセッションでは
+/// 何もしない。進行中だった呼び出しが遅れて戻っても、
+/// 回収済みセッションの TTL 項目を復活させないためである。
 pub fn touch_session(session_id: &str) {
     if !is_trackable(session_id) || is_session_ended(session_id) {
         return;
@@ -1507,6 +1714,11 @@ pub fn session_idle_duration(session_id: &str) -> Option<Duration> {
 /// drop its idle-TTL entry and fan `fire_session_end` out to every cleanup hook
 /// (overlay remove, recording stop, config-override clear). Idempotent via
 /// `fire_session_end`'s dedupe. No-op for the anonymous fallback.
+///
+/// セッションを明示的に終了する（`end_session` ツールまたは CLI の `session end`）。
+/// アイドル TTL の項目を削除し、`fire_session_end` ですべての終了フックに
+/// 通知する。フックはオーバーレイの削除、記録の停止、設定上書きの解除を行う。
+/// `fire_session_end` が重複を除くため冪等で、匿名の代替 ID に対しては何もしない。
 pub fn end_session(session_id: &str) {
     end_session_with_reason(session_id, SessionEndReason::Explicit);
 }
@@ -1570,6 +1782,13 @@ fn finish_session_end(session_id: &str, reason: SessionEndReason) {
 /// run that finishes (or crashes) without calling `end_session` is reclaimed
 /// here instead of leaking its cursor / recording. Sessions touched within the
 /// TTL are left untouched.
+///
+/// 最終活動から `ttl` を超えたセッションをすべて終了し、
+/// 終了した ID を返す。デーモンが定期的に行うアイドル TTL の
+/// 回収である。呼び出し元が宣言したセッションは接続の寿命に
+/// は連動しないため、`end_session` を呼ばず正常終了または
+/// 異常終了した場合も、ここでカーソルや記録を回収する。
+/// TTL 内に利用されたセッションはそのまま保つ。
 pub fn evict_idle(ttl: Duration) -> Vec<String> {
     let now = Instant::now();
     let lifecycle = lifecycle_records()
@@ -1596,6 +1815,9 @@ pub fn evict_idle(ttl: Duration) -> Vec<String> {
 
 /// Runtime-scoped form of [`evict_idle`]. The namespace prefix is minted by
 /// the trusted runtime and never accepted from a tool argument.
+///
+/// [`evict_idle`] をランタイム単位に限定した形。名前空間の接頭辞は
+/// 信頼済みのランタイムが生成し、ツール引数からは受け付けない。
 pub fn evict_idle_with_prefix(ttl: Duration, prefix: &str) -> Vec<String> {
     let now = Instant::now();
     let lifecycle = lifecycle_records()
@@ -1623,6 +1845,8 @@ pub fn evict_idle_with_prefix(ttl: Duration, prefix: &str) -> Vec<String> {
 }
 
 /// Number of sessions with a live idle-TTL entry. Diagnostics only.
+///
+/// 有効なアイドル TTL 項目を持つセッション数。診断専用。
 pub fn active_session_count() -> usize {
     activity().lock().unwrap().len()
 }
@@ -1882,6 +2106,8 @@ mod tests {
     fn fire_session_end_is_idempotent_per_id() {
         // Distinct, test-local ids so we don't collide with other tests that
         // share the process-global ENDED_SESSIONS set.
+        // プロセス全体の ENDED_SESSIONS を共有する他のテストと
+        // 衝突しないよう、このテスト専用の異なる ID を使う。
         let sid = "test-dedupe-session-AABBCC";
         let calls = Arc::new(AtomicUsize::new(0));
         let calls2 = calls.clone();
@@ -1896,6 +2122,7 @@ mod tests {
         fire_session_end(sid);
         assert!(is_session_ended(sid));
         // Second + third fire for the same id must be no-ops.
+        // 同じ ID に対する 2 回目・3 回目の通知は何もしないこと。
         fire_session_end(sid);
         fire_session_end(sid);
         assert_eq!(
@@ -1910,10 +2137,12 @@ mod tests {
         let sid = "test-ttl-session-DDEEFF";
         touch_session(sid);
         // A huge TTL leaves it alone (just touched).
+        // 触れた直後なので、十分に長い TTL では回収されない。
         assert!(evict_idle_with_prefix(Duration::from_secs(3600), sid)
             .iter()
             .all(|s| s != sid));
         // A zero TTL treats any prior activity as idle → evicts it.
+        // TTL をゼロにすると過去の活動はすべてアイドル扱いとなり、回収される。
         let evicted = evict_idle_with_prefix(Duration::ZERO, sid);
         assert!(
             evicted.iter().any(|s| s == sid),
@@ -1927,6 +2156,7 @@ mod tests {
         touch_session("default");
         touch_session("");
         // Neither shows up under a zero-TTL sweep (they were never inserted).
+        // どちらも登録されていないので、TTL がゼロでも回収対象に現れない。
         let evicted = evict_idle_with_prefix(Duration::ZERO, "test-anonymous-never-matches");
         assert!(!evicted.iter().any(|s| s == "default" || s.is_empty()));
     }
@@ -1959,6 +2189,7 @@ mod tests {
         end_session(sid);
         assert!(is_session_ended(sid));
         // Its TTL entry is gone, so a later sweep doesn't re-fire for it.
+        // TTL の項目はすでにないため、以後の定期回収では終了処理を再実行しない。
         assert!(!evict_idle_with_prefix(Duration::ZERO, sid)
             .iter()
             .any(|s| s == sid));
@@ -2293,10 +2524,12 @@ mod tests {
         assert!(is_session_ended(sid), "ended id is tombstoned");
 
         // Explicit re-declare revives it: tombstone cleared, returns true.
+        // 明示的に再宣言すると削除印が消えて復活し、true を返す。
         assert!(revive_session(sid), "revive reports the id was ended");
         assert!(!is_session_ended(sid), "revived id is live again");
 
         // Reviving a live (or never-ended) id is a no-op returning false.
+        // 有効な ID や一度も終了していない ID を再開しようとしても何もせず、false を返す。
         assert!(!revive_session(sid), "reviving a live id is a no-op");
         assert!(!revive_session("test-never-ended-778899"));
     }
@@ -2326,6 +2559,7 @@ mod tests {
     #[test]
     fn revive_is_noop_for_anonymous_ids() {
         // The anonymous fallback is never tracked, so there is nothing to revive.
+        // 匿名の代替 ID は追跡しないため、再開するものはない。
         assert!(!revive_session("default"));
         assert!(!revive_session(""));
     }

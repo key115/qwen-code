@@ -129,6 +129,8 @@ describe('sessions list command', () => {
 
     // customTitle '' is a valid value — should not fall back to prompt.
     // TITLE column starts after SESSION_COL + 1 + TIME_COL + 1.
+    // customTitle の空文字列は有効な値なので prompt で補わない。
+    // TITLE 列は SESSION_COL + 1 + TIME_COL + 1 の位置から始まる。
     const calls = mockWriteStdoutLine.mock.calls.map((c) => c[0]);
     const dataLine = calls.find(
       (c) => c.includes('a1b2c3d4') && !c.includes('SESSION ID'),
@@ -282,8 +284,10 @@ describe('sessions list command', () => {
     );
     expect(dataLine).toBeDefined();
     // Truncated output should contain ellipsis
+    // 切り詰めた出力には省略記号が入る。
     expect(dataLine).toContain('...');
     // Full original string must not appear
+    // 切り詰める前の文字列全体は出力しない。
     expect(dataLine).not.toContain(longPrompt);
   });
 
@@ -302,10 +306,12 @@ describe('sessions list command', () => {
     );
     expect(dataLine).toBeDefined();
     // Full CJK string must not appear (truncated by display width)
+    // 表示幅で切り詰めるので、CJK 文字列が丸ごと表示されることはない。
     expect(dataLine).not.toContain(longCjk);
   });
 
   // --- sanitize() tests ---
+  // sanitize() のテスト。
 
   it('should strip CR, LF, and TAB from prompt in human output', async () => {
     mockListSessions.mockResolvedValue({
@@ -327,6 +333,7 @@ describe('sessions list command', () => {
     );
     expect(dataLine).toBeDefined();
     // CR, LF, and TAB must all be stripped
+    // CR、LF、TAB をすべて取り除く。
     expect(dataLine).toContain('helloworld');
     expect(dataLine).not.toContain('\r');
     expect(dataLine).not.toContain('\n');
@@ -336,6 +343,8 @@ describe('sessions list command', () => {
   it('should escape ANSI escape sequences in human output', async () => {
     // After escapeAnsiCtrlCodes, the ESC byte \x1b becomes the 6-char
     // literal "", so keep the prompt short enough to fit the column.
+    // escapeAnsiCtrlCodes は ESC バイトを6文字のリテラル表記に変換する。
+    // 変換後も列に収まる長さのプロンプトを使う。
     const prompt = '\x1b[31mRED\x1b[0m';
     mockListSessions.mockResolvedValue({
       items: [{ ...sampleSession, customTitle: undefined, prompt }],
@@ -351,8 +360,10 @@ describe('sessions list command', () => {
     expect(dataLine).toBeDefined();
     // Raw ANSI ESC byte must not appear (escapeAnsiCtrlCodes replaces it
     // with a literal  escape sequence).
+    // escapeAnsiCtrlCodes がリテラルのエスケープ表記に置き換えるので、生の ANSI ESC バイトは現れない。
     expect(dataLine).not.toContain('\x1b');
     // The visible text should remain.
+    // 目に見えるテキストは残す。
     expect(dataLine).toContain('RED');
   });
 
@@ -371,6 +382,7 @@ describe('sessions list command', () => {
     );
     expect(dataLine).toBeDefined();
     // C0 controls must be stripped, alphabetic chars remain
+    // C0 制御文字を除き、英字は残す。
     expect(dataLine).toContain('abcd');
   });
 
@@ -395,6 +407,8 @@ describe('sessions list command', () => {
   it('should sanitize and truncate the time column', async () => {
     // An invalid startTime hits the isNaN fallback in formatTime, returning
     // the raw string. sanitize + truncate must prevent raw injection there.
+    // 無効な startTime では formatTime の isNaN 分岐が元の文字列を返す。
+    // そこでも整形と長さ制限で、制御文字がそのまま出力されるのを防ぐ。
     mockListSessions.mockResolvedValue({
       items: [
         {
@@ -413,15 +427,19 @@ describe('sessions list command', () => {
     );
     expect(dataLine).toBeDefined();
     // Raw evil sequences must be gone
+    // 入力に含まれた生のエスケープシーケンスが残らないことを確かめる。
     expect(dataLine).not.toContain('\r');
     expect(dataLine).not.toContain('\n');
     expect(dataLine).not.toContain('\x1b');
     expect(dataLine).not.toContain('EVIL');
     // The sanitized result is 'not-a-date[31mEVIL[0m' — without the ESC byte,
     // and truncated. The key point is the raw escape is gone.
+    // 整形後は ESC バイトを取り除いた文字列を長さに合わせて切り詰める。
+    // ここで確認したいのはエスケープがそのまま残っていないこと。
   });
 
   // --- JSON mode hasMore tests ---
+  // JSON モードの hasMore に関するテスト。
 
   it('should emit hasMore hint to stderr in JSON mode', async () => {
     mockListSessions.mockResolvedValue({
@@ -432,6 +450,8 @@ describe('sessions list command', () => {
     await handleList({ json: true });
 
     // Hint must go to stderr, not stdout
+    // ヒントは標準エラーへ出す。
+    // 標準出力には混ぜない。
     const stdoutCalls = mockWriteStdoutLine.mock.calls.map((c) => c[0]);
     expect(stdoutCalls.some((c) => c.includes('Use --limit'))).toBe(false);
 

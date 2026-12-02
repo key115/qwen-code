@@ -7,13 +7,17 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 
-/** Explicit storage model for offline SQL tests; native mount tests use the real guard. */
+/** Explicit storage model for offline SQL tests; native mount tests use the real guard.
+ * オフラインの SQL テストは明示的なストレージモデルを使い、ネイティブのマウントテストは本物の
+ * ガードを使う。
+ */
 public final class WorkspaceTestStorage {
     private WorkspaceTestStorage() {
     }
 
     public static void prepareNativeRoot(Path root) throws IOException {
         // A real child mutation makes native birth time distinguishable from mtime.
+        // 子に実際の変更を加え、ネイティブの作成時刻と mtime を区別できるようにする。
         Path probe = Files.createTempDirectory(root, ".storage-registration-touch-");
         Files.delete(probe);
     }

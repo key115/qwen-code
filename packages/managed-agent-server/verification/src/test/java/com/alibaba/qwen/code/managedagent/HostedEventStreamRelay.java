@@ -35,6 +35,17 @@ import java.util.regex.Pattern;
  * keepalive at any byte, so the relay frames each request by its head and
  * {@code Content-Length}, and matches keepalives across reads. A request
  * it cannot frame is recorded in {@link #faults()} and reset.
+ *
+ * Spring と Hosted Harness の間に置く、イベントストリームの生存確認用 TCP リレー（#14135）。
+ * GET /session/:id/events を運ぶ接続をイベント接続として扱う。holdOnUpstreamDeath は Harness
+ * の停止後もイベント接続の Spring 側を開いたままにし、ネットワーク分断や Pod 移動後の半開き接続
+ * を再現する。他の接続は相手の停止時と同じくリセットする。stallOpenEventStreams は両端を動かした
+ * まま、その時点で開いているイベント接続で Harness のバイト列の転送を止める。
+ * キープアライブのコメントを転送するたびに時刻を記録して、Spring に届いた間隔を測れるように
+ * する。Host ヘッダーには Harness 自身のポートを設定する必要があり、一致しなければ Harness
+ * のホスト検査が 403 を返す。TCP はどのバイトでも要求やキープアライブを分割し得るため、
+ * リレーはヘッダーと Content-Length から各要求の境界を取り、読み取りをまたぐキープアライブも認識
+ * する。境界を特定できない要求は faults() に記録してリセットする。
  */
 final class HostedEventStreamRelay implements AutoCloseable {
     private static final byte[] KEEPALIVE =
@@ -42,6 +53,7 @@ final class HostedEventStreamRelay implements AutoCloseable {
     private static final byte[] HEAD_END =
             "\r\n\r\n".getBytes(StandardCharsets.US_ASCII);
     // The SDK's request heads are a few hundred bytes.
+    // SDK のリクエストヘッダーは数百バイトである。
     private static final int MAXIMUM_HEAD_BYTES = 64 * 1024;
     private static final Pattern EVENTS_REQUEST = Pattern.compile(
             "GET /session/[^ ]+/events(?:\\?[^ ]*)? HTTP/1\\.1\r\n");
@@ -89,28 +101,32 @@ final class HostedEventStreamRelay implements AutoCloseable {
                 .forEach(connection -> connection.stalled = true);
     }
 
-    /** Events connections opened through the relay so far. */
+    /** Events connections opened through the relay so far. （これまでにリレー経由で開いたイベント接続。） */
     int eventStreams() {
         return eventStreams.get();
     }
 
-    /** Events connections open now whose Spring side is still connected. */
+    /** Events connections open now whose Spring side is still connected. （現在開いていて Spring 側もまだ接続されているイベント接続。） */
     long openEventStreams() {
         return open.stream().filter(connection -> connection.events
                 && !connection.client.isClosed()).count();
     }
 
-    /** nanoTime of each keepalive forwarded to Spring, in order. */
+    /** nanoTime of each keepalive forwarded to Spring, in order.
+     * Spring にキープアライブを転送した各時点の nanoTime を順番に並べる。
+     */
     List<Long> keepalives() {
         return List.copyOf(keepalives);
     }
 
-    /** nanoTime of the last Harness byte forwarded on an events connection. */
+    /** nanoTime of the last Harness byte forwarded on an events connection.
+     * イベント接続で Harness の最後のバイトを転送した時点の nanoTime。
+     */
     long lastEventStreamByte() {
         return lastEventStreamByte;
     }
 
-    /** Requests the relay could not frame, each one reset. */
+    /** Requests the relay could not frame, each one reset. （リレーが境界を特定できず、個別にリセットしたリクエスト。） */
     List<String> faults() {
         return List.copyOf(faults);
     }
@@ -121,6 +137,7 @@ final class HostedEventStreamRelay implements AutoCloseable {
             server.close();
         } catch (IOException ignored) {
             // Nothing left to accept.
+            // これ以上受け入れる接続はない。
         }
         open.forEach(Connection::reset);
     }
@@ -187,6 +204,7 @@ final class HostedEventStreamRelay implements AutoCloseable {
             socket.close();
         } catch (IOException ignored) {
             // Already closed.
+            // すでに閉じている。
         }
     }
 
@@ -240,15 +258,18 @@ final class HostedEventStreamRelay implements AutoCloseable {
                 return;
             }
             // Spring closed its side: the connection is done.
+            // Spring が自身の側を閉じたため、この接続は終了した。
             reset();
         }
 
         // Forwards one complete request head, and returns the length of
         // the body that follows it, or -1 after a fault.
+        // 完全なリクエストヘッダーを一つ転送し、その後に続く本体の長さを返す。異常時は -1 を返す。
         private long forwardHead(OutputStream output, String head)
                 throws IOException {
             if (TRANSFER_ENCODING.matcher(head).find()) {
                 // The SDK sends every body with a Content-Length.
+                // SDK はすべての本体に Content-Length を付けて送る。
                 fault("a request with a Transfer-Encoding: "
                         + head.lines().findFirst().orElse(""));
                 return -1;
@@ -261,6 +282,8 @@ final class HostedEventStreamRelay implements AutoCloseable {
             }
             // The flag is set before the request reaches the Harness, so
             // the response side counts the stream's first byte.
+            // リクエストが Harness に到着する前にフラグを設定するため、応答側はストリームの最初のバイト
+            // から数えられる。
             if (!events && EVENTS_REQUEST.matcher(head).lookingAt()) {
                 events = true;
                 eventStreams.incrementAndGet();
@@ -269,6 +292,7 @@ final class HostedEventStreamRelay implements AutoCloseable {
             long body = length.find() ? Long.parseLong(length.group(1)) : 0;
             // ISO-8859-1 maps every byte to one char, so the rewrite leaves
             // any other byte as it was.
+            // ISO-8859-1 は各バイトを一つの文字に対応付けるため、書き換え対象以外のバイトは元のまま残る。
             byte[] forwarded = relayHost.matcher(head)
                     .replaceAll("$1:" + upstreamPort)
                     .getBytes(StandardCharsets.ISO_8859_1);
@@ -287,6 +311,7 @@ final class HostedEventStreamRelay implements AutoCloseable {
                 }
                 // Half-open: the Spring side keeps its socket, and what it
                 // writes lands nowhere.
+                // 半開き状態では Spring 側のソケットが開いたままであり、書き込んだ内容はどこにも届かない。
             }
         }
 
@@ -301,6 +326,9 @@ final class HostedEventStreamRelay implements AutoCloseable {
             // keepalive split across reads still counts. The tail is a byte
             // shorter than a keepalive, so none counts twice, and each of
             // the keepalives one read carries counts on its own.
+            // 新たな読み取りの先頭に以前の末尾をつなぎ、読み取りの境界で分かれたキープアライブも数える。
+            // 保持する末尾はキープアライブより 1 バイト短いため二重に数えず、一度の読み取りで受けた複数の
+            // キープアライブはそれぞれ数える。
             byte[] window = new byte[KEEPALIVE.length - 1 + buffer.length];
             int carried = 0;
             try {
@@ -329,10 +357,13 @@ final class HostedEventStreamRelay implements AutoCloseable {
                 }
             } catch (IOException broken) {
                 // Fall through: the Harness side ended.
+                // ここまで進めば Harness 側が終了している。
             }
             if (events && holdOnUpstreamDeath) {
                 // The Harness is gone, but nothing reaches Spring: no FIN,
                 // no reset. Only Spring's own close ends this connection.
+                // Harness が停止しても Spring には FIN もリセットも届かない。この接続を終了できるのは
+                // Spring 側のクローズだけである。
                 return;
             }
             reset();

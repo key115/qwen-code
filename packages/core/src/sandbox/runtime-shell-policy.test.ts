@@ -82,7 +82,7 @@ describe('runtime shell policy admission', () => {
       path.join(root, 'runtime'),
       path.join(root, 'config'),
     );
-  /** Overrides fields of the configured shell sandbox policy. */
+  /** Overrides fields of the configured shell sandbox policy. （設定済みのシェルサンドボックスのポリシーのフィールドを上書きします。） */
   const setSandbox = (overrides: Partial<ShellSandbox>) => {
     params.shellExecutionSandbox = {
       ...params.shellExecutionSandbox!,

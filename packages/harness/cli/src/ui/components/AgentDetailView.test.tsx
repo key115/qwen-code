@@ -640,6 +640,7 @@ describe('AgentDetailView', () => {
 
     await act(async () => {
       // Enabled
+      // 有効かどうか
       capturedRegistry?.invokeAction(
         'Dialog',
         'dialog:navigate:right',
@@ -651,6 +652,7 @@ describe('AgentDetailView', () => {
       });
 
       // Model
+      // モデル
       capturedRegistry?.invokeAction(
         'Dialog',
         'dialog:navigate:down',
@@ -663,6 +665,7 @@ describe('AgentDetailView', () => {
       );
 
       // Max Turns
+      // 最大ターン数
       for (let i = 0; i < 5; i++) {
         capturedRegistry?.invokeAction(
           'Dialog',
@@ -677,6 +680,7 @@ describe('AgentDetailView', () => {
       );
 
       // Max Time
+      // 制限時間の上限
       capturedRegistry?.invokeAction(
         'Dialog',
         'dialog:navigate:down',

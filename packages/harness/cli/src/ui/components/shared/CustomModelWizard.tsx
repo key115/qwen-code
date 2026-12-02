@@ -26,6 +26,8 @@ interface Props {
    * of that protocol closes the wizard, so a host with its own provider page
    * can embed this one for the Custom Provider branch.
    */
+  // プロバイダーのページを飛ばし、指定したプロトコルを直接開く。
+  // そのページから戻ればウィザードが閉じるため、独自のプロバイダー選択画面を持つホストでも、カスタムプロバイダーの分岐にこれを組み込める。
   entry?: CustomModelWizardEntry;
   onSaved: (modelKey?: string, applied?: boolean) => void;
   onClose: () => void;
@@ -53,6 +55,8 @@ export function CustomModelWizard(props: Props) {
   });
   // Account gating is the caller's job; this only checks that providers are
   // stored locally rather than managed by the server.
+  // アカウント利用条件の判定は呼び出し側が担当する。
+  // ここではサーバー管理ではなくローカル保存のプロバイダーかだけを確認する。
   const customAvailable =
     props.config?.getCustomProviderAccessMode() === 'local';
   const backToProvider = () =>

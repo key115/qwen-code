@@ -23,6 +23,7 @@ interface ArtifactReferenceResolverOptions {
 
 interface ArtifactCandidateResolutionOptions {
   /** Skip automatic-discovery MIME eligibility for an explicit App snapshot. */
+  // アプリから明示的に指定されたスナップショットでは、自動検出用の MIME 判定を省略する。
   allowUnknownMime?: boolean;
 }
 
@@ -202,6 +203,7 @@ export class ArtifactReferenceResolver {
         }
       } catch {
         // A missing initial workspace root cannot provide relative display paths.
+        // 初期ワークスペースのルートがなければ、表示用の相対パスを算出できない。
       }
     }
     return canonicalRoots;

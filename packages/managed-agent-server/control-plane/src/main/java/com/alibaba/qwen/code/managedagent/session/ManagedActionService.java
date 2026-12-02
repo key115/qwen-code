@@ -442,6 +442,9 @@ public class ManagedActionService {
             // Stored-input integrity failure, not the normal version 1 path.
             // The preview is still omitted; the reason must remain greppable
             // and must never carry payload or preview text.
+            // 通常のバージョン1の経路でなく、保存済み入力の整合性が損なわれた場合である。
+            // プレビューは引き続き省略し、理由は検索できる形式に保ち、ペイロードやプレビューのテキストを
+            // 一切含めない。
             LOG.warn(
                     "Omitting Managed Action {} input preview, stored input rejected: {}: {}",
                     action.id(),

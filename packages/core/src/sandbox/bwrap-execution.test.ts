@@ -57,6 +57,12 @@ vi.mock('node:fs', async (importOriginal) => {
 // temp semantics — Node ignores TMPDIR on Windows and there is no '/tmp'
 // fallback — and its fs mock matches POSIX separators, so it cannot run
 // under win32.
+//
+// 日本語
+// このスイートは下で platform をモックにして Linux を再現しますが、
+// POSIX の一時ディレクトリの挙動を前提にします。Windows の Node は TMPDIR を無視し、'/tmp' の
+// フォールバックもありません。fs のモックも POSIX の区切り文字に一致させるため、
+// win32 では実行できません。
 describe.skipIf(process.platform === 'win32')('bwrap execution adapter', () => {
   let root: string;
   let workspace: string;
@@ -111,7 +117,7 @@ describe.skipIf(process.platform === 'win32')('bwrap execution adapter', () => {
     },
   });
 
-  /** The relay's launch handle, settled with `exitCode`. */
+  /** The relay's launch handle, settled with `exitCode`. （リレーの起動ハンドルです。`exitCode` を伴って完了します。） */
   const launchHandle = (exitCode: number | null, promoted?: true) => ({
     pid: 123,
     result: Promise.resolve({
@@ -141,11 +147,11 @@ describe.skipIf(process.platform === 'win32')('bwrap execution adapter', () => {
         return launchHandle(receipt?.['exitCode'] === 0 ? 0 : 1);
       });
 
-  /** Runs the adapter with a no-op output sink and a fresh abort signal. */
+  /** Runs the adapter with a no-op output sink and a fresh abort signal. （出力を受け取っても何もしない処理と新しい中断シグナルを使い、アダプターを実行します。） */
   const run = (bwrapPolicy: BwrapPolicy = policy(), launch = payload()) =>
     executeBwrap(bwrapPolicy, launch, () => {}, new AbortController().signal);
 
-  /** Runs the adapter and waits for its result. */
+  /** Runs the adapter and waits for its result. （アダプターを実行し、その結果を待ちます。） */
   const runToResult = async (
     bwrapPolicy: BwrapPolicy = policy(),
     launch = payload(),

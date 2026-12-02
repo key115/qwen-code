@@ -144,6 +144,8 @@ export const ToolResultDisplay: React.FC<ToolResultDisplayProps> = ({
   }
 
   // Child rows compact themselves; the single-tool line cap would hide later calls.
+  // 子の各行は自分で表示を詰める。
+  // 単一ツール用の行数制限を適用すると、後ろの呼び出しが隠れてしまう。
   if (isCodeModeDisplay(resultDisplay)) {
     return (
       <CodeModeDisplayView display={resultDisplay} terminalWidth={childWidth} />
@@ -152,6 +154,7 @@ export const ToolResultDisplay: React.FC<ToolResultDisplayProps> = ({
 
   const renderContent = (contentData: string | object | undefined) => {
     // Check if string content is valid JSON and pretty-print it
+    // 文字列が有効な JSON か調べ、有効なら読みやすく整形する。
     const prettyJSON =
       typeof contentData === 'string' ? tryParseJSON(contentData) : null;
     const formattedJSON = prettyJSON
@@ -162,6 +165,7 @@ export const ToolResultDisplay: React.FC<ToolResultDisplayProps> = ({
 
     if (formattedJSON) {
       // Render pretty-printed JSON
+      // 整形した JSON を描画する。
       content = (
         <Text wrap="wrap" color={theme.text.primary}>
           {formattedJSON}
@@ -246,6 +250,7 @@ export const ToolResultDisplay: React.FC<ToolResultDisplayProps> = ({
       );
     } else if (typeof contentData === 'object' && contentData !== null) {
       // Render as JSON for other non-null objects
+      // その他の null でないオブジェクトは JSON として描画する。
       content = (
         <Text wrap="wrap" color={theme.text.primary}>
           {JSON.stringify(contentData, null, 2)}
@@ -256,15 +261,17 @@ export const ToolResultDisplay: React.FC<ToolResultDisplayProps> = ({
     }
 
     // Final render based on session mode
+    // セッションのモードに応じて最終的な表示を決める。
     if (isAlternateBuffer && constrainHeight) {
       // Use maxLines if provided, otherwise fall back to the calculated available height
+      // maxLines が指定されていればその値を使い、省略時は計算した利用可能な高さを使う。
       const effectiveMaxHeight = maxLines ?? availableHeight;
 
       return (
         <Scrollable
           width={childWidth}
           maxHeight={effectiveMaxHeight}
-          hasFocus={hasFocus} // Allow scrolling via keyboard (Shift+Up/Down)
+          hasFocus={hasFocus} // Allow scrolling via keyboard (Shift+Up/Down)（Shift と上下矢印でスクロールできるようにする。）
           scrollToBottom={true}
           reportOverflow={true}
         >
@@ -278,8 +285,10 @@ export const ToolResultDisplay: React.FC<ToolResultDisplayProps> = ({
 
   // In an unconstrained view, including the detailed transcript, render all
   // content without height limits, scrollbars, or truncation.
+  // 詳細な会話記録など、高さを制限しない表示では、行の省略やスクロールバーを使わずに内容をすべて描く。
   if (!constrainHeight) {
     // For non-array content in expanded mode, render without truncation
+    // 展開中の内容が配列以外なら、省略せずに描く。
     return (
       <Box width={childWidth} flexDirection="column">
         {renderContent(resultDisplay)}
@@ -288,8 +297,10 @@ export const ToolResultDisplay: React.FC<ToolResultDisplayProps> = ({
   }
 
   // ASB Mode Handling (Interactive/Fullscreen)
+  // 代替画面バッファーモード（対話・全画面）の処理。
   if (isAlternateBuffer) {
     // Standard path for strings/diffs in ASB
+    // 代替画面バッファーで文字列や差分を扱う標準の経路。
     return (
       <Box width={childWidth} flexDirection="column">
         {renderContent(resultDisplay)}
@@ -299,6 +310,8 @@ export const ToolResultDisplay: React.FC<ToolResultDisplayProps> = ({
 
   // Standard Mode Handling (History/Scrollback)
   // We use SlicingMaxSizedBox which includes MaxSizedBox for precision truncation + hidden labels
+  // 通常モードの履歴とスクロール履歴の表示。
+  // MaxSizedBox を内包する SlicingMaxSizedBox を使い、行を正確に省略して非表示部分のラベルを付ける。
   return (
     <Box width={childWidth} flexDirection="column">
       <SlicingMaxSizedBox

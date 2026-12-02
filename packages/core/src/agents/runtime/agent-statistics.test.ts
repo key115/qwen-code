@@ -9,7 +9,7 @@ import { AgentStatistics } from './agent-statistics.js';
 
 describe('AgentStatistics', () => {
   let stats: AgentStatistics;
-  const baseTime = 1000000000000; // Fixed timestamp for consistent testing
+  const baseTime = 1000000000000; // Fixed timestamp for consistent testing（テスト結果を安定させるために固定した時刻です。）
 
   beforeEach(() => {
     stats = new AgentStatistics();
@@ -82,6 +82,9 @@ describe('AgentStatistics', () => {
       expect(summary.thoughtTokens).toBe(10);
       expect(summary.cachedTokens).toBe(5);
       // cachedTokens is a subset of inputTokens, not additive
+      //
+      // 日本語
+      // cachedTokens は inputTokens の内数です。別に加算しません。
       expect(summary.totalTokens).toBe(160); // 100 + 50 + 10
     });
 
@@ -225,6 +228,9 @@ describe('AgentStatistics', () => {
 
     it('should categorize good execution', () => {
       // Need 85% success rate for "Good execution" - 17 success, 3 failures = 85%
+      //
+      // 日本語
+      // 「良好な実行」には成功率85%が必要です。成功17件、失敗3件で85%になります。
       for (let i = 0; i < 17; i++) {
         stats.recordToolCall('test', true, 100);
       }

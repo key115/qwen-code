@@ -6,6 +6,12 @@
 //! These glyphs deliberately sit outside cursor theme artifacts. Themes own
 //! action artwork; the host owns the compact, upright execution-context marks
 //! that must remain consistent across platforms and themes.
+//!
+//! セッションバッジの内側に描く、ホストが管理する配信方法と対象の記号。
+//!
+//! これらの記号は意図的にカーソルのテーマファイルに含めない。操作の
+//! 絵柄はテーマが管理し、実行コンテキストを表す小さく直立した印は
+//! ホストが管理して、プラットフォームやテーマによらず表示を揃える。
 
 use crate::{DeliveryModifier, TargetModifier};
 use tiny_skia::{

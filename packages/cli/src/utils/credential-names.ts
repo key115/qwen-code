@@ -10,6 +10,10 @@ const CREDENTIAL_WORDS =
 /**
  * Whether a variable, settings key or header by this name holds a
  * credential, in any spelling: `OPENAI_API_KEY`, `apiKey`, `X-Api-Key`.
+ *
+ * 日本語
+ * この名前の変数、設定キー、ヘッダーが認証情報を保持するか判定する。
+ * `OPENAI_API_KEY`、`apiKey`、`X-Api-Key` など、表記の違いを問わない。
  */
 export function isCredentialName(name: string): boolean {
   return (

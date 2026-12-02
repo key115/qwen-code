@@ -31,6 +31,8 @@
 use anyhow::{anyhow, Result};
 
 /// Canonical task name for this installed product.
+///
+/// このインストール済み製品の正式なタスク名。
 pub fn task_name() -> &'static str {
     #[cfg(target_os = "windows")]
     {
@@ -51,14 +53,29 @@ pub fn task_name() -> &'static str {
 /// reachable from `Status::tag` on every platform via the match, but
 /// rustc's dead-code analysis runs after cfg-stripping, so on
 /// macOS/Linux it sees the variants without a constructor and warns.
+///
+/// `status` が報告する状態。
+///
+/// 各バリアントに `#[allow(dead_code)]` を付けるのは、列挙型自体はプラットフォーム
+/// 共通でも、バリアントを構築するのは `#[cfg(target_os = "windows")]` で有効に
+/// なる `platform::status`（schtasks を使用）だけだから。Windows 以外のスタブは
+/// 代わりに `Err(NOT_YET)` を返す。どのプラットフォームでも `Status::tag` の match から
+/// バリアントに到達するが、rustc が未使用コードを調べるのは cfg で不要部分を
+/// 除いた後なので、macOS と Linux ではコンストラクターがないと判断して警告する。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)]
 pub enum Status {
     /// No autostart entry registered.
+    ///
+    /// 自動起動の項目が登録されていない。
     NotRegistered,
     /// Entry registered but not currently running.
+    ///
+    /// 自動起動の項目は登録済みだが、現在は実行されていない。
     RegisteredIdle,
     /// Entry registered AND a `qwen-cua-driver serve` process is live.
+    ///
+    /// 項目が登録済みで、`qwen-cua-driver serve` プロセスも稼働中。
     RegisteredRunning,
 }
 
@@ -76,6 +93,11 @@ impl Status {
 ///
 /// Keep query failures separate from `Status::NotRegistered`: a caller that
 /// cannot inspect Task Scheduler must not report that the task is absent.
+///
+/// `schtasks /HRESULT` に自動起動タスクの有無を問い合わせた結果。
+///
+/// 問い合わせの失敗を `Status::NotRegistered` と区別する。タスクスケジューラを
+/// 調べられない呼び出し元が、タスクは存在しないと報告するのを防ぐ。
 #[cfg(any(target_os = "windows", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TaskQueryOutcome {
@@ -100,6 +122,9 @@ fn classify_task_query(success: bool, exit_code: Option<i32>) -> TaskQueryOutcom
     // `/HRESULT` makes the process exit code carry the original Windows error
     // instead of collapsing every failure to exit 1. Interpret the i32 as its
     // raw u32 bit pattern because Windows HRESULTs have the high bit set.
+    // `/HRESULT` を付けると、失敗をすべて終了コード 1 にまとめず、
+    // 元の Windows エラーを終了コードとして返す。Windows の HRESULT は
+    // 最上位ビットが立つため、i32 をそのままのビット列で u32 として解釈する。
     match exit_code.map(|code| code as u32) {
         Some(HRESULT_FILE_NOT_FOUND) => TaskQueryOutcome::NotRegistered,
         Some(HRESULT_ACCESS_DENIED) => TaskQueryOutcome::PermissionDenied,
@@ -108,6 +133,7 @@ fn classify_task_query(success: bool, exit_code: Option<i32>) -> TaskQueryOutcom
 }
 
 // ── Public API ────────────────────────────────────────────────────────────
+// ── 公開 API ──
 
 /// Register the platform-native autostart entry for `qwen-cua-driver serve`.
 /// Idempotent: any existing entry with the same name is replaced.
@@ -117,11 +143,15 @@ pub fn enable() -> Result<()> {
 }
 
 /// Remove the autostart entry. No-op if none is registered.
+///
+/// 自動起動の項目を削除する。何も登録されていなければ何もしない。
 pub fn disable() -> Result<()> {
     platform::disable()
 }
 
 /// Report whether the entry is registered and whether the daemon is running.
+///
+/// 項目が登録されているかどうかと、デーモンが稼働中かどうかを報告する。
 pub fn status() -> Result<Status> {
     platform::status()
 }
@@ -145,6 +175,9 @@ pub fn kick() -> Result<()> {
 ///
 /// Elsewhere the path is canonicalised (best-effort — on error the path is
 /// used as invoked) to resolve symlink chains.
+///
+/// ほかの OS では、シンボリックリンクの連鎖を解決するため
+/// パスの正規化を試みる。エラー時は呼び出し時のパスを使う。
 fn current_exe_for_autostart() -> Result<String> {
     let exe = std::env::current_exe()
         .map_err(|e| anyhow!("could not resolve current executable: {e}"))?;
@@ -179,6 +212,9 @@ fn windows_task_path(path: String) -> String {
 
 /// `true` when the path opens with a plain `<drive>:` — i.e. not the
 /// `UNC\server\share` form the extended-length namespace also carries.
+///
+/// パスが通常の `<drive>:` で始まる場合に `true`。拡張長パスの
+/// 名前空間が扱う `UNC\server\share` 形式は含まない。
 #[cfg(any(target_os = "windows", test))]
 fn starts_with_drive_letter(path: &str) -> bool {
     matches!(path.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic())
@@ -210,6 +246,7 @@ fn elevation_script(exe: &str) -> String {
 }
 
 // ── Windows impl ──────────────────────────────────────────────────────────
+// ── Windows の実装 ──
 
 #[cfg(target_os = "windows")]
 mod platform {
@@ -375,6 +412,9 @@ Register-ScheduledTask -Force -TaskName $env:CUA_DRIVER_AS_TASK -Action $action 
         // and it already isn't). Match on stderr text rather than exit
         // code because schtasks doesn't distinguish "doesn't exist" from
         // "permission denied" via exit code.
+        // schtasks /Delete は成功時に 0、「タスクが見つからない」ときに 1 を返す。
+        // 目的は未登録の状態なので、すでに存在しなければ成功として扱う。終了コードでは
+        // タスクなしと権限不足を区別できないため、標準エラーの内容を照合する。
         let out = Command::new("schtasks")
             .args(["/Delete", "/TN", task_name(), "/F"])
             .output()
@@ -405,6 +445,10 @@ Register-ScheduledTask -Force -TaskName $env:CUA_DRIVER_AS_TASK -Action $action 
         // means the named task is absent, while ERROR_PATH_NOT_FOUND means the
         // scheduler namespace could not be inspected and therefore stays
         // unknown.
+        // /HRESULT がなければ、schtasks はタスクなし、権限不足、その他のタスクスケジューラの
+        // エラーをすべて終了コード 1 にまとめる。/HRESULT を使えばロケールによらず区別できる。
+        // ERROR_FILE_NOT_FOUND は指定したタスクがないことを示し、ERROR_PATH_NOT_FOUND は
+        // スケジューラの名前空間を調べられなかったことを示すため、後者は不明と扱う。
         let out = Command::new("schtasks")
             .args(["/Query", "/TN", task_name(), "/HRESULT"])
             .output()
@@ -467,6 +511,7 @@ Register-ScheduledTask -Force -TaskName $env:CUA_DRIVER_AS_TASK -Action $action 
 }
 
 // ── macOS / Linux stubs ───────────────────────────────────────────────────
+// ── macOS と Linux のスタブ ──
 
 #[cfg(not(target_os = "windows"))]
 mod platform {
@@ -492,10 +537,15 @@ mod platform {
 }
 
 // ── CLI dispatcher ────────────────────────────────────────────────────────
+// ── CLI の振り分け ──
 
 /// `qwen-cua-driver autostart <subcommand>` entry point. Prints user-facing
 /// output and exits the process via `std::process::exit` so the caller
 /// (main) doesn't need to plumb back an exit code for every subcommand.
+///
+/// `qwen-cua-driver autostart <subcommand>` のエントリーポイント。
+/// 利用者向けの出力を表示し、`std::process::exit` でプロセスを終了する。
+/// 呼び出し側の main がサブコマンドごとの終了コードを受け渡す必要はない。
 pub fn run_autostart_cmd(subcommand: &str) {
     let (verb_result, success_text): (Result<()>, String) = match subcommand {
         "enable" => (

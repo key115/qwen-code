@@ -12,6 +12,10 @@
  *   - cmd/update/common.go: FetchManifest(), VerifySHA256()
  *   - cmd/update/curlbash_updater.go: HttpDownload()
  */
+// マニフェストの取得、ファイルのダウンロード、SHA256 の検証。
+// 対応する Go の実装
+// - cmd/update/common.go の FetchManifest() と VerifySHA256()。
+// - cmd/update/curlbash_updater.go の HttpDownload()。
 
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -37,10 +41,12 @@ const USER_AGENT = `${BRAND_FIXED_CLI_BIN}-updater`;
 // ---------------------------------------------------------------------------
 // Custom errors
 // ---------------------------------------------------------------------------
+// 独自のエラー型
 
 /**
  * Thrown when a download stalls (no data received within the stall timeout).
  */
+// 停止判定の時間内にデータを受信できず、ダウンロードが止まった場合に投げる。
 export class ErrDownloadStalled extends Error {
   constructor(url: string, stallSeconds: number) {
     super(
@@ -77,6 +83,7 @@ function proxyEnvSummary(): string {
 }
 
 // Core's network-error-classifier holds a similar list; it is not exported.
+// Core の network-error-classifier にも同様の一覧があるが、公開されていない。
 const TLS_CERT_ERROR_CODES = new Set([
   'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
   'SELF_SIGNED_CERT_IN_CHAIN',
@@ -95,6 +102,11 @@ const TLS_CERT_ERROR_CODES = new Set([
  * well as the message, because OpenSSL's numeric form ("error:0A000086") and
  * localized OS text carry no English keyword.
  */
+// fetch やソケットのエラーだけでも状況が伝わるよう、URL と待ち時間を
+// 補足する。証明書エラーではプロキシや CA の環境変数のうち設定済みのものを
+// 名前だけ記録し、値は残さない。翻訳された OS のメッセージや OpenSSL の
+// 数値表現（"error:0A000086"）には英語のキーワードがないため、
+// メッセージと errno コードの両方で判定する。
 export function annotateNetworkError(
   error: unknown,
   url: string,
@@ -125,11 +137,14 @@ export function annotateNetworkError(
 // ---------------------------------------------------------------------------
 // HTTPS enforcement
 // ---------------------------------------------------------------------------
+// HTTPS の必須化
 
 /**
  * Enforce that the URL uses HTTPS.
  * Throws for plain HTTP URLs, except localhost/127.0.0.1 for local dev.
  */
+// URL が HTTPS を使用していることを確認する。
+// ローカル開発の localhost/127.0.0.1 を除き、平文 HTTP の URL は例外にする。
 export function enforceHTTPS(url: string): void {
   const lower = url.toLowerCase();
   if (
@@ -144,16 +159,20 @@ export function enforceHTTPS(url: string): void {
 // ---------------------------------------------------------------------------
 // Retry helpers
 // ---------------------------------------------------------------------------
+// 再試行用の補助関数
 
 /**
  * Determine whether an error is retryable (stall / network).
  * HTTP 4xx errors are NOT retryable.
  */
+// 接続の停止やネットワークの問題など、再試行できるエラーかどうかを判定する。
+// HTTP 4xx のエラーは再試行しない。
 export function isRetryableError(error: unknown): boolean {
   if (error instanceof ErrDownloadStalled) return true;
   if (error instanceof Error) {
     const msg = error.message.toLowerCase();
     // Network errors are retryable
+    // ネットワークエラーは再試行できる。
     if (
       msg.includes('fetch failed') ||
       msg.includes('network') ||
@@ -165,6 +184,7 @@ export function isRetryableError(error: unknown): boolean {
     )
       return true;
     // HTTP 4xx are NOT retryable
+    // HTTP 4xx は再試行しない。
     if (msg.includes('http 4') || msg.includes('status 4')) return false;
   }
   return false;
@@ -173,10 +193,12 @@ export function isRetryableError(error: unknown): boolean {
 // ---------------------------------------------------------------------------
 // OS / Arch mapping
 // ---------------------------------------------------------------------------
+// OS・アーキテクチャの対応付け
 
 /**
  * Map Node.js `process.platform` to manifest OS values.
  */
+// Node.js の `process.platform` をマニフェストの OS 値に変換する。
 const OS_MAP: Record<string, string> = {
   darwin: 'darwin',
   linux: 'linux',
@@ -187,10 +209,13 @@ const OS_MAP: Record<string, string> = {
  * Map Node.js `process.arch` to manifest arch values.
  * Also handles common aliases seen in Go-sourced manifests.
  */
+// Node.js の `process.arch` をマニフェストのアーキテクチャ値に変換する。
+// Go 由来のマニフェストでよく使われる別名にも対応する。
 const ARCH_MAP: Record<string, string> = {
   arm64: 'arm64',
   x64: 'x64',
   // Aliases (Go / Rust conventions)
+  // 別名（Go と Rust の慣例）
   aarch64: 'arm64',
   x86_64: 'x64',
   amd64: 'x64',
@@ -198,6 +223,8 @@ const ARCH_MAP: Record<string, string> = {
 
 // Source of truth: scripts/build-config.json → windows.bunMinBuild
 // A test in __tests__/manifest.test.ts asserts this stays in sync.
+// 基準値は scripts/build-config.json の windows.bunMinBuild。
+// __tests__/manifest.test.ts で一致を確認する。
 const WINDOWS_BUN_MIN_BUILD = 17763;
 const WINDOWS_AVX2_FEATURE_ID = 40;
 const WINDOWS_AVX2_CHECK_TIMEOUT_MS = 3000;
@@ -267,6 +294,7 @@ export function parseWindowsAvx2Support(output: string): boolean | null {
 // ---------------------------------------------------------------------------
 // CPU feature detection
 // ---------------------------------------------------------------------------
+// CPU 機能の検出
 
 export const BUN_BASELINE_X64_REQUIRED_CPU_FLAGS = [
   'sse4_2',
@@ -313,6 +341,10 @@ export function linuxCpuSupportsBunOptimizedX64(cpuinfo: string): boolean {
  * an AVX2-only gate is not sufficient because the optimized binary also uses
  * BMI/FMA instructions.
  */
+// 現在の Linux x64 ホストが Bun の最適化版 x64
+// プロファイルを満たすか確認する。Bun の文書上は Haswell/Excavator 世代相当。
+// 最適化版は BMI/FMA 命令も使うので、
+// AVX2 だけでは足りない。
 let _hasBunOptimizedX64Cpu: boolean | null = null;
 export function hasBunOptimizedX64Cpu(): boolean {
   if (_hasBunOptimizedX64Cpu !== null) return _hasBunOptimizedX64Cpu;
@@ -334,6 +366,9 @@ export function hasBunOptimizedX64Cpu(): boolean {
  * Binary selection uses hasBunOptimizedX64Cpu() instead; this probe stays
  * available for install diagnostics.
  */
+// /proc/cpuinfo を読み、CPU の AVX2 命令対応を判定する。
+// 実行ファイルの選択には hasBunOptimizedX64Cpu() を使う。
+// この判定はインストールの診断用に残す。
 let _hasAVX2: boolean | null = null;
 export function hasAVX2(): boolean {
   if (_hasAVX2 !== null) return _hasAVX2;
@@ -357,6 +392,9 @@ export function hasAVX2(): boolean {
  * both CPU support and Windows enabling the required processor state.
  * Returns null when the OS API cannot be queried.
  */
+// Windows で AVX2 を実行できるか OS の API で調べる。
+// = 40) は、CPU の対応と必要な状態を Windows が有効にしているかの両方を考慮する。
+// OS の API に問い合わせられない場合は null を返す。
 let _hasWindowsAVX2: boolean | null | undefined;
 export function getWindowsAvx2Support(
   platform: NodeJS.Platform | string = process.platform,
@@ -402,6 +440,7 @@ export function getWindowsAvx2Support(
 // ---------------------------------------------------------------------------
 // Manifest fetching
 // ---------------------------------------------------------------------------
+// マニフェストの取得
 
 /**
  * Fetch the latest release manifest.
@@ -411,6 +450,10 @@ export function getWindowsAvx2Support(
  *
  * Aligned with Go `FetchManifest()`.
  */
+// 最新版のリリースマニフェストを取得する。
+// URL は `{baseURL}/channels/manifest.json`、
+// 待ち時間は MANIFEST_FETCH_TIMEOUT_MS（20 秒）。
+// Go の `FetchManifest()` と動作をそろえる。
 export async function fetchManifest(baseURL: string): Promise<ManifestJSON> {
   const url = `${baseURL.replace(/\/$/, '')}/channels/manifest.json`;
   enforceHTTPS(url);
@@ -422,6 +465,7 @@ export async function fetchManifest(baseURL: string): Promise<ManifestJSON> {
  *
  * URL: `{baseURL}/channels/{version}/manifest.json`
  */
+// 指定したバージョンのマニフェストを取得する。ロールバックに使う。
 export async function fetchVersionManifest(
   baseURL: string,
   version: string,
@@ -474,6 +518,7 @@ async function fetchManifestFromURL(url: string): Promise<ManifestJSON> {
     const data: ManifestJSON = await response.json();
 
     // Basic validation
+    // 基本的な検証
     if (!data.latest || !Array.isArray(data.files)) {
       throw new Error('Invalid manifest format: missing "latest" or "files"');
     }
@@ -495,6 +540,9 @@ async function fetchManifestFromURL(url: string): Promise<ManifestJSON> {
  * Returns the trimmed version string (e.g. "0.2.5"), or null on any failure.
  * This is a lightweight check (~30 bytes) to avoid fetching the full manifest.
  */
+// channels/latest.txt から最新版のバージョン文字列を取得する。
+// 前後の空白を除いたバージョン文字列（例："0.2.5"）を返す。取得に失敗したら null を返す。
+// マニフェスト全体を取らずに済む、約 30 バイトの軽量な確認。
 export async function fetchLatestVersion(
   baseURL: string,
 ): Promise<string | null> {
@@ -525,6 +573,7 @@ export async function fetchLatestVersion(
 // ---------------------------------------------------------------------------
 // File matching
 // ---------------------------------------------------------------------------
+// ファイルの照合
 
 /**
  * Pick the manifest file entry matching the current OS and architecture.
@@ -532,6 +581,9 @@ export async function fetchLatestVersion(
  * Returns null if no compatible binary is found.
  * Aligned with Go `ManifestJSON.Pick()`.
  */
+// 現在の OS とアーキテクチャに合うマニフェストのファイル定義を選ぶ。
+// 互換性のある実行ファイルがなければ null を返す。
+// Go の `ManifestJSON.Pick()` と動作をそろえる。
 export function pickFile(files: ManifestFile[]): ManifestFile | null {
   return pickFileForPlatform(files, process.platform, process.arch);
 }
@@ -563,6 +615,9 @@ export function pickFileForPlatform(
   // On Linux x64 without the full Bun optimized x64 CPU profile, prefer the
   // baseline variant. AVX2 alone is not enough: Bun's optimized target can
   // execute BMI/FMA instructions before JS code starts.
+  // Linux x64 で Bun の最適化版に必要な CPU 機能がそろっていなければ、
+  // ベースライン版を優先する。最適化版は JS の実行前に BMI/FMA
+  // 命令を使う場合があるため、AVX2 だけでは不十分。
   const needsBaseline =
     targetOS === 'linux' &&
     targetArch === 'x64' &&
@@ -599,6 +654,10 @@ export function pickFileForPlatform(
     // both standard and baseline targets. The legacy Node-SEA variant is only
     // needed on pre-1809 x64 Windows, where Bun's static ConPTY imports cannot
     // be loaded. AVX2 is a diagnostic dimension, not a selector.
+    // Bun 1.4 以降の Windows x64 リリースでは、標準版もベースライン版も
+    // ベースライン互換のランタイムを使う。旧 Node-SEA 版が必要なのは、
+    // Bun の静的な ConPTY インポートを読み込めない 1809 より前の x64
+    // Windows だけ。AVX2 は診断には使うが選択条件ではない。
     const legacyApplies = targetArch === 'x64';
     const needsLegacyForBuild =
       legacyApplies &&
@@ -646,6 +705,7 @@ export function pickFileForPlatform(
 // ---------------------------------------------------------------------------
 // SHA256 verification
 // ---------------------------------------------------------------------------
+// SHA256 の検証
 
 /**
  * Verify a file's SHA256 hash against an expected hex digest.
@@ -655,6 +715,10 @@ export function pickFileForPlatform(
  *
  * Aligned with Go `VerifySHA256()`.
  */
+// ファイルの SHA256 ハッシュを、期待する 16 進数のダイジェストと照合する。
+// 大きなファイルもメモリーに一括で読み込まずに処理できるよう、ストリームでハッシュを計算する。
+// 一致しない場合は例外を投げる。
+// Go の `VerifySHA256()` と動作をそろえる。
 export async function verifySHA256(
   filePath: string,
   expected: string,
@@ -680,6 +744,7 @@ export async function verifySHA256(
 // ---------------------------------------------------------------------------
 // File download (single attempt with stall detection)
 // ---------------------------------------------------------------------------
+// ファイルのダウンロード（停止を検出する単発試行）
 
 /**
  * Perform a single download attempt with stall detection.
@@ -688,6 +753,10 @@ export async function verifySHA256(
  * - Stall timeout: DOWNLOAD_STALL_TIMEOUT_MS (60s) — if no data arrives
  *   within this window the download is aborted with ErrDownloadStalled.
  */
+// 受信の停止を検出しながら 1 回のダウンロードを試みる。
+// - ダウンロード全体の待ち時間は DOWNLOAD_TIMEOUT_MS（5 分）を上限とする。
+// - 停止の判定は DOWNLOAD_STALL_TIMEOUT_MS（60 秒）。
+// この間にデータが届かなければ、ErrDownloadStalled でダウンロードを中止する。
 async function downloadFileOnce(
   url: string,
   destPath: string,
@@ -707,12 +776,14 @@ async function downloadFileOnce(
     : undefined;
 
   // --- Overall safety-net timeout ---
+  // --- 処理全体のタイムアウト ---
   const overallTimeout = setTimeout(
     () => controller.abort(),
     DOWNLOAD_TIMEOUT_MS,
   );
 
   // --- Stall detection state ---
+  // --- 受信停止の検出状態 ---
   let lastDataTime = Date.now();
   let bytesReceived = 0;
   let stallCheckInterval: ReturnType<typeof setInterval> | undefined;
@@ -761,6 +832,8 @@ async function downloadFileOnce(
 
     // Wrap the response body in a transform that tracks bytes & resets the
     // stall timer on every chunk.
+    // 応答本体を変換ストリームで包み、バイト数を記録してチャンクごとに
+    // 停止検出タイマーをリセットする。
     const reader = response.body.getReader();
 
     const trackedStream = new ReadableStream<Uint8Array>({
@@ -783,9 +856,11 @@ async function downloadFileOnce(
     });
 
     // Start the stall check before we begin piping
+    // パイプに接続する前に停止判定を開始する。
     startStallCheck();
 
     // Race: pipeline vs stall rejection
+    // パイプラインの完了と、停止検出による拒否の先着を待つ。
     const fileStream = createWriteStream(destPath);
     const nodeStream = Readable.fromWeb(
       trackedStream as import('stream/web').ReadableStream,
@@ -793,6 +868,7 @@ async function downloadFileOnce(
 
     await new Promise<void>((resolve, reject) => {
       // Stall detection feeds into this rejector
+      // 停止を検出したら、この関数で Promise を拒否する。
       stallRejector = reject;
 
       pipeline(nodeStream, fileStream).then(resolve).catch(reject);
@@ -809,6 +885,7 @@ async function downloadFileOnce(
 // ---------------------------------------------------------------------------
 // File download (public, with retry logic)
 // ---------------------------------------------------------------------------
+// ファイルのダウンロード（再試行付きの公開関数）
 
 /**
  * Download a file from URL to a local path.
@@ -821,6 +898,13 @@ async function downloadFileOnce(
  *
  * Aligned with Go `HttpDownload()`.
  */
+// URL からローカルのパスへファイルをダウンロードする。
+// 主な機能
+// - localhost と 127.0.0.1 以外では HTTPS を要求する。
+// - 60 秒間データが届かなければ、停止とみなして中止する。
+// - 安全のため全体の待ち時間を 5 分に制限する。
+// - 再試行可能なエラーは DOWNLOAD_MAX_RETRIES 回まで試行する。
+// Go の `HttpDownload()` と動作をそろえる。
 export async function downloadFile(
   url: string,
   destPath: string,
@@ -843,7 +927,7 @@ export async function downloadFile(
         options?.privateUrl,
         options?.assertAllowed,
       );
-      return; // success
+      return; // success （成功）
     } catch (error) {
       if (options?.privateUrl)
         throw new Error('Candidate archive download failed');
@@ -859,6 +943,7 @@ export async function downloadFile(
       }
 
       // Non-retryable or final attempt — propagate
+      // 再試行できない場合や最終試行では、エラーを呼び出し元に渡す。
       break;
     }
   }

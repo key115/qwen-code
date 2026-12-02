@@ -11,6 +11,10 @@
  * logs) can measure elapsed time without threading timestamps through their
  * parameters.
  */
+// プロセス共通の起動時計。
+// `main()` の早い段階で開始時刻を記録する。
+// その後の起動処理やローカルの構造化ログで、各関数の引数に時刻を渡さずに経過時間を
+// 測れる。
 import { startupProfiler, type StartupPhaseHandle } from '@qwen-code/core';
 
 let mainStartTime: number | undefined;
@@ -18,6 +22,7 @@ let cliStartupPhaseHandle: StartupPhaseHandle | undefined;
 let parseArgsTimerHandle: StartupPhaseHandle | undefined;
 
 /** Marks main() entry; safe to call again (tests, repeated main runs). */
+// main() の開始時刻を記録する。テストや main の繰り返し実行で再度呼んでも問題ない。
 export function markProcessStart(): void {
   stopParseArgsTimer();
   endCliStartup();
@@ -26,6 +31,7 @@ export function markProcessStart(): void {
 }
 
 /** Milliseconds since main() started, or undefined when not yet marked. */
+// main() の開始からの経過ミリ秒。未記録なら undefined。
 export function sinceProcessStartMs(): number | undefined {
   return mainStartTime === undefined ? undefined : Date.now() - mainStartTime;
 }
@@ -46,6 +52,7 @@ export function stopParseArgsTimer(): void {
 }
 
 /** Resets the clock for tests. */
+// テスト用に時計をリセットする。
 export function resetProcessStartForTesting(): void {
   stopParseArgsTimer();
   endCliStartup();

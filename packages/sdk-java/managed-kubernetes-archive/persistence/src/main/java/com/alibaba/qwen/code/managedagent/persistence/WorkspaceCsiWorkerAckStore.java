@@ -39,7 +39,7 @@ import java.util.concurrent.TimeUnit;
 
 import static com.alibaba.qwen.code.managedagent.contracts.persistence.ToolPublicationContract.require;
 
-/** Confirms one original receipt; it cannot authorize physical retirement. */
+/** Confirms one original receipt; it cannot authorize physical retirement. （元の受領記録を 1 件確認する。物理リソースの廃止を許可することはできない。） */
 public final class WorkspaceCsiWorkerAckStore {
     private static final int MAX_BYTES = 32 * 1024;
     private static final long MAX_SAFE_INTEGER = 9_007_199_254_740_991L;
@@ -160,7 +160,7 @@ public final class WorkspaceCsiWorkerAckStore {
         });
     }
 
-    /** Historical evidence only; no worker RPC and no claim of current liveness. */
+    /** Historical evidence only; no worker RPC and no claim of current liveness. （過去の状態を示す証拠のみ。ワーカーへの RPC は行わず、現在も稼働していることは保証しない。） */
     public Evidence inspect(Selector selector) {
         requireNoTransaction();
         JsonNode publication = publication(selector);
@@ -302,6 +302,7 @@ public final class WorkspaceCsiWorkerAckStore {
         context.put("type", "boot");
         context.put("version", 2);
         // Historical decoding validates shape only; this token is never used for networking.
+        // 履歴の復号では形式だけを検証する。このトークンをネットワーク通信に使うことはない。
         context.put("token", "historical-schema-validation");
         Map<String, Object> boot = Map.of("type", "boot", "version", 3, "managedCsi", ManagedCsiProtocol.PROTOCOL,
                 "context", context, "storage", confirmation.get("storage"));

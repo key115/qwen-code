@@ -7,6 +7,9 @@ import org.springframework.stereotype.Service;
 /**
  * Deletes holder request items once their retention has passed. It runs whether or not work pull is enabled,
  * so the Session content an item carries leaves on time after the flag is turned off.
+ *
+ * 保持期間を過ぎた保有者向け要求項目を削除する。作業プルの有効・無効にかかわらず実行し、
+ * フラグを無効にした後も項目に含まれる Session の内容を期限どおりに消去する。
  */
 @Service
 public class HarnessRequestSweep {

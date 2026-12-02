@@ -108,6 +108,10 @@ describe('evaluateManagedCompatibility', () => {
 
   // Every evaluation must leave the tree and the process environment exactly
   // as it found them, whatever it answers.
+  //
+  // 日本語
+  // どの判定結果でも、評価後のファイルツリーとプロセスの環境は、
+  // 評価前と完全に一致しなければならない。
   const evaluate = async (approvalMode?: ApprovalMode) => {
     const treeBefore = describeTree();
     const environmentBefore = { ...process.env };
@@ -212,6 +216,10 @@ describe('evaluateManagedCompatibility', () => {
     [
       // A host's process.env returns nothing for a name like an array index,
       // so the host keeps `$0` as it is.
+      //
+      // 日本語
+      // 配列の添字のような名前をホストの process.env から検索しても値は得られない。
+      // そのため、ホストは `$0` をそのまま保持する。
       'an MCP server command with a placeholder a host keeps',
       () => {
         runtime = {
@@ -300,6 +308,12 @@ describe('evaluateManagedCompatibility', () => {
     // forwards `--experimental-lsp`, but every child inherits
     // QWEN_CODE_DISABLE_LSP and resolves LSP off, so deferring would strand
     // the session for a capability that will not start.
+    //
+    // 日本語
+    // この組み合わせになるのは無効化スイッチを使った場合だけ。
+    // デーモンは `--experimental-lsp` を渡すが、子プロセスはすべて
+    // QWEN_CODE_DISABLE_LSP を継承して LSP を無効にする。
+    // 起動しない機能を理由に判定結果を deferred にすると、セッションを開始できなくなる。
     runtime.forwardedArgs = ['--experimental-lsp'];
     runtime = {
       ...runtime,
@@ -340,6 +354,11 @@ describe('evaluateManagedCompatibility', () => {
     // A daemon caches nothing between evaluations: a settings write that
     // arrives after the runtime was constructed must be seen by the next
     // selection, not only by the next process.
+    //
+    // 日本語
+    // デーモンは評価間でキャッシュしない。ランタイムを構築した後の
+    // 設定の書き込みは、次のプロセスを待たずに
+    // 次の選択で反映されなければならない。
     await expect(evaluate()).resolves.toEqual({ status: 'compatible' });
 
     writeJson(userSettings(), { tools: { lspEnabled: true } });
@@ -423,6 +442,9 @@ describe('evaluateManagedCompatibility', () => {
     ],
     [
       // The environment is read before the home directory is checked.
+      //
+      // 日本語
+      // ホームディレクトリを確認する前に、環境変数を読む。
       'an environment that cannot be read, with a relative home directory',
       () => {
         vi.stubEnv('HOME', 'home');
@@ -440,6 +462,9 @@ describe('evaluateManagedCompatibility', () => {
     ],
     [
       // A session host would receive QWEN_HOME=alt=home, a relative path.
+      //
+      // 日本語
+      // セッションホストが受け取る QWEN_HOME=alt=home は相対パス。
       'a variable name that contains =',
       () => {
         vi.stubEnv('HOME', root);
@@ -462,6 +487,9 @@ describe('evaluateManagedCompatibility', () => {
     ],
     [
       // The home directory is read before the locations are checked.
+      //
+      // 日本語
+      // 各設定位置を確認する前に、ホームディレクトリを読む。
       'a home directory that does not exist, with a relative QWEN_HOME',
       () => {
         vi.stubEnv('HOME', path.join(root, 'missing'));
@@ -485,6 +513,9 @@ describe('evaluateManagedCompatibility', () => {
     ],
     [
       // Spawn passes on inherited keys too.
+      //
+      // 日本語
+      // 起動する子には継承したキーも渡す。
       'an inherited relative QWEN_HOME',
       () => {
         vi.stubEnv('HOME', root);
@@ -518,6 +549,9 @@ describe('evaluateManagedCompatibility', () => {
     ],
     [
       // The system paths are used as they are, so `~` is not the home here.
+      //
+      // 日本語
+      // システムのパスはそのまま使う。この場合、`~` はホームに展開されない。
       'a system defaults path that starts with ~',
       () => {
         runtime = {
@@ -532,6 +566,9 @@ describe('evaluateManagedCompatibility', () => {
     ],
     [
       // Only `~`, `~/` and `~\` expand against the home directory.
+      //
+      // 日本語
+      // ホームディレクトリを基準に展開するのは `~`、`~/`、`~\` だけ。
       'a QWEN_HOME that starts with ~ and a name',
       () => {
         runtime = {
@@ -543,6 +580,9 @@ describe('evaluateManagedCompatibility', () => {
     ],
     [
       // A session host receives 123 as the relative path "123".
+      //
+      // 日本語
+      // セッションホストは 123 を相対パスの文字列 "123" として受け取る。
       'a settings location whose string form is relative',
       () => {
         runtime = {
@@ -557,6 +597,9 @@ describe('evaluateManagedCompatibility', () => {
     ],
     [
       // The location is checked before the settings are read.
+      //
+      // 日本語
+      // 設定を読む前に、その位置を確認する。
       'a relative location with settings that cannot be read',
       () => {
         runtime = {
@@ -664,6 +707,9 @@ describe('evaluateManagedCompatibility', () => {
       },
     };
     // Unset, the defaults sit beside the system settings file.
+    //
+    // 日本語
+    // 未設定なら、既定値ファイルはシステム設定ファイルと同じディレクトリにある。
     writeJson(systemDefaults(), { mcpServers: { demo: { command: 'demo' } } });
 
     await expect(evaluate()).resolves.toEqual({
@@ -674,6 +720,10 @@ describe('evaluateManagedCompatibility', () => {
 
   // Settings loading resolves the home directory for the user directory and to
   // tell whether the workspace is the home directory.
+  //
+  // 日本語
+  // 設定の読み込みでは、ユーザー設定のディレクトリを求め、
+  // ワークスペースがホームと同じか判断するために、ホームディレクトリを解決する。
   it.each<[string, string, () => NodeJS.ProcessEnv]>([
     ['a relative home directory without QWEN_HOME', 'home', () => ({})],
     [
@@ -703,6 +753,11 @@ describe('evaluateManagedCompatibility', () => {
       // libuv rejects a USERPROFILE shorter than three characters instead of
       // falling back to the user profile, so on Windows os.homedir() throws
       // for an empty one.
+      //
+      // 日本語
+      // libuv は 3 文字未満の USERPROFILE をユーザープロファイルへフォールバックせず拒否する。
+      // そのため Windows の os.homedir() では、
+      // 空の値も例外になる。
       reason:
         home === '' && process.platform === 'win32'
           ? 'the home directory or the environment could not be read'
@@ -735,6 +790,9 @@ describe('evaluateManagedCompatibility', () => {
 
   it('reads the environment once', async () => {
     // Read again, QWEN_HOME would name a relative directory.
+    //
+    // 日本語
+    // QWEN_HOME を再度読み出すと、相対ディレクトリを指す。
     let reads = 0;
     const { QWEN_HOME: _home, ...environment } = runtime.environment;
     runtime = {
@@ -761,6 +819,10 @@ describe('evaluateManagedCompatibility', () => {
   it('reports a home directory that cannot be looked up as unknown', async () => {
     // As on Windows for a USERPROFILE shorter than three characters. Builtin
     // named exports follow the module object only after a sync.
+    //
+    // 日本語
+    // Windows で USERPROFILE が 3 文字未満の場合と同様。
+    // 組み込みモジュールの名前付きエクスポートには、同期後にだけモジュールオブジェクトの変更が反映される。
     const homedir = nodeOs.homedir;
     nodeOs.homedir = () => {
       throw new Error('no home directory');
@@ -779,6 +841,10 @@ describe('evaluateManagedCompatibility', () => {
 
   // Runs `check` as if on Windows. Only the platform checks change: paths
   // still follow the host's own rules.
+  //
+  // 日本語
+  // Windows 上とみなして `check` を実行する。変えるのはプラットフォームの判定だけで、
+  // パスは引き続き実行ホスト自身の規則に従う。
   const onWindows = async (check: () => Promise<void>) => {
     const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
     Object.defineProperty(process, 'platform', { value: 'win32' });
@@ -791,6 +857,10 @@ describe('evaluateManagedCompatibility', () => {
 
   // A path to a place that exists, which Windows counts as fully qualified:
   // Linux and macOS read `//x` as `/x`, and Windows reads it as a UNC path.
+  //
+  // 日本語
+  // 実在し、Windows でも完全修飾とみなされるパス。
+  // Linux と macOS は `//x` を `/x` として扱い、Windows は UNC パスとして扱う。
   const windowsPath = (location: string) =>
     process.platform === 'win32' ? location : `/${location}`;
   const stubWindowsHome = () => {
@@ -799,6 +869,10 @@ describe('evaluateManagedCompatibility', () => {
   };
   // System settings paths with a drive root that do not exist, so that the
   // platform's own defaults are not read.
+  //
+  // 日本語
+  // 存在しないドライブのルートをシステム設定のパスに指定し、
+  // 実行環境のシステムの既定値を読み込まないようにする。
   const windowsSystemPaths = {
     QWEN_CODE_SYSTEM_SETTINGS_PATH: 'C:\\qwen-system\\settings.json',
     QWEN_CODE_SYSTEM_DEFAULTS_PATH: 'C:\\qwen-system\\system-defaults.json',
@@ -824,6 +898,10 @@ describe('evaluateManagedCompatibility', () => {
   ])('reports %s on Windows as unknown', async (_name, environment) => {
     // Only the location under test: the test tree's own paths have no drive
     // and would count on Windows too, and so would a home without one.
+    //
+    // 日本語
+    // テスト対象の場所だけを検証する。テストツリーのパス自体も、
+    // ドライブなしのホームも、Windows ではドライブなしのパスとして判定にかかるため。
     stubWindowsHome();
     runtime = { ...runtime, environment };
 
@@ -838,6 +916,9 @@ describe('evaluateManagedCompatibility', () => {
 
   it('reads a value that is not a string as the string a session host receives', async () => {
     // Read as unset, QWEN_HOME would give the home directory's .qwen instead.
+    //
+    // 日本語
+    // QWEN_HOME を未設定と扱うと、代わりにホームディレクトリの .qwen を使うことになる。
     vi.stubEnv('HOME', root);
     vi.stubEnv('USERPROFILE', root);
     runtime = {
@@ -889,6 +970,9 @@ describe('evaluateManagedCompatibility', () => {
 
   it('reports a home directory without a drive on Windows as unknown', async () => {
     // The tree's root has no drive elsewhere; on Windows, drop its drive.
+    //
+    // 日本語
+    // ほかの OS ではツリーのルートにドライブがないため、Windows ではドライブ部分を除く。
     const home = process.platform === 'win32' ? root.slice(2) : root;
     vi.stubEnv('HOME', home);
     vi.stubEnv('USERPROFILE', home);

@@ -6,7 +6,7 @@ import org.apache.commons.codec.digest.DigestUtils;
 import java.nio.charset.StandardCharsets;
 import java.util.UUID;
 
-/** Private Session-isolated file profile; it does not enable a worker. */
+/** Private Session-isolated file profile; it does not enable a worker. （セッションごとに分離された非公開のファイルプロファイル。このプロファイルでワーカーが有効になることはない。） */
 public final class CsiFilesRetirementProfile {
     public static final String PROFILE = "csi-files-retirement/1";
     public static final String CONFIG_REF = "csi-files-retirement-tools/1";

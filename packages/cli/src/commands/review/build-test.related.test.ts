@@ -21,6 +21,7 @@ import { buildDiffPlan } from './lib/diff-plan.js';
 import { buildPlanReport, stringifyPlanReport } from './lib/report.js';
 
 /** A clock the name scan's directory reads advance, when a test asks. */
+// テストの指定に応じて、名前を探索する際のディレクトリ読み取りごとに進む時計。
 const clock = vi.hoisted(() => ({ now: 0, step: 0 }));
 const statfsSyncMock = vi.hoisted(() => vi.fn());
 vi.mock('node:fs', async (importOriginal) => {
@@ -95,6 +96,7 @@ describe('runBuildTest: a suite runs only the tests related to the diff', () => 
       ...extra,
     });
   /** A report `--resume` admits for this tree, with what it is given. */
+  // 指定した内容を持ち、このツリーで --resume が受理するレポート。
   const previousReport = (extra: object): string => {
     const st = statSync(root);
     const outPath = join(root, 'report.json');
@@ -127,6 +129,7 @@ describe('runBuildTest: a suite runs only the tests related to the diff', () => 
     write('package-lock.json', '{}');
     write('node_modules/.package-lock.json', '{}');
     // The vitest `npm exec` runs: the root's.
+    // npm exec が実行する Vitest はルートにあるもの。
     write('node_modules/.bin/vitest');
     write(
       'package.json',
@@ -157,6 +160,7 @@ describe('runBuildTest: a suite runs only the tests related to the diff', () => 
     );
     expect(rep.note).toContain('not the whole suite');
     // Both shapes stay inside the grammar --resume and test-delta re-run.
+    // どちらの形式も --resume と test-delta が再実行を許可する構文に収まる。
     expect(rep.test.filter((t) => !TEST_COMMAND_RE.test(t.command))).toEqual(
       [],
     );
@@ -191,6 +195,7 @@ describe('runBuildTest: a suite runs only the tests related to the diff', () => 
       'npm exec --workspace="packages/cli" --yes=false -- vitest related --run "../core/dist/src/a.js" "../core/src/a.ts"',
     ]);
     // A build that never produced the entry leaves no path to name.
+    // ビルドでエントリーが一度も生成されなければ、そのパスは指定できない。
     rmSync(join(root, 'packages/core/dist'), { recursive: true });
     expect(runWith().test.map((t) => t.command)).toEqual([
       'npm test --workspace="packages/core"',
@@ -214,6 +219,7 @@ describe('runBuildTest: a suite runs only the tests related to the diff', () => 
       'Every suite ran whole, not only the tests related to the diff, because it changes packages/core/vitest.config.ts.',
     );
     // A failure note carries it too.
+    // 失敗時の注記にも含まれる。
     const failed = runWith((c) =>
       c.startsWith('npm test') ? { ...result(c), exitCode: 1 } : result(c),
     );
@@ -283,6 +289,8 @@ describe('runBuildTest: a suite runs only the tests related to the diff', () => 
   it('keeps a suite whole whose dir the command grammar cannot read back', () => {
     // A dependent whose dir holds a space: its related command would run,
     // narrowed, with nothing in `relatedTests` to say so.
+    // 依存側のディレクトリ名に空白がある場合。
+    // 対象を絞ったコマンドを実行しても、relatedTests にその記録が残らなくなる。
     manifest('packages/my pkg', {
       name: '@x/my-pkg',
       dependencies: { '@x/core': '*' },
@@ -328,6 +336,8 @@ describe('runBuildTest: a suite runs only the tests related to the diff', () => 
   it("keeps a consumer's modules out of what its dependency's suite can import", () => {
     // core cannot import cli: a cli module naming the changed doc is not
     // core's to run, and neither is cli's build output.
+    // core から cli はインポートできない。
+    // 変更された文書に言及している cli のモジュールも cli のビルド出力も、core が実行する対象ではない。
     write('docs/api.md');
     write('packages/cli/src/names.ts', "'api.md'");
     write('packages/core/src/names.ts', "'api.md'");
@@ -384,6 +394,7 @@ describe('runBuildTest: a suite runs only the tests related to the diff', () => 
     );
     expect(killed.note).not.toContain('packages/cli, packages/core, only');
     // The field still names it: the suite did not run whole.
+    // スイート全体は実行していないので、フィールドには引き続きその名前が載る。
     expect(killed.relatedTests).toEqual(['packages/cli', 'packages/core']);
     const crashed = runWith((c) =>
       relatedTestDir(c) === 'packages/core'
@@ -414,6 +425,7 @@ describe('runBuildTest: a suite runs only the tests related to the diff', () => 
 
   it('spends the name scan from the budget before it sets the deadline', () => {
     // Every directory read the scan makes takes a second.
+    // スキャン中、ディレクトリの読み取りごとに 1 秒経過する。
     vi.spyOn(Date, 'now').mockImplementation(() => clock.now);
     for (let i = 0; i < 5; i++) write(`packages/cli/src/d${i}/x.ts`);
     writePlan(['packages/core/src/a.ts']);
@@ -431,6 +443,7 @@ describe('runBuildTest: a suite runs only the tests related to the diff', () => 
     const test = granted.find((g) => g.command === CORE_RUN)!;
     expect(test.at).toBeGreaterThan(build.at);
     // Both read the same budget: what is left at the moment each started.
+    // どちらも同じ時間枠から、それぞれの開始時に残っている時間を読む。
     expect(test.deadline + test.at).toBe(build.deadline + build.at);
   });
 
@@ -440,6 +453,8 @@ describe('runBuildTest: a suite runs only the tests related to the diff', () => 
       test: [result(CORE_RUN)],
       note: 'the whole-call budget was spent with 1 suite(s) still to run',
       // A dir no command ran: the field is read off the commands, never kept.
+      // コマンドが何も実行されなかったディレクトリ。
+      // このフィールドは実行したコマンドから導出し、以前の値を持ち越さない。
       relatedTests: ['packages/core', 'packages/web'],
       testScope: {
         workspaces: ['packages/core'],
@@ -480,6 +495,8 @@ describe('runBuildTest: a suite runs only the tests related to the diff', () => 
     });
     // A deadline the budget shortened, then killed again: the command RAN and
     // is not still-to-run, so only the provisional clause can name it.
+    // 残り時間の都合で期限を短縮し、再び打ち切った場合。
+    // コマンド自体は実行されており、未実行の一覧には載らないので、暫定結果についての記述だけがこれを示せる。
     const rep = runWith(
       (c) => ({ ...result(c), exitCode: null, timedOut: true }),
       { out: outPath, resume: true, timeout: 60, budget: 18 },
@@ -522,6 +539,7 @@ describe('runBuildTest: a suite runs only the tests related to the diff', () => 
       },
     });
     // A budget the continuation cannot start anything in.
+    // 残り時間が短く、継続実行で何も開始できない場合。
     const rep = runWith((c) => result(c), {
       out: outPath,
       resume: true,
@@ -566,6 +584,8 @@ describe('runBuildTest: a suite runs only the tests related to the diff', () => 
     // that greps for the marker would let the path suppress the caveat.
     // A deleted root-level file: the reason embeds its name, and sitting
     // outside every workspace it earns the scope its own caveat.
+    // スイート全体を実行した理由には PR のパスが埋め込まれるため、注記から印を文字列検索すると、そのパスによって注意事項の表示まで左右される。
+    // ここではルート直下の削除ファイル名が理由に入り、どのワークスペースにも属さないのでスコープ自体にも注意事項が付く。
     writePlan(['Caveat: notes.md', 'packages/core/src/a.ts']);
     const rep = runWith();
     expect(rep.wholeSuiteReason).toBe('it deletes Caveat: notes.md');
@@ -614,6 +634,7 @@ describe('TEST_COMMAND_RE: the related form', () => {
       'npm exec --workspace="packages/a" --yes=false -- vitest related --run "src/a.ts"; id',
       'npm exec --workspace="packages/a" --yes=false -- vitest related --run --config "-x" "src/a.ts"',
       // An absolute config is code from outside the tree.
+      // 絶対パスで指定された設定はツリー外のコードである。
       'npm exec --workspace="packages/a" --yes=false -- vitest related --run --config "/tmp/x.mjs" "src/a.ts"',
       'npm exec --workspace="packages/a" --yes=false -- vitest related --run "/etc/x.ts"',
       'npm test; id',

@@ -22,6 +22,8 @@ it.each(['EIO', 'ENOTDIR', 'close', 'silent'])(
     const scanning = new Promise<void>((resolve) => { scanned = resolve; });
     // Fault injection only: production code uses public ready/error/close APIs.
     // Leave Chokidar's event filtering and internal wait unchanged.
+    // 障害を模擬するテスト専用。本番では公開されている ready、error、close の API を使う。
+    // Chokidar 自身のイベントの絞り込みと待機処理はそのまま使う。
     const read = vi
       .spyOn(FSWatcher.prototype, '_readdirp')
       .mockImplementation(function (this: FSWatcher) {
@@ -55,6 +57,8 @@ it.each(['EIO', 'ENOTDIR', 'close', 'silent'])(
       await watcher.stop();
       // Unmodified Chokidar retains its own short readdir throttle timer.
       // It must expire without leaving Resource's 5-second deadline behind.
+      // 変更を加えていない Chokidar は、readdir の頻度を抑える短時間のタイマーを独自に保持する。
+      // このタイマーが満了した後に、Resource 側の 5 秒のタイマーが残っていてはいけない。
       await vi.advanceTimersByTimeAsync(1000);
       expect(vi.getTimerCount()).toBe(0);
     } finally {

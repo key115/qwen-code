@@ -64,6 +64,11 @@ import static org.awaitility.Awaitility.await;
 // worker and stdio fixture boot the way the FG12c class boots them; this
 // class runs on MySQL 8.0.46 locally and MySQL 8.4.6 in CI, and MariaDB
 // cannot run it at all. FG12c's own cases stay in their class.
+// FG12b（#14447）。Hosted MCP でストア障害を検査する。Session レコードストアのテスト専用ラッパーが、
+// コミットの実トランザクション内で MCP レコードの状態遷移の一段階を拒否する。各ケースは永続書き込み
+// の失敗後に何が残るかを観測する。Harness、永続ワーカー、stdio フィクスチャーの起動は FG12c と同じ。
+// ローカルの MySQL 8.0.46 と CI の MySQL 8.4.6 で実行し、MariaDB では実行できない。FG12c
+// のケース自体は元のクラスに置く。
 class HostedMcpStoreFaultGatesIT {
     private static final String PROFILE = "hosted-workspace-mcp/1";
     private static final String CASE_LETTER = "fg12b";
@@ -171,6 +176,9 @@ class HostedMcpStoreFaultGatesIT {
     // Session store transaction. The wrapper records the attempt before it
     // throws, so every case first proves the injection fired, then asserts
     // the durable shape the failure left behind.
+    // FG12b（#14447）。実際の Session ストアトランザクション内で MCP レコードのコミットが拒否される。
+    // ラッパーは例外を投げる前に試行を記録し、各ケースはまず障害が発生したかを確認してから、残った永続
+    // 状態を検査する。
     @Test
     @Timeout(600)
     void storeRejectIntentLeavesNoConfigureOnMySql() throws Exception {
@@ -183,6 +191,8 @@ class HostedMcpStoreFaultGatesIT {
         waitForRejection();
         // A rejected intent never reaches the owner or the wire; the retry
         // chain the store client runs dies at the same phase.
+        // 拒否された intent は所有者にも通信経路にも届かず、ストアクライアントの再試行も同じ段階で終了
+        // する。
         Thread.sleep(1_000);
         assertThat(controls("mcp-configure")).isEmpty();
         assertThat(fixtureEvents("mcp.start"))
@@ -294,6 +304,9 @@ class HostedMcpStoreFaultGatesIT {
         // resource rows are inserted by commitResources inside the rejected
         // transaction, so the response is rolled back. The arguments
         // resource committed at intent survives.
+        // HttpManagedSessionResourceStore.publish はバイト列を準備するだけである。リソース行は拒否された
+        // トランザクション内の commitResources で挿入するため、応答はロールバックされる。intent
+        // の時点でコミット済みの引数リソースは残る。
         assertThat(publishedResponses(session.id()))
                 .as("the staged response rows roll back with the commit")
                 .isZero();
@@ -304,6 +317,8 @@ class HostedMcpStoreFaultGatesIT {
         // A persistent 500 latches ManagedSessionAuthority's write failure;
         // a fresh Harness reopens it from the durable store and carries the
         // original operation/runtime pins into the recovery lookup.
+        // 継続する 500 によって ManagedSessionAuthority は書き込み失敗を保持する。新しい Harness
+        // が永続ストアから開き直し、元の操作と Runtime の固定情報を復旧照会に引き継ぐ。
         storeFault().clear();
         killHarness();
         SessionRef reopened = reloadPinned(session, runtimeSessionId,
@@ -360,6 +375,9 @@ class HostedMcpStoreFaultGatesIT {
         // until the armed fault fires instead of waiting on one request.
         // The budget leaves room for the kill/reload/settle tail inside
         // @Timeout(600).
+        // 確定処理は releasing のコミットに届く前にも拒否され得る。released の検査が示すように、
+        // 一回の要求を待つだけでなく、用意した障害が発生するまで冪等なフェーズを進める。@Timeout(600)
+        // 内でその後の強制終了・再ロード・確定も行える時間を残す。
         long deadline = System.nanoTime() + Duration.ofSeconds(90).toNanos();
         List<Integer> answers = new ArrayList<>();
         HttpResponse<String> refused = null;
@@ -446,6 +464,9 @@ class HostedMcpStoreFaultGatesIT {
     // already released, and the next detach re-sends that same release once.
     // The cell pins that ordering; a regression that skips the resend, sends
     // it twice, or answers a 409 reddens it.
+    // MySQL 8.x で確認済み。markReleased は broker.release() の後にコミットするので、released
+    // のコミットを拒否するとレコードは drained のまま、所有者は解放済みになる。次の切り離しが同じ解放
+    // 要求を一度再送する。この順序を検査し、再送の欠落・二重送信・409 応答を失敗とする。
     @Test
     @Timeout(600)
     void storeRejectReleasedResendsTheOwnerReleaseOnMySql() throws Exception {
@@ -466,6 +487,11 @@ class HostedMcpStoreFaultGatesIT {
         // The budget stays short enough that the kill/reload/settle tail
         // below still fits @Timeout(600), and every answer is kept so a
         // stall names the phase that never reached the released commit.
+        // このケースだけ要求の待ち時間を延長する。CI の負荷下で同じ確定処理を進めるにはフェーズ自身の再
+        // 試行遅延より長く待つ必要があり、クラス共通の 30 秒では足りない。一定回数の試行で障害箇所に達
+        // するとは限らないので、障害の発生まで冪等なフェーズを進める。続く強制終了・再ロード・確定を
+        // @Timeout(600) 内に収められる待機上限とし、全応答を記録して released のコミットに達しなかった
+        // フェーズを特定できるようにする。
         long deadline = System.nanoTime() + Duration.ofSeconds(90).toNanos();
         List<Integer> answers = new ArrayList<>();
         HttpResponse<String> refused = null;
@@ -507,11 +533,15 @@ class HostedMcpStoreFaultGatesIT {
                 .toList();
         // A retried settle may re-send the idempotent owner release before
         // the fault fires, so only the resend after reload is pinned to one.
+        // 確定の再試行では障害の発生前にも冪等な所有者解放を再送し得るので、回数を 1 に限定して検査する
+        // のは再ロード後の再送だけである。
         assertThat(ownerReleases).as("the first detach released the owner")
                 .hasSizeGreaterThanOrEqualTo(2);
         // The fault sits on the released commit, so a release that answered
         // anything else would have left the records in the drained state
         // asserted above.
+        // 障害を仕込んだのは released のコミットである。それ以外の解放応答であれば、上で確認したとおり
+        // レコードは drained のままである。
         assertThat(ownerReleases).allSatisfy(entry -> {
             assertThat(entry.get("status")).isEqualTo(200);
             JsonNode answer = (JsonNode) entry.get("answer");
@@ -546,6 +576,8 @@ class HostedMcpStoreFaultGatesIT {
         storeFault().clear();
         // A rejected intent leaves no record, so the same id can be retried;
         // a fresh Harness also clears the write-failure latch.
+        // intent への拒否はレコードを残さず、同じ ID で再試行できる。新しい Harness の起動で書き込み失敗
+        // の固定状態も解消する。
         killHarness();
         SessionRef reopened = reload(session);
         HttpResponse<String> retried = configure(reopened, configuration, 2);
@@ -615,6 +647,9 @@ class HostedMcpStoreFaultGatesIT {
     /**
      * The exact owner the baseline acquired: a positive count alone would
      * accept a fresh generation the refused commit could have minted.
+     *
+     * 検査するのは基準状態で取得した所有者そのものである。件数が正という条件だけでは、拒否された
+     * コミットが別世代を作った場合にも通ってしまう。
      */
     private String ownerIdentity(SessionRef session) {
         List<String> rows = jdbc.query("SELECT CONCAT(CONVERT("
@@ -733,6 +768,8 @@ class HostedMcpStoreFaultGatesIT {
         // The MCP configure settles inside the turn; a lifecycle close that
         // starts before it does answers turn_active/unsettled instead of
         // reaching the release.
+        // MCP の設定はターン内で確定する。その前にライフサイクルのクローズを始めると、解放には届かず
+        // turn_active または unsettled を返す。
         waitFor(() -> {
             JsonNode record = configuration(session.id());
             assertThat(record.path("run").path("state").asText())
@@ -743,6 +780,8 @@ class HostedMcpStoreFaultGatesIT {
         // The baseline's own configure is not part of the case under test;
         // sequence marks avoid clearing a list an in-flight relay is still
         // completing.
+        // 基準状態を作るための設定は検査対象から外す。中継中の処理がまだ追記している一覧を消去しない
+        // よう、シーケンス上の位置で区別する。
         controlBaseline = proxySequence.get();
         wireBaseline = wireSequence.get();
     }
@@ -893,6 +932,8 @@ class HostedMcpStoreFaultGatesIT {
         store.put("writerId", bootId);
         // A killed Harness cannot release its writer lease, so the
         // replacement waits out a short lease rather than the 60 s default.
+        // 強制終了した Harness は書き込みリースを解放できないため、後継が既定の 60 秒を待たずに済むよう
+        // 短いリースを使う。
         store.put("leaseDurationMs", 3_000);
         return store;
     }
@@ -936,6 +977,10 @@ class HostedMcpStoreFaultGatesIT {
      * runtime pins. The durable record is the authority; the body carries the
      * same pins a takeover-shaped load presents, so the reopened Session can
      * never drift to a fresh Runtime generation.
+     *
+     * FG12b。停止した権限管理側を、元の操作と Runtime の固定情報を使って開き直す。正しい状態の根拠は
+     * 永続レコードである。本体には引き継ぎ時のロードと同じ固定情報を渡すため、開き直した Session
+     * が新しい Runtime 世代へずれることはない。
      */
     private SessionRef reloadPinned(SessionRef session, String runtimeSessionId,
             String operationId) throws Exception {
@@ -974,6 +1019,8 @@ class HostedMcpStoreFaultGatesIT {
             }
             // The killed Harness still holds the writer lease; wait for it
             // to lapse instead of treating the conflict as a failed load.
+            // 強制終了した Harness が書き込みリースをまだ保持している。競合をロード失敗として扱わず、
+            // リースの失効を待つ。
             assertThat(response.statusCode()).as("load: %s",
                     response.body()).isEqualTo(409);
             JsonNode refusal = json.readTree(response.body());
@@ -1288,6 +1335,7 @@ class HostedMcpStoreFaultGatesIT {
                         HttpResponse.BodyHandlers.ofString());
             } catch (IOException notReady) {
                 // AssertionError is what the boot wait retries.
+                // 起動待ちで再試行の対象となるのは AssertionError である。
                 throw new AssertionError("capabilities: " + notReady,
                         notReady);
             }
@@ -1326,6 +1374,7 @@ class HostedMcpStoreFaultGatesIT {
             caseExecutor.close();
         } catch (Exception ignored) {
             // The case's own failure is the meaningful one.
+            // 報告すべきなのはテストケース自身の失敗である。
         }
         try {
             if (spring != null) {
@@ -1354,6 +1403,7 @@ class HostedMcpStoreFaultGatesIT {
                 HostedDurableWorkers.stop(temporary.resolve("broker"), json);
             } catch (Exception ignored) {
                 // Best-effort teardown.
+                // 後片付けは可能な範囲で行う。
             }
             try {
                 for (JsonNode event : fixtureEvents("mcp.start")) {
@@ -1368,11 +1418,13 @@ class HostedMcpStoreFaultGatesIT {
                                     handle.onExit().get(10, TimeUnit.SECONDS);
                                 } catch (Exception ignored) {
                                     // Best-effort teardown.
+                                    // 後片付けは可能な範囲で行う。
                                 }
                             });
                 }
             } catch (Exception ignored) {
                 // Best-effort teardown for the stdio fixture.
+                // stdio フィクスチャーの後片付けは可能な範囲で行う。
             }
             saveEvidence();
         }
@@ -1395,12 +1447,15 @@ class HostedMcpStoreFaultGatesIT {
             }
         } catch (Exception ignored) {
             // Evidence collection must not hide the case's own failure.
+            // 証跡の収集でケース本来の失敗を隠してはいけない。
         }
     }
 
     // Test-only: replaces the record store bean with the faulting wrapper.
     // The store's own constructor wiring is unchanged, so every commit still
     // runs in the real transaction.
+    // テスト専用に、レコードストアの Bean を障害を起こすラッパーで置き換える。ストアのコンストラクター
+    // への依存注入は従来どおりなので、各コミットは実際のトランザクション内で実行される。
     @Configuration(proxyBeanMethods = false)
     static class StoreFaultConfiguration {
         @Bean

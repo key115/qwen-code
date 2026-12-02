@@ -98,6 +98,7 @@ export async function initialize(
   const config = session.requireConfig();
   if (config.isAsyncUserInteractionEnabled()) {
     // Freeze the rollout after authentication and before publishing session tools.
+    // 認証の後、セッションのツールを公開する前に段階的リリースの設定を確定する。
     await ensureConfigReadyForRequest({ signal: ctx.signal });
     await config.setAsyncUserInteractionEnabled(
       isAsyncUserInteractionFeatureGateEnabled(),

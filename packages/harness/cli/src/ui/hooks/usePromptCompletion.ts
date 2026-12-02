@@ -196,6 +196,7 @@ export function usePromptCompletion({
   ]);
 
   // Debounce prompt completion
+  // プロンプト補完を、連続した入力が落ち着いてから実行する。
   useEffect(() => {
     const timeoutId = setTimeout(
       handlePromptCompletion,
@@ -205,6 +206,7 @@ export function usePromptCompletion({
   }, [buffer.text, buffer.cursor, handlePromptCompletion]);
 
   // Ghost text validation - clear if it doesn't match current text or cursor not at end
+  // 補完候補の薄い表示が現在のテキストと一致しないか、カーソルが末尾になければ消去する。
   useEffect(() => {
     const currentText = buffer.text.trim();
 
@@ -223,6 +225,7 @@ export function usePromptCompletion({
   }, [buffer.text, buffer.cursor, ghostText, clearGhostText, isCursorAtEnd]);
 
   // Cleanup on unmount
+  // アンマウント時に後片付けを行う。
   useEffect(() => () => abortControllerRef.current?.abort(), []);
 
   const isActive = useMemo(() => {

@@ -25,11 +25,20 @@ import { BRAND_FIXED_ENV_PREFIX } from '../brand.js';
  * resolveEnvVarsInString("URL: ${MISSING_VAR:-https://default.com}") // Returns "URL: https://default.com"
  * resolveEnvVarsInString("Missing: $UNDEFINED_VAR") // Returns "Missing: $UNDEFINED_VAR"
  */
+// 文字列中の環境変数を展開する。
+// $VAR_NAME、${VAR_NAME}、
+// ${VAR_NAME:-DEFAULT_VALUE} を対応する環境変数の値に置き換える。
+// 未定義で既定値の指定もなければ、元のプレースホルダーを残す。
+// 引数：value：環境変数のプレースホルダーを含み得る文字列。
+// 引数：customEnv：process.env より優先する環境変数の任意の対応表。
+// 戻り値：環境変数を展開した文字列。
+// 例中の行末には変換後の戻り値を示す。
 function resolveEnvVarsInString(
   value: string,
   customEnv?: Record<string, string>,
 ): string {
   // Regex matches $VAR_NAME, ${VAR_NAME}, and ${VAR_NAME:-DEFAULT_VALUE}
+  // $VAR_NAME、${VAR_NAME}、${VAR_NAME:-DEFAULT_VALUE} に一致する正規表現。
   const envVarRegex = /\$(?:(\w+)|{([^}]+?)(?::-([^}]*))?})/g;
 
   return value.replace(
@@ -85,6 +94,17 @@ function resolveEnvVarsInString(
  * };
  * const resolved = resolveEnvVarsInObject(config);
  */
+// 任意の型のオブジェクト内で、環境変数を再帰的に展開する。
+// 文字列、配列、入れ子のオブジェクトを処理し、それ以外のプリミティブ型はそのまま保つ。
+// WeakSet で訪問済みのオブジェクトを追跡し、循環参照による無限の再帰を防ぐ。
+// 引数：obj：環境変数の展開対象となるオブジェクト。
+// 引数：options：任意の設定。
+// 引数：options.customEnv：process.env より優先する環境変数の対応表。
+// 引数：options.rootSkipKeys：配下の展開を行わないトップレベルのキー。
+// 例えば `new Set(['hooks'])` なら、
+// 独自の許可リストを適用する後段の処理に展開を任せる。
+// 判定対象は `obj` の直下だけで、入れ子に同名のキーがあっても通常どおり展開する。
+// 戻り値：環境変数を展開した新しいオブジェクト。
 export function resolveEnvVarsInObject<T>(
   obj: T,
   options?: {
@@ -107,6 +127,10 @@ export function resolveEnvVarsInObject<T>(
  * @param visited - WeakSet to track visited objects and prevent circular references
  * @returns A new object with environment variables resolved
  */
+// resolveEnvVarsInObject の内部実装。循環参照を検出して再帰を止める。
+// 引数：obj：処理対象のオブジェクト。
+// 引数：visited：訪問済みオブジェクトを追跡し、循環参照を防ぐ WeakSet。
+// 戻り値：環境変数を展開した新しいオブジェクト。
 function resolveEnvVarsInObjectInternal<T>(
   obj: T,
   visited: WeakSet<object>,
@@ -128,8 +152,10 @@ function resolveEnvVarsInObjectInternal<T>(
 
   if (Array.isArray(obj)) {
     // Check for circular reference
+    // 循環参照の有無を確認する。
     if (visited.has(obj)) {
       // Return a shallow copy to break the cycle
+      // 浅いコピーを返して循環を断つ。
       return [...obj] as unknown as T;
     }
 
@@ -144,8 +170,10 @@ function resolveEnvVarsInObjectInternal<T>(
 
   if (typeof obj === 'object') {
     // Check for circular reference
+    // 循環参照の有無を確認する。
     if (visited.has(obj as object)) {
       // Return a shallow copy to break the cycle
+      // 浅いコピーを返して循環を断つ。
       return { ...obj } as T;
     }
 
@@ -154,6 +182,7 @@ function resolveEnvVarsInObjectInternal<T>(
     for (const key in newObj) {
       if (Object.prototype.hasOwnProperty.call(newObj, key)) {
         // Defer interpolation for subtrees with their own allowlist-based resolution.
+        // 独自の許可リストに基づいて展開する配下の領域は、ここでは展開しない。
         if (rootSkipKeys?.has(key)) {
           continue;
         }
@@ -172,6 +201,7 @@ function resolveEnvVarsInObjectInternal<T>(
 }
 
 /** The caller supplies a project file only when its source and trust allow it. */
+// 読み込み元の設定と信頼状態の両方で許可された場合だけ、呼び出し元がプロジェクトのファイルを渡す。
 export function loadSettingsEnvironment(
   projectFile: string | undefined,
   userFile: string,
@@ -194,5 +224,6 @@ export function loadSettingsEnvironment(
     }
   } catch {
     /* Missing or unreadable .env files are nonfatal. */
+    // .env ファイルが存在しない場合や読めない場合も、処理は続行できる。
   }
 }

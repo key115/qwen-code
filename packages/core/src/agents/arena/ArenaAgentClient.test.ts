@@ -77,7 +77,7 @@ const ENV_KEYS = [
 ] as const;
 type ArenaEnv = Partial<Record<(typeof ENV_KEYS)[number], string>>;
 
-/** Calls create() with exactly `env` set (others deleted), then restores. */
+/** Calls create() with exactly `env` set (others deleted), then restores. （env の指定だけを残し、ほかの変数を削除して create() を呼びます。その後、元の環境変数に戻します。） */
 function createWithEnv(env: ArenaEnv): ArenaAgentClient | null {
   const saved = ENV_KEYS.map((k) => process.env[k]);
   const apply = (values: Array<string | undefined>) =>
@@ -112,6 +112,9 @@ describe('ArenaAgentClient', () => {
       await fs.rm(tempDir, { recursive: true, force: true });
     } catch {
       // Ignore cleanup errors
+      //
+      // 日本語
+      // 後片付けのエラーは無視します。
     }
   });
 
@@ -172,7 +175,7 @@ describe('ArenaAgentClient', () => {
 
     it('should be idempotent', async () => {
       const reporter = await newReporter('agent-1');
-      await reporter.init(); // Should not throw
+      await reporter.init(); // Should not throw（例外を投げないことを確認します。）
 
       const stat = await fs.stat(path.join(tempDir, 'agents'));
       expect(stat.isDirectory()).toBe(true);
@@ -217,6 +220,9 @@ describe('ArenaAgentClient', () => {
       const reporter = await newReporter();
 
       // Write status multiple times rapidly; the file must stay valid JSON.
+      //
+      // 日本語
+      // 短時間に状態を何度も書き込みます。ファイルは有効な JSON のままである必要があります。
       await Promise.all(
         Array.from({ length: 10 }, () => reporter.updateStatus()),
       );
@@ -254,6 +260,9 @@ describe('ArenaAgentClient', () => {
 
     it('should auto-initialize if not yet initialized', async () => {
       // Skip init() call
+      //
+      // 日本語
+      // init() の呼び出しを省きます。
       await new ArenaAgentClient('model-a', tempDir).updateStatus();
 
       const content = await readStatus();
@@ -283,6 +292,9 @@ describe('ArenaAgentClient', () => {
       expect(signal!.reason).toBe('User cancelled');
 
       // File should be deleted (consumed)
+      //
+      // 日本語
+      // 取り込み後はファイルを削除します。
       await expect(fs.access(filePath('control'))).rejects.toThrow();
     });
 
@@ -351,6 +363,9 @@ describe('ArenaAgentClient', () => {
       expect(content.stats.successfulToolCalls).toBe(8);
       expect(content.stats.failedToolCalls).toBe(2);
       // durationMs should be wall-clock time, not API latency sum (1500)
+      //
+      // 日本語
+      // durationMs は API の待ち時間の合計（1500）ではなく、実際の経過時間です。
       expect(content.stats.durationMs).toBeGreaterThanOrEqual(0);
       expect(content.stats.durationMs).toBeLessThan(5000);
     });
@@ -367,6 +382,9 @@ describe('ArenaAgentClient', () => {
       expect(content.stats.inputTokens).toBe(0);
       expect(content.stats.outputTokens).toBe(0);
       // durationMs is wall-clock, so still non-negative even with no models
+      //
+      // 日本語
+      // durationMs は実際の経過時間なので、モデルの呼び出しがなくても 0 以上です。
       expect(content.stats.durationMs).toBeGreaterThanOrEqual(0);
     });
   });

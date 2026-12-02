@@ -21,6 +21,8 @@ const LOGO_ROWS = QWEN_CODE_LOGO.split('\n').map((line) => Array.from(line));
 
 // ink-gradient relies on Transform, which the cell-based Ink engine ignores.
 // Use native Text colors, sampled across this fixed ASCII asset, instead.
+// ink-gradient はセル単位の Ink エンジンが扱わない Transform に依存する。
+// この固定の ASCII アートの位置ごとに色を選び、Text 自体の色で表示する。
 function QwenCodeLogoComponent({
   gradient,
   fallbackColor,
@@ -73,6 +75,8 @@ export function QwenCodeWelcomeHeader({
   const model = currentModel ? getDisplayString(listed, currentModel) : '—';
   // The startup header spans the terminal. Choose its layout on the first
   // render so transcript remounts cannot print an unmeasured header to scrollback.
+  // 起動時のヘッダーは端末の全幅を使う。
+  // 履歴の再マウント時に未測定のヘッダーがスクロールバックへ書き出されないよう、初回描画で配置を決める。
   const showLogo = terminalWidth >= 85;
   const showBorder = terminalWidth >= 24;
   const showTips = tips !== undefined && terminalWidth >= 40;

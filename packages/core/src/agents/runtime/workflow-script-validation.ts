@@ -12,6 +12,9 @@ import { simple } from 'acorn-walk';
  * A script that compiles but uses syntax a workflow cannot run, or that the
  * check could not read. Raised before the body executes, so callers can refuse
  * the script without the hint for ordinary syntax errors.
+ *
+ * 日本語
+ * コンパイルできても、ワークフローで実行できない構文を使うか、検査で解析できなかったスクリプトに対するエラーです。本体の実行前に投げるため、呼び出し元は通常の構文エラー向けの案内を付けずに拒否できます。
  */
 export class WorkflowUnsupportedSyntaxError extends Error {
   constructor(message: string) {
@@ -29,6 +32,10 @@ export class WorkflowUnsupportedSyntaxError extends Error {
  * `wrappedSource` must be the exact text V8 compiled: the wrapper adds one
  * line ahead of the author's first line, which is taken off the reported
  * line number. A parse or walk failure is thrown, never waved through.
+ *
+ * 日本語
+ * ラップしたワークフロー本体の構文木に動的 import() が一箇所でもあれば拒否します。V8 はその箇所の実行時に失敗するため、実行を待つと先行する agent() がすでに起動しています。そこで解析済みの構文木を検査します。
+ * wrappedSource は V8 がコンパイルしたテキストそのものである必要があります。ラッパーが元の一行目より前に一行加えるため、報告する行番号からその一行を引きます。解析や走査に失敗した場合も、通過させず例外を投げます。
  */
 export function assertNoDynamicImport(wrappedSource: string): void {
   let first: Node | undefined;

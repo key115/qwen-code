@@ -47,6 +47,7 @@ const BROWSE_HINT = '⇧←/→ browse';
 const SCROLL_HINT = '↑↓ scroll';
 
 /** Forty two-row paragraphs: overflows a 20-row terminal's answer body. */
+// 2行の段落を40個用意し、高さ20行の端末で回答欄からあふれるようにする。
 function longText(prefix: string): string {
   return Array.from(
     { length: 40 },
@@ -407,6 +408,7 @@ describe('BtwDialog', () => {
     const id = await answered(store, calls, 'long?', answer);
 
     // 20 rows: 11 chrome rows leave a 9-row answer body.
+    // 端末の高さ20行から見出しなどの11行を引くと、回答欄には9行残る。
     terminalSize.rows = 20;
     try {
       const { lastFrame, stdin, unmount, waitUntilReady, settleLayout } =
@@ -418,6 +420,8 @@ describe('BtwDialog', () => {
       });
       expect(lastFrame()).not.toContain('line-06');
       // The answer body is measured by ResizeObservers; see settleLayout.
+      // 回答欄の寸法は ResizeObserver で測定する。
+      // settleLayout を参照。
       await settleLayout();
       await waitFor(() => {
         expect(lastFrame()).toContain(SCROLL_HINT);
@@ -428,6 +432,7 @@ describe('BtwDialog', () => {
       });
       await waitUntilReady();
       // 3 rows down: the paragraphs are two rows each, so line-03 leads.
+      // 3行分下に移動した位置では、各段落が2行にまたがるので line-03 が先頭に来る。
       await waitFor(() => {
         expect(lastFrame()).not.toContain('line-01');
         expect(lastFrame()).not.toContain('line-02');

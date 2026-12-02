@@ -22,7 +22,7 @@ import java.util.UUID;
 
 import static com.alibaba.qwen.code.runtimebroker.persistence.JdbcRepositorySupport.statement;
 
-/** Reads the existing immutable authorization ceiling, not physical retirement evidence. */
+/** Reads the existing immutable authorization ceiling, not physical retirement evidence. （既存の不変な認可の上限を読み取る。物理リソースが廃止されたことを裏付ける証拠ではない。） */
 final class JdbcCsiRetirementSeal {
     private static final ObjectMapper JSON = new ObjectMapper(JsonFactory.builder()
             .enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)

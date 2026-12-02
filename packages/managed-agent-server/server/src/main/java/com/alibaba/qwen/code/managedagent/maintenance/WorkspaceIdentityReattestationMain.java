@@ -34,7 +34,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 
-/** Private offline entry; never opens a listener or admits a new Runtime. */
+/** Private offline entry; never opens a listener or admits a new Runtime. （非公開のオフライン用の入口。リスナーを開かず、新しい Runtime も受け入れない。） */
 public final class WorkspaceIdentityReattestationMain {
     private WorkspaceIdentityReattestationMain() { }
 

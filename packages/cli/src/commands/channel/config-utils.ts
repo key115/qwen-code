@@ -20,6 +20,7 @@ const ENV_VAR_NAME_PATTERN = /^[A-Z_][A-Z0-9_]*$/;
 const CHANNEL_APPROVAL_MODES = new Set<string>(APPROVAL_MODES);
 const GROUP_SENDER_POLICIES = new Set<GroupSenderPolicy>(['open', 'allowlist']);
 /** Top-level group speaker keys that moved into `groups`, with their new home. */
+// 最上位から groups に移ったグループの発言者設定のキーと、その移動先。
 const MOVED_GROUP_SPEAKER_KEYS: Record<string, string> = {
   groupSenderPolicy: 'groups["*"].senders',
   allowedGroupUsers: 'groups["*"].allowedUsers',
@@ -36,6 +37,9 @@ type WebhookEnvironment = Readonly<Record<string, string | undefined>>;
  * here. Throwing matches this module's contract for every other unusable
  * reference (unset, empty), instead of silently yielding a literal.
  */
+// チャネル設定は信頼済みリポジトリの内容を含む統合済み設定から読み、解決した値をリポジトリ指定のエンドポイントへ認証情報として送る。
+// そのため Qwen 内部の秘密情報はここで解決しない。
+// 未設定や空の参照と同じく例外にし、解決できない値を黙ってリテラルとして返さない。
 function assertNotInternalSecret(envName: string, reference: string): void {
   if (isInternalSecretEnvVar(envName)) {
     throw new Error(
@@ -93,6 +97,9 @@ function resolveOptionalStringField(
  * true: resolve $VAR references with the legacy generic not-set error.
  * 'available': resolve $VAR references with explicit unset vs empty errors.
  */
+// false なら文字列をそのまま残す。
+// true なら $VAR を展開し、値がなければ従来の一般的な未設定エラーにする。
+// available なら $VAR を展開し、未設定と空の値で違うエラーを返す。
 type EnvResolution = boolean | 'available';
 const KNOWN_CREDENTIAL_FIELDS = new Set(['token', 'clientId', 'clientSecret']);
 
@@ -216,6 +223,8 @@ function resolveConfigEnvVar(value: string, mode: EnvResolution): string {
  * hand-edited; a malformed value would otherwise surface as an opaque
  * TypeError on the first prompt of every session instead of at startup.
  */
+// 解析時に identity と memoryScope の形式を検証する。
+// settings.json は手編集できるので、不正な値が各セッションの最初のプロンプトで分かりにくい TypeError を起こす前に、起動時に知らせる。
 function parseObjectStringFields<Field extends string>(
   channelName: string,
   rawConfig: Record<string, unknown>,
@@ -557,6 +566,8 @@ function parseUserIdList(
  * `groups` is otherwise passed through as written; the speaker keys are
  * checked here so an unknown value fails at startup instead of widening access.
  */
+// groups の他の内容は記述どおりに渡す。
+// 発言者のキーはここで検証し、未知の値によって利用範囲を広げず、起動時にエラーにする。
 function parseGroups(
   channelName: string,
   rawConfig: Record<string, unknown>,
@@ -643,6 +654,10 @@ export function parseChannelWebhookConfigLenient(
  * multiSession, an existing channel ran under one scope and every later save
  * of it was rejected by the compatibility check.
  */
+// チャネルのセッションスコープは、まず明示設定、次に multiSession が強制する user、プラグインの既定値、最後に user の順で決める。
+// multiSession は送信者別セッションにだけ対応するため、グループ共有のプラグイン既定値で上書きできない。
+// この順序はパーサーと設定ストアで共通にする。
+// 以前はパーサーが multiSession 用に置き換えた値をストアがプラグイン既定値に戻し、チャネルは動くのに後の保存が毎回互換性チェックで拒否されていた。
 export function effectiveSessionScope(
   rawConfig: Record<string, unknown>,
   multiSession: boolean | undefined,
@@ -684,6 +699,7 @@ export async function parseChannelConfig(
   const resolvedPluginFields = new Set<string>();
 
   // Validate plugin-required fields
+  // プラグインが必須とするフィールドを検証する。
   for (const field of plugin.requiredConfigFields ?? []) {
     const value = rawConfig[field];
     if (value === undefined || value === null || value === '') {
@@ -705,6 +721,7 @@ export async function parseChannelConfig(
   }
 
   // Resolve env vars for known credential fields
+  // 既知の認証情報フィールドにある環境変数を展開する。
   const token =
     resolveOptionalStringField(name, rawConfig, 'token', envResolution) ?? '';
   const clientId = resolveOptionalStringField(
@@ -726,6 +743,8 @@ export async function parseChannelConfig(
   );
   // QQ's opt-in purge of legacy session routes. Validated like multiSession so
   // a stringified "true" cannot silently leave the purge off.
+  // QQ で以前のセッション経路を明示的に消去するための設定。
+  // multiSession と同じように検証し、文字列の "true" が消去を黙って無効にするのを防ぐ。
   const purgeLegacySessions = optionalBooleanField(
     name,
     'purgeLegacySessions',
@@ -733,6 +752,7 @@ export async function parseChannelConfig(
   );
   // Validated like multiSession so a stringified "true" cannot silently leave
   // bot-message forwarding off.
+  // multiSession と同じように検証し、文字列の "true" がボットメッセージの転送を黙って無効にするのを防ぐ。
   const forwardBotMessages = optionalBooleanField(
     name,
     'forwardBotMessages',

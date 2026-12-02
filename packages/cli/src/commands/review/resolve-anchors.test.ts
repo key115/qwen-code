@@ -26,6 +26,10 @@ describe('validateRequests', () => {
     // of them gets the other's line, and a comment lands on code it is not
     // about. That failure is silent and looks exactly like success, so the
     // duplicate is refused at the door.
+    // レポートは resolved と unmatched に分かれる。
+    // 呼び出し側は並び順で元に戻せず、ID で対応付ける。
+    // 同じ ID の指摘があると片方に他方の行番号を割り当て、無関係のコードにコメントを投稿しても成功したように見える。
+    // このため重複 ID は最初に拒否する。
     expect(() => validateRequests([ok, { ...ok, anchor: 'other();' }])).toThrow(
       /Duplicate finding id\(s\): f1/,
     );
@@ -44,6 +48,8 @@ describe('validateRequests', () => {
       // The same rule the `findings` validator applies: the two validators in
       // one pipeline must agree, so an entry that passes here cannot hard-fail
       // there.
+      // 同じ処理経路を通る findings の位置情報検証と同じ条件を使う。
+      // ここで受理した値が後段の検証でエラーにならないよう、両者を一致させる。
       expect(() => validateRequests([{ ...ok, line }])).toThrow(
         /invalid "line"/,
       );
@@ -54,6 +60,8 @@ describe('validateRequests', () => {
     // `typeof null === 'object'`, so indexing it threw a bare TypeError that said
     // nothing about which entry was wrong — while every other malformed input got
     // a message naming the index and the field.
+    // typeof null は 'object' であり、添字でアクセスすると、どの項目が間違っているか分からない TypeError になる。
+    // 他の不正な入力と同様、配列の位置とフィールド名を知らせる。
     expect(() => validateRequests([ok, null])).toThrow(/index 1 is null/);
     expect(() => validateRequests([['a']])).toThrow(/not an object/);
   });
@@ -67,6 +75,8 @@ describe('validateRequests', () => {
 // unless this command's JSON boundary — validation, the resolved/unmatched
 // partition, the stats, the serialized shape — holds. A regression there breaks
 // posting while every `anchors.ts` test stays green.
+// 対応付けを行うライブラリの単体テストだけでは、ステップ 7 までの経路を確認できない。
+// コマンドの JSON 入出力における検証、resolved と unmatched への振り分け、統計、シリアライズ後の形式に不具合があると、anchors.ts のテストがすべて成功しても投稿が壊れる。
 describe('resolve-anchors (command boundary)', () => {
   let dir: string;
   const DIFF = [
@@ -87,6 +97,7 @@ describe('resolve-anchors (command boundary)', () => {
   afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
   /** Drive the real yargs handler, as `qwen review resolve-anchors` does. */
+  // qwen review resolve-anchors と同じく、実際の yargs ハンドラーを呼ぶ。
   function run(findings: unknown): Record<string, unknown> {
     const diff = join(dir, 'diff.txt');
     const input = join(dir, 'in.json');
@@ -102,6 +113,7 @@ describe('resolve-anchors (command boundary)', () => {
   }
 
   /** Drive the real handler and return the report plus everything on stderr. */
+  // 実際のハンドラーを呼び、レポートと標準エラー出力の全内容を返す。
   function runWithStderr(findings: unknown): {
     report: Record<string, unknown>;
     stderr: string;
@@ -124,8 +136,10 @@ describe('resolve-anchors (command boundary)', () => {
   it('partitions resolved and unmatched, and reports honest stats', () => {
     const { report: raw, stderr } = runWithStderr([
       // resolves, and corrects a miscounted line
+      // 対応する行が見つかり、数え間違えた行番号を修正する。
       { id: 'a', path: 'src/pay.ts', anchor: '  charge(amt);', line: 99 },
       // multi-line, counted correctly
+      // 複数行で、行番号は正しく数えられている。
       {
         id: 'b',
         path: 'src/pay.ts',
@@ -133,8 +147,11 @@ describe('resolve-anchors (command boundary)', () => {
         line: 11,
       },
       // the file is not in the diff at all
+      // ファイル自体が差分にない。
       { id: 'c', path: 'src/ghost.ts', anchor: 'nope();' },
       // a mid-line fragment of the long added line — the substring tier
+      // 長い追加行の途中の断片。
+      // 部分文字列による照合を使う場合。
       { id: 'd', path: 'src/pay.ts', anchor: 'golf hotel india' },
     ]);
     const report = raw as {
@@ -163,6 +180,7 @@ describe('resolve-anchors (command boundary)', () => {
       substring: 1,
     });
     // The signal Step 7 reads to give fragment anchors a second look.
+    // ステップ 7 で、断片だけが一致した位置を再確認するために参照する情報。
     expect(stderr).toContain('1 matched inside a longer hunk line');
   });
 
@@ -175,6 +193,9 @@ describe('resolve-anchors (command boundary)', () => {
     // caller's, which may be somewhere else entirely. `--out reports/x.json` is
     // a legal request and it answered with ENOENT. The sibling `compose-review`
     // had it right all along; this one did not copy it.
+    // mkdirSync は実装側の .qwen/tmp を作っていたが、その後の書き込み先は呼び出し側が指定する別のディレクトリの場合もある。
+    // 有効な --out reports/x.json に ENOENT を返していた。
+    // 隣の compose-review はすでに正しく処理していた。
     const diff = join(dir, 'diff.txt');
     const input = join(dir, 'in.json');
     const out = join(dir, 'nested', 'deeper', 'anchors.json');
@@ -194,6 +215,8 @@ describe('resolve-anchors (command boundary)', () => {
     // The batch is keyed by path, and every earlier test used a one-file diff —
     // so the routing itself (`byPath.get`) was never exercised against a second
     // real file. A bug that leaked lines across files would have passed.
+    // 一括処理はパスをキーにする。
+    // 従来は差分にファイルが 1 個しかなく、byPath.get が別の実ファイルに正しく振り分けるかを確認できず、行情報がファイル間で混ざってもテストを通過していた。
     const twoFiles = [
       DIFF.trimEnd(),
       'diff --git a/src/other.ts b/src/other.ts',
@@ -225,6 +248,8 @@ describe('resolve-anchors (command boundary)', () => {
 
     // `pay.ts` line 12 and `other.ts` line 101 — neither file's numbering may
     // bleed into the other's.
+    // pay.ts の 12 行目と other.ts の 101 行目。
+    // 両ファイルの行番号が混ざらないようにする。
     expect(
       report.resolved.map((r: { id: string; line: number }) => [r.id, r.line]),
     ).toEqual([

@@ -19,37 +19,50 @@ import { eq, valid } from 'semver';
 import { lock } from 'proper-lockfile';
 
 // ── Types ──────────────────────────────────────────────────────────────────
+// ── 型 ──────────────────────────────────────────────────────────────────
 
 /** A single parsed version entry from the changelog. */
+// 変更履歴から解析した、1 バージョン分のエントリー。
 export interface VersionEntry {
   /** Version string, e.g. "0.1.2" */
+  // バージョン文字列。例："0.1.2"。
   version: string;
   /** Markdown content for that version (everything below the header) */
+  // そのバージョンの Markdown 本文（見出しの下にある内容すべて）。
   content: string;
 }
 
 export interface ChangelogSnapshot {
   /** Parsed changelog entries, newest first. */
+  // 解析済みの変更履歴のエントリー。新しい順。
   entries: readonly VersionEntry[];
   /** Version of the first changelog entry. */
+  // 変更履歴の先頭エントリーのバージョン。
   latestVersion?: string;
   /** CLI version that fetched the persisted cache. */
+  // 保存済みのキャッシュを取得した CLI のバージョン。
   cliVersion?: string;
   /** Epoch ms when the persisted cache was fetched. */
+  // 保存済みのキャッシュの取得時刻。Unix エポックからのミリ秒。
   fetchedAt?: number;
   /** Current refresh state for this process. */
+  // このプロセスの現在の更新状態。
   status: 'idle' | 'refreshing' | 'ready' | 'error';
 }
 
 type ChangelogListener = () => void;
 
 /** Schema for the cached changelog file on disk. */
+// ディスクにキャッシュした変更履歴ファイルのスキーマ。
 interface ChangelogCacheEntry {
   /** Epoch ms when the changelog was fetched */
+  // 変更履歴の取得時刻。Unix エポックからのミリ秒。
   fetchedAt: number;
   /** CLI version that fetched this cache. Missing for legacy caches. */
+  // このキャッシュを取得した CLI のバージョン。古いキャッシュには存在しない。
   cliVersion?: string;
   /** Raw changelog text (markdown) */
+  // 変更履歴の元のテキスト（Markdown）。
   content: string;
 }
 
@@ -59,11 +72,14 @@ interface ChangelogCacheV2 {
 }
 
 // ── Constants ──────────────────────────────────────────────────────────────
+// ── 定数 ──────────────────────────────────────────────────────────────
 
 /** How long a cached changelog stays fresh (4 hours). */
+// 変更履歴のキャッシュの有効期間（4 時間）。
 const CACHE_TTL_MS = 4 * 60 * 60 * 1000;
 
 /** HTTP request timeout for fetching changelog (10 s). */
+// 変更履歴を取得する HTTP リクエストのタイムアウト（10 秒）。
 const FETCH_TIMEOUT_MS = 10_000;
 
 const EMPTY_ENTRIES: readonly VersionEntry[] = [];
@@ -81,6 +97,7 @@ const listeners = new Set<ChangelogListener>();
 let activeCliVersion: string | undefined;
 
 // ── Paths ──────────────────────────────────────────────────────────────────
+// ── パス ──────────────────────────────────────────────────────────────────
 
 function getCacheDir(): string {
   return path.join(Storage.getGlobalConfigDir(), 'cache');
@@ -121,6 +138,7 @@ function readCacheEntry(value: unknown): ChangelogCacheEntry | undefined {
 }
 
 // ── Cache helpers ──────────────────────────────────────────────────────────
+// ── キャッシュを扱う補助関数 ──────────────────────────────────────────────────────────
 
 function readCache(): Partial<Record<UiLocale, ChangelogCacheEntry>> {
   try {
@@ -141,6 +159,7 @@ function readCache(): Partial<Record<UiLocale, ChangelogCacheEntry>> {
     if (legacy?.content) return { en: legacy };
   } catch {
     // Cache miss or corrupt — that's fine
+    // キャッシュの欠落や破損は許容する。
   }
   return {};
 }
@@ -156,6 +175,9 @@ function normalizeCliVersion(version: string | undefined): string | undefined {
  * versions fall back to the newest entry so development builds keep showing
  * cached release notes.
  */
+// 実行中の CLI バージョンの変更履歴を探す。未知のバージョンや
+// semver に従わない開発版では、キャッシュ内の最新のリリース
+// ノートを表示する。
 export function findChangelogEntryForCliVersion(
   entries: readonly VersionEntry[],
   currentCliVersion: string | undefined,
@@ -383,6 +405,7 @@ function setSnapshotStatus(
 }
 
 // ── Fetch ──────────────────────────────────────────────────────────────────
+// ── 取得 ──────────────────────────────────────────────────────────────────
 
 export function getChangelogUrl(locale: UiLocale): string {
   return locale === 'zh-CN' ? CHANGELOG_ZH_CN_URL : CHANGELOG_URL;
@@ -412,6 +435,8 @@ async function doFetch(
     const winner = await mergeAndWriteCache(locale, cache);
     // Publish even when persistence fails: the current session can still use
     // the successfully fetched release notes.
+    // 永続化に失敗しても、取得に成功したリリースノートは公開し、
+    // 現在のセッションで使えるようにする。
     const effective = selectEffectiveCache(locale, cliVersion) ?? winner;
     publishSnapshot(locale, snapshotFromCache(effective, 'ready'));
     if (locale === 'en') {
@@ -433,6 +458,7 @@ async function doFetch(
 }
 
 /** Resolve language-specific requests here; lower layers receive one URL only. */
+// 言語別の取得先はここで決定し、下位の層には 1 つの URL だけを渡す。
 export async function fetchChangelogForLocale(
   locale: UiLocale = 'en',
   getUrl: typeof getChangelogUrl = getChangelogUrl,
@@ -457,6 +483,7 @@ export async function fetchChangelogForLocale(
 }
 
 /** Fetch one language from the supplied URL and update its cache. */
+// 指定された URL から 1 言語分の内容を取得し、そのキャッシュを更新する。
 export async function fetchChangelog(
   locale: UiLocale = 'en',
   url: string = getChangelogUrl(locale),
@@ -524,6 +551,8 @@ async function fetchChangelogInternal(
   ) {
     // Keep the process snapshot aligned with the persisted cache in case
     // another process refreshed it after this process first read the file.
+    // 最初のファイル読み込み後に他のプロセスが更新した場合も、
+    // プロセス内の状態を保存済みのキャッシュに合わせる。
     const effective = selectEffectiveCache(locale, currentCliVersion);
     publishSnapshot(locale, snapshotFromCache(effective, 'ready'));
     runLogger.log('Changelog cache is still fresh, skipping fetch');
@@ -553,6 +582,9 @@ async function fetchChangelogInternal(
  * Called after a successful auto-update so the user sees the new release notes
  * immediately without waiting for the 4-hour cache to expire.
  */
+// TTL の確認を省略し、変更履歴のキャッシュを強制的に更新する。
+// 自動更新が成功した直後に呼ぶ。利用者はキャッシュの有効期限で
+// ある 4 時間を待たず、新しいリリースノートを読める。
 export async function refreshChangelog(
   locale: UiLocale = 'en',
   url: string = getChangelogUrl(locale),
@@ -561,6 +593,7 @@ export async function refreshChangelog(
 }
 
 // ── Parser ─────────────────────────────────────────────────────────────────
+// ── 解析 ─────────────────────────────────────────────────────────────────
 
 /**
  * Parse changelog markdown into version entries.
@@ -576,6 +609,9 @@ export async function refreshChangelog(
  *
  * Version sections are identified by their CLI heading.
  */
+// 変更履歴の Markdown を解析し、バージョン別のエントリーに分ける。
+// 想定する形式は次のとおり。
+// 各バージョンの節は、CLI の見出しで識別する。
 export function parseChangelog(content: string): VersionEntry[] {
   const entries: VersionEntry[] = [];
   const lines = content.split(/\r?\n/);
@@ -586,6 +622,7 @@ export function parseChangelog(content: string): VersionEntry[] {
   for (const line of lines) {
     if (line.startsWith('## CLI ')) {
       // Save the previous version entry
+      // 直前のバージョンのエントリーを保存する。
       if (currentVersion !== null) {
         entries.push({
           version: currentVersion,
@@ -600,6 +637,7 @@ export function parseChangelog(content: string): VersionEntry[] {
   }
 
   // Don't forget the last version entry
+  // 末尾のバージョンのエントリーも保存する。
   if (currentVersion !== null) {
     entries.push({
       version: currentVersion,
@@ -611,10 +649,12 @@ export function parseChangelog(content: string): VersionEntry[] {
 }
 
 // ── Public API ─────────────────────────────────────────────────────────────
+// ── 公開 API ─────────────────────────────────────────────────────────────
 
 /**
  * Subscribe to changelog changes in the current process.
  */
+// 現在のプロセス内で変更履歴の更新を購読する。
 export function subscribeChangelog(listener: ChangelogListener): () => void {
   listeners.add(listener);
   return () => {
@@ -623,6 +663,7 @@ export function subscribeChangelog(listener: ChangelogListener): () => void {
 }
 
 /** Return the referentially stable changelog snapshot for React consumers. */
+// React から参照できる変更履歴のスナップショットを返す。内容が変わらない限り、同じオブジェクトを返す。
 export function getChangelogSnapshot(
   locale: UiLocale = 'en',
 ): ChangelogSnapshot {
@@ -633,11 +674,14 @@ export function getChangelogSnapshot(
  * Load version entries from the current process snapshot.
  * Returns an empty array if no cache exists yet.
  */
+// 現在のプロセスのスナップショットから、バージョンごとのエントリーを読む。
+// キャッシュがまだなければ空の配列を返す。
 export function loadCachedVersionEntries(): VersionEntry[] {
   return [...getChangelogSnapshot('en').entries];
 }
 
 /** Reset module state between tests that use different cache directories. */
+// 異なるキャッシュディレクトリを使うテストの間で、モジュールの状態を初期化する。
 export function _resetChangelogSnapshotForTest(): void {
   cacheByLocale = undefined;
   snapshots.clear();

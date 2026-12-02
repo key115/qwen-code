@@ -23,6 +23,7 @@ import { useTerminalTheme } from './useTerminalTheme.js';
 import { useThemeRevision } from './useThemeRevision.js';
 
 // The shared test alias drops styles; color assertions need the real tokenizer.
+// 共有のテスト用エイリアスでは装飾が落ちるため、色の検証には実際のトークナイザーが必要です。
 vi.mock('@alcalzone/ansi-tokenize', async () => {
   const { createRequire } = await import('node:module');
   const { pathToFileURL } = await import('node:url');
@@ -107,6 +108,7 @@ describe('terminal theme rendering', () => {
     try {
       await act(async () => {
         // Finish Ink's startup capability batch before sending a color query.
+        // 色を問い合わせる前に、Ink の起動時の機能問い合わせをひととおり完了させます。
         view.stdin.write('\x1b[?1;2c');
         view.stdin.write('keep my draft');
       });

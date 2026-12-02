@@ -331,6 +331,8 @@ class ExternalWorkspaceMaterializationTest {
             assertThat(registry.findReadable("tenant", "owner", "workspace").canCreateSession()).isTrue();
             // version-1 external-files: the read must accept the widened shape, and still refuse
             // a version-1 child (parent set) — both directions of the widened predicate.
+            // バージョン1の external-files。読み取りは拡張した形式を受け付ける一方、親を設定したバージョン
+            // 1の子は引き続き拒否する。広げた条件を両方向で検証する。
             {
                 var admitted = transaction.execute(status -> sessions.insertWorkspaceSessionCommand(
                         SessionCreationCommand.builder()
@@ -710,6 +712,8 @@ class ExternalWorkspaceMaterializationTest {
         conflict(() -> store.materialize("tenant", "workspace", "Name", "owner", "key"), "external_workspace_conflict");
         // R23-1: a field-type drift the strict shared decoder refuses must not
         // be scalar-coerced into a committed ACTIVE Workspace here.
+        // R23-1。厳密な共通デコーダーが拒否するフィールド型の不一致をスカラー型に強制変換し、ここで
+        // ACTIVE な Workspace としてコミットしてはならない。
         for (String drifted : List.of("\"registrationRevision\":\"1\"", "\"registrationRevision\":1.0")) {
             jdbc.update("UPDATE ma_storage SET registration_json = ?",
                     registration.replace("\"registrationRevision\":1", drifted));
@@ -718,6 +722,8 @@ class ExternalWorkspaceMaterializationTest {
         jdbc.update("UPDATE ma_storage SET registration_json = ?", registration);
         // An unreadable stored registration is a permanent ownership refusal
         // (409), not a malformed-request 400 from the decode exception.
+        // 保存済みの登録を読めない場合は永続的な所有権の拒否（409）とする。復号例外に由来する不正
+        // リクエストの 400 にはしない。
         for (String malformed : List.of("not-json", "{\"kind\":\"ephemeral\"}")) {
             jdbc.update("UPDATE ma_storage SET registration_json = ?", malformed);
             conflict(() -> store.materialize("tenant", "workspace", "Name", "owner", "key"), "external_workspace_conflict");

@@ -104,6 +104,8 @@ class HostedPublicWorkspaceIT {
     private final List<JsonNode> modelRequests = new CopyOnWriteArrayList<>();
     private final AtomicReference<Throwable> modelFailure = new AtomicReference<>();
     // Holds the model reply to a G0_CANCEL prompt so the test can cancel a running Turn.
+    // G0_CANCEL プロンプトに対するモデルの応答を保留し、テストから実行中の Turn をキャンセルできるよう
+    // にする。
     private volatile CountDownLatch heldReply = new CountDownLatch(1);
     @TempDir(cleanup = CleanupMode.ON_SUCCESS)
     private Path temporary;
@@ -119,8 +121,12 @@ class HostedPublicWorkspaceIT {
     private boolean pullQuestion;
     private boolean dropPullClaim;
     // B polls without being in Java's pool configuration, so only its poll reaches it.
+    // B は Java のプール設定に登録されずにポーリングする。B に到達する経路は B 自身のポーリングだけで
+    // ある。
     private boolean pullOutOfPool;
     // New Sessions are placed by claim; B polls each Java replica in turn, so either can dispatch the first Turn.
+    // 新しい Session の配置は取得要求で決まる。B が各 Java レプリカを順番にポーリングするため、最初の
+    // Turn はどちらからでもディスパッチできる。
     private boolean firstPlacement;
     private final AtomicInteger successorPolls = new AtomicInteger();
     private final Set<Integer> successorPollTargets = ConcurrentHashMap.newKeySet();
@@ -173,6 +179,8 @@ class HostedPublicWorkspaceIT {
     private final java.util.Set<String> answered = new java.util.HashSet<>();
     // Sessions whose first approval was answered by the operator who is not
     // the Session owner, proving R1's second-operator handoff.
+    // Session 所有者ではないオペレーターが最初の承認に応答した Session。R1 の二人目のオペレーターへの
+    // 引き継ぎを確認する。
     private final java.util.Set<String> operatorAnswered = new java.util.HashSet<>();
     private final java.util.Set<String> fixedAnswered = new java.util.HashSet<>();
 
@@ -341,6 +349,8 @@ class HostedPublicWorkspaceIT {
         pullQuestion = true;
         pullOutOfPool = true;
         // The first claim reply is lost, so the claim is built twice: on each Java replica, for a poller neither knew.
+        // 最初の取得応答が失われたため、どちらの Java レプリカにも知られていなかったポーリング側のため
+        // に、取得処理を各レプリカで一度ずつ、計 2 回構成する。
         dropPullClaim = true;
         approvals = true;
         shell = true;
@@ -406,6 +416,7 @@ class HostedPublicWorkspaceIT {
         assertThat(reofferedPullClaim.get().path("placementEpoch")).isEqualTo(claim.path("placementEpoch"));
         assertThat(reofferedPullClaim.get().path("reservedUntil")).isEqualTo(claim.path("reservedUntil"));
         // Java has no address for B: the decision and the Turn's events travelled through its poll.
+        // Java には B のアドレスがない。判定結果も Turn のイベントも B のポーリングを経由した。
         var items = jdbc.queryForList("SELECT method, path, state, reply_status FROM ma_harness_request"
                 + " WHERE tenant_id = ? AND session_id = ?", tenant, session);
         assertThat(items).anySatisfy(item -> {
@@ -419,6 +430,7 @@ class HostedPublicWorkspaceIT {
                         null, "actor", 200).toString()).contains("G0_USER_QUESTION_DONE"));
 
         // Drop a cancel before it reaches B, then drop B's reply to the retried cancel.
+        // B に届く前にキャンセル要求を一度破棄し、その再試行では B からの応答を破棄する。
         int beforeCancel = modelRequests.size();
         String heldTurn = request("POST", route + "/events", Map.of("type", "agent.session.input.message",
                 "input", List.of(Map.of("type", "input_text", "text", "G0_CANCEL"))),
@@ -463,6 +475,8 @@ class HostedPublicWorkspaceIT {
         register("workspace-0", "storage-0");
         int replicaPort = pullReplica.getWebServer().getPort();
         // A Java replica places a new Session by claim only once B, the one poller with a free slot, has polled it.
+        // 空きスロットを持つ唯一のポーリング側 B が Java レプリカに問い合わせた後に限り、そのレプリカが
+        // 取得要求を通じて新しい Session を配置する。
         await().atMost(Duration.ofSeconds(60)).untilAsserted(() -> {
             assertThat(modelFailure.get()).isNull();
             assertThat(successorPollTargets).containsExactlyInAnyOrder(port, replicaPort);
@@ -491,6 +505,8 @@ class HostedPublicWorkspaceIT {
         assertThat(claim.path("placementEpoch").asLong()).isEqualTo(1);
         assertThat(claim.path("load").isNull()).isTrue();
         // The create reached B only through its poll, and the Turn's events came back through ingest.
+        // 作成要求が B に届いた経路は B 自身のポーリングだけであり、Turn のイベントは ingest を経由して
+        // 戻った。
         assertThat(jdbc.queryForList("SELECT path FROM ma_harness_request WHERE tenant_id = ? AND session_id = ?"
                 + " AND state = 'ANSWERED'", String.class, tenant, session)).contains("/session");
         assertThat(directPullSessionCalls).isEmpty();
@@ -870,6 +886,7 @@ class HostedPublicWorkspaceIT {
         request("POST", "/v1/agents/sessions/" + parent + "/events", cancel, "stop-public-child", "actor", 202);
         request("POST", "/v1/agents/sessions/" + parent + "/events", cancel, "stop-public-child", "actor", 202);
         // Recovery may wait for the old writer lease and one full retry backoff.
+        // 復旧では、旧書き込み側のリース失効と、再試行バックオフ一回分の経過を待つ場合がある。
         await().atMost(Duration.ofSeconds(150)).untilAsserted(() -> {
             assertThat(jdbc.queryForObject("SELECT status FROM ma_turn WHERE tenant_id=? AND session_id=? AND turn_id=?",
                     String.class, tenant, parent, turn)).isEqualTo("CANCELLED");
@@ -1009,6 +1026,9 @@ class HostedPublicWorkspaceIT {
         // Two sessions (one per mounted workspace) each had their first
         // approval answered by the non-owner OPERATOR — pin the handoff,
         // or the responder ternary can collapse to the owner unnoticed.
+        // マウント済み Workspace ごとに一件、合計二つの Session について、最初の承認に所有者ではない
+        // OPERATOR が応答したことを示す。これを確認しないと応答者を選ぶ条件が常に所有者を選んでも気付け
+        // ない。
         assertThat(operatorAnswered).hasSize(2);
     }
 
@@ -1937,6 +1957,7 @@ class HostedPublicWorkspaceIT {
                     Map.of("type", "agent.session.cancel", "turn_id", turn), "cancel", "actor", 202);
             case "expiry" -> {
                 // The dispatch scan picks up the sealed Turn when the Action expires.
+                // Action が期限切れになると、ディスパッチの走査が封印済みの Turn を拾う。
             }
             default -> throw new AssertionError(outcome);
         }
@@ -2127,6 +2148,8 @@ class HostedPublicWorkspaceIT {
                     connectorOwning(connector), "client");
             // The third request is counted before its handler finishes; wait for the
             // producer's prompt and all receipt handlers before taking final evidence.
+            // 三つ目の要求の件数はハンドラーの完了前に増える。最終的な証跡を採取するのは、
+            // 生成側のプロンプトとすべての受領処理が完了した後にする。
             await().atMost(Duration.ofSeconds(15)).failFast(() -> {
                 if (modelFailure.get() != null) {
                     throw new AssertionError("Fault fixture failed", modelFailure.get());
@@ -2285,6 +2308,7 @@ class HostedPublicWorkspaceIT {
                 "legacy-cwd-create", "actor", 202).path("id").asText();
         awaitTurn(session, null, "child", roots.get(0));
         // A durable Turn result can precede the Runtime's confirmed release.
+        // Turn の結果が永続化されてから Runtime の解放が確認されるまでに時間差があり得る。
         await().atMost(Duration.ofSeconds(35)).untilAsserted(() ->
                 assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_runtime_session"
                         + " WHERE tenant_id = ? AND harness_session_id = ?"
@@ -2330,6 +2354,8 @@ class HostedPublicWorkspaceIT {
     // Waits a Turn out to COMPLETED with the same diagnostics the sibling
     // flows dump on failure, and pins the directory it was supposed to
     // write in — the pivot evidence for the later Turn.
+    // 関連ケースと同じ診断を失敗時に出力しながら、Turn が COMPLETED になるまで待つ。続くターンの検証で
+    // 基準となる、書き込み先のディレクトリも確かめる。
     private void awaitTurn(String session, String turnId, String cwd,
             Path workspaceRoot) throws Exception {
         await().atMost(Duration.ofSeconds(35)).failFast(() -> {
@@ -2389,6 +2415,7 @@ class HostedPublicWorkspaceIT {
         for (Path root : roots) {
             Files.createDirectory(root.resolve("child"));
             // Keep initialized-root mtime distinct from birth time without relying on sleeps.
+            // sleep に頼らず、初期化済みルートの更新時刻と作成時刻を区別できるようにする。
             Files.setLastModifiedTime(root, FileTime.fromMillis(1));
         }
         int harnessPort;
@@ -2413,6 +2440,7 @@ class HostedPublicWorkspaceIT {
                 if (pullQuestion) {
                     storeRelay.createContext(WORK_POLL, this::relayWorkPoll);
                     // A holder answers the requests its poll delivered on the same work URL.
+                    // 保持者は、自身のポーリングで届いた要求に対して同じ作業 URL で応答する。
                     storeRelay.createContext(WORK_REPLY, this::relayWorkReply);
                 }
                 storeRelay.start();
@@ -2441,6 +2469,7 @@ class HostedPublicWorkspaceIT {
         startSpring(cli, roots, pushPort);
         if (pullQuestion) {
             // Both embedded Brokers run on this host and recover the same local Worker.
+            // 両方の組み込み Broker がこのホスト上で動作し、同じローカル Worker を復旧する。
             pullReplica = startControlPlane(cli, roots, pushPort, 0, temporary.resolve("broker"), null);
         }
         startHarness(cli, harnessPort, brokerPort);
@@ -2476,6 +2505,7 @@ class HostedPublicWorkspaceIT {
                 String status = jdbc.queryForObject("SELECT status FROM ma_turn WHERE session_id = ?",
                         String.class, session);
                 // Diagnostics are built only when the Turn has failed, not on every poll.
+                // 診断情報の作成は Turn が失敗した場合に限り、ポーリングのたびには作成しない。
                 if ("FAILED".equals(status)) {
                     throw new AssertionError(String.format("Turn failed. Turn: %s; events: %s; model requests: %s;"
                                     + " Harness: %s",
@@ -2531,18 +2561,23 @@ class HostedPublicWorkspaceIT {
             // creator-keyed execution facts hold: a READER keeps the 403
             // refusal, and the owner's second Turn runs the file tools
             // again because the owner also holds OPERATOR.
+            // 後続の Turn には OPERATOR ロールと、Session 作成者に基づく実行条件の成立が必要である。
+            // READER は引き続き 403 で拒否される。所有者自身も OPERATOR を持つため、その二つ目の Turn
+            // で再びファイルツールを実行できる。
             Map<String, Object> later = Map.of("type", "agent.session.input.message", "input",
                     List.of(Map.of("type", "input_text", "text", "G0_AGAIN")));
             assertThat(request("POST", "/v1/agents/sessions/" + session + "/events", later,
                     "reader-later-" + workspace, "reader", 403).path("error").path("code").asText())
                     .isEqualTo("session_operation_forbidden");
             // WebShell advertises the same rule, per caller.
+            // WebShell も同じ規則を呼び出し元ごとに示す。
             for (String caller : List.of("actor", "reader")) {
                 assertThat(request("POST", "/api/agent/web-shell/v1/sessions/get", Map.of("sessionId", session),
                         null, caller, 200).path("capabilities").path("workspaceTurns").asBoolean())
                         .as(caller).isEqualTo("actor".equals(caller));
             }
             // Only the later Turn can restore this; the initial Turn asserted "after" above.
+            // 上では最初の Turn が after を確認したため、この状態を復元できるのは後続の Turn だけである。
             Files.writeString(roots.get(index).resolve("child/proof.txt"), "x");
             String laterTurn = request("POST", "/v1/agents/sessions/" + session + "/events", later,
                     "later-" + workspace, "actor", 202).path("turn_id").asText();
@@ -2571,12 +2606,17 @@ class HostedPublicWorkspaceIT {
             // The cancel and rename probes below keep a held model reply, so they stay in
             // the files run to fit the method timeout; the approvals run has already pinned
             // that a later Turn under approval-mode=default is admitted and completes.
+            // 後続のキャンセルと改名の検査はモデルの応答を保留するため、メソッドのタイムアウトに収められる
+            // ファイル用の実行に残す。承認用の実行では、approval-mode=default の後続 Turn が受け入れられ
+            // 完了することをすでに確認した。
             if (approvals) {
                 continue;
             }
 
             // An OPERATOR can cancel a running later Turn; the Hosted Harness aborts it before
             // any tool runs. The READER keeps the refusal.
+            // OPERATOR は実行中の後続 Turn をキャンセルでき、Hosted Harness はツールの実行前に中断する。
+            // READER に対する拒否は維持する。
             int beforeCancel = modelRequests.size();
             Map<String, Object> hold = Map.of("type", "agent.session.input.message", "input",
                     List.of(Map.of("type", "input_text", "text", "G0_CANCEL")));
@@ -2598,6 +2638,7 @@ class HostedPublicWorkspaceIT {
                     Long.class, session)).isEqualTo(executions * 2);
 
             // Any OPERATOR may rename the bound Session; the READER keeps the refusal.
+            // 紐付け済み Session の改名はすべての OPERATOR に許可する。READER は引き続き拒否する。
             Map<String, Object> rename = Map.of("title", "Renamed " + workspace);
             assertThat(request("PATCH", "/v1/agents/sessions/" + session, rename, "reader-rename-" + workspace,
                     "reader", 403).path("error").path("code").asText()).isEqualTo("session_operation_forbidden");
@@ -2608,6 +2649,9 @@ class HostedPublicWorkspaceIT {
             // submitter admission: submit, cancel and rename all answer
             // session_operation_forbidden, nothing new executes, and no
             // PENDING command row is left behind.
+            // ロールが READER に下がった所有者は読み取り権限を維持するが、送信系の操作は受け入れられない。
+            // 送信、キャンセル、改名はいずれも session_operation_forbidden を返し、新規実行も PENDING
+            // のコマンド行も残らない。
             jdbc.update("UPDATE ma_workspace_access SET role = 'READER'"
                     + " WHERE tenant_id = ? AND workspace_id = ? AND actor_id = ?",
                     tenant, workspace, "actor".getBytes(StandardCharsets.UTF_8));
@@ -2631,6 +2675,9 @@ class HostedPublicWorkspaceIT {
             // With the running Turn settled, revoking the creator's grant hides the
             // bound Session from every later-Turn path: submit, cancel and rename all fall
             // through to the legacy gate and answer session_not_found.
+            // 進行中の Turn が確定した後で作成者の権限を取り消すと、後続の Turn が使うすべての経路で紐付け
+            // 済み Session が見えなくなる。送信、キャンセル、改名はいずれも従来の検査を経て
+            // session_not_found を返す。
             jdbc.update("DELETE FROM ma_workspace_access"
                     + " WHERE tenant_id = ? AND workspace_id = ? AND actor_id = ?",
                     tenant, workspace, "actor".getBytes(StandardCharsets.UTF_8));
@@ -2653,6 +2700,10 @@ class HostedPublicWorkspaceIT {
             // OPERATOR, so the creator-keyed execution facts hold. The pivot
             // reset makes the bound directory the only place this Turn can
             // write, or the decoy's default would pass unnoticed.
+            // 許可範囲の拡張を端から端まで検証する。作成者が OPERATOR を維持して実行条件を満たしていれば、
+            // Session 作成者以外の Workspace の OPERATOR が後続 Turn を送信して実際に実行し、
+            // さらにキャンセルや改名もできる。書き込み基準点をリセットして紐付け先ディレクトリだけに書ける
+            // 状態とし、おとり側の既定ディレクトリが使われても見逃さないようにする。
             Files.writeString(roots.get(index).resolve("child/proof.txt"), "x");
             int beforeOperator = modelRequests.size();
             String operatorTurn = request("POST", "/v1/agents/sessions/" + session + "/events", later,
@@ -2702,6 +2753,9 @@ class HostedPublicWorkspaceIT {
             // refused synchronously with the family's domain 409 — no
             // command row, no model request, no tool execution, instead of
             // a 202 that could only fail asynchronously.
+            // 受け入れ時には作成者に基づく実行条件も確認する。作成者だけの権限を下げると、二人目の
+            // OPERATOR の送信は同期的にこの操作群の 409 で拒否される。コマンド行、モデル要求、ツール実行は
+            // 発生せず、非同期の失敗が確実な操作に 202 を返すこともない。
             long pendingBefore = jdbc.queryForObject("SELECT COUNT(*) FROM ma_request_receipt"
                     + " WHERE namespace = 'SESSION_COMMAND' AND tenant_id = ? AND state = 'PENDING'", Long.class, tenant);
             long execBefore = jdbc.queryForObject("SELECT COUNT(*) FROM ma_tool_execution"
@@ -2709,6 +2763,8 @@ class HostedPublicWorkspaceIT {
             int modelsBefore = modelRequests.size();
             // A held Turn started while the creator was OPERATOR; after the
             // demotion it is what the cancel exemption must abort.
+            // 作成者が OPERATOR だった時点で開始した Turn を保留しておく。権限を下げた後、この Turn
+            // がキャンセルの例外規則による中断対象になる。
             int beforeExemptHold = modelRequests.size();
             String exemptHeld = request("POST", "/v1/agents/sessions/" + session + "/events", hold,
                     "operator2-exempt-hold-" + workspace, "operator2", 202).path("turn_id").asText();
@@ -2722,6 +2778,8 @@ class HostedPublicWorkspaceIT {
             // Cancellation needs role and shape alone: even with the
             // creator-keyed facts failed, the operator still aborts the
             // running Turn.
+            // キャンセルに必要なのは呼び出し元のロールと対象の形式だけである。作成者に基づく実行条件を満た
+            // せなくなった後も、オペレーターは進行中の Turn を中断できる。
             request("POST", "/v1/agents/sessions/" + session + "/events",
                     Map.of("type", "agent.session.cancel", "turn_id", exemptHeld),
                     "operator2-exempt-cancel-" + workspace, "operator2", 202);
@@ -2737,6 +2795,8 @@ class HostedPublicWorkspaceIT {
                     Long.class, session)).isEqualTo(execBefore);
             // The held Turn accounts for the one request after the
             // snapshot; the refused submit must have added none itself.
+            // スナップショット後の一件の要求は保留した Turn に由来する。拒否された送信によって新たな要求は
+            // 増えてはいけない。
             assertThat(modelRequests).hasSize(modelsBefore + 1);
             jdbc.update("UPDATE ma_workspace_access SET role = 'OPERATOR'"
                     + " WHERE tenant_id = ? AND workspace_id = ? AND actor_id = ?",
@@ -2755,6 +2815,7 @@ class HostedPublicWorkspaceIT {
         Map<String, Object> unsupportedAgent = new java.util.LinkedHashMap<>(denied);
         unsupportedAgent.put("agent_id", "another-agent");
         // D8b: only qwen-code or a stored definition's agent may be admitted.
+        // D8b。受け入れられるのは qwen-code または保存済み定義が指定するエージェントだけである。
         assertThat(request("POST", "/v1/agents/sessions", unsupportedAgent, "unsupported-agent", "actor", 404)
                 .path("error").path("code").asText()).isEqualTo("agent_not_found");
         Map<String, Object> unknown = new java.util.LinkedHashMap<>(denied);
@@ -2966,12 +3027,17 @@ class HostedPublicWorkspaceIT {
                         + " VALUES (?, ?, ?, 'OPERATOR')", tenant, workspace, "actor".getBytes(StandardCharsets.UTF_8));
         // The reader grant exists in both runs so the later-Turn block can also run under
         // approval-mode=default without colliding with the access table's primary key.
+        // 二つの実行の両方に読み取り権限を用意する。これでアクセス表の主キーと競合せず、
+        // approval-mode=default の場合にも後続 Turn を検証できる。
         jdbc.update("INSERT INTO ma_workspace_access (tenant_id, workspace_id, actor_id, role)"
                         + " VALUES (?, ?, ?, 'READER')", tenant, workspace, "reader".getBytes(StandardCharsets.UTF_8));
         // R1's second operator, in both runs: in the approvals run they answer
         // a pending approval; in the files run they drive a later Turn, a
         // cancel and a rename, and their widened then re-blocked submits
         // pin the creator-keyed execution facts.
+        // R1 の二人目のオペレーターを両方の実行に用意する。承認用の実行では保留中の承認に応答し、
+        // ファイル用の実行では後続 Turn、キャンセル、改名を行う。許可範囲の拡張後に送信が成功し、
+        // その後再び拒否されることから、作成者に基づく実行条件を確認する。
         jdbc.update("INSERT INTO ma_workspace_access (tenant_id, workspace_id, actor_id, role)"
                         + " VALUES (?, ?, ?, 'OPERATOR')", tenant, workspace,
                 "operator2".getBytes(StandardCharsets.UTF_8));
@@ -2982,6 +3048,7 @@ class HostedPublicWorkspaceIT {
             doAnswerActions(session, web);
         } catch (AssertionError error) {
             // untilAsserted must not retry a one-shot response after its ID is deduped.
+            // 一度だけ返る応答の ID を重複排除した後で、untilAsserted にその応答を再試行させてはいけない。
             throw new IllegalStateException("Action response fixture failed", error);
         }
     }
@@ -3008,10 +3075,14 @@ class HostedPublicWorkspaceIT {
                     "requestId", "d6b-action", "response", response) : response;
             assertThat(request("POST", route, body, id, "reader", 403).at("/error/code").asText()).isEqualTo("action_forbidden");
             // The live Harness retains this approval while the dispatcher's attachment cache is cold.
+            // ディスパッチャーの接続キャッシュが空の間も、稼働中の Harness はこの承認要求を保持している。
             attachmentsOf(spring.getBean(HarnessConnector.class)).clear();
             // Files sessions answer the first approval as a second OPERATOR
             // (R1's handoff) and the rest as the owner. A Shell answer runs
             // a command, so only the recorded owner may answer it.
+            // ファイルを扱う Session の最初の承認には R1 で引き継ぐ二人目の OPERATOR が応答し、
+            // 以降は所有者が応答する。Shell の承認は実際のコマンド実行につながるため、応答できるのは記録さ
+            // れた所有者だけである。
             String responder = !shell && fixedAnswered.add(session) ? "operator2" : "actor";
             if ("operator2".equals(responder)) {
                 operatorAnswered.add(session);
@@ -3157,6 +3228,9 @@ class HostedPublicWorkspaceIT {
             // Count only this Turn's tool results, after the latest fixture prompt, so a later
             // Turn in the same Session runs the same write, edit and read sequence. Other user
             // messages the Harness may add do not restart the count.
+            // この Turn のツール結果だけを、直近のフィクスチャーのプロンプトより後で数える。同じ Session
+            // の後続 Turn でも同じ書き込み・編集・読み取りの順序を実行できる。Harness が加える他の
+            // ユーザーメッセージで件数をリセットしない。
             List<JsonNode> results = new ArrayList<>();
             AtomicReference<String> prompt = new AtomicReference<>("");
             body.path("messages").forEach(message -> {
@@ -3172,6 +3246,8 @@ class HostedPublicWorkspaceIT {
             if (prompt.get().contains("G0_CANCEL")) {
                 // Reply with nothing until the test has cancelled the Turn; the Harness has
                 // aborted this request by then, so there is no response to write.
+                // テストが Turn をキャンセルするまで応答を保留する。その時点では Harness が要求を中断済み
+                // なので、書き込む応答はない。
                 heldReply.await(60, TimeUnit.SECONDS);
                 return;
             }
@@ -3459,6 +3535,8 @@ class HostedPublicWorkspaceIT {
         }
         // P1.1 can also reach the freshly placed member by push. Keep that
         // load out until the poller has consumed the reservation itself.
+        // P1.1 では新たに配置したメンバーにプッシュで到達する場合もある。ポーリング側が予約を自分で消費
+        // するまで、そのロードを行わせない。
         String session = request.substring("POST /session/".length(), request.indexOf("/load"));
         await().atMost(Duration.ofSeconds(12)).until(() -> jdbc.queryForObject("""
                 SELECT COUNT(*) FROM ma_session WHERE tenant_id = ? AND session_id = ?
@@ -3472,10 +3550,12 @@ class HostedPublicWorkspaceIT {
             boolean successor = "pool-b".equals(poll.path("instanceId").asText());
             if (!successor) {
                 // Keep A accepting push calls while making B the only poller with a free slot.
+                // A はプッシュ要求を受け入れ続け、空きスロットを持つポーリング側は B だけにする。
                 assertThat(poll.path("instanceId").asText()).isEqualTo("pool-a");
                 poll.put("freeSlots", 0);
             }
             // After dropping B's reply, send its retry to the other Java replica.
+            // B の応答を破棄した後、再試行をもう一方の Java レプリカへ送る。
             boolean retryLostClaim = dropPullClaim && firstPullClaim.get() != null;
             int replicaPort = pullReplica.getWebServer().getPort();
             int targetPort = !successor ? port : firstPlacement
@@ -3499,6 +3579,7 @@ class HostedPublicWorkspaceIT {
                 if (firstPullClaim.compareAndSet(null, claim)) {
                     if (dropPullClaim) {
                         // Discard the committed reservation's reply before B can load it.
+                        // コミット済みの予約の応答を、B がそれをロードする前に破棄する。
                         assertThat(jdbc.queryForObject("""
                                 SELECT harness_claim_reserved_until FROM ma_session
                                 WHERE tenant_id = ? AND session_id = ?
@@ -3582,6 +3663,7 @@ class HostedPublicWorkspaceIT {
                 for (JsonNode event : fields.path("events")) {
                     if ("turn_complete".equals(event.path("type").asText())) {
                         // Withhold the terminal so Java retries the cancel despite the lost route reply.
+                        // 終端結果を保留し、ルートの応答消失後も Java がキャンセルを再試行するようにする。
                         assertThat(cancelReplyRetried.await(15, TimeUnit.SECONDS)).isTrue();
                         break;
                     }
@@ -3675,6 +3757,7 @@ class HostedPublicWorkspaceIT {
     }
 
     // Every creation refusal here shares one declared code; the fixture, not the code, selects the branch.
+    // この箇所の作成拒否にはすべて同じ宣言済みコードを使う。どの分岐かはフィクスチャーの条件で決まる。
     private static void assertUnavailable(JsonNode refusal) {
         assertThat(refusal.path("error").path("code").asText()).isEqualTo("workspace_unavailable");
     }

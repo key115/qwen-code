@@ -16,6 +16,9 @@ import static com.alibaba.qwen.code.runtimebroker.persistence.JdbcToolExecutionR
 /**
  * The row codec of the Tool execution ledger: column writes, row mapping,
  * JSON codecs and the candidate/replacement identity guards.
+ *
+ * ツール実行台帳の行コーデック。列への書き込み、行のマッピング、JSON の変換と、候補行および置き
+ * 換え行の識別情報の検査を担う。
  */
 final class ToolExecutionRows {
     private ToolExecutionRows() {

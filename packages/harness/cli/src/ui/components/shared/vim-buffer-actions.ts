@@ -93,6 +93,8 @@ export type VimAction = Extract<
  * Find the Nth occurrence of `char` in `codePoints`, starting at `start` and
  * stepping by `direction` (+1 forward, -1 backward). Returns the index or -1.
  */
+// codePoints 内で start から direction の方向（＋1 は先、−1 は手前）に探し、char が N 回目に現れる添字を返す。
+// 見つからなければ −1。
 function findCharInLine(
   codePoints: string[],
   char: string,
@@ -124,6 +126,9 @@ function findCharInLine(
  * invariant. Change actions must NOT use this — they immediately enter INSERT
  * mode where the cursor is allowed to sit at the end of the line.
  */
+// ノーマルモードのカーソルは行の最後の文字を越えた位置に置けない。
+// 削除後も同じモードに留まる操作では、この関数でその制約を守る。
+// 変更操作は直後に挿入モードに入り、末尾の文字の後にもカーソルを置けるので使わない。
 function clampNormalCursor(state: TextBufferState): TextBufferState {
   const line = state.lines[state.cursorRow] || '';
   const len = cpLen(line);
@@ -133,6 +138,7 @@ function clampNormalCursor(state: TextBufferState): TextBufferState {
 }
 
 /** Extract the text that will be removed by a delete/yank operation. */
+// 削除またはヤンクの操作で取り出すテキストを求める。
 function extractRange(
   lines: string[],
   startRow: number,
@@ -182,14 +188,17 @@ export function handleVimAction(
           endCol = nextWord.col;
         } else {
           // No more words. Check if we can delete to the end of the current word.
+          // 後続の単語がないので、現在の単語の末尾まで削除できるかを調べる。
           const currentLine = lines[endRow] || '';
           const wordEnd = findWordEndInLine(currentLine, endCol);
 
           if (wordEnd !== null) {
             // Found word end, delete up to (and including) it
+            // 単語の末尾が見つかったので、その文字まで含めて削除する。
             endCol = wordEnd + 1;
           }
           // If wordEnd is null, we are likely on trailing whitespace, so do nothing.
+          // wordEnd が null なら行末の空白上にいると考え、何もしない。
           break;
         }
       }
@@ -240,6 +249,7 @@ export function handleVimAction(
           endCol = nextWord.col;
         } else {
           // No more words. Check if we can delete to the end of the current big word.
+          // 後続の空白区切りの語がないので、現在の語の末尾まで削除できるかを調べる。
           const currentLine = lines[endRow] || '';
           const wordEnd = findBigWordEndInLine(currentLine, endCol);
 
@@ -350,8 +360,9 @@ export function handleVimAction(
         const wordEnd = findNextWordAcrossLines(lines, row, col, false);
         if (wordEnd) {
           endRow = wordEnd.row;
-          endCol = wordEnd.col + 1; // Include the character at word end
+          endCol = wordEnd.col + 1; // Include the character at word end（単語の末尾の文字も含める。）
           // For next iteration, move to start of next word
+          // 次の反復に備えて、次の単語の先頭へ移動する。
           if (i < count - 1) {
             const nextWord = findNextWordAcrossLines(
               lines,
@@ -363,7 +374,7 @@ export function handleVimAction(
               row = nextWord.row;
               col = nextWord.col;
             } else {
-              break; // No more words
+              break; // No more words（後続の単語はない。）
             }
           }
         } else {
@@ -372,6 +383,7 @@ export function handleVimAction(
       }
 
       // Ensure we don't go past the end of the last line
+      // 最終行の末尾を越えないようにする。
       if (endRow < lines.length) {
         const lineLen = cpLen(lines[endRow] || '');
         endCol = Math.min(endCol, lineLen);
@@ -417,8 +429,9 @@ export function handleVimAction(
         const wordEnd = findNextBigWordAcrossLines(lines, row, col, false);
         if (wordEnd) {
           endRow = wordEnd.row;
-          endCol = wordEnd.col + 1; // Include the character at word end
+          endCol = wordEnd.col + 1; // Include the character at word end（単語の末尾の文字も含める。）
           // For next iteration, move to start of next word
+          // 次の反復に備えて、次の単語の先頭へ移動する。
           if (i < count - 1) {
             const nextWord = findNextBigWordAcrossLines(
               lines,
@@ -430,7 +443,7 @@ export function handleVimAction(
               row = nextWord.row;
               col = nextWord.col;
             } else {
-              break; // No more words
+              break; // No more words（後続の単語はない。）
             }
           }
         } else {
@@ -439,6 +452,7 @@ export function handleVimAction(
       }
 
       // Ensure we don't go past the end of the last line
+      // 最終行の末尾を越えないようにする。
       if (endRow < lines.length) {
         const lineLen = cpLen(lines[endRow] || '');
         endCol = Math.min(endCol, lineLen);
@@ -485,6 +499,8 @@ export function handleVimAction(
       if (totalLines === 1 || linesToDelete >= totalLines) {
         // If there's only one line, or we're deleting all remaining lines,
         // clear the content but keep one empty line (text editors should never be completely empty)
+        // もともと1行だけの場合や、残りの行をすべて削除する場合は、内容を消して空行を1つ残す。
+        // テキストエディターには常に少なくとも1行あるようにする。
         const nextState = detachExpandedPaste(pushUndo(state));
         return {
           ...nextState,
@@ -501,8 +517,9 @@ export function handleVimAction(
       newLines.splice(cursorRow, linesToDelete);
 
       // Adjust cursor position
+      // カーソル位置を調整する。
       const newCursorRow = Math.min(cursorRow, newLines.length - 1);
-      const newCursorCol = 0; // Vim places cursor at beginning of line after dd
+      const newCursorCol = 0; // Vim places cursor at beginning of line after dd（Vim は dd の後にカーソルを行頭に置く。）
 
       return {
         ...nextState,
@@ -550,6 +567,7 @@ export function handleVimAction(
 
       if (count === 1) {
         // Single line: delete from cursor to end of current line
+        // 1行の場合はカーソルから現在の行の末尾までを削除する。
         if (cursorCol < cpLen(currentLine)) {
           const yankedText = extractRange(
             lines,
@@ -579,11 +597,14 @@ export function handleVimAction(
       } else {
         // Multi-line: delete from cursor to end of current line, plus (count-1) entire lines below
         // For example, 2D = delete to EOL + delete next line entirely
+        // 複数行ならカーソルから行末までを削除し、さらに後続の count−1 行を丸ごと削除する。
+        // たとえば 2D は現在位置からの行末と次の1行全体を削除する。
         const linesToDelete = Math.min(count - 1, totalLines - cursorRow - 1);
         const endRow = cursorRow + linesToDelete;
 
         if (endRow === cursorRow) {
           // No additional lines to delete, just delete to EOL
+          // 後ろに削除対象の行がなければ、現在の行末までを削除する。
           if (cursorCol < cpLen(currentLine)) {
             const yankedText = extractRange(
               lines,
@@ -613,6 +634,7 @@ export function handleVimAction(
         }
 
         // Delete from cursor position to end of endRow (including newlines)
+        // カーソルから endRow の末尾までを改行も含めて削除する。
         const endLine = lines[endRow] || '';
         const yankedText = extractRange(
           lines,
@@ -657,6 +679,7 @@ export function handleVimAction(
 
     case 'vim_delete_to_first_nonwhitespace': {
       // Delete from cursor to first non-whitespace character (vim 'd^')
+      // カーソルから行頭側の最初の空白以外の文字までを削除する（Vim の d^）。
       const currentLine = lines[cursorRow] || '';
       const lineCodePoints = toCodePoints(currentLine);
       let firstNonWs = 0;
@@ -668,10 +691,13 @@ export function handleVimAction(
       }
       // If line is all whitespace, firstNonWs would be lineCodePoints.length
       // In VIM, ^ on whitespace-only line goes to column 0
+      // 空白だけの行では firstNonWs が lineCodePoints.length になる。
+      // Vim の ^ はその場合、列 0 に移動する。
       if (firstNonWs >= lineCodePoints.length) {
         firstNonWs = 0;
       }
       // Delete between cursor and first non-whitespace (whichever direction)
+      // どちらが先でも、カーソルと行頭側の最初の空白以外の文字との間を削除する。
       if (cursorCol !== firstNonWs) {
         const startCol = Math.min(cursorCol, firstNonWs);
         const endCol = Math.max(cursorCol, firstNonWs);
@@ -690,6 +716,7 @@ export function handleVimAction(
 
     case 'vim_change_to_start_of_line': {
       // Change from cursor to start of line (vim 'c0')
+      // カーソルから行頭までを変更する（Vim の c0）。
       if (cursorCol > 0) {
         const nextState = detachExpandedPaste(pushUndo(state));
         return replaceRangeInternal(
@@ -706,6 +733,7 @@ export function handleVimAction(
 
     case 'vim_change_to_first_nonwhitespace': {
       // Change from cursor to first non-whitespace character (vim 'c^')
+      // カーソルから行頭側の最初の空白以外の文字までを変更する（Vim の c^）。
       const currentLine = lines[cursorRow] || '';
       const lineCodePoints = toCodePoints(currentLine);
       let firstNonWs = 0;
@@ -717,10 +745,13 @@ export function handleVimAction(
       }
       // If line is all whitespace, firstNonWs would be lineCodePoints.length
       // In VIM, ^ on whitespace-only line goes to column 0
+      // 空白だけの行では firstNonWs が lineCodePoints.length になる。
+      // Vim の ^ はその場合、列 0 に移動する。
       if (firstNonWs >= lineCodePoints.length) {
         firstNonWs = 0;
       }
       // Change between cursor and first non-whitespace (whichever direction)
+      // どちらが先でも、カーソルと行頭側の最初の空白以外の文字との間を変更する。
       if (cursorCol !== firstNonWs) {
         const startCol = Math.min(cursorCol, firstNonWs);
         const endCol = Math.max(cursorCol, firstNonWs);
@@ -740,11 +771,15 @@ export function handleVimAction(
     case 'vim_delete_to_first_line': {
       // Delete from first line (or line N if count given) to current line (vim 'dgg' or 'd5gg')
       // count is the target line number (1-based), or 0 for first line
+      // 先頭行、または回数で指定した N 行目から、現在の行までを削除する（Vim の dgg や d5gg）。
+      // count は 1 から数える行番号で、0 は先頭行を表す。
       const { count } = action.payload;
       const totalLines = lines.length;
 
       // Determine target row (0-based)
       // count=0 means go to first line, count=N means go to line N (1-based)
+      // 0 から数えた対象行を決める。
+      // count が 0 なら先頭行、N なら 1 から数えた N 行目。
       let targetRow: number;
       if (count > 0) {
         targetRow = Math.min(count - 1, totalLines - 1);
@@ -753,12 +788,14 @@ export function handleVimAction(
       }
 
       // Determine the range to delete (from min to max row, inclusive)
+      // 小さい方の行から大きい方の行まで、両端を含む削除範囲を求める。
       const startRow = Math.min(cursorRow, targetRow);
       const endRow = Math.max(cursorRow, targetRow);
       const linesToDelete = endRow - startRow + 1;
 
       if (linesToDelete >= totalLines) {
         // Deleting all lines - keep one empty line
+        // 全行を削除した後も空行を 1 行残す。
         const nextState = detachExpandedPaste(pushUndo(state));
         return {
           ...nextState,
@@ -774,6 +811,7 @@ export function handleVimAction(
       newLines.splice(startRow, linesToDelete);
 
       // Cursor goes to start of the deleted range, clamped to valid bounds
+      // カーソルを削除範囲の先頭へ移し、有効な位置に収める。
       const newCursorRow = Math.min(startRow, newLines.length - 1);
 
       return {
@@ -788,11 +826,15 @@ export function handleVimAction(
     case 'vim_delete_to_last_line': {
       // Delete from current line to last line (vim 'dG') or to line N (vim 'd5G')
       // count is the target line number (1-based), or 0 for last line
+      // 現在の行から最終行（Vim の dG）、または N 行目（d5G など）までを削除する。
+      // count は 1 から数える対象行番号で、0 は最終行を表す。
       const { count } = action.payload;
       const totalLines = lines.length;
 
       // Determine target row (0-based)
       // count=0 means go to last line, count=N means go to line N (1-based)
+      // 0 から数えた対象行を決める。
+      // count が 0 なら最終行、N なら 1 から数えた N 行目。
       let targetRow: number;
       if (count > 0) {
         targetRow = Math.min(count - 1, totalLines - 1);
@@ -801,12 +843,14 @@ export function handleVimAction(
       }
 
       // Determine the range to delete (from min to max row, inclusive)
+      // 小さい方の行から大きい方の行まで、両端を含む削除範囲を求める。
       const startRow = Math.min(cursorRow, targetRow);
       const endRow = Math.max(cursorRow, targetRow);
       const linesToDelete = endRow - startRow + 1;
 
       if (linesToDelete >= totalLines) {
         // Deleting all lines - keep one empty line
+        // 全行を削除した後も空行を 1 行残す。
         const nextState = detachExpandedPaste(pushUndo(state));
         return {
           ...nextState,
@@ -822,6 +866,7 @@ export function handleVimAction(
       newLines.splice(startRow, linesToDelete);
 
       // Move cursor to the start of the deleted range (or last line if needed)
+      // カーソルを削除範囲の先頭へ移し、必要なら最終行に置く。
       const newCursorRow = Math.min(startRow, newLines.length - 1);
 
       return {
@@ -841,6 +886,7 @@ export function handleVimAction(
         case 'h': {
           // Left
           // Change N characters to the left
+          // 左方向の操作では、左側の N 文字を変更する。
           const startCol = Math.max(0, cursorCol - count);
           return replaceRangeInternal(
             detachExpandedPaste(pushUndo(state)),
@@ -854,10 +900,12 @@ export function handleVimAction(
 
         case 'j': {
           // Down - delete/change current line + count lines below
+          // 下方向の操作では、現在の行とその下の count 行を削除または変更する。
           const linesToChange = Math.min(count + 1, totalLines - cursorRow);
           if (linesToChange > 0) {
             if (linesToChange >= totalLines) {
               // Deleting all lines - keep one empty line
+              // 全行を削除した後も空行を 1 行残す。
               const nextState = detachExpandedPaste(pushUndo(state));
               return {
                 ...nextState,
@@ -885,12 +933,14 @@ export function handleVimAction(
 
         case 'k': {
           // Up - delete/change current line + count lines above
+          // 上方向の操作では、現在の行とその上の count 行を削除または変更する。
           const startRow = Math.max(0, cursorRow - count);
           const linesToChange = cursorRow - startRow + 1;
 
           if (linesToChange > 0) {
             if (linesToChange >= totalLines) {
               // Deleting all lines - keep one empty line
+              // 全行を削除した後も空行を 1 行残す。
               const nextState = detachExpandedPaste(pushUndo(state));
               return {
                 ...nextState,
@@ -919,6 +969,7 @@ export function handleVimAction(
         case 'l': {
           // Right
           // Change N characters to the right
+          // 右方向の操作では、右側の N 文字を変更する。
           return replaceRangeInternal(
             detachExpandedPaste(pushUndo(state)),
             cursorRow,
@@ -945,10 +996,13 @@ export function handleVimAction(
           newCol--;
         } else if (newRow > 0) {
           // Move to end of previous line
+          // 前の行の末尾へ移動する。
           newRow--;
           const prevLine = lines[newRow] || '';
           const prevLineLength = cpLen(prevLine);
           // Position on last character, or column 0 for empty lines
+          // 行の最後の文字にカーソルを置く。
+          // 空行なら列 0 に置く。
           newCol = prevLineLength === 0 ? 0 : prevLineLength - 1;
         }
       }
@@ -972,8 +1026,11 @@ export function handleVimAction(
         const lineLength = cpLen(currentLine);
         // Don't move past the last character of the line
         // For empty lines, stay at column 0; for non-empty lines, don't go past last character
+        // 行の最後の文字を越えない。
+        // 空行なら列 0 に留まり、それ以外は最後の文字を上限とする。
         if (lineLength === 0) {
           // Empty line - try to move to next line
+          // 空行にいるので次の行への移動を試す。
           if (newRow < lines.length - 1) {
             newRow++;
             newCol = 0;
@@ -982,6 +1039,7 @@ export function handleVimAction(
           newCol++;
 
           // Skip over combining marks - don't let cursor land on them
+          // カーソルが結合文字の上に止まらないよう、その文字を飛ばす。
           const currentLinePoints = toCodePoints(currentLine);
           while (
             newCol < currentLinePoints.length &&
@@ -992,6 +1050,7 @@ export function handleVimAction(
           }
         } else if (newRow < lines.length - 1) {
           // At end of line - move to beginning of next line
+          // 行末なら次の行の先頭へ移動する。
           newRow++;
           newCol = 0;
         }
@@ -1055,6 +1114,7 @@ export function handleVimAction(
           col = nextWord.col;
         } else {
           // No more words to move to
+          // 移動先となる単語はもうない。
           break;
         }
       }
@@ -1079,6 +1139,7 @@ export function handleVimAction(
           col = nextWord.col;
         } else {
           // No more words to move to
+          // 移動先となる単語はもうない。
           break;
         }
       }
@@ -1213,6 +1274,7 @@ export function handleVimAction(
 
     case 'vim_insert_at_cursor': {
       // Just return state - mode change is handled elsewhere
+      // モード変更は別で処理するため、ここでは状態をそのまま返す。
       return state;
     }
 
@@ -1233,6 +1295,7 @@ export function handleVimAction(
       const nextState = detachExpandedPaste(pushUndo(state));
 
       // Insert newline at end of current line
+      // 現在の行の末尾に改行を挿入する。
       const endOfLine = cpLen(lines[cursorRow] || '');
       return replaceRangeInternal(
         nextState,
@@ -1249,6 +1312,7 @@ export function handleVimAction(
       const nextState = detachExpandedPaste(pushUndo(state));
 
       // Insert newline at beginning of current line
+      // 現在の行の先頭に改行を挿入する。
       const resultState = replaceRangeInternal(
         nextState,
         cursorRow,
@@ -1259,6 +1323,7 @@ export function handleVimAction(
       );
 
       // Move cursor to the new line above
+      // 上にできた新しい行へカーソルを移す。
       return {
         ...resultState,
         cursorRow,
@@ -1283,6 +1348,7 @@ export function handleVimAction(
       let col = 0;
 
       // Find first non-whitespace character using proper Unicode handling
+      // Unicode を正しく扱い、行頭側の最初の空白以外の文字を探す。
       const lineCodePoints = toCodePoints(currentLine);
       while (col < lineCodePoints.length && /\s/.test(lineCodePoints[col])) {
         col++;
@@ -1320,12 +1386,14 @@ export function handleVimAction(
       let col = 0;
 
       // Find first non-whitespace character using proper Unicode handling
+      // Unicode を正しく扱い、行頭側の最初の空白以外の文字を探す。
       const lineCodePoints = toCodePoints(currentLine);
       while (col < lineCodePoints.length && /\s/.test(lineCodePoints[col])) {
         col++;
       }
 
       // If line is all whitespace or empty, ^ goes to column 0 (standard Vim behavior)
+      // 空白だけの行や空行では、標準の Vim と同じく ^ は列 0 に移動する。
       if (col >= lineCodePoints.length) {
         col = 0;
       }
@@ -1373,6 +1441,7 @@ export function handleVimAction(
 
     case 'vim_escape_insert_mode': {
       // Move cursor left if not at beginning of line (vim behavior when exiting insert mode)
+      // 行頭にいない場合は、Vim で挿入モードを抜けるときと同じくカーソルを左に移す。
       const { cursorCol } = state;
       const newCol = cursorCol > 0 ? cursorCol - 1 : 0;
 
@@ -1497,7 +1566,7 @@ export function handleVimAction(
       );
       if (found === -1) return state;
       const startCol = till ? found + 1 : found;
-      const endCol = cursorCol + 1; // inclusive: cursor char is part of the deletion
+      const endCol = cursorCol + 1; // inclusive: cursor char is part of the deletion（削除範囲にはカーソル位置の文字も含む。）
       if (startCol >= endCol) return state;
       const yankedText = lineCodePoints.slice(startCol, endCol).join('');
       const nextState = detachExpandedPaste(pushUndo(state));
@@ -1757,7 +1826,8 @@ export function handleVimAction(
 
       if (reg.linewise) {
         // Insert lines BELOW cursorRow
-        const pasteText = (reg.text + '\n').repeat(count).slice(0, -1); // N copies, no trailing newline
+        // cursorRow の下に行を挿入する。
+        const pasteText = (reg.text + '\n').repeat(count).slice(0, -1); // N copies, no trailing newline（末尾には改行を付けず、N 回分を用意する。）
         const pasteLines = pasteText.split('\n');
         const newLines = [...nextState.lines];
         newLines.splice(cursorRow + 1, 0, ...pasteLines);
@@ -1770,6 +1840,7 @@ export function handleVimAction(
         };
       } else {
         // Insert after cursor (at cursorCol + 1)
+        // カーソルの直後、つまり cursorCol＋1 に挿入する。
         const currentLine = nextState.lines[cursorRow] || '';
         const lineLen = cpLen(currentLine);
         const insertCol = Math.min(cursorCol + 1, lineLen);
@@ -1784,6 +1855,7 @@ export function handleVimAction(
         );
         // replaceRangeInternal leaves cursorCol one past the last inserted char;
         // step back by 1 to land on the last pasted character.
+        // replaceRangeInternal の後の cursorCol は最後に挿入した文字の1つ先にあるので、1つ戻して最後に貼り付けた文字に合わせる。
         const pasteLength = pasteText.length;
         return clampNormalCursor({
           ...newState,
@@ -1805,6 +1877,7 @@ export function handleVimAction(
 
       if (reg.linewise) {
         // Insert lines ABOVE cursorRow
+        // cursorRow の上に行を挿入する。
         const pasteText = (reg.text + '\n').repeat(count).slice(0, -1);
         const pasteLines = pasteText.split('\n');
         const newLines = [...nextState.lines];
@@ -1818,6 +1891,7 @@ export function handleVimAction(
         };
       } else {
         // Insert at cursorCol (not +1)
+        // cursorCol に 1 を足さず、その位置に挿入する。
         const pasteText = reg.text.repeat(count);
         const newState = replaceRangeInternal(
           nextState,
@@ -1829,6 +1903,7 @@ export function handleVimAction(
         );
         // replaceRangeInternal leaves cursorCol one past the last inserted char;
         // step back by 1 to land on the last pasted character.
+        // replaceRangeInternal の後の cursorCol は最後に挿入した文字の1つ先にあるので、1つ戻して最後に貼り付けた文字に合わせる。
         const pasteLength = pasteText.length;
         return clampNormalCursor({
           ...newState,
@@ -1843,6 +1918,7 @@ export function handleVimAction(
 
     default: {
       // This should never happen if TypeScript is working correctly
+      // TypeScript が正しく機能していれば、ここには到達しない。
       assumeExhaustive(action);
       return state;
     }

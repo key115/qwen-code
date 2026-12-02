@@ -103,6 +103,9 @@ describe('keyMatchers', () => {
   };
 
   // Test data for each command with positive and negative test cases
+  //
+  // 日本語
+  // 各コマンドに対して、一致する場合としない場合のテストデータを用意する。
   const testCases = [
     // Basic bindings
     {

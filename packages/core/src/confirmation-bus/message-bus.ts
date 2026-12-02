@@ -50,6 +50,9 @@ export class MessageBus extends EventEmitter {
 
       if (message.type === MessageBusType.TOOL_CONFIRMATION_REQUEST) {
         // Allow all tool confirmations by default (policy engine removed)
+        //
+        // 日本語
+        // 既定ではツールの確認をすべて許可します。ポリシーエンジンは取り除かれています。
         this.emitMessage({
           type: MessageBusType.TOOL_CONFIRMATION_RESPONSE,
           correlationId: message.correlationId,
@@ -57,9 +60,15 @@ export class MessageBus extends EventEmitter {
         });
       } else if (message.type === MessageBusType.HOOK_EXECUTION_REQUEST) {
         // Allow all hook executions by default (policy engine removed)
+        //
+        // 日本語
+        // 既定ではフックの実行をすべて許可します。ポリシーエンジンは取り除かれています。
         this.emitMessage(message);
       } else {
         // For all other message types, just emit them
+        //
+        // 日本語
+        // ほかのメッセージ型はそのまま発行します。
         this.emitMessage(message);
       }
     } catch (error) {
@@ -85,6 +94,11 @@ export class MessageBus extends EventEmitter {
    * Request-response pattern: Publish a message and wait for a correlated response
    * This enables synchronous-style communication over the async MessageBus
    * The correlation ID is generated internally and added to the request
+   *
+   * 日本語
+   * 要求と応答を対応づける方式です。メッセージを発行して、同じ相関 ID の応答を待ちます。
+   * 非同期の MessageBus 上で、同期的な書き方で通信できます。
+   * 相関 ID は内部で生成し、要求に追加します。
    */
   async request<TRequest extends Message, TResponse extends Message>(
     request: Omit<TRequest, 'correlationId'>,
@@ -96,6 +110,9 @@ export class MessageBus extends EventEmitter {
 
     return new Promise<TResponse>((resolve, reject) => {
       // Check if already aborted
+      //
+      // 日本語
+      // すでに中断されていないか確認します。
       if (signal?.aborted) {
         reject(new Error('Request aborted'));
         return;
@@ -125,6 +142,9 @@ export class MessageBus extends EventEmitter {
 
       const responseHandler = (response: TResponse) => {
         // Check if this response matches our request
+        //
+        // 日本語
+        // この応答が送信した要求に対応するか確認します。
         if (
           'correlationId' in response &&
           response.correlationId === correlationId
@@ -135,9 +155,15 @@ export class MessageBus extends EventEmitter {
       };
 
       // Subscribe to responses
+      //
+      // 日本語
+      // 応答を購読します。
       this.subscribe<TResponse>(responseType, responseHandler);
 
       // Publish the request with correlation ID
+      //
+      // 日本語
+      // 相関 ID を付けて要求を発行します。
       this.publish({ ...request, correlationId } as TRequest);
     });
   }

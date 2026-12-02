@@ -74,6 +74,7 @@ class ManagedContextRecoveryTest {
             RuntimeBrokerException timeout = (RuntimeBrokerException) error.getCause();
             assertEquals("runtime_broker_provision_timeout", timeout.getCode());
             // The failed block write rides on the answer.
+            // ブロックを書き込めなかった失敗は、応答とともに伝わる。
             assertEquals(List.of("transient database failure"), messages(timeout.getSuppressed()));
             assertEquals(1, blockWrites.get());
             org.junit.jupiter.api.Assertions.assertNull(delegate.findActive(REQUEST).getOperationOwner());
@@ -377,6 +378,8 @@ class ManagedContextRecoveryTest {
         java.util.concurrent.CountDownLatch deadlineTried = new java.util.concurrent.CountDownLatch(1);
         // The failure handler records the block, then is still in that
         // database round trip when the deadline tries to record its own.
+        // 失敗ハンドラーはブロックを記録する。期限処理が自分でもブロックを記録しようとした時点で、
+        // ハンドラーはまだそのデータベース通信の途中にいる。
         RuntimeBindingRepository bindings = (RuntimeBindingRepository) java.lang.reflect.Proxy
                 .newProxyInstance(getClass().getClassLoader(),
                         new Class<?>[] {RuntimeBindingRepository.class}, (proxy, method, args) -> {
@@ -409,6 +412,8 @@ class ManagedContextRecoveryTest {
         FailingProvisioner provisioner = new FailingProvisioner(true);
         // The launch fails after the deadline recorded the block but before
         // the deadline answered, so the failure handler answers first.
+        // 期限処理がブロックを記録してから応答するまでの間に起動が失敗するので、失敗ハンドラーが先に応答
+        // する。
         RuntimeBindingRepository bindings = (RuntimeBindingRepository) java.lang.reflect.Proxy
                 .newProxyInstance(getClass().getClassLoader(),
                         new Class<?>[] {RuntimeBindingRepository.class}, (proxy, method, args) -> {
@@ -453,6 +458,7 @@ class ManagedContextRecoveryTest {
         assertEquals("runtime_broker_attestation_conflict",
                 failBeforeTheDeadline(REQUEST).getCode());
         // The failure handler's block write, then the deadline's.
+        // 先に失敗ハンドラーがブロックを書き込み、その後に期限処理が書き込む。
         assertEquals(2, raceBlockWrites.get());
     }
 
@@ -460,6 +466,8 @@ class ManagedContextRecoveryTest {
     void aLegacyDeadlineKeepsItsTimeoutAnswer() throws Exception {
         // Legacy startup is unchanged: its deadline records no block and
         // answers the timeout, even after a non-retryable failure.
+        // 従来の起動処理の挙動は変わらない。再試行できない失敗の後でも、期限処理はブロックを記録せず
+        // タイムアウトを返す。
         assertEquals("runtime_broker_provision_timeout", failBeforeTheDeadline(
                 new RuntimeProvisionRequest(REQUEST.getScope(), null,
                         REQUEST.getProvisionerKind())).getCode());
@@ -471,6 +479,9 @@ class ManagedContextRecoveryTest {
     /**
      * The launch fails before the deadline, and its handler records the
      * block but does not answer until the deadline has. Returns the answer.
+     *
+     * 期限前に起動が失敗し、失敗ハンドラーはブロックを記録するが、期限処理が応答するまでは応答
+     * しない。その結果を返す。
      */
     private RuntimeBrokerException failBeforeTheDeadline(RuntimeProvisionRequest request)
             throws Exception {
@@ -519,6 +530,9 @@ class ManagedContextRecoveryTest {
         // thread, whose handler has published the failure but not answered
         // when the deadline answers. The deadline fired first, so it keeps
         // its own answer, as it did before failures were published.
+        // 期限処理がブロックを記録した後、別スレッドで起動に失敗する。期限処理の応答時には、
+        // 失敗ハンドラーが失敗を公開したもののまだ応答していない。先に発火したのは期限処理なので、
+        // 失敗が公開されるようになる以前と同様に、期限処理自身の応答を維持する。
         RuntimeBindingRepository bindings = (RuntimeBindingRepository) java.lang.reflect.Proxy
                 .newProxyInstance(getClass().getClassLoader(),
                         new Class<?>[] {RuntimeBindingRepository.class}, (proxy, method, args) -> {
@@ -589,6 +603,7 @@ class ManagedContextRecoveryTest {
             assertTrue(failure.isRetryable());
             assertEquals(List.of("transient database failure"), messages(failure.getSuppressed()));
             // The resource handle was persisted, so the next call blocks.
+            // リソースハンドルが永続化されたため、次の呼び出しはブロックする。
             assertBlocked(service);
         }
         assertEquals(1, provisioner.launches.get());
@@ -713,7 +728,9 @@ class ManagedContextRecoveryTest {
             this.request = REQUEST;
         }
 
-        /** Places {@code request} and hangs until the test settles {@link #pending}. */
+        /** Places {@code request} and hangs until the test settles {@link #pending}.
+         * request を配置し、テストが pending を完了させるまで待機する。
+         */
         private FailingProvisioner(RuntimeProvisionRequest request) {
             this.hang = true;
             this.failure = null;

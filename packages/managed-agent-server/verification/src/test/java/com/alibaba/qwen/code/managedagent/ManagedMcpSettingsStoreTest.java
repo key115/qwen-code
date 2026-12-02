@@ -166,6 +166,8 @@ class ManagedMcpSettingsStoreTest {
         // R2-5: the legacy path needs no closure, so it replaces the superseded
         // projection row — two revisions still leave exactly one row rather than
         // accumulating one per revision for the Session's whole life.
+        // R2-5。従来の経路は参照先をすべて保持する必要がなく、古い投影行を置き換える。2 リビジョン後も
+        // 残る行はちょうど 1 件で、セッションの存続中にリビジョンごとの行が蓄積することはない。
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_resource_ref WHERE owner_kind='SESSION_RECORD' AND session_id=?",
                 Integer.class, id)).isEqualTo(1);
     }

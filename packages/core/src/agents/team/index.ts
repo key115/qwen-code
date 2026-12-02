@@ -5,6 +5,9 @@
  */
 
 /**
+ *
+ * 日本語
+ * 複数のエージェントから成るチームを連携させるモジュールです。
  * @fileoverview Team module — multi-agent team coordination.
  */
 

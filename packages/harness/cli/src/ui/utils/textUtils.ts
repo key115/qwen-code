@@ -17,6 +17,7 @@ import { LRU_BUFFER_PERF_CACHE_LIMIT } from '../constants.js';
  * @param asciiArt The ASCII art string.
  * @returns The length of the longest line in the ASCII art.
  */
+// 複数行の ASCII アート文字列 asciiArt の最大幅、つまり最も長い行の長さを返す。
 export const getAsciiArtWidth = (asciiArt: string): number => {
   if (!asciiArt) {
     return 0;
@@ -30,10 +31,13 @@ export const getAsciiArtWidth = (asciiArt: string): number => {
  *  Unicode‑aware helpers (work at the code‑point level rather than UTF‑16
  *  code units so that surrogate‑pair emoji count as one "column".)
  * ---------------------------------------------------------------------- */
+// Unicode に対応する補助処理。
+// UTF-16 コード単位ではなくコードポイント単位で扱い、サロゲートペアで表す絵文字を 1 列と数える。
 
 /**
  * Checks if a string contains only ASCII characters (0-127).
  */
+// 文字列が ASCII 文字（0～127）だけから成るかを調べる。
 export function isAscii(str: string): boolean {
   for (let i = 0; i < str.length; i++) {
     if (str.charCodeAt(i) > 127) {
@@ -44,6 +48,7 @@ export function isAscii(str: string): boolean {
 }
 
 // Cache for code points
+// コードポイントのキャッシュ。
 const MAX_STRING_LENGTH_TO_CACHE = 1000;
 const codePointsCache = new LRUCache<string, string[]>(
   LRU_BUFFER_PERF_CACHE_LIMIT,
@@ -51,11 +56,13 @@ const codePointsCache = new LRUCache<string, string[]>(
 
 export function toCodePoints(str: string): string[] {
   // ASCII fast path
+  // ASCII のみの場合の高速処理。
   if (isAscii(str)) {
     return str.split('');
   }
 
   // Cache short strings
+  // 短い文字列をキャッシュする。
   if (str.length <= MAX_STRING_LENGTH_TO_CACHE) {
     const cached = codePointsCache.get(str);
     if (cached !== undefined) {
@@ -66,6 +73,7 @@ export function toCodePoints(str: string): string[] {
   const result = Array.from(str);
 
   // Cache result
+  // 結果をキャッシュする。
   if (str.length <= MAX_STRING_LENGTH_TO_CACHE) {
     codePointsCache.set(str, result);
   }
@@ -83,6 +91,7 @@ export function cpLen(str: string): number {
 /**
  * Converts a code point index to a UTF-16 code unit offset.
  */
+// コードポイントのインデックスを UTF-16 コード単位のオフセットに変換する。
 export function cpIndexToOffset(str: string, cpIndex: number): number {
   return cpSlice(str, 0, cpIndex).length;
 }
@@ -92,6 +101,7 @@ export function cpSlice(str: string, start: number, end?: number): string {
     return str.slice(start, end);
   }
   // Slice by code‑point indices and re‑join.
+  // コードポイントの位置で切り出して再結合する。
   const arr = toCodePoints(str).slice(start, end);
   return arr.join('');
 }
@@ -118,6 +128,11 @@ export function cpSlice(str: string, start: number, end?: number): string {
  * - CR/LF (0x0D/0x0A) - needed for line breaks
  * - TAB (0x09) - preserve tabs
  */
+// 端末の表示を乱す文字を取り除く。
+// ANSI エスケープシーケンスと VT 制御シーケンスを処理し、残る制御文字を絞り込む。
+// TAB、LF、CR を除く C0、C1、双方向制御文字（U+200E、U+200F、U+202A～U+202E、U+2066～U+2069）、ゼロ幅文字 U+200B と U+FEFF は除く。
+// 表示可能な Unicode と絵文字、複合絵文字に必要な ZWJ と非接合子 ZWNJ、改行用の CR/LF と TAB は残す。
+// DEL は applyOperations が編集操作として扱い、表示上の問題にならないため保持する。
 export function stripUnsafeCharacters(str: string): string {
   const strippedAnsi = stripAnsi(str);
   const strippedVT = stripVTControlCharacters(strippedAnsi);
@@ -127,6 +142,8 @@ export function stripUnsafeCharacters(str: string): string {
   // C1: 0x80-0x9F
   // BiDi: U+200E (LRM), U+200F (RLM), U+202A-U+202E, U+2066-U+2069
   // Zero-width: U+200B (ZWSP), U+FEFF (BOM)
+  // 残る不適切な制御文字を正規表現で除く。
+  // 対象は TAB、LF、CR を除く C0（0x00～0x1F）、C1（0x80～0x9F）、双方向制御の LRM、RLM、U+202A～U+202E、U+2066～U+2069、および幅ゼロの ZWSP と BOM。
   return strippedVT.replace(
     // eslint-disable-next-line no-control-regex
     /[\x00-\x08\x0B\x0C\x0E-\x1F\x80-\x9F\u200E\u200F\u202A-\u202E\u2066-\u2069\u200B\uFEFF]/g,
@@ -148,8 +165,15 @@ export function stripUnsafeCharacters(str: string): string {
  * *submit* text, so it is rejected here. CR/LF/TAB stay allowed — they are real
  * text and the callers handle them separately.
  */
+// C0/C1 制御文字が含まれれば true。
+// ここではパーサーが認識できなかったエスケープシーケンス由来のバイトを、末尾の CR を「ユーザーの文字列に続く Enter」としてメッセージ送信する経路から除く。
+// trim は制御文字を除去しないので空文字判定では検出できない。
+// 編集用に DEL（0x7F）を残す stripUnsafeCharacters より意図的に厳しくし、送信テキストとして正当ではない DEL も拒否する。
+// 実際のテキストに使われ、呼び出し側が個別に処理する CR、LF、TAB は許可する。
 export function containsControlCharacters(str: string): boolean {
   // C0: 0x00-0x1F except 0x09 (TAB), 0x0A (LF), 0x0D (CR); DEL: 0x7F; C1: 0x80-0x9F
+  // C0 は TAB（0x09）、LF（0x0A）、CR（0x0D）を除く 0x00～0x1F。
+  // DEL は 0x7F、C1 は 0x80～0x9F。
   // eslint-disable-next-line no-control-regex
   return /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F-\x9F]/.test(str);
 }
@@ -159,6 +183,8 @@ export function containsControlCharacters(str: string): boolean {
  * Removes ANSI codes, dangerous control characters, collapses whitespace
  * characters into a single space, and optionally truncates.
  */
+// ヘルプや候補などの行内 UI 用に文字列を整える。
+// ANSI コードと不適切な制御文字を除き、連続する空白類を空白一つにまとめ、必要なら長さを切り詰める。
 export function sanitizeForDisplay(str: string, maxLength?: number): string {
   if (!str) {
     return '';
@@ -176,6 +202,7 @@ export function sanitizeForDisplay(str: string, maxLength?: number): string {
 /**
  * Normalizes escaped newline characters (e.g., "\\n") into actual newline characters.
  */
+// バックスラッシュ付きで表された改行を実際の改行文字に変換する。
 export function normalizeEscapedNewlines(value: string): string {
   return value.replace(/\\r\\n/g, '\n').replace(/\\n/g, '\n');
 }
@@ -187,9 +214,12 @@ const stringWidthCache = new LRUCache<string, number>(
 /**
  * Cached version of stringWidth function for better performance
  */
+// 処理速度を上げるため、stringWidth の結果をキャッシュする。
 export const getCachedStringWidth = (str: string): number => {
   // ASCII printable chars (32-126) have width 1.
   // This is a very frequent path, so we use a fast numeric check.
+  // 表示可能な ASCII 文字（32～126）の幅は 1。
+  // この経路を通る頻度が高いので、数値で素早く判定する。
   if (str.length === 1) {
     const code = str.charCodeAt(0);
     if (code >= 0x20 && code <= 0x7e) {
@@ -208,6 +238,8 @@ export const getCachedStringWidth = (str: string): number => {
   } catch {
     // Fallback for characters that cause string-width to crash (e.g. U+0602)
     // See: https://github.com/google-gemini/gemini-cli/issues/16418
+    // U+0602 など、string-width が異常終了する文字に対する代替処理。
+    // 詳細は原文の issue 16418 を参照。
     width = toCodePoints(stripAnsi(str)).length;
   }
 
@@ -233,13 +265,15 @@ const regex = ansiRegex();
  * @returns A new value with all nested string fields escaped, or the
  * original `obj` reference if no changes were necessary.
  */
+// オブジェクト、配列、基本型などの JSON に似た値 obj を再帰的にたどり、深く入れ子になった文字列でも、その中の ANSI 制御文字を正規表現でエスケープする。
+// 書き込み時にだけコピーするため、変更が必要なら新しい値を返し、どの文字列にも変更がなければオブジェクトや配列を新たに確保せず元の obj を返す。
 export function escapeAnsiCtrlCodes<T>(obj: T): T {
   if (typeof obj === 'string') {
     if (obj.search(regex) === -1) {
-      return obj; // No changes return original string
+      return obj; // No changes return original string（変更がなければ元の文字列を返す。）
     }
 
-    regex.lastIndex = 0; // needed for global regex
+    regex.lastIndex = 0; // needed for global regex（グローバル正規表現に必要な処理。）
     return obj.replace(regex, (match) =>
       JSON.stringify(match).slice(1, -1),
     ) as T;

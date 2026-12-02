@@ -45,17 +45,23 @@ final class RuntimeBrokerSupport {
 
     static final int MAX_CAS_ATTEMPTS = 16;
 
-    /** Tool v3 publication dispatch: a payload digest and publication grant. */
+    /** Tool v3 publication dispatch: a payload digest and publication grant.
+     * ツール v3 の公開ディスパッチでは、ペイロードのダイジェストと公開許可を渡す。
+     */
     static boolean isPublicationV3(Map<String, Object> reference) {
         return "deferred_v3".equals(reference.get("dispatchMode"));
     }
 
-    /** Tool v3 provider protocol: an input digest in the reference itself. */
+    /** Tool v3 provider protocol: an input digest in the reference itself.
+     * ツール v3 のプロバイダープロトコルでは、入力ダイジェストを参照自体に含める。
+     */
     static boolean isProtocolV3(Map<String, Object> reference) {
         return Integer.valueOf(3).equals(reference.get("runtimeProtocol"));
     }
 
-    /** Either v3 encoding; a reference carries at most one of the two. */
+    /** Either v3 encoding; a reference carries at most one of the two.
+     * どちらも v3 の表現だが、一つの参照に含められるのは最大でどちらか一方である。
+     */
     static boolean isV3Family(Map<String, Object> reference) {
         return isProtocolV3(reference) || isPublicationV3(reference);
     }
@@ -111,6 +117,8 @@ final class RuntimeBrokerSupport {
             if (deferred.containsValue(null)) {
                 // immutableMap admits null values; keep the rejection on the
                 // stage channel as a 400 rather than a synchronous NPE.
+                // immutableMap は null 値を許す。同期的に NullPointerException を投げず、非同期ステージで
+                // 400 の拒否を伝える。
                 return CompletableFuture.failedFuture(invalid("runtime_reference_invalid",
                         "Deferred execution reference is invalid"));
             }
@@ -152,6 +160,9 @@ final class RuntimeBrokerSupport {
      * Only a genuine store outage maps to a retryable 503 here: client-input
      * errors, permanent invariant violations, and JVM errors keep the
      * non-retryable mapping the HTTP layer gives them.
+     *
+     * ここで再試行可能な 503 に変換するのは真のストア障害だけである。クライアントの入力エラー、
+     * 恒久的な不変条件違反、JVM エラーには、HTTP 層が定めた再試行不可の扱いを維持する。
      */
     static <T> CompletionStage<T> mapStoreFailure(
             CompletionStage<T> stage) {
@@ -391,7 +402,7 @@ final class RuntimeBrokerSupport {
         return BrokerValues.immutableMap(receipt);
     }
 
-    /** The detached capture family: success with a manifest-less capture. */
+    /** The detached capture family: success with a manifest-less capture. （切り離し型のキャプチャ。マニフェストを伴わないキャプチャで成功する。） */
     static boolean isDetachedCapture(Map<?, ?> result) {
         return result != null && "success".equals(result.get("executionStatus"))
                 && result.get("capture") instanceof Map<?, ?> capture
@@ -418,6 +429,9 @@ final class RuntimeBrokerSupport {
     /**
      * Close owns retirement after journal settlement. Observing its retired
      * registration as journal loss would erase the clean-stop boundary.
+     *
+     * 登録を破棄するのはジャーナルの確定後のクローズ処理である。そこで破棄した登録をジャーナル消失と
+     * みなすと、正常に停止した境界が失われる。
      */
     static boolean retirementOwns(RuntimeBindingRepository repository, RuntimeBindingRecord binding) {
         RuntimeProvisionRequest request = binding.getRequest();
@@ -433,6 +447,9 @@ final class RuntimeBrokerSupport {
     /**
      * A retryable external-workspace provision failure keeps the binding
      * recoverable instead of blocking it: the provider may answer on retry.
+     *
+     * 外部 Workspace のプロビジョニングで再試行可能な失敗が起きても、バインディングはブロックせず
+     * 回復可能に保つ。再試行でプロバイダーが応答することがある。
      */
     static boolean retryableExternalWorkspaceProvision(
             RuntimeProvisionRequest request, Throwable cause) {
@@ -453,6 +470,9 @@ final class RuntimeBrokerSupport {
      * An external-workspace binding that already carries a lease and
      * attestation adopts the worker through reconciliation rather than
      * re-provisioning.
+     *
+     * リースと実体検証の証拠を保持している外部 Workspace のバインディングは、プロビジョニングをやり
+     * 直さず照合を通してワーカーを引き継ぐ。
      */
     static boolean shouldReconcileExternalWorkspace(
             RuntimeProvisionRequest request,
@@ -465,6 +485,9 @@ final class RuntimeBrokerSupport {
     /**
      * A drain claim stays valid while its binding is DRAINING, or while a
      * LOST binding still belongs to the claim that captured it.
+     *
+     * ドレインの操作権は、バインディングが DRAINING である間、または LOST のバインディングがその状態
+     * を記録した操作権にまだ属している間、有効である。
      */
     static boolean isDrainClaimStateValid(RuntimeBindingRecord binding, boolean stoppedRecovery, boolean lostClaim) {
         return binding.getState() == RuntimeBindingRecord.State.DRAINING
@@ -478,6 +501,12 @@ final class RuntimeBrokerSupport {
      * before RELEASED, so refusing here would only fence the storage holder
      * with no exit. Executions in flight still refuse: nothing can settle
      * them without their worker.
+     *
+     * 再起動によりフェンスされた外部 Workspace のバインディングが、古いセッション行を一つ残した稼働
+     * 中のワーカーを所有している場合がある。ドレインはそのバインディングをドレイン要求済みとし、
+     * ワーカーを停止して受領記録を永続化し、RELEASED にする前に未決着の行を再確認する。
+     * ここで拒否するとストレージの保持者がフェンスされたまま抜け出せなくなる。進行中の実行がある場合
+     * は引き続き拒否する。ワーカーなしではそれらを確定できないためである。
      */
     static boolean isLiveWorkerStopRecoverable(RuntimeBindingRecord claimed, boolean lost,
             RuntimeRecoveryEvidence absence, boolean activeExecutions) {
@@ -491,6 +520,12 @@ final class RuntimeBrokerSupport {
      * not that its captured bytes reached the control plane, so an absence or
      * LOST observation must never release this placement's storage: recovery of
      * the original worker is the only exit.
+     *
+     * 外部のフォアグラウンド Shell 経路を終了できるのは、ワーカー自身からドレインの証拠を得たとき
+     * だけである。サンドボックスの消失やワーカーのクラッシュはプロセスの消滅を示しても、キャプチャ
+     * したバイトがコントロールプレーンに届いたことは示さない。このため不在または LOST という観測を
+     * 理由にその配置先のストレージを解放してはならない。元のワーカーを回復することだけが解決手段で
+     * ある。
      */
     static boolean requiresExternalShellDrainProof(RuntimeBindingRecord claimed) {
         return WorkspaceExecutionProfile.isExternalShellRequest(claimed.getRequest());
@@ -505,6 +540,13 @@ final class RuntimeBrokerSupport {
      *
      * <p>A started call is never exempt, whatever its capture status: only the
      * drain's own finished publication proves those bytes arrived.
+     *
+     * 外部 Shell 経路でドレインの証拠を必要としない応答は一つだけである。プロセスが一度も起動しなか
+     * ったことをワーカーが確認した場合、バイトを保持するチャネルはなく、完了すべき公開処理もない。
+     * これをフェンスすると、ディスパッチはすでに UNKNOWN になった行を拒否し、クローズは未確定の行を
+     * 拒否し続けるため、移送すべきデータがないのに記録が取り残される。起動済みの呼び出しはキャプチャ
+     * の状態にかかわらず例外にしない。データが届いたことの証明になるのはドレイン自身の公開完了だけで
+     * ある。
      */
     static boolean externalShellNoStartAnswer(Map<?, ?> result) {
         return result != null && "not_started".equals(result.get("executionStatus"))
@@ -514,6 +556,9 @@ final class RuntimeBrokerSupport {
     /**
      * Verifies that a drain receipt matches the claimed binding's identity,
      * including the external-workspace seed/lease/handle chain.
+     *
+     * 外部 Workspace のシード、リース、ハンドルのつながりも含め、ドレインの受領記録が操作権の対象と
+     * なったバインディングの識別情報と一致することを確認する。
      */
     static void verifyDrainReceiptIdentity(RuntimeBindingRecord expected, RuntimeDrainReceipt receipt) {
         if (receipt == null || !receipt.matches(expected)

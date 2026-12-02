@@ -19,6 +19,14 @@
 // had). 7, not 2 — 2 stays reserved for shell-level misuse, like run's
 // 3-not-2 choice. Not a git repository, or git unavailable — exit 1, fail
 // closed like the other gates.
+// `qwen review match-remote` は PR の owner/repo を扱うローカルの Git リモートを調べる。
+// /review の手順1では、`pr-url` を作業ツリー方式と軽量モードのどちらで処理するか、また番号だけの PR ではどのリモートからフェッチするかを決める。
+// 以前はプロンプトの文章で説明し、部分一致で別のリポジトリに投稿したり、リモートを推測したりすることがあった。
+// 現在はパス要素の完全一致をテストし、オーケストレーターは結果を伝えるだけ。
+// 一致が一つなら名前を標準出力に出して 0、なければ `none` を出して 6（軽量モード）、複数なら全候補を出して 7 で終了し、勝手に選ばずレビューを停止する。
+// 終了コード 2 はシェルでの使い方の誤りに予約するため 7 を使う。
+// run が 2 ではなく 3 を使うのと同じ考え方。
+// リポジトリ外や Git が使えない場合は他の検査と同様、終了コード 1 で停止する。
 
 import type { CommandModule } from 'yargs';
 import { resolveGhHost } from './lib/gh.js';
@@ -33,6 +41,7 @@ interface MatchRemoteArgs {
   owner: string;
   repo: string;
   /** Absent means inherit an operator-exported GH_HOST, else github.com. */
+  // 省略時は運用者が設定した GH_HOST を引き継ぎ、なければ github.com を使う。
   host?: string;
   /**
    * The target's FULL group path when its URL grammar carries one (Aone
@@ -40,6 +49,9 @@ interface MatchRemoteArgs {
    * against a three-or-more-segment remote; without it, only the
    * non-injective last-two collapse is compared.
    */
+  // URL が完全なグループパスを表す場合のその値（Aone の入れ子グループなど）。
+  // 指定されればリモートのパスが三要素以上でも全要素を比較できる。
+  // なければ末尾二要素だけを比べるため、一意にならないことがある。
   groupPath?: string;
 }
 
@@ -51,6 +63,10 @@ export function runMatchRemote(args: MatchRemoteArgs): void {
   // Failure means git itself refused the repository — carry its fatal to
   // stderr (a fixed two-cause guess misreports container CI's `dubious
   // ownership` refusals) and fail closed.
+  // ここで確かめるのは、その場所で Git が動くこと。
+  // ミラーや CI で使うベアクローンでも `git remote -v`、fetch-pr のフェッチ、`git worktree add` はすべて使えるので、`--is-inside-work-tree` が `false` を返してもレビューを打ち切らない。
+  // Git 自身がリポジトリを拒否した場合は元のエラーを標準エラーに渡して停止する。
+  // 原因を二通りに固定して推測すると、コンテナ CI の `dubious ownership` を誤って報告してしまう。
   try {
     git('rev-parse', '--is-inside-work-tree');
   } catch (err) {
@@ -65,6 +81,7 @@ export function runMatchRemote(args: MatchRemoteArgs): void {
 
   // resolveGhHost leaves the default to the caller; the matcher's
   // comparison needs a concrete host.
+  // resolveGhHost は既定のホストを呼び出し元に任せるが、照合には具体的なホストが必要。
   const host = resolveGhHost(args.host) ?? 'github.com';
 
   let remoteV: string;
@@ -88,6 +105,8 @@ export function runMatchRemote(args: MatchRemoteArgs): void {
   // Loud `writeStdoutLine`, not the `*Safe` variant: this line is the
   // command's load-bearing result. If the write fails, the orchestrator
   // must see a non-zero exit (fail-closed), not exit 0 with empty output.
+  // この一行はコマンドの結果そのものなので、書き込みエラーを報告する `writeStdoutLine` を使う。
+  // 失敗時は、空出力で終了コード 0 になるのでなく、オーケストレーターに非ゼロ終了を知らせる必要がある。
   if (matched.length === 1) {
     writeStdoutLine(matched[0]);
     return;

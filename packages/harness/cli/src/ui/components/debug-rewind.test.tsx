@@ -14,6 +14,7 @@ import { useKeypress } from '../hooks/useKeypress.js';
 import StdinContext from '../../ink/components/StdinContext.js';
 
 // Store references globally so we can compare
+// 比較のために参照をグローバルに保持する。
 let componentStdin: any = null;
 
 function KeyTest(): React.JSX.Element {
@@ -60,6 +61,7 @@ describe('keyboard pipeline debug', () => {
     );
 
     // Try writing directly to the component's stdin
+    // コンポーネントの標準入力へ直接書き込んでみる。
     if (componentStdin && componentStdin !== stdin) {
       console.log('DIFFERENT STDIN OBJECTS! Writing to component stdin...');
       await act(async () => {
@@ -71,6 +73,7 @@ describe('keyboard pipeline debug', () => {
     }
 
     // Write to test stdin
+    // テスト用の標準入力へ書き込む。
     await act(async () => {
       stdin.write('\r');
     });

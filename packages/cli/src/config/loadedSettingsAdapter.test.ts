@@ -33,6 +33,12 @@ afterEach(() => {
 // treated as access through an index signature — keeps the strict TS option
 // `noPropertyAccessFromIndexSignature` happy while still allowing arbitrary
 // extra keys via the index signature.
+//
+// 日本語
+// 既知のキー（`env` と `modelProviders`）を明示した型にする。ドットで参照したときに
+// インデックスシグネチャ経由のアクセスと扱われず、
+// TypeScript の厳格な `noPropertyAccessFromIndexSignature` を満たす。
+// 任意の追加キーは引き続きインデックスシグネチャで許可する。
 interface SettingsShape {
   env?: Record<string, unknown>;
   modelProviders?: Record<string, unknown>;
@@ -66,6 +72,12 @@ function makeSettings(initial: SettingsShape = {}) {
         // literal === comparisons (rather than e.g. Set.has) are what
         // CodeQL's prototype-pollution sanitiser recognises, so we use them
         // at the only step that actually writes to `current`.
+        //
+        // 日本語
+        // setNestedPropertySafe の予約済みセグメントの拒否と同じ扱いにする。
+        // CodeQL のプロトタイプ汚染の解析は、Set.has などより
+        // その場でのリテラルとの === 比較をサニタイズと認識するため、
+        // `current` に実際に書き込む唯一の箇所で使う。
         if (
           part === '__proto__' ||
           part === 'constructor' ||
@@ -86,7 +98,7 @@ function makeSettings(initial: SettingsShape = {}) {
     },
   );
   const recomputeMerged = vi.fn(() => {
-    /* merged() is computed lazily via the getter below */
+    /* merged() is computed lazily via the getter below （merged() は下のゲッターで必要になった時点に計算する。） */
   });
   const settings = {
     get merged() {
@@ -670,6 +682,10 @@ describe('createLoadedSettingsAdapter', () => {
     );
     // The guard short-circuits before delegating to LoadedSettings — that's the
     // contract this test exists to lock in.
+    //
+    // 日本語
+    // 判定は LoadedSettings に処理を渡す前に打ち切る。
+    // このテストはその取り決めを確認する。
     expect(setValue).not.toHaveBeenCalled();
   });
 
@@ -698,10 +714,17 @@ describe('createLoadedSettingsAdapter', () => {
 
     // backup/restore/cleanupBackup are optional in the contract, but
     // createLoadedSettingsAdapter always installs them — assert + use !.
+    //
+    // 日本語
+    // 取り決めでは backup、restore、cleanupBackup は任意だが、
+    // createLoadedSettingsAdapter は常に設定する。確認してから ! を使う。
     expect(adapter.backup).toBeTypeOf('function');
     adapter.backup!();
 
     // Simulate mutations that would happen during an install plan apply.
+    //
+    // 日本語
+    // インストール計画を適用する際に発生する変更を再現する。
     adapter.setValue('env.NEW_KEY', 'new-value');
     expect(file.settings.env).toEqual({
       ORIGINAL: '1',
@@ -728,6 +751,9 @@ describe('createLoadedSettingsAdapter', () => {
     expect(adapter.cleanupBackup).toBeTypeOf('function');
     adapter.cleanupBackup!();
     // restore after cleanup should not bring v1 back
+    //
+    // 日本語
+    // 後片付け後に復元しても v1 が戻ってはいけない。
     expect(adapter.restore).toBeTypeOf('function');
     adapter.restore!();
     expect(file.settings.env).toEqual({ K: 'v2' });

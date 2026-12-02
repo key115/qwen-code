@@ -69,6 +69,19 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * stream bytes read back through the store equal what the worker captured,
  * and the store's own {@code validateFinished} — not this test — is what
  * proves the rebuild faithful.
+ *
+ * 外部フォアグラウンド Shell のプロデューサーを端から端まで検証する（#15512 の区分 C）。
+ * 実際のワーカープロセス、検証機能を持つ実際のトランスポート、本番のコントロールプレーンの公開
+ * ストアを使う。プロデューサーの経路にスタブがないのはこの検証だけである。プロトコルテストは
+ * トランスポートを直接使い、ディスパッチテストはプロデューサーをスタブにするため、ワーカー側の
+ * バイト列が読み取り可能な完了済み公開物としてコントロールプレーンに届くことまでは示せない。
+ * ここでは書き込みリース、アクティベーションと tool.intent の証拠、受付済みの実行を含む予約処理
+ * 全体を本番ストア経由でコミットする。検証プールはサーバーと同じく専用スレッドで動作し、
+ * 各ストリームの空の EOF を含めすべてのシーケンスを確認して初めてドレイン後の停止に到達する。
+ * 確認するのは読み取り側が実際に受け取る結果である。完了エンベロープのマニフェストは
+ * コントロールプレーン自身が再構築したもので、ストア経由で読み戻したバイト列がワーカーの
+ * キャプチャと一致する。再構築が忠実であることは、テストの独自判断でなくストア自身の
+ * validateFinished が検証する。
  */
 class ExternalShellProducerPublicationTest {
     private static final ObjectMapper JSON = new ObjectMapper();
@@ -84,6 +97,9 @@ class ExternalShellProducerPublicationTest {
             // The worker's own manifest ref is local to its capture store; the
             // settled envelope must carry the control plane's rebuilt one,
             // which is what the Harness compares against `/finished` verbatim.
+            // ワーカーのマニフェスト参照はローカルのキャプチャストア内でしか通用しない。確定エンベロープに
+            // はコントロールプレーンが再構築したマニフェスト参照を入れる必要がある。Harness はその値と
+            // /finished の値をそのまま比較する。
             JsonNode finished = lane.finished();
             JsonNode manifestRef = finished.path("result").path("capture").path("manifest");
             assertEquals("managed-tool-result-manifest", manifestRef.path("kind").asText());
@@ -103,6 +119,8 @@ class ExternalShellProducerPublicationTest {
 
             // Both streams are sealed, and the bytes come back through the
             // store's own paged reader — the same path the Harness uses.
+            // 両ストリームを封印し、Harness が使うのと同じストア自身のページ読み取り元を経由してバイト列を
+            // 取り出す。
             assertEquals(List.of("stdout", "stderr"), lane.streams(manifest));
             assertEquals("hello\nworld\n", lane.read(manifest, manifestRef, "stdout"));
             assertEquals("", lane.read(manifest, manifestRef, "stderr"));
@@ -111,6 +129,8 @@ class ExternalShellProducerPublicationTest {
 
             // Every sequence was acknowledged, the empty EOFs included, so the
             // worker's guarded stop can finally answer with a drained proof.
+            // 空の EOF を含め全シーケンスが確認済みなので、ワーカーのガード付き停止処理はここで初めて
+            // ドレイン済みの証拠を返せる。
             assertEquals("drained", lane.stopDrained());
         }
     }
@@ -123,6 +143,9 @@ class ExternalShellProducerPublicationTest {
         // and the EOF still follows it. The producer publishes one segment per
         // block and seals over exactly those, which is where an off-by-one
         // would silently shorten a real capture.
+        // 32 KiB のブロック 1 個と短い末尾を用意する。最後のデータセグメントが短くても、その後に EOF
+        // が続く。プロデューサーは各ブロックを 1 セグメントとして公開し、その正確な集合を封印する。
+        // ここで 1 件ずれると実際のキャプチャが黙って短くなる。
         var payload = "x".repeat(32 * 1024) + "y".repeat(11) + "\n";
         try (var lane = Lane.open(payload, "warn\n")) {
             lane.drain(lane.begin());
@@ -135,6 +158,8 @@ class ExternalShellProducerPublicationTest {
 
             // The page's segment digests are the published blocks' own, and
             // their count is the number of blocks, not the byte length.
+            // ページのセグメントダイジェストは公開した各ブロックのもので、件数はバイト長でなくブロック数と
+            // なる。
             JsonNode page = lane.resource(lane.content(manifest, "stdout")
                     .path("body").path("pages").get(0).path("ref"));
             assertEquals(2, page.path("segments").size());
@@ -156,6 +181,8 @@ class ExternalShellProducerPublicationTest {
             var channel = lane.begin();
             // A foreground Shell may outlive one writer lease. The dispatch
             // renewal pushes the grant's new horizon onto the same channel.
+            // フォアグラウンド Shell は 1 回の書き込みリースより長く動くことがある。ディスパッチの更新
+            // により、許可の新しい有効期限を同じチャネルへ通知する。
             long extended = System.currentTimeMillis() + 900_000;
             lane.producer.renew(lane.lease, lane.binding, lane.grant(extended), channel)
                     .toCompletableFuture().join();
@@ -180,6 +207,8 @@ class ExternalShellProducerPublicationTest {
             JsonNode manifest = lane.resource(manifestRef);
             // A non-zero exit is a successful capture of a failed command; the
             // manifest must report the code rather than a complete success.
+            // ゼロ以外の終了コードは、失敗したコマンドのキャプチャ自体には成功したことを表す。
+            // マニフェストは完全な成功とせず、その終了コードを示す必要がある。
             assertEquals("error", manifest.path("executionStatus").asText());
             assertEquals(3, manifest.path("exitCode").asInt());
             assertEquals("error", finished.path("result").path("executionStatus").asText());
@@ -205,6 +234,8 @@ class ExternalShellProducerPublicationTest {
             // `finish` admits only a complete capture, so no retry could
             // publish these bytes. Refusing before the move is what keeps the
             // channel unacknowledged and the close refusing.
+            // finish が受け付けるのは完全なキャプチャだけであり、これらのバイト列は再試行しても公開でき
+            // ない。転送前に拒否することで、チャネルは未確認のままになり、クローズも引き続き拒否される。
             var refused = assertThrows(CompletionException.class,
                     () -> lane.producer.drain(lane.lease, lane.binding, lane.execution,
                             lane.grant(), channel, partial).toCompletableFuture().join());
@@ -213,6 +244,8 @@ class ExternalShellProducerPublicationTest {
             // The envelope alone decides the refusal, so it lands before any
             // block is moved: no read reaches the worker and no segment row is
             // written for a capture that can never finish.
+            // 拒否はエンベロープだけで決まるため、どのブロックも移す前に発生する。完了できないキャプチャ
+            // についてワーカーへの読み取り要求は届かず、セグメント行も書かれない。
             assertTrue(lane.worker.routes("read").isEmpty(),
                     "A refused drain must not move any block off the worker");
             assertEquals("undrained", lane.stopDrained());
@@ -225,6 +258,8 @@ class ExternalShellProducerPublicationTest {
         // The reservation is what bounds the capture: the store refuses the
         // first segment beyond it. A drain that swallowed that refusal would
         // finish a truncated stream as if it were complete.
+        // キャプチャの上限を決めるのは予約であり、ストアはそこを超える最初のセグメントを拒否する。
+        // ドレインがこの拒否を無視すると、途中までのストリームを完全なものとして確定してしまう。
         try (var lane = Lane.open("z".repeat(4096), "", 1024)) {
             var channel = lane.begin();
             var refused = assertThrows(CompletionException.class, () -> lane.drain(channel));
@@ -245,6 +280,8 @@ class ExternalShellProducerPublicationTest {
             // The worker died holding the capture. Nothing may be finished
             // from an exchange that never answered, or the close would release
             // storage whose bytes never arrived.
+            // ワーカーがキャプチャを保持したまま停止した。応答がなかった通信から何かを完了済みにしてはなら
+            // ない。そうすると、一度も届いていないバイト列のストレージをクローズによって解放してしまう。
             assertThrows(CompletionException.class, () -> lane.drain(channel));
             assertNull(lane.finishedOrNull());
         } finally {
@@ -263,6 +300,9 @@ class ExternalShellProducerPublicationTest {
             // locally, before any request reaches the worker's capture. The
             // producer answers that on the stage, as its contract requires:
             // a refused begin leaves the call unknown, never half-opened.
+            // シードがリースに結び付いているため、対応しない認証情報はワーカーのキャプチャに要求を送る前に
+            // ローカルで拒否する。プロデューサーは契約どおり、その段階の結果として拒否を返す。
+            // 開始が拒否された呼び出しは unknown のままで、中途半端に開かない。
             var refused = lane.producer.begin(foreign, lane.binding, lane.execution, lane.grant())
                     .toCompletableFuture();
             assertTrue(assertThrows(CompletionException.class, refused::join).getCause()
@@ -272,6 +312,9 @@ class ExternalShellProducerPublicationTest {
             // stop answers drained — the same answer the shipped worker gives
             // for an empty channel set. What must never happen is a channel
             // opened under a credential the saved seed does not bind.
+            // チャネルは一度も開いておらず、ワーカーが渡すべきバイトはないので、停止要求には drained
+            // と返す。配布版ワーカーにチャネルが 1 件もない場合と同じ応答である。保存済みシードに結び付か
+            // ない認証情報でチャネルが開かれることは決して許さない。
             assertEquals("drained", lane.stopDrained());
             assertNull(lane.finishedOrNull());
         }
@@ -286,6 +329,7 @@ class ExternalShellProducerPublicationTest {
                     lane.grant().binding(), System.currentTimeMillis() - 1_000);
             // The worker refuses a channel whose lifetime has passed, so the
             // grant's own horizon is the only honest expiry to offer it.
+            // ワーカーは有効期限が過ぎたチャネルを拒否するため、提示すべき期限は許可自身の期限だけである。
             var refused = lane.producer.begin(lane.lease, lane.binding, lane.execution, expired)
                     .toCompletableFuture();
             assertEquals("external_shell_publication_unavailable",
@@ -313,6 +357,11 @@ class ExternalShellProducerPublicationTest {
      * dispatched one; the worker's origin is then written into the attested
      * binding, so the lease the producer reads is the one that process answers
      * for.
+     *
+     * 本番ストアと実際のワーカープロセスを使う、受付済みの外部 Shell レーンを 1 つ用意する。
+     * 予約時に元の実行を読み戻し、ディスパッチ済みなら拒否するため、ワーカー起動前に予約をコミット
+     * する。その後、検証済みバインディングにワーカーのオリジンを書き、プロデューサーが読むリースを
+     * そのプロセスが応答するものと一致させる。
      */
     private static final class Lane implements AutoCloseable {
         private static final String ARGUMENTS = "{\"command\":\"printf hi\"}";
@@ -365,6 +414,9 @@ class ExternalShellProducerPublicationTest {
             // and the reservation has to be committed before the worker's
             // channel opens, so the process starts on a placeholder origin
             // first and the attested lease is rewritten to its real one below.
+            // バインディングの検証前にワーカーのオリジンが存在し、ワーカーのチャネルを開く前に予約が
+            // コミットされている必要がある。そのため、まず仮のオリジンでプロセスを起動し、後で検証済み
+            // リースのオリジンを実際の値に書き換える。
             var journal = PublicationJournalFixture.createExternalShell(source,
                     objects(), results(jdbc, manager), java.net.URI.create("http://127.0.0.1:1"));
             var worker = ExternalShellWorkerFixture.start(journal.externalBinding,
@@ -382,6 +434,8 @@ class ExternalShellProducerPublicationTest {
                 // The capacity's first bound is the execution's own capture
                 // reservation; the tenant and session budgets cover the
                 // allocation that reservation implies.
+                // 容量を最初に制限するのは実行自身のキャプチャ予約である。テナントとセッションの予算は、
+                // その予約から決まる割当量をカバーする。
                 long allocation = captureBytes + ToolPublicationContract.PRODUCER_BYTES
                         + ToolPublicationContract.ADMISSION_BYTES;
                 var store = new com.alibaba.qwen.code.managedagent.persistence.ToolPublicationStore(
@@ -394,6 +448,8 @@ class ExternalShellProducerPublicationTest {
                                 16 * 1024 * 1024, Duration.ofMinutes(25)));
                 // The real pool, on its own threads: the producer polls the
                 // same operation rows the server's scheduler would drain.
+                // 専用スレッドで実行する本物のプール。プロデューサーがポーリングする操作行は、サーバーの
+                // スケジューラーが処理する行と同じである。
                 verifier = new ToolPublicationVerifier(publications, 2);
                 var registrations = new ExternalStorageRegistrationStore(jdbc, manager);
                 producer = new ExternalShellPublicationProducer(
@@ -410,6 +466,9 @@ class ExternalShellProducerPublicationTest {
                 // threads are non-daemon: everything already created must be
                 // closed here or the fork cannot exit. Both closes are
                 // idempotent, so the success path's Lane.close stays safe.
+                // アサーションの失敗は Error で、検証器のプラットフォームスレッドは非デーモンである。
+                // ここで生成済みのものをすべて閉じないと、フォークした JVM が終了できない。
+                // 両方のクローズは冪等なので、正常経路の Lane.close も安全に実行できる。
                 if (producer != null) {
                     producer.close();
                 }
@@ -425,12 +484,17 @@ class ExternalShellProducerPublicationTest {
          * The attested lease carries the worker's real origin. The seed, the
          * generation and the handle are untouched, so every identity fence
          * still reads the same binding the reservation was made against.
+         *
+         * 検証済みリースはワーカーの実際のオリジンを持つ。シード、世代、ハンドルは変わらず、すべての識別
+         * 情報のフェンスが、予約時と同じバインディングを参照する。
          */
         private static RuntimeBindingRecord rebind(PublicationJournalFixture journal,
                 ExternalShellWorkerFixture worker) {
             var saved = journal.externalBinding;
             // The journal fixture attested under its own claim; hand it back
             // before re-attesting, exactly as a provisioner would.
+            // ジャーナルのフィクスチャは自身の処理権で検証を済ませていた。プロビジョナーが行うのと同じよう
+            // に再検証前に返却する。
             journal.bindings.releaseOperation(saved.getBindingId(), saved.getOperationOwner(),
                     saved.getOperationGeneration());
             var claimed = journal.bindings.claimOperation(saved.getBindingId(), "fixture",
@@ -452,7 +516,7 @@ class ExternalShellProducerPublicationTest {
             return request;
         }
 
-        /** The dispatched, authorized Shell the producer's lane requires. */
+        /** The dispatched, authorized Shell the producer's lane requires. （プロデューサーのレーンに必要な、承認済みでディスパッチ済みの Shell。） */
         private static ToolExecutionRecord dispatch(PublicationJournalFixture journal,
                 RuntimeBindingRecord binding) {
             var sessions = new JdbcRuntimeSessionRepository(journal.jdbc.getDataSource());
@@ -470,6 +534,8 @@ class ExternalShellProducerPublicationTest {
         private RuntimePublicationGrant grant(long expiresAt) {
             // The grant the Broker's own verifier mints: the saved binding plus
             // the grant's horizon, which is the only expiry the worker is told.
+            // Broker 自身の検証器が発行する許可。保存済みのバインディングと許可の期限からなり、ワーカーに
+            // 伝える期限はこの 1 つだけである。
             var saved = journal.store.verifyDispatchGrant(execution, "pub-1",
                     PublicationJournalFixture.PUBLICATION_TOKEN);
             Map<String, Object> fields = JSON.convertValue(saved.binding(),
@@ -496,10 +562,15 @@ class ExternalShellProducerPublicationTest {
          * The worker's own settled envelope. Its manifest names a worker-local
          * resource the control plane cannot read, which is exactly why the
          * producer has to rebuild it.
+         *
+         * ワーカー自身が確定したエンベロープ。マニフェストはコントロールプレーンから読めないワーカー内の
+         * リソースを指すため、プロデューサーによる再構築が必要である。
          */
         private Map<String, Object> envelope(String executionStatus) {
             // A complete capture carries an explicit null reason, which the
             // result contract requires and Map.of cannot hold.
+            // 完全なキャプチャでは、結果契約に従い reason に明示的な null を持たせる。Map.of には null
+            // を格納できない。
             var capture = new java.util.LinkedHashMap<String, Object>();
             capture.put("captureStatus", "complete");
             capture.put("captureReason", null);
@@ -544,7 +615,7 @@ class ExternalShellProducerPublicationTest {
             return found;
         }
 
-        /** Reads the stream back through the store's own paged reader. */
+        /** Reads the stream back through the store's own paged reader. （ストア自身のページ読み取り機構でストリームを読み戻す。） */
         private String read(JsonNode manifest, JsonNode manifestRef, String stream) {
             JsonNode content = content(manifest, stream);
             byte[] bytes = publications.readRange(key, "pub-1",
@@ -582,6 +653,10 @@ class ExternalShellProducerPublicationTest {
          * every read returns the stored bytes, which is the guarantee the
          * publication lane's digests depend on; the backend itself is not what
          * these cases are about.
+         *
+         * 非公開のオブジェクトストアをメモリー上に用意する。書き込みはすべて排他的で、読み取りは保存した
+         * バイト列をそのまま返す。これが公開経路のダイジェストの前提であり、ここではバックエンド自身の
+         * 実装を検証対象としない。
          */
         private static ToolPublicationObjectStore objects() {
             Map<String, byte[]> stored = new ConcurrentHashMap<>();

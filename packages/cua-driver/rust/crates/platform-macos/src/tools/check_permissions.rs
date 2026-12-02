@@ -14,6 +14,9 @@ use crate::permissions::status::{
 
 /// Private argv sentinel shared by the trusted CLI launcher and the public
 /// launch_app refusal.
+///
+/// 信頼された CLI ランチャーと、公開の launch_app が
+/// 呼び出しを拒否する判定とで共有する非公開の argv の目印。
 pub const PERMISSIONS_HOST_REQUEST_ARG: &str = "__permissions-host-request";
 
 pub struct CheckPermissionsTool {
@@ -30,6 +33,10 @@ impl CheckPermissionsTool {
 /// not registered as an agent tool or exposed on the daemon socket: the
 /// standalone `permissions grant` command launches the app bundle and macOS
 /// owns the actual approval UI.
+///
+/// LaunchServices から実行する権限設定のエントリーポイント。意図的に
+/// エージェントツールとしての登録やデーモンソケットへの公開は行わない。単独の
+/// `permissions grant` コマンドがアプリバンドルを起動し、承認用の画面は macOS が管理する。
 pub async fn request_from_launchservices_host(probe_direct_capture: bool) -> ToolResult {
     let tool = CheckPermissionsTool::new(Arc::new(ToolState::new(false, false, None)));
     tool.invoke(serde_json::json!({
@@ -58,6 +65,15 @@ fn driver_bundle_id_for_executable(executable: &str) -> Option<&'static str> {
 /// documents. `SCShareableContent::get()` does a live query: it only
 /// returns displays when the answering process can genuinely capture. When
 /// it disagrees with the preflight boolean, the preflight one is lying.
+///
+/// （A）ScreenCaptureKit で実際の能力を調べる。このプロセスが
+/// 今キャプチャできる対象を CGPreflight のキャッシュに依存せずに確認する。
+///
+/// `CGPreflightScreenCaptureAccess()`（`screen_recording_granted` が使用）はプロセスごとの
+/// キャッシュを参照する。このキャッシュは `tccutil reset` の後に古くなり、CLI や子プロセスでは
+/// 信頼できない。Peekaboo の記録にも同じ結果がある。`SCShareableContent::get()` は現在の
+/// 状態を問い合わせ、応答するプロセスが実際にキャプチャできる場合に限ってディスプレイを
+/// 返す。事前チェックの真偽値と結果が異なる場合は、事前チェックの値が誤っている。
 fn screen_recording_capturable() -> bool {
     use screencapturekit::prelude::SCShareableContent;
     SCShareableContent::get()
@@ -144,6 +160,16 @@ fn should_prompt_permissions(requested: bool, host_owns_permission_ux: bool) -> 
 ///     its own responsible process — the real driver status.
 ///   - the **embedding host** otherwise. That is intentional only when the
 ///     host directly spawned `qwen-cua-driver serve --embedded`.
+///
+/// （B）応答の真偽値は、どの TCC 権限主体の状態を表すか。
+///
+/// macOS はアクセシビリティと画面収録の権限を、実行ファイルのパスではなく、
+/// 起動に責任を持つプロセス（LaunchServices 経由で起動するアプリ）に関連付ける。
+/// このため、デーモンが返す `check_permissions` の結果が表す権限主体は次のとおり。
+/// このプロセス自身が起動の責任主体である場合は Qwen Cua Driver デーモン
+/// （`com.qwencode.cua-driver`）。これがドライバー自身の権限状態である。
+/// それ以外は埋め込み先のホスト。これが意図した結果となるのは、
+/// ホストが `qwen-cua-driver serve --embedded` を直接起動した場合だけである。
 fn permission_source(
     host_owns_permission_ux: bool,
     configured_host_bundle_id: Option<&str>,
@@ -161,6 +187,11 @@ fn permission_source(
     // This branch only ever downgrades attribution (host, never
     // driver-daemon), so the caller-controlled env var can't spoof an
     // elevated identity. `host_bundle_id` is advisory, not a trust signal.
+    // 埋め込みモードではドライバーがホストアプリの責任下にある子プロセスなので、
+    // 検査はすでにホストの TCC 権限主体についての結果を返す。この分岐では結果の
+    // 帰属をホストに限定するだけで、ドライバーデーモンに格上げすることはない。
+    // したがって呼び出し元が制御する環境変数で、より強い権限主体を装うことは
+    // できない。`host_bundle_id` は参考情報であり、信頼を判定する材料にはしない。
     if host_owns_permission_ux || cua_driver_core::embedded_mode() {
         let host_bundle_id = configured_host_bundle_id
             .map(str::to_owned)
@@ -191,6 +222,13 @@ fn permission_source(
     // — outside the bundle — the env var must NOT grant daemon attribution, or
     // a caller could pre-set it and spoof the TCC source. Fail closed to
     // "caller" whenever the bundle signal is absent.
+    // 信頼できる判定材料は実行ファイルのパスである。コード署名済みの `QwenCuaDriver.app`
+    // バンドル内から実行するには、そのインストール先を制御できなければならない。
+    // 呼び出し側が設定できる責任放棄の環境変数は、バンドル内のデーモンで `ppid != 1` に
+    // なり得る理由を裏付ける情報としてのみ扱う（責任を放棄して再実行したため launchd は
+    // 親ではない）。バンドル外で環境変数だけを根拠にデーモンの状態として扱うと、
+    // 呼び出し元が事前に設定するだけで TCC の権限主体を偽装できてしまう。
+    // バンドル内での実行を確認できなければ、安全側の「caller」と判定する。
     let driver_bundle_id = driver_bundle_id_for_executable(&exe);
     let is_driver_daemon = driver_bundle_id.is_some() && (ppid == 1 || disclaimed);
 
@@ -231,6 +269,7 @@ static DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
 fn def() -> &'static ToolDef {
     DEF.get_or_init(|| ToolDef {
         // Matches Swift `CheckPermissionsTool.swift` description verbatim.
+        // Swift の `CheckPermissionsTool.swift` の説明文に一字一句合わせる。
         name: "check_permissions".into(),
         description: "Report TCC permission status for Accessibility and Screen Recording. \
             By default also raises the system permission dialogs for any missing grants — \
@@ -268,6 +307,9 @@ fn def() -> &'static ToolDef {
         // Not read_only because an explicit prompt=true would raise a modal
         // dialog if invoked by the trusted host helper. The public registry
         // refuses that shape before platform dispatch.
+        // 信頼されたホストの補助プロセスが明示的に prompt=true で呼ぶと
+        // モーダルダイアログが出るため、read_only にはしない。公開の
+        // レジストリはこの指定をプラットフォーム側に送る前に拒否する。
         read_only: false,
         destructive: false,
         idempotent: true,
@@ -303,6 +345,10 @@ impl Tool for CheckPermissionsTool {
         // host owns the grant flow). This and the startup gate are the only
         // `request_*` call sites, so both being gated makes prompts
         // unreachable when embedded.
+        // 公開の呼び出しは既定で読み取り専用の状態照会を行う。prompt=true を渡すの
+        // は LaunchServices から実行する設定経路だけである。埋め込みモードでは許可手続きを
+        // ホストが管理するため、引数の値にかかわらずプロンプトを無効にする。`request_*` を呼ぶの
+        // はここと起動時の判定だけなので、両方を制限すれば埋め込み時にプロンプトは表示されない。
         let should_prompt = should_prompt_permissions(
             args.bool_or("prompt", false),
             self.state.host_owns_permission_ux,
@@ -319,6 +365,11 @@ impl Tool for CheckPermissionsTool {
         // private-window-picker bypass consent. A status/read-only call must
         // therefore never execute it. The explicit grant path opts in with
         // `prompt:true`, explains the dialog first, and verifies the result.
+        // （A）現在の状態を直接確かめる検査。`screen_recording_capturable` を参照。
+        // SCShareableContent::get() を実行するだけでも、Tahoe では非公開のウィンドウ選択画面を
+        // 省略するための同意を別途求められることがある。このため読み取り専用の
+        // 状態照会では決して実行しない。明示的な許可の手続きでは `prompt:true` で
+        // 検査を有効にし、先にダイアログについて説明してから結果を確認する。
         let (screen_recording_capturable, direct_capture_status, direct_capture_error) =
             if !should_prompt {
                 (None, "not_checked", None)
@@ -336,6 +387,7 @@ impl Tool for CheckPermissionsTool {
                 (None, "not_checked", None)
             };
         // (B) Which identity the booleans above belong to.
+        // （B）上記の真偽値がどの権限主体に属するか。
         let source = permission_source(
             self.state.host_owns_permission_ux,
             self.state.host_bundle_id.as_deref(),
@@ -344,6 +396,8 @@ impl Tool for CheckPermissionsTool {
 
         // Text format mirrors Swift 1:1:
         //   "✅ Accessibility: granted.\n✅ Screen Recording: granted."
+        // アクセシビリティと画面収録の許可状態を示すテキストの
+        // 形式は、改行も含めて Swift と完全に一致する。
         let ax_prefix = if accessibility { "✅" } else { "❌" };
         let sr_prefix = if screen_recording { "✅" } else { "❌" };
         let ax_state = if accessibility {
@@ -360,6 +414,7 @@ impl Tool for CheckPermissionsTool {
             "{ax_prefix} Accessibility: {ax_state}.\n{sr_prefix} Screen Recording: {sr_state}."
         );
         // Flag a preflight/probe disagreement (the false-positive tell).
+        // 事前チェックと直接検査が食い違う場合に印を付ける。これは偽陽性の兆候である。
         if screen_recording_capturable == Some(false) {
             summary.push_str(
                 "\n⚠️  Screen Recording reads granted but a live capture probe failed — \
@@ -385,6 +440,8 @@ impl Tool for CheckPermissionsTool {
         }
         // Make the attribution explicit when answering for a host or caller
         // (not the daemon).
+        // ホストまたは呼び出し元の状態を返す場合は、
+        // その結果がデーモンではなく誰のものかを明示する。
         if source.get("attribution").and_then(|v| v.as_str()) == Some("host") {
             summary.push_str(
                 "\nℹ️  Embedded mode: status reflects the HOST app's TCC grant. \
@@ -420,6 +477,9 @@ mod tests {
 
     /// Set/remove `var`, returning the original for restore. Callers must
     /// hold `env_lock()`.
+    ///
+    /// `var` を設定または削除し、復元用に元の値を返す。
+    /// 呼び出し元は `env_lock()` を保持している必要がある。
     fn swap_env(var: &str, value: Option<&str>) -> Option<std::ffi::OsString> {
         let original = std::env::var_os(var);
         match value {
@@ -554,6 +614,10 @@ mod tests {
         // identity. Daemon attribution additionally requires the binary to live
         // inside the code-signed `QwenCuaDriver.app` bundle — the test runner does
         // not, so even with the env var present we must fail closed to "caller".
+        // 責任放棄の環境変数は呼び出し元が設定できるので、その値だけで `check_permissions` の
+        // 真偽値をデーモンの TCC 権限状態として扱ってはならない。デーモンに帰属させるには、バイナリが
+        // コード署名済みの `QwenCuaDriver.app` バンドル内にあることも条件となる。テストランナーは
+        // バンドル外にあるため、環境変数があっても安全側の「caller」と判定する必要がある。
         let _guard = env_lock();
         let name = cua_driver_core::RESPONSIBILITY_DISCLAIMED_ENV;
         let original = swap_env(name, Some("1"));
@@ -598,6 +662,8 @@ mod tests {
     fn embedded_plus_disclaim_env_never_yields_daemon_attribution() {
         // Both caller-controlled env vars together must still not produce
         // "driver-daemon" — embedded mode may only DOWNGRADE attribution.
+        // 呼び出し元が設定できる二つの環境変数を併用しても、結果は「driver-daemon」に
+        // なってはならない。埋め込みモードは帰属先をホストに限定する方向にだけ作用する。
         let _guard = env_lock();
         let embedded = swap_env(cua_driver_core::EMBEDDED_ENV, Some("1"));
         let disclaim = swap_env(cua_driver_core::RESPONSIBILITY_DISCLAIMED_ENV, Some("1"));

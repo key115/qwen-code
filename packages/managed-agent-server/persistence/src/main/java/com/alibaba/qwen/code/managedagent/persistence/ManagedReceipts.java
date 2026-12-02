@@ -29,7 +29,10 @@ final class ManagedReceipts {
         return ManagedIdentityRefs.receiptScopeRef(tenant, scopeId);
     }
 
-    /** Raw actor bytes bind into the VARCHAR actor column as text; empty means unattributed. */
+    /** Raw actor bytes bind into the VARCHAR actor column as text; empty means unattributed.
+     * アクターの生バイト列は、VARCHAR 型のアクター列にテキストとしてバインドする。
+     * 空は帰属先なしを示す。
+     */
     private static String actorText(byte[] actor) {
         if (actor == null) {
             return null;
@@ -156,10 +159,15 @@ final class ManagedReceipts {
     // server-keyed command, or an actor id the registry key cannot encode.
     // Zero bytes, which no actor key equals (an actor id has at least one
     // code point).
+    // このビルドがアクターに帰属させずに記録するコマンド。サーバーがキーを付けたコマンド、
+    // またはアクター ID をレジストリキーでエンコードできない場合が該当する。値は長さ 0 のバイト列で
+    // あり、アクター ID は最低 1 コードポイントを持つため、どのアクターキーとも一致しない。
     static final byte[] UNATTRIBUTED = new byte[0];
 
     // The recording actor rides on the receipt so a replay answers the
     // actor who recorded the command, not only the Session's creator.
+    // コマンドを記録したアクターを受領記録に含めることで、再生時には Session の作成者だけでなく、
+    // 実際にそのコマンドを記録したアクターを返せる。
     static void insertCommand(
             JdbcTemplate jdbc,
             String tenant,
@@ -192,6 +200,8 @@ final class ManagedReceipts {
 
     // A Turn input or cancel command names its durable operation (D7-1), so
     // a replay of the key resolves to that original operation.
+    // Turn の入力またはキャンセルコマンドには永続化された操作の識別子を記録する（D7-1）。
+    // 同じキーを再生すると当初の操作が得られる。
     static void linkCommandOperation(
             JdbcTemplate jdbc, String tenant, String operation, String key, String operationRef) {
         jdbc.update(

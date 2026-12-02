@@ -81,6 +81,8 @@ describe('managed-github command workspace resolution', () => {
     // Keep the resolved config cwd distinct from the raw --cwd: the adapter's
     // state directory follows the resolved one, while the proxy reads the raw
     // argument, so a swap of the two is observable.
+    // 解決済み設定の cwd と --cwd の生の値を分ける。
+    // アダプターの状態ディレクトリは解決後の値を、プロキシは生の引数を使うので、取り違えを検出できる。
     vi.mocked(parseConfiguredChannels).mockResolvedValueOnce([
       {
         name: 'gh',

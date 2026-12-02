@@ -21,6 +21,7 @@ import { FULL_WIDTH_MASK, INVERSE_MASK } from './ansi-constants.js';
 const MAX_SAFE_OFFSET = 0x7f_ff;
 
 // ── Public types ─────────────────────────────────────────────────────────────
+// ── 公開する型 ─────────────────────────────────────────────────────────────
 
 export interface Span {
   length: number;
@@ -41,12 +42,15 @@ export interface StyledChar {
 }
 
 // ── StyledLine class ─────────────────────────────────────────────────────────
+// ── StyledLine クラス ─────────────────────────────────────────────────────────
 
 export class StyledLine {
   // ── Static cache for empty lines ──────────────────────────────────────────
+  // 空行用の静的キャッシュ。
   private static readonly emptyCache = new Map<number, StyledLine>();
 
   /** Return a mutable clone of an empty line padded to `length` spaces. */
+  // length 個の空白で埋めた空行の、変更可能な複製を返す。
   static empty(length: number): StyledLine {
     const safeLength = Math.min(length, MAX_SAFE_OFFSET);
     if (safeLength <= 0) return new StyledLine();
@@ -73,6 +77,8 @@ export class StyledLine {
    * Legacy factory used by the old ink API — accepts parallel arrays of
    * grapheme strings and span descriptors.
    */
+  // 旧 Ink API 用の生成関数。
+  // 書記素の文字列と書式区間の記述を対応する二つの配列で受け取る。
   static legacyCreateStyledLine(
     values: string[] = [],
     spans: Span[] = [],
@@ -83,6 +89,7 @@ export class StyledLine {
   }
 
   // ── Instance fields ────────────────────────────────────────────────────────
+  // ── インスタンスフィールド ────────────────────────────────────────────────────────
   length: number;
   text!: string;
   charData!: Uint16Array;
@@ -93,6 +100,7 @@ export class StyledLine {
   }
 
   // ── Per-index accessors ────────────────────────────────────────────────────
+  // インデックスを指定して読み取るメソッド。
 
   getValue(index: number): string {
     if (this.text === undefined || index < 0 || index >= this.length) return '';
@@ -151,6 +159,7 @@ export class StyledLine {
   }
 
   // ── Mutation helpers ───────────────────────────────────────────────────────
+  // 内容を変更する補助処理。
 
   setInverted(index: number, inverted: boolean): void {
     if (index < 0 || index >= this.length) return;
@@ -307,6 +316,7 @@ export class StyledLine {
   }
 
   // ── Structural operations ──────────────────────────────────────────────────
+  // 行構造に対する操作。
 
   clone(): StyledLine {
     if (this.charData === undefined) return new StyledLine();
@@ -477,6 +487,7 @@ export class StyledLine {
   }
 
   // ── Accessors ──────────────────────────────────────────────────────────────
+  // ── アクセサー ──────────────────────────────────────────────────────────────
 
   getText(): string {
     return this.text ?? '';
@@ -523,6 +534,7 @@ export class StyledLine {
   }
 
   // ── Private helpers ────────────────────────────────────────────────────────
+  // ── 非公開の補助関数 ────────────────────────────────────────────────────────
 
   ensureInitialized(initialCapacity = 16): void {
     if (this.charData === undefined) {

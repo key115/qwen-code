@@ -128,6 +128,8 @@ import {
  * Convert a hex color string to an SGR foreground color escape sequence.
  * Emits SET codes only (no close/reset) so the tokenizer tracks continuous style.
  */
+// 16進表記の色を、前景色を設定する SGR エスケープシーケンスに変換する。
+// トークナイザーが色の継続を追えるよう、色を設定するコードだけを出力する。
 function hexToSgrFg(hex: string): string {
   const [r, g, b] = hexToRgb(hex);
   return `\x1b[38;2;${r};${g};${b}m`;
@@ -137,6 +139,8 @@ function hexToSgrFg(hex: string): string {
  * Convert a hex color string to an SGR background color escape sequence.
  * Emits SET codes only (no close/reset) so the tokenizer tracks continuous style.
  */
+// 16進表記の色を、背景色を設定する SGR エスケープシーケンスに変換する。
+// トークナイザーが色の継続を追えるよう、色を設定するコードだけを出力する。
 function hexToSgrBg(hex: string): string {
   const [r, g, b] = hexToRgb(hex);
   return `\x1b[48;2;${r};${g};${b}m`;
@@ -145,6 +149,7 @@ function hexToSgrBg(hex: string): string {
 /**
  * Parse a hex color string (#RGB or #RRGGBB) to [R, G, B] values.
  */
+// 3桁または6桁の16進色から、赤・緑・青の値を取り出す。
 function hexToRgb(hex: string): [number, number, number] {
   let h = hex.replace('#', '');
   if (h.length === 3) {
@@ -162,12 +167,16 @@ function hexToRgb(hex: string): [number, number, number] {
  * rather than potentially sending multiple paste events separated by line
  * breaks which could trigger unintended command execution.
  */
+// 端末が貼り付けを1つのイベントとして扱えるかを判定する。
+// 貼り付けが改行で区切られた複数イベントとして届くと、意図せずコマンドが実行される可能性がある。
 export function isTerminalPasteTrusted(
   kittyProtocolSupported: boolean,
 ): boolean {
   // Ideally we could trust all VSCode family terminals as well but it appears
   // we cannot as Cursor users on windows reported being impacted by this
   // issue (https://github.com/google-gemini/gemini-cli/issues/3763).
+  // VS Code 系の端末を一律に信頼するのは避ける。
+  // Windows の Cursor で同じ問題に遭遇した報告があるため。
   return kittyProtocolSupported;
 }
 
@@ -214,9 +223,10 @@ export interface InputPromptProps {
 }
 
 // The input content, input container, and input suggestions list may have different widths
+// 入力する本文、入力欄の外枠、入力候補の一覧では、使える幅が異なる場合がある。
 export const calculatePromptWidths = (mainContentWidth: number) => {
-  const FRAME_PADDING_AND_BORDER = 4; // Border (2) + padding (2)
-  const PROMPT_PREFIX_WIDTH = 2; // '> ' or '! '
+  const FRAME_PADDING_AND_BORDER = 4; // Border (2) + padding (2)（左右の枠線に合計2桁、内側の余白に合計2桁を使う。）
+  const PROMPT_PREFIX_WIDTH = 2; // '> ' or '! '（通常入力またはシェル入力の記号と、その後の空白。）
 
   const FRAME_OVERHEAD = FRAME_PADDING_AND_BORDER + PROMPT_PREFIX_WIDTH;
   const suggestionsWidth = Math.max(20, mainContentWidth);
@@ -235,6 +245,8 @@ const DOUBLE_TAB_CLEAN_UI_TOGGLE_WINDOW_MS = 350;
  * Attempt to toggle expansion of a paste placeholder in the buffer.
  * Returns true if a toggle action was performed or hint was shown, false otherwise.
  */
+// バッファ内の貼り付けの仮表示を展開または折りたたむ。
+// 切り替えたか操作ヒントを表示した場合は true、それ以外は false を返す。
 export function tryTogglePasteExpansion(buffer: TextBuffer): boolean {
   if (!buffer.pastedContent || Object.keys(buffer.pastedContent).length === 0) {
     return false;
@@ -243,6 +255,7 @@ export function tryTogglePasteExpansion(buffer: TextBuffer): boolean {
   const [row, col] = buffer.cursor;
 
   // 1. Check if cursor is on or immediately after a collapsed placeholder
+  // まず、カーソルが折りたたみ中の仮表示の上か、その直後にあるかを調べる。
   const transform = getTransformUnderCursor(
     row,
     col,
@@ -255,6 +268,7 @@ export function tryTogglePasteExpansion(buffer: TextBuffer): boolean {
   }
 
   // 2. Check if cursor is inside an expanded paste region — collapse it
+  // 次に、カーソルが展開済みの貼り付け範囲内にあれば折りたたむ。
   const expandedId = buffer.getExpandedPasteAtLine(row);
   if (expandedId) {
     buffer.togglePasteExpansion(expandedId, row, col);
@@ -263,6 +277,8 @@ export function tryTogglePasteExpansion(buffer: TextBuffer): boolean {
 
   // 3. Placeholders exist but cursor isn't on one — don't consume the key.
   // This allows Ctrl+O to bubble up to AppContainer's fold toggle (SHOW_MORE_LINES).
+  // 仮表示があってもカーソルがそこにないときは、キーをここで消費しない。
+  // Ctrl+O が AppContainer の折りたたみ切り替え操作 SHOW_MORE_LINES に届くようにする。
   return false;
 }
 
@@ -282,6 +298,8 @@ function getSingleLineCoalescedSubmitText(sequence: string): string | null {
   // Control characters mean this is an escape sequence the parser did not
   // recognize, not typed text — submitting it would send invisible bytes as a
   // message (the emptiness guards downstream all use trim(), which keeps them).
+  // 制御文字を含む入力は、通常の打鍵ではなくパーサーが認識できなかったエスケープシーケンスを表す。
+  // 後続の空入力判定が使う trim() では取り除けないため、そのまま送ると見えないバイト列がメッセージになってしまう。
   if (
     !text ||
     text.endsWith('\\') ||
@@ -514,6 +532,7 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
     active: !suppressCompletion,
     // A session binding bypasses the local attachment pipeline, so peer
     // tokens remain disabled on that path.
+    // セッションの関連付けを使う経路はローカルの添付処理を通らないため、ピアを表すトークンはこの経路では無効にする。
     peerMentionsEnabled: !hasSessionBinding,
   });
 
@@ -563,6 +582,9 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
   // the exact-match-guarded low-level check; ESC routes go through
   // revertNextActionWithVim (defined after useVim), which defers the revert
   // while vim is in INSERT mode so that press keeps its INSERT → NORMAL job.
+  // 次の操作候補に対する Esc の処理。
+  // revertNextActionOnEscape は入力と採用した候補の完全一致を確認する。
+  // キー操作は下の revertNextActionWithVim を経由し、Vim の INSERT 中は取り消しを保留して、その Esc を NORMAL への復帰に使う。
   const revertNextActionOnEscape = useCallback((): boolean => {
     if (
       !focus ||
@@ -571,6 +593,8 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
       commandSearchActive ||
       // While the completion dropdown is open, ESC closes it and keeps the
       // text; the revert is offered on the next ESC once it is closed.
+      // 補完の一覧が開いている間の Esc は一覧だけを閉じ、入力済みの本文は残す。
+      // 一覧を閉じた後の次の Esc で候補の採用を取り消せる。
       (completion.showSuggestions && shouldShowSuggestions)
     ) {
       return false;
@@ -599,16 +623,23 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
   // Track the last time the user manually scrolled.
   // We avoid re-pinning if they scrolled within the last 3 seconds — they're
   // actively reading, not lost.
+  // ユーザーが最後に手動でスクロールした時間を保持する。
+  // 直近3秒以内に移動していれば履歴を読んでいるとみなし、末尾へ戻さない。
   const lastUserScrollTsRef = useRef(0);
   const prevTextRef = useRef(buffer.text);
   const clipboardImageSubmitPendingRef = useRef(false);
   // Latest buffer for async submission boundaries: the buffer memo captured
   // by handleSubmitAndClear's closure goes stale across its awaits, so
   // restore decisions must read the live object through this ref.
+  // 非同期の送信処理中に最新の入力バッファを参照するための ref。
+  // handleSubmitAndClear が取り込んだバッファは await の間に古くなるため、入力を復元するかはこの ref から現在の状態を読んで決める。
   const liveBufferRef = useRef(buffer);
   liveBufferRef.current = buffer;
   // Input and Enter can share a React batch. Only preview inserts that have
   // not appeared in a new buffer yet; fast-return text was already dispatched.
+  // 入力と Enter は同じ React の更新単位にまとまることがある。
+  // まだ新しいバッファに現れていない挿入だけを先に考慮する。
+  // 短い間隔の Enter と判定された文字列はすでに処理に渡されている。
   const pendingInsertRef = useRef<{
     buffer: TextBuffer;
     text: string;
@@ -628,6 +659,8 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
   // typing into a fresh prompt), and only if they haven't manually scrolled
   // within the repin window. Typing snaps you back to bottom once, but
   // continuous typing doesn't repeatedly force scroll recalculation.
+  // 空の入力欄で入力を始めたときに1回だけ、かつ直近に手動スクロールしていなければ末尾に移る。
+  // 入力を続けている間は、打鍵のたびにスクロールの再計算を強制しない。
   const RECENT_SCROLL_REPIN_WINDOW_MS = 3000;
   useEffect(() => {
     const wasEmpty = prevTextRef.current === '';
@@ -643,6 +676,7 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
   }, [buffer.text]);
 
   // Notify parent component about escape prompt state changes
+  // Esc の操作案内の状態が変わったことを親に通知する。
   useEffect(() => {
     if (onEscapePromptChange) {
       onEscapePromptChange(showEscapePrompt);
@@ -673,6 +707,8 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
       // Snapshot the composer text before the clipboard await: keystrokes
       // that land while a pending image capture materializes belong to the
       // user's next draft, not to this submission.
+      // クリップボードから画像を取得する前に、入力済みの本文を保存する。
+      // 取得を待つ間に打ち込まれた文字は今回の送信に混ぜず、次の下書きとして扱う。
       const textAtSubmit = liveBufferRef.current.text;
 
       let imagePastedContents = { ...buffer.imagePastedContent };
@@ -705,6 +741,10 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
       // Mark a submission of the accepted suggestion (armed → submitting)
       // before the programmatic clear below, so a failed submit can re-arm
       // the ESC revert while user-edited text stays non-revertable.
+      // コマンドの実行中に古い入力が見え続けないよう、onSubmit を呼ぶ前にバッファと補完の状態を消去する。
+      // 特に /compact では isCompacting により InputPrompt のマウントが続き、他のコマンドのような再マウントによる初期化がない。
+      // 採用した候補を送信するときは消去前に状態を送信中へ移す。
+      // 送信に失敗した場合だけ Esc で取り消せる状態に戻せるようにし、ユーザー自身が編集した文は取り消しの対象にしない。
       beginNextActionSubmission();
       // Capture what the clear below actually removes: the closure's buffer
       // is stale after the clipboard await above. That await also keeps the
@@ -712,6 +752,9 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
       // the capture — clearing would silently destroy them on a successful
       // submit. The submission keeps the snapshot taken at Enter and the
       // buffer keeps what the user sees.
+      // 消去の対象には、画像の取得後に実際にバッファにある内容を使う。
+      // 先に保存した参照は await の間に古くなり、その間も入力欄で編集できるので、無条件に消すと送信成功時に追加入力を失う。
+      // 送信には Enter 時点の本文を使い、画面で編集された下書きはバッファに残す。
       const bufferAtClear = liveBufferRef.current;
       const draftedDuringCapture =
         bufferAtClear.text !== textAtSubmit && bufferAtClear.text !== '';
@@ -719,6 +762,7 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
       if (!draftedDuringCapture) {
         // Clear through the same object the identity guard below compares
         // against, so "the buffer at clear time" is one coherent reference.
+        // 消去時のバッファを一意に比較できるよう、下の同一性判定と同じオブジェクトを通じて消去する。
         bufferAtClear.setText('');
       }
       resetCompletionState();
@@ -727,6 +771,8 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
       // Only restore the buffer if onSubmit signals rejection (returns false).
       // Pass the pre-expansion text (with paste placeholders) so @ reference
       // parsing only applies to user-typed content, not expanded paste data.
+      // onSubmit が false を返して送信を拒否したときだけ入力を復元する。
+      // @ 参照をユーザーが入力した部分だけで解析するため、貼り付けの仮表示を展開する前の本文を渡す。
       const preExpansionText =
         processedValue !== submittedValue ? submittedValue : undefined;
       const restoreFailedSubmission = () => {
@@ -737,6 +783,9 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
         // non-empty text; right after the clear and before any re-render
         // the ref still shows the stale pre-clear object, which must not
         // count as a draft.
+        // 画像取得中に入力してバッファに残っていた文も、自動消去後に新たに入力した文も次の下書きとして保つ。
+        // 後者と判断するには、消去後に再描画されてバッファの参照が変わり、本文が空でないことが必要。
+        // 消去直後で再描画前の ref に残る古い値を新しい下書きと取り違えない。
         const liveBuffer = liveBufferRef.current;
         if (
           draftedDuringCapture ||
@@ -747,11 +796,15 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
           // from history) must not become ESC-revertable, or ESC would
           // clear text the user typed themselves. Resolving also keeps the
           // state machine out of a stuck 'submitting'.
+          // 編集中の下書きを保持し、null を渡して候補の取り消しを再び有効にしない。
+          // 履歴から呼び出すなどして下書きが候補と偶然同じ文になっても、Esc でユーザー自身の入力を消さないため。
+          // 送信中の状態もここで終了させる。
           resolveFailedNextActionSubmission(null);
           return;
         }
         liveBuffer.setText(previousText);
         // Only a submission that began from armed re-arms the ESC revert.
+        // Esc で候補の採用を取り消せる状態に戻すのは、その状態から送信を始めた場合だけ。
         resolveFailedNextActionSubmission(previousText);
       };
       let result: boolean | void;
@@ -774,6 +827,7 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
         restoreFailedSubmission();
         // useInputHistory intentionally does not return the submission
         // Promise, so this boundary must handle rejected submissions itself.
+        // useInputHistory は意図的に送信の Promise を返さないため、送信が失敗して拒否された場合はここで処理する。
         runLogger.error('Error submitting input:', error);
         return;
       }
@@ -785,6 +839,8 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
       // Arm the stash restore only once the submission is known to have gone
       // through: a rejected submit puts the original text back, and that draft
       // must win over the stash.
+      // 送信が受理されたと分かってから、一時保管した下書きの復元を有効にする。
+      // 拒否された場合は送信前の入力が戻るので、そちらを優先する。
       markRestorePending();
       setSuppressWorkflowKeyword(false);
     },
@@ -852,6 +908,7 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
           ?.isSafeConcurrent;
 
       // Block all submissions while a foreground user shell command is running
+      // ユーザーのシェルコマンドがフォアグラウンドで動作している間は送信を受け付けない。
       if (activeShellId) {
         if (isSafeConcurrent) {
           handleSubmitAndClear(trimmedMessage).catch((error) => {
@@ -905,6 +962,8 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
   // Both ESC gesture counters (vim's double-ESC and the prompt's own) are
   // cleared together whenever the UI consumes an ESC, so the press cannot
   // seed or complete a gesture the user did not aim at.
+  // 画面が Esc を処理したら、Vim の Esc 2回押しと入力欄独自のカウンターを両方消去する。
+  // その入力で意図しないジェスチャーを始めたり完了させたりしないため。
   const clearEscapeGestures = useCallback(() => {
     resetVimEscapeHistory();
     resetEscapeState();
@@ -914,6 +973,9 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
   // INSERT mode the revert is deferred: that ESC belongs to the INSERT →
   // NORMAL transition (same deferral pattern as the completion dropdown in
   // revertNextActionOnEscape); from NORMAL mode the next press reverts.
+  // Esc で直前に採用した次の操作候補を取り消す。
+  // Vim の INSERT モードでは候補一覧を開いている場合と同様に取り消しを保留し、まず NORMAL への遷移に使う。
+  // NORMAL になってからの次の Esc で候補を取り消す。
   const revertNextActionWithVim = useCallback(
     (key: Key): boolean => {
       if (vimModeEnabled && vimMode === 'INSERT') {
@@ -925,14 +987,19 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
       // Cursor/history navigation can suppress completions without changing
       // the accepted text. A successful revert owns that stale suppression:
       // the now-empty prompt should show the restored Next actions again.
+      // カーソル移動や履歴の移動では、採用した本文が同じでも補完が抑制されることがある。
+      // 取り消しに成功したら古い抑制も解除し、空になった入力欄で次の操作候補を再表示する。
       setSuppressCompletion(false);
       // The revert cleared the buffer; mirror the double-ESC clear path so
       // completion state and history navigation don't stay mid-flight.
+      // 取り消しでバッファが空になったため、Esc 2回押しで消去した場合と同じく、補完と履歴移動も途中の状態に残さない。
       resetCompletionState();
       inputHistory.resetHistoryNav();
       // Forward the consumed ESC so vim also cancels a half-typed operator,
       // then clear both ESC gesture counters so this press seeds no
       // double-ESC that would swallow the user's next one.
+      // 処理済みの Esc を Vim にも渡して入力途中の操作を取り消し、その後で両方の Esc カウンターを戻す。
+      // ユーザーが次に押した Esc を、意図せず2回押しとして消費するのを防ぐ。
       vimHandleInput?.(key);
       clearEscapeGestures();
       return true;
@@ -954,6 +1021,10 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
   // first (deferred while vim is in INSERT mode), otherwise dismiss a
   // visible list — both before vim sees the key. Keeping the order in one
   // place stops the routes from drifting apart.
+  // Esc を受けるチャットのフォールバックと chat:escape で判定を共用する。
+  // まず直前に採用した候補を取り消し、Vim の INSERT 中ならその取り消しは保留する。
+  // 次に候補一覧が見えていれば閉じ、いずれも Vim にキーを渡す前に処理する。
+  // 優先順位を1箇所にまとめて経路による違いを防ぐ。
   const tryNextActionEscape = useCallback(
     (key: Key): boolean => {
       if (revertNextActionWithVim(key)) {
@@ -964,6 +1035,9 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
       // operator; clearing the gesture counters afterwards keeps this press
       // from completing or seeding a double-ESC (same order as the revert
       // branch above).
+      // 次の操作候補が見えていれば Esc を Vim より先に使って一覧を閉じ、同じ入力を Vim にも渡す。
+      // INSERT を抜けたり途中の操作を取り消したりできるようにするため。
+      // 候補の取り消しと同じく、最後にカウンターを消し、この打鍵が Esc 2回押しに数えられないようにする。
       if (dismissNextActionOnEscape()) {
         vimHandleInput?.(key);
         clearEscapeGestures();
@@ -980,6 +1054,7 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
   );
 
   // Effect to reset completion if history navigation just occurred and set the text
+  // 履歴の項目へ移動した直後に補完をリセットし、入力欄にその文を設定する。
   useEffect(() => {
     if (suppressCompletion) {
       resetCompletionState();
@@ -999,6 +1074,8 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
 
   // Helper function to handle loading queued messages into input
   // Returns true if we should continue with input history navigation
+  // キューのメッセージを入力欄へ戻す処理。
+  // 続いて入力履歴をたどる必要がある場合は true を返す。
   const tryLoadQueuedMessages = useCallback(() => {
     if (buffer.text.trim() === '' && popAllMessages) {
       const allMessages = popAllMessages();
@@ -1007,15 +1084,18 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
         return true;
       } else {
         // No queued messages, proceed with input history
+        // キューが空なので入力履歴の移動に進む。
         inputHistory.navigateUp();
       }
-      return true; // We handled the up arrow key
+      return true; // We handled the up arrow key（上キーの処理はここで完了している。）
     }
     return false;
   }, [buffer, popAllMessages, inputHistory]);
 
   // Handle clipboard pasting. Alt+V is image-only so Windows terminals do not
   // need to route image paste through the general text/OSC52 flow.
+  // クリップボードから貼り付ける。
+  // Windows 端末が画像をテキストや OSC52 共通の経路に通さず貼り付けられるよう、Alt+V は画像専用にする。
   const handleClipboardPaste = useClipboardPaste({ buffer, config });
   const handleClipboardImagePaste = useCallback(() => {
     void handleClipboardPaste({ imageOnly: true });
@@ -1030,6 +1110,8 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
     // KeypressContext intercepts the relaunch key at the lock and reopens the
     // window itself — but the terminal path never locks, so this stays as the
     // last line of defence.
+    // 同じバッファで複数の編集セッションを開始すると、ヒントと入力ロックを共有し、最初の終了通知でもう一方の編集中にロックが解除されてしまう。
+    // GUI エディターでは KeypressContext が再起動キーをロック時点で受けて同じウィンドウを再表示するが、端末エディターはロックを取らないため、ここでも多重起動を防ぐ。
     if (externalEditorBusyRef.current) {
       return;
     }
@@ -1045,6 +1127,7 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
 
   // Determines whether ESC should bypass local handlers (including vim) and
   // propagate to the Global app:escape handler for stream cancellation.
+  // ストリーミングの中止に使う Esc を、Vim などのローカルなハンドラーを通さず、グローバルの app:escape に渡すか判断する。
   const shouldEscapeDelegateToApp = useCallback((): boolean => {
     const isVimInsertMode = vimModeEnabled && vimMode === 'INSERT';
     const hasLocalEscapeHandler =
@@ -1080,6 +1163,12 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
    *   captured, or no queue available); the draft stays for the user.
    * - 'queued': the draft is in the queue and the composer is cleared.
    */
+  // 次のターン用に入力中の文をキューへ入れる。
+  // Tab のほか、即時送信で割り込む前にも使う。
+  // 通常の送信と同様、貼り付け内容を展開して画像も添える。
+  // blank は空白だけの下書きをキューに入れず消去した状態。
+  // rejected はスラッシュコマンド、シェル入力、取得中の画像、キューが使えない場合などに下書きを残した状態。
+  // queued はキューに追加して入力欄を空にした状態。
   const queueDraft = useCallback((): 'queued' | 'rejected' | 'blank' => {
     const text = buffer.text;
     const trimmed = text.trim();
@@ -1098,6 +1187,7 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
     }
     // A pasted clipboard image has no bytes until its capture lands; queueing
     // it now would send an empty attachment.
+    // クリップボードの画像は取得完了まで実データがないため、先にキューへ入れると空の添付ファイルが送られてしまう。
     if (hasPendingClipboardImages(buffer.imagePastedContent)) {
       setQueueErrorMessage('Image is still being captured, try again');
       return 'rejected';
@@ -1160,6 +1250,8 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
       );
       // Model selection is a two-step interaction: accept the highlighted
       // candidate, then submit. A complete model name must still execute.
+      // モデル選択は、候補を確定してから送信する2段階。
+      // モデル名を完全に入力した場合も実行できるようにする。
       if (!completedText || completedText.trim() === buffer.text.trim()) {
         return false;
       }
@@ -1195,6 +1287,7 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
         }
       };
       // Determine if this keypress is a history navigation command
+      // このキー入力が履歴を移動する操作かどうかを調べる。
       const isHistoryUp =
         !shellModeActive &&
         (keyMatchers[Command.HISTORY_UP](key) ||
@@ -1230,6 +1323,8 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
       // Reset completion suppression if the user performs any action other than
       // history navigation or cursor movement.
       // We explicitly skip this if we are currently navigating suggestions.
+      // 履歴移動とカーソル移動以外の操作をしたら、補完の抑制をリセットする。
+      // 入力候補そのものを移動しているときはリセットしない。
       if (!isSuggestionsNav) {
         setSuppressCompletion(
           isHistoryNav || isCursorMovement || keyMatchers[Command.ESCAPE](key),
@@ -1245,6 +1340,8 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
       // We should probably stop supporting paste if the InputPrompt is not
       // focused.
       /// We want to handle paste even when not focused to support drag and drop.
+      // ドラッグ＆ドロップに対応するため、入力欄にフォーカスがないときも貼り付けを処理している。
+      // この特別扱いが今も必要か、フォーカス時だけにできないかは検討事項。
       if (!focus && key.name !== 'paste') {
         return false;
       }
@@ -1252,6 +1349,8 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
       // Handle escape to close shortcuts panel first, before letting it bubble
       // up for cancellation. This ensures pressing Escape once closes the panel,
       // and pressing again cancels the operation.
+      // Esc は先にショートカットパネルを閉じるために使う。
+      // 1回目でパネルを閉じ、もう1回押したときに操作を取り消せるようにする。
       if (shortcutsHelpVisible && key.name === 'escape') {
         setShortcutsHelpVisible(false);
         return true;
@@ -1289,6 +1388,10 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
       // turn is responding — slash commands can respond without a model turn,
       // and a permission prompt owns the keyboard. Every other state falls
       // through so the same key still inserts a newline below.
+      // 即時送信は既定で改行と同じ Ctrl+Enter を使い、下書きをキューへ入れてから現在のモデルのターンに割り込み、次のターンとして送る。
+      // セッションの関連付けがなくローカルのモデルが応答中の場合だけ実行する。
+      // スラッシュコマンドにはモデルのターンを伴わない応答があり、権限確認中は確認画面が入力を受ける。
+      // それ以外は下の処理に渡し、同じキーで改行できるようにする。
       if (
         streamingState === StreamingState.Responding &&
         isModelTurnActive &&
@@ -1345,6 +1448,8 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
         // Guard window: treat any Enter within 40ms as a pasted newline.
         // Uses a ref so the guard is visible synchronously even when
         // PASTE_END + Enter land in the same discreteUpdates batch.
+        // 40ミリ秒以内の Enter は貼り付けた改行として扱う。
+        // PASTE_END と Enter が同じ discreteUpdates のまとまりで届いても即座に判定できるよう、ref に保持する。
         markUnsafePaste();
 
         let pasteSequence = key.sequence || '';
@@ -1352,6 +1457,8 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
         // macOS Cmd+V of a clipboard image often arrives from the terminal as
         // an empty bracketed paste. Probe the system clipboard for an image
         // without disturbing regular text/path paste handling.
+        // macOS でクリップボード画像を Cmd+V すると、端末から中身が空の括弧付き貼り付けイベントが届く場合がある。
+        // 通常のテキストやパスの貼り付けに影響を与えず、システムのクリップボードに画像があるか調べる。
         if (process.platform === 'darwin' && pasteSequence.length === 0) {
           void handleClipboardPaste({
             imageOnly: true,
@@ -1362,11 +1469,13 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
 
         // When pasting into an empty buffer, detect leading "!" to enter shell mode
         // (matches the typed-"!" behavior).
+        // 空の入力欄への貼り付けでは、手入力時と同様、先頭が ! ならシェルモードに入る。
         if (buffer.text === '' && pasteSequence.startsWith('!')) {
           setShellModeActive(true);
-          pasteSequence = pasteSequence.slice(1); // Strip the "!" prefix
+          pasteSequence = pasteSequence.slice(1); // Strip the "!" prefix（先頭の ! を取り除く。）
           if (pasteSequence.length === 0) {
             // Pasted just "!" — activate shell mode, nothing else to insert
+            // 貼り付けたのが ! だけならシェルモードに入り、本文は挿入しない。
             return true;
           }
         }
@@ -1389,6 +1498,10 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
         //
         // Image routing is purely syntactic here. Readability and decoding are
         // resolved behind the stable placeholder by the async image pipeline.
+        // ドラッグまたは貼り付けで入力した画像ファイルのパスは、対応モデルならその位置に [Image #N] の仮表示を挿入して PastedContent として扱う。
+        // パスを本文に残さず、クリップボードの画像と同じくバックグラウンドで準備を始める。
+        // 画像非対応モデルでは通常の @ 参照に変換する。
+        // この時点ではパスの形式だけを調べ、実際に読めるかとデコード結果は、仮表示を保持したまま非同期の画像処理で確定する。
         if (
           !shellModeActive &&
           (!currentModel || isVisionSupportedModel(listedModel)) &&
@@ -1422,6 +1535,7 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
         }
         // Escape is handled earlier to ensure it closes the panel before
         // potentially cancelling an operation
+        // 操作を取り消す前にパネルを閉じられるよう、Esc はこれより前で処理する。
         if (key.name === 'backspace' || key.sequence === '\b') {
           setShortcutsHelpVisible(false);
           return true;
@@ -1442,6 +1556,7 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
       }
 
       // Reset ESC count and hide prompt on any non-ESC key
+      // Esc 以外のキーが押されたら、Esc の回数をリセットして操作案内を隠す。
       if (key.name !== 'escape') {
         resetEscapeState();
       }
@@ -1453,6 +1568,8 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
       // A single ESC undoes a just-accepted next-action suggestion (deferred
       // until vim reaches NORMAL mode) or dismisses a visible preview —
       // both before vim gets the key.
+      // Esc 1回で直前に採用した操作候補を取り消すか、表示中のプレビューを閉じる。
+      // どちらも Vim にキーを渡す前に判定するが、採用の取り消しは Vim が NORMAL に戻るまで保留する。
       if (keyMatchers[Command.ESCAPE](key) && tryNextActionEscape(key)) {
         return true;
       }
@@ -1469,6 +1586,7 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
       }
 
       // Ctrl+O to expand/collapse paste placeholders
+      // Ctrl+O で貼り付けた内容の仮表示を展開または折りたたむ。
       if (keyMatchers[Command.EXPAND_PASTE](key)) {
         const handled = tryTogglePasteExpansion(buffer);
         if (handled) return true;
@@ -1485,7 +1603,7 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
         if (remainingInput.length > 0) {
           buffer.handleInput({ ...key, sequence: remainingInput });
         } else {
-          buffer.setText(''); // Clear the '!' from input
+          buffer.setText(''); // Clear the '!' from input（入力欄から ! を消す。）
         }
         return true;
       }
@@ -1518,6 +1636,7 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
 
         if (shellModeActive) {
           // Let app:escape handle abort when a command is running.
+          // コマンド実行中の中止は app:escape に任せる。
           if (activeShellId) {
             return false;
           }
@@ -1528,6 +1647,7 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
 
         // If we're generating and no local overlay consumed Escape, let it
         // propagate to the global cancellation handler.
+        // 生成中にローカルのパネルが Esc を使わなかったら、グローバルの中止ハンドラーに渡す。
         if (isGenerating) {
           return false;
         }
@@ -1539,6 +1659,8 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
       // NOTE: CLEAR_SCREEN (ctrl+l) handling removed — context routing now maps
       // ctrl+l to app:toggleBackgroundShellList via cross-context cascade to Global.
       // The old clear-screen behavior is superseded by the context binding system.
+      // 以前の Ctrl+L による画面消去の処理は取り除いた。
+      // 現在はコンテキスト間で Global までキー割り当てをたどり、app:toggleBackgroundShellList を実行する。
 
       if (shellModeActive && keyMatchers[Command.REVERSE_SEARCH](key)) {
         reverseSearch.enter();
@@ -1591,6 +1713,7 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
         }
 
         // Prevent up/down from falling through to regular history navigation
+        // 上下キーがそのまま通常の履歴移動にも伝わらないようにする。
         if (
           keyMatchers[Command.NAVIGATION_UP](key) ||
           keyMatchers[Command.NAVIGATION_DOWN](key)
@@ -1601,6 +1724,8 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
 
       // If the command is a perfect match, pressing enter should execute it.
       // We prioritize execution unless the user is explicitly selecting a different suggestion.
+      // 入力がコマンドと完全一致しているときの Enter は実行を優先する。
+      // ただし、ユーザーが別の候補を明示的に選んでいるときはその選択を尊重する。
       if (
         completion.isPerfectMatch &&
         keyMatchers[Command.SUBMIT](key) &&
@@ -1614,6 +1739,7 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
       }
 
       // Newline insertion
+      // 改行を挿入する。
       if (keyMatchers[Command.NEWLINE](key)) {
         buffer.newline();
         return true;
@@ -1624,13 +1750,13 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
           if (keyMatchers[Command.COMPLETION_UP](key)) {
             completion.navigateUp();
             hasUserNavigatedSuggestions.current = true;
-            setExpandedSuggestionIndex(-1); // Reset expansion when navigating
+            setExpandedSuggestionIndex(-1); // Reset expansion when navigating（候補を移動するときは展開状態を戻す。）
             return true;
           }
           if (keyMatchers[Command.COMPLETION_DOWN](key)) {
             completion.navigateDown();
             hasUserNavigatedSuggestions.current = true;
-            setExpandedSuggestionIndex(-1); // Reset expansion when navigating
+            setExpandedSuggestionIndex(-1); // Reset expansion when navigating（候補を移動するときは展開状態を戻す。）
             return true;
           }
         }
@@ -1640,7 +1766,7 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
           if (completion.suggestions.length > 0) {
             const targetIndex =
               completion.activeSuggestionIndex === -1
-                ? 0 // Default to the first if none is active
+                ? 0 // Default to the first if none is active（選択中の候補がなければ先頭を使う。）
                 : completion.activeSuggestionIndex;
 
             if (targetIndex < completion.suggestions.length) {
@@ -1691,6 +1817,9 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
                 // directory suggestion. When the argument position is empty
                 // (completionStart === completionEnd) the existing
                 // auto-execute/autocomplete behavior is preserved.
+                // 引数を途中まで入力して補完候補が出ても、ユーザーが自分で候補へ移動していなければ、Enter では入力した文字列をそのまま送る。
+                // シェルモードと同じく、自動で強調された先頭のディレクトリに入力パスを置き換えない。
+                // 引数をまだ入力していない場合は従来の自動実行・自動補完を保つ。
                 if (
                   isArgumentCompletion &&
                   !hasUserNavigatedSuggestions.current &&
@@ -1710,6 +1839,7 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
                   isAutoExecutableCommand(leafCommand)
                 ) {
                   // isArgumentCompletion guarantees leafCommand exists
+                  // isArgumentCompletion が真なら末端の leafCommand が存在する。
                   const completedText = completion.getCompletedText(suggestion);
                   if (completedText) {
                     setExpandedSuggestionIndex(-1);
@@ -1719,11 +1849,13 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
                   }
                 } else if (!isArgumentCompletion) {
                   // Existing logic for command name completion
+                  // コマンド名を補完する既存の処理。
                   const command =
                     completion.getCommandFromSuggestion(suggestion);
 
                   // Only auto-execute if the command has no completion function
                   // (i.e., it doesn't require an argument to be selected)
+                  // 引数を選ぶ必要がなく、補完関数がないコマンドだけを自動実行する。
                   if (
                     command &&
                     isAutoExecutableCommand(command) &&
@@ -1745,9 +1877,12 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
               // For Tab: always autocomplete the text into the input
               // For Enter + AT mode: autocomplete into input (don't submit)
               // For Enter + other modes: submit the completed text directly
+              // 既定では候補の文字列を入力欄に補う。
+              // Tab は常に入力欄への補完、@ 参照モードの Enter も入力欄への補完、それ以外のモードの Enter は補完した文字列の送信に使う。
               if (isEnterKey) {
                 if (completion.completionMode === CompletionMode.AT) {
                   // AT mode: insert into buffer, let user keep editing
+                  // @ 参照モードではバッファに挿入し、その後も入力を続けられるようにする。
                   completion.handleAutocomplete(targetIndex);
                   setExpandedSuggestionIndex(-1);
                   return true;
@@ -1766,12 +1901,16 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
               // (often a new command level) whose index is reset to 0, so the
               // previous level's navigation state must not carry over — it
               // would make the next Enter look "explicitly selected".
+              // 補完を確定すると、たとえば下位のコマンドに移った先の、新しい候補一覧が先頭選択で表示される。
+              // 前の一覧で手動選択した状態を引き継ぐと、次の Enter も明示的な選択による確定と誤判定されるため、移動の記録を戻す。
               hasUserNavigatedSuggestions.current = false;
-              setExpandedSuggestionIndex(-1); // Reset expansion after selection
+              setExpandedSuggestionIndex(-1); // Reset expansion after selection（候補を選択した後は展開状態を戻す。）
             }
           }
           // Only swallow key when suggestions exist or it's Tab (prevent tab insertion).
           // Let Enter fall through to submission when no suggestions to accept.
+          // 候補があるか、タブ文字の挿入を防ぐために Tab を受けた場合だけ、この場でキーを処理する。
+          // 採用できる候補がないときの Enter は送信処理に渡す。
           if (completion.suggestions.length > 0 || key.name === 'tab') {
             return true;
           }
@@ -1779,6 +1918,7 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
       }
 
       // Handle Tab key for command ghost text acceptance
+      // Tab でコマンドの薄い補完表示を採用する操作。
       if (
         key.name === 'tab' &&
         !key.shift &&
@@ -1806,10 +1946,13 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
           }
           // Check for queued messages first when input is empty
           // If no queued messages, inputHistory.navigateUp() is called inside tryLoadQueuedMessages
+          // 入力が空なら、まずキューにメッセージがあるかを調べる。
+          // なければ tryLoadQueuedMessages の中で inputHistory.navigateUp() が呼ばれる。
           if (tryLoadQueuedMessages()) {
             return true;
           }
           // Only navigate history if popAllMessages doesn't exist
+          // popAllMessages が提供されていない場合だけ、ここから入力履歴を移動する。
           inputHistory.navigateUp();
           return true;
         }
@@ -1827,6 +1970,7 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
           }
           // At bottom of history — let the composer hand focus to a lower
           // overlay such as AgentSessionRail when one is available.
+          // 履歴の末尾では、AgentSessionRail など入力欄の下にフォーカスを受け取る画面があれば Composer から移せるようにする。
           if (onHistoryDownOverflow?.()) {
             return true;
           }
@@ -1834,6 +1978,7 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
         }
       } else {
         // Shell History Navigation
+        // シェルの入力履歴を移動する。
         if (keyMatchers[Command.NAVIGATION_UP](key)) {
           if (
             (buffer.allVisualLines.length === 1 ||
@@ -1905,8 +2050,11 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
       // buffer.handleInput (text-buffer.ts), so every TextInput surface gets
       // them, not just the main prompt. They are reached via the delegation to
       // buffer.handleInput below.
+      // 行頭・行末への移動、カーソル左右の行削除、直前の単語の削除はいずれも共通のテキスト編集操作なので、下で text-buffer.ts の buffer.handleInput に渡す。
+      // この入力欄だけでなく、すべての TextInput で同じ操作が使える。
 
       // External editor
+      // 外部エディター
       if (keyMatchers[Command.OPEN_EXTERNAL_EDITOR](key)) {
         // eslint-disable-next-line @typescript-eslint/no-floating-promises
         handleExternalEditor();
@@ -1914,6 +2062,7 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
       }
 
       // Alt+V for image-only clipboard paste
+      // Alt+V でクリップボードの画像だけを貼り付ける。
       if (keyMatchers[Command.PASTE_CLIPBOARD_IMAGE](key)) {
         handleClipboardImagePaste();
         return true;
@@ -1921,6 +2070,7 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
 
       // Application-level clipboard fallback where input.paste is configured.
       // Native Windows text paste is terminal-owned by default.
+      // input.paste が設定されている場合の、アプリ側のクリップボード代替処理。
       if (keyMatchers[Command.PASTE_CLIPBOARD](key)) {
         // eslint-disable-next-line @typescript-eslint/no-floating-promises
         handleClipboardPaste();
@@ -1930,12 +2080,17 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
       // Ctrl+B is handled by the conditionally registered Chat action while a
       // foreground execution exists. Otherwise this fallback interprets it as
       // MOVE_LEFT.
+      // フォアグラウンドの処理があれば、その間だけ登録する Chat 操作が Ctrl+B を受け取る。
+      // それ以外ではこのフォールバックがカーソルを左へ移動する。
 
       // NOTE: CLEAR_INPUT (ctrl+c) handling removed — the Chat:edit:clear action
       // handler now handles this. It clears buffer + resets completion, returns false
       // to cascade to Global:app:interrupt for quit counting.
+      // Ctrl+C による入力消去は Chat:edit:clear に移した。
+      // バッファを消去して補完をリセットした後に false を返し、終了要求の回数を扱う Global:app:interrupt にも入力を伝える。
 
       // Exit shell mode on backspace when input is empty
+      // 入力欄が空の状態で Backspace を押したら、シェルモードを終了する。
       if (
         shellModeActive &&
         buffer.text === '' &&
@@ -1946,11 +2101,13 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
       }
 
       // Fall back to the text buffer's default input handling for all other keys
+      // その他のキーはテキストバッファの標準の入力処理に任せる。
       const handled = buffer.handleInput(key);
 
       if (handled) {
         rememberPendingInsert();
         // Clear completion affordances when user types regular characters.
+        // 通常の文字を入力し始めたら、補完の表示を消す。
         if (
           promptCompletion.text &&
           key.insertable &&
@@ -2028,6 +2185,8 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
   // ─── Keyboard Context Registration (Phase 1) ───
   // Chat context is now managed centrally by useAppFocusContextSync() in AppContainer.
   // Only non-managed contexts are registered here.
+  // キーボードコンテキストの登録（第1段階）。
+  // Chat コンテキストは AppContainer の useAppFocusContextSync() で一元管理するため、ここにはそこで管理しないコンテキストだけを登録する。
   useRegisterKeyboardContext(
     'Autocomplete',
     shouldShowSuggestions && completion.suggestions.length > 1,
@@ -2036,6 +2195,7 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
   useRegisterKeyboardContext('CommandSearch', commandSearchActive);
 
   // ─── Autocomplete Action Handlers (Phase 2, Step 2.5) ───
+  // 自動補完の操作ハンドラー（第2段階、手順2.5）
   const autocompleteActive =
     shouldShowSuggestions && completion.suggestions.length > 1;
   useRegisterActionHandlers(
@@ -2067,6 +2227,11 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
         // dropdowns. NOTE: registering a real 'input:submit' action handler for
         // Chat would intercept before the fallback and silently break this.
         // Tab is unaffected: it still completes the highlighted row.
+        // /plugins のように実行可能なコマンドを入力し終えた状態の Enter は、先頭のサブコマンドへの自動補完ではなくコマンドの実行に使う。
+        // false を返すと、Chat の Enter に割り当てた input:submit には専用ハンドラーがないため、フォールバックの handleInput が完全一致の判定を行う。
+        // 以前は似た分岐の片方にしか判定がなく、複数の候補を開いていると機能しなかった。
+        // Chat に input:submit のハンドラーを登録するとフォールバックに届かなくなる点に注意。
+        // Tab では従来どおり選択中の候補を補完する。
         if (
           isEnterKey &&
           completion.slashCompletionRange.isCompletedRunnableCommand &&
@@ -2124,6 +2289,9 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
               // navigated to a suggestion (mirrors shell-mode Enter and the
               // handleInput branch above). Empty argument position keeps the
               // existing auto-execute/autocomplete behavior.
+              // 引数補完で入力途中の文字があれば、明示的に候補へ移動していない限り、Enter は入力した内容をそのまま送る。
+              // 上の handleInput およびシェルモードの Enter と同じ扱い。
+              // 引数が空なら既存の自動実行・自動補完に従う。
               if (
                 isArgumentCompletion &&
                 !hasUserNavigatedSuggestions.current &&
@@ -2169,6 +2337,7 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
             if (isEnterKey) {
               if (completion.completionMode === CompletionMode.AT) {
                 // AT mode: insert into buffer, let user keep editing
+                // @ 参照モードではバッファに挿入し、引き続きユーザーが編集できるようにする。
                 completion.handleAutocomplete(targetIndex);
                 setExpandedSuggestionIndex(-1);
                 return true;
@@ -2185,6 +2354,7 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
             completion.handleAutocomplete(targetIndex);
             // Mirrors handleInput: the accepted completion produces a fresh
             // suggestion list, so the old navigation state is stale.
+            // handleInput と同じく、補完の確定で新しい候補一覧に変わるため、元の一覧での移動状態を引き継がない。
             hasUserNavigatedSuggestions.current = false;
             setExpandedSuggestionIndex(-1);
           }
@@ -2219,6 +2389,8 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
         // ESC while the dropdown is open closes it and keeps the text; a
         // just-accepted suggestion stays revertable on the next ESC
         // (revertNextActionOnEscape declines while suggestions show).
+        // 補完の一覧を開いているときの Esc は一覧だけを閉じ、本文を残す。
+        // revertNextActionOnEscape は候補一覧の表示中には処理しないため、直前に採用した候補は次の Esc で取り消せる。
         completion.resetCompletionState();
         setExpandedSuggestionIndex(-1);
         onFooterSuggestionsRelease?.();
@@ -2229,12 +2401,14 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
   );
 
   // ─── HistorySearch Action Handlers (Phase 2, Step 2.9) ───
+  // 履歴検索の操作ハンドラー（第2段階、手順2.9）
   useRegisterActionHandlers(
     'HistorySearch',
     {
       'history:search:next': () =>
         // Ctrl+R cycles to next match (already in search mode)
-        true, // handled by existing search logic in handleInput
+        // 検索モード中の Ctrl+R は次の一致箇所へ移動する。
+        true, // handled by existing search logic in handleInput（handleInput の既存の検索処理で扱う。）
       'history:search:accept': () => {
         reverseSearch.finish({ autocomplete: true });
         return true;
@@ -2255,6 +2429,7 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
   );
 
   // ─── CommandSearch Action Handlers (Phase 2, Step 2.9) ───
+  // コマンド検索の操作ハンドラー（第2段階、手順2.9）
   useRegisterActionHandlers(
     'CommandSearch',
     {
@@ -2263,7 +2438,7 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
           commandSearchCompletion.navigateUp();
           return true;
         }
-        return true; // Prevent falling through to history nav
+        return true; // Prevent falling through to history nav（そのまま履歴移動にも伝わるのを防ぐ。）
       },
       'suggest:focusNext': () => {
         if (commandSearchCompletion.showSuggestions) {
@@ -2288,6 +2463,8 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
   // ─── Chat Action Handlers (Phase 3) ───
   // Dedicated action handlers for critical Chat keys that need explicit
   // cascading behavior (returning false to let the next context handle).
+  // チャットの操作ハンドラー（第3段階）。
+  // 次のコンテキストにも処理させる必要がある重要なキーを専用のハンドラーで受け、必要に応じて false を返す。
   useRegisterActionHandlers(
     'Chat',
     {
@@ -2295,10 +2472,14 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
         // ESC handling extracted from handleInput so the context routing system
         // dispatches it directly (rather than relying on the Chat fallback, which
         // is blocked when Global's app:escape handler exists).
+        // Esc を handleInput から切り出し、コンテキストの振り分けから直接呼べるようにした。
+        // Global に app:escape のハンドラーがある場合、Chat のフォールバックには届かないため。
 
         // Mirror the handleInput focus guard: an unfocused prompt must not
         // consume ESC (single or double press) — cascade to the overlay /
         // Global layers instead of clearing the composer behind the user.
+        // handleInput と同じく、入力欄にフォーカスがなければ Esc の1回押しも2回押しも使わない。
+        // 背後で下書きを消去せず、手前の画面や Global に伝える。
         if (!focus) {
           return false;
         }
@@ -2310,6 +2491,8 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
         // A single ESC undoes a just-accepted next-action suggestion
         // (deferred until vim reaches NORMAL mode) or dismisses a visible
         // Next list — both before vim gets the key.
+        // Esc を1回押すと、直前に採用した操作候補を取り消すか、表示中の候補一覧を閉じる。
+        // Vim がキーを受け取る前に判定し、採用の取り消しは NORMAL に戻るまで保留する。
         if (tryNextActionEscape(_key)) {
           return true;
         }
@@ -2317,17 +2500,21 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
         // Vim INSERT → NORMAL: when vim is in INSERT mode, ESC should transition
         // to NORMAL mode rather than triggering chat escape/rewind behavior.
         // vimHandleInput returns true if vim consumed the key (INSERT→NORMAL).
+        // Vim の INSERT 中の Esc は NORMAL に戻るために使い、チャットの取り消しや巻き戻しは始めない。
+        // Vim がこの遷移にキーを使ったときは vimHandleInput が true を返す。
         if (vimHandleInput && vimHandleInput(_key)) {
           return true;
         }
 
         // Cancel reverse search
+        // 履歴の逆方向検索を取り消す。
         if (reverseSearchActive) {
           reverseSearch.cancel();
           setExpandedSuggestionIndex(-1);
           return true;
         }
         // Cancel command search
+        // コマンドの検索を取り消す。
         if (commandSearchActive) {
           commandSearch.cancel();
           setExpandedSuggestionIndex(-1);
@@ -2338,6 +2525,9 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
         // unconditionally true on a slash line (completionMode !== IDLE), so it
         // would swallow ESC while leaving the ghost on screen. Sits after
         // shouldEscapeDelegateToApp() so ESC during generation still cancels.
+        // 行内の薄い補完表示を閉じる。
+        // 候補一覧が見えていればそちらが先だが、スラッシュコマンドの行では下のリセット条件が常に成立するので、その前に消さないと Esc が消費されても表示が残る。
+        // 生成中の Esc は中止に使えるよう、この処理は shouldEscapeDelegateToApp() の後に置く。
         if (
           !(completion.showSuggestions && shouldShowSuggestions) &&
           promptCompletion.text
@@ -2360,6 +2550,10 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
         // task uncancellable until the user clears the input. While
         // responding, only actually visible suggestions may own ESC;
         // otherwise the key falls through to the app:escape cascade below.
+        // 自動補完の候補を閉じる。
+        // showSuggestions は非同期の effect による更新が遅れることがあるため、通常はバッファの文面から同期計算する completionMode で判定し、生成を取り消す前に開いている一覧を閉じる。
+        // ただし応答中は、スラッシュコマンドの行であるだけで、一覧を閉じても completionMode が IDLE に戻らない。
+        // ここで続けて Esc を使い切ると、入力を消去するまで実行中のタスクを中止できないため、応答中に Esc を消費するのは候補が実際に見えている場合だけとし、その他は app:escape へ渡す。
         const suggestionsVisible =
           completion.showSuggestions || shouldShowSuggestions;
         if (
@@ -2374,8 +2568,10 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
           return true;
         }
         // Exit shell mode
+        // シェルモードを終了する。
         if (shellModeActive) {
           // Let app:escape handle abort when a command is running.
+          // コマンド実行中の中止は app:escape に任せる。
           if (activeShellId) {
             return false;
           }
@@ -2384,10 +2580,12 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
           return true;
         }
         // If streaming, cascade to Global app:escape for cancellation
+        // ストリーミング中は、取り消しを行う Global の app:escape に入力を渡す。
         if (streamingState !== StreamingState.Idle) {
           return false;
         }
         // Double-press ESC → rewind (or clear buffer)
+        // Esc を2回押すと、巻き戻すかバッファを消去する。
         handleEscPress();
         return true;
       },
@@ -2417,11 +2615,13 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
       'edit:clear': (key: Key) => {
         // Ctrl+C: clear buffer + reset completion + reset history nav, then
         // return false so the event cascades to Global:app:interrupt for quit counting.
+        // Ctrl+C でバッファを消去し、補完と履歴移動をリセットする。
+        // その後 false を返し、終了操作を数える Global:app:interrupt にも入力を渡す。
         buffer.handleInput(key);
         resetCompletionState();
         inputHistory.resetHistoryNav();
         onFooterSuggestionsRelease?.();
-        return false; // cascade to Global:app:interrupt
+        return false; // cascade to Global:app:interrupt（Global:app:interrupt に入力を渡す。）
       },
       'input:paste': () => {
         void handleClipboardPaste();
@@ -2434,12 +2634,14 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
       'input:stash': () => {
         // Mirror the chat:escape focus guard: an unfocused prompt must not
         // rearrange the composer behind the user.
+        // chat:escape と同じくフォーカスを確認し、他の画面を操作しているユーザーの背後で下書きを移動しない。
         if (!focus) {
           return false;
         }
         const result = toggleStash();
         // Nothing to stash and nothing to bring back: stay silent and let the
         // key cascade, exactly as it did before this binding existed.
+        // 保管する下書きも取り出す下書きもなければ通知せず、このキー割り当てがなかったときと同じく次のコンテキストに入力を渡す。
         if (result === 'noop') {
           return false;
         }
@@ -2466,6 +2668,10 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
   // When handleInput returns false (e.g. Ctrl+C: buffer cleared but needs to
   // bubble for quit counting), context routing falls through to legacy handlers
   // that are still registered at lower priorities (e.g. AppContainer quit at 50).
+  // Chat のフォールバック（第2段階、手順2.6）。
+  // handleInput は副作用、状態遷移、貼り付けなど多くの処理を扱うため、個々のハンドラーに分割せず、専用のコンテキストで扱わなかったキーを受け取る。
+  // 以前の useKeypress(handleInput) も登録すると、Ctrl+C などで false を返した後に古い経路でも handleInput が呼ばれて二重に動くため、登録先はこのフォールバックに一本化した。
+  // false を返した場合は、終了回数を数える優先度50の AppContainer など、より低い優先度で残っているハンドラーへ渡る。
   useRegisterFallbackHandler(
     'Chat',
     useCallback(
@@ -2477,6 +2683,7 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
 
   // Legacy suggest FocusZone removed — now handled by Autocomplete context
   // action handlers (suggest:focusPrevious, suggest:focusNext, etc.) registered above.
+  // 以前の候補用 FocusZone は削除し、上で登録した Autocomplete コンテキストの suggest:focusPrevious、suggest:focusNext などの操作ハンドラーで扱う。
 
   const [cursorVisualRowAbsolute, cursorVisualColAbsolute] =
     buffer.visualCursor;
@@ -2485,6 +2692,8 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
   // search and the external editor's placeholder are either
   // not prose or not settled enough to judge, and underlines are noise to a
   // screen reader.
+  // スペルチェックはユーザーが執筆中の文章にだけ適用する。
+  // シェルコマンド、履歴の検索語、外部エディター用の仮表示は文章ではないか入力が確定しておらず、下線はスクリーンリーダーにも余分な情報になる。
   const { spansByLine: spellcheckSpansByLine, color: spellcheckColor } =
     useSpellcheckHighlights({
       buffer,
@@ -2500,6 +2709,8 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
 
   // Declare the terminal cursor position so the OS IME candidate window
   // follows the text caret (critical for CJK input methods).
+  // 端末のカーソル位置を OS に伝え、IME の候補ウィンドウが入力位置に追従できるようにする。
+  // CJK の入力で特に重要。
   const cursorLineText =
     buffer.viewportVisualLines[
       cursorVisualRowAbsolute - buffer.visualScrollRow
@@ -2623,6 +2834,8 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
 
   // Names a mid-prompt `/token` may resolve to, so the highlighter can accent
   // a real command without accenting ordinary paths like `ls /usr/bin`.
+  // 入力の途中にあるスラッシュ付きの語が実際のコマンド名として解決できるかを調べるための名前一覧。
+  // ls /usr/bin のような通常のパスまで強調するのを防ぐ。
   const knownCommandNames = useMemo(() => {
     const names = new Set<string>();
     for (const cmd of slashCommands) {
@@ -2638,6 +2851,7 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
 
   // The canonical input frame is transparent, so cursor highlighting always
   // uses the terminal surface and restores the terminal default background.
+  // 標準の入力枠は透明なので、カーソルを強調するときは端末の背景を使い、後で端末の既定背景色に戻す。
   const cursorSurfaceColor = useMemo(
     () => resolveColor(terminalBg) || terminalBg,
     [terminalBg],
@@ -2647,6 +2861,8 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
   // fg=boxBg and bg=textColor, avoiding SGR 7 inverse ambiguity.
   // Uses raw SGR codes so the tokenizer correctly assigns per-cell styles and
   // restores either the painted input surface or the terminal default.
+  // カーソル位置の文字を強調するため、前景色に枠の背景色、背景色に文字色を明示し、SGR 7 の反転時の曖昧さを避ける。
+  // SGR を直接組み立てるとトークナイザーがセルごとに装飾を割り当てられ、描画後は入力欄の背景色または端末の既定色に戻せる。
   const highlightCursor = useCallback(
     (char: string, textColor: string): string => {
       if (
@@ -2657,10 +2873,13 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
         // Fallback: colors are not hex (e.g. ansi theme uses Ink names like
         // 'black', 'magenta'), so raw SGR truecolor codes won't work.
         // Use simple inverse which works everywhere, even if imperfect.
+        // ANSI テーマの black や magenta などの色名では、RGB の SGR シーケンスを直接作れない。
+        // その場合は完全に同じ色にならなくても広く使える単純な反転表示に戻す。
         return chalk.inverse(char);
       }
       // Build raw SGR sequences so the tokenizer sees a clean transition:
       //   normal -> cursor colors -> input surface/default background.
+      // 通常の色、カーソルの色、入力面または端末既定の背景色の順に切り替わったことをトークナイザーが認識できるよう、SGR の列を直接組み立てる。
       const cursorFg = hexToSgrFg(cursorSurfaceColor);
       const cursorBg = hexToSgrBg(textColor);
       const restoreFg = hexToSgrFg(textColor);
@@ -2673,6 +2892,8 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
   // Build viewport lines synchronously — like cc's Cursor.render() approach.
   // text-buffer already slices visual lines to the viewport (viewportVisualLines)
   // and tracks scroll position (visualScrollRow). No VirtualizedList needed.
+  // CC の Cursor.render() と同じ発想で、表示領域の各行を同期的に組み立てる。
+  // text-buffer が折り返した行を viewportVisualLines に切り出し、visualScrollRow にスクロール位置を持つため、VirtualizedList は不要。
   const renderVisualLine = useCallback(
     (lineText: string, absoluteVisualIdx: number): React.ReactNode => {
       const mapEntry = buffer.visualToLogicalMap[absoluteVisualIdx];
@@ -2704,6 +2925,8 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
       );
       // Misspellings decorate prose only, so they are cut out of the plain
       // runs and never touch a command, an @ reference, or a placeholder.
+      // スペルミスの装飾は通常の文章にだけ付ける。
+      // 平文の部分から対象範囲を切り出し、コマンド、@ 参照、仮表示には重ねない。
       const spellSpans = spellcheckSpansByLine.get(logicalLineIdx) ?? [];
       let charCount = 0;
       segments.forEach((seg, segIdx) => {
@@ -2744,6 +2967,7 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
               const runEnd = runStart + runLen;
               // The word under the cursor is never marked, so the cursor cell
               // and an underlined run cannot land on each other.
+              // カーソルがある単語には印を付けず、カーソルのセルとスペルチェックの下線が重ならないようにする。
               if (relCol >= runStart && relCol < runEnd) {
                 const charToHighlight = cpSlice(
                   display,
@@ -2786,6 +3010,9 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
             // would leave a stray gap column after the cursor cell. A hint
             // that is only whitespace normalizes to '' and still gets the
             // plain end-of-line cursor below.
+            // argument-hint の引用符の内側にある先頭の空白は、frontmatter パーサーが引用符を外す前に両端を整えるため残る。
+            // そのままではカーソルの後に余計な1桁ができる。
+            // 空白だけのヒントは空文字列に正規化し、下の通常の行末カーソルを表示する。
             completion.commandArgumentHint.trimStart()
           : '';
       if (
@@ -2802,6 +3029,8 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
       // The cursor sits *on* the ghost's first character rather than in a
       // blank cell before it — a leading blank would push the whole suggestion
       // one column to the right of where the text will actually land.
+      // カーソルを候補の先頭文字に重ねる。
+      // その前に空のセルを置くと、補完するときの実際の開始位置より候補全体が1桁右へずれてしまう。
       const cursorOnGhost = Boolean(
         focus &&
           isOnCursorLine &&
@@ -2854,6 +3083,7 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
 
   // Cursor visibility is now handled synchronously by text-buffer's scrollRowState
   // (see text-buffer.ts lines 2958-2970). No async scroll sync needed.
+  // カーソルを表示範囲に収める処理は text-buffer の scrollRowState が同期的に行うため、非同期のスクロール位置合わせは不要。
 
   useEffect(() => {
     if (onSuggestionsVisibilityChange) {
@@ -2893,6 +3123,8 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
   const showSuggestionsSeparator = !renderSuggestionsInFooter;
   // Ratcheting this height prevents suggestion filtering from shrinking the prompt
   // without adding extra blank footer rows.
+  // 候補の絞り込みで高さを縮めないように保ち、入力欄が縮むのを防ぐ。
+  // フッターに余分な空行を取る必要はない。
   const currentSuggestionsHeight =
     shouldShowSuggestions && activeCompletion.suggestions.length > 0
       ? Math.min(activeCompletion.suggestions.length, MAX_SUGGESTIONS_TO_SHOW) +
@@ -2975,6 +3207,7 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
     suggestionsPosition === 'footer' ? 'below' : suggestionsPosition;
 
   // Shared prompt prefix element
+  // 共通の入力プロンプトの接頭辞
   const promptPrefix = (
     <>
       {shellModeActive ? (
@@ -2998,11 +3231,15 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
   // The next action is a preview until Tab accepts it. Keep it out of the
   // text buffer so Enter cannot submit it and typing starts the user's draft.
   // Ink wraps the preview, including CJK text, within the input frame.
+  // 次の操作は Tab で採用するまでプレビューとして表示し、バッファには入れない。
+  // Enter で誤って送信されず、文字を打てばユーザー自身の下書きが始まる。
+  // プレビューは CJK 文字を含め、Ink が入力枠の幅で折り返す。
   const emptyInputHint = nextActionSuggestions.isVisible
     ? nextActionSuggestions.suggestions[0]?.text || placeholder
     : placeholder;
 
   // Shared input content element
+  // 共通の入力本文の表示要素
   const defaultInputContent =
     buffer.text.length === 0 && emptyInputHint ? (
       <Box ref={inputCursorRef} width="100%">
@@ -3052,6 +3289,9 @@ export const InputPrompt: React.FC<InputPromptProps> = ({
   // the terminal keeps rendering normally while the user edits elsewhere and
   // KeypressContext's input lock makes the prompt deaf to everything but the
   // two escape hatches named here.
+  // 外部エディターが入力を受け持つ間は入力欄に案内を表示する。
+  // 端末エディターは画面を消去するため、主に、別のウィンドウで編集している間も端末の描画が続く GUI エディター向け。
+  // 入力ロック中は KeypressContext が、ここで案内する2つの操作以外を入力欄に渡さない。
   const inputContent = isExternalEditorActive ? (
     <Box ref={inputCursorRef}>
       <Text color={theme.text.secondary}>

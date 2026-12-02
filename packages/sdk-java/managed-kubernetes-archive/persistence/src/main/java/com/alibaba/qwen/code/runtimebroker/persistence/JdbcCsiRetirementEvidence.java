@@ -18,6 +18,10 @@ import java.util.function.Function;
  * The saved retirement's terminal proof together with the execution and resource rows that belong
  * to its own Session. Every read is keyed by the Binding or the Session scope, so a retirement
  * never scans or locks another tenant's rows.
+ *
+ * 保存された廃止処理の終端の証明と、その処理自身のセッションに属する
+ * 実行行・リソース行を扱う。どの読み取りもバインディングまたはセッションの
+ * 範囲をキーとするため、他のテナントの行を走査したりロックしたりすることはない。
  */
 public final class JdbcCsiRetirementEvidence {
     private static final ObjectMapper JSON = new ObjectMapper();
@@ -36,7 +40,7 @@ public final class JdbcCsiRetirementEvidence {
         return evidence(connection, original, proof, JdbcCsiActivationAdmission.JournalRead.LIVE, sealedBindingVersion);
     }
 
-    /** A saved FROZEN application is re-read after its writer lease may have expired. */
+    /** A saved FROZEN application is re-read after its writer lease may have expired. （保存済みの FROZEN 状態のアプリケーションを読み直す時点では、書き込みリースがすでに失効している場合がある。） */
     public static Evidence saved(Connection connection, JdbcCsiApplicationRetirement.Authority authority,
             JdbcRuntimeBindingRepository bindings,
             com.alibaba.qwen.code.managedagent.persistence.JdbcJournalPacks packs) throws SQLException {
@@ -77,6 +81,10 @@ public final class JdbcCsiRetirementEvidence {
      * The prepared commit body is bounded by {@link #BODY_LIMIT}, not by the short-text helper's
      * 4096-character cap: its base64 reaches roughly 175 KB, so a short-text read would refuse every
      * retirement whose body exceeds 3072 bytes and strand it after FROZEN.
+     *
+     * 準備したコミット本体に適用する上限は BODY_LIMIT である。Base64 表現は
+     * 約 175 KB に達するので、短いテキスト用ヘルパーの 4096 文字制限を使うと、
+     * 本体が 3072 バイトを超えるすべての廃止処理が拒否され、FROZEN の後で先に進めなくなる。
      */
     static JsonNode frozenCommit(byte[] frozenBytes) {
         JsonNode frozen = JSON.valueToTree(ManagedCsiFilesProtocol.parse(frozenBytes, FROZEN_LIMIT));

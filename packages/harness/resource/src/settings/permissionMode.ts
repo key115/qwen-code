@@ -10,6 +10,9 @@
  * representation. Unknown values are returned unchanged so callers can report
  * the original invalid input.
  */
+// 利用者が指定した権限モードを、設定で使う正規の表現に変換する。
+// 未知の値はそのまま返し、呼び出し元が元の入力を示してエラーを
+// 報告できるようにする。
 export function normalizePermissionModeValue(value: string): string {
   const canonical = value.toLowerCase().replace(/[^a-z0-9]/g, '');
 

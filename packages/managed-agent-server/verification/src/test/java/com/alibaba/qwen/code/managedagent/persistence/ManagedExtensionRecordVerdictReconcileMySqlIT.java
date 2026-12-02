@@ -70,9 +70,12 @@ class ManagedExtensionRecordVerdictReconcileMySqlIT {
                                 new JdbcManagedExtensionRecordStore(gateJdbc);
                         // The production ordinary reads ahead of the commit:
                         // the transaction snapshot is established here.
+                        // コミット前の本番どおりの通常の読み取り。トランザクションのスナップショットはここで確立
+                        // する。
                         gateJdbc.queryForObject(
                                 "SELECT COUNT(*) FROM" + " ma_session_record", Long.class);
                         // The mint lands only after that snapshot.
+                        // 新規作成がコミットされるのは、そのスナップショットの後である。
                         mintJdbc.update(
                                 "INSERT INTO ma_session"
                                         + " (tenant_id, session_id, agent_id,"

@@ -102,6 +102,7 @@ class ManagedExtensionRecordStoreTest {
                                 .view(revision.required("view")));
             }
             // The list lives in SQL: another store instance reads it alike.
+            // リストは SQL に永続化され、別のストアインスタンスからも同じように読み取れる。
             assertThat(new JdbcManagedExtensionRecordStore(jdbc, state)
                     .listTasks(TENANT, sessionId, null, null, 10).tasks())
                     .extracting(JdbcManagedExtensionRecordStore.TaskRow::taskId)
@@ -148,16 +149,20 @@ class ManagedExtensionRecordStoreTest {
                 .findTask(TENANT, sessionId, taskId).orElseThrow();
         assertThat(row.kind()).isEqualTo("background_shell");
         // #13746 F2: only a child Session kind names a child Session.
+        // #13746 F2。子セッションを指すのは子セッションの種別だけである。
         assertThat(records.childSessionId(TENANT, sessionId, row)).isNull();
         assertThat(row.projection().state()).isEqualTo("waiting");
         assertThat(row.projection().runtimeState()).isEqualTo("ready");
         assertThat(row.projection().startedAt()).isEqualTo(2_000L);
         assertThat(row.projection().settledAt()).isNull();
         // H4f-c: a live background Shell takes a public cancel.
+        // H4f-c。実行中のバックグラウンド Shell は公開 API からキャンセルできる。
         assertThat(ManagedExtensionProjection.taskActions(row.kind(),
                 row.projection().state())).containsExactly("cancel");
         // A revision naming a resource outside the transaction's closure is
         // refused, and nothing of it persists.
+        // トランザクションが含む範囲外のリソースを指すリビジョンは拒否され、そのリビジョンの内容は何も
+        // 永続化されない。
         String other = UUID.randomUUID().toString();
         ExtensionRecordJournal broken = journal(other);
         var bx1 = broken.requestDomain("broken-1", "child_run",
@@ -206,6 +211,7 @@ class ManagedExtensionRecordStoreTest {
         assertThat(records.findTask(TENANT, sessionId, taskId).orElseThrow()
                 .projection().state()).isEqualTo("completed");
         // The acceptance is a receipt, not a task: the child task alone shows.
+        // 受理は受領記録であり、表示されるタスクは子タスクだけである。
         commitDomain(journal, "accept-1", "child_acceptance",
                 acceptance(resultResource, receiptResource, "accepted"),
                 List.of(resultResource, receiptResource));
@@ -227,6 +233,7 @@ class ManagedExtensionRecordStoreTest {
         ObjectNode schedule = ((ObjectNode) ManagedAutomationRecordContractTest
                 .fixtures().get("templates").get("schedule")).deepCopy();
         // The template's promptRef names a resource this Session never held.
+        // テンプレートの promptRef は、このセッションが一度も保持していないリソースを指す。
         String unheld = UUID.randomUUID().toString();
         ExtensionRecordJournal unheldJournal = journal(unheld);
         schedule.put("scheduleId", "prompt-schedule-" + unheld);
@@ -240,6 +247,7 @@ class ManagedExtensionRecordStoreTest {
         schedule.set("promptRef", hookRef(prompt));
         String sessionId = UUID.randomUUID().toString();
         // H6b: a persistent definition lives in its target Session.
+        // H6b。永続的な定義は対象セッションに属する。
         ExtensionRecordJournal foreign = journal(sessionId);
         assertRefused("a persistent Schedule targeting another Session",
                 sessionId, JdbcManagedExtensionRecordStore.ERROR_REJECTED,
@@ -273,6 +281,8 @@ class ManagedExtensionRecordStoreTest {
                 "schedule-" + sessionId, occurrenceKey));
         // H6b: no definition, a stale revision and an underived id refuse
         // before anything is written; the bound run commits.
+        // H6b。定義がない場合、リビジョンが古い場合、規定どおりに導出していない ID の場合は書き込み前に
+        // 拒否する。正しく結び付いた実行はコミットされる。
         assertRefused("a run without its definition", sessionId,
                 JdbcManagedExtensionRecordStore.ERROR_REJECTED,
                 "must bind to its live definition",
@@ -296,6 +306,8 @@ class ManagedExtensionRecordStoreTest {
                         "automation_run", renamed, List.of(), 1_000)));
         // A run citing gate output the Session does not hold refuses; the
         // same run with the resource commits, closed over it like a prompt.
+        // セッションが保持していないゲート出力を参照する実行は拒否される。同じ実行でもリソースを添えれ
+        // ば、プロンプトと同様に参照先を含む形でコミットされる。
         CommitResource gateOutput = hookResource("gate-1",
                 "managed-automation-gate-output",
                 "{\"gate\":\"./probe.sh\"}".getBytes(StandardCharsets.UTF_8));
@@ -469,6 +481,8 @@ class ManagedExtensionRecordStoreTest {
                 "{\"other\":1}".getBytes(StandardCharsets.UTF_8));
         // An acceptance naming a background Shell's record is not a child
         // agent's acceptance, whatever it carries.
+        // バックグラウンド Shell のレコードを指す受理は、どのような内容でも子エージェントの受理にはなら
+        // ない。
         String shellSession = UUID.randomUUID().toString();
         ExtensionRecordJournal shellJournal = journal(shellSession);
         commitDomain(shellJournal, "shell-1", "child_run",
@@ -488,6 +502,7 @@ class ManagedExtensionRecordStoreTest {
         settleChildAgentChain(sessionId, "sent", journal, inputResource,
                 resultResource, receiptResource);
         // A "sent" child returns through a notification input, never a call.
+        // sent の子は通知入力で結果を返す。呼び出しで返すことはない。
         ObjectNode withCall = acceptance(resultResource, receiptResource,
                 "accepted");
         withCall.put("parentExecutionCallId", "call-x");
@@ -498,6 +513,7 @@ class ManagedExtensionRecordStoreTest {
                         "child_acceptance", withCall,
                         List.of(resultResource, receiptResource), 1_000)));
         // Same content, another receipt: the receipt binds on its own.
+        // 内容が同じでも受領記録が異なれば、その受領記録には独立したバインディングが必要である。
         assertRefused("an acceptance citing another terminal receipt",
                 sessionId, JdbcManagedExtensionRecordStore.ERROR_REJECTED,
                 "must bind the result and receipt",
@@ -506,6 +522,7 @@ class ManagedExtensionRecordStoreTest {
                         acceptance(resultResource, otherReceipt, "accepted"),
                         List.of(resultResource, otherReceipt), 1_000)));
         // A child agent's launch input closes over the Session's resources.
+        // 子エージェントの起動入力が参照するリソースは、セッション内で完結する。
         String unheld = UUID.randomUUID().toString();
         ExtensionRecordJournal unheldJournal = journal(unheld);
         assertRefused("a child agent launch citing an input the Session"
@@ -517,6 +534,7 @@ class ManagedExtensionRecordStoreTest {
                                 inputResource),
                         List.of(), 1_000)));
         // So do the result and receipt its settling revision names.
+        // 確定リビジョンが指す結果と受領記録の参照先も同様である。
         String unheldResult = UUID.randomUUID().toString();
         ExtensionRecordJournal resultJournal = journal(unheldResult);
         commitDomain(resultJournal, "agent-1", "child_run",
@@ -582,6 +600,9 @@ class ManagedExtensionRecordStoreTest {
     }
 
     /** A child agent body reshaped into the workflow kind (H4c): the pin
+     *
+     * H4c。子エージェントの本体を workflow 種別の形にする。固定値が示すのは起動時に実行する
+     * ワークフローのリビジョンである。
      * names the workflow revision the launch runs. */
     private static ObjectNode workflow(ObjectNode body) {
         body.put("kind", "workflow");
@@ -625,6 +646,7 @@ class ManagedExtensionRecordStoreTest {
         assertThat(task.projection().definitionRevision()).isEqualTo(3L);
         // The acceptance gate and its reverse bind a workflow run exactly
         // as they bind a child agent.
+        // 受理のガードとその逆方向の確認は、子エージェントと同じ方法でワークフロー実行を関連付ける。
         ObjectNode accepted = workflow(childAgent(sessionId, "sent",
                 "settled", "settled", "binding-1", inputResource));
         accepted.withObject("/run").put("dispatchId", "dispatch-1");
@@ -682,6 +704,7 @@ class ManagedExtensionRecordStoreTest {
         settleChildAgentChain(sessionId, "tool", journal, inputResource,
                 resultResource, receiptResource);
         // A "tool" child's result attaches to the parent's start call.
+        // tool の子の結果は、親の開始呼び出しに結び付く。
         ObjectNode noCall = acceptance(resultResource, receiptResource,
                 "accepted");
         assertRefused("a tool-completion acceptance without its completion"
@@ -717,6 +740,9 @@ class ManagedExtensionRecordStoreTest {
         // The acceptance is authoritative: accepted/consumed before it is
         // refused, unknown/rejected after it is refused, and the relay's
         // accepting -> unknown retry stays legal while it is absent.
+        // 受理記録を正とする。受理前の accepted または consumed、受理後の unknown または rejected
+        // は拒否する。受理記録が存在しない間は、リレーの accepting から unknown への再試行を引き続き許可
+        // する。
         ObjectNode unknown = childAgent(sessionId, "sent", "settled",
                 "settled", "binding-1", inputResource);
         unknown.withObject("/run").put("dispatchId", "dispatch-1");
@@ -742,6 +768,8 @@ class ManagedExtensionRecordStoreTest {
                         "child_run", accepted, List.of(), 7_000)));
         // The same requirement's second pre-acceptance disjunct:
         // `consumed` past the first commit must also refuse.
+        // 受理前の同じ要件にあるもう一方の選択肢を確認する。最初のコミットより後でも consumed は拒否しな
+        // ければならない。
         ObjectNode consumedPre = unknown.deepCopy();
         consumedPre.withObject("/run").withObject("/delivery").put("state",
                 "consumed");
@@ -764,6 +792,7 @@ class ManagedExtensionRecordStoreTest {
         commitDomain(journal, "agent-9", "child_run", accepted, List.of());
         // And the consumed-with-acceptance commit lands (settlement
         // vocabulary, not a refusal).
+        // 受理済みで consumed とするコミットは成立する。これは確定時の正規の状態である。
         ObjectNode consumed = unknown.deepCopy();
         consumed.withObject("/run").withObject("/delivery").put("state",
                 "consumed");
@@ -777,6 +806,9 @@ class ManagedExtensionRecordStoreTest {
     // before the parent's wake Turn reads the result, leaving the mirror
     // `pending`. The consuming revision must correct that row in the same
     // transaction, and never touch another run's row.
+    // FG10b。受理後、親の起床ターンが結果を読む前にリレーが台帳行を分類すると、映し込んだ状態が
+    // pending のまま残り得る。消費リビジョンは同じトランザクション内でその行を修正し、ほかの実行の行に
+    // は触れてはならない。
     @Test
     void correctsAClassifiedChildResultMirrorWhenConsumptionCommits()
             throws Exception {
@@ -836,11 +868,14 @@ class ManagedExtensionRecordStoreTest {
                 sessionId, run);
     }
 
-    /** Commits a child agent through its settled result. */
+    /** Commits a child agent through its settled result. （子エージェントの実行を結果の確定までコミットする。） */
     // H4f: a child task's cancel is advertised from its projection, its
     // committed stop request is what the cancel delivery reads back, and
     // every view change — the stop request's draining included — rides the
     // same bounded per-task journal H3 built (#13746 F2).
+    // H4f。子タスクの投影はキャンセル可能かどうかを示す。キャンセル配送が読み戻す対象はコミット済みの
+    // 停止要求である。停止要求によるドレインを含め、表示の変化はすべて H3 で導入した上限付きのタスク別
+    // ジャーナルに流れる（#13746 F2）。
     @Test
     void aChildAgentTaskCarriesItsCancelAndItsEventsThroughTheStop()
             throws Exception {
@@ -870,12 +905,14 @@ class ManagedExtensionRecordStoreTest {
         dispatching.putNull("childSessionId");
         commitDomain(journal, "stop-2", "child_run", dispatching, List.of());
         // #13746 F2: no child Session is named before the attach records it.
+        // #13746 F2。接続処理で記録されるまでは子セッションを示さない。
         assertThat(tasks.getPublicTask(TENANT, TENANT, sessionId, taskId)
                 .childSessionId()).isNull();
         assertThat(tasks.getWebShellTask(TENANT, TENANT, sessionId, taskId)
                 .childSessionId()).isNull();
         commitDomain(journal, "stop-3", "child_run", attached, List.of());
         // From the attach on, both surfaces name it, on detail and list.
+        // 接続後は両インターフェースの詳細と一覧がいずれも子セッションを示す。
         assertThat(tasks.getPublicTask(TENANT, TENANT, sessionId, taskId)
                 .childSessionId()).isEqualTo("session-child");
         assertThat(tasks.listPublicTasks(TENANT, TENANT, sessionId, null, 10)
@@ -893,9 +930,12 @@ class ManagedExtensionRecordStoreTest {
         assertThat(stopped.state()).isEqualTo("running");
         assertThat(stopped.runtimeState()).isEqualTo("draining");
         // Requests coalesce: a stop already recorded still takes a cancel.
+        // 要求は統合される。停止がすでに記録されていてもキャンセルを受け付ける。
         assertThat(stopped.actionCapabilities()).containsExactly("cancel");
         // A Session that is not active admits no new cancel, so its live
         // tasks advertise none, on both surfaces.
+        // 非アクティブなセッションは新たなキャンセルを受け付けない。そのため、両インターフェースとも、
+        // 実行中のタスクにキャンセル可能とは表示しない。
         jdbc.update("UPDATE ma_session SET status = 'CLOSING'"
                 + " WHERE tenant_id = ? AND session_id = ?", TENANT,
                 sessionId);
@@ -928,6 +968,7 @@ class ManagedExtensionRecordStoreTest {
         assertThat(settled.state()).isEqualTo("cancelled");
         assertThat(settled.actionCapabilities()).isEmpty();
         // The settled run keeps naming the child that carries its output.
+        // 確定済みの実行も、その出力を持つ子を引き続き示す。
         assertThat(settled.childSessionId()).isEqualTo("session-child");
         var events = tasks.listPublicTaskEvents(TENANT, TENANT, sessionId,
                 taskId, null, 20);
@@ -945,6 +986,9 @@ class ManagedExtensionRecordStoreTest {
     // action at each step, the draining runtime, the journaled events and
     // the output cursor are the child_agent one's, read off a workflow
     // chain.
+    // H4f-b。workflow 種別でも同じキャンセル契約を確認する。各段階で表示する操作、ドレイン中の
+    // ランタイム、ジャーナルのイベント、出力カーソルはいずれも child_agent と同じで、
+    // ここではワークフローのリビジョン列から読む。
     @Test
     void aWorkflowTaskCarriesItsCancelAndItsEventsThroughTheStop()
             throws Exception {
@@ -974,6 +1018,7 @@ class ManagedExtensionRecordStoreTest {
                 List.of());
         commitDomain(journal, "stop-3", "child_run", attached, List.of());
         // #13746 F2: a workflow child names its Session like a child agent.
+        // #13746 F2。ワークフローの子も子エージェントと同様に自身のセッションを示す。
         assertThat(tasks.getPublicTask(TENANT, TENANT, sessionId, taskId)
                 .childSessionId()).isEqualTo("session-child");
         ObjectNode stopping = attached.deepCopy();
@@ -983,6 +1028,7 @@ class ManagedExtensionRecordStoreTest {
         assertThat(stopped.state()).isEqualTo("running");
         assertThat(stopped.runtimeState()).isEqualTo("draining");
         // Requests coalesce: a stop already recorded still takes a cancel.
+        // 要求は統合される。停止がすでに記録されていてもキャンセルを受け付ける。
         assertThat(stopped.actionCapabilities()).containsExactly("cancel");
         var target = records.findTaskTarget(TENANT, sessionId, taskId)
                 .orElseThrow();
@@ -1022,6 +1068,8 @@ class ManagedExtensionRecordStoreTest {
     }
 
     /** Commits a child Session run through its settled result, each body
+     *
+     * 子セッションの実行を結果の確定までコミットする。各本体を shape で該当する種別の形に整える。
      * shaped into its kind by {@code shape}. */
     static void settleChildSessionChain(String sessionId,
             String completion, ExtensionRecordJournal journal,
@@ -1088,6 +1136,7 @@ class ManagedExtensionRecordStoreTest {
         body.put("childRunId", "run-x");
         body.put("ownerScopeId", "scope-x");
         // A first-level child's root is the Session that owns this journal.
+        // 直下の子のルートは、このジャーナルを所有するセッションである。
         body.put("rootSessionId", sessionId);
         body.put("depth", 1);
         body.put("completion", completion);
@@ -1184,6 +1233,8 @@ class ManagedExtensionRecordStoreTest {
 
     // #13746 F3: a channel delivery projects as a task of its route
     // Session, advertising cancel only while no adapter has claimed it.
+    // #13746 F3。チャネル配送はそのルートのセッションのタスクに投影され、まだどのアダプターも処理権を
+    // 取得していない間だけキャンセル可能と示す。
     @Test
     void aChannelDeliveryProjectsAsATaskCancellableOnlyWhilePlanned()
             throws Exception {
@@ -1218,6 +1269,7 @@ class ManagedExtensionRecordStoreTest {
                 .orElseThrow().recordId())
                 .isEqualTo(delivery.path("deliveryId").asText());
         // A claimed delivery is on its way to the provider: no cancel.
+        // 処理権を取得した配送はプロバイダーへ送信中なので、キャンセルできない。
         ObjectNode sending = delivery.deepCopy();
         ((ObjectNode) sending.path("run")).put("state", "running");
         ((ObjectNode) sending.path("run").path("delivery"))
@@ -1229,6 +1281,8 @@ class ManagedExtensionRecordStoreTest {
         assertThat(claimed.actionCapabilities()).isEmpty();
         // A planned one the cancel settled reads cancelled, with its
         // request on the record the delivery verdict reads.
+        // planned の配送をキャンセルで確定すると cancelled として読める。キャンセル要求は、配送の判定が
+        // 読むレコード上にある。
         String otherId = delivery.path("deliveryId").asText() + "-other";
         ObjectNode other = delivery.deepCopy();
         other.put("deliveryId", otherId);
@@ -1258,6 +1312,8 @@ class ManagedExtensionRecordStoreTest {
     // #13746 F3 decision 2: a delivery row written before deliveries
     // projected tasks keeps no task kind, so a later revision writes no
     // task state and journals no task event for it.
+    // #13746 F3 の決定 2。配送のタスク投影を導入する前に書いた配送行にはタスク種別がない。
+    // 以降のリビジョンでもタスク状態を書き込まず、タスクイベントをジャーナルに記録しない。
     @Test
     void aDeliveryRowWrittenBeforeTheTaskProjectionStaysANonTask()
             throws Exception {
@@ -1278,6 +1334,7 @@ class ManagedExtensionRecordStoreTest {
         String recordKey = ManagedExtensionProjection.recordKey(sessionId,
                 "channel_delivery", delivery.path("deliveryId").asText());
         // The row as a server before the projection wrote it.
+        // 投影の導入前のサーバーが書き込んだ状態の行。
         jdbc.update("UPDATE ma_session_record SET task_kind = NULL,"
                 + " task_state = NULL WHERE tenant_id = ? AND session_id = ?"
                 + " AND domain = 'channel_delivery' AND record_id = ?",
@@ -1323,6 +1380,9 @@ class ManagedExtensionRecordStoreTest {
         // revision closing a proofed receipt commits with the proof. The
         // corpus templates carry placeholder reference digests, so pin them
         // onto the resources this transaction actually provides.
+        // 正常系。共有する 2 つのテンプレートは参照先をすべて含めてコミットでき、証明付きの受領記録を
+        // 参照するリビジョンは証明と一緒にコミットできる。コーパス内のテンプレートは仮の参照ダイジェスト
+        // を持つので、このトランザクションが実際に用意するリソースに合わせる。
         String sessionId = UUID.randomUUID().toString();
         ExtensionRecordJournal journal = journal(sessionId);
         var route = journal.requestDomain("route-1", "channel_route",
@@ -1351,6 +1411,7 @@ class ManagedExtensionRecordStoreTest {
         journal.commit(proofed);
         journal.committed(proofed);
         // Negative: every missing resource kind refuses on its own.
+        // 異常系。いずれの種別のリソースも、それだけが欠けた場合に拒否する。
         String routeWs = UUID.randomUUID().toString();
         ExtensionRecordJournal routeless = journal(routeWs);
         assertRefused("channel_route names no policy resource", routeWs,
@@ -1377,6 +1438,7 @@ class ManagedExtensionRecordStoreTest {
         ExtensionRecordJournal noProof = journal(proofWs);
         // H5c: a delivery binds to its committed route, so the proof
         // Session opens the route first.
+        // H5c。配送はコミット済みのルートに結び付くため、検証用セッションで先にルートを開く。
         var proofRoute = noProof.requestDomain("route-1", "channel_route",
                 channelRoute(templates, policy), List.of(policy), 500);
         noProof.commit(proofRoute);
@@ -1415,6 +1477,7 @@ class ManagedExtensionRecordStoreTest {
                 .required("channel_delivery").deepCopy();
         delivery.set("contentRef", hookRef(result));
         // segments are an ArrayNode; each element is mutable in place.
+        // segments は ArrayNode で、各要素をその場で変更できる。
         ((ObjectNode) delivery.required("segments").get(0)).set("contentRef",
                 hookRef(seg1));
         ((ObjectNode) delivery.required("segments").get(1)).set("contentRef",
@@ -1469,6 +1532,7 @@ class ManagedExtensionRecordStoreTest {
             long occurredAt = 1_000L * (index + 1);
             // A command that opened a record opens no other, whatever the
             // operation that carries it.
+            // あるレコードを開いたコマンドは、どの操作に含まれていても別のレコードを開けない。
             JsonNode reuse = reject.get("reuseCommandOf");
             String operation = reuse == null
                     ? ExtensionRecordJournal.OPERATION : "reopenMonitorRun";
@@ -1627,6 +1691,8 @@ class ManagedExtensionRecordStoreTest {
         }
         // The deepest line the authority reads is still accepted, on a line
         // the Stage H rules do not otherwise look at.
+        // Stage H の規則がほかの理由では検査しない行で、正本の読み取り側が扱える最大の深さでも受理される
+        // ことを確かめる。
         String sessionId = UUID.randomUUID().toString();
         ExtensionRecordJournal journal = journal(sessionId);
         journal.commit(journal.request(ExtensionRecordJournal.OPERATION,
@@ -1636,12 +1702,12 @@ class ManagedExtensionRecordStoreTest {
         assertThat(revisions(sessionId)).isEqualTo(1);
     }
 
-    /** A value holding {@code depth} nested arrays. */
+    /** A value holding {@code depth} nested arrays. （指定の depth だけ配列を入れ子にした値。） */
     private static String nested(int depth) {
         return "[".repeat(depth) + "]".repeat(depth);
     }
 
-    /** A well-formed record line carrying an ordinary event. */
+    /** A well-formed record line carrying an ordinary event. （通常のイベントを含む、正しい形式のレコード行。） */
     private static String ordinaryEventLine(String sessionId, long sequence,
             String eventId, String kind) {
         ObjectNode event = JsonNodeFactory.instance.objectNode()
@@ -1666,6 +1732,9 @@ class ManagedExtensionRecordStoreTest {
      * Every line below answers 200 to an ordinary commit today and bricks
      * the authority's reader at the next open; the store must refuse it
      * with a 409 instead, as the class's invariant promises.
+     *
+     * 現状では以下の各行の通常コミットに 200 を返し、次に開いたときに正本の読み取り処理が機能し
+     * なくなる。このクラスが保証する不変条件どおり、ストアはこれらを 409 で拒否する必要がある。
      */
     @Test
     void refusesEventLinesTheAuthorityWouldRefuseAtReopen() throws Exception {
@@ -1673,6 +1742,8 @@ class ManagedExtensionRecordStoreTest {
                 .put("goal", "live");
         // The control: a faithful body-less domain.committed commits. The
         // pass-through branch keeps every live managed Session working.
+        // 対照例として、正しい本文なしの domain.committed はコミットされる。このまま通す分岐により、
+        // すべての稼働中の管理セッションが動作を続ける。
         String accepted = UUID.randomUUID().toString();
         ExtensionRecordJournal live = journal(accepted);
         live.commit(live.requestOrdinary("ordinary", "goal_state", goal,
@@ -1864,6 +1935,9 @@ class ManagedExtensionRecordStoreTest {
      * A refused commit leaves no journal row, no resource reference and no
      * revision behind, which it would if the store did not roll back. A
      * {@code message} names the rule that refused it.
+     *
+     * 拒否したコミットはジャーナル行、リソース参照、リビジョンのいずれも残さない。
+     * ストアがロールバックしなければこれらは残る。message は拒否した規則を示す。
      */
     private void assertRefused(String label, String sessionId, String code,
             String message, ThrowingCallable commit) {
@@ -1876,6 +1950,8 @@ class ManagedExtensionRecordStoreTest {
                     assertThat(error.getCode()).as(label).isEqualTo(code);
                     // A line the authority cannot read is a bad request; a
                     // Stage H rule that refuses a revision is a conflict.
+                    // 正本の読み取り側が扱えない行は不正な要求とし、Stage H の規則によるリビジョンの拒否は競合
+                    // とする。
                     assertThat(error.getStatus()).as(label).isEqualTo(
                             ManagedSessionStoreModels.ERROR_INVALID_REQUEST
                                     .equals(code) ? HttpStatus.BAD_REQUEST.value()
@@ -1911,6 +1987,8 @@ class ManagedExtensionRecordStoreTest {
         state.materializeNextBatch(TENANT, sessionId, 100);
         // The announcement leaves the message projection's sequence, so the
         // two deltas keep one Part instead of splitting into two.
+        // 通知がメッセージ投影のシーケンスを維持するため、2 件の差分は別々の Part に分かれず 1 つの
+        // Part に残る。
         List<String> partIds = jdbc.queryForList("SELECT content_part_id"
                         + " FROM ma_public_event WHERE tenant_id = ?"
                         + " AND session_id = ? AND event_type ="
@@ -1971,6 +2049,7 @@ class ManagedExtensionRecordStoreTest {
         }
         // A page of two ends inside the tie, so its cursor must name the
         // last row it returned.
+        // 2 件のページが同順位の行の途中で終わるため、カーソルは実際に返した最後の行を指す必要がある。
         List<String> first = null;
         for (int limit : new int[] {1, 2, 3}) {
             List<String> seen = new ArrayList<>();
@@ -2208,6 +2287,7 @@ class ManagedExtensionRecordStoreTest {
         String sessionId = UUID.randomUUID().toString();
         ExtensionRecordJournal journal = journal(sessionId);
         // H5c: no route yet, no delivery.
+        // H5c。ルートがまだなければ配送は作成されない。
         assertThatThrownBy(() -> journal.commit(journal.requestDomain(
                 "delivery-0", "channel_delivery", delivery,
                 List.of(result, seg1, seg2), 1000)))
@@ -2216,6 +2296,7 @@ class ManagedExtensionRecordStoreTest {
                 List.of(policy));
         // The route is at revision 3; a plan against another revision is
         // refused.
+        // ルートはリビジョン 3 にある。異なるリビジョンを対象とした計画は拒否する。
         ObjectNode stale = delivery.deepCopy();
         stale.put("routeRevision", 2);
         assertThatThrownBy(() -> journal.commit(journal.requestDomain(
@@ -2228,6 +2309,7 @@ class ManagedExtensionRecordStoreTest {
                 .extracting(record -> record.get("deliveryId").asText())
                 .containsExactly("delivery-1");
         // A retired route admits no new delivery.
+        // 廃止済みのルートは新しい配送を受け付けない。
         ObjectNode retired = route.deepCopy();
         retired.withObject("/run").put("state", "cancelled");
         commitDomain(journal, "route-2", "channel_route", retired, List.of());
@@ -2382,6 +2464,8 @@ class ManagedExtensionRecordStoreTest {
 
     // Restored verbatim from main (b2c95e04dc): H3 task-journal and resource
     // witnesses this PR deleted although they do not assert the stream channel.
+    // main の b2c95e04dc からそのまま復元した。これらは H3 のタスクジャーナルとリソースを観測する検査
+    // で、ストリームチャネルを検証していないにもかかわらず、この PR で削除されていた。
     @Test
     void keepsCommittingRecordsWhenTheTaskJournalRefusesPastItsBound()
             throws Exception {
@@ -2390,6 +2474,8 @@ class ManagedExtensionRecordStoreTest {
         JsonNode second = chain.required("revisions").get(1);
         // The witness only bites if the second revision actually changes the
         // task view, because only a view change appends a journal event.
+        // ジャーナルイベントを追記するのは表示が変わるときだけなので、この検査が意味を持つには 2
+        // 番目のリビジョンでタスクの表示が実際に変わる必要がある。
         assertThat(ManagedExtensionProjectionContractTest
                 .view(second.required("view")))
                 .isNotEqualTo(ManagedExtensionProjectionContractTest
@@ -2407,6 +2493,9 @@ class ManagedExtensionRecordStoreTest {
         // pass cannot expire anything and the bound starts refusing. The
         // output admission gate reads the durable Session row, so bind this
         // Session to its workspace first.
+        // 未アーカイブの出力 1 件が保持範囲の下限を固定するため、自動処理は何も失効させられず、
+        // 上限に達すると拒否が始まる。出力の受付判定は永続化したセッション行を読むので、先にセッションを
+        // ワークスペースに結び付ける。
         if (jdbc.update("UPDATE ma_session SET workspace_id = ?"
                         + " WHERE tenant_id = ? AND session_id = ?",
                 WORKSPACE, TENANT, sessionId) == 0) {
@@ -2440,6 +2529,8 @@ class ManagedExtensionRecordStoreTest {
 
         // The record row is the authoritative state; a full derived feed
         // degrades the feed and never wedges the commit that feeds it.
+        // レコード行が状態の正本である。派生フィードが満杯ならフィード側が縮退し、その元になるコミットを
+        // 止めることはない。
         journal.commitMonitor("wedge-1", second.required("monitorRun"),
                 second.required("occurredAt").longValue());
         assertThat(records.findTask(TENANT, sessionId, taskId).orElseThrow()
@@ -2470,6 +2561,9 @@ class ManagedExtensionRecordStoreTest {
         // happened mid-read, so the contract's 409 must stand where a
         // gapped page previously was — the marker flips at the read itself
         // because that is what concurrent expiry means here.
+        // 読み取り開始時の下限は 2、イベントを読み込んだ時点では 7 となる。読み取り中に 7 までの全件が
+        // 失効・削除されたため、従来の欠落を含むページの代わりに、契約どおり 409 を返す必要がある。
+        // 読み取りと並行した失効を表すため、読み取りそのものでマーカーを切り替える。
         final java.util.concurrent.atomic.AtomicBoolean readHappened =
                 new java.util.concurrent.atomic.AtomicBoolean();
         JdbcManagedTaskEventStore racing = new JdbcManagedTaskEventStore(jdbc) {
@@ -2520,6 +2614,8 @@ class ManagedExtensionRecordStoreTest {
                 ManagedTaskEventStore.encodeCursor(TENANT, sessionId, taskId, 1));
         // An as-of-now explicit cursor still admits: the floor did not move
         // past it while the read was happening.
+        // 現時点を指す明示カーソルは引き続き受理する。読み取り中に下限がこのカーソルを追い越していない
+        // ためである。
         assertThat(tasks.queryWebShellTaskEvents(TENANT, TENANT, sessionId,
                 taskId, page.nextCursor(), 10).data()).isEmpty();
     }
@@ -2529,6 +2625,7 @@ class ManagedExtensionRecordStoreTest {
         byte[] start = ExtensionRecordJournal.bytes(chain().get(0)
                 .required("monitorRun"));
         // A body the reference names was never committed.
+        // この参照が指す本文は一度もコミットされていない。
         String missing = UUID.randomUUID().toString();
         ExtensionRecordJournal missingJournal = journal(missing);
         assertThatThrownBy(() -> missingJournal.commit(
@@ -2545,6 +2642,7 @@ class ManagedExtensionRecordStoreTest {
                             HttpStatus.CONFLICT.value());
                 });
         // A row that no longer reads back, two ways the store knows it.
+        // ストアが、行を読み戻せなくなったと判定する 2 つのケース。
         String corruptSession = UUID.randomUUID().toString();
         ExtensionRecordJournal corruptJournal = journal(corruptSession);
         JsonNode first = chain().get(0).required("monitorRun");
@@ -2555,6 +2653,7 @@ class ManagedExtensionRecordStoreTest {
                         + " WHERE tenant_id = ? AND session_id = ? LIMIT 1",
                 String.class, TENANT, corruptSession);
         // Its bytes no longer hold its recorded digest.
+        // 保存済みのバイト列が、記録されているダイジェストと一致しなくなっている。
         byte[] shifted = ExtensionRecordJournal.bytes(((ObjectNode) first
                 .deepCopy()).put("maxEvents", 1));
         jdbc.update("UPDATE ma_resource SET"
@@ -2570,6 +2669,7 @@ class ManagedExtensionRecordStoreTest {
                             HttpStatus.INTERNAL_SERVER_ERROR.value());
                 });
         // Its Session is not the request's, though the row says otherwise.
+        // 行の記載とは異なり、実際のセッションが要求のセッションに一致しない。
         String foreignSession = UUID.randomUUID().toString();
         ExtensionRecordJournal foreignJournal = journal(foreignSession);
         foreignJournal.commitMonitor("foreign-1", first, 1_000);

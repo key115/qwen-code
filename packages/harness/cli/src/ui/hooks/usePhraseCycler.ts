@@ -45,6 +45,10 @@ const fitsMaxLength = (text: string, maxLength?: number): boolean =>
  * @param additionalTips Optional context-specific tips to include in the existing rotation.
  * @returns The current loading phrase.
  */
+// 読み込み中の文言を順に切り替えるカスタムフック。
+// isActive は切り替えの有効化、isWaiting は専用の待機文、showTips と showWit はヒントと気の利いた文言の表示を指定する。
+// customPhrases で組み込み文言を任意の一覧に置き換え、maxLength で長さを制限し、additionalTips で状況に応じたヒントを加えられる。
+// 現在の文言を返す。
 export const usePhraseCycler = (
   isActive: boolean,
   isWaiting: boolean,
@@ -74,6 +78,7 @@ export const usePhraseCycler = (
 
   useEffect(() => {
     // Always clear on re-run
+    // 再実行時には必ず消去する。
     const clearTimers = () => {
       if (tipIntervalRef.current) {
         clearInterval(tipIntervalRef.current);
@@ -89,6 +94,7 @@ export const usePhraseCycler = (
 
     if (isWaiting) {
       // These are handled by the return value directly for immediate feedback
+      // すぐに表示へ反映するため、これらは戻り値で直接扱う。
       return clearTimers;
     }
 
@@ -190,6 +196,7 @@ export const usePhraseCycler = (
     };
 
     // Select initial random phrases or resume previous ones
+    // 初回は文言を無作為に選び、再開時は前回の文言を使う。
     setRandomTip(false);
     setRandomWitty(false);
 

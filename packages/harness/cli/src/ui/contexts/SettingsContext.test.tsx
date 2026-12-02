@@ -134,6 +134,7 @@ describe('SettingsContext', () => {
     ).mockReturnValue(newSnapshot);
 
     // Trigger the listeners (simulate coreEvents emission)
+    // リスナーを呼び、coreEvents の発行を模擬する。
     act(() => {
       listeners.forEach((l) => l());
     });
@@ -171,6 +172,7 @@ describe('SettingsContext', () => {
   it('should throw error if used outside provider', async () => {
     const onError = vi.fn();
     // Suppress console.error (React logs error boundary info)
+    // React がエラーバウンダリーの情報を記録するため、console.error を抑止する。
     const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
 
     await render(

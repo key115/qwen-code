@@ -24,6 +24,7 @@ describe('assetsBranch', () => {
   it('mirrors the manual convention with a -review suffix', () => {
     // `-review` so hand-published evidence (`pr-assets/<PR>-verify`) and
     // review-published evidence never collide on one branch.
+    // 枝名に -review を付け、手作業で公開する証拠資料（pr-assets/<PR>-verify）とレビューから公開する資料が同じブランチを使わないようにする。
     expect(assetsBranch(8346)).toBe('pr-assets/8346-review');
   });
 });
@@ -55,6 +56,8 @@ describe('rawAssetUrl', () => {
   it('pins to the commit, not the branch', () => {
     // A branch-addressed URL re-resolves on every push; a comment's evidence
     // must keep meaning what it meant when posted.
+    // ブランチを指す URL はプッシュのたびに指す内容が変わる。
+    // コメントの証拠資料は、投稿時点の内容を引き続き指す必要がある。
     const url = rawAssetUrl({
       repo: 'o/r',
       commitSha: 'deadbeef',
@@ -94,6 +97,8 @@ describe('parseAssetsRepo', () => {
       ' / ',
       // Dot segments are legal characters that mean something else in a URL
       // path — the same rule submit's isRepo enforces.
+      // ドットだけのパス要素は文字として有効でも、URL のパスでは別の意味を持つ。
+      // submit の isRepo と同じ規則を適用する。
       'owner/..',
       '../repo',
       './x',
@@ -102,6 +107,8 @@ describe('parseAssetsRepo', () => {
       const r = parseAssetsRepo(bad);
       // Name the offending value in the assertion itself, so a regression
       // says which shape slipped through rather than "expected true".
+      // アサーション自体に問題の値を含める。
+      // 退行時に「expected true」としか表示されず、どの形式を誤って許可したか分からなくなるのを防ぐ。
       expect({ value: bad, refused: 'error' in r }).toEqual({
         value: bad,
         refused: true,
@@ -117,11 +124,16 @@ describe('validateAssetFile', () => {
     expect(validateAssetFile('a.webp', 100).ok).toBe(true);
     // A multi-dot name claims only its LAST extension (pins `lastIndexOf`
     // in `claimedExtension` — see the matching content-gate pin below).
+    // ドットが複数ある名前の拡張子は最後の部分だけ。
+    // claimedExtension の lastIndexOf を検証する。
+    // 後の内容検査にも対応するテストがある。
     expect(validateAssetFile('figure-1.final.png', 100).ok).toBe(true);
   });
 
   it.each([
     // SVG is a script container; the rest are simply not evidence images.
+    // SVG はスクリプトを含められる形式。
+    // 他の形式は証拠用画像の対象外。
     'evil.svg',
     'a.pdf',
     'a.html',
@@ -144,6 +156,8 @@ describe('validateAssetBatch', () => {
   it('refuses a batch whose files individually pass but jointly exceed the cap', () => {
     // Five 9MB files: each clears the 10MB per-file cap, 45MB total does not.
     // Pure sizes, no fixtures — that is why the ruling lives in the lib.
+    // 9 MB のファイルが 5 個ある場合、個別では 10 MB 以下だが、合計 45 MB は上限を超える。
+    // ファイルを用意せずサイズだけで判定できるため、この処理をライブラリに置いている。
     const nine = 9 * 1024 * 1024;
     const files = Array.from({ length: 5 }, (_, i) => ({
       basename: `shot-${i}.png`,
@@ -153,6 +167,7 @@ describe('validateAssetBatch', () => {
     expect(r.ok).toBe(false);
     if (!r.ok) expect(r.reason).toContain(String(MAX_TOTAL_ASSET_BYTES));
     // Four of the same pass.
+    // 同じファイルが 4 個なら通る。
     expect(validateAssetBatch(files.slice(0, 4)).ok).toBe(true);
   });
 
@@ -182,6 +197,7 @@ describe('sniffImageFormat / validateAssetContent', () => {
     expect(sniffImageFormat(GIF87)).toBe('gif');
     expect(sniffImageFormat(WEBP)).toBe('webp');
     // VP8L and VP8X are the other two first chunks a conformant WebP carries.
+    // VP8L と VP8X も、仕様に適合する WebP の先頭チャンクに使える。
     for (const fourcc of ['VP8L', 'VP8X']) {
       expect(
         sniffImageFormat(
@@ -204,6 +220,8 @@ describe('sniffImageFormat / validateAssetContent', () => {
     expect(sniffImageFormat(PNG.subarray(0, 4))).toBeNull();
     expect(sniffImageFormat(Uint8Array.from([]))).toBeNull();
     // RIFF alone is not WEBP — AVI and WAV share the container prefix.
+    // RIFF だけでは WebP とはいえない。
+    // AVI と WAV も同じコンテナの接頭辞を使う。
     expect(
       sniffImageFormat(
         Uint8Array.from([...'RIFF0000AVI '].map((c) => c.charCodeAt(0))),
@@ -211,6 +229,7 @@ describe('sniffImageFormat / validateAssetContent', () => {
     ).toBeNull();
     // A RIFF container claiming WEBP but holding no WebP bitstream chunk
     // (VP8/VP8L/VP8X) at byte 12 is not admitted either.
+    // RIFF が WEBP を名乗っていても、12 バイト目の位置に WebP ビットストリームのチャンク（VP8、VP8L、VP8X）がなければ受理しない。
     expect(
       sniffImageFormat(
         Uint8Array.from(
@@ -222,6 +241,8 @@ describe('sniffImageFormat / validateAssetContent', () => {
     ).toBeNull();
     // A WEBP marker without the RIFF container prefix is not WEBP either,
     // and an unknown GIF version is not admitted.
+    // WEBP の印があっても、RIFF の接頭辞がなければ WebP ではない。
+    // 未知の GIF バージョンも受理しない。
     expect(
       sniffImageFormat(
         Uint8Array.from([...'XXXX0000WEBP'].map((c) => c.charCodeAt(0))),
@@ -237,6 +258,9 @@ describe('sniffImageFormat / validateAssetContent', () => {
   // Every checked byte of every admitted signature, corrupted one byte at a
   // time, refuses — GIF in both variants so a dropped compare in either
   // branch is caught, WEBP across both the RIFF and the WEBP runs.
+  // 受理する各形式について、シグネチャで検査するバイトを 1 つずつ変えると拒否することを確かめる。
+  // GIF は両方の形式を試し、どちらかで比較を外しても気付けるようにする。
+  // WebP では RIFF と WEBP の両方の範囲を試す。
   const sig = (s: string): number[] => [...s].map((c) => c.charCodeAt(0));
   const corruptedPng = (i: number, b: number): number[] => {
     const h = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
@@ -295,11 +319,14 @@ describe('sniffImageFormat / validateAssetContent', () => {
     expect(validateAssetContent('c87.gif', GIF87).ok).toBe(true);
     expect(validateAssetContent('d.webp', WEBP).ok).toBe(true);
     // The batch gate lowercases extensions; the content gate must agree.
+    // 一括検証は拡張子を小文字にするため、内容検証も同じ扱いとする。
     expect(validateAssetContent('E.JPG', JPEG).ok).toBe(true);
     // A multi-dot name claims only its LAST extension — pins `lastIndexOf`
     // in `claimedExtension`: an `indexOf` mutant refuses this as
     // "final.png" (fail-closed, but a false refusal of real evidence)
     // while every other test in both suites stays green.
+    // ドットが複数ある名前では最後の拡張子だけを見る。
+    // claimedExtension の lastIndexOf を indexOf に変えると final.png を拡張子と見なして正当な資料を拒否するが、両スイートのほかのテストは通ってしまう。
     expect(validateAssetContent('figure-1.final.png', PNG).ok).toBe(true);
   });
 
@@ -318,6 +345,7 @@ describe('sniffImageFormat / validateAssetContent', () => {
     const r2 = validateAssetContent('mislabeled.png', JPEG);
     expect(r2.ok).toBe(false);
     // Direction matters to the operator: what the content IS comes first.
+    // 利用者が原因を確認できるよう、まず内容から判別した実際の形式を示す。
     if (!r2.ok)
       expect(r2.reason).toContain(
         'content is jpeg but the extension claims png',
@@ -329,6 +357,8 @@ describe('sniffImageFormat / validateAssetContent', () => {
     expect(validateAssetContent('noext', PNG).ok).toBe(false);
     // Inherited Object.prototype keys are not allowlist hits: the refusal
     // must come from the allowlist branch, not the content comparison.
+    // Object.prototype から継承したキーは許可リストの項目に含めない。
+    // 内容の照合まで進まず、許可リストの判定で拒否する。
     const proto = validateAssetContent('x.__proto__', PNG);
     expect(proto.ok).toBe(false);
     if (!proto.ok) expect(proto.reason).toContain('is not an allowed');
@@ -339,11 +369,16 @@ describe('sniffImageFormat / validateAssetContent', () => {
   // call sites: a gate that parses extensions (case, trailing dot) or
   // formats the refusal on its own again fails here instead of drifting
   // silently. Even real PNG bytes cannot save a disallowed extension.
+  // 許可リストによる拒否理由は refusedExtension で一度だけ組み立て、両方の検証でバイト単位まで同じものを返す。
+  // 入力ごとに 1 個の期待値で、大文字小文字や末尾ドットの扱い、文言の違いを両方とも検出できる。
+  // 中身が本物の PNG でも許可外の拡張子は拒否する。
   it.each([
     ['evil.svg', 'svg'],
     ['evil.SVG', 'svg'],
     // The refusal must name the LAST extension: the `indexOf` mutant's
     // `"png.sh"` reason is caught here in both gates at once.
+    // 拒否理由に載せるのは最後の拡張子。
+    // indexOf に変えると「png.sh」となる誤りを、両方の検証で同時に検出する。
     ['a.png.sh', 'sh'],
     ['archive.', ''],
     ['noext', ''],
@@ -363,6 +398,10 @@ describe('sniffImageFormat / validateAssetContent', () => {
     // WHICH admission is dead. Slicing to ASSET_HEADER_BYTES binds the
     // publish-time sniff depth too: a signature that runs past the constant
     // refuses here until the constant covers it.
+    // 形式を追加するときは許可リストと sniffImageFormat の両方を更新する。
+    // このテストは両者を対応付ける。
+    // 名前だけ許可してシグネチャを識別できないと、本物もすべて拒否されるため、機能しない形式の名前を CI に出す。
+    // 公開時に読む ASSET_HEADER_BYTES バイトだけを使うので、それより先まで必要なシグネチャは、この定数を更新するまでテストを通らない。
     const canonical: Record<string, Uint8Array> = {
       png: PNG,
       jpg: JPEG,

@@ -40,6 +40,11 @@ import static org.mockito.Mockito.when;
  * the page, the cursor walks forward and wraps so a stuck prefix cannot starve
  * later debts, and only an unreachable generation — never a named refusal —
  * evicts the cached attachment.
+ *
+ * 走査間隔、前進するカーソル、接続が古いかどうかの判定を検証する。未処理の後片付けは専用の
+ * 読み込みで再試行し、失敗後は対象がページ外に出ても段階的な待ち時間を維持する。
+ * カーソルは前進して先頭に戻り、先頭の処理が詰まっても後続を妨げない。キャッシュした接続を破棄
+ * するのは世代に到達できない場合だけで、コード付きの拒否では破棄しない。
  */
 class HostedCleanupRetryCoordinatorTest {
     private static final String TENANT = "tenant-cleanup";
@@ -67,6 +72,8 @@ class HostedCleanupRetryCoordinatorTest {
 
         // Accepted is not confirmed: the projection stays until the confirmed
         // event lands, so the next tick must wait out the initial delay.
+        // 受け付けられただけでは確認済みではない。確認イベントが届くまで投影は残るため、次の定期処理は
+        // 初回の待ち時間が過ぎるまで実行しない。
         coordinator.retryOwedCleanup();
         verify(harness, times(1)).recheckRecoveryCleanup(TENANT, SESSION, PROMPT);
     }
@@ -149,19 +156,25 @@ class HostedCleanupRetryCoordinatorTest {
         CleanupDebt owed = debt(SESSION, OWNER, PROMPT);
 
         // Attempt 1 fails and backs off 10s.
+        // 1回目が失敗し、10秒間待つ。
         when(store.findOwed(eq(20), anyLong(), anyString())).thenReturn(page(owed));
         coordinator.retryOwedCleanup();
         // The debt is absent from the next page (the cursor moved past it). Its
         // pacing entry must survive: pruning by page membership would reset it.
+        // カーソルが先へ進み、未処理項目が次のページに含まれなくても、間隔制御のエントリは残す。
+        // ページに含まれるかどうかで削除すると待ち時間がリセットされてしまう。
         when(store.findOwed(eq(20), anyLong(), anyString())).thenReturn(page());
         coordinator.retryOwedCleanup();
         // Attempt 2 at +10s must inherit failure count 2 and back off 20s.
+        // 10秒後の2回目では失敗回数2を引き継ぎ、20秒間待つ必要がある。
         now.addAndGet(HostedCleanupRetryCoordinator.INITIAL_DELAY.toMillis());
         when(store.findOwed(eq(20), anyLong(), anyString())).thenReturn(page(owed));
         coordinator.retryOwedCleanup();
         verify(harness, times(2)).recheckRecoveryCleanup(TENANT, SESSION, PROMPT);
         // At +20s a reset ladder would re-attempt (10s); the inherited 20s
         // backoff means this tick stays quiet.
+        // 開始から20秒時点で、間隔がリセットされていれば10秒後の再試行が起きる。20秒の待ち時間が引き継
+        // がれているため、この回は何もしない。
         now.addAndGet(HostedCleanupRetryCoordinator.INITIAL_DELAY.toMillis());
         coordinator.retryOwedCleanup();
         verify(harness, times(2)).recheckRecoveryCleanup(TENANT, SESSION, PROMPT);
@@ -214,6 +227,8 @@ class HostedCleanupRetryCoordinatorTest {
 
         // A full page advances the cursor; the short page that follows wraps it
         // back to the start, so the third tick reads the first page again.
+        // 満杯のページを読むとカーソルを前進させ、続く短いページで先頭に戻す。そのため3回目は再び最初の
+        // ページを読む。
         verify(store).findOwed(20, 100, "owner-a");
         verify(store, times(2)).findOwed(20, -1, "");
     }

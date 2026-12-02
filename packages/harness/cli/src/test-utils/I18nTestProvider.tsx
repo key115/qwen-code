@@ -16,6 +16,7 @@ import { bindI18nSettings } from '../ui/i18n/bindI18nSettings.js';
 import { I18nServiceProvider } from '../ui/i18n/I18nServiceContext.js';
 
 /** Test-only ownership; production instances always come from the Framework. */
+// テスト専用の管理方法。本番のインスタンスは常に Framework が提供する。
 export function I18nTestProvider({
   children,
   service,

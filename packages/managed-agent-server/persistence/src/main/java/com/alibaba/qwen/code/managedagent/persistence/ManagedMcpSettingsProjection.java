@@ -28,6 +28,12 @@ import java.util.function.Function;
  * projection rides the same commit transaction and the shared reference/body checks still live on
  * the store. Package config accumulates its retained closure across revisions, while a legacy
  * settings revision replaces its single projection row (R2-5).
+ *
+ * Stage H のコミットに含まれる MCP 設定ドメインの射影。最新設定リビジョンの Session レコード行
+ * と、その設定が示すリソース参照を推移的にたどった集合からなる。JdbcManagedExtensionRecordStore
+ * がクラスサイズの制約内に収まるように切り出した。射影は同じコミットトランザクションに参加し、
+ * 参照と本体の共通検査はストアに残す。パッケージ設定はリビジョンをまたいで保持対象の参照先を蓄積
+ * し、旧形式の設定はリビジョンごとに一つの射影行を置き換える（R2-5）。
  */
 class ManagedMcpSettingsProjection {
     private static final Set<String> RETAINED_REFERENCE_KINDS = Set.of(
@@ -96,6 +102,8 @@ class ManagedMcpSettingsProjection {
             // Package config accumulates across revisions: the retained seed
             // stops the closure walk from re-projecting resources an earlier
             // revision already pinned.
+            // パッケージ設定はリビジョンをまたいで蓄積する。すでに保持しているリソースを探索の初期集合に
+            // することで、以前のリビジョンが固定済みのリソースを再び射影せずに済む。
             Set<String> retained = new HashSet<>(jdbc.queryForList(
                     "SELECT resource_id FROM ma_resource_ref WHERE tenant_id=? AND session_id=? AND owner_kind='SESSION_RECORD'"
                             + " AND owner_ref=?",
@@ -106,12 +114,16 @@ class ManagedMcpSettingsProjection {
             }
             // A sealed writer cannot rely on its old journal to retain the
             // recovery resources named by the active package configuration.
+            // 封印済みの書き込み側は、有効なパッケージ設定が指定する復旧用リソースの保持を以前のジャーナル
+            // に頼れない。
             retainPackageConfiguration(ownerRef, revision, tenantId, workspaceId,
                     sessionId, settings, resources, retained);
         } else {
             // Legacy MCP settings need no closure: replace the superseded
             // projection row so the key keeps exactly one row instead of
             // accumulating one per revision for the Session's whole life (R2-5).
+            // 旧形式の MCP 設定では参照を推移的にたどる必要がない。古くなった射影行を置き換え、Session
+            // の存続期間中リビジョンごとに行を増やさず、各キーの行を常に一つに保つ（R2-5）。
             jdbc.update("DELETE FROM ma_resource_ref WHERE tenant_id=? AND session_id=? AND owner_kind='SESSION_RECORD'"
                     + " AND owner_ref=?", tenantId, sessionId, ManagedSchemaKeys.identity(ownerRef));
             JdbcManagedExtensionRecordStore.referenceProjectionResource(jdbc, ownerRef, revision, tenantId, workspaceId,
@@ -123,6 +135,10 @@ class ManagedMcpSettingsProjection {
     // predecessor, so a resource retained by an earlier commit already pins its whole reference
     // closure: the walk only has to name the resources this commit adds, probing existence once
     // per level instead of per resource and leaving the rows it already wrote untouched.
+    // リソースは (scope, resourceId) ごとに不変であり、各設定リビジョンは直前のリビジョンを参照する。
+    // そのため、以前のコミットが保持したリソースは、そこからたどれるすべての参照先もすでに固定して
+    // いる。今回のコミットで増えたリソースだけを挙げればよく、存在確認をリソースごとから階層ごとに
+    // 一度にまとめ、既存の行は書き換えずに済む。
     private void retainPackageConfiguration(String ownerRef, long revision,
             String tenantId, String workspaceId, String sessionId, JsonNode settings,
             Function<String, StoredResource> resources, Set<String> retained) {

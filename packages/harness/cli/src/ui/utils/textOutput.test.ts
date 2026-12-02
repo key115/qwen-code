@@ -39,6 +39,7 @@ describe('TextOutput', () => {
 
   it('writeOnNewLine() should not add a newline if the last char was a newline', () => {
     // Default state starts at the beginning of a line
+    // 既定の状態は行頭から始まる。
     textOutput.writeOnNewLine('hello');
     expect(getWrittenOutput()).toBe('hello');
   });
@@ -66,7 +67,7 @@ describe('TextOutput', () => {
     textOutput.writeOnNewLine('second');
     textOutput.write(' part');
     textOutput.ensureTrailingNewline();
-    textOutput.ensureTrailingNewline(); // second call should do nothing
+    textOutput.ensureTrailingNewline(); // second call should do nothing（二度目の呼び出しでは何もしないこと。）
     textOutput.write('third');
 
     expect(getWrittenOutput()).toMatchSnapshot();
@@ -86,7 +87,7 @@ describe('TextOutput', () => {
 
   it('should handle empty strings with ANSI codes', () => {
     textOutput.write('hello');
-    textOutput.write('\u001b[34m\u001b[39m'); // Empty blue string
+    textOutput.write('\u001b[34m\u001b[39m'); // Empty blue string（青の書式を指定した空文字列。）
     textOutput.writeOnNewLine('world');
     expect(getWrittenOutput()).toMatchSnapshot();
   });

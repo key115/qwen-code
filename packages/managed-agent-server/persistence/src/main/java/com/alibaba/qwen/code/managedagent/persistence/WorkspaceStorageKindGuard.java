@@ -22,6 +22,8 @@ final class WorkspaceStorageKindGuard {
 
     // Bounded variant: caps each lock acquisition statement at timeoutSeconds
     // so a caller cannot be frozen behind a long holder of the guard row.
+    // 時間制限付き版。各ロック取得ステートメントに timeoutSeconds の上限を設け、ガード行を長く保持する
+    // 処理の後ろで呼び出し側が動けなくなることを防ぐ。
     static void lockDomain(JdbcTemplate jdbc, String tenantId, int timeoutSeconds) {
         jdbc.execute((ConnectionCallback<Void>) connection -> {
             JdbcRuntimeBindingRepository.lockPlacementDomain(connection, tenantId, timeoutSeconds);

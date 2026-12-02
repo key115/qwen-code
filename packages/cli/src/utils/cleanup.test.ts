@@ -18,6 +18,12 @@ describe('cleanup', () => {
     // the array is module-private, not on `global`. Tests passed by accident
     // because `runExitCleanup` itself clears at the end. A test that throws
     // before reaching `runExitCleanup` would leak state into the next case.
+    //
+    // 日本語
+    // 従来の `global['cleanupFunctions'] = []` は効果がなかった。
+    // 配列はモジュール内にあり、`global` にはない。
+    // テストが通ったのは、`runExitCleanup` 自体が最後に配列を空にするため。
+    // `runExitCleanup` の前に例外を投げるテストでは、状態が次のケースへ持ち越される。
     _resetCleanupFunctionsForTest();
   });
 
@@ -213,6 +219,10 @@ describe('cleanup', () => {
   describe('timeout failsafes', () => {
     // Without these the async-jsonl flush() could hang exit forever on slow
     // disks / dead sockets — sync writes were inherently bounded, async aren't.
+    //
+    // 日本語
+    // この制限がないと、ディスクが遅い場合やソケットが切れている場合に async-jsonl の flush() が
+    // 終了を永久に妨げ得る。同期書き込みには処理の区切りがあったが、非同期書き込みにはない。
 
     it('caps a hung cleanup at the per-fn timeout and proceeds to the next one', async () => {
       const hangFn = vi.fn(() => new Promise<void>(() => {}));
@@ -241,6 +251,15 @@ describe('cleanup', () => {
       // the pool the bound keeps asserting with x5 slack: 4000ms still sits
       // under the ~5000ms no-cap drain but above a ~100ms firing under the
       // fleet's ~5x contention (a larger multiple would clear the drain).
+      //
+      // 日本語
+      // 各処理に 50 ms ずつ、100 件で約 5000 ms かかる。
+      // 自然に処理を終えて 800 ms 未満に収まることはないので、上限で
+      // wallClock が実際に発火したと確認できる。下限では、その発火を待ったことと
+      // 待機を省略していないことを確認する。800 ms の余裕で CI のスケジューリングの揺れを吸収する。
+      // 共有環境ではこれを 5 倍にしても検証できる。4000 ms は
+      // 制限なしの約 5000 ms より短く、混雑が約 5 倍の環境でも約 100 ms で発火する処理より長い。
+      // これ以上倍率を上げると、制限なしの処理も上限内に収まってしまう。
       for (let i = 0; i < 100; i++) {
         registerCleanup(() => new Promise<void>(() => {}));
       }
@@ -271,6 +290,10 @@ describe('cleanup', () => {
     it('does not let a rejected cleanup poison the chain', async () => {
       // The original `for…await` already swallowed sync throws; this guards
       // the new withTimeout wrapper against rejected-async-cleanup leaks.
+      //
+      // 日本語
+      // 元の `for…await` は同期例外をすでに握りつぶしていた。
+      // 新しい withTimeout のラッパーでも、非同期の後片付けの拒否が外へ漏れないようにする。
       const rejectFn = vi.fn().mockRejectedValue(new Error('boom'));
       const nextFn = vi.fn();
 

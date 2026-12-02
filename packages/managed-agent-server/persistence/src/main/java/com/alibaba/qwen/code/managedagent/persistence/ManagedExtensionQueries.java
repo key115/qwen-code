@@ -99,6 +99,9 @@ final class ManagedExtensionQueries {
         if (beforeCreatedAt != null && beforeRecordKey != null) {
             // The public tie-break is the record hash inside taskId, not a stored
             // column: read the cursor timestamp's whole tie group and filter it here.
+            // 同一時刻の項目の公開上の順序を決めるのは、保存されている列ではなく taskId
+            // 内のレコードハッシュである。カーソルと同じタイムスタンプを持つグループ全体を読んでから、
+            // ここで絞り込む。
             String beforeTaskId = ManagedExtensionProjection.taskId(beforeRecordKey);
             jdbc.query(select + " AND gmt_create = ?", timed, tenant, session, beforeCreatedAt)
                     .stream().filter(row -> row.row().taskId().compareTo(beforeTaskId) < 0)
@@ -115,6 +118,8 @@ final class ManagedExtensionQueries {
                 + " ORDER BY gmt_create DESC, record_id DESC LIMIT ?", timed, arguments.toArray());
         // A page boundary inside a timestamp tie must see the whole group, or the
         // hash order could drop or duplicate rows across pages.
+        // 同じタイムスタンプの途中にページ境界があれば、グループ全体を確認する必要がある。
+        // そうしないとハッシュ順に並べた際、ページをまたいで行が欠落または重複し得る。
         if (window.size() > limit && window.get(limit - 1).createdAt() == window.get(limit).createdAt()) {
             long boundary = window.get(limit).createdAt();
             List<TimedTask> merged = window.stream().filter(row -> row.createdAt() > boundary)
@@ -155,6 +160,8 @@ final class ManagedExtensionQueries {
     // Queries the raw (domain, record_id) business key directly, so a caller
     // that already holds the row does not pay a Session-wide scan to re-resolve
     // the public task id hash.
+    // (domain, record_id) の生の業務キーを直接検索する。すでに行を保持している呼び出し元が、
+    // 公開タスク ID のハッシュを再解決するために Session 全体を走査せずに済む。
     static Optional<TaskTarget> targetByRecord(JdbcTemplate jdbc, JdbcManagedExtensionRecordStore store,
             String tenant, String session, String domain, String recordId, RowMapper<TaskRow> mapper) {
         return jdbc.query("SELECT " + ManagedSchemaProjection.SESSION_RECORD.columns()
@@ -177,6 +184,9 @@ final class ManagedExtensionQueries {
     // (domain, record_id) tuple, so the hash is matched over the Session's tasks.
     // Package-private so a locking admission can resolve the tuple with a
     // non-locking read before taking FOR UPDATE on the single resolved row.
+    // 公開タスク ID はレコードハッシュを含むが、行のキーは生の (domain, record_id) の組なので、
+    // Session 内のタスクからハッシュが一致するものを探す。受け入れ処理がロックなしで組を特定し、その
+    // 1 行だけに FOR UPDATE をかけられるよう、パッケージ内から利用可能にしている。
     static String[] recordIdentity(JdbcTemplate jdbc, String tenant, String session, String recordKey) {
         if (recordKey == null) {
             return null;
@@ -193,6 +203,9 @@ final class ManagedExtensionQueries {
     // Resolves many record keys in one Session-wide task scan instead of one
     // scan per key, so a page of activity items costs O(tasks) rather than
     // O(page x tasks). Keys absent from the Session are simply not returned.
+    // 一つのキーごとに走査せず、Session 内のタスクを一度走査して複数のレコードキーを解決する。
+    // こうしてアクティビティ 1 ページ分の計算量は O(page x tasks) から O(tasks) になる。Session
+    // にないキーは結果に含めない。
     static Map<String, TaskRow> tasksByRecordKeys(JdbcTemplate jdbc, String tenant, String session,
             Set<String> recordKeys, RowMapper<TaskRow> mapper) {
         if (recordKeys.isEmpty()) {

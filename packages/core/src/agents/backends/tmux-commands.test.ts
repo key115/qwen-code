@@ -47,6 +47,9 @@ describe('parseTmuxListPanes', () => {
 
   it('defaults deadStatus to 0 when missing', () => {
     // tmux might omit the third field when pane is alive
+    //
+    // 日本語
+    // ペインのプロセスが実行中の場合、tmux は 3 番目のフィールドを省くことがあります。
     const output = '%0 0\n';
     const result = parseTmuxListPanes(output);
     expect(result).toEqual([{ paneId: '%0', dead: false, deadStatus: 0 }]);

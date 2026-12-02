@@ -24,22 +24,29 @@ export interface FeatureActionResult {
   featureName: string;
   action: 'enable' | 'disable';
   /** Scopes where the feature's state was actually changed. */
+  // 機能の状態を実際に変更したスコープ。
   modifiedScopes: ModifiedScope[];
   /** Scopes where the feature was already in the desired state. */
+  // 機能が既に目的の状態にあったスコープ。
   alreadyInStateScopes: ModifiedScope[];
   /** Error message if status is 'error'. */
+  // 状態が 'error' の場合のエラーメッセージ。
   error?: string;
 }
 
 /**
  * Strategy pattern to handle differences between feature types (e.g. skills vs agents).
  */
+// スキルとエージェントなど、機能の種類による違いを扱うストラテジーパターン。
 export interface FeatureToggleStrategy {
   /**
    * Checks if the feature needs to be enabled in the given scope.
    * For skills (blacklist): returns true if in disabled list.
    * For agents (whitelist): returns true if NOT explicitly enabled (false or undefined).
    */
+  // 指定したスコープで機能を有効にする必要があるか調べる。
+  // スキルは拒否リスト方式のため、無効化リストにあれば true。
+  // エージェントは許可リスト方式のため、明示的に有効でなければ（false または undefined）true。
   needsEnabling(
     settings: CommandSettings,
     scope: LoadableSettingScope,
@@ -49,6 +56,7 @@ export interface FeatureToggleStrategy {
   /**
    * Applies the enable change to the settings object.
    */
+  // 有効化の変更を設定オブジェクトに適用する。
   enable(
     settings: CommandSettings,
     scope: LoadableSettingScope,
@@ -60,6 +68,9 @@ export interface FeatureToggleStrategy {
    * For skills (blacklist): returns true if in disabled list.
    * For agents (whitelist): returns true if explicitly set to false.
    */
+  // 指定したスコープで機能が明示的に無効になっているか調べる。
+  // スキルは拒否リスト方式のため、無効化リストにあれば true。
+  // エージェントは許可リスト方式のため、明示的に false に設定されていれば true。
   isExplicitlyDisabled(
     settings: CommandSettings,
     scope: LoadableSettingScope,
@@ -69,6 +80,7 @@ export interface FeatureToggleStrategy {
   /**
    * Applies the disable change to the settings object.
    */
+  // 無効化した内容を設定オブジェクトに反映する。
   disable(
     settings: CommandSettings,
     scope: LoadableSettingScope,
@@ -80,6 +92,8 @@ export interface FeatureToggleStrategy {
  * Enables a feature. When a specific scope is provided, only that scope is
  * written to. Otherwise falls back to enabling in all writable scopes.
  */
+// 機能を有効にする。スコープを指定した場合はそこだけに書き込み、
+// 省略時は書き込めるすべてのスコープで有効にする。
 export function enableFeature(
   settings: CommandSettings,
   featureName: string,
@@ -143,6 +157,7 @@ export function enableFeature(
 /**
  * Disables a feature in the specified scope.
  */
+// 指定したスコープで機能を無効にする。
 export function disableFeature(
   settings: CommandSettings,
   featureName: string,
@@ -173,6 +188,7 @@ export function disableFeature(
   }
 
   // Check if it's already disabled in the other writable scope
+  // もう一方の書き込み可能なスコープで既に無効になっているか調べる。
   const otherScope =
     scope === SettingScope.Project
       ? SettingScope.User

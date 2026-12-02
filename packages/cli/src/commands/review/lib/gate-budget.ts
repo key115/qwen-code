@@ -13,6 +13,11 @@
  * lost for good. The probes stay within this budget and leave what does not
  * fit to their next run.
  */
+// ゲートのプローブが一回に出力するバイト数の上限。
+// 定期タスクのゲートがセッションに渡すのは標準出力の先頭16 KiB だけ（core の services/cron-gate.ts の `CRON_GATE_OUTPUT_CAP_BYTES`。
+// 毎回ゲートランナーをロードしないよう、ここでは import しない）。
+// プローブは出力前にカーソルを保存するので、ゲートに切り捨てられた部分は戻らない。
+// プローブ自身が上限に収め、入らなかったものを次回に回す。
 export const GATE_OUTPUT_BUDGET_BYTES = 12 * 1024;
 
 /**
@@ -21,6 +26,10 @@ export const GATE_OUTPUT_BUDGET_BYTES = 12 * 1024;
  * `<` as `&lt;` (core's `sanitizeGateOutput`, which otherwise only removes
  * characters), so a body full of `<` grows fourfold past the cut.
  */
+// ゲートが渡す形式に合わせた、`value` を一行の JSON にした際の UTF-8 バイト数。
+// Managed の自動処理では切り詰める前に出力を無害化し、各 `<` を `&lt;` にする（core の `sanitizeGateOutput`。
+// それ以外の処理は文字の除去だけ）。
+// `<` が続く本文は四倍に膨らんで上限を超え得る。
 export function jsonBytes(value: unknown): number {
   const line = JSON.stringify(value);
   const lessThan = line.match(/</g)?.length ?? 0;

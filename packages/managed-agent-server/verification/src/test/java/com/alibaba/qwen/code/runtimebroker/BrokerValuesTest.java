@@ -96,6 +96,7 @@ class BrokerValuesTest {
         String key = "k".repeat(128);
         assertEquals(key, BrokerValues.requireIdempotencyKey(key, "idempotencyKey"));
         // Queue keys are not forced to ASCII.
+        // キューキーに ASCII の制限はない。
         assertEquals("clé-𝄞-键", BrokerValues.requireIdempotencyKey("clé-𝄞-键", "idempotencyKey"));
         assertThrows(IllegalArgumentException.class,
                 () -> BrokerValues.requireIdempotencyKey("k".repeat(129), "idempotencyKey"));
@@ -209,6 +210,7 @@ class BrokerValuesTest {
                     List.of("ok", lone), Map.of("k", List.of(Map.of("n", lone))))) {
                 assertFalse(BrokerValues.isWellFormedJson(value), value::toString);
                 // The writer the Broker uses changes each of them.
+                // Broker のライターを使うと、どの値も変化する。
                 assertNotEquals(value instanceof String ? lone : value,
                         JSON.parse(JSON.toJSONBytes(value, JSONWriter.Feature.WriteNulls)));
             }
@@ -221,6 +223,8 @@ class BrokerValuesTest {
         }
         // The writer serializes these too, and would change "\ud800" in them
         // to '?', but they are not JSON values, so they fail closed.
+        // ライターはこれらもシリアライズし、その中の単独サロゲート U+D800 を「?」に変換する。
+        // ただし JSON 値ではないため、安全側に倒して拒否する。
         for (Object value : List.of(new String[] {"a"}, java.util.Set.of("a"), 'a',
                 Map.of(1, "v"), new StringBuilder("a"), new Object())) {
             assertFalse(BrokerValues.isWellFormedJson(value), value::toString);
@@ -236,12 +240,14 @@ class BrokerValuesTest {
                 BrokerValues.exactLong(parse("-9223372036854775808")));
         // A fraction, a value beyond a long, or a type that may round or
         // wrap, even when it holds 4.
+        // 小数、long の範囲外の値、または、保持する値が 4 でも丸めや桁あふれが起こりうる型。
         for (String literal : List.of("4.5", "4.0000000000000001",
                 "40000000000000001E-16", "4.0000000000000001D", "4F", "65540S",
                 "260B", "9223372036854775808")) {
             assertNull(BrokerValues.exactLong(parse(literal)), literal);
         }
         // The exponent alone decides these, without expanding the digits.
+        // 桁を展開しなくても指数だけでこれらの判定が決まる。
         assertNull(BrokerValues.exactLong(new BigDecimal("1E+1000000000")));
         assertNull(BrokerValues.exactLong(new BigDecimal("1E-1000000000")));
         assertNull(BrokerValues.exactLong(new AtomicLong(4)));
@@ -256,6 +262,7 @@ class BrokerValuesTest {
                     BrokerValues.exactInteger(parse(literal))), literal);
         }
         // A cursor of any magnitude stays exact: it is never narrowed.
+        // カーソルの精度は値の大きさによらず保たれ、狭い型に変換されることはない。
         for (String literal : List.of("9223372036854775808",
                 "18446744073709551616")) {
             assertEquals(0, new BigDecimal(literal).compareTo(
@@ -266,6 +273,7 @@ class BrokerValuesTest {
         assertEquals(0, new BigDecimal("1E+1000000000").compareTo(
                 BrokerValues.exactInteger(new BigDecimal("1E+1000000000"))));
         // A fraction, or a type that may round or wrap, even when it holds 4.
+        // 小数、または、保持する値が 4 でも丸めや桁あふれが起こりうる型。
         for (String literal : List.of("4.5", "4.0000000000000001",
                 "40000000000000001E-16", "4.0000000000000001D", "4F",
                 "65540S", "260B")) {
@@ -296,6 +304,8 @@ class BrokerValuesTest {
                         new BigDecimal("0." + "1".repeat(2049)))));
         // A negative scale is written in plain form as an integer with
         // -scale digits, which the same codec refuses to read back.
+        // 負の scale で指数表記を使わず書き出すと、-scale 桁分を持つ整数になり、同じコーデックでは読み戻
+        // せない。
         assertThrows(IllegalArgumentException.class,
                 () -> BrokerValues.immutableMap(Map.of("limit",
                         new BigDecimal("1E+2049"))));
@@ -325,6 +335,8 @@ class BrokerValuesTest {
     void plainFormOfANegativeScaleIsUnreadable() {
         // JdbcToolExecutionRepository writes BigDecimal values in plain
         // form, so 1E+100000 becomes a 100001-digit integer literal.
+        // JdbcToolExecutionRepository は BigDecimal を指数表記なしで書くため、1E+100000 は 100001
+        // 桁の整数リテラルになる。
         String json = JSON.toJSONString(
                 Map.of("scale", new BigDecimal("1E+100000")),
                 JSONWriter.Feature.WriteBigDecimalAsPlain);
@@ -348,6 +360,8 @@ class BrokerValuesTest {
     void rejectsValuesWhosePlainFormExceedsTheReaderDigitBudget() {
         // Each clears the ±2048 scale bound but writes more than 10000
         // digits, which the JDBC codec then refuses to read back.
+        // どちらも scale が ±2048 以内でも、書き出すと 10000 桁を超え、JDBC コーデックが読み戻しを拒否
+        // する。
         assertThrows(IllegalArgumentException.class,
                 () -> BrokerValues.immutableMap(Map.of("integer",
                         BigInteger.TEN.pow(10000))));
@@ -359,6 +373,8 @@ class BrokerValuesTest {
                         new BigDecimal(new BigInteger("9".repeat(7953)), -2048))));
         // The v2 wire literal "9{8000}E+2047" parses under
         // UseBigDecimalForDoubles to precision 8000, scale -2047.
+        // v2 の通信形式のリテラル「9{8000}E+2047」は、UseBigDecimalForDoubles で解析すると精度 8000、
+        // scale -2047 になる。
         assertThrows(IllegalArgumentException.class,
                 () -> BrokerValues.immutableMap(Map.of("wire",
                         new BigDecimal(new BigInteger("9".repeat(8000)), -2047))));

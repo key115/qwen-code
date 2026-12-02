@@ -24,10 +24,10 @@ import { ScopeSelector } from './shared/ScopeSelector.js';
 import { t } from '../../i18n/index.js';
 
 interface ThemeDialogProps {
-  /** Callback function when a theme is selected */
+  /** Callback function when a theme is selected （テーマを選んだときに呼ぶコールバック。） */
   onSelect: (themeName: string | undefined, scope: SettingScope) => void;
 
-  /** Callback function when a theme is highlighted */
+  /** Callback function when a theme is highlighted （テーマに選択カーソルを合わせたときに呼ぶコールバック。） */
   onHighlight: (themeName: string | undefined) => void;
   /** The settings object */
   settings: LoadedSettings;
@@ -88,10 +88,16 @@ export function ThemeDialog({
   ];
 
   // Find the index of the selected theme, but only if it exists in the list
+  //
+  // 日本語
+  // 選択中のテーマが一覧にある場合は、その位置を求める。
   const initialThemeIndex = themeItems.findIndex(
     (item) => item.value === highlightedThemeName,
   );
   // If not found, fall back to the first theme
+  //
+  // 日本語
+  // 一覧にない場合は最初のテーマを選ぶ。
   const safeInitialThemeIndex = initialThemeIndex >= 0 ? initialThemeIndex : 0;
 
   const handleThemeSelect = useCallback(
@@ -132,6 +138,9 @@ export function ThemeDialog({
   );
 
   // Generate scope message for theme setting
+  //
+  // 日本語
+  // テーマ設定の適用範囲を案内するメッセージを作る。
   const otherScopeModifiedMessage = getScopeMessageForSetting(
     'ui.theme',
     selectedScope,
@@ -145,6 +154,9 @@ export function ThemeDialog({
   // This is a complete hack unrelated to the 0.9 used in App.tsx
   const PREVIEW_PANE_WIDTH_SAFETY_MARGIN = 0.9;
   // Combined horizontal padding from the dialog and preview pane.
+  //
+  // 日本語
+  // 画面とプレビュー欄の左右の内側余白を合計した幅。
   const TOTAL_HORIZONTAL_PADDING = 4;
   const colorizeCodeWidth = Math.max(
     Math.floor(
@@ -167,6 +179,9 @@ export function ThemeDialog({
   let includePadding = true;
 
   // Remove content from the LHS that can be omitted if it exceeds the available height.
+  //
+  // 日本語
+  // 左側の内容が表示可能な高さを超える場合は、省略できる部分を取り除く。
   if (totalLeftHandSideHeight > availableTerminalHeight) {
     includePadding = false;
     totalLeftHandSideHeight -= DIALOG_PADDING;
@@ -177,6 +192,9 @@ export function ThemeDialog({
   const PREVIEW_PANE_FIXED_VERTICAL_SPACE = 8;
 
   // The right column doesn't need to ever be shorter than the left column.
+  //
+  // 日本語
+  // 右列が左列より短くなる必要はありません。
   availableTerminalHeight = Math.max(
     availableTerminalHeight,
     totalLeftHandSideHeight,
@@ -187,12 +205,18 @@ export function ThemeDialog({
     (includePadding ? 2 : 0) * 2;
 
   // Subtract margin between code blocks from available height.
+  //
+  // 日本語
+  // 使用できる高さから、コードブロックの間に置く余白を引く。
   const availableHeightForPanes = Math.max(
     0,
     availableTerminalHeightCodeBlock - 1,
   );
 
   // The code block is slightly longer than the diff, so give it more space.
+  //
+  // 日本語
+  // コードブロックの方が差分より少し長いので、多めに高さを割り当てる。
   const codeBlockHeight = Math.ceil(availableHeightForPanes * 0.6);
   const diffHeight = Math.floor(availableHeightForPanes * 0.4);
   return (

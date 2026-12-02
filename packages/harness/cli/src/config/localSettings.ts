@@ -17,6 +17,12 @@ import type { CommandSettings } from './createCliSettingsService.js';
  *                        Also reads from <cwd>/${CONFIG_DIR}/settings.json (legacy)
  *                        for backwards compatibility, but new writes go to .mcp.json.
  */
+// MCP サーバーを作成・取得・更新・削除する補助関数。
+// CLI には user / local / project の 3 種類のスコープフラグがある。
+// - `local`（既定）→ <cwd>/${CONFIG_DIR}/settings.local.json（Git の追跡対象外）
+// - `project` → <cwd>/.mcp.json（VCS で共有するツール間の標準形式）。
+// 互換性のため <cwd>/${CONFIG_DIR}
+// /settings.json からも読み込むが、新規の書き込み先は .mcp.json。
 
 import {
   homedir,
@@ -53,6 +59,7 @@ function toSettingScope(scope: McpScope): LoadableSettingScope {
 /**
  * Read MCP servers from project settings.json (legacy project-level source).
  */
+// プロジェクトの settings.json（旧形式のプロジェクト設定元）から MCP サーバーを読み込む。
 function readProjectSettingsMcpServers(
   settings: CommandSettings,
 ): Record<string, MCPServerConfig> {
@@ -68,6 +75,7 @@ function readMcpServers(
 ): Record<string, MCPServerConfig> {
   if (scope === 'project') {
     // Merge legacy project settings.json with .mcp.json; the latter wins.
+    // 従来のプロジェクトの settings.json と .mcp.json をマージし、後者を優先する。
     const projectSettingsServers = readProjectSettingsMcpServers(settings);
     const mcpJsonServers = loadProjectMcpJson(cwd, validator);
     return { ...projectSettingsServers, ...mcpJsonServers };
@@ -79,6 +87,7 @@ function readMcpServers(
 /**
  * Get MCP servers for a specific scope.
  */
+// 指定したスコープの MCP サーバーを取得する。
 export function getMcpServersByScope(
   scope: McpScope,
   cwd: string,
@@ -92,6 +101,8 @@ export function getMcpServersByScope(
  * Upsert an MCP server in the given scope. Returns true if the server already
  * existed (i.e. this is an update), false if it is new.
  */
+// 指定したスコープに MCP サーバーを追加または更新する。既存のサーバーを更新した
+// 場合は true、新規作成なら false を返す。
 export function upsertMcpServer(
   name: string,
   config: MCPServerConfig,
@@ -125,6 +136,7 @@ export function upsertMcpServer(
 }
 
 /** Project scope may remove both .mcp.json and legacy settings entries. */
+// project スコープでは .mcp.json と従来の settings エントリーの両方から削除する場合がある。
 export function removeMcpServer(
   name: string,
   scope: McpScope,
@@ -142,6 +154,7 @@ export function removeMcpServer(
     }
     if (fromMcpJson) {
       // Sessions read .mcp.json as written.
+      // セッションは .mcp.json を記載どおりに読む。
       removed.push(fromMcpJson);
     }
     removed.push(
@@ -183,6 +196,7 @@ function removeSettingsEntry(
 /**
  * Find which scope(s) contain a given MCP server.
  */
+// 指定した MCP サーバーの定義があるスコープをすべて探す。
 export function findMcpServerScopes(
   name: string,
   cwd: string,
@@ -206,6 +220,8 @@ export function findMcpServerScopes(
  * Resolve the on-disk path that backs a given scope. For `project` scope this
  * returns the `.mcp.json` path (the canonical write target).
  */
+// そのスコープを保存するディスク上のパスを解決する。`project` の
+// 場合は正式な書き込み先の `.mcp.json` を返す。
 export function getScopeSettingsPath(
   scope: McpScope,
   cwd: string,
@@ -222,6 +238,9 @@ export function getScopeSettingsPath(
  * scope. The project scope merges legacy project settings.json and .mcp.json,
  * so a server may appear in one or both files.
  */
+// `project` スコープで `name` が定義されたディスク上の全ファイルのパスを返す。
+// 従来のプロジェクトの settings.json と .mcp.json をマージするため、
+// 同じサーバーがどちらか片方、または両方のファイルにある場合がある。
 export function getProjectSourcePaths(
   name: string,
   cwd: string,
@@ -242,6 +261,8 @@ export function getProjectSourcePaths(
  * Guards against writing local/project scope configs when cwd is the home
  * directory. Exits with an error message if the check fails.
  */
+// cwd がホームディレクトリなら local/project スコープへの設定の
+// 書き込みを防ぐ。確認に失敗した場合はエラーメッセージを出して終了する。
 export function guardHomeDirScope(scope: string, cwd: string): void {
   if ((scope === 'local' || scope === 'project') && cwd === homedir()) {
     process.stderr.write(
@@ -262,6 +283,9 @@ export function guardHomeDirScope(scope: string, cwd: string): void {
  * .mcp.json or a settings scope). Used by enable/disable to write back to
  * the exact file that holds the server.
  */
+// 単一の読み込み元（.mcp.json または設定スコープ）でサーバーの
+// エントリーを直接更新する。enable/disable がそのサーバーを保持して
+// いるファイルに正確に書き戻すために使う。
 function updateServerInSource(
   serverName: string,
   cwd: string,
@@ -298,6 +322,8 @@ function updateServerInSource(
  * All concrete sources that contribute to MCP servers, in order from most
  * general to most specific.
  */
+// MCP サーバーの定義を提供する具体的な読み込み元の一覧。汎用的なものから
+// 個別のものへの順に並ぶ。
 const ALL_SOURCES: Array<'mcpJson' | LoadableSettingScope> = [
   SettingScope.User,
   SettingScope.Project,
@@ -309,6 +335,8 @@ const ALL_SOURCES: Array<'mcpJson' | LoadableSettingScope> = [
  * Persistently enable a server by clearing its `disabled` field from every
  * source that contains it.
  */
+// サーバーを保持するすべての読み込み元で `disabled` フィールドを消し、
+// サーバーを継続的に有効にする。
 export async function persistentEnableMcpServer(
   serverName: string,
   cwd: string = process.cwd(),
@@ -334,6 +362,8 @@ export async function persistentEnableMcpServer(
  * Persistently disable a server by setting `disabled: true` in the most
  * specific source that contains it (local > .mcp.json > project settings > user).
  */
+// サーバーの定義がある最も優先度の高い読み込み元（local > .mcp.json >
+// プロジェクト設定 > ユーザー設定）に `disabled: true` を設定し、継続的に無効にする。
 export async function persistentDisableMcpServer(
   serverName: string,
   cwd: string = process.cwd(),
@@ -341,6 +371,7 @@ export async function persistentDisableMcpServer(
   validator?: ProjectMcpConfigValidator,
 ): Promise<void> {
   // Iterate most-specific-first
+  // 最も個別性の高いものから順に調べる。
   for (const source of [...ALL_SOURCES].reverse()) {
     const found = updateServerInSource(
       serverName,

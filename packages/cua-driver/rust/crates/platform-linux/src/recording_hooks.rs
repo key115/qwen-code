@@ -1,4 +1,6 @@
 //! Application-state snapshots used by trajectory recording on Linux.
+//!
+//! Linux での操作履歴の記録に使うアプリケーション状態のスナップショット。
 
 #[cfg(target_os = "linux")]
 pub fn app_state_json_for(window_id: Option<u64>, pid: Option<i64>) -> Option<Vec<u8>> {

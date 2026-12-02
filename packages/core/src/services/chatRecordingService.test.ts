@@ -99,6 +99,10 @@ function branchTestRecord(
 type ResumedSpec = [string, 'user' | 'assistant', string, Partial<ChatRecord>?];
 // Resumed records without provenance, each parented on the previous one (the
 // first on `root`), one second apart; assistants carry a model.
+//
+// 日本語
+// 出所のないレコードから再開します。最初は root を、以降は一秒前の直前のレコードを親とします。
+// アシスタントのレコードにはモデルも含まれます。
 function resumedChain(root: string | null, ...specs: ResumedSpec[]) {
   return specs.map(
     ([uuid, type, text, extra], index): ChatRecord => ({
@@ -180,9 +184,17 @@ vi.mock('../utils/jsonl-utils.js');
 // The goal sidecar does real fs/promises I/O; this suite mocks the sync fs
 // surface instead. Mock only the mutations (the projection stays real) so
 // the journal-hook cases can assert calls and inject failures.
+//
+// 日本語
+// ゴールの補助ファイルは実際の fs/promises で入出力します。このスイートがモックするのは同期版の fs です。
+// ジャーナルに連動するケースで、呼び出しの検証と障害の再現ができるように、
+// 書き込み側だけをモックし、読み取り用のデータを組み立てる実装はそのまま使います。
 vi.mock('./session-goal-sidecar.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('./session-goal-sidecar.js')>()),
   // The original implementation survives the suite's restoreAllMocks.
+  //
+  // 日本語
+  // スイートが restoreAllMocks を呼んでも、元の実装を使えます。
   writeSessionGoalSidecar: vi.fn(() => Promise.resolve()),
   deleteSessionGoalSidecar: vi.fn(() => Promise.resolve()),
 }));
@@ -256,6 +268,10 @@ describe('ChatRecordingService', () => {
 
     // writeLine is async; a settled Promise lets the service's writeChain
     // advance when flushed.
+    //
+    // 日本語
+    // writeLine は非同期です。確定済みの Promise を返すと、
+    // flush 時にサービスの writeChain が進みます。
     vi.mocked(jsonl.writeLine).mockResolvedValue(undefined);
 
     mockLease = {
@@ -399,7 +415,7 @@ describe('ChatRecordingService', () => {
     svc.recordSessionModel(modelPayload(...args));
   const legacyRecorder = () =>
     new ChatRecordingService(mockConfig, undefined, false);
-  /** Holds the next call of `mock` on a promise the test settles by hand. */
+  /** Holds the next call of `mock` on a promise the test settles by hand. （次の mock の呼び出しは、テストから手動で確定させる Promise で保留します。） */
   function holdNext(mock: {
     mockImplementationOnce(impl: () => Promise<void>): unknown;
   }) {
@@ -412,7 +428,7 @@ describe('ChatRecordingService', () => {
     );
     return held;
   }
-  /** Clears prior writes, then records `payload`, which must resolve true. */
+  /** Clears prior writes, then records `payload`, which must resolve true. （以前の書き込みの記録を消してから payload を記録し、true に解決することを確認します。） */
   async function recordModelFresh(
     target: ChatRecordingService,
     payload = modelPayload(),
@@ -623,6 +639,9 @@ describe('ChatRecordingService', () => {
         mod: 'lint',
       });
       // A title drawn from the conversation knows the message to leave out.
+      //
+      // 日本語
+      // 会話を基にタイトルを付ける処理は、どのメッセージを除くべきか把握しています。
       expect([...svc.getModPromptKeysForTitle()]).toEqual(['framed']);
     });
 
@@ -636,11 +655,17 @@ describe('ChatRecordingService', () => {
         });
       for (let index = 0; index < 20; index++) mod(`k${index}`);
       // Submitted again, k0 is the newest and outlives the next one in.
+      //
+      // 日本語
+      // 改めて送信した k0 が最新になり、次の項目が入っても残ります。
       mod('k0');
       mod('k20');
       expect(svc.getModPromptKeysForTitle().has('k0')).toBe(true);
       expect(svc.getModPromptKeysForTitle().has('k1')).toBe(false);
       // Unframed, its text is what the person might type themselves.
+      //
+      // 日本語
+      // 包む構造を外すと、テキストはユーザーが自分で入力し得る内容になります。
       mod('Continue', true);
       expect(svc.getModPromptKeysForTitle().has('Continue')).toBe(false);
       await svc.flush();
@@ -656,6 +681,9 @@ describe('ChatRecordingService', () => {
       expect(record.parentUuid).toBeNull();
       expect(record.type).toBe('user');
       // The service wraps parts in a Content object using createUserContent
+      //
+      // 日本語
+      // サービスは createUserContent を使い、要素を Content オブジェクトにまとめます。
       expect(record.message).toEqual({ role: 'user', parts: userParts });
       expect(record.sessionId).toBe('test-session-id');
       expect(record.cwd).toBe('/test/project/root');
@@ -790,6 +818,9 @@ describe('ChatRecordingService', () => {
 
     it('freezes compression snapshot containers against later live-history mutation', async () => {
       // Deferred serialization must keep entries aligned with promptIds.
+      //
+      // 日本語
+      // シリアライズを後回しにしても、項目と promptIds の対応を保つ必要があります。
       const first: Content = { role: 'user', parts: [{ text: 'A' }] };
       const second: Content = { role: 'user', parts: [{ text: 'B' }] };
       markApiHistoryPrompt(first, 'prompt-1');
@@ -806,6 +837,9 @@ describe('ChatRecordingService', () => {
       });
 
       // Mutations the same turn performs before the queued write drains.
+      //
+      // 日本語
+      // 保留中の書き込みが処理される前に、同じターンが行う変更です。
       first.parts = [
         ...(first.parts ?? []),
         createUserPromptSubmitContextPart('rescued hook context'),
@@ -1059,6 +1093,16 @@ describe('ChatRecordingService', () => {
       // reader-side tests in session-recovery.test.ts and
       // session-api-history.test.ts stay green on hand-built records even if
       // no record on disk ever carries the stamp.
+      //
+      // 日本語
+      // 書き込み側が deliveredTurn の印を付けることを検証します。セッションの復元は、
+      // 保存済みの JSONL レコードからこの印を読み取ります。
+      // session-api-history.ts の isSystemNotificationRecord が使うため、
+      // 引数は recordNotification から recordNotificationLike、
+      // createNotificationRecord を経て appendRecord に届く必要があります。このテストがなければ、
+      // session-recovery.test.ts と session-api-history.test.ts の読み取り側のテストは、
+      // 手動で組み立てたレコードで通り続けます。
+      // ディスク上のどのレコードにも印が付かなかった場合も検出できません。
       svc.recordNotification(
         [{ text: 'dependency completed' }],
         'Dependency completed',
@@ -1084,6 +1128,11 @@ describe('ChatRecordingService', () => {
       // Absence, not `false`: a `deliveredTurn: false` key would satisfy the
       // reader just as well, but undelivered records must stay byte-identical
       // to pre-stamp transcripts so old and new cold records compare equal.
+      //
+      // 日本語
+      // キーそのものが存在しないことを検証します。deliveredTurn: false でも読み取りは同じですが、
+      // 未配信のレコードは印を導入する前の会話記録とバイト単位で一致させ、
+      // 新旧の未配信レコードが等しく比較されるようにします。
       expect(cold).toBeDefined();
       expect('deliveredTurn' in (cold as object)).toBe(false);
     });
@@ -1093,6 +1142,12 @@ describe('ChatRecordingService', () => {
       // counts notification records bearing it, so the argument must survive
       // recordNotification -> recordNotificationLike -> createNotificationRecord
       // -> appendRecord. A cold background notification stays unmarked.
+      //
+      // 日本語
+      // 書き込み側が teammateTurn の印を付けることを検証します。再開時の Prompts の初期化では、
+      // 印のある通知レコードを数えるため、
+      // 引数は recordNotification から recordNotificationLike、createNotificationRecord を経て
+      // appendRecord まで届く必要があります。未配信のバックグラウンド通知は無印のままです。
       svc.recordNotification(
         [{ text: 'teammate finished' }],
         'Teammate finished',
@@ -1131,6 +1186,10 @@ describe('ChatRecordingService', () => {
     };
     // Checkpoints a hello/hi turn while `side` appends during validation;
     // the side record must land after the checkpoint, parented on it.
+    //
+    // 日本語
+    // hello と hi のターンをチェックポイントにします。検証中に side が別のレコードを追記します。
+    // そのレコードはチェックポイントの後に書き、チェックポイントを親とする必要があります。
     async function checkpointWithSide(
       side: () => Promise<unknown>,
       subtype: string,
@@ -1320,6 +1379,9 @@ describe('ChatRecordingService', () => {
       const cursor = cursorThenTurn();
 
       // Fail only the checkpoint append; the turn's records still write.
+      //
+      // 日本語
+      // チェックポイントの追記だけを失敗させ、ターンの他のレコードは書き込みます。
       vi.mocked(mockLease.appendJsonLine).mockImplementation(
         async (record: unknown) => {
           if ((record as ChatRecord).subtype === 'branch_checkpoint') {
@@ -1332,12 +1394,20 @@ describe('ChatRecordingService', () => {
       const pending = checkpoint(cursor);
       // Buffered behind the topology fence while validation is in flight:
       // one strict append and one fire-and-forget append.
+      //
+      // 日本語
+      // 検証中は履歴の親子関係を変える処理が終わるまで、二件の追記を保留します。
+      // 一件は失敗を返す追記で、もう一件は完了を待たない追記です。
       const title = svc.recordCustomTitle('Title', 'manual');
       user('next turn');
 
       await expect(pending).rejects.toBe(writeError);
       // The buffered strict append settles (rejected with the write
       // failure, surfaced as `false`) instead of hanging on the fence.
+      //
+      // 日本語
+      // 保留した前者は待機したままにならず、書き込み失敗で確定します。
+      // 失敗は呼び出し元に false として伝わります。
       await expect(title).resolves.toBe(false);
 
       const records = appended();
@@ -1348,6 +1418,11 @@ describe('ChatRecordingService', () => {
       // Nothing was appended after the failed checkpoint: the buffered
       // records were dropped, so no child references the failed
       // checkpoint and the recorder is not wedged behind the fence.
+      //
+      // 日本語
+      // チェックポイントの失敗後は、何も追記しませんでした。
+      // 保留中のレコードを破棄するので、失敗したチェックポイントを子が参照せず、
+      // 記録処理も待機状態にとどまりません。
       expect(records.at(-1)).toBe(checkpointRecord);
       expect(
         records.some((record) => record.parentUuid === checkpointRecord?.uuid),
@@ -1355,6 +1430,10 @@ describe('ChatRecordingService', () => {
 
       // The fence is released: a fresh transaction attempt fails with the
       // write failure, not with 'topology transaction already active'.
+      //
+      // 日本語
+      // 待機の制限は解除済みです。新しいトランザクションも書き込み失敗になりますが、
+      // 'topology transaction already active' にはなりません。
       await expect(checkpoint(svc.getBranchCheckpointCursor())).rejects.toBe(
         writeError,
       );
@@ -1480,6 +1559,10 @@ describe('ChatRecordingService', () => {
       it('does not touch the projection when the journal append fails', async () => {
         // The projection refresh runs only after the strict append resolves;
         // a failed append must leave the sidecar and the catalog clock alone.
+        //
+        // 日本語
+        // 読み取り用データの更新は、失敗を返す追記処理が成功した後でだけ行います。
+        // 追記が失敗した場合は、補助ファイルとカタログの時計を変更してはいけません。
         vi.mocked(jsonl.writeLine).mockRejectedValueOnce(
           new Error('disk full'),
         );
@@ -1497,6 +1580,10 @@ describe('ChatRecordingService', () => {
       it('skips the projection for managed logs', async () => {
         // Managed logs own their metadata; the guard must short-circuit
         // before any sidecar mutation or catalog mark.
+        //
+        // 日本語
+        // マネージド環境のログは自身のメタデータを管理します。
+        // 補助ファイルやカタログの印を変更する前に判定し、処理を終える必要があります。
         const managed = new ChatRecordingService(mockConfig, undefined, true);
         managed.bindManagedSink({
           logSize: () => 0,
@@ -1666,6 +1753,9 @@ describe('ChatRecordingService', () => {
       expect(jsonl.writeLine).not.toHaveBeenCalled();
 
       // A new key is written and joins the index; the transcript is read once.
+      //
+      // 日本語
+      // 新しいキーを書き込んで索引に加えます。会話記録を読むのは一回です。
       const other = await restarted.recordExternalAgentRecordStrict(
         mention('mention:client-2'),
       );
@@ -1686,6 +1776,9 @@ describe('ChatRecordingService', () => {
       ).rejects.toThrow('EIO');
       expect(jsonl.writeLine).not.toHaveBeenCalled();
       // The next attempt reads again and finds the record.
+      //
+      // 日本語
+      // 次の試行で再度読み取り、レコードを見つけます。
       await expect(
         restarted.recordExternalAgentRecordStrict(mention()),
       ).resolves.toMatchObject({ uuid: 'mention-0', created: false });
@@ -1738,6 +1831,12 @@ describe('ChatRecordingService', () => {
       // admission, so a stamp would also mark turns later refused or
       // deferred (turn-interruption.ts). `toMatchObject` ignores extra
       // keys, so the absence has to be pinned by key.
+      //
+      // 日本語
+      // 未配信のレコードは、ターンを受け付ける判定より前に書くので、印を付けてはいけません。
+      // 付けると、後で拒否されたり保留されたりするターンにも印が付きます。
+      // turn-interruption.ts を参照してください。toMatchObject は余分なキーを無視するため、
+      // キーの不在を明示的に検証します。
       expect('deliveredTurn' in written()).toBe(false);
     });
 
@@ -1879,6 +1978,10 @@ describe('ChatRecordingService', () => {
           );
           // resumedChain synthesizes `message` after spreading `extra`, so the
           // inline-data shape has to be applied here, not passed as extra.
+          //
+          // 日本語
+          // resumedChain は extra を展開した後で message を組み立てます。
+          // インラインデータの形式は extra で渡さず、ここで適用する必要があります。
           records[2] = {
             ...records[2]!,
             message: {
@@ -1985,6 +2088,10 @@ describe('ChatRecordingService', () => {
     it('compensates the rewind splice for the display-text cap window', async () => {
       // 25 turns, but the projection buffer retains only the last 20, so the
       // rewind splice must offset by the 5 turns that fell out of the window.
+      //
+      // 日本語
+      // 25 ターンのうち表示用バッファに残るのは末尾の 20 ターンだけです。
+      // 巻き戻しで配列を切るときは、保持範囲から外れた 5 ターン分だけ位置を補正します。
       for (let index = 0; index < 25; index += 1) {
         user(`hidden ${index}`, undefined, {
           displayText: `visible ${index}`,
@@ -1995,6 +2102,10 @@ describe('ChatRecordingService', () => {
 
       // Rewind to turn 22 keeps turns 0..21; the retained window covers turns
       // 5..24, so projections for turns 5..21 (entries 0..16) must survive.
+      //
+      // 日本語
+      // ターン 22 に巻き戻すと、ターン 0～21 が残ります。保持範囲はターン 5～24 なので、
+      // ターン 5～21 の表示用データ（項目 0～16）を残す必要があります。
       svc.rewindRecording(22, { truncatedCount: 3 });
 
       expect(svc.getUserDisplayTextsForTitle()).toEqual(
@@ -2045,6 +2156,11 @@ describe('ChatRecordingService', () => {
       // The Goal runtime continuation is not a turn boundary, so turn index 1
       // is the second REAL user turn (user-2), re-rooting at assistant-2. Were
       // the continuation counted, index 1 would re-root at assistant-1.
+      //
+      // 日本語
+      // ゴールのランタイムによる続行はターンの境界ではないため、インデックス 1 は
+      // 実際のユーザーの二つ目のターン user-2 を表し、assistant-2 を新しい起点にします。
+      // 続行も数えると、インデックス 1 の起点が assistant-1 になってしまいます。
       svc.rewindRecording(1, { truncatedCount: 3 });
       await svc.flush();
 
@@ -2352,7 +2468,7 @@ describe('ChatRecordingService', () => {
     });
 
     describe('session identity pinning', () => {
-      /** Records a completed turn_result on `target` after the Config id rotates. */
+      /** Records a completed turn_result on `target` after the Config id rotates. （Config の ID が変わった後で、完了済みの turn_result を target に記録します。） */
       async function recordAfterRotation(
         target: ChatRecordingService,
         index = 0,
@@ -2418,6 +2534,10 @@ describe('ChatRecordingService', () => {
     type Backup = [string, string | null, number, string, true?];
     // A snapshot and the JSON it must serialize to, from [file,
     // backupFileName, version, HH:MM:SS on 2026-06-13, failed?] specs.
+    //
+    // 日本語
+    // スナップショットと、シリアライズ後に一致すべき JSON です。
+    // 仕様は [file, backupFileName, version, 2026-06-13 の HH:MM:SS, 任意の failed] で指定します。
     function snapshotPair(promptId: string, at: string, ...backups: Backup[]) {
       const iso = (time: string) => `2026-06-13T${time}.000Z`;
       const tracked = <T>(time: (at: string) => T) =>
@@ -2532,6 +2652,9 @@ describe('ChatRecordingService', () => {
       expect(jsonl.writeLine).toHaveBeenCalledTimes(1);
       expect(record.type).toBe('assistant');
       // The service wraps parts in a Content object using createModelContent
+      //
+      // 日本語
+      // サービスは createModelContent を使い、要素を Content オブジェクトにまとめます。
       expect(record.message).toEqual({ role: 'model', parts });
       expect(record.model).toBe('gemini-pro');
       expect(record.usageMetadata).toBeUndefined();
@@ -2557,6 +2680,9 @@ describe('ChatRecordingService', () => {
 
       const record = await flushed();
       // The service wraps parts in a Content object using createModelContent
+      //
+      // 日本語
+      // サービスは createModelContent を使い、要素を Content オブジェクトにまとめます。
       expect(record.message).toEqual({ role: 'model', parts });
       expect(record.model).toBe('gemini-pro');
       expect(record.usageMetadata?.totalTokenCount).toBe(160);
@@ -2618,6 +2744,10 @@ describe('ChatRecordingService', () => {
     type ToolMeta = Parameters<ChatRecordingService['recordToolResult']>[1];
     // One call-1 response plus success metadata echoing it; the metadata
     // carries undefined `error`/`errorType` keys unless `bare`.
+    //
+    // 日本語
+    // call-1 の応答一件と、その内容を含む成功メタデータです。
+    // bare を指定しなければ、メタデータの error と errorType に undefined を設定します。
     function successResult(
       name: string,
       output: string,
@@ -2644,7 +2774,7 @@ describe('ChatRecordingService', () => {
       user_added_chars: 0,
       user_removed_chars: 0,
     });
-    /** Records a small edit diff and checks it is kept by reference. */
+    /** Records a small edit diff and checks it is kept by reference. （小さな編集差分を記録し、参照がそのまま残ることを確認します。） */
     async function expectSmallDiffKept() {
       const resultDisplay: FileDiff = {
         fileName: 'file.txt',
@@ -2661,7 +2791,7 @@ describe('ChatRecordingService', () => {
         (record.toolCallResult?.resultDisplay as FileDiff).truncatedForSession,
       ).toBeUndefined();
     }
-    /** The `mutated` flag of the recorder_input boundary observation. */
+    /** The `mutated` flag of the recorder_input boundary observation. （recorder_input の境界で観測した mutated フラグです。） */
     function inputMutated() {
       const observation = boundaryObserveMock.mock.calls.find(
         ([entry]) => entry.stage === 'recorder_input',
@@ -2685,6 +2815,9 @@ describe('ChatRecordingService', () => {
       expect(jsonl.writeLine).toHaveBeenCalledTimes(3);
       expect(record.type).toBe('tool_result');
       // The service wraps parts in a Content object using createUserContent
+      //
+      // 日本語
+      // サービスは createUserContent を使い、要素を Content オブジェクトにまとめます。
       expect(record.message).toEqual({ role: 'user', parts: toolResultParts });
     });
 
@@ -2699,6 +2832,9 @@ describe('ChatRecordingService', () => {
 
       expect(record.type).toBe('tool_result');
       // The service wraps parts in a Content object using createUserContent
+      //
+      // 日本語
+      // サービスは createUserContent を使い、要素を Content オブジェクトにまとめます。
       expect(record.message).toEqual({ role: 'user', parts: toolResultParts });
       expect(record.toolCallResult).toBeDefined();
       expect(record.toolCallResult?.callId).toBe('call-1');
@@ -2809,6 +2945,12 @@ describe('ChatRecordingService', () => {
     // the sandboxed iframe only when the recorded `html` is non-empty, and it
     // never re-fetches the `ui://` resource. Recording an empty `html` makes
     // every replayed MCP App fall back to plain text permanently.
+    //
+    // 日本語
+    // #10369。Web Shell がサンドボックス付き iframe を作るのは、
+    // 記録された html が空でない場合だけです。
+    // ui:// のリソースも再取得しないため、html を空として記録すると、
+    // 再生した MCP App は以後ずっとプレーンテキスト表示になります。
     it('keeps MCP App html and toolResult in the recorded transcript', async () => {
       const html = '<main id="dashboard">MCP_APP_HTML_MARKER</main>';
       const toolResult = {
@@ -2958,6 +3100,11 @@ describe('ChatRecordingService', () => {
       // The writeChain starts as Promise.resolve(), so flush() on a fresh
       // service settles in one microtask: Config.shutdown awaits flush on
       // every exit path, even for sessions that never recorded anything.
+      //
+      // 日本語
+      // writeChain は Promise.resolve() で初期化するので、
+      // 新しいサービスの flush() はマイクロタスク一回で確定します。
+      // Config.shutdown は、一件も記録しなかったセッションを含め、どの終了経路でも flush を待ちます。
       await expect(svc.flush()).resolves.toBeUndefined();
       expect(jsonl.writeLine).not.toHaveBeenCalled();
     });
@@ -3173,6 +3320,10 @@ describe('ChatRecordingService', () => {
 
       // Hold the next session_model write at the IO layer so the rewind
       // lands inside the pending-write window.
+      //
+      // 日本語
+      // 次の session_model の書き込みを入出力の層で保留し、
+      // 書き込みが保留中の間に巻き戻しが起こるようにします。
       vi.mocked(jsonl.writeLine).mockClear();
       const held = holdNext(vi.mocked(jsonl.writeLine));
       const pendingSwitch = recordModel('qwen3-coder-flash');
@@ -3803,6 +3954,12 @@ describe('ChatRecordingService', () => {
     // prompt cycle. Without dedup, identical snapshots (no edits, no
     // prompt-counter change) would re-serialize the whole attribution state
     // into the JSONL every turn, inflating session size and slowing /resume.
+    //
+    // 日本語
+    // 多数のファイルに触れるセッションでは、再試行でないターンのスナップショットを、
+    // プロンプトのサイクルごとに出力します。重複除去がなければ、
+    // 編集もプロンプトのカウンターの変更もない同一のスナップショットでも、帰属情報全体を
+    // ターンごとに JSONL へ書き直し、セッションの容量が増えて /resume が遅くなります。
     it('should skip a snapshot identical to the previous write', async () => {
       svc.recordAttributionSnapshot(baseSnapshot);
       svc.recordAttributionSnapshot(baseSnapshot);
@@ -3815,6 +3972,12 @@ describe('ChatRecordingService', () => {
     // abandoned branch, so the dedup key must clear; otherwise the identical
     // post-rewind snapshot would be skipped and /resume on the rewound
     // session would lose all attribution state.
+    //
+    // 日本語
+    // rewindRecording の後、以前の帰属情報のスナップショットは破棄された分岐にあります。
+    // 重複判定のキーを消さなければ、巻き戻し後に同じ内容を保存しようとしても
+    // 飛ばされ、巻き戻したセッションを /resume すると
+    // 帰属情報が全て失われます。
     it('should re-write an identical snapshot after rewindRecording', async () => {
       user('turn 1');
       svc.recordAttributionSnapshot(baseSnapshot);
@@ -3823,9 +3986,15 @@ describe('ChatRecordingService', () => {
 
       svc.rewindRecording(0, { truncatedCount: 0 });
       // Same snapshot bytes — without the rewind reset this would dedup.
+      //
+      // 日本語
+      // スナップショットはバイト単位で同じです。巻き戻しでキーを消さなければ、重複扱いになります。
       svc.recordAttributionSnapshot(baseSnapshot);
       await svc.flush();
       // 1 rewind record + 1 fresh snapshot = 2 more writes after rewind.
+      //
+      // 日本語
+      // 巻き戻し後の追加の書き込みは、巻き戻しレコード一件と新しいスナップショット一件の計二件です。
       expect(vi.mocked(jsonl.writeLine).mock.calls.length).toBe(
         beforeRewind + 2,
       );
@@ -3929,7 +4098,7 @@ describe('ChatRecordingService', () => {
   });
 
   describe('close', () => {
-    /** Fails the pending append of one queued record, then closes. */
+    /** Fails the pending append of one queued record, then closes. （キューにあるレコード一件の追記を失敗させ、その後で閉じます。） */
     async function closeAfterFailedDrain(options?: { handoff: true }) {
       const failure = new SessionTranscriptChangedError();
       vi.mocked(mockLease.appendJsonLine).mockRejectedValueOnce(failure);
@@ -4034,10 +4203,19 @@ describe('ChatRecordingService', () => {
   // Session management tests (listSessions, loadSession, deleteSession, etc.)
   // live in sessionService.test.ts; resume integration tests should go
   // through a SessionService mock.
+  //
+  // 日本語
+  // listSessions、loadSession、deleteSession など、セッション管理のテストは
+  // sessionService.test.ts にあります。再開の統合テストは
+  // SessionService のモックを経由します。
 });
 
 // Bare prototype instances: no lease, config or constructor state; `stubs`
 // replace the record plumbing, and appended records are collected.
+//
+// 日本語
+// プロトタイプだけのインスタンスです。リース、設定、コンストラクターの状態はなく、
+// stubs が記録処理を置き換え、追記したレコードを集めます。
 const bareRecorder = () =>
   Object.create(ChatRecordingService.prototype) as ChatRecordingService;
 function stubRecorder(type: string, stubs: object) {
@@ -4088,6 +4266,10 @@ describe('Goal turn token ledger', () => {
   it('bills a Goal turn from the assistant records it produced', () => {
     // The wiring that matters: recordAssistantTurn must feed the ledger. A
     // ledger that is never fed reports every Goal turn as free.
+    //
+    // 日本語
+    // recordAssistantTurn が集計台帳に記録することを確認します。
+    // 何も記録しない台帳では、ゴールの全ターンが消費なしと報告されます。
     const { service, appended } = assistantRecorder();
     const goalContext = goalPermit('turn-1');
     const bill = (totalTokenCount: number, context?: GoalTurnPermit) =>
@@ -4100,6 +4282,9 @@ describe('Goal turn token ledger', () => {
     bill(900, goalContext);
     bill(100, goalContext);
     // A record with no Goal permit belongs to no Goal turn.
+    //
+    // 日本語
+    // ゴールの実行許可がないレコードは、どのゴールのターンにも属しません。
     bill(5_000);
 
     expect(appended).toHaveLength(3);
@@ -4114,6 +4299,9 @@ describe('Goal turn token ledger', () => {
 
     expect(service.takeGoalTurnTokens('turn-1')).toBe(1_250);
     // Consumed: a turn is billed once.
+    //
+    // 日本語
+    // 使用済みなので、同じターンを二重に計上しません。
     expect(service.takeGoalTurnTokens('turn-1')).toBe(0);
   });
 
@@ -4122,6 +4310,9 @@ describe('Goal turn token ledger', () => {
 
     accumulate('turn-1', { totalTokenCount: 1_000 });
     // A record stamped with the next turn ends the previous one.
+    //
+    // 日本語
+    // 次のターンの印が付いたレコードで、その前のターンを終えます。
     accumulate('turn-2', { totalTokenCount: 40 });
 
     expect(service.takeGoalTurnTokens('turn-1')).toBe(0);
@@ -4164,16 +4355,26 @@ describe('Goal turn tool result ledger', () => {
   it('counts the evidence-bearing tool results a Goal turn recorded', () => {
     // The wiring that matters: recordToolResult must feed the ledger, or the
     // no-progress bound reads every turn as idle.
+    //
+    // 日本語
+    // recordToolResult は集計台帳に記録する必要があります。
+    // そうしなければ、進展のないターンの上限を判定するときに、全ターンがアイドルと見なされます。
     const { service, appended, record } = recorderForToolResults();
 
     record({ goalContext: permit });
     record({ goalContext: permit });
     // A result outside a Goal turn belongs to no turn.
+    //
+    // 日本語
+    // ゴールのターン外で発生した結果は、どのターンにも属しません。
     record();
 
     expect(appended).toHaveLength(3);
     expect(service.takeGoalTurnToolResults('turn-1')).toBe(2);
     // Consumed: a turn is counted once.
+    //
+    // 日本語
+    // 集計済みなので、同じターンは一回だけ数えます。
     expect(service.takeGoalTurnToolResults('turn-1')).toBe(0);
   });
 
@@ -4181,6 +4382,11 @@ describe('Goal turn tool result ledger', () => {
     // `get_goal` and `update_goal` results are recorded under the permit but
     // are not evidence: a turn that only reads its own state is exactly the
     // idling the count exists to notice.
+    //
+    // 日本語
+    // get_goal と update_goal の結果は実行許可の下で記録しますが、
+    // 進展の証拠にはしません。自分の状態を読み取るだけのターンは、
+    // この集計が検出するためのアイドル状態に当たります。
     const { service, record } = recorderForToolResults();
 
     record({ goalContext: permit, provenance: 'goal_runtime' });

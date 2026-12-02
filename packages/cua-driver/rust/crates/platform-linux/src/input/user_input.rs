@@ -1,4 +1,7 @@
 //! Observe physical XI2 slave input during foreground transactions. Events always pass through.
+//!
+//! フォアグラウンド操作中に物理 XI2 スレーブの
+//! 入力を観測する。イベントは常にそのまま通す。
 use anyhow::{bail, Result};
 use std::cell::RefCell;
 use std::collections::HashSet;

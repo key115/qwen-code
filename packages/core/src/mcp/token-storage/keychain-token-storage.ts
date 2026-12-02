@@ -34,6 +34,9 @@ export class KeychainTokenStorage extends BaseTokenStorage {
 
   async getKeytar(): Promise<Keytar | null> {
     // If we've already tried loading (successfully or not), return the result
+    //
+    // 日本語
+    // 読み込みをすでに試していれば、成功か失敗かにかかわらず、その結果を返します。
     if (this.keytarLoadAttempted) {
       return this.keytarModule;
     }
@@ -42,6 +45,9 @@ export class KeychainTokenStorage extends BaseTokenStorage {
 
     try {
       // Try to import keytar without any timeout - let the OS handle it
+      //
+      // 日本語
+      // タイムアウトを自分で設定せず keytar のインポートを試み、OS に処理を任せます。
       const moduleName = 'keytar';
       const module = await import(moduleName);
       this.keytarModule = module.default || module;
@@ -220,6 +226,10 @@ export class KeychainTokenStorage extends BaseTokenStorage {
 
   // Checks whether or not a set-get-delete cycle with the keychain works.
   // Returns false if any operation fails.
+  //
+  // 日本語
+  // キーチェーンで設定、取得、削除の一連の操作が機能するか確認します。
+  // いずれかの操作が失敗した場合は false を返します。
   async checkKeychainAvailability(): Promise<boolean> {
     if (this.keychainAvailable !== null) {
       return this.keychainAvailable;

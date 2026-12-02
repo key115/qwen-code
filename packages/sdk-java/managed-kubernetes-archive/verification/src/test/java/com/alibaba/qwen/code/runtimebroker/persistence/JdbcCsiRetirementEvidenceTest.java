@@ -15,6 +15,12 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * helper's 4096-character cap. A body over 3072 bytes base64-encodes past that cap, and reading it
  * with the short-text helper strands every such retirement after FROZEN: freeze itself does not
  * pass through this reader, while cut, status, finalize and the worker authority all do.
+ *
+ * 凍結済みのエンベロープ内で準備したコミット本体には、短いテキスト用ヘルパーの 4096 文字と
+ * は別に 128 KiB の上限がある。3072 バイトを超える本体は Base64 にするとその
+ * 文字数を超える。短いテキスト用ヘルパーで読み取ると、そのような廃止処理は
+ * すべて FROZEN 後に先へ進めなくなる。凍結そのものはこの読み取り処理を通らないが、
+ * cut、status、finalize、ワーカーの権限を確認する処理はいずれもここを通る。
  */
 class JdbcCsiRetirementEvidenceTest {
 

@@ -13,6 +13,7 @@ import { useI18nService } from '../../i18n/index.js';
 /**
  * Loading state component displayed while sessions are being loaded.
  */
+// セッションを読み込んでいる間の表示。
 export const SessionBrowserLoading = (): React.JSX.Element => {
   const i18n = useI18nService();
   return (

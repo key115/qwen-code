@@ -3,6 +3,12 @@
 //! Grant identifiers never cross the public tool boundary. The store itself is
 //! the daemon-instance boundary: dropping/restarting the engine drops every
 //! grant, connection generation, and reconnect budget.
+//!
+//! 利用者が所有するブラウザープロファイルへの接続について、デーモンのメモリ内で扱う許可。
+//!
+//! 許可の識別子を公開ツールの境界を越えて渡すことはない。
+//! ストア自体がデーモンインスタンスの境界となり、エンジンを破棄または
+//! 再起動すると、すべての許可、接続の世代、再接続の試行枠が消える。
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -88,6 +94,8 @@ impl ExistingProfileGrants {
 
     // Minting deliberately captures the complete immutable browser grant in
     // one call so partially initialized grants cannot enter the registry.
+    // 発行時には一度の呼び出しで、不変のブラウザー許可を完全な形で
+    // 取得する。初期化途中の許可がレジストリに入ることを防ぐためである。
     #[allow(clippy::too_many_arguments)]
     pub fn mint(
         &self,

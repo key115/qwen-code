@@ -11,6 +11,9 @@
  * remembers the connection and reconnects after restarts. When it cannot
  * save the connection it still joins, and this says it will not reconnect.
  */
+// qwen agents join <link> は実行中のローカルの qwen serve を再起動せず、Agent Host としてコーディネーターに参加させる。
+// デーモン自身の POST /workspaces/<cwd>/agent/hosts/connect を呼ぶと、デーモンが登録と接続情報の保存を行い、再起動後も再接続する。
+// 保存に失敗しても今回は参加し、再接続できないことを伝える。
 
 import type { CommandModule } from 'yargs';
 import { parseJoinLink } from '../../serve/agent-host-join.js';
@@ -29,6 +32,8 @@ export const ENROLLMENT_TOKEN_ENV = 'QWEN_AGENT_HOST_ENROLLMENT_TOKEN';
  * out, or the connection dropped after it was sent. A refused connection
  * did not.
  */
+// 失敗した要求がデーモンに届いた可能性を判定する。
+// タイムアウトや送信後の切断では届いている可能性があり、接続を拒否された場合は届いていない。
 function mayHaveReachedDaemon(error: unknown): boolean {
   if ((error as Error | undefined)?.name === 'TimeoutError') return true;
   const code = (error as { cause?: { code?: string } } | undefined)?.cause
@@ -40,12 +45,17 @@ function mayHaveReachedDaemon(error: unknown): boolean {
  * `answered`: an answer arrived without the connection failing under it,
  * but it is not one a join gives (not JSON, or without `connected`).
  */
+// answered は接続が切れずに応答を受け取ったものの、その内容が参加処理の応答形式に合わない場合を表す。
+// JSON 以外や connected フィールドがない場合が該当する。
 function mayStillComplete(baseUrl: string, answered = false): string {
   // No usable answer arrived, so whether the daemon recorded this join's
   // token is unknowable here — name the two branches instead of promising
   // the rerun goes on. On a released daemon it does not: a token-bearing
   // rerun aborts the live connection and is then refused, while a new
   // token re-enrolls.
+  // 有効な応答が届かず、今回のトークンがデーモンに記録されたかは判断できない。
+  // 再実行で続行できると約束せず、二通りの結果を案内する。
+  // リリース済みのデーモンでは使用済みのトークンで再実行すると現在の接続を切ってから拒否し、新しいトークンを使うと改めて登録する。
   return `The daemon at ${baseUrl} ${answered ? 'answered without confirming the join' : 'did not finish answering'}; the join may still complete. Check its log before trying again: if the daemon recorded this join's token, the same command again goes on with it; one it refuses needs a new token.`;
 }
 
@@ -62,12 +72,15 @@ export interface JoinDeps {
   env: NodeJS.ProcessEnv;
   cwd: string;
   /** Asks for the enrollment token; undefined when nobody can answer. */
+  // 登録用のトークンを尋ねる。
+  // 入力を受け付けられない場合は undefined。
   promptToken: () => Promise<string | undefined>;
   out: (line: string) => void;
   err: (line: string) => void;
 }
 
 /** The parts of a TTY stdin a hidden prompt uses. */
+// 非表示入力のプロンプトで使う TTY 標準入力の機能。
 export interface HiddenInput {
   isTTY?: boolean;
   isRaw?: boolean;
@@ -83,6 +96,10 @@ export interface HiddenInput {
  * Enter or Ctrl+D ends the line, Backspace edits it, Ctrl+C cancels
  * (undefined). Undefined as well when `input` is not a TTY.
  */
+// TTY の入力を表示せずに1行読み取る。
+// 読み取り中は raw モードを使い、終了後に戻す。
+// Enter または Ctrl+D で確定し、Backspace で修正する。
+// Ctrl+C で取り消した場合と input が TTY でない場合は undefined を返す。
 export function readHiddenLine(
   question: string,
   input: HiddenInput,
@@ -100,6 +117,9 @@ export function readHiddenLine(
     // are consumed whole: after ESC, a CSI runs to its final byte (@ to ~)
     // and an SS3 to its one following byte. Dropping only the ESC byte would
     // append the printable tail ("[A", "[200~") to the token.
+    // 矢印キー、ブラケットペーストのマーカー、マウスの通知など、エスケープシーケンスは丸ごと読み取る。
+    // ESC の後、CSI は終端バイト（@ から ~）まで、SS3 はその次の1バイトまで進める。
+    // ESC だけを捨てると、残りの「[A」や「[200~」がトークンに混入する。
     let escape: 'none' | 'esc' | 'csi' | 'ss3' = 'none';
     const finish = (answer: string | undefined) => {
       input.off('data', onData);
@@ -140,6 +160,7 @@ export function readHiddenLine(
             break;
           default:
             // Other control bytes are not part of a token.
+            // ほかの制御バイトもトークンには含めない。
             if (char >= ' ') line += char;
         }
       }
@@ -159,6 +180,7 @@ async function promptTokenFromTty(): Promise<string | undefined> {
 }
 
 /** Returns the process exit code. */
+// プロセスの終了コードを返す。
 export async function runAgentsJoin(
   argv: JoinArgs,
   deps: JoinDeps,
@@ -209,10 +231,13 @@ export async function runAgentsJoin(
       // The daemon probes its programs, enrolls and sends up to three
       // heartbeats (each bounded at 10 s), saves the connection, which can
       // wait about 13.5 s for its lock, and probes its programs again.
+      // デーモンは利用するプログラムを確認し、登録して最大3回のハートビートを送る（各回の上限は10秒）。
+      // 接続の保存ではロックを約13.5秒待つ場合があり、保存後にプログラムを再確認する。
       signal: AbortSignal.timeout(90_000),
     });
   } catch (error) {
     // The join may still land, and the token may already be spent.
+    // 参加処理はまだ成立する可能性があり、トークンはすでに消費されているかもしれない。
     if (mayHaveReachedDaemon(error)) {
       deps.err(mayStillComplete(baseUrl));
       return 1;
@@ -225,6 +250,7 @@ export async function runAgentsJoin(
   }
   let bodyError: unknown;
   // `?? {}`: a proxy may answer JSON `null`.
+  // プロキシが JSON の null を返すことがあるので、?? {} で補う。
   const result = ((await response.json().catch((error: unknown) => {
     bodyError = error;
     return {};
@@ -239,6 +265,8 @@ export async function runAgentsJoin(
   // The daemon answers 2xx only once the join went through, with
   // `connected: true`: any other 2xx (cut off, not JSON, or saying nothing
   // of the join) leaves the outcome unknown, not failed.
+  // デーモンは参加が成立したときに connected: true を含む 2xx 応答を返す。
+  // それ以外の 2xx（途中で切れた応答、JSON 以外、参加結果の記載なし）では成否を判定できない。
   if (response.ok && (bodyError !== undefined || result.connected !== true)) {
     deps.err(
       mayStillComplete(
@@ -268,6 +296,9 @@ export async function runAgentsJoin(
   // `recorded`. Absent means unknown, not recorded: a released daemon aborts
   // the live connection on a token-bearing rerun and then refuses the spent
   // token, so only an explicit `recorded: true` earns the advice.
+  // 旧版のデーモンは常に保存済みとしており、saved も recorded も返さない。
+  // フィールドがなければ記録の成否は不明。
+  // リリース済みのデーモンではトークン付きで再実行すると現在の接続を切ってから使用済みトークンを拒否するので、明示的に recorded: true のときだけ再実行を勧める。
   const saved = result.saved !== false;
   const recorded = result.recorded === true;
   deps.out(
@@ -283,6 +314,9 @@ export async function runAgentsJoin(
   // A re-join whose record write failed, or a daemon that cannot say (an
   // older one), can see the rerun refused, and the advice must not send the
   // operator into it.
+  // 接続は成立しており、失われるのは再起動後の再接続だけなので、参加自体は成功として扱う。
+  // recorded: true のときは同じコマンドで接続を保ったまま保存をやり直せるため、その方法を案内する。
+  // 再参加の記録を書き込めなかった場合や、記録の成否を返さない旧版では、再実行を拒まれる可能性があるため勧めない。
   if (!saved) {
     deps.err(
       `Warning: the daemon could not save this connection, so it will not reconnect after a restart or a workspace reload: ${result.saveError || 'no detail'}${recorded ? '. Run the same command again to save it.' : ''}`,

@@ -132,6 +132,8 @@ final class AgentSessionAdmissions {
     // Pre-admission capability read for default Skill discovery: resolves the
     // same pin admission will use, without locking the Workspace. External
     // storage never admits extension pins, so it answers null.
+    // 既定スキルの探索に使う、受け入れ前の機能照会。Workspace をロックせず、受け入れ時と同じ固定値を
+    // 解決する。外部ストレージは拡張機能の固定を許さないので null を返す。
     String creationToolProfile(String tenantId, String actorId,
             String agentId, String requestedRevision, String workspaceId) {
         AgentSessionPolicies.AgentPin pin = sessionPolicies.resolveAgentPin(tenantId, agentId, requestedRevision, true);
@@ -175,6 +177,10 @@ final class AgentSessionAdmissions {
         // Workspace; default selections retain the tenant scan to preserve
         // the lock order with default switches (see design
         // 2026-11-04-managed-session-admission-tenant-guard).
+        // InnoDB の最初の一貫性読み取りより前に、作成処理の最初のロックを取る。
+        // 後続の resolveForCreation と同様、選ばれた Workspace をロックしてから受領記録を読む。
+        // 明示選択では1つの Workspace をロックし、既定選択では既定値の切り替えと同じロック順を守るため
+        // テナント走査を維持する（設計 2026-11-04-managed-session-admission-tenant-guard）。
         workspaces.lockSelectionForCreation(tenantId, selection);
         List<ChildSessionAdmissions.WorkspaceCommand> existing = childSessionAdmissions.findWorkspaceCommand(tenantId,
                 actorId, idempotencyKey);
@@ -240,6 +246,10 @@ final class AgentSessionAdmissions {
         // rather than the profile string: appending the catalog again would
         // duplicate every name, and the pin slice has to be classified as caller
         // content so the bundled loop is still the server's to replace or drop.
+        // 作成時の固定値はすでに呼び出し元のカタログを含む場合がある。プロファイル文字列で判断せず、
+        // カタログがすでにあることを確認する。再度追記するとすべての名前が重複する。また、固定値にある
+        // 部分は呼び出し元の内容として分類し、同梱のループの置換または除外を引き続きサーバー側に任せる
+        // 必要がある。
         boolean pinCarriesCallerCatalog = pin.skills().equals(skills);
         var injectedCatalog = ManagedLoopSkill.mergeInto(merged,
                 pinCarriesCallerCatalog ? List.<Map<String, Object>>of() : skills,
@@ -266,6 +276,10 @@ final class AgentSessionAdmissions {
         // structurally, not by a resident gate: the provisioner capability
         // arms admit only local-process/SSH, and isPublicShell refuses their
         // files-only profile.
+        // D5′。SSH のルートはローカルのルートと同じ分岐で子を受理する。決定するのは Workspace
+        // の転送方式ではなく、構成と Harness の機能検査である。常駐型と CSI の Workspace は構造上除外さ
+        // れる。専用の検査で除外するのではなく、プロビジョナーの機能がローカルプロセスまたは SSH
+        // に限られ、これらのファイル専用プロファイルを isPublicShell が拒否する。
         if (workspaceChildAgentsEnabled && publicChildrenSupported
                 && (managedExtensionExecutionEnabled || "qwen-code".equals(agentId) && pin.digest() == null)
                 && WorkspaceToolProfiles.isPublicShell(pin.toolProfile())) {
@@ -295,7 +309,9 @@ final class AgentSessionAdmissions {
                 && storage.equals(mount.storageId())) || createdRoots.resolve(tenant, storage, false) != null;
     }
 
-    /** Trusted internal creation; public requests and definitions cannot select this policy. */
+    /** Trusted internal creation; public requests and definitions cannot select this policy.
+     * 信頼された内部の作成処理専用で、公開要求や定義からこのポリシーは選択できない。
+     */
     Admission insertInternalTeamLeadSessionCommand(String tenantId,
             String actorId, String idempotencyKey, String requestDigest,
             String title, WorkspaceSelection selection) {
@@ -331,6 +347,8 @@ final class AgentSessionAdmissions {
         }
         // The pre-gate probe re-runs the sibling's re-checks — a replay must
         // not outlive the Workspace binding or the caller's read grant.
+        // 他の分岐と同じく、ゲート前の照会でも条件を再確認する。Workspace のバインディングや呼び出し元の
+        // 読み取り権限が失われた後に再生を許さない。
         return Optional.of(replayWorkspaceCommand(tenantId, actorId,
                 requestDigest, existing.getFirst(), false));
     }
@@ -425,6 +443,7 @@ final class AgentSessionAdmissions {
             return true;
         } catch (DuplicateKeyException existing) {
             // The independently persisted creation-mode claim cannot be overwritten by replay.
+            // 独立して永続化された作成モードの処理権を再生で上書きしない。
         }
         ManagedReceipts.Receipt existing = ManagedReceipts.find(jdbc, namespace, tenantId, scope,
                 tenantId, idempotencyKey, true);

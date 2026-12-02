@@ -73,6 +73,8 @@ class BrokerRenewalPinningTest {
                 carriers, firstFailure);
         // One workspace per caller, so every warm() owns its own binding
         // and its own BindingRenewal guard.
+        // 呼び出し元ごとに Workspace を一つ用意し、各 warm() が独自のバインディングと BindingRenewal
+        // のロックを所有するようにする。
         service = new RuntimeBrokerService(
                 harnessId -> CompletableFuture.completedFuture(
                         new RuntimeScope("tenant", "workspace-" + harnessId,
@@ -93,6 +95,7 @@ class BrokerRenewalPinningTest {
                                 .get(60, TimeUnit.SECONDS);
                     } catch (Exception failure) {
                         // Only the guard's carrier behaviour is asserted.
+                        // 検証するのは、このロックがキャリアスレッドに与える影響だけである。
                         firstFailure.compareAndSet(null, failure);
                     }
                 }));
@@ -141,7 +144,7 @@ class BrokerRenewalPinningTest {
         }
     }
 
-    /** The first resource-handle write of each binding parks while armed. */
+    /** The first resource-handle write of each binding parks while armed. （有効な間は、各バインディングの最初のリソースハンドルの書き込みを待機させる。） */
     private static final class LatchedBindingRepository
             extends DelegatingBindingRepository {
         private final CountDownLatch arrived;

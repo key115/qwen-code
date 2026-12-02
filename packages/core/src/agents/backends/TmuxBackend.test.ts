@@ -8,6 +8,9 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import type { AgentSpawnConfig } from './types.js';
 
 // ─── Hoisted mocks for tmux-commands ────────────────────────────
+//
+// 日本語
+// ─── tmux-commands 用に巻き上げて登録するモック ───
 const hoistedVerifyTmux = vi.hoisted(() => vi.fn());
 const hoistedTmuxCurrentPaneId = vi.hoisted(() => vi.fn());
 const hoistedTmuxCurrentWindowTarget = vi.hoisted(() => vi.fn());
@@ -53,6 +56,9 @@ vi.mock('./tmux-commands.js', () => ({
 }));
 
 // Mock the debug logger
+//
+// 日本語
+// デバッグロガーをモックします。
 vi.mock('../../utils/debugLogger.js', () => ({
   createDebugLogger: () => ({
     info: vi.fn(),
@@ -80,6 +86,9 @@ function makeConfig(
  * Spawn an agent with fake timers active. The `sleep()` inside
  * `spawnAgentAsync` uses `setTimeout`, so we must advance fake timers
  * while the spawn promise is pending.
+ *
+ * 日本語
+ * 疑似タイマーを有効にした状態でエージェントを起動します。`spawnAgentAsync` 内の `sleep()` が `setTimeout` を使うため、起動の Promise が保留中に疑似タイマーを進める必要があります。
  */
 async function spawnWithTimers(
   backend: TmuxBackend,
@@ -88,6 +97,10 @@ async function spawnWithTimers(
   const promise = backend.spawnAgent(config);
   // Advance past INTERNAL_LAYOUT_SETTLE_MS (200) / EXTERNAL_LAYOUT_SETTLE_MS (120)
   // and the 100ms triggerMainProcessRedraw timeout
+  //
+  // 日本語
+  // INTERNAL_LAYOUT_SETTLE_MS（200）または EXTERNAL_LAYOUT_SETTLE_MS（120）の待ち時間と、
+  // triggerMainProcessRedraw の 100 ms のタイムアウトを超えるまで進めます。
   await vi.advanceTimersByTimeAsync(300);
   await promise;
 }
@@ -123,6 +136,9 @@ describe('TmuxBackend', () => {
     vi.useFakeTimers();
     savedTmuxEnv = process.env['TMUX'];
     // Default: running outside tmux
+    //
+    // 日本語
+    // 既定では tmux の外で実行する状態です。
     delete process.env['TMUX'];
     setupDefaultMocks();
     backend = new TmuxBackend();
@@ -155,6 +171,9 @@ describe('TmuxBackend', () => {
   /**
    * init(), spawn `first`, then spawn each of `more` by splitting: list-panes
    * returns the first agent pane and split-window returns '%2'.
+   *
+   * 日本語
+   * init() の後 `first` を起動し、続いて `more` の各エージェントをペインの分割で起動します。list-panes は最初のエージェントのペインを返し、split-window は '%2' を返します。
    */
   async function start(first: string, ...more: string[]) {
     await backend.init();
@@ -166,7 +185,7 @@ describe('TmuxBackend', () => {
     }
   }
 
-  /** Recreates the backend inside tmux, init()s it, optionally spawns `id`. */
+  /** Recreates the backend inside tmux, init()s it, optionally spawns `id`. （tmux 内でバックエンドを作り直して init() を呼び、`id` を指定した場合はそのエージェントも起動します。） */
   async function startInsideTmux(id?: string) {
     process.env['TMUX'] = '/tmp/tmux-1000/default,12345,0';
     backend = new TmuxBackend();
@@ -224,11 +243,17 @@ describe('TmuxBackend', () => {
     await startInsideTmux('agent-1');
 
     // Should have split horizontally with firstSplitPercent
+    //
+    // 日本語
+    // firstSplitPercent の割合で左右に分割したことを確認します。
     expect(hoistedTmuxSplitWindow).toHaveBeenCalledWith(
       '%0',
       expect.objectContaining({ horizontal: true, percent: 70 }),
     );
     // Should refocus on main pane (inside tmux, no server name arg)
+    //
+    // 日本語
+    // メインペインにフォーカスを戻したことを確認します。tmux 内なのでサーバー名引数は不要です。
     expect(hoistedTmuxSelectPane).toHaveBeenCalledWith('%0');
   });
 
@@ -294,12 +319,18 @@ describe('TmuxBackend', () => {
   });
 
   // ─── Exit Detection (Bug #1: missing pane → exited) ──────
+  //
+  // 日本語
+  // ─── 終了の検出（不具合 #1。ペインが見つからなければ終了） ───
 
   it('marks agent as exited when pane disappears from tmux', async () => {
     await start('a');
     const exitCallback = onExit();
 
     // Polling returns no panes → agent's pane is gone
+    //
+    // 日本語
+    // ポーリングでペインが 1 つも返らず、エージェントのペインが消えた状態です。
     listPanes();
     await vi.advanceTimersByTimeAsync(600);
 
@@ -311,6 +342,9 @@ describe('TmuxBackend', () => {
     const exitCallback = onExit();
 
     // Polling returns the pane as dead with exit code 42
+    //
+    // 日本語
+    // ポーリングで、ペインのプロセスは終了済み、終了コードは 42 と報告されます。
     listPanes(pane('%0', true, 42));
     await vi.advanceTimersByTimeAsync(600);
 
@@ -318,6 +352,9 @@ describe('TmuxBackend', () => {
   });
 
   // ─── waitForAll (Bug #3: cleanup resolves waiters) ────────
+  //
+  // 日本語
+  // ─── waitForAll（不具合 #3。後始末で待機を完了させる） ───
 
   it('waitForAll resolves when all agents exit', async () => {
     await start('a');
@@ -332,23 +369,34 @@ describe('TmuxBackend', () => {
   it('waitForAll resolves after cleanup is called', async () => {
     await start('a');
     // Pane stays alive — without cleanup, waitForAll would hang
+    //
+    // 日本語
+    // ペインは実行中のままなので、後始末がなければ waitForAll は戻りません。
     listPanes(pane('%0'));
 
     const waitPromise = backend.waitForAll();
     // Poll runs but agent still alive; then cleanup, then advance again so
     // the waitForAll interval fires
+    //
+    // 日本語
+    // ポーリング後もエージェントは実行中です。そこで後始末を呼び、さらに時間を進めて
+    // waitForAll の定期処理を発火させます。
     await vi.advanceTimersByTimeAsync(600);
     await backend.cleanup();
     await vi.advanceTimersByTimeAsync(600);
 
     // The key thing is the promise resolves instead of hanging forever.
     // allExited() returns true since panes were cleared in cleanup.
+    //
+    // 日本語
+    // Promise が待機したままにならず、解決されることを確かめます。
+    // 後始末でペインを消去したため、allExited() は true を返します。
     expect(await waitPromise).toBe(true);
   });
 
   it('waitForAll returns false on timeout', async () => {
     await start('a');
-    listPanes(pane('%0')); // Pane stays alive
+    listPanes(pane('%0')); // Pane stays alive（ペインは実行中のままです。）
 
     const waitPromise = backend.waitForAll(1000);
     await vi.advanceTimersByTimeAsync(1100);
@@ -396,6 +444,9 @@ describe('TmuxBackend', () => {
   it('registers failed agent and fires exit callback on spawn error', async () => {
     await backend.init();
     // Make the external session setup fail
+    //
+    // 日本語
+    // 外部セッションの準備を失敗させます。
     hoistedTmuxHasSession.mockRejectedValueOnce(new Error('tmux exploded'));
     const exitCallback = onExit();
 

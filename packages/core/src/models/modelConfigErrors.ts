@@ -41,6 +41,9 @@ export function getDefaultModelEnvVar(authType: string | undefined): string {
  * variable sends them toward a placeholder value, which the Google SDK then
  * treats as an Express mode key and the API rejects. Shared with the CLI's own
  * missing-key message so the two surfaces cannot drift.
+ *
+ * 日本語
+ * Vertex AI はキーなしでも使えます。API キーの環境変数だけを案内すると、ユーザーがダミー値を指定し、Google SDK はそれを Express モードのキーとして扱い、API が拒否します。CLI 側のキー欠落メッセージと共用し、2か所で案内が食い違わないようにします。
  */
 export const VERTEX_ADC_HINT =
   ' Alternatively, set GOOGLE_CLOUD_PROJECT to authenticate with Application Default Credentials instead of an API key.';
@@ -49,6 +52,9 @@ export const VERTEX_ADC_HINT =
  * Only offered when the entry declares no key variable of its own: those
  * entries never take the ADC path, so suggesting a project there would be
  * advice that cannot work.
+ *
+ * 日本語
+ * 項目が独自のキー用環境変数を宣言していない場合にだけ案内します。その変数を宣言した項目は ADC の経路を使わないため、プロジェクトの指定を勧めても使えません。
  */
 function adcHint(
   authType: string | undefined,
@@ -105,7 +111,7 @@ export class MissingApiKeyError extends ModelConfigError {
     model: string | undefined;
     baseUrl: string | undefined;
     envKey: string;
-    /** The entry's own key variable, if it declares one. */
+    /** The entry's own key variable, if it declares one. （項目が独自のキー用環境変数を宣言していれば、その変数名です。） */
     explicitEnvKey?: string;
   }) {
     super(

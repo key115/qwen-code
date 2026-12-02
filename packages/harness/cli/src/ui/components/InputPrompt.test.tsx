@@ -97,6 +97,8 @@ vi.mock('../hooks/useCommandCompletion.js');
 // The hook decides *which* words are misspelled and is tested on its own; what
 // matters here is what the input does with the answer, so only the hook is
 // faked and the real span-splitting is kept.
+// どの単語をスペルミスとみなすかはフック自体のテストが受け持つ。
+// ここではその結果を入力欄でどう扱うかを確かめるため、フックだけを差し替え、文字列を区間に分ける処理は実物を使う。
 vi.mock('../hooks/useSpellcheckHighlights.js', async (importOriginal) => {
   const actual =
     await importOriginal<typeof import('../hooks/useSpellcheckHighlights.js')>();
@@ -125,6 +127,7 @@ vi.mock('../utils/terminalUtils.js', () => ({
 }));
 
 // Mock ink BEFORE importing components that use it to intercept terminalCursorPosition
+// terminalCursorPosition を差し替えられるよう、Ink を利用するコンポーネントより先に Ink のモックを設定する。
 vi.mock('ink', async (importOriginal) => {
   const actual = await importOriginal<typeof import('ink')>();
   return {
@@ -565,6 +568,7 @@ describe('InputPrompt', () => {
     expect(mockBuffer.setText).not.toHaveBeenCalled();
     // The test renderer's ANSI tokenizer removes colors from snapshots;
     // verify the preview's semantic gray at the Text boundary as well.
+    // テスト用の ANSI トークナイザーはスナップショットから色を落とすため、プレビューに指定されたグレーを Text に渡す直前の値でも検証する。
     const previewText = vi
       .mocked(Text)
       .mock.calls.find(([textProps]) => textProps.children === '理改动说明');
@@ -713,6 +717,7 @@ describe('InputPrompt', () => {
   });
 
   /** Point the mock buffer at a single line with the cursor at its end. */
+  // テスト用バッファを1行だけにし、カーソルを行末に置く。
   const setBufferLine = (line: string) => {
     mockBuffer.text = line;
     mockBuffer.lines = [line];
@@ -743,6 +748,7 @@ describe('InputPrompt', () => {
       });
       // The ghost follows the typed text with no blank cursor column wedged
       // between them, so the suggestion reads as one continuous word.
+      // 入力済みの文字と薄い補完候補の間に空のカーソル位置を挟まないため、連続した1つの単語に見える。
       const frame = stripAnsi(stdout.lastFrame() ?? '');
       expect(frame).toContain('use /plan');
       expect(frame).not.toContain('use /pl an');
@@ -781,8 +787,12 @@ describe('InputPrompt', () => {
   // `splitTextBySpellcheckSpans` and by manual verification; what is worth
   // guarding here is that cutting a segment into runs leaves the text and the
   // columns exactly as they were.
+  // ここで検証できるのは配置。
+  // テストの tokenize() は装飾を返さないので、フレームに残る頃にはスラッシュコマンドの強調色もスペルミスの色も消えている。
+  // 下線と色は splitTextBySpellcheckSpans の単体テストと手動確認で扱い、ここでは区間を分割しても本文と列位置が変わらないことを確かめる。
   describe('spellcheck underlines', () => {
     /** Mark a code-point range of the single buffer line as misspelled. */
+    // 1行の入力バッファのうち、コードポイント単位で指定した範囲をスペルミスとして扱う。
     const setMisspelled = (
       spans: ReadonlyArray<readonly [number, number]>,
       color = '#ff0000',
@@ -804,6 +814,7 @@ describe('InputPrompt', () => {
       await rendered.waitUntilReady();
 
       // Three runs now stand where one did, and the line still reads the same.
+      // 1区間が3区間に分かれても、行に表示する文は同じであること。
       expect(stripAnsi(rendered.lastFrame() ?? '')).toContain('say helo now');
       await expect(rendered).toMatchSvgSnapshot();
       rendered.unmount();
@@ -828,6 +839,7 @@ describe('InputPrompt', () => {
       plain.unmount();
 
       // Styling aside, splitting must not move a single column.
+      // 装飾の違いを除き、区間分割で表示位置が1桁もずれないこと。
       expect(markedFrame).toBe(plainFrame);
     });
 
@@ -848,6 +860,8 @@ describe('InputPrompt', () => {
     it('does not touch a command or an @ reference', async () => {
       // A span covering the whole line still cannot reach these: they are
       // their own highlight tokens, and only plain runs are ever split.
+      // スペルミスの範囲を行全体に設定しても、固有の強調トークンには影響しない。
+      // 分割するのは通常の文章の部分だけ。
       setBufferLine('/plan @src/thing');
       setMisspelled([[0, 16]]);
 
@@ -872,6 +886,9 @@ describe('InputPrompt', () => {
     // line that already ends in a space reads as two spaces before the hint.
     // That is what separates a cursor cell before the hint from a cursor
     // drawn on the hint's own first character.
+    // スタブが ANSI の装飾を捨てるため、このテストではカーソルの色を観測できない。
+    // 空のカーソルセルの有無は幅から分かる。
+    // すでに空白で終わる行で、ヒントの前に空のカーソルがあれば空白が2桁分になるので、ヒントの先頭文字にカーソルを重ねる場合と区別できる。
     it.each([
       ['<question>', '/btw  <question>', '/btw <question>'],
       ['[arg2] [arg3]', '/btw  [arg2] [arg3]', '/btw [arg2] [arg3]'],
@@ -921,6 +938,7 @@ describe('InputPrompt', () => {
     it('yields to inline ghost text', async () => {
       // The ghost only materializes when the completion extends the buffer as
       // a prefix, so the buffer text has to be a prefix of the ghost text.
+      // 薄い補完表示はバッファの内容に続く部分だけを描くため、バッファ内の文が補完文字列の先頭部分と一致するようにする。
       setBufferLine('/btw ');
       mockedUseCommandCompletion.mockReturnValue({
         ...mockCommandCompletion,
@@ -1023,6 +1041,8 @@ describe('InputPrompt', () => {
     // Terminals without kitty/modifyOtherKeys encode Option+Enter as ESC CR.
     // It used to arrive nameless and insertable, so the coalesced-submit branch
     // sent the bare ESC as a message — an empty-looking prompt submission.
+    // kitty や modifyOtherKeys に対応しない端末は Option+Enter を ESC と CR で送る。
+    // 以前はキー名のない挿入可能な入力と解釈し、まとめて送信する分岐が ESC だけをメッセージとして送り、空欄から送信したように見えていた。
     vi.mocked(terminalCapabilityManager.isKittyProtocolEnabled).mockReturnValue(
       false,
     );
@@ -1098,6 +1118,9 @@ describe('InputPrompt', () => {
     // Any escape sequence the parser did not recognize can end in CR; trim()
     // does not strip control characters, so the emptiness guards downstream
     // cannot catch it. BEL stays inside one text token, unlike ESC.
+    // パーサーが認識できないエスケープ列でも CR で終わり得る。
+    // trim() ではこの制御文字を除けず、後段の空入力判定でも検出できない。
+    // ESC と異なり、BEL は1つのテキストトークン内に残る。
     vi.mocked(terminalCapabilityManager.isKittyProtocolEnabled).mockReturnValue(
       false,
     );
@@ -1126,6 +1149,8 @@ describe('InputPrompt', () => {
   it('should still coalesce-submit a clean single-line chunk ending in CR', async () => {
     // Positive control for the guard above: only control characters are
     // rejected, ordinary coalesced text + CR must still submit.
+    // 上の判定で拒否するのが制御文字だけであることも確かめる。
+    // 通常の文字と CR がまとまって届けば、従来どおり送信する。
     vi.mocked(terminalCapabilityManager.isKittyProtocolEnabled).mockReturnValue(
       false,
     );
@@ -1169,6 +1194,7 @@ describe('InputPrompt', () => {
 
     // 'a' then ESC+CR back-to-back: bufferFastReturn attaches
     // coalescedSubmitText, but alt+enter resolves to NEWLINE, which drops it.
+    // a の直後に ESC と CR が続く場合、bufferFastReturn は coalescedSubmitText を付けるが、Alt+Enter は改行と解釈されるためその送信用の値は使われない。
     await act(async () => {
       stdin.write('a');
       stdin.write('\x1b\r');
@@ -1243,12 +1269,14 @@ describe('InputPrompt', () => {
 
     // Press Enter without navigating — should dismiss suggestions and fall
     // through to the main submit handler.
+    // 候補を移動せずに Enter を押す。
+    // 候補を閉じ、メインの送信処理に渡ることを確かめる。
     await act(async () => {
       stdin.write('\r');
     });
     await waitFor(() => {
       expect(mockCommandCompletion.resetCompletionState).toHaveBeenCalled();
-      expect(props.onSubmit).toHaveBeenCalledWith('ls', expect.any(Object)); // Assert fall-through (text is trimmed)
+      expect(props.onSubmit).toHaveBeenCalledWith('ls', expect.any(Object)); // Assert fall-through (text is trimmed)（前後の空白を取り除いた本文が通常の送信処理に渡ることを確かめる。）
     });
     expect(mockCommandCompletion.handleAutocomplete).not.toHaveBeenCalled();
     unmount();
@@ -1276,15 +1304,16 @@ describe('InputPrompt', () => {
     );
 
     // Press ArrowDown to navigate, then Enter to accept
+    // 下キーで候補を移動し、Enter で確定する。
     await act(async () => {
-      stdin.write('\u001B[B'); // ArrowDown — sets hasUserNavigatedSuggestions
+      stdin.write('\u001B[B'); // ArrowDown — sets hasUserNavigatedSuggestions（下キーを押すと hasUserNavigatedSuggestions が設定される。）
     });
     await waitFor(() =>
       expect(mockCommandCompletion.navigateDown).toHaveBeenCalled(),
     );
 
     await act(async () => {
-      stdin.write('\r'); // Enter — should accept navigated suggestion
+      stdin.write('\r'); // Enter — should accept navigated suggestion（Enter はユーザーが移動して選んだ候補を採用する。）
     });
     await waitFor(() => {
       expect(mockCommandCompletion.handleAutocomplete).toHaveBeenCalledWith(1);
@@ -1316,7 +1345,7 @@ describe('InputPrompt', () => {
     );
 
     await act(async () => {
-      stdin.write('\r'); // Enter
+      stdin.write('\r'); // Enter （Enter キー）
     });
     await waitFor(() =>
       expect(props.onSubmit).toHaveBeenCalledWith(
@@ -1334,7 +1363,7 @@ describe('InputPrompt', () => {
   describe('arrow key navigation', () => {
     it('should move to start of line on Up arrow if on first line but not at start', async () => {
       mockBuffer.allVisualLines = ['line 1', 'line 2'];
-      mockBuffer.visualCursor = [0, 5]; // First line, not at start
+      mockBuffer.visualCursor = [0, 5]; // First line, not at start（最初の行の途中にカーソルがある。）
       mockBuffer.visualScrollRow = 0;
 
       const { stdin, unmount } = await renderWithProviders(
@@ -1345,7 +1374,7 @@ describe('InputPrompt', () => {
       );
 
       await act(async () => {
-        stdin.write('\u001B[A'); // Up arrow
+        stdin.write('\u001B[A'); // Up arrow （上矢印キー）
       });
 
       await waitFor(() => {
@@ -1357,7 +1386,7 @@ describe('InputPrompt', () => {
 
     it('should navigate history on Up arrow if on first line and at start', async () => {
       mockBuffer.allVisualLines = ['line 1', 'line 2'];
-      mockBuffer.visualCursor = [0, 0]; // First line, at start
+      mockBuffer.visualCursor = [0, 0]; // First line, at start（最初の行の先頭にカーソルがある。）
       mockBuffer.visualScrollRow = 0;
 
       const { stdin, unmount } = await renderWithProviders(
@@ -1368,7 +1397,7 @@ describe('InputPrompt', () => {
       );
 
       await act(async () => {
-        stdin.write('\u001B[A'); // Up arrow
+        stdin.write('\u001B[A'); // Up arrow （上矢印キー）
       });
 
       await waitFor(() => {
@@ -1380,7 +1409,7 @@ describe('InputPrompt', () => {
 
     it('should move to end of line on Down arrow if on last line but not at end', async () => {
       mockBuffer.allVisualLines = ['line 1', 'line 2'];
-      mockBuffer.visualCursor = [1, 0]; // Last line, not at end
+      mockBuffer.visualCursor = [1, 0]; // Last line, not at end（最後の行の途中にカーソルがある。）
       mockBuffer.visualScrollRow = 0;
 
       const { stdin, unmount } = await renderWithProviders(
@@ -1391,7 +1420,7 @@ describe('InputPrompt', () => {
       );
 
       await act(async () => {
-        stdin.write('\u001B[B'); // Down arrow
+        stdin.write('\u001B[B'); // Down arrow （下矢印キー）
       });
 
       await waitFor(() => {
@@ -1403,7 +1432,7 @@ describe('InputPrompt', () => {
 
     it('should navigate history on Down arrow if on last line and at end', async () => {
       mockBuffer.allVisualLines = ['line 1', 'line 2'];
-      mockBuffer.visualCursor = [1, 6]; // Last line, at end ("line 2" is length 6)
+      mockBuffer.visualCursor = [1, 6]; // Last line, at end ("line 2" is length 6)（最後の行の末尾にカーソルがある。「line 2」の長さは6文字。）
       mockBuffer.visualScrollRow = 0;
 
       const { stdin, unmount } = await renderWithProviders(
@@ -1414,7 +1443,7 @@ describe('InputPrompt', () => {
       );
 
       await act(async () => {
-        stdin.write('\u001B[B'); // Down arrow
+        stdin.write('\u001B[B'); // Down arrow （下矢印キー）
       });
 
       await waitFor(() => {
@@ -1445,8 +1474,9 @@ describe('InputPrompt', () => {
     );
 
     // Test up arrow
+    // 上キーを調べる。
     await act(async () => {
-      stdin.write('\u001B[A'); // Up arrow
+      stdin.write('\u001B[A'); // Up arrow （上矢印キー）
     });
     await waitFor(() =>
       expect(mockCommandCompletion.navigateUp).toHaveBeenCalledTimes(1),
@@ -1482,8 +1512,9 @@ describe('InputPrompt', () => {
     );
 
     // Test down arrow
+    // 下キーを調べる。
     await act(async () => {
-      stdin.write('\u001B[B'); // Down arrow
+      stdin.write('\u001B[B'); // Down arrow （下矢印キー）
     });
     await waitFor(() =>
       expect(mockCommandCompletion.navigateDown).toHaveBeenCalledTimes(1),
@@ -1849,8 +1880,9 @@ describe('InputPrompt', () => {
       vi.mocked(clipboardUtils.saveClipboardImage).mockResolvedValue(imagePath);
 
       // Set initial text and cursor position
+      // 最初の本文とカーソル位置を設定する。
       mockBuffer.text = 'Hello world';
-      mockBuffer.cursor = [0, 5]; // Cursor after "Hello"
+      mockBuffer.cursor = [0, 5]; // Cursor after "Hello"（「Hello」の直後にカーソルを置く。）
       vi.mocked(mockBuffer.getOffset).mockReturnValue(5);
       mockBuffer.lines = ['Hello world'];
       mockBuffer.replaceRangeByOffset = vi.fn();
@@ -1865,6 +1897,7 @@ describe('InputPrompt', () => {
       });
       await waitFor(() => {
         // Should insert at cursor position with spaces
+        // カーソル位置に、空白を添えて挿入されること。
         expect(mockBuffer.insert).toHaveBeenCalled();
       });
       expect(clipboardUtils.clipboardHasImage).toHaveBeenCalledOnce();
@@ -1967,6 +2000,7 @@ describe('InputPrompt', () => {
         expect(writeSpy).toHaveBeenCalledWith('\x1b]52;c;?\x07');
       });
       // Should NOT read the host clipboard directly.
+      // ホストのクリップボードを直接読み取らないこと。
       expect(clipboardUtils.readClipboardText).not.toHaveBeenCalled();
       unmount();
     });
@@ -2091,6 +2125,7 @@ describe('InputPrompt', () => {
     });
     await waitFor(() => {
       // The app should autocomplete the text, NOT submit.
+      // テキストを入力欄に補完し、送信は行わないこと。
       expect(mockCommandCompletion.handleAutocomplete).toHaveBeenCalledWith(0);
     });
 
@@ -2124,7 +2159,7 @@ describe('InputPrompt', () => {
     );
 
     await act(async () => {
-      stdin.write('\t'); // Press Tab for autocomplete
+      stdin.write('\t'); // Press Tab for autocomplete（Tab を押して補完する。）
     });
     await waitFor(() =>
       expect(mockCommandCompletion.handleAutocomplete).toHaveBeenCalledWith(0),
@@ -2207,6 +2242,7 @@ describe('InputPrompt', () => {
 
   describe('send-now (Ctrl+Enter)', () => {
     // Kitty / CSI u encoding of Ctrl+Enter.
+    // kitty の CSI u 形式で表した Ctrl+Enter。
     const CTRL_ENTER = '\x1b[13;5u';
     let sendQueuedNow: ReturnType<typeof vi.fn>;
 
@@ -2462,7 +2498,7 @@ describe('InputPrompt', () => {
     unmount();
   });
   it('should not submit on Enter when the buffer is empty or only contains whitespace', async () => {
-    props.buffer.setText('   '); // Set buffer to whitespace
+    props.buffer.setText('   '); // Set buffer to whitespace（バッファに空白だけを入れる。）
 
     const { stdin, unmount } = await renderWithProviders(
       <TestInputPrompt {...props} />,
@@ -2472,7 +2508,7 @@ describe('InputPrompt', () => {
     );
 
     await act(async () => {
-      stdin.write('\r'); // Press Enter
+      stdin.write('\r'); // Press Enter（Enter を押す。）
     });
 
     await waitFor(() => {
@@ -2510,6 +2546,8 @@ describe('InputPrompt', () => {
     // Tab now always appends a space. `isCompletedRunnableCommand` keeps that
     // state a perfect match, so Enter runs the command the user completed
     // rather than falling through to a suggestion.
+    // Tab は末尾に必ず空白を加える。
+    // isCompletedRunnableCommand はその状態でも完全一致と判定するため、Enter では別の候補に進まず、ユーザーが補完したコマンドを実行する。
     mockedUseCommandCompletion.mockReturnValue({
       ...mockCommandCompletion,
       showSuggestions: false,
@@ -2530,6 +2568,9 @@ describe('InputPrompt', () => {
     await waitFor(() =>
       // Four args, not two — the two-arg form is why the neighbouring submit
       // tests are red. handleSubmit trims, so the space does not reach here.
+      // 送信は4引数で呼ばれる。
+      // 近くの送信テストが失敗していたのは2引数を期待していたため。
+      // handleSubmit が両端の空白を除くので、末尾の空白はここには届かない。
       expect(props.onSubmit).toHaveBeenCalledWith(
         '/clear',
         {},
@@ -2546,7 +2587,7 @@ describe('InputPrompt', () => {
       ...mockCommandCompletion,
       showSuggestions: true,
       suggestions: [
-        { label: 'review', value: 'review' }, // Match is now at index 0
+        { label: 'review', value: 'review' }, // Match is now at index 0（一致する項目は現在のインデックス0にある。）
         { label: 'review-frontend', value: 'review-frontend' },
       ],
       activeSuggestionIndex: 0,
@@ -2583,8 +2624,8 @@ describe('InputPrompt', () => {
         { label: 'review', value: 'review' },
         { label: 'review-frontend', value: 'review-frontend' },
       ],
-      activeSuggestionIndex: 1, // review-frontend selected (not the perfect match at 0)
-      isPerfectMatch: true, // /review is a perfect match
+      activeSuggestionIndex: 1, // review-frontend selected (not the perfect match at 0)（インデックス0の完全一致ではなく review-frontend が選択されている。）
+      isPerfectMatch: true, // /review is a perfect match（/review は完全一致する。）
     });
     props.buffer.text = '/review';
 
@@ -2601,8 +2642,10 @@ describe('InputPrompt', () => {
 
     await waitFor(() => {
       // Should handle autocomplete for index 1
+      // インデックス1の候補を補完すること。
       expect(mockCommandCompletion.handleAutocomplete).toHaveBeenCalledWith(1);
       // Should NOT submit
+      // 送信されないこと。
       expect(props.onSubmit).not.toHaveBeenCalled();
     });
     unmount();
@@ -2613,7 +2656,7 @@ describe('InputPrompt', () => {
     mockedUseCommandCompletion.mockReturnValue({
       ...mockCommandCompletion,
       showSuggestions: false,
-      isPerfectMatch: false, // Added explicit isPerfectMatch false
+      isPerfectMatch: false, // Added explicit isPerfectMatch false（isPerfectMatch を明示的に false に設定した。）
     });
     props.buffer.setText('/clear');
 
@@ -2658,6 +2701,7 @@ describe('InputPrompt', () => {
 
     await waitFor(() => {
       // Should submit directly
+      // 直接送信すること。
       expect(props.onSubmit).toHaveBeenCalledWith(
         '@file.txt',
         expect.any(Object),
@@ -2686,10 +2730,12 @@ describe('InputPrompt', () => {
 
     await act(async () => {
       // Simulate Shift+Enter using CSI u sequence
+      // CSI u 形式で Shift+Enter を再現する。
       stdin.write('\x1b[13;2u');
     });
 
     // Should NOT submit, should call newline instead
+    // 送信を行わず、改行処理を呼ぶこと。
     expect(props.onSubmit).not.toHaveBeenCalled();
     expect(props.buffer.newline).toHaveBeenCalled();
     unmount();
@@ -2817,6 +2863,10 @@ describe('InputPrompt', () => {
     // suggestions.length > 1) and Enter takes the Chat-fallback path instead,
     // which is why the previous round's `/memory` check passed while the bug
     // was live.
+    // /plugins の後に空白と Enter を入力すると /plugins disable が実行されていた問題の再発を防ぐ。
+    // 候補が1件だけだと Autocomplete コンテキストは登録されず、Enter は Chat のフォールバックに届く。
+    // このため以前の /memory の確認では問題を見逃した。
+    // ここではサブコマンドが少なくとも2件見えるデータを使う。
     const disableSub: SlashCommand = {
       name: 'disable',
       kind: CommandKind.BUILT_IN,
@@ -2850,6 +2900,8 @@ describe('InputPrompt', () => {
 
     /** State as it stands right after `/plugins` + Tab: trailing space, root
      *  command still runnable, subcommands listed with row 0 highlighted. */
+    // /plugins を Tab で補完した直後の状態。
+    // 末尾に空白があり、親コマンドは実行可能なまま、サブコマンド一覧では先頭の行が強調されている。
     const completedRunnableState = (activeSuggestionIndex = 0) => ({
       ...mockCommandCompletion,
       showSuggestions: true,
@@ -2910,7 +2962,7 @@ describe('InputPrompt', () => {
       );
 
       await act(async () => {
-        stdin.write('\u001B[B'); // Down — marks the selection as explicit
+        stdin.write('\u001B[B'); // Down — marks the selection as explicit（下キーを押して明示的な選択として記録する。）
       });
       await act(async () => {
         stdin.write('\r');
@@ -2930,6 +2982,8 @@ describe('InputPrompt', () => {
       // Accepting a completion has to clear hasUserNavigatedSuggestions,
       // otherwise the guard reads the previous level's navigation state and
       // Enter falls through to the first subcommand again.
+      // 親の一覧で下へ移動し、Tab で plugins を補完してから Enter を押す。
+      // 補完の確定時に hasUserNavigatedSuggestions を戻さないと、前の階層での移動を現在の手動選択と誤認し、先頭のサブコマンドを実行してしまう。
       mockedUseCommandCompletion.mockReturnValue(completedRunnableState());
 
       const { stdin, unmount } = await renderWithProviders(
@@ -2938,10 +2992,10 @@ describe('InputPrompt', () => {
       );
 
       await act(async () => {
-        stdin.write('\u001B[B'); // Down
+        stdin.write('\u001B[B'); // Down （下へ）
       });
       await act(async () => {
-        stdin.write('\t'); // Tab accepts, and must reset the navigation flag
+        stdin.write('\t'); // Tab accepts, and must reset the navigation flag（Tab で補完を確定したら、候補を手動で移動したことを示すフラグを戻す。）
       });
       await act(async () => {
         stdin.write('\r');
@@ -2981,6 +3035,8 @@ describe('InputPrompt', () => {
       // the buffer rather than the freshly-highlighted first child directory.
       // That is what the argument-completion branch documents ("Enter submits
       // exactly what the user typed unless they explicitly navigated").
+      // Tab の確定時に移動フラグが戻れば、引数補完で下キーと Tab を押した後の Enter は、新しく強調された先頭の子ディレクトリではなく、Tab で実際に補った内容を送る。
+      // 明示的に候補を選んでいない限り、入力中の値をそのまま送るという引数補完の仕様を確かめる。
       const addDirCommand: SlashCommand = {
         name: 'add-dir',
         kind: CommandKind.BUILT_IN,
@@ -3019,10 +3075,10 @@ describe('InputPrompt', () => {
       );
 
       await act(async () => {
-        stdin.write('\u001B[B'); // Down
+        stdin.write('\u001B[B'); // Down （下へ）
       });
       await act(async () => {
-        stdin.write('\t'); // Tab accepts and clears the navigation flag
+        stdin.write('\t'); // Tab accepts and clears the navigation flag（Tab で補完を確定し、移動のフラグを戻す。）
       });
       await act(async () => {
         stdin.write('\r');
@@ -3038,6 +3094,8 @@ describe('InputPrompt', () => {
     it('runs the root command when only one subcommand is listed', async () => {
       // The masked path: a single suggestion keeps the Autocomplete context
       // unregistered, so Enter reaches handleInput's perfect-match fast path.
+      // 不具合が表れなかった経路。
+      // 候補が1件なら Autocomplete コンテキストは登録されず、Enter は handleInput の完全一致時の処理に届く。
       mockedUseCommandCompletion.mockReturnValue({
         ...completedRunnableState(),
         suggestions: [{ label: 'manage', value: 'manage' }],
@@ -3084,7 +3142,7 @@ describe('InputPrompt', () => {
       getCompletedText: vi.fn().mockReturnValue('/about'),
       slashCompletionRange: {
         completionStart: 1,
-        completionEnd: 3, // "/ab" -> start at 1, end at 3
+        completionEnd: 3, // "/ab" -> start at 1, end at 3（「/ab」の補完対象は開始位置1から終了位置3まで。）
         getCommandFromSuggestion: vi.fn(),
         isArgumentCompletion: false,
         leafCommand: null,
@@ -3093,6 +3151,7 @@ describe('InputPrompt', () => {
     });
 
     // User typed partial command
+    // コマンドの途中までを入力した状態。
     props.buffer.setText('/ab');
     props.buffer.lines = ['/ab'];
     props.buffer.cursor = [0, 3];
@@ -3105,13 +3164,15 @@ describe('InputPrompt', () => {
     );
 
     await act(async () => {
-      stdin.write('\r'); // Enter
+      stdin.write('\r'); // Enter （Enter キー）
     });
 
     await waitFor(() => {
       // Should submit the full command constructed from buffer + suggestion
+      // 入力バッファと候補を合わせた完全なコマンドを送信すること。
       expect(props.onSubmit).toHaveBeenCalledWith('/about', expect.any(Object));
       // Should NOT handle autocomplete (which just fills text)
+      // テキストを埋めるだけの補完処理は呼ばないこと。
       expect(mockCommandCompletion.handleAutocomplete).not.toHaveBeenCalled();
     });
     unmount();
@@ -3124,7 +3185,7 @@ describe('InputPrompt', () => {
       kind: CommandKind.BUILT_IN,
       description: 'Share conversation to file',
       action: vi.fn(),
-      autoExecute: false, // Explicitly set to false
+      autoExecute: false, // Explicitly set to false（明示的に false を設定する。）
     };
 
     const suggestion = { label: 'share', value: 'share' };
@@ -3150,11 +3211,12 @@ describe('InputPrompt', () => {
     );
 
     await act(async () => {
-      stdin.write('\r'); // Enter
+      stdin.write('\r'); // Enter （Enter キー）
     });
 
     await waitFor(() => {
       // Should autocomplete to allow adding file argument
+      // ファイル引数を続けて入力できるよう、コマンド名を補完すること。
       expect(mockCommandCompletion.handleAutocomplete).toHaveBeenCalledWith(0);
       expect(props.onSubmit).not.toHaveBeenCalled();
     });
@@ -3193,11 +3255,12 @@ describe('InputPrompt', () => {
     );
 
     await act(async () => {
-      stdin.write('\t'); // Tab
+      stdin.write('\t'); // Tab （タブ）
     });
 
     await waitFor(() => {
       // Tab always autocompletes, never executes
+      // Tab では常に補完だけを行い、コマンドを実行しない。
       expect(mockCommandCompletion.handleAutocomplete).toHaveBeenCalledWith(0);
       expect(props.onSubmit).not.toHaveBeenCalled();
     });
@@ -3231,6 +3294,7 @@ describe('InputPrompt', () => {
     });
 
     // We need to wait a bit to ensure handleAutocomplete was NOT called
+    // handleAutocomplete が呼ばれていないことを確かめるため、少し待つ。
     await new Promise((resolve) => setTimeout(resolve, 100));
 
     expect(mockCommandCompletion.handleAutocomplete).not.toHaveBeenCalled();
@@ -3245,6 +3309,7 @@ describe('InputPrompt', () => {
       description: 'Find capital of a country',
       action: vi.fn(),
       // No autoExecute flag - custom commands default to undefined
+      // カスタムコマンドでは autoExecute を指定しない場合、既定で undefined になる。
     };
 
     const suggestion = { label: 'find-capital', value: 'find-capital' };
@@ -3270,11 +3335,12 @@ describe('InputPrompt', () => {
     );
 
     await act(async () => {
-      stdin.write('\r'); // Enter
+      stdin.write('\r'); // Enter （Enter キー）
     });
 
     await waitFor(() => {
       // Should autocomplete (not execute) since autoExecute is undefined
+      // autoExecute が未指定なので、実行せずに補完すること。
       expect(mockCommandCompletion.handleAutocomplete).toHaveBeenCalledWith(0);
       expect(props.onSubmit).not.toHaveBeenCalled();
     });
@@ -3284,6 +3350,7 @@ describe('InputPrompt', () => {
   // skip: 现存失败
   it.skip('should auto-execute argument completion when command has autoExecute: true', async () => {
     // Simulates: /mcp auth <server> where user selects a server from completions
+    // /mcp auth の対象サーバーを引数の補完候補から選ぶ操作を再現する。
     const authCommand: SlashCommand = {
       name: 'auth',
       kind: CommandKind.BUILT_IN,
@@ -3324,11 +3391,12 @@ describe('InputPrompt', () => {
     );
 
     await act(async () => {
-      stdin.write('\r'); // Enter
+      stdin.write('\r'); // Enter （Enter キー）
     });
 
     await waitFor(() => {
       // Should auto-execute with the completed command
+      // 引数まで補完したコマンドを自動実行すること。
       expect(props.onSubmit).toHaveBeenCalledWith(
         '/mcp auth server1',
         expect.any(Object),
@@ -3341,6 +3409,8 @@ describe('InputPrompt', () => {
   // skip: 现存失败
   it.skip('should autocomplete argument completion when command has autoExecute: false', async () => {
     // Simulates: /extensions enable <ext> where multi-arg completions should NOT auto-execute
+    // /extensions enable の対象拡張を補完する場面を再現する。
+    // 複数の引数がある場合は自動実行しない。
     const enableCommand: SlashCommand = {
       name: 'enable',
       kind: CommandKind.BUILT_IN,
@@ -3386,11 +3456,12 @@ describe('InputPrompt', () => {
     );
 
     await act(async () => {
-      stdin.write('\r'); // Enter
+      stdin.write('\r'); // Enter （Enter キー）
     });
 
     await waitFor(() => {
       // Should autocomplete (not execute) to allow user to modify
+      // ユーザーが内容を編集できるよう、補完した段階ではコマンドを実行しないこと。
       expect(mockCommandCompletion.handleAutocomplete).toHaveBeenCalledWith(0);
       expect(props.onSubmit).not.toHaveBeenCalled();
     });
@@ -3400,6 +3471,8 @@ describe('InputPrompt', () => {
   // skip: 现存失败
   it.skip('should autocomplete command name even with autoExecute: true if command has completion function', async () => {
     // Simulates: /chat resu -> should NOT auto-execute, should autocomplete to show arg completions
+    // /chat resu を入力する場面。
+    // 自動実行せず、コマンド名を補完して引数の候補を表示する。
     const resumeCommand: SlashCommand = {
       name: 'resume',
       kind: CommandKind.BUILT_IN,
@@ -3440,11 +3513,12 @@ describe('InputPrompt', () => {
     );
 
     await act(async () => {
-      stdin.write('\r'); // Enter
+      stdin.write('\r'); // Enter （Enter キー）
     });
 
     await waitFor(() => {
       // Should autocomplete to allow selecting an argument, NOT auto-execute
+      // 自動実行せずに補完し、引数を選べること。
       expect(mockCommandCompletion.handleAutocomplete).toHaveBeenCalledWith(0);
       expect(props.onSubmit).not.toHaveBeenCalled();
     });
@@ -3593,6 +3667,8 @@ describe('InputPrompt', () => {
 
   it('should add a newline on enter when the line ends with a backslash', async () => {
     // This test simulates multi-line input, not submission
+    // 複数行の本文を入力するテスト。
+    // 送信操作は行わない。
     mockBuffer.text = 'first line\\';
     mockBuffer.cursor = [0, 11];
     mockBuffer.lines = ['first line\\'];
@@ -3628,7 +3704,7 @@ describe('InputPrompt', () => {
     );
 
     await act(async () => {
-      stdin.write('\x03'); // Ctrl+C character
+      stdin.write('\x03'); // Ctrl+C character （Ctrl+C に対応する文字）
     });
     await waitFor(() => {
       expect(props.buffer.setText).toHaveBeenCalledWith('');
@@ -3648,6 +3724,8 @@ describe('InputPrompt', () => {
       const frame = stdout.lastFrameRaw();
       // In plan mode it uses '>' but with success color.
       // We check that it contains '>' and not '*' or '!'.
+      // 計画モードでは成功時の色で「>」を表示する。
+      // ここでは「>」があり、「*」や「!」がないことを調べる。
       expect(frame).toContain('>');
       expect(frame).not.toContain('*');
       expect(frame).not.toContain('!');
@@ -3665,7 +3743,7 @@ describe('InputPrompt', () => {
     );
 
     await act(async () => {
-      stdin.write('\x03'); // Ctrl+C character
+      stdin.write('\x03'); // Ctrl+C character （Ctrl+C に対応する文字）
     });
 
     await waitFor(() => {
@@ -3911,6 +3989,8 @@ describe('InputPrompt', () => {
     // ctrl+k / ctrl+u are now handled generically by buffer.handleInput (so all
     // TextInput surfaces get them), not by a direct buffer.killLine* call in the
     // prompt. Confirm the prompt delegates rather than calling the primitive.
+    // Ctrl+K と Ctrl+U はすべての TextInput で使えるよう、buffer.handleInput が共通に処理する。
+    // 入力欄が buffer.killLine 系の関数を直接呼ばず、共通処理へ委ねることを確かめる。
     it('delegates ctrl+k to buffer.handleInput instead of killLineRight', async () => {
       const { stdin, unmount } = await renderWithProviders(
         <TestInputPrompt {...props} />,
@@ -4018,6 +4098,7 @@ describe('InputPrompt', () => {
 
       // Since we need to test how the React component tree responds to TextBuffer state changes,
       // we must provide a fake TextBuffer implementation that triggers re-renders like the real one.
+      // TextBuffer の状態変化に対する React の画面更新を調べるため、実物と同じように再描画を起こすテスト用 TextBuffer を使う。
 
       const TestWrapper = () => {
         const [bufferState, setBufferState] = useState({
@@ -4079,15 +4160,17 @@ describe('InputPrompt', () => {
       );
 
       // Verify initial render
+      // 初回描画を確かめる。
       await waitFor(() => {
         expect(stdout.lastFrame()).toContain('testline 0');
         expect(stdout.lastFrame()).not.toContain('testline 49');
       });
 
       // Move cursor to bottom
+      // カーソルを最下部に移す。
       for (let i = 0; i < 49; i++) {
         act(() => {
-          stdin.write('\x1b[B'); // Arrow Down
+          stdin.write('\x1b[B'); // Arrow Down（下キーを押す。）
         });
       }
 
@@ -4097,9 +4180,10 @@ describe('InputPrompt', () => {
       });
 
       // Move cursor back to top
+      // カーソルを先頭に戻す。
       for (let i = 0; i < 49; i++) {
         act(() => {
-          stdin.write('\x1b[A'); // Arrow Up
+          stdin.write('\x1b[A'); // Arrow Up（上キーを押す。）
         });
       }
 
@@ -4132,11 +4216,13 @@ describe('InputPrompt', () => {
       );
 
       // Simulate a bracketed paste event from the terminal
+      // 端末から括弧付き貼り付けのイベントが届く状況を再現する。
       await act(async () => {
         stdin.write(`\x1b[200~${pastedText}\x1b[201~`);
       });
       await waitFor(() => {
         // Verify that the buffer's handleInput was called once with the full text
+        // バッファの handleInput に文章全体を渡す呼び出しが1回だけ行われたことを確かめる。
         expect(props.buffer.handleInput).toHaveBeenCalledTimes(1);
         expect(props.buffer.handleInput).toHaveBeenCalledWith(
           expect.objectContaining({
@@ -4223,6 +4309,7 @@ describe('InputPrompt', () => {
     // skip: 现存失败
     it.skip('should replace placeholder with actual content on submit', async () => {
       // Setup buffer to have the placeholder
+      // 貼り付けの仮表示があるバッファを用意する。
       const largeText = '1\n2\n3\n4\n5\n6';
       const id = '[Pasted Text: 6 lines]';
       mockBuffer.text = `Check this: ${id}`;
@@ -4233,7 +4320,7 @@ describe('InputPrompt', () => {
       );
 
       await act(async () => {
-        stdin.write('\r'); // Enter
+        stdin.write('\r'); // Enter （Enter キー）
       });
 
       await waitFor(() => {
@@ -4263,6 +4350,7 @@ describe('InputPrompt', () => {
 
     it('should prevent auto-submission immediately after an unsafe paste', async () => {
       // isTerminalPasteTrusted will be false due to beforeEach setup.
+      // beforeEach の設定により、isTerminalPasteTrusted は false になる。
       props.buffer.text = 'some command';
 
       const { stdin, unmount } = await renderWithProviders(
@@ -4273,11 +4361,13 @@ describe('InputPrompt', () => {
       });
 
       // Simulate a paste operation (this should set the paste protection)
+      // 貼り付け操作を再現し、貼り付け直後の誤送信防止が有効になるようにする。
       await act(async () => {
         stdin.write(`\x1b[200~pasted content\x1b[201~`);
       });
 
       // Simulate an Enter key press immediately after paste
+      // 貼り付けの直後に Enter が届く状況を再現する。
       await act(async () => {
         stdin.write('\r');
       });
@@ -4286,14 +4376,17 @@ describe('InputPrompt', () => {
       });
 
       // Verify that onSubmit was NOT called due to recent paste protection
+      // 貼り付け直後の誤送信防止により、onSubmit が呼ばれなかったことを確かめる。
       expect(props.onSubmit).not.toHaveBeenCalled();
       // It should call newline() instead
+      // 送信の代わりに newline() が呼ばれること。
       expect(props.buffer.newline).toHaveBeenCalled();
       unmount();
     });
 
     it('should prevent perfect match auto-submission immediately after an unsafe paste', async () => {
       // isTerminalPasteTrusted will be false due to beforeEach setup.
+      // beforeEach の設定により、isTerminalPasteTrusted は false になる。
       mockedUseCommandCompletion.mockReturnValue({
         ...mockCommandCompletion,
         isPerfectMatch: true,
@@ -4306,18 +4399,22 @@ describe('InputPrompt', () => {
       );
 
       // Simulate an unsafe paste of a perfect match
+      // 完全一致するコマンドが、改行による誤送信を防ぐ必要のある端末から貼り付けられる状況を再現する。
       await act(async () => {
         stdin.write(`\x1b[200~@file.txt\x1b[201~`);
       });
 
       // Simulate an Enter key press immediately after paste
+      // 貼り付けの直後に Enter が届く状況を再現する。
       await act(async () => {
         stdin.write('\r');
       });
 
       // Verify that onSubmit was NOT called due to recent paste protection
+      // 貼り付け直後の誤送信防止により、onSubmit が呼ばれなかったことを確かめる。
       expect(props.onSubmit).not.toHaveBeenCalled();
       // It should call newline() instead
+      // 送信の代わりに newline() が呼ばれること。
       expect(props.buffer.newline).toHaveBeenCalled();
       unmount();
     });
@@ -4325,6 +4422,7 @@ describe('InputPrompt', () => {
     // skip: 现存失败
     it.skip('should allow submission after unsafe paste protection timeout', async () => {
       // isTerminalPasteTrusted will be false due to beforeEach setup.
+      // beforeEach の設定により、isTerminalPasteTrusted は false になる。
       props.buffer.text = 'pasted text';
 
       const { stdin, unmount } = await renderWithProviders(
@@ -4335,6 +4433,7 @@ describe('InputPrompt', () => {
       });
 
       // Simulate a paste operation (this sets the protection)
+      // 貼り付け操作を再現し、誤送信防止を有効にする。
       await act(async () => {
         stdin.write('\x1b[200~pasted text\x1b[201~');
       });
@@ -4343,11 +4442,13 @@ describe('InputPrompt', () => {
       });
 
       // Advance timers past the protection timeout
+      // 誤送信を防ぐ時間を過ぎるまでタイマーを進める。
       await act(async () => {
         await vi.advanceTimersByTimeAsync(50);
       });
 
       // Now Enter should work normally
+      // ここからは Enter で通常どおり送信できること。
       await act(async () => {
         stdin.write('\r');
       });
@@ -4388,6 +4489,7 @@ describe('InputPrompt', () => {
         });
 
         // Simulate a paste operation
+        // 貼り付け操作を再現する。
         await act(async () => {
           stdin.write('\x1b[200~some pasted stuff\x1b[201~');
         });
@@ -4396,6 +4498,7 @@ describe('InputPrompt', () => {
         });
 
         // Simulate an Enter key press immediately after paste
+        // 貼り付けの直後に Enter が届く状況を再現する。
         await act(async () => {
           stdin.write('\r');
         });
@@ -4404,6 +4507,7 @@ describe('InputPrompt', () => {
         });
 
         // Verify that onSubmit was called
+        // onSubmit が呼ばれたことを確かめる。
         expect(props.onSubmit).toHaveBeenCalledWith(
           'pasted command',
           expect.any(Object),
@@ -4415,6 +4519,7 @@ describe('InputPrompt', () => {
     // skip: 现存失败
     it.skip('should not interfere with normal Enter key submission when no recent paste', async () => {
       // Set up buffer with text before rendering to ensure submission works
+      // 送信できる状態を作るため、描画前にバッファへ本文を入れておく。
       props.buffer.text = 'normal command';
 
       const { stdin, unmount } = await renderWithProviders(
@@ -4425,6 +4530,7 @@ describe('InputPrompt', () => {
       });
 
       // Press Enter without any recent paste
+      // 直前に貼り付け操作をせずに Enter を押す。
       await act(async () => {
         stdin.write('\r');
       });
@@ -4433,6 +4539,7 @@ describe('InputPrompt', () => {
       });
 
       // Verify that onSubmit was called normally
+      // 通常どおり onSubmit が呼ばれたことを確かめる。
       expect(props.onSubmit).toHaveBeenCalledWith(
         'normal command',
         expect.any(Object),
@@ -4579,6 +4686,8 @@ describe('InputPrompt', () => {
     it('should still propagate ESC to global cancellation when ghost text is showing (responding)', async () => {
       // The ghost dismissal branch sits after shouldEscapeDelegateToApp(), so
       // an idle-mode ghost must not start eating the interrupt key.
+      // 行内の薄い補完表示を消す分岐は shouldEscapeDelegateToApp() の後にある。
+      // 待機中に表示した候補が、割り込みに使うキーを取らないことを確かめる。
       props.shellModeActive = false;
       props.streamingState = StreamingState.Responding;
       const mockClear = vi.fn();
@@ -4622,6 +4731,9 @@ describe('InputPrompt', () => {
       // it derives from the buffer text, so the old suggestion-dismiss guard
       // swallowed ESC forever while responding — the task could only be
       // cancelled after clearing the input.
+      // スラッシュで始まる行では、本文だけから決まる completionMode が IDLE にならない。
+      // 以前は応答中に候補を閉じた後も Esc がここで消費され続け、入力を消すまでタスクを中止できなかった。
+      // この再発を防ぐ。
       props.shellModeActive = false;
       props.streamingState = StreamingState.Responding;
       const onGlobalEscape = vi.fn();
@@ -4649,6 +4761,7 @@ describe('InputPrompt', () => {
       });
       // The slash draft must survive so the user can still submit it after
       // the cancellation.
+      // 中止した後に送信できるよう、入力中のスラッシュコマンドはそのまま残す。
       expect(props.buffer.setText).not.toHaveBeenCalledWith('');
       unmount();
     });
@@ -4657,6 +4770,8 @@ describe('InputPrompt', () => {
       // With the dropdown open, the first ESC still belongs to it; the
       // cancellation itself is covered by the no-visible-suggestions test
       // above (the state the line is in once the dropdown has closed).
+      // 候補一覧が開いていれば最初の Esc はその一覧を閉じる。
+      // 閉じた後に中止できることは、上の候補が見えていない場合のテストで別に確かめている。
       props.shellModeActive = false;
       props.streamingState = StreamingState.Responding;
       const onGlobalEscape = vi.fn();
@@ -4962,6 +5077,7 @@ describe('InputPrompt', () => {
 
     it('invokes reverse search on Ctrl+R', async () => {
       // Mock the reverse search completion to return suggestions
+      // 履歴の逆方向検索で候補を返すようにモックを設定する。
       mockedUseReverseSearchCompletion.mockReturnValue({
         ...mockReverseSearchCompletion,
         suggestions: [
@@ -4978,6 +5094,7 @@ describe('InputPrompt', () => {
       );
 
       // Trigger reverse search with Ctrl+R
+      // Ctrl+R で履歴の逆方向検索を始める。
       await act(async () => {
         stdin.write('\x12');
       });
@@ -5008,6 +5125,7 @@ describe('InputPrompt', () => {
         });
 
         // Wait for reverse search to be active
+        // 履歴の逆方向検索が有効になるまで待つ。
         await waitFor(() => {
           expect(stdout.lastFrame()).toContain('(r:)');
         });
@@ -5027,6 +5145,7 @@ describe('InputPrompt', () => {
 
     it('completes the highlighted entry on Tab and exits reverse-search', async () => {
       // Mock the reverse search completion
+      // 逆方向検索の補完をテスト用の実装に置き換える。
       const mockHandleAutocomplete = vi.fn(() => {
         props.buffer.setText('echo hello');
       });
@@ -5052,16 +5171,19 @@ describe('InputPrompt', () => {
       );
 
       // Enter reverse search mode with Ctrl+R
+      // Ctrl+R で履歴の逆方向検索モードに入る。
       await act(async () => {
         stdin.write('\x12');
       });
 
       // Verify reverse search is active
+      // 履歴の逆方向検索が有効になったことを確かめる。
       await waitFor(() => {
         expect(stdout.lastFrame()).toContain('(r:)');
       });
 
       // Press Tab to complete the highlighted entry
+      // Tab で強調表示中の項目を補完する。
       await act(async () => {
         stdin.write('\t');
       });
@@ -5107,6 +5229,7 @@ describe('InputPrompt', () => {
     // skip: 现存失败
     it.skip('submits the highlighted entry on Enter and exits reverse-search', async () => {
       // Mock the reverse search completion to return suggestions
+      // 履歴の逆方向検索で候補を返すようにモックを設定する。
       mockedUseReverseSearchCompletion.mockReturnValue({
         ...mockReverseSearchCompletion,
         suggestions: [
@@ -5153,6 +5276,7 @@ describe('InputPrompt', () => {
       props.buffer.cursor = initialCursor;
 
       // Mock the reverse search completion to be active and then reset
+      // 履歴の逆方向検索を有効にし、その後リセットする状況をテスト用の実装で再現する。
       mockedUseReverseSearchCompletion.mockImplementation(
         (buffer, shellHistory, reverseSearchActiveFromInputPrompt) => ({
           ...mockReverseSearchCompletion,
@@ -5168,6 +5292,7 @@ describe('InputPrompt', () => {
       );
 
       // reverse search with Ctrl+R
+      // Ctrl+R で履歴を逆方向に検索する。
       await act(async () => {
         stdin.write('\x12');
       });
@@ -5177,6 +5302,7 @@ describe('InputPrompt', () => {
       });
 
       // Press kitty escape key
+      // kitty プロトコルの Esc キー入力を送る。
       await act(async () => {
         stdin.write('\u001b[27u');
       });
@@ -5229,6 +5355,7 @@ describe('InputPrompt', () => {
       await waitFor(() => expect(stash.toggleStash).toHaveBeenCalled());
       // A stash clears the composer, so the suggestion list must not stay
       // hanging over an empty prompt.
+      // 下書きを一時保管すると入力欄が空になるので、その上に候補一覧が残らないこと。
       await waitFor(() =>
         expect(mockCommandCompletion.resetCompletionState).toHaveBeenCalled(),
       );
@@ -5433,6 +5560,8 @@ describe('InputPrompt', () => {
       await waitFor(() => {
         // Just wait for any update to ensure it is stable.
         // We could also wait for specific text if we knew it.
+        // 何らかの更新が入るまで待ち、表示が安定することを確かめる。
+        // 期待する文言が決まっていれば、その表示を待つ方法もある。
         expect(stdout.lastFrame()).toContain('(r:)');
       });
       expect(stdout.lastFrame()).toMatchSnapshot(
@@ -5464,6 +5593,7 @@ describe('InputPrompt', () => {
       await waitFor(() => {
         const frame = clean(stdout.lastFrame());
         // Ensure it rendered the search mode
+        // 検索モードが描画されたことを確かめる。
         expect(frame).toContain('(r:)');
         expect(frame).not.toContain('→');
         expect(frame).not.toContain('←');
@@ -5609,6 +5739,8 @@ describe('InputPrompt', () => {
         // On a slash line the suggestion-reset branch of chat:escape is
         // unconditionally true, so without an explicit ghost branch ahead of it
         // Escape would be swallowed with the ghost still on screen.
+        // スラッシュで始まる行では chat:escape の候補リセット条件が常に成立する。
+        // その前に薄い補完表示を消す分岐がないと、Esc が消費されても補完表示が残ってしまう。
         const mockClear = vi.fn();
         mockedUseCommandCompletion.mockReturnValue({
           ...mockCommandCompletion,
@@ -5847,7 +5979,7 @@ describe('InputPrompt', () => {
     it('should only check for queued messages when buffer text is trimmed empty', async () => {
       const mockPopAllMessages = vi.fn();
       props.popAllMessages = mockPopAllMessages;
-      props.buffer.text = '   '; // Whitespace only
+      props.buffer.text = '   '; // Whitespace only（空白だけの入力。）
 
       const { stdin, unmount } = await renderWithProviders(
         <TestInputPrompt {...props} />,
@@ -6062,7 +6194,7 @@ describe('InputPrompt', () => {
       mockBuffer.allVisualLines = [text];
       mockBuffer.viewportVisualLines = [text];
       mockBuffer.visualToLogicalMap = [[0, 0]];
-      mockBuffer.visualCursor = [0, 3]; // Cursor after 'hel'
+      mockBuffer.visualCursor = [0, 3]; // Cursor after 'hel'（「hel」の直後にカーソルを置く。）
       mockBuffer.visualScrollRow = 0;
 
       const { stdout, unmount } = await renderWithProviders(
@@ -6075,6 +6207,7 @@ describe('InputPrompt', () => {
       });
 
       // Check Text calls from the LAST render
+      // 最後の描画で Text が受け取った呼び出しを調べる。
       const textCalls = vi.mocked(Text).mock.calls;
       const cursorLineCall = [...textCalls]
         .reverse()
@@ -6082,6 +6215,7 @@ describe('InputPrompt', () => {
 
       expect(cursorLineCall).toBeDefined();
       // 'hel' is 3 characters wide
+      // 「hel」の表示幅は3桁。
       expect(cursorLineCall![0].terminalCursorPosition).toBe(3);
       unmount();
     });
@@ -6093,7 +6227,7 @@ describe('InputPrompt', () => {
       mockBuffer.allVisualLines = [text];
       mockBuffer.viewportVisualLines = [text];
       mockBuffer.visualToLogicalMap = [[0, 0]];
-      mockBuffer.visualCursor = [0, 2]; // Cursor after '👍h' (Note: '👍' is one code point but width 2)
+      mockBuffer.visualCursor = [0, 2]; // Cursor after '👍h' (Note: '👍' is one code point but width 2)（「👍h」の直後にカーソルを置く。👍 は1コードポイントで、表示幅は2桁。）
       mockBuffer.visualScrollRow = 0;
 
       const { stdout, unmount } = await renderWithProviders(
@@ -6112,6 +6246,7 @@ describe('InputPrompt', () => {
 
       expect(cursorLineCall).toBeDefined();
       // '👍' is width 2, 'h' is width 1. Total width = 3.
+      // 👍 が2桁、h が1桁なので、表示幅は合計3桁。
       expect(cursorLineCall![0].terminalCursorPosition).toBe(3);
       unmount();
     });
@@ -6123,7 +6258,7 @@ describe('InputPrompt', () => {
       mockBuffer.allVisualLines = [text];
       mockBuffer.viewportVisualLines = [text];
       mockBuffer.visualToLogicalMap = [[0, 0]];
-      mockBuffer.visualCursor = [0, 2]; // Cursor after 2 emojis (each 1 code point, width 2)
+      mockBuffer.visualCursor = [0, 2]; // Cursor after 2 emojis (each 1 code point, width 2)（それぞれ1コードポイント、幅2桁の絵文字2個の直後にカーソルを置く。）
       mockBuffer.visualScrollRow = 0;
 
       const { stdout, unmount } = await renderWithProviders(
@@ -6142,6 +6277,7 @@ describe('InputPrompt', () => {
 
       expect(cursorLineCall).toBeDefined();
       // 2 emojis * width 2 = 4
+      // 絵文字2個は1個あたり2桁なので、表示幅は4桁。
       expect(cursorLineCall![0].terminalCursorPosition).toBe(4);
       unmount();
     });
@@ -6158,7 +6294,7 @@ describe('InputPrompt', () => {
         [1, 0],
         [2, 0],
       ];
-      mockBuffer.visualCursor = [1, 7]; // Second line, after 'hello 😀' (6 chars + 1 emoji = 7 code points)
+      mockBuffer.visualCursor = [1, 7]; // Second line, after 'hello 😀' (6 chars + 1 emoji = 7 code points)（2行目の「hello 😀」の直後。通常の文字6個と絵文字1個で計7コードポイント。）
       mockBuffer.visualScrollRow = 0;
 
       const { stdout, unmount } = await renderWithProviders(
@@ -6181,6 +6317,7 @@ describe('InputPrompt', () => {
       );
       expect(focusCall).toBeDefined();
       // 'hello ' is 6 units, '😀' is 2 units. Total = 8.
+      // 「hello 」は6桁、😀 は2桁で、表示幅は合計8桁。
       expect(focusCall![0].terminalCursorPosition).toBe(8);
       unmount();
     });
@@ -6197,7 +6334,7 @@ describe('InputPrompt', () => {
         [1, 0],
         [2, 0],
       ];
-      mockBuffer.visualCursor = [1, 7]; // Cursor on second line, after 'second '
+      mockBuffer.visualCursor = [1, 7]; // Cursor on second line, after 'second '（2行目の「second 」の直後にカーソルを置く。）
       mockBuffer.visualScrollRow = 0;
 
       const { stdout, unmount } = await renderWithProviders(
@@ -6213,6 +6350,8 @@ describe('InputPrompt', () => {
 
       // We look for the last set of line calls.
       // Line calls have terminalCursorPosition set.
+      // 最後の描画に含まれる行の呼び出しを調べる。
+      // 行に対するものは terminalCursorPosition が設定されている。
       const lineCalls = textCalls.filter(
         (call) => call[0].terminalCursorPosition !== undefined,
       );
@@ -6221,6 +6360,7 @@ describe('InputPrompt', () => {
       expect(lastRenderLineCalls.length).toBe(3);
 
       // Only one line should have terminalCursorFocus=true
+      // terminalCursorFocus が true になるのは1行だけ。
       const focusCalls = lastRenderLineCalls.filter(
         (call) => call[0].terminalCursorFocus === true,
       );
@@ -6317,7 +6457,7 @@ describe('InputPrompt', () => {
   });
 
   describe('Ctrl+O paste expansion', () => {
-    const CTRL_O = '\x0f'; // Ctrl+O key sequence
+    const CTRL_O = '\x0f'; // Ctrl+O key sequence （Ctrl+O のキーシーケンス）
 
     it('Ctrl+O triggers paste expansion via keybinding', async () => {
       const id = '[Pasted Text: 10 lines]';
@@ -6396,6 +6536,7 @@ describe('InputPrompt', () => {
       } as unknown as TextBuffer;
 
       // Need kitty protocol enabled for terminal paste events
+      // 端末の貼り付けイベントを受け取るには kitty プロトコルを有効にする。
       if (method === 'terminal-paste') {
         mockedUseKittyKeyboardProtocol.mockReturnValue({
           enabled: true,
@@ -6426,6 +6567,7 @@ describe('InputPrompt', () => {
           });
         } else {
           // If no hint expected, verify buffer was still updated
+          // ヒントが出ない場合でも、バッファは更新されたことを確かめる。
           if (method === 'ctrl-v') {
             expect(mockBuffer.insert).toHaveBeenCalledWith(text, {
               paste: true,
@@ -6579,6 +6721,7 @@ describe('InputPrompt', () => {
     beforeEach(() => {
       props.userMessages = ['first message', 'second message'];
       // Mock useInputHistory to actually call onChange
+      // useInputHistory のテスト用実装から実際に onChange を呼ぶ。
       mockedUseInputHistory.mockImplementation(({ onChange, onSubmit }) => ({
         navigateUp: () => {
           onChange('second message', 'end');
@@ -6634,15 +6777,18 @@ describe('InputPrompt', () => {
         );
 
         // First go up
+        // まず上へ移動する。
         await act(async () => {
           stdin.write('\u001B[A');
         });
 
         // Then go down
+        // 続いて下へ移動する。
         await act(async () => {
           stdin.write(key);
           if (key === '\u001B[B') {
             // Second press to actually navigate history
+            // 2回目の打鍵で実際に履歴を移動する。
             stdin.write(key);
           }
         });
@@ -6666,7 +6812,7 @@ describe('InputPrompt', () => {
       );
 
       await act(async () => {
-        stdin.write('\u001B[A'); // Up arrow
+        stdin.write('\u001B[A'); // Up arrow （上矢印キー）
       });
 
       await waitFor(() => {
@@ -6687,6 +6833,7 @@ describe('InputPrompt', () => {
     // skip: 现存失败
     it.skip('should not render suggestions during history navigation', async () => {
       // 1. Set up a dynamic mock implementation BEFORE rendering
+      // 描画前に、状態に応じて振る舞いを変えるモックを設定する。
       mockedUseCommandCompletion.mockImplementation(({ active }) => ({
         ...mockCommandCompletion,
         showSuggestions: active,
@@ -6701,16 +6848,19 @@ describe('InputPrompt', () => {
       );
 
       // 2. Verify suggestions ARE showing initially because active is true by default
+      // active の既定値が true なので、初めは候補が表示されることを確かめる。
       await waitFor(() => {
         expect(stdout.lastFrame()).toContain('suggestion');
       });
 
       // 3. Trigger history navigation which should set suppressCompletion to true
+      // 履歴を移動し、suppressCompletion が true になるようにする。
       await act(async () => {
         stdin.write('\u001B[A');
       });
 
       // 4. Verify that suggestions are NOT in the output frame after navigation
+      // 履歴の移動後の描画結果には候補が表示されないことを確かめる。
       await waitFor(() => {
         expect(stdout.lastFrame()).not.toContain('suggestion');
       });
@@ -6729,11 +6879,13 @@ describe('InputPrompt', () => {
       );
 
       // Navigate history (suppresses)
+      // 履歴を移動して補完を抑制する。
       await act(async () => {
         stdin.write('\u001B[A');
       });
 
       // Wait for it to be suppressed
+      // 補完が抑制されるまで待つ。
       await waitFor(() => {
         expect(mockedUseCommandCompletion).toHaveBeenLastCalledWith({
           buffer: mockBuffer,
@@ -6749,8 +6901,9 @@ describe('InputPrompt', () => {
       });
 
       // Move cursor manually
+      // カーソルを手動で移動する。
       await act(async () => {
-        stdin.write('\u001B[D'); // Left arrow
+        stdin.write('\u001B[D'); // Left arrow （左矢印）
       });
 
       await waitFor(() => {
@@ -6777,11 +6930,13 @@ describe('InputPrompt', () => {
       );
 
       // Navigate history (suppresses)
+      // 履歴を移動して補完を抑制する。
       await act(async () => {
         stdin.write('\u001B[A');
       });
 
       // Wait for it to be suppressed
+      // 補完が抑制されるまで待つ。
       await waitFor(() => {
         expect(mockedUseCommandCompletion).toHaveBeenLastCalledWith(
           expect.objectContaining({ active: false }),
@@ -6789,6 +6944,7 @@ describe('InputPrompt', () => {
       });
 
       // Type a character
+      // 文字を1つ入力する。
       await act(async () => {
         stdin.write('a');
       });
@@ -6888,5 +7044,6 @@ describe('InputPrompt', () => {
 function clean(str: string | undefined): string {
   if (!str) return '';
   // Remove ANSI escape codes and trim whitespace
+  // ANSI エスケープコードを取り除き、前後の空白を削る。
   return stripAnsi(str).trim();
 }

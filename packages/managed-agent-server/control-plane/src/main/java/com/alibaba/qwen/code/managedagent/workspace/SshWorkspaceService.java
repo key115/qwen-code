@@ -45,6 +45,9 @@ import java.util.concurrent.TimeUnit;
  * SSH Workspace registration. It is also the D7-2 evidence source for a
  * registration parked recovery_blocked: only the registration's node can say
  * whether its marker landed, and it is read, never written again.
+ *
+ * SSH Workspace 登録。D7-2 で recovery_blocked となった登録の証拠の取得元でもある。
+ * マーカーが反映されたかを確認できるのは登録先ノードだけで、読み取りだけを行い、書き直さない。
  */
 @Service
 public class SshWorkspaceService implements AutoCloseable, AcceptanceEvidence,
@@ -345,6 +348,12 @@ public class SshWorkspaceService implements AutoCloseable, AcceptanceEvidence,
      * its last attempt, so a register-storage still running then has ended.
      * A node that cannot be read, that no longer admits the actor, or whose
      * directory holds another registration's marker proves nothing.
+     *
+     * 予約したディレクトリが今も同じルートにあり、この登録のマーカーを保持していればコミット済みで
+     * ある。予約自体がない（送信されていない）、別のディレクトリに変わった、またはマーカーがなければ
+     * 未コミットとする。登録が保留されるのは最後の試行から1回の待機期間が経過した後であり、
+     * 当時実行中だったストレージ登録は終了しているためである。ノードが読めない、現在の操作主体がもう
+     * 許可されない、または別登録のマーカーがある場合は、どちらとも証明できない。
      */
     private AcceptanceVerdict acceptance(Parked parked) {
         if (!configured() || connections == null) {

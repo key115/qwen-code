@@ -94,6 +94,7 @@ class RuntimeProviderPluginsTest {
                     }
                     Object settings = loader.loadClass(PROPERTIES).getConstructor().newInstance();
                     // A disabled broker must not require a provider, even when the selected JAR is absent.
+                    // Broker が無効なら、選択した JAR が存在しない場合もプロバイダーを必要としてはならない。
                     settings.getClass().getMethod("validateRuntimeProvider").invoke(settings);
                     var workspaceCheck = loader.loadClass("com.alibaba.qwen.code.managedagent.preflight.ManagedAgentPreflight")
                             .getDeclaredMethod("workspaceCheck", settings.getClass());

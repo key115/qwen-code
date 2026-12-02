@@ -24,6 +24,7 @@ import type {
 } from './types.js';
 
 // Each command captures its own startup callback and Settings, never a global owner.
+// 各コマンドは、自分用の起動コールバックと Settings を保持する。プロセス全体の所有者は参照しない。
 const commandStarts = new WeakMap<
   CommandUnknownOpts,
   (components: 'plugins' | 'auth' | 'local') => ReturnType<StartFramework>
@@ -56,6 +57,7 @@ export function isAppPluginTerminalCommand(
 }
 
 /** Plugin builtins replace host builtins; other sources use the common resolver. */
+// プラグインの組み込みコマンドはホストの組み込みコマンドに優先する。その他の読み込み元には共通の解決処理を使う。
 export function appendAppPluginSlashCommands(
   commands: readonly SlashCommand[],
   contributions?: BuiltinPluginContributions,
@@ -79,6 +81,7 @@ export function appendAppPluginSlashCommands(
       continue;
     }
     // Skills and other non-builtin sources must reach SlashCommandResolver.
+    // スキルなどの組み込み以外の読み込み元は SlashCommandResolver まで渡す必要がある。
     const names = new Set(
       merged
         .filter(
@@ -101,6 +104,7 @@ export function appendAppPluginSlashCommands(
     }
     if (command.kind === CommandKind.BUILT_IN && !command.fallback) {
       // Reserve plugin builtin names before Skills without reordering host entries.
+      // ホスト側の並びを変えず、スキルより先にプラグインの組み込み名を予約する。
       const index = merged.findIndex(
         (entry) => entry.kind !== CommandKind.BUILT_IN || entry.fallback,
       );
@@ -131,6 +135,8 @@ export function registerAppPluginTerminalCommands(
       'name' in entry ? { command: entry } : entry;
     // Trusted product declarations replace a complete host command tree. Only
     // matching primary names can replace; alias collisions remain errors.
+    // 信頼済み製品の宣言は、ホストのコマンドツリー全体を置き換えられる。
+    // 置換できるのは主名が一致する場合だけ。エイリアスの衝突はエラーにする。
     const replaced = program.commands.find(
       (existing) =>
         hostCommands.has(existing) &&
@@ -159,6 +165,8 @@ export function registerAppPluginTerminalCommands(
     if (replaced) {
       // Commander has no removeCommand API; its runtime array is mutable even
       // though extra-typings exposes a readonly view.
+      // Commander に removeCommand API はない。extra-typings は
+      // 読み取り専用の型として公開しているが、実行時の配列は変更できる。
       (program.commands as CommandUnknownOpts[]).splice(
         program.commands.indexOf(replaced),
         1,
@@ -170,6 +178,7 @@ export function registerAppPluginTerminalCommands(
 }
 
 /** Dynamic commands cannot replace any command or alias already mounted. */
+// 動的コマンドは、登録済みのコマンドやエイリアスを置き換えられない。
 export async function resolveAppPluginTerminalCommands(
   program: Command,
   declarations: ReadonlyArray<
@@ -224,6 +233,9 @@ export function registerAppPluginRootOptions(
   // Attribute names of host root options a product contribution took over.
   // Matching the primary long flag replaces the host option; short/alias
   // collisions remain errors below.
+  // 製品側の定義が置き換えた、ホストのルートオプションの属性名。
+  // 主となる長いフラグが一致する場合はホストのオプションを置き換える。短いフラグや別名が
+  // 衝突する場合は後段でエラーにする。
   const replacedRootOptions = new Set<string>();
   for (const { option } of contributions) {
     if (!option.long) continue;
@@ -249,6 +261,9 @@ export function registerAppPluginRootOptions(
   // Commander emits distinct CLI and environment events. Track actual Options,
   // not attribute keys: --feature and --no-feature share one parsed attribute.
   // Commander replaces rawArgs for each parse, but omits it from its typings.
+  // Commander は CLI と環境変数で異なるイベントを発行する。--feature と
+  // --no-feature は解析後に同じ属性に入るため、属性キーではなく実際の Option を追跡する。
+  // Commander は解析のたびに rawArgs を置き換えるが、そのプロパティは型定義に含まれていない。
   const parsedCommand = program as CommandUnknownOpts & {
     readonly rawArgs: readonly string[];
   };
@@ -341,6 +356,9 @@ function reserveCommandNames(
  * terminal action. Shared subcommands that inherit their action still need the
  * command host when the action resolves product identity.
  */
+// 登録された端末コマンドのフレームワークだけを起動し、
+// 端末アクションは実行しない。アクションを親から継承した共有サブコマンドも、
+// 製品を識別するときにコマンドホストを必要とする。
 export async function startTerminalCommand(
   command: CommandUnknownOpts,
   components: 'plugins' | 'auth' | 'local' = 'plugins',
@@ -358,6 +376,10 @@ export interface TerminalCommandOptions {
    * state, as the CLI does for its own account commands; `local` prepares the
    * command host without signing in or starting app plugins/background sync.
    */
+  // アクションに必要なアプリの構成要素。`plugins`（既定値）はアプリの
+  // プラグインとその依存先を起動する。`auth` は CLI のアカウント
+  // コマンドと同様、サインイン状態だけを準備する。`local` はサインイン、
+  // アプリのプラグイン、バックグラウンド同期を開始せずにコマンドホストを準備する。
   components?: 'plugins' | 'auth' | 'local';
 }
 
@@ -365,6 +387,8 @@ export interface TerminalCommandOptions {
  * Run a Commander action with the CLI terminal-command lifecycle.
  * Omitting the action displays group help without initializing plugins.
  */
+// CLI の端末コマンドのライフサイクルに従って、Commander のアクションを実行する。
+// アクションを省略すると、プラグインを初期化せずにグループのヘルプを表示する。
 export async function runTerminalCommand(
   command: CommandUnknownOpts,
   action?: (signal: AbortSignal) => Promise<AppTerminalCommandResult>,

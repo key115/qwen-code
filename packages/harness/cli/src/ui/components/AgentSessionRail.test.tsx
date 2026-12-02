@@ -565,6 +565,8 @@ describe('AgentSessionRail leaves the agent session view when the rail is left',
     // Typing a printable character hands the key to the composer. Before this
     // fix it only blurred the rail, so retainReason='agent-session-view'
     // survived and the `bg · completed` row never left the rail.
+    // 表示可能な文字を入力すると、そのキー入力はメッセージ入力欄に渡る。
+    // 修正前はサイドバーからフォーカスを外すだけだったため、retainReason が agent-session-view のままになり、完了したバックグラウンドタスクの行が残り続けた。
     await act(async () => {
       expect(capturedRegistry?.invokeFallback('AgentRail', key('x'))).toBe(
         false,

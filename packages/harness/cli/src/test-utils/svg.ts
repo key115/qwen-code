@@ -82,6 +82,7 @@ export const generateSvgForTerminal = (terminal: Terminal): string => {
   const padding = 10;
 
   // Find the actual number of rows with content to avoid rendering trailing blank space.
+  // 末尾の空白行を描画しないよう、実際に内容のある行数を求める。
   let contentRows = terminal.rows;
   for (let y = terminal.rows - 1; y >= 0; y--) {
     const line = activeBuffer.getLine(y);
@@ -91,7 +92,7 @@ export const generateSvgForTerminal = (terminal: Terminal): string => {
     }
   }
 
-  if (contentRows === 0) contentRows = 1; // Minimum 1 row
+  if (contentRows === 0) contentRows = 1; // Minimum 1 row （最小は 1 行。）
 
   const width = terminal.cols * charWidth + padding * 2;
   const height = contentRows * charHeight + padding * 2;
@@ -105,7 +106,7 @@ export const generateSvgForTerminal = (terminal: Terminal): string => {
   svg += `  </style>
 `;
   svg += `  <rect width="${width}" height="${height}" fill="#000000" />
-`; // Terminal background
+`; // Terminal background （端末の背景）
   svg += `  <g transform="translate(${padding}, ${padding})">
 `;
 
@@ -134,7 +135,7 @@ export const generateSvgForTerminal = (terminal: Terminal): string => {
 `;
           }
           if (currentBlockText.trim().length > 0 || currentIsUnderline) {
-            const fill = currentFgHex || '#ffffff'; // Default text color
+            const fill = currentFgHex || '#ffffff'; // Default text color （既定の文字色）
             const textWidth = currentBlockNumCells * charWidth;
 
             let extraAttrs = '';
@@ -144,6 +145,7 @@ export const generateSvgForTerminal = (terminal: Terminal): string => {
               extraAttrs += ' text-decoration="underline"';
 
             // Use textLength to ensure the block fits exactly into its designated cells
+            // ブロックが割り当てたセルにぴったり収まるよう textLength を使う。
             const textElement = `<text x="${xPos}" y="${yPos + 2}" fill="${fill}" textLength="${textWidth}" lengthAdjust="spacingAndGlyphs"${extraAttrs}>${escapeXml(currentBlockText)}</text>`;
 
             svg += `    ${textElement}\n`;
@@ -156,7 +158,7 @@ export const generateSvgForTerminal = (terminal: Terminal): string => {
       const cell = line.getCell(x);
       if (!cell) continue;
       const cellWidth = cell.getWidth();
-      if (cellWidth === 0) continue; // Skip continuation cells of wide characters
+      if (cellWidth === 0) continue; // Skip continuation cells of wide characters （幅広文字の２セル目以降は飛ばす。）
 
       let fgHex = getHexColor(
         cell.isFgRGB(),

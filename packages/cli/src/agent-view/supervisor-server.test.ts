@@ -181,6 +181,10 @@ describe('Agent View supervisor server', () => {
     try {
       // Sideband ops carry prompt text and approval outcomes, so they fail
       // closed until a per-session token validator is registered.
+      //
+      // 日本語
+      // サイドバンド操作ではプロンプト本文と承認結果を扱うため、
+      // セッションごとのトークン検証処理が登録されるまでは、安全のため拒否する。
       await expect(
         callAgentViewSupervisor(socketPath, 'workerEvent', {
           type: 'heartbeat',
@@ -712,6 +716,10 @@ describe('Agent View supervisor server', () => {
           );
           // A real attach handler awaits (read launch.json, reattach the PTY)
           // before it can listen; the socket must stay paused until then.
+          //
+          // 日本語
+          // 実際の接続ハンドラーは、launch.json を読み、PTY に再接続してから読み取りを開始する。
+          // それまでは、ソケットを一時停止したままにする必要がある。
           await new Promise((resolve) => setTimeout(resolve, 20));
           socket.on('data', (chunk) => {
             attachedBytes += String(chunk);
@@ -763,6 +771,10 @@ describe('Agent View supervisor server', () => {
       });
       // The shipped handler is a class whose subscribe() touches `this`; an
       // unbound invocation throws and answers internal_error instead.
+      //
+      // 日本語
+      // 同梱のハンドラーはクラスで、その subscribe() は `this` を使う。
+      // バインドせずに呼び出すと例外が発生し、応答は internal_error になる。
       expect(JSON.parse(line)).toMatchObject({
         ok: true,
         result: { subscribed: true },
@@ -806,6 +818,10 @@ describe('Agent View supervisor server', () => {
       await new Promise<void>((resolve) => socket.once('connect', resolve));
       // 0x80 and 0xff are invalid UTF-8 lead bytes; a utf8-decoded stream
       // would replace each with U+FFFD (ef bf bd).
+      //
+      // 日本語
+      // 0x80 と 0xff は UTF-8 の先頭バイトとして不正。
+      // UTF-8 としてデコードするストリームでは、どちらも U+FFFD（ef bf bd）に置き換わる。
       const payload = Buffer.from([
         0x41, 0x42, 0xe4, 0xbd, 0xa0, 0x80, 0xff, 0x43,
       ]);
@@ -999,6 +1015,11 @@ describe('Agent View supervisor server', () => {
           // Handshake response and terminal bytes in a single packet: the
           // client must split the JSON line from the leftover terminal bytes
           // and flush them to stdout without dropping them.
+          //
+          // 日本語
+          // ハンドシェイクの応答と端末のバイト列が同じパケットに入っている。
+          // クライアントは JSON の行と残りの端末バイト列を分け、
+          // バイトを落とさずに標準出力へ書き出す必要がある。
           socket.write(
             `${JSON.stringify({
               id: requestId,
@@ -1095,4 +1116,7 @@ class MemoryWritable extends Writable {
 
 async function* emptyInput(): AsyncGenerator<Buffer> {
   // Ends immediately so the bridge returns once the leftover bytes flush.
+  //
+  // 日本語
+  // すぐに終了するので、残りのバイトを書き出し終えるとブリッジは戻る。
 }

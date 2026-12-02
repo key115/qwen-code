@@ -20,6 +20,25 @@
 //! off-screen so callers can restore them explicitly. The `filter_pid`
 //! argument is applied to the merged list so the union/dedupe pipeline runs
 //! unconditionally.
+//!
+//! Windows のトップレベルウィンドウを列挙する。
+//!
+//! 次の2つの経路の結果を合わせ、HWND の重複を取り除く。
+//!
+//! 1. **`EnumWindows`（正式な重なり順）**。Win32 の列挙はウィンドウマネージャーの
+//! 一覧を最前面から背面へたどるので、列挙順が実際の重なり順になる。この結果を先に並べ、
+//! Win32 が見つけた HWND については、統合後の配列の添字にもその順序を反映する。
+//!
+//! 2. **UI Automation（検出範囲の補完）**。`EnumWindows` の後ろに Win32 が
+//! 見つけなかった HWND だけを追加する。WebView2 ホスト、パッケージ化した UWP のフレーム、
+//! Electron のコンテナー HWND などは、`EnumWindows` では見落としたり、外枠の HWND しか得
+//! られなかったりするが、UIA は実体を返せる。UIA の `FindAll(TreeScope::Children, ...)` は
+//! 重なり順を保証しないので、Win32 がすでに返した項目の順序は変えない。
+//!
+//! 両方とも表示可能で指定可能なトップレベルウィンドウを対象とする。
+//! タイトルは表示用の情報なので空でも対象にできる。最小化したウィンドウも
+//! 指定可能とし、呼び出し元が明示的に復元できるよう画面外として報告する。
+//! `filter_pid` は統合後に適用し、常に両方の結果を合わせて重複を除く。
 
 use std::collections::HashSet;
 use std::sync::Mutex;
@@ -33,8 +52,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
 #[derive(Debug, Clone)]
 pub struct WindowInfo {
     /// HWND cast to u64 for serialization.
+    ///
+    /// シリアライズ用に u64 に変換した HWND。
     pub hwnd: u64,
     /// pid owning the window.
+    ///
+    /// ウィンドウを所有するプロセスの PID。
     pub pid: u32,
     pub title: String,
     pub x: i32,
@@ -57,6 +80,14 @@ struct EnumState {
 /// makes no z-order guarantee, so it must not be allowed to reorder anything
 /// EnumWindows already reported). The pid filter is applied to the merged
 /// list.
+///
+/// 表示されているトップレベルウィンドウを列挙する。
+/// `filter_pid` が Some ならそのプロセスに限る。
+///
+/// まず `EnumWindows` を使う。列挙順は Win32 ウィンドウマネージャーの前面から背面への
+/// 順序なので、Win32 が検出した HWND では、統合後の配列の添字を z_index として
+/// 使える。その後、UIA だけが検出した項目を末尾に加える。UIA は重なり順を
+/// 保証しないため EnumWindows の結果を並べ替えず、統合してから PID で絞り込む。
 pub fn list_windows(filter_pid: Option<u32>) -> Vec<WindowInfo> {
     let win32_windows = list_windows_via_win32(None);
     let uia_windows = crate::uia::enumerate_top_level_windows();
@@ -65,6 +96,7 @@ pub fn list_windows(filter_pid: Option<u32>) -> Vec<WindowInfo> {
     let mut merged: Vec<WindowInfo> = Vec::with_capacity(uia_windows.len() + win32_windows.len());
 
     // EnumWindows first — canonical Win32 z-order.
+    // 最初に EnumWindows の結果を追加し、正式な Win32 の重なり順を保つ。
     for w in win32_windows {
         if seen.insert(w.hwnd) {
             merged.push(w);
@@ -73,6 +105,8 @@ pub fn list_windows(filter_pid: Option<u32>) -> Vec<WindowInfo> {
     // Then any UIA-only HWND that EnumWindows didn't surface (modern
     // containers, WebView2 hosts, etc.). These get appended (no claim on
     // z-order priority relative to the Win32 list).
+    // 次に、新しい形式のコンテナーや WebView2 ホストなど、EnumWindows が見つけず UIA だけ
+    // が報告した HWND を末尾に追加する。Win32 の一覧に対する相対的な重なり順は保証しない。
     for w in uia_windows {
         if seen.insert(w.hwnd) {
             merged.push(w);
@@ -96,6 +130,7 @@ pub(crate) fn resolve_app_window(windows: &[WindowInfo]) -> Option<u64> {
         .iter()
         .find(|w| w.hwnd == foreground)
         // Start at an owner before resolving its active popup, not an idle helper.
+        // 使用中のポップアップは、待機中の補助ウィンドウではなく所有者からたどって解決する。
         .or_else(|| {
             visible.iter().find(|w| {
                 window_owner_handle(w.hwnd)
@@ -120,6 +155,12 @@ pub(crate) fn resolve_app_window(windows: &[WindowInfo]) -> Option<u64> {
 /// Exact `(pid, HWND)` callers already have a native identity anchor. Avoiding
 /// the UIA union keeps an unrelated unresponsive provider from blocking that
 /// ownership check.
+///
+/// デスクトップ全体の UIA ツリーに入らず、指定された1つの Win32 ウィンドウを解決する。
+///
+/// `(pid, HWND)` を明示した呼び出しには、すでにネイティブの
+/// 識別情報がある。UIA の列挙結果との統合を省くことで、
+/// 無関係なプロバイダーの応答停止に所有権の照合が巻き込まれずに済む。
 pub(crate) fn find_window_by_pid_and_handle(pid: u32, hwnd: u64) -> Option<WindowInfo> {
     exact_window_from_probe(pid, hwnd, window_info_by_handle)
 }
@@ -133,6 +174,8 @@ fn exact_window_from_probe(
 }
 
 /// Return the native owner of one exact HWND without enumerating Win32 or UIA.
+///
+/// Win32 や UIA の列挙を使わず、指定の HWND のネイティブの所有者を返す。
 pub(crate) fn window_owner_pid(hwnd: u64) -> Option<u32> {
     let hwnd = HWND(hwnd as *mut _);
     if hwnd.0.is_null() || !unsafe { IsWindow(hwnd) }.as_bool() {
@@ -144,6 +187,8 @@ pub(crate) fn window_owner_pid(hwnd: u64) -> Option<u32> {
 }
 
 /// Return the direct native owner of one exact HWND.
+///
+/// 指定の HWND の直接のネイティブ所有者を返す。
 pub(crate) fn window_owner_handle(hwnd: u64) -> Option<u64> {
     let native = HWND(hwnd as *mut _);
     if native.0.is_null() || !unsafe { IsWindow(native) }.as_bool() {
@@ -158,6 +203,9 @@ pub(crate) fn window_owner_handle(hwnd: u64) -> Option<u64> {
 /// Return visible same-process windows whose complete native owner chain
 /// reaches the requested HWND. This is an exact Win32 relationship, not a UIA
 /// or title-based surface inference.
+///
+/// 同じプロセスの表示中ウィンドウのうち、ネイティブの所有関係をたどると指定 HWND に
+/// 行き着くものを返す。UIA やタイトルから推測せず、Win32 が示す関係で判定する。
 pub(crate) fn visible_owned_windows(requested: u64, pid: u32) -> Vec<WindowInfo> {
     list_windows_via_win32(Some(pid))
         .into_iter()
@@ -195,6 +243,7 @@ impl PendingActionWindows {
                 .map(|window| window.hwnd)
                 .collect(),
             // These hosts are disabled by our foreground shield, not by a modal.
+            // これらのホストを無効にしたのはモーダルではなく、こちらの前面ウィンドウ保護処理。
             allow_unowned: unsafe { IsWindowEnabled(HWND(target as *mut _)) }.as_bool()
                 && !crate::input::is_xaml_host_hwnd(target)
                 && !crate::input::is_chromium_target_window(target),
@@ -277,6 +326,8 @@ pub(crate) struct ForegroundTarget {
 }
 
 /// Snapshot the exact target identity and owner before global input is sent.
+///
+/// グローバルな入力を送る前に、対象の識別情報と所有者を記録する。
 pub(crate) fn capture_foreground_target(target: u64) -> Option<ForegroundTarget> {
     let pid = window_owner_pid(target)?;
     let owner = window_owner_handle(target);
@@ -296,6 +347,14 @@ pub(crate) fn capture_foreground_target(target: u64) -> Option<ForegroundTarget>
 /// A dismiss action may instead destroy the requested owned modal; that is
 /// accepted only when foreground returns to its snapshotted same-process owner.
 /// Unrelated same-process siblings and foreign foreground windows fail closed.
+///
+/// 対象を厳密に指定したグローバル入力の前後で、前面ウィンドウを確認する。
+///
+/// 入力を送る前に指定 HWND が前面になっていなければならない。操作が同一プロセスの
+/// ポップアップやモーダルを開くことはあるので、操作後はそのウィンドウが実在して表示され、
+/// `GW_OWNER` の連鎖を最後までたどると元の対象に行き着く場合に限り認める。閉じる操作で対象の
+/// モーダル自体が破棄された場合は、事前に記録した同一プロセスの所有者に前面が戻ったとき
+/// だけ認める。関連しない同一プロセスのウィンドウや別プロセスの前面ウィンドウなら拒否する。
 pub(crate) fn foreground_matches_target_or_owned_window(
     target: ForegroundTarget,
     actual: u64,
@@ -345,6 +404,8 @@ pub(crate) fn restore_input_foreground(prior: u64, target: ForegroundTarget) -> 
             }
             // A foreign focus change belongs to the user. Never wait for the
             // target to return and steal focus from a later operation.
+            // 別のウィンドウへのフォーカス移動はユーザーの操作として尊重する。
+            // 後続の操作からフォーカスを奪わないよう、対象が戻るまで待ってはならない。
             return Ok(());
         }
         if !requested {
@@ -418,6 +479,9 @@ pub(crate) fn list_windows_via_win32(filter_pid: Option<u32>) -> Vec<WindowInfo>
 /// Walk `EnumWindows` and collect every visible top-level window, including
 /// empty-caption windows. No pid filter is applied here — the caller does that
 /// on the merged list.
+///
+/// `EnumWindows` で、タイトルが空のものも含め、表示状態にあるすべてのトップレベルウィンドウを
+/// 集める。ここで PID による絞り込みは行わず、呼び出し元が統合後に実施する。
 fn enumerate_via_enum_windows() -> Vec<WindowInfo> {
     let state = Mutex::new(EnumState {
         windows: Vec::new(),
@@ -434,20 +498,27 @@ unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
 
     // Invisible helper windows are not user-addressable. Iconic windows are:
     // retain them with explicit state so callers can restore them.
+    // 見えない補助ウィンドウはユーザーが指定できない。最小化されたウィンドウは
+    // 対象にできるので、呼び出し元が復元できるよう状態を明示して一覧に残す。
     if IsWindowVisible(hwnd).0 == 0 {
         return TRUE;
     }
     let minimized = IsIconic(hwnd).0 != 0;
 
     // Get pid.
+    // PID を取得する。
     let mut pid: u32 = 0;
     GetWindowThreadProcessId(hwnd, Some(&mut pid));
 
     // Empty captions are legitimate targets; retain the exact OS caption for
     // display and let callers provide their own fallback label.
+    // タイトルが空でも正当な対象である。表示用には OS が返したタイトルを
+    // そのまま保持し、代わりのラベルは呼び出し元で決められるようにする。
     let title = window_title(hwnd);
 
     // Get bounds — prefer DWM extended frame bounds (includes shadow), fallback to GetWindowRect.
+    // 境界を取得する。DWM の拡張フレーム境界（影を含む）を
+    // 優先し、取得できなければ GetWindowRect を使う。
     let (x, y, w, h) = get_window_bounds(hwnd);
 
     state.lock().unwrap().windows.push(WindowInfo {
@@ -469,6 +540,8 @@ fn get_window_bounds(hwnd: HWND) -> (i32, i32, i32, i32) {
     unsafe {
         let mut rect = RECT::default();
         // Try DwmGetWindowAttribute for accurate bounds (excludes drop shadow on W11).
+        // 正確な境界を得るため DwmGetWindowAttribute を試す。
+        // Windows 11 ではドロップシャドウを含めない。
         let ok = DwmGetWindowAttribute(
             hwnd,
             DWMWA_EXTENDED_FRAME_BOUNDS,
@@ -477,6 +550,7 @@ fn get_window_bounds(hwnd: HWND) -> (i32, i32, i32, i32) {
         );
         if ok.is_err() {
             // Fallback to GetWindowRect.
+            // 代替として GetWindowRect を使う。
             let _ = GetWindowRect(hwnd, &mut rect);
         }
         (
@@ -524,6 +598,7 @@ mod exact_window_tests {
             }
         }
         // Hidden native windows exercise ownership without changing the desktop.
+        // 非表示のネイティブウィンドウを使い、デスクトップを変化させずに所有関係を試す。
         let create = |owner: Option<windows::Win32::Foundation::HWND>| {
             Window(unsafe {
                 CreateWindowExW(
@@ -855,6 +930,8 @@ mod exact_window_tests {
 }
 
 /// Read a window caption without treating an empty title as absence.
+///
+/// 空のタイトルとウィンドウがない場合を区別してキャプションを読む。
 pub(crate) fn window_title(hwnd: HWND) -> String {
     unsafe {
         let title_len = GetWindowTextLengthW(hwnd);
@@ -917,6 +994,41 @@ fn window_class_name(hwnd: HWND) -> String {
 /// Returns `None` if no hosting frame is found yet (the frame can lag the
 /// process by a few hundred ms — callers should retry) or if `app_pid` is 0
 /// (brokered activations that report no pid; not resolvable by this path).
+///
+/// パッケージアプリ（UWP）のプロセス ID から、それを実際に
+/// ホストしている `ApplicationFrameWindow` を求める。
+///
+/// ## この対応付けが必要な理由
+///
+/// `IApplicationActivationManager::ActivateApplication`（`launch_uwp` を参照）は
+/// `CalculatorApp.exe` や `SystemSettings.exe` などパッケージアプリ**自体**の PID を返す。
+/// しかし新しい UWP アプリのトップレベルウィンドウを所有するのはそのプロセスではない。
+/// タイトルバーやキャプションがあり、ユーザーがドラッグする HWND である `ApplicationFrameWindow` は
+/// `ApplicationFrameHost.exe` が所有する。アプリのプロセスが所有するのは、フレームの子として
+/// 親を付け替えた `Windows.UI.Core.CoreWindow` だけである。このため次のことが起きる。
+///
+/// - `list_windows(Some(app_pid))` は**空**になる。アプリの
+/// プロセスはトップレベルウィンドウを持たず、フレームに対する
+/// `GetWindowThreadProcessId` は `app_pid` でなく AFH の PID を返す。
+/// - 1つの `ApplicationFrameHost.exe` プロセスが無関係な複数
+/// の UWP アプリをホストするため、AFH の PID だけではアプリを
+/// 識別できない。区別できるのは各フレーム固有の HWND である。
+///
+/// UWP の起動後、呼び出し元が実際に操作すべき組は `(frame_hwnd, afh_pid)`。
+/// そうしないと `launch_app` が報告する `(app_pid, …)` では、該当ウィンドウが見つからない。
+///
+/// ## ウィンドウとプロセスの対応付け
+///
+/// 対象を安定して識別できるのは、ホストされた子ウィンドウを所有するプロセス。
+/// AFH がアプリの `CoreWindow` をフレームの下に付け替えても、所有者は変わらず、
+/// 子の `GetWindowThreadProcessId` は**アプリの** PID を返す。そこで表示中の
+/// トップレベル `ApplicationFrameWindow` ごとに子を調べ、所有プロセスの ID が `app_pid` と
+/// 一致する子を持つ最初のフレームを返す。呼び出し元がキャッシュした HWND や PID に
+/// 頼らず OS の親子関係を使うので、UWP 起動直後に HWND が変動しても正しく対応付けられる。
+///
+/// ホストするフレームがまだ見つからない場合は `None` を返す。フレームは
+/// プロセスより数百ミリ秒遅れることがあるので再試行する。仲介経由の起動で PID を
+/// 取得できず `app_pid` が 0 の場合も、この経路では解決できないため同様に扱う。
 pub fn resolve_uwp_host_window(app_pid: u32) -> Option<WindowInfo> {
     if app_pid == 0 {
         return None;
@@ -924,13 +1036,19 @@ pub fn resolve_uwp_host_window(app_pid: u32) -> Option<WindowInfo> {
 
     struct FrameScan {
         /// pid we're hunting for among each frame's child windows.
+        ///
+        /// 各フレームの子ウィンドウから探す PID。
         target_app_pid: u32,
         /// Set to the hosting frame's HWND once a child match is found.
+        ///
+        /// 一致する子ウィンドウが見つかったら、ホストするフレームの HWND を格納する。
         matched_frame: Option<HWND>,
     }
 
     // Outer pass: every top-level ApplicationFrameWindow. For each, an inner
     // EnumChildWindows pass looks for a child owned by `target_app_pid`.
+    // 外側では全トップレベルの ApplicationFrameWindow を走査する。各フレームの
+    // 内側は EnumChildWindows で `target_app_pid` が所有する子を探す。
     unsafe extern "system" fn frame_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
         let scan = &mut *(lparam.0 as *mut FrameScan);
 
@@ -939,12 +1057,15 @@ pub fn resolve_uwp_host_window(app_pid: u32) -> Option<WindowInfo> {
         }
         // Only ApplicationFrameHost frames host UWP CoreWindows; skip the rest
         // cheaply before paying for a child enumeration.
+        // UWP の CoreWindow をホストするのは ApplicationFrameHost の
+        // フレームだけ。子を列挙する手間をかける前に、ほかを除外する。
         if window_class_name(hwnd) != "ApplicationFrameWindow" {
             return TRUE;
         }
 
         // Inner pass: does this frame own a child window belonging to the
         // launched app process?
+        // このフレームに、起動したアプリのプロセスが所有する子ウィンドウがあるかを調べる。
         struct ChildScan {
             target_app_pid: u32,
             found: bool,
@@ -956,6 +1077,7 @@ pub fn resolve_uwp_host_window(app_pid: u32) -> Option<WindowInfo> {
             if child_pid == cs.target_app_pid {
                 cs.found = true;
                 return windows::Win32::Foundation::FALSE; // stop enumerating children
+                                                          // 子ウィンドウの列挙を終了する。
             }
             TRUE
         }
@@ -973,6 +1095,7 @@ pub fn resolve_uwp_host_window(app_pid: u32) -> Option<WindowInfo> {
         if child_scan.found {
             scan.matched_frame = Some(hwnd);
             return windows::Win32::Foundation::FALSE; // stop enumerating frames
+                                                      // フレームの列挙を終了する。
         }
         TRUE
     }
@@ -990,6 +1113,9 @@ pub fn resolve_uwp_host_window(app_pid: u32) -> Option<WindowInfo> {
     // Build the WindowInfo for the frame itself: its HWND is what the caller
     // drives, and its owning pid is the AFH pid (what get_window_state will
     // validate `window_id` against and what list_windows reports for it).
+    // フレーム自体の WindowInfo を作る。呼び出し元が操作するのは
+    // その HWND で、所有者は AFH の PID。get_window_state はこの PID
+    // と `window_id` の対応を検証し、list_windows も同じ所有者を返す。
     let mut afh_pid: u32 = 0;
     unsafe { GetWindowThreadProcessId(frame, Some(&mut afh_pid)) };
 

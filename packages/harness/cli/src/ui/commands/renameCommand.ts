@@ -23,15 +23,22 @@ import {
 const USAGE = 'Usage: /rename <name>';
 
 /** Interactive budget for generating a name; the title service's own ceiling is 180 s. */
+// 対話中に名前の生成を待つ時間。
+// タイトルサービス自身の上限は 180 秒。
 const RENAME_GENERATE_TIMEOUT_MS = 30_000;
 
 /** UTF-16 units — the length session-registry.ts keeps when it reads `name`. */
+// session-registry.ts が name を読む際に保持する長さ。
+// UTF-16 のコード単位で数える。
 const SESSION_NAME_MAX_UNITS = 120;
 
 // C0 and C1 controls, zero-width space, bidi marks/embeddings/overrides/isolates,
 // word joiner and invisible operators, BOM. Deliberately NOT included: U+200C (ZWNJ)
 // and U+200D (ZWJ), which Persian/Arabic/Indic orthography and emoji sequences need,
 // and variation selectors U+FE00-U+FE0F and tags U+E0000-U+E007F.
+// C0・C1 制御文字、ゼロ幅スペース、双方向テキストのマーク・埋め込み・上書き・分離指定、ワードジョイナー、不可視演算子、BOM を対象とする。
+// ペルシア語・アラビア語・インド系文字の表記や絵文字の連結に必要な U+200C（ZWNJ）と U+200D（ZWJ）は残す。
+// 異体字セレクター U+FE00～U+FE0F とタグ U+E0000～U+E007F も残す。
 const INVISIBLE_OR_CONTROL_RE =
   // eslint-disable-next-line no-control-regex
   /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F-\x9F\u200B\u200E\u200F\u202A-\u202E\u2060-\u2064\u2066-\u2069\uFEFF]/g;
@@ -45,6 +52,8 @@ const graphemeSegmenter =
  * Cuts `text` so its UTF-16 length is at most `maxUnits`, never splitting a
  * grapheme cluster (surrogate pairs, ZWJ sequences, flags, combining marks).
  */
+// text を UTF-16 で maxUnits 以下に切り詰める。
+// サロゲートペアや ZWJ で結んだ文字、国旗、結合文字などの書記素クラスターは分割しない。
 function truncateToUnits(text: string, maxUnits: number): string {
   if (text.length <= maxUnits) {
     return text;
@@ -64,8 +73,10 @@ function truncateToUnits(text: string, maxUnits: number): string {
 function sanitizeSessionName(raw: string): string {
   const cleaned = raw
     // First, so \uFEFF, \x0B and \x0C are removed rather than turned into spaces.
+    // U+FEFF、U+000B、U+000C を空白に変えず取り除くため、先にこの処理を行う。
     .replace(INVISIBLE_OR_CONTROL_RE, '')
     // Then tabs and newlines become one space, so words are never glued together.
+    // 次にタブと改行を１つの空白にまとめ、前後の単語がつながらないようにする。
     .replace(/\s+/g, ' ')
     .trim();
   return truncateToUnits(cleaned, SESSION_NAME_MAX_UNITS).trim();
@@ -84,6 +95,9 @@ async function generateSessionName(
   // and ACP leave `messages` undefined, and per the startup-form convention
   // those surfaces do not inherit generation until they are evaluated
   // separately. A surface that starts populating `messages` turns this on.
+  // コマンドに会話を渡すのはローカル TUI だけ。
+  // -p、SDK の stream-json、ACP では messages は undefined のため、各起動形式を個別に評価するまで名前の自動生成を適用しない。
+  // messages を渡すようになった形式では自動生成が有効になる。
   if (context.messages === undefined) {
     return {
       result: errorResult(`Name generation is not available here. ${USAGE}`),
@@ -103,6 +117,7 @@ async function generateSessionName(
   const titleBefore = config.topicState.getTopic();
 
   // Safe-concurrent commands skip the processing indicator, so say something.
+  // 並行実行してよいコマンドでは処理中の表示が出ないため、進行中であることを別途知らせる。
   context.ui.addItem(
     { type: MessageType.INFO, text: 'Generating a session name…' },
     Date.now(),
@@ -112,6 +127,8 @@ async function generateSessionName(
 
   // Esc cannot reach a safe-concurrent command, so the timeout is the only
   // abort. `context.abortSignal` is only supplied by surfaces gated off above.
+  // 並行実行してよいコマンドには Esc が届かないため、中断はタイムアウトで行う。
+  // context.abortSignal が渡される形式は上の判定で除外済み。
   const signal = AbortSignal.timeout(RENAME_GENERATE_TIMEOUT_MS);
   const title = await sessionIdContext.run(sessionId, () =>
     service.generateTitle({
@@ -163,6 +180,8 @@ export const renameCommand: SlashCommand = {
   // transcript metadata), so it is safe to run while the agent is responding.
   // The no-argument path waits on a model call; it guards against a newer
   // rename or a session switch landing in the meantime.
+  // タイトルはローカルのトピック状態とトランスクリプトのメタデータに順番に書き込むため、エージェントの応答中にも安全に保存できる。
+  // 引数なしの場合はモデルから名前が返るまで待つので、その間に行われた別の改名やセッションの切り替えを確認してから反映する。
   isSafeConcurrent: true,
   action: async (
     context: CommandContext,

@@ -4,6 +4,13 @@
 //! compiled into the bounded artifact embedded by [`crate::theme_artifact`].
 //! This module owns transport-neutral state, session colors, and the shared
 //! runtime float transform. It does not parse Lottie at runtime.
+//!
+//! カーソルテーマに共通する操作の意味付けと、`cua.default` の実行時パラメーター。
+//!
+//! 既定の絵柄の原本はリポジトリに含めた dotLottie アーカイブである。
+//! コンパイルして制限付き形式の成果物とし、[`crate::theme_artifact`] が埋め込む。
+//! このモジュールは通信方式に依存しない状態、セッションの色、実行時に共用する
+//! 浮遊アニメーションの変換を担当する。実行時に Lottie 自体を解析することはない。
 
 use serde::{Deserialize, Serialize};
 
@@ -38,6 +45,12 @@ const SESSION_CURSOR_FILLS: &[[u8; 4]] = &[
 /// The anonymous/default cursor keeps the original Cua blue. Named sessions
 /// hash into the former multi-cursor palette so concurrent runs are visually
 /// distinct without accepting an agent-controlled styling argument.
+///
+/// セッションが所有する一つのカーソルの、安定した塗り色を返す。
+///
+/// 匿名または既定のカーソルには元の Cua ブルーを使う。名前付きセッションは
+/// ハッシュで従来の複数カーソル用パレットに割り当てる。エージェントから
+/// スタイルを指定する引数を受け取らず、同時に動くセッションを見分けられる。
 pub fn session_fill_rgba(session_id: &str) -> [u8; 4] {
     if session_id.is_empty() || session_id == "default" {
         return DEFAULT_CURSOR_FILL;
@@ -86,6 +99,9 @@ pub struct CursorVisualState {
     pub elapsed_secs: f64,
     /// Grace period remaining after a short tool call ends, so observe/key
     /// cues remain visible for at least one rendered frame.
+    ///
+    /// 短いツール呼び出しが終わってから表示を残す猶予時間。観測やキー操作を
+    /// 示す印が、少なくとも 1 フレームは描画されるようにする。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ending_secs: Option<f64>,
     pub reduced_motion: ReducedMotion,
@@ -199,6 +215,12 @@ pub(crate) fn shared_float_motion(visual: &CursorVisualState) -> (f32, f32, f32)
 /// `anchor_x/y` is the existing overlay's cursor centre. The Lottie canvas is
 /// centred there so the established click offset and path physics remain
 /// unchanged. `heading` rotates the artwork around the canvas centre.
+///
+/// 組み込みの actions-v2 テーマを 1 フレーム描画する。
+///
+/// `anchor_x/y` は既存オーバーレイのカーソルの中心。Lottie の
+/// キャンバスをそこに揃え、従来のクリックオフセットと経路の物理計算を
+/// 維持する。`heading` の角度でキャンバスの中心を軸に絵柄を回す。
 pub fn paint_default_theme(
     pm: &mut tiny_skia::Pixmap,
     visual: &CursorVisualState,

@@ -74,6 +74,10 @@ describe('tools.disabled entries that name no tool (#15752)', () => {
   it('leaves a tool on a configured MCP server alone', () => {
     // A disabled MCP tool does not register either, so the registry cannot
     // confirm the name; a configured server is as close as this can get.
+    //
+    // 日本語
+    // 無効化した MCP ツールは登録されないので、レジストリで
+    // 名前の実在は確認できません。ここで確認できるのはサーバーが設定済みかどうかまでです。
     const config = makeConfig({
       disabled: ['mcp__github__create_issue'],
       mcpServers: { github: { command: 'npx' } },

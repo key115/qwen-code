@@ -20,6 +20,9 @@ import TerminalFocusContext from '../components/TerminalFocusContext.js';
  *
  * @returns true if the terminal is focused (or focus state is unknown)
  */
+// 端末にフォーカスがあるかを確認するフック。
+// DECSET 1004 により端末が獲得・喪失時に送るシーケンスは Ink が自動処理し、useInput には流さない。
+// フォーカス中、または状態が不明なら true を返す。
 export function useTerminalFocus(): boolean {
   const { isTerminalFocused } = useContext(TerminalFocusContext);
   return isTerminalFocused;

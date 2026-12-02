@@ -8,6 +8,17 @@
 //! - xwd/scrot/import for window screenshots
 //!
 //! Only X11 is supported, including X11 applications running under XWayland.
+//!
+//! cua-driver-rs の Linux 用バックエンド。
+//!
+//! Linux でバックグラウンド操作を提供するため、以下の仕組みを使う。
+//! - プロセスの列挙には /proc ファイルシステムを使う。
+//! - ウィンドウの列挙には X11 の _NET_CLIENT_LIST を使う。
+//! - フォーカスを奪わずマウス・キーボード入力を背面へ送るには、X11 の XSendEvent を使う。
+//! - アクセシビリティツリーは AT-SPI の D-Bus プロトコルで取得する（子プロセスのブリッジ経由）。
+//! - ウィンドウのスクリーンショットには xwd/scrot/import を使う。
+//!
+//! 対応するのは X11 のみで、XWayland 上で動く X11 アプリケーションも含む。
 
 use cua_driver_core::tool::ToolRegistry;
 
@@ -59,6 +70,8 @@ pub mod recording_hooks;
 
 // `terminal` is OS-independent (pure string matching + a thin x11 hook).
 // Keeping it un-gated lets the unit tests run on any host.
+// `terminal` は文字列の照合と薄い x11 フックのみで、OS に依存しない。
+// 条件付きビルドの対象から外すことで、どのホストでも単体テストが動く。
 pub mod terminal;
 
 #[cfg(target_os = "linux")]
@@ -71,6 +84,11 @@ pub mod session_bus;
 /// are unit-testable without the process-global env / `OnceLock` cache.
 /// `wsl_env` mirrors `$WSL_DISTRO_NAME`/`$WSL_INTEROP` being set; `osrelease`
 /// is the `/proc/sys/kernel/osrelease` contents.
+///
+/// WSL を判定する純粋関数。プロセス全体の環境や `OnceLock` のキャッシュを
+/// 使わず両方の分岐を単体テストできるよう、[`is_wsl`] から切り出した。
+/// `wsl_env` は `$WSL_DISTRO_NAME` または `$WSL_INTEROP` の設定有無、
+/// `osrelease` は `/proc/sys/kernel/osrelease` の内容を表す。
 fn detect_wsl(wsl_env_set: bool, osrelease: Option<&str>) -> bool {
     if wsl_env_set {
         return true;
@@ -87,6 +105,11 @@ fn detect_wsl(wsl_env_set: bool, osrelease: Option<&str>) -> bool {
 /// WSL leaks its identity through the kernel release string ("microsoft" /
 /// "WSL") and `/proc/sys/kernel/osrelease`. Cheap, side-effect-free, cached
 /// after the first probe.
+///
+/// プロセスが WSL（Windows Subsystem for Linux）上で動く場合は true。
+/// カーネルのリリース文字列と `/proc/sys/kernel/osrelease` の
+/// 中の「microsoft」または「WSL」が手掛かりになる。低コストで
+/// 副作用がなく、初回の判定後は結果をキャッシュする。
 pub fn is_wsl() -> bool {
     use std::sync::OnceLock;
     static IS_WSL: OnceLock<bool> = OnceLock::new();
@@ -99,6 +122,8 @@ pub fn is_wsl() -> bool {
 }
 
 /// Actionable display diagnostic shared by capture and input failures.
+///
+/// キャプチャと入力の失敗時に共通で使う、次の対処が分かるディスプレイ診断。
 pub fn no_display_hint() -> String {
     if std::env::var_os("DISPLAY").is_none() {
         " — only X11 is supported. Set DISPLAY and XAUTHORITY for an X server or run the target application under XWayland.".to_owned()
@@ -128,6 +153,11 @@ pub fn register_tools() -> ToolRegistry {
 /// the regular `screenshot` tool is replaced by a window-scoped variant
 /// (pid + window_id required, JPEG @ 85%, text note pointing at pixel
 /// tools). See `tools::impl_::ScreenshotCompatTool`.
+///
+/// `compat=true` で Claude Code のコンピューター操作互換モードを
+/// 有効にし、通常の `screenshot` をウィンドウ単位のツールに置き換える。
+/// pid と window_id が必須で、品質 85% の JPEG と、ピクセル操作ツールの
+/// 案内を返す。`tools::impl_::ScreenshotCompatTool` を参照。
 pub fn register_tools_with_cursor(cfg: cursor_overlay::CursorConfig, compat: bool) -> ToolRegistry {
     register_tools_with_cursor_and_provider(None, cfg, compat)
 }
@@ -151,6 +181,7 @@ mod display_detection_tests {
     #[test]
     fn wsl_env_var_short_circuits() {
         // $WSL_DISTRO_NAME / $WSL_INTEROP present → WSL regardless of osrelease.
+        // $WSL_DISTRO_NAME または $WSL_INTEROP があれば、osrelease の値にかかわらず WSL。
         assert!(detect_wsl(true, None));
         assert!(detect_wsl(true, Some("6.1.0-generic")));
     }
@@ -158,12 +189,14 @@ mod display_detection_tests {
     #[test]
     fn wsl2_osrelease_microsoft_tag_detected() {
         // Real WSL2 kernel release string (verified live on a WSL2 box).
+        // WSL2 の実機で確認したカーネルのリリース文字列。
         assert!(detect_wsl(false, Some("6.18.33.1-microsoft-standard-WSL2")));
     }
 
     #[test]
     fn wsl1_osrelease_microsoft_tag_detected() {
         // WSL1 kernels also carry the Microsoft tag, mixed-case.
+        // WSL1 のカーネルにも、大文字・小文字が混在した Microsoft のタグが入る。
         assert!(detect_wsl(false, Some("4.4.0-19041-Microsoft")));
     }
 

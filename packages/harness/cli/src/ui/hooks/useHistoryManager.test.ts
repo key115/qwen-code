@@ -21,7 +21,7 @@ describe('useHistoryManager', () => {
     const { result } = await renderHook(() => useHistory());
     const timestamp = Date.now();
     const itemData: Omit<HistoryItem, 'id'> = {
-      type: 'user', // Replaced HistoryItemType.User
+      type: 'user', // Replaced HistoryItemType.User （以前の HistoryItemType.User に代わる値。）
       text: 'Hello',
     };
 
@@ -37,6 +37,7 @@ describe('useHistoryManager', () => {
       }),
     );
     // Basic check that ID incorporates timestamp
+    // ID にタイムスタンプが含まれることを確認します。
     expect(result.current.history[0].id).toBeGreaterThanOrEqual(timestamp);
   });
 
@@ -66,6 +67,7 @@ describe('useHistoryManager', () => {
     act(() => {
       id1 = result.current.addItem(itemData, timestamp);
       // Try to add with a smaller timestamp
+      // より小さいタイムスタンプを指定して追加します。
       id2 = result.current.addItem(itemData, timestamp - 500);
     });
 
@@ -83,6 +85,7 @@ describe('useHistoryManager', () => {
     let newId!: number;
     act(() => {
       // Try to add with a timestamp smaller than the highest existing ID
+      // 既存の最大 ID より小さいタイムスタンプを指定して追加します。
       newId = result.current.addItem({ type: 'info', text: 'New' }, 2000);
     });
 
@@ -109,11 +112,11 @@ describe('useHistoryManager', () => {
     const { result } = await renderHook(() => useHistory());
     const timestamp = Date.now();
     const itemData1: Omit<HistoryItem, 'id'> = {
-      type: 'user', // Replaced HistoryItemType.User
+      type: 'user', // Replaced HistoryItemType.User （以前の HistoryItemType.User に代わる値。）
       text: 'First',
     };
     const itemData2: Omit<HistoryItem, 'id'> = {
-      type: 'gemini', // Replaced HistoryItemType.Gemini
+      type: 'gemini', // Replaced HistoryItemType.Gemini （以前の HistoryItemType.Gemini に代わる値。）
       text: 'Second',
     };
 
@@ -130,6 +133,7 @@ describe('useHistoryManager', () => {
     expect(result.current.history[0].id).toEqual(id1);
     expect(result.current.history[1].id).toEqual(id2);
     // IDs should be sequential based on the counter
+    // カウンターに従って連番の ID が割り当てられるはずです。
     expect(id2).toBeGreaterThan(id1);
   });
 
@@ -137,7 +141,7 @@ describe('useHistoryManager', () => {
     const { result } = await renderHook(() => useHistory());
     const timestamp = Date.now();
     const initialItem: Omit<HistoryItem, 'id'> = {
-      type: 'gemini', // Replaced HistoryItemType.Gemini
+      type: 'gemini', // Replaced HistoryItemType.Gemini （以前の HistoryItemType.Gemini に代わる値。）
       text: 'Initial content',
     };
     let itemId!: number;
@@ -163,7 +167,7 @@ describe('useHistoryManager', () => {
     const { result } = await renderHook(() => useHistory());
     const timestamp = Date.now();
     const itemData: Omit<HistoryItem, 'id'> = {
-      type: 'user', // Replaced HistoryItemType.User
+      type: 'user', // Replaced HistoryItemType.User （以前の HistoryItemType.User に代わる値。）
       text: 'Hello',
     };
 
@@ -171,10 +175,10 @@ describe('useHistoryManager', () => {
       result.current.addItem(itemData, timestamp);
     });
 
-    const originalHistory = [...result.current.history]; // Clone before update attempt
+    const originalHistory = [...result.current.history]; // Clone before update attempt（更新を試す前に複製します。）
 
     act(() => {
-      result.current.updateItem(99999, { text: 'Should not apply' }); // Nonexistent ID
+      result.current.updateItem(99999, { text: 'Should not apply' }); // Nonexistent ID（存在しない ID を指定します。）
     });
 
     expect(result.current.history).toEqual(originalHistory);
@@ -184,11 +188,11 @@ describe('useHistoryManager', () => {
     const { result } = await renderHook(() => useHistory());
     const timestamp = Date.now();
     const itemData1: Omit<HistoryItem, 'id'> = {
-      type: 'user', // Replaced HistoryItemType.User
+      type: 'user', // Replaced HistoryItemType.User （以前の HistoryItemType.User に代わる値。）
       text: 'First',
     };
     const itemData2: Omit<HistoryItem, 'id'> = {
-      type: 'gemini', // Replaced HistoryItemType.Gemini
+      type: 'gemini', // Replaced HistoryItemType.Gemini （以前の HistoryItemType.Gemini に代わる値。）
       text: 'Second',
     };
 
@@ -210,25 +214,25 @@ describe('useHistoryManager', () => {
     const { result } = await renderHook(() => useHistory());
     const timestamp = Date.now();
     const itemData1: Omit<HistoryItem, 'id'> = {
-      type: 'user', // Replaced HistoryItemType.User
+      type: 'user', // Replaced HistoryItemType.User （以前の HistoryItemType.User に代わる値。）
       text: 'Duplicate message',
     };
     const itemData2: Omit<HistoryItem, 'id'> = {
-      type: 'user', // Replaced HistoryItemType.User
+      type: 'user', // Replaced HistoryItemType.User （以前の HistoryItemType.User に代わる値。）
       text: 'Duplicate message',
     };
     const itemData3: Omit<HistoryItem, 'id'> = {
-      type: 'gemini', // Replaced HistoryItemType.Gemini
+      type: 'gemini', // Replaced HistoryItemType.Gemini （以前の HistoryItemType.Gemini に代わる値。）
       text: 'Gemini response',
     };
     const itemData4: Omit<HistoryItem, 'id'> = {
-      type: 'user', // Replaced HistoryItemType.User
+      type: 'user', // Replaced HistoryItemType.User （以前の HistoryItemType.User に代わる値。）
       text: 'Another user message',
     };
 
     act(() => {
       result.current.addItem(itemData1, timestamp);
-      result.current.addItem(itemData2, timestamp + 1); // Same text, different timestamp
+      result.current.addItem(itemData2, timestamp + 1); // Same text, different timestamp（同じテキストに異なるタイムスタンプを指定します。）
       result.current.addItem(itemData3, timestamp + 2);
       result.current.addItem(itemData4, timestamp + 3);
     });
@@ -243,16 +247,16 @@ describe('useHistoryManager', () => {
     const { result } = await renderHook(() => useHistory());
     const timestamp = Date.now();
     const itemData1: Omit<HistoryItem, 'id'> = {
-      type: 'user', // Replaced HistoryItemType.User
+      type: 'user', // Replaced HistoryItemType.User （以前の HistoryItemType.User に代わる値。）
       text: 'Message 1',
     };
     const itemData2: Omit<HistoryItem, 'id'> = {
-      type: 'gemini', // Replaced HistoryItemType.Gemini
+      type: 'gemini', // Replaced HistoryItemType.Gemini （以前の HistoryItemType.Gemini に代わる値。）
       text: 'Gemini response',
     };
     const itemData3: Omit<HistoryItem, 'id'> = {
-      type: 'user', // Replaced HistoryItemType.User
-      text: 'Message 1', // Duplicate text, but not consecutive
+      type: 'user', // Replaced HistoryItemType.User （以前の HistoryItemType.User に代わる値。）
+      text: 'Message 1', // Duplicate text, but not consecutive（間に別の項目を挟んで同じテキストを追加します。）
     };
 
     act(() => {
@@ -282,6 +286,7 @@ describe('useHistoryManager', () => {
 
     expect(result.current.history).toHaveLength(1);
     // ID should be >= before (since baseTimestamp defaults to Date.now())
+    // baseTimestamp の既定値は Date.now() なので、ID は before 以上になるはずです。
     expect(result.current.history[0].id).toBeGreaterThanOrEqual(before);
     expect(result.current.history[0].id).toBeLessThanOrEqual(after + 1);
   });

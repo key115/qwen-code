@@ -32,6 +32,17 @@
 // A commit between the moments is detected and disclosed. The audit these hunks feed is a disclosure that changes no
 // verdict, so a stated scope is the proportionate answer — a per-run probe of
 // every way git can hide an edit is an enumeration with no last entry.
+// qwen review fix-delta は --fix が実際に変更した部分を差分として出し、ステップ 6B の修正監査に渡す。
+// ローカルの作業ツリーには利用者の未コミットの変更がすでにあり、その上に修正担当者が変更を加えるため、編集後の git diff HEAD では両者を区別できない。
+// 最初の edit 前と最後の edit 後という、同じ作業ツリーの 2 時点を比較するために、最初の状態を記録してから現在との差分を求める。
+// 使い捨てのインデックスを初期化し、作業ツリーを add -A して write-tree で Git のツリーオブジェクトにする。
+// 利用者のインデックスには書き込まず、複数ワークツリーやセッションで共有する stash も操作せず、チェックアウトやリセットも行わない。
+// レビュー後に残るのは git stash create と同じく参照されないツリーオブジェクトだけである。
+// ハンクの範囲は実行ごとの完全性を保証するのでなく、固定の FIX_DELTA_SCOPE を毎回の --since で示す。
+// このリポジトリで HEAD が追跡するファイルと無視規則に該当しないその他のファイルを記録する。
+// サブモジュールや入れ子のリポジトリ内、HEAD が追跡しない gitignore 対象、レビュー自身の命名規則に該当するパスは範囲外で、内容は Git が格納する形式で表す。
+// 2 時点間のコミットは検出して知らせる。
+// 監査結果は元の判定を変えない補足情報であり、Git が編集を隠しうるすべてのケースを各回で列挙する代わりに、対象範囲を明示する。
 
 import type { CommandModule } from 'yargs';
 import {
@@ -47,10 +58,14 @@ import { git, gitOpt, gitRaw, gitWithEnv } from './lib/git.js';
 import { inertPath, repoRelativeOf } from './lib/paths.js';
 
 /** What `--snapshot` writes and `--since` reads back. */
+// --snapshot で書き込み、--since で読み戻す記録。
 export interface FixSnapshot {
   /** The repository root the tree was taken in — a snapshot is not portable. */
+  // ツリーの取得元となるリポジトリルート。
+  // スナップショットを別のリポジトリには持ち込めない。
   root: string;
   /** The tree object recording the working tree at snapshot time. */
+  // スナップショット時点の作業ツリーを記録するツリーオブジェクト。
   tree: string;
   /**
    * The commit the capture was seeded from, or null under an unborn HEAD.
@@ -59,6 +74,11 @@ export interface FixSnapshot {
    * commit between the moments moves nothing in a comparison seeded from the
    * snapshot's own tree, so it is disclosed instead.
    */
+  // 取得時の起点にしたコミット。
+  // HEAD にまだコミットがなければ null。
+  // 一度だけ読み、起点と記録に同じ値を使って別の時点を指さないようにする。
+  // --since はこの値とその時点の HEAD を比較する。
+  // 間にコミットがあってもスナップショット自身を起点とする比較は変わらないので、その事実を別に知らせる。
   head: string | null;
 }
 
@@ -73,6 +93,10 @@ export interface FixSnapshot {
  * under the directory it was run from, which is the repository root in the
  * common case and a subdirectory otherwise.
  */
+// .qwen/tmp の下でレビュー処理自身が 2 時点の間に書くものを、名前のパターンで識別する。
+// 計画や -prompts ディレクトリを含む qwen-review-{target}-* の補助ファイル、ファイル対象の file-review-{file}-*、ワークツリーの review-pr-* が対象。
+// ディレクトリ全体を外さず名前で選ぶため、.qwen の他の場所にある利用者のファイルやその修正はレビュー対象に残る。
+// 通常はルートだがサブディレクトリからもレビューを実行できるので、どの深さでも一致させる。
 export const FIX_DELTA_EXCLUDES = [
   '.qwen/tmp/qwen-review-*',
   '.qwen/tmp/review-pr-*',
@@ -84,6 +108,9 @@ export const FIX_DELTA_EXCLUDES = [
  * audit's reader sees the scope beside the result. Exported for the tests
  * that pin it; the skill relays it under the Fix audit heading.
  */
+// ハンクに含められるものと対象外のもの。
+// 各 --since 実行で結果のそばに表示し、監査を読む人に範囲を伝える。
+// テストから確認できるようエクスポートし、スキルは「Fix audit」の見出しの下に示す。
 export const FIX_DELTA_SCOPE =
   'fix-delta: scope — the hunks hold what `git add -A` records in this ' +
   'repository: the files HEAD tracks, and every other file no ignore rule ' +
@@ -103,6 +130,9 @@ export const FIX_DELTA_SCOPE =
  * leaves no literal part, so an ignore rule over `.qwen/` or `tmp/` never
  * makes `add` refuse them.
  */
+// 両方の取得処理が共有する命名パターンによる除外。
+// ディレクトリ自体とその内容の両形式が必要で、X だけでは X に一致したディレクトリ配下が残る（実測で qwen-review-x-prompts/c.md が該当した）。
+// ** で始めればリテラルの接頭辞がなく、.qwen/ や tmp/ に無視ルールがあっても add は拒否しない。
 const FAMILY_EXCLUDES = FIX_DELTA_EXCLUDES.flatMap((p) => [
   `:(glob,exclude)**/${p}`,
   `:(glob,exclude)**/${p}/**`,
@@ -117,6 +147,11 @@ const FAMILY_EXCLUDES = FIX_DELTA_EXCLUDES.flatMap((p) => [
  * ignored path, a negative item included, and `diff-tree` has no such rule.
  * A side file both trees happen to record is simply not compared.
  */
+// コマンド自身の --out と --since の記録がリポジトリ内にある場合、差分からパスをリテラル指定で除く。
+// 規定の命名パターン外を利用者が選んでもハンクに混ぜない。
+// 除外は比較だけに適用する。
+// add は否定指定も含め、pathspec のリテラル部分が無視対象だとエラーで拒否するが、diff-tree にその制限はない。
+// 両時点で記録された補助ファイルも、比較だけを省けばよい。
 function sideFileExcludes(
   root: string,
   sideFiles: Array<string | undefined>,
@@ -137,6 +172,10 @@ function sideFileExcludes(
  * capture treats as tracked: an ignored path the seed holds is re-hashed from
  * disk like any tracked file.
  */
+// root の作業ツリーをツリーオブジェクトとして記録し、SHA を返す。
+// コミットまたはツリーの seed を起点とする使い捨てインデックスを使う。
+// null なら空から始め、利用者のインデックスには触れない。
+// 追跡済みの判定は起点で決まるため、そこに含まれるパスは無視規則に一致していても他の追跡ファイルと同様にディスクから再ハッシュする。
 export function snapshotWorkingTree(
   root: string,
   seed: string | null,
@@ -145,6 +184,8 @@ export function snapshotWorkingTree(
   // Under the git dir, never the system temp dir: a TMPDIR inside the
   // working tree (a sandbox that points it there) put the throwaway index
   // itself into the capture, and an untouched tree read as changed.
+  // 一時インデックスはシステムの一時ディレクトリではなく Git の管理ディレクトリ内に置く。
+  // サンドボックスが TMPDIR を作業ツリー内に置く場合、一時インデックス自身が取得対象に入り、未変更のツリーにも変更ありと出ていたためである。
   const scratch = mkdtempSync(
     join(git('-C', root, 'rev-parse', '--absolute-git-dir'), 'qwen-fix-delta-'),
   );
@@ -162,6 +203,9 @@ export function snapshotWorkingTree(
       // prints its own conversion warning (the stored blob is the same
       // either way), and a nested repository's multi-line advice buries
       // the one-line warning beside it.
+      // 取りまとめ役へ渡す標準エラー出力は必要な内容に絞る。
+      // 新しいインデックスでは全ファイルを再ハッシュし、core.autocrlf 有効時には LF の各ファイルについて、保存される blob が変わらなくても変換警告が出る。
+      // また入れ子のリポジトリに関する複数行の案内で、本当に伝えるべき 1 行の警告が埋もれることがある。
       '-c',
       'core.safecrlf=false',
       '-c',
@@ -172,6 +216,8 @@ export function snapshotWorkingTree(
       '-A',
       // A sparse checkout's cone does not bound what the audit covers: an
       // untracked file outside it made `add` refuse the whole capture.
+      // スパースチェックアウトのコーンは監査範囲の境界ではない。
+      // コーン外に未追跡ファイルがあると add が取得全体を拒否することがあった。
       '--sparse',
       '--',
       '.',
@@ -184,6 +230,8 @@ export function snapshotWorkingTree(
 }
 
 /** HEAD as a commit sha, or null when it is unborn. */
+// HEAD のコミット SHA。
+// 最初のコミット前なら null。
 function headCommit(root: string): string | null {
   return gitOpt(
     '-C',
@@ -206,6 +254,8 @@ export interface FixDeltaArgs {
 export function runFixDelta(args: FixDeltaArgs): void {
   // Presence, not truthiness: yargs parses a bare `--since` as the empty
   // string, and `--snapshot --since` must not run in snapshot mode.
+  // 値の真偽でなくオプションの存在で判定する。
+  // yargs は値なしの --since を空文字列にするため、--snapshot --since がスナップショットモードに入ってはならない。
   if (args.snapshot === (args.since !== undefined)) {
     throw new Error(
       'fix-delta: pass exactly one of --snapshot (record the tree before the ' +
@@ -273,6 +323,8 @@ export function runFixDelta(args: FixDeltaArgs): void {
   // Seeded from the snapshot's own tree, never from HEAD now: the two
   // captures then differ only by what is on disk, and whatever the first
   // one tracked (an ignored path HEAD held included) the second re-hashes.
+  // 今回の HEAD でなくスナップショット自身のツリーを起点とする。
+  // これで両時点の違いはディスク上の状態に限られ、最初に追跡したパスは、HEAD が追跡していた無視対象も含めて 2 回目に再ハッシュする。
   const now = snapshotWorkingTree(root, snapshot.tree, FAMILY_EXCLUDES);
   const headNow = headCommit(root);
   const range = [
@@ -294,6 +346,8 @@ export function runFixDelta(args: FixDeltaArgs): void {
           // Plumbing: no user `diff.*` setting (external driver, textconv,
           // prefixes, color) applies, so the patch is git's own. Non-ASCII
           // names stay readable for the auditor instead of octal-quoted.
+          // Git の内部向けコマンドで比較し、利用者の diff.* 設定（外部ドライバー、textconv、接頭辞、色）を適用せず、Git 自身のパッチを出す。
+          // 非 ASCII の名前も 8 進数の引用にせず、監査者が読める形を保つ。
           'diff-tree',
           '-r',
           '-p',

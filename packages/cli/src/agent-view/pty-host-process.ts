@@ -36,6 +36,9 @@ export const INTERNAL_AGENT_VIEW_PTY_HOST_ARG =
   '--internal-agent-view-pty-host';
 
 // Wall budget ≈ 15 s once per-probe request timeouts are counted.
+//
+// 日本語
+// 各確認リクエストのタイムアウトを含め、実時間で約 15 秒を使える。
 const HOST_READY_RETRIES = 50;
 const CONNECT_HOST_READY_RETRIES = 10;
 const HOST_READY_DELAY_MS = 50;
@@ -46,6 +49,10 @@ const UNIX_SOCKET_PATH_LIMIT = 100;
 const MAX_PTY_HOST_REQUEST_LINE_BYTES = 1024 * 1024;
 // JSON escaping inflates control bytes up to 6x, so a full 1 MiB
 // retained ring can serialize to ~6 MiB; keep the wire cap above that.
+//
+// 日本語
+// JSON のエスケープで制御バイトは最大 6 倍に膨らむ。保持用のリングバッファーが
+// 1 MiB まで埋まるとシリアル化後は約 6 MiB になるため、通信の上限はそれより大きくする。
 const MAX_PTY_HOST_RESPONSE_LINE_BYTES = 8 * 1024 * 1024;
 const ALLOWED_KILL_SIGNALS = new Set<NodeJS.Signals>([
   'SIGINT',
@@ -339,6 +346,11 @@ function createRemotePtyHostHandle({
           // Only SIGKILL cannot be trapped. Remember that the authenticated
           // RPC landed, but keep polling until the endpoint disappears so a
           // replacement cannot race the old host's socket teardown.
+          //
+          // 日本語
+          // 捕捉できないのは SIGKILL だけ。認証済み RPC が届いたことは記録しつつ、
+          // エンドポイントが消えるまでポーリングを続ける。
+          // これにより、後継ホストの起動と旧ホストのソケットの後片付けが競合しない。
           if (!child && allowedSignal === 'SIGKILL') {
             exitTracker.markKillConfirmed?.();
           }
@@ -530,6 +542,10 @@ export function getAgentViewPtyHostSocketPath(
   if (lengthFallback) {
     // Both fallback directories failed the availability check; fail fast
     // instead of spawning a host that can never bind its socket.
+    //
+    // 日本語
+    // 代替ディレクトリはどちらも利用できなかった。ソケットをバインドできない
+    // ホストを起動する前に、ここで失敗として返す。
     throw new Error(
       'Agent View PTY host socket fallback directories are not writable.',
     );
@@ -669,6 +685,10 @@ export function createAgentViewPtyHostServer(
     });
     // Byte-transparent framing: only the request line is decoded, so
     // coalesced keystrokes after an attach request reach the worker verbatim.
+    //
+    // 日本語
+    // バイト列をそのまま通すフレーミング。リクエスト行だけをデコードするため、
+    // 接続リクエストと同時に受信したキー入力もそのままワーカーに届く。
     let buffer: Buffer = Buffer.alloc(0);
     socket.on('data', (chunk: Buffer) => {
       buffer = buffer.length === 0 ? chunk : Buffer.concat([buffer, chunk]);
@@ -725,11 +745,18 @@ export function createAgentViewPtyHostServer(
           // lockfile between its O_EXCL create and the pid write. Re-verify
           // lock ownership now and fail closed when displaced, so at most one
           // host serves the socket.
+          //
+          // 日本語
+          // 古いロックの回収は競合し得る。2 つのプロセスがどちらも古いロックを
+          // 削除して先に進めるうえ、このプロセスが O_EXCL で作成してから PID を
+          // 書くまでに、別のプロセスがロックファイルを回収する可能性もある。
+          // ここでロックの所有者を再確認し、所有権を失っていれば起動を打ち切る。
+          // これにより、ソケットを提供するホストは最大 1 つになる。
           const lockContent = await fs
             .readFile(`${socketPath}.lock`, 'utf8')
             .catch(() => '');
           if (lockContent !== String(process.pid)) {
-            releaseLock = undefined; // the lock no longer belongs to us
+            releaseLock = undefined; // the lock no longer belongs to us（ロックはすでにこのプロセスの所有物ではない。）
             for (const socket of openSockets) {
               socket.destroy();
             }
@@ -833,6 +860,9 @@ async function respondToHostLine(
       );
       if (leftover.length > 0) {
         // Forward keystrokes that were coalesced with the attach request.
+        //
+        // 日本語
+        // 接続リクエストと同時に受信したキー入力を転送する。
         host.write(leftover);
       }
       await bridgeAgentViewTerminal({
@@ -895,6 +925,12 @@ async function handleHostRequest(
       // outside ALLOWED_KILL_SIGNALS and is commonly ignored (nohup-style
       // workers), so kill and shutdown would disagree on whether the worker
       // dies.
+      //
+      // 日本語
+      // 既定のシグナルは SIGTERM。POSIX 上で node-pty が既定で送る SIGHUP は
+      // ALLOWED_KILL_SIGNALS に含まれず、nohup で動くワーカーなどには無視されやすい。
+      // SIGHUP を使うと、kill と shutdown でワーカーが実際に終了するかどうかが
+      // 一致しなくなる。
       host.kill(signalParam(request.params) ?? 'SIGTERM');
       return { killed: true };
     case 'shutdown':
@@ -921,11 +957,19 @@ async function shutdownHost(
   // A TERM-resistant worker (e.g. `trap '' TERM`) would otherwise keep
   // host.exited pending forever: the host process would never exit and its
   // socket lock would block every future launch of the session.
+  //
+  // 日本語
+  // この処置がなければ、TERM を無視するワーカー（例は `trap '' TERM`）のために
+  // ホストプロセスが終了せず、host.exited がいつまでも保留される。
+  // ソケットのロックが残り、そのセッションを以後起動できなくなる。
   const timer = setTimeout(() => {
     try {
       host.kill('SIGKILL');
     } catch {
       // The worker exited between the grace deadline and this kill.
+      //
+      // 日本語
+      // 猶予期限を過ぎてから kill を呼ぶまでの間にワーカーが終了した。
     }
   }, graceMs);
   timer.unref?.();
@@ -997,6 +1041,10 @@ async function waitForPtyHost(
   const requestTimeoutMs = options.requestTimeoutMs ?? 5000;
   // Model the deadline as a wall-clock budget covering each probe's delay
   // and request timeout, so slow probes cannot silently exhaust retries.
+  //
+  // 日本語
+  // 期限は各確認の待機時間とリクエストのタイムアウトを含む実時間で管理する。
+  // 応答が遅い確認によって、気づかないうちに再試行回数を使い切ることを防ぐ。
   const deadlineMs =
     Date.now() + retries * (HOST_READY_DELAY_MS + requestTimeoutMs);
   for (let attempt = 0; attempt < retries; attempt++) {
@@ -1034,6 +1082,9 @@ async function waitForPtyHost(
         throw error;
       }
       // Retry until the host socket is ready.
+      //
+      // 日本語
+      // ホストのソケットが利用可能になるまで再試行する。
     }
     await delay(HOST_READY_DELAY_MS, options.signal);
   }
@@ -1048,12 +1099,19 @@ function defaultSpawnPtyHost(
   const argv = buildCurrentQwenCliArgv(args);
   // Route stderr to a per-session file so fail-closed startup errors stay
   // observable; a pipe would tie the detached host's lifetime to ours.
+  //
+  // 日本語
+  // 標準エラーはセッションごとのファイルに送り、安全のため起動を打ち切った原因を確認できるようにする。
+  // パイプで接続すると、切り離したホストの生存期間がこのプロセスに依存してしまう。
   let stderrFd: number | undefined;
   if (stderrLogPath) {
     try {
       stderrFd = openSync(stderrLogPath, 'w', 0o600);
     } catch {
       // Fall back to discarding stderr.
+      //
+      // 日本語
+      // 代替手段として標準エラーを破棄する。
     }
   }
   try {
@@ -1160,6 +1218,11 @@ function errorResponse(
 // A pid lockfile makes the prepare->listen sequence mutually exclusive:
 // canConnect alone is a false-negative-prone liveness oracle, so two
 // concurrent launches could both unlink and bind the same session path.
+//
+// 日本語
+// PID を記録するロックファイルで、準備から待ち受けまでを排他的に実行する。
+// canConnect だけでは稼働中のプロセスを見落とす可能性があるため、
+// 同時に起動した 2 つのプロセスが、同じセッションのパスをそれぞれ削除してバインドしかねない。
 async function acquireSocketPathLock(
   socketPath: string,
 ): Promise<() => Promise<void>> {
@@ -1168,6 +1231,11 @@ async function acquireSocketPathLock(
   // Loop until the O_EXCL create wins or a confirmed-live holder is found:
   // every iteration that continues has just removed a stale lock, so a
   // successful reclaim always earns another create attempt.
+  //
+  // 日本語
+  // O_EXCL での作成に成功するか、稼働中と確認できた所有者が見つかるまで繰り返す。
+  // ループを続ける時点で古いロックを削除できているので、
+  // 回収に成功するたび、もう一度作成を試みる。
   while (true) {
     try {
       await fs.writeFile(lockPath, String(process.pid), { flag: 'wx' });
@@ -1175,6 +1243,11 @@ async function acquireSocketPathLock(
         // Only remove a lock that still belongs to this process: a rival
         // reclaim may have replaced it, and removing the replacement would
         // strip the new owner's lock.
+        //
+        // 日本語
+        // 削除してよいのは、このプロセスがまだ所有しているロックだけ。
+        // 別のプロセスが回収してロックを作り直していた場合、それを削除すると
+        // 新しい所有者のロックを失わせてしまう。
         const current = await fs.readFile(lockPath, 'utf8').catch(() => '');
         if (current === String(process.pid)) {
           await fs.rm(lockPath, { force: true });
@@ -1186,10 +1259,19 @@ async function acquireSocketPathLock(
       const holderPid = Number.parseInt(raw, 10);
       // An empty/non-numeric lock means the writer died before recording its
       // pid; reclaim it the same as a confirmed-dead holder.
+      //
+      // 日本語
+      // ロックが空または数値でなければ、書き込み側は PID を記録する前に終了している。
+      // 所有者の終了を確認できた場合と同じように回収する。
       if (!Number.isInteger(holderPid) || !isProcessAlive(holderPid)) {
         // Re-read right before removing: a concurrent reclaim may have
         // already replaced the stale lock, and removing the replacement
         // would delete the new owner's lock.
+        //
+        // 日本語
+        // 削除の直前に読み直す。並行した回収で古いロックが置き換わっていれば、
+        // そのファイルを削除すると
+        // 新しい所有者のロックまで消してしまう。
         const current = await fs.readFile(lockPath, 'utf8').catch(() => '');
         if (current === raw) {
           await fs.rm(lockPath, { force: true });
@@ -1223,6 +1305,10 @@ async function prepareSocketPath(socketPath: string): Promise<void> {
   if (!(await socketPathExists(socketPath))) return;
   // Fail closed instead of unlinking a live socket: the listening host is
   // detached and untracked, so replacing it would orphan it irrecoverably.
+  //
+  // 日本語
+  // 稼働中のソケットは削除せず、安全のためここで中止する。
+  // 待ち受け中のホストは切り離されて追跡対象外なので、ソケットを置き換えると復旧できなくなる。
   if (await canConnect(socketPath)) {
     const error = new Error(
       `Agent View PTY host socket is already in use: ${socketPath}`,
@@ -1236,6 +1322,10 @@ async function prepareSocketPath(socketPath: string): Promise<void> {
 async function ensurePrivateSocketDirectory(socketDir: string): Promise<void> {
   // lstat (not stat) so a planted symlink at the predictable fallback
   // location cannot redirect the ownership check, chmod, or socket bind.
+  //
+  // 日本語
+  // 予測可能な代替パスにシンボリックリンクが置かれていても、
+  // 所有者の確認、chmod、ソケットのバインドが別のパスに向かないように lstat を使う。
   const stat = await fs.lstat(socketDir);
   if (stat.isSymbolicLink()) {
     throw new Error('Agent View PTY host socket parent must not be a symlink.');
@@ -1291,6 +1381,10 @@ async function removeOwnedSocketPath(socketPath: string): Promise<void> {
   if (!(await socketPathExists(socketPath))) return;
   // A live listener means a replacement host took over the path while this
   // server was shutting down; unlinking would orphan its socket.
+  //
+  // 日本語
+  // 稼働中のリスナーがあれば、このサーバーの終了中に後継ホストがパスを引き継いでいる。
+  // このパスを削除すると後継ホストのソケットに接続できなくなる。
   if (await canConnect(socketPath)) return;
   await removeSocketPath(socketPath);
 }

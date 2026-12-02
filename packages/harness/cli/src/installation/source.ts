@@ -51,6 +51,7 @@ export function getInstallationInfo(
 }
 
 /** One reader may be shared by a product invocation; no global plugin/service instance. */
+// 製品の 1 回の呼び出し内で読み取り器を共有できる。プロセス全体で共有するプラグインやサービスはない。
 export enum PackageManager {
   NPM = 'npm',
   YARN = 'yarn',
@@ -85,9 +86,17 @@ export function createInstallationSource(identity: InstallationIdentity) {
    *   1. Next to the executable (standalone binary: curl-bash, homebrew-cask)
    *   2. Package root relative to the entry script (npm postinstall writes here)
    */
+  // 実行中の実行ファイルまたはスクリプト付近にある `.qwen-install-resource` マーカーを読み取る。
+  // 前後の空白を除いた内容（例："curl-bash"、"homebrew-cask"、"npm"）、または空文字列を返す。
+  // 各インストーラーがこのマーカーを記録する。CLI はマーカーから
+  // 導入方法を判定し、対応する方法で更新できる。
+  // 検索順
+  // 1. 実行ファイルの隣（単体バイナリ：curl-bash、homebrew-cask）。
+  // 2. 起動スクリプトから見たパッケージルート（npm の postinstall がここに書き込む）。
   function readInstallSourceMarker(): string {
     try {
       // 1. Standalone binary: marker next to the executable
+      // 1. 単体バイナリでは実行ファイルの隣にマーカーを置く。
       const execPath = process.execPath;
       const execDir = path.dirname(fs.realpathSync(execPath));
       const execMarker = path.join(execDir, `.${BRAND_CLI_BIN}-install-resource`);
@@ -96,13 +105,15 @@ export function createInstallationSource(identity: InstallationIdentity) {
         if (content) return content;
       } catch {
         // Not found next to executable, try script-relative path
+        // 実行ファイルの隣になければ、スクリプトからの相対パスを試す。
       }
 
       // 2. npm install: marker at package root (two levels up from bundle/qwen.js)
+      // 2. npm での導入時はパッケージルート（bundle/qwen.js から 2 階層上）にマーカーがある。
       const cliPath = process.argv[1];
       if (cliPath) {
         const scriptDir = path.dirname(fs.realpathSync(cliPath));
-        const pkgRoot = path.dirname(scriptDir); // bundle/ -> package root
+        const pkgRoot = path.dirname(scriptDir); // bundle/ -> package root （bundle/ からパッケージルートへ。）
         const scriptMarker = path.join(
           pkgRoot,
           `.${BRAND_CLI_BIN}-install-resource`,
@@ -112,6 +123,7 @@ export function createInstallationSource(identity: InstallationIdentity) {
           if (content) return content;
         } catch {
           // Not found
+          // 見つからなかった。
         }
       }
 
@@ -124,6 +136,7 @@ export function createInstallationSource(identity: InstallationIdentity) {
   const cachedInfoPromises = new Map<string, Promise<InstallationInfo>>();
 
   /** @internal Reset cached result (for testing only). */
+  // 内部用：キャッシュした結果をリセットする（テスト専用）。
   function _resetInstallationInfoCache(): void {
     cachedInfoPromises.clear();
   }
@@ -172,9 +185,12 @@ export function createInstallationSource(identity: InstallationIdentity) {
       }
 
       // Check for standalone binary first (Bun-compiled or Node SEA).
+      // まず単体バイナリ（Bun のコンパイル版または Node SEA）かどうかを調べる。
       if (isStandaloneBinary()) {
         // Unknown install source — cannot route updates without a marker.
         // Manual `qwen update` will prompt the user to reinstall via curl.
+        // 導入元が不明。マーカーがなければ適切な更新方法を決められない。
+        // 手動の `qwen update` は、curl で再インストールするよう案内する。
         return {
           packageManager: PackageManager.UNKNOWN,
           isGlobal: true,
@@ -183,11 +199,13 @@ export function createInstallationSource(identity: InstallationIdentity) {
       }
 
       // Normalize path separators to forward slashes for consistent matching.
+      // パス区切りをスラッシュにそろえ、同じ条件で照合する。
       const cliRealPath = (await realpath(cliPath)).replace(/\\/g, '/');
       const normalizedProjectRoot = projectRoot?.replace(/\\/g, '/');
       const isGit = Boolean(await resolveGitRepositoryLayout(process.cwd()));
 
       // Check for local git clone first
+      // まずローカルの Git クローンかどうかを調べる。
       if (
         isGit &&
         normalizedProjectRoot &&
@@ -195,7 +213,7 @@ export function createInstallationSource(identity: InstallationIdentity) {
         !cliRealPath.includes('/node_modules/')
       ) {
         return {
-          packageManager: PackageManager.UNKNOWN, // Not managed by a package manager in this sense
+          packageManager: PackageManager.UNKNOWN, // Not managed by a package manager in this sense （この分類ではパッケージマネージャーの管理下にはない。）
           isGlobal: false,
           updateMessage:
             'Running from a local git clone. Please update with "git pull".',
@@ -203,6 +221,7 @@ export function createInstallationSource(identity: InstallationIdentity) {
       }
 
       // Check for npx/pnpx
+      // npx/pnpx からの起動かを調べる。
       if (
         cliRealPath.includes('/.npm/_npx') ||
         cliRealPath.includes('/npm/_npx')
@@ -225,6 +244,7 @@ export function createInstallationSource(identity: InstallationIdentity) {
       }
 
       // Check for pnpm
+      // pnpm からの起動かを調べる。
       if (
         cliRealPath.includes('/.pnpm/global') ||
         cliRealPath.includes('/.local/share/pnpm')
@@ -236,6 +256,7 @@ export function createInstallationSource(identity: InstallationIdentity) {
       }
 
       // Check for yarn
+      // yarn からの起動かを調べる。
       if (cliRealPath.includes('/.yarn/global')) {
         return {
           packageManager: PackageManager.YARN,
@@ -244,6 +265,7 @@ export function createInstallationSource(identity: InstallationIdentity) {
       }
 
       // Check for bun
+      // bun からの起動かを調べる。
       if (cliRealPath.includes('/.bun/install/cache')) {
         return {
           packageManager: PackageManager.BUNX,
@@ -263,6 +285,7 @@ export function createInstallationSource(identity: InstallationIdentity) {
       }
 
       // Check for local install
+      // ローカルインストールかを調べる。
       if (
         normalizedProjectRoot &&
         cliRealPath.startsWith(`${normalizedProjectRoot}/node_modules`)
@@ -284,6 +307,7 @@ export function createInstallationSource(identity: InstallationIdentity) {
       }
 
       // Check for Homebrew only after cheap package-manager signals failed.
+      // 他のパッケージマネージャーを簡単な方法で判定できなかった場合だけ、Homebrew を調べる。
       if (isLikelyHomebrewPath(cliRealPath)) {
         const homebrewInfo = await detectHomebrewInstallation(
           cliRealPath,
@@ -295,6 +319,7 @@ export function createInstallationSource(identity: InstallationIdentity) {
       }
 
       // Assume global npm
+      // npm によるグローバルインストールとみなす。
       return npmInstallationInfo(_isAutoUpdateEnabled);
     } catch (error) {
       runLogger.log(error);
@@ -320,6 +345,9 @@ export function createInstallationSource(identity: InstallationIdentity) {
     // npm-installed standalone binary: the postinstall script downloads a
     // compiled binary and writes "npm" into .qwen-install-resource.
     // Route updates through npm just like a regular global npm install.
+    // npm 経由の単体バイナリでは、postinstall がコンパイル済みバイナリを
+    // 取得し、.qwen-install-resource に "npm" と書く。
+    // 通常の npm グローバルインストールと同じく、npm 経由で更新する。
     if (installSource === 'npm') {
       return npmInstallationInfo(_isAutoUpdateEnabled);
     }
@@ -386,6 +414,8 @@ export function createInstallationSource(identity: InstallationIdentity) {
     } catch {
       // Brew is not installed, this package is not installed via brew, or the
       // Homebrew prefix could not be resolved. Continue to the fallback channel.
+      // brew がない、このパッケージを brew から導入していない、
+      // または Homebrew のプレフィックスを解決できなかった場合は、代替の更新経路に進む。
     }
 
     return null;

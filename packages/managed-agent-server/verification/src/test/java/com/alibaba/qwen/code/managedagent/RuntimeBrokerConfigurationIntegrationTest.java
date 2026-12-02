@@ -119,6 +119,10 @@ class RuntimeBrokerConfigurationIntegrationTest {
         // must import. A missing import fails the whole context at startup
         // (NoSuchBeanDefinitionException), even with the web-terminal opt-in
         // still off — the isolated config test cannot catch that wiring.
+        // Broker が有効だと API のコンポーネント走査がチケットコントローラーを生成する。依存する Bean
+        // を提供するのは TerminalWebSocketConfig だけなので、サーブレット設定はこれをインポートする必要
+        // がある。インポートがなければ Web ターミナルのオプトインが無効でも起動時にコンテキスト全体が
+        // NoSuchBeanDefinitionException で失敗する。設定単体のテストではこの配線を検出できない。
         assertThat(context.getBean(
                 com.alibaba.qwen.code.managedagent.api.TerminalTicketStore.class))
                 .isNotNull();
@@ -143,6 +147,10 @@ class RuntimeBrokerConfigurationIntegrationTest {
      * initializer, so the terminal {@code ServletServerContainerFactoryBean}
      * finds no {@code ServerContainer} to bind its buffer ceiling to. Publish
      * a stub before the context refreshes; the wiring under test is untouched.
+     *
+     * モックのサーブレットコンテキストではコンテナの WebSocket 初期化処理が実行されず、ターミナルの
+     * ServletServerContainerFactoryBean はバッファ上限を設定する ServerContainer を見つけられない。
+     * 検証する配線はそのままに、コンテキスト更新前にスタブを公開する。
      */
     static class PublishWebSocketContainer
             implements ApplicationContextInitializer<ConfigurableApplicationContext> {

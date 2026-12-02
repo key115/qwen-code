@@ -28,6 +28,9 @@ import static org.assertj.core.api.Assertions.assertThat;
  * The row budget of the ledger's cross-table reads: the run state of an
  * occurrence is one exact point lookup per run, never a walk of the whole
  * extension-record mirror (Q3-45).
+ *
+ * 台帳のテーブル横断読み取りの対象行数を検証する。発生ごとの実行状態は実行1件につき正確なキーで1
+ * 回だけ取得し、拡張レコードのミラー全体は走査しない（Q3-45）。
  */
 class AutomationLedgerStoreTest {
     private static final String TENANT = "tenant-budget";
@@ -157,6 +160,7 @@ class AutomationLedgerStoreTest {
                         + " revision, task_kind, task_state, record_resource_id, gmt_create)"
                         + " VALUES (?, 'w', ?, 'automation_run', ?, 1, 'automation_run', ?, 'res', 42)", tenantId, sessionId, runId, state);
         // Direct fixtures must carry the same derived flag as a journal projection.
+        // 直接作るフィクスチャにも、ジャーナルの投影と同じ導出済みフラグを持たせる。
         jdbc.update("UPDATE ma_schedule_occurrence SET is_run_terminal = ?"
                         + " WHERE tenant_id = ? AND session_id = ? AND run_id = ?",
                 state != null && Set.of("completed", "failed", "cancelled").contains(state) ? 1 : 0,
@@ -188,6 +192,8 @@ class AutomationLedgerStoreTest {
         seedForeignRecords(2_000);
         // The same count over a mirror table two thousand rows deeper: the
         // record side's read must stay the one named row, not the table.
+        // ミラー表にさらに2,000行ある状態でも同じ件数である。レコード側が読むのはテーブル全体でなく指定
+        // の1行だけでなければならない。
         assertThat(store.countActive(TENANT, SCHEDULE)).isEqualTo(1);
         assertThat(extensionRecordReads()).isZero();
         extensionRecordRows.clear();
@@ -212,6 +218,7 @@ class AutomationLedgerStoreTest {
         seedForeignRecords(2_000);
         JdbcAutomationLedgerStore store = new JdbcAutomationLedgerStore(jdbc);
         // The terminal run never enters the candidate page or its mirror lookup.
+        // 終端の実行は候補ページに入らず、ミラーでも検索しない。
         assertThat(store.findBlockingRuns(TENANT, SCHEDULE, 5))
                 .extracting(view -> view.occurrence().runId())
                 .containsExactly("arun_newer");

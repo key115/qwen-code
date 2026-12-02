@@ -59,6 +59,10 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * warmer stub here; the production probe's directory rule is covered by
  * {@code WorkspaceRuntimeInstallProbeTest} and the public route by the
  * hosted integration suites.
+ *
+ * 過去の W2 操作の永続的な確定、コーディネーターによる配送、復旧を実際の SQL で検証する。
+ * ここではプローブ先にウォームアップ用スタブを使う。本番プローブのディレクトリ規則は
+ * WorkspaceRuntimeInstallProbeTest、公開ルートは Hosted の統合テストで確認する。
  */
 class ManagedCwdChangeOperationTest {
     private static final String ACTOR = "actor-a";
@@ -182,6 +186,7 @@ class ManagedCwdChangeOperationTest {
                         + ":completed");
 
         // A second change walks the CAS forward and completes again.
+        // 2 回目の変更でも CAS が次に進み、再度完了する。
         OperationAdmission next = begin(fixture, sessionId, "key-2",
                 "digest-2", ".", 2);
         OperationRecord second = claim(fixture, sessionId,
@@ -247,6 +252,9 @@ class ManagedCwdChangeOperationTest {
     // admitted before only its initiator's demotion fails with the W2
     // guard's own code, and the directory never moves; a demoted creator
     // hits the creator-keyed rung for the same outcome.
+    // V56 では確定時に保存済みの開始者を再検査する。受付後に開始者だけが降格すると、W2 ガード自身の
+    // コードで失敗し、ディレクトリは移動しない。作成者が降格した場合も、作成者キーの検査で同じ結果と
+    // なる。
     @Test
     void settlementFailsAnAdmittedChangeWhenOnlyTheInitiatorDropped() {
         Fixture fixture = fixture(true);
@@ -267,6 +275,8 @@ class ManagedCwdChangeOperationTest {
                         java.nio.charset.StandardCharsets.UTF_8));
         // The arrange step must land, or the settle assertion below is
         // satisfied without ever exercising the initiator rung.
+        // 準備段階で変更が実際に反映されなければ、下の確定に関するアサーションは開始者の検査を通らずに
+        // 成立してしまう。
         assertThat(fixture.jdbc.queryForObject("SELECT role FROM"
                         + " ma_workspace_access WHERE tenant_id = ? AND"
                         + " workspace_id = ? AND actor_id = ?", String.class,
@@ -282,6 +292,7 @@ class ManagedCwdChangeOperationTest {
     }
 
     // Full revocation of the initiator's row fails the same way.
+    // 開始者の行の権限をすべて取り消した場合も同じように失敗する。
     @Test
     void settlementFailsAnAdmittedChangeWhenTheInitiatorsRowIsDeleted() {
         Fixture fixture = fixture(true);
@@ -317,6 +328,9 @@ class ManagedCwdChangeOperationTest {
     // past V53's CHECK — settles the change fail-closed under the
     // vocabulary filter, instead of a valueOf IllegalArgumentException the
     // recovery would keep retrying.
+    // 保存されたロールが列挙値の範囲外なら、許可された値の検査で変更の確定を拒否する。これにより、
+    // valueOf が投げる IllegalArgumentException で復旧が再試行を繰り返すのを防ぐ。この値が存在し得るの
+    // は V53 の CHECK 制約を経由しない外部の書き込みがあった場合だけである。
     @Test
     void settlementFailsClosedWhenTheInitiatorsStoredRoleIsOutOfEnum() {
         Fixture fixture = fixture(true);
@@ -366,6 +380,7 @@ class ManagedCwdChangeOperationTest {
                 claimed.claimGeneration() + 1)).isNull();
         // The contested attempts left the claim and the operation intact:
         // the rightful claimant still settles.
+        // 競合した試行後も処理権と操作は元のままで、正当な取得者は引き続き確定できる。
         CwdChangeOutcome settled = fixture.store
                 .completeCwdChangeOperation(TENANT, sessionId, operationId,
                         "owner", claimed.claimGeneration());
@@ -387,6 +402,8 @@ class ManagedCwdChangeOperationTest {
 
     // A target equal to the current directory is admitted and completes,
     // raising the revision: a legal re-validation transition.
+    // 現在のディレクトリと等しい変更先も受理され、リビジョンを進めて完了する。有効な再検証の遷移で
+    // ある。
     @Test
     void aSameDirectoryChangeCompletesAndBumpsTheRevision() {
         Fixture fixture = fixture(true);
@@ -414,6 +431,8 @@ class ManagedCwdChangeOperationTest {
 
     // The busy barrier is symmetric: an open cwd operation refuses a
     // lifecycle admission the way an open lifecycle operation refuses cwd.
+    // 処理中の受付制限は双方向に働く。未完了のライフサイクル操作が作業ディレクトリ変更を拒否するのと
+    // 同じく、未完了の作業ディレクトリ変更もライフサイクル操作の受付を拒否する。
     @Test
     void anOpenOperationBlocksALifecycleAdmission() {
         Fixture fixture = fixture(true);
@@ -430,6 +449,8 @@ class ManagedCwdChangeOperationTest {
     // A settled operation is final on both terminal shapes, and each of
     // failCwdChangeOperation's four fence conjuncts — delivery state,
     // owner, generation, live lease — refuses the stale write alone.
+    // どちらの終端状態でも確定した操作は変更できない。failCwdChangeOperation のフェンスを構成する配送
+    // 状態、所有者、世代、有効なリースの 4 条件は、それぞれ単独で古い書き込みを拒否する。
     @Test
     void aStaleOwnersFailureCannotRewriteASettledOperation() {
         Fixture fixture = fixture(true);
@@ -441,6 +462,8 @@ class ManagedCwdChangeOperationTest {
                 Duration.ofMillis(100)).orElseThrow();
         // The lease gates run on database time; expire the dead claim
         // directly instead of advancing the fixture clock.
+        // リースの判定にはデータベース時刻を使う。フィクスチャの時計を進める代わりに、停止した処理権を
+        // 直接失効させる。
         fixture.jdbc.update("UPDATE ma_operation SET"
                 + " claim_until = 0 WHERE tenant_id = ? AND session_id = ?"
                 + " AND operation_id = ?", TENANT, sessionId, operationId);
@@ -452,6 +475,7 @@ class ManagedCwdChangeOperationTest {
                 alive.claimGeneration()).completed()).isTrue();
         // A CONFIRMED row laughs at a stale owner's write: the delivery
         // conjunct alone refuses it.
+        // CONFIRMED の行に対する古い所有者の書き込みは、配送状態の条件だけで拒否される。
         assertThat(fixture.store.failCwdChangeOperation(TENANT, sessionId,
                 operationId, "dead-owner", dead.claimGeneration(),
                 "context_revision_conflict")).isFalse();
@@ -462,6 +486,7 @@ class ManagedCwdChangeOperationTest {
         assertThat(settled.resultContextRevision()).isEqualTo(2);
 
         // On a live, unsettled row, owner and generation each refuse alone.
+        // 生きている未確定の行では、所有者と世代の条件がそれぞれ単独で拒否する。
         String secondId = fixture.createBoundSession(TENANT, WS);
         String secondOp = begin(fixture, secondId, "key", "digest", "a",
                 1).operation().operationId();
@@ -475,6 +500,7 @@ class ManagedCwdChangeOperationTest {
                 secondOp, "owner", live.claimGeneration() + 1,
                 "context_revision_conflict")).isFalse();
         // Neither refusal touched the claim: the rightful owner settles.
+        // どちらの拒否も処理権に影響せず、正当な所有者が確定できる。
         assertThat(fixture.store.failCwdChangeOperation(TENANT, secondId,
                 secondOp, "owner", live.claimGeneration(),
                 "workspace_unavailable")).isTrue();
@@ -483,6 +509,7 @@ class ManagedCwdChangeOperationTest {
                 .isEqualTo("workspace_unavailable");
 
         // An expired lease alone refuses, until a fresh claimant arrives.
+        // リースの失効だけで拒否が成立し、新たな取得者が現れるまで続く。
         String thirdId = fixture.createBoundSession(TENANT, WS);
         String thirdOp = begin(fixture, thirdId, "key", "digest", "a",
                 1).operation().operationId();
@@ -498,6 +525,8 @@ class ManagedCwdChangeOperationTest {
 
         // The delivery conjunct alone: a live lease parked in a non-LEASED
         // delivery state cannot be flipped, and flipping back releases it.
+        // 配送状態の条件だけを調べる。有効なリースがあっても配送状態が LEASED 以外で止まっていれば
+        // 切り替えられず、状態を戻せば制限が解除される。
         String fourthId = fixture.createBoundSession(TENANT, WS);
         String fourthOp = begin(fixture, fourthId, "key", "digest", "a",
                 1).operation().operationId();
@@ -523,6 +552,9 @@ class ManagedCwdChangeOperationTest {
     // The #13112 handshake from the W2 side: an open cwd operation is a
     // busy barrier for a bound later Turn, exactly as it is for another
     // operation; once the change settles, the Turn path is free again.
+    // #13112 の連携を W2 側から検証する。進行中の作業ディレクトリ変更は、他の操作と同様に、
+    // ワークスペースに関連付けたセッションの後続ターンの受付を止める。変更が確定すればターンを再び
+    // 受け付ける。
     @Test
     void anOpenOperationBlocksABoundLaterTurn() {
         Fixture fixture = fixture(true);
@@ -538,6 +570,8 @@ class ManagedCwdChangeOperationTest {
         // A cancel is still admitted while the operation is open — it
         // carries no completed-command wedge and does not disturb the
         // in-flight settlement.
+        // 操作が未完了でもキャンセルは受け付ける。完了済みコマンドに起因する行き詰まりはなく、
+        // 進行中の確定を妨げない。
         fixture.insertTurn(sessionId, "turn-completed", "COMPLETED");
         assertThat(fixture.store.insertCancelCommand(TENANT, "CANCEL",
                 "cancel-key", "digest", sessionId, "turn-completed"))
@@ -556,6 +590,8 @@ class ManagedCwdChangeOperationTest {
     // The later-Turn barrier counts context-changing operations only: a
     // stuck display mutation (a killed rename) and an in-flight permission
     // Action must not wedge Turn admission.
+    // 後続ターンの受付を止めるのはコンテキストを変える操作だけである。表示上の変更が中断した場合（名前
+    // 変更中の強制終了）や、権限 Action が処理中の場合に、ターン受付が止まってはならない。
     @Test
     void theTurnBarrierIgnoresMutationsAndActions() {
         Fixture fixture = fixture(true);
@@ -575,6 +611,8 @@ class ManagedCwdChangeOperationTest {
 
         // H4f: a task cancel stops one task and changes no Session context,
         // so an open one never holds a later Turn either.
+        // H4f。タスクのキャンセルが停止するのは 1 つのタスクだけで、セッションのコンテキストは変わら
+        // ない。この操作が未完了でも後続ターンを止めない。
         String thirdId = fixture.createBoundSession(TENANT, WS);
         fixture.insertOperation(thirdId, "task-cancel-op", "TASK_CANCEL", "RUNNING", "LEASED", "task_" + "a".repeat(64));
         var afterTaskCancel = fixture.store.insertTurnCommand(TENANT,
@@ -586,6 +624,8 @@ class ManagedCwdChangeOperationTest {
     // The legacy Turn route keeps its pre-W2 behavior: the workspace gate
     // keeps the new barrier off unbound Sessions even with an in-flight
     // ACTION_RESPONSE operation open.
+    // 従来のターンルートは W2 導入前の動作を維持する。ワークスペースに関連付かないセッションでは、
+    // ACTION_RESPONSE の進行中でもワークスペース判定により新しい受付制限の対象にならない。
     @Test
     void theTurnBarrierLeavesTheLegacyRouteUntouched() {
         Fixture fixture = fixture(true);
@@ -599,6 +639,8 @@ class ManagedCwdChangeOperationTest {
 
         // The workspace==null gate is load-bearing: with a non-action
         // open operation on the unbound Session, a Turn is still admitted.
+        // workspace が null かどうかの判定を確認する。未関連付けのセッションで Action 以外の操作が未完了
+        // でも、ターンを受け付ける。
         String olderId = fixture.store.insertSessionCommand(TENANT,
                 "CREATE_SESSION", "create-2", "digest-2", "qwen-code",
                 null, null, List.of(), null).sessionId();
@@ -611,6 +653,8 @@ class ManagedCwdChangeOperationTest {
     // A terminally failed operation releases both admission surfaces: the
     // lifecycle barrier is free again, and a bound later Turn is free
     // again — a failed change must never wedge the Session.
+    // 操作が失敗で確定すると両方の受付制限が解除され、ライフサイクル操作も、ワークスペースに関連付いた
+    // 後続ターンも再び受け付ける。変更の失敗でセッションが止まってはならない。
     @Test
     void aFailedSettlementReleasesBothAdmissionSurfaces() {
         Fixture fixture = fixture(true);
@@ -650,6 +694,7 @@ class ManagedCwdChangeOperationTest {
     }
 
     // Pending permission Actions continue to fence historical settlement.
+    // 保留中の権限 Action がある間は、過去の操作の確定を引き続き制限する。
     @Test
     void aRequestedActionBlocksLegacySettlement() {
         Fixture fixture = fixture(true);
@@ -670,6 +715,8 @@ class ManagedCwdChangeOperationTest {
                 + " action_id = ?", "approval-2");
         // The typed failure is terminal for that row; a re-issue over the
         // same Session settles now that the Action is gone.
+        // 種別付きの失敗はその行の終端状態となる。Action がなくなった後に同じセッションで再発行すれば
+        // 確定する。
         String reissued = begin(fixture, secondId, "key-r", "digest-r",
                 "services/b", 1).operation().operationId();
         OperationRecord released = claim(fixture, secondId, reissued,
@@ -682,6 +729,8 @@ class ManagedCwdChangeOperationTest {
 
     // A binding detached between claim and commit is workspace_unavailable,
     // not context_revision_conflict: the Session has no Workspace at all.
+    // 処理権取得からコミットまでの間にバインディングが解除された場合は workspace_unavailable となる。
+    // セッションにワークスペース自体がないため、context_revision_conflict にはならない。
     @Test
     void settlementFailsWorkspaceUnavailableWhenTheBindingDisappears() {
         Fixture fixture = fixture(true);
@@ -707,6 +756,8 @@ class ManagedCwdChangeOperationTest {
     // The settlement's wide busy barrier also counts a second open
     // operation — a permission-action response here cannot ride underneath
     // a committed directory change either.
+    // 確定時の広い受付制限には、ほかに未完了の操作がある場合も含まれる。ここでの権限 Action
+    // への回答は、ディレクトリ変更のコミットと並行して進めることはできない。
     @Test
     void settlementBlocksOnAnotherOpenOperation() {
         Fixture fixture = fixture(true);
@@ -728,6 +779,8 @@ class ManagedCwdChangeOperationTest {
     // A Session that stopped being ACTIVE between claim and commit fails
     // terminally and never moves: the status re-check is the first line of
     // the commit transaction's fact verification.
+    // 処理権取得からコミットまでの間に ACTIVE でなくなったセッションは失敗で確定し、移動しない。
+    // コミットトランザクションが事実を確認する際、最初に状態を再検査する。
     @Test
     void settlementRefusesAnInactiveSession() {
         Fixture fixture = fixture(true);
@@ -753,6 +806,9 @@ class ManagedCwdChangeOperationTest {
     // A Workspace detached between admission and settlement is a typed
     // terminal refusal — the coordinator's null-binding guard converts it
     // to workspace_unavailable instead of an NPE retry loop.
+    // 受付後、確定前にワークスペースが切り離された場合は、種別付きの終端拒否となる。
+    // コーディネーターが null の関連付けを検出して workspace_unavailable に変換し、
+    // NullPointerException による再試行ループを防ぐ。
     @Test
     void settlementFailsTerminallyWhenTheBindingDisappears() {
         Fixture fixture = fixture(true);
@@ -779,6 +835,8 @@ class ManagedCwdChangeOperationTest {
 
     // A warmer with no Workspace Runtime cannot answer the probe: the
     // interface default refuses terminally, never loops the operation.
+    // Workspace Runtime のないウォームアップ実装はプローブに応答できない。インターフェースのデフォルト
+    // 実装が終端の拒否を返し、操作を繰り返さない。
     @Test
     void coordinatorFailsTerminallyWithoutAWorkspaceRuntime() {
         Fixture fixture = fixture(true);
@@ -857,6 +915,8 @@ class ManagedCwdChangeOperationTest {
         // The claim gate reads database time; make the backoff elapsed
         // instead of advancing the fixture clock, and let the recovery scan
         // — not a manual dispatch — rediscover the retried operation.
+        // 処理権の判定はデータベース時刻を使うため、フィクスチャの時計を進めず、バックオフ期間を経過済み
+        // にする。再試行対象の操作を、手動のディスパッチを介さず復旧走査で再発見させる。
         fixture.jdbc.update("UPDATE ma_operation SET"
                 + " available_at = 0 WHERE tenant_id = ? AND session_id = ?"
                 + " AND operation_id = ?", TENANT, thirdId, third);
@@ -872,6 +932,10 @@ class ManagedCwdChangeOperationTest {
     // backoff instead of certifying a permanent failure. Removing the
     // consult (if (false ...)) must turn this block's RUNNING line red —
     // the round-4 observable-split finding was that nothing could.
+    // 配送の状態機械は、プローブに対するブローカーの拒否で isRetryable() を調べる。
+    // 一時的なマウント障害（ESTALE、EIO の類い）なら恒久的な失敗にせずバックオフに戻す。
+    // この判定を固定の false にすれば、このブロックの RUNNING の検査が失敗する必要がある。
+    // 第 4 回のレビューでは、当時の観測だけではこの違いを検出できないことが判明した。
     @Test
     void coordinatorRetriesARetryableProbeRefusalThenSettles() {
         Fixture fixture = fixture(true);
@@ -908,6 +972,11 @@ class ManagedCwdChangeOperationTest {
     // session_operation_active with only database surgery as a way out.
     // Removing the budget turns this red: the operation would stay RUNNING
     // past 8 attempts. (8 must equal the coordinator's attempt budget.)
+    // 試行回数の上限で停滞を打ち切る。プローブの一時的失敗が続くと上限で種別付きの失敗が確定し、
+    // その行は配送対象から外れ、両方の受付が再開する。廃止した NFS／FUSE のエクスポートでセッションが
+    // session_context_busy や session_operation_active のまま残り、データベースの直接修正を要する事態
+    // を防ぐ。上限を外した場合、8 回を超えても RUNNING のままでテストが失敗する。この 8
+    // はコーディネーターの試行上限と一致する必要がある。
     @Test
     void coordinatorFailsTerminallyWhenTheProbeBudgetIsExhausted() {
         Fixture fixture = fixture(true);
@@ -936,16 +1005,20 @@ class ManagedCwdChangeOperationTest {
         assertThat(failed.failureCode()).isEqualTo("workspace_unavailable");
         // The 8th attempt exhausts the budget and writes the terminal row
         // instead of scheduling retry number 8 — attempts stay at 7.
+        // 8 回目の試行で上限に達する。8 回目の再試行を予定せず終端行を書き込むため、attempts は 7
+        // のままとなる。
         assertThat(failed.attemptCount()).isEqualTo(7);
         assertThat(fixture.store.findDeliverableOperations(
                 System.currentTimeMillis(), 10)).isEmpty();
         // The Session row itself never moved.
+        // セッション行自体は一度も移動していない。
         assertThat(fixture.store.requireSession(TENANT, sessionId)
                 .workspace().getContextRevision()).isEqualTo(1);
         assertThat(fixture.store.requireSession(TENANT, sessionId)
                 .workspace().getCwdRelative()).isEqualTo("services/api");
         // Both admission barriers re-open: a fresh change admits with a
         // new key and settles, then the later-Turn route answers again.
+        // 両方の受付が再開する。新しいキーで変更を受け付けて確定し、後続ターンのルートも再び応答する。
         warmer.clearRefusals();
         String retry = begin(fixture, sessionId, "key-after",
                 "digest-after", "services/c", 1).operation().operationId();
@@ -964,6 +1037,11 @@ class ManagedCwdChangeOperationTest {
     // budget, a transiently failing probe must keep its plain reschedule —
     // never the close/delete terminal arm's failOperation + Runtime drain —
     // until the probe budget itself writes the typed terminal failure.
+    // ライフサイクルの再試行上限 maxOperationRetries はクローズと削除の規則である。
+    // 作業ディレクトリ変更には settleCwdChange 内に独自のプローブ上限がある。ライフサイクル側に小さい
+    // 上限を設定しても、一時的なプローブ障害では通常どおり再スケジュールし、プローブ自身が上限に達した
+    // ときに種別付きの終端失敗を書き込む。クローズ・削除用の failOperation やランタイムのドレインに入
+    // ってはならない。
     @Test
     void coordinatorNeverAppliesTheLifecycleTerminalBudgetToACwdChange() {
         Fixture fixture = fixture(true);
@@ -979,6 +1057,8 @@ class ManagedCwdChangeOperationTest {
         // Three deliveries pass the lifecycle budget of 2: the close/delete
         // terminal arm would fire at the second. The cwd change keeps its
         // plain reschedule instead.
+        // 配送を 3 回行い、ライフサイクルの上限 2 を超える。クローズ・削除の終端処理なら 2 回目で発動
+        // するが、作業ディレクトリ変更では通常の再スケジュールを続ける。
         coordinator.dispatch(TENANT, sessionId, operationId);
         for (int deliveries = 2; deliveries <= 3; deliveries++) {
             fixture.jdbc.update("UPDATE ma_operation SET"
@@ -995,8 +1075,11 @@ class ManagedCwdChangeOperationTest {
         // No close-specific wait accounting either: a writer-live or
         // stale-boot exemption belongs to close/delete delivery, so the
         // watermark stays at zero for a cwd probe refusal.
+        // クローズ固有の待機時間も計上しない。書き込み元が稼働中の場合や古い起動に対する例外はクローズ・
+        // 削除の配送規則なので、作業ディレクトリのプローブ拒否ではウォーターマークは 0 のままである。
         assertThat(waiting.budgetExemptAttempt()).isEqualTo(0);
         // The binding is untouched: no terminal drain arm ran.
+        // バインディングは変化していない。終端ドレイン処理が走っていないことを示す。
         assertThat(fixture.store.requireSession(TENANT, sessionId)
                 .workspace().getContextRevision()).isEqualTo(1);
         assertThat(fixture.store.requireSession(TENANT, sessionId)
@@ -1021,12 +1104,16 @@ class ManagedCwdChangeOperationTest {
         // The recovery scan itself must see an expired cwd claim: a row it
         // cannot see would strand the Session behind session_context_busy
         // and session_operation_active forever.
+        // 復旧走査自身が、処理権の失効した作業ディレクトリ変更を検出できなければならない。
+        // その行を発見できないとセッションが session_context_busy と session_operation_active
+        // のまま残る。
         coordinator.recoverOperations();
         OperationRecord settled = fixture.store.findOperation(TENANT,
                 sessionId, operationId).orElseThrow();
         assertThat(settled.state()).isEqualTo("COMPLETED");
         assertThat(settled.resultContextRevision()).isEqualTo(2);
         // A later scan sees nothing and the event was appended once.
+        // 後続の走査で対象は見つからず、イベントの追記は 1 回だけである。
         assertThat(fixture.store.findDeliverableOperations(System.currentTimeMillis(), 10))
                 .isEmpty();
         coordinator.dispatch(TENANT, sessionId, operationId);
@@ -1080,6 +1167,8 @@ class ManagedCwdChangeOperationTest {
 
     // Settles through an explicit transaction, as production's Spring
     // proxy runs the annotated store method.
+    // 本番では Spring プロキシが注釈付きのストアメソッドを実行する。ここでは明示的なトランザクション
+    // を通して同じように確定する。
     private CwdChangeOutcome settle(Fixture fixture, String sessionId,
             String operationId, String owner, long claimGeneration) {
         return fixture.tx(() -> fixture.store.completeCwdChangeOperation(
@@ -1126,6 +1215,8 @@ class ManagedCwdChangeOperationTest {
 
         // Runs the settlement the way production's Spring proxy does — in
         // one transaction, not one auto-commit per write.
+        // 本番の Spring プロキシと同様に、全体を 1 つのトランザクションで確定する。書き込みごとの自動
+        // コミットは行わない。
         <T> T tx(java.util.function.Supplier<T> call) {
             return new TransactionTemplate(
                     new DataSourceTransactionManager(jdbc.getDataSource()))

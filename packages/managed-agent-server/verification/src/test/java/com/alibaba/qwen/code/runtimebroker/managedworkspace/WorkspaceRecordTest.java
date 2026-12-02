@@ -97,6 +97,7 @@ class WorkspaceRecordTest {
         values.displayName = "\uD834\uDD1E".repeat(512);
         assertEquals(1024, values.build().getDisplayName().length());
         // Spaces count and are kept.
+        // 空白も数に含め、そのまま保持する。
         values.displayName = " ";
         assertEquals(" ", values.build().getDisplayName());
         values.displayName = "x".repeat(511) + " ";

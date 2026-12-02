@@ -6,6 +6,7 @@
  */
 
 // File for 'qwen mcp' command
+// 'qwen mcp' コマンドの実装。
 import { Command } from '@commander-js/extra-typings';
 import type { McpCommandOptions } from './options.js';
 import { createAddCommand } from './add.js';
@@ -40,6 +41,8 @@ export function createMcpCommand(options: McpCommandOptions = {}): Command {
 
   // `qwen mcp` with no subcommand prints the help text
   // directly (no "Error: ..." prefix, no non-zero exit).
+  // サブコマンドなしの `qwen mcp` は、"Error: ...
+  // " の接頭辞なしでヘルプ本文を直接表示し、終了コードは 0 になる。
   cmd.action(async () => {
     const { exitCli } = await import('../../utils/exitCli.js');
     cmd.outputHelp();

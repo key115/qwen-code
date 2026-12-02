@@ -89,6 +89,8 @@ describe('<Box scrollTop>', () => {
     // The renderer owns node.scrollTop between prop changes (clamping,
     // at-bottom follow). A commit that does not change the prop must not
     // re-assert the stale prop value over it.
+    // prop が変わらない間、node.scrollTop の範囲調整や最下部への追従はレンダラーが担う。
+    // prop を変更しないコミットで、その古い値を設定し直してはいけない。
     node!.scrollTop = 6;
     setLabel('b');
     await waitFor(() => {
@@ -105,6 +107,7 @@ describe('<Box scrollTop>', () => {
     ]);
 
     // A changed prop value wins again.
+    // prop の値が変わったときは、新しい値を再び優先する。
     setScrollTop(1);
     await waitFor(() => {
       expect(lastFrame()).toContain('row-1');

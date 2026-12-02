@@ -33,13 +33,17 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * WebShell leg of the client files relay. The browser registers its directory
  * grant here, drains JSON-RPC requests over SSE and posts responses back; the
  * Runtime leg is the separate internal MCP endpoint.
+ *
+ * 日本語
+ * クライアントファイル中継の WebShell 側の経路。ブラウザーはここでディレクトリのアクセス許可を登録し、
+ * SSE で届く JSON-RPC リクエストを順に取り出して応答を送り返す。Runtime 側は別の内部 MCP エンドポイントを使う。
  */
 @RestController
 @ConditionalOnProperty(prefix = "qwen.managed-agent.client-files", name = "enabled", havingValue = "true")
 @RequestMapping("/api/agent/web-shell/v1/client-files")
 public class ClientFilesController {
     private final ClientFilesRelayService service;
-    /** One live downlink per (tenant, actor, Session); a new stream replaces it. */
+    /** One live downlink per (tenant, actor, Session); a new stream replaces it. （テナント、操作主体、Session の組み合わせごとに有効な下り接続は 1 本。新しいストリームが前の接続を置き換える。） */
     private final ConcurrentHashMap<String, SseEmitter> streams =
             new ConcurrentHashMap<>();
 
@@ -54,6 +58,10 @@ public class ClientFilesController {
                 request.sessionId(), request.connectionId());
         // The relay token stays on the server-to-harness path; the browser ack
         // carries only the fields the bridge correlates on.
+        //
+        // 日本語
+        // 中継トークンはサーバーから Harness への経路内にとどめる。
+        // ブラウザーの受領応答には、ブリッジが照合に使うフィールドだけを含める。
         return noStore(new RegistrationAck(registration.serverId(), registration.generation(),
                 registration.expiresAt(), registration.toolCount(), registration.connectionId()));
     }
@@ -86,6 +94,12 @@ public class ClientFilesController {
         // previous downlink instead of running a second poll loop that would
         // deliver the same queued request twice. Completing the old emitter
         // runs its onCompletion (not onError), so it does not close the binding.
+        //
+        // 日本語
+        // テナント、操作主体、Session の組み合わせごとに所有者は 1 つ。
+        // 再接続時は以前の下り接続を置き換え、2 本のポーリングループがキューの
+        // 同じ要求を二重配信するのを防ぐ。以前の emitter を完了させると
+        // onError ではなく onCompletion が動くため、紐付けは閉じない。
         String ownerKey = tenant.tenantId() + "|" + actor + "|" + session;
         SseEmitter previous = streams.put(ownerKey, emitter);
         if (previous != null) {
@@ -98,6 +112,11 @@ public class ClientFilesController {
         // An idle timeout is a clean end: the binding stays active and the
         // bridge reopens the stream. Only a dropped/errored connection tears
         // the registration down.
+        //
+        // 日本語
+        // アイドルタイムアウトは正常終了として扱う。紐付けは有効なままで、
+        // ブリッジがストリームを開き直す。登録を解除するのは、
+        // 接続が切断されたかエラーになった場合だけである。
         emitter.onTimeout(() -> open.set(false));
         emitter.onError(error -> {
             open.set(false);
@@ -118,6 +137,10 @@ public class ClientFilesController {
                     }
                     // Settled ids never reappear in the queue; keep the dedup
                     // set bounded by the live queue instead of the session.
+                    //
+                    // 日本語
+                    // 確定済みの ID はキューに再び現れない。重複排除用の集合には、
+                    // セッション全体ではなく現在のキューにある ID だけを残す。
                     sent.retainAll(live);
                     Thread.sleep(500);
                 }

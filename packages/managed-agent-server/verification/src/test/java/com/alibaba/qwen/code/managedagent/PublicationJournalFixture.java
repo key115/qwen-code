@@ -43,6 +43,11 @@ import static org.assertj.core.api.Assertions.assertThat;
  * tests: the binding and checkpoint the publication contract expects, an
  * active activation, and one tool.intent, all committed through the
  * production stores. The caller migrates the given DataSource first.
+ *
+ * ツール公開テストで共通の、書き込み元が所有するセッションジャーナルのフィクスチャ。
+ * 公開契約に必要なバインディングとチェックポイント、有効なアクティベーション、tool.intent 1
+ * 件をすべて本番ストア経由でコミットする。呼び出し元が事前に DataSource にマイグレーションを適用
+ * する。
  */
 public final class PublicationJournalFixture {
     private static final ObjectMapper JSON = new ObjectMapper();
@@ -55,6 +60,9 @@ public final class PublicationJournalFixture {
             + ToolPublicationContract.ADMISSION_BYTES;
     public static final String ACTIVATION_ID = "activation-1";
     /** The commit-marker record line, byte-stable: the marker byte cap and
+     *
+     * コミットマーカーのレコード行はバイト単位で固定する。マーカーのバイト上限と共有の契約
+     * フィクスチャがその形式を定める。
      * the shared contract fixture pin its shape. */
     public static final String COMMIT_MARKER =
             "{\"subtype\":\"managed_session_commit_v1\"}\n";
@@ -72,9 +80,11 @@ public final class PublicationJournalFixture {
     public long sequence;
     public String commitDigest;
     private String journalWorkspaceId = "workspace-1";
-    /** The attested external Shell binding, when this is that placement. */
+    /** The attested external Shell binding, when this is that placement. （配置先が外部 Shell の場合に用いる、検証済みのバインディング。） */
     public RuntimeBindingRecord externalBinding;
-    /** The operator's storage revision; the producer must offer this one. */
+    /** The operator's storage revision; the producer must offer this one.
+     * 運用者のストレージリビジョン。プロデューサーはこのリビジョンを提示する必要がある。
+     */
     public static final long REGISTRATION_REVISION = 7;
 
     private PublicationJournalFixture(DataSource source) {
@@ -130,6 +140,11 @@ public final class PublicationJournalFixture {
      * worker per Harness Session, and its own capability digest. The caller
      * supplies the origin the real worker stand-in listens on, so the saved
      * lease is the one that process answers for.
+     *
+     * #15512 の区分 C。登録済みの外部フォアグラウンド Shell 配置で、同じ予約済みの原本を扱う。
+     * 永続的に登録したストレージ、Harness セッションごとに 1 つの検証済みワーカー、専用の機能
+     * ダイジェストを使う。呼び出し元が実際のワーカー代替プロセスの待ち受け元を提供するため、
+     * 保存するリースはそのプロセスが応答するものと一致する。
      */
     public static PublicationJournalFixture createExternalShell(DataSource source,
             com.alibaba.qwen.code.managedagent.contracts.artifact.ToolPublicationObjectStore objects,
@@ -145,6 +160,10 @@ public final class PublicationJournalFixture {
      * reservation, the writer lease and the tool.intent are the production
      * chain either way, which is what makes a producer case here an
      * end-to-end one rather than a second copy of that chain.
+     *
+     * 外部レーン固有の配置行に続き、通常の原本と同じジャーナルの証拠をコミットする。異なるのは
+     * Runtime の配置だけで、予約、書き込みリース、tool.intent はどちらも本番と同じ一連の処理を通る。
+     * そのため、このプロデューサーのケースで本番経路を端から端まで検証できる。
      */
     private void populateExternalShell(DataSource source, URI workerOrigin) {
         var registrations = new com.alibaba.qwen.code.managedagent.persistence
@@ -205,6 +224,10 @@ public final class PublicationJournalFixture {
      * argument and checkpoint resources, the admitted execution, the writer
      * lease, and the committed activation plus tool.intent the reservation
      * reads back. Every placement lane needs exactly this chain.
+     *
+     * 予約済みの原本に必要なジャーナルの証拠。公開のバインディング、引数とチェックポイントの
+     * リソース、受付済みの実行、書き込みリース、コミット済みのアクティベーション、予約時に読み返す
+     * tool.intent を含む。どの配置レーンでも同じ一連の記録が必要である。
      */
     private void journalEvidence(String workspaceId, boolean diagnostics) {
         journalWorkspaceId = workspaceId;
@@ -350,6 +373,9 @@ public final class PublicationJournalFixture {
 
     /** An activation.changed payload the authority's reader accepts: an
      * open phase holds its lease and install and no boundary, a closed one
+     *
+     * 正本の読み取り側が受理する activation.changed ペイロード。開いているフェーズにはリースと
+     * install があり境界はない。閉じたフェーズには境界がある。
      * holds its boundary. */
     public static ObjectNode activation(String phase) {
         ObjectNode activation = JSON.createObjectNode()
@@ -372,7 +398,7 @@ public final class PublicationJournalFixture {
         return activation;
     }
 
-    /** A tool.intent payload the authority's reader accepts. */
+    /** A tool.intent payload the authority's reader accepts. （正本の読み取り側が受理する tool.intent ペイロード。） */
     public static ObjectNode intentPayload(JsonNode argsRef) {
         ObjectNode intent = JSON.createObjectNode()
                 .put("executionCallId", "execution-1")
@@ -385,7 +411,9 @@ public final class PublicationJournalFixture {
         return intent;
     }
 
-    /** A checkpoint.committed payload the authority's reader accepts. */
+    /** A checkpoint.committed payload the authority's reader accepts.
+     * 正本の読み取り側が受理する checkpoint.committed ペイロード。
+     */
     public static ObjectNode checkpointPayload(String checkpointId) {
         ObjectNode payload = JSON.createObjectNode()
                 .put("checkpointId", checkpointId)
@@ -397,7 +425,7 @@ public final class PublicationJournalFixture {
         return payload;
     }
 
-    /** The activation subject the event lines carry, scope and all. */
+    /** The activation subject the event lines carry, scope and all. （イベント行に含まれる、スコープなどを備えたアクティベーションの主体。） */
     private static ObjectNode activationSubject() {
         return JSON.createObjectNode().put("type", "activation")
                 .put("scopeId", "activation-1")
@@ -409,6 +437,9 @@ public final class PublicationJournalFixture {
     }
 
     /** The same event line with a caller-chosen scope and version, in the
+     *
+     * スコープとバージョンを呼び出し元が選び、正本のコンポーザーが出力するエンベロープに同じイベント
+     * 行を収めたもの。
      * envelope the authority's composer writes. */
     public static String event(long number, String kind, JsonNode payload,
             JsonNode sessionKey, int v) {
@@ -417,7 +448,7 @@ public final class PublicationJournalFixture {
                 eventNode(number, kind, payload, sessionKey, v));
     }
 
-    /** The event one line of {@link #event} carries. */
+    /** The event one line of {@link #event} carries. （event の 1 行に含めるイベント。） */
     public static ObjectNode eventNode(long number, String kind,
             JsonNode payload, JsonNode sessionKey, int v) {
         ObjectNode event = JSON.createObjectNode().put("v", v)

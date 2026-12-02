@@ -28,6 +28,7 @@ export function getQwenPaths(): NativePaths & {
 }
 
 /** Baked into release binaries; local builds have no implicit production source. */
+// リリース版の実行ファイルに組み込む。ローカルビルドに暗黙の本番取得先はない。
 export function getQwenReleaseBaseURL(): string {
   // @ts-expect-error Bun replaces this exact dot-notation expression.
   const value = process.env.QWEN_CODE_RELEASE_BASE_URL?.trim();

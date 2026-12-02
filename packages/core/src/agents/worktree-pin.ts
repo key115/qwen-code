@@ -5,6 +5,11 @@
  */
 
 /**
+ *
+ * 日本語
+ * 呼び出し元が所有する Git worktree にエージェントの作業ディレクトリを固定します。
+ * `AgentTool` の `working_dir` とワークフロースクリプトの `agent({workingDir})` は、どちらも、すでに存在し別の所有者が存続期間を管理する worktree 内でエージェントを実行する指定です。ディレクトリの作成や削除は行わず、子の Config が使う作業ディレクトリをその場所に結び直します。
+ * ツール引数やワークフローの指定はモデルが生成し、対象の変更は子の `WorkspaceContext` 全体と、そのファイル・シェル・検索ツールに影響します。このためどちらの入口も、この共通の箇所で指定先を検証します。
  * @fileoverview Pinning an agent to a caller-owned git worktree.
  *
  * Two launch surfaces ask for the same thing — `AgentTool`'s `working_dir`
@@ -25,7 +30,7 @@ import * as path from 'node:path';
 import type { Config } from '../config/config.js';
 import { GitWorktreeService } from '../services/gitWorktreeService.js';
 
-/** A validated pin target. `branch` / `slug` are labels, never gates. */
+/** A validated pin target. `branch` / `slug` are labels, never gates. （検証済みの固定先です。`branch` と `slug` は表示用のラベルであり、許可条件ではありません。） */
 export interface ResolvedWorktreePin {
   path: string;
   branch: string;
@@ -58,6 +63,11 @@ export interface ResolvedWorktreePin {
  * the canonical one — lets a symlink re-pointed after validation land the
  * child somewhere the gate never checked.
  *
+ *
+ * 日本語
+ * 呼び出し元が所有する worktree のパスを解決して検証します。例えば `/review` の `fetch-pr` が準備する PR レビュー用の worktree が対象です。
+ * `isRegisteredLinkedWorktree` により、このリポジトリに登録済みのリンクされた worktree であり、メインの作業ツリー自体でないことを確認します。所在するディレクトリではなく、Git 自身の登録簿を判定の基準にします。`getRegisteredWorktreeBranch` は取得できるときに表示用のブランチ名を得るためだけに使います。正当な detached HEAD の worktree でも null を返すことがあるため、許可条件にはしません。
+ * 固定先は 1 回だけ解決し、検証にも、子に返す `path` にも同じ結果を使います。label はエラーメッセージに使う引数名で、ツールなら `working_dir`、ワークフローなら `workingDir` です。成功時は解決済みの絶対パスとラベル、失敗時はユーザー向けの理由を含む `{ error }` を返します。
  * @param label how to name the offending parameter in error text — `working_dir`
  *   for the tool, `workingDir` for the workflow opt.
  * @returns the resolved absolute path + labels, or `{ error }` with a
@@ -82,6 +92,12 @@ export async function resolveExternalWorktreeDir(
   // dir yields the confusing "not a registered git worktree" error below
   // (getRepoTopLevel() → null, validation then fails) instead of naming the
   // real cause.
+  //
+  // 日本語
+  // isolation:'worktree' と同じ事前確認を行います。親ディレクトリが Git リポジトリでない場合に、
+  // この確認がなければ "not a registered git worktree" という紛らわしいエラーになります。
+  // getRepoTopLevel() が null を返し、その後の検証に失敗するだけで、
+  // 本来の原因が伝わらないためです。
   if (!(await probe.isGitRepository())) {
     return {
       error: `Cannot use ${label}: ${parentCwd} is not a git repository.`,
@@ -95,6 +111,16 @@ export async function resolveExternalWorktreeDir(
   // list cannot be read; either anchor also keeps the common-dir comparison
   // inside getRegisteredWorktreeBranch against the repository, not a monorepo
   // subdirectory the parent launched from.
+  //
+  // 日本語
+  // 基点はリポジトリのメインの作業ツリーです。/review のようなパイプラインで
+  // よく使うリンクされた worktree の中では、
+  // `--show-toplevel` がその worktree 自身のルートを返すため、
+  // これを基点にすると拒否時に別の場所をリポジトリと表示し、
+  // ブランチ名の検索対象も誤ります。worktree の一覧を読めない場合は
+  // --show-toplevel の結果を代用します。どちらの基点でも、
+  // getRegisteredWorktreeBranch 内での共通ディレクトリの比較対象はリポジトリとなり、
+  // 親が起動したモノレポ内のサブディレクトリを誤って対象にしません。
   const mainTreePath = await probe.getMainWorktreePath();
   const repoRoot = mainTreePath ?? (await probe.getRepoTopLevel()) ?? parentCwd;
   const wtService =
@@ -108,11 +134,23 @@ export async function resolveExternalWorktreeDir(
   // another repo, and a hand-crafted directory carrying a copied `.git` file.
   // Thread the single resolution (see the doc block): canonicalise so the
   // gate checks — and the child binds — the exact directory object.
+  //
+  // 日本語
+  // 固定先のパスについて信頼する判定は 1 つです。このリポジトリに正式登録された
+  // リンク先の worktree であり、Git の登録簿のエントリが指すのは
+  // そのパス自身で、かつメインの作業ツリーではないことを求めます。
+  // 一度だけ正規化した結果を引き継ぎます（上のドキュメントコメント参照）。
+  // これにより、検証したディレクトリそのものを子の作業場所として固定します。
   const pinnedPath = await fs.realpath(resolvedPath).catch(() => resolvedPath);
   if (!(await wtService.isRegisteredLinkedWorktree(pinnedPath))) {
     // Fails closed (returns false) on a git error too, so the cause is either
     // "not a registered linked worktree" (main tree / unregistered) or "its
     // git metadata could not be read" — name both rather than assert one.
+    //
+    // 日本語
+    // Git のエラーでも false を返して拒否します。そのため失敗の理由には、
+    // メインの作業ツリーや未登録など「登録されたリンク先 worktree ではない」場合と、
+    // 「Git メタデータを読み取れなかった」場合の両方を挙げ、一方だけに決めつけません。
     return {
       error:
         `${label} "${resolvedPath}" is not a registered linked worktree of ` +
@@ -128,6 +166,14 @@ export async function resolveExternalWorktreeDir(
   // with an empty branch. `branch` is unused for caller-owned worktrees
   // anyway (cleanup short-circuits on `externallyManaged`); it is carried
   // only for parity with the isolation path.
+  //
+  // 日本語
+  // ブランチ名は取得できる場合だけ付ける表示用ラベルであり、許可条件にはしません。
+  // `git worktree add --detach` やコミットの直接チェックアウトで作った detached HEAD の worktree は、
+  // ブランチがなくても有効です。`getRegisteredWorktreeBranch` はこの状態を
+  // 空のブランチ名で報告します。呼び出し元が所有する worktree では `branch` は使われません。
+  // `externallyManaged` が設定されていれば後始末はすぐに戻るためです。
+  // この項目を保持するのは隔離用の経路とデータの形をそろえるためだけです。
   const info = await wtService.getRegisteredWorktreeBranch(pinnedPath);
   return {
     path: pinnedPath,

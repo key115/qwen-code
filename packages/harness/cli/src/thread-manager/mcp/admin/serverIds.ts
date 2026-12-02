@@ -9,6 +9,9 @@
  * `plugin:<url-encoded plugin id>:<name>` for servers a plugin declares. The
  * plugin id is encoded so it holds no `:`; the name is everything after it.
  */
+// デーモンの `serverId` はユーザー設定なら `user:<configKey>`、
+// プラグインの宣言なら `plugin:<url-encoded plugin id>:<name>`。
+// プラグイン ID は `:` を含まないようエンコードし、その後ろ全体を名前とする。
 
 import {
   mcpServerKeyId,
@@ -38,6 +41,7 @@ export function pluginMcpServerId(pluginId: string, name: string): string {
 }
 
 /** The same id `serverIdOf` produces, from a pool key alone. */
+// プールのキーだけから、`serverIdOf` が作るものと同じ ID を求める。
 export function serverIdForKey(key: McpServerKey): string {
   if (key.source.startsWith(PLUGIN_PREFIX)) {
     const separator = key.source.indexOf('~');
@@ -56,6 +60,7 @@ export function serverIdForKey(key: McpServerKey): string {
 }
 
 /** Undefined for anything that is not a well-formed id. */
+// 正しい形式の ID でなければ undefined。
 export function parseServerId(serverId: string): ParsedServerId | undefined {
   if (serverId.startsWith(USER_PREFIX)) {
     const configKey = serverId.slice(USER_PREFIX.length);
@@ -86,6 +91,9 @@ export function parseServerId(serverId: string): ParsedServerId | undefined {
  * the registration declares (its plugin, its name), never from the pool
  * key's format, so it stays the same when the plugin's config changes.
  */
+// デーモンからプールに渡した登録情報の `serverId`。
+// プールのキーの形式に頼らず、登録されたプラグインと
+// 名前から作るため、プラグイン設定を変えても変わらない。
 export function serverIdOf(
   registration: Pick<McpServerRegistration, 'key' | 'config'>,
 ): string {

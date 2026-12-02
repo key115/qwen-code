@@ -70,6 +70,9 @@ describe('agent capability boundary', () => {
       cwd: process.cwd(),
     };
     // A deny-only definition: every tool but write_file and one MCP server.
+    //
+    // 日本語
+    // 拒否リストだけでツールを制限する定義です。write_file と 1 つの MCP サーバーを除き、すべてのツールを許可します。
     const config = buildSessionAgentToolConfig({
       tools: ['*'],
       disallowedTools: [ToolNames.WRITE_FILE, 'mcp__secrets'],

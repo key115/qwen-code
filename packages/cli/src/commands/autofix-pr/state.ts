@@ -43,14 +43,18 @@ export const REPLY_MARKER = '<!-- qwen-autofix-pr:v1 -->';
 export interface AutofixPrState {
   version: 1;
   /** Session that owns the watch; '' when created outside a Qwen session. */
+  // 監視を所有するセッション。
+  // Qwen セッションの外で作成した場合は空文字列。
   sessionId: string;
   host: string;
   owner: string;
   repo: string;
   prNumber: number;
   /** Local remote serving the base repository. */
+  // ベースリポジトリを取得するためにローカルで設定されたリモート。
   remote: string;
   /** Remote name or URL that receives pushes to the PR head. */
+  // PR の先端へのプッシュを受け付けるリモート名または URL。
   pushTarget: string;
   headRefName: string;
   baseRefName: string;
@@ -61,92 +65,146 @@ export interface AutofixPrState {
    * branch itself. Attended, foreground only, and no helper ever discards what
    * the checkout holds; one-shot unless `inPlaceWatch` / `watch` records
    * scheduled rounds. */
+  // `prepare --in-place` では、監視はユーザー自身がチェックアウトした PR の先端ブランチ上で修正する。
+  // `worktreePath` はそのチェックアウトを、`branch` は先端ブランチ自体を指す。
+  // 人が立ち会うフォアグラウンド実行に限り、どのヘルパーもチェックアウト内の作業を破棄しない。
+  // `inPlaceWatch` / `watch` に定期実行を記録した場合を除き、一度だけ実行する。
   inPlace?: true;
   /** `prepare --in-place --watch`: records that the start consented to
    * scheduled in-place rounds so `schedule` refuses one-shot in-place states. */
+  // `prepare --in-place --watch` で、既存のチェックアウトを使った定期実行に開始時点で同意したことを記録する。
+  // `schedule` はその記録で単発実行用の状態を見分け、スケジュール設定を拒否する。
   inPlaceWatch?: true;
   viewer: string;
   prAuthor: string;
   lastKnownHeadSha: string;
   pushedShas: string[];
   /** GraphQL node ids of comments and reviews already acted on. */
+  // すでに対処したコメントとレビューの GraphQL ノード ID。
   handledCommentIds: string[];
   /** GraphQL node ids of comments this tool posted. */
+  // このツールが投稿したコメントの GraphQL ノード ID。
   postedCommentIds: string[];
   // The fields below are written by `push`, `reply`, `rerun` and `sync`, and
   // are absent from a state file no reaction has touched yet.
+  // 以下のフィールドは `push`、`reply`、`rerun`、`sync` が書き込む。
+  // まだ何も対処していない状態ファイルには存在しない。
   /** `<check>@<headSha>@<attempt>` of failures handled without a push (declined,
    * left for a human, or re-run), keyed like the gate cursor's checks. */
+  // プッシュせずに対処した失敗（対応の辞退、人への引き継ぎ、再実行）を表す `<check>@<headSha>@<attempt>`。
+  // ゲートのカーソルと同じ形式でチェックを識別する。
   handledChecks?: string[];
   /** `<identity>@<headSha>@<check run id>` of checks re-run once already,
    * with the check run a later run must come after to be the re-run's
    * answer; the failure of such a run on that head is treated as real. A
    * re-run a deferral holds is in `heldChecks` until it is spent. */
+  // 一度再実行したチェックを表す `<identity>@<headSha>@<check run id>`。
+  // 再実行の結果と見なすには、ここに記録したチェック実行よりも後の実行である必要がある。
+  // その先端で後続の実行が失敗すれば、実際の不具合として扱う。
+  // 保留中の再実行は、実際に使うまで `heldChecks` に置く。
   rerunChecks?: string[];
   /** Head SHA whose merge conflict was left for a human. */
+  // マージ競合の解決を人に任せた先端の SHA。
   handledConflictSha?: string | null;
   /** Pushes made by this watch. */
+  // この監視が行ったプッシュ。
   pushCount?: number;
   /** The current round's successful push (`push` sets it tied to the round's
    * prepared snapshot `roundId`; `withKnownHead` clears it whenever a head
    * is adopted from elsewhere). `reply` requires `lastPush` to match both
    * `head` and the round's snapshot before resolving review threads. */
+  // 現在のラウンドで成功したプッシュ。
+  // `push` はラウンドの準備済みスナップショットの `roundId` と紐付け、外から先端を取り込むたびに `withKnownHead` が消去する。
+  // `reply` がレビュースレッドを解決済みにするには、`lastPush` が `head` とラウンドのスナップショットの両方に一致する必要がある。
   lastPush?: { sha: string; snapshotRoundId: string };
   /** Head SHA the last round summary was posted for. */
+  // 直近のラウンドの要約を投稿した先端の SHA。
   summarizedSha?: string;
   /** Whether the PR author could push to the base repository (`prepare`). */
+  // PR 作成者にベースリポジトリへのプッシュ権限があったか（`prepare`）。
   authorCanPush?: boolean;
   /** Runs `rerun` was asked for while they were still in progress. */
+  // 進行中に `rerun` による再実行を求められた実行。
   deferredRuns?: number[];
   /** `<run id>:<identity>@<headSha>@<check run id>` of the re-runs a
    * deferral holds for its run until it ends, apart from the ones spent
    * (`rerunChecks`): only the run that holds one may spend it, and a later
    * run of the check answers for it. */
+  // 保留中の再実行を、元の実行が終わるまで `<run id>:<identity>@<headSha>@<check run id>` として保持する。
+  // 消費済みの `rerunChecks` とは別に記録する。
+  // 消費できるのは保留した実行だけで、後続のチェック実行がその結果となる。
   heldChecks?: string[];
   /** Replies `reply` is about to post, written before each POST: one whose
    * answer is lost is recognized on the PR by these, never by a new plan. */
+  // `reply` がこれから投稿する返信。
+  // 各 POST の前に記録する。
+  // 応答を受け取れなかった投稿はこの記録を使って PR 上で特定し、後から作った計画を根拠にしない。
   pendingPosts?: PendingPost[];
   /** The watch's scheduled task, recorded by `schedule`: a later session
    * starts the same task again from it (`/autofix-pr resume`). Absent for
    * `--once`, which schedules nothing. */
+  // `schedule` が記録した監視の定期タスク。
+  // 後のセッションはこの記録から同じタスクを再開する（`/autofix-pr resume`）。
+  // 何もスケジュールしない `--once` では存在しない。
   watch?: AutofixPrWatchOptions;
   /** What rounds left for a person, newest last, for `status`. */
+  // 各ラウンドが人に任せた事項。
+  // `status` の表示用で、新しいものを末尾に置く。
   needsHuman?: NeedsHumanItem[];
   /** The `needsHuman` lines a summary that reached the PR has reported, and
    * the head it reported them on. Kept apart from `needsHuman`, which is
    * recorded before any POST so `status` survives a later failure: this one
    * advances only on a delivered (or adopted) summary, so a report that never
    * arrived stays due on the next run. */
+  // 実際に PR に届いた要約が報告した `needsHuman` の各行と、その時点の先端。
+  // 後で POST が失敗しても `status` で確認できるよう、投稿前に記録する `needsHuman` とは分ける。
+  // こちらは要約が届いたとき、または届いていたと確認したときだけ更新するため、届かなかった報告は次回も対象になる。
   reportedNeedsHuman?: { sha: string; texts: string[] };
   /** When `prepare` made this state (ISO 8601): a gate cursor older than
    * it is a former watch's, which `status` does not report. */
+  // `prepare` がこの状態を作った時刻（ISO 8601）。
+  // これより古いゲートのカーソルは過去の監視のものなので、`status` では表示しない。
   preparedAt?: string;
   /** Set by a `cleanup` that kept the worktree: the watch is over, and the
    * helpers of its rounds refuse until a start (`prepare`) resumes it. */
+  // 作業ツリーを残して `cleanup` した際に設定する。
+  // 監視は終了しており、`prepare` で再開するまではラウンドのヘルパーが処理を拒否する。
   ended?: { at: string; reason: string };
   /** Checks a round saw failing and has not seen pass since, written by
    * `snapshot`: the budget of fix pushes per failing check (Section 10). */
+  // ラウンドが失敗を確認した後、一度も成功を確認していないチェック。
+  // `snapshot` が記録し、失敗したチェックごとに修正をプッシュできる回数を管理する（第10節）。
   failingChecks?: FailingCheck[];
 }
 
 export interface FailingCheck {
   /** The check across its attempts: app, workflow, trigger and name. */
+  // 同じチェックの試行を通じて共通する識別情報。
+  // アプリ、ワークフロー、トリガー、名前からなる。
   identity: string;
   /** Its name, as the round reports it. */
+  // ラウンドの報告に使うチェック名。
   check: string;
   /** The head a round last saw it fail on. */
+  // ラウンドが最後にそのチェックの失敗を確認した先端。
   head: string;
   /** Heads of this watch's own pushes it failed on again since a round
    * first saw it fail. */
+  // ラウンドが最初の失敗を確認して以降、監視自身がプッシュして同じチェックが再び失敗した先端。
   pushes: number;
   /** The latest push of the watch the record counts from: only a push the
    * watch made after this one spends another, so a return to an earlier
    * push does not count twice. */
+  // 回数を数える起点となる監視の直近のプッシュ。
+  // その後に監視がプッシュしたときだけ残り回数を一つ消費するので、以前のプッシュに戻っても二重に計上しない。
   lastPush?: string;
   /** Heads the count has no result for yet — still running, or not
    * answered — oldest first, each with the record's `pushes` once that
    * read counted: a pass found there later leaves only the pushes counted
    * since. */
+  // 実行中または応答待ちで、まだ集計結果のない先端を古い順に並べる。
+  // それぞれについて、その読み取り結果を集計した時点の `pushes` を保持する。
+  // 後から成功が判明した場合は、それ以降に数えたプッシュだけが残る。
   unanswered?: UnansweredHead[];
 }
 
@@ -157,48 +215,74 @@ export interface UnansweredHead {
 
 export interface AutofixPrWatchOptions {
   /** Minutes between fires, one of `WATCH_INTERVALS`. */
+  // 実行間隔（分）。
+  // `WATCH_INTERVALS` のいずれか。
   every: number;
   /** False with `--no-reply`: rounds record what they handled, posting nothing. */
+  // `--no-reply` の場合は false。
+  // ラウンドは対処した事項を記録し、投稿は行わない。
   reply: boolean;
   /** False with `--no-resolve`: rounds reply without resolving review threads;
    * absent in states written before thread resolution (treated as true). */
+  // `--no-resolve` の場合は false。
+  // ラウンドは返信してもレビュースレッドを解決済みにしない。
+  // スレッド解決に対応する前の状態では省略されており、true と扱う。
   resolve?: boolean;
   /** The user's instructions for every round, on one line; '' for none. */
+  // 全ラウンドに適用するユーザーの指示を一行で記録する。
+  // 指示がなければ空文字列。
   instructions: string;
   /** The task that drives the watch, minted by every `schedule`: the gate of
    * any other task of the watch — a copy in a second process of the same
    * session, one a later start replaced — answers stop. */
+  // 監視を駆動するタスク。
+  // `schedule` のたびに新しく発行する。
+  // 同じセッションの別プロセスにあるコピーや後の開始操作で置き換えられたタスクなど、それ以外のタスクのゲートは停止を指示する。
   task?: string;
 }
 
 export interface NeedsHumanItem {
   /** The head the round answered it on. */
+  // ラウンドがその件に対処した先端。
   sha: string;
   /** When `reply` recorded it (ISO 8601). */
+  // `reply` が記録した時刻（ISO 8601）。
   at: string;
   /** One line: what it is and what a person has to decide. */
+  // 何が起きていて、人が何を決める必要があるのかを一行で示す。
   text: string;
 }
 
 /** The fire intervals a watch may use, in minutes (`--every`). */
+// 監視で選べる実行間隔（分、`--every`）。
 export const WATCH_INTERVALS: readonly number[] = [1, 2, 5, 10, 15, 30, 60];
 
 /** Items `needsHuman` keeps: the newest, as `status` lists them. */
+// `needsHuman` が保持する項目数。
+// `status` に表示される最新の項目を残す。
 export const MAX_NEEDS_HUMAN = 20;
 
 /** Longest instructions a watch's task carries in its prompt. */
+// 監視タスクのプロンプトが受け付ける指示の長さの上限。
 export const MAX_INSTRUCTIONS_CHARS = 2000;
 
 export interface PendingPost {
   /** A review thread's `replyTo`, or `summary` for the PR comment. */
+  // レビュースレッドの `replyTo`。
+  // PR へのコメントの場合は `summary`。
   where: number | 'summary';
   handled: string[];
   /** sha256 of the body as posted, marker included. */
+  // マーカーを含む投稿時の本文の SHA-256。
   bodyHash: string;
   /** The head the reply was posted on: a summary reports that head's push. */
+  // 返信を投稿した際の先端。
+  // 要約にはその先端へのプッシュを記載する。
   sha: string;
   /** For a summary: the `needsHuman` lines its body reports, so adopting it
    * marks exactly those as reported, never a later plan's. */
+  // 要約の場合は、本文で報告した `needsHuman` の各行。
+  // 投稿済みの要約を採用するときは、その行だけを報告済みにし、後の計画にある行を含めない。
   needsHuman?: string[];
 }
 
@@ -207,6 +291,9 @@ export interface PendingPost {
  * is gone: a later watch of the same PR starts from it, so it neither
  * answers the same comments again nor re-runs a check twice on one head.
  */
+// 監視が投稿した内容と対処した事項。
+// `cleanup` は状態ファイルの削除後もこれを保持する。
+// 同じ PR の次の監視はこの記録を引き継ぐので、同じコメントへの再返信や、同じ先端でのチェックの二重再実行を防げる。
 export interface AutofixPrHistory {
   version: 1;
   host: string;
@@ -220,6 +307,8 @@ export interface AutofixPrHistory {
   handledConflictSha?: string | null;
   /** Replies announced but not settled when the watch ended: the next watch
    * recognizes those that reached the PR. */
+  // 監視終了時点で投稿を予告したものの結果が未確定だった返信。
+  // 次の監視は、この記録から実際に PR に届いた返信を識別できる。
   pendingPosts?: PendingPost[];
   deferredRuns?: number[];
   heldChecks?: string[];
@@ -227,6 +316,8 @@ export interface AutofixPrHistory {
 
 /** The re-run floors of a watch, spent and held alike: a later run of a
  * check is the answer to either (`<identity>@<headSha>@<check run id>`). */
+// 再実行の基準となるチェック実行を、消費済みと保留中の両方について記録する（`<identity>@<headSha>@<check run id>`）。
+// どちらも、後続の実行がその結果を示す。
 export function rerunFloors(state: {
   rerunChecks?: string[];
   heldChecks?: string[];
@@ -238,13 +329,18 @@ export function rerunFloors(state: {
 }
 
 /** Pushes one watch may make before it stops (Section 10 of the design). */
+// 一つの監視が停止するまでに行えるプッシュの回数（設計書の第10節）。
 export const MAX_PUSHES = 20;
 
 /** Pushes of a watch a check may go on failing across before a round
  * leaves it for a person instead of fixing it again (Section 10). */
+// 同じチェックが失敗し続ける場合に、一つの監視で許容するプッシュの回数。
+// 上限に達したら、次のラウンドは再修正せずに人に任せる（第10節）。
 export const MAX_CHECK_FIX_PUSHES = 3;
 
 /** Checks `failingChecks` keeps, the most recently added last. */
+// `failingChecks` が保持するチェック。
+// 最後に追加したものを末尾に置く。
 export const MAX_FAILING_CHECKS = 100;
 
 /**
@@ -253,6 +349,9 @@ export const MAX_FAILING_CHECKS = 100;
  * counted again from the watch's latest push (Section 10) — whether or not
  * a round ever reads it, as one a fix merged in before pushing.
  */
+// 監視が把握する先端を `head` に更新した状態。
+// 監視がプッシュしていない先端は別の人のものなので、全チェックの修正プッシュ回数を戻し、監視の直近のプッシュを起点に数え直す（第10節）。
+// 修正にマージしてからプッシュする場合など、ラウンドがその先端を直接読まない場合も同様。
 export function withKnownHead(
   state: AutofixPrState,
   head: string,
@@ -260,6 +359,8 @@ export function withKnownHead(
   // Adopting a head from outside `push` invalidates any earlier round's push
   // evidence so a branch rollback to a previously pushed SHA cannot pass for
   // a push made by the current round.
+  // `push` 以外から先端を取り込むと、過去のラウンドでプッシュしたという記録は無効になる。
+  // 以前プッシュした SHA にブランチが戻っても、そのプッシュを現在のラウンドで行ったものと見なさないため。
   let base = state;
   if (head !== state.lastKnownHeadSha && state.lastPush !== undefined) {
     const { lastPush: _dropped, ...rest } = state;
@@ -283,6 +384,8 @@ export function withKnownHead(
 }
 
 /** Key of one failed attempt of a check on a head, as the gate cursor keys it. */
+// ある先端でチェックが失敗した一回の試行を表すキー。
+// ゲートのカーソルと同じ形式を使う。
 export function checkAttemptKey(
   check: string,
   headSha: string,
@@ -296,6 +399,9 @@ export function checkAttemptKey(
  * fire wakes the session only for a transition. Independent of the prepared
  * state file — a gate needs no worktree — and never moved by push or reply.
  */
+// `snapshot --gate` のカーソル。
+// プローブが報告済みの内容を記録し、次に状態が変化したときだけセッションを起こす。
+// ゲートには作業ツリーが不要なので準備済みの状態ファイルとは独立しており、プッシュや返信でも移動しない。
 export interface AutofixPrGateCursor {
   version: 1;
   host: string;
@@ -303,32 +409,53 @@ export interface AutofixPrGateCursor {
   repo: string;
   prNumber: number;
   /** The `gh` identity; its own comments are never events. */
+  // `gh` の認証ユーザー。
+  // このユーザー自身のコメントはイベントに含めない。
   viewer: string;
   prAuthor: string;
   /** Head SHA seen by the previous run; a different one is `head_moved`. */
+  // 前回の実行で確認した先端の SHA。
+  // 異なるものを見つけたら `head_moved` になる。
   headSha: string | null;
   /** GraphQL node ids of comments and reviews already reported, newest last.
    * Ids the query still returns are always kept; the rest are bounded. */
+  // 報告済みのコメントとレビューの GraphQL ノード ID。
+  // 新しいものを末尾に置く。
+  // クエリが今も返す ID はすべて保持し、それ以外の保持数には上限を設ける。
   reportedCommentIds: string[];
   /** `<check>@<headSha>@<attempt>` of failures already reported on the
    * current head. The attempt is the check run's id (`#<databaseId>`) or the
    * commit status's creation time, so a re-run that fails again is new. */
+  // 現在の先端で報告済みの失敗を示す `<check>@<headSha>@<attempt>`。
+  // 試行の識別子にはチェック実行の ID（`#<databaseId>`）またはコミットステータスの作成時刻を使うので、再実行で再び失敗すれば新しい失敗として扱える。
   reportedChecks: string[];
   /** Head SHA whose merge conflict was reported; null while mergeable. */
+  // マージ競合を報告済みの先端の SHA。
+  // マージ可能な間は null。
   conflictSha: string | null;
   /** Set once a merge or close was reported; the probe is quiet afterwards. */
+  // マージまたはクローズを報告した時点で設定する。
+  // 以後、プローブは何も報告しない。
   stopped: 'merged' | 'closed' | null;
   /** Connections the previous run found cut; a new cut is reported once. */
+  // 前回の実行で取得が途中までだったコネクション。
+  // 新たな打ち切りは一度だけ報告する。
   reportedTruncated: string[];
   /** `<identity>@<headSha>~<check run id>`: the latest run of each check the
    * last read of every check run listed. A read the time cut keeps it, and
    * reports no failure of an earlier run. */
+  // `<identity>@<headSha>~<check run id>` は、前回すべてのチェック実行を読み切った時点での、各チェックの最新の実行。
+  // 時間切れで読み取りが中断したときはこれを保持し、それ以前の実行の失敗を報告しない。
   latestChecks?: string[];
   /** The background fix attempt whose marker its session left behind,
    * reported once so a round handles its items again (Section 6.14). */
+  // セッション終了時にマーカーが残っていたバックグラウンド修正の試行。
+  // 一度だけ報告し、その項目をラウンドで再度扱う（第6.14節）。
   reportedAbandonedFix?: string;
   /** When the last run that printed something finished reading the PR: a
    * background fix starts only from a snapshot that began to read after. */
+  // 直近に何らかの出力を行った実行が、PR を読み終えた時刻。
+  // バックグラウンド修正を始められるのは、この時刻より後に読み取りを開始したスナップショットからだけ。
   reportedAt?: string;
 }
 
@@ -336,24 +463,38 @@ export interface AutofixPrPaths {
   worktreePath: string;
   statePath: string;
   /** `snapshot --gate` cursor; separate from the state file on purpose. */
+  // `snapshot --gate` のカーソル。
+  // 意図的に状態ファイルとは別にしている。
   gatePath: string;
   /** Touched by every run of the watch's own gate that read the PR. */
+  // 監視自身のゲートが PR を読み取るたびに更新する。
   checkedPath: string;
   /** The last prepared snapshot, whole: too long for a line of output. */
+  // 直近に準備したスナップショットの全文。
+  // 一行で出力するには長すぎる。
   snapshotPath: string;
   /** What GitHub said of bot comments: whether each answers another. */
+  // 各ボットコメントが別のコメントへの返信かどうかについて GitHub が返した情報。
   repliesPath: string;
   /** Held while a helper reads and writes the state file. */
+  // ヘルパーが状態ファイルを読み書きしている間、保持するロック。
   lockPath: string;
   /** The user's instructions for every round, written by the skill for
    * `schedule` to read. */
+  // 全ラウンドに適用するユーザーの指示。
+  // スキルが書き込み、`schedule` が読み取る。
   instructionsPath: string;
   /** The attempt of a fix agent running in the background (`fix-start`). */
+  // バックグラウンドで実行中の修正エージェントの試行（`fix-start`）。
   fixPath: string;
   branch: string;
   /** Where an in-place prepare fetches the PR head: outside refs/heads (no
    * branch of the watch's own) and private — the user's concurrent fetches
    * rewrite FETCH_HEAD in the shared checkout. Only in-place uses it. */
+  // 既存のチェックアウトを使う prepare が PR の先端をフェッチする専用の参照先。
+  // 監視独自のブランチを作らないため refs/heads の外に置く。
+  // 共有チェックアウトでユーザーが同時にフェッチすると FETCH_HEAD が書き換わるため、専用の参照先が要る。
+  // この方式でだけ使用する。
   headRef: string;
 }
 
@@ -362,6 +503,9 @@ export interface AutofixPrPaths {
  * worktree of a clone, so the clone-wide watch listing reads every worktree's
  * files from here, and outside the daemon a watch is rooted here too.
  */
+// クローンのメイン作業ツリーのルート。
+// クローン内の全作業ツリーがブランチを共有するため、クローン全体の監視一覧はここを起点に全作業ツリーのファイルを読む。
+// デーモンの外では監視のルートもここに置く。
 export { repoRoot };
 
 /**
@@ -377,6 +521,13 @@ export { repoRoot };
  * clone shares it, as before. A main-worktree session resolves to the same
  * directory either way.
  */
+// 監視の作業ツリーと状態を置くディレクトリ（`.qwen/tmp`）。
+// デーモンでは修正エージェントのコマンドをセッション自身の作業ディレクトリ内でのみ実行する。
+// リンクされた作業ツリーから監視を準備するときは、その作業ツリー内にファイルを置く必要がある。
+// クローンのメイン作業ツリー配下に置くと常に許可範囲の外になり、デーモンのシェルがすべてのコマンドを拒否するため、`prepare` は何も作成せずに終了する。
+// セッション自身の作業ツリーの最上位を起点にすれば許可範囲に収まる。
+// デーモンの外ではこの制限がないため、従来どおりクローンを起点にすべての作業ツリーで監視を共有する。
+// メイン作業ツリーでのセッションでは、どちらの方式でも同じディレクトリになる。
 export function watchRoot(): string {
   if (process.env['QWEN_CODE_SERVE'] === '1') {
     return git('rev-parse', '--show-toplevel');
@@ -393,6 +544,11 @@ export function watchRoot(): string {
  * only ever parse the `-z` output here and fall back to the main worktree
  * alone when git has no `-z`.
  */
+// `git worktree list --porcelain -z` が返す作業ツリーのパス。
+// 先頭はメイン作業ツリー。
+// NUL 区切りにすることで、改行を含むパスも一つのレコードとして読める。
+// パスの一部を別の `worktree ` ルートと誤認し、クローン外まで走査することを防ぐ。
+// 行区切りではこのようなパスを安全に表現できないため、呼び出し元は `-z` の出力だけを解析し、そのオプションが使えない Git ではメイン作業ツリーだけを対象にする。
 export function parseWorktreePaths(nulOutput: string): string[] {
   const paths: string[] = [];
   for (const field of nulOutput.split('\0')) {
@@ -410,6 +566,10 @@ export function parseWorktreePaths(nulOutput: string): string[] {
  * the first record, never a fabricated one) rather than risk reading outside
  * the clone. `repoRoot` throws outside a repository, as it always has.
  */
+// 一回の Git コマンドでクローンの全作業ツリーを取得し、NUL 区切りでメインから順に読む。
+// Git 2.36 より前は `-z` を使えず、行区切りでは改行入りのパスを安全に列挙できない。
+// 意図せずクローン外を読まないよう、代替処理では先頭の本来のレコードであるメイン作業ツリーだけを走査する。
+// リポジトリ外で `repoRoot` が例外を投げる点は従来どおり。
 export function cloneWorktreeRoots(): string[] {
   const z = gitOpt('worktree', 'list', '--porcelain', '-z');
   if (z !== null) return parseWorktreePaths(z);
@@ -425,6 +585,12 @@ export function cloneWorktreeRoots(): string[] {
  * another. Only the JSON metadata is read; no git command runs in a discovered
  * worktree.
  */
+// この PR の状態を `.qwen/tmp` に保持する作業ツリー。
+// クローン内に該当する監視がなければ null。
+// 監視は準備した場所に置かれるため、セッション移動後のヘルパーは自身の cwd からその場所を推定できない。
+// 既存の監視を操作するヘルパーはすべて、ここで対象を特定する。
+// ある作業ツリーに古い状態ファイルがあっても、別の作業ツリーに稼働中の監視があれば後者を優先する。
+// 読むのは JSON メタデータだけで、見つかった作業ツリー内では Git コマンドを実行しない。
 export function findWatchRoot(prNumber: number): string | null {
   assertPositiveInteger(prNumber, 'PR number');
   let found: string | null = null;
@@ -433,6 +599,9 @@ export function findWatchRoot(prNumber: number): string | null {
     // A sibling whose `.qwen/tmp` is a regular file or inaccessible throws
     // ENOTDIR/EACCES here; isolate it so a healthy watch elsewhere is still
     // discovered (the listing isolates the same failure).
+    // 別の作業ツリーで `.qwen/tmp` が通常ファイルの場合は ENOTDIR、アクセスできない場合は EACCES が発生する。
+    // その失敗を該当ツリーに限定し、ほかで正常に動く監視は引き続き検出する。
+    // 一覧取得でも同じ扱いにする。
     let hasState: boolean;
     try {
       hasState = isRegularFile(paths.statePath);
@@ -459,6 +628,13 @@ export function findWatchRoot(prNumber: number): string | null {
  * session's working directory, and cleanup must reach a watch in any worktree
  * to end it; the daemon guards the fix agent's commands separately.
  */
+// ヘルパーが操作するルート。
+// 既存の監視がクローン内にあれば、準備した場所を探して使うので、移動したセッションでも見つけられる。
+// 新規の prepare ではセッション自身のルートを使う。
+// ディレクトリの範囲を検査するのはここではない。
+// `prepare` は解決後の作業ツリーがセッションの作業ディレクトリ外にあれば拒否する。
+// 一方、cleanup は監視を終えるため、どの作業ツリーにある監視にも到達する必要がある。
+// デーモンは修正エージェントのコマンドを別途検査する。
 export function resolveWatchRoot(prNumber: number): string {
   return findWatchRoot(prNumber) ?? watchRoot();
 }
@@ -494,6 +670,12 @@ export function anchorStoreRoot(): string {
  * (unconfirmed) key and fails closed. It survives take-overs (same clone); a
  * clone move re-confirms under the new main on resume.
  */
+// 一つのクローンにある一つのリポジトリの PR に対応するアンカーファイル。
+// リポジトリ、PR、クローンのメイン作業ツリーの識別子をキーに含める。
+// 同じ PR を二つの独立したクローンで監視してもアンカーは別々なので、一方の準備や再開で他方は無効にならない。
+// 識別子はヘルパー自身の cwd から求めたメイン作業ツリー。
+// cwd の参照先が変わると別の未確認キーになり、検証に失敗する。
+// 同じクローンでの監視の引き継ぎにはそのまま使え、クローンを移動した場合は再開時に新しいメイン作業ツリーで確認し直す。
 export function anchorPath(
   repository: { host: string; owner: string; repo: string },
   prNumber: number,
@@ -509,6 +691,8 @@ export function anchorPath(
     .replace(/[^a-z0-9._@+-]/g, '_');
   // Lexical resolve, not realpath: the discriminator must be stable for a path
   // that may no longer exist (a stale anchor left by a clone move).
+  // realpath を照会せず、パスを文字列として解決する。
+  // クローンの移動で古いアンカーが残った場合など、元のパスが存在しなくても識別子は一定である必要がある。
   const cloneKey = createHash('sha256')
     .update(resolve(cloneRoot))
     .digest('hex')
@@ -531,6 +715,11 @@ export interface WatchAnchor {
  * (`git worktree repair`). Defense-in-depth, not a security boundary — see
  * `anchorStoreRoot`.
  */
+// prepare または resume 時のヘルパーの cwd に基づき、監視対象として確認したクローンを記録する。
+// ワークスペース外の保存場所に不可分に書き込み、リンクがあれば置き換える。
+// resume は現在の cwd から確認し直すので、クローンを正規に移動して `git worktree repair` を実行したときも新しいメイン作業ツリーでアンカーを作り直せる。
+// 多層防御の一部であり、セキュリティ境界ではない。
+// 詳しくは `anchorStoreRoot` を参照。
 export function writeAnchor(
   repository: { host: string; owner: string; repo: string },
   prNumber: number,
@@ -538,6 +727,8 @@ export function writeAnchor(
 ): void {
   // Key by the clone being confirmed (the value), not the transient cwd, so the
   // write is correct regardless of where the caller's cwd points at this moment.
+  // 一時的な cwd ではなく、確認するクローン（値）をキーに使う。
+  // 書き込みの瞬間に呼び出し元の cwd がどこを指していても正しく記録できる。
   const path = anchorPath(repository, prNumber, trustRoot);
   mkdirSync(dirname(path), { recursive: true });
   const anchor: WatchAnchor = { trustRoot, ...repository };
@@ -545,12 +736,16 @@ export function writeAnchor(
 }
 
 /** Read a watch's confirmed anchor, or null when none was confirmed. */
+// 監視対象として確認済みのアンカーを読む。
+// 確認されたものがなければ null。
 export function readAnchor(
   repository: { host: string; owner: string; repo: string },
   prNumber: number,
 ): WatchAnchor | null {
   // Key by the clone the helper runs in; a genuine helper matches the clone
   // confirmed at prepare, a repointed cwd resolves to an unconfirmed key.
+  // ヘルパーを実行しているクローンをキーにする。
+  // 正規のヘルパーなら prepare で確認したクローンと一致し、cwd の参照先が変われば未確認のキーになる。
   const path = anchorPath(repository, prNumber, repoRoot());
   if (!isRegularFile(path)) return null;
   try {
@@ -582,6 +777,11 @@ export function readAnchor(
  * security boundary against a round that can write any same-user file (see
  * `anchorStoreRoot` and the design doc's "Threat model and limitations").
  */
+// 監視の gitfile が属するクローンの検証には、prepare または resume 時に確認したアンカーを使う。
+// ワークスペース外のストアから、ヘルパーの現在のメイン作業ツリー（`repoRoot()`）をキーに読み取る。
+// このクローンの確認済みアンカーがなければ、ラウンドが書き換えられる状態ファイルには頼らず検証を失敗させる。
+// cwd の参照先が変わると未確認のキーになるため、Git の参照先の書き換えを検出できる。
+// ただし同じユーザーのファイルすべてに書き込めるラウンドに対しては、多層防御の一部であり、セキュリティ境界にはならない（`anchorStoreRoot` と設計書の「Threat model and limitations」参照）。
 export function trustAnchor(state: {
   prNumber: number;
   host: string;
@@ -606,6 +806,11 @@ export function trustAnchor(state: {
  * File reads only — no git command — so the daemon's listing stays within its
  * single git call.
  */
+// 監視の走査で読み取れる作業ツリーのルートをメインから順に返す。
+// 他のルートの `.qwen/tmp` 以下に入れ子になった監視用作業ツリーは除外し、そこに追跡された状態ファイルを本来の監視と誤認しないようにする。
+// 残りは本来のクローンに属することを一つずつ確認する。
+// 古い登録先が今は別のリポジトリになっている場合や、別の作業ツリーの `.git` が書き換わっている場合、そのツリーをこのクローンのものとして読まない。
+// ここではファイルだけを読み、デーモンの一覧取得に使う Git コマンドは一回にとどめる。
 export function vouchedScanRoots(roots: string[]): string[] {
   if (roots.length === 0) return [];
   const main = roots[0]!;
@@ -620,6 +825,8 @@ export function vouchedScanRoots(roots: string[]): string[] {
   try {
     // A non-bare main worktree keeps its git dir in `.git`; a bare clone's
     // main entry IS the git dir (it has no `.git` child).
+    // 通常のメイン作業ツリーの Git ディレクトリは `.git` にある。
+    // ベアクローンではメインの項目自体が Git ディレクトリで、配下に `.git` はない。
     const dotGit = join(main, '.git');
     genuineCommon = realpathSync(existsSync(dotGit) ? dotGit : main);
     genuineWorktrees = realpathSync(join(genuineCommon, 'worktrees'));
@@ -627,6 +834,9 @@ export function vouchedScanRoots(roots: string[]): string[] {
     // The genuine anchor cannot be established (no linked-worktree entries
     // yet, or an unreadable git dir). An unavailable anchor is not validation
     // success: do not fail open to unvouched siblings, trust only the primary.
+    // リンクされた作業ツリーの登録がまだない場合や Git ディレクトリが読めない場合は、正規のアンカーを確認できない。
+    // アンカーの不在を検証成功とせず、未検証の別の作業ツリーを採用しない。
+    // 信頼するのはメインだけ。
     return notNested.slice(0, 1);
   }
   return notNested.filter(
@@ -635,6 +845,7 @@ export function vouchedScanRoots(roots: string[]): string[] {
 }
 
 /** Whether `root`'s `.git` names this clone's own worktree entry, and back. */
+// `root` の `.git` がこのクローン自身の作業ツリー登録を指し、その登録も同じ作業ツリーを指し返しているか。
 function vouchesForClone(
   root: string,
   genuineCommon: string,
@@ -687,6 +898,8 @@ function vouchesForClone(
 }
 
 /** Throws unless `value` is a positive integer; `what` names it. */
+// `value` が正の整数でなければ例外を投げる。
+// `what` はその値の名前。
 export function assertPositiveInteger(value: number, what: string): void {
   if (!Number.isInteger(value) || value < 1) {
     throw new TypeError(`${what} must be a positive integer, got ${value}`);
@@ -699,6 +912,9 @@ export function assertPositiveInteger(value: number, what: string): void {
  * and head branch the state names, not the worktree path the PR number
  * alone derives.
  */
+// 状態を読み込んだヘルパーが操作するパス。
+// `root` 配下の監視ファイルに加え、既存のチェックアウトを使う監視では、状態に記録されたユーザーのチェックアウトと先端ブランチを使う。
+// 後者の場合、PR 番号だけから導かれる作業ツリーを使うわけではない。
 export function statePaths(
   root: string,
   state: AutofixPrState,
@@ -711,6 +927,7 @@ export function statePaths(
 
 export function autofixPrPaths(root: string, prNumber: number): AutofixPrPaths {
   // The number goes into file names, the branch name and `refs/pull/<n>/head`.
+  // この番号はファイル名、ブランチ名、および `refs/pull/<n>/head` に組み込まれる。
   assertPositiveInteger(prNumber, 'PR number');
   const tmp = join(root, '.qwen', 'tmp');
   return {
@@ -722,6 +939,8 @@ export function autofixPrPaths(root: string, prNumber: number): AutofixPrPaths {
     repliesPath: join(tmp, `autofix-pr-${prNumber}-replies.json`),
     // Not `autofix-pr-<n>-…`: cleanup's sweep of the watch's files must not
     // take a lock another helper holds.
+    // `autofix-pr-<n>-…` という名前は使わない。
+    // cleanup が監視のファイルを一掃する際に、ほかのヘルパーが保持しているロックまで削除しないようにする。
     lockPath: join(tmp, `autofix-pr-${prNumber}.lock`),
     instructionsPath: join(tmp, `autofix-pr-${prNumber}-instructions.txt`),
     fixPath: join(tmp, `autofix-pr-${prNumber}-fix.json`),
@@ -735,6 +954,9 @@ export function autofixPrPaths(root: string, prNumber: number): AutofixPrPaths {
  * worktree, in reach of the code a round runs: a FIFO planted under one of
  * their names would block whatever reads it, the lock held.
  */
+// `path` が通常ファイルかどうかを調べる。
+// 監視ファイルは作業ツリーの隣にあり、ラウンドが実行するコードからも届く。
+// 通常ファイルだけを許可することで、ロックを保持したまま FIFO の読み取りで停止するのを防ぐ。
 export function isRegularFile(path: string): boolean {
   return lstatSync(path, { throwIfNoEntry: false })?.isFile() === true;
 }
@@ -745,6 +967,10 @@ export function isRegularFile(path: string): boolean {
  * FIFO put in its place after a check would otherwise hang the reader — the
  * daemon's included, which lists the watches on its own thread.
  */
+// 通常ファイルの本文を返し、存在しなければ null を返す。
+// リンクをたどらず、ブロックせずに開き、実際に開いた対象の種別を判定する。
+// 事前確認の後で対象が FIFO に変わった場合にも、読み取りが停止しないようにするため。
+// これは自分のスレッドで監視を列挙するデーモンにも当てはまる。
 export function readRegularFile(path: string): string | null {
   let fd: number;
   try {
@@ -802,6 +1028,11 @@ export function writeGateCursor(
  * instance, but any other port may name another one, so it is kept (unlike
  * remote matching, where a Git transport's port says nothing about the API).
  */
+// 二つの `host/owner/repo` が同じリポジトリを表すか調べる。
+// GitHub は所有者とリポジトリの名前の大小文字を区別しない。
+// ここでのホストは API のホストであり、大小文字、末尾のドット、既定ポートの有無によってインスタンスは変わらない。
+// 既定以外のポートは別インスタンスを表し得るため保持する。
+// Git の転送に使うポートから API を特定できないリモート照合とは扱いが異なる。
 export function sameRepository(
   a: { host: string; owner: string; repo: string },
   b: { host: string; owner: string; repo: string },
@@ -820,6 +1051,8 @@ const SHA_RE = /^[0-9a-f]{40,64}$/;
  * without running git. The name reaches git inside refspecs, where a `:`
  * would name a second ref to write and a `*` a pattern.
  */
+// Git が `git check-ref-format --branch` で認めるブランチ名か、Git を実行せずに検査する。
+// この名前は refspec の一部として Git に渡され、そこでコロンは書き込み先参照の区切り、アスタリスクはパターンとして解釈される。
 export function isBranchName(name: string): boolean {
   return !(
     name === '' ||
@@ -828,6 +1061,7 @@ export function isBranchName(name: string): boolean {
     name.endsWith('/') ||
     name.endsWith('.') ||
     // Control characters and space, and the characters git reserves.
+    // 制御文字と空白、および Git が予約している文字。
     [...name].some((char) => char.charCodeAt(0) <= 0x20 || char === '\x7f') ||
     /[~^:?*[\\]/.test(name) ||
     name.includes('..') ||
@@ -840,17 +1074,22 @@ export function isBranchName(name: string): boolean {
 }
 
 /** What a POSIX shell gives a meaning to, beyond what git refuses in a ref. */
+// Git が参照名で禁止するもの以外に、POSIX シェルが特別な意味を与える文字。
 const SHELL_SPECIAL = /[;&|$`<>()'"{}!#]/;
 
 /**
  * Whether a name can go into a shell command as it is: the round's brief has
  * the fix agent fetch and merge `<remote>/<baseRefName>`.
  */
+// 名前をそのままシェルコマンドに渡せるかどうか。
+// ラウンドの指示では修正エージェントが `<remote>/<baseRefName>` をフェッチしてマージする。
 export function isCommandSafeName(name: string): boolean {
   return !SHELL_SPECIAL.test(name);
 }
 
 /** The strings of a list read from a file, or [] for anything else. */
+// ファイルから読み取ったリスト内の文字列。
+// それ以外の入力では空配列。
 export function stringList(value: unknown): string[] {
   return Array.isArray(value)
     ? value.filter((item): item is string => typeof item === 'string')
@@ -927,6 +1166,8 @@ export function stateDefect(state: AutofixPrState): string | null {
   }
   // Lists the helpers spread and look up: anything else would fail them
   // halfway through, or count a budget wrong.
+  // ヘルパーが展開または検索するリスト。
+  // 型が違うと処理が途中で失敗したり、残り回数を誤って数えたりする。
   if (!isStringList(state.handledCommentIds)) return 'handledCommentIds';
   if (!isStringList(state.postedCommentIds)) return 'postedCommentIds';
   if (state.handledChecks !== undefined && !isStringList(state.handledChecks)) {
@@ -970,6 +1211,7 @@ export function stateDefect(state: AutofixPrState): string | null {
     return 'lastPush';
   }
   // `schedule` puts these into the scheduled task's prompt.
+  // `schedule` が定期タスクのプロンプトに組み込む項目。
   if (state.watch !== undefined && !isWatchOptions(state.watch)) {
     return 'watch';
   }
@@ -1063,8 +1305,10 @@ function isWatchOptions(value: unknown): value is AutofixPrWatchOptions {
     typeof watch.instructions === 'string' &&
     watch.instructions.length <= MAX_INSTRUCTIONS_CHARS &&
     // A prompt is one line, and says what it shows.
+    // プロンプトは一行に収め、画面に見える文字がそのまま指示になるようにする。
     !/[\p{Cc}\p{Cf}\u2028\u2029]/u.test(watch.instructions) &&
     // It goes into the gate command.
+    // タスクの識別子はゲートのコマンドに渡される。
     (watch.task === undefined || /^[0-9a-f]{12}$/.test(watch.task))
   );
 }
@@ -1083,6 +1327,8 @@ function isNeedsHumanItem(value: unknown): value is NeedsHumanItem {
 export function readState(statePath: string): AutofixPrState | null {
   // A FIFO planted under the name would block every helper; a link, even
   // one to nothing, is no state the helpers wrote.
+  // この名前の FIFO はすべてのヘルパーの読み取りを待たせてしまう。
+  // リンクも、参照先の有無を問わず、ヘルパーが書いた状態ファイルとしては認めない。
   const entry = lstatSync(statePath, { throwIfNoEntry: false });
   if (entry === undefined) return null;
   if (!entry.isFile()) {
@@ -1091,6 +1337,7 @@ export function readState(statePath: string): AutofixPrState | null {
     );
   }
   // Replaced since by something that is no regular file: refused alike.
+  // その後、通常ファイル以外に置き換わった場合も同様に拒否する。
   let text: string | null;
   try {
     text = readRegularFile(statePath);
@@ -1114,6 +1361,8 @@ export function readState(statePath: string): AutofixPrState | null {
   }
   // The fields these hold, and nothing else: what reaches `status`, a
   // rebuilt state and the next write is what the helpers wrote.
+  // 各項目について、ここに挙げたフィールドだけを取り出す。
+  // `status`、再構築した状態、次回の書き込みに渡す内容を、ヘルパー自身が書いたものに限る。
   const {
     watch,
     ended,
@@ -1190,6 +1439,8 @@ export function readState(statePath: string): AutofixPrState | null {
  * a round runs could plant one there to have a helper write outside
  * `.qwen/tmp`.
  */
+// 監視ファイルへの書き込みではリンクをたどらずに置き換える。
+// ラウンド内でリンクを作成されても、ヘルパーの書き込みが `.qwen/tmp` の外に及ばないようにする。
 export const NO_FOLLOW = { noFollow: true } as const;
 
 export function writeState(statePath: string, state: AutofixPrState): void {
@@ -1205,6 +1456,9 @@ export function writeState(statePath: string, state: AutofixPrState): void {
  * PRs of the same number in several repositories (a fork and its upstream),
  * so the file is named after the repository as well.
  */
+// 特定のリポジトリの PR 履歴の保存先。
+// 一つのクローンで、フォーク元とフォーク先など、異なるリポジトリの同じ番号の PR を監視することがある。
+// このためファイル名にはリポジトリの情報も含める。
 export function historyPath(
   paths: AutofixPrPaths,
   repository: { host: string; owner: string; repo: string },
@@ -1212,6 +1466,8 @@ export function historyPath(
   // `+` and `@` appear in no host, owner or repository name, so every
   // repository has a name of its own; `.history.json` keeps the name from
   // ever ending like a file the skill may write (`-plan.json`).
+  // ホスト名、所有者名、リポジトリ名には `+` と `@` が現れないため、これらを区切りに使えば各リポジトリに固有の名前が付く。
+  // `.history.json` で終わるようにして、スキルが書くファイル（`-plan.json`）と同じ末尾にならないようにする。
   const slug = [
     normalizeGhHostForUrl(repository.host).replace(/:/g, '@'),
     normalizeSegment(repository.owner),
@@ -1226,6 +1482,7 @@ export function historyPath(
 }
 
 /** Every history file of the PR's number starts with this. */
+// 同じ PR 番号に属するすべての履歴ファイルが、この文字列で始まる。
 export function historyPrefix(paths: AutofixPrPaths): string {
   return basename(paths.statePath).replace(/-state\.json$/, '-history-');
 }
@@ -1233,6 +1490,7 @@ export function historyPrefix(paths: AutofixPrPaths): string {
 export function readHistory(path: string): AutofixPrHistory | null {
   if (lstatSync(path, { throwIfNoEntry: false }) === undefined) return null;
   // Its callers replace an unreadable history.
+  // 呼び出し元は読み取れない履歴を置き換える。
   if (!isRegularFile(path)) throw new Error(`${path} is not a regular file`);
   const parsed = JSON.parse(readFileSync(path, 'utf8')) as AutofixPrHistory;
   if (parsed.version !== 1) {
@@ -1242,6 +1500,8 @@ export function readHistory(path: string): AutofixPrHistory | null {
   }
   // A field that is not what it should be is dropped, not the history: the
   // rest still keeps a later watch from answering or re-running twice.
+  // 形式が正しくないフィールドだけを捨て、履歴の残りは保持する。
+  // 残った情報を使えば、後の監視で返信や再実行が重複するのを防げる。
   return {
     ...parsed,
     handledCommentIds: stringList(parsed.handledCommentIds),
@@ -1264,6 +1524,7 @@ export function readHistory(path: string): AutofixPrHistory | null {
 }
 
 /** Adds what a watch's state posted and handled to its PR's history. */
+// 一つの監視が投稿した内容と対処した事項を、その PR の履歴に追加する。
 export function keepHistory(
   paths: AutofixPrPaths,
   state: AutofixPrState,
@@ -1274,6 +1535,7 @@ export function keepHistory(
     earlier = readHistory(path);
   } catch {
     // An unreadable history is replaced rather than blocking cleanup.
+    // 履歴が読み取れなければ置き換え、cleanup が先に進めるようにする。
   }
   if (earlier && !sameRepository(earlier, state)) earlier = null;
   const union = (a: unknown, b: unknown) => [
@@ -1297,11 +1559,15 @@ export function keepHistory(
     // The watch's own lists: `prepare` started it from the history, and
     // `reply` and `rerun` have settled what they could since. Merging the
     // history in again would bring back what was settled.
+    // 監視自身のリスト。
+    // `prepare` が履歴から初期化した後、`reply` と `rerun` が確定できた項目を処理している。
+    // ここで履歴を再びマージすると、確定済みの項目が戻ってしまう。
     pendingPosts: state.pendingPosts ?? earlier?.pendingPosts ?? [],
     deferredRuns: state.deferredRuns ?? earlier?.deferredRuns ?? [],
     heldChecks: state.heldChecks ?? earlier?.heldChecks ?? [],
   };
   // A directory planted under the name would refuse the write forever.
+  // 同じ名前のディレクトリがあると、書き込みがいつまでも成功しない。
   const entry = lstatSync(path, { throwIfNoEntry: false });
   if (entry && !entry.isFile() && !entry.isSymbolicLink()) {
     rmSync(path, { recursive: true, force: true });
@@ -1314,11 +1580,16 @@ export function keepHistory(
  * Longer than any helper may run (a push waits up to nine minutes for its
  * hooks, inside the shell tool's ten), so a lock this old is left over.
  */
+// どのヘルパーの実行上限よりも長い。
+// プッシュがフックを待つのは最長9分で、シェルツールの上限は10分。
+// この時間を過ぎたロックは以前の実行の残りである。
 const LOCK_STALE_MS = 15 * 60_000;
 
 interface LockToken {
   pid: number;
   /** The pid namespace: a pid means something only inside its own. */
+  // PID 名前空間。
+  // PID が意味を持つのは自身の名前空間内だけ。
   ns: string | null;
   at: number;
   id: string;
@@ -1338,12 +1609,17 @@ function pidNamespace(): string | null {
  * always alive, so the holder's pid is asked only from the same namespace;
  * otherwise a lock is stale once it is older than any helper runs.
  */
+// すでに終了したヘルパーが残したロックかどうかを調べる。
+// サンドボックスがコマンドごとに別の PID 名前空間を使う場合、同じ PID が再利用され、PID 1 は常に存在する。
+// 保持者の PID を確かめるのは同じ名前空間にいるときだけ。
+// それ以外では、すべてのヘルパーの最長実行時間を超えて初めて古いロックと見なす。
 function lockIsStale(raw: string, mtimeMs: number): boolean {
   let token: LockToken | null = null;
   try {
     token = JSON.parse(raw) as LockToken;
   } catch {
     // Unreadable: judged by its age alone.
+    // 読み取れなければ、経過時間だけで判定する。
   }
   const at = typeof token?.at === 'number' ? token.at : mtimeMs;
   if (Date.now() - at > LOCK_STALE_MS) return true;
@@ -1358,6 +1634,11 @@ function lockIsStale(raw: string, mtimeMs: number): boolean {
  * a push, a reply or a re-run. The lock appears whole, through a hard link
  * of a file already written, and is removed only while it is still ours.
  */
+// 監視のロックを保持して `fn` を実行する。
+// モデルが複数のツールを並行して呼び出しても、二つのヘルパーが同時に状態ファイルを読み書きすることはない。
+// 並行して読み書きすると、後のヘルパーが先に読み込んだ内容を書き戻し、最初のプッシュ、返信、再実行の記録を消しかねない。
+// 書き込み済みファイルのハードリンクを作るため、ロックは完全な状態で出現する。
+// 削除するのは自分が所有している間だけ。
 export function withWatchLock<T>(
   paths: AutofixPrPaths,
   prNumber: number,
@@ -1376,6 +1657,9 @@ export function withWatchLock<T>(
   } catch (err) {
     // No directory to hold the lock: no watch was ever prepared here, or
     // its files were removed since. `prepare` makes the directory first.
+    // ロックを置くディレクトリがない。
+    // ここで監視が準備されたことがないか、準備後にファイルが削除されたことを示す。
+    // `prepare` は最初にディレクトリを作る。
     if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
       throw new AutofixPrRefusal(
         'not_prepared',
@@ -1394,7 +1678,7 @@ export function withWatchLock<T>(
       try {
         stat = lstatSync(lockPath);
       } catch {
-        continue; // Released meanwhile.
+        continue; // Released meanwhile.（その間にロックが解放された。）
       }
       if (stat.isSymbolicLink()) {
         rmSync(lockPath, { force: true });
@@ -1409,7 +1693,7 @@ export function withWatchLock<T>(
       try {
         held = readFileSync(lockPath, 'utf8');
       } catch {
-        continue; // Released meanwhile.
+        continue; // Released meanwhile.（その間にロックが解放された。）
       }
       if (attempt === 0 && lockIsStale(held, stat.mtimeMs)) {
         if (breakStaleLock(lockPath, held, pending)) break;
@@ -1430,6 +1714,7 @@ export function withWatchLock<T>(
       if (readFileSync(lockPath, 'utf8') === token) unlinkSync(lockPath);
     } catch {
       // Already gone.
+      // すでに削除されている。
     }
   }
 }
@@ -1441,6 +1726,10 @@ export function withWatchLock<T>(
  * no other helper can slip in between, and a fresh lock is never touched.
  * True when this helper now holds the lock.
  */
+// 古いロックを引き継ぐ。
+// `<lock>.break` の保護下で一つのヘルパーだけが操作し、古いトークンを保持したままのロックを一回の rename で `pending`（このヘルパー自身のトークン）に置き換える。
+// ロックのパスが空く瞬間がないため、ほかのヘルパーは割り込めず、新しいロックには触れない。
+// このヘルパーがロックを取得できたら true。
 export function breakStaleLock(
   lockPath: string,
   stale: string,
@@ -1453,7 +1742,7 @@ export function breakStaleLock(
     try {
       current = readFileSync(lockPath, 'utf8');
     } catch {
-      return false; // Gone already: the caller takes it the usual way.
+      return false; // Gone already: the caller takes it the usual way.（すでにロックがないため、呼び出し元が通常の方法で取得する。）
     }
     if (current !== stale) return false;
     renameSync(pending, lockPath);
@@ -1467,6 +1756,8 @@ export function breakStaleLock(
  * Takes `<lock>.break`. One left by a killed helper is cleared once it is a
  * minute old — either way from now, for a clock that is off — and taken.
  */
+// `<lock>.break` を取得する。
+// 強制終了したヘルパーが残したものは、時刻のずれを考慮し、タイムスタンプが現在より過去でも未来でも1分離れていれば消去して取得する。
 function takeBreaker(breaker: string): boolean {
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
@@ -1480,6 +1771,7 @@ function takeBreaker(breaker: string): boolean {
         rmSync(breaker, { force: true });
       } catch {
         // Gone: try again.
+        // すでにないため、もう一度試す。
       }
     }
   }
@@ -1487,6 +1779,8 @@ function takeBreaker(breaker: string): boolean {
 }
 
 /** Creates the lock, or answers false when it exists. */
+// ロックを作成する。
+// すでに存在する場合は false を返す。
 function takeLock(pending: string, lockPath: string, token: string): boolean {
   try {
     linkSync(pending, lockPath);
@@ -1496,6 +1790,8 @@ function takeLock(pending: string, lockPath: string, token: string): boolean {
   }
   // No hard links on this file system: an exclusive create is still
   // exclusive, though its content lands a moment later.
+  // このファイルシステムではハードリンクを作れない。
+  // 排他的作成でも排他性は保てるが、内容が書き込まれるのはその直後になる。
   try {
     writeFileSync(lockPath, token, { flag: 'wx' });
     return true;
@@ -1512,6 +1808,7 @@ function processAlive(pid: number): boolean {
     return true;
   } catch (err) {
     // EPERM: it exists, under another user.
+    // EPERM は、別のユーザーのプロセスとして存在することを示す。
     return (err as NodeJS.ErrnoException).code === 'EPERM';
   }
 }
@@ -1591,6 +1888,10 @@ function throwTrackedWatchFiles(
  * explicit pathspec-magic env resets, and `GIT_TIMEOUT_MS`; fails closed on
  * any git error.
  */
+// 対象 PR の監視ファイルをローカルの Git インデックスが一つでも追跡していれば拒否する。
+// 対象は状態、履歴、ゲートのカーソル、指示、返信、ロックとその解除用ロック、および `.qwen/tmp/autofix-pr-<n>*` 配下の作業ツリー登録。
+// Git の環境を整理し、パス仕様の解釈を切り替える環境設定を明示的にリセットして、`GIT_TIMEOUT_MS` を適用する。
+// Git がエラーを返した場合も処理を拒否する。
 export function assertWatchFilesNotTracked(
   checkout: string,
   prNumber: number,
@@ -1656,6 +1957,10 @@ function listTreeEntries(
  * in-place fast-forward can never materialize a forged watch file from the
  * PR branch.
  */
+// フェッチした PR の先端ツリーが対象 PR の監視ファイルを追跡していれば拒否する。
+// ルートから `.qwen/`、`tmp/` の順に大小文字を区別せず調べる。
+// `git ls-tree` が受け付けない特殊なパス指定には依存しない。
+// 遅れていたチェックアウトや既存チェックアウトの早送りによって、PR ブランチにある不正な監視ファイルが展開されることを防ぐ。
 export function assertTreeHasNoWatchFiles(
   checkout: string,
   prNumber: number,
@@ -1698,6 +2003,8 @@ export function assertTreeHasNoWatchFiles(
 }
 
 /** `--task` of a round's helpers: the scheduled task that woke the round. */
+// ラウンドを起動した定期タスク。
+// 各ヘルパーの `--task` で指定する。
 export const TASK_OPTION = {
   type: 'string',
   describe:
@@ -1705,6 +2012,8 @@ export const TASK_OPTION = {
 } as const;
 
 /** The `--task` a helper was given, or undefined. */
+// ヘルパーに指定した `--task` の値。
+// 省略時は undefined。
 export function taskArg(argv: Record<string, unknown>): string | undefined {
   return argv['task'] === undefined ? undefined : String(argv['task']);
 }
@@ -1716,8 +2025,11 @@ export function taskArg(argv: Record<string, unknown>): string | undefined {
  * `schedule` replaced its task, or before the watch was stopped, is refused
  * here rather than act on the PR with options the user has since changed.
  */
+// ラウンドのヘルパーは、セッションが監視を所有していること、作業ツリーを残す `cleanup` によって監視が終了していないこと、起動元タスクが指定されていれば今もそのタスクが監視を駆動していることを確かめる。
+// 後の `schedule` がタスクを置き換える前や監視が停止する前にキューに入った実行は、ユーザーが変更した古いオプションで PR を操作しないよう、ここで拒否する。
 export function assertWatching(state: AutofixPrState, task?: string): void {
   // First: a stopped watch says so to whichever session asks.
+  // 最初に監視が停止しているか確かめ、停止済みならどのセッションからの問い合わせにもそう伝える。
   if (state.ended) {
     throw new AutofixPrRefusal(
       'watch_stopped',
@@ -1740,6 +2052,8 @@ export function assertWatching(state: AutofixPrState, task?: string): void {
 
 /** `gh` answered that what it asked for is not there: its own words, not
  * the command line, which names what was asked. */
+// `gh` 自身の応答に、要求したものが存在しないと示されているかを調べる。
+// 要求内容が書かれたコマンドラインの文言とは区別する。
 export function ghNotFound(err: unknown): boolean {
   const stderr = (err as { stderr?: unknown }).stderr;
   return /\(HTTP 404\)/.test(typeof stderr === 'string' ? stderr : '');

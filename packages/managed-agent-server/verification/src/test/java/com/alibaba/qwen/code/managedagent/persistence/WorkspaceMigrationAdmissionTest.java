@@ -69,6 +69,9 @@ class WorkspaceMigrationAdmissionTest {
             // foreign identity is a different alias: admission scoped to the original
             // identity must not consult it, while the moved alias stays governed under
             // its new identity.
+            // 別名の識別子は現在 (tenant_id, storage_id) の検索キーなので、別の識別情報は別の別名を表す。
+            // 元の識別情報をスコープとする受付はそれを参照せず、移動した別名は新しい識別情報の下で管理
+            // する。
             case "tenant" -> {
                 jdbc.update("UPDATE ma_storage SET tenant_id = ? WHERE physical_id = ?", "foreign", PHYSICAL);
                 assertAliasMoved("foreign", STORAGE);

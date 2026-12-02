@@ -54,6 +54,54 @@
 //! have one, so the activation observer would never fire. A fresh
 //! background `NSOperationQueue` sidesteps that — the block runs on the
 //! queue's own thread regardless of run-loop state.
+//!
+//! 意図しないフォーカス移動を防ぐ第 3 層。
+//! Swift の `SystemFocusStealPreventer.swift` を Rust に移植し、PR #1521 の 4 段階の対策（クロージャーによる
+//! スコープ、RAII リース、単調時計で測る 5 秒の期限、1 秒ごとの期限切れ項目の回収）を取り込んだ。
+//!
+//! ## 防ぐ対象
+//!
+//! `NSWorkspace.OpenConfiguration.activates = false` は、起動時に
+//! 対象アプリをアクティブにしないよう LaunchServices に指示する。
+//! LaunchServices はこの指示に従うが、起動したアプリ自身が `applicationDidFinishLaunching`
+//! で `NSApp.activate(ignoringOtherApps:)` を呼ぶことまでは防げない。
+//! Chrome、Electron、Safari、計算機はいずれもこれを行うため、バックグラウンドで
+//! 起動したはずのアプリが数フレームだけユーザーの作業中のウィンドウにかぶさる。
+//!
+//! ## 段階的な設計（PR #1521 に対応）
+//!
+//! 1. **クロージャー API**。
+//! `with_suppression(target, restore_to, origin, f)` が
+//! 項目を登録し、`f` の完了を待ってから登録を解除する。
+//! 保護範囲が一つの非同期ブロックに収まる場合に使う。
+//! 2. **RAII API**。
+//! `begin_suppression(target, restore_to, origin)` が `SuppressionLease` を返す。
+//! `Drop` は待機せず同期的に登録を解除する。
+//! 呼び出し元で複数の分岐にわたってリースを保持するときや、
+//! 非同期処理のキャンセルでクロージャーが中断され得るときに使う。
+//! 3. **単調時計で測る 5 秒の期限**。
+//! 各項目に `Instant::now() + 5s` の期限を設定する。
+//! 監視側は照合する前に期限切れの項目を取り除くため、リースが解放されなくても、
+//! 古い登録によって元の最前面アプリが何度もアクティブになり続けることはない。
+//! 4. **1 秒ごとの回収**。
+//! ディスパッチャーに項目がある間、tokio の定期タスクが毎秒起きて期限切れの項目を取り除く。
+//! マップが空になると回収を止め、次の追加時に再開する。
+//! この切り替えには `tokio::sync::watch` を使う。
+//!
+//! ## シングルトン
+//!
+//! `FocusStealPreventer::shared()` はプロセス全体で共用する `Arc<FocusStealPreventer>` を返す。
+//! 監視の登録は `OnceLock::get_or_init` の中で行うので、どのスレッドから呼んでも登録が競合しない。
+//!
+//! ## `mainQueue` を使わず、バックグラウンド用の `NSOperationQueue` を新設する理由
+//!
+//! NSWorkspace のブロック形式のオブザーバーは指定されたキューで実行される。
+//! `nil`（Swift の既定値）または `mainQueue` を渡すとブロックは
+//! メインスレッドで動くため、メインの実行ループが動いている必要がある。
+//! 単発コマンド `qwen-cua-driver call` や `--no-overlay` モードに
+//! はそのループがなく、アクティブ化を検知できない。
+//! バックグラウンド用に `NSOperationQueue` を作れば、実行ループの
+//! 状態にかかわらずキュー自身のスレッドでブロックを実行できる。
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -69,24 +117,41 @@ use uuid::Uuid;
 /// Per-entry deadline. After this much wall-clock time the dispatcher's
 /// observer (and the janitor) treats the entry as leaked and prunes it
 /// without firing. Mirrors Swift PR #1521.
+///
+/// 項目ごとの期限。
+/// 実時間でこの長さを過ぎると、ディスパッチャーの監視処理と定期回収処理は
+/// その項目が解放されずに残ったものとみなし、発動させずに取り除く。
+/// Swift の PR #1521 に合わせている。
 const ENTRY_DEADLINE: Duration = Duration::from_secs(5);
 
 /// Janitor tick interval. The task wakes up this often while the
 /// dispatcher is non-empty and prunes expired entries.
+///
+/// 期限切れ項目を回収する間隔。
+/// ディスパッチャーが空でない間、タスクはこの間隔で起きて期限切れの項目を取り除く。
 const JANITOR_TICK: Duration = Duration::from_secs(1);
 
 /// Identifier for a suppression. `with_suppression` and `begin_suppression`
 /// hand one of these back; `end_suppression` consumes it.
+///
+/// フォーカス移動の抑止を識別するハンドル。
+/// `with_suppression` と `begin_suppression` が返し、`end_suppression` が消費する。
 #[derive(Copy, Clone, Debug, Hash, Eq, PartialEq)]
 pub struct SuppressionHandle(Uuid);
 
 /// Dispatcher-internal entry shape.
+///
+/// ディスパッチャーが内部で使う登録項目の形式。
 #[derive(Debug)]
 struct Entry {
     /// `Some(pid)` matches only that pid's activations. `None` is a
     /// wildcard — matches any activation whose pid != `restore_to`.
     /// The wildcard variant is used while a launch is in flight and the
     /// real pid isn't known yet.
+    ///
+    /// `Some(pid)` はその PID のアクティブ化だけに一致する。
+    /// `None` はワイルドカードで、PID が `restore_to` と異なるすべてのアクティブ化に一致する。
+    /// アプリがまだ起動中で実際の PID が分からない間は、こちらを使う。
     target_pid: Option<i32>,
     /// One intentional activation that a wildcard entry must allow through.
     ///
@@ -94,13 +159,23 @@ struct Entry {
     /// target must become AppKit-active long enough for its event queue to
     /// accept the click, while activations of every *other* app should still
     /// be suppressed as cross-app side effects.
+    ///
+    /// ワイルドカードの登録でも許可する、意図したアクティブ化が一つある。
     allowed_pid: Option<i32>,
     /// Pid to restore focus to when an activation matches this entry.
+    ///
+    /// アクティブ化がこの項目に一致した場合に、フォーカスを戻す先の PID。
     restore_to: i32,
     /// Monotonic deadline. After this, the entry is pruned without
     /// firing.
+    ///
+    /// 単調時計で測る期限。
+    /// これを過ぎた項目は発動させずに取り除く。
     deadline: Instant,
     /// Provenance for tracing — e.g. `"LaunchAppTool.pre"`.
+    ///
+    /// トレースに記録する登録元。
+    /// 例は `"LaunchAppTool.pre"`。
     #[allow(dead_code)]
     origin: &'static str,
 }
@@ -112,12 +187,22 @@ struct Entry {
 /// intentionally retained-and-forgotten on install so their lifetime is
 /// the whole process and we don't need to thread `!Send` Cocoa handles
 /// through this struct.
+///
+/// 意図しないフォーカス移動を防ぐシングルトン。
+///
+/// 最初の `shared()` 呼び出し時に生成し、ディスパッチャーの状態を所有する。
+/// 内部の Mutex により Sync が成立する。
+/// NSWorkspace のオブザーバーとキューは登録時に保持し、プロセス終了まで意図的に
+/// 解放しないので、`!Send` の Cocoa ハンドルをこの構造体に持たせずに済む。
 pub struct FocusStealPreventer {
     dispatcher: Arc<Dispatcher>,
 }
 
 impl FocusStealPreventer {
     /// Return (or initialize on first call) the process-wide singleton.
+    ///
+    /// プロセス全体で共用するインスタンスを返す。
+    /// 初回呼び出し時に初期化する。
     pub fn shared() -> Arc<Self> {
         static SINGLETON: OnceLock<Arc<FocusStealPreventer>> = OnceLock::new();
         SINGLETON
@@ -135,6 +220,13 @@ impl FocusStealPreventer {
     ///
     /// `restore_to` is the pid the preventer re-activates if it matches
     /// a notification. `origin` is a static label for tracing.
+    ///
+    /// `target_pid` にフォーカスを奪われることを防ぐ。
+    /// ワイルドカードの `None` なら、任意の PID が対象となる。
+    /// 返された `SuppressionLease` の `Drop` が登録を同期的に解除する。
+    ///
+    /// 通知が一致した場合にアクティブに戻すプロセスの PID が `restore_to`。
+    /// `origin` はトレース用の静的なラベル。
     pub fn begin_suppression(
         target_pid: Option<i32>,
         restore_to: i32,
@@ -154,6 +246,11 @@ impl FocusStealPreventer {
     /// This is narrower than disabling suppression altogether: activation of
     /// `allowed_pid` is ignored, but any other pid still restores
     /// `restore_to`.
+    ///
+    /// 意図したアクティブ化を一つ許し、それ以外を対象にワイルドカードで保護を始める。
+    ///
+    /// 保護をすべて解除するより対象は狭い。
+    /// `allowed_pid` のアクティブ化は見送り、それ以外の PID では `restore_to` にフォーカスを戻す。
     pub fn begin_suppression_allowing(
         allowed_pid: i32,
         restore_to: i32,
@@ -173,6 +270,10 @@ impl FocusStealPreventer {
     /// Run `f` with a suppression entry active. Equivalent to
     /// `begin_suppression(...)` + run `f` + drop the lease — but expressed
     /// as a single async call site.
+    ///
+    /// 抑止の登録が有効な間に `f` を実行する。
+    /// `begin_suppression(...)` の呼び出し、`f` の実行、リースの
+    /// 破棄という流れを、一つの非同期呼び出しで表している。
     pub async fn with_suppression<R, F, Fut>(
         target_pid: Option<i32>,
         restore_to: i32,
@@ -189,6 +290,8 @@ impl FocusStealPreventer {
 }
 
 /// Begin-suppression convenience that bounces through the singleton.
+///
+/// 共用インスタンスを経由して抑止を開始するための補助関数。
 pub fn begin_suppression(
     target_pid: Option<i32>,
     restore_to: i32,
@@ -198,6 +301,8 @@ pub fn begin_suppression(
 }
 
 /// Begin wildcard suppression while permitting `allowed_pid` to activate.
+///
+/// `allowed_pid` のアクティブ化を許可しつつ、ワイルドカードによる保護を開始する。
 pub fn begin_suppression_allowing(
     allowed_pid: i32,
     restore_to: i32,
@@ -214,6 +319,9 @@ pub(crate) fn allow_user_activation(pid: i32) {
 
 /// RAII lease. `Drop` ends the entry synchronously, so the entry is
 /// removed even if a future is cancelled mid-await.
+///
+/// RAII リース。
+/// `Drop` が同期的に登録を解除するため、await の途中で Future がキャンセルされても項目は削除される。
 pub struct SuppressionLease {
     handle: SuppressionHandle,
     dispatcher: Arc<Dispatcher>,
@@ -223,6 +331,9 @@ pub struct SuppressionLease {
 impl SuppressionLease {
     /// Explicit release. Useful if the caller wants to drop the lease
     /// before its scope ends without taking the `Drop` path.
+    ///
+    /// 明示的に解放する。
+    /// スコープの終わりを待たず、`Drop` の経路を通らずに登録を解除したい場合に使う。
     pub fn release(mut self) {
         self.dispatcher.remove(self.handle);
         self.released = true;
@@ -238,6 +349,7 @@ impl Drop for SuppressionLease {
 }
 
 // ── Dispatcher ──────────────────────────────────────────────────────────────
+// ディスパッチャー
 
 /// Holds the suppression entries plus the janitor lifecycle.
 ///
@@ -245,10 +357,19 @@ impl Drop for SuppressionLease {
 /// Lookups by `(target_pid, restore_to)` during a notification are O(N) —
 /// N is at most a handful of in-flight launches at a time so a linear
 /// scan is fine.
+///
+/// 抑止の登録項目と、期限切れ項目を回収するタスクのライフサイクルを管理する。
+///
+/// `entries` は `HashMap<Uuid, Entry>` なので、ハンドルを使った追加と削除は O(1)。
+/// 通知時の `(target_pid, restore_to)` による検索は O(N) だが、
+/// 同時に起動中のアプリはせいぜい数個なので、線形探索で足りる。
 pub(crate) struct Dispatcher {
     entries: Mutex<HashMap<Uuid, Entry>>,
     /// `true` while the janitor task should keep running. The janitor
     /// loop watches for transitions to detect when to start/stop.
+    ///
+    /// 定期回収を続ける間は `true`。
+    /// 回収ループが値の変化を監視し、いつ開始または停止するかを判断する。
     janitor_active: tokio::sync::watch::Sender<bool>,
     janitor_started: Mutex<bool>,
 }
@@ -271,6 +392,13 @@ impl Dispatcher {
     /// subsequent adds would skip the kick and the janitor never
     /// started, leaving deadline-reaping entirely up to the
     /// `snapshot_matches` reap fallback (only fires on an activation).
+    ///
+    /// 項目を追加し、そのハンドルを返す。
+    /// 追加のたびに定期回収タスクの起動を試みる。
+    /// `kick_janitor()` は冪等であり、最初の追加時に tokio ランタイムの
+    /// 準備ができていなかった場合も、これで確実に起動し直せる。
+    /// 以前はマップが空だったときだけ起動を試みていたので、その場合は後続の追加でもタスクを起動できず、
+    /// 期限切れ項目の回収がアクティブ化時にしか動かない `snapshot_matches` に限られていた。
     fn add(
         self: &Arc<Self>,
         target_pid: Option<i32>,
@@ -281,6 +409,8 @@ impl Dispatcher {
     }
 
     /// Add a wildcard entry that ignores one intentional target activation.
+    ///
+    /// 対象の意図したアクティブ化を一つ見送るワイルドカード項目を追加する。
     fn add_allowing(
         self: &Arc<Self>,
         allowed_pid: i32,
@@ -310,15 +440,22 @@ impl Dispatcher {
             guard.insert(id, entry);
         }
         // Always kick — idempotent if the task is already running.
+        // 必ず起動を試みる。
+        // タスクが既に動いている場合も冪等。
         self.kick_janitor();
         // Signal the janitor that there's work to do (it will start a
         // fresh tokio interval on the next tick).
+        // 回収対象があることをタスクに知らせる。
+        // 次のタイマー通知で tokio の定期タイマーを新しく開始する。
         let _ = self.janitor_active.send(true);
         SuppressionHandle(id)
     }
 
     /// Remove an entry. When the map drains to empty, signals the janitor
     /// to stop until the next add.
+    ///
+    /// 項目を削除する。
+    /// マップが空になったら、次の追加まで定期回収を止めるようタスクに知らせる。
     fn remove(&self, handle: SuppressionHandle) {
         let now_empty = {
             let mut guard = self.entries.lock().unwrap();
@@ -333,10 +470,16 @@ impl Dispatcher {
     /// Snapshot the entries (cloned to a small Vec) — used by tests
     /// and the activation handler to evaluate matches without holding
     /// the lock across the restore call.
+    ///
+    /// 登録項目のスナップショットを小さな Vec に複製する。
+    /// テストとアクティブ化のハンドラーはこれを使って照合し、
+    /// フォーカスを戻す呼び出しの間ロックを保持しないようにする。
     fn snapshot_matches(&self, activated_pid: i32) -> Vec<i32> {
         let mut guard = self.entries.lock().unwrap();
         // Reap expired entries first — keeps the dispatcher honest even
         // if the janitor hasn't ticked yet.
+        // 先に期限切れの項目を取り除く。
+        // 定期回収のタイマーがまだ発火していなくても、ディスパッチャーの結果に古い項目が混ざらない。
         let now = Instant::now();
         guard.retain(|_, e| e.deadline > now);
         guard
@@ -350,6 +493,8 @@ impl Dispatcher {
                     // Wildcard: match any activation except the restore_to
                     // pid (don't fight ourselves when we re-activate the
                     // prior frontmost).
+                    // ワイルドカードは restore_to の PID を除くすべてのアクティブ化に一致する。
+                    // 元の最前面アプリをアクティブに戻した際、自分自身の処理に反応しないようにする。
                     None => activated_pid != e.restore_to,
                 }
             })
@@ -361,6 +506,10 @@ impl Dispatcher {
         // A proven user click takes priority over the action's reactive leases.
         // Permission lasts only for these existing, bounded leases; future
         // background actions establish their own suppression independently.
+        // ユーザーのクリックだと確認できた場合は、操作中の
+        // リースによるフォーカスの復元よりも、そのクリックを優先する。
+        // この許可は、その時点で有効な期限付きリースにだけ適用する。
+        // 後続のバックグラウンド操作は別途、独自の保護を開始する。
         for entry in self.entries.lock().unwrap().values_mut() {
             if entry.target_pid.is_none() || entry.target_pid == Some(pid) {
                 entry.allowed_pid = Some(pid);
@@ -369,11 +518,16 @@ impl Dispatcher {
     }
 
     /// Number of entries (for tests).
+    ///
+    /// 登録項目数。
+    /// テストで使う。
     fn len(&self) -> usize {
         self.entries.lock().unwrap().len()
     }
 
     /// Reap entries whose deadline is past. Returns the number reaped.
+    ///
+    /// 期限を過ぎた項目を回収し、その件数を返す。
     fn reap_expired(&self) -> usize {
         let mut guard = self.entries.lock().unwrap();
         let now = Instant::now();
@@ -397,6 +551,17 @@ impl Dispatcher {
     /// Without that retry path the janitor could go permanently
     /// un-spawned and deadline-reaping would degrade to the
     /// `snapshot_matches` reap fallback (only runs on an activation).
+    ///
+    /// 現在の tokio ランタイムで定期回収タスクを起動する。
+    /// この操作は冪等。
+    ///
+    /// `add()` から追加のたびに呼んでよい。
+    /// タスクが動作中ならすぐに戻る。
+    /// 最初の `add()` がランタイムの初期化と重なったときなど、tokio ランタイムが
+    /// なくタスクを起動できない場合は、`started` を意図的に `false` のままにする。
+    /// 次にランタイム内から項目が追加されたときに再試行できるため。
+    /// 再試行がなければ回収タスクが起動しないままとなり、期限切れの項目を
+    /// 回収できるのはアクティブ化時の `snapshot_matches` だけになる。
     fn kick_janitor(self: &Arc<Self>) {
         let mut started = self.janitor_started.lock().unwrap();
         if *started {
@@ -407,6 +572,9 @@ impl Dispatcher {
         // — the next add from a tokio-aware caller will retry. We do NOT
         // set `*started = true` in this branch so the retry actually
         // takes the spawn path.
+        // tokio ランタイムが利用できなければ（たとえばバイナリの
+        // 初期化が Tokio 起動前の段階であれば）今回は見送る。
+        // 次にランタイム内から追加されたときに起動を再試行するため、この分岐では `*started = true` にしない。
         if tokio::runtime::Handle::try_current().is_err() {
             return;
         }
@@ -415,11 +583,15 @@ impl Dispatcher {
         // sequence the flag update after the spawn so any future
         // panic-from-spawn path would leave `started = false` and the
         // next add would retry.
+        // `tokio::spawn` が成功した後でだけ起動済みと記録する。
+        // 現在の API では起動自体は失敗しないが、将来起動処理でパニックが起きても `started = false` が
+        // 保たれ、次の追加で再試行できるようにするため、フラグ更新を後に置く。
         let weak = Arc::downgrade(self);
         let mut rx = self.janitor_active.subscribe();
         tokio::spawn(async move {
             loop {
                 // Block until the dispatcher is non-empty.
+                // ディスパッチャーに項目が入るまで待機する。
                 if !*rx.borrow_and_update() {
                     if rx.changed().await.is_err() {
                         break;
@@ -429,6 +601,7 @@ impl Dispatcher {
                 let mut tick = tokio::time::interval(JANITOR_TICK);
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 tick.tick().await; // immediate first tick
+                                   // 最初のタイマー通知はすぐに届く。
                 loop {
                     tokio::select! {
                         _ = tick.tick() => {
@@ -437,6 +610,7 @@ impl Dispatcher {
                             if d.len() == 0 {
                                 // Map drained — break to outer select, wait
                                 // for next add.
+                                // マップが空になったので外側の待機処理に戻り、次の追加を待つ。
                                 break;
                             }
                         }
@@ -444,6 +618,7 @@ impl Dispatcher {
                             if ch.is_err() { return; }
                             // Active flag may have flipped; loop top will
                             // re-check via `borrow_and_update`.
+                            // 稼働フラグが変わった可能性があるため、ループの先頭で `borrow_and_update` により確認し直す。
                             break;
                         }
                     }
@@ -455,6 +630,7 @@ impl Dispatcher {
 }
 
 // ── Observer registration ────────────────────────────────────────────────────
+// オブザーバーの登録
 
 /// Register the NSWorkspace.didActivateApplicationNotification observer.
 ///
@@ -463,6 +639,14 @@ impl Dispatcher {
 /// down. Forgetting avoids having to thread `!Send` `Retained<...>`
 /// handles through `FocusStealPreventer` (which lives in `Arc<...>` /
 /// `OnceLock<...>` and therefore needs to be `Send + Sync`).
+///
+/// NSWorkspace.didActivateApplicationNotification のオブザーバーを登録する。
+///
+/// 返されたトークンとキューは、意図的に `mem::forget` で解放せずに保持する。
+/// シングルトンはプロセス終了まで存続するので、オブザーバーの登録を解除することはない。
+/// `FocusStealPreventer` は `Arc<...>` と `OnceLock<...>` 内で
+/// 保持され、`Send + Sync` を満たす必要がある。
+/// こうすれば `!Send` の `Retained<...>` ハンドルをこの構造体に持たせずに済む。
 fn install_observer(dispatcher: &Arc<Dispatcher>) {
     use block2::RcBlock;
     use objc2_foundation::NSNotification;
@@ -476,17 +660,27 @@ fn install_observer(dispatcher: &Arc<Dispatcher>) {
     // with `mainQueue`, the block requires a running main run loop. A
     // fresh queue runs the block on a private background thread no matter
     // what run loop the binary has up.
+    // バックグラウンド用に NSOperationQueue を新設する。
+    // キューが `nil` なら、AppKit は通知を送信したスレッド（通常はメイン）で同期的に配信する。
+    // `mainQueue` を指定すると、ブロックの実行には動作中のメイン実行ループが必要になる。
+    // 専用のキューを作れば、バイナリでどの実行ループが動いていても、
+    // ブロックは専用のバックグラウンドスレッドで動く。
     let queue = unsafe { NSOperationQueue::new() };
     // setMaxConcurrentOperationCount: 1 means activations are processed
     // serially — they're cheap so contention isn't a worry, but serial
     // processing keeps the restore order deterministic if two come in
     // back to back.
+    // setMaxConcurrentOperationCount に 1 を指定すると、アクティブ化を順に処理する。
+    // どれも軽い処理なので競合は問題にならないが、直列にする
+    // ことで、続けて二つの通知が届いても復元順序が一定になる。
     unsafe { queue.setMaxConcurrentOperationCount(1) };
 
     let dispatcher_clone = Arc::clone(dispatcher);
     let block = RcBlock::new(move |note_ptr: NonNull<NSNotification>| {
         // SAFETY: AppKit gives us a borrowed NSNotification for the
         // duration of the block. We don't escape the reference.
+        // AppKit から NSNotification を借用するのはこのブロックの
+        // 実行中だけであり、参照をブロックの外に持ち出さない。
         let note = unsafe { note_ptr.as_ref() };
         handle_activation(&dispatcher_clone, note);
     });
@@ -503,6 +697,8 @@ fn install_observer(dispatcher: &Arc<Dispatcher>) {
     // Intentionally leak both — the observer needs to outlive any
     // particular `Arc<FocusStealPreventer>` and the singleton has
     // process lifetime.
+    // オブザーバーは個々の `Arc<FocusStealPreventer>` より長く存続し、シングルトンは
+    // プロセス終了まで存続する必要があるため、両方を意図的に解放せずにおく。
     std::mem::forget(token);
     std::mem::forget(queue);
 }
@@ -512,6 +708,9 @@ fn install_observer(dispatcher: &Arc<Dispatcher>) {
 ///
 /// Runs on the observer queue's background thread — safe to call
 /// blocking system APIs.
+///
+/// オブザーバーのキュー専用のバックグラウンドスレッドで
+/// 動くため、ブロックを伴うシステム API を安全に呼び出せる。
 fn handle_activation(dispatcher: &Arc<Dispatcher>, note: &objc2_foundation::NSNotification) {
     use objc2::msg_send;
     use objc2::runtime::AnyObject;
@@ -544,6 +743,9 @@ fn handle_activation(dispatcher: &Arc<Dispatcher>, note: &objc2_foundation::NSNo
 
 /// Re-activate `pid` if it's still running. Safe to call from any
 /// thread — Apple documents `activateWithOptions:` as thread-safe.
+///
+/// `pid` がまだ稼働していれば再びアクティブにする。
+/// Apple のドキュメントでは `activateWithOptions:` はスレッドセーフであり、どのスレッドからでも呼べる。
 fn restore_focus(pid: i32) {
     unsafe {
         if let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid) {
@@ -557,6 +759,10 @@ fn restore_focus(pid: i32) {
 // These tests exercise the pure-Rust dispatcher half — no Cocoa
 // observers, no real notifications. They run under `cargo test
 // -p platform-macos focus_steal::`.
+// テスト
+//
+// ここでは Rust のみで動くディスパッチャー側を検証し、Cocoa のオブザーバーや実際の通知は使わない。
+// テストは `cargo test -p platform-macos focus_steal::` で実行する。
 
 #[cfg(test)]
 mod tests {
@@ -579,6 +785,8 @@ mod tests {
 
     /// Dispatcher::add returns a handle, the entry is reachable by
     /// match, and remove() drops it.
+    ///
+    /// Dispatcher::add がハンドルを返し、その項目を照合で見つけられ、remove() で削除できる。
     #[test]
     fn dispatcher_add_match_remove() {
         let d = Arc::new(Dispatcher::new());
@@ -587,6 +795,7 @@ mod tests {
         let matches = d.snapshot_matches(42);
         assert_eq!(matches, vec![7]);
         // Non-matching pid: no restore candidates.
+        // PID が一致しないので、復元先の候補はない。
         assert!(d.snapshot_matches(99).is_empty());
         d.remove(h);
         assert_eq!(d.len(), 0);
@@ -594,13 +803,19 @@ mod tests {
 
     /// Wildcard entries (`target_pid = None`) match every activation
     /// except the entry's own restore_to pid.
+    ///
+    /// ワイルドカードの項目（`target_pid = None`）は、
+    /// 自身の restore_to の PID を除くすべてのアクティブ化に一致する。
     #[test]
     fn wildcard_matches_all_but_restore_to() {
         let d = Arc::new(Dispatcher::new());
         let _h = d.add(None, 7, "test.wild");
         // pid 99 != restore_to 7 → should match.
+        // PID 99 は restore_to の 7 と異なるので一致する。
         assert_eq!(d.snapshot_matches(99), vec![7]);
         // pid 7 == restore_to → must NOT match (don't fight ourselves).
+        // PID 7 は restore_to と同じなので、一致させてはいけない。
+        // 自身による復元に反応するのを防ぐ。
         assert!(d.snapshot_matches(7).is_empty());
     }
 
@@ -628,9 +843,12 @@ mod tests {
     }
 
     /// Lease Drop is the standard remove path.
+    ///
+    /// リースを Drop で破棄するのが通常の登録解除経路。
     #[test]
     fn lease_drop_removes_entry() {
         // Use a private dispatcher to avoid singleton coupling.
+        // シングルトンと独立させるため、テスト専用のディスパッチャーを使う。
         let d = Arc::new(Dispatcher::new());
         let h = d.add(Some(1), 2, "test.lease");
         let lease = SuppressionLease {
@@ -644,6 +862,8 @@ mod tests {
     }
 
     /// Explicit release() short-circuits the Drop path.
+    ///
+    /// release() で明示的に解放すると、Drop による解除を待たずに済む。
     #[test]
     fn lease_release_removes_entry() {
         let d = Arc::new(Dispatcher::new());
@@ -659,10 +879,14 @@ mod tests {
 
     /// Force a leaked entry whose deadline is already past, then call
     /// reap_expired and snapshot_matches — both must purge it.
+    ///
+    /// 期限切れの項目が回収されず残った状態を作り、reap_expired と snapshot_matches を呼ぶ。
+    /// どちらでも項目が削除されることを確認する。
     #[test]
     fn deadline_reaps_leaked_entry() {
         let d = Arc::new(Dispatcher::new());
         // Insert a handle manually with a past deadline.
+        // 過去の期限を持つハンドルを手動で挿入する。
         let id = Uuid::new_v4();
         {
             let mut guard = d.entries.lock().unwrap();
@@ -679,6 +903,7 @@ mod tests {
         }
         assert_eq!(d.len(), 1);
         // snapshot_matches reaps expired entries before matching.
+        // snapshot_matches は照合前に期限切れの項目を回収する。
         let matches = d.snapshot_matches(42);
         assert!(matches.is_empty(), "expired entry should not fire");
         assert_eq!(d.len(), 0, "snapshot_matches should purge expired");
@@ -686,22 +911,32 @@ mod tests {
 
     /// Janitor lifecycle: starts on first add, stops when empty,
     /// restarts on next add. Spin up a tokio runtime to host the task.
+    ///
+    /// 定期回収のライフサイクルを確認する。
+    /// 最初の追加で開始し、空になると止まり、次の追加で再開する。
+    /// タスク実行用に tokio ランタイムを起動する。
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn janitor_starts_stops_restarts() {
         let d = Arc::new(Dispatcher::new());
         // First add → janitor starts.
+        // 最初の追加で定期回収が始まる。
         let h1 = d.add(Some(1), 2, "test.j1");
         d.kick_janitor();
         // Give the janitor task time to spin up.
+        // 回収タスクが動き始めるまで少し待つ。
         tokio::time::sleep(Duration::from_millis(50)).await;
         // The dispatcher should still hold the entry.
+        // 項目はまだディスパッチャーに残っているはず。
         assert_eq!(d.len(), 1);
         // Now remove → janitor goes idle.
+        // ここで項目を削除すると回収タスクは待機状態に入る。
         d.remove(h1);
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(d.len(), 0);
         // Add again — same kick, same lifecycle. (start_janitor is
         // idempotent — already-started task picks up new adds via watch.)
+        // もう一度追加して、同じ起動処理とライフサイクルを確かめる。
+        // start_janitor は冪等で、既に動いているタスクが watch を通じて次の追加を拾う。
         let _h2 = d.add(Some(3), 4, "test.j2");
         d.kick_janitor();
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -717,11 +952,22 @@ mod tests {
     /// caller (the more common case in practice) must retry the spawn.
     /// The old code skipped the kick because the map was non-empty,
     /// stranding the janitor forever.
+    ///
+    /// マップが空だったかにかかわらず、`add()` が必ず `kick_janitor()` を呼ぶことを確認する。
+    /// CodeRabbit #2 の修正を検証するテスト。
+    ///
+    /// 最初の `add()` を tokio ランタイムの外から呼ぶと、`kick_janitor()` は
+    /// `Handle::try_current()` の結果を見て終了し、`started = false` のままになる。
+    /// 2 回目の `add()` をランタイム内から呼んだ場合（実際に
+    /// はこちらが多い）は、タスク起動を再試行する必要がある。
+    /// 以前はマップが既に空でなければ起動を見送り、タスクが起動しないままになっていた。
     #[test]
     fn add_always_kicks_janitor_after_initial_runtime_miss() {
         let d = Arc::new(Dispatcher::new());
         // Outside any tokio runtime — kick_janitor's `try_current` guard
         // returns Err, the function returns without setting started.
+        // tokio ランタイムがないので、kick_janitor 内の
+        // `try_current` が Err を返し、started を設定せずに関数を抜ける。
         let h1 = d.add(Some(1), 2, "test.no_runtime");
         assert_eq!(d.len(), 1);
         assert!(
@@ -734,6 +980,10 @@ mod tests {
         // is that this *second* add still calls kick_janitor (the old
         // code skipped because the map was already non-empty). Verify
         // by asserting started flips to true.
+        // 今度は tokio ランタイムを起動し、2 件目を追加する。
+        // 今回の修正で、この 2 回目の追加でも kick_janitor を呼ぶようになった。
+        // 以前はマップが空でないため見送っていた。
+        // started が true に変わったことを確認して検証する。
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -753,12 +1003,18 @@ mod tests {
         // a still-armed entry — not strictly needed (Dispatcher is
         // `Send + Sync` and the spawned task holds only a Weak ref),
         // but keeps the test self-contained.
+        // 有効な項目を保持したままディスパッチャーがランタイムより長く残らないよう、後片付けする。
+        // Dispatcher は `Send + Sync` で、起動したタスクが持つのは
+        // 弱参照だけなので厳密には不要だが、このテスト内で完結させる。
         d.remove(h1);
     }
 
     /// Snapshot ordering doesn't matter, but the restore pid set
     /// must contain every match. Multiple concurrent suppressions
     /// targeting the same pid should both fire.
+    ///
+    /// スナップショットの順序は問わないが、一致したすべての項目の復元先 PID が集合に含まれている必要がある。
+    /// 同じ PID を対象とする登録が同時に複数あれば、それぞれが発動する。
     #[test]
     fn multiple_entries_match_independently() {
         let d = Arc::new(Dispatcher::new());
@@ -767,6 +1023,8 @@ mod tests {
         let matches = d.snapshot_matches(42);
         assert_eq!(matches.len(), 2);
         // Set equality — order is HashMap-dependent.
+        // 集合として等しいことを確認する。
+        // 順序は HashMap に依存する。
         assert!(matches.contains(&1));
         assert!(matches.contains(&2));
     }

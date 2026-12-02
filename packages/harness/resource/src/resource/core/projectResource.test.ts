@@ -112,6 +112,7 @@ function findSkill(skills: readonly SkillDefinition[], name: string) {
 }
 
 /** Creates the user scope for direct-construction fixtures. */
+// 直接インスタンスを作るテスト用に、ユーザースコープを作成する。
 async function createUserScope(
   home: string,
   options: { loadFromAgentsDirectory?: boolean } = {},
@@ -681,6 +682,7 @@ describe('ProjectResource', () => {
     const disposal = project.dispose().catch((failure) => failure);
     try {
       // Let disposal reach its wait for the in-flight notification.
+      // 処理中の通知が終わるのを待つ段階まで、破棄処理を進める。
       await new Promise<void>((resolve) => setImmediate(resolve));
       reject(error);
       expect(await reload).toBe(error);
@@ -890,6 +892,7 @@ describe('ProjectResource', () => {
     });
     await homeCwd.ready;
     // cwd == home skips the project directory but additional roots still load.
+    // cwd がホームと同じならプロジェクトディレクトリを読み飛ばすが、追加のルートは読み込む。
     expect(
       homeCwd.skills
         .getAllDiscoveredSkills()

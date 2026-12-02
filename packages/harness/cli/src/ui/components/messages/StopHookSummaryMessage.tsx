@@ -36,6 +36,8 @@ export const StopHookSummaryMessage: React.FC<StopHookSummaryProps> = ({
  * Build a custom_content HistoryItem for the Stop hook summary.
  * Returns null when there is nothing to show (no errors, no stopped continuation).
  */
+// Stop フックの結果をまとめた custom_content の履歴項目を作る。
+// エラーも継続の停止もなく、表示すべき内容がなければ null を返す。
 export function buildStopHookSummaryHistoryItem(
   props: StopHookSummaryProps,
 ): HistoryItemCustomContent | null {

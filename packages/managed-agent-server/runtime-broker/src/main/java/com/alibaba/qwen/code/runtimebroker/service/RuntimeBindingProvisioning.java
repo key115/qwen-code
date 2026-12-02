@@ -50,6 +50,11 @@ import static com.alibaba.qwen.code.runtimebroker.service.RuntimeBrokerSupport.v
  * bounded reconciliation loop, lost-binding cleanup, and the trusted
  * maintenance recovery path. Every step runs under this Broker's operation
  * claim, renewed by {@code BindingRenewal}.
+ *
+ * RuntimeBrokerService に代わって Runtime バインディングのプロビジョニング、照合、回復を行う。
+ * 永続化を伴うプロビジョニングと実体の検証、期限付きの照合ループ、失われたバインディングの
+ * 後始末、信頼済みの保守経路による回復を担う。すべての段階はこの Broker の操作権の下で実行し、
+ * BindingRenewal が操作権を更新する。
  */
 final class RuntimeBindingProvisioning {
     private final RuntimeBindingRegistry bindingRegistry;
@@ -103,6 +108,11 @@ final class RuntimeBindingProvisioning {
     // answers 429, 408 or 404, which the transport reports as a
     // non-retryable incompatibility - and blocking on those would wedge the
     // binding behind an operator until the transient condition is forgotten.
+    // 復元されたバインディングの回復をブロックしてよいのは、相手の識別情報の根拠となる失敗だけである。
+    // 通信層の他の再試行不可コードからは、エンドポイントの実際の相手を特定できない。たとえば流量制限や
+    // 互換性のないルートは 429、408、404 を返し、通信層はこれを再試行不可の非互換として報告する。
+    // それだけでブロックすると、一時的な状況が解消されたことを反映するまで、バインディングが運用者の
+    // 対応待ちになってしまう。
     private static final Set<String> IDENTITY_FAILURES = Set.of(
             "managed_runtime_identity_conflict",
             "managed_runtime_unauthorized");
@@ -267,6 +277,10 @@ final class RuntimeBindingProvisioning {
      * Durable provisioning drives the resource with the persisted seed.
      * Admission publishes READY only after Broker attestation. Drain
      * persists that proof in DRAINING and keeps a failed attempt resumable.
+     *
+     * 永続化を伴うプロビジョニングは保存済みのシードでリソースを操作する。受付処理は Broker
+     * が実体を検証した後にのみ READY を公開する。ドレインはその証拠を DRAINING で永続化し、
+     * 失敗した試行も再開可能に保つ。
      */
     CompletionStage<BindingContext> provisionDurableBinding(
             RuntimeBindingRecord claimed, RuntimeProvisioner startup, Runnable requireDrainFence) {
@@ -294,6 +308,11 @@ final class RuntimeBindingProvisioning {
             // only the capacity/busy answers are known to stay adoptable; the
             // external provisioner's retryable reserveResource outcomes are
             // exactly capacity and shutdown.
+            // 作成前の受付ではリソースの識別情報はまだコミットされていないため、再試行可能な失敗なら元の
+            // シードとともにバインディングを PROVISIONING に保ち、後の Broker の処理に委ねる。
+            // ハンドルが存在する段階では、引き続き引き継げると分かっているのは容量不足または使用中を示す
+            // 応答だけである。外部プロビジョナーの reserveResource が返す再試行可能な結果は、容量不足と
+            // シャットダウンの 2 種類に限られる。
             boolean busy = failure instanceof RuntimeBrokerException brokerFailure && brokerFailure.isRetryable()
                     && (claimed.getResourceHandle() == null
                             || RuntimeProvisionFailureHandler.externalRetryable(request, brokerFailure));
@@ -326,6 +345,8 @@ final class RuntimeBindingProvisioning {
         // A non-retryable failure is answered as is. The failure handler
         // publishes it before it records the block, so a deadline that fires
         // after the failure keeps that answer.
+        // 再試行不可の失敗はそのまま応答する。失敗ハンドラーはブロックを記録する前にその応答を公開する
+        // ため、失敗後に期限が到来しても応答は保たれる。
         AtomicReference<RuntimeBrokerException> nonRetryable =
                 new AtomicReference<>();
         AtomicBoolean localCapacityRefused = new AtomicBoolean();
@@ -333,10 +354,14 @@ final class RuntimeBindingProvisioning {
         // parked ensureResource, provision or attestation call cannot hold
         // the binding open forever. Releasing the claim first fences any
         // late write from this operation.
+        // 期限はプロビジョニングの進捗とは独立して到来する。ensureResource、プロビジョニング、実体の検証
+        // のどれかが待機し続けても、バインディングをいつまでも開いたままにはしない。先に操作権を解放し、
+        // この操作による遅れて到着した書き込みを防ぐ。
         ScheduledFuture<?> deadlineTask;
         try {
             deadlineTask = scheduler.schedule(() -> {
                 // Legacy startup keeps its timeout answer.
+                // 旧来の起動経路では従来のタイムアウト応答を維持する。
                 RuntimeBrokerException failure = request.isManagedContext()
                         ? nonRetryable.get() : null;
                 RuntimeBrokerException answer = failure != null ? failure
@@ -351,6 +376,7 @@ final class RuntimeBindingProvisioning {
                 } finally {
                     bindingRegistry.releaseOperationQuietly(bindingId, operationGeneration);
                     // A retry cannot succeed once the binding is blocked.
+                    // バインディングがブロックされた後は再試行しても成功しない。
                     operation.completeExceptionally(blocked && failure == null
                             ? conflict("runtime_broker_recovery_blocked",
                                     "Managed Runtime recovery is blocked.")
@@ -395,6 +421,8 @@ final class RuntimeBindingProvisioning {
                     Throwable cause = unwrap(error);
                     // Published before taking the claim, which a renewal can
                     // hold across a database round trip.
+                    // 操作権を取得する前に公開する。更新処理がデータベースとの往復の間、その操作権を保持する
+                    // ことがあるためである。
                     if (cause instanceof RuntimeBrokerException failure
                             && !failure.isRetryable()) {
                         nonRetryable.set(failure);
@@ -454,6 +482,7 @@ final class RuntimeBindingProvisioning {
             AtomicBoolean localCapacityRefused, boolean forDrain) {
         return safeStage(() -> startup.provision(request, seed))
                 // Attestation errors after this stage are not pre-start admission evidence.
+                // この段階より後の実体検証エラーは、起動前の受付に関する根拠にはならない。
                 .whenComplete((lease, error) -> localCapacityRefused.set(
                         RuntimeProvisionFailureHandler.isLocalCapacityRefusal(request, error)))
                 .thenCompose(lease -> {
@@ -489,6 +518,11 @@ final class RuntimeBindingProvisioning {
      * STARTING observations retry inside the operation deadline and never
      * create or replace the resource; NOT_FOUND loses the binding; an
      * identity conflict blocks recovery.
+     *
+     * このプロセスがプロビジョニングしていない、永続化済みの READY バインディングを引き継ぐ。
+     * どのセッションにも使わせる前に、プロビジョナーで実リソースを観測し、通信層で再検証する。
+     * 観測が UNKNOWN または STARTING の場合は操作期限内で再試行し、リソースの作成や置換は行わない。
+     * NOT_FOUND ならバインディングを失ったものとし、識別情報の競合なら回復をブロックする。
      */
     private CompletionStage<BindingContext> reconcileBinding(
             RuntimeBindingRecord record) {
@@ -550,6 +584,8 @@ final class RuntimeBindingProvisioning {
         // reconcile or attestation cannot hold the binding open forever.
         // Releasing the claim first fences any late write from this
         // operation.
+        // 期限はループの進捗とは独立して到来する。照合や実体の検証が待機し続けても、バインディングをいつ
+        // までも開いたままにはしない。先に操作権を解放し、この操作による遅れて到着した書き込みを防ぐ。
         AtomicReference<ScheduledFuture<?>> deadlineTask =
                 new AtomicReference<>();
         Runnable fence = () -> {
@@ -560,6 +596,8 @@ final class RuntimeBindingProvisioning {
         // The reclaim keeps the claim alive with its own inline renewals,
         // so when the loop hands a lost binding over, the handoff gets a
         // fresh deadline window rather than the reconcile's remainder.
+        // 回収処理は自ら同期的に操作権を更新して有効に保つ。このため、ループが失われたバインディングを
+        // 引き渡すときは、照合の残り時間を渡すのではなく、新たに期限を設定する。
         Runnable rearmDeadline = () -> {
             ScheduledFuture<?> pending = deadlineTask.getAndSet(
                     scheduler.schedule(fence, operationDeadlineNanos(),
@@ -682,10 +720,15 @@ final class RuntimeBindingProvisioning {
                             // valid until its natural expiry and the reclaim
                             // path below renews it inline, so no renewal can
                             // invalidate the fresh CAS snapshots mid-write.
+                            // バックグラウンドの定期更新を止める。リースは自然失効まで有効であり、下の回収処理が
+                            // 自ら同期的に更新するため、書き込み途中で新しい CAS スナップショットが定期更新により
+                            // 無効になることはない。
                             renewal.close();
                             // The reclaim may span several leases of its
                             // own; it gets a fresh deadline window instead
                             // of whatever the reconcile retries left over.
+                            // 回収自体がリース期間の数倍に及ぶことがあるため、照合の再試行後に残った時間を使わず、
+                            // 改めて期限を設定する。
                             rearmDeadline.run();
                             RuntimeBindingRecord latest =
                                     bindingRepository.findById(bindingId);
@@ -717,6 +760,8 @@ final class RuntimeBindingProvisioning {
                         default:
                             // The loop's renewal owns claim liveness, so
                             // the transport's own timeout bounds attestation.
+                            // 操作権を有効に保つのはループ側の更新処理なので、実体の検証時間は通信層自身の
+                            // タイムアウトで制限する。
                             return adoptObservation(bindingId,
                                     operationGeneration, step.observation(), 0,
                                     renewal);
@@ -767,6 +812,8 @@ final class RuntimeBindingProvisioning {
             // Only legs without a live renewal are bounded here; a caller
             // holding one (the reconcile loop) lets the transport's own
             // request timeout bound the call instead.
+            // ここで時間を制限するのは、有効な更新処理を持たない段階だけである。更新処理を持つ呼び出し側
+            // （照合ループ）は、通信層のリクエストタイムアウトで呼び出しを制限する。
             attesting = attesting.toCompletableFuture().orTimeout(
                     attestBoundMillis, TimeUnit.MILLISECONDS)
                     .exceptionally(error -> {
@@ -793,6 +840,8 @@ final class RuntimeBindingProvisioning {
                     if (loopRenewal != null) {
                         // stop the loop's ticks (close() waits out one in
                         // flight) so the snapshot below CASes deterministically
+                        // ループの定期更新を止め、下のスナップショットに対する CAS の結果がタイミングに左右され
+                        // ないようにする。close() は進行中の更新が終わるまで待つ。
                         loopRenewal.close();
                     }
                     Instant now = clock.instant();
@@ -819,13 +868,15 @@ final class RuntimeBindingProvisioning {
                 });
     }
 
-    /** The one identity for "the reconciliation ran out of time" — the fault-gate predicates key on it. */
+    /** The one identity for "the reconciliation ran out of time" — the fault-gate predicates key on it.
+     * 「照合が時間切れになった」ことを示す唯一の識別子。障害を判定する条件はこの識別子を使う。
+     */
     private static RuntimeBrokerException reconcileTimeout() {
         return unavailable("runtime_broker_reconcile_timeout",
                 "Managed Runtime reconciliation timed out.");
     }
 
-    /** Whether a step failure is the step bound cutting it short. */
+    /** Whether a step failure is the step bound cutting it short. （段階ごとの期限で処理が打ち切られたことによる失敗かどうか。） */
     private static boolean isStepTimeout(Throwable error) {
         return unwrap(error) instanceof TimeoutException;
     }
@@ -834,6 +885,9 @@ final class RuntimeBindingProvisioning {
      * Names a step the cleanup bound cut short, so callers see a named,
      * retryable reconcile timeout rather than a raw {@link TimeoutException};
      * any other failure passes through unchanged.
+     *
+     * 後始末の期限で打ち切られた段階の名前を付け、呼び出し側には生の TimeoutException の代わりに名前
+     * 付きの再試行可能な照合タイムアウトを伝える。他の失敗は変更せずに伝える。
      */
     RuntimeException mapStepTimeout(Throwable error) {
         if (isStepTimeout(error)) {
@@ -852,6 +906,12 @@ final class RuntimeBindingProvisioning {
      * The renewal stops when the step settles, so the inline renewal after
      * the step again sees no ticks and its fresh snapshot CASes
      * deterministically.
+     *
+     * プロビジョナーの 1 段階を専用の更新処理付きで実行する。プロビジョナーが宣言した待ち時間が
+     * リース 1 期間を大幅に超えても操作権は失効しない。上限は一切応答しないプロビジョナーへの最終
+     * 手段で、操作期限の半分とする。本番のリース期間では、提供しているすべての呼び出し先の
+     * タイムアウトを十分に上回る。処理が決着すれば専用の更新を止めるため、その後の同期更新は再び定期
+     * 更新と競合せず、新しいスナップショットで確実に CAS を行える。
      */
     <T> CompletionStage<T> renewingStep(RuntimeBindingRecord claimed,
             Supplier<CompletionStage<T>> step) {
@@ -869,6 +929,9 @@ final class RuntimeBindingProvisioning {
      * The observation-leg variant: a step cut short by our own bound is not
      * "the provisioner observed nothing" and is named, but any other failure
      * still degrades to no observation, as before.
+     *
+     * 観測段階での扱い。自身の期限で打ち切った場合は「プロビジョナーで何も観測されなかった」ことを
+     * 意味しないので、理由に名前を付ける。他の失敗は従来どおり観測結果なしとして扱う。
      */
     <T> CompletionStage<T> renewingStepOrNull(
             RuntimeBindingRecord claimed, Supplier<CompletionStage<T>> step) {
@@ -1021,6 +1084,9 @@ final class RuntimeBindingProvisioning {
         // them, so the chain can legitimately span more than one lease; the
         // outer backstop uses the same 4x deadline as reconciliation instead
         // of cutting a healthy chain at exactly one lease.
+        // 内側の各段階には個別の上限があり、段階をまたぐときに操作権を更新するため、処理全体がリース 1
+        // 期間を超えることは正常である。全体の最終期限には照合と同じ 4 倍の期限を使い、正常な処理が
+        // ちょうどリース 1 期間で打ち切られないようにする。
         return operation.toCompletableFuture().orTimeout(operationDeadlineMillis(), TimeUnit.MILLISECONDS)
                 .whenComplete((recovered, error) -> {
                     if (claimed != null) {
@@ -1051,6 +1117,10 @@ final class RuntimeBindingProvisioning {
      * deadline and the failure handler hold the same claim, so the one that
      * writes second finds the block already there. A write or read that
      * fails answers false, and the failure is kept on {@code cause}.
+     *
+     * 回復をブロックし、現在バインディングがブロック済みかどうかを返す。期限処理と失敗ハンドラーは
+     * 同じ操作権を共有するため、後から書く側はすでに設定されたブロックを確認する。読み書きに失敗した
+     * 場合は false を返し、失敗を cause に保持する。
      */
     private boolean blockRecoveryQuietly(RuntimeBindingRecord claimed,
             Throwable cause) {
@@ -1133,9 +1203,11 @@ final class RuntimeBindingProvisioning {
             provisioner.release(request, lease).whenComplete(
                     (ignored, error) -> {
                         // Best-effort teardown for a lease nobody will hold.
+                        // 誰も保持しないリースについて、可能な範囲で後始末する。
                     });
         } catch (RuntimeException ignored) {
             // Best-effort teardown for a lease nobody will hold.
+            // 誰も保持しないリースについて、可能な範囲で後始末する。
         }
     }
 
@@ -1144,6 +1216,10 @@ final class RuntimeBindingProvisioning {
      * the maintenance path's attestation leg): it must stay one renewal tick
      * below the lease so the claim is still live at the guarded write that
      * follows. Steps with a renewal use {@link #stepCallTimeoutMillis()}.
+     *
+     * 独立した更新処理を持たない段階の時間上限（現在は保守経路で実体を検証する段階だけ）。
+     * 直後の保護された書き込みまで操作権を有効に保つため、リース期間より更新 1 周期分短くする。
+     * 自身で更新する段階には stepCallTimeoutMillis() を使う。
      */
     private long cleanupStepTimeoutMillis() {
         return Math.max(1, operationLeaseDuration.toMillis()
@@ -1155,6 +1231,10 @@ final class RuntimeBindingProvisioning {
      * covered by the renewal ticks, so this only bounds a provisioner that
      * never answers at all, and is sized to exceed the shipped callees'
      * declared waits at the production lease.
+     *
+     * 自身で更新する段階の最終期限。操作権の有効性は定期更新で維持できるため、これは一切応答しない
+     * プロビジョナーの待ち時間だけを制限する。本番のリース期間では、提供している呼び出し先が宣言した
+     * 待ち時間より長くなるように設定する。
      */
     private long stepCallTimeoutMillis() {
         return Math.max(1, operationDeadlineMillis() / 2);

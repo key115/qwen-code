@@ -24,6 +24,12 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * expected ids are the TS derivation's own output, not this mirror's; the
  * Java mirror must reproduce them byte for byte (same sha256, same NUL-joined
  * tuple order) and refuse the same invalid identities with the same messages.
+ *
+ * PR-watch の識別情報の導出が両言語で同じことを確認する。フィクスチャは正本の TypeScript
+ * の契約モジュール packages/core/src/managed-runtime/managed-pr-watch-operations.ts から生成した
+ * ため、期待 ID は Java 側でなく TypeScript 自身の出力である。Java は同じ順序で NUL 区切りにした
+ * 組に同じ SHA-256 を使い、バイト単位で一致させ、不正な識別情報も同じメッセージで拒否しなければ
+ * ならない。
  */
 class PrWatchOperationsParityTest {
     private static final ObjectMapper JSON = new ObjectMapper();
@@ -92,6 +98,10 @@ class PrWatchOperationsParityTest {
             // SurfaceAdmissionAcceptanceTest). Pin the same refusal on the
             // request record the route binds; the TS refusal stays pinned in
             // the fixture for the TS-side test.
+            // MVC コンバーターは ACCEPT_FLOAT_AS_INT を無効にしているため、小数値は通信時のバインドで拒否
+            // され、long 型の Java 実装には到達しない。ルートの 400 は SurfaceAdmissionAcceptanceTest
+            // が検証する。ここではルートがバインドする要求レコードで同じ拒否を確認し、TypeScript
+            // 側の拒否は共通フィクスチャで同言語のテストが確認する。
             if (prNumber != Math.rint(prNumber) || episode != Math.rint(episode)) {
                 ObjectMapper strict = new ObjectMapper()
                         .disable(DeserializationFeature.ACCEPT_FLOAT_AS_INT);
@@ -149,6 +159,9 @@ class PrWatchOperationsParityTest {
         // Expected values live in the shared fixture, generated from the
         // authoritative TS prWatchInputText; the TS test asserts the same
         // strings, so a wrapper change on either side turns both suites red.
+        // 期待値は正本の TypeScript の prWatchInputText から生成した共通フィクスチャにあり、TypeScript
+        // のテストも同じ文字列を確認する。このため、どちらの実装でもラッパーを変えると両方のテストが失敗
+        // する。
         for (JsonNode fixture : fixtures().get("texts")) {
             JsonNode e = fixture.get("envelope");
             assertThat(PrWatchOperations.prWatchInputText(
@@ -168,6 +181,9 @@ class PrWatchOperationsParityTest {
         // The events @Size cap must admit every authoritative transition; a
         // cap copied from today's set size would 400 a valid request once the
         // deferred state_change lands. Pin the bound against the fixture set.
+        // events の @Size 上限は、正本が認めるどの遷移も受け付ける必要がある。現在の集合の件数をそのまま
+        // 上限にすると、保留中の state_change が加わったときに正当な要求を 400 としてしまう。
+        // フィクスチャの集合に照らして上限を検証する。
         int transitionCount = fixtures().get("transitions").size();
         java.lang.reflect.RecordComponent events = null;
         for (java.lang.reflect.RecordComponent component
@@ -179,6 +195,8 @@ class PrWatchOperationsParityTest {
         assertThat(events).isNotNull();
         // Record-component constraints propagate to the accessor and the
         // backing field, not to the RecordComponent reflection itself.
+        // レコードコンポーネントの制約はアクセサーと基になるフィールドに伝播する。リフレクション上の
+        // RecordComponent 自体には伝播しない。
         jakarta.validation.constraints.Size size =
                 events.getAccessor().getAnnotation(jakarta.validation.constraints.Size.class);
         if (size == null) {

@@ -16,6 +16,10 @@ import { SettingScope, type LoadableSettingScope } from '../config/settings.js';
  * while all other sources (built-in, user, extension, flag) save to User
  * (global settings).
  */
+// エージェントやスキルの取得元から、適切な設定スコープを決める。
+// プロジェクト由来のリソースは Project（プロジェクト設定）、
+// それ以外（組み込み、ユーザー、拡張、フラグ）は User（グローバル
+// 設定）に保存する。
 export function getScopeForAgentSource(
   source: AgentSource | undefined,
 ): LoadableSettingScope {
@@ -30,6 +34,10 @@ export function getScopeForAgentSource(
  * - Local hooks save to Local scope
  * - All other sources (User, System, Runtime, Extensions, Flag) save to User scope
  */
+// フックの ConfigSource から適切な設定スコープを決める。
+// - プロジェクトのフックは Project スコープに保存する。
+// - ローカルのフックは Local スコープに保存する。
+// - その他の取得元（User、System、Runtime、Extensions、Flag）はすべて User スコープに保存する。
 export function getScopeForHookSource(
   source: ConfigSource,
 ): LoadableSettingScope {

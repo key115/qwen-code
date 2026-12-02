@@ -36,6 +36,8 @@ import {
 import type { RefusalCode } from './refusal.js';
 
 /** A refusal with its code: what the skill acts on. */
+// 拒否の内容とコード。
+// スキルはこのコードに従って動く。
 const refused = (code: RefusalCode, message: RegExp) =>
   expect.objectContaining({ code, message: expect.stringMatching(message) });
 
@@ -186,6 +188,7 @@ describe('runRerun', () => {
     });
     expect(mocks.ghWithInput).toHaveBeenCalledTimes(1);
     // Another check of another run still has its re-run.
+    // 別の実行の別のチェックには、再実行できる回数が残っている。
     expect(runRerun(7, 60)).toMatchObject({ rerun: true, checks: ['Lint'] });
   });
 
@@ -199,6 +202,8 @@ describe('runRerun', () => {
   it("re-runs a run of the repository's current name, under whatever name the watch was prepared", () => {
     // The repository was renamed: the watch knows it as o/r, GitHub as
     // o/r2, and the job's URL carries the new name.
+    // リポジトリ名が変わり、監視上は o/r だが GitHub 上では o/r2 になっている。
+    // ジョブの URL は新しい名前を含む。
     contexts = [
       {
         ...failedRun(9, 'Test', 90),
@@ -215,6 +220,7 @@ describe('runRerun', () => {
   it('re-runs only GitHub Actions runs of this repository', () => {
     contexts = [
       // A commit status whose link happens to look like an Actions run.
+      // たまたま Actions の実行に見えるリンクを持つコミットステータス。
       {
         __typename: 'StatusContext',
         context: 'ci/external',
@@ -223,6 +229,7 @@ describe('runRerun', () => {
         targetUrl: 'https://github.com/o/r/actions/runs/70/job/1',
       },
       // A check run of another repository's Actions.
+      // 別のリポジトリの Actions が実行したチェック。
       {
         ...failedRun(8, 'Build', 80),
         detailsUrl: 'https://github.com/elsewhere/r/actions/runs/80/job/8',
@@ -247,6 +254,7 @@ describe('runRerun', () => {
     expect(mocks.ghWithInput).not.toHaveBeenCalled();
     // The deferral holds the check's re-run for the run deferred, apart
     // from the spent ones.
+    // 延期した実行のチェックの再実行枠は、使用済みの枠とは別に、その実行のために確保される。
     expect(state()).toMatchObject({
       deferredRuns: [50],
       heldChecks: [`50:run:15368:1:pull_request:Lint@${HEAD}@5`],
@@ -265,6 +273,9 @@ describe('runRerun', () => {
   it('counts every failed job the re-run re-runs, one a later run took the place of included', () => {
     // Run 50 failed Lint and Test; a later run (51) of Test took its place
     // on the PR. An earlier attempt of Build failed, and its latest passed.
+    // 実行50では Lint と Test が失敗した。
+    // PR 上ではその後の実行51の Test がそれに取って代わった。
+    // Build は以前の試行で失敗したが、直近の試行では成功している。
     contexts = [
       { ...failedRun(3, 'Build', 50), conclusion: 'FAILURE' },
       { ...failedRun(4, 'Build', 50), conclusion: 'SUCCESS' },
@@ -279,9 +290,12 @@ describe('runRerun', () => {
     expect(state().rerunChecks).toEqual([
       `run:15368:1:pull_request:Lint@${HEAD}@5`,
       // Run 51's Test is there already: a later one answers the re-run.
+      // 実行51の Test はすでにある。
+      // 後発の実行が再実行の結果に相当する。
       `run:15368:1:pull_request:Test@${HEAD}@8`,
     ]);
     // Test was re-run with it: run 51's failure is real.
+    // Test もそこで再実行されたので、実行51の失敗を実際の失敗として扱う。
     expect(runRerun(7, 51)).toMatchObject({
       rerun: false,
       reason: expect.stringMatching(/re-run on this head already/),
@@ -311,6 +325,8 @@ describe('runRerun', () => {
     ];
     expect(runRerun(7, 50)).toMatchObject({ deferred: true });
     // Run 51 of Lint failed before run 50 ended: it answered the re-run.
+    // 実行50が終わる前に実行51の Lint が失敗している。
+    // その結果で再実行の結果が分かる。
     contexts = [
       failedRun(5, 'Lint', 50),
       failedRun(6, 'Test', 50),
@@ -330,6 +346,7 @@ describe('runRerun', () => {
     ];
     expect(runRerun(7, 50)).toMatchObject({ deferred: true });
     // Someone re-ran Test on its own before the run ended, and it passed.
+    // 実行全体が終わる前に別の人が Test だけを再実行し、成功した。
     contexts = [
       failedRun(5, 'Lint', 50),
       failedRun(6, 'Test', 50),
@@ -337,6 +354,7 @@ describe('runRerun', () => {
     ];
     expect(runRerun(7, 50)).toMatchObject({ rerun: true, checks: ['Lint'] });
     // Test's re-run was had: a later failure of it is the re-run's answer.
+    // Test の再実行枠は使用済みなので、それ以降の失敗は再実行した結果として扱う。
     expect(state()).toMatchObject({ heldChecks: [] });
     expect(state().rerunChecks).toEqual(
       expect.arrayContaining([
@@ -348,6 +366,7 @@ describe('runRerun', () => {
 
   it('tells a re-run another run spent from one a deferral holds', () => {
     // Run 49 failed K and had J cancelled; run 50 failed A, J still going.
+    // 実行49では K が失敗して J がキャンセルされ、実行50では A が失敗し J はまだ実行中。
     const going = {
       ...failedRun(9, 'J', 50, 1, 'IN_PROGRESS'),
       status: 'IN_PROGRESS',
@@ -360,6 +379,7 @@ describe('runRerun', () => {
       going,
     ];
     // Run 49's re-run spends J, past its latest run on the PR (run 50's).
+    // 実行49を再実行すると、PR の J の最新実行（実行50）より後の再実行として J の枠を使う。
     expect(runRerun(7, 49)).toMatchObject({ rerun: true });
     expect(state().rerunChecks).toContain(
       `run:15368:1:pull_request:J@${HEAD}@9`,
@@ -369,6 +389,7 @@ describe('runRerun', () => {
       `50:run:15368:1:pull_request:A@${HEAD}@8`,
     ]);
     // J fails in run 50 too: its re-run was spent by run 49, not held.
+    // 実行50でも J が失敗するが、J の枠は実行49の再実行ですでに消費しており、確保中ではない。
     contexts = [
       failedRun(2, 'K', 49),
       { ...failedRun(3, 'J', 49), conclusion: 'CANCELLED' },
@@ -387,6 +408,7 @@ describe('runRerun', () => {
     expect(runRerun(7, 50)).toMatchObject({ deferred: true });
     // Another run of the workflow took its place before it ended — a
     // review started it, say — and failed as well.
+    // レビューをきっかけに起動するなどして、元のワークフローが終わる前に後発の実行が取って代わり、そちらも失敗した。
     contexts = [failedRun(5, 'Lint', 50), failedRun(8, 'Lint', 51)];
     expect(runRerun(7, 51)).toMatchObject({
       rerun: false,
@@ -402,6 +424,7 @@ describe('runRerun', () => {
     expect(() => runRerun(7, 50)).toThrow(/or its answer was lost/);
     expect(state().rerunChecks).toHaveLength(2);
     // Not marked handled: a human answers them if no re-run happened.
+    // 再実行されなければ人が対応するため、対応済みの印を付けない。
     expect(state().handledChecks).toBeUndefined();
     expect(runRerun(7, 50)).toMatchObject({ rerun: false });
     expect(mocks.ghWithInput).toHaveBeenCalledTimes(1);
@@ -410,6 +433,7 @@ describe('runRerun', () => {
   it('gives the re-run back when GitHub refuses it, and never hides the failure', () => {
     mocks.ghWithInput.mockImplementationOnce(() => {
       // gh's own wording for a 403 from the re-run endpoint.
+      // 再実行のエンドポイントが 403 を返したときに gh 自身が出す文言。
       throw new Error(
         'run 50 cannot be rerun; Resource not accessible by integration',
       );
@@ -421,6 +445,7 @@ describe('runRerun', () => {
       ),
     );
     // Nothing re-ran: the failures stay reported, the budget stays unspent.
+    // 再実行していないので失敗は引き続き報告され、再実行枠も消費しない。
     expect(state().rerunChecks).toBeUndefined();
     expect(state().handledChecks).toBeUndefined();
     expect(runRerun(7, 50)).toMatchObject({ rerun: true });
@@ -437,6 +462,7 @@ describe('runRerun', () => {
     expect(state().heldChecks).toEqual([]);
     expect(state().rerunChecks ?? []).toEqual([]);
     // Lint fails again on the head: its re-run was never spent.
+    // 同じ先端で Lint が再び失敗するが、再実行枠はまだ使われていない。
     contexts = [failedRun(5, 'Lint', 50), failedRun(9, 'Lint', 52)];
     expect(runRerun(7, 52)).toMatchObject({ rerun: true });
   });

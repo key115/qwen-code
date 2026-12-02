@@ -69,6 +69,8 @@ export const TaskNotificationMessage: React.FC<
  * Build a custom_content HistoryItem for a task-notification message.
  * Returns null when no `<summary>` is present (nothing to render).
  */
+// タスク通知を表示する custom_content の履歴項目を作る。
+// summary 要素がなく表示するものがない場合は null を返す。
 export function buildTaskNotificationHistoryItem(
   value: string,
 ): HistoryItemCustomContent | null {

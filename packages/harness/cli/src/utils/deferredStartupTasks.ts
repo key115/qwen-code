@@ -184,6 +184,8 @@ async function runCleanupGroup(
 
     // Another process may have completed cleanup while this process was
     // waiting to acquire the lock.
+    // このプロセスがロックの取得を待つ間に、別のプロセスが後片付けを
+    // 済ませている場合がある。
     if (!(await isStartupCleanupDue(sentinelPath, now))) {
       return;
     }

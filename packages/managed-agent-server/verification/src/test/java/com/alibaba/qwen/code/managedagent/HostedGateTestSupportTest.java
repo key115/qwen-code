@@ -50,6 +50,9 @@ import static org.mockito.Mockito.when;
 // #14921 R1-2: these two helpers are shared by nine Hosted*IT classes whose
 // only lane needs MySQL and the Harness. Pinning them here keeps a wrong edit
 // red in the default surefire lane instead of the slowest CI job.
+// #14921 R1-2。この二つのヘルパーは、MySQL と Harness が必須の経路でしか動かない 9 個の Hosted*IT
+// クラスが共有する。ここで検証し、誤った変更を最も遅い CI ジョブまで待たず、既定の Surefire
+// テストで検出する。
 class HostedGateTestSupportTest {
     @Test
     void quoteClosesTheLiteralAndReopensItAroundASingleQuote() {
@@ -72,6 +75,8 @@ class HostedGateTestSupportTest {
 
     // The lookup reads the connector's private field by name; renaming that
     // field turns this red here rather than in five Hosted gate classes.
+    // コネクターの非公開フィールドを名前で検索するため、改名すると 5 個の Hosted 検査クラスではなく
+    // ここで先に失敗する。
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void attachmentReturnsTheSessionsRefFromTheConnector(boolean wrapped) {
@@ -90,6 +95,8 @@ class HostedGateTestSupportTest {
     // The Spring bean is a decorator, not the connector that owns the map, so
     // the lookup has to walk the delegate chain. Without this the Hosted gates
     // fail in the test-support layer before the row under test runs (#15972).
+    // Spring の Bean はデコレーターで、マップを所有するコネクターではない。委譲先をたどらないと、
+    // 検証したいケースが動く前に Hosted テストがサポート層で失敗する（#15972）。
     @Test
     void attachmentUnwrapsTheBoundaryToTheConnectorThatOwnsTheMap() {
         var connector = mock(QwenHostedHarnessConnector.class);
@@ -107,6 +114,8 @@ class HostedGateTestSupportTest {
     // The same bean is read for its client one line after its attachment, so
     // resolving the owner has to serve every private read on it, not just the
     // map (#15972 R1-1).
+    // 同じ Bean から接続情報の次の行でクライアントも読む。このため所有者の解決はマップだけでなく、
+    // すべての非公開フィールドの読み取りに適用する（#15972 R1-1）。
     @Test
     void connectorOwningServesEveryPrivateReadOnTheDecoratedBean() {
         var connector = mock(QwenHostedHarnessConnector.class);
@@ -126,6 +135,8 @@ class HostedGateTestSupportTest {
     // A delegate that is itself null must not become a complaint about a
     // missing target: fall back to the connector we started from, so the error
     // still names the field the caller asked for.
+    // 委譲先自体が null の場合は、フィールドを調べる対象がないというエラーにしない。
+    // 元のコネクターに戻すことで、呼び出し元が指定したフィールド名をエラーに残す。
     @Test
     void aNullDelegateStillFailsNamingTheRequestedField() {
         var decorated = new SdkHarnessBoundary(null);
@@ -139,6 +150,9 @@ class HostedGateTestSupportTest {
     // decorator that declares its delegate as a concrete connector is only
     // walked past by a name-plus-assignability match. Without this the next
     // such wrapper silently reintroduces #15972 on a green build.
+    // findField の型引数は宣言型の完全一致を要求する。具象クラス型で委譲先を宣言するデコレーターも
+    // たどれるよう、名前と代入可能性で照合する。これをしないと、次に同種のラッパーが加わったときテスト
+    // が成功したまま #15972 が再発する。
     @Test
     void theWalkFollowsADelegateDeclaredAsAConcreteConnector() {
         var connector = mock(QwenHostedHarnessConnector.class);
@@ -155,6 +169,9 @@ class HostedGateTestSupportTest {
     // like this — must stop at the leaf, so the caller still gets the error
     // naming the missing field rather than a NullPointerException from
     // dereferencing past the end.
+    // 連鎖の末尾がどちらのフィールドも持たない場合（プール型コネクターが該当）はそこで止める。
+    // 末尾を越えて参照し NullPointerException にするのでなく、呼び出し元に不足するフィールド名を示す
+    // エラーを返す。
     @Test
     void aChainThatOwnsNoMapStopsAndStillNamesTheMissingField() {
         var leaf = new UnavailableHarnessConnector();
@@ -167,6 +184,7 @@ class HostedGateTestSupportTest {
     }
 
     // Declares its delegate as the concrete connector, not the interface.
+    // 委譲先をインターフェースではなく具象のコネクター型として宣言する。
     private static final class ConcreteTypedBoundary
             extends UnavailableHarnessConnector {
         private final QwenHostedHarnessConnector delegate;
@@ -178,6 +196,8 @@ class HostedGateTestSupportTest {
 
     // The boot retry's only consumer is the deep MySQL lane; pin its contract
     // here so a wrong edit goes red in the default surefire lane instead.
+    // 起動時の再試行を使うのは本格的な MySQL のテスト経路だけである。誤った変更を既定の Surefire
+    // テストで見つけられるよう、ここで契約を検証する。
     @Test
     void successfulBootProbesOnceAndBootsOnce() {
         ConfigurableApplicationContext context = mock(ConfigurableApplicationContext.class);
@@ -300,6 +320,8 @@ class HostedGateTestSupportTest {
     // Every Hosted IT reserves its advertised ports here. The window has to
     // stay below the ephemeral ranges, where the kernel never picks a port on
     // its own, and the counter must not hand a number out twice.
+    // すべての Hosted 統合テストがここで公開ポートを予約する。カーネルが自動選択しないよう予約範囲を
+    // 動的ポート範囲より下に保ち、カウンターは同じ番号を二重に発行してはいけない。
     @Test
     void reservePortHandsOutDistinctPortsBelowTheEphemeralRanges() {
         AtomicInteger next = new AtomicInteger(randomStart());
@@ -317,12 +339,15 @@ class HostedGateTestSupportTest {
     // The fork-wide entry point draws from the window only where the window
     // lies below this host's ephemeral range, and never repeats a number
     // back to back either way.
+    // フォーク共通の入口は、予約範囲がこのホストの動的ポート範囲より下の場合だけそこから番号を選ぶ。
+    // どちらの方式でも同じ番号を連続して返さない。
     @Test
     void reservePortUsesTheWindowOnlyBelowThisHostsEphemeralRange() throws Exception {
         Path proc = Path.of("/proc/sys/net/ipv4/ip_local_port_range");
         int floor = ephemeralFloor(proc);
         if (Files.isReadable(proc)) {
             // procfs files report size 0; the floor must come from the whole line.
+            // procfs ファイルが報告するサイズは 0 なので、下限は行全体を読んで取得する。
             assertThat(floor).isEqualTo(Integer.parseInt(
                     Files.readAllLines(proc).get(0).trim().split("\\s+")[0]));
         }
@@ -354,6 +379,8 @@ class HostedGateTestSupportTest {
 
     // The fallback asks the kernel, which can repeat a number once its probe
     // has closed.
+    // フォールバックではカーネルに番号を選ばせる。事前確認用ソケットを閉じた後は、同じ番号が再び返る
+    // ことがある。
     @Test
     void kernelPortSkipsANumberAlreadyHandedOut() {
         Set<Integer> handedOut = new HashSet<>(Set.of(40_001));

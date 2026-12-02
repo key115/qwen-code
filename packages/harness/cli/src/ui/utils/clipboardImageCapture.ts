@@ -36,6 +36,8 @@ export class ClipboardImageCaptureError extends Error {
  * The task is keyed by preparationId so submit can await the exact work that
  * the paste handler already started.
  */
+// プレースホルダーの挿入を妨げずに、クリップボードのバイト列をディスクに保存する。
+// preparationId でタスクを識別し、貼り付けハンドラーが始めたその処理の完了を送信時に待てるようにする。
 export function startClipboardImageCapture(
   image: PendingClipboardImage,
   targetDir: string,
@@ -77,6 +79,8 @@ export function startClipboardImageCapture(
  * Resolve clipboard images that were submitted while their native capture was
  * still running. Images that already have sourcePath/content pass through.
  */
+// ネイティブ側で取得中に送信されたクリップボード画像を解決する。
+// 既に sourcePath または content がある画像は、そのまま通す。
 function isPendingClipboardImage(
   image: PastedContent,
 ): image is PendingClipboardImage {
@@ -89,6 +93,7 @@ function isPendingClipboardImage(
 }
 
 /** True while any pasted clipboard image is still being written to disk. */
+// 貼り付けたクリップボード画像のうち、一つでもディスクへの書き込み中なら true。
 export function hasPendingClipboardImages(
   pastedContents: Record<number, PastedContent>,
 ): boolean {

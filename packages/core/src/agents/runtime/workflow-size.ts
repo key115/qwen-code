@@ -5,6 +5,11 @@
  */
 
 /**
+ *
+ * 日本語
+ * 動的ワークフローの規模の目安と、実行中に大規模と判定する条件を定義します。
+ * モデルとユーザーの両方で使うため、すべての数値をそろえます。モデルには Workflow ツールの説明として目安を一段落で渡し、ユーザーがセッション中に変更すると通知も渡します。これにより、ユーザーから指摘される前に、並列処理を書く段階で規模を調整できます。ユーザーには、予定したエージェント数や出力トークン数の推定値が目安を超えた場合、一回の実行につき一度だけ「Large workflow」の警告を表示します。
+ * この目安自体に実行を止める効果はありません。エージェント数、実時間、トークン予算の強制的な上限はランタイムが管理し、ユーザーが網羅的な調査を求めた場合は続けられます。
  * @fileoverview How big a dynamic workflow should be, and when a running one is
  * big enough to flag.
  *
@@ -38,36 +43,39 @@ export const WORKFLOW_SIZE_GUIDELINES: readonly WorkflowSizeGuideline[] = [
 
 export const DEFAULT_WORKFLOW_SIZE_GUIDELINE: WorkflowSizeGuideline = 'medium';
 
-/** Agents each guideline aims to stay under. `unrestricted` sends none. */
+/** Agents each guideline aims to stay under. `unrestricted` sends none. （各目安がエージェント数をこの値以下に抑えることを想定します。unrestricted は目安を渡しません。） */
 export const WORKFLOW_SIZE_GUIDELINE_AGENTS: Readonly<
   Record<Exclude<WorkflowSizeGuideline, 'unrestricted'>, number>
 > = { small: 5, medium: 15, large: 50 };
 
-/** The settings label the guideline text points the user at. */
+/** The settings label the guideline text points the user at. （目安のテキストがユーザーに案内する設定項目のラベルです。） */
 export const WORKFLOW_SIZE_GUIDELINE_SETTING_LABEL = 'Dynamic Workflow Size';
 
-/** Env override for the agent threshold of the large-run warning. */
+/** Env override for the agent threshold of the large-run warning. （大規模な実行の警告を出すエージェント数の閾値を、環境変数で上書きします。） */
 export const WORKFLOW_SIZE_WARNING_AGENTS_ENV =
   'QWEN_CODE_WORKFLOW_SIZE_WARNING_AGENTS';
-/** Env override for the output-token threshold of the large-run warning. */
+/** Env override for the output-token threshold of the large-run warning. （大規模な実行の警告を出す出力トークン数の閾値を、環境変数で上書きします。） */
 export const WORKFLOW_SIZE_WARNING_TOKENS_ENV =
   'QWEN_CODE_WORKFLOW_SIZE_WARNING_TOKENS';
 
-/** Agent threshold when the guideline is `unrestricted` and no env is set. */
+/** Agent threshold when the guideline is `unrestricted` and no env is set. （目安が unrestricted で、環境変数を指定していない場合のエージェント数の閾値です。） */
 export const DEFAULT_WORKFLOW_SIZE_WARNING_AGENTS = 25;
-/** Output-token threshold when no env is set. */
+/** Output-token threshold when no env is set. （環境変数を指定していない場合の出力トークン数の閾値です。） */
 export const DEFAULT_WORKFLOW_SIZE_WARNING_TOKENS = 1_500_000;
 /**
  * Output tokens assumed per agent before any agent has settled, so a fan-out
  * that queues everything up front can be flagged before it has spent much.
  * Replaced by the run's own average as soon as one agent settles.
+ *
+ * 日本語
+ * エージェントが一件も完了していない間に、各エージェントの出力トークン数を見積もる値です。先に全件をキューに入れる並列処理でも、大きな消費が始まる前に警告できます。一件でもエージェントが完了したら、その実行自身の平均値に置き換えます。
  */
 export const WORKFLOW_SIZE_TOKENS_PER_AGENT_ASSUMPTION = 70_000;
 
-/** The guideline in effect, and whether the user chose it. */
+/** The guideline in effect, and whether the user chose it. （有効な目安と、それをユーザーが選んだかどうかです。） */
 export interface WorkflowSizeGuidelineSetting {
   readonly size: WorkflowSizeGuideline;
-  /** True when nothing was configured and the default applies. */
+  /** True when nothing was configured and the default applies. （設定されておらず、既定値を適用する場合は true です。） */
   readonly isDefault: boolean;
 }
 
@@ -83,6 +91,9 @@ export function isWorkflowSizeGuideline(
 /**
  * The guideline for a raw settings value. An unset or unrecognised value is
  * the default — a typo in a settings file must not silently drop the guideline.
+ *
+ * 日本語
+ * 設定の生の値に対応する目安です。未設定または認識できない値なら既定値を使い、設定ファイルの入力ミスでも目安を適用します。
  */
 export function resolveWorkflowSizeGuidelineSetting(
   raw: unknown,
@@ -105,6 +116,9 @@ function guidelineSentence(
  * The paragraph appended to the Workflow tool description, or `null` when the
  * guideline is `unrestricted`. The default version also tells the model where
  * the user can change it, so a model asked "why only 15 agents?" can answer.
+ *
+ * 日本語
+ * Workflow ツールの説明に追記する一段落です。目安が unrestricted なら null です。既定値を使う場合は、ユーザーがどこで変更できるかもモデルに伝え、「なぜ 15 エージェントまでなのか」と聞かれたときに答えられるようにします。
  */
 export function buildWorkflowSizeGuidelineParagraph(
   setting: WorkflowSizeGuidelineSetting,
@@ -123,6 +137,9 @@ export function buildWorkflowSizeGuidelineParagraph(
  * The reminder sent when the user changes the guideline mid-session. The tool
  * description was built at startup and still states the old value, so the
  * reminder has to say that it replaces it.
+ *
+ * 日本語
+ * ユーザーがセッション中に目安を変えたときに送る通知です。起動時に組み立てたツールの説明には古い値が残っているため、通知でその値が置き換わったことを明示します。
  */
 export function buildWorkflowSizeGuidelineChangeNotice(
   next: WorkflowSizeGuidelineSetting,
@@ -136,11 +153,11 @@ export function buildWorkflowSizeGuidelineChangeNotice(
   );
 }
 
-/** The thresholds a run is checked against. Resolved once per run. */
+/** The thresholds a run is checked against. Resolved once per run. （実行の規模を検査するときの閾値です。実行ごとに一度だけ求めます。） */
 export interface WorkflowSizeCaps {
   readonly agentCap: number;
   readonly tokenCap: number;
-  /** True when `agentCap` came from the guideline rather than env or default. */
+  /** True when `agentCap` came from the guideline rather than env or default. （agentCap が環境変数や既定値ではなく、目安から決まった場合は true です。） */
   readonly capFromGuideline: boolean;
 }
 
@@ -171,12 +188,12 @@ export function resolveWorkflowSizeCaps(
   };
 }
 
-/** Recorded on the run the first time it crosses a threshold. */
+/** Recorded on the run the first time it crosses a threshold. （実行が初めて閾値を超えた時点で記録します。） */
 export interface WorkflowSizeWarning {
   readonly axis: 'agents' | 'tokens';
-  /** Dispatches issued by the run that were not replayed from the journal. */
+  /** Dispatches issued by the run that were not replayed from the journal. （ジャーナルから再生せず、このワークフローが実際に起動したエージェントの件数です。） */
   readonly scheduledAgents: number;
-  /** Output tokens this run's agents had spent when the warning fired. */
+  /** Output tokens this run's agents had spent when the warning fired. （警告を出した時点までに、このワークフローのエージェントが消費した出力トークン数です。） */
   readonly totalTokens: number;
   /** `max(totalTokens, per-agent average × scheduledAgents)`. */
   readonly projectedTokens: number;
@@ -187,11 +204,11 @@ export interface WorkflowSizeWarning {
 }
 
 export interface WorkflowSizeSample {
-  /** Dispatches issued so far, excluding journal replays. */
+  /** Dispatches issued so far, excluding journal replays. （これまでに発行した実行要求の件数です。ジャーナルの再生は含みません。） */
   readonly scheduledAgents: number;
-  /** Live dispatches that have settled (completed, failed or cancelled). */
+  /** Live dispatches that have settled (completed, failed or cancelled). （実際に起動し、完了、失敗、キャンセルのいずれかで終了した件数です。） */
   readonly settledAgents: number;
-  /** Output tokens this run's agents have spent. */
+  /** Output tokens this run's agents have spent. （このワークフローのエージェントが消費した出力トークン数です。） */
   readonly tokensSpent: number;
 }
 
@@ -199,6 +216,9 @@ export interface WorkflowSizeSample {
  * The warning for a run in this state, or `null` while it is within bounds.
  * The agent axis wins when both are crossed: "N agents" is the number the user
  * can act on from the prompt.
+ *
+ * 日本語
+ * この状態の実行に対する警告です。どちらの閾値も超えていなければ null を返します。両方を超えた場合はエージェント数の警告を優先します。ユーザーがプロンプトで指定し直せる値は「N agents」だからです。
  */
 export function evaluateWorkflowSize(
   sample: WorkflowSizeSample,
@@ -236,7 +256,7 @@ export function evaluateWorkflowSize(
   };
 }
 
-/** The run-log line recorded with the warning. */
+/** The run-log line recorded with the warning. （警告とともに実行ログに残す行です。） */
 export function formatWorkflowSizeWarningLog(
   warning: WorkflowSizeWarning,
 ): string {
@@ -254,7 +274,7 @@ export function formatWorkflowSizeWarningLog(
   );
 }
 
-/** Shape check for a warning read back from a persisted snapshot. */
+/** Shape check for a warning read back from a persisted snapshot. （永続化したスナップショットから読み戻した警告の形式を検証します。） */
 export function isWorkflowSizeWarning(
   value: unknown,
 ): value is WorkflowSizeWarning {

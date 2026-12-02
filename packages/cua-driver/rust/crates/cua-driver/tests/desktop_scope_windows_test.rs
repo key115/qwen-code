@@ -18,6 +18,27 @@
 //!
 //! All tests are `#[ignore]` (need a real desktop session). Run explicitly:
 //!   cargo test -p cua-driver --test desktop_scope_windows_test -- --ignored --nocapture --test-threads=1
+//!
+//! **デスクトップスコープ**の操作をハーネスで検証する統合テスト（#1968 / #2019）。
+//!
+//! デスクトップスコープは、画面の画像だけを使い、前面を**画面絶対座標**で操作する
+//! cua-driver の「Computer-Use 1.0」モードである。これは `harness_bg_modality_test` と
+//! `e2e_windows_bg_input_test` がカバーする既定のウィンドウ単位のバックグラウンド操作を補う。
+//! このテストでは実際のハーネスアプリを使い、Windows の第 1 段階の操作実装を通しで検証する。
+//!
+//! 1. デスクトップに限定したセッションで `get_desktop_state` がディスプレイ全体の
+//! 画像を返す。縮小は行わず、`screen_width/height` は実際の画面寸法を示す。
+//! 2. デスクトップスコープでウィンドウを指定せず、pid も window_id も渡さずに
+//! 画面絶対座標で `click` または `scroll` を行うと、`WindowFromPoint` を通じて対象に届く。
+//! 3. 同じウィンドウ指定なしの `click` を `capture_scope=window` で
+//! 試すと、構造化エラー `desktop_scope_disabled` で拒否される。
+//!
+//! ウィンドウに限定した別のセッションから WPF のテスト用アプリを
+//! 観測する。両方のセッションを同時に維持し、キャプチャ方針が
+//! プロセス全体で共有されず、セッションごとに独立していることを確かめる。
+//!
+//! すべてのテストに `#[ignore]` が付いており、実際の
+//! デスクトップセッションを必要とする。上記のコマンドで明示的に実行する。
 
 #![cfg(target_os = "windows")]
 
@@ -33,12 +54,18 @@ use cua_driver_testkit::{harness_app, Driver, McpDriver};
 
 /// WPF harness app (built by `tests/fixtures/build/windows.ps1`). Path mirrors
 /// `shared/scenarios.json`'s `wpf.exe_relative_path`.
+///
+/// WPF ハーネスアプリは `tests/fixtures/build/windows.ps1` でビルドする。
+/// パスは `shared/scenarios.json` の `wpf.exe_relative_path` に対応する。
 fn harness_wpf_exe() -> std::path::PathBuf {
     harness_app("harness-wpf", "CuaTestHarness.Wpf.exe")
 }
 
 /// Launch the WPF harness app and return its pid and native window id.
 /// Skips (returns None) if the harness app isn't built.
+///
+/// WPF ハーネスアプリを起動し、pid とネイティブウィンドウ ID を返す。
+/// ハーネスアプリがビルドされていなければ None を返してスキップする。
 fn launch_wpf(driver: &mut McpDriver) -> Option<(u32, u64)> {
     let exe = harness_wpf_exe();
     if !exe.exists() {
@@ -190,10 +217,15 @@ fn run_desktop_fixture_case(
 }
 
 // ── tests ─────────────────────────────────────────────────────────────────────
+// テスト
 
 /// `get_desktop_state` in desktop scope returns a full-display capture with
 /// real screen dimensions (the Session-0 `handle is invalid` case is only the
 /// service-session wall; this needs a real interactive desktop).
+///
+/// デスクトップスコープの `get_desktop_state` は実際の画面寸法でディスプレイ全体の
+/// 画像を返す。セッション 0 での `handle is invalid` はサービスセッションの
+/// 制約によるものであり、このテストには実際に操作可能なデスクトップが必要である。
 #[test]
 #[ignore]
 fn desktop_scope_capture_returns_screen_dims() {
@@ -233,6 +265,10 @@ fn desktop_scope_capture_returns_screen_dims() {
 
 /// In desktop scope, a window-less screen-absolute click + scroll succeed and
 /// resolve a real window via WindowFromPoint (no pid/window_id supplied).
+///
+/// デスクトップスコープでウィンドウを指定せず、画面絶対座標でクリックと
+/// スクロールを行う。pid も window_id も渡さずに WindowFromPoint で
+/// 実際のウィンドウを特定し、操作が成功することを確認する。
 #[test]
 #[ignore]
 fn desktop_scope_windowless_click_lands_on_control() {
@@ -276,6 +312,10 @@ fn desktop_scope_windowless_scroll_lands_on_control() {
             // scroll-tall region begins below a 768px CI desktop. Wheel over a
             // visible child and verify the outer viewport moved by observing a
             // lower AX element's fresh screen coordinate.
+            // 768 ピクセルの CI デスクトップではテスト用アプリの外側の ScrollViewer は
+            // 見えるが、その内側の縦長のスクロール領域は画面の下端より下から
+            // 始まる。見えている子要素の上でホイールを操作し、下方の AX 要素の
+            // 画面座標を取り直して、外側の表示領域が移動したことを確認する。
             let (x, y) = element_center(&pre, "border-click-target");
             let (_, before_y) = element_center(&pre, "btn-increment");
             let response = driver.call(
@@ -336,6 +376,8 @@ fn desktop_scope_hotkey_releases_modifiers() {
 
             // WPF's F5 input binding has no modifiers. It increments the same
             // counter only when Ctrl/Shift were released after the chord.
+            // WPF の F5 のキー割り当てには修飾キーがない。複数キーの同時押しの
+            // 後で Ctrl と Shift の両方が解放された場合にだけ、同じカウンターが増える。
             let plain_key = driver.call(
                 "press_key",
                 serde_json::json!({
@@ -365,6 +407,10 @@ fn desktop_scope_hotkey_releases_modifiers() {
 
 /// Negative gate: a window-less screen-absolute click under `capture_scope=window`
 /// must be rejected (the `desktop_scope_disabled` contract), not silently retargeted.
+///
+/// 拒否の検証。`capture_scope=window` でウィンドウを指定せずに
+/// 画面絶対座標をクリックした場合、暗黙に別の対象に振り向けず、
+/// 契約どおり `desktop_scope_disabled` で拒否する必要がある。
 #[test]
 #[ignore]
 fn window_scope_rejects_windowless_click() {

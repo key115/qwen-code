@@ -123,6 +123,7 @@ export async function registerHostMcpServers(
   }
 
   // Only declared servers with a plain-object payload are forwarded.
+  // 明示的に宣言され、かつペイロードがプレーンオブジェクトであるサーバーだけを転送する。
   const configOverridesByServer: Record<string, Record<string, unknown>> = {};
   const rawConfigOverrides = declarations.mcpServerConfigOverrides;
   if (

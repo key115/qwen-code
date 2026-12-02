@@ -18,7 +18,7 @@ import java.security.NoSuchAlgorithmException;
 import java.time.Clock;
 import java.util.HexFormat;
 
-/** Separate JVM for the committed Workspace creation and replay proof. */
+/** Separate JVM for the committed Workspace creation and replay proof. （コミット済みワークスペース作成と再実行の検証に使う別 JVM。） */
 public final class WorkspaceCreationProcessFixtureMain {
     private WorkspaceCreationProcessFixtureMain() {
     }

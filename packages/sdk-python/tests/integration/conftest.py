@@ -397,4 +397,5 @@ def fake_qwen_path(tmp_path: Path) -> str:
 @pytest.fixture(autouse=True)
 def disable_history_expansion() -> None:
     # No-op fixture used as explicit marker for deterministic test env.
+    # テスト環境が決定的であることを明示するためだけの、何も行わないフィクスチャ。
     os.environ.setdefault("PYTHONUTF8", "1")

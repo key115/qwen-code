@@ -29,6 +29,10 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * completion that did not happen, that UNKNOWN stayed blocked until the
  * Runtime gave evidence, and that the original identity returns the original
  * result.
+ *
+ * FG2。ワーカーが応答したが、その応答が Broker に届かなかった場合を扱う。各ケースで、
+ * 副作用が最大 1 回しか実行されないこと、起きていない完了を報告しないこと、Runtime が証拠を出す
+ * まで UNKNOWN がブロックされたままであること、元の識別情報で元の結果が返ることを確認する。
  */
 @Tag("fault-gate")
 class LostResponseFaultGateTest {
@@ -59,7 +63,7 @@ class LostResponseFaultGateTest {
         lostExecuteResponse(loss, false);
     }
 
-    /** The same loss where one call creates and dispatches the execution. */
+    /** The same loss where one call creates and dispatches the execution. （一つの呼び出しで実行の作成とディスパッチを行う場合に、同じ応答の喪失を起こす。） */
     @ParameterizedTest
     @EnumSource(value = FaultProxy.Action.class,
             names = {"DROP", "RESET", "DELAY"})
@@ -87,11 +91,13 @@ class LostResponseFaultGateTest {
         rig.awaitMarker("marker", List.of("ran"));
 
         // A same-key retry joins the UNKNOWN record and dispatches nothing.
+        // 同じキーの再試行は既存の UNKNOWN 記録に参加し、何もディスパッチしない。
         JSONObject retried = create(immediate, reference).object();
         assertEquals(execution, retried.getString("executionCallId"));
         assertEquals("UNKNOWN", retried.getString("state"));
         // The Runtime joins a retry of the same identity to the call it
         // already ran instead of running it again.
+        // 同じ識別情報による再試行が来ると、Runtime は再実行せず、すでに実行した呼び出しに対応付ける。
         RuntimeLease lease = rig.activeBinding().getLease();
         HttpRuntimeTransport runtime = new HttpRuntimeTransport();
         Map<String, Object> joined = runtime.execute(lease, rig.session(),
@@ -166,10 +172,13 @@ class LostResponseFaultGateTest {
 
         // The worker did receive the cancel; the Broker learns the outcome
         // only from the execute answer the worker then sends.
+        // ワーカーにはキャンセルが届いている。Broker が結果を知るのは、その後ワーカーから実行への応答を
+        // 受け取ったときだけである。
         ToolExecutionRecord settled = rig.awaitExecution(execution,
                 ToolExecutionRecord::isSettled, "settled execution");
         assertEquals("cancelled", settled.getExecutionStatus());
         // The command's sleep would have ended by now; its tail never runs.
+        // コマンド内の待機は通常ならすでに終わっている時点だが、その後半部分は実行されない。
         rig.holdMarker("marker", List.of("start"), Duration.ofSeconds(6));
         Map<String, Object> status = new HttpRuntimeTransport().status(
                 rig.activeBinding().getLease(), rig.session(),
@@ -188,6 +197,7 @@ class LostResponseFaultGateTest {
             throws Exception {
         // The provisioner attests the worker it started (0), then the
         // service attests it again (1).
+        // プロビジョナーが起動したワーカーの実体を確認し（0）、次にサービスがもう一度確認する（1）。
         for (int index = 0; index < lostAttestation; index++) {
             proxy.schedule("attest", FaultProxy.Action.PASS);
         }

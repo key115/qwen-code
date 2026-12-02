@@ -18,6 +18,8 @@ const server = new McpServer(
 
 // A self-contained tool (no network access needed) that counts the words and
 // characters in a passage. Useful for hitting a length target.
+// ネットワーク接続を使わず、文章の単語数と文字数を数えるツール。
+// 指定の長さに合わせて文章を整えるときに使える。
 server.registerTool(
   'count_words',
   {
@@ -43,6 +45,7 @@ server.registerTool(
 );
 
 // A reusable prompt template surfaced to the user via the MCP server.
+// MCP サーバーを通じて利用者に提供する、再利用可能なプロンプトのテンプレート。
 server.registerPrompt(
   'poem-writer',
   {

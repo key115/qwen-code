@@ -11,6 +11,9 @@
  * triggers the comment arms and blanks real code up to the next `*\/`.
  * A regex literal is not modeled.
  */
+// JavaScript のソース内のコメントを空白に置き換える。
+// 先に文字列リテラルとテンプレートリテラルを照合してそのまま返すため、glob、URL、エージェントのプロンプトなど、リテラル内に現れるコメントの開始記号を実際のコメントと取り違えて、後続のコードまで空白にしない。
+// 正規表現リテラルは扱わない。
 export function stripComments(src: string): string {
   return src.replace(
     /'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|`(?:[^`\\]|\\.)*`|\/\*[\s\S]*?\*\/|\/\/[^\n]*/g,

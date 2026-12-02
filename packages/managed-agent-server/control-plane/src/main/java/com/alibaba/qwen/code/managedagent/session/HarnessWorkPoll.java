@@ -39,6 +39,11 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * requests.
  * A pull-held Session is reached only through its holder's poll, so with work pull turned off the routes still
  * serve a holder's requests until it holds none.
+ *
+ * 作業プルにより、解放済みまたは未配置の Session を処理権を取る Harness のポーラーに渡し、
+ * そのポーラーが保持する Session 向けの要求も渡す。プルで保持する Session に到達する経路は保有者
+ * のポーリングだけなので、作業プルを無効にしても、その保有者が全 Session を手放すまで経路は保有
+ * 者宛ての要求を返す。
  */
 @Service
 @ConditionalOnProperty(prefix = "qwen.managed-agent.harness.pool", name = "enabled", havingValue = "true")
@@ -52,6 +57,8 @@ public class HarnessWorkPoll {
     private static final String HOLDER_CHANNEL = "holder-channel/1";
     private static final List<String> HOLDER_FEATURES = List.of(HOLDER_CHANNEL, "event-ingest/1");
     // A holder-channel poller that takes claims without a load: the caller's create reaches it through its poll.
+    // 保有者用チャネルで、読み込みを伴わない処理権を取るポーラー。呼び出し元の作成要求はそのポーリング
+    // を通じて届く。
     private static final String FIRST_PLACEMENT = "first-placement/1";
     private static final int MAX_CAPABILITIES_BYTES = 64 << 10;
     private static final List<String> REQUIRED_FEATURES =
@@ -77,7 +84,9 @@ public class HarnessWorkPoll {
         return thread;
     });
 
-    /** {@code capabilities} is the poller's own capabilities document, sent by a Harness that serves events/push. */
+    /** {@code capabilities} is the poller's own capabilities document, sent by a Harness that serves events/push.
+     * capabilities はポーラー自身の機能記述で、events/push を提供する Harness が送る。
+     */
     public record Poll(String instanceId, String bootId, String capabilityDigest, List<String> features,
             int freeSlots, long waitMillis, JsonNode capabilities) {
         public Poll(String instanceId, String bootId, String capabilityDigest, List<String> features,
@@ -86,12 +95,17 @@ public class HarnessWorkPoll {
         }
     }
 
-    /** A null {@code load} is a placement-only claim of a Session without a managed head. */
+    /** A null {@code load} is a placement-only claim of a Session without a managed head.
+     * load が null なら、管理対象のヘッドを持たない Session の配置だけを引き受ける。
+     */
     public record ClaimOffer(String tenantId, String sessionId, long placementEpoch, long reservedUntil,
             Map<String, Object> load) {
     }
 
-    /** {@code answer}: whether the offers answer a poll at once; a placement-only re-offer alone does not. */
+    /** {@code answer}: whether the offers answer a poll at once; a placement-only re-offer alone does not.
+     * answer は提示内容により即座にポーリングへ応答するかを示す。配置だけの再提示単独では即応
+     * しない。
+     */
     private record Offers(List<ClaimOffer> claims, boolean answer) {
         static final Offers NONE = new Offers(List.of(), false);
     }
@@ -114,6 +128,9 @@ public class HarnessWorkPoll {
     /**
      * {@code holder}: whether this poller's claims are pull-held. {@code placesNew}: whether it also takes
      * placement-only claims.
+     *
+     * holder はそのポーラーがプルによって処理権を保持するか、placesNew は配置のみの処理権も
+     * 引き受けるかを示す。
      */
     private record Waiter(ProcessKey key, Poll poll, boolean holder, boolean placesNew, long deadline,
             CompletableFuture<Reply> reply) {
@@ -138,7 +155,9 @@ public class HarnessWorkPoll {
         poller.shutdownNow();
     }
 
-    /** Answers with claims at once when there are any, otherwise when one appears or the wait elapses. */
+    /** Answers with claims at once when there are any, otherwise when one appears or the wait elapses.
+     * 処理権があればすぐに応答し、なければ取得できるようになるか待機期限に達した時点で応答する。
+     */
     public CompletableFuture<Reply> poll(String token, Poll poll) {
         authenticate(token, poll);
         byte[] capabilities = holderCapabilities(poll);
@@ -155,12 +174,16 @@ public class HarnessWorkPoll {
         var reply = new CompletableFuture<Reply>();
         // Positive deadlines do not depend on saturated workers; zero-wait polls still get one offer attempt.
         // A reservation committed after the timeout remains re-offerable on the next poll.
+        // 正の期限はワーカーが飽和していても守られる。待機時間がゼロでも一度は提示を試みる。
+        // タイムアウト後にコミットした予約は次回のポーリングで再提示できる。
         if (wait > 0) {
             reply.completeOnTimeout(Reply.EMPTY, wait, TimeUnit.MILLISECONDS);
         }
         var waiter = new Waiter(key, poll, capabilities != null, placesNew, System.currentTimeMillis() + wait, reply);
         // One open poll per process: a newer poll supersedes an older one, whose caller has given up,
         // so the same reserved claim is never offered twice and free slots are never counted twice.
+        // プロセスごとに開くポーリングは1つ。新しいものが呼び出し元の断念した古いポーリングに取って
+        // 代わり、予約済みの同じ処理権の二重提示や空き枠の二重計上を防ぐ。
         Waiter older = waiters.put(key, waiter);
         if (older != null) {
             older.reply().complete(Reply.EMPTY);
@@ -169,7 +192,10 @@ public class HarnessWorkPoll {
         return waiter.reply();
     }
 
-    /** Records the holder's reply to a request it received in a poll; a request no longer open refuses it. */
+    /** Records the holder's reply to a request it received in a poll; a request no longer open refuses it.
+     * 保有者がポーリングで受け取った要求への応答を記録する。すでに開いていない要求への応答は拒否
+     * する。
+     */
     public void reply(String token, String requestId, RequestReply reply) {
         authenticate(token, reply.instanceId(), reply.bootId(), true);
         if (reply.status() < 100 || reply.status() > 599) {
@@ -210,6 +236,9 @@ public class HarnessWorkPoll {
     /**
      * The capabilities of a holder-channel poller, whose claims are pull-held: only a Harness that serves
      * events/push sends them, so its Turns never need a stream. Null for any other poller.
+     *
+     * 処理権をプルで保持する、保有者用チャネルのポーラーの機能情報。events/push を提供する Harness
+     * だけが送るため、その Turn にストリームは不要である。他のポーラーは null。
      */
     private byte[] holderCapabilities(Poll poll) {
         if (!ingestEnabled || !poll.features().containsAll(HOLDER_FEATURES) || poll.capabilities() == null
@@ -222,6 +251,8 @@ public class HarnessWorkPoll {
 
     private void wake() {
         // One pending sweep at a time; it only adds checks, so each waiter's recheck chain stays single.
+        // 待機中の走査は同時に1つで、チェックを追加するだけである。各待機要求の再検査の系列は1本のままと
+        // なる。
         if (wakePending.compareAndSet(false, true)) {
             poller.execute(() -> {
                 wakePending.set(false);
@@ -236,7 +267,9 @@ public class HarnessWorkPoll {
         }
     }
 
-    /** Answers the waiter when it has claims or its wait elapsed; false while it keeps waiting. */
+    /** Answers the waiter when it has claims or its wait elapsed; false while it keeps waiting.
+     * 処理権があるか待機期限に達したら応答する。まだ待機する場合は false。
+     */
     private boolean check(Waiter waiter) {
         if (waiter.reply().isDone()) {
             waiters.remove(waiter.key(), waiter);
@@ -244,6 +277,9 @@ public class HarnessWorkPoll {
         }
         // Worker threads keep unrelated offer attempts moving during a blocked store call. This separate
         // ownership map still serializes attempts for a process when supersession replaces its waiter.
+        // ストア呼び出しがブロックしていても、他の提示はワーカースレッドで進められる。
+        // 待機要求が新しいものに置き換わっても、この独立した所有関係のマップにより同一プロセス向けの試行
+        // は直列化する。
         if (inFlight.putIfAbsent(waiter.key(), waiter) != null) {
             return false;
         }
@@ -288,6 +324,7 @@ public class HarnessWorkPoll {
     private Offers offers(Poll poll, boolean holder, boolean placesNew) {
         if (!pullEnabled) {
             // With work pull off, a holder still polls, but only for its requests.
+            // 作業プルが無効でも保有者は引き続きポーリングするが、自身宛ての要求だけを取得する。
             return Offers.NONE;
         }
         boolean acceptsNew = harness.acceptsWorkPullClaims(poll.instanceId(), poll.bootId());
@@ -295,11 +332,14 @@ public class HarnessWorkPoll {
         boolean answer = false;
         // Re-offering an existing reservation is recovery, not new-work admission:
         // a draining or zero-slot member can receive it, but cannot claim more.
+        // 既存予約の再提示は新規作業の受け入れでなく復旧に当たる。縮退処理中または空き枠ゼロのメンバーに
+        // も再提示できるが、新たな処理権は取得できない。
         if (harness.acceptsWorkPullReoffers(poll.instanceId(), poll.bootId())) {
             List<Claim> held = placements.findReservedClaims(poll.instanceId(), poll.bootId(), MAX_SLOTS);
             for (Claim claim : held) {
                 if (!claim.hasHead()) {
                     // The claimer has nothing to do until the caller's create arrives through this poll.
+                    // このポーリングを通じて呼び出し元の作成要求が届くまで、処理権を取得した側に作業はない。
                     if (placesNew) {
                         offers.add(offer(claim, null));
                     }
@@ -331,11 +371,16 @@ public class HarnessWorkPoll {
         return new Offers(offers, answer);
     }
 
-    /** Claims one candidate, or null when it is skipped. A candidate without a managed head is claimed with no load. */
+    /** Claims one candidate, or null when it is skipped. A candidate without a managed head is claimed with no load.
+     * 候補1件の処理権を取得する。スキップする場合は null。管理対象のヘッドがない候補には読み込みを
+     * 伴わない。
+     */
     private ClaimOffer claim(Poll poll, boolean holder, Candidate candidate) {
         Placement current = candidate.placement();
         // The load is built for the placement the claim will create, so a Session that cannot
         // be loaded is never claimed; the takeover always advances the epoch by one.
+        // これから処理権を取得して作成する配置に合わせて読み込みを組み立て、読み込めない Session
+        // を取得しない。引き継ぎでは必ず epoch を1つ進める。
         Placement next = new Placement(current.tenantId(), current.sessionId(), current.workspaceId(),
                 poll.instanceId(), poll.bootId(), current.epoch() + 1, "ACTIVE");
         Map<String, Object> load = candidate.hasHead() ? load(next) : null;
@@ -366,7 +411,9 @@ public class HarnessWorkPoll {
                 ? requests.deliver(poll.bootId(), MAX_REQUESTS, MAX_REQUEST_BYTES) : List.of();
     }
 
-    /** A poll that ended while this attempt ran never carried its requests, so the next poll gets them. */
+    /** A poll that ended while this attempt ran never carried its requests, so the next poll gets them.
+     * 試行中にポーリングが終了した場合、その要求はまだ返されていないので次のポーリングで渡す。
+     */
     private void undeliver(Poll poll, List<Request> delivered) {
         try {
             requests.undeliver(poll.bootId(), delivered);
@@ -376,7 +423,10 @@ public class HarnessWorkPoll {
         }
     }
 
-    /** The channel stored each body without its writer token; it is issued again for the delivering placement. */
+    /** The channel stored each body without its writer token; it is issued again for the delivering placement.
+     * チャネルには書き込みトークンを除いた本文を保存している。配送する配置用にトークンを再発行
+     * する。
+     */
     private List<RequestItem> items(Poll poll, List<Request> delivered) {
         List<RequestItem> items = new ArrayList<>();
         for (Request request : delivered) {

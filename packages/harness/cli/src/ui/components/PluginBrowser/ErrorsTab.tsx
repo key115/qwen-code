@@ -14,6 +14,10 @@
  * Errors are read from Config by the parent and passed through this component.
  * When no errors are available the tab shows an informational empty state.
  */
+// プラグイン一覧のエラータブ。
+// 一時的なエラー、マーケットプレイス、プラグイン、設定の各分類に分けて読み込みエラーを表示し、それぞれの対処法を案内する。
+// 親が Config からエラーを読み取ってこのコンポーネントに渡す。
+// エラーがなければ、その旨を表示する。
 
 import type React from 'react';
 import { useMemo } from 'react';
@@ -31,17 +35,22 @@ import {
 // ---------------------------------------------------------------------------
 // Props
 // ---------------------------------------------------------------------------
+// プロパティ
 
 export interface ErrorsTabProps {
   /** Plugin errors to display. Pass an empty array for the clean state. */
+  // 表示するプラグインエラー。
+  // エラーがなければ空の配列を渡す。
   errors?: PluginError[];
   /** Optional callback to navigate to another tab (e.g. 'installed'). */
+  // 別のタブ（例は installed）に移動する任意のコールバック。
   onNavigate?: (tab: string) => void;
 }
 
 // ---------------------------------------------------------------------------
 // Main Component
 // ---------------------------------------------------------------------------
+// メインコンポーネント
 
 export function ErrorsTab({
   errors = [],

@@ -58,6 +58,11 @@ import static org.assertj.core.api.Assertions.assertThat;
 // The driver (integration-tests/helpers/hosted-channel-fault-driver.ts)
 // carries the real ManagedEmailAdapter through a lose-once proxy; JDBC is
 // the ground truth and every fault must prove it fired.
+// FG7（#13802）。チャネルドメインに対するマルチプロセスの障害検査。文字で区別される各ケースに
+// Spring を一つ（分離された内部リスナー上のチャネル）と同梱 Harness を一つ用意し、ルートの Session
+// は本番と同じ受信経路で作る。ドライバー integration-tests/helpers/hosted-channel-fault-driver.ts
+// は実際の ManagedEmailAdapter を応答を一度失うプロキシ経由で動かす。基準となる状態は JDBC で読み、
+// 各障害が本当に発生したことも確認する。
 class HostedChannelFaultGatesIT {
     private static final String MODEL = "fg7-model";
     private static final String TOKEN = "fg7-harness-token";
@@ -152,6 +157,8 @@ class HostedChannelFaultGatesIT {
         }
         // Per-letter subroot: wiping it at method start cannot erase the
         // evidence of a letter (or the crash class) that ran earlier.
+        // ケースの文字ごとにサブディレクトリを分ける。メソッドの開始時にここを空にしても、先に実行した別
+        // の文字のケースや異常終了用クラスの証跡は消えない。
         Path casesRoot = Path.of(System.getProperty("user.dir"), "target",
                 "fg7-cases", letter);
         deleteRecursively(casesRoot);
@@ -190,6 +197,8 @@ class HostedChannelFaultGatesIT {
     private static String caseLogs(Path caseDir) {
         // A case that dies before its directory exists must never mask the
         // original failure — and neither may an I/O error reading its logs.
+        // ディレクトリの作成前にケースが失敗しても、元の失敗を隠してはいけない。ログの読み取り中の入出力
+        // エラーでも同様である。
         if (!Files.isDirectory(caseDir)) {
             return "<no case directory>";
         }
@@ -214,6 +223,7 @@ class HostedChannelFaultGatesIT {
 
     private void start(String tenant) throws Exception {
         // Workspace mounts demand a canonical directory; macOS /var is a link.
+        // Workspace のマウントには正規化したディレクトリが必要であり、macOS の /var はリンクである。
         temporary = temporary.toRealPath();
         modelMarkers.clear();
         startModel();
@@ -221,6 +231,9 @@ class HostedChannelFaultGatesIT {
         // The harness pins its port so the control plane can name it in
         // base-url before the packaged process exists; the harness opens
         // Workspace sessions only after the broker URL it carries is live.
+        // 同梱プロセスが起動する前にコントロールプレーンが base-url を指定できるよう、Harness のポートを
+        // 固定する。Harness が Workspace の Session を開くのは、保持している Broker の URL が利用可能に
+        // なった後である。
         harnessPort = reservePort();
         startSpring(tenant, internal);
         support = new HostedChannelGateSupport(jdbc,
@@ -229,6 +242,7 @@ class HostedChannelFaultGatesIT {
     }
 
     // --- fixture ---
+    // フィクスチャー
 
     private void startModel() throws IOException {
         model = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
@@ -373,6 +387,9 @@ class HostedChannelFaultGatesIT {
                 // --profile hosted-harness exits on EADDRINUSE instead of
                 // moving, so a collision surfaces as a harness exit; this check
                 // keeps the pre-baked harness.base-url honest should it move.
+                // --profile hosted-harness は EADDRINUSE 時に別ポートへ移らず終了するため、競合は Harness
+                // の終了として分かる。この検査は、将来ポートを変更する動作になっても、あらかじめ設定した
+                // harness.base-url が正しいことを確認する。
                 if (Integer.parseInt(match.group(1)) != harnessPort) {
                     return new IllegalStateException("harness bound port "
                             + match.group(1) + " instead of the reserved "
@@ -503,6 +520,7 @@ class HostedChannelFaultGatesIT {
     }
 
     // --- shared case steps ---
+    // 各ケースに共通する手順
 
     private void await(String description, int seconds,
             Supplier<Object> probe) throws Exception {
@@ -515,6 +533,8 @@ class HostedChannelFaultGatesIT {
             } catch (RuntimeException failure) {
                 // A persistently failing probe must reach the timeout
                 // report, not burn the deadline as a bare timeout.
+                // 失敗し続ける検査の内容をタイムアウトのレポートまで届ける。単に期限に達したという結果だけに
+                // しない。
                 lastFailure = failure;
                 outcome = null;
             }
@@ -576,7 +596,7 @@ class HostedChannelFaultGatesIT {
         return answer;
     }
 
-    /** The route Session's one delivery task, read publicly. */
+    /** The route Session's one delivery task, read publicly. （ルート用 Session に一つだけある配送タスクを公開 API で読み取る。） */
     private JsonNode deliveryTask(String tenant, String sessionId)
             throws Exception {
         HttpResponse<String> response = publicCall(tenant,
@@ -592,7 +612,7 @@ class HostedChannelFaultGatesIT {
         return tasks.getFirst();
     }
 
-    /** A public GET, or a POST under {@code key} when one is given. */
+    /** A public GET, or a POST under {@code key} when one is given. （通常は公開 GET、key の指定があればそのキーで公開 POST を送る。） */
     private HttpResponse<String> publicCall(String tenant, String route,
             String key) throws Exception {
         HttpRequest.Builder request = HttpRequest.newBuilder(URI.create(
@@ -610,7 +630,7 @@ class HostedChannelFaultGatesIT {
                 HttpResponse.BodyHandlers.ofString());
     }
 
-    /** Park one pull mid-send; resume it by creating {@code release}. */
+    /** Park one pull mid-send; resume it by creating {@code release}. （取得処理を一つ、送信の途中で保留する。release を作成して再開する。） */
     private HostedChannelGateSupport.DriverLaunch startParkedPull(
             Path caseDir, Map<String, Object> base, Path release)
             throws Exception {
@@ -683,6 +703,8 @@ class HostedChannelFaultGatesIT {
                     .isGreaterThan(0);
             // The abort must be real: the rest of the page body has to be
             // sitting in the socket unread, or nothing ever came loose.
+            // 実際に中断されたことを確かめる。ページ本体の残りが未読のままソケットに残っていなければ、
+            // 途中で取りこぼす状況を検証していない。
             assertThat(in.read())
                     .as("the abort left the page body unread")
                     .isNotEqualTo(-1);
@@ -708,6 +730,7 @@ class HostedChannelFaultGatesIT {
     }
 
     // --- the cases ---
+    // テストケース
 
     private void runCase(String tenant, String fault, Path caseDir)
             throws Exception {
@@ -840,6 +863,9 @@ class HostedChannelFaultGatesIT {
             // one is a pending task that advertises cancel, and the cancel
             // settles it before any send; once an adapter claims it, the
             // task runs and refuses a new cancel.
+            // #13746 F3。配送に対する公開タスクキャンセルを確認する。予定済みの配送はキャンセル可能と表示
+            // される保留中タスクであり、送信前ならキャンセルによって確定する。アダプターが取得した後は実行
+            // 中となり、新しいキャンセルを拒否する。
             case "task-cancel-planned" -> {
                 JsonNode admitted = support.drive(caseDir, "admit", base);
                 String sessionId = support.channelSession(tenant, channelId);
@@ -1050,6 +1076,9 @@ class HostedChannelFaultGatesIT {
                     // first send: parked is the only stable read gate — the
                     // cold attach of a second Session takes as long as it
                     // takes, and any row-count predicate races ahead of it.
+                    // 取得の応答には両方の配送が含まれ、最初の送信を保留する。安定した読み取り時点を示すのは
+                    // この保留状態だけである。二番目の Session へのコールド接続に要する時間は一定せず、
+                    // 行数を使う判定では先に成立してしまう。
                     support.awaitLog(caseDir, "driver-" + tag + ".log",
                             "FG7_CLAIM_PARKED", driver);
                     abortPageRead(tenant, channelId);

@@ -1,6 +1,10 @@
 //! Cross-platform child reaping. Kills every spawned child tree on drop:
 //! Windows uses a kill-on-close Job Object, while Unix gives each test-owned
 //! child its own process group and terminates that group explicitly.
+//!
+//! 複数のプラットフォームで子プロセスを回収する。破棄時に起動した子のプロセスツリーを
+//! すべて終了させる。Windows は閉じた時点で全プロセスを終了させる Job Object を使い、
+//! Unix はテストが所有する子ごとに独立したプロセスグループを作り、明示的に終了させる。
 
 use std::process::{Child, Command};
 use std::time::Duration;
@@ -8,6 +12,10 @@ use std::time::Duration;
 /// Owns spawned children and externally-discovered pids (e.g. a packaged app's
 /// broker-launched window process), killing them all on drop. Prompt cleanup
 /// between tests; the Windows Job Object is the hard-kill backstop.
+///
+/// 起動した子プロセスと外部で取得した PID（パッケージアプリのブローカーが
+/// 起動したウィンドウプロセスなど）を保持し、破棄時にすべて終了させる。各テストの
+/// 終了直後に後始末し、Windows では Job Object が強制終了の最後の備えになる。
 pub struct ChildReaper {
     children: Vec<Child>,
     pids: Vec<u32>,
@@ -22,6 +30,8 @@ impl ChildReaper {
     }
 
     /// Spawn `cmd` into the kill-on-close job (Windows) and own the child.
+    ///
+    /// `cmd` を起動して子プロセスを引き受ける。Windows では、閉じた時点で全プロセスを終了させるジョブに登録する。
     pub fn spawn(&mut self, cmd: &mut Command) -> std::io::Result<()> {
         let child = spawn_in_job(cmd)?;
         self.children.push(child);
@@ -31,6 +41,10 @@ impl ChildReaper {
     /// Take ownership of an already-spawned child (assigning it to the job on
     /// Windows). Use when you spawned via [`spawn_in_job`] to grab its pipes
     /// first, then hand the remainder here.
+    ///
+    /// 起動済みの子プロセスを引き取る。Windows では
+    /// ジョブにも割り当てる。[`spawn_in_job`] を使って先に
+    /// パイプを取得してから、残りをここに渡すときに使う。
     pub fn push(&mut self, child: Child) {
         #[cfg(target_os = "windows")]
         win::assign_child(&child);
@@ -39,6 +53,9 @@ impl ChildReaper {
 
     /// Track an external pid (and its whole tree) for teardown — packaged /
     /// broker-launched window processes that aren't our direct child.
+    ///
+    /// 直接の子ではない外部の PID とそのプロセスツリーを終了処理の対象として追跡する。
+    /// パッケージアプリやブローカーが起動したウィンドウプロセスが該当する。
     pub fn track_pid(&mut self, pid: u32) {
         #[cfg(target_os = "windows")]
         win::assign_pid(pid);
@@ -71,6 +88,10 @@ impl Drop for ChildReaper {
 /// Spawn a command, assigning it to the kill-on-close job on Windows so it can
 /// never outlive the test process. On other platforms a plain spawn (the
 /// [`ChildReaper`] still kills it on drop).
+///
+/// コマンドを起動する。Windows では閉じた時点で終了させるジョブに割り当て、
+/// テストプロセスの終了後に残らないようにする。他のプラットフォームでは
+/// 通常どおり起動し、[`ChildReaper`] の破棄時に終了させる。
 pub fn spawn_in_job(cmd: &mut Command) -> std::io::Result<Child> {
     #[cfg(unix)]
     {
@@ -91,6 +112,9 @@ fn process_group_kill(pid: u32) {
     // A negative pid targets one process group. Do this directly: some `kill`
     // utilities parse `kill -9 -<pgid>` as `kill(-1, SIGKILL)` unless the
     // negative operand is protected with an implementation-specific `--`.
+    // 負の PID は一つのプロセスグループを指す。この処理は直接呼び出す。
+    // `kill` コマンドの実装によっては、実装固有の `--` で負の引数を保護しないと、
+    // `kill -9 -<pgid>` を `kill(-1, SIGKILL)` と解釈するためである。
     unsafe {
         libc::kill(group, libc::SIGKILL);
     }
@@ -138,6 +162,9 @@ mod win {
 
     /// Process-global job handle (stored as usize so it's Send/Sync in the
     /// OnceLock), created lazily with KILL_ON_JOB_CLOSE.
+    ///
+    /// プロセス全体で共有するジョブハンドル。KILL_ON_JOB_CLOSE を指定し、初めて必要に
+    /// なったときに作成する。OnceLock 内で Send/Sync を満たせるよう usize として保持する。
     static JOB: OnceLock<usize> = OnceLock::new();
 
     fn job() -> HANDLE {
@@ -158,6 +185,8 @@ mod win {
     }
 
     /// Assign one of our spawned children to the kill-on-close job.
+    ///
+    /// 起動した子プロセスを、閉じた時点で全プロセスを終了させるジョブに割り当てる。
     pub(super) fn assign_child(child: &Child) {
         unsafe {
             let h = HANDLE(child.as_raw_handle() as *mut c_void);
@@ -171,6 +200,8 @@ mod win {
     }
 
     /// Assign an already-running pid (broker-spawned window process) to the job.
+    ///
+    /// 実行中の PID（ブローカーが起動したウィンドウプロセス）をジョブに割り当てる。
     pub(super) fn assign_pid(pid: u32) {
         unsafe {
             if let Ok(h) = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, false, pid) {

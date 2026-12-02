@@ -28,6 +28,8 @@ class ManagedMcpRecordContractTest {
             JsonNode record = merge(fixtures.get("templates").get(domain), fixture.get("patch"));
             // Probe with the record, not an empty node: a mapping that
             // read the record could answer null for the empty one.
+            // 空のノードでなくレコードを使って検証する。レコードを読み取るマッピングであっても、空のノード
+            // に対しては null を返せてしまう。
             assertNull(body.taskKindOf().apply(record), id);
             if (fixture.get("valid").booleanValue()) {
                 body.require().accept(record);

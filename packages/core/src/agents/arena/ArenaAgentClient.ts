@@ -36,6 +36,12 @@ const CONTROL_SUBDIR = 'control';
  * It self-activates based on the ARENA_AGENT_ID environment variable.
  * When running outside an Arena session, `ArenaAgentClient.create()`
  * returns null.
+ *
+ * 日本語
+ * ArenaAgentClient は、子のエージェントプロセスから ArenaManager のメインプロセスへ状態を伝える、ファイルを使ったプロセス間通信を担います。
+ * 状態ファイルはアリーナセッションの <arenaSessionDir>/agents/<safeAgentId>.json にまとめます。
+ * 制御シグナルは <arenaSessionDir>/control/<safeAgentId>.json から読みます。
+ * ARENA_AGENT_ID 環境変数が設定されていれば自動で有効になります。Arena セッションの外から呼んだ ArenaAgentClient.create() は null を返します。
  */
 export class ArenaAgentClient {
   private readonly agentsDir: string;
@@ -48,6 +54,9 @@ export class ArenaAgentClient {
   /**
    * Static factory - returns an instance if ARENA_AGENT_ID, ARENA_SESSION_ID,
    * and ARENA_SESSION_DIR env vars are present, null otherwise.
+   *
+   * 日本語
+   * 静的ファクトリーです。環境変数 ARENA_AGENT_ID、ARENA_SESSION_ID、ARENA_SESSION_DIR がそろっていればインスタンスを返し、そろっていなければ null を返します。
    */
   static create(): ArenaAgentClient | null {
     const agentId = process.env['ARENA_AGENT_ID'];
@@ -76,6 +85,9 @@ export class ArenaAgentClient {
   /**
    * Initialize the agents/ and control/ directories under the arena session
    * dir. Called automatically on first use if not invoked explicitly.
+   *
+   * 日本語
+   * アリーナのセッションディレクトリに agents/ と control/ を初期化します。明示的に呼ばなければ、最初に使うときに自動で呼びます。
    */
   async init(): Promise<void> {
     await fs.mkdir(this.agentsDir, { recursive: true });
@@ -92,6 +104,10 @@ export class ArenaAgentClient {
    *
    * Stats are derived automatically from uiTelemetryService which is the
    * canonical source for token counts, tool calls, and API request counts.
+   *
+   * 日本語
+   * 現在の状態を、エージェントごとのファイルへ不可分に書き込みます。一時ファイルへ書いてから名前を変更します。
+   * トークン数、ツール呼び出し数、API リクエスト数の正式な集計元である uiTelemetryService から統計を自動で取得します。
    */
   async updateStatus(currentActivity?: string): Promise<void> {
     await this.ensureInitialized();
@@ -115,6 +131,9 @@ export class ArenaAgentClient {
   /**
    * Read and delete control.json (consume-once pattern).
    * Returns null if no control signal is pending.
+   *
+   * 日本語
+   * control.json を読み、一度だけ消費するため削除します。保留中の制御シグナルがなければ null を返します。
    */
   async checkControlSignal(): Promise<ArenaControlSignal | null> {
     await this.ensureInitialized();
@@ -122,15 +141,24 @@ export class ArenaAgentClient {
     try {
       const content = await fs.readFile(this.controlFilePath, 'utf-8');
       // Parse before deleting so a corrupted file isn't silently consumed
+      //
+      // 日本語
+      // 削除前に解析し、破損したファイルが通知なしに取り込まれないようにします。
       const signal = JSON.parse(content) as ArenaControlSignal;
       await fs.unlink(this.controlFilePath);
       return signal;
     } catch (error: unknown) {
       // File doesn't exist = no signal pending
+      //
+      // 日本語
+      // ファイルが存在しなければ、保留中のシグナルはありません。
       if (isNodeError(error) && error.code === 'ENOENT') {
         return null;
       }
       // Re-throw permission errors so they surface immediately
+      //
+      // 日本語
+      // 権限エラーは投げ直し、すぐに表面化させます。
       if (isNodeError(error) && error.code === 'EACCES') {
         throw error;
       }
@@ -142,6 +170,9 @@ export class ArenaAgentClient {
   /**
    * Report that the agent has completed the current task successfully.
    * This is the primary signal to the main process that the agent is done working.
+   *
+   * 日本語
+   * 現在のタスクが成功し、作業が完了したことを報告します。メインプロセスに完了を伝える主なシグナルです。
    */
   async reportCompleted(finalSummary?: string): Promise<void> {
     await this.ensureInitialized();
@@ -163,6 +194,9 @@ export class ArenaAgentClient {
 
   /**
    * Report that the agent hit an error (API/auth/rate-limit, loop, etc.).
+   *
+   * 日本語
+   * エージェントで API、認証、レート制限、ループなどのエラーが発生したことを報告します。
    */
   async reportError(errorMessage: string): Promise<void> {
     await this.ensureInitialized();
@@ -184,6 +218,9 @@ export class ArenaAgentClient {
 
   /**
    * Report that the agent's current request was cancelled by the user.
+   *
+   * 日本語
+   * ユーザーがエージェントの現在の要求をキャンセルしたことを報告します。
    */
   async reportCancelled(): Promise<void> {
     await this.ensureInitialized();
@@ -205,6 +242,9 @@ export class ArenaAgentClient {
 
   /**
    * Build ArenaAgentStats from uiTelemetryService metrics
+   *
+   * 日本語
+   * uiTelemetryService の計測値から ArenaAgentStats を組み立てます。
    */
   private getStatsFromTelemetry(): ArenaAgentStats {
     const metrics = uiTelemetryService.getMetrics();

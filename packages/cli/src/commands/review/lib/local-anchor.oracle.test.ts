@@ -22,6 +22,10 @@ import { join } from 'node:path';
 // machine cannot construct it end to end. The integration suite drives the
 // constructible arms against real git; this file drives the 2.43 arms
 // against the same production code with git's answers replayed.
+// Git の応答は所定の値を返すようにする。
+// 対象はスパースチェックアウト範囲内でファイルを削除しても、手動の skip-worktree ビットが残る場合。
+// Git 2.43 はビットを保持するが、2.47 は sparse-checkout set の際にビットを消してファイルを復元するので、新しい Git では実機で最初から最後までその状態を作れない。
+// 統合テストで実際に構成できる場合を検査し、ここでは2.43の応答を再生して同じ本番コードを通す。
 const script = {
   lsFiles: '' as string,
   sparseBool: null as string | null,
@@ -74,8 +78,9 @@ describe('invisibleTrackedPaths — the check-rules arms real git cannot stage',
     // in-rules absent path is a deletion no round read.
     script.lsFiles = 'S in.ts\0S sub/out.ts\0';
     script.sparseBool = 'true';
-    script.checkRules = 'in.ts\0'; // in.ts IS in the rules; sub/out.ts is not
+    script.checkRules = 'in.ts\0'; // in.ts IS in the rules; sub/out.ts is not（in.ts は規則の対象で、sub/out.ts は対象外。）
     // Neither file exists on disk; only the out-of-rules one is exempt.
+    // どちらもディスク上にはないが、規則の対象外の方だけを除外する。
     expect(invisibleTrackedPaths(repo)).toEqual(['in.ts']);
   });
 
@@ -83,6 +88,8 @@ describe('invisibleTrackedPaths — the check-rules arms real git cannot stage',
     // An older git without the subcommand answers nothing: the exemption
     // stands down and the pre-exemption behaviour (flag every bit) returns —
     // a wedge on that git, never a certification.
+    // サブコマンドのない古い Git は応答を返さないため、除外を行わず、以前と同様にすべてのビットを対象にする。
+    // その Git で処理を進められないことはあっても、確認できたと認定しない。
     script.lsFiles = 'S sub/out.ts\0';
     script.sparseBool = 'true';
     script.checkRulesThrows = true;
@@ -98,7 +105,7 @@ describe('invisibleTrackedPaths — the check-rules arms real git cannot stage',
     // proven absent — and unmeasurable is uncertifiable.
     script.lsFiles = 'S f/x.ts\0';
     script.sparseBool = 'true';
-    script.checkRules = ''; // out of the rules — exempt IF it were absent
+    script.checkRules = ''; // out of the rules — exempt IF it were absent（規則の対象外。ファイルが存在しないと確認できた場合だけ除外できる。）
     writeFileSync(join(repo, 'f'), 'a regular file, not a directory\n');
     expect(invisibleTrackedPaths(repo)).toEqual(['f/x.ts']);
   });
@@ -109,6 +116,10 @@ describe('invisibleTrackedPaths — the check-rules arms real git cannot stage',
     // name git never knew — both halves of the exemption run on a name
     // that is not the path's. The discipline hashWorktreeFiles and
     // revisionIdentities already apply lands here too: flagged, always.
+    // R19-1。
+    // UTF-8 デコードで不正なバイトが U+FFFD になると、変形した名前での lstat は存在するファイルを見付けられず、check-rules にも Git が認識しない名前を渡してしまう。
+    // 除外を決める二つの調査がともに本来と違うパスを扱う。
+    // hashWorktreeFiles と revisionIdentities と同じ方針で、ここでも必ず要確認として扱う。
     script.lsFiles = 'h b\uFFFD.dat\0';
     script.sparseBool = 'true';
     script.checkRules = '';
@@ -119,6 +130,8 @@ describe('invisibleTrackedPaths — the check-rules arms real git cannot stage',
     // Out-of-rules but materialized: whatever put the file there, its bytes
     // are invisible to `git diff` while the bit stands — the exemption is
     // for paths with NOTHING on disk, only.
+    // 規則の対象外でも実ファイルがあれば、誰が配置したかにかかわらず、ビットが立つ限り git diff に内容は現れない。
+    // 除外できるのはディスクに実体がないパスだけ。
     script.lsFiles = 'S sub/out.ts\0';
     script.sparseBool = 'true';
     script.checkRules = '';

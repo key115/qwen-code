@@ -58,6 +58,7 @@ public class LocalProcessRuntimeProvisionerTest {
                 "QWEN_MANAGEDAGENT_AUTH_SIGNING_KEY", "OSS_ACCESS_KEY_SECRET",
                 "QWEN_MANAGED_RUNTIME_BROKER_TOKEN", "qwen_managed_runtime_broker_url",
                 // Worker inputs and the ordinary environment pass through.
+                // ワーカーへの入力と通常の環境変数はそのまま渡す。
                 "QWEN_MANAGED_MCP_CONFIG", "QWEN_MANAGED_HOOK_CONFIG", "PATH", "HOME",
                 "QWEN_HOME", "HTTPS_PROXY", "NODE_EXTRA_CA_CERTS")) {
             environment.put(name, "value");
@@ -296,6 +297,7 @@ public class LocalProcessRuntimeProvisionerTest {
             }
             worker.onExit().get(10, TimeUnit.SECONDS);
             // ProcessHandle exit can precede the Process object's exit update.
+            // ProcessHandle が終了を示した後に、Process オブジェクトの終了状態が更新される場合がある。
             await().atMost(10, TimeUnit.SECONDS)
                     .untilAsserted(() -> assertFalse(provisioner.isUsable(first)));
             if (release) {
@@ -491,6 +493,7 @@ public class LocalProcessRuntimeProvisionerTest {
                             Files.deleteIfExists(path);
                         } catch (Exception ignored) {
                             // Best-effort cleanup of the probe directory.
+                            // 検証用ディレクトリを可能な範囲で後始末する。
                         }
                     });
         }
@@ -509,6 +512,7 @@ public class LocalProcessRuntimeProvisionerTest {
         Set<Long> before = childPids();
         try {
             // Each literal would read as the expected version 1 or epoch 1.
+            // どのリテラルも期待するバージョン 1 または epoch 1 として読まれる。
             for (String mode : List.of("--ready-version=1.9",
                     "--ready-epoch=1.5", "--ready-version=1.0000000000000001",
                     "--ready-epoch=1.0000000000000001D",
@@ -524,6 +528,7 @@ public class LocalProcessRuntimeProvisionerTest {
                 assertFalse(Files.exists(hits), mode);
             }
             // The managed-context fixture expects version 2 and epoch 4.
+            // Managed コンテキストのフィクスチャで期待するのはバージョン 2 と epoch 4 である。
             for (String mode : List.of("--ready-version=2.0000000000000001D",
                     "--ready-epoch=65540S")) {
                 Path hits = probe.resolve("hits-" + mode.hashCode());
@@ -556,6 +561,7 @@ public class LocalProcessRuntimeProvisionerTest {
                             Files.deleteIfExists(path);
                         } catch (Exception ignored) {
                             // Best-effort cleanup of the probe directory.
+                            // 検証用ディレクトリを可能な範囲で後始末する。
                         }
                     });
         }
@@ -618,6 +624,8 @@ public class LocalProcessRuntimeProvisionerTest {
                         ((RuntimeBrokerException) cause).getCode());
                 // The discarded lease's worker must be reaped by release,
                 // before close() gets a chance to mask a missing release.
+                // 使わなくなったリースのワーカーは解放処理で回収する必要がある。close() が欠けた解放処理を
+                // 覆い隠す前に確認する。
                 assertNoNewChildren(before);
             } finally {
                 service.close();
@@ -652,6 +660,8 @@ public class LocalProcessRuntimeProvisionerTest {
                     .toCompletableFuture().get(30, TimeUnit.SECONDS);
             // The probe logs one line per HTTP request; provision already
             // attested, so count only what reconcile adds.
+            // 検証用プロセスは HTTP リクエストごとに 1 行ログを出す。プロビジョニング時の実体確認はすでに
+            // 終わっているため、照合によって増えた分だけを数える。
             long attested = Files.readAllLines(hits).size();
             RuntimeObservation observed = provisioner
                     .reconcile(request, seed, handle, lease)
@@ -662,6 +672,7 @@ public class LocalProcessRuntimeProvisionerTest {
             assertEquals(seed.getLeaseId(), observed.getLeaseId());
             assertEquals(seed.getEpoch(), observed.getEpoch());
             // READY rests on a fresh attestation, not on the process alone.
+            // READY の根拠はプロセスが存在するだけではなく、実体を改めて確認できたことである。
             assertEquals(attested + 1, Files.readAllLines(hits).size());
         } finally {
             ProcessHandle.current().children()
@@ -674,6 +685,7 @@ public class LocalProcessRuntimeProvisionerTest {
                             Files.deleteIfExists(path);
                         } catch (Exception ignored) {
                             // Best-effort cleanup of the probe directory.
+                            // 検証用ディレクトリを可能な範囲で後始末する。
                         }
                     });
         }
@@ -722,6 +734,9 @@ public class LocalProcessRuntimeProvisionerTest {
             // observe() callers may discard the verdict, so the reaped facts
             // must keep the repeat read identical — never a one-shot
             // NOT_FOUND that degrades into UNKNOWN retries.
+            // observe() の呼び出し側は判定を破棄することがある。回収済みの事実を残して、繰り返し読んでも
+            // 同じ結果にすること。最初だけ NOT_FOUND で、次から UNKNOWN として再試行する状態に変わっては
+            // ならない。
             RuntimeObservation repeated = provisioner
                     .reconcile(request, seed, handle, lease)
                     .toCompletableFuture().get(10, TimeUnit.SECONDS);
@@ -732,6 +747,8 @@ public class LocalProcessRuntimeProvisionerTest {
             // The tombstone's only payload is the dead worker's pid: the
             // repeat read must carry the same hostDomain the live-dead read
             // built, not a constant.
+            // 削除記録に保存するデータは終了したワーカーの PID だけである。再照会には、定数ではなく終了を
+            // 最初に観測したときに構築したのと同じ hostDomain を含める必要がある。
             assertEquals(lost.getLossEvidence().hostDomain(),
                     repeated.getLossEvidence().hostDomain());
             assertTrue(repeated.getLossEvidence().hostDomain()
@@ -740,6 +757,9 @@ public class LocalProcessRuntimeProvisionerTest {
             // Only the reaped branch answers NOT_FOUND to a foreign seed; a
             // retained dead entry would answer CONFLICT on the seed check
             // first. This is what pins the migration itself.
+            // 別のシードで NOT_FOUND を返すのは回収済みの分岐だけである。停止したエントリーが残る場合は
+            // 先にシードの検査で CONFLICT が返る。この違いによって、実際に回収済みへ移行したことを検証
+            // する。
             RuntimeObservation foreignAfterReap = provisioner
                     .reconcile(request,
                             RuntimeProvisionSeed.create("binding-1", 2),
@@ -813,6 +833,8 @@ public class LocalProcessRuntimeProvisionerTest {
             racing.get(10, TimeUnit.SECONDS);
             // The release cleared the lease for good: no reaped tombstone may
             // survive it, so the next read is UNKNOWN, never NOT_FOUND.
+            // 解放によりリースは完全に消えた。回収済みの削除記録も残してはならないため、その後の照会は
+            // NOT_FOUND ではなく UNKNOWN を返す。
             RuntimeObservation released = provisioner
                     .reconcile(request, seed, handle, lease)
                     .toCompletableFuture().get(10, TimeUnit.SECONDS);
@@ -837,6 +859,9 @@ public class LocalProcessRuntimeProvisionerTest {
         // carry no bearer material, yet stay a function of every
         // ownership-key component (otherwise distinct leases would
         // collapse onto one tombstone).
+        // フェンスの識別情報は決定的に再現できるようにする。ダイジェストにはベアラー資格情報そのものを含
+        // めず、所有権キーのすべての構成要素を反映する。そうしないと、別のリースが同じ削除記録になって
+        // しまう。
         java.util.List<Object> key = java.util.List.of(
                 lease.getRuntimeInstanceId(), lease.getEndpoint(),
                 lease.getLeaseId(), lease.getEpoch(), lease.getToken());
@@ -847,6 +872,8 @@ public class LocalProcessRuntimeProvisionerTest {
                 "tombstone must be a SHA-256 digest: " + first);
         // ownershipKey order: runtimeInstanceId, endpoint, leaseId,
         // epoch, token — each one must feed the digest.
+        // ownershipKey の構成順は runtimeInstanceId、endpoint、leaseId、epoch、token。
+        // すべてをダイジェストに反映する必要がある。
         Object[] mutatedComponents = {
             lease.getRuntimeInstanceId() + "-x",
             java.net.URI.create("http://127.0.0.1:"
@@ -906,6 +933,7 @@ public class LocalProcessRuntimeProvisionerTest {
             assertEquals(RuntimeObservation.Outcome.CONFLICT,
                     foreignVersion.getOutcome());
             // A conflicting observation must leave the owner's worker alone.
+            // 観測結果が競合した場合でも、所有者のワーカーには手を加えない。
             assertTrue(provisioner.isUsable(lease),
                     "a conflicting observation must leave the owner's worker alone");
             RuntimeObservation stillReady = provisioner
@@ -963,6 +991,8 @@ public class LocalProcessRuntimeProvisionerTest {
         }
         // Starting proves the command exists; a busy runner can take
         // seconds to print the version, which is not a missing command.
+        // 起動に成功すればコマンドの存在は確認できる。負荷の高いランナーではバージョンの出力に数秒かかる
+        // ことがあり、コマンドの欠落とは区別する。
         try {
             process.waitFor(30, TimeUnit.SECONDS);
         } catch (InterruptedException interrupted) {
@@ -992,7 +1022,7 @@ public class LocalProcessRuntimeProvisionerTest {
         return constructor.newInstance(process, null, seed);
     }
 
-    /** A dead worker whose liveness check blocks until the test releases it. */
+    /** A dead worker whose liveness check blocks until the test releases it. （テストが解放するまで生存確認を待機させる、終了済みのワーカー。） */
     private static final class BlockingExitProcess extends Process {
         private final java.util.concurrent.CountDownLatch
                 livenessCheckStarted = new java.util.concurrent.CountDownLatch(1);
@@ -1064,6 +1094,9 @@ public class LocalProcessRuntimeProvisionerTest {
      * Adopts the worker, then refuses to publish READY. The service must
      * release that lease. This does not wait for the renewal timer, which
      * can lose the race on a fast machine.
+     *
+     * ワーカーを引き継いだ後、READY の公開を拒否する。サービスはそのリースを解放する必要がある。
+     * 速いマシンでは先に処理が終わりうるため、ここでは更新タイマーを待たない。
      */
     private static final class FencingBindingRepository
             extends DelegatingBindingRepository {

@@ -4,22 +4,32 @@
 //! pipe.
 //!
 //! Request shapes:
+//! 要求の形式
 //!   {"method":"call","name":"<tool>","args":{...}}
 //!   {"method":"list"}
 //!   {"method":"describe","name":"<tool>"}
 //!   {"method":"shutdown"}
 //!
 //! Response shapes:
+//! 応答の形式
 //!   {"ok":true,"result":...}
 //!   {"ok":false,"error":"...","exit_code":1}
 //!
 //! The socket file is at:
+//! 各プラットフォームのソケットの場所
 //!   macOS  — ~/Library/Caches/qwen-cua-driver/qwen-cua-driver.sock
 //!   Linux  — ~/.cache/qwen-cua-driver/qwen-cua-driver.sock
 //!   Windows — \\.\pipe\qwen-cua-driver
 //!
 //! Source-installed local builds use the corresponding `qwen-cua-driver-local`
 //! namespace on every platform.
+//!
+//! `qwen-cua-driver serve`、`stop`、`status` が使うローカルデーモンのサーバーとクライアント。
+//!
+//! Unix ドメインソケットまたは Windows の名前付きパイプを通じて、改行区切りの JSON をやり取りする。
+//!
+//! ソースからインストールしたローカルビルドでは、どの
+//! プラットフォームでも対応する `qwen-cua-driver-local` 名前空間を使う。
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
@@ -166,6 +176,19 @@ fn inject_browser_approvals(tool_name: &str, args: &mut serde_json::Value, sessi
 /// The registry refreshes the runtime-private idle-TTL key after authorization;
 /// this transport helper only returns the effective `_session_id` for the
 /// resurrection guard.
+///
+/// デーモンの境界で、ツール呼び出しに使うセッション ID を決定して適用する。
+///
+/// 省略可能な公開セッション名と、信頼されたトランスポートが
+/// ライフサイクル管理に使う既定の ID は、別々に決める。
+/// `session` が明示されていればその値を予約キー `_session_id` にも設定し、
+/// 省略されていれば接続ごとのリース ID を暗黙のライフサイクルキーにする。
+/// カーソル、録画、設定、終了処理はすべてここで決まった ID を
+/// 使うため、通常の呼び出し元が事前に初期化処理を呼ぶ必要はない。
+///
+/// アイドル時の有効期間を管理するランタイム内部のキーは、認可後にレジストリが更新する。
+/// このトランスポート用ヘルパーは、終了したセッションの復活を
+/// 防ぐ検査のため、実際に使う `_session_id` を返すだけ。
 fn apply_session_identity(args: &mut serde_json::Value, minted: &Option<String>) -> Option<String> {
     let explicit = args
         .as_object()
@@ -196,13 +219,21 @@ fn apply_session_identity(args: &mut serde_json::Value, minted: &Option<String>)
 /// resurrection guard. `start_session` revives an ended id (the explicit,
 /// caller-intended way to reuse one) and `end_session` is idempotent — both
 /// would be wrongly rejected if the guard gated them on an already-ended id.
+///
+/// `tool_name` がセッション自体を管理するツールで、
+/// 終了済みセッションの復活を防ぐ検査から除外すべきかを判定する。
+/// `start_session` は終了済みの ID を呼び出し元の明示的な意思で再利用する手段で、`end_session` は冪等。
+/// 終了済みの ID を一律に拒否すると、これら二つの操作も誤って拒否してしまう。
 fn is_session_lifecycle_tool(tool_name: &str) -> bool {
     matches!(tool_name, "start_session" | "end_session")
 }
 
 // ── Paths ─────────────────────────────────────────────────────────────────────
+// パス
 
 /// Returns the platform default socket/pipe path.
+///
+/// プラットフォームの既定のソケットまたはパイプのパスを返す。
 pub fn default_socket_path() -> String {
     socket_path_for_namespace(crate::bundle::state_namespace())
 }
@@ -223,6 +254,8 @@ pub fn default_uia_pipe_path() -> String {
 }
 
 /// Returns the platform default PID file path.
+///
+/// プラットフォームの既定の PID ファイルのパスを返す。
 pub fn default_pid_file_path() -> String {
     let namespace = crate::bundle::state_namespace();
     #[cfg(target_os = "macos")]
@@ -247,6 +280,7 @@ pub fn default_pid_file_path() -> String {
 }
 
 // ── Protocol types ────────────────────────────────────────────────────────────
+// プロトコルで使用する型
 
 fn daemon_observation_transport(req: &DaemonRequest) -> Option<crate::telemetry::Transport> {
     match req.observation_origin {
@@ -255,6 +289,9 @@ fn daemon_observation_transport(req: &DaemonRequest) -> Option<crate::telemetry:
         // Legacy callers did not declare ownership. Leaving them unobserved
         // preserves the legacy proxy as the single emitter during rollout;
         // current direct callers explicitly select `Direct` above.
+        // 旧クライアントは、どちらが観測を担当するかを宣言しなかった。
+        // その要求をここで観測せずにおけば、移行中も従来のプロキシだけがイベントを送る。
+        // 現在の直接接続クライアントは、上の `Direct` を明示的に選ぶ。
         None => None,
     }
 }
@@ -358,6 +395,10 @@ async fn invoke_daemon_tool(
     // Evaluate before registry lookup so a deny-by-default policy does not leak
     // whether an unapproved name happens to be registered. This also preserves
     // the MCP policy contract now that every call passes through the daemon.
+    // デーモンソケットに直接接続する場合の防御を重ねるため、ここでもポリシーを適用する。
+    // 既定で拒否するポリシーのもとで未承認の名前の登録有無が
+    // 外部に伝わらないよう、レジストリを検索する前に判定する。
+    // すべての呼び出しがデーモンを経由する現在も、MCP のポリシーについての契約が保たれる。
     if let Err(error) = cua_driver_core::authorization::authorize_tool_call(&tool_name, &args) {
         observe_daemon_error(observation, 1);
         if cua_driver_contract::computer_use::is_app_call(&tool_name, &args) {
@@ -434,6 +475,8 @@ async fn invoke_daemon_tool(
 }
 
 /// Read the PID stored in `pid_file_path`, if any.
+///
+/// `pid_file_path` に PID が記録されていれば読み取る。
 pub fn read_pid_file(pid_file_path: &str) -> Option<u32> {
     std::fs::read_to_string(pid_file_path)
         .ok()
@@ -441,6 +484,7 @@ pub fn read_pid_file(pid_file_path: &str) -> Option<u32> {
 }
 
 // ── Server ────────────────────────────────────────────────────────────────────
+// サーバー
 
 #[cfg(unix)]
 #[derive(Clone, Copy)]
@@ -481,6 +525,7 @@ fn secure_local_socket(socket_path: &str) -> anyhow::Result<()> {
 fn prepare_embedded_socket_path(socket_path: &str, embedded: bool) -> anyhow::Result<()> {
     if !embedded {
         // Preserve the legacy standalone stale-socket recovery behavior.
+        // スタンドアロンで動作するときは、古いソケットが残った場合の従来の復旧動作を保つ。
         let _ = std::fs::remove_file(socket_path);
         return Ok(());
     }
@@ -597,6 +642,12 @@ mod peer_authentication_tests {
 /// accepts connections, and serves requests until `{"method":"shutdown"}`.
 ///
 /// This is `async` and must be called from a tokio runtime.
+///
+/// デーモンサーバーを実行する。
+/// `socket_path` にバインドし、`pid_file_path` に PID を書き込む。
+/// 接続を受け付け、`{"method":"shutdown"}` が届くまで要求を処理する。
+///
+/// この関数は `async` であり、tokio ランタイムから呼び出す必要がある。
 #[cfg(unix)]
 pub async fn run_serve(
     sdk: std::sync::Arc<crate::sdk_adapter::SdkAdapter>,
@@ -609,6 +660,7 @@ pub async fn run_serve(
     cua_driver_core::authorization::validate_startup_authorization()?;
 
     // Create parent directory.
+    // 親ディレクトリを作成する。
     if let Some(dir) = std::path::Path::new(socket_path).parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -616,6 +668,9 @@ pub async fn run_serve(
     let embedded = cua_driver_core::embedded_mode();
     // Embedded endpoints are host-owned. The daemon must never unlink an
     // arbitrary pre-existing path between the host's safety check and bind.
+    // 組み込み用のエンドポイントはホストが所有する。
+    // ホストが安全性を確認してからバインドするまでの間に、
+    // デーモンがその場所に既にあるパスを勝手に削除してはいけない。
     prepare_embedded_socket_path(socket_path, embedded)?;
 
     let listener =
@@ -626,6 +681,7 @@ pub async fn run_serve(
     eprintln!("Qwen Cua Driver daemon listening on {socket_path}");
 
     // Write PID file.
+    // PID ファイルを書き込む。
     if let Some(pid_path) = pid_file_path {
         if let Some(dir) = std::path::Path::new(pid_path).parent() {
             let _ = std::fs::create_dir_all(dir);
@@ -634,6 +690,7 @@ pub async fn run_serve(
     }
 
     // Shutdown channel.
+    // シャットダウンの通知用チャネル。
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let shutdown_tx = std::sync::Arc::new(tokio::sync::Mutex::new(Some(shutdown_tx)));
     let trusted_resume_registry: TrustedResumeRegistry =
@@ -649,6 +706,8 @@ pub async fn run_serve(
 
     // Idle-session and recording maintenance is owned by the SDK runtime so
     // direct embedded applications and daemon-backed clients behave alike.
+    // アイドル状態のセッションや録画の管理は SDK ランタイムが担当する。
+    // こうすることで、直接組み込むアプリケーションでもデーモン経由のクライアントでも、同じように動作する。
     if let Some(port) = crate::mcp_http::configured_port()? {
         crate::mcp_http::spawn(sdk.clone(), port)?;
     }
@@ -677,6 +736,12 @@ pub async fn run_serve(
                     // their immediate EOF triggers NO teardown. When a control
                     // connection EOFs (graceful proxy exit OR kill -9, both
                     // kernel-guaranteed), the post-loop block reaps the session.
+                    // この値を設定するのは、この接続で `session_begin` が
+                    // 届いたときだけで、該当するのはプロキシの永続的な制御接続。
+                    // call/list/describe の呼び出しごとに開く接続では None の
+                    // ままなので、すぐに EOF になってもセッションの後片付けは行わない。
+                    // 制御接続で EOF を受けると、ループ後の処理がセッションを回収する。
+                    // プロキシが正常終了しても kill -9 で強制終了しても、カーネルによって EOF が届く。
                     let mut control_session_id: Option<String> = None;
                     let mut trusted_session: Option<TrustedConnectionSession> = None;
 
@@ -723,6 +788,12 @@ pub async fn run_serve(
                                 // `capabilities` is sourced from the centralised
                                 // name + concrete-schema resolver so daemon
                                 // responses match the core MCP capability contract.
+                                // 完全な ToolDef（input_schema、注釈ヒント、capabilities）を含めることで、
+                                // MCP プロキシはデーモンとの 1 往復で完全な `tools/list` 応答を構築できる。
+                                // 名前と説明だけを読み取る旧クライアントは追加フィールドを無視するので、そのまま動作する。
+                                //
+                                // デーモンの応答がコアの MCP の機能に関する契約に一致するよう、`capabilities` に
+                                // は、名前と具体的なスキーマから値を求める共通のリゾルバーを使う。
                                 let resp = DaemonResponse::ok(reg.daemon_tools_list());
                                 let _ = writer.write_all(
                                     (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
@@ -936,6 +1007,11 @@ pub async fn run_serve(
                                 // session in the post-loop block below. This is
                                 // the ONLY place a connection is marked control;
                                 // per-call connections never send this. ACK ok.
+                                // プロキシが維持する制御接続。
+                                // プロキシの正常終了または強制終了（kill -9）でこの接続が EOF になったとき、
+                                // ループ後の処理でセッションを回収できるよう session_id を記録する。
+                                // 接続を制御用として識別するのはここだけで、呼び出しごとの接続はこのメッセージを送らない。
+                                // ok と応答する。
                                 if let Some(sid) = req.session_id.as_deref() {
                                     control_session_id = Some(sid.to_owned());
                                     active_proxy_sessions()
@@ -959,6 +1035,12 @@ pub async fn run_serve(
                                 // fire_session_end is idempotent regardless. New
                                 // proxies never send it — the control-connection
                                 // EOF is the single teardown path. Always ACK ok.
+                                // 古いプロキシと新しいデーモンの組み合わせでは、標準入力の正常な EOF 時に今もこの要求を明示的に送る。
+                                // これは呼び出しごとの接続で届き、control_session_id は None の
+                                // ままなので、その接続の EOF でも終了処理が重ねて実行されることはない。
+                                // いずれにしても fire_session_end は冪等。
+                                // 新しいプロキシはこの要求を送らず、制御接続の EOF だけがセッション終了の契機となる。
+                                // 常に ok と応答する。
                                 if let Some(sid) = req.session_id.as_deref() {
                                     if reg.end_transport_sessions(sid) == 0 {
                                         if let Err(error) = reg.end_session(sid).await {
@@ -993,6 +1075,12 @@ pub async fn run_serve(
                     // their (immediate) EOF is a no-op here. fire_session_end is
                     // idempotent, so racing a legacy explicit session_end is
                     // benign.
+                    // 読み取り側が EOF を受け、`while let` ループを抜けた。
+                    // プロキシが正常終了した場合も kill -9 で強制終了した場合も、カーネルはソケットを閉じる。
+                    // これがプロキシの制御接続であれば、ここでセッションを回収する。
+                    // これで、従来の正常終了時のフックでは扱えなかった異常終了でも後片付けできる。
+                    // 呼び出しごとの接続では control_session_id が None なので、すぐに EOF に達してもここでは何もしない。
+                    // 古いプロキシが明示的に送る session_end と競合しても、fire_session_end は冪等なので問題ない。
                     if let Some(sid) = control_session_id {
                         active_proxy_sessions().lock().unwrap().remove(&sid);
                         reg.end_transport_sessions(&sid);
@@ -1014,6 +1102,7 @@ pub async fn run_serve(
     }
 
     // Do not unlink a replacement socket created after this listener was bound.
+    // このリスナーのバインド後に別のソケットに置き換わった場合は、そのソケットを削除しない。
     remove_owned_socket(socket_path, bound_socket);
     if let Some(pid_path) = pid_file_path {
         let _ = std::fs::remove_file(pid_path);
@@ -1128,6 +1217,10 @@ unsafe fn current_user_sid_string() -> Option<String> {
     // GetTokenInformation writes into a byte buffer whose alignment is not
     // guaranteed to match TOKEN_USER. Copy the small header out rather than
     // creating a potentially unaligned reference into the buffer.
+    // GetTokenInformation の書き込み先はバイトバッファーなので、
+    // TOKEN_USER が要求するアラインメントが保証されない。
+    // バッファー内を直接参照するとアラインメントが合わないおそれが
+    // あるため、小さなヘッダーだけをコピーして取り出す。
     let token_user = std::ptr::read_unaligned(buffer.as_ptr().cast::<TokenUserRaw>());
     let mut string_sid = std::ptr::null_mut();
     if ConvertSidToStringSidW(token_user.user.sid, &mut string_sid) == 0 || string_sid.is_null() {
@@ -1295,6 +1388,8 @@ fn named_pipe_host_pid_is_authorized(expected: Option<u32>, actual: Option<u32>)
 /// retaining the low mandatory label needed when host and runtime integrity
 /// levels differ. Every accepted instance is additionally checked against the
 /// connected client's process token before request parsing.
+///
+/// デーモンの動作モードに応じて名前付きパイプの ACL を組み立てる。
 #[cfg(target_os = "windows")]
 unsafe fn build_pipe_security_attrs(
     owner_sid: &str,
@@ -1342,12 +1437,15 @@ pub async fn run_serve(
     }
     // Hold the SD pointer alive for the lifetime of run_serve. We never
     // free it — the daemon process exit reclaims it.
+    // SD へのポインターを run_serve が動作する間保持する。
+    // ここでは解放せず、デーモンプロセスの終了時に回収される。
     let sec_attrs_ptr: *mut std::ffi::c_void = match &security_attrs {
         Some((attrs, _sd_ptr)) => attrs as *const _ as *mut _,
         None => std::ptr::null_mut(),
     };
 
     // Write PID file.
+    // PID ファイルを書き込む。
     if let Some(pid_path) = pid_file_path {
         if let Some(dir) = std::path::Path::new(pid_path).parent() {
             let _ = std::fs::create_dir_all(dir);
@@ -1369,6 +1467,7 @@ pub async fn run_serve(
     tokio::pin!(parent_liveness);
 
     // Idle-session and recording maintenance is owned by the SDK runtime.
+    // アイドル状態のセッションと録画の管理は SDK ランタイムが担当する。
     if let Some(port) = crate::mcp_http::configured_port()? {
         crate::mcp_http::spawn(sdk.clone(), port)?;
     }
@@ -1486,6 +1585,10 @@ pub async fn run_serve(
                     // EOF reaper. Named-pipe peer death surfaces as
                     // ERROR_BROKEN_PIPE on the next read, ending the while-let
                     // loop equally reliably.
+                    // Unix 側と同じく、プロキシの制御接続上の `session_begin` だけが
+                    // この値を設定し、ループ後に EOF を契機としてセッションを回収する。
+                    // 名前付きパイプの相手が終了すると、次の読み取りで ERROR_BROKEN_PIPE
+                    // となり、Unix 側と同じく確実に while-let ループを抜ける。
                     let mut control_session_id: Option<String> = None;
                     let mut trusted_session: Option<TrustedConnectionSession> = None;
 
@@ -1522,6 +1625,9 @@ pub async fn run_serve(
                                 // build a complete `tools/list` response from
                                 // one daemon round-trip. See the unix branch
                                 // above for rationale (capabilities map, etc.).
+                                // 完全な ToolDef を含めることで、MCP プロキシはデーモンと
+                                // の 1 往復で完全な `tools/list` 応答を構築できる。
+                                // capabilities の対応表など、この形式を採用した理由は上の Unix 側の処理を参照。
                                 let resp = DaemonResponse::ok(reg.daemon_tools_list());
                                 let _ = writer.write_all(
                                     (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
@@ -1723,6 +1829,10 @@ pub async fn run_serve(
                                 // the unix branch). Record the session_id so this
                                 // pipe instance's EOF / broken-pipe reaps the
                                 // session in the post-loop block below. ACK ok.
+                                // プロキシが維持する制御接続（Unix 側の処理を参照）。
+                                // このパイプで EOF または切断を検出したとき、ループ後の
+                                // 処理でセッションを回収できるよう、session_id を記録する。
+                                // ok と応答する。
                                 if let Some(sid) = req.session_id.as_deref() {
                                     control_session_id = Some(sid.to_owned());
                                     active_proxy_sessions()
@@ -1741,6 +1851,10 @@ pub async fn run_serve(
                                 // Legacy back-compat (see the unix branch). Per-call
                                 // connection; control_session_id stays None so no
                                 // EOF double-fire. fire_session_end is idempotent.
+                                // 旧版との互換性を保つ処理（Unix 側を参照）。
+                                // 呼び出しごとの接続なので control_session_id は None の
+                                // ままであり、EOF を受けても終了処理は重ねて実行されない。
+                                // fire_session_end は冪等。
                                 if let Some(sid) = req.session_id.as_deref() {
                                     if reg.end_transport_sessions(sid) == 0 {
                                         if let Err(error) = reg.end_session(sid).await {
@@ -1769,6 +1883,10 @@ pub async fn run_serve(
                     // was the proxy's control connection (see the unix branch for
                     // the full rationale). Per-call connections leave
                     // control_session_id None.
+                    // プロキシが正常終了しても kill -9 で強制終了しても、名前付きパイプの
+                    // 読み取り側で EOF または ERROR_BROKEN_PIPE を受ける。
+                    // これがプロキシの制御接続であればセッションを回収する（詳しい理由は Unix 側を参照）。
+                    // 呼び出しごとの接続では control_session_id は None のまま。
                     if let Some(sid) = control_session_id {
                         active_proxy_sessions().lock().unwrap().remove(&sid);
                         reg.end_transport_sessions(&sid);
@@ -1870,8 +1988,11 @@ pub async fn run_serve(
 }
 
 // ── CLI helpers ───────────────────────────────────────────────────────────────
+// CLI 用の補助関数
 
 /// `qwen-cua-driver serve` implementation.
+///
+/// `qwen-cua-driver serve` の実装。
 pub fn run_serve_cmd(
     driver: std::sync::Arc<cua_driver_sdk::CuaDriver>,
     socket_path: &str,
@@ -1881,6 +2002,7 @@ pub fn run_serve_cmd(
     let pid_file_path = pid_file_path.map(str::to_owned);
 
     // Fail fast if another daemon is already running.
+    // 別のデーモンが既に動作していれば直ちにエラーを返す。
     if is_daemon_listening(&socket_path) {
         let pid_hint = pid_file_path
             .as_deref()
@@ -1900,6 +2022,11 @@ pub fn run_serve_cmd(
     // list_windows, launch_app for UWP) will fail or return empty when
     // invoked from this daemon. Surfacing this at startup saves users
     // hours of debugging tools that are working as designed.
+    // Windows のセッション 0 で表示する警告。
+    // サービスや SSH の環境で起動しても、デスクトップに触れないツールであればデーモンは正常に動作する。
+    // 一方、このデーモンからウィンドウを操作するツール（click、type_text、screenshot、get_window_state、
+    // list_windows、UWP アプリ向けの launch_app）を呼ぶと、いずれも失敗するか空の結果を返す。
+    // 起動時に知らせておけば、仕様どおりに動いているツールの原因調査にユーザーが何時間も費やさずに済む。
     #[cfg(target_os = "windows")]
     {
         if matches!(platform_windows::diagnostics::current_session_id(), Some(0),) {
@@ -1935,6 +2062,8 @@ pub fn run_serve_cmd(
 }
 
 /// `qwen-cua-driver stop` implementation.
+///
+/// `qwen-cua-driver stop` の実装。
 pub fn run_stop_cmd(socket_path: &str) {
     if !is_daemon_listening(socket_path) {
         eprintln!("Qwen Cua Driver daemon is not running");
@@ -1952,9 +2081,11 @@ pub fn run_stop_cmd(socket_path: &str) {
     match send_request(socket_path, &req) {
         Ok(_) => {
             // Poll until daemon stops responding (up to 2 seconds).
+            // デーモンが応答しなくなるまで、最大 2 秒間ポーリングする。
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
             loop {
                 // On Windows the pipe path isn't a filesystem file; probe liveness instead.
+                // Windows のパイプはファイルシステム上のファイルではないため、デーモンが応答するかを直接確かめる。
                 let gone = if std::path::Path::new(socket_path).exists() {
                     false
                 } else {
@@ -1963,6 +2094,8 @@ pub fn run_stop_cmd(socket_path: &str) {
                 if gone {
                     // Swift's `stop` exits silently on success (no stdout
                     // line) — match that for byte-for-byte parity.
+                    // Swift の `stop` は成功時に標準出力へ何も書かずに終了する。
+                    // 出力がバイト単位で一致するよう、この挙動に合わせる。
                     return;
                 }
                 if std::time::Instant::now() >= deadline {
@@ -1980,6 +2113,8 @@ pub fn run_stop_cmd(socket_path: &str) {
 }
 
 /// `qwen-cua-driver status` implementation.
+///
+/// `qwen-cua-driver status` の実装。
 pub fn run_status_cmd(socket_path: &str, pid_file_path: &str) {
     if is_daemon_listening(socket_path) {
         println!("Qwen Cua Driver daemon is running");
@@ -2067,6 +2202,11 @@ pub fn run_status_cmd(socket_path: &str, pid_file_path: &str) {
 /// `cua-driver sessions list` implementation. This is an operator surface,
 /// not an MCP tool: the daemon returns only content-free lifecycle metadata
 /// and redacts transport ownership to a short correlation id.
+///
+/// `cua-driver sessions list` の実装。
+/// 運用者向けのコマンドであり、MCP ツールとしては提供しない。
+/// デーモンはセッションの内容を含まないライフサイクル情報だけを返し、
+/// どのトランスポートが所有するかを示す情報は短い照合用 ID に置き換える。
 pub fn run_sessions_list_cmd(socket_path: &str, json: bool) {
     let request = DaemonRequest {
         method: "sessions_list".to_owned(),
@@ -2125,6 +2265,9 @@ pub fn run_sessions_list_cmd(socket_path: &str, json: bool) {
 
 /// Revoke one authorization/session scope or every live scope. This local
 /// control is intentionally deny-only and never accepts a grant token.
+///
+/// 認可またはセッションの範囲を一つ選んで、あるいは現在有効な範囲すべてを失効させる。
+/// このローカルの管理操作は意図的に失効専用としており、権限付与用のトークンを受け付けることはない。
 pub fn run_revoke_cmd(socket_path: &str, session: Option<&str>, all: bool) {
     let request = DaemonRequest {
         method: "revoke_authorization".to_owned(),
@@ -2163,6 +2306,7 @@ pub fn run_revoke_cmd(socket_path: &str, session: Option<&str>, all: bool) {
 }
 
 // ── Tests ───────────────────────────────────────────────────────────────────
+// テスト
 
 #[cfg(all(test, unix))]
 mod socket_tests {
@@ -2211,6 +2355,8 @@ mod gate_tests {
     //! like success while doing nothing. The session-lifecycle tools are exempt:
     //! a `start_session` re-declare REVIVES the id so its subsequent actions run
     //! again. Live and anonymous calls always pass through.
+    //!
+    //! 終了済みセッションの復活を防ぐ検査を `call` の振り分けに組み込んでいる。
 
     use super::{run_serve, send_request, DaemonRequest};
     use async_trait::async_trait;
@@ -2299,6 +2445,7 @@ mod gate_tests {
         PROBE_INVOCATIONS.store(0, Ordering::SeqCst);
 
         // Unique temp socket — never the default socket / QwenCuaDriver.app daemon.
+        // テスト専用の一時ソケットを使い、既定のソケットや QwenCuaDriver.app のデーモンには接続しない。
         let socket = format!(
             "/tmp/cua-driver-gate-test-{}-{}.sock",
             std::process::id(),
@@ -2314,6 +2461,7 @@ mod gate_tests {
         });
 
         // Wait for the daemon to bind.
+        // デーモンがソケットをバインドするまで待つ。
         for _ in 0..100 {
             if std::path::Path::new(&socket).exists() {
                 break;
@@ -2324,6 +2472,7 @@ mod gate_tests {
         let sid = "gate-test-session-A1B2C3";
 
         // 1. LIVE session call → tool runs.
+        // 1. 有効なセッションでの呼び出しでは、ツールが実行される。
         let socket1 = socket.clone();
         let s1 = sid.to_owned();
         let resp =
@@ -2339,6 +2488,8 @@ mod gate_tests {
         );
 
         // 2. End the session (mirrors the control-conn EOF reaper path).
+        // 2. セッションを終了する。
+        // 制御接続の EOF でセッションを回収する経路に相当する。
         let socket2 = socket.clone();
         let end = DaemonRequest {
             method: "session_end".into(),
@@ -2357,6 +2508,8 @@ mod gate_tests {
         // 3. ENDED session call carrying the same sid → REJECTED LOUDLY. The
         //    tool must NOT run, and the caller must see a failure (not a phantom
         //    success that silently does nothing).
+        // 3. 終了済みのセッションと同じ sid を持つ呼び出しは、失敗を明示して拒否する。
+        // ツールを実行せず、何も行わずに成功したように見せることもなく、呼び出し元に失敗を返す。
         let socket3 = socket.clone();
         let s3 = sid.to_owned();
         let resp =
@@ -2380,6 +2533,7 @@ mod gate_tests {
         );
 
         // 3b. Explicit re-declare via start_session REVIVES the id.
+        // 3b. start_session で明示的に宣言し直すと、その ID が再び有効になる。
         let socket3b = socket.clone();
         let s3b = sid.to_owned();
         let start = DaemonRequest {
@@ -2387,6 +2541,8 @@ mod gate_tests {
             name: Some("start_session".into()),
             // The public lifecycle label is caller-declared. The transport
             // session id is cleanup metadata and cannot grant authority.
+            // 公開ライフサイクルのラベルは呼び出し元が宣言する。
+            // トランスポートのセッション ID は後片付け用のメタデータで、権限を付与するものではない。
             args: Some(serde_json::json!({ "session": s3b.clone() })),
             session_id: Some(s3b),
             observation_origin: None,
@@ -2402,6 +2558,7 @@ mod gate_tests {
         );
 
         // 3c. A call on the revived id now RUNS again.
+        // 3c. 再び有効になった ID を使って呼び出すと、ツールがまた実行される。
         let socket3c = socket.clone();
         let s3c = sid.to_owned();
         let resp =
@@ -2418,6 +2575,8 @@ mod gate_tests {
 
         // 3d. Bulk revocation must update the adapter-local public tombstone
         // mirror as well as the runtime-private core tracker.
+        // 3d. 一括失効では、ランタイム内でコアが管理する記録に加え、
+        // 公開セッションの終了記録をアダプター内に複製したものも更新する必要がある。
         let socket3d = socket.clone();
         let revoke_all = DaemonRequest {
             method: "revoke_authorization".into(),
@@ -2452,6 +2611,8 @@ mod gate_tests {
 
         // 4. Runtime-wide revocation is terminal for every later dispatch,
         // including anonymous calls that do not carry a public session label.
+        // 4. ランタイム全体が失効すると、それ以降、公開セッションのラベルを
+        // 持たない匿名の呼び出しも含め、すべての要求を振り分けられなくなる。
         let socket4 = socket.clone();
         let resp = tokio::task::spawn_blocking(move || send_request(&socket4, &call_req(None)))
             .await
@@ -2477,6 +2638,7 @@ mod gate_tests {
         );
 
         // Tear down the daemon.
+        // デーモンを終了して後片付けする。
         let socket5 = socket.clone();
         let shutdown = DaemonRequest {
             method: "shutdown".into(),
@@ -2641,6 +2803,8 @@ mod session_boundary_tests {
         // The minted per-connection id drives the complete implicit lifecycle,
         // including cursor, recording, configuration, and cleanup, without
         // manufacturing a caller-visible public `session` label.
+        // 接続ごとに発行する ID が、カーソル、録画、設定、終了処理を含む暗黙のライフサイクル全体を管理する。
+        // 呼び出し元に見える公開の `session` ラベルを作り出すことはない。
         let mut args = json!({ "x": 1 });
         let eff = apply_session_identity(&mut args, &Some("mcp-123".to_owned()));
         assert_eq!(args["_session_id"], "mcp-123");

@@ -9,6 +9,8 @@
 // the resolution rules (ESM-TS `.js` → `.ts`, index forms, workspace names)
 // and the fail-quiet misses, because a resolver that silently resolved OUTSIDE
 // the membership set would widen the scope with files nobody planned.
+// レビュー範囲の拡張では、誤って対象に含めてもレビューが 1 回増えるだけで、見逃した場合も拡張前の確認範囲は保たれる。
+// 候補集合の外まで暗黙に解決すると計画外のファイルを追加してしまうため、ESM の .js から TS の .ts への対応、index 形式、ワークスペース名の解決と、解決できない場合に何も追加しない動作を確かめる。
 
 import { describe, it, expect } from 'vitest';
 import {
@@ -83,6 +85,11 @@ describe('resolveSpecifier', () => {
     // extra widened file, it DISPLACES the true edge, so the seam brief names
     // a pairing that does not exist while caller × util.js is named nowhere
     // and retires unreviewed.
+    // JS と TS が混在し、同名で拡張子の違う両ファイルが変更されたディレクトリ。
+    // ほかのテストの候補集合はすべて 1 要素なので、解決順の差が出なかった。
+    // 拡張子変換を先にすると ./util.js が利用側の読み込まない util.ts に解決される。
+    // 単に対象が 1 件増えるのでは済まず、本来の依存関係が置き換わる。
+    // レビュー指示には実在しない組み合わせが載り、実際の利用側と util.js の関係がどこにも出ず、未確認で終了してしまう。
     const mixed = new Set([
       'packages/cli/src/util.js',
       'packages/cli/src/util.ts',
@@ -92,6 +99,8 @@ describe('resolveSpecifier', () => {
     );
     // …and the remap still resolves when the literal is NOT in the
     // membership, which is the ordinary TS-project case it exists for.
+    // 文字どおりのパスが候補集合にない場合にも、拡張子変換で引き続き解決できる。
+    // この動作が必要なのは通常の TS プロジェクトである。
     expect(
       resolveSpecifier(
         'packages/cli/src/z.ts',
@@ -106,6 +115,9 @@ describe('resolveSpecifier', () => {
     // already had. `..config/mod.js` normalises to itself and is a legal
     // directory name; read as an escape, the edge is dropped and the seam
     // check is silently disabled for that path.
+    // 相対パスの処理ですでに使っている repoJoin の判定と同じく、パス要素単位で照合する。
+    // ..config/mod.js は正規化しても同じで、正当なディレクトリ名を含む。
+    // 親への移動と誤判定すると依存関係が消え、そのパスの連携を気付かずに確認し損ねる。
     const dotted = new Set(['packages/core/..config/mod.ts']);
     expect(
       resolveSpecifier(
@@ -116,6 +128,7 @@ describe('resolveSpecifier', () => {
       ),
     ).toBe('packages/core/..config/mod.ts');
     // A genuine escape is still refused.
+    // 実際に範囲の外に出るパスは引き続き拒否する。
     expect(
       resolveSpecifier(
         'packages/cli/src/z.ts',
@@ -148,6 +161,8 @@ describe('resolveSpecifier', () => {
       ),
     ).toBe('packages/core/src/util/x.ts');
     // A dist deep-import names build output; the src fallback finds the source.
+    // dist 以下への直接インポートはビルド出力を指す。
+    // src を調べることで元のソースが見つかる。
     expect(
       resolveSpecifier(
         'packages/cli/src/z.ts',
@@ -178,6 +193,7 @@ describe('resolveSpecifier', () => {
   it('dist deep-imports resolve under BOTH emit layouts', () => {
     const pkgs = [{ name: '@qwen/core', dir: 'packages/core' }];
     // dist/src/… layout (this repo): strip dist, keep the rest.
+    // このリポジトリの dist/src/… 配置では、dist だけを外し、残りを維持する。
     expect(
       resolveSpecifier(
         'a.ts',
@@ -187,6 +203,7 @@ describe('resolveSpecifier', () => {
       ),
     ).toBe('packages/core/src/utils/x.ts');
     // flat dist/… layout: strip dist, add src.
+    // dist/… の直下に出力する配置では、dist を外して src を補う。
     expect(
       resolveSpecifier(
         'a.ts',
@@ -236,6 +253,7 @@ describe('resolveSpecifier', () => {
       ),
     ).toBe('packages/core/src/x.ts');
     // …and a subpath escaping the package resolves to nothing.
+    // パッケージ外に出るサブパスには解決先がない。
     expect(
       resolveSpecifier(
         'a.ts',
@@ -253,6 +271,8 @@ describe('resolveSpecifier', () => {
     );
     // Separating case for the guard itself: membership CONTAINS the escaping
     // path, so only repoJoin's refusal produces the null.
+    // 判定自体を切り分けるため、範囲の外に出るパスも候補集合に入れている。
+    // したがって null は repoJoin がそのパスを拒否した場合にだけ返る。
     expect(
       resolveSpecifier('a.ts', '../../x', new Set(['../../x.ts'])),
     ).toBeNull();
@@ -261,6 +281,8 @@ describe('resolveSpecifier', () => {
   it('resolves a specifier that already names its source extension', () => {
     // The literal-form candidate: `./a.ts` from a repo that imports source
     // extensions directly (deno-style, or a `.json`/`.css` asset import).
+    // 拡張子を書き換えずに調べる候補。
+    // Deno 形式でソースの拡張子を直接指定するリポジトリの ./a.ts や、.json、.css アセットのインポートが該当する。
     expect(
       resolveSpecifier('a.ts', './data.json', new Set(['data.json'])),
     ).toBe('data.json');

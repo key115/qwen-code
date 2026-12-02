@@ -93,9 +93,16 @@ impl Tool for SetConfigTool {
         // disk. Present => session-scoped in-memory override only, never
         // touching the global config or the on-disk default, so two concurrent
         // sessions don't clobber each other or the persisted default.
+        // 匿名以外の MCP セッションでは、デーモンが `_session_id` を追加する。
+        // これがなければ匿名・グローバルセッション（CLI の単発実行、
+        // 旧プロキシ）として、従来どおり共通の DriverConfig に書き込んで
+        // ディスクに保存する。あればセッションごとにメモリ上だけで上書きし、
+        // グローバル設定やディスク上の既定値には触れない。並行する2つの
+        // セッションが互いの値や永続化した既定値を上書きするのを防ぐ。
         let session_id = args.opt_str("_session_id");
 
         // Accept BOTH the direct field and {key,value} shapes.
+        // フィールドを直接渡す形式と {key,value} 形式の両方を受け付ける。
         let kv: Option<(String, Value)> = args
             .opt_str("key")
             .and_then(|k| args.get("value").map(|v| (k, v.clone())));
@@ -107,6 +114,8 @@ impl Tool for SetConfigTool {
 
         // Validate max_image_dimension up front so both branches share the
         // u32 check and we never half-apply.
+        // max_image_dimension は先に検査する。両方の分岐で同じ u32 の
+        // 範囲検査を使い、設定が一部だけ適用されるのを防ぐ。
         let max_dim: Option<u32> = match args
             .opt_u64("max_image_dimension")
             .or_else(|| kv_u64("max_image_dimension"))
@@ -122,6 +131,7 @@ impl Tool for SetConfigTool {
 
         let effective_dim = if let Some(sid) = session_id.as_deref() {
             // Session-scoped override: in-memory only, no global write, no disk.
+            // セッション単位の上書きはメモリに限り、グローバル設定やディスクには書き込まない。
             self.state.session_config.set(
                 sid,
                 ConfigOverrides {
@@ -133,6 +143,7 @@ impl Tool for SetConfigTool {
                 .effective_max_image_dimension(Some(sid), &self.state.config.read().unwrap())
         } else {
             // Anonymous/global session: write the shared global + persist.
+            // 匿名・グローバルセッションでは共有のグローバル設定を書き換え、永続化する。
             let mut cfg = self.state.config.write().unwrap();
             if let Some(dim32) = max_dim {
                 cfg.max_image_dimension = dim32;
@@ -147,6 +158,8 @@ impl Tool for SetConfigTool {
         };
         // PiP keys persist to the same config.json but take effect only on
         // next daemon restart — the backend is initialised once at startup.
+        // PiP のキーも同じ config.json に保存するが、バックエンドの初期化は
+        // 起動時の1回だけなので、反映は次回のデーモン再起動時となる。
         let mut pip_note = String::new();
         if let Some(enabled) = args.get("experimental_pip").and_then(|v| v.as_bool()) {
             if let Err(e) = pip_preview::write_config_key("experimental_pip", Value::Bool(enabled))
@@ -158,6 +171,7 @@ impl Tool for SetConfigTool {
         }
         if let Some(geom) = args.opt_str("experimental_pip_geometry") {
             // Validate before persisting so the user gets an immediate error.
+            // 保存前に検査し、エラーがあればユーザーにすぐ返す。
             if pip_preview::PipGeometry::parse(&geom).is_none() {
                 return ToolResult::error(format!(
                     "experimental_pip_geometry `{geom}` is not a valid WxH or WxH+X+Y string"

@@ -48,6 +48,8 @@ class HarnessEventStreamCloseTest {
 
     // The generation adoption's path: closing the stale client closes
     // the stream a Turn's reader is blocked on.
+    // 世代を切り替える際の経路。古いクライアントを閉じると、
+    // ターンの読み取り側が待機しているストリームも閉じる。
     @Test
     @Timeout(60)
     void closingTheClientEndsAReadBlockedOnAHalfOpenStream()
@@ -68,6 +70,9 @@ class HarnessEventStreamCloseTest {
     // frame is dropped rather than delivered off a closed stream, so the
     // read position does not move — and the parked consumer gets the same
     // transport signal as a read the close interrupted on the socket.
+    // next() がフレーム全体を取得した直後にストリームを閉じた場合を扱う。閉じたストリームから
+    // フレームを渡さず破棄するので、読み取り位置は動かない。待機中の利用側は、
+    // ソケットの読み取りが close によって中断されたときと同じ通信エラーを受け取る。
     @Test
     @Timeout(60)
     void aCloseRacingABufferedFrameReportsTheStreamClosed()
@@ -78,6 +83,8 @@ class HarnessEventStreamCloseTest {
     // A close that lands as the body ends: the reader sees the close with
     // the same transport signal, not the server ending the stream, which a
     // consumer reads as an early end.
+    // 本文が尽きるのと同時にストリームを閉じる場合。読み取り側は同じ通信エラーで close を
+    // 認識する。サーバーがストリームを終了した場合は、利用側が早期終了として扱う。
     @Test
     @Timeout(60)
     void aCloseRacingTheEndOfTheBodyReportsTheStreamClosed()
@@ -89,6 +96,9 @@ class HarnessEventStreamCloseTest {
     // close is discarded with the idle-timeout signal the interrupted read
     // would have raised — not the programming-error type — so the
     // consumer's idle-reconnect branch still fires.
+    // 無通信監視タイマーがストリームを閉じると決めた瞬間に届いたフレームは
+    // 破棄する。読み取りが中断された場合と同じ無通信タイムアウトを通知するため、
+    // 利用側ではプログラミングエラーにならず、無通信後の再接続処理が動く。
     @Test
     @Timeout(60)
     void anIdleAbortRacingABufferedFrameReportsTheIdleTimeout()
@@ -136,6 +146,9 @@ class HarnessEventStreamCloseTest {
             // same transport signal the interrupted read would have raised
             // — never the closed guard's programming-error type, which
             // stays reserved for a caller arriving after the close.
+            // close と読み取りが競合したため、待機中の利用側には中断された
+            // 読み取りと同じ通信エラーを伝える。閉じた状態の使用を
+            // 示すプログラミングエラーは、close 後に呼び出した側だけに返す。
             DaemonTransportException closed = assertThrows(
                     DaemonTransportException.class, stream::next);
             assertEquals("HarnessEventStream is closed", closed.getMessage());
@@ -175,6 +188,7 @@ class HarnessEventStreamCloseTest {
         awaitParked(reader);
 
         // The read position stays readable while a read is blocked.
+        // 読み取りがブロックしていても読み取り位置は参照できる。
         Thread position = startDaemon("half-open-position",
                 () -> stream.getLastEventId());
         position.join(TimeUnit.SECONDS.toMillis(10));
@@ -195,6 +209,9 @@ class HarnessEventStreamCloseTest {
         // parked consumer gets a DaemonTransportException, while a
         // caller arriving after the close still gets the closed guard's
         // IllegalStateException.
+        // ローカルで閉じると、ソケットで待機中の読み取りは通信層で中断され、待機中の
+        // 利用側は DaemonTransportException を受け取る。サーバーによるストリーム終端とは
+        // 区別され、close 後の呼び出しには引き続き閉鎖済みを示す IllegalStateException を返す。
         DaemonTransportException closed = assertInstanceOf(
                 DaemonTransportException.class, outcome.get());
         assertEquals("HarnessEventStream is closed", closed.getMessage());
@@ -202,6 +219,7 @@ class HarnessEventStreamCloseTest {
     }
 
     // The reader is inside next() once it parks on the empty body.
+    // 読み取り側が空の本文を待つ状態になれば、すでに next() に入っている。
     private static void awaitParked(Thread reader) throws InterruptedException {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
         while (reader.getState() != Thread.State.WAITING
@@ -212,6 +230,7 @@ class HarnessEventStreamCloseTest {
             Thread.sleep(10);
         }
         // Give a reader that parked anywhere else a chance to move on.
+        // ほかの場所で待機した読み取り側には、先に進む時間を与える。
         Thread.sleep(200);
         assertTrue(reader.getState() == Thread.State.WAITING
                 || reader.getState() == Thread.State.TIMED_WAITING);
@@ -227,6 +246,8 @@ class HarnessEventStreamCloseTest {
     // A body whose first read closes the stream it feeds and still hands
     // over its bytes: the close lands inside next(), after the read began
     // and before the frame (or the end of the body) is acted on.
+    // 最初の読み取りで自身のストリームを閉じ、その後もバイト列を返す本文。読み取りの
+    // 開始後、フレームや本文の終端を処理する前に next() の中で close が起きる。
     private static final class CloseOnFirstRead extends InputStream {
         private final InputStream bytes;
         private final AtomicReference<HarnessEventStream> stream;
@@ -263,6 +284,9 @@ class HarnessEventStreamCloseTest {
     // A body whose first read blocks until the stream is closed — the idle
     // watchdog's closeQuietly — and then delivers its bytes: the shape of a
     // frame landing in the reader's buffer inside the abort tick.
+    // 最初の読み取りは無通信監視タイマーの closeQuietly が
+    // ストリームを閉じるまで待ち、その後バイト列を返す。読み取りを
+    // 中止する瞬間にフレームが読み取りバッファーへ入った状態を表す。
     private static final class DeliverOnClose extends InputStream {
         private final CountDownLatch closedLatch = new CountDownLatch(1);
         private final InputStream bytes;

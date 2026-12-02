@@ -15,6 +15,7 @@ import { type SessionStats } from '../contexts/SessionContext.js';
 import { ToolCallDecision, LlmRole } from '@qwen-code/core';
 
 // Mock the context to provide controlled data for testing
+// テストで扱うデータを指定できるよう、コンテキストをモックに置き換える。
 vi.mock('../contexts/SessionContext.js', async (importOriginal) => {
   const actual = await importOriginal<typeof SessionContext>();
   return {
@@ -75,6 +76,7 @@ describe('<ModelStatsDisplay />', () => {
       this: number,
     ) {
       // Use a stable 'en-US' format for test consistency.
+      // テスト結果が環境で変わらないよう、en-US の書式に固定する。
       return new Intl.NumberFormat('en-US').format(this);
     });
   });
@@ -558,6 +560,7 @@ describe('<ModelStatsDisplay />', () => {
   // skip: 现存失败
   it.skip('should handle long role name layout', async () => {
     // Use the longest valid role name to test layout
+    // 有効なロール名のうち最長のものを使って配置を確かめる。
     const longRoleName = LlmRole.UTILITY_LOOP_DETECTOR;
 
     const { lastFrame, unmount } = await renderWithMockedStats({

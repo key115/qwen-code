@@ -12,6 +12,9 @@ import org.slf4j.LoggerFactory;
 /**
  * Utility class for concurrent operations.
  *
+ *
+ * 日本語
+ * 並行処理用のユーティリティ。
  * @author skyfire
  * @version $Id: 0.0.1
  */
@@ -21,8 +24,15 @@ public class MyConcurrentUtils {
     /**
      * Runs a task and waits for it to complete with a timeout.
      *
+     *
+     * 日本語
+     * タスクを実行し、指定のタイムアウトまで完了を待つ。
      * @param runnable The task to run
+     *
+     * 実行するタスク
      * @param timeOut The timeout for the operation
+     *
+     * 操作のタイムアウト
      */
     public static void runAndWait(Runnable runnable, Timeout timeOut) {
         CompletableFuture<Void> future = CompletableFuture.runAsync(() -> {
@@ -49,13 +59,30 @@ public class MyConcurrentUtils {
     /**
      * Runs a task that returns a value and waits for it to complete with a timeout.
      *
+     *
+     * 日本語
+     * 値を返すタスクを実行し、指定のタイムアウトまで完了を待つ。
      * @param supplier The task to run
+     *
+     * 実行するタスク
      * @param timeOut The timeout for the operation
+     *
+     * 操作のタイムアウト
      * @param <T> The type of the result
+     *
+     * 結果の型
      * @return The result of the task
+     *
+     * タスクの結果
      * @throws java.util.concurrent.ExecutionException if an execution error occurs
+     *
+     * 実行中にエラーが発生した場合
      * @throws java.lang.InterruptedException if the operation is interrupted
+     *
+     * 操作が割り込まれた場合
      * @throws java.util.concurrent.TimeoutException if the operation times out
+     *
+     * 操作がタイムアウトした場合
      */
     public static <T> T runAndWait(Supplier<T> supplier, Timeout timeOut)
             throws ExecutionException, InterruptedException, TimeoutException {
@@ -78,8 +105,15 @@ public class MyConcurrentUtils {
     /**
      * Runs a task asynchronously with an error callback.
      *
+     *
+     * 日本語
+     * エラー時のコールバックを指定してタスクを非同期で実行する。
      * @param runnable The task to run
+     *
+     * 実行するタスク
      * @param errorCallback The error callback
+     *
+     * エラー時のコールバック
      */
     public static void asyncRun(Runnable runnable, BiConsumer<Void, Throwable> errorCallback) {
         CompletableFuture<Void> future = CompletableFuture.runAsync(() -> {

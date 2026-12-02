@@ -30,6 +30,7 @@ const worktreeOwnershipMocks = vi.hoisted(() => ({
 }));
 
 // Mock modules
+// モジュールをモックに差し替えます。
 vi.mock('../../utils/sessionUtils.js', async (importOriginal) => {
   const actual =
     await importOriginal<typeof import('../../utils/sessionUtils.js')>();

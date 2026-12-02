@@ -7,6 +7,7 @@
 
 import { existsSync, readFileSync } from 'node:fs';
 // Resource cannot depend on Core; CLI supplies its effective homeDir explicitly.
+// Resource は Core に依存できないため、CLI が実際に使う homeDir を明示的に渡す。
 // eslint-disable-next-line no-restricted-imports
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -92,8 +93,10 @@ const defaultReferences = new WeakMap<
 >();
 
 /** Scoped settings reader; product rules are shared schema data, not a loader. */
+// スコープ別の設定を読む。製品の規則は共有スキーマデータとして受け取り、ローダーを共有する必要はない。
 export class SettingsService {
   /** Share the base schema across callers that use the same defaults object. */
+  // 同じ既定値オブジェクトを使う呼び出し元は、基礎となるスキーマを共有する。
   static getDefaultSchema(defaults: SettingsSchemaDefaults): SettingsSchemaType {
     let schema = defaultSchemas.get(defaults);
     if (!schema) {
@@ -104,11 +107,13 @@ export class SettingsService {
   }
 
   /** Product extension point used when configuring a service without rules. */
+  // 規則のないサービスを設定する際に製品が利用できる拡張箇所。
   getSchema(defaults: SettingsSchemaDefaults): SettingsSchema {
     return SettingsService.getDefaultSchema(defaults);
   }
 
   /** Reference definitions and field validators for the product schema. */
+  // 製品スキーマの参照定義とフィールド検証器。
   getSchemaReferences(
     defaults: SettingsSchemaDefaults,
   ): SettingsSchemaReferences {
@@ -146,12 +151,14 @@ export class SettingsService {
   }
 
   /** Bind a process user file independently of parsed-settings initialization. */
+  // 解析済み設定の初期化とは別に、プロセスのユーザー設定ファイルを関連付ける。
   getUserSettingsSource(filePath: string): UserSettingsSource {
     this.assertAvailable();
     return this.store.getUser(filePath);
   }
 
   /** Bind on first use; an already fixed, different user root is incompatible. */
+  // 初回使用時に関連付ける。すでに別のユーザールートが確定している場合は互換性がない。
   getCompatibleUserSettingsSource(
     filePath: string,
   ): UserSettingsSource | undefined {
@@ -162,6 +169,7 @@ export class SettingsService {
   }
 
   /** Never bind a root. An optional path additionally requires an exact match. */
+  // ルートを新たに関連付けることはない。任意のパスを指定した場合は完全一致も必要。
   peekUserSettingsSource(filePath?: string): UserSettingsSource | undefined {
     this.assertAvailable();
     return filePath === undefined
@@ -170,6 +178,7 @@ export class SettingsService {
   }
 
   /** Reuse a project/local pair by file paths, never by session policy. */
+  // プロジェクト層とローカル層の組を、セッションの方針に依存せずファイルパスで再利用する。
   getProjectSettingsSources(
     projectPath: string,
     localPath: string,
@@ -197,6 +206,8 @@ export class SettingsService {
   /** Fill missing product rules independently of directory initialization.
    * Existing host rules win, and repeated calls cannot replace adopted rules.
    */
+  // ディレクトリの初期化とは独立に、未設定の製品規則を補う。
+  // ホストがすでに設定した規則を優先する。繰り返し呼び出しても、採用済みの規則を置き換えない。
   configureDefaults(
     rules:
       | SettingsDefinition
@@ -228,11 +239,13 @@ export class SettingsService {
   }
 
   /** The rules actually used for validation and merge, including explicit rules. */
+  // 明示的に指定したものを含む、検証とマージに実際に使う規則。
   getDefinition(): Readonly<SettingsDefinition> | undefined {
     return this.definition;
   }
 
   /** Prime the shared user source; repeated initialization never rereads it. */
+  // 共有するユーザー設定の読み込み元を事前に準備する。初期化を繰り返しても読み直さない。
   initialize(options: InitializeSettingsOptions): void {
     this.assertAvailable();
     const settingsPath = options.userSettingsPath
@@ -256,10 +269,12 @@ export class SettingsService {
     }
     const user = this.getUserSettingsSource(settingsPath);
     // Keep startup tolerant of unreadable files; resolve reports read warnings.
+    // 読めないファイルがあっても起動を続け、resolve で読み込み警告を報告する。
     try {
       user.read();
     } catch {
       // A failed read is not cached by the source and can recover on resolve.
+      // 読み込み失敗はキャッシュしないため、resolve の時点で再度読み込んで回復できる。
     }
     this.projectConfigDirName = projectConfigDirName;
     this.policySettingsPath = policySettingsPath;
@@ -340,6 +355,7 @@ export class SettingsService {
       join(this.projectConfigDirName, 'settings.local.json'),
     );
     // HOME is not a project, even when the user config directory is overridden.
+    // ユーザー設定ディレクトリを変更していても、HOME はプロジェクトとして扱わない。
     const skipProject =
       pathKey(projectSettingsPath) === pathKey(this.user.path) ||
       isSameSettingsDirectory(
@@ -355,6 +371,7 @@ export class SettingsService {
         : undefined;
     const readProject = (source: SettingsFileSource): ReadResult => {
       // resolve promises fresh project/local contents even without a watcher.
+      // 監視がない場合も、resolve は project/local 層の最新の内容を返す。
       if (this.context.refreshProjectSources !== false) source.invalidate();
       return readSettings(source.path, source);
     };
@@ -469,6 +486,8 @@ export class SettingsService {
     }
     // Keep the logical source for inline overrides so their warnings can be
     // matched to the flag layer, including after a session updates it.
+    // インライン指定の上書きでは論理上の読み込み元を維持し、セッションで
+    // 後から更新した場合にも警告をフラグ層と対応付けられるようにする。
     if (options.flagSettings === undefined) flag.path = '';
     const settings = new LoadedSettings(
       {
@@ -486,6 +505,8 @@ export class SettingsService {
           };
           // A committed mutation must retain its valid touched values even if
           // unrelated disk fields exceed the recovery limit, as legacy writes did.
+          // 無関係なディスク上のフィールドが回復上限を超えていても、
+          // 確定した書き込みで変更した有効な値は、従来の書き込みと同様に維持する。
           this.validateFile(layer, false, true);
           for (const error of layer.errors) this.context.onWarning?.(error.message);
           return this.resolveEnvironment(layer.file.settings) as Settings;
@@ -531,6 +552,7 @@ export class SettingsService {
   }
 
   /** Reject new access while allowing active watch subscriptions to detach. */
+  // 新たなアクセスを拒否する一方、進行中の監視の購読は解除できるようにする。
   requestDispose(): Promise<void> | undefined {
     this.disposed = true;
     this.user = undefined;

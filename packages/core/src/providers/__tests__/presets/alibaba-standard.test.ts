@@ -122,6 +122,9 @@ describe('alibabaStandardProvider', () => {
   it('declares the GLM thinking switch', () => {
     const models = alibabaStandardProvider.models!;
     // glm-5.2 / glm-5.1 are hybrid; declaring the switch lets Off ship.
+    //
+    // 日本語
+    // glm-5.2 と glm-5.1 は思考の有無を選べます。切り替えを宣言すると、オフの指定をリクエストに含められます。
     for (const id of ['glm-5.2', 'glm-5.1']) {
       expect(models.find((m) => m.id === id)?.capabilities?.reasoning).toEqual({
         thinking: true,
@@ -130,6 +133,9 @@ describe('alibabaStandardProvider', () => {
       });
     }
     // glm-5.3 rejects enable_thinking: false.
+    //
+    // 日本語
+    // glm-5.3 は enable_thinking: false を拒否します。
     const glm53 = models.find((m) => m.id === 'glm-5.3');
     expect(glm53?.thinkingMandatory).toBe(true);
     expect(glm53?.capabilities?.reasoning?.canDisable).toBe(false);
@@ -226,6 +232,10 @@ describe('alibabaStandardProvider', () => {
   it('declares the built-in web search backend', () => {
     // The Responses API on these endpoints serves the search tools with the
     // same key, so `web_search` registers without extra configuration.
+    //
+    // 日本語
+    // これらのエンドポイントの Responses API では、同じキーで検索ツールを利用できます。
+    // そのため、追加の設定なしに `web_search` を登録します。
     expect(alibabaStandardProvider.webSearch).toEqual({
       backend: 'dashscope',
     });

@@ -34,14 +34,23 @@ import java.util.regex.Pattern;
  * server's {@code --check} does. It starts no context, logs nothing and opens
  * no connection. Run it with the server unit's account, working directory,
  * environment and arguments.
+ *
+ * 日本語
+ * アップグレードコマンドがサーバーと一致させる必要のある設定を、サーバーによる解決後の値で表示する。
+ *
+ * <p>サーバーの {@code --check} と同様、{@link ServerEnvironment} が準備する環境を読む。
+ * コンテキストを起動せず、ログも出さず、接続も開かない。サーバーのサービスユニットと同じアカウント、作業ディレクトリ、環境、引数で実行する。
  */
 public final class ResolvedConfiguration {
-    /** Precedes the JSON line, so other output cannot be mistaken for it. */
+    /** Precedes the JSON line, so other output cannot be mistaken for it. （ほかの出力を結果と取り違えないよう、JSON 行の前に付ける。） */
     static final String PREFIX = "qwen-managed-agent-configuration ";
     private static final ConfigurationPropertyName STATE_DIRECTORY =
             ConfigurationPropertyName.of(
                     "qwen.managed-agent.runtime-broker.state-directory");
     // A value such as '${QWEN_MANAGED_AGENT_RUNTIME_STATE_DIRECTORY:}'.
+    //
+    // 日本語
+    // '${QWEN_MANAGED_AGENT_RUNTIME_STATE_DIRECTORY:}' のような値。
     private static final Pattern PLACEHOLDER =
             Pattern.compile("^\\$\\{([^:}]+)(?::[^}]*)?}$");
     private static final ObjectMapper JSON = new ObjectMapper();
@@ -53,6 +62,10 @@ public final class ResolvedConfiguration {
     public static void main(String[] args) {
         // What SpringApplication does first: hold every log line until the
         // logging system is initialized, which it never is here.
+        //
+        // 日本語
+        // SpringApplication が最初に行う処理と同様、
+        // ログシステムの初期化まですべてのログ行を保留する。ここでは初期化は行わない。
         LoggingSystem.get(ResolvedConfiguration.class.getClassLoader())
                 .beforeInitialize();
         System.exit(run(args));
@@ -89,12 +102,18 @@ public final class ResolvedConfiguration {
             resolved.put("runtimeStateDirectory", "");
         } else {
             // As EmbeddedRuntimeBroker reads it, in the server's directory.
+            //
+            // 日本語
+            // EmbeddedRuntimeBroker と同じくサーバーのディレクトリで読み取る。
             resolved.put("runtimeStateDirectory", Path.of(directory)
                     .toAbsolutePath().normalize().toString());
             resolved.put("runtimeStateOrigin", origin(environment));
         }
         String mode = BrokerSecurity.configuredMode(properties.getAuth());
         // auto serves open requests, or refuses to start.
+        //
+        // 日本語
+        // auto は open のリクエストを受け付けるか、起動を拒否する。
         resolved.put("authMode", "auto".equals(mode) ? "open" : mode);
         resolved.put("trustedActorHeader",
                 StringUtils.trimToEmpty(properties.getTrustedActorHeader()));
@@ -104,6 +123,14 @@ public final class ResolvedConfiguration {
         // without a rule of its own, and judges none the server never reads.
         // Pooled, the preflight does not read it, but each member's connector
         // does.
+        //
+        // 日本語
+        // サーバーと同様に前後の空白を除去せず解析し、
+        // 拒否時は余分な空白も分かるようにして事前チェックの判定を添える。
+        // アップグレードコマンドは独自の規則を設けず、事前チェックが
+        // 失敗する Harness URL は Harness の再起動前に
+        // 拒否する。サーバーが読まない URL は判定しない。
+        // プール構成では事前チェックは読まないが、各メンバーのコネクターが読む。
         resolved.put("harnessBaseUrl",
                 StringUtils.defaultString(properties.getHarness().getBaseUrl()));
         resolved.put("harnessOrigin",
@@ -126,6 +153,10 @@ public final class ResolvedConfiguration {
      * fixed port: 0 picks one at start and a negative port starts none. A
      * wildcard bind serves the loopback interface of its family, and any
      * other address is dialled as bound.
+     *
+     * 日本語
+     * このホストからリスナーに到達する URL。固定ポートがない場合は空。0 は起動時にポートを選び、負の値はリスナーを起動しない。
+     * ワイルドカードでバインドした場合は、そのアドレスファミリのループバックから接続できる。それ以外のアドレスはバインドしたアドレスに接続する。
      */
     private static String localUrl(boolean ssl, InetAddress address,
             int port) {
@@ -135,6 +166,9 @@ public final class ResolvedConfiguration {
         String host;
         if (address instanceof Inet6Address) {
             // ::1 is the only IPv6 loopback address.
+            //
+            // 日本語
+            // IPv6 のループバックアドレスは ::1 だけである。
             host = address.isAnyLocalAddress() || address.isLoopbackAddress()
                     ? "[::1]" : "[" + address.getHostAddress() + "]";
         } else {
@@ -153,6 +187,14 @@ public final class ResolvedConfiguration {
      * management.server.ssl replaces it. A blank path mapping keeps the
      * endpoint's name, as MappingWebEndpointPathMapper ignores it. Empty when
      * nothing answers at a fixed URL.
+     *
+     * 日本語
+     * Spring Boot の管理ポート規則（ManagementPortType）に従い、
+     * ヘルスエンドポイントの応答先を示す。未設定またはサーバーと同じポートならサーバーのリスナーを共有し、
+     * 負の値なら HTTP エンドポイントを無効にする。それ以外は management.server.address で
+     * 独自のリスナーを開き、management.server.ssl で上書きされない限りサーバーの
+     * TLS を継承する。空白のパスマッピングは MappingWebEndpointPathMapper が
+     * 無視するので、元のエンドポイント名を維持する。固定 URL で応答するものがなければ空。
      */
     private static String healthUrl(Binder binder, int serverPort,
             boolean serverSsl, String serverUrl) {
@@ -176,13 +218,13 @@ public final class ResolvedConfiguration {
                 + endpoint;
     }
 
-    /** A path segment as Spring Boot joins it: one leading slash, no trailing one. */
+    /** A path segment as Spring Boot joins it: one leading slash, no trailing one. （Spring Boot が結合するときのパスセグメント。先頭にスラッシュを 1 つ付け、末尾には付けない。） */
     private static String path(String value) {
         String path = StringUtils.strip(StringUtils.trimToEmpty(value), "/");
         return path.isEmpty() ? "" : "/" + path;
     }
 
-    /** Where the state directory came from, in the words of an operator. */
+    /** Where the state directory came from, in the words of an operator. （状態ディレクトリをどこから決定したかを、運用者向けの表現で示す。） */
     private static String origin(ConfigurableEnvironment environment) {
         for (ConfigurationPropertySource source
                 : ConfigurationPropertySources.get(environment)) {

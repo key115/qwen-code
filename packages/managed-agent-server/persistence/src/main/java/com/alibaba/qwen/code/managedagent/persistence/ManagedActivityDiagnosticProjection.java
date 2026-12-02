@@ -34,7 +34,10 @@ import static com.alibaba.qwen.code.managedagent.persistence.JdbcManagedExtensio
 import static com.alibaba.qwen.code.managedagent.persistence.JdbcManagedExtensionRecordStore.require;
 import static com.alibaba.qwen.code.managedagent.persistence.JdbcManagedExtensionRecordStore.requireReference;
 
-/** All writes share the journal transaction and its Session head fence. */
+/** All writes share the journal transaction and its Session head fence.
+ * すべての書き込みがジャーナルと同じトランザクションを使い、その Session のヘッドで書き込みを
+ * 制御する。
+ */
 final class ManagedActivityDiagnosticProjection {
     private final JdbcTemplate jdbc;
     private final JdbcManagedExtensionRecordStore store;
@@ -279,6 +282,8 @@ final class ManagedActivityDiagnosticProjection {
         if ("managed-tool-outcome".equals(resource.kind()) && resource.bytes() == null
                 && resource.byteLength() > MAX_INLINE_RESOURCE_BYTES) {
             // Publication already verified the external object; do not fetch it under the Session fence.
+            // 公開時に外部オブジェクトを検証済みなので、Session の書き込みを制限している間に取得し直さ
+            // ない。
             return null;
         }
         return ManagedCheckpointHistory.toolOutcomeBody(ref, referenced -> {
@@ -364,7 +369,9 @@ final class ManagedActivityDiagnosticProjection {
     private record PageRow(String resource, long time, String domain, String key) { }
     private record ActivityRow(String resource, long time, String key, long firstSequence) { }
 
-    /** Called only while acquiring the fenced writer, never by diagnostic reads. */
+    /** Called only while acquiring the fenced writer, never by diagnostic reads.
+     * 書き込みを制御する権限の取得時だけ呼び出す。診断用の読み取りからは呼び出さない。
+     */
     boolean rebuildBatch(String tenant, String workspace, String session, boolean activityDiagnostics, long headRevision, long headSequence, String headDigest,
             Function<String, StoredResource> resources) {
         if (!activityDiagnostics) {
@@ -421,6 +428,8 @@ final class ManagedActivityDiagnosticProjection {
                     && transaction.first() == completedSequence + (transaction.events() == 0 ? 0 : 1)
                     && transaction.sequence() == completedSequence + transaction.events(), "Diagnostic recovery source chain is incomplete.");
             // Bound lookahead when an early transaction exhausts the byte or event budget.
+            // 早い段階のトランザクションでバイト数またはイベント数の上限に達した場合、先読みする範囲を制限
+            // する。
             if (transactionIndex % 32 == 0) {
                 resourceSizes = rebuildResourceSizes(tenant, session, journalOwnerRef, transactions.subList(transactionIndex, Math.min(transactionIndex + 32, transactions.size())));
             }

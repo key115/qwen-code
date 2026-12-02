@@ -38,6 +38,8 @@ export interface NativePaths {
 
 /** @internal Native execution primitives for the CLI installation service.
  * Product-independent native filesystem operations. Constructed explicitly, with no global owner. */
+// 内部用：CLI のインストールサービスで使う、ネイティブ処理の基本操作。
+// 製品に依存しないネイティブのファイル操作。明示的にインスタンスを作り、グローバルな所有者を置かない。
 export function createNativeVersionStore(paths: NativePaths) {
   const BRAND_CLI_BIN = paths.binaryName;
   const BIN_DIR = paths.binDir;
@@ -51,6 +53,10 @@ export function createNativeVersionStore(paths: NativePaths) {
    * sit in the message, so append only what is missing — and bounded, because
    * log output truncates long messages.
    */
+  // アーカイブツールの失敗原因（破損、ツールの欠落、書き込み不能など）を
+  // 区別できるのは、終了コードと標準エラー出力だけ。通常はどちらも
+  // メッセージ内にあるので、不足分だけを追記する。長いメッセージはログで切られるため、
+  // 追記にも上限を設ける。
   function annotateExecError(error: unknown, command: string): Error {
     const base = error instanceof Error ? error : new Error(String(error));
     const parts: string[] = [];
@@ -88,10 +94,12 @@ export function createNativeVersionStore(paths: NativePaths) {
       await renameWithRetry(tmpPath, dst);
     } catch (err) {
       // Cleanup temp file on failure
+      // 失敗時に一時ファイルを片付ける。
       try {
         await unlink(tmpPath);
       } catch {
         /* ignore */
+        // 無視する
       }
       throw err;
     }
@@ -129,13 +137,20 @@ export function createNativeVersionStore(paths: NativePaths) {
    *   - If symlink fails (e.g. Windows, permission), fallback to file copy
    *   - On Windows, rename existing file before replacing
    */
+  // linkPath から target へのシンボリックリンクを作成または更新する。
+  // Go の `UpdateLink()` と動作をそろえる。
+  // - シンボリックリンクを優先する。
+  // - Windows や権限不足などでリンクを作れない場合は、ファイルをコピーする。
+  // - Windows では既存ファイルの名前を変更してから置き換える。
   async function updateLink(target: string, linkPath: string): Promise<void> {
     // Ensure parent directory exists
+    // 親ディレクトリを用意する。
     const parentDir = join(linkPath, '..');
     await mkdir(parentDir, { recursive: true });
 
     try {
       // Remove existing symlink/file first
+      // 先に既存のシンボリックリンクまたはファイルを削除する。
       await removeOrRename(linkPath);
       await symlink(target, linkPath);
       runLogger.debug(
@@ -143,6 +158,7 @@ export function createNativeVersionStore(paths: NativePaths) {
       );
     } catch {
       // Fallback: file copy (Windows or permission issues)
+      // Windows や権限の問題でリンクを作れない場合は、ファイルをコピーする。
       runLogger.debug(
         '[BinaryUpdater] Symlink failed, falling back to file copy',
       );
@@ -154,6 +170,9 @@ export function createNativeVersionStore(paths: NativePaths) {
         // Copy install source marker to entry point directory (for Windows hardcopy scenario).
         // Without this, DetectSource cannot identify the installation method from the
         // entry point directory after a file-copy update on Windows.
+        // Windows で実体をコピーする場合に備え、インストール元を示すマーカーを起動用ディレクトリにもコピーする。
+        // Windows でコピーによる更新を行うと、これがない限り DetectSource は
+        // 起動用ディレクトリからインストール方法を判定できない。
         await copyInstallMarker(join(target, '..'), join(linkPath, '..'));
       } catch (copyErr) {
         throw new Error(
@@ -168,14 +187,17 @@ export function createNativeVersionStore(paths: NativePaths) {
    *
    * Aligned with Go `removeOrRename()`.
    */
+  // ファイルを削除する。Windows で使用中なら .old.{timestamp} に名前を変える。
+  // Go の `removeOrRename()` と動作をそろえる。
   async function removeOrRename(filePath: string): Promise<void> {
     try {
       await unlink(filePath);
     } catch (err: unknown) {
       const code = (err as { code?: string }).code;
-      if (code === 'ENOENT') return; // Already gone
+      if (code === 'ENOENT') return; // Already gone （すでに削除されている。）
 
       // Windows: file may be locked by a running process
+      // Windows では実行中のプロセスがファイルをロックしている場合がある。
       if (
         process.platform === 'win32' &&
         (code === 'EBUSY' || code === 'EPERM')
@@ -199,6 +221,10 @@ export function createNativeVersionStore(paths: NativePaths) {
    * falls back to file copy. Without copying the marker, readInstallSourceMarker()
    * cannot identify the installation method from the entry point directory.
    */
+  // インストール元のマーカーファイルを srcDir から dstDir にコピーする。
+  // Windows はシンボリックリンクの作成に管理者権限が必要で、updateLink が実体の
+  // コピーに切り替わることがある。マーカーもコピーしなければ、
+  // readInstallSourceMarker() が起動用ディレクトリからインストール方法を判定できない。
   async function copyInstallMarker(
     srcDir: string,
     dstDir: string,
@@ -214,6 +240,7 @@ export function createNativeVersionStore(paths: NativePaths) {
       );
     } catch {
       // Source marker doesn't exist or copy failed — non-critical, skip silently
+      // マーカーが存在しない場合やコピーに失敗した場合は、必須ではないので通知せずに続ける。
     }
   }
 
@@ -223,6 +250,9 @@ export function createNativeVersionStore(paths: NativePaths) {
    *
    * Supports .tar.gz and .zip (aligned with Go Extract / Unzip functions).
    */
+  // アーカイブから実行ファイルを 1 つ取り出す。
+  // 展開した実行ファイルのパスを返す。
+  // .tar.gz と .zip に対応する（Go の Extract / Unzip 関数と同様）。
   async function extractArchive(
     archivePath: string,
     extractDir: string,
@@ -237,6 +267,7 @@ export function createNativeVersionStore(paths: NativePaths) {
     }
 
     // If not an archive, treat the downloaded file as the binary itself
+    // アーカイブでない場合は、ダウンロードしたファイル自体を実行ファイルとして扱う。
     return archivePath;
   }
 
@@ -246,6 +277,9 @@ export function createNativeVersionStore(paths: NativePaths) {
    * Aligned with Go `ExtractTarGzSingleBinary()`.
    * Uses the system `tar` command for simplicity and broad compatibility.
    */
+  // .tar.gz を展開し、取り出した実行ファイルのパスを返す。
+  // Go の `ExtractTarGzSingleBinary()` と動作をそろえる。
+  // 処理を簡潔に保ち、幅広い環境で使えるよう、システムの `tar` コマンドを使う。
   async function extractTarGz(
     archivePath: string,
     extractDir: string,
@@ -268,6 +302,11 @@ export function createNativeVersionStore(paths: NativePaths) {
    * handles zip natively. Falls back to PowerShell Expand-Archive if tar fails.
    * On other platforms: uses system `unzip`.
    */
+  // .zip を展開し、取り出した実行ファイルのパスを返す。
+  // Go の `UnzipSingleBinary()` と動作をそろえる。
+  // Windows では 10 バージョン 1803 以降に標準搭載され、zip にも対応する tar.exe を使う。
+  // tar が失敗した場合は PowerShell の Expand-Archive を試す。
+  // 他のプラットフォームではシステムの `unzip` を使う。
   async function extractZip(
     archivePath: string,
     extractDir: string,
@@ -276,6 +315,7 @@ export function createNativeVersionStore(paths: NativePaths) {
       let extracted = false;
 
       // Primary: Windows built-in tar.exe (more reliable with Bun's child_process)
+      // まず Windows 標準の tar.exe を使う。Bun の child_process と組み合わせたときに安定している。
       try {
         await execFileAsync('tar', ['-xf', archivePath, '-C', extractDir], {
           windowsHide: true,
@@ -288,6 +328,7 @@ export function createNativeVersionStore(paths: NativePaths) {
       }
 
       // Fallback: PowerShell Expand-Archive
+      // 代替処理は PowerShell の Expand-Archive。
       if (!extracted) {
         try {
           const { stderr } = await execFileAsync(
@@ -308,6 +349,7 @@ export function createNativeVersionStore(paths: NativePaths) {
       }
 
       // Verify extraction produced files
+      // 展開によってファイルが得られたかを確認する。
       const postEntries = await readdir(extractDir);
       if (postEntries.length === 0) {
         throw new Error(
@@ -330,8 +372,11 @@ export function createNativeVersionStore(paths: NativePaths) {
    * Find the main binary in an extraction directory.
    * Looks for a file matching BRAND_CLI_BIN (with or without extension).
    */
+  // 展開先のディレクトリで主な実行ファイルを探す。
+  // 拡張子の有無を問わず、BRAND_CLI_BIN と一致するファイルを探す。
   async function findExtractedBinary(extractDir: string): Promise<string> {
     // Fast path: try the expected filename directly (avoids readdir issues on Windows/Bun)
+    // まず想定したファイル名を直接試す。Windows/Bun での readdir の問題も避けられる。
     const suffixes = process.platform === 'win32' ? ['.exe', ''] : ['', '.bin'];
     for (const suffix of suffixes) {
       const candidate = join(extractDir, `${BRAND_CLI_BIN}${suffix}`);
@@ -341,6 +386,7 @@ export function createNativeVersionStore(paths: NativePaths) {
     }
 
     // Fallback: scan directory without recursive (covers flat archives)
+    // 見つからなければ、平坦なアーカイブを想定してディレクトリ直下を調べる。
     let entries = await readdir(extractDir);
 
     for (const entry of entries) {
@@ -356,6 +402,7 @@ export function createNativeVersionStore(paths: NativePaths) {
     }
 
     // Last resort: recursive scan for nested archives
+    // 最後に、入れ子になったアーカイブを想定して再帰的に走査する。
     if (entries.length === 0) {
       entries = await readdir(extractDir, { recursive: true });
       for (const entry of entries) {
@@ -371,6 +418,7 @@ export function createNativeVersionStore(paths: NativePaths) {
     }
 
     // Diagnostic: check if directory itself exists
+    // 診断のため、ディレクトリ自体が存在するかを確認する。
     const dirExists = existsSync(extractDir);
     throw new Error(
       `Could not find ${BRAND_CLI_BIN} binary in extracted archive. ` +
@@ -384,6 +432,9 @@ export function createNativeVersionStore(paths: NativePaths) {
    *
    * Aligned with Go `CleanupOldVersions()`.
    */
+  // 古いバージョンの実行ファイルを削除し、新しいものを N 件残す。
+  // 加えて、フェーズ 3 でインポートした SAFE_ROLLBACK_VERSION は必ず残す。
+  // Go の `CleanupOldVersions()` と動作をそろえる。
   async function cleanupOldVersions(
     binDir: string,
     keep: number,
@@ -395,6 +446,7 @@ export function createNativeVersionStore(paths: NativePaths) {
       const prefix = `${BRAND_CLI_BIN}-`;
 
       // Filter for versioned binaries
+      // バージョン付きの実行ファイルだけに絞る。
       const versionFiles: Array<{
         name: string;
         path: string;
@@ -413,16 +465,22 @@ export function createNativeVersionStore(paths: NativePaths) {
           }
         } catch {
           // skip unreadable entries
+          // 読めないエントリーは読み飛ばす。
         }
       }
 
       // Sort by semantic version, newest first (not mtime which can be unreliable
       // when files are copied or restored from backup).
+      // セマンティックバージョンで新しい順に並べる。コピーやバックアップから
+      // の復元で変わり得る mtime は使わない。
       versionFiles.sort((a, b) => compareVersions(b.version, a.version));
 
       // Remove beyond keep count, but never remove the active version that
       // the symlink currently points to — it may sort lower than expected
       // when a nightly/prerelease is installed over a higher-numbered beta.
+      // 保持件数を超えたものを削除するが、使用中のリンクが指すバージョンは
+      // 必ず残す。番号の大きなベータ版の上にナイトリー版やプレリリース版を
+      // 導入すると、使用中の版が想定より下に並ぶ場合があるため。
       const toRemove = versionFiles
         .slice(keep)
         .filter(
@@ -434,10 +492,12 @@ export function createNativeVersionStore(paths: NativePaths) {
           runLogger.debug(`[BinaryUpdater] Removed old version: ${file.name}`);
         } catch {
           // best-effort cleanup
+          // 可能な範囲で片付ける。
         }
       }
 
       // Also clean up Windows .old.* files
+      // Windows の .old.* ファイルも片付ける。
       if (process.platform === 'win32') {
         for (const entry of entries) {
           if (entry.includes('.old.')) {
@@ -445,18 +505,21 @@ export function createNativeVersionStore(paths: NativePaths) {
               await unlink(join(binDir, entry));
             } catch {
               // ignore
+              // 無視する
             }
           }
         }
       }
     } catch {
       // Cleanup is best-effort
+      // 後片付けは可能な範囲で行う。
     }
   }
 
   // ---------------------------------------------------------------------------
   // Auto-rollback helpers (aligned with Go cmd/install/install.go)
   // ---------------------------------------------------------------------------
+  // 自動ロールバックの補助関数（Go の cmd/install/install.go に合わせる）。
 
   /**
    * Rollback to the most recent previous version by switching the symlink.
@@ -465,6 +528,10 @@ export function createNativeVersionStore(paths: NativePaths) {
    *
    * Aligned with Go `rollbackToPreviousVersion()`.
    */
+  // シンボリックリンクを切り替え、直近の以前のバージョンに戻す。
+  // 候補をバージョンの降順に並べ、失敗したバージョン以外で
+  // 最初の実行ファイルを選ぶ。
+  // Go の `rollbackToPreviousVersion()` と動作をそろえる。
   async function rollbackToPreviousVersion(
     binDir: string,
     linkPath: string,
@@ -494,6 +561,7 @@ export function createNativeVersionStore(paths: NativePaths) {
       }
 
       // Sort by version descending, pick newest
+      // バージョンの降順に並べ、最新のものを選ぶ。
       candidates.sort((a, b) => compareVersions(b.version, a.version));
       const best = candidates[0];
 
@@ -511,25 +579,30 @@ export function createNativeVersionStore(paths: NativePaths) {
   // ---------------------------------------------------------------------------
   // Helpers
   // ---------------------------------------------------------------------------
+  // 補助関数
 
   /**
    * Determine archive extension from URL.
    */
+  // URL からアーカイブの拡張子を判定する。
   function getArchiveExtension(url: string): string {
     const lowerUrl = url.toLowerCase();
     if (lowerUrl.endsWith('.tar.gz')) return '.tar.gz';
     if (lowerUrl.endsWith('.tgz')) return '.tgz';
     if (lowerUrl.endsWith('.zip')) return '.zip';
     // Default to .tar.gz for unknown extensions
+    // 未知の拡張子は .tar.gz として扱う。
     return extname(url) || '.tar.gz';
   }
 
   /**
    * Ensure all required directories exist.
    */
+  // 必要なディレクトリをすべて用意する。
   async function ensureDirectories(): Promise<void> {
     await mkdir(BIN_DIR, { recursive: true });
     // Ensure symlink parent directory exists
+    // シンボリックリンクの親ディレクトリを用意する。
     const linkParent = join(LINK_PATH, '..');
     await mkdir(linkParent, { recursive: true });
   }
@@ -537,12 +610,14 @@ export function createNativeVersionStore(paths: NativePaths) {
   /**
    * Cleanup temporary download/extract files.
    */
+  // ダウンロードや展開に使った一時ファイルを片付ける。
   async function cleanupTemp(...paths: string[]): Promise<void> {
     for (const p of paths) {
       try {
         await rm(p, { recursive: true, force: true });
       } catch {
         // ignore
+        // 無視する
       }
     }
   }
@@ -551,6 +626,8 @@ export function createNativeVersionStore(paths: NativePaths) {
    * Parse version from a versioned binary filename.
    * e.g. "qwen-0.2.0" → "0.2.0"
    */
+  // バージョン付きの実行ファイル名からバージョンを取り出す。
+  // 例："qwen-0.2.0" → "0.2.0"。
   function parseVersionFromFilename(filename: string): string | null {
     const prefix = `${BRAND_CLI_BIN}-`;
     const name = basename(filename).replace(/\.(exe|bin)$/, '');
@@ -561,6 +638,7 @@ export function createNativeVersionStore(paths: NativePaths) {
   /**
    * Get the version that the current symlink/binary points to.
    */
+  // 現在のシンボリックリンクまたは実行ファイルが指しているバージョンを取得する。
   async function getActiveLinkedVersion(): Promise<string | null> {
     try {
       const target = await readlink(LINK_PATH);
@@ -579,6 +657,7 @@ export function createNativeVersionStore(paths: NativePaths) {
           return parseVersionFromFilename(target) ?? undefined;
       } else if (entry.isFile()) {
         // The entry can be a copy, so its filename carries no version.
+        // 起動用エントリーがコピーの場合、ファイル名にバージョンは含まれない。
         const { stdout } = await execFileAsync(LINK_PATH, ['--version'], {
           timeout: 10_000,
           maxBuffer: 64 * 1024,
@@ -588,6 +667,7 @@ export function createNativeVersionStore(paths: NativePaths) {
       }
     } catch {
       // An unreadable entry cannot establish rollback history.
+      // 起動用エントリーが読めなければ、ロールバック履歴の根拠にはできない。
     }
     return undefined;
   }
@@ -600,7 +680,7 @@ export function createNativeVersionStore(paths: NativePaths) {
         const path = join(BIN_DIR, entry);
         if ((await stat(path)).isFile()) return path;
       }
-    } catch { /* unavailable local version falls back to the selected artifact */ }
+    } catch { /* unavailable local version falls back to the selected artifact（ローカルの版を利用できなければ、選択した成果物を使う。） */ }
     return null;
   }
 

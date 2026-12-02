@@ -22,6 +22,15 @@ import static org.assertj.core.api.Assertions.assertThat;
  * parsimonious form stays green, and the artifact admits no distribution
  * that separates the two, so the incident's arm asymmetry stays an open
  * question this suite does not claim to answer.
+ *
+ * Broker なしで、コミット後の検査に使う統計の契約を確認する。実際の検査が採用するラウンド数と
+ * 同じ長さの合成データを対にし、#14197 の調査で確認した特性を検証する。全ラウンドに一様にコスト
+ * を加えると失敗する。一方ずつ別々のラウンドで同等のノイズによる停止が生じる対照は成功する。
+ * 片側の一部の大きな停止は、ラウンドごとの増分の p95 を動かしても、それだけで中央値や合否を決定
+ * しない。記録にある hubDeliveryP95Micros（有効 2040、無効 72）だけから、各ラウンドの値は一意に
+ * 復元できない。毎回その水準の遅延があった場合は後の検査が失敗するが、12 回だけが停止した説明
+ * でも同じ観測値になり、その場合は成功する。記録した成果物では二つを区別する分布が得られない
+ * ため、このテストでは実際の障害で両条件に差があった理由は未解決のままとする。
  */
 class EventTransportBrokerGateStatisticsTest {
     private static final int SAMPLES =
@@ -31,11 +40,14 @@ class EventTransportBrokerGateStatisticsTest {
     private static final long STALL_BUDGET =
             EventTransportBrokerGate.GROWTH_STALL_BUDGET_NANOS;
     // The recorded #14197 incident: hubDeliveryP95Micros {on: 2040, off: 72}.
+    // #14197 の記録値は hubDeliveryP95Micros がフラグ有効時に 2040、無効時に 72 である。
     private static final long INCIDENT_ON_NANOS = 2_040_740;
     private static final long INCIDENT_OFF_NANOS = 72_144;
     // The one-arm stall count at the p95 boundary: the p95 of SAMPLES
     // samples is the STALLS-th largest, so one fewer stall leaves it on the
     // floor.
+    // 一方の条件だけで起きる停止のうち、p95 の境界に相当する件数。SAMPLES 件の p95 は大きい方から
+    // STALLS 番目なので、停止が一つ少なければ p95 は最低水準のままである。
     private static final int STALLS =
             SAMPLES - (int) Math.ceil(SAMPLES * 0.95) + 1;
 
@@ -53,6 +65,9 @@ class EventTransportBrokerGateStatisticsTest {
         // form caught this shape too: the median trips because the
         // elevation is pervasive, and nothing here claims the recorded run
         // looked like this.
+        // 全ラウンドで両条件の値を実際の記録と同じ水準にする。廃止した各条件の p95 で比較する方式でも
+        // この分布は検出していた。ここでは全体が上昇しているため中央値で失敗する。実際の測定がこの分布だ
+        // ったと主張するものではない。
         List<Long> on = Collections.nCopies(SAMPLES, INCIDENT_ON_NANOS);
         List<Long> off = Collections.nCopies(SAMPLES, INCIDENT_OFF_NANOS);
 
@@ -106,6 +121,9 @@ class EventTransportBrokerGateStatisticsTest {
         // arm levels: STALLS one-arm stalls of SAMPLES samples is exactly
         // the p95 boundary — the p95 of the growth trips on it, the median
         // does not.
+        // #14197 の両条件の記録値を、少数の停止で説明する場合のラウンド別データ。SAMPLES 回のうち片側
+        // だけで STALLS 回停止するとちょうど p95 の境界に当たり、増分の p95 はしきい値を超える一方、
+        // 中央値は超えない。
         List<Long> on = new ArrayList<>(
                 Collections.nCopies(SAMPLES, INCIDENT_OFF_NANOS));
         List<Long> off = Collections.nCopies(SAMPLES, INCIDENT_OFF_NANOS);
@@ -137,6 +155,8 @@ class EventTransportBrokerGateStatisticsTest {
         // One over the frequency cap, all in one arm: the median stays on
         // the floor, so only the frequency bound can go red — remove it and
         // this case passes.
+        // 片側だけで頻度上限を 1 回超過する。中央値は最低水準のままなので、頻度制限だけが失敗を検出
+        // する。その制限を外すとこのケースは通ってしまう。
         List<Long> on = new ArrayList<>(Collections.nCopies(SAMPLES, 20_000L));
         List<Long> off = Collections.nCopies(SAMPLES, 20_000L);
         for (int index = 0; index < SAMPLES / 10 + 1; index++) {
@@ -159,6 +179,8 @@ class EventTransportBrokerGateStatisticsTest {
     void aRecurringMinorityBeyondTheStallBudgetGoesRed() {
         // Exactly at the frequency cap, so the count bound passes, and the
         // median stays on the floor: only the stall budget can go red.
+        // 頻度はちょうど上限で件数の条件を満たし、中央値も最低水準のままになる。失敗要因は停止時間の上限
+        // だけである。
         List<Long> on = new ArrayList<>(Collections.nCopies(SAMPLES, 20_000L));
         List<Long> off = Collections.nCopies(SAMPLES, 20_000L);
         for (int index = 0; index < SAMPLES / 10; index++) {
@@ -228,6 +250,7 @@ class EventTransportBrokerGateStatisticsTest {
 
         // A two-level list with exactly STALLS high samples separates the
         // p95 (and everything above it) from the p50.
+        // 高い値がちょうど STALLS 件ある二水準の一覧では、p95 以上と p50 が別の水準になる。
         List<Long> twoLevels =
                 new ArrayList<>(Collections.nCopies(SAMPLES, 20_000L));
         for (int index = 0; index < STALLS; index++) {

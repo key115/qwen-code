@@ -79,6 +79,7 @@ describe('useFolderTrust', () => {
     vi.useFakeTimers();
 
     // Default to interactive mode for tests
+    // テストでは既定で対話モードを使います。
     Object.defineProperty(process.stdout, 'isTTY', {
       value: true,
       configurable: true,
@@ -178,6 +179,7 @@ describe('useFolderTrust', () => {
     unmount();
 
     // A subsequent resume reads the same directory that the dialog persisted.
+    // 次回の再開時には、ダイアログで保存したのと同じディレクトリが読み込まれます。
     mockSettings.merged.permissions.trustDirectories = savedDirectories;
     const resumed = await renderHook(() =>
       useFolderTrust(mockSettings, mockConfig, onTrustChange, addItem),
@@ -283,7 +285,7 @@ describe('useFolderTrust', () => {
     mockedIsWorkspaceTrusted.mockReturnValue({
       isTrusted: false,
       source: 'file',
-    }); // Initially untrusted
+    }); // Initially untrusted（初期状態は信頼されていません。）
 
     const { result } = await renderHook(() =>
       useFolderTrust(mockSettings, mockConfig, onTrustChange, addItem),
@@ -321,7 +323,7 @@ describe('useFolderTrust', () => {
     });
 
     await waitFor(() => {
-      expect(result.current.isFolderTrustDialogOpen).toBe(false); // Dialog should close
+      expect(result.current.isFolderTrustDialogOpen).toBe(false); // Dialog should close（ダイアログが閉じるはずです。）
     });
   });
 

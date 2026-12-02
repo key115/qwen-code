@@ -66,10 +66,16 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  * transaction, renewals run on their own pool, v3 result polling backs off,
  * UNKNOWN observations carry a cooldown, a LOST reclaim drains the whole
  * generation, and a released worker that ignores SIGTERM is destroyed forcibly.
+ *
+ * issue #13183 のコード監査で見つかった事項の回帰テスト。解放の決定とアクティブな実行がないこと
+ * の検査を同じトランザクションでコミットすること、更新が専用プールで動くこと、v3 結果ポーリング
+ * が間隔を広げること、UNKNOWN の観測に再照会の抑制期間があること、LOST の回収が世代全体を
+ * ドレインすること、解放後も SIGTERM に従わないワーカーを強制終了することを確認する。
  */
 @org.junit.jupiter.api.Timeout(180)
 class Issue13183RegressionTest {
     // Shared with Issue13183AdversarialTest.
+    // Issue13183AdversarialTest と共有する。
     static final RuntimeScope SCOPE = new RuntimeScope("tenant",
             "workspace", "generation", "/workspace", "capability",
             "workspace");
@@ -78,6 +84,8 @@ class Issue13183RegressionTest {
                     Map.of("resourceId", "runtime-resource"));
     // destroy() is a SIGTERM on POSIX and an outright kill on Windows, so
     // only POSIX has a grace window that --ignore-term can survive.
+    // destroy() は POSIX では SIGTERM を送り、Windows では直ちに終了させる。そのため --ignore-term
+    // を指定したワーカーが猶予期間を生き延びるのは POSIX だけである。
     static final boolean DESTROY_IS_SIGTERM = !System
             .getProperty("os.name", "")
             .toLowerCase(Locale.ROOT).contains("windows");
@@ -88,6 +96,10 @@ class Issue13183RegressionTest {
      * transition takes the Session row lock admission also takes and
      * re-checks executions in the same transaction, so the gap is closed
      * for two Broker processes sharing one database.
+     *
+     * 指摘 1。別プロセスのスナップショット読み取りと解放遷移の間にコミットされた受付は、解放を阻止
+     * する必要がある。遷移側も受付と同じセッション行をロックし、同じトランザクション内で実行を再検査
+     * することで、共有データベース上の二つの Broker 間でもその間隙をなくす。
      */
     @Test
     void admissionBetweenCheckAndCasBlocksCrossProcessRelease() {
@@ -105,6 +117,8 @@ class Issue13183RegressionTest {
 
         // Process B: a second, independent repository stack over the same
         // database. The service's synchronized(context) does not span it.
+        // プロセス B は同じデータベース上に二つ目の独立したリポジトリ一式を持つ。サービスの
+        // synchronized(context) はその範囲まで保護しない。
         JdbcRuntimeBindingRepository bindingsB = new JdbcRuntimeBindingRepository(
                 dataSource, protector("race"));
         JdbcRuntimeSessionRepository sessionsB = new JdbcRuntimeSessionRepository(
@@ -116,15 +130,18 @@ class Issue13183RegressionTest {
 
         // B's snapshot, exactly as releaseSession reads it before the
         // transition.
+        // releaseSession が遷移前に読むのと同じ、B のスナップショット。
         RuntimeSessionRecord expected = sessionsB.findById(scope, sessionId);
         assertEquals(RuntimeSessionRecord.State.READY, expected.getState());
 
         // A admits an execution in the gap.
+        // この間に A が実行を受け付ける。
         ToolExecutionRecord admitted = fixture.prepare("racing");
         assertEquals(ToolExecutionRecord.State.PREPARED, admitted.getState());
 
         // B's transition re-checks executions under the Session row lock
         // and refuses.
+        // B の遷移はセッション行をロックした状態で実行を再検査し、解放を拒否する。
         RuntimeBrokerException busy = assertThrows(RuntimeBrokerException.class,
                 () -> bindingsB.beginSessionRelease(sessionsB, executionsB,
                         expected));
@@ -135,6 +152,7 @@ class Issue13183RegressionTest {
                 binding.getBindingId(), binding.getGeneration(), sessionId));
 
         // Reverse order: once B holds RELEASING, A's admission is refused.
+        // 逆の順序。B が RELEASING を保持した後は A の受付が拒否される。
         ToolExecutionRecord claimed = executionsA.claimDispatch(
                 admitted.getExecutionCallId(), "dispatcher",
                 Duration.ofMinutes(5));
@@ -154,6 +172,7 @@ class Issue13183RegressionTest {
 
         // A stale snapshot loses the CAS; the current RELEASING row is
         // handed back idempotently.
+        // 古いスナップショットでは CAS に失敗し、現在の RELEASING 行を冪等に返す。
         assertNull(bindingsB.beginSessionRelease(sessionsB, executionsB,
                 expected));
         RuntimeSessionRecord again = bindingsB.beginSessionRelease(sessionsB,
@@ -166,6 +185,9 @@ class Issue13183RegressionTest {
      * Dispatch lease renewals run on the dedicated renewal pool too, so one
      * stalled binding renewal does not starve them. The pool has two
      * threads, which bounds that to two simultaneous stalls and no more.
+     *
+     * ディスパッチリースも専用プールで更新するため、一つのバインディングの更新が止まっても処理
+     * できる。プールは 2 スレッドなので、同時に停滞しうるのは 2 件までである。
      */
     @Test
     void dispatchRenewalsRunOnTheRenewalPool() throws Exception {
@@ -219,6 +241,7 @@ class Issue13183RegressionTest {
                     runtime, "key", reference)
                     .toCompletableFuture().join();
             // The dispatch stays in flight, so its lease renewal ticks.
+            // ディスパッチは進行中のままなので、リースが定期的に更新される。
             service.startExecution("harness", runtime,
                     prepared.getExecutionCallId());
             await(() -> renewalThread.get() != null, Duration.ofSeconds(10));
@@ -235,6 +258,11 @@ class Issue13183RegressionTest {
      * renewal tick cancels itself once the service is closed, but a pool's
      * threads exit only on shutdown, so a deployment that rebuilds the
      * service would otherwise leak them per instance.
+     *
+     * close() は更新タスクをキャンセルするだけでなく、更新プール自体を停止しなければならない。
+     * サービス停止後に定期更新は自分をキャンセルするが、プールのスレッドが終了するのはシャットダウン
+     * 時だけである。停止しないと、サービスを作り直すデプロイ環境でインスタンスごとにスレッドが残って
+     * しまう。
      */
     @Test
     void closeStopsTheRenewalPool() throws Exception {
@@ -275,6 +303,7 @@ class Issue13183RegressionTest {
                     runtime, "key", reference).toCompletableFuture().join();
             // The dispatch stays in flight, so its lease renewal ticks and
             // the pool has a thread to shut down.
+            // ディスパッチを進行中に保つとリースの定期更新が動き、プールには停止対象のスレッドが存在する。
             service.startExecution("harness", runtime,
                     prepared.getExecutionCallId());
             await(() -> !startedThreadIds(before,
@@ -301,7 +330,7 @@ class Issue13183RegressionTest {
         return ids;
     }
 
-    /** The live threads with this name that were not there before. */
+    /** The live threads with this name that were not there before. （この名前で現在稼働しており、開始時には存在しなかったスレッド。） */
     private static Set<Long> startedThreadIds(Set<Long> before, String name) {
         Set<Long> live = liveThreadIds(name);
         live.removeAll(before);
@@ -313,6 +342,10 @@ class Issue13183RegressionTest {
      * bounded 100-row passes could drain must still be reclaimed in one
      * warm. The service loops the bounded passes under a renewed claim
      * instead of answering 503 runtime_broker_runtime_lost.
+     *
+     * 中規模クラスター。1 回 100 行の走査を 3 回行ってもドレインしきれない数のセッションを持つ LOST
+     * 世代でも、1 回の warm で回収する。503 runtime_broker_runtime_lost を返さず、サービスが操作権を
+     * 更新しながら上限付きの走査を繰り返す。
      */
     @Test
     void lostReclaimDrainsAWholeGeneration() throws Exception {
@@ -361,6 +394,9 @@ class Issue13183RegressionTest {
      * Finding 2: renewals run on their own pool, so one binding's stalled
      * renewal fences only that binding — an unrelated binding keeps
      * renewing and provisions.
+     *
+     * 指摘 2。更新は専用プールで行うため、あるバインディングの更新が止まってもそのバインディングだけ
+     * がフェンスされる。無関係なバインディングは更新とプロビジョニングを継続する。
      */
     @Test
     void stalledRenewalDoesNotFenceUnrelatedBinding() throws Exception {
@@ -394,6 +430,8 @@ class Issue13183RegressionTest {
                 .newSingleThreadScheduledExecutor();
         // Session isolation gives each Harness Session its own binding, so
         // the two warms exercise two independent claims.
+        // セッションを分離すると Harness セッションごとに専用のバインディングが割り当てられるため、2
+        // 回の warm が独立した 2 個の操作権を対象にする。
         RuntimeBrokerService service = new RuntimeBrokerService(
                 harnessId -> CompletableFuture.completedFuture(new RuntimeScope(
                         "tenant-scheduler", "workspace", "generation",
@@ -406,6 +444,8 @@ class Issue13183RegressionTest {
             // Binding one's renewal tick at T+1s parks one renewal-pool
             // thread for 6s; its own provisioning fences when its claim
             // lapses.
+            // 一つ目のバインディングでは時刻 T+1 秒の定期更新が更新プールの 1 スレッドを 6 秒待機させる。
+            // 操作権の失効時にそのバインディング自身のプロビジョニングがフェンスされる。
             CompletionStage<RuntimeBindingRecord> first = service.warm("one");
             assertTrue(stallEntered.await(5, TimeUnit.SECONDS),
                     "first renewal tick never entered the repository");
@@ -414,6 +454,8 @@ class Issue13183RegressionTest {
             Thread.sleep(300);
             // Binding two's ticks run on the other renewal thread: its
             // claim survives until its provisioning answers at T+8s.
+            // 二つ目のバインディングの定期更新はもう一方のスレッドで動き、T+8 秒にプロビジョニングが応答
+            // するまで操作権が維持される。
             CompletionStage<RuntimeBindingRecord> second = service.warm("two");
             assertEquals("runtime_provision_fenced", failureCode(first));
             assertEquals(RuntimeBindingRecord.State.READY, second
@@ -429,6 +471,9 @@ class Issue13183RegressionTest {
      * Finding 2 (lookupOnce): sequential UNKNOWN observations inside the
      * cooldown share the one worker lookup instead of fanning through; the
      * next observation after the cooldown asks the worker again.
+     *
+     * 指摘 2（lookupOnce）。抑制期間内に連続する UNKNOWN の観測は、ワーカーに毎回問い合わせず 1
+     * 回の照会結果を共有する。期間後の最初の観測で再び問い合わせる。
      */
     @Test
     void unknownObservationsCooldownAfterFirstLookup() throws Exception {
@@ -455,6 +500,9 @@ class Issue13183RegressionTest {
     /**
      * A lookup that failed (the Runtime was unreachable) cools the same
      * window: hammering a worker that cannot answer changes nothing.
+     *
+     * Runtime に到達できず照会が失敗した場合も、同じ期間は再照会を抑制する。応答できないワーカーを
+     * 繰り返し呼んでも結果は変わらない。
      */
     @Test
     void failedUnknownLookupCoolsDownLikeACompletedOne() throws Exception {
@@ -481,6 +529,10 @@ class Issue13183RegressionTest {
      * both refuse to downgrade one, so the cooldown must not cache one
      * either: the next observation asks the Runtime again instead of being
      * served a synthetic UNRESOLVED answer built out of the failure.
+     *
+     * Error は照会の応答ではない。引き継ぎ経路と HTTP 窓口はいずれも通常の失敗に読み替えないので、
+     * 抑制用のキャッシュにも保存しない。次の観測は、失敗から合成した UNRESOLVED を返す代わりに
+     * Runtime に再照会する。
      */
     @Test
     void anErrorDoesNotArmTheObservationCooldown() throws Exception {
@@ -496,6 +548,8 @@ class Issue13183RegressionTest {
             // Still inside the cooldown window: had the Error armed the
             // cache, this observation would be served from it and the worker
             // would never be asked again.
+            // まだ抑制期間内である。Error がキャッシュを有効にしていたら、この観測にはキャッシュが使われ、
+            // ワーカーには再照会されない。
             harness.transport.failStatusWithError = false;
             harness.service.observeExecution("harness", harness.runtime,
                     executionId).toCompletableFuture().join();
@@ -507,6 +561,8 @@ class Issue13183RegressionTest {
     /**
      * An explicit {@code reconcile=true} asks the Runtime every time, even
      * inside the automatic observation's cooldown window.
+     *
+     * reconcile=true の明示指定は、自動観測の再照会抑制期間内であっても毎回 Runtime に問い合わせる。
      */
     @Test
     void explicitReconcileBypassesTheCooldown() throws Exception {
@@ -536,6 +592,9 @@ class Issue13183RegressionTest {
      * A cached lookup whose own record already settled is replayed whole;
      * pairing its terminal answer with a caller's pre-settlement UNKNOWN
      * snapshot would report a settled execution as unknown.
+     *
+     * キャッシュ済み照会の記録がすでに確定していれば、その結果を記録ごと返す。終端の応答を呼び出し側
+     * の確定前の UNKNOWN スナップショットと組み合わせると、確定済み実行を不明として報告してしまう。
      */
     @Test
     void cooledObservationNeverPairsASettledAnswerWithAStaleRecord()
@@ -554,6 +613,7 @@ class Issue13183RegressionTest {
 
             // Observer A's lookup settles the execution and stamps the
             // cooldown.
+            // 観測者 A の照会で実行が確定し、再照会の抑制期間の開始時刻が記録される。
             harness.transport.statusResult = Map.of("state", "settled",
                     "result", Map.of("executionStatus", "success"));
             ExecutionReconciliation first = harness.service
@@ -573,6 +633,12 @@ class Issue13183RegressionTest {
             // the settled record's own version to pin the explicit
             // settled-cache branch anyway - it is what still holds the
             // invariant if that comparison is ever narrowed.
+            // 観測者 B は抑制期間中に確定前のスナップショットを持って来る。実際にはどちらのリポジトリでも
+            // ここで想定する組み合わせは生じない。どちらも期待値が終端状態の CAS を拒否し、常にバージョン
+            // を上げるため、確定済み記録は確定前のどのスナップショットよりも新しく、下のバージョン比較だけ
+            // でキャッシュが選ばれる。それでも確定済みキャッシュを扱う明示的な分岐を検証するため、B
+            // のスナップショットには確定済み記録と同じバージョンを付ける。比較条件が将来狭められても不変
+            // 条件を守るのはこの分岐である。
             ExecutionReconciliation second;
             executions.stale = unknownSnapshot.withVersion(
                     first.getRecord().getVersion());
@@ -596,6 +662,9 @@ class Issue13183RegressionTest {
      * While the cached record is still UNKNOWN, the replay serves the
      * fresher of the caller's snapshot and the lookup's own re-read — a
      * cancel landing between them must stay visible.
+     *
+     * キャッシュ上の記録がまだ UNKNOWN の場合、呼び出し側のスナップショットと、照会が読み直した記録
+     * のうち新しい方を返す。その間に入ったキャンセルを見失ってはならない。
      */
     @Test
     void cooledObservationServesTheFresherUnknownRecord() throws Exception {
@@ -607,6 +676,7 @@ class Issue13183RegressionTest {
                 new UnknownObservationHarness(dataSource, executions)) {
             String executionId = harness.prepared.getExecutionCallId();
             // B's snapshot predates the cancel.
+            // B のスナップショットはキャンセルより前のものである。
             ToolExecutionRecord preCancel =
                     real.findByExecutionCallId(executionId);
             assertTrue(!preCancel.isCancelRequested());
@@ -616,6 +686,7 @@ class Issue13183RegressionTest {
             assertTrue(cancelled.isCancelRequested());
 
             // A observes; the lookup's re-read carries the cancel.
+            // A が観測し、照会が読み直した記録にはキャンセルが反映される。
             ExecutionReconciliation first = harness.service
                     .observeExecution("harness", harness.runtime, executionId)
                     .toCompletableFuture().join();
@@ -624,6 +695,7 @@ class Issue13183RegressionTest {
             assertTrue(first.getRecord().isCancelRequested());
 
             // B arrives inside the cooldown holding the pre-cancel snapshot.
+            // B は抑制期間中にキャンセル前のスナップショットを持って到着する。
             ExecutionReconciliation second;
             executions.stale = preCancel;
             try {
@@ -646,6 +718,10 @@ class Issue13183RegressionTest {
      * lookup makes the caller's own re-read the fresher UNKNOWN record, so
      * the replay must serve that record with the cached worker answer
      * instead of serving the cache's older record.
+     *
+     * 同じ規則の逆の場合。キャッシュ済みの照会より後でキャンセルが入ると、呼び出し側が読み直した
+     * UNKNOWN 記録の方が新しくなる。キャッシュの古い記録ではなく、新しい記録とキャッシュしたワーカー
+     * 応答を組み合わせて返す必要がある。
      */
     @Test
     void cooledObservationServesACancelThatLandsAfterTheCachedLookup()
@@ -658,6 +734,7 @@ class Issue13183RegressionTest {
                 new UnknownObservationHarness(dataSource, executions)) {
             String executionId = harness.prepared.getExecutionCallId();
             // A observes first; the cached record carries no cancel.
+            // A が先に観測する。キャッシュした記録にはキャンセルがない。
             ExecutionReconciliation first = harness.service
                     .observeExecution("harness", harness.runtime, executionId)
                     .toCompletableFuture().join();
@@ -668,6 +745,8 @@ class Issue13183RegressionTest {
             // The cancel lands inside the cooldown, after that lookup. It
             // keeps the record UNKNOWN, so the replay cannot take the
             // settled-cache branch.
+            // その照会より後の抑制期間中にキャンセルが届く。記録は UNKNOWN のままなので、
+            // 確定済みキャッシュの分岐には入れない。
             ToolExecutionRecord current =
                     real.findByExecutionCallId(executionId);
             ToolExecutionRecord cancelled = real.requestCancel(executionId,
@@ -679,6 +758,8 @@ class Issue13183RegressionTest {
 
             // B observes with nothing injected: its own re-read is the
             // fresher record and must win over the cache.
+            // B はテスト用の割り込みを入れずに観測する。B 自身が読み直した記録の方が新しく、キャッシュより
+            // 優先される必要がある。
             ExecutionReconciliation second = harness.service
                     .observeExecution("harness", harness.runtime, executionId)
                     .toCompletableFuture().join();
@@ -692,7 +773,7 @@ class Issue13183RegressionTest {
         }
     }
 
-    /** Serves one pre-settlement snapshot to the next reader. */
+    /** Serves one pre-settlement snapshot to the next reader. （次の読み取り元に確定前のスナップショットを一つ返す。） */
     private static final class StaleReadExecutions
             extends DelegatingToolExecutionRepository {
         private volatile ToolExecutionRecord stale;
@@ -715,6 +796,10 @@ class Issue13183RegressionTest {
      * repository on the same DataSource, so a read-instrumenting double handed
      * to the service is unwrapped back to its JDBC delegate for those calls.
      * The service's own reads still go through the double.
+     *
+     * JDBC トランザクションの受付ガードは同じ DataSource の素の JDBC 実行リポジトリを必要とする。
+     * そこで、読み取りを観測するテストダブルをサービスに渡しても、これらの呼び出しでは内部の JDBC
+     * 委譲先を取り出して使う。サービス自身の読み取りは引き続きテストダブルを通る。
      */
     private static ToolExecutionRepository jdbcExecutions(
             ToolExecutionRepository executions) {
@@ -725,7 +810,9 @@ class Issue13183RegressionTest {
         return current;
     }
 
-    /** Unwraps read-instrumenting execution doubles for the JDBC guards. */
+    /** Unwraps read-instrumenting execution doubles for the JDBC guards.
+     * JDBC のガード用に、読み取りを観測する実行リポジトリのテストダブルから委譲先を取り出す。
+     */
     private static final class JdbcGuardBindings extends DelegatingBindingRepository {
         JdbcGuardBindings(RuntimeBindingRepository delegate) {
             super(delegate);
@@ -779,6 +866,9 @@ class Issue13183RegressionTest {
     /**
      * The cooldown is scoped per execution: a second UNKNOWN execution in
      * the same session is asked of the worker on its own first observation.
+     *
+     * 抑制期間は実行ごとに適用される。同じセッションでも別の UNKNOWN 実行なら、最初に観測した時点で
+     * ワーカーに問い合わせる。
      */
     @Test
     void cooldownIsScopedPerExecution() throws Exception {
@@ -790,11 +880,13 @@ class Issue13183RegressionTest {
             assertEquals(1, harness.transport.statusCalls.get());
             // A different execution is not covered by the first one's
             // cooldown.
+            // 最初の実行の抑制期間は他の実行に適用しない。
             assertEquals(409, observeUnknown(harness.server, client, second,
                     harness.runtime, 1).statusCode());
             assertEquals(2, harness.transport.statusCalls.get(),
                     "each execution's first observation asks the worker");
             // The first execution is still cooled.
+            // 最初の実行は引き続き再照会の抑制期間内である。
             assertEquals(409, observeUnknown(harness.server, client,
                     harness.prepared, harness.runtime, 2).statusCode());
             assertEquals(2, harness.transport.statusCalls.get());
@@ -805,6 +897,9 @@ class Issue13183RegressionTest {
      * The service's release path must reach the atomic transition: an
      * execution another process admits after the service's own pre-check
      * still blocks the release (issue #13183 item 1 through the service).
+     *
+     * サービスの解放経路はアトミックな遷移に達する必要がある。他のプロセスがサービス自身の事前検査
+     * 後に受け付けた実行も、解放を妨げなければならない（issue #13183 項目 1 のサービス経由の検証）。
      */
     @Test
     void serviceReleaseRejectsARacingCrossProcessAdmission() throws Exception {
@@ -814,6 +909,7 @@ class Issue13183RegressionTest {
         JdbcToolExecutionRepository executions = new JdbcToolExecutionRepository(
                 dataSource);
         // The second Broker process's stack, sharing the database.
+        // 同じデータベースを共有する、二つ目の Broker プロセスのリポジトリ一式。
         JdbcRuntimeBindingRepository bindingsB =
                 new JdbcRuntimeBindingRepository(dataSource,
                         protector("wiring"));
@@ -832,6 +928,8 @@ class Issue13183RegressionTest {
                 // The racing admission lands after the service's pre-check,
                 // committed by the other process before this transition's
                 // in-transaction re-check reads.
+                // 競合する受付はサービスの事前検査より後に起き、遷移側がトランザクション内で再検査する前に別
+                // プロセスでコミットされる。
                 bindingsB.admitExecution(sessionsB, executionsB,
                         ToolExecutionRecord.prepared("racing-execution",
                                 "racing-key", expected.getBindingId(),
@@ -873,6 +971,8 @@ class Issue13183RegressionTest {
             // The refused release must leave the session's release path
             // usable: a retry re-runs the transition and answers the same
             // 409 instead of replaying a half-set release slot.
+            // 解放が拒否された後も、そのセッションで再び解放を試せるようにする。再試行は半端に設定された
+            // 解放枠を再生せず、遷移処理をやり直して同じ 409 を返す。
             CompletionException retry = assertThrows(
                     CompletionException.class,
                     () -> service.release("harness", "wiring-session")
@@ -934,6 +1034,7 @@ class Issue13183RegressionTest {
                                     "promptId", "turn", "callId", "call",
                                     "argsDigest", "digest")));
             // The row an older peer persisted before its release failed.
+            // 古い実装の相手が、自身の解放に失敗する前に永続化した行。
             RuntimeSessionRecord releasing = sessions.compareAndSet(ready,
                     ready.withState(RuntimeSessionRecord.State.RELEASING,
                             Instant.now()));
@@ -954,6 +1055,8 @@ class Issue13183RegressionTest {
 
             // With nothing active left, the same retry completes. Cancelling
             // a never-dispatched execution settles it at once.
+            // アクティブな実行がなくなれば同じ再試行は完了する。一度もディスパッチしていない実行は
+            // キャンセルすると即座に確定する。
             ToolExecutionRecord live = executions.findByExecutionCallId(
                     "live-execution");
             assertNotNull(executions.requestCancel("live-execution",
@@ -975,6 +1078,11 @@ class Issue13183RegressionTest {
      * is the backoff, the upper bounds keep early polls prompt. The cap
      * itself is pinned deterministically below, so this test does not have
      * to wait for it.
+     *
+     * 指摘 2（v3 ポーリング）。結果のポーリング間隔は 100 ms を起点に指数的に広げ、期間全体で
+     * リポジトリ読み取り 2 回とワーカー呼び出し 1 回を毎秒 10 セットに固定しない。間隔の上下限を検証
+     * する。倍増で間隔を広げる一方、初期の照会は上限によって速やかに行える。最終的な上限そのものは下
+     * で計算値から検証するため、ここで実時間を待つ必要はない。
      */
     @Test
     void v3ResultPollingBacksOff() throws Exception {
@@ -1013,6 +1121,12 @@ class Issue13183RegressionTest {
      * every other attempt would restore the 10/s polling the backoff exists
      * to remove, and only an exact cap catches it — as does an unclamped
      * shift, which wraps negative at attempt 57.
+     *
+     * 上限を含む正確な再試行間隔。100 ms から倍増して 2 秒に達したら固定し、完了結果の検出が上限以上
+     * に遅れないようにする。実時間ではスケジューラーの揺れに左右され、2 秒と 2.5 秒の上限を区別でき
+     * ないので、計算結果を検証する。上限到達後は範囲でなく完全一致を要求する。1 回おきに 100 ms
+     * に戻る値も範囲内だが、それでは抑えたい毎秒 10 回のポーリングに戻ってしまう。
+     * 上限との完全一致ならこれも、上限を設けずシフトして 57 回目に負に回り込む場合も検出できる。
      */
     @Test
     void v3ResultPollingDelayDoublesToTheCap() {
@@ -1023,6 +1137,8 @@ class Issue13183RegressionTest {
                         .toList());
         // The window has a floor but no ceiling, so the attempt count is
         // unbounded; past the ramp every attempt must sit at the cap.
+        // 期間には下限だけがあり上限がないため、試行回数に上限はない。間隔が増加し終われば、それ以降の
+        // すべての試行で同じ上限値を維持する。
         IntStream.rangeClosed(8, 100_000).forEach(attempt -> assertEquals(
                 2_000L, com.alibaba.qwen.code.runtimebroker.service.BrokerServiceTestAccess.pollDelay(attempt),
                 "the backoff left the cap at attempt " + attempt));
@@ -1032,6 +1148,9 @@ class Issue13183RegressionTest {
      * The configured window bounds the polling: once it lapses, the
      * dispatch's result watch ends and the execution flips to UNKNOWN
      * instead of polling for the default half hour.
+     *
+     * ポーリングには設定済み期間の上限を適用する。期限を過ぎるとディスパッチの結果監視を終了し、
+     * 既定の 30 分間ポーリングを続けず、実行を UNKNOWN にする。
      */
     @Test
     void v3ResultWindowBoundsThePolling() throws Exception {
@@ -1054,6 +1173,10 @@ class Issue13183RegressionTest {
      * refuses it. In managed-agent-server a suffix-less override binds as
      * seconds, so the floor no longer catches a stale milliseconds-style
      * override there.
+     *
+     * 期間には下限を設ける。1 秒未満ではすべての v3 実行が気付かないうちに UNKNOWN になってしまう
+     * ため、構築時に拒否する。managed-agent-server の単位なし上書き値は秒として解釈されるので、
+     * 古いミリ秒指定のつもりで入力した値はこの下限では検出できない。
      */
     @Test
     void v3ResultWindowBelowTheFloorIsRefused() {
@@ -1066,6 +1189,10 @@ class Issue13183RegressionTest {
      * forcibly after the grace window instead of leaking. POSIX-only: on
      * Windows destroy() terminates outright, so {@code --ignore-term}
      * cannot wedge a worker and the escalation is unobservable.
+     *
+     * 中規模クラスター。解放後にも SIGTERM に応じないワーカーは、放置せず猶予期間後に強制終了する。
+     * POSIX 専用で、Windows の destroy() は直ちに終了させるため、--ignore-term でワーカーを停止不能
+     * にすることはできず、強制停止への切り替えも観測できない。
      */
     @Test
     @DisabledOnOs(OS.WINDOWS)
@@ -1099,6 +1226,10 @@ class Issue13183RegressionTest {
      * The same escalation runs from close() (a wedged worker that was never
      * released), not only from release(). POSIX-only, like the release arm
      * above: Windows has no SIGTERM for {@code --ignore-term} to swallow.
+     *
+     * release() だけでなく、まだ解放されていない応答不能のワーカーに対する close() からも同じ段階的
+     * な停止処理が動く。上の解放ケースと同じく POSIX 専用で、Windows には --ignore-term
+     * で無視できる SIGTERM がない。
      */
     @Test
     @DisabledOnOs(OS.WINDOWS)
@@ -1129,6 +1260,10 @@ class Issue13183RegressionTest {
      * close(), and returns the guard error one of them hit — null when the
      * race never reached the guard. The lingering-children check lives here
      * because it is the platform-independent half of the invariant.
+     *
+     * 応答不能のワーカーをプロビジョニングし、racing を対象とするプロビジョニングと close()
+     * を競合させ、いずれかが受けたガードのエラーを返す。ガードまで競合しなければ null。
+     * 子プロセスが残っていないことはプラットフォーム共通の不変条件なので、ここで検証する。
      */
     private static RuntimeBrokerException raceProvisionsAgainstClose(
             RuntimeProvisionRequest racing,
@@ -1145,10 +1280,14 @@ class Issue13183RegressionTest {
                         new HttpRuntimeTransport());
         // A plain (non-managed) request keeps the wedge provision's own
         // startup path out of the way.
+        // 応答不能なワーカーのプロビジョニング独自の起動処理が干渉しないよう、通常の非 Managed
+        // 要求を使う。
         RuntimeProvisionRequest plain = raceRequest();
         try {
             // A wedged worker stretches close()'s grace window, so the race
             // window is seconds wide instead of nanoseconds.
+            // 応答不能のワーカーによって close() の猶予期間が長くなり、競合を観測できる時間がナノ秒単位
+            // から秒単位になる。
             provisioner.provision(plain, ManagedContextProtocolTest.seed())
                     .toCompletableFuture().get(10, TimeUnit.SECONDS);
             Thread closer = new Thread(provisioner::close, "closer");
@@ -1164,6 +1303,8 @@ class Issue13183RegressionTest {
                 } catch (CompletionException failure) {
                     // Match the guard's exact message; a worker killed
                     // mid-handshake reports "closed before ready".
+                    // ガードのメッセージに完全一致することを確認する。ハンドシェイク中に終了したワーカーは
+                    // 「closed before ready」と報告する。
                     if (failure.getCause() instanceof RuntimeBrokerException broker
                             && "Managed Runtime provisioner is closed."
                                     .equals(broker.getMessage())) {
@@ -1181,6 +1322,8 @@ class Issue13183RegressionTest {
                             + " below would measure a live teardown");
             // Killed children linger as zombies until the JVM reaper runs, so
             // wait them out rather than snapshot once.
+            // 終了した子プロセスは JVM の回収処理が動くまでゾンビとして残る。1 回のスナップショットで判断
+            // せず回収を待つ。
             await(() -> {
                 Set<Long> lingering = ProcessTrees.childPids();
                 lingering.removeAll(before);
@@ -1192,11 +1335,13 @@ class Issue13183RegressionTest {
         } finally {
             // A throw anywhere above must not leave the wedged worker
             // alive for the rest of the surefire JVM.
+            // 上のどこで例外が出ても、応答不能のワーカーが Surefire の JVM の残りの実行期間ずっと生き残る
+            // ことがないようにする。
             provisioner.close();
         }
     }
 
-    /** The plain request the race fixture provisions with. */
+    /** The plain request the race fixture provisions with. （競合テストのフィクスチャがプロビジョニングに使う通常の要求。） */
     private static RuntimeProvisionRequest raceRequest() {
         return new RuntimeProvisionRequest(
                 new RuntimeScope("tenant-race", "workspace", "1", "/workspace",
@@ -1216,6 +1361,11 @@ class Issue13183RegressionTest {
      * {@code starting} inside the {@code lifecycle} lock that
      * {@code terminateAll()} also holds, so no teardown snapshot can fall
      * between the two, and nothing outside that lock can interleave there.
+     *
+     * プロビジョニングと close() が競合しても、終了済みのガードに拒否される場合と、その前に生成され
+     * て他とともに後始末される場合のどちらでもワーカーは残らない。生成と登録が不可分なのは構造で保証
+     * される。start() は terminateAll() と同じ lifecycle ロックの内側で生成と starting への登録を
+     * 行うので、その間に終了処理のスナップショットやロック外の処理が割り込むことはない。
      */
     @Test
     void provisionDuringCloseNeverOrphansAWorker() throws Exception {
@@ -1230,6 +1380,11 @@ class Issue13183RegressionTest {
      * exists where destroy() is a signal — elsewhere close() finishes in
      * milliseconds and the race cannot overlap the teardown at all, so this
      * reports as skipped rather than passing without exercising the guard.
+     *
+     * 同じ競合でガードによる拒否を検証する。close() 後に start() に到達したプロビジョニングには閉鎖
+     * 済みのメッセージを返す。観測には応答しないワーカーが close() を猶予期間内にとどめる必要が
+     * あり、これは destroy() がシグナルを送る環境に限られる。他の環境では数ミリ秒で close()
+     * が終わって終了処理と重ねられないため、ガードを検証せず合格とはせず、スキップとする。
      */
     @Test
     void provisionAfterCloseHitsTheTerminatedGuard() throws Exception {
@@ -1252,6 +1407,13 @@ class Issue13183RegressionTest {
      * turn fails either way — a managed-context provision failure blocks
      * recovery regardless of the flag — so what this pins is the refusal's
      * own message and its retryable flag.
+     *
+     * Managed コンテキスト用に例外型を変換しても同じ拒否を保つ必要がある。start() の catch
+     * は他の失敗をすべて再試行不可の「recovery is blocked」という 503 に変換する。単にプロビジョナー
+     * が閉じている場合まで変換すると、直接呼び出した利用側には回復がブロックされたと伝わる。
+     * サービス経由では、Managed コンテキストのプロビジョニング失敗はフラグによらず回復をブロックする
+     * ため、どちらでもターンは失敗する。ここで検証するのは拒否自身のメッセージと再試行可フラグで
+     * ある。
      */
     @Test
     void provisionRacingCloseStaysRetryableForManagedContext()
@@ -1300,7 +1462,7 @@ class Issue13183RegressionTest {
                 verifier, v3ResultWindow);
     }
 
-    /** Starts a v3 execution that never settles; the poll loop drives it. */
+    /** Starts a v3 execution that never settles; the poll loop drives it. （決着しない v3 の実行を開始し、ポーリングループで進める。） */
     private static ToolExecutionRecord startV3Execution(
             RuntimeBrokerService service) throws Exception {
         String payload = "{\"toolName\":\"run_shell_command\",\"input\":{\"command\":\"pwd\"}}";
@@ -1353,6 +1515,7 @@ class Issue13183RegressionTest {
     private static String failureCode(CompletionStage<?> stage)
             throws Exception {
         // Bounded: a regression that never answers must fail red, not hang.
+        // 待ち時間に上限を設け、応答しなくなる回帰があってもテストが停止せず失敗するようにする。
         java.util.concurrent.ExecutionException failure = assertThrows(
                 java.util.concurrent.ExecutionException.class,
                 () -> stage.toCompletableFuture().get(30,
@@ -1550,6 +1713,8 @@ class Issue13183RegressionTest {
             if (failStatusWithError) {
                 // Thrown, not returned, so it reaches the caller through
                 // safeStage's Error arm the way a broken JVM would.
+                // JVM 障害時と同様に safeStage の Error 分岐から呼び出し元に届くよう、値として返さず送出
+                // する。
                 throw new AssertionError("worker status blew up");
             }
             if (failStatus) {
@@ -1564,6 +1729,9 @@ class Issue13183RegressionTest {
     /**
      * One UNKNOWN execution behind a loopback HTTP face, with a mutable
      * service clock so the cooldown window can lapse without sleeping.
+     *
+     * ループバック HTTP の窓口の背後に UNKNOWN の実行を一つ用意する。サービスの時計を動かせるよう
+     * にし、実時間で待たずに照会抑制期間を終了させる。
      */
     static final class UnknownObservationHarness
             implements AutoCloseable {
@@ -1589,6 +1757,8 @@ class Issue13183RegressionTest {
                     new JdbcToolExecutionRepository(dataSource);
             // A read-instrumenting double stays the service's execution
             // repository; the JDBC admission guards see the raw delegate.
+            // サービスの実行リポジトリには読み取りを観測するテストダブルを使い、JDBC の受付ガードには内部
+            // の JDBC 委譲先を渡す。
             RuntimeBindingRepository bindings = stale == null ? jdbcBindings
                     : new JdbcGuardBindings(jdbcBindings);
             ToolExecutionRepository executions = stale == null ? rawExecutions
@@ -1616,7 +1786,7 @@ class Issue13183RegressionTest {
             prepared = prepareUnknown("key");
         }
 
-        /** Prepares another execution and drives it to UNKNOWN. */
+        /** Prepares another execution and drives it to UNKNOWN. （別の実行を準備し、UNKNOWN に移行させる。） */
         ToolExecutionRecord prepareUnknown(String idempotencyKey) {
             Map<String, Object> reference = Map.of("sessionId", runtime,
                     "promptId", "turn", "callId", "call", "capabilityDigest",
@@ -1630,6 +1800,8 @@ class Issue13183RegressionTest {
                     record.getExecutionCallId()).toCompletableFuture().join();
             // The dispatch answer was lost, so the record flips to UNKNOWN;
             // markUnknown runs inside the failed invocation's handle.
+            // ディスパッチの応答を失ったので記録が UNKNOWN になる。markUnknown は失敗した呼び出しの
+            // handle 内で動く。
             Instant giveUp = Instant.now().plusSeconds(5);
             while (service.getExecution("harness", runtime,
                     record.getExecutionCallId()).toCompletableFuture().join()
@@ -1686,6 +1858,8 @@ class Issue13183RegressionTest {
         // The test thread advances this while the service reads it from the
         // HTTP handler and the coordination scheduler, so the write has to be
         // published.
+        // テストスレッドで値を進め、サービスは HTTP ハンドラーと調整スケジューラーから読むため、
+        // 書き込んだ値が他スレッドから見える必要がある。
         private volatile Instant now = Instant.now();
 
         @Override

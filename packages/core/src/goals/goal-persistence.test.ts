@@ -132,6 +132,11 @@ describe('recoverGoalFromRecords', () => {
     // A restore projection reads candidates and carries their normalized
     // slice; a legacy goal_status card is neither, so it is never read or
     // carried for recovery.
+    //
+    // 日本語
+    // 復元用の変換は候補のレコードを読み取り、その正規化した部分を引き継ぎます。
+    // 旧形式の goal_status カードはどちらにも該当しないため、
+    // 復元のために読み取ったり持ち越したりしません。
     const legacyCard = record('legacy', {
       subtype: 'slash_command',
       systemPayload: {
@@ -176,6 +181,10 @@ describe('recoverGoalFromRecords', () => {
 
     // The Goal still restores, from an older transition than the newest on
     // the transcript: that is a silent rewind unless something names it.
+    //
+    // 日本語
+    // ゴールはトランスクリプトの最新より古い遷移から復元されます。
+    // これを明示する情報がなければ、気付かないうちに以前の状態へ戻ります。
     expect(selection).toEqual({
       recovery: { kind: 'v2', payload: ACTIVE_PAYLOAD },
       sourceUuid: 'state-1',
@@ -214,6 +223,10 @@ describe('recoverGoalFromRecords', () => {
     ]);
     // Nothing was stepped over to reach an older transition: the newest
     // record is the one reported, and the restore itself fails.
+    //
+    // 日本語
+    // 古い遷移を探すために、新しいレコードを飛ばしてはいません。
+    // 最新のレコードを報告し、復元自体は失敗します。
     expect(selection.recovery.kind).toBe('unsupported');
     expect(selection.sourceUuid).toBe('state-2');
     expect(warnings).toEqual([]);
@@ -265,6 +278,10 @@ describe('recoverGoalFromRecords', () => {
     (kind) => {
       // Builds before #7895 journaled goal_status cards, not state. They are
       // history: nothing is migrated from them, whatever the card says.
+      //
+      // 日本語
+      // #7895 より前のビルドが記録したのは goal_status カードであり、ゴール状態ではありません。
+      // カードは履歴なので、記載内容にかかわらず、何も移行しません。
       expect(
         recoverGoalFromRecords([
           record('legacy', {

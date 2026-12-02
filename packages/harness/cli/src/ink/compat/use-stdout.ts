@@ -24,6 +24,9 @@ import StdoutContext, { type Props } from './StdoutContext.js';
  *   - `write(data)` — helper to write a raw string to stdout while preserving
  *     Ink's output (equivalent to the ink original).
  */
+// useStdout() の互換実装。
+// 元の Ink は App が設定する StdoutContext を使うが、このエンジンはそれを提供しないため、プロバイダーがないと process.stdout に戻る互換コンテキストを読む。
+// 戻り値は Ink が描画に使う NodeJS.WriteStream の stdout と、描画内容を維持して生の文字列を書ける write(data)。
 const useStdout = (): Props => useContext(StdoutContext);
 
 export default useStdout;

@@ -68,7 +68,10 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-/** Opt-in loopback SSH acceptance using private keys, real bootstrap and real HTTP workers. */
+/** Opt-in loopback SSH acceptance using private keys, real bootstrap and real HTTP workers.
+ * 明示的に有効にしたときだけ行う、ループバック SSH の受け入れ試験。
+ * 秘密鍵、本物のブートストラップと HTTP ワーカーを使う。
+ */
 @DisabledOnOs(OS.WINDOWS)
 @EnabledIfSystemProperty(named = "qwen.ssh.interop", matches = "true")
 class SshRuntimeInteropTest {

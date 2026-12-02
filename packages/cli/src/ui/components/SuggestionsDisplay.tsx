@@ -117,10 +117,13 @@ export function SuggestionsDisplay({
   const showTabBar = (availableCategories?.length ?? 0) > 2;
 
   if (filteredSuggestions.length === 0) {
-    return null; // Don't render anything if there are no suggestions
+    return null; // Don't render anything if there are no suggestions（入力候補がなければ何も表示しない。）
   }
 
   // Calculate the visible slice based on scrollOffset
+  //
+  // 日本語
+  // scrollOffset を基に表示する範囲を求めます。
   const startIndex = scrollOffset;
   const endIndex = Math.min(
     scrollOffset + MAX_SUGGESTIONS_TO_SHOW,

@@ -47,6 +47,8 @@ public final class HostedShellLifecycleFixtureMain {
                     authentication.addUrlPatterns("/v1/agents/*", "/api/agent/web-shell/v1/*");
                     context.getBeanFactory().registerSingleton("l4Authentication", authentication);
                     // Object bytes must survive the Spring SIGKILL/restart recovery cut.
+                    // オブジェクトのバイト列は、Spring を SIGKILL して再起動する復旧区間を越えて保持されなけれ
+                    // ばならない。
                     var acl = new com.aliyun.oss.model.AccessControlList();
                     acl.setCannedACL(com.aliyun.oss.model.CannedAccessControlList.Private);
                     var oss = org.mockito.Mockito.mock(com.aliyun.oss.OSS.class, invocation -> switch (invocation.getMethod().getName()) {

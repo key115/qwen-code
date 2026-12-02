@@ -78,6 +78,8 @@ describe('resolveSpellcheckSettings', () => {
         user: { enabled: true, checker: 'hunspell', language: 'en_GB' },
         // A flag block that says nothing about `enabled` is still the block
         // that applies, so spell checking is off.
+        // フラグのブロックに `enabled` がなくても、そのブロック全体を
+        // 採用するため、スペルチェックは無効になる。
         flag: { checker: 'ispell' },
       }),
     );

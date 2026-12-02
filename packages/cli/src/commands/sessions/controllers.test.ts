@@ -74,6 +74,8 @@ beforeEach(() => {
   removePeerController.mockReset();
   // The handlers call process.exit on failure; intercept rather than
   // tear the worker down, and let the code after it run as it would.
+  // ハンドラーは失敗時に process.exit を呼ぶ。
+  // テストワーカー全体を終了させず、本来の流れで後続のコードを実行できるように、この呼び出しを捕捉する。
   vi.spyOn(process, 'exit').mockImplementation(((code?: number) => {
     exitCode = code;
     return undefined as never;
@@ -96,6 +98,8 @@ describe('controllers add', () => {
     expect(out).toContain('shown once');
     // Once as the bare token, once inside the example auth line — and
     // nowhere else, so a user who scrolls past cannot recover it.
+    // トークン単体と認証の記入例に1回ずつ表示する。
+    // それ以外には表示せず、表示を見過ごした人が後から取り出せないようにする。
     expect(out.split(TOKEN)).toHaveLength(3);
     expect(out).toContain(`{"msgV":1,"type":"auth","token":"${TOKEN}"}`);
     expect(exitCode).toBeUndefined();
@@ -138,6 +142,7 @@ describe('controllers add', () => {
       createdAt: created.createdAt,
     });
     // The stored hash is a credential's shadow; it is projected away.
+    // 保存したハッシュは認証情報から派生した値なので、出力項目から除く。
     expect(stdout[0]).not.toContain('tokenHash');
   });
 
@@ -204,6 +209,7 @@ describe('controllers list', () => {
     expect(stdout[1]).toContain('2026-09-05');
     expect(stdout.join('\n')).not.toContain('f'.repeat(64));
     // The label column is padded, so the CREATED cells line up.
+    // ラベル列を空白で埋め、CREATED の各セルの位置をそろえる。
     expect(stdout[1].indexOf('2026-09-05')).toBe(ID_COL + LABEL_COL);
   });
 
@@ -304,6 +310,8 @@ describe('controllers remove', () => {
     expect(out).toContain('Removed controller "voice bridge" (c_0123abcd).');
     // A credential file is normally read at startup; say that this one
     // is not, or the user will restart their sessions for nothing.
+    // 資格情報のファイルは起動時に読むのが一般的だが、このファイルはそうではない。
+    // 利用者が不要なセッション再起動をしないように明記する。
     expect(out).toContain('next connection');
     expect(exitCode).toBeUndefined();
   });

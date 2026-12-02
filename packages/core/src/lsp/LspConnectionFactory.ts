@@ -29,6 +29,9 @@ function trimTail(value: string, maxBytes: number): string {
  * callers must not excuse the second as they may the first. A reply that
  * carries no numeric code yields `undefined` here, which matches no code and
  * so keeps the caller's fail-closed behaviour.
+ *
+ * 日本語
+ * サーバーからの JSON-RPC のエラー応答です。メッセージの文面だけでは、サーバーがメソッドを実装していない場合（-32601）と、理解したリクエストが失敗した場合を区別できないため、数値の `code` を保持します。呼び出し元は前者を許容しても、後者を同じように扱ってはいけません。数値のコードがない応答では `undefined` となり、どのコードにも一致せず、呼び出し元が安全側に失敗する挙動を保ちます。
  */
 export class LspJsonRpcError extends Error {
   constructor(
@@ -92,6 +95,9 @@ class JsonRpcConnection {
       await this.sendRequest('shutdown', {});
     } catch (_error) {
       // Ignore shutdown errors – the server may already be gone.
+      //
+      // 日本語
+      // サーバーがすでに終了している場合があるため、シャットダウン時のエラーを無視します。
     } finally {
       this.end();
     }
@@ -181,6 +187,11 @@ class JsonRpcConnection {
     // Content-Length counts UTF-8 bytes, so framing must stay in bytes: a
     // string accumulator would compare UTF-16 code units against it and cut
     // multi-byte characters at the wrong offset.
+    //
+    // 日本語
+    // Content-Length は UTF-8 のバイト数なので、フレーム処理もバイト単位で行います。
+    // 文字列に蓄積すると UTF-16 のコード単位と比較することになり、
+    // 複数バイトの文字を誤った位置で切り分けます。
     this.buffer = Buffer.concat([this.buffer, chunk]);
 
     while (true) {
@@ -214,6 +225,9 @@ class JsonRpcConnection {
         this.routeMessage(message);
       } catch {
         // ignore malformed messages
+        //
+        // 日本語
+        // 形式が不正なメッセージは無視します。
       }
     }
   }
@@ -250,6 +264,9 @@ class JsonRpcConnection {
           handler(message);
         } catch {
           // ignore handler errors
+          //
+          // 日本語
+          // ハンドラー内のエラーは無視します。
         }
       }
     }

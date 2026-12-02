@@ -56,6 +56,8 @@ vi.mock('@qwen-code/qwen-code-core', () => ({
   },
   // Same behavior as the real helper; the command under test resolves the
   // usage-statistics env flag through it.
+  // 実際のヘルパーと同じ動作を再現する。
+  // テスト対象のコマンドはこれを介して利用統計用の環境変数を解釈する。
   parseBooleanEnvFlag: (value: string | undefined) =>
     value === undefined ? undefined : value === 'true' || value === '1',
 }));
@@ -99,6 +101,7 @@ describe('mcp reconnect command', () => {
       initialize: vi.fn().mockResolvedValue(undefined),
       // Default: nothing is skipped, so verification failures report the
       // generic connection message.
+      // 既定ではどれもスキップしないため、検証失敗には一般の接続メッセージを使う。
       getMcpServerUnavailableReason: vi.fn().mockReturnValue(undefined),
       isMcpServerDisabled: vi.fn().mockReturnValue(false),
       isMcpServerPendingApproval: vi.fn().mockReturnValue(false),
@@ -116,8 +119,12 @@ describe('mcp reconnect command', () => {
     // Discovery is best-effort and swallows connect errors, so the command
     // verifies the outcome through the status registry; default to a live
     // connection so success-path tests stay green.
+    // 検出処理は可能な範囲で続行し、接続エラーを外に出さないので、コマンドは状態レジストリで結果を確認する。
+    // 成功経路のテストに合わせ、既定では接続済みにする。
     mockGetMCPServerStatus.mockReturnValue('connected');
     // No recorded failure cause by default; failure-path tests opt in.
+    // 既定では失敗原因の記録はない。
+    // 失敗経路を調べるテストで必要なものを設定する。
     mockGetMCPServerLastError.mockReturnValue(undefined);
     mockedAssembleMcpServers.mockImplementation((servers) => servers ?? {});
     mockedIsWorkspaceTrusted.mockReturnValue({
@@ -283,6 +290,7 @@ describe('mcp reconnect command', () => {
       expect(mockProcessExit).toHaveBeenCalledWith(1);
       // The handler's `process.exit(1)` does not terminate stdio MCP servers
       // the failed attempt spawned; shutdown must run on the failure path too.
+      // ハンドラーが process.exit(1) を呼んでも、接続失敗時に起動した標準入出力 MCP サーバーは終了しないので、失敗時もシャットダウンする。
       expect(mockConfig.shutdown).toHaveBeenCalled();
     });
   });
@@ -319,6 +327,7 @@ describe('mcp reconnect command', () => {
         '✓ server-two: Reconnected successfully',
       );
       // All servers verified live → no failure exit.
+      // 全サーバーの接続を確認できたので、失敗終了しない。
       expect(mockProcessExit).not.toHaveBeenCalled();
     });
 
@@ -367,12 +376,15 @@ describe('mcp reconnect command', () => {
       // A partial failure must still exit non-zero so wrapper scripts
       // (`qwen mcp reconnect --all || alert`) can see it — matching the
       // single-server path, which exits 1 for the identical failure.
+      // 一部でも失敗すればゼロ以外で終了し、qwen mcp reconnect --all || alert のようなスクリプトが検出できるようにする。
+      // 同じ失敗なら単一サーバー指定でも終了コードは1。
       expect(mockWriteStderrLine).toHaveBeenCalledWith(
         'Failed to reconnect 1 of 2 configured server(s).',
       );
       expect(mockProcessExit).toHaveBeenCalledWith(1);
       // The process-scope note must print on the failure path too — that is
       // exactly when the user's running session still has broken tools.
+      // 失敗時こそ実行中のセッションではツールが使えないため、このプロセスに限る操作であることを失敗出力にも表示する。
       expect(mockWriteStdoutLine).toHaveBeenCalledWith(
         expect.stringContaining(
           'cannot refresh the MCP tools of an already-running Qwen Code session',
@@ -388,6 +400,8 @@ describe('mcp reconnect command', () => {
         // The command runs its own targeted `discoverToolsForServer`; the
         // background incremental pass would race `config.shutdown()` and
         // re-arm health-check timers that keep the process alive forever.
+        // このコマンドは対象を絞って discoverToolsForServer を実行する。
+        // バックグラウンドの増分検出が並行すると、config.shutdown() と競合してヘルスチェック用のタイマーを再設定し、プロセスが終了しなくなる。
         mockedLoadSettings.mockReturnValue({
           merged: {
             mcpServers: {
@@ -460,6 +474,8 @@ describe('mcp reconnect command', () => {
       // when the user's running session still has broken tools and might
       // read the exit-1 output as session-level state. `--all` already
       // prints the note on failure; pin the single-server path to match.
+      // 再接続に失敗したときは実行中のセッションでツールが使えず、終了コード1の出力がセッション全体の状態と誤解されやすい。
+      // 成功時だけでなく失敗時にも注意書きを表示し、すでにそうしている --all と単一サーバー指定の動作をそろえる。
       mockedLoadSettings.mockReturnValue({
         merged: {
           mcpServers: {
@@ -487,6 +503,8 @@ describe('mcp reconnect command', () => {
     // `discoverToolsForServer` swallows connect errors, so a bare "it
     // returned" is not proof the server is reachable. The command must
     // verify the live status instead of printing a false success.
+    // discoverToolsForServer は接続エラーを外に出さないため、処理から戻っただけでは疎通を確認できない。
+    // 誤った成功表示を出さないよう、実際の接続状態を検証する。
     it('reports failure when a single server never reached CONNECTED', async () => {
       mockedLoadSettings.mockReturnValue({
         merged: {
@@ -514,6 +532,8 @@ describe('mcp reconnect command', () => {
       );
       // Verification failure throws before the success output; shutdown must
       // still run or the spawned server is orphaned by `process.exit(1)`.
+      // 検証に失敗すると成功表示より先に例外が出る。
+      // process.exit(1) の後に起動済みサーバーだけが残らないよう、ここでもシャットダウンする。
       expect(mockConfig.shutdown).toHaveBeenCalled();
     });
 
@@ -554,6 +574,8 @@ describe('mcp reconnect command', () => {
       // client records the cause in the status registry before it is
       // swallowed. The failure output must carry it — a bare
       // "(status: disconnected)" sends debugging in no direction at all.
+      // 接続エラーは検出時に debugLogger に出るだけだが、それより先にクライアントが状態レジストリに原因を記録する。
+      // 「(status: disconnected)」だけでは原因を追えないので、失敗出力にその記録を載せる。
       mockedLoadSettings.mockReturnValue({
         merged: {
           mcpServers: {
@@ -606,6 +628,8 @@ describe('mcp reconnect command', () => {
     // never-seen servers to DISCONNECTED. Reporting those as failed
     // connection attempts would send debugging in the wrong direction —
     // the client never tried to connect.
+    // 検出は無効なサーバー、承認待ちのサーバー、信頼されていないフォルダーのサーバーを接続前にスキップする。
+    // 状態レジストリは未確認のサーバーを既定で DISCONNECTED とするが、実際には接続を試していないため、接続失敗と報告すると調査先を誤る。
     it.each([
       ['disabled', 'isMcpServerDisabled', 'server is disabled in settings'],
       [
@@ -690,6 +714,8 @@ describe('mcp reconnect command', () => {
       // Nothing was attempted-and-failed: no failure summary, exit 0. A
       // wrapper running `qwen mcp reconnect --all || alert` must not alert
       // on an intentional skip.
+      // 接続を試して失敗したサーバーはないので、失敗の要約を出さずに0で終了する。
+      // qwen mcp reconnect --all || alert を実行するスクリプトが、意図的なスキップで警報を出さないようにする。
       expect(mockWriteStderrLine).not.toHaveBeenCalled();
       expect(mockProcessExit).not.toHaveBeenCalled();
     });
@@ -720,6 +746,8 @@ describe('mcp reconnect command', () => {
         '- server-two: Skipped - server is pending approval (.mcp.json)',
       );
       // 1 attempted-and-failed of 2 configured — the skip is not counted.
+      // 設定した2台のうち接続を試して失敗したのは1台。
+      // スキップしたサーバーは数えない。
       expect(mockWriteStderrLine).toHaveBeenCalledWith(
         'Failed to reconnect 1 of 2 configured server(s).',
       );
@@ -731,6 +759,8 @@ describe('mcp reconnect command', () => {
       // `mcp.excluded` server, so pre-fix the skip was misattributed to a
       // per-server disabled flag that does not exist. The admission
       // classifier (`getMcpServerUnavailableReason`) must win.
+      // 実際の Config は mcp.excluded にあるサーバーにも isMcpServerDisabled で true を返す。
+      // 修正前は存在しない個別の無効化設定を理由としていたので、利用可否を判定する getMcpServerUnavailableReason の結果を優先する。
       mockedLoadSettings.mockReturnValue({
         merged: {
           mcpServers: {
@@ -757,6 +787,8 @@ describe('mcp reconnect command', () => {
       // A server the `mcp.allowed` list keeps out is a deliberate skip;
       // pre-fix it fell through every classifier branch and was reported
       // as a failed connection attempt (status: disconnected).
+      // mcp.allowed の対象外は意図的なスキップ。
+      // 修正前は理由を判別できず、接続を試して失敗したという状態（status: disconnected）を報告していた。
       mockedLoadSettings.mockReturnValue({
         merged: {
           mcpServers: {
@@ -807,6 +839,8 @@ describe('mcp reconnect command', () => {
       );
       // An intentional skip must not count toward the failure total —
       // otherwise one allow-list-blocked server forces exit 1 forever.
+      // 意図的にスキップしたサーバーは失敗件数に含めない。
+      // 含めると許可リストの対象外が1台あるだけで、常に終了コード1になる。
       expect(mockWriteStderrLine).not.toHaveBeenCalled();
       expect(mockProcessExit).not.toHaveBeenCalled();
     });
@@ -847,6 +881,8 @@ describe('mcp reconnect command', () => {
     // createMinimalConfig must carry the real workspace trust state so the
     // untrusted-skip branch is reachable and consistent with a normal
     // session's discovery gate, which skips MCP servers in untrusted folders.
+    // createMinimalConfig に実際のワークスペースの信頼状態を渡す。
+    // これで信頼されていない場合のスキップ処理が働き、そのフォルダーの MCP サーバーを検出しない通常のセッションと一致する。
     it('passes an untrusted workspace to the reconnect config', async () => {
       mockedLoadSettings.mockReturnValue({
         merged: {
@@ -903,6 +939,8 @@ describe('mcp reconnect command', () => {
     // into Config (loadCliConfig); without the same wiring here the command
     // would still reach a server the user disabled, or one kept off the
     // allow-list — connections a normal session would never attempt.
+    // 実際のセッションでは loadCliConfig が設定の mcp.allowed と mcp.excluded を Config に渡す。
+    // ここでも同じように渡さないと、通常のセッションが接続を試さない、明示的に除外されたサーバーや許可リストの対象外に接続してしまう。
     it('passes the settings excluded list so excluded servers stay skipped', async () => {
       mockedLoadSettings.mockReturnValue({
         merged: {
@@ -1007,6 +1045,8 @@ describe('mcp reconnect command', () => {
     // `usageStatisticsEnabled` to true, so `initialize()` flushes a
     // session_start event even for users who opted out, and the flush
     // bypasses the configured proxy.
+    // createMinimalConfig でも loadCliConfig と同じ優先順位で、利用統計は環境変数、設定、true の順、プロキシは settings.proxy、標準のプロキシ環境変数の順に決める。
+    // そうしないと一時 Config で usageStatisticsEnabled が既定の true になり、統計を無効にした人も initialize() で session_start が送られ、指定のプロキシも経由しない。
     afterEach(() => {
       vi.unstubAllEnvs();
     });

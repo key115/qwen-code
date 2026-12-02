@@ -15,6 +15,22 @@
 //! lookup first.
 //!
 //! Cleans up: terminates the launched pid before exit.
+//!
+//! `launch_app` の動作を参照実装と照合する。
+//!
+//! 安全な対象としてメモ帳をバックグラウンドで起動し、次の点を確かめる。
+//! - テキストの先頭が `"✅ Launched ... (pid <N>) in background."` と一致する。
+//! - structuredContent に `{pid, bundle_id, name, running, active, windows}` がある。
+//! - `active: false` は Swift 版のバックグラウンド起動で維持する条件。
+//! - `windows` 配列に少なくとも1件あるか、200 ms ごとに
+//! 5回再試行してもウィンドウが現れなければ `windows: []` になる。
+//!
+//! Windows 11 ではパッケージアプリの経路も試す。`bundle_id` で明示的に AUMID を渡せば、
+//! スタブではなく実際の UWP 版メモ帳の PID が返るはず。Windows 10 やパッケージ化さ
+//! れていないメモ帳用には、上の `notepad.exe` を使う従来のスモークテストを残す。現在は
+//! 単なる `name` の指定も先に AppsFolder を検索するため、Windows 11 では両方とも成功するはず。
+//!
+//! 後片付けとして、テストが終わる前に起動した PID を終了する。
 
 use std::io::{Read, Write};
 use std::time::{Duration, Instant};
@@ -50,6 +66,7 @@ fn main() {
     }
 
     // 1. Missing target error
+    // 1. 対象がない場合のエラー。
     let r0 = req(
         &mut pipe,
         r#"{"method":"call","name":"launch_app","args":{}}"#,
@@ -67,6 +84,7 @@ fn main() {
     println!("Missing-target err OK: {err0:?}");
 
     // 2. Launch Notepad
+    // 2. メモ帳を起動する。
     let resp = req(
         &mut pipe,
         r#"{"method":"call","name":"launch_app","args":{"name":"notepad.exe"}}"#,
@@ -124,12 +142,16 @@ fn main() {
     // bundle_id is either null (plain Win32 launch — Win10 / unpackaged
     // Notepad) or an AUMID string (Win11 — `notepad` resolved through
     // shell:AppsFolder to the packaged Notepad). Both are correct.
+    // bundle_id は、通常の Win32 起動（Windows 10 またはパッケージ化し
+    // ていないメモ帳）なら null。Windows 11 で `notepad` が shell:AppsFolder を
+    // 介してパッケージ版のメモ帳に解決された場合は AUMID 文字列。どちらも正しい。
     assert!(
         bundle_id.is_null() || bundle_id.as_str().map(|s| s.contains('!')).unwrap_or(false),
         "bundle_id must be null OR an AUMID (`pkg!app`); got {bundle_id}"
     );
 
     // Cleanup: kill notepad.
+    // 後片付けとしてメモ帳を終了する。
     std::process::Command::new("taskkill")
         .args(["/PID", &pid.to_string(), "/F"])
         .stdout(std::process::Stdio::null())
@@ -139,6 +161,8 @@ fn main() {
 
     // 3. AUMID path (Win11 only — skipped silently on Win10 since the
     //    AUMID won't be installed there).
+    // 3. AUMID の経路を確認する。Windows 11 専用で、AUMID が
+    // インストールされていない Windows 10 では何も表示せずスキップする。
     let aumid = "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App";
     let resp_aumid = req(
         &mut pipe,
@@ -153,6 +177,8 @@ fn main() {
     // Always reap the pid first — even if the bundle_id round-trip
     // check below fails, leaving Notepad running across runs would
     // pollute later parity invocations.
+    // PID は必ず先に回収する。以下の bundle_id の往復確認で失敗しても、
+    // メモ帳を起動したまま残すと、その後の互換性検証に影響するため。
     if let Some(p) = pid_aumid.filter(|p| *p > 0) {
         std::process::Command::new("taskkill")
             .args(["/PID", &p.to_string(), "/F"])
@@ -183,6 +209,12 @@ fn main() {
             // else — COM init failure, IApplicationActivationManager
             // broken, packaging metadata corrupt — is a real regression
             // that must surface, not be swallowed.
+            // structuredContent に bundle_id がなければ AUMID での起動がエラーを返した
+            // ことになる。デーモンはツールのエラーを {ok:false, error:"…"} に変換し、
+            // `result` フィールドを含めない。エラー文を調べ、Windows 10 やパッケージ版のメモ帳を
+            // 除いた Windows 11 などで「このホストには AUMID がインストールされていない」場合
+            // だけスキップする。COM の初期化失敗、IApplicationActivationManager の障害、
+            // パッケージメタデータの破損などは実際の回帰として報告する必要がある。
             let err_text = v_aumid
                 .pointer("/error")
                 .and_then(|e| e.as_str())
@@ -198,6 +230,10 @@ fn main() {
             // incorrect."). That HRESULT *is* the canonical sentinel for
             // "not installed" from ActivateApplication. Also accept the
             // human-readable substrings in case a wrapper rephrases.
+            // 現在のユーザーに AUMID が登録されていない場合、Windows は E_INVALIDARG
+            // （HRESULT 0x80070057、「The parameter is incorrect.」）を返す。
+            // ActivateApplication において未インストールを表す標準の判定値はこの HRESULT。
+            // ラッパーが言い換えた場合に備え、人が読める部分文字列の一致も認める。
             let looks_like_not_installed = err_lower.contains("not installed")
                 || err_lower.contains("not found")
                 || err_lower.contains("not registered")
@@ -208,6 +244,9 @@ fn main() {
             // sessions (services / SSH) fails fast with a descriptive
             // error rather than hanging. This is correct behavior, not a
             // regression — accept it the same way we accept "not installed".
+            // セッション 0 での早期終了。サービスや SSH などの非対話セッションで UWP を
+            // アクティブ化する場合、待ち続けず理由を示して失敗するのが
+            // 正しい。回帰ではないため、未インストールの場合と同様に扱う。
             let looks_like_session_0 =
                 err_lower.contains("interactive session") || err_lower.contains("session 0");
             assert!(

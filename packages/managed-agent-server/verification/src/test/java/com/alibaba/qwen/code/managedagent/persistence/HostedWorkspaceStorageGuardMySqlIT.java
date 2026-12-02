@@ -46,6 +46,7 @@ class HostedWorkspaceStorageGuardMySqlIT {
         Path root = Files.createDirectory(temporary.resolve("root")).toRealPath();
         Files.createDirectory(root.resolve("child"));
         // Keep initialized-root mtime distinct from birth time without relying on sleeps.
+        // 待機時間に頼らず、初期化済みルートの mtime を作成時刻と異なる値にする。
         Files.setLastModifiedTime(root, FileTime.fromMillis(1));
         String tenant = UUID.randomUUID().toString();
         String storage = "storage-" + UUID.randomUUID();

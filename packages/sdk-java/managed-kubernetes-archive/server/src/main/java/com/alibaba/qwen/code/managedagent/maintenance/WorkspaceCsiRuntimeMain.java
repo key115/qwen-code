@@ -35,7 +35,7 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 
-/** Explicit one-Session CSI operator; ordinary Spring and Hosted selectors remain closed. */
+/** Explicit one-Session CSI operator; ordinary Spring and Hosted selectors remain closed. （一つのセッションを明示して操作する CSI 運用者用コマンド。通常の Spring や Hosted の選択経路は引き続き閉じている。） */
 public final class WorkspaceCsiRuntimeMain {
     private WorkspaceCsiRuntimeMain() {
     }
@@ -139,7 +139,7 @@ public final class WorkspaceCsiRuntimeMain {
         }
     }
 
-    /** The repository graph {@code serve()} constructs; extracted so its pack-aware wiring is testable. */
+    /** The repository graph {@code serve()} constructs; extracted so its pack-aware wiring is testable. （serve() が構築するリポジトリ群の依存関係。パックから読み出すための接続関係をテストできるように切り出してある。） */
     public record CsiRuntimeGraph(JdbcRuntimeBindingRepository bindings, JdbcRuntimeSessionRepository sessions,
             WorkspaceCsiApplicationStore application, WorkspaceCsiRuntimeAccess access) {
     }
@@ -148,6 +148,11 @@ public final class WorkspaceCsiRuntimeMain {
      * Builds the serve() repository graph. When {@code objects} is non-null the binding repository,
      * application store and runtime access all resolve evicted journal bytes from the published pack;
      * when it is null every evicted read stays fail-closed. Mirrors the Spring broker wiring.
+     *
+     * serve() 用のリポジトリ群を組み立てる。objects が null でなければ、
+     * バインディング用リポジトリ、アプリケーションストア、ランタイムアクセスのいずれも、
+     * 削除済みのジャーナルのバイト列を公開済みのパックから取得する。null なら
+     * 削除済みデータの読み取りをすべて拒否する。Spring のブローカーの構成に合わせている。
      */
     public static CsiRuntimeGraph csiRuntimeGraph(javax.sql.DataSource source,
             org.springframework.jdbc.core.JdbcTemplate jdbc, DataSourceTransactionManager manager,

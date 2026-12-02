@@ -4,6 +4,14 @@
 //! identity comes from the [`BrowserPlatform`] adapter; CDP mechanics
 //! from [`super::engine`]. All structured outputs share the shape
 //! `{"status": "ok" | "refused", ...}`.
+//!
+//! ブラウザーの状態照会、準備、ナビゲーション、
+//! 入力、ページ自身が開くダイアログのためのツール。
+//!
+//! ここでスキーマ、アノテーション、厳密に対象を確認できなければ拒否する
+//! 動作を定義する。OS が持つ識別情報は [`BrowserPlatform`] アダプター、
+//! CDP 固有の仕組みは [`super::engine`] が提供する。すべての
+//! 構造化出力は `{"status": "ok" | "refused", ...}` という共通形式を使う。
 
 use std::sync::Arc;
 
@@ -27,6 +35,9 @@ use super::types::BindingQuality;
 /// Register the complete browser surface against one shared engine. Platform
 /// crates call this from their `register_all` after constructing the
 /// engine with their adapter.
+///
+/// ブラウザーツール一式を一つの共通エンジンに登録する。プラットフォーム別クレートは、
+/// アダプターを使ってエンジンを構築後、自身の `register_all` からこの関数を呼ぶ。
 pub fn register_browser_tools(engine: &Arc<BrowserEngine>, registry: &mut ToolRegistry) {
     registry.register(Box::new(GetBrowserStateTool::new(engine.clone())));
     registry.register(Box::new(BrowserPrepareTool::new(engine.clone())));
@@ -40,8 +51,12 @@ pub fn register_browser_tools(engine: &Arc<BrowserEngine>, registry: &mut ToolRe
 }
 
 // ── Shared helpers ───────────────────────────────────────────────────────────
+// 共通の補助関数。
 
 /// The public caller session id, falling back to the daemon's internal mirror.
+///
+/// 呼び出し元の公開セッション ID。指定がなければ
+/// デーモン内部に保持した対応する ID を使う。
 fn session_of(args: &Value) -> String {
     args.opt_str("session")
         .or_else(|| args.opt_str("_session_id"))
@@ -50,6 +65,10 @@ fn session_of(args: &Value) -> String {
 
 /// Target/ref minting requires an explicit (non-default) session so the
 /// capability namespace has a real owner whose end event cleans it up.
+///
+/// ターゲットや参照の発行には、明示的に指定した既定以外の
+/// セッションを必要とする。権限の名前空間の所有者を確定し、その
+/// セッションの終了イベントで後片付けできるようにするためである。
 fn require_explicit_session(args: &Value) -> Result<String, ToolResult> {
     let sid = session_of(args);
     if sid.is_empty() || sid == "default" {
@@ -233,6 +252,7 @@ fn with_tab_screenshot(mut result: ToolResult, screenshot: BrowserTabScreenshot)
 }
 
 // ── get_browser_state ────────────────────────────────────────────────────────
+// ブラウザーの状態を取得する get_browser_state。
 
 pub struct GetBrowserStateTool {
     def: ToolDef,
@@ -331,6 +351,7 @@ impl Tool for GetBrowserStateTool {
 
     async fn invoke(&self, args: Value) -> ToolResult {
         // Snapshot mode: target_id (+ tab_id) — uses existing capabilities.
+        // スナップショットモードでは target_id と任意の tab_id を指定し、既存の権限を使う。
         if let Some(target_id) = args.opt_str("target_id") {
             let session = match require_explicit_session(&args) {
                 Ok(s) => s,
@@ -509,6 +530,7 @@ impl Tool for GetBrowserStateTool {
         }
 
         // Bind mode: pid + window_id.
+        // バインドモードでは pid と window_id を指定する。
         let pid = match args.require_i64("pid") {
             Ok(v) => v,
             Err(e) => return e,
@@ -571,6 +593,7 @@ impl Tool for GetBrowserStateTool {
 }
 
 // ── browser_prepare ──────────────────────────────────────────────────────────
+// ブラウザーを準備する browser_prepare。
 
 pub struct BrowserPrepareTool {
     def: ToolDef,
@@ -699,6 +722,7 @@ impl Tool for BrowserPrepareTool {
                     "action": outcome.action,
                     "message": outcome.message,
                     // The ws_url itself stays internal; expose only proof metadata.
+                    // ws_url 自体は内部に留め、外部には確認の根拠となるメタデータだけを公開する。
                     "endpoint_ownership": outcome.endpoint.map(|e| e.ownership),
                     "prepared_pid": outcome.prepared_pid,
                     "side_effects": outcome.side_effects,
@@ -711,6 +735,7 @@ impl Tool for BrowserPrepareTool {
 }
 
 // ── browser_navigate ─────────────────────────────────────────────────────────
+// ブラウザーのページを移動する browser_navigate。
 
 pub struct BrowserNavigateTool {
     def: ToolDef,
@@ -829,6 +854,7 @@ impl Tool for BrowserNavigateTool {
                     return ToolResult::error(format!("navigation failed: {err_text}"));
                 }
                 // Refs die with the old document.
+                // 元の文書が失効すると、その参照も失効する。
                 self.engine
                     .store
                     .invalidate_tab_snapshots(&session, &target_id, &tab_id);
@@ -846,6 +872,7 @@ impl Tool for BrowserNavigateTool {
 }
 
 // ── browser_click ────────────────────────────────────────────────────────────
+// ブラウザー上でクリックする browser_click。
 
 pub struct BrowserClickTool {
     def: ToolDef,
@@ -961,6 +988,8 @@ impl Tool for BrowserClickTool {
 
         // Resolve the ref BEFORE revalidation? No — revalidate first so a
         // stale binding refuses before we touch the page at all.
+        // 参照を解決する前に再検証を行う。バインディングが
+        // 古ければ、ページに一切触れる前に拒否するためである。
         let _mutation = match self
             .engine
             .lock_mutation(&session, &target_id, &tab_id)
@@ -1002,6 +1031,8 @@ impl Tool for BrowserClickTool {
 
         // Ref path: re-prove the ref's frame/document identity and get
         // the session (tab or contained OOPIF child) its node lives in.
+        // 参照を使う経路では、フレームと文書の識別情報を再確認し、ノードの
+        // 属するセッション（タブ自身か、その配下の OOPIF の子）を取得する。
         let (backend_node_id, frame_kind, cdp_session) = match &ext_ref {
             Some(r) => {
                 let entry = match self
@@ -1046,6 +1077,7 @@ impl Tool for BrowserClickTool {
         let cdp = cdp_session.as_str();
 
         // dom_event route: explicit opt-in only.
+        // dom_event の経路は明示的に選択した場合に限る。
         if route == "dom_event" {
             let backend = backend_node_id.expect("checked above");
             let resolved = match conn
@@ -1081,6 +1113,8 @@ impl Tool for BrowserClickTool {
             };
             // Cursor feedback is best-effort and visual-only. A missing box
             // must not turn a valid DOM-event action into a refusal.
+            // カーソル表示は可能な範囲で行う視覚的なフィードバックに限られる。
+            // 境界が得られなくても、有効な DOM イベント操作を拒否してはならない。
             let _ = conn
                 .call(
                     Some(cdp),
@@ -1144,9 +1178,11 @@ impl Tool for BrowserClickTool {
         }
 
         // Trusted route: resolve a click point, then Input.dispatchMouseEvent.
+        // 信頼された入力経路では、クリック位置を解決してから Input.dispatchMouseEvent を呼ぶ。
         let (x, y) = match (backend_node_id, coords) {
             (Some(backend), _) => {
                 // Best effort scroll-into-view; ignore failure (older Chromium).
+                // 対象が見える位置まで可能な範囲でスクロールする。古い Chromium で失敗しても無視する。
                 let _ = conn
                     .call(
                         Some(cdp),
@@ -1246,6 +1282,8 @@ impl Tool for BrowserClickTool {
         if let Some(error) = delivery_error {
             // Trusted input is the contract; we never silently fall back to
             // synthetic events. Focus emulation has already been unwound.
+            // 契約上、信頼された入力を用い、合成イベントへ暗黙に切り替えることは
+            // ない。ここに来るまでにフォーカスのエミュレーションは元に戻してある。
             return BrowserRefusal::new(
                 BrowserRefusalCode::BrowserInputTrustUnavailable,
                 format!(
@@ -1279,6 +1317,8 @@ impl Tool for BrowserClickTool {
 }
 
 /// Center of the content quad from a `DOM.getBoxModel` result.
+///
+/// `DOM.getBoxModel` の結果に含まれる、コンテンツ領域を表す四角形の中心。
 fn quad_center(box_model: &Value) -> Option<(f64, f64)> {
     let quad = box_model.get("model")?.get("content")?.as_array()?;
     if quad.len() < 8 {
@@ -1294,11 +1334,16 @@ fn quad_center(box_model: &Value) -> Option<(f64, f64)> {
 }
 
 // ── browser_type ─────────────────────────────────────────────────────────────
+// ブラウザーでテキスト入力を行う browser_type。
 
 /// Editability check evaluated ON the ref's node (`this`), so focus is
 /// verified against the node's own root — Document or ShadowRoot — and
 /// behaves the same in the main frame, composed shadow DOM,
 /// same-process iframes, and OOPIF child documents.
+///
+/// 編集可能かどうかは、参照先のノードそのもの（`this`）に対して調べる。ノード自身の
+/// ルート（Document または ShadowRoot）を基準にフォーカスを検証するため、メインフレーム、
+/// 合成されたシャドウ DOM、同一プロセスの iframe、OOPIF の子文書で同様に動作する。
 const EDITABLE_AND_FOCUSED_CHECK: &str = "function() { \
     const root = this.getRootNode(); \
     const active = ('activeElement' in root) ? root.activeElement : null; \
@@ -1322,6 +1367,10 @@ const FOCUS_EMULATION_READY_CHECK: &str = "function() { \
 // is not a shape we know how to select. Selection is the only clearing path
 // that keeps input semantics intact: assigning `value` directly would skip the
 // beforeinput/input events that frameworks bind their state to.
+// 次に挿入するテキストが追記でなく置換になるよう、要素の内容全体を選択する。
+// 選択した文字数を返し、選択方法が不明な種類のノードなら -1 を返す。入力時の
+// 動作を保って既存の内容を消せるのは選択を使う方法だけで、`value` に直接代入すると
+// フレームワークが状態の更新に利用する beforeinput と input のイベントが発生しなくなる。
 const SELECT_ALL_IN_ELEMENT: &str = "function() { \
     if (this.tagName === 'INPUT' || this.tagName === 'TEXTAREA') { \
         const value = this.value || ''; \
@@ -1352,6 +1401,13 @@ const SELECT_ALL_IN_ELEMENT: &str = "function() { \
 /// to *set* a field that already holds text — a caller who tries ends up with
 /// the old and the new value concatenated. Both delivery paths replace the
 /// current selection, so selecting everything first turns "insert" into "set".
+///
+/// 要素の内容すべてを選択範囲に含める。
+///
+/// `browser_type` は `Input.insertText` と信頼されたキー入力の経路で配送し、
+/// どちらもキャレットの位置に挿入する。明示的に選択しなければ、すでにテキストを
+/// 含むフィールドの値を設定できず、新しい値は古い値の後ろにつながる。どちらの経路も
+/// 現在の選択部分は置換するため、あらかじめ全選択すれば、挿入操作で値全体を設定できる。
 async fn select_all_in_element(
     conn: &CdpConnection,
     cdp: &str,
@@ -1382,6 +1438,12 @@ async fn select_all_in_element(
 /// Selection alone is not durable in a fully occluded window: without focus
 /// emulation Chromium can accept `Input.insertText` while discarding the
 /// selection, silently turning replacement back into append.
+///
+/// 非アクティブなタブで、Chromium の信頼された入力に必要なフォーカス状態を確立する。
+///
+/// 完全に隠れたウィンドウでは、選択を設定するだけでは維持できない。
+/// フォーカスのエミュレーションなしでは、Chromium が `Input.insertText` を
+/// 受け付けても選択を取り消し、置換のつもりの操作が暗黙の追記に戻ることがある。
 async fn enter_focus_emulation(
     conn: &CdpConnection,
     cdp: &str,
@@ -1598,6 +1660,8 @@ impl Tool for BrowserTypeTool {
         }
         // Re-prove the ref's frame identity; typing routes to the frame's
         // own session (tab, or the contained OOPIF child session).
+        // 参照が属するフレームを再確認する。入力はそのフレーム自身の
+        // セッション（タブか、その配下の OOPIF 子セッション）に送る。
         let cdp_session = match self
             .engine
             .frame_session_for_mutation(&session, &target_id, &tab_id, &validated, &entry.frame)
@@ -1627,6 +1691,9 @@ impl Tool for BrowserTypeTool {
         // ref's own node so it works identically for the main document,
         // shadow roots (getRootNode().activeElement), same-process
         // iframes, and OOPIF child documents.
+        // フレームとシャドウ DOM を考慮して編集可能かを確かめる。参照先のノードそのもの
+        // に対して評価するため、メイン文書、シャドウルート（getRootNode().activeElement）、
+        // 同一プロセスの iframe、OOPIF の子文書で同様に動作する。
         let object_id = match conn
             .call(
                 Some(cdp),
@@ -1675,6 +1742,8 @@ impl Tool for BrowserTypeTool {
 
         // Give the recording a visual target before text delivery. Keep this
         // best-effort: editability/input semantics never depend on the overlay.
+        // テキストを届ける前に、記録に表示できる視覚的な目標を与える。オーバーレイは
+        // 可能な範囲で表示し、編集可否や入力の挙動がそれに依存することはない。
         let _ = conn
             .call(
                 Some(cdp),
@@ -1740,6 +1809,9 @@ impl Tool for BrowserTypeTool {
             // An empty insertText is a no-op, so "clear the field" needs an
             // explicit deletion of the selection we just made. Delete keeps the
             // same event path as typing; it is not a value assignment.
+            // 空の insertText は何も変更しない。フィールドを空にするには、
+            // 直前に選択した内容を明示的に削除する必要がある。Delete は通常の
+            // テキスト入力と同じイベント経路を通り、値への直接代入にはならない。
             let mut call = if replace && text.is_empty() {
                 if replaced_chars == 0 {
                     Ok(json!({}))
@@ -1869,6 +1941,9 @@ impl Tool for BrowserTypeTool {
             // Chromium acknowledges focus emulation before every renderer's
             // trusted-input path is ready. Edge on Linux can otherwise drop
             // the first one or two characters while still returning success.
+            // Chromium はすべてのレンダラーの信頼された入力経路が使えるようになる前に、
+            // フォーカスのエミュレーションを有効にした旨を返す。Linux の Edge では、
+            // これを考慮しないと成功を返しながら最初の1～2文字を取りこぼすことがある。
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             if let Err(error) = conn
                 .call(
@@ -1894,12 +1969,15 @@ impl Tool for BrowserTypeTool {
             // Select AFTER the last DOM.focus above: re-focusing a node drops
             // the selection again, so selecting any earlier would silently
             // degrade replace=true back to append.
+            // 上で最後に DOM.focus を呼んだ後に選択する。ノードへフォーカスを移し直すと
+            // 選択が解除されるので、先に選択してしまうと replace=true が実際には追記になる。
             if replace {
                 match select_all_in_element(conn, cdp, &object_id).await {
                     Ok(n) => replaced_chars = n,
                     Err(detail) => {
                         // Leave focus emulation the way we found it, exactly as
                         // the other early returns in this branch do.
+                        // この分岐のほかの早期 return と同様に、フォーカスのエミュレーションを元の状態に戻す。
                         let _ = conn
                             .call(
                                 Some(cdp),
@@ -1920,6 +1998,8 @@ impl Tool for BrowserTypeTool {
             // No characters to type means the selection has to go away by
             // itself; the loop below would leave the old content selected but
             // present, and "cleared" would be a false report.
+            // 入力する文字が一つもない場合には、選択範囲を別途削除する必要がある。後続の
+            // ループだけでは古い内容が選択されたまま残り、「消去した」という報告が誤りになる。
             if replace && text.is_empty() && replaced_chars > 0 {
                 for phase in ["keyDown", "keyUp"] {
                     if let Err(error) = conn
@@ -2018,6 +2098,9 @@ impl Tool for BrowserTypeTool {
                 // Report what was displaced, not just what was sent: a caller
                 // that asked to replace needs to distinguish "set an empty
                 // field" from "overwrote something" without re-reading the page.
+                // 送った内容だけでなく、置き換えた内容についても報告する。置換を
+                // 要求した呼び出し元は、ページを読み直さずに、空だったフィールドを
+                // 設定したのか、既存の内容を上書きしたのかを区別する必要がある。
                 "replace": replace,
                 "replaced_chars": replaced_chars,
             })),
@@ -2038,6 +2121,7 @@ impl Tool for BrowserTypeTool {
 }
 
 // ── browser_dialog ──────────────────────────────────────────────────────────
+// ブラウザーページのダイアログを扱う browser_dialog。
 
 pub struct BrowserDialogTool {
     def: ToolDef,
@@ -2167,6 +2251,8 @@ impl Tool for BrowserDialogTool {
         if conn.dialog_state(cdp_target_id).is_none() && !conn.has_dialog_session(cdp_target_id) {
             // Register before Page.enable so an opening event delivered before
             // the command reply is still attributed to the exact target.
+            // Page.enable の前に登録し、コマンドの応答より先に届いたダイアログの
+            // 開始イベントも、指定されたターゲットに正しく対応付ける。
             conn.register_dialog_session(cdp_session, cdp_target_id);
             if let Err(error) = conn.call(Some(cdp_session), "Page.enable", json!({})).await {
                 if conn.dialog_state(cdp_target_id).is_none() {
@@ -2252,6 +2338,7 @@ impl Tool for BrowserDialogTool {
 }
 
 // ── browser_set_input_files ─────────────────────────────────────────────────
+// ファイル入力を設定する browser_set_input_files。
 
 pub struct BrowserSetInputFilesTool {
     def: ToolDef,
@@ -2459,6 +2546,10 @@ mod tests {
     /// Minimal adapter: pid 1 is a CDP-capable browser with no endpoint
     /// (setup required); pid 2 is not a browser; pid 3 is Safari-like
     /// (browser, no CDP). Prepare requires consent.
+    ///
+    /// 最小限のテスト用アダプター。PID 1 は CDP に対応するがエンドポイントが
+    /// なく、セットアップが必要なブラウザー。PID 2 はブラウザー以外、
+    /// PID 3 は Safari に似た CDP 非対応のブラウザーである。準備には同意が必要。
     struct MockPlatform;
 
     #[async_trait]
@@ -2645,6 +2736,8 @@ mod tests {
         }
         // Every browser mutation can affect web or browser state outside the
         // client, even when the immediate delivery route is local CDP.
+        // ブラウザーでの変更は、直近の配送経路がローカルの CDP であっても、
+        // クライアントの外にある Web またはブラウザーの状態に影響し得る。
         for def in [
             BrowserPrepareTool::new(e.clone()).def().clone(),
             BrowserNavigateTool::new(e.clone()).def().clone(),
@@ -2917,6 +3010,7 @@ mod tests {
 
         let e = engine();
         // Seed a heuristic binding directly into the store.
+        // 推定に基づくバインディングをストアへ直接設定する。
         let mut tabs = HashMap::new();
         let tab_id = e.store.mint_tab_id();
         tabs.insert(
@@ -2989,6 +3083,7 @@ mod tests {
             },
         );
         // Bound fingerprint has start_time 999; MockPlatform now reports 1.
+        // バインド時に記録した識別情報の start_time は 999 だが、現在 MockPlatform は 1 を返す。
         let target_id = e.store.mint_target(
             "run-1",
             crate::browser::store::TargetRecord {

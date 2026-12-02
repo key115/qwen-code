@@ -72,6 +72,11 @@ public final class NativeStorageIdentityReader implements StorageIdentityReader 
         // mtime is the directory's content clock, not its identity: a child-entry
         // write during the probe must not fail verification. linuxBirthTime still
         // consumes the snapshot's lastModifiedTime above.
+        //
+        // 日本語
+        // mtime はディレクトリ内容の更新時刻であって識別情報ではない。
+        // 確認中に子エントリが更新されても検証を失敗させない。linuxBirthTime は
+        // 上のスナップショットの lastModifiedTime を引き続き使用する。
         Map<String, Object> identityAttributes = new HashMap<>(attributes);
         identityAttributes.remove("lastModifiedTime");
         if (!identityAttributes.equals(Files.readAttributes(root,
@@ -88,6 +93,10 @@ public final class NativeStorageIdentityReader implements StorageIdentityReader 
         }
         // A marker write can share the birth clock tick. Confirm the exact root,
         // rather than treating the JDK's possible mtime fallback as birth evidence.
+        //
+        // 日本語
+        // マーカーの書き込みと生成時刻が時計の同じ刻みに入ることがある。JDK が代替値と
+        // して返し得る mtime を生成時刻の証拠にせず、対象のルートそのものを確認する。
         ProcessBuilder builder = new ProcessBuilder("/usr/bin/stat", "-c", "%d|%i|%w", "--", root.toString())
                 .redirectError(ProcessBuilder.Redirect.DISCARD);
         builder.environment().put("LC_ALL", "C");
@@ -133,6 +142,9 @@ public final class NativeStorageIdentityReader implements StorageIdentityReader 
 
     public static String verifiedBirthTime(FileTime creation, FileTime modified) throws IOException {
         // OpenJDK 21 substitutes mtime or epoch when Linux does not provide birth time.
+        //
+        // 日本語
+        // Linux が生成時刻を提供しない場合、OpenJDK 21 は mtime またはエポックを代わりに返す。
         if (creation.compareTo(FileTime.fromMillis(0)) <= 0 || creation.equals(modified)) {
             throw new IOException("Workspace birth time is unavailable or ambiguous");
         }

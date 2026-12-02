@@ -46,6 +46,7 @@ function withDiagnostics(
 }
 
 /** Keep the CLI entry point while Resource owns the file transaction. */
+// CLI の入口を維持し、ファイルトランザクションの管理は Resource に任せる。
 export function mutateSettingsFile(
   logicalPath: string,
   mutation: SettingsFileMutation,

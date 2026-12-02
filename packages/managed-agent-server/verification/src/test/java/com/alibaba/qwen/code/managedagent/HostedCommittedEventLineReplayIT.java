@@ -22,6 +22,13 @@ import static org.assertj.core.api.Assertions.assertThat;
  * fixture (an empty checkpoint.committed, a scope-less activation subject,
  * a short activation or intent payload, an empty input.accepted) fails
  * here while the Java suites report green.
+ *
+ * コミット用のフィクスチャーは、種別ごとのペイロードスキーマを独自に再構成せず、設計上コミット
+ * 検査が受け付ける行を生成する。ずれを判定できるのは規則の実装元である TypeScript の読み取り側
+ * だけである。Node とリポジトリの tsx を利用できる Hosted のテストで、組み立てたイベントを実際の
+ * 読み取り側に再生する。これにより空の checkpoint.committed、スコープのない activation の対象、
+ * 短すぎる activation または intent のペイロード、空の input.accepted といった旧フィクスチャーに
+ * 戻っても、Java のテストが通る一方でこの検査は失敗する。
  */
 class HostedCommittedEventLineReplayIT {
     private static final ObjectMapper JSON = new ObjectMapper();
@@ -44,6 +51,8 @@ class HostedCommittedEventLineReplayIT {
 
     // The Hosted*IT classes share one fork, budgeted by each case's
     // ceiling; the reader replay below waits at most 120 s.
+    // Hosted*IT は一つのフォークを共有し、各ケースの上限をもとに時間を配分する。下の読み取り側の再生は
+    // 最大 120 秒待つ。
     @Test
     @Timeout(180)
     void readerAcceptsTheCommittedEventShapes() throws Exception {
@@ -65,6 +74,7 @@ class HostedCommittedEventLineReplayIT {
         events.add(TurnEventLines.inputAcceptedEvent("tenant-store",
                 "workspace-store", "session-store"));
         // The byte-budget test's dense delta, at the reader's text cap.
+        // バイト数上限テスト用の、読み取り側のテキスト上限に達する密な差分。
         events.add(TurnEventLines.messageDeltaEvent("tenant-store",
                 "workspace-store", "budget-session", 1, "a".repeat(
                         TurnEventLines.MAX_DELTA_TEXT_BYTES)));

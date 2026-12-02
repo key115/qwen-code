@@ -77,7 +77,9 @@ import static com.alibaba.qwen.code.runtimebroker.service.RuntimeBrokerSupport.s
 import static com.alibaba.qwen.code.runtimebroker.service.RuntimeBrokerSupport.unavailable;
 import static com.alibaba.qwen.code.runtimebroker.service.RuntimeBrokerSupport.unwrap;
 
-/** Repository-backed orchestration for the private Managed Runtime contract. */
+/** Repository-backed orchestration for the private Managed Runtime contract.
+ * 内部向け Managed Runtime 契約の各処理を、リポジトリに保存した状態に基づいて調整する。
+ */
 public final class RuntimeBrokerService implements AutoCloseable, RuntimeBrokerOperations {
     /**
      * Floor for {@code v3ResultWindow}: refuses sub-second durations. The
@@ -88,6 +90,12 @@ public final class RuntimeBrokerService implements AutoCloseable, RuntimeBrokerO
      * Boot's millisecond default instead; this module performs no config
      * binding and runs no startup sweep, so such callers must validate
      * their own window.
+     *
+     * v3ResultWindow の下限。1 秒未満の期間は拒否する。managed-agent-server のプロパティには
+     * DurationUnit(SECONDS) が指定され、単位なしの上書き値は秒として解釈される。起動時の検査でも単位
+     * なしの数値に警告するため、常に単位の接尾辞を指定する。この注釈を持たずに独自の Duration
+     * 設定をバインドする利用側では、Spring Boot の既定単位であるミリ秒になる。このモジュールは設定の
+     * バインドも起動時の検査も行わないため、そのような利用側は自分で期間を検証する必要がある。
      */
     public static final Duration MIN_V3_RESULT_WINDOW = Duration.ofSeconds(1);
     private static final Duration DEFAULT_V3_RESULT_WINDOW =
@@ -137,6 +145,14 @@ public final class RuntimeBrokerService implements AutoCloseable, RuntimeBrokerO
      * "Latest" is the greatest READY binding id across the whole
      * traversal — the page a row lands on says nothing, and
      * {@code generation} is not consulted for the choice.
+     *
+     * H4b。Harness セッションが現在使用する実際の Runtime バインディング。子の結果を中継する処理と
+     * 連鎖的なクローズ処理は、これを使って子セッションの Runtime の識別情報と世代を確認する。Hosted
+     * のツールターンを構築するときに warm() がバインディングを作成するため、ツールセッションを一度も
+     * 取得せず完了した子にも存在する。応答対象は READY 行だけである。ドレイン済み、消失、回復中、
+     * 解放済みのバインディングでは、固定すべき稼働中の Runtime がすでに手元にない。
+     * 「最新」は走査全体で READY なバインディング ID が最大のものを指す。どのページにあったかも
+     * generation も選択には使わない。
      */
     public RuntimeBindingRecord findLatestBindingByHarnessSession(
             String tenantId, String harnessSessionId) {
@@ -150,6 +166,12 @@ public final class RuntimeBrokerService implements AutoCloseable, RuntimeBrokerO
      * once dispatched (and names the identity that dispatch committed),
      * while it can never warm a retry, so the repair-for-warmth read
      * above stays READY-only.
+     *
+     * 状態を問わず、Harness セッションの最も新しいバインディング行を返す。証拠を読む用途、
+     * すなわち連鎖的なクローズ処理での起動済みの確認と、その修復処理でのディスパッチ識別情報の取得に
+     * 限る。RELEASED や LOST の行も子がかつてディスパッチされた証拠となり、そこでコミットした識別
+     * 情報を示す。ただし再試行用に Runtime を準備する根拠にはならないので、上の修復用の準備状況照会
+     * では READY のみを対象とする。
      */
     public RuntimeBindingRecord findLatestBindingByHarnessSessionAnyState(
             String tenantId, String harnessSessionId) {
@@ -252,6 +274,9 @@ public final class RuntimeBrokerService implements AutoCloseable, RuntimeBrokerO
             // stale milliseconds-style override passes as that many
             // seconds. Refuse values below a floor no intended
             // configuration lands under.
+            // managed-agent-server の単位なし上書き値は秒として解釈されるため、この下限で拒否されるのは 1
+            // 秒未満の値だけである。古いミリ秒指定のつもりで単位なしの数を渡すと、その秒数として通る。
+            // 想定した設定値が決して下回らない値を下限として、それ未満を拒否する。
             throw new IllegalArgumentException(
                     "v3ResultWindow must be at least "
                             + MIN_V3_RESULT_WINDOW);
@@ -448,6 +473,9 @@ public final class RuntimeBrokerService implements AutoCloseable, RuntimeBrokerO
                 // keyed by the full placement request. Like the session scan, an
                 // identity-free probe only resolves a READY, undrained owner and
                 // never provisions one.
+                // 共有バインディングには走査に使える分離キーがなく、スロットのキーは配置要求全体から決める。
+                // セッションの走査と同じく、識別情報を指定しない照会は READY でドレインされていない所有者
+                // だけを解決し、新たな所有者のプロビジョニングは行わない。
                 RuntimeBindingRecord active = bindingRepository.findActive(provisionRequest(scope, harnessId));
                 if (active == null || active.getState() != RuntimeBindingRecord.State.READY || active.isDrainRequested()) {
                     throw conflict("managed_extension_owner_unavailable", "The original extension Runtime is unavailable or ambiguous.");
@@ -557,12 +585,18 @@ public final class RuntimeBrokerService implements AutoCloseable, RuntimeBrokerO
         return bindingRegistry.runtimeProvisionerKind(record);
     }
 
-    /** Lets Harnesses park MCP owners; only a deployment that reclaims them may call this. */
+    /** Lets Harnesses park MCP owners; only a deployment that reclaims them may call this.
+     * Harness が MCP 所有者を待機状態に置けるようにする。待機中の所有者を回収するデプロイ環境で
+     * のみ呼び出せる。
+     */
     public void enableMcpParking() {
         mcpParking = true;
     }
 
-    /** External storage has one holder, so a parked owner would exclude every rival. */
+    /** External storage has one holder, so a parked owner would exclude every rival.
+     * 外部ストレージの保有者は一人に限られるため、所有者が待機したままでは他の候補がすべて締め出さ
+     * れる。
+     */
     public boolean mcpParkable(RuntimeSessionRecord record) {
         RuntimeBindingRecord binding = mcpParking ? bindingRepository.findById(record.getBindingId()) : null;
         return binding != null && binding.getRequest().isManagedContext()
@@ -603,6 +637,8 @@ public final class RuntimeBrokerService implements AutoCloseable, RuntimeBrokerO
     // Connections close before the mount is handed back, so a stdio server
     // never writes to storage it no longer holds. A successor's acquire
     // replaces this claim, which makes the handback refuse.
+    // マウントを返す前に接続を閉じるので、stdio サーバーがすでに手放したストレージに書き込むことは
+    // ない。後継の取得処理がこの操作権を置き換えると、古い操作権による返却は拒否される。
     private CompletionStage<Boolean> reclaimParkedMcp(SessionContext context, BooleanSupplier parked) {
         String claim = UUID.randomUUID().toString();
         String previous;
@@ -618,6 +654,10 @@ public final class RuntimeBrokerService implements AutoCloseable, RuntimeBrokerO
         // nothing else does), then a row still active refuses BEFORE the
         // transport closes any connection, so a live run keeps its stdio
         // servers and its storage.
+        // バックグラウンド処理は終了するまでマウントを所有する。観測だけを行う走査で、すでに終了した実行
+        // を確定する。観測機能がない場合、他にこれを行う処理はない。その後もアクティブな行があれば、
+        // 通信層が接続を 1 本でも閉じる前に拒否するので、稼働中の実行は stdio サーバーとストレージを維持
+        // できる。
         CompletionStage<Boolean> reclaimed = !parked.getAsBoolean()
                 ? CompletableFuture.completedFuture(false)
                 : safeStage(() -> executionRecovery.settleUnprovenBackgroundRows(context, false)).thenCompose(swept ->
@@ -659,6 +699,11 @@ public final class RuntimeBrokerService implements AutoCloseable, RuntimeBrokerO
      * the same identity supersedes it, so a stale mount handback can never
      * free the mount of a turn that re-drove this Session. A mount handed
      * back earlier is claimed again here, never left to fail every tool.
+     *
+     * Runtime セッションを取得し、後で releaseMount に渡す必要がある操作権として mountClaimId
+     * を記録する。同じ識別情報を後から取得すると操作権が置き換わるため、古い操作権で、このセッション
+     * を再駆動したターンのマウントを返却することはできない。以前返却したマウントはここで再び確保し、
+     * すべてのツールが失敗する状態のままにしない。
      */
     public CompletionStage<RuntimeSessionRecord> acquire(String harnessSessionId, String runtimeSessionId,
             String turnKind, RuntimeLifecycleAuthority authority, String mountClaimId) {
@@ -690,6 +735,9 @@ public final class RuntimeBrokerService implements AutoCloseable, RuntimeBrokerO
         // A Runtime Session this process does not hold yet admits new work
         // (ensureBinding can provision a Runtime), so it takes the admission
         // resolve like warm; release and reconcile stay off the fence.
+        // このプロセスがまだ保持していない Runtime セッションの取得は、新たな処理の受付に当たる。
+        // ensureBinding で Runtime をプロビジョニングする可能性があるため、warm と同様に受付時の解決経路
+        // を通る。解放と照合はこのフェンスの対象外である。
         return resolveScope(harnessId, true, authority).thenCompose(scope -> {
             RuntimeSession session = new RuntimeSession(harnessId,
                     runtimeId, turnKind, scope);
@@ -756,6 +804,10 @@ public final class RuntimeBrokerService implements AutoCloseable, RuntimeBrokerO
     // tool and recovery control would answer workspace_busy. The claim is
     // holder-conditioned, so a mount still held is left as it is and one a
     // rival took answers the retryable busy refusal.
+    // 回復がブロックされたターンはすでにマウントを返却している場合がある（#13800）。
+    // 同じ識別情報を再取得するセッションにはマウントが必要で、なければどのツールや回復操作も
+    // workspace_busy になる。要求は保持者に応じて処理するので、引き続き保持していればそのままとし、
+    // 競合相手が取得していれば再試行可能な使用中の拒否を返す。
     private CompletionStage<RuntimeSessionRecord> reclaimMount(SessionContext context,
             RuntimeSessionRecord record) {
         return safeStage(() -> transport.reclaimMount(context.lease(), context.session()))
@@ -836,6 +888,10 @@ public final class RuntimeBrokerService implements AutoCloseable, RuntimeBrokerO
                     // the Runtime Session from releasing while the watch may
                     // run, so the watch's own turn finishing during an
                     // auto-stop answers held, never busy (#13896).
+                    // Monitor の制御操作は走査時の状態照会と同じくフェンスなしで動く。監視が動いている可能性が
+                    // ある間に Runtime セッションの解放を防ぐのは、制御用のフェンスではなく監視の保持行で
+                    // ある。そのため自動停止中に監視を開始したターンが終了した場合、使用中ではなく保持中と応答
+                    // する（#13896）。
                     boolean fenced = watch == null;
                     context.lock();
                     try {
@@ -873,6 +929,8 @@ public final class RuntimeBrokerService implements AutoCloseable, RuntimeBrokerO
                         // The worker's exit evidence ends the watch's hold
                         // here, as the sweep's own answer would: a Harness
                         // auto-stop releases the row without a close (#13896).
+                        // 走査自体による応答と同じく、ワーカーから得た終了の証拠で監視の保持をここで終了する。
+                        // Harness の自動停止で、クローズを待たずに行を解放できる（#13896）。
                         result = result.thenApply(view -> {
                             if (view instanceof Map<?, ?> answer
                                     && "exited".equals(answer.get("state"))) {
@@ -895,6 +953,11 @@ public final class RuntimeBrokerService implements AutoCloseable, RuntimeBrokerO
      * {@code targetOperationId} the call the worker derived its unit from.
      * Another Session's watch, a row of another family or a mismatched pair
      * is refused with the protocol's own shape before the worker sees it.
+     *
+     * クライアントからの Monitor 制御は、この Runtime セッション自身の監視を一つ指定する。
+     * operationId はその監視を開始した実行で、targetOperationId はワーカーが監視単位を導き出した元の
+     * 呼び出しである。他のセッションの監視、種別が異なる行、対応が一致しない組を指定した要求は、
+     * ワーカーに渡す前にプロトコルで定めた形式で拒否する。
      */
     private ToolExecutionRecord requireMonitorWatch(SessionContext context,
             Map<String, Object> operation) {
@@ -903,6 +966,9 @@ public final class RuntimeBrokerService implements AutoCloseable, RuntimeBrokerO
         // Every hold row passed the ledger's id bounds on the way in, so an
         // id that cannot (a NUL, or too long once suffixed) names no watch:
         // it gets the protocol's refusal, not the ledger's (#13896).
+        // すべての保持行の ID は登録時に台帳の境界条件を満たしている。その条件を満たせない ID（NUL
+        // を含む場合や接尾辞を付けると長すぎる場合）はどの監視も指さないため、台帳ではなくプロトコルの
+        // 拒否を返す（#13896）。
         ToolExecutionRecord watch;
         try {
             watch = executionRepository.findByExecutionCallId(
@@ -975,7 +1041,9 @@ public final class RuntimeBrokerService implements AutoCloseable, RuntimeBrokerO
         return terminalHolds.markPtyEstablished(harnessSessionId, terminalId);
     }
 
-    /** A v3 reservation keeps the raw payload digest distinct from canonical input. */
+    /** A v3 reservation keeps the raw payload digest distinct from canonical input.
+     * v3 の予約では、正規化した入力と生のペイロードのダイジェストを区別する。
+     */
     public CompletionStage<ToolExecutionRecord> prepareExecution(
             String harnessSessionId, String runtimeSessionId,
             String idempotencyKey, Map<String, Object> reference,
@@ -1053,6 +1121,9 @@ public final class RuntimeBrokerService implements AutoCloseable, RuntimeBrokerO
                             // The external worker holds no control-plane credential:
                             // the Broker opens its own capture channel and becomes
                             // the producer, so no grant is installed there.
+                            // 外部ワーカーはコントロールプレーンの資格情報を持たない。Broker
+                            // が自分のキャプチャチャネルを開いて生成側になるため、外部ワーカーには許可を設定
+                            // しない。
                             CompletionStage<?> installed = externalShell == null
                                     ? safeStage(() -> transport.installPublication(
                                             context.lease(), context.session(), grant))
@@ -1078,6 +1149,11 @@ public final class RuntimeBrokerService implements AutoCloseable, RuntimeBrokerO
                                             // optional caller marker (#13930 R1-23):
                                             // a marker-less monitor payload must
                                             // still admit its hold row.
+                                            // 切り離して動く処理は自分の台帳行で Runtime を保持する。monitor なら Monitor
+                                            // のターン、is_background なら Shell のプロセスがその行に当たる。
+                                            // 種別は検証済みの toolName で決め、呼び出し元の任意指定マーカーには依存しない
+                                            // （#13930 R1-23）。マーカーのない monitor のペイロードでも保持行を受け付ける
+                                            // 必要がある。
                                             Map<?, ?> toolInput = (Map<?, ?>) payload.get("input");
                                             ManagedHoldFamily family = "monitor".equals(toolName)
                                                     ? ManagedHoldFamily.MONITOR
@@ -1146,6 +1222,8 @@ public final class RuntimeBrokerService implements AutoCloseable, RuntimeBrokerO
         // Clients replay an idempotent prepare once on retryable failure; an
         // unmapped store outage must read as that class, not as a terminal
         // 500 carrying an unclassified retryable flag.
+        // 再試行可能な失敗ならクライアントは冪等な準備操作を 1 回再送する。対応付けがまだないストア障害
+        // もこの種別として扱い、分類されていない再試行可フラグ付きの終端 500 にはしない。
         return mapStoreFailure(safeStage(() -> {
             ToolExecutionRecord receipt = executionRepository.findByIdempotencyKey(key);
             if (receipt != null && receipt.isTerminal()) {
@@ -1191,6 +1269,7 @@ public final class RuntimeBrokerService implements AutoCloseable, RuntimeBrokerO
                             .thenCompose(context -> {
                                 ToolExecutionRecord current = executionState.requireExecution(context, executionId);
                                 // Adoption may have checked while the tool was still running.
+                                // 引き継ぎ時の確認は、ツールがまだ実行中の時点だった可能性がある。
                                 if ((current.getState() == ToolExecutionRecord.State.EXECUTING
                                         || current.getState() == ToolExecutionRecord.State.CANCEL_REQUESTED)
                                         && current.getDispatchOwner() != null
@@ -1199,6 +1278,7 @@ public final class RuntimeBrokerService implements AutoCloseable, RuntimeBrokerO
                                             .thenApply(ExecutionReconciliation::getRecord)
                                             .toCompletableFuture()
                                             // Bound this poll without abandoning the shared Worker lookup.
+                                            // 共有の Worker 照会は放棄せず、このポーリングの待ち時間だけを制限する。
                                             .completeOnTimeout(current, 2, TimeUnit.SECONDS);
                                 }
                                 return CompletableFuture.completedFuture(current);
@@ -1213,6 +1293,11 @@ public final class RuntimeBrokerService implements AutoCloseable, RuntimeBrokerO
      * (#13930 R1-2). The durable pagination and the RELEASED-only discharge
      * invariant live in {@link RuntimeHoldInventory}; this method keeps the
      * admission, tenant resolution and error-mapping boundary.
+     *
+     * この Harness セッションのクローズ時に、まだドレインが必要な Runtime セッション ID。
+     * 再起動後はその義務を復元し、解消済みにはしない（#13930 R1-2）。永続化した状態を使うページ送り
+     * と RELEASED の場合だけ義務を解消する規則は RuntimeHoldInventory が担う。このメソッドは受付、
+     * テナントの解決、エラーの変換を担う。
      */
     public CompletionStage<List<String>> listActiveHoldRuntimeSessionIds(
             String harnessSessionId) {
@@ -1321,6 +1406,9 @@ public final class RuntimeBrokerService implements AutoCloseable, RuntimeBrokerO
                             // canonical, and a matching blocked receipt
                             // acknowledges exactly it. The refuse-rides the
                             // stage so the control always ends with it.
+                            // 切り離して動く種別には公開結果を独立に永続化したものがない。確定済みハンドルの
+                            // エンベロープを正本とし、それに一致するブロック済みの受領記録がまさにその内容を確認
+                            // する。拒否は非同期処理のステージで伝え、制御操作も必ずそれとともに終了する。
                             if (receipt == null
                                     || !receipt.keySet().equals(Set.of("executionCallId",
                                             "manifest", "deliveryStatus", "historyRevision"))
@@ -1358,6 +1446,10 @@ public final class RuntimeBrokerService implements AutoCloseable, RuntimeBrokerO
                             // conflict. The saved receipt above is the whole
                             // proof on this lane, and the worker's own sequences
                             // were acknowledged before the execution settled.
+                            // ワーカーはコントロールプレーンの資格情報を持たず、この公開内容を見ていない。
+                            // ワーカーで確定したエンベロープが指すのは自身のローカルマニフェストなので、
+                            // コントロールプレーンのものの確認を求めても必ず競合する。この経路の証拠は上の保存済み
+                            // 受領記録ですべてであり、ワーカー自身のシーケンスは実行が決着する前に確認済みである。
                             return CompletableFuture.completedFuture(
                                     Map.<String, Object>of("state", "settled"));
                         }
@@ -1384,6 +1476,11 @@ public final class RuntimeBrokerService implements AutoCloseable, RuntimeBrokerO
      * or re-claims the dispatch, and it never retries: polling belongs to
      * the caller. A record that is not {@code UNKNOWN} is answered from the
      * repository before any Session or liveness check.
+     *
+     * UNKNOWN の実行が決着したかを元の Runtime に一度だけ問い合わせ、その証拠があるときに限り記録を
+     * 確定する。それ以外の応答や失敗なら UNKNOWN のままとする。ディスパッチの実行も操作権の再取得も
+     * 行わず、ここでは再試行しない。ポーリングは呼び出し側が担う。すでに UNKNOWN 以外の記録なら、
+     * セッションや生存状態を検査する前にリポジトリから応答する。
      */
     public CompletionStage<ExecutionReconciliation> reconcileExecution(
             String harnessSessionId, String runtimeSessionId,
@@ -1398,6 +1495,11 @@ public final class RuntimeBrokerService implements AutoCloseable, RuntimeBrokerO
      * rapid polling shares the one answer instead of fanning every request
      * through to the worker (issue #13183 saw hundreds of status calls per
      * execution this way).
+     *
+     * HTTP 経由で UNKNOWN の実行を自動観測する。reconcileExecution と同様、証拠だけに基づく照会
+     * だが、直近で照会した実行は短時間再照会を抑制する。短い間隔でポーリングしてもワーカーへ要求を
+     * すべて転送せず一つの答えを共有する。issue #13183 では転送によって 1 実行当たり数百回の状態
+     * 呼び出しが発生していた。
      */
     public CompletionStage<ExecutionReconciliation> observeExecution(
             String harnessSessionId, String runtimeSessionId,
@@ -1428,11 +1530,15 @@ public final class RuntimeBrokerService implements AutoCloseable, RuntimeBrokerO
         RuntimeSessionRecord stored = sessionRepository.findById(binding.getRequest().getScope(), runtimeSessionId);
         if (stored == null && shared) {
             // Nothing on a shared binding proves this Harness owns an unused Runtime Session id.
+            // 共有バインディング上には、未使用の Runtime セッション ID をこの Harness が所有することを証明
+            // するものはない。
             return failed(conflict("runtime_session_conflict", "Cleanup owner has no original Session"));
         }
         if (stored == null) {
             // Admission and this tombstone serialize under the binding lock. A late
             // acquire must observe RELEASED instead of creating a new owner.
+            // 受付とこの削除記録の作成は、バインディングのロックで直列化する。遅れて来た取得処理は、
+            // 新しい所有者を作らず RELEASED を検出しなければならない。
             stored = bindingRepository.createSessionTombstone(sessionRepository, new RuntimeSessionRecord(
                     new RuntimeSession(harnessSessionId, runtimeSessionId, "bootstrap", binding.getRequest().getScope().withLifecycleAuthority(authority)),
                     bindingId, generation, RuntimeSessionRecord.State.RELEASED, 0, clock.instant()));
@@ -1451,6 +1557,11 @@ public final class RuntimeBrokerService implements AutoCloseable, RuntimeBrokerO
      * with a provably live hold row is refused {@code runtime_session_held}
      * and its run keeps its Runtime. The drain arm — the Session close and
      * the control plane's close cascade — stops what is live first.
+     *
+     * 通常の解放では保留も停止も行わない。稼働中と確認できる保持行があるセッションには
+     * runtime_session_held を返し、その実行は自身の Runtime を維持する。ドレインを行う経路
+     * （セッションのクローズとコントロールプレーンの連鎖的なクローズ）は、まず稼働中の処理を停止
+     * する。
      */
     public CompletionStage<Boolean> release(String harnessSessionId,
             String runtimeSessionId) {
@@ -1511,6 +1622,20 @@ public final class RuntimeBrokerService implements AutoCloseable, RuntimeBrokerO
      * fence a concurrent out-of-contract admission landing one instant
      * later. Resident-only: a Session this Broker does not hold (a dead
      * Daemon's residue) belongs to the LOST family's own sweep.
+     *
+     * 復旧でブロックされ、契約上は稼働したまま無期限に待機するターンを対象に、Session が保持する
+     * Workspace の実行用マウントだけを返却する。復旧を受け持つワーカー群が READY の Session
+     * を識別できるよう、Session 行は保持する。RELEASED を恒久的に確定する完全な解放処理はここでは使
+     * わない。返却できるのは直近の取得に対応する権利を持つ場合だけで、他の解放経路と同様、
+     * ライフサイクル操作中は拒否する。進行中の操作がある Session はマウントを保ち、状態を証明でき
+     * ない間はそのままにする。最初の走査では終了を確認できたバックグラウンド行だけを確定する。
+     * ドレインと異なり観測して保持する返却方式（#13800）なので、処理を停止することはない。
+     * 続いて対象を除外せず使用中か再確認し、実行中または終了未確認のバックグラウンド行があれば
+     * マウントを保持する。実行自体が確定しても、キャプチャー時の書き込み側の停止を証明できなければ、
+     * 該当 Workspace は運用者による復旧対象としてマウントを保持し続ける。この場合は専用の拒否理由
+     * で、待つだけでは解決しないことを知らせる。ゲートの判定対象はその瞬間の登録状態であり、
+     * 契約の外で同時に発生した将来の受け入れを直列化するものではない。この処理の対象はこの Broker
+     * が保持している Session だけで、停止した Daemon の残存 Session は LOST 系の走査が扱う。
      */
     public CompletionStage<Boolean> releaseMount(String harnessSessionId,
             String runtimeSessionId, String mountClaimId,
@@ -1533,6 +1658,8 @@ public final class RuntimeBrokerService implements AutoCloseable, RuntimeBrokerO
             // The check and the clear share the lock every acquire records
             // its claim under, so a re-drive that claimed this identity
             // after the block can never lose its mount to the old handback.
+            // 検査とクリアには、各取得処理が操作権を記録するのと同じロックを使う。このため、ブロック後に再
+            // 駆動が同じ識別情報を取得しても、古い返却要求によってそのマウントが失われることはない。
             context.lock();
             try {
                 if (!claimId.equals(context.mountClaim())) {
@@ -1547,6 +1674,10 @@ public final class RuntimeBrokerService implements AutoCloseable, RuntimeBrokerO
             // unproven guard in releaseMountAfterSweep: a provable exit un-wedges
             // a routine detach, a live or unproven row keeps the mount. Mount
             // handback only — the owner id stays re-acquirable (R13-1).
+            // R17-2 / R18-1。終了未確認のバックグラウンド行は観測だけを行い、停止しない（観測して保持、
+            // #13800）。その後 releaseMountAfterSweep で操作権、使用状況、未確認状態を検査してから返却
+            // する。終了を確認できれば通常のデタッチを進め、稼働中または未確認ならマウントを保持する。
+            // 返却するのはマウントだけで、所有者 ID は再取得可能なままとする（R13-1）。
             return executionRecovery.settleUnprovenBackgroundRows(context, false)
                     .thenCompose(ignored -> executionRecovery.releaseMountAfterSweep(
                             context, claimId, runtimeId));
@@ -1593,6 +1724,9 @@ public final class RuntimeBrokerService implements AutoCloseable, RuntimeBrokerO
                     // Session ACQUIRING or RELEASING; both pin a LOST
                     // generation, and neither can ever be confirmed by a
                     // Runtime that is proven gone.
+                    // Broker が取得または解放の途中で終了すると、セッションが ACQUIRING または RELEASING
+                    // のまま残る。どちらも LOST の世代を固定し、すでに消滅が確定した Runtime から確認を得る
+                    // ことはできない。
                     if (record.isActive() && binding != null
                             && binding.getState()
                                     == RuntimeBindingRecord.State.LOST
@@ -1651,6 +1785,8 @@ public final class RuntimeBrokerService implements AutoCloseable, RuntimeBrokerO
                     safeReference);
             // The JSON writer and the JDBC codec write an unpaired surrogate
             // as '?', so the Worker would run another tool name or input.
+            // JSON ライターと JDBC コーデックは対にならないサロゲートを「?」として書き出すため、Worker
+            // が異なるツール名または入力で実行してしまう。
             if (!BrokerValues.isWellFormedJson(safeReference)) {
                 throw invalid("runtime_reference_invalid",
                         "reference must be well-formed text");
@@ -1681,6 +1817,9 @@ public final class RuntimeBrokerService implements AutoCloseable, RuntimeBrokerO
     // admitted at start, carrying no model result and staying non-terminal
     // until physical proof — that is what `hasActiveBy*` counts while it
     // lives.
+    // H3。バックグラウンドプロセス（または Monitor の監視）は、開始時に独立した台帳行として
+    // 受け付ける。モデルの結果を持たず、実体の終了を確認できるまでは終端状態にならない。
+    // 存続中はこの行を hasActiveBy* が数える。
     void admitBackgroundProcess(SessionContext context,
             ToolExecutionRecord invocation, ManagedHoldFamily family) {
         backgroundProcessAdmission.admit(context, invocation, family);
@@ -1691,6 +1830,10 @@ public final class RuntimeBrokerService implements AutoCloseable, RuntimeBrokerO
      * exited answer settles the process row with that evidence; anything
      * else keeps the row active and its hold, exactly the wedge semantics
      * — a status that cannot be proven never becomes a claimed end.
+     *
+     * バックグラウンドプロセスの実体を所有する側に状態を問い合わせる。終了済みの応答ならその証拠で
+     * プロセス行を確定する。他の応答では行とその保持を有効なままにする。処理が進めないときの仕様
+     * どおり、確認できない状態を終了済みと宣言しない。
      */
     public CompletionStage<ToolExecutionRecord> observeBackgroundProcess(
             String harnessSessionId, String runtimeSessionId,
@@ -1708,6 +1851,14 @@ public final class RuntimeBrokerService implements AutoCloseable, RuntimeBrokerO
      * It runs unfenced, like a client Monitor control: the hold row itself
      * keeps the Runtime Session from releasing while the process may run,
      * so a racing close's drain is never refused busy because of it.
+     *
+     * H4f。公開のタスクキャンセルからバックグラウンドの Shell または Monitor の監視を一つ停止する。
+     * 対象はタスクを所有する Harness セッション内で、その処理を開始した呼び出しによって特定する。
+     * ドレイン走査の「状態確認→停止→状態確認」をその保持行だけに適用する。行が確定するのはワーカー
+     * が終了の証拠を返した場合だけで、ワーカーはタスク記録を確定する停止マーク付きの完了処理が戻る
+     * まで停止応答を返さない。クライアントの Monitor 制御と同じくフェンスなしで動く。
+     * プロセスがまだ動いている可能性がある間は保持行自体が Runtime セッションの解放を防ぐため、
+     * 並行するクローズのドレインがこの制御を理由に使用中として拒否されることはない。
      */
     public CompletionStage<ToolExecutionRecord> stopBackgroundProcess(
             String tenantId, String harnessSessionId,
@@ -1817,7 +1968,10 @@ public final class RuntimeBrokerService implements AutoCloseable, RuntimeBrokerO
         });
     }
 
-    /** Trusted maintenance of the saved generation; never resolves current authorization or provisions a replacement. */
+    /** Trusted maintenance of the saved generation; never resolves current authorization or provisions a replacement.
+     * 保存済み世代に対する信頼済みの保守操作。現在の認可の解決も代替リソースのプロビジョニングも行
+     * わない。
+     */
     public CompletionStage<RuntimeBindingRecord> recoverBinding(String bindingId, long expectedGeneration) {
         return bindingProvisioning.recoverBinding(bindingId, expectedGeneration, false);
     }
@@ -1866,6 +2020,8 @@ public final class RuntimeBrokerService implements AutoCloseable, RuntimeBrokerO
         } catch (IllegalArgumentException exception) {
             // A managed-context provisioner refuses a scope it cannot place,
             // such as one without a storage ID, rather than fall back.
+            // Managed コンテキスト用のプロビジョナーは、ストレージ ID がない場合など、配置できないスコープ
+            // を拒否し、別の配置先にはフォールバックしない。
             throw new RuntimeBrokerException(400, "runtime_placement_invalid",
                     "Runtime placement is invalid", false, exception);
         }
@@ -1879,6 +2035,8 @@ public final class RuntimeBrokerService implements AutoCloseable, RuntimeBrokerO
     private boolean shouldDriveDispatch(ToolExecutionRecord record) {
         // The repository judges the lease: claimDispatch leaves a live claim
         // alone and fences a lapsed EXECUTING or CANCEL_REQUESTED record.
+        // リースの判定はリポジトリが担う。claimDispatch は有効な操作権には触れず、操作権が失効した
+        // EXECUTING または CANCEL_REQUESTED の記録をフェンスする。
         return !record.isTerminal()
                 && record.getState() != ToolExecutionRecord.State.UNKNOWN;
     }
@@ -1889,6 +2047,10 @@ public final class RuntimeBrokerService implements AutoCloseable, RuntimeBrokerO
     // claim's monitor while parked, and the fence and settlement paths take
     // that monitor from coordination tasks, so a long stall can still block
     // coordination behind it (#13275).
+    // 更新時の同期 JDBC 呼び出しは専用プールで実行するため、定期更新の停滞が調整スレッド自体を占有する
+    // ことはなく、遅い呼び出しが 1 件なら 2 本目のスレッドで処理を続けられる。ただし完全に独立では
+    // ない。定期更新は待機中も操作権のモニターを保持し、フェンシングと確定処理は調整タスクから同じ
+    // モニターを取得する。長く停滞すれば調整処理もその後ろで待つことがある（#13275）。
     private static ScheduledExecutorService newRenewalScheduler() {
         ScheduledThreadPoolExecutor executor =
                 new ScheduledThreadPoolExecutor(2,

@@ -86,11 +86,23 @@ public final class ExternalRuntimeProviderFactory implements RuntimeProviderFact
         // only behind its own switch and on top of eligible external files.
         // The local Shell switch stays refused either way: it would open
         // background commands and monitors an external worker cannot serve.
+        //
+        // 日本語
+        // 外部フォアグラウンド Shell プロファイル（#15512 段階 C）は、
+        // 外部ファイルの条件を満たし、専用のスイッチが有効な場合だけ受け入れる。
+        // 外部ワーカーが提供できないバックグラウンドコマンドやモニターを開放しないよう、
+        // ローカル Shell のスイッチはどちらの場合も拒否する。
         boolean externalShell = workspace && harness.isExternalWorkspaceShellEnabled();
         // Only the Shell lane's own extras are checked here. Calling
         // settings.isExternalWorkspaceFilesConfigured() would re-enter this
         // method through its own factory.validate() and recurse forever; the
         // rest of this method already is the external-files eligibility rule.
+        //
+        // 日本語
+        // ここでは Shell 経路固有の追加条件だけを検査する。
+        // settings.isExternalWorkspaceFilesConfigured() は
+        // 自身の factory.validate() からこのメソッドを再度呼び、
+        // 無限再帰になる。外部ファイルの適用条件はすでにこのメソッドのほかの部分で確認している。
         if (harness.isWorkspaceFilesEnabled() && !workspace
                 || harness.isWorkspaceShellEnabled()
                 || externalShell && (!settings.getToolPublication().isEnabled()
@@ -144,6 +156,11 @@ public final class ExternalRuntimeProviderFactory implements RuntimeProviderFact
         // The shipped templates' placeholder satisfies the format rule, but
         // anyone can read it in the distribution (preflight refuses the same
         // shape for the Harness token).
+        //
+        // 日本語
+        // 同梱テンプレートのプレースホルダーは形式上の条件を満たすが、
+        // ディストリビューションから誰でも読める。
+        // Harness トークンの事前チェックも同じ表記を拒否する。
         if (token.startsWith("replace-")) {
             throw new IllegalStateException("External Runtime provider token is still"
                     + " the shipped template placeholder");

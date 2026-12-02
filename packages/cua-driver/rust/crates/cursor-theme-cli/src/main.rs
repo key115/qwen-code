@@ -1,4 +1,6 @@
 //! Short-lived, unprivileged cursor-theme authoring tool.
+//!
+//! 短時間だけ実行する、特権を必要としないカーソルテーマ作成ツール。
 
 use anyhow::{anyhow, bail, Context, Result};
 use cursor_overlay::{
@@ -314,6 +316,8 @@ fn compile_source(path: &Path, full: bool) -> Result<CompiledTheme> {
 
     // Parse the standard manifest too: it must exist and be valid JSON. The
     // Cua manifest remains authoritative for semantic mapping.
+    // 標準のマニフェストも解析し、存在して有効な JSON であることを
+    // 確認する。操作の意味の対応付けには引き続き Cua マニフェストを使う。
     let standard = entries
         .get("manifest.json")
         .ok_or_else(|| anyhow!("archive is missing manifest.json"))?;
@@ -913,6 +917,7 @@ fn preview(theme: &CompiledTheme, output: &Path) -> Result<()> {
             1.0,
         );
         // tiny-skia stores premultiplied pixels; PNG expects straight RGBA.
+        // tiny-skia はアルファ乗算済みピクセルを保持するが、PNG はアルファ乗算していない RGBA を必要とする。
         let pixels = unpremultiply_rgba(pixmap.data().to_vec());
         let path = output.join(format!("{name}.png"));
         image::save_buffer_with_format(

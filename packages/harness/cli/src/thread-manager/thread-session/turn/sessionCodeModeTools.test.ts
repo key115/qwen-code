@@ -42,6 +42,7 @@ describe('CodeMode 宿主消息', () => {
         { type: 'system', subtype: 'host_tool_use', code_mode_tool_use_id: 'exec', parent_tool_use_id: 'agent', message: { content: [{ id: 'b' }] } },
       ]);
       // A Wait snapshot leaves child calls in other schedulers active.
+      // Wait のスナップショットを受けても、別のスケジューラーの子呼び出しは動作を続ける。
       snapshots.publishToolCallSnapshot({ toolCallScopeId: 'root', toolCalls: [call('wait')] });
       progress('unrelated');
       progress('a');

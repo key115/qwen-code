@@ -33,6 +33,10 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * lock the Session root alone and take no tenant guard there (designs
  * 2026-11-05-managed-dispatch-tenant-guards and
  * 2026-11-05-managed-admission-placement).
+ *
+ * 通常の session 種別のバインディングでツール実行を受け付けてディスパッチするときは、
+ * セッションルートだけをロックし、テナントロックは取らない（設計
+ * 2026-11-05-managed-dispatch-tenant-guards、2026-11-05-managed-admission-placement）。
  */
 class ExecutionControlTenantGuardsTest {
     protected DataSource source;
@@ -102,6 +106,8 @@ class ExecutionControlTenantGuardsTest {
     void drainWaitsForTheSessionRootAnAdmissionHolds() throws Exception {
         // A placement-free admission holds the Session root through commit, so
         // the drain fence cannot close between its read and its insert.
+        // 配置ロックを使わない受付はコミットまでセッションルートを保持するため、読み取りと挿入の間に
+        // ドレインのフェンスが閉じることはない。
         var fixture = sessionFixture(true);
         String harness = fixture.id + "-harness";
         var waited = org.junit.jupiter.api.Assertions.assertThrows(Exception.class,
@@ -126,6 +132,8 @@ class ExecutionControlTenantGuardsTest {
     void withoutASessionRootDispatchKeepsTheGuardedPath() throws Exception {
         // A missing root cannot order dispatch against binding control, so the
         // guarded path stays: dispatch waits for a held placement guard.
+        // ルートがなければディスパッチとバインディング制御の順序を確定できないため、ガード付き経路を維持
+        // する。ディスパッチは保持中の配置ロックの解放を待つ。
         var fixture = sessionFixture(false);
         var claimed = executions.claimDispatch(fixture.prepare("call").getExecutionCallId(), "owner",
                 Duration.ofMinutes(1));
@@ -134,6 +142,7 @@ class ExecutionControlTenantGuardsTest {
                         claimed.getDispatchGeneration())));
         assertTrue(waited instanceof java.util.concurrent.TimeoutException, waited.toString());
         // Released, the waiting dispatch finishes on the guarded path.
+        // ロックが解放されると、待機していたディスパッチはガード付き経路で完了する。
         assertEquals(ToolExecutionRecord.State.EXECUTING,
                 executions.findByExecutionCallId(claimed.getExecutionCallId()).getState());
     }
@@ -143,6 +152,8 @@ class ExecutionControlTenantGuardsTest {
         // Claim, renew and release move no binding out of its state, so like
         // dispatch they lock the Session root alone
         // (design 2026-11-06-managed-binding-control-tenant-guards).
+        // 操作権の取得、更新、解放はいずれもバインディングの状態を遷移させないため、ディスパッチと同様に
+        // セッションルートだけをロックする（設計 2026-11-06-managed-binding-control-tenant-guards）。
         var fixture = sessionFixture(true);
         bindings.releaseOperation(fixture.binding.getBindingId(), "recovery", fixture.binding.getOperationGeneration());
         var released = whileGuardsHeld(fixture.id, true, () -> leaseRound(fixture));
@@ -153,6 +164,8 @@ class ExecutionControlTenantGuardsTest {
     void sessionIsolatedRenewalLocksTheRootOnceWithoutACatalogProbe() throws Exception {
         // A heartbeat on an ordinary binding needs one locking read of its
         // Session root; the validated catalog always has the table.
+        // 通常のバインディングのハートビートには、セッションルートをロックして読み取る操作が 1
+        // 回必要である。検証済みのカタログには常に該当テーブルが存在する。
         var fixture = sessionFixture(true);
         bindings.releaseOperation(fixture.binding.getBindingId(), "recovery", fixture.binding.getOperationGeneration());
         var claimed = bindings.claimOperation(fixture.binding.getBindingId(), "control", Duration.ofMinutes(1));
@@ -166,7 +179,7 @@ class ExecutionControlTenantGuardsTest {
                 && call.endsWith(" FOR UPDATE")).count(), calls.toString());
     }
 
-    /** Records prepared SQL and catalog table probes without changing either. */
+    /** Records prepared SQL and catalog table probes without changing either. （準備済みの SQL とカタログテーブルの照会を、どちらも変更せずに記録する。） */
     private static DataSource recording(DataSource source, List<String> calls) {
         return new DelegatingDataSource(source) {
             @Override
@@ -196,6 +209,7 @@ class ExecutionControlTenantGuardsTest {
     void withoutASessionRootLeaseChangesTakeNoPublicationGuard() throws Exception {
         // The guarded path still takes placement but no longer the publication
         // guard.
+        // ガード付き経路では引き続き配置ロックを取るが、公開ロックは取らない。
         var fixture = sessionFixture(false);
         bindings.releaseOperation(fixture.binding.getBindingId(), "recovery", fixture.binding.getOperationGeneration());
         var released = whileGuardsHeld(fixture.id, false, () -> leaseRound(fixture));
@@ -226,7 +240,10 @@ class ExecutionControlTenantGuardsTest {
         return bindings.releaseOperation(renewed.getBindingId(), "control", renewed.getOperationGeneration());
     }
 
-    /** A session-class fixture; {@code root} adds the managed Session root of its harness Session. */
+    /** A session-class fixture; {@code root} adds the managed Session root of its harness Session.
+     * session 種別のフィクスチャ。root を指定すると、その Harness セッションの Managed
+     * セッションルートを追加する。
+     */
     protected RuntimeRecoveryContract.Fixture sessionFixture(boolean root) throws Exception {
         String tenant = UUID.randomUUID().toString();
         if (root) {
@@ -245,7 +262,9 @@ class ExecutionControlTenantGuardsTest {
         return new RuntimeRecoveryContract.Fixture(bindings, sessions, executions, tenant, "runtime-session", true);
     }
 
-    /** Holds a Session root on another connection, as a placement-free admission does. */
+    /** Holds a Session root on another connection, as a placement-free admission does.
+     * 配置ロックを使わない受付と同様に、別の接続でセッションルートを保持する。
+     */
     protected <T> T whileRootHeld(String tenant, String session, Callable<T> action) throws Exception {
         var held = new CountDownLatch(1);
         var release = new CountDownLatch(1);
@@ -275,7 +294,9 @@ class ExecutionControlTenantGuardsTest {
         }
     }
 
-    /** Holds the tenant publication guard, and placement when asked, on another connection. */
+    /** Holds the tenant publication guard, and placement when asked, on another connection.
+     * 別の接続でテナントの公開ロックを保持し、指定された場合は配置ロックも保持する。
+     */
     protected <T> T whileGuardsHeld(String tenant, boolean placement, Callable<T> action) throws Exception {
         var held = new CountDownLatch(1);
         var release = new CountDownLatch(1);

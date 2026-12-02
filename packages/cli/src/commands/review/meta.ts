@@ -12,6 +12,10 @@
 //
 // With no positional number: resolve the repository only. With one: also
 // answer that PR's head SHA and canonical web URL.
+// `qwen review meta` は、従来スキルの説明に書いていた `gh` コマンドで求めていた PR とリポジトリの識別情報を取得する。
+// PR 番号だけの場合の owner/repo とホストは `gh repo view --json owner,name,url`、現在の先端 SHA は `gh pr view --json headRefOid` に相当し、手順7の投稿対象と 422 の先端移動検査に使う。
+// 結果は標準出力の一つの JSON オブジェクトで、呼び出し元が gh の呼び出しを記述する必要はない。
+// 位置引数の番号を省略したらリポジトリのみ、番号があればその PR の先端 SHA と正規の Web URL も返す。
 
 import type { CommandModule } from 'yargs';
 import {
@@ -45,6 +49,9 @@ export function runMeta(args: MetaArgs): MetaResult {
   // Usage errors (a malformed --repo) must surface before the auth gate:
   // `gh auth login` can never fix the invocation, and exit 2 is the
   // caller's "repair the invocation" signal.
+  // --repo の形式不正など引数の誤りは認証確認の前に報告する。
+  // `gh auth login` では引数は直らない。
+  // 呼び出し側は終了コード 2 で、呼び出し方を修正すべきだと判断できる。
   if (args.repo !== undefined && !isOwnerRepo(args.repo)) {
     throw new TypeError(
       `expected owner/repo, got ${JSON.stringify(args.repo)}`,
@@ -67,9 +74,17 @@ export function runMeta(args: MetaArgs): MetaResult {
     // resolution and validation, so it all runs before the auth gate —
     // detection is read-only, and `a1 auth login` cannot fix a missing
     // `--host` either.
+    // リポジトリを明示する場合、ホストはフラグまたは環境変数から取る。
+    // GitHub では github.com を既定にできるが、それ以外のプラットフォームには既定値がない。
+    // Aone と github.com を組み合わせて出すと、呼び出し元がホストを渡し直したときに GitHub に切り替わり、同名の別のリポジトリを指すので、`--host` を必須とする。
+    // 確認するのはフラグの存在であり、環境変数 GH_HOST を継承する `resolveGhHost` の結果ではない。
+    // Aone を対象にしていても運用者の通常の GHE 設定があるためである。
+    // 検出は読み取り専用で、ここまでの解決と検証には認証が要らず、`a1 auth login` では --host の指定漏れも直らないため、認証確認に先立って実行する。
     ownerRepo = args.repo;
     // An empty-string flag is a missing flag: resolveGhHost treats it as
     // unset and falls through to the env, which must not bypass the guard.
+    // 値が空のフラグは未指定とする。
+    // resolveGhHost は空文字列を無視して環境変数を使うが、それを明示指定と見なして検査を通してはいけない。
     if (
       (args.host === undefined || args.host.trim() === '') &&
       platform.kind !== 'github'
@@ -85,6 +100,10 @@ export function runMeta(args: MetaArgs): MetaResult {
     // every sibling rejects it when welded back as --host. An env-sourced
     // failure is environmental (exit 1), a --host typo was already classified
     // exit 2 by the handler's own setGhHost.
+    // 検出する分岐と同じ方法でホストを検査する。
+    // `resolveGhHost` は GH_HOST も読むが妥当性は検査しないため、アンダースコア付き社内別名などルーティングに使えない値をホスト名として返すと、他のコマンドが --host で再利用したときに拒否される。
+    // 環境値の不備は終了コード 1。
+    // --host フラグの誤記はハンドラー自身の setGhHost がすでに終了コード 2 に分類する。
     if (!HOSTNAME_RE.test(host)) {
       throw new Error(
         `cannot route at the ${
@@ -115,6 +134,13 @@ export function runMeta(args: MetaArgs): MetaResult {
     // invocation at the HOSTNAME_RE gate below (the explicit-`--repo`
     // branch's no-default-host guard names the same interference class).
     // Only an explicit --host flag overrides discovery there.
+    // 検出したホストをルーティングに反映しなければ単なるラベルにすぎない。
+    // github.com と Enterprise の両方にログインしている場合、`gh pr view --repo` だけでは github.com を選び、表示した URL のホストと食い違い得る。
+    // 明示したフラグや環境変数が検出結果より優先されるが、gh が許容しても HOSTNAME_RE が拒否する値（アンダースコア付きの社内別名や IPv6 リテラルなど）なら、実際の指定元を示し、環境上の失敗を終了コード 1 とする。
+    // ユーザーが渡していない --host の誤記とは扱わない。
+    // 一方、GitHub 以外では環境変数は優先しない。
+    // Aone の読み取り処理に gh は関係なく、通常の GHE 用 GH_HOST で Aone の origin から検出したホストを上書きすると、後の HOSTNAME_RE の検査で有効な Aone の呼び出しを拒否しかねない。
+    // これはリポジトリを明示する分岐で既定ホストを設けない理由と同じで、検出結果を上書きするのは明示した --host フラグだけ。
     const routed =
       (platform.kind === 'github'
         ? resolveGhHost(args.host)

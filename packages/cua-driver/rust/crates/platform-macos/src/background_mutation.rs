@@ -4,6 +4,12 @@
 //! concurrent window-addressed mutations for one pid must not interleave their
 //! fresh target proof, focus changes, dispatch, restoration, or verification.
 //! Different processes remain independent.
+//!
+//! 1つのプロセス内で、対象を正確に指定するバックグラウンドの変更操作を直列化する。
+//!
+//! macOS のキーボード配送とフォーカス移動の抑制はプロセス単位で動く。同じ PID の
+//! ウィンドウに対する2つの同時操作が、最新状態による対象確認から、フォーカス変更、配送、
+//! 復元、検証までの途中で混在しないようにする。異なるプロセスでは独立して実行できる。
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -36,12 +42,20 @@ fn process_lock(pid: i32) -> Arc<AsyncMutex<()>> {
 ///
 /// The returned guard must live from immediately before fresh fact gathering
 /// until dispatch, focus restoration, and postcondition verification finish.
+///
+/// 1つのプロセスのバックグラウンド変更操作を排他的に実行する権利を取得する。
+///
+/// 返すガードは、最新情報の収集を始める直前から、配送、
+/// フォーカス復元、事後条件の検証がすべて終わるまで保持する。
 pub(crate) async fn acquire(pid: i32) -> OwnedMutexGuard<()> {
     process_lock(pid).lock_owned().await
 }
 
 /// Run one nested tool call with non-forgeable proof that its caller already
 /// owns this process's mutation lease.
+///
+/// 呼び出し元がすでにこのプロセスの変更用リースを所有していることを
+/// 偽造できない形で伝え、入れ子のツール呼び出しを1回実行する。
 pub(crate) async fn with_held_lease<T>(pid: i32, future: impl Future<Output = T>) -> T {
     HELD_PID.scope(pid, future).await
 }

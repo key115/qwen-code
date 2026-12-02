@@ -6,6 +6,14 @@
 //! `_AXUIElementGetWindow`), minimized/hidden state, competing same-pid AX
 //! top-level keyboard destinations, and addressed-element ancestry. All reads are
 //! bounded and fail closed — an unreadable fact never unlocks a route.
+//!
+//! バックグラウンド入力の可否を決める直前に、指定された対象を正確に特定する。
+//!
+//! バックグラウンドで状態を変更する直前に、要求された `(pid, CGWindowID)` について
+//! [`cua_driver_core::background_input`] が必要とする情報を読み直す。WindowServer 上の所有者、
+//! `_AXUIElementGetWindow` で対応付けた最新の `AXWindows` への所属、最小化／非表示状態、
+//! 同じ PID 内でキーボードの入力先になり得る別のトップレベル AX 要素、指定要素の祖先を
+//! 確認する。読み取りには上限を設け、確認できない情報があればその経路を許可しない。
 
 use core_foundation::base::{CFEqual, CFRelease, CFRetain, CFTypeRef};
 use cua_driver_core::background_input::{
@@ -25,6 +33,8 @@ use super::tree::AXIdentity;
 use crate::windows::{all_windows, resolve_window_owner, WindowOwner};
 
 /// Bounded `AXParent` ascent to the nearest window or sheet.
+///
+/// `AXParent` の親を上限付きでたどり、最も近いウィンドウかシートを探す。
 const MAX_ANCESTRY_DEPTH: usize = 40;
 
 /// Resolve the CGWindowID of the top-level AX window that owns `element`.
@@ -37,6 +47,15 @@ const MAX_ANCESTRY_DEPTH: usize = 40;
 /// # Safety
 ///
 /// `element` must be a valid `AXUIElementRef` for the duration of the call.
+///
+/// `element` が属するトップレベルの AX ウィンドウの CGWindowID を求める。
+///
+/// 最も近い `AXWindow` または `AXSheet` の祖先を優先する。別プロセスでホストする
+/// 保存パネルのコントロールは、囲んでいるシートではなく内部のネイティブウィンドウに
+/// 対応する場合がある。`None` は祖先を確認できなかったことを示す。呼び出し元は
+/// 「要求されたウィンドウに該当しない」と扱い、どのウィンドウにも一致させてはならない。
+///
+/// 呼び出し中、`element` は有効な `AXUIElementRef` でなければならない。
 pub unsafe fn element_window_id(element: AXUIElementRef) -> Option<u32> {
     let _ = AXUIElementSetMessagingTimeout(element, 0.1);
     let mut current: AXUIElementRef = element;
@@ -139,12 +158,24 @@ unsafe fn is_app_menu(
 /// # Safety
 ///
 /// Caller must `CFRelease` the returned element.
+///
+/// プロセス内でフォーカスされた AX 要素が、要求されたウィンドウに属すると
+/// 確認できた場合だけ返す。保持した要素を返すので、呼び出し元が参照を解放する。
+///
+/// バックグラウンドでウィンドウを指定してキーボード入力するとき、
+/// フォーカス中の要素を調べるにはこの関数を使う。プロセス全体の
+/// フォーカスは同じ PID の別ウィンドウを指すことがある。そのウィンドウの
+/// 状態を使って、要求された入力先を決定したり検証したりしてはならない。
+///
+/// 返された要素は呼び出し元が `CFRelease` する。
 pub unsafe fn focused_element_in_window(pid: i32, window_id: u32) -> Option<AXUIElementRef> {
     let Some(element) = focused_element_of_pid(pid) else {
         return focused_text_descendant(pid, window_id);
     };
     if element_window_id(element) == Some(window_id) {
         // Some apps report an unfocused container above the actual text focus.
+        // 一部のアプリは、実際にテキスト入力を受け取る要素
+        // より上位の、フォーカスされていないコンテナを返す。
         if copy_string_attr(element, "AXRole").as_deref() == Some("AXGroup")
             && copy_bool_attr(element, "AXFocused") == Some(false)
         {
@@ -159,6 +190,8 @@ pub unsafe fn focused_element_in_window(pid: i32, window_id: u32) -> Option<AXUI
 }
 
 /// Resolve a ViewBridge keyboard receiver without changing the logical window target.
+///
+/// 論理的な対象ウィンドウを維持したまま、ViewBridge のキーボード入力先を特定する。
 pub(crate) unsafe fn keyboard_recipient_pid(
     pid: i32,
     window_id: Option<u32>,
@@ -193,6 +226,9 @@ pub(crate) unsafe fn keyboard_recipient_pid(
 
     // Open/Save fields can expose the app PID while their key events belong to
     // an auxiliary process. Admit only the same focused, exact-window AX object.
+    // 「開く」「保存」パネルのフィールドが示す PID はアプリのものでも、
+    // そのキーイベントは補助プロセスが扱う場合がある。フォーカスされた
+    // 同一の AX オブジェクトが、指定のウィンドウに属する場合に限り受け付ける。
     let mut owner = 0;
     let focused = focused_element_in_window(pid, wid).map(|focused| {
         let same = CFEqual(focused as CFTypeRef, ptr as CFTypeRef) != 0;
@@ -222,6 +258,8 @@ pub(crate) unsafe fn keyboard_recipient_pid(
 
 // WKWebView can expose AXFocused on its input while the application's
 // AXFocusedUIElement is empty. Never infer focus from a cached observation.
+// WKWebView では、入力欄が AXFocused を公開していても、アプリの AXFocusedUIElement が
+// 空のことがある。過去のキャッシュを使って現在のフォーカスを推測してはならない。
 unsafe fn focused_text_descendant(pid: i32, window_id: u32) -> Option<AXUIElementRef> {
     let deadline = Instant::now() + Duration::from_millis(300);
     let app = AXUIElementCreateApplication(pid);
@@ -269,6 +307,8 @@ unsafe fn focused_text_descendant(pid: i32, window_id: u32) -> Option<AXUIElemen
         {
             // A window can contain remote helper containers. Only the final
             // editable destination must belong to this process and window.
+            // ウィンドウには別プロセスの補助コンテナが含まれる場合がある。このプロセスと
+            // ウィンドウへの所属を求めるのは、入力を最終的に受け取る編集可能な要素だけ。
             if owner != pid || focused.is_some() || element_window_id(element) != Some(window_id) {
                 return None;
             }
@@ -338,6 +378,9 @@ pub(crate) fn validate_keyboard_target(pid: i32, window_id: u32) -> anyhow::Resu
 /// One fresh AX window or attached sheet: its mapped ID and minimized state.
 /// `minimized: None` means the attribute could not be read — unknown, not
 /// "not minimized".
+///
+/// 今回取得した AX ウィンドウまたは付属シートの ID と最小化状態。`minimized: None` は
+/// 属性を読み取れず状態が不明であることを示す。最小化されていないとは判断できない。
 struct AxWindowRecord {
     window_id: u32,
     minimized: Option<bool>,
@@ -359,12 +402,17 @@ fn attached_sheet_record(
     Some(AxWindowRecord {
         window_id,
         // Attached sheets minimize with their proven root window.
+        // 付属シートは、所属を確認できたルートウィンドウとともに最小化される。
         minimized: root.minimized,
     })
 }
 
 /// Map fresh AXWindows, proven sheets, and an exactly recovered remote window.
 /// An unmapped window or incomplete attachment discovery cannot unlock input.
+///
+/// 今回取得した AXWindows、付属が確認できたシート、正確に
+/// 特定できたリモートウィンドウを対応付ける。ウィンドウを
+/// 対応付けられない場合や付属関係の探索が不完全な場合は入力を許可しない。
 unsafe fn ax_window_records(
     app: AXUIElementRef,
     pid: i32,
@@ -432,6 +480,15 @@ unsafe fn ax_window_records(
 /// not enough to prove another process-scoped keyboard destination. Requiring a
 /// fresh `AXWindows` mapping preserves the fail-closed two-window guard while
 /// ignoring render surfaces that cannot independently become the AX key window.
+///
+/// 同じ階層にあるトップレベルウィンドウのうち、AX が
+/// 独立して対応付けた、最小化されていないものを数える。
+///
+/// Electron、Tauri、WebKit のネイティブウィンドウ1つに、WindowServer が
+/// レイヤー 0 の合成用サーフェスを複数公開することがある。このため、
+/// 同じ PID の CGWindow が別に1行あるだけでは、別のキーボード入力先の存在を
+/// 示さない。`AXWindows` を改めて対応付けることで、2つのウィンドウがある場合の
+/// 保護を維持し、単独では AX のキーウィンドウになれない描画サーフェスを除外する。
 fn count_competing_keyboard_destinations(
     pid: i32,
     target_window_id: u32,
@@ -456,6 +513,14 @@ fn count_competing_keyboard_destinations(
 /// explicitly addressed element; the caller must keep it retained for the
 /// duration of this call. Blocking: performs one CGWindowList enumeration and
 /// bounded AX reads. Call from a blocking context immediately before deciding.
+///
+/// 指定された1つの `(pid, window_id)` について、
+/// バックグラウンド入力の可否を判断するため最新の情報を集める。
+///
+/// `element_ptr` は明示的に指定した要素を指す、保持済みの `AXUIElementRef`（`usize` として
+/// 渡す）で、省略できる。指定した場合は呼び出し中、参照を保持し続けること。
+/// CGWindowList の列挙を1回と、上限付き AX 読み取りを行う同期処理なので、
+/// 可否を決める直前にブロッキング可能なコンテキストから呼び出す。
 pub fn gather_background_facts(
     pid: i32,
     window_id: u32,
@@ -472,6 +537,8 @@ pub fn gather_background_facts(
     // SAFETY: the application element is created and released here; window
     // elements are released inside ax_window_records; the caller guarantees
     // element_ptr stays retained.
+    // アプリケーション要素はここで作成・解放し、ウィンドウ要素は ax_window_records 内で
+    // 解放する。element_ptr が保持され続けることは呼び出し元が保証する。
     let (records, app_hidden, element) = unsafe {
         let app = AXUIElementCreateApplication(pid);
         if app.is_null() {
@@ -484,6 +551,8 @@ pub fn gather_background_facts(
             let _ = AXUIElementSetMessagingTimeout(app, 0.1);
             // Electron/Chromium apps may need per-process-lifetime enablement
             // before their AX windows and subtrees are materialized.
+            // Electron や Chromium のアプリでは AX ウィンドウや部分ツリーが現れるまでに、
+            // プロセスの起動ごとにアクセシビリティを有効にする必要がある場合がある。
             super::enablement::ensure_chromium_ax_enabled(pid, app, None);
             let records = ax_window_records(app, pid, window_id);
             let app_hidden = copy_bool_attr(app, "AXHidden");

@@ -27,6 +27,11 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * that the TypeScript module replays too, labelled by an implementation
  * independent of both languages. ManagedExtensionRecordStoreTest commits
  * their monitor chains through the Session store.
+ *
+ * H0c の言語非依存フィクスチャ managed-extension-projection/1 を、TypeScript モジュールと同じ
+ * ように再生する。正解ラベルは両言語から独立した実装で付与されている。
+ * ManagedExtensionRecordStoreTest はこれらの monitor のリビジョン列をセッションストア経由で
+ * コミットする。
  */
 public class ManagedExtensionProjectionContractTest {
     private static final ObjectMapper JSON = new ObjectMapper();
@@ -39,6 +44,8 @@ public class ManagedExtensionProjectionContractTest {
         ManagedExtensionProjection.RECORD_BODIES.forEach((domain, body) -> {
             // child_run's task kind follows the body's own kind; every
             // other body is a constant or projects no task at all.
+            // child_run のタスク種別は本体自身の kind に従う。ほかの本体は決まった定数に投影されるか、
+            // タスクをまったく投影しない。
             if (domain.equals("child_run")) {
                 bodies.put(domain, JSON.createObjectNode()
                         .put("shell", body.taskKindOf().apply(
@@ -53,6 +60,8 @@ public class ManagedExtensionProjectionContractTest {
                 // Probe with a record-shaped node carrying the identity
                 // fields a mapping could regress into reading — the real
                 // names of the managed records, not an invented one.
+                // マッピングの退行で誤って読み取る可能性のある識別フィールドを備えた、レコードと同じ形の
+                // ノードで検証する。架空の名前でなく実際の管理レコード名を使う。
                 String kind = body.taskKindOf().apply(JSON.createObjectNode()
                         .put("configurationId", "probe")
                         .put("registrationId", "probe")
@@ -68,9 +77,11 @@ public class ManagedExtensionProjectionContractTest {
         Map<String, Object> expected = new TreeMap<>(JSON.convertValue(
                 fixtures.required("recordBodies"), TreeMap.class));
         // The bodies H6 and H4d added to the projection contract after H4.
+        // H4 の後に H6 と H4d が投影契約に追加した本体。
         expected.putAll(JSON.convertValue(
                 fixtures.required("additionalRecordBodies"), TreeMap.class));
         // Release receipts are Store-owned; a Harness cannot submit them.
+        // 解放の受領記録はストアが所有する。Harness からは提出できない。
         expected.put("hosted_harness_release", null);
         assertEquals(JSON.convertValue(expected, TreeMap.class),
                 JSON.convertValue(bodies, TreeMap.class));
@@ -165,6 +176,10 @@ public class ManagedExtensionProjectionContractTest {
         // execution proven to have ended carries the state, so only the
         // terminality of the line itself can force the runtime out —
         // without it the assertion short-circuits on execution == null.
+        // 投影で終端とみなす状態は、実行を表す行自体が定める。後続状態がない場合は settledAt を記録し、
+        // ランタイム状態を返してはならない。終了が確認された実行にも状態を持たせることで、行自体の終端性
+        // だけがランタイム状態を除外できるようにする。それがなければ execution が null の条件で検査が
+        // 短絡する。
         ManagedExtensionRecords.TRANSITIONS.get("run").forEach((state,
                 successors) -> {
             if (!successors.isEmpty()) {
@@ -235,6 +250,8 @@ public class ManagedExtensionProjectionContractTest {
     void usesEachCaseIdOnceInEachList() throws IOException {
         // The name set pins the lists the fixture must carry: no replayed
         // list may vanish, go empty or arrive unannounced.
+        // フィクスチャに必要なリストを名前の集合で固定する。再生対象が消失したり空になったり、
+        // 未定義のリストが加わったりしてはならない。
         List<String> names = new ArrayList<>();
         for (Map.Entry<String, JsonNode> field : fixtures().properties()) {
             if (!field.getKey().endsWith("Cases")) {
@@ -256,7 +273,7 @@ public class ManagedExtensionProjectionContractTest {
                 "viewCases"), names);
     }
 
-    /** The six components the projection record carries, sorted. */
+    /** The six components the projection record carries, sorted. （投影レコードに含まれる 6 要素を並べ替えたもの。） */
     static final List<String> PROJECTION_FIELDS = List.of("createdAt",
             "definitionRevision", "runtimeState", "settledAt", "startedAt",
             "state");
@@ -267,6 +284,8 @@ public class ManagedExtensionProjectionContractTest {
         keys.sort(null);
         // The same six components the record carries, so a seventh fixture
         // field cannot pass unread.
+        // レコードが持つ同じ 6 要素で照合する。フィクスチャに 7 番目のフィールドが加わった場合、
+        // 読み飛ばしたまま通過することを防ぐ。
         assertEquals(PROJECTION_FIELDS, keys);
         return new TaskProjection(text(view, "state"),
                 text(view, "runtimeState"),
@@ -283,7 +302,7 @@ public class ManagedExtensionProjectionContractTest {
         return contract("managed-extension-projection-v1.fixtures.json");
     }
 
-    /** A file of the shared managed-runtime contracts. */
+    /** A file of the shared managed-runtime contracts. （共有の managed-runtime 契約に含まれるファイル。） */
     static JsonNode contract(String name) throws IOException {
         Path path = contractDirectory().resolve(name);
         assertTrue(Files.isRegularFile(path),

@@ -21,6 +21,10 @@
  * If the engine ever adds proper screen-reader detection, this hook can be updated
  * to read from the relevant context without changing call-sites.
  */
+// Ink の useIsScreenReaderEnabled() の互換実装。
+// 元のフックは通常、FORCE_COLOR=0 やアクセシビリティー環境変数、OS の支援技術検出によって設定されるコンテキストを読む。
+// このエンジンにはその検出が接続されていないので常に false を返し、簡略表示ではなく通常の TUI を描くことを既定とする。
+// 将来検出に対応したときは、呼び出し元を変えずに該当コンテキストを読むようにできる。
 const useIsScreenReaderEnabled = (): boolean => {
   return false;
 };

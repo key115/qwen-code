@@ -130,6 +130,9 @@ class HostedHarnessCreateOrLoadPinningTest {
             // method's @Timeout(120), so a wedged caller would abort the
             // run with a bare timeout before the unsettled Session ids
             // are ever reported.
+            // ループ全体で1つの期限を共有する。呼び出し元ごとに join で30秒待つと、合計は（キャリア数＋2）
+            // ×30秒になり、メソッドの Timeout(120) を超えうる。待機したままの呼び出し元があると、
+            // 未確定のセッション ID を示す前に理由の分からないタイムアウトになってしまう。
             long deadline = System.nanoTime()
                     + TimeUnit.SECONDS.toNanos(20);
             for (int index = 0; index < callers.size(); index++) {
@@ -217,6 +220,8 @@ class HostedHarnessCreateOrLoadPinningTest {
                         "ACTIVE", null, null, 0, 0, 1, 1, null, 1));
         // No client injection: every caller funnels through the cold
         // client() initialisation, which is the frame under test.
+        // クライアントを注入しない。すべての呼び出し元が検査対象の、初回の client() 初期化を通るように
+        // する。
         QwenHostedHarnessConnector connector =
                 new QwenHostedHarnessConnector(properties, sessions,
                         mock(JdbcWorkspaceExecutionStore.class));
@@ -300,6 +305,8 @@ class HostedHarnessCreateOrLoadPinningTest {
         // The count is sound only while the fixture keeps the heartbeat
         // interval at zero: a live heartbeat scheduler would fire its own
         // timer-driven /capabilities hits that read as extra builds.
+        // この回数が正しいのは、フィクスチャのハートビート間隔がゼロの間だけである。ハートビートが有効だ
+        // とタイマーも /capabilities を呼び、追加の構築として数えてしまう。
         assertTrue(capabilitiesHits.get() == 1,
                 "cold burst built " + capabilitiesHits.get()
                         + " HostedHarnessClient instances for " + callerCount

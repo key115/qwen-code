@@ -41,6 +41,11 @@ import static org.mockito.Mockito.when;
  * #13182 finding 3): resurrect while the Action still waits, heal when the
  * projection shows this response's own decision committed, and the mutable
  * gates that keep a stale failure replaying.
+ *
+ * ACTION_RESPONSE の完了時に書く受付段階を検証する。Harness が応答した完了は harness_confirmed、
+ * 応答がなく上限で終了したものは java_durable のままとする。最終的に配送失敗した操作を再送した
+ * 場合（#13182 の指摘3）も検証する。アクションが待機中なら再受付し、投影がこの応答自身の決定の
+ * コミットを示せば修復する。変更されうる条件が許さない間は、記録済みの失敗を返し続ける。
  */
 class ManagedActionStoreTest {
     private static final ObjectMapper JSON = new ObjectMapper();
@@ -155,6 +160,7 @@ class ManagedActionStoreTest {
     }
 
     // The Action park guard finds a Turn's requested Action by this column.
+    // アクション保留の検査は、この列でターンの要求中のアクションを検索する。
     @Test
     void projectsTheActionPromptIdentity() {
         project("requested", null, 1, 1000);
@@ -197,6 +203,8 @@ class ManagedActionStoreTest {
         // The fixture leases RUNNING/JAVA_DURABLE, so the stage assertion
         // alone cannot tell a write apart from a no-op; only complete()
         // writes FAILED.
+        // フィクスチャは RUNNING/JAVA_DURABLE を貸し出すため、段階の検査だけでは書き込みと何もしなかった
+        // 場合を区別できない。FAILED を書くのは complete() だけである。
         assertThat(stringColumn("state", op.operationId())).isEqualTo("FAILED");
         assertThat(stringColumn("admission_stage", op.operationId())).isEqualTo("JAVA_DURABLE");
     }
@@ -220,6 +228,7 @@ class ManagedActionStoreTest {
         lease(admitted.operation().operationId());
 
         // The 400 arm: the Harness answered with a definitive refusal.
+        // 400 の分岐。Harness は最終的な拒否を返した。
         actions.complete(operation(admitted.operation().operationId()), "owner",
                 "invalid_action_response", null, true, 20);
 
@@ -233,6 +242,9 @@ class ManagedActionStoreTest {
     // replays the same key and digest and must re-admit the delivery on the
     // same operation row instead of returning the stale failure receipt
     // forever (issue #13182 finding 3, review).
+    // 配送が再試行上限を過ぎて失敗しても、その応答の処理が必ず終わるわけではない。アクションがまだ待
+    // っていれば、ユーザーがクリックを再試行した際、同じキーとダイジェストで配送を同じ操作行に再受付
+    // する。古い失敗の受領記録を永遠に返さない（#13182 の指摘3、レビュー）。
     @Test
     void aReplayedFailedResponseIsReadmittedWhileTheActionIsStillRequested() {
         project("requested", null, 1, 1000);
@@ -240,6 +252,8 @@ class ManagedActionStoreTest {
         String operationId = admitted.operation().operationId();
         // The first delivery of the answer failed past its retry budget,
         // with the budget-exempt watermark left over from answered attempts.
+        // 最初の応答配送が上限超過で失敗し、以前に応答を受けた試行による回数免除のウォーターマークが残
+        // っている。
         markFailed(operationId, "action_response_delivery_failed", 10, 7);
         jdbc.update("INSERT INTO ma_turn (tenant_id,session_id,turn_id,prompt_id,input_json,payload_digest,"
                         + "status,error_code,retry_after,gmt_create,gmt_modified)"
@@ -256,6 +270,8 @@ class ManagedActionStoreTest {
         // The watermark resets with the attempt count: the re-admitted
         // delivery is a fresh answer whose budget must be able to terminate
         // (review round 7, R7-3).
+        // 再受付した配送は新しい応答の試行で、必要なら回数上限で終了できなければならない。
+        // 試行回数と一緒にウォーターマークもリセットする（レビュー第7回、R7-3）。
         assertThat(intColumn("budget_exempt_attempt", operationId)).isZero();
         assertThat(stringColumn("receipt_id", operationId)).isNull();
         assertThat(stringColumn("failure_code", operationId)).isNull();
@@ -265,6 +281,7 @@ class ManagedActionStoreTest {
         assertThat(turn.get("retry_after")).isNull();
         // The re-admitted row is deliverable again — no recovery path could
         // see the FAILED/CONFIRMED row.
+        // 再受付した行は再び配送可能になる。FAILED/CONFIRMED の行はどの復旧経路からも見えなかった。
         assertThat(actions.deliverable(Long.MAX_VALUE))
                 .anySatisfy(target -> assertThat(target.operationId()).isEqualTo(operationId));
     }
@@ -274,6 +291,9 @@ class ManagedActionStoreTest {
     // the replay keeps returning the recorded terminal failure — and its
     // re-admissibility — until the fence lifts, instead of resurrecting a
     // delivery the migration needs quiesced (review round 7, R7-4).
+    // セッションのストレージに移行フェンスがある間は再受付しない。新規受付なら 409
+    // workspace_unavailable で拒否するため、再送でもフェンスが外れるまで記録済みの最終失敗と再受付の
+    // 可能性を維持し、移行中は静止すべき配送を再開しない（レビュー第7回、R7-4）。
     @Test
     void aReplayedFailedResponseIsNotReadmittedWhileTheStorageIsFenced() {
         bindWorkspace();
@@ -282,6 +302,7 @@ class ManagedActionStoreTest {
         String operationId = admitted.operation().operationId();
         markFailed(operationId, "action_response_delivery_failed", 10, 0);
         // The resurrection arm's evidence that a new delivery must wait.
+        // 新しい配送がまだ待つ必要があることを、再受付分岐に示す証拠。
         jdbc.update("INSERT INTO ma_storage (tenant_id, storage_id, fence_operation_id) VALUES (?, ?, ?)",
                 TENANT, "storage", "op-fence");
 
@@ -299,6 +320,9 @@ class ManagedActionStoreTest {
     // resurrected PENDING row could never complete — counted as an open
     // operation, it would wedge every later lifecycle command on the
     // Session (review round 3, R3-5).
+    // アクションが期限切れなら再送で配送を再開しない。新規受付なら 409 action_expired になり、再び
+    // PENDING にした行は完了できない。未完了操作として数えられ、そのセッションの以後の全
+    // ライフサイクルコマンドが進まなくなる（レビュー第3回、R3-5）。
     @Test
     void aReplayedFailedResponseIsNotReadmittedOnceTheActionExpired() {
         project("requested", null, 1, 1000);
@@ -316,6 +340,7 @@ class ManagedActionStoreTest {
 
     // The same replay against an Action that already ended must not re-open
     // the delivery: the recorded decision is final.
+    // アクションが既に終了している場合も、同じ再送で配送を再開しない。記録済みの決定が最終結果である。
     @Test
     void aReplayedFailedResponseIsNotReadmittedOnceTheActionEnded() {
         project("requested", null, 1, 1000);
@@ -323,6 +348,7 @@ class ManagedActionStoreTest {
         String operationId = admitted.operation().operationId();
         markFailed(operationId, "action_response_delivery_failed", 10, 0);
         // The Action ended with a different decision than this response.
+        // アクションはこの応答とは異なる決定で終了した。
         project("decided", response("deny"), 2, 1000);
 
         var replayed = admit("idem", "digest", response("allow"), 20);
@@ -339,6 +365,9 @@ class ManagedActionStoreTest {
     // COMPLETED with the decision receipt — instead of returning the stale
     // failure forever; the row is never resurrected to PENDING, so a second
     // vote stays impossible (review round 5, R3-5).
+    // 配送自体は成功し、Java の記録だけが誤っているケース。この応答自身の決定ダイジェストでアクション
+    // が決定済みであることを投影が示す。再送はその行を決定の受領記録付き COMPLETED に修復し、
+    // 古い失敗を返し続けない。PENDING に戻すことはなく、2回目の投票はできない（レビュー第5回、R3-5）。
     @Test
     void aReplayedFailedResponseSettlesWhenTheActionDecidedWithThisResponse() {
         project("requested", null, 1, 1000);
@@ -362,6 +391,7 @@ class ManagedActionStoreTest {
                 .isEqualTo(actions.find(TENANT, SESSION, ACTION).orElseThrow().decisionReceiptId());
         // The settled row stays out of the outbox: it is terminal, not
         // re-deliverable.
+        // 確定済みの行は outbox に戻らない。終端に達しており再配送できない。
         assertThat(actions.deliverable(Long.MAX_VALUE)).isEmpty();
         var turn = jdbc.queryForMap("SELECT error_code, retry_after FROM ma_turn"
                 + " WHERE tenant_id=? AND session_id=? AND turn_id=?", TENANT, SESSION, "turn");
@@ -376,6 +406,10 @@ class ManagedActionStoreTest {
     // receipt. The replay is past the deadline, which also pins that the
     // heal — never the resurrection — is what fires for this code
     // (review R2-4).
+    // 決定が期限切れという終端結果も、配送失敗時にダイジェスト一致による修復で直すのと同種の誤った永続
+    // 記録である。Harness はアクションの期限前に決定をコミット済みで Java の記録だけが誤っているので、
+    // 再送は決定の受領記録でその行を確定する。再送自体は期限後であり、このコードでは再受付でなく修復が
+    // 起きることも検証できる（レビュー R2-4）。
     @Test
     void aReplayedDecisionExpiredResponseSettlesWhenTheActionDecidedWithThisResponse() {
         project("requested", null, 1, 1000);
@@ -405,6 +439,8 @@ class ManagedActionStoreTest {
     // The re-admission gate keeps the Session check: on a Session that no
     // longer accepts responses the replay returns the recorded failure
     // instead of re-admitting deliveries that can never land.
+    // 再受付でもセッションを検査する。応答を受け付けなくなったセッションでは永久に届かない配送を再受付
+    // せず、再送に記録済みの失敗を返す。
     @Test
     void aReplayedFailedResponseIsNotReadmittedOnAnInactiveSession() {
         project("requested", null, 1, 1000);
@@ -425,6 +461,8 @@ class ManagedActionStoreTest {
     // A FAILED the Harness itself produced is terminal for good: re-sending
     // the identical body would only repeat the refusal, so the replay keeps
     // returning the recorded row even while the Action is still requested.
+    // Harness 自身が返した FAILED は最終結果である。同じ本文を再送しても拒否を繰り返すだけなので、
+    // アクションがまだ要求中でも記録済みの行を返す。
     @Test
     void aDefinitiveHarnessRefusalIsNotReadmitted() {
         project("requested", null, 1, 1000);
@@ -446,6 +484,9 @@ class ManagedActionStoreTest {
     // the role is revoked, instead of re-arming a delivery it may no longer
     // make — while the read-only replay of the recorded failure stays open
     // to it (review round 10, R10-1).
+    // 行を変更する2つの再送分岐は、変更されうるアクターの条件を再確認する。Workspace ロールのみに基づ
+    // いて受け付けられた呼び出し元は、ロールを失えば直ちに再受付できなくなる。許可されない配送を再開
+    // しない一方、記録済みの失敗を読むだけの再送は許す（レビュー第10回、R10-1）。
     @Test
     void aReplayedFailedResponseIsNotReadmittedOnceTheOperatorRoleWasRevoked() {
         bindWorkspace();
@@ -456,6 +497,7 @@ class ManagedActionStoreTest {
         markFailed(operationId, "action_response_delivery_failed", 10, 0);
 
         // The role arm admits the resurrect while the role stands.
+        // ロールが有効な間は、ロールの分岐で再受付を許す。
         var readmitted = admitAs("operator", "idem", "digest", response("allow"), 20);
         assertThat(readmitted.replayed()).isTrue();
         assertThat(readmitted.operation().state()).isEqualTo("PENDING");
@@ -481,6 +523,10 @@ class ManagedActionStoreTest {
     // the fresh path's 409 instead of a PENDING row the arbiter can never
     // reach, and the recorded failure keeps its re-admissibility for when
     // the facts are restored (review round 12, R12-2).
+    // 再受付は配送を有効に戻すので、新規受付とまったく同じように配送可能性を確認する。
+    // 接続済みセッションの作成者が Workspace の許可を失い実行条件を満たさなくなったら、調停処理が到達
+    // できない PENDING 行を作らず、新規経路と同じ 409 を返す。条件の復帰後に再受付できるよう、
+    // 記録済みの失敗は維持する（レビュー第12回、R12-2）。
     @Test
     void aReplayedFailedResponseIsNotReadmittedOnceTheExecutionFactsLapsed() {
         bindWorkspace();
@@ -490,6 +536,7 @@ class ManagedActionStoreTest {
         markFailed(operationId, "action_response_delivery_failed", 10, 0);
 
         // The owner arm admits the resurrect while the facts stand.
+        // 条件が満たされている間は、所有者の分岐で再受付を許す。
         var readmitted = admitAs("owner", "idem", "digest", response("allow"), 20);
         assertThat(readmitted.replayed()).isTrue();
         assertThat(readmitted.operation().state()).isEqualTo("PENDING");
@@ -510,6 +557,7 @@ class ManagedActionStoreTest {
 
     // The digest-match heal settles the row too, so it answers the revoked
     // role the same way.
+    // ダイジェスト一致による修復も行を確定するため、ロールが取り消された場合は同じように応答する。
     @Test
     void aReplayedDecisionExpiredResponseIsNotSettledOnceTheOperatorRoleWasRevoked() {
         bindWorkspace();
@@ -521,6 +569,7 @@ class ManagedActionStoreTest {
         project("decided", response("allow"), 2, 1000);
 
         // The role arm admits the heal while the role stands.
+        // ロールが有効な間は、ロールの分岐で修復を許す。
         var settled = admitAs("operator", "idem", "digest", response("allow"), 2000);
         assertThat(settled.operation().state()).isEqualTo("COMPLETED");
 
@@ -546,6 +595,9 @@ class ManagedActionStoreTest {
     // exactly like the public Shell family, so a Workspace operator who is
     // not the recorded owner must not answer its Actions either (review
     // round 6, R6-1).
+    // 外部 Shell プロファイルは公開 Shell 系統と同様、所有者の Runtime でコマンドを実行する。
+    // 記録上の所有者でない Workspace 運用者は、このプロファイルのアクションにも応答できてはならない
+    // （レビュー第6回、R6-1）。
     @ParameterizedTest
     @ValueSource(strings = {"hosted-workspace-shell/1", "hosted-workspace-external-shell/1"})
     void onlyTheRecordedOwnerMayAnswerAShellProfilesActions(String profile) {
@@ -702,6 +754,8 @@ class ManagedActionStoreTest {
 
     // The terminally failed first delivery: budget spent, receipt written,
     // out of every recovery scan.
+    // 最終失敗となった初回配送。回数を使い切り、受領記録は書き込み済みで、すべての復旧走査の対象から
+    // 外れている。
     private void markFailed(String operationId, String failureCode, int attempts, int exempt) {
         jdbc.update("UPDATE ma_operation SET state = 'FAILED', phase = 'FAILED',"
                         + " delivery_state = 'CONFIRMED', admission_stage = 'JAVA_DURABLE',"
@@ -726,6 +780,8 @@ class ManagedActionStoreTest {
 
     // A bound Session: the Workspace row, the binding columns the contract
     // requires, and the recorded owner the identity arm matches.
+    // 接続済みのセッション。Workspace 行、契約上必要なバインディング列、識別情報の分岐が照合する記録
+    // 済みの所有者を用意する。
     private void bindWorkspace() {
         jdbc.update("INSERT INTO ma_workspace (tenant_id, workspace_id,"
                         + " workspace_generation, storage_id, display_name, config_ref,"

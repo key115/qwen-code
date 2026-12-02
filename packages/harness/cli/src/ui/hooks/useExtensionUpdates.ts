@@ -10,6 +10,8 @@
  * The shared confirmation queue remains active because local TUI features use
  * it independently of extension updates.
  */
+// プラグインへの移行で拡張機能の更新用フックを削除した。
+// 共通の確認キューはローカル TUI が拡張機能の更新とは独立に利用するため、引き続き有効。
 
 import { useCallback, useMemo, useState } from 'react';
 import type { ConfirmationRequest } from '../types.js';
@@ -34,6 +36,7 @@ export const useConfirmUpdateRequests = () => {
   const dispatchConfirmUpdateExtensionRequests = useCallback(
     (_action: unknown) => {
       // no-op
+      // 何もしない
     },
     [],
   );
@@ -60,6 +63,7 @@ export const useExtensionUpdates = (
   );
   const dispatchExtensionStateUpdate = useCallback((_action: unknown) => {
     // no-op
+    // 何もしない
   }, []);
 
   return {

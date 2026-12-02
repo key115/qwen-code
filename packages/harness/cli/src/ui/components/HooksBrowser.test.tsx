@@ -17,6 +17,7 @@ import {
 import { createMockSettings } from '../../test-utils/settings.js';
 
 // ─── Test Helpers ──────────────────────────────────────────────────────────
+// テスト用の補助関数
 
 function makeHookEntry(
   overrides: Partial<HookRegistryEntry> & {
@@ -49,6 +50,7 @@ function makeMockConfig(hooks: HookRegistryEntry[]): Config {
 }
 
 // ─── Tests ──────────────────────────────────────────────────────────────────
+// ─── テスト ──────────────────────────────────────────────────────────────────
 
 describe('HooksBrowser', () => {
   let mockSettings: ReturnType<typeof createMockSettings>;
@@ -79,6 +81,8 @@ describe('HooksBrowser', () => {
 
     const frame = lastFrame();
     // On a creatable tab (project by default), the "+ New" entry is always shown
+    // 作成できるタブでは「+ New」が常に表示される。
+    // 初期選択はプロジェクトのタブ。
     expect(frame).toContain('[+] New Project Hook');
     unmount();
   });
@@ -105,8 +109,10 @@ describe('HooksBrowser', () => {
     expect(frame).toContain('Local (0)');
     expect(frame).toContain('User (1)');
     // Plugin tab is hidden when no plugin hooks exist
+    // プラグインのフックがなければ、そのタブは表示しない。
     expect(frame).not.toContain('Plugin');
     // Runtime hooks should not appear as a tab
+    // 実行時に登録されたフックにはタブを表示しない。
     expect(frame).not.toContain('Built-in');
     unmount();
   });
@@ -173,6 +179,7 @@ describe('HooksBrowser', () => {
     expect(frame).toContain('Local (0)');
     expect(frame).toContain('User (0)');
     // Plugin tab is hidden when no plugin hooks exist
+    // プラグインのフックがなければ、そのタブは表示しない。
     expect(frame).not.toContain('Plugin');
     unmount();
   });
@@ -250,6 +257,7 @@ describe('HooksBrowser', () => {
   // skip: 现存失败
   it.skip('filters out system and runtime hooks (non-user-visible)', async () => {
     // System and Runtime hooks are filtered out by isUserVisibleHook
+    // isUserVisibleHook がシステムと実行時のフックを表示対象から除く。
     const hooks: HookRegistryEntry[] = [
       makeHookEntry({ source: ConfigSource.System }),
       makeHookEntry({ source: ConfigSource.Runtime }),

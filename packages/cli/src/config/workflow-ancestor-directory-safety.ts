@@ -9,6 +9,9 @@ import * as path from 'node:path';
 
 export function isWorkflowAncestorDirectorySafe(directory: string): boolean {
   // Windows mode bits do not describe its ACLs.
+  //
+  // 日本語
+  // Windows のモードビットでは ACL を表せない。
   if (process.platform === 'win32') return true;
   for (const location of [
     directory,

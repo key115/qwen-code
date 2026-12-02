@@ -113,6 +113,8 @@ function failed(name: string): Contexts[number] {
 }
 
 /** A workflow GitHub could not start: a failure with no job and no log. */
+// GitHub が開始できなかったワークフロー。
+// 失敗は記録されるが、ジョブもログもない。
 function startupFailurePr(): PrData {
   const data = pr();
   data.commits.nodes[0]!.commit.checkSuites = {
@@ -263,6 +265,8 @@ describe('runSnapshot: the stale-base hint', () => {
     respond(startupFailurePr());
     runSnapshot({ pr: 7 });
     // The failure is really there — only its kind keeps compare away.
+    // 実際に失敗はある。
+    // 比較の問い合わせを省くのは、その失敗の種類だけが理由。
     const events = (
       JSON.parse(readFileSync(paths().snapshotPath, 'utf8')) as {
         events: Array<{ type: string; startupFailure?: boolean }>;
@@ -279,6 +283,8 @@ describe('runSnapshot: the stale-base hint', () => {
     mocks.remoteRef.mockReturnValue(HEAD);
     // The checks describe the new head, so only `lagging` keeps them out:
     // without it this snapshot would carry a failed check.
+    // チェックは新しい先端のものなので、除外するのは `lagging` の判定だけ。
+    // これがなければスナップショットに失敗したチェックが含まれる。
     const laggingPr = pr({ headRefOid: NEXT_HEAD }, [failed('Test')]);
     laggingPr.commits.nodes[0]!.commit.oid = NEXT_HEAD;
     respond(laggingPr);
@@ -293,6 +299,8 @@ describe('runSnapshot: the stale-base hint', () => {
     runSnapshot({ pr: 7, repo: 'o/r', gate: true });
     // The gate really reported the failure — the hint is the round's to
     // compute, not a silence that would pass this test vacuously.
+    // ゲートが実際に失敗を報告したことも確かめる。
+    // ヒントを計算するのはラウンド側で、ゲートが無反応だっただけでこのテストが通らないようにする。
     const line = JSON.parse(mocks.stdout.mock.calls[0]![0] as string) as {
       events: Array<{ type: string }>;
       baseBehind?: boolean;
@@ -315,6 +323,7 @@ describe('runSnapshot: the stale-base hint', () => {
     };
     expect(snapshot.action).toBe('resync');
     // Both events are really there: the round is not empty.
+    // 両方のイベントが実際に含まれており、ラウンドは空ではない。
     const types = snapshot.events.map((event) => event.type);
     expect(types).toContain('head_moved_externally');
     expect(types).toContain('ci_failed');
@@ -374,6 +383,8 @@ describe('runSnapshot: the stale-base hint', () => {
     );
     // The push target cannot be read; the watch's own pushed head is not
     // someone else's push, and the checks describe the new head.
+    // プッシュ先を読み取れない。
+    // 監視自身がプッシュした先端は他の人のプッシュではなく、チェックは新しい先端のもの。
     mocks.remoteRef.mockReturnValue(undefined);
     const pushed = pr({ headRefOid: NEXT_HEAD }, [failed('Test')]);
     pushed.commits.nodes[0]!.commit.oid = NEXT_HEAD;

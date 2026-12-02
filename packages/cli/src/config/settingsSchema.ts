@@ -68,6 +68,9 @@ export type SettingsValue =
  * Setting datatypes that "toggle" through a fixed list of options
  * (e.g. an enum or true/false) rather than allowing for free form input
  * (like a number or string).
+ *
+ * 日本語
+ * 数値や文字列の自由入力を受け付けず、列挙型や true/false のような固定の選択肢から切り替える設定のデータ型。
  */
 export const TOGGLE_TYPES: ReadonlySet<SettingsType | undefined> = new Set([
   'boolean',
@@ -78,6 +81,9 @@ export const TOGGLE_TYPES: ReadonlySet<SettingsType | undefined> = new Set([
  * Setting types edited as a number in the settings dialogs. `integer` is a
  * number the write-time validator also requires to be whole; handling it as
  * anything else leaves the setting uneditable.
+ *
+ * 日本語
+ * 設定ダイアログで数値として編集する型。`integer` は数値の一種で、書き込み時の検証では整数であることも要求する。ほかの種類として扱うと編集できない。
  */
 export function isNumericSettingType(type: SettingsType | undefined): boolean {
   return type === 'number' || type === 'integer';
@@ -97,8 +103,14 @@ export interface SettingDefinition {
   // `default: undefined as <type> | undefined`): it is load-bearing for the
   // `satisfies SettingsSchema` constraint and `InferSettings` below, and at
   // runtime it feeds only display and reset paths, never the load path.
+  //
+  // 日本語
+  // 固定の既定値がない場合にも必須。その場合は
+  // `default: undefined as <type> | undefined` とする。下の
+  // `satisfies SettingsSchema` 制約と `InferSettings` に必要で、
+  // 実行時には表示やリセットにだけ使い、読み込みには使わない。
   default: SettingsValue;
-  /** What a dialog toggle writes when the setting is unset and has no default. */
+  /** What a dialog toggle writes when the setting is unset and has no default. （設定が未指定で既定値もないとき、ダイアログで切り替えると書き込まれる値。） */
   unsetToggleValue?: boolean;
   description?: string;
   parentKey?: string;
@@ -106,17 +118,17 @@ export interface SettingDefinition {
   properties?: SettingsSchema;
   showInDialog?: boolean;
   mergeStrategy?: MergeStrategy;
-  /** Enum type options  */
+  /** Enum type options  （列挙型の選択肢。） */
   options?: readonly SettingEnumOption[];
-  /** Schema for array items when type is 'array' */
+  /** Schema for array items when type is 'array' （型が 'array' の場合の、各要素のスキーマ。） */
   items?: SettingItemDefinition;
-  /** Minimum value for number/integer-type settings. */
+  /** Minimum value for number/integer-type settings. （数値型または整数型の設定で許される最小値。） */
   minimum?: number;
-  /** Maximum value for number/integer-type settings. */
+  /** Maximum value for number/integer-type settings. （数値型または整数型の設定で許される最大値。） */
   maximum?: number;
-  /** Values rejected even when they fall within the declared range. */
+  /** Values rejected even when they fall within the declared range. （宣言した範囲内でも拒否する値。） */
   excludedValues?: ReadonlyArray<string | number>;
-  /** Optional custom value validator returning an error message when invalid. */
+  /** Optional custom value validator returning an error message when invalid. （任意のカスタム検証関数。不正な場合にエラーメッセージを返す。） */
   validate?: (value: unknown) => string | undefined;
   /**
    * Primitive shapes a field accepted before it was expanded to its current
@@ -137,6 +149,10 @@ export interface SettingDefinition {
    * object compatibility should land their own branch in
    * `convertSettingToJsonSchema` (with proper `enum:` / `properties:`
    * companions) instead of widening this set.
+   *
+   * 日本語
+   * 現在の型に拡張される前にフィールドが受け付けていた基本型。出力する JSON Schema ではフィールドを `anyOf` で包み、ランタイムの移行前に古い形式が IDE の検証でエラーにならないようにする。実行時の挙動には作用せず、エディター向けの互換性情報として使う。
+   * 対象は生成処理が `{ type: <legacyType> }` のように一行で忠実に出力できる型に限定する。`'enum'` は JSON Schema で有効な `type` ではない。列挙の制約は `enum` キーワードで表すため、ここで許すと不正な `settings.schema.json` が生成される。`'object'` は有効な型だが、単に `{ type: 'object' }` とすると任意のオブジェクトを受理し、拡張前の制約より広くなりやすい。将来、列挙や構造を持つオブジェクトとの互換性が必要になったら、この型の集合を広げず、`convertSettingToJsonSchema` に専用分岐を追加し、適切な `enum:` や `properties:` を出力する。
    */
   legacyTypes?: ReadonlyArray<'boolean' | 'string' | 'number' | 'array'>;
   /**
@@ -150,6 +166,10 @@ export interface SettingDefinition {
    * one valid case so far is settings whose accepted runtime shape is a
    * union (e.g. string | { path } | { small, large }) that the
    * SettingDefinition `type` field cannot express.
+   *
+   * 日本語
+   * JSON Schema 生成時の例外指定。指定したオブジェクトは `type` や `properties` などから組み立てる形式の代わりに、その設定の properties エントリにそのまま出力する。`description` は引き続き SettingDefinition から引き継ぐ。
+   * 通常の変換を使えば元のスキーマだけで管理できるため、例外指定は必要な箇所に限る。現時点で該当するのは、ランタイムで受け付ける形式の共用体（例として string、{ path }、{ small, large }）を SettingDefinition の `type` フィールドで表現できない設定である。
    */
   jsonSchemaOverride?: Record<string, unknown>;
 }
@@ -157,6 +177,9 @@ export interface SettingDefinition {
 /**
  * Schema definition for array item types.
  * Supports simple types (string, number, boolean) and complex object types.
+ *
+ * 日本語
+ * 配列要素の型を定めるスキーマ。文字列、数値、真偽値などの単純型と、構造を持つオブジェクト型に対応する。
  */
 export interface SettingItemDefinition {
   type: 'string' | 'number' | 'boolean' | 'object' | 'array';
@@ -182,12 +205,18 @@ export interface SettingsSchema {
 /**
  * Source for a single tier of custom ASCII art. Either an inline string
  * or a reference to a file on disk that contains the art.
+ *
+ * 日本語
+ * カスタム ASCII アートの一つの幅区分に使う入力。文字列を直接指定するか、アートを含むファイルを参照する。
  */
 export type AsciiArtSource = string | { path: string };
 
 /**
  * Setting value for `ui.customAsciiArt`. Accepts a bare source (treated as
  * both width tiers), or a width-aware `{small, large}` object.
+ *
+ * 日本語
+ * `ui.customAsciiArt` の設定値。幅に関係なく使う単一の入力か、幅別に指定する `{small, large}` オブジェクトを受け付ける。
  */
 export type CustomAsciiArtSetting =
   | AsciiArtSource
@@ -196,6 +225,9 @@ export type CustomAsciiArtSetting =
 /**
  * Common items schema for hook definitions.
  * Used by all hook event types in the hooks configuration.
+ *
+ * 日本語
+ * フック定義の各項目に共通するスキーマ。フック設定の全イベント種別で使う。
  */
 const HOOK_DEFINITION_ITEMS: SettingItemDefinition = {
   type: 'object',
@@ -310,9 +342,15 @@ export type DnsResolutionOrder = 'ipv4first' | 'verbatim';
  * The canonical schema for all settings.
  * The structure of this object defines the structure of the `Settings` type.
  * `as const` is crucial for TypeScript to infer the most specific types possible.
+ *
+ * 日本語
+ * すべての設定の基準となるスキーマ。このオブジェクトの構造が `Settings` 型の構造を決める。`as const` により、TypeScript が可能な限り具体的な型を推論できる。
  */
 const SETTINGS_SCHEMA = {
   // Maintained for compatibility/criticality
+  //
+  // 日本語
+  // 互換性を保つため、または重要な項目のため維持する。
   mcpServers: {
     type: 'object',
     label: 'MCP Servers',
@@ -321,6 +359,12 @@ const SETTINGS_SCHEMA = {
     // SettingsWatcher → reinitializeMcpServers path. Marking it
     // restart-required would make the watcher suppress MCP-only edits, so the
     // listener that drives the reconcile would never fire.
+    //
+    // 日本語
+    // ホットリロード対応（サブタスク3）。実行中の編集は
+    // SettingsWatcher から reinitializeMcpServers に渡り、その場で反映する。
+    // 再起動が必要とすると、ウォッチャーが MCP だけの編集を抑制するため、
+    // 反映を行うリスナーが呼ばれなくなる。
     requiresRestart: false,
     default: {} as Record<string, MCPServerConfig>,
     description: 'Configuration for MCP servers.',
@@ -329,6 +373,9 @@ const SETTINGS_SCHEMA = {
   },
 
   // Channels configuration (Telegram, Discord, etc.)
+  //
+  // 日本語
+  // Telegram や Discord などのチャネル設定。
   channels: {
     type: 'object',
     label: 'Channels',
@@ -452,6 +499,9 @@ const SETTINGS_SCHEMA = {
   },
 
   // Model providers configuration grouped by provider id
+  //
+  // 日本語
+  // プロバイダー ID ごとのモデルプロバイダー設定。
   modelProviders: {
     type: 'object',
     label: 'Model Providers',
@@ -464,6 +514,9 @@ const SETTINGS_SCHEMA = {
   },
 
   // Maps a custom modelProviders provider id to its SDK protocol (AuthType).
+  //
+  // 日本語
+  // modelProviders のカスタムプロバイダー ID を、SDK のプロトコル（AuthType）に対応付ける。
   providerProtocol: {
     type: 'object',
     label: 'Provider Protocols',
@@ -487,6 +540,9 @@ const SETTINGS_SCHEMA = {
   },
 
   // Environment variables fallback
+  //
+  // 日本語
+  // フォールバックに使う環境変数。
   env: {
     type: 'object',
     label: 'Environment Variables',
@@ -534,12 +590,20 @@ const SETTINGS_SCHEMA = {
         category: 'General',
         // Generic settings edits do not rebuild the running system instruction;
         // `/output-style` owns the separate live-update path.
+        //
+        // 日本語
+        // 通常の設定編集では、実行中のシステム指示を組み立て直さない。
+        // 実行中の更新は `/output-style` が別経路で処理する。
         requiresRestart: true,
         default: undefined as string | undefined,
         description:
           'Name of the output style that shapes how responses are written: a built-in such as "Concise" or "Explanatory", or a custom style\'s name — its frontmatter `name`, defaulting to the file name without ".md" — from ~/.qwen/output-styles or .qwen/output-styles. Leave unset for the default style. Change it with /output-style. Only the built-ins are available in --bare and --safe-mode.',
         // The style list includes user/project-defined entries; the dedicated
         // /output-style picker owns selection rather than a static enum here.
+        //
+        // 日本語
+        // スタイル一覧にはユーザーやプロジェクトの定義が含まれる。ここで
+        // 固定の選択肢を列挙せず、専用の /output-style ピッカーが選択を処理する。
         showInDialog: false,
       },
       vimMode: {
@@ -644,6 +708,12 @@ const SETTINGS_SCHEMA = {
         // users should be opted into silently, especially when `fastModel`
         // is unset and the call would land on the main coding model.
         // Manual `/recap` works regardless.
+        //
+        // 日本語
+        // 既定ではオフ。バックグラウンドで自動的に LLM を呼び出す動作を
+        // 予告なく有効にすべきではない。特に `fastModel` が未指定だと、
+        // メインのコーディングモデルを呼び出してしまう。
+        // 手動の `/recap` はこの設定にかかわらず動く。
         default: false,
         description:
           'Auto-show a one-line "where you left off" recap when returning to the terminal after being away. Off by default. Use /recap to trigger manually regardless of this setting.',
@@ -667,6 +737,11 @@ const SETTINGS_SCHEMA = {
         // LoadedSettings._merged is cached without verified setValue→recompute
         // paths in all UI flows. Mark restart-required so users aren't
         // surprised when a mid-session edit doesn't take effect immediately.
+        //
+        // 日本語
+        // LoadedSettings._merged はキャッシュされるが、すべての UI の経路で
+        // setValue から再計算されることは確認できていない。
+        // セッション途中の編集がすぐ反映されないことが分かるよう、再起動を必須にする。
         requiresRestart: true,
         default: 30,
         minimum: 0,
@@ -683,6 +758,12 @@ const SETTINGS_SCHEMA = {
         // schema publishes the same "enabled by default" hint users see
         // at runtime. The empty-object form here would silently lose
         // editor-surfaced defaults.
+        //
+        // 日本語
+        // `normalizeGitCoAuthor` の実行時の既定値に合わせる。IDE の
+        // スキーマで、実行時と同じ「既定で有効」の案内を出すため。
+        // ここで空のオブジェクトを使うと、
+        // エディターで既定値が示されなくなる。
         default: { commit: true, pr: true },
         description:
           'Attribution added to git commits and pull requests created through Qwen Code.',
@@ -693,6 +774,14 @@ const SETTINGS_SCHEMA = {
         // editing settings.json in VS Code don't see a spurious warning
         // until they run qwen once. Config.normalizeGitCoAuthor handles
         // the boolean at runtime.
+        //
+        // 日本語
+        // V4 より前の設定では、値は単一の真偽値だった。V3 から V4 への
+        // 移行で初回起動時に書き換えるが、IDE のスキーマ検証は
+        // それより早い。ユーザーが VS Code で settings.json を編集したとき、
+        // qwen を一度実行するまで誤った警告が出ないよう、真偽値も受理する。
+        // ランタイムでは Config.normalizeGitCoAuthor が
+        // 真偽値を処理する。
         legacyTypes: ['boolean'],
         properties: {
           commit: {
@@ -802,6 +891,11 @@ const SETTINGS_SCHEMA = {
         // Read once at startup via Config.preventSystemSleep (a readonly field
         // captured in loadCliConfig), so a runtime toggle only takes effect
         // after restart.
+        //
+        // 日本語
+        // 起動時に Config.preventSystemSleep から一度だけ読み込む。
+        // loadCliConfig で取り込む読み取り専用フィールドなので、
+        // 実行中に切り替えても再起動するまで反映されない。
         requiresRestart: true,
         default: true,
         description:
@@ -995,6 +1089,12 @@ const SETTINGS_SCHEMA = {
         // settingsSchema test pins these options against
         // `Object.values(OutputFormat)`, so a format added in core fails
         // that test until this list and the regenerated JSON follow.
+        //
+        // 日本語
+        // 値はランタイムの `OutputFormat` 列挙の各要素。
+        // settingsSchema のテストがこの選択肢を
+        // `Object.values(OutputFormat)` に照合するため、コアに形式を追加すると
+        // この一覧と再生成した JSON が追従するまでテストが失敗する。
         options: [
           { value: OutputFormat.TEXT, label: 'Text' },
           { value: OutputFormat.JSON, label: 'JSON' },
@@ -1436,6 +1536,13 @@ const SETTINGS_SCHEMA = {
         // its compact view on too. Kept schema-registered (mirrors
         // `voiceModel`) so settings files that still carry the key load
         // without warnings; nothing reads the value anymore.
+        //
+        // 日本語
+        // すべての画面で廃止済み。TUI は簡潔なツール出力を常時有効にし、
+        // Ctrl+O でトランスクリプトを開く。Web Shell も
+        // 簡潔表示を常時有効にした。`voiceModel` と同様にスキーマ登録だけ維持し、
+        // キーが残る設定ファイルも警告なしで読み込めるようにする。
+        // この値を読む処理はもうない。
         description:
           'Retired: compact view is always on in both the TUI and the web shell. The key is kept so existing settings files do not warn.',
         showInDialog: false,
@@ -1558,10 +1665,25 @@ const SETTINGS_SCHEMA = {
         // than one permissive object branch, so VS Code rejects nonsense
         // like `{ path, small, large }` (which the runtime would also
         // reject — see `normalizeTiers` in `customBanner.ts`).
+        //
+        // 日本語
+        // ランタイムは、直接書いた文字列、{path}、
+        // 各幅区分が文字列または {path} である {small,large} の三形式を受け付ける。
+        // SettingDefinition を `type: 'object'` にするとアプリ内ダイアログに表示されず、
+        // TUI に複数行の ASCII アートエディターを出さずに済む。一方、
+        // VS Code でドキュメントどおりの文字列が誤って拒否されないよう、
+        // JSON Schema には実際の共用体を定義する。
+        // ここの `oneOf` は緩いオブジェクトを一つ使う代わりに、相互に排他的な
+        // 三つの分岐を使う。これにより VS Code は
+        // `{ path, small, large }` のような不正な組み合わせを拒否できる。
+        // ランタイムも拒否する。 `customBanner.ts` の `normalizeTiers` を参照。
         jsonSchemaOverride: {
           oneOf: [
             { type: 'string' },
             // Bare `{path}` — no tier keys allowed.
+            //
+            // 日本語
+            // 単独の `{path}` 形式。幅区分のキーは使えない。
             {
               type: 'object',
               properties: { path: { type: 'string' } },
@@ -1570,6 +1692,10 @@ const SETTINGS_SCHEMA = {
             },
             // Width-aware `{small?, large?}` — `path` not allowed at this
             // level; each tier is itself string-or-`{path}`.
+            //
+            // 日本語
+            // 幅区分を指定する `{small?, large?}` 形式。この階層では `path` を指定できない。
+            // 各幅区分には文字列または `{path}` を使う。
             {
               type: 'object',
               properties: {
@@ -1898,6 +2024,10 @@ const SETTINGS_SCHEMA = {
     category: 'Model',
     // Read once in the Config constructor; only `/model --vision --timeout`
     // also updates the running session, so other edits need a restart.
+    //
+    // 日本語
+    // Config のコンストラクターで一度だけ読む。実行中のセッションも更新するのは
+    // `/model --vision --timeout` だけなので、それ以外の編集には再起動が必要。
     requiresRestart: true,
     default: undefined as number | undefined,
     minimum: 1,
@@ -1974,6 +2104,9 @@ const SETTINGS_SCHEMA = {
           { value: 'max', label: 'Max' },
         ],
         // WebShell persists none; the TUI keeps its existing tier-only control.
+        //
+        // 日本語
+        // Web Shell は設定値を永続化せず、TUI は既存の幅区分だけの操作を維持する。
         jsonSchemaOverride: {
           type: 'string',
           enum: ['none', ...REASONING_EFFORT_TIERS],
@@ -2185,6 +2318,10 @@ const SETTINGS_SCHEMA = {
         category: 'Model',
         // LoadedSettings._merged is cached without verified setValue→recompute
         // paths in all UI flows (same rationale as general.cleanupPeriodDays).
+        //
+        // 日本語
+        // LoadedSettings._merged はキャッシュされるが、すべての UI の経路で
+        // すべての UI 経路に適用する。理由は general.cleanupPeriodDays と同じ。
         requiresRestart: true,
         default: DEFAULT_OPENAI_LOG_RETENTION_DAYS,
         minimum: 0,
@@ -3323,6 +3460,12 @@ const SETTINGS_SCHEMA = {
             // budget larger than the window and unconditionally preload every
             // deferred tool, defeating the point of the threshold. Bound it the
             // way autoCompactThreshold bounds its fraction.
+            //
+            // 日本語
+            // コンテキストウィンドウに対する割合。100 を超えると
+            // ウィンドウより予算が大きくなり、遅延読み込み対象のツールをすべて
+            // 無条件で事前に読み込むため、しきい値の意味がなくなる。
+            // autoCompactThreshold が割合を制限する方法に合わせて範囲を決める。
             jsonSchemaOverride: {
               type: 'number',
               minimum: 0,
@@ -3441,6 +3584,9 @@ const SETTINGS_SCHEMA = {
         },
       },
       // Legacy tool permission fields – kept for backward compatibility.
+      //
+      // 日本語
+      // 後方互換性のために残す、旧ツール権限のフィールド。
       core: {
         type: 'array',
         label: 'Core Tools (deprecated)',
@@ -3576,6 +3722,13 @@ const SETTINGS_SCHEMA = {
         // steering reads the same startup-built Config on each submission,
         // so changing the settings file mid-session cannot update any of the
         // three surfaces until the next launch.
+        //
+        // 日本語
+        // Workflow ツールはツールレジストリを構築する際に一度だけ登録し、
+        // /workflows の有効性はコマンドの読み込み時に決まる。
+        // キーワードによる誘導も送信のたびに起動時に作った同じ Config を読むため、
+        // セッション途中で設定ファイルを編集しても、
+        // これら三つの経路に反映されるのは次回起動時になる。
         requiresRestart: true,
         default: false,
         description:
@@ -3590,6 +3743,12 @@ const SETTINGS_SCHEMA = {
         // while the Config is constructed, and /lsp is gated when commands
         // load, so a mid-session change cannot attach a client to a session
         // that started without one.
+        //
+        // 日本語
+        // ネイティブの LSP サービスと言語サーバーの子プロセスは
+        // Config を構築するときに作られ、/lsp の有効性はコマンドの読み込み時に決まる。
+        // そのため、クライアントなしで始まったセッションに
+        // 途中から設定を変えてクライアントを追加することはできない。
         requiresRestart: true,
         default: false,
         description:
@@ -3602,6 +3761,10 @@ const SETTINGS_SCHEMA = {
         category: 'Tools',
         // Read on the next prompt: the change is announced to the model then,
         // and runs started afterwards use the new agent threshold.
+        //
+        // 日本語
+        // 次のプロンプトで設定を読み、そのときにモデルへ変更を知らせる。
+        // その後に始まる実行では、新しいエージェントのしきい値を使う。
         requiresRestart: false,
         default: 'medium',
         description:
@@ -3620,6 +3783,10 @@ const SETTINGS_SCHEMA = {
         category: 'Tools',
         // The Workflow tool builds its description and parameter schema from
         // this once, while the tool registry is built.
+        //
+        // 日本語
+        // Workflow ツールはツールレジストリの構築時に一度だけ、
+        // この設定から説明とパラメーターのスキーマを組み立てる。
         requiresRestart: true,
         default: false,
         description:
@@ -3721,6 +3888,13 @@ const SETTINGS_SCHEMA = {
         // (VSCode, JetBrains via JSON Schema) flags `0`, `-1`, `1.5`
         // BEFORE the user restarts the daemon. The bare `type:'number'`
         // mapping accepts all of these.
+        //
+        // 日本語
+        // run-qwen-serve.ts は `Number.isInteger(n) && n >= 1` を検証し、
+        // 条件を満たさなければ起動を拒否する。生成スキーマを上書きして、
+        // VS Code や JetBrains が JSON Schema を通じて `0`、`-1`、`1.5` などを
+        // デーモンの再起動前にエラーとして検出できるようにする。
+        // 単なる `type:'number'` の変換では、これらをすべて受理してしまう。
         jsonSchemaOverride: {
           type: 'integer',
           minimum: 1,
@@ -3759,6 +3933,11 @@ const SETTINGS_SCHEMA = {
         // Hot-reloadable (sub-task 3): read by mcpGatingEqual and re-applied
         // live during reconcile. See mcpServers above for why this must not be
         // restart-required.
+        //
+        // 日本語
+        // ホットリロード対応（サブタスク3）。mcpGatingEqual が読み、構成を
+        // 再調整する際にその場で反映する。再起動を不要にする理由は
+        // 上の mcpServers を参照。
         requiresRestart: false,
         default: undefined as string[] | undefined,
         description:
@@ -3773,6 +3952,11 @@ const SETTINGS_SCHEMA = {
         // Hot-reloadable (sub-task 3): read by mcpGatingEqual and re-applied
         // live during reconcile. See mcpServers above for why this must not be
         // restart-required.
+        //
+        // 日本語
+        // ホットリロード対応（サブタスク3）。mcpGatingEqual が読み、構成を
+        // 再調整する際にその場で反映する。再起動を不要にする理由は
+        // 上の mcpServers を参照。
         requiresRestart: false,
         default: undefined as string[] | undefined,
         description:
@@ -4245,7 +4429,7 @@ const SETTINGS_SCHEMA = {
     type: 'boolean',
     label: 'Disable All Hooks',
     category: 'Advanced',
-    requiresRestart: true, // Future enhancement: consider supporting mid-session toggle for better UX
+    requiresRestart: true, // Future enhancement: consider supporting mid-session toggle for better UX（将来は操作性を上げるため、セッション途中の切り替えに対応することを検討する。）
     default: false,
     description:
       'Temporarily disable all hooks without deleting configurations. Default is false (hooks enabled).',
@@ -4273,6 +4457,10 @@ const SETTINGS_SCHEMA = {
       'Maximum consecutive blocking Stop/SubagentStop hook decisions before Qwen Code overrides the hook loop and ends the turn. Can be overridden by QWEN_CODE_STOP_HOOK_BLOCK_CAP.',
     // This is an advanced safety valve for runaway hook loops, not a common
     // interactive preference.
+    //
+    // 日本語
+    // 暴走するフックループを抑えるための高度な設定で、
+    // 日常的な対話操作で使う設定ではない。
     showInDialog: false,
     jsonSchemaOverride: {
       type: 'integer',
@@ -4714,6 +4902,10 @@ const SETTINGS_SCHEMA = {
           'Days a recurring cron/loop job lives before auto-expiring (it fires one final time, then is deleted). Set to 0 to disable expiry so jobs run until deleted — useful for long-running daemon deployments. Can be overridden via the QWEN_CODE_CRON_MAX_AGE_DAYS environment variable.',
         // A deployment-time knob (cloud daemons, containers), not a common
         // interactive preference.
+        //
+        // 日本語
+        // クラウドデーモンやコンテナなど、デプロイ時に指定する設定。
+        // 日常的な対話操作で使う設定ではない。
         showInDialog: false,
         jsonSchemaOverride: {
           type: 'number',
@@ -5796,6 +5988,9 @@ export type SettingsSchemaType = typeof SETTINGS_SCHEMA;
 
 export function getSettingsSchema(): SettingsSchemaType {
   // Inject dynamic language options
+  //
+  // 日本語
+  // 動的な言語の選択肢を設定する。
   const schema = SETTINGS_SCHEMA as unknown as SettingsSchema;
   if (schema['general']?.properties?.['language']) {
     (

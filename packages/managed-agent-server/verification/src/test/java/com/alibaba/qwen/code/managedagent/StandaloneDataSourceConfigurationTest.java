@@ -48,6 +48,8 @@ class StandaloneDataSourceConfigurationTest {
     void standaloneBeanFillsStatementCacheDefaultsAfterItsDruidSettings() {
         // The string form replaces every connection property, so a default added
         // before the Druid settings were bound would be gone.
+        // 文字列形式は接続プロパティ全体を置き換えるため、Druid の設定をバインドする前に加えた既定値は消
+        // えてしまう。
         try (DruidDataSource mysql = new ManagedAgentServerApplication().standaloneDataSource(new MockEnvironment()
                 .withProperty("spring.datasource.url", "jdbc:mysql://db/qwen?prepStmtCacheSqlLimit=4096")
                 .withProperty("spring.datasource.druid.max-active", "3")
@@ -61,6 +63,8 @@ class StandaloneDataSourceConfigurationTest {
         assertThat(source.getConnectProperties()).doesNotContainKey("cachePrepStmts");
         // Spring would bind a @ConfigurationProperties bean again after its factory
         // returned, and the string form would drop the defaults.
+        // Spring はファクトリーが返した後に @ConfigurationProperties の Bean を再びバインドする。
+        // その際、文字列形式の設定が既定値を消してしまう。
         assertThat(ConfigurationPropertiesBean.getAll(context)).doesNotContainKey("managedAgentDataSource");
     }
 }

@@ -53,6 +53,23 @@ export function getNpmCliPath(
   // separator stays correct even when a caller passes an explicit `platform`
   // that differs from the host, e.g. getNpmCliPath('/usr/bin/node', 'linux') on
   // a Windows host.
+  //
+  // 日本語
+  // Node.js のバイナリーと同じディレクトリにある npm のシンボリックリンクを優先し、
+  // 実体の npm-cli.js を解決する。npm が Node.js と別のディレクトリにある構成では、
+  // 通常の `<prefix>/lib/node_modules/npm` に切り替える。
+  // getNpmCliPath の呼び出し元（handleAutoUpdate）は同期処理なので、ここでは例外を投げず、
+  // 分かる範囲のパスを返す。後続の spawn が失敗した場合は、
+  // その 'error' ハンドラーで通知できる。
+  //
+  // Node.js のバージョン管理ツール（mise、asdf、proto）は、bin/npm を
+  // シンボリックリンクからシェルラッパーに置き換える場合がある。
+  // 解決したパスは .js ファイルの場合だけ返し、それ以外は従来の代替パスを使う。
+  //
+  // POSIX 専用の分岐なので、ホストの既定の path ではなく path.posix を使う。
+  // 呼び出し元がホストと異なる `platform` を明示しても、区切り文字を正しく扱うため。
+  // たとえば Windows 上で getNpmCliPath('/usr/bin/node', 'linux') を呼ぶ場合。
+  // この場合も POSIX の区切り文字を使う。
   const npmCliJs = path.posix.join(
     path.posix.dirname(nodePath),
     '..',
@@ -81,6 +98,12 @@ const STANDALONE_WINDOWS_INSTALLER =
 // The sentence must stay byte-identical to the i18n catalogue key in
 // locales/*.js; the trailing space separates the interpolated command and is
 // trimmed from the line handed to t().
+//
+// 日本語
+// 環境検出時のメッセージとフォーマッターでの分割の両方がこの定数を参照する。
+// この文は locales/*.js の i18n カタログのキーと
+// バイト単位で一致させる。末尾の空白は埋め込むコマンドとの間を区切るためのもので、
+// t() に行を渡す前に取り除く。
 const STANDALONE_UPDATE_PREFIX =
   'Standalone install detected. Please rerun the standalone installer to update: ';
 
@@ -162,6 +185,9 @@ export interface InstallationInfo {
 const execFileAsync = promisify(childProcess.execFile);
 
 // Slow hosts must not hang startup on this lookup.
+//
+// 日本語
+// ホストの応答が遅くても、この検索で起動が止まらないようにする。
 const HOMEBREW_INFO_TIMEOUT_MS = 5000;
 
 /**
@@ -175,6 +201,14 @@ const HOMEBREW_INFO_TIMEOUT_MS = 5000;
  * Returns null when the version cannot be determined (brew missing,
  * timeout, unexpected output); callers keep the legacy notify behavior in
  * that case rather than silently hiding a real update.
+ *
+ * 日本語
+ * ローカルの Homebrew メタデータで確認できる最新のフォーミュラのバージョンを、可能な範囲で調べる。
+ * homebrew-core のフォーミュラが npm の `latest` タグより古い間は、`brew upgrade` を実行しても
+ * 更新されない。npm の情報だけで更新を案内すると、消せない通知が起動のたびに出てしまう（#9493）。
+ * 呼び出し元は通知を出す前に、Homebrew 版を実際に更新できるかをこれで確認する。
+ * brew がない、時間切れ、出力が想定外など、バージョンが分からない場合は null を返す。
+ * 本当にある更新を通知から外さないよう、その場合は従来どおり通知する。
  */
 export async function getHomebrewLatestVersion(
   formula = 'qwen-code',
@@ -208,11 +242,17 @@ export function getInstallationInfo(
 
   try {
     // Normalize path separators to forward slashes for consistent matching.
+    //
+    // 日本語
+    // 比較をそろえるため、パスの区切りをスラッシュに正規化する。
     const realPath = fs.realpathSync(cliPath).replace(/\\/g, '/');
     const normalizedProjectRoot = projectRoot?.replace(/\\/g, '/');
     const isGit = isGitRepository(process.cwd());
 
     // Check for local git clone first
+    //
+    // 日本語
+    // 最初にローカルの Git クローンかどうかを確認する。
     if (
       isGit &&
       normalizedProjectRoot &&
@@ -220,7 +260,7 @@ export function getInstallationInfo(
       !realPath.includes('/node_modules/')
     ) {
       return {
-        packageManager: PackageManager.UNKNOWN, // Not managed by a package manager in this sense
+        packageManager: PackageManager.UNKNOWN, // Not managed by a package manager in this sense（この判定ではパッケージマネージャーで管理されていないと扱う。）
         isGlobal: false,
         updateMessage:
           'Running from a local git clone. Please update with "git pull".',
@@ -228,6 +268,9 @@ export function getInstallationInfo(
     }
 
     // Check for npx/pnpx
+    //
+    // 日本語
+    // npx または pnpm 経由か確認する。
     if (realPath.includes('/.npm/_npx') || realPath.includes('/npm/_npx')) {
       return {
         packageManager: PackageManager.NPX,
@@ -252,9 +295,15 @@ export function getInstallationInfo(
     }
 
     // Check for Homebrew
+    //
+    // 日本語
+    // Homebrew でインストールされたか確認する。
     if (process.platform === 'darwin') {
       try {
         // We do not support homebrew for now, keep forward compatibility for future use
+        //
+        // 日本語
+        // 現時点では Homebrew に対応していないが、将来の対応に備えて互換性を維持する。
         childProcess.execSync('brew list -1 | grep -q "^qwen-code$"', {
           stdio: 'ignore',
         });
@@ -266,10 +315,16 @@ export function getInstallationInfo(
         };
       } catch (_error) {
         // continue to the next check
+        //
+        // 日本語
+        // 次のチェックへ進む。
       }
     }
 
     // Check for pnpm
+    //
+    // 日本語
+    // pnpm でインストールされたか確認する。
     if (realPath.includes('/.pnpm/global')) {
       const updateCommand = 'pnpm add -g @qwen-code/qwen-code@latest';
       return {
@@ -283,6 +338,9 @@ export function getInstallationInfo(
     }
 
     // Check for yarn
+    //
+    // 日本語
+    // Yarn でインストールされたか確認する。
     if (realPath.includes('/.yarn/global')) {
       const updateCommand = 'yarn global add @qwen-code/qwen-code@latest';
       return {
@@ -296,6 +354,9 @@ export function getInstallationInfo(
     }
 
     // Check for bun
+    //
+    // 日本語
+    // Bun でインストールされたか確認する。
     if (realPath.includes('/.bun/install/cache')) {
       return {
         packageManager: PackageManager.BUNX,
@@ -316,6 +377,9 @@ export function getInstallationInfo(
     }
 
     // Check for local install
+    //
+    // 日本語
+    // ローカルにインストールされたか確認する。
     if (
       normalizedProjectRoot &&
       isSamePathOrInside(realPath, `${normalizedProjectRoot}/node_modules`)
@@ -338,6 +402,10 @@ export function getInstallationInfo(
 
     // Check if the npm global package directory is writable to determine
     // whether `npm install -g` would require sudo.
+    //
+    // 日本語
+    // npm のグローバルパッケージディレクトリに書き込めるか調べ、
+    // `npm install -g` に sudo が必要か判断する。
     const npmPackageDir = path.dirname(path.dirname(realPath));
     let npmPrefixWritable = false;
     try {
@@ -345,6 +413,9 @@ export function getInstallationInfo(
       npmPrefixWritable = true;
     } catch {
       // Not writable (e.g., /usr/local/lib/node_modules owned by root)
+      //
+      // 日本語
+      // 書き込み不可。たとえば /usr/local/lib/node_modules を root が所有する場合。
     }
 
     if (!npmPrefixWritable) {
@@ -354,6 +425,14 @@ export function getInstallationInfo(
       // who were updating fine via npm. Keep npm installs on npm and ask the
       // user to update with sudo instead. No updateCommand is returned so the
       // auto-updater does not attempt an unattended sudo.
+      //
+      // 日本語
+      // npm のグローバルプレフィックスを変更するには sudo が必要。
+      // ここで通知なしにスタンドアロンインストーラーへ移行しない。移行すると同梱の Node.js ランタイムに
+      // 切り替わり、古い glibc などホスト環境と互換性がない場合がある。
+      // npm で正常に更新できていた利用者に影響するため、npm でインストールした場合は
+      // npm を使い続け、sudo で更新するよう案内する。updateCommand を返さないので、
+      // 自動アップデーターが無人で sudo を試みることはない。
       return {
         packageManager: PackageManager.NPM,
         isGlobal: true,
@@ -441,6 +520,9 @@ function isStandaloneInstallDir(installDir: string): boolean {
       runtime?: unknown;
     };
     // Manifest format is produced by writeManifest in create-standalone-package.js.
+    //
+    // 日本語
+    // マニフェストの形式は create-standalone-package.js の writeManifest が出力する。
     if (
       manifest.name !== '@qwen-code/qwen-code' ||
       typeof manifest.target !== 'string' ||
@@ -453,6 +535,11 @@ function isStandaloneInstallDir(installDir: string): boolean {
     // Installs from before the v0.18.1 entry-point floor only have the
     // installer's launcher; later archives ship the entry point plus the
     // bundled runtime.
+    //
+    // 日本語
+    // エントリーポイントの導入下限である v0.18.1 より前のインストールには、
+    // インストーラーのランチャーしかない。それ以降のアーカイブには、エントリーポイントと
+    // 同梱ランタイムが入っている。
     return (
       hasStandaloneLauncherLayout(installDir, manifest.target, runtime) ||
       hasStandaloneArchiveLayout(installDir, manifest.target, runtime)
@@ -468,6 +555,12 @@ function isStandaloneInstallDir(installDir: string): boolean {
  * installation for the given target and runtime flavor. The layout is produced
  * by scripts/create-standalone-package.js (writeShims and the runtime
  * installer); keep this in sync when that layout changes.
+ *
+ * 日本語
+ * 指定された対象とランタイムの種類に対応する、スタンドアロン版のランチャー、
+ * 同梱ランタイム、エントリーポイントのパスを解決する。ディレクトリ構成は
+ * scripts/create-standalone-package.js の writeShims とランタイムインストーラーが
+ * 作るため、その構成を変えるときはここもそろえる。
  */
 export function standaloneRuntimePaths(
   installDir: string,
@@ -509,6 +602,11 @@ function hasStandaloneLauncherLayout(
  * detection: the CLI entry point plus the bundled runtime. The installer's
  * launcher is optional because the update gate accepts repacked archives that
  * ship only the entry point the launcher would exec.
+ *
+ * 日本語
+ * 更新時の判定とインストール検出で共通するアーカイブの要件を確認する。
+ * 必要なのは CLI のエントリーポイントと同梱ランタイム。インストーラーのランチャーは任意。
+ * 更新時の判定では、ランチャーが実行するエントリーポイントだけを含む再梱包済みアーカイブも受け付ける。
  */
 export function hasStandaloneArchiveLayout(
   installDir: string,

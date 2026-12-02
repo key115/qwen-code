@@ -15,12 +15,14 @@ export async function disconnectChannels(
       channel.disconnect();
     } catch {
       // best-effort
+      // 可能な範囲で処理する。
     }
     try {
       const drain = channel.waitForDisconnect?.();
       if (drain) drains.push(drain.catch(() => undefined));
     } catch {
       // best-effort
+      // 可能な範囲で処理する。
     }
   }
   const draining = Promise.all(drains).then(() => undefined);

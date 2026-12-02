@@ -16,23 +16,30 @@ import { getArgumentCompletions } from './shell-completions/index.js';
 /**
  * Maximum number of suggestions to return to avoid freezing the React Ink UI.
  */
+// 候補が多すぎて React Ink の画面が固まらないよう、返す数に上限を設ける。
 const MAX_SHELL_SUGGESTIONS = 100;
 
 /**
  * Debounce interval (ms) for file system completions.
  */
+// ファイルシステムの補完をまとめて実行するまでの待ち時間。
+// 単位はミリ秒。
 const FS_COMPLETION_DEBOUNCE_MS = 50;
 
 // Backslash-quote shell metacharacters on non-Windows platforms.
+// Windows 以外では、シェルのメタ文字をバックスラッシュでエスケープする。
 
 // On Unix, backslash-quote shell metacharacters (spaces, parens, etc.).
 // On Windows, cmd.exe doesn't use backslash-quoting and `\` is the path
 // separator, so we leave the path as-is.
+// Unix では空白や丸括弧などシェルのメタ文字をバックスラッシュでエスケープする。
+// Windows の cmd.exe はこの形式を使わず、バックスラッシュがパス区切りなので、パスをそのまま使う。
 const UNIX_SHELL_SPECIAL_CHARS = /[ \t\n\r'"()&|;<>!#$`{}[\]*?\\]/g;
 
 /**
  * Escapes special shell characters in a path segment.
  */
+// パスの1区間に含まれるシェルの特殊文字をエスケープする。
 export function escapeShellPath(segment: string): string {
   if (process.platform === 'win32') {
     return segment;
@@ -42,18 +49,28 @@ export function escapeShellPath(segment: string): string {
 
 export interface TokenInfo {
   /** The raw token text (without surrounding quotes but with internal escapes). */
+  // トークンの生のテキスト。
+  // 周囲の引用符を外し、内部のエスケープは残す。
   token: string;
   /** Offset in the original line where this token begins. */
+  // 元の行でこのトークンが始まる位置。
   start: number;
   /** Offset in the original line where this token ends (exclusive). */
+  // 元の行でこのトークンが終わる位置。
+  // この位置自体は含まない。
   end: number;
   /** Whether this is the first token (command position). */
+  // コマンド名の位置にある最初のトークンか。
   isFirstToken: boolean;
   /** The fully built list of tokens parsing the string. */
+  // 文字列を解析して得たトークンのリスト全体。
   tokens: string[];
   /** The index in the tokens list where the cursor lies. */
+  // カーソルがあるトークンのリスト内の添字。
   cursorIndex: number;
   /** The command token (always tokens[0] if length > 0, otherwise empty string) */
+  // コマンドのトークン。
+  // トークンがあれば常に tokens[0] で、なければ空文字列。
   commandToken: string;
 }
 
@@ -66,6 +83,7 @@ export function getTokenAtCursor(
 
   while (i < line.length) {
     // Skip whitespace
+    // 空白を読み飛ばす。
     if (line[i] === ' ' || line[i] === '\t') {
       i++;
       continue;
@@ -78,6 +96,7 @@ export function getTokenAtCursor(
       const ch = line[i];
 
       // Backslash escape: consume the next char literally
+      // バックスラッシュでエスケープされていれば、次の文字をそのまま取り込む。
       if (ch === '\\' && i + 1 < line.length) {
         token += line[i + 1];
         i += 2;
@@ -85,19 +104,21 @@ export function getTokenAtCursor(
       }
 
       // Single-quoted string
+      // 単一引用符で囲まれた文字列。
       if (ch === "'") {
-        i++; // skip opening quote
+        i++; // skip opening quote（開きの引用符を飛ばす。）
         while (i < line.length && line[i] !== "'") {
           token += line[i];
           i++;
         }
-        if (i < line.length) i++; // skip closing quote
+        if (i < line.length) i++; // skip closing quote（閉じの引用符を飛ばす。）
         continue;
       }
 
       // Double-quoted string
+      // 二重引用符で囲まれた文字列。
       if (ch === '"') {
-        i++; // skip opening quote
+        i++; // skip opening quote（開きの引用符を飛ばす。）
         while (i < line.length && line[i] !== '"') {
           if (line[i] === '\\' && i + 1 < line.length) {
             token += line[i + 1];
@@ -107,11 +128,12 @@ export function getTokenAtCursor(
             i++;
           }
         }
-        if (i < line.length) i++; // skip closing quote
+        if (i < line.length) i++; // skip closing quote（閉じの引用符を飛ばす。）
         continue;
       }
 
       // Unquoted whitespace ends the token
+      // 引用符の外の空白でトークンが終わる。
       if (ch === ' ' || ch === '\t') {
         break;
       }
@@ -139,6 +161,7 @@ export function getTokenAtCursor(
   }
 
   // Find the token that contains or is immediately adjacent to the cursor
+  // カーソルを含む、またはカーソルのすぐ隣にあるトークンを探す。
   for (let idx = 0; idx < tokensInfo.length; idx++) {
     const t = tokensInfo[idx];
     if (cursorCol >= t.start && cursorCol <= t.end) {
@@ -156,6 +179,8 @@ export function getTokenAtCursor(
 
   // Cursor is in whitespace between tokens, or at the start/end of the line.
   // Find the appropriate insertion index for a new empty token.
+  // カーソルはトークン間の空白か、行頭または行末にある。
+  // 新しい空トークンを挿入する添字を求める。
   let insertIndex = tokensInfo.length;
   for (let idx = 0; idx < tokensInfo.length; idx++) {
     if (cursorCol < tokensInfo[idx].start) {
@@ -198,6 +223,7 @@ export async function scanPathExecutables(
   const executables: string[] = [];
 
   // Add Windows shell built-ins
+  // Windows のシェル組み込みコマンドを追加する。
   if (isWindows) {
     const builtins = [
       'assoc',
@@ -259,6 +285,7 @@ export async function scanPathExecutables(
         const validEntries: string[] = [];
 
         // Check executability in parallel (batched per directory)
+        // ディレクトリ単位でまとめて、実行可能かを並列に調べる。
         await Promise.all(
           entries.map(async (entry) => {
             if (signal?.aborted) return;
@@ -278,6 +305,7 @@ export async function scanPathExecutables(
               validEntries.push(name);
             } catch {
               // Not executable — skip
+              // 実行できなければ飛ばす。
             }
           }),
         );
@@ -285,6 +313,7 @@ export async function scanPathExecutables(
         return validEntries;
       } catch {
         // EACCES, ENOENT, etc. — skip this directory
+        // EACCES や ENOENT などの場合は、このディレクトリを飛ばす。
         return [];
       }
     }),
@@ -322,6 +351,7 @@ export async function resolvePathCompletions(
   if (partial == null) return [];
 
   // Input Sanitization
+  // 入力を整形する。
   let strippedPartial = partial;
   if (strippedPartial.startsWith('"') || strippedPartial.startsWith("'")) {
     strippedPartial = strippedPartial.slice(1);
@@ -331,11 +361,13 @@ export async function resolvePathCompletions(
   }
 
   // Normalize separators \ to /
+  // パス区切りのバックスラッシュをスラッシュにそろえる。
   const normalizedPartial = strippedPartial.replace(/\\/g, '/');
 
   const [expandedPartial, didExpandTilde] = expandTilde(normalizedPartial);
 
   // Directory Detection
+  // ディレクトリの判定。
   const endsWithSep =
     normalizedPartial.endsWith('/') || normalizedPartial === '';
   const dirToRead = endsWithSep
@@ -353,6 +385,7 @@ export async function resolvePathCompletions(
     entries = await fs.readdir(dirToRead, { withFileTypes: true });
   } catch {
     // EACCES, ENOENT, etc.
+    // EACCES や ENOENT などのエラー。
     return [];
   }
 
@@ -365,15 +398,18 @@ export async function resolvePathCompletions(
     const name = entry.name;
 
     // Hide dotfiles unless query starts with '.'
+    // 検索語がドットで始まる場合を除き、ドットファイルを隠す。
     if (name.startsWith('.') && !showDotfiles) continue;
 
     // Case-insensitive matching
+    // 大文字と小文字を区別せずに照合する。
     if (!name.toLowerCase().startsWith(prefixLower)) continue;
 
     const isDir = entry.isDirectory();
     const displayName = isDir ? name + '/' : name;
 
     // Build the completion value relative to what the user typed
+    // ユーザーが入力した内容を基準に、挿入する補完値を組み立てる。
     let completionValue: string;
     if (endsWithSep) {
       completionValue = normalizedPartial + displayName;
@@ -386,6 +422,7 @@ export async function resolvePathCompletions(
     }
 
     // Restore tilde if we expanded it
+    // チルダを展開した場合は元の表記に戻す。
     if (didExpandTilde) {
       const homeDir = os.homedir().replace(/\\/g, '/');
       if (completionValue.startsWith(homeDir)) {
@@ -395,6 +432,8 @@ export async function resolvePathCompletions(
 
     // Output formatting: Escape special characters in the completion value
     // Since normalizedPartial stripped quotes, we escape the value directly.
+    // 出力する補完値の特殊文字をエスケープする。
+    // normalizedPartial はすでに引用符を除いているので、値を直接エスケープする。
     const escapedValue = escapeShellPath(completionValue);
 
     suggestions.push({
@@ -407,6 +446,7 @@ export async function resolvePathCompletions(
   }
 
   // Sort: directories first, then alphabetically
+  // ディレクトリを先頭に置き、名前のアルファベット順に並べる。
   suggestions.sort((a, b) => {
     const aIsDir = a.description === 'directory';
     const bIsDir = b.description === 'directory';
@@ -419,16 +459,22 @@ export async function resolvePathCompletions(
 
 export interface UseShellCompletionProps {
   /** Whether shell completion is active. */
+  // シェル補完が有効か。
   enabled: boolean;
   /** The current line text. */
+  // 現在の行のテキスト。
   line: string;
   /** The current cursor column. */
+  // 現在のカーソルの列。
   cursorCol: number;
   /** The current working directory for path resolution. */
+  // パス解決に使う現在の作業ディレクトリ。
   cwd: string;
   /** Callback to set suggestions on the parent state. */
+  // 親の状態に候補を設定するコールバック。
   setSuggestions: (suggestions: Suggestion[]) => void;
   /** Callback to set loading state on the parent. */
+  // 親の読み込み状態を設定するコールバック。
   setIsLoadingSuggestions: (isLoading: boolean) => void;
 }
 
@@ -473,12 +519,15 @@ export function useShellCompletion({
   // Immediately clear suggestions if the token range has changed.
   // This avoids a frame of flickering with stale suggestions (e.g. "ls ls")
   // when moving to a new token.
+  // トークンの範囲が変わったら候補を直ちに消去する。
+  // 新しいトークンに移ったときに、古い候補が1フレーム残って ls ls のようにちらつくのを防ぐ。
   if (enabled && activeStart !== -1 && completionStart !== activeStart) {
     setSuggestions([]);
     setActiveStart(-1);
   }
 
   // Invalidate PATH cache when $PATH changes
+  // 環境変数 PATH が変わったら PATH のキャッシュを無効にする。
   useEffect(() => {
     const currentPath = process.env['PATH'] ?? '';
     if (currentPath !== pathEnvRef.current) {
@@ -494,12 +543,14 @@ export function useShellCompletion({
     }
 
     // Skip flags
+    // フラグは飛ばす。
     if (query.startsWith('-')) {
       setSuggestions([]);
       return;
     }
 
     // Cancel any in-flight request
+    // 処理中の要求があれば取り消す。
     if (abortRef.current) {
       abortRef.current.abort();
     }
@@ -516,6 +567,7 @@ export function useShellCompletion({
         if (!pathCachePromiseRef.current) {
           // We don't pass the signal here because we want the cache to finish
           // even if this specific completion request is aborted.
+          // この補完要求が中止されてもキャッシュの作成は完了させたいので、ここには中止シグナルを渡さない。
           pathCachePromiseRef.current = scanPathExecutables();
         }
 
@@ -527,6 +579,7 @@ export function useShellCompletion({
           .filter((cmd) => cmd.toLowerCase().startsWith(queryLower))
           .sort((a, b) => {
             // Prioritize shorter commands as they are likely common built-ins
+            // 短いコマンドはよく使う組み込みコマンドである可能性が高いので優先する。
             if (a.length !== b.length) {
               return a.length - b.length;
             }
@@ -614,6 +667,7 @@ export function useShellCompletion({
   }, [enabled, setSuggestions, setIsLoadingSuggestions]);
 
   // Debounced effect to trigger completion
+  // 一定時間内の変更をまとめて補完を開始するエフェクト。
   useEffect(() => {
     if (!enabled) return;
 
@@ -634,6 +688,7 @@ export function useShellCompletion({
   }, [enabled, performCompletion]);
 
   // Cleanup on unmount
+  // アンマウント時に後片付けを行う。
   useEffect(
     () => () => {
       abortRef.current?.abort();

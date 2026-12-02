@@ -15,7 +15,9 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-/** FG4: two Brokers on one database, and a database that goes away. */
+/** FG4: two Brokers on one database, and a database that goes away.
+ * FG4。一つのデータベースを使う二つの Broker と、途中で利用できなくなるデータベースを扱う。
+ */
 @Tag("fault-gate")
 class ConcurrencyStorageFaultGateTest {
     private FaultGateRig rig;
@@ -49,6 +51,8 @@ class ConcurrencyStorageFaultGateTest {
         TcpRelay staleDatabase = rig.databaseRelay();
         // The held answer must reach the stale Broker as an answer, not as a
         // request timeout, however long the takeover takes on a slow host.
+        // 遅いホストで引き継ぎにどれだけ時間がかかっても、保留中の応答は古い Broker
+        // にリクエストタイムアウトではなく応答として届く必要がある。
         BrokerProcess stale = rig.broker("stale", staleProxy,
                 FaultGateRig.Provisioner.RECOVERABLE, staleDatabase,
                 FaultGateRig.WAIT.multipliedBy(2));
@@ -72,6 +76,8 @@ class ConcurrencyStorageFaultGateTest {
         takeover.acquire(HARNESS, SESSION).requireOk();
         // Before reuse, the takeover Broker re-proves the worker's identity:
         // once as the provisioner observes it, once as the service adopts it.
+        // 引き継ぎ側の Broker は再利用前にワーカーの識別情報を改めて確認する。プロビジョナーによる観測時
+        // と、サービスによる引き継ぎ時の 2 回である。
         assertEquals(2, takeoverProxy.count("attest"));
         ToolExecutionRecord settled = rig.execution(execution);
         assertEquals(ToolExecutionRecord.State.SETTLED, settled.getState());
@@ -85,6 +91,8 @@ class ConcurrencyStorageFaultGateTest {
 
         // The stale Broker gets the answer it was waiting for only now. Its
         // claim cannot overwrite the result committed by the takeover scan.
+        // 古い Broker が待っていた応答を受け取るのはこの時点である。古い操作権によって、引き継ぎ時の走査
+        // がコミットした結果を上書きすることはできない。
         answer.release(FaultProxy.Action.PASS);
         answer.awaitDelivered(FaultGateRig.WAIT);
         FaultGateRig.hold(() -> rig.execution(execution).getState(),
@@ -96,6 +104,8 @@ class ConcurrencyStorageFaultGateTest {
 
         // Asked again by the same key, to cancel, or to reconcile, the stale
         // Broker answers from the settled record alone.
+        // 同じキーで再度要求された場合、キャンセル、照合のいずれについても、古い Broker は確定済みの記録
+        // だけに基づいて応答する。
         for (BrokerProcess.Reply reply : List.of(
                 stale.create(HARNESS, SESSION, "key-1", reference),
                 stale.cancel(HARNESS, SESSION, execution),
@@ -139,15 +149,18 @@ class ConcurrencyStorageFaultGateTest {
                 "the Broker to try committing the result");
         // The failed commit ends after a few attempts; nothing keeps
         // retrying it in a loop.
+        // コミットの失敗は数回の試行で終わり、繰り返し再試行する処理は残らない。
         int attempts = FaultGateRig.settle(database::refused,
                 Duration.ofSeconds(3), "commit attempts during the outage");
         assertTrue(attempts <= 4, attempts + " commit attempts");
         // Nor does the Broker report an outcome it could not commit.
+        // Broker がコミットできなかった結果を報告することもない。
         assertFalse(broker.get(HARNESS, SESSION, execution).ok());
         database.restore();
 
         // Today nothing retries the commit once the database is back, so
         // the record waits for the claim to lapse.
+        // 現在はデータベースが復旧してもコミットを再試行しないため、記録は操作権の失効を待つ。
         ToolExecutionRecord uncommitted = rig.execution(execution);
         assertEquals(ToolExecutionRecord.State.EXECUTING,
                 uncommitted.getState());
@@ -157,6 +170,8 @@ class ConcurrencyStorageFaultGateTest {
 
         // Once the claim lapses, the same key fences the call and the
         // Runtime's evidence settles it; nothing runs it again.
+        // 操作権が失効すると、同じキーを使った要求が呼び出しをフェンスし、Runtime の証拠によって確定
+        // する。再実行は行わない。
         rig.awaitDispatchLapse(execution);
         assertEquals("UNKNOWN", broker.create(HARNESS, SESSION, "key-1",
                 reference).object().getString("state"));

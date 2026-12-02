@@ -110,15 +110,20 @@ public class ManagedAgentService implements UserMessagePolicy {
     private static final Pattern IDEMPOTENCY_KEY = Pattern.compile(
             "^[\\x21-\\x7e]{1,128}$");
     // A Turn cursor is the creation time and ID of the last Turn of a page.
+    // ターン一覧のカーソルは、そのページの最後にあるターンの作成時刻と ID の組である。
     private static final Pattern TURN_CURSOR = Pattern.compile(
             "^(0|[1-9][0-9]{0,18}):([A-Za-z0-9_-]{1,64})$");
     private static final int TURN_ID_MAX_LENGTH = 64;
     // Catch-up reads of a stream use pages of this size.
+    // ストリームの未取得分を追いつき読みするときは、この件数でページを区切る。
     static final int STREAM_PAGE = 100;
     // "text" is the spelling that clients used before the contract.
+    // 契約を定める前からクライアントが使っていた表記は「text」である。
 
     // The per-block cap (1M chars) times the per-list cap (100) would
     // otherwise admit ~100M characters in a single command.
+    // この制限がなければ、ブロック単位の上限 100 万文字とリスト単位の上限 100 件を掛け合わせ、1
+    // コマンドで約 1 億文字を受け付けることになる。
 
     private final AgentStateStore store;
     private final ManagedWorkspaceRegistry workspaces;
@@ -182,6 +187,8 @@ public class ManagedAgentService implements UserMessagePolicy {
                 // Ask the same question the register route answers: a
                 // foregroundOnly or profile-less Session is always refused, so
                 // the capability must not advertise it there.
+                // 登録経路と同じ条件で判定する。foregroundOnly またはプロファイルのないセッションでは登録は
+                // 必ず拒否されるので、そこで利用可能な機能として表示してはならない。
                 && harness.supportsClientFiles(session);
     }
 
@@ -214,6 +221,8 @@ public class ManagedAgentService implements UserMessagePolicy {
 
     private boolean hasActions(SessionRecord session) {
         // Preserve Action readback when a selected custom Session loses execution support.
+        // 選択したカスタムセッションで実行機能が使えなくなった後も、アクションの状態を読み戻せるように
+        // する。
         return session.workspace() != null && session.deletedAt() == null
                 && ((WorkspaceToolProfiles.supportsApprovalSelection(session)
                 && (session.agentDefinitionDigest() != null || supportsApprovalSelection(session))) || !"yolo".equals(session.approvalMode()));
@@ -305,6 +314,8 @@ public class ManagedAgentService implements UserMessagePolicy {
         // Replay before the harness gate: re-serving an already-recorded
         // command admits nothing new and must not 503 during a harness
         // outage.
+        // Harness の状態を調べる前に再生する。記録済みコマンドに再び応答しても新規受付は発生しないので、
+        // Harness の停止中も 503 を返してはならない。
         if (recorded != null) {
             Admission replay = store.replayCommand(tenantId, CREATE, idempotencyKey, requestDigest);
             dispatch(tenantId, replay);
@@ -489,6 +500,10 @@ public class ManagedAgentService implements UserMessagePolicy {
      * override: only the built-in Agent on an external deployment may ask for
      * one, and only a profile this control plane has negotiated. Everything
      * else stays on the profile the deployment already selects.
+     *
+     * 要求に含めるプロファイルは外部プロファイルを選ぶためのもので、任意の上書きには使えない。
+     * 要求できるのは外部デプロイの組み込みエージェントだけで、この制御プレーンが交渉済みの
+     * プロファイルに限る。それ以外はデプロイで選択済みのプロファイルを使う。
      */
     private void requireRequestedToolProfile(String agentId, String profile) {
         if (profile == null) {
@@ -505,6 +520,10 @@ public class ManagedAgentService implements UserMessagePolicy {
      * separated from the shape check above: a recorded create must replay
      * even while the daemon's capability probe is failing, so this 409 check
      * runs after the replay lookup.
+     *
+     * プロファイル交渉のうち、実際に利用できるかどうかを調べる部分であり、上の形式検査とは意図して
+     * 分けている。デーモンの機能の照会に失敗していても記録済みの作成は再生する必要があるため、この
+     * 409 判定は再生対象を検索した後に行う。
      */
     private void requireToolProfileAvailability(String profile) {
         if (profile == null) {
@@ -598,6 +617,10 @@ public class ManagedAgentService implements UserMessagePolicy {
      * the profile the deployment already selects; only an explicitly
      * configured external profile may be requested, and the pin is recorded
      * with the Session so later Turns cannot re-derive it.
+     *
+     * 要求されたツールプロファイルを受け取る作成用の入口。null ならデプロイで選択済みのプロファイル
+     * を保つ。要求できるのは明示的に設定された外部プロファイルのみ。後続ターンが独自に導き直さない
+     * よう、固定したプロファイルをセッションとともに記録する。
      */
     public CommandAdmission createWorkspaceSession(String tenantId, String actorId, String idempotencyKey,
             String agentId, String agentRevision, String title, Map<String, Object> metadata,
@@ -662,6 +685,8 @@ public class ManagedAgentService implements UserMessagePolicy {
                 : harnessRules.payloadDigest(input);
         // Replay before the availability gate, like the legacy paths: a
         // recorded success must answer even while Workspace files are off.
+        // 従来の経路と同様、利用可否の検査より前に再生する。ワークスペースのファイル機能が無効でも、
+        // 記録済みの成功には応答する必要がある。
         Optional<Admission> recorded = store.findWorkspaceCreateReplay(
                 tenantId, actorId, idempotencyKey, requestDigest);
         if (recorded.isPresent()) {
@@ -688,6 +713,9 @@ public class ManagedAgentService implements UserMessagePolicy {
         // resolved profile, lifecycle negotiation or import readiness cannot
         // admit pins, skip discovery and keep the legacy creation behavior
         // instead of importing packages a later gate would refuse.
+        // 既定値の適用は拡張機能を使える作成に限る。解決したプロファイル、ライフサイクルの交渉、
+        // インポートの準備状況のいずれかによって固定指定を受け付けられない場合は、探索を省いて従来の作成
+        // 方法を使う。後で拒否されるパッケージを取り込まないためである。
         if (extensionPins == null && additions.isEmpty() && extensionPackages != null && extensionPackages.hasSkillCatalog()
                 && harness.supportsSessionExtensions()
                 && (input.isEmpty() || harness.isWorkspaceFilesAvailable())
@@ -714,6 +742,9 @@ public class ManagedAgentService implements UserMessagePolicy {
                     // Admitted defaults bind the resolved Workspace explicitly;
                     // an empty catalog keeps the omitted selection and its
                     // default tenant-scan lock order (see the lock inventory).
+                    // 既定値を受け付ける場合は解決済みのワークスペースを明示的にバインドする。
+                    // カタログが空なら選択を省略したままとし、既定のテナント走査のロック順を維持する（ロック
+                    // 一覧を参照）。
                     if (selection == null) {
                         selection = new WorkspaceSelection(workspace.workspaceId(), ".");
                     }
@@ -784,6 +815,7 @@ public class ManagedAgentService implements UserMessagePolicy {
                     actorId, idempotencyKey, requestDigest);
         }
         // A creation with input warms through its first Turn's dispatch.
+        // 入力付きで作成したセッションは、最初のターンのディスパッチを通じて実行可能な状態にする。
         if (admission.turnId() == null && worktreeReady(tenantId, admission.sessionId())) {
             coordinator.warmSession(tenantId, admission.sessionId());
         }
@@ -799,6 +831,12 @@ public class ManagedAgentService implements UserMessagePolicy {
      * original admission and never mints a second Session, and the launch
      * input becomes the child's first turn. The lineage stamps in the same
      * transaction, and the relay reads it back from the row.
+     *
+     * H4b。親とまったく同じワークスペースのバインディングに子セッションを作成する。
+     * 呼び出し元は制御プレーンの子結果中継処理だけである。冪等性キーは親がコミットした起動記録の
+     * tenant、parent、childRunId から導く。作成を再試行しても元の受付を返し、二つ目のセッションは作
+     * らない。起動時の入力が子の最初のターンになる。系譜も同じトランザクションで記録し、中継処理が行
+     * から読み戻す。
      */
     public CommandAdmission createChildSession(String tenantId,
             String parentSessionId, String childRunId, String description,
@@ -812,6 +850,10 @@ public class ManagedAgentService implements UserMessagePolicy {
      * ready child Workspace (#13753 I1) instead of the parent's directory.
      * The child directory joins the request digest, so a replay that names
      * a different binding is an idempotency conflict.
+     *
+     * 同じ作成処理で、isolated の場合は親のディレクトリの代わりに、その実行用に準備済みの子
+     * ワークスペースへバインドする（#13753 I1）。要求ダイジェストに子のディレクトリも含めるため、
+     * 異なるバインディングでの再生は冪等性の競合になる。
      */
     public CommandAdmission createChildSession(String tenantId,
             String parentSessionId, String childRunId, String description,
@@ -842,6 +884,12 @@ public class ManagedAgentService implements UserMessagePolicy {
      * instead of a prompt. Everything else is the prompt arm unchanged:
      * the record-key-derived creation key, the one-transaction lineage,
      * the dispatch of the admitted creation.
+     *
+     * 同じ作成処理のワークフロー経路（#13803 K1）。子の最初のターンにはプロンプトの代わりに
+     * workflow_launch ブロックを一つ渡す。親の起動処理が固定したワークフロー（ID とリビジョンで分類
+     * し、ブロックに載るスクリプトの正確なバイト列をダイジェストで結び付ける）と、その構造化引数が
+     * 入る。それ以外はプロンプト経路と同じで、記録のキーから作成キーを導き、同一トランザクションで
+     * 系譜を記録し、受け付けた作成をディスパッチする。
      */
     public CommandAdmission createWorkflowChildSession(String tenantId,
             String parentSessionId, String childRunId, String definitionId,
@@ -865,6 +913,9 @@ public class ManagedAgentService implements UserMessagePolicy {
     }
 
     /** The shared child creation: parent admitted, lineage stamped, first
+     *
+     * 共通の子作成処理。親側で受付を済ませ、系譜を記録し、input から最初のターンを作成する。
+     * 再生には導出済みの作成キーを使う。
      * turn minted from {@code input}, replay by the derived creation key. */
     private CommandAdmission insertChildSession(String tenantId,
             String parentSessionId, String childRunId, String title,
@@ -946,6 +997,10 @@ public class ManagedAgentService implements UserMessagePolicy {
 
     /** The derivation of H4a decision 3: the launch's own record key —
      * sha256 hex of the parent's Session id, the `child_run` domain and
+     *
+     * H4a の決定 3 に基づく導出方法。起動自身の記録キーは、親のセッション ID、ドメイン child_run、
+     * 実行 ID を NUL で連結し、SHA-256 の 16 進表記にしたもの。ManagedExtensionProjection.recordKey
+     * と完全に同じである。
      * the run id, joined by NUL, exactly `ManagedExtensionProjection.recordKey`. */
     public static String childCreationKey(String parentSessionId,
             String childRunId) {
@@ -967,6 +1022,10 @@ public class ManagedAgentService implements UserMessagePolicy {
         // would meet below the replay, so a reused key's 409 never leaks to
         // one, and a below-OPERATOR reader never reaches a recorded key —
         // the command family's replay is not actor-scoped (#13619).
+        // 再生より先にロールを検査する。冪等性キーに対応する結果は、その Session への権限を持つ操作主体
+        // に限って返す。読み取り権限がない場合の 404 は削除済み Session の不可視性も保証し、キーの再利用
+        // に対する 409 の競合情報を明かさない。OPERATOR 未満の呼び出し元は記録済みキーの照合に進まない。
+        // このコマンド群の再生は操作主体単位ではないためである（#13619）。
         inputPolicy.requireSubmitterRole(session, actorId);
         // Replay before the visibility and availability gates, so a
         // recorded submit still answers after a delete and through a
@@ -977,6 +1036,11 @@ public class ManagedAgentService implements UserMessagePolicy {
         // idempotency_conflict would otherwise name the live key. The
         // gate's own refusal still differs from a fresh key's for a
         // fellow OPERATOR; only the below-OPERATOR arms answer uniformly.
+        // createSession と同様に、可視性・可用性の検査より前に再生し、削除後や Harness の停止中にも記録
+        // 済みの送信結果を返せるようにする。上の検査はすべての OPERATOR を通すが、保存済み結果を読めるの
+        // は記録した主体と Session の作成者に限る。キーがすでに存在するときはダイジェスト比較の前にこの
+        // 権限を確認し、競合応答がキーの存在を明かすのを防ぐ。拒否応答が新しいキーの場合と一様になる保証
+        // は、OPERATOR 未満の呼び出し元に対するものである。
         Admission replay = replayForCreator(tenantId, SUBMIT,
                 idempotencyKey, requestDigest, session, actorId);
         if (replay != null) {
@@ -991,6 +1055,10 @@ public class ManagedAgentService implements UserMessagePolicy {
         // certifies new work only, so a recorded outcome always answers —
         // a re-registration, a DRAINING row or a creator demotion must not
         // retire it.
+        // 削除済みのセッションに新しいキーを使うと、他のセッション読み取りと同じく 404 を返す。
+        // 削除後にも応答するのは上記の記録済み結果だけである。beginLifecycle でも再生結果を返す処理の
+        // 後に DELETED の 404 を置く。新規の作業だけを認定する事実検査は再生の後に行い、再登録、
+        // DRAINING の行、作成者の降格が起きても記録済みの結果には応答し続ける。
         inputPolicy.requireVisibleSession(session);
         inputPolicy.requireSubmitterFacts(session, actorId);
         requireReadyWorktree(session);
@@ -1008,6 +1076,7 @@ public class ManagedAgentService implements UserMessagePolicy {
                 session, actorId);
         // Built before the dispatcher runs, so the body reports the
         // operation as its admission saved it.
+        // ディスパッチャーを実行する前に構築することで、本体に受付時に保存したとおりの操作が載る。
         CommandAdmission body = response(tenantId, admission);
         dispatch(tenantId, admission, session.workspace() != null);
         return body;
@@ -1025,6 +1094,11 @@ public class ManagedAgentService implements UserMessagePolicy {
         // recorded cancel still answers after the Session leaves ACTIVE or
         // Workspace files turn off, and only a fresh key meets the refusals
         // below.
+        // submitTurn と同様に検査を分けるが、キャンセルでは条件が狭い。呼び出し元に OPERATOR
+        // の権限があり、セッションが実行可能な形であることを求め、作成者にひも付く事実は検査しない。
+        // 権限検査を再生より先に行うので、セッションが ACTIVE でなくなっても、またはワークスペースの
+        // ファイル機能が無効になっても、記録済みキャンセルは応答する。以下の拒否が適用されるのは新しい
+        // キーだけである。
         requireCancellerRole(session, actorId);
         Admission replay = replayForCreator(tenantId, CANCEL,
                 idempotencyKey, requestDigest, session, actorId);
@@ -1065,6 +1139,13 @@ public class ManagedAgentService implements UserMessagePolicy {
      * cancel; a Turn that already ended answers without effect. The child
      * acts under no caller: the request is the parent authority's own
      * durable record.
+     *
+     * H4f。親の実行にコミットされた停止要求に従って、子セッションの稼働中のターンを止める。
+     * 親が ACTIVE の間は子結果の中継、クローズ受付後は終了の連鎖（#13875）が同じコマンドを使い、
+     * キーがあるので引き継ぎ後に再生しても安全である。親、実行、ターンからキーを導出し、停止要求を
+     * 再度処理しても元の受付を再生するだけで二つ目のキャンセルは作らない。すでに終了したターンには何
+     * も変更せず応答する。個々の呼び出し元の代理ではなく、親の権限で永続化した記録を根拠に子を操作
+     * する。
      */
     public CommandAdmission cancelChildTurn(String tenantId,
             String parentSessionId, String childSessionId, String childRunId,
@@ -1108,6 +1189,12 @@ public class ManagedAgentService implements UserMessagePolicy {
         // creator half, because the recorded outcome stays creator-scoped —
         // and the read-only probe never writes the receipt
         // settleRenameSync would create for a fresh key.
+        // 名前変更の結果は、保存済みのコマンドが今回の要求と一致する場合だけ、削除済み Session
+        // が通れない形状・可用性検査より前に返す。キーはテナント全体で共有される。別の Session
+        // が使っていた場合は settleRenameSync で冪等性の競合として扱う。新規要求と同じく、結果より先に
+        // 呼び出し元の OPERATOR ロールと読み取り権限（不足時は 404）、および作成者に限定される結果を読む
+        // 資格を検査する。ここは読み取り専用の照会で、新規キーに対して settleRenameSync が作る受領記録を
+        // 書かない。
         StoreModels.CommandRecord recorded = store.findCommand(tenantId,
                 RENAME, idempotencyKey).orElse(null);
         if (recorded != null && recorded.sessionId().equals(sessionId)) {
@@ -1125,6 +1212,12 @@ public class ManagedAgentService implements UserMessagePolicy {
             // idempotency_conflict, naming the live key the grant-less
             // caller's uniform 404 keeps hidden; a fellow OPERATOR's
             // refusal still differs from a fresh key's.
+            // 操作主体の権限をダイジェスト照合より先に検査し、読み取り権限のない呼び出し元にはタイトル不正
+            // を示す 400 やキーの記録状況に左右されず 404 を返す。対象は完了した結果だけでなく、どの状態の
+            // 記録済み行にも及ぶ。後段の settleRenameSync が照合するのはキー、Session、ダイジェストで、
+            // 操作主体の照合はここが担う。未完了の行でも記録した主体の結果を保護し、異なるタイトルとの競合
+            // を通して権限のない呼び出し元にキーの存在を明かさない。別の OPERATOR に対する拒否は、
+            // 新規キーの場合と同じになるとは限らない。
             SessionRecord session = store.requireSession(tenantId,
                     sessionId);
             inputPolicy.requireSubmitterRole(session, actorId);
@@ -1139,6 +1232,11 @@ public class ManagedAgentService implements UserMessagePolicy {
             // authorized caller. Only a COMPLETED row answers here: the
             // recorder's unfinished row falls through too, so its own
             // retry re-settles synchronously below.
+            // 再生照合のダイジェストには検証後のタイトルではなく、送られたままのタイトルを使う。
+            // 検証に失敗するタイトルが記録済みの改名と一致することはなく、ここで検証すると各条件の確認より
+            // 先に例外が出る。タイトルが異なる場合は新規処理の経路に進み、権限のある呼び出し元には
+            // validRenameTitle が従来どおり 400 を返す。ここで応答するのは COMPLETED 行だけである。
+            // 記録した本人の未完了行も後続に進み、その再試行で同期的に確定し直す。
             if ("COMPLETED".equals(recorded.status()) && title != null
                     && recorded.requestDigest().equals(
                             digests.digest(Map.of("sessionId", sessionId,
@@ -1150,6 +1248,8 @@ public class ManagedAgentService implements UserMessagePolicy {
         // The fresh-key half answers a tombstone 404, as every other
         // Session read does; the recorded rename above is the only outcome
         // that survives the delete.
+        // 新しいキーの場合、削除済みセッションには他のすべてのセッション読み取りと同じく 404 を返す。
+        // 削除後も応答できる改名結果は、上記の記録済みのものだけである。
         SessionRecord current = inputPolicy.requireVisibleSession(tenantId, sessionId);
         inputPolicy.requireSubmitterRole(current, actorId);
         inputPolicy.requireSubmitterFacts(current, actorId);
@@ -1158,6 +1258,8 @@ public class ManagedAgentService implements UserMessagePolicy {
         // The SQL row is the public display authority: settlement is one local
         // transaction with no delivery row, claim or lease. The journal copy is
         // updated by a best-effort notification afterwards.
+        // 公開表示の正本は SQL の行である。確定はローカルな一つのトランザクションで完結し、配信行、
+        // 処理権、リースは使わない。その後、可能な範囲で通知してジャーナル上の複製を更新する。
         StoreModels.SyncRename result = store.settleRenameSync(tenantId,
                 idempotencyKey, renameDigest(sessionId, title), sessionId,
                 effectiveTitle, actorId);
@@ -1165,6 +1267,9 @@ public class ManagedAgentService implements UserMessagePolicy {
         // replay returns revision 0; a legacy FAILED/PENDING receipt re-settles
         // under a new revision even though it reports replayed, and that fresh
         // settlement must still notify.
+        // 今回の呼び出しが新しいリビジョンを確定したときだけ通知する。COMPLETED の単なる再生は
+        // リビジョン 0 を返す。従来の FAILED または PENDING の受領記録は再生と報告されても、
+        // 新しいリビジョンで確定し直すため、その確定は通知する必要がある。
         if (result.revision() > 0) {
             try {
                 if (harness.supportsFencedTitles()) {
@@ -1177,6 +1282,8 @@ public class ManagedAgentService implements UserMessagePolicy {
                 // A lost notification only lags the transcript copy until a
                 // later rename carries a higher revision; the public SQL title
                 // is already durable, so the rename still succeeds.
+                // 通知を失っても、後の改名がより大きなリビジョンを届けるまで会話記録の複製が遅れるだけで
+                // ある。公開する SQL のタイトルはすでに永続化されているので改名は成功する。
                 LOG.debug("Session title journal notification lagging tenant={} session={}",
                         tenantId, sessionId, error);
             }
@@ -1187,6 +1294,8 @@ public class ManagedAgentService implements UserMessagePolicy {
 
     // An archived Session stays closed, so unarchive needs neither the
     // Harness nor the Runtime.
+    // アーカイブ済みのセッションは閉じた状態を保つため、アーカイブの解除には Harness もランタイムも
+    // 必要ない。
     public SessionMutationResult<PublicSession> unarchiveSession(
             String tenantId, String actorId, String idempotencyKey, String sessionId) {
         var result = unarchive(tenantId, actorId, idempotencyKey, sessionId);
@@ -1228,6 +1337,7 @@ public class ManagedAgentService implements UserMessagePolicy {
             return new StoreModels.SessionMutation(session, command.replayed());
         }
         // Replay without the visibility filter; see renameSession.
+        // 可視性のフィルターを適用せずに再生する。renameSession を参照。
         return new StoreModels.SessionMutation(
                 asLastVisible(store.requireSession(tenantId, sessionId)),
                 true);
@@ -1339,6 +1449,9 @@ public class ManagedAgentService implements UserMessagePolicy {
     /**
      * A page of a Session's Turns, newest first. Every page checks the
      * Session again, so a cursor never outlives the caller's read access.
+     *
+     * セッションのターンを新しい順に返す 1 ページ。ページごとにセッションを再確認するため、
+     * 呼び出し元の読み取り権限が失われた後までカーソルが有効になることはない。
      */
     public PublicList<PublicTurn> listPublicTurns(String tenantId,
             String actorId, String sessionId, String cursor,
@@ -1357,6 +1470,7 @@ public class ManagedAgentService implements UserMessagePolicy {
     public PublicTurn getPublicTurn(String tenantId, String actorId,
             String sessionId, String turnId) {
         // The path schema counts characters, not UTF-16 units.
+        // パスのスキーマは UTF-16 のコード単位数ではなく文字数を数える。
         if (turnId.codePointCount(0, turnId.length()) > TURN_ID_MAX_LENGTH) {
             throw new ManagedAgentException(400, "invalid_request",
                     "The Turn id is invalid.");
@@ -1429,6 +1543,7 @@ public class ManagedAgentService implements UserMessagePolicy {
     }
 
     // Check the floor after reading events so a concurrent floor advance forces resync.
+    // イベントを読んだ後に再生可能な下限を調べ、並行して下限が進んだ場合は再同期を要求する。
     private List<EventRecord> replayableEvents(SessionRecord session,
             long afterSequence, int limit) {
         List<EventRecord> events = store.findEvents(session.tenantId(),
@@ -1449,7 +1564,7 @@ public class ManagedAgentService implements UserMessagePolicy {
         }
     }
 
-    /** A page assembled from grouped batch reads instead of per-row ones. */
+    /** A page assembled from grouped batch reads instead of per-row ones. （各行を個別に取得せず、グループごとの一括読み取りからページを組み立てる。） */
     private List<PublicSession> publicSessions(List<SessionRecord> sessions) {
         return publicSessions(sessions, sessions.isEmpty() ? Map.of() : store.findSessionWorktrees(
                 sessions.getFirst().tenantId(), sessions.stream().filter(session -> session.workspace() != null)
@@ -1480,7 +1595,10 @@ public class ManagedAgentService implements UserMessagePolicy {
                 .toList();
     }
 
-    /** The workspace-close state of each bound Session, in one read. */
+    /** The workspace-close state of each bound Session, in one read.
+     * バインド済みの各セッションについて、ワークスペースのクローズ状態を 1 回の読み取りで取得
+     * する。
+     */
     private Set<String> completedWorkspaceCloses(String tenantId,
             List<SessionRecord> sessions) {
         List<String> bound = sessions.stream()
@@ -1513,10 +1631,16 @@ public class ManagedAgentService implements UserMessagePolicy {
         // a replay-after-delete body must not advertise affordances that
         // 404. DELETING stays advertised: those routes still answer while
         // the delete drains.
+        // この機能表示が対象とする各経路は requireVisibleSession を通じて読み取り、deletedAt
+        // が設定されると 404 を返す。削除後の再生応答で、すでに 404 になる操作を使えるとは表示しない。
+        // DELETING の間は削除の完了待ちでも各経路が応答するため、表示を維持する。
         boolean visible = session.deletedAt() == null;
         // The lifecycle affordances 404/409 on a tombstone exactly like the
         // content routes, so they take the same gate — as a conjunction,
         // never a replacement: a live Session keeps every flag it had.
+        // 削除済みの行では、コンテンツの経路と同様、ライフサイクル操作も 404 または 409 を返す。
+        // そこで同じ可視性の条件を既存条件との論理積として追加する。有効なセッションについては従来の
+        // フラグをすべて維持する。
         boolean close = visible && supportsClose(session);
         boolean keep = visible && retention;
         return new PublicSession(
@@ -1534,6 +1658,7 @@ public class ManagedAgentService implements UserMessagePolicy {
                 session.replayFloorSequence(),
                 snapshotCoveredSequence,
                 // Bound close is advertised separately from archive/delete.
+                // バインド済みセッションのクローズは、アーカイブや削除とは別の機能として表示する。
                 new SessionCapabilities(
                         visible,
                         visible,
@@ -1552,7 +1677,7 @@ public class ManagedAgentService implements UserMessagePolicy {
                 .withWorktree(worktree);
     }
 
-    /** A page assembled from grouped batch reads instead of per-row ones. */
+    /** A page assembled from grouped batch reads instead of per-row ones. （行ごとの個別読み取りを避け、グループ単位の一括取得からページを組み立てる。） */
     private List<WebShellSession> webShellSessions(
             List<SessionRecord> sessions, String actorId) {
         return webShellSessions(sessions, actorId, sessions.isEmpty() ? Map.of() : store.findSessionWorktrees(
@@ -1590,12 +1715,18 @@ public class ManagedAgentService implements UserMessagePolicy {
         // Deliberately Harness-bound: the advertisement reports whether the
         // journal copy can stay in sync, not whether the SQL rename can succeed
         // (it succeeds offline too). Do not relax this to always-true.
+        // 意図して Harness の利用可否に連動させている。ここで表示するのはジャーナルの複製を同期できるか
+        // どうかである。SQL 側の改名はオフラインでも成功するため、その可否とは基準が異なる。
+        // この条件を常に true に緩めてはならない。
         boolean renameSupported = harness.isAvailable() && harness.supportsFencedTitles();
         Set<String> closed = completedWorkspaceCloses(tenantId, sessions);
         boolean compressionSupported = harness.supportsContextCompression();
         // Cwd admission has no Turn execution-profile restriction. One role
         // grant read covers the workspaces of both shapes; the executable
         // facts read covers both id sets, retaining each capability's gates.
+        // 作業ディレクトリの変更受付には、ターンの実行プロファイルによる制約がない。役割の権限を 1
+        // 回読み取れば両方の形式のワークスペースを扱え、実行に関する事実の読み取りも両方の ID 集合を対象
+        // にする。それぞれの機能の判定条件は維持する。
         Set<String> shaped = sessions.stream().filter(session -> inputPolicy.maySubmitShape(session, worktrees.get(session.sessionId())))
                 .map(SessionRecord::sessionId)
                 .collect(Collectors.toSet());
@@ -1621,6 +1752,10 @@ public class ManagedAgentService implements UserMessagePolicy {
         // batched exactly like the close state — skipped when the grant
         // read already proved nothing on the page can be admitted, the
         // zero-query shape the removed creator chain provided.
+        // この表示の条件は受付条件の論理積に対応する。上で確認した呼び出し元の役割と、各候補セッションの
+        // 作成者にひも付いた実行上の事実を使い、クローズ状態と同様に一括取得する。権限の読み取りですでに
+        // ページ内のどれも受け付けられないと分かれば省略し、削除した作成者の照会経路と同じく追加クエリ
+        // は 0 件にする。
         boolean operatorGrant = grants.values().stream().anyMatch(
                 ManagedWorkspaceRegistry.ReadableGrant::canCreateSession);
         Set<String> executable =
@@ -1650,6 +1785,8 @@ public class ManagedAgentService implements UserMessagePolicy {
 
     // The registry key cannot encode every actor id a filter can supply;
     // that caller's page simply advertises no Workspace Turns.
+    // フィルターが指定し得るすべてのアクター ID をレジストリキーで表現できるわけではない。
+    // 該当する呼び出し元のページにはワークスペースのターンを利用可能と表示しない。
     private Map<String, ManagedWorkspaceRegistry.ReadableGrant>
             submitterGrants(String tenantId, String actorId,
                     Set<String> workspaceIds) {
@@ -1702,6 +1839,9 @@ public class ManagedAgentService implements UserMessagePolicy {
                 // Stage H records its Session store holds (H0c). The
                 // tombstone gate matches publicSession: every route these
                 // capabilities gate 404s once deletedAt is set.
+                // すべてのセッションがタスク一覧と詳細を提供する。タスクはセッションストアの Stage H
+                // の記録から取得する（H0c）。削除済み判定は publicSession に合わせ、deletedAt が設定されたら
+                // ここで示す機能に対応する全経路が 404 を返す。
                 new WebShellSessionCapabilities(visible,
                         hasArtifacts(session),
                         hasActions(session), maySubmit && approvalExecutable, close, keep, keep,
@@ -1713,6 +1853,9 @@ public class ManagedAgentService implements UserMessagePolicy {
                         // (requireSubmitterFacts only enforces them when bound),
                         // so an ACTIVE unbound Session advertises attachments
                         // on the same harness capability instead of hiding them.
+                        // 未バインドのターンはワークスペースの受付条件を通らない。requireSubmitterFacts
+                        // がそれらを適用するのはバインド済みの場合だけである。そのため ACTIVE で未バインドの
+                        // セッションでも、同じ Harness の機能があれば添付を利用可能と表示する。
                         visible && (maySubmit || (session.workspace() == null && !publicChild
                                 && "ACTIVE".equals(session.status())))
                                 && !WorkspaceToolProfiles.isExternal(session.toolProfile()) && harness.supportsInputAttachments(),
@@ -1726,6 +1869,10 @@ public class ManagedAgentService implements UserMessagePolicy {
                         // Null while the opt-in is off so both surfaces omit it alike.
                         // Only advertise it for placements that can actually attach
                         // (local-mount measured), not ssh/resident/extension ones.
+                        // UI 用の案内に限る。実際の接続時には中継処理がすべての受付条件をもう一度確認する。
+                        // 明示的な有効化がない間は null とし、両方の表示面で同じく省略する。実際に接続できる、
+                        // 確認済みのローカルマウントの配置だけに表示し、ssh、resident、extension の配置では表示
+                        // しない。
                         terminalEnabled.getAsBoolean()
                                 ? maySubmit && Boolean.TRUE.equals(foregroundShell(session, worktree))
                                         && terminalPlacementCapable.test(session)
@@ -1733,6 +1880,9 @@ public class ManagedAgentService implements UserMessagePolicy {
                         // Registration refuses a Workspace-less Session (mayExecute
                         // requires a bound Workspace), so the capability must not
                         // advertise it there.
+                        // ワークスペースのないセッションでは登録が拒否される。mayExecute はバインド済み
+                        // ワークスペースを必要とするため、そのようなセッションで登録を利用可能と表示してはなら
+                        // ない。
                         session.workspace() != null && maySubmit && supportsClientFiles(session)),
                 session.workspace() != null || session.agentDefinitionDigest() != null
                         ? approvalSelection == null ? session.approvalMode() : approvalSelection.mode() : null,
@@ -1764,6 +1914,9 @@ public class ManagedAgentService implements UserMessagePolicy {
         // registered-storage eligibility, never on the local Shell switch:
         // an operator that enabled local Shell must not thereby advertise it
         // here, and vice versa.
+        // 外部 Shell の経路は、自身の交渉結果と登録ストレージの適格性で判定する。ローカル Shell
+        // のスイッチには従わない。運用者がローカル Shell を有効にしても、それだけで外部 Shell を利用可能
+        // と表示してはならず、逆方向にも連動させない。
         if (session.workspace() != null && WorkspaceToolProfiles.isExternalShell(session.toolProfile())) {
             return session.deletedAt() == null && ready(worktree)
                     && externalContextShapeAllowed(session)
@@ -1844,6 +1997,8 @@ public class ManagedAgentService implements UserMessagePolicy {
 
     // An Action park is dispatch bookkeeping: the Turn still runs and its
     // Action is still requested.
+    // アクション待ちの保留はディスパッチ上の管理状態である。ターンは稼働中のままで、アクションも
+    // 引き続き要求中である。
     private static String visibleErrorCode(TurnSummary turn) {
         return AgentStateStore.HARNESS_ACTION_PARKED.equals(turn.errorCode()) ? null : turn.errorCode();
     }
@@ -1907,6 +2062,12 @@ public class ManagedAgentService implements UserMessagePolicy {
         // During a Workspace-files outage the sweep still re-offers a bound
         // Turn and the outage hold keeps spending the budget: there the
         // sweep is the spender, not the rescuer.
+        // Harness が停止中でもワークスペースのファイル機能が無効でも再生には応答するが、再生自体がターン
+        // の受付前予算を消費してはならない。ここで再ディスパッチすると、クライアント自身の再試行がターン
+        // を延期させ続け、最終的に失敗させてしまう。Harness の停止中は走査も isAvailable() を条件とする
+        // ため、利用可能に戻るまで保留中のターンは再提示されない。一方、ファイル機能の停止中は走査が
+        // バインド済みターンを再提示し、停止による保留が予算を消費し続ける。この場合、予算を使うのは走査
+        // であり、走査によって保留が解消されるわけではない。
         if (admission.turnId() != null && harness.isAvailable()
                 && (!workspaceBound || harness.isWorkspaceFilesAvailable())
                 && (worktreeReady(tenantId, admission.sessionId())
@@ -1948,6 +2109,8 @@ public class ManagedAgentService implements UserMessagePolicy {
 
     // The digest is computed from the validated title, so validation always
     // runs ahead of beginSessionMutation and its command row.
+    // ダイジェストは検証済みのタイトルから計算する。そのため検証は必ず beginSessionMutation
+    // とそのコマンド行の作成より先に実行する。
     private String renameDigest(String sessionId, String title) {
         return digests.digest(Map.of("sessionId", sessionId, "title",
                 validRenameTitle(title)));
@@ -1958,6 +2121,9 @@ public class ManagedAgentService implements UserMessagePolicy {
     // recorded outcome answers to the actor who recorded it or to the
     // Session's creator. A legacy Session has no per-actor mutation gate
     // at all.
+    // 再生時の条件のうち作成者に関する部分は再生経路で判定する。読み取り権限と役割は再生前に確認済み
+    // で、記録済みの結果に応答する相手は、それを記録したアクターかセッションの作成者である。
+    // 従来のセッションにはアクター別の変更権限の検査はない。
     private void requireReplayCreator(SessionRecord session,
             String actorId) {
         if (session.workspace() != null
@@ -1967,6 +2133,9 @@ public class ManagedAgentService implements UserMessagePolicy {
             // answers its own actors on a tombstone; every other actor
             // meets the reads' 404 there, never the live-Session 409 that
             // would name the row.
+            // 記録した操作主体または Session の作成者を先に判定し、該当者には削除後も自身の記録済み結果を
+            // 返す。それ以外の主体には読み取りと同じ 404 を返し、存続中の Session の 409 が行の存在を明
+            // かさないようにする。
             if ("DELETED".equals(session.status())) {
                 throw new ManagedAgentException(404,
                         "session_not_found", "The Session was not found.");
@@ -1983,6 +2152,10 @@ public class ManagedAgentService implements UserMessagePolicy {
     // reuses the admitted attachment and re-checks no grants. The role half
     // runs above the replay and the shape half below it, so a recorded
     // cancel still answers through an outage — the same split as submit.
+    // キャンセルはすでに稼働中の作業を中止するため、呼び出し元の OPERATOR 権限とセッションが実行可能な
+    // 形であることを必要とする。新規作業の認定に用いる作成者にひも付く実行上の事実は要求しない。
+    // 配信は受付済みの接続を再利用し、権限を再検査しない。役割を再生前、形式を再生後に確認するので、
+    // 停止中にも記録済みのキャンセルには応答できる。送信時と同じ分け方である。
     private void requireCancellerRole(SessionRecord session,
             String actorId) {
         ManagedWorkspaceRegistry.requireSessionVisibility(session, actorId, workspaces);
@@ -2009,6 +2182,9 @@ public class ManagedAgentService implements UserMessagePolicy {
     // The tenant-wide command namespace is shared with callers' keys,
     // which are visible ASCII only (validateIdempotencyKey): the space
     // makes this key one no caller can claim first.
+    // テナント全体のコマンド名前空間は呼び出し元のキーとも共用する。validateIdempotencyKey
+    // が受け付けるのは可視 ASCII 文字だけなので、空白を含むこのキーを呼び出し元が先に取得することは
+    // できない。
     private String childStopKey(String parentSessionId, String childRunId,
             String turnId) {
         return "child-stop " + digests.digest(Map.of(
@@ -2024,6 +2200,13 @@ public class ManagedAgentService implements UserMessagePolicy {
      * authorization fact: a Session that stopped serving work answers the
      * new-request state checks instead. An unbound Session has no role
      * model beyond its read access.
+     *
+     * H4f。ワークスペースにバインドされたセッションのタスクはそのワークスペースで動くため、
+     * ターンのキャンセルと同様、タスクのキャンセルにはそのワークスペースでの OPERATOR 権限が必要で
+     * ある。読み取り権限はあるが役割がそれ未満なら 403 task_forbidden を返す。ターンと異なり、
+     * セッションが実行可能な形かどうかは認可の条件にしない。作業を提供しなくなったセッションは、
+     * 新規要求の状態確認に従って応答する。未バインドのセッションには読み取り権限以外の役割モデルは
+     * ない。
      */
     void requireTaskCanceller(SessionRecord session, String actorId) {
         if (session.workspace() != null
@@ -2037,6 +2220,8 @@ public class ManagedAgentService implements UserMessagePolicy {
 
     // Model, approval and plan changes share the caller and execution
     // authority checks for changing an existing Session context.
+    // モデル、承認、プランの変更にはいずれも、既存のセッションコンテキストを変更するための同じ呼び出し
+    // 元の検査と実行権限の検査を適用する。
     private boolean mayChangeContext(SessionRecord session,
             Map<String, ManagedWorkspaceRegistry.ReadableGrant> grants,
             Set<String> executable, SessionWorktreeStore.Descriptor worktree) {
@@ -2082,6 +2267,12 @@ public class ManagedAgentService implements UserMessagePolicy {
      * A refusal means eligibility is unproven, so the flag is false. Admission
      * still calls the throwing check on the mutating path, so nothing is
      * admitted on this weaker answer.
+     *
+     * 外部プロファイルの形式上の適格性を返す。判定のために永続的な登録を読み取る際、読み取り不能、
+     * あいまい、または復号不能な記録は例外で拒否される。この述語はセッション一覧の各行で機能フラグを
+     * 描画するため、例外をそのまま伝えると一つの不良な登録で無関係なセッションの一覧まで失敗する。
+     * 拒否は適格性未確認なのでフラグを false にする。変更の受付経路では引き続き例外を返す検査を
+     * 呼び出すため、この緩い表示用の判定だけで操作が受け付けられることはない。
      */
     private boolean externalContextShapeAllowed(SessionRecord session) {
         try {
@@ -2122,6 +2313,13 @@ public class ManagedAgentService implements UserMessagePolicy {
      * binding are checked by the relay, not here. A human terminal is not a
      * model tool call, so the per-command approval mode does not gate it;
      * the OPERATOR grant plus the deployment opt-in are the boundary.
+     *
+     * Managed Web Terminal のハンドシェイク受付条件。読み取り可能、ACTIVE、ワークスペースにバインド
+     * 済みの Shell セッションであり、Shell が明示的に有効化され、永続化した承認が有効で、呼び出し元
+     * がそのワークスペースの OPERATOR 権限を持つ必要がある。デプロイで端末が有効か、ランタイムの
+     * バインディングが端末に対応するかは中継側で調べる。人が使う端末はモデルのツール呼び出しではない
+     * ため、コマンド単位の承認モードの対象外である。OPERATOR 権限とデプロイでの明示的な有効化が境界
+     * になる。
      */
     public SessionRecord admitTerminalSession(String tenantId, String actorId,
             String sessionId) {
@@ -2133,6 +2331,8 @@ public class ManagedAgentService implements UserMessagePolicy {
         // Authorization before capability, like every other OPERATOR surface:
         // a caller below the grant learns the role refusal, not whether the
         // Session happens to carry a Shell.
+        // 他の OPERATOR 用機能と同様、機能の有無より先に権限を確認する。必要な役割に満たない呼び出し元に
+        // は役割による拒否だけを伝え、セッションに Shell が含まれるかどうかは知らせない。
         if (session.workspace() != null && !workspaces.accessOf(session.tenantId(),
                 actorId, session.workspace().getWorkspaceId())
                 .atLeast(WorkspaceAccess.OPERATOR)) {
@@ -2150,8 +2350,12 @@ public class ManagedAgentService implements UserMessagePolicy {
     /**
      * Reads the next catch-up page of a stream.
      *
+     * ストリームの未取得分を読み取るため、次のページを取得する。
+     *
      * @throws ReplayCursorExpired when the cursor is below the replay floor
      *         when the message projection supplies the resynchronization state
+     *     メッセージの投影が再同期用の状態を供給する際、カーソルが再生可能な下限を下回っている
+     *     場合。
      */
     List<EventRecord> streamEvents(SessionRecord session, long afterSequence) {
         requireEventCursor(afterSequence);
@@ -2178,6 +2382,9 @@ public class ManagedAgentService implements UserMessagePolicy {
     // otherwise confirm to another actor that the key is live. A fresh key
     // never gates here; it meets the visibility and shape refusals below
     // the replay.
+    // 作成者の権限を確認する対になる経路。キーが記録済みなら、ダイジェストを比較する前に、呼び出し元が
+    // 受領記録の操作主体または Session の作成者であることを確認する。冪等性の競合は別の主体へのキー
+    // 存在の開示になり得る。新しいキーはここで検査せず、再生処理より後の可視性・実行形状の判定に従う。
     private Admission replayForCreator(String tenantId, String operation,
             String idempotencyKey, String requestDigest,
             SessionRecord session, String actorId) {
@@ -2202,6 +2409,10 @@ public class ManagedAgentService implements UserMessagePolicy {
     // with no gate at all, so a replayed answer re-runs the check on the
     // command row. The read stays a plain probe — never a locking one, so
     // AgentStateStore's replay-probe rule still holds.
+    // 応答を返す側でも同じ権限を確かめる。最初の読み取りだけでは、並行する未コミットのトランザクション
+    // で記録されたキーまで確認できない。ストア内の照会や DuplicateKeyException の分岐から既存の受理
+    // 結果を返す場合も、再生と判定した応答についてコマンド行を使い、権限を再確認する。
+    // 読み取りはロックを取らない通常の照会に保ち、AgentStateStore の再生時の照会規則に従う。
     private void requireReplayedAdmission(String tenantId, String operation,
             String idempotencyKey, Admission admission, SessionRecord session,
             String actorId) {
@@ -2217,6 +2428,9 @@ public class ManagedAgentService implements UserMessagePolicy {
     // The recorder half of the replay admission: a command receipt names
     // the actor whose own retry the recorded outcome answers. An
     // unattributed or unstamped receipt leaves the creator gate in place.
+    // 再生の受付条件のうち、記録したアクターに関する部分。コマンドの受領記録には、再試行時にその結果を
+    // 返す相手である記録者の識別情報が入る。記録者を特定できないか、その情報が記入されていない受領記録
+    // では、作成者の検査を維持する。
     private boolean recordedByCaller(StoreModels.CommandRecord command,
             String actorId) {
         return command.admitsReplayBy(actorId);
@@ -2250,6 +2464,11 @@ public class ManagedAgentService implements UserMessagePolicy {
      * surrogate, which no store column keeps, trades for U+FFFD at
      * admission — before the payload digest, the replay digest and the
      * insert — so all three name one representation. Well-formed
+     *
+     * ダイジェストとデータベース列が指す入力表現を統一する。対になっていないサロゲートはどの列にも
+     * そのまま格納できないため、受付時に U+FFFD へ置き換える。ペイロードのダイジェスト計算、
+     * 再生用ダイジェスト計算、挿入のすべてよりも前に行うため、三者は同じ表現を指す。
+     * 正しいサロゲートペアと文字列以外の値はすべてそのまま通す。
      * surrogate pairs and every non-string value pass through. */
     @SuppressWarnings("unchecked")
     private static List<Map<String, Object>> normalizeInput(
@@ -2289,6 +2508,9 @@ public class ManagedAgentService implements UserMessagePolicy {
     // Harness client's own cap, the only downstream bound that cannot be
     // worked around — plus the control-character rule. A title the API
     // accepts must stay writable through every path.
+    // 作成、メタデータ、改名でタイトルの規則を統一する。下流で回避できない唯一の上限である Hosted
+    // Harness クライアント自身の 256 と、制御文字の規則を使う。API で受理したタイトルはどの経路でも
+    // 書き込めなければならない。
     private static boolean unicodeBlank(String title) {
         return title.codePoints().allMatch(ManagedAgentService::titleWhitespace);
     }
@@ -2413,6 +2635,7 @@ public class ManagedAgentService implements UserMessagePolicy {
             }
         } catch (NumberFormatException error) {
             // A creation time beyond a long is not a cursor this server wrote.
+            // 作成時刻が long の範囲を超えるなら、このサーバーが書き出したカーソルではない。
         }
         throw new ManagedAgentException(400, "invalid_cursor",
                 "Turn cursor is invalid.");

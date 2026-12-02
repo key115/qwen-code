@@ -37,6 +37,15 @@ import java.util.concurrent.RejectedExecutionException;
  * wraps to the start when a page comes up short, so a prefix of debts that
  * cannot be cleared (an unsupported profile or an unreadable descriptor) never
  * starves the recoverable debts behind it.
+ *
+ * Harness の世代が停止した後も、未完了の Hosted 後処理を再試行する。稼働中の Harness
+ * は自身で解放を再試行するが、異常終了後はディスパッチする Turn が残らず、完了した Turn
+ * の後処理は運用者待ちになってしまう。走査は各 Session で期限を迎えた最古の未処理項目を既存の
+ * 後処理専用読込へ渡し、元の Runtime 識別子に対する後処理を実行して confirmed をコミットする。
+ * 再試行の正となるのは永続化された未処理行だけで、メモリ上のマップはこのプロセス内の試行間隔を
+ * 調整するだけである。キーセットカーソルを進めて投影を順に走査し、ページが件数に満たなければ先頭
+ * へ戻る。対応外のプロファイルや読めない記述子で先頭部分の後処理を完了できなくても、その後ろの
+ * 復旧可能な項目は処理できる。
  */
 @Component
 public class HostedCleanupRetryCoordinator {
@@ -45,6 +54,9 @@ public class HostedCleanupRetryCoordinator {
     static final Duration INITIAL_DELAY = Duration.ofSeconds(10);
     static final Duration MAX_DELAY = Duration.ofMinutes(5);
     /** A debt still owed is re-attempted within MAX_DELAY; idle entries older
+     *
+     * 残っている後処理は MAX_DELAY 以内に再試行する。最終利用からその2倍以上が経過した項目は、
+     * その間に完了を確認した後処理に対応する。
      *  than twice that belong to debts that have since been confirmed. */
     private static final Duration PRUNE_AFTER = MAX_DELAY.multipliedBy(2);
 
@@ -56,6 +68,8 @@ public class HostedCleanupRetryCoordinator {
     private final Map<String, Attempt> attempts = new ConcurrentHashMap<>();
     // The cursor lives on the single fixed-delay scheduler thread; -1/"" is
     // the start of the projection (gmt_create is unsigned, owner_ref non-empty).
+    // カーソルは固定遅延の単一スケジューラースレッドが保持する。gmt_create は符号なし、owner_ref
+    // は空でないため、-1 と空文字の組が投影の開始位置になる。
     private long cursorCreate = -1;
     private String cursorOwnerKey = "";
 
@@ -130,6 +144,8 @@ public class HostedCleanupRetryCoordinator {
                 // Accepted, not yet confirmed: the projection disappears with
                 // the confirmed event. A short pace keeps a slow confirmation
                 // from re-loading the Session on every scan tick.
+                // 受理されたが完了確認前の状態。confirmed イベントにより投影から消える。確認が遅れても走査
+                // 周期ごとに Session を読み直さないよう、短い間隔を置く。
                 long now = clock.millis();
                 attempts.put(paceKey(debt),
                         new Attempt(now + INITIAL_DELAY.toMillis(), 0, now));
@@ -142,6 +158,8 @@ public class HostedCleanupRetryCoordinator {
             if (staleAttachment(error)) {
                 // The cached reference names the crashed generation. Dropping
                 // it makes the next attempt perform its own cold cleanup load.
+                // キャッシュ参照は異常終了した世代を指している。破棄すれば次の試行は独立したコールドロードで
+                // 後処理を行う。
                 harness.discardManagedRecovery(debt.tenantId(), debt.sessionId());
             }
             backoff(debt, error);
@@ -158,6 +176,13 @@ public class HostedCleanupRetryCoordinator {
      * {@code harness_pool_unavailable} and a 4xx all mean the Session is still
      * owned or the load was declined, and evicting would churn a Session whose
      * Turn is still running, so they only back off.
+     *
+     * キャッシュした接続を破棄するのは、その世代に到達できない場合だけである。許可リストは
+     * HarnessPoolConnector.call の到達可能性の分類（転送経路の喪失、世代の移動、変更結果が不明）に、
+     * 消失した参照の 404 と、停止したデーモンの手前の中継から返り得る 5xx を加えたもの。
+     * 名前付きの拒否は古い接続の証拠にならない。HostedHarnessRecoveryDeclinedException、
+     * harness_pool_unavailable、4xx は Session がまだ所有されているか読み込みを拒否されたことを
+     * 示す。破棄すると Turn が稼働中の Session を無駄に入れ替えるため、バックオフするだけにする。
      */
     private static boolean staleAttachment(RuntimeException error) {
         if (error instanceof HarnessTransportFailure
@@ -181,6 +206,8 @@ public class HostedCleanupRetryCoordinator {
         int failures = Math.min(previous == null ? 1 : previous.failures() + 1, 8);
         // Explicit ladder: 10s, 20s, 40s, 80s, 160s, then the 5-minute cap.
         // The shift doubles until it would exceed the cap, which clamps it.
+        // 待機時間は 10、20、40、80、160 秒の順で、以後の上限は5分。シフトで倍増し、上限を超えるときは
+        // 上限に丸める。
         long delay = Math.min(MAX_DELAY.toMillis(),
                 INITIAL_DELAY.toMillis() << Math.min(failures - 1, 5));
         long now = clock.millis();

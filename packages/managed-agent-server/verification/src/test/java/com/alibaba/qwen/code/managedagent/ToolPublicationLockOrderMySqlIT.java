@@ -234,6 +234,7 @@ class ToolPublicationLockOrderMySqlIT {
                 return;
             }
             // Admission roots are deterministic, so a rolled-back preparation recreates the same reference.
+            // 受付ルートは決定的に決まるので、準備をロールバックしてやり直しても同じ参照が生成される。
             JsonNode root = transaction.execute(status -> {
                 JsonNode prepared = data.prepareAdmission(key, "pub-1", "writer-1", 1, WRITER_TOKEN, outcome);
                 if (prepareInSameTransaction) {
@@ -337,6 +338,9 @@ class ToolPublicationLockOrderMySqlIT {
      * {@code lockSessionHead} is the package-scoped retention entry
      * point; the arm drives the production geometry through it directly
      * rather than through a test-only API.
+     *
+     * lockSessionHead はパッケージ内から使う保持処理の入口で、テスト専用 API を設けず、この入口を
+     * 直接使って本番と同じロック関係を検証する。
      */
     private static void lockSessionHead(JdbcTemplate jdbc, String tenant, String session) {
         try {
@@ -355,6 +359,9 @@ class ToolPublicationLockOrderMySqlIT {
     }
 
     /** Runs the subject while a placement holder holds the tenant guard by name, then releases it.
+     *
+     * 指定されたテナントガードを配置の所有者が保持している間に検証対象を実行し、その後解放する。
+     * 対象処理は配置を要求せず、行が保持されている間に完了する必要がある。
      *  The subject must complete while the row is held, without requesting placement. */
     private static JsonNode contend(OwnerPauseDataSource source, JdbcTemplate admin, String schema,
             PublicationJournalFixture journal, Callable<JsonNode> subject) throws Exception {
@@ -382,6 +389,7 @@ class ToolPublicationLockOrderMySqlIT {
             source.releaseOwner.countDown();
             source.enabled = false;
             // Let both transactions end before the schema is dropped.
+            // スキーマを削除する前に、両方のトランザクションが終了するのを待つ。
             owners.shutdown();
             subjects.shutdown();
             assertThat(owners.awaitTermination(60, TimeUnit.SECONDS)
@@ -416,6 +424,7 @@ class ToolPublicationLockOrderMySqlIT {
 
         private Connection wrap(Connection connection) {
             // Standalone preflight releases locks on other connections before contention.
+            // 単独の事前検査は競合が始まる前に、ほかの接続上のロックを解放する。
             List<String> requestedLocks = new ArrayList<>();
             return (Connection) Proxy.newProxyInstance(getClass().getClassLoader(), new Class<?>[] {Connection.class},
                     (proxy, method, args) -> {

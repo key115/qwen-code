@@ -19,31 +19,42 @@ import {
 } from '@qwen-code/core';
 
 /** One `label: value` line of the usage/status panel. */
+// 使用量と状態のパネルで、項目名と値を並べて表示する1行。
 export type UsageStatusRow = readonly [label: string, value: string];
 
 interface UsageStatusPanelProps {
   /** Which tab to show first */
+  // 最初に表示するタブ。
   initialTab: 'usage' | 'status';
   /** Current model key for display in status tab */
+  // 状態タブに表示する現在のモデルのキー。
   currentModel?: string;
   /** Session start time for duration calculation */
+  // 経過時間の計算に使うセッションの開始時刻。
   sessionStartTime?: Date;
   /** Session ID (UUID) */
+  // セッションの識別子（UUID）。
   sessionId?: string;
   /** Session stats for duration/code change stats */
+  // 実行時間とコード変更量の表示に使うセッションの統計。
   sessionStats?: SessionStats;
   /** CLI version string */
+  // CLI のバージョン文字列。
   cliVersion?: string;
   /** Callback to close this panel */
+  // このパネルを閉じるためのコールバック。
   onClose: () => void;
 }
 
 /** Format seconds with one decimal: "399.0s" */
+// 秒数を小数点以下1桁で表示する。
+// たとえば「399.0s」。
 function formatSecondsFixed(ms: number): string {
   return `${(ms / 1000).toFixed(1)}s`;
 }
 
 /** Session rows of the Usage tab: API time, wall time and code changes. */
+// 使用量タブのセッション情報は、API の所要時間、実経過時間、コード変更量を示す。
 export function buildSessionUsageRows({
   sessionStartTime,
   sessionStats,
@@ -52,6 +63,7 @@ export function buildSessionUsageRows({
   sessionStats?: SessionStats;
 }): UsageStatusRow[] {
   // Total Duration (API) — sum of all model API latency
+  // API の合計所要時間は、全モデルの API 応答時間の総和。
   const totalApiDurationMs = sessionStats
     ? Object.values(sessionStats.models).reduce(
         (sum, m) => sum + m.api.totalLatencyMs,
@@ -63,11 +75,13 @@ export function buildSessionUsageRows({
     : '0.0s';
 
   // Total Duration (wall) — wall clock since session start
+  // 実経過時間は、セッション開始からの時計上の経過時間。
   const totalWallDuration = sessionStartTime
     ? formatSecondsFixed(Date.now() - sessionStartTime.getTime())
     : '0.0s';
 
   // Total Code Changes
+  // コード変更量の合計
   const linesAdded = sessionStats?.files?.totalLinesAdded ?? 0;
   const linesRemoved = sessionStats?.files?.totalLinesRemoved ?? 0;
   const codeChanges = `${linesAdded} lines added, ${linesRemoved} lines removed`;
@@ -80,6 +94,7 @@ export function buildSessionUsageRows({
 }
 
 /** Session rows of the Status tab: version, session, cwd and peer socket. */
+// 状態タブのセッション情報は、バージョン、セッション、作業ディレクトリ、ピア接続用ソケットを示す。
 export function buildSessionStatusRows({
   sessionId,
   cliVersion,
@@ -89,6 +104,8 @@ export function buildSessionStatusRows({
 }): UsageStatusRow[] {
   // Ambient process state like the cwd, and fixed for the life of the
   // process: the socket binds once at startup and unbinds only at teardown.
+  // 作業ディレクトリなどと同様、プロセスの実行環境から得る情報。
+  // このソケットは起動時に1回だけバインドし、終了時に解除するまで同じものを使う。
   const peer = boundPeerIdentity();
   return [
     ['Version', cliVersion || 'unknown'],
@@ -96,11 +113,14 @@ export function buildSessionStatusRows({
     ['Working Directory', process.cwd()],
     // The socket this session listens on — what lsof and
     // --messaging-socket-path show.
+    // このセッションが待ち受けるソケット。
+    // lsof と --messaging-socket-path でも同じものを確認できる。
     ...(peer ? [['Peer address', peer.address] as const] : []),
   ];
 }
 
 /** Aligned `label: value` lines, as used by both panel tabs. */
+// 両方のタブで使う、項目名と値の位置をそろえた行。
 export function UsageStatusRows({
   rows,
   labelWidth,
@@ -130,6 +150,10 @@ export function UsageStatusRows({
  * on mount. It shows what the CLI knows locally about the session; a product
  * build replaces both commands with a panel that adds account details.
  */
+// /usage と /status が共用する、セッション専用のパネル。
+// どちらのコマンドでも同じ画面を開き、初期選択のタブだけが異なる。
+// ここには CLI がローカルで把握している情報を表示する。
+// 製品向けのビルドでは両方のコマンドがアカウント情報も加えたパネルに置き換わる。
 export function UsageStatusPanel({
   initialTab,
   currentModel,

@@ -27,6 +27,9 @@ export const formatBytes = (bytes: number): string => {
  * @param milliseconds The duration in milliseconds.
  * @returns A formatted string representing the duration.
  */
+// ミリ秒単位の経過時間を「1h 5s」のような簡潔で読みやすい文字列に整える。
+// 値が 0 の単位は省略する。
+// milliseconds はミリ秒単位の期間、戻り値はその期間を表す整形済み文字列。
 export const formatDuration = (milliseconds: number): string => {
   if (milliseconds <= 0) {
     return '0s';
@@ -59,6 +62,7 @@ export const formatDuration = (milliseconds: number): string => {
   }
 
   // If all parts are zero (e.g., exactly 1 hour), return the largest unit.
+  // 各部分がすべて 0 の場合（ちょうど 1 時間など）は、最も大きい単位を返す。
   if (parts.length === 0) {
     if (hours > 0) return `${hours}h`;
     if (minutes > 0) return `${minutes}m`;
@@ -107,6 +111,8 @@ export const formatTimeAgo = (date: string | number | Date): string => {
  * @param text The input text containing potential reference blocks.
  * @returns The text with reference blocks removed and trimmed.
  */
+// 入力テキストから REFERENCE_CONTENT_START と REFERENCE_CONTENT_END のマーカーで囲まれた参照内容を除く。
+// text は参照ブロックを含み得る入力で、戻り値はそのブロックを除去し、前後の空白を取り除いたテキスト。
 const REFERENCE_CONTENT_PATTERN = new RegExp(
   `\\n?${REFERENCE_CONTENT_START}[\\s\\S]*?${REFERENCE_CONTENT_END}`,
   'g',

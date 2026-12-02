@@ -5,6 +5,13 @@
 //! calling agent is expected to branch on. A refusal serializes into
 //! `structuredContent` as `{"status":"refused","refusal":{code,...}}`
 //! with a stable snake_case `code` from the closed set below.
+//!
+//! ブラウザーツールが返す構造化した拒否結果。
+//!
+//! 対象を厳密に確認できない場合は操作を拒否する仕様なので、大半の失敗はプロトコルエラーでは
+//! なく、呼び出し元のエージェントが結果に応じて処理を分けるための、機械判読可能な拒否である。
+//! 拒否は `structuredContent` に `{"status":"refused","refusal":{code,...}}` として
+//! シリアライズする。以下の定義済み集合から、安定したスネークケースの `code` を用いる。
 
 use serde::Serialize;
 use serde_json::Value;
@@ -14,60 +21,108 @@ use crate::protocol::ToolResult;
 /// Closed vocabulary of browser refusal codes. Additive-only: renaming
 /// or removing a code is a breaking change for consumers that branch on
 /// it.
+///
+/// ブラウザーの拒否コードはここで定義したものに限る。既存コードに応じて処理を
+/// 分ける利用者がいるため、名称変更や削除は破壊的変更となり、追加だけを認める。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BrowserRefusalCode {
     /// No CDP route exists for this process (not a browser, or an
     /// engine family without CDP support in v1).
+    ///
+    /// このプロセスには CDP で操作する経路がない。ブラウザーでは
+    /// ないか、v1 では CDP に対応していないエンジンの系統である。
     BrowserRouteUnavailable,
     /// The browser supports CDP but no owned endpoint is available —
     /// run `browser_prepare` explicitly.
+    ///
+    /// ブラウザーは CDP に対応するが、所有を確認済みのエンドポイントを
+    /// 利用できない。明示的に `browser_prepare` を実行する。
     BrowserRequiresSetup,
     /// More than one CDP candidate matched the native window and the
     /// title tie-break could not pick a unique one.
+    ///
+    /// ネイティブウィンドウに一致する CDP 候補が複数あり、
+    /// タイトルで絞り込んでも一つに決められなかった。
     BrowserBindingAmbiguous,
     /// A previously minted binding no longer identifies the same
     /// process/endpoint (fingerprint drift, endpoint change, unknown or
     /// foreign-session target id).
+    ///
+    /// 以前に発行したバインディングが同じプロセスやエンドポイントを識別しなくなった。識別情報の
+    /// 変化、エンドポイントの変更、不明なターゲット ID、別セッションの ID などが該当する。
     BrowserBindingStale,
     /// Revalidation could not prove the CDP target still corresponds to
     /// the bound native window, or mutation was attempted on a
     /// non-exact binding.
+    ///
+    /// CDP ターゲットとバインド済みネイティブウィンドウの対応が続いていることを再検証で
+    /// 確認できなかったか、対象が厳密に確定していないバインディングで変更を試みた。
     BrowserWrongTargetRefused,
     /// The operation needs an explicit `tab_id` and none was given.
+    ///
+    /// 操作には `tab_id` を明示する必要があるが、指定されていない。
     BrowserTabRequired,
     /// The given `tab_id` is unknown in this session or its CDP target
     /// is gone.
+    ///
+    /// 指定された `tab_id` がこのセッションでは不明か、
+    /// 対応する CDP ターゲットがすでに存在しない。
     BrowserTabNotFound,
     /// The given page ref does not resolve in the tab's live snapshot
     /// namespace (malformed, foreign namespace, or invalidated by
     /// navigation).
+    ///
+    /// ページ参照をタブの現行スナップショットの名前空間で解決できない。形式が不正、
+    /// 別の名前空間に属する、ナビゲーションによって無効になった、のいずれかである。
     BrowserRefStale,
     /// The trusted Input-domain route is unavailable and the caller did
     /// not explicitly request the `dom_event` route.
+    ///
+    /// 信頼された Input ドメインの経路が利用できず、
+    /// 呼び出し元が `dom_event` の経路を明示的に指定していない。
     BrowserInputTrustUnavailable,
     /// The discovered endpoint's ownership proof does not attribute it
     /// to the target process.
+    ///
+    /// 検出したエンドポイントの所有証明が、対象のプロセスによる所有を示していない。
     BrowserEndpointOwnerMismatch,
     /// The platform adapter requires explicit user/caller consent
     /// before it will prepare an endpoint.
+    ///
+    /// プラットフォームアダプターがエンドポイントを準備する前に、
+    /// 利用者または呼び出し元の明示的な同意が必要である。
     BrowserConsentRequired,
     /// A person explicitly dismissed or denied the browser-owned consent UI.
+    ///
+    /// ブラウザー自身が表示した同意画面を、人が明示的に閉じたか拒否した。
     BrowserConsentRevoked,
     /// The fixed reconnect attempt/deadline policy was exhausted.
+    ///
+    /// 規定の再接続の試行回数または制限時間を使い切った。
     BrowserReconnectExhausted,
     /// A typing operation delivered only a proven prefix of the request.
+    ///
+    /// テキスト入力で、要求された文字列の先頭の一部分だけが届いたことを確認できた。
     BrowserInputIncomplete,
     /// A semantic ref is live, but it does not declare the requested typed
     /// browser action.
+    ///
+    /// 意味に基づく要素参照は有効だが、要求された型の
+    /// ブラウザー操作をサポートすると宣言していない。
     BrowserActionUnavailable,
     /// The live top-level document left the origin set approved in the
     /// capability manifest. Further browser input is paused.
+    ///
+    /// 現在のトップレベル文書が、権限マニフェストで承認された
+    /// オリジンの範囲を外れた。以降のブラウザー入力を一時停止する。
     BrowserOriginOutsideScope,
 }
 
 impl BrowserRefusalCode {
     /// The stable wire string for this code.
+    ///
+    /// このコードを通信に使う際の安定した文字列表現。
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::BrowserRouteUnavailable => "browser_route_unavailable",
@@ -92,6 +147,9 @@ impl BrowserRefusalCode {
 
 /// A structured refusal: stable code + human-readable message +
 /// optional machine detail (candidate lists, hints).
+///
+/// 構造化した拒否結果。安定したコードと人が読めるメッセージに
+/// 加え、候補一覧やヒントなど、任意の機械判読可能な詳細を持つ。
 #[derive(Debug, Clone, Serialize)]
 pub struct BrowserRefusal {
     pub code: BrowserRefusalCode,
@@ -117,6 +175,10 @@ impl BrowserRefusal {
     /// Render as a tool result. NOT an MCP protocol error: the call
     /// executed correctly and its outcome is the refusal, so `isError`
     /// stays unset and agents branch on `structuredContent.status`.
+    ///
+    /// ツールの結果として表す。呼び出しは正しく実行され、その結果が
+    /// 拒否だったので MCP プロトコルエラーではない。`isError` は設定せず、
+    /// エージェントは `structuredContent.status` を見て処理を分ける。
     pub fn to_tool_result(&self) -> ToolResult {
         let text = format!("refused ({}): {}", self.code.as_str(), self.message);
         ToolResult::text(text).with_structured(serde_json::json!({
@@ -198,6 +260,7 @@ mod tests {
         for (code, wire) in all {
             assert_eq!(code.as_str(), wire);
             // serde and as_str must agree — consumers see the serde form.
+            // 利用者が受け取るのは serde の表現なので、serde と as_str が一致しなければならない。
             assert_eq!(serde_json::to_value(code).unwrap(), serde_json::json!(wire));
         }
     }
@@ -212,6 +275,7 @@ mod tests {
         let result = refusal.to_tool_result();
 
         // Refusals are outcomes, not protocol errors.
+        // 拒否は操作の結果として扱い、プロトコルエラーとはしない。
         assert!(result.is_error.is_none());
 
         let structured = result.structured_content.expect("structured refusal");
@@ -227,6 +291,7 @@ mod tests {
         );
 
         // The human-readable line carries the code for text-only clients.
+        // テキスト専用クライアントでも読み取れるよう、人が読むための行にもコードを含める。
         let text = match &result.content[0] {
             crate::protocol::Content::Text { text, .. } => text.clone(),
             other => panic!("expected text content, got {other:?}"),

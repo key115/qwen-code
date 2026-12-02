@@ -31,6 +31,8 @@ function mergeRecursively(
   for (const key of Object.keys(source)) {
     // JSON.parse can create objects with __proto__ as an own property.
     // We must skip it to prevent prototype pollution.
+    // JSON.parse は __proto__ を自身のプロパティとして持つオブジェクトを作ることがある。
+    // プロトタイプ汚染を防ぐため、このプロパティは飛ばす。
     if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
       continue;
     }

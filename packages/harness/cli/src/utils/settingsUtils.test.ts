@@ -8,6 +8,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import {
   // Schema utilities
+  // スキーマ関連のユーティリティ
   getSettingsByCategory,
   getSettingDefinition,
   requiresRestart,
@@ -24,6 +25,7 @@ import {
   getDialogSettingsByType,
   getDialogSettingKeys,
   // Business logic utilities,
+  // 業務ロジックのユーティリティ
   TEST_ONLY,
   isInSettingsScope,
   getDisplayValue,
@@ -260,7 +262,7 @@ describe('SettingsUtils', () => {
         const settings = makeMockSettings({});
 
         const value = getEffectiveValue('ui.requiresRestart', settings);
-        expect(value).toBe(false); // default value
+        expect(value).toBe(false); // default value （既定値）
       });
 
       it('should handle nested settings correctly', () => {
@@ -359,18 +361,20 @@ describe('SettingsUtils', () => {
         const categories = getDialogSettingsByCategory();
 
         // Should include UI settings that are marked for dialog
+        // ダイアログ表示の対象になっている UI 設定を含める。
         expect(categories['UI']).toBeDefined();
         const uiSettings = categories['UI'];
         const uiKeys = uiSettings.map((s) => s.key);
         expect(uiKeys).toContain('ui.requiresRestart');
         expect(uiKeys).toContain('ui.accessibility.enableLoadingPhrases');
-        expect(uiKeys).not.toContain('ui.theme'); // This is now marked false
+        expect(uiKeys).not.toContain('ui.theme'); // This is now marked false （現在この項目は false に設定されている。）
       });
 
       it('should include Advanced category settings', () => {
         const categories = getDialogSettingsByCategory();
 
         // Advanced settings should now be included because of autoConfigureMemory
+        // autoConfigureMemory があるため、現在は詳細設定も含める。
         expect(categories['Advanced']).toBeDefined();
         const advancedSettings = categories['Advanced'];
         expect(advancedSettings.map((s) => s.key)).toContain(
@@ -386,8 +390,8 @@ describe('SettingsUtils', () => {
 
         expect(allKeys).toContain('test');
         expect(allKeys).toContain('ui.requiresRestart');
-        expect(allKeys).not.toContain('ui.theme'); // Now hidden
-        expect(allKeys).not.toContain('general.preferredEditor'); // Now hidden
+        expect(allKeys).not.toContain('ui.theme'); // Now hidden （現在は非表示。）
+        expect(allKeys).not.toContain('general.preferredEditor'); // Now hidden （現在は非表示。）
       });
     });
 
@@ -398,8 +402,8 @@ describe('SettingsUtils', () => {
         const keys = booleanSettings.map((s) => s.key);
         expect(keys).toContain('ui.requiresRestart');
         expect(keys).toContain('ui.accessibility.enableLoadingPhrases');
-        expect(keys).not.toContain('security.auth.selectedType'); // Advanced setting
-        expect(keys).not.toContain('security.auth.useExternal'); // Advanced setting
+        expect(keys).not.toContain('security.auth.selectedType'); // Advanced setting （詳細設定）
+        expect(keys).not.toContain('security.auth.useExternal'); // Advanced setting （詳細設定）
       });
 
       it('should return only string dialog settings', () => {
@@ -407,14 +411,17 @@ describe('SettingsUtils', () => {
 
         const keys = stringSettings.map((s) => s.key);
         // Note: theme and preferredEditor are now hidden from dialog
-        expect(keys).not.toContain('ui.theme'); // Now marked false
-        expect(keys).not.toContain('general.preferredEditor'); // Now marked false
-        expect(keys).not.toContain('security.auth.selectedType'); // Advanced setting
+        // 現在、ダイアログには theme と preferredEditor を表示しない。
+        expect(keys).not.toContain('ui.theme'); // Now marked false （現在は false を指定している。）
+        expect(keys).not.toContain('general.preferredEditor'); // Now marked false （現在は false を指定している。）
+        expect(keys).not.toContain('security.auth.selectedType'); // Advanced setting （詳細設定）
 
         // Check that user-facing tool settings are included
+        // ユーザー向けのツール設定が含まれていることを確認する。
         expect(keys).toContain('tools.shell.pager');
 
         // Check that advanced/hidden tool settings are excluded
+        // 高度な設定と非表示のツール設定を除外していることを確認する。
         expect(keys.every((key) => !key.startsWith('advanced.'))).toBe(true);
       });
     });
@@ -424,13 +431,16 @@ describe('SettingsUtils', () => {
         const dialogKeys = getDialogSettingKeys();
 
         // Should include settings marked for dialog
+        // ダイアログに表示する指定がある設定を含める。
         expect(dialogKeys).toContain('ui.requiresRestart');
 
         // Should include nested settings marked for dialog
+        // ダイアログに表示する指定があれば、入れ子の設定も含める。
         expect(dialogKeys).toContain('ui.accessibility.enableLoadingPhrases');
 
         // Should NOT include settings marked as hidden
-        expect(dialogKeys).not.toContain('ui.theme'); // Hidden
+        // 非表示指定の設定は含めない。
+        expect(dialogKeys).not.toContain('ui.theme'); // Hidden （非表示）
       });
 
       it('should return fewer keys than getAllSettingKeys', () => {
@@ -751,7 +761,7 @@ describe('SettingsUtils', () => {
         expect(result).toBe('true*');
       });
       it('should not show * when key is not in scope', () => {
-        const settings = makeMockSettings({}); // no setting in scope
+        const settings = makeMockSettings({}); // no setting in scope （このスコープには設定がない。）
         const mergedSettings = makeMockSettings({
           ui: { requiresRestart: false },
         });
@@ -761,13 +771,13 @@ describe('SettingsUtils', () => {
           settings,
           mergedSettings,
         );
-        expect(result).toBe('false'); // shows default value
+        expect(result).toBe('false'); // shows default value （既定値を表示する。）
       });
 
       it('should show value with * when setting exists in scope, even when it matches default', () => {
         const settings = makeMockSettings({
           ui: { requiresRestart: false },
-        }); // false matches default, but key is explicitly set in scope
+        }); // false matches default, but key is explicitly set in scope （false は既定値と一致するが、キーがスコープ内で明示されている。）
         const mergedSettings = makeMockSettings({
           ui: { requiresRestart: false },
         });
@@ -781,10 +791,10 @@ describe('SettingsUtils', () => {
       });
 
       it('should show schema default (not inherited merged value) when key is not in scope', () => {
-        const settings = makeMockSettings({}); // no setting in current scope
+        const settings = makeMockSettings({}); // no setting in current scope （現在のスコープには設定がない。）
         const mergedSettings = makeMockSettings({
           ui: { requiresRestart: true },
-        }); // inherited merged value differs from schema default (false)
+        }); // inherited merged value differs from schema default (false) （マージ後の継承値がスキーマの既定値（false）と異なる。）
 
         const result = getDisplayValue(
           'ui.requiresRestart',
@@ -819,6 +829,7 @@ describe('SettingsUtils', () => {
         } as unknown as SettingsSchemaType);
 
         // Test with empty object (default)
+        // 空のオブジェクト（既定値）で試す。
         const emptySettings = makeMockSettings({});
         const emptyResult = getDisplayValue(
           'experimental.adk',
@@ -829,6 +840,7 @@ describe('SettingsUtils', () => {
         expect(emptyResult).not.toBe('[object Object]');
 
         // Test with object containing values
+        // 値を含むオブジェクトで試す。
         const settings = makeMockSettings({
           experimental: {
             adk: { agentSessionNoninteractiveEnabled: true },

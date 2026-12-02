@@ -104,6 +104,9 @@ class ManagedAgentEmbeddingTest {
                 // Boot's own taskScheduler (TaskSchedulingAutoConfiguration) is the
                 // legitimate by-type candidate in an embedded host; every managed pool
                 // must back off so it cannot win the host's by-type TaskScheduler injection.
+                // 組み込み先のホストで型による注入の候補となるのは、Spring Boot 自身の taskScheduler
+                // （TaskSchedulingAutoConfiguration）である。ホストの型指定による TaskScheduler 注入で選ばれ
+                // ないよう、すべての managed 専用プールを既定候補から外す必要がある。
                 if (name.equals("taskScheduler") || !beanFactory.containsBeanDefinition(name)) {
                     continue;
                 }
@@ -116,6 +119,8 @@ class ManagedAgentEmbeddingTest {
             }
             // Enumerate the pools the context actually holds rather than a fixed roster,
             // so dropping defaultCandidate=false from any managed scheduler turns this red.
+            // 固定リストでなく、コンテキストに実在するプールを列挙する。どの managed スケジューラーでも
+            // defaultCandidate=false を外せば失敗する。
             assertThat(managed).contains("managedAgentScheduler", "sessionWorktreeScheduler",
                     "childRelayScheduler", "messageRelayScheduler", "messageMaterializerScheduler");
         });
@@ -166,6 +171,9 @@ class ManagedAgentEmbeddingTest {
             // JdbcTemplate would bind it and throw "Table not found" here; the
             // dedicated database carries the schema, so the scan returns an
             // empty page instead of failing every tick against the wrong DB.
+            // ホストの業務データベースには ma_resource_ref がない。修飾されていない JdbcTemplate
+            // がそちらに結び付くと、ここで「Table not found」になる。専用データベースにはスキーマがある
+            // ため、正しい走査なら空ページを返し、毎回誤った DB に接続して失敗することはない。
             assertThat(store.findOwed(20, -1, "").debts()).isEmpty();
         });
     }

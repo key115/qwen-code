@@ -40,6 +40,23 @@
 // - A test that lists a directory, or builds the file's name at run time,
 //   without naming the file. Nothing here finds that one; the report says so
 //   (`relatedTestsSentence`).
+// スイート内で全テストを実行するか、差分からたどれるテストだけを実行するかを決める。
+// 期限に間に合わないスイートからはタイムアウト以外の結果を得られない。
+// このリポジトリを 8 CPU で計測したところ、packages/cli のスイートは期限 540 秒に対して 724 秒（4,214 CPU 秒）かかり、テストでは環境要因としか報告できなかった。
+// vitest related <files> はインポートをたどって対象ファイルに行き着くテストを実行する。
+// 差分が狭いマージ済み PR 4 件では全 1,351 ファイル中 127～364 件を実行し、326～439 秒、1,200～2,087 CPU 秒で済んだ。
+// マニフェストやほぼすべてから読み込まれる core の変更を含む別の 2 件では、いずれの方法でもほぼ全体が対象だった。
+// Vitest のインポート探索で見えないものは次のように扱う。
+// ① 文書、同梱の SKILL.md、テストが本文を検査するソースなど、名前から直接読むファイルについては、変更されたベース名に言及するモジュールも加え、それをインポートするテストを実行する。
+// ② Vitest/Vite 設定とそのセットアップファイル、ワークスペースのマニフェスト、ロックファイル、tsconfig、依存パッチ、__mocks__ のモジュールは、直接インポートされずに全テストに影響しうる。
+// 削除や名前変更でも旧パスの依存関係が消える。
+// このような既知のケースでは全スイートを実行する。
+// ③ スナップショットは __snapshots__/<test>.snap から名前で対応するテストを追加する。
+// ④ Vitest の root 指定でグラフ内のパスが変わるスイートは全体を実行する。
+// また名前で読み込むパッケージのエントリーがソースでない場合は、変更ソースに対応するビルド出力を加える（buildOutputOf）。
+// ⑤ npm exec は npm の pretest と posttest を実行しないので、それらを必要とするスイートや、同じ Vitest を発見できないスイートは全体を実行する。
+// ⑥ ディレクトリ一覧や動的に組み立てたファイル名から読むテストは、この仕組みでも発見できない。
+// その制限をレポートに記す（relatedTestsSentence）。
 
 import {
   existsSync,
@@ -55,6 +72,8 @@ import { dirname, join, posix } from 'node:path';
  * naming at most its config. Anything else — another runner, a wrapper, an
  * env prefix, a filter or a flag — keeps its whole suite, as written.
  */
+// vitest related で代用できるのは、設定ファイルの指定だけを任意に含む Vitest の単発実行スクリプト。
+// それ以外のランナー、ラッパー、環境変数指定、フィルター、フラグが含まれる場合は、記述されたとおりスイート全体を実行する。
 const VITEST_RUN_RE =
   /^vitest(?: run| --run)?(?: --config(?:=| )((?![-/])[\w@./-]+))?$/;
 
@@ -62,6 +81,8 @@ const VITEST_RUN_RE =
  * A path the command can carry: nothing a shell expands inside double
  * quotes, nothing vitest would read as a flag, and nothing absolute.
  */
+// コマンドに渡せるパス。
+// 二重引用符の中でシェルが展開する文字を含まず、Vitest がフラグと解釈せず、絶対パスでもないもの。
 const PATH_TOKEN_RE = /^(?![-/])[\w@./-]+$/;
 
 /**
@@ -69,6 +90,9 @@ const PATH_TOKEN_RE = /^(?![-/])[\w@./-]+$/;
  * A workspace manifest is matched apart (`isManifest`): a `package.json`
  * under a fixture or an example is no workspace's.
  */
+// インポートされなくてもすべてのテストに影響しうる変更を、名前で識別する。
+// ワークスペースのマニフェストは isManifest で別途確認する。
+// フィクスチャやサンプルの下の package.json はワークスペース自身のものではない。
 const WHOLE_SUITE_TRIGGER_RE = new RegExp(
   [
     String.raw`(?:^|/)(?:pnpm-lock\.yaml|package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|bun\.lockb?|pnpm-workspace\.yaml|\.npmrc|\.yarnrc(?:\.yml)?|\.pnpmfile\.[cm]?js)$`,
@@ -89,19 +113,27 @@ const WHOLE_SUITE_TRIGGER_RE = new RegExp(
  * `setup.ts` is as likely ordinary code: a setup file there is caught by its
  * config naming it (`setupNamesOf`).
  */
+// 名前の慣例からセットアップファイルを識別する。
+// test-setup.ts、setupTests.ts、globalSetup.ts、vitest-global-setup.js、client/test/setup.ts のように、拡張子を除く名前全体がセットアップを示すものを扱う。
+// 単語が含まれるだけの setupGithubCommand.ts や useLiveVoiceSetup.ts、セットアップ自体のテスト globalSetup.test.ts は除く。
+// src/ の setup.ts は通常コードの可能性もあるため、そこは設定に記載された名前（setupNamesOf）で検出する。
 const SETUP_FILE_RE =
   /(?:^|\/)(?:test[-_.]?setup|setup[-_.]?tests?|(?:vitest[-_.]?)?(?:global[-_.]?)?setup)\.[cm]?[jt]sx?$/i;
 
 /** Snapshot files vitest binds to their test by name. */
+// Vitest が名前でテストに対応付けるスナップショットファイル。
 const SNAPSHOT_RE = /^(.*\/)?__snapshots__\/([^/]+)\.snap$/;
 
 /** A JavaScript or TypeScript module, by extension. */
+// 拡張子で判定する JavaScript または TypeScript モジュール。
 const SCRIPT_RE = /\.[cm]?[jt]sx?$/;
 
 /** A test file vitest's default `include` collects. */
+// Vitest 既定の include で収集されるテストファイル。
 const TEST_FILE_RE = /\.(?:test|spec)\.[cm]?[jt]sx?$/;
 
 /** The config files vitest looks for, in its order, when none is named. */
+// 設定ファイルが明示されていないときに Vitest が探すファイルを探索順に並べたもの。
 const DEFAULT_CONFIGS = ['vitest', 'vite'].flatMap((stem) =>
   ['ts', 'mts', 'cts', 'js', 'mjs', 'cjs'].map(
     (ext) => `${stem}.config.${ext}`,
@@ -109,19 +141,27 @@ const DEFAULT_CONFIGS = ['vitest', 'vite'].flatMap((stem) =>
 );
 
 /** A config key or shorthand that sets vitest's `root`, quoted or bare. */
+// 引用符付き、引用符なし、短縮記法のいずれでも Vitest の root を設定するキー。
 const ROOT_KEY_RE = /(?:\broot|['"]root['"])\s*:|[{,]\s*root\s*[,}]/;
 
 /** An inline projects list, quoted or bare: each project may set its own root. */
+// 引用符付きまたは引用符なしのインラインの projects 一覧。
+// 各プロジェクトが独自のルートを設定しうる。
 const PROJECTS_KEY_RE = /(?:\bprojects|['"]projects['"])\s*:/;
 
 /** An import of a local module: what it sets, a read of this file cannot see. */
+// ローカルモジュールのインポート。
+// そこでの設定はこのファイルだけを読んでも分からない。
 const LOCAL_IMPORT_RE =
   /\bfrom\s*['"]\.|\bimport\s*\(\s*['"]\.|\brequire\s*\(\s*['"]\.|^\s*import\s*['"]\./m;
 
 /** A vitest workspace or projects file: each project may set its own root. */
+// Vitest のワークスペースまたはプロジェクトのファイル。
+// 各プロジェクトが独自のルートを持ちうる。
 const PROJECTS_FILE_RE = /^vitest\.(?:workspace|projects)\.[\w.]+$/;
 
 /** More changed files than this, and the related tests are the suite. */
+// 変更ファイル数がこの値を超える場合、関連テストの対象をスイート全体とする。
 const MAX_CHANGED_FILES = 200;
 
 /**
@@ -129,21 +169,28 @@ const MAX_CHANGED_FILES = 200;
  * the whole tree once per name (about 40 ms each on this repo), and a diff
  * this wide relates most of a suite anyway.
  */
+// 重複を除いたベース名の数がこの値を超えると名前検索を省く。
+// 検索は名前ごとにツリー全体を 1 回読む（このリポジトリでは各回約 40 ms）うえ、これほど広い差分は通常スイートの大半に関係する。
 const MAX_LOOKUPS = 64;
 
 /** More paths than this on one command, and the suite runs whole instead. */
+// 1 コマンドで指定するパス数がこの値を超える場合、スイート全体を実行する。
 const MAX_COMMAND_PATHS = 400;
 
 /** Past this many files the name scan stops, and every suite runs whole. */
+// ファイル数がこの上限を超えたら名前検索を打ち切り、すべてのスイートを丸ごと実行する。
 const MAX_SCANNED_FILES = 50_000;
 
 /** A module larger than this is generated, not one that reads a doc. */
+// このサイズを超えるモジュールは、文書を読むモジュールではなく生成物と見なす。
 const MAX_SCANNED_BYTES = 8 * 1024 * 1024;
 
 /**
  * Why every suite must run whole for this diff, or undefined when the
  * related tests can stand in for them.
  */
+// この差分で全スイートを実行する必要がある理由。
+// 関連テストで代用できる場合は undefined。
 export function wholeSuiteReason(
   root: string,
   changed: readonly string[],
@@ -163,12 +210,14 @@ export function wholeSuiteReason(
       return `it changes ${file}`;
     }
     // The plan names a deleted file by its old path.
+    // 削除されたファイルは、計画内では削除前のパスで表す。
     if (!existsSync(join(root, file))) return `it deletes ${file}`;
   }
   return undefined;
 }
 
 /** The root manifest, or a workspace's own: one at the dir it owns. */
+// ルートのマニフェスト、またはワークスペースが所有するディレクトリ直下のマニフェスト。
 function isManifest(
   file: string,
   ownerOf: (file: string) => string | null,
@@ -182,6 +231,8 @@ function isManifest(
  * The `--config` a test script names, `''` for none, or undefined when the
  * script is not one `vitest related` can stand in for.
  */
+// テストスクリプトにある --config の値。
+// 設定なしは空文字列、vitest related で代用できないスクリプトなら undefined。
 export function vitestRunConfig(
   script: string | undefined,
 ): string | undefined {
@@ -197,6 +248,8 @@ interface Manifest {
 }
 
 /** `dir`'s manifest, or undefined when it cannot be read. */
+// dir のマニフェスト。
+// 読み取れなければ undefined。
 function manifestOf(root: string, dir: string): Manifest | undefined {
   try {
     const pkg: unknown = JSON.parse(
@@ -215,6 +268,10 @@ function manifestOf(root: string, dir: string): Manifest | undefined {
  * or the first it would find — `''` when there is none, or undefined when
  * the named one is missing or unreadable.
  */
+// dir で Vitest が読む設定ファイルの本文。
+// スクリプトが指定したもの、または検索で最初に見つかるものを使う。
+// 設定なしは空文字列。
+// 明示されたファイルがない、または読めない場合は undefined。
 function configTextOf(
   root: string,
   dir: string,
@@ -241,6 +298,10 @@ function configTextOf(
  * imports a package by, so a package that also exports them can still be
  * source.
  */
+// 依存パッケージのエントリーがソースを直接指すか。
+// マニフェストの main、module、exports にあるコードのパスが、すべて TypeScript ファイルまたは src/ 以下なら該当する。
+// この場合、名前でインポートするテストはソースのグラフに入る。
+// ./package.json やスタイルシートなどコード以外のサブパスはテストがパッケージ本体を読み込む経路ではないので、それらを追加で公開していてもよい。
 function entryIsSource(manifest: Manifest | undefined): boolean {
   const paths = entryPathsOf(manifest).filter((p) => SCRIPT_RE.test(p));
   return (
@@ -250,6 +311,7 @@ function entryIsSource(manifest: Manifest | undefined): boolean {
 }
 
 /** Every path a manifest's `main`/`module`/`exports` name, normalised. */
+// マニフェストの main、module、exports が指すすべてのパスを正規化したもの。
 function entryPathsOf(manifest: Manifest | undefined): string[] {
   const paths: string[] = [];
   const collect = (v: unknown): void => {
@@ -264,6 +326,7 @@ function entryPathsOf(manifest: Manifest | undefined): string[] {
 }
 
 /** A module whose build output a package's entry can carry. */
+// パッケージのエントリーを通じてビルド出力を参照できるモジュール。
 const BUILT_RE = /\.(?:[cm]?[jt]sx?|json)$/;
 
 /**
@@ -275,6 +338,11 @@ const BUILT_RE = /\.(?:[cm]?[jt]sx?|json)$/;
  * output cannot be found, and then the suite runs whole. A test importing
  * the package by name has this output in its graph, not the source.
  */
+// パッケージのビルドが変更ファイルをどこに出力したかを、リポジトリ相対で返す。
+// エントリーが指すディレクトリのコンパイル済みファイル（src/x.ts に対する dist/src/x.js や dist/x.js）を使い、バンドルのように対応するファイルがなければマニフェストに記載された全 JavaScript エントリーを使う。
+// エントリーがソース自体を指すパッケージやビルドの対象外のファイルなら空配列。
+// 必要なビルド出力が見つからない場合は undefined とし、スイート全体を実行する。
+// パッケージ名でインポートするテストのグラフにはソースではなくこの出力が載る。
 function buildOutputOf(
   root: string,
   pkg: string,
@@ -282,6 +350,8 @@ function buildOutputOf(
 ): string[] | undefined {
   const manifest = manifestOf(root, pkg);
   // No entry, nothing to import it by; a source entry is in the graph as is.
+  // エントリーがなければインポート先がない。
+  // ソースを指すエントリーはそのままグラフに入る。
   if (
     entryPathsOf(manifest).length === 0 ||
     entryIsSource(manifest) ||
@@ -314,6 +384,9 @@ function buildOutputOf(
  * every test of the suite, imported by none. Read off the text after each
  * key — wider than the value at worst, which only keeps more suites whole.
  */
+// 設定の setupFiles または globalSetup に記載されたベース名。
+// スイートの各テスト前に実行されるが、テストからはインポートされない。
+// 各キー以降のテキストを読むため、実際の値より広く拾うこともあるが、その場合はスイート全体を実行するケースが増えるだけである。
 function setupNamesOf(configText: string): Set<string> {
   const names = new Set<string>();
   for (const m of configText.matchAll(/\b(?:setupFiles|globalSetup)\s*:/g)) {
@@ -332,6 +405,9 @@ function setupNamesOf(configText: string): Set<string> {
  * the root must have one, and no `.bin` between the workspace and the root
  * may hold a different one.
  */
+// dir で npm exec を使ったとき、npm test と同じ Vitest を起動できるか。
+// npm 10.9 の実測では npm exec はルートの node_modules/.bin だけを探し、ワークスペース固有のものは探さず、なければレジストリを使おうとする。
+// ルートに Vitest があり、ワークスペースからルートまでの各 .bin に別のものがないことが条件となる。
 function sameVitest(root: string, dir: string): boolean {
   const binOf = (at: string): string | undefined => {
     for (const name of ['vitest', 'vitest.cmd']) {
@@ -359,6 +435,10 @@ function sameVitest(root: string, dir: string): boolean {
  * such launchers have different real paths while running one and the same
  * vitest, so identity is the module a launcher names, not the launcher.
  */
+// .bin/vitest が実行する Vitest の実体。
+// シンボリックリンクなら解決先がモジュール自身になる。
+// pnpm や一部の npm 配置では、各インストールルートに小さなランチャーを置き、それぞれ別の相対パスで同じ vitest.mjs を実行する。
+// ランチャーの実パスが違っても同一の Vitest なので、ランチャーが指すモジュールで同一性を判断する。
 function vitestTargetOf(bin: string): string | undefined {
   let real: string;
   try {
@@ -367,6 +447,8 @@ function vitestTargetOf(bin: string): string | undefined {
     return undefined;
   }
   // The module itself: a link already resolved to it.
+  // モジュール自体。
+  // リンクの解決は済んでいる。
   if (SCRIPT_RE.test(real)) return real;
   let text: string;
   try {
@@ -377,6 +459,9 @@ function vitestTargetOf(bin: string): string | undefined {
   // pnpm appends metadata as a comment (`# cmd-shim-target=/…/vitest.mjs`):
   // it names a vitest, but not one this launcher executes. Drop comment lines,
   // and any `key=value` token — an option or a metadata field, not a path.
+  // pnpm は末尾のコメントに cmd-shim-target などのメタデータを置く。
+  // ここに名前が出る Vitest はランチャーが実行するものとは限らない。
+  // コメント行と、パスではなくオプションやメタデータを示す key=value のトークンは外す。
   const body = text
     .split(/\r?\n/)
     .filter((line) => !/^\s*#/.test(line))
@@ -404,6 +489,10 @@ const escapeRe = (s: string): string =>
  * build output and dot-directories, and never follows a symlink: the tree is
  * the pull request's, and a link out of it is not its code.
  */
+// ツリー内で basenames のいずれかに言及するスクリプトを、リポジトリ相対パスで返す。
+// パスの最後の要素または引用された名前に一致するものだけを扱い、より長い名前に含まれる場合は除く。
+// ツリーが大きすぎて読めない場合は undefined。
+// node_modules、ビルド出力、ドットで始まるディレクトリは飛ばし、PR のコードに含まれない外部リンク先を取り込まないようシンボリックリンクはたどらない。
 export function filesNaming(
   root: string,
   basenames: readonly string[],
@@ -412,6 +501,7 @@ export function filesNaming(
   if (basenames.length === 0) return found;
   if (basenames.length > MAX_LOOKUPS) return undefined;
   // The name as written, and as a regex spells it (`guide\.md`).
+  // 名前をそのまま書いた形と、正規表現として書いた形（guide\.md）。
   const patterns = basenames.map((b) => {
     const escaped = b.replace(/\./g, '\\.');
     const forms = escaped === b ? [b] : [b, escaped];
@@ -463,37 +553,56 @@ export function filesNaming(
 }
 
 /** What one suite's related run is handed. */
+// 1 つのスイートの関連テスト実行に渡す情報。
 export interface RelatedSelection {
   /** The `--config` its script names, `''` for none. */
+  // スクリプトに指定された --config の値。
+  // 指定なしなら空文字列。
   config: string;
   /** The changed files and the files that name one, relative to its dir. */
+  // 変更ファイルと、そのいずれかを名前で参照するファイル。
+  // スイートのディレクトリからの相対パス。
   paths: string[];
 }
 
 export interface RelatedTestsInput {
   root: string;
   /** The diff's files, repo-relative — a deletion by its old path. */
+  // 差分のファイルをリポジトリ相対で列挙する。
+  // 削除は元のパスで示す。
   changed: readonly string[];
   /** The old paths of the files the diff renames. */
+  // 差分内で名前変更されたファイルの変更前のパス。
   renamedFrom: readonly string[];
   /** The workspace a repo-relative path lives in, or null outside them all. */
+  // リポジトリ相対パスが属するワークスペース。
+  // すべてのワークスペースの外なら null。
   ownerOf: (file: string) => string | null;
   /** The dirs a suite can import from: its own, and what it depends on. */
+  // スイートがインポートできるディレクトリ。
+  // スイート自身とその依存先。
   reachOf: (dir: string) => readonly string[];
 }
 
 export interface RelatedTests {
   /** Why every suite runs whole, when one must. */
+  // 全スイートの実行が必要な場合に、その理由を示す。
   reason: string | undefined;
   /** Whether `dir`'s test script is one a related run could stand in for. */
+  // dir のテストスクリプトを関連テストの実行で代用できるか。
   narrowable(dir: string): boolean;
   /** `dir`'s related run, or undefined when its whole suite runs. */
+  // dir の関連テストの実行内容。
+  // スイートを丸ごと実行する場合は undefined。
   select(dir: string): RelatedSelection | undefined;
   /**
    * Why `dir` runs whole, when it could have run related — the diff-level
    * `reason`, or the gate that stopped it. Undefined for a suite with no
    * vitest `test` script of its own.
    */
+  // 関連テストに絞ることもできた dir でスイート全体を実行する理由。
+  // 差分全体の reason か、絞り込みを妨げた個別条件を示す。
+  // Vitest を使う独自の test スクリプトがなければ undefined。
   bailReason(dir: string): string | undefined;
 }
 
@@ -501,11 +610,15 @@ export interface RelatedTests {
  * The related-test selection for one run. Pure in the tree and the plan, so
  * a `--resume` that rebuilds it picks the same tests the first call did.
  */
+// 今回の実行に対する関連テストの選択。
+// ツリーと計画だけで結果が決まるので、--resume で作り直しても初回と同じテストが選ばれる。
 export function relatedTests(input: RelatedTestsInput): RelatedTests {
   const { root, changed, ownerOf } = input;
   const reason = wholeSuiteReason(root, changed, input.renamedFrom, ownerOf);
   // Every changed file, source too: a test can assert a source file's text
   // (`build-budget.test.ts` reads `agent-prompt.ts`) without importing it.
+  // ソースを含む全変更ファイルを扱う。
+  // たとえば build-budget.test.ts は agent-prompt.ts をインポートせずに本文を読み、内容を検査する。
   const lookups = [...new Set(changed.map((f) => posix.basename(f)))];
   let naming: Map<string, string[]> | null | undefined = null;
   const named = (): Map<string, string[]> | undefined => {
@@ -520,6 +633,8 @@ export function relatedTests(input: RelatedTestsInput): RelatedTests {
     vitestRunConfig(scriptOf(manifestOf(root, dir))) !== undefined;
   // Every gate that stops a suite says so: a report that ran everything whole
   // should name the knob an operator can act on (a cap, a pretest, a config).
+  // スイートの絞り込みを止めた各条件を理由として返す。
+  // すべてを実行したレポートには、上限、pretest、設定など、利用者が見直せる項目を示す。
   const selectionIn = (
     dir: string,
   ): { selection?: RelatedSelection; bail?: string } => {
@@ -528,6 +643,7 @@ export function relatedTests(input: RelatedTestsInput): RelatedTests {
     const config = vitestRunConfig(scriptOf(manifest));
     if (config === undefined) return {};
     // `npm test` runs these around the script; `npm exec` does not.
+    // npm test は本体の前後にこれらのスクリプトを実行するが、npm exec は実行しない。
     if (manifest?.scripts?.['pretest'] || manifest?.scripts?.['posttest']) {
       return { bail: 'it runs a pretest or posttest script' };
     }
@@ -535,6 +651,7 @@ export function relatedTests(input: RelatedTestsInput): RelatedTests {
       return { bail: 'npm exec would run a different vitest than npm test' };
     }
     // A config named outside vitest's own names is no trigger by name.
+    // Vitest 既定のファイル名以外で指定した設定は、名前だけによる検出では対象にならない。
     if (config && changed.includes(posix.join(dir, config))) {
       return { bail: 'the diff changes the config its test script names' };
     }
@@ -573,6 +690,9 @@ export function relatedTests(input: RelatedTestsInput): RelatedTests {
     // import it; outside every workspace it is only left off the list. In a
     // single-root repo every path is in reach (there is no owner to name), so
     // only the root suite — the only one — escalates.
+    // コマンドに渡せないパスでもインポート可能なスイートは全体を実行する。
+    // 全ワークスペースの外のパスなら一覧から省くだけである。
+    // 単一ルートでは所有者として返すワークスペースがなく、全パスに到達できるため、唯一のルートスイートだけを全体実行に切り替える。
     const carried = changed.filter((f) => PATH_TOKEN_RE.test(f));
     if (
       changed.some(
@@ -605,17 +725,25 @@ export function relatedTests(input: RelatedTestsInput): RelatedTests {
     // A test file runs only in its own suite; a module joins wherever the
     // suite can import it from. Outside every workspace counts as
     // importable: a root-level helper has no manifest to say who uses it.
+    // テストファイルは所属スイートだけで実行する。
+    // 通常のモジュールは、それをインポートできるすべてのスイートに加える。
+    // 全ワークスペース外のルートのヘルパーには利用側を示すマニフェストがないため、インポート可能として扱う。
     const namers = [...[...byName.values()].flat(), ...snapshotTests].filter(
       (file) => (TEST_FILE_RE.test(file) ? inDir(file) : reachable(file)),
     );
     // What a test importing a package by name has in its graph: the
     // package's build output, beside the source the diff names.
+    // パッケージを名前でインポートするテストのグラフに入るもの。
+    // 差分にあるソースに加え、パッケージのビルド出力も渡す。
     const built: string[] = [];
     for (const file of [...carried, ...namers]) {
       // In a single-root repo every path's owner is null — the one package IS
       // the root, and `buildOutputOf(root, '.', file)` is its own build
       // output. In a multi-root repo an ownerless path belongs to the root
       // package, so only the root suite carries that output.
+      // 単一ルートのリポジトリではすべてのパスの所有者が null となる。
+      // 唯一のパッケージはルートなので buildOutputOf(root, '.', file) で自身のビルド出力を得る。
+      // 複数ルートのリポジトリでは所有者なしのパスはルートパッケージに属し、その出力を含めるのはルートスイートだけである。
       const owner = ownerOf(file) ?? (dir === '.' ? '.' : null);
       if (owner === null || TEST_FILE_RE.test(file) || !reachable(file)) {
         continue;
@@ -633,6 +761,7 @@ export function relatedTests(input: RelatedTestsInput): RelatedTests {
     ].sort();
     // Nothing related: the whole suite is the honest run, not a bail anyone
     // can act on.
+    // 関連するものがなければスイート全体を実行するのが妥当であり、利用者が対処すべき中止理由はない。
     if (paths.length === 0) return {};
     if (paths.length > MAX_COMMAND_PATHS) {
       return {

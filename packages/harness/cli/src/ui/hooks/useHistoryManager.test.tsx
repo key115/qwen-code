@@ -37,6 +37,8 @@ describe('useHistory loadHistoryItems', () => {
     // One state update → the hook body runs exactly once after the load.
     // The old clearItems() + addItem() per-item flow scheduled one update
     // per item (6 updates for 5 items).
+    // 状態更新は1回なので、読み込み後のフック本体も1回だけ実行されます。
+    // 旧方式は clearItems() の後に項目ごとに addItem() を呼び出し、5項目なら更新を6回予約していました。
     expect(renders - renderCountBeforeLoad).toBe(1);
     expect(result.current.history).toHaveLength(5);
     expect(result.current.history.map((item) => item.id)).toEqual([
@@ -49,14 +51,15 @@ describe('useHistory loadHistoryItems', () => {
   it('matches sequential clearItems() + addItem(item, index, true) output, including duplicate-user suppression and id assignment', async () => {
     const items: HistoryItemWithoutId[] = [
       { type: 'user', text: 'same prompt' },
-      { type: 'user', text: 'same prompt' }, // dropped as duplicate
+      { type: 'user', text: 'same prompt' }, // dropped as duplicate（重複のため除外されます。）
       { type: 'gemini', text: 'hi' },
       { type: 'user', text: 'next' },
-      { type: 'user', text: 'next' }, // dropped as duplicate
+      { type: 'user', text: 'next' }, // dropped as duplicate（重複のため除外されます。）
       { type: 'gemini', text: 'bye' },
     ];
 
     // Sequential path (the pre-fix resume flow).
+    // 修正前の再開処理と同じく、順番に1件ずつ追加します。
     const sequential = await renderHook(() => useHistory());
     await act(async () => {
       sequential.result.current.clearItems();
@@ -66,6 +69,7 @@ describe('useHistory loadHistoryItems', () => {
     });
 
     // Bulk path.
+    // まとめて追加します。
     const bulk = await renderHook(() => useHistory());
     await act(async () => {
       bulk.result.current.loadHistoryItems(items);
@@ -74,6 +78,8 @@ describe('useHistory loadHistoryItems', () => {
     expect(bulk.result.current.history).toEqual(sequential.result.current.history);
 
     // Duplicates dropped; ids advance past dropped slots (4 items, max id 6).
+    // 重複した項目を除外しても、ID カウンターはその分進みます。
+    // 残るのは4項目で最大 ID は6です。
     expect(bulk.result.current.history).toHaveLength(4);
     expect(bulk.result.current.history.map((item) => item.id)).toEqual([
       1, 3, 4, 6,
@@ -81,6 +87,7 @@ describe('useHistory loadHistoryItems', () => {
 
     // A later addItem continues from the same id counter as the sequential
     // flow would.
+    // 後続の addItem には、順番に追加したときと同じ次の ID が割り当てられます。
     await act(async () => {
       bulk.result.current.addItem({ type: 'gemini', text: 'tail' }, 0, true);
       sequential.result.current.addItem(

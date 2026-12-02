@@ -6,6 +6,8 @@
  */
 
 // Patch: Unset NO_COLOR at the very top before any imports
+// 修正。
+// すべてのインポートより前、ファイルの先頭で NO_COLOR を解除する。
 if (process.env['NO_COLOR'] !== undefined) {
   delete process.env['NO_COLOR'];
 }
@@ -64,6 +66,7 @@ const validCustomTheme: CustomTheme = {
 describe('ThemeManager', () => {
   beforeEach(() => {
     // Reset themeManager state and inject mocks
+    // themeManager の状態をリセットし、モックを注入する。
     themeManager.reinitialize({ fs, homedir: os.homedir });
     themeManager.loadCustomThemes({});
     themeManager.setActiveTheme(DEFAULT_THEME.name);
@@ -312,6 +315,7 @@ describe('ThemeManager', () => {
 
       // border.default should be interpolated from background (#000000) and Gray
       // ui.dark should be interpolated from Gray and background (#000000)
+      // border.default は背景（#000000）と Gray の間、ui.dark は Gray と背景（#000000）の間で補間されること。
       expect(semanticColors.border.default).toBeDefined();
       expect(semanticColors.ui.dark).toBeDefined();
       expect(semanticColors.border.default).not.toBe(
@@ -398,6 +402,7 @@ describe('ThemeManager', () => {
     it('treats an unset theme as auto', () => {
       // Unset has always been resolved from the background at startup and
       // followed at runtime, so folding it into 'auto' preserves behavior.
+      // 未設定時は以前から起動時に背景で判定し、実行中も背景に追従していたため、'auto' にまとめても動作は変わらない。
       expect(isAutoThemeSetting(undefined)).toBe(true);
       expect(isAutoThemeSetting('auto')).toBe(true);
       expect(isAutoThemeSetting('Default')).toBe(false);
@@ -411,6 +416,7 @@ describe('ThemeManager', () => {
         themeManager.resolveThemeSetting('Dracula', '#ffffff'),
       ).toBe('Dracula');
       // Even when the background disagrees — a pinned theme is never overridden.
+      // テーマを明示的に固定した場合は、背景と合わなくても上書きしない。
       expect(
         themeManager.resolveThemeSetting('GitHub Dark', '#ffffff'),
       ).toBe('GitHub Dark');
@@ -458,6 +464,7 @@ describe('ThemeManager', () => {
         DEFAULT_THEME.name,
       );
       // The valid half of the pair still applies.
+      // 組のうち有効な側は引き続き適用する。
       expect(themeManager.resolveThemeSetting('auto', '#ffffff', pair)).toBe(
         'GitHub Light',
       );
@@ -470,6 +477,7 @@ describe('ThemeManager', () => {
       const light = 'Default Light';
 
       // #c0c0c0 is luminance 134.4 — inside the ambiguous band, so hold.
+      // #c0c0c0 の輝度 134.4 は判定を保留する区間に入るため、現在の状態を保つ。
       expect(
         themeManager.resolveThemeSetting('auto', '#c0c0c0', undefined, dark),
       ).toBe(dark);
@@ -478,6 +486,7 @@ describe('ThemeManager', () => {
       ).toBe(light);
 
       // Outside the band it commits.
+      // 区間を外れたら変更を確定する。
       expect(
         themeManager.resolveThemeSetting('auto', '#ffffff', undefined, dark),
       ).toBe(light);
@@ -523,6 +532,8 @@ describe('ThemeManager', () => {
     it('stays silent inside the ambiguous band', () => {
       // The bug: the old predicate called #c0c0c0 "light" and warned forever,
       // while auto-switching never acted on it. Warning must imply a fix.
+      // 以前は #c0c0c0 を「明るい」と判定し、自動切り替えでは変わらないのに警告を出し続けていた。
+      // 警告を出すなら、切り替えによって不一致を解消できる必要がある。
       expect(
         themeManager.getMismatchedBackgroundType(darkTheme, '#c0c0c0'),
       ).toBeUndefined();
@@ -535,6 +546,9 @@ describe('ThemeManager', () => {
       // No built-in currently carries type 'ansi' (the "ANSI" theme is typed
       // 'dark', and NoColorTheme only sets 'ansi' on its colors), so the branch
       // is exercised with a stand-in rather than a real theme.
+      // 現在、型が 'ansi' の組み込みテーマはない。
+      // 「ANSI」テーマの型は 'dark' で、NoColorTheme は色にだけ 'ansi' を設定する。
+      // そのため、この分岐は実際のテーマではなく代替のテーマで検証する。
       const ansiTheme = Object.assign(
         Object.create(Object.getPrototypeOf(darkTheme) as object),
         darkTheme,

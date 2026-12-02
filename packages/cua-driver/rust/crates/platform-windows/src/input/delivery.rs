@@ -29,24 +29,68 @@
 //! Windows-specific safeguard with no macOS analogue (CGEvent posting does
 //! not have the same per-framework silent-drop problem). Tools call into
 //! this helper instead of inlining the class checks.
+//!
+//! cua-driver-rs の Windows 入力ツールが共用する配送モードの処理。
+//!
+//! macOS の `DeliveryMode` モデル（platform-macos の `tools::DeliveryMode` を
+//! 参照）に合わせ、各入力ツールは省略可能な `delivery_mode` フィールドを
+//! 受け付ける。モードは二つだけで、可能なかぎりバックグラウンドで操作する
+//! ため、エージェントが呼び出しごとに方法を選ぶ。設定としては保存しない。
+//!
+//! `background`（既定）は PostMessage または UIA の経路だけを使い、対象を前面に出さない。
+//! `would_be_silently_dropped(target, event_kind)` が真なら構造化された `background_unavailable`
+//! エラーを返し、呼び出し元は `delivery_mode:"foreground"` でその操作をやり直せる。
+//! 利用者のウィンドウからフォアグラウンドを奪わないことが cua-driver の目的であり、
+//! 黙って前面に出すより実際の制約を示すエラーを返す方がよいため、既定をこちらにしている。
+//!
+//! `foreground` は `SetForegroundWindow(target)` によって対象を一時的に最前面にし
+//! て SendInput を使い、イベントの処理が済んだら元の最前面に戻す。すでに対象が最前面なら
+//! 画面は変わらないが、それ以外では一瞬切り替わる。エージェントが明示的に選ぶ最後の手段で、
+//! Chromium のコンテンツ、GTK のボタン、VCL のアクセラレーターに安定して届く唯一の経路である。
+//!
+//! macOS に合わせる変更の際、Windows 専用だった旧 `auto` モード（暗黙に
+//! SendInput へ切り替える方式）を廃止した。呼び出し元の同意なしに対象を前面に
+//! 出し、macOS が保証する取り決めに反する可能性があったためである。現在、
+//! 認識できない値はすべて `background` になる（[`DeliveryMode::parse`] を参照）。
+//!
+//! ウィンドウクラスとイベントの種類のどの組み合わせで PostMessage が暗黙に破棄される
+//! かを、ここに `would_be_silently_dropped` としてまとめる。Windows 固有の保護措置で、
+//! CGEvent の送信にはフレームワークごとに同じ問題は生じないため、macOS に
+//! 相当するものはない。各ツールはクラスの判定を個別に書かず、この補助関数を呼ぶ。
 
 use serde_json::Value;
 
 /// Family of synthetic input events. Used together with the target HWND
 /// to decide whether PostMessage will be silently dropped.
+///
+/// 合成する入力イベントの種類。対象 HWND と組み合わせて
+/// PostMessage が暗黙に破棄されるかどうかを判定する。
 #[derive(Copy, Clone, Debug)]
 pub enum EventKind {
     /// `WM_LBUTTONDOWN/UP`, `WM_RBUTTONDOWN/UP`, `WM_MBUTTONDOWN/UP`.
+    ///
+    /// 左、右、中央の各ボタンの押下と解放を示す `WM_LBUTTONDOWN/UP`、
+    /// `WM_RBUTTONDOWN/UP`、`WM_MBUTTONDOWN/UP`。
     MouseClick,
     /// `WM_MOUSEMOVE` (also covers drag intermediate steps).
+    ///
+    /// `WM_MOUSEMOVE` はマウス移動を表し、ドラッグの途中の移動も含む。
     MouseMove,
     /// `WM_VSCROLL` / `WM_HSCROLL`.
+    ///
+    /// `WM_VSCROLL` と `WM_HSCROLL` は縦方向と横方向のスクロール。
     MouseScroll,
     /// `WM_KEYDOWN/UP` with no modifiers — plain key tap.
+    ///
+    /// 修飾キーのない `WM_KEYDOWN/UP` は通常のキーの押下と解放。
     Keystroke,
     /// `WM_KEYDOWN/UP` with modifiers — accelerator candidate (Ctrl+S etc).
+    ///
+    /// 修飾キー付きの `WM_KEYDOWN/UP` は Ctrl+S などアクセラレーターの候補。
     KeyCombo,
     /// `WM_CHAR` text input.
+    ///
+    /// `WM_CHAR` によるテキスト入力。
     TextInput,
 }
 
@@ -72,12 +116,25 @@ impl EventKind {
 ///   a structured `background_unavailable` error instead of fronting.
 /// - `Foreground`: briefly front the target window, act via SendInput, then
 ///   restore the prior foreground. The agent's explicit last resort.
+///
+/// 入力の配送方式は、可能なかぎりバックグラウンドで操作するためにエージェントが呼び出し
+/// ごとに選ぶ。設定として保存しない。macOS の `tools::DeliveryMode` に対応する。
+///
+/// `Background`（既定）は対象を前面に出さず合成した入力を送る。
+/// クラスとイベントの組み合わせが暗黙に破棄されると分かっていれば、
+/// 前面に出す代わりに構造化した `background_unavailable` エラーを返す。
+/// `Foreground` は対象ウィンドウを一時的に前面に出して SendInput で
+/// 操作し、元の最前面に戻す。エージェントが明示的に選ぶ最後の手段である。
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
 pub enum DeliveryMode {
     /// PostMessage / UIA only. Error if delivery would be silently dropped.
+    ///
+    /// PostMessage または UIA だけを使用する。配送が暗黙に破棄される場合はエラーを返す。
     #[default]
     Background,
     /// SendInput with brief foreground swap.
+    ///
+    /// 対象を一時的に前面に切り替え、SendInput を使う。
     Foreground,
 }
 
@@ -87,6 +144,11 @@ impl DeliveryMode {
     /// the correct default, so an omitted/garbage value (or the removed
     /// legacy `"auto"`) never silently fronts. Matches macOS
     /// `DeliveryMode::parse`.
+    ///
+    /// 呼び出しごとの `delivery_mode` 引数を解析する。大文字・小文字を
+    /// 区別せず `"foreground"` と明示された場合を除き、すべて `Background` とする。
+    /// この既定値により、未指定、不正な値、廃止した `"auto"` のいずれでも、暗黙に
+    /// 対象を前面に出さない。macOS の `DeliveryMode::parse` に合わせた動作である。
     pub fn parse(arg: Option<&str>) -> Self {
         match arg {
             Some(s) if s.eq_ignore_ascii_case("foreground") => Self::Foreground,
@@ -95,6 +157,8 @@ impl DeliveryMode {
     }
 
     /// Parse from a tool's JSON args, reading the `delivery_mode` field.
+    ///
+    /// ツールの JSON 引数の `delivery_mode` フィールドから配送モードを読み取る。
     pub fn from_args(args: &Value) -> Self {
         Self::parse(args.get("delivery_mode").and_then(|v| v.as_str()))
     }
@@ -107,10 +171,16 @@ impl DeliveryMode {
 /// JSON-schema fragment for the `delivery_mode` field. Include this in every
 /// input tool's `input_schema.properties.delivery_mode`. Two modes, matching
 /// the macOS surface.
+///
+/// `delivery_mode` フィールド用の JSON スキーマの断片。各入力ツールの
+/// `input_schema.properties.delivery_mode` に含める。モードは二つで macOS と一致する。
 pub fn delivery_mode_schema() -> Value {
     // Borrow the canonical SHAPE (type/enum) from the shared cross-platform
     // builder so it can never drift from the consistency gate, while keeping the
     // Windows-specific prose (UIA Invoke / PostMessage / background_unavailable).
+    // 共通のプラットフォーム横断ビルダーから標準の構造（type と enum）を
+    // 使い、整合性チェックの対象とずれないようにする。説明文は UIA Invoke、
+    // PostMessage、background_unavailable など Windows 固有の内容を保つ。
     cua_driver_core::tool_schema::delivery_mode_schema_with(
         "Input delivery mode. 'background' (default) never swaps foreground: \
          it routes through UIA Invoke / PostMessage and the window is never \
@@ -136,6 +206,12 @@ pub fn delivery_mode_schema() -> Value {
 ///
 /// Combines the existing `is_chromium_target_window` detector with new GTK
 /// (`gdkWindowToplevel` / `gdkSurfaceToplevel`) detection.
+///
+/// `hwnd` への `event_kind` の PostMessage が対象の入力処理によって
+/// 通知されずに破棄されることが実測で分かっている場合、真を返す。
+///
+/// 既存の `is_chromium_target_window` の検出と、GTK（`gdkWindowToplevel`
+/// または `gdkSurfaceToplevel`）の新しい検出を組み合わせる。
 pub fn would_be_silently_dropped(hwnd: u64, kind: EventKind) -> bool {
     use EventKind::*;
     if crate::input::is_chromium_target_window(hwnd) {
@@ -143,6 +219,10 @@ pub fn would_be_silently_dropped(hwnd: u64, kind: EventKind) -> bool {
         // origin for pointer and keyboard events (#1623). Posted WM_CHAR and
         // plain key messages can return success while a background renderer
         // receives nothing, so they must be refused as honestly as chords.
+        // Chromium の入力スレッドは、ポインターとキーボードのイベントが SendInput の
+        // キューから来ることを必要とする（#1623）。WM_CHAR や修飾なしのキーの
+        // 送信が成功してもバックグラウンドのレンダラーには何も届かないことが
+        // あるので、キーの組み合わせと同様に、この場合も明示的に拒否する。
         return matches!(
             kind,
             MouseClick | MouseMove | MouseScroll | Keystroke | KeyCombo | TextInput
@@ -152,6 +232,9 @@ pub fn would_be_silently_dropped(hwnd: u64, kind: EventKind) -> bool {
         // Embedded WebView2 hosts retain useful UIA/top-level routes for
         // clicks and ValuePattern text. Their drag, wheel and modifier-chord
         // paths still depend on the renderer's system input queue.
+        // WebView2 を埋め込んだホストでは、クリックや ValuePattern のテキスト操作に
+        // UIA やトップレベルの経路を利用できる。一方、ドラッグ、ホイール、修飾キーを
+        // 含む組み合わせでは、依然としてレンダラーのシステム入力キューが必要になる。
         return matches!(kind, MouseMove | MouseScroll | KeyCombo);
     }
     if is_wpf_target_window(hwnd) {
@@ -164,6 +247,13 @@ pub fn would_be_silently_dropped(hwnd: u64, kind: EventKind) -> bool {
         // scrollbar messages directly to the top-level HWND, and WPF hosts that
         // explicitly handle those messages (including our harness hook) can
         // consume them without a foreground swap.
+        // WPF はシステムの実際のカーソルが対象ウィンドウ上にないかぎり、ポインターメッセージを
+        // 無視する。別のネイティブウィンドウが最前面にある間は InputManager がキーのメッセージも
+        // 無視する。PostMessage はいずれも成功を返すので、両方とも実情に即して拒否する必要がある。
+        //
+        // ここで WM_VSCROLL と WM_HSCROLL は分類しない。スクロールツールは
+        // スクロールバーメッセージをトップレベル HWND に直接送るので、明示的にそれを
+        // 処理する WPF ホスト（テストハーネスのフックを含む）は、前面に切り替えなくても受け取れる。
         return wpf_drops_event(kind, target_is_foreground(hwnd));
     }
     if is_tk_target_window(hwnd) {
@@ -171,6 +261,9 @@ pub fn would_be_silently_dropped(hwnd: u64, kind: EventKind) -> bool {
         // genuine keyboard input for the focused widget. The messages can be
         // accepted by PostMessage while the Entry receives nothing, so refuse
         // instead of reporting a false background success.
+        // Windows 版 Tk のイベントループでは、送信した WM_CHAR や WM_KEYDOWN を、フォーカス中の
+        // ウィジェットへの実際のキー入力として扱わない。PostMessage が受け付けても Entry に
+        // 届かないことがあるため、バックグラウンドで成功したと誤って報告せず拒否する。
         return matches!(kind, MouseClick | Keystroke | KeyCombo | TextInput);
     }
     // NB: WinUI3 (`WinUIDesktopWin32WindowClass`) is deliberately NOT flagged
@@ -182,6 +275,13 @@ pub fn would_be_silently_dropped(hwnd: u64, kind: EventKind) -> bool {
     // in the background needs a WinUI3-specific input path (composition input-
     // site target), tracked separately; single left-click already works via UIA
     // Invoke and the contract holds.
+    // WinUI3（`WinUIDesktopWin32WindowClass`）は意図的にここで対象にしない。見た目は WPF に
+    // 似ていても、コンポジションの入力先は WPF のスタイラス処理のようには合成ペンやタッチを
+    // 受け取らない。WinUI3 のバックグラウンドクリックを座標指定の入力経路へ送っても、
+    // ダブルクリックや右クリックが届かず、フォアグラウンドを奪わないという取り決めも
+    // 守れない。実測では ax-bg でフォーカスを奪った回数が8回中0回から8回すべてに悪化した。
+    // バックグラウンドでのダブルクリックと右クリックには WinUI3 固有の入力先への経路が必要で、
+    // 別途追跡している。左のシングルクリックは UIA Invoke ですでに動き、取り決めも守られる。
     if is_gtk_target_window(hwnd) {
         // Conservative flag for GTK: button widgets ignore PostMessage
         // clicks, drawing-area widgets accept them. We cannot distinguish
@@ -189,6 +289,11 @@ pub fn would_be_silently_dropped(hwnd: u64, kind: EventKind) -> bool {
         // flag mouse clicks broadly. Canvas-style drag works in practice;
         // caller can still opt to retry with delivery_mode:"background" on the
         // drag path if the click error wasn't actually load-bearing.
+        // GTK は安全側に倒して判定する。ボタンウィジェットは PostMessage のクリックを無視し、
+        // 描画領域のウィジェットは受け付けるが、GTK ウィンドウ全体で一つの HWND を使うため、
+        // HWND 単位では区別できない。そこでマウスクリック全般を対象にする。キャンバスでの
+        // ドラッグは実際には機能するので、クリックのエラーがドラッグを妨げる要因でなかった場合、
+        // 呼び出し元はドラッグの経路で delivery_mode を「background」と明示して再試行できる。
         return matches!(kind, MouseClick);
     }
     if is_vcl_target_window(hwnd) {
@@ -202,6 +307,13 @@ pub fn would_be_silently_dropped(hwnd: u64, kind: EventKind) -> bool {
         // Writer's main editing area). Flag the keystroke-class events
         // so delivery_mode:"background" surfaces a structured error instead
         // of pretending to succeed.
+        // VCL（LibreOffice、OpenOffice 系）は `GetKeyState` を参照する TranslateAccelerator で
+        // アクセラレーターキーを処理する。PostMessage(WM_KEYDOWN) はキーを
+        // 届けても GetKeyState を更新しないため、ダイアログの単一キーのアクセラレーター
+        // （確認の Y/N、Esc、Enter、Tab）や修飾キーとの組み合わせ（Ctrl+S、Alt+F4）は
+        // 通知なしに失敗する。文書ウィジェットへの通常の WM_CHAR 入力は動作し、
+        // Writer の主編集領域で一連の動作を確認済み。キー操作のイベントを対象として、
+        // delivery_mode が「background」の場合は見かけの成功ではなく構造化エラーを返す。
         return matches!(kind, Keystroke | KeyCombo);
     }
     false
@@ -233,6 +345,13 @@ fn target_is_foreground(hwnd: u64) -> bool {
 /// (dialogs / popups), `SALOBJECT` (embedded), `SALMENU` (menu host),
 /// `SALTMPSUBFRAME` (transient). The `SAL` prefix is unique enough to
 /// match by leading characters.
+///
+/// LibreOffice や OpenOffice（VCL フレームワーク）のウィンドウを検出する。
+///
+/// Windows 版 VCL は StarOffice の「Service Abstraction Layer」に由来する `SAL` 接頭辞の
+/// ウィンドウクラスを登録する。`SALFRAME` はトップレベル、`SALSUBFRAME` は
+/// ダイアログやポップアップ、`SALOBJECT` は埋め込み、`SALMENU` はメニューホスト、
+/// `SALTMPSUBFRAME` は一時ウィンドウを表す。`SAL` は先頭の文字で判定するのに十分特徴的である。
 pub fn is_vcl_target_window(hwnd: u64) -> bool {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::GetClassNameW;
@@ -254,12 +373,22 @@ pub fn is_vcl_target_window(hwnd: u64) -> bool {
 /// (the `post_type_text` path) is silently dropped — so in background, type_text
 /// with no element_index returns `background_unavailable` (escalate to
 /// `delivery_mode:"foreground"`); with an element_index it uses UIA ValuePattern.
+///
+/// WPF のトップレベルウィンドウを検出する。WPF のビジュアルツリーはクラス名が
+/// `HwndWrapper[<module>;;<guid>]` の HWND に置かれる。WPF の TextBox は入力マネージャー経由の
+/// 実際のキー入力だけを処理し、送信した `WM_CHAR`（`post_type_text` の経路）は通知なし
+/// に破棄する。このため、バックグラウンドの type_text で element_index を指定しない場合
+/// は `background_unavailable` を返し、必要なら `delivery_mode:"foreground"` に
+/// 切り替える。element_index がある場合は UIA ValuePattern を使う。
 pub fn is_wpf_target_window(hwnd: u64) -> bool {
     read_class_name(hwnd).starts_with("HwndWrapper")
 }
 
 /// Detect Tk/Tkinter top-level windows. Tk registers this stable class name
 /// for its root and child toplevels on Windows.
+///
+/// Tk/Tkinter のトップレベルウィンドウを検出する。Windows で Tk は
+/// ルートと子のトップレベルにこの安定したクラス名を登録する。
 pub fn is_tk_target_window(hwnd: u64) -> bool {
     is_tk_class_name(&read_class_name(hwnd))
 }
@@ -281,6 +410,18 @@ fn is_tk_class_name(class: &str) -> bool {
 /// that has no right-click / drag analogue — so those gestures cannot both land
 /// and hold the no-foreground contract and surface a structured
 /// `background_unavailable` error instead.
+///
+/// WinUI3 または Windows App SDK のデスクトップのトップレベルウィンドウを検出する。
+/// フレームはクラス `WinUIDesktopWin32WindowClass` の Win32 HWND だが、WPF と
+/// 異なりビジュアルツリーを保持せず、ポインター入力も受け取らない。XAML の内容は子の
+/// コンテンツアイランド（DirectComposition または `Microsoft.UI.Content.DesktopChildSiteBridge`
+/// の HWND）に描画される。ここではシステム入力キューから来る実際のポインター入力だけ
+/// が処理され、送信された `WM_*BUTTON` と合成ペン・タッチの入力はいずれも無視される。
+/// 後者はさらにクリックでフレームをアクティブにし、実測で8回中8回フォアグラウンドを
+/// 奪った。バックグラウンドのまま WinUI3 要素に届くのは UIA パターン呼び出し
+/// （ツール層の `winui3_uia_multi_invoke` を参照）だけで、右クリックやドラッグに
+/// 相当する方法はない。このため、これらのジェスチャーでは配送とフォアグラウンド維持を
+/// 両立できず、代わりに構造化した `background_unavailable` エラーを返す。
 pub fn is_winui3_target_window(hwnd: u64) -> bool {
     read_class_name(hwnd) == "WinUIDesktopWin32WindowClass"
 }
@@ -291,6 +432,12 @@ pub fn is_winui3_target_window(hwnd: u64) -> bool {
 /// `gdkSurfaceToplevel`. Match by prefix in case future GTK versions
 /// append a suffix the way Chromium does (`Chrome_WidgetWin_0` /
 /// `Chrome_WidgetWin_1`).
+///
+/// GTK または GDK のトップレベルウィンドウを検出する。
+///
+/// Windows 版 GTK 3 のクラスは `gdkWindowToplevel`、GTK 4 は `gdkSurfaceToplevel`。
+/// Chromium の `Chrome_WidgetWin_0` や `Chrome_WidgetWin_1` と同じように
+/// 将来の GTK が接尾辞を付ける可能性を考え、前方一致で判定する。
 pub fn is_gtk_target_window(hwnd: u64) -> bool {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::GetClassNameW;
@@ -308,6 +455,9 @@ pub fn is_gtk_target_window(hwnd: u64) -> bool {
 
 /// Read a window's class name into an owned String. Best-effort; returns
 /// `"<unknown>"` on any failure so it can drop straight into a diagnostic.
+///
+/// ウィンドウのクラス名を所有権のある String に読み取る。取得を
+/// 試み、失敗時にはそのまま診断に使える `"<unknown>"` を返す。
 pub fn read_class_name(hwnd: u64) -> String {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::GetClassNameW;
@@ -324,6 +474,9 @@ pub fn read_class_name(hwnd: u64) -> String {
 
 /// Build the structured `background_unavailable` error returned when
 /// `delivery_mode:"background"` would silently drop.
+///
+/// `delivery_mode:"background"` で入力が通知なしに破棄される場合に
+/// 返す、構造化した `background_unavailable` エラーを組み立てる。
 pub fn background_unavailable_error(
     hwnd: u64,
     kind: EventKind,
@@ -344,6 +497,8 @@ pub fn background_unavailable_error(
         "suggestion": "Retry this action with delivery_mode:\"foreground\".",
         // Windows analog of the macOS escalation signal: this surface drops
         // background input, so the deliberate next rung is foreground delivery.
+        // macOS の、次の経路を明示的に選ぶよう促す通知に相当する Windows の処理。この画面では
+        // バックグラウンド入力が破棄されるため、次に選べる手段はフォアグラウンドでの配送である。
         "escalation": {
             "recommended": "foreground",
             "reason": "background input is dropped by this surface; retry this \
@@ -356,6 +511,11 @@ pub fn background_unavailable_error(
 /// actuator failure. This is used after a background coordinate-injection
 /// fallback was attempted and failed, so callers can distinguish a true
 /// occlusion miss from a generic class-level refusal.
+///
+/// バックグラウンド操作に対する構造化した拒否を、実際に使用した入力手段の
+/// 失敗理由を残して組み立てる。バックグラウンドで座標指定の代替経路を試し
+/// て失敗した後に使用する。呼び出し元は、実際にウィンドウが隠れて操作が
+/// 届かなかった場合と、クラス全般を対象に拒否した場合を区別できる。
 pub fn background_unavailable_error_with_cause(
     hwnd: u64,
     kind: EventKind,
@@ -421,6 +581,7 @@ mod tests {
             DeliveryMode::Foreground
         );
         // Case-insensitive, matching macOS DeliveryMode::parse.
+        // macOS の DeliveryMode::parse と同様、大文字・小文字を区別しない。
         assert_eq!(
             DeliveryMode::from_args(&j("Foreground")),
             DeliveryMode::Foreground
@@ -432,6 +593,9 @@ mod tests {
         // Missing field, garbage value, null, and the removed legacy "auto"
         // all resolve to Background. This is the cua-driver no-foreground-by-
         // default contract: an unrecognised value never silently fronts.
+        // フィールドの欠落、不正な値、null、廃止した旧「auto」はすべて Background に
+        // なる。既定で前面に出さないという cua-driver の取り決めどおり、
+        // 認識できない値でウィンドウが暗黙に前面に出ることはない。
         assert_eq!(
             DeliveryMode::from_args(&serde_json::json!({})),
             DeliveryMode::Background

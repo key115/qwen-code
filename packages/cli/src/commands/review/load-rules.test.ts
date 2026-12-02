@@ -53,6 +53,8 @@ describe('extractCodeReviewSection', () => {
 
   // The whole point of #3: this repo's own AGENTS.md must carry a section the
   // loader can find, or every /review in the repo runs with zero project rules.
+  // 課題 #3 の要点。
+  // このリポジトリの AGENTS.md にローダーが見つけられる節がなければ、すべての /review がプロジェクト固有のルールなしで実行される。
   it('AGENTS.md has a Code Review section the loader extracts non-empty', () => {
     const agentsMd = readFileSync(join(repoRoot, 'AGENTS.md'), 'utf8');
     const section = extractCodeReviewSection(agentsMd);
@@ -60,6 +62,7 @@ describe('extractCodeReviewSection', () => {
     expect(section!.length).toBeGreaterThan(200);
     expect(section).toContain('## Code Review');
     // must stop at the next section, not bleed into it
+    // 次の節の先頭で打ち切り、その内容まで含めない。
     expect(section).not.toContain('## GitHub Operations');
   });
 });

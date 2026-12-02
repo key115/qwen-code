@@ -19,11 +19,33 @@
 //
 // AX identifiers via `.accessibilityIdentifier(_:)`. Window title is
 // "CuaTestHarness SwiftUI".
+// CuaTestHarness.SwiftUI は、cua-driver-rs のテストを再現可能にする
+// SwiftUI ホストアプリ。Windows 側の CuaTestHarness.WinUI3 と
+// 同じ役割を担う（現行の WinUI3 に相当する macOS の UI が SwiftUI）。
+//
+// ソースは Swift ファイル 1 本。swiftc で SwiftUI と AppKit をリンクしてコンパイルし、
+// build.sh で最小構成の .app バンドルにまとめる。
+//
+// 対象シナリオ（../scenarios/scenarios.json の `swiftui` を参照）。
+// counter        — Button を押すと Text に表示したカウンターが増える
+// text_body      — HARNESS_TEXT_MARKER_v1 を含む Text
+// text_input     — TextField と入力内容を写す Text
+// click_target   — AX から指定できる Button が click / double_click を記録する
+// slider         — Slider で drag / set_value を検証する（slider_value=）
+// checkable_controls — Toggle(.checkbox) でチェック状態を示す（agreed=）
+// context_menu   — Button の .contextMenu で Cut/Copy/Paste を選ぶ（menu_action=）
+// scroll_target  — 縦長の本文とオフセット表示を持つ ScrollView
+// popover        — シート／ポップオーバー（XAML の Popup に相当）
+// exit           — Button でアプリを終了する
+//
+// AX 識別子は `.accessibilityIdentifier(_:)` で設定する。ウィンドウの
+// タイトルは「CuaTestHarness SwiftUI」。
 
 import SwiftUI
 import AppKit
 
 // MARK: - Constants (must match ../scenarios/scenarios.json `swiftui`)
+// 定数（../scenarios/scenarios.json の `swiftui` と一致させる）
 let kWindowTitle = "CuaTestHarness SwiftUI"
 let kIncrementButtonAID = "btn-increment"
 let kCounterLabelAID = "lbl-counter"
@@ -52,11 +74,13 @@ let kPopupMarker = "POPOVER_MARKER_v1"
 let kExitButtonAID = "btn-exit"
 
 // MARK: - App entry
+// アプリの起動
 
 @main
 struct CuaSwiftUIHarnessApp: App {
     init() {
         // Make sure the window can be foregrounded normally.
+        // ウィンドウを通常どおり前面に出せるようにする。
         DispatchQueue.main.async {
             NSApp.setActivationPolicy(.regular)
             NSApp.activate(ignoringOtherApps: true)
@@ -73,6 +97,7 @@ struct CuaSwiftUIHarnessApp: App {
 }
 
 // MARK: - Scroll offset preference
+// スクロール位置を伝える Preference
 
 private struct ScrollOffsetKey: PreferenceKey {
     static var defaultValue: CGFloat = 0
@@ -82,6 +107,7 @@ private struct ScrollOffsetKey: PreferenceKey {
 }
 
 // MARK: - Root view
+// ルートビュー
 
 struct HarnessRootView: View {
     @State private var counter = 0
@@ -134,6 +160,10 @@ struct HarnessRootView: View {
                 // click). A pixel double-tap is caught by the simultaneous count:2
                 // gesture → double_click. (SwiftUI/AX exposes no distinct right-press
                 // action; right-click semantics live in the context_menu scenario.)
+                // click_target は AX から指定できる Button。AXPress または画面上のタップで
+                // click を記録する。画面上のダブルタップは同時認識の count:2 ジェスチャーで
+                // 捕捉し、double_click として記録する。SwiftUI の AX には右クリック専用の
+                // 操作がないため、右クリックは context_menu シナリオで検証する。
                 section("click_target")
                 HStack(spacing: 12) {
                     Button("Click target (left / right / double)") { recordClick("click") }
@@ -148,6 +178,7 @@ struct HarnessRootView: View {
                 }
 
                 // slider — drives the `drag` / `set_value` tools (AXValue).
+                // slider は `drag` / `set_value` ツールで操作する（AXValue）。
                 section("slider")
                 HStack(spacing: 12) {
                     Slider(value: $sliderValue, in: 0...100)
@@ -159,6 +190,7 @@ struct HarnessRootView: View {
                 }
 
                 // checkable_controls — Toggle rendered as a checkbox (AXValue).
+                // checkable_controls は Toggle をチェックボックスとして表示する（AXValue）。
                 section("checkable_controls")
                 HStack(spacing: 12) {
                     Toggle("I agree", isOn: $agreed)
@@ -170,6 +202,7 @@ struct HarnessRootView: View {
                 }
 
                 // context_menu — right-click opens the SwiftUI .contextMenu.
+                // context_menu は右クリックで SwiftUI の .contextMenu を開く。
                 section("context_menu")
                 HStack(spacing: 12) {
                     Button("Right-click for context menu") { }
@@ -185,6 +218,7 @@ struct HarnessRootView: View {
                 }
 
                 // scroll_target — tall ScrollView; offset tracked via GeometryReader.
+                // scroll_target は縦長の ScrollView。GeometryReader でオフセットを追跡する。
                 section("scroll_target")
                 Text("scroll_offset=\(scrollOffset)")
                     .font(.system(.body, design: .monospaced))

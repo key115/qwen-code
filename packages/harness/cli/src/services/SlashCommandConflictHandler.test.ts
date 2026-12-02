@@ -34,6 +34,7 @@ describe('SlashCommandConflictHandler', () => {
   /**
    * Helper to find and invoke the registered conflict event listener.
    */
+  // 登録済みの衝突イベントリスナーを探して呼び出す補助関数。
   const simulateEvent = (conflicts: SlashCommandConflict[]) => {
     const callback = vi
       .mocked(coreEvents.on)
@@ -181,6 +182,7 @@ describe('SlashCommandConflictHandler', () => {
     vi.advanceTimersByTime(600);
 
     // Should emit two feedbacks (one for each unique command name)
+    // 異なるコマンド名ごとに 1 件、合計 2 件の通知を出す想定。
     expect(coreEvents.emitFeedback).toHaveBeenCalledTimes(2);
   });
 

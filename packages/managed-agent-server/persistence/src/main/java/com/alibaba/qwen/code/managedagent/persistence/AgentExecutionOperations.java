@@ -82,6 +82,9 @@ final class AgentExecutionOperations {
     // these kinds it means the command's acceptance is unknown: no claim
     // ever takes the row, nothing re-sends it, and only the reconciler
     // settles it, from the kind's own keyed evidence.
+    // D7-2。RECOVERY_BLOCKED には種別に応じて2つの意味がある。ここで扱う種類ではコマンドの受理結果が
+    // 不明なことを表す。行は再取得・再送されず、各種別のキー付きの証拠を基に照合処理だけが結果を確定
+    // する。
     static final String ACCEPTANCE_UNKNOWN_KINDS =
             "('TASK_CANCEL', 'SUBMIT_INPUT', 'CANCEL')";
 
@@ -569,6 +572,11 @@ final class AgentExecutionOperations {
         // a lost 202 survives capability and state changes; only a new
         // request rechecks the Session state, the task's cancel action
         // and the one-open-operation rule, atomically with its insert.
+        // キーの検証と現在のアクセス権の確認（404、次いで 403 task_forbidden）は呼び出し元で完了して
+        // いる。契約上これらが最初なので、権限を失った呼び出し元には結果を再生しない。Session ロックの下
+        // では、新規要求向けの検査より前に保持中のキーで再生する。これにより機能や状態が変わっていても、
+        // 応答を失った 202 を再取得できる。新規要求だけが Session 状態、タスクの cancel アクション、
+        // 未完了操作は1件という規則を挿入とアトミックに再検査する。
         SessionRecord session = storeRows.requireSessionForUpdate(tenantId, sessionId);
         Optional<OperationRecord> existing = lifecycleOperations.replayOperation(tenantId, sessionId,
                 OperationKind.TASK_CANCEL, actorDigest, idempotencyKey);
@@ -597,6 +605,10 @@ final class AgentExecutionOperations {
         // non-locking read, then lock only that resolved row and re-verify it
         // under the lock, so cancelling one task never locks the Session's
         // other task rows or hashes them under the lock.
+        // タスク行はそのタスク自身のコミットで更新する投影である。この行のロック付き読み取りで、
+        // 受理処理をタスクの確定遷移と直列化する。公開タスク ID（発行済みのレコードキーハッシュ）を、
+        // まずロックなしで元の (domain, record_id) の組へ解決する。次に該当行だけをロックして再検証
+        // する。1タスクの取消で他のタスク行をロックしたり、ロック下でハッシュを計算したりしない。
         String taskRecordKey = taskId.substring("task_".length());
         String[] identity = ManagedExtensionQueries.recordIdentity(jdbc, tenantId, sessionId, taskRecordKey);
         if (identity == null) {
@@ -623,6 +635,8 @@ final class AgentExecutionOperations {
         // A bound Session under storage migration admits no new work, as
         // every sibling bound admission refuses it: a cancel admitted
         // behind the fence would wedge the migration's idle checks.
+        // ストレージ移行中のバインド済み Session には、他の同種の受け入れと同じく新規作業を許可しない。
+        // フェンスを張った後に取消を受理すると、移行に必要なアイドル状態の確認が進まなくなる。
         if (session.workspace() != null) {
             WorkspaceMigrationAdmission.requireOpenForAdmission(jdbc, tenantId,
                     session.workspace().getStorageId());
@@ -693,6 +707,8 @@ final class AgentExecutionOperations {
     List<ParkedOperation> findParkedOperations(int limit) {
         // Kind and state lead the due index, so the per-second scan reads
         // only parked rows, never a kind's settled history.
+        // 期限順のインデックスは種別と状態が先頭なので、毎秒の走査で読まれるのは保留行だけで、その種別の
+        // 確定済み履歴は読まれない。
         return jdbc.query(
                 "SELECT tenant_id, session_id, operation_id, operation_kind FROM ma_operation"
                     + " WHERE operation_kind IN " + ACCEPTANCE_UNKNOWN_KINDS + " AND state ="
@@ -720,6 +736,8 @@ final class AgentExecutionOperations {
             case NOT_COMMITTED -> {
                 // Terminal yet blocked, as the contract has it: available_at
                 // moves past every scan of the blocked range for good.
+                // 契約どおり終端であっても配送状態は保留のままにする。available_at を保留範囲のどの走査にも
+                // 今後かからない値へ進める。
                 arguments.add(verdict.failureCode());
                 arguments.add(Long.MAX_VALUE);
                 arguments.add(now);
@@ -741,6 +759,8 @@ final class AgentExecutionOperations {
                 parked.tenantId(), parked.sessionId()));
         // Only a still-parked row: a reconciliation never rewrites an
         // outcome already recorded, and no claim holds a parked row.
+        // 今も保留中の行にだけ適用する。照合処理は記録済みの結果を書き換えず、保留中の行を保持する処理権
+        // も存在しない。
         return jdbc.update(update + " WHERE operation_kind = ? AND operation_id = ?"
                         + " AND tenant_id = ? AND session_id = ? AND operation_kind IN "
                         + ACCEPTANCE_UNKNOWN_KINDS + " AND state = 'RECOVERY_BLOCKED' AND"
@@ -759,6 +779,14 @@ final class AgentExecutionOperations {
      * preceded the deletion is visible beside it, and no commit can land
      * between the two reads, as it could between two statements under READ
      * COMMITTED and turn an admitted input into a failed one.
+     *
+     * Harness は、プロンプトの ID をキーに submitInput を Session ジャーナルへコミットして受理する。
+     * そのコマンドの行が受理の証拠になる。書き込み主体が後からコミットできる間は、行がないだけでは何
+     * も証明できない。ヘッドが DELETING または DELETED ですべての書き込みを拒否し、圧縮がまだ始まっ
+     * ていなければ、ジャーナルは完全なため行の不在が証拠となる。両方の事実を1つの SQL
+     * 文の同じ読み取りビューから取得するので、どの分離レベルでも削除前のコミットが削除と一緒に
+     * 見える。READ COMMITTED 下の2つの文の間のようにコミットが割り込んで、受理済み入力を失敗と誤判定
+     * することはない。
      */
     AcceptanceVerdict turnInputAcceptance(String tenantId, String sessionId, String operationId) {
         String turnId = jdbc.queryForList("SELECT target_id FROM ma_operation WHERE"
@@ -794,6 +822,9 @@ final class AgentExecutionOperations {
      * The Session journal's own record of one keyed command: the content
      * digest it was admitted with, if any, and whether the journal is sealed
      * complete (no writer can still commit, compaction has not started).
+     *
+     * キー付きコマンド1件についての Session ジャーナル自身の記録。受理時のコンテンツダイジェストが
+     * あればその値と、ジャーナルが完全な状態で封印されたか（今後書き込めず、圧縮も未開始か）を返す。
      */
     JournalEvidence journalEvidence(String tenantId, String sessionId, String operation, String commandId) {
         return jdbc.queryForObject("SELECT (SELECT content_digest"
@@ -819,6 +850,7 @@ final class AgentExecutionOperations {
         }
         long now = storeRows.lifecycleDatabaseTime();
         // A leased claim settles only while it is still this worker's.
+        // リースで取得した処理の結果を確定できるのは、その処理権がまだこのワーカーに属する間だけである。
         String claim = " AND state = 'RUNNING' AND delivery_state = 'LEASED' AND claim_owner = ? AND claim_generation = ? AND claim_until > " + ManagedSchemaTime.SQL_NOW + "";
         List<Object> arguments = new ArrayList<>();
         String update = switch (outcome.status()) {
@@ -837,6 +869,8 @@ final class AgentExecutionOperations {
                 // A failed cancel is terminal yet keeps the contract's
                 // blocked delivery state: its available_at moves past
                 // every scan of the blocked index range for good.
+                // 取消の失敗は終端だが、配送状態は契約どおり保留を維持する。available_at を、保留範囲の
+                // インデックス走査対象に二度と入らない時刻へ進める。
                 arguments.add(outcome.failureCode());
                 arguments.add(Long.MAX_VALUE);
                 arguments.add(now);
@@ -884,6 +918,11 @@ final class AgentExecutionOperations {
     // reachable by an out-of-band write past V53's CHECK) on the same
     // fail-closed workspace_unavailable verdict as a revocation, rather
     // than an IllegalArgumentException looping through the retry.
+    // V56 の受理時に永続化した開始者。操作主体が OPERATOR を失えば確定に失敗する。W2 のガードが意図
+    // するように、進行中の開始者の1人から権限を取り消すと、その主体が受理させた変更だけが止まる。
+    // V56 より前のキーが NULL の行は、作成者単位の条件だけで確定する。列挙にない保存済みロールは許容
+    // 語彙で検証し、権限失効と同じ workspace_unavailable で拒否する。通常の V53 の CHECK を経ない外部
+    // 書き込みでしか生じない値により、再試行のたびに IllegalArgumentException を繰り返すのを防ぐ。
     boolean initiatorKeepsOperate(SessionRecord session, OperationRecord operation) {
         if (operation.actorKey() == null) {
             return true;

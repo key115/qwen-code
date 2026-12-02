@@ -33,6 +33,27 @@ import type { SemanticColors } from '../../semantic-tokens.js';
  * - status.success: #3B7D5E (fallback would use AccentGreen #006400)
  * - status.warning: #9F6500 (fallback would use AccentYellow #875F00)
  */
+// DefaultLight では、Theme コンストラクターの既定の対応表が設計指定と異なる箇所の色を明示する。
+// 以下は lightTheme の基本パレットを使った場合の既定値と、実際に採用する値。
+// text.primary は Foreground の #000000 から #1A1917 に変更。
+// text.secondary は Gray の #5F5F5F から #6B6A65 に変更。
+// text.link は AccentBlue の #005FAF から #278035 に変更。
+// text.accent は AccentPurple の #5F00FF から #7D6793 に変更。
+// text.response は Foreground の #000000 から #2E2D2A に変更。
+// background.message は MessageBackground の #FAFAFA から #F5F5F2 に変更。
+// border.input は InputBackground の #E4E4E4 から #EEEDEA に変更。
+// background.focus は FocusBackground の #D7FFD7 から #D8F3D7 に変更。
+// background.diff.added は DiffAdded の #D7FFD7 から #DCFCE7 に変更。
+// background.diff.removed は DiffRemoved の #FFD7D7 から #FEE2E2 に変更。
+// border.default は DarkGray の #5F5F5F から #B8B7B3 に変更。
+// ui.comment は Comment の #008700 から #878580 に変更。
+// ui.symbol は Gray の #5F5F5F から #0A8070 に変更。
+// ui.active は AccentBlue の #005FAF から #14802E に変更。
+// ui.dark は DarkGray の #5F5F5F から #DAD9D6 に変更。
+// ui.focus は AccentGreen の #006400 から #14802E に変更。
+// status.error は AccentRed の #AF0000 から #D93025 に変更。
+// status.success は AccentGreen の #006400 から #3B7D5E に変更。
+// status.warning は AccentYellow の #875F00 から #9F6500 に変更。
 const defaultLightSemanticColors: SemanticColors = {
   text: {
     primary: '#1A1917',

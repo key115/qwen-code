@@ -7310,6 +7310,11 @@ function composeReviewBody(
     // wondering whether the translation machinery broke. The payload keeps
     // its own English full stop — closing an English sentence with "。" is
     // the other half of that mismatch.
+    // 呼び出し側の文章は仕様上翻訳できないので、コメント構文を無効にして両言語の欄にそのまま引用する。
+    // 中国語のラベルには括弧書きでその旨を示す。
+    // #10567 の投稿では、「中文说明」の欄にある英文が訳として提示され、読み手には翻訳の不具合と区別できなかった。
+    // 英文を「。
+    // 」で終えるのも同じ不整合なので、元のピリオドを保つ。
     const disclosed = stripCommentGrammar(d);
     notReviewedParts.push({
       en: `Not reviewed: ${disclosed}.`,

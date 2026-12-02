@@ -41,6 +41,7 @@ import { useTaskRegistry } from '../contexts/TaskRegistryContext.js';
 import { WorkflowPanel } from './WorkflowPanel.js';
 
 // ── Helpers ──
+// ── 補助関数 ──
 
 function extractOriginalCommand(command: string): string {
   const match = command.match(/^\(\n([\s\S]*?)\n\); __code=\$\?;/);
@@ -188,6 +189,7 @@ function isWorkflowPhaseProgress(
 }
 
 // ── TaskRow ──
+// タスク一覧の行
 
 function UnifiedTaskRow({
   task,
@@ -203,23 +205,23 @@ function UnifiedTaskRow({
 
   return (
     <Box flexDirection="row" backgroundColor={bg}>
-      {/* Indicator: 3 chars */}
+      {/* Indicator: 3 chars（状態を示す記号の幅は3桁。） */}
       <Box width={3} flexShrink={0}>
         <Text color={isActive ? theme.ui.focus : theme.text.secondary}>
           {isActive ? `${figures.pointer} ` : `${index + 1}.`}
         </Text>
       </Box>
-      {/* Label: fills remaining space */}
+      {/* Label: fills remaining space（ラベルは残りの幅を使う。） */}
       <Box flexGrow={1} flexShrink={1} overflow="hidden" marginRight={1}>
         <Text color={textColor} wrap="truncate">
           {taskLabel(task)}
         </Text>
       </Box>
-      {/* Status */}
+      {/* Status（タスクの状態） */}
       <Box flexShrink={0} width={14}>
         <Text color={taskStatusColor(task)}>{taskStatusLabel(task)}</Text>
       </Box>
-      {/* Info */}
+      {/* Info（補足情報） */}
       <Box flexShrink={0} width={20}>
         <Text
           color={isActive ? theme.ui.focus : theme.text.secondary}
@@ -233,6 +235,7 @@ function UnifiedTaskRow({
 }
 
 // ── Shell Output View (reused from TasksPanel pattern) ──
+// TasksPanel と同じ構成のシェル出力画面
 
 const OUTPUT_TAIL_LINES = 9;
 const COMMAND_PREVIEW_LINES = 3;
@@ -485,6 +488,7 @@ function InternalAgentDetailView({
 }
 
 // ── UnifiedTaskPanel ──
+// タスクをまとめて表示するパネル
 
 export interface UnifiedTaskPanelProps {
   tasks: UnifiedTask[];
@@ -506,6 +510,8 @@ export const UnifiedTaskPanel: React.FC<UnifiedTaskPanelProps> = ({
   const registry = useTaskRegistry();
   // Display order: shell tasks first, then workflows, internal agents, then agent tasks.
   // Memo stabilizes the reference for downstream hook deps.
+  // シェルタスク、ワークフロー、内部エージェント、エージェントのタスクの順で表示する。
+  // 結果をメモ化し、後続のフックが依存する参照を安定させる。
   const {
     displayTasks,
     shellCount,
@@ -712,6 +718,7 @@ export const UnifiedTaskPanel: React.FC<UnifiedTaskPanelProps> = ({
   useRegisterFallbackHandler('Dialog', fallbackHandler, isListActive);
 
   // Detail views
+  // タスクの詳細画面
   if (shellDetailTask) {
     return (
       <Box marginTop={1}>
@@ -751,6 +758,7 @@ export const UnifiedTaskPanel: React.FC<UnifiedTaskPanelProps> = ({
   }
 
   // Summary counts (single pass)
+  // 1回の走査で概要用の件数を数える。
   let runningCount = 0;
   let completedCount = 0;
   let failedCount = 0;
@@ -806,7 +814,7 @@ export const UnifiedTaskPanel: React.FC<UnifiedTaskPanelProps> = ({
         </Box>
       ) : (
         <Box flexDirection="column" marginTop={1}>
-          {/* Title + summary */}
+          {/* Title + summary（見出しと集計結果） */}
           <Text bold color={theme.ui.focus}>
             {title}
           </Text>
@@ -816,7 +824,7 @@ export const UnifiedTaskPanel: React.FC<UnifiedTaskPanelProps> = ({
               : `${displayTasks.length} task${displayTasks.length > 1 ? 's' : ''}`}
           </Text>
 
-          {/* Rows — grouped by type with separators */}
+          {/* Rows — grouped by type with separators（タスクの行は種類ごとにまとめ、グループ間に区切りを入れる。） */}
           {displayTasks.map((task, index) => {
             const prevTask = index > 0 ? displayTasks[index - 1] : null;
             const showSeparator = !prevTask || prevTask.type !== task.type;

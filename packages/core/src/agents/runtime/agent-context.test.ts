@@ -54,6 +54,12 @@ describe('agent-context (disallowedTools)', () => {
     // blocklist. A nested agent with no disallowedTools of its own must not
     // leak the outer frame's, or a blocklist would become transitive without
     // anyone configuring it.
+    //
+    // 日本語
+    // 継承は1階層だけです。分岐は直近の親の拒否リストを読み取ります。
+    // 独自の disallowedTools がない入れ子のエージェントに、
+    // さらに外側のフレームの拒否リストを渡さないことを確認します。
+    // 渡してしまうと、明示的な設定なしで拒否リストが何階層も伝わります。
     await runWithAgentDisallowedTools(['mcp__slack'], async () => {
       await runWithAgentDisallowedTools(undefined, async () => {
         expect(getCurrentAgentDisallowedTools()).toBeUndefined();
@@ -179,6 +185,9 @@ describe('agent-context (merging)', () => {
         expect(getRuntimeContentGenerator()).toBe(view);
       });
       // After the inner run resolves, runtimeView is gone but agentId stays.
+      //
+      // 日本語
+      // 内側の実行が完了した後、runtimeView は消えますが agentId は残ります。
       expect(getCurrentAgentId()).toBe('outer-agent');
       expect(getRuntimeContentGenerator()).toBeUndefined();
     });
@@ -239,6 +248,12 @@ describe('agent-context (depth) — #3731 Phase 3', () => {
     // nested agent would recompute to depth 0 and regain spawn capacity.
     // Passing the persisted launch depth restores the original level, and a
     // child frame still auto-increments from the restored value.
+    //
+    // 日本語
+    // 再開は最上位フレームから実行されます。
+    // 元の値を指定しなければ、入れ子のエージェントの深さを0から再計算してしまいます。
+    // 保存した起動時の深さを渡すことで、元の階層と起動制限を保ちます。
+    // 子のフレームでは、復元した値から自動で1増えます。
     await runWithAgentContext(
       'resumed',
       async () => {
@@ -273,13 +288,22 @@ describe('agent-context (nesting predicates)', () => {
 
   it('canSpawnNestedAgent: child level (1-based) must not exceed maxDepth', async () => {
     // Top level: the child would be a level-1 agent — allowed at max 1.
+    //
+    // 日本語
+    // 最上位からの子はレベル1です。最大レベル1で起動が許可されます。
     expect(canSpawnNestedAgent(1)).toBe(true);
     await runWithAgentContext('lvl1', async () => {
       // Inside a level-1 agent: the child would be level 2.
+      //
+      // 日本語
+      // レベル1のエージェントの中では、子はレベル2になります。
       expect(canSpawnNestedAgent(1)).toBe(false);
       expect(canSpawnNestedAgent(2)).toBe(true);
       await runWithAgentContext('lvl2', async () => {
         // Inside a level-2 agent: the child would be level 3.
+        //
+        // 日本語
+        // レベル2のエージェントの中では、子はレベル3になります。
         expect(canSpawnNestedAgent(2)).toBe(false);
         expect(canSpawnNestedAgent(3)).toBe(true);
       });
@@ -289,6 +313,10 @@ describe('agent-context (nesting predicates)', () => {
   it('canSpawnNestedAgent respects a depthOverride-pinned frame', async () => {
     // A resumed agent pinned at depth 4 must not spawn at max 5 (child would
     // be level 6) even though the resume itself runs from the top level.
+    //
+    // 日本語
+    // 深さ4で再開したエージェントは、最大レベル5なら子を起動できません。子はレベル6になります。
+    // 再開そのものが最上位から実行されても結果は同じです。
     await runWithAgentContext(
       'resumed',
       async () => {
@@ -315,6 +343,10 @@ describe('agent-context (nesting predicates)', () => {
           expect(spawnBlockReason(5)).toBe('teammate');
           // A teammate at leaf depth reports depth — the reason order is
           // execute()'s guard order, keeping the user-facing message stable.
+          //
+          // 日本語
+          // 最深階層のチームメイトは、拒否理由として深さを報告します。
+          // execute() のガードと同じ順に判定し、ユーザーに表示するメッセージを揃えます。
           expect(spawnBlockReason(1)).toBe('depth');
         },
       );

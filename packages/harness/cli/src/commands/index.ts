@@ -175,6 +175,7 @@ function parseMaxTurns(value: string): number {
 // ---------------------------------------------------------------------------
 // Command assembly helpers (moved from config.ts)
 // ---------------------------------------------------------------------------
+// コマンドの組み立て用の補助関数（config.ts から移動）。
 
 function getCommandNames(cmd: CommandUnknownOpts): string[] {
   const names = [cmd.name()];
@@ -244,6 +245,8 @@ function isExplicitHeadlessArgv(
 ): boolean {
   // Parse option arity without dispatching commands or invoking option callbacks.
   // This also keeps flag-looking option values and tokens after `--` as data.
+  // コマンドを振り分けたりオプションのコールバックを呼んだりせず、各オプションが取る引数の数を解析する。
+  // フラグに見えるオプション値や `--` より後のトークンも、引数のデータとして扱う。
   const probe = new Command()
     .exitOverride()
     .configureOutput({ writeErr: () => {} });
@@ -264,6 +267,7 @@ function isExplicitHeadlessArgv(
     );
   } catch {
     // Report invalid argv through the real parser.
+    // 不正な引数は本来のパーサーを通じて報告する。
     return false;
   }
 }
@@ -307,6 +311,7 @@ function prependLegacyAttachments(
 /**
  * Builds validated `CliArgs` from the raw Commander parse result.
  */
+// Commander の生の解析結果から、検証済みの `CliArgs` を組み立てる。
 async function buildCliArgs(
   parsedResult: Record<string, unknown>,
   program: CommandUnknownOpts,
@@ -318,6 +323,8 @@ async function buildCliArgs(
 
   // Simulate yargs .strict() — reject unknown --flags that ended up in the
   // query positional due to allowUnknownOption(true).
+  // yargs の .strict() と同様に、allowUnknownOption(true)
+  // により位置引数のクエリに入った未知の --flags を拒否する。
   const queryRaw = parsedResult['query'] as string[] | undefined;
   if (queryRaw) {
     const unknownFlag = queryRaw.find(
@@ -333,6 +340,10 @@ async function buildCliArgs(
   // mistyped command. When it is within edit distance 1 of a known command,
   // suggest the closest match and exit instead of silently sending the typo
   // to the model.
+  // 単独のトークンがコマンド名のように見え、どのサブコマンドにも一致しなければ、
+  // 入力ミスの可能性がある。既知のコマンドとの編集距離が
+  // 1 以内なら最も近い候補を案内して終了し、誤入力をそのままモデルへ
+  // 送信しない。
   const token = queryRaw?.length === 1 ? queryRaw[0] : undefined;
   const noCompetingIntent =
     !parsedResult['print'] &&
@@ -389,6 +400,7 @@ async function buildCliArgs(
   }
 
   // Validate parsed options
+  // 解析したオプションを検証する。
   const opts = parsedResult;
   opts['explicitCliOptionNames'] = program.options
     .filter(
@@ -498,6 +510,7 @@ async function buildCliArgs(
   opts['deprecationWarnings'] = deprecationWarnings;
 
   // Handle worktree coercion
+  // worktree の値を正規化する。
   if (opts['worktree'] !== undefined) {
     const worktreeVal = opts['worktree'];
     if (worktreeVal === true || worktreeVal === '') {
@@ -509,13 +522,16 @@ async function buildCliArgs(
   }
 
   // Handle resume coercion: Commander returns true for --resume without value
+  // resume の値を正規化する。値なしの --resume に対して Commander は true を返す。
   opts['resume'] = coerceOptionalStringFlag(opts['resume']);
   // Handle name coercion
+  // name の値を正規化する。
   const rawName = opts['name'];
   if (rawName !== undefined && typeof rawName === 'string') {
     opts['name'] = rawName.trim();
   }
   // Coerce comma-separated arrays
+  // カンマ区切りの値を配列に変換する。
   if (opts['allowedMcpServerNames']) {
     opts['allowedMcpServerNames'] = coerceCommaSeparated(
       opts['allowedMcpServerNames'] as string[],
@@ -592,6 +608,11 @@ function propagateExitAndOutputSettings(cmd: CommandUnknownOpts): void {
  * Internal commands are registered hidden, so they are excluded here for free
  * and can never be suggested.
  */
+// 不明なコマンドの入力ミスに対する提案候補を、ユーザーが実際に
+// 見つけられるコマンドから作る。Commander がヘルプに
+// 表示する登録済みサブコマンドと暗黙の `help` を含める。
+// 内部コマンドは非表示として登録されるため、ここでも自動的に除外され、
+// 提案されることはない。
 export function buildSuggestionCandidates(
   program: CommandUnknownOpts,
 ): Array<{ name: string; aliases: readonly string[] }> {
@@ -601,6 +622,8 @@ export function buildSuggestionCandidates(
     .map((cmd) => ({ name: cmd.name(), aliases: cmd.aliases() as string[] }));
   // The root owns an action handler, so commander adds no implicit `help`
   // command to it; add the name explicitly so `hlep` still gets a suggestion.
+  // ルートには独自のアクションがあるので、Commander は暗黙の `help` を
+  // 追加しない。`hlep` にも候補を返せるよう、名前を明示的に追加する。
   candidates.push({ name: 'help', aliases: [] });
   return candidates;
 }
@@ -608,6 +631,7 @@ export function buildSuggestionCandidates(
 // ---------------------------------------------------------------------------
 // Root command factory
 // ---------------------------------------------------------------------------
+// ルートコマンドの生成
 
 export async function createCommand(
   settingsService: SettingsService = createCliSettingsService({
@@ -622,6 +646,7 @@ export async function createCommand(
   startFramework?: StartFramework,
 ): Promise<Command> {
   // --- Block A: root command creation ---
+  // --- A：ルートコマンドの作成 ---
 
   const rawArgv = process.argv.slice(2);
 
@@ -919,6 +944,8 @@ export async function createCommand(
         if (multiSessionHost) {
           // Discovery may have loaded project defaults before a plugin yields
           // to SDK/ACP. Validate these routes against the user environment.
+          // プラグインが処理を SDK/ACP に委ねる前に、コマンド探索がすでにプロジェクトの
+          // 既定値を読み込んでいる場合がある。これらの経路はユーザー環境で検証する。
           restoreLoadedEnvironment();
           loadStartupSettings(homedir(), settingsService, ['user']);
         }
@@ -928,10 +955,12 @@ export async function createCommand(
         if (candidates.length > 0) {
           if (multiSessionHost) {
             // An eligible plugin (such as Worker) keeps its original workspace.
+            // 起動条件を満たすプラグイン（Worker など）は元のワークスペースを維持する。
             restoreLoadedEnvironment();
             loadEnvironment(initialSettings.merged, initialResourceRoot);
           }
           // Normalize only after the action's environment has been selected.
+          // アクションの実行環境を選んだ後にだけ正規化する。
           cliArgs = await buildCliArgs(
             { ...options, query },
             program,
@@ -982,6 +1011,7 @@ export async function createCommand(
             isMultiSessionHost(options) ? ['user'] : undefined,
           );
           // A yielded action must not retain defaults from the previous workspace.
+          // 委譲先のアクションに、以前のワークスペースの既定値を残さない。
           cliArgs = undefined;
         }
       }
@@ -998,11 +1028,17 @@ export async function createCommand(
       // the root command's module graph. Failures are tagged so main()'s
       // parse-error epilogue cannot mistake them for bad argv and drop their
       // exit code.
+      // この時点で argv はすべて確定している。続いてルートコマンドの残りの起動処理が走る。
+      // サブコマンドがルートコマンドの依存モジュールを読み込まずに済むよう、
+      // 残りの起動処理は必要時にインポートする。起動の失敗には印を付け、
+      // main() の解析エラー処理が不正な argv と取り違えて終了コードを失わないように
+      // する。
       const { handleRootCommand } = await import(
         '../startup/rootCommandHandler.js'
       );
       try {
         // main supplies the startup callback; parser-only callers stub the root handler.
+        // main は起動用のコールバックを渡す。パーサーだけを使う呼び出し元では、ルートのハンドラーをスタブにする。
         await handleRootCommand(
           cliArgs,
           startupWorkspace,
@@ -1023,6 +1059,8 @@ export async function createCommand(
   const explicitHeadless = isExplicitHeadlessArgv(program, rawArgv);
   // Commander selects subcommands before the root action. Explicit headless
   // input must reach that action even when the positional prompt is `login`.
+  // Commander はルートのアクションより先にサブコマンドを選ぶ。明示的なヘッドレス入力では、
+  // 位置引数のプロンプトが `login` であってもルートのアクションに届ける。
   if (!explicitHeadless) {
     program
       .addCommand(createMcpCommand())
@@ -1094,6 +1132,7 @@ export async function createCommand(
   }
 
   // Resolve product commands only after startup Settings and .env are loaded.
+  // 製品のコマンドを解決するのは、起動時の Settings と .env を読み込んだ後。
   await resolveAppPluginTerminalCommands(
     program as unknown as Command,
     declarations,
@@ -1115,6 +1154,12 @@ export async function createCommand(
   // copyInheritedSettings would leak that leniency to subcommands. After the
   // whole tree is assembled, one pass propagates only the exit and output
   // configuration from each parent to its descendants.
+  // Commander の addCommand() は .command() と
+  // 違って登録したコマンドにルートの設定を引き継がない。ルートは意図的に
+  // allowUnknownOption と allowExcessArguments を
+  // 許可しているため、copyInheritedSettings の
+  // 全量コピーではサブコマンドまで検証が緩くなる。ツリーを組み立て終えてから
+  // 1 回だけたどり、終了と出力の設定だけを親から子孫に渡す。
   propagateExitAndOutputSettings(program);
 
   return program as unknown as Command;

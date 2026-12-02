@@ -16,7 +16,9 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-/** Real JVMs, real worker and SQL; portable identity injection is not reboot evidence. */
+/** Real JVMs, real worker and SQL; portable identity injection is not reboot evidence.
+ * 実際の JVM、ワーカー、SQL を使う。移植可能な識別情報の注入は再起動の証拠にはならない。
+ */
 @Tag("fault-gate")
 class DurableLocalRuntimeFaultGateTest {
     @ParameterizedTest
@@ -31,6 +33,7 @@ class DurableLocalRuntimeFaultGateTest {
             var created = first.create(HARNESS, SESSION, "original", reference).object();
             String execution = created.getString("executionCallId");
             // Keep the result from settling in the first Broker before the crash.
+            // クラッシュする前に最初の Broker が結果を確定しないようにする。
             response.awaitHeld(FaultGateRig.WAIT);
             assertNull(rig.execution(execution).getResult());
             var original = rig.activeBinding();
@@ -134,6 +137,8 @@ class DurableLocalRuntimeFaultGateTest {
             second.acquire(HARNESS, SESSION).requireOk();
             // Keep the dispatch claim live through cancellation; a lapsed v2
             // claim is deliberately left UNKNOWN and does not send a cancel.
+            // キャンセル中もディスパッチの操作権を維持する。失効した v2 の操作権は設計どおり UNKNOWN
+            // のままとなり、キャンセルを送らない。
             second.cancel(HARNESS, SESSION, execution).requireOk();
             assertEquals(1, proxy.count("cancel"), "cancellation must reach the original active worker");
             rig.killBroker(first);

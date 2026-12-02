@@ -11,6 +11,11 @@ import jakarta.validation.constraints.Size;
  * the writer binding (workspaceId/writerId/writerGeneration) the store channel
  * already uses, so the route can authorize the exact Session before delegating
  * to the automation service as the Session's creator.
+ *
+ * 日本語
+ * Session 単位の内部オートメーションルートのリクエスト本文。ストア用チャネルと同じ書き手の
+ * 紐付け（workspaceId/writerId/writerGeneration）を各本文に含める。
+ * ルートは対象 Session の権限を検証してから、その Session の作成者としてオートメーションサービスへ委譲する。
  */
 public final class AutomationSessionModels {
     private AutomationSessionModels() {

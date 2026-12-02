@@ -14,7 +14,7 @@ import {
 } from './state.js';
 import { ToolHandler } from './tool.js';
 
-/** One run's event bus, state store and the three handlers. */
+/** One run's event bus, state store and the three handlers. （1回の実行が使用するイベントバス、状態ストア、3つのハンドラーです。） */
 export interface LoopEventRuntime {
   readonly bus: LoopEventBus;
   readonly store: RunStateStore<LoopRunState>;

@@ -75,6 +75,8 @@ class CsiNativeReadContinuationProofTest {
         var batch = new CsiNativeActivationProof.PendingBatch(prior.pendingBatch().messageId(),
                 prior.pendingBatch().contentRef(), List.of(call));
         // Derived semantic case: retain the original refused call, without its two valid peers.
+        // 元のケースから導出した意味上のテストケース。拒否された元の
+        // 呼び出しを残し、同じ組にあった有効な二つの呼び出しを除く。
         var before = new CsiNativeActivationProof.Prefix(prior.input(), prior.checkpoint(), prior.lastMessageId(),
                 prior.attempt(), prior.assistantCommitted(), prior.stream(), prior.usedIds(), batch,
                 prior.batches(), prior.fileHistory(), prior.intents(), prior.receipts(), prior.nextDeltaOrdinal());

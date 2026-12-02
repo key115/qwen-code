@@ -63,6 +63,9 @@ class HarnessEventProjectorTest {
         // bleed through into the projected, persisted and re-streamed data.
         // The secret is nested two levels down, so absence is asserted on
         // the serialized form, which holds at any nesting depth.
+        // containsEntry では値の不在を確認できない。生の更新マップは、射影・永続化・再配信されるデータに
+        // 一切混入させてはいけない。機密値は 2 階層下にあるため、深さに関係なく検出できるよう
+        // シリアライズ結果で不在を確かめる。
         assertThat(event.data().toString()).doesNotContain("secret")
                 .doesNotContain("must-not-leak");
     }
@@ -128,6 +131,9 @@ class HarnessEventProjectorTest {
         // splits the call into an orphan in_progress Item and a separate
         // result Item, so assert against the authority, not a re-derived
         // literal.
+        // EventIdentity のバージョン 1 の規則が、保存するイベントと公開されるツール結果の Item
+        // を指定する。射影側で別の値を導くと、呼び出しが孤立した in_progress の Item と別の結果 Item
+        // に分割される。期待値を独自に計算せず、規則が返す値と照合する。
         assertThat(event.data().get("itemId"))
                 .isEqualTo(EventIdentity.of("item.tool_call.updated",
                         "turn-1", 5L, Map.of("callId", "call-1"), null)
@@ -172,6 +178,8 @@ class HarnessEventProjectorTest {
                 .containsEntry("status", "completed");
         // The same allowlist guards the tool path: the raw update map must
         // never bleed through, at any nesting depth.
+        // ツールの経路にも同じ許可リストを適用し、どの深さでも生の更新マップが出力に混入しないことを確認
+        // する。
         assertThat(event.data().toString()).doesNotContain("secret")
                 .doesNotContain("must-not-leak")
                 .doesNotContain("/private/workspace")

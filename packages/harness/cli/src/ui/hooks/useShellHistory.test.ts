@@ -118,6 +118,7 @@ describe('useShellHistory', () => {
     });
 
     // History is loaded newest-first: ['cmd2', 'cmd1']
+    // 履歴は ['cmd2', 'cmd1'] のように新しい順に読み込まれます。
     expect(command).toBe('cmd2');
 
     unmount();
@@ -165,7 +166,7 @@ describe('useShellHistory', () => {
       });
       expect(mockedFs.writeFile).toHaveBeenCalledWith(
         MOCKED_HISTORY_FILE,
-        'new_command', // Written to file oldest-first.
+        'new_command', // Written to file oldest-first.（ファイルには古い順に書き込みます。）
       );
     });
 
@@ -185,6 +186,7 @@ describe('useShellHistory', () => {
     );
 
     // Wait for history to be loaded: ['cmd3', 'cmd2', 'cmd1']
+    // 履歴 ['cmd3', 'cmd2', 'cmd1'] が読み込まれるまで待ちます。
     await waitFor(() => {
       expect(mockedFs.readFile).toHaveBeenCalled();
     });
@@ -207,6 +209,7 @@ describe('useShellHistory', () => {
     expect(command).toBe('cmd1');
 
     // Should stay at the oldest command
+    // 最も古いコマンドを選択したままのはずです。
     act(() => {
       command = result.current.getPreviousCommand();
     });
@@ -223,6 +226,7 @@ describe('useShellHistory', () => {
     expect(command).toBe('cmd3');
 
     // Should return to the "new command" line (represented as empty string)
+    // 空文字列で表す「新しいコマンド」の入力行に戻るはずです。
     act(() => {
       command = result.current.getNextCommand();
     });
@@ -265,6 +269,7 @@ describe('useShellHistory', () => {
     });
 
     // Wait for the async write to happen and then inspect the arguments.
+    // 非同期の書き込みを待ってから、呼び出しの引数を検査します。
     await waitFor(() => {
       expect(mockedFs.writeFile).toHaveBeenCalled();
     });
@@ -273,12 +278,16 @@ describe('useShellHistory', () => {
     // Initial state: ['old_cmd_119', ..., 'old_cmd_0']
     // After adding 'new_cmd': ['new_cmd', 'old_cmd_119', ..., 'old_cmd_21'] (100 items)
     // Written to file (reversed): ['old_cmd_21', ..., 'old_cmd_119', 'new_cmd']
+    // フックは履歴を新しい順に保持します。
+    // 初期状態は ['old_cmd_119', ..., 'old_cmd_0'] です。
+    // 'new_cmd' の追加後は ['new_cmd', 'old_cmd_119', ..., 'old_cmd_21'] の100件になります。
+    // ファイルには逆順の ['old_cmd_21', ..., 'old_cmd_119', 'new_cmd'] で書き込みます。
     const writtenContent = mockedFs.writeFile.mock.calls[0][1] as string;
     const writtenLines = writtenContent.split('\n');
 
     expect(writtenLines.length).toBe(100);
-    expect(writtenLines[0]).toBe('old_cmd_21'); // New oldest command
-    expect(writtenLines[99]).toBe('new_cmd'); // Newest command
+    expect(writtenLines[0]).toBe('old_cmd_21'); // New oldest command（更新後の最も古いコマンドです。）
+    expect(writtenLines[99]).toBe('new_cmd'); // Newest command（最新のコマンドです。）
 
     unmount();
   });
@@ -290,6 +299,7 @@ describe('useShellHistory', () => {
     );
 
     // Initial state: ['cmd3', 'cmd2', 'cmd1']
+    // 初期状態は ['cmd3', 'cmd2', 'cmd1'] です。
     await waitFor(() => {
       expect(mockedFs.readFile).toHaveBeenCalled();
     });
@@ -299,6 +309,7 @@ describe('useShellHistory', () => {
     });
 
     // After re-adding 'cmd1': ['cmd1', 'cmd3', 'cmd2']
+    // 'cmd1' を再度追加すると ['cmd1', 'cmd3', 'cmd2'] になります。
     expect(mockedFs.readFile).toHaveBeenCalled();
 
     await waitFor(() => {

@@ -8,6 +8,9 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import type { Mock } from 'vitest';
 
 // Shared mocks needed by Config constructor.
+//
+// 日本語
+// Config のコンストラクターで使う共通モック。
 vi.mock('node:fs');
 vi.mock('node:fs/promises');
 vi.mock('../telemetry/index.js', () => ({
@@ -162,6 +165,13 @@ describe('WorkflowTool registration', () => {
 // Workflow tool again — that would create unbounded O(k^n) fan-out. Without
 // this assertion, a rename of `ToolNames.WORKFLOW` or accidental deletion of
 // the exclusion entry would silently open the recursion.
+//
+// 日本語
+// FIX-G（ラウンド4で重要とされたテスト）。FIX-8 の再帰防止の回帰検証。
+// ワークフローが起動したサブエージェントは、
+// Workflow ツールを再び呼べてはならない。無制限に O(k^n) で展開するため。
+// この検証がなければ、`ToolNames.WORKFLOW` の改名や除外項目の誤削除で
+// 再帰が知らないうちに可能になる。
 describe('Workflow anti-recursion guard', () => {
   it('ToolNames.WORKFLOW is in EXCLUDED_TOOLS_FOR_SUBAGENTS', async () => {
     const { EXCLUDED_TOOLS_FOR_SUBAGENTS } = await import(

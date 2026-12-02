@@ -21,6 +21,10 @@ import static org.assertj.core.api.Assertions.assertThat;
  * cases pin the declared CASE to nothing but its marked branches and ELSE 0, and
  * exercise the stored generated value for every operation the Session Store
  * commits, so a collation or case-folding drift cannot stay latent at run time.
+ *
+ * データベースはジャーナル操作から is_activation_record を生成する。CASE の宣言が指定の分岐と
+ * ELSE 0 だけであることを確認し、セッションストアがコミットする全操作で保存された生成値を検証
+ * する。照合順序や大文字小文字の扱いが変わっても実行時まで見逃さないためである。
  */
 class ActivationRecordFlagTest {
     private static final Pattern TABLE = Pattern.compile("(?s)CREATE TABLE ma_session_journal_tx \\((.*?)\\n\\) ENGINE");
@@ -33,6 +37,7 @@ class ActivationRecordFlagTest {
     void theGeneratedColumnMarksOnlyItsDeclaredBranches() {
         String expression = generatedExpression();
         // Nothing but the marked branches and ELSE 0.
+        // 指定した分岐と ELSE 0 だけを含む。
         String rest = MARKED.matcher(expression).replaceAll(" ").replaceAll("\\s+", " ").trim();
         assertThat(rest.toUpperCase(Locale.ROOT)).isEqualTo("CASE OPERATION ELSE 0 END");
         assertThat(markedOperations(expression)).containsExactlyInAnyOrder("installActivation", "renewActivation");
@@ -46,6 +51,8 @@ class ActivationRecordFlagTest {
         var jdbc = new ManagedSchemaJdbcTemplate(source);
         // Every name the CASE mentions, some other names the Session Store
         // commits, and a case variant.
+        // CASE に現れる全名称、セッションストアがコミットするほかの名称の一部、大文字小文字を変えた
+        // もの。
         Set<String> operations = new LinkedHashSet<>();
         Matcher literal = LITERAL.matcher(generatedExpression());
         while (literal.find()) {
@@ -81,7 +88,9 @@ class ActivationRecordFlagTest {
         return marked;
     }
 
-    /** The CASE of the journal table's generated column, comments removed; exactly one. */
+    /** The CASE of the journal table's generated column, comments removed; exactly one.
+     * ジャーナル表の生成列の CASE からコメントを除いたもの。ちょうど1つある。
+     */
     private static String generatedExpression() {
         String schema = ManagedSchema.ddl().replaceAll("(?m)^\\s*--.*$", "");
         Matcher table = TABLE.matcher(schema);

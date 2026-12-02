@@ -18,6 +18,9 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * A terminal ticket is a single-use, short-lived carrier of one admission; it
  * must never be replayable or outlive its upgrade window, and any instance
  * sharing the database must be able to consume it.
+ *
+ * 端末チケットは一件の受け入れを伝える短命な使い切りの情報である。再利用できず、アップグレードの
+ * 有効期間を越えて存続せず、データベースを共有するどのインスタンスでも消費できる必要がある。
  */
 class TerminalTicketStoreTest {
     private JdbcTemplate jdbc;
@@ -97,12 +100,14 @@ class TerminalTicketStoreTest {
             store.issue(admission("tenant", i));
         }
         // One tenant holding its share must get a typed 503, not an untyped 500.
+        // 割り当て分を使い切ったテナントには、種別不明の 500 でなく理由を特定できる 503 を返す。
         assertThatThrownBy(() -> store.issue(admission("tenant", 256)))
                 .isInstanceOfSatisfying(ManagedAgentException.class, error -> {
                     assertThat(error.getStatus()).isEqualTo(503);
                     assertThat(error.getCode()).isEqualTo("terminal_ticket_capacity");
                 });
         // Another tenant can still mint within the overall budget.
+        // 他のテナントは全体の上限内で引き続き発行できる。
         assertThat(store.issue(admission("other", 0))).isNotNull();
     }
 

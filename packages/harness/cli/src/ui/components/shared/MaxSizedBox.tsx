@@ -19,6 +19,8 @@ import { formatCommand } from '../../key/keybindingUtils.js';
  * This ensures there is room for at least one line of content as well as the
  * message that content was truncated.
  */
+// MaxSizedBox の最小の高さ。
+// 省略されたことを示すメッセージに加え、少なくとも本文 1 行を表示できるようにする。
 export const MINIMUM_MAX_HEIGHT = 2;
 
 export interface MaxSizedBoxProps {
@@ -38,6 +40,9 @@ export interface MaxSizedBoxProps {
  * `additionalHiddenLinesCount` — no ResizeObserver is used, eliminating
  * the synchronous layout-measurement feedback loop that caused stack overflows.
  */
+// Yoga の maxHeight と overflow="hidden" だけで子の大きさを制限する React コンポーネント。
+// 隠れる行数は呼び出し側の additionalHiddenLinesCount から静的に決める。
+// ResizeObserver を使わないため、スタックオーバーフローの原因だった同期的なレイアウト計測の循環が起こらない。
 export const MaxSizedBox: React.FC<MaxSizedBoxProps> = ({
   children,
   maxWidth,
@@ -58,6 +63,7 @@ export const MaxSizedBox: React.FC<MaxSizedBoxProps> = ({
   const showIndicator = totalHiddenLines > 0;
 
   // When the indicator is shown it occupies 1 line, so content gets 1 less.
+  // 省略の表示が出ると 1 行を占めるので、本文に使える行数は 1 行減る。
   const contentMaxHeight =
     showIndicator && effectiveMaxHeight !== undefined
       ? effectiveMaxHeight - 1

@@ -101,6 +101,9 @@ describe('formatAgentMentionModelText', () => {
     expect(out).not.toContain(AGENT_MENTION_NOTICE);
     expect(out.endsWith(AGENT_MESSAGE_AUTHORITY_NOTICE)).toBe(true);
     // Still recognised as agent context, so the orphan strip keeps it.
+    //
+    // 日本語
+    // エージェントのコンテキストとして引き続き認識されるので、応答のない末尾を除く処理でも保持します。
     expect(isAgentEnvelopeText(out)).toBe(true);
   });
 });

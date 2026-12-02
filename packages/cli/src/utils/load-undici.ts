@@ -18,6 +18,13 @@ let undiciModulePromise: Promise<UndiciModule> | undefined;
  *
  * Kept package-local (mirroring core's loadUndici) so `vi.mock('undici')`
  * in cli tests intercepts the import; core resolves its own undici copy.
+ *
+ * 日本語
+ * 起動直後の依存関係に含めないよう、undici を動的にインポートする（issue #7264）。
+ * esbuild は CJS 版 undici を名前付きエクスポートのない、デフォルトエクスポートだけの動的チャンクにする。
+ * Node.js と Vitest は名前付きエクスポートを直接公開するため、デフォルトだけの形式に限り展開する。
+ * core の loadUndici と同じ処理をこのパッケージにも持たせ、CLI のテストで `vi.mock('undici')` が
+ * インポートを差し替えられるようにする。core は自身の undici を解決する。
  */
 export async function loadUndici(): Promise<UndiciModule> {
   undiciModulePromise ??= import('undici').then((mod) => {

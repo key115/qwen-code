@@ -19,6 +19,9 @@ const debugLogger = createDebugLogger('MAX_SIZED_BOX');
  * Minimum height for the MaxSizedBox component.
  * This ensures there is room for at least one line of content as well as the
  * message that content was truncated.
+ *
+ * 日本語
+ * MaxSizedBox の最小の高さ。省略されたことを示すメッセージに加え、少なくとも本文 1 行を表示できるようにする。
  */
 export const MINIMUM_MAX_HEIGHT = 2;
 

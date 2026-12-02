@@ -59,6 +59,7 @@ describe('useBrowserDialogs', () => {
     expect(result.current.isSkillDetailViewOpen).toBe(false);
     expect(result.current.selectedSkillInfo).toBeUndefined();
     // Browser still open
+    // ブラウザーはまだ開いています。
     expect(result.current.isSkillBrowserOpen).toBe(true);
   });
 

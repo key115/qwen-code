@@ -35,6 +35,13 @@ This function aims to find an *intelligent* or "safe" index within the provided 
 
 **In essence, `findSafeSplitPoint` tries to be a good Markdown citizen when forced to divide content, preferring structural boundaries over arbitrary character limits, with a strong emphasis on not corrupting code blocks.**
 */
+// findSafeSplitPoint は、モデルの応答など、長い、または逐次受信する Markdown を複数の表示単位に分ける際、任意の文字数でコードブロック・一覧・引用などが壊れないように分割位置を探す。
+// content.length が idealMaxLength 以下なら分割は不要なので元の長さを返す。
+// 最優先でフェンス付きコードブロックの内部を避ける。
+// 上限がブロック内なら開始位置より前を選び、ブロックが先頭から続いて長すぎる場合は 0 を返すこともある。
+// これで最初の部分を空にしてもブロック全体を後ろに残せる。
+// それ以外では上限から手前へ調べ、ブロック外でまず段落末の二重改行、次に単一改行を優先する。
+// 上限以前に安全な区切りがない長い行などでは、書式を損なわないよう idealMaxLength より大きい長さを返す場合もある。
 
 /**
  * Checks if a given character index within a string is inside a fenced (```) code block.
@@ -42,6 +49,7 @@ This function aims to find an *intelligent* or "safe" index within the provided 
  * @param indexToTest The character index to test.
  * @returns True if the index is inside a code block's content, false otherwise.
  */
+// 全文 content の文字位置 indexToTest がフェンス付きコードブロックの本文内なら true を返す。
 const isIndexInsideCodeBlock = (
   content: string,
   indexToTest: number,
@@ -66,6 +74,8 @@ const isIndexInsideCodeBlock = (
  * @param index The index to check.
  * @returns Start index of the enclosing code block or -1.
  */
+// Markdown の content で index を含むコードブロックの開始位置を返す。
+// ブロック外なら -1。
 const findEnclosingCodeBlockStart = (
   content: string,
   index: number,
@@ -98,15 +108,18 @@ export const findLastSafeSplitPoint = (content: string) => {
   );
   if (enclosingBlockStart !== -1) {
     // The end of the content is contained in a code block. Split right before.
+    // 内容の末尾がコードブロックの中なので、そのブロックの直前で分割する。
     return enclosingBlockStart;
   }
 
   // Search for the last double newline (\n\n) not in a code block.
+  // コードブロック内を除いて最後の二重改行を探す。
   let searchStartIndex = content.length;
   while (searchStartIndex >= 0) {
     const dnlIndex = content.lastIndexOf('\n\n', searchStartIndex);
     if (dnlIndex === -1) {
       // No more double newlines found.
+      // これ以上二重改行は見つからない。
       break;
     }
 
@@ -117,10 +130,12 @@ export const findLastSafeSplitPoint = (content: string) => {
 
     // If potentialSplitPoint was inside a code block,
     // the next search should start *before* the \n\n we just found to ensure progress.
+    // potentialSplitPoint がコードブロック内だった場合は、必ず先へ進めるよう、今見つけた二重改行より手前から次の検索を始める。
     searchStartIndex = dnlIndex - 1;
   }
 
   // If no safe double newline is found, return content.length
   // to keep the entire content as one piece.
+  // 安全な二重改行が見つからなければ content.length を返し、内容全体を一つのまとまりに保つ。
   return content.length;
 };

@@ -40,6 +40,7 @@ export interface SettingsStoreValue {
 }
 
 // Components that call this hook will re render when a settings change event is emitted
+// このフックを呼ぶコンポーネントは、設定変更イベントが発行されると再描画される。
 export const useSettingsStore = (): SettingsStoreValue => {
   const store = useContext(SettingsContext);
   if (store === undefined) {
@@ -48,6 +49,8 @@ export const useSettingsStore = (): SettingsStoreValue => {
 
   // React passes a listener fn into the subscribe function
   // When the listener runs, it re renders the component if the snapshot changed
+  // React は購読関数にリスナーを渡す。
+  // リスナーが呼ばれたとき、スナップショットに変更があればコンポーネントを再描画する。
   const snapshot = useSyncExternalStore(
     (listener) => store.subscribe(listener),
     () => store.getSnapshot(),

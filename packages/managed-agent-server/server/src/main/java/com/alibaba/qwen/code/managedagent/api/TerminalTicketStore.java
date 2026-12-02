@@ -23,18 +23,31 @@ import java.util.List;
  * instance than the one that issued it. Only the ticket's hash is stored, and
  * the binding is named by identity rather than persisted with its lease token.
  * Deadlines use the database clock, never an instance clock.
+ *
+ * 日本語
+ * 認証済み HTTP リクエストでの端末アクセスの許可を WebSocket のアップグレードに引き継ぐ、
+ * 短命の使い捨てチケット。ブラウザーは WebSocket にデプロイ環境の認証ヘッダーを設定できないため、呼び出し元は
+ * 先に通常の認証済み経路でチケットを取得し、アップグレード時のベアラーサブプロトコルとして提示する。チケットを 1 つの
+ * Session、端末、受理済みの紐付けに限定し、短時間で失効させ、初回使用時に消費する。長期の認証情報として残さない。
+ *
+ * <p>発行元とは別のコントロールプレーンインスタンスでアップグレードを受けられるよう、
+ * チケットを SQL に保存する。保存するのはチケットのハッシュだけで、紐付けは識別情報で特定し、
+ * リーストークンは永続化しない。期限にはインスタンスの時計を使わずデータベースの時計を使う。
  */
 public final class TerminalTicketStore {
-    /** A ticket lives only long enough to complete one upgrade. */
+    /** A ticket lives only long enough to complete one upgrade. （チケットの有効期限は、1 回のアップグレードが完了するのに必要な短時間に限る。） */
     static final Duration TTL = Duration.ofSeconds(30);
-    /** Bounds the table even if callers mint tickets without upgrading. */
+    /** Bounds the table even if callers mint tickets without upgrading. （呼び出し元がチケットを発行するだけでアップグレードしない場合でも、テーブルの増加を抑える。） */
     private static final int MAX_LIVE_TICKETS = 1024;
     /** Per-tenant share of the budget, so one tenant cannot deny minting to
+     *
+     * 日本語
+     * 全体の枠をテナントごとに分け、1 テナントが使い切ってほかのテナントがチケットを発行できなくなるのを防ぐ。
      * every other tenant by holding the whole budget. */
     private static final int MAX_LIVE_TICKETS_PER_TENANT = 256;
     private static final String NOW = ManagedSchemaTime.SQL_NOW;
 
-    /** The admission a ticket carries to the upgrade. */
+    /** The admission a ticket carries to the upgrade. （チケットがアップグレード処理に引き継ぐ、受理済みのアクセス情報。） */
     public record Admission(String tenantId, String sessionId,
             String terminalId, String bindingId, long bindingGeneration) {
     }
@@ -50,6 +63,11 @@ public final class TerminalTicketStore {
      * refusals are typed (503) rather than an untyped 500. Each statement
      * commits on its own, so the sweep's range locks are never held while
      * another issuer inserts; concurrent issuers may each pass the check, so
+     *
+     * 日本語
+     * すでにアクセスを許可した端末接続用のチケットを発行する。容量不足は汎用の 500 ではなく明示的な 503 で拒否する。
+     * 各 SQL 文を個別にコミットするため、ほかの発行元が挿入する間、掃除処理が範囲ロックを保持することはない。
+     * 並行する発行元がそれぞれチェックを通過し得るので、上限は増加を抑えるものであり、厳密な件数を保証しない。
      * the caps bound growth rather than hold an exact count. */
     public String issue(Admission admission) {
         jdbc.update("DELETE FROM ma_terminal_ticket WHERE expires_at <= " + NOW);
@@ -80,6 +98,10 @@ public final class TerminalTicketStore {
 
     /** Consumes a ticket once; null when unknown, expired or already used.
      * Rows are never updated, so the admission read before the delete is the
+     *
+     * 日本語
+     * チケットを 1 回だけ消費する。不明、期限切れ、使用済みの場合は null。
+     * レコードは更新されないため、削除に成功した側が消費した許可情報は、削除直前に読み取ったものと同一である。
      * one the winning delete consumed. */
     public Admission consume(String ticket) {
         if (ticket == null || ticket.isEmpty()) {

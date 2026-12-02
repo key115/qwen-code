@@ -32,6 +32,8 @@ TerminalFocusContext.displayName = 'TerminalFocusContext';
 // Separate component so App.tsx doesn't re-render on focus changes.
 // Children are a stable prop reference, so they don't re-render either —
 // only components that consume the context will re-render.
+// フォーカスが変わっても App.tsx を再描画しないよう、別のコンポーネントにする。
+// 子も安定した参照で渡すため再描画されず、コンテキストを使うコンポーネントだけが再描画される。
 export function TerminalFocusProvider(t0: any) {
   const $ = _c(6);
   const { children } = t0;

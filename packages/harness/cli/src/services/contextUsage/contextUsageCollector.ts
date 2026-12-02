@@ -288,6 +288,8 @@ export async function collectContextUsage(
   }).tokens;
   // Reconcile categories with the same total used by request counting. Skill
   // frontmatter is a breakdown of injected context, not extra request overhead.
+  // リクエストの集計に使う合計に各分類の内訳を合わせる。スキルのフロントマターは
+  // 注入済みコンテキストの一部であり、リクエストの追加負荷として二重に数えない。
   const categoryScale =
     categoryEstimate > tokenUsage && categoryEstimate > 0
       ? tokenUsage / categoryEstimate

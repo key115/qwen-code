@@ -89,6 +89,7 @@ export interface ToolConfirmationMessageProps {
    * Called immediately when the user cancels, so the parent can hide
    * the entire dialog without waiting for the core round-trip.
    */
+  // ユーザーのキャンセルに即座に応じて呼び、コアからの応答を待たずに親がダイアログ全体を隠せるようにする。
   onDismiss?: () => void;
 }
 
@@ -127,6 +128,7 @@ export const ToolConfirmationMessage: React.FC<
       : false;
 
   // Static estimate for security warning height (avoids ResizeObserver feedback loop).
+  // ResizeObserver の循環的な更新を避けるための、セキュリティ警告の高さの静的な見積もり。
   const SECURITY_WARNING_ESTIMATED_HEIGHT = 4;
 
   const deceptiveUrlWarnings = useMemo(() => {
@@ -161,6 +163,8 @@ export const ToolConfirmationMessage: React.FC<
   }, [deceptiveUrlWarnings]);
 
   // No-op ref callback — security warnings height is now statically estimated.
+  // 何もしない参照コールバック。
+  // セキュリティ警告の高さは現在は静的に見積もる。
   const onSecurityWarningsRefChange = useCallback(
     (_node: DOMElement | null) => {},
     [],
@@ -172,6 +176,7 @@ export const ToolConfirmationMessage: React.FC<
   const handlesOwnUI = isOwnUITool(confirmationDetails.type);
 
   // Text buffer for "Type Something" text input
+  // 「Type Something」の入力に使うテキストバッファー。
   const inputLayout = resolveInlineSelectionInputLayout(terminalWidth - 4);
   const buffer = useTextBuffer({
     initialText: '',
@@ -308,6 +313,10 @@ export const ToolConfirmationMessage: React.FC<
   // By bridging the cancel action through state (isCancelling) and this useEffect,
   // we delay handleConfirm until the next render cycle, ensuring setConstrainHeight
   // resolves properly first.
+  // 課題 23009。
+  // 新しい描画方式への移行後はこの回避策を取り除く。
+  // キー入力時に直接 handleConfirm を呼ぶと、表示が展開中のままツールの UI が外され、setConstrainHeight が同時に発火してフッターが二つ描かれる競合がある。
+  // キャンセルをいったん isCancelling に記録し、useEffect から次の描画周期に handleConfirm を呼ぶことで、高さ制限の更新を先に完了させる。
   useEffect(() => {
     if (isCancelling) {
       onDismiss?.();
@@ -324,6 +333,7 @@ export const ToolConfirmationMessage: React.FC<
     (item: ToolConfirmationOutcome) => {
       if (item === TYPE_SOMETHING_VALUE) {
         // When "Type Something" is highlighted and Enter is pressed, submit the buffer text
+        // 「Type Something」にフォーカスした状態で Enter が押されたら、バッファーのテキストを送信する。
         const trimmed = expandPastePlaceholders(
           buffer.text,
           buffer.pastedContent,
@@ -337,6 +347,7 @@ export const ToolConfirmationMessage: React.FC<
         setShowRawWorkflowScript((current) => !current);
       } else if (item === ToolConfirmationOutcome.Cancel) {
         // Route through isCancelling for immediate UI dismissal
+        // UI を即座に閉じるため、isCancelling を経由する。
         setIsCancelling(true);
       } else {
         if (
@@ -400,6 +411,9 @@ export const ToolConfirmationMessage: React.FC<
   // When handlesOwnUI is true (e.g. AskUserDialog), the child component manages
   // its own escape handling via BaseTabDialog's onClose — don't register here
   // to avoid conflicting handlers that cause premature dialog dismissal.
+  // ダイアログコンテキストでは Escape を dialog:escape に対応させる。
+  // AskUserDialog など handlesOwnUI が true の子は BaseTabDialog の onClose で自分の Escape を処理するので、ここでは登録しない。
+  // ハンドラーの競合でダイアログが早く閉じるのを防ぐ。
   useRegisterActionHandlers(
     'Dialog',
     useMemo(
@@ -438,6 +452,10 @@ export const ToolConfirmationMessage: React.FC<
   // - ctrl+c resolves to Global non-penetrating → 'app:interrupt'
   //   (child handlers run before AppContainer's handler due to React
   //   effect ordering; returning true prevents the global abort handler)
+  // グローバルな操作の割り当て。
+  // Ctrl+O は他のコンテキストを通り抜けて app:showMoreLines に届く。
+  // Ctrl+C は通り抜けない app:interrupt として解決する。
+  // React のエフェクト順により子のハンドラーが AppContainer より先に動き、true を返すと全体の中止処理が抑えられる。
   useRegisterActionHandlers(
     'Global',
     useMemo(
@@ -467,6 +485,7 @@ export const ToolConfirmationMessage: React.FC<
 
   // Tool confirmations render their choices through RadioButtonSelect, so the
   // active keyboard context is usually Select rather than Dialog.
+  // ツール確認の選択肢には RadioButtonSelect を使うため、有効なキーボードコンテキストは通常 Dialog ではなく Select。
   useRegisterFallbackHandler(
     'Select',
     useCallback(
@@ -497,6 +516,7 @@ export const ToolConfirmationMessage: React.FC<
   // ─── Dialog fallback handler (context routing) ───
   // When a key doesn't match any Dialog binding, the fallback checks for
   // 1-9 digit presses to select the corresponding option.
+  // ダイアログのどのキー割り当てにも一致しなかった場合、予備ハンドラーが 1～9 の数字を調べ、対応する選択肢を選ぶ。
   useRegisterFallbackHandler(
     'Dialog',
     useCallback(
@@ -542,6 +562,7 @@ export const ToolConfirmationMessage: React.FC<
 
     // Calculate the vertical space (in lines) consumed by UI chrome
     // surrounding the main body content.
+    // 本文を囲むボタンや枠などの UI が占める縦幅を行数で計算する。
     const PADDING_OUTER_Y = 0;
     const HEIGHT_QUESTION = 1;
     const MARGIN_QUESTION_TOP = 0;
@@ -597,6 +618,7 @@ export const ToolConfirmationMessage: React.FC<
       const bodyHeight = availableBodyContentHeight();
 
       // ── Special dialogs (handle their own UI) ──
+      // 独自の UI を処理する専用ダイアログ。
       if (confirmationDetails.type === ASK_USER_TOOL_NAME) {
         return {
           question: '',
@@ -822,6 +844,7 @@ export const ToolConfirmationMessage: React.FC<
 
   // Immediately hide the dialog when cancelling — don't wait for the core
   // round-trip to update the tool status.
+  // キャンセル時はコアがツールの状態を更新するまで待たず、その場でダイアログを隠す。
   if (isCancelling) {
     return null;
   }

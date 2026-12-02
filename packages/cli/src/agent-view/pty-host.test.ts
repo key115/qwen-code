@@ -99,6 +99,9 @@ describe('BoundedOutputRing', () => {
 
     ring.append(source);
     // A retained subarray view would observe this mutation.
+    //
+    // 日本語
+    // subarray のビューをそのまま保持していれば、この変更がビューにも現れる。
     source.fill(0x62);
 
     expect(ring.toString()).toBe('aaaa');
@@ -353,6 +356,11 @@ describe('launchAgentViewPtyHost', () => {
     // The inbox backend orphans a `conhost.exe --headless` per natural worker
     // exit (microsoft/node-pty#965); Windows workers must spawn with the
     // bundled backend, which releases its host reference right after spawn.
+    //
+    // 日本語
+    // Windows 標準のバックエンドでは、ワーカーが自然終了するたびに `conhost.exe --headless` が
+    // 残る（microsoft/node-pty#965）。Windows でワーカーを起動するときは、
+    // 起動直後にホストへの参照を解放する同梱バックエンドを使う必要がある。
     const pty = createFakePty();
     const original = process.platform;
     Object.defineProperty(process, 'platform', {
@@ -377,6 +385,10 @@ describe('launchAgentViewPtyHost', () => {
 
     // 0xE4 0xBD are the first two bytes of U+4F60 (你); without a reset
     // they would leak into the next session as a replacement character.
+    //
+    // 日本語
+    // 0xE4 0xBD は U+4F60（你）の先頭 2 バイト。リセットしなければ
+    // 次のセッションに持ち越され、置換文字として現れる。
     handle.write(Buffer.from([0xe4, 0xbd]));
     handle.resetInput?.();
     handle.write(Buffer.from('A'));
@@ -552,6 +564,9 @@ describe('launchAgentViewPtyHost', () => {
     await launchAgentViewPtyHost(createLaunch(), { pty });
 
     // node-pty overrides env.TERM with the spawn name, so both must agree.
+    //
+    // 日本語
+    // node-pty は起動時の端末名で env.TERM を上書きするため、両者を一致させる。
     expect(pty.spawnCalls[0]?.options.name).toBe('xterm-256color');
     expect(pty.spawnCalls[0]?.options.env['TERM']).toBe('xterm-256color');
   });

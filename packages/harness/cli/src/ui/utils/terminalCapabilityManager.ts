@@ -55,6 +55,7 @@ export class TerminalCapabilityManager {
    * Triggers a terminal background color query.
    * @param stdout The stdout stream to write to.
    */
+  // 指定された標準出力ストリームに問い合わせを書き込み、端末の背景色を調べる。
   static queryBackgroundColor(stdout: {
     write: (data: string) => void | boolean;
   }): void {
@@ -62,19 +63,26 @@ export class TerminalCapabilityManager {
   }
 
   // Kitty keyboard flags: CSI ? flags u
+  // Kitty のキーボードフラグを返す CSI 応答。
   // eslint-disable-next-line no-control-regex
   private static readonly KITTY_REGEX = /\x1b\[\?(\d+)u/;
   // Terminal Name/Version response: DCS > | text ST (or BEL)
+  // 端末名とバージョンを返す DCS 応答。
+  // ST または BEL で終わる。
   // eslint-disable-next-line no-control-regex
   private static readonly TERMINAL_NAME_REGEX = /\x1bP>\|(.+?)(\x1b\\|\x07)/;
   // Primary Device Attributes: CSI ? ID ; ... c
+  // 端末の主デバイス属性を返す CSI 応答。
   // eslint-disable-next-line no-control-regex
   private static readonly DEVICE_ATTRIBUTES_REGEX = /\x1b\[\?(\d+)(;\d+)*c/;
   // OSC 11 response: OSC 11 ; rgb:rrrr/gggg/bbbb ST (or BEL)
+  // RGB 形式で背景色を返す OSC 11 応答。
+  // ST または BEL で終わる。
   static readonly OSC_11_REGEX =
     // eslint-disable-next-line no-control-regex
     /\x1b\]11;rgb:([0-9a-fA-F]{1,4})\/([0-9a-fA-F]{1,4})\/([0-9a-fA-F]{1,4})(\x1b\\|\x07)/;
   // modifyOtherKeys response: CSI > 4 ; level m
+  // modifyOtherKeys のレベルを返す CSI 応答。
   // eslint-disable-next-line no-control-regex
   private static readonly MODIFY_OTHER_KEYS_REGEX = /\x1b\[>4;(\d+)m/;
 
@@ -83,23 +91,26 @@ export class TerminalCapabilityManager {
    * Used by $COLORFGBG seed detection. Indices 0–7 are standard colors,
    * 8–15 are bright variants.
    */
+  // 既知の ANSI 色の添字と、近似する16進数の色の対応。
+  // COLORFGBG による初期判定で使う。
+  // 0～7 は標準色、8～15 はその明るい色。
   private static readonly ANSI_BG_COLORS: Record<number, string> = {
-    0: '#000000', // Black
-    1: '#800000', // Red
-    2: '#008000', // Green
-    3: '#808000', // Yellow/Brown
-    4: '#000080', // Blue
-    5: '#800080', // Magenta
-    6: '#008080', // Cyan
-    7: '#c0c0c0', // White (light gray)
-    8: '#808080', // Bright Black (dark gray)
-    9: '#ff0000', // Bright Red
-    10: '#00ff00', // Bright Green
-    11: '#ffff00', // Bright Yellow
-    12: '#0000ff', // Bright Blue
-    13: '#ff00ff', // Bright Magenta
-    14: '#00ffff', // Bright Cyan
-    15: '#ffffff', // Bright White
+    0: '#000000', // Black（黒。）
+    1: '#800000', // Red（赤。）
+    2: '#008000', // Green（緑。）
+    3: '#808000', // Yellow/Brown（黄または茶。）
+    4: '#000080', // Blue（青。）
+    5: '#800080', // Magenta（マゼンタ。）
+    6: '#008080', // Cyan（シアン。）
+    7: '#c0c0c0', // White (light gray)（白（薄い灰色）。）
+    8: '#808080', // Bright Black (dark gray)（明るい黒（濃い灰色）。）
+    9: '#ff0000', // Bright Red（明るい赤。）
+    10: '#00ff00', // Bright Green（明るい緑。）
+    11: '#ffff00', // Bright Yellow（明るい黄。）
+    12: '#0000ff', // Bright Blue（明るい青。）
+    13: '#ff00ff', // Bright Magenta（明るいマゼンタ。）
+    14: '#00ffff', // Bright Cyan（明るいシアン。）
+    15: '#ffffff', // Bright White（明るい白。）
   };
 
   private detectionComplete = false;
@@ -116,6 +127,8 @@ export class TerminalCapabilityManager {
     // This env var is set by some terminals (rxvt, Konsole, iTerm2) and gives
     // us an immediate best-effort guess before the async OSC 11 query completes.
     // Format: "fg;bg" or "fg;other;bg" — the last component is the bg index.
+    // 一部の端末（rxvt、Konsole、iTerm2）が設定する環境変数 COLORFGBG を同期的に読み、非同期の OSC 11 問い合わせが終わる前に背景色を推定する。
+    // 値は前景色と背景色、またはその間に別の値を挟む形式で、最後の要素が背景色の添字。
     this.terminalBackgroundColor =
       TerminalCapabilityManager.detectFromColorFgBg();
     if (this.terminalBackgroundColor) {
@@ -130,6 +143,8 @@ export class TerminalCapabilityManager {
    * Returns an approximate hex color for the ANSI index, or undefined
    * if the variable is absent or unparseable.
    */
+  // 環境変数 COLORFGBG から暗い背景か明るい背景かを判定する。
+  // ANSI の添字に近い16進数の色を返し、変数がないか解析できなければ undefined を返す。
   private static detectFromColorFgBg(): string | undefined {
     const colorfgbg = process.env['COLORFGBG'];
     if (!colorfgbg) return undefined;
@@ -157,6 +172,7 @@ export class TerminalCapabilityManager {
    * background color).
    * This should be called once at app startup.
    */
+  // アプリの起動時に一度呼び、Kitty プロトコルの対応状況、端末名、背景色を検出する。
   async detectCapabilities(): Promise<void> {
     if (this.detectionComplete) return;
     if (this.detectionPromise) return this.detectionPromise;
@@ -198,16 +214,21 @@ export class TerminalCapabilityManager {
           // Continue swallowing terminal response bytes until the interactive UI
           // takes over stdin. Windows ConPTY can deliver probe response fragments
           // after the DA1 sentinel, so a single synchronous read is not enough.
+          // 対話 UI が stdin を引き受けるまで端末応答のバイトを読み捨てる。
+          // Windows の ConPTY では DA1 の終端の目印より後で応答の断片が届く場合があるため、同期的に1回読むだけでは足りない。
           this.startDraining();
         } else {
           // Standalone/non-raw callers do not have a known Ink handoff point.
           // Preserve the previous best-effort cleanup before restoring cooked mode.
+          // 単独で呼ぶ場合や raw モード外では、Ink に引き渡す時点が決まっていない。
+          // 通常の入力モードに戻す前に、従来どおり可能な範囲で後片付けする。
           try {
             if (process.stdin.isRaw) {
               process.stdin.read();
             }
           } catch {
             // Non-fatal: if read() throws, move on with cleanup.
+            // read() の失敗は致命的ではないので、後片付けを続ける。
           }
         }
 
@@ -221,12 +242,14 @@ export class TerminalCapabilityManager {
 
       // A somewhat long timeout is acceptable as all terminals should respond
       // to the device attributes query used as a sentinel.
+      // 終端の目印に使うデバイス属性の問い合わせにはすべての端末が応答する想定なので、タイムアウトは多少長くしてよい。
       timeoutId = setTimeout(cleanup, 1000);
 
       const onData = (data: Buffer) => {
         buffer += data.toString();
 
         // Check OSC 11
+        // OSC 11 の応答を調べる。
         if (!bgReceived) {
           const match = buffer.match(TerminalCapabilityManager.OSC_11_REGEX);
           if (match) {
@@ -251,6 +274,7 @@ export class TerminalCapabilityManager {
         }
 
         // check for modifyOtherKeys support
+        // modifyOtherKeys に対応しているか調べる。
         if (!modifyOtherKeysReceived) {
           const match = buffer.match(
             TerminalCapabilityManager.MODIFY_OTHER_KEYS_REGEX,
@@ -266,6 +290,7 @@ export class TerminalCapabilityManager {
         }
 
         // Check for Terminal Name/Version response.
+        // 端末名とバージョンの応答を調べる。
         if (!terminalNameReceived) {
           const match = buffer.match(
             TerminalCapabilityManager.TERMINAL_NAME_REGEX,
@@ -281,6 +306,8 @@ export class TerminalCapabilityManager {
         // We use the Primary Device Attributes response as a sentinel to know
         // that the terminal has processed all our queries. Since we send it
         // last, receiving it means we can stop waiting.
+        // すべての問い合わせを端末が処理した目印として主デバイス属性の応答を使う。
+        // この問い合わせは最後に送るので、受け取った時点で待機を終えられる。
         if (!deviceAttributesReceived) {
           const match = buffer.match(
             TerminalCapabilityManager.DEVICE_ATTRIBUTES_REGEX,
@@ -302,6 +329,8 @@ export class TerminalCapabilityManager {
           // This can happen on some terminals that might echo the query or
           // malform the response. We hide the output, send queries, then
           // immediately clear the line and reset attributes.
+          // modifyOtherKeys の問い合わせをエコーしたり不正な形式で返したりする端末では、起動時に m の文字が見えることがある。
+          // それを防ぐため出力を隠して問い合わせを送り、すぐに行を消去して属性を戻す。
           TerminalCapabilityManager.HIDDEN_MODE +
             TerminalCapabilityManager.KITTY_QUERY +
             TerminalCapabilityManager.OSC_11_QUERY +
@@ -345,6 +374,7 @@ export class TerminalCapabilityManager {
         enableModifyOtherKeys();
       }
       // Always enable bracketed paste since it'll be ignored if unsupported.
+      // 開始と終了を通知する貼り付けモードは、未対応端末なら無視されるため常に有効にする。
       enableBracketedPasteMode();
     } catch (e) {
       runLogger.warn('Failed to enable keyboard protocols:', e);
@@ -377,6 +407,10 @@ export class TerminalCapabilityManager {
    * newline methods (Ctrl+J, backslash+Enter) and adjust user-facing
    * hints accordingly.
    */
+  // Shift、Ctrl、Alt 付きの Enter を通常の Enter と確実に識別できる端末なら true を返す。
+  // Kitty キーボードプロトコルや xterm の modifyOtherKeys のレベル2以上では、エスケープシーケンスに修飾キー情報が入り識別できる。
+  // どちらもなければ各 Enter は CR や LF だけで届き、修飾状態が失われる。
+  // false の場合は Ctrl+J やバックスラッシュ＋Enter など別の改行操作を使い、ユーザー向けの案内も合わせる。
   canDistinguishModifiedEnter(): boolean {
     return this.kittyEnabled || this.modifyOtherKeysSupported;
   }

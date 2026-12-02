@@ -163,6 +163,7 @@ describe('useHookDisplayState', () => {
     end({ hookIndex: 1 });
     end({ hookIndex: 3 });
     // Finished, but held for the minimum display time.
+    // 処理は完了していますが、最低表示時間までは表示を維持します。
     expect(result.current.map((h) => h.settled)).toEqual([true, true, true]);
 
     advance(MIN_DISPLAY_MS);
@@ -254,6 +255,7 @@ describe('useHookDisplayState', () => {
     end({ batchId: 'newer', hookIndex: 2 });
     // The finished batch is still inside its minimum display window, but it
     // must not hide the older batch that is still running.
+    // 完了したバッチはまだ最低表示時間内ですが、動作中の古いバッチも表示し続ける必要があります。
     expect(result.current).toEqual([
       expect.objectContaining({ eventName: 'PreToolUse', settled: false }),
     ]);
@@ -273,6 +275,7 @@ describe('useHookDisplayState', () => {
     ]);
 
     // The first batch's removal timer must not take the second one with it.
+    // 最初のバッチを表示から外すタイマーが、2番目のバッチまで外さないことを確認します。
     advance(MIN_DISPLAY_MS + LINGER_MS);
     expect(result.current).toEqual([
       expect.objectContaining({ eventName: 'Stop', settled: false }),

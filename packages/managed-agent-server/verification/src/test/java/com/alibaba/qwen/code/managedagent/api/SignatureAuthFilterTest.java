@@ -251,6 +251,7 @@ public class SignatureAuthFilterTest {
                 .getUserPrincipal()).isNotNull();
 
         // The same signature over a substituted body is a different request.
+        // 本体を差し替えれば、署名が同じでも別のリクエストである。
         MockHttpServletRequest swapped = request("POST",
                 "/v1/agents/sessions");
         swapped.addHeader(SignatureAuthFilter.ACTOR_HEADER, "actor-a");
@@ -276,6 +277,7 @@ public class SignatureAuthFilterTest {
                 new BrokerSecurity(properties, server, new WebMvcProperties()));
 
         // Two seconds old: inside the default 5m, outside the 1s window.
+        // 2 秒前のリクエストは既定の 5 分には収まるが、1 秒の許容範囲からは外れる。
         String timestamp = Long.toString(
                 System.currentTimeMillis() / 1000L - 2);
         MockHttpServletRequest request = request("GET",
@@ -417,6 +419,7 @@ public class SignatureAuthFilterTest {
                 .contains("payload_too_large");
 
         // Under the limit the request reaches the signature check.
+        // 上限内ならリクエストは署名の確認まで進む。
         String timestamp = now();
         byte[] body = new byte[512];
         MockHttpServletRequest within = request("POST", "/v1/agents/sessions");
@@ -438,6 +441,7 @@ public class SignatureAuthFilterTest {
         SignatureAuthFilter filter = filter(signed());
         String timestamp = now();
         // Signed over the raw (undecoded) URI: accepted.
+        // デコード前の生の URI に対する署名は受け入れる。
         MockHttpServletRequest raw = request("POST", "/v1/%61gents");
         raw.addHeader(SignatureAuthFilter.ACTOR_HEADER, "actor-a");
         raw.addHeader(SignatureAuthFilter.TIMESTAMP_HEADER, timestamp);
@@ -451,6 +455,7 @@ public class SignatureAuthFilterTest {
                 .getUserPrincipal()).isNotNull();
 
         // Signed over the decoded path instead: refused.
+        // デコード後のパスに対する署名は拒否する。
         MockHttpServletRequest decoded = request("POST", "/v1/%61gents");
         decoded.addHeader(SignatureAuthFilter.ACTOR_HEADER, "actor-a");
         decoded.addHeader(SignatureAuthFilter.TIMESTAMP_HEADER, timestamp);
@@ -475,6 +480,7 @@ public class SignatureAuthFilterTest {
 
         // A chunked request reports no declared length, so only the bounded
         // read can stop it.
+        // チャンク転送のリクエストには長さの申告がないため、読み取り自体の上限で制限する必要がある。
         MockHttpServletRequest chunked = new MockHttpServletRequest("POST",
                 "/v1/agents/sessions") {
             @Override
@@ -515,6 +521,7 @@ public class SignatureAuthFilterTest {
                 .getUserPrincipal()).isNotNull();
 
         // The same signature replayed against another query is refused.
+        // 同じ署名でも、別のクエリへの再利用は拒否する。
         MockHttpServletRequest replayed = request("GET",
                 "/v1/agents/sessions");
         replayed.setQueryString("limit=100");
@@ -540,6 +547,8 @@ public class SignatureAuthFilterTest {
         SignatureAuthFilter filter = filter(signed());
         // The upgrade authenticates with the single-use ticket, not the
         // signature headers a browser WebSocket cannot set.
+        // アップグレードの認証には使い切りのチケットを使う。ブラウザーの WebSocket は署名ヘッダーを設定
+        // できない。
         MockHttpServletRequest upgrade = request("GET",
                 "/api/agent/web-shell/v1/sessions/s1/terminal");
         MockFilterChain passed = new MockFilterChain();
@@ -550,6 +559,8 @@ public class SignatureAuthFilterTest {
 
         // A plain non-upgrade method on the upgrade path keeps the signed
         // surface: the exemption is the GET upgrade shape, not the path alone.
+        // アップグレード用パスでも通常のリクエストには署名を要求する。例外となるのは GET
+        // のアップグレード要求という形式だけである。
         MockHttpServletRequest plainPost = request("POST",
                 "/api/agent/web-shell/v1/sessions/s1/terminal");
         MockFilterChain postBlocked = new MockFilterChain();
@@ -562,6 +573,7 @@ public class SignatureAuthFilterTest {
 
         // The ticket-minting POST stays on the signed surface: without the
         // signature headers it is refused, not exempted.
+        // チケットを発行する POST には引き続き署名が必要であり、署名ヘッダーがなければ拒否する。
         MockHttpServletRequest mint = request("POST",
                 "/api/agent/web-shell/v1/sessions/terminal-ticket");
         MockFilterChain blocked = new MockFilterChain();

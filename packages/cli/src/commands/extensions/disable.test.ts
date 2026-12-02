@@ -62,6 +62,8 @@ describe('extensions disable command', () => {
 
   it('should accept valid scope values', () => {
     // Just check that the scope option is recognized, actual execution needs name first
+    // scope オプションが認識されることだけを調べる。
+    // 実行にはその前に名前の指定が必要。
     expect(() =>
       parseDisableCommand('disable my-extension --scope=user'),
     ).not.toThrow();

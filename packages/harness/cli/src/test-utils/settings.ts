@@ -38,6 +38,10 @@ interface CreateMockSettingsOptions {
  *                   If 'merged' is provided, it overrides the computed merged settings.
  *                   Any functions in overrides are assigned directly to the LoadedSettings instance.
  */
+// テスト用の LoadedSettings モックを作る。
+// 引数：overrides：上書きする設定の一部、または LoadedSettings のプロパティ。
+// 'merged' の指定があれば、計算したマージ結果より優先する。
+// 明示的に渡された関数は LoadedSettings インスタンスに直接割り当てる。
 export const createMockSettings = (
   overrides: CreateMockSettingsOptions = {},
 ): LoadedSettings => {
@@ -68,6 +72,7 @@ export const createMockSettings = (
   }
 
   // Assign any function overrides (e.g., vi.fn() for methods)
+  // 上書き用の関数（メソッドを置き換える vi.fn() など）を割り当てる。
   for (const key in overrides) {
     if (typeof overrides[key] === 'function') {
       (loaded as any)[key] = overrides[key];

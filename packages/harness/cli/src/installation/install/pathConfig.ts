@@ -11,6 +11,9 @@
  * Detects the user's shell, checks if the install directory is already on
  * PATH, and if not, appends the appropriate export line to the shell RC file.
  */
+// Unix 系システム（macOS、Linux）の PATH 設定。
+// ユーザーのシェルを検出し、インストール先がすでに PATH にあるかを調べる。
+// なければ、シェルの RC ファイルに対応する export 行を加える。
 
 import { existsSync, readFileSync } from 'node:fs';
 import { appendFile, mkdir } from 'node:fs/promises';
@@ -26,6 +29,7 @@ const TAG = '[PathConfig]';
 // ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
+// 公開 API
 
 /**
  * Configure PATH on Unix by appending to the user's shell RC file.
@@ -33,12 +37,16 @@ const TAG = '[PathConfig]';
  * @param localBinDir - The directory to add to PATH (e.g. ~/.local/bin)
  * @returns Result indicating what was done
  */
+// ユーザーのシェルの RC ファイルに追記し、Unix 系環境の PATH を設定する。
+// 引数：localBinDir：PATH に追加するディレクトリ（例：~/.local/bin）。
+// 戻り値：実際に行った処理を示す結果。
 export async function configurePATHUnix(
   localBinDir: string,
 ): Promise<PathConfigResult> {
   const detectedShell = detectShell();
 
   // 1. Check if already on runtime PATH
+  // 1. 実行中の環境の PATH にすでに含まれるか調べる。
   const currentPath = process.env['PATH'] || '';
   const pathEntries = currentPath.split(':');
   if (
@@ -53,6 +61,7 @@ export async function configurePATHUnix(
   }
 
   // 2. Determine RC file
+  // 2. 設定に使う RC ファイルを決める。
   const rcFile = selectRCFile(detectedShell);
   if (!rcFile) {
     runLogger.debug(`${TAG} No RC file found for shell: ${detectedShell}`);
@@ -65,6 +74,7 @@ export async function configurePATHUnix(
   }
 
   // 3. Check if RC file already contains PATH configuration for this directory
+  // 3. このディレクトリを PATH に加える設定がすでに RC ファイルにあるか調べる。
   if (existsSync(rcFile)) {
     const content = readFileSync(rcFile, 'utf-8');
     if (isPathAlreadyConfigured(content, localBinDir, detectedShell)) {
@@ -81,10 +91,12 @@ export async function configurePATHUnix(
   }
 
   // 4. Append PATH configuration
+  // 4. PATH の設定を追記する。
   try {
     const exportLine = buildExportLine(localBinDir, detectedShell);
 
     // Ensure parent directory exists (for fish config)
+    // 親ディレクトリが存在することを確認する（fish の設定用）。
     await mkdir(dirname(rcFile), { recursive: true });
 
     await appendFile(rcFile, exportLine);
@@ -112,10 +124,12 @@ export async function configurePATHUnix(
 // ---------------------------------------------------------------------------
 // Shell detection
 // ---------------------------------------------------------------------------
+// シェルの検出
 
 // ---------------------------------------------------------------------------
 // RC file selection
 // ---------------------------------------------------------------------------
+// RC ファイルの選択
 
 /**
  * Select the appropriate RC file for the detected shell.
@@ -130,6 +144,15 @@ export async function configurePATHUnix(
  * fish: ~/.config/fish/config.fish
  * sh/other: ~/.profile
  */
+// 検出したシェルに対応する RC ファイルを選ぶ。
+// bash の優先順位
+// 1. ~/.bashrc があれば優先する。Linux の対話シェルで広く使われる。
+// 2. ~/.bash_profile があれば使う。macOS のログインシェルの既定の設定ファイル。
+// 3. ~/.profile は代替の設定ファイル。
+// どれも存在しなければ ~/.bashrc を使う。
+// zsh は ~/.zshrc、
+// fish は ~/.config/fish/config.fish、
+// sh とその他は ~/.profile。
 export function selectRCFile(shell: string): string | null {
   const home = homedir();
 
@@ -143,6 +166,7 @@ export function selectRCFile(shell: string): string | null {
       if (existsSync(bashProfile)) return bashProfile;
       if (existsSync(profile)) return profile;
       // Default to .bashrc if nothing exists
+      // どれもなければ .bashrc を使う。
       return bashrc;
     }
 
@@ -161,24 +185,29 @@ export function selectRCFile(shell: string): string | null {
 // ---------------------------------------------------------------------------
 // PATH detection in RC files
 // ---------------------------------------------------------------------------
+// RC ファイル内の PATH 設定の検出
 
 /**
  * Check if the RC file content already configures PATH to include the target directory.
  */
+// 対象ディレクトリを PATH に加える設定が RC ファイルにすでにあるか確認する。
 function isPathAlreadyConfigured(
   content: string,
   targetDir: string,
   shell: string,
 ): boolean {
   // Normalize the target for comparison
+  // 比較のため対象パスを正規化する。
   const normalizedTarget = normalizePath(targetDir);
 
   // Replace $HOME and ~ with the actual home directory for matching
+  // 比較の際は $HOME と ~ を実際のホームディレクトリに置き換える。
   const home = homedir();
   const expandedContent = content.replace(/\$HOME/g, home).replace(/~/g, home);
 
   if (shell === 'fish') {
     // fish: look for fish_add_path or set containing the directory
+    // fish では、そのディレクトリを含む fish_add_path または set を探す。
     const fishPattern = new RegExp(
       `(fish_add_path|set\\s+.*PATH).*${escapeRegex(normalizedTarget)}`,
       'm',
@@ -187,6 +216,7 @@ function isPathAlreadyConfigured(
   }
 
   // bash/zsh/sh: look for export PATH or PATH= containing the directory
+  // bash/zsh/sh では、そのディレクトリを含む export PATH または PATH= を探す。
   const pathPattern = new RegExp(
     `(export\\s+)?PATH=.*${escapeRegex(normalizedTarget)}`,
     'm',
@@ -197,12 +227,15 @@ function isPathAlreadyConfigured(
 // ---------------------------------------------------------------------------
 // Export line generation
 // ---------------------------------------------------------------------------
+// export 行の生成
 
 /**
  * Build the export line to append to the RC file.
  */
+// RC ファイルに追記する export 行を組み立てる。
 function buildExportLine(targetDir: string, shell: string): string {
   // Use $HOME-relative path for portability
+  // 別環境でも使えるよう、$HOME を基準にした相対パスを使う。
   const home = homedir();
   const displayPath = targetDir.startsWith(home)
     ? targetDir.replace(home, '$HOME')
@@ -212,20 +245,26 @@ function buildExportLine(targetDir: string, shell: string): string {
     // Append (-a) so this legacy install dir sits at the tail of PATH —
     // mirrors the bash/zsh `export PATH="$PATH:${displayPath}"` below and
     // crucially keeps the dispatcher's prepended ~/.qwen/entry first.
+    // この旧インストール先が PATH の末尾に来るよう、追記（-a）する。
+    // 下の bash/zsh の `export PATH="$PATH:${displayPath}"` と
+    // 同じ順で、ディスパッチャーが先頭に置いた ~/.qwen/entry を優先する。
     return `\n# Added by ${BRAND_CLI_BIN} install\nfish_add_path -a ${displayPath}\n`;
   }
 
   // bash/zsh/sh
+  // bash / zsh / sh の場合
   return `\n# Added by ${BRAND_CLI_BIN} install\nexport PATH="$PATH:${displayPath}"\n`;
 }
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+// 補助関数
 
 /**
  * Normalize a path for comparison (resolve trailing slashes, etc.)
  */
+// 比較用にパスを正規化する（末尾のスラッシュなど）。
 function normalizePath(p: string): string {
   return p.replace(/\/+$/, '');
 }
@@ -233,6 +272,7 @@ function normalizePath(p: string): string {
 /**
  * Escape special regex characters in a string.
  */
+// 文字列中で正規表現の特別な意味を持つ文字をエスケープする。
 function escapeRegex(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }

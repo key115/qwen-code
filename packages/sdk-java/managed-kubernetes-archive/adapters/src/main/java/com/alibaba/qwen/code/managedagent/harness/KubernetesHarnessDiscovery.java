@@ -26,7 +26,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
-/** A bounded namespace-scoped list/watch; uncertainty never creates placement candidates. */
+/** A bounded namespace-scoped list/watch; uncertainty never creates placement candidates. （名前空間を限定し、上限を設けて一覧取得と変更監視を行う。状態を確定できないものを配置候補に加えることはない。） */
 public final class KubernetesHarnessDiscovery implements HarnessDiscovery {
     private static final int RESPONSE_LIMIT = 2 * 1024 * 1024;
     private final ManagedAgentSettings.HarnessPool properties;

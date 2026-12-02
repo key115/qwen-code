@@ -34,6 +34,9 @@ export enum AuthState {
 }
 
 // Only defining the state enum needed by the UI
+//
+// 日本語
+// UI が必要とする状態の列挙型だけを定義する。
 export enum StreamingState {
   Idle = 'idle',
   Responding = 'responding',
@@ -191,7 +194,7 @@ export interface SummaryProps {
 }
 
 export interface HistoryItemBase {
-  text?: string; // Text content for user/gemini/info/error messages
+  text?: string; // Text content for user/gemini/info/error messages（ユーザー、gemini、情報、エラーメッセージの本文。）
   /** Display-only flags that do not affect canonical history semantics. */
   display?: {
     /**
@@ -818,6 +821,9 @@ export type HistoryItemGoalState = HistoryItemBase & {
 // type inference e.g. historyItem.type === 'tool_group' isn't auto-inferring that
 // 'tools' in historyItem.
 // Individually exported types extending HistoryItemBase
+//
+// 日本語
+// HistoryItemBase を拡張し、個別にエクスポートする型。
 export type HistoryItemWithoutId =
   | HistoryItemUser
   | HistoryItemNotification
@@ -879,6 +885,9 @@ export const isHistoryItemVisibleAfterRestore = (
 ): boolean => !item.display?.suppressOnRestore;
 
 // Message types used by internal command feedback (subset of HistoryItem types)
+//
+// 日本語
+// 内部コマンドの結果通知に使うメッセージ型。HistoryItem の型の一部。
 export enum MessageType {
   INFO = 'info',
   SUCCESS = 'success',
@@ -921,6 +930,9 @@ export interface InsightProgressProps {
 }
 
 // Simplified message structure for internal feedback
+//
+// 日本語
+// 内部の結果通知用に簡略化したメッセージの構造。
 export type Message =
   | {
       type:
@@ -928,7 +940,7 @@ export type Message =
         | MessageType.WARNING
         | MessageType.ERROR
         | MessageType.USER;
-      content: string; // Renamed from text for clarity in this context
+      content: string; // Renamed from text for clarity in this context（この文脈で用途が分かるよう、text から改名した。）
       timestamp: Date;
     }
   | {
@@ -951,12 +963,12 @@ export type Message =
         gitCommit?: string;
         lspStatus?: string;
       };
-      content?: string; // Optional content, not really used for ABOUT
+      content?: string; // Optional content, not really used for ABOUT（任意の内容。ABOUT ではほとんど使わない。）
     }
   | {
       type: MessageType.HELP;
       timestamp: Date;
-      content?: string; // Optional content, not really used for HELP
+      content?: string; // Optional content, not really used for HELP（任意の内容。HELP ではほとんど使わない。）
     }
   | {
       type: MessageType.STATS;
@@ -1010,6 +1022,9 @@ export interface ConsoleMessageItem {
 /**
  * Result type for a slash command that should immediately result in a prompt
  * being submitted to the model.
+ *
+ * 日本語
+ * 直ちにモデルへプロンプトを送るスラッシュコマンドの結果型。
  */
 export interface SubmitPromptResult {
   type: 'submit_prompt';
@@ -1036,7 +1051,7 @@ export type SlashCommandProcessorResult =
       restoreResponseBinding?: RestoreToolResponseBinding;
     }
   | {
-      type: 'handled'; // Indicates the command was processed and no further action is needed.
+      type: 'handled'; // Indicates the command was processed and no further action is needed.（コマンドの処理が済み、追加操作が不要であることを示す。）
     }
   | SubmitPromptResult;
 

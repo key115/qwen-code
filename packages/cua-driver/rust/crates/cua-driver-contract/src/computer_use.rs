@@ -122,6 +122,8 @@ pub fn manifest() -> Value {
 }
 
 /// Versioned dispatch acknowledgement for the app surface; no effect is claimed.
+///
+/// アプリ操作のディスパッチを受け付けたことを示す、バージョン付きの応答。操作の効果は表明しない。
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AppActionOutput {

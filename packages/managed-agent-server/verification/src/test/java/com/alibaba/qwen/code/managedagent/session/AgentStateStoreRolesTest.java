@@ -18,6 +18,9 @@ import static org.assertj.core.api.Assertions.assertThat;
  * extends exactly the six roles, and nested types resolve through
  * inheritance from their owning role. New state surface belongs on a role,
  * never on the composite.
+ *
+ * ロールの構成を検証する。複合インターフェースは独自の宣言を持たず、ちょうど6つのロールを継承
+ * し、入れ子の型は所有するロールからの継承で解決する。新しい状態は個々のロールに追加する。
  */
 class AgentStateStoreRolesTest {
     @Test

@@ -15,6 +15,25 @@
 //! Hard 8-second timeout on the round-trip — list_apps does Start-Menu
 //! + WinRT PackageManager scans which take ~300ms on a stock Win11 image
 //! and several seconds on machines with many installed apps.
+//!
+//! `list_apps` の動作を参照実装と照合する。
+//!
+//! 応答が #1545 で導入した共通形式に従うことを検証する。
+//! - テキストが `"✅ Found N app(s): R running, I installed-not-running."` で始まる。
+//! - 実行中のアプリ1件につき、`"- <name> (pid <N>)"` の形式の箇条書きが1行ある。
+//! - `structuredContent.apps` は
+//! `{pid, bundle_id, name, running, active, kind, launch_path, last_used, windows}` を要素とする配列。
+//! - 配列には実行中と、インストール済みだが未実行のアプリの
+//! 両方が含まれる。前者の pid は 0 より大きく、後者の pid は 0。
+//!
+//! セッション 0 への対応。サービスや SSH などの非対話セッションに
+//! は最前面のウィンドウがないため、`active` の検証をスキップする。
+//! 対話セッションでは一つ以上のアプリがアクティブとして記録されるはず。
+//!
+//! 呼び出しの往復には8秒の厳密なタイムアウトを
+//! 設ける。list_apps はスタートメニューに加えて
+//! WinRT の PackageManager も走査する。標準的な Windows 11 イメージでは
+//! 約 300 ms、インストール済みアプリの多いマシンでは数秒かかる。
 
 use std::io::{Read, Write};
 use std::time::{Duration, Instant};
@@ -67,6 +86,8 @@ fn main() {
     );
 
     // structuredContent — #1545 contract: array of mixed running + installed.
+    // structuredContent について、#1545 で定めた、実行中と
+    // インストール済みアプリが混在する配列になっていることを確認する。
     let apps = v
         .pointer("/result/structuredContent/apps")
         .and_then(|a| a.as_array())
@@ -92,8 +113,11 @@ fn main() {
             .and_then(|b| b.as_bool())
             .expect("active");
         // bundle_id present (null on Windows for non-UWP, optional string on macOS).
+        // bundle_id キーが存在する。Windows の非 UWP アプリ
+        // では null となり、macOS では値があれば文字列になる。
         let _ = app.pointer("/bundle_id").expect("bundle_id key missing");
         // #1545 fields: kind, launch_path, last_used, windows.
+        // #1545 で追加されたフィールドは kind、launch_path、last_used、windows。
         let _ = app
             .pointer("/kind")
             .expect("kind key missing (added by #1545)");
@@ -115,6 +139,8 @@ fn main() {
             installed_count += 1;
         }
         // Running entries must have pid > 0; installed-not-running must have pid == 0.
+        // 実行中のアプリは pid > 0、インストール済みで
+        // 未実行のアプリは pid == 0 でなければならない。
         if running {
             assert!(pid > 0, "running entry must have pid>0: {name:?}");
         } else {
@@ -131,6 +157,10 @@ fn main() {
     // (services / SSH-launched processes) where GetForegroundWindow returns
     // null and no app is reported as active — that's correct behavior, not
     // a regression.
+    // 「active」の検証が成り立つのは前面ウィンドウのある対話セッション
+    // （セッション 1 以降）だけ。サービスや SSH 経由で起動した
+    // プロセスなどのセッション 0 では GetForegroundWindow が null を返し、
+    // アクティブなアプリが報告されない。それが正しいため、この検証はスキップする。
     let in_session_0 = matches!(platform_windows::diagnostics::current_session_id(), Some(0),);
     if in_session_0 {
         println!("(Session 0: skipping active-app assertion — no interactive desktop attached)");

@@ -30,6 +30,7 @@ class EventTransportConsumerMySqlIT extends EventTransportConsumerSqlTest {
         @Override
         public int getOrder() {
             // After-class listeners run in reverse order: stop Spring before dropping its database.
+            // クラス終了後のリスナーは逆順に動く。データベースを削除する前に Spring を停止する。
             return DirtiesContextTestExecutionListener.ORDER - 1;
         }
 

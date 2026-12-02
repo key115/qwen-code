@@ -87,6 +87,13 @@ describe('dispatchAgentViewSession', () => {
     // partially written session directory. The roster upsert is the last
     // persistence step, so the roster must stay empty; this pins the
     // upsert-last ordering the rollback relies on.
+    //
+    // 日本語
+    // アクティビティの書き込みを失敗させる。この時点ではセッション状態と起動情報の
+    // 書き込みが済んでいるため、ロールバックでは一部だけ書き込まれた
+    // セッションディレクトリを実際に削除する必要がある。一覧への追加・更新は
+    // 永続化の最後に行うので、一覧は空のままでなければならない。
+    // これにより、ロールバックが依存する書き込み順序を検証できる。
     injected.failActivityWrite = true;
     try {
       await expect(

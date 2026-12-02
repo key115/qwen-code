@@ -87,6 +87,8 @@ impl Tool for ZoomTool {
         match result {
             Ok(Ok(crop)) => {
                 // Store zoom context so from_zoom clicks can translate back.
+                // from_zoom で指定したクリックの座標を元の
+                // 座標系へ変換できるよう、ズーム時の情報を保存する。
                 if let Some(p) = pid {
                     state.zoom_registry.set(
                         p,
@@ -113,6 +115,9 @@ impl Tool for ZoomTool {
                         // `mimeType` onto the structured payload, so consumers
                         // don't have to translate "jpeg" → "image/jpeg" or
                         // sniff base64 magic bytes.
+                        // `format` は互換性のため維持する。Surface 7 で追加した `mime_type` は MCP の
+                        // 画像パートの `mimeType` を構造化ペイロードにも載せる。これにより利用側で「jpeg」を
+                        // 「image/jpeg」に変換したり、base64 の先頭バイトから形式を推測したりする必要がない。
                         "width": w, "height": h, "format": "jpeg",
                         "mime_type": "image/jpeg"
                     })),

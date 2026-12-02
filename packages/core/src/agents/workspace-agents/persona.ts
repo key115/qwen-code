@@ -5,6 +5,10 @@
  */
 
 /**
+ *
+ * 日本語
+ * ワークスペースの名簿にあるエージェントを、実行時に使うペルソナに変換します。
+ * エージェントセッションは ID だけで起動します。ブリッジの起動要求にペルソナの項目はないため、session-agents オーケストレーターと同じワークスペースの名簿を読み、残りの情報をここで解決します。任意で紐付けた定義が基本のランタイム設定を提供し、Agent レコードが永続的な身元を表す指示とモデルを提供します。
  * @fileoverview Turning a roster entry into its execution persona.
  *
  * An agent session is spawned with nothing but its identity — the bridge's
@@ -32,6 +36,9 @@ export type AgentPersonaResolution =
   | { status: 'unavailable'; error: string };
 
 // TODO(multi-agent): model-facing text — needs eval before release
+//
+// 日本語
+// multi-agent の確認事項。モデルに見せる文面なので、リリース前に評価が必要です。
 const SESSION_IDENTITY = (agent: WorkspaceAgent) =>
   `You are ${agent.name}, an independent persistent workspace Agent. You are not a subagent and do not report to a parent session. People, the session's main assistant and other Agents talk with you in a shared chat session; they address you as @${agent.name}.
 
@@ -41,6 +48,9 @@ Each of your turns begins with a user-role message from the runtime that carries
  * System prompt for an agent this daemon runs as a remote Host. The agent is
  * not in this workspace's roster; its name and instructions arrive with the
  * coordinator's assignment (`SessionAgentBinding.remotePersona`).
+ *
+ * 日本語
+ * このデーモンがリモート Host として実行するエージェントのシステムプロンプトです。そのエージェントはこのワークスペースの名簿にいないため、名前と指示はコーディネーターの割り当て（`SessionAgentBinding.remotePersona`）から取得します。
  */
 export function buildRemoteSessionAgentSystemPrompt(persona: {
   name: string;
@@ -69,6 +79,11 @@ export function buildRemoteSessionAgentSystemPrompt(persona: {
  * identity. Keeping the identity contract last prevents a definition written
  * for the subagent runtime from turning a persistent workspace Agent back into
  * a child of some parent session.
+ *
+ * 日本語
+ * 起動時に指定された ID を基に、このセッションで使うペルソナを解決します。
+ * セッションの起動中にエージェントが削除され、名簿に ID がなくなった場合も、設定不備で定義を読み込めない場合も、解決を失敗として扱います。汎用のペルソナにはフォールバックしません。投稿は元の名前で行われ、権限の制約も本来はその定義から導くためです。
+ * 任意の基本定義のプロンプトの後に、このエージェントの身元に関する規則と固有の指示を配置します。紐付けた定義は再利用できる振る舞いのテンプレートであり、実行主体の身元を表しません。身元の規則を最後に置くことで、サブエージェント向けの定義でも、永続的なワークスペース Agent が親セッションの子として動作することを防ぎます。
  */
 function buildSystemPrompt(
   definitionPrompt: string,
@@ -136,6 +151,21 @@ export async function resolveAgentPersona(
       // `execution: { mode: 'managed-host' }` on its own record, which the
       // session-agents orchestrator honours; an executor block on a borrowed definition is a
       // misconfiguration, and a silent one is the expensive kind.
+      //
+      // 日本語
+      // 定義には、そのターンを実行する外部エージェントを指定できる場合があります（#11003）。
+      // この指定を扱うのは `SubagentManager.createAgentHeadless` です。
+      // ワークスペースエージェントは自身が最上位のセッションであり、この経路を通りません。
+      // ここで解決したペルソナを使い、`acpAgent.ts` から起動します。そのような定義を流用すると、
+      // プロンプト、モデル、ツールだけを取り出し、ターンはローカルの Qwen で実行することになります。
+      // 運用者が指定したランタイムとは別のものが、
+      // 元のランタイム用の指示を使って動いてしまいます。
+      //
+      // このため、以下で描画済みプロンプトを扱う場合と同様に、指定を黙って無視せず拒否します。
+      // 別の場所で実行すべきワークスペースエージェントは、自分のレコードで
+      // `execution: { mode: 'managed-host' }` を指定します。これを
+      // session-agents オーケストレーターが適用します。借用した定義に executor ブロックが
+      // あるのは設定不備であり、通知せず続行すると余計なコストが発生します。
       if (loaded.executor !== undefined) {
         return {
           status: 'unavailable',
@@ -151,6 +181,14 @@ export async function resolveAgentPersona(
       // Flattening it would hand the agent a different prompt than its
       // definition specifies, so this refuses instead, like every other way
       // resolution can fail.
+      //
+      // 日本語
+      // `renderedSystemPrompt` が構造化された `Content` になるのは、親とバイト単位で同じ
+      // キャッシュの接頭部を共有するフォークだけです。ワークスペースエージェントは自身が
+      // 最上位のセッションなので、共有対象の親はありません。
+      // 平坦化すれば定義が指定したものと異なるプロンプトを渡してしまうため、
+      // ほかの解決失敗時と同様に
+      // ここでも拒否します。
       const rendered = runtime.promptConfig.renderedSystemPrompt;
       if (rendered !== undefined && typeof rendered !== 'string') {
         return {
@@ -169,6 +207,12 @@ export async function resolveAgentPersona(
       // definition's narrowing applies from the first turn. There is no
       // read-only ceiling (session-multi-agent design §8-1); see
       // buildSessionAgentToolConfig.
+      //
+      // 日本語
+      // 実際にツールを実行するこのセッション内で解決し、紐付けた定義による制限が
+      // 最初のターンから効くようにします。読み取り専用の上限はありません
+      // （セッションのマルチエージェント設計 §8-1）。
+      // buildSessionAgentToolConfig を参照してください。
       toolConfig: buildSessionAgentToolConfig(definitionTools),
     };
   } catch (error) {

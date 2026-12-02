@@ -7,12 +7,15 @@
 // The widening is pure but for one injected reader, which is what makes it
 // testable without a repository. The selection it widens comes from the real
 // `selectNarrowing`, so these exercise the pair as the command wires it.
+// 範囲の拡張は外部から渡される 1 つの読み取り関数以外では外部状態に依存せず、実際のリポジトリなしでテストできる。
+// 拡張前の選択には本物の selectNarrowing を使い、コマンドと同じ組み合わせを検証する。
 
 import { describe, it, expect } from 'vitest';
 import { widenScope } from './incremental-scope.js';
 import { assembleSections, selectNarrowing } from './narrow-diff.js';
 
 /** A one-hunk section for `path`, as `parseDiff` reads it. */
+// parseDiff が読み取る形式で、path にハンクを 1 個持つ差分セクション。
 function section(path: string): string {
   return [
     `diff --git a/${path} b/${path}`,
@@ -39,6 +42,8 @@ describe('widenScope', () => {
     // `imp.ts` is untouched since the anchor, so no delta capture can show it
     // — but the round before cleared it against `changed.ts`'s OLD shape, and
     // (importer@head × callee@head) is a pairing no round has seen.
+    // imp.ts は起点から変更されておらず、増分差分には現れない。
+    // しかし前のラウンドで確認されたのは changed.ts の以前の仕様との組み合わせであり、HEAD におけるインポート側と呼び出し先の組み合わせはまだどのラウンドでも確認されていない。
     const selection = selectionOf(
       ['src/changed.ts', 'src/imp.ts', 'src/other.ts'],
       ['src/changed.ts'],
@@ -60,9 +65,11 @@ describe('widenScope', () => {
       { path: 'src/imp.ts', importsChanged: ['src/changed.ts'] },
     ]);
     // `other.ts` was weighed and passed over — it imports nothing that moved.
+    // other.ts も検討したが、変更されたものをインポートしないため追加しなかった。
     expect(scope.contextFileCount).toBe(1);
 
     // The published bytes are the PR's own sections, both of them.
+    // 公開される 2 つのセクションは、どちらも PR 自身の差分とバイト単位で一致する。
     const diff = assembleSections(selection, paths);
     expect(diff?.toString('utf8')).toContain('b/src/changed.ts');
     expect(diff?.toString('utf8')).toContain('b/src/imp.ts');
@@ -71,6 +78,8 @@ describe('widenScope', () => {
   it('returns exactly the narrowing when nothing imports what moved', () => {
     // The floor: with no edge to follow the widened round must be the
     // unwidened one, not a second path that could disagree with it.
+    // たどる依存関係がなければ、範囲拡張の結果は拡張前のラウンドと同一でなければならない。
+    // 別の経路で選び直すと、元の対象範囲と食い違うおそれがある。
     const selection = selectionOf(
       ['src/changed.ts', 'src/other.ts'],
       ['src/changed.ts'],
@@ -92,6 +101,8 @@ describe('widenScope', () => {
   it('does not follow a test file into scope', () => {
     // Re-running tests is `build-test`'s job; a test importing what moved is
     // not a seam a reading agent owes a second look.
+    // テストの再実行は build-test が担う。
+    // テストが変更箇所をインポートしていても、コードを読む担当者が再確認する連携箇所にはしない。
     const selection = selectionOf(
       ['src/changed.ts', 'src/changed.test.ts'],
       ['src/changed.ts'],

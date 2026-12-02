@@ -19,6 +19,9 @@ import {
 //     verbatim. The user is the author of their own transcript text.
 //   - External / tool output (bash stdout/stderr, local command stdout) is
 //     XML-escaped so the model cannot be confused by tags emitted by tools.
+// エスケープの方針。
+// ユーザー自身が記録に残すテキストの作成者なので、入力したコマンド名・引数・bash の入力はそのまま挿入する。
+// bash の標準出力と標準エラー、ローカルコマンドの標準出力など外部やツールからの出力は XML 用にエスケープし、モデルが出力内のタグを誤解しないようにする。
 
 describe('formatCommandInput', () => {
   it('passes through safe names and empty args verbatim', () => {

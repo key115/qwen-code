@@ -72,6 +72,8 @@ export interface UseCommandCompletionReturn {
   getCompletedText: (suggestion: Suggestion) => string | null;
   completionMode: CompletionMode;
   /** Argument hint to display as dim text after the command (e.g., "[model]"). */
+  // コマンドに続いて薄い文字で表示する引数の案内。
+  // 例は [model]。
   commandArgumentHint: string | undefined;
 }
 
@@ -83,6 +85,7 @@ export interface UseCommandCompletionOptions {
   commandContext: CommandContext;
   reverseSearchActive?: boolean;
   /** History command search (Ctrl+R) — renders the same inline buffer. */
+  // Ctrl+R でのコマンド履歴の検索でも、同じインラインバッファを描画する。
   commandSearchActive?: boolean;
   shellModeActive: boolean;
   config?: Config;
@@ -93,6 +96,9 @@ export interface UseCommandCompletionOptions {
    * Disabled when a session binding bypasses the local attachment pipeline.
    * Defaults to true so the ordinary local composer needs no opt-in.
    */
+  // @ でほかのセッションを補完できるか。
+  // セッションの接続方法がローカルの添付処理を経由しない場合は無効にする。
+  // 通常のローカルの入力欄では個別の有効化が不要なよう、既定は true。
   peerMentionsEnabled?: boolean;
 }
 
@@ -110,6 +116,7 @@ export function useCommandCompletion({
   peerMentionsEnabled = true,
 }: UseCommandCompletionOptions): UseCommandCompletionReturn {
   // Inline slash-command suggestions also need current declarations.
+  // スラッシュコマンドのインライン候補にも現在の宣言が必要。
   const needsCommandCatalog = !shellModeActive && buffer.text.includes('/');
   const slashCommands = useMemo(
     () =>
@@ -117,6 +124,7 @@ export function useCommandCompletion({
         ? CommandService.readCurrentCommands(loadedSlashCommands)
         : loadedSlashCommands,
     // Input changes reread plugin declarations without a background notification.
+    // バックグラウンドから通知されなくても、入力が変わるとプラグインの宣言を読み直す。
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [loadedSlashCommands, buffer.text, needsCommandCatalog],
   );
@@ -175,6 +183,8 @@ export function useCommandCompletion({
     // FIRST: Check for @ completion (scan backwards from cursor)
     // This must happen before slash command check so that `/cmd @file`
     // triggers file completion, not just slash command completion.
+    // 最初にカーソルから逆向きに調べ、@ の補完を判定する。
+    // スラッシュコマンドを先に調べると /cmd @file のファイル補完を選べないため、この順にする。
     for (let i = cursorCol - 1; i >= 0; i--) {
       const char = codePoints[i];
 
@@ -213,6 +223,7 @@ export function useCommandCompletion({
     }
 
     // THEN: Check for slash command (only if no @ completion is active)
+    // @ の補完が有効でない場合に限り、次にスラッシュコマンドを調べる。
     const trimmedCurrentLine = currentLine.trim();
     const isKnownSlashCommand = Boolean(
       parseSlashCommand(trimmedCurrentLine, slashCommands).commandToExecute,
@@ -233,6 +244,7 @@ export function useCommandCompletion({
     }
 
     // Check for prompt completion - only if enabled
+    // プロンプト補完は有効な場合にだけ調べる。
     const trimmedText = buffer.text.trim();
     const isPromptCompletionEnabled = false;
     if (
@@ -314,6 +326,9 @@ export function useCommandCompletion({
   // open" and "ghost visible" mutually exclusive rather than merely ordered.
   // Suggestions land through effects, so a parser-level check would leave a
   // window where last keystroke's rows are still on screen next to a new ghost.
+  // インラインの補完予告が表示の判定に使うため、その前で宣言する。
+  // ドロップダウンが実際に描画する対象を参照すれば、候補一覧と補完予告の表示が同時に有効にならない。
+  // 候補はエフェクト経由で届くので、パーサーの状態だけを見ると、直前の打鍵の候補が残る横に新しい予告が出る時間ができる。
   const showSuggestions =
     active &&
     completionMode !== CompletionMode.IDLE &&
@@ -331,6 +346,10 @@ export function useCommandCompletion({
   // purpose: the leaf collapses to null as soon as an argument fails to resolve
   // (useSlashCompletion.ts:124-131), which would leave `/add-dir ~/proj /doc`
   // unguarded at argument depth 2.
+  // 行頭のコマンドが、その名前に続く入力をすべて引数として扱うかを示す。
+  // completion 関数を持つコマンドは引数をドロップダウンで補完するので、引数内の /token はコマンドよりパスやモデル ID である可能性が高い。
+  // これをコマンドとして補完すると cd /usr/bin と同じ誤作動になる。
+  // 引数を1つ解決できないだけでパーサーの末端は null になるので、末端ではなく行頭コマンドから判定し、/add-dir ~/proj /doc の2つ目の引数も扱えるようにする。
   const leadingCommandOwnsArguments = useMemo(() => {
     if (completionMode !== CompletionMode.SLASH) {
       return false;
@@ -346,6 +365,9 @@ export function useCommandCompletion({
   // `/token` on a line that already starts with a command still gets a hint —
   // the trigger regex requires a separator before the `/`, so the line's own
   // first command can never match here and steal the dropdown's turn.
+  // 入力途中の /command の補完予告。
+  // すでにコマンドで始まる行の2つ目の /token にも案内を出すため、SLASH モードを許す。
+  // 起動条件の正規表現はスラッシュの手前に区切りを必要とするので、行頭の最初のコマンドがここで一致し、ドロップダウンに代わって表示されることはない。
   const inlineCommandGhost = useInlineCommandGhost({
     enabled:
       active &&
@@ -399,6 +421,9 @@ export function useCommandCompletion({
         // rather than an extension, so nothing is drawn. Bail out instead of
         // handing back a truthy `text`, which the shell Tab branch would
         // happily accept even though the user was shown nothing.
+        // InputPrompt の getGhostTextLines が補完予告を描くのは、現在のバッファを接頭辞とし、その末尾に文字を追加できる場合だけ。
+        // 補完位置の後ろに文字がある場合や、それ以前に別の行がある場合、newText はバッファを書き換える形になり何も描かれない。
+        // 画面に何も示していないのにシェルの Tab 処理が確定できる真値の text を返さず、ここで抜ける。
         if (!newText.startsWith(buffer.text)) {
           return basePromptCompletion;
         }
@@ -439,6 +464,7 @@ export function useCommandCompletion({
     setVisibleStartIndex(0);
 
     // Generic perfect match detection for non-slash modes or as a fallback
+    // スラッシュ以外のモードや代替処理で使う、汎用の完全一致判定。
     if (completionMode !== CompletionMode.SLASH) {
       if (suggestions.length > 0) {
         const firstSuggestion = suggestions[0];
@@ -473,6 +499,9 @@ export function useCommandCompletion({
    * @param suggestion The suggestion to apply
    * @returns The completed text with the suggestion applied, or null if invalid
    */
+  // 補完範囲を指定候補の値で置き換え、反映後のテキストを返す。
+  // 無効なら null を返す。
+  // 自動補完と自動実行が共用する文字列置換の中心処理。
   const getCompletedText = useCallback(
     (suggestion: Suggestion): string | null => {
       const currentLine = buffer.lines[cursorRow] || '';
@@ -492,15 +521,18 @@ export function useCommandCompletion({
       }
 
       // Apply space padding for slash commands (needed for subcommands like "/chat list")
+      // /chat list のようなサブコマンドに必要な空白を補う。
       let suggestionText = suggestion.insertValue ?? suggestion.value;
       if (completionMode === CompletionMode.SLASH) {
         // Add leading space if completing a subcommand (cursor is after parent command with no space)
+        // 親コマンド直後に空白なしでカーソルがあり、サブコマンドを補完する場合は、先頭に空白を加える。
         if (start === end && start > 1 && currentLine[start - 1] !== ' ') {
           suggestionText = ' ' + suggestionText;
         }
       }
 
       // Build the completed text with proper spacing
+      // 必要な空白を入れて補完後のテキストを組み立てる。
       return (
         currentLine.substring(0, start) +
         suggestionText +
@@ -541,6 +573,8 @@ export function useCommandCompletion({
       }
 
       // Add space padding for Tab completion (auto-execute gets padding from getCompletedText)
+      // Tab 補完に必要な空白を補う。
+      // 自動実行では getCompletedText が空白を加える。
       let suggestionText = suggestion.insertValue ?? suggestion.value;
       if (completionMode === CompletionMode.SLASH) {
         if (
@@ -558,6 +592,8 @@ export function useCommandCompletion({
       // Every accepted completion gets a trailing space, so the cursor lands
       // where the next token goes. The `/` and `\` guards keep directory
       // completions chainable.
+      // 確定した候補には末尾に空白を付け、次のトークンを入力する位置にカーソルを置く。
+      // 末尾のスラッシュやバックスラッシュを判定して、ディレクトリの補完は続けられるようにする。
       if (
         charAfterCompletion !== ' ' &&
         !suggestionText.endsWith('/') &&
@@ -591,6 +627,10 @@ export function useCommandCompletion({
    *   - Progressive hint from argNames: shown whenever input ends with space and argNames exist
    *   - Otherwise: undefined (no hint)
    */
+  // 現在の入力と一致したコマンドから commandArgumentHint を求める。
+  // 固定の argumentHint は、最初の末尾空白があり引数がまだないときだけ表示する。
+  // argNames があれば、入力が空白で終わるたびに次の引数に応じて案内を更新する。
+  // それ以外では undefined で案内を出さない。
   const currentLine = buffer.lines[cursorRow] || '';
   const leafCommand = slashCompletionRange.leafCommand;
 
@@ -599,6 +639,7 @@ export function useCommandCompletion({
     if (!leafCommand) return undefined;
 
     // Find the first space (separating command name from arguments)
+    // コマンド名と引数を隔てる最初の空白を探す。
     const spaceIndex = currentLine.indexOf(' ');
     if (spaceIndex === -1) return undefined;
 
@@ -606,11 +647,15 @@ export function useCommandCompletion({
     const noArgsTyped = currentLine.length === spaceIndex + 1;
 
     // Priority 1: Static argumentHint (only when no args typed yet)
+    // 第1優先は固定の argumentHint。
+    // 引数をまだ入力していない場合だけ使う。
     if (leafCommand.argumentHint && noArgsTyped) {
       return leafCommand.argumentHint;
     }
 
     // Priority 2: Progressive hint from argNames (when input ends with space)
+    // 第2優先は入力の進み具合に応じた argNames 由来の案内。
+    // 入力が空白で終わる場合に使う。
     if (
       leafCommand.argNames &&
       leafCommand.argNames.length > 0 &&

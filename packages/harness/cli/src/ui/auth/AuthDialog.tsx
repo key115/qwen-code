@@ -66,6 +66,7 @@ import {
 
 export interface AuthDoneSelection {
   /** Full model key to activate (and persist) after the dialog closes. */
+  // ダイアログを閉じた後に有効化して保存するモデルの完全なキー。
   readonly modelKey: string;
 }
 
@@ -73,10 +74,13 @@ export interface AuthDialogProps {
   readonly config: Config;
   readonly settings: LoadedSettings;
   /** Whether Esc may dismiss the dialog into the running session. */
+  // Esc でダイアログを閉じ、実行中のセッションに戻れるか。
   readonly canClose: boolean;
   /** Called when the user dismisses the dialog. */
+  // ユーザーがダイアログを閉じたときに呼ぶ。
   readonly onClose: () => void;
   /** Called when a provider or account is connected. */
+  // プロバイダーまたはアカウントを接続したときに呼ぶ。
   readonly onDone: (selection?: AuthDoneSelection) => void;
 }
 
@@ -131,6 +135,7 @@ const STEP_LABELS: Record<SetupStep, string> = {
 };
 
 /** Default budget for the advanced "Enable thinking" toggle. */
+// 詳細設定で思考を有効にしたときに使う既定の予算。
 const ADVANCED_THINKING_BUDGET = 16_384;
 
 const AUTH_TYPE_FOR_PROTOCOL: Record<PresetProtocol, AuthType> = {
@@ -141,6 +146,8 @@ const AUTH_TYPE_FOR_PROTOCOL: Record<PresetProtocol, AuthType> = {
 };
 
 /** Gemini appends its own API version; the other protocols keep it in the URL. */
+// Gemini は API バージョンを自分で付加する。
+// ほかのプロトコルでは URL に残す。
 const BASE_URL_PLACEHOLDER: Record<PresetProtocol, string> = {
   openai: 'https://api.openai.com/v1',
   'openai-responses': 'https://api.openai.com',
@@ -184,6 +191,8 @@ function setupReducer(state: SetupState, action: SetupAction): SetupState {
     // The provider list replaces the selectable candidates; ids that were
     // saved earlier but are absent from this response stay selected and are
     // surfaced through the direct model-ids editor instead.
+    // プロバイダーの一覧で選択候補を入れ替える。
+    // 以前保存した ID が今回の応答になくても選択状態を保ち、モデル ID の直接編集欄に表示する。
     return {
       ...state,
       modelOptions: [...action.ids],
@@ -292,6 +301,7 @@ function invalidUserCustomProviderIds(
 }
 
 /** Model id column width, matching the catalog label layout. */
+// カタログのラベル配置とそろえたモデル ID 列の幅。
 const MODEL_LABEL_COLUMN = 28;
 
 function modelOptionLabel(
@@ -310,6 +320,7 @@ function modelOptionLabel(
 }
 
 /** Qwen Code separates menu options with one blank line. */
+// Qwen Code はメニューの選択肢の間に空行を1行置く。
 function menuRenderer<T>(items: ReadonlyArray<RadioSelectItem<T>>) {
   return (item: RadioSelectItem<T>, { titleColor }: { titleColor: string }) => (
     <Box
@@ -656,6 +667,8 @@ function thinkingPreference(enabled: boolean): {
  * thinking capability, image input and the context window tier. Video/audio/
  * PDF toggles stay presentational until the model contract carries them.
  */
+// Qwen Code の詳細設定のうち、この実装で保存できる思考機能、画像入力、コンテキストウィンドウの大きさを対応付ける。
+// 動画、音声、PDF のスイッチは、モデル側の定義が対応するまでは表示だけに使う。
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -671,6 +684,8 @@ function readModelId(value: unknown): string | undefined {
  * wizard runs. The provider id is derived from protocol + base URL, so a
  * write would otherwise replace the whole entry with only the new models.
  */
+// 同じカスタムエンドポイントに再接続したときは、ウィザードで以前保存したモデルも保つ。
+// プロバイダー ID はプロトコルとベース URL から決まるので、そのまま書くと項目全体が新しいモデルだけに置き換わってしまう。
 function mergeCustomProviderModels(
   existing: { readonly models?: unknown } | undefined,
   entry: ProviderEntry,
@@ -745,6 +760,8 @@ function ProviderSetup({
   const [focusedModelKey, setFocusedModelKey] = useState<string>();
   // Reconnecting a preset starts from its saved entry, like Qwen Code's
   // provider edit flow; custom providers have no stable id until a URL exists.
+  // プリセットへの再接続は、Qwen Code のプロバイダー編集と同様に保存済みの項目から始める。
+  // カスタムプロバイダーは URL が決まるまで一定の ID を持たない。
   const existingProvider =
     preset.group === 'custom' ? undefined : settings.merged.providers?.[preset.id];
   const savedModelIds =
@@ -932,6 +949,8 @@ function ProviderSetup({
   // Saved ids the provider no longer returns are only kept as direct entries
   // when they are not part of the preset catalog. Catalog entries that the
   // provider stopped serving are dropped on submit, matching the wizard.
+  // 保存済みでプロバイダーがもう返さない ID は、プリセットカタログの対象外である場合だけ直接指定として残す。
+  // カタログにあるのに提供されなくなった項目は、ウィザードと同じく送信時に取り除く。
   const extraSelectedIds = selectedModelIds.filter(
     (id) =>
       !state.modelOptions.includes(id) &&
@@ -1019,6 +1038,7 @@ function ProviderSetup({
     { isActive: state.step === 'models' && !state.modelsCustomInput },
   );
   // Match /model: `/` enters the filter, so typing stays free for the list.
+  // /model と同じく、スラッシュで絞り込みに入るため、通常の入力は一覧の操作に使える。
   useKeypress(
     (key) => {
       if (
@@ -1060,6 +1080,7 @@ function ProviderSetup({
       : []),
   ];
   /** Esc always returns to the previous visible step, like Qwen Code. */
+  // Qwen Code と同様に、Esc で必ず直前の表示ステップに戻る。
   const goBackStep = (): void => {
     const index = steps.indexOf(state.step);
     if (index <= 0) {
@@ -1130,6 +1151,8 @@ function ProviderSetup({
   // The inline context-window field owns keys while it is focused; row
   // navigation is handled in its onKeyBeforeInput so arrows cannot get stuck
   // in the text buffer.
+  // インラインのコンテキストウィンドウ入力欄は、フォーカスがある間キーを受け持つ。
+  // 矢印キーがテキストバッファに留まらないよう、行移動はその onKeyBeforeInput で処理する。
   useKeypress(
     (key) => {
       if (state.step !== 'advancedConfig') return false;
@@ -1278,6 +1301,7 @@ function ProviderSetup({
             onSubmit={(value) => {
               // Empty input adopts the placeholder default, matching the
               // visible hint and upstream behavior.
+              // 未入力ならプレースホルダーに示した既定値を使い、画面の案内と元の実装の挙動にそろえる。
               const effective =
                 value.trim() || BASE_URL_PLACEHOLDER[state.protocol];
               dispatch({
@@ -1461,6 +1485,7 @@ function ProviderSetup({
                   .filter(Boolean);
                 // Checked provider models lead, matching the wizard's
                 // "selections + direct ids" merge on submit.
+                // チェック済みのプロバイダーモデルを先に並べ、ウィザードが送信時に選択項目と直接指定の ID を統合する順序に合わせる。
                 const checkedOptionIds = state.modelOptions.filter((id) =>
                   selectedModelSet.has(id),
                 );
@@ -1602,11 +1627,14 @@ function ProviderSetup({
               if (isGenerationModel(value)) {
                 // Legacy selections can be checked off; new selections are
                 // disabled before reaching this handler.
+                // 従来の選択項目はチェックを外せる。
+                // 新たな選択はこのハンドラーに届く前に無効化される。
                 if (selectedModelSet.has(value)) toggleModel(value);
                 return;
               }
               // Activate the highlighted model; keep the rest of the
               // checked set enabled in the provider entry.
+              // 強調中のモデルを有効にし、ほかのチェック済みモデルもプロバイダーの項目で有効なまま保つ。
               const nextSelected = selectedModelSet.has(value)
                 ? orderedSelectedIds
                 : [...orderedSelectedIds, value];
@@ -1865,6 +1893,7 @@ function QoderLogin({
     dispatch({ phase: 'loading-models', error: undefined });
     // The session may have started with another auth type, so the Qoder
     // provider might not exist yet; register it before listing models.
+    // 別の認証方式でセッションを開始していると Qoder プロバイダーがまだ存在しない場合があるため、モデルを列挙する前に登録する。
     const manager = config.getModelProviderManager();
     for (const provider of createQoderProviders(
       config.getSettingsService(),
@@ -1906,6 +1935,7 @@ function QoderLogin({
       const client = createQoderClient({ region });
       // Always run the full device flow: /auth is an explicit sign-in action,
       // so an existing account must not skip the browser step.
+      // /auth は明示的なサインイン操作なので、既存アカウントがあってもブラウザーの手順を省かず、常にデバイス認証を最初から行う。
       const handle = client.api.auth.startDeviceLogin();
       loginRef.current = handle;
       dispatch({ phase: 'waiting', authUrl: handle.authUrl });
@@ -1940,6 +1970,8 @@ function QoderLogin({
       loginRef.current = undefined;
     };
     // Start once on mount; retries go through the error screen.
+    // マウント時に一度だけ開始する。
+    // 再試行はエラー画面から行う。
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -1966,6 +1998,8 @@ function QoderLogin({
               // the anchor still resolves to the shared 'auto' fallback, which
               // the Qoder catalog does not serve, so adopt the catalog default
               // instead of leaving the session unusable.
+              // Esc では明示的に設定したセッションのモデルを維持する。
+              // 設定がなければ参照先は共通の代替値 auto になるが、Qoder のカタログでは提供されないため、セッションで使えるようカタログの既定値を採用する。
               const current = settings.merged.model?.name;
               if (current && current !== 'auto') {
                 onDone();
@@ -2081,6 +2115,9 @@ interface QwenAccountState {
  * model activation. Plus/Pro accounts are connected immediately; other plans
  * stay on a purchase page that polls membership until the window expires.
  */
+// Qwen メンバーシップへのサインインでは、デバイス認証、会員資格の確認、モデルの有効化を行う。
+// Plus と Pro はすぐ接続する。
+// ほかのプランは購入ページに留まり、期限まで会員資格を定期的に問い合わせる。
 function QwenAccountLogin({
   config,
   settings,

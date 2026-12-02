@@ -23,6 +23,7 @@ export type AgentResourceSource = 'user' | 'project' | 'plugin';
 export type AgentEffortValue = Exclude<EffortValue, 'none'>;
 
 /** Recognized agent execution kinds. Semantics per kind are host-owned. */
+// 認識するエージェント実行種別。各種別の具体的な動作はホストが決める。
 export const AGENT_KINDS = ['local', 'remote'] as const;
 export type AgentKind = (typeof AGENT_KINDS)[number];
 
@@ -89,6 +90,7 @@ export type AgentHooks = Record<
 >;
 
 /** Plain, file-backed Agent definition with no CLI runtime dependencies. */
+// ファイルに保存する素のエージェント定義。CLI の実行環境には依存しない。
 export interface AgentResourceDefinition {
   kind: AgentKind;
   name: string;

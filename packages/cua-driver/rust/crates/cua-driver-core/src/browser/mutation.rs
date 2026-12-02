@@ -3,6 +3,13 @@
 //! Public session ids are capability namespaces, not browser identity. Gates
 //! therefore key on process identity plus the real CDP target so two sessions
 //! addressing one tab serialize while independently proven tabs can proceed.
+//!
+//! ブラウザーで対象の状態を変更する際の共通の判定処理。
+//!
+//! 公開セッション ID は権限の名前空間であって、ブラウザーそのものを識別する
+//! ものではない。判定のキーはプロセスの識別情報と実際の CDP ターゲットの
+//! 組にする。同じタブを指定した二つのセッションは順に実行され、
+//! 別のタブであることを個別に確認できた場合は並行して処理できる。
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};

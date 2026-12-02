@@ -339,6 +339,9 @@ class ManagedLockScopeConcurrencyMySqlIT {
     /**
      * The Session-scoped read admission behind action responses: two Sessions
      * on one storage share it, and a fence writer still waits for it.
+     *
+     * アクション応答のためのセッション単位の読み取り受付。同一ストレージ上の2つのセッションが共有
+     * し、フェンスの書き込み側は引き続きこれを待つ。
      */
     @Test
     void sessionScopedReadAdmissionSharesStorageAndHoldsOffTheFence() throws Exception {

@@ -1,4 +1,6 @@
 //! AX action dispatch — the preferred click/interaction path for indexed elements.
+//!
+//! インデックスで指定した要素のクリックや対話操作では、AX アクションの実行を優先する。
 
 use crate::ax::bindings::*;
 use core_foundation::base::{CFEqual, CFRelease, CFRetain, CFTypeRef};
@@ -42,6 +44,21 @@ fn selection_write_result(
 /// become a claimed success. `Ok(None)` permits a pointer alternative only
 /// when no selection write was attempted or the attribute was unsupported.
 /// Any uncertain write stops both the ancestor search and the caller's fallback.
+///
+/// `element_ptr` 自体またはその祖先で最も近いリスト状の要素を
+/// 選択し、`AXSelected` を読み直して書き込み結果を確認する。
+///
+/// Finder などの AppKit コレクションビューは、項目のラベルを操作可能な子（`AXTextField`）として
+/// 公開することが多い。実際に選択できるのは親の `AXRow`。どちらも `AXPress` を公開し
+/// ていない場合があり、Finder は行を押す操作に `kAXErrorCannotComplete` を返すことも
+/// ある。ここでは配送前にその行の `AXSelected` 属性を設定して、意味上の選択を行う。
+///
+/// Finder のアイコン表示は選択可能なファイルを、`AXSelected` 属性を持つ `AXImage` として
+/// 直接公開するので、通常の行に相当するコンテナと併せてこのロールも対象とする。
+/// 代替経路には上限があり、`AXSelected=true` の読み戻しに成功した場合だけ選択成功と
+/// する。それにより、画像やボタンを押す操作が失敗しても成功と誤認しない。`Ok(None)` が
+/// ポインターによる代替操作を許すのは、選択を書き込んでいないか、その属性が未対応の
+/// 場合だけ。書き込み成否が不明なら、祖先の探索も呼び出し元の代替経路もそこで止める。
 pub fn select_nearest_container(element_ptr: usize) -> anyhow::Result<Option<String>> {
     let mut current = element_ptr as AXUIElementRef;
     let mut owns_current = false;
@@ -84,6 +101,10 @@ pub fn select_nearest_container(element_ptr: usize) -> anyhow::Result<Option<Str
 /// mutating it. This is used to verify a coordinate fallback when AppKit
 /// exposes `AXSelected` but refuses to set it directly (notably Finder icon
 /// views).
+///
+/// 最も近いコレクション状の要素の選択状態を、変更せずに読み取る。
+/// Finder のアイコン表示など、AppKit が `AXSelected` を公開していても
+/// 直接設定できない場合に、座標を使った代替操作の結果を検証するために使う。
 pub fn nearest_container_selection_state(element_ptr: usize) -> Option<(String, bool)> {
     let mut current = element_ptr as AXUIElementRef;
     let mut owns_current = false;
@@ -125,6 +146,15 @@ pub fn nearest_container_selection_state(element_ptr: usize) -> Option<(String, 
 /// selection with the target. Keep the target and every selected sibling alive
 /// across delivery so callers can require both the intended target transition
 /// and preservation of the pre-existing selection.
+///
+/// 修飾キーを併用したポインタークリックの状態が落ち着いたあと、
+/// 期待した結果を確認するために保持する選択コンテキスト。
+///
+/// 複数選択の確認には、対象の `AXSelected` ビットを読むだけでは足りない。
+/// AppKit が合成ジェスチャーをまだ処理している間に一時的な選択変化が
+/// 観測される場合があり、修飾キーなしとして処理されると、それまでの選択が
+/// 対象1件に置き換わる。配送中は対象と選択済みの同階層の要素をすべて保持し、
+/// 呼び出し元が対象の状態変化と既存の選択の維持の両方を確認できるようにする。
 pub struct SelectionReadback {
     role: String,
     target: AXUIElementRef,
@@ -162,6 +192,10 @@ impl Drop for SelectionReadback {
 /// Capture the nearest selectable container and its currently-selected peers.
 /// Returns `None` when the platform does not expose a readable selection model;
 /// callers must then leave the action unverifiable instead of inventing proof.
+///
+/// 最も近い選択可能コンテナと、同階層の現在選択されている要素を記録する。
+/// プラットフォームが読み取り可能な選択モデルを公開しない場合は `None` を
+/// 返す。そのとき呼び出し元は証拠を仮定せず、操作結果を検証不能とする。
 pub fn capture_nearest_container_selection(element_ptr: usize) -> Option<SelectionReadback> {
     let mut current = element_ptr as AXUIElementRef;
     let mut owns_current = false;
@@ -231,12 +265,20 @@ fn ensure_ax_enabled(enabled: Option<bool>, action: &str) -> anyhow::Result<()> 
 /// This must be checked immediately before dispatch rather than trusting the
 /// cached snapshot value: foreground delivery can make a menu item live after
 /// it was resolved, while backgrounding can disable it in the other direction.
+///
+/// macOS が無効と報告する AX アクションは拒否する。
+///
+/// キャッシュしたスナップショットの値に頼らず、実行直前に確認する。
+/// 対象解決のあとにウィンドウが最前面に来ればメニュー項目が
+/// 有効になる場合があり、背面に回れば逆に無効になることもある。
 pub fn ensure_ax_action_enabled(element_ptr: usize, action: &str) -> anyhow::Result<()> {
     let enabled = unsafe { copy_bool_attr(element_ptr as AXUIElementRef, "AXEnabled") };
     ensure_ax_enabled(enabled, action)
 }
 
 /// Perform an AX action on a cached element.
+///
+/// キャッシュされた要素に AX アクションを実行する。
 pub fn perform_ax_action(element_ptr: usize, action: &str) -> anyhow::Result<()> {
     let ax_action = map_action(action);
     ensure_ax_action_enabled(element_ptr, ax_action)?;
@@ -325,12 +367,15 @@ mod tests {
 }
 
 /// Set AXFocused=true on an element (for pre-focusing before key press).
+///
+/// 要素に AXFocused=true を設定する。キーを押す前に対象要素へフォーカスする際に使う。
 pub fn focus_element(element_ptr: usize) -> anyhow::Result<()> {
     let err = unsafe { set_bool_attr_true(element_ptr as AXUIElementRef, "AXFocused") };
     if err == kAXErrorSuccess {
         Ok(())
     } else {
         // Focus errors are often benign (element doesn't support focus).
+        // フォーカス非対応の要素もあるため、フォーカス設定のエラーだけでは異常とは限らない。
         tracing::warn!("AXSetAttribute(AXFocused) returned {err}");
         Ok(())
     }
@@ -348,6 +393,16 @@ pub fn focus_element(element_ptr: usize) -> anyhow::Result<()> {
 /// A `false` return is deliberately conservative: an app whose
 /// `AXFocusedUIElement` is unreadable reports not-focused, which at worst costs
 /// one extra re-apply.
+///
+/// `element_ptr` がそのアプリケーションで現在フォーカス中の要素かどうかを返す。
+///
+/// フォアグラウンドのテキスト入力で使う読み取り専用の確認。要素が `AXFocused` への
+/// 書き込みを受理しても、直後に AppKit がウィンドウの記憶していたファーストレスポンダーを
+/// 戻すことがある。書き込み成功だけではフォーカスが維持された証拠にならない。アプリは
+/// 同一要素でも新しい `AXUIElementRef` を返すので、`CFEqual` で同一性を比較する。
+///
+/// `false` は保守的な結果。アプリの `AXFocusedUIElement` を読み取れなければ、
+/// フォーカスされていないものと報告する。その影響は多くても1回余分に設定を試すだけ。
 pub fn is_element_focused(pid: i32, element_ptr: usize) -> bool {
     unsafe {
         let Some(focused) = crate::ax::bindings::focused_element_of_pid(pid) else {
@@ -360,6 +415,8 @@ pub fn is_element_focused(pid: i32, element_ptr: usize) -> bool {
 }
 
 /// Set the AXValue of an element (for dropdowns, text fields, etc.).
+///
+/// ドロップダウンやテキストフィールドなどの要素に AXValue を設定する。
 pub fn set_ax_value(element_ptr: usize, value: &str) -> anyhow::Result<()> {
     let err = unsafe { set_string_attr(element_ptr as AXUIElementRef, "AXValue", value) };
     if err == kAXErrorSuccess {

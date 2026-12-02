@@ -42,8 +42,11 @@ const mocks = vi.hoisted(() => ({
   } as Record<string, unknown>,
   // Runs right after a real networkGit call: a concurrent fetch or branch
   // switch in the user's checkout, for the in-place race regressions.
+  // 実際の networkGit 呼び出しの直後に実行する。
+  // 既存のチェックアウトでの競合を検証するため、ユーザー側のフェッチやブランチ切り替えをこのタイミングで行う。
   afterFetch: null as (() => void) | null,
   // Makes the ignored-file listing throw, for the fail-closed regression.
+  // 無視対象ファイルの一覧取得を失敗させ、その場合に処理を拒否することを確かめる。
   failListings: false,
 }));
 vi.mock('../review/lib/gh.js', async (importOriginal) => ({
@@ -56,6 +59,7 @@ vi.mock('../review/lib/gh.js', async (importOriginal) => ({
   ensureAuthenticated: () => {},
 }));
 // The bare remote is a local path the real matcher cannot read.
+// ベアリポジトリのリモートはローカルパスなので、実際の照合処理では読み取れない。
 vi.mock('../review/lib/remote-match.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../review/lib/remote-match.js')>()),
   matchRemotes: () => ({ matched: ['origin'] }),
@@ -95,6 +99,8 @@ import {
 import type { RefusalCode } from './refusal.js';
 
 /** A refusal with its code: what the skill acts on. */
+// 拒否理由とそのコード。
+// スキルはこのコードに応じて動く。
 const refused = (code: RefusalCode, message: RegExp) =>
   expect.objectContaining({ code, message: expect.stringMatching(message) });
 
@@ -110,6 +116,9 @@ describe('runSync (real git, bare remote)', () => {
   // The runner may have no git identity of its own: a commit the test
   // makes in a repository it configures none for (a submodule's checkout)
   // takes this one, while a repository's own config still wins over it.
+  // テストランナーに Git のユーザー情報が設定されているとは限らない。
+  // テスト側でユーザー情報を設定しないリポジトリ（サブモジュールのチェックアウトなど）でコミットする際は、この設定を使う。
+  // リポジトリに独自設定があればそちらを優先する。
   const gitHome = mkdtempSync(join(tmpdir(), 'autofix-git-'));
   const gitConfig = join(gitHome, 'config');
   writeFileSync(gitConfig, '[user]\n\tname = t\n\temail = t@example.com\n');
@@ -127,6 +136,7 @@ describe('runSync (real git, bare remote)', () => {
     return run(cwd, 'rev-parse', 'HEAD');
   };
   /** Someone else pushes to the PR branch; GitHub moves refs/pull/7/head. */
+  // 別の人が PR のブランチにプッシュし、GitHub が refs/pull/7/head を更新する。
   const pushFromElsewhere = (file: string) => {
     run(repo, 'switch', '-q', 'feat');
     const sha = commitIn(repo, file);
@@ -136,6 +146,8 @@ describe('runSync (real git, bare remote)', () => {
     return sha;
   };
   /** The author rewrites the PR branch: a force-push not built on it. */
+  // 作者が PR ブランチの履歴を書き換える。
+  // 元の先端から派生していないコミットを強制プッシュする。
   const forcePushFromElsewhere = (file: string) => {
     run(repo, 'switch', '-q', '-C', 'rewrite', 'main');
     const sha = commitIn(repo, file);
@@ -284,11 +296,14 @@ describe('runSync (real git, bare remote)', () => {
     });
     expect(runSync(7, false, 'aaaaaaaaaaaa')).toMatchObject({ synced: true });
     // A fire its task queued before a later schedule replaced it.
+    // 後続のスケジュールに置き換わる前に、旧タスクがキューに入れた実行。
     expect(() => runSync(7, false, 'bbbbbbbbbbbb')).toThrow(
       // The refusal names which task to delete, and which one to keep.
+      // 拒否時のメッセージには、削除するタスクと残すタスクを明記する。
       /task bbbbbbbbbbbb no longer drives PR #7's watch; delete the task whose gate has --task bbbbbbbbbbbb, not the one with --task aaaaaaaaaaaa/,
     );
     // Its kept work is not discarded by a round still under way.
+    // 進行中のラウンドは、監視の終了時に残した作業を破棄しない。
     writeState(paths.statePath, {
       ...state,
       ended: { at: '2026-10-25T00:00:00.000Z', reason: 'kept' },
@@ -296,6 +311,8 @@ describe('runSync (real git, bare remote)', () => {
     expect(() => runSync(7, true)).toThrow(/watch was stopped/);
     // Whichever session asks: a stopped watch is no other session's to
     // resume, and the answer says how to get it back.
+    // どのセッションから問い合わせても、停止した監視はほかのセッションのものとして再開できない。
+    // 応答にはその監視を取り戻す方法を示す。
     process.env['QWEN_CODE_SESSION_ID'] = 'session-b';
     expect(() => runSync(7)).toThrow(/Start it again with \/autofix-pr 7/);
   });
@@ -306,16 +323,19 @@ describe('runSync (real git, bare remote)', () => {
     expect(worktreeHead()).toBe(theirs);
     expect(known()).toBe(theirs);
     // The user's own branches are untouched.
+    // ユーザー自身のブランチには手を加えない。
     expect(run(repo, 'rev-parse', 'refs/heads/feat')).toBe(theirs);
     expect(run(repo, 'rev-parse', 'HEAD')).toBe(run(repo, 'rev-parse', 'main'));
   });
 
   it("gives every check its fix pushes back when it adopts someone else's push", () => {
     // The watch pushed `fix`; a check failed on it once.
+    // 監視が `fix` をプッシュし、そのコミットでチェックが一度失敗した。
     const fix = commitIn(paths.worktreePath, 'fix.txt');
     run(paths.worktreePath, 'push', '-q', 'origin', 'HEAD:feat');
     run(remote, 'update-ref', 'refs/pull/7/head', fix);
     // Recorded on the head before the watch's push, counting from none.
+    // 監視がプッシュする直前の先端に記録しており、それまでのプッシュ回数はゼロ。
     const red = {
       identity: 'run:1:2:pull_request:Test',
       check: 'Test',
@@ -329,10 +349,14 @@ describe('runSync (real git, bare remote)', () => {
       failingChecks: [red],
     });
     // Following its own push spends and gives back nothing.
+    // 監視自身のプッシュに追従しても、残り回数は増減しない。
     expect(runSync(7)).toMatchObject({ synced: true, headSha: fix });
     expect(readState(paths.statePath)!.failingChecks).toEqual([red]);
     // Someone else pushes on top: whether or not a round reads it, the
     // check's pushes are back, counted from the watch's latest push.
+    // その上に別の人がプッシュする。
+    // ラウンドがそのプッシュを読んだかどうかにかかわらず、チェックの残り回数が戻る。
+    // 起点は監視自身が最後にプッシュしたコミット。
     run(repo, 'fetch', '-q', 'origin', 'feat');
     run(repo, 'branch', '-f', 'feat', 'FETCH_HEAD');
     const theirs = pushFromElsewhere('theirs.txt');
@@ -357,6 +381,7 @@ describe('runSync (real git, bare remote)', () => {
 
   it('reports the commits a round left unpushed, so the next round does not push them', () => {
     // A turn ended after the fix agent committed and before the push.
+    // 修正エージェントがコミットした後、プッシュする前にターンが終わった。
     commitIn(paths.worktreePath, 'leftover.txt');
     expect(runSync(7)).toEqual({
       synced: true,
@@ -381,6 +406,7 @@ describe('runSync (real git, bare remote)', () => {
       reason: expect.stringContaining('has 2 unpushed commit(s)'),
     });
     // The merge does not pass verification, and the round is discarded.
+    // マージ結果が検証を通らず、そのラウンドは破棄される。
     run(paths.worktreePath, 'merge', '-q', '--no-edit', theirs);
     expect(runSync(7, true)).toMatchObject({
       synced: true,
@@ -424,6 +450,7 @@ describe('runSync (real git, bare remote)', () => {
     expect(known()).toBe(rewritten);
 
     // An attempt made on the old history cannot be pushed onto the new one.
+    // 旧履歴に基づく修正を、新しい履歴にそのままプッシュすることはできない。
     commitIn(paths.worktreePath, 'attempt.txt');
     const again = forcePushFromElsewhere('rewritten-again.txt');
     expect(runSync(7)).toEqual({
@@ -446,6 +473,7 @@ describe('runSync (real git, bare remote)', () => {
 
   it('follows the author rolling back a push the watch made, so the next push cannot restore it', () => {
     // The watch pushed `fix` on top of the PR head.
+    // 監視が PR の先端に `fix` を追加してプッシュした。
     const fix = commitIn(paths.worktreePath, 'fix.txt');
     run(paths.worktreePath, 'push', '-q', 'origin', 'HEAD:feat');
     writeState(paths.statePath, {
@@ -454,6 +482,7 @@ describe('runSync (real git, bare remote)', () => {
       pushedShas: [fix],
     });
     // The author resets the branch back to before it.
+    // 作者がブランチをそのプッシュの前まで戻す。
     run(repo, 'push', '-q', '--force', 'origin', `${featSha}:refs/heads/feat`);
     expect(runSync(7)).toEqual({ synced: true, headSha: featSha, moved: true });
     expect(worktreeHead()).toBe(featSha);
@@ -480,6 +509,7 @@ describe('runSync (real git, bare remote)', () => {
     run(paths.worktreePath, 'init', '-q', 'nested');
     writeFileSync(join(nested, 'n.txt'), 'n');
     // The PR's branch was deleted: nothing to fetch.
+    // PR のブランチは削除済みなので、フェッチできるものはない。
     run(remote, 'update-ref', '-d', 'refs/heads/feat');
     expect(runSync(7, true)).toMatchObject({
       synced: true,
@@ -493,6 +523,7 @@ describe('runSync (real git, bare remote)', () => {
 
   it('with --discard also returns submodules to the commits the PR records', () => {
     // A submodule the PR records, checked out and changed by a round.
+    // PR に記録されたサブモジュールをチェックアウトし、ラウンド内で変更した状態。
     const sub = join(base, 'sub');
     run(base, 'init', '-q', '-b', 'main', sub);
     run(sub, 'config', 'user.email', 't@example.com');
@@ -544,6 +575,8 @@ describe('runSync (real git, bare remote)', () => {
     run(paths.worktreePath, 'push', '-q', 'origin', 'HEAD:feat');
     // Submodule commands refuse the file transport unless told otherwise;
     // a real submodule's remote is https.
+    // 明示的に許可しない限り、サブモジュールのコマンドは file トランスポートを拒否する。
+    // 実際のサブモジュールのリモートは HTTPS を使う。
     run(
       join(paths.worktreePath, 'vendor', 'sub'),
       'config',
@@ -556,6 +589,7 @@ describe('runSync (real git, bare remote)', () => {
       lastKnownHeadSha: withSub,
     });
     // The author bumps the submodule to s2 in a clone of their own.
+    // 作者が自分のクローンでサブモジュールを s2 に更新する。
     const s2 = commitIn(sub, 's2.txt');
     const author = join(base, 'author');
     run(base, 'clone', '-q', '-b', 'feat', remote, author);
@@ -574,6 +608,9 @@ describe('runSync (real git, bare remote)', () => {
     // A bump to a commit the submodule's remote does not have cannot be
     // checked out: the worktree is not clean, and sync says so instead of
     // letting a fix commit the submodule back.
+    // サブモジュールのリモートにないコミットはチェックアウトできない。
+    // 作業ツリーはクリーンではなく、sync はそのことを報告する。
+    // 修正処理が旧コミットへの差し戻しをコミットするのを防ぐためである。
     run(
       author,
       'update-index',
@@ -586,6 +623,9 @@ describe('runSync (real git, bare remote)', () => {
     // The author pushes once more. Discarding cannot check it out either,
     // and says the worktree is still not clean — having adopted the push
     // all the same, which gives a spent check its pushes back.
+    // 作者がもう一度プッシュする。
+    // 作業を破棄してもそのコミットはチェックアウトできず、作業ツリーがまだクリーンでないと報告する。
+    // 一方、プッシュ自体には追従したので、上限に達したチェックは再びプッシュできる。
     const red = {
       identity: 'run:1:2:pull_request:Test',
       check: 'Test',
@@ -616,6 +656,8 @@ describe('runSync (real git, bare remote)', () => {
   it('never recurses into a submodule the worktree has not checked out, whatever submodule.recurse says', () => {
     // The user's own checkout has the submodule; the config is shared by
     // every worktree of the clone, and says to recurse.
+    // ユーザー自身のチェックアウトにはサブモジュールがある。
+    // クローンの全作業ツリーで共有する設定では、サブモジュールを再帰的に処理するよう指定している。
     const sub = join(base, 'sub3');
     run(base, 'init', '-q', '-b', 'main', sub);
     run(sub, 'config', 'user.email', 't@example.com');
@@ -637,17 +679,21 @@ describe('runSync (real git, bare remote)', () => {
     run(repo, 'switch', '-q', 'main');
     run(repo, 'config', 'submodule.recurse', 'true');
     // The worktree follows the head that added it, and discards a round.
+    // 作業ツリーはサブモジュールを追加した先端に追従し、ラウンドの作業を破棄する。
     expect(runSync(7)).toMatchObject({ synced: true, moved: true });
     commitIn(paths.worktreePath, 'attempt.txt');
     expect(runSync(7, true)).toMatchObject({ synced: true, dropped: 1 });
     // A rewritten history is followed the same way.
+    // 履歴が書き換わった場合も同様に追従する。
     forcePushFromElsewhere('rewritten.txt');
     expect(runSync(7)).toMatchObject({ synced: true, moved: true });
     // The worktree stays readable throughout.
+    // この間、作業ツリーは常に読み取れる。
     expect(run(paths.worktreePath, 'status', '--porcelain')).toBe('');
   });
 
   /** A repository of its own, with one commit, for a submodule. */
+  // サブモジュール用に作る、コミットが一つある独立したリポジトリ。
   const repoOf = (name: string): string => {
     const dir = join(base, name);
     run(base, 'init', '-q', '-b', 'main', dir);
@@ -657,9 +703,11 @@ describe('runSync (real git, bare remote)', () => {
     return dir;
   };
   /** Lets submodule commands in `dir` fetch from a local path. */
+  // `dir` 内でサブモジュールのコマンドがローカルパスからフェッチできるようにする。
   const allowFile = (dir: string) =>
     run(dir, 'config', 'protocol.file.allow', 'always');
   /** The author moves a gitlink of the PR branch to `sha`. */
+  // 作者が PR ブランチの gitlink を `sha` に更新する。
   const authorBumps = (path: string, sha: string) => {
     const author = join(base, `author-${sha.slice(0, 7)}`);
     run(base, 'clone', '-q', '-b', 'feat', remote, author);
@@ -713,6 +761,7 @@ describe('runSync (real git, bare remote)', () => {
     allowFile(join(paths.worktreePath, 'outer'));
     allowFile(join(paths.worktreePath, 'outer', 'inner'));
     // outer moves on, and records a newer inner.
+    // 外側のサブモジュールが先に進み、新しい内側のサブモジュールを記録する。
     const i2 = commitIn(inner, 'i2.txt');
     run(join(outer, 'inner'), 'pull', '-q', 'origin', 'main');
     run(outer, 'add', 'inner');
@@ -745,6 +794,7 @@ describe('runSync (real git, bare remote)', () => {
     });
     allowFile(join(paths.worktreePath, 'vendor', 'sub'));
     // The round's fix, while the author bumps the submodule on top.
+    // ラウンドの修正に加えて、その上に作者によるサブモジュールの更新がある。
     commitIn(paths.worktreePath, 'fix.txt');
     const s2 = commitIn(sub, 's2.txt');
     authorBumps('vendor/sub', s2);
@@ -766,6 +816,7 @@ describe('runSync (real git, bare remote)', () => {
   });
 
   /** A submodule at vendor/sub of the PR head, checked out in the worktree. */
+  // PR の先端の vendor/sub にあるサブモジュールを作業ツリーにチェックアウトしてある。
   const checkedOutSub = (name: string) => {
     const sub = repoOf(name);
     const s1 = run(sub, 'rev-parse', 'HEAD');
@@ -817,6 +868,7 @@ describe('runSync (real git, bare remote)', () => {
     expect(runSync(7)).toMatchObject({ moved: true });
     const head = worktreeHead();
     // A round checks the submodules out.
+    // ラウンド内で各サブモジュールをチェックアウトする。
     run(
       paths.worktreePath,
       '-c',
@@ -840,6 +892,7 @@ describe('runSync (real git, bare remote)', () => {
     run(dir, 'config', 'core.worktree', elsewhere);
     authorBumps('vendor/sub', commitIn(sub, 's2.txt'));
     // `--discard` is the path that resets whatever the worktree holds.
+    // `--discard` を指定したときは、作業ツリーの内容にかかわらずリセットする。
     expect(runSync(7, true)).toMatchObject({ synced: false, moved: true });
     expect(readdirSync(elsewhere)).toEqual([]);
     run(gitDir, 'config', '--unset', 'core.worktree');
@@ -857,6 +910,8 @@ describe('runSync (real git, bare remote)', () => {
   it('leaves alone a submodule that resolves outside the worktree', () => {
     // Git 2.45.1 and later refuse to list it at all; older ones list it,
     // and the helper skips it.
+    // Git 2.45.1 以降は一覧への表示自体を拒否する。
+    // 古いバージョンでは表示されるので、ヘルパー側で読み飛ばす。
     const { sub, s1, dir } = checkedOutSub('osub');
     const gitDir = run(dir, 'rev-parse', '--absolute-git-dir');
     const outside = join(base, 'outside-sub');
@@ -915,12 +970,14 @@ describe('runSync (real git, bare remote)', () => {
     expect(runSync(7)).toMatchObject({ synced: false, moved: false });
     expect(run(dir, 'rev-parse', 'HEAD')).toBe(own);
     // Discarding takes it back to what the PR records.
+    // 作業を破棄すると、サブモジュールは PR に記録された状態に戻る。
     expect(runSync(7, true)).toMatchObject({ synced: true });
     expect(run(dir, 'rev-parse', 'HEAD')).toBe(s1);
   });
 
   it('with --discard does not throw on a worktree git cannot read', () => {
     // A submodule whose gitfile points nowhere: git status fails.
+    // サブモジュールの gitfile の参照先が存在しないため、git status が失敗する。
     run(
       paths.worktreePath,
       'update-index',
@@ -958,6 +1015,7 @@ describe('runSync (real git, bare remote)', () => {
 
   it('with --discard quits a rebase a fix left stopped on a conflict', () => {
     // `git pull` under the user's pull.rebase=true stops on a conflict.
+    // ユーザーが pull.rebase=true を設定していると、`git pull` は競合箇所で停止する。
     run(repo, 'switch', '-q', '-c', 'upstream', featSha);
     writeFileSync(join(repo, 'clash.txt'), 'theirs');
     run(repo, 'add', 'clash.txt');
@@ -1026,6 +1084,9 @@ describe('runSync (real git, bare remote)', () => {
     // The watch's branch checked out in another worktree: git refuses to
     // check it out twice. The worktree cannot be cleaned (the round stops),
     // and a refusal of `discard` would only ask for the same again.
+    // 監視用ブランチは別の作業ツリーでチェックアウトされている。
+    // Git は二重のチェックアウトを拒否するため、作業ツリーをクリーンにできず、ラウンドは停止する。
+    // ここで `discard` を拒否しても同じ操作をもう一度求めるだけになる。
     run(repo, 'worktree', 'add', '-q', join(base, 'other-wt'), paths.branch);
     expect(runSync(7, true)).toEqual({
       synced: false,
@@ -1037,6 +1098,8 @@ describe('runSync (real git, bare remote)', () => {
     });
     // The cleanup it names last could not delete the branch either: the
     // reason does not send the user there first.
+    // 最後に案内する cleanup でもブランチは削除できない。
+    // 拒否理由では最初の対応として cleanup を勧めない。
     expect(runSync(7, true).reason).not.toMatch(/cleanup 7 --force/);
   });
 
@@ -1047,6 +1110,12 @@ describe('runSync (real git, bare remote)', () => {
   // clone, let the next round through, wherever the holder is: its path
   // quoted, spaces, quotes and a newline in it are one argument. POSIX shell
   // syntax, run by `sh`.
+  // ブランチを解放する方法は、どの作業ツリーが保持しているかによる。
+  // `git worktree remove` はロックされた作業ツリーや `.git` が消えた作業ツリーを拒否する。
+  // `git worktree prune` は古い登録を削除するが、ロックされた登録は残す。
+  // 理由に示した Git コマンドをクローンの外から表示どおりに実行すれば、保持者の場所にかかわらず次のラウンドに進める。
+  // パスは引用するので、空白、引用符、改行を含んでも一つの引数になる。
+  // POSIX シェルの構文を `sh` で実行する。
   const holders: Array<[string, (holder: string) => void, RegExp, RegExp]> = [
     ['a checkout', () => {}, /\. Switch that checkout/, /worktree prune/],
     [
@@ -1119,6 +1188,7 @@ describe('runSync (real git, bare remote)', () => {
   it('with --discard asks only for a switch of the clone checkout that holds the branch', () => {
     run(paths.worktreePath, 'switch', '-q', '-c', 'fix/ci');
     // git removes no main worktree: switching it is all there is.
+    // Git はメインの作業ツリーを削除できないため、そこでブランチを切り替えるしかない。
     run(repo, 'switch', '-q', paths.branch);
     const { synced, reason } = runSync(7, true);
     expect(synced).toBe(false);
@@ -1133,6 +1203,8 @@ describe('runSync (real git, bare remote)', () => {
   it('with --discard sends to cleanup a switch git refuses for no other checkout', () => {
     run(paths.worktreePath, 'switch', '-q', '-c', 'fix/ci');
     // A lock git left behind stops the switch; no worktree holds the branch.
+    // Git が残したロックがあるので切り替えられない。
+    // ブランチを保持している作業ツリーはない。
     writeFileSync(
       run(
         paths.worktreePath,
@@ -1162,6 +1234,7 @@ describe('runSync (real git, bare remote)', () => {
       `refs/heads/${paths.branch}`,
     );
     // The other branch keeps its commit; the watch's branch is untouched.
+    // もう一方のブランチにはそのコミットが残り、監視用ブランチの内容は変わらない。
     expect(run(repo, 'rev-parse', 'fix/ci')).toBe(theirs);
     expect(worktreeHead()).toBe(featSha);
   });
@@ -1181,6 +1254,7 @@ describe('runSync (real git, bare remote)', () => {
   describe('in place', () => {
     let other: string;
     /** Someone else pushes to the PR branch, from a checkout of their own. */
+    // 別の人が自分のチェックアウトから PR のブランチにプッシュする。
     const pushFromOther = (file: string) => {
       const sha = commitIn(other, file);
       run(other, 'push', '-q', 'origin', 'feat');
@@ -1190,6 +1264,7 @@ describe('runSync (real git, bare remote)', () => {
 
     beforeEach(() => {
       // Turn the fixture's watch into an in-place one on repo itself.
+      // テスト用の監視を、repo 自体の既存のチェックアウトで動く監視に切り替える。
       run(repo, 'worktree', 'remove', '--force', paths.worktreePath);
       run(repo, 'branch', '-D', paths.branch);
       run(repo, 'switch', '-q', 'feat');
@@ -1226,6 +1301,7 @@ describe('runSync (real git, bare remote)', () => {
       expect(outcome.reason).toMatch(/commit or stash/);
       expect(outcome.reason).not.toMatch(/--discard/);
       // The branch did not move, and the dirty file survived.
+      // ブランチの先端は移動せず、未コミットの変更があるファイルも残った。
       expect(run(repo, 'rev-parse', 'HEAD')).toBe(featSha);
       expect(existsSync(join(repo, 'dirty.txt'))).toBe(true);
     });
@@ -1259,6 +1335,8 @@ describe('runSync (real git, bare remote)', () => {
       pushFromOther('theirs.txt');
       expect(runSync(7)).toMatchObject({ synced: false, action: 'merge' });
       // Nothing moved: the merge is the round's to make, attended.
+      // どちらの先端も移動していない。
+      // マージは人が立ち会うラウンドで行う。
       expect(run(repo, 'rev-parse', 'HEAD')).not.toBe(known());
     });
 
@@ -1269,6 +1347,7 @@ describe('runSync (real git, bare remote)', () => {
     });
 
     /** A submodule the PR records, checked out in the user's checkout. */
+    // PR に記録されたサブモジュールを、ユーザーのチェックアウトで展開してある。
     const withSubmodule = () => {
       const sub = join(base, 'sub-ip');
       run(base, 'init', '-q', '-b', 'main', sub);
@@ -1300,6 +1379,7 @@ describe('runSync (real git, bare remote)', () => {
         lastKnownHeadSha: withSub,
       });
       // The author bumps the submodule to s2 in a clone of their own.
+      // 作者が自分のクローンでサブモジュールを s2 に更新する。
       const s2 = commitIn(sub, 's2.txt');
       const author = join(base, 'author-ip');
       run(base, 'clone', '-q', '-b', 'feat', remote, author);
@@ -1337,6 +1417,8 @@ describe('runSync (real git, bare remote)', () => {
       const { inSub } = withSubmodule();
       // The recorded commit exists only in the author's clone: the
       // submodule's own remote can never serve it, and nothing is dirty.
+      // 記録されたコミットは作者のクローンにしかない。
+      // サブモジュールのリモートからは取得できないが、未コミットの変更はない。
       run(inSub, 'remote', 'set-url', 'origin', join(base, 'no-such-remote'));
       const outcome = runSync(7);
       expect(outcome).toMatchObject({ synced: false, moved: true });
@@ -1348,6 +1430,7 @@ describe('runSync (real git, bare remote)', () => {
       writeFileSync(join(repo, 'secret.env'), 'LOCAL_WORK=do-not-delete');
       writeFileSync(join(repo, '.git', 'info', 'exclude'), 'secret.env\n');
       // The PR head starts tracking secret.env.
+      // PR の先端で新たに secret.env を追跡する。
       const author = join(base, 'author-ign');
       run(base, 'clone', '-q', remote, author);
       run(author, 'config', 'user.email', 'a@example.com');
@@ -1364,6 +1447,7 @@ describe('runSync (real git, bare remote)', () => {
       expect(outcome.reason).toMatch(/secret\.env/);
       expect(outcome.reason).toMatch(/ignored/);
       // The user's bytes and the branch tip both survive.
+      // ユーザーのファイル内容とブランチの先端が両方とも保たれる。
       expect(readFileSync(join(repo, 'secret.env'), 'utf8')).toBe(
         'LOCAL_WORK=do-not-delete',
       );
@@ -1376,6 +1460,8 @@ describe('runSync (real git, bare remote)', () => {
       // The user's ignored file inside the checked-out submodule. A
       // submodule's .git is a gitfile: its exclude lives in the git
       // directory it names.
+      // チェックアウト済みのサブモジュール内にある、ユーザーの無視対象ファイル。
+      // サブモジュールの .git は gitfile なので、exclude は参照先の Git ディレクトリにある。
       writeFileSync(
         join(inSub, 'secret.env'),
         'SUBMODULE_LOCAL_WORK=do-not-delete',
@@ -1385,6 +1471,7 @@ describe('runSync (real git, bare remote)', () => {
       writeFileSync(join(subGitDir, 'info', 'exclude'), 'secret.env\n');
       // A further submodule commit that starts tracking secret.env, bumped
       // by the PR head.
+      // 次のサブモジュールのコミットで secret.env を新たに追跡し、PR の先端がそのコミットを指す。
       const sub = join(base, 'sub-ip');
       writeFileSync(join(sub, 'secret.env'), 'REMOTE_BYTES=1');
       run(sub, 'add', 'secret.env');
@@ -1404,6 +1491,7 @@ describe('runSync (real git, bare remote)', () => {
       expect(outcome).toMatchObject({ synced: false, moved: true });
       expect(outcome.reason).toMatch(/vendor\/sub: secret\.env/);
       // The user's bytes and the submodule tip both survive.
+      // ユーザーのファイル内容とサブモジュールの先端が両方とも保たれる。
       expect(readFileSync(join(inSub, 'secret.env'), 'utf8')).toBe(
         'SUBMODULE_LOCAL_WORK=do-not-delete',
       );
@@ -1411,6 +1499,7 @@ describe('runSync (real git, bare remote)', () => {
     });
 
     /** Bumps the PR head's gitlink to a submodule commit tracking `files`. */
+    // PR の先端の gitlink を、`files` を追跡しているサブモジュールのコミットに更新する。
     const bumpSubmoduleTo = (files: Record<string, string>) => {
       const sub = join(base, 'sub-ip');
       for (const [name, content] of Object.entries(files)) {
@@ -1434,6 +1523,7 @@ describe('runSync (real git, bare remote)', () => {
     };
 
     /** Ignores `pattern` inside the checked-out submodule. */
+    // チェックアウト済みサブモジュール内で `pattern` を無視する。
     const ignoreInSubmodule = (inSub: string, pattern: string) => {
       const subGitDir = run(inSub, 'rev-parse', '--absolute-git-dir');
       mkdirSync(join(subGitDir, 'info'), { recursive: true });
@@ -1482,6 +1572,8 @@ describe('runSync (real git, bare remote)', () => {
       bumpSubmoduleTo({ 'secret.env': 'REMOTE_BYTES=1' });
       // A failed enumeration (e.g. a listing past the command buffer) must
       // refuse the reset, not read as "no ignored files".
+      // 一覧を取得できなければリセットを拒否する必要がある。
+      // コマンドのバッファ上限を超えた場合などに、失敗を「無視対象ファイルなし」と解釈してはいけない。
       mocks.failListings = true;
       const outcome = runSync(7);
       expect(outcome).toMatchObject({ synced: false, moved: true });
@@ -1496,6 +1588,8 @@ describe('runSync (real git, bare remote)', () => {
       const { s1, inSub } = withSubmodule();
       // Git's own view of a case-insensitive filesystem: differently cased
       // names identify the same path, so the guard must fold case too.
+      // 大文字と小文字を区別しないファイルシステムでは、Git は大小文字だけが異なる名前を同じパスとして扱う。
+      // 判定時にも同じように大小文字の差を吸収する必要がある。
       run(inSub, 'config', 'core.ignorecase', 'true');
       writeFileSync(
         join(inSub, 'CaseSecret.env'),
@@ -1516,6 +1610,9 @@ describe('runSync (real git, bare remote)', () => {
     // files. Probe the tmpdir the fixtures live on: on a case-insensitive
     // filesystem git sets core.ignorecase itself, the guard rightly
     // refuses, and only the refusal case above applies.
+    // 二つの名前が共存するテストには、大小文字が異なる名前を別のファイルとして扱う環境が必要。
+    // テストデータを置く一時ディレクトリで調べる。
+    // 大小文字を区別しない環境では Git が core.ignorecase を自動設定し、判定は正しく処理を拒否するため、上の拒否ケースだけが該当する。
     const caseSensitiveTmp = (() => {
       const dir = mkdtempSync(join(tmpdir(), 'autofix-case-probe-'));
       try {
@@ -1533,6 +1630,8 @@ describe('runSync (real git, bare remote)', () => {
         const { inSub } = withSubmodule();
         // Default core.ignorecase on a case-sensitive filesystem: the two
         // names are different files, and the alignment must still proceed.
+        // 大小文字を区別するファイルシステムで core.ignorecase を既定値にすると、二つの名前は別のファイルを指す。
+        // この場合は引き続きサブモジュールを合わせられる必要がある。
         writeFileSync(
           join(inSub, 'CaseSecret.env'),
           'CASE_COLLISION_USER_BYTES=keep',
@@ -1554,6 +1653,8 @@ describe('runSync (real git, bare remote)', () => {
       // A descendant of the PR head on another remote branch: an
       // interleaved fetch of it would fast-forward the user's branch to
       // the wrong commit if sync read the shared FETCH_HEAD.
+      // 別のリモートブランチにある、PR の先端の子孫コミット。
+      // 並行するフェッチがそれを取得したとき、sync が共有の FETCH_HEAD を読んでいれば、ユーザーのブランチを誤ったコミットに早送りしてしまう。
       run(repo, 'switch', '-q', '-c', 'extra');
       const wrong = commitIn(repo, 'extra.txt');
       run(repo, 'push', '-q', 'origin', 'extra');
@@ -1581,6 +1682,7 @@ describe('runSync (real git, bare remote)', () => {
         refused('worktree_dirty', /branch main checked out/),
       );
       // Neither branch advanced.
+      // どちらのブランチも先に進んでいない。
       expect(run(repo, 'rev-parse', 'feat')).toBe(featSha);
       expect(run(repo, 'rev-parse', 'main')).toBe(mainBefore);
       expect(known()).toBe(featSha);
@@ -1604,6 +1706,7 @@ describe('runSync (real git, bare remote)', () => {
 
       expect(() => runSync(7)).toThrow(/tracked by git/);
       // Checkout was not fast-forwarded and the forged file never landed.
+      // チェックアウトは早送りされず、偽のファイルも取り込まれなかった。
       expect(run(repo, 'rev-parse', 'HEAD')).toBe(featSha);
       expect(
         existsSync(join(repo, '.qwen', 'tmp', 'autofix-pr-7-gate.json')),

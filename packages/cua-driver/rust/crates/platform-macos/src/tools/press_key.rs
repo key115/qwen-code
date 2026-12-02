@@ -64,6 +64,10 @@ fn validate_post_target(pid: i32) -> anyhow::Result<()> {
     // call proves only that the request was accepted for posting, not that the
     // target consumed it. Reject the one positive pre-post failure oracle macOS
     // exposes: a process that no longer exists. EPERM still proves liveness.
+    // SLEventPostToPid と CGEventPostToPid はどちらも戻り値がない。呼び出し
+    // が成功しても送信要求を受け付けたことしか分からず、対象が処理したこと
+    // は確認できない。macOS で送信前に失敗を確定できるのは、プロセスがすでに
+    // 存在しない場合なので、これを拒否する。EPERM ならプロセスはまだ存在する。
     let status = unsafe { libc::kill(pid, 0) };
     if status == 0 {
         return Ok(());
@@ -110,6 +114,9 @@ fn dispatch_with_ax_oracle(
     // Native controls normally publish their new value/selection on the next
     // run-loop turn. Keep this bounded and reuse the exact retained element so
     // a focus move cannot become false confirmation from a different control.
+    // ネイティブコントロールは通常、新しい値や選択状態をランループの次の反復で
+    // 公開する。待機に上限を設け、参照を保持した同じ要素を再利用する。これにより、
+    // フォーカスが移った後に別のコントロールの状態を成功の裏付けと取り違えない。
     if before.is_some() {
         std::thread::sleep(std::time::Duration::from_millis(60));
     }
@@ -271,6 +278,7 @@ impl Tool for PressKeyTool {
         };
         let mut modifiers: Vec<String> = args.str_array("modifiers");
         // Surface 6: element_token / element_index precedence resolution.
+        // Surface 6 における element_token と element_index の優先順位の解決。
         let element_token_arg = args.opt_str("element_token");
         let window_id_arg = args.opt_u64("window_id").map(|v| v as u32);
         let element_index_arg = args.opt_u64("element_index").map(|v| v as usize);
@@ -301,6 +309,8 @@ impl Tool for PressKeyTool {
         }
 
         // Remap "+" / "plus" → "=" + Shift (same physical key on US layout).
+        // 「+」または「plus」は、米国配列で同じ物理キーを
+        // 使う「=」と Shift の組み合わせに変換する。
         let key = if key_raw == "+" || key_raw == "plus" {
             if !modifiers.iter().any(|m| m.eq_ignore_ascii_case("shift")) {
                 modifiers.push("shift".to_string());
@@ -313,12 +323,17 @@ impl Tool for PressKeyTool {
         // delivery_mode gates the raise: background (default) never fronts the
         // window (auth-envelope post, even with window_id); foreground is the
         // explicit guarded HID rung. Matches click/type_text/hotkey.
+        // 前面に出すかどうかは delivery_mode で決まる。既定の background は window_id を
+        // 指定しても認証用エンベロープで送るだけで、対象を前面に出さない。foreground は
+        // ガード付き HID を明示的に選ぶ経路であり、click、type_text、hotkey と同様である。
         let delivery_mode = super::DeliveryMode::parse(args.opt_str("delivery_mode").as_deref());
         let fg = delivery_mode.is_foreground();
 
         // Argument-shape errors are reported before any gating or retained
         // lookups: a malformed call must fail the same way regardless of
         // background-target state.
+        // 対象の条件判定や保持済み要素の検索に入る前に、引数の形式エラーを報告する。
+        // 不正な呼び出しはバックグラウンドの対象の状態にかかわらず、同じ結果で失敗する必要がある。
         let px = args.get("x").and_then(|v| v.as_f64());
         let py = args.get("y").and_then(|v| v.as_f64());
         if px.is_some() && py.is_some() && element_index.is_some() {
@@ -333,6 +348,10 @@ impl Tool for PressKeyTool {
         // Retain out of the cache so a concurrent get_window_state can't free
         // the element before the suppressed focus below dereferences it
         // (use-after-free → daemon crash). Guard lives to method end.
+        // 事前にフォーカスを移す要素が指定された場合、抑制用のクロージャーの外でそのポインターを
+        // 解決する。抑制が必要なのは focus_element() の書き込みで、キャッシュの検索には不要。
+        // 後続のフォーカス処理が参照する前に、並行する get_window_state が要素を解放するとデーモンが
+        // クラッシュするため、キャッシュから取り出した参照をガードでメソッド終了まで保持する。
         let pre_focus_guard = if let (Some(idx), Some(wid)) = (element_index, window_id) {
             match element_cache.get_element_retained(pid, wid, idx) {
                 Some(guard) => Some(guard),
@@ -354,6 +373,12 @@ impl Tool for PressKeyTool {
         // destination, proven element ancestry) BEFORE anything is sent —
         // including the px focus click. delivery_mode:"foreground" stays the
         // caller's explicit last resort and is not gated here.
+        // バックグラウンド入力で配送先を確認する（macOS バックグラウンド入力 v1）。
+        // ウィンドウ宛てに指定したキーも実際にはプロセス単位で送信する。座標指定の
+        // フォーカス用クリックを含めて何かを送る前に、対象が現在の AXWindows に属し、
+        // 最小化も非表示もされておらず、同じ PID に競合するキー入力先がなく、要素が
+        // 対象ウィンドウの配下にあることを確認する。delivery_mode が「foreground」の
+        // ときは呼び出し元が明示的に選ぶ最後の手段なので、この判定の対象外となる。
         let _mutation_lease = if !fg {
             if let Some(wid) = window_id {
                 match super::gate_background_window_action(
@@ -377,6 +402,10 @@ impl Tool for PressKeyTool {
         // px form: pixel-click to focus, then the key goes to the focused element.
         // Reuses click's translation + delivery_mode; after it, deliver via the
         // plain background path (the focus-click already handled fronting if fg).
+        // ピクセル座標を指定した場合はその位置をクリックしてフォーカスを移し、キーを
+        // フォーカス先の要素に送る。click の座標変換と delivery_mode を再利用し、
+        // その後の送信には通常のバックグラウンド経路を使う。フォアグラウンド指定なら、
+        // フォーカス用クリックの時点ですでに対象を前面に出している。
         let px_focus = {
             if let (Some(cx), Some(cy)) = (px, py) {
                 let from_zoom = args
@@ -413,6 +442,13 @@ impl Tool for PressKeyTool {
         // The AX focus_element() pre-write also runs inside the closure
         // so any reflex activations it triggers are caught by both the
         // wildcard snapshot suppressor and the targeted FocusGuard lease.
+        // フォーカス変化の抑制（Swift の WindowChangeDetector と FocusGuard）。単一のキーでも
+        // 入力候補が開いたり（検索欄で Return を押すと結果のポップオーバーが表示される）、
+        // メニューショートカットでウィンドウが開いたりする。hotkey と同じ方法で処理を囲む。
+        //
+        // AX の focus_element() による事前の書き込みもクロージャー内で行う。
+        // これをきっかけとしたアクティブ化は、対象を限定しないスナップショットで
+        // の抑制と対象別の FocusGuard リースの両方で捉える。
         let prior_front = apps::frontmost_pid();
         let foreground = fg && window_id.is_some();
         let snapshot = if foreground {
@@ -428,6 +464,8 @@ impl Tool for PressKeyTool {
             || async move {
                 // Pre-focus the element under suppression so its
                 // side-effects are captured by the snapshot + lease.
+                // スナップショットとリースで副作用を捉えられるよう、
+                // 抑制処理の中で事前に要素へフォーカスを移す。
                 if let Some(element_ptr) = pre_focus_ptr {
                     let _ = tokio::task::spawn_blocking(move || {
                         crate::input::ax_actions::focus_element(element_ptr)
@@ -444,6 +482,11 @@ impl Tool for PressKeyTool {
                     // silently discard them even while frontmost; the guarded HID route
                     // is accepted by both. Skipped when px-focus already handled the
                     // target-specific foreground transition.
+                    // フォアグラウンド経路では、物理 HID のキー押下と解放を送る間、
+                    // 指定されたウィンドウを最前面に保ってから元に戻す。認証用エンベロープが
+                    // ない PID 宛てイベントは NSMenu には届いても、Chromium や Electron は最前面でも
+                    // 黙って破棄する場合がある。ガード付き HID の経路は両方に受け付けられる。
+                    // ピクセル座標指定のフォーカス処理ですでに対象を前面に出した場合は、この処理を省く。
                     if fg && !px_focus {
                         let wid = window_id.ok_or_else(|| {
                             anyhow::anyhow!(
@@ -459,6 +502,8 @@ impl Tool for PressKeyTool {
                                     // repeat the best-effort AX focus write inside
                                     // the guarded foreground interval immediately
                                     // before the physical key transition.
+                                    // アクティブ化でファーストレスポンダーが変わる場合がある。フォアグラウンドをガードして
+                                    // いる間、物理キーの状態を変える直前にもう一度、可能な範囲で AX フォーカスを書き込む。
                                     if let Some(element_ptr) = pre_focus_ptr {
                                         let _ =
                                             crate::input::ax_actions::focus_element(element_ptr);
@@ -469,11 +514,15 @@ impl Tool for PressKeyTool {
                                         // Standalone keys retain their native flags (notably
                                         // CapsLock's AlphaShift); remote forwarding also
                                         // requires the original bare event sequence.
+                                        // 単独のキーは元のフラグを保持する。特に CapsLock の AlphaShift が
+                                        // 該当する。リモート転送には元のままのイベント列も必要である。
                                         crate::input::keyboard::press_key_bare_global(&key, &m)
                                     } else {
                                         // Preconstructed bare base-key events do not inherit
                                         // modifiers posted later. Native apps need explicit
                                         // flags as well as the physical modifier transitions.
+                                        // あらかじめ作成した基本キーのイベントには、後から送った修飾キーの状態は引き継がれない。
+                                        // ネイティブアプリには修飾キーの物理的な押下・解放に加え、明示的なフラグも必要となる。
                                         crate::input::keyboard::press_key_global(&key, &m)
                                     }
                                 },
@@ -481,6 +530,7 @@ impl Tool for PressKeyTool {
                         });
                     }
                     // background (default): auth-envelope post, no raise.
+                    // 既定の background では認証用エンベロープで送信し、ウィンドウを前面に出さない。
                     dispatch_with_ax_oracle(pid, window_id, pre_focus_ptr, || {
                         if !fg {
                             if let Some(wid) = window_id {

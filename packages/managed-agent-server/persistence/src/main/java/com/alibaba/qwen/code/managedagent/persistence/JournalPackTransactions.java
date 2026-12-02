@@ -42,6 +42,18 @@ import java.util.Map;
  * PUT, so a build that crashes after the PUT but before publication still leaves a row that
  * {@link #collectOrphans(long)} can reclaim. Publication then advances the head watermark and marks
  * the pack PUBLISHED in one atomic transaction, so a covered range is never left unreadable.
+ *
+ * ジャーナルパックの公開と回収を一括してコミットする SQL トランザクション境界（S1b）。Spring
+ * の自己呼び出しでコミット境界が失われないよう、これらの処理を独立した Bean に置く。
+ * JdbcJournalPacks の sweep は this 経由で自身のメソッドを呼び、プロキシを通らない。
+ * そこに @Transactional を付けても適用されず、各文が自動コミットされる。ここでは
+ * TransactionTemplate で境界を明示し、Bean の生成方法や呼び出し方によらず全体をコミットまたは
+ * ロールバックする。OSS オブジェクトの構築と PUT は JdbcJournalPacks が SQL トランザクションの外
+ * で行う。トランザクションの対象はカタログとウォーターマークへの書き込みだけである。
+ * オブジェクトの PUT より前に、BUILDING のカタログ行を REQUIRES_NEW トランザクションでコミット
+ * する。PUT 後、公開前に構築処理が異常終了しても、collectOrphans が回収できる行が残る。
+ * 公開時は一つのトランザクションでヘッドのウォーターマークを進め、パックを PUBLISHED
+ * にするため、対象範囲が読めなくなる隙間は生じない。
  */
 @Service
 public class JournalPackTransactions {
@@ -67,13 +79,17 @@ public class JournalPackTransactions {
         this(jdbc, objects.getIfAvailable());
     }
 
-    /** Commits the BUILDING catalog row on its own, before the object PUT. */
+    /** Commits the BUILDING catalog row on its own, before the object PUT.
+     * オブジェクトの PUT に先立ち、BUILDING のカタログ行を単独でコミットする。
+     */
     public void insertBuilding(String packId, String tenant, String workspace,
             String session, long from, long through, String objectKey, long byteLength,
             String objectSha, long now, String builderId, long reclaimCutoff) {
         transactions.executeWithoutResult(status -> {
             requireActiveSession(tenant, session);
             // Expiry releases the range, not the old key: its single PUT may still land later.
+            // 期限切れで解放されるのは範囲である。以前のキーへの一度限りの PUT が遅れて完了する可能性が
+            // あるため、そのキーは解放しない。
             jdbc.update("UPDATE ma_journal_pack SET state = 'RETIRED', gmt_modified = ?"
                             + " WHERE tenant_id = ? AND session_id = ? AND active_from_revision = ?"
                             + " AND state = 'BUILDING' AND gmt_modified <= ?",
@@ -88,7 +104,7 @@ public class JournalPackTransactions {
         });
     }
 
-    /** Records closure independently, including for an already retired attempt. */
+    /** Records closure independently, including for an already retired attempt. （すでに廃止した試行も含め、終了した事実を独立して記録する。） */
     public void markPutClosed(String packId, String tenant, String session,
             String objectKey) {
         transactions.executeWithoutResult(status -> {
@@ -100,7 +116,7 @@ public class JournalPackTransactions {
         });
     }
 
-    /** A failed attempt never retires a different builder or a published pack. */
+    /** A failed attempt never retires a different builder or a published pack. （ある試行が失敗しても、別のビルダーや公開済みのパックは廃止しない。） */
     public void retireBuilding(String packId, String tenant, String session) {
         transactions.executeWithoutResult(status -> {
             ToolPublicationRetentionStore.lockSessionHeadWithoutGuard(jdbc, tenant, session);
@@ -111,7 +127,9 @@ public class JournalPackTransactions {
         });
     }
 
-    /** Atomically verifies, advances the head watermark and publishes the pack + manifest. */
+    /** Atomically verifies, advances the head watermark and publishes the pack + manifest.
+     * 検証、ヘッドのウォーターマーク更新、パックとマニフェストの公開をアトミックに行う。
+     */
     public void publish(String packId, String tenant, String workspace,
             String session, long from, long through, byte[] manifest) {
         String manifestId = "manifest-" + packId;
@@ -119,6 +137,7 @@ public class JournalPackTransactions {
         transactions.executeWithoutResult(status -> {
             requireActiveSession(tenant, session);
             // Root -> head -> pack -> resource, matching retirement and eviction.
+            // 廃止・退避時と同じく、ルート → ヘッド → パック → リソースの順で取得する。
             int verified = jdbc.update("UPDATE ma_journal_pack SET state = 'VERIFIED',"
                             + " gmt_modified = ? WHERE pack_id = ?"
                             + " AND tenant_id = ? AND workspace_id = ? AND session_id = ?"
@@ -166,7 +185,10 @@ public class JournalPackTransactions {
         });
     }
 
-    /** Marks a covered pack EVICTED and nulls its SQL blobs in the same short transaction. */
+    /** Marks a covered pack EVICTED and nulls its SQL blobs in the same short transaction.
+     * 対象範囲がカバー済みのパックを EVICTED にし、同じ短いトランザクションで SQL の BLOB を NULL
+     * にする。
+     */
     public int deleteCoveredBlobs(long cutoff) {
         List<Map<String, Object>> packs = jdbc.queryForList(
                 "SELECT pack_id, tenant_id, session_id FROM ma_journal_pack WHERE"
@@ -182,6 +204,10 @@ public class JournalPackTransactions {
                 // recheck leaves aged sealed-head packs PUBLISHED forever, and 32 of them
                 // stall the global LIMIT 32 window fleet-wide. Coverage is proven by the
                 // packed-through-revision comparison below, for any head state.
+                // 書き込みリースの合間の通常状態は SEALED である。再確認を ACTIVE に限ると、ヘッドが SEALED
+                // の古いパックは PUBLISHED のまま残り、32 件で全体の LIMIT 32 の処理枠をすべて占有する。
+                // ヘッドの状態にかかわらず、対象範囲がカバー済みかは後続のパック済み最終リビジョンとの比較で
+                // 判定できる。
                 List<Map<String, Object>> heads = jdbc.queryForList(
                         "SELECT packed_through_revision FROM ma_session_head WHERE tenant_id = ?"
                                 + " AND session_id = ? AND head_kind = 'MANAGED_SESSION'"
@@ -211,7 +237,10 @@ public class JournalPackTransactions {
         return count;
     }
 
-    /** Commits retirement before object IO; uncertain PUTs remain durable deletion debt. */
+    /** Commits retirement before object IO; uncertain PUTs remain durable deletion debt.
+     * オブジェクトの入出力より前に廃止をコミットする。成否が不明な PUT は、後で削除すべき対象
+     * として永続化する。
+     */
     public int collectOrphans(long cutoff) {
         if (TransactionSynchronizationManager.isActualTransactionActive()) {
             throw new IllegalStateException("Pack collection requires no ambient transaction");
@@ -227,6 +256,7 @@ public class JournalPackTransactions {
                     + " FROM (SELECT id, pack_id, tenant_id, session_id, state, gmt_modified FROM ma_journal_pack"
                     + " WHERE id > ? AND id <= ? ORDER BY id LIMIT 32) p ORDER BY id", cutoff, orphanCursor, orphanRoundEnd);
             // A fixed round end revisits unknown PUTs even while new packs keep arriving.
+            // 各巡回の終点を固定し、新しいパックが到着し続けても成否不明の PUT を再確認できるようにする。
             long last = candidates.isEmpty() ? 0 : ((Number) candidates.getLast().get("id")).longValue();
             orphanCursor = candidates.size() < 32 || last >= orphanRoundEnd ? 0 : last;
         }

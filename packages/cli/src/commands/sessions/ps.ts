@@ -11,6 +11,9 @@
  * live registry records and Agent View records marked `managed`. The latter are
  * persistent records, not a liveness claim.
  */
+// qwen sessions ps は、登録されている Qwen Code セッションと管理対象セッションを一覧にする。
+// 保存済みの会話記録をたどる sessions list とは別に、ここでは稼働中のレジストリ記録と Agent View で managed とされた記録を表示する。
+// 後者は永続記録で、現時点での稼働を示すものではない。
 
 import type { CommandModule, Argv } from 'yargs';
 import {
@@ -31,8 +34,11 @@ import {
 } from '../../utils/stdioHelpers.js';
 
 /** Fixed column widths for the human-readable table (exported for tests). */
+// 利用者向けの表の固定列幅。
+// テストで使えるようにエクスポートする。
 export const NAME_COL = 22;
 /** Wide enough for the longest kind this build writes (`headless`). */
+// このビルドが書き出す最長の種類名 headless が収まる幅。
 export const KIND_COL = 10;
 export const PID_COL = 9;
 export const AGE_COL = 10;
@@ -57,6 +63,10 @@ interface ManagedSession {
  * three classes; it deliberately preserves TAB and LF for multi-line
  * render sites, so a one-line table cell drops those two on top of it.
  */
+// レコードのフィールドを端末表示に適した形にする。
+// cwd と name は他のプロセスが書き込む値なので、ANSI シーケンスによる表の書き換え、制御バイトによる列ずれ、双方向文字によるパスの偽装（Trojan Source、CVE-2021-42572）を考慮する。
+// これらの処理は sanitizeTerminalText に集約している。
+// 複数行の表示用にその関数が残す TAB と LF は、1行分のセルではさらに取り除く。
 function sanitize(value: string): string {
   return sanitizeTerminalText(value).replace(/[\t\n]/g, '');
 }
@@ -73,6 +83,9 @@ function padDisplay(str: string, width: number): string {
  * A negative delta means the record's clock ran ahead of ours (a paused
  * VM, a corrected clock). Showing "-3m" reads as a bug, so clamp to 0.
  */
+// 経過時間をひと目で分かる短い文字列にする。
+// 差が負の場合は、VM の一時停止や時計の修正などによって記録側の時計が進んでいる。
+// 「-3m」のような表示は不具合に見えるので0に丸める。
 export function formatAge(ms: number): string {
   const seconds = Math.max(0, Math.floor(ms / 1000));
   if (seconds < 60) return `${seconds}s`;
@@ -118,6 +131,9 @@ function outputHuman(
         // would misalign every column after it. Not sanitized — unlike
         // NAME and DIRECTORY, the read guard already bounds `kind` to
         // lowercase ASCII, digits and dashes.
+        // NAME と同じ理由で長い種類名も切り詰める。
+        // 新しいビルドで長い名前が追加されても後続の列をずらさないため。
+        // NAME や DIRECTORY と異なり、kind は読み取り時点で ASCII 小文字、数字、ハイフンに制限されているので、端末用の無害化は不要。
         padDisplay(
           truncateToWidth(describeSessionKind(record.kind), KIND_COL - 2),
           KIND_COL,
@@ -147,6 +163,7 @@ async function handlePs(argv: PsArgs): Promise<void> {
   ignoreBrokenPipe();
   // listLiveSessions reports "cannot look" as "no peers" rather than
   // throwing, so there is no failure path to surface here.
+  // listLiveSessions は確認できないときも例外を出さず「相手なし」として返すため、ここで報告する失敗経路はない。
   const [records, managed] = await Promise.all([
     listLiveSessions(),
     readManagedSessions(),
@@ -165,6 +182,10 @@ async function handlePs(argv: PsArgs): Promise<void> {
       // exception — a credential, not data: tooling that really needs it
       // can read the record file, but it must not spill into logs and
       // pipelines by default.
+      // JSON の各フィールドは記録にある値をそのまま出力する。
+      // 表向けの端末用整形を適用しないため、sessions list --json と同じく他のツールが正確なデータを取得できる。
+      // 端末に描画する側が表示を安全にする処理を受け持つ。
+      // 例外は認証情報である受信箱のトークンで、必要なツールは記録ファイルから読めるが、通常のログやパイプラインには混ぜない。
       writeStdoutLine(JSON.stringify({ ...record, ipcToken: undefined }));
     }
     return;

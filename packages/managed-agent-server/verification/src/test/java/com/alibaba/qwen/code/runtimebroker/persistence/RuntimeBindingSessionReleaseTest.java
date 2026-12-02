@@ -26,6 +26,9 @@ import static org.mockito.Mockito.when;
  * The shared-teardown discriminator: a shared external binding may be torn
  * down only by the storage retirement that fences its storage. A single
  * Session close must keep the refusal.
+ *
+ * 共有リソースの後始末の区別。共有の外部バインディングを破棄できるのは、そのストレージをフェンス
+ * する退役処理だけである。単一セッションのクローズは引き続き拒否する。
  */
 class RuntimeBindingSessionReleaseTest {
     private static final RuntimeScope SHARED_SCOPE = new RuntimeScope("tenant",
@@ -74,6 +77,9 @@ class RuntimeBindingSessionReleaseTest {
         // The fenced retirement is admitted past the refusal; with mocked
         // repositories the next guard is the same-DataSource check, so this
         // proves the shared-close refusal no longer fires for the fence.
+        // フェンスされた退役はこの拒否を通過する。モックリポジトリでは次の検査は同じ DataSource
+        // を使うかどうかなので、フェンスがある場合には共有クローズの拒否がもう発生しないことを確認
+        // できる。
         assertThatThrownBy(() -> release.completeStoppedSessionRelease(
                 mock(RuntimeSessionRepository.class),
                 mock(ToolExecutionRepository.class), session(), binding("workspace")))

@@ -25,6 +25,7 @@ export interface OutputStyleResourceOptions {
 }
 
 /** Output Style candidates; selecting and applying a style remain host-owned. */
+// 出力スタイルの候補。スタイルの選択と適用はホストが担当する。
 export class OutputStyleResource implements OutputStyleResourceView {
   private snapshot: OutputStyleResourceSnapshot = {
     discoveredOutputStyles: [],

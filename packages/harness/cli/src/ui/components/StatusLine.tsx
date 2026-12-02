@@ -33,6 +33,7 @@ import { StatusLineDefault } from './StatusLineDefault.js';
 import type { HistoryItem } from '../types.js';
 
 /** Debounce delay in ms before executing the command after a trigger. */
+// 更新を検出してからコマンドを実行するまでの、連続した変更をまとめる待ち時間（ミリ秒）。
 const DEBOUNCE_MS = 300;
 
 /**
@@ -40,6 +41,8 @@ const DEBOUNCE_MS = 300;
  * when the current model is empty (for example after settings change during
  * an active session).
  */
+// 実際に使うモデル ID を求める。
+// セッション中に設定が変わった場合など、現在のモデルが空ならサーバーの既定モデルを使う。
 function resolveModelId(listed: Model | undefined, model: string): string {
   return model || listed?.key || model;
 }
@@ -52,6 +55,9 @@ function resolveModelId(listed: Model | undefined, model: string): string {
  * `history` only once it is complete, so reading from `history` gives exactly
  * one trigger per assistant message rather than one per stream chunk.
  */
+// 完了した直近のアシスタントメッセージの ID。
+// まだ1件もなければ未定義。
+// ストリーミング中の断片は pendingHistoryItems に置かれ、完了して初めて history に入るため、history を参照すると断片ごとではなくメッセージごとに1回だけ更新できる。
 function findLastAssistantMessageId(
   history: readonly HistoryItem[],
 ): number | undefined {
@@ -76,6 +82,10 @@ function findLastAssistantMessageId(
  *
  * Updates are debounced at 300 ms and the command has a 5 s timeout.
  */
+// カスタムのステータス行。
+// 指定されたシェルコマンドに、標準入力からセッションの詳細を JSON で渡し、ANSI 色を含む標準出力を画面に表示する。
+// 未設定または disableAllHooks が有効なら、モデル、ワークスペース、差分統計を示す組み込みの表示に戻す。
+// 連続した更新は300ミリ秒でまとめ、コマンドのタイムアウトは5秒。
 const StatusLineInner: React.FC = () => {
   useThemeRevision();
   const settings = useSettings();
@@ -87,6 +97,8 @@ const StatusLineInner: React.FC = () => {
   additionalDataRef.current = additionalData;
   // Polling can publish a new object with unchanged values. Only schedule a
   // command when the product fingerprint changes, using the existing debounce.
+  // ポーリングで新しいオブジェクトが届いても、値は同じ場合がある。
+  // 製品情報の内容を表す値が変わった場合にだけ、既存の待ち合わせ処理を通してコマンドの実行を予約する。
   const additionalDataFingerprint = additionalData?.fingerprint ?? '';
 
   const [statusText, setStatusText] = useState<string | undefined>(undefined);
@@ -126,6 +138,12 @@ const StatusLineInner: React.FC = () => {
   // `settingsNonce` is bumped by AppContainer on CoreEvent.SettingsChanged, so
   // this re-evaluates when the kill switch is flipped rather than relying on
   // incidental re-renders from unrelated UI state.
+  // disableAllHooks はユーザーが用意したコードの起動をまとめて止める設定で、ステータス行のコマンドも対象になる。
+  // カスタムコマンド未設定と同じ扱いにし、入力データの組み立てもサブプロセスも不要な組み込み表示に戻す。
+  // config.isAllHooksDisabled() は hooksConfig.enabled を切った場合も真になるため使わない。
+  // フック機能を無効にしただけでユーザーのステータス行まで消さないため。
+  // ここでの描画と doUpdate 内の実行で同じ条件を使わないと、実行されず何も表示できないカスタム欄が残る。
+  // AppContainer は CoreEvent.SettingsChanged で settingsNonce を更新するため、無関係な再描画を待たずに設定の切り替えが反映される。
   const hooksDisabled = settings.merged.disableAllHooks === true;
   void uiState.settingsNonce;
   const hasCustomCommand = isValidConfig(statusLineConfig) && !hooksDisabled;
@@ -135,6 +153,9 @@ const StatusLineInner: React.FC = () => {
   // trigger of its own, a script showing "bypassPermissions" would keep
   // displaying the previous mode until the next assistant message — stale
   // exactly when being accurate matters most.
+  // 前回の更新条件を保持して値の変化を検出する。
+  // ペイロードに含める permissionMode 自体も監視する。
+  // 個別の更新契機がないと、bypassPermissions を示すスクリプトでさえ次のアシスタントメッセージまで以前のモードを表示し続け、正確さが最も必要な場面で表示が古くなってしまう。
   const prevRef = useRef({
     messageId: lastAssistantMessageId,
     model: uiState.currentModel,
@@ -152,6 +173,9 @@ const StatusLineInner: React.FC = () => {
   // shell command per render — and `uiState` changes at least once a second.
   // So every mutable input is mirrored into a ref here and read as
   // `*Ref.current` inside `doUpdate`, instead of going into its dependencies.
+  // doUpdate は同じ関数として保持する。
+  // 下の effect はコマンド変更をすぐ反映するため doUpdate に依存するので、毎回作り直すと、毎秒1回以上変わる uiState の再描画ごとに待ち合わせなしでシェルコマンドが起動する。
+  // 値が変わる入力は個別の ref に格納し、依存配列に追加せず doUpdate 内で current から最新値を読む。
   const uiStateRef = useRef(uiState);
   uiStateRef.current = uiState;
   const configRef = useRef(config);
@@ -171,11 +195,14 @@ const StatusLineInner: React.FC = () => {
     // Runtime kill switch, on the same predicate as the render gate above.
     // `merged` is a live getter (config/settings.ts:385), so this sees a
     // hot-reloaded value even if this closure predates the change.
+    // 上の描画側と同じ条件で、実行時にも停止設定を確認する。
+    // merged は現在値を返すゲッター（config/settings.ts の 385 行目）なので、このクロージャーが変更前に作られていても再読み込み後の値を読み取れる。
     if (settingsRef.current.merged.disableAllHooks === true) {
       return;
     }
 
     // Abort any in-flight execution
+    // 実行中の処理があれば中止する。
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
@@ -221,6 +248,8 @@ const StatusLineInner: React.FC = () => {
       // Inside a worktree session the project the user started from is the
       // worktree's origin, not the worktree itself — that is the only case
       // where `project_dir` carries information `current_dir` does not.
+      // ワークツリーのセッションでは、開始元のプロジェクトはワークツリーそのものとは別にある。
+      // この場合にだけ project_dir が current_dir とは異なる情報を示す。
       const worktreeSettings = currentConfig.getWorktreeSettings();
       const sessionName = currentConfig.topicState.getTopic();
       const agentName = currentConfig.getSessionAgent();
@@ -231,6 +260,8 @@ const StatusLineInner: React.FC = () => {
         // constant: the latter is fixed at import time, while the config value
         // is reassigned on resume and on /clear. Using the constant here would
         // hand scripts a `session_id` that disagrees with `transcript_path`.
+        // モジュール読み込み時に固定される sessionId 定数の代わりに、再開時や /clear 時に更新される config.getSessionId() を使う。
+        // スクリプトに渡す session_id と transcript_path の食い違いを防ぐ。
         sessionId: currentConfig.getSessionId(),
         ...(sessionName && { sessionName }),
         cwd: targetDir,
@@ -248,6 +279,10 @@ const StatusLineInner: React.FC = () => {
         // accepts `totalOutputTokens`, but there is no equivalent per-turn
         // output figure, so that field is deliberately not emitted and is not
         // advertised to scripts either (see statusline-setup-agent.ts).
+        // 下の使用率と同じ情報源から、現在のコンテキスト使用量を取る。
+        // セッション全体の累計ではない。
+        // buildStatusLineInput は totalOutputTokens も受け取れるが、それに当たるターン単位の出力値がないため、この項目は出力せず、スクリプト向けの説明にも載せない。
+        // statusline-setup-agent.ts を参照。
         totalInputTokens: promptTokenCount,
         contextWindowSize,
         usedPercentage,
@@ -260,6 +295,8 @@ const StatusLineInner: React.FC = () => {
             path: worktreeSettings.path,
             // Omitted rather than emitted as '' — an empty string reads as a
             // real branch name to a jq script, a missing key does not.
+            // 値がなければ空文字列を渡さず、項目を省く。
+            // jq のスクリプトでは空文字列も実在するブランチ名と解釈されるが、未指定のキーなら区別できる。
             ...(worktreeSettings.worktreeBranch && {
               branch: worktreeSettings.worktreeBranch,
             }),
@@ -286,12 +323,16 @@ const StatusLineInner: React.FC = () => {
       }
     } catch {
       // Silently swallow — the script failing should never break the UI
+      // スクリプトの失敗で画面を壊さないよう、ここでは例外を出さない。
     }
     // Every other input is read through a ref — see the INVARIANT note above,
     // which is why this dependency list is exhaustive with a single entry.
+    // それ以外の入力はすべて ref から読むため、この依存配列は1項目で足りる。
+    // 上の doUpdate に関する説明を参照。
   }, [hasCustomCommand]);
 
   // Debounced scheduler
+  // 立て続けに届いた更新をまとめて実行するスケジューラー
   const scheduleUpdate = useCallback(() => {
     if (debounceRef.current !== undefined) {
       clearTimeout(debounceRef.current);
@@ -303,6 +344,7 @@ const StatusLineInner: React.FC = () => {
   }, [doUpdate]);
 
   // Re-run when trigger values change
+  // 更新条件の値が変わったら再実行する。
   useEffect(() => {
     const prev = prevRef.current;
     if (
@@ -336,6 +378,7 @@ const StatusLineInner: React.FC = () => {
   // Drop stale output when the command goes away or is switched off, so
   // flipping the kill switch mid-session cannot leave the last rendered line
   // frozen on screen.
+  // コマンドを取り除いたり無効にしたりしたら古い出力を消し、セッション途中で停止しても最後の表示が画面に残り続けないようにする。
   useEffect(() => {
     if (!hasCustomCommand) {
       setStatusText(undefined);
@@ -343,6 +386,7 @@ const StatusLineInner: React.FC = () => {
   }, [hasCustomCommand]);
 
   // Immediate update when the statusLine command itself changes
+  // ステータス行のコマンド自体が変わったら、すぐに表示を更新する。
   const statusLineCommand = statusLineConfig?.command;
   const isFirstRender = useRef(true);
   useEffect(() => {
@@ -355,6 +399,7 @@ const StatusLineInner: React.FC = () => {
   }, [statusLineCommand, doUpdate]);
 
   // Initial execution + cleanup
+  // 初回実行と後始末
   useEffect(() => {
     void doUpdate();
     return () => {
@@ -366,6 +411,7 @@ const StatusLineInner: React.FC = () => {
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   // No custom command configured — render built-in default status line
+  // カスタムコマンドが未設定なら、組み込みのステータス行を描画する。
   if (!hasCustomCommand) {
     return <StatusLineDefault />;
   }
@@ -377,6 +423,8 @@ const StatusLineInner: React.FC = () => {
       {statusText
         ? // Ink's `truncate` wrap treats the whole string as one line, so each
           // output line must be its own <Text> to keep multi-line scripts intact.
+          // Ink の truncate は文字列全体を1行として扱う。
+          // 複数行を返すスクリプトの出力をそのまま表示するため、各行を個別の Text に入れる。
           statusText.split('\n').map((line, index) => (
             <Text key={index} wrap="truncate">
               <Ansi dimColor>{line}</Ansi>

@@ -32,6 +32,10 @@ import org.slf4j.LoggerFactory;
  * This class provides the main entry point for communicating with AI agents, responsible for initializing connections, managing sessions, and other
  * operations.
  *
+ *
+ * 日本語
+ * ACP（Agent Client Protocol）クライアントの実装。
+ * AI エージェントと通信するための窓口で、接続の初期化やセッションの管理を行う。
  * @author SkyFire
  * @version 0.0.1
  */
@@ -44,8 +48,16 @@ public class AcpClient {
      * Constructs a new ACP client instance
      * This constructor starts the transport layer and sends an initialization request to the agent side, completing the protocol handshake process.
      *
+     *
+     * 日本語
+     * ACP クライアントを作成する。
+     * 通信を開始し、エージェントに初期化要求を送ってプロトコルのハンドシェイクを完了する。
      * @param transport Transport instance for communication with the agent, cannot be null
+     *
+     * エージェントとの通信に使うトランスポート。null は指定できない
      * @throws AgentInitializeException Thrown when an error occurs during initialization
+     *
+     * 初期化に失敗した場合
      */
     public AcpClient(Transport transport) throws AgentInitializeException {
         this(transport, new InitializeRequestParams());
@@ -55,9 +67,19 @@ public class AcpClient {
      * Constructs a new ACP client instance
      * This constructor starts the transport layer and sends an initialization request to the agent side, completing the protocol handshake process.
      *
+     *
+     * 日本語
+     * ACP クライアントを作成する。
+     * 通信を開始し、エージェントに初期化要求を送ってプロトコルのハンドシェイクを完了する。
      * @param transport Transport instance for communication with the agent, cannot be null
+     *
+     * エージェントとの通信に使うトランスポート。null は指定できない
      * @param initializeRequestParams Initialization request parameters, including client capabilities and other information, cannot be null
+     *
+     * クライアントの対応機能などを含む初期化パラメーター。null は指定できない
      * @throws AgentInitializeException Thrown when an error occurs during initialization
+     *
+     * 初期化に失敗した場合
      */
     public AcpClient(Transport transport, InitializeRequestParams initializeRequestParams) throws AgentInitializeException {
         Validate.notNull(transport, "transport can't be null");
@@ -97,8 +119,16 @@ public class AcpClient {
      * Creates a new session
      * Sends a new session request to the agent and creates a Session instance based on the response.
      *
+     *
+     * 日本語
+     * セッションを新規作成する。
+     * エージェントにセッションの作成を要求し、応答を基に Session インスタンスを作成する。
      * @return Session object representing the newly created session
+     *
+     * 新しく作成したセッションを表す Session オブジェクト
      * @throws SessionNewException Thrown when an error occurs during session creation
+     *
+     * セッションの作成に失敗した場合
      */
     public Session newSession() throws SessionNewException {
         return newSession(new NewSessionRequestParams());
@@ -108,9 +138,19 @@ public class AcpClient {
      * Creates a new session
      * Sends a new session request to the agent and creates a Session instance based on the response.
      *
+     *
+     * 日本語
+     * セッションを新規作成する。
+     * エージェントにセッションの作成を要求し、応答を基に Session インスタンスを作成する。
      * @param newSessionRequestParams New session request parameters, including session configuration information
+     *
+     * セッションの設定などを含む作成要求のパラメーター
      * @return Session object representing the newly created session
+     *
+     * 新しく作成したセッションを表す Session オブジェクト
      * @throws SessionNewException Thrown when an error occurs during session creation
+     *
+     * セッションの作成に失敗した場合
      */
     public Session newSession(NewSessionRequestParams newSessionRequestParams) throws SessionNewException {
         Validate.notNull(newSessionRequestParams, "newSessionRequestParams can't be null");
@@ -144,9 +184,19 @@ public class AcpClient {
      * Loads an existing session
      * Sends a load session request to the agent and creates a Session instance representing the session.
      *
+     *
+     * 日本語
+     * 既存のセッションを読み込む。
+     * セッションの読み込みをエージェントに要求し、そのセッションを表す Session インスタンスを作成する。
      * @param loadSessionRequestParams Load session request parameters, including session identifier and other information
+     *
+     * セッション ID などを含む読み込み要求のパラメーター
      * @return Session object representing the loaded session
+     *
+     * 読み込んだセッションを表す Session オブジェクト
      * @throws SessionLoadException Thrown when an error occurs during session loading
+     *
+     * セッションの読み込みに失敗した場合
      */
     public Session loadSession(LoadSessionRequestParams loadSessionRequestParams)
             throws SessionLoadException {

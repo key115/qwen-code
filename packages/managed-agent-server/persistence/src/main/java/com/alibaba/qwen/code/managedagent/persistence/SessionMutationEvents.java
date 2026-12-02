@@ -2,7 +2,9 @@ package com.alibaba.qwen.code.managedagent.persistence;
 
 import com.alibaba.qwen.code.managedagent.model.StoreModels.SessionMutationKind;
 
-/** Journal event and source-key names of a Session rename/unarchive mutation. */
+/** Journal event and source-key names of a Session rename/unarchive mutation.
+ * Session の名前変更とアーカイブ解除に対応する、ジャーナルイベント名とソースキー名。
+ */
 final class SessionMutationEvents {
     private SessionMutationEvents() {}
 

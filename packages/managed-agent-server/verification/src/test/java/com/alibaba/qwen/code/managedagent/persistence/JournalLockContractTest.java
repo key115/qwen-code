@@ -80,6 +80,8 @@ class JournalLockContractTest {
         // An ordinary publication lane took the Session root instead of the
         // guards; the writer must not take either after it (design
         // 2026-11-04-managed-publication-placement).
+        // 通常の公開レーンは各ガードに代えてセッションのルートを取得した。その後で書き込み側がどちらの
+        // ガードも取得してはならない（設計 2026-11-04-managed-publication-placement）。
         transactions.execute(status -> raw.lockPublicationWriter(TENANT, "workspace", SESSION, "writer", 1, TOKEN,
                 false, false));
         assertThat(trace.events().stream().filter(event -> event.phase() == StoreLockTrace.Phase.SUCCEEDED)
@@ -195,6 +197,8 @@ class JournalLockContractTest {
         // path still takes its own root lock on the autocommit connection ahead
         // of the head row; it must not skip that lock just because a transaction
         // is active elsewhere.
+        // 無関係なトランザクションはこの DataSource 上にはない。独立した経路では自動コミット接続で先頭行
+        // より先に自分のルートロックを取得し、ほかでトランザクションが有効というだけで省略しない。
         assertThat(roots()).isEqualTo(1);
         assertThat(heads()).isEqualTo(1);
         assertThat(trace.successful(TENANT, SESSION)).allMatch(StoreLockTrace.Event::autoCommit);

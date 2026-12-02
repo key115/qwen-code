@@ -7,6 +7,16 @@
 //! Requires a Linux desktop, AT-SPI, GTK3, PyGObject, and the fixture built by
 //! `tests/fixtures/build/linux.sh`. The canonical lane runs this target with:
 //!   cargo test -p cua-driver --test harness_gtk3_test -- --ignored --nocapture --test-threads=1
+//!
+//! Linux のネイティブ GTK3 ハーネスで、各シナリオの結果を観測して検証するテスト一覧。
+//!
+//! GTK は ATK から AT-SPI を介してアクセシビリティ情報を提供する。Linux の
+//! スナップショットには AutomationId や AXIdentifier がないため、操作可能なコントロールは
+//! シナリオ ID をアクセシブル名として公開し、テストではその名前で指定する。
+//!
+//! Linux デスクトップ、AT-SPI、GTK3、PyGObject と、
+//! `tests/fixtures/build/linux.sh` でビルドしたフィクスチャーが必要。
+//! 標準のテスト環境では上記の Cargo コマンドでこのターゲットを実行する。
 
 #![cfg(target_os = "linux")]
 
@@ -813,6 +823,10 @@ fn row_expects_refusal(row: CatalogRow) -> bool {
     // promoted from pixel targeting to the focus-free AT-SPI action bridge.
     // The fixture target is accessible, so this catalog row must exercise the
     // delivered bridge instead of the focus-bound pointer refusal path.
+    // アクセシブルな GTK コントロールを左ボタンで 1 回クリックする場合、ピクセルで
+    // 指定しても、意図的にフォーカスを必要としない AT-SPI のアクションに切り替える。
+    // このフィクスチャーはアクセシブルなので、この項目では、フォーカスに依存して
+    // ポインター操作を拒否する経路ではなく、実際に届く AT-SPI の経路を検証する。
     if matches!(
         row.operation,
         Operation::PxClick {

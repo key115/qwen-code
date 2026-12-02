@@ -16,6 +16,9 @@ const debugLogger = createDebugLogger('GOAL_PERSISTENCE');
  * records count: the `goal_status` cards that builds before 2026-07-29
  * (#7895) journaled are history, not state, and a session recorded by one of
  * those restores with no Goal.
+ *
+ * 日本語
+ * トランスクリプトが保持し、ゴールのランタイムが復元する対象です。対象は `goal_state` レコードだけです。2026年7月29日の #7895 より前のビルドが残した `goal_status` カードは履歴として扱い、当時のビルドで記録したセッションはゴールなしで復元します。
  */
 export type GoalRecovery =
   | { kind: 'v2'; payload: GoalStateRecordPayloadV2 }
@@ -58,6 +61,13 @@ export function selectGoalRecoveryFromRecords(
         // older transition. Not an error the caller can act on -- the Goal
         // still restores -- but the one trace that says it happened and
         // which newer records were stepped over.
+        //
+        // 日本語
+        // 復元は解析できた最新のレコードを使います。後のビルドが書いた形式を
+        // このビルドが受け付けない場合は、ゴールを以前の遷移へ戻します。
+        // それでもゴールは復元するため、呼び出し元が対処できるエラーではありません。
+        // ここで記録する情報が、この巻き戻りが発生したことと、
+        // 飛ばした新しいレコードを追跡する唯一の手掛かりになります。
         debugLogger.warn(
           `Goal recovery skipped ${skippedUuids.length} newer goal_state record(s) that did not parse (${skippedUuids.join(', ')}) and restored from ${record.uuid}.`,
         );
@@ -83,6 +93,9 @@ export function selectGoalRecoveryFromRecords(
  * The slice of a record that Goal recovery reads, so a restore projection can
  * carry it without the rest of the record; undefined for a record recovery
  * never looks at.
+ *
+ * 日本語
+ * ゴールの復元が読み取るレコードの一部分です。復元用の変換処理がレコードの残りを持たずにこの部分だけを保持できます。復元が参照しないレコードでは undefined です。
  */
 export function normalizeGoalRecoveryRecord(
   record: GoalRecoveryRecord,

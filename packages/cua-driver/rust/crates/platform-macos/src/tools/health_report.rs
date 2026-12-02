@@ -8,6 +8,17 @@
 //! Schema contract + filter / rollup logic lives in
 //! `cua_driver_core::health_report`. This file owns the platform
 //! probes only.
+//!
+//! macOS 用の `health_report` プロバイダー。
+//!
+//! Darwin 用の [`HealthCheckProvider`] を実装する。
+//! 既存の `crate::permissions::status` にある TCC 関連の
+//! 処理を再利用する。このツールの目的は安定した1回の呼び出しで
+//! 診断できるようにすることであり、正常性の判定を重複して実装しない。
+//!
+//! スキーマの仕様、フィルター、集計は
+//! `cua_driver_core::health_report` で扱う。この
+//! ファイルはプラットフォーム固有の検査だけを受け持つ。
 
 use async_trait::async_trait;
 use cua_driver_core::health_report::{
@@ -20,6 +31,9 @@ use crate::permissions::status::{accessibility_granted, current_status, screen_r
 
 /// macOS run order, in the order consumers see them reflected back in
 /// `report.checks[]`. Matches the Swift PR #1905 contract.
+///
+/// macOS での実行順。利用側が `report.checks[]` で
+/// 受け取る順番でもある。Swift の PR #1905 の仕様に合わせている。
 pub const MACOS_CHECK_NAMES: &[&str] = &[
     NAME_BINARY_VERSION,
     NAME_PLATFORM_SUPPORTED,
@@ -34,6 +48,10 @@ pub const MACOS_CHECK_NAMES: &[&str] = &[
 /// The canonical bundle identifier whose TCC grants matter for the
 /// daemon. The `bundle_identity` check passes when the running process
 /// reports this id.
+///
+/// デーモンの TCC 許可に対応する正式なバンドル
+/// 識別子。実行中のプロセスがこの ID を
+/// 報告すれば `bundle_identity` 検査に合格する。
 pub const CANONICAL_BUNDLE_ID: &str = "com.qwencode.cua-driver";
 
 pub struct MacosHealthProvider;
@@ -60,6 +78,8 @@ impl HealthCheckProvider for MacosHealthProvider {
             NAME_SCREEN_CAPTURE_CAPABILITY => check_screen_capture_capability(),
             // Defensive: the dispatcher only forwards names in
             // `check_names()`, so this branch should be unreachable.
+            // 念のための分岐。ディスパッチャーは `check_names()` に
+            // 含まれる名前だけを転送するので、ここに到達することはないはず。
             other => CheckEntry::skip(
                 other.to_owned(),
                 "Unknown check name (not implemented on this platform).",
@@ -69,10 +89,13 @@ impl HealthCheckProvider for MacosHealthProvider {
 }
 
 // ── Individual checks ────────────────────────────────────────────────────────
+// ── 個別の検査 ────────────────────────────────────────────────────────
 
 pub(crate) fn check_binary_version() -> CheckEntry {
     // CARGO_PKG_VERSION is a compiled-in constant; reaching this code
     // already implies the binary built. Always pass.
+    // CARGO_PKG_VERSION はコンパイル時の定数。ここに到達して
+    // いる時点でバイナリのビルドは成功しており、常に合格する。
     CheckEntry::pass(
         NAME_BINARY_VERSION,
         format!("qwen-cua-driver {}", env!("CARGO_PKG_VERSION")),
@@ -82,6 +105,8 @@ pub(crate) fn check_binary_version() -> CheckEntry {
 pub(crate) fn check_platform_supported() -> CheckEntry {
     // Reaching this code path on macOS implies a supported platform —
     // the macOS build is gated behind `cfg(target_os = "macos")`.
+    // macOS のビルドは `cfg(target_os = "macos")` を条件とするため、
+    // macOS でここに到達すればサポート対象のプラットフォームである。
     let os_version = sw_vers_product_version().unwrap_or_else(|| "unknown".to_owned());
     let arch = arch_label();
     CheckEntry::pass(
@@ -99,6 +124,9 @@ pub(crate) fn check_session_active() -> CheckEntry {
     // We are servicing this MCP call, so by construction the session
     // is up. The check exists so consumers can hard-code a canonical
     // "is the server reachable?" signal in a fixed shape.
+    // この MCP 呼び出しに応答している時点でセッションは
+    // 稼働中。サーバーに到達できるかを、利用側が
+    // 決まった構造の値で判定できるようにするための検査。
     CheckEntry::pass(NAME_SESSION_ACTIVE, "MCP session is active.")
 }
 
@@ -145,6 +173,7 @@ pub(crate) fn check_bundle_identity() -> CheckEntry {
 
 fn check_tcc_accessibility() -> CheckEntry {
     // Reuse the shared probe — do not duplicate AXIsProcessTrusted.
+    // 共通の検査を再利用し、AXIsProcessTrusted の呼び出しを重複させない。
     let status = current_status();
     let data = CheckData {
         bundle_identifier: current_bundle_identifier(),
@@ -191,6 +220,11 @@ fn check_ax_capability() -> CheckEntry {
     // facing "can I actually drive UI" signal. We separate them so a
     // future change (e.g. capability degraded without TCC denial)
     // doesn't break either contract.
+    // AX の信頼状態は `tcc_accessibility` と
+    // 同じ kAXIsProcessTrusted で調べる。ax_capability は
+    // 利用側に UI を実際に操作できるか伝える指標であり、
+    // 将来 TCC に拒否されていなくても機能が制限されるなどの
+    // 変更があっても、両者の取り決めを維持できるよう分けている。
     if accessibility_granted() {
         return CheckEntry::pass(NAME_AX_CAPABILITY, "AX is trusted and reachable.");
     }
@@ -208,6 +242,11 @@ fn check_screen_capture_capability() -> CheckEntry {
     // `health_report` is declared read-only, so fail closed to an explicit
     // unknown/skip state. `permissions grant` is the sole flow allowed to
     // explain, request, and verify direct capture.
+    // 最近の macOS では SCShareableContent::get() は読み取り専用の検査では
+    // ない。Tahoe では、非公開ウィンドウの選択画面を省略するための別の同意を
+    // 求めることがある。読み取り専用の `health_report` はここで許可を求めず、
+    // 不明またはスキップした状態を明示する。直接キャプチャーについて説明し、
+    // 要求し、許可を確認できる経路は `permissions grant` だけである。
     CheckEntry::skip(
         NAME_SCREEN_CAPTURE_CAPABILITY,
         "Direct ScreenCaptureKit readiness was not probed because health_report is read-only; run `qwen-cua-driver permissions grant` to request and verify it explicitly.",
@@ -215,10 +254,15 @@ fn check_screen_capture_capability() -> CheckEntry {
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
+// ── 補助関数 ──────────────────────────────────────────────────────────────────
 
 /// Read the running process's `CFBundleIdentifier` via CoreFoundation.
 /// Returns `None` when the process has no associated bundle (e.g.
 /// running the bare binary outside `QwenCuaDriver.app`).
+///
+/// CoreFoundation で実行中のプロセスの `CFBundleIdentifier` を読み取る。
+/// バンドルとの対応がない場合（たとえば `QwenCuaDriver.app` の
+/// 外で単体のバイナリを実行したとき）は `None` を返す。
 fn current_bundle_identifier() -> Option<String> {
     use core_foundation::base::TCFType;
     use core_foundation::bundle::{CFBundle, CFBundleGetMainBundle};
@@ -232,6 +276,9 @@ fn current_bundle_identifier() -> Option<String> {
         // CFBundleGetMainBundle returns a borrowed reference; wrap it
         // without retaining and read the bundle identifier. `bundle`
         // intentionally doesn't drop the underlying CF object.
+        // CFBundleGetMainBundle は借用参照を返す。
+        // 追加で retain せずに包み、バンドル識別子を読む。
+        // `bundle` は意図的に元の CF オブジェクトを解放しない。
         let bundle = CFBundle::wrap_under_get_rule(raw);
         let id_ref = core_foundation::bundle::CFBundleGetIdentifier(bundle.as_concrete_TypeRef());
         if id_ref.is_null() {
@@ -249,6 +296,9 @@ fn current_bundle_identifier() -> Option<String> {
 
 /// `sw_vers -productVersion` — e.g. "14.5". Used in the
 /// `platform_supported` message; failure falls back to "unknown".
+///
+/// `sw_vers -productVersion` の出力例は「14.5」。`platform_supported` の
+/// メッセージに使い、失敗時は「unknown」にフォールバックする。
 fn sw_vers_product_version() -> Option<String> {
     let output = std::process::Command::new("/usr/bin/sw_vers")
         .arg("-productVersion")
@@ -266,6 +316,8 @@ fn sw_vers_product_version() -> Option<String> {
 }
 
 /// `arm64` / `x86_64`. Matches the label scheme used by `telemetry::arch`.
+///
+/// `arm64` または `x86_64`。`telemetry::arch` のラベルと表記をそろえる。
 fn arch_label() -> &'static str {
     match std::env::consts::ARCH {
         "aarch64" => "arm64",
@@ -274,6 +326,7 @@ fn arch_label() -> &'static str {
 }
 
 // ── Tests ────────────────────────────────────────────────────────────────────
+// ── テスト ────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
@@ -324,6 +377,14 @@ mod tests {
         // This is the same fixture pattern the Swift PR used: the
         // test environment naturally reproduces the canonical
         // attribution-drift fail mode without any mocking.
+        // Rust のテストバイナリは QwenCuaDriver.app の外で動くため、
+        // バンドル ID は取得できないか com.qwencode.cua-driver と異なる。
+        // どちらの場合も仕様どおり、失敗時にはメッセージとヒントに加え、
+        // データと、bid が存在する場合は bundle_identifier も返す。
+        //
+        // Swift の PR と同じフィクスチャー構成。
+        // モックなしで、テスト環境そのものがバンドルの
+        // 帰属先がずれたときの標準的な失敗を再現する。
         let entry = check_bundle_identity();
         assert_eq!(
             entry.status,
@@ -338,6 +399,8 @@ mod tests {
         let data = entry.data.expect("fail entries must carry diagnostic data");
         // executable_path is always available when current_exe()
         // works; surface it so consumers can locate the wrong binary.
+        // current_exe() が成功すれば executable_path は必ず得られる。
+        // 誤って実行しているバイナリの場所を利用側で特定できるように返す。
         assert!(
             data.executable_path.is_some(),
             "executable_path must be set so consumers can identify the wrong binary"
@@ -347,6 +410,9 @@ mod tests {
     // End-to-end through the dispatcher — checks every macOS canonical
     // name appears in the response and the response shape matches the
     // documented contract.
+    // ディスパッチャーを通すエンドツーエンドの確認。
+    // macOS の正式な検査名がすべて応答に現れ、
+    // 応答の構造が仕様に一致することを確かめる。
     #[tokio::test]
     async fn invoke_full_run_produces_macos_check_set() {
         let provider = Arc::new(MacosHealthProvider);
@@ -366,6 +432,7 @@ mod tests {
             .map(|c| c["name"].as_str().unwrap())
             .collect();
         // Every documented macOS check appears, in declared order.
+        // 仕様に記載された macOS の検査がすべて、宣言順に並ぶ。
         let expected: Vec<&str> = MACOS_CHECK_NAMES.to_vec();
         assert_eq!(names, expected);
     }

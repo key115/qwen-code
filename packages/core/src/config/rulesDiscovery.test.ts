@@ -35,6 +35,9 @@ describe('rulesDiscovery', () => {
   }
 
   // Writes each `files` entry (name → body), in order, under <root>/.qwen/rules.
+  //
+  // 日本語
+  // `files` の各項目（名前から内容への対応）を順番に <root>/.qwen/rules に書く。
   async function writeRules(files: Record<string, string>, root = projectRoot) {
     for (const [name, body] of Object.entries(files)) {
       await createTestFile(path.join(root, QWEN_DIR, 'rules', name), body);
@@ -115,6 +118,10 @@ Also visible.
     it('strips adjacent and residual HTML comment markers', async () => {
       // Cases that once left a residual <!-- in the output (CodeQL:
       // incomplete multi-character sanitization).
+      //
+      // 日本語
+      // 以前は出力に <!-- が残ったケース。
+      // CodeQL では複数文字の除去が不完全と判定された。
       const content =
         '---\ndescription: Test\n---\nA<!-- one --><!-- two -->B<!--unclosed\n';
       const rule = parseRuleFile(content, '/test/rule.md');
@@ -152,12 +159,20 @@ Also visible.
   });
 
   // loadRules: baseline vs conditional split.
+  //
+  // 日本語
+  // loadRules で常時適用と条件付きのルールを区別する。
   describe('loadRules', () => {
     it('returns empty when no rules directory exists', async () => {
       const result = await loadRules(projectRoot, true);
       // The whole response shape on purpose: this is the one test that pins
       // what `loadRules` returns, so a field added to the contract belongs
       // here rather than being hidden from it (#12030).
+      //
+      // 日本語
+      // 意図的に返り値の全構造を検証する。`loadRules` の返り値を固定する唯一のテストなので、
+      // 新しいフィールドが仕様に加わった場合は、この検証にも含める。
+      // テストから見えないようにしてはいけない（#12030）。
       expect(result).toEqual({
         content: '',
         ruleCount: 0,
@@ -267,13 +282,17 @@ Also visible.
 
     it('reads global rules from QWEN_HOME when set', async () => {
       const customQwenHome = path.join(testRootDir, 'custom-qwen-home');
-      vi.stubEnv('QWEN_HOME', customQwenHome); // restored in afterEach
+      vi.stubEnv('QWEN_HOME', customQwenHome); // restored in afterEach（afterEach で復元する。）
       await createTestFile(
         path.join(customQwenHome, 'rules', 'fromCustomHome.md'),
         'CustomHome rule.',
       );
       // A stale rule in the legacy ~/.qwen/rules must NOT load once
       // QWEN_HOME points elsewhere.
+      //
+      // 日本語
+      // QWEN_HOME が別の場所を指す場合は、
+      // 旧 ~/.qwen/rules に残ったルールを読み込まない。
       await writeRules({ 'fromLegacyHome.md': 'LegacyHome rule.' }, homedir);
 
       const result = await loadRules(projectRoot, true);
@@ -284,6 +303,9 @@ Also visible.
   });
 
   // Extension-contributed rules (#12030).
+  //
+  // 日本語
+  // 拡張機能が提供するルール（#12030）。
   describe('extension rules', () => {
     async function writeExtensionRule(
       extensionName: string,
@@ -307,6 +329,9 @@ Also visible.
       const result = await loadRules(projectRoot, true, [], [source]);
 
       // Conditional: it must not be in the session-start content.
+      //
+      // 日本語
+      // 条件付きなので、セッション開始時の内容には含まれない。
       expect(result.ruleCount).toBe(0);
       expect(result.content).toBe('');
       expect(result.conditionalRules).toHaveLength(1);
@@ -320,6 +345,12 @@ Also visible.
     // request, the cost an extension's context file already imposes.
     // Accepting one would recreate #12030 inside its own fix, so it is
     // dropped — and reported, or the author sees nothing happen.
+    //
+    // 日本語
+    // 仕組みの目的は、常時適用のルールが全リクエストに入り、
+    // 拡張機能のコンテキストファイルと同じ費用がかかるのを避けること。
+    // 受け入れると #12030 の問題をその修正の中で再現するため、除外する。
+    // 作成者に理由が分かるよう、除外したことも報告する。
     it('drops an extension rule with no paths, and names it', async () => {
       const source = await writeExtensionRule(
         'charts',
@@ -353,6 +384,9 @@ Also visible.
 
       expect(injected).toContain('--- Rule from: charts:rules/charting.md ---');
       // A path relative to the project root would be a stack of `../`.
+      //
+      // 日本語
+      // プロジェクトルートからの相対パスでは `../` が何段も並ぶ。
       expect(injected).not.toContain('..');
     });
 
@@ -393,6 +427,9 @@ Also visible.
       content: body,
     });
     // A registry rooted at /project over `rules`.
+    //
+    // 日本語
+    // /project をルートとして `rules` を登録する。
     const projectReg = (...rules: Array<ReturnType<typeof rule>>) =>
       new ConditionalRulesRegistry(rules, '/project');
 
@@ -451,6 +488,10 @@ Also visible.
     it('rejects the exact `..` relative path (parent of projectRoot)', async () => {
       // A pattern matching literal '..' is pathological but defensive; the
       // input is the exact parent directory (unlikely but possible).
+      //
+      // 日本語
+      // リテラル '..' に一致するパターンは普通ではないが、防御として検証する。
+      // 入力が親ディレクトリそのものになる場合はまれだが、あり得る。
       const reg = projectReg(rule('/r/dot.md', ['..'], 'Parent rule.'));
       expect(await reg.matchAndConsume('/')).toBeUndefined();
     });
@@ -459,6 +500,10 @@ Also visible.
       const reg = projectReg(rule('/r/ts.md', ['src/**/*.ts'], 'Strict.'));
       // A relative file_path resolves against the project root, so
       // "src/foo.ts" matches "src/**/*.ts".
+      //
+      // 日本語
+      // 相対 file_path はプロジェクトルートから解決するため、
+      // "src/foo.ts" は "src/**/*.ts" に一致する。
       const result = await reg.matchAndConsume('src/foo.ts');
       expect(result).toContain('Strict.');
     });
@@ -467,6 +512,11 @@ Also visible.
       // **/*.yml must match .github/workflows/ci.yml, .prettierrc.yml, etc.
       // Regression: picomatch used { dot: false }, silently excluding
       // hidden paths.
+      //
+      // 日本語
+      // **/*.yml は .github/workflows/ci.yml や .prettierrc.yml などにも一致する必要がある。
+      // 回帰検証。picomatch の { dot: false } により、
+      // 隠しパスが通知なしで除外されていた。
       const reg = projectReg(rule('/r/yml.md', ['**/*.yml'], 'YAML rule.'));
       expect(
         await reg.matchAndConsume('/project/.github/workflows/ci.yml'),
@@ -481,6 +531,15 @@ Also visible.
       // direct win32 cover is in skill-activation.test.ts. This case pins
       // that the rules registry uses it; on POSIX the input exercises the
       // `..` branch. Either platform must return undefined off-project.
+      //
+      // 日本語
+      // 回帰検証。レジストリは `..` と `../` しか確認せず、
+      // ドライブが異なる二つのパスを `path.win32.relative` で比較した結果の絶対パスを通していた。
+      // スキルとルールのレジストリが共用する `resolveProjectRelativePath` は、
+      // 現在は `pathModule.isAbsolute` で検出する。Windows を直接扱う検証は
+      // skill-activation.test.ts にある。本ケースではルールのレジストリが同じ処理を使うことを確認する。
+      // POSIX では入力が `..` の分岐を通る。
+      // どちらでもプロジェクト外のパスなら undefined を返す。
       const reg = projectReg(rule('/r/broad.md', ['**/*.ts'], 'Broad rule.'));
       expect(
         await reg.matchAndConsume('/totally/other/place/file.ts'),
@@ -492,6 +551,10 @@ Also visible.
       async () => {
         // On Windows, unescapePath is a no-op (backslash is a path
         // separator, not a shell escape character).
+        //
+        // 日本語
+        // Windows ではバックスラッシュがパス区切りであり、
+        // シェルのエスケープ文字ではないので、unescapePath は何もしない。
         const reg = projectReg(
           rule('/r/ts.md', ['src/**/*.tsx'], 'Use hooks.'),
         );
@@ -513,6 +576,9 @@ Also visible.
         const symlinkDir = path.join(projectRoot, 'symlink-to-src');
         await fsPromises.symlink(srcDir, symlinkDir);
         // The real file must exist so realpath can resolve it.
+        //
+        // 日本語
+        // realpath が解決できるように、実ファイルを用意する。
         await fsPromises.writeFile(path.join(srcDir, 'foo.ts'), '// test');
 
         const reg = new ConditionalRulesRegistry(
@@ -537,6 +603,9 @@ Also visible.
         const symlinkProject = path.join(testRootDir, 'symlink-project');
         await fsPromises.symlink(realProject, symlinkProject);
         // The real file must exist so realpath can resolve it.
+        //
+        // 日本語
+        // realpath が解決できるように、実ファイルを用意する。
         await fsPromises.writeFile(path.join(srcDir, 'foo.ts'), '// test');
 
         const reg = new ConditionalRulesRegistry(

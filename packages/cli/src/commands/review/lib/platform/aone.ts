@@ -9,6 +9,10 @@
 // diff) reuses lib/git.ts. This module owns the Aone API *shapes* so the
 // subcommands and the skill prose never name an endpoint. See
 // docs/design/2026-08-15-review-aone-provider.md.
+// レビュープラットフォームの読み取りインターフェースを実装する Aone Code 用プロバイダー。
+// プラットフォームへの呼び出しはすべて aone-client.ts 経由で `a1` を使い、差分などローカルの Git 操作には lib/git.ts を再利用する。
+// Aone 固有の API の形式はここで扱うため、サブコマンドやスキルの説明にエンドポイントを書く必要はない。
+// docs/design/2026-08-15-review-aone-provider.md 参照。
 
 import { git, gitRaw } from '../git.js';
 import { isOwnerRepo } from '../gh.js';
@@ -44,6 +48,7 @@ function checkOwnerRepo(ownerRepo: string): void {
 }
 
 /** Shape of `a1 repo mr view <id>` (the fields we read). */
+// `a1 repo mr view <id>` の応答のうち読み取るフィールド。
 interface AoneMrView {
   mergeRequest?: {
     sourceBranch?: string;
@@ -57,6 +62,7 @@ interface AoneMrView {
 }
 
 /** Shape of one `a1 repo mr workitem list` entry. */
+// `a1 repo mr workitem list` が返す一件分の項目の形式。
 interface AoneWorkitemRef {
   id: number;
   subject?: string;
@@ -70,6 +76,9 @@ interface AoneWorkitemRef {
  * summaries ride on, and therefore where this pipeline's ledger markers
  * live.
  */
+// `a1 repo mr comment list` の一件分のうち読み取るフィールド。
+// `path` があれば差分に紐付くインラインコメント、なければ MR 自体のスレッドコメント。
+// レビュー要約は後者として投稿されるため、この処理の台帳マーカーもそこにある。
 interface AoneComment {
   id: number;
   note?: string;
@@ -81,6 +90,7 @@ interface AoneComment {
   line?: number;
   parentNoteId?: number | null;
   /** Draft comments are unposted — neither discussion nor a prior round. */
+  // 下書きコメントは未投稿なので、議論の一部にも、以前のラウンドにも数えない。
   isDraft?: boolean;
 }
 
@@ -89,6 +99,9 @@ interface AoneComment {
  *  present non-empty one wins; `account` leads because that is the spelling
  *  `a1 auth whoami` answers in — the identity the own/foreign split
  *  compares against. */
+// 投稿者はこれまでの a1 が返す複数の形式に対応する。
+// 文字列そのものか、アカウントをいずれかのキーに持つオブジェクトで、最初に見つかった空でない値を使う。
+// 自分のコメントと他の人のものを区別するときに照合する `a1 auth whoami` の表記に合わせて、`account` を優先する。
 function aoneCommentAuthor(author: unknown): string {
   if (typeof author === 'string') return author;
   if (author !== null && typeof author === 'object') {
@@ -102,6 +115,7 @@ function aoneCommentAuthor(author: unknown): string {
 }
 
 /** Shape of `a1 project workitem get <id>` (best-effort fields). */
+// `a1 project workitem get <id>` の応答のうち、取得できたものを使うフィールド。
 interface AoneWorkitem {
   id?: number;
   subject?: string;
@@ -125,6 +139,11 @@ interface AoneWorkitem {
  * two segments, mirroring remote-match). The URL form is tried first so the
  * scheme is never swallowed by the scp branch.
  */
+// クローンの origin URL をホストとグループ／プロジェクトに分ける。
+// `https://[user@]host/group[/subgroup]/project(.git)` の URL 形式と `[user@]host:group[/subgroup]/project` の scp 形式に対応する。
+// 後者の user@ は ssh-config や `insteadOf` を使う環境では省略できる。
+// 入れ子グループでは remote-match と同じく末尾二要素を採用する。
+// スキームが scp 形式のホストと誤解されないよう、先に URL 形式を試す。
 export function parseRemoteUrl(url: string): RepoIdentity | null {
   const trimmed = url.trim();
   const schemeForm = /^[a-z+]+:\/\//i.test(trimmed);
@@ -176,6 +195,8 @@ export function parseRemoteUrl(url: string): RepoIdentity | null {
     // the host or a path segment, fail closed — a credential residue must
     // never become part of a parsed coordinate (it would echo through
     // meta's stdout and the HOSTNAME_RE refusal).
+    // 多層防御として、ユーザー情報を取り除いた後もホストやパス要素に `@` が残る場合は拒否する。
+    // 認証情報の残りをリポジトリの識別情報に混ぜ、meta の標準出力や HOSTNAME_RE の拒否理由に表示しないため。
     const parts = path.split('/').filter(Boolean);
     if (parts.length < 2) return null;
     if (host.includes('@') || parts.some((p) => p.includes('@'))) {
@@ -188,6 +209,8 @@ export function parseRemoteUrl(url: string): RepoIdentity | null {
       // The FULL path — the owner/repo collapse is non-injective on
       // nested-group platforms; the identity gates compare this when both
       // sides carry one.
+      // グループを含む完全なパス。
+      // 入れ子グループでは owner/repo だけにすると一意でなくなるため、比較する両方が完全なパスを持つ場合はこれを使って同一性を確認する。
       groupPath: parts.join('/').toLowerCase(),
     };
   };
@@ -259,6 +282,9 @@ function mrView(
  *  it for the diff evidence and `fetchHeadRefSpec` hands it to fetch-pr for
  *  the worktree checkout — two copies would silently disagree if the Aone
  *  ref namespace ever changed. */
+// MR の先端を取得する refspec はプロバイダー内で一か所に定義する。
+// `fetchDiff` は差分用の先端を取得し、`fetchHeadRefSpec` は作業ツリーのチェックアウト用に fetch-pr に渡す。
+// 別々に定義すると、Aone の参照の名前空間が変わったときに食い違いを見逃してしまう。
 function mrHeadRefSpec(prNumber: number): string {
   return `refs/merge-requests/${prNumber}/head`;
 }
@@ -271,6 +297,9 @@ function mrHeadRefSpec(prNumber: number): string {
  *  five read untrimmed), and a padded server value then drifted against
  *  the trimmed reads — a phantom "PR head advanced during review" for an
  *  MR that never moved (#9629 review). */
+// MR の現在の先端 SHA。
+// AGit-Flow では `sourceBranch` 自体が先端なので、プロバイダー内の定義を一つにし、getMrAuthorAndHead、getPrMeta、getFetchMeta、getReviewContext、submit の投稿前検査、投稿中の先端移動の再確認の各経路がここを通る。
+// 各所で求めていた頃は五か所のうち二か所で空白を除かず、サーバーが空白付きの値を返すと、動いていない MR に「PR head advanced during review」が出ていた（#9629 のレビュー）。
 function aoneHeadSha(view: NonNullable<AoneMrView['mergeRequest']>): string {
   return (view.sourceBranch ?? '').trim();
 }
@@ -314,6 +343,9 @@ function isPlainBranchName(name: string): boolean {
  *  (`…/<group>[/subgroup…]/<project>/codereview/<id>`) — authoritative for
  *  which repo the MR lives in. Lowercased to compare against the parsed
  *  origin's groupPath. Undefined when absent or not the CR shape. */
+// MR 自身の詳細 URL（`…/<group>[/subgroup…]/<project>/codereview/<id>`）が示す、MR が実際にあるリポジトリの完全なパス。
+// 解析済みの origin の groupPath と比較するため小文字にする。
+// URL がない場合やコードレビューの形式でない場合は undefined。
 function mrRepoPath(detailUrl: string | undefined): string | undefined {
   if (!detailUrl) return undefined;
   const m = /^[a-z+]+:\/\/[^/]+\/(.+)\/codereview\/\d+(?:$|[/?#])/i.exec(
@@ -332,6 +364,11 @@ function mrRepoPath(detailUrl: string | undefined): string | undefined {
  * "re-authenticate" and "schema drift" — at exactly the moment the read
  * fails for a recoverable reason. Surface the cause tagged instead.
  */
+// 一回の `a1 repo mr comment list` の応答を取得し、形式を検査する。
+// a1 はバックエンドでの認証失敗やクライアントのタイムアウトで、終了コード 0 のまま正規の `a1.error/v1` エラーオブジェクトを返すことがある。
+// cleanup の a1CommentList で同じ応答を確認している。
+// `?? []` ではオブジェクトを空配列にできず、そのまま .filter や .find を呼ぶと原因のない TypeError になる。
+// 再認証が必要なのかスキーマが変わったのかを区別できるよう、エラーに処理名を添えて本来の原因を伝える。
 function aoneCommentListing(
   prNumber: number,
   ownerRepo: string,
@@ -378,6 +415,12 @@ function aoneCommentListing(
  * listing that includes their replies (same residual cleanup's audit
  * discloses, design doc #9617).
  */
+// MR の全コメントを、既定の一覧と `--resolved` の一覧の和集合として取得し、ID で重複を除く。
+// cleanup の auditAoneMrWrites で確認したとおり、既定の一覧は MR の `comments` から `closedComments` を引いたもので、解決済みコメントを含まない。
+// GitHub の REST は解決済みスレッドを含むので、コンテキストの生成も省略表示に対する本文の再取得も同じ和集合を読む。
+// 既定の一覧だけを再取得すると、コンテキストが表示した解決済み ID が見つからなくなる。
+// 残る制約は解決済みスレッドの返信。
+// `--resolved` は親のインラインコメントだけを返し、返信も含む一覧は a1 にない（cleanup の監査および設計書 #9617 と同じ制約）。
 function aoneAllComments(prNumber: number, ownerRepo: string): AoneComment[] {
   const byId = new Map<number, AoneComment>();
   for (const c of [
@@ -398,6 +441,8 @@ export const aoneReader: ReviewPlatformReader = {
     // Aone has no `repo view` default-repo resolution like gh — the identity
     // comes from the clone's own origin remote. There is no fork-parent hop:
     // the reviewer clones the repo the CR lives in.
+    // Aone には gh の `repo view` のように既定リポジトリを決める機能がなく、クローン自身の origin リモートから特定する。
+    // レビュー担当者は CR のあるリポジトリをクローンするため、フォーク元への移動はない。
     let url: string;
     try {
       url = git('remote', 'get-url', 'origin').trim();
@@ -412,6 +457,8 @@ export const aoneReader: ReviewPlatformReader = {
     if (!identity) {
       // Redact a `user:token@` prefix — token-bearing origins are common in
       // CI and the raw URL must not reach stderr/logs/the transcript.
+      // CI ではトークンを含む origin がよく使われる。
+      // `user:token@` の部分を伏せ、生の URL が標準エラー、ログ、実行記録に残らないようにする。
       throw new Error(
         `cannot parse the origin remote ${JSON.stringify(redactUrl(url))} into group/project`,
       );
@@ -423,6 +470,9 @@ export const aoneReader: ReviewPlatformReader = {
     // reason; without it here the discovery branch emits a
     // self-contradictory identity ({platform:'aone', host:'github.com'})
     // and queries a1 with the mirror's coordinates.
+    // cwd が別のプラットフォームのクローンでも、明示した `--host` でこのプロバイダーが選ばれることがある。
+    // Aone への移行中に二つのリモートを使い、origin を GitHub ミラーにしている場合など。
+    // fetchDiff が origin を確認するのと同じ判定をここでも使い、検出結果が {platform:'aone', host:'github.com'} と矛盾したり、ミラーの情報で a1 に問い合わせたりしないようにする。
     if (!isAoneHostFamily(identity.host)) {
       throw new Error(
         `cannot resolve an Aone repository: this clone's origin is on ` +
@@ -447,6 +497,8 @@ export const aoneReader: ReviewPlatformReader = {
     checkOwnerRepo(ownerRepo);
     // Aone links Aone workitems, not repo issues. There is no cross-repo
     // notion, so every reference carries the PR's own repo coordinate.
+    // Aone がリンクする対象はリポジトリの Issue ではなく Aone の作業項目。
+    // リポジトリをまたぐという概念がないため、各参照には PR 自身のリポジトリ情報を入れる。
     const items = a1Json<AoneWorkitemRef[]>(
       'repo',
       'mr',
@@ -496,6 +548,9 @@ export const aoneReader: ReviewPlatformReader = {
     // lightweight run from a DIFFERENT Aone clone would otherwise fetch the
     // ref from the wrong repository (ref-not-found, or a wrong MR's diff
     // written as evidence if the global id happens to exist there).
+    // Aone には `gh pr diff` に相当するコマンドがなく、origin から取得してローカルで Git 差分を作る。
+    // GitHub 側の `gh pr diff <n> --repo <o/r>` と同様、指定したリポジトリと origin の一致を確認する。
+    // 他の Aone クローンで軽量レビューを実行した場合、参照が見つからなかったり、同じグローバル ID が存在すれば別の MR の差分をレビュー根拠として保存したりするのを防ぐ。
     let originUrl: string | undefined;
     try {
       originUrl = git('remote', 'get-url', 'origin').trim();
@@ -511,6 +566,10 @@ export const aoneReader: ReviewPlatformReader = {
     // ref-fetch; comparing FULL paths (origin's parsed groupPath against
     // the detailUrl's path) closes it. Without a detailUrl the guard falls
     // back to the collapsed comparison (plus the host check).
+    // 照合より先に MR を取得する。
+    // MR の detailUrl が実際のリポジトリのパスを示し、インターフェースの `ownerRepo` は末尾二要素だけを示す。
+    // 入れ子グループでは後者の名前が重なることがあるため、origin から解析した groupPath と detailUrl の完全なパスを比較する。
+    // detailUrl がない場合はホストの確認と末尾二要素による照合に戻す。
     const view = mrView(prNumber, ownerRepo);
     const mrPath = mrRepoPath(view.detailUrl);
     // The comparison carries the origin's HOST too — owner/repo equality
@@ -520,6 +579,10 @@ export const aoneReader: ReviewPlatformReader = {
     // accepts a dotted-FQDN origin as Aone, so the diff gate must too; a
     // harder comparison here refused a genuine clone with a misdirecting
     // remedy.
+    // 同じ owner/repo を別のプラットフォームで使えるので、照合には origin のホストも含める。
+    // Aone 系ホストの共通の判定でポート、末尾のドット、大小文字を正規化する。
+    // 検出側が末尾ドット付きの完全修飾名を Aone と認める以上、差分取得側も同じように認める。
+    // 以前の厳しすぎる照合では正規のクローンを拒否し、不適切な対処方法を示していた。
     const sameRepo =
       originIdentity !== null &&
       isAoneHostFamily(originIdentity.host) &&
@@ -537,6 +600,8 @@ export const aoneReader: ReviewPlatformReader = {
     }
     // Aone has no `gh pr diff`; the diff is git-local. Fetch the MR head into
     // a throwaway ref, merge-base it against the target branch, and diff.
+    // Aone には `gh pr diff` がないため、Git をローカルで使う。
+    // MR の先端を一時参照に取得し、対象ブランチとのマージベースを求めて差分を取る。
     const target = view.targetBranch ?? 'master';
     // The target branch is SERVER-controlled metadata reaching git's argv.
     // Validate ALLOWLIST-style — accept only a plain branch name — because
@@ -573,11 +638,16 @@ export const aoneReader: ReviewPlatformReader = {
     // fetch and diff (`unknown revision` mid-review), and a pre-existing
     // local branch of the reserved name is force-moved by the `+` fetch,
     // then deleted, reflog and all (fsck dangling-commit recovery only).
+    // 一時参照には PID を付ける。
+    // 一つのクローンで同じ MR に対する fetchDiff を二つ同時に実行する場合、レビュー用作業ツリーはメインのクローンと refs/heads を共有するので、同じ名前では一方の finally による削除が他方のフェッチと差分取得の間に入り、レビュー中に「unknown revision」が出る。
+    // 予約名と同名の既存のローカルブランチも強制フェッチで移動し、後始末で reflog とともに削除されるため、復旧には fsck による参照のないコミットの探索が必要になる。
     const ref = `__qwen-review-diff-${prNumber}-${process.pid}`;
     try {
       // Force-fetch (`+`): a stale throwaway ref left by an interrupted
       // earlier run would otherwise make this fetch fail whenever the MR head
       // was rewritten — the normal AGit-Flow iteration shape.
+      // 強制フェッチ（`+`）を使う。
+      // 先の実行が中断して古い一時参照が残った場合も、AGit-Flow の通常の更新で MR の履歴が書き換わるたびにフェッチに失敗しないようにする。
       git('fetch', 'origin', `+${mrHeadRefSpec(prNumber)}:${ref}`);
       // Fetch the target branch so the merge-base is current. If the fetch
       // fails (transient network, expired credential), DISCLOSE it: merge-base
@@ -588,6 +658,11 @@ export const aoneReader: ReviewPlatformReader = {
       // same-named TAG (exit 0, FETCH_HEAD-only, tracking ref untouched —
       // the stale-base state above with no WARNING, since the "fetch
       // succeeded").
+      // マージベースを最新にするため、対象ブランチをフェッチする。
+      // 一時的なネットワーク障害や認証期限切れで失敗した場合は明示する。
+      // 古いローカル参照に対してマージベースを求めると、クローン後に対象ブランチへ入ったすべてのコミットが差分に混ざり得る。
+      // fetch-pr の `baseFetchFailed` と同じ警告である。
+      // 取得元と取得先をブランチの refspec で明示し、名前だけのフェッチで同名タグが選ばれ、成功扱いなのに追跡参照は未更新となるのを防ぐ。
       try {
         git(
           'fetch',
@@ -615,6 +690,8 @@ export const aoneReader: ReviewPlatformReader = {
           // QUALIFIED head side: an unqualified throwaway-ref name resolves
           // in refs/tags before refs/heads — same shadow class as the base
           // arm, on the head.
+          // 先端側も完全な参照名を使う。
+          // 一時参照の名前だけでは refs/heads より先に refs/tags が解決されるため、ベース側と同様に指定を明確にする。
           `refs/heads/${ref}`,
         );
       } catch {
@@ -626,6 +703,10 @@ export const aoneReader: ReviewPlatformReader = {
         // fetch-pr's GitHub path is loud about this same class
         // (`baseFetchFailed` → WARNING); silence here would let the skill
         // review and post findings over a fragment of the change.
+        // 対象のブランチがローカルにない場合は先端とその第一親を比較する。
+        // 一件のコミットからなる AGit-Flow の CR には使えるが、複数コミットの MR では最後の一件分しか返せないため警告する。
+        // 先のフェッチ失敗の警告だけではマージベースを取得できたと誤解される。
+        // GitHub 側の fetch-pr が同様の問題を `baseFetchFailed` で知らせるのと同じく、部分的な差分だけでスキルがレビューして投稿するのを防ぐ。
         process.stderr.write(
           `WARNING: no merge-base with origin/${target} — diffing the head ` +
             `against its first parent; a multi-commit MR's diff may be ` +
@@ -640,11 +721,18 @@ export const aoneReader: ReviewPlatformReader = {
       // Spread the pinned diff config/flags (as fetch-pr/local-diff do): an
       // un-pinned `color.diff=always` makes every `diff --git` line
       // unrecognisable and computeDiffStats returns zeros.
+      // git() には maxBuffer の指定がなく、通常のモノレポの差分でも既定の 1 MiB を超えて ENOBUFS になり得る。
+      // また CRLF を LF に変え、UTF-8 としてデコードするため、latin1 で書く fetch-diff では CJK 文字のバイトも失われる。
+      // gitRaw なら上限は512 MiB、CRLF の変換がなく、書き込みと同じ latin1 を使える。
+      // fetch-pr や local-diff と同じ固定の差分設定とフラグを展開する。
+      // `color.diff=always` の影響を受けるとすべての `diff --git` 行を認識できず computeDiffStats がゼロを返してしまう。
       return gitRaw(
         ...PINNED_DIFF_CONFIG,
         'diff',
         ...PINNED_DIFF_FLAGS,
         // Head side qualified — same shadow class as the merge-base reads.
+        // 先端側には完全な参照名を使う。
+        // マージベースの読み取りと同じ名前の衝突を防ぐため。
         `${base}..refs/heads/${ref}`,
       ).toString('latin1');
     } finally {
@@ -652,6 +740,7 @@ export const aoneReader: ReviewPlatformReader = {
         git('branch', '-D', ref);
       } catch {
         // The ref may not exist if the fetch failed; nothing to clean.
+        // フェッチに失敗した場合は参照が存在せず、後始末も不要になる。
       }
     }
   },
@@ -674,11 +763,18 @@ export const aoneReader: ReviewPlatformReader = {
     // is emitted for a comment the context file carried, which may be a
     // resolved one; a default-only query would throw "not found" for it.
     // The union helper also shape-checks the a1.error/v1 envelope.
+    // Aone のコメントは MR ごとの一つの一覧に並び、本文は `note` に入る。
+    // getReviewContext が表示するものと同じ、解決済みを含む和集合を返す。
+    // ここで本文を再取得するのはコンテキストに省略表示されたコメントであり、解決済みの場合もある。
+    // 既定の一覧だけでは見つからないため、`a1.error/v1` 応答の形式も検査する共通ヘルパーを使う。
     const comments = aoneAllComments(prNumber, ownerRepo);
     const found = comments.find((c) => c.id === id);
     // Throw on a miss — returning '' would be indistinguishable from a
     // genuinely-empty body, and the orchestrator would proceed on corrupted
     // evidence (the GitHub provider 404s on a bad id; keep the seam aligned).
+    // 見つからない場合は例外。
+    // 空文字列だけでは、本当に本文が空のコメントと見分けられず、オーケストレーターが誤った根拠で続行してしまう。
+    // 不正な ID で 404 を返す GitHub 側と扱いをそろえる。
     if (!found) {
       throw new Error(
         `comment ${id} not found in MR ${prNumber} of ${ownerRepo}`,
@@ -698,9 +794,11 @@ export const aoneReader: ReviewPlatformReader = {
       headRefOid: aoneHeadSha(view),
       baseRefName: view.targetBranch ?? 'master',
       // The reviewer clones the repo the CR lives in — never cross-repo.
+      // レビュー担当者は CR があるリポジトリをクローンするため、複数リポジトリをまたぐことはない。
       isCrossRepository: false,
       body: view.description,
       // Aone does not report diff stats; fetch-pr computes them locally.
+      // Aone が返さない差分の統計は fetch-pr がローカルで計算する。
     };
   },
 
@@ -713,6 +811,10 @@ export const aoneReader: ReviewPlatformReader = {
     // by id, envelope-guarded) comes from the shared helper — the SAME one
     // getCommentBody reads, so a refetch note emitted for any rendered
     // comment (resolved included) always finds its body.
+    // GitHub では三つに分かれるコメントを Aone では一つの一覧から取る。
+    // `--sort asc` は GitHub の各エンドポイントと同じ時系列順。
+    // 既定の一覧と `--resolved` を合わせ、ID で重複を除き、エラー応答も検査する getCommentBody と同じヘルパーを使う。
+    // 表示したコメントは解決済みでも、省略表示の案内どおり再取得すれば必ず本文が見つかる。
     const allComments = aoneAllComments(prNumber, ownerRepo);
     // DISCLOSED RESIDUAL: resolved REPLIES stay invisible — the `--resolved`
     // listing returns resolved ROOT inline comments only, and a1 exposes no
@@ -720,6 +822,10 @@ export const aoneReader: ReviewPlatformReader = {
     // discloses, design doc #9617). A resolved thread therefore renders its
     // root without its reply chain; the re-check walk is unaffected (a
     // reply alone never retires a blocker — the code decides).
+    // 残る制約は解決済みスレッドの返信。
+    // `--resolved` は解決済みの先頭のインラインコメントだけを返し、返信も含む一覧は a1 にない（cleanup の監査や設計書 #9617 でも同様）。
+    // そのため解決済みスレッドでは先頭のみを表示する。
+    // 再確認ではコードで解消を判断し、返信だけでブロッカーを外すことはないので影響しない。
     const comments: ReviewContextComment[] = allComments
       .filter((c) => !c.isDraft)
       .map((c) => ({
@@ -736,6 +842,9 @@ export const aoneReader: ReviewPlatformReader = {
     // Aone has no review object: no verdicts. The ledger markers ride the
     // posted summaries, which are thread-level (path-less) comments — those
     // are the carriers, shaped as verdicts for the shared recovery walk.
+    // Aone にレビューオブジェクトはなく、判定一覧もない。
+    // 台帳マーカーは投稿済みの要約、つまりパスを持たないスレッドコメントに入る。
+    // 共通の復元処理が読めるよう、これらを判定と同じ形式にする。
     const carriers: ReviewContextVerdict[] = comments
       .filter((c) => c.path === undefined)
       .map((c) => ({
@@ -758,9 +867,14 @@ export const aoneReader: ReviewPlatformReader = {
       // padded server value must not diverge from the trimmed reads every
       // other subcommand reports (aoneHeadSha's docstring names the read
       // sites; this one joins them).
+      // AGit-Flow ではブランチ名のない先端 SHA が sourceBranch に入るため、`target ← <sha>` と表示すれば内容を正しく伝えられる。
+      // 通常の MR の実際のブランチ名も同じ形式で表示する。
+      // 両方ともプロバイダー共通の先端正規化を通し、サーバーの空白付きの値と他のサブコマンドの結果とのずれを防ぐ。
+      // aoneHeadSha の説明に列挙された利用箇所と同じ扱い。
       headRefName: aoneHeadSha(view),
       headRefOid: aoneHeadSha(view),
       // Aone reports no diff stats; the context header degrades.
+      // Aone が差分の統計を返さないため、コンテキストのヘッダーではその表示を省略する。
       comments,
       verdicts: [],
       ledgerCarriers: carriers,
@@ -775,6 +889,9 @@ export const aoneReader: ReviewPlatformReader = {
     // is wrapped; a non-string account reaching recoverLedger's
     // `.toLowerCase()` would throw into the conservative recovery strip
     // and silently lose the ledger anchor.
+    // ここでは空出力に相当する応答には空文字列を返し、原因を示さない例外や文字列でない値を呼び出し元に渡さない。
+    // JSON の `null` は正しく解析されるが（cleanup の aoneWhoamiAccount でも確認している）、終了コード 0 で標準出力が空だと検査前に a1Json が例外を投げるので、呼び出し自体を保護する。
+    // 文字列以外のアカウントを recoverLedger の `.toLowerCase()` まで通すと、例外を受けた復元処理が保守的に扱い、台帳の基準が黙って失われる。
     try {
       const who = a1Json<{ account?: unknown } | null>('auth', 'whoami');
       return typeof who?.account === 'string' ? who.account : '';
@@ -794,6 +911,10 @@ export const aoneReader: ReviewPlatformReader = {
     // provider discloses on stderr, and a failing re-query (auth expiry,
     // a network blip past the retry budget) must stay distinguishable
     // from the designed coordinates-relay case.
+    // Aone の MR リンクはプラットフォーム自身が返す detailUrl だけから取得する。
+    // 入れ子グループのプロジェクトを owner/repo の末尾二要素から組み立てると、存在しない、または別のリポジトリを指してしまう。
+    // 取得に失敗しても、投稿結果を処理する呼び出し元を失敗させないよう空文字列を返す。
+    // ただし認証の期限切れや再試行後も続くネットワーク障害と、意図どおり識別情報だけを伝える場合は区別できるよう、他の続行可能な異常と同様に標準エラーに理由を出す。
     try {
       return mrView(prNumber, ownerRepo).detailUrl ?? '';
     } catch (err) {
@@ -822,10 +943,20 @@ export const aoneReader: ReviewPlatformReader = {
 // input here, and the consumers map around it (presubmit keys staleness on
 // `outdated` instead).
 // ---------------------------------------------------------------------------
+// `comment-status` と `presubmit` のための Aone のコメント・ステータス取得（docs/design/2026-08-13-review-platform-provider-abstraction.md の第3段階、重複排除と自分の PR の判定）。
+// Aone はインライン、返信、全体の要約がすべて `mr comment list` に並ぶ。
+// 既定の一覧は解決済みを除外し、`--resolved` は解決済みスレッドの先頭のインラインコメントを返す。
+// cleanup の監査で同じコマンドの応答を確認済みで、listMrComments はその和集合を取る。
+// スレッドの紐付けは `parentNoteId`、状態は `closed` と `outdated` で表す。
+// コメントにはコミット位置を示す情報がないため、GitHub の commit_id を用いた分類に相当する入力はない。
+// presubmit は古さの判定に `outdated` を使う。
 
 /** One entry of `a1 repo mr comment list --mr <id> -f json` (the fields the
  *  consumers read; the text is in `note`, `body` stays empty on known a1
  *  versions but is tolerated). */
+// `a1 repo mr comment list --mr <id> -f json` の一件分のうち呼び出し元が読むフィールド。
+// 本文は `note` にある。
+// 既知の a1 バージョンでは `body` は空だが、こちらに本文が入る形式も受け付ける。
 export interface AoneMrComment {
   id: number;
   note?: string;
@@ -833,15 +964,21 @@ export interface AoneMrComment {
   path?: string;
   line?: number | null;
   /** 'right' (new side) or 'left' (old side). */
+  // 'right' は新しい側、'left' は古い側。
   side?: string;
   /** The discussion was resolved — a1 stamps the numeric 1 (measured;
    *  cleanup's RawAoneComment pins the same payload); a boolean stays
    *  tolerated for shape drift. */
+  // 議論が解決済みか。
+  // a1 が数値の 1 を返すことを確認しており、cleanup の RawAoneComment でも同じ形式を確かめている。
+  // 応答形式の変化に備えて真偽値も受け付ける。
   closed?: number | boolean;
   /** The anchor no longer maps to the live head's diff (a past amend moved
    *  the code). */
+  // 過去のコミットの修正でコードが移り、位置が現在の先端の差分に対応しなくなった。
   outdated?: boolean;
   /** Set on replies; points at the thread root. */
+  // 返信に設定され、スレッドの先頭を指す。
   parentNoteId?: number | null;
   isAiComment?: boolean;
   isDraft?: boolean;
@@ -854,6 +991,10 @@ export interface AoneMrComment {
  *  emits ({username} / {account} / {login} / {name} / a bare string). ''
  *  when none is readable — the consumers' identity gates decide what an
  *  unknown account means (never a silent self-match). */
+// a1 の応答に入っているアカウント名。
+// {username}、{account}、{login}、{name}、文字列のみの各形式を受け付ける。
+// 読み取れなければ空文字列を返す。
+// アカウント不明の場合の判断は呼び出し元で行い、暗黙に本人と見なさない。
 export function aoneAccountName(author: unknown): string {
   if (typeof author === 'string') return author.trim();
   if (author !== null && typeof author === 'object') {
@@ -872,6 +1013,10 @@ export function aoneAccountName(author: unknown): string {
  *  authorReplied + drift). A missing author (deleted account) reports '',
  *  which fails the self-PR comparison soft, like the GitHub path's
  *  `author: null` (#9629 consolidated here). */
+// 一回の `mr view` で取得する MR 作成者のアカウントと現在の先端 SHA（AGit-Flow の `sourceBranch` が先端）。
+// presubmit や comment-status が必要とする、自分の PR か、作者が返信したか、先端が移動したかの情報を一回でそろえる。
+// 作者が削除済みなどで不明なら空文字列を返し、自分の PR の比較では不一致とする。
+// GitHub の `author: null` と同様（#9629 で統合）。
 export function getMrAuthorAndHead(
   prNumber: number,
   ownerRepo: string,
@@ -889,6 +1034,9 @@ export function getMrAuthorAndHead(
  *  measures the same command) — a bare `null` stays the tolerated
  *  "no comments" shape, any other non-array must surface a1's `message` as
  *  a named error, not crash `.filter` with an untagged TypeError. */
+// `a1 repo mr comment list` を一度実行し、応答の形式を検証する。
+// a1 は終了コード 0 で正規のエラーオブジェクトを返すこともある（cleanup の a1CommentList で確認）。
+// `null` だけは「コメントなし」とし、それ以外の配列でない値は、`.filter` の TypeError になる前に、a1 の `message` をコマンド名付きで報告する。
 function mrCommentListQuery(...flags: string[]): AoneMrComment[] {
   const out = a1Json<AoneMrComment[] | null>(
     'repo',
@@ -922,6 +1070,12 @@ function mrCommentListQuery(...flags: string[]): AoneMrComment[] {
  *  silently withholding it. Only an explicit `true` reads as unpublished —
  *  an unreadable draft state stays in (fail toward the visible-comment
  *  reading). */
+// MR のコメント一覧（インライン、返信、全体コメント）は、既定の一覧と `--resolved` の一覧を ID の重複を除いて合わせる。
+// 前者は解決済みを除き、後者は解決済みの先頭のインラインコメントを返すことを cleanup の監査でも確認している。
+// 解決済みの返信も含む一覧は a1 にない。
+// 未投稿の下書きは読み取り時に除き、comment-status の索引にも presubmit の重複判定にも入れない。
+// 残った下書きを投稿済みの指摘と誤認し、本当に新しい指摘を重複として黙って省くのを防ぐ。
+// 未投稿と扱うのは明示的な true だけで、不明なものは表示済みの可能性を優先して残す。
 export function listMrComments(
   prNumber: number,
   ownerRepo: string,
@@ -948,6 +1102,7 @@ export function listMrComments(
 }
 
 /** The reviewing account, as `a1 auth whoami -f json` reports it. */
+// `a1 auth whoami -f json` が返す、レビューを行うアカウント。
 export function aoneWhoami(): string {
   const out = a1Json<unknown>('auth', 'whoami');
   return aoneAccountName(out);
@@ -961,6 +1116,11 @@ export function aoneWhoami(): string {
  *  NO checks array was readable — none recognizable, or a found array whose
  *  entries ALL died on that filter — distinct from a found-but-empty array,
  *  which is a real "no gates exist" statement. */
+// `a1 repo mr status` の応答から `checks` 配列を最上位、次に一段下の順に探す。
+// サブコマンドによって応答の包み方が異なるため。
+// オブジェクトでない項目は除外し、文字列をレコードとして読んだために各ゲートを保留中と誤判定しないようにする。
+// 読み取れるチェック配列が見つからないか、見つけた配列の全項目がフィルターで除かれたら null。
+// 一方、実際に空配列があった場合は「ゲートがない」ことを示すので区別する。
 function extractStatusChecks(
   out: unknown,
 ): Array<Record<string, unknown>> | null {
@@ -976,6 +1136,8 @@ function extractStatusChecks(
     // The seed IS the payload — a bare `null` answer (the shape
     // listMrComments tolerates) must read as "no recognizable checks
     // array", not crash the loop on a property read.
+    // 探索の初期値は応答自体。
+    // listMrComments でも許容する単独の `null` は「認識できるチェック配列なし」と扱い、プロパティ参照でループを失敗させない。
     if (container === null || typeof container !== 'object') {
       continue;
     }
@@ -988,6 +1150,8 @@ function extractStatusChecks(
       // A found array the filter empties entirely is the SAME unreadable
       // gate state as no array at all — returning [] here would hand the
       // caller the all-clear shape over a shape drift.
+      // 見つかった配列の全項目がフィルターで除かれた場合も、配列不在と同じくゲート状態を読み取れない。
+      // ここで [] を返すと、応答形式が変わっただけなのに呼び出し元がすべて正常と判定してしまう。
       if (objects.length === 0 && checks.length > 0) return null;
       return objects;
     }
@@ -1002,6 +1166,11 @@ function extractStatusChecks(
  *  readable `checks` array was present — none recognizable, or one every
  *  entry of which was garbage — the caller maps that unreadable gate
  *  state to pending, never to the all-clear. */
+// MR のマージ条件と CI チェック（`a1 repo mr status <id> -f json`）。
+// 空配列が実際にあれば `[]` を保持する。
+// GitHub と同じ「CI 自体がない」形式で、分類は件数ゼロの `no_checks` となり判定を引き下げない。
+// 一方、応答があっても識別可能な `checks` 配列がない、または全項目の形式が不正なら `undefined` とする。
+// 呼び出し元はこれを未確定として扱い、すべて正常と見なさない。
 export function getMrStatusChecks(
   prNumber: number,
   ownerRepo: string,
@@ -1030,8 +1199,13 @@ export function getMrStatusChecks(
 // something not yet posted), so a mid-batch failure leaves a state the
 // terminal report can describe exactly.
 // ---------------------------------------------------------------------------
+// `qwen review submit` の Aone 向け書き込み（docs/design/2026-08-13-review-platform-provider-abstraction.md の第3段階）。
+// Aone にレビュー一括作成 API はないため、インラインの指摘一件につき一回の `a1 repo mr comment create` と要約一回、さらに APPROVE の場合は `a1 repo mr approve` を呼ぶ。
+// 順序は設計の Q5 に従いインラインを先に、要約を最後に投稿する。
+// 要約が未投稿の内容を参照することがなく、途中で失敗しても端末に正確な反映状況を表示できる。
 
 /** One inline finding as it lands on the MR. */
+// MR に投稿するインラインの指摘一件分。
 export interface AoneInlineComment {
   path: string;
   /**
@@ -1045,6 +1219,13 @@ export interface AoneInlineComment {
    * unanchorable BEFORE this batch is built — nothing reaching here is
    * unvouched.
    */
+  // 差分の新しい側の行番号。
+  // 複数行にわたる指摘はその末尾行に投稿する。
+  // a1 の `--line` は新しい側の位置しか指定できず、古い側には紐付けられない（2026-08-21 の確認。
+  // docs/design/2026-08-21-review-aone-removed-line-anchoring.md 参照）。
+  // プラットフォームは整数ならどれでも受け付けるので、間違った行番号も新しい側の同番号の行に黙って付く。
+  // submit はこのバッチを作る前に、取得済みの差分で全位置を照合し、紐付けられない指摘を移す。
+  // ここに来るものはすべて確認済み。
   line: number;
   body: string;
 }
@@ -1053,26 +1234,36 @@ export interface AoneSubmitRequest {
   prNumber: number;
   ownerRepo: string;
   /** The head SHA the review was composed against (GitHub's commit_id). */
+  // レビューを作成するときに対象とした先端 SHA（GitHub の commit_id）。
   commitId: string;
   event: 'APPROVE' | 'REQUEST_CHANGES' | 'COMMENT';
   /** The composed summary body. */
+  // 作成済みのレビュー要約の本文。
   body: string;
   comments: AoneInlineComment[];
 }
 
 export interface AoneSubmitResult {
   /** Ids of the inline comments created (only the ones a1 reported). */
+  // 作成したインラインコメントの ID。
+  // a1 が返したものだけを含める。
   inlineCommentIds: number[];
   /** How many inline comments were created — ids are best-effort. */
+  // 作成したインラインコメントの件数。
+  // すべての ID が取得できるとは限らない。
   postedInline: number;
   summaryCommentId?: number;
   summaryPosted: boolean;
   /** False only when the event was APPROVE and the approve call failed. */
+  // イベントが APPROVE で、承認の呼び出しに失敗した場合だけ false。
   approved: boolean;
   approveError?: string;
   /** True when the head moved DURING the posting batch — the pre-write
    *  drift gate is check-then-post, so an amend pushed mid-batch orphans
    *  every inline comment; the post stands but the pins may not. */
+  // 投稿バッチの実行中に先端が移動した場合は true。
+  // 投稿直前に検査してから書き込む方式なので、途中で amend をプッシュすると、すべてのインラインの指摘が古いコードを指し得る。
+  // 投稿自体は有効でも、行との対応は保証できない。
   headMovedDuringPost?: boolean;
   webUrl: string;
 }
@@ -1098,6 +1289,15 @@ export interface AoneSubmitResult {
  * failed — "could not verify" is not "verified stable", but it also
  * must not mask the post failure.
  */
+// 一連の書き込みが途中で失敗し、レビューの一部はすでに MR にある状態。
+// 反映済みの件数を構造化して submit が正確に報告し、最初から再実行して二重投稿しないよう案内する。
+// `ambiguous` は、失敗とされた書き込み自体もサーバーに届いた可能性を表す。
+// 書き込み終了後のタイムアウト、応答途中の接続リセット、書き込み後の HTTP 5xx など、実行エラーだけでは拒否と受理後の切断を区別できない。
+// 未反映と数えて再試行すれば投稿が重複するため、再実行を避ける案内では曖昧な一件も反映済みと扱う。
+// 一件多く数える影響は表示だけで済む。
+// `headMovedDuringPost` は、成功時と同じ投稿後の先端の再確認結果。
+// 数分かかる逐次実行の途中で AGit-Flow の amend がプッシュされると、投稿済みの位置が古いコードを指す。
+// 再確認自体に失敗した場合は undefined とし、「確認不能」と「変化なし」を区別しつつ投稿失敗そのものを隠さない。
 export class AonePartialPostError extends Error {
   constructor(
     message: string,
@@ -1116,6 +1316,9 @@ export class AonePartialPostError extends Error {
  *  `{id}`, or one level nested (`{comment|note|result|data: {id}}`). The
  *  id feeds the failure report and tomorrow's audit; a miss degrades to
  *  "posted, id unknown", never to a failed submit. */
+// 作成したコメントの ID を、取得できる範囲で読む。
+// `{id}` または一段入れ子の `{comment|note|result|data: {id}}` を受け付ける。
+// 失敗時の報告や後日の監査に使うが、取得できなくても投稿失敗とはせず「投稿済み、ID 不明」とする。
 function createdCommentId(out: unknown): number | undefined {
   if (out === null || typeof out !== 'object') return undefined;
   const o = out as Record<string, unknown>;
@@ -1151,6 +1354,15 @@ function createMrComment(
   // a failure. Throwing on the parse miss would undercount the partial-post
   // report by exactly this comment and, if it was the first, suppress the
   // do-not-re-run advisory altogether (see aone-client.ts).
+  // プラットフォームの制約により AI コメントの印は付けない。
+  // 2026-08-21 に確認用 CR で調べたところ（#9614）、`comment create` はこの投稿アカウントの `isAiComment` を自動設定せず、全体コメントもインラインも数分後の非同期分類の再確認で false だった。
+  // a1 v0.1.90 にそれを指定するフラグもない。
+  // したがって投稿は通常の議論のマージ条件に入り、専用の ai_comment 条件には入らない。
+  // submit の REQUEST_CHANGES の説明でこの点を伝える。
+  // 将来フラグが追加されたらここで渡す。
+  // a1JsonOnce は書き込みの実行失敗を伝播し、それまでに投稿できた件数を部分失敗の経路で数える。
+  // 一方、実行が成功して解析だけ失敗した場合は「受理済み、ID 不明」。
+  // そうしないと、この一件を過少計上し、最初の一件なら再実行しないようにとの案内まで消える（aone-client.ts 参照）。
   const out = a1JsonOnce<unknown>(
     'repo',
     'mr',
@@ -1169,6 +1381,8 @@ function createMrComment(
 
 /** The cause of an a1 failure for a terminal report — the one line the
  *  user reads, capped so a kilobyte stack trace never lands there. */
+// 端末の報告には a1 の失敗原因を一行で出す。
+// 長大なスタックトレースが入らないよう上限を設ける。
 function a1Cause(err: unknown): string {
   const e = err as Error & {
     stderr?: Buffer | string;
@@ -1190,6 +1404,11 @@ function a1Cause(err: unknown): string {
   // crash before writing) has no trustworthy text source at all, so the
   // fallback reports the EXIT FACTS, never the message: parsing it would
   // quote a line of the operator's own review text as the "cause".
+  // execFileSync が投げるメッセージは、ここでは原因のテキストとして使わない。
+  // 先頭の「Command failed: a1 …」に Node が引数全体を埋め込み、コメント作成時には複数行のレビュー本文まで入るため。
+  // a1 の実際のエラーは捕捉した `stderr` にある。
+  // 120秒の期限での終了（aone-client にあるとおり通常 stderr はない）、SIGKILL、メモリ不足、出力前の異常終了などで stderr が空なら、信頼できる原因テキストはない。
+  // 終了状態だけを示し、利用者のレビュー本文の一行を「原因」として表示しない。
   const stderr = e.stderr === undefined ? undefined : String(e.stderr);
   const cause =
     (stderr === undefined ? undefined : firstLine(stderr)) ??
@@ -1206,6 +1425,10 @@ function a1Cause(err: unknown): string {
  *  degrades to unknown; it never masks the outcome it reports on (the
  *  post failure on the partial path, the post itself on the success
  *  path). */
+// 投稿後の二つの報告経路で使う先端の再確認を一か所にまとめる。
+// 作成時の `commitId` から MR の先端が動いたかを返す。
+// 再読に失敗した場合や比較用の先端が得られなかった場合は undefined とし、「確認不能」を「変化なし」とは扱わない。
+// 部分失敗時は投稿失敗を、成功時は投稿成功を隠さない。
 function headMovedSinceCompose(
   prNumber: number,
   ownerRepo: string,
@@ -1235,6 +1458,14 @@ function headMovedSinceCompose(
  * the review is fully posted, only the native approval is missing, and
  * the result says so.
  */
+// 作成済みレビューを Aone の MR に投稿する。
+// 設計の D6 に従い、APPROVE は要約の投稿後に標準の `mr approve` を実行し、COMMENT は要約だけを投稿する。
+// REQUEST_CHANGES には標準の操作がないため、要約に明示的なブロッキングの見出しを付け、未解決のインラインの Critical 指摘を通常の議論のマージ条件に反映する。
+// a1 では AI コメントと指定できないため、ai_comment 条件には入らない（createMrComment 参照）。
+// 先端が変わっていれば書き込み前に例外にする。
+// GitHub API がサーバー側で確認する commit_id に対応する。
+// バッチの途中で書き込みに失敗したら AonePartialPostError。
+// 標準の承認操作だけが失敗した場合はレビュー自体はすべて投稿済みなので、例外にせず結果で伝える。
 export function submitAoneReview(req: AoneSubmitRequest): AoneSubmitResult {
   checkOwnerRepo(req.ownerRepo);
   ensureAoneAuthenticated();
@@ -1246,6 +1477,9 @@ export function submitAoneReview(req: AoneSubmitRequest): AoneSubmitResult {
   // review composed against the orphaned head would pin every inline
   // comment at code the author already replaced. An empty sourceBranch
   // cannot gate — nothing to compare against — and posts unanchored.
+  // a1 のコメントにはコミットへの紐付けがないので、GitHub の Create Review API がサーバー側で行う先端の確認（commit_id が変わったときの 422）をここで行う。
+  // AGit-Flow の更新は単一コミットを amend するため、すでに置き換えられた先端向けのレビューを投稿するとすべてのインライン位置が古いコードに付く。
+  // sourceBranch が空なら比較対象がなく、先端を確定できないまま投稿する。
   const liveHead = aoneHeadSha(view);
   if (liveHead !== '' && liveHead !== req.commitId) {
     throw new Error(
@@ -1267,6 +1501,12 @@ export function submitAoneReview(req: AoneSubmitRequest): AoneSubmitResult {
   // front so the batch refuses WHOLE, before anything posts. (The GitHub
   // branch streams over stdin precisely to dodge this; a1 has no stdin or
   // file input for `--message`, so a size gate is the honest substitute.)
+  // a1 はコメント本文全体を一つの引数として取り、Linux の一引数の上限 MAX_ARG_STRLEN は131072バイト。
+  // compose-review の BODY_MAX_CHARS は GitHub 向けの65,536文字で、バイト数ではない。
+  // CJK の文字は UTF-8 で3バイトのものがあり、二言語の本文には中国語の全文も重ねて入る。
+  // 長い中国語レビューでは作成側の上限内でも OS の引数上限を超え、最後に送る要約が E2BIG で失敗し、MR にインラインのブロッカーだけが残る。
+  // 何も投稿する前に全メッセージを検査し、上限超過ならバッチ全体を拒否する。
+  // GitHub 側は標準入力を使うが、a1 の `--message` には標準入力やファイルから渡す方法がないためサイズを検査する。
   const A1_ARG_MAX_BYTES = 131072;
   const summaryMessage =
     req.event === 'REQUEST_CHANGES'
@@ -1311,6 +1551,12 @@ export function submitAoneReview(req: AoneSubmitRequest): AoneSubmitResult {
     // `summaryMessage` is what the size gate above measures — one view of
     // the decision, not two. (For COMMENT/APPROVE, summaryMessage ===
     // req.body, so an empty body still skips.)
+    // 空の要約は投稿しない。
+    // a1 は `-m ''` を拒否し、空コメントを置く意味もない。
+    // 判定には元の本文でなく、実際の投稿内容 `summaryMessage` を使う。
+    // REQUEST_CHANGES は冒頭にブロッキングの見出しを足すので、インラインのみの Critical 指摘で C≥1 となり本文が空の場合も、見出しは投稿する。
+    // 上のサイズ検査も同じ `summaryMessage` を測る。
+    // COMMENT と APPROVE では summaryMessage === req.body のため、空の本文は従来どおり投稿しない。
     if (summaryMessage.trim() !== '') {
       summaryCommentId = createMrComment(
         req.prNumber,
@@ -1326,11 +1572,17 @@ export function submitAoneReview(req: AoneSubmitRequest): AoneSubmitResult {
     // transport died", so the failing write may ALREADY be live on the
     // MR even though the count never saw it: mark the failure ambiguous
     // so submit's do-not-re-run advisory fires regardless of the count.
+    // ここに届くエラーは書き込みコマンド自体の失敗だけで、解析失敗は一段下で許容する。
+    // 実行失敗では拒否と受理後の切断が区別できず、件数に表れなくても失敗した投稿がすでに MR にある可能性がある。
+    // 曖昧な失敗として、件数にかかわらず submit が再実行しないよう案内する。
     const ids = postedIds.filter((n): n is number => typeof n === 'number');
     // State the summary's fate explicitly when it was the write that died:
     // "N of N inline comment(s) landed" alone reads as a complete review,
     // but the verdict carrier (the blocking header on a Request changes)
     // is then absent from the MR — the one fact remainder-completion needs.
+    // 要約の書き込みに失敗した場合はその結果を明記する。
+    // 「N 件中 N 件のインラインコメントを投稿」だけではレビュー完了に見えるが、判定を担う要約（変更要求ならブロッキングの見出し）が MR にない。
+    // 残りを完了するのに必要な情報である。
     const summaryFate =
       !summaryPosted && postedIds.length === req.comments.length
         ? `; the summary did NOT land`
@@ -1338,6 +1590,8 @@ export function submitAoneReview(req: AoneSubmitRequest): AoneSubmitResult {
     // The same mid-batch drift disclosure the success path carries: an
     // amend pushed during the batch orphans the landed pins, and a write
     // failure must not silently drop the warning.
+    // 成功時と同じく、バッチ実行中の先端移動を知らせる。
+    // 途中で amend がプッシュされると、すでに付けたコメントの位置が古くなるため、書き込みに失敗した場合も警告を出す。
     throw new AonePartialPostError(
       `posting to MR ${req.prNumber} of ${req.ownerRepo} failed after ` +
         `${postedIds.length} of ${req.comments.length} inline comment(s)` +
@@ -1369,6 +1623,8 @@ export function submitAoneReview(req: AoneSubmitRequest): AoneSubmitResult {
       // Not a failed review — inline + summary are posted; only the
       // native approval is missing. Report it and let the user re-run
       // the one missing command.
+      // インラインと要約は投稿済みで、標準の承認だけが不足している。
+      // レビュー失敗とせず、その旨を伝えて、ユーザーが不足した一つのコマンドだけを再実行できるようにする。
       approveError = a1Cause(err);
     }
   }
@@ -1386,6 +1642,10 @@ export function submitAoneReview(req: AoneSubmitRequest): AoneSubmitResult {
     // execs (minutes for a long review), so a head that moves DURING it
     // slips the gate — re-read once and disclose; the success report must
     // not claim the pins held, and a read failure must not fail the post.
+    // 上の先端確認を済ませてから、N+1 回のコマンドを順に実行する。
+    // 長いレビューでは数分かかり、その間の先端移動は最初の確認では分からない。
+    // 最後に一度読み直して結果を伝える。
+    // 確認できなければ、成功報告で位置が変わらなかったと断言せず、同時に投稿自体を失敗扱いにもしない。
     headMovedDuringPost: headMovedSinceCompose(
       req.prNumber,
       req.ownerRepo,

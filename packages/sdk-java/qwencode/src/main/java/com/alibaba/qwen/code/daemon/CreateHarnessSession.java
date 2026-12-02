@@ -5,7 +5,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
 
-/** Input for creating a Hosted Harness session with a caller-owned UUID. */
+/** Input for creating a Hosted Harness session with a caller-owned UUID. （呼び出し元が用意した UUID で Hosted Harness セッションを作成するための入力。） */
 public final class CreateHarnessSession {
     private final String harnessSessionId;
     private final HostedHarnessPlacement harnessPlacement;
@@ -164,7 +164,7 @@ public final class CreateHarnessSession {
         private boolean foregroundOnly;
         private boolean childSnapshots;
 
-        /** Restricts the saved Session to files and foreground Shell on an SSH Runtime. */
+        /** Restricts the saved Session to files and foreground Shell on an SSH Runtime. （保存する Session で利用可能な操作を、SSH Runtime 上のファイル操作とフォアグラウンドの Shell に限定する。） */
         public Builder foregroundOnly(boolean value) {
             this.foregroundOnly = value;
             return this;
@@ -175,6 +175,12 @@ public final class CreateHarnessSession {
          * the Hosted Agent tool admits {@code isolation: "worktree"}. It
          * describes the host, so it travels on every create and load and is
          * never persisted with the Session.
+         *
+         * 日本語
+         * #13753 I2：この制御プレーンが子 Workspace を提供し、
+         * Hosted Agent ツールで {@code isolation: "worktree"} を
+         * 受け付けられるかを示す。ホストの能力なので、
+         * 作成・読み込みのたびに送り、Session には永続化しない。
          */
         public Builder childWorkspaces(boolean value) {
             this.childWorkspaces = value;
@@ -186,6 +192,12 @@ public final class CreateHarnessSession {
          * snapshot children, so the Hosted Agent tool admits {@code
          * isolation: "snapshot"}. Sent only beside {@link #childWorkspaces};
          * like it, it describes the host and is never persisted.
+         *
+         * 日本語
+         * #13753 I3：この制御プレーンが読み取り専用スナップショットの
+         * 子も提供し、Hosted Agent ツールで {@code
+         * isolation: "snapshot"} を受け付けられるかを示す。{@link #childWorkspaces} と
+         * 一緒にだけ送り、同じくホストの能力として扱い、永続化しない。
          */
         public Builder childSnapshots(boolean value) {
             this.childSnapshots = value;
@@ -228,7 +240,7 @@ public final class CreateHarnessSession {
             return this;
         }
 
-        /** Raw Shell output budget for remote publication, persisted with the Session. */
+        /** Raw Shell output budget for remote publication, persisted with the Session. （リモートに公開する Shell の生出力の上限。Session とともに永続化する。） */
         public Builder captureBytes(long value) {
             if (value < 1 || value > (1L << 41)) {
                 throw new IllegalArgumentException("Invalid capture byte budget");
@@ -306,7 +318,7 @@ public final class CreateHarnessSession {
             return this;
         }
 
-        /** Public Shell admission keeps the private Shell lane's child agent tool off this Session. */
+        /** Public Shell admission keeps the private Shell lane's child agent tool off this Session. （公開 Shell の受け入れ条件により、非公開 Shell 経路の子エージェントツールはこの Session で使用できない。） */
         public Builder suppressChildAgents() {
             this.suppressChildAgents = true;
             return this;
@@ -317,6 +329,12 @@ public final class CreateHarnessSession {
          * root Sessions, the launching child run id and the tree depth; the
          * Hosted side persists it with the Session's definition, so a load
          * answers the same depth.
+         *
+         * 日本語
+         * H4b：子 Session の親子関係。本文には親と
+         * ルートの Session、起動された子の実行 ID、ツリー内で
+         * の深さを含める。Hosted 側で Session 定義とともに
+         * 永続化するので、読み込み時も同じ深さが返る。
          */
         public Builder lineage(String parentSessionId, String rootSessionId,
                 String parentChildRunId, int depth) {

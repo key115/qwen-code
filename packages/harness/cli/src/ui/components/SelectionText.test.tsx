@@ -13,6 +13,8 @@ import { SelectionText } from './SelectionText.js';
 
 // The suite-wide tokenizer shim discards ANSI styles. Use the real tokenizer
 // here so the SVG assertions verify actual colors rather than plain text.
+// テスト共通の簡易トークナイザーは ANSI 装飾を落とす。
+// SVG でプレーンテキストだけでなく実際の色を検証するため、ここは本来のトークナイザーを使う。
 vi.mock(
   '@alcalzone/ansi-tokenize',
   async () =>

@@ -42,6 +42,10 @@ import static com.alibaba.qwen.code.runtimebroker.service.RuntimeBrokerSupport.w
  * The drain/close cascade: harness drain, resident close, storage retirement,
  * and the stop-proof and receipt protocol that retires a binding's Sessions
  * and worker. Routine release never reaches this path.
+ *
+ * ドレインとクローズの連鎖処理。Harness のドレイン、常駐セッションのクローズ、ストレージの解放、
+ * 停止証拠と受領記録に基づくバインディング配下のセッションおよびワーカーの終了を担う。
+ * 通常の解放ではこの経路に入らない。
  */
 final class RuntimeDrainCoordinator {
     private final RuntimeBindingRegistry bindingRegistry;
@@ -109,6 +113,8 @@ final class RuntimeDrainCoordinator {
         }
         // Per-Session evidence never needs a shared worker stopped, so stoppedOnly
         // applies to Session-isolated bindings alone.
+        // セッション単位の証拠のために共有ワーカーを停止する必要はないので、stoppedOnly はセッションごと
+        // に分離したバインディングだけに適用する。
         return drainResourceBindings(tenantId, harnessSessionId, authority, stoppedOnly, null)
                 .thenCompose(ignored -> settleHarnessSessions(tenantId, harnessSessionId, authority, true, null));
     }
@@ -122,7 +128,10 @@ final class RuntimeDrainCoordinator {
         return settleHarnessSessions(tenantId, harnessSessionId, authority, false, null);
     }
 
-    /** Stops ordinary holds before MCP drains; shared workers remain owned by their other Sessions. */
+    /** Stops ordinary holds before MCP drains; shared workers remain owned by their other Sessions.
+     * MCP のドレインに先立って通常の保持対象を停止する。共有ワーカーは他のセッションが引き続き所有
+     * する。
+     */
     private CompletionStage<Void> settleHarnessSessions(String tenantId, String harnessSessionId,
             RuntimeLifecycleAuthority authority, boolean release, RuntimeSessionRecord after) {
         var batch = sessionRepository.findActiveByHarnessSession(tenantId, harnessSessionId, after, 100);
@@ -350,6 +359,9 @@ final class RuntimeDrainCoordinator {
             // A Shell in flight, a lost worker and a proven absence are all
             // short of the one proof this lane accepts: the original worker's
             // own drained stop. Keep the storage holder and ask for recovery.
+            // Shell の実行中、ワーカーの喪失、不在の確定のいずれも、この経路が受け入れる唯一の証拠にはなら
+            // ない。必要なのは元のワーカー自身によるドレイン済みの停止である。ストレージの保持者を維持して
+            // 回復を求める。
             bindingRegistry.releaseOperationQuietly(claimed.getBindingId(), claimed.getOperationGeneration());
             return failed(activeExecutions
                     ? conflict("workspace_close_execution_unsettled", "Original Shell resources are unsettled")
@@ -376,6 +388,9 @@ final class RuntimeDrainCoordinator {
             // A LOST binding has no stop proof yet: stop the worker and commit
             // its receipt before releasing any row, so the release below runs
             // on proven retirement instead of a runtime the broker lost track of.
+            // LOST のバインディングにはまだ停止の証拠がない。どの行も解放する前にワーカーを停止し、
+            // その受領記録をコミットする。これにより後続の解放は、Broker が行方を把握できなくなっただけの
+            // Runtime ではなく、終了が確認された Runtime に基づいて行われる。
             if (draining.getDrainReceipt() != null || absence != null || authority != null || lost) {
                 if (authority != null) {
                     bindingRepository.requireHarnessCleanup(draining.getRequest().getScope(), draining.getRequest().getIsolationKey(), authority);
@@ -396,6 +411,9 @@ final class RuntimeDrainCoordinator {
                 // The sessions release — and their sweep of provably ended
                 // background exits — run BEFORE the unsettled gate: a row the
                 // sweep can prove never blocks the close on a stale active.
+                // セッションの解放と、終了を証明できるバックグラウンド処理の走査は、未決着の行に関する検査
+                // より先に行う。走査で終了を確認できる行が古いアクティブ状態を理由にクローズを妨げることは
+                // ない。
                 releaseDrainedSessions(draining, renewal, authority)).thenCompose(ignored -> {
                     if (sessionRepository.countActiveByBinding(draining.getBindingId(), draining.getGeneration()) != 0
                             || executionRepository.hasActiveByBinding(draining.getBindingId(), draining.getGeneration())) {
@@ -459,6 +477,10 @@ final class RuntimeDrainCoordinator {
      * Releases the drained Sessions, and escalates a worker that refuses to
      * release to the durable stop this drain arm already owns. Only the close
      * cascade reaches this path: a routine release never stops a worker.
+     *
+     * ドレイン済みのセッションを解放する。解放に応じないワーカーは、このドレイン経路がすでに所有
+     * する、停止を永続的に記録する手続きに移す。ここに到達するのは連鎖的なクローズだけで、通常の解放
+     * ではワーカーを停止しない。
      */
     private CompletionStage<Void> releaseDrainedSessions(RuntimeBindingRecord binding,
             BindingRenewal renewal, RuntimeLifecycleAuthority authority) {
@@ -480,11 +502,17 @@ final class RuntimeDrainCoordinator {
      * Their worker is stopped and their rows are released, so no writer can
      * still hold the storage. Runs before the binding is marked RELEASED, so a
      * crash retries it; the exact-match clear cannot touch a newer holder.
+     *
+     * このドレインで終了したセッションについて、永続化された Workspace の所有権を解除する。
+     * ワーカーは停止し行も解放されたので、ストレージを保持する書き込み元は残っていない。
+     * バインディングを RELEASED にする前に実行するため、クラッシュ後に再試行できる。
+     * 完全一致する保持者だけを解除するので、新しい保持者には影響しない。
      */
     private CompletionStage<Void> releaseRetiredHolders(RuntimeBindingRecord binding, BindingRenewal renewal,
             RuntimeLifecycleAuthority authority) {
         var current = renewal.requireDrainClaim();
         // Physical retirement is authorized only by the committed native receipt.
+        // 実体の解放を許す根拠は、コミット済みのネイティブ受領記録だけである。
         if (!binding.getRequest().isManagedContext() || binding.getLease() == null
                 || current.getDrainReceipt() == null) {
             return CompletableFuture.completedFuture(null);
@@ -649,6 +677,8 @@ final class RuntimeDrainCoordinator {
                             }
                             // A lost shared worker settles through the loss path; one
                             // Session's close never retires the binding.
+                            // 失われた共有ワーカーは消失時の経路で確定する。一つのセッションのクローズで
+                            // バインディングを破棄することはない。
                             if (renewal == null && HarnessOwnership.sharesRuntimeSessions(binding.getRequest())) {
                                 return failed(conflict("workspace_close_identity_unverified", "Original shared worker is unavailable"));
                             }
@@ -660,6 +690,8 @@ final class RuntimeDrainCoordinator {
                             }
                             // Absence cannot confirm a Session release. Persist the
                             // original worker's stop receipt before releasing its rows.
+                            // 不在という観測からはセッションの解放を確定できない。行を解放する前に元のワーカーの
+                            // 停止受領記録を永続化する。
                             return stopAcknowledgedRuntime(renewal.requireDrainClaim(), renewal, null)
                                     .thenAccept(receipt -> {
                                         renewal.persistDrainReceipt(receipt);
@@ -716,6 +748,8 @@ final class RuntimeDrainCoordinator {
             // The close cascade's release is the drain arm: a live hold row
             // gets its stop here, where the caller's fence can wait for the
             // proof, never on a turn's routine release.
+            // 連鎖的なクローズでの解放はドレイン経路である。稼働中の保持行にはこの経路で停止をかける。
+            // 呼び出し側がフェンスを保ったまま証拠を待てるためで、ターンの通常の解放では停止しない。
             return sessionRelease.releaseSession(original, true).thenAccept(released -> {
                 if (!Boolean.TRUE.equals(released)) {
                     throw unavailable("runtime_session_release_failed", "Original Session has not released");

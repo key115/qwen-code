@@ -49,6 +49,7 @@ const TOOL_LABELS: Record<CoreToolCallStatus, UiMessageKey> = {
 };
 
 /** Keep the tool-response lifecycle distinct from a yielded script's state. */
+// ツール応答のライフサイクルと、途中で制御を返したスクリプトの状態を区別する。
 export const CodeModeToolMessage: React.FC<
   ToolMessageProps & { foldLevel: FoldLevel }
 > = ({
@@ -70,6 +71,8 @@ export const CodeModeToolMessage: React.FC<
   const yielded = status === CoreToolCallStatus.Success && scriptStatus === 'running';
   // A yielded response is a historical receipt: use a neutral, static marker,
   // not a success marker or an animation that survives later wait completion.
+  // 途中で制御を返した応答は過去の受領記録。
+  // 成功の印や、後続の待機が終わった後も残るアニメーションを付けず、中立的な静止記号を使う。
   const indicatorStatus = yielded
     ? CoreToolCallStatus.Scheduled
     : scriptStatus === 'cancelled'
@@ -115,8 +118,10 @@ export const CodeModeToolMessage: React.FC<
   const settings = useSettings();
   const themeRevision = useThemeRevision();
   // Live child updates re-render this message; re-highlighting the script each time is wasted.
+  // 子からの更新でこのメッセージは再描画されるが、毎回同じスクリプトの構文強調をやり直す必要はない。
   const highlighted = useMemo(() => {
     // Highlighted nodes capture colors from the current theme.
+    // 強調表示したノードは現在のテーマの配色を保持する。
     void themeRevision;
     return source && expanded
       ? colorizeCode({

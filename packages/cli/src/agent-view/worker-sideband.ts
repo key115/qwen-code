@@ -115,6 +115,11 @@ export async function sendAgentViewWorkerEvent(
     // Stamp at emit time so the dequeue ordering guard (event.at vs
     // lastQueuedPromptAt) protects in production — worker events are
     // otherwise built without an `at` field.
+    //
+    // 日本語
+    // イベントを発行する時点で時刻を付ける。これにより、キューから外す順序を
+    // event.at と lastQueuedPromptAt で確認する処理が本番でも働く。
+    // そのままでは、ワーカーイベントに `at` フィールドが付かない。
     at: new Date().toISOString(),
     sessionId: sideband.sessionId,
     token: sideband.token,
@@ -189,6 +194,10 @@ export async function reportAgentViewWorkerState(
     ...(promptId ? { promptId } : {}),
     // activeCwd is guaranteed by readAgentViewWorkerSidebandEnv and survives
     // a deleted cwd, unlike process.cwd(), which throws ENOENT.
+    //
+    // 日本語
+    // activeCwd は readAgentViewWorkerSidebandEnv で確保され、作業ディレクトリを削除しても参照できる。
+    // この場合、process.cwd() は ENOENT を投げる。
     cwd: report.cwd ?? sideband.activeCwd,
   } as const;
   const key = JSON.stringify(event);

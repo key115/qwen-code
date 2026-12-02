@@ -107,6 +107,10 @@ final class JournalLifecycleAuthorization {
         // any long holder of them wedges unrelated Sessions (#13800). The
         // Session root is locked before the drain admission reads the head
         // row, keeping the root-then-head order of every other writer.
+        // 通常の認可では、ドレインとヘッド行で Session ごとに書き込み可否を確認する。
+        // テナント全体のガード行を取るのはライフサイクルと公開の経路に限る。通常処理でも取ると、
+        // 長時間保持された行が無関係な Session まで待たせる（#13800）。ドレインの受け入れ判定がヘッド行
+        // を読む前に Session ルートをロックし、他のすべての書き込み経路と同じ順序を守る。
         ToolPublicationRetentionStore.lockSessionRoot(jdbc, tenantId, sessionId);
         fencing.requirePlacement(tenantId, request.workspaceId(), sessionId, writerToken, request.writerId(), false);
         if (!"legacy-close".equals(request.kind()) || !JdbcWorkspaceLifecycleStore.legacyClose(jdbc, tenantId, sessionId)) {

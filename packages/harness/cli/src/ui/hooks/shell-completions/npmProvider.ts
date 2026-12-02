@@ -73,6 +73,7 @@ export const npmProvider: ShellCompletionProvider = {
         };
       } catch {
         // No package.json or invalid JSON
+        // package.json がないか、JSON が不正。
         return { suggestions: [], exclusive: true };
       }
     }

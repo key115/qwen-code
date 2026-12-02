@@ -20,6 +20,10 @@ import {
  *       at Socket._write (node:net:1183:8)
  *       at Writable.write (node:internal/streams/writable:508:10)
  *       at Ink.throttledLog.throttle.leading (chunk-O4KNCAX4.js:18137:29)
+ *
+ * 日本語
+ * PTY のマスター側が終了（端末を閉じたか切断した）した後に書き込むと、Node.js はこの形式のエラーを返す。
+ * 実際の PTY で再現し、#11783 のデバッグログでも確認した。
  */
 const writeEio = (): Error =>
   Object.assign(new Error('write EIO'), {
@@ -73,6 +77,10 @@ describe('isExpectedPtyRaceError', () => {
     ],
     // EIO from something other than a pty read/write must not be swept up just
     // because the errno matches.
+    //
+    // 日本語
+    // PTY の読み書き以外で発生した EIO は、
+    // errno が一致するという理由だけで除外してはいけない。
     [
       'an EIO with neither read nor write in the message',
       Object.assign(new Error('device not available'), { code: 'EIO' }),

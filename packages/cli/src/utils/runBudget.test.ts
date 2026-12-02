@@ -44,6 +44,11 @@ describe('parseDurationSeconds', () => {
     // Previously a tiny budget like `500ms` parsed cleanly and immediately
     // aborted the run on the next event-loop tick. That's a typo, not a
     // useful guardrail.
+    //
+    // 日本語
+    // 以前は `500ms` のように短すぎる制限でも解析に成功し、
+    // 次のイベントループの反復ですぐに実行が中断された。
+    // そのような設定は有用な制限というより入力ミス。
     expect(() => parseDurationSeconds('500ms')).toThrow(/minimum/i);
     expect(() => parseDurationSeconds('1ms')).toThrow(/minimum/i);
     expect(() => parseDurationSeconds('0.5')).toThrow(/minimum/i);
@@ -52,6 +57,10 @@ describe('parseDurationSeconds', () => {
   it('rejects values larger than Node.js can safely time out on', () => {
     // The regex doesn't accept `d`, so `100d` fails as a format error;
     // `2400h` parses but exceeds MAX_WALL_TIME_SECONDS (~24.8d).
+    //
+    // 日本語
+    // 正規表現は `d` を受け付けないため、`100d` は形式エラーになる。
+    // `2400h` は解析できるが、MAX_WALL_TIME_SECONDS（約 24.8 日）を超える。
     expect(() => parseDurationSeconds('100d')).toThrow();
     expect(() => parseDurationSeconds('2400h')).toThrow();
   });
@@ -138,6 +147,10 @@ describe('validateGoalMaxTurns', () => {
   it('says what to write instead of 0', () => {
     // The sibling budget setting learned this the hard way: 0 reads as "no
     // budget" to anyone who has not read the docs.
+    //
+    // 日本語
+    // もう一方の上限設定では、文書を読んでいないユーザーが
+    // 0 を「上限なし」と解釈しやすいことが問題になった。
     expect(() => validateGoalMaxTurns(0)).toThrow(/Use -1 to disable, not 0/);
   });
 });
@@ -175,6 +188,11 @@ describe('validateMaxToolCalls', () => {
     // Asymmetric with wall-time where 0 is fatal — for tool-calls, 0 means
     // "the first tick aborts", which is a legitimate "model must answer
     // without invoking tools" mode.
+    //
+    // 日本語
+    // 実時間の上限に 0 を指定するとエラーになるが、ツール呼び出し回数の 0 には
+    // 「最初の呼び出しで中断」の意味がある。
+    // ツールを呼び出さずにモデルに回答させるために使える。
     expect(validateMaxToolCalls(0)).toBe(0);
   });
 
@@ -186,6 +204,10 @@ describe('validateMaxToolCalls', () => {
   it('rejects NaN — yargs coerces non-numeric flag values to NaN', () => {
     // `qwen -p '...' --max-tool-calls abc` would otherwise silently
     // disable the budget; the >= 0 gate in tickToolCall is false for NaN.
+    //
+    // 日本語
+    // そのままでは `qwen -p '...' --max-tool-calls abc` によって
+    // 上限が通知なしに無効になる。tickToolCall の >= 0 という条件は NaN では成立しない。
     expect(() => validateMaxToolCalls(Number.NaN)).toThrow();
   });
 
@@ -197,6 +219,11 @@ describe('validateMaxToolCalls', () => {
     // `--max-tool-calls=-5` (typo for `5`) would otherwise silently
     // disable the budget — the exact foot-gun the wall-time validator
     // was built to prevent.
+    //
+    // 日本語
+    // `--max-tool-calls=-5`（`5` の入力ミス）でも、
+    // そのままでは上限が通知なしに無効になる。
+    // 実時間の検証処理が防いでいるのと同じ問題。
     expect(() => validateMaxToolCalls(-5)).toThrow();
     expect(() => validateMaxToolCalls(-2)).toThrow();
   });
@@ -210,6 +237,11 @@ describe('validateMaxToolCalls', () => {
     // `1e10` (10_000_000_000) parses as a valid integer in JS, would
     // pass the `>= 0` gate forever, and silently disable the budget.
     // Fail loud at startup.
+    //
+    // 日本語
+    // `1e10`（10_000_000_000）は JavaScript の有効な整数として解析され、
+    // `>= 0` のチェックを通るため、実質的に上限を通知なしに無効にする。
+    // 起動時にはっきり失敗を通知する。
     expect(() => validateMaxToolCalls(1_000_001)).toThrow();
     expect(() => validateMaxToolCalls(1e10)).toThrow();
   });
@@ -291,6 +323,11 @@ describe('RunBudgetEnforcer', () => {
     // Simulate SIGINT landing first: the shared abortController already
     // fired before any budget tick. The enforcer must not retroactively
     // claim the abort as a budget overrun.
+    //
+    // 日本語
+    // SIGINT が先に届いた場合を再現する。上限の確認より先に、
+    // 共有の abortController が中断を通知している。
+    // 上限の判定側は、後からその中断を上限超過にすり替えてはいけない。
     ac.abort();
     enforcer.tickToolCall();
     expect(enforcer.getExceeded()).toBeNull();

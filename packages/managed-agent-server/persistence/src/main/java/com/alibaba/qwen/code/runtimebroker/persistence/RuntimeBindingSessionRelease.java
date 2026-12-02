@@ -27,6 +27,11 @@ import static com.alibaba.qwen.code.runtimebroker.persistence.JdbcRepositorySupp
  * storage admission and stopped-member checks plus the begin/complete release
  * transitions. Split out of JdbcRuntimeBindingRepository verbatim; the SQL,
  * lock order and verdicts are the ones the repository ran inline.
+ *
+ * バインディングリポジトリのうち、セッション解放と停止時のロックを扱う部分。物理ストレージの受付
+ * と停止済みメンバーの検査、解放の開始と完了の遷移を担う。JdbcRuntimeBindingRepository
+ * からそのまま切り出したもので、SQL、ロック順序、判定は元のリポジトリが直接行っていたものを
+ * 使う。
  */
 final class RuntimeBindingSessionRelease {
     private final DataSource dataSource;
@@ -77,7 +82,7 @@ final class RuntimeBindingSessionRelease {
             throw new IllegalArgumentException("Release requires the same DataSource");
         }
         return JdbcRepositorySupport.transaction(dataSource, connection -> {
-            lockPlacementDomain(connection, claim.getRequest().getScope().getTenantId()); // binding, then storage rows
+            lockPlacementDomain(connection, claim.getRequest().getScope().getTenantId()); // binding, then storage rows（最初にバインディング、次にストレージ行をロックする。）
             boolean external = WorkspaceExecutionProfile.isExternalWorkspaceRequest(claim.getRequest());
             var externalOwner = external ? JdbcExternalWorkspaceOwnership.lockStoppedRelease(
                     connection, claim, expected.getSession().getHarnessSessionId()) : null;
@@ -183,6 +188,11 @@ final class RuntimeBindingSessionRelease {
     // storage (RuntimeDrainCoordinator.drainBinding). A single-Session close
     // can never present that fence, so it keeps the refusal above; the fenced
     // retirement has to be able to release the Session rows it just stopped.
+    // ドレインのコーディネーターが共有バインディングを受け付けるのは、ストレージ退役の場合だけである。
+    // 消失の証拠も Harness の権限もなく、ストレージにはフェンスが設定されている
+    // （RuntimeDrainCoordinator.drainBinding）。単一セッションのクローズではこのフェンスを示せないので
+    // 上の拒否を維持する。フェンスした退役処理は、自身が停止した直後のセッション行を解放できなければ
+    // ならない。
     static boolean storageRetirement(RuntimeBindingRecord claim,
             RuntimeBindingRepository repository) {
         String storage = claim.getRequest().getStorageId();
@@ -208,6 +218,10 @@ final class RuntimeBindingSessionRelease {
                     // read view is built after the row lock is held and therefore
                     // sees an admission that committed before it. A read moved ahead
                     // of the lock silently reopens the race, and H2 would not show it.
+                    // InnoDB の REPEATABLE READ では文の実行順が正しさを左右する。先にこのロック読み取りを
+                    // 行い、後続の実行情報の読み取りがトランザクション最初の一貫性読み取りとなる順序を守る。
+                    // そうすれば行をロックした後に読み取りビューが確定し、それより前にコミットされた受け入れも
+                    // 見える。この順序を保たないと競合を防げず、H2 ではその違いを検出できない。
                     RuntimeSessionRecord current =
                             JdbcRuntimeSessionRepository.selectSession(
                                     connection,

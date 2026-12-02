@@ -45,6 +45,11 @@ import java.util.regex.Pattern;
  * The SDK transport for one pull holder process: each exchange becomes a request item in SQL, which the holder
  * receives in its own work poll and answers on the reply route. An exchange is queued on the Session its path
  * names; capability negotiation, which names none, is queued on the Session of the call that needs the client.
+ *
+ * 日本語
+ * プル所有者の 1 プロセスが使う SDK トランスポート。各やり取りを SQL にリクエスト項目として保存し、
+ * 所有者は自分の作業ポーリングで受け取って応答ルートへ返す。要求はパスで指定された Session に対してキューに入れる。
+ * パスに Session がない機能ネゴシエーションの場合は、そのクライアントを必要とした呼び出しの Session を使う。
  */
 final class HarnessRequestChannel extends HttpClient {
     private static final long RECHECK_MILLIS = 100;
@@ -52,6 +57,9 @@ final class HarnessRequestChannel extends HttpClient {
     private static final Pattern SESSION_PATH = Pattern.compile("^/session/([^/]+)(?:/.*)?$");
     private static final String CAPABILITIES = "/capabilities";
     // The headers the Harness routes read; the holder supplies its own credential.
+    //
+    // 日本語
+    // Harness の各ルートが読むヘッダー。所有者は自分の認証情報を渡す。
     private static final Set<String> HEADERS = Set.of("accept", "accept-encoding", "content-type",
             "x-qwen-harness-protocol-version", "x-qwen-harness-boot-id", "x-qwen-client-id");
 
@@ -78,7 +86,7 @@ final class HarnessRequestChannel extends HttpClient {
         this.capabilities = capabilities;
     }
 
-    /** Runs an action whose exchanges without a Session in their path are queued on this Session. */
+    /** Runs an action whose exchanges without a Session in their path are queued on this Session. （パスに Session を指定しない通信を、この Session のキューに入れて実行する。） */
     <T> T forSession(String sessionId, Supplier<T> action) {
         String previous = session.get();
         session.set(sessionId);
@@ -132,6 +140,9 @@ final class HarnessRequestChannel extends HttpClient {
                 ? capabilities.get() : null;
         if (polled != null) {
             // The holder sent this document in a recent poll; no request item has to reach it first.
+            //
+            // 日本語
+            // 所有者が直近のポーリングで送った文書なので、読み取るために先にリクエスト項目を届ける必要はない。
             return response(request, new HarnessRequestStore.Reply(200,
                     Map.of("content-type", "application/json"), polled), handler);
         }
@@ -163,6 +174,9 @@ final class HarnessRequestChannel extends HttpClient {
         }
         if (!wait.timedOut() && !wait.outcome().delivered()) {
             // A takeover expired it before any poll received it, so it never ran.
+            //
+            // 日本語
+            // 一度もポーリングで取得される前に引き継ぎで期限切れになっており、実行されていない。
             throw changed();
         }
         throw new HttpTimeoutException("The holder answered no reply; its outcome is unknown");
@@ -173,7 +187,7 @@ final class HarnessRequestChannel extends HttpClient {
 
     private static final Outcome GONE = new Outcome(HarnessRequestStore.State.EXPIRED, true, null);
 
-    /** Waits for the answer; on timeout the item is closed, so no later poll delivers it. */
+    /** Waits for the answer; on timeout the item is closed, so no later poll delivers it. （応答を待つ。タイムアウトした項目は閉じるため、それ以降のポーリングでは配信されない。） */
     private Wait await(String tenant, String requestId, Duration timeout) throws InterruptedException {
         long deadline = System.nanoTime() + timeout.toNanos();
         try {
@@ -181,6 +195,9 @@ final class HarnessRequestChannel extends HttpClient {
                 Outcome outcome = requests.find(tenant, requestId);
                 if (outcome == null) {
                     // Session retirement removed the item, so whether the holder ran it is unknown.
+                    //
+                    // 日本語
+                    // Session の廃止時に項目が削除されたため、所有者が実行したかは不明である。
                     return new Wait(GONE, false);
                 }
                 if (outcome.state() == HarnessRequestStore.State.ANSWERED

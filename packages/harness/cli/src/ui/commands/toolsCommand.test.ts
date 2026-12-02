@@ -12,6 +12,7 @@ import { MessageType } from '../types.js';
 import type { ToolBuilder, ToolResult } from '@qwen-code/core';
 
 // Mock tools for testing
+// テスト用のツールのモック。
 const mockTools = [
   {
     name: 'file-reader',

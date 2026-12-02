@@ -2,6 +2,9 @@
 // allow-*/deny-* permissions the capability files grant. Without an app ACL
 // manifest, Tauri only lets a local page call app commands, and the
 // daemon-served Web Shell is a remote origin.
+// シェルの全コマンドを列挙し、ケイパビリティで使用する allow-*/deny-* 権限を生成する。
+// アプリの ACL マニフェストがないとコマンドを呼べるのはローカルページだけになり、
+// リモートオリジンにあるデーモン配信の Web Shell からは呼び出せない。
 const COMMANDS: &[&str] = &[
     "bootstrap_state",
     "change_zoom",

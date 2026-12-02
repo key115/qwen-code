@@ -420,6 +420,8 @@ const marketplaceSubCommands: SlashCommand[] = [
 // ---------------------------------------------------------------------------
 // /plugins (main command — opens the plugin browser dialog)
 // ---------------------------------------------------------------------------
+// /plugins の既定の動作。
+// プラグイン一覧のダイアログを開く。
 
 function openPluginBrowserAction(
   _context: CommandContext,

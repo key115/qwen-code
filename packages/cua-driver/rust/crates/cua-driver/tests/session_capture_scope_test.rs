@@ -1,4 +1,6 @@
 //! Transport-level contract tests for per-session capture scope.
+//!
+//! セッション単位のキャプチャ範囲の契約をトランスポート層で検証する。
 
 #![cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 

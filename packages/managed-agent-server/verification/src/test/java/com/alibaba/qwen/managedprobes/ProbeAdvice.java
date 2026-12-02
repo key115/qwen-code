@@ -18,6 +18,12 @@ import java.util.Map;
  * package, so only a probe witness that lists it as an explicit application
  * source registers it; {@code HostedRecoveryWedgeGate} deliberately omits it
  * and observes the production envelope as it is.
+ *
+ * プローブ経路用の診断。本番の 400 ハンドラーは意図的に汎用のエンベロープだけを返し、ログも出さ
+ * ないため、通信上の応答では契約違反による拒否理由を読めない。このアドバイスは原因をすべてログに
+ * 記録し、エンベロープにも含める。スキャン対象の com.alibaba.qwen.code パッケージの外に置き、
+ * アプリケーションソースとして明示したプローブテストだけが登録する。HostedRecoveryWedgeGate
+ * は意図的に除外し、本番のエンベロープをそのまま観測する。
  */
 @RestControllerAdvice
 @Order(Ordered.HIGHEST_PRECEDENCE)

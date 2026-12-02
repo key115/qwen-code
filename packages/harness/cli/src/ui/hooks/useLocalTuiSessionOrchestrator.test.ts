@@ -505,6 +505,8 @@ vi.mock('@qwen-code/core', async () => ({
   // Mirrors core/attachments/generators/hook-generators.ts: SessionStart
   // payloads already present in restored history are dropped, everything
   // else is queued for the next drain.
+  // core/attachments/generators/hook-generators.ts と同じ挙動です。
+  // 復元された履歴にある SessionStart のペイロードは除外し、残りは次のキュー処理に回します。
   enqueueHookOutput: vi.fn(
     (
       ctx: AttachmentToolUseContext,
@@ -528,6 +530,9 @@ vi.mock('@qwen-code/core', async () => ({
   ),
   // Mirrors core/compact-request-resolver.ts: memoized compact resolve,
   // direct-connection lock-step, degrade-to-parent on failure, rethrow cancellation.
+  // core/compact-request-resolver.ts と同じ挙動です。
+  // 圧縮の解決結果を再利用し、直接接続と処理の進行を揃えます。
+  // 失敗時は親に処理を戻し、キャンセルは再送出します。
   createCompactRequestResolver: (
     await vi.importActual<
       typeof import('../../../../core/src/core/compact-request-resolver.js')
@@ -627,6 +632,8 @@ vi.mock('@qwen-code/core', async () => ({
   isCommandStyleUserPromptText: vi.fn(() => false),
   isSDKMode: vi.fn(() => false),
   // Only the bits this suite varies; the real rule is unit-tested in core.
+  // このスイートで値を変える部分だけを再現します。
+  // ルール本体はコアの単体テストで検証しています。
   isHumanTaskInputMessage: vi.fn(
     (message?: { isMeta?: boolean; humanInput?: { mode?: string } }) =>
       message?.humanInput?.mode === 'prompt' && message.isMeta !== true,
@@ -1028,6 +1035,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
       async ({ targetUuid, writer, adapter }) => {
         // Mirrors the core contract: a missing transcript writer is rejected
         // before the target is even looked up.
+        // コアの仕様と同様に、トランスクリプトの書き込み先がない場合は対象の検索前に拒否します。
         if (!writer) {
           throw Object.assign(
             new Error(
@@ -1139,6 +1147,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     vi.mocked(query).mockReset();
     vi.mocked(query).mockImplementation(async function* (_options: unknown) {
       // Preserve the async-generator query mock shape while satisfying require-yield.
+      // クエリのモックを非同期ジェネレーターのまま保ちつつ、require-yield を満たします。
       yield* [];
       return { reason: 'end_turn' };
     } as never);
@@ -1249,6 +1258,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     );
 
     // A plain resume carries no source session, which clears the fork source.
+    // 通常の再開では元セッションが指定されないため、分岐元を消去します。
     await result.current.replaceMessages([], 'resumed-session', {
       restoreExistingSession: true,
       setConfigSessionId: true,
@@ -1475,6 +1485,8 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
       // Base initialization is complete by default: the tool registry exists
       // and the turn prompt resolver can be built eagerly, matching the
       // post-startup state every other test in this file assumes.
+      // 既定では基本の初期化は完了しています。
+      // ツールレジストリが存在し、ターンのプロンプトリゾルバーをすぐに生成できる起動後の状態で、このファイルの他のテストと揃えています。
       isInitialized: vi.fn(() => true),
       waitForStartupGate: vi.fn(async () => ({ status: 'ready' as const })),
       onSkillChange: vi.fn(() => vi.fn()),
@@ -1934,6 +1946,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
       vi.mocked(config.getTranscriptStore).mockReturnValue(store);
       // Exercise the registered callback instead of treating persistence as a
       // no-op, so this test covers the writer's publication order.
+      // 登録されたコールバックを実際に呼び出し、永続化処理の書き込み側が結果を公開する順序を検証します。
       vi.mocked(config.persistSessionTitle).mockImplementation(
         async (title) => {
           const binding = vi
@@ -1983,6 +1996,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
           expect(onLocalSessionTitle).toHaveBeenCalledWith('Named session');
         });
         // Empty sessions intentionally buffer metadata until a message exists.
+        // 空のセッションでは、最初のメッセージが作られるまでメタデータをバッファーに保持します。
         await result.current.recordMessage({
           type: 'user',
           uuid: 'first-prompt',
@@ -2101,6 +2115,8 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
 
     // A bare "/" (completion popup dismissed) has no command name, so
     // there is no command metadata to wrap: nothing may be persisted.
+    // 補完ポップアップを閉じた状態での入力 "/" だけでは、コマンド名がなく、包み込むコマンドメタデータもありません。
+    // 永続化するものはありません。
     await result.current.recordSupplementaryHistoryItem({
       type: 'user',
       text: '/',
@@ -2408,6 +2424,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
             },
           } as Message;
           // A parallel tool already finished when persistence aborted the turn.
+          // 永続化処理がターンを中断した時点で、並列のツール実行は1件完了しています。
           yield {
             type: 'user',
             uuid: 'parallel-tool',
@@ -2436,6 +2453,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     expect(releaseQuery).toHaveBeenCalledOnce();
     expect(executedTools).toBe(2);
     // Still full: the next submission stops before starting another query.
+    // まだ空きがないため、次の送信も新たなクエリを開始する前に停止します。
     await result.current.submitQuery('still full');
     expect(query).toHaveBeenCalledOnce();
     full = false;
@@ -2748,6 +2766,8 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     });
     // The 30s default belongs to shutdown only; a rewind / resume / history
     // reload must never stall the TUI on credits settlement (issue 0050).
+    // 既定の30秒はシャットダウン時だけ使います。
+    // 巻き戻し、再開、履歴の再読み込みでは、クレジット精算を待って TUI が止まらないようにします（issue 0050）。
     const disposePrevious = vi.fn(async () => undefined);
     coreMocks.bindSessionUsagePersistence.mockResolvedValueOnce(
       disposePrevious,
@@ -3667,11 +3687,15 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     // tool registry only exists after Config base initialization, while the
     // TUI input is already usable. Building the turn prompt resolver on a
     // slash submission then dereferenced an undefined registry.
+    // 「启动后立刻 /resume 就卡死」（起動直後に /resume すると応答しなくなる）という報告を再現する。
+    // 起動が遅いと、TUI の入力が可能になった時点では、Config の基本初期化後に作られるツールレジストリがまだ存在しないことがある。
+    // このときにスラッシュコマンドを送信すると、ターンのプロンプト解決処理の構築中に undefined のレジストリを参照していた。
     (
       config.isInitialized as unknown as ReturnType<typeof vi.fn>
     ).mockReturnValue(false);
     vi.mocked(createTurnPromptResolver).mockImplementation(async () =>
       // Mirror core's render-inputs crash when the registry is undefined.
+      // レジストリが undefined のときにコアの描画用入力処理が失敗する状況を再現します。
       Promise.reject(
         new TypeError(
           "undefined is not an object (evaluating 'agentLoopContext.toolRegistry.getAllToolNames')",
@@ -3703,6 +3727,8 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
 
       // Slash-only submissions never need the system prompt: no resolver is
       // built, the command is dispatched, and the turn is not left busy.
+      // スラッシュコマンドだけの送信にはシステムプロンプトが不要です。
+      // リゾルバーを生成せずにコマンドを実行し、ターンの処理中状態を解除します。
       expect(createTurnPromptResolver).not.toHaveBeenCalled();
       expect(executeUserInput).toHaveBeenCalledWith(
         expect.any(Array),
@@ -3749,6 +3775,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     );
 
     // Not initialized: the factory must not build anything yet.
+    // 初期化が済んでいないため、ファクトリーはまだ何も生成しないはずです。
     expect(createResolver).not.toHaveBeenCalled();
 
     let resolved: Awaited<ReturnType<typeof resolver>> | undefined;
@@ -3759,6 +3786,8 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
 
     // Still waiting on the 'base' gate (which Config marks ready only after
     // the tool registry is assigned) — no resolver built, promise pending.
+    // まだ 'base' が準備完了になるのを待っています。
+    // Config はツールレジストリを設定してから準備完了にするので、リゾルバーは未生成で Promise は保留中です。
     expect(waitForStartupGate).toHaveBeenCalledTimes(1);
     expect(waitForStartupGate.mock.calls[0]?.[0]).toBe('base');
     expect(createResolver).not.toHaveBeenCalled();
@@ -3772,6 +3801,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     expect(resolved).toBe(resolveSystemPromptInner);
 
     // The built resolver is reused for later requests within this turn.
+    // 生成されたリゾルバーを同じターンの後続リクエストでも再利用します。
     await resolver();
     expect(createResolver).toHaveBeenCalledTimes(1);
   });
@@ -3798,6 +3828,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     );
 
     // Base readiness alone is insufficient: policy may still be loading.
+    // 基本の準備が完了しても、ポリシーは読み込み中の場合があります。
     expect(createResolver).not.toHaveBeenCalled();
     expect(config.waitForStartupGate).not.toHaveBeenCalled();
     await expect(resolver()).resolves.toBe(resolveSystemPromptInner);
@@ -4271,6 +4302,8 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
       async (_commands, context) => {
         // Mirror processor.ts: unknown slash-style input asks the slash
         // handler first; a `false` result falls back to a plain text prompt.
+        // processor.ts と同様に、未知のスラッシュ形式の入力はまずスラッシュハンドラーに渡します。
+        // 結果が false なら、プレーンテキストのプロンプトとして扱います。
         const slashResult = await context.onSlashCommand?.(
           promptText,
           [],
@@ -4887,6 +4920,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     await interruptedQueryStarted.promise;
     // Esc makes the projection idle at once so the queued follow-up can drain
     // while the interrupted turn is still unwinding.
+    // Esc で表示上の状態をすぐに待機中へ戻すため、中断したターンの終了処理中でも、キューにある追加指示を処理できます。
     result.current.cancelOngoingRequest();
     expect(streamingState).toBe(StreamingState.Idle);
 
@@ -4895,12 +4929,14 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     expect(streamingState).toBe(StreamingState.Responding);
 
     // The interrupted turn's teardown must not release the follow-up's turn.
+    // 中断したターンの終了処理で、追加指示のターンまで解放しないことを確認します。
     releaseInterruptedQuery.resolve();
     await interrupted;
     expect(streamingState).toBe(StreamingState.Responding);
 
     // A submission made while the follow-up runs is not admitted as another
     // main turn.
+    // 追加指示の実行中に送信しても、新しいメインターンとしては受け付けません。
     await result.current.submitQuery('sent while busy');
 
     nextTurnReady.resolve();
@@ -5476,6 +5512,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
         'a hook blocks the prompt',
         async function* () {
           // A blocked prompt yields only the hook's own attachments, if any.
+          // プロンプトがブロックされたときは、フック自身の添付情報があれば、それだけが返ります。
           yield* [] as Message[];
           return { reason: 'error' };
         } as never,
@@ -5706,6 +5743,8 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     const listingConfig = { preserveNames: true, columnsPerToken: 3 as const };
     // The shared helper's behavior is covered in core. This checks the raw
     // input route actually forwards its result instead of assembling legacy options.
+    // 共通ヘルパーの挙動はコアで検証済みです。
+    // ここでは生の入力を受ける経路が旧形式のオプションを組み立てず、ヘルパーの結果を引き渡すことを確認します。
     vi.mocked(getSkillListingConfig).mockResolvedValue(listingConfig);
     vi.mocked(getModelVisibleSkillsForTools).mockReturnValue(null);
     const { result } = await renderOrchestrator(config);
@@ -6465,6 +6504,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
         const { notify, unsubscribe } = mockFeatureGateSubscription();
         coreMocks.tryGeneratePromptSuggestion.mockImplementationOnce(() => {
           // The change happens after Core settles but before the TUI resumes.
+          // コアの処理が確定した後、TUI が再開する前に変更が発生します。
           const resolved = Promise.resolve({ suggestion: 'run the tests' });
           queueMicrotask(() => {
             for (const featureConfig of configs) {
@@ -6801,6 +6841,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
       expect(errors[0][0].text).not.toContain('private provider diagnostic');
       if (providerSource === 'custom-provider' && code === '401') {
         // A later failure without source metadata must not use product text.
+        // 後続で発生するエラーには発生元のメタデータがないため、製品固有の文言を使わないことを確認します。
         vi.mocked(query).mockImplementation(async function* () {
           yield { type: 'request_start' };
           return { reason: 'error', error: failure };
@@ -7121,6 +7162,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
     }) {
       queryOptions.push(options);
       // Preserve the async-generator query mock shape while satisfying require-yield.
+      // クエリのモックを非同期ジェネレーターのまま保ちつつ、require-yield を満たします。
       yield* [];
       return { reason: 'end_turn' };
     } as never);
@@ -7410,6 +7452,7 @@ describe('useLocalTuiSessionOrchestrator worktree resume rebinding', () => {
         async (_prior, next, callbacks) => {
           callbacks.replaceMessages([...next]);
           // Even while recovery/persistence is pending, /btw must see the summary.
+          // 復旧や永続化の処理中でも、/btw には要約が見える必要があります。
           expect(accessors.getCacheSafeQuerySnapshot!()).toMatchObject({
             forkContextMessages: [prefix, summary, newEnvironment],
             contextAttachmentMessages: [newEnvironment],

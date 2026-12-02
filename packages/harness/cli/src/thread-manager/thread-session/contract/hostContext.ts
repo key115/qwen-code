@@ -199,6 +199,7 @@ export interface ThreadEventSink {
  */
 export interface ThreadHostRequests {
   /** Optional host model switch implementation; absent hosts write Config directly. */
+  // 任意のホスト側モデル切り替え処理。提供しないホストは Config に直接書き込む。
   changeModel?(input: {
     config: Config;
     model: string;

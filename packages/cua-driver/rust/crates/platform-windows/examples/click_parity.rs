@@ -7,6 +7,16 @@
 //! - Element-indexed click returns `"✅ Performed Invoke on [N] ..."`.
 //!
 //! Hard 4-second timeout per call.
+//!
+//! `click` ツールが返すテキストの形式を参照実装と照合する。
+//!
+//! デーモンを操作して次の条件を確かめる。
+//! - 対象が指定されていないときは Swift 版と同じ文言を返す。
+//! - Chrome のウィンドウにピクセル座標で
+//! クリックすると `"✅ Posted click to pid X."` を返す。
+//! - 要素のインデックスを指定したクリックでは `"✅ Performed Invoke on [N] ..."` を返す。
+//!
+//! 呼び出しごとの厳密なタイムアウトは4秒。
 
 use std::io::{Read, Write};
 use std::time::{Duration, Instant};
@@ -43,6 +53,8 @@ fn main() {
 
     // Helper: extract the user-visible text from either daemon error
     // wrapper or the MCP isError tool-result shape.
+    // デーモンのエラーを包む応答と MCP の isError ツール結果の
+    // いずれからも、ユーザー向けテキストを取り出すヘルパー。
     fn extract_text(v: &serde_json::Value) -> String {
         if let Some(t) = v.pointer("/result/content/0/text").and_then(|t| t.as_str()) {
             return t.to_owned();
@@ -56,10 +68,16 @@ fn main() {
     // 1. Missing-target error wording. Need a real pid + window_id so the
     //    early "no window" guard passes; we'll fetch a real one below first.
     // (moved after list_windows)
+    // 1. 対象がない場合のエラー文言。先にある「ウィンドウなし」の
+    // 判定を通過するには実際の pid と window_id が要るので、
+    // 以下の list_windows で先に取得する。この検証はその後に移した。
 
     // 2. Pixel click — pick the first window we can find belonging to our own
     //    daemon (cua-driver.exe doesn't have one, so use the foreground app).
     //    Use list_windows to get a real pid + hwnd, then click on it.
+    // 2. ピクセル座標でのクリック。自分のデーモンに属する最初のウィンドウを
+    // 選ぶ。cua-driver.exe 自体にはウィンドウがないため、前面のアプリを
+    // 使う。list_windows で実在する pid と hwnd を取得してクリックする。
     let lw = req(
         &mut pipe,
         r#"{"method":"call","name":"list_windows","args":{}}"#,
@@ -72,6 +90,8 @@ fn main() {
     // Prefer Chrome — we already verified it accepts PostMessage clicks
     // earlier in the session.  Skip windows that reject PostMessage
     // (e.g. parsecd, system processes).
+    // Chrome が PostMessage のクリックを受け付けることは、このセッションですでに確認した
+    // ため優先する。parsecd やシステムプロセスなど、PostMessage を拒むウィンドウは飛ばす。
     let preferred = ["chrome.exe", "msedge.exe", "firefox.exe", "notepad.exe"];
     let target = wins
         .iter()
@@ -110,6 +130,7 @@ fn main() {
     );
 
     // 1. Missing-target wording (now that we have a real pid + window_id).
+    // 1. 実在する pid と window_id が得られたので、対象がない場合の文言を検証する。
     let missing_req =
         format!(r#"{{"method":"call","name":"click","args":{{"pid":{pid},"window_id":{wid}}}}}"#);
     let r_m = req(&mut pipe, &missing_req);
@@ -122,6 +143,7 @@ fn main() {
     println!("Missing-target err OK: {err1:?}");
 
     // Pixel click at (100, 100) window-local — innocuous enough.
+    // ウィンドウ内の (100, 100) をピクセル座標でクリックする。影響の小さい位置を使う。
     let click_req = format!(
         r#"{{"method":"call","name":"click","args":{{"pid":{pid},"window_id":{wid},"x":100,"y":100}}}}"#
     );
@@ -135,6 +157,7 @@ fn main() {
     );
 
     // 3. Double-click should produce `Posted double-click`.
+    // 3. ダブルクリックでは `Posted double-click` が返るはず。
     let click2 = format!(
         r#"{{"method":"call","name":"click","args":{{"pid":{pid},"window_id":{wid},"x":100,"y":100,"count":2}}}}"#
     );

@@ -148,11 +148,17 @@ export class Theme {
   /**
    * The default foreground color for text when no specific highlight rule applies.
    * This is an Ink-compatible color string (hex or name).
+   *
+   * 日本語
+   * 個別の強調表示規則が適用されないテキストの既定の前景色。Ink で使える色文字列（16 進表記または色名）。
    */
   readonly defaultColor: string;
   /**
    * Stores the mapping from highlight.js class names (e.g., 'hljs-keyword')
    * to Ink-compatible color strings (hex or name).
+   *
+   * 日本語
+   * highlight.js のクラス名（hljs-keyword など）と Ink の色文字列（16 進表記または色名）の対応を保持する。
    */
   protected readonly _colorMap: Readonly<Record<string, string>>;
   readonly semanticColors: SemanticColors;
@@ -201,13 +207,16 @@ export class Theme {
         warningDim: this.colors.AccentYellowDim,
       },
     };
-    this._colorMap = Object.freeze(this._buildColorMap(rawMappings)); // Build and freeze the map
+    this._colorMap = Object.freeze(this._buildColorMap(rawMappings)); // Build and freeze the map（対応表を作成し、変更できないようにする。）
 
     // Determine the default foreground color
+    //
+    // 日本語
+    // 既定の前景色を決める。
     const rawDefaultColor = rawMappings['hljs']?.color;
     this.defaultColor =
       (rawDefaultColor ? Theme._resolveColor(rawDefaultColor) : undefined) ??
-      ''; // Default to empty string if not found or resolvable
+      ''; // Default to empty string if not found or resolvable（色が見つからないか解決できない場合は空文字列を使う。）
   }
 
   /**
@@ -240,8 +249,11 @@ export class Theme {
     const inkTheme: Record<string, string> = {};
     for (const key in hljsTheme) {
       // Ensure the key starts with 'hljs-' or is 'hljs' for the base style
+      //
+      // 日本語
+      // キーが hljs- で始まるか、基本スタイルを示す hljs であることを確認する。
       if (!key.startsWith('hljs-') && key !== 'hljs') {
-        continue; // Skip keys not related to highlighting classes
+        continue; // Skip keys not related to highlighting classes（強調表示クラスと無関係なキーは読み飛ばす。）
       }
 
       const style = hljsTheme[key];
@@ -249,6 +261,9 @@ export class Theme {
         const resolvedColor = Theme._resolveColor(style.color);
         if (resolvedColor !== undefined) {
           // Use the original key from the hljsTheme (e.g., 'hljs-keyword')
+          //
+          // 日本語
+          // hljs-keyword など、hljsTheme から得た元のキーを使う。
           inkTheme[key] = resolvedColor;
         }
         // If color is not resolvable, it's omitted from the map,
@@ -292,6 +307,9 @@ export function createCustomTheme(customTheme: CustomTheme): Theme {
   };
 
   // Generate CSS properties mappings based on the custom theme colors
+  //
+  // 日本語
+  // カスタムテーマの配色から CSS プロパティの対応表を作成する。
   const rawMappings: Record<string, CSSProperties> = {
     hljs: {
       display: 'block',
@@ -482,6 +500,9 @@ export function validateCustomTheme(customTheme: Partial<CustomTheme>): {
   warning?: string;
 } {
   // Since all fields are optional, we only need to validate the name.
+  //
+  // 日本語
+  // すべてのフィールドが省略可能なので、名前だけを検証すればよい。
   if (customTheme.name && !isValidThemeName(customTheme.name)) {
     return {
       isValid: false,
@@ -501,5 +522,8 @@ export function validateCustomTheme(customTheme: Partial<CustomTheme>): {
  */
 function isValidThemeName(name: string): boolean {
   // Theme name should be non-empty and not contain invalid characters
+  //
+  // 日本語
+  // テーマ名は空にできず、無効な文字を含んではならない。
   return name.trim().length > 0 && name.trim().length <= 50;
 }

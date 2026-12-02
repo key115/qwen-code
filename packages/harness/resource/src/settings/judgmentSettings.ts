@@ -6,6 +6,7 @@
  */
 
 // Configuration data only; validation and defaults remain in Core.
+// ここでは設定データだけを定義し、検証と既定値は Core で管理する。
 export type JudgmentSettings =
   | { backend: 'typesafe'; model: string; baseUrl: string; apiKey: string }
   | { backend: 'bailian'; model: string };

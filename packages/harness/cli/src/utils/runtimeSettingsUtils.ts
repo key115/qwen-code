@@ -25,6 +25,8 @@ const RUNTIME_DEFAULT_RESOLVERS = {
  * Resolves a schema-declared runtime default. Returns `undefined` for ordinary
  * settings whose default is fully owned by the static settings schema.
  */
+// スキーマに指定された実行時の既定値を解決する。既定値を静的な設定スキーマ
+// だけで決める通常の設定には `undefined` を返す。
 export function getRuntimeDefaultValue(
   key: string,
   config: Config,

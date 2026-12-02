@@ -26,6 +26,9 @@ vi.mock('../utils/paths.js');
 vi.mock('../utils/jsonl-utils.js');
 vi.mock('../utils/runtimeStatus.js');
 // These renames use mocked JSONL and stat calls rather than actual paths.
+//
+// 日本語
+// この名前変更のテストでは、実際のパスの代わりに JSONL と stat のモックを使います。
 vi.mock('./session-archive-write-fence.js', () => ({
   acquireSessionArchiveWriteLock: vi.fn(async () => ({
     assertHeld: vi.fn(),
@@ -64,7 +67,7 @@ describe('SessionService - rename and custom title', () => {
     gitBranch: 'feature',
   };
 
-  /** One `custom_title` system record line, newline-terminated. */
+  /** One `custom_title` system record line, newline-terminated. （末尾に改行がある、一行の custom_title システムレコードです。） */
   const titleLine = (customTitle: string, titleSource?: string) =>
     JSON.stringify({
       type: 'system',
@@ -72,7 +75,7 @@ describe('SessionService - rename and custom title', () => {
       systemPayload: { customTitle, ...(titleSource ? { titleSource } : {}) },
     }) + '\n';
 
-  /** An fs.readSync implementation that serves `content` as the file tail. */
+  /** An fs.readSync implementation that serves `content` as the file tail. （ファイルの末尾として content を返す fs.readSync の実装です。） */
   const readsAs =
     (content: string) =>
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -82,7 +85,7 @@ describe('SessionService - rename and custom title', () => {
       return data.length;
     };
 
-  /** statSync reports `content`'s size (unless `stat` overrides it) and readSync serves it. */
+  /** statSync reports `content`'s size (unless `stat` overrides it) and readSync serves it. （statSync は stat で上書きしない限り content の大きさを返し、readSync はその内容を返します。） */
   function serveTail(content: string, stat: object = {}) {
     statSyncSpy.mockReturnValue({
       size: content.length,
@@ -92,7 +95,7 @@ describe('SessionService - rename and custom title', () => {
     readSyncSpy.mockImplementation(readsAs(content));
   }
 
-  /** Records from any cwd other than the project root hash to another project. */
+  /** Records from any cwd other than the project root hash to another project. （プロジェクトのルート以外を作業ディレクトリとするレコードは、ハッシュで別のプロジェクトに割り当てられます。） */
   const hashOnlyProjectRoot = () =>
     vi
       .mocked(getProjectHash)
@@ -129,6 +132,12 @@ describe('SessionService - rename and custom title', () => {
     // open -> fstat identity check (openSyncNoFollow); these stats make that
     // fallback accept the fabricated paths as a regular, self-matching file.
     // With the flag the spies stay inert.
+    //
+    // 日本語
+    // Windows など O_NOFOLLOW がない環境では、openSyncNoFollow が
+    // lstat、open、fstat の順に処理して、開いたファイルの同一性を検証します。
+    // このテストの stat モックは、正常な通常ファイルを開く場合の情報を返します。
+    // フラグがある場合、スパイを付けた処理は呼び出されません。
     vi.spyOn(fs, 'lstatSync').mockImplementation(
       () =>
         ({
@@ -145,6 +154,10 @@ describe('SessionService - rename and custom title', () => {
           ino: 1,
           // size 0 keeps readLatestTailIfGrown's grown-tail pass inert,
           // matching the pre-rerouting behavior where it never ran.
+          //
+          // 日本語
+          // size が 0 なら、readLatestTailIfGrown の、増えた末尾を読む処理が動きません。
+          // 経路が変わる前に、この処理が一度も呼ばれなかった挙動とそろえます。
           size: 0,
           isSymbolicLink: () => false,
           isFile: () => true,
@@ -328,6 +341,9 @@ describe('SessionService - rename and custom title', () => {
      * Lists `sessions` as session files (stat'ed at their mtime, or `now`),
      * serves each one's record as its head and `tail` (default: empty) as
      * every file's tail, then searches for `query`.
+     *
+     * 日本語
+     * sessions をセッションファイルとして一覧にします。stat は各ファイルの mtime、なければ now を返します。各ファイルの先頭には対応するレコード、末尾には tail（既定は空）を返し、query を検索します。
      */
     function findByTitle(
       query: string,
@@ -375,6 +391,13 @@ describe('SessionService - rename and custom title', () => {
       // `messageCount === undefined`, and no per-match `fs.createReadStream`
       // count pass runs; reintroducing it would silently bring back the
       // O(file-size) cost without any other test failing.
+      //
+      // 日本語
+      // findSessionsByTitle は、性能改善で messageCount を外した二つ目のユーザー向けの呼び出し箇所です。
+      // 二つの条件を検証します。検索結果の
+      // messageCount は undefined で、一致ごとの fs.createReadStream を使った
+      // 件数の集計も行いません。これを戻すと、他のテストが通ったまま、
+      // ファイルサイズに比例する処理時間が戻ってしまいます。
       const createReadStreamSpy = vi.spyOn(fs, 'createReadStream');
 
       const matches = await findByTitle(
@@ -424,6 +447,11 @@ describe('SessionService - rename and custom title', () => {
       // Three sessions sharing one mtime would straddle a page boundary of a
       // paginated listSessions(), and its strict `mtime < cursor` filter
       // would drop the third. The exhaustive scan must return all three.
+      //
+      // 日本語
+      // 三つのセッションが同じ mtime を持つと、ページ分割する listSessions() ではページ境界をまたぎ、
+      // mtime < cursor の厳密な条件が
+      // 三件目を落とします。全件を走査する検索では、三件とも返す必要があります。
       const sessionIdC = '7ba7b810-9dad-11d1-80b4-00c04fd430c9';
       const recordC1: ChatRecord = {
         ...recordA1,
@@ -463,7 +491,7 @@ describe('SessionService - rename and custom title', () => {
   });
 
   describe('listSessions with customTitle', () => {
-    /** Lists session A, its tail holding `content` (stat'ed at `size`). */
+    /** Lists session A, its tail holding `content` (stat'ed at `size`). （セッション A を一覧に含め、ファイル末尾は content、stat のサイズは size とします。） */
     async function listWithTail(content: string, size = content.length) {
       readdirSyncSpy.mockReturnValue([
         `${sessionIdA}.jsonl`,
@@ -499,6 +527,11 @@ describe('SessionService - rename and custom title', () => {
       // Back-compat: sessions written before titleSource existed count as
       // manual (via `undefined`; consumers check `=== 'auto'`), so
       // auto-generation never dims a title the user chose pre-upgrade.
+      //
+      // 日本語
+      // 後方互換性の検証です。titleSource 導入前のセッションは手動相当として扱います。
+      // 値は undefined で、利用側は === 'auto' で自動生成を判定します。
+      // このため、更新前にユーザーが選んだタイトルは、自動生成の淡色表示にはなりません。
       const items = await listWithTail(titleLine('legacy-title'));
 
       expect(items[0].customTitle).toBe('legacy-title');

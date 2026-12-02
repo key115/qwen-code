@@ -33,6 +33,8 @@ export interface ParsedChannel {
    * must tell an operator's explicit choice from an injected default reads the
    * raw entry here.
    */
+  // 解析前のチャネル設定。
+  // parseChannelConfig は config に privatePolicy、senderPolicy、groupPolicy の既定値を補うので、明示指定と既定値を区別するプロバイダーはここから生の項目を読む。
   rawConfig?: Record<string, unknown>;
 }
 
@@ -108,6 +110,8 @@ export function resolveExtensionChannelEntrySpecifier(
  * Load channel plugins from active extensions.
  * Extensions declare channels in their qwen-extension.json manifest.
  */
+// 有効な拡張機能からチャネルプラグインを読み込む。
+// チャネルは各拡張機能の qwen-extension.json マニフェストで宣言される。
 export async function loadChannelsFromExtensions(): Promise<number> {
   let loaded = 0;
   try {

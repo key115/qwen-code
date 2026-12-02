@@ -1,4 +1,7 @@
 //! Linux identity and endpoint evidence for the first-class browser tools.
+//!
+//! ブラウザー専用ツールが Linux 上でプロセスの同一性と
+//! エンドポイントとの対応を確認するための情報。
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -239,6 +242,10 @@ fn loopback_ports_for_pid(pid: i64) -> Result<Vec<u16>, BrowserRefusal> {
     // ownership contract explicitly accepts the approved browser PID or one
     // of its children, so inspect the bounded descendant tree as well as the
     // root process while still attributing the result to the approved root.
+    // Chromium は DevTools のリスナーをユーティリティー子プロセスに任せることが
+    // ある。コアの所有権に関する取り決めは、承認されたブラウザー PID 自身と
+    // その子を明示的に認めているため、ルートプロセスに加えて範囲を限定した
+    // 子孫ツリーも調べる。結果の帰属先は承認済みのルートのままとする。
     let owned = socket_inodes_for_process_tree(pid)?;
     let mut listeners = Vec::new();
     for path in ["/proc/net/tcp", "/proc/net/tcp6"] {
@@ -782,6 +789,13 @@ impl BrowserPlatform for LinuxBrowserPlatform {
         // sessions. Where identity genuinely cannot be established — a generic
         // Wayland session with no compositor window list — that same proof fails
         // and setup refuses with a reason that names the cause.
+        // ここではウィンドウ数を前提条件にしない。セットアップは指定された一つのウィンドウの中で行い、
+        // `browser_setup_ui` はコントロールを照合したり操作したりする前に、ネイティブウィンドウが
+        // アクセシビリティー上のただ一つのトップレベルに対応することを直接確認する。ブラウザーの
+        // プロセスが複数ウィンドウを所有するのは普通で、個々を正確に操作できるかとは関係がない。
+        // 複数だからと拒否していたときは、実際のセッションの大半で既存プロファイルの経路が
+        // 使えなかった。コンポジターがウィンドウ一覧を提供しない一般的な Wayland セッションなど、
+        // 本当に識別できない場合はこの確認が失敗し、セットアップは理由を添えて拒否される。
         let window_id = request.window_id;
         let listeners_before =
             tokio::task::spawn_blocking(move || loopback_ports_for_pid(request.pid))

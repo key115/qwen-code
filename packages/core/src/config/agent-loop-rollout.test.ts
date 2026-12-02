@@ -105,6 +105,10 @@ describe('resolveAgentLoopEnvOverride', () => {
   it('does not treat a bare 1/0 inside a list as a whole-value override', () => {
     // The whole-value form is `1` or `0` alone. Inside a list a bare `1` has
     // no surface name, so it is dropped; only the named surfaces are forced.
+    //
+    // 日本語
+    // 値全体を指定する形式では、`1` または `0` を単独で使う。一覧内で単独の `1` には
+    // 対象名がないため無視し、名前を指定した対象だけを強制的に切り替える。
     expect(resolveAgentLoopEnvOverride('1,acp=0', 'acp', V)).toBe(false);
     expect(
       resolveAgentLoopEnvOverride('1,acp=0', 'headless', V),
@@ -202,6 +206,10 @@ describe('resolveAgentLoopSwitch', () => {
   it('lets an explicit false setting beat a true per-switch default', () => {
     // The acceptance for per-switch tables: a flipped default must not override
     // an explicit opt-out. Removing the `setting !== undefined` branch reds this.
+    //
+    // 日本語
+    // スイッチごとに既定値を持つことの受け入れ条件。既定値を切り替えても、
+    // 明示的に無効にした設定は上書きしない。`setting !== undefined` の分岐を除くと、このテストが失敗する。
     expect(
       resolveAgentLoopSwitch({
         env: undefined,
@@ -217,6 +225,11 @@ describe('resolveAgentLoopSwitch', () => {
     // The acceptance for per-switch tables: with no setting and no env, the
     // caller-supplied default wins. Re-merging the two switch tables reds the
     // event-bus getter's independence (see config.test.ts).
+    //
+    // 日本語
+    // スイッチごとに既定値を持つことの受け入れ条件。設定も環境変数もなければ、
+    // 呼び出し元が指定した既定値を採用する。二つのスイッチのテーブルを再び一つにすると、
+    // イベントバスのゲッターが独立していることを検証する config.test.ts が失敗する。
     expect(
       resolveAgentLoopSwitch({
         env: undefined,
@@ -261,6 +274,11 @@ describe('resolveAgentLoopEnvOverride warning dedup', () => {
     // The two switches share this resolver; a token mistyped into both must
     // warn once per variable, each line naming its own variable. Keying the
     // dedup on the bare token reds this (the second switch stays silent).
+    //
+    // 日本語
+    // 二つのスイッチは同じ判定処理を使う。同じ誤記が両方にあっても変数ごとに一度警告し、
+    // それぞれの行に、その変数の名前を載せる。重複排除をトークンだけで行うと、
+    // 二つ目のスイッチから警告が出ず、テストは失敗する。
     expect(
       resolveAgentLoopEnvOverride('headles', 'headless', V),
     ).toBeUndefined();

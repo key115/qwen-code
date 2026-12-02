@@ -58,6 +58,9 @@ export function useReverseSearchCompletion(
   const prevMatchesRef = useRef<Suggestion[]>([]);
 
   // Clear incremental cache when activating reverse search
+  //
+  // 日本語
+  // 逆方向検索を有効にするときは、逐次検索のキャッシュを消去する。
   useEffect(() => {
     if (reverseSearchActive) {
       prevQueryRef.current = '';
@@ -66,6 +69,9 @@ export function useReverseSearchCompletion(
   }, [reverseSearchActive]);
 
   // Also clear cache when history changes so new items are considered
+  //
+  // 日本語
+  // 履歴の変更時にもキャッシュを消去し、新しい項目が検索対象に入るようにする。
   useEffect(() => {
     prevQueryRef.current = '';
     prevMatchesRef.current = [];

@@ -3,6 +3,12 @@
 //! A carrier (gRPC, HTTP/2, Fleet, or another authenticated channel) implements
 //! [`DriverEnvelopeChannel`]. The SDK continues to expose the same typed
 //! `CuaDriver` methods and never depends on that carrier.
+//!
+//! 通信方式に依存しないリモート Driver 接続用バックエンド。
+//!
+//! gRPC、HTTP/2、Fleet、またはほかの認証済み通信路を提供する
+//! 側が [`DriverEnvelopeChannel`] を実装する。SDK は共通の型付き
+//! `CuaDriver` メソッドを引き続き公開し、特定の通信方式には依存しない。
 
 use crate::{DriverError, DriverMetadata, TrustedSessionOptions};
 use async_trait::async_trait;
@@ -41,11 +47,17 @@ pub struct DriverResponseEnvelope {
     pub error_code: Option<String>,
     /// False means the carrier lost the response after dispatch and cannot
     /// prove whether an external side effect occurred.
+    ///
+    /// false は、送出後に通信路で応答が失われ、外部に
+    /// 副作用が生じたかどうかを確定できないことを示す。
     pub completion_known: bool,
 }
 
 /// Version and lifecycle features negotiated with an authenticated remote
 /// carrier before any Driver envelope is dispatched.
+///
+/// Driver エンベロープを送出する前に認証済みの
+/// リモート通信路と合意した、バージョンとライフサイクル機能。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DriverChannelCapabilities {
     pub minimum_envelope_version: u32,
@@ -58,6 +70,12 @@ pub struct DriverChannelCapabilities {
 /// `bind_session` returns a new opaque channel already bound to the effective
 /// session context. It never returns a serialized lease, token, or session
 /// authority for the caller to replay on another connection.
+///
+/// 生成された Driver エンベロープ用の認証済み非同期通信路。
+///
+/// `bind_session` は、適用されるセッションコンテキストにすでに
+/// 紐付いた新しい不透明な通信路を返す。呼び出し元が別接続で再利用できる形で
+/// リース、トークン、セッション権限をシリアライズして返すことはない。
 #[async_trait]
 pub trait DriverEnvelopeChannel: Send + Sync {
     /// Report the carrier's compatible envelope range and lifecycle support.
@@ -66,6 +84,13 @@ pub trait DriverEnvelopeChannel: Send + Sync {
     /// against the first public trait revision, but deliberately reports no
     /// cancellation support so new action dispatch fails closed until that
     /// carrier implements the lifecycle contract.
+    ///
+    /// 通信路が対応するエンベロープのバージョン範囲と、ライフサイクル機能を返す。
+    ///
+    /// 既定の実装は最初の公開トレイトに合わせて実装された
+    /// 通信路とのソース互換性を保つ。キャンセルへの対応は
+    /// 明示的に未対応と報告し、その通信路がライフサイクルの
+    /// 契約を実装するまで新たな操作の送出を拒否する。
     async fn negotiate(&self) -> Result<DriverChannelCapabilities, String> {
         Ok(DriverChannelCapabilities {
             minimum_envelope_version: DRIVER_ENVELOPE_VERSION,
@@ -89,6 +114,10 @@ pub trait DriverEnvelopeChannel: Send + Sync {
     /// Cancel one in-flight request by its opaque request identity. Carriers
     /// must make this idempotent because local future destruction can race a
     /// response already in transit.
+    ///
+    /// 不透明な要求識別子を指定して処理中の要求を 1 件キャンセルする。
+    /// ローカルの future の破棄が返送中の応答と競合し
+    /// 得るため、通信路ではこの操作を冪等にする必要がある。
     async fn cancel(&self, _request_id: &str) -> Result<(), String> {
         Err("remote Driver carrier does not implement request cancellation".into())
     }

@@ -25,6 +25,7 @@ import java.util.function.Function;
 public class ManagedEventStreamService {
     static final String RESYNC = "agent.session.resync_required";
     // Read the Session and its Items, then resume after the Snapshot.
+    // Session とその項目を読み、Snapshot の次の位置から再開する。
     static final String RESYNC_ACTION = "reload_snapshot";
     private final ManagedAgentService agentService;
     private final SessionEventHub eventHub;
@@ -162,6 +163,8 @@ public class ManagedEventStreamService {
 
     // The frame has no id, so a reconnect does not move past the events the
     // client still lacks; the client reloads the Snapshot instead.
+    // このフレームには ID を付けない。再接続時にクライアントが未取得のイベントを飛び越えず、代わりに
+    // Snapshot を読み直せる。
     private static void resync(SseEmitter emitter, AtomicBoolean closed,
             Object frame) throws IOException {
         emitter.send(SseEmitter.event().name(RESYNC).data(frame));
@@ -201,6 +204,11 @@ public class ManagedEventStreamService {
      * runs when the stream loop iterates, so an idle stream closes at its
      * next wake: closure takes at most the interval plus
      * events.poll-interval.
+     *
+     * ストリームの読み取り権限を、イベントごとでなく再確認間隔につき最大1回データベースで検証する。
+     * 権限取消後はその間隔内でイベント配送を止め、session.deleted イベントならただちにストリームを
+     * 終了する。再確認はループが回るときに行うため、アイドル中は次のウェイク時に閉じる。
+     * 閉鎖までの最大時間は再確認間隔と events.poll-interval の合計である。
      */
     private final class ReadGrant {
         private final SseEmitter emitter;
@@ -209,6 +217,7 @@ public class ManagedEventStreamService {
         private final SessionRecord session;
         // MIN_VALUE, not 0: nanoTime may be negative, and a first check must
         // always run.
+        // nanoTime は負になり得る。初回検査を必ず実行するため、初期値には 0 でなく MIN_VALUE を使う。
         private long recheckAt = Long.MIN_VALUE;
 
         private ReadGrant(SseEmitter emitter, AtomicBoolean closed,

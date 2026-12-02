@@ -14,6 +14,11 @@
 // then *discarded* unanchorable Suggestions from the PR. This makes the number
 // a computed value: the agent quotes the code (which it can see), the diff
 // decides the line (which it cannot miscount).
+// qwen review resolve-anchors は各指摘が引用するコード片を取得済みの差分と照合し、GitHub が必要とする行番号を求める。
+// 以前のステップ 7 はレビュー担当エージェントが報告した行番号を投稿していた。
+// GitHub は 1 件でもそのファイルのどのハンクにもない行を指すと、Create Review 全体を 422 で拒否する。
+// 行の数え間違い 1 件で全 Critical の投稿に失敗し、その後の復旧では位置を特定できない Suggestion が PR から消えていた。
+// エージェントには読めるコードを引用してもらい、その行番号は差分から算出する。
 
 import type { CommandModule } from 'yargs';
 import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
@@ -32,6 +37,8 @@ interface ResolveAnchorsArgs {
 }
 
 /** Every request carries an id, a path and a snippet; the rest is optional. */
+// 各リクエストに必須なのは ID、パス、コード片。
+// ほかの項目は任意。
 export function validateRequests(raw: unknown): AnchorRequest[] {
   if (!Array.isArray(raw)) {
     throw new Error('Input must be a JSON array of findings.');
@@ -40,6 +47,8 @@ export function validateRequests(raw: unknown): AnchorRequest[] {
     // `null` is an object to `typeof`, and indexing it throws a TypeError that
     // says nothing about which entry was wrong. Every other malformed input gets
     // a message naming the index and the field; this one deserves the same.
+    // typeof null は 'object' であり、添字でアクセスすると、どの項目が間違っているか分からない TypeError になる。
+    // 他の不正な入力と同様、配列の位置とフィールド名を知らせる。
     if (r === null || typeof r !== 'object' || Array.isArray(r)) {
       throw new Error(
         `Finding at index ${i} is ${JSON.stringify(r)}, not an object. ` +
@@ -57,6 +66,8 @@ export function validateRequests(raw: unknown): AnchorRequest[] {
     }
     // The same rule `findings`'s parseLocations applies: two validators in one
     // pipeline must not disagree, or an entry passes here and hard-fails there.
+    // 同じ処理経路を通る findings の位置情報検証と同じ条件を使う。
+    // ここで受理した値が後段の検証でエラーにならないよう、両者を一致させる。
     if (
       o['line'] !== undefined &&
       (typeof o['line'] !== 'number' ||
@@ -78,6 +89,10 @@ export function validateRequests(raw: unknown): AnchorRequest[] {
   // finding with another finding's line, and posts a comment on code it is not
   // about. Refuse it here rather than let it resolve into a plausible wrong
   // answer.
+  // レポートは resolved と unmatched に分かれる。
+  // 呼び出し側は並び順で元に戻せず、ID で対応付ける。
+  // 同じ ID の指摘があると片方に他方の行番号を割り当て、無関係のコードにコメントを投稿しても成功したように見える。
+  // このため重複 ID は最初に拒否する。
   const seen = new Set<string>();
   const dupes = new Set<string>();
   for (const r of requests) {
@@ -106,6 +121,8 @@ function runResolveAnchors(args: ResolveAnchorsArgs): void {
   // Two failures, two messages. One `try` around both told a user with a stray
   // trailing comma that their file "could not be read", and sent them looking at
   // permissions.
+  // 読み取り失敗と解析失敗には別々のメッセージを返す。
+  // まとめて try で囲むと、末尾に不要なカンマがある場合も「読み取り不能」と表示し、利用者に権限の問題だと思わせてしまう。
   let rawText: string;
   try {
     rawText = readFileSync(args.input, 'utf8');
@@ -139,10 +156,14 @@ function runResolveAnchors(args: ResolveAnchorsArgs): void {
       ambiguous: resolved.filter((r) => r.ambiguous).length,
       // A confident match a long way from where the agent said it was. The
       // finding is fine; the agent's counting was not. Worth seeing.
+      // 確度の高い一致が報告された行から大きく離れている。
+      // 指摘自体は妥当だが、エージェントの数え方にずれがあったことを示す。
       drifted: resolved.filter((r) => (r.drift ?? 0) > 0).length,
       loose: resolved.filter((r) => r.tier?.startsWith('loose')).length,
       // A fragment matched inside a longer hunk line — anchored, and the
       // weakest claim about WHICH line, so it is worth a second look.
+      // 断片が長いハンク行の中で一致した場合。
+      // 位置は付いたものの、どの行かを示す根拠は最も弱いため再確認する価値がある。
       substring: resolved.filter((r) => r.tier?.startsWith('substring')).length,
     },
   };
@@ -150,6 +171,8 @@ function runResolveAnchors(args: ResolveAnchorsArgs): void {
   // The directory of the path the CALLER chose, which is not necessarily
   // `.qwen/tmp` — `--out reports/anchors.json` is a legal request, and creating
   // the temp dir instead answered it with ENOENT.
+  // 呼び出し側が選んだパスのディレクトリを作る。
+  // --out reports/anchors.json も有効なので、常に .qwen/tmp を作ると ENOENT になってしまう。
   mkdirSync(dirname(resolve(args.out)), { recursive: true });
   writeFileSync(args.out, JSON.stringify(report, null, 2), 'utf8');
   writeStdoutLine(`Wrote resolved anchors to ${args.out}`);
@@ -172,6 +195,8 @@ function runResolveAnchors(args: ResolveAnchorsArgs): void {
       // Print the range, not just `line`. `drift` is measured against
       // `startLine`, so reporting the end line here reads as a contradiction
       // ("agent said 420, the snippet is at 420") on any multi-line anchor.
+      // line だけでなく行範囲を出力する。
+      // drift は startLine を基準に測るので、複数行の末尾の行だけを表示すると「報告は 420 行、コード片も 420 行」のようにつじつまが合わなく見える。
       const span =
         r.startLine === r.line ? `${r.line}` : `${r.startLine}-${r.line}`;
       writeStderrLine(

@@ -63,6 +63,9 @@ function getScrollOffsetForIndex(
  *
  * Specific components should use this as a base and provide
  * their own renderItem implementation for custom content.
+ *
+ * 日本語
+ * 選択リストに共通する構造と useSelectionList によるキー操作を提供する基本コンポーネント。ラジオボタンの印、項目番号、長い一覧のスクロール、選択と無効状態に応じた配色、キー移動と数字による選択を扱う。個別のコンポーネントはこれを基に、内容に合わせた renderItem を実装する。
  */
 export function BaseSelectionList<
   T,
@@ -158,6 +161,9 @@ export function BaseSelectionList<
         const isSelected = activeIndex === itemIndex;
 
         // Determine colors based on selection and disabled state
+        //
+        // 日本語
+        // 選択状態と無効状態に応じて色を決める。
         let titleColor = theme.text.primary;
         let numberColor = theme.text.primary;
 
@@ -211,7 +217,7 @@ export function BaseSelectionList<
               </Box>
             )}
 
-            {/* Custom content via render prop */}
+            {/* Custom content via render prop （描画用プロパティを介して表示する個別の内容。） */}
             <Box flexGrow={1}>
               {renderItem(item, {
                 isSelected,

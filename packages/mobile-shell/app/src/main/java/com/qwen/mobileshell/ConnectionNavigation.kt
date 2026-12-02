@@ -3,6 +3,7 @@ package com.qwen.mobileshell
 import java.net.URI
 
 /** Deliberately narrower than an arbitrary WebView URL or saved browsing history. */
+// 復元できる項目を絞り、任意の WebView URL や閲覧履歴全体は保存しない。
 internal data class ConnectionNavigation(
     val session: String? = null,
     val workspace: String? = null,

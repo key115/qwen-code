@@ -8,12 +8,27 @@
 //!
 //! The element-bounds resolver uses the snapshot bound to the recorded action,
 //! so a concurrent observation cannot replace the element used for its marker.
+//!
+//! `cua_driver_core::recording` に公開する録画用のコールバック。
+//!
+//! ここでは2つのフックを提供する。
+//!  - `app_state_json_for` はターンのフォルダーに収める `app_state.json` の内容をバイト列で生成する。
+//!  - `element_window_local_xy` は `element_index` からウィンドウ相対の
+//! スクリーンショットのピクセル座標でクリック位置を求める。座標を指定した
+//! 場合に加え、AX の添字でクリックした場合にも `click.png` が記録される。
+//!
+//! 要素の境界は、記録対象の操作に結び付いたスナップショットから求める。
+//! 別の観測が並行しても、位置マーカーに使う要素は入れ替わらない。
 
 use crate::ax::bindings::{element_screen_center, AXUIElementRef};
 
 /// Build `app_state.json` bytes for the turn folder. Walks the AX tree for
 /// (pid, window_id) and emits the same shape `get_window_state` returns
 /// (minus screenshot fields — those live in `screenshot.png`).
+///
+/// ターンのフォルダーに保存する `app_state.json` のバイト列を組み立てる。
+/// (pid, window_id) の AX ツリーを走査し、`get_window_state` と同じ構造を返す。
+/// スクリーンショットのフィールドのみ、別途 `screenshot.png` に保存するので省く。
 pub fn app_state_json_for(window_id: Option<u64>, pid: Option<i64>) -> Option<Vec<u8>> {
     let pid = i32::try_from(pid?).ok()?;
     let resolved_wid = match window_id {
@@ -36,6 +51,7 @@ fn recording_tree_json(
     started: std::time::Instant,
 ) -> Option<Vec<u8>> {
     // Recording consumes the walk's extra native retains without publishing IDs.
+    // 録画は、走査中に追加したネイティブ参照を引き受ける。ID は公開しない。
     let _bindings = crate::ax::cache::ElementCache::prepare(&result.nodes);
     let element_count = result
         .nodes
@@ -59,6 +75,11 @@ fn recording_tree_json(
 /// (pid, window_id). `element_screen_center` returns SCREEN points; convert
 /// by subtracting the window's screen origin and multiplying by the
 /// screenshot's pixels-per-point scale.
+///
+/// (pid, window_id) の `element_index` をウィンドウ相対の
+/// スクリーンショットのピクセル座標に変換する。`element_screen_center` が
+/// 返すのは画面上のポイント座標なので、ウィンドウの画面上の原点を
+/// 引き、スクリーンショットの1ポイント当たりのピクセル数を掛ける。
 pub fn element_window_local_xy(
     window_id: u64,
     pid: i64,
@@ -70,6 +91,8 @@ pub fn element_window_local_xy(
     let window_id_u32 = u32::try_from(window_id).ok()?;
     // Retain so a concurrent get_window_state can't free the element between
     // the lookup and element_screen_center (use-after-free → daemon crash).
+    // 要素を検索してから element_screen_center を呼ぶまでの間、並行する get_window_state が
+    // その要素を解放しないよう参照を保持する。解放後の参照によるデーモンのクラッシュを防ぐ。
     let element = cache.get_element_retained(pid_i32, window_id_u32, element_index as usize)?;
     let (sx, sy) = unsafe { element_screen_center(element.as_ptr() as AXUIElementRef)? };
 
@@ -77,6 +100,10 @@ pub fn element_window_local_xy(
     // measured off the capture), so a recording marker can never disagree with
     // the click it is annotating. `None` when the window has no live frame —
     // this hook is best-effort and simply records no coordinates then.
+    // ピクセル単位の操作と同じ方法でフレームを求める（キャプチャーから
+    // 計測した原点と Retina の倍率）。これにより記録のマーカーと実際の
+    // クリック位置が一致する。有効なフレームがなければ `None` を返す。
+    // 可能な範囲で記録するフックなので、その場合は座標を記録しない。
     let frame = crate::tools::px_frame::resolve_window_px_frame(window_id_u32).ok()?;
     let wx = (sx - frame.bounds.x) * frame.scale;
     let wy = (sy - frame.bounds.y) * frame.scale;

@@ -191,6 +191,7 @@ export function hasConfigurableModelOptions(
 
 export interface ModelOptionsState {
   /** Undefined preserves the current request when the option is unavailable. */
+  // オプションを使えない場合は undefined を渡し、現在の要求を維持する。
   ultracode?: boolean;
   reasoningEffort: ReasoningEffortLevel | undefined;
   contextWindow: number | undefined;
@@ -213,6 +214,9 @@ function formatContextWindowValue(contextWindow: number | undefined): string {
  * set to ...") is wrong when the user adjusts a different setting. This
  * compares previous vs. next and reports only what moved.
  */
+// ２つの状態を比べ、実際に変わったモデル設定を示す。
+// 設定画面では推論強度とコンテキストウィンドウを同時に適用するため、開いたコマンドだけで結果を決めると別の設定を変えた場合に誤った案内になる。
+// 変更前後を比較し、変化した項目だけを報告する。
 export function summarizeModelOptionChanges(
   model: CurrentModelOptionsModel,
   previous: ModelOptionsState,
@@ -228,6 +232,8 @@ export function summarizeModelOptionChanges(
   // Only report dimensions the model can actually adjust — a model without an
   // effort row never really "changes" effort even if the stored value differs
   // from the panel's undefined default.
+  // モデルが実際に調整できる項目だけを報告する。
+  // 推論強度の行がないモデルでは、保存値とパネルの既定値 undefined が異なっていても強度を変更したことにはならない。
   if (
     !entersUltracode &&
     getModelEfforts(model).length > 0 &&
@@ -256,6 +262,8 @@ export function summarizeModelOptionChanges(
  * `persistenceLabel` is the parenthetical, e.g. "persisted" or
  * "this session only".
  */
+// パネルの設定を適用した後に表示する結果メッセージを作る。
+// persistenceLabel は "persisted" や "this session only" など、括弧内に表示する文言。
 export function formatModelOptionsResult(
   model: CurrentModelOptionsModel,
   previous: ModelOptionsState,
@@ -282,6 +290,8 @@ export function formatModelOptionsResult(
  * /context-window so the result message matches what the user adjusted,
  * regardless of which command opened the panel.
  */
+// リモートまたはローカルのモデル設定画面で選んだオプションを保存し、変更した設定だけを報告する。
+// /effort と /context-window が共用し、どちらから画面を開いても実際の操作に合った結果を表示する。
 export async function applyModelOptionsFromPanel(
   context: CommandContext,
   params: {
@@ -291,6 +301,7 @@ export async function applyModelOptionsFromPanel(
     previous: ModelOptionsState;
     next: ModelOptionsState;
     /** Preserve the existing effort-panel apply behavior. */
+    // 推論強度パネルの既存の適用動作を維持する。
     exitUltracodeOnApply?: boolean;
   },
 ): Promise<void> {

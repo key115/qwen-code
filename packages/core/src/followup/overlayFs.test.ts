@@ -30,6 +30,9 @@ describe('OverlayFs', () => {
   describe('redirectWrite', () => {
     it('copies existing file to overlay on first write', async () => {
       // Create a real file
+      //
+      // 日本語
+      // 実ファイルを作成します。
       const realFile = join(testDir, 'src', 'app.ts');
       await mkdir(join(testDir, 'src'), { recursive: true });
       await writeFile(realFile, 'original content');
@@ -37,6 +40,9 @@ describe('OverlayFs', () => {
       const overlayPath = await overlay.redirectWrite(realFile);
 
       // Overlay file should exist with original content
+      //
+      // 日本語
+      // オーバーレイのファイルが元の内容を持つ状態で存在するはずです。
       expect(existsSync(overlayPath)).toBe(true);
       const content = await readFile(overlayPath, 'utf-8');
       expect(content).toBe('original content');
@@ -59,6 +65,10 @@ describe('OverlayFs', () => {
 
       // Overlay directory should be created but file may not exist yet
       // (the tool will write to it)
+      //
+      // 日本語
+      // オーバーレイのディレクトリは作成されますが、ファイルはまだ存在しない場合があります。
+      // ファイルへの書き込みはツールが行います。
       expect(overlayPath).toContain('new-file.ts');
       expect(overlay.getWrittenFiles().has('new-file.ts')).toBe(true);
     });
@@ -112,6 +122,9 @@ describe('OverlayFs', () => {
 
       await overlay.redirectWrite(realFile);
       // Resolve using relative path
+      //
+      // 日本語
+      // 相対パスを使って解決します。
       const resolved = overlay.resolveReadPath(join(testDir, 'src', 'app.ts'));
 
       expect(resolved).not.toBe(realFile);
@@ -170,6 +183,9 @@ describe('OverlayFs', () => {
     it('does not throw if overlay directory does not exist', async () => {
       await overlay.cleanup();
       // Should not throw on double cleanup
+      //
+      // 日本語
+      // 後片付けを2回実行しても例外にならないはずです。
       await expect(overlay.cleanup()).resolves.not.toThrow();
     });
   });
@@ -186,6 +202,9 @@ describe('OverlayFs', () => {
       expect(files.has('file.ts')).toBe(true);
 
       // Modifying returned map should not affect internal state
+      //
+      // 日本語
+      // 返されたマップを書き換えても内部状態には影響しないはずです。
       files.clear();
       expect(overlay.getWrittenFiles().size).toBe(1);
     });

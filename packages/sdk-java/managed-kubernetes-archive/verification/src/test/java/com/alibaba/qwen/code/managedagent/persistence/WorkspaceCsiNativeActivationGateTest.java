@@ -61,7 +61,7 @@ import java.util.concurrent.TimeUnit;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/** Native SQL proof tests require built Node producer modules. */
+/** Native SQL proof tests require built Node producer modules. （ネイティブ SQL の証明を検証するテストには、ビルド済みの Node の生成側モジュールが必要である。） */
 class WorkspaceCsiNativeActivationGateTest {
     private static final ObjectMapper JSON = new ObjectMapper()
             .disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES);
@@ -635,6 +635,16 @@ class WorkspaceCsiNativeActivationGateTest {
      * refusal, legacy dispatch refusal). The dispatchCheckpoint/requireRecoveryTail tails need a
      * pending-batch/cold-recovery fixture this harness does not build; they share the wired
      * resolver covered here and in CsiPackRecordsTest.
+     *
+     * B2' の回帰テスト。ジャーナルの先頭部分をパック化して SQL の BLOB を削除した
+     * 後、稼働中のブローカーのリポジトリは JdbcJournalPacks バンドルを通じて、
+     * 削除済みの record_bytes を取得する必要がある。以下の各読み取りは、バンドルが
+     * なければ csi_original_activation_unavailable で拒否され、バンドルがあればジャーナルが SQL 上に
+     * 残っているときと同じ、ジャーナルに依存しない判定に到達する（native-resources の 501、
+     * 予約の競合、従来形式の参照による続行の拒否、従来形式のディスパッチの拒否）。
+     * dispatchCheckpoint と requireRecoveryTail の末尾の経路には保留中のバッチまたは
+     * コールドリカバリー用のテストデータが要るため、このハーネスでは作らない。これらの
+     * 経路にも、ここと CsiPackRecordsTest で検証する同じ読み取り処理が組み込まれている。
      */
     @Test
     void brokerRepositoriesResolveEvictedJournalBytesFromThePack() throws Exception {
@@ -680,6 +690,15 @@ class WorkspaceCsiNativeActivationGateTest {
      * reaches on a SQL-hot journal; with a null object store (the pre-fix serve() wiring, or OSS not
      * configured) the same read fails closed. This exercises the extracted serve() construction with
      * an in-memory store, not the full Kubernetes serve() loop.
+     *
+     * R1-1 の回帰テスト。依存関係の組み立てには、パック対応のリポジトリをテスト用に手で
+     * 作らず、実際の serve() と同じ WorkspaceCsiRuntimeMain#csiRuntimeGraph を使う。
+     * ジャーナルの先頭部分をパックにして SQL の BLOB を削除した後、この構成で受け入れを
+     * 判定する際は activeHistoryThrough を通じて削除済みの record_bytes を取得し、
+     * SQL にジャーナルが残る場合と同じ、ジャーナルとは独立の判定に到達する必要がある。
+     * 修正前の serve() の構成や OSS 未設定時のようにオブジェクトストアが null なら、
+     * 同じ読み取りは拒否される。ここではメモリ上のストアで serve() から切り出した
+     * 組み立て処理を検証する。Kubernetes での serve() のループ全体は対象にしない。
      */
     @Test
     void serveStyleGraphResolvesEvictedJournalBytesFromThePack() throws Exception {

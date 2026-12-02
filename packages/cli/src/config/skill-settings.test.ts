@@ -237,6 +237,11 @@ describe('computeWorkspaceSkillListUpdates', () => {
     // 'orphan' is not a loaded skill (different branch, uninstalled extension,
     // deleted skills dir), so it must survive untouched even though only
     // 'review' is toggled.
+    //
+    // 日本語
+    // 'orphan' は読み込まれたスキルではない。別ブランチにある、拡張機能が解除された、
+    // スキルディレクトリが削除された、などが該当する。
+    // 'review' だけを切り替えても、'orphan' の項目はそのまま残す。
     const result = computeWorkspaceSkillListUpdates(
       ['orphan', 'review'],
       [],
@@ -315,6 +320,10 @@ describe('computeWorkspaceSkillListUpdates', () => {
     );
     // `pdf` is a different skill's legacy entry and must survive untouched:
     // enabling one skill can never clear a broader disablement.
+    //
+    // 日本語
+    // `pdf` は別のスキルの旧形式の項目なので、そのまま残す。
+    // 一つのスキルを有効にしても、より広い無効化設定は解除しない。
     expect(updates.disabled).toEqual(['pdf', 'other']);
     expect(updates.enabled).toEqual(['rust:pdf']);
   });
@@ -367,6 +376,11 @@ describe('lookupSkillDisablement', () => {
     // The registry-spelling hard block carries no attribution; the authored
     // one names the scope the user has to edit, so wire surfaces must surface
     // it even though the registry spelling is walked first.
+    //
+    // 日本語
+    // レジストリ名による強制ブロックには由来の情報がなく、定義時の名前による項目には
+    // ユーザーが編集するスコープが記録されている。
+    // レジストリ名を先に調べる場合でも、通信インターフェースには後者の情報を返す。
     const entries = new Map<string, SkillDisablement>([
       ['rust:pdf', { reason: 'hard' }],
       ['pdf', hard],
@@ -387,12 +401,20 @@ describe('lookupSkillDisablement', () => {
   it('finds the registry-name entry for a skill with no authored spelling', () => {
     // Registration omits `authoredName` whenever the two spellings coincide, so
     // the registry name is the only key this lookup can be handed.
+    //
+    // 日本語
+    // 二つの名前が同じ場合、登録時に `authoredName` を省略する。
+    // その場合、この検索が受け取るキーはレジストリ名だけである。
     expect(lookupSkillDisablement(byRegistry, { name: 'rust:pdf' })).toBe(hard);
   });
 
   it('does not match another extension skill that shares the authored name', () => {
     // A restriction on `other:pdf` says nothing about `rust:pdf`: the authored
     // spelling is shared across extensions, the registry identity is not.
+    //
+    // 日本語
+    // `other:pdf` にかかる制限は `rust:pdf` には及ばない。
+    // 定義時の名前は拡張機能をまたいで共通するが、レジストリ上の識別子は異なる。
     expect(
       lookupSkillDisablement(
         new Map<string, SkillDisablement>([['other:pdf', hard]]),
@@ -525,6 +547,10 @@ describe('skillToggleBlockForName', () => {
   it('reads a bare request name as its single spelling', () => {
     // A qualified entry blocks only its own registry identity; a bare
     // request must not inherit aliases it cannot name.
+    //
+    // 日本語
+    // 修飾名の項目は自身のレジストリ上の識別子だけをブロックする。
+    // 修飾なしの指定は、名前を特定できない別名にかかる制限を引き継がない。
     expect(
       skillToggleBlockForName(
         fakeSettings({

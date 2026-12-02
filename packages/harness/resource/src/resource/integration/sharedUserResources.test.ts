@@ -116,6 +116,7 @@ type SessionOptions = ProjectResourceOptions & UserResourceOptions;
 type TestSession = ReturnType<typeof session>;
 
 /** Mimics a session: process user resource, Skill view and project handle. */
+// プロセス共有のユーザーリソース、スキルのビュー、プロジェクトハンドルを使ってセッションを模擬する。
 function session(service: ResourceService, options: SessionOptions) {
   const user = service.getUserResource({
     homeDir: options.homeDir,
@@ -139,6 +140,7 @@ function session(service: ResourceService, options: SessionOptions) {
     },
     get watcherReady() {
       // Watching is armed only after the initial load, like the old handle.
+      // 旧ハンドルと同様、初回読み込みが完了してから監視を始める。
       return composeReady().then(() =>
         Promise.all([
           user.watcherReady,
@@ -364,6 +366,8 @@ describe('shared user Skills and Commands', () => {
     await Promise.all([next.watcherReady, nextOther.watcherReady]);
     // The process-owned user resource, Skill view, and project contexts stay
     // stable; existing subscribers receive the recovered snapshot too.
+    // プロセスが管理するユーザーリソース、スキルのビュー、プロジェクトのコンテキストは
+    // 同じインスタンスを維持する。既存の購読者にも復旧後のスナップショットが届く。
     expect(next.project).toBe(first.project);
     expect(nextOther.project).toBe(second.project);
     expect(next.user).toBe(first.user);
@@ -430,6 +434,7 @@ describe('shared user Skills and Commands', () => {
     await skill(homeDir, 'shared', 'After');
     const changing = emit(homeDir, file);
     // Let the source debounce expire while the older scan is still in flight.
+    // 先に始めた走査が進行中のまま、読み込み元の通知をまとめる待ち時間を満了させる。
     await new Promise((resolve) => setTimeout(resolve, 350));
     finishRead();
     await Promise.all([reloading, changing]);
@@ -515,6 +520,8 @@ describe('shared user Skills and Commands', () => {
     );
     // Candidates keep load order: the compatibility entry precedes the
     // selected directory, whose definition wins in the host's last-wins merge.
+    // 候補は読み込み順を保ち、互換エントリーが選択ディレクトリより先に来る。
+    // ホストは後勝ちでマージするため、選択ディレクトリの定義が採用される。
     expect(
       second.userSkills
         .getAllDiscoveredSkills()
@@ -783,6 +790,7 @@ describe('process-owned user resources', () => {
         await service.getUserResource(options).ready;
       }
       // Explicit paths and equivalent relative segments refer to the same root.
+      // 明示的なパスと、それに相当する相対パスの各要素は同じルートを参照する。
       await service.initializeUserResources({
         ...options,
         globalConfigDirOverride: join(homeDir, '.qwen', 'nested', '..'),
@@ -812,6 +820,7 @@ describe('process-owned user resources', () => {
     const startupOptions = { ...options, loadFromAgentsDirectory: true };
     await service.initializeUserResources(startupOptions);
     // The caller's settings object may change after startup.
+    // 起動後に、呼び出し元の設定オブジェクトが変更される場合がある。
     startupOptions.homeDir = otherCwd;
     startupOptions.loadFromAgentsDirectory = false;
     const first = session(service, options);
@@ -840,6 +849,8 @@ describe('process-owned user resources', () => {
       ).toBe('User');
       // Rewarming retains the process's original compatibility directory even
       // though this workspace and the repeated initializer disable it.
+      // このワークスペースと再実行した初期化処理が互換ディレクトリを無効にしても、
+      // 再度の事前読み込みではプロセスが最初に採用したディレクトリを維持する。
       expect(registrations(join(homeDir, '.agents', 'skills'))).toHaveLength(1);
     } finally {
       await Promise.all([first.release(), next.release()]);

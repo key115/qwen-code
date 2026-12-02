@@ -44,26 +44,35 @@ import java.util.function.Predicate;
  * only on the Nth matching one; everything else
  * passes through and is logged. Every observation lands in the per-case
  * proxy log; those lines are the fault-fired witness the gate asserts on.
+ *
+ * FG9 の一度の消失や保留を起こすリバースプロキシ。一つのインスタンスが Session ストア、
+ * または特定クライアント自身の要求に対する公開 API のどちらか一つの HTTP 境界を担当し、
+ * 設定済みのメソッド・パス・本体の条件に一致しない要求はそのまま通す。一致した場合は、
+ * 上流コミット後の応答を破棄するか、統合テストが指定したラッチを解放するまで応答を保留するか、
+ * 要求自体を転送せず破棄する。最後は書き込み側がコミットの送信前に停止するケースに相当する。
+ * 発生回数 N を指定した場合、DROP は最初の N 件すべて、HOLD と SWALLOW は N 件目だけで発動する。
+ * それ以外は転送して記録する。各観測をケースごとのプロキシログに残し、検査はその行で障害の発生を
+ * 確認する。
  */
 final class HostedSessionRelayForwardingProxy implements AutoCloseable {
     private static final Duration FORWARD_TIMEOUT = Duration.ofSeconds(60);
 
-    /** A request matcher over method, path and body text. */
+    /** A request matcher over method, path and body text. （メソッド、パス、本体のテキストで要求を照合する。） */
     @FunctionalInterface
     interface Matcher {
         boolean test(String method, String path, String body);
     }
 
     enum Disposition {
-        /** Forward, consume the upstream response, destroy the reply. */
+        /** Forward, consume the upstream response, destroy the reply. （上流へ転送し応答を受信してから、クライアントへの応答を破棄する。） */
         DROP,
-        /** Forward, consume, then answer only once released by name. */
+        /** Forward, consume, then answer only once released by name. （上流へ転送し応答を受信してから、指定した名前の保留が解放されたときに返す。） */
         HOLD,
-        /** Never forward; once released by name, answer 503. */
+        /** Never forward; once released by name, answer 503. （上流には転送せず、指定した名前の保留が解放されたら 503 を返す。） */
         SWALLOW,
     }
 
-    /** One arming rule with its firing counter. */
+    /** One arming rule with its firing counter. （発生回数カウンターを持つ一つの障害設定規則。） */
     static final class Rule {
         private final Matcher matcher;
         private final Disposition disposition;
@@ -87,6 +96,9 @@ final class HostedSessionRelayForwardingProxy implements AutoCloseable {
 
         /** Drops the first reply whose body satisfies {@code responseMatcher}.
          * A reply that does not match passes through without consuming the
+         *
+         * 本体が responseMatcher に一致した最初の応答を破棄する。不一致の応答は発生回数を消費せず通す
+         * ため、実行中の受領記録で確定応答用の破棄条件を使い切ることはない。
          * occurrence, so a running receipt cannot spend the settled drop. */
         static Rule dropResponse(Matcher matcher,
                 Predicate<String> responseMatcher, String name) {
@@ -102,7 +114,7 @@ final class HostedSessionRelayForwardingProxy implements AutoCloseable {
             return new Rule(matcher, Disposition.SWALLOW, name, 1, null);
         }
 
-        /** Whether this request takes the armed disposition. */
+        /** Whether this request takes the armed disposition. （この要求に設定済みの動作を適用するかどうか。） */
         boolean fires(String method, String path, String body) {
             if (!matcher.test(method, path, body)) {
                 return false;
@@ -147,6 +159,9 @@ final class HostedSessionRelayForwardingProxy implements AutoCloseable {
 
     /** Binds an ephemeral port now; {@link #forwardTo} names the upstream
      * once it is listening, so the upstream's own port need not be picked
+     *
+     * 先に動的ポートをバインドし、上流が待ち受けを始めたところで forwardTo に接続先を指定する。
+     * 上流自身のポートを起動前に決めておく必要はない。
      * ahead of its boot. */
     static HostedSessionRelayForwardingProxy start(String label,
             Path logFile) throws IOException {
@@ -174,7 +189,7 @@ final class HostedSessionRelayForwardingProxy implements AutoCloseable {
         record("PROXY armed " + rule.disposition + " " + rule.name);
     }
 
-    /** Release every reply currently held under `name`. */
+    /** Release every reply currently held under `name`. （現在 name のもとで保留している応答をすべて解放する。） */
     void release(String name) {
         CompletableFuture<Void> latch = latches.remove(name);
         record("PROXY release " + name
@@ -292,6 +307,9 @@ final class HostedSessionRelayForwardingProxy implements AutoCloseable {
 
     /** The SWALLOW disposition: the request never reaches the upstream.
      * Its sender is meant to die while it waits, so the 503 it gets on
+     *
+     * SWALLOW では要求を上流に送らない。送信側は待機中に停止する想定なので、解放時の 503
+     * は通常すでに閉じた接続に対して送られる。
      * release normally meets a closed connection. */
     private void swallow(HttpExchange exchange, String name, String tag,
             CompletableFuture<Void> latch) throws IOException {
@@ -308,6 +326,7 @@ final class HostedSessionRelayForwardingProxy implements AutoCloseable {
             exchange.getResponseBody().write(message);
         } catch (IOException gone) {
             // the sender is gone, as intended
+            // 想定どおり、送信元はすでに終了している。
         } finally {
             exchange.close();
         }
@@ -315,6 +334,9 @@ final class HostedSessionRelayForwardingProxy implements AutoCloseable {
 
     /** The relay verb (`kind`), journal commit (`operation`) and its
      * command id a body names, so the log tells one commit from another
+     *
+     * 本体にあるリレー操作の kind、ジャーナルコミットの operation、コマンド ID。これらをログに残し、
+     * 各コミットを識別して、再生と新しい処理ステップを区別する。
      * and a replay from a new step. */
     private String tagOf(String text) {
         try {
@@ -333,6 +355,9 @@ final class HostedSessionRelayForwardingProxy implements AutoCloseable {
     }
 
     /** The harness event/auxiliary streams live for minutes and cannot
+     *
+     * Harness のイベント・補助ストリームは数分続くため、通常のコミット経路でバッファリングできない。
+     * バイト列をそのまま中継する。
      * be buffered by the ordinary commit path; they relay byte for byte. */
     private static boolean isStreamPath(String path) {
         return path.endsWith("/events") || path.endsWith("/stream")
@@ -368,6 +393,8 @@ final class HostedSessionRelayForwardingProxy implements AutoCloseable {
             // 0, not -1: HttpServer reads -1 as header-only (immediate
             // EOF), which starves the harness event stream of every
             // turn-settlement event.
+            // ここは 0 を指定する。HttpServer の -1 はヘッダーだけ（直ちに EOF）を意味するため、Harness
+            // のイベントストリームにターン確定イベントが一切届かなくなる。
             exchange.sendResponseHeaders(response.statusCode(), 0);
             byte[] chunk = new byte[8192];
             try (java.io.InputStream upstream = response.body()) {
@@ -422,6 +449,7 @@ final class HostedSessionRelayForwardingProxy implements AutoCloseable {
             }
         } catch (IOException ignored) {
             // The in-memory log is still the assertion source.
+            // アサーションの根拠として引き続きメモリ内のログを使う。
         }
     }
 }

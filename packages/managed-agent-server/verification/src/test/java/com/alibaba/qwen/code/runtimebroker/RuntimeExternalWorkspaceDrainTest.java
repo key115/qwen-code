@@ -53,7 +53,10 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-/** Broker sequencing witnesses; physical SQL ownership and native provider proof need separate integration tests. */
+/** Broker sequencing witnesses; physical SQL ownership and native provider proof need separate integration tests.
+ * Broker の処理順序を確認するテスト。SQL 上の物理的な所有権とネイティブプロバイダーの証拠には
+ * 別の統合テストが必要である。
+ */
 class RuntimeExternalWorkspaceDrainTest {
     @Test
     void lostMandatoryAckNeverStopsAndRetryCommitsReceiptBeforeRetiredCleanup() {
@@ -372,11 +375,16 @@ class RuntimeExternalWorkspaceDrainTest {
             // The broker restart fences the drained binding LOST (invalidateBinding)
             // while its committed stop receipt survives; the close must admit that
             // receipt instead of permanently refusing and fencing the storage holder.
+            // Broker 再起動時にドレイン済みのバインディングが invalidateBinding で LOST にフェンスされて
+            // も、コミット済みの停止受領記録は残る。クローズはその記録を受け入れ、恒久的に拒否して
+            // ストレージ保持者をフェンスしたままにしてはならない。
             var lost = fixture.bindings.findById("binding");
             assertEquals(RuntimeBindingRecord.State.DRAINING, lost.getState());
             fixture.clock.now = fixture.clock.now.plusSeconds(120);
             // invalidateBinding claims the operation before fencing READY to LOST,
             // and the fence CAS requires that live operation.
+            // invalidateBinding は READY を LOST にする前に操作権を取る。フェンスの CAS にはその有効な操作
+            // 権が必要である。
             var claim = fixture.bindings.claimOperation("binding", "broker", Duration.ofMinutes(1));
             assertNotNull(claim);
             var fenced = fixture.bindings.compareAndSet(claim, claim.withState(
@@ -387,8 +395,11 @@ class RuntimeExternalWorkspaceDrainTest {
             fixture.failCleanup = false;
             // R2-1: the close of a receipt-backed LOST binding must NOT be
             // refused with the permanent workspace_close_execution_unsettled.
+            // R2-1。受領記録のある LOST バインディングのクローズを、恒久的な
+            // workspace_close_execution_unsettled で拒否してはならない。
             assertDoesNotThrow(fixture::drain);
             // No new worker stop: the saved receipt is reused for the retired cleanup.
+            // ワーカーは再度停止せず、退役済みの後始末には保存済みの受領記録を再利用する。
             assertEquals(List.of("cleanup"), fixture.events);
             assertEquals(receipt, fixture.binding().getDrainReceipt());
             assertEquals(RuntimeBindingRecord.State.RELEASED, fixture.binding().getState());
@@ -403,10 +414,14 @@ class RuntimeExternalWorkspaceDrainTest {
             // The restart clears the broker's placements and fences the
             // still-READY binding LOST (invalidateBinding) with no committed
             // stop receipt; the worker is alive and its Session row is active.
+            // 再起動により Broker の配置情報が消え、まだ READY だったバインディングが invalidateBinding
+            // で LOST にフェンスされる。コミット済み停止受領記録はなく、ワーカーは生存し、そのセッション行
+            // はアクティブである。
             var ready = fixture.bindings.findById("binding");
             assertEquals(RuntimeBindingRecord.State.READY, ready.getState());
             assertNull(ready.getDrainReceipt());
             // invalidateBinding claims the operation before fencing READY to LOST.
+            // invalidateBinding は READY を LOST にフェンスする前に操作権を取得する。
             var claim = fixture.bindings.claimOperation("binding", "broker", Duration.ofMinutes(1));
             assertNotNull(claim);
             var fenced = fixture.bindings.compareAndSet(claim, claim.withState(
@@ -419,6 +434,8 @@ class RuntimeExternalWorkspaceDrainTest {
             fixture.events.clear();
             // R2-1: the close must stop the live worker for a receipt instead of
             // refusing before the drain claim and fencing the storage holder.
+            // R2-1。クローズは稼働中のワーカーを停止して受領記録を得る必要がある。ドレインの操作権を取る前
+            // に拒否して、ストレージ保持者をフェンスしたままにしてはならない。
             fixture.drain();
             assertTrue(fixture.events.contains("stop"), "The live worker is stopped for the receipt");
             assertTrue(fixture.events.contains("cleanup"), "The retired holder is released after the receipt");
@@ -429,7 +446,9 @@ class RuntimeExternalWorkspaceDrainTest {
         }
     }
 
-    /** One UUID-named database per H2 fixture, kept alive for the JVM. */
+    /** One UUID-named database per H2 fixture, kept alive for the JVM.
+     * H2 フィクスチャごとに UUID 名のデータベースを一つ用意し、JVM の存続中は維持する。
+     */
     private static JdbcDataSource newDataSource() {
         var source = new JdbcDataSource();
         source.setURL("jdbc:h2:mem:external-drain-" + UUID.randomUUID()
@@ -444,6 +463,12 @@ class RuntimeExternalWorkspaceDrainTest {
      * and claim-expiry steps drive lease ends from the MutableClock. The match
      * is exact because SQL_NOW inlines UNIX_TIMESTAMP() into INSERTs, which
      * must pass through unchanged (their row timestamps stay real time).
+     *
+     * テスト用の時計をリポジトリのデータベース時計として返す。JDBC がリースの時刻を付けるときは
+     * databaseNowPrecise の UNIX_TIMESTAMP() クエリを読む。このステートメントだけをテスト時計の値の
+     * リテラルに書き換えれば、更新ループと失効手順が MutableClock でリース終了を制御できる。SQL_NOW
+     * が INSERT に直接埋め込む UNIX_TIMESTAMP() は変更せず、行の時刻は実時間に保つため、完全一致で
+     * 判定する。
      */
     private static DataSource fakeClockDataSource(DataSource delegate, Clock clock) {
         return (DataSource) Proxy.newProxyInstance(
@@ -508,6 +533,8 @@ class RuntimeExternalWorkspaceDrainTest {
                 WorkspaceExecutionProfile.CONTEXT_CONFIG_REF, 1);
         // The stopped-release ownership guard verifies the boot identity the real
         // provisioner derives from the registration, so the ensure step uses it.
+        // 停止後解放の所有権検査は、本番プロビジョナーが登録から導く起動時の識別情報を確認するため、
+        // ensure の段階でその情報を使う。
         private final ExternalWorkspaceProvisioner bootIdentity;
         private final List<String> events = new ArrayList<>();
         private boolean failAck;
@@ -659,6 +686,9 @@ class RuntimeExternalWorkspaceDrainTest {
             // The control plane registers the EXTERNAL storage, materializes the
             // Workspace and pins the Session root before the broker may drain it;
             // the stopped-release ownership guards read exactly those rows.
+            // Broker がドレインできるようになる前に、コントロールプレーンは EXTERNAL ストレージを登録し、
+            // Workspace を実体化してセッションルートを固定する。停止後解放の所有権検査は、まさにそれらの行
+            // を読む。
             registrations.registerExternalStorage("tenant", "register",
                     new ExternalStorageRegistration(
                             new ExternalStorageRegistration.ExternalStorageIdentity("provider", "physical", 1),
@@ -687,6 +717,8 @@ class RuntimeExternalWorkspaceDrainTest {
         }
         // Lifecycle authorization is an external repository boundary here; MySQL tests
         // separately prove its real row locks and that rejected cleanup retains H.
+        // ここでのライフサイクル認可は外部リポジトリとの境界である。実際の行ロックと、後始末が拒否された
+        // ときに H を保持することは別の MySQL テストで確認する。
         void installLifecycleGate() {
             repository = (RuntimeBindingRepository) java.lang.reflect.Proxy.newProxyInstance(
                     RuntimeBindingRepository.class.getClassLoader(), new Class<?>[] {RuntimeBindingRepository.class},
@@ -699,6 +731,8 @@ class RuntimeExternalWorkspaceDrainTest {
                             Object result = method.invoke(bindings, args);
                             // JDBC reloading never returns request-scoped authority, including
                             // the binding returned by receipt CAS and periodic renewal.
+                            // JDBC の再読み込みは、要求に限定した権限を返さない。受領記録の CAS や定期更新が返す
+                            // バインディングも同じである。
                             return result instanceof RuntimeBindingRecord binding ? binding.withLifecycleAuthority(null) : result;
                         } catch (java.lang.reflect.InvocationTargetException failure) {
                             throw failure.getCause();
@@ -744,6 +778,8 @@ class RuntimeExternalWorkspaceDrainTest {
             service.acquire("harness", "runtime", "bootstrap").toCompletableFuture().join();
             // The control plane claims storage ownership for the admitted Session
             // before any tool runs; the drain's stopped release verifies that holder.
+            // ツールの実行前に、コントロールプレーンは受付済みセッションのストレージ所有権を取得する。
+            // ドレインの停止後解放ではその保持者を検証する。
             ownership.claim(context, sessions.findById(scope, "runtime"), bindings.findById("binding"), bindings);
             String payload = "{\"toolName\":\"write_file\",\"input\":{\"file_path\":\"note.txt\",\"content\":\"saved\"}}";
             var prepared = prepare(payload);
@@ -761,6 +797,11 @@ class RuntimeExternalWorkspaceDrainTest {
          * harness head (AgentLifecycleOperations stamps operation id, generation
          * and lease); the broker drain must present the matching authority. The
          * broker-side requestHarnessDrain alone leaves the claim columns empty.
+         *
+         * コントロールプレーンのクローズ操作は、Harness のヘッドに有効なライフサイクル操作権を持つ。
+         * AgentLifecycleOperations が操作 ID、世代、リースを記録し、Broker のドレインはそれと一致する
+         * 権限を提示する必要がある。Broker 側で requestHarnessDrain を呼ぶだけでは操作権の各列は空のま
+         * まである。
          */
         void claimLifecycle() {
             jdbc.update("UPDATE ma_session_head SET operation_id = ?, claim_generation = ?, claim_lease_until = ?"

@@ -38,7 +38,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 
-/** Sticky routing over independently fenced Hosted process incarnations. */
+/** Sticky routing over independently fenced Hosted process incarnations. （プロセス世代ごとに独立したフェンスを持つ Hosted 構成で、同じ所有者へのルーティングを維持する。） */
 public class HarnessPoolConnector implements HarnessConnector {
     private final ManagedAgentSettings properties;
     private final HarnessPlacementStore placements;
@@ -50,6 +50,9 @@ public class HarnessPoolConnector implements HarnessConnector {
     private final SSLContext tls;
     private final Map<Owner, Member> members = new ConcurrentHashMap<>();
     // A pull holder is reached through its work poll, never at an address.
+    //
+    // 日本語
+    // プルで作業を保持した所有者には、アドレスで直接接続せず、その所有者の作業ポーリングを通じてアクセスする。
     private static final URI CHANNEL_URI = URI.create("http://holder-channel.invalid");
     private final Map<Owner, Channel> channels = new ConcurrentHashMap<>();
     private volatile HarnessRequestStore requests;
@@ -68,9 +71,16 @@ public class HarnessPoolConnector implements HarnessConnector {
     private static final long CLAIM_FALLBACK_MILLIS = 30_000;
     // A caller waits this long for a claim before it answers the wait code and retries, rechecking at the
     // channel's reply cadence.
+    //
+    // 日本語
+    // 呼び出し元が処理権の取得を待つ時間。この間はチャネルの応答確認間隔に
+    // 合わせて再確認し、時間を超えたら待機コードを返して再試行する。
     private static final long CLAIM_WAIT_MILLIS = 2_000;
     private static final long CLAIM_RECHECK_MILLIS = 100;
     // A poller polls at least every 20 seconds, so an older document belongs to a process that stopped.
+    //
+    // 日本語
+    // ポーラーは少なくとも 20 秒ごとにポーリングするため、それより古い文書は停止済みプロセスのものとみなす。
     private static final long HOLDER_POLL_MILLIS = 60_000;
     private volatile boolean workPullEnabled;
     private volatile boolean holderChannelClaims;
@@ -112,7 +122,7 @@ public class HarnessPoolConnector implements HarnessConnector {
     private record Channel(Member member, HarnessRequestChannel transport) {
     }
 
-    /** {@code placesNew}: whether the poll advertised first-placement/1 with a free slot. */
+    /** {@code placesNew}: whether the poll advertised first-placement/1 with a free slot. （{@code placesNew} は、空き枠を伴う first-placement/1 がポーリングで通知されたかを示す。） */
     private record PolledCapabilities(byte[] document, long polledAt, boolean placesNew) {
     }
 
@@ -286,6 +296,11 @@ public class HarnessPoolConnector implements HarnessConnector {
         // Unreachability alone never authorizes recovery; it only lets the
         // Store consider the independent lease/seal proof. Unknown health is
         // never enough, so instances without a negotiated member stay excluded.
+        //
+        // 日本語
+        // 到達できないというだけでは復旧を許可しない。Store が独立したリースまたは
+        // 封印の証拠を検討する契機に限る。健全性が不明なだけでは足りないため、
+        // メンバーとのネゴシエーションがないインスタンスは対象外のままとする。
         Set<String> configured = Set.copyOf(snapshot.endpoints().stream()
                 .map(HarnessDiscovery.Endpoint::instanceId).toList());
         Set<String> excluded = new HashSet<>(configured);
@@ -329,12 +344,18 @@ public class HarnessPoolConnector implements HarnessConnector {
             return new Selected(placement, channel(placement), poolCall(tenant, session, placement));
         }
         // A pull holder whose reservation or writer lease lapsed is unreachable, like a departed member.
+        //
+        // 日本語
+        // 配置の予約または書き手のリースが切れたプル所有者は、離脱したメンバーと同じく到達不能とみなす。
         Member member = placement == null || pullHeld ? null
                 : members.get(new Owner(placement.instanceId(), placement.bootId()));
         boolean quiescingOwner = member != null && member.reachable && member.quiescing && "ACTIVE".equals(placement.state());
         if (mayAcquire && (placement == null || member == null || !member.reachable
                 || quiescingOwner || !"ACTIVE".equals(placement.state()))) {
             // Before any member is chosen, so demand is recorded even when no push member accepts.
+            //
+            // 日本語
+            // プッシュ側で引き受けるメンバーがいなくても需要が記録されるよう、メンバーを選ぶ前に行う。
             if (operation == null && workPull() && (placement == null ? placesNew()
                     : pullHeld || !"ACTIVE".equals(placement.state()))) {
                 long demandAge = placements.recordDemand(tenant, session);
@@ -342,6 +363,10 @@ public class HarnessPoolConnector implements HarnessConnector {
                 if (demandAge < CLAIM_FALLBACK_MILLIS) {
                     // Only a caller on a virtual thread, such as the dispatcher, waits: a sweep on a scheduler
                     // thread calls for one Session after another, and its next pass retries anyway.
+                    //
+                    // 日本語
+                    // ディスパッチャーなど仮想スレッド上の呼び出し元だけが待つ。スケジューラースレッド上の
+                    // 走査は Session を 1 つずつ呼び出し、いずれにせよ次回の走査で再試行する。
                     Selected claimed = Thread.currentThread().isVirtual() ? awaitClaim(tenant, session) : null;
                     if (claimed != null) {
                         return claimed;
@@ -356,6 +381,11 @@ public class HarnessPoolConnector implements HarnessConnector {
                 // A released placement's owner has let the Session go and can answer its calls
                 // hosted_session_not_found, which a caller may take for the Session having ended
                 // (#15795). A quiescing owner still holds the Session until its release commits.
+                //
+                // 日本語
+                // 配置を解放した所有者は Session を手放しているため、呼び出しに hosted_session_not_found を
+                // 返し得る。呼び出し元はそれを Session の終了と解釈する可能性がある（#15795）。
+                // 静止処理中の所有者は、解放がコミットするまでは Session を保持している。
                 if (member == null || !member.reachable || "RELEASED".equals(placement.state())) {
                     throw unavailable();
                 }
@@ -378,6 +408,10 @@ public class HarnessPoolConnector implements HarnessConnector {
                     }
                     // Keep completion RPCs on the live owner while its SQL fence
                     // refuses a handoff; its process gate still rejects new work.
+                    //
+                    // 日本語
+                    // SQL のフェンスが引き継ぎを拒否している間は、完了時の RPC を現在の
+                    // 所有者に送り続ける。そのプロセス側では新規作業の受け付けを引き続き拒否する。
                 }
                 member = members.get(new Owner(placement.instanceId(), placement.bootId()));
             }
@@ -391,7 +425,7 @@ public class HarnessPoolConnector implements HarnessConnector {
         return new Selected(placement, member, poolCall(tenant, session, placement));
     }
 
-    /** The claim a poller commits while the caller waits, reached through its channel; null when none came. */
+    /** The claim a poller commits while the caller waits, reached through its channel; null when none came. （待機中にポーラーがコミットした処理権。ポーラーのチャネル経由でアクセスし、取得されなければ null。） */
     private Selected awaitClaim(String tenant, String session) {
         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(CLAIM_WAIT_MILLIS);
         while (!closed && System.nanoTime() < deadline) {
@@ -428,12 +462,12 @@ public class HarnessPoolConnector implements HarnessConnector {
         return new QwenHostedHarnessConnector.PoolCall(tenant, session, descriptor, token);
     }
 
-    /** Lets a pull-held placement reach its holder through the request channel of the work poll. */
+    /** Lets a pull-held placement reach its holder through the request channel of the work poll. （プルで保持中の配置から、作業ポーリングのリクエストチャネルを通じて所有者にアクセスできるようにする。） */
     public void useHolderChannel(HarnessRequestStore store) {
         requests = store;
     }
 
-    /** One SDK client per pull holder process; its capabilities are negotiated through the channel too. */
+    /** One SDK client per pull holder process; its capabilities are negotiated through the channel too. （プル所有者のプロセスごとに 1 つの SDK クライアントを使う。機能のネゴシエーションもチャネルを通じて行う。） */
     private Member channel(Placement placement) {
         HarnessRequestStore store = requests;
         if (closed || store == null) {
@@ -487,6 +521,11 @@ public class HarnessPoolConnector implements HarnessConnector {
      * Turns on the push-side claim gate (qwen.managed-agent.harness-pull.enabled). With holder-channel claims
      * (event ingest enabled), pollers need not be members, so the gate no longer waits for the pool to advertise
      * work-pull/1.
+     *
+     * 日本語
+     * プッシュ側の処理権チェックを有効にする（qwen.managed-agent.harness-pull.enabled）。
+     * イベント受け付けが有効で所有者チャネル経由で処理権を取得する場合、ポーラーはメンバーで
+     * なくてもよいため、プールが work-pull/1 を通知するまで待つ必要はない。
      */
     public void enableWorkPull(boolean holderChannel) {
         holderChannelClaims = holderChannel;
@@ -500,6 +539,10 @@ public class HarnessPoolConnector implements HarnessConnector {
     /**
      * Places Sessions that have no placement by claim
      * (qwen.managed-agent.harness-pull.first-placement.enabled); effective only with holder-channel claims.
+     *
+     * 日本語
+     * 配置がない Session を処理権取得によって配置する（qwen.managed-agent.harness-pull.first-placement.enabled）。
+     * 所有者チャネルで処理権を取得する場合だけ有効である。
      */
     public void enableFirstPlacement() {
         firstPlacement = true;
@@ -508,6 +551,10 @@ public class HarnessPoolConnector implements HarnessConnector {
     /**
      * Whether a new Session waits for a claim: only while a poller that could take it last polled this instance
      * with a free slot, since otherwise the wait would only add the fallback window.
+     *
+     * 日本語
+     * 新しい Session が処理権の取得を待つかどうか。引き受け可能なポーラーが直近にこの
+     * インスタンスへ空き枠を通知した場合だけ待つ。それ以外はフォールバックまでの待ち時間を増やすだけである。
      */
     private boolean placesNew() {
         return firstPlacement && holderChannelClaims
@@ -529,7 +576,7 @@ public class HarnessPoolConnector implements HarnessConnector {
         return System.nanoTime() - polled.polledAt() <= TimeUnit.MILLISECONDS.toNanos(HOLDER_POLL_MILLIS);
     }
 
-    /** A holder-channel poller claims without being a member; a quiescing member still claims nothing. */
+    /** A holder-channel poller claims without being a member; a quiescing member still claims nothing. （所有者チャネルを使うポーラーはメンバーでなくても処理権を取得できる。静止処理中のメンバーは引き続き何も引き受けない。） */
     private boolean holderPoller(Owner owner) {
         Member member = members.get(owner);
         return holderChannelClaims && polledCapabilities(owner) != null && (member == null || !member.quiescing);
@@ -554,6 +601,9 @@ public class HarnessPoolConnector implements HarnessConnector {
         Member member = members.get(owner);
         if (member == null && !closed && holderPoller(owner)) {
             // Its own channel client builds the load; the poll's capabilities answer its negotiation.
+            //
+            // 日本語
+            // 読み込み要求は所有者自身のチャネルクライアントが構築し、機能のネゴシエーションにはポーリングで通知された機能を使う。
             member = channel(placement);
         }
         if (closed || member == null) {
@@ -599,6 +649,10 @@ public class HarnessPoolConnector implements HarnessConnector {
         } catch (DaemonTransportException | HostedHarnessGenerationException | MutationOutcomeUnknownException error) {
             // The SDK reports a channel refusal, such as a placement that moved before delivery, as a transport
             // failure; the caller selects again on the refusal itself.
+            //
+            // 日本語
+            // 配送前に配置が移動した場合など、チャネルが拒否すると SDK は
+            // 通信障害として報告する。呼び出し元はその拒否を受けて改めて配置を選ぶ。
             for (Throwable cause = error.getCause(); cause != null; cause = cause.getCause()) {
                 if (cause instanceof ManagedAgentException refused) {
                     throw refused;
@@ -771,6 +825,10 @@ public class HarnessPoolConnector implements HarnessConnector {
         }
         // All pool members share the same deployment/session dispatch policy;
         // ask any ready member so the capability matches the register refusal.
+        //
+        // 日本語
+        // プールの全メンバーが同じデプロイ・セッションのディスパッチポリシーを共有する。
+        // 登録時の拒否条件と機能の通知を一致させるため、準備済みのいずれかのメンバーに照会する。
         for (Member member : accepting) {
             if (member.reachable) {
                 return member.connector.supportsClientFiles(session);
@@ -783,6 +841,9 @@ public class HarnessPoolConnector implements HarnessConnector {
     public Map<String, Object> clientFilesOperation(String tenantId, String sessionId, Map<String, Object> body) {
         Selected selected = select(tenantId, sessionId, false);
         // A registration's token cannot be restored at delivery, so it stays off the holder channel.
+        //
+        // 日本語
+        // 登録時のトークンは配信時に復元できないため、登録は所有者チャネルを通さない。
         if (selected == null || isChannel(selected.member())) {
             throw new ManagedAgentException(503, "client_files_relay_unavailable",
                     "No Hosted Harness accepts the Session.");
@@ -845,6 +906,10 @@ public class HarnessPoolConnector implements HarnessConnector {
         }
         // D3: ordinary files joins the negotiated v2 profiles, keeping its
         // availability gate; external-files stays on the saved v1 path above.
+        //
+        // 日本語
+        // D3：通常のファイル機能をネゴシエーション済みの v2 プロファイルに加え、
+        // 既存の利用条件を維持する。external-files は上記の保存済み v1 経路を使い続ける。
         if (WorkspaceToolProfiles.FILES.equals(profile) && !isWorkspaceFilesAvailable()) {
             return false;
         }
@@ -864,6 +929,10 @@ public class HarnessPoolConnector implements HarnessConnector {
     public boolean supportsPublicChildAgents() {
         // D5′: the negotiated pool contract gates children — the same feature
         // token and lifecycle v2 Shell the single connector reads.
+        //
+        // 日本語
+        // D5′：子の受け入れはプールでネゴシエーションした契約に従う。
+        // 単一コネクターと同じ機能トークンとライフサイクル v2 の Shell を参照する。
         Contract negotiated = contract;
         return negotiated != null
                 && HarnessFeature.PUBLIC_CHILD_AGENTS.in(negotiated.features())

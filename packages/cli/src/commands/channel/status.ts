@@ -45,6 +45,8 @@ function formatUptime(startedAt: string): string {
  * A single-workspace serve pidfile carries no workspaceCwd, so enumerate that
  * directory instead of resolving a workspace.
  */
+// 単独の qwen channel start は共通の sessions.json を1つだけ保存するが、qwen serve のワーカーは channels/daemon/ 配下にワークスペースごとの経路を保存する。
+// 単一ワークスペースの serve の PID ファイルには workspaceCwd がないので、ワークスペースを解決せずこのディレクトリを列挙する。
 function sessionRouteFiles(owner: ServiceInfo['owner']): string[] {
   const channelsDir = path.join(Storage.getGlobalQwenDir(), 'channels');
   if (owner !== 'serve') return [path.join(channelsDir, 'sessions.json')];
@@ -158,6 +160,7 @@ export const statusCommand: CommandModule<unknown, StatusArgs> = {
     writeStdoutLine('');
 
     // Read session data for per-channel counts
+    // チャネルごとの件数を求めるためにセッションデータを読む。
     const sessionCounts = new Map<string, number>();
     for (const routeFile of sessionRouteFiles(info.owner)) {
       if (!existsSync(routeFile)) continue;
@@ -171,10 +174,12 @@ export const statusCommand: CommandModule<unknown, StatusArgs> = {
         }
       } catch {
         // best-effort
+        // 可能な範囲で処理する。
       }
     }
 
     // Table header
+    // 表の見出し行。
     const nameWidth = Math.max(15, ...info.channels.map((c) => c.length + 2));
     writeStdoutLine(`${'Channel'.padEnd(nameWidth)}Sessions`);
     writeStdoutLine(`${'-'.repeat(nameWidth)}--------`);

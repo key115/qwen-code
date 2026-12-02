@@ -53,6 +53,8 @@ export function createProvisionalTerminalTitle(
  * @param options - The current state of the CLI and environment context
  * @returns A formatted string padded to 80 characters for the terminal title
  */
+// 現在の CLI の状態と環境情報を受け取り、端末ウィンドウのタイトルを動的に求める。
+// 端末タイトル用に全体を80文字にそろえた文字列を返す。
 export function computeTerminalTitle({
   streamingState,
   isConfirming,
@@ -66,6 +68,8 @@ export function computeTerminalTitle({
   if (!useDynamicTitle) {
     const base = `${cliName} `;
     // Max context length is 80 - base.length - 2 (for brackets)
+    // 文脈を示す文字列の最大長は 80 - base.length - 2。
+    // 最後の 2 文字は括弧の分。
     const maxContextLen = MAX_TITLE_LENGTH - base.length - 2;
     return `${base}(${truncate(displayTitle, maxContextLen)})`.padEnd(
       MAX_TITLE_LENGTH,
@@ -105,5 +109,6 @@ export function computeTerminalTitle({
   )}${suffix}`;
 
   // Fixed width prevents taskbar icon resizing/jitter.
+  // タスクバーのアイコンのサイズが変わったり、表示位置が揺れたりしないよう幅を固定する。
   return title.padEnd(MAX_TITLE_LENGTH, ' ').substring(0, MAX_TITLE_LENGTH);
 }

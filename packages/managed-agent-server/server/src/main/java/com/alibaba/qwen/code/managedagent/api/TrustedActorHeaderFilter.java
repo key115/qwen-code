@@ -22,6 +22,12 @@ import java.security.Principal;
  * where untrusted clients can reach the server. Only active when the
  * resolved authentication mode is open: signed mode authenticates the actor
  * header itself and refuses this stand-in at startup.
+ *
+ * 日本語
+ * 信頼済みゲートウェイを使わない単一ホスト構成や E2E デプロイ向けに、操作主体のプリンシパルを供給するローカルの代替手段。
+ * qwen.managed-agent.trusted-actor-header にヘッダー名を指定しない限り無効であり、
+ * 信頼できないクライアントがサーバーへ到達できる環境では有効にしない。解決後の認証モードが open の場合だけ有効。
+ * signed モードでは操作主体のヘッダー自体を認証し、この代替手段が指定されていれば起動を拒否する。
  */
 @Component
 public class TrustedActorHeaderFilter extends OncePerRequestFilter
@@ -54,6 +60,10 @@ public class TrustedActorHeaderFilter extends OncePerRequestFilter
         String tenantId = request.getHeader(TenantContextFilter.HEADER);
         // Stand in only for a missing principal: an upstream-authenticated
         // identity always wins over the header.
+        //
+        // 日本語
+        // 代替するのはプリンシパルがない場合だけである。
+        // 上流で認証された識別情報があれば常にヘッダーより優先する。
         if (request.getUserPrincipal() != null
                 || StringUtils.isBlank(actorId)
                 || StringUtils.isBlank(tenantId)) {

@@ -12,6 +12,8 @@ export interface UseSettingsNavigationProps {
   items: Array<{ key: string }>;
   maxItemsToShow: number;
   /** Optional key to focus initially. Falls back to first item if not found. */
+  // 最初にフォーカスする任意のキー。
+  // 見つからなければ先頭の項目を使う。
   initialActiveKey?: string;
 }
 
@@ -38,10 +40,13 @@ function createNavReducer(
     switch (action.type) {
       case 'MOVE_UP': {
         // Hard-stop at top (no wrapping)
+        // 上端で止め、反対側には折り返さない。
         const newIndex = activeIndex > 0 ? activeIndex - 1 : 0;
         // A move that goes nowhere must not rewrite the active key: when the
         // active item is filtered out, `activeIndex` is a display fallback, and
         // committing it here would silently discard the real selection.
+        // 移動できない場合は有効なキーを書き換えない。
+        // 選択した項目が絞り込みで隠れていると activeIndex は表示だけの代替位置なので、ここで確定すると元の選択が黙って失われる。
         if (newIndex === activeIndex) return state;
         return {
           activeItemKey: items[newIndex].key,
@@ -54,6 +59,7 @@ function createNavReducer(
       }
       case 'MOVE_DOWN': {
         // Hard-stop at bottom (no wrapping)
+        // 下端で止め、反対側には折り返さない。
         const newIndex =
           activeIndex < items.length - 1 ? activeIndex + 1 : activeIndex;
         if (newIndex === activeIndex) return state;
@@ -98,6 +104,8 @@ export function useSettingsNavigation({
   );
 
   // Resolve initial active key: prefer provided key, fall back to first item
+  // 初期の選択キーを決める。
+  // 指定されたキーを優先し、なければ最初の項目を使う。
   const resolvedInitialKey = useMemo(() => {
     if (initialActiveKey && items.some((i) => i.key === initialActiveKey)) {
       return initialActiveKey;
@@ -111,6 +119,7 @@ export function useSettingsNavigation({
   });
 
   // Retain the proper highlighting when items change (e.g. search)
+  // 検索などで項目が変わっても正しい項目の強調表示を保つ。
   const activeIndex = useMemo(() => {
     if (items.length === 0) return 0;
     const idx = items.findIndex((i) => i.key === state.activeItemKey);

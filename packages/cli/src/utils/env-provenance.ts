@@ -8,6 +8,9 @@ export const PRIVATE_RELAUNCH_ENV_PROVENANCE =
   'QWEN_CODE_PRIVATE_RELAUNCH_ENV_PROVENANCE';
 
 // Set only on a child that a relaunch supervisor spawned with an IPC channel.
+//
+// 日本語
+// 再起動の監視プロセスが IPC チャンネル付きで起動した子プロセスにのみ設定される。
 export const RELAUNCH_SUPERVISED_ENV = 'QWEN_CODE_RELAUNCH_SUPERVISED';
 
 export const CHECKED_NODE_VERSION_ENV = 'QWEN_CODE_CHECKED_NODE_VERSION';

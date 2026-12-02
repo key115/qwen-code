@@ -16,6 +16,7 @@ describe('MemoryUsageDisplay', () => {
     vi.useFakeTimers();
     vi.clearAllMocks();
     // Mock process.memoryUsage
+    // process.memoryUsage をテスト用の実装に置き換える。
     vi.spyOn(process, 'memoryUsage').mockReturnValue({
       rss: 1024 * 1024 * 50, // 50MB
       heapTotal: 0,

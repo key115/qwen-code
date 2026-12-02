@@ -29,6 +29,9 @@ vi.mock('./sessionTitle.js', async (importOriginal) => ({
 }));
 
 /** Success outcome `{ok: true, title, modelUsed}`, which most tests assert
+ *
+ * 日本語
+ * ほとんどのテストが検証する成功結果 {ok: true, title, modelUsed} です。失敗を検証する箇所では、対象の理由に合わせて結果を明示します。
  * on. Failure outcomes are spelled out where they exercise distinct reasons. */
 function mockOk(title: string, modelUsed = 'qwen-turbo'): void {
   tryGenerateSessionTitleMock.mockResolvedValue({
@@ -53,6 +56,9 @@ vi.mock('../utils/jsonl-utils.js');
 /** Let the fire-and-forget auto-title promise kicked off by
  * `recordAssistantTurn` settle. Awaiting the generation mock adds at least
  * one microtask hop, so one `Promise.resolve()` isn't always enough; the
+ *
+ * 日本語
+ * recordAssistantTurn が完了を待たずに開始した、自動タイトル生成の Promise が確定するまで待ちます。生成モックの完了を待つにはマイクロタスクを少なくとも一つ経由し、Promise.resolve() 一回では足りない場合があります。setImmediate なら await がさらに重なるモックも完了できます。
  * setImmediate boundary covers mocks resolving via a deeper await chain. */
 async function flushMicrotasks(): Promise<void> {
   for (let i = 0; i < 8; i++) {
@@ -64,7 +70,7 @@ async function flushMicrotasks(): Promise<void> {
   }
 }
 
-/** Every record appended through the (mocked) jsonl writer. */
+/** Every record appended through the (mocked) jsonl writer. （モックに差し替えた jsonl ライターで追記した全レコードです。） */
 function writtenRecords(): ChatRecord[] {
   return vi.mocked(jsonl.writeLine).mock.calls.map((c) => c[1] as ChatRecord);
 }
@@ -150,6 +156,11 @@ describe('ChatRecordingService - auto-title trigger', () => {
       // Default SessionService for the cross-process re-read: returns no
       // title, i.e. "nothing else has landed on disk" — tests that need
       // a specific on-disk state override this mock.
+      //
+      // 日本語
+      // 別プロセスの変更を確かめる再読み込みには、既定でこの SessionService を使います。
+      // タイトルがないため、ディスクにほかの変更が書かれていないことを表します。
+      // ディスク上の特定の状態を必要とするテストでは、このモックを上書きします。
       getSessionService: vi.fn().mockReturnValue({
         getSessionTitleInfo: vi.fn().mockReturnValue({}),
         getSessionTitle: vi.fn().mockReturnValue(undefined),
@@ -173,6 +184,10 @@ describe('ChatRecordingService - auto-title trigger', () => {
 
     // writeLine is async; mockResolvedValue lets the writeChain settle when
     // tests await flushMicrotasks() / chatRecordingService.flush().
+    //
+    // 日本語
+    // writeLine は非同期です。mockResolvedValue を使うと、テストが
+    // flushMicrotasks() または chatRecordingService.flush() を待つ間に writeChain が完了します。
     vi.mocked(jsonl.writeLine).mockResolvedValue(undefined);
     mockLease = {
       sessionId: 'test-session-id',
@@ -206,13 +221,13 @@ describe('ChatRecordingService - auto-title trigger', () => {
     return service;
   }
 
-  /** Records an assistant turn replying `text`, then lets auto-title settle. */
+  /** Records an assistant turn replying `text`, then lets auto-title settle. （text で応答するアシスタントのターンを記録し、自動タイトル生成が確定するまで待ちます。） */
   const assistantTurn = (text = 'reply', service = chatRecordingService) => {
     service.recordAssistantTurn({ model: 'qwen-plus', message: [{ text }] });
     return flushMicrotasks();
   };
 
-  /** A service resumed from `data`, with `overrides` on the config. */
+  /** A service resumed from `data`, with `overrides` on the config. （data から再開し、設定に overrides を反映したサービスです。） */
   function resume(data: unknown, overrides: Record<string, unknown> = {}) {
     const resumedConfig = {
       ...mockConfig,
@@ -226,7 +241,7 @@ describe('ChatRecordingService - auto-title trigger', () => {
     return { resumedConfig, service };
   }
 
-  /** Resumes a session whose persisted title is `title` (+ `source`). */
+  /** Resumes a session whose persisted title is `title` (+ `source`). （保存済みのタイトルが title、出所が source のセッションを再開します。） */
   function resumeWithTitle(title: string, source?: 'manual' | 'auto') {
     const sessionService = {
       getSessionTitleInfo: vi
@@ -240,6 +255,9 @@ describe('ChatRecordingService - auto-title trigger', () => {
   }
 
   /** Resume writes no title record by itself; the next user message
+   *
+   * 日本語
+   * 再開しただけではタイトルのレコードを書きません。次のユーザーメッセージでタイトルを末尾に再記録します。そのレコードのペイロードを返します。
    * re-anchors the title. Returns the re-anchored record's payload. */
   async function reanchoredPayload(svc: ChatRecordingService) {
     await svc.flush();
@@ -249,7 +267,7 @@ describe('ChatRecordingService - auto-title trigger', () => {
     return findCustomTitleRecord()?.systemPayload;
   }
 
-  /** The next generation stays pending until the returned resolver runs. */
+  /** The next generation stays pending until the returned resolver runs. （返された解決関数を呼び出すまで、次の生成を保留します。） */
   function holdNextGeneration(): (outcome: unknown) => void {
     let resolveLlm: (value: unknown) => void = () => {};
     tryGenerateSessionTitleMock.mockImplementationOnce(
@@ -276,6 +294,11 @@ describe('ChatRecordingService - auto-title trigger', () => {
     // The assistant-turn record carries the branch from the (mocked)
     // `getGitBranch` -> `execFileSync` call; pin it so a stale mock target
     // (`execSync`) surfaces as `undefined` instead of silently passing.
+    //
+    // 日本語
+    // アシスタントのターンのレコードには、モックにした getGitBranch から execFileSync への
+    // 呼び出しで得たブランチが入ります。この値を検証すれば、
+    // 古い execSync をモックにしたときに undefined になり、誤ったモックでテストが通ることを防げます。
     const assistantRecord = writtenRecords().find(
       (r) => r.type === 'assistant',
     );
@@ -322,6 +345,9 @@ describe('ChatRecordingService - auto-title trigger', () => {
     }
 
     // Cap is 3.
+    //
+    // 日本語
+    // 上限は 3 回です。
     expect(tryGenerateSessionTitleMock).toHaveBeenCalledTimes(3);
     expect(findCustomTitleRecord()).toBeUndefined();
   });
@@ -330,6 +356,11 @@ describe('ChatRecordingService - auto-title trigger', () => {
     // A transient error (network blip, 429, bad UTF-16 in one turn's history)
     // must NOT permanently disable auto-titling — the next turn should retry.
     // The attempt cap bounds total waste.
+    //
+    // 日本語
+    // 一時的なネットワーク障害、429、一つのターンの履歴にある不正な UTF-16 などのエラーで、
+    // 自動タイトル生成を永久に無効にしてはいけません。次のターンで再試行します。
+    // 試行回数の上限により、失敗による消費を抑えます。
     tryGenerateSessionTitleMock
       .mockRejectedValueOnce(new Error('transient'))
       .mockResolvedValueOnce({
@@ -530,6 +561,10 @@ describe('ChatRecordingService - auto-title trigger', () => {
   it('prevents concurrent in-flight generations across rapid turns', async () => {
     // Generation never resolves (simulates slow LLM); successive turns
     // within the same process must NOT start additional generations.
+    //
+    // 日本語
+    // 遅い LLM を再現するため、生成は解決しません。同じプロセスでターンが続いても、
+    // 新たな生成を始めてはいけません。
     tryGenerateSessionTitleMock.mockImplementation(() => new Promise(() => {}));
 
     for (let i = 0; i < 5; i++) {
@@ -538,6 +573,10 @@ describe('ChatRecordingService - auto-title trigger', () => {
 
     // Only the first turn should have launched a generation; subsequent
     // turns are blocked because autoTitleController is still set.
+    //
+    // 日本語
+    // 生成を開始したのは最初のターンだけです。その後のターンでは
+    // autoTitleController が設定されたままなので、新たな生成を開始しません。
     expect(tryGenerateSessionTitleMock).toHaveBeenCalledTimes(1);
   });
 
@@ -556,6 +595,11 @@ describe('ChatRecordingService - auto-title trigger', () => {
     // Symmetric to auto-stays-auto: resuming a session the user deliberately
     // /rename'd must NOT rewrite its source. The worst regression here would
     // silently reclassify a user-chosen name as a model guess.
+    //
+    // 日本語
+    // 自動生成の出所を保つケースと対です。ユーザーが明示的に /rename したセッションの再開では、
+    // タイトルの出所を変更してはいけません。この検証により、
+    // ユーザーが選んだ名前を、モデルによる推定として通知せず再分類する回帰を防ぎます。
     const svc = resumeWithTitle('User chose this', 'manual');
 
     expect(svc.getCurrentCustomTitle()).toBe('User chose this');
@@ -568,13 +612,23 @@ describe('ChatRecordingService - auto-title trigger', () => {
 
   it('preserves undefined titleSource on legacy resume (no rewrite)', async () => {
     // Legacy record: only the title surfaces, no source field.
+    //
+    // 日本語
+    // 以前の形式のレコードでは、タイトルだけがあり、出所のフィールドはありません。
     const svc = resumeWithTitle('Legacy title');
 
     expect(svc.getCurrentCustomTitle()).toBe('Legacy title');
     // Must stay undefined so the JSONL isn't upgraded to a misleading
     // `titleSource: 'manual'` we can't actually verify.
+    //
+    // 日本語
+    // 出所を確認できないため undefined のままにします。
+    // JSONL に根拠のない titleSource: 'manual' を追加してはいけません。
     expect(svc.getCurrentTitleSource()).toBeUndefined();
     // Payload must NOT contain a titleSource field when source is unknown.
+    //
+    // 日本語
+    // 出所が不明なら、ペイロードに titleSource のキーを含めません。
     expect(await reanchoredPayload(svc)).toEqual({
       customTitle: 'Legacy title',
     });
@@ -585,6 +639,12 @@ describe('ChatRecordingService - auto-title trigger', () => {
     // issued from another CLI tab, but the persisted JSONL does. Before
     // writing an auto title we must re-read and bail if the file already
     // has source='manual'.
+    //
+    // 日本語
+    // プロセスをまたぐ競合を検証します。この会話記録サービスには、別の CLI タブからの /rename は伝わりません。
+    // ただし、保存済みの JSONL にはその変更が記録されています。
+    // 自動生成したタイトルを書き込む前にディスクから読み直し、
+    // すでに source='manual' なら書き込みを見送ります。
     mockOk('Auto guess');
     const otherProcessManual = vi.fn().mockReturnValue({
       title: 'User chose this',
@@ -600,9 +660,16 @@ describe('ChatRecordingService - auto-title trigger', () => {
     expect(tryGenerateSessionTitleMock).toHaveBeenCalledOnce();
     expect(otherProcessManual).toHaveBeenCalled();
     // No auto record was appended.
+    //
+    // 日本語
+    // 自動生成のレコードは追記されませんでした。
     expect(findCustomTitleRecord()).toBeUndefined();
     // In-memory state synced to the on-disk manual title so later turns
     // also skip the trigger.
+    //
+    // 日本語
+    // メモリ上の状態もディスク上の手動タイトルに合わせるため、
+    // それ以降のターンでも自動生成を起動しません。
     expect(chatRecordingService.getCurrentCustomTitle()).toBe(
       'User chose this',
     );
@@ -614,6 +681,12 @@ describe('ChatRecordingService - auto-title trigger', () => {
     // fetch layer does when the AbortController aborts. Previously this
     // test only checked that `signal.aborted` flipped; but what we actually
     // care about is that NO custom_title record gets written after abort.
+    //
+    // 日本語
+    // シグナルが発生するとモデルの呼び出しは拒否されます。実際のプロバイダーでも、
+    // AbortController が中断すると fetch の層が同様に失敗します。
+    // 以前は signal.aborted の値が切り替わることだけを検証していました。
+    // このテストで確認するのは、中断後に custom_title を書き込まないことです。
     let capturedSignal: AbortSignal | undefined;
     tryGenerateSessionTitleMock.mockImplementation(
       (_config: unknown, signal: AbortSignal) =>
@@ -630,6 +703,9 @@ describe('ChatRecordingService - auto-title trigger', () => {
     expect(capturedSignal).toBeDefined();
     expect(capturedSignal?.aborted).toBe(false);
     // No title yet — generation is still pending.
+    //
+    // 日本語
+    // 生成はまだ保留中なので、タイトルはありません。
     expect(findCustomTitleRecord()).toBeUndefined();
 
     chatRecordingService.finalize();
@@ -638,25 +714,41 @@ describe('ChatRecordingService - auto-title trigger', () => {
     await flushMicrotasks();
     // The aborted generation must NOT result in a custom_title record —
     // even though the mock technically "completed" (via rejection).
+    //
+    // 日本語
+    // 生成を中断した場合は custom_title を記録してはいけません。
+    // モックは拒否という形で確定しますが、記録の条件には当たりません。
     expect(findCustomTitleRecord()).toBeUndefined();
     expect(chatRecordingService.getCurrentCustomTitle()).toBeUndefined();
   });
 
   it('respects a late /rename that lands while the LLM call is in flight', async () => {
     // Simulate slow LLM: resolves after a manual rename lands.
+    //
+    // 日本語
+    // 手動の名前変更が書き込まれた後で生成が解決するようにして、遅い LLM を再現します。
     const resolveLlm = holdNextGeneration();
 
     await assistantTurn('turn');
 
     // User renames while the title LLM call is still pending.
+    //
+    // 日本語
+    // タイトル生成の LLM 呼び出しが保留中の間に、ユーザーが名前を変更します。
     await chatRecordingService.recordCustomTitle('user-chosen', 'manual');
     vi.mocked(jsonl.writeLine).mockClear();
 
     // Now the LLM call returns a title.
+    //
+    // 日本語
+    // この時点で、LLM 呼び出しがタイトルを返します。
     resolveLlm({ ok: true, title: 'Auto Title', modelUsed: 'qwen-turbo' });
     await flushMicrotasks();
 
     // No auto-title record should have been written.
+    //
+    // 日本語
+    // 自動生成したタイトルのレコードは書き込まれないはずです。
     expect(findCustomTitleRecord()).toBeUndefined();
     expect(chatRecordingService.getCurrentCustomTitle()).toBe('user-chosen');
     expect(chatRecordingService.getCurrentTitleSource()).toBe('manual');

@@ -22,6 +22,12 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * The decision table runs here; the FOR UPDATE serialization it rides
  * binds inside the production commit transaction, whose mint side the
  * creation-fence suite already pins.
+ *
+ * 未開始という判定とセッション作成の調停。何も開始していないと証明する終端リビジョンは、
+ * 系譜上で作成した当のセッションを指定し、系譜がない場合にだけ null とする。指定がなければ作成
+ * したセッションが孤立し（R21 の逆向きの競合）、不一致なら実在しない対応を作ってしまう。
+ * ここで判定表を検証する。その前提となる FOR UPDATE の直列化は本番のコミットトランザクション内で
+ * 行い、作成側は子作成フェンスのテストで検証している。
  */
 @SpringBootTest(properties = {
         "spring.datasource.url=jdbc:h2:mem:verdict-reconcile;"
@@ -96,6 +102,8 @@ class ManagedExtensionRecordVerdictReconcileTest {
                     // The wire code the Hosted writer classifies as a
                     // rollbackable non-commit (R24) — never the generic
                     // record rejection that latches write failures.
+                    // Hosted の書き込み側がロールバック可能な未コミットとして分類する通信コード（R24）。
+                    // 書き込み失敗を固定してしまう汎用の記録拒否コードではない。
                     org.assertj.core.api.Assertions.assertThat(error
                             .getCode()).isEqualTo("child_run_lineage_minted");
                     org.assertj.core.api.Assertions.assertThat(error

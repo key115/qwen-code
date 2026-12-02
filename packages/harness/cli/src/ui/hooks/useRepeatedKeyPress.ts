@@ -19,6 +19,7 @@ export function useRepeatedKeyPress(options: UseRepeatedKeyPressOptions) {
   const timerRef = useRef<NodeJS.Timeout | null>(null);
 
   // To avoid stale closures
+  // クロージャーが古い値を参照するのを避けるため。
   const optionsRef = useRef(options);
   useEffect(() => {
     optionsRef.current = options;

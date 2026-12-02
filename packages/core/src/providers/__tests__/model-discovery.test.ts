@@ -37,10 +37,10 @@ const options = {
   ],
 };
 
-/** `{ id }` entries, one per id. */
+/** `{ id }` entries, one per id. （各 ID を `{ id }` の項目1件にします。） */
 const ids = (...values: string[]) => values.map((id) => ({ id }));
 
-/** Serves `{ data }` from the catalog endpoint and runs discovery. */
+/** Serves `{ data }` from the catalog endpoint and runs discovery. （カタログのエンドポイントから `{ data }` を返し、検出処理を実行します。） */
 function discoverFrom(data: unknown[]) {
   fetchWithPolicyMock.mockResolvedValue(response({ data }));
   return discoverProviderModels(options);

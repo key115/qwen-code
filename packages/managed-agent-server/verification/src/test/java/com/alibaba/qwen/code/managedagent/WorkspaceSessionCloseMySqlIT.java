@@ -181,6 +181,8 @@ class WorkspaceSessionCloseMySqlIT {
             });
             // With Workspace files enabled, a bound Session admits later Turns (#13112), so
             // the queued Turn reaches the Session status and sees the committed close.
+            // Workspace ファイルを有効にした関連付け済みセッションは後続ターンを受け付ける（#13112）。
+            // キューに入ったターンはセッションの状態判定まで進み、コミット済みのクローズを確認する。
             assertCode(turns.get().get(5, TimeUnit.SECONDS), "session_not_active");
             assertCode(responses.get().get(5, TimeUnit.SECONDS), "session_inactive");
         }
@@ -307,6 +309,7 @@ class WorkspaceSessionCloseMySqlIT {
                     premature = live.get(100, TimeUnit.MILLISECONDS);
                 } catch (TimeoutException expected) {
                     // The locking read must wait for the writer's pending renewal.
+                    // ロック付き読み取りは、進行中の書き込み元のリース更新を待つ必要がある。
                 }
                 assertThat(premature).as("Close must wait for renewal commit; premature live-writer observation").isNull();
                 commit.countDown();

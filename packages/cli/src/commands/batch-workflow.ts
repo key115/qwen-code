@@ -11,6 +11,10 @@
 // collect, validate, deliver, and account for every attempt. No model calls
 // live in this file, and none of the usage seen here enters the interactive
 // session's realtime cache statistics — the two price models stay separate.
+// エージェントが準備した Batch ワークフロー（qwen batch の run、collect、list、retry、cancel）を取りまとめる。
+// タスクの理解と小さな計画ファイルの作成はエージェントが担う。
+// ここでは要求の構築、課金前の意図の記録、送信、後からの回収、検証、配信、各試行の利用量の集計を決まった手順で行う。
+// このファイルからモデルは呼び出さず、Batch とリアルタイムでは料金体系が違うため、ここで集計する利用量は対話セッションのリアルタイムのキャッシュ統計に含めない。
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -67,6 +71,9 @@ import type { DeliveryOutcome } from './batch-docs.js';
 // not hit the context cache. Monetary estimates exist only when the operator
 // supplies unit prices — a hardcoded table would go stale against the
 // provider's pricing page.
+// Batch が課金するのは成功した要求で、単価はリアルタイムの定価の半額。
+// コンテキストキャッシュは使わない。
+// 価格表の埋め込みはプロバイダーの公表値が変わると古くなるため、金額を試算するのは運用者が単価を指定した場合だけ。
 const BATCH_PRICE_FACTOR = 0.5;
 const ENV_PRICE_INPUT = 'QWEN_BATCH_INPUT_PRICE_PER_1M_USD';
 const ENV_PRICE_OUTPUT = 'QWEN_BATCH_OUTPUT_PRICE_PER_1M_USD';
@@ -92,6 +99,7 @@ export interface WorkflowApi {
   deleteFile(ep: BatchEndpoint, fileId: string): Promise<void>;
   cancelBatch(ep: BatchEndpoint, id: string): Promise<BatchJob>;
   /** Cheapest authenticated call that proves the Batch route exists. */
+  // Batch ルートの存在を確認できる、認証付きで最も低コストの呼び出し。
   probe(ep: BatchEndpoint): Promise<void>;
 }
 
@@ -112,6 +120,9 @@ export interface WorkflowDeps {
   ep: BatchEndpoint;
   /** Project root for `run`: sources/targets resolve against it. Task
    * records live under the user's qwen home (QWEN_BATCH_HOME overrides). */
+  // run のプロジェクトルート。
+  // 入力と保存先をこの場所を基準に解決する。
+  // タスク記録は利用者の qwen ホーム配下に置き、QWEN_BATCH_HOME で上書きできる。
   cwd: string;
   env: Record<string, string | undefined>;
   out: (line: string) => void;
@@ -120,6 +131,7 @@ export interface WorkflowDeps {
   sleep?: (ms: number) => Promise<void>;
   /** How long a command waits for a task lock held by another process
    * (typically a session's auto-collector) before giving up. */
+  // 他のプロセス（通常はセッションの自動回収）が保持するタスクのロックを、コマンドがあきらめるまで待つ時間。
   lockWaitMs?: number;
 }
 
@@ -143,15 +155,22 @@ interface AttemptAssembly {
   jsonl: string;
   inputTokens: number;
   /** Rough forecast of output tokens, excluding thinking. */
+  // 思考分を除いた出力トークン数の概算。
   outputTokens: number;
   /** The most output the requests can bill — each request's output cap
    * plus its thinking bound — or undefined when some request has no
    * finite bound. What `maxCostUsd` is enforced against. */
+  // 各要求の出力上限とその思考分の上限を合計した、課金されうる最大出力量。
+  // いずれかが有限の上限を持たない場合は undefined。
+  // maxCostUsd の検証に使う。
   boundOutputTokens: number | undefined;
   /** Some request may think, and thinking is not in `outputTokens`. */
+  // 思考を行う可能性がある要求を含み、その思考トークンは outputTokens に入っていない。
   thinkingExcluded: boolean;
   /** Per-item source hashes; applied to the task only when the attempt
    * provably becomes a batch (see TaskAttempt.sourceSha256). */
+  // 項目ごとの入力のハッシュ。
+  // 試行がバッチになったと確定したときだけタスクに設定する（TaskAttempt.sourceSha256 参照）。
   sources: Record<string, string>;
 }
 
@@ -165,9 +184,13 @@ function assembleAttempt(
   const items = task.items.filter((item) => wanted.has(item.id));
   // Output estimate per item: the plan's figure, else the input size, never
   // above the output limit the requests carry (thinking is not included).
+  // 項目ごとの出力予測には計画の値を使い、なければ入力の大きさを使う。
+  // 要求の出力上限を超えず、思考トークンは含まない。
   const limit = outputLimitOf(task, maxOutputTokens);
   // Provider limits are checked as early as they can be: the count before
   // any source is read, the size while the file is built.
+  // プロバイダーの上限を可能な限り早く確かめる。
+  // 件数は入力ファイルを読む前に、サイズはファイルを組み立てながら検証する。
   if (items.length > MAX_REQUESTS_PER_FILE) {
     throw new Error(
       `${items.length} items exceed the provider's ${MAX_REQUESTS_PER_FILE}-request per-file limit; split the plan.`,
@@ -214,6 +237,9 @@ function assembleAttempt(
     // DashScope the output cap does not cover reasoning, so a request that
     // may think is bounded only by a thinking_budget, which the tiered
     // family does not honour.
+    // 上限は実際に送る要求から読み取る。
+    // DashScope の出力上限には推論分が入らないため、思考する可能性がある要求では thinking_budget でしか思考の上限を決められない。
+    // 段階指定のモデル系列はこの設定に従わない。
     const body = request.line['body'] as Record<string, unknown>;
     const cap = body[outputBudgetKey(body)];
     const thinkingOff =
@@ -286,6 +312,8 @@ function costLine(
  * rough forecast — which leaves out thinking and can be exceeded several
  * times over.
  */
+// maxCostUsd は送信されたバッチの料金がその金額に収まるという約束なので、各要求の上限いっぱいまで使った場合で判定する。
+// 思考分を含まず実際の量が何倍にもなりうる概算では判定しない。
 function enforceBudget(
   plan: BatchPlan,
   cost: { costUsd?: number; boundCostUsd?: number },
@@ -319,6 +347,7 @@ const ownedBy = (item: TaskItem, attempt: TaskAttempt) =>
 const endpointOf = (ep: BatchEndpoint) => ({
   baseUrl: ep.baseUrl,
   // Enough to notice a different key; not enough to recover or use one.
+  // 別のキーを識別するのに十分だが、元のキーを復元したり使用したりすることはできない長さ。
   keyFingerprint: sha256(ep.apiKey).slice(0, 12),
 });
 
@@ -327,6 +356,8 @@ const endpointOf = (ep: BatchEndpoint) => ({
  * settings switched since `run`, every query would hit the wrong account —
  * reporting the batch missing, or reconciling against the wrong list.
  */
+// バッチを参照できるのは作成元のアカウントとリージョンだけ。
+// run 以降に設定が切り替わっていると、別のアカウントに問い合わせてバッチが見つからないと報告したり、誤った一覧で照合したりする。
 function assertSameEndpoint(task: BatchTask, ep: BatchEndpoint): void {
   if (!task.endpoint) return;
   const current = endpointOf(ep);
@@ -345,6 +376,7 @@ function assertSameEndpoint(task: BatchTask, ep: BatchEndpoint): void {
 }
 
 /** The attempt now owns these items: only its result lines count. */
+// 各項目はこの試行に属するため、この試行の結果行だけを反映する。
 function markSubmitted(task: BatchTask, attempt: TaskAttempt): void {
   const ids = new Set(attempt.itemIds);
   for (const item of task.items) {
@@ -357,6 +389,7 @@ function markSubmitted(task: BatchTask, attempt: TaskAttempt): void {
       item.sourceChanged = undefined;
       // The staleness baseline moves only now that the attempt provably
       // became a batch.
+      // 試行がバッチになったことをここで確認できたので、入力の変更を判断する基準もこの時点で更新する。
       const hash = attempt.sourceSha256?.[item.id];
       if (hash !== undefined) item.sourceSha256 = hash;
     }
@@ -364,6 +397,7 @@ function markSubmitted(task: BatchTask, attempt: TaskAttempt): void {
 }
 
 /** The output limit requests carry, given an attempt's own override. */
+// 試行ごとの上書きを反映して要求に付ける出力上限。
 function outputLimitOf(
   task: BatchTask,
   attemptLimit: number | undefined,
@@ -383,6 +417,9 @@ function outputLimitOf(
  * must already live in `task.attempts` — a crash between upload and create
  * otherwise loses the only record of the uploaded input file.
  */
+// アップロードから作成までの各段階の間で意図を記録する。
+// 誤った判断で二重に課金されるため、どのリモートオブジェクトが存在しうるかを台帳だけで判断できるようにする。
+// アップロード後、作成前にクラッシュしても入力ファイルの唯一の記録を失わないよう、attempt はあらかじめ task.attempts に入れておく。
 async function submitAttempt(
   deps: WorkflowDeps,
   task: BatchTask,
@@ -426,6 +463,7 @@ async function submitAttempt(
     );
     // An accepted create whose body names no batch (a proxy page, a dialect
     // difference) is as ambiguous as a lost answer: reconcile, never guess.
+    // 作成を受理した応答の本文にバッチの識別子がない場合（プロキシのページや形式の違いなど）も応答消失と同じく成否が不明なので、推測せず照合する。
     if (typeof job?.id !== 'string' || !job.id) {
       throw new Error('the create response carried no batch id');
     }
@@ -439,6 +477,8 @@ async function submitAttempt(
   } catch (error) {
     const status = (error as BatchApiError | undefined)?.status;
     // 408 is a timeout, not a refusal: the create may still have landed.
+    // 408 は時間切れを表す。
+    // 拒否が確定したわけではなく、作成要求がすでに届いた可能性がある。
     if (
       typeof status === 'number' &&
       status >= 400 &&
@@ -447,6 +487,8 @@ async function submitAttempt(
     ) {
       // Definite refusal: no job exists. The orphaned input file is deleted
       // best-effort and the attempt can be retried safely.
+      // 明確な拒否であればジョブは存在しない。
+      // 参照元のない入力ファイルは可能な範囲で削除し、試行は安全にやり直せる。
       await api.deleteFile(deps.ep, uploaded.id).catch(() => undefined);
       attempt.submitState = 'intent';
       attempt.inputFileId = undefined;
@@ -465,12 +507,17 @@ async function submitAttempt(
     // Ambiguous: the create may have succeeded without its answer reaching
     // us. Record everything known and stop — `collect` reconciles against
     // the provider's list; nothing resubmits on its own.
+    // 成否は不明。
+    // 応答が届かずに作成だけ成功した可能性があるので、分かっていることをすべて記録して停止する。
+    // collect がプロバイダーの一覧と照合し、自動で再送することはない。
     attempt.submitState = 'unknown';
     attempt.error = `create did not complete cleanly: ${error instanceof Error ? error.message : String(error)}`;
     refreshTaskStatus(task);
     store.save(task);
     // A failure, not a submission: the caller (often the agent) must stop
     // and reconcile, not report success.
+    // 送信成功として扱わず、失敗とする。
+    // エージェントなど呼び出し側は処理を止めて照合する必要がある。
     throw new Error(
       `task ${task.id}: the create request did not complete cleanly, so the batch may exist and be billing. ` +
         `Run \`qwen batch collect ${task.id}\` to reconcile before doing anything else.`,
@@ -482,6 +529,8 @@ async function submitAttempt(
  * Plans live in the project (the agent writes them with its normal file
  * tools) under `.qwen/batch/plans/`; they are working files, not source.
  */
+// 計画はエージェントが通常のファイル操作でプロジェクトの .qwen/batch/plans/ に書く。
+// 作業用のファイルで、ソースではない。
 function keepPlansOutOfGit(cwd: string, planPath: string): void {
   const plansHome = path.join(cwd, '.qwen', 'batch');
   if (!planPath.startsWith(plansHome + path.sep)) return;
@@ -491,8 +540,10 @@ function keepPlansOutOfGit(cwd: string, planPath: string): void {
 
 export interface RunOptions {
   /** Assemble and report without uploading; prints the snapshot digest. */
+  // アップロードせずに要求を組み立てて内容を報告し、スナップショットのダイジェストを出力する。
   dryRun?: boolean;
   /** Submit only if the assembled batch still matches this digest. */
+  // 組み立てたバッチがこのダイジェストに一致する場合だけ送信する。
   expect?: string;
 }
 
@@ -502,6 +553,7 @@ export interface RunOptions {
  * frozen parameters), the completion window and the account it runs on —
  * and every file the results will be written to.
  */
+// 有料送信で利用者が承認する対象には、プロバイダーが課金する全内容（入力、指示、モデル、固定したパラメーターを含むすべての要求行、完了期限、実行アカウント）と、結果を書き込む各ファイルが含まれる。
 const snapshotDigest = (task: BatchTask, assembly: AttemptAssembly) =>
   sha256(
     [
@@ -514,6 +566,7 @@ const snapshotDigest = (task: BatchTask, assembly: AttemptAssembly) =>
   ).slice(0, 16);
 
 /** Where results will be written, by directory, for the preview. */
+// プレビューで示す結果の書き込み先を、ディレクトリごとにまとめる。
 function describeTargets(task: BatchTask): string {
   const perDir = new Map<string, number>();
   for (const item of task.items) {
@@ -560,6 +613,8 @@ export async function runPlan(
       );
     }
     // The switch is Qwen's wire field; other families use their own knobs.
+    // この切り替えは Qwen の通信フィールド。
+    // 他のモデル系列は独自の設定を使う。
     if (
       plan.enableThinking !== undefined &&
       !isQwenFamilyWireModel(task.model)
@@ -574,6 +629,8 @@ export async function runPlan(
     digest = snapshotDigest(task, assembly);
     // An approval covers the batch that was previewed, not whatever the
     // plan file, its sources or the settings say by the time it runs.
+    // 承認が対象にするのはプレビューに表示したバッチ。
+    // 実行するまでに計画、入力、設定が変わった場合、その変更後の内容にまで承認は及ばない。
     if (options.expect !== undefined && options.expect !== digest) {
       throw new Error(
         `the batch changed since it was previewed (expected ${options.expect}, now ${digest}): ` +
@@ -582,6 +639,7 @@ export async function runPlan(
     }
   } catch (error) {
     // Nothing reached the provider: leave no empty task behind in `list`.
+    // プロバイダーに何も届いていないので、list に空のタスクを残さない。
     store.remove(task.id);
     throw error;
   }
@@ -678,6 +736,8 @@ interface CollectOptions {
 }
 
 /** Undefined when the line carries no usable usage — never a silent zero. */
+// 結果行に使える利用量が記載されていなければ undefined を返す。
+// 黙ってゼロにはしない。
 const usageOfBody = (
   body: unknown,
 ): { promptTokens: number; completionTokens: number } | undefined => {
@@ -696,6 +756,8 @@ const usageOfBody = (
  * whole (unsupported model, invalid file) has no per-line output, so these
  * are the only explanation of why every item failed.
  */
+// プロバイダーが報告したジョブ全体のエラーを1件1行で示す。
+// 非対応モデルや無効なファイルなどでバッチ全体が拒否されると個別の出力がなく、全項目が失敗した理由はこれらのエラーだけで分かる。
 function jobErrorsOf(job: BatchJob): string[] {
   return (job.errors?.data ?? [])
     .slice(0, 5)
@@ -712,6 +774,8 @@ function jobErrorsOf(job: BatchJob): string[] {
 
 /** Poll until settled or the collect-wide `deadline` (epoch ms) passes —
  * one --timeout covers every open batch, not each of them in turn. */
+// 確定するか、回収全体の deadline（エポックからのミリ秒）が来るまでポーリングする。
+// --timeout は各バッチを順番に待つ時間ではなく、すべての未確定バッチを合わせた制限時間。
 async function waitForSettled(
   deps: WorkflowDeps,
   batchId: string,
@@ -727,6 +791,8 @@ async function waitForSettled(
     } catch (error) {
       // Hours of polling will meet a 429/5xx or a dropped connection; only a
       // definite client error (bad key, unknown batch) ends the wait early.
+      // 何時間もポーリングすれば 429、5xx、接続切断は起こりうる。
+      // 早めに打ち切るのは無効なキーや未知のバッチなど、明確なクライアントエラーだけ。
       const status = (error as BatchApiError | undefined)?.status;
       const definite =
         typeof status === 'number' &&
@@ -751,23 +817,30 @@ async function waitForSettled(
     deps.out(`waiting: ${batchId} is ${job.status} …`);
     // Cap the nap at the remaining deadline: --timeout is a hard ceiling on
     // the whole collect, not a per-iteration suggestion.
+    // 次に待つ時間は期限までの残りに収める。
+    // --timeout はループ1回の目安ではなく回収全体の上限。
     await sleep(Math.min(delay, deadline - Date.now()));
     delay = Math.min(delay * 2, 60_000);
   }
 }
 
 /** What one collect changed, for callers that report it (auto-collect). */
+// 自動回収など進捗を報告する呼び出し元向けに、今回の回収で変わった内容を示す。
 export interface CollectSummary {
   taskId: string;
   /** Batches that settled and were collected by this call. */
+  // 今回の呼び出しで確定し回収できたバッチ。
   settled: number;
   /** Items delivered by this call. */
+  // 今回の呼び出しで配信できた項目。
   delivered: TaskItem[];
   /** Current held / failed items, and items still awaiting a batch. */
+  // 現在保留または失敗になっている項目と、まだバッチを待っている項目。
   held: TaskItem[];
   failed: TaskItem[];
   awaiting: number;
   /** Job-level provider errors of the batches settled by this call. */
+  // この呼び出しで確定したバッチに対して、プロバイダーが報告したジョブ全体のエラー。
   jobErrors: string[];
 }
 
@@ -780,6 +853,8 @@ export async function collectTask(
   if (options.wait) {
     // Wait without the task lock: a batch can take hours, and cancel, retry
     // and the session's auto-collector must stay usable meanwhile.
+    // バッチに数時間かかる場合もあるので、待機中はタスクのロックを保持しない。
+    // キャンセル、再試行、セッションの自動回収をその間も使えるようにする。
     const task = store.load(taskId);
     assertSameEndpoint(task, deps.ep);
     const deadline =
@@ -837,21 +912,30 @@ async function collectLocked(
 
   // One batch failing to collect (a download error, a provider hiccup) must
   // not hide what the others delivered: collect each, report all, then fail.
+  // ダウンロードのエラーやプロバイダーの一時的な不調で1つのバッチを回収できなくても、他のバッチが配信した結果まで隠さない。
+  // すべて個別に回収してまとめて報告した後で失敗とする。
   const attemptFailures: string[] = [];
   const collectAttempt = async (attempt: TaskAttempt): Promise<void> => {
     const batchId = attempt.batchId as string;
     // A collected attempt is fully local: re-reading it re-tries held
     // deliveries without asking the provider about a batch it may have
     // forgotten by now.
+    // 回収済みの試行はローカルだけで扱える。
+    // すでにプロバイダーが忘れた可能性もあるバッチについて問い合わせず、記録を読み直して保留中の配信をやり直す。
     let job: BatchJob | undefined;
     // finalStatus is recorded only once the harvest completes (with the
     // usage write below): an aborted pass must not make the pass that
     // finishes the harvest look like a re-harvest, and a later collect that
     // only retries remote cleanup must not re-announce the batch as newly
     // settled (auto-collect announces only the first).
+    // finalStatus は回収完了時に、後の利用量の書き込みと合わせて記録する。
+    // 途中で中断した回があっても完了した回を再回収と取り違えず、その後リモートの後始末だけをやり直す回では新規の確定として再通知しない。
+    // 自動回収は初回だけを通知する。
     const firstHarvest = attempt.finalStatus === undefined;
     // A harvested attempt is asked about again only to finish remote
     // cleanup; its items are settled and are never re-derived from the job.
+    // 回収済みの試行について再問い合わせするのは、リモートの後始末を終えるときだけ。
+    // 項目の状態はすでに決まっており、ジョブから計算し直さない。
     const cleanupPending =
       attempt.collected === true &&
       attempt.remoteCleaned !== true &&
@@ -862,6 +946,8 @@ async function collectLocked(
       } catch (error) {
         if (cleanupPending && (error as BatchApiError).status === 404) {
           // The provider forgot the batch: there is nothing left to delete.
+          // プロバイダーはこのバッチをすでに保持していない。
+          // 削除するものは残っていない。
           attempt.remoteCleaned = true;
           store.save(task);
         } else {
@@ -869,6 +955,9 @@ async function collectLocked(
           // local result files are enough to finish delivering — a provider
           // hiccup must not withhold what is already on disk. With no local
           // copies the batch cannot be collected at all: report it.
+          // リモートの後始末を再試行するにはバッチの記録が必要だが、配信を完了するにはローカルの結果ファイルがあればよい。
+          // プロバイダーの一時的な不調で、ディスクにある結果まで保留しない。
+          // ローカルコピーもなければ回収できないため報告する。
           if (!attempt.outputPath && !attempt.errorPath) throw error;
           deps.err(
             `[batch] warning: cannot re-fetch ${batchId} (${error instanceof Error ? error.message : String(error)}); ` +
@@ -887,6 +976,8 @@ async function collectLocked(
 
     // Only an attempt that is not harvested yet learns anything from the
     // job; for a harvested one the job serves remote cleanup alone.
+    // 未回収の試行だけがジョブから新しい状態を取得する。
+    // 回収済みの場合、ジョブの情報はリモートの後始末だけに使う。
     const harvestJob = attempt.collected ? undefined : job;
 
     // Settled but its result file not published yet: collecting now would
@@ -894,6 +985,9 @@ async function collectLocked(
     // requests that were already billed. For `completed`, a provider that
     // omits request_counts is treated as "results expected" (fail closed); a
     // cancelled or expired batch defers only when it reports finished work.
+    // バッチが確定していても結果ファイルが未公開なら待つ。
+    // ここで回収すると全項目を「結果行なし」として、課金済みの要求を再度有料で試すよう促してしまう。
+    // completed で request_counts がなければ結果がある前提で待ち、キャンセルや失効の場合は完了した作業が報告された場合だけ待つ。
     const finished = harvestJob?.request_counts?.completed;
     if (
       harvestJob &&
@@ -924,6 +1018,9 @@ async function collectLocked(
     // rather than read as "the batch produced nothing". A result file the
     // provider no longer has (404) will never come back: its missing items
     // fail below instead of wedging the attempt on every collect.
+    // 記録済みのローカルコピーが消えていれば再ダウンロードする。
+    // 「バッチの結果が空」とは扱わない。
+    // プロバイダー側にもない結果ファイル（404）は戻らないので、回収のたびに処理を止めず、足りない項目を後で失敗にする。
     let downloadedThisPass = false;
     let resultsGone = false;
     const download = async (
@@ -966,10 +1063,12 @@ async function collectLocked(
       missing: 0,
     };
     /** Whether this pass actually read a local result file. */
+    // 今回の処理で実際にローカルの結果ファイルを読んだかどうか。
     let parsedAFile = false;
     const reportMalformed = (message: string) =>
       deps.err(`[batch] attempt ${attempt.attempt}: skipping ${message}`);
     // The item a result line belongs to, if it is one of this attempt's.
+    // この試行に属する結果行であれば、その行に対応する項目。
     const itemOf = (customId: string | undefined) => {
       const identity = customId ? parseCustomId(customId) : undefined;
       return identity?.attempt === attempt.attempt
@@ -997,6 +1096,8 @@ async function collectLocked(
         // Billed whatever happens to the item next, so counted before any
         // skip; recomputed from the whole file each time, so re-collecting
         // neither double-counts nor erases it.
+        // その後の項目の扱いによらず課金済みなので、スキップする前に利用量を数える。
+        // 毎回ファイル全体から計算するため、再回収で二重計上したり消したりしない。
         if (line.response?.body !== undefined) {
           const perRequest = usageOfBody(line.response.body);
           usage.requests += 1;
@@ -1010,6 +1111,9 @@ async function collectLocked(
         // Only the item's latest attempt may move it. Replaying an older
         // attempt's failure while a retry runs would otherwise re-open it
         // for another (billed) retry; a delivered item is terminal.
+        // 項目の状態を変更できるのは最新の試行だけ。
+        // 再試行中に以前の失敗を再適用すると、さらに有料の再試行ができてしまう。
+        // 配信済みは終端状態。
         if (item.state === 'delivered' || !ownedBy(item, attempt)) {
           continue;
         }
@@ -1023,6 +1127,8 @@ async function collectLocked(
         }
         // A target that cannot be written (it is a directory, a parent is a
         // file, no permission) holds its item; it must not stop the others.
+        // 保存先がディレクトリ、親がファイル、権限不足などで書けなければ、その項目を保留する。
+        // 他の項目の配信は続ける。
         let outcome: DeliveryOutcome;
         try {
           outcome = deliverResult(
@@ -1060,6 +1166,7 @@ async function collectLocked(
         if (!item || seen.has(item.id)) continue;
         seen.add(item.id);
         // Same rule as the output loop.
+        // 出力を処理するループと同じ規則を使う。
         if (item.state === 'delivered' || !ownedBy(item, attempt)) {
           continue;
         }
@@ -1073,6 +1180,9 @@ async function collectLocked(
     // provider's file itself is unusable: finish the harvest — missing
     // items fail with that reason, and the remote files are kept for
     // inspection — rather than wedge the attempt on every collect.
+    // ダウンロードの中断でも不完全な結果に見えるので、欠けた項目を失敗にしたりリモートの原本を消したりする前に一度だけ取得し直す。
+    // 新しいコピーでも不足していればプロバイダー側のファイル自体が使えない。
+    // 毎回回収を止めるのでなく、欠けた項目は理由を添えて失敗にして回収を終え、リモートファイルは調査用に残す。
     const reported = harvestJob?.request_counts?.completed ?? 0;
     const short =
       harvestJob !== undefined &&
@@ -1097,6 +1207,8 @@ async function collectLocked(
         item.state = 'failed';
         // A batch rejected as a whole leaves no per-line output: name the
         // provider's reason instead of a bare "no result line".
+        // バッチ全体が拒否されたときは個別の出力が存在しない。
+        // 「結果行なし」だけでなくプロバイダーが挙げた理由を伝える。
         item.lastError = attempt.jobErrors?.length
           ? `batch ${finalStatus ?? 'failed'}: ${attempt.jobErrors[0]}`
           : resultsGone
@@ -1113,6 +1225,8 @@ async function collectLocked(
     // A pass that read no local result file recomputed nothing, so writing
     // these empty totals back would erase the billed usage of an
     // already-collected attempt whose local copy has since gone.
+    // ローカルの結果ファイルを一つも読まなければ利用量も再計算できていない。
+    // 空の合計値を書き戻すと、回収後にローカルコピーを失った試行の課金記録まで消えてしまう。
     if (parsedAFile) attempt.usage = usage;
     refreshTaskStatus(task);
     store.save(task);
@@ -1120,6 +1234,7 @@ async function collectLocked(
     if (harvestJob) {
       // Harvested: from here the attempt blocks nothing, whatever happens
       // to the remote cleanup below.
+      // 回収が完了したので、以降のリモートの後始末がどうなってもこの試行が他の操作を妨げることはない。
       if (firstHarvest) settledNow += 1;
       attempt.collected = true;
       attempt.harvestShort = undefined;
@@ -1138,6 +1253,9 @@ async function collectLocked(
       // the provider until somebody deletes them. A failed deletion is
       // retried by the next manual collect; it never fails the collect and
       // never blocks retry, cancel or clean.
+      // 結果をローカルに保存できた。
+      // アップロード済みファイルは誰かが消すまでプロバイダー側に残るので削除する。
+      // 失敗した削除は次の手動回収でやり直し、回収自体は失敗とせず、再試行、キャンセル、後始末も妨げない。
       let failed = 0;
       for (const fileId of [
         job.input_file_id,
@@ -1149,6 +1267,7 @@ async function collectLocked(
           await api.deleteFile(deps.ep, fileId);
         } catch (error) {
           // Already gone (deleted by an earlier pass, or expired): done.
+          // すでに消えていれば、以前の処理での削除か期限切れなので完了として扱う。
           if ((error as BatchApiError).status === 404) continue;
           failed += 1;
           deps.err(
@@ -1232,6 +1351,7 @@ async function collectLocked(
       deps.out(`  could not collect ${failure}`);
     }
     // Callers that report progress (auto-collect) still get what changed.
+    // 自動回収などの進捗を出す呼び出し元には、ここでも変わった内容を返す。
     throw Object.assign(
       new Error(`collect incomplete: ${attemptFailures.join('; ')}`),
       { summary },
@@ -1242,6 +1362,8 @@ async function collectLocked(
 
 export interface RetryOptions {
   /** Output limit for the new attempt; required to resend truncated items. */
+  // 新しい試行で使う出力上限。
+  // 打ち切られた項目を再送する際に必要。
   maxOutputTokens?: number;
 }
 
@@ -1274,6 +1396,8 @@ async function retryLocked(
   }
   // Failed items, plus items whose only submission provably never became a
   // batch (e.g. an unconfirmed create the user reset to "intent").
+  // 失敗した項目に加え、唯一の送信がバッチにならなかったと確定している項目も含める。
+  // たとえば、未確認の作成を利用者が intent に戻した場合。
   const createdIds = new Set(
     task.attempts
       .filter((attempt) => attempt.submitState === 'created')
@@ -1281,6 +1405,8 @@ async function retryLocked(
   );
   // Items held because their source changed since submission need a new
   // request against the new source; other held items need the user.
+  // 送信後に元文書が変わったため保留された項目には、新しい元文書を使う要求が必要。
+  // 他の保留項目は利用者が対処する。
   const candidates = task.items.filter(
     (item) =>
       item.state === 'failed' ||
@@ -1289,6 +1415,8 @@ async function retryLocked(
   );
   // A truncated item resent with the same output limit fails the same way
   // and is billed again: it needs a larger limit, not another attempt.
+  // 途中で切れた項目を同じ出力上限で再送すると、課金されて同じ失敗を繰り返す。
+  // 必要なのは単なるやり直しでなく上限の引き上げ。
   const truncated = candidates.filter((item) => item.truncated);
   const newLimit = options.maxOutputTokens;
   if (newLimit !== undefined) {
@@ -1338,6 +1466,7 @@ async function retryLocked(
     ) {
       // Running, or settled with results that may already hold what we are
       // about to pay for again: either way, collect (or cancel) comes first.
+      // まだ実行中の場合も、確定した結果にこれから再び料金を払おうとしている内容が含まれる場合も、まず回収またはキャンセルが必要。
       throw new Error(
         `batch ${attempt.batchId} is not collected yet and may still be running; ` +
           `run \`qwen batch collect ${taskId}\` (or cancel it) before retrying.`,
@@ -1356,6 +1485,9 @@ async function retryLocked(
   // retry requests (sources are re-read now) instead of extrapolating from
   // the original run's per-item average, which undercounts a retry whose
   // failed items are the large ones — or whose sources grew since `run`.
+  // 予算は実際に送る要求に対して適用する。
+  // 元文書を読み直して本物の再試行要求を組み立てる。
+  // 最初の実行の平均を使うと、大きな項目だけが失敗したり run 後に元文書が膨らんだりしたとき、費用を過小評価してしまう。
   const assembly = assembleAttempt(
     task,
     attemptNumber,
@@ -1364,6 +1496,7 @@ async function retryLocked(
   );
   const cost = costLine(assembly, deps.env);
   // The plan's budget binds every submission, not just the first.
+  // 計画の予算は初回だけでなく、すべての送信に適用する。
   enforceBudget(task.plan, cost);
   deps.out(
     `retrying ${retryItems.length} item(s) as attempt ${attemptNumber}` +
@@ -1378,6 +1511,9 @@ async function retryLocked(
  * route work, and show what a run would freeze — before the agent spends
  * anything on preparation. Makes no billed request.
  */
+// /batch-api の事前確認。
+// エージェントが準備に費用をかける前に、認証情報、エンドポイント、Batch ルートが使えることを調べ、実行時に固定される内容を示す。
+// 課金対象の要求は送らない。
 export async function checkReadiness(deps: WorkflowDeps): Promise<void> {
   const api = deps.api ?? liveApi;
   await api.probe(deps.ep);
@@ -1402,12 +1538,15 @@ export async function checkReadiness(deps: WorkflowDeps): Promise<void> {
 }
 
 /** Local only: reads the task store; no endpoint or credentials needed. */
+// ローカルのタスクストアを読むだけで、エンドポイントや認証情報は不要。
 export async function listTasks(
   deps: Pick<WorkflowDeps, 'env' | 'out' | 'err'>,
 ): Promise<void> {
   const store = new BatchTaskStore(batchHomeDir(deps.env));
   // A record this build cannot parse is skipped, not hidden: it can hold a
   // paid batch, so name it and the reason instead of listing around it.
+  // このビルドで解析できない記録には課金済みバッチが含まれる可能性がある。
+  // 処理は飛ばすが、一覧から黙って隠さず名前と理由を示す。
   let unreadable = 0;
   const tasks = store.list(undefined, (detail) => {
     unreadable++;
@@ -1424,6 +1563,8 @@ export async function listTasks(
   for (const task of tasks) {
     // Derive rather than trust the stored rollup: a process that died
     // mid-create never got to record `submit-unknown`.
+    // 保存済みの集計値に頼らず計算し直す。
+    // 作成途中でプロセスが終了した場合は submit-unknown を記録できていないため。
     refreshTaskStatus(task);
     const delivered = task.items.filter(
       (item) => item.state === 'delivered',
@@ -1438,6 +1579,7 @@ export async function listTasks(
 
 export interface CleanOptions {
   /** Delete even though a batch may still be running or uncollected. */
+  // バッチがまだ実行中または未回収の可能性があっても削除する。
   force?: boolean;
 }
 
@@ -1447,6 +1589,9 @@ export interface CleanOptions {
  * or reconcile an ambiguous submission — so refuse while either could still
  * be needed, unless forced.
  */
+// ローカルのタスク記録を削除する。
+// バッチのキャンセルやリモートファイルの削除はしない。
+// この記録が結果の回収や成否不明の送信を照合する唯一の手段なので、まだどちらかが必要な可能性があれば、強制指定を除き拒否する。
 export async function cleanTask(
   deps: Pick<WorkflowDeps, 'env' | 'out' | 'err' | 'lockWaitMs'>,
   taskId: string,
@@ -1477,6 +1622,8 @@ export async function cleanTask(
       // A held item's result exists only in this record once the remote
       // files are deleted: removing it destroys the only copy of a paid
       // generation, with no way back.
+      // リモートファイルが削除された後、保留中の項目の結果があるのはこの記録だけ。
+      // これを消すと課金済みの生成結果の唯一のコピーが失われ、元に戻せない。
       const held = task.items.filter((item) => item.state === 'held');
       if (held.length > 0 && !options.force) {
         throw new Error(
@@ -1492,6 +1639,8 @@ export async function cleanTask(
         // Forced, so say what the force cost: an uncancelled batch above gets
         // a warning, and destroying a paid result silently is the worse of
         // the two to leave unannounced.
+        // 強制指定によって失うものを明示する。
+        // キャンセルされていないバッチは上で警告するが、有料の結果を消すことを黙っている方が深刻なので、こちらも伝える。
         deps.err(
           `[batch] warning: ${held.length} undelivered result(s) (${held
             .map((item) => item.id)
@@ -1501,6 +1650,7 @@ export async function cleanTask(
       }
       // Cleanup that failed, or files kept for inspection, outlive the
       // record: name them, since nothing will delete them afterwards.
+      // 削除に失敗したファイルや確認用に残したファイルは記録を削除した後も存続し、それ以降はどの処理も削除しないため名前を知らせる。
       const leftRemote = task.attempts.filter(
         (attempt) => attempt.collected && attempt.remoteCleaned !== true,
       );
@@ -1537,6 +1687,8 @@ async function cancelLocked(
   assertSameEndpoint(task, deps.ep);
   // A lost create answer may be a live, billing batch; reconcile it first
   // rather than cancel an older, already-collected attempt in its place.
+  // 作成の応答が失われてもバッチが動いて課金中の可能性がある。
+  // 代わりに以前の回収済み試行をキャンセルしないよう、まず今回の試行を照合する。
   if (task.attempts.some(isAmbiguous)) {
     throw new Error(
       `task ${taskId} has an ambiguous submission that may exist and be billing; ` +

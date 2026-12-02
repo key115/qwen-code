@@ -450,7 +450,7 @@ describe('useTextBuffer', () => {
       const state = getBufferState(result);
       expect(state.text).toBe('hello');
       expect(state.lines).toEqual(['hello']);
-      expect(state.cursor).toEqual([0, 0]); // Default cursor if offset not given
+      expect(state.cursor).toEqual([0, 0]); // Default cursor if offset not given（オフセットを指定しない場合の既定のカーソル。）
       expect(state.allVisualLines).toEqual(['hello']);
       expect(state.viewportVisualLines).toEqual(['hello']);
       expect(state.visualCursor).toEqual([0, 0]);
@@ -460,7 +460,7 @@ describe('useTextBuffer', () => {
       const { result } = renderHook(() =>
         useTextBuffer({
           initialText: 'hello\nworld',
-          initialCursorOffset: 7, // Should be at 'o' in 'world'
+          initialCursorOffset: 7, // Should be at 'o' in 'world'（「world」の「o」の位置にあること。）
           viewport,
           isValidPath: () => false,
         }),
@@ -468,10 +468,10 @@ describe('useTextBuffer', () => {
       const state = getBufferState(result);
       expect(state.text).toBe('hello\nworld');
       expect(state.lines).toEqual(['hello', 'world']);
-      expect(state.cursor).toEqual([1, 1]); // Logical cursor at 'o' in "world"
+      expect(state.cursor).toEqual([1, 1]); // Logical cursor at 'o' in "world"（論理カーソルは「world」の「o」の位置。）
       expect(state.allVisualLines).toEqual(['hello', 'world']);
       expect(state.viewportVisualLines).toEqual(['hello', 'world']);
-      expect(state.visualCursor[0]).toBe(1); // On the second visual line
+      expect(state.visualCursor[0]).toBe(1); // On the second visual line（折り返し後の 2 行目。）
       expect(state.visualCursor[1]).toBe(1); // At 'o' in "world"
     });
 
@@ -596,7 +596,7 @@ describe('useTextBuffer', () => {
       expect(state.cursor).toEqual([1, 0]);
       expect(state.allVisualLines).toEqual(['ab', '']);
       expect(state.viewportVisualLines).toEqual(['ab', '']); // viewport height 3
-      expect(state.visualCursor).toEqual([1, 0]); // On the new visual line
+      expect(state.visualCursor).toEqual([1, 0]); // On the new visual line（新しい表示行にある。）
     });
 
     it('backspace: should delete char to the left or merge lines', () => {
@@ -1055,7 +1055,7 @@ describe('useTextBuffer', () => {
       );
       const shortText = 'ls';
       act(() => result.current.insert(shortText, { paste: true }));
-      expect(getBufferState(result).text).toBe(shortText); // No @ prefix for short text
+      expect(getBufferState(result).text).toBe(shortText); // No @ prefix for short text（短いテキストの先頭には @ が付かない。）
     });
   });
 
@@ -1075,6 +1075,9 @@ describe('useTextBuffer', () => {
         }),
       );
       // Initial cursor [0,0] logical, visual [0,0] ("l" of "long ")
+      //
+      // 日本語
+      // カーソルの初期位置は論理・表示座標ともに [0,0]（「long 」の「l」）。
 
       act(() => result.current.move('right')); // visual [0,1] ("o")
       expect(getBufferState(result).visualCursor).toEqual([0, 1]);
@@ -1103,6 +1106,9 @@ describe('useTextBuffer', () => {
       );
       expect(result.current.allVisualLines).toEqual(['abcde', 'xy', '12345']);
       // Place cursor at the end of "abcde" -> logical [0,5]
+      //
+      // 日本語
+      // カーソルを「abcde」の末尾に置くと、論理座標は [0,5]。
       act(() => {
         result.current.move('home'); // to [0,0]
       });
@@ -1115,18 +1121,21 @@ describe('useTextBuffer', () => {
       expect(getBufferState(result).visualCursor).toEqual([0, 5]);
 
       // Set preferredCol by moving up then down to the same spot, then test.
+      //
+      // 日本語
+      // 一度上に移動してから同じ位置に戻って preferredCol を設定し、その後に検証する。
       act(() => {
-        result.current.move('down'); // to xy, logical [1,2], visual [1,2], preferredCol should be 5
+        result.current.move('down'); // to xy, logical [1,2], visual [1,2], preferredCol should be 5（xy に移動する。論理座標と表示座標はともに [1,2]、preferredCol は 5 であること。）
       });
       let state = getBufferState(result);
-      expect(state.cursor).toEqual([1, 2]); // Logical cursor at end of 'xy'
-      expect(state.visualCursor).toEqual([1, 2]); // Visual cursor at end of 'xy'
+      expect(state.cursor).toEqual([1, 2]); // Logical cursor at end of 'xy'（論理カーソルは「xy」の末尾。）
+      expect(state.visualCursor).toEqual([1, 2]); // Visual cursor at end of 'xy'（表示カーソルは「xy」の末尾。）
       expect(state.preferredCol).toBe(5);
 
       act(() => result.current.move('down')); // to '12345', preferredCol=5.
       state = getBufferState(result);
-      expect(state.cursor).toEqual([2, 5]); // Logical cursor at end of '12345'
-      expect(state.visualCursor).toEqual([2, 5]); // Visual cursor at end of '12345'
+      expect(state.cursor).toEqual([2, 5]); // Logical cursor at end of '12345'（論理カーソルは「12345」の末尾。）
+      expect(state.visualCursor).toEqual([2, 5]); // Visual cursor at end of '12345'（表示カーソルは「12345」の末尾。）
       expect(state.preferredCol).toBe(5); // Preferred col is maintained
 
       act(() => result.current.move('left')); // preferredCol should reset
@@ -1151,14 +1160,17 @@ describe('useTextBuffer', () => {
         'line',
       ]);
       // Initial cursor [0,0] (start of "line")
-      act(() => result.current.move('down')); // visual cursor from [0,0] to [1,0] ("o" of "one")
-      act(() => result.current.move('right')); // visual cursor to [1,1] ("n" of "one")
+      //
+      // 日本語
+      // 初期のカーソルは [0,0]（「line」の先頭）。
+      act(() => result.current.move('down')); // visual cursor from [0,0] to [1,0] ("o" of "one")（表示カーソルは [0,0] から [1,0]（「one」の「o」）に移る。）
+      act(() => result.current.move('right')); // visual cursor to [1,1] ("n" of "one")（表示カーソルは [1,1]（「one」の「n」）に移る。）
       expect(getBufferState(result).visualCursor).toEqual([1, 1]);
 
-      act(() => result.current.move('home')); // visual cursor to [1,0] (start of "one")
+      act(() => result.current.move('home')); // visual cursor to [1,0] (start of "one")（表示カーソルは [1,0]（「one」の先頭）に移る。）
       expect(getBufferState(result).visualCursor).toEqual([1, 0]);
 
-      act(() => result.current.move('end')); // visual cursor to [1,3] (end of "one")
+      act(() => result.current.move('end')); // visual cursor to [1,3] (end of "one")（表示カーソルは [1,3]（「one」の末尾）に移る。）
       expect(getBufferState(result).visualCursor).toEqual([1, 3]); // "one" is 3 chars
     });
   });
@@ -1226,7 +1238,7 @@ describe('useTextBuffer', () => {
 
       act(() => result.current.move('up')); // vc=[0,0] (l1) - scroll up
       // Now: l1, l2, l3 visible. visualScrollRow = 0
-      state = getBufferState(result); // Assign to the existing `state` variable
+      state = getBufferState(result); // Assign to the existing `state` variable（既存の state 変数に代入する。）
       expect(state.visualScrollRow).toBe(0);
       expect(state.allVisualLines).toEqual(['l1', 'l2', 'l3', 'l4', 'l5']);
       expect(state.viewportVisualLines).toEqual(['l1', 'l2', 'l3']);
@@ -1534,6 +1546,9 @@ describe('useTextBuffer', () => {
       );
       const textWithAnsi = '\x1B[31mHello\x1B[0m \x1B[32mWorld\x1B[0m';
       // Simulate pasting by calling handleInput with a string longer than 1 char
+      //
+      // 日本語
+      // handleInput に 1 文字より長い文字列を渡し、貼り付けを模擬する。
       act(() =>
         result.current.handleInput({
           name: '',
@@ -1560,7 +1575,7 @@ describe('useTextBuffer', () => {
           paste: false,
           sequence: '\r',
         }),
-      ); // Simulates Shift+Enter in VSCode terminal
+      ); // Simulates Shift+Enter in VSCode terminal（VS Code の端末での Shift+Enter を模擬する。）
       expect(getBufferState(result).lines).toEqual(['', '']);
     });
 
@@ -1578,6 +1593,9 @@ Contrary to popular belief, Lorem Ipsum is not simply random text. It has roots 
       );
 
       // Simulate pasting the long text multiple times
+      //
+      // 日本語
+      // 長いテキストを繰り返し貼り付ける操作を模擬する。
       act(() => {
         result.current.insert(longText, { paste: true });
         result.current.insert(longText, { paste: true });
@@ -1628,7 +1646,7 @@ Contrary to popular belief, Lorem Ipsum is not simply random text. It has roots 
           isValidPath: () => false,
         }),
       );
-      act(() => result.current.replaceRange(0, 2, 1, 3, ' new ')); // replace 'llo\nwor' with ' new '
+      act(() => result.current.replaceRange(0, 2, 1, 3, ' new ')); // replace 'llo\nwor' with ' new '（「llo\nwor」を「 new 」に置き換える。）
       const state = getBufferState(result);
       expect(state.text).toBe('he new ld\nagain');
       expect(state.cursor).toEqual([0, 7]); // cursor after ' new '
@@ -1713,7 +1731,7 @@ Contrary to popular belief, Lorem Ipsum is not simply random text. It has roots 
         }),
       );
       act(() => {
-        result.current.replaceRange(0, 5, 0, 3, 'fail'); // startCol > endCol in same line
+        result.current.replaceRange(0, 5, 0, 3, 'fail'); // startCol > endCol in same line（同じ行内で startCol が endCol を上回る。）
       });
 
       expect(getBufferState(result).text).toBe('test');
@@ -1747,6 +1765,9 @@ Contrary to popular belief, Lorem Ipsum is not simply random text. It has roots 
         }),
       );
       // Replace "two" with "new\nline"
+      //
+      // 日本語
+      // 「two」を「new\nline」に置き換える。
       act(() => result.current.replaceRange(0, 4, 0, 7, 'new\nline'));
       const state = getBufferState(result);
       expect(state.lines).toEqual(['one new', 'line three']);
@@ -1978,6 +1999,9 @@ Contrary to popular belief, Lorem Ipsum is not simply random text. It has roots 
       );
 
       // Store a reference to the memoized insert function.
+      //
+      // 日本語
+      // メモ化した insert 関数への参照を保存する。
       const memoizedInsert = result.current.insert;
 
       // Update the buffer state.
@@ -1987,11 +2011,17 @@ Contrary to popular belief, Lorem Ipsum is not simply random text. It has roots 
       expect(getBufferState(result).text).toBe('hello');
 
       // Now, call the original memoized function reference.
+      //
+      // 日本語
+      // 先に保存しておいた、メモ化した関数の参照を呼び出す。
       act(() => {
         memoizedInsert(' world');
       });
 
       // It should have operated on the updated state.
+      //
+      // 日本語
+      // 更新後の状態に対して処理されたこと。
       expect(getBufferState(result).text).toBe('hello world');
     });
   });
@@ -2103,11 +2133,17 @@ describe('logicalPosToOffset', () => {
     expect(logicalPosToOffset(lines, 0, 5)).toBe(5); // End of 'hello'
 
     // Line 1: "world" (5 chars), offset starts at 6 (5 + 1 for newline)
+    //
+    // 日本語
+    // 行 1 は「world」の 5 文字。開始オフセットは 6（前の 5 文字と改行 1 文字）。
     expect(logicalPosToOffset(lines, 1, 0)).toBe(6); // Start of 'world'
     expect(logicalPosToOffset(lines, 1, 2)).toBe(8); // 'r' in 'world'
     expect(logicalPosToOffset(lines, 1, 5)).toBe(11); // End of 'world'
 
     // Line 2: "123" (3 chars), offset starts at 12 (5 + 1 + 5 + 1)
+    //
+    // 日本語
+    // 行 2 は「123」の 3 文字。開始オフセットは 12（5 + 1 + 5 + 1）。
     expect(logicalPosToOffset(lines, 2, 0)).toBe(12); // Start of '123'
     expect(logicalPosToOffset(lines, 2, 1)).toBe(13); // '2' in '123'
     expect(logicalPosToOffset(lines, 2, 3)).toBe(15); // End of '123'
@@ -2145,11 +2181,14 @@ describe('logicalPosToOffset', () => {
     const lines = ['hello'];
 
     // Beyond end of line
-    expect(logicalPosToOffset(lines, 0, 10)).toBe(5); // Clamps to end of line
+    expect(logicalPosToOffset(lines, 0, 10)).toBe(5); // Clamps to end of line（行末に収める。）
 
     // Beyond array bounds - should clamp to the last line
-    expect(logicalPosToOffset(lines, 5, 0)).toBe(0); // Clamps to start of last line (row 0)
-    expect(logicalPosToOffset(lines, 5, 10)).toBe(5); // Clamps to end of last line
+    //
+    // 日本語
+    // 配列の範囲外なら最終行に収めること。
+    expect(logicalPosToOffset(lines, 5, 0)).toBe(0); // Clamps to start of last line (row 0)（最終行の先頭（行 0）に収める。）
+    expect(logicalPosToOffset(lines, 5, 10)).toBe(5); // Clamps to end of last line（最終行の末尾に収める。）
   });
 });
 
@@ -2178,6 +2217,9 @@ describe('textBufferReducer vim operations', () => {
       expect(result).toHaveOnlyValidCharacters();
 
       // After deleting line2, we should have line1 and line3, with cursor on line3 (now at index 1)
+      //
+      // 日本語
+      // line2 の削除後は line1 と line3 が残り、カーソルは line3（新しいインデックス 1）にあること。
       expect(result.lines).toEqual(['line1', 'line3']);
       expect(result.cursorRow).toBe(1);
       expect(result.cursorCol).toBe(0);
@@ -2206,6 +2248,9 @@ describe('textBufferReducer vim operations', () => {
       expect(result).toHaveOnlyValidCharacters();
 
       // Should delete line2 and line3, leaving line1 and line4
+      //
+      // 日本語
+      // line2 と line3 を削除し、line1 と line4 が残ること。
       expect(result.lines).toEqual(['line1', 'line4']);
       expect(result.cursorRow).toBe(1);
       expect(result.cursorCol).toBe(0);
@@ -2234,6 +2279,9 @@ describe('textBufferReducer vim operations', () => {
       expect(result).toHaveOnlyValidCharacters();
 
       // Should clear the line content but keep the line
+      //
+      // 日本語
+      // 行の内容を消しても、行自体は残ること。
       expect(result.lines).toEqual(['']);
       expect(result.cursorRow).toBe(0);
       expect(result.cursorCol).toBe(0);
@@ -2262,6 +2310,9 @@ describe('textBufferReducer vim operations', () => {
       expect(result).toHaveOnlyValidCharacters();
 
       // Should delete the last line completely, not leave empty line
+      //
+      // 日本語
+      // 最終行は空行を残さず完全に削除すること。
       expect(result.lines).toEqual(['line1']);
       expect(result.cursorRow).toBe(0);
       expect(result.cursorCol).toBe(0);
@@ -2291,11 +2342,17 @@ describe('textBufferReducer vim operations', () => {
       expect(afterDelete).toHaveOnlyValidCharacters();
 
       // After deleting all lines, should have one empty line
+      //
+      // 日本語
+      // 全行削除後に一つの空行が残ること。
       expect(afterDelete.lines).toEqual(['']);
       expect(afterDelete.cursorRow).toBe(0);
       expect(afterDelete.cursorCol).toBe(0);
 
       // Now paste multiline content - this should work correctly
+      //
+      // 日本語
+      // 続けて複数行の内容を貼り付け、正しく動作することを確認する。
       const pasteAction: TextBufferAction = {
         type: 'insert',
         payload: 'new1\nnew2\nnew3\nnew4',
@@ -2305,6 +2362,9 @@ describe('textBufferReducer vim operations', () => {
       expect(afterPaste).toHaveOnlyValidCharacters();
 
       // All lines including the first one should be present
+      //
+      // 日本語
+      // 最初の行を含むすべての行が存在すること。
       expect(afterPaste.lines).toEqual(['new1', 'new2', 'new3', 'new4']);
       expect(afterPaste.cursorRow).toBe(3);
       expect(afterPaste.cursorCol).toBe(4);
@@ -2318,19 +2378,19 @@ describe('Unicode helper functions', () => {
       // café with combining accent
       const cafeWithCombining = 'cafe\u0301';
       const result = findWordEndInLine(cafeWithCombining + ' test', 0);
-      expect(result).toBe(3); // End of 'café' at base character 'e', not combining accent
+      expect(result).toBe(3); // End of 'café' at base character 'e', not combining accent（「café」の末尾は結合アクセント記号ではなく、基底文字の e の位置。）
     });
 
     it('should handle precomposed characters with diacritics', () => {
       // café with precomposed é (U+00E9)
       const cafePrecomposed = 'café';
       const result = findWordEndInLine(cafePrecomposed + ' test', 0);
-      expect(result).toBe(3); // End of 'café' at precomposed character 'é'
+      expect(result).toBe(3); // End of 'café' at precomposed character 'é'（「café」の末尾は合成済みの文字 é の位置。）
     });
 
     it('should return null when no word end found', () => {
       const result = findWordEndInLine('   ', 0);
-      expect(result).toBeNull(); // No word end found in whitespace-only string string
+      expect(result).toBeNull(); // No word end found in whitespace-only string string（空白だけの文字列には単語の末尾が見つからない。）
     });
   });
 
@@ -2352,9 +2412,12 @@ describe('Unicode helper functions', () => {
 
     it('should handle combining characters', () => {
       // café with combining accent + next word
+      //
+      // 日本語
+      // 結合アクセント記号を使った café と後続の単語。
       const textWithCombining = 'cafe\u0301 test';
       const result = findNextWordStartInLine(textWithCombining, 0);
-      expect(result).toBe(6); // Start of 'test' after 'café ' (combining char makes string longer)
+      expect(result).toBe(6); // Start of 'test' after 'café ' (combining char makes string longer)（「café 」に続く「test」の先頭。結合文字がある分、文字列が長くなる。）
     });
 
     it('should handle precomposed characters with diacritics', () => {

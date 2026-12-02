@@ -19,6 +19,8 @@ export interface UsePendingHintsReturn {
  * notifications go through `messageQueueManager` instead, so we ignore them
  * here.
  */
+// コアの注入サービスから届く user_steering を一時保存し、入力プロンプトで次の送信に組み込めるようにする。
+// background_completion の通知は messageQueueManager 経由で扱うので、ここでは無視する。
 export function usePendingHints(config: Config): UsePendingHintsReturn {
   const pendingHintsRef = useRef<string[]>([]);
   const [pendingHintCount, setPendingHintCount] = useState(0);

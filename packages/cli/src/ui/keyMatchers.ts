@@ -63,6 +63,9 @@ function matchKeyBinding(keyBinding: KeyBinding, key: Key): boolean {
 
 /**
  * Checks if a key matches any of the bindings for a command
+ *
+ * 日本語
+ * キーがコマンドのいずれかの割り当てに一致するか確認する。
  */
 function matchCommand(
   command: Command,
@@ -80,6 +83,9 @@ type KeyMatcher = (key: Key) => boolean;
 
 /**
  * Type for key matchers mapped to Command enum
+ *
+ * 日本語
+ * Command の列挙値とキー照合関数を対応付ける型。
  */
 export type KeyMatchers = {
   readonly [C in Command]: KeyMatcher;
@@ -87,6 +93,9 @@ export type KeyMatchers = {
 
 /**
  * Creates key matchers from a key binding configuration
+ *
+ * 日本語
+ * キー割り当ての設定から照合関数を作る。
  */
 export function createKeyMatchers(
   config: KeyBindingConfig = defaultKeyBindings,
@@ -102,8 +111,14 @@ export function createKeyMatchers(
 
 /**
  * Default key binding matchers using the default configuration
+ *
+ * 日本語
+ * 既定の設定を使ったキー割り当ての照合関数。
  */
 export const keyMatchers: KeyMatchers = createKeyMatchers(defaultKeyBindings);
 
 // Re-export Command for convenience
+//
+// 日本語
+// 利用しやすいよう Command を再エクスポートする。
 export { Command };

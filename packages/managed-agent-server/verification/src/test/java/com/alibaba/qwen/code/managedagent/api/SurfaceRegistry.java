@@ -21,6 +21,17 @@ import java.util.Set;
  * {@code legacy_tenant} names are kept here as the documented names of those
  * legacy arms rather than as separate classes, because a route carries
  * exactly one rule class.
+ *
+ * バージョン管理するインターフェースのレジストリ（設計 D5、#13535 R2）。
+ * 本モジュールのコントローラーが実装する公開 /v1/agents、WebShell /api/agent/web-shell/v1、内部
+ * /internal の各ルートに一つずつ定数を置き、その機能と現在の受け入れ規則のクラスを示す。
+ * SurfaceRegistryGateTest は Spring が登録するハンドラー集合と定数の一対一対応を守り、
+ * SurfaceAdmissionAcceptanceTest は各ルートの現行規則を検査する。アクターロールへの移行に伴う
+ * 規則の変更はスライス C、契約 v1.37 でこのファイルと一緒に反映する。規則クラスは設計 D5
+ * の用語で現在の実装を表す。紐付け済みの Session と旧形式の Session で動作が異なるルートは、
+ * 紐付け済み側のクラスを登録し、旧形式の動作はそのクラス内に記述する。各ルートはちょうど一つの
+ * 規則クラスを持つため、設計の legacy_create と legacy_tenant は別クラスにはせず、旧形式の分岐名
+ * として記載する。
  */
 public enum SurfaceRegistry {
     PUBLIC_SIDE_QUERY_CREATE(Method.POST, "/v1/agents/sessions/{sessionId}/side-queries",
@@ -153,6 +164,7 @@ public enum SurfaceRegistry {
     INTERNAL_USER_MESSAGES_CLAIM(Method.POST, "/internal/managed-session-store/v1/sessions/{sessionId}/user-messages:claim",
             Surface.INTERNAL, RuleClass.INTERNAL_WRITER, EnumSet.of(Capability.STORE_USER_MESSAGE_CLAIM)),
     // PublicAgentController: public Session surfaces.
+    // PublicAgentController が公開する Session のインターフェース。
     PUBLIC_SESSION_CREATE(Method.POST, "/v1/agents/sessions",
             Surface.PUBLIC, RuleClass.WORKSPACE_CREATE,
             EnumSet.of(Capability.SESSION_CREATE)),
@@ -224,6 +236,7 @@ public enum SurfaceRegistry {
             Surface.PUBLIC, RuleClass.TASK_OPERATOR,
             EnumSet.of(Capability.TASK_CANCEL)),
     // ManagedActionController: Action read and respond routes.
+    // ManagedActionController が提供する Action の読み取りと応答のルート。
     PUBLIC_ACTION_LIST(Method.GET,
             "/v1/agents/sessions/{sessionId}/actions",
             Surface.PUBLIC, RuleClass.READER,
@@ -237,6 +250,7 @@ public enum SurfaceRegistry {
             Surface.PUBLIC, RuleClass.OPERATOR,
             EnumSet.of(Capability.ACTION_RESPOND)),
     // ManagedArtifactController: tool-result and artifact routes.
+    // ManagedArtifactController が提供するツール結果と成果物のルート。
     PUBLIC_TOOL_RESULT_GET(Method.GET,
             "/v1/agents/sessions/{sessionId}/items/{itemId}/tool-result",
             Surface.PUBLIC, RuleClass.READER_ACTOR,
@@ -254,6 +268,7 @@ public enum SurfaceRegistry {
             Surface.PUBLIC, RuleClass.READER_ACTOR_POLICY,
             EnumSet.of(Capability.ARTIFACT_CONTENT)),
     // ManagedHookController and ManagedMcpController: Session catalogs.
+    // ManagedHookController と ManagedMcpController が提供する Session のカタログ。
     PUBLIC_HOOK_CATALOG(Method.GET,
             "/v1/agents/sessions/{sessionId}/hook-catalog",
             Surface.PUBLIC, RuleClass.READER,
@@ -272,6 +287,7 @@ public enum SurfaceRegistry {
             "/v1/agents/sessions/{sessionId}/mcp-management/commands/{operationId}",
             Surface.PUBLIC, RuleClass.OPERATOR, EnumSet.of(Capability.MCP_MANAGEMENT)),
     // WorkspaceDiscoveryController: Workspace discovery routes.
+    // WorkspaceDiscoveryController が提供する Workspace の検出ルート。
     PUBLIC_WORKSPACE_LIST(Method.GET, "/v1/agents/workspaces",
             Surface.PUBLIC, RuleClass.WORKSPACE_DISCOVERY,
             EnumSet.of(Capability.WORKSPACE_LIST)),
@@ -365,6 +381,8 @@ public enum SurfaceRegistry {
     // ManagedChannelController: tenant-scoped channel resources (H5c), read
     // over the registered connections and filtered below the Workspace read
     // grant inside the service.
+    // ManagedChannelController のテナント単位のチャネルリソース（H5c）。登録済み接続を読み取り、
+    // Workspace の読み取り権限がない対象はサービス内で結果から除く。
     PUBLIC_CHANNEL_LIST(Method.GET, "/v1/agent-channels",
             Surface.PUBLIC, RuleClass.TENANT_SCOPED,
             EnumSet.of(Capability.CHANNEL_LIST)),
@@ -381,6 +399,10 @@ public enum SurfaceRegistry {
     // listener behind qwen.managed-agent.channels.enabled. The tenant header
     // is the whole per-request admission; the deployment boundary authorizes
     // the adapter, and the service validates the channel and its Workspace.
+    // ManagedChannelAdapterController の信頼済みアダプター向けインターフェース（H5b/H5c および PR
+    // 監視の紐付け済み Session 部分）。qwen.managed-agent.channels.enabled のもとで分離した内部
+    // リスナーに登録する。リクエスト単位ではテナントヘッダーを確認し、アダプター自体の認可はデプロイ
+    // 境界で行う。サービスはチャネルとその Workspace を検証する。
     INTERNAL_CHANNEL_ADAPTER_REGISTER(Method.PUT,
             "/internal/managed-channels/v1/channels/{channelId}",
             Surface.INTERNAL, RuleClass.INTERNAL_CHANNEL_ADAPTER,
@@ -422,6 +444,7 @@ public enum SurfaceRegistry {
             Surface.INTERNAL, RuleClass.INTERNAL_CHANNEL_ADAPTER,
             EnumSet.of(Capability.PR_WATCH_INJECT)),
     // AgentDefinitionController: tenant-scoped agent definition routes.
+    // AgentDefinitionController が提供するテナント単位のエージェント定義ルート。
     PUBLIC_AGENT_DEFINITION_CREATE(Method.POST, "/v1/agents",
             Surface.PUBLIC, RuleClass.TENANT_SCOPED,
             EnumSet.of(Capability.AGENT_DEFINITION_CREATE)),
@@ -435,6 +458,10 @@ public enum SurfaceRegistry {
     // Workspace-bound Session their creator owns. Reads follow the Workspace
     // read grant (an unreadable definition answers 404 automation_not_found);
     // mutations are the creator's, with the owner family's refusal.
+    // ManagedAutomationController（H6b）が扱うのは、作成者が所有する Workspace 紐付け済み Session
+    // の定義と予定された実行である。読み取りには Workspace の読み取り権限が必要で、読めない定義には
+    // 404 automation_not_found を返す。変更できるのは作成者であり、拒否時には所有者向けの操作群と同じ
+    // 応答を返す。
     PUBLIC_AUTOMATION_CREATE(Method.POST, "/v1/agent-automations",
             Surface.PUBLIC, RuleClass.OWNER,
             EnumSet.of(Capability.AUTOMATION_CREATE)),
@@ -461,6 +488,7 @@ public enum SurfaceRegistry {
             Surface.PUBLIC, RuleClass.READER,
             EnumSet.of(Capability.AUTOMATION_RUN_LIST)),
     // WebShellAgentController: WebShell Session surfaces.
+    // WebShellAgentController が WebShell に公開する Session のインターフェース。
     WEBSHELL_TASK_LIST(Method.POST, "/api/agent/web-shell/v1/tasks/query",
             Surface.WEBSHELL, RuleClass.READER,
             EnumSet.of(Capability.TASK_LIST)),
@@ -656,6 +684,7 @@ public enum SurfaceRegistry {
             Surface.WEBSHELL, RuleClass.OWNER,
             EnumSet.of(Capability.SESSION_APPROVAL_CHANGE)),
     // ManagedSessionStoreController: internal writer routes.
+    // ManagedSessionStoreController が提供する内部書き込み用のルート。
     INTERNAL_EXTERNAL_STORAGE_REGISTER(Method.POST,
             "/internal/managed-workspaces/v1/storage:register-external",
             Surface.INTERNAL, RuleClass.INTERNAL_OPERATOR,
@@ -774,6 +803,7 @@ public enum SurfaceRegistry {
             "/internal/managed-session-store/v1/sessions/{sessionId}/journal-snapshots/{snapshotId}/pages",
             Surface.INTERNAL, RuleClass.INTERNAL_WRITER, EnumSet.of(Capability.STORE_SNAPSHOT_PAGES)),
     // ToolPublicationController: internal publication routes.
+    // ToolPublicationController が提供する内部公開処理のルート。
     INTERNAL_PUB_GRANT(Method.POST,
             "/internal/managed-tool-publications/v1/sessions/{sessionId}"
                     + "/grants",
@@ -863,16 +893,21 @@ public enum SurfaceRegistry {
         // keys bodies and expected statuses off it, and
         // SurfaceRegistryGateTest pins it). Set.copyOf has unspecified
         // iteration order and must stay off this path.
+        // EnumSet は列挙定数の宣言順で反復し、unmodifiableSet は元の順序を保つ。複数機能を持つルートで
+        // 先頭になるのは、宣言順が最も早い機能である。二つの用途を持つイベントルートは TURN_SUBMIT
+        // が先頭にあることを前提とし、受け入れテストはこれに基づいて本体と期待ステータスを決める。
+        // SurfaceRegistryGateTest が順序を検証する。Set.copyOf は反復順序を保証しないため、この経路では
+        // 使わない。
         this.capabilities =
                 java.util.Collections.unmodifiableSet(capabilities);
     }
 
-    /** The HTTP method of the route, as the mapping declares it. */
+    /** The HTTP method of the route, as the mapping declares it. （マッピングに宣言されたルートの HTTP メソッド。） */
     public String method() {
         return method;
     }
 
-    /** The full path template, spelled as on the controller mapping. */
+    /** The full path template, spelled as on the controller mapping. （コントローラーのマッピングと同じ表記の完全なパステンプレート。） */
     public String template() {
         return template;
     }
@@ -885,17 +920,17 @@ public enum SurfaceRegistry {
         return ruleClass;
     }
 
-    /** One or more capabilities; a dual-purpose route carries its set. */
+    /** One or more capabilities; a dual-purpose route carries its set. （一つ以上の機能。二つの用途を持つルートにはその機能集合を保持する。） */
     public Set<Capability> capabilities() {
         return capabilities;
     }
 
-    /** The route key the gate matches against Spring handler mappings. */
+    /** The route key the gate matches against Spring handler mappings. （テストが Spring のハンドラーマッピングと照合するルートキー。） */
     public String routeKey() {
         return method + " " + template;
     }
 
-    /** HTTP methods as the mapping annotations declare them. */
+    /** HTTP methods as the mapping annotations declare them. （マッピングのアノテーションに宣言される HTTP メソッド。） */
     private enum Method {
         GET("GET"), POST("POST"), PUT("PUT"), PATCH("PATCH"), DELETE("DELETE");
 
@@ -906,13 +941,15 @@ public enum SurfaceRegistry {
         }
     }
 
-    /** The surface a route is served on. */
+    /** The surface a route is served on. （ルートを公開するインターフェースの種類。） */
     public enum Surface {
-        /** The public surface ({@code /v1/agents/**}). */
+        /** The public surface ({@code /v1/agents/**}). （/v1/agents/ 配下の公開インターフェース。） */
         PUBLIC,
-        /** The WebShell surface ({@code /api/agent/web-shell/v1/**}). */
+        /** The WebShell surface ({@code /api/agent/web-shell/v1/**}).
+         * /api/agent/web-shell/v1/ 配下の WebShell インターフェース。
+         */
         WEBSHELL,
-        /** The internal writer surface ({@code /internal/**}). */
+        /** The internal writer surface ({@code /internal/**}). （/internal/ 配下の内部書き込み用インターフェース。） */
         INTERNAL
     }
 
@@ -921,6 +958,10 @@ public enum SurfaceRegistry {
      * public and WebShell twins of one capability share its id; the
      * dual-purpose {@code POST /v1/agents/sessions/{sessionId}/events} route
      * carries both {@link #TURN_SUBMIT} and {@link #TURN_CANCEL}.
+     *
+     * ルートの受け入れ規則を共通に扱うための機能 ID。同じ機能の公開版と WebShell 版は ID
+     * を共有する。二つの用途を持つ POST /v1/agents/sessions/{sessionId}/events は TURN_SUBMIT と
+     * TURN_CANCEL の両方に属する。
      */
     public enum Capability {
         SIDE_QUERY_CREATE, SIDE_QUERY_LIST, SIDE_QUERY_CONTEXT, SIDE_QUERY_GET, SIDE_QUERY_CANCEL, SIDE_QUERY_STREAM,
@@ -1065,13 +1106,22 @@ public enum SurfaceRegistry {
      * The admission rule class a route follows today. Each class names
      * today's rule as implemented and states its slice-C destination; the
      * acceptance suite walks these classes to build its probe matrix.
+     *
+     * ルートが現在従う受け入れ規則のクラス。各クラスは実装済みの規則とスライス C での移行先を示す。
+     * 受け入れテストはこれらのクラスを列挙して検査項目を組み立てる。
      */
     public enum RuleClass {
-        /** Current execution authority; busy Turns and Runtime placement do not apply. */
+        /** Current execution authority; busy Turns and Runtime placement do not apply.
+         * 現在の実行権限を確認する。実行中の Turn の有無と Runtime の配置は判定対象外である。
+         */
         SIDE_QUERY_OPERATOR,
-        /** Current Session visibility and exact actor-private query ownership. */
+        /** Current Session visibility and exact actor-private query ownership.
+         * 現在の Session の可視性と、アクター専用の問い合わせの所有者が厳密に一致することを確認する。
+         */
         SIDE_QUERY_ACTOR,
-        /** Query-scoped claim, boot and generation; never a Session writer grant. */
+        /** Query-scoped claim, boot and generation; never a Session writer grant.
+         * 取得権、起動、世代はいずれも問い合わせの範囲に限定され、Session の書き込み権限は与えない。
+         */
         INTERNAL_SIDE_QUERY,
         /**
          * Client files registration and teardown: the read grant ({@code 404
@@ -1081,6 +1131,12 @@ public enum SurfaceRegistry {
          * deployment opt-in is off is a service-layer flag check
          * ({@code requireEnabled}), not an admission arm of this rule class, so
          * the anonymous admission probes never reach it.
+         *
+         * クライアントファイルの登録と終了処理には読み取り権限が必要であり、なければ 404
+         * session_not_found を返す。さらに紐付け先である ACTIVE の Workspace で現在の実行権限が必要で
+         * あり、なければ 403 client_files_execution_forbidden を返す。デプロイで機能が無効な場合の 503
+         * client_files_disabled はサービス層の requireEnabled が返す。これはこの規則クラスの受け入れ分岐
+         * ではなく、匿名の受け入れテストが到達することはない。
          */
         CLIENT_FILES_OPERATOR,
         /**
@@ -1090,6 +1146,11 @@ public enum SurfaceRegistry {
          * {@code 409 client_files_generation_conflict} for a stale
          * generation). The status read answers an absent binding with an
          * empty 200.
+         *
+         * クライアントファイルの読み取りとブラウザーからのアップリンクでは、読み取り権限に続いて登録した
+         * アクター自身の有効なバインディングを確認する。別アクターまたは閉じたバインディングには 404
+         * client_files_not_found、古い世代には 409 client_files_generation_conflict を返す。
+         * 状態の照会でバインディングがない場合は空の 200 を返す。
          */
         CLIENT_FILES_ACTOR,
         /**
@@ -1098,22 +1159,39 @@ public enum SurfaceRegistry {
          * client_files_credential_invalid} without it). On a dedicated
          * internal listener the routing filter answers a public-connector
          * caller {@code 404}.
+         *
+         * Runtime 向けの MCP 経路ではアクターを使わず、登録時に発行した Session リレーの認証情報で
+         * 受け入れを判定する。これがなければ 403 client_files_credential_invalid を返す。
+         * 専用の内部リスナーを使う構成では、公開コネクターからの呼び出しにルーティングフィルターが 404
+         * を返す。
          */
         INTERNAL_CLIENT_FILES,
         /**
          * The Harness work poll and its request replies: no actor or tenant; the
          * Harness bearer token (with the capability digest and features for a poll)
          * is the only admission ({@code 403 harness_work_poller_refused} without it).
+         *
+         * Harness の作業ポーリングとそのリクエストへの応答は、アクターやテナントを使わず Harness の
+         * Bearer トークンで受け入れを判定する。ポーリングには機能ダイジェストと対応機能も必要で、
+         * 要件を満たさない場合は 403 harness_work_poller_refused を返す。
          */
         INTERNAL_HARNESS_WORK,
-        /** Authenticated tenant actor, restricted to that actor's personal Store. */
+        /** Authenticated tenant actor, restricted to that actor's personal Store.
+         * 認証済みテナントアクターに、自身の個人用 Store の範囲だけを許可する。
+         */
         PERSONAL_MEMORY,
         SESSION_WORKTREE,
-        /** Trusted actor with a read grant on the persisted Workspace; operation reads also retain actor ownership. */
+        /** Trusted actor with a read grant on the persisted Workspace; operation reads also retain actor ownership.
+         * 永続化された Workspace の読み取り権限を持つ信頼済みアクター。操作の読み取りではアクター
+         * による所有も引き続き確認する。
+         */
         SESSION_EXTENSION_READER,
         SESSION_EXTENSION_OPERATOR,
         WORKSPACE_EXTENSION_READER,
-        /** ACTIVE Workspace operator plus the explicit extension publication deployment allowlist. */
+        /** ACTIVE Workspace operator plus the explicit extension publication deployment allowlist.
+         * ACTIVE な Workspace のオペレーターであることに加え、デプロイの拡張公開許可リストに明示的に含
+         * まれることを要する。
+         */
         WORKSPACE_EXTENSION_OPERATOR,
         /**
          * Bound-Session creation: a trusted actor ({@code 401
@@ -1124,6 +1202,12 @@ public enum SurfaceRegistry {
          * legacy arm — the same route with no Workspace selection, the
          * design's {@code legacy_create} — admits any tenant caller,
          * actor or not.
+         *
+         * 紐付け済み Session の作成には信頼済みアクターが必要で、なければ 401 actor_required を返す。
+         * Workspace で READER 未満なら 404 workspace_not_found、OPERATOR 未満なら 403
+         * workspace_forbidden、Workspace が ACTIVE 以外なら 409 workspace_unavailable を返す。
+         * すべて満たせば受け入れる。同じルートで Workspace を選択しない旧形式（設計の legacy_create）
+         * は、アクターの有無にかかわらずテナントの呼び出し元を受け入れる。
          */
         WORKSPACE_CREATE,
         /**
@@ -1135,6 +1219,12 @@ public enum SurfaceRegistry {
          * the same predicate as a filter: they answer any tenant caller
          * with the rows that caller may read. The legacy arm (the design's
          * {@code legacy_tenant}) admits every tenant caller.
+         *
+         * Session とその記録（イベント、項目、ターン、タスク、Action、カタログの JSON と SSE）の読み取り
+         * には紐付け先 Workspace の読み取り権限が必要である。権限がなければ 404 session_not_found
+         * を返す。このクラスが #12867 の 404-below-read 契約を担う。二つの Session 一覧は同じ条件で行を
+         * 絞り込み、どのテナント呼び出し元にもその主体が読める行だけを返す。旧形式の legacy_tenant
+         * はそのテナントのすべての呼び出し元を受け入れる。
          */
         READER,
         /**
@@ -1143,12 +1233,19 @@ public enum SurfaceRegistry {
          * ({@code 401 actor_required} without one) and answers {@code 404
          * artifact_not_found} when the Session is not a live bound one or
          * the deployment's artifact reads are off.
+         *
+         * ツール結果と成果物メタデータのルートは READER と同様だが、旧形式でも信頼済みアクターを必須と
+         * し、なければ 401 actor_required を返す。Session が存続中かつ紐付け済みという条件を満たさない
+         * 場合や、デプロイで成果物の読み取りが無効な場合は 404 artifact_not_found を返す。
          */
         READER_ACTOR,
         /**
          * Artifact byte reads: {@link #READER_ACTOR} plus the deployment
          * content policy — with the policy off the readable actor gets
          * {@code 403 artifact_content_forbidden}.
+         *
+         * 成果物のバイト列の読み取りには READER_ACTOR に加えてデプロイのコンテンツポリシーを適用する。
+         * ポリシーが無効なら、読み取り権限を持つアクターにも 403 artifact_content_forbidden を返す。
          */
         READER_ACTOR_POLICY,
         /**
@@ -1159,6 +1256,12 @@ public enum SurfaceRegistry {
          * current binding and owner-only visibility, and the deployment
          * artifact gate answers {@code 404 artifact_not_found} when reads
          * are off. No legacy arm: unbound Sessions never list.
+         *
+         * Workspace 全体の成果物メタデータには信頼済みアクターが必要で、なければ 401 actor_required
+         * を返す。Workspace の READER 権限がなければ、未知の Workspace を含め 404 workspace_not_found
+         * を返す。ページ内の各行を Session の現在のバインディングと所有者限定の可視性で絞り込む。
+         * デプロイで読み取りを無効にしていれば成果物ゲートが 404 artifact_not_found を返す。
+         * 旧形式の分岐はなく、紐付けのない Session は一覧に出ない。
          */
         WORKSPACE_ARTIFACT,
         /**
@@ -1189,6 +1292,23 @@ public enum SurfaceRegistry {
          * submitter family is tenant-wide, respond stays owner-gated plus
          * the tenant-wide ownerless fall-through for unbound Sessions,
          * and cwd has no legacy arm ({@code 400 unsupported_feature}).
+         *
+         * OPERATOR の操作群。Turn の送信・キャンセル、改名、cwd 変更の呼び出し元には、紐付け先
+         * Workspace で OPERATOR 以上が必要である。従来の対象条件（デプロイでファイル機能を有効にし、
+         * 固定された実行プロファイルを使う、存続中・ACTIVE・未削除の qwen-code Session）も適用する。
+         * 作成者に基づく実行条件では、Registry とバインディングが正確に対応して ACTIVE のままであり、
+         * 作成コマンドのアクターが OPERATOR 以上であることを確認する。これは受動的な接続について実行権限
+         * 側で再検証する範囲である。キャンセルの受け入れはロールと対象条件によって決まり、
+         * 配送には受け入れ済みの接続を再利用し、権限を再確認しない。Action への応答は OPERATOR
+         * 以上または記録された Session 所有者に許可する。送信元に関する対象条件は適用せず、
+         * 読み取り権限、ACTIVE の Session（それ以外は 409 session_inactive）、保留中の Action
+         * を確認する。紐付け済みの場合は、どの分岐で受け入れても作成者に基づく実行条件を追加で確認する。
+         * 読み取り権限未満には 404 session_not_found、読み取れても OPERATOR 未満なら Session 操作で 403
+         * session_operation_forbidden、応答で 403 action_forbidden を返す。OPERATOR でも対象条件または
+         * 作成者に基づく条件を満たさなければ操作群の 409 workspace_unavailable を保つ。cwd には信頼済み
+         * アクターも必要で、なければ 401 actor_required を返す。送信系操作の旧形式はテナント全体に適用
+         * する。応答は所有者に限定しつつ、所有者のいない未紐付け Session ではテナント全体に許可する従来
+         * の分岐がある。cwd に旧形式はない（400 unsupported_feature）。
          */
         OPERATOR,
         /**
@@ -1202,6 +1322,14 @@ public enum SurfaceRegistry {
          * session_not_active}, {@code task_action_unavailable} or {@code
          * session_operation_active}). The legacy arm admits every caller
          * that can read the Session.
+         *
+         * タスクのキャンセル（H4f）ではまず読み取り権限を確認し、なければ 404 session_not_found を返す。
+         * 該当タスクがなければ 404 task_not_found、紐付け先 Workspace で OPERATOR 未満なら 403
+         * task_forbidden を返す。配送が行うのは親自身のジャーナルへの停止要求の記録だけで、新しい作業を
+         * 実行しないため、対象の形式や作成者に基づく実行条件は課さない。受け入れられた呼び出し元には、
+         * このルート独自の新規要求の検査（409 session_not_active、task_action_unavailable、
+         * session_operation_active）を適用する。旧形式では Session を読める呼び出し元をすべて
+         * 受け入れる。
          */
         TASK_OPERATOR,
         /**
@@ -1214,6 +1342,13 @@ public enum SurfaceRegistry {
          * grant: {@code 404
          * session_not_found}; a readable non-owner gets {@code 403
          * session_operation_forbidden}. The legacy arm is tenant-wide.
+         *
+         * ライフサイクル操作群（クローズ、アーカイブ、アーカイブ解除、削除。設計 D4 の OWNER）は、
+         * 読み取り権限を現在持つ Session の記録上の所有者に許可する。所有者は owner_actor_key で示す。
+         * 所有者レコードがなければ作成コマンドのアクターを使い、H4b の子 Session では連鎖処理用の合成
+         * アクターを登録する。コマンドのない V40 より前の行では作成者を使う。Workspace の読み取り権限
+         * 未満なら 404 session_not_found、読めるが所有者でなければ 403 session_operation_forbidden
+         * を返す。旧形式の分岐はテナント全体に適用する。
          */
         OWNER,
         /**
@@ -1221,12 +1356,20 @@ public enum SurfaceRegistry {
          * ({@code 401 actor_required} without one) and the answers are
          * filtered to the Workspaces the caller may read, so an ungranted
          * Workspace is invisible.
+         *
+         * Workspace の一覧と読み取りには信頼済みアクターを要求し、なければ 401 actor_required を返す。
+         * 呼び出し元が読み取り可能な Workspace だけに結果を絞り、権限のない Workspace は見えない。
          */
         WORKSPACE_DISCOVERY,
-        /** A trusted actor allocates an empty root, or selects an existing directory with source ROOT ownership. */
+        /** A trusted actor allocates an empty root, or selects an existing directory with source ROOT ownership.
+         * 信頼済みアクターが空のルートを割り当てるか、元の所有権が ROOT の既存ディレクトリを選択する。
+         */
         WORKSPACE_ALLOCATION,
         WORKSPACE_FILES,
-        /** A trusted tenant actor may inspect effective creation policy for a tenant Agent. */
+        /** A trusted tenant actor may inspect effective creation policy for a tenant Agent.
+         * テナントの信頼済みアクターは、そのテナントの Agent に実際に適用される作成ポリシーを照会
+         * できる。
+         */
         SESSION_OPTIONS,
         /**
          * SSH node discovery and fresh directory registration require a
@@ -1239,6 +1382,13 @@ public enum SurfaceRegistry {
          * retained create key replays only for its original actor before
          * checking current node admission. No Workspace role substitutes
          * for the node grant.
+         *
+         * SSH ノードの検出と新しいディレクトリの登録には信頼済みアクターが必要で、なければ 401
+         * actor_required を返す。カタログは管理者が設定したノードを、テナントとアクターに厳密に対応する
+         * 権限で絞り込む。ノード権限がなければ確認と新規登録は 403 runtime_node_forbidden になる。
+         * 登録機能が無効ならカタログは空で未対応を示し、確認と新規作成は 404 ssh_runtime_disabled
+         * を返す。既存の作成キーに対応する結果は、現在のノード受け入れ条件を確認する前に当初のアクターに
+         * だけ再生する。Workspace のロールでノード権限を代替することはできない。
          */
         RUNTIME_NODE_ACCESS,
         /**
@@ -1248,12 +1398,20 @@ public enum SurfaceRegistry {
          * unknown operation or another actor, regardless of Workspace
          * role. The original actor may query while new registration is
          * disabled, including terminal blocked registrations.
+         *
+         * Workspace の登録操作は、受け入れ時のテナントとアクターに厳密に属する。アクターがなければ 401
+         * actor_required、操作が未知または別アクターのものなら Workspace ロールにかかわらず 404
+         * operation_not_found を返す。新規登録が無効な間でも元のアクターは照会でき、終端のブロック状態に
+         * 達した登録も対象になる。
          */
         WORKSPACE_REGISTRATION_OWNER,
         /**
          * Tenant-scoped agent definitions: any caller of the tenant may
          * create, read and revise; no actor and no Workspace grant is
          * involved today.
+         *
+         * テナント単位のエージェント定義は、そのテナントのどの呼び出し元も作成・読み取り・改訂ができる。
+         * 現行の規則ではアクターや Workspace 権限は関与しない。
          */
         TENANT_SCOPED,
         /**
@@ -1271,6 +1429,15 @@ public enum SurfaceRegistry {
          * lands as a {@code 400} ({@code 404} on the operation-status
          * read). On a dedicated internal listener the routing filter
          * answers a public-connector caller {@code 404}.
+         *
+         * 内部の Session ストアとツール公開ルートは、アクターの代わりに専用の認証情報を使う。Session
+         * ストアの 9 ルートに加え、公開側の finished、admissions/prepare、receipts/verify、
+         * receipts/commit、range は Session 単位の書き込み HMAC を確認し、トークン不正なら 403
+         * writer_credential_invalid を返す。公開データと操作の 7 ルートは公開トークンと操作 ID
+         * で認証し、書き込み HMAC を受け取らない。grants、および本体の解析またはスコープが不正な
+         * receipts/commit では、ペイロード解析と公開スコープの検証が認証情報の確認に先立つため、
+         * 拒否応答は 400（操作状態の読み取りでは 404）になる。専用の内部リスナーを使う構成では、
+         * 公開コネクターからの呼び出しにルーティングフィルターが 404 を返す。
          */
         INTERNAL_WRITER,
         /**
@@ -1284,6 +1451,14 @@ public enum SurfaceRegistry {
          * channel_not_found}). The PR-watch binding writes validate the
          * target Session against the channel instance's Workspace inside
          * the service; injection forces the bound Session as its target.
+         *
+         * 信頼済みチャネルアダプターのインターフェース。アクターやリクエストごとの個別認証情報は使わず、
+         * アダプターの信頼境界は qwen.managed-agent.channels.enabled のもとで分離した内部リスナーに配置
+         * することによって成立する。個々のリクエストではテナントヘッダーを確認し、なければ 400
+         * invalid_tenant、別テナントの主体なら 403 actor_scope_mismatch を返す。最初のドメイン検査は
+         * チャネルの確認で、存在しなければ 404 channel_not_found になる。PR 監視のバインディング書き込み
+         * は、対象 Session をチャネルインスタンスの Workspace とサービス内で照合する。
+         * 注入先には必ず紐付け済み Session を使う。
          */
         INTERNAL_CHANNEL_ADAPTER,
         INTERNAL_OPERATOR

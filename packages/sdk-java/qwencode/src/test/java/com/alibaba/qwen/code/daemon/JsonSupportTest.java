@@ -69,6 +69,11 @@ class JsonSupportTest {
      * daemon pins with `sha256(JSON.stringify(prompt))`). Digest call sites
      * hash and re-present this output to themselves, so only golden vectors
      * like these can catch a drift between the two languages.
+     *
+     * encode の正解データ。各期待文字列は同じ値を Node の JSON.stringify に渡して得た。
+     * これはデーモンが sha256(JSON.stringify(prompt)) でダイジェストを決める際の入力である。
+     * ダイジェストを使うコードは自分が生成した出力をハッシュし、自分自身に提示して
+     * 確認するので、2 言語間のずれを検出できるのはこのような既知の正解データだけである。
      */
     @Test
     void encodeRendersDoublesTheEcmaScriptWay() {
@@ -103,6 +108,11 @@ class JsonSupportTest {
      * in insertion order; the daemon re-stringifies a parsed body that way,
      * so the encoder must too. Expected strings are Node's output for an
      * object built with these keys in this order.
+     *
+     * JSON.stringify は配列インデックスとして扱えるキーを先に昇順で
+     * 書き、残りは挿入順で書く。デーモンは解析した本文をこの順序で
+     * 再度シリアライズするため、エンコーダーも同じ順にする。期待文字列は、
+     * これらのキーをこの順序で挿入したオブジェクトに対する Node の出力である。
      */
     @Test
     void encodeOrdersKeysAsJsonStringifyDoes() {
@@ -135,12 +145,17 @@ class JsonSupportTest {
                 JsonSupport.encode(9007199254740992L));
         // JSON.stringify(9223372036854775807) — ECMAScript only holds the
         // double, so the integer rounds to its nearest representable value.
+        // JSON.stringify(9223372036854775807) の場合、ECMAScript が保持するのは
+        // 倍精度浮動小数点数だけなので、この整数は最も近い表現可能な値に丸められる。
         assertEquals("9223372036854776000",
                 JsonSupport.encode(Long.MAX_VALUE));
         // The same double the script side reads for in-range values: never
         // a longValue() view of the low 64 bits. Long.MIN_VALUE defeats
         // Math.abs, and a BigInteger at or past 2^63 sign-flips or
         // truncates under longValue().
+        // 表現範囲内の値ではスクリプト側が読むものと同じ double を使う。longValue() で
+        // 下位 64 ビットだけを読むと正しくない。Math.abs は Long.MIN_VALUE の絶対値を表せず、
+        // 2^63 以上の BigInteger に longValue() を使うと符号が反転したり上位ビットが切り捨てられたりする。
         assertEquals("-9223372036854776000",
                 JsonSupport.encode(Long.MIN_VALUE));
         assertEquals("9223372036854776000",
@@ -159,6 +174,8 @@ class JsonSupportTest {
         // The parser hands fractions over as BigDecimal; the script peer
         // holds only the double, so exact digits beyond it never match
         // JSON.stringify.
+        // パーサーは小数を BigDecimal で渡すが、スクリプト側が保持するのは double だけ
+        // である。その精度を超えた桁をそのまま出力しても JSON.stringify とは一致しない。
         assertEquals("12345678901234567000",
                 JsonSupport.encode(new BigDecimal("12345678901234567890.5")));
         assertEquals("0", JsonSupport.encode(new BigDecimal("1E-400")));
@@ -173,6 +190,11 @@ class JsonSupportTest {
      * or type carried one, the output is the shortest digits of the double
      * the script side holds — never the literal's own digits, and never a
      * refusal (Node: JSON.stringify(Number("3E-324")) is "5e-324").
+     *
+     * JSON.stringify は非正規化数も通常の double と同じように扱う。どの
+     * リテラルや型から得た値でも、スクリプト側で保持する double を表す最短の
+     * 数字列を出力する。リテラル自身の桁を採用することも、値を拒否することもない。
+     * Node で文字列「3E-324」を数値にしてからシリアライズすると「5e-324」になる。
      */
     @Test
     void encodeRendersSubnormalsAsTheShortestDigitsOfTheirDouble() {
@@ -196,6 +218,11 @@ class JsonSupportTest {
      * (8.5834334893786225E18 where the shortest form is
      * 8.583433489378622E18), so the encoder must not lean on it. Expected
      * strings are Node's JSON.stringify of the same double.
+     *
+     * 元の double に戻る最短表現に 17 桁すべてが必要な値を扱う。JDK 11～18 の
+     * Double.toString は、一部の値で余分な桁を出す（最短形が 8.583433489378622E18 の
+     * ところを 8.5834334893786225E18 とする）。このためエンコーダーはこれに依存できない。
+     * 期待文字列は同じ double を Node の JSON.stringify に渡した結果である。
      */
     @Test
     void encodeRendersDigitsIndependentlyOfTheJdk() {
@@ -220,6 +247,12 @@ class JsonSupportTest {
      * each notation band, and uniform bit patterns — regenerate it with
      * canonical-doubles.mjs beside it. Each double is checked as a Double
      * and as the BigDecimal a parser would hand over for that text.
+     *
+     * 生成した正解データ canonical-doubles.txt には、各二進指数区間の境界にある 2 の累乗と
+     * 直下の隣接値（丸め幅が左右で非対称になる箇所）、無作為に選んだ非正規化数、各表記区間の
+     * 無作為な値、一様分布のビットパターンについて、JSON.stringify の出力を収録する。
+     * 同じディレクトリの canonical-doubles.mjs で再生成できる。各 double を Double として
+     * も、その文字列表現をパーサーから受け取る場合の BigDecimal としても検証する。
      */
     @Test
     void encodeMatchesJsonStringifyOverTheGeneratedOracle() throws Exception {
@@ -269,6 +302,10 @@ class JsonSupportTest {
         // well-formed stringify), never the raw char the UTF-8 digest step
         // would destroy. The cast mints the surrogate without a source
         // escape, keeping this file itself pure UTF-8.
+        // 単独のサロゲート U+D800 に対し、JSON.stringify は ES2019 の整形式の
+        // 出力規則に従い、エスケープ表記を返す。UTF-8 でダイジェストを計算する
+        // 際に失われる生の文字は出さない。キャストでサロゲートを生成して
+        // ソース中のエスケープを避け、このファイル自体を正しい UTF-8 に保つ。
         assertEquals("\"\\ud800\"",
                 JsonSupport.encode(String.valueOf((char) 0xd800)));
         assertEquals("\"\\udfff\"",
@@ -279,6 +316,8 @@ class JsonSupportTest {
                 JsonSupport.encode("new\nline\t\b\f\r\\\""));
         assertEquals("\"café 中 😀\"", JsonSupport.encode("café 中 😀"));
         // C0 controls without a short escape take lowercase \\u00xx.
+        // 短いエスケープ表記のない C0 制御文字は、小文字の 16 進数字を
+        // 使い、バックスラッシュに u00xx を続けた形で表す。
         assertEquals("\"\\u0001\\u001f\\u000b\"",
                 JsonSupport.encode(String.valueOf(new char[] {1, 0x1f, 0x0b})));
     }
@@ -298,6 +337,7 @@ class JsonSupportTest {
     }
 
     /** A bean, the shape fastjson2 renders by its getters. */
+    // fastjson2 がゲッターを使って各プロパティを出力する Bean。
     public static final class ChannelPolicy {
         private final String privatePolicy;
         private final List<String> allowedUsers;
@@ -340,6 +380,12 @@ class JsonSupportTest {
      * it. They still encode — the same JSON fastjson2 produced, canonicalized
      * (`1.0E-7` → `1e-7`, the lone surrogate escaped) — instead of throwing
      * and turning every inbound channel event into a 400.
+     *
+     * リクエスト本文には契約で定義した値以外のものもある。チャネルの submit_input の
+     * ポリシーは、ストアの列を読み取った Jackson のツリーのまま本文に入る。このエンコーダーに
+     * 置き換わるまでは fastjson2 がそれらの値をすべてシリアライズしていた。今も同じ JSON を
+     * 正規化して出力できる（1.0E-7 を 1e-7 とし、単独のサロゲートはエスケープする）。
+     * エンコード時に例外が発生してチャネルの受信イベントがすべて 400 になることを防ぐ。
      */
     @Test
     void encodeRendersNonContractValuesAsFastjsonDidThenCanonicalizes() {

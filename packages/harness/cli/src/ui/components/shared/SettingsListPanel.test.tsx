@@ -69,6 +69,7 @@ const createMockItems = (count = 4): SettingsDialogItem[] => {
   ];
 
   // If count is larger than our base mock items, generate dynamic ones
+  // 件数がモックの基本項目数を超える場合は、追加の項目を動的に作る。
   if (count > items.length) {
     for (let i = items.length; i < count; i++) {
       items.push({
@@ -133,6 +134,8 @@ describe('SettingsListPanel', () => {
 
       // Seeded on mount: a caller rendering its own footer needs the key on the
       // first frame, or the footer pops in a tick late.
+      // マウント時に初期値を設定する。
+      // 独自のフッターを描画する呼び出し側は最初のフレームからキーを必要とし、遅れると 1 ティック後にフッターが現れる。
       await waitFor(() => {
         expect(onActiveKeyChange).toHaveBeenCalledWith(items[0].key);
       });
@@ -148,6 +151,8 @@ describe('SettingsListPanel', () => {
 
       // Cleared on unmount, so a parent switching tabs doesn't keep describing
       // the outgoing panel's row.
+      // アンマウント時に消去する。
+      // 親でタブを切り替えた後に、以前のパネルの行の説明が残るのを防ぐ。
       onActiveKeyChange.mockClear();
       unmount();
       expect(onActiveKeyChange).toHaveBeenCalledWith(undefined);
@@ -157,6 +162,9 @@ describe('SettingsListPanel', () => {
       const onActiveKeyChange = vi.fn();
       // Fresh objects, same keys — the shape a caller that builds items during
       // render produces on every frame. Firing on identity would loop forever.
+      // オブジェクトは新しいがキーは同じ。
+      // 描画のたびに呼び出し側で項目を組み立てるとこの状態になる。
+      // オブジェクトの参照が変わるたびに発火させれば、無限ループになる。
       const { rerender, waitUntilReady, unmount } = await renderDialog({
         items: createMockItems(),
         onActiveKeyChange,
@@ -324,6 +332,7 @@ describe('SettingsListPanel', () => {
         stdin.write(TerminalKeys.ESCAPE);
       });
       // Escape key has a 50ms timeout in KeypressContext, so we need to wrap waitUntilReady in act
+      // KeypressContext は Escape キーの判別に 50 ミリ秒待つので、waitUntilReady を act で囲む。
       await act(async () => {
         await waitUntilReady();
       });
@@ -339,19 +348,23 @@ describe('SettingsListPanel', () => {
         await renderDialog();
 
       // Initially first item is active (indicated by bullet point)
+      // 初めは先頭の項目が選択され、箇条書きの印が付く。
       const initialFrame = lastFrame();
       expect(initialFrame).toContain('Boolean Setting');
 
       // Press down arrow
+      // 下矢印を押す。
       await act(async () => {
         stdin.write(TerminalKeys.DOWN_ARROW);
       });
       await waitUntilReady();
 
       // Navigation should move to next item
+      // 次の項目に移動すること。
       await waitFor(() => {
         const frame = lastFrame();
         // The active indicator should now be on a different row
+        // 現在の行を示す印が別の行に移ること。
         expect(frame).toContain('String Setting');
       });
       unmount();
@@ -361,6 +374,7 @@ describe('SettingsListPanel', () => {
       const { stdin, waitUntilReady, unmount } = await renderDialog();
 
       // Press down then up
+      // 下矢印に続いて上矢印を押す。
       await act(async () => {
         stdin.write(TerminalKeys.DOWN_ARROW);
       });
@@ -372,18 +386,21 @@ describe('SettingsListPanel', () => {
       await waitUntilReady();
 
       // Should be back at first item
+      // 先頭の項目に戻ること。
       await waitFor(() => {
         // First item should be active again
+        // 再び先頭の項目が選択中になること。
         expect(mockOnClose).not.toHaveBeenCalled();
       });
       unmount();
     });
 
     it('should wrap around when navigating past last item', async () => {
-      const items = createMockItems(2); // Only 2 items
+      const items = createMockItems(2); // Only 2 items（項目は 2 件だけ。）
       const { stdin, waitUntilReady, unmount } = await renderDialog({ items });
 
       // Press down twice to go past the last item
+      // 下矢印を 2 回押して最後の項目を通り過ぎる。
       await act(async () => {
         stdin.write(TerminalKeys.DOWN_ARROW);
       });
@@ -394,6 +411,7 @@ describe('SettingsListPanel', () => {
       await waitUntilReady();
 
       // Should wrap to first item - verify no crash
+      // 先頭の項目に戻り、異常終了しないことを確認する。
       await waitFor(() => {
         expect(mockOnClose).not.toHaveBeenCalled();
       });
@@ -404,12 +422,14 @@ describe('SettingsListPanel', () => {
       const { stdin, waitUntilReady, unmount } = await renderDialog();
 
       // Press up at first item
+      // 先頭の項目で上矢印を押す。
       await act(async () => {
         stdin.write(TerminalKeys.UP_ARROW);
       });
       await waitUntilReady();
 
       // Should wrap to last item - verify no crash
+      // 最後の項目に移り、異常終了しないことを確認する。
       await waitFor(() => {
         expect(mockOnClose).not.toHaveBeenCalled();
       });
@@ -421,6 +441,9 @@ describe('SettingsListPanel', () => {
     // TODO(pre-existing): rerender produces garbled terminal output in test
     // environment. Needs a fix in the test infrastructure (double-act wrapping
     // or terminal buffer clearing on rerender).
+    // 既存の TODO。
+    // テスト環境で再描画すると端末出力が崩れる。
+    // テスト基盤で act を二重に適用するか、再描画時に端末バッファを消去するなどの修正が必要。
     it.todo(
       'should preserve focus on the active item if it remains in the filtered list',
     );
@@ -433,6 +456,7 @@ describe('SettingsListPanel', () => {
       });
 
       // Move focus down to item 2 ("Number Setting")
+      // フォーカスを次の項目 2（「Number Setting」）に移す。
       await act(async () => {
         stdin.write(TerminalKeys.DOWN_ARROW);
       });
@@ -445,6 +469,8 @@ describe('SettingsListPanel', () => {
       // Rerender with a filtered list that EXCLUDES "Number Setting".
       // Use a delay instead of waitUntilReady/waitFor(lastFrame) — rerender
       // causes xterm/Ink frame mismatch (see TODO comment above).
+      // 「Number Setting」を除外した一覧で再描画する。
+      // 上の TODO のとおり、再描画により xterm と Ink のフレームがずれるため、waitUntilReady や waitFor(lastFrame) の代わりに時間を置く。
       const filteredItems = [items[0], items[1]];
       await act(async () => {
         rerender(
@@ -465,6 +491,8 @@ describe('SettingsListPanel', () => {
       });
 
       // Press Enter. Since focus reset to index 0 ("Boolean Setting"), it should toggle.
+      // Enter を押す。
+      // フォーカスはインデックス 0（「Boolean Setting」）に戻ったので、その値が切り替わること。
       await act(async () => {
         stdin.write(TerminalKeys.ENTER);
       });
@@ -484,6 +512,7 @@ describe('SettingsListPanel', () => {
       const { stdin, waitUntilReady, unmount } = await renderDialog();
 
       // Press Enter on first item (boolean)
+      // 先頭の項目（真偽値）で Enter を押す。
       await act(async () => {
         stdin.write(TerminalKeys.ENTER);
       });
@@ -501,12 +530,14 @@ describe('SettingsListPanel', () => {
     it('should call onItemToggle for enum items on Enter', async () => {
       const items = createMockItems(4);
       // Move enum to first position
+      // 列挙型の項目を先頭に移す。
       const enumItem = items.find((i) => i.type === 'enum')!;
       const { stdin, waitUntilReady, unmount } = await renderDialog({
         items: [enumItem],
       });
 
       // Press Enter on enum item
+      // 列挙型の項目で Enter を押す。
       await act(async () => {
         stdin.write(TerminalKeys.ENTER);
       });
@@ -529,15 +560,19 @@ describe('SettingsListPanel', () => {
       });
 
       // Press Enter to start editing
+      // Enter を押して編集を始める。
       await act(async () => {
         stdin.write(TerminalKeys.ENTER);
       });
       await waitUntilReady();
 
       // Should show the edit buffer with cursor
+      // 編集バッファとカーソルが表示されること。
       await waitFor(() => {
         const frame = lastFrame();
         // In edit mode, the value should be displayed (possibly with cursor)
+        // 編集モードでは値が表示されること。
+        // カーソルが付く場合がある。
         expect(frame).toContain('test-value');
       });
       unmount();
@@ -551,12 +586,14 @@ describe('SettingsListPanel', () => {
       });
 
       // Press Enter to start editing
+      // Enter を押して編集を始める。
       await act(async () => {
         stdin.write(TerminalKeys.ENTER);
       });
       await waitUntilReady();
 
       // Should show the edit buffer
+      // 編集バッファが表示されること。
       await waitFor(() => {
         const frame = lastFrame();
         expect(frame).toContain('42');
@@ -568,6 +605,7 @@ describe('SettingsListPanel', () => {
       const { stdin, waitUntilReady, unmount } = await renderDialog();
 
       // Press Ctrl+L to reset
+      // Ctrl+L を押してリセットする。
       await act(async () => {
         stdin.write(TerminalKeys.CTRL_L);
       });
@@ -599,12 +637,14 @@ describe('SettingsListPanel', () => {
       });
 
       // Enter edit mode
+      // 編集モードに入る。
       await act(async () => {
         stdin.write(TerminalKeys.ENTER);
       });
       await waitUntilReady();
 
       // Commit immediately
+      // すぐに確定する。
       await act(async () => {
         stdin.write(TerminalKeys.ENTER);
       });
@@ -627,6 +667,7 @@ describe('SettingsListPanel', () => {
       });
 
       // Enter edit mode
+      // 編集モードに入る。
       await act(async () => {
         stdin.write(TerminalKeys.ENTER);
       });
@@ -634,6 +675,8 @@ describe('SettingsListPanel', () => {
 
       // Type some characters — use delay instead of waitUntilReady because
       // TextInput cursor ANSI sequences cause xterm/Ink frame mismatch.
+      // 数文字入力する。
+      // TextInput のカーソル用 ANSI シーケンスで xterm と Ink のフレームがずれるため、waitUntilReady の代わりに時間を置く。
       await act(async () => {
         stdin.write('x');
       });
@@ -642,6 +685,7 @@ describe('SettingsListPanel', () => {
       });
 
       // Commit with Enter
+      // Enter で確定する。
       await act(async () => {
         stdin.write(TerminalKeys.ENTER);
       });
@@ -722,16 +766,19 @@ describe('SettingsListPanel', () => {
       });
 
       // Enter edit mode
+      // 編集モードに入る。
       await act(async () => {
         stdin.write(TerminalKeys.ENTER);
       });
       await waitUntilReady();
 
       // Commit with Escape
+      // Escape で確定する。
       await act(async () => {
         stdin.write(TerminalKeys.ESCAPE);
       });
       // Escape key has a 50ms timeout in KeypressContext, so we need to wrap waitUntilReady in act
+      // KeypressContext は Escape キーの判別に 50 ミリ秒待つので、waitUntilReady を act で囲む。
       await act(async () => {
         await waitUntilReady();
       });
@@ -751,12 +798,14 @@ describe('SettingsListPanel', () => {
       });
 
       // Enter edit mode
+      // 編集モードに入る。
       await act(async () => {
         stdin.write(TerminalKeys.ENTER);
       });
       await waitUntilReady();
 
       // Press Down to commit and navigate
+      // 下矢印で確定して次の項目に移る。
       await act(async () => {
         stdin.write(TerminalKeys.DOWN_ARROW);
       });
@@ -777,21 +826,25 @@ describe('SettingsListPanel', () => {
       });
 
       // Navigate to second item
+      // 2 番目の項目に移る。
       await act(async () => {
         stdin.write(TerminalKeys.DOWN_ARROW);
       });
       await waitUntilReady();
 
       // Enter edit mode
+      // 編集モードに入る。
       await act(async () => {
         stdin.write(TerminalKeys.ENTER);
       });
       // In edit mode, TextInput cursor ANSI can cause frame mismatch.
+      // 編集モードでは、TextInput のカーソル用 ANSI シーケンスでフレームがずれることがある。
       await act(async () => {
         await new Promise((resolve) => setTimeout(resolve, 50));
       });
 
       // Press Up to commit and navigate
+      // 上矢印で確定し、前の項目に移る。
       await act(async () => {
         stdin.write(TerminalKeys.UP_ARROW);
       });
@@ -810,6 +863,7 @@ describe('SettingsListPanel', () => {
       });
 
       // Enter edit mode
+      // 編集モードに入る。
       await act(async () => {
         stdin.write(TerminalKeys.ENTER);
       });
@@ -817,6 +871,8 @@ describe('SettingsListPanel', () => {
 
       // Type numbers one at a time — use delay instead of waitUntilReady because
       // TextInput cursor ANSI sequences cause xterm/Ink frame mismatch.
+      // 数字を 1 文字ずつ入力する。
+      // TextInput のカーソル用 ANSI シーケンスで xterm と Ink のフレームがずれるため、waitUntilReady の代わりに時間を置く。
       for (const ch of ['1', '2', '3']) {
         await act(async () => {
           stdin.write(ch);
@@ -827,6 +883,7 @@ describe('SettingsListPanel', () => {
       }
 
       // Commit
+      // 確定
       await act(async () => {
         stdin.write(TerminalKeys.ENTER);
       });
@@ -850,6 +907,8 @@ describe('SettingsListPanel', () => {
 
       // Type a number directly (without Enter first) — use delay instead of
       // waitUntilReady because TextInput cursor ANSI sequences cause frame mismatch.
+      // 先に Enter を押さず、直接数値を入力する。
+      // TextInput のカーソル用 ANSI シーケンスでフレームがずれるため、waitUntilReady の代わりに時間を置く。
       await act(async () => {
         stdin.write('5');
       });
@@ -858,6 +917,7 @@ describe('SettingsListPanel', () => {
       });
 
       // Commit with Enter
+      // Enter で確定する。
       await act(async () => {
         stdin.write(TerminalKeys.ENTER);
       });
@@ -880,6 +940,7 @@ describe('SettingsListPanel', () => {
       });
 
       // Enter edit mode
+      // 編集モードに入る。
       await act(async () => {
         stdin.write(TerminalKeys.ENTER);
       });
@@ -887,6 +948,8 @@ describe('SettingsListPanel', () => {
 
       // Type 'j' and 'k' — use delay instead of waitUntilReady because
       // TextInput cursor ANSI sequences cause xterm/Ink frame mismatch.
+      // j と k を入力する。
+      // TextInput のカーソル用 ANSI シーケンスで xterm と Ink のフレームがずれるため、waitUntilReady の代わりに時間を置く。
       await act(async () => {
         stdin.write('j');
       });
@@ -902,15 +965,17 @@ describe('SettingsListPanel', () => {
       });
 
       // Commit with Enter
+      // Enter で確定する。
       await act(async () => {
         stdin.write(TerminalKeys.ENTER);
       });
 
       // j and k should be typed into the field
+      // j と k がフィールドに入力されること。
       await waitFor(() => {
         expect(mockOnEditCommit).toHaveBeenCalledWith(
           'string-setting',
-          'test-valuejk', // entered value + j and k
+          'test-valuejk', // entered value + j and k（入力済みの値に j と k が続く。）
           expect.objectContaining({ type: 'string' }),
         );
       });
@@ -998,6 +1063,7 @@ describe('SettingsListPanel', () => {
       await waitUntilReady();
 
       // The dialog stays open and the full list is back...
+      // ダイアログは開いたままで、一覧全体が再表示される。
       expect(mockOnClose).not.toHaveBeenCalled();
       await waitFor(() => {
         expect(lastFrame()).toContain('Boolean Setting');
@@ -1009,9 +1075,11 @@ describe('SettingsListPanel', () => {
 
       // ...and because typing never moved the anchor, the arrow returns to the
       // row that was focused before the filter, not to the filtered match.
+      // 入力中に基準位置は動いていないため、矢印は絞り込みで一致した行ではなく、絞り込み前にフォーカスがあった行に戻る。
       expect(lastFrame()).toContain('❯ Boolean Setting');
 
       // A second Escape closes, since the filter is no longer open.
+      // フィルターが閉じたので、二度目の Escape でダイアログが閉じる。
       await act(async () => {
         stdin.write(TerminalKeys.ESCAPE);
       });
@@ -1032,6 +1100,8 @@ describe('SettingsListPanel', () => {
       await waitUntilReady();
       // "Setting" matches every row, so the list is unchanged — only the
       // anchor's behavior is under test.
+      // 「Setting」はすべての行に一致するため一覧は変わらない。
+      // ここで検証するのは基準位置の動きだけ。
       await act(async () => {
         stdin.write('Setting');
       });
@@ -1040,6 +1110,7 @@ describe('SettingsListPanel', () => {
       });
 
       // Typing filtered without dragging the arrow anywhere.
+      // 入力によって一覧が絞り込まれても、選択の矢印は移動しなかった。
       expect(lastFrame()).toContain('❯ Boolean Setting');
       unmount();
     });
@@ -1069,6 +1140,7 @@ describe('SettingsListPanel', () => {
       await waitUntilReady();
 
       // Focus left the box; the filter did not leave with it.
+      // フォーカスが入力欄から外れても、フィルターは有効なまま。
       await waitFor(() => {
         expect(onSearchStateChange).toHaveBeenLastCalledWith({
           active: false,
@@ -1106,6 +1178,8 @@ describe('SettingsListPanel', () => {
 
       // Enter must not be swallowed by the "no current item" guard, or the
       // user is stuck in a search box with nothing to select.
+      // 現在の項目がない場合の判定が Enter を消費してはならない。
+      // 消費すると、選択対象がないままユーザーが検索欄から出られなくなる。
       await waitFor(() => {
         expect(onSearchStateChange).toHaveBeenLastCalledWith({
           active: false,
@@ -1163,6 +1237,7 @@ describe('SettingsListPanel', () => {
       });
 
       // Press a key
+      // キーを押す。
       await act(async () => {
         stdin.write('r');
       });
@@ -1173,6 +1248,7 @@ describe('SettingsListPanel', () => {
       });
 
       // Since handler returned true, default behavior should be blocked
+      // ハンドラーが true を返したため、既定の動作を抑止すること。
       expect(mockOnClose).not.toHaveBeenCalled();
       unmount();
     });
@@ -1184,6 +1260,7 @@ describe('SettingsListPanel', () => {
         await renderDialog();
 
       // Press Tab - should not crash and first item should remain focused
+      // Tab を押しても異常終了せず、先頭の項目にフォーカスが残ること。
       await act(async () => {
         stdin.write(TerminalKeys.TAB);
       });
@@ -1191,6 +1268,7 @@ describe('SettingsListPanel', () => {
 
       await waitFor(() => {
         // Should still show first item as focused with ❯ indicator
+        // 先頭の項目に引き続きフォーカスを示す ❯ が付くこと。
         expect(lastFrame()).toContain('❯');
         expect(lastFrame()).toContain('Boolean Setting');
       });
@@ -1231,6 +1309,9 @@ describe('SettingsListPanel', () => {
       // Compact layout: search disabled
       // fixedHeight = SEARCH(0) + SCROLL_ARROWS(0) + HELP_TEXT(1) = 1
       // availableForItems = 6 - 1 = 5, maxItems = floor(5 / 2) = 2
+      // コンパクト表示で検索は無効。
+      // 固定部分は SEARCH(0) + SCROLL_ARROWS(0) + HELP_TEXT(1) = 1 行。
+      // availableForItems = 6 - 1 = 5、maxItems = floor(5 / 2) = 2 となる。
       const { lastFrame, unmount } = await renderDialog({
         availableHeight: 6,
         searchEnabled: false,
@@ -1239,9 +1320,11 @@ describe('SettingsListPanel', () => {
 
       const frame = lastFrame();
       // Items 0 and 1 should be there
+      // 項目 0 と 1 が表示されること。
       expect(frame).toContain('Boolean Setting');
       expect(frame).toContain('String Setting');
       // Item 2 should NOT be there
+      // 項目 2 は表示されないこと。
       expect(frame).not.toContain('Number Setting');
       unmount();
     });
@@ -1249,6 +1332,8 @@ describe('SettingsListPanel', () => {
     it('should show scroll indicators when list is truncated by height', async () => {
       // Use a small maxItemsToShow so the window is much smaller than the list.
       // With maxItemsToShow=3 and 10 items, we can navigate to see both ▲ and ▼.
+      // maxItemsToShow を小さくして、表示範囲を一覧全体より十分に狭くする。
+      // 10 件の項目に maxItemsToShow=3 を指定すると、移動することで ▲ と ▼ の両方を確認できる。
       const { lastFrame, stdin, unmount } = await renderDialog({
         availableHeight: 25,
         maxItemsToShow: 3,
@@ -1256,6 +1341,7 @@ describe('SettingsListPanel', () => {
       });
 
       // Initially at top — only ▼ (scroll-down) indicator is visible
+      // 初めは先頭にいるため、下方向へのスクロールを示す ▼ だけが見える。
       let frame = lastFrame();
       expect(frame).toContain('▼');
       expect(frame).not.toContain('▲');
@@ -1263,6 +1349,8 @@ describe('SettingsListPanel', () => {
       // Navigate down to shift the window and trigger ▲ (scroll-up).
       // Use delay instead of waitUntilReady — large item lists with scroll
       // indicators can cause xterm/Ink frame mismatch.
+      // 下に移動して表示範囲をずらし、上方向へのスクロールを示す ▲ を出す。
+      // スクロールの印がある長い一覧では xterm と Ink のフレームがずれることがあるため、waitUntilReady の代わりに時間を置く。
       for (let i = 0; i < 3; i++) {
         await act(async () => {
           stdin.write(TerminalKeys.DOWN_ARROW);
@@ -1275,6 +1363,7 @@ describe('SettingsListPanel', () => {
       await waitFor(() => {
         frame = lastFrame();
         // Now ▲ should be visible (window has shifted past the first item)
+        // 表示範囲の先頭が最初の項目を過ぎたため、▲ が見えること。
         expect(frame).toContain('▲');
       });
       unmount();
@@ -1291,6 +1380,13 @@ describe('SettingsListPanel', () => {
   //   5. highlightText() wraps matched substring with chalk.bgYellow.black()
   //      — blocked: ink-testing-library strips ANSI from lastFrame()
   // ──────────────────────────────────────────────────────────────────────
+  // SLP に追加した動作を検証する。
+  // ① defaultFilter が item.description にも一致する（従来は label と displayValue だけ）。
+  // ② label または displayValue の一致を、説明文だけの一致より上に並べる。
+  // ③ 検索文字列が変わると resetToKey() が activeIndex を絞り込み結果の先頭に移す。
+  // ④ ModelSelector や SkillBrowser のタブ切り替えなどで項目キーの組み合わせが変わると、内部の検索バッファを自動消去する。
+  // ⑤ highlightText() が一致部分を chalk.bgYellow.black() で囲む。
+  // ink-testing-library の lastFrame() が ANSI を取り除くため、この方法での検証はできない。
   describe('search filtering and sorting (added behaviors)', () => {
     const typeIntoSearch = async (
       stdin: { write: (s: string) => void },
@@ -1302,6 +1398,7 @@ describe('SettingsListPanel', () => {
         });
       }
       // Allow the search buffer's internal debounce / setState to flush.
+      // 検索バッファ内部の入力待ち処理と setState による更新が終わるまで待つ。
       await act(async () => {
         await new Promise((r) => setTimeout(r, 100));
       });
@@ -1310,6 +1407,8 @@ describe('SettingsListPanel', () => {
     it('default filter should match item.description (not just label)', async () => {
       // item-a is identifiable ONLY by a unique word in description.
       // If defaultFilter ignored description, this item would be filtered out.
+      // item-a にだけ該当する単語は description にしか現れない。
+      // defaultFilter が description を見なければ、この項目は絞り込み結果から消える。
       const items: SettingsDialogItem[] = [
         {
           key: 'item-a',
@@ -1346,6 +1445,9 @@ describe('SettingsListPanel', () => {
       //   - "Auto" matches via description ("balancing perform and cost")
       //   - "Performance" matches via label
       // The label-priority partition in filteredItems should put Performance first.
+      // どちらの項目も「perform」に一致する。
+      // 「Auto」は説明文「balancing perform and cost」、「Performance」はラベルで一致する。
+      // filteredItems はラベル一致を優先し、Performance を先に置くこと。
       const items: SettingsDialogItem[] = [
         {
           key: 'auto-mode',
@@ -1377,6 +1479,7 @@ describe('SettingsListPanel', () => {
       expect(idxPerf).toBeGreaterThanOrEqual(0);
       expect(idxAuto).toBeGreaterThanOrEqual(0);
       // Label match should appear before description-only match.
+      // ラベルの一致が、説明文だけの一致より前に表示されること。
       expect(idxPerf).toBeLessThan(idxAuto);
       unmount();
     });
@@ -1386,6 +1489,9 @@ describe('SettingsListPanel', () => {
       // filtered list is [Performance (label match), Auto (description-only)]
       // and resetToKey snaps activeIndex to perf-mode. The active-row pointer
       // (figures.pointer = ❯) should appear next to "Performance", NOT "Auto".
+      // 初期選択は先頭の auto-mode。
+      // 「perform」を入力すると絞り込み結果はラベルで一致した Performance、説明文だけで一致した Auto の順になり、resetToKey が activeIndex を perf-mode に移す。
+      // 選択行の印（figures.pointer = ❯）は「Performance」の横に表示されること。
       const items: SettingsDialogItem[] = [
         {
           key: 'auto-mode',
@@ -1411,6 +1517,7 @@ describe('SettingsListPanel', () => {
       await waitFor(() => {
         const frame = lastFrame() ?? '';
         // Active-row pointer should be on Performance, not Auto.
+        // 選択行を示す印は Auto ではなく Performance に付くこと。
         expect(frame).toMatch(/❯\s+Performance/);
         expect(frame).not.toMatch(/❯\s+Auto/);
       });
@@ -1422,6 +1529,8 @@ describe('SettingsListPanel', () => {
       // switch in ModelSelector / SkillBrowser). The items-key fingerprint
       // changes, so SLP's effect clears the internal search buffer and
       // both new items become visible without leftover filtering.
+      // 親が項目の取得元を切り替える場合（ModelSelector や SkillBrowser のタブの切り替えなど）を模擬する。
+      // 項目キーの組み合わせが変わると SLP のエフェクトが内部の検索バッファを消去し、直前の絞り込みが残らず新しい 2 項目がともに表示される。
       const itemsTabA: SettingsDialogItem[] = [
         {
           key: 'a-only',
@@ -1464,6 +1573,7 @@ describe('SettingsListPanel', () => {
       });
 
       // Filter to only AlphaItem
+      // AlphaItem だけに絞り込む。
       await typeIntoSearch(stdin, 'alpha');
 
       await waitFor(() => {
@@ -1473,6 +1583,7 @@ describe('SettingsListPanel', () => {
       });
 
       // Tab switch: rerender with a fresh items source (different keys)
+      // タブの切り替えを模擬し、キーの異なる新しい項目群で再描画する。
       await act(async () => {
         rerender(
           <DialogContextHarness>
@@ -1494,6 +1605,7 @@ describe('SettingsListPanel', () => {
       await waitFor(() => {
         const frame = lastFrame() ?? '';
         // Both new items should be visible — search was auto-cleared.
+        // 検索が自動消去されたため、新しい 2 項目がともに見えること。
         expect(frame).toContain('BravoItem');
         expect(frame).toContain('CharlieItem');
       });
@@ -1504,6 +1616,9 @@ describe('SettingsListPanel', () => {
     // strips ANSI escape codes, so component-level assertions can't verify
     // the yellow-background wrapping. chalk.bgYellow uses ANSI code 43
     // (\u001b[43m open, \u001b[49m close).
+    // highlightText を直接ユニットテストする。
+    // ink-testing-library の lastFrame() は ANSI エスケープコードを取り除き、コンポーネントの出力では黄色い背景の装飾を検証できない。
+    // chalk.bgYellow が使う ANSI コードは 43 で、開始は ESC[43m、終了は ESC[49m。
     describe('highlightText (label & description highlighting)', () => {
       const BG_YELLOW_OPEN = '\u001b[43m';
       const BG_YELLOW_CLOSE = '\u001b[49m';
@@ -1513,6 +1628,9 @@ describe('SettingsListPanel', () => {
       // plain text. Force basic ANSI support for these tests to verify the
       // real wrapping behavior. Restore afterwards to avoid leaking state
       // into other tests in this file.
+      // Vitest は非 TTY 環境で動くため、chalk は色の対応レベルを 0（色なし）と判断し、chalk.bgYellow.black(x) はプレーンテキストを出力する。
+      // 実際に装飾で囲む動作を検証するため、このテストでは基本の ANSI 対応を強制する。
+      // 同じファイルの他のテストに影響しないよう、終了後は元に戻す。
       let prevChalkLevel: 0 | 1 | 2 | 3;
       beforeEach(() => {
         prevChalkLevel = chalk.level;
@@ -1527,14 +1645,17 @@ describe('SettingsListPanel', () => {
         expect(out).toContain(BG_YELLOW_OPEN);
         expect(out).toContain(BG_YELLOW_CLOSE);
         // The matched slice preserves original casing.
+        // 一致した部分は元の大文字・小文字を保つ。
         expect(out).toContain('Perform');
         // Non-matched suffix is emitted as-is.
+        // 一致していない後続部分はそのまま出力する。
         expect(out).toContain('ance');
       });
 
       it('should highlight matches inside a typical label string', () => {
         // Simulates SLP calling highlightText(item.label, query) for a
         // model-picker row like "GPT-4 Turbo".
+        // 「GPT-4 Turbo」のようなモデル選択の行に対して、SLP が highlightText(item.label, query) を呼ぶ場合を模擬する。
         const out = highlightText('GPT-4 Turbo', 'turbo');
         expect(out).toContain(BG_YELLOW_OPEN);
         expect(out).toContain('Turbo');
@@ -1545,6 +1666,7 @@ describe('SettingsListPanel', () => {
         // Simulates SLP calling highlightText(item.description, query) for a
         // model-picker row whose description reads
         // "balancing performance and cost".
+        // 説明が「balancing performance and cost」のモデル選択の行に対して、SLP が highlightText(item.description, query) を呼ぶ場合を模擬する。
         const out = highlightText('balancing performance and cost', 'perform');
         expect(out).toContain(BG_YELLOW_OPEN);
         expect(out).toContain('perform');
@@ -1556,6 +1678,7 @@ describe('SettingsListPanel', () => {
         const out = highlightText('Performance', 'PERFORM');
         expect(out).toContain(BG_YELLOW_OPEN);
         // Original "Perform" (mixed case) is preserved, NOT the query casing.
+        // 検索語の表記に合わせず、元の「Perform」の大文字・小文字を保つ。
         expect(out).toContain('Perform');
         expect(out).not.toContain('PERFORM');
       });
@@ -1565,6 +1688,8 @@ describe('SettingsListPanel', () => {
         // Two open markers → two highlighted spans.
         // Use split() instead of regex to avoid the no-control-regex lint
         // rule tripping on \u001b in regex literals.
+        // 開始マーカー二つは、強調表示された区間二つを表す。
+        // 正規表現リテラル内の U+001B が no-control-regex に抵触しないよう、正規表現ではなく split() を使う。
         const openCount = out.split(BG_YELLOW_OPEN).length - 1;
         expect(openCount).toBe(2);
       });

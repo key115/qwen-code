@@ -38,6 +38,12 @@ vi.mock('../../config/storage.js', async (importOriginal) => {
 // implementation. A prune that reaches for the item lock tells the test it has
 // finished scanning, which is what makes "the record is re-read under the lock"
 // a pinned guarantee rather than a timing coincidence.
+//
+// 日本語
+// 呼び出しを観測するだけです。lockfile.lock はどの呼び出しでも実際の実装を使います。
+// 整理処理が項目のロックを取得しようとしたら、走査を終えたことが分かります。
+// これにより、ロックを保持したままレコードを読み直すことを、
+// 偶然の実行順によらず検証できます。
 const lockProbe = vi.hoisted(() => ({
   path: undefined as string | undefined,
   reached: undefined as (() => void) | undefined,
@@ -118,6 +124,10 @@ describe('board asks', () => {
     );
     // Valid UUIDv4 filenames so these records reach content validation
     // (all-zero names are rejected by the filename filter before parsing).
+    //
+    // 日本語
+    // 内容の検証まで進むよう、ファイル名に有効な UUIDv4 を使います。
+    // 全ての桁が 0 の名前は、解析前のファイル名の検査で除かれます。
     await fs.writeFile(
       path.join(asksDir, 'a-00000000-0000-4000-8000-000000000001.json'),
       '{}',
@@ -173,6 +183,11 @@ describe('board asks', () => {
     // Hold the cross-process lock the way a foreign runtime sharing the board
     // would — through proper-lockfile directly, leaving the in-process mutex
     // free so prune gets all the way to its own lock attempt.
+    //
+    // 日本語
+    // ボードを共有する別のランタイムと同じように、プロセス間のロックを保持します。
+    // proper-lockfile を直接使い、プロセス内のミューテックスは空けておきます。
+    // これにより整理処理は、自分でプロセス間ロックを取る段階まで進みます。
     const release = await lockfile.lock(target, { retries: 0 });
     const pruneIsBlocked = new Promise<void>((resolve) => {
       lockProbe.reached = resolve;
@@ -184,10 +199,20 @@ describe('board asks', () => {
     // implementation that reads before locking has already picked up the
     // expired bytes by now, and goes on to delete a record a foreign runtime
     // just reopened.
+    //
+    // 日本語
+    // 整理処理がロックを待っていると確認した時点で、質問を再び未解決にします。
+    // ロックより先に読む実装では、この時点ですでに期限切れの内容を取得しているため、
+    // 別のランタイムが再び未解決にしたばかりのレコードを
+    // 削除してしまいます。
     const finishedFirst = await Promise.race([
       pruneIsBlocked.then(() => false),
       // Both handlers attached so neither outcome can surface later as an
       // unhandled rejection once the race has already settled.
+      //
+      // 日本語
+      // 競合の結果がすでに確定した後に未処理の拒否が発生しないよう、
+      // 成功と失敗の両方にハンドラーを付けます。
       pruning.then(
         () => true,
         () => true,
@@ -195,6 +220,9 @@ describe('board asks', () => {
     ]);
     if (finishedFirst) {
       // Prune never blocked on the lock. Report whatever it actually did.
+      //
+      // 日本語
+      // 整理処理はロックで待ちませんでした。実際に行った処理を報告します。
       await expect(pruning).resolves.toEqual([]);
       throw new Error('prune finished without waiting for the item lock');
     }

@@ -1,4 +1,6 @@
 //! One strict GUI/recording preflight before a canonical E2E lane runs.
+//!
+//! 標準の E2E テストを開始する前に、GUI と記録の動作をまとめて厳密に確認する。
 
 #![cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 
@@ -338,6 +340,10 @@ fn run_preflight() {
     // action; nested Wayland then blocks on a setup-only full-display preimage.
     // Keep the deliberate guard canaries in the recording while excluding the
     // activation that establishes their baseline.
+    // 監視用ウィンドウをアクティブにするのは事前準備である。起動前に記録を始めると、
+    // この準備での bring_to_front まで操作として記録され、入れ子の Wayland では
+    // 準備用の全画面画像を取得するところで待ち状態になる。保護機構の動作を意図的に
+    // 確認する操作は記録し、その基準状態を作るためのアクティブ化は記録から外す。
     driver.start_behavior_recording();
     sentinel
         .assert_guard_canaries(&mut driver, target)

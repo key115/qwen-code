@@ -22,7 +22,7 @@ import static com.alibaba.qwen.code.runtimebroker.CsiNativeActivationProof.text;
 import static com.alibaba.qwen.code.runtimebroker.CsiNativeActivationProof.utf8;
 import static com.alibaba.qwen.code.runtimebroker.CsiNativeActivationProof.uuid;
 
-/** Pure allocation-content rules shared with durable CSI validation. */
+/** Pure allocation-content rules shared with durable CSI validation. （永続化された CSI データの検証と共用する、割り当て内容だけに関する規則。） */
 public final class CsiNativeToolContent {
     private CsiNativeToolContent() { }
 
